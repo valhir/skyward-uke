@@ -1394,3 +1394,39 @@ python3 tools/wifi-tcl-rxdma-rings-xref.py --selftest --check \
 python3 tools/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmac_rxpcu_indirect_report.json
 ```
+
+## 36. Android Mission 建 VDEV 前全 4 层冷启动 1:1 差集闭环（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 改动），通过 [`tools/wifi-pre-vdev-cold-init-diff.py`](../tools/wifi-pre-vdev-cold-init-diff.py)（`--selftest --check`）对 Android Mission 态（`con_mode=0`）`VDEV_CREATE` 之前全部 4 层线序（`QMI`、`BAR0 DP/CE MMIO`、`HTT H2T`、`WMI`）及 `amss20.bin` 分发函数进行 1:1 差集闭环，核验 [`ipc_logs_pre.txt`](../../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt)、[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt)、[`kprobe_cold_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_cold_init.txt)、[`kprobe_wmi_init_full.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt)、[`boot76-wifi.log`](../../muyu-private-dump/boot76-wifi.log)、`amss20.bin` 与 [`PianoWifi`](../drivers/soc/wifi/PianoWifi/) 源码。
+
+### 36.1 建 `VDEV_CREATE` 前全 4 层 1:1 差集总览
+
+| 协议层 | Android Mission 实抓锚点 | `PianoWifi` / Boot 76 对齐状态 | 精确剩余差异（未闭环 / 已排除说明） |
+| --- | --- | --- | --- |
+| **L1 QMI** (`ipc_logs_pre.txt`) | 校准前置 Pass、`ddr=0x98000000+0x18010000`、`feat=0x6`、4 下载文件（`24278/88800/M3/4939`）、`shadow_reg_v3=36` | 已对齐（`calPass=1`、`shadow 36`、4 文件全同；`TME` 仅 `0x110e` 发） | `0x0057 PHY_CAP` 前置顺序、Android `0x0055` SSR、`Boot 76` `sendIni=false`、IOVA `128 MiB` vs `384 MiB + 64 KiB` |
+| **L2 BAR0 DP/CE MMIO** (`kprobe_mmio_init.txt`) | `3,305` 次写入分属 `5` 个 64 KiB 域（`0x0:2605` 门铃[触及 `22` 影子槽]、`0x110000:224` CMEM LUT、`0xa30000:280`、`0xa40000:64`、`0x1b80000:132`）与 `WBM_IDLE_LINK`（`0x43`/`0xfffe`） | CMEM HWCC LUT、REO/WBM/TCL 控制字（含 `dpProgramPostWmiReo` / `0xc04` / `0xfac688`）与 `CE DST` 全同 | `23` vs `17` 主机 DP 环（缺 `REO2SW5..8`、`WBM2SW5`、`TCL4`）、`CE4_SRC` QMI(`256`) vs BAR0(`32`)、DSCP-TID `2` vs `32` 表、轮询 vs MSI |
+| **L3 HTT H2T** (`kprobe_cold_init.txt` L68..L131) | `10` 条 `HTT 0x0b` `[5,6,9,0,7,1,10,0,1,10]`（含 `w3` loop-disable 与 `w4/w6` `head/tail` 方向一致）、`2` 条 `HTT 0x0c`（112 B `w7=0x110/w11=0x20`，零 `mon_status 0x0c`）、`HTT 0x12` FST（`0x114000`）与 `HTT 0x15` FISA（`0x1f/0xffffffff`） | `14/14` 消息常量与 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h)/[`WifiHtt.h`](../drivers/soc/wifi/PianoWifi/WifiHtt.h)/[`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 1:1 逐位一致；Boot 76 `rings announced 10 of 10` | `MON_STATUS 0x0c` 在 `799bb82` 补齐但未实机测；Boot 76 运行 `rx_decap` 缺 `799bb82` `kStockLive[13]=2` 修复（下文说明） |
+| **L4 建 VDEV 前 WMI** (`kprobe_wmi_init_full.txt` Run 2 `c0[160..191]`) | 共 **`32`** 条初始化命令（`kprobe_cold_init` L68..L130 为 `35` 条 = 同 `32` 条 + WoW 闲置 `0x13004`×2/`0x13005`）：`WMI_INIT`（`w[22]=2`）、`0xa005`、`0x4034`×2、`0x1d01f`×5 + `0x4003`×5（`23` 组参数）、`0x4031`×14、`0x3003`、`0x3007`、`0x3e001`、`0x0e003` | `kStockLive[13]=2` 与 `WifiLink.h` `buildStockPreScanPdevParam`（12 项）+ `buildStockPostHttPdevParam`（11 项）= **`23/23`** `pdev` 参数全齐；`0xa005`/`0x3003` 已支持 | **更正 §22.2**：Mission `con_mode=0` 中 `0x4003(0, 0x2c, 1)` 在建 VDEV 前发出（L119）；仅 **`4` 种**命令 `PianoWifi` 从未发出（见 36.2）；`799bb82` 后尚未上机叠加组合验证 |
+
+### 36.2 从未发送的 `4` 种建 `VDEV_CREATE` 前 WMI 命令固件闭环
+
+在 Android Mission 态建 `VDEV_CREATE` 之前的全部 `10` 种 WMI 命令中，除已核清的 `0x1`/`0xa005`/`0x4034`×2/`0x1d01f`×5/`0x4003`×5/`0x3003`（及仅 `kprobe_cold_init` 闲置切换出现的 WoW `0x13004`/`0x13005`）外，`PianoWifi` **仅剩以下 `4` 种命令从零未发**；经 `amss20.bin` 反汇编与全段 `immext` 扫描证实均含 **`0` 处 `0xe0xxxxxx` 直接硬件访问**：
+
+| WMI 命令 | Run 2 次数 | 分发槽位 → 函数入口（`seg`） | `u32` 锚点 | `0xe0xxxxxx` `immext` | 结论 |
+| --- | :---: | --- | --- | :---: | --- |
+| `0x04031` (`ACTION_OUI`) | `14` | `seg13@0x0151f90c` → `0x018207b4`（`seg16`, `0x01821508→0x01821998`） | `0x88c14884` | `0`（`0x018207b4..0x01822000`） | 仅配置 Action OUI 过滤表，无 `RXDMA`/`RXPCU` 写点 |
+| `0x03007` (`ADAPT_DWELLTIME`) | `1` | `seg18@0x01a6ce74` → `0x01990f54→0x01990df8`（`seg16`） | `0x73226020` | `0`（两段各 `+0x300 B`） | 仅配置扫描动态驻留时间 |
+| `0x3e001` (`TWT_ENABLE`) | `1` | `seg18@0x01a7c848` → `0x019e947c`（`seg16`） | `0x5b1963ae` | `0`（`+0x300 B`） | 仅配置 TWT 会话参数 |
+| `0x0e003` (`EGAP_CONF`) | `1` | `seg17@0x01a61078` → `0x019dfb94`（`seg16`） | `0x5b1a7022` | `0`（`+0x300 B`） | 仅配置增强省电隙参数 |
+
+### 36.3 诚实收敛与仍未解决的根因边界
+
+- **明确结论**：`rx1_tp`（`0x0147f318 == 0`）与 `rx3_tp`（`0x0147f31c == 0`）停滞及 `line#845` **尚未修复**；至此建 `VDEV_CREATE` 前全部 4 层线协议中，仅有上述可数几项明确可辨识的结构差集尚未在 `799bb82` 基础上闭环排除：
+  1. **待验已修代码**：`799bb82` 已对齐 `kStockLive[13]=2` 与 `MON_STATUS 0x0c`（且尚未同 `kPreStockPreScan | kPreStockPostHttParams` 在 `kStockLive[13]=2` 下组合实测）；
+  2. **仍存在的协议/主机差异**：`6` 条未建主机 DP 环（`REO2SW5..8`/`WBM2SW5`/`TCL4`）、`CE4_SRC` QMI(`256`) vs BAR0(`32`)、`128 MiB` vs `384 MiB` IOVA、`QMI 0x002f`/`0x0057`/`0x0055`；
+  3. **仍待查片上路径**：`Q6 ROM`（`0x01c00000+`）里 `rx1`/`rx3` `tp_addr` 写入/提交前置门控，以及 Android 实机 `WMAC/RXPCU`（`0xe0a8c000..d234`）与 `WBM/REO`（`0xe0a3xxxx`）对比基线。
+
+```sh
+python3 tools/wifi-pre-vdev-cold-init-diff.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pre_vdev_cold_init_diff_report.json
+```

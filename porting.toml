@@ -1517,6 +1517,35 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_pre_vdev_cold_init_diff_offline"
+name = "Wi-Fi WCN7850 pure-offline 4-layer pre-VDEV_CREATE Mission cold-init 1:1 diff (QMI, BAR0 MMIO, HTT, WMI + amss20.bin handlers)"
+status = "host-verified"
+sources = [
+  "tools/wifi-pre-vdev-cold-init-diff.py",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-baseline-20261213/",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-pre-vdev-cold-init-diff.py --selftest --check: closed all 4 pre-VDEV_CREATE wire layers of Android Mission (con_mode=0) cold init against PianoWifi and boot76-wifi.log.",
+  "Layer 1 QMI (ipc_logs_pre.txt vs WifiWlfw.h / boot76-wifi.log): matched cal_done=1, ddr=0x98000000+0x18010000 (vs macOS 128 MiB), feat=0x6, 4/4 files (24278/88800/M3/4939), and 36 shadow regs; residual diffs limited to PHY_CAP 0x0057 order, Android 0x0055 SSR, and sendIni=false in Boot 76.",
+  "Layer 2 BAR0 MMIO (kprobe_mmio_init.txt vs WifiDp.h / boot76-wifi.log): verified all 3,305 MMIO writes across 5 64 KiB blocks (0x0:2605 across 22 shadow regs, 0x110000:224 CMEM LUT, 0xa30000:280, 0xa40000:64, 0x1b80000:132) + WBM_IDLE_LINK (0x43/0xfffe) and Boot 76 CMEM HWCC/REO/TCL parity; residual diffs limited to 23 vs 17 host DP rings (missing REO2SW5..8, WBM2SW5, TCL4), CE4_SRC QMI 256 vs BAR0 32, DSCP-TID 2 vs 32 tables, and polling vs MSI.",
+  "Layer 3 HTT H2T (kprobe_cold_init.txt L68..L131 vs WifiHw.h / WifiHtt.h / WifiDp.h / boot76-wifi.log): verified 1:1 parity on all 14 pre-VDEV HTT messages (10 HTT 0x0b [5,6,9,0,7,1,10,0,1,10] including w3 loop-disable and w4/w6 head/tail roles, 2x 112 B HTT 0x0c w7=0x110/w11=0x20 with zero mon_status 0x0c, HTT 0x12 FST 0x114000, HTT 0x15 FISA 0x1f/0xffffffff).",
+  "Layer 4 WMI + amss20.bin (kprobe_wmi_init_full.txt Run 2 c0[160..191] + kprobe_cold_init.txt): matched 32/32 Mission init cmds (35 in cold_init incl. 3 WoW 0x13004/5), 23/23 pdev param pairs in WifiLink.h (correcting that Mission con_mode=0 sends 0x4003(0,0x2c,1) pre-VDEV at L119), and kStockLive[13]=2; verified 15 amss20.bin ELF32 anchors confirming the only 4 never-sent cmds (0x04031 x14->0x018207b4, 0x03007->0x01990f54, 0x3e001->0x019e947c, 0x0e003->0x019dfb94) and wal_pdev_set_param (0x0136cc1c) have 0 0xe0xxxxxx immext hits. rx1_tp/rx3_tp=0 remains unsolved.",
+]
+next_action = [
+  "Inspect Q6 ROM (0x01c00000+) tp_addr writeback/commit gates purely offline, or obtain user authorization for either read-only Android WMAC/RXPCU (0xe0a8c000..d234) + WBM (0xe0a3xxxx) baseline capture or a single controlled macOS test carrying Part 1 fixes (799bb82) + optional RXPCU/WBM snapshot or missing 6 DP rings.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
