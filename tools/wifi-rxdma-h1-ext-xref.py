@@ -10,9 +10,11 @@
   35 live non-zero registers (0xe0944500..a8, 0xe0946014..1c, 0xe0947014..1c,
   0xe094b000..b4, 0xe094c018..20) plus quiescent zeros (0xe094455c, h_b040, h_f000)
   and hardware holes (h_2060, h_9000);
-- Cross-checks amss20.bin instructions referencing those exact register addresses
-  (seg7 0x013688b4/94c4..e0, seg11 0x014c2a48..b18/64bc..87f8/7050..727c,
-  seg16 0x017a17b4/18d31e8..29c/18d57b0..5fac).
+- Cross-checks amss20.bin instructions & call-chain closure for all 38 live
+  words (11 unconditional boot-init words via 0x018d3f88->0x018d3328/3130 and
+  0x018d3074->0x018d2f90 VLIW bit simulation, plus 27 read-only HW/status
+  words and inactive WMI/debug paths 0x01821af0->0x018d595c, 0x018a5718->
+  0x0190de38->0x014c6f50/71a0).
 
 Usage:
     python3 tools/wifi-rxdma-h1-ext-xref.py --selftest
@@ -100,9 +102,26 @@ EXPECTED_LIVE_WORDS: dict[int, int] = {
 }
 
 EXPECTED_FW_SITES: tuple[tuple[int, int, int, str], ...] = (
-    (16, 0x017A17B4, 0x0E095114, "immext(#0xe0944500)"),
+    (10, 0x0141EC08, 0x018D3F88, "seg10[0x0141ec08] -> 0x018d3f88"),
+    (10, 0x0141EBC4, 0x018D3328, "seg10[0x0141ebc4] -> 0x018d3328"),
+    (10, 0x0141EBCC, 0x018D3130, "seg10[0x0141ebcc] -> 0x018d3130"),
+    (10, 0x0141EBFC, 0x018D3074, "seg10[0x0141ebfc] -> 0x018d3074"),
+    (16, 0x018D3FB8, 0x5BFF79B8, "0x018d3fb8: call 0x018d3328 (5548/6748=7)"),
+    (16, 0x018D3FC0, 0x5BFFF8B8, "0x018d3fc0: call 0x018d3130 (4594/98=0x200, 45a0..a8=0x5dc05dc0)"),
+    (16, 0x018D3FC4, 0x5BFFF796, "0x018d3fc4: call 0x018d2ef0"),
+    (16, 0x018D3130, 0x8D007004, "0x018d3130 entry: zero-arg constant initializer"),
     (16, 0x018D31E8, 0x784EF801, "r1 = #0x5dc0 for 0xe09445a0..a8"),
     (16, 0x018D31FC, 0x0E095116, "immext(#0xe0944580) -> 0xe0944594..a8"),
+    (16, 0x018D3098, 0x5BFF7F7E, "0x018d3098: call 0x018d2f90 (b0a0..b4)"),
+    (16, 0x018D2F90, 0x0E0952C2, "0x018d2f90 entry: immext(#0xe094b080)"),
+    (16, 0x018D2FB4, 0x3C43C001, "0x018d2fb4: memw(0xe094b0a0) = #1"),
+    (16, 0x01821AF0, 0x5A165F36, "0x01821af0: WMI-adjacent call 0x018d595c (inactive on Android)"),
+    (16, 0x018D5960, 0x0E0952C1, "0x018d5960: immext(#0xe094b040) -> 0xe094b07c==0"),
+    (16, 0x018A5718, 0x5A0D4390, "0x018a5718: debug case 0xa call 0x0190de38 (inactive)"),
+    (16, 0x0190DE50, 0x5B77C9A8, "0x0190de50: call 0x014c71a0 (dynamic 45a0, inactive)"),
+    (16, 0x0190DE60, 0x5B77C878, "0x0190de60: call 0x014c6f50 (dynamic 45a0, inactive)"),
+    (16, 0x017A17B4, 0x0E095114, "immext(#0xe0944500)"),
+    (16, 0x017A23E4, 0x5BFF79CA, "whalReset 0x017a23e4: call 0x017a1778"),
     (16, 0x018D57B0, 0x0E0952C0, "immext(#0xe094b000) -> 0xe094b028"),
     (16, 0x018D58AC, 0x0E0952C1, "immext(#0xe094b040) -> 0xe094b078"),
     (11, 0x014C2A48, 0x0E095180, "immext(#0xe0946000) -> 0xe0946018"),
@@ -110,6 +129,48 @@ EXPECTED_FW_SITES: tuple[tuple[int, int, int, str], ...] = (
     (11, 0x014C64C4, 0x0E095300, "immext(#0xe094c000) -> 0xe094c020"),
     (11, 0x014C7050, 0x0E095116, "immext(#0xe0944580) -> 0xe09445a0"),
 )
+
+BOOT_INIT_11_WORDS: tuple[int, ...] = (
+    0xE0944594,
+    0xE0944598,
+    0xE09445A0,
+    0xE09445A4,
+    0xE09445A8,
+    0xE094B0A0,
+    0xE094B0A4,
+    0xE094B0A8,
+    0xE094B0AC,
+    0xE094B0B0,
+    0xE094B0B4,
+)
+
+
+def simulate_018d2f90_b0a0_b4() -> list[int]:
+    """Deterministically simulate seg16 0x018d2f90..0x018d3070 with VLIW packet semantics."""
+    def mask(width: int, shift: int) -> int:
+        return ((1 << width) - 1) << shift
+
+    def insert_bits(dst: int, src: int, width: int, shift: int) -> int:
+        m = mask(width, shift)
+        return (dst & ~m) | ((src & ((1 << width) - 1)) << shift)
+
+    r3_ptr, r12_ptr = 0xE094B0A0, 0xE094B0AC
+    r5, r6, r7, r8, r9 = 0x3000, 0xC00, 0xC0, 0x30, 0xC
+    b0a0 = 1
+    b0a4 = insert_bits(0, r3_ptr, 2, 0xE) | (1 << 0xF)
+    b0a4 = insert_bits(b0a4, r3_ptr, 2, 0xC) | (1 << 0xD)
+    b0a4 = insert_bits(b0a4, r3_ptr, 2, 0xA) | (1 << 0xB)
+    b0a4 = (b0a4 & ~0xC0) | (1 << 7)
+    b0a4 = (b0a4 & ~0x30) | (1 << 5)
+    b0a4 = (b0a4 & ~0x0C) | (1 << 3)
+    r3_m = mask(2, 0xE)
+    b0a8 = r3_m | r5 | r6 | r7 | r8 | r9  # 18d3030..34 packet uses old r0 = 0xe094b0a8
+    b0ac = r3_m
+    b0ac = insert_bits(b0ac, r12_ptr, 2, 0xC) | (1 << 0xD)
+    b0ac |= r6
+    b0b0 = r3_m
+    b0b4 = r3_m | r5 | r6 | r7 | r8 | r9
+    return [b0a0, b0a4, b0a8, b0ac, b0b0, b0b4]
 
 
 def ensure_safe_out_path(out_path: pathlib.Path) -> None:
@@ -177,9 +238,17 @@ def verify_capture_dir(cap_dir: pathlib.Path) -> dict[str, Any]:
     for addr, val in EXPECTED_LIVE_WORDS.items():
         assert observed_live.get(addr) == val, f"0x{addr:08x}: 0x{observed_live.get(addr, 0):08x} != 0x{val:08x}"
 
-    # Verify h_4540 quiescent 0xe094455c == 0
+    # Verify h_4540 quiescent 0xe094455c == 0 and h_b040[0xe094b07c] == 0
     h_4540_words = struct.unpack("<16I", (cap_dir / "h_4540.bin").read_bytes())
     assert h_4540_words[(0xE094455C - 0xE0944540) // 4] == 0
+    assert (cap_dir / "h_b040.bin").read_bytes() == b"\x00" * 64
+
+    # Verify 0x018d2f90 VLIW simulation matches live Android 0xe094b0a0..b4 6/6 and 11+27=38 accounting
+    sim_b0a0_b4 = simulate_018d2f90_b0a0_b4()
+    live_b0a0_b4 = [EXPECTED_LIVE_WORDS[0xE094B0A0 + i * 4] for i in range(6)]
+    assert sim_b0a0_b4 == live_b0a0_b4, f"b0a0..b4 sim {sim_b0a0_b4} != {live_b0a0_b4}"
+    ro_status_words = [k for k in EXPECTED_LIVE_WORDS if k not in BOOT_INIT_11_WORDS]
+    assert len(BOOT_INIT_11_WORDS) == 11 and len(ro_status_words) == 27 and len(EXPECTED_LIVE_WORDS) == 38
 
     return {
         "reads": len(manifest),
@@ -187,6 +256,8 @@ def verify_capture_dir(cap_dir: pathlib.Path) -> dict[str, Any]:
         "wifi_enabled": True,
         "wifi_connected_flags": sorted({bool(e.get("wifi_connected", False)) for e in manifest}),
         "live_nonzero_count": len(EXPECTED_LIVE_WORDS),
+        "boot_init_words": len(BOOT_INIT_11_WORDS),
+        "ro_status_or_default_words": len(ro_status_words),
         "blocks": by_name,
     }
 
@@ -226,6 +297,7 @@ def run_selftest() -> None:
 
     cls = classify_words(0xE0944500, struct.pack("<4I", 0x3F, 0xBFFE0002, 0, HOLE_WORD))
     assert cls["holes"] == 1 and cls["zeros"] == 1 and cls["nonzero"] == {0xE0944500: 0x3F, 0xE0944504: 0xBFFE0002}
+    assert simulate_018d2f90_b0a0_b4() == [0x1, 0xA8A8, 0xFCFC, 0xEC00, 0xC000, 0xFCFC]
 
 
 def main(argv: list[str] | None = None) -> int:
