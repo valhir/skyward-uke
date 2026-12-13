@@ -1496,6 +1496,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_wmac_rxpcu_indirect_offline"
+name = "Wi-Fi WCN7850 pure-offline closure of indirect WMAC/RXPCU (0xe0a8xxxx/0xe0acxxxx via mac_handle+#4) and RXPCU<->RXDMA bridge"
+status = "host-verified"
+sources = [
+  "tools/wifi-wmac-rxpcu-indirect-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+  "Local ../muyu-private-dump/android-halmac-4090-20261213/",
+  "Local ../muyu-private-dump/android-baseline-20261213/kprobe_cold_init.txt",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-wmac-rxpcu-indirect-xref.py --selftest --check: separated overlapping seg2 PBL overlay (0x01795000..0x017a7504) from seg16 main runtime (0x01792000..0x01a36000) and filtered pb==0 duplex instructions, matching 22 (seg, va, u32) anchors and closing all 8 runtime PF_X (seg 7,10,11,16) indirect WMAC blocks (3,635 true immext hits: cmn=198, pdg=222, txpcu=397, rxpcu=724 [seg7=55, seg11=39, seg16=630 across 103 clusters], ole=1346, blk12k=72, blk15k=656, blk1ek=20).",
+  "Classified top-3 seg16 RXPCU clusters accounting for 414/724 hits (0x017a3bf8 229 & 0x018ddae4 51 PHY/capture/sounding +0xca5c/+0xca74; 0x018d4658..50f0 134 rxpcu_cdd0_bit8 + rxpcu_set_param across 22 offsets) and verified 17 direct call/jump edges forming the RXPCU<->RXDMA bridge (0x0136f740->0x01369080 +0xc384/+0xcdd4 & 0x09249249/0x01249249, 0x0136f938->0x01369108 reset + 0xe0944078 clrbit 0 + rx2/rx4 bit-6 re-enable + pdev+552, 0x017a18f8 pdev+552 guard, 0x017a1960 rxdma_dst_stall_check, and 0x0136d8e0..0x018a3438 -> 0x018d4670).",
+  "Cross-checked Android s_pdev0/1.bin (+52=2, +58=0, +64=0, +508=1/0) and kprobe_cold_init.txt (422 total wmi_cmd across 91 unique command IDs; 12 cmd=0x4003 WMI_PDEV_SET_PARAM covering 7 param_ids 0x2c, 0x34, 0x97, 0x9a, 0x9b, 0xca, 0xcf with zero 0x33/0x72), closing the static hardware domain survey of amss20.bin.",
+]
+next_action = [
+  "Audit remaining Android kprobe_cold_init.txt 91-cmd WMI/HTT sequences vs macOS pure-offline, or authorize a single device test run carrying the Part 1 host fixes (+ optional read-only RXPCU snapshot).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

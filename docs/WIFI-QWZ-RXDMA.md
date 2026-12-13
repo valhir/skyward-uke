@@ -1366,3 +1366,31 @@ python3 tools/wifi-e0a3-e0b4bb-xref.py --selftest --check \
 python3 tools/wifi-tcl-rxdma-rings-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/tcl_rxdma_rings_report.json
 ```
+
+## 35. 间接寻址 WMAC/RXPCU 域（`0xe0a8xxxx`/`0xe0acxxxx`）与 RXPCU↔RXDMA 联动链纯离线闭环（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 触碰），通过 [`tools/wifi-wmac-rxpcu-indirect-xref.py`](../tools/wifi-wmac-rxpcu-indirect-xref.py)（`--selftest --check`）核验 `amss20.bin` `seg2` 重叠段剥离、运行时 `PF_X`（`seg 7/10/11/16`）`8` 个 WMAC 子块真实 `immext`（`3,635` 处）、`RXPCU↔RXDMA` 调用链（`17` 条直接调用/跳转边）及 Android `s_pdev0/1.bin` / `kprobe_cold_init.txt` `0x4003` 对平。
+
+### 35.1 `mac_handle+#4` 间接寻址、`seg2` 重叠剥离与运行时 `8` 块 WMAC 普查
+
+- **唯一基址写点证实间接寻址模型**：`seg11` `0x014c79b4..0x014c79e4` 在整份 `amss20.bin` 中仅此处直接加载 `0xe0a80000`（`0x014c79b8 = 0x0e0a6000`）与 `0xe0ac0000`（`0x014c79d4 = 0x0e0a7000`），并于 `0x014c79dc..e0` 写入 `memw(r26+#4)`，证明 `WMAC/RXPCU` 全部通过 `memw(mac_handle+#4) + offset` 间接读写。
+- **ELF 段重叠与双字指令（duplex）边界处理**：`amss20.bin` 的 `seg2`（`0x01795000..0x017a7504`, `fl=0x3000005` PBL/SBL 覆盖段）与 `seg16`（`0x01792000..0x01a36000`, `fl=0x100005` 主运行代码）虚拟地址重叠；扫描小偏移量 `0x00003000..0x0001f084` 时必须限定运行时段 `seg 7/10/11/16` 并校验 Hexagon parse bits `((w>>14)&3) in {1,2}`（排除 `pb==0` duplex 指令）。
+- **运行时 `PF_X`（`seg 7/10/11/16`）8 块 WMAC 偏移全量统计（总计 `3,635` 处真实 `immext`）**：`blk_3000_cmn` (`0x03000..0x03514`): `198`、`blk_6000_pdg` (`0x06000..0x077b4`): `222`、`blk_9000_txpcu` (`0x09000..0x0a23c`): `397`、**`blk_c000_rxpcu` (`0x0c000..0x0d234`): `724`**（`seg7=55`, `seg11=39`, `seg16=630`, `103` 簇）、`blk_f000_ole` (`0x0f000..0x1114c`): `1,346`、`blk_12000`: `72`、`blk_15000`: `656`、`blk_1e000`: `20`。
+
+### 35.2 `RXPCU` `724` 处指令簇分类与 `RXPCU↔RXDMA` 关键联动链
+
+- **Top-3 `seg16` 簇占 `414 / 724`**：`0x017a3bf8..0x017a4918`（`229` 处）与 `0x018ddae4..0x018ddee8`（`51` 处）均集中操作 `+0xca5c`/`+0xca74` 等 PHY/capture/sounding 配置；`0x018d4658..0x018d50f4`（`134` 处）系 `rxpcu_cdd0_bit8`（`0x018d4658`）与 `rxpcu_set_param`（`0x018d4670`，覆盖 `+0xc058..+0xca10` 共 `22` 处偏移，被 `seg7` `0x0136d8e0..dc7c` 与 `seg16` `0x018a3408/38` 调用）。
+- **已闭环的 `RXPCU↔RXDMA` 联动链（`17` 条调用/跳转边实证）**：
+  - `0x0136f740 → 0x01369080`（`0x0136f788` 调用）：置位 `+0xc384 = memuh(0x01519248)` 并于 `+0xcdd4` 置 bit 4/10/12/16，同时构造 `0x09249249`/`0x01249249` 状态字并清 `pdev+1140`；
+  - `0x0136f938 → 0x01369108`（`0x0136f95c` 调用）：将 `+0xc384=12800`、`+0xcdd4=0`，并联动清除 `0xe0944078` bit 0、对 `rx2`/`rx4` R0+0x10 重置 bit 6 及写 `pdev+552`；
+  - `0x017a18f8`（`0x017b50d4` 调用，`pdev+552` 为非零门控写入 `+0xc384=1`、清 `+0xcdd4` bit 10）与 `0x017a1960`（`rxdma_dst_stall_check`，读 `0xe09425a0`，被 `0x01368990`/`0x01368bb0`/`0x017b9044`/`0x018d6bf0` 四处调用）；
+  - 其余主要簇：`0x017a17c8`（冷启 `+0xc5a0..b0`/`+0xc090`/`+0xc0bc`）、`0x01366300`（`0x0141a1c8` 虚表 RX filter `+0xc06c`）、`0x014c4ea0`（休眠保存 `+0xc080/+0xc2bc`）、`0x017a2b00`（BSSID 滤镜 `+0xc08c/+0xc708`）及 `0x018d3c98`（看门狗 `+0xc09c`）。
+
+### 35.3 Android `s_pdev0/1.bin` 与 `kprobe_cold_init.txt` `0x4003` 对平闭环
+
+- **SRAM 与冷启 WMI 对平**：`android-halmac-4090-20261213/s_pdev0.bin` 与 `s_pdev1.bin` 实测 `+52 == 2`、`+58 == 0`、`+64 == 0`、`+508 == 1/0`；Android `kprobe_cold_init.txt` 全量 `422` 条 `wmi_cmd`（`91` 个唯一 cmd ID）中 **`cmd=0x4003`（`WMI_PDEV_SET_PARAM`）共 `12` 条**，仅涉及 `7` 个参数 ID **`0x2c, 0x34, 0x97, 0x9a, 0x9b, 0xca, 0xcf`**，且**不含**参数 ID `0x33`（`51`）或 `0x72`（`114`）。至此 `amss20.bin` 全部直接与间接硬件域静态测绘均已闭环。
+
+```sh
+python3 tools/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmac_rxpcu_indirect_report.json
+```
