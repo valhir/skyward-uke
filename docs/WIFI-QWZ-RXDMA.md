@@ -1064,3 +1064,36 @@ python3 tools/wifi-rxdma-i-outside-xref.py --selftest --check \
 - **更正**：(1) macOS `Boot 74b-r1/75/76` 已采 `rx0/1/3 R0 +0x38..+0x48` 且与 Android 30 字静态字段 100% 逐位一致；(2) 单 `m1 ERR_DST` 已自 Boot 67–76 生效，非未测开关。
 - **推断**：`Q6` 拒绝把 `rx1_tp`/`rx3_tp` 写回 `0x0147f318/1c` 高度可能与 `0xe090xxxx`/`0xe095xxxx`/片上 SRNG 门控或上述 DP/CE4/QMI 门控之一有关（需进一步离线对照确认）。
 - **仍未知**：Android 在线运行态下 `0xe09030a4`、`0x0147f300..40`、`0x015189f8/b28/d88` 实测值，以及 Boot 75/76 `q6dump hram` 剩余非 IOVA 簇 `#08/#25/#27/#28` 与 `CE4`/`REO2SW5..8`/`pcss recovery` 在 `amss20.bin` 中的精确语义。
+
+## 25. 候选 H2：零重启 Android 只读采集 `0xe090xxxx` / `[0x014052a0]` 与运行态 `rx_ring` 基准（`device-verified`，2026-12-13）
+
+> 边界：在已 root Android `_a`（`Wifi is enabled / connected=False`）经 `/proc/cldkiwi_v2/athdiagpfs` 完成 **14 次只读读取（928 B）**；零重启、零写入、零硬/软告警（`rc=0, hard=0, soft=0, wifi_ok=True`），`probe_hi == probe_hi_end`、`h_probe == h_probe_end == 0x09249249`，已清理 `/data/local/tmp/athdiag`；`macos_esp` 采集前后保持不变（`412e9bad4598...`，由之前并行非 Wi-Fi 测试设置）。原始归档于私有 `../muyu-private-dump/android-umac90-h2-20261213/`，离线由 [`tools/wifi-umac90-h2-xref.py`](../tools/wifi-umac90-h2-xref.py) 验证。
+
+### 25.1 `0xe090xxxx` 寄存器与 `0x014c609c` 分支实测
+
+| 块 / 地址 | 读取字节 | 分类（洞/零/非零） | 关键实测值 | 离线对应逻辑 |
+| --- | --- | --- | --- | --- |
+| `u_3080` (`0xe0903080..bc`) | 64 | `0 / 8 / 8` | **`0xe09030a4=0x0000003f` (`bit0=1`)**; `3084=0x7fff`, `3088=0x2ed54`, `309c=0x1000000`, `30ac=0x4a`, `30b0=0x20020000`, `30b8=0x43`, `30bc=8` | `0x014c609c` 读取 `0xe09030a4` bit0 |
+| `u_0000` (`0xe0900000..5c`) | 96 | `0 / 20 / 4` | `+1c=0x22000001`, `+30=0x22000004`, `+44=0x22000002`, `+58=0x1a000004` | `0x018d2ef0` 设 bit25（`0x02000000`） |
+| `u_c000` (`0xe090c000..1c`) | 32 | `0 / 5 / 3` | `+00=0x44380`, `+10=1`, `+14=2` | `0x018d3f88` `#8`/bit14 初始化 |
+| `u_f000` (`0xe090f000..1c`) | 32 | `3 / 1 / 4` | `+00=0x1020`, `+04=0x20`, `+0c/+10=0xffff`, `+14..1c=0xdeadc0de` | `0x018d3f88` 调用前段 |
+| `s_14052a0` / `+obj` | 16 / 32 | `0/2/2` / `0/7/1` | `[0x014052a0]=0x01569568`（`+0xc=0x800`）; `obj +00=0x7fff`, **`+0c=0` (`bit2=0`)** | `0x014c60b0`: `bitsclr(r2,#4) -> True` |
+
+- **`0x014c609c` 分支实证**：Android 上 `[0x014052a0] = 0x01569568` 的 `+0xc` 字节为 `0x00`（bit 2 = `0`），故 `0x014c60b4` 的 `p0 = bitsclr(r2, #4)` 为 **真**，直接走 `0x014c60bc..d0` 常规分支而跳过 `0x014c60dc` 读 `0xe09030a4`；同时 `0xe09030a4` 本身也为 `0x3f`（`bit 0 = 1`）。
+
+### 25.2 运行态 `tp_area`（`0x0147f300..3c`）与 `rx_ring[0/1/3].hw` 对平 Boot 76
+
+- **Android `s_tp_area @0x0147f300`**：在已启用未关联（`connected=False`）态下，共已接收 `9` 帧（`dst0_hp[@0x0147f320] = 0x48`），而 **`rx0_tp[@0x0147f30c] == rx1_tp[@0x0147f318] == rx3_tp[@0x0147f31c] == 0x12`**（全部按 `2 * (dst0_hp / 8)` 精确 1:1:1:4 同步推进）；`rx2_tp[@0x0147f338] = 0`（无数据帧）。
+- **`rx_ring[0/1/3].hw`（38 字）34/34 静态逐位一致**：对比 `s_rx0_hw`（`0x015189f8`）、`s_rx1_hw`（`0x01518b28`）、`s_rx3_hw`（`0x01518d88`）与 Boot 76 日志，全部 **34/34 静态配置字 100% 逐位相等**；仅 4 个运行期动态字不同：`rx0`（`+0x3c=00220020` vs `00060004`, `+0x40=0x12` vs `0x36`）、`rx1`（`+0x38=1` vs `0`, `+0x3c=002a0028` vs `003e003e`, `+0x40=0x12` vs `0`, `+0x94=0x18` vs `0x40`）、`rx3`（`+0x3c=002a0028` vs `003e003e`, `+0x40=0x12` vs `0`, `+0x94=0x18` vs `0x40`）。
+- **验证命令与边界**：
+
+```sh
+python3 tools/wifi-umac90-h2-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h2_umac90_report.json
+```
+
+### 25.3 已证实 / 推断 / 仍未知
+
+- **已证实**：(1) H2 实测 Android `[0x014052a0]=0x01569568`（`+0xc=0`）且 `0xe09030a4=0x3f`（`bit0=1`），`u_0000/c000/f000` 匹配 `0x018d2ef0`/`0x018d3f88`；(2) 未关联闲置 Android 上 `rx0_tp == rx1_tp == rx3_tp == 0x12` 与 `dst0_hp=0x48` 精确按 `2×帧数` 同步推进；(3) macOS Boot 76 的 `rx_ring[0/1/3].hw` 全部 **34/34** 静态字与 Android 运行态 100% 逐位一致。
+- **推断**：既然 `rx_ring[0/1/3].hw` 静态配置、`0xe094xxxx` 主控制字（88 + 38）及 SMMU 均与 Android 一致，`rx1_tp`/`rx3_tp` 不写回的原因要么在 macOS `0xe090xxxx`/`0xe095xxxx`/Q6 SRAM 某控制字不同（尚未从 macOS 实机读回），要么在主机侧未建环/不同协议参数（`CE4_SRC BAR0 32 vs QMI 256`、`REO2SW5..8`、`pcss recovery req 55` 等）。
+- **仍未知**：macOS 启动态下 `0xe09030a4` 与 `[0x014052a0]` 实值，以及 Boot 75/76 `q6dump hram` 剩余非 IOVA 簇 `#08/#25/#27/#28` 与 `CE4`/`REO2SW5..8`/`0xe090xxxx`/`0xe095xxxx` 在 `amss20.bin` 中的确切写法。
