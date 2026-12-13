@@ -1591,3 +1591,38 @@ python3 tools/wifi-boot78-h4-compare.py --selftest --check --log ../muyu-private
 python3 tools/wifi-boot78-30diffs-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_30diffs_report.json
 ```
+
+## 43. Q6 `tp_addr` 写回通路、`0x0147f300` 池与 `R0_ST` 预取状态机纯离线闭环（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线静态反汇编与跨启动定量分析（零 `adb`、零重启、零 C++/KC/ESP 改动），由 [`tools/wifi-q6-tp-r0st-xref.py`](../tools/wifi-q6-tp-r0st-xref.py) 自动核验，覆盖 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、Q6 ROM 窗口（`w_c94400`/`w_e54800`/`w_f2c000`/`w_1c20200`）、Android `s_rxhw.bin`/`h_r0_*.bin`/`probe_hram_tp`/`tp_t0`/`s_tp_*` 与 Boots `73/74b-r1/75/76/78` 日志。
+
+### 43.1 `R0_ST`（`R0 + 0x0c`）硬件预取 FIFO 状态机定量闭环
+
+- **精确硬件公式与 FIFO 参数**：所有 RXDMA 源环的 `R0_ST` 均满足 `lo16 = (HP - PF_PTR) mod RING_SIZE`（未预取字数）与 `hi16 = (RING_SIZE - ENTRY_SIZE) - lo16`（恒有 `hi16 + lo16 == RING_SIZE - ENTRY_SIZE`）。Android `h_r0_rx2m0.bin`（`size=0x2000`, `st=0x00201fde`）与 `h_r0_rx4m0.bin`（`size=0x0800`, `st=0x002007de`）同 Boot 73/76 一致，证实硬件预取 FIFO 深度为 **`0x20` 字（16 项）**、半满补取水线为 **`0x10` 字（8 项）**，并由 `0xe0944078` bit 0 门控。
+- **跨阶段与跨 4 次启动证实硬件主动消费并续取 `rx1`/`rx3`**：
+
+| 采样点 / 启动 | 消费帧 (`dst0_hp/8`) | `rx0_tp` / `rx1_tp` / `rx3_tp` | `rx1` (`hp`, `st`, `misc`) | 推算 `PF_PTR` / FIFO 存量 (`in_fifo`) | 机理定性 |
+| --- | ---: | --- | --- | --- | --- |
+| `boot76/78` `post-wmi-ready` | `0` | `0 / 0 / 0` | `0x18, 00260018, 80c0` | `PF=0, in_fifo=0` | `4078=0x20` 预取器关闭 |
+| `boot76/78` `post-htt-srng` | `0` | `0 / 0 / 0` | `0x18, 003e0000, 80c0` | `PF=0x18, in_fifo=0x18` | `4078=0x21` 使能即预取全部 12 项（同 Android） |
+| `boot73` (`step 637`) | `4` | `0x08 / 0 / 0` | `0x20, 00360008, 80c0` | `PF=0x18, in_fifo=0x10` | `IDLE` 下仍现 `rx1_tp=0` |
+| `boot75` (`line#845`) | `21` | `0x2a / 0 / 0` | `0x3e, 003c0002, 8040` | `PF=0x3c, in_fifo=0x12` | 越过 `0x18` 多续取 `+0x24` 字（第 30 项未取） |
+| `boot74b-r1` (`line#845`) | `24` | `0x30 / 0 / 0` | `0x3e, 003e0000, 8040` | `PF=0x3e, in_fifo=0x0e` | 越过水线补齐第 31 项 |
+| `boot76` (`line#845`) | `27` | `0x36 / 0 / 0` | `0x3e, 003e0000, 8040` | `PF=0x3e, in_fifo=0x08` | 全部 31 项均已进入 FIFO |
+
+- **结论**：`post-wmi-ready → post-htt-srng` 的 `00260018 → 003e0000` 属 `100%` 正常预取行为，且 Boot 75 `PF_PTR=0x3c` 直接量化证明 RXDMA 硬件内部消费者指针确已沿 `rx1`/`rx3` 前进并触发跨半满续取。
+
+### 43.2 `HAL_SRNG` 全虚表（`44` 槽）、`tp_addr` 建环/读写链与 `s_rxhw.bin` 920 字逐字对平
+
+- **`0x0141d000..bc` 全 `44` 槽与 ROM/RAM 指令链**：扫描证实 `HAL_SRNG` 虚表含 `44` 个非零函数指针（`41` ROM + `3` RAM 补丁 `0x014c604c`/`0x014c609c`/`0x014c602c`）。`w_c94400:0x01c9488c` 经 `0x01e43ff0` 分配 4 B 影子槽并清 0（RAM `16` 处 + ROM `0x01c944dc`）；`0x014c602c → 0x01f2c348` 经 `0x01e4689c`（`MSB=0x10`）写 `R0+0x1c/20`（`TP_ADDR`）、`+0x3c=0`、`R0+0x10 bit15` 及 `0x01e54c98`（`+0x30/+0x34`）。全 `HAL_SRNG` 对 `*tp_addr` 的唯一软件写点为 `w_e54800:0x01e54ee4`（仅复位清 `#0`），`0x01e55570` 仅只读并缓存至 `srng+0x6e`。
+- **`s_rxhw.bin` `920/920` 字、18/18 `R0` 与 `rx3buf`/`dst0` 对平**：Android `s_rxhw.bin`（3,680 B = `920` 字）与 Boot 76 `q6dump rxhw` 逐字比对仅见 `38` 处运行态指针/锁或宿主 IOVA/MSI 差异，**`0` 处静态配置差异**；`rx0`/`rx1`/`rx3` 全部 `18/18` 非洞 `R0` 字逐位相等，且 Boot 76 `rx3buf[0..11]`（`0x00000061`, `+0x20=0x1234xxxx`, `W1=0xe0xx0410`）与 `dst0[0..26]`（`0x014a9880..e00`, `W1=0xe1xx0410`）均与 Android 一致。
+
+### 43.3 `0x0147f300..0x0147f33f` 全池、单帧写回实证与未解边界
+
+- **同 32 B 缓存行对照与零批处理单帧写回**：Boot 75/76 `q6dump hram @0147f340 = 0x0147f344` 证实顺序 4 B 分配池，且同一 **32 B SRAM 行（`0x0147f300..1f`）**内非 RXDMA 槽 `0x0147f308=0x14` 与 `0x0147f30c=0x2a/0x36` 均正常写回（排除缓存行/总线一致性故障）；Android `probe_hram_tp -> tp_t0` 证实 **单帧**即触发 `rx0/1/3/dst0` 同步 `+2/+2/+2/+8` 写回（无 `cint0` 4 批门控）。
+- **未解核心与下一步精确诊断目标**：`rx1_tp`/`rx3_tp` 恒为 `0` **仍未解决**；在硬件已续取 `rx1`/`rx3` 且 `R0/ctl/SMMU` 全同 Android 的前提下，下一步最高区分度诊断为读取 Q6 内部 `R2.tp`（`0xe094301c`/`0xe0943054`，由 `amss20.bin` `0x014c5ca4` 转存至 `0x01564ec0`、`0x014c4ad0`/`0x01c20d90` 直接读取，区别于始终返回 0 的 PCIe BAR0 侧读数）以判定“内部 `R2.tp` 已前进而唯独缺 `TP_ADDR` DMA 写回”或“`R2.tp` 未退休”，并复核冷启 `44` 环全集与当前子集差异。
+
+```sh
+python3 tools/wifi-q6-tp-r0st-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6_tp_r0st_report.json
+```

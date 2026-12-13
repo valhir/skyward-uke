@@ -1694,6 +1694,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_q6_tp_r0st_offline"
+name = "Wi-Fi WCN7850 Q6 tp_addr writeback, 0x0147f300 pool & R0_ST FIFO pure-offline closure"
+status = "host-verified"
+sources = [
+  "tools/wifi-q6-tp-r0st-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+]
+findings = [
+  "2026-12-14 (100% pure offline: zero adb, zero reboot, zero C++/KC/ESP changes) verified via tools/wifi-q6-tp-r0st-xref.py --selftest --check.",
+  "R0_ST (R0 + 0x0c) prefetch FIFO model closed across Android & Boots 73/74b-r1/75/76/78: lo16=(HP-PF_PTR)%SIZE, hi16=(SIZE-ENTRY)-lo16, 0x20-word (16-entry) FIFO depth (rx2 0x00201fde, rx4 0x002007de), 0x10-word refill watermark, and 0x00944078 bit-0 enable trigger (post-wmi-ready 00260018 -> post-htt-srng 003e0000); Boot 75 PF_PTR=0x3c (+0x24 words past 0x18) proves RXDMA HW actively consumed and re-prefetched rx1/rx3.",
+  "Full 920-word Android s_rxhw.bin vs Boot 76 q6dump rxhw diff shows 38 runtime-ptr/host-IOVA diffs and 0 static config diffs; all 18/18 non-hole R0 words and rx3buf[0..11]/dst0[0..26] descriptors match Android 1:1.",
+  "HAL_SRNG vtable (0x0141d000..bc, 44 non-zero = 41 ROM + 3 RAM) and Q6 disassembly confirm 0x01c9488c -> 0x01e43ff0 slab allocator (head 0x0147f340=0x0147f344; 16 RAM + 1 ROM callers), 0x01f2c348 + 0x014c602c R0_MISC bit15 & TP_ADDR_MSB=0x10 setup, reset-only SW store at 0x01e54ee4 (=0), and read-only consumer 0x01e55570.",
+  "Within the exact same 32 B Q6 SRAM cache line (0x0147f300..1f), 0x0147f308=0x14 and 0x0147f30c=0x2a/0x36 (even at empty=0) DMA-write cleanly while 0x0147f318/1c stay 0; Android probe_hram_tp -> tp_t0 proves 1-frame (+2/+2/+2/+8) tp_addr writeback without batch gating.",
+]
+next_action = [
+  "rx1_tp=rx3_tp=0 remains unsolved; next discriminating offline/device target is Q6-internal R2.tp (0xe094301c/54, snapshotted by amss20.bin 0x014c5ca4 into 0x01564ec0 and read by 0x014c4ad0/0x01c20d90) to separate retired-R2-vs-blocked-DMA-writeback, plus cold-init 44-ring subset A/B.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
