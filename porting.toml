@@ -1474,6 +1474,28 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_tcl_and_rxdma_rings_offline"
+name = "Wi-Fi WCN7850 pure-offline closure of amss20.bin 0xe0a4xxxx (TCL), global 874-hit 0xe0xxxxxx census, 4 firmware ring tables, and rx1/rx3 consumer paths"
+status = "host-verified"
+sources = [
+  "tools/wifi-tcl-rxdma-rings-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+  "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
+  "Local ../muyu-private-dump/boot75-wifi.log",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-tcl-rxdma-rings-xref.py --selftest --check: matched 24 ELF32 u32 anchors and closed the entire 874-hit / 43-block 0xe0xxxxxx PF_X immext partition in amss20.bin (0xe090..95=360, 0xe0a3=115, 0xe0a4 TCL=45 across 18 clusters / 7 4K pages [seg11=21, seg16=24] strictly TX/TCL, 0xe0b4..bb=257, 0xe0a8/0xe0ac base dispatchers=2 [0x014c79b8/d4], remaining HWIO/SOC/ALU=95).",
+  "Verified all 4 official firmware ring name tables totaling 27 entries (0x014fac08 12 TCL/TQM/WBM rings, 0x014faf70 3 RXDMA/WBM/REO rings, 0x01a4aa80 7 RX_SRC_RING_* entries mapping rx0=RX_SRC_RING_LOCAL_STATUS, rx1=RX_SRC_RING_LOCAL_PKT, rx2=RX_SRC_RING_REMOTE_PKT, rx3=RX_SRC_RING_LOCAL_DESC, rx4=RX_SRC_RING_MONITOR_STATUS, and 0x01a4ab80 5 RX_DEST_RING_* entries mapping dst0=RX_DEST_RING_FW_DEST) alongside Android s_rxhw.bin (0x015189e0, src[0]@+0x18 stride 304, dst[0]@+0x870) and s_tp_a.bin (0x0147f300).",
+  "Disassembled seg7/seg10/seg11/seg16 RXDMA vtable (0x0142245c ref at 0x01692b34 -> 0x01368ee4/9160/8784/91dc/91f4), ring setup/snap/stall/empty-full/HP-TP consumers (0x0189c008..cd60, 0x014c5ca4, 0x014c5e8c, 0x014c627c, 0x018d65f8, 0x018d6ae0, 0x01936dd8), and cross-checked Boot 75/76 logs showing rx0 BAR0 R2 TP stays 0 while SRAM 0x0147f30c advances (0x36->0x06 BAR0 HP wrap in Boot 76) whereas rx1/rx3 pin at hp=0x3e, tp=0.",
+]
+next_action = [
+  "Continue pure-offline reverse engineering of indirect WMAC/RXPCU accesses via memw(mac_handle+#4) (0xe0a8xxxx/0xe0acxxxx offsets +0xc384/+0xcdd4/+0xcc98/+0xa220) or prepare an authorized device test building on the Part 1 host fixes.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
@@ -1503,4 +1525,27 @@ findings = [
 next_action = [
   "Inspect and fix smmuSetup(2) in PianoUsbHost.cpp under MUYU_USBHOST_STANDALONE=1 so PianoUsbHost owns SID 0x40 WB identity bank (under Sm8750SmmuLock) when PianoDwc3 is absent, and handle PM7550BA Type-C MODE_CFG (dual-role / source) when AP owns APID 601.",
   "Re-run Stage 2/3 (piano-usbhost=6 piano-usbhost-a2=1) with USB flash drive to verify H5 No-Op probe and PianoXhciHost device enumeration.",
+]
+
+[[area]]
+id = "bluetooth_wcn7850_sm8635"
+name = "Bluetooth (Sm8750Bluetooth / WCN7850 Hamilton 2.0) for SM8635"
+status = "device-verified"
+sources = [
+  "drivers/soc/bluetooth/README.md",
+  "drivers/soc/bluetooth/BtHw.h",
+  "drivers/soc/bluetooth/HciH4.h",
+  "drivers/soc/bluetooth/QbtTty.c",
+  "drivers/soc/bluetooth/Sm8750Bluetooth.cpp",
+  "drivers/soc/bluetooth/tests/run_host_tests.py",
+]
+findings = [
+  "muyu / SM8635 WCN7850 (Hamilton 2.0) mapped to QUP1 SE2 UART (0x888000, SPI 584 / INTID 616, 3.2 Mbps), TLMM gpio156 (BT_EN), gpio40..43, gpio80 (SW_CTRL), shared PMU rails, and UFS bluetooth_a firmware (hmtbtfw20.tlv 266260 B + hmtnv20.bin 9492 B, build BTFW.HAMILTON.2.0.1-00355-PATCHZ-1.87342.4.134535.5).",
+  "Key fixes landed and verified: gpio156 eGPIO bit 12 enable, cdevsw_add(-24) immediate /dev/cu.BLTH registration with startTransport() deferred to run() after sm8750-bt-delay, and Qualcomm IBS runtime handshake (0xFE/0xFD/0xFC) plus inter-frame IBS stripping before ErhaiBtHciShim/TTY forwarding.",
+  "Host verification passed: 9/9 unit tests under ASan + UBSan via drivers/soc/bluetooth/tests/run_host_tests.py (bt_host, bt_bringup_host, h4_att_mtu_replay, h4_decoder_replay, hci_shim, nvm, sleep_resume_host, uart_irq, firmware_host).",
+  "Device-verified bt-stage3-l5-r3 (sm8750-bt=5 sm8750-bt-delay=10): /dev/cu.BLTH, IOBluetoothFamily, IOUserBluetoothSerialDriver, and bluetoothd initialized cleanly with completions=118, LE-reports=1010, IBS=526(s=254/w=254/a=18/txW=18/txA=254), resyncs=0, oversized=0, TX-timeouts=0.",
+  "Device-verified bt-stage3-l5-interactive (--reset-after 0): Bluetooth headphone pairing and audio playback confirmed working.",
+]
+next_action = [
+  "Optional polish: verify HFP/SCO microphone path, test concurrent WCN7850 Wi-Fi + Bluetooth operation, and shorten or default sm8750-bt-delay.",
 ]

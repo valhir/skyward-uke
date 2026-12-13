@@ -1333,3 +1333,36 @@ python3 tools/wifi-rxdma-outside-95-xref.py --selftest --check \
 python3 tools/wifi-e0a3-e0b4bb-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/e0a3_e0b4bb_report.json
 ```
+
+## 34. `0xe0a4xxxx`（TCL）与全 `874` 处 `0xe0xxxxxx` 收口、官方 RXDMA 环表及 `rx1`/`rx3` 消费通路纯离线闭环（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 触碰），通过 [`tools/wifi-tcl-rxdma-rings-xref.py`](../tools/wifi-tcl-rxdma-rings-xref.py)（`--selftest --check`）校验 `amss20.bin` 全部 `874` 处 `0xe0xxxxxx` `PF_X` `immext`、`0xe0a4xxxx`（TCL）、`4` 张官方固件环表（`27` 环）、`s_rxhw.bin` 152B/MAC 结构及 Boot 75/76 `R2 TP` 日志。
+
+### 34.1 全局 `874` 处 `0xe0xxxxxx` 分区与 `0xe0a4xxxx`（TCL）全量收口
+
+全 `amss20.bin` `PF_X` 段共检出 **`874` 处 `0xe0xxxxxx` `immext`（`43` 个 `64 KiB` 块）**，全部分区严格加总闭环：
+
+| 分区 | `immext` 数 | 说明 |
+| --- | --- | --- |
+| `0xe090..0xe095` | `360` | §31/§32 已闭环 UMAC/RXDMA/RXOLE 域 |
+| `0xe0a3xxxx` | `115` | §33 已闭环 WBM/REO 域（`28` 簇） |
+| `0xe0a4xxxx` (TCL) | `45` | **本节闭环**：`18` 簇 / `7` 个 `4 KiB` 页（`seg11` `21`、`seg16` `24`），纯属 TX/TCL 控制/状态与 `R2`（`0x014c68f4`、`0x01888fb4/931c`、`0x018d80a4`） |
+| `0xe0b4..0xe0bb` | `257` | §33 已闭环 PMM/GDSCR（`212`）+ CXC COEX（`45`） |
+| `0xe0a8` / `0xe0ac` | `2` (`1+1`) | 仅 `0x014c79b8`/`0x014c79d4` 两处基址分派，证明 WMAC/RXPCU 访问**均经 `memw(mac_handle+#4)` 间接读写** |
+| 其余（`HWIO`/SOC/CMEM/ALU） | `95` | `0x018c3ce8`（`0xe0000000` `'HWIO'`）及总线/位掩码常量 |
+
+### 34.2 官方 `4` 张固件环名表（`27` 环）、`s_rxhw.bin` 结构与 `rx1`/`rx3` 消费通路
+
+- **`4` 张高通官方环名表（`1:1` 校验 `27` 项）**：`0x014fac08`（`TCL`/`TQM`/`WBM` `12` 环）、`0x014faf70`（`RXDMA2WBM_REL_RING`/`RXDMA2REO_CMD_RING`/`WBM2RXDMA_DESC_RING` `3` 环）、`0x01a4aa80`（`7` 个 `RX_SRC_RING_*`）及 `0x01a4ab80`（`5` 个 `RX_DEST_RING_*`）。其中主核实测关注的源/目的环精确对应：**`rx0` = `RX_SRC_RING_LOCAL_STATUS`、`rx1` = `RX_SRC_RING_LOCAL_PKT`、`rx2` = `RX_SRC_RING_REMOTE_PKT`、`rx3` = `RX_SRC_RING_LOCAL_DESC`、`rx4` = `RX_SRC_RING_MONITOR_STATUS`、`dst0` = `RX_DEST_RING_FW_DEST`**。
+- **`s_rxhw.bin`（`0x015189e0`, 3680 B）与 `s_tp_a.bin`（`0x0147f300`）1:1 对齐**：`0x015189f8`（`src[0]` 起，偏移 `0x18`，步长 `304` B = 双 MAC × `152` B）与 `0x01519250`（`dst[0]`，偏移 `0x870`）精确映射全部环虚实指针——如 `rx0.m0` (`0x01482910`/`0x0147f30c`/`0xe0943028`/`tp=0x1c`/`0xe0942258`/`cint1=4`)、`rx1.m0` (`0x01484aa8`/`0x0147f318`/`0xe0943018`/`tp=0x3a`/`0xe0942168`/`cint1=8`)、`rx3.m0` (`0x01484bb0`/`0x0147f31c`/`0xe0943050`/`tp=0x12`/`0xe09424b0`/`cint1=8`) 及 `dst0.m0` (`0xe0943074`/`0x0147f320`/`0xe0942690`/`hp=0x48`)。
+- **`seg7`/`seg10`/`seg11`/`seg16` 消费/补环/异常路径**：虚表 `0x0142245c`（`0x01692b34` 引用）提供 `0x01368ee4`（`whal_rxdma_release_ring_leaked`）、`0x01369160`（unpause）、`0x01368784`（flush，经 `memw(r0+#4)+0xa220` 操作 MAC 句柄）及 `0x013691dc/f4`（源/目的环索引器）；配置/监控链由 `0x0189c008..cd60`（`wal_rx_ring_setup_msg_handler`，写入 `0x015189f8/9250` 与 `0xe0943018/50/74`）、`0x014c5ca4`（HWIO 快照）、`0x014c5e8c`（停顿检查 `0xe0b50230` + `0xe09425a0`）、`0x014c627c`（读 `0xe0a370f0/b060`）、`0x018d65f8`（满/空判断）、`0x018d6ae0`（HP/TP 异或判等）与 `0x01936dd8`（`0xe0a3b000/04` → `0xe0943060/64`）闭环。
+
+### 34.3 Boot 75/76 交叉验证与剩余唯一未审计硬件域
+
+- **Boot 75/76 `R2 TP` 行为证实**：`boot76-wifi.log` 与 `boot75-wifi.log` 中 `rx0` 的 PCI BAR0 `R2 TP` 始终读为 `0`（即使 Q6 SRAM `0x0147f30c` 已推进至 `0x36` / `0x2a` 且 Boot 76 上 `rx0` BAR0 `R2 HP` 已回绕 `0x36 → 0x06`），说明 Q6 HWIO 侧才保留真实源环消费进度；而 **`rx1`/`rx3` 则停在 `hp=0x3e, tp[@0147f318/1c]=0`**，直接说明 `rx1`/`rx3` 未曾收到 `1` 笔硬件消费推回。
+- **剩余离线收敛边界**：在全部 **`874`** 处直指 `0xe0xxxxxx` 指令完成闭环分类后，全固件仅剩的未逐行审计硬件访问域已严格收敛为**通过 `memw(mac_handle+#4)` 间接寻址的 WMAC/RXPCU 区域**（即 `0xe0a8xxxx`/`0xe0acxxxx` 上的 `+0xc384`、`+0xcdd4`、`+0xcc98`、`+0xa220` 等，含 `0x01369080` RXPCU bufsize 与 `0x0136fe50` RX Health check 关联偏移）。
+
+```sh
+python3 tools/wifi-tcl-rxdma-rings-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/tcl_rxdma_rings_report.json
+```
