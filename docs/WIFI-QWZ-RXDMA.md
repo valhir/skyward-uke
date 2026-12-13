@@ -1247,3 +1247,35 @@ python3 tools/wifi-boot77-umac-compare.py --selftest --check \
 - **已证实**：macOS `0x009030a4` 为正常 `0x0000003f`、`0xe093` 与 `0xe095` 100% 正常一致；真正只剩上表 **9** 处差异字，集中在 `0xe0903084`/`0xe090c00c`/`0xe090f008` 与 RXOLE `0xe091/0xe092`。
 - **推断**：`0x00921000/4000`（`0x00231020→0x00231080`）与 `0x0092123c`（`0x00610070→0x00610073`）共出于 `amss20.bin` `0x01888798` 函数的参数分流（`r1=0` vs `r1=2`），而 `0x00903084`/`0x0091f014`/`0x00921088` 可能直接对应某项尚未发送或不同值的 WMI/HTT 配置。
 - **仍未知**：上述 9 处差异各自在 `amss20.bin` 与 `qca_cld3_kiwi_v2.ko` 中的精确触发源头，以及 `clkvote`/`clkobj` 在 RDDM 下的 `byte[+0xc]` 运行值——下一步应**先纯离线反汇编与全链追踪这 9 处**，暂不上机。
+
+## 31. Boot 77 全部 9 处 UMAC/RXOLE 差异纯离线闭环与 `kStockLive[13]` 错配发现（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零驱动 C++ / KC 改动），通过 [`tools/wifi-boot77-9diffs-xref.py`](../tools/wifi-boot77-9diffs-xref.py)（`--selftest --check`）交叉核验 `amss20.bin`、Android H2/H3/`s_14052a0_obj.bin`/`s_pdev0-1.bin`、主机 `kprobe_*.txt`、`WifiWmi.h` 与 `boot77-wifi.log`。
+
+### 31.1 全部 9 处寄存器差异的固件与主机闭环表
+
+经 [`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 全量检索确认，Android 主机对以下 **9 个 BAR0 偏移写入数为 `0`**，全部均由 `amss20.bin` Q6 固件写入：
+
+| BAR0 / VA | Android | macOS B77 | `amss20.bin` 写点 / 虚表槽 | 因果来源与 SRAM / `kprobe` 实证 | 对 `rx1_tp`/`rx3_tp` 影响 |
+| --- | --- | --- | --- | --- | --- |
+| `0x00903084` | `0x00007fff` | `0x00000000` | `seg10@0x0141a82c`→`0x014be69c` | Error IRQ 使能掩码写进 `0xe0903084` 与 `[0x014052a0][0]`（`s_14052a0_obj.bin[0]=0x7fff`）；Boot 77 状态 `0x00903080==0` 无待清错误 | 非写回门控（无错误） |
+| `0x0090c00c` | `0x00000000` | `0x00004000` | `0x018d3fc8..d4` `setbit(#14)` | UMAC 冷启无条件置位（0 处 RAM 清零指令） | 非主机门控（冷启常置） |
+| `0x0090f008` | `0x00000000` | `0x00000008` | `0x018d3fac..d0` `memw=#8` | UMAC 冷启无条件置 `8`（0 处 RAM 清零指令） | 非主机门控（冷启常置） |
+| `0x0091e00c` | `0x000be008` | `0x000be009` | `0x0141a21c`→`0x018d45f0` / `0x0141a220`→`0x01366b24` | 双 OS 均发 `HTT 0x15` 置 `bit0=1` 与 `+476=1`；`0x01366b24` 于双 MAC idle/suspend 清 `bit0` | 状态差异（macOS 处于扫前活跃态） |
+| `0x0091f014` | `0x000000d4` | `0x00000000` | 全镜像 0 条 `u32` 指针；7 处 `0xe091f000` `immext` 均不写 `+0x14` | `r91_f000` 其余字（含 `f038/3c=1/1`）全一致；Android 运行态计数 `0xd4` vs Boot 77 扫前 0 帧 | 硬件只读/统计计数 |
+| `0x00921000` | `0x00231080` | `0x00231020` | `0x0141a2a0`→`0x0188842c`（`0x01888488..90` VLIW `asl`/`cmp`/`#128`） | Boot 77 `l6pre=0xf6f3bf` 置位 `kPreNoMonStatusRxSel`（bit13），跳过 `HTT 0x0c ring_id=1`（`w0=0x801010c`） | 已在前期启用 `mon_status` 启动排除单因 |
+| `0x00924000` | `0x00231080` | `0x00231020` | 同 `0x0188842c` | MAC1 对称跳过 `HTT 0x0c ring_id=1`（`w0=0x801020c`） | 同上已排除 |
+| `0x00921088` | `0x00000fff` | `0x00000aaa` | `0x0141a2ac`→`0x01367878` | 同上 `HTT 0x0c ring_id=1`（`mon_status`）掩码更新跳过 | 同上已排除 |
+| `0x0092123c` | `0x00610073` | `0x00610070` | `0x0141a1d4`→`0x01888754`（`+52`=`r1`，`+68`=`r2`） | `0x00921240==4` 在双 OS 均成立（证明 `0x01888754` 均已执行）；Android 传 `r1=2`（`s_pdev0/1.bin +52=2`）vs Boot 77 传 `r1=0`（见下节） | 非 `tp` 门控（Boot 58c–66 用 `cfg[13]=2` 仍停 `tp=0`），但属必修 802.3 decap 错配 |
+
+### 31.2 新发现主机错配：`WifiWmi.h` `kStockLive[13]` 误采自 Android `con_mode=4` 首轮初始化
+
+- **两轮 `WMI_INIT` 仅差 1 字**：重建 `kprobe_wmi_init_full.txt` 全部 2 条 `cmd=0x1`（`len=372`，`93` 字），Init #1（L331，`con_mode=4` FTM/Monitor）与 Init #2（L998，`con_mode=0` Mission）在全部 93 字中 **仅 `w[22]`（`wmi_resource_config[13]` `rx_decap_mode`）不同**：Init #1 为 `0`（`RAW`），Init #2 为 `2`（`ETHERNET`）。
+- **错配源头定位**：[`drivers/soc/wifi/PianoWifi/WifiWmi.h`](../drivers/soc/wifi/PianoWifi/WifiWmi.h#L511-L513) 中的 `kStockLive[83]` 逐字等同 Init #1（即 **`kStockLive[13] = 0`**），导致 Boot 77（`piano-wifi-wmiinit-ext=0x10`）将 `rx_decap_mode=0` 发给固件并经 `0x01888754(r1=0)` 写入 `0x0092123c = 0x00610070`；而 Android 正式 Mission 态经 `Init #2` 传入 `r1=2`（`s_pdev0/1.bin +52 = 2`），写入 `0x00610073`。
+- **附加静态缺口记录**：[`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h#L690-L699) `httBuildRxSelectionMonStatusKiwi` 发送 `ring_id=1` 时略去了 `kHttRxSelDropThreshValid`（`1<<27`）与 `w11=0x20`（Android `kprobe_cold_init.txt` 为 `w0=0x801010c/20c`、`w1=0x580`、`w11=0x20`），而 `ring_id=0` `httBuildRxSelectionKiwi` 已逐位一致。
+- **阶段结论与全局收敛**：计入早先已闭环的 `88` 字 `0xe094xxxx` RXDMA 控制字与本次 `275` 字 H2/H3 UMAC/RXOLE 字，**整个 `0xe090..0xe095` 空间共 `363` 个已审计安全 BAR0 字现已 100% 闭环解释**，不存在任何悬而未决的控制寄存器差异能解释 `0x0147f318/1c == 0`。
+
+```sh
+python3 tools/wifi-boot77-9diffs-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_9diffs_report.json
+```

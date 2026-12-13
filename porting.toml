@@ -1399,6 +1399,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot77_9diffs_offline"
+name = "Wi-Fi WCN7850 Boot 77 9-diff pure-offline UMAC/RXOLE closure and kStockLive[13] mismatch discovery"
+status = "host-verified"
+sources = [
+  "tools/wifi-boot77-9diffs-xref.py",
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/boot77-wifi.log",
+  "Local ../muyu-private-dump/android-umac90-h2-20261213/",
+  "Local ../muyu-private-dump/android-rxole-h3-20261213/",
+  "Local ../muyu-private-dump/android-halmac-4090-20261213/",
+  "Local ../muyu-private-dump/android-baseline-20261213/",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+]
+findings = [
+  "2026-12-14, 100% pure-offline closure of all 9 Boot 77 register differences across 0xe090/91/92 verified by python3 tools/wifi-boot77-9diffs-xref.py --selftest --check (zero adb, zero reboot, zero driver/KC edit): kprobe_mmio_init.txt has 0 host BAR0 writes to all 9 offsets; 24 amss20.bin ELF32 vtable/instruction anchors + SRAM captures close all 9 diffs, completing 363/363 audited safe BAR0 words across 0xe090..0xe095 with zero remaining control-register culprit for rx1_tp=rx3_tp=0.",
+  "Closed 8/9 as non-blocking or previously excluded: 0x00903084 is error IRQ mask 0x7fff written alongside [0x014052a0][0] (0x014be69c, s_14052a0_obj.bin[0]=0x7fff, Boot 77 0x00903080==0 no error); 0x0090c00c (0x4000) and 0x0090f008 (8) are unconditional cold UMAC init writes (0x018d3fac..d4, 0 RAM clearers); 0x0091e00c bit0 (0xbe008 vs 0xbe009) reflects dual-MAC idle/suspend clear (0x01366b24) after common HTT 0x15 FISA enable (0x018d45f0, s_pdev0/1 +468=0x1f +472=0xffffffff +476=1); 0x0091f014 (0xd4 vs 0) has 0 direct references across amss20.bin (0 u32 ptrs, 7 immext hits write +04/08/18/1c/20/30 only, hardware runtime counter); 0x00921000/4000 (0x231080 vs 0x231020) and 0x00921088 (0xfff vs 0xaaa) come from l6pre=0xf6f3bf skipping HTT 0x0c ring_id=1 mon_status (0x0188842c + 0x01367878, already tested enabled in prior boots without fixing rx1_tp=0).",
+  "Closed 0x0092123c (Android 0x00610073 vs macOS 0x00610070, with 0x00921240==4 on both proving 0x01888754 ran on both) and uncovered a real host bug: Android kprobe_wmi_init_full.txt Init #1 (FTM con_mode=4, cfg[13]=0 RAW) and Init #2 (Mission con_mode=0, cfg[13]=2 ETHERNET) differ in only 1 of 93 words; WifiWmi.h kStockLive[13]=0 copied Init #1, causing 0x01888754(r1=0) vs Android Mission r1=2 (s_pdev0/1.bin +52=2). While not the root cause of rx1_tp=rx3_tp=0 (Boots 58c-66 sent cfg[13]=2), fixing kStockLive[13]=2 and WifiDp.h::httBuildRxSelectionMonStatusKiwi (w0 bit27 + w11=0x20) is needed for Mission parity.",
+]
+next_action = [
+  "Pure offline next step: update kStockLive[13]=2 in WifiWmi.h (plus tools/wifi-rxdma-g-offline-xref.py) and httBuildRxSelectionMonStatusKiwi if desired, and shift reverse-engineering outside 0xe090..0xe095 to amss20.bin Q6 SRAM/L2 DMA tp_addr writeback paths targeting 0x0147f318/1c and un-sent Android Run 1 WMI/HTT consumers (0x4034 DBR, 0x1d01f/0x4003 params, 0x5008).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
