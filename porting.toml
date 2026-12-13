@@ -1120,5 +1120,25 @@ findings = [
   "Mapped all 88 RXDMA HAL vtable slots (0x0141a1c0..0x0141a31c, filtering out overlapping Root-PD seg2/seg3): 12 RAM overrides + 16 captured ROM (rom_01e54800.asm) + 1 NULL + 59 uncaptured ROM, with the core RXDMA HW attach ([0x0141a1c0]=0x01e53898) and HTT 0x0c handler (0x0191a32c copying W2..W14 -> 0x01e5440c/0x01e542d0) concentrated in 0x01e53800..0x01e54800 (4 KiB, 28 slots) and ring-config/mask helpers (0x012874f8..0x01288438) in 0x01287200..0x01289100 (~8 KiB, 14 slots).",
 ]
 next_action = [
-  "Choose next step: (D2, recommended first, zero reboot, 3 read-only Android athdiag reads totaling ~12 KiB) capture ROM windows 0x01e53800..0x01e54800 (4 KiB) and 0x01287200..0x01289100 (2x4 KiB) to expose RXDMA HW init [0x0141a1c0]=0x01e53898 (the remaining 11 ctl words) and HTT 0x0c HW writers 0x01e5440c/0x01e542d0; or (B, single macOS diagnostic boot) read back macOS 0x944000..9c and 0x945500..74 against the 88-word Android baseline.",
+  "Done in D2 below (wifi_wcn7850_q6rom_rxdma_vtable).",
+]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_rxdma_vtable"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-rxdma-rom-xref.py",
+  "Local ../muyu-private-dump/android-q6rom-rxdma-20261213/",
+]
+findings = [
+  "2026-12-13, Candidate D2 controlled read-only Q6 ROM capture on rooted Android _a via mem_type=0x25 (8 reads totaling 23,168 B: probe_hi, w_1e52600 4608B, w_1e53800 4096B, w_1287200 4096B, w_1288200 4096B, w_1267200 5632B, w_1c1f400 512B, probe_hi_end; all rc=0, zero hard/soft alerts, zero SSR, wifi_ok=True, probe_hi==probe_hi_end==40e9ebcc1ebd3380..., /data/local/tmp/athdiag removed, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; archived privately in ../muyu-private-dump/android-q6rom-rxdma-20261213/ and disassembled cleanly into scratch/q6rom_d2/ without modifying scratch/q6rom/).",
+  "Closed 88/88 (100%, MISSING=0) of 0x0141a1c0..0x0141a31c (tools/wifi-rxdma-rom-xref.py --selftest/--check): 12 RAM overrides + 16 Round-1/2 ROM + 59 D2 ROM (5,759 insns across 6 files) + 1 NULL (+0x0cc). Among the 75 ROM slots, 67 carry standard 12B patch trampolines (covering the 83-slot RXDMA HAL vtable 0x0141a1c0..0x0141a308), 3 are direct leaf helpers in w_1c1f400 (+0x038/+0x090/+0x120), and 5 (0x0141a30c..0x0141a31c) form the adjacent 5-slot direct-ops struct referenced via 0x0141a314.",
+  "Corrected D1 pre-capture hypothesis on 0x0191a32c: ELF strings and D2 ROM prove 0x0191a32c ('wal_rx_fse_msg_handler' @0x01a5b02d -> 0x01e5440c/0x01e542d0) is FST/FSE (HTT 0x12) programming RXOLE 0xe091e058../0xe09270d4 only, whereas the true HTT 0x0c handler is 0x0189c800 ('wal_rx_ring_setup_msg_handler' @0x01a5b044) calling 0x01288438 -> RAM override [0x0141a2b0]=0x013665d8 (and [0x0141a2a0..2ac], whose ROM/RAM bodies write RXPCU 0xe0921xxx/0xe0924xxx/0xe0929xxx) followed by 0x0136fa90(pdev, 0xc, 0).",
+  "Closed rx3 0x1234 marker & 4054/4078/wmac helpers: wal_rx_ring_setup (0x0189c79c) calls [0x0141a288]=0x01e54c40 -> [0x0141a1fc]=0x01e5416c(buf, 0x80) stamping memh(+0x22..+0x72)=0x1234 and memb(+0)=0x61 on every 0x80B rx3 buffer (matching 24/24 live Android s_hcram_rx3_dst0.bin buffers); [0x0141a204]=0x01e5426c clears 0xe0944054 bit0; [0x0141a2b4]=0x0128894c mirrors 0xe0944078 bit0 -> 5538/6738 bit1 without touching bit5; [0x0141a1c0]=0x01e53898 writes per-MAC WMAC (0xe0500000/0xe0800000) +0xc064/+0xc068, disjoint from 0xe094xxxx.",
+  "Exhaustive 0xe094xxxx audit across all 5,759 D2 instructions (both positive and negative signed immediates) plus all indirect offsets proved ZERO writers in amss20.bin WLAN-PD, the 88/88 RXDMA HAL vtable, or stock host drivers for the remaining 10 ctl words (405c/4084/4088/4090 non-bit16/4094/409c/5550/6750/5564/5568), 4078 bit5, or the 14 MASK_35BIT words -> hardware reset / fixed early chip defaults, not host WMI/HTT-configurable; 0xe0944090 bit16 (0x017a48c8/0x01369bd8, 0x60a3f -> 0x70a3f) is the sole software-toggled bit among those 11 registers.",
+]
+next_action = [
+  "Await user approval for Candidate B (single opt-in macOS diagnostic boot): read back BAR0 0x944000..9c and 0x945500..74 against the 88-word Android baseline (specifically checking 0x944090 bit16 = 0x70a3f vs 0x60a3f) and sample rx0/rx1/rx3 R0+0x10 RING_MISC bit7 (SRNG_IS_IDLE) across WMI_INIT and HTT 0x0b/0x0c setup stages.",
 ]
