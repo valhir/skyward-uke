@@ -1341,6 +1341,24 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_h3_rxole_umac_readonly"
+name = "Wi-Fi WCN7850 Candidate H3 zero-reboot Android read-only capture of RXOLE (0xe091/92), 0xe093, and 0xe095 baselines"
+status = "device-verified"
+sources = [
+  "tools/wifi-rxole-h3-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-rxole-h3-20261213/",
+]
+findings = [
+  "2026-12-13, Candidate H3 zero-reboot read-only Android athdiag capture (18 reads totaling 1,416 B across mem_type=0x0c and 0x25; enabled/unconnected Android state wifi_ok=True connected=False; all rc=0, zero hard/soft alerts, probe_hi==probe_hi_end==40e9ebcc1ebd3380..., h_probe==h_probe_end==0x09249249, /data/local/tmp/athdiag removed, slot=_a, macos_esp unchanged pre/post at 412e9bad4598214b78bfe3271d71d691b9680f7bc3db6f379313203099864a3f; archived privately in ../muyu-private-dump/android-rxole-h3-20261213/ and verified by python3 tools/wifi-rxole-h3-xref.py --selftest --check).",
+  "Captured and classified all 14 non-sentinel blocks across RXOLE (0xe091/0xe092), 0xe093, and 0xe095: r91_0000==r91_3000 (9h/3z/4nz: +00=0x781f0734, +08=0x7ffe0002), r91_e000 (8h/1z/7nz), r91_f000 (0h/10z/6nz), r92_1000 vs r92_4000 (13h/1z/18nz each, matching everywhere except 14 per-MAC routing words +0x10..+0x60: MAC0 0xd9 vs MAC1 0xdd), r92_1080 (11h/1z/20nz incl 0x09249249 masks), r92_1200 (17h/7z/8nz), r93_9000 (0h/3z/13nz), r93_a000==r93_b000 (0h/8z/8nz: +08/+0c=0x6590), r95_4000 (0h/20z/12nz), and r95_a500[0..15]==r95_c000 (+00=0x3d1, +20=0xffffffff, +28=0x4000015).",
+]
+next_action = [
+  "With Android baselines complete across 0xe094, 0xe090, 0xe091/92 (RXOLE), 0xe093, and 0xe095, plan one minimal read-only macOS diagnostic boot (Boot 77) dumping 0x00903080..bc, [0x014052a0], and 0xe091/92/93/95 upon user approval.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
