@@ -1164,5 +1164,25 @@ findings = [
   "Same-boot rx3.m0 vs rx3.m1 control group settles consumption vs writeback: dst0_hp=0xd8 (27 frames) == rx0_tp=0x36 (27 frames) with 27 valid dst0.m0 descriptors cycling rx3.m0[0..11] 2.25 laps; 12/12 rx3.m0 128B buffers carry HW-written hdr[3]=0x00010000, exact rx1.m0[0..11] low16+W1 cookies, and non-zero frame length/flags (with +0x22 restamped 0x1234 by 0x01e5416c), whereas 12/12 0-frame rx3.m1 buffers remain untouched (hdr[3]=0, s0=12340000/0/0/0, s1=12340000); missing rx1_tp/rx3_tp writeback caps reposts at 31/32 slots (hp=0x3e) and trips line#845 with hal_srng[2]+0x38==0.",
 ]
 next_action = [
-  "Await user approval for zero-reboot read-only Android athdiag check of halmac0/1 (0x01569f50/0x0156a068) and [0x01534928/2c] counters plus offline WMI trigger trace of 0x01a2a4c8/[0x01422bc8] (0xe0944090 bit16), before any single controlled macOS test of 0x00944090 bit16.",
+  "Done in Option E below (wifi_wcn7850_halmac_4090_readonly).",
+]
+
+[[area]]
+id = "wifi_wcn7850_halmac_4090_readonly"
+name = "Wi-Fi WCN7850 Option E 0xe0944090 bit16 / halmac0-1 / [0x01534928-2c] Android read-only parity"
+status = "device-verified"
+sources = [
+  "tools/wifi-halmac-4090-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-halmac-4090-20261213/",
+]
+findings = [
+  "2026-12-13, Option E zero-reboot read-only Android athdiag capture (14 reads totaling 5,924 B across mem_type=0x25 and 0x0c; all rc=0, zero hard/soft alerts, wifi_ok=True, probe_hi==probe_hi_end==40e9ebcc1ebd3380..., h_probe=0x09249249, /data/local/tmp/athdiag removed, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; archived privately in ../muyu-private-dump/android-halmac-4090-20261213/ and verified by tools/wifi-halmac-4090-xref.py --selftest/--check).",
+  "Direct root cause of Boot 76 sole 88-word RXDMA diff (0xe0944090 bit16) proven: live Android reads 0xe0944090=0x00070a3f (bit16=1) alongside [0x015345f8]=0x01569f50 (halmac0) and [0x015345fc]=0x0156a068 (halmac1) BOTH carrying word[1]=0x004a0001 (byte_06=0x4a, bits[2:1]=1) and 0x01369bd8 clear/set counters [0x01534928/2c]=171/169 (with halmac0/1 +0x30 reset counts 98/40), vs Boot 76 byte_06=0x48 (bits[2:1]=0) -> whalReset (0x017a2490) calls 0x01369bd8(hal_mac, 0) maintaining 0x00060a3f.",
+  "Corrected two Boot 76/Plan hypotheses: (1) seg10 [0x01422bc8]=0x01a2a288 / 0x01a2a4c8 is TLMM GPIO 0x39 (0xe2139000, memw(r29+#0xc)=#0x39 at 0x01a2a2dc), NOT wal_pdev+0xe8; (2) [0x014055f8/fc]=0x015699c0/0x01569c88 carries HCRAM pointers at +0xa0 (0x014aa1a0/0x014aa9e0) and +0x1a8=0, proving it is WHAL/RXDMA per-MAC context rather than wal_pdev.",
+  "Exhaustive amss20.bin static audit (all 24 ELF segments) + whalReset ROM callees: ZERO 32-bit pointers to 0x017a48c8 or 0x01369bd8 exist anywhere in amss20.bin, all 5 RAM halmac->byte_06 writers are closed (bits[2:1] 0x017a48dc, bit3 0x017a1f64, bit4 0x017a1f80, bit5 0x017a24f8, bit6 0x01895f48), and all 3 RAM callers of 0x017a48c8 (0x017a15f8/0x017a16a8/0x0189d600) are unit-test paths; disassembled w_1c21100 (0x01c21100..18ff) and w_1e50e80 (0x01e50e80..15ff) have zero 0xe0944080/0xca40 immext hits and do not touch 0xe0944090, wmac+0xca5c, or byte_06 -> Android's byte_06 bits[2:1]=1 setter resides in an uncaptured Q6 ROM path.",
+]
+next_action = [
+  "Await user approval for Candidate F1: offline narrow WMI_INIT/WMI_PDEV_SET_PARAM/whalAttach calls into uncaptured Q6 ROM (e.g. seg10 0x01c2xxxx slots), then minimal zero-reboot read-only Android ROM read to locate the exact halmac->byte_06 bit1 writer and host trigger before any macOS single-variable test of 0x00944090 bit16.",
 ]
