@@ -1101,5 +1101,24 @@ findings = [
   "Observed differences & new Android baseline: (1) Android rx0/rx1/rx3 R0 +0x10 RING_MISC is 0x000080c0 (bit7=1 idle) in both A and B, whereas Boot 74b-r1/75 post-scan/crash is 0x00008040 (bit7=0); (2) Android Q6 HWIO R2 TP (0xe0943000..7c) is real, non-zero, and actively advancing on rx2/rx1/rx0/rx3 (clarifying that macOS BAR0 R2 TP=0 across all source rings including active rx0 is a host BAR0 read artifact); (3) captured new Android baseline regs not yet read on macOS (0xe0944060..9c incl. 4078=0x21, 407c=0x9320e43f, 4080..9c; 0xe0945508..74 incl. 5508=0x01480128, 550c=0x01100008, 5510=0x88, 5548/50=0x7, 5564=0x10000, 5568=0x1).",
 ]
 next_action = [
-  "Choose next step: (D1, offline first) reverse-engineer writers/semantics of the newly captured Android ctl regs (0xe0944078..9c, 0xe0945508..68) in amss20.bin and captured Q6 ROM windows; then (B, opt-in single macOS diagnostic boot) read macOS 0x944060..9c and 0x945508..68 to diff directly against the Android baseline.",
+  "Done in D1 below (wifi_wcn7850_rxdma_ctl_offline_re).",
+]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_ctl_offline_re"
+status = "host-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-rxdma-ctl-xref.py",
+]
+findings = [
+  "2026-12-13, Candidate D1 pure offline RE of all 88 Android-captured RXDMA control words (h_ctl4000 8w + h_ctl4040 24w + h_ctl5500 32w + h_ctl6700 24w), R0+0x10 RING_MISC bit7, and the 88-slot amss20.bin RXDMA HAL vtable 0x0141a1c0..0x0141a31c (zero adb/device contact, zero driver/KC edits; tools/wifi-rxdma-ctl-xref.py --selftest and --check passed).",
+  "Closed 77/88 control words offline: 7 unmapped HWIO holes (0xdeadc0de at 4040..50, 4070..74), 25 steady-state zeros, 13 Boot-75-verified + MAC1-mirrored words, 16 newly RAM-proven non-zero words, 14 uniform 35-bit masks (0x0007ffff/0x0000ffff x 7 pairs), and 2 QDSS trace-bus event selectors (407c/4080 via 0x01a24700 case 0x26). Only 11/88 remain in uncaptured ROM or HW reset (405c, 4078 [bit0 proven via 5538=2, bit5 uncaptured], 4084, 4088, 4090 [bit16 toggled by 0x017a48c8/0x01369bd8, rest uncaptured], 4094, 409c, 5550, 6750, 5564, 5568).",
+  "Proved exact firmware formulas matching live Android HWIO bit-for-bit: (1) 5508/0c/10 & 6708/0c/10 (0x01480128/0x01100008/0x88) are computed purely inside Q6 wal_rx_ring_setup (0x0189c638..698) from amss20.bin .data table 0x01401a70 ([0, 0x80, 0x108, 0x120, 0x140] + 8) via [0x0141a280]=0x01e54bf4 -> 0x013665d8 (zero host dependency); (2) 4008/0c/10 (0x01100000/0x90/0) match PianoWifi HTT 0x0c 272B layout; (3) 4064/6c (0x000c00db) match wal_rx_ring_setup idx=2 0x018d6cc8(0x1ff,27,3)=0x036db6db followed by 5 Hexagon VLIW non-.new r3 clears at 0x0189c310..340 (& ~0x07e3fe00); (4) 5548/6748=7 are unconditionally written by 0x018d3328.",
+  "Proved R0+0x10 (RING_MISC) bit7 (0x80) is read-only hardware SRNG_IS_IDLE via seg11 0x014c61d0..278 (software only toggles bit6 SRNG_ENABLE; asserts 0xbc if bit7==0 before enable; polls bit7 up to 40x2us after disable or asserts 0xb6). Because macOS BAR0 reads bit7=1 on dst0 (0x4080c0) and rx4 (0x80c2) in the same snapshot where rx0/rx1/rx3 read 0x8040 (bit7=0, even pre-scan in Boot 74b), macOS internal source rings genuinely stay non-idle.",
+  "Mapped all 88 RXDMA HAL vtable slots (0x0141a1c0..0x0141a31c, filtering out overlapping Root-PD seg2/seg3): 12 RAM overrides + 16 captured ROM (rom_01e54800.asm) + 1 NULL + 59 uncaptured ROM, with the core RXDMA HW attach ([0x0141a1c0]=0x01e53898) and HTT 0x0c handler (0x0191a32c copying W2..W14 -> 0x01e5440c/0x01e542d0) concentrated in 0x01e53800..0x01e54800 (4 KiB, 28 slots) and ring-config/mask helpers (0x012874f8..0x01288438) in 0x01287200..0x01289100 (~8 KiB, 14 slots).",
+]
+next_action = [
+  "Choose next step: (D2, recommended first, zero reboot, 3 read-only Android athdiag reads totaling ~12 KiB) capture ROM windows 0x01e53800..0x01e54800 (4 KiB) and 0x01287200..0x01289100 (2x4 KiB) to expose RXDMA HW init [0x0141a1c0]=0x01e53898 (the remaining 11 ctl words) and HTT 0x0c HW writers 0x01e5440c/0x01e542d0; or (B, single macOS diagnostic boot) read back macOS 0x944000..9c and 0x945500..74 against the 88-word Android baseline.",
 ]
