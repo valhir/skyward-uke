@@ -74,7 +74,9 @@ def u32(buf: bytes | bytearray, off: int) -> int:
     return struct.unpack_from("<I", buf, off)[0]
 
 
-def compare_and_report(log_path: Path, android_dir: Path, quiet: bool = False) -> dict[str, object]:
+def compare_and_report(
+    log_path: Path, android_dir: Path, quiet: bool = False, full_rings: bool = False
+) -> dict[str, object]:
     bufs, row_counts, summaries = parse_q6dump(log_path)
     and_t0 = load_android_hram(android_dir, "hram_t0")
     and_post = load_android_hram(android_dir, "hram_post")
@@ -96,6 +98,7 @@ def compare_and_report(log_path: Path, android_dir: Path, quiet: bool = False) -
     rxhw_base, rxhw_len = RANGES["rxhw"]
     rxhw_buf = bufs["rxhw"]
     rx_entries: list[tuple[str, int, dict[int, int]]] = []
+    full_ring_words: list[tuple[str, int, list[int]]] = []
     for kind, tbl_base in (("rx", 0x015189F8), ("dst", 0x01519250)):
         for idx in range(5):
             for mac in range(2):
@@ -103,8 +106,10 @@ def compare_and_report(log_path: Path, android_dir: Path, quiet: bool = False) -
                 rel = addr - rxhw_base
                 if rel < 0 or rel + 0x98 > rxhw_len:
                     continue
+                words38 = list(struct.unpack_from("<38I", rxhw_buf, rel))
+                full_ring_words.append((f"{kind}{idx}.m{mac}", addr, words38))
                 cols = {
-                    off: u32(rxhw_buf, rel + off)
+                    off: words38[off // 4]
                     for off in (0x20, 0x34, 0x38, 0x3C, 0x40, 0x70, 0x74, 0x90, 0x94)
                 }
                 rx_entries.append((f"{kind}{idx}.m{mac}", addr, cols))
@@ -183,6 +188,17 @@ def compare_and_report(log_path: Path, android_dir: Path, quiet: bool = False) -
                     f"{c[0x3C]:08x}   {c[0x40]:<6x} {c[0x70]:08x}   {c[0x74]:08x}   {c[0x90]:<5x} {c[0x94]:<5x}"
                 )
 
+        if full_rings:
+            print("\n=== Full 38-Word rx_ring / dst_ring .hw Dump ===")
+            for label, addr, words38 in full_ring_words:
+                if not any(words38):
+                    print(f"{label:<8} @{addr:08x}: (all zero)")
+                    continue
+                for row in range(0, 38, 8):
+                    chunk = words38[row : row + 8]
+                    wstr = " ".join(f"{w:08x}" for w in chunk)
+                    print(f"{label:<8} @{addr:08x} [+{row * 4:02x}]: {wstr}")
+
         print("\n=== Q6 athdiag Region Table (0x01561820, 37 entries) vs Static Table ===")
         print(f"{'idx':<5} {'base':<11} {'size':<11} {'name_ptr':<11} comparison")
         for idx, base, size, nptr, status in region_rows:
@@ -201,6 +217,7 @@ def compare_and_report(log_path: Path, android_dir: Path, quiet: bool = False) -
         "summaries": summaries,
         "static_mismatches": static_mismatches,
         "rx_entries": rx_entries,
+        "full_ring_words": full_ring_words,
         "region_mismatches": region_mismatches,
         "allow_entries": allow_entries,
     }
@@ -269,12 +286,15 @@ def run_selftest() -> int:
 
         log_path = d / "synth-wifi.log"
         log_path.write_text("\n".join(lines) + "\n")
-        res = compare_and_report(log_path, d, quiet=True)
+        res = compare_and_report(log_path, d, quiet=True, full_rings=True)
         assert res["row_counts"] == {"hram": 1, "rxhw": 115, "region": 48, "allow": 8}, res["row_counts"]
         assert res["summaries"]["hram"] == (1, 1919, 0)
         assert res["static_mismatches"] == [(0x0147F2E0, 0xDEADBEEF, 0x12345678)], res["static_mismatches"]
         rx0 = dict((lbl, c) for lbl, _, c in res["rx_entries"])["rx0.m0"]
         assert rx0[0x20] == 0x0147F30C and rx0[0x74] == 0x00040000
+        full_map = {lbl: words for lbl, _, words in res["full_ring_words"]}
+        assert len(full_map) == 20 and len(full_map["rx0.m0"]) == 38
+        assert full_map["rx0.m0"][0x20 // 4] == 0x0147F30C and full_map["rx0.m0"][0x74 // 4] == 0x00040000
         assert res["allow_entries"] == [(0, 3, 0x0147F000, 0x0148E000)]
     print("wifi-q6dump-compare selftest: all passed")
     return 0
@@ -285,12 +305,13 @@ def main() -> int:
     ap.add_argument("--log", type=Path, help="PianoWifi wifi.log containing crash: q6dump lines")
     ap.add_argument("--android", type=Path, help="directory containing Android hram_t0_NN.bin / hram_post_NN.bin")
     ap.add_argument("--selftest", action="store_true", help="run built-in synthetic self-test")
+    ap.add_argument("--full-rings", action="store_true", help="print all 38 words of every rx_ring and dst_ring entry")
     args = ap.parse_args()
     if args.selftest:
         return run_selftest()
     if not args.log or not args.android:
         ap.error("--log and --android are required unless --selftest is given")
-    compare_and_report(args.log, args.android)
+    compare_and_report(args.log, args.android, full_rings=args.full_rings)
     return 0
 
 

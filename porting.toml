@@ -982,3 +982,23 @@ findings = [
 next_action = [
   "Offline RE of the specific Boot 75 vs Android HRAM static-mismatch addresses (0x0147f508, 0x0147fe24.., 0x0148013c.., 0x0148035c..) and why rx2.m0 (0x0147f338) along with rx1/rx3 stays 0 in amss20.bin before planning the next targeted fix.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_hram_offline_re"
+status = "host-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-q6dump-compare.py",
+  "tools/wifi-hram-objects.py",
+]
+findings = [
+  "2026-12-13, offline RE only (zero device contact, zero driver/KC changes; wifi-q6dump-compare --selftest, wifi-hram-objects --selftest, and all 6 offline Python audits passed).",
+  "Ring identity table (wifi-q6dump-compare.py --full-rings): confirmed exact BAR0 = Q6_HWIO - 0xe0000000 across all rings; confirmed rx2.m0/m1 (0x99860000/0x99878000, 4096 entries, tp_addr=0x0147f338/33c) are the per-MAC host HAL 14 RXDMA_BUF rings (not refill[2] 0x998a0000), rx4.m0/m1 use host DDR tp shadows (0x9982ee1c/34), and dst2.m0 is host RXDMA_ERR_DST (0x99868000). State-vs-config caveat preserved: Android was 5 GHz associated with traffic while Boot 75 was in 2.4 GHz scan.",
+  "HRAM clustering (wifi-hram-objects.py, 32 clusters): Cluster #14 (0x0148034c.., stride 0x2c, ROM 0x01276b6c -> 0x0137eca0, global 0x01523260 = 'wmi_fwlog') is a debug-log state/config difference (fwlog on in stock), unrelated to RXDMA. Cluster #15 (0x0148013c.., stride 0x2c) carries 0x01d5db38 (set via 0x18b639c <- 0x18b6330 <- 0x18a598c <- 0x18c6d4c) on macOS vs ROM 0x01cb38a0/3d24/2f00 (not in image) on Android. Flag words 0x0147f508/f58c/fca4/fdc0 have no literal RAM xrefs.",
+  "Pollers confirmed: all RAM callers of ROM 0x1c01d2c/0x1c01d20 (msg #0x97 handler 0x1830274, 0x184fe28 loop, and rx_ring +0x60 callback 0x1853748) target rx_ring[2] only; idx1/idx3 consumption is entirely in Q6 ROM (not in image).",
+  "Android procfs reach (static, untested): qca_cld3_kiwi_v2.ko op_type=1 (ath_procfs_diag_read_ext, 0x56800) passes full 32-bit offset pos[31:0] + explicit mem_type pos[59:52] to pld_athdiag_read for Kiwi PCI; in amss20.bin 0x1a2cd0c bypasses the 16-slot allowlist whenever memw(0x1533958)==0 (cleared by 0x18c6fe0, never set in RAM, 0 in Boot 75), so pos=(1<<60)|(0x25<<52)|addr should reach arbitrary mapped Q6 SRAM (0x015189f8/0x01630240) and potentially Q6 ROM (0x01c00000+, incl. line#845 0x1c01bfc), with SSR/bus-hang risk on unmapped addresses.",
+]
+next_action = [
+  "Await user decision: (A, recommended, low risk) Android scan-only HRAM + op_type=1 read of rx_ring.hw/rx_ctxt in connected vs scan-only states; (B, medium risk) chunked Q6 ROM read via op_type=1 mem_type=0x25 starting at 0x1c01bfc/0x1c01d20; (C, offline) trace msg #0x97 poster and rx_ring[2]+0x6c / rx_ctxt+0xaf4 writers.",
+]
