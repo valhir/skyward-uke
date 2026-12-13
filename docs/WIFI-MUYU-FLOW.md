@@ -1101,3 +1101,17 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **`halmac0/1` 实机读数闭环 `0x00944090` bit 16**：`[0x015345f8]=0x01569f50`、`[0x015345fc]=0x0156a068`，两者 `word[1]` 均为 `0x00480001`（`byte_06=0x48`，bits `[2:1]=0`），与 `whalReset`（`0x017a2490`）每次切信道调 `0x01369bd8(hal_mac, (byte_06>>1)&3)` 将 `0xe0944090` 维持在 `0x00060a3f` 完全一致（详见 [`docs/WIFI-QWZ-RXDMA.md` 第 19 节](WIFI-QWZ-RXDMA.md#19-boot-76-macos-vs-android-88-字-rxdma-控制块实机对平与唯一差异-0x00944090-bit-16device-verified)）。
 
 3. **回退验证**：单次 Boot 76 采样后已立即执行 `run.zsh restore`，`macos_esp` 已恢复至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（完整 SHA-256 核对一致），平板已安全停在 Android `_a`（`sys.boot_completed=1`）。
+
+## Boot 77 UMAC H2+H3（0xe090/91/92/93/95）实机只读采样与 9 处精确差集（实机结果）
+
+1. **单次受控构建与镜像归档**：
+   - 持久内核集合归档 `../muyu-build/boot77-umac-h2h3-offline/`：`kernelcollection-persistent.bin` SHA-256 `ddd9af0eb30e3d5c938beb500c93ece77a2c0742ad00e389e2443c126e150678`（`90 entries and 369 private segments`、`0 problem slots`、`com.unixnu.driver.PianoWifi: linked`）。
+   - Boot 77 镜像归档 `../muyu-build/boot77-umac-h2h3/image/`：`esp.img` `9983a840fea50ffe4d38a599606b8543cb994514b846f7f143b2a770b568fd21`、`BOOT.BIN` `88caa057...`；在 Boot 74b 启动参数基础上仅追加 `piano-wifi-q6dump=27 piano-wifi-rxdmadiag=3`（`boot-args.txt` `b7bf5f8d...`）。
+   - 私有日志：`../muyu-private-dump/boot77-xnu.log`（`252,174 B`，SHA-256 `bee11e68...`）与 `boot77-wifi.log`（`106,382 B`，SHA-256 `4bb6e7b0...`）；[`tools/wifi-boot77-umac-compare.py`](../tools/wifi-boot77-umac-compare.py) `--selftest --check --log ../muyu-private-dump/boot77-wifi.log` 全项通过。
+
+2. **实机核心证实项（已证实）**：
+   - **266/275 个安全 UMAC/RXOLE 字在扫前即与 Android H2+H3 逐位一致**：`before-scan` 阶段（`dst0_hp=0`）完整采得全部 `47` 行 / `376` 字，全部 `101` 个硬件洞均按 `0xdeadc0de` 安全跳过；**`0x009030a4` 已读为 `0x0000003f`（`bit0 = 1`，与 Android 完全一致）**，且 **`0xe093` 与 `0xe095` 域 100% 一致（0 差异）**。
+   - **全部精确 9 处差异收敛**：仅 `u_3080+04`（`0x00903084`: `0x00007fff` vs `0x00000000`，关联 `0x013643e4` 掩码检查）、`u_c000+0c`（`0x0090c00c`: `0` vs `0x00004000`，关联 `0x018d3fbc` `setbit(#14)`）、`u_f000+08`（`0x0090f008`: `0` vs `0x00000008`，关联 `0x018d3fb8` `= 8`）、`r91_e000+0c`（`0x0091e00c`: `0x000be008` vs `0x000be009`）、`r91_f000+14`（`0x0091f014`: `0x000000d4` vs `0x00000000`）、`r92_1000+00` 与 `r92_4000+00`（`0x00921000`/`0x00924000`: `0x00231080` vs `0x00231020`，关联 `0x01888798..8828`）、`r92_1080+08`（`0x00921088`: `0x00000fff` vs `0x00000aaa`）和 `r92_1200+3c`（`0x0092123c`: `0x00610073` [`r1==2`] vs `0x00610070` [`r1==0` at `0x01888798`]）。
+   - **扫描完成与写回缺失复现**：Level 6 扫描正常结束（`13` 个 BSS，`after-scan` `dst0_hp=0x000000c0 / tp=0x00000080` 共 24 帧，`rx1_tp=rx3_tp=0` 仍恒 0）；因环境未匹配到目标测试 AP（`step 701` 等待配置超时 `10016 ms`），未触发 `VDEV_START` / RDDM，因此 `fail-state` 0 行且未产出 `q6dump clkvote`/`clkobj`（详见 [`docs/WIFI-QWZ-RXDMA.md` 第 30 节](WIFI-QWZ-RXDMA.md#30-boot-77-实机只读采样umac-h2h3-266275-一致与-9-处精确差集device-verified2026-12-14)）。
+
+3. **回退验证**：单次 Boot 77 采样后已立即执行 `run.zsh restore`，`macos_esp` 已恢复至原 `bt-stage3-l4` 镜像（完整 SHA-256 `4936e8e93a21b593a3203064536305805ebb158a65c2ea9b882b6bfa54c22431` 实机核对一致），平板已安全停在 Android `_a`（`sys.boot_completed=1`）。

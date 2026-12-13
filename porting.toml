@@ -1379,6 +1379,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot77_umac_diag_live"
+name = "Wi-Fi WCN7850 Boot 77 controlled read-only H2+H3 live capture and 9-word diff isolation"
+status = "device-verified"
+sources = [
+  "tools/wifi-boot77-umac-compare.py",
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/boot77-xnu.log",
+  "Local ../muyu-private-dump/boot77-wifi.log",
+]
+findings = [
+  "2026-12-14, controlled single read-only Boot 77 diagnostic run (persistent KC ddd9af0eb30e3d5c..., esp.img 9983a840fea50ffe..., boot-args Boot 74b + piano-wifi-q6dump=27 piano-wifi-rxdmadiag=3) extracted boot77-xnu.log (252174 B) and boot77-wifi.log (106382 B) after returning to Android _a, then immediately restored macos_esp to bt-stage3-l4 (4936e8e93a21b593a3203064536305805ebb158a65c2ea9b882b6bfa54c22431, verified on-device).",
+  "tools/wifi-boot77-umac-compare.py --selftest --check --log ../muyu-private-dump/boot77-wifi.log verified before-scan 47/47 rows (376 words, 101 HWIO holes = 0xdeadc0de), with 266/275 safe words matching Android H2+H3 bit-for-bit: 0x009030a4 already equals 0x0000003f (bit0=1) and 0xe093/0xe095 have 0 diffs, isolating the entire discrepancy to exactly 9 words (0x00903084, 0x0090c00c, 0x0090f008, 0x0091e00c, 0x0091f014, 0x00921000, 0x00921088, 0x0092123c, 0x00924000). Scan finished (13 BSSs, 24 frames, rx1_tp=rx3_tp=0) with no matching AP, so VDEV_START/RDDM did not fire and clkvote/clkobj were not emitted.",
+]
+next_action = [
+  "Perform pure-offline reverse engineering in amss20.bin and qca_cld3_kiwi_v2.ko of the exact 9 differing registers (especially 0x01888798 driving 0x00921000/4000 and 0x0092123c, plus 0x00903084, 0x0091f014, and 0x00921088) before planning any further tablet test.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

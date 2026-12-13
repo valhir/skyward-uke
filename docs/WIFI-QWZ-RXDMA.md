@@ -1213,3 +1213,37 @@ python3 tools/wifi-boot77-umac-compare.py --selftest --check \
 
 - **已证实**：14 组 `*_host` C++ 主机测试（含 [`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 验证 18 块、`376` 字、`275` 读、`101` 洞零误读与 `0xdeadc0de` 填充）、4 组 ASan/UBSan、全套 Wi-Fi Python 审计及比对器 `--selftest --check` 已全部离线通过。
 - **仍未知**：macOS 实机态 `0x00903080..bc`（含 `0x009030a4` bit0）、`[0x014052a0]->byte[+0xc]` 与 `0xe091/92/93/95` 运行值（待授权后执行 `piano-wifi-rxdmadiag=3 piano-wifi-q6dump=27` 单次只读 `Boot 77` 采集并用本比对器闭环）。
+
+## 30. Boot 77 实机只读采样：UMAC H2+H3 266/275 一致与 9 处精确差集（`device-verified`，2026-12-14）
+
+> 边界：单次只读诊断启动 **Boot 77**（`piano-wifi-q6dump=27 piano-wifi-rxdmadiag=3`；KC `ddd9af0e...`，`esp.img` `9983a840...`），采得 `../muyu-private-dump/boot77-xnu.log`（`252,174 B`）与 `boot77-wifi.log`（`106,382 B`），结束后立即执行 `restore` 将 `macos_esp` 恢复至原 `bt-stage3-l4`（`4936e8e93a21b593a3203064536305805ebb158a65c2ea9b882b6bfa54c22431`）并实机核对 SHA-256（Android `_a`，`sys.boot_completed=1`）。
+
+### 30.1 266/275 一致项排除与精确 9 处寄存器差异表
+
+`before-scan` 阶段（`dst0_hp=0`）完整采得 18 块共 `47` 行 / `376` 字，全部 `101` 个洞均匹配 `0xdeadc0de` 跳过。其中 **`266/275` 个安全字与 Android H2+H3 完全一致**——直接证实 **`0x009030a4 = 0x0000003f`（bit0=1）无需修复**，且 **`0xe093` 与 `0xe095` 域零差异排除**；全部差异仅集中于下表 **9** 字：
+
+| 块 / BAR0 | 对应 VA | Android H2+H3 | macOS Boot 77 | 初步定位 `amss20.bin` 线索 |
+| --- | --- | --- | --- | --- |
+| `u_3080` `@0x00903084` | `0xe0903084` | `0x00007fff` | `0x00000000` | `0x013643e4` 检查 `0xe0903080/84` |
+| `u_c000` `@0x0090c00c` | `0xe090c00c` | `0x00000000` | `0x00004000` | UMAC 初始化 `0x018d3fbc` `setbit(#14)` |
+| `u_f000` `@0x0090f008` | `0xe090f008` | `0x00000000` | `0x00000008` | UMAC 初始化 `0x018d3fb8` `= 8` |
+| `r91_e000` `@0x0091e00c` | `0xe091e00c` | `0x000be008` | `0x000be009` | `r91_e000` +0c 位0 状态/门控差 1 |
+| `r91_f000` `@0x0091f014` | `0xe091f014` | `0x000000d4` | `0x00000000` | RXOLE `0xe091f014`（`f038/3c=1/1` 已一致） |
+| `r92_1000` `@0x00921000` | `0xe0921000` | `0x00231080` | `0x00231020` | `0x01888798..8828` 写段 +`0x1080` 模式位 |
+| `r92_1080` `@0x00921088` | `0xe0921088` | `0x00000fff` | `0x00000aaa` | `r92_1080` 掩码 `0xfff` vs `0xaaa` |
+| `r92_1200` `@0x0092123c` | `0xe092123c` | `0x00610073` | `0x00610070` | `0x01888798` `r1==2` 分支 vs `r1==0` |
+| `r92_4000` `@0x00924000` | `0xe0924000` | `0x00231080` | `0x00231020` | 与 MAC0 `0x00921000` 对称 |
+
+- **扫描与 RDDM 状态**：Level 6 扫描完成（`13` 个 BSS，`after-scan` `dst0_hp=0xc0` 共 24 帧，`rx1_tp=rx3_tp=0` 仍复现）；因当前未匹配测试 AP（`step 701` 超时 `10016 ms`），未进 `VDEV_START` / RDDM，故未生成 `fail-state` 与 `q6dump clkvote`/`clkobj`。
+
+```sh
+python3 tools/wifi-boot77-umac-compare.py --selftest --check \
+  --log ../muyu-private-dump/boot77-wifi.log \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_live_report.json
+```
+
+### 30.2 已证实 / 推断 / 仍未知
+
+- **已证实**：macOS `0x009030a4` 为正常 `0x0000003f`、`0xe093` 与 `0xe095` 100% 正常一致；真正只剩上表 **9** 处差异字，集中在 `0xe0903084`/`0xe090c00c`/`0xe090f008` 与 RXOLE `0xe091/0xe092`。
+- **推断**：`0x00921000/4000`（`0x00231020→0x00231080`）与 `0x0092123c`（`0x00610070→0x00610073`）共出于 `amss20.bin` `0x01888798` 函数的参数分流（`r1=0` vs `r1=2`），而 `0x00903084`/`0x0091f014`/`0x00921088` 可能直接对应某项尚未发送或不同值的 WMI/HTT 配置。
+- **仍未知**：上述 9 处差异各自在 `amss20.bin` 与 `qca_cld3_kiwi_v2.ko` 中的精确触发源头，以及 `clkvote`/`clkobj` 在 RDDM 下的 `byte[+0xc]` 运行值——下一步应**先纯离线反汇编与全链追踪这 9 处**，暂不上机。
