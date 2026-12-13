@@ -1788,6 +1788,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot79b_dp_full23_device"
+name = "Wi-Fi WCN7850 Boot 79b device-verified dp-full23=1 + q6peek=1 A/B capture"
+status = "device-verified"
+sources = [
+  "tools/wifi-boot79-q6peek-compare.py",
+  "tools/wifi-boot77-umac-compare.py",
+  "tools/wifi-boot78-h4-compare.py",
+  "tools/wifi-boot-matrix.py",
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Private ../muyu-private-dump/boot79b-xnu.log",
+  "Private ../muyu-private-dump/boot79b-wifi.log",
+]
+findings = [
+  "2026-12-14 executed single controlled Boot 79b capture reusing KC c2e89c50... (esp.img 09ac6ee8..., piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=1 piano-wifi-dp-full23=1) producing boot79b-xnu.log (263,193 B, c07c1371...) and boot79b-wifi.log (114,662 B, 847fdfda...). Immediately executed run.zsh restore back to usb-stage6-ir12-fix (1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7) and verified on Android _a (sys.boot_completed=1).",
+  "dp-full23=1 and CE4=256 activated cleanly on hardware: ce4=256 (vs 32 in Boot 79), DP phase 1 508 writes (vs 485 in Boot 79, adding TCL4 0xa44a68..9c and WBM2SW5 0xa35060..84), and DP phase 2 expanded REO2SW1-8 (0xa384e4..8850), with zero SMMU/MHI/WMI errors.",
+  "Before-scan H2+H3 (267/275, 47/47 zero new diffs vs Boot 79) and H4 (257/287) matched Boot 79; Level 6 scan (13 BSS / 24 frames, step 701 no-AP exit) q6peek after-scan returned bit-for-bit identical r2 @e0943000 (rx1=38/0, rx0=30/0, rx3=38/0, dst0=c0/80) and tp @0147f300 (0x14 / 0x20 / 0 / 0 / 0xc0). All offline checks (wifi-boot79-q6peek-compare.py, wifi-boot77-umac-compare.py, wifi-boot78-h4-compare.py, wifi-boot-matrix.py) pass.",
+  "Conclusive single-variable exclusion: expanding CE4_SRC 32->256 and programming all 23 host DP rings (TCL4, WBM2SW5, REO2SW5..8) does not change rx1_tp=rx3_tp=0. WifiHw.h defaults stay unchanged (dp-full23=0).",
+]
+next_action = [
+  "Pure-offline investigate remaining 4 RXDMA rings seen in q6peek r2 (0xe0943048 hp=0x70/tp=0 and 0xe0943060 0/0 vs Android 0x40/42->40/4c and 0x100/100->128/128) and Q6 ROM rx0 vs rx1/rx3 writeback/gating differences before any next device capture.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
@@ -1841,3 +1866,35 @@ findings = [
 next_action = [
   "Optional polish: verify HFP/SCO microphone path, test concurrent WCN7850 Wi-Fi + Bluetooth operation, and shorten or default sm8750-bt-delay.",
 ]
+
+[[area]]
+id = "battery_charging_sm8635"
+name = "Battery Telemetry & Charging Management (PMIC GLINK BATTMGR / AppleSmartBattery) for SM8635"
+status = "host-verified"
+sources = [
+  "~/muyu-private-dump/os4040/live-fdt.dts",
+  "~/muyu-private-dump/dumpsys-battery.txt",
+  "boards/muyu/board.toml",
+  "drivers/soc/power/README.md",
+  "drivers/soc/power/protocol/BatteryBattmgr.c",
+  "drivers/soc/power/MuyuPowerValues.h",
+  "drivers/soc/power/MuyuChargePolicy.h",
+  "drivers/soc/power/MuyuBattmgrClient.h",
+  "drivers/soc/power/MuyuPowerSource.cpp",
+  "drivers/soc/usb/host/adsp/PmicGlinkUcsi.h",
+  "drivers/soc/usb/host/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
+  "drivers/soc/power/tests/run-host-tests.sh",
+]
+findings = [
+  "Hardware contract verified from live-fdt.dts & dumpsys-battery.txt: qcom,pmic_glink on PMIC_RTR_ADSP_APPS (msm/adsp/charger_pd), pm7550ba@7, smb1393@34/@35, single-cell ~8850 mAh Li-poly (4410 mV / 7963 mAh at 99%, mi,cycle_volt up to 4530 mV, qcom,shutdown-voltage 3150 mV, mi,thermal max 12300 mA).",
+  "Implemented standalone power subsystem under drivers/soc/power/ (BatteryBattmgr.c with QTI undecided fallback and strict write gating on unverified layouts or OPLUS-only properties, MuyuPowerValues.h with current-sign auto-detection and single-cell bounds, MuyuChargePolicy.h with 5% hysteresis charge limit, current cap 500..12300 mA, USB input suspend, and stop restore, MuyuBattmgrClient.h, MuyuPowerSource.cpp publishing AppleSmartBattery / IOPMPowerSource).",
+  "Multiplexed owner 0x800a (BATTMGR) alongside 0x800b (UCSI) and 0x800c (PAN) inside PmicGlinkUcsi.h + MuyuAdspGlink.cpp + PianoUsbHost.cpp (power-only mode piano-usbhost=0 muyu-power=1|2 and combined USB+power mode; default-off muyu-power=0 keeps existing boots inert).",
+  "Host verification passed: drivers/soc/power/tests/run-host-tests.sh (4/4 ASan+UBSan C++20/C11 suites: battmgr_host, power_values_host, charge_policy_host, glink_power_host) and drivers/soc/usb/host/tests/run-host-tests.sh (11/11 USB Host C++ tests + xhci-abi self-test).",
+  "Cross-compilation & kernel collection verified: python3 tools/build collection --output ../muyu-build --inputs ../muyu-inputs compiled PianoUsbHost (18 objects including BatteryBattmgr.o and MuyuPowerSource.o) and linked ../muyu-build/kernelcollection.bin (90 entries, 369 private segments, 0 problem slots, PianoUsbHost 1370 pointers).",
+]
+next_action = [
+  "Device bringup Step 1 (read-only): boot with muyu-power=1 (standalone or alongside piano-usbhost=6) and verify ADSP BATTMGR layout probe (QTI vs assumed), current sign auto-detection, ioreg AppleSmartBattery properties, pmset -g batt, and menu-bar battery icon.",
+  "Device bringup Step 2 (active charging management): boot with muyu-power=2 muyu-charge-limit=80 and verify BATT_CHG_CTRL_LIM hold/resume hysteresis, runtime setProperties (muyu-charge-limit, muyu-charge-ma, muyu-input-suspend), and baseline restore on halt/restart.",
+]
+

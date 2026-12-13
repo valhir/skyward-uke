@@ -1140,3 +1140,14 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **扫描后实时 `tp_area`（无 RDDM 获取）**：`0x0147f308=0x14`、`rx0_tp(@0147f30c)=0x20`（`16` 帧）、`rx1_tp(@0147f318)=0`、`rx3_tp(@0147f31c)=0`、`dst0_hp(@0147f320)=0xc0`（`24` 帧）。
    - **新关键反常——连已工作且写入 `rx0_tp=0x20` 的 `rx0`，其 Q6 HWIO `R2.tp`（`0xe094302c`）亦读 `0`**：`after-scan` 经 `QMI 0x0030 mem_type=0x0c` 在 Q6 侧直读 `0xe0943000..7f` 时，`dst0` 可读 `hp=0xc0 / tp=0x80`，`rx0/rx1/rx3` `R2.hp` 分别推进为 `0x30/0x38/0x38`，但 **`0xe094301c(rx1)`、`0xe094302c(rx0)`、`0xe0943054(rx3)` 全部读为 `0x00000000`**（对比 Android `h_r2_b.bin` 上三者分别为 `0x3c/0x34/0x14`）。[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py) 与 [`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 全通过。
    - **回退验证**：已立即执行 `run.zsh restore`，`macos_esp` 恢复为测前 `usb-stage6-ir12-fix` 镜像（完整 SHA-256 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 实机核对一致），平板干净停在 Android `_a`（`sys.boot_completed=1`）。
+
+## Boot 79b（`piano-wifi-q6peek=1 piano-wifi-dp-full23=1`）实机采样结果
+
+1. **单次受控镜像与日志**：
+   - 复用同份持久 KC `c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7`，Boot 79b 镜像包归档 `../muyu-build/boot79b-dp-full23/image/`：`esp.img` `09ac6ee883167419e64dfbee2504e29c18261aa64d54c93686eca529170bcbc8`、`BOOT.BIN` `ab92068f...`（Boot 79 参数仅追加 `piano-wifi-dp-full23=1`）。
+   - 私有日志：`../muyu-private-dump/boot79b-xnu.log`（`263,193 B`, `c07c1371...`）与 `boot79b-wifi.log`（`114,662 B`, `847fdfda...`）。
+
+2. **实机核心证实项（[`docs/WIFI-QWZ-RXDMA.md` 第 47 节](WIFI-QWZ-RXDMA.md#47-boot-79b-dp-full231--q6peek1-实机采样结果device-verified2026-12-14)）**：
+   - **`dp-full23=1` 与 `CE4=256` 完整实机生效**：`6 pipes: ... ce4=256`（Boot 79 为 `32`）、`DP phase 1 done: 11/13 blocks, 508 writes`（Boot 79 为 `485` 写，新增 `TCL4` `0xa44a68..9c` 与 `WBM2SW5` `0xa35060..84`）、`DP phase 2` 扩展 `REO2SW1-8`（`0xa384e4..8850`），`full23 1` 全程零 SMMU/MHI/WMI 异常。
+   - **扫描态、UMAC/H4 与 `q6peek` 对照**：`before-scan` H2+H3（`47/47` 零新增差异）与 H4（`257/287`，`30` 差）；被动扫描（`13 BSS / 24 帧`，`step 701` 无 AP 退出）`after-scan` `q6peek`（`3 ms`/`2 ms` `rc=0`）仍返回 `0x0147f308=0x14, rx0_tp=0x20, rx1_tp=0, rx3_tp=0, dst0_hp=0xc0`，`r2 @e0943000` 亦与 Boot 79 逐字一致——**正式排除“主机 DP 17 环 vs 23 环 / `CE4_SRC` `32` vs `256`”为 `rx1_tp=rx3_tp=0` 根因**。[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py) 与 [`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 全通过。
+   - **回退验证**：已立即执行 `run.zsh restore`，`macos_esp` 恢复为测前 `usb-stage6-ir12-fix` 镜像（完整 SHA-256 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 实机核对一致），平板干净停在 Android `_a`（`sys.boot_completed=1`）。

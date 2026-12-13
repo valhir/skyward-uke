@@ -1718,3 +1718,27 @@ python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
 python3 tools/wifi-boot79-r2tp-lag-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79-r2tp-lag-xref.json
 ```
+
+## 47. Boot 79b (`dp-full23=1 + q6peek=1`) 实机采样结果（`device-verified`，2026-12-14）
+
+> 边界：在用户明确授权下执行单次受控实机（`boot79b`：`piano-wifi-q6peek=1 piano-wifi-dp-full23=1`，复用同份 KC `c2e89c50...`、`esp.img` `09ac6ee8...`），测后立即执行 `run.zsh restore` 恢复 `macos_esp` 至原 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 并在 Android `_a`（`sys.boot_completed=1`）实机核对完整 SHA-256。
+
+### 47.1 Boot 79 (`dp-full23=0`) vs Boot 79b (`dp-full23=1`) 单变量对照
+
+| 观测维度 | Boot 79 (`dp-full23=0`) | Boot 79b (`dp-full23=1`) | 判定 |
+| --- | --- | --- | --- |
+| `CE4_SRC` / 主机 DP 环数 | `ce4=32`, `17` 环 (`485` phase1 写) | **`ce4=256`**, **`23` 环 (`508` phase1 写)** | `TCL4`/`WBM2SW5`/`REO2SW5..8` 与 `CE4=256` 实机生效 |
+| `before-scan` H2+H3 / H4 | `267/275` (`47` 行), `257/287` (`37` 行) | `267/275` (`47` 行), `257/287` (`37` 行) | H2+H3 零新增差；H4 仅运行计数差 |
+| 扫描与退出 | `13` BSS, `step 701` 无 AP 退出 (`10023 ms`) | `13` BSS, `step 701` 无 AP 退出 (`10011 ms`) | 零回归 / 零 SMMU 或 WMI 异常 |
+| `after-scan` `r2 @e0943000` | `rx1=38/0, rx0=30/0, rx3=38/0, dst0=c0/80` | `rx1=38/0, rx0=30/0, rx3=38/0, dst0=c0/80` | 与 Boot 79 逐字一致 |
+| `after-scan` `tp @0147f300` | `0x14 / 0x20 / 0 / 0 / 0xc0` | **`0x14 / 0x20 / 0 / 0 / 0xc0`** | **`rx1_tp=rx3_tp=0` 未变，排除 `dp-full23` 单因** |
+
+### 47.2 收敛结论
+
+- **已证实排除**：在保持相同 KC 与其余参数不变的单变量实机对照下，同时将 `CE4_SRC` 从 `32` 扩至 `256` 并补齐主机侧全部 `23` 个 DP 环（`TCL4`、`WBM2SW5`、`REO2SW5..8`）完全无报错运行，却对 `rx1_tp`/`rx3_tp` 写回无任何改变；由此正式排清主机侧 `17` 环 vs `23` 环与 `CE4=32` vs `256` 为 `rx1_tp=rx3_tp=0` 根因，[`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h) 保持默认 `dp-full23=0`。
+
+```sh
+python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
+  --log ../muyu-private-dump/boot79b-wifi.log \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79b_live_report.json
+```
