@@ -3,6 +3,8 @@
 
 更新于 2026-12-13。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
 
+**分支实验（2026-12-13）** [OpenBSD qwz 连接顺序对照](docs/WIFI-QWZ.md) 已完成主机验证，尚未实机启动。Boot 64 仍在启动成功响应后 +7 ms 采到断言特征。新开关 `piano-wifi-qwz=1` 仅在 Level 7 指定热点诊断中让 VDEV 先于 Peer 启动，默认顺序保持不变。
+
 **Boot 59A/B 实机已完成，单独去掉第二组 HTT 接收环仍触发 Q6 断言。** 两组都在 Level 6 被动扫描期间止于 stage 613，未进入首次认证。单 MAC 组的 refill tail 从 8222 降为 4127，差值恰好为 4095。两组在信道 6 事件附近均出现 `0x1c01bfc:0x1cbbedc, line#845`。[实机证据与判断](docs/WIFI-MUYU-FLOW.md#boot-59ab-实机结果) 已归档。测试后平板回到 Android `_a`，`macos_esp` 已恢复到测试前 Boot 58C，完整哈希与备份一致。
 
 ## 当前进度与下次判断

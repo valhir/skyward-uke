@@ -298,3 +298,10 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
+
+OpenBSD src e1004a864b5a9a519eb2b0f63988b7e2184ba020, sys/dev/ic/qwz.c rev 1.93
+(sha256 9c3bf7490f8a9afa35512a1d792c5201a09c4422fd7d2546587b9135105c74da):
+  Level 7 diagnostic only (piano-wifi-qwz=1). Order of operations in qwz_auth, qwz_mac_vdev_start_restart,
+  qwz_mac_station_add and qwz_dp_peer_setup. Wait for successful VDEV start before creating the BSS peer and
+  setting up its receive queues. Independently implemented in WifiSta.h. No OpenBSD code or tables copied.
+  The optional observation interval and target beacon check are local diagnostics.
