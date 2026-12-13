@@ -1043,3 +1043,23 @@ findings = [
 next_action = [
   "Await user decision: (1, medium risk, requires separate approval) controlled small-chunk read-only Q6 ROM read via verified op_type=1 mem_type=0x25 of 0x01c01bfc (line#845), 0x01c01d20, and 0x01cb38a0/0x01cb3d24 to directly see rx1/rx3 consumer trigger and +0xaf8 bit3 semantics; or (2, alternative) audit remaining host-side WMI/HTT differences (e.g. MAC1 activation / 5 GHz scan) for an opt-in single-boot experiment.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_q6rom_readonly"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-q6rom-disasm.py",
+  "Local ../muyu-private-dump/android-q6rom-20261213/",
+]
+findings = [
+  "2026-12-13, controlled read-only Q6 ROM capture via verified procfs ext path POS=(1<<60)|(0x25<<52)|addr on rooted Android (19 reads total, ~47 KiB across upper + lower ROM + 2 Round 2 HAL SRNG windows; zero reboots, zero writes, zero HWIO, zero SSR/dmesg alerts; Wi-Fi stayed connected; /data/local/tmp/athdiag removed; sys.boot_completed=1, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; archived privately in ../muyu-private-dump/android-q6rom-20261213/ with manifest.json and SHA256SUMS).",
+  "tools/wifi-q6rom-disasm.py --check verified all manifest SHA-256 hashes, probe_hi==probe_hi_end (0x01c01d00, 40e9ebcc1ebd), probe_lo==probe_lo_dup (0x01276e00, 9dd46862bcd4), and 11/11 Boot 75 Q6 backtrace LR consistency (every upper + lower ROM LR immediately preceded by a call/callr packet).",
+  "Solved line#845 (#0x34d) & rx1.m0 +0x38/+0x3c/+0x94 completely: 0x01c017cc is rx_ring[1] (rx_ctxt+0x340) local buffer replenish; it calls 0x01e553ac -> [0x141d048]=0x01e553b8 (hal_srng_access_start: loads *tp_addr into +0x40, sets +0x38=0, sets +0x3c=hp) then 0x01e55408 -> [0x141d04c]=0x01e55414 -> [0x141d018]=0x01e54f7c (computes free = cached_tp - hp + ring_size(+0x90) - entry_size(+0x10) and updates peak high-water mark +0x94 = max(+0x94, ring_size - free)). On Boot 75 (hp=0x3e, *0x0147f318=0, size=0x40, entry=2), free=0 and +0x94 becomes 0x40, 0x01e55414 returns 0, and 0x01c01a5c asserts #0x34d (line#845) before 0x01e55570 (hal_srng_access_end) can restore +0x38=1.",
+  "Solved rx_ctxt +0xaf8 bit3 (0x8): bits [6:3] of rx_ctxt +0xaf8 are the pending replenish queue count in 0x01c017cc (incremented via addasl(r2, r3, #0x3) at 0x01c01848, cleared via &= ~0x78 at 0x01c01b94). Seeing +0xaf8=0x8 on 12/12 line#845 crashes is a direct byproduct of asserting mid-replenish with 1 buffer queued, not a trigger cause.",
+  "Confirmed 0x01c01d2c only refills rx_ring[2] (memb(+0x3b)==2) from host refill[2], 0x01c01d20 only logs hp/tp via 0x01c01c0c -> 0x14ca1f0, #15 callbacks (0x01cb2f00/38a0/3d24) belong to a periodic stats/telemetry queue on [0x01566cb8] (0x0181e5dc), and 0x01f2c444 -> 0x01f2c450 -> 0x014c602c -> 0x01f2c348 programs SRNG R0 regs (translating tp_addr via 0x01e4689c -> 0x01d1abfc) and sets RING_MISC bit15.",
+]
+next_action = [
+  "Choose next step: (A, offline first) trace why RXDMA hardware updates rx0_tp (0x0147f30c) but not rx1_tp/rx3_tp (0x0147f318/31c) despite identical rx_ring.hw config (check HTT 0x0c routing / WMI scan/RX params / RXDMA HW config); or (B, opt-in single diagnostic boot) read rx1/rx3 R0 +0x10/+0x1c/+0x20 and rx1 buffer contents to distinguish 'not consumed by HW' vs 'consumed without tp writeback'.",
+]
