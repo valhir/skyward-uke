@@ -1546,6 +1546,36 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_q6rom_srng_cnss2_offline"
+name = "Wi-Fi WCN7850 pure-offline closure of Q6 ROM HAL_SRNG vtable, untested 0xe090xxxx baseline, and cnss2/DTS host platform layer"
+status = "host-verified"
+sources = [
+  "tools/wifi-q6rom-srng-cnss2-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-q6rom-20261213/",
+  "Local ../muyu-private-dump/android-q6rom-rxdma-20261213/",
+  "Local ../muyu-private-dump/android-q6rom-f1-20261213/",
+  "Local ../muyu-private-dump/android-srng-h2-20261213/",
+  "Local ../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt",
+  "Local ../muyu-private-dump/boot73-wifi.log",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/xiaomi_wifi_gpio.ko",
+  "Local ../muyu-private-dump/os4040/live-fdt.dts",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-q6rom-srng-cnss2-xref.py --selftest --check: audited all 26 locally captured Q6 ROM code windows (92,160 B, 25 exact u32 anchors) and all 37 non-zero entries in amss20.bin HAL_SRNG vtable (0x0141d000..a0: 34 ROM slots 0x01e54c98..0x01e55d7c + 3 RAM patches 0x014c604c/9c/2c, 16 amss20 anchors), proving Q6 software never writes *0x0147f30c/18/1c directly.",
+  "Tracked R0+0x0c (FREE<<16|VALID) prefetch progression: boot76 post-wmi-ready shows 002e0010/00260018 -> post-htt-srng 003e0000; boot73 step 637 (prior to VDEV/SCAN while rx1 IDLE=0x80c0) shows st=00360008 alongside dst0 hp=tp=0x20 and rx0_tp=0x08 (confirming RXDMA internal TP_PREFETCH lag without SRAM writeback to 0x0147f318), matching Android srng-h2 5-frame parity (0x0a/0x0a/0x0a vs dst0=0x28).",
+  "Verified the 4 untested 0xe090xxxx Android baselines in android-srng-h2-20261213/ (h_903000 0x1/0x4000, h_9030c0 0x9f+[0x1f]*8 written by 0x014c3c90/0x0181a2f8, and symmetric MAC0/MAC1 h_906000/h_909000 0x7810..0x03850cf1/0x02850cd0) against Q6 ROM w_1c1eb00/w_1e52600/w_1e53800 handlers.",
+  "Closed host platform layer (cnss2.ko, xiaomi_wifi_gpio.ko, live-fdt.dts): xiaomi_wifi_gpio.ko .text contains strictly 6 SAR/GPIO functions; cnss2.ko::cnss_pci_config_regs checks only 0x1103/0x1101 (no-op on 0x1107); live-fdt.dts qcom,cnss-kiwi@b0000000 omits qcom,set-wlaon-pwr-ctrl; ipc_logs_pre.txt shows cnss2's sole runtime BAR0 write on muyu is WLAON time_sync [0x98c]. rx1_tp=rx3_tp=0 remains unsolved, completing audit of all existing local offline dumps.",
+]
+next_action = [
+  "Choose next step with user authorization: (1) zero-reboot Android read-only athdiag capture of WMAC/RXPCU (0xe0a8c000..d234) + WBM/REO (0xe0a3xxxx), (2) single controlled macOS read-only diagnostic boot capturing 0x00903000/30c0/6000/9000 + RXPCU while exercising 799bb82 fixes, or (3) continue pure-offline PCIe/MHI/SMMU diffing against pci-msm-drv.ko / mhi.ko.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

@@ -1430,3 +1430,38 @@ python3 tools/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
 python3 tools/wifi-pre-vdev-cold-init-diff.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pre_vdev_cold_init_diff_report.json
 ```
+
+## 37. Q6 ROM `HAL_SRNG` 全虚表、未测 `0xe090xxxx` 基线与 `cnss2.ko`/DTS 主机平台层纯离线闭环（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 改动），通过 [`tools/wifi-q6rom-srng-cnss2-xref.py`](../tools/wifi-q6rom-srng-cnss2-xref.py)（`--selftest --check`）核验全部 **`26` 个 Q6 ROM 窗口（`92,160 B`, `25` 项 `u32` 锚点）**、`amss20.bin` 完整 `HAL_SRNG` 虚表（`16` 项 `u32` 锚点）、`android-srng-h2-20261213` 未测 `0xe090xxxx` 基线、`boot73`/`boot76` 预取时序，以及 `cnss2.ko` / `xiaomi_wifi_gpio.ko` / `live-fdt.dts` / `ipc_logs_pre.txt` 主机平台层。
+
+### 37.1 全 `26` 个 Q6 ROM 窗口与 `HAL_SRNG` 虚表（`0x0141d000..a0`）闭环
+
+- **`HAL_SRNG` 虚表 `37/37` 非零槽位全分区证实**：扫描 `amss20.bin` `seg10@0x0141d000..0x0141d0a0`（41 槽、4 空槽）确认全部 `37` 个非零函数指针仅由 **`34` 个 Q6 ROM 槽位**（`0x01e54c98..0x01e55d7c`，含 `w_e54800`）与 **`3` 个 RAM 补丁槽位**（`0x0141d00c -> 0x014c604c`、`0x0141d080 -> 0x014c609c`、`0x0141d0a0 -> 0x014c602c` `setbit(#15)`）构成，`0` 个未知指针。
+- **Q6 软件绝不手写 `*0x0147f30c/18/1c`**：反汇编 `w_f2c000`（`0x01f2c348`）、`w_e54800`（`0x01e54c98`/`200`/`3b8`/`570`/`82c`/`908`）与 `w_d1a000`（`0x01d1abfc` `loop0(#37)`）证实：`hal_srng_setup` 通过 `0x01d1abfc` 翻译 `tp_addr` 并写入物理 `R0 +0x1c`、`hal_srng_access_start` 仅从 `*tp_addr` 读回缓存、而 `hal_srng_access_end` 在 `barrier`（`0x01e5529c`）后仅写物理 `R2 HP`（`r16+#40`）；同时 `w_1c20200`（`0x01c20d54..f2c`）仅对 `rx0`/`rx1`/`rx3` 做只读健康检查，**`0xe0943018`/`0xe0943050` 上的 `rx1`/`rx3` 硬件回写完全由 RXDMA 硬件主动执行**。
+
+### 37.2 `R0+0x0c` 预取演进（`boot73`/`boot76`）与 `4` 块未测 `0xe090xxxx` Android 基线
+
+- **`rx1` `R0+0x0c` (`FREE<<16 | VALID`) 预取与停滞定量轨迹**：`boot76` 在 `post-wmi-ready` 态 `rx0=002e0010`、`rx1/rx3=00260018`（均预取 `24` 字 = `12` 条目）并在 `post-htt-srng` 同步推进至 `003e0000`（全空闲、`TP_PREFETCH` 归 `0`）；而 `boot73` 在 **`step 637`（早于 `VDEV`/`SCAN` 且 `rx1` 仍处 `IDLE=0x80c0`）** 已出现前 4 帧被消费、回补与写入 `dst0`（`dst0 hp=tp=0x20`、`rx0_tp=0x08`），但 `rx1` 的 **`st = 0x00360008`**（`0x36 + 0x08 == 0x3e`，硬件预取消费已将内部 `TP_PREFETCH` 停留在 `0x18` 未随 `HP=0x20` 同步写回 `0x0147f318`），随后在 `boot75` (`003c0002`) / `boot76` (`003e0000`) 逐帧耗尽并触发 `line#845`；同期 `android-srng-h2` `5` 帧实测严格保持 `rx0_tp=rx1_tp=rx3_tp=0x0a` / `dst0_hp=0x28`。
+- **补齐 Boot 77 未采的 `4` 块 `0xe090xxxx` Android 基线与固件写点**：
+
+| Android 抓包 (`android-srng-h2-20261213`) | 实测关键非零字（Boot 77 尚未采读） | `amss20.bin` / Q6 ROM 精确写点与检查者 |
+| --- | --- | --- |
+| `h_903000.bin` (`0xe0903000..3f`, `1` 洞) | `+0x00=0x1`, `+0x38=0x4000` | `UMAC_CMN` 全局使能与配置寄存器 |
+| `h_9030c0.bin` (`0xe09030c0..ff`) | `+0x00=0x9f`, **`+0x04..+0x20 = [0x1f] × 8`** | `seg11@0x014c3c90` + `seg16@0x0181a2f8`（冷启写 8 路 bit0..4=1） |
+| `h_906000.bin` (MAC0 `0xe0906000..3f`) | `+0x00=0x7810`, `+0x04=0x7ffffbff`, `+0x0c/10=0x3fcff`, `+0x14=6`, `+0x18/1c=0xa`, **`+0x20=0x03850cf1`** | `w_1c1eb00`（`0x01c1ef04`/`f378`）、`w_1e53800`（`0x01e5410c` bit5）、`seg16@0x018d6898`（只读态与 MAC1 `+0x20=0x02850cd0` 对称） |
+| `h_909000.bin` (MAC1 `0xe0909000..3f`) | `+0x00..+0x1c` 与 MAC0 全同，**`+0x20=0x02850cd0`** | `w_1e52600@0x01e535b4`（W1C IRQ 状态清零）；另 `seg16@0x018d3288` 配 `0xe094f008/14` & `0xe0952008/14` |
+
+### 37.3 主机平台层（`cnss2.ko` / `xiaomi_wifi_gpio.ko` / `live-fdt.dts`）纯离线闭环
+
+- **`xiaomi_wifi_gpio.ko` 仅含 SAR 功能**：ELF64 `.text` 全部 6 个函数（`sar_status_set`/`sar_send_status`/`xiaomi_wifi_gpio_probe`/`remove`/`gpio_debounce_work`/`gpio_testing_threaded_irq_handler`）仅负责 SAR GPIO，不触碰 WCN7850 PCIe/QMI/数据路径。
+- **`cnss2.ko` 对 `0x1107` 零隐藏 BAR0 数据路径初始化**：ARM64 反汇编确认 `cnss_pci_config_regs` 仅匹配 `#0x1103` 与 `#0x1101`（对 `0x1107` 直接跳过）；[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,cnss-kiwi@b0000000` 虽启用 `qcom,wlan-cbc-enabled` 与 `qcom,pdc_init_table`，但**不含 `qcom,set-wlaon-pwr-ctrl`**，因此 `cnss_pci_set_wlaon_pwr_ctrl`（`0x01f8031c`）在 `muyu` 实为无操作；结合 `ipc_logs_pre.txt`，`cnss2.ko` 在 `muyu` 运行期的唯一 BAR0 写入即 `cnss_pci_time_sync_reg_update: Updated time sync regs [0x98c]`（QTIMER 同步）。
+
+### 37.4 全现有离线物料审计收口
+
+- **当前结论**：所有已归档本地离线物料（`amss20.bin`、`26` 个 Q6 ROM 窗口、建 VDEV 前全 `4` 层协议、`cnss2.ko`、`xiaomi_wifi_gpio.ko`、`live-fdt.dts` 及 `Boot 73–77` 日志）均已闭环排查，`rx1_tp=rx3_tp=0` **仍未解决**且纯靠已有本地转储已无新增线协议/驱动盲点；后续收敛需在授权后选择：(a) 零重启 Android 补采 `WMAC/RXPCU` + `WBM/REO` 只读基线，(b) 单次受控 macOS 只读采集未采的 `0x00903000/30c0/6000/9000` + `RXPCU` + `799bb82` 修复验证，或 (c) 继续离线核对 PCIe/MHI/SMMU 底层寄存器细节（`pci-msm-drv.ko` / `mhi.ko`）。
+
+```sh
+python3 tools/wifi-q6rom-srng-cnss2-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom_srng_cnss2_report.json
+```
