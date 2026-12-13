@@ -443,6 +443,60 @@ def analyze(
                     print(f"  c1  [+{off:03x}]: " + " ".join(f"{x:08x}" for x in cw))
                     print(f"  s   [+{off:03x}]: " + " ".join(f"{x:08x}" for x in sw))
 
+    # Build dual-MAC rx_ctxt state bits (+0xaf4/+0xaf8/+0xafc) & #0x41 pause/resume (+0xc04..+0xc10)
+    ctxt_pause_state: dict[tuple[str, int], dict[str, int | None]] = {}
+    b75_ctxs_all = sorted(b75_ctxts_log)
+    for mac in range(2):
+        ae0 = b75_ctxts_log.get(b75_ctxs_all[mac], {}).get(0xAE0) if mac < len(b75_ctxs_all) else None
+        rec: dict[str, int | None] = {
+            "af4": ae0[5] if ae0 else None,
+            "af8": ae0[6] if ae0 else None,
+            "afc": ae0[7] if ae0 else None,
+            "c04": None,
+            "c08": None,
+            "c0c": None,
+            "c10": None,
+        }
+        # Boot 75 rx_ctxt_tail @0x01630e00 is MAC0 (0x01630240) + 0xbc0; tail +0x44..0x50 == rx_ctxt +0xc04..+0xc10
+        if mac == 0 and 0x40 in b75_tail_log:
+            t40 = b75_tail_log[0x40]
+            rec["c04"], rec["c08"], rec["c0c"], rec["c10"] = t40[1], t40[2], t40[3], t40[4]
+        ctxt_pause_state[("b75", mac)] = rec
+
+    for st_name, buf in (("c1", c1_ctxt), ("s", s_ctxt)):
+        if buf is None:
+            continue
+        ctxs_st = sorted({ctx for _, ctx, _, _ in ctxt_rings_found.get(st_name, [])})
+        for mac, ctx_a in enumerate(ctxs_st[:2]):
+            def _rd(off: int) -> int | None:
+                rel = (ctx_a + off) - CTXT_BASE
+                return u32(buf, rel) if 0 <= rel and rel + 4 <= len(buf) else None
+
+            ctxt_pause_state[(st_name, mac)] = {
+                "af4": _rd(0xAF4),
+                "af8": _rd(0xAF8),
+                "afc": _rd(0xAFC),
+                "c04": _rd(0xC04),
+                "c08": _rd(0xC08),
+                "c0c": _rd(0xC0C),
+                "c10": _rd(0xC10),
+            }
+
+    if not quiet:
+        print("\n--- Dual-MAC rx_ctxt State Bits (+0xaf4/+0xaf8/+0xafc) & #0x41 Pause/Resume (+0xc04..+0xc10) ---")
+        print(f"  {'mac':<4} {'state':<6} {'+af4':<9} {'+af8':<9} {'+afc':<9} {'+c04(p)':<9} {'+c08(ts)':<10} {'+c0c(r)':<9} {'+c10(ts)':<10}")
+        for mac in range(2):
+            for st_name in ("b75", "c1", "s"):
+                rec = ctxt_pause_state.get((st_name, mac))
+                if not rec:
+                    continue
+                def _fh(v: int | None) -> str:
+                    return f"0x{v:x}" if v is not None else "-"
+                print(
+                    f"  m{mac:<3} {st_name:<6} {_fh(rec['af4']):<9} {_fh(rec['af8']):<9} {_fh(rec['afc']):<9} "
+                    f"{_fh(rec['c04']):<9} {_fh(rec['c08']):<10} {_fh(rec['c0c']):<9} {_fh(rec['c10']):<10}"
+                )
+
     # ---- 5. HRAM word diff split (stable config-like vs state-dependent) ----
     hram_stable: list[tuple[int, int, int]] = []  # (addr, boot75, s==c1)
     hram_state_dep: list[tuple[int, int, int, int]] = []  # (addr, boot75, c1, s)
@@ -519,6 +573,7 @@ def analyze(
         "allow_summary": allow_summary,
         "region_diffs": region_diffs,
         "ctxt_rings_found": ctxt_rings_found,
+        "ctxt_pause_state": ctxt_pause_state,
         "hram_stable": hram_stable,
         "hram_state_dep": hram_state_dep,
         "hram_b75_eq_s_ne_c1": hram_b75_eq_s_ne_c1,
@@ -559,12 +614,18 @@ def run_selftest() -> int:
         struct.pack_into("<I", allow, 0x18, 0)
         (d / "c1_allow.bin").write_bytes(allow)
 
-        # Synthetic rx_ctxt with 1 ring at 0x01630508 (ctx=0x01630240, idx=0)
+        # Synthetic rx_ctxt with MAC0 (0x01630240) and MAC1 (0x01631c38)
         ctxt = bytearray(CTXT_CHUNKS * CTXT_CHUNK_LEN)
-        ring_off = 0x01630508 - CTXT_BASE
-        struct.pack_into("<I", ctxt, ring_off + 0x00, 0x01630240)
-        struct.pack_into("<I", ctxt, ring_off + consts["kQ6RxRingCbAt"], consts["kQ6RxRingCb"])
-        struct.pack_into("<I", ctxt, ring_off + consts["kQ6RxRingCbAt"] + 4, 0x01630508)
+        for ctx_a, ring_a, af4, c04, c0c in (
+            (0x01630240, 0x01630508, 0, 0x34, 0x34),
+            (0x01631C38, 0x01631F00, 4, 0x35, 0x34),
+        ):
+            ring_off = ring_a - CTXT_BASE
+            struct.pack_into("<I", ctxt, ring_off + 0x00, ctx_a)
+            struct.pack_into("<I", ctxt, ring_off + consts["kQ6RxRingCbAt"], consts["kQ6RxRingCb"])
+            struct.pack_into("<I", ctxt, ring_off + consts["kQ6RxRingCbAt"] + 4, ring_a)
+            struct.pack_into("<3I", ctxt, (ctx_a + 0xAF4) - CTXT_BASE, af4, 0, 3)
+            struct.pack_into("<4I", ctxt, (ctx_a + 0xC04) - CTXT_BASE, c04, 0x1000, c0c, 0x1010)
         for prefix in ("c1_ctxt", "s_ctxt"):
             for i in range(CTXT_CHUNKS):
                 (d / f"{prefix}_{i:02d}.bin").write_bytes(ctxt[i * CTXT_CHUNK_LEN : (i + 1) * CTXT_CHUNK_LEN])
@@ -594,6 +655,9 @@ def run_selftest() -> int:
             "104 PianoWifi: crash: q6dump allow @01533940: 00000000 00000000 00000000 00000000 00000001 00000000 00000000 00000000",
             "105 PianoWifi: crash: q6dump rxhw @01518a00: 00000000 00000000 00000000 00000000 00000000 00000000 0147f30c 00000000",
             "106 PianoWifi: crash: q6 rx ring @01630508 ctx 01630240 idx 0 [+00]: 01630240 00000000 0163050c 015189f8 01482910 00000000 00000020 00000000",
+            "107 PianoWifi: crash: q6 rx_ctxt @01630240 [+ae0]: 00000000 015b9fd0 00000000 00000000 00000000 00000000 00000008 00000003",
+            "108 PianoWifi: crash: q6 rx_ctxt @01631c38 [+ae0]: 00000000 015cfff8 00000000 00000000 00000000 00000000 00000000 00000002",
+            "109 PianoWifi: crash: q6 rx_ctxt_tail @01630e00 [+040]: 00000000 00000000 00000000 00000000 00000000 00000020 00000009 00000000",
         ]
         log_path = d / "synth-b75.log"
         log_path.write_text("\n".join(lines) + "\n")
@@ -602,8 +666,12 @@ def run_selftest() -> int:
         assert not res["errors"], res["errors"]
         assert res["tp_verdict"]["rx1.m0"]["s"][2] is True
         assert res["tp_verdict"]["rx2.m0"]["s"][2] is False
-        assert len(res["ctxt_rings_found"]["s"]) == 1
+        assert len(res["ctxt_rings_found"]["s"]) == 2
         assert res["ctxt_rings_found"]["s"][0][0] == 0x01630508
+        ps = res["ctxt_pause_state"]
+        assert ps[("b75", 0)]["af8"] == 8 and ps[("b75", 0)]["c04"] == 0
+        assert ps[("b75", 1)]["afc"] == 2 and ps[("b75", 1)]["c04"] is None
+        assert ps[("c1", 0)]["c04"] == 0x34 and ps[("c1", 1)]["af4"] == 4 and ps[("c1", 1)]["c04"] == 0x35
         assert res["hram_stable"] == [(0x0147F508, 1, 2)], res["hram_stable"]
         assert res["hram_state_dep"] == [(0x0147F58C, 1, 3, 2)], res["hram_state_dep"]
         assert res["hram_b75_eq_s_ne_c1"] == [(0x0147FCA4, 2, 3)], res["hram_b75_eq_s_ne_c1"]

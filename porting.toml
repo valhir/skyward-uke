@@ -1022,3 +1022,24 @@ findings = [
 next_action = [
   "Choose next step: (1, offline, zero risk) trace amss20.bin writers/readers of rx_ctxt +0xaf8, MAC1 +0xafc/+0xb40, rx_ctxt_tail +0x44..50, and stable HRAM clusters #08/#25/#27/#28; or (2, medium risk, separate approval) read targeted Q6 ROM functions (0x01c01bfc line#845, 0x01c01d20, 0x01cb38a0/3d24) via verified op_type=1 mem_type=0x25 to inspect the exact rx1/rx3 consumer trigger.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_rx_pause_offline_re"
+status = "host-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-q6-rxpause-xref.py",
+  "tools/wifi-athdiag-states.py",
+  "tools/wifi-rxdma-timeline.py",
+]
+findings = [
+  "2026-12-13, offline RE only (zero device contact, zero driver/KC edits; wifi-q6-rxpause-xref --selftest/--check, wifi-athdiag-states --selftest/--check, wifi-rxdma-timeline --check, and all offline Python audits passed).",
+  "Confirmed rx_ctxt_tail @01630e00 [+044..+050] == MAC0 rx_ctxt(0x01630240) +0xc04..+0xc10 (pause count/ts, resume count/ts) updated by thread msg #0x41 handler 0x0184fd2c (registered at 0x018c599c via 0x18c5a58 -> 0x18c459c table 0x0155f100). Android c1_ctxt/s_ctxt cross-check confirmed MAC1 caught mid-pause in C1 (+af4=4, c04=0x35, c0c=0x34) and exact dual-MAC equality in S (0x42 / 0x110335 / 0x42 / 0x110999).",
+  "Traced #0x41 posting sites across all 7 executable segments of amss20.bin: 0/66 hits via 0x127ac5c (alloc-buffer post) and 1/72 hit via 0x127a9c0 (inline-payload post) at 0x0190f600 in 0x0190f52c ('offloadif_wow_resume_sequence', r1=#0x41, r0=[0x155ed7c], r5:4=0), backtracked via 0x1a0c9c0 ('wow unit test,id::%lx,pause: %lx'; id==0 -> ROM 0x1d334ac) <- 0x18bcdb8 (module 6). Android dmesg c1->s new lines (369) showed wow=14 matching c04 delta +14 (52->66) 1:1; PianoWifi and section-7 Android cold start do not send WoW suspend/resume (N/A / not sent), and #0x41 resume calls 0x1c01d2c on rx_ring[2] only.",
+  "Historical Boot 63-75 audit (16 logs with q6 rx_ctxt in wifi-rxdma-timeline.py): 12/12 line#845 crashes have MAC0 (+af4=0, +af8=8 [bit3], +afc=3) and MAC1 (+af4=0, +af8=0, +afc=2), whereas 4/4 line#456 crashes have +af8=0 (+af4=1, +afc=0 or 2) and Android C1/S have +af8=0, +afc=3 on both MACs. Zero RAM instructions write +0xaf8 bit3 (RAM only initializes 0 and toggles bit0/bit1 for +0xb00/+0xb20 timers), so bit3 lives in Q6 ROM (where line#845 holds R25=rx_ctxt+0xaf4). MAC1 +0xafc=2 vs 3 is explained by 0x136fa90 (0x136fd58..fdc0): initializes +0xb40 timer (cb 0x017b8dfc) setting bit1 (+0xafc=2), and arms 1s timer (0xf4240 us) setting bit0 (+0xafc=3) only when r18==2 (ROM patch stub 0x1362004).",
+  "HRAM stable cluster xrefs: #27 (0x0147f000) has only 1 literal hit at 0x0185787c (athdiag HRAM region registration); #08 (0x0147fdc0..fef4), #25 (0x0147f504..f50c), and #28 (0x0147f58c) have zero literal xrefs in amss20.bin (ROM/indirect). Offline RAM-image RE has effectively reached its ceiling.",
+]
+next_action = [
+  "Await user decision: (1, medium risk, requires separate approval) controlled small-chunk read-only Q6 ROM read via verified op_type=1 mem_type=0x25 of 0x01c01bfc (line#845), 0x01c01d20, and 0x01cb38a0/0x01cb3d24 to directly see rx1/rx3 consumer trigger and +0xaf8 bit3 semantics; or (2, alternative) audit remaining host-side WMI/HTT differences (e.g. MAC1 activation / 5 GHz scan) for an opt-in single-boot experiment.",
+]

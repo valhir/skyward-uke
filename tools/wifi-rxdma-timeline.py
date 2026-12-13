@@ -151,6 +151,23 @@ def parse_log(path: Path):
     hw3_addr, hw3 = parse_hw_dump(lines, "q6 rx_ring[3].hw")
     dst0_addr, dst0_hw = parse_hw_dump(lines, "q6 dst_ring[0].hw")
 
+    # Q6 rx_ctxt [+ae0] state words (+0xaf4, +0xaf8, +0xafc) per MAC
+    rx_ctxts = []
+    for m in re.finditer(
+        r"crash:\s+q6 rx_ctxt @([0-9a-fA-F]{8}) \[\+ae0\]:\s+"
+        r"([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+"
+        r"([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})\s+([0-9a-fA-F]{8})",
+        text,
+    ):
+        rx_ctxts.append(
+            (
+                int(m.group(1), 16),
+                int(m.group(7), 16),  # +0xaf4
+                int(m.group(8), 16),  # +0xaf8
+                int(m.group(9), 16),  # +0xafc
+            )
+        )
+
     # Sanity check: expected line counts if tags exist
     has_rxdma_hw_line = any("level 6: rxdma rx1 hw:" in l for l in lines)
     has_q6_ptrs_line = any("crash: q6 rxdma ptrs:" in l for l in lines)
@@ -181,6 +198,7 @@ def parse_log(path: Path):
         "hw1": (hw1_addr, hw1),
         "hw3": (hw3_addr, hw3),
         "dst0_hw": (dst0_addr, dst0_hw),
+        "rx_ctxts": rx_ctxts,
         "parse_error": parse_error,
     }
 
@@ -262,6 +280,20 @@ def main():
                   f"{w.get(0x34, 0):4x} {w.get(0x38, 0):4x} {w.get(0x3c, 0):08x} "
                   f"{w.get(0x40, 0):4x} {w.get(0x70, 0):08x} {w.get(0x74, 0):08x} "
                   f"{w.get(0x90, 0):4x} {w.get(0x94, 0):4x} {w.get(0x20, 0):08x}")
+
+    print("\n=== Q6 rx_ctxt State Bits (+0xaf4/+0xaf8/+0xafc) Across Boot 62-75 ===")
+    print(f"{'log':16} {'outcome':9} {'assert':9} {'m0_af4':6} {'m0_af8':6} {'m0_afc':6} {'m1_af4':6} {'m1_af8':6} {'m1_afc':6}")
+    for r in rows:
+        cs = r["rx_ctxts"]
+        if not cs:
+            continue
+        m0 = cs[0] if len(cs) >= 1 else None
+        m1 = cs[1] if len(cs) >= 2 else None
+        print(
+            f"{r['name']:16} {r['outcome']:9} {r['assert']:9} "
+            f"{fmt_hex(m0[1] if m0 else None):>6} {fmt_hex(m0[2] if m0 else None):>6} {fmt_hex(m0[3] if m0 else None):>6} "
+            f"{fmt_hex(m1[1] if m1 else None):>6} {fmt_hex(m1[2] if m1 else None):>6} {fmt_hex(m1[3] if m1 else None):>6}"
+        )
 
     print("\n=== R2 vs Q6 SRAM Tail Contradictions ===")
     if contradictions:

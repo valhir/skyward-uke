@@ -386,3 +386,66 @@ python3 tools/wifi-boot-matrix.py --check
 
 - **已证实事实**：(1) Android `op_type=1, mem_type=0x25` 可无错读取任意已映射 Q6 SRAM/HRAM 且 `0x01533958==0`；(2) 原厂纯扫描态下 `rx0/rx1/rx3/dst0` 在双 MAC 持续推进，而 `rx2.m0` 在纯扫描窗静止、重连后推进；(3) `rx_ring`/`dst_ring` `.hw` 与 `rx_ctxt` 的全部静态建环配置在 Boot 75 与 Android 间逐字一致，差异仅在运行态指针/`+0x94`/`rx1.m0 +0x38`、MAC0 `+0xaf8`、MAC1 武装状态及 `1,305` 个跨状态稳定 HRAM 字（含 `#08`/`#25`/`#27`/`#28`）。
 - **推断 / 仍未知**：`rx1`/`rx3` 消费触发条件及 `line#845`（`0x01c01bfc`）本身位于 Q6 ROM（不在 `amss20.bin` 镜像内）；`#08`/`#25`/`#27`/`#28` 及 `rx_ctxt +0xaf8`/`rx_ctxt_tail +0x44..50` 的直接读写者与是否因果决定 `rx1`/`rx3` 消费尚待进一步定位（离线追查 `rx_ctxt +0xaf8` / `#08` 周边，或评估受控只读读取 Q6 ROM 关键函数 `0x01c01bfc` / `0x01c01d20`）。
+
+## 13. 线程消息 `#0x41` RX 暂停/恢复与 `rx_ctxt` 状态位（离线）
+
+本节完全基于离线分析（[`tools/wifi-q6-rxpause-xref.py`](../tools/wifi-q6-rxpause-xref.py)、[`tools/wifi-athdiag-states.py`](../tools/wifi-athdiag-states.py)、[`tools/wifi-rxdma-timeline.py`](../tools/wifi-rxdma-timeline.py) 与既有本地样本），零设备接触、零驱动/KC 改动。
+
+### 13.1 `rx_ctxt` 字段映射与双 MAC 交叉核对（已证实）
+
+| `rx_ctxt` 偏移 | 对应日志/位置 | 位/字段含义（已证实 / 不在镜像内） | 主要读写点（`amss20.bin`） |
+| --- | --- | --- | --- |
+| `+0xaf4` | `[+ae0]` 字 5 | **已证实**：bit0 = RX 暂停/未恢复态；bit2 (`0x4`) = `#0x41` 暂停置位、恢复清零（条件 `memw(pdev+0x74c)==0`）；bit3 (`0x8`) 由 `0x189d7a8..c4` 原子置位 | `0x184fd9c`/`0x184fe4c`（`#0x41`）、`0x1853790`、`0x191a984`、`0x136fc90`、`0x189d7a8` |
+| `+0xaf8` | `[+ae0]` 字 6 | **已证实**：bit0 (`0x1`) = `+0xb00` 定时器活跃；bit1 (`0x2`) = `+0xb20` 定时器活跃。**不在镜像内（ROM）**：bit3 (`0x8`) 在 `amss20.bin` 全部 7 个可执行段内**零写点** | `0x191a6a0` 清 0；`0x191aa78`/`0x191aaac`（`#0x3f`）置 bit0/1；`0x1851100`/`0x1850f54`（定时器回调）与 `0x184fdcc`/`0x184fde8`（`#0x41`）清 bit0/1 |
+| `+0xafc` | `[+ae0]` 字 7 | **已证实**：bit1 (`0x2`) = `+0xb40` 定时器（回调 `0x017b8dfc`）已初始化；bit0 (`0x1`) = `+0xb40` 已按 1 s（`0xf4240` us）武装（`2 → 3`） | `0x136fd58..0x136fdc0`（位于 `0x136fa90`）：仅当 `r18 == 2` 时武装并置 bit0；`0x136fe5c` 读检查 |
+| `+0xb00` / `+0xb20` / `+0xb40` | `[+b00..+b5f]` | **已证实**：3 组 Q6 定时器对象，回调依次为 `0x018510dc`、`0x01850f30`、`0x017b8dfc`（参数均含 `pdev = [rx_ctxt+0xae4]`） | `0x191a9dc`/`0x191a99c` 初始化 `+0xb00`/`+0xb20`；`0x136fd70`/`0x136fdb4` 初始化并武装 `+0xb40`；`0x184fdc0`/`0x184fde0` 取消 `+0xb00`/`+0xb20` |
+| `+0xc04` / `+0xc08` | `rx_ctxt_tail +0x44/+0x48` | **已证实**：`#0x41` 暂停分支计数与时间戳（`0x1278d10()`） | `0x184fd80..0x184fd90`（`rx_ctxt_tail @01630e00 == MAC0 rx_ctxt(0x01630240) + 0xbc0`） |
+| `+0xc0c` / `+0xc10` | `rx_ctxt_tail +0x4c/+0x50` | **已证实**：`#0x41` 恢复分支计数与时间戳（同时调用 ROM `0x01c01d2c(rx_ctxt+0x3b8)` 轮询 `rx_ring[2]`） | `0x184fe60..0x184fe7c` |
+
+Android `c1_ctxt`/`s_ctxt`（`0x01630000..0x01633000`）与 Boot 75 双 MAC 核对（[`tools/wifi-athdiag-states.py`](../tools/wifi-athdiag-states.py)）：
+
+| MAC | 状态 | `+0xaf4` | `+0xaf8` | `+0xafc` | `+0xc04` (pause) | `+0xc08` (ts) | `+0xc0c` (resume) | `+0xc10` (ts) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| MAC0 (`0x01630240`) | Boot 75 | `0x0` | **`0x8`** | `0x3` | `0x0` | `0x0` | `0x0` | `0x0` |
+| MAC0 (`0x01630240`) | Android `C1` | `0x0` | `0x0` | `0x3` | `0x34` (52) | `0xf80ad` | `0x34` (52) | `0xf80f3` |
+| MAC0 (`0x01630240`) | Android `S` | `0x0` | `0x0` | `0x3` | `0x42` (66) | `0x110335` | `0x42` (66) | `0x110999` |
+| MAC1 (`0x01631c38`) | Boot 75 | `0x0` | `0x0` | **`0x2`** | `-` | `-` | `-` | `-` |
+| MAC1 (`0x01631c38`) | Android `C1` | **`0x4`** | `0x0` | `0x3` | **`0x35` (53)** | `0xf8369` | `0x34` (52) | `0xf80f3` |
+| MAC1 (`0x01631c38`) | Android `S` | `0x0` | `0x0` | `0x3` | `0x42` (66) | `0x110335` | `0x42` (66) | `0x110999` |
+
+- **交叉坐实**：Android `C1` 中读取 `c1_ctxt_01`（MAC1）的瞬间恰好处于一次 `#0x41` 暂停周期内（`+0xaf4=0x4`、`+0xc04=53`、`+0xc0c=52`），而在 `S` 中 MAC0 与 MAC1 的 `+0xc04..+0xc10` 精确同为 `0x42 / 0x110335 / 0x42 / 0x110999`，完全证实 `rx_ctxt_tail @01630e00 [+044..+050]` 即 `MAC0 rx_ctxt + 0xc04..+0xc10`。
+
+### 13.2 `#0x41` 投递链、触发源与主机侧核对（已证实）
+
+1. **注册与投递（[`tools/wifi-q6-rxpause-xref.py`](../tools/wifi-q6-rxpause-xref.py)）**：
+   - `0x018c599c` 以 `r1:0 = combine(##0x184fd2c, #0x41)` 调用 `0x18c5a58 → 0x18c459c`，将 `0x0184fd2c` 注册至线程消息表 `0x0155f100[0x41]`（与 `#0x3f`、`#0x74`、`#0x97` 同表）。
+   - 全镜像 **66 处** `0x127ac5c`（分配缓冲投递）调用中 **`#0x41` 零命中**；**72 处** `0x127a9c0`（内联载荷投递）调用中 **`#0x41` 唯一 RAM 命中为 `0x0190f600`**（位于 `0x0190f52c` `'offloadif_wow_resume_sequence'`，参数 `r1:0 = combine(#0x41, [0x155ed7c])`、`r5:4 = 0`）。
+   - 3 层回溯链：`0x0190f52c ← 0x01a0ca38`（`0x01a0c9c0` `'wow unit test,id::%lx,pause: %lx'`，`id==1` 调 `0x0190f52c`，`id==0` 调 ROM `0x01d334ac`）`← 0x018bce74`（`0x018bcdb8` 模块 `6` 分发）。`#0x41` 暂停分支（`r3:2 == 1`）的正常投递点位于 **Q6 ROM**（不在镜像内）。
+2. **Android `dmesg` 相关性与主机侧核对**：
+   - 统计 `dmesg-post-c1.txt → dmesg-post-s.txt` 新增 369 行关键词计数：`wow = 14`、`pm = 37`、`scan = 6`、`disconnect = 4`、`chan = 4`、`roam = 1`、`offchan = 1`（`suspend`/`resume`/`pause`/`runtime`/`sleep`/`idle` 均为 0）。`wow` 计数 **14** 与 `rx_ctxt + 0xc04`/`+0xc0c` 增量 **`+14`**（`52 → 66`）呈精确 1:1 吻合，证实 `#0x41` 由 Android 运行期总线 PM / WoW 休眠唤醒周期触发。
+   - **主机侧核对结论（不适用 / 未发送）**：`PianoWifi`（[`WifiWmi.h`](../drivers/soc/wifi/PianoWifi/WifiWmi.h)、[`WifiHtt.h`](../drivers/soc/wifi/PianoWifi/WifiHtt.h)、[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)）在冷启动扫描/连接阶段不发送任何 WoW 休眠/唤醒 WMI 命令，且第 7 节 Android 冷启动抓包同样不含 WoW 命令。因此 Boot 75 上 `+0xc04..+0xc10` 全 0 属预期状态；此外 `#0x41` 恢复分支调用的 `0x01c01d2c(rx_ctxt+0x3b8)` **仅针对 `rx_ring[2]`**，没有任何静态证据表明 `#0x41` 缺失与 `rx1`/`rx3` 停滞存在因果关系。
+
+### 13.3 历史日志 Boot 63–75 `rx_ctxt` 状态位对照（已证实）
+
+[`tools/wifi-rxdma-timeline.py`](../tools/wifi-rxdma-timeline.py) 对全部 16 份含 `crash: q6 rx_ctxt @` 的历史 macOS 日志统计结果：
+
+| 分组 | 日志 | MAC0 `+af4` | MAC0 `+af8` | MAC0 `+afc` | MAC1 `+af4` | MAC1 `+af8` | MAC1 `+afc` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **`line#845`（12/12）** | `boot63/64/65/66/67/68/71b-r1/72/73b/74a/74b-r1/75` | `0` | **`8` (bit3)** | `3` | `0` | `0` | **`2`** |
+| **`line#456` 扫前（3/3）** | `boot69/70/71-retry1` | `1` | `0` | `0` | `0` | `0` | `0` |
+| **`line#456` 4 帧（1/1）** | `boot73` | `1` | `0` | `2` | `1` | `0` | `2` |
+| **Android 健康态** | `C1` / `S` | `0` / `0` | `0` / `0` | `3` / `3` | `4` / `0` | `0` / `0` | **`3` / `3`** |
+
+- **`+0xaf8` bit3 (`0x8`)**：在全部 16 份 macOS 日志中与 `line#845` 呈 **100% 相关性（12/12 `line#845` 出现于 MAC0，4/4 `line#456` 与 Android `C1`/`S` 均为 0）**。因 RAM 镜像内无任何 `+0xaf8` bit3 写点，且 `line#845` 12 帧回溯中崩溃函数持 `R25 = rx_ctxt + 0xaf4`（`[R25 + 4]` 即 `+0xaf8`），其置位/清零逻辑确定位于 **Q6 ROM**。
+- **MAC1 `+0xafc = 2` vs `3`**：`0x136fa90` 在 `0x136fd58..0x136fdc0` 初始化 `+0xb40` 定时器（`0x017b8dfc`）并置 bit1（`+0xafc=2`），仅在 `r18 == 2` 时武装 1 s 周期定时器并置 bit0（`+0xafc=3`，RAM 中传递 `r1=#0x2` 的入口为 `seg7` 开头 ROM 补丁桩 `0x1362004`）。Boot 63–75 中 MAC1 均未进入 `r18==2` 武装路径（macOS 仅在 2.4 GHz MAC0 上扫描），而 Android 双 MAC 均已武装。
+
+### 13.4 HRAM 稳定簇（`#08`/`#25`/`#27`/`#28`）引用结果（已证实）
+
+- `#27`（`0x0147f000`）：唯一字面量命中在 `0x0185787c`（`athdiag` `HRAM` 区段表注册，非运行期状态写点）。
+- `#08`（`0x0147fdc0..0x0147fef4`）、`#25`（`0x0147f504..0x0147f50c`）、`#28`（`0x0147f58c`）：在 `amss20.bin` 全部 7 个可执行段中均为 **`no literal xref`**，说明直接读写这些地址的逻辑位于 Q6 ROM 或经未暴露的 ROM 指针表间接访问。
+
+### 13.5 事实 vs 推断 vs 不在镜像内（ROM）
+
+- **已证实事实**：(1) `#0x41`（`0x0184fd2c`）是 WoW/PM RX 暂停/恢复处理函数，更新 `+0xc04..+0xc10` 并在恢复分支仅对 `rx_ring[2]` 调用 `0x01c01d2c`；Android `C1→S` 的 `+14` 增量与 `dmesg` `wow=14` 精确对应，macOS 不发 WoW 命令故全 0 属预期；(2) 全 12 次 `line#845` 均在 MAC0 独现 `+0xaf8 = 0x8`（bit3）且 MAC1 `+0xafc = 2`（`+0xb40` 1 s 定时器未武装），4 次 `line#456` 与 Android 均无 `+0xaf8` bit3；(3) RAM 镜像内无 `+0xaf8` bit3 写点，亦无 HRAM `#08`/`#25`/`#28` 字面量引用。
+- **不在镜像内（Q6 ROM）**：`line#845` 断言函数 `0x01c01bfc`、`rx_ring` 轮询/消费函数 `0x01c01d20`/`0x01c01d2c`、`#0x41` 暂停投递点、`+0xaf8` bit3 读写逻辑以及 `rx1`/`rx3` 消费者触发条件全部位于 Q6 ROM；**纯离线 RAM 镜像逆向已基本触顶**。
+- **推断**：`#0x41` 缺失大概率不是 `line#845` 根因；要直接看清 `rx1`/`rx3` 消费条件与 `+0xaf8` bit3 含义，需要决定是否经已实机验证的 `op_type=1, mem_type=0x25` 受控只读采集关键 Q6 ROM 函数片段（`0x01c01bfc`、`0x01c01d20`、`0x01cb38a0`/`0x01cb3d24`），该操作存在中风险，需用户另行授权。
