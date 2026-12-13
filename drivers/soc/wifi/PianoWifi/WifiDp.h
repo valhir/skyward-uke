@@ -1243,4 +1243,19 @@ inline void dpReadUmacH2H3Block(const ChipIo &io, const UmacH2H3Block &b, uint32
     out[i] = isUmacH2H3Hole(b, i) ? kRxdmaBar0HoleSentinel : io.read(io.ctx, b.bar0 + i * 4u);
 }
 
+// Read-only Boot 78 17-block snapshot (piano-wifi-rxdmadiag bit2): remaining 4 H2 UMAC_CMN blocks,
+// 3 WBM/REO public blocks, and 10 dual-MAC WMAC/RXPCU blocks (296 total words = 287 safe reads + 9 holes).
+inline constexpr UmacH2H3Block kBoot78H4Blocks[17] = {
+    {"h2_903000", 0x00903000u, 16u, 0x00008000u}, {"h2_9030c0", 0x009030c0u, 16u, 0x00000000u},
+    {"h2_906000", 0x00906000u, 16u, 0x00000000u}, {"h2_909000", 0x00909000u, 16u, 0x00000000u},
+    {"a3_00c0", 0x00a300c0u, 24u, 0x00000000u},   {"a3_4040", 0x00a34040u, 24u, 0x00080f00u},
+    {"a3_8000", 0x00a38000u, 24u, 0x00c00000u},   {"m0_c060", 0x00a8c060u, 32u, 0x00000000u},
+    {"m0_c380", 0x00a8c380u, 16u, 0x00000000u},   {"m0_c4e0", 0x00a8c4e0u, 8u, 0x00000000u},
+    {"m0_c5a0", 0x00a8c5a0u, 8u, 0x00000080u},    {"m0_ca50", 0x00a8ca50u, 16u, 0x00000000u},
+    {"m0_cdc0", 0x00a8cdc0u, 16u, 0x00000000u},   {"m1_c060", 0x00acc060u, 32u, 0x00000000u},
+    {"m1_c380", 0x00acc380u, 8u, 0x00000000u},    {"m1_ca50", 0x00acca50u, 16u, 0x00000000u},
+    {"m1_cdc0", 0x00accdc0u, 8u, 0x00000000u},
+};
+inline constexpr unsigned kBoot78H4BlockCount = sizeof(kBoot78H4Blocks) / sizeof(kBoot78H4Blocks[0]);
+
 }  // namespace pianowifi

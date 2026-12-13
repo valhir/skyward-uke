@@ -1517,3 +1517,25 @@ python3 tools/wifi-rxpcu-wbm-h4-xref.py --selftest --check \
 python3 tools/wifi-pcie-mhi-smmu-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pcie_mhi_smmu_report.json
 ```
+
+## 40. Boot 78 离线准备：`799bb82` 主机修复 + 17 块 H2 剩余 / WBM / WMAC-RXPCU 只读诊断与镜像归档（`host-verified`，2026-12-14）
+
+> 边界：纯离线编码、回归验证、持久 KC 编译与镜像打包归档（**未刷机、未重启平板、`macos_esp` 未改动**）；新增开关 `piano-wifi-rxdmadiag` bit 2（`& 4u`）默认关闭（`0`），不改变默认启动路径。
+
+### 40.1 新增 17 块只读 BAR0 诊断覆盖与主机回归
+
+- **覆盖范围**：在 [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h#L1246-L1260) 新增独立只读表 `kBoot78H4Blocks[17]`（未改动 `kUmacH2H3Blocks[18]`），并在 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp#L3945-L3948) 经共用辅助 `dumpUmacBlockTable` 在 `before-scan` 与 `fail-state` 输出 `level 6: h4 diag (<when>)`（共 `17` 块 / `296` 字 = `287` 次安全读 + `9` 个 `0xdeadc0de` 硬件洞 = `37` 行/阶段），精确补齐 macOS 尚未读过的全部剩余 Android 基准块：
+  - **H2 剩余 4 块**：`h2_903000`（`0x00903000`, 1 洞）、`h2_9030c0`（`0x009030c0`, 8 路门控）、`h2_906000`、`h2_909000`；
+  - **WBM/REO 3 块**：`a3_00c0`、`a3_4040`（5 洞）、`a3_8000`（2 洞）；
+  - **双 MAC WMAC/RXPCU 10 块**：MAC0 `m0_c060/c380/c4e0/c5a0(1 洞)/ca50/cdc0` + MAC1 `m1_c060/c380/ca50/cdc0`。
+- **主机测试与离线规范校验**：[`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp#L1515-L1563) 实测 `287` 次零写入零误读洞读取；**`14/14` 主机测试 + `4/4` ASan/UBSan（`wmi`/`sta`/`dp`/`ba`）**、`tools/wifi-flow-audit.py` 及 [`tools/wifi-boot78-h4-compare.py`](../tools/wifi-boot78-h4-compare.py)（`--selftest --check` 对平 H2/H4 原始二进制与 `WifiDp.h`）全部通过。
+
+### 40.2 Boot 78 离线持久 KC 与镜像归档（待授权上机）
+
+- **离线持久 KC（包含 `799bb82` 主机双修 + `Boot 78` 只读诊断）**：归档于 `../muyu-build/boot78-h4-rxpcu-offline/`（基于纯净 `HEAD` 分离工作树构建，未触碰主工作区其他模块改动），`78 entries and 321 private segments; all requested bundles present`，`PianoWifi`（`856 pointers`）与 `PianoWifiEthernet`（`1675 pointers`, `0 problem slots`），`kernelcollection-persistent.bin` SHA-256 为 `411d2dd5d582d3595dab8330ad6dfbada5c3fb9aa1fab9dd43e4cee58497673a`。
+- **离线 `Boot 78` 镜像包**：打包归档于 `../muyu-build/boot78-h4-rxpcu/image/`（在 Boot 74b 参数上仅设 `piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7`，同步复核 `0x0092123c` 在 `kStockLive[13]=2` 下的变化及 17 块 H2-rem/WBM/RXPCU），稀疏往返与 bundle 校验全通过：`esp.img` `8052cca339e4677f29db5d15f4312519f5f9f5832fff749c7ecf580113ac53fd`、`esp.simg` `098156f42d52471258e8a54e12eb42206191d23b4a7498a0a726cf9823f2a2e9`、`BOOT.BIN` `5ec1b5556b81b647f92d6e67cbef0daac3b1cc16abf0ead19998b0f198c35c2a`、`boot-esp-persistent.img` `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`。
+
+```sh
+python3 tools/wifi-boot78-h4-compare.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_spec_report.json
+```

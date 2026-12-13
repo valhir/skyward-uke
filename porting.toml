@@ -1627,6 +1627,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot78_h4_offline_prep"
+name = "Wi-Fi WCN7850 Boot 78 offline prep: Part 1 fixes (799bb82) + 17-block H2-rem/WBM/WMAC-RXPCU read-only diagnostics + persistent KC and esp.img archive"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "tools/wifi-boot78-h4-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-build/boot78-h4-rxpcu-offline/",
+  "Local ../muyu-build/boot78-h4-rxpcu/",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/tablet flashing) added opt-in read-only BAR0 snapshot kBoot78H4Blocks[17] (piano-wifi-rxdmadiag bit 2 / & 4u, default 0) covering 296 words (287 safe BAR0 reads + 9 0xdeadc0de HWIO holes = 37 rows/phase across 4 H2 UMAC_CMN blocks 0x00903000/30c0/6000/9000, 3 WBM/REO blocks 0x00a300c0/4040/8000, and 10 dual-MAC WMAC/RXPCU blocks 0x00a8c060..cdc0 / 0x00acc060..cdc0) without modifying kUmacH2H3Blocks[18].",
+  "Verified with 14/14 host test suites + 4/4 ASan/UBSan suites (wmi, sta, dp, ba with UBSAN_OPTIONS=halt_on_error=1), tools/wifi-flow-audit.py, and python3 tools/wifi-boot78-h4-compare.py --selftest --check.",
+  "Built persistent kernel collection in isolated HEAD worktree (without touching unrelated dirty workspace files): 78 entries and 321 private segments, PianoWifi (856 ptrs) + PianoWifiEthernet (1675 ptrs, 0 problem slots), archived at ../muyu-build/boot78-h4-rxpcu-offline/kernelcollection-persistent.bin (SHA-256 411d2dd5d582d3595dab8330ad6dfbada5c3fb9aa1fab9dd43e4cee58497673a), carrying 799bb82 host fixes and Boot 78 read-only diagnostics.",
+  "Packed and round-trip verified Boot 78 image at ../muyu-build/boot78-h4-rxpcu/image/ (Boot 74b args + piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7): esp.img SHA-256 8052cca339e4677f29db5d15f4312519f5f9f5832fff749c7ecf580113ac53fd, esp.simg 098156f42d52471258e8a54e12eb42206191d23b4a7498a0a726cf9823f2a2e9, BOOT.BIN 5ec1b5556b81b647f92d6e67cbef0daac3b1cc16abf0ead19998b0f198c35c2a, boot-esp-persistent.img 32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899.",
+]
+next_action = [
+  "User review complete for offline Boot 78 prep; await explicit user authorization for single controlled Boot 78 tablet capture (with macos_esp backup/restore to fd879a62bb61...) and immediate offline comparison via tools/wifi-boot78-h4-compare.py --log.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
