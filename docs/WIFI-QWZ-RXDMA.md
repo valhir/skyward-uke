@@ -1626,3 +1626,27 @@ python3 tools/wifi-boot78-30diffs-xref.py --selftest --check \
 python3 tools/wifi-q6-tp-r0st-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6_tp_r0st_report.json
 ```
+
+## 44. Boot 79 离线准备：默认关闭 `piano-wifi-q6peek=1` 与 `piano-wifi-dp-full23=1`（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线编码、单元测试、离线持久 KC 构建与镜像打包归档（**未刷机、未重启平板、`macos_esp` 未改动**）；`piano-wifi-q6peek` 与 `piano-wifi-dp-full23` 均默认关闭（`0`），不改变默认启动路径。
+
+### 44.1 默认关闭 `piano-wifi-q6peek=1`（`QMI 0x0030` Q6 侧实时快照）
+
+- **动机与 `amss20` 依据**：§43 揭示 `0x014c5ca4 → 0x01564ec0` 仅由 PMM 休眠/唤醒触发，冷启 macOS RDDM 必全 0，且 PCIe BAR0 读 `R2_TP` 恒为 0；核验 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) `0x018c6e68` 与 [`manifest.json`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json) 证实 `mem_type=0x0c` 需传 `offset=0x00943000`（Q6 `0xe0943000..7f`, `128 B`）而 `mem_type=0x25` 透传全 32 位 VA（`0x0147f300..3f`, `64 B`）。
+- **状态机与采样点**：[`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 新增 `wlfwStartAthdiagRead` / `wlfwCancelAthdiagRead`，并在 `wlfwReceive` 的 `kWlfwStepDone` 分支仅在 `athdiagActive` 时匹配同 `transaction` 的 `kWlfwAthdiagRead` 响应（不扰动 `step`/`error`）；[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增 `q6PeekRead` / `dumpQ6Peek`，在 `before-scan`、`after-scan` 与 `fail-state` 同步采样并输出 `summary`，可直接二分支裁定：`R2.tp != 0 && tp_area == 0`（纯 `TP_ADDR` DMA 写回阻塞） vs `R2.tp == 0 && tp_area == 0`（仅预取未退休），且在 `step 701` 无 RDDM 退出时仍可直接拿回实时 `tp_area`。
+
+### 44.2 默认关闭 `piano-wifi-dp-full23=1`（`23` 环冷启 + `CE4_SRC=256`）与主机回归
+
+- **冷启全环对齐**：在不改动 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h) 默认常量（`kDpTclMaxRings=3`、`kDpReoDstRings=4`、`kCeHostPipes[4]=32`）及 `kShadowRingsPlanned[36]` 影子槽位表的前提下，[`WifiCe.h`](../drivers/soc/wifi/PianoWifi/WifiCe.h) 支持 `cePlan(..., ce4Full256)` 将 `CE4_SRC` 从 `32` 扩至 `256`（`0x40000`），[`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 支持 `dpPlan(..., full23)` 追加 `TCL4`（`0x00a44a68/0x00a46018`, `1024` 项）、`WBM2SW5`（`0x00a35060/0x00a370f0`, `1024` 项, `rid=133`）与 `REO2SW5..8`（`0x00a386c4..882c`, `2048` 项, `rid=5..8`），补齐为 `23` 个主机 DP 环。
+- **主机测试与离线验证**：[`qmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp)、[`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 与 [`wmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp) 新增端到端测试；**`14/14` 主机测试 + `4/4` ASan/UBSan（`wmi`/`sta`/`dp`/`ba`）**、`wifi-flow-audit.py`、[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py)（`--selftest --check` 对平 `amss20` `0x018c6e68`、`h_r2_b`/`s_tp_b` 与 `kprobe_mmio_init.txt` `full23_specs=7`，`--out` 拒写仓内返回 `rc=2`）与全历史 `xref` / `boot-matrix` 全部通过。
+
+### 44.3 离线持久 KC 与 Boot 79 镜像归档（待授权上机）
+
+- **离线持久 KC（提交 `1ecb6fb` 纯净分离工作树构建）**：归档于 `../muyu-build/boot79-q6peek-dp23-offline/`，`78 entries and 321 private segments; all requested bundles present`，`PianoWifi`（`856 pointers`）与 `PianoWifiEthernet`（`1675 pointers`, `0 problem slots`），`kernelcollection-persistent.bin` SHA-256 为 `c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7`。
+- **离线 `Boot 79` 镜像包**：归档于 `../muyu-build/boot79-q6peek-dp23/image/`（在 Boot 74b 参数上设 `piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=1`，默认保持 `dp-full23=0` 以单变量隔离 `q6peek`，同份 KC 已编译支持 `dp-full23=1`）；稀疏往返与 bundle 校验全通过：`esp.img` `a1b80dde0304a2d57a5975256f1a59d146433e0e816410878673589fb0f82693`、`esp.simg` `ca883889c54a88cc7e6b3074821b3b0acc34091f155fb75ce4817174e6f6c76c`、`BOOT.BIN` `ade29878a280be10ff90ad10dcef250b6d5e607a21817b1c43ec574605a2a18b`、`boot-esp-persistent.img` `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`。
+
+```sh
+python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_q6peek_spec_report.json
+```

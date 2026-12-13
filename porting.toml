@@ -1714,6 +1714,36 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot79_offline"
+name = "Wi-Fi WCN7850 Boot 79 offline prep: default-off piano-wifi-q6peek=1 (QMI 0x0030) + dp-full23=1 (23 DP rings + CE4=256) + KC/ESP archive"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+  "drivers/soc/wifi/PianoWifi/WifiCe.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "tools/wifi-boot79-q6peek-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-build/boot79-q6peek-dp23-offline/",
+  "Local ../muyu-build/boot79-q6peek-dp23/",
+]
+findings = [
+  "2026-12-14 (100% offline: zero adb, zero flashing, zero tablet reboot, macos_esp untouched) implemented two default-off features without changing default boot behavior:",
+  "1. piano-wifi-q6peek=1 (default 0): WifiWlfw.h adds post-kWlfwStepDone synchronous QMI 0x0030 helpers (wlfwStartAthdiagRead / wlfwCancelAthdiagRead) and PianoWifi.cpp dumps Q6 0xe0943000 (mem_type=0x0c, offset=0x00943000, len=128) + live tp_area 0x0147f300 (mem_type=0x25, len=64) at before-scan, after-scan, and fail-state (verified against amss20.bin 0x018c6e68 and android-rxdma-hwio-20261213/manifest.json).",
+  "2. piano-wifi-dp-full23=1 (default 0): WifiCe.h adds ce4Full256 mode expanding CE4_SRC from 32 to 256 (0x40000, matching QMI kCePipes[4]), and WifiDp.h adds full23 mode planning/programming TCL4 (0x00a44a68, 1024 entries), WBM2SW5 (0x00a35060, 1024 entries, rid=133), and REO2SW5..8 (0x00a386c4..882c, 2048 entries, rid=5..8) using existing kShadowRingsPlanned[36] without modifying WifiHw.h default constants.",
+  "Verified with 14/14 host test suites + 4/4 ASan/UBSan suites (wmi, sta, dp, ba), tools/wifi-flow-audit.py, tools/wifi-rxdma-i-outside-xref.py, tools/wifi-q6-tp-r0st-xref.py, tools/wifi-boot78-h4-compare.py, tools/wifi-boot-matrix.py --check, and tools/wifi-boot79-q6peek-compare.py --selftest --check.",
+  "Built persistent KernelCollection from clean detached HEAD (1ecb6fb) worktree: 78 entries and 321 private segments, PianoWifi (856 ptrs) + PianoWifiEthernet (1675 ptrs, 0 problem slots), archived at ../muyu-build/boot79-q6peek-dp23-offline/kernelcollection-persistent.bin (SHA-256 c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7).",
+  "Packed and round-trip verified Boot 79 ESP image at ../muyu-build/boot79-q6peek-dp23/image/ (Boot 74b args + piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=1, dp-full23 kept default 0): esp.img SHA-256 a1b80dde0304a2d57a5975256f1a59d146433e0e816410878673589fb0f82693, esp.simg ca883889c54a88cc7e6b3074821b3b0acc34091f155fb75ce4817174e6f6c76c, BOOT.BIN ade29878a280be10ff90ad10dcef250b6d5e607a21817b1c43ec574605a2a18b, boot-esp-persistent.img 32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899.",
+]
+next_action = [
+  "Boot 79 offline KC and ESP image archived; await explicit user authorization for single controlled Boot 79 tablet capture with macos_esp backup/restore and offline analysis via tools/wifi-boot79-q6peek-compare.py --log.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
