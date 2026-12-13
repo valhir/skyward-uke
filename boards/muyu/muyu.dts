@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Xiaomi Pad 7 Pro (muyu, 24091RPADC, SM8635 cliffs, 12 GB + 256 GB).
+// Reserved-memory intervals verified directly against live /sys/firmware/fdt
+// (HyperOS OS4.0.4.0.XOYCNXM).
+/dts-v1/;
+/include/ "sm8635.dtsi"
+
+/ {
+	model = "Xiaomi Pad 7 Pro";
+	compatible = "xiaomi,muyu", "qcom,sm8635", "qcom,cliffs";
+
+	memory@0 {
+		device_type = "memory";
+		// Staging fills in the DDR banks from the target unit's muyu-memory.json.
+		/* XNU_RAM_REG */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		gunyah-hyp@80000000  { reg = <0 0x80000000 0 0x00e00000>; no-map; };
+		framebuffer@e3940000 { reg = <0 0xe3940000 0 0x02b00000>; no-map; };
+		llcc-lpi@ff800000    { reg = <0 0xff800000 0 0x00380000>; no-map; };
+		ramoops@a7000000     { compatible = "ramoops"; reg = <0 0xa7000000 0 0x00100000>; no-map; };
+	};
+};
+
+// CPU 0..2: Cortex-A520 (E), CPU 3..6: Cortex-A720 (P), CPU 7: Cortex-X4 (P).
+&cpu0 { unixnu,cluster-type = "E"; };
+&cpu1 { unixnu,cluster-type = "E"; };
+&cpu2 { unixnu,cluster-type = "E"; };
+&cpu3 { unixnu,cluster-type = "P"; };
+&cpu4 { unixnu,cluster-type = "P"; };
+&cpu5 { unixnu,cluster-type = "P"; };
+&cpu6 { unixnu,cluster-type = "P"; };
+&cpu7 { unixnu,cluster-type = "P"; };

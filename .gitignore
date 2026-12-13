@@ -1,0 +1,26 @@
+# Build outputs, private device dumps, Apple inputs, and vendor firmware binaries
+build/
+out/
+inputs/
+private/
+dumps/
+*.img
+*.sparse
+*.bin
+*.fd
+*.dtb
+*.dmg
+*.aea
+*.xip
+*.pkg
+*.ipsw
+*.mbn
+*.fw
+*.elf
+*.tar
+*.tar.gz
+*.zip
+.DS_Store
+__pycache__/
+*.pyc
+.venv/

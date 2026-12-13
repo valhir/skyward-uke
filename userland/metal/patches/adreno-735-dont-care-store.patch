@@ -1,0 +1,28 @@
+diff --git a/crates/metal2vulkan/src/device/driver_facts.rs b/crates/metal2vulkan/src/device/driver_facts.rs
+index 498cb5399..a73500001 100644
+--- a/crates/metal2vulkan/src/device/driver_facts.rs
++++ b/crates/metal2vulkan/src/device/driver_facts.rs
+@@ -789,6 +789,11 @@ const QUALCOMM_VENDOR_ID: u32 = 0x5143;
+ /// `props->deviceID = pdevice->dev_id.chip_id`; `freedreno_devices.py`, `FD740`).
+ pub(crate) const ADRENO_740: u32 = 0x4305_0a01;
+ 
++/// The `deviceID` Turnip reports for the Adreno 735 (gen7_11_0 on SM8635 / muyu): its chip id.
++/// Turnip's attachment store path (`tu_pass.cc` `attachment_set_ops`, `tu_clear_blit.cc`
++/// `tu_store_gmem_attachment`) is identical across A7xx.
++pub(crate) const ADRENO_735: u32 = 0x4303_0b00;
++
+ /// The row of `fact` measured on Mesa's `driver` on the GPU `(vendor, device)`.
+ const fn mesa_on<F>(fact: F, driver: DriverId, (vendor, device): (u32, u32)) -> Measured<F> {
+     Measured {
+@@ -2404,6 +2409,11 @@ pub(crate) const MEASURED: &[Measured<DriverFact>] = &[
+         DriverId::MESA_TURNIP,
+         (QUALCOMM_VENDOR_ID, ADRENO_740),
+     ),
++    mesa_on(
++        DriverFact::DontCareStoreIsOneOfMetals,
++        DriverId::MESA_TURNIP,
++        (QUALCOMM_VENDOR_ID, ADRENO_735),
++    ),
+     mesa_on(
+         DriverFact::ColorBlockDecodeIsMetals,
+         DriverId::MESA_RADV,

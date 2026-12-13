@@ -1,0 +1,521 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Board contract for Xiaomi Pad 7 Pro (muyu, 24091RPADC, SM8635 cliffs, 12 GB + 256 GB).
+# Every hardware constant below is verified from the target unit's live /sys/firmware/fdt,
+# /dev/block/sda GPT, and stock OS4.0.4.0.XOYCNXM ROM.
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+owner-systemos-uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "024d55595501"
+
+[adt.chosen.asmb.u64]
+# CSR_ALLOW_UNRESTRICTED_FS (0x2) | CSR_ALLOW_KERNEL_DEBUGGER (0x8) so debug=0x4 freezes panics on screen.
+lp-sip0 = 10
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+
+[adt.product.u32]
+udid-version = 2
+
+[adt.product.string]
+product-name = "Xiaomi Pad 7 Pro"
+product-soc-name = "Snapdragon 8s Gen 3"
+fdr-product-type = "Mac17,11"
+sub-product-type = "Mac17,11"
+
+[display.panel]
+model = "CSOT O81 (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid)"
+size_mm = [239, 163]
+active = [3200, 2136]
+links = 2
+width_per_link = 1600
+max_brightness = 4095
+
+[display.backlight]
+# Device-verified on i2c-2@0x11 and i2c-7@0x11.
+controller = "ktz8866"
+address = 0x11
+i2c_buses = [2, 7]
+
+[display.hidpi]
+vendor_id = 0x610
+product_id = 0x8635
+scales_percent = [150, 175, 200, 225, 250]
+
+[desktop]
+# Keyboard types written to /Library/Preferences/com.apple.keyboardtype.plist (40 = ANSI),
+# preventing Keyboard Setup Assistant from blocking first login.
+keyboard_types = { "20565-6900-0" = 40 }
+
+[storage.ufs]
+# Device-verified from live FDT ufshc@1d84000 and stock gcc-cliffs.ko (relative to GCC_BASE 0x100000).
+hc_base = 0x01d84000
+hc_size = 0x3000
+gcc_base = 0x00100000
+gcc_ufs_block = 0x77000
+gcc_ufs_mem_phy_block = 0x9e000
+smmu_base = 0x15000000
+smmu_size = 0x100000
+smmu_stream = 0x60
+gic_spi = 265
+
+[touch]
+# Device-verified spi1.0 -> novatek,NVT-ts-spi (NT36532E, 60x40, CSOT O81).
+controller = "novatek,nt36532e"
+qup_wrapper_base = 0x00ac0000
+se_base = 0x00a90000
+se_size = 0x4000
+se_gic_spi = 0x165
+spi_hz = 19200000
+gcc_base = 0x00100000
+gcc_vote = 0x52008
+s4_rcg = 0x183c8
+tlmm_dt_base = 0x0f000000
+tlmm_reg_base = 0x0f100000
+tlmm_gic_spi = 208
+spi_gpios = [16, 17, 18, 19]
+irq_gpio = 54
+lcd_id_gpio = 26
+nodes = [60, 40]
+firmware_csot = "novatek_nt36532_o81_fw_csot.bin"
+
+[gpu]
+# Device-verified Adreno 735 (SM8635 cliffs, gen7_11_0) for Phase 2.
+model = "Adreno735"
+chip_id = 0x43030b00
+gmu_chip_id = 0x070b0000
+gpu_base = 0x03d00000
+gmu_base = 0x03d68000
+gpucc_base = 0x03d90000
+smmu_base = 0x03da0000
+sid_user = 0x0
+sid_secure = 0x2
+sid_gmu = 0x5
+frequencies_mhz = [1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255]
+firmware_gmu = "gen71100_gmu.bin"
+firmware_sqe = "gen71100_sqe.fw"
+firmware_zap = "gen71100_zap.mbn"
+
+[thermal]
+# Device-verified tsens-v2 controllers.
+tsens_tm = [0x0c228000, 0x0c229000, 0x0c22a000]
+tsens_srot = [0x0c222000, 0x0c223000, 0x0c224000]
+gpu_trip_mc = 95000
+cpu_trip_mc = 110000
+reset_trip_mc = 115000
+
+[spmi]
+# Device-verified SM8635 cliffs SPMI PMIC arbiter v7 (spmi@c400000).
+core = 0x0c400000
+config = 0x0c42d000
+observer = 0x0c440000
+channels = 0x0c500000
+
+[input]
+# Device-verified from live FDT: PON KPDPWR (power) + RESIN (volume down), pmxr2230@1 GPIO6 (volume up).
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x00
+pon_vol_down_bit = 0x40
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x00
+gpio_vol_up_bit = 0x01
+
+[sleep]
+# Unused in Phase 1A (piano-sleep not enabled); free byte in pmk8550@0 sdam@7100 nvmem window (0x40..0x78).
+sdam_poll_offset = 0x60
+
+[boot.uefi]
+# Stock OS4.0.4.0 uefi.elf PT_LOAD = 0xa7000000 (0x2ad000); Mu-Silicium muyuPkg FD = 0xa7100000 (0x300000).
+stock_fd_base = 0xa7000000
+stock_fd_size = 0x2ad000
+silicium_fd_base = 0xa7100000
+silicium_fd_size = 0x300000
+boot_bytes = 0x6000000
+# Live FDT pmk8550@0 sdam@7100 (matches erhai SDAM2 layout).
+sdam_ppid = 0x071
+sdam_restart_offset = 0x48
+sdam_restart_shift = 1
+
+# Device-verified 256 GB UFS 4.0 LUN0 (/dev/block/sda) GPT geometry.
+# All 31 stock partitions (1..31, switch..super) are strictly protected.
+[installer]
+disk = "/dev/sda"
+sector_bytes = 4096
+disk_sectors = 61949952
+last_usable_lba = 61949946
+userdata_first_lba = 2961408
+alignment_bytes = 8388608
+android_gib = 16
+macos_nvram_mib = 8
+macos_root_gib = 48
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 7
+name = "switch"
+type = "6A4AFEF7-0D3F-453A-8A48-6373F67FFFF0"
+
+[[installer.protected]]
+number = 2
+first = 8
+last = 15
+name = "ssd"
+type = "2C86E742-745E-4FDD-BFD8-B6A7AC638772"
+
+[[installer.protected]]
+number = 3
+first = 16
+last = 23
+name = "dbg"
+type = "7B00B63B-DB10-4A44-B544-14D344F55DAC"
+
+[[installer.protected]]
+number = 4
+first = 24
+last = 31
+name = "bk01"
+type = "60CC1090-1FF1-4329-9FBA-7AA104F27F2B"
+
+[[installer.protected]]
+number = 5
+first = 32
+last = 63
+name = "bk02"
+type = "A2C69630-8BB1-4A8C-9D9F-38AB1D15C06C"
+
+[[installer.protected]]
+number = 6
+first = 64
+last = 127
+name = "bk03"
+type = "53E5B8DE-C6A6-4767-875F-6B72ECBED0B0"
+
+[[installer.protected]]
+number = 7
+first = 128
+last = 255
+name = "bk04"
+type = "30AEBF41-C0DB-4F61-B467-C454EFBE20C4"
+
+[[installer.protected]]
+number = 8
+first = 256
+last = 383
+name = "keystore"
+type = "DE7D4029-0F5B-41C8-AE7E-F6C023A02B33"
+
+[[installer.protected]]
+number = 9
+first = 384
+last = 511
+name = "frp"
+type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
+
+[[installer.protected]]
+number = 10
+first = 512
+last = 767
+name = "countrycode_a"
+type = "A2B8E08C-9071-459E-8CE1-12D875CA2F20"
+
+[[installer.protected]]
+number = 11
+first = 768
+last = 1023
+name = "countrycode_b"
+type = "AE74A94E-A7D5-4A73-87C7-2A624E5C2733"
+
+[[installer.protected]]
+number = 12
+first = 1024
+last = 2047
+name = "misc"
+type = "82ACC91F-357C-4A68-9C8F-689E1B1A23A1"
+
+[[installer.protected]]
+number = 13
+first = 2048
+last = 4095
+name = "bk05"
+type = "148A567D-D92F-4E05-B2D0-D425171C07DB"
+
+[[installer.protected]]
+number = 14
+first = 4096
+last = 6143
+name = "logfs"
+type = "BC0330EB-3410-4951-A617-03898DBE3372"
+
+[[installer.protected]]
+number = 15
+first = 6144
+last = 8191
+name = "ffu"
+type = "7C7E2B25-D52C-4829-BA6E-76408DF1B3CF"
+
+[[installer.protected]]
+number = 16
+first = 8192
+last = 8193
+name = "devinfo"
+type = "65ADDCF4-0C5C-4D9A-AC2D-D90B5CBFCD03"
+
+[[installer.protected]]
+number = 17
+first = 8194
+last = 8225
+name = "vbmeta_system_a"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 18
+first = 8226
+last = 8257
+name = "vbmeta_system_b"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+
+[[installer.protected]]
+number = 19
+first = 8258
+last = 9281
+name = "mem"
+type = "421884ED-C87B-4E42-8A93-DBA45EFF4F5C"
+
+[[installer.protected]]
+number = 20
+first = 9282
+last = 16383
+name = "bk06"
+type = "1DCD1F2E-C702-11ED-AFA1-0242AC120002"
+
+[[installer.protected]]
+number = 21
+first = 16384
+last = 32767
+name = "metadata"
+type = "988A98C9-2910-4123-AAEC-1CF6B1BC28F9"
+
+[[installer.protected]]
+number = 22
+first = 32768
+last = 34047
+name = "bk07"
+type = "18E5CA2F-A642-488B-82D3-96E444258252"
+
+[[installer.protected]]
+number = 23
+first = 34048
+last = 34303
+name = "charger"
+type = "DEFDB200-D1CB-ACF2-2CE0-A112423B87D3"
+
+[[installer.protected]]
+number = 24
+first = 34304
+last = 42495
+name = "mtdblk"
+type = "765D015E-F055-4F21-A741-74914A7A924D"
+
+[[installer.protected]]
+number = 25
+first = 42496
+last = 81919
+name = "blackbox"
+type = "048E9437-3C11-4ED5-A9C1-2C3F42E1383A"
+
+[[installer.protected]]
+number = 26
+first = 81920
+last = 86015
+name = "oops"
+type = "C549751F-0A51-4334-A85E-7D3F4FDB3127"
+
+[[installer.protected]]
+number = 27
+first = 86016
+last = 162815
+name = "rawdump"
+type = "66C9B323-F7FC-48B6-BF96-6F32E335A428"
+
+[[installer.protected]]
+number = 28
+first = 162816
+last = 167935
+name = "opconfig"
+type = "6690B4CE-70E9-4817-B9F1-25D64D888357"
+
+[[installer.protected]]
+number = 29
+first = 167936
+last = 176127
+name = "mbnconfig"
+type = "D96AA8FC-3B97-D9E6-1447-95A39CA79EC3"
+
+[[installer.protected]]
+number = 30
+first = 176128
+last = 208895
+name = "rescue"
+type = "5594C694-C871-4B5F-90B1-690A6F68E0F7"
+
+[[installer.protected]]
+number = 31
+first = 208896
+last = 2961407
+name = "super"
+type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+[wifi]
+# Qualcomm WCN7850 (kiwi_v2, PCI 17cb:1107) on SM8635 PCIe0 (qcom,pcie@1c00000 / qcom,cnss-kiwi@b0000000).
+# GPIOs verified from stock live-fdt.dts and pinctrl-cliffs.ko (all on TLMM 0x0f100000).
+wlan_en = 35
+sw_ctrl = 80
+perst = 33
+clkreq = 118
+wake = 81
+bt_en = 156
+
+# 7 WCN7850 PMU/RF supplies in cnss-kiwi DT order + 2 read-only PHY LDOs.
+# SPMI SIDs and PPIDs verified directly from live-fdt.dts regulator-ocp-notifier:
+#   pmxr2230 = SID 1 (ldob7=0x1c7, ldob5=0x1c5, smpb1=0x19b, smpb2=0x19e, smpb3=0x1a1, ldob4=0x1c4)
+#   pm_v8    = SID 2 (ldod1=0x2c1)
+#   pmr735a  = SID 4 (smpe3=0x4a1, ldoe4=0x4c4)
+[[wifi.rails]]
+supply = "vddio"
+regulator = "pmxr2230_l7"
+resource = "ldob7"
+sid = 1
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "pmxr2230_l5"
+resource = "ldob5"
+sid = 1
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "pmr735a_s3"
+resource = "smpe3"
+sid = 4
+initial_mode = "ret"
+min_mv = 940
+max_mv = 1004
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "pmxr2230_s3"
+resource = "smpb3"
+sid = 1
+initial_mode = "ret"
+min_mv = 968
+max_mv = 1040
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "pmxr2230_s1"
+resource = "smpb1"
+sid = 1
+initial_mode = "ret"
+min_mv = 1856
+max_mv = 1856
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "pmxr2230_s2"
+resource = "smpb2"
+sid = 1
+initial_mode = "ret"
+min_mv = 1256
+max_mv = 1256
+
+[[wifi.rails]]
+supply = "vddantshare"
+regulator = "pmr735a_l4"
+resource = "ldoe4"
+sid = 4
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "pm_v8_l1"
+resource = "ldod1"
+sid = 2
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 958
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "pmxr2230_l4"
+resource = "ldob4"
+sid = 1
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+# Stock OS4.0.4.0.XOYCNXM modem_a FAT (::/image/kiwi/) firmware metadata only;
+# PianoWifi reads directly from the tablet's own modem_a via NativeUfs at runtime.
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6365248
+sha256 = "bccb924d0482c1da5b960a7eef4a6e2850c25c211b5464db36acce877256832d"
+sbl_sha256 = "72af7c0c5a76d8e06a6dcefd5446d945801d6b117d8435b26a727e15fe36e3ad"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 299628
+sha256 = "03e03f4dab5e6798ff43f56dcb7a6f3fe76d514dba1b416ddd4aca419f6f8842"
+
+[[wifi.firmware]]
+name = "bd_o81.elf"
+size = 88800
+sha256 = "d275c491b95d74d164b7d6b62406c32cf8ea52cf72281b2ed5191271ac680a6f"
+
+[[wifi.firmware]]
+name = "regdb_xiaomi.bin"
+size = 24278
+sha256 = "fe836ef87eb1ec0d7991503a35d2aebd66b9a3e42e2c392a2c27603e1f5adc1d"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 4939
+sha256 = "c988785abef4d29a4524691f11b2a28c1ac1635574ca9632a5c1095334559f2b"
+

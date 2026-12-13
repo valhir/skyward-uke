@@ -1,0 +1,656 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Structured porting evidence ledger for Xiaomi Pad 7 Pro (muyu, SM8635).
+# Status vocabulary:
+#   unknown           - no citable evidence for our target unit yet
+#   upstream-verified - verified in public upstream repos (UniXNU-muyu / macOS-uke / Mu-Silicium), not yet verified on our unit
+#   host-verified     - built or tested locally on the host machine
+#   device-verified   - verified directly on our target Xiaomi Pad 7 Pro (12+256)
+
+schema_version = 1
+
+[device]
+name = "muyu"
+model = "24091RPADC"
+region = "CN"
+hwversion = "10.9.0"
+stock_os = "HyperOS OS4.0.4.0.XOYCNXM (Android 17, 2026-10-01, kernel 6.1.157, anti_version=1)"
+marketing_name = "Xiaomi Pad 7 Pro"
+soc = "SM8635"
+soc_codename = "cliffs"
+gpu = "Adreno 735 (gen7_11_0)"
+panel = "mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid (CSOT)"
+ram_gb = 12
+storage_gb = 256
+bootloader_unlocked = true
+rooted_android = true
+active_slot = "_a"
+dtb_idx = 3
+dtbo_idx = 0
+target_milestone = "Phase 1 MVP: boot to macOS Finder desktop"
+
+[[area]]
+id = "host_env"
+status = "host-verified"
+findings = [
+  "Apple Silicon arm64 host: 18 CPUs, 64 GiB RAM, macOS 26.7.3 (25G342), 187 GiB free on /System/Volumes/Data.",
+  "Xcode 26.5 SDKs staged in ~/muyu-inputs/: iPhoneOS26.5.sdk (exact SHA-256 match) and MacOSX26.5.sdk (pinned in pins/kernel-build.lock.toml).",
+  "Kernel_Debug_Kit_26.5.2_build_25F84.dmg staged and SHA-256 verified in ~/muyu-inputs/.",
+  "Dedicated Colima profile colima-muyu-build (12 CPUs, 20 GiB RAM, 60 GiB disk, vz + Rosetta linux/amd64, virtiofs $HOME:w) active and verified.",
+  "Docker image gunyahvm-macos-kit-build:97028a05676ac1f6 built via TUNA Ubuntu 26.04 mirror (LLVM 21, GCC 13, acpica-tools, rustup).",
+]
+next_action = ["Host build environment complete for Route A (macOS 27.3)."]
+
+[[area]]
+id = "stock_backup_and_dts"
+status = "device-verified"
+findings = [
+  "Full Phase 0 read-only dump collected on 2026-12-10 into ~/muyu-private-dump/os4040/ (KernelSU root, zero partitions touched).",
+  "Matching official Fastboot ROM verified locally at ~/Downloads/muyu_images_OS4.0.4.0.XOYCNXM_17.0 (boot.img 96 MiB, vendor_boot.img 96 MiB, init_boot.img 8 MiB, dtbo.img, recovery.img, uefi.elf, rawprogram0..5.xml, anti_version=1).",
+  "Live /sys/firmware/fdt (980,821 B -> 32,974-line DTS), /proc/cmdline, /proc/iomem, 64 KiB /dev/block/sda GPT header, muyu-memory.json, and 7 vendor/odm firmware blobs all archived locally.",
+  "Full read-only backup verified (39/39 SHA-256 OK) in ~/muyu-private-dump/os4040/backup/: primary+backup GPT for all 6 UFS LUNs (sda..sdf, all valid EFI PART) + 26 critical partitions (334.73 MiB, incl. persist, fsc/fsg/modemst1/2, devinfo, ssd, keystore, frp, bk01..07, boot_a, init_boot_a, vendor_boot_a, dtbo_a, uefi_a).",
+  "Stock uefi.elf PT_LOAD verified at paddr=0xA7000000, size=0x2AD000; uefiplat.cfg extracted cleanly.",
+]
+next_action = ["Phase 0 collection complete. Ready to pick Route A (macOS 27.3 spine) or Route B (macOS 26.5 fast-track) and begin Phase 1 bring-up."]
+
+[[area]]
+id = "firmware_uefi"
+status = "device-verified"
+sources = ["stock OS4.0.4.0 uefi.elf", "target unit live-fdt.dtb", "Project-Silicium/Mu-Silicium (Platforms/Xiaomi/muyuPkg)"]
+findings = [
+  "Stock OS4.0.4.0 uefi.elf PT_LOAD is paddr=0xA7000000, size=0x2AD000 (note: Mu-Silicium muyuPkg sets UEFI_FD=0xA7100000 after 1 MiB FD_Reserved at 0xA7000000).",
+  "Live FDT confirms splash_region=0x00E3940000 size=0x02B00000 (43 MiB), matching Mu-Silicium Display_Reserved byte-for-byte.",
+  "Live FDT confirms pmk8550@0 sdam@7100 layout (restart@48 bits<1 7>, wr_thermal-flag@58, alarm-log@76), matching onepluspad-2pro-macos SDAM2 layout.",
+]
+next_action = ["Build bootable UEFI + DarwinBoot FD aligned to live muyu-memory.json and test via non-destructive fastboot boot."]
+
+[[area]]
+id = "cpu_and_gic"
+status = "device-verified"
+sources = ["target unit adb (/proc/cpuinfo, cpufreq)", "yehua123-oos/UniXNU-muyu (dts/muyu.dts)", "iOSNJBrepo/macOS-uke"]
+findings = [
+  "Device-verified 8 cores: cpu0..2 part 0xd80 (Cortex-A520, 364.8..2016 MHz), cpu3..6 part 0xd81 (Cortex-A720, 480..2707.2 MHz), cpu7 part 0xd82 (Cortex-X4, 480..2918.4 MHz); 4096 B page size.",
+  "Upstream-verified MPIDR Aff1 (0x000..0x700), 19.2 MHz timebase; GICv3 in APSS window 0x17000000 (dist 0x17100000, redist 0x17180000, stride 0x40000).",
+  "macOS-uke runs all 8 cores stably on SM7675 using PSCI + SPI-IPI (armcpu-self-ipi=1 / armcpu-spi-ipi=1).",
+]
+next_action = ["Author sm8635.dtsi + muyu.dts from verified live DTB and validate 8-core XNU bring-up via temporary fastboot boot."]
+
+[[area]]
+id = "memory"
+status = "device-verified"
+sources = ["target unit live-fdt.dtb (muyu-memory.json)"]
+findings = [
+  "Device-verified 12.000 GiB /ddr-regions: region0 0x0080000000..0x0100000000 (2 GiB), region1 0x0880000000..0x0980000000 (4 GiB), region2 0x0980000000..0x0B00000000 (6 GiB).",
+  "Device-verified total usable HLOS RAM after subtracting /reserved-memory: 11.303 GiB (low <4 GiB = 1440.6 MiB, high >=4 GiB = 9.896 GiB).",
+  "CRITICAL: high RAM 0x0880000000..0x0B00000000 contains 3 non-granted ABL/Gunyah holes: 0x08AF900000..0x08B0000000 (7 MiB), 0x08B7F00000..0x08B8100000 (2 MiB), 0x08B9F00000..0x08C0000000 (97 MiB); 0x08C0000000..0x0B00000000 is 9.000 GiB contiguous.",
+  "Device-verified ramoops_region=0xA7000000 (4 MiB), gunyah_hyp=0x80000000 (14 MiB), llcc_lpi=0xFF800000 (3.5 MiB), splash_region=0xE3940000 (43 MiB).",
+]
+next_action = ["Feed ~/muyu-private-dump/os4040/muyu-memory.json into UEFI MemoryMapLib and DarwinBoot/ADT builder."]
+
+[[area]]
+id = "storage_ufs"
+status = "device-verified"
+sources = ["target unit live-fdt.dtb + gpt-sda-head.bin", "yehua123-oos/UniXNU-muyu (drivers/ShengUfs/GccUfs.h)"]
+findings = [
+  "Device-verified ufshc@0x01d84000 (size 0x3000), GIC SPI 0x109 (265), apps-smmu@0x15000000 stream ID 0x60, clock-controller@0x00100000.",
+  "Device-verified 256 GB UFS 4.0 LUN0 (/dev/block/sda): 4096 B sectors, total_lba=61,949,952 (236.32 GiB), last_usable=61,949,946; 31 protected stock partitions (1..31, switch..super ending at LBA 2,961,407).",
+  "Device-verified partition 32 userdata: first_lba=2,961,408 (0x2D3000), last_lba=61,949,946 (0x3B147FA), size=230,423.98 MiB (225.02 GiB) — matches UniXNU-muyu geometry identically.",
+  "Device-verified cliffs GCC offsets (extracted directly from stock gcc-cliffs.ko and live /sys/firmware/fdt): UFS block at GCC_BASE + 0x77000 (0x177000) and UFS MEM PHY at GCC_BASE + 0x9e000 (0x19e000) — note UniXNU-muyu-17-build had double-added 0x100000.",
+  "Device-verified NativeUfs startup on XNU 27.3: GCC clocks, ufshc@0x1d84000, apps-smmu@0x15000000, and GPT scan completed cleanly without panic (waiting for macos_root partition).",
+]
+next_action = ["Build macOS 27.3 APFS system volume (root.img) and stage into a dedicated macos_root partition (after user confirmation)."]
+
+[[area]]
+id = "display_gop"
+status = "device-verified"
+sources = ["target unit live-fdt.dtb + /proc/cmdline + /sys/bus/i2c", "Project-Silicium/Mu-Silicium (muyuPkg/muyu.dsc)"]
+findings = [
+  "Device-verified panel: mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid (CSOT), mdss_mdp@0x0ae00000, dual-DSI (ctrl0 0xae94000, ctrl1 0xae96000).",
+  "Device-verified dual KTZ8866 backlight controllers on i2c-2@0x11 and i2c-7@0x11 (same family as erhai dual KTZ8868@0x11).",
+  "Device-verified physical scanout is portrait 2136x3200 with ORIENTATION_270 (3200x2136 landscape), 30..144 Hz, MaxBrightness=4095.",
+  "Device-verified live splash_region=0x00E3940000 (43 MiB), matching Mu-Silicium muyuPkg Display_Reserved.",
+  "Device-verified NativeGopDisplay live on XNU 27.3: IOMFBNumLayers=1, 3200x2136@60 Hz 8-bit SDR sRGB, 239x163 mm, VBL 60 Hz, power states + hot plug registered.",
+]
+next_action = ["Boot macOS 27.3 WindowServer / Finder desktop on NativeGopDisplay and test touch input."]
+
+[[area]]
+id = "input_touch"
+status = "device-verified"
+sources = ["target unit live-fdt.dtb + /odm/firmware + /sys/bus/spi", "yehua123-oos/UniXNU-muyu (package/TouchBoardMuyu.h)", "iOSNJBrepo/macOS-uke (touch/src/package/TouchBoard.h)"]
+findings = [
+  "Device-verified spi1.0 -> novatek,NVT-ts-spi on QUPv3_0@0x00ac0000 / SE4@0x00a90000, spi-max-frequency=19.2 MHz, irq-gpio=54 (0x36), lcd_id-gpio=26 (0x1a), 60x40 matrix (IC_X=0x3c, IC_Y=0x28).",
+  "Device-verified panel is CSOT (o81_42_02_0b); matching firmware archived: novatek_nt36532_o81_fw_csot.bin (245,760 B, sha256 6dde1689...).",
+  "Upstream-verified clocks/TLMM match uke 100%: GCC vote 0x52008, RCG 0x183c8, TLMM reg base 0x0f100000, SPI GPIO 16..19, TLMM SPI 208.",
+  "Phase 3 peripherals also device-verified on I2C/PCIe: 2-000e wcd939x-i2c, 4-0034..37 4x aw882xx_smartpa, 0000:01:00.0 PCIe 17cb:1107 WCN7850 (kiwi_v2), IICKeyboard (XM_O81_V209-0729).",
+]
+next_action = ["Port macOS-uke UkeTouchPointer + NativeNovatekTouch with novatek_nt36532_o81_fw_csot.bin."]
+
+[[area]]
+id = "wifi_wcn7850_passive_rx"
+status = "device-verified"
+sources = ["Private Boot 44 XNU log, lines 1987-2064", "Private Boot 45 XNU log, lines 1984-2061", "Private Boot 46 XNU log, lines 1475-1628 and 1936", "Private Boot 47 XNU log, lines 1480-1483, 1545, 1661-1735 and 1851 (2026-12-12)", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp"]
+findings = [
+  "WCN7850 on muyu completed cold calibration, MHI, QMI and WMI ready. A batched passive scan covered the CN 2.4 GHz list. Full 5 GHz coverage, association and IP connectivity remain unverified.",
+  "Boot 44 (level 6, CN, cal=1, iova=1, l6pre=1471, scanwait=15000) visited 8/26 channels and found 12 BSSs across both bands. Last WMI event at +581 ms.",
+  "Boot 45 added piano-wifi-band=0 and register snapshots. Visits to channels 1 through 12 of 13 yielded 21 management frames and 16 BSSs. Last WMI event at +1726 ms. No completion event in either run.",
+  "Boot 45 BHI DBG2/3 changed from cafecace/cafecace at +1500 ms to 014fbff9/000004d8 at +3002 ms with one WMI credit still available. STOP_SCAN went out at +15005 ms. VDEV deletion timed out. The host forced RDDM later. Both dumps report cmnos_thread_patch.c:1240, inner line 845.",
+  "Boot 46 added piano-wifi-short=1. The CN regulatory list stayed at 13 channels. START_SCAN visited 2412, 2437 and 2462 MHz. Completion arrived at +471 ms with reason 0. The driver received 10 beacons from 8 BSSs, deleted the VDEV without STOP_SCAN and reached stage 613. PianoWifiEthernet published the list and enabled the interface with link down.",
+  "Boot 46 received 15 WMI diagnostic events (0x1d011). The last 12 had TLV tag 0x11 and two zero leading words. This run did not reproduce the earlier assertion or establish its cause.",
+  "Boot 47 replaced piano-wifi-short=1 with piano-wifi-batch=1 at level 6, band=0. One VDEV visited all 13 channels exactly once in five groups (1/6/11, 2/7/12, 3/8/13, 4/9, 5/10). All five scan IDs returned reason 0, the last at +2438 ms. No STOP_SCAN or RDDM occurred. Stage 613 completed.",
+  "Eight management frames yielded seven BSSs, all in the first group. One frame was ignored by the beacon parser. PianoWifiEthernet received seven results and enabled the interface with link down. A single successful run does not establish long-term stability or explain the earlier failures.",
+]
+next_action = ["Repeat the original five batches with handoff enabled. Compare per-channel management events on channels 1, 6 and 11 before drawing conclusions about scan stability."]
+
+[[area]]
+id = "wifi_wcn7850_level7_handoff"
+status = "device-verified"
+sources = ["Private Boot 48 XNU log, lines 1875-1954", "Private Boot 48b XNU log, lines 1561-1607 and 1887-1895", "Private Boot 48c XNU log, lines 1449-1466, 1617-1698 and 1889-1902", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp"]
+findings = [
+  "Boot 48 reordered the first group to 11/6/1. The first group completed. The second stalled after its first channel. BHI DBG2/3 showed 014fbff9/000004d8 at +601 ms. The driver withheld handoff. The cause of the intermittent assertion remains unknown.",
+  "Boot 48b kept the VDEV through step 629 and entered level 7 after one passive scan on 2462 MHz. No AP was delivered. No association frames were sent.",
+  "Boot 48c added an active wildcard scan on the allowed channel before passive listening. Both requests completed with reason 0 in 62 and 357 ms. The same VDEV reached step 701. Through the 10 s wait, there were zero WMI management events, zero ignored frames and zero BSSs. The device was deleted cleanly. HyperOS saw the designated WPA2 AP on the same channel before and after the run.",
+  "Boot 48c reached step 701. Boots 49c and 49d subsequently matched the exact AP and reached step 709. The selector uses a digest of SSID and BSSID, with no credentials or alternate AP. WPA2 key negotiation and IP connectivity remain untested.",
+]
+next_action = ["Diagnose the step 709 management TX failure recorded below."]
+
+[[area]]
+id = "wifi_wcn7850_scan_order"
+status = "device-verified"
+sources = ["Private Boot 49 XNU log, lines 1624-1638 and 1924-1931", "Private Boot 49b XNU log, lines 1766-1773 and 1962-1969", "Private Boot 49c XNU log, lines 1462-1463 and 1554-1742", "Private Boot 49d XNU log, lines 1461-1547 and 1998-2021", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp"]
+findings = [
+  "Boot 49 used piano-wifi-compare=1. Three separate passive requests for 2412, 2437 and 2462 MHz at 350 ms dwell completed with zero WMI management events, including a 10 s wait after handoff.",
+  "Boot 49b used piano-wifi-compare=2. One passive request for 2412/2437/2462 MHz at the same dwell completed in 1070 ms. The driver received 5/8/0 management frames respectively and listed 10 BSSs. The one ignored frame had FC 0x40. The designated AP was absent and no association was attempted.",
+  "Boot 49c changed the order to 2412/2462/2437 MHz (compare=4). The scan completed in 1071 ms with 8/8/0 frames in visit order and 13 BSSs. The missing results followed the last position in this comparison. The designated AP matched on channel 11 at -35 dBm. Peer mapping and VDEV start succeeded. Step 709 built three authentication frames. No TX completion or authentication answer was logged before step 715.",
+  "Boot 49d repeated compare=4. The driver received 7/8/0 management frames in visit order and matched the same AP at -27 dBm. Peer mapping, 17 reorder queues and VDEV start succeeded. WMI 0x7008 returned 1, 1, 0 for the three authentication attempts. Only two were queued. CE reached 44/44, with no management TX completion or authentication answer. The aggregate descriptor count includes the unsent attempt.",
+  "The first TX sample showed cafecace/cafecace in BHI DBG2/3. The second sample 505 ms later showed 014fbff9/000004d8 with MHI still in AMSS. The third attempt waited with no credit. The bounded teardown exited after 12001 ms and preserved the step 709 timeout. VDEV deletion also timed out. There is no evidence of over-the-air delivery or AP refusal.",
+]
+next_action = ["Keep compare=4 for management TX tests. Check the last-channel RX issue independently."]
+
+[[area]]
+id = "wifi_wcn7850_mgmt_tx"
+status = "device-verified"
+sources = ["Local qca_cld3_kiwi_v2.ko SHA-256 4b72eef974a432d76a5d011371e85d633efcdee2d052c7c02ec3d15bd4acf4bb, send_mgmt_cmd_tlv and wma_mgmt_tx_bundle_completion_handler", "Private Boot 50 XNU log, lines 1499-1500 and 1731", "Private Boot 50 retry 1 XNU log, lines 1740-1875 and 2019-2044", "Private Boot 50b XNU log, lines 1852-1893"]
+findings = [
+  "The local kiwi_v2 non-MLO management TX command has a 40-byte fixed payload (0x1a6), up to 64 inline bytes rounded to 4 bytes, and an 8-byte TX_SEND_PARAMS (0x284). The address carries 32 low bits and 5 high bits. Unused controls and overrides are zero in this experiment.",
+  "Boot 50 missed the designated AP on its first run. The same image matched on retry. The first 0x7008 command was 96 bytes including the WMI header and 30 frame bytes. BHI DBG2/3 changed from cafecace/cafecace before enqueue to 014fbff9/000004d8 by +21 ms with CE 43/43 and one available WMI credit. Three frames were built, two queued, none completed or acknowledged. The step 709 timeout and failed VDEV deletion persisted. Bundle parsing has host coverage only.",
+  "Boot 50b enabled piano-wifi-authdelay=1. The selected AP matched. VDEV_START returned status 0 after 35 ms. The first sample 22 ms after the response already showed BHI DBG2/3 014fbff9/000004d8. The probe stopped before building or queuing any authentication frame. VDEV deletion timed out. The signature can occur without 0x7008. Its exact onset and cause remain unresolved.",
+]
+next_action = ["Resolve the pre-authentication failure recorded in wifi_wcn7850_vdev_start before evaluating management TX."]
+
+[[area]]
+id = "wifi_wcn7850_vdev_start"
+status = "device-verified"
+sources = ["Local qca_cld3_kiwi_v2.ko send_vdev_start_cmd_tlv, vdev_start_mlo_params_size, vdev_start_add_mlo_params and vdev_start_add_ml_partner_links", "Private Boot 51 retry 1 XNU log, lines 1843-1914", "Private Boot 51b retry 1 XNU log, lines 1517-1748", "Private Boot 51c XNU log, lines 1917-2042 and retry 1, lines 1638-1753"]
+findings = [
+  "The stock single-link VDEV_START contains a 128-byte fixed payload, a 24-byte channel payload, an empty NoA array, a 0x3d6 parameter with zero flags for this test and an empty partner array. Boot 51 uses 184 bytes including the WMI header. Newly added fixed words are zero.",
+  "Boot 51 matched the authorized AP on 2462 MHz. With peer routing and 17 REO queues enabled, the debug registers were clear before peer creation, before REO, before VDEV_START, at its successful response and at +2 ms. At +7 ms they read 014fbff9/000004d8. No authentication frame was built or queued.",
+  "Boot 51b used the same kernel with piano-wifi-l7=1853 (0x73d). Peer mapping remained enabled while default peer routing and REO setup were skipped. The driver reported zero queues and the same change between +2 ms and +7 ms. VDEV deletion timed out in both runs. Each first boot left a stale log, so only the verified retries are reported.",
+  "Boot 51c restored the 17 queues and requested HT with piano-wifi-phy=1. The first scan missed the AP. The retry matched it, selected HT20 with two streams (channel info 0x805), and received a successful VDEV start response after 37 ms. BHI still changed between +2 and +7 ms. No authentication frame was queued and VDEV deletion timed out. The three observations do not establish the underlying firmware cause.",
+]
+next_action = ["Continue the offline receive-path comparison in wifi_wcn7850_offline_rx_handoff. Preserve the AP restriction and pre-authentication stop condition for any future device test."]
+
+[[area]]
+id = "wifi_wcn7850_offline_rx_handoff"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local boot52-offline kernel collection and host test outputs"]
+findings = [
+  "Level 7 now continues polling an already programmed data path after scan handoff. It discards payloads and returns buffers. Level 8 retains exclusive delivery. No HTT message formats or RX filters changed.",
+  "The host model covered concurrent WMI and data events, ring wrap, deferred refill, bounded work, unknown addresses, teardown and Level 8 isolation. All 14 host suites and sanitized WMI and DP tests passed. The local kernel collection linked both Wi-Fi drivers.",
+  "Static tracing of the stock unbundled linear path gives HTT payload sizes 4, 56 and 112 bytes and HIF lengths 12, 64 and 120 bytes. The port builds 8, 52 and 72 bytes before HTC framing. Level 7 omits RX selection. No device run has established the cause of the Boot 51 series firmware signature.",
+]
+next_action = ["Continue the RX selection and buffer routing comparison in wifi_wcn7850_kiwi_rx_layout."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_rx_layout"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-rx-offline kernel collection and host test outputs"]
+findings = [
+  "Static Kiwi BE selection uses packet offset 272 unless cds_get_conparam returns 4, which selects 400. Both branches clear the header offset. The port defaults to packet offset 400 and header offset 272. The runtime branch on the tablet remains unconfirmed.",
+  "The stock BE branch gives W5 0x00200000 and the port uses 0x01240000. Only the verified portion of the stock selection was modeled. No new HTT command was enabled.",
+  "Shared REO and WBM frame parsing passed 32 synthetic boundary cases. All 14 host suites and sanitized WMI and DP tests passed. Kernel collection SHA-256 1aa6cd976dc5179ec7f6536b3dfcddafdae006f0f2c8171719b05e42429bdc67 was built locally only.",
+]
+next_action = ["Continue the HTT comparison in wifi_wcn7850_kiwi_htt_defaults."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_defaults"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-offline kernel collection and host tests"]
+findings = [
+  "The stock metadata table and cfg_parse initialization give dp_pdev_lmac_ring=0, mon_drop_thresh=32 and dp_rx_buffer_size=2048. These are compiled defaults. Runtime overrides and HAL ring flags on the tablet remain unknown.",
+  "With HAL flag bit 3 clear and these defaults, RX selection W0 is 0x0c00010c or 0x0c00020c, W1 is 2048 and W11 is 32. QDF control-area clearing does not establish the contents of SRNG W13 or the untouched RX extension words.",
+  "The port now rejects invalid SRNG geometry before encoding. Host replay recovered from three turns without a free CE TX buffer and announced all four active rings exactly once. All 14 suites, sanitized WMI and DP tests, and the local kernel collection build passed. No device run or wire format change.",
+]
+next_action = ["Continue with wifi_wcn7850_kiwi_rx_ownership for receive routing and VDEV preparation."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_rx_ownership"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-rbm-offline kernel collection and test outputs"]
+findings = [
+  "The stock BE receive pool sets return manager 6. A sanity branch accepts 6 and 8. All three Boot 51 retries used manager 4. The Kiwi four-destination branch computes IX2 and IX3 as 0x73217321, while the port routes to one ring. Actual stock routing at runtime remains unknown.",
+  "A synthetic duplicate completion while waiting for refill space was delivered again in the original code. The port now claims each buffer before delivery, records the observed manager and ignores duplicates until repost. Both manager configurations passed handoff replay. All 14 host suites, sanitized WMI and DP runs, and the local collection build passed.",
+  "The stock pre-start paths include conditional NSS/chain and aggregation commands 0x5021 and 0x5019. The port has not enabled either command or changed routing or manager defaults. No tablet test was performed.",
+]
+next_action = ["Continue the receive and pre-start comparison in wifi_wcn7850_kiwi_reo_poll."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_reo_poll"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-offline kernel collection and host tests"]
+findings = [
+  "The original poller missed frames placed on the fourth programmed destination ring in both direct and shadow register simulations. All four programmed rings now share a 64-entry RX budget. Each active ring publishes its own tail and all rings use a common deferred refill queue. Hardware steering and RBM defaults are unchanged.",
+  "Stock service index 0xa0 maps to wire bit 173 for NSS/chain setup. Index 0xf6 maps to wire bit 292 for aggregation flag 0x40. Diagnostics distinguish unavailable bitmap data from a cleared bit. No new WMI command is sent. Stock compiled TX/RX aggregation defaults are 1024/256 and the AMSDU count default is zero. Runtime overrides remain unknown.",
+  "All 14 host suites passed, including four-ring wrap, contention, duplicate and capability replay. WMI and DP also passed ASan and UBSan. Both drivers linked in the local kernel collection. No device run was performed.",
+]
+next_action = ["Continue the first-join comparison in wifi_wcn7850_kiwi_join_sync."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_join_sync"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-join-offline kernel collection and host tests"]
+findings = [
+  "The stock join path has beacon and probe-response callbacks, paired timer cleanup on success and timeout, and result dispatch through 0x3ed. Separate direct confirmation paths exist. The eight per-band chain and NSS fields default to 0x02492492 before hardware and coexistence limits.",
+  "The Level 7 exact-target diagnostic now waits for a matching management event after VDEV start. The optional delay and BHI sampling remain anchored to the start response. Normal joins retain their timing. No new probe request or configuration command was added.",
+  "The previous host model queued authentication after 500 ms with no new target frame. The new regression timed out with zero queued frames and completed cleanup. All 14 host suites, sanitized station and WMI runs, and the local collection build passed. No tablet run was performed.",
+]
+next_action = ["Continue the management frame comparison in wifi_wcn7850_kiwi_mgmt_rx."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_mgmt_rx"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-mgmt-offline kernel collection and host tests"]
+findings = [
+  "Stock WMI management event 0x7001 uses the same channel, length, status and frequency offsets as the port. The stock beacon filter removal branch requires a channel switch in progress and a per-VDEV flag. Host BSSID checks and optional beacon rate limiting are separate.",
+  "The Level 7 exact-target diagnostic now counts management events before dispatch and at the station, with first-event times and one result per station event. No new wire command or change to target eligibility. The Boot 51b management event was already present at +2 ms and its subtype remains unknown.",
+  "A CE/HTC/WMI host replay covered an earlier beacon, a consumed event, malformed length, receive error and valid target beacon. All 14 suites, sanitized WMI and station tests, and the local kernel collection build passed. No tablet run was performed.",
+]
+next_action = ["Continue the first-join comparison in wifi_wcn7850_kiwi_start_response."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_start_response"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/assoc_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-start-offline kernel collection and tests"]
+findings = [
+  "Kiwi reads ten words from the start response, selects a timer by response type, and dispatches through VDEV and MLME callbacks. The MAC ID adjustment is conditional. Runtime MAC ID, streams and maximum power are unknown for Boot 51.",
+  "The station now starts the response timer on transport acceptance and ignores restart, unknown-type and out-of-window responses. Canceling a pending start no longer sends a stop for an unsubmitted command. The exact-target diagnostic retains metadata for the first eight WMI events during synchronization.",
+  "The new station regression failed on the old code and passed after the fix. All 14 host suites, sanitized STA, association and WMI runs, and the local kernel collection build passed. The tablet was not used and the firmware assertion remains unresolved.",
+]
+next_action = ["Continue the diagnostic and MAC ID comparison in wifi_wcn7850_kiwi_diag."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_diag"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-pdev-offline kernel collection and tests"]
+findings = [
+  "Kiwi maps 0x1d011 to diag_fw_handler. Boot 46 completed its scan with the same diagnostic count and retained length sequence as the Boot 51 scans. The old logs do not establish post-start payload contents or an assertion cause.",
+  "Service 99 in SERVICE_READY feeds the stock resource field copied to INIT word 53 and checked during MAC ID conversion. VDEV_CREATE and SCAN_CHAN_LIST use a replaceable PDEV converter. SET_CURRENT_COUNTRY uses another slot and PDEV_SET_PARAM selects by a flag. The port records service 99 and actual INIT words 53 and 54 without changing commands.",
+  "The exact-target probe keeps checking health while the first authentication frame waits for transport credit. Authentication and association response deadlines now start on acceptance. The diagnostic summary counts 0x1d011 through first submission without storing payloads. Deferred refill replay covered queue wrap, partial draining and duplicates before repost.",
+  "All 14 host suites, ASan and UBSan runs for STA, WMI and DP, and the local kernel collection build passed. No tablet run was performed. The Boot 51 pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue the radio capability and PDEV comparison in wifi_wcn7850_kiwi_macphy."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_macphy"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHe.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-macphy-offline kernel collection and tests"]
+findings = [
+  "Stock MAC/PHY extraction and WMA field labels place the 2.4 GHz and 5 GHz TX/RX masks at words 12/13 and 20/21. The old diagnostic printed words 9 through 12. The Boot 51 logs establish a 2.4 GHz TX mask of 3 for PHY 0 in modes 0 and 5. The other masks are unavailable.",
+  "The port now extracts the target PDEV from the low byte of word 1. A synthetic nonzero upper byte previously reached the optional non-EXT2 INIT band map. The Boot 51 path omits this map. Stock first PDEV attach and channel list inputs are zero. The converter switch and final stock INIT word 54 remain unconfirmed at runtime.",
+  "The two focused replays failed 13 and 14 checks before the respective fixes. All 14 host suites, sanitized WMI, STA and PHY tests, and the local kernel collection build passed. The tablet was not used. The pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue the VDEV stream and RX ownership comparison in wifi_wcn7850_kiwi_streams."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_streams"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-stream-offline collection and test outputs"]
+findings = [
+  "The stock STA create path caps the configured receive stream count separately for each band and writes identical TX and RX counts within a band. The port retains the two-stream default and carries the submitted counts through candidate selection, PHY and VDEV start. A simulated 5 GHz to 2.4 GHz fallback updated only NSS.",
+  "The previous poller failed three checks when duplicate completions were visible before repost but processed later. The driver now compares ring positions with the recorded producer boundaries at repost. A 16383-entry release backlog drained without dropping the first new use of the cookie. Completions first seen after repost remain ambiguous.",
+  "Stock initialization checks wire service 77 and initially selects preferred mode 11. The three optional callback slots are known, their runtime bindings and the final value of INIT W54 are unresolved. INIT, RBM and REO routing are unchanged.",
+  "All 14 suites, sanitized WMI, STA, PHY and DP runs and the local kernel collection build passed. There was no tablet run. No causal link to the Boot 51 assertion has been established.",
+]
+next_action = ["Continue the initialization comparison in wifi_wcn7850_kiwi_init."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_init"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-init-offline collection and tests"]
+findings = [
+  "Service bits 77 and 220 gate EXT and EXT2. The port now waits for announced events, rejects premature or malformed EXT2 and freezes inputs before INIT. Stock preference 11 skips ranking and mode TLVs. Ranked row 5 in Boot 51 does not prove which hardware mode was active.",
+  "The stock service-ready callback replaces the initial TX and RX masks with a mask derived from the radio chain count. The port no longer forces 7 after EXT2. The host replay sends 3 for both masks with two chains and uses peer metadata version 2 when service 365 is set.",
+  "The Boot 51 topology replay matched all 128 retained INIT bytes in three logs. The other 248 bytes were not captured. The generic REO table places selector 7 at index 4. Hardware steering and optional INIT callbacks remain unconfirmed. Routing is unchanged.",
+  "All 14 host suites, sanitized WMI, STA, PHY and DP runs and the local collection build passed. No tablet run was performed. The pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue the HTT comparison in wifi_wcn7850_kiwi_htt_wire."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_wire"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-wire-offline collection and tests"]
+findings = [
+  "Kiwi sends a four-byte version request. Levels 6 and 7 now use that encoding. Level 8 and above keep the TCL metadata v2 option. The version wait starts at transport acceptance and ignores premature, duplicate and late responses.",
+  "The stock handler compares HTT 3.134 with the reported version. Boot 51 logs show 3.129 and message types 0 and 0x30. Type 0x30 carries PPDU link field information. The port records only counts and the last valid width and offset.",
+  "HAL 14 and 15 compiled defaults imply W11/W12 of 0x00400000/0x400 and 0x00010008/0. The polling port keeps zero thresholds. SRNG W13 and parts of the RX selection tail remain unresolved.",
+  "All 14 host suites, sanitized WMI, STA and DP runs, and the local collection build passed. The tablet was not used. The pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue the HTT target-attach and RX selection audit in wifi_wcn7850_kiwi_htt_target_attach."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_htt_target_attach"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-htt-target-attach-offline audit and tests"]
+findings = [
+  "Static audit of dp_soc_attach_target_wifi3 confirms the stock order: 0x00 version request, HAL 14 HTT 5 refill0, optional IPA-gated HAL 14 HTT 6 refill2, per-MAC HAL 14 HTT 0 buffer and HAL 15 HTT 7 error rings, monitor ring setup, and 0x0c RX ring selection before VDEV_CREATE and VDEV_START. The port omits 0x0c at Level 7 and keeps 0x0c gated under Level 8.",
+  "hal_attach maps Kiwi/Mango/Peach target types 31, 34 and 37 to hal_kiwi_attach, and dp_mon_ops_register maps all three to monitor_ops_1_0 rather than monitor_ops_2_0. dp_mon_register_feature_ops_1_0 zeroes optional 0x0c callbacks +0x330/+0x340/+0x348/+0x350/+0x358/+0x360 and installs a no-op +0x3e8. On Kiwi, 0x0c writes W0..W11, W16=0 and W20=0; W12..W15, W17..W19 and W21..W27 (+0x54..+0x6f) are never written by the driver.",
+  "Exhaustive store audit proves htt_srng_setup writes W0..W12 only (W13 unwritten). dp_srng_configure_interrupt_thresholds reads INI overrides only for REO_DST (0) and WBM2SW_RELEASE (13); HAL 14, 15 and 17 use compiled defaults with no runtime override (HAL 17 512/1/128 -> W11 0x00400002, W12 0x100). HAL swap flag bits 3..5 are never set. Under rxdma1_enable=0, dp_mon_htt_srng_setup_1_0 skips HAL 16/18/19 and sets up HAL 17 HTT 1 monitor status rings per MAC.",
+  "Independent host replays in wmi_host.cpp and dp_host.cpp verified the target-attach HTT sequence (4-byte and 8-byte version paths, with and without HAL 17) and paired 0x0c layout/frame-offset boundaries (refusing Kiwi/KiwiMode4 0x0c builds and checking the 1776 B boundary between 272 B and 400 B headers). wifi-flow-audit.py (199 functions, 213 calls), all 14 host suites (-Werror) and sanitized WMI/STA/DP runs passed. No driver code changed and no tablet run was performed; the pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue the REO, repost, INIT and PDEV closure audit in wifi_wcn7850_kiwi_reo_init_closure."]
+
+[[area]]
+id = "wifi_wcn7850_kiwi_reo_init_closure"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-init-offline audit and tests"]
+findings = [
+  "Static audit of Kiwi REO config proves PCI 0x1107 maps to arch_id=1 (CDP_ARCH_TYPE_BE, soc+0x4648), dp_soc_cfg_attach forces cfg+0x224=0 (always using cfg+0x24 dp_reo_dest_rings=8 and dp_reo_frag_dst_set=0), and compiled defaults set dp_rx_hash=1 and dp_reo_rings_map=0x7. Because dp_ipa_ring_resource_setup reserves reo_dest_ring[3] (soc+0x1558, REO2SW4, selector 4, IX=0x44444444) for IPA and dp_get_num_rx_contexts masks ~0x88 (excluding indices 3 and 7), selector 7 maps to index 4 = REO2SW5 (SRNG ID 5, R0 0xa386c4, R2 0xa3b068). The port programs REO2SW1..4 only and keeps IX2=IX3=0x11111111.",
+  "Static audit of stock RX repost handling proves dp_rx_desc_cookie_2_va_be and dp_rx_wbm_err_reap_desc_be use 11-bit page + 9-bit offset cookies with zero generation bits; dp_rx_process_be and dp_rx_wbm_err_reap_desc_be check only rx_desc->in_use before repost (asserting via dp_rx_dump_info_and_assert) while dp_rx_wbm_desc_nbuf_sanity_check is a no-op. The port keeps wire cookie encoding unchanged and relies on RxPostHistory for pre-repost duplicates.",
+  "Module-wide .text scans prove target_info+0x1678 (tif_ops) is never written outside unrelated cfg_parse (0x2490) -> always NULL, so all four optional INIT/EXT callbacks (+0x40/+0x48/+0/+0x60) are unconditionally skipped and mobile CLD3 uses wma_legacy_service_ready_event_handler. preferred_hw_mode (+0x1e8) has only 3 target stores and stays 11 on multi-mode Kiwi EXT (0, 5, 8). W54 (target_info+0x140 = resource+0x100) is written pre-INIT only by wma_rx_service_ready_event as unconditional 7 (port sends 0; all 3 lmac_get_tgt_res_cfg callers are post-INIT).",
+  "Static audit closes PDEV ID routes: reg_set_country unconditionally passes 0xff to reg_get_psoc_tx_ops+0x28 -> tgt_if_regulatory_set_country_code (sole caller of wmi_unified_set_country_cmd_send) -> send_set_country_cmd_tlv (+0xe28, 0xff > 2 -> wire 0). All WMA callers of wmi_unified_pdev_param_send clear param+0x8=0 (selecting +0xe00 legacy, wire 0). Both match port kWmiPdevIdSoc=0.",
+  "Independent host replays (dp_host.cpp::testKiwiReoGeometryAndPostRepostScope and wmi_host.cpp::testKiwiInitW54AndPdevRoutes), wifi-flow-audit.py (227 functions, 230 calls), all 14 host suites (-Werror) and ASan/UBSan WMI/STA/DP runs passed. No non-test driver code changed and no tablet run was performed; a single-variable Level 7 decoupling plan (baseline 0 vs 0x0c vs HAL 17 vs W54=7) is documented in docs/WIFI-MUYU-FLOW.md; the Boot 51 pre-auth firmware assertion remains unresolved.",
+]
+next_action = ["Continue with wifi_wcn7850_boot52_53_rddm for Boot 52 baseline and Boot 53-retry1 Level 7 RDDM findings."]
+
+[[area]]
+id = "wifi_wcn7850_boot52_53_rddm"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/boot52 and ../muyu-build/boot53 archives, host tests, and tablet Boot 52/53/53-retry1 logs"]
+findings = [
+  "Boot 52 (Experiment 0 baseline using kiwi-htt-wire-offline KC 54470cec..., esp.img f0f88575...) verified all prior offline fixes on hardware: EXT service 77 yes (received 1), EXT2 service 220 yes (parsed 1, 0 bad messages), 4-byte HTT version request -> 3.129 (0x30 valid, link bits/offset 3/21), Kiwi PDEV service 99 yes, NSS/chain service 173 yes, aggregation service 292 no, WMI_INIT 376 B with TX/RX masks 0x3/0x3, W53=0, W54=0, HAL 17 already OFF (l6pre=0x5bf, rings announced 4 of 6), and continuous dpPoll. Despite all fixes, VDEV_START still returned status 0 (37 ms) and BHI DBG2/3 flipped to 014fbff9/000004d8 at +7 ms with 0 auth frames built/queued.",
+  "Added opt-in boot-arg piano-wifi-w54 (default 0) wired into wmiBuildResourceConfig/wmiBuildInit/LinkOptions and added Level 7 pre-TX RDDM capture (dumpL6FailureState before linkTeardown + forceRddmAndReport on preTxAsserted && gArgs.rddm). All 14 host suites, ASan/UBSan WMI/STA/DP runs, wifi-flow-audit.py (227 functions, 230 calls), and local KC build passed (Boot 53 KC 902d40f860f81af1e53f1449bc36532281edfa016db1f40dbfb9e14b471da035, 78 entries / 321 private segments, 0 problem slots; esp.img ecfd6771...).",
+  "Boot 53 first run missed the target AP on a single 3-channel scan, waited 10,000 ms cleanly at step 701 with zero assertion, and deleted the VDEV. Boot 53-retry1 (temp boot only, no reflash) matched on 2462 MHz, hit VDEV_START status 0 (36 ms), asserted at +12 ms (+2/+5 ms clean), skipped auth, and captured full Level 7 RDDM (Q6-SFR.bin + Q6-SRAM.bin + SMMU state) before returning cleanly to Android slot _a.",
+  "BREAKTHROUGH from Boot 53-retry1 Q6-SFR.bin: exact assertion text is 'cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000, q6 regs[0..3] 01575ce8 01575cf0 0121dc58 0121dbb0, with zero SMMU faults (sGFSR 00000000, bank 69 fsr 00000400). This is bit-for-bit identical to the historical Level 6 scan-only assertions in Boots 44, 45, and 48 (before Level 7, PEER_CREATE, REO_QUEUE, or VDEV_START ever ran).",
+  "Causal narrowing: Level 7 commands and TX auth frames are not the root cause; VDEV_START on an active 2462 MHz channel merely triggers the latent Level 5/6 setup or RX-path bug deterministically within +2..+12 ms (while idle waiting never asserts). Remaining high-priority Level 5/6 divergences from stock qca_cld3_kiwi_v2.ko are: (1) WMI_INIT W53=1 + W54=7 (stock sets both when service 99=yes; port sends 0/0), (2) missing HTT 0x0c RX_RING_SELECTION_CFG before VDEV_CREATE/scan, and (3) Kiwi BE RBM=6 + REO2SW5 (IX2/IX3=0x73217321) + 56 B HTT 0x01 W11/W12 thresholds.",
+]
+next_action = ["Continue with wifi_wcn7850_w53_rxsel_toggles for offline W53/W54 and Level 6/7 HTT 0x0c toggles and host replays."]
+
+[[area]]
+id = "wifi_wcn7850_w53_rxsel_toggles"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-w53-rxsel-offline kernel collection and tests"]
+findings = [
+  "Added independent opt-in boot-arg piano-wifi-w53 (default 0, clamped 0/1) alongside piano-wifi-w54 (default 0) wired via LinkOptions::initW53/initW54 into wmiBuildInit/wmiBuildResourceConfig. Default behavior stays W53=0, W54=0.",
+  "Added independent opt-in boot-arg piano-wifi-l6rxsel (HttRxSelMode: 0=off default, 1=port-72B, 2=kiwi-112B, 3=kiwi-mode4-112B) wired into WifiLink.h via step kLinkRxSelection (631) / kLinkSendRxSel immediately after HTT SRNG setups and before VDEV_CREATE, matching stock dp_soc_attach_target_wifi3 ordering. Kept httBuildRxSelection refusing Kiwi layouts and added explicit diagnostic builder httBuildRxSelectionKiwi (112 B, audited W0..W11/W16=0/W20=0 with zero-initialized monitor-1.0 tail words), paired automatically with dpPlan RxLayout via rxLayoutForSelectionMode and deduplicated in level8Begin.",
+  "Added unit and full end-to-end host replay tests: dp_host.cpp::testRxSelectionAndLayoutPairing verifies 112 B Kiwi/KiwiMode4 encoding, bounds, and layout pairing; wmi_host.cpp::testKiwiInitW54AndPdevRoutes replays all four (W53, W54) combinations over full Kiwi EXT/EXT2 (service 99=yes) verifying PDEV wire 0 invariance; wmi_host.cpp::testLevel6RxSelectionReplay replays Off/Port72/Kiwi112/KiwiMode4 (4-ring and 6-ring) plus 3-turn CE TX buffer starvation retry during kLinkRxSelection.",
+  "All 14 host suites (-Werror), WMI/STA/DP ASan/UBSan runs, wifi-flow-audit.py (227 functions, 230 calls), and local persistent kernel collection build passed (archived in ../muyu-build/kiwi-w53-rxsel-offline/, KC SHA-256 75799dcf55f105d2c856a07329fa220baa1bb256d3420ac1d9694a5b1b2db53a, 78 entries / 321 private segments, 0 problem slots). No tablet run was performed.",
+]
+next_action = ["Continue with wifi_wcn7850_boot54_56_single_var for Boot 54 (W53/W54), Boot 55 (l6rxsel=2) and Boot 56 (RBM=6) single-variable tablet results."]
+
+[[area]]
+id = "wifi_wcn7850_boot54_56_single_var"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot54, ../muyu-build/boot55 and ../muyu-build/boot56 archives and tablet Boot 54/55/56 logs"]
+findings = [
+  "Executed three single-variable tablet A/B tests using KC 75799dcf55f105d2c856a07329fa220baa1bb256d3420ac1d9694a5b1b2db53a (flashing only macos_esp with verified pre/post SHA-256 and returning cleanly to Android slot _a after each run). All three captured full RDDM with bit-for-bit identical Q6-SFR.bin ('cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000) and zero SMMU faults (sGFSR 00000000, bank fsr 00000400).",
+  "Boot 54 (piano-wifi-w53=1 piano-wifi-w54=7, esp.img b1c0b74a...): firmware accepted WMI_INIT W53=1 W54=0x7 and changed VDEV_START_RESP MAC ID raw from 0 to 1 (confirming firmware honored W53=1), refill tail stayed 4640, REO/EXC/REL=0/0/0, yet asserted at +5 ms (+3 ms clean) post-VDEV_START. Rules out WMI_INIT W53/W54 as root cause.",
+  "Boot 55 (piano-wifi-l6rxsel=2, Kiwi 112 B HTT 0x0c before VDEV_CREATE, esp.img 33da7bc4...): step 631 sent 2/2 Kiwi 112 B 0x0c messages cleanly before VDEV_CREATE. Crucially, (1) refill tail jumped immediately from the constant 4640 (Boots 50-54/56) to 8191 (100% refill ring exhaustion by +101 ms while mac heads stayed 0/0 and REO/EXC/REL=0/0/0), and (2) the exact same 0x1c01bfc:0x1cbbedc line#845 assertion fired EARLIER during Level 6 passive scan (+728..+801 ms, stage 613, after ch 1 + ch 11 beacons/12 diag bursts and switching to ch 6), before VDEV_START was ever sent. Rules out simple 0x0c omission and strongly implicates RX ring/buffer pool or monitor/DP configuration.",
+  "Boot 56 (piano-wifi-l6pre=1983 = 0x7bf enabling kPreRbmSw1 / RBM 6, esp.img 59fb2c0b...): refill buffers posted with RBM 6 (software ring 1), refill tail 4640, Level 6 scan completed (14 BSSs), VDEV_START returned status 0 (36 ms), REO/EXC/REL=0/0/0, yet still asserted at +12 ms (+2/+5 ms clean). Rules out standalone RBM=4 vs RBM=6 as root cause.",
+]
+next_action = ["Continue with wifi_wcn7850_offline_wal_rx_audit for full offline reverse-engineering findings and staged RXDMA/REO offline patch plan."]
+
+[[area]]
+id = "wifi_wcn7850_offline_wal_rx_audit"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local stock amss20.bin, WCNSS_qcom_cfg.ini, qca_cld3_kiwi_v2.ko and cnss2.ko", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiSta.h"]
+findings = [
+  "Firmware crash localization (amss20.bin): Q6-SFR.bin assertion '0x1c01bfc:0x1cbbedc, line#845' (0x34d, 0 SMMU faults) sits inside Q6 ROM wal_rx RX ring management (16 bytes before ROM function 0x01c01c0c; RAM patch helpers 0x1850f30/0x18510dc -> 0x1850d64 invoke 0x01c01c0c for per-MAC RXDMA rings). Both l6rxsel=0 (+5..+12 ms post-VDEV_START, refill=4640) and l6rxsel=2 (Boot 55 Level 6 scan +728..+801 ms, refill=8191) hit the identical wal_rx ROM assertion.",
+  "Verified exact matches (ruled out as primary crash cause): CE pipes (9 pipes, 0..8) and CE services (15 entries) match stock target_ce_config_wlan_kiwi and target_service_to_ce_map_kiwi bit-for-bit; UMAC SRNG R0/R2 bases/strides match hw_srng_table_kiwi; HTT 0x0b ring IDs/types/HP-TP pointer order/W3[25] match htt_srng_setup; dp_mon_htt_dest_srng_setup skips HAL 16/18 on Kiwi (full_mon_mode=0); httBuildRxSelectionKiwi (112 B) matches stock dp_rxdma_ring_sel_cfg_be W0..W11; WMI VDEV_START (32 words) and PEER_REORDER_QUEUE_SETUP (9 words) payload sizes match stock.",
+  "P0-1 (CRITICAL): RX refill ring under-provisioned by 2x. Stock WCNSS_qcom_cfg.ini sets dp_rxdma_buf_ring=4096, dp_rxdma_refill_ring=16384, dp_rx_sw_desc_num=16384, whereas PianoWifi WifiHw.h sets kRxRefillEntries=8192 (8191 posted) for two 4096 MAC buf rings. Directly explains Boot 55: firmware pulls 4640 buffers for 1 MAC and 4640 + 4096 = 8736 > 8191 once both MACs are configured via HTT 0x0c, exhausting refill (tail=8191) by +101 ms.",
+  "P0-2 (CRITICAL): Missing per-MAC RXDMA rings in HTT 0x0b setup. Stock dp_soc_attach_target_wifi3 configures BOTH MAC 1 and MAC 2 for HAL 14 (4096), HAL 15 err_dst (1024, cfg_parse +0x1dc=0x400, HTT 7) and HAL 17 monitor_status (1024, cfg_parse +0x1d4=0x400, HTT 1, cfg+0x313=2) — 7 RXDMA HTT rings total. PianoWifi creates only MAC 1 HAL 15 (missing MAC 2 err_dst), suppressed both HAL 17 rings in Boots 44-56 via kPreNoMonStatus (announcing 4 of 6), and sized kRxMonStatusEntries=64 (16x smaller than stock 1024 and smaller than stock low_threshold=128).",
+  "P0-3 (CRITICAL): HTT 0x0b W11/W12 thresholds sent as 0 vs stock non-zero. Stock wlan_srng_rxdma_buf_cfg=[0x200, 0x0, 0x200] (timer=512, batch=0, low=512; dp_rxdma_refill_lt_disable=0), wlan_srng_rxdma_monitor_status_cfg=[0x200, 0x1, 0x80] (timer=512, batch=1, low=128), and wlan_srng_default_cfg (HAL 15)=[0x8, 0x1, 0x0].",
+  "P0-4 (CRITICAL): Default path (l6rxsel=0) omits HTT 0x0c entirely before VDEV_START, whereas stock always sends 112 B Kiwi HTT 0x0c for both MACs right after HTT 0x0b; Boot 55 enabled l6rxsel=2 without P0-1..P0-3, hitting refill exhaustion.",
+  "P1 (REO/WBM/HWCC gaps): Stock INI sets dp_reo_rings_map=0x3F (6 rings REO2SW1..6 x 6144) and writes IX_0..3 (0xa38004..0x10), hal_reo_set_err_dst_remap_kiwi (0xa38028/0x2c=0), hal_reo_enable_pn_in_dest_kiwi (0xa3804c=1), and HWCC 0xa34090 (0x48 + enables) + 0xa3407c|=0x20000; PianoWifi programs 4 REO rings, omits IX_0/1 and 0xa38028/0x2c/0x4c, and writes 0xa34090=0xb without 0xa3407c bit 17. No driver code changed and no tablet run performed in this round.",
+]
+next_action = ["Continue with wifi_wcn7850_rxdma_reo_hwcc_stageab for implemented Stage A+B offline patches, host replays, and local KC build."]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_reo_hwcc_stageab"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/bringup_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local ../muyu-build/kiwi-rxdma-stageab-offline kernel collection and test outputs"]
+findings = [
+  "Stage A offline RXDMA alignment implemented: raised kRxRefillEntries 8192 -> 16384 and kRxMonStatusEntries 64 -> 1024, expanded kHttRings 6 -> 7 in exact stock dp_soc_attach_target_wifi3 attach order (refill0, MAC 1 buf/err/mon, MAC 2 buf/err/mon), added MAC 2 HAL 15 err_dst draining in httTurn() and RingSnap::errHead1, encoded stock Kiwi HTT 0x0b W11/W12 thresholds (HAL 14 0x00400000/0x400, HAL 15 0x00010008/0, HAL 17 0x00400002/0x100) with diagnostic opt-out bit kPreZeroSrngThresh (1<<11), and raised kDmaWindowBytesL5 96 -> 128 MiB (64 x 2 MiB SMMU blocks with 128->96->64 MiB fallback).",
+  "Stage B offline REO and HWCC alignment implemented after bit-exact stock disassembly verification: confirmed non-IPA Kiwi never writes REO IX_0/1 (hal_reo_read_write_ctrl_ix is IPA-only); added kDpReoErrDstRemap0 (0xa38028=0), kDpReoErrDstRemap1 (0xa3802c=0), and kDpReoPnInDest (0xa3804c=1) in kDpBlockReoSetup; updated kDpBlockCc HWCC to match stock hal_cookie_conversion_reg_cfg_generic_be bit-for-bit (REO_SW_COOKIE_CFG1=0x001d1310, WBM_SW_COOKIE_CFG1=0x00051310, WBM_SW_COOKIE_CFG2 |= 0x4b, WBM_SW_COOKIE_CONVERT_CFG |= 0x1ba, WBM_SW_COOKIE_CFG3 0xa3407c |= 0x20000) with readback dp.wbmCookieCfg3.",
+  "Resolved two integration issues caught by ASan and the KC linker: moved test Model::htt to heap in tests/sta_host.cpp (eliminating an ASan stack overflow in testFailures after HttRx doubled in size), and moved PianoWifi.cpp gHtt/gDp out of static __DATA into IOMallocZero heap allocations inside allocateLists() at level >= 6 (avoiding the 0x89490-byte static __DATA overflow vs desktop KC 0x7d964 largest gap).",
+  "Verification (100% offline, no tablet run): all 14 host suites (-O2 -Wall -Wextra -Werror), WMI/STA/DP ASan/UBSan runs, wifi-flow-audit.py (227 functions, 230 calls), and local persistent kernel collection build passed (78 entries / 321 private segments, PianoWifi + PianoWifiEthernet linked, 0 problem slots; archived in ../muyu-build/kiwi-rxdma-stageab-offline/, kernelcollection-persistent.bin SHA-256 1f497b2a60431cd419346a509d71a2c9799f6cf7a29f24dc8accacb32550570a).",
+]
+next_action = ["Continue with wifi_wcn7850_boot57_stageab for Boot 57 Stage C device-verified results."]
+
+[[area]]
+id = "wifi_wcn7850_boot57_stageab"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot57 archive and tablet Boot 57 logs"]
+findings = [
+  "Executed controlled Stage C tablet verification (Boot 57) using Stage A+B KC 1f497b2a60431cd419346a509d71a2c9799f6cf7a29f24dc8accacb32550570a (../muyu-build/boot57/, esp.img 8dac8acbee88bb66b1f8db1e7bfe4f40eb50ea738c3062360ac3fd7c721ecdd4, BOOT.BIN 9da898c6...; piano-wifi-l6pre=447 piano-wifi-l6rxsel=2 piano-wifi-rddm=1, default 128 MiB DMA window and Stage B REO/HWCC). Verified pre/post macos_esp SHA-256 and returned cleanly to Android slot _a.",
+  "All Stage A + Stage B changes ran cleanly on hardware: heap htt/dp state 1/1, 128 MiB SMMU window (64 x 2 MiB blocks, 73.9 MiB / 112 MiB used), Stage B HWCC readback bit-exact (reo0=0x113000 reo1=0x1d1310 wbm0=0x113000 wbm1=0x51310 wbm2=0x4b wbm3=0x201d4 conv=0x1ba), rings announced 7 of 7 (incl. MAC 2 HAL 15 1024 and dual-MAC HAL 17 1024 with stock W11/W12 thresholds), and 2/2 Kiwi 112 B HTT 0x0c sent.",
+  "Solved Boot 55's refill exhaustion and Level 6 scan crash: with kRxRefillEntries=16384, firmware refill tail stabilized at 8222 (exactly 31 above Boot 55's 8191 cap), Level 6 passive scan completed cleanly (12 BSSs, 16 mgmt frames, 2412=8 2437=0 2462=8, 0 errors), and handed off to Level 7.",
+  "Level 7 VDEV_START (37 ms, status 0) still hit the bit-for-bit identical Q6 ROM assertion at +6 ms (+2 ms clean, 8 non-target 0x7001 mgmt frames at +0 ms, 0 auth frames): Q6-SFR.bin 'cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000, zero SMMU faults (sGFSR 00000000, bank 69 fsr 00000400), refill tail unchanged at 8222, radio buffer/mon/err/REO/EXC/REL all 0/0/0 (posted RBM 4).",
+  "Rules out 8192 vs 16384 refill, missing MAC 2 HAL 15 / dual-MAC HAL 17 1024, zero vs stock HTT 0x0b W11/W12, Kiwi 112 B HTT 0x0c, and Stage B REO/HWCC registers as sole root cause of the post-VDEV_START assertion. Next round returns to pure offline reverse-engineering before any Boot 58 test.",
+]
+next_action = ["Continue with wifi_wcn7850_post_boot57_offline_re for the post-Boot-57 deep offline reverse-engineering audit."]
+
+[[area]]
+id = "wifi_wcn7850_post_boot57_offline_re"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h"]
+findings = [
+  "Completed 100% offline deep reverse-engineering audit after Boot 57 (no driver edits, no tablet reboot/flash) comparing stock qca_cld3_kiwi_v2.ko, cnss2.ko, and WCNSS_qcom_cfg.ini against PianoWifi, strictly separating Class-A shared Level 5/6+RX discrepancies (able to explain Boot 44/45/48 scan + Boot 51b zero-queue + Boot 57 assertions) from Class-B confirmed Level 7 hardware-descriptor/pre-start bugs.",
+  "P0-A (Class-A shared RX/DP): Boot 53-57 all enabled HW Cookie Conversion (hwcc=1, reo1=0x1d1310, wbm2=0x4b, conv=0x1ba) while WifiDp.h's 128-page dp.sptVa remains all-zero (never populated with buffer VAs, unlike stock dp_hw_cookie_conversion_init 0x3b917c); additionally Boot 57 ran posted RBM=4 with 7/7 rings + l6rxsel=2 whereas stock Kiwi always pairs RBM=6 (WBM2SW1_BM_ID) with 7/7 rings + 0x0c (never yet tested together).",
+  "P0-B (Class-A Level 6 WMI_INIT): stock wma_rx_service_ready_ext_event (0x399b00) + init_cmd_send_tlv (0x13b3e4) set W43 flag1 bits 0x80000 (PEER_MAP_UNMAP_V2), 0x100000 (PEER_UNMAP_RESPONSE_SUPPORT), 0x4000000, and 0x80000000, W56=50 (0x32), and W68 host_service_flags bits 0/3/6/13/14; PianoWifi currently sends W43=0x40000600, W56=0, and W68=(1<<1)|(1<<4)|(1<<5).",
+  "P0-C & P0-D (Class-B confirmed Kiwi REO QDESC hardware bugs): stock hal_reo_qdesc_setup_be (0x3d3ebc..0x3d3edc) writes ext descriptor type=10 (0xA: 0xadbeefa4/0xbdbeefa4/0xcdbeefa4) whereas WifiHw.h:1008 writes kReoDescTypeQueueExt=9 (0xef94); stock hal_get_reo_qdesc_size_kiwi (0x3de430) unconditionally returns 0x600 (1536 B, matching hal_get_rx_max_ba_window_kiwi=1024) for all QoS TIDs (!=16) whereas WifiHw.h:1006 packs 16 QoS TIDs at 0x200 (512 B) stride (8320 B vs 24704 B); stock also encodes ba_window=1 as ba_window_size=0 + retry=1 (0x103) rather than bumping QoS window 1->2.",
+  "P1-A & P1-B: stock wma_vdev_pre_start (0x384db4) sends WMI 0x5021 (wma_vdev_nss_chain_params_send, tag 0x2fb, 72 B), BTC chain mode, and tx/rx aggr size before VDEV_START (omitted in PianoWifi); cnss_wlfw_wlan_cfg_send_sync (0x29cb8) sends shadow_reg_v3_cfg (up to 38 regs) for PCI 0x1107 instead of shadow_reg_v2_cfg (TLV 0x17).",
+  "Verified exact matches (ruled out): 9 CE pipes + 15 service mappings, hal_get_idle_link_bm_id_kiwi=1, hal_reo_config_kiwi / hal_reo_set_err_dst_remap_kiwi, WMI_VDEV_PARAM 0x30 (TX_ENCAP) and 0x5b (RX_DECAP) via target_if_vdev_mlme_id_2_wmi (0x9c8a0), WMI_VDEV_CREATE (incl. trailing empty MLO 0x00120000), WMI_VDEV_START (184 B / 0x580080 / 0x500018), and WMI_PEER_REORDER_QUEUE_SETUP (40 B / 0x225).",
+]
+next_action = ["Continue with wifi_wcn7850_p0_reodsc_wmi_offline for the offline implementation, host replay tests, and archived persistent KC."]
+
+[[area]]
+id = "wifi_wcn7850_p0_reodsc_wmi_offline"
+status = "host-verified"
+sources = ["drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiBa.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/ba_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "docs/WIFI-MUYU-FLOW.md"]
+findings = [
+  "Fixed confirmed Kiwi REO QDESC hardware bugs (P0-C + P0-D): changed kReoDescTypeQueueExt 9 -> 10 (0xA, producing stock hal_reo_qdesc_setup_be ext headers 0xadbeefa4/0xbdbeefa4/0xcdbeefa4), expanded kReoQueueQosBytes 0x200 -> 0x600 (1536 B, matching hal_get_reo_qdesc_size_kiwi; kStaReoqBytes = 24,704 B, kReoPoolStep = 1536 B), and removed the QoS ba_window 1->2 bump in reoQueueInit so ba_window==1 encodes ba_window_size=0 + retry=1 (0x103) for all TIDs.",
+  "Changed piano-wifi-hwcc default from 1 to 0 in PianoWifi.cpp (P0-A safety fix while dp.sptVa's 128 pages remain unpopulated all-zeros; piano-wifi-hwcc=1 stays opt-in for A/B and Stage B REO setup remains active).",
+  "Added opt-in diagnostic switches and builders (default 0/off so Boot 57 baseline stays unchanged unless explicitly enabled): piano-wifi-wmiinit-ext bitmask for stock Kiwi WMI_INIT W43 (bit 0 peer-map 0x180000, bit 1 full 0x84180000), W56=50 (bit 2, 0x32), and W68 extra host_service_flags 0x6049 (bit 3); and assocBuildVdevNssChainParams (WMI 0x5021, tag 0x2fb, 18 words / 72 B) gated by piano-wifi-l7 bit 11 (kStaFlagNssChainParams) sent immediately before WMI_VDEV_START.",
+  "Verification (100% offline, tablet untouched): all 14 host test suites (-std=c++20 -O2 -Wall -Wextra -Werror), 4 ASan/UBSan suites (wmi_host, sta_host, dp_host, ba_host with UBSAN_OPTIONS=halt_on_error=1), and tools/wifi-flow-audit.py (227 functions, 230 calls) passed.",
+  "Built and archived local persistent kernel collection in ../muyu-build/kiwi-p0-reodsc-wmi-offline/: 78 entries and 321 private segments, all requested bundles present, PianoWifi (808 ptrs) and PianoWifiEthernet (1675 ptrs, 0 problem slots) linked, kernelcollection-persistent.bin SHA-256 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743.",
+]
+next_action = ["Continue with wifi_wcn7850_boot58a for the controlled Boot 58A tablet verification results."]
+
+[[area]]
+id = "wifi_wcn7850_boot58a"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58a archive and tablet Boot 58A logs"]
+findings = [
+  "Executed controlled single-variable tablet verification (Boot 58A) using archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58a/, esp.img 2eb2d112136dbff358fcc817d3771ce2a1df41bc79266a6aea69e627efaac18f, BOOT.BIN 261550e613ddb111a847455a114047b7e454ad24ce3f5624455648f03beb890d) with boot-args byte-identical to Boot 57 (piano-wifi-l6pre=447 piano-wifi-l6rxsel=2). Verified pre-flash macos_esp against boot57/esp.img, flashed only macos_esp, temporary-booted boot-esp-persistent.img, verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
+  "Confirmed new KC behavior on hardware: hwcc=0 active (DP phase 2: reo0=0 reo1=0x111700 wbm0=0 wbm1=0 wbm2=0x40 wbm3=0x1d4 conv=0, Stage B REO preserved while HWCC bypassed), WMI_INIT baseline unchanged (W43 0x40000600 W53 0 W54 0 W56 0 W68 0x32, ext 0), rings announced 7 of 7, 2/2 Kiwi 112 B HTT 0x0c sent, refill tail stabilized at 8222 (< 16383).",
+  "Hit the bit-for-bit identical Q6 ROM assertion during Level 6 passive scan (stage 613, before Level 7 / PEER_CREATE / REO QDESC / VDEV_START): after receiving 8 beacons on 2412 MHz and 8 beacons on 2462 MHz (12 BSSs), tuning to 2437 MHz (+730 ms) flipped BHI dbg2/3 from cafecace/cafecace (+700 ms) to 014fbff9/000004d8 (+800 ms); RDDM Q6-SFR.bin 'cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000, zero SMMU faults (sGFSR 00000000, bank 69 fsr 00000400), refill tail 8222, mac/err/status/REO all 0/0/0.",
+  "Decisively rules out hwcc=1 (unpopulated dp.sptVa) as sole root cause and confirms the assertion originates in shared Level 5/6 initialization/RX path (not Level 7-only commands or REO QDESC, which were never reached in Boot 58A).",
+]
+next_action = ["Continue with wifi_wcn7850_boot58b for the controlled Boot 58B tablet verification results."]
+
+[[area]]
+id = "wifi_wcn7850_boot58b"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58b archive and tablet Boot 58B logs"]
+findings = [
+  "Executed controlled single-variable tablet verification (Boot 58B) using the same archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58b/, esp.img 3a9273a112a3751b8b2f6eea8fbcbc2b291c67a94d1898c9eaa2125c1f8dbff4, BOOT.BIN b5059ca41cf96c22d4ac48516ad776f539b8bda62b203c6239a489b89320d1ec), changing only piano-wifi-l6pre=447 -> 959 (0x3bf, kPreRbmSw1 => stock RBM=6 + 7/7 rings + l6rxsel=2 + 16384 refill + hwcc=0). Verified pre-flash macos_esp against boot58a/esp.img, flashed only macos_esp, temporary-booted boot-esp-persistent.img, verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
+  "Confirmed stock RBM=6 (software ring 1) + 7/7 RXDMA rings + 2/2 Kiwi 112 B HTT 0x0c + hwcc=0 active on hardware, with refill tail stabilized at 8222 (< 16383).",
+  "Still hit the bit-for-bit identical Q6 ROM assertion during Level 6 passive scan (stage 613): after receiving 8 beacons on 2412 MHz and 5 beacons on 2462 MHz (9 BSSs / 13 mgmt frames), tuning to 2437 MHz (+727 ms) flipped BHI dbg2/3 from cafecace/cafecace (+700 ms) to 014fbff9/000004d8 (+800 ms); RDDM Q6-SFR.bin 'cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000, zero SMMU faults (sGFSR 00000000, bank 69 fsr 00000400), refill tail 8222, mac/err/status/REO all 0/0/0.",
+  "Decisively rules out the stock RBM=6 + 7/7 rings + l6rxsel=2 + 16384 refill (+ hwcc=0) combination as sole fix for 0x1c01bfc:0x1cbbedc line#845.",
+]
+next_action = ["Continue with wifi_wcn7850_boot58c for the controlled Boot 58C tablet verification results."]
+
+[[area]]
+id = "wifi_wcn7850_boot58c"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58c archive and tablet Boot 58C logs"]
+findings = [
+  "Executed controlled single-variable tablet verification (Boot 58C / boot58c-retry1) using the same archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58c/, esp.img fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4, BOOT.BIN 4d069e3a90af10dc2cada5f74f489c216df97bd477721d447c9b83746134b185), appending only piano-wifi-wmiinit-ext=14 on top of Boot 58B. Verified pre-flash macos_esp against boot58b/esp.img, flashed only macos_esp, ran temporary boot (1 retry after initial transient no-log reset), verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
+  "Confirmed stock WMI_INIT extended flags active and accepted by firmware: W43 0xc4180600, W56 50, W68 0x607b (ext 0xe), WMI_READY status 0, RBM=6, hwcc=0, 7/7 rings, 2/2 Kiwi 112 B HTT 0x0c, refill tail stabilized at 8222 (< 16383).",
+  "Hit the bit-for-bit identical Q6 ROM assertion for the third consecutive time during Level 6 passive scan (stage 613): after receiving 8 beacons on 2412 MHz and 1 beacon on 2462 MHz (6 BSSs / 9 mgmt frames), tuning to 2437 MHz (+733 ms) flipped BHI dbg2/3 from cafecace/cafecace (+701 ms) to 014fbff9/000004d8 (+801 ms); RDDM Q6-SFR.bin 'cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000, zero SMMU faults (sGFSR 00000000, bank 69 fsr 00000400), refill tail 8222, mac/err/status/REO all 0/0/0.",
+  "Decisively rules out missing WMI_INIT W43/W56=50/W68 flags as sole root cause, completing all three Level 6 single-variable checks in KC 34c5fb9c... (58A hwcc=0, 58B RBM=6+7/7+0x0c, 58C WMI_INIT ext=14).",
+]
+next_action = ["See wifi_wcn7850_p0a_htt1mac for the offline comparison following Boot 58C."]
+
+[[area]]
+id = "wifi_wcn7850_p0a_htt1mac"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0a-offline.JpyEE3Rq/"]
+findings = [
+  "Only piano-wifi-htt1mac=1 restricts HTT announcements to shared refill pdev 0 and RX pdev 1. The default retains both MACs. Both groups keep identical DMA allocation and WMI setup. Neither the active firmware mode nor the ROM assert predicate is established.",
+  "With Boot 58C options and synthetic Kiwi EXT/EXT2, HTT messages before VDEV_CREATE changed from 10 to 6 (7 to 4 SRNG and 2 to 1 RX selection). Retained payloads and WMI_INIT matched byte for byte. All 14 host suites and WMI/STA/DP/BA ASan+UBSan passed.",
+  "Persistent KC SHA-256 491c3586d9c5e3774889526d7bd9afa5f0fe9da3daaf1c56c43e390d26d0ccce. Local control-dual and test-single esp.img SHA-256 9a4fed9a3ac6985577b9f5f4aafac10ca042eb934ba73a274af7691671e2d81e and 8b4807b424a4e47fdc5ff0c20755e485abb9c64b2804ef5eb8df7a760c6313e7 respectively. Verified FAT readback, sparse expansion, and BOOT.BIN equivalence except for ADT random-seed and one option byte. No tablet access.",
+]
+next_action = ["See wifi_wcn7850_boot59ab for the completed tablet comparison and restoration."]
+
+[[area]]
+id = "wifi_wcn7850_boot59ab"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot59-p0a/ and ../muyu-private-dump/boot59a-wifi.log, boot59b-wifi.log"]
+findings = [
+  "2026-12-13. Both temporary boots used the P0-a KC 491c3586d9c5e3774889526d7bd9afa5f0fe9da3daaf1c56c43e390d26d0ccce. Kept RBM 6, hwcc 0, l6pre 959, l6rxsel 2, wmiinit-ext 14 and target matching unchanged.",
+  "59A dual control received 9 management frames across 8 BSSs. HTT sent 10 messages (7 rings, 2 selections). All 12 refill samples were 8222. The 2437 MHz event at +733 ms was inside the (701,801] ms BHI transition window.",
+  "59B single MAC received 16 management frames across 11 BSSs. HTT sent 6 messages (4 rings, 1 selection). All 12 refill samples were 4127. The 2437 MHz event at +730 ms was inside the (700,800] ms BHI transition window.",
+  "Both stopped at stage 613 before authentication. The same BHI signature preceded the forced dumps. Both Q6-SFR messages identify 0x1c01bfc:0x1cbbedc line 845. No SMMU faults observed. Removing pdev 2 reduced the initial refill count by 4095 but did not prevent the assertion. Active MAC mode remains unknown.",
+  "Backed up and compared the full 1 GiB macos_esp to Boot 58C. Verified device hashes after each run and restored fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4. Android boot completed on slot _a. No Android boot partition writes or slot changes.",
+]
+next_action = ["See wifi_wcn7850_p0b_runtime_dbs for the offline audit and guarded single-command probe."]
+
+[[area]]
+id = "wifi_wcn7850_p0b_runtime_dbs"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0b-offline.0K9BLGML/"]
+findings = [
+  "Kiwi matching returns the packed MAC_PHY ID low three bits. For the observed DBS capability, ID 5 at ordinal 1 yields 5. Offload service 304 (internal 0x100) inhibits host callback registration. The recorded Boot 59 logs lack this bit. The Android kernel log filter gave no value. No Wi-Fi toggle, reboot or partition write this round.",
+  "Opt-in piano-wifi-kiwi-dbs=1 requests only 0x401e when service 304 is explicitly absent and topology matches. Require 0x4010 status 0, configured mode 5 and no VDEV mappings before HTT setup. A separate 0x401f policy command has response 0x4012. No evidence both always follow READY.",
+  "Audit passed for 247 functions and 249 calls. All 14 host suites and 4 sanitizer suites passed. Persistent KC 17e265897229e52131c000981b16de44dc10c248b9e5081d2f18f61d033851c7. Offline test-dbs/esp.img 5e1f834d44e9ae60705573b8680987583c7b243459096a7fdb61d733cb8c8f45. FAT and expanded sparse image verified. No device boot of this build.",
+]
+next_action = ["Avoid repeated boots. Capture service 304 during a necessary run. If offload is enabled or unknown, do not force the command. Only compare the scan after a matching successful response."]
+
+[[area]]
+id = "wifi_wcn7850_hwcc_confound"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi-boot-matrix.py", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-private-dump/boot44..boot59b wifi logs", "Local ../muyu-build/kiwi-hwcc1-offline/"]
+findings = [
+  "2026-12-13, offline only, tablet untouched. tools/wifi-boot-matrix.py reduces every device log to HWCC state, HTT rings, refill and firmware tail, scan outcome and first abnormal BHI time. Runs from Boot 49 on with an undrained refill ring: hwcc=1 gave 17 runs and 0 Level 6 scan assertions; hwcc=0 gave 5 runs (Boot 58A, 58B, 58C, 59A, 59B) and 5 Level 6 scan assertions at about +800 ms.",
+  "Boot 57 and Boot 58A used identical boot args. Their Level 5/6 logs differ only in the HWCC register read-backs (reo1 0x1d1310 vs 0x111700, wbm2 0x4b vs 0x40, wbm3 0x201d4 vs 0x1d4, conv 0x1ba vs 0) and added W56/W68 prints. Boot 57 finished the scan with 16 frames and asserted 6 ms after VDEV_START; every hwcc=0 run asserted during the scan and never reached Level 7.",
+  "Consequence: the exclusions of Boot 58B, 58C, 59A and 59B hold only on a hwcc=0 background that fails earlier than the original problem. REO QDESC fix, WMI 0x5021, single-MAC and runtime DBS were never exercised at Level 7. Which HWCC register bit the firmware depends on is unknown; the Q6 ROM is not in amss20.bin.",
+  "Changed the piano-wifi-hwcc default from 0 to 1 (stock behaviour); 0 stays as an A/B option. SPT pages stay unpopulated and are a separate item. All 14 host suites and WMI/STA/DP/BA ASan/UBSan pass; flow audit passes (247 functions, 249 calls). Persistent KC 73aa0cbb424727fdb588469b1938194cf16c1d4caaf3ba5e6a2b24dedce54081 archived in ../muyu-build/kiwi-hwcc1-offline/ (78 entries, 321 private segments, 0 problem slots). No boot image was packed.",
+  "Side observation, unresolved: the third scan visit receives no management frames in all 3-channel runs regardless of frequency (Boot 49b vs 49c order swap); CE pipe 2 was not starved at the Boot 59A crash (62 of 64 destination entries outstanding).",
+]
+next_action = ["If a boot is unavoidable, reuse Boot 59A args with the new hwcc=1 default and record service 304; compare with Boot 57 first. Do not use hwcc=0 for Level 6 single-variable tests. Evaluate SPT population separately."]
+
+[[area]]
+id = "wifi_wcn7850_spt_cc_descriptors"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-spt-cc-offline/"]
+findings = [
+  "2026-12-13, offline only, tablet untouched. With hwcc=1 the hardware converts cookies through the PPT in CMEM and the SPT in host memory. The port wrote the PPT but left all 128 SPT pages zero, and parsed the WBM2SW0 transmit completions and WBM2SW3 receive releases as unconverted.",
+  "Stock evidence (qca_cld3_kiwi_v2.ko, checked by wifi-flow-audit.py check_kiwi_cookie_conversion): SPT slot holds the descriptor address, cookie is (page<<9)|slot with slot wrapping at 512 (dp_rx_desc_pool_init_be 0x3be4f8/0x3be50c/0x3be524); CMEM word is page address >> 12 (0x3b9238); transmit completion info0 bit 30 and receive release info0 bit 16 mean words 0/1 are the SPT value (0x3bfd40.., 0x3bea38/0x3bea6c); REO words 5/6 are read only when the push reason (word 7 bits 2:1) is nonzero (0x3bc9ac..0x3bc9c0).",
+  "Port: SPT slot i holds kDpSptVaTag<<32|i (no kernel pointers); dpReapTx and the rel3 loop decode converted entries by that value (claimRxCookie takes the buffer address from the refill table, rbm -1), foreign values count txBadCookie or relCcBadVa and are not reposted; the REO loop only counts match/zero/mismatch of words 5/6. Wire cookies, RBM, ring layout and HWCC register values are unchanged. New logs: DP phase 1 'spt', 'level 7 CC', 'level 8 cookie conversion'.",
+  "Verification: new dp_host testCookieConversion (SPT contents, CMEM-page lookup model, three REO value kinds, converted and foreign rel3 and TX entries); 14 host suites and WMI/STA/DP/BA ASan/UBSan pass; flow audit passes (4 functions/7 calls, 246/242); boot matrix --check holds. Persistent KC 98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51 archived in ../muyu-build/kiwi-spt-cc-offline/ (78 entries, 321 private segments, 0 problem slots). No boot image packed.",
+  "Unproven: whether the firmware reads the SPT, and whether the Q6 assertion changes. Which HWCC register bit the firmware depends on is still unknown.",
+]
+next_action = ["If a boot is unavoidable, use Boot 59A args with hwcc=1 and check the 'level 7 CC' line (mismatch must be 0) and service 304. Next offline: audit the remaining stock HAL register writes (idle link ring vs scatter list, srng hw init) against the port."]
+
+[[area]]
+id = "wifi_wcn7850_boot60_spt"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot60-spt/ and ../muyu-private-dump/boot60-wifi.log"]
+findings = [
+  "2026-12-13. Boot 59A arguments (htt1mac=0, l6pre=959, l6rxsel=2, wmiinit-ext=14) with KC 98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51 (hwcc default 1, SPT filled). esp.img 292a932e79636e8cf0db7fa22c39c5e7b928d1a44baa6d570bfc7a3b727b0b6c. One temporary boot gave a log; macos_esp restored to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android slot _a booted.",
+  "Confirmed on hardware: hwcc 1 spt 65536, reo1 0x1d1310 wbm2 0x4b wbm3 0x201d4 conv 0x1ba, 7/7 rings, 2/2 selection, refill tail 8222. Service 304 (HW mode offload) is yes: the firmware manages the hardware mode, so 0x401e must not be sent.",
+  "The Level 6 scan still asserted: BHI normal at +700 ms, abnormal at +800 ms, 2437 MHz event at +734 ms, stage 613, Q6-SFR 0x1c01bfc:0x1cbbedc line#845, zero SMMU faults. Level 7 and the level 7 CC counters were not reached.",
+  "This refutes 'Level 6 scan survival follows HWCC' (boot matrix: hwcc=1 18 runs, 1 assertion; check returns False; the tool was left unchanged as a record). Boot 60 differs from Boot 57 in arguments (RBM 6, ext 14) as well as the KC, so RBM 6, ext=14 and the other KC changes are not yet separated.",
+]
+next_action = ["One run: current KC, Boot 57 arguments (l6pre=447, no wmiinit-ext, no htt1mac) with default hwcc=1, to separate the KC from RBM 6 and ext=14. Drop piano-wifi-kiwi-dbs since 304 is yes."]
+
+[[area]]
+id = "wifi_wcn7850_boot61_k57args"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot61-k57args/ and ../muyu-private-dump/boot61-wifi.log"]
+findings = [
+  "2026-12-13. KC 98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51 (hwcc 1, SPT filled) with the Boot 57 arguments verbatim (l6pre=447, no wmiinit-ext/htt1mac/hwcc). esp.img cc11ad69e83c3f3afbb5f30551f0ce83dec00bf65d976c736b0b4925ce237433. One temporary boot; macos_esp restored to fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android _a booted.",
+  "Level 6 scan completed (14 frames, end event at +1070 ms). Level 7: target matched, peer mapped, 17 REO queues, VDEV_START status 0 after 37 ms, BHI normal at +2 ms and 014fbff9/000004d8 at +7 ms, authentication never queued, stage 718. Q6-SFR 0x1c01bfc:0x1cbbedc line#845, zero SMMU faults.",
+  "REO/EXC/REL entries stayed 0/0/0 and every level 7 CC counter stayed 0 before and after the assertion: the data path delivered nothing, so the SPT and converted-descriptor parsing is host-verified only. The REO QDESC fix (type 10, 0x600, retry 1) reached the firmware and did not change the assertion.",
+  "Same behaviour as Boot 57, so the new KC does not break the scan. Boot 60's Level 6 assertion comes from l6pre=959 (RBM 6) and/or wmiinit-ext=14 with hwcc=1; Boot 58A (hwcc 0, Boot 57 arguments) also asserted in the scan. Service 304 is yes.",
+]
+next_action = ["The post-VDEV_START assertion does not involve REO/WBM at all (no entries). Audit what the firmware does on VDEV_START with an active channel: stock WMI/pdev setup between VDEV_CREATE and VDEV_START, peer/queue setup order, and other host-visible state (HTT/WMI) not yet compared. Separate RBM 6 from ext=14 only if a boot is needed."]
+
+[[area]]
+id = "wifi_wcn7850_boot62_q6rings"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi-q6-layout.py", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot62-q6rings/ and ../muyu-private-dump/boot62-q6rings.txt"]
+findings = [
+  "2026-12-13. RDDM now also prints the firmware's wal_rx ring tables found in Q6-SRAM.bin (rddmFindQ6RxRings by callback 0x01853748 plus self pointer, rddmQ6Follow for the refill table at [[[0x015423b0]+0xfc]+4] + 0xc0*id). Layout verified against amss20.bin by tools/wifi-q6-layout.py (with a negative test); host tests in bringup_host.cpp; 14 suites and sanitizers pass; KC a36dfa3b5384673d5076415088676de370a4bb0bae709a01a565646c0fe1118a (78 entries, 321 private segments, 0 problem slots).",
+  "Boot 62: KC above with Boot 57 arguments, esp.img 29d348f1981d1557c239b553d27291987af8877831c6bfd273a07ae78d22a804, one temporary boot, macos_esp restored to fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android _a booted. The Level 7 assertion reproduced (VDEV +2 ms normal, +7 ms 014fbff9/000004d8, 0x1c01bfc:0x1cbbedc line#845).",
+  "Dump: two rx_ctxt (0162d8a0, 0162efd8), each with rings idx 0..4 (idx 5 and 6 absent). idx 2 rings sit on host bases 0x99840000 and 0x99858000 (4096 entries), idx 4 on 0x99850000 and 0x99868000 (1024). idx 2 field at +0x6e is 0x0009 in both. Refill table 015bbd78: id 3 is our shared refill ring (host base 0x99820000, 0x8000 words) attached to both idx 2 rings; id 0 has host base 0x9931f5c0 and SRAM pointers and no attached rings; ids 1, 2, 4 are zero.",
+  "No interpretation was made of why id 0 has no attached rings or how it relates to line#845; that is the input for the next offline analysis.",
+]
+next_action = ["Offline: decode what refill id 0 (base 0x9931f5c0) is and which of our HTT ring messages created it, using wal_rx_refill_ring_setup callers and the HTT 0x0b handler; compare with the 4/4 single-MAC layout of Boot 59B only if needed."]
+
+[[area]]
+id = "wifi_wcn7850_boot63_shadow_mon_q6bt"
+status = "host-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot63-shadow-mon-offline/ and ../muyu-build/boot63-shadow-mon/image/"]
+findings = [
+  "2026-12-13, offline audit + driver fixes + KC/ESP staging (tablet not connected via USB; no device boot executed yet).",
+  "Stock Kiwi HAL/CE/WMI audit confirmed exact matches for all 7 HWCC registers (hal_cookie_conversion_reg_cfg_generic_be), CMEM PPT writes, REO setup/remap/PN, SRNG RING_MISC (0x43/0x42/0x40), kCePipes (target_ce_config_wlan_kiwi), kCeServices (target_service_to_ce_map_kiwi), wmiBuildVdevCreate trailing empty MLO array, and httBuildRxSelectionKiwi W5=0x00200000.",
+  "Fixed shadow register table mismatch (WifiWlfw.h): stock hw_srng_table_kiwi has max_rings=0 for TCL_CMD (0xa46028) and TCL_STATUS (0xa46048), yielding 34 shadow entries (27 DP + 7 CE). Removing those 2 bogus entries fixes the +2 slot shift on WBM_IDLE_LINK..WBM2SW7 and CE0..CE4 in QMI shadow_reg_v2_cfg (kShadowRingsPlannedTotal = 34).",
+  "Fixed mon_status ring config (WifiHw.h, WifiHtt.h, WifiDp.h): switched from rx.rbm (4/6), 2048 B buffers, and out-of-bounds cookies 0x80000|... to stock Kiwi HAL_RX_BUF_RBM_SW3_BM (kRxBufRbmSw3=8), 0x580 (1408 B, 128 B aligned), and in-bounds SPT cookies 16384..18431 (< 65536).",
+  "Enhanced Q6 RDDM crash dump (WifiRddm.h, PianoWifi.cpp): added Hexagon FP chain walker rddmWalkQ6Frames (up to 16 frames from regs[1]), 256 B raw stack dump from SP (regs[0]), and rx_ctxt + 0xae0..0xb5f timer/flag dump per discovered rx_ctxt.",
+  "Verification: updated and added reproducing host tests in qmi_host, wmi_host, dp_host, and bringup_host; all 14 host test suites, 4 ASan/UBSan suites (wmi/sta/dp/ba), tools/wifi-flow-audit.py, tools/wifi-q6-layout.py, and tools/wifi-boot-matrix.py --check passed.",
+  "Archived Persistent KC 3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d in ../muyu-build/boot63-shadow-mon-offline/ (78 entries, 321 private segments) and packed Boot 63 image (Boot 57/61/62 args) in ../muyu-build/boot63-shadow-mon/image/ (esp.img 4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647, BOOT.BIN 789799f99f1dfbeba65fcc8e9a3f1801d54179e19622a487316f89fa02507ad3, unchanged boot-esp-persistent.img 32b43a7c...).",
+]
+next_action = ["Connect the muyu tablet over USB and run ../muyu-build/boot63-shadow-mon/run.zsh boot63 (followed by run.zsh restore to Boot 58C fd879a62...) to test whether the 34-entry shadow table and mon_status fixes clear the post-VDEV_START assertion, or capture the full Q6 Hexagon backtrace and rx_ctxt timer state if it recurs."]
+
+[[area]]
+id = "gpu_adreno735"
+status = "device-verified"
+sources = ["target unit live-fdt.dtb + /sys/class/kgsl + /vendor/firmware + /odm/firmware", "yehua123-oos/UniXNU-muyu (docs/GPU-CLIFFS-MMIO.md)"]
+findings = [
+  "Device-verified Adreno735: kgsl-3d0@0x03d00000, gmu@0x03d68000, gpucc@0x03d90000, kgsl-smmu@0x03da0000.",
+  "Device-verified 11 OPP frequencies: 1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255 MHz.",
+  "Device-verified firmware archived: gen71100_gmu.bin (80,680 B, sha256 435c7bac... exact match to UniXNU-muyu), gen71100_sqe.fw (67,348 B, sha256 eee95622...), gen71100_zap.mbn (12,088 B, sha256 5cc22e4a...).",
+  "cliffs GPUCC/GCC offsets are NOT SM8550/SM8650 compatible (e.g. gpu_cc_ahb_clk=0x90c8, gpu_cc_cx_gdsc=0x908c, gpu_cc_gx_gdsc=0x9034).",
+]
+next_action = ["Use archived OS4.0.4.0 gen71100 firmware and 11-level OPP when enabling Adreno 735 Metal."]
+
+[[area]]
+id = "thermal_safety"
+status = "device-verified"
+sources = ["target unit adb (/sys/bus/platform/devices, /sys/class/thermal)", "yehua123-oos/UniXNU-muyu (docs/THERMAL-PORT.md)"]
+findings = [
+  "Device-verified all three tsens-v2 controllers (0x0c228000 / 0x0c229000 / 0x0c22a000) and thermal_zone0..49 (cpuss, gpuss-0..3, ddr, video, pmxr2230, pm7550ba).",
+  "Hardware emergency trips: GPU 95 C, CPU 110 C, reset-mon 115 C; light CPU-composited boot plateaus ~59 C.",
+]
+next_action = ["Keep Phase 1 test sessions short; prioritize read-only TSENS telemetry right after desktop bring-up."]
+
+[[area]]
+id = "phase1a_ram_boot"
+status = "device-verified"
+findings = [
+  "Device-verified full Phase 1A zero-partition RAM boot chain on 2026-12-11: ABL (load 0xA8000000) -> shim -> UEFI muyu.fd (3.0 MiB, DXE_Heap moved to 0xC0000000) -> UniXNU/DarwinBoot -> patched arm64e XNU 27.3 (135 patches incl. SM8635 apps_rsc drv-2 0x17A20000 + cliffs ArmCpu arch IRQ patch + armcpu-spi-ipi=1).",
+  "Device-verified all 8 SM8635 cores, 11.24 GiB RAM adopted (352,130 outside pages + 10,239 MiB NativeRamBlock, 11,508 MiB max_mem), piano-psci-halt, piano-rpmh (mmcx.lvl preserved), AppleImage4, AMFI (Mac17,11), Sandbox, Quarantine, vnguard, ASP, AppleCredentialManager, APFS v3288.60.7.",
+  "Device-verified all 6 MVP drivers live with zero errors/panics: ARMPlatformStandIn, NativeUfs (cliffs 0x77000/0x9e000 GCC), NativeRamBlock, NativeGopDisplay (3200x2136@60 Hz), PianoNullEthernet (en0), SoftwareAES.",
+  "XNU cleanly reached BSD root-mount wait (Waiting on IOMedia UUID for macos_root).",
+]
+next_action = ["Phase 1B: assemble macOS 27.3 (26C5035r) APFS root.img + data seed + trust cache, port MuyuTouch (NT36532E), and boot into macOS 27.3 desktop."]
+
+[[area]]
+id = "diagnostics"
+status = "upstream-verified"
+sources = ["yehua123-oos/UniXNU-muyu (STATE.md, FAILURES.md)", "iOSNJBrepo/macOS-uke (INSTALL.md)"]
+findings = [
+  "USB CDC ACM (DWC3 DEPCFG hang) and DDR ramoops across reboot (wiped by ABL) failed on muyu.",
+  "Working diagnostics channels on cliffs tablets: on-panel high-density console + retained UFS FAT log window (e.g. macoslog) read via recovery.",
+]
+next_action = ["Design Phase 1 with on-panel diagnostics and optional UFS log window from day one."]

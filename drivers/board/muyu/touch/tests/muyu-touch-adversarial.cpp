@@ -1,0 +1,950 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Comprehensive host-side adversarial verification for Xiaomi Pad 7 Pro (muyu) MuyuTouch stack:
+//   1. GENI SE4 DMA simulator (realistic TX FIFO drain vs M_ACTIVE race + wire-time timeout checks)
+//   2. apps-smmu@15000000 SmmuStream.h planner/applier with live NativeUfs on banks-1
+//   3. Virtual NT36532E cascade silicon connected through GENI DMA downloading real o81 CSOT firmware
+//   4. Independent HID 1.11 parser + IOHIDEventDriver digitizer collection model (32000x21360, 239x163 mm)
+//   5. Full end-to-end synthetic capacitive touch -> THP frame -> GENI DMA -> NvtTouchCore -> HID report -> driver model
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <utility>
+#include <vector>
+
+extern "C" {
+#include "GeniSpi.h"
+#include "NvtProtocol.h"
+#include "NvtTouchCore.h"
+#include "TouchBoardMuyu.h"
+}
+#include "SmmuStream.h"
+#include "TouchNative.h"
+#include "TouchScreenHid.h"
+
+using namespace pianotouch;
+
+static int gFailures = 0;
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                     \
+            ++gFailures;                                                                    \
+        }                                                                                   \
+    } while (0)
+
+// ============================================================================================
+// Virtual NT36532E Cascade Silicon (SPI Mode 0 slave with 2 MiB SRAM + HW CRC + THP frames)
+// ============================================================================================
+struct NvtSilicon {
+    static constexpr uint32_t kSramSize = 0x200000u;
+    std::vector<uint8_t> sram;
+    uint32_t page = 0;
+    bool csAsserted = false;
+    bool booted = false;
+    bool engResetSeen = false;
+    bool blResetSeen = false;
+    bool autoCopyArmed = false;
+    unsigned autoCopyPollsLeft = 0;
+    bool fwCrcWriteExact = false;   // true only if stock 6-zero + {0xae,0x00} written
+    bool zeroClearExact = false;
+    uint8_t lastCustomCmd = 0;
+    uint16_t lastCustomVal = 0;
+    uint16_t dozeDelay = 0;
+    uint16_t frameCounter = 100;
+    uint8_t frameType = 4;
+
+    NvtSilicon() : sram(kSramSize, 0) {
+        // Trim ID bytes at 0x1FB104 (NT36532E): 0e 00 04 32 65 03
+        const uint8_t trim[6] = {0x0e, 0x00, 0x04, 0x32, 0x65, 0x03};
+        std::memcpy(&sram[0x1FB104], trim, 6);
+        // ENB_CASC (0x1FB12C): bit 0 == 0 -> cascade chip
+        sram[0x1FB12C] = 0x00;
+    }
+
+    uint32_t rd24(uint32_t a) const {
+        return uint32_t(sram[a]) | (uint32_t(sram[a + 1]) << 8) | (uint32_t(sram[a + 2]) << 16);
+    }
+    uint32_t rd32(uint32_t a) const {
+        return uint32_t(sram[a]) | (uint32_t(sram[a + 1]) << 8) | (uint32_t(sram[a + 2]) << 16) |
+               (uint32_t(sram[a + 3]) << 24);
+    }
+    void wr32(uint32_t a, uint32_t v) {
+        sram[a] = uint8_t(v);
+        sram[a + 1] = uint8_t(v >> 8);
+        sram[a + 2] = uint8_t(v >> 16);
+        sram[a + 3] = uint8_t(v >> 24);
+    }
+
+    void publishThpFrame(const int16_t matrix[NVT_NODES], uint8_t type) {
+        frameType = type;
+        ++frameCounter;
+        const uint32_t ev = 0x11C400u;
+        // Frame byte index i in nvt_read_frame corresponds to chip event_buf[i - 1].
+        // So header[0..31] (frame[257..288]) lives at ev + 256.
+        const uint32_t hdr = ev + NVT_THP_HEADER_LEN - 1;
+        std::memset(&sram[hdr], 0, NVT_THP_PAYLOAD_LEN);
+        const uint16_t crc = uint16_t(0x1234u ^ frameCounter);
+        const uint32_t mk = 0x00000509u;   // stock o81 marker checked in nvt_ts_work_func
+        const uint16_t inv = uint16_t(~crc);
+        const uint32_t mi = ~mk;
+        sram[hdr + 2] = uint8_t(frameCounter);
+        sram[hdr + 3] = uint8_t(frameCounter >> 8);
+        sram[hdr + 4] = uint8_t(crc);
+        sram[hdr + 5] = uint8_t(crc >> 8);
+        wr32(hdr + 8, mk);
+        sram[hdr + 12] = uint8_t(inv);
+        sram[hdr + 13] = uint8_t(inv >> 8);
+        wr32(hdr + 16, mi);
+        sram[hdr + 24] = type;
+        const uint32_t matOff = ev + NVT_THP_MATRIX_OFFSET - 1;
+        for (int i = 0; i < NVT_NODES; ++i) {
+            uint16_t v = uint16_t(matrix[i]);
+            sram[matOff + 2 * i] = uint8_t(v);
+            sram[matOff + 2 * i + 1] = uint8_t(v >> 8);
+        }
+    }
+
+    void onSpiTransfer(const uint8_t *tx, uint8_t *rx, size_t len) {
+        if (!csAsserted || !tx || len == 0) {
+            if (rx) std::memset(rx, 0xff, len);
+            return;
+        }
+        const uint8_t cmd = tx[0];
+        if (cmd & 0x80u) {
+            // Write
+            const uint8_t off7 = cmd & 0x7fu;
+            if (off7 == 0x7fu && len == 3) {
+                page = (uint32_t(tx[1]) << 15) | (uint32_t(tx[2]) << 7);
+                return;
+            }
+            const uint32_t addr = page | off7;
+            if (addr == 0x7FFF80u && len >= 2 && tx[1] == 0x5Au) {
+                engResetSeen = true;
+                return;
+            }
+            if (addr == 0x1FB43Eu && len >= 2 && tx[1] == 0x69u) {
+                blResetSeen = true;
+                booted = false;
+                sram[0x11C460] = 0;
+                return;
+            }
+            if (addr + (len - 1) <= kSramSize) {
+                // Keep trim bytes read-only on dummy zero write during identify
+                if (!(addr == 0x1FB104u && len == 7)) {
+                    std::memcpy(&sram[addr], tx + 1, len - 1);
+                }
+            }
+            if (addr == 0x1FC925u && len >= 2 && tx[1] == 0x56u) {
+                autoCopyArmed = true;
+                autoCopyPollsLeft = 2;
+            }
+            if (addr == 0x11C460u && len == 7) {
+                bool allZero = true;
+                for (size_t i = 1; i < 7; ++i) allZero = allZero && (tx[i] == 0);
+                zeroClearExact = allZero;
+            }
+            if (addr == 0x11C450u) {
+                if (len == 3 && tx[1] == 0xaeu && tx[2] == 0x00u) {
+                    fwCrcWriteExact = true;
+                } else if (len == 6 && tx[1] == 0xbfu) {
+                    lastCustomCmd = tx[2];
+                    lastCustomVal = uint16_t(tx[4]) | (uint16_t(tx[5]) << 8);
+                    // Firmware acknowledges custom command by clearing event_buf+0x50
+                    if (booted) sram[0x11C450] = 0x00;
+                }
+            }
+            if (addr == NVT_DOZE_DELAY_ADDR && len == 3) {
+                dozeDelay = uint16_t(tx[1]) | (uint16_t(tx[2]) << 8);
+            }
+            if (addr == 0x1FB50Du && len >= 2 && tx[1] == 0x01u) {
+                // Hardware bootloader CRC check over ILM and DLM!
+                const uint32_t ilmDes = rd24(0x1FB528);
+                const uint32_t ilmLen = rd24(0x1FB518);
+                const uint32_t gIlm = rd32(0x1FB500);
+                const uint32_t dlmDes = rd24(0x1FB52C);
+                const uint32_t dlmLen = rd24(0x1FB530);
+                const uint32_t gDlm = rd32(0x1FB504);
+                const uint32_t rIlm = nvt_crc32_words(&sram[ilmDes], ilmLen, kSramSize - ilmDes);
+                const uint32_t rDlm = nvt_crc32_words(&sram[dlmDes], dlmLen, kSramSize - dlmDes);
+                wr32(0x1FB520, rIlm);
+                wr32(0x1FB524, rDlm);
+                uint8_t flags = 0x04;   // crc_done
+                if (rIlm == gIlm) flags |= 0x01;
+                if (rDlm == gDlm) flags |= 0x02;
+                sram[0x1FB533] = flags;
+                if (flags == 0x07 && fwCrcWriteExact && zeroClearExact) {
+                    booted = true;
+                    sram[0x11C460] = 0xa0;   // RESET_STATE_INIT
+                    sram[0x11C461] = 0x04;
+                    sram[0x11C462] = 0x00;
+                    sram[0x11C463] = 0x32;
+                    sram[0x11C464] = 0x0e;
+                    // Populate firmware info block at event_buf + 0x78
+                    const uint32_t fi = 0x11C400u + NVT_EVENT_FWINFO;
+                    sram[fi + 0] = 0x15;
+                    sram[fi + 1] = uint8_t(~0x15u);
+                    sram[fi + 2] = 60;
+                    sram[fi + 3] = 40;
+                    sram[fi + 4] = uint8_t(32000 >> 8);
+                    sram[fi + 5] = uint8_t(32000 & 0xff);
+                    sram[fi + 6] = uint8_t(21360 >> 8);
+                    sram[fi + 7] = uint8_t(21360 & 0xff);
+                    sram[fi + 13] = 0x01;
+                    sram[fi + 34] = 0x8f;
+                    sram[fi + 35] = 0x59;   // PID 0x598F (matches live-fdt.dts novatek-mp-criteria-598F!)
+                }
+            }
+        } else {
+            // Read: rx[0]=dummy, rx[1]=dummy, rx[2..len-1]=sram[addr..]
+            if (!rx) return;
+            rx[0] = 0;
+            if (len > 1) rx[1] = 0;
+            const uint32_t addr = page | (cmd & 0x7fu);
+            if (addr == 0x1FC925u && autoCopyArmed) {
+                if (autoCopyPollsLeft > 0) --autoCopyPollsLeft;
+                sram[0x1FC925u] = (autoCopyPollsLeft == 0) ? 0x00u : 0x56u;
+            }
+            for (size_t i = 2; i < len; ++i) {
+                const uint32_t a = addr + uint32_t(i - 2);
+                rx[i] = (a < kSramSize) ? sram[a] : 0;
+            }
+        }
+    }
+};
+
+// ============================================================================================
+// Adversarial Qualcomm GENI SE4 DMA Hardware Simulator
+// ============================================================================================
+struct GeniMock {
+    static constexpr size_t kDmaBufSize = 64 * 1024;
+    static constexpr uint32_t kSclkHz = TM_SPI_HZ;
+    NvtSilicon *slave = nullptr;
+    uint8_t txDmaBuf[kDmaBufSize] = {};
+    uint8_t rxDmaBuf[kDmaBufSize] = {};
+    uint32_t dmaModeEn = 0, loopback = 0, clkCfg = 0;
+    uint32_t txTransLen = 0, rxTransLen = 0;
+    uint32_t dmaTxLen = 0, dmaRxLen = 0;
+    uint32_t dmaTxStat = 0, dmaRxStat = 0;
+    uint32_t mIrqStat = 0, mIrqEn = 0, irqEn = 0;
+    uint32_t geniStatus = 0;
+    uint32_t activeOp = 0;
+    uint64_t simUs = 0;
+    uint64_t txDmaDoneUs = 0;
+    uint64_t rxDmaDoneUs = 0;
+    uint64_t mCmdDoneUs = UINT64_MAX;
+    uint64_t txRstDoneUs = UINT64_MAX;
+    uint64_t rxRstDoneUs = UINT64_MAX;
+    bool cmdRunning = false;
+    bool txPending = false, rxPending = false;
+    bool injectHang = false;
+    unsigned overrunViolations = 0;
+    unsigned cleanCalls = 0, cleanInvalCalls = 0, invalCalls = 0;
+    unsigned totalTransfers = 0;
+    uint32_t maxTransferLen = 0;
+
+    uint32_t currentHz() const {
+        const uint32_t div = (clkCfg >> GENI_CLK_DIV_SHIFT) & GENI_CLK_DIV_MAX;
+        return div ? (kSclkHz / div) : 0;
+    }
+
+    void advance() {
+        if (simUs >= txRstDoneUs) {
+            dmaTxStat |= GENI_DMA_RESET_DONE;
+            txRstDoneUs = UINT64_MAX;
+        }
+        if (simUs >= rxRstDoneUs) {
+            dmaRxStat |= GENI_DMA_RESET_DONE;
+            rxRstDoneUs = UINT64_MAX;
+        }
+        if (!cmdRunning || injectHang) return;
+        if (txPending && simUs >= txDmaDoneUs) {
+            dmaTxStat |= GENI_DMA_DONE | GENI_DMA_EOT;
+            txPending = false;
+        }
+        if (rxPending && simUs >= rxDmaDoneUs) {
+            dmaRxStat |= GENI_DMA_DONE | GENI_DMA_EOT;
+            rxPending = false;
+        }
+        if (simUs >= mCmdDoneUs) {
+            cmdRunning = false;
+            geniStatus &= ~GENI_STATUS_M_ACTIVE;
+            mIrqStat |= GENI_M_CMD_DONE;
+        }
+    }
+
+    uint32_t rd(uint32_t reg) {
+        advance();
+        switch (reg) {
+        case GENI_FW_REVISION_RO: return (uint32_t(GENI_PROTO_SPI) << GENI_FW_PROTO_SHIFT) | 0x20001u;
+        case GENI_IF_DISABLE_RO: return GENI_FIFO_IF_DISABLE;
+        case SE_GENI_STATUS: return geniStatus;
+        case SE_HW_PARAM_0: return (32u << 24) | (16u << 16);
+        case SE_GENI_DMA_MODE_EN: return dmaModeEn;
+        case SE_GENI_M_IRQ_STATUS: return mIrqStat;
+        case SE_GENI_M_IRQ_EN: return mIrqEn;
+        case SE_IRQ_EN: return irqEn;
+        case SE_DMA_TX_IRQ_STAT: return dmaTxStat;
+        case SE_DMA_RX_IRQ_STAT: return dmaRxStat;
+        case SE_DMA_TX_LEN_IN: return dmaTxLen;
+        case SE_DMA_RX_LEN_IN: return dmaRxLen;
+        default: return 0;
+        }
+    }
+
+    void startTransfer() {
+        const uint32_t hz = currentHz();
+        CHECK(hz > 0);
+        const size_t len = (activeOp == GENI_M_CMD_RX_ONLY) ? rxTransLen : txTransLen;
+        const uint64_t wireUs = (uint64_t(len) * 8ULL * 1000000ULL + hz - 1) / hz;
+        // Realistic FIFO behavior: TX DMA finishes filling the 64-byte TX FIFO EARLY,
+        // BEFORE the last <=64 bytes finish shifting out on MOSI!
+        const size_t tailBytes = len < 64 ? len : 64;
+        const uint64_t tailUs = (uint64_t(tailBytes) * 8ULL * 1000000ULL + hz - 1) / hz;
+        txDmaDoneUs = simUs + (wireUs > tailUs ? (wireUs - tailUs) : 1ULL);
+        rxDmaDoneUs = simUs + wireUs + 1ULL;
+        mCmdDoneUs = simUs + wireUs + 2ULL;
+        ++totalTransfers;
+        if (len > maxTransferLen) maxTransferLen = uint32_t(len);
+        if (loopback) {
+            if (rxPending && txPending) std::memcpy(rxDmaBuf, txDmaBuf, len);
+        } else if (slave) {
+            slave->onSpiTransfer(txPending ? txDmaBuf : nullptr, rxPending ? rxDmaBuf : nullptr, len);
+        }
+    }
+
+    void wr(uint32_t reg, uint32_t v) {
+        advance();
+        switch (reg) {
+        case SE_GENI_DMA_MODE_EN: dmaModeEn = v; break;
+        case SE_SPI_LOOPBACK: loopback = v; break;
+        case GENI_SER_M_CLK_CFG: clkCfg = v; break;
+        case SE_SPI_TX_TRANS_LEN: txTransLen = v; break;
+        case SE_SPI_RX_TRANS_LEN: rxTransLen = v; break;
+        case SE_GENI_M_IRQ_EN: mIrqEn = v; break;
+        case SE_IRQ_EN: irqEn = v; break;
+        case SE_GENI_M_IRQ_CLEAR: mIrqStat &= ~v; break;
+        case SE_DMA_TX_IRQ_CLR: dmaTxStat &= ~v; break;
+        case SE_DMA_RX_IRQ_CLR: dmaRxStat &= ~v; break;
+        case SE_GENI_M_CMD_CTRL_REG:
+            if (v & (GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT)) {
+                cmdRunning = false;
+                txPending = rxPending = false;
+                geniStatus &= ~GENI_STATUS_M_ACTIVE;
+                mIrqStat |= (v & GENI_M_CMD_CANCEL) ? GENI_M_CMD_CANCEL_DONE : GENI_M_CMD_ABORT_DONE;
+            }
+            break;
+        case SE_DMA_TX_FSM_RST:
+            if (v & 1u) txRstDoneUs = simUs + 1ULL;
+            break;
+        case SE_DMA_RX_FSM_RST:
+            if (v & 1u) rxRstDoneUs = simUs + 3ULL;   // staggered completion (adversarial check!)
+            break;
+        case SE_GENI_M_CMD0: {
+            if (cmdRunning || (geniStatus & GENI_STATUS_M_ACTIVE)) {
+                // ADVERSARIAL CATCH: writing M_CMD0 while TX FIFO is still draining!
+                ++overrunViolations;
+                mIrqStat |= GENI_M_CMD_OVERRUN;
+                break;
+            }
+            activeOp = (v >> GENI_M_OPCODE_SHIFT) & 0x1fu;
+            cmdRunning = true;
+            geniStatus |= GENI_STATUS_M_ACTIVE;
+            txPending = false;
+            rxPending = false;
+            txDmaDoneUs = UINT64_MAX;
+            rxDmaDoneUs = UINT64_MAX;
+            mCmdDoneUs = UINT64_MAX;   // armed by startTransfer() for DMA ops
+            if (activeOp == 8u || activeOp == 9u) {
+                if (slave) slave->csAsserted = (activeOp == 8u);
+                mCmdDoneUs = simUs + 2ULL;
+            }
+            break;
+        }
+        case SE_DMA_RX_LEN:
+            dmaRxLen = v;
+            rxPending = true;
+            if (activeOp == GENI_M_CMD_RX_ONLY) startTransfer();
+            break;
+        case SE_DMA_TX_LEN:
+            dmaTxLen = v;
+            txPending = true;
+            startTransfer();
+            break;
+        default: break;
+        }
+    }
+};
+
+static uint32_t mockRd(void *ctx, uint32_t reg) { return static_cast<GeniMock *>(ctx)->rd(reg); }
+static void mockWr(void *ctx, uint32_t reg, uint32_t val) { static_cast<GeniMock *>(ctx)->wr(reg, val); }
+static void mockDelayUs(void *ctx, unsigned us) { static_cast<GeniMock *>(ctx)->simUs += us; }
+static uint32_t mockWrapRd(void *, uint32_t reg) { return reg == QUPV3_HW_VER_REG ? 0x030a0000u : 0; }
+static void mockClean(void *ctx, void *, size_t) { ++static_cast<GeniMock *>(ctx)->cleanCalls; }
+static void mockCleanInval(void *ctx, void *, size_t) { ++static_cast<GeniMock *>(ctx)->cleanInvalCalls; }
+static void mockInval(void *ctx, void *, size_t) { ++static_cast<GeniMock *>(ctx)->invalCalls; }
+
+static int mockCsCmd(GeniMock *m, uint32_t opcode) {
+    for (unsigned wait = 0; wait < 2000u && (m->rd(SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE); ++wait) m->simUs += 5;
+    if (m->rd(SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE) return -2;
+    m->wr(SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+    m->wr(SE_GENI_M_CMD0, opcode << GENI_M_OPCODE_SHIFT);
+    for (unsigned poll = 0; poll < 2000u; ++poll) {
+        const uint32_t st = m->rd(SE_GENI_M_IRQ_STATUS);
+        if (st & GENI_M_ERRORS) { m->wr(SE_GENI_M_IRQ_CLEAR, st); return -3; }
+        if ((st & GENI_M_CMD_DONE) && !(m->rd(SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE)) {
+            m->wr(SE_GENI_M_IRQ_CLEAR, st);
+            return 0;
+        }
+        m->simUs += 5;
+    }
+    return -1;
+}
+
+struct MockCsBus {
+    GeniMock *mock;
+    struct geni_spi *spi;
+};
+
+static int mockCsXfer(void *ctx, const uint8_t *out, uint8_t *in, size_t len) {
+    auto *b = static_cast<MockCsBus *>(ctx);
+    if (mockCsCmd(b->mock, 8u)) return -1;
+    const int rc = geni_spi_transfer(b->spi, out, in, len, 1);
+    const int de = mockCsCmd(b->mock, 9u);
+    return (rc || de) ? -1 : 0;
+}
+
+static void initMockSpi(GeniMock &m, struct geni_spi &spi) {
+    std::memset(&spi, 0, sizeof(spi));
+    spi.se = {&m, mockRd, mockWr, mockDelayUs};
+    spi.wrapper = {&m, mockWrapRd, nullptr, nullptr};
+    spi.poll_limit = 500000;
+    spi.poll_only = 2;
+    spi.allow_fifo_disabled = 1;
+    spi.use_dma = 1;
+    spi.dma = {&m, mockClean, mockCleanInval, mockInval, m.txDmaBuf, m.rxDmaBuf, 0x900000000ULL,
+               0x900010000ULL, GeniMock::kDmaBufSize};
+}
+
+// ============================================================================================
+// SUITE 1: GENI SPI DMA Adversarial Tests (Wire Timing + TX-FIFO Drain Race + Recovery)
+// ============================================================================================
+static void testGeniSpiAdversarial() {
+    GeniMock m;
+    struct geni_spi spi;
+    initMockSpi(m, spi);
+    CHECK(geni_spi_init(&spi) == 0);
+    CHECK(geni_spi_setup(&spi, 0, 0) == 0);
+
+    // 1a. Loopback test
+    static const uint8_t pat[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+                                    0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
+    uint8_t got[16] = {};
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0) == 0);
+    CHECK(geni_spi_setup(&spi, GENI_SPI_LOOP, 0) == 0);
+    CHECK(geni_spi_transfer(&spi, pat, got, sizeof(pat), 0) == 0);
+    CHECK(std::memcmp(pat, got, sizeof(pat)) == 0);
+    CHECK(geni_spi_setup(&spi, 0, 0) == 0);
+    CHECK(m.cleanCalls == 1 && m.cleanInvalCalls == 1 && m.invalCalls == 1);
+
+    // 1b. Adversarial TX-only 64,513-byte chunk even at 400 kHz (1.29 s wire time!) + immediate CS_DEASSERT
+    std::vector<uint8_t> big(NVT_TRANSFER_LEN + 1, 0xa5);
+    MockCsBus bus{&m, &spi};
+    const uint64_t t0 = m.simUs;
+    CHECK(mockCsXfer(&bus, big.data(), nullptr, big.size()) == 0);
+    const uint64_t dt400 = m.simUs - t0;
+    CHECK(dt400 >= 1290000ULL);              // genuinely waited full 1.29 s wire time
+    CHECK(m.overrunViolations == 0);         // ZERO CS_DEASSERT race while M_ACTIVE==1!
+
+    // 1c. Same 64,513-byte chunk at 4.8 MHz download rate (~107.5 ms)
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_DL_HZ, TM_SPI_HZ, 0) == 0);
+    const uint64_t t1 = m.simUs;
+    CHECK(mockCsXfer(&bus, big.data(), nullptr, big.size()) == 0);
+    const uint64_t dt4800 = m.simUs - t1;
+    CHECK(dt4800 >= 107000ULL && dt4800 < 120000ULL);
+    CHECK(m.overrunViolations == 0);
+
+    // 1d. Short 3-byte TX-only transfer at 400 kHz (60 us wire time, DMA finishes at 1 us!)
+    //     Proves transfer_dma waits all 60 us until M_ACTIVE==0 so CS_DEASSERT never overruns!
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0) == 0);
+    const uint8_t pg[3] = {0xff, 0x23, 0x88};
+    const uint64_t t2 = m.simUs;
+    CHECK(mockCsXfer(&bus, pg, nullptr, sizeof(pg)) == 0);
+    CHECK(m.simUs - t2 >= 60ULL);
+    CHECK(m.overrunViolations == 0);
+
+    // 1e. Timeout & staggered FSM reset recovery
+    m.injectHang = true;
+    spi.poll_limit = 1500;
+    CHECK(geni_spi_transfer(&spi, pg, nullptr, sizeof(pg), 1) == GENI_ERR_TIMEOUT);
+    CHECK(spi.snap_valid == 1);
+    CHECK((m.rd(SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE) == 0);
+    CHECK(m.txRstDoneUs == UINT64_MAX && m.rxRstDoneUs == UINT64_MAX);  // both staggered resets latched
+    m.injectHang = false;
+    spi.poll_limit = 500000;
+    CHECK(mockCsXfer(&bus, pg, nullptr, sizeof(pg)) == 0);
+    CHECK(m.overrunViolations == 0);
+
+    // 1f. Negative regression check: prove the old Boot #14 ceiling (~250 ms) WOULD time out on 64,513 B @ 400 kHz
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0) == 0);
+    spi.poll_limit = 26000;  // 1000*1us + 25000*10us = 251 ms (matches Boot #14's 200,000 * 1.25us = 250 ms!)
+    CHECK(mockCsXfer(&bus, big.data(), nullptr, big.size()) == -1);
+    CHECK(spi.snap_valid == 1);
+    spi.poll_limit = 500000;
+    CHECK(mockCsXfer(&bus, pg, nullptr, sizeof(pg)) == 0);  // clean recovery after timeout
+
+    // 1g. Null-map defensive guard checks on NvtProtocol
+    struct nvt_chip uninit{};
+    struct nvt_fw_info dummyInfo{};
+    uint8_t dummyBuf[64]{};
+    CHECK(nvt_get_fw_info(&uninit, &dummyInfo) == NVT_ERR_PARAM);
+    CHECK(nvt_peek_frame_header(&uninit, dummyBuf) == NVT_ERR_PARAM);
+    CHECK(nvt_set_custom_cmd(&uninit, 0x19, 0) == NVT_ERR_PARAM);
+    CHECK(nvt_read_frame(&uninit, dummyBuf) == NVT_ERR_PARAM);
+}
+
+// ============================================================================================
+// SUITE 2: apps-smmu@15000000 (SmmuStream.h) Adversarial Tests
+// ============================================================================================
+static void testSmmuStreamAdversarial() {
+    std::vector<uint32_t> regs(0x100000u / 4u, 0);
+    auto reset = [&]() {
+        std::fill(regs.begin(), regs.end(), 0u);
+        regs[0x20 / 4] = 0x40000080u;   // S1TS=1, 128 SMRs
+        regs[0x24 / 4] = 0x60000046u;   // 4K pages, NUMPAGENDXB=6 -> 128 pages, 70 banks
+        regs[0x28 / 4] = 0x00005111u;   // PTF=4K, IAS=36b(1), OAS=36b(1), UBS=36b(1)
+        // NativeUfs already active on top bank (69) with Stage-1 translation (SCTLR=0x67)
+        regs[(0x800 + 4 * 127) / 4] = 0x80000060u;
+        regs[(0xc00 + 4 * 127) / 4] = 69u;
+        regs[(128 + 69) * 4096 / 4] = 0x67u;
+        regs[(0x1000 + 4 * 69) / 4] = 0x10000u;
+        regs[(0x1800 + 4 * 69) / 4] = 1u;
+        // Bootloader handoff SMRs
+        regs[(0x800 + 4 * 0) / 4] = 0x80001c00u;
+        regs[(0xc00 + 4 * 0) / 4] = 0u;
+    };
+    auto rd = [&](uint32_t off) { return regs.at(off / 4); };
+    unsigned tlbSyncs = 0;
+    bool ufsTouched = false;
+    auto wr = [&](uint32_t off, uint32_t v) {
+        if (off == (128u + 69u) * 4096u || off == 0x1000u + 4 * 69u || off == 0x1800u + 4 * 69u ||
+            off == 0x800u + 4 * 127u || off == 0xc00u + 4 * 127u) {
+            ufsTouched = true;
+        }
+        if (off == 0x70u) ++tlbSyncs;
+        regs.at(off / 4) = v;
+    };
+
+    // 2a. Normal muyu high-DRAM DMA (0x900000000, 128 KiB)
+    reset();
+    auto p = pianowifi::planSmmuStream(0xa3u, 0x100000u, rd, 0x900000000ULL, 128 * 1024);
+    CHECK(!p.error && !p.reuse && !p.keep && p.slot == 1u && p.bank == 68u);
+    CHECK(pianowifi::applySmmuStream(p, 0xa3u, rd, wr, []() { return false; }) == nullptr);
+    CHECK(!ufsTouched);
+    CHECK(tlbSyncs == 1u);
+    CHECK(rd((128 + 68) * 4096) == 0u && rd(0x1800 + 4 * 68) == 1u && rd(0x1000 + 4 * 68) == 0x10000u);
+    CHECK(rd(0xc00 + 4 * 1) == 68u && rd(0x800 + 4 * 1) == 0x800000a3u);
+
+    // 2b. Re-running sees our exact bypass bank and keeps it without writes
+    auto p2 = pianowifi::planSmmuStream(0xa3u, 0x100000u, rd, 0x900000000ULL, 128 * 1024);
+    CHECK(!p2.error && p2.reuse && p2.keep && p2.bank == 68u);
+
+    // 2c. Reusing a bank with wrong CBAR (not 0x10000) must NOT keep it!
+    regs[(0x1000 + 4 * 68) / 4] = 0x20000u;
+    auto p3 = pianowifi::planSmmuStream(0xa3u, 0x100000u, rd, 0x900000000ULL, 128 * 1024);
+    CHECK(!p3.error && p3.reuse && !p3.keep && p3.bank == 67u);
+
+    // 2d. DMA exceeding 36-bit IDR2 width must be rejected!
+    reset();
+    auto pWide = pianowifi::planSmmuStream(0xa3u, 0x100000u, rd, 0x1000000000ULL, 128 * 1024);
+    CHECK(pWide.error != nullptr);
+
+    // 2e. Masked SMR overlapping 0xa3 must be rejected!
+    reset();
+    regs[(0x800 + 4 * 2) / 4] = 0x800f00a0u;
+    auto pMask = pianowifi::planSmmuStream(0xa3u, 0x100000u, rd, 0x900000000ULL, 128 * 1024);
+    CHECK(pMask.error != nullptr);
+}
+
+// ============================================================================================
+// SUITE 3 + 5: Real Stock o81 Firmware Download + End-to-End Touch -> THP -> HID Pipeline
+// ============================================================================================
+struct Coll { unsigned page, usage, type; };
+struct Field {
+    unsigned report, bitOffset, bits, page, usage;
+    int32_t lmin, lmax, pmin, pmax;
+    unsigned unit;
+    int unitExp;
+    bool constant, relative;
+    std::vector<Coll> path;
+};
+struct Parsed {
+    std::vector<Field> fields;
+    std::vector<Coll> apps;
+    std::map<unsigned, unsigned> reportBits;
+    bool ok = true;
+};
+
+static int32_t sx(uint32_t v, unsigned len) {
+    if (len == 1) return int8_t(v);
+    if (len == 2) return int16_t(v);
+    return int32_t(v);
+}
+
+static Parsed parseHid(const uint8_t *d, unsigned n) {
+    Parsed p;
+    unsigned page = 0, size = 0, count = 0, id = 0, unit = 0;
+    int32_t lmin = 0, lmax = 0, pmin = 0, pmax = 0;
+    int unitExp = 0;
+    std::vector<unsigned> usages;
+    std::vector<Coll> stack;
+    for (unsigned i = 0; i < n;) {
+        const uint8_t b = d[i++];
+        unsigned len = b & 3;
+        if (len == 3) len = 4;
+        if (i + len > n) { p.ok = false; break; }
+        uint32_t v = 0;
+        for (unsigned k = 0; k < len; ++k) v |= uint32_t(d[i + k]) << (8 * k);
+        i += len;
+        switch (b & 0xfc) {
+        case 0x04: page = v; break;
+        case 0x14: lmin = sx(v, len); break;
+        case 0x24: lmax = sx(v, len); break;
+        case 0x34: pmin = sx(v, len); break;
+        case 0x44: pmax = sx(v, len); break;
+        case 0x54: unitExp = (v & 8) ? int(v & 0xf) - 16 : int(v & 0xf); break;
+        case 0x64: unit = v; break;
+        case 0x74: size = v; break;
+        case 0x84: id = v; break;
+        case 0x94: count = v; break;
+        case 0x08: usages.push_back(page << 16 | v); break;
+        case 0xa0: {
+            const unsigned u = usages.empty() ? 0 : usages.front();
+            Coll c{u >> 16, u & 0xffff, v == 1 ? 1u : v == 2 ? 2u : 0u};
+            if (stack.empty() && c.type == 1) p.apps.push_back(c);
+            stack.push_back(c);
+            usages.clear();
+            break;
+        }
+        case 0xc0:
+            if (stack.empty()) p.ok = false;
+            else stack.pop_back();
+            break;
+        case 0x80:
+            for (unsigned k = 0; k < count; ++k) {
+                Field f{};
+                f.report = id;
+                f.bitOffset = p.reportBits[id];
+                f.bits = size;
+                const bool cst = (v & 1) != 0;
+                const unsigned u = cst || usages.empty() ? 0 : usages[k < usages.size() ? k : usages.size() - 1];
+                f.page = u >> 16; f.usage = u & 0xffff;
+                f.lmin = lmin; f.lmax = lmax; f.pmin = pmin; f.pmax = pmax;
+                f.unit = unit; f.unitExp = unitExp;
+                f.constant = cst; f.relative = (v & 4) != 0;
+                f.path = stack;
+                p.fields.push_back(f);
+                p.reportBits[id] += size;
+            }
+            usages.clear();
+            break;
+        default: p.ok = false; break;
+        }
+    }
+    if (!stack.empty()) p.ok = false;
+    return p;
+}
+
+static uint32_t getBits(const uint8_t *r, unsigned off, unsigned bits) {
+    uint32_t v = 0;
+    for (unsigned k = 0; k < bits; ++k)
+        v |= uint32_t((r[(off + k) / 8] >> ((off + k) % 8)) & 1) << k;
+    return v;
+}
+
+enum : uint32_t { kMaskRange = 1, kMaskTouch = 2, kMaskPosition = 4, kMaskCancel = 0x80 };
+struct Child { uint32_t index; bool finger, touch, range; uint32_t mask; double x, y; };
+struct Collection { std::vector<Child> children; bool touch = false, range = false; };
+struct DriverModel {
+    struct Transducer { std::vector<const Field *> el; };
+    struct State { bool byId; uint32_t index; bool touch = false, range = false; double x = 0, y = 0; };
+    Parsed p;
+    std::vector<Transducer> tr;
+    std::vector<State> states;
+    bool collectionDispatch = false;
+    unsigned overloads = 0;
+    DriverModel() : p(parseHid(kScreenDescriptor.bytes, kScreenDescriptor.length)) {
+        std::map<std::pair<unsigned, unsigned>, unsigned> byColl;
+        for (const Field &f : p.fields) {
+            if (f.constant || f.usage == 0) continue;
+            if (f.page == kPageDigitizer && f.usage == kUsageUntouch) collectionDispatch = true;
+            int parent = -1;
+            for (int k = int(f.path.size()) - 1; k >= 0; --k) {
+                const Coll &c = f.path[k];
+                if (c.page != kPageDigitizer) continue;
+                if (c.type == 1 ? (c.usage >= 0x01 && c.usage <= 0x0e) : (c.usage >= 0x20 && c.usage <= 0x24)) {
+                    parent = k; break;
+                }
+            }
+            if (parent < 0) continue;
+            const auto key = std::make_pair(unsigned(parent), f.bitOffset / 48);
+            if (!byColl.count(key)) { byColl[key] = unsigned(tr.size()); tr.push_back({}); }
+            tr[byColl[key]].el.push_back(&f);
+        }
+    }
+    bool report(const uint8_t *r, Collection &out) {
+        out = Collection{};
+        bool any = false;
+        for (const Transducer &t : tr) {
+            bool touch = false, untouch = false, range = true, hasRange = false, valid = false, hasId = false;
+            uint32_t id = 0; double x = 0, y = 0;
+            for (const Field *f : t.el) {
+                const uint32_t v = getBits(r + 1, f->bitOffset, f->bits);
+                if (f->page == kPageGenericDesktop && f->usage == kUsageX) x = double(int32_t(v) - f->lmin) / (f->lmax - f->lmin);
+                if (f->page == kPageGenericDesktop && f->usage == kUsageY) y = double(int32_t(v) - f->lmin) / (f->lmax - f->lmin);
+                if (f->page != kPageDigitizer) continue;
+                if (f->usage == kUsageContactId) { id = v; hasId = true; }
+                if (f->usage == kUsageUntouch) untouch = v != 0;
+                if (f->usage == kUsageTipSwitch) touch = v != 0;
+                if (f->usage == kUsageInRange) { range = v != 0; hasRange = true; }
+                if (f->usage == kUsageTouchValid) valid = v == 1;
+            }
+            if (!hasRange && (untouch || !touch)) range = false;
+            State *st = nullptr, *backup = nullptr;
+            for (State &s : states) {
+                if (s.byId == hasId && s.index == id) { st = &s; break; }
+                if (!s.touch) backup = &s;
+            }
+            if (!st) {
+                if (backup) { st = backup; st->byId = hasId; st->index = id; st->range = false; st->x = st->y = 0; }
+                else if (states.size() < tr.size()) { states.push_back(State{hasId, id}); st = &states.back(); }
+            }
+            if (!st) { ++overloads; continue; }
+            uint32_t mask = 0;
+            if (touch != st->touch) mask |= kMaskTouch;
+            if (touch && untouch) mask |= kMaskCancel;
+            if (range && (st->x != x || st->y != y)) mask |= kMaskPosition;
+            if (range != st->range) mask |= kMaskRange;
+            const bool drop = st->touch == touch && !touch && !range;
+            if (range) { st->x = x; st->y = y; }
+            st->touch = touch; st->range = range;
+            if (drop) continue;
+            out.children.push_back(Child{id, valid, touch, range, mask, x, y});
+            out.touch = out.touch || touch;
+            out.range = out.range || range;
+            any = true;
+        }
+        return any;
+    }
+};
+
+static void testHidAndRouter() {
+    CHECK(screenUuidValid("4E474F50-4449-5350-0000-000000008750"));
+    CHECK(!screenUuidValid("") && !screenUuidValid("invalid"));
+
+    const Parsed p = parseHid(kScreenDescriptor.bytes, kScreenDescriptor.length);
+    CHECK(p.ok);
+    CHECK(p.apps.size() == 1 && p.apps[0].page == kPageDigitizer && p.apps[0].usage == kUsageTouchScreen);
+    CHECK(p.reportBits.size() == 1 && p.reportBits.at(kScreenReportId) == 8 * (kScreenReportBytes - 1));
+    CHECK(kScreenPhysW == 2390 && kScreenPhysH == 1630);
+    CHECK(NVT_LONG_AXIS_MAX == 32000 && NVT_SHORT_AXIS_MAX == 21360);
+
+    DriverModel dm;
+    CHECK(dm.collectionDispatch && dm.tr.size() == kScreenSlots);
+    NativeRouter r;
+    nativeReset(r);
+    // 4-finger simultaneous + palm cancel + clean lift
+    NativeContact c4[4] = {
+        {2, false, 4000, 5000}, {3, false, 12000, 5000},
+        {4, false, 20000, 5000}, {5, false, 28000, 5000}
+    };
+    NativeOut o;
+    nativeUpdate(r, c4, 4, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+    CHECK(o.count == 1 && r.downs == 4 && r.maxFingers == 4);
+    Collection col;
+    CHECK(dm.report(o.report[0], col) && col.children.size() == 4);
+    for (const auto &ch : col.children) CHECK(ch.touch && ch.finger);
+
+    // Turn finger 3 into a palm -> cancels all 4 touches
+    c4[1].palm = true;
+    nativeUpdate(r, c4, 4, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+    CHECK(o.count == 2 && r.palms == 1 && r.cancels == 1 && !nativeIdle(r));
+    CHECK(dm.report(o.report[0], col) && col.children.size() == 4);
+    for (const auto &ch : col.children) CHECK((ch.mask & kMaskCancel) != 0);
+    CHECK(dm.report(o.report[1], col) && col.children.size() == 4);
+    for (const auto &ch : col.children) CHECK(!ch.touch);
+    // Lift all -> unblocked & idle
+    nativeUpdate(r, nullptr, 0, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+    CHECK(o.count == 0 && nativeIdle(r) && dm.overloads == 0);
+}
+
+static void addFingerBlob(int16_t matrix[NVT_NODES], int centerRow, int centerCol, int peak) {
+    for (int dr = -2; dr <= 2; ++dr) {
+        for (int dc = -2; dc <= 2; ++dc) {
+            int r = centerRow + dr, c = centerCol + dc;
+            if (r < 0 || r >= NVT_ROWS || c < 0 || c >= NVT_COLUMNS) continue;
+            int d2 = dr * dr + dc * dc;
+            int val = peak / (1 + d2);
+            matrix[r * NVT_COLUMNS + c] = int16_t(matrix[r * NVT_COLUMNS + c] + val);
+        }
+    }
+}
+
+static void testEndToEndWithRealFirmware(const char *fwPath) {
+    std::ifstream f(fwPath, std::ios::binary);
+    CHECK(f.good());
+    std::vector<uint8_t> fwBytes((std::istreambuf_iterator<char>(f)), {});
+    CHECK(fwBytes.size() == 245760u);
+
+    NvtSilicon silicon;
+    GeniMock mock;
+    mock.slave = &silicon;
+    struct geni_spi spi;
+    initMockSpi(mock, spi);
+    CHECK(geni_spi_init(&spi) == 0);
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0) == 0);
+    CHECK(geni_spi_setup(&spi, 0, 0) == 0);
+
+    MockCsBus csb{&mock, &spi};
+    struct nvt_bus bus = {&csb, mockCsXfer, [](void *ctx, unsigned ms) {
+        static_cast<MockCsBus *>(ctx)->mock->simUs += uint64_t(ms) * 1000ULL;
+    }};
+    std::vector<uint8_t> scratch(NVT_TRANSFER_LEN + 8, 0), rxbuf(NVT_READ_MAX + 2, 0);
+    struct nvt_chip chip{};
+    chip.bus = &bus;
+    chip.scratch = scratch.data();
+    chip.rxbuf = rxbuf.data();
+
+    // 1. Identify at 400 kHz
+    CHECK(nvt_identify(&chip) == 0);
+    CHECK(chip.cascade == 1 && chip.map && chip.map->event_buf == 0x11C400u);
+    CHECK(silicon.engResetSeen && silicon.blResetSeen);
+
+    // 2. Parse real stock o81 CSOT firmware
+    struct nvt_fw fw{};
+    CHECK(nvt_fw_parse(&fw, fwBytes.data(), fwBytes.size()) == 0);
+    CHECK(fw.count == 16 && fw.cascade_2nd_header == 1);
+    CHECK(fw.part[0].size == 95447u && fw.part[1].size == 82079u);
+
+    // 3. Download real firmware at 4.8 MHz through GENI DMA simulator!
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_DL_HZ, TM_SPI_HZ, 0) == 0);
+    const uint64_t dlStart = mock.simUs;
+    CHECK(nvt_download_firmware(&chip, &fw) == 0);
+    const uint64_t dlMs = (mock.simUs - dlStart) / 1000ULL;
+    CHECK(silicon.booted);
+    CHECK(silicon.fwCrcWriteExact && silicon.zeroClearExact);
+    CHECK(mock.overrunViolations == 0);
+    CHECK(dlMs > 250ULL && dlMs < 1500ULL);
+
+    // 4. Verify FW info + scan commands
+    struct nvt_fw_info info{};
+    CHECK(nvt_get_fw_info(&chip, &info) == 0);
+    CHECK(info.fw_ver == 0x15 && info.x_num == 60 && info.y_num == 40 && info.pid == 0x598Fu);
+    CHECK(nvt_set_custom_cmd(&chip, 0x19, 0x0000) == 0);
+    CHECK(nvt_set_doze_delay(&chip, 120) == 0 && silicon.dozeDelay == 120u);
+    CHECK(nvt_set_custom_cmd(&chip, 0x01, 0x0002) == 0 && silicon.lastCustomCmd == 0x01 && silicon.lastCustomVal == 2);
+
+    // 5. Step to 19.2 MHz and run full THP -> NvtTouchCore -> TouchNative -> HID -> DriverModel loop!
+    CHECK(geni_spi_set_clock(&spi, TM_SPI_HZ, TM_SPI_HZ, 0) == 0);
+    std::vector<uint8_t> frame(NVT_THP_FRAME_LEN + 1, 0);
+    int16_t raw[NVT_NODES], mat[NVT_NODES];
+    auto core = new struct nvt_touch_core;
+    nvt_touch_reset(core);
+    NativeRouter router;
+    nativeReset(router);
+    DriverModel dm;
+    std::vector<Collection> dispatched;
+
+    auto pumpOne = [&](const int16_t sensor[NVT_NODES], uint8_t ftype) {
+        silicon.publishThpFrame(sensor, ftype);
+        uint8_t hdr[NVT_THP_PEEK_LEN];
+        CHECK(nvt_peek_frame_header(&chip, hdr) == 0);
+        CHECK(nvt_peek_valid(hdr) == 1);
+        CHECK(nvt_peek_type(hdr) == ftype);
+        CHECK(nvt_read_frame(&chip, frame.data()) == 0);
+        CHECK(nvt_frame_header_valid(frame.data()) == 1);
+        nvt_frame_matrix(frame.data(), mat);
+        struct nvt_contact contacts[NVT_SLOTS];
+        const int n = nvt_touch_process(core, mat, ftype, contacts, NVT_SLOTS);
+        if (n >= 0) {
+            NativeContact nc[NVT_SLOTS];
+            unsigned outCount = 0;
+            for (int i = 0; i < n && outCount < NVT_SLOTS; ++i) {
+                int32_t x = contacts[i].x;
+                int32_t y = (NVT_SHORT_AXIS_MAX - 1) - contacts[i].y;   // rotMode=0
+                uint8_t id = uint8_t((contacts[i].tracking_id & 0x7f) + 1);
+                bool palm = contacts[i].area >= NVT_PALM_MIN_NODES;
+                nc[outCount++] = NativeContact{id, palm, x, y};
+            }
+            NativeOut no;
+            nativeUpdate(router, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
+            for (unsigned i = 0; i < no.count; ++i) {
+                Collection c;
+                if (dm.report(no.report[i], c)) dispatched.push_back(c);
+            }
+        }
+    };
+
+    // 72 quiet baseline frames (type 4) -> builds median reference
+    for (int i = 0; i < NVT_NODES; ++i) raw[i] = 10000;
+    for (int k = 0; k < NVT_STARTUP_FRAMES; ++k) pumpOne(raw, 4);
+    CHECK(core->have_reference == 1);
+    CHECK(dispatched.empty());
+
+    // Drag a finger horizontally across row 10 from col 15 to col 45 (also test type=3 mid-drag!)
+    for (int step = 0; step < 30; ++step) {
+        for (int i = 0; i < NVT_NODES; ++i) raw[i] = 10000;
+        addFingerBlob(raw, 10, 15 + step, 600);
+        pumpOne(raw, step >= 15 ? 3 : 4);
+    }
+    // Lift finger (NVT_HOLD_FRAMES=3 + 2 quiet frames)
+    for (int i = 0; i < NVT_NODES; ++i) raw[i] = 10000;
+    for (int k = 0; k < 6; ++k) pumpOne(raw, 4);
+
+    CHECK(router.downs == 1 && router.ups == 1 && nativeIdle(router));
+    CHECK(dm.overloads == 0 && !dispatched.empty());
+    // Check start and end X moved monotonically rightward and Y stayed near mirrored row 10 (~0.74)
+    double firstX = -1, lastX = -1, avgY = 0;
+    unsigned samples = 0;
+    for (const auto &c : dispatched) {
+        for (const auto &ch : c.children) {
+            if (ch.touch) {
+                if (firstX < 0) firstX = ch.x;
+                CHECK(ch.x >= lastX - 0.005);
+                lastX = ch.x;
+                avgY += ch.y;
+                ++samples;
+            }
+        }
+    }
+    avgY /= samples ? samples : 1;
+    // Row 10 center = 564/2136 = 0.264 -> mirrored Y = 1 - 0.264 = 0.736
+    CHECK(samples >= 20);
+    CHECK(firstX > 0.20 && firstX < 0.35);
+    CHECK(lastX > 0.65 && lastX < 0.85);
+    CHECK(std::fabs(avgY - 0.736) < 0.04);
+    CHECK(mock.overrunViolations == 0);
+
+    std::printf("  E2E real o81 FW: dl=%llums xfers=%u maxChunk=%uB overruns=%u samples=%u x=%.3f->%.3f y=%.3f downs=%u ups=%u\n",
+                (unsigned long long)dlMs, mock.totalTransfers, mock.maxTransferLen, mock.overrunViolations,
+                samples, firstX, lastX, avgY, router.downs, router.ups);
+    delete core;
+}
+
+int main(int argc, char **argv) {
+    const char *fwPath = (argc > 1) ? argv[1] : "/Users/yujiale/muyu-inputs/vendor/novatek_nt36532_o81_fw_csot.bin";
+    testGeniSpiAdversarial();
+    testSmmuStreamAdversarial();
+    testHidAndRouter();
+    testEndToEndWithRealFirmware(fwPath);
+    if (gFailures) {
+        std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);
+        return 1;
+    }
+    std::printf("MUYU TOUCH ADVERSARIAL SUITE: ALL CHECKS PASSED\n");
+    return 0;
+}

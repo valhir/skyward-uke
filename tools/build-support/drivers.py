@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compile Xiaomi Pad 7 Pro (muyu) Phase 1A MVP native driver objects against XNU 27.3."""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+PROJECT = Path('/project')
+WORK = Path.cwd()
+INPUTS = Path('/build/driver-inputs')
+NATIVE = INPUTS / 'native'
+K27 = NATIVE / 'tooling/k27'
+PACKAGE = NATIVE / 'package'
+DRIVERS = PROJECT / 'drivers'
+OUTPUT = Path('/build/native-kexts')
+INCLUDE = OUTPUT / 'include'
+PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+GLUE = K27 / 'NativeKextGlue.cpp'
+os.environ['PIANO_K27_TREE'] = str(WORK)
+
+
+def run(*args, **kwargs):
+    subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def stage_common_headers():
+    INCLUDE.mkdir(parents=True, exist_ok=True)
+    for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
+                DRIVERS / 'common/log/LogLine.h',
+                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
+        dst = INCLUDE / src.name
+        if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+            dst.write_bytes(src.read_bytes())
+
+
+def replace_exact(text, old, new, label):
+    if text.count(old) != 1:
+        raise ValueError(f'Unexpected {label} source (expected 1 match for {old!r})')
+    return text.replace(old, new)
+
+
+def _compile_objects(name, sources, target, includes=(), defines=(),
+                     c_recipe='bsd/DEVELOPMENT/bsd_init.o.json', extra_flags=()):
+    tree = WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
+    recipes = {
+        suffix: json.JSONDecoder().raw_decode((tree / rel).read_text())[0]
+        for suffix, rel in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', c_recipe))
+    }
+    target = Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers')
+    env.pop('SDKROOT', None)
+    jobs = max(1, int(os.environ.get('JOBS', '8')))
+
+    def build_one(src):
+        source = Path(src).resolve()
+        destination = target / (source.stem + '.o')
+        record = recipes['.c' if source.suffix == '.c' else '.cpp']
+        command, arguments, index = ['/usr/bin/ccache'], record['arguments'], 0
+        while index < len(arguments):
+            value = arguments[index]
+            if value == record['file']:
+                command.append(str(source))
+            elif value == '-o':
+                command += ['-o', str(destination)]
+                index += 1
+            elif value in ('-MF', '-MJ', '-MT', '-MQ'):
+                index += 1
+            elif value == '-Xclang' and arguments[index + 1].startswith('-W'):
+                index += 1
+            elif value not in ('-MD', '-MMD', '-MP', '-g') and not value.startswith('-W'):
+                command.append(value)
+            index += 1
+        for include in includes:
+            command += ['-I', str(include)]
+        tag_name = re.sub(r'^(Sm8750|Sm8635|Adreno830|Erhai|Muyu)', '', name) or name
+        command += ['-I', str(PACKAGE / 'include'), f'-DPIANO_KEXT_NAME="{tag_name}"']
+        for define in defines:
+            command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
+        command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
+                    '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                    '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers',
+                    *extra_flags]
+        result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
+        if result.returncode:
+            raise SystemExit(result.stdout + result.stderr)
+        return str(destination)
+
+    if len(sources) > 1 and jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(sources))) as pool:
+            objects = list(pool.map(build_one, sources))
+    else:
+        objects = [build_one(s) for s in sources]
+    (target / 'objects.json').write_text(json.dumps(objects, indent=1) + '\n')
+    print(f'{name}: {len(objects)} object(s) in {target}')
+
+
+def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT, extra_flags=()):
+    stage_common_headers()
+    if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
+        sdk_headers()
+    target = destination / name
+    shutil.rmtree(target, ignore_errors=True)
+    _compile_objects(name, [*sources, GLUE], target, includes=includes, defines=defines, extra_flags=extra_flags)
+    objects = target / 'objects.json'
+    if name == 'MuyuGpu':
+        run('python3', K27 / 'coalesce-weak.py', objects, target / 'coalesced')
+        objects = target / 'coalesced/objects.json'
+    spec = json.loads((descriptor or K27 / 'kext' / (name + '.json')).read_text())
+    if name == 'NativeUfs':
+        spec.setdefault('libraries', {})['com.unixnu.driver.ARMPlatformStandIn'] = '1.0.0'
+    spec['objects'] = str(objects)
+    (destination / (name + '.json')).write_text(json.dumps(spec, indent=2) + '\n')
+
+
+def _ensure_link(dst, src):
+    if dst.is_symlink() and os.readlink(dst) == str(src):
+        return
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def sdk_headers():
+    stage_common_headers()
+    sdk = INPUTS / PIN['mac_sdk']['directory']
+    headers = sdk / 'System/Library/Frameworks/Kernel.framework/Headers'
+    (INCLUDE / 'IOKit').mkdir(parents=True, exist_ok=True)
+    for group in ('storage', 'graphics', 'hidsystem', 'hid', 'hidevent'):
+        _ensure_link(INCLUDE / 'IOKit' / group, headers / 'IOKit' / group)
+    _ensure_link(INCLUDE / 'IOKit/network', DRIVERS / 'common/network/include')
+    _ensure_link(INCLUDE / 'HIDDriverKit', headers / 'HIDDriverKit')
+    _ensure_link(INCLUDE / 'TargetConditionals.h', sdk / 'usr/include/TargetConditionals.h')
+    shim = OUTPUT / 'include-shim/IOKit/hid'
+    shim.mkdir(parents=True, exist_ok=True)
+    priv = shim / 'IOHIDPrivateKeys.h'
+    if not priv.is_file():
+        priv.write_text('/* MacOSX26.5.sdk IOHIDDevice.h includes this omitted private header */\n#pragma once\n')
+    return headers
+
+
+def display_abi():
+    run('make', '-C', INPUTS / 'lzfse', '-j' + os.environ.get('JOBS', '8'))
+    decompress = NATIVE / 'tooling/k273/decompress-kernelcache.py'
+    linux_tool = INPUTS / 'decompress.py'
+    source = replace_exact(decompress.read_text(), "'/usr/bin/compression_tool', '-decode', '-a', 'lzfse'",
+                           "str(Path(__file__).parent / 'lzfse/build/bin/lzfse'), '-decode'", 'decompress')
+    linux_tool.write_text(source)
+    for key in ('display_reference', 'desktop_collection'):
+        pin = PIN[key]
+        out_bin = INPUTS / (key + '.bin')
+        out_bin.unlink(missing_ok=True)
+        run('python3', linux_tool, INPUTS / 'apple' / pin['build'] / pin['member'], out_bin,
+            '--sha256', pin['sha256'])
+    ref = INPUTS / 'display_reference.bin'
+    base = INPUTS / 'desktop_collection.bin'
+    family = 'com.apple.iokit.IOMobileGraphicsFamily'
+    classes = ['IOMobileFramebuffer', 'IOMobileFramebufferLegacy', 'IOMFBSwapIORequest']
+    run('python3', NATIVE / 'tooling/k273/check-family-abi.py', '--vtables-only', ref, base,
+        *(f'{cls}@{family}' for cls in classes))
+    header = INCLUDE / 'IOMobileFramebufferABI.h'
+    header.unlink(missing_ok=True)
+    run('python3', WORK / 'scripts/gen-iomfb-abi.py', ref, header)
+    lines = header.read_text().splitlines(keepends=True)
+    updated = []
+    hits = 0
+    for line in lines:
+        if ('iomfbLegacyState' in line or 'static_assert' in line) and '0x1dd8' in line:
+            line = line.replace('0x1dd8', '0x23a0')
+            hits += 1
+        updated.append(line)
+    if hits < 1:
+        raise ValueError('Unexpected IOMobileFramebufferABI.h offset layout')
+    header.write_text(''.join(updated))
+
+
+def platform_standin():
+    compile_driver('ARMPlatformStandIn', [PACKAGE / 'ARMPlatformStandIn/ARMPlatformStandIn.cpp',
+                   PACKAGE / 'ARMPlatformStandIn/UsbCableKeys.cpp',
+                   PACKAGE / 'PianoUsbHostStandIn/PianoUsbHostStandIn.cpp',
+                   DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
+                   DRIVERS / 'common/platform/SepManagerStandIn.cpp',
+                   DRIVERS / 'common/platform/KeyStoreStandIn.cpp',
+                   DRIVERS / 'common/platform/DiagnosticDataReadOnly.cpp'])
+    descriptor = OUTPUT / 'ARMPlatformStandIn.json'
+    spec = json.loads(descriptor.read_text())
+    spec['stands_in_for'].append('com.apple.driver.AppleSEPManager')
+    spec.setdefault('libraries', {})['com.apple.kpi.bsd'] = '18.0.0'
+    spec.setdefault('personalities', {})['AppleKeyStore'] = {
+        'CFBundleIdentifier': 'com.unixnu.driver.ARMPlatformStandIn',
+        'IOClass': 'AppleKeyStore',
+        'IOMatchCategory': 'AppleKeyStore',
+        'IOProviderClass': 'IOResources',
+        'IOResourceMatch': 'IOKit',
+        'IOUserClientClass': 'AppleKeyStoreUserClient',
+    }
+    local = json.loads((DRIVERS / 'common/platform/ARMPlatformStandIn.json').read_text())
+    spec['personalities'].update(local['personalities'])
+    descriptor.write_text(json.dumps(spec, indent=2) + '\n')
+
+
+def storage_driver(persistent=False):
+    includes = [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk']
+    defines = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'NATIVE_UFS_SM8750=1',
+               'NATIVE_UFS_UNVERIFIED_ROOT=1']
+    if persistent:
+        defines.append('NATIVE_UFS_DATA_WRITES=1')
+    compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,
+                   destination=Path('/build/persistent-kexts') if persistent else OUTPUT)
+
+
+def _write_muyu_dpu_board_header():
+    cfg = tomllib.loads((PROJECT / 'boards/muyu/board.toml').read_text())
+    display = cfg['display']
+    panel = display['panel']
+    hidpi = display['hidpi']
+    gop = tomllib.loads((PROJECT / 'boards/muyu/gop.toml').read_text())['arm-io']['gop-display']
+    geom, mem = gop['u32'], gop['u64']
+    pw, ph = panel['active']
+    backing = [(((pw * 100 + p // 2) // p) * 2, ((ph * 100 + p // 2) // p) * 2) for p in hidpi['scales_percent']]
+    max_w = (max(w for w, _ in backing) + 127) & ~127
+    max_h = (max(h for _, h in backing) + 127) & ~127
+    # Four trailing guard pages plus one page of base-offset slack, rounded to power-of-two >= 32 MiB.
+    needed_bytes = max_w * max_h * 4 + 5 * 4096
+    slot_bytes = 32 << 20
+    while slot_bytes < needed_bytes:
+        slot_bytes <<= 1
+    product_id = int(hidpi['product_id'])
+    builtin_id = int.from_bytes(('A' + str(product_id)).encode('ascii'), 'little')
+    (INCLUDE / 'ErhaiDpuBoard.h').write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#pragma once\n'
+        '#include <stdint.h>\n'
+        f'#define ERHAI_DPU_PANEL_NAME {json.dumps(panel["model"])}\n'
+        'namespace pianodpu {\n'
+        f'constexpr uint32_t kPanelWidth = {geom["framebuffer-width"]};\n'
+        f'constexpr uint32_t kPanelHeight = {geom["framebuffer-height"]};\n'
+        f'constexpr uint32_t kSplashStride = {geom["framebuffer-stride"]};\n'
+        f'constexpr uint64_t kSplash = {mem["framebuffer-base"]:#x}ULL;\n'
+        f'constexpr uint64_t kSplashBytes = {mem["framebuffer-size"]:#x}ULL;\n'
+        f'constexpr uint32_t kRenderMaxWidth = {max_w}u;\n'
+        f'constexpr uint32_t kRenderMaxHeight = {max_h}u;\n'
+        f'constexpr uint32_t kSmmuSlotBytes = {slot_bytes:#x}u;\n'
+        f'constexpr uint32_t kProductId = {product_id:#x}u;\n'
+        f'constexpr uint64_t kBuiltinProductId = {builtin_id:#x}ULL;\n'
+        '// CSOT O81 DSC 1.1 parameters verified from live-fdt.dts (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid).\n'
+        'constexpr uint32_t kDscMinor = 1u;\n'
+        'constexpr uint32_t kDscBpc = 10u;\n'
+        'constexpr uint32_t kDscBpp = 8u;\n'
+        'constexpr uint32_t kSliceWidth = 800u;\n'
+        'constexpr uint32_t kSliceHeight = 24u;\n'
+        'constexpr uint32_t kSlicesPerLink = 2u;\n'
+        'constexpr bool kDscBlockPrediction = true;\n'
+        'struct Mode { unsigned hz, hfp, hsync, hbp, vfp, vsync, vbp; };\n'
+        'constexpr Mode kModes[] = {\n'
+        '  {120, 226, 32, 32, 26, 2, 146},\n'
+        '  {60, 226, 32, 32, 2336, 2, 146},\n'
+        '};\n'
+        '} // namespace pianodpu\n'
+    )
+
+
+def dpu_driver():
+    _write_muyu_dpu_board_header()
+    display = DRIVERS / 'soc/display'
+    dpu = display / 'PianoDpu'
+    adapter = display / 'dpu'
+    compile_driver(
+        'PianoDpu',
+        [dpu / 'PianoDpu.cpp', dpu / 'DpuFlip.cpp', dpu / 'MuyuDpuSlicesStub.cpp'],
+        [INCLUDE, adapter],
+        ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'],
+        descriptor=adapter / 'PianoDpu.json',
+    )
+
+
+def display_gop():
+    _write_muyu_dpu_board_header()
+    display = DRIVERS / 'soc/display'
+    compile_driver('NativeGopDisplay', [display / 'NativeGopDisplay/NativeGopDisplay.cpp'],
+                   [INCLUDE, display, PROJECT / 'userland/gop-shot'], ['NATIVE_GOP_IOMFB_ABI=2'])
+
+
+def null_ethernet():
+    compile_driver('PianoNullEthernet', [DRIVERS / 'common/network/PianoNullEthernet/PianoNullEthernet.cpp'], [INCLUDE])
+
+
+def software_aes():
+    crypto = DRIVERS / 'common/crypto'
+    compile_driver('SoftwareAES', [crypto / 'NativeAES.cpp'], [crypto], defines=['NATIVE_AES_DARWIN26=1'],
+                   descriptor=crypto / 'SoftwareAES.json')
+
+
+def touch_driver():
+    touch = DRIVERS / 'board/muyu/touch'
+    fw_bin = INPUTS / 'vendor/novatek_nt36532_o81_fw_csot.bin'
+    if not fw_bin.is_file():
+        raise FileNotFoundError(f'Missing Novatek CSOT firmware: {fw_bin}')
+    gen_dir = OUTPUT / 'MuyuTouch-gen'
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    fw_c = gen_dir / 'TouchFirmware.c'
+    data = fw_bin.read_bytes()
+    if not fw_c.is_file() or fw_c.stat().st_size < len(data):
+        lines = ['#include <stdint.h>\n', 'const uint8_t native_touch_firmware[] = {\n']
+        for i in range(0, len(data), 16):
+            lines.append('  ' + ','.join(f'0x{b:02x}' for b in data[i:i + 16]) + ',\n')
+        lines.append('};\n')
+        lines.append(f'const uint32_t native_touch_firmware_size = {len(data)}u;\n')
+        fw_c.write_text(''.join(lines))
+    sources = [
+        touch / 'MuyuTouch.cpp',
+        touch / 'GeniSpi.c',
+        touch / 'NvtProtocol.c',
+        touch / 'NvtTouchCore.c',
+        fw_c,
+    ]
+    compile_driver(
+        'MuyuTouch', sources, [INCLUDE, OUTPUT / 'include-shim', touch],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=touch / 'MuyuTouch.json',
+        extra_flags=['-Wno-sign-compare', '-Wno-unused-function', '-Wno-missing-field-initializers',
+                     '-Wno-incompatible-pointer-types-discards-qualifiers'],
+    )
+
+
+def gpu_driver():
+    gpu = DRIVERS / 'soc/gpu'
+    vendor = INPUTS / 'vendor'
+    blobs = [
+        ('native_adreno_firmware_image', vendor / 'gen71100_gmu.bin'),
+        ('native_adreno_sqe_firmware_image', vendor / 'gen71100_sqe.fw'),
+        ('native_adreno_zap_image', vendor / 'gen71100_zap.mbn'),
+    ]
+    fw_dir = OUTPUT / 'MuyuGpu-fw'
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    fw_c = fw_dir / 'muyu_gpu_fw.c'
+    key = hashlib.sha256()
+    for sym, path in blobs:
+        if not path.is_file():
+            sys.exit(f'Missing GPU firmware blob: {path}')
+        key.update(sym.encode() + b'\0' + path.read_bytes() + b'\0')
+    stamp = fw_dir / '.fw.sha256'
+    if not (fw_c.is_file() and stamp.is_file() and stamp.read_text() == key.hexdigest()):
+        parts = ['#include <stdint.h>\n']
+        for sym, path in blobs:
+            data = path.read_bytes()
+            parts.append(f'const uint8_t {sym}[{len(data)}] = {{\n')
+            for off in range(0, len(data), 16):
+                parts.append('  ' + ','.join(f'0x{b:02x}' for b in data[off:off + 16]) + ',\n')
+            parts.append('};\n')
+            parts.append(f'const uint64_t {sym}_size = {len(data)}ULL;\n')
+        fw_c.write_text(''.join(parts))
+        stamp.write_text(key.hexdigest())
+
+    build_digest = hashlib.sha256()
+    for path in sorted((gpu / 'drivers/Adreno740').glob('Native*')):
+        if path.is_file():
+            build_digest.update(path.name.encode())
+            build_digest.update(path.read_bytes())
+    build_id_def = f'NATIVE_GPU_BUILD_ID=0x{build_digest.hexdigest()[:16]}ULL'
+
+    sources = [
+        gpu / 'kits/AdrenoFirmware/AdrenoFirmware.c',
+        gpu / 'kits/AdrenoFirmware/AdrenoHfi.c',
+        gpu / 'kits/AdrenoFirmware/AdrenoHfiStartup.c',
+        gpu / 'kits/AdrenoFirmware/AdrenoHfiVotes.c',
+        gpu / 'kits/AdrenoPM4/AdrenoPM4.c',
+        *sorted((gpu / 'kits/ArmSmmu4K').glob('ArmSmmu4K*.c')),
+        gpu / 'soc/ShengGmu.c',
+        gpu / 'soc/ShengGmuCommandDb.c',
+        gpu / 'package/ShengGmuVotes.c',
+        *sorted(p for p in (gpu / 'drivers/Adreno740').glob('NativeAdreno*.cpp')
+                if p.name != 'NativeAdrenoFirmwareDefaults.cpp'),
+        gpu / 'package/GpuPowerProbe.cpp',
+        gpu / 'macos/MuyuGpu.cpp',
+        fw_c,
+    ]
+    includes = [
+        INCLUDE,
+        OUTPUT / 'include-shim',
+        gpu,
+        gpu / 'macos',
+        gpu / 'package',
+        gpu / 'soc',
+        gpu / 'generated',
+        gpu / 'drivers/Adreno740',
+        gpu / 'kits/AdrenoFirmware',
+        gpu / 'kits/AdrenoPM4',
+        gpu / 'kits/ArmSmmu4K',
+    ]
+    compile_driver(
+        'MuyuGpu', sources, includes,
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', build_id_def],
+        descriptor=gpu / 'MuyuGpu.json',
+        extra_flags=['-Wno-sign-compare', '-Wno-unused-function', '-Wno-unused-variable',
+                     '-Wno-missing-field-initializers', '-Wno-overloaded-virtual',
+                     '-Wno-incompatible-pointer-types-discards-qualifiers',
+                     '-Wno-pointer-bool-conversion'],
+    )
+
+
+def wifi_drivers():
+    wifi_root = DRIVERS / 'soc/wifi'
+    wifi = wifi_root / 'PianoWifi'
+    gen_dir = Path('/build/wifi')
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, wifi_root / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
+        gen_dir / 'MuyuWifiBoard.h')
+    includes = [gen_dir, wifi, wifi_root / 'include', INCLUDE]
+    compile_driver(
+        'PianoWifi',
+        [wifi / 'PianoWifi.cpp', wifi / 'WifiFirmware.c', wifi / 'FatVolume.c',
+         wifi / 'WifiQrtr.c', wifi / 'WifiProfileFile.c'],
+        includes,
+        descriptor=wifi_root / 'PianoWifi.json',
+    )
+    compile_driver(
+        'PianoWifiEthernet',
+        [wifi / 'PianoWifiEthernet.cpp'],
+        includes,
+        descriptor=wifi_root / 'PianoWifiEthernet.json',
+    )
+
+
+def mvp_group(persistent=False):
+    platform_standin()
+    storage_driver(persistent=persistent)
+    compile_driver('NativeRamBlock', [DRIVERS / 'common/ramblock/NativeRamBlock.cpp'],
+                   [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk'], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
+    dpu_driver()
+    display_gop()
+    null_ethernet()
+    software_aes()
+    touch_driver()
+    gpu_driver()
+    wifi_drivers()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--prepare-only']:
+        sdk_headers()
+        display_abi()
+    elif sys.argv[1:] == ['--mvp-ro']:
+        sdk_headers()
+        mvp_group(persistent=False)
+    elif sys.argv[1:] == ['--mvp-rw']:
+        sdk_headers()
+        mvp_group(persistent=True)
+    else:
+        sys.exit('Usage: drivers.py --prepare-only | --mvp-ro | --mvp-rw')

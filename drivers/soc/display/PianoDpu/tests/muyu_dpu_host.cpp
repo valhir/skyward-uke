@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Adversarial host tests for SM8635 (muyu) PianoDpu: clock gate, DPU 10.x CTL_LAYER staging,
+// SMMU stream 0x1c00 identity/window tables, 60 Hz & 120 Hz hardware VSync, cleanSkip, and safety reverts.
+#include <assert.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unordered_map>
+#include <vector>
+
+#include "DpuAhbVote.h"
+#include "DpuFlip.h"
+#include "DpuSurvey.h"
+
+using namespace pianodpu;
+
+namespace pianodpu::smmu {
+static uint64_t gDramBase = 0x80000000ull;
+static uint64_t gDramEnd = 0x380000000ull;  // 12 GiB upper bound
+bool managedPage(uint64_t pa) { return !(pa & 0xfffu) && pa >= gDramBase && pa < gDramEnd; }
+uint64_t dramEnd() { return gDramEnd; }
+}  // namespace pianodpu::smmu
+
+static int gFailures = 0;
+#define CHECK(cond)                                                                         \
+  do {                                                                                      \
+    if (!(cond)) {                                                                          \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                       \
+      ++gFailures;                                                                          \
+    }                                                                                       \
+  } while (0)
+
+struct FakeGccLock {
+  bool locked = false;
+  bool fail = false;
+  bool take(unsigned *tries) {
+    *tries = 1;
+    if (fail) return false;
+    assert(!locked);
+    locked = true;
+    return true;
+  }
+  void give() {
+    assert(locked);
+    locked = false;
+  }
+};
+
+// Bounded MMIO model of SM8635 MDSS/DPU 10.x + DISPCC + GCC + apps_smmu.
+struct Sm8635Model {
+  std::unordered_map<uint64_t, uint32_t> mmio;
+  std::unordered_map<uint32_t, uint32_t> smmu;
+  uint64_t nowUsVal = 1000;
+  uint32_t framePeriodUs = 16667;  // 60 Hz default!
+  uint64_t nextFrameUs = 16667;
+  uint32_t frameCount = 100;
+  uint32_t topIntrEn = 0;
+  uint32_t topIntrStatus = 0;
+  uint32_t ctl0Flush = 0;
+  bool stuckFlush = false;
+  bool deadIrq = false;
+  bool irqAttached = false;
+  bool irqDead = false;
+  uint32_t missRun = 0;
+  uint32_t totalMisses = 0;
+  uint64_t irqCountVal = 0;
+  uint64_t vsyncSeq = 0;
+  uint64_t vsyncAbs = 0;
+  uint32_t stickyBits = 0;
+  bool vsyncPendingWake = false;
+  std::vector<uint64_t> tableBuf;
+  uint64_t tablePa = 0x100000000ull;
+  uint64_t guardPa = 0x100200000ull;
+  bool allWc = true;
+  uint32_t surfMode = flip::kSurfaceWriteCombined;
+  uint64_t physCleanCalls = 0;
+  uint64_t aliasCleanCalls = 0;
+  bool quiet = true;
+
+  static constexpr uint32_t kCbOff = 128 * 4096 + 3 * 4096;  // pages=128, bank=3
+
+  Sm8635Model() {
+    // GCC & DISPCC clocks: hardware-gated AHB + running HF AXI + powered MDSS GDSC + running clocks
+    mmio[kGcc + kGccDispAhb] = 0x88000003u;
+    mmio[kGcc + kGccDispHfAxi] = 0x08200001u;
+    mmio[kDispCc + kCcMdssGdsc] = 0x80000000u;
+    mmio[kDispCc + kCcAhb] = 0x00000001u;
+    mmio[kDispCc + kCcNonGdscAhb] = 0x00000001u;
+    mmio[kDispCc + kCcMdp] = 0x00000001u;
+    mmio[kDispCc + kCcVsync] = 0x00000001u;
+    mmio[kDispCc + kCcPclk0] = 0x00000001u;
+    mmio[kDispCc + kCcPclk1] = 0x00000001u;
+    mmio[kDispCc + kCcByte0] = 0x00000001u;
+    mmio[kDispCc + kCcByte1] = 0x00000001u;
+    mmio[kDispCc + kCcEsc0] = 0x00000001u;
+    mmio[kDispCc + kCcMdpRcg] = 0x00000000u;
+    mmio[kDispCc + kCcMdpRcg + 4] = 0x00000505u;
+
+    // MDSS 10.x (SM8635 cliffs)
+    mmio[kMdss + kMdssHwVersion] = 0xa0020000u;
+    mmio[kMdss + kMdssIntrStatus] = 0u;
+
+    // DMA0 (left half 1600x2136 @ 0,0) and DMA1 (right half 1600x2136 @ 1600,0) scanning kSplash
+    // Linear 32-bit BGRA, 8-8-8-8, opaque (SRCC3_EN = 0), stride = 12800
+    const uint32_t bgraFmt = (3u << 0) | (3u << 2) | (3u << 4) | (3u << 6) | (3u << 9) | (3u << 12) | (1u << 17);
+    const uint32_t bgraUnpack = (1u << 0) | (0u << 8) | (2u << 16) | (3u << 24);  // B, G, R, A
+    const uint64_t dma0 = kMdp + kPipes[2].base;
+    const uint64_t dma1 = kMdp + kPipes[3].base;
+    mmio[dma0 + kSrcSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[dma0 + kOutSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[dma0 + kSrc0Addr] = uint32_t(kSplash);
+    mmio[dma0 + kYStride0] = kSplashStride;
+    mmio[dma0 + kSrcFormat] = bgraFmt;
+    mmio[dma0 + kUnpack] = bgraUnpack;
+    mmio[dma1 + kSrcSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[dma1 + kOutSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[dma1 + kSrc0Addr] = uint32_t(kSplash + (kPanelWidth / 2) * 4);
+    mmio[dma1 + kYStride0] = kSplashStride;
+    mmio[dma1 + kSrcFormat] = bgraFmt;
+    mmio[dma1 + kUnpack] = bgraUnpack;
+
+    // CTL0: video mode, INTF1+INTF2 active (0x6), DPU 10.x CTL_LAYER(0) stages DMA0 stage 1, CTL_LAYER(1) stages DMA1 stage 1
+    // Note CTL_LAYER_ACTIVE (0x130) and CTL_PIPE_ACTIVE (0x12c) are 0 on SM8635 DPU 10.x!
+    const uint64_t ctl0 = kMdp + kCtlBase;
+    mmio[ctl0 + kCtlTop] = 0xf0000000u;  // video mode, group 15
+    mmio[ctl0 + kCtlIntfActive] = 0x6u;  // INTF1 + INTF2
+    mmio[ctl0 + kCtlIntfMaster] = 0x2u;  // INTF1 master
+    mmio[ctl0 + kCtlFetchActive] = (1u << 0) | (1u << 1);  // DMA0 + DMA1
+    mmio[ctl0 + kCtlLayerBase + 0] = 1u << 18;  // DMA0 rect0 at stage 1 on LM0
+    mmio[ctl0 + kCtlLayerBase + 4] = 1u << 21;  // DMA1 rect0 at stage 1 on LM1
+    mmio[ctl0 + kCtlDscActive] = 0x3u;
+    mmio[ctl0 + kCtlLayerActive] = 0u;
+    mmio[ctl0 + kCtlPipeActive] = 0u;
+
+    // LM0 / LM1 outputs
+    mmio[kMdp + kLmBase + kLmOutSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[kMdp + kLmBase + kLmStride + kLmOutSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
+    mmio[kMdp + kLmBase + kLmStride + kLmOpMode] = 1u << 31;
+
+    // INTF1 / INTF2 enabled with frame counters
+    for (unsigned i = 1; i <= 2; ++i) {
+      const uint64_t ib = kMdp + kIntfBase + kIntfStride * i;
+      mmio[ib + kIntfEn] = 1u;
+      mmio[ib + kIntfStatus] = 1u;
+      mmio[ib + kIntfCountEn] = 3u;
+      mmio[ib + kIntfHsyncCtl] = (1000u << 16) | 16u;
+      mmio[ib + kIntfVsyncPeriod] = 2310u * 1000u;
+    }
+
+    // apps_smmu: 127 groups, 64 banks, 128 pages (NUMPAGENDXB=6 -> 1<<7=128)
+    smmu[0x000] = 0x00200000u;
+    smmu[0x020] = 0x6000007fu;  // S1TS, S2TS, 127 groups
+    smmu[0x024] = (6u << 28) | 64u;
+    smmu[0x028] = (1u << 12) | (2u << 4);  // 4K AArch64, 40-bit OAS
+    // Group 7: SMR valid, id=0x1c00, mask=0x2 -> S2CR translate bank 3
+    smmu[0x800 + 4 * 7] = 0x80000000u | (0x2u << 16) | kStreamDpu;
+    smmu[0xc00 + 4 * 7] = 3u;
+    // Unrelated group 2: SM8750 0x800 should NOT match on SM8635!
+    smmu[0x800 + 4 * 2] = 0x80000000u | (0x2u << 16) | 0x800u;
+    smmu[0xc00 + 4 * 2] = 9u;
+    // Bank 3: stage 1 + stage 2 bypass, VA64, SCTLR.M = 0 (bankOff)
+    smmu[0x1000 + 4 * 3] = 1u << 16;
+    smmu[0x1800 + 4 * 3] = 1u;
+    smmu[kCbOff + smmu::kSctlr] = 0x000000e0u;
+  }
+
+  void checkBounds(uint64_t pa) const {
+    const bool ok =
+        (pa >= kMdss && pa <= kMdp + kMdpBytes - 4) ||
+        (pa >= kDsi[0] && pa < kDsi[0] + kDsiBytes) || (pa >= kDsi[1] && pa < kDsi[1] + kDsiBytes) ||
+        (pa >= kDsiPhy[0] && pa < kDsiPhy[0] + 0xa00) || (pa >= kDsiPhy[1] && pa < kDsiPhy[1] + 0xa00) ||
+        (pa >= kDsiPll[0] && pa < kDsiPll[0] + kDsiPllBytes) || (pa >= kDsiPll[1] && pa < kDsiPll[1] + kDsiPllBytes) ||
+        (pa >= kDispCc && pa < kDispCc + 0x20000) || (pa >= kGcc && pa < kGcc + 0x100000);
+    CHECK(ok);
+  }
+
+  void advanceTo(uint64_t targetUs) {
+    while (nextFrameUs <= targetUs) {
+      nowUsVal = nextFrameUs;
+      ++frameCount;
+      topIntrStatus |= flip::kVsyncIntf1;
+      if (!stuckFlush && ctl0Flush) ctl0Flush = 0;
+      if (irqAttached && !deadIrq && (topIntrEn & flip::kVsyncIntf1)) {
+        const uint32_t bits = flip::serviceIrq(
+            [&](uint64_t pa) { return rd(pa); },
+            [&](uint64_t pa, uint32_t v) { wr(pa, v); });
+        if (bits) {
+          ++irqCountVal;
+          stickyBits |= bits;
+          if (bits & flip::kVsyncIntf1) {
+            ++vsyncSeq;
+            vsyncAbs = nowUsVal * 24;
+            vsyncPendingWake = true;
+          }
+        }
+      }
+      nextFrameUs += framePeriodUs;
+    }
+    if (targetUs > nowUsVal) nowUsVal = targetUs;
+  }
+
+  uint32_t rd(uint64_t pa) {
+    checkBounds(pa);
+    if (pa == kMdss + kMdssIntrStatus) return (topIntrStatus & topIntrEn) ? flip::kMdssIntrMdp : 0u;
+    if (pa == kMdp + kTopIntrEn) return topIntrEn;
+    if (pa == kMdp + kTopIntrStatus) return topIntrStatus;
+    if (pa == kMdp + kCtlBase + kCtlFlush) return ctl0Flush;
+    if (pa == kMdp + kIntfBase + kIntfStride + kIntfFrameCount ||
+        pa == kMdp + kIntfBase + 2 * kIntfStride + kIntfFrameCount)
+      return frameCount;
+    auto it = mmio.find(pa);
+    return it == mmio.end() ? 0u : it->second;
+  }
+  void wr(uint64_t pa, uint32_t v) {
+    checkBounds(pa);
+    if (pa == kMdp + kTopIntrEn) { topIntrEn = v; return; }
+    if (pa == kMdp + flip::kTopIntrClear) { topIntrStatus &= ~v; return; }
+    if (pa == kMdp + kCtlBase + kCtlFlush) { ctl0Flush |= v; return; }
+    mmio[pa] = v;
+  }
+  void barrier() {}
+
+  uint32_t smmuRd(uint32_t off) {
+    CHECK(off < kSmmuBytes && !(off & 3u));
+    auto it = smmu.find(off);
+    return it == smmu.end() ? 0u : it->second;
+  }
+  void smmuWr(uint32_t off, uint32_t v) {
+    CHECK(off >= kCbOff && off < kCbOff + 0x1000 && !(off & 3u));
+    if (off == kCbOff + smmu::kFsr) {
+      smmu[off] &= ~v;
+      return;
+    }
+    if (off == kCbOff + smmu::kTlbiAll || off == kCbOff + smmu::kTlbSync) {
+      CHECK(v != 0);
+      return;
+    }
+    smmu[off] = v;
+  }
+
+  uint64_t nowUs() const { return nowUsVal; }
+  void delayUs(uint32_t us) { advanceTo(nowUsVal + us); }
+  void sleepMs(uint32_t ms) { advanceTo(nowUsVal + uint64_t(ms) * 1000); }
+
+  template <class Fn>
+  void withIntrLock(Fn &&fn) { fn(); }
+  uint64_t lastVsyncAbs() const { return vsyncAbs; }
+  uint64_t lastVsyncSeq() const { return vsyncSeq; }
+  void attachIrq() { irqAttached = true; }
+  bool irqLive() const { return irqAttached && !irqDead; }
+  void irqMiss() {
+    ++totalMisses;
+    if (++missRun >= 3) irqDead = true;
+  }
+  void irqDelivered() { missRun = 0; }
+  uint64_t irqCount() const { return irqCountVal; }
+  uint32_t takeIrqBits() { uint32_t b = stickyBits; stickyBits = 0; return b; }
+  void vsyncArm() { vsyncPendingWake = false; }
+  bool waitVsync(uint32_t us) {
+    if (!irqLive()) {
+      advanceTo(nowUsVal + 1000);
+      return false;
+    }
+    if (vsyncPendingWake) {
+      vsyncPendingWake = false;
+      return true;
+    }
+    const uint64_t deadline = nowUsVal + us;
+    if (nextFrameUs <= deadline && !deadIrq && (topIntrEn & flip::kVsyncIntf1)) {
+      advanceTo(nextFrameUs);
+      if (vsyncPendingWake) {
+        vsyncPendingWake = false;
+        return true;
+      }
+    }
+    advanceTo(deadline);
+    return false;
+  }
+
+  void clean(const void *, size_t) {}
+  bool allocTables(uint64_t **cpu, uint64_t *pa) {
+    tableBuf.assign(smmu::kTablePages * 512, 0);
+    *cpu = tableBuf.data();
+    *pa = tablePa;
+    return true;
+  }
+  bool allocGuard(uint64_t *pa) {
+    *pa = guardPa;
+    return true;
+  }
+  uint64_t surfaceLength(const PianoDpuFlipRequest &r) { return r.offset + r.height * r.rowBytes; }
+  bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why) {
+    const uint64_t bytes = r.offset + r.height * r.rowBytes;
+    const unsigned n = unsigned((bytes + 4095) / 4096);
+    if (n > max) { *why = "too big"; return false; }
+    static uint64_t nextSlot = 0;
+    const uint64_t base = 0x120000000ull + (nextSlot++ % 16) * 0x2000000ull;
+    for (unsigned i = 0; i < n; ++i) pages[i] = base + uint64_t(i) * 4096;
+    *count = n;
+    *cookie = r.surface;
+    return true;
+  }
+  bool surfaceClean(void *, uint64_t, uint64_t) { ++aliasCleanCalls; return true; }
+  uint32_t surfaceCacheMode(void *) { return surfMode; }
+  flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) {
+    return allWc ? flip::CleanPages{count, 0, 0} : flip::CleanPages{0, count, 0};
+  }
+  bool surfaceCleanPhysical(const uint64_t *, uint64_t, uint64_t) { ++physCleanCalls; return true; }
+  void surfaceRelease(void *) {}
+  bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie) {
+    PianoDpuFlipRequest r{};
+    r.surface = reinterpret_cast<void *>(0x42);
+    r.height = kPanelHeight;
+    r.rowBytes = kSplashStride;
+    const char *why = nullptr;
+    return surfaceMap(r, pages, max, count, cookie, &why);
+  }
+  void note(const char *fmt, ...) {
+    if (quiet) return;
+    va_list ap;
+    va_start(ap, fmt);
+    printf("PianoDpu: ");
+    vprintf(fmt, ap);
+    printf("\n");
+    va_end(ap);
+  }
+};
+
+static void testClockGateAndAhbVote() {
+  Sm8635Model m;
+  unsigned loads = 0;
+  // Without hwGatedAhb, 0x88000003 blocks DISPCC/MDSS loads
+  ClockGate g0 = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &loads, false);
+  CHECK(!g0.readable && loads == 2);
+  // With piano-dpu-ahb-vote=1, no store needed when CLK_ENABLE already set, gate passes
+  FakeGccLock lock;
+  unsigned stores = 0;
+  AhbVote v1 = ahbVote(1, [&](uint64_t pa) { return m.rd(pa); },
+                       [&](uint64_t pa, uint32_t val) { ++stores; m.wr(pa, val); },
+                       [&](unsigned us) { m.delayUs(us); }, lock);
+  CHECK(v1.on && !v1.wrote && stores == 0);
+  loads = 0;
+  ClockGate g1 = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &loads, true);
+  CHECK(g1.readable && g1.gccDispAxi == 0x08200001u && g1.gdsc == 0x80000000u);
+  // GDSC off blocks MDSS reads
+  m.mmio[kDispCc + kCcMdssGdsc] = 0u;
+  ClockGate g2 = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &loads, true);
+  CHECK(!g2.readable);
+}
+
+static void testDpu10xStagingAndSurvey() {
+  Sm8635Model m;
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  CHECK(s.clocks.readable);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  const Path p = viewPath(s);
+  CHECK(p.ctl == 0 && p.ctlCount == 1 && p.dualDsi);
+  CHECK(p.splashPipes == ((1u << 2) | (1u << 3)));  // DMA0 + DMA1
+  CHECK(p.splashRects == 2 && p.flippable && p.stagedOk);
+  CHECK(p.view.lms == 0x3u);
+  CHECK(flipFlushMask(p.splashPipes) == ((1u << 11) | (1u << 12)));
+
+  // Test stage 8 crossing CTL_LAYER_EXT for VIG0, VIG1, DMA0, DMA1 + rect1 in EXT2/EXT3/EXT4 + DMA2/3/4
+  CtlRegs c{};
+  c.layerExt[0] = 0x1u | 0x4u | 0x10000u | 0x40000u;  // stage 8 (low 3 bits = 0, ext bit = 1) for VIG0, VIG1, DMA0, DMA1
+  CHECK(ctlPipeStage(c, 0, 0, 0) == 8);  // VIG0
+  CHECK(ctlPipeStage(c, 0, 1, 0) == 8);  // VIG1
+  CHECK(ctlPipeStage(c, 0, 2, 0) == 8);  // DMA0
+  CHECK(ctlPipeStage(c, 0, 3, 0) == 8);  // DMA1
+  c.layerExt2[1] = (2u << 0) | (3u << 4) | (4u << 8) | (5u << 12) | (6u << 16) | (7u << 20);
+  CHECK(ctlPipeStage(c, 1, 4, 0) == 2);  // DMA2 rect0
+  CHECK(ctlPipeStage(c, 1, 5, 0) == 3);  // DMA3 rect0
+  CHECK(ctlPipeStage(c, 1, 2, 1) == 4);  // DMA0 rect1
+  CHECK(ctlPipeStage(c, 1, 3, 1) == 5);  // DMA1 rect1
+  CHECK(ctlPipeStage(c, 1, 4, 1) == 6);  // DMA2 rect1
+  CHECK(ctlPipeStage(c, 1, 5, 1) == 7);  // DMA3 rect1
+  c.layerExt3[2] = (2u << 0) | (3u << 4);
+  CHECK(ctlPipeStage(c, 2, 0, 1) == 2);  // VIG0 rect1
+  CHECK(ctlPipeStage(c, 2, 1, 1) == 3);  // VIG1 rect1
+  c.layerExt4[3] = (2u << 0) | (5u << 8);
+  CHECK(ctlPipeStage(c, 3, 6, 0) == 2);  // DMA4 rect0
+  CHECK(ctlPipeStage(c, 3, 6, 1) == 5);  // DMA4 rect1
+
+  // Negative test: unstaged splash pipe must fail flipPath()
+  s.ctls[0].layer[1] = 0;  // unstage DMA1 from LM1
+  const flip::FlipPath bad = flip::flipPath(s, 0);
+  CHECK(!bad.ok);
+}
+
+static void testSmmu0x1c00And60HzFlips() {
+  Sm8635Model m;
+  m.framePeriodUs = 16667;  // 60 Hz!
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+  CHECK(!sm.error && sm.count == 1 && sm.found[0].group == 7);
+  CHECK(route(sm) == Route::bankOff);
+
+  flip::Flipper<Sm8635Model> f(m);
+  std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+  f.pages = pageBuf.data();
+  f.cfg.level = 4;
+  f.cfg.cleanSkip = true;
+  f.cfg.irq = true;
+  CHECK(f.ladder(s, sm, false));
+  CHECK(f.state == flip::State::ready);
+  CHECK(f.rawLatch);
+  CHECK(m.irqLive() && m.totalMisses == 0);
+  CHECK(!f.scaleReady);  // SM8635 has 2 VIG pipes (no 4-VIG QSEED4)
+
+  // 20 consecutive 60 Hz zero-copy flips across 3 IOSurfaces
+  int surfObjs[3] = {1, 2, 3};
+  int memObjs[3] = {11, 12, 13};
+  for (unsigned i = 0; i < 20; ++i) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = &surfObjs[i % 3];
+    req.memory = &memObjs[i % 3];
+    req.offset = 0;
+    req.rowBytes = kSplashStride;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.format = flip::kFourccBgra;
+    req.planes = 1;
+    const uint32_t res = f.request(req, true);
+    CHECK(res == kPianoDpuFlipShown && req.latched == 1 && req.latchSeq > 0 && req.latchTimeAbs > 0);
+  }
+  CHECK(m.irqLive() && m.totalMisses == 0);
+  CHECK(f.st.flips == 20 && f.st.maps == 3 && f.st.cleanInits == 3 && f.st.cleanSkips == 17);
+  CHECK(m.physCleanCalls == 3);  // only once per new WC backing!
+
+  // VblankGate: verify idle countdown turns off kVsyncIntf1
+  f.vblankKeepFrames = 2;
+  CHECK(f.vblank.activity(2));
+  CHECK(!f.vblank.onVsyncIrq());
+  CHECK(f.vblank.onVsyncIrq());
+  CHECK(!f.vblank.enabled);
+
+  // Inject SMMU fault on watch() -> verify clean revert back to kSplash and SMMU restored
+  m.smmu[Sm8635Model::kCbOff + smmu::kFsr] = 0x2u;
+  f.watch();
+  CHECK(f.state == flip::State::failed);
+  CHECK(!f.smmuOn);
+  CHECK((m.smmuRd(Sm8635Model::kCbOff + smmu::kSctlr) & smmu::kSctlrM) == 0);
+  CHECK(m.mmio[kMdp + kPipes[2].base + kSrc0Addr] == uint32_t(kSplash));
+  CHECK(m.mmio[kMdp + kPipes[3].base + kSrc0Addr] == uint32_t(kSplash + (kPanelWidth / 2) * 4));
+}
+
+static void testUnderrunAndDeadIrqFallback() {
+  // 1. Underrun during flip -> automatic revert
+  {
+    Sm8635Model m;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    CHECK(f.ladder(s, sm, false));
+    m.topIntrStatus |= (1u << 26);  // INTF1 underrun
+    int s0 = 1, m0 = 2;
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = &s0;
+    req.memory = &m0;
+    req.rowBytes = kSplashStride;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.format = flip::kFourccBgra;
+    req.planes = 1;
+    CHECK(f.request(req, true) == kPianoDpuFlipUnderrun);
+    CHECK(f.state == flip::State::failed && !f.smmuOn);
+  }
+  // 2. Dead IRQ -> MissGuard falls back to polling cleanly without breaking flips
+  {
+    Sm8635Model m;
+    m.framePeriodUs = 16667;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.latchMs = 120;
+    CHECK(f.ladder(s, sm, false));
+    m.deadIrq = true;
+    int s0 = 1, s1 = 2, s2 = 3, m0 = 10;
+    void *surfs[3] = {&s0, &s1, &s2};
+    for (int i = 0; i < 3; ++i) {
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = surfs[i];
+      req.memory = &m0;
+      req.rowBytes = kSplashStride;
+      req.width = kPanelWidth;
+      req.height = kPanelHeight;
+      req.format = flip::kFourccBgra;
+      req.planes = 1;
+      CHECK(f.request(req, true) == kPianoDpuFlipShown);
+    }
+    CHECK(!m.irqLive());
+    CHECK(f.state == flip::State::ready);
+  }
+}
+
+int main() {
+  testClockGateAndAhbVote();
+  testDpu10xStagingAndSurvey();
+  testSmmu0x1c00And60HzFlips();
+  testUnderrunAndDeadIrqFallback();
+  if (gFailures) {
+    fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
+    return 1;
+  }
+  printf("ALL SM8635 PIANODPU HOST TESTS PASSED!\n");
+  return 0;
+}

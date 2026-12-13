@@ -1,0 +1,1045 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// PianoWifi level 8, the data path: the rings the host programs itself and the frames that go through them — a portable piece
+// the owner steps from the ladder's thread (host tests: tests/dp_host.cpp, against a model of the chip's rings). New code for
+// this repository; the registers, ring identifiers, descriptor layouts and bit positions are WifiHw.h's (§13.6), facts of the
+// Ubuntu tree of docs/drivers/wifi.md §3 for WCN7860 (QCC2072's HAL), read for those facts only — no code, comment or table of
+// it is here.
+//
+// The rings (all in the 32-bit window; each the copy engine's register layout, programmed through the chip window):
+//   transmit      TCL data ring 1 (host -> TCL), its completions on WBM2SW0: a frame of en0 (802.3) goes out as one
+//                 descriptor naming a transmit buffer of ours; its completion gives the buffer back
+//   receive       REO2SW1 through REO2SW4 share one poll budget. Hash steering still targets REO2SW1.
+//                 REO2SW0: the reorder unit's exceptions (counted and passed over); WBM2SW3, the receive error ring: receive
+//                 buffers the hardware released (given back); the WBM idle link ring and its link descriptors (the lists the
+//                 receive DMA and the reorder unit build). WBM2SW1 is left alone: this chip's own host never programs it (the
+//                 buffers' manager "software ring 1" names them as the host's, the releases come on ring 3), and a ring the
+//                 firmware may own is not ours to reprogram.
+//   refill        the data interface's refill ring (WifiHtt.h): every receive buffer that comes back is posted again, so the
+//                 radio never runs dry (before level 8 the 511 buffers were handed out once)
+// Received frames are 802.3 (the device's receive decapsulation is Ethernet since level 7's parameters): the frame starts at
+// the receive descriptor's end plus its L3 padding. An EAPOL frame (type 0x888e) goes to the owner's 802.1X path, every other
+// frame to en0. Nothing here allocates, maps or sleeps.
+#pragma once
+#include <stdint.h>
+#include "WifiCe.h"
+#include "WifiHtt.h"
+#include "WifiHw.h"
+#include "WifiMhi.h"
+
+namespace pianowifi {
+
+// WCN7860 data-path ring sizes from Linux ath12k (erhai-v1.0.2, ATH12K_QMI_MEMORY_MODE_DEFAULT per wifi7/pci.c:168):
+// DP_TCL_DATA_RING_SIZE=512 (dp.h:205, dp.c:464), DP_REO_DST_RING_SIZE=2048 (dp.h:209, dp_rx.c:314),
+// DP_REO_EXCEPTION_RING_SIZE=128 (dp.h:211, dp.c:498), WBM2SW3 rx_release_ring_size=16384 (core.c:56, dp.c:489-491),
+// WBM idle link=32768 (dp.c:709-734, dp.h:188-194, hal.h:45-48: 2730+227+4681+10922=18560 rounded up to power of 2;
+// direct ring since 32768*8=256 KiB < 2 MiB threshold at dp.c:788-793). TX copies frames into DMA-window buffers rather than
+// WBM2SW0 hardware SRNG TX completion ring uses 1024 entries (power-of-two hardware ring, distinct from WMI num_msdu_desc).
+constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = 1024u, kDpReoEntries = 2048, kDpReoExcEntries = 128,
+                   kDpRelEntries = 16384, kDpIdleEntries = 32768;
+constexpr uint32_t kDpSw2WbmEntries = 64, kDpReoReinjectEntries = 32, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
+constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
+// Linux ath12k/pci.c netif_napi_add (NAPI_POLL_WEIGHT=64) and wifi7/dp_rx.c:785.
+constexpr uint32_t kDpRxBudget = 64;
+constexpr uint32_t kDpReoErrQueueAddrZero = 0;   // the reorder unit's error 0: no queue descriptor for the frame's TID
+constexpr uint32_t kDpLinkDescBytes = 128;
+// An MSDU link descriptor (the exception ring's entries name these): a 4-byte header, the next descriptor's address info (8),
+// a word, the PN (16), then six MSDU details of 16 bytes each, each starting with its buffer's address info (cookie in 31:12 of
+// its second word). 32 + 6 * 16 = 128 (layout facts as ath12k's hal_rx_msdu_link; no code taken).
+constexpr uint32_t kDpLinkMsduAt = 32, kDpLinkMsduBytes = 16, kDpMsdusPerLink = 6;
+static_assert(kDpLinkMsduAt + kDpMsdusPerLink * kDpLinkMsduBytes == kDpLinkDescBytes, "MSDU link descriptor layout");
+constexpr uint32_t kDpFrameMax = 1600;   // an 802.3 frame of en0 (1514 and a VLAN tag, rounded)
+
+// piano-wifi-l8=N, level 8's switches (each the A/B of a default): bit 0 the receive buffers return to software ring 1 (the
+// refill ring's manager; off: the firmware's own, as levels 6 and 7 have it), bit 1 the receive ring selection sent for both
+// radio buffer rings, bit 2 the data path's rings programmed at all (off: level 8 does nothing), bit 3 EAPOL frames
+// also to en0 (by default only to the 802.1X port), bit 4 the transmit side (off: nothing is sent, the receive side runs).
+// Bit 5: the rings programmed at level 6's start, before the copy engine (off: at level 7's start). Boot 10c's reset at that
+// placement was the ladder's stack overflowing (10d's mailbox), not the rings.
+constexpr uint32_t kL8RbmSw1 = 1u << 0, kL8RxSelection = 1u << 1, kL8Rings = 1u << 2, kL8EapolToEn0 = 1u << 3, kL8Tx = 1u << 4,
+                   kL8AtLevel6 = 1u << 5;
+// Since boots 10f-a/b (2026-11-14): software ring 1 for the buffers, confirmed on the tablet (with the firmware's manager the
+// firmware asserts as the first data frames come; 10f-b), and the rings at level 6's start so that a buffer released during
+// the scan finds its ring: 0x37.
+constexpr uint32_t kL8Default = kL8RbmSw1 | kL8RxSelection | kL8Rings | kL8Tx | kL8AtLevel6;
+
+struct DpTxBuf {
+  uint8_t *va = nullptr;
+  uint64_t bus = 0;
+  uint32_t length = 0;
+  uint16_t nextFree = 0;
+  bool busy = false;
+};
+
+// One released receive buffer as the release ring and the buffer itself describe it (boot 10f-c: 1891 releases after the
+// keys, no frame delivered): the release's source and its push reason and error code, the descriptor's error bits, and two
+// protocol facts of the frame (group addressed or not, its Ethernet type). Nothing private: no address, no payload.
+struct DpRelRecord {
+  uint32_t source = 0, rxdmaPush = 0, rxdmaError = 0, reoPush = 0, reoError = 0, info13 = 0, length = 0, etherType = 0;
+  bool groupAddressed = false, descRead = false;
+};
+constexpr unsigned kDpRelRecords = 16;
+
+struct DpStats {
+  // receive
+  uint32_t rxByRing[kDpReoDstRings] = {};
+  uint32_t rxEntries = 0, rxFrames = 0, rxEapol = 0, rxBytes = 0, rxNotDone = 0, rxBadCookie = 0, rxErrors = 0, rxNullData = 0,
+           rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
+  uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
+  uint32_t rxHeldDuplicates = 0, rxBeforeRepost = 0, rxRbm4 = 0, rxRbm6 = 0, rxRbm8 = 0, rxRbmOther = 0;
+  uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
+  // hardware cookie conversion: the REO entries' converted value against the cookie, the converted releases and completions
+  uint32_t ccReoMatch = 0, ccReoZero = 0, ccReoMismatch = 0, relCcConverted = 0, relCcBadVa = 0, txCcConverted = 0;
+  uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
+  DpRelRecord rel[kDpRelRecords];   // the first kDpRelRecords releases
+  uint32_t relRecorded = 0;
+  uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
+  // transmit
+  uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
+           txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+  uint32_t lastTxReason = 0, lastTxSource = 0;
+};
+
+// A completion already visible before a cookie was reposted cannot belong to its new use.
+// Keep absolute positions across ring wraps. The largest backlog (WBM) drains in at most
+// 256 polls. Each busy REO destination gets at least 16 entries per poll, or all it has.
+struct RxPostHistory {
+  static constexpr uint32_t exc = kDpReoDstRings, rel = exc + 1, rings = rel + 1;
+  static constexpr uint32_t depth = (kDpRelEntries + kDpRxBudget - 1) / kDpRxBudget;
+  static_assert(depth * (kDpRxBudget / kDpReoDstRings) >= kDpReoEntries && depth * kDpRxBudget >= kDpReoExcEntries);
+  uint64_t poll = 0, consumed[rings] = {}, end[depth][rings] = {}, posted[kRxRefillEntries] = {};
+
+  void observe(unsigned ring, uint32_t pending)
+  {
+    end[poll % depth][ring] = consumed[ring] + pending;
+  }
+
+  bool beforeRepost(unsigned ring, uint32_t cookie) const
+  {
+    const uint64_t last = posted[cookie];
+    return last && poll - last < depth && consumed[ring] <= end[last % depth][ring];
+  }
+};
+
+struct Dp {
+  CeRing tcl, txComp, reo, reoExc, rel3, idle;
+  CeRing sw2wbm, reoReinject, reoCmd, reoStatus;
+  CeRing tclExtra[2];
+  CeRing txCompExtra[2];
+  CeRing reoExtra[kDpReoDstRings - 1];
+  uint8_t *linkVa = nullptr;
+  uint64_t linkBus = 0;
+  uint32_t linkDescs = 0;
+  uint8_t *sptVa = nullptr;
+  uint64_t sptBus = 0;
+  uint32_t sptPages = 0, sptFilled = 0;   // SPT pages, and how many of their slots hold their cookie's tag
+  uint32_t cmemBase = 0, cmemSize = 0;
+  bool cmemValid = false, hwCcWanted = false, hwCcConfigured = false;
+  DpTxBuf tx[kDpTxBuffers];
+  static_assert(kDpTxBuffers <= UINT16_MAX);
+  uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
+  HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
+  RxLayout rxLayout = RxLayout::Port;
+  bool planned = false, programmed = false, txReady = false;
+  uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
+  uint32_t writes = 0;
+  uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
+  uint32_t reoCookieCfg0 = 0, wbmCookieCfg0 = 0, wbmCookieCfg1 = 0, wbmCookieCfg2 = 0, wbmCookieCfg3 = 0;
+  uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
+  uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
+  DpStats st;
+  RxPostHistory rxHistory;
+};
+
+namespace dpdetail {
+
+inline void put32(uint8_t *at, uint32_t v)
+{
+  for (unsigned i = 0; i < 4; ++i) at[i] = uint8_t(v >> (8 * i));
+}
+inline uint32_t get32(const uint8_t *at)
+{
+  uint32_t v = 0;
+  for (unsigned i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i);
+  return v;
+}
+inline uint32_t get16(const uint8_t *at) { return uint32_t(at[0] | at[1] << 8); }
+
+inline void write(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
+{
+  ++dp.writes;
+  io.write(io.ctx, address, value);
+}
+
+inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint32_t r0, uint32_t r2, uint32_t ringId,
+                 uint8_t *pointers, uint64_t pointersBus, uint32_t &index)
+{
+  uint64_t bus = 0;
+  uint8_t *va = arenaAlloc(arena, entries * words * 4, &bus);
+  if (!va) return false;
+  r.va = va;
+  r.bus = bus;
+  r.entries = entries;
+  r.words = words;
+  r.r0 = r0;
+  r.r2 = r2;
+  r.shadowReg = 0;
+  r.ringId = ringId;
+  r.ours = r.taken = 0;
+  r.theirs = reinterpret_cast<volatile uint32_t *>(pointers + 4 * index);
+  r.theirsBus = pointersBus + 4 * index;
+  ++index;
+  return true;
+}
+
+// One ring's registers: the copy engine's sequence (WifiCe.h programRing), with the idle link ring's two differences — no ring
+// identifier check (misc bit 0) and no tail pointer address (the WBM keeps its own).
+inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false)
+{
+  const uint32_t sizeWords = r.entries * r.words;
+  r.ours = r.taken = 0;
+  if (r.theirs) *r.theirs = 0;
+  write(dp, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
+  write(dp, io, r.r0 + kRingBaseMsb,
+        uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
+  write(dp, io, r.r0 + kRingId, (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
+  if (hostProduces) {
+    write(dp, io, r.r0 + kSrcRingConsumerInt0, 0);
+    write(dp, io, r.r0 + kSrcRingConsumerInt1, 0);
+    if (!idleLink) {
+      write(dp, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
+      write(dp, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+    }
+  } else {
+    write(dp, io, r.r0 + kDstRingProducerInt, 0);
+    write(dp, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
+    write(dp, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
+  }
+  write(dp, io, r.r2, 0);
+  write(dp, io, r.r2 + 4, 0);
+  if (r.shadowReg) write(dp, io, r.shadowReg, 0);
+  write(dp, io, r.r0 + kRingMisc,
+        kRingMiscEnable | (hostProduces ? kRingMiscLoopCountDisable : 0u) | (idleLink ? kRingMiscNoRingId : 0u));
+}
+
+inline uint32_t slotOf(const CeRing &r, uint32_t pointer)
+{
+  const uint32_t size = r.entries * r.words;
+  return size ? (pointer % size) / r.words : 0;
+}
+
+inline uint32_t load(const volatile uint32_t *at)
+{
+  if (!at) return 0;
+  const uint32_t v = *at;
+  dmaRmb();
+  return v;
+}
+
+// Linux ath12k/hal.c ath12k_hal_srng_access_end: mb() completes DMA reads before releasing destination slots via MMIO.
+inline void publishTail(Dp &dp, const ChipIo &io, CeRing &r)
+{
+  mb();
+  write(dp, io, r.shadowReg ? r.shadowReg : (r.r2 + 4), r.ours * r.words);
+}
+
+inline uint32_t pending(const CeRing &r)
+{
+  const uint32_t head = slotOf(r, load(r.theirs));
+  return head >= r.ours ? head - r.ours : r.entries - r.ours + head;
+}
+
+// The cookie of a buffer address info (bits 31:12 of its second word), and its address.
+inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
+inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
+// Two consecutive words as one 64-bit value (a converted entry's SPT value).
+inline uint64_t vaAt(const uint8_t *e, unsigned word) { return uint64_t(get32(e + 4 * word)) | uint64_t(get32(e + 4 * word + 4)) << 32; }
+// The cookie an SPT value of this host names; false for any other value.
+inline bool ccCookie(uint64_t va, uint32_t *cookie)
+{
+  if ((va >> 32) != kDpSptVaTag || uint32_t(va) >= kDpSptPages * kDpSptEntriesPerPage) return false;
+  *cookie = uint32_t(va);
+  return true;
+}
+
+}  // namespace dpdetail
+
+// Every ring, the link descriptors and the transmit buffers out of the window. False when it has no room.
+inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, RxLayout layout = RxLayout::Port)
+{
+  using namespace dpdetail;
+  renew(dp);
+  dp.rx = rx;
+  dp.rxLayout = layout;
+  uint64_t pointersBus = 0;
+  uint8_t *pointers = arenaAlloc(arena, 4 * 24, &pointersBus);
+  if (!pointers) return false;
+  uint32_t index = 0;
+  if (!plan(dp.tcl, arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0, kDpTcl1R2, 0, pointers, pointersBus, index) ||
+      !plan(dp.txComp, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0, kDpWbm2Sw0R2, kDpRingIdWbm2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.reo, arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0, kDpReo2Sw1R2, kDpRingIdReo2Sw1, pointers, pointersBus,
+            index) ||
+      !plan(dp.reoExc, arena, kDpReoExcEntries, kDpReoEntryWords, kDpReo2Sw0R0, kDpReo2Sw0R2, kDpRingIdReo2Sw0, pointers,
+            pointersBus, index) ||
+      !plan(dp.rel3, arena, kDpRelEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 3 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 3 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 3, pointers, pointersBus, index) ||
+      !plan(dp.idle, arena, kDpIdleEntries, kDpIdleEntryWords, kDpIdleLinkR0, kDpIdleLinkR2, 0, pointers, pointersBus, index) ||
+      !plan(dp.sw2wbm, arena, kDpSw2WbmEntries, kDpWbmEntryWords, kDpSw2WbmR0, kDpSw2WbmR2, 0, pointers, pointersBus, index) ||
+      !plan(dp.reoReinject, arena, kDpReoReinjectEntries, kDpReoReinjectEntryWords, kDpReoReinjectR0, kDpReoReinjectR2, 0,
+            pointers, pointersBus, index) ||
+      !plan(dp.reoCmd, arena, kDpReoCmdEntries, kDpReoCmdEntryWords, kDpReoCmdR0, kDpReoCmdR2, 0, pointers, pointersBus,
+            index) ||
+      !plan(dp.reoStatus, arena, kDpReoStatusEntries, kDpReoStatusEntryWords, kDpReoStatusR0, kDpReoStatusR2,
+            kDpRingIdReoStatus, pointers, pointersBus, index))
+    return false;
+  for (uint32_t i = 0; i < 2; ++i)
+    if (!plan(dp.tclExtra[i], arena, kDpTclEntries, kDpTclEntryWords, kDpTcl1R0 + (i + 1) * kDpTclR0Stride,
+              kDpTcl1R2 + (i + 1) * kDpTclR2Stride, 0, pointers, pointersBus, index))
+      return false;
+  if (!plan(dp.txCompExtra[0], arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 2 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 2 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 2, pointers, pointersBus, index) ||
+      !plan(dp.txCompExtra[1], arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 4 * kDpWbm2SwR0Stride,
+            kDpWbm2Sw0R2 + 4 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 4, pointers, pointersBus, index))
+    return false;
+  for (uint32_t i = 0; i < kDpReoDstRings - 1; ++i)
+    if (!plan(dp.reoExtra[i], arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0 + (i + 1) * kDpReoR0Stride,
+              kDpReo2Sw1R2 + (i + 1) * kDpReoR2Stride, kDpRingIdReo2Sw1 + (i + 1), pointers, pointersBus, index))
+      return false;
+  dp.linkDescs = kDpIdleEntries - 1;
+  dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
+  if (!dp.linkVa) return false;
+  dp.sptVa = arenaAllocAligned(arena, kDpSptPages * kDpSptPageBytes, kDpSptPageBytes, &dp.sptBus);
+  if (!dp.sptVa) return false;
+  dp.sptPages = kDpSptPages;
+  static_assert(kRxMonStatusCookieBase + kRxRadios * kRxMonStatusEntries <= kDpSptPages * kDpSptEntriesPerPage &&
+                    kDpTxBuffers <= kDpSptPages * kDpSptEntriesPerPage,
+                "every cookie has an SPT slot");
+  for (uint32_t i = 0; i < kDpSptPages * kDpSptEntriesPerPage; ++i) {
+    put32(dp.sptVa + 8 * uint64_t(i), i);
+    put32(dp.sptVa + 8 * uint64_t(i) + 4, kDpSptVaTag);
+  }
+  dp.sptFilled = kDpSptPages * kDpSptEntriesPerPage;
+  for (uint32_t i = 0; i < kDpTxBuffers; ++i) {
+    DpTxBuf &b = dp.tx[i];
+    b.nextFree = uint16_t(i + 1);
+    b.va = arenaAlloc(arena, kDpTxBufferBytes, &b.bus);
+    if (!b.va) return false;
+  }
+  dp.freeTx = 0;
+  dp.planned = true;
+  return true;
+}
+
+inline void dpConfigureCmem(Dp &dp, uint64_t start, uint64_t size, bool enableHwCc)
+{
+  if (start >= kChipWindowStart && start <= 0x0fffffffull && size >= uint64_t(dp.sptPages) * 4u) {
+    dp.cmemBase = uint32_t(start);
+    dp.cmemSize = uint32_t(size);
+    dp.cmemValid = true;
+    dp.hwCcWanted = enableHwCc;
+  } else {
+    dp.cmemBase = 0;
+    dp.cmemSize = 0;
+    dp.cmemValid = false;
+    dp.hwCcWanted = false;
+  }
+}
+
+inline void dpBindShadow(Dp &dp, const uint32_t *shadow, unsigned count)
+{
+  auto bindSrc = [&](CeRing &r) { r.shadowReg = ceShadowSlot(shadow, count, r.r2); };
+  auto bindDst = [&](CeRing &r) { r.shadowReg = ceShadowSlot(shadow, count, r.r2 + 4); };
+  bindSrc(dp.tcl);
+  for (CeRing &r : dp.tclExtra) bindSrc(r);
+  bindSrc(dp.idle);
+  bindSrc(dp.sw2wbm);
+  bindSrc(dp.reoReinject);
+  bindSrc(dp.reoCmd);
+  bindDst(dp.txComp);
+  for (CeRing &r : dp.txCompExtra) bindDst(r);
+  bindDst(dp.rel3);
+  bindDst(dp.reo);
+  for (CeRing &r : dp.reoExtra) bindDst(r);
+  bindDst(dp.reoExc);
+  bindDst(dp.reoStatus);
+}
+
+// The register blocks dpProgramRange writes, in two phases matching ath12k:
+//   Phase 1 (0..kDpBlockReoSetup): after CE init, before WMI_INIT (ath12k_dp_setup)
+//   Phase 2 (kDpBlockCc..kDpBlockReo): after WMI_SERVICE_READY_EXT2, right before WMI_INIT (ath12k_hal_cc_config + pdev_reo_setup)
+enum DpBlock : uint32_t {
+  kDpBlockProbe = 0,       // reads: REO1_GEN_ENABLE, WBM_IDLE_LINK misc
+  kDpBlockIdle = 1,        // WBM idle link ring, its link descriptors and head
+  kDpBlockSw2Wbm = 2,      // SW2WBM release ring
+  kDpBlockTcl = 3,         // TCL data rings 1..3
+  kDpBlockTxComp = 4,      // WBM2SW0, WBM2SW2, WBM2SW4 completions
+  kDpBlockReoReinject = 5, // SW2REO reinjection ring
+  kDpBlockRel = 6,         // WBM2SW3 receive error release ring
+  kDpBlockReoExc = 7,      // REO2SW0 exception ring
+  kDpBlockReoCmd = 8,      // REO command ring + initial cmd_num sequence
+  kDpBlockReoStatus = 9,   // REO status ring
+  kDpBlockReoSetup = 10,   // REO setup, DSCP-TID map, and CMEM PPT table
+  kDpBlockCc = 11,         // REO/WBM HW Cookie Conversion enable + readbacks
+  kDpBlockReo = 12,        // REO2SW1..4 received MSDUs
+  kDpBlocks = 13
+};
+
+inline const char *dpBlockName(uint32_t block)
+{
+  switch (block) {
+  case kDpBlockProbe: return "two reads of the data path's units (REO1_GEN_ENABLE, the WBM idle link ring's misc)";
+  case kDpBlockIdle: return "the WBM idle link ring (its entries and head)";
+  case kDpBlockSw2Wbm: return "SW2WBM release ring";
+  case kDpBlockTcl: return "TCL data rings 1-3 (transmit)";
+  case kDpBlockTxComp: return "WBM2SW0/2/4 (transmit completions)";
+  case kDpBlockReoReinject: return "SW2REO reinjection ring";
+  case kDpBlockRel: return "WBM2SW3 (the receive error release ring)";
+  case kDpBlockReoExc: return "REO2SW0 (the reorder unit's exceptions)";
+  case kDpBlockReoCmd: return "REO command ring (TLV64 cmd_num initialized)";
+  case kDpBlockReoStatus: return "REO status ring";
+  case kDpBlockReoSetup: return "the reorder unit's set-up, DSCP-TID map, and CMEM PPT";
+  case kDpBlockCc: return "REO/WBM hardware cookie conversion config";
+  case kDpBlockReo: return "REO2SW1-4 (received MSDUs)";
+  default: return "?";
+  }
+}
+
+// A block's addresses: its R0 range and its R2 pair, or for the set-up blocks the lowest and highest register they touch.
+struct DpBlockRange {
+  uint32_t first = 0, last = 0, r2 = 0;
+};
+inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
+{
+  auto ring = [](const CeRing &r, bool hostProduces) {
+    DpBlockRange g;
+    g.first = r.r0;
+    g.last = r.r0 + (hostProduces ? kSrcRingConsumerInt1 : kDstRingProducerInt);
+    g.r2 = r.r2;
+    return g;
+  };
+  switch (block) {
+  case kDpBlockProbe: return DpBlockRange{kDpReoGenEnable, kDpIdleLinkR0 + kRingMisc, 0};
+  case kDpBlockIdle: return ring(dp.idle, true);
+  case kDpBlockSw2Wbm: return ring(dp.sw2wbm, true);
+  case kDpBlockTcl: return DpBlockRange{dp.tcl.r0, dp.tclExtra[1].r0 + kSrcRingConsumerInt1, dp.tcl.r2};
+  case kDpBlockTxComp: return DpBlockRange{dp.txComp.r0, dp.txCompExtra[1].r0 + kDstRingProducerInt, dp.txComp.r2};
+  case kDpBlockReoReinject: return ring(dp.reoReinject, true);
+  case kDpBlockRel: return ring(dp.rel3, false);
+  case kDpBlockReoExc: return ring(dp.reoExc, false);
+  case kDpBlockReoCmd: return ring(dp.reoCmd, true);
+  case kDpBlockReoStatus: return ring(dp.reoStatus, false);
+  case kDpBlockReoSetup: return DpBlockRange{kDpReoGenEnable, kDpTclDscpTidMap + kDpDscpTidTables * kDpDscpTidTblBytes, 0};
+  case kDpBlockCc: return DpBlockRange{kDpWbmSwCookieCfg0, kDpReoSwCookieCfg1, 0};
+  case kDpBlockReo: return DpBlockRange{dp.reo.r0, dp.reoExtra[2].r0 + kDstRingProducerInt, dp.reo.r2};
+  default: return DpBlockRange{};
+  }
+}
+
+template <class Trace>
+inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32_t lastBlock, Trace trace)
+{
+  using namespace dpdetail;
+  if (!dp.planned) return;
+  for (uint32_t block = firstBlock; block < kDpBlocks && block <= lastBlock; ++block) {
+    trace(block);
+    switch (block) {
+    case kDpBlockProbe:
+      dp.probeGen = io.read(io.ctx, kDpReoGenEnable);
+      dp.probeIdleMisc = io.read(io.ctx, kDpIdleLinkR0 + kRingMisc);
+      break;
+    case kDpBlockIdle: {
+      program(dp, io, dp.idle, true, true);
+      for (uint32_t i = 0; i < dp.linkDescs; ++i) {
+        uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
+        const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
+        put32(e, uint32_t(bus & 0xffffffffu));
+        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
+      }
+      dp.idle.ours = dp.linkDescs;
+      dmaWmb();
+      write(dp, io, dp.idle.shadowReg ? dp.idle.shadowReg : dp.idle.r2, dp.idle.ours * dp.idle.words);
+      break;
+    }
+    case kDpBlockSw2Wbm: program(dp, io, dp.sw2wbm, true); break;
+    case kDpBlockTcl:
+      program(dp, io, dp.tcl, true);
+      for (CeRing &r : dp.tclExtra) program(dp, io, r, true);
+      break;
+    case kDpBlockTxComp:
+      program(dp, io, dp.txComp, false);
+      for (CeRing &r : dp.txCompExtra) program(dp, io, r, false);
+      break;
+    case kDpBlockReoReinject: program(dp, io, dp.reoReinject, true); break;
+    case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+    case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
+    case kDpBlockReoCmd: {
+      program(dp, io, dp.reoCmd, true);
+      for (uint32_t i = 0; i < dp.reoCmd.entries; ++i) {
+        uint8_t *entry = dp.reoCmd.va + i * dp.reoCmd.words * 4;
+        put32(entry + 8, i + 1);   // hal_tlv_64_hdr (8B) followed by hal_reo_cmd_hdr.info0 (cmd_number)
+      }
+      dmaWmb();
+      break;
+    }
+    case kDpBlockReoStatus: program(dp, io, dp.reoStatus, false); break;
+    case kDpBlockReoSetup: {
+      const uint32_t gen = io.read(io.ctx, kDpReoGenEnable);
+      write(dp, io, kDpReoGenEnable, gen | kDpReoGenAgingList | kDpReoGenAgingFlush);
+      const uint32_t misc = io.read(io.ctx, kDpReoMiscCtrl) & ~(kDpReoMiscFragMask | kDpReoMiscBarMask);
+      write(dp, io, kDpReoMiscCtrl, misc | kDpRingIdReo2Sw0 << 17);
+      write(dp, io, kDpReoAgingIx0 + 0, kDpReoAgingBeUs);
+      write(dp, io, kDpReoAgingIx0 + 4, kDpReoAgingBeUs);
+      write(dp, io, kDpReoAgingIx0 + 8, kDpReoAgingBeUs);
+      write(dp, io, kDpReoAgingIx0 + 12, kDpReoAgingVoUs);
+      write(dp, io, kDpReoDestIx2, kDpReoHashAllSw1);
+      write(dp, io, kDpReoDestIx3, kDpReoHashAllSw1);
+      write(dp, io, kDpReoErrDstRemap0, 0);
+      write(dp, io, kDpReoErrDstRemap1, 0);
+      write(dp, io, kDpReoPnInDest, 1);
+      uint8_t dscpBytes[kDpDscpTidTblBytes] = {};
+      for (uint32_t i = 0, dscp = 0; i < kDpDscpTidTblBytes; i += 3) {
+        uint32_t v = 0;
+        for (uint32_t g = 0; g < 8; ++g, ++dscp) v |= (dscp >> 3) << (3u * g);
+        dscpBytes[i + 0] = uint8_t(v);
+        dscpBytes[i + 1] = uint8_t(v >> 8);
+        dscpBytes[i + 2] = uint8_t(v >> 16);
+      }
+      const uint32_t tclCtrl = io.read(io.ctx, kDpTclCmnCtrl);
+      write(dp, io, kDpTclCmnCtrl, tclCtrl | kDpTclDscpTidMapProgEn);
+      for (uint32_t id = 0; id < kDpDscpTidTables; ++id)
+        for (uint32_t w = 0; w < kDpDscpTidTblBytes; w += 4)
+          write(dp, io, kDpTclDscpTidMap + id * kDpDscpTidTblBytes + w, get32(dscpBytes + w));
+      write(dp, io, kDpTclCmnCtrl, io.read(io.ctx, kDpTclCmnCtrl) & ~kDpTclDscpTidMapProgEn);
+      if (dp.cmemValid && dp.sptPages) {
+        for (uint32_t i = 0; i < dp.sptPages; ++i)
+          write(dp, io, dp.cmemBase + 4u * i,
+                uint32_t((dp.sptBus + uint64_t(i) * kDpSptPageBytes) >> kDpSptAlignShift));
+      }
+      break;
+    }
+    case kDpBlockCc: {
+      if (dp.hwCcWanted && dp.cmemValid) {
+        const uint32_t cfgCommon =
+            kDpCmemAddrMsb | (kDpCcPptMsb << 8) | (kDpCcSptMsb << 13) | kDpCookieAlignBit;
+        write(dp, io, kDpReoSwCookieCfg0, dp.cmemBase);
+        write(dp, io, kDpReoSwCookieCfg1, cfgCommon | kDpReoCookieEnBit | kDpReoCookieGlobalEnBit);
+        write(dp, io, kDpWbmSwCookieCfg0, dp.cmemBase);
+        write(dp, io, kDpWbmSwCookieCfg1, cfgCommon);
+        write(dp, io, kDpWbmSwCookieCfg2, io.read(io.ctx, kDpWbmSwCookieCfg2) | kDpWbmCookieCfg2En);
+        write(dp, io, kDpWbmCookieConvert,
+              io.read(io.ctx, kDpWbmCookieConvert) | kDpWbmCookieGlobalEn | kDpWbm2SwCcEnable);
+        write(dp, io, kDpWbmSwCookieCfg3, io.read(io.ctx, kDpWbmSwCookieCfg3) | kDpWbmSwCookieCfg3Bit);
+        dp.hwCcConfigured = true;
+      }
+      dp.reoCookieCfg0 = io.read(io.ctx, kDpReoSwCookieCfg0);
+      dp.reoCookieCfg = io.read(io.ctx, kDpReoSwCookieCfg1);
+      dp.wbmCookieCfg0 = io.read(io.ctx, kDpWbmSwCookieCfg0);
+      dp.wbmCookieCfg1 = io.read(io.ctx, kDpWbmSwCookieCfg1);
+      dp.wbmCookieCfg2 = io.read(io.ctx, kDpWbmSwCookieCfg2);
+      dp.wbmCookieCfg3 = io.read(io.ctx, kDpWbmSwCookieCfg3);
+      dp.wbmCookieConvert = io.read(io.ctx, kDpWbmCookieConvert);
+      break;
+    }
+    case kDpBlockReo:
+      renew(dp.rxHistory);
+      program(dp, io, dp.reo, false);
+      for (CeRing &r : dp.reoExtra) program(dp, io, r, false);
+      break;
+    default: break;
+    }
+    if (block + 1 > dp.blocksDone) dp.blocksDone = block + 1;
+  }
+  if (dp.blocksDone >= kDpBlocks) dp.programmed = true;
+}
+
+template <class Trace>
+inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace)
+{
+  dpProgramRange(dp, io, 0, lastBlock, trace);
+}
+
+inline void dpProgram(Dp &dp, const ChipIo &io)
+{
+  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) {});
+}
+
+// True when the hardware would rewrite the entries' cookies (something else set conversion up): the log says so.
+inline bool dpCookieConversionOn(const Dp &dp)
+{
+  return (dp.reoCookieCfg & kDpReoCookieEnables) || (dp.wbmCookieConvert & kDpWbmCookieEnables);
+}
+
+// The transmit side for a joined station: the bank's configuration (bank 0), the TCL metadata naming the device and its radio,
+// and the access point's search index (the peer map's hardware peer and hash, which only the second and third peer-map forms
+// carry; the first gives none, and then they are 0, as this chip's host leaves them).
+inline void dpTxSetup(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pdevId, uint32_t searchIndex, uint32_t cacheSet)
+{
+  using namespace dpdetail;
+  dp.vdevId = vdevId;
+  dp.pdevId = pdevId;
+  dp.bank = 0;
+  dp.tclMetadata = kDpTclMetaVdevType | (vdevId & 0xffu) << kDpTclMetaVdevShift | (pdevId & 0x3u) << kDpTclMetaPdevShift;
+  dp.searchIndex = searchIndex & 0xfffffu;
+  dp.cacheSet = cacheSet & 0xfu;
+  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);
+  dp.txReady = dp.programmed;
+}
+
+// The same from the access point's peer map (null: no map, index 0).
+inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pdevId, const HttPeerMap *peer)
+{
+  const bool search = peer && peer->hasSearch;
+  dpTxSetup(dp, io, vdevId, pdevId, search ? peer->hwPeerId : 0, search ? peer->astHash : 0);
+}
+
+inline void dpTxStop(Dp &dp) { dp.txReady = false; }
+
+// Only the existing 18-word configuration can be sent. The Kiwi layouts are for host replay until
+// the remaining HTT fields have been checked. Never pair a Kiwi parser with the old command.
+inline uint32_t httBuildRxSelection(uint8_t *at, uint32_t capacity, uint32_t radio, RxLayout layout = RxLayout::Port)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionWords * 4;
+  if (!at || capacity < bytes || radio >= kRxRadios || layout != RxLayout::Port) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid |
+                    kHttRxSelRxMon);
+  put32(at + 4, kRxBufferBytes & 0xffffu);
+  put32(at + 4 * 4, kHttRxSelCtrlBar);
+  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
+  put32(at + 4 * 6, kHttRxSelTlvs);
+  put32(at + 4 * 7, rxOffsetWord(layout));
+  put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
+  put32(at + 4 * 9, kRxDescMsduEndTag & 0xffffu);
+  return bytes;
+}
+
+// Explicit opt-in 28-word (112 B) Kiwi monitor-1.0 HTT 0x0c diagnostic builder (piano-wifi-l6rxsel=2/3).
+// Encodes statically audited stock Kiwi words W0..W11, W16=0, W20=0 and zero-initializes unwritten
+// monitor-1.0 tail words (W12..W15, W17..W19, W21..W27) solely for controlled A/B experiments.
+inline uint32_t httBuildRxSelectionKiwi(uint8_t *at, uint32_t capacity, uint32_t radio, bool mode4 = false)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionKiwiWords * 4;
+  if (!at || capacity < bytes || radio >= kRxRadios) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  const RxLayout layout = mode4 ? RxLayout::KiwiMode4 : RxLayout::Kiwi;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid |
+                    kHttRxSelDropThreshValid);
+  put32(at + 4, kRxBufferBytes & 0xffffu);
+  put32(at + 4 * 4, kHttRxSelCtrlBar);
+  put32(at + 4 * 5, kHttRxSelDataUcast);
+  put32(at + 4 * 6, kHttRxSelTlvs);
+  put32(at + 4 * 7, rxOffsetWord(layout));
+  put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
+  put32(at + 4 * 9, kRxDescMsduEndTag & 0xffffu);
+  put32(at + 4 * 11, kHttRxSelKiwiDropThresh);
+  return bytes;
+}
+
+// Stock dp_cfr_filter_1_0 + htt_h2t_rx_ring_cfg for RXDMA_MONITOR_STATUS (ring_id=1, buf_size=0x580=1408 B, filter words 0).
+inline uint32_t httBuildRxSelectionMonStatusKiwi(uint8_t *at, uint32_t capacity, uint32_t radio)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionKiwiWords * 4;
+  if (!at || capacity < bytes || radio >= kRxRadios) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | (((radio + 1) & 0xffu) << 8) | (kHttRingRxdmaMonitorStatus << 16));
+  put32(at + 4, kRxMonStatusBufferBytes & 0xffffu);
+  return bytes;
+}
+
+inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode)
+{
+  switch (mode) {
+  case HttRxSelMode::Port72: return httBuildRxSelection(at, capacity, radio, RxLayout::Port);
+  case HttRxSelMode::Kiwi112: return httBuildRxSelectionKiwi(at, capacity, radio, false);
+  case HttRxSelMode::KiwiMode4: return httBuildRxSelectionKiwi(at, capacity, radio, true);
+  default: return 0;
+  }
+}
+
+// Reap WBM2SW0 transmit completions and push freed cookies onto dp.freeTx,
+// matching ath12k/dp_tx.c ath12k_dp_tx_release_txbuf().
+inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  uint32_t seen = 0;
+  CeRing &r = dp.txComp;
+  const uint32_t head = slotOf(r, load(r.theirs));
+  bool moved = false;
+  while (r.ours != head) {
+    const uint8_t *e = r.va + r.ours * r.words * 4;
+    const uint32_t info0 = get32(e + 8);
+    // A converted completion (info0 bit 30) carries the SPT value in words 0 and 1 instead of the address info as written.
+    const bool converted = (info0 & kDpWbmTxCcDone) != 0;
+    uint32_t cookie = cookieOf(e);
+    const bool decoded = !converted || ccCookie(vaAt(e, 0), &cookie);
+    const uint32_t source = info0 & kDpRelSrcMask, reason = (info0 >> kDpTqmReasonShift) & kDpTqmReasonMask;
+    ++dp.st.txCompletions;
+    dp.st.lastTxSource = source;
+    dp.st.lastTxReason = reason;
+    if (source == kDpRelSrcTqm) {
+      if (reason == 0) ++dp.st.txAcked;
+      else ++dp.st.txNotAcked;
+    } else if (source == kDpRelSrcFw) {
+      ++dp.st.txFwReleased;
+    } else {
+      ++dp.st.txOtherRelease;
+    }
+    if (decoded && cookie < kDpTxBuffers && dp.tx[cookie].busy && (converted || addrOf(e) == dp.tx[cookie].bus)) {
+      dp.tx[cookie].busy = false;
+      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+      dp.freeTx = cookie;
+      if (converted) ++dp.st.txCcConverted;
+    } else ++dp.st.txBadCookie;
+    r.ours = (r.ours + 1) % r.entries;
+    moved = true;
+    ++seen;
+  }
+  if (moved) publishTail(dp, io, r);
+  return seen;
+}
+
+// An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
+// not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
+inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+{
+  using namespace dpdetail;
+  if (!dp.txReady) {
+    ++dp.st.txNotReady;
+    return false;
+  }
+  if (!frame || length < 14 || length > kDpTxBufferBytes) {
+    ++dp.st.txTooLong;
+    return false;
+  }
+  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
+  const uint32_t buffer = dp.freeTx;
+  if (buffer == kDpTxBuffers) {
+    ++dp.st.txNoBuffer;
+    return false;
+  }
+  CeRing &r = dp.tcl;
+  const uint32_t theirs = slotOf(r, load(r.theirs));
+  if ((r.ours + 1) % r.entries == theirs) {
+    ++dp.st.txRingFull;
+    return false;
+  }
+  DpTxBuf &b = dp.tx[buffer];
+  dp.freeTx = b.nextFree;
+  __builtin_memcpy(b.va, frame, length);
+  b.length = length;
+  b.busy = true;
+  uint8_t *e = r.va + r.ours * r.words * 4;
+  put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
+  put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+  put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+  put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
+  put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
+  put32(e + 28, 0);
+  r.ours = (r.ours + 1) % r.entries;
+  dmaWmb();
+  write(dp, io, r.shadowReg ? r.shadowReg : r.r2, r.ours * r.words);
+  ++dp.st.txFrames;
+  dp.st.txBytes += length;
+  if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  return true;
+}
+
+// What a received frame is to the owner: 0 an 802.3 frame for en0, 1 an EAPOL frame (for the 802.1X path).
+enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1 };
+
+namespace dpdetail {
+enum class RxClaim { Invalid, Duplicate, Held };
+
+// Mark a buffer held before any callback. Only the flush at the end of dpPoll publishes it back to DMA. `bus` is the address
+// the entry names (a converted entry names none: the buffer's own address stands in) and `rbm` the entry's return manager, or
+// -1 when it carries none.
+inline RxClaim claimRxCookie(Dp &dp, uint32_t cookie, uint64_t bus, int rbm, unsigned ring)
+{
+  HttRx *rx = dp.rx;
+  if (!rx || cookie >= kRxRefillEntries - 1 || !bus || bus != rx->refillBus[cookie]) return RxClaim::Invalid;
+  if (rx->held[cookie]) {
+    ++dp.st.rxHeldDuplicates;
+    return RxClaim::Duplicate;
+  }
+  if (dp.rxHistory.beforeRepost(ring, cookie)) {
+    ++dp.st.rxBeforeRepost;
+    return RxClaim::Duplicate;
+  }
+  if (!httRefillReturn(*rx, cookie, bus)) return RxClaim::Invalid;
+  // Record the return manager after ownership checks. The Kiwi sanity check also accepts 8.
+  switch (rbm) {
+  case -1: break;
+  case kRxBufRbmFw: ++dp.st.rxRbm4; break;
+  case kRxBufRbmSw1: ++dp.st.rxRbm6; break;
+  case kRxBufRbmSw3: ++dp.st.rxRbm8; break;
+  default: ++dp.st.rxRbmOther; break;
+  }
+  return RxClaim::Held;
+}
+
+inline RxClaim claimRxBuffer(Dp &dp, const uint8_t *entry, uint32_t cookie, unsigned ring)
+{
+  return claimRxCookie(dp, cookie, addrOf(entry), int(entry[5] & 0xfu), ring);
+}
+
+inline const uint8_t *rxFrame(const Dp &dp, const uint8_t *va, uint32_t info5, uint32_t length)
+{
+  const uint32_t pad = (info5 >> kRxDescL3PadShift) & kRxDescL3PadMask;
+  const uint32_t offset = rxPacketOffset(dp.rxLayout) + pad;
+  return length >= 14 && length <= kRxBufferBytes - offset ? va + offset : nullptr;
+}
+
+// One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
+// length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
+// ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
+template <class Deliver>
+inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, Deliver &deliver)
+{
+  const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
+  const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
+  const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+  const uint8_t *frame = rxFrame(dp, va, info5, length);
+  const uint32_t decap = (info11 >> kRxDescDecapShift) & kRxDescDecapMask;
+  dp.st.lastDecap = decap;
+  if (!(info14 & kRxDescMsduDone)) {
+    ++dp.st.rxNotDone;
+  } else if (info13 & kRxDescErrors) {
+    ++dp.st.rxErrors;
+    dp.st.lastErrors = info13 & kRxDescErrors;
+  } else if (info13 & kRxDescNullData) {
+    ++dp.st.rxNullData;
+  } else if (!first || !last || continuation) {
+    ++dp.st.rxMulti;   // an MSDU over more than one buffer: not at this level (2 KiB buffers carry 1500-byte frames)
+  } else if (decap != kRxDecapEthernet) {
+    ++dp.st.rxNotEthernet;
+  } else if (!frame) {
+    ++dp.st.rxTooLong;
+  } else {
+    const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+    ++dp.st.rxFrames;
+    dp.st.rxBytes += length;
+    if (eapol) {
+      ++dp.st.rxEapol;
+      dp.st.lastEapolLength = length;
+    }
+    deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+    return true;
+  }
+  return false;
+}
+}  // namespace dpdetail
+
+// Recheck hardware ring heads and deferred refill credit before sleeping,
+// matching ath12k/pci.c ath12k_pci_ext_grp_napi_poll (work_done < budget).
+inline bool dpTrafficPending(const Dp &dp)
+{
+  if (!dp.programmed) return false;
+  if (dpdetail::pending(dp.reo)) return true;
+  for (const CeRing &r : dp.reoExtra)
+    if (dpdetail::pending(r)) return true;
+  return dpdetail::pending(dp.txComp) || dpdetail::pending(dp.reoExc) ||
+         dpdetail::pending(dp.rel3) || (dp.rx && dp.rx->returnCount && httRefillFree(*dp.rx));
+}
+
+// One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
+// buffers posted again, the exception ring passed over. `deliver(kind, frame, length)` gets each frame; the frame lives in the
+// receive buffer only until deliver returns. Returns how many entries were seen.
+template <class Deliver>
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+{
+  using namespace dpdetail;
+  uint32_t seen = 0;
+  if (!dp.programmed) return 0;
+  // ---- transmit completions
+  seen += dpReapTx(dp, io);
+  auto &history = dp.rxHistory;
+  ++history.poll;
+  // Snapshot each producer once. Divide one budget among nonempty rings, redistributing unused slots.
+  auto destination = [&](unsigned i) -> CeRing & { return i ? dp.reoExtra[i - 1] : dp.reo; };
+  uint32_t available[kDpReoDstRings], take[kDpReoDstRings] = {};
+  unsigned active = 0, left = kDpRxBudget;
+  for (unsigned i = 0; i < kDpReoDstRings; ++i) {
+    available[i] = pending(destination(i));
+    history.observe(i, available[i]);
+    if (available[i]) ++active;
+  }
+  while (active && left) {
+    const unsigned share = left < active ? 1u : left / active;
+    for (unsigned i = 0; i < kDpReoDstRings && left; ++i) {
+      if (!available[i]) continue;
+      const unsigned n = available[i] < share ? available[i] : share;
+      take[i] += n;
+      left -= n;
+      available[i] -= n;
+      if (!available[i]) --active;
+    }
+  }
+  for (unsigned index = 0; index < kDpReoDstRings; ++index) {
+    if (!take[index]) continue;
+    CeRing &r = destination(index);
+    dp.st.rxByRing[index] += take[index];
+    for (uint32_t i = 0; i < take[index]; ++i) {
+      const uint8_t *e = r.va + r.ours * r.words * 4;
+      r.ours = (r.ours + 1) % r.entries;
+      ++seen;
+      ++dp.st.rxEntries;
+      ++history.consumed[index];
+      const uint32_t info0 = get32(e + 28), msdu = get32(e + 16);
+      if (info0 & kDpReoBufTypeLinkDesc) {   // a link descriptor on the data ring: not ours to read at this level
+        ++dp.st.rxLinkDesc;
+        continue;
+      }
+      const uint32_t cookie = cookieOf(e);
+      const RxClaim claim = claimRxBuffer(dp, e, cookie, index);
+      if (claim != RxClaim::Held) {
+        if (claim == RxClaim::Invalid) ++dp.st.rxBadCookie;
+        continue;
+      }
+      ++dp.st.rxRecycled;
+      // The converted value (words 5 and 6) is read when the push reason says it is there; the cookie stays the one key.
+      if (dp.hwCcConfigured && (info0 & kDpReoPushMask)) {
+        const uint64_t converted = vaAt(e, 5);
+        uint32_t named = 0;
+        if (!converted) ++dp.st.ccReoZero;
+        else if (ccCookie(converted, &named) && named == cookie) ++dp.st.ccReoMatch;
+        else ++dp.st.ccReoMismatch;
+      }
+      const uint8_t *va = dp.rx->refillVa[cookie];
+      if (va)
+        deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
+    }
+    publishTail(dp, io, r);
+  }
+  // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
+  // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
+  // details carry the receive buffers, or, with buffer type MSDU, one receive buffer itself. Every such buffer goes back into the
+  // refill ring; passing the entries over leaked them until the refill ring was empty and nothing more was received. The link
+  // descriptor itself stays out of the idle list (1023 of them; the WBM keeps the idle ring's tail): counted, returned by the
+  // next level 6 (a radio restart).
+  {
+    CeRing &r = dp.reoExc;
+    const uint32_t available = pending(r);
+    history.observe(RxPostHistory::exc, available);
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    bool moved = false;
+    for (uint32_t i = 0; i < budget; ++i) {
+      const uint8_t *e = r.va + r.ours * r.words * 4;
+      const uint32_t info0 = get32(e + 28);
+      dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
+      dp.st.lastErrorCode = (info0 >> kDpReoErrShift) & 0x1fu;
+      r.ours = (r.ours + 1) % r.entries;
+      moved = true;
+      ++seen;
+      ++dp.st.excEntries;
+      ++history.consumed[RxPostHistory::exc];
+      auto takeBack = [&](const uint8_t *info) {
+        if (claimRxBuffer(dp, info, cookieOf(info), RxPostHistory::exc) == RxClaim::Held)
+          ++dp.st.excBufRecycled;
+        else if (addrOf(info))
+          ++dp.st.excBufOther;
+      };
+      if (!(info0 & kDpReoBufTypeLinkDesc)) {
+        takeBack(e);
+        continue;
+      }
+      const uint32_t index = cookieOf(e);
+      if (!dp.linkVa || index >= dp.linkDescs || addrOf(e) != dp.linkBus + uint64_t(index) * kDpLinkDescBytes) {
+        ++dp.st.excLinkForeign;
+        continue;
+      }
+      ++dp.st.excLinks;
+      const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
+      for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+        const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+        if (!addrOf(info)) break;
+        takeBack(info);
+      }
+    }
+    if (moved) publishTail(dp, io, r);
+  }
+  // ---- released receive buffers (ring 3, this chip's host's receive error ring)
+  {
+    CeRing &r = dp.rel3;
+    const uint32_t available = pending(r);
+    history.observe(RxPostHistory::rel, available);
+    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    bool moved = false;
+    for (uint32_t i = 0; i < budget; ++i) {
+      const uint8_t *e = r.va + r.ours * r.words * 4;
+      // why it was released: info0 (word 2) the source (2:0), the receive DMA's push reason (18:17) and error (23:19), the
+      // reorder unit's push reason (25:24) and error (30:26). Bit 16: a converted entry (words 0 and 1 are the SPT value).
+      const uint32_t info0 = get32(e + 8);
+      const bool converted = (info0 & kDpWbmRxCcDone) != 0;
+      uint32_t cookie = cookieOf(e);
+      const bool decoded = !converted || ccCookie(vaAt(e, 0), &cookie);
+      r.ours = (r.ours + 1) % r.entries;
+      moved = true;
+      ++seen;
+      ++dp.st.relEntries;
+      ++history.consumed[RxPostHistory::rel];
+      HttRx *rx = dp.rx;
+      bool ours = false;
+      if (!decoded) ++dp.st.relCcBadVa;
+      else if (!converted) ours = claimRxBuffer(dp, e, cookie, RxPostHistory::rel) == RxClaim::Held;
+      else if (cookie < kRxRefillEntries - 1 && rx) {
+        ours = claimRxCookie(dp, cookie, rx->refillBus[cookie], -1, RxPostHistory::rel) == RxClaim::Held;
+        if (ours) ++dp.st.relCcConverted;
+      }
+      DpRelRecord rec;
+      rec.source = info0 & kDpRelSrcMask;
+      rec.rxdmaPush = (info0 >> 17) & 0x3u;
+      rec.rxdmaError = (info0 >> 19) & 0x1fu;
+      rec.reoPush = (info0 >> 24) & 0x3u;
+      rec.reoError = (info0 >> 26) & 0x1fu;
+      ++dp.st.relBySource[rec.source];
+      if (rec.source == kDpRelSrcRxdma) ++dp.st.relRxdmaError[rec.rxdmaError];
+      if (rec.source == kDpRelSrcReo) ++dp.st.relReoError[rec.reoError];
+      if (ours && rx->refillVa[cookie]) {
+        const uint8_t *va = rx->refillVa[cookie];
+        rec.descRead = true;
+        rec.info13 = get32(va + kRxDescInfo13);
+        rec.length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
+        const uint8_t *frame = rxFrame(dp, va, get16(va + kRxDescInfo5), rec.length);
+        if (frame) {
+          rec.groupAddressed = (frame[0] & 1) != 0;
+          rec.etherType = uint32_t(frame[12]) << 8 | frame[13];
+        }
+        if (rec.groupAddressed || (rec.info13 & kRxDescMcbc)) ++dp.st.relGroup;
+        else ++dp.st.relUnicast;
+      }
+      if (dp.st.relRecorded < kDpRelRecords) dp.st.rel[dp.st.relRecorded++] = rec;
+      // The reorder unit releases a frame for which it has no queue (push reason 0, error 0: the queue descriptor's address is
+      // zero) — this chip's group-addressed frames when they are not routed to the non-QoS queue (boot 10g: every ARP and
+      // IPv4 broadcast of the access point came this way, decrypted, with no error bit). This chip's host passes such a frame
+      // up after the same checks as any other; so does this one.
+      if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
+        const uint8_t *va = rx->refillVa[cookie];
+        const uint32_t info5 = get16(va + kRxDescInfo5);
+        if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, deliver))
+          ++dp.st.relDelivered;
+      }
+      if (ours)
+        ++dp.st.relRecycled;
+      else
+        ++dp.st.relOther;
+    }
+    if (moved) publishTail(dp, io, r);
+  }
+  if (dp.rx && dp.rx->returnCount) {
+    bool deferred = false;
+    // Only the published prefix has changed ownership. The rest remains held across polls.
+    const uint32_t first = dp.rx->returnFirst;
+    const uint32_t count = httRefillFlush(*dp.rx, &deferred);
+    for (uint32_t i = 0; i < count; ++i)
+      history.posted[dp.rx->returned[(first + i) % kRxRefillEntries]] = history.poll;
+    if (deferred) ++dp.st.rxRecycleFull;
+  }
+  return seen;
+}
+
+}  // namespace pianowifi

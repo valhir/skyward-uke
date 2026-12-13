@@ -1,0 +1,146 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 小米平板 7 Pro Wi-Fi 操作与交接
+
+更新于 2026-12-13。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
+
+**Boot 59A/B 实机已完成，单独去掉第二组 HTT 接收环仍触发 Q6 断言。** 两组都在 Level 6 被动扫描期间止于 stage 613，未进入首次认证。单 MAC 组的 refill tail 从 8222 降为 4127，差值恰好为 4095。两组在信道 6 事件附近均出现 `0x1c01bfc:0x1cbbedc, line#845`。[实机证据与判断](docs/WIFI-MUYU-FLOW.md#boot-59ab-实机结果) 已归档。测试后平板回到 Android `_a`，`macos_esp` 已恢复到测试前 Boot 58C，完整哈希与备份一致。
+
+## 当前进度与下次判断
+
+**Boot 63 离线修复与镜像已就绪（2026-12-13，`host-verified`，未上机，平板当前未接入 USB）：**
+- **原厂对照发现两项确认缺陷并已修复**：
+  1. **影子寄存器表错位（`WifiWlfw.h`）**：原厂 `hw_srng_table_kiwi` 中 `TCL_CMD`（`0xa46028`）与 `TCL_STATUS`（`0xa46048`）的 `max_rings=0`，因此 `hal_construct_srng_shadow_regs` 仅生成 **34** 项（27 DP + 7 CE）。移植版旧表多放了这两项（36 项），导致 `WBM_IDLE_LINK`、`SW2WBM`、`WBM2SW0..7` 与 `CE0..CE4` 全部影子槽位在 QMI `shadow_reg_v2_cfg` 中后移 +2。已删去两项并更新 `kShadowRingsPlannedTotal = 34`。
+  2. **`mon_status` 环参数越界（`WifiHw.h` / `WifiHtt.h`）**：原厂 Kiwi `mon_status`（HAL 17）使用 `RBM = SW3 (8)`、`buf_size = 0x580 (1408 B)` 与 65,536 槽 SPT 内合法 cookie。移植版旧代码误用 `rx.rbm`（4/6）、2048 B 缓冲与越界 cookie `0x80000 | ...`（超出 SPT 上限 65535）。已改为 `kRxBufRbmSw3 = 8`、`kRxMonStatusBufferBytes = 1408`（128 B 对齐）与合法 SPT cookie `16384..18431`。
+- **原厂对照确认无误项**：7 个 HWCC 寄存器、CMEM PPT 写入、`REO_GEN_ENABLE`/`REO_MISC_CTRL`/老化/remap/PN、SRNG `RING_MISC`（`0x43/0x42/0x40`）、`kCePipes`/`kCeServices`（`target_ce_config_wlan_kiwi` 与 `target_service_to_ce_map_kiwi`）、`wmiBuildVdevCreate` 尾部空 MLO 数组、以及 `httBuildRxSelectionKiwi` W5=`0x00200000` 均与原厂逐位一致。
+- **Q6 RDDM 诊断增强（`WifiRddm.h` / `PianoWifi.cpp`）**：新增 Hexagon 帧指针回溯 `rddmWalkQ6Frames`（从 `regs[1]` 即 `FP` 沿 `[fp]`/`[fp+4]` 最多 16 帧）、`SP` 起 256 B 原始栈转储，以及每个 `rx_ctxt + 0xae0..0xb5f` 定时器/状态区转储（覆盖 `R25 = rx_ctxt + 0xaf4`、`+0xaf8`、`+0xb00`、`+0xb20`）。
+- **离线验证与归档**：14 组主机测试 + 4 组 ASan/UBSan + `wifi-flow-audit.py` + `wifi-q6-layout.py` + `wifi-boot-matrix.py --check` 全通过；持久 KC 归档 `../muyu-build/boot63-shadow-mon-offline/`（SHA-256 `3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d`，78 entries / 321 private segments），Boot 63 镜像已按 Boot 57/61/62 参数打包于 `../muyu-build/boot63-shadow-mon/image/`（`esp.img` `4c464f7e4f6c...`、`BOOT.BIN` `789799f99f1d...`、`boot-esp-persistent.img` 与 Boot 58C 一致）。详见 [影子表、mon_status 修复与 Q6 栈回溯](docs/WIFI-MUYU-FLOW.md#影子表mon_status-修复与-q6-栈回溯boot-63-就绪)。
+
+**Boot 62 实机（2026-12-13）：同 Boot 61 配置，驱动在 RDDM 后新增固件 `wal_rx` 环转储，断言复现（`VDEV +7 ms`）。** 找到两个 rx_ctxt 各 5 个环、refill 表的 id 0 项（基址 `0x9931f5c0`）两个 MAC 都没挂接 rx 环，id 3 项挂接两个 idx 2 环。原始行在私有 `boot62-q6rings.txt`，解读待下一轮离线分析。`macos_esp` 已恢复 Boot 58C。详见 [Boot 62 固件 wal_rx 环转储](docs/WIFI-MUYU-FLOW.md#boot-62-固件-wal_rx-环转储)。新增 `tools/wifi-q6-layout.py` 核对固件偏移。
+
+**Boot 61 实机（2026-12-13）：新 KC（`hwcc=1`，SPT 已填充）加 Boot 57 的参数，Level 6 扫描完成（14 帧），Level 7 与 Boot 57 相同，`VDEV_START` 后 +7 ms 同一条 Q6 断言。** 断言前后 REO/异常/释放环条目为 0，`level 7 CC` 全为 0，REO QDESC 修复已到达固件但不改变断言。Boot 60 的 Level 6 断言因此来自 RBM 6 或 `wmiinit-ext=14`（与 `hwcc=1` 的组合），Boot 58A 说明 `hwcc=0` 也会让扫描断言。服务位 304 为 yes，不要发 `0x401e`。`macos_esp` 已恢复 Boot 58C `fd879a62…`。详见 [Boot 61 实机结果](docs/WIFI-MUYU-FLOW.md#boot-61-实机结果新-kc-加-boot-57-参数)。
+
+**Boot 60 实机（2026-12-13）：`hwcc=1` 加 SPT 填充后，Level 6 扫描仍在 +800 ms 断言（同一 `0x1c01bfc:0x1cbbedc, line#845`）。** 因此下面“扫描存活跟随 HWCC”的结论不成立，`wifi-boot-matrix.py` 的结论文字已改为如实描述，`--check` 只检查日志是否都能解析。Boot 60 与 59A 只差 KC，与 Boot 57 的差别还包括参数（`l6pre=959`、`wmiinit-ext=14`），这几项尚未分开。服务位 304 为 yes（固件自管硬件模式，不要发 `0x401e`）。测试后 `macos_esp` 已恢复 Boot 58C `fd879a62…`，Android `_a` 正常。详见 [Boot 60 实机结果](docs/WIFI-MUYU-FLOW.md#boot-60-实机结果hwcc1-加-spt-仍在扫描期断言)。**下一步首选**：新 KC，Boot 57 参数加默认 `hwcc=1`，一次运行即可把 KC 其他改动与 RBM 6、`ext=14` 分开。
+
+**（已被上条修正）2026-12-13 离线复核：Boot 58A–59B 全部运行在 `hwcc=0` 上。** `python3 tools/wifi-boot-matrix.py` 复算日志：Boot 49 起 refill 未抽干且 `hwcc=1` 的 17 次运行没有一次在 Level 6 扫描内断言，`hwcc=0` 的 5 次（58A/B/C、59A/B）全部断言。Boot 57 与 58A 的启动参数相同，Level 5/6 日志只差 HWCC 寄存器。因此 58A–59B 的变量只在“已经更早失败”的背景下被排除，REO QDESC 修复与 `0x5021` 从未走到。`piano-wifi-hwcc` 默认值已改回 1（原厂行为），`=0` 保留作对照。新持久 KC 归档 `../muyu-build/kiwi-hwcc1-offline/`，SHA-256 `73aa0cbb424727fdb588469b1938194cf16c1d4caaf3ba5e6a2b24dedce54081`；14 组主机测试、四组 ASan/UBSan、原厂审计通过，未打包启动镜像。
+
+**同日补充：SPT 与转换描述符。** SPT 已按原厂布局填充（槽 i 存带标签的 cookie），TX 完成环与接收释放环按“转换位”解析，REO 目的环核对转换值，见 [HWCC 的 SPT 与转换描述符](docs/WIFI-MUYU-FLOW.md#hwcc-的-spt-与转换描述符)。新持久 KC 归档 `../muyu-build/kiwi-spt-cc-offline/`，SHA-256 `98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51`，取代上一份 `kiwi-hwcc1-offline`。14 组主机测试（含新增 `testCookieConversion`）、四组 ASan/UBSan、审计（4/7 与 246/242）通过。下一次实机先看 `level 7 CC` 行：`mismatch` 非零说明硬件写出的值与主机 SPT 不符。未打包启动镜像，未上机。详见 [HWCC 混淆](docs/WIFI-MUYU-FLOW.md#boot-4459b-跨启动对照hwcc-混淆)。**下一次实机，若确需启动，沿用 Boot 59A 参数，仅用新默认 `hwcc=1`，并顺带读取服务位 304。** 没有为这次复核重启平板。
+
+**[P0-b 运行时 DBS 核对](docs/WIFI-MUYU-FLOW.md#p0-b-运行时-dbs-核对) 已完成离线验证，未实机启动。** 本机 DBS 命令值为 5。原厂服务位 304 决定主机能否请求切换。Boot 59 日志没有保留该位。新驱动默认只增加能力日志，不改双 MAC 发送行为。没有为本次核对重启平板。
+
+- 本机构建归档为 `../muyu-build/kiwi-p0b-offline.0K9BLGML/`，持久 KC SHA-256 为 `17e265897229e52131c000981b16de44dc10c248b9e5081d2f18f61d033851c7`。离线诊断镜像在 `test-dbs/`，`esp.img` 前缀 `5e1f834d44e9`。以 Boot 59A 参数为基础，仅增加 `piano-wifi-kiwi-dbs=1`，KC 已更新。
+- 避免反复重启。下一次确需启动时看 `HW mode offload 304`。只有显示 `no` 且双 MAC 拓扑等条件满足时才允许发 `0x401e`。若显示 `yes` 或 `unknown`，不要强发或为此重复启动。只有 `valid reply 1, status 0, configured 5` 才进入后续扫描。保留 `0x401f`、SPT、影子表为独立研究项。
+
+## Boot 59 实机对照归档
+
+| 本机归档 `../muyu-build/kiwi-p0a-offline.JpyEE3Rq/` | 开关值 | 实机 VDEV 前发送 | `esp.img` SHA-256 前缀 |
+| --- | --- | --- | --- |
+| 59A `control-dual/` | `0` | 7/7 环，2/2 选择，10 条 HTT | `9a4fed9a3ac6` |
+| 59B `test-single/` | `1` | 4/4 环，1/1 选择，6 条 HTT | `8b4807b424a4` |
+
+两份镜像同用持久 KC `491c3586d9c5e3774889526d7bd9afa5f0fe9da3daaf1c56c43e390d26d0ccce`。每个目录内有 `SHA256SUMS`。备份、设备哈希和复核脚本在 `../muyu-build/boot59-p0a/`，本机可运行 `python3 ../muyu-build/boot59-p0a/check_logs.py` 离线复核。P0-b、P1、P2 保持独立，未纳入本次构建。
+
+建议先看 [驱动全流程](docs/WIFI-MUYU-FLOW.md#从上电到退出)、[接收路径](docs/WIFI-MUYU-FLOW.md#接收路径的证据) 和 [复测与判断](docs/WIFI-MUYU-FLOW.md#复测与判断)。[进度台账](porting.toml) 从 `wifi_wcn7850_p0b_runtime_dbs` 往前查。早期台账描述的是当时版本。`drivers/soc/wifi/PianoWifi/README.md` 主要来自 WCN7860 项目，板级事实请对照 [muyu 板级配置](boards/muyu/board.toml) 和本机原厂模块。
+
+## 实机基线
+
+Boot 51–54、56、57 均在 2462 MHz 匹配授权目标，`VDEV_START` 返回状态 0（36–37 ms），响应后 `+2..+5 ms` BHI `DBG2/3` 仍为 `cafecace/cafecace`，`+5..+12 ms` 变为 `014fbff9/000004d8`（认证帧 0）。Boot 53-retry1、54、55、56、57 均抓到完整 RDDM，五次 `Q6-SFR.bin` 逐字一致且 SMMU 零故障；Boot 57 的 Stage A+B 补丁彻底修复了 Boot 55 在 Level 6 扫描期间的 refill 抽干（`8191 → 8222 < 16383`）与扫描崩溃，但 `VDEV_START` 后仍复现同一断言。
+
+| 有效日志 | PHY | Peer 路由 / 队列 | 关键观测与实机证实项 |
+| --- | --- | --- | --- |
+| `boot51-retry1-wifi.log` | legacy | 开 / 17 | WMI 89 / 末条 `0x1d011`，+7 ms 断言 |
+| `boot51b-retry1-wifi.log` | legacy | 关 / 0，仍有 Peer 映射 | WMI 78 / 末条 `0x7001`，+7 ms 断言 |
+| `boot51c-retry1-wifi.log` | HT20 | 开 / 17 | WMI 92 / 末条 `0x1d011`，+7 ms 断言 |
+| `boot52-wifi.log` | legacy | 开 / 17 | **实验 0 基线**：实机证实 `EXT/EXT2`、`4 B` HTT `3.129`、`service 99=yes`、`173=yes`、`292=no`、`W53=0`/`W54=0`、`HAL 17` 关（`l6pre=0x5bf`）、持续 `dpPoll`；仍 +7 ms 断言 |
+| `boot53-retry1-wifi.log` | legacy | 开 / 17 | **Level 7 预认证 RDDM**：+12 ms 断言；`Q6-SFR.bin` 为 `cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845`（`err params 01c01bfc 0000034d 00000000`），SMMU 零故障，与 Boot 44/45/48 Level 6 扫描崩溃逐字一致 |
+| `boot54-wifi.log` | legacy | 开 / 17 | **单变量 `W53=1, W54=7`**：固件生效（`VDEV_START_RESP` `MAC ID raw 1`），`refill tail 4640`，仍 +5 ms 触发逐字相同断言与零 SMMU 故障 → **排除 `W53/W54`** |
+| `boot55-wifi.log` | —（Level 6 终止） | — | **单变量 `l6rxsel=2`（Kiwi 112 B `HTT 0x0c`）**：`VDEV_CREATE` 前发出 2/2 条 `0x0c` 后 **`refill tail` 立即由 `4640` 跳至 `8191`（全环耗尽）**，被动扫描 `+728..+801 ms` 提前触发逐字相同断言（零 SMMU 故障、`REO/EXC/REL=0/0/0`） |
+| `boot56-wifi.log` | legacy | 开 / 17 | **单变量 `l6pre=0x7bf`（`kPreRbmSw1` / `RBM=6`）**：`posted RBM 6`，`refill tail 4640`，仍 +12 ms 触发逐字相同断言与零 SMMU 故障 → **排除单纯 `RBM=4` vs `6`** |
+| `boot57-wifi.log` | legacy | 开 / 17 | **Stage A+B（`l6pre=447` + `l6rxsel=2`）**：128 MiB SMMU、`htt/dp 1/1`、7/7 环、16384 refill、原厂 `W11/W12`、Kiwi 112 B `0x0c`、Stage B REO/HWCC（`wbm2=0x4b wbm3=0x201d4 conv=0x1ba`）全通；**`refill tail` 稳定 `8222` 彻底解决 Boot 55 抽干与扫描崩溃**（12 BSS / 16 帧）；但 `VDEV_START` 后 +6 ms 仍命中逐字相同断言（`RBM=4`、`REO/EXC/REL=0/0/0`、零 SMMU 故障） |
+| `boot58a-wifi.log` | —（Level 6 终止） | — | **单变量 KC 切换（P0/P1 KC `34c5fb9c...`：`hwcc=0` + REO QDESC；`l6pre=447` + `l6rxsel=2`）**：`hwcc=0`（`conv=0`）、Stage B REO、`7/7` 环、`2/2` Kiwi `0x0c`、`refill tail=8222` 正常；但被动扫描 ch 1/11（12 BSS / 16 帧）后切 ch 6（2437 MHz，+730..+800 ms）即命中逐字相同 `0x1c01bfc:0x1cbbedc, line#845` 与零 SMMU 故障（`stage 613`）→ **排除 `hwcc=1` 单因，确认早于 Level 7** |
+| `boot58b-wifi.log` | —（Level 6 终止） | — | **单变量 `l6pre=959`（同 KC `34c5fb9c...`：`RBM=6 + 7/7 环 + l6rxsel=2 + 16384 refill + hwcc=0`）**：`software ring 1`（`RBM=6`）生效、`refill tail=8222`，仍于被动扫描 ch 1/11（9 BSS / 13 帧）后切 ch 6（2437 MHz，+727..+800 ms）命中逐字相同 `0x1c01bfc:0x1cbbedc, line#845` 与零 SMMU 故障（`stage 613`）→ **排除原厂 `RBM=6 + 7/7 环 + l6rxsel=2` 组合为单因** |
+| `boot58c-retry1-wifi.log` | —（Level 6 终止） | — | **单变量 `wmiinit-ext=14`（同 KC `34c5fb9c...`）**：原厂 `WMI_INIT` `W43 0xc4180600 W56 50 W68 0x607b` 生效并获固件接受，仍于被动扫描 ch 1/11（6 BSS / 9 帧）后切 ch 6（2437 MHz，+733..+801 ms）命中逐字相同 `0x1c01bfc:0x1cbbedc, line#845` 与零 SMMU 故障（`stage 613`）→ **排除 `WMI_INIT W43/W56=50/W68` 缺失为单因** |
+| `boot59a-wifi.log` | —（Level 6 终止） | — | 同 KC 双 MAC 对照，7/7 环，2/2 选择，tail 8222。信道 6 事件 +733 ms，BHI 异常窗口 (701, 801] ms，8 BSS / 9 帧，stage 613 |
+| `boot59b-wifi.log` | —（Level 6 终止） | — | 单 MAC 实验，4/4 环，1/1 选择，tail 4127。信道 6 事件 +730 ms，BHI 异常窗口 (700, 800] ms，11 BSS / 16 帧，仍为 stage 613 和同一断言 |
+
+不要再单独重复切换 legacy/HT、开关 17 个队列、延迟认证、`W53/W54`、`l6rxsel=2`（单发）、单改 `RBM=6`、Stage A+B（`RBM=4`）、`hwcc=0 + l6pre=447`（Boot 58A）、`hwcc=0 + l6pre=959`（Boot 58B）或 `wmiinit-ext=14`（Boot 58C）。当前平板 `macos_esp` 为 Boot 58C 归档（`fd879a62...`）并已回退至 Android `_a`。比较日志时仍需核对本轮标记、目标命中及镜像哈希。
+
+## 离线操作
+
+### 1. 核对原厂和历史日志
+
+本机使用 Python 3.11 以上、LLVM `llvm-objdump`。脚本先检查 `PATH`，再找 `/opt/homebrew/opt/llvm/bin/llvm-objdump`。默认读取相邻的 `../muyu-private-dump/`。两个原厂模块在其 `os4040/modules/wifi-ref/` 下，文件名为 `cnss2.ko`、`qca_cld3_kiwi_v2.ko`。上表三份日志直接放在私有目录根部，`boot46-wifi.log` 为可选对照。
+
+```sh
+python3 tools/wifi-flow-audit.py
+```
+
+交接时预期两个模块 SHA-256 均通过，分别为 4 个函数 / 7 项调用、246 个函数 / 242 项调用，最后三行复现 Boot 51 系列基线。可用 `--dump` 指定私有目录根部，`--objdump` 指定 LLVM 工具。模块哈希不一致时先核实版本，重新定位函数和表项。没有私有输入仍可跑第 2 步，报告中写明缺少哪项原厂复核。
+
+比较两次实机前先跑 `python3 tools/wifi-boot-matrix.py`。它把每份 `bootNN*-wifi.log` 归约为 HWCC、环数、refill 与固件尾指针、扫描结果和首次异常时刻，`--check` 只在有日志无法解析时返回非零，不对因果下结论。只有除被测变量外各列都一致的两次运行才能互相排除变量。
+
+### 2. 运行 14 组主机测试
+
+以下整段在 macOS 的 zsh 中执行，需要 `clang`、`clang++`、Python 和 `rg`。脚本每次新建外部目录，打印路径，遇错即停。可从任意工作区的源码根目录运行，不依赖平板、私有转储或 Docker。
+
+```zsh
+zsh -eu -o pipefail <<'WIFI_TESTS'
+# ASan 对主机模拟设备的栈空间需求较高，仅调整本测试子进程。
+ulimit -s 65520
+W=drivers/soc/wifi/PianoWifi
+mkdir -p ../muyu-build
+T=$(mktemp -d ../muyu-build/wifi-host.XXXXXXXX)
+print -r -- "测试输出 $T"
+python3 drivers/soc/wifi/board-header.py boards/muyu/board.toml "$T/MuyuWifiBoard.h"
+includes=(-I"$T" -I"$W" -I"$W/../include" -Idrivers/include)
+clang -std=c11 -Wall -Wextra "${includes[@]}" -c "$W/WifiQrtr.c" -o "$T/WifiQrtr.o"
+for src in "$W"/tests/*_host.cpp; do
+  name=${src:t:r}
+  clang++ -std=c++20 -Wall -Wextra "${includes[@]}" "$src" "$T/WifiQrtr.o" -o "$T/$name"
+  "$T/$name" | tee "$T/$name.out"
+  rg -q 'all (checks )?passed' "$T/$name.out"
+done
+for suite in wmi sta dp ba; do
+  clang++ -std=c++20 -g -fsanitize=address,undefined -fno-omit-frame-pointer \
+    "${includes[@]}" "$W/tests/${suite}_host.cpp" "$T/WifiQrtr.o" -o "$T/$suite-sanitized"
+  UBSAN_OPTIONS=halt_on_error=1 "$T/$suite-sanitized"
+done
+WIFI_TESTS
+```
+
+预期 14 组普通测试和 WMI、STA、DP、BA 四组 ASan/UBSan 测试通过。优先看 `wmi_host.cpp` 的 `testVersionWait`、`testSrngLimitsAndRetry`、`testHttTargetAttachSequence`、`testLevel6RxSelectionReplay`、`testKiwiSingleMacHtt`、`testKiwiRuntimeDbs`、`testKiwiInitReplay`、`testKiwiInitW54AndPdevRoutes`、`testStationDp`，`dp_host.cpp` 的 `testKiwiRx`、`testRxSelectionAndLayoutPairing`、`testRepostBoundary`、`testKiwiReoGeometryAndPostRepostScope`，以及 `sta_host.cpp` 的 `testStartResponseWindow`、`testTargetSync`。
+
+### 3. 修改驱动后构建内核集合
+
+本机已有 Docker、`../muyu-inputs` 和 `../muyu-build` 缓存。构建会更新共享输出目录，请先确认没有其他 agent 同时构建。仅改文档时无需重建。以下操作只生成本地内核集合，不制作启动镜像或写入平板。
+
+```sh
+python3 tools/build collection --output ../muyu-build --inputs ../muyu-inputs --persistent-data
+rg 'PianoWifi' ../muyu-build/collection-persistent.log
+shasum -a 256 ../muyu-build/kernelcollection-persistent.bin
+```
+
+先检查构建退出码为 0。交接基线为 `78 entries and 321 private segments`、`all requested bundles present`，`PianoWifi` 和 `PianoWifiEthernet` 均已链接，虚表检查为 `0 problem slots`。旧文件可能仍在输出目录，不能只看文件是否存在。每轮另建目录保存构建日志、测试结果、集合及哈希，保留之前的基线。
+
+Boot 58A/B/C 已实机验证的 **P0/P1 持久内核集合**（含 Kiwi REO QDESC 修复、`hwcc=0` 默认值、`piano-wifi-wmiinit-ext` 与 `WMI 0x5021` 开关）归档为 `../muyu-build/kiwi-p0-reodsc-wmi-offline/`（`kernelcollection-persistent.bin` SHA-256 `34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743`），对应 Boot 58A 归档 `../muyu-build/boot58a/`（`esp.img` `2eb2d112...`、`BOOT.BIN` `261550e6...`）、Boot 58B 归档 `../muyu-build/boot58b/`（`esp.img` `3a9273a1...`、`BOOT.BIN` `b5059ca4...`）与 Boot 58C 归档 `../muyu-build/boot58c/`（`esp.img` `fd879a62...`、`BOOT.BIN` `4d069e3a...`，亦为当前平板 `macos_esp` 所刷镜像）。此前最近一份 **Stage A+B 持久内核集合**归档为 `../muyu-build/kiwi-rxdma-stageab-offline/`（SHA-256 `1f497b2a60431cd419346a509d71a2c9799f6cf7a29f24dc8accacb32550570a`），对应 Boot 57 归档 `../muyu-build/boot57/`（`esp.img` `8dac8acb...`、`BOOT.BIN` `9da898c6...`）。更早 Boot 54–56 实机使用的旧归档为 `../muyu-build/kiwi-w53-rxsel-offline/`（`75799dcf55f105d2c856a07329fa220baa1bb256d3420ac1d9694a5b1b2db53a`），对应 `../muyu-build/boot54/`（`esp.img` `b1c0b74a...`）、`../muyu-build/boot55/`（`esp.img` `33da7bc4...`）与 `../muyu-build/boot56/`（`esp.img` `59fb2c0b...`）。此值用于核对归档，修改源码后不要求得到相同哈希。
+
+## 代码与下一步
+
+下列文件均位于 [PianoWifi](drivers/soc/wifi/PianoWifi/) 下。每一步把原厂静态证据、移植代码、主机模拟和实机结果分开记录。
+
+| 优先级 | 源码入口 | 要回答的问题与完成条件 |
+| --- | --- | --- |
+| 1 | `WifiHtt.h::httBuildSrngSetup`、`WifiLink.h::sendPending` | **已完成静态核对**：原厂 `0x0b` 仅写 W0..W12（W13 未写），HAL 14/15/17 无运行时 INI 阈值覆盖（HAL 17 `512/1/128` -> W11 `0x00400002`、W12 `0x100`），HAL 字节序交换标志 bit 3..5 恒为 0；`rxdma1_enable=0` 下跳过 HAL 16/18/19 但每 MAC 配 HAL 17（`HTT 1`）。**待定**：固件是否要求 HAL 17 或 56 B 长度，以及与 Boot 51 异常的关系均未在实机证实。 |
+| 2 | `WifiDp.h::httBuildRxSelection`、`rxFrame`、`PianoWifi.cpp::level8Selection` | **已完成静态核对与主机回放**：Kiwi 走 `monitor_ops_1_0`（非 `2_0`），`dp_mon_register_feature_ops_1_0` 将可选回调置空，因此 `0x0c` 仅写 W0..W11、W16=0、W20=0，W12..W15、W17..W19 及 W21..W27（`+0x54..+0x6f`）在 Kiwi 上均未写；原厂在 `VDEV_CREATE`/`VDEV_START` 之前发 `0x0c`，移植版 Level 7 未发；272/400 B 构造与解析成对回放已过。**待定**：未知尾部不靠补零推断，是否需在 Level 7 发送 `0x0c` 或切换布局需单变量验证。 |
+| 3 | `WifiLink.h::linkPump`、`WifiDp.h::dpPoll`、`WifiHtt.h::httRefillFlush` | **已完成静态核对与主机回放**：PCI `0x1107` 走 `arch_id=1`，`cfg+0x224=0`（恒取 `dp_reo_dest_rings=8`、分片目的 0），IPA 占 `REO2SW4`（选择值 4、`0x44444444`），`~0x88` 掩码排除索引 3/7，因此**选择值 7 = `REO2SW5`（SRNG 5，R0 `0xa386c4`）**；原厂 20 位 cookie 含 0 位代际，仅凭 `in_use` 防重投前重复。移植版保留 `REO2SW1..4`、`IX2/IX3=0x11111111` 与 cookie 编码不变（`testKiwiReoGeometryAndPostRepostScope` 已验）。 |
+| 4 | `WifiWmi.h`、`WifiSta.h`、`PianoWifi.cpp::stationStartReport` | **已完成静态核对与主机回放**：全模块扫描证实 `tif_ops(+0x1678)` 恒 `NULL`（四个可选回调全跳过），多模式 EXT 下 `preferred_hw_mode` 保持 11，`W54` 在 `wma_rx_service_ready_event` 无条件写 **7**（移植版发 0）；`SET_CURRENT_COUNTRY`（`0xff→+0xe28→0`）与 WMA `PDEV_SET_PARAM`（`flag=0→+0xe00→0`）线值均为 0，与移植版一致；`0x5021`/`0x5019` 门控与编译默认值已核（`testKiwiInitW54AndPdevRoutes` 已验）。**待定**：`W54=7` 与 Level 7 `0x0c`/HAL 17 纳入单变量解耦实验矩阵。 |
+
+原厂核对入口在 [wifi-flow-audit.py](tools/wifi-flow-audit.py) 的 `check_srng_params`、`check_kiwi_selection`、`check_kiwi_monitor_and_target_attach`、`check_kiwi_reo_and_repost`、`check_kiwi_init_and_pdev_closure`、`check_lengths` 和 `check_pre_start`。先加能复现旧行为的测试，再改代码。主机测试只能证明给定输入下的行为。
+
+上表记录早期静态核查与历史待测项。Boot 54–59B 的测试结果见上方实机基线。未单独验证的运行时 MAC 配置、SPT 和影子表候选见流程核查。
+
+## 真机边界与交付
+
+- 当前交接任务默认离线。用户曾针对 Boot 45 允许备份校验后更新 `macos_esp` 并临时启动，曾允许在指定同名 2.4 GHz 热点上验证 802.11 关联。保留原授权的范围，交接文档本身不扩大授权。不要刷 Android 启动分区、切槽或改动其他分区。
+- 只有离线证据无法区分具体假设时再安排真机。先记下待验证假设、对照版本、唯一变量、预期观测、停止条件和回退办法。需更新 `macos_esp` 时先备份并校验。出现已知 BHI 标记就停止关联。不要放宽目标匹配或索取密码。
+- 私有模块、原始日志、设备身份和校准数据留在本机外部目录。共享交接材料只放源码、脚本、脱敏摘要和证据路径。
+- 回报时说明改了什么、哪些测试通过、哪些仍未证实。更新 [流程核查](docs/WIFI-MUYU-FLOW.md) 和 [进度台账](porting.toml)，新条目注明 `host-verified` 或 `device-verified`。下次实机的首个判据是异常窗口是否仍出现、目标帧是否到达、首个认证帧是否被传输层接受。关联和联网分别验证。
