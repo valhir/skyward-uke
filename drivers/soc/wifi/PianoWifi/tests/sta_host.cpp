@@ -1484,6 +1484,75 @@ static void testTargetSync()
   }
 }
 
+static void testQwzOrder()
+{
+  StaOptions opts = fastOptions();
+  opts.qwzOrder = true;
+  opts.authDelayMs = 500;
+  opts.stepMs = 1500;
+  const auto target = beacon(kAp24, kName, sizeof kName, true, false, kDot11CapEss | kDot11CapPrivacy);
+  auto start = [&](Model &m) {
+    m.networks();
+    m.begin(opts, false);
+    CHECK(staProbeTarget(m.sta, "t1a89542b4871119f416928c61c529225"));
+    for (unsigned n = 0; n < 3000 && !m.startFreq; ++n) m.turn();
+    CHECK(m.startFreq == 2437 && m.sta.step == kStaVdevStart && !m.peerCreated && m.tids.empty());
+    m.turn(8);
+  };
+  for (bool early : {false, true}) {
+    Model m;
+    start(m);
+    CHECK(staQwzPeerSetup(m.sta) && staPreAuthCheckDue(m.sta, m.now + 7, true));
+    if (early) m.frameUp(1, target, 2437);
+    m.turn(499);
+    CHECK(!m.peerCreated && m.tids.empty() && !m.sta.txQueued && bool(m.sta.syncMatched) == early);
+    CHECK(staPreAuthCheckDue(m.sta, m.now + 1, false));
+    m.turn(1);
+    CHECK(m.peerCreated && m.sta.peerCreated && m.sta.sentAt == m.sta.vdevStartedAt + 500);
+    for (unsigned i = 0; i < 1000 && staQwzPeerSetup(m.sta); ++i) m.turn();
+    CHECK(m.sta.peerMapped && m.tids.size() == kStaTids && m.authFrame.empty());
+    CHECK(m.sta.step == (early ? kStaAuth : kStaJoinSync));
+    if (!early) m.frameUp(1, target, 2437);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered && m.stopped && m.peerDeleted);
+    CHECK(m.startStreams.size() == 1 && m.authFreqs.size() == 1);
+  }
+  for (bool blocked : {false, true}) {
+    Model m;
+    start(m);
+    m.notSendLeft = 1;
+    m.turn(blocked ? 500 : 7);
+    CHECK(bool(m.sta.outLength) == blocked && !m.sta.peerCreated);
+    staStop(m.sta, m.now, 300);
+    CHECK(m.run() == kStaStopped && m.stopped && !m.peerCreated && !m.peerDeleted && !m.sta.txQueued);
+  }
+  {
+    Model m;
+    m.startStatus = 1;
+    start(m);
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrStartRefused);
+    CHECK(!m.peerCreated && !m.peerDeleted && m.tids.empty() && !m.sta.txQueued);
+  }
+  {
+    Model m;
+    start(m);
+    for (unsigned i = 0; i < 1000 && m.sta.step != kStaJoinSync; ++i) m.turn();
+    CHECK(m.sta.step == kStaJoinSync && staPreAuthCheckDue(m.sta, m.now, false));
+    m.frameUp(1, target, 2437);
+    m.turn(uint32_t(m.sta.vdevStartedAt + opts.stepMs + 1 - m.now));
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrTimeout && !m.sta.txQueued);
+    CHECK(m.sta.syncRx.result[kSyncOutsideWindow] == 1 && m.stopped && m.peerDeleted);
+  }
+  for (bool map : {false, true}) {
+    Model m;
+    opts.flags = map ? kStaFlagPeerMap : 0;
+    opts.authDelayMs = 0;
+    start(m);
+    m.frameUp(1, target, 2437);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered && m.sta.peerMapped == map);
+    CHECK(m.startStreams.size() == 1 && m.tids.empty() && m.commands[0] == kWmiCmdVdevStart);
+  }
+}
+
 static void testAuthDelay()
 {
   Model m;
@@ -1572,6 +1641,7 @@ int main()
   testBlockedTeardown();
   testStartResponseWindow();
   testTargetSync();
+  testQwzOrder();
   testAuthDelay();
   testUserStopCycles();
   testFrames();

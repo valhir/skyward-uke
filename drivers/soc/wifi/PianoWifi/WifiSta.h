@@ -4,7 +4,8 @@
 // steps with a clock, exactly as WifiLink.h's (host tests: tests/sta_host.cpp, against a firmware model). New code for this
 // repository; the messages are WifiAssoc.h's, the frames WifiDot11.h's.
 //
-// The steps, each with its own deadline:
+// The steps, each with its own deadline. In the opt-in qwz probe, 708 precedes 705-707.
+// Target synchronization then runs from START_RESP through peer setup and, if needed, 718.
 //   701 the join profile          <- machdep.piano_wifi_join (the owner hands it in: staSetProfile)
 //   702 the network               -- the profile's network out of the scan list: the strongest of its access points, a 5 GHz
 //                                    one first (the profile's access point when it names one)
@@ -181,6 +182,7 @@ inline const char *staDisconnectName(uint32_t kind)
 struct StaOptions {
   bool exactBssid = false;   // diagnostic association must never fall back to a different AP
   bool waitForJoinFrame = false;
+  bool qwzOrder = false;              // OpenBSD qwz_auth: start the VDEV before creating its BSS peer
   uint32_t flags = kStaFlagsDefault;
   uint32_t vdevId = 0;
   WmiVdevNss vdevNss;                 // per-band counts accepted at VDEV_CREATE
@@ -755,7 +757,26 @@ inline void resetJoin(Sta &s)
   s.teardownWait = 0;
 }
 
-// The next candidate after one that failed (its teardown done): the join again from its peer.
+inline void beginCandidateSetup(Sta &s, uint64_t nowMs)
+{
+  enter(s, s.options.qwzOrder ? kStaVdevStart : kStaPeerCreate, nowMs, s.options.stepMs);
+}
+
+inline void awaitAuthentication(Sta &s, uint64_t nowMs)
+{
+  if (s.options.waitForJoinFrame && !s.syncMatched)
+    enter(s, kStaJoinSync, nowMs, s.options.stepMs);
+  else
+    enter(s, kStaAuth, nowMs, s.options.frameWaitMs + s.options.authDelayMs);
+}
+
+inline void afterPeerSetup(Sta &s, uint64_t nowMs)
+{
+  if (s.options.qwzOrder) awaitAuthentication(s, nowMs);
+  else enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+}
+
+// The next candidate after the previous one's teardown.
 inline void advanceCandidate(Sta &s, uint64_t nowMs)
 {
   const uint32_t oldNss = s.options.vdevNss.forBand(s.choice.band5);
@@ -773,7 +794,7 @@ inline void advanceCandidate(Sta &s, uint64_t nowMs)
   if ((s.options.flags & kStaFlagParams) && oldNss != s.options.vdevNss.forBand(s.choice.band5)) {
     s.refreshNss = true;
     enter(s, kStaParams, nowMs, s.options.stepMs);
-  } else enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
+  } else beginCandidateSetup(s, nowMs);
 }
 
 // A failure of this candidate (no answer, a refusal): with bit 10 and another candidate left, its pieces are taken down and the
@@ -921,11 +942,19 @@ inline bool staProbeTarget(Sta &s, const char *target)
   return false;
 }
 
+inline bool staQwzPeerSetup(const Sta &s)
+{
+  return s.options.qwzOrder && s.vdevStarted &&
+         (s.step == kStaPeerCreate || s.step == kStaPeerMap || s.step == kStaPeerData);
+}
+
 inline bool staPreAuthCheckDue(const Sta &s, uint64_t nowMs, bool scheduled)
 {
   // A frame built but waiting for WMI credit still needs the pre-submit health check.
   if (!s.vdevStarted || s.txQueued || s.stopAsked) return false;
-  if (s.step == kStaJoinSync) return scheduled;
+  if (staQwzPeerSetup(s))
+    return scheduled || nowMs >= s.vdevStartedAt + s.options.authDelayMs;
+  if (s.step == kStaJoinSync) return scheduled || s.options.qwzOrder;
   return s.step == kStaAuth && (scheduled || nowMs >= s.pace || s.outLength);
 }
 
@@ -939,6 +968,8 @@ inline void staSent(Sta &s, uint64_t nowMs)
       if (s.outStep == kStaAuth || s.outStep == kStaAssoc)
         s.deadline = nowMs + uint64_t(s.options.frameWaitMs) * (s.outStep == kStaAuth ? 1u : 2u);
     }
+    // A blocked PEER_CREATE can be cancelled while the VDEV is already running.
+    if (cmd == kWmiCmdPeerCreate && s.outStep == kStaPeerCreate) s.peerCreated = true;
     if (cmd == kWmiCmdVdevStart && s.outStep == kStaVdevStart) {
       s.vdevStartSent = true;
       s.deadline = nowMs + s.options.stepMs;
@@ -1077,9 +1108,12 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     s.vdevStartedAt = nowMs;
     s.tries = 0;
     s.frameOut = false;
-    if (s.options.authDelayMs && s.pace < nowMs + s.options.authDelayMs) s.pace = nowMs + s.options.authDelayMs;
-    if (s.options.waitForJoinFrame) enter(s, kStaJoinSync, nowMs, s.options.stepMs);
-    else enter(s, kStaAuth, nowMs, s.options.frameWaitMs + s.options.authDelayMs);
+    if (s.options.qwzOrder) {
+      enter(s, kStaPeerCreate, nowMs, s.options.stepMs + s.options.authDelayMs);
+    } else {
+      if (s.options.authDelayMs && s.pace < nowMs + s.options.authDelayMs) s.pace = nowMs + s.options.authDelayMs;
+      awaitAuthentication(s, nowMs);
+    }
     return true;
   }
   case kWmiEvtMgmtTxCompletion: {
@@ -1090,8 +1124,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
   case kWmiEvtMgmtRx: {
     WmiMgmtRx rx;
     const bool parsed = wmiParseMgmtRx(rx, payload, length);
-    const bool waiting = s.step == kStaJoinSync && s.choice.found;
-    const bool inWindow = nowMs >= s.vdevStartedAt && nowMs <= s.deadline;
+    // Latch a valid early beacon without skipping the peer map or any REO commands.
+    const bool waiting = s.choice.found && !s.syncMatched &&
+                         (s.step == kStaJoinSync || (staQwzPeerSetup(s) && s.options.waitForJoinFrame));
+    const bool inWindow = nowMs >= s.vdevStartedAt && nowMs <= s.vdevStartedAt + s.options.stepMs;
     StaSyncResult result = kSyncOtherMgmt;
     if (waiting) {
       StaSyncRx &stats = s.syncRx;
@@ -1113,7 +1149,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       if (result == kSyncMatched) {
         s.syncMatched = rx.frame[0];
         say(s, kStaRepJoinSync, s.syncMatched, uint32_t(nowMs - s.vdevStartedAt));
-        enter(s, kStaAuth, nowMs, s.options.frameWaitMs + s.options.authDelayMs);
+        if (s.step == kStaJoinSync) awaitAuthentication(s, nowMs);
       }
       return false;   // keep the scan list's normal processing of this event
     }
@@ -1345,7 +1381,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
       s.paramsSent = 0;
       enter(s, kStaParams, nowMs, s.options.stepMs * 2);
     } else {
-      enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
+      beginCandidateSetup(s, nowMs);
     }
     break;
   }
@@ -1368,10 +1404,10 @@ inline int staRun(Sta &s, uint64_t nowMs)
       else ++s.paramsSent;
       break;
     }
-    enter(s, kStaPeerCreate, nowMs, s.options.stepMs);
+    beginCandidateSetup(s, nowMs);
     break;
   case kStaPeerCreate:
-    if (!paced) break;
+    if (!paced || (s.options.qwzOrder && nowMs < s.vdevStartedAt + s.options.authDelayMs)) break;
     if (!s.peerCreated) {
       const uint32_t vdev = s.options.vdevId;
       const uint8_t *peer = s.bssid;
@@ -1379,12 +1415,11 @@ inline int staRun(Sta &s, uint64_t nowMs)
         fail(s, kStaErrBuild, nowMs);
         break;
       }
-      s.peerCreated = true;   // from here the teardown deletes it
       break;
     }
     if ((s.options.flags & kStaFlagPeerMap) && s.env.htt) enter(s, kStaPeerMap, nowMs, s.options.stepMs);
     else if (s.options.flags & kStaFlagPeerData) enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
-    else enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+    else afterPeerSetup(s, nowMs);
     break;
   case kStaPeerMap: {
     const HttPeerMap *p = s.env.htt ? httPeerMapOf(*s.env.htt, s.options.vdevId, s.bssid) : nullptr;
@@ -1398,7 +1433,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
         say(s, kStaRepPeerMap, 0xffffffffu, 0xffffffffu);   // not named in time: the join goes on (the log says so)
       }
       if (s.options.flags & kStaFlagPeerData) enter(s, kStaPeerData, nowMs, s.options.stepMs * 3);
-      else enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+      else afterPeerSetup(s, nowMs);
     }
     break;
   }
@@ -1427,7 +1462,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
       ++s.tidsSent;
       break;
     }
-    enter(s, kStaVdevStart, nowMs, s.options.stepMs);
+    afterPeerSetup(s, nowMs);
     break;
   }
   case kStaVdevStart:
@@ -1457,7 +1492,7 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (nowMs > s.deadline) fail(s, kStaErrTimeout, nowMs);
     break;
   case kStaJoinSync:
-    if (nowMs > s.deadline) {
+    if (nowMs > s.vdevStartedAt + s.options.stepMs) {
       say(s, kStaRepJoinSync, 0, uint32_t(nowMs - s.vdevStartedAt));
       failCandidate(s, kStaErrTimeout, nowMs);
     }

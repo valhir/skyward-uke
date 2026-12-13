@@ -4995,12 +4995,13 @@ static __attribute__((noinline)) void stationSyncReport()
 void staNote(void *, int step, const char *what)
 {
   if (gArgs.l7Probe) {
-    if (step == kStaJoinSync) {
+    const bool syncing = step == kStaJoinSync || staQwzPeerSetup(gSta);
+    if (syncing && !gSyncCounting) {
       gSyncMgmtStart = gLink.mgmtEvents;
       gLink.startTrace.begin(gSta.vdevStartedAt);
       gSyncCounting = true;
-    } else if (gSyncCounting) stationSyncReport();
-    if (step != kStaJoinSync && step != kStaAuth) gLink.startTrace.beforeAuth = false;
+    } else if (!syncing && gSyncCounting) stationSyncReport();
+    if (!syncing && step != kStaAuth) gLink.startTrace.beforeAuth = false;
   }
   piano_wifi_stage = step;
   note("step %d: %s", step, what);
@@ -6998,6 +6999,8 @@ int level7(IOService *owner)
   o.stepMs = gArgs.l7step;
   o.frameWaitMs = gArgs.l7frame;
   if (gArgs.l7Probe && bootArg("piano-wifi-authdelay", 0) == 1) o.authDelayMs = 500;
+  o.qwzOrder = gArgs.l7Probe && bootArg("piano-wifi-qwz", 0) == 1;
+  if (o.qwzOrder) note("level 7: qwz order, VDEV first, peer delay %u ms after START_RESP", o.authDelayMs);
   o.frameTries = gArgs.l7tries;
   o.holdMs = gArgs.l7hold;
   o.rescans = gArgs.l7scans;
@@ -7277,7 +7280,7 @@ int level7(IOService *owner)
         const uint32_t d2 = barRd(nullptr, gBoot.bhi + kBhiErrDbg2);
         const uint32_t d3 = barRd(nullptr, gBoot.bhi + kBhiErrDbg3);
         const bool asserted = d2 == 0x014fbff9u && d3 == 0x4d8u;
-        if (scheduled || !txWaiting || asserted)
+        if (scheduled || (!txWaiting && gSta.step == kStaAuth) || asserted)
           note("level 7: VDEV +%u ms before TX BHI %08x/%08x events %u last %#x diag %u mgmt %u DP %u",
                unsigned(now - gSta.vdevStartedAt), d2, d3, gLink.events, gLink.lastEvent, gLink.startTrace.diag.count,
                gLink.mgmtEvents - gSyncMgmtStart, gLink.stationEntries);
@@ -7332,8 +7335,12 @@ int level7(IOService *owner)
         logBhiErr("level 7 TX", gBoot.bhi);
       }
       txWaiting = rc == 0;
-      if (rc == 1) staSent(gSta, now);
-      else if (rc == 0) ++sendWaits;
+      if (rc == 1) {
+        staSent(gSta, now);
+        if (gSta.options.qwzOrder && gSta.lastCommandStep == kStaPeerCreate)
+          note("level 7: qwz PEER_CREATE sent at VDEV +%u ms, target sync %u",
+               unsigned(now - gSta.vdevStartedAt), gSta.syncMatched);
+      } else if (rc == 0) ++sendWaits;
       else {
         why = "the copy engine refused a command";
         break;
