@@ -69,7 +69,7 @@ static void fillRx(HttRx &rx, uint32_t cookie, const std::vector<uint8_t> &frame
 
 // One REO destination entry naming refill buffer `cookie` (its address as the refill ring gave it, or a wrong one).
 static void reoEntry(Dp &dp, uint32_t slot, uint64_t bus, uint32_t cookie, uint32_t length, uint32_t msdu = kDpMsduFirst | kDpMsduLast,
-                     uint32_t info0 = 0)
+                     uint32_t info0 = kDpReoPushRoutingInstruction << kDpReoPushShift)
 {
   uint8_t *e = dp.reo.va + slot * dp.reo.words * 4;
   std::memset(e, 0, dp.reo.words * 4);
@@ -279,6 +279,7 @@ static void testReoDestinations(Arena &arena, HttRx &rx, Dp &dp, bool shadowed)
     put32(e, uint32_t(rx.refillBus[cookie]));
     put32(e + 4, uint32_t(rx.refillBus[cookie] >> 32) | (6u << 8) | (cookie << 12));
     put32(e + 16, 3u | (64u << 3));
+    put32(e + 28, kDpReoPushRoutingInstruction << kDpReoPushShift);
     *r.theirs = ((slot + 1) % 2048) * 8;
   };
   unsigned cookie = 0;
@@ -374,7 +375,9 @@ static void testRepostBoundary(Arena &arena, HttRx &rx, Dp &dp, const ChipIo &io
     uint8_t *entry = ring.va + slot * ring.words * 4;
     put32(entry, uint32_t(rx.refillBus[cookie]));
     put32(entry + 4, uint32_t(rx.refillBus[cookie] >> 32) | (6u << 8) | (cookie << 12));
+    put32(entry + 8, kDpRelSrcRxdma);
     put32(entry + 16, 3u | (64u << 3));
+    put32(entry + 28, kDpReoPushRoutingInstruction << kDpReoPushShift);
     *ring.theirs = (slot + 1) % ring.entries * ring.words;
   };
   // The first and 65th entries straddle the poll budget and the ring end. Other slots are empty descriptors.
@@ -476,6 +479,7 @@ static void testKiwiReoGeometryAndPostRepostScope(Arena &arena, HttRx &rx, Dp &d
     put32(entry, uint32_t(rx.refillBus[c]));
     put32(entry + 4, uint32_t(rx.refillBus[c] >> 32) | (6u << 8) | (c << 12));
     put32(entry + 16, 3u | (74u << 3));
+    put32(entry + 28, kDpReoPushRoutingInstruction << kDpReoPushShift);
     *ring.theirs = ((slot + 1) % ring.entries) * ring.words;
   };
 
@@ -547,11 +551,11 @@ static void testCookieConversion(Arena &arena, HttRx &rx)
     const uint32_t posted = rx.refillPosted;
     CHECK(dpPoll(dp, io, deliver) == 3 && delivered == 3 && rx.refillPosted == posted + 3);
     CHECK(dp.st.ccReoMatch == 1 && dp.st.ccReoZero == 1 && dp.st.ccReoMismatch == 1);
-    // no push reason: nothing to read, nothing counted
+    // no push reason: HWCC words unread, and push_reason=0 is filtered rather than delivered while buffer ownership returns
     fillRx(rx, 2003, ethFrame(0x0800, 60, 9), 0);
-    reoEntry(dp, 3, rx.refillBus[2003], 2003, 74);
+    reoEntry(dp, 3, rx.refillBus[2003], 2003, 74, kDpMsduFirst | kDpMsduLast, 0);
     *dp.reo.theirs = 4 * dp.reo.words;
-    CHECK(dpPoll(dp, io, deliver) == 1 && delivered == 4);
+    CHECK(dpPoll(dp, io, deliver) == 1 && delivered == 3 && dp.st.rxPushReasonFiltered == 1 && dp.st.rxRecycled == 4);
     CHECK(dp.st.ccReoMatch == 1 && dp.st.ccReoZero == 1 && dp.st.ccReoMismatch == 1);
   }
 
@@ -563,11 +567,11 @@ static void testCookieConversion(Arena &arena, HttRx &rx)
     std::memset(e, 0, 2 * dp.rel3.words * 4);
     put32(e, uint32_t(tagged(2010)));
     put32(e + 4, uint32_t(tagged(2010) >> 32));
-    put32(e + 8, kDpRelSrcReo | kDpWbmRxCcDone);   // no queue for the frame: delivered, as an unconverted one is
+    put32(e + 8, kDpRelSrcReo | kDpWbmRxCcDone | (kRxBufRbmSw1 << kDpWbmRxCcRbmShift));   // no queue: delivered
     e += dp.rel3.words * 4;
     put32(e, 2011);
     put32(e + 4, 0x1234u);
-    put32(e + 8, kDpRelSrcReo | kDpWbmRxCcDone);
+    put32(e + 8, kDpRelSrcReo | kDpWbmRxCcDone | (kRxBufRbmSw1 << kDpWbmRxCcRbmShift));
     *dp.rel3.theirs = 2 * dp.rel3.words;
     const uint32_t posted = rx.refillPosted, got = delivered;
     CHECK(dpPoll(dp, io, deliver) == 2);
@@ -900,6 +904,11 @@ int main()
     CHECK(dpPoll(dp, io, deliver) == 3);
     CHECK(dp.st.excEntries == 4 && dp.st.excLinks == 1 && dp.st.excLinkForeign == 1);
     CHECK(dp.st.excBufRecycled == 3 && rx.refillPosted == posted + 3);
+    CHECK(dp.st.excLinksReturned == 1 && !dp.st.excLinksRelMsdu && dp.sw2wbm.ours == 1 && chip.regs[kDpSw2WbmR2] == 8);
+    CHECK(get32(dp.sw2wbm.va) == uint32_t(bus));
+    CHECK(get32(dp.sw2wbm.va + 4) == ((uint32_t(bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | index << 12));
+    CHECK(get32(dp.sw2wbm.va + 8) ==
+          (kDpRelSrcSw | (kDpWbmRelBmActPutInIdle << kDpWbmRelBmActShift) | (kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift)));
   }
 
   // ---- the peer map's search entry (the second and third forms) and the first form's none
@@ -1130,6 +1139,150 @@ int main()
   testRepostBoundary(arena, rx, dp, io);
   testKiwiReoGeometryAndPostRepostScope(arena, rx, dp);
   testCookieConversion(arena, rx);
+
+  // Paired OpenBSD qwz 68 B HTT 0x0c + 400 B RxLayout::Port unpack (L3 pad 0..2, Ethernet & EAPOL).
+  {
+    uint8_t sel[128];
+    for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+      std::memset(sel, 0xa5, sizeof sel);
+      CHECK(httBuildRxSelectionQwz(sel, 67, radio) == 0);
+      CHECK(httBuildRxSelectionForMode(sel, sizeof sel, radio, HttRxSelMode::Qwz68) == 68);
+      CHECK(get32(sel) == (kHttMsgRxRingSelectionCfg | ((radio + 1u) << 8) | (kHttRingRxdmaHostBuf << 16) | kHttRxSelOffsetValid));
+      CHECK(get32(sel + 4) == kRxBufferBytes);
+      CHECK(get32(sel + 16) == kHttRxSelCtrlBar);
+      CHECK(get32(sel + 20) == (kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull));
+      CHECK(get32(sel + 24) == kHttRxSelTlvs);
+      CHECK(get32(sel + 28) == 0x01100190u);
+      CHECK(get32(sel + 32) == 0x00900000u);
+      CHECK(get32(sel + 36) == 0u && get32(sel + 64) == 0u && sel[68] == 0xa5);
+    }
+    CHECK(httBuildRxSelectionQwz(sel, sizeof sel, 2) == 0 && httBuildRxSelectionQwz(nullptr, sizeof sel, 0) == 0);
+    CHECK(rxLayoutForSelectionMode(HttRxSelMode::Qwz68) == RxLayout::Port);
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx, rxLayoutForSelectionMode(HttRxSelMode::Qwz68)));
+    httFill(rx);
+    dpProgram(dp, io);
+    rx.ring[kHttRefill].announced = true;
+    *rx.ring[kHttRefill].tail = 8 * rx.ring[kHttRefill].entryWords;
+    for (unsigned pad = 0; pad <= 2; ++pad) {
+      const auto f = (pad == 2) ? ethFrame(kEtherTypeEapol, 72, 0x3a) : ethFrame(0x0800, 60 + pad, uint8_t(0x10 + pad));
+      fillRx(rx, pad, f, pad);
+      reoEntry(dp, pad, rx.refillBus[pad], pad, uint32_t(f.size()));
+    }
+    *dp.reo.theirs = 3 * dp.reo.words;
+    unsigned gotEth = 0, gotEapol = 0;
+    CHECK(dpPoll(dp, io, [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+      if (kind == kDpRxEapol) ++gotEapol;
+      else ++gotEth;
+      CHECK(length >= 14 && (frame - rx.refillVa[gotEth + gotEapol - 1]) == int(400u + (gotEth + gotEapol - 1)));
+    }) == 3);
+    CHECK(gotEth == 2 && gotEapol == 1 && dp.st.rxRecycled == 3);
+  }
+
+  // REO push-reason filter, REO exception link return (PUT_IN_IDLE, REL_MSDU, SW2WBM full/wrap), and WBM validation.
+  {
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+    httFill(rx);
+    dpProgram(dp, io);
+    rx.ring[kHttRefill].announced = true;
+    *rx.ring[kHttRefill].tail = 128 * rx.ring[kHttRefill].entryWords;
+    std::vector<uint32_t> kinds;
+    auto sink = [&](uint32_t kind, const uint8_t *, uint32_t) { kinds.push_back(kind); };
+
+    // REO DST: push_reason 0 reclaims ownership but never delivers; push_reason 1 delivers.
+    fillRx(rx, 0, ethFrame(0x0800, 60, 1), 0);
+    fillRx(rx, 1, ethFrame(0x0800, 60, 2), 0);
+    reoEntry(dp, 0, rx.refillBus[0], 0, 74, kDpMsduFirst | kDpMsduLast, kDpReoPushErrDetected << kDpReoPushShift);
+    reoEntry(dp, 1, rx.refillBus[1], 1, 74, kDpMsduFirst | kDpMsduLast, kDpReoPushRoutingInstruction << kDpReoPushShift);
+    *dp.reo.theirs = 2 * dp.reo.words;
+    CHECK(dpPoll(dp, io, sink) == 2 && kinds.size() == 1 && dp.st.rxPushReasonFiltered == 1 && dp.st.rxRecycled == 2);
+
+    // REO exception: owned link with foreign MSDU RBM returns REL_MSDU without reclaiming foreign buffers;
+    // SW2WBM backpressure pauses before consuming owned link entries and resumes after tail advances across wrap.
+    {
+      const uint32_t foreignIdx = 2;
+      uint8_t *flink = dp.linkVa + foreignIdx * kDpLinkDescBytes;
+      std::memset(flink, 0, kDpLinkDescBytes);
+      put32(flink + kDpLinkMsduAt, uint32_t(rx.refillBus[2]));
+      put32(flink + kDpLinkMsduAt + 4, (uint32_t(rx.refillBus[2] >> 32) & 0xffu) | 2u << 8 | 2u << 12);
+      uint8_t *e = dp.reoExc.va;
+      const uint64_t fbus = dp.linkBus + foreignIdx * kDpLinkDescBytes;
+      put32(e, uint32_t(fbus));
+      put32(e + 4, (uint32_t(fbus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | foreignIdx << 12);
+      put32(e + 28, kDpReoBufTypeLinkDesc);
+      *dp.reoExc.theirs = dp.reoExc.words;
+      const uint32_t posted0 = rx.refillPosted;
+      CHECK(dpPoll(dp, io, sink) == 1 && dp.st.excLinks == 1 && dp.st.excLinksReturned == 1 &&
+            dp.st.excLinksRelMsdu == 1 && rx.refillPosted == posted0);
+      CHECK(get32(dp.sw2wbm.va + 8) ==
+            (kDpRelSrcSw | (kDpWbmRelBmActRelMsdu << kDpWbmRelBmActShift) | (kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift)));
+
+      // Position SW2WBM near wrap with only 1 free slot, enqueue 2 owned 6-MSDU links (with duplicate/held rejection).
+      dp.sw2wbm.ours = dp.sw2wbm.entries - 2;
+      *dp.sw2wbm.theirs = ((dp.sw2wbm.ours + 2) % dp.sw2wbm.entries) * dp.sw2wbm.words;   // 1 free slot before tail
+      for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t idx = 3 + k;
+        uint8_t *link = dp.linkVa + idx * kDpLinkDescBytes;
+        std::memset(link, 0, kDpLinkDescBytes);
+        for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+          const uint32_t c = 10 + k * kDpMsdusPerLink + (m == 5 && k == 0 ? 0 : m);   // k=0 slot 5 duplicates slot 0
+          uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+          put32(info, uint32_t(rx.refillBus[c]));
+          put32(info + 4, (uint32_t(rx.refillBus[c] >> 32) & 0xffu) | kDpRbmSw1 << 8 | c << 12);
+        }
+        uint8_t *ex = dp.reoExc.va + (dp.reoExc.ours + k) * dp.reoExc.words * 4;
+        const uint64_t lbus = dp.linkBus + idx * kDpLinkDescBytes;
+        put32(ex, uint32_t(lbus));
+        put32(ex + 4, (uint32_t(lbus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | idx << 12);
+        put32(ex + 28, kDpReoBufTypeLinkDesc);
+      }
+      *dp.reoExc.theirs = (dp.reoExc.ours + 2) * dp.reoExc.words;
+      const uint32_t posted1 = rx.refillPosted;
+      CHECK(dpPoll(dp, io, sink) == 1 && dp.st.excSw2WbmFull == 1 && dp.st.excLinksReturned == 2);
+      CHECK(dp.st.excBufRecycled == 5 && dp.st.rxHeldDuplicates == 1 && rx.refillPosted == posted1 + 5);
+      CHECK(dp.sw2wbm.ours == dp.sw2wbm.entries - 1);
+      // Advance SW2WBM tail across wrap; remaining link drains into slot 63 and wraps ours to 0.
+      *dp.sw2wbm.theirs = dp.sw2wbm.ours * dp.sw2wbm.words;
+      CHECK(dpPoll(dp, io, sink) == 1 && dp.st.excLinksReturned == 3 && dp.st.excBufRecycled == 11);
+      CHECK(dp.sw2wbm.ours == 0 && rx.refillPosted == posted1 + 11);
+    }
+
+    // WBM2SW3: reject bad descriptor type (MSDU_LINK), bad source (TQM/FW/SW), and bad RBM (0/1) on both unconverted and CC.
+    {
+      const uint32_t badCases[][2] = {
+          // {info1_rbm_cookie, info0}
+          {(kDpRbmSw1 << 8) | (30u << 12), kDpRelSrcRxdma | (kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift)},
+          {(kDpRbmSw1 << 8) | (31u << 12), kDpRelSrcTqm},
+          {(kDpRbmSw1 << 8) | (32u << 12), kDpRelSrcFw},
+          {(kDpRbmSw1 << 8) | (33u << 12), kDpRelSrcSw},
+          {(0u << 8) | (34u << 12), kDpRelSrcRxdma},
+          {(kDpRbmIdleDescDev0 << 8) | (35u << 12), kDpRelSrcReo},
+          {(0u << 8) | (36u << 12), kDpRelSrcReo | kDpWbmRxCcDone | (1u << kDpWbmRxCcRbmShift)},
+      };
+      const uint32_t n = uint32_t(sizeof badCases / sizeof badCases[0]);
+      const uint32_t baseSlot = dp.rel3.ours;
+      for (uint32_t i = 0; i < n; ++i) {
+        uint8_t *e = dp.rel3.va + ((baseSlot + i) % dp.rel3.entries) * dp.rel3.words * 4;
+        std::memset(e, 0, dp.rel3.words * 4);
+        const uint32_t c = 30u + i;
+        if (badCases[i][1] & kDpWbmRxCcDone) {
+          const uint64_t tag = uint64_t(kDpSptVaTag) << 32 | c;
+          put32(e, uint32_t(tag));
+          put32(e + 4, uint32_t(tag >> 32));
+        } else {
+          put32(e, uint32_t(rx.refillBus[c]));
+          put32(e + 4, (uint32_t(rx.refillBus[c] >> 32) & 0xffu) | badCases[i][0]);
+        }
+        put32(e + 8, badCases[i][1]);
+      }
+      *dp.rel3.theirs = ((baseSlot + n) % dp.rel3.entries) * dp.rel3.words;
+      const uint32_t posted2 = rx.refillPosted, relBefore = dp.st.relRecycled;
+      CHECK(dpPoll(dp, io, sink) == n && rx.refillPosted == posted2 && dp.st.relRecycled == relBefore);
+      CHECK(dp.st.relBadDescType == 1 && dp.st.relBadSource == 3 && dp.st.relBadRbm == 3 && dp.st.relOther == n);
+      for (uint32_t i = 0; i < n; ++i) CHECK(!rx.held[30u + i]);
+    }
+  }
   // ---- NAPI budget (64 entries per poll) and dpTrafficPending across full-ring bursts
   {
     arena.used = 0;

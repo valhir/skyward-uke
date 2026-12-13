@@ -86,7 +86,10 @@ struct DpStats {
            rxMulti = 0, rxNotEthernet = 0, rxTooLong = 0, rxLinkDesc = 0, rxRecycled = 0, rxRecycleFull = 0;
   uint32_t excEntries = 0, relEntries = 0, relRecycled = 0, relOther = 0, relDelivered = 0;
   uint32_t rxHeldDuplicates = 0, rxBeforeRepost = 0, rxRbm4 = 0, rxRbm6 = 0, rxRbm8 = 0, rxRbmOther = 0;
+  uint32_t rxPushReasonFiltered = 0;
   uint32_t excLinks = 0, excBufRecycled = 0, excBufOther = 0, excLinkForeign = 0;   // the exception ring's buffers taken back
+  uint32_t excLinksReturned = 0, excLinksRelMsdu = 0, excSw2WbmFull = 0;
+  uint32_t relBadDescType = 0, relBadSource = 0, relBadRbm = 0;
   // hardware cookie conversion: the REO entries' converted value against the cookie, the converted releases and completions
   uint32_t ccReoMatch = 0, ccReoZero = 0, ccReoMismatch = 0, relCcConverted = 0, relCcBadVa = 0, txCcConverted = 0;
   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
@@ -246,6 +249,24 @@ inline uint32_t pending(const CeRing &r)
 {
   const uint32_t head = slotOf(r, load(r.theirs));
   return head >= r.ours ? head - r.ours : r.entries - r.ours + head;
+}
+
+inline uint32_t srcFree(const CeRing &r)
+{
+  if (!r.entries || !r.words) return 0;
+  const uint32_t tail = slotOf(r, load(r.theirs));
+  const uint32_t used = (r.ours + r.entries - tail) % r.entries;
+  return r.entries - 1 - used;
+}
+
+inline void returnLinkDesc(Dp &dp, const uint8_t *reoEntry, uint32_t action)
+{
+  CeRing &wbm = dp.sw2wbm;
+  uint8_t *dst = wbm.va + wbm.ours * wbm.words * 4;
+  for (uint32_t i = 0; i < wbm.words * 4; ++i) dst[i] = i < 8 ? reoEntry[i] : 0;
+  put32(dst + 8, kDpRelSrcSw | (action & 0x7u) << kDpWbmRelBmActShift |
+                     kDpWbmRelDescTypeMsduLink << kDpWbmRelDescTypeShift);
+  wbm.ours = (wbm.ours + 1) % wbm.entries;
 }
 
 // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
@@ -649,12 +670,32 @@ inline uint32_t httBuildRxSelectionMonStatusKiwi(uint8_t *at, uint32_t capacity,
   return bytes;
 }
 
+// OpenBSD qwz WCN7850 17-word (68 B) HTT 0x0c selection: 400 B packet offset, 272 B header offset,
+// BAR + MCAST/UCAST/NULL, no RX_MON flag and no drop-threshold word (piano-wifi-l6rxsel=4).
+inline uint32_t httBuildRxSelectionQwz(uint8_t *at, uint32_t capacity, uint32_t radio)
+{
+  using namespace dpdetail;
+  const uint32_t bytes = kHttRxSelectionQwzWords * 4;
+  if (!at || capacity < bytes || radio >= kRxRadios) return 0;
+  for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
+  put32(at + 0, kHttMsgRxRingSelectionCfg | ((radio + 1) & 0xffu) << 8 | kHttRingRxdmaHostBuf << 16 | kHttRxSelOffsetValid);
+  put32(at + 4, kRxBufferBytes & 0xffffu);
+  put32(at + 4 * 4, kHttRxSelCtrlBar);
+  put32(at + 4 * 5, kHttRxSelDataMcast | kHttRxSelDataUcast | kHttRxSelDataNull);
+  put32(at + 4 * 6, kHttRxSelTlvs);
+  put32(at + 4 * 7, rxOffsetWord(RxLayout::Port));
+  put32(at + 4 * 8, (kRxDescMpduStartTag & 0xffffu) << 16);
+  put32(at + 4 * 9, kRxDescMsduEndTag & 0xffffu);
+  return bytes;
+}
+
 inline uint32_t httBuildRxSelectionForMode(uint8_t *at, uint32_t capacity, uint32_t radio, HttRxSelMode mode)
 {
   switch (mode) {
   case HttRxSelMode::Port72: return httBuildRxSelection(at, capacity, radio, RxLayout::Port);
   case HttRxSelMode::Kiwi112: return httBuildRxSelectionKiwi(at, capacity, radio, false);
   case HttRxSelMode::KiwiMode4: return httBuildRxSelectionKiwi(at, capacity, radio, true);
+  case HttRxSelMode::Qwz68: return httBuildRxSelectionQwz(at, capacity, radio);
   default: return 0;
   }
 }
@@ -909,6 +950,11 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
         else if (ccCookie(converted, &named) && named == cookie) ++dp.st.ccReoMatch;
         else ++dp.st.ccReoMismatch;
       }
+      const uint32_t pushReason = (info0 >> kDpReoPushShift) & 0x3u;
+      if (pushReason != kDpReoPushRoutingInstruction) {
+        ++dp.st.rxPushReasonFiltered;
+        continue;
+      }
       const uint8_t *va = dp.rx->refillVa[cookie];
       if (va)
         deliverBuffer(dp, va, (msdu & kDpMsduFirst) != 0, (msdu & kDpMsduLast) != 0, (msdu & kDpMsduContinuation) != 0, deliver);
@@ -917,19 +963,27 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   }
   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
   // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
-  // details carry the receive buffers, or, with buffer type MSDU, one receive buffer itself. Every such buffer goes back into the
-  // refill ring; passing the entries over leaked them until the refill ring was empty and nothing more was received. The link
-  // descriptor itself stays out of the idle list (1023 of them; the WBM keeps the idle ring's tail): counted, returned by the
-  // next level 6 (a radio restart).
+  // details carry the receive buffers, or, with buffer type MSDU, one receive buffer itself. Every owned buffer goes back into
+  // the refill ring and every owned link descriptor returns to WBM via SW2WBM; when SW2WBM is full, stop before consuming the
+  // entry so it drains on a later poll.
   {
     CeRing &r = dp.reoExc;
     const uint32_t available = pending(r);
     history.observe(RxPostHistory::exc, available);
     const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
-    bool moved = false;
+    uint32_t sw2wbmRoom = srcFree(dp.sw2wbm);
+    bool moved = false, sw2wbmMoved = false;
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
       const uint32_t info0 = get32(e + 28);
+      const bool isLink = (info0 & kDpReoBufTypeLinkDesc) != 0;
+      const uint32_t index = cookieOf(e);
+      const bool ownedLink = isLink && dp.linkVa && index < dp.linkDescs &&
+                             addrOf(e) == dp.linkBus + uint64_t(index) * kDpLinkDescBytes;
+      if (ownedLink && !sw2wbmRoom) {
+        ++dp.st.excSw2WbmFull;
+        break;
+      }
       dp.st.lastPushReason = (info0 >> kDpReoPushShift) & 0x3u;
       dp.st.lastErrorCode = (info0 >> kDpReoErrShift) & 0x1fu;
       r.ours = (r.ours + 1) % r.entries;
@@ -943,22 +997,42 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
         else if (addrOf(info))
           ++dp.st.excBufOther;
       };
-      if (!(info0 & kDpReoBufTypeLinkDesc)) {
+      if (!isLink) {
         takeBack(e);
         continue;
       }
-      const uint32_t index = cookieOf(e);
-      if (!dp.linkVa || index >= dp.linkDescs || addrOf(e) != dp.linkBus + uint64_t(index) * kDpLinkDescBytes) {
+      if (!ownedLink) {
         ++dp.st.excLinkForeign;
         continue;
       }
       ++dp.st.excLinks;
       const uint8_t *link = dp.linkVa + uint64_t(index) * kDpLinkDescBytes;
-      for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+      bool ownAll = dp.rx != nullptr;
+      for (uint32_t m = 0; m < kDpMsdusPerLink && ownAll; ++m) {
         const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
         if (!addrOf(info)) break;
-        takeBack(info);
+        const uint32_t rbm = info[5] & 0xfu;
+        ownAll = rbm == dp.rx->rbm || rbm == kRxBufRbmSw3 || rbm == kDpRbmIdleDescDev0;
       }
+      uint32_t action = kDpWbmRelBmActRelMsdu;
+      if (ownAll) {
+        action = kDpWbmRelBmActPutInIdle;
+        for (uint32_t m = 0; m < kDpMsdusPerLink; ++m) {
+          const uint8_t *info = link + kDpLinkMsduAt + m * kDpLinkMsduBytes;
+          if (!addrOf(info)) break;
+          takeBack(info);
+        }
+      } else {
+        ++dp.st.excLinksRelMsdu;
+      }
+      returnLinkDesc(dp, e, action);
+      ++dp.st.excLinksReturned;
+      --sw2wbmRoom;
+      sw2wbmMoved = true;
+    }
+    if (sw2wbmMoved) {
+      dmaWmb();
+      write(dp, io, dp.sw2wbm.shadowReg ? dp.sw2wbm.shadowReg : dp.sw2wbm.r2, dp.sw2wbm.ours * dp.sw2wbm.words);
     }
     if (moved) publishTail(dp, io, r);
   }
@@ -971,27 +1045,21 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
     bool moved = false;
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;
-      // why it was released: info0 (word 2) the source (2:0), the receive DMA's push reason (18:17) and error (23:19), the
-      // reorder unit's push reason (25:24) and error (30:26). Bit 16: a converted entry (words 0 and 1 are the SPT value).
+      // why it was released: info0 (word 2) the source (2:0), descriptor type (8:6), the receive DMA's push reason (18:17)
+      // and error (23:19), the reorder unit's push reason (25:24) and error (30:26). Bit 16: converted entry (SPT value in
+      // words 0..1; RBM in info0 12:9).
       const uint32_t info0 = get32(e + 8);
       const bool converted = (info0 & kDpWbmRxCcDone) != 0;
-      uint32_t cookie = cookieOf(e);
-      const bool decoded = !converted || ccCookie(vaAt(e, 0), &cookie);
+      const uint32_t descType = (info0 >> kDpWbmRelDescTypeShift) & kDpWbmRelDescTypeMask;
+      const uint32_t source = info0 & kDpRelSrcMask;
+      const uint32_t rbm = converted ? ((info0 >> kDpWbmRxCcRbmShift) & kDpWbmRxCcRbmMask) : uint32_t(e[5] & 0xfu);
       r.ours = (r.ours + 1) % r.entries;
       moved = true;
       ++seen;
       ++dp.st.relEntries;
       ++history.consumed[RxPostHistory::rel];
-      HttRx *rx = dp.rx;
-      bool ours = false;
-      if (!decoded) ++dp.st.relCcBadVa;
-      else if (!converted) ours = claimRxBuffer(dp, e, cookie, RxPostHistory::rel) == RxClaim::Held;
-      else if (cookie < kRxRefillEntries - 1 && rx) {
-        ours = claimRxCookie(dp, cookie, rx->refillBus[cookie], -1, RxPostHistory::rel) == RxClaim::Held;
-        if (ours) ++dp.st.relCcConverted;
-      }
       DpRelRecord rec;
-      rec.source = info0 & kDpRelSrcMask;
+      rec.source = source;
       rec.rxdmaPush = (info0 >> 17) & 0x3u;
       rec.rxdmaError = (info0 >> 19) & 0x1fu;
       rec.reoPush = (info0 >> 24) & 0x3u;
@@ -999,6 +1067,24 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       ++dp.st.relBySource[rec.source];
       if (rec.source == kDpRelSrcRxdma) ++dp.st.relRxdmaError[rec.rxdmaError];
       if (rec.source == kDpRelSrcReo) ++dp.st.relReoError[rec.reoError];
+      HttRx *rx = dp.rx;
+      const bool validType = descType == kDpWbmRelDescTypeRelMsdu;
+      if (!validType) ++dp.st.relBadDescType;
+      const bool validSource = source == kDpRelSrcRxdma || source == kDpRelSrcReo;
+      if (!validSource) ++dp.st.relBadSource;
+      const bool validRbm = rx && (rbm == rx->rbm || rbm == kRxBufRbmSw3);
+      if (!validRbm) ++dp.st.relBadRbm;
+      uint32_t cookie = cookieOf(e);
+      bool ours = false;
+      if (validType && validSource && validRbm) {
+        const bool decoded = !converted || ccCookie(vaAt(e, 0), &cookie);
+        if (!decoded) ++dp.st.relCcBadVa;
+        else if (!converted) ours = claimRxBuffer(dp, e, cookie, RxPostHistory::rel) == RxClaim::Held;
+        else if (cookie < kRxRefillEntries - 1) {
+          ours = claimRxCookie(dp, cookie, rx->refillBus[cookie], int(rbm), RxPostHistory::rel) == RxClaim::Held;
+          if (ours) ++dp.st.relCcConverted;
+        }
+      }
       if (ours && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         rec.descRead = true;

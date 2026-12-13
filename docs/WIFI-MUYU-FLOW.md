@@ -847,6 +847,13 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
 
 本机归档 `../muyu-build/boot65-qwz/`，运行 `python3 ../muyu-build/boot65-qwz/verify.py` 可离线复核日志和设备回读记录。设备测试时 ESP 哈希与 B 组一致。测试前新备份与 Boot 58C 逐字节一致，回退后设备 SHA-256 为 `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`，与备份一致。Android `_a` 启动完成。
 
-## Boot 65 后的 RXDMA 离线核查
+## Boot 65 后的 RXDMA 离线核查与 P0–P2 离线落地
 
 [完整对照与回放方法](WIFI-QWZ-RXDMA.md) 覆盖初始化、HTT、描述符、REO/WBM 和回收。Boot 63–65 的共享 refill[3] 分别连到两个 idx2，refill[0] 位于 QMI 区域。三次 Q6 栈都含有第一个上下文的 idx1 环对象及同一对描述符字，Boot 64/65 在该内置环的采样槽 7 可精确匹配。缺少正常运行时的对应采样，不能证明该槽出错。本轮没有启动设备。
+
+在 `experiment/openbsd-qwz` 上进一步完成 P0–P2 离线核对与代码落地（未改默认行为、未上机）：
+- **P0-1（`0x1d010` 触发条件与离线实现）**：[wifi-flow-audit.py](../tools/wifi-flow-audit.py) 核实 `qca_cld3_kiwi_v2.ko` 中 `cfg_parse` 编译默认 `dp_rx_hash=1`、`LROEnable=0`、`GROEnable=0`，出厂 `WCNSS_qcom_cfg.ini` 设 `GROEnable=1`，共同启用 `dp_vdev_attach_wifi3` 单次触发的 WMI `0x1d010`（TLV `0x1aa` / 80 B，经 `convert_host_pdev_id_to_target_pdev_id` 转换 `pdev_id`）。在 [WifiAssoc.h](../drivers/soc/wifi/PianoWifi/WifiAssoc.h)（`assocBuildLroConfig`）、[WifiLink.h](../drivers/soc/wifi/PianoWifi/WifiLink.h)（`kLinkRxHash=632`，仅在启用时于 `VDEV_CREATE` 前发送）与 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)（默认关闭的 `piano-wifi-rxhash`、`piano-wifi-rxhash-pdev`）实现并完成主机验证，与 OpenBSD 编译输出逐字节一致；尚无实机 Android WMI 抓包。
+- **P0-2（Q6 `idx1` 与回调验证）**：[wifi-q6-layout.py](../tools/wifi-q6-layout.py) 与 [wifi-qwz-rxdma.py](../tools/wifi-qwz-rxdma.py) 核实 `wal_rx_ring_setup` 硬件表 `0x15189f8 + 0x130*idx`、3 个调用者（含 `0x189cb50` 包装函数对 `idx1`/`idx3`/`dst_ring[0]` 的初始化及其唯一两处调用 `0x18b6d70`/`0x189c8a4`）、`+0x60` 回调 `0x1853748` 与 `bt #10`（`0x18c5a44`），并在 Boot 64/65 转储中核对 `idx1` 12 缓冲 `0x3c0` 步长回绕、`rx_ctxt+0xcb4=0x000c000c` 与 `dst_ring[0]`（`ctx0+0x610`）。`0x1c01d20/0x1c01d2c/0x1c01bfc/0x1cbbedc` 均不在 AMSS 文件映射段内。
+- **P1-1（独立 OpenBSD 68 B / 400 B 模式）**：[WifiHw.h](../drivers/soc/wifi/PianoWifi/WifiHw.h)、[WifiDp.h](../drivers/soc/wifi/PianoWifi/WifiDp.h) 与 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增 `HttRxSelMode::Qwz68`（`piano-wifi-l6rxsel=4`，68 B `0x0c` 配 `RxLayout::Port` 400 B 解包，不发 `MON_STATUS` 选择），与 OpenBSD `0x0c` 报文逐字节一致（`diff == []`）。
+- **P1-2（REO/WBM 回收与过滤修复）**：[WifiDp.h](../drivers/soc/wifi/PianoWifi/WifiDp.h) 补齐 REO `push_reason != 1` 过滤、REO 异常 MSDU link 描述符按 `SW2WBM` 空位背压与槽 RBM 归还（`PUT_IN_IDLE` / 异源 RBM `REL_MSDU`），以及 `WBM2SW3` 认领前的描述符类型（`REL_MSDU`）、来源（`RXDMA`/`REO`）与 RBM（`rx->rbm`/`SW3`，含 HWCC 位 `12:9`）校验。
+- **P2（PPDU 统计与 PDEV 初始化对照）**：核实 Kiwi `dp_htt_ppdu_stats_attach`（`0x800` B 环）、`send_dfs_phyerr_offload_en_cmd_tlv`（WMI `0xa005` / TLV `0x250`）与 `send_pdev_param_cmd_tlv`（WMI `0x4003` / TLV `0x52`），并在 [WifiHtt.h](../drivers/soc/wifi/PianoWifi/WifiHtt.h) 新增纯离线构造 `httBuildPpduStatsCfg`（`0x0e670211/0x0e670411` 与 OpenBSD 逐字节一致，未接入默认启动路径）。

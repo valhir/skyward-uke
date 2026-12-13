@@ -131,11 +131,15 @@ def compare(ref, port):
     filters = decode(port, 'filter')
     q = decode(ref, 'htt')
     check(ref.splitlines()[1] == 'hash 0x1d010 0x1aa 80 12 32 76', 'LRO config command layout')
-    print('qwz RX hash: cmd/tag/bytes/IPv4/IPv6/pdev', ref.splitlines()[1])
-    check(q[6:] == [[0x0e670211], [0x0e670411]], 'PPDU stats messages')
-    print('qwz MAC start PPDU stats:', *(f'{m[0]:08x}' for m in q[6:]))
+    lro = decode(port, 'lro')
+    check(len(lro) == 1 and lro[0] == [0x1d010, 0x01aa004c, 0, 0] + list(range(1, 17)) + [0],
+          'port LRO/RX hash WMI layout')
+    print('qwz/port RX hash: cmd/tag/bytes/IPv4/IPv6/pdev', ref.splitlines()[1], '-> WMI 84 B exact')
+    ppdu = decode(port, 'ppdu')
+    check(q[6:] == [[0x0e670211], [0x0e670411]] and ppdu == q[6:], 'PPDU stats messages')
+    print('qwz/port PPDU stats:', *(f'{m[0]:08x}' for m in q[6:]))
     q = q[:6]
-    check(len(setup) == 7 and len(filters) == 6, 'unexpected message count')
+    check(len(setup) == 7 and len(filters) == 8, 'unexpected message count')
     check([len(x) for x in q] == [13]*4 + [17]*2, 'qwz wire sizes')
     check([x[0] for x in setup] == [0x0205000b, 0x0100010b, 0x0007010b, 0x0101010b,
                                     0x0100020b, 0x0007020b, 0x0101020b], 'port SRNG ordering')
@@ -147,21 +151,33 @@ def compare(ref, port):
               ' '.join(f'{a[k]:08x}/{b[k]:08x}' for k in (3, 11, 12)))
     for mac in range(2):
         a = q[4 + mac]
-        for mode, name in enumerate(('Port72', 'Kiwi112', 'KiwiMode4')):
+        for mode, name in enumerate(('Port72', 'Kiwi112', 'KiwiMode4', 'Qwz68')):
             b = filters[2*mode + mac]
-            check(len(b) == (18 if mode == 0 else 28), 'port selection size')
+            expected_words = 18 if mode == 0 else 17 if mode == 3 else 28
+            check(len(b) == expected_words, f'port selection size {name}')
             diff = [k for k in range(len(a)) if a[k] != b[k]]
-            check(diff == ([0] if mode == 0 else [0, 5, 7, 11]) and not any(b[len(a):]), name)
+            expected_diff = [0] if mode == 0 else [] if mode == 3 else [0, 5, 7, 11]
+            check(diff == expected_diff and not any(b[len(a):]), name)
             if not mac:
                 print(f'0x0c qwz/{name} bytes {4*len(a)}/{4*len(b)}',
-                      ' '.join(f'W{k}={a[k]:08x}/{b[k]:08x}' for k in diff))
+                      'exact' if not diff else ' '.join(f'W{k}={a[k]:08x}/{b[k]:08x}' for k in diff))
     mon = decode(port, 'mon')
     check(len(mon) == 2 and all(m == [0x0001010c + i*256, 1408] + [0]*26
                                for i, m in enumerate(mon)), 'MON_STATUS filter')
     print('Port only: RXDMA_DST pdev 2 and two MON_STATUS setup/filter pairs')
-    for line in port.splitlines():
-        if line.startswith(('refill ', 'exception ', 'reo ', 'wbm ', 'err ')):
-            print(line)
+    probe_lines = [line for line in port.splitlines()
+                   if line.startswith(('refill ', 'exception ', 'reo ', 'wbm ', 'err '))]
+    check(probe_lines == [
+        'refill posted=16383 free=8222 held=0',
+        'exception repost=2 sw2wbm_head=8',
+        'reo reason=0 delivered=0',
+        'reo reason=1 delivered=1',
+        'wbm link_type repost=0',
+        'wbm rbm0 repost=0',
+        'err seen=1 tail_words=8 repost=0',
+    ], f'unexpected probe results: {probe_lines}')
+    for line in probe_lines:
+        print(line)
 
 
 def row(text, label):
@@ -219,11 +235,23 @@ def replay(text, number, probe):
           spa0[3] == rings[ctx, 1] and sp80[4] == spe0[0], 'stack vs internal RX ring')
     slots = []
     if number >= 64:
+        hw0 = row(text, rf'rx_ring\[1\].hw @{internal[3]:08x} \[\+020\]')
+        check(hw0[0] == 0x0147f318 and hw0[2] == 0xe0943018 and hw0[7] == 0x003e003e, 'idx1 hw state')
         data = []
         for offset in range(0, 128, 32):
             data += row(text, rf'rx_ring\[1\].ring @{internal[4]:08x} \[\+{offset:03x}\]')
+        for i in range(12):
+            check((data[2*i + 1] >> 8) & 0xf == 4, 'idx1 slot RBM')
+            if i:
+                check(data[2*i] == data[2*(i - 1)] + 0x3c0, 'idx1 buffer stride')
+        check(data[24:32] == data[0:8], 'idx1 12-buffer pool wrap')
         slots = [i for i in range(16) if data[2*i:2*i+2] == spe0[:2]]
         check(slots == [7], 'internal descriptor match in first 16 slots')
+        tail_e0 = row(text, r'rx_ctxt_tail @\w+ \[\+0e0\]')
+        check(tail_e0[5] == 0x000c000c, 'rx_ctxt idx1 pool counts')
+        dst0 = row(text, rf'dst_ring\[0\] @{ctx + 0x610:08x} \[\+00\]')
+        dst0_hw60 = row(text, rf'dst_ring\[0\].hw @{dst0[1]:08x} \[\+060\]')
+        check(dst0_hw60[3:5] == [0x00d80000, 0x000000d8], 'dst_ring[0] hw pointers')
     lr = re.findall(r'q6 bt #\d+: fp=\w+ lr=(\w+)', text)
     snaps = re.findall(r'ring snap \d+: .*?refill tail (\d+), mac heads (\d+/\d+), err heads (\d+/\d+), status tails (\d+/\d+)', text)
     check(len(snaps) == (12 if number == 63 else 9) and

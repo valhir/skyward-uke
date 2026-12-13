@@ -147,7 +147,7 @@ struct Args {
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
-  uint32_t cal, fwlog, w53, w54, wmiInitExt, l6rxsel;
+  uint32_t cal, fwlog, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev;
   char country[3];   // piano-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
 Args gArgs;
@@ -218,7 +218,11 @@ void readArgs()
   gArgs.wmiInitExt = bootArg("piano-wifi-wmiinit-ext", 0);
   gArgs.fwlog = bootArg("piano-wifi-fwlog", 0) != 0 ? 1u : 0u;
   gArgs.l6rxsel = bootArg("piano-wifi-l6rxsel", 0);
-  if (gArgs.l6rxsel > uint32_t(HttRxSelMode::KiwiMode4)) gArgs.l6rxsel = 0;
+  if (gArgs.l6rxsel > uint32_t(HttRxSelMode::Qwz68)) gArgs.l6rxsel = 0;
+  gArgs.rxHash = bootArg("piano-wifi-rxhash", 0);
+  if (gArgs.rxHash > uint32_t(WmiRxHashMode::KiwiGro)) gArgs.rxHash = 0;
+  gArgs.rxHashPdev = bootArg("piano-wifi-rxhash-pdev", kWmiPdevIdSoc);
+  if (gArgs.rxHashPdev > 2u) gArgs.rxHashPdev = kWmiPdevIdSoc;
   gArgs.l6regwait = bootArg("piano-wifi-l6regwait", kPreRegWaitMsDefault);
   gArgs.l6pace = bootArg("piano-wifi-l6pace", kPrePaceMsDefault);
   gArgs.l6hold = bootArg("piano-wifi-l6hold", kPreHoldMsDefault);
@@ -2223,19 +2227,32 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
     };
     if (ctxCount > 0) {
       const uint32_t ctx = ctxSeen[0];
+      uint32_t rx1HwAddr = 0, dst0HwAddr = 0;
       uint32_t r1[30] = {};
       if (wordsAt(ctx + kQ6RxRingArrayAt + kQ6RxRingBytes, r1, 30)) {
+        rx1HwAddr = r1[3];
         dumpSram("q6 rx_ring[1].hw", r1[3], 38);
         dumpSram("q6 rx_ring[1].ring", r1[4], 32);
       }
       uint32_t dst0[32] = {};
       if (wordsAt(ctx + 0x610u, dst0, 32)) {
+        dst0HwAddr = dst0[1];
         for (unsigned row = 0; row < 4; ++row)
           note("crash: q6 dst_ring[0] @%08x [+%02x]: %08x %08x %08x %08x %08x %08x %08x %08x", ctx + 0x610u,
                row * 0x20u, dst0[row * 8], dst0[row * 8 + 1], dst0[row * 8 + 2], dst0[row * 8 + 3],
                dst0[row * 8 + 4], dst0[row * 8 + 5], dst0[row * 8 + 6], dst0[row * 8 + 7]);
         dumpSram("q6 dst_ring[0].hw", dst0[1], 38);
       }
+      uint32_t rx1TpAddr = 0, rx1TpVal = 0xffffffffu, dst0HpAddr = 0, dst0HpVal = 0xffffffffu;
+      if ((rx1HwAddr & 3u) == 0 && rx1HwAddr >= kQ6SramBase && rx1HwAddr < kQ6SramBase + 0x400000u &&
+          wordsAt(rx1HwAddr + 0x20u, &rx1TpAddr, 1) && (rx1TpAddr & 3u) == 0 && rx1TpAddr >= kQ6SramBase &&
+          rx1TpAddr < kQ6SramBase + 0x400000u)
+        (void)wordsAt(rx1TpAddr, &rx1TpVal, 1);
+      if ((dst0HwAddr & 3u) == 0 && dst0HwAddr >= kQ6SramBase && dst0HwAddr < kQ6SramBase + 0x400000u &&
+          wordsAt(dst0HwAddr + 0x28u, &dst0HpAddr, 1) && (dst0HpAddr & 3u) == 0 && dst0HpAddr >= kQ6SramBase &&
+          dst0HpAddr < kQ6SramBase + 0x400000u)
+        (void)wordsAt(dst0HpAddr, &dst0HpVal, 1);
+      note("crash: q6 rxdma ptrs: rx1_tp[@%08x]=%08x dst0_hp[@%08x]=%08x", rx1TpAddr, rx1TpVal, dst0HpAddr, dst0HpVal);
       dumpSram("q6 rx_ctxt_tail", ctx + 0xbc0u, 64);
     }
     // Walk Hexagon FP chain (regs[1]) and dump 256 B raw stack starting at SP (regs[0]).
@@ -3806,11 +3823,23 @@ static __attribute__((noinline)) void dumpL6FailureState()
              p.status.shadowReg ? barRd(nullptr, p.status.shadowReg) : 0u, chipRead(p.status.r0 + kRingMisc));
     }
   }
-  if (gDpPlanned)
+  if (gDpPlanned) {
     note("level 6: DP state: gen=%08x misc=%08x reoCc=(%08x %08x) wbmConv=%08x idle=(misc=%08x hp=%08x tp=%08x)",
          chipRead(kDpReoGenEnable), chipRead(kDpReoMiscCtrl), chipRead(kDpReoSwCookieCfg0),
          chipRead(kDpReoSwCookieCfg1), chipRead(kDpWbmCookieConvert), chipRead(kDpIdleLinkR0 + kRingMisc),
          chipRead(kDpIdleLinkR2), chipRead(kDpIdleLinkR2 + 4));
+    note("level 6: rxdma rx1 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x misc=%08x tp_addr=%08x/%08x int=%08x/%08x msi=%08x/%08x",
+         chipRead(0x00943018u), chipRead(0x0094301cu), chipRead(0x00942168u), chipRead(0x0094216cu),
+         chipRead(0x00942170u), chipRead(0x00942174u), chipRead(0x00942180u), chipRead(0x00942184u),
+         chipRead(0x00942188u), chipRead(0x0094218cu), chipRead(0x00942190u), chipRead(0x00942198u));
+    note("level 6: rxdma dst0 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x misc=%08x hp_addr=%08x/%08x int=%08x msi=%08x/%08x",
+         chipRead(0x00943070u), chipRead(0x00943074u), chipRead(0x00942690u), chipRead(0x00942694u),
+         chipRead(0x00942698u), chipRead(0x0094269cu), chipRead(0x009426a4u), chipRead(0x009426a8u),
+         chipRead(0x009426acu), chipRead(0x009426b0u), chipRead(0x009426b8u));
+    note("level 6: rxdma ctl: 4000=%08x 401c=%08x 4058=%08x 5500=%08x 5534=%08x 5538=%08x 553c=%08x 5540=%08x",
+         chipRead(0x00944000u), chipRead(0x0094401cu), chipRead(0x00944058u), chipRead(0x00945500u),
+         chipRead(0x00945534u), chipRead(0x00945538u), chipRead(0x0094553cu), chipRead(0x00945540u));
+  }
 }
 
 int level6(IOService *owner, PowerState &power, const Options &opt)
@@ -3871,6 +3900,24 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.initW54 = gArgs.w54;
   options.initExt = gArgs.wmiInitExt;
   options.rxSelection = HttRxSelMode(gArgs.l6rxsel);
+  options.rxHashMode = WmiRxHashMode(gArgs.rxHash);
+  options.rxHashPdevId = gArgs.rxHashPdev;
+  if (options.rxHashMode != WmiRxHashMode::Off) {
+    uint64_t up = 0;
+    clock_get_uptime(&up);
+    uint32_t mix = uint32_t(up ^ (up >> 32)) ^ 0x9e3779b9u;
+    auto fillSeed = [&](uint32_t *dst, unsigned words) {
+      for (unsigned i = 0; i < words; ++i) {
+        mix = mix * 1664525u + 1013904223u;
+        const uint32_t v = random() ^ mix;
+        dst[i] = v ? v : (0x6d5a1fa7u ^ (i + 1u));
+      }
+    };
+    fillSeed(options.rxHashIpv4, kWmiLroIpv4SeedWords);
+    fillSeed(options.rxHashIpv6, kWmiLroIpv6SeedWords);
+    note("level 6: piano-wifi-rxhash=%u (%s), pdev %u", gArgs.rxHash, wmiRxHashModeName(options.rxHashMode),
+         options.rxHashPdevId);
+  }
   options.kiwiDbs = bootArg("piano-wifi-kiwi-dbs", 0) == 1;
   if (options.kiwiDbs)
     note("level 6: piano-wifi-kiwi-dbs=1, require 0x4010 confirming mode %u before HTT setup", kKiwiDbsMode);
@@ -4045,6 +4092,9 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   if (gLink.httVersionSent)
     note("level 6: HTT version request %u bytes, TCL metadata v2 option %u", gLink.options.requestTclV2 ? 8u : 4u,
          unsigned(gLink.options.requestTclV2));
+  if (gLink.options.rxHashMode != WmiRxHashMode::Off || gLink.rxHashSent)
+    note("level 6: WMI RX hash mode %u (%s), pdev %u, sent %u", uint32_t(gLink.options.rxHashMode),
+         wmiRxHashModeName(gLink.options.rxHashMode), gLink.options.rxHashPdevId, unsigned(gLink.rxHashSent));
   if (gLink.options.rxSelection != HttRxSelMode::Off || gLink.rxSelSent || gLink.monRxSelSent)
     note("level 6: HTT RX selection mode %u (%s), sent %u of %u (mon %u of %u), DP RX layout %u (pkt offset %u)",
          uint32_t(gLink.options.rxSelection), httRxSelModeName(gLink.options.rxSelection), gLink.rxSelSent,

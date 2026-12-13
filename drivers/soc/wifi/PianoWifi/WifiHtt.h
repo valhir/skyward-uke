@@ -296,6 +296,15 @@ inline uint32_t httBuildVersionReq(uint8_t *at, uint32_t capacity, bool requestT
   return 8;
 }
 
+// Offline/diagnostic HTT_H2T_MSG_TYPE_PPDU_STATS_CFG (0x11, 4 B): bit 8 = SOC stats, 15:9 = pdev_id mask, 31:16 = TLV mask.
+inline uint32_t httBuildPpduStatsCfg(uint8_t *at, uint32_t capacity, uint32_t pdevMask, uint32_t tlvMask)
+{
+  using namespace httdetail;
+  if (!at || capacity < 4u || !pdevMask || pdevMask > 0x7fu) return 0;
+  put32(at, kHttMsgPpduStatsCfg | ((pdevMask & 0x7fu) << 9) | ((tlvMask & 0xffffu) << 16));
+  return 4;
+}
+
 // Record the version, PPDU format and peer mappings without retaining the receive buffer.
 inline void httReceive(HttRx &rx, const uint8_t *payload, uint32_t length)
 {

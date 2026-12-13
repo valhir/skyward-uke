@@ -599,18 +599,28 @@ next_action = ["Offline: decode what refill id 0 (base 0x9931f5c0) is and which 
 
 [[area]]
 id = "wifi_wcn7850_boot63_shadow_mon_q6bt"
-status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot63-shadow-mon-offline/ and ../muyu-build/boot63-shadow-mon/image/"]
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot63-shadow-mon-offline/ and ../muyu-build/boot63-shadow-mon/"]
 findings = [
-  "2026-12-13, offline audit + driver fixes + KC/ESP staging (tablet not connected via USB; no device boot executed yet).",
-  "Stock Kiwi HAL/CE/WMI audit confirmed exact matches for all 7 HWCC registers (hal_cookie_conversion_reg_cfg_generic_be), CMEM PPT writes, REO setup/remap/PN, SRNG RING_MISC (0x43/0x42/0x40), kCePipes (target_ce_config_wlan_kiwi), kCeServices (target_service_to_ce_map_kiwi), wmiBuildVdevCreate trailing empty MLO array, and httBuildRxSelectionKiwi W5=0x00200000.",
-  "Fixed shadow register table mismatch (WifiWlfw.h): stock hw_srng_table_kiwi has max_rings=0 for TCL_CMD (0xa46028) and TCL_STATUS (0xa46048), yielding 34 shadow entries (27 DP + 7 CE). Removing those 2 bogus entries fixes the +2 slot shift on WBM_IDLE_LINK..WBM2SW7 and CE0..CE4 in QMI shadow_reg_v2_cfg (kShadowRingsPlannedTotal = 34).",
-  "Fixed mon_status ring config (WifiHw.h, WifiHtt.h, WifiDp.h): switched from rx.rbm (4/6), 2048 B buffers, and out-of-bounds cookies 0x80000|... to stock Kiwi HAL_RX_BUF_RBM_SW3_BM (kRxBufRbmSw3=8), 0x580 (1408 B, 128 B aligned), and in-bounds SPT cookies 16384..18431 (< 65536).",
-  "Enhanced Q6 RDDM crash dump (WifiRddm.h, PianoWifi.cpp): added Hexagon FP chain walker rddmWalkQ6Frames (up to 16 frames from regs[1]), 256 B raw stack dump from SP (regs[0]), and rx_ctxt + 0xae0..0xb5f timer/flag dump per discovered rx_ctxt.",
-  "Verification: updated and added reproducing host tests in qmi_host, wmi_host, dp_host, and bringup_host; all 14 host test suites, 4 ASan/UBSan suites (wmi/sta/dp/ba), tools/wifi-flow-audit.py, tools/wifi-q6-layout.py, and tools/wifi-boot-matrix.py --check passed.",
-  "Archived Persistent KC 3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d in ../muyu-build/boot63-shadow-mon-offline/ (78 entries, 321 private segments) and packed Boot 63 image (Boot 57/61/62 args) in ../muyu-build/boot63-shadow-mon/image/ (esp.img 4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647, BOOT.BIN 789799f99f1dfbeba65fcc8e9a3f1801d54179e19622a487316f89fa02507ad3, unchanged boot-esp-persistent.img 32b43a7c...).",
+  "2026-12-13, host-verified + device-verified. Boot 63 KC 3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d (../muyu-build/boot63-shadow-mon/image/, esp.img 4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647) with Boot 57/61/62 args (piano-wifi-l6pre=447 piano-wifi-l6rxsel=2). After the run, macos_esp was restored to Boot 58C (fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4) and Android slot _a booted.",
+  "Stock Kiwi HAL/CE/WMI audit confirmed exact matches for HWCC registers, CMEM PPT writes, REO setup/remap/PN, SRNG RING_MISC (0x43/0x42/0x40), kCePipes, kCeServices, wmiBuildVdevCreate trailing empty MLO array, and httBuildRxSelectionKiwi W5=0x00200000.",
+  "Verified on hardware: 34 shadow registers (removing TCL_CMD/TCL_STATUS bogus entries), mon_status RBM=SW3 (8) / 1408 B / in-bounds SPT cookies 16384..18431, 7/7 HTT SRNGs, 2/2 Kiwi 112 B HTT 0x0c, refill tail 8222, service 304 yes.",
+  "Hit cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845 (q6 err params 01c01bfc 0000034d 00000000, zero SMMU faults) during Level 6 passive scan switching to 2437 MHz (+730..+800 ms, stage 613, 16 frames / 13 BSSs, 2412=8 2437=0 2462=8).",
+  "Captured full 12-frame Q6 Hexagon backtrace (q6 bt #0..#11: lr 0121dc58, 01cbbc24, 01c01bfc, 01cbbedc, 0127a694, 01d1a560, 01279dd4, 01cbbfc4, 0127a108, 01279e48, 018c5a44, 01293864), 256 B SP dump (sp+0x80..+0x9f referencing mac 0 rx_ctxt 0162d8a0 / rx_ring[1] 0162dbe0 / rx_ring[1].hw 01518b28), and rx_ctxt +0xae0..+0xb5f timer state.",
 ]
-next_action = ["Connect the muyu tablet over USB and run ../muyu-build/boot63-shadow-mon/run.zsh boot63 (followed by run.zsh restore to Boot 58C fd879a62...) to test whether the 34-entry shadow table and mon_status fixes clear the post-VDEV_START assertion, or capture the full Q6 Hexagon backtrace and rx_ctxt timer state if it recurs."]
+next_action = ["Continue with wifi_wcn7850_boot64_stock_align_rxdma for D1-D5 stock-alignment fixes and Boot 64 Q6 RXDMA ring dumps."]
+
+[[area]]
+id = "wifi_wcn7850_boot64_stock_align_rxdma"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot64-stock-align-offline/ and ../muyu-build/boot64-stock-align/"]
+findings = [
+  "2026-12-13, host-verified + device-verified. Implemented stock-alignment fixes D1-D5 (D1: gate QMI_WLFW_INI_REQ 0x002f off by default; D2: clear bar_dest_ring in REO1_MISC_CTL; D3: send mon_status HTT 0x0c 112 B buf_size=0x580; D4: default SW2RXDMA RBM=6 via kPreDefault=959; D5: add Host CE Pipe 7 + 36 shadow slots) and Q6 SRAM rx_ring[1].hw / dst_ring[0] / rx_ctxt_tail dumps.",
+  "All 14 host suites, 4 ASan/UBSan suites, wifi-flow-audit.py, wifi-q6-layout.py, and wifi-boot-matrix.py --check passed; Boot 64 temporary run used KC 87ec321415d4c80ff0e496c14f45cd7b9a45c5a583c578a267f13ba271a3a3e9 (esp.img ebb4a405f169d8298ae12b6672ba5f36e72ee54979799dffe23b9f67ceeeabd4, piano-wifi-l6pre=959 piano-wifi-l6rxsel=2 piano-wifi-compare=4 piano-wifi-authdelay=1). Restored macos_esp to Boot 58C fd879a62... and verified Android slot _a.",
+  "Hardware confirmed all D1-D5 active (no 0x1d011 QMI ini burst, hwcc 1 spt 65536, 6 pipes, 36 shadows, 102 reg writes, RBM=6, 2/2 0x0c + 2/2 mon 0x0c), Level 6 scan completed cleanly (13 frames 2412=8 2437=0 2462=5, 10 BSSs, refill tail 8222), target AP matched, Peer mapped + 17 REO queues, VDEV_START status 0 (34 ms), +2 ms BHI clear -> +7 ms 014fbff9/000004d8 (0 auth frames), identical line#845 and 12-frame Q6 backtrace.",
+  "Q6 SRAM dump + multi-boot correlation established the zero-dwell-beacon / line#845 mechanism: across all 350 ms dwell windows, zero beacons/WMI events emerge (dst_ring[0] never wakes Q6 via interrupt); Q6 drains dst_ring[0] only on channel-switch flush or VDEV_START (explaining 0 beacons on 3rd scan channel 2437 MHz and post-VDEV_START burst). At crash, mac 0 rx_ring[1].hw (@01518b28) had +0x3c=003e003e (hp=reap_hp=0x3e, cached_tp=0) and dst_ring[0].hw (@01519250) had cur_tp=cached_hp=0xd8 (27 entries consumed): rx_ring[1]'s consumer tail pointer never updated, causing wal_rx_ring.c to hit hp==reap_hp==0x3e on the 20th replenished frame (in scan if ch1+ch11>=20, or post-VDEV_START otherwise).",
+]
+next_action = ["Continue with wifi_wcn7850_boot65_qwz and wifi_wcn7850_boot66_socreset0_rxdma_diag."]
 
 [[area]]
 id = "wifi_wcn7850_boot65_qwz"
@@ -633,7 +643,51 @@ findings = [
   "Boot 63..65 refill[3] binds both idx2 rings. Refill[0] lies inside the QMI allocation. The same stacked pair matches a sampled internal idx1 descriptor in Boot 64 and 65. No healthy reference.",
   "Synthetic REO and WBM inputs expose missing link return, push reason filtering and type/RBM checks. No pre-assertion activity on those completion rings was observed in Boot 65."
 ]
-next_action = ["Check healthy idx1 state and actual Kiwi seed command timing, then separately model ownership and error filtering. No driver change or device test in this audit."]
+next_action = ["Continue with wifi_wcn7850_boot66_socreset0_rxdma_diag for Boot 66 piano-wifi-socreset=0 and UMAC RXDMA BAR0/SRAM readback results."]
+
+[[area]]
+id = "wifi_wcn7850_boot66_socreset0_rxdma_diag"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot66-socreset0-rxdma-diag-offline/ and ../muyu-build/boot66-socreset0-rxdma-diag/"]
+findings = [
+  "2026-12-13, host-verified + device-verified. Tested piano-wifi-socreset=0 (with l6pre=959, l6rxsel=2, compare=4, authdelay=1) + UMAC RXDMA BAR0 (0x00942168..0x00945540) and Q6 SRAM pointer readbacks (rx1_tp @0147f318, dst0_hp @0147f320). Persistent KC c6cf3c3a9c4cdc6f8a0c17d8c215d989257d0a491345d87fc90a4f4f09975506 (78 entries / 321 private segments), esp.img 020d77f3e789d4ae261420b24e5a847cb5899f1fc9bb7dec91d022bd15db86cb.",
+  "Both Level 4 calibration pass 1 and mission pass 2 skipped chip reset cleanly ('7 receive vector words cleared (no chip reset: piano-wifi-socreset=0)') and reached AMSS mission mode in 476 ms and 474 ms (28 QMI requests, 36 shadows).",
+  "Level 6 scan completed cleanly (13 frames 2412=5 2437=0 2462=8, 13 BSSs, refill tail 8222, REO/EXC/REL 0/0/0). Level 7 matched the target AP, mapped peer 2 / hw peer 58 with 17 REO queues, received VDEV_START status 0 (34 ms), read cafecace/cafecace at +2/+5 ms, flipped to 014fbff9/000004d8 at +11 ms (0 auth frames), and captured identical line#845 + 12-frame Q6 backtrace.",
+  "New UMAC RXDMA BAR0 + Q6 SRAM readbacks proved: rx1 HW r2 hp=0000003e tp=00000000 (int=00000010/deadc0de msi=deadc0de/00040000), q6 rxdma ptrs rx1_tp[@0147f318]=00000000 dst0_hp[@0147f320]=000000c8, dst0 HW r2 hp=000000c8 tp=000000c8 (int=deadc0de msi=deadc0de/00400000), rxdma ctl 4000=00000800 401c=00000800 4058=00000240 5500=00000350 5534=00000080 5538=00000002 553c=09249249 5540=01249249.",
+  "Rules out socreset=1 as the cause of line#845 and proves the UMAC RXDMA rx1 hardware TP register itself stayed 0x00000000 (not merely a broken TP DMA writeback to SRAM) even while dst0 consumed 25 entries (0xc8).",
+  "macos_esp restored to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 (verified pre/post SHA-256) and Android slot _a booted (sys.boot_completed=1).",
+]
+next_action = ["Analyze Boot 66 UMAC RXDMA BAR0/SRAM readbacks against amss20.bin offline before any further device test."]
+
+[[area]]
+id = "wifi_wcn7850_qwz_p0_p2_offline"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiAssoc.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "tools/wifi-flow-audit.py",
+  "tools/wifi-q6-layout.py",
+  "tools/wifi-qwz-rxdma.py",
+  "tools/qwz-rxdma-port.cpp",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "2026-12-13 offline only (no device test; default boot behavior unchanged). Static audit confirms stock qca_cld3_kiwi_v2.ko compiled defaults dp_rx_hash=1/LROEnable=0/GROEnable=0 plus factory WCNSS_qcom_cfg.ini GROEnable=1 enable dp_vdev_attach_wifi3 once-per-pdev WMI 0x1d010 (TLV 0x1aa / 80 B, pdev_id converted via convert_host_pdev_id_to_target_pdev_id). Implemented opt-in assocBuildLroConfig, kLinkRxHash=632, and piano-wifi-rxhash/piano-wifi-rxhash-pdev (default Off), byte-exact against OpenBSD 0x1d010. Live Android WMI capture still uncollected.",
+  "Deepened Q6 idx1/callback verification: wal_rx_ring_setup HW table 0x15189f8+0x130*idx, 3 callers (idx0, idx3, 0x189cb50 wrapper for idx1/idx3/dst_ring[0] called by 0x18b6d70 and 0x189c8a4), +0x60 callback 0x1853748, bt#10 0x18c5a44, Boot 64/65 idx1 12-buffer 0x3c0-stride wrap, rx_ctxt+0xcb4=0x000c000c, and dst_ring[0] at ctx0+0x610. Targets 0x1c01d20/0x1c01d2c/0x1c01bfc/0x1cbbedc remain outside file-backed AMSS ELF; healthy idx1 baseline still missing.",
+  "Added standalone opt-in OpenBSD HttRxSelMode::Qwz68 (piano-wifi-l6rxsel=4: 68 B 0x0c + 400 B RxLayout::Port, no MON_STATUS 0x0c), byte-exact against OpenBSD compiled 0x0c (diff==[]).",
+  "Fixed dpPoll REO/WBM recovery and filtering: REO push_reason!=1 filtered after ownership claim; REO exception owned MSDU link descriptors returned to SW2WBM (PUT_IN_IDLE or foreign-RBM REL_MSDU) with SW2WBM full backpressure; WBM2SW3 validates REL_MSDU type, RXDMA/REO source, and rx->rbm/SW3 RBM (including HWCC bits 12:9) prior to buffer claim.",
+  "Verified stock dp_htt_ppdu_stats_attach (0x800 B), send_dfs_phyerr_offload_en_cmd_tlv (0xa005 / 0x250), and send_pdev_param_cmd_tlv (0x4003 / 0x52); added pure offline httBuildPpduStatsCfg (0x0e670211 / 0x0e670411 exact match to OpenBSD).",
+]
+next_action = [
+  "Obtain healthy Q6 idx1 baseline and/or Android runtime WMI 0x1d010 capture if available.",
+  "If a hardware test is authorized later, run isolated single-variable experiments (e.g. piano-wifi-rxhash=1 alone or piano-wifi-l6rxsel=4 alone) without changing default parameters.",
+]
 
 [[area]]
 id = "gpu_adreno735"

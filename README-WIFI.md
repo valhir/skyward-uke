@@ -3,7 +3,7 @@
 
 更新于 2026-12-13。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
 
-**Boot 65 后离线核查** [OpenBSD、原厂 Kiwi 和本地 RXDMA 对照](docs/WIFI-QWZ-RXDMA.md) 已完成。两条数据环均已挂接，三次 Q6 栈共同指向内部 idx1 的线索。原厂和 qwz 都有 RX 哈希种子配置，本地缺少该命令。尚未证明与断言有因果关系。另有异常回收缺口，详见对照报告。此次没有操作设备。
+**Boot 65 后离线核查与 P0–P2 离线落地（2026-12-13，`host-verified`，未上机）** [OpenBSD、原厂 Kiwi 和本地 RXDMA 对照](docs/WIFI-QWZ-RXDMA.md) 及 P0–P2 离线修复/对照实现已完成：核实原厂 `0x1d010` 触发条件（编译默认 `dp_rx_hash=1` + 出厂 `GROEnable=1`）并实现默认关闭的 `piano-wifi-rxhash` / `piano-wifi-rxhash-pdev`；深化 Q6 `idx1` 12 缓冲池回绕与 `+0x60` 回调核查；新增默认关闭的 OpenBSD 68 B / 400 B 模式（`piano-wifi-l6rxsel=4`）；修复 REO `push_reason` 过滤、REO 异常 `SW2WBM` 链接归还与 `WBM2SW3` 类型/来源/RBM 校验；新增纯离线 `HTT 0x11` PPDU 统计构造与原厂 `dp_htt_ppdu_stats_attach`/`0xa005`/`0x4003` 核查。默认启动路径未变，此次没有操作设备，仍缺实机 Android `0x1d010` 抓包与健康 `idx1` 基线。
 
 **Boot 65 实机（2026-12-13）** [OpenBSD qwz B 组](docs/WIFI-QWZ.md) 先启动 VDEV，成功响应后 +2 ms 正常、+7 ms 再次采到断言。Peer 未创建，REO 队列 0，认证帧 0。Boot 63–65 的 Q6 回溯中 12 个返回地址相同。[实机证据](docs/WIFI-MUYU-FLOW.md#boot-65-openbsd-qwz-b-组实机结果) 已归档。平板回到 Android `_a`，`macos_esp` 恢复 Boot 58C 并核对完整哈希。本轮仅启动 B 组。
 

@@ -1985,16 +1985,50 @@ def check_kiwi_cookie_conversion(bodies):
     print('Cookie conversion: SPT slot and cookie layout, CMEM page words, converted TX/RX release and REO value flags verified')
 
 
-def check_rx_hash_config(symbols, relocs, bodies):
+def check_rx_hash_config(rodata, relocs, symbols, bodies):
     # check_kiwi_selection already follows dp_ol_if_ops to soc +8. The first
     # VDEV can request hash keys even when LRO itself stays disabled.
+    section = re.search(r'(?ms)^RELOCATION RECORDS FOR \[\.rodata\]:\s*(.*?)(?=^RELOCATION RECORDS FOR |\Z)', relocs)
+    require(section, 'missing .rodata relocations for rx_hash_config')
+    for entry, name, pos, kind, bounds in [
+        (0x16f068, 'dp_rx_hash', 0x160, 2, (0, 1)),
+        (0x16f0e0, 'LROEnable', 0x163, 2, (0, 1)),
+        (0x16f130, 'GROEnable', 0x168, 1, (0, 3)),
+    ]:
+        ref = re.search(rf'(?m)^0*{entry:x}\s+R_AARCH64_ABS64\s+\.rodata\+0x([0-9a-f]+)$', section[1])
+        require(ref and rodata.startswith(name.encode() + b'\0', int(ref[1], 16)), f'check INI row {name}')
+        require(struct.unpack_from('<II8xII', rodata, entry + 8) == (pos, kind, *bounds), f'check INI bounds {name}')
+    init = bodies['cfg_parse']
+    at(init, 0xd28, r'mov\s+x12, #0x1')
+    at(init, 0xd2c, r'add\s+x11, x21, #0x15c')
+    at(init, 0xd30, r'movk\s+x12, #0x101, lsl #32')
+    at(init, 0xd44, r'str\s+x12, \[x11\]')  # +0x15c macid=1, +0x160 dp_rx_hash=1, +0x161 dp_rx_rr=1, +0x162 TSO=0, +0x163 LRO=0
+    at(init, 0xebc, r'stp\s+xzr, x13, \[x21, #0x168\]')  # +0x168 GROEnable=0
+    attach = bodies['wlan_cfg_soc_attach']
+    at(attach, 0x3d9984, r'ldrb\s+w8, \[x0, #0x160\]')
+    at(attach, 0x3d998c, r'strb\s+w8, \[x20, #0x20c\]')
+    at(attach, 0x3d99a4, r'ldrb\s+w8, \[x0, #0x163\]')
+    at(attach, 0x3d99ac, r'strb\s+w8, \[x20, #0x20e\]')
+    at(attach, 0x3d99c4, r'ldr\s+w8, \[x0, #0x168\]')
+    at(attach, 0x3d99c8, r'tbz\s+w8, #0x0, 0x3d99dc')
+    at(attach, 0x3d99cc, r'strb\s+w22, \[x20, #0x210\]')
     at(bodies['wlan_cfg_is_rx_hash_enabled'], 0x3da968, r'ldrb\s+w0, \[x0, #0x20c\]')
+    at(bodies['wlan_cfg_is_lro_enabled'], 0x3da944, r'ldrb\s+w0, \[x0, #0x20e\]')
+    at(bodies['wlan_cfg_is_gro_enabled'], 0x3da938, r'ldrb\s+w0, \[x0, #0x210\]')
     v = bodies['dp_vdev_attach_wifi3']
+    at(v, 0x179fc, r'add\s+x24, x8, #0x5c8')
+    at(v, 0x17a00, r'ldrb\s+w8, \[x24\]')
     at(v, 0x17a04, r'cbz\s+w8, 0x17a20')
     for pc, off in [(0x17a3c, 0x20e), (0x17a44, 0x210), (0x17a4c, 0x20c)]:
         at(v, pc, rf'ldrb\s+w[89], \[x8, #{off:#x}\]')
     at(v, 0x17a50, r'cbz\s+w8, 0x17d34')
+    at(v, 0x17a6c, r'ldrb\s+w9, \[x8, #0x20e\]')
+    at(v, 0x17a74, r'ldrb\s+w8, \[x8, #0x210\]')
     at(v, 0x17a78, r'cbz\s+w8, 0x17a94')
+    at(v, 0x17a7c, r'mov\s+w9, #0xee10')
+    at(v, 0x17a84, r'movk\s+w9, #0x1, lsl #16')
+    at(v, 0x17a8c, r'bfxil\s+w8, w9, #0, #18')
+    at(v, 0x17a90, r'stp\s+w10, w8, \[sp, #0x30\]')
     ops = bodies['dp_initialize_arch_ops_be']
     at(ops, 0x3b97dc, r'R_AARCH64_ADR_PREL_PG_HI21\s+\.text\+0x3bafa4')
     at(ops, 0x3b97ec, r'stp\s+x10, x13, \[x0, #0x198\]')
@@ -2012,18 +2046,46 @@ def check_rx_hash_config(symbols, relocs, bodies):
     at(v, 0x17ac0, r'ldr\s+x8, \[x19, #0x8\]')
     at(v, 0x17ac4, r'ldr\s+x8, \[x8, #0x48\]')
     at(v, 0x17af4, r'blr\s+x8')
+    at(v, 0x17af8, r'cbz\s+w0, 0x17c04')
+    at(v, 0x17c8c, r'strb\s+w8, \[x24\]')
     at(bodies['target_if_lro_hash_config'], 0x92ec4, r'R_AARCH64_CALL26\s+wmi_unified_lro_config_cmd')
     at(bodies['wmi_unified_lro_config_cmd'], 0x120338, r'ldr\s+x8, \[x8, #0x260\]')
     cmd = bodies['send_lro_config_cmd_tlv']
     at(cmd, 0x135018, 'paciasp')
     at(cmd, 0x135058, r'mov\s+w8, #0x4c')
     at(cmd, 0x13505c, r'movk\s+w8, #0x1aa, lsl #16')
+    at(cmd, 0x135124, r'ldr\s+x8, \[x8, #0xe00\]')
+    at(cmd, 0x135140, r'blr\s+x8')
     at(cmd, 0x135154, r'str\s+w0, \[x23, #0x4c\]')
     at(cmd, 0x135188, r'mov\s+w3, #0xd010')
     at(cmd, 0x135194, r'mov\s+w2, #0x50')
     at(cmd, 0x135198, r'movk\s+w3, #0x1, lsl #16')
     at(cmd, 0x1351a4, r'R_AARCH64_CALL26\s+wmi_unified_cmd_send_fl')
-    print('Kiwi conditional VDEV RX hash path: 20+44 seed bytes, WMI 0x1d010 TLV 0x1aa/80 B; runtime use unknown')
+    conv = bodies['wmi_tlv_pdev_id_conversion_enable']
+    at(conv, 0x14334c, r'R_AARCH64_ADR_PREL_PG_HI21\s+\.text\+0x141a1c')
+    at(conv, 0x143358, r'str\s+x9, \[x8, #0xe00\]')
+    print('Kiwi VDEV RX hash trigger verified: compiled dp_rx_hash=1/LRO=0/GRO=0, GRO/LRO sets 0x1/0x1ee10, '
+          'once-guard pdev+0x155c8, WMI 0x1d010 TLV 0x1aa/80 B with converted pdev_id')
+
+
+def check_ppdu_and_pdev_init(bodies):
+    ppdu = bodies['dp_htt_ppdu_stats_attach']
+    at(ppdu, 0x491f9c, r'mov\s+w0, #0x800')
+    at(ppdu, 0x491fa4, r'str\s+x0, \[x19, #0x4170\]')
+    dfs = bodies['send_dfs_phyerr_offload_en_cmd_tlv']
+    at(dfs, 0x13fa80, r'mov\s+w8, #0x4')
+    at(dfs, 0x13fa88, r'movk\s+w8, #0x250, lsl #16')
+    at(dfs, 0x13fae8, r'mov\s+w2, #0x8')
+    at(dfs, 0x13faec, r'mov\s+w3, #0xa005')
+    at(dfs, 0x13faf4, r'R_AARCH64_CALL26\s+wmi_unified_cmd_send_fl')
+    pdev = bodies['send_pdev_param_cmd_tlv']
+    at(pdev, 0x13147c, r'mov\s+w8, #0xc')
+    at(pdev, 0x131484, r'movk\s+w8, #0x52, lsl #16')
+    at(pdev, 0x131520, r'mov\s+w2, #0x10')
+    at(pdev, 0x131524, r'mov\s+w3, #0x4003')
+    at(pdev, 0x13152c, r'R_AARCH64_CALL26\s+wmi_unified_cmd_send_fl')
+    print('Kiwi PPDU/DFS/PDEV init verified: dp_htt_ppdu_stats_attach ring alloc 0x800 B, '
+          'DFS phyerr offload WMI 0xa005 TLV 0x250/8 B, PDEV param WMI 0x4003 TLV 0x52/16 B')
 
 
 def check_stock(tool, directory):
@@ -2175,6 +2237,10 @@ def check_stock(tool, directory):
         'dp_initialize_arch_ops_be': [],
         'dp_vdev_attach_wifi3': [],
         'wlan_cfg_is_rx_hash_enabled': [],
+        'wlan_cfg_is_lro_enabled': [],
+        'wlan_cfg_is_gro_enabled': [],
+        'dp_htt_ppdu_stats_attach': ['__qdf_mem_malloc'],
+        'send_dfs_phyerr_offload_en_cmd_tlv': ['wmi_unified_cmd_send_fl'],
         'dp_get_rx_hash_key_be': ['get_random_bytes'],
         'target_if_lro_hash_config': ['qdf_mem_copy', 'wmi_unified_lro_config_cmd'],
         'wmi_unified_lro_config_cmd': [],
@@ -2321,7 +2387,8 @@ def check_stock(tool, directory):
     check_kiwi_selection(relocs, bodies, threshold, size)
     check_kiwi_monitor_and_target_attach(symbols, data, rodata, relocs, bodies)
     check_kiwi_reo_and_repost(rodata, bodies)
-    check_rx_hash_config(symbols, relocs, bodies)
+    check_rx_hash_config(rodata, relocs, symbols, bodies)
+    check_ppdu_and_pdev_init(bodies)
     check_rx_ownership(bodies)
     check_service_map(bodies)
     check_pre_start(bodies, relocs)
@@ -2415,12 +2482,30 @@ def check_logs(directory):
               f'WMI count unchanged at {samples[0][1]}, last={samples[0][2]}')
 
 
+def check_factory_ini(path):
+    if not path.is_file():
+        return
+    lines = [line.split('#', 1)[0].strip() for line in path.read_text(errors='replace').splitlines()]
+    entries = {}
+    for line in lines:
+        if line == 'END':
+            break
+        if '=' in line:
+            k, v = (part.strip() for part in line.split('=', 1))
+            entries[k] = v
+    require(entries.get('GROEnable') == '1', 'check factory GROEnable=1')
+    require('dp_rx_hash' not in entries and 'LROEnable' not in entries, 'check factory dp_rx_hash/LROEnable defaults')
+    print('Factory WCNSS_qcom_cfg.ini: GROEnable=1, dp_rx_hash/LROEnable unset (compiled defaults 1/0); '
+          'live Android WMI capture still uncollected')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dump', type=Path, default=ROOT.parent / 'muyu-private-dump')
     parser.add_argument('--objdump', default=shutil.which('llvm-objdump') or '/opt/homebrew/opt/llvm/bin/llvm-objdump')
     args = parser.parse_args()
     check_stock(args.objdump, args.dump / 'os4040/modules/wifi-ref')
+    check_factory_ini(args.dump / 'os4040/firmware/kiwi/WCNSS_qcom_cfg.ini')
     check_logs(args.dump)
 
 

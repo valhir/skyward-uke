@@ -88,7 +88,7 @@ def main():
 
 def verify(tool, data, segs, scratch):
 
-    ring = disassemble(tool, data, segs, 0x0189be7c, 0xc0, scratch)
+    ring = disassemble(tool, data, segs, 0x0189be7c, 0x268, scratch)
     for address, pattern in [
         (0x189be84, r'r24 = memw\(r0\+#0xa4\)'),
         (0x189be8c, r'r6 \+= mpyi\(r1,#0x78\)'),
@@ -104,8 +104,49 @@ def verify(tool, data, segs, scratch):
         (0x189bf18, r'memw\(r17\+#0x0\) = r24'),
         (0x189bf2c, r'memw\(r17\+#0x60\) = ##0x1853748'),
         (0x189bf30, r'memw\(r17\+#0x64\) = r17'),
+        (0x189c028, r'r25 = ##-0x1f6bc000'),
+        (0x189c038, r'r2 = add\(##0x15189f8,mpyi\(r18,r2\)\)'),
+        (0x189c0d4, r'if \(p0\.new\) r2 = ##-0x1f6bcfe8'),
     ]:
         expect(ring, address, pattern, 'wal_rx_ring_setup')
+
+    idx0_caller = disassemble(tool, data, segs, 0x0189bcd0, 0x30, scratch)
+    expect(idx0_caller, 0x189bcd4, r'r1:0 = combine\(#0x0,r18\)', 'idx0 caller')
+    expect(idx0_caller, 0x189bcec, r'call 0x189be7c', 'idx0 caller')
+
+    idx3_caller = disassemble(tool, data, segs, 0x0189c6f4, 0x50, scratch)
+    expect(idx3_caller, 0x189c720, r'r1:0 = combine\(#0x3,r17\)', 'idx3 caller')
+    expect(idx3_caller, 0x189c734, r'call 0x189be7c', 'idx3 caller')
+
+    idx1_wrap = disassemble(tool, data, segs, 0x0189cb50, 0x110, scratch)
+    for address, pattern in [
+        (0x189cb54, r'p0 = cmp\.eq\(r1,#0x1\)'),
+        (0x189cb74, r'call 0x189be7c'),
+        (0x189cb90, r'r20 = add\(r19,#0xcb4\)'),
+        (0x189cb9c, r'memh\(r20\+#0x0\) = r16;\s*memh\(r20\+#0x2\) = r16'),
+        (0x189cbc0, r'call 0x189c6f4'),
+        (0x189cbcc, r'call 0x189cbe4'),
+        (0x189cc34, r'r2 = \+mpyi\(r16,#0xf0\)'),
+        (0x189cc48, r'r21 = add\(r20,add\(r2,##0x610\)\)'),
+    ]:
+        expect(idx1_wrap, address, pattern, 'idx1/dst0 wrapper')
+
+    idx1_init = disassemble(tool, data, segs, 0x018b6d48, 0x38, scratch)
+    for address, pattern in [
+        (0x18b6d4c, r'r1 = #0x1'),
+        (0x18b6d64, r'r3:2 = combine\(#0x8,##0x350\)'),
+        (0x18b6d70, r'call 0x189cb50'),
+    ]:
+        expect(idx1_init, address, pattern, 'internal idx1 init')
+
+    htt_setup = disassemble(tool, data, segs, 0x0189c864, 0x70, scratch)
+    for address, pattern in [
+        (0x189c864, r'call 0x1936a94'),
+        (0x189c8a4, r'call 0x189cb50'),
+        (0x189c8c0, r'p0 = cmp\.eq\(r19,#0x4\)'),
+        (0x189c8c8, r'r2 = mux\(p0,#0x3,#0x0\)'),
+    ]:
+        expect(htt_setup, address, pattern, 'wal_rx HTT refill/ring setup')
 
     refill = disassemble(tool, data, segs, 0x01936a94, 0xd0, scratch)
     for address, pattern in [
@@ -126,6 +167,29 @@ def verify(tool, data, segs, scratch):
     ]:
         expect(refill, address, pattern, 'wal_rx_refill_ring_setup')
 
+    # Ring +0x60 callback and bt #10 call site.
+    ring_cb = disassemble(tool, data, segs, 0x01853748, 0x70, scratch)
+    for address, pattern in [
+        (0x185374c, r'r2 = memb\(r0\+#0x3b\)'),
+        (0x1853750, r'if \(!cmp\.eq\(r2\.new,#0x2\)\) jump:t 0x1853760'),
+        (0x1853760, r'r2 = memub\(r0\+#0x3c\)'),
+        (0x1853764, r'p0 = bitsclr\(r2,#0x4\)'),
+        (0x1853768, r'if \(p0\.new\) r0 = #0x345'),
+        (0x185377c, r'r2 = memh\(r0\+#0x6c\)'),
+        (0x1853780, r'if \(!cmp\.eq\(r2\.new,#0x1\)\) jump:nt 0x18537ac'),
+        (0x185378c, r'memh\(r0\+#0x6c\) = #0x0'),
+        (0x1853790, r'r3 = memw\(r3\+#0xaf4\)'),
+        (0x1853794, r'p0 = tstbit\(r3,#0x0\)'),
+        (0x18537a0, r'r0 = r2 ; jump 0x1c01d20'),
+        (0x18537b0, r'r0 = #0x34e'),
+    ]:
+        expect(ring_cb, address, pattern, 'RX ring +0x60 callback')
+
+    bt10 = disassemble(tool, data, segs, 0x018c5a30, 0x20, scratch)
+    expect(bt10, 0x18c5a34, r'call 0x1279e30', 'bt #10 call site')
+    expect(bt10, 0x18c5a44, r'r0 = #0x24f', 'bt #10 post-call')
+    expect(bt10, 0x18c5a48, r'call 0x1279434', 'bt #10 post-call')
+
     # This callback walks indices 4..6. Its proximity to the saved context
     # does not put it on the faulting stack. The target is outside this ELF.
     callback = disassemble(tool, data, segs, 0x18510dc, 0x244, scratch)
@@ -139,11 +203,11 @@ def verify(tool, data, segs, scratch):
         (0x185131c, r'r0 = r1\s*; jump 0x1c01d2c'),
     ]:
         expect(callback, address, pattern, 'RX callbacks')
-    for target in (0x1c01d2c, 0x1c01bfc, 0x1cbbedc):
+    for target in (0x1c01d20, 0x1c01d2c, 0x1c01bfc, 0x1cbbedc):
         require(not any(base <= target < base + size for base, _, size in segs),
                 f'{target:#x} is now file-backed; review the missing code assumption')
-    print('Q6 callbacks: idx1 special byte +0x3a=8, +0x40 callback 0x1851318 jumps to 0x1c01d2c; '
-          'target and assert addresses outside file-backed AMSS segments')
+    print('Q6 callbacks: idx1 special byte +0x3a=8, +0x40 callback 0x1851318->0x1c01d2c, '
+          '+0x60 callback 0x1853748->0x1c01d20 (lines 0x345/0x34e), bt#10 0x18c5a44; targets outside AMSS ELF')
 
     header = HEADER.read_text()
     for pattern in [r'kQ6SramBase\s*=\s*0x01400000u', r'kQ6RxRingCb\s*=\s*0x01853748u', r'kQ6RxRingCbAt\s*=\s*0x60\b',

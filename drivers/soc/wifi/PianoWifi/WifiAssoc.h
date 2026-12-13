@@ -298,6 +298,25 @@ inline uint32_t assocBuildSetHwMode(WmiWriter &w, uint8_t *buffer, uint32_t capa
   return wmiEnd(w);
 }
 
+// WMI_LRO_CONFIG_CMDID (0x1d010): 20 B IPv4 + 44 B IPv6 Toeplitz RX hash seeds (80 B TLV 0x1aa; 84 B WMI).
+// Stock Kiwi dp_vdev_attach_wifi3 sends this when dp_rx_hash=1, leaving lro_enable/tcp_flag 0 unless LRO/GRO is on.
+inline uint32_t assocBuildLroConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t pdevId,
+                                    const uint32_t *ipv4Seed, const uint32_t *ipv6Seed, bool lroEnable = false,
+                                    uint32_t tcpFlags = 0)
+{
+  if (!ipv4Seed || !ipv6Seed) return 0;
+  wmiBegin(w, buffer, capacity, kWmiCmdLroConfig);
+  uint8_t *cmd = wmiStruct(w, kWmiTagLroInfoCmd, 19);
+  if (cmd) {
+    wmiPut(cmd, 0, lroEnable ? 1u : 0u);
+    wmiPut(cmd, 1, tcpFlags & kWmiLroTcpFlagMask);
+    for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) wmiPut(cmd, 2 + i, ipv4Seed[i]);
+    for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) wmiPut(cmd, 7 + i, ipv6Seed[i]);
+    wmiPut(cmd, 18, pdevId);
+  }
+  return wmiEnd(w);
+}
+
 // A radio parameter: the radio, the parameter, the value.
 inline uint32_t assocBuildPdevSetParam(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t param, uint32_t value)
 {

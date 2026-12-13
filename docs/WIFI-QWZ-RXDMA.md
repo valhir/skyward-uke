@@ -18,12 +18,12 @@
 
 | 环节 | 可复查依据 |
 | --- | --- |
-| VDEV 挂接时的判断 | `dp_vdev_attach_wifi3` 在 `0x17a04` 有前置分支，随后检查 cfg 的 `+0x20e/+0x210/+0x20c`。最后一项是 RX hash。只有 hash 打开时也能进入种子路径。原厂编译默认开启 hash，运行值未采集。 |
+| VDEV 挂接时的判断 | `dp_vdev_attach_wifi3` 在 `0x179fc..0x17a04` 检查 pdev 单次标志 `[x25+0x155c8]`（成功返回 0 后在 `0x17c8c` 置 1），随后检查 cfg `+0x20e/+0x210/+0x20c`。`cfg_parse` 编译默认 `dp_rx_hash=1`（`+0x160`）、`LROEnable=0`（`+0x163`）、`GROEnable=0`（`+0x168`）；出厂 `WCNSS_qcom_cfg.ini` 设 `GROEnable=1` 且未覆盖前两项。当 LRO 或 GRO 打开时（`0x17a6c..0x17a90`）写入 `lro_enable=1`、`tcp_flag_word=0x1ee10`；仅开 `dp_rx_hash` 时二者保持 0 仍下发种子。仍缺实机 Android WMI 抓包。 |
 | 生成种子 | BE 操作表 `0x4e0+0x198=0x678`，`0x17abc` 间接调用 `dp_get_rx_hash_key_be`。两次 `get_random_bytes` 分别为 20 和 44 B。 |
 | 分派 | `.data dp_ol_if_ops 0xf0d8+0x48` 对应 `target_if_lro_hash_config`，调用点 `0x17af4`。随后经 `wmi_unified_lro_config_cmd` 和 `.data tlv_ops 0xd948+0x260`。 |
-| 编码 | `send_lro_config_cmd_tlv` 从 `0x135018` 开始，TLV 头 `0x01aa004c`，PDEV 写在 `+0x4c`，发送长度 80 B，命令号 `0x1d010`。 |
+| 编码 | `send_lro_config_cmd_tlv` 从 `0x135018` 开始，TLV 头 `0x01aa004c`，经 `wmi_tlv_pdev_id_conversion_enable` 注册的 `convert_host_pdev_id_to_target_pdev_id`（`0x141a1c`）转换 `pdev_id` 写入 `+0x4c`，发送长度 80 B，命令号 `0x1d010`。 |
 
-本地 [WifiSta.h](../drivers/soc/wifi/PianoWifi/WifiSta.h) 的 Peer 默认路由设置了 `kDpRxHashEnable`，没有找到对应的 WMI 种子命令。Boot 65 在创建 Peer 前已失败，Boot 63 在扫描时已失败，因此 **Peer 默认路由位本身解释不了两次故障**。若原厂在 VDEV 挂接时就配置种子，这条差异会早于两个触发点。当前所有哈希槽又都指向 SW1，缺种子对分流的影响可能很小。不能据此把它判为根因。
+本地已在 [WifiAssoc.h](../drivers/soc/wifi/PianoWifi/WifiAssoc.h) 实现 `assocBuildLroConfig`（84 B WMI / 80 B TLV `0x1aa`），并在 [WifiLink.h](../drivers/soc/wifi/PianoWifi/WifiLink.h)（`kLinkRxHash=632`，`kLinkSendRxHash` 在 `VDEV_CREATE` 前发送）与 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)（`piano-wifi-rxhash=0..2`，`piano-wifi-rxhash-pdev=0..2`）接入**默认关闭**的离线/可选实验开关；与 OpenBSD 编译输出的 `0x1d010` 布局逐字节核对一致。Boot 65 在创建 Peer 前已失败，Boot 63 在扫描时已失败，因此 **Peer 默认路由位 `kDpRxHashEnable` 本身解释不了两次故障**。当前所有哈希槽又都指向 SW1，缺种子与 7 ms 断言之间的因果关系仍未建立。
 
 ## 2. 从 DMA 窗口到进入扫描
 
@@ -34,7 +34,7 @@
 | 公共环 | `qwz_dp_alloc` 先建 WBM idle/link、CC 和公共环，再分配 RXDMA。REO DST 在 WMI INIT 前另建 | `dpPlan/dpProgramRange` 在 INIT 前分两阶段完成 13 个块。两端均有 idle、SW2WBM、REO reinject/exception/cmd/status 和四条 REO DST。两端 TX 完成用 WBM2SW0/2/4，RX release 用 3。不能因 RX RBM=6 就补配 WBM2SW1。 |
 | 版本与模式 | 1 个逻辑 PDEV、2 个 RXDMA。统一 READY 后请求 DBS，再发 4 B HTT 版本请求并等回复。超时失败，大版本不匹配的 ENOTSUP 被上层放行 | Boot 65 的 EXT2 已解析，服务 304 为 yes，`wmiSkipLegacyPdevSetup` 跳过旧模式和 PDEV 参数组。先发信道表再握手。版本超时也能继续，本次实收 3.129。不能照搬 DBS 命令。 |
 | 目标挂接 | `qwz_dp_rx_htt_setup` 发 4 条 0x0b，再发 2 条 0x0c。普通路径 `rxdma1_enable=false`，`qwz_dp_rx_pdev_alloc` 直接返回，默认 monitor 配置发送代码在 `#if 0` 内 | Boot 65 在 627 → 628 → 631 → 607 → 608 依次完成版本、建环、选择、创建 VDEV、扫描。共 12 条 HTT（1+7+2+2）。Boot 63 为 10 条，缺最后两个 monitor 选择。每条成功提交只表明传输层接受。 |
-| MAC 启动 | `qwz_mac_op_start` 发 PMF QoS、动态带宽、ARP AC、DFS PHYERR offload、PPDU 统计、mesh multicast 等，再更新信道表及哈希种子 | 本地有四个 PDEV 参数构造，但 Boot 65 的 EXT2 路径跳过这组。未找到对应的 DFS 和 HTT PPDU 请求。单 PDEV 0 下编译回放的 PPDU 请求为 `0e670211/0e670411`，均 4 B。接收到 HTT 0x30 格式事件不等于发过 0x11。PPDU 是统计订阅，暂列次要。 |
+| MAC 启动 | `qwz_mac_op_start` 发 PMF QoS、动态带宽、ARP AC、DFS PHYERR offload、PPDU 统计、mesh multicast 等，再更新信道表及哈希种子 | 本地有四个 PDEV 参数构造，但 Boot 65 的 EXT2 路径跳过这组。原厂静态核查已验证 `dp_htt_ppdu_stats_attach`（0x800 B 环）、`send_dfs_phyerr_offload_en_cmd_tlv`（WMI `0xa005`，TLV `0x250`/8 B）和 `send_pdev_param_cmd_tlv`（WMI `0x4003`，TLV `0x52`/16 B）。[WifiHtt.h](../drivers/soc/wifi/PianoWifi/WifiHtt.h) 新增纯离线构造 `httBuildPpduStatsCfg`（`0x11`，`pdev_id` 移位 9 避开 bit 8 `SOC_STATS`），单 PDEV 0 下与 OpenBSD 输出 `0e670211/0e670411` 逐字节一致（未接入默认路径）。 |
 | 管理帧 | `qwz_mgmt_rx_event` 处理 WMI 管理事件，独立于正常数据交付 | `linkPump` 先处理 CE/WMI 后做 `httTurn`，扫描阶段外层调用 `dpPoll`，交给 Level 7 后由 `linkAttachStationDp` 接管并丢弃上层数据。Level 8 才交付网络栈。收到 0x7001 无法证明 REO 数据交付正常。 |
 
 ## 3. HTT 逐字段核对
@@ -59,12 +59,12 @@ W12 列用十六进制。OpenBSD 顺序为共享 → MAC0 → MAC1 → ERR0。�
 
 | MAC0 报文 | 字节 | W0 | W5 | W7（头偏移 / 包偏移） | W11 |
 | --- | ---: | --- | --- | --- | --- |
-| qwz | 68 | 0400010c | 01240000 | 01100190（272 / 400） | 0 |
+| qwz / Qwz68 | 68 | 0400010c | 01240000 | 01100190（272 / 400） | 0 |
 | Port72 | 72 | 1400010c | 01240000 | 01100190（272 / 400） | 0 |
 | Kiwi112，Boot 65 | 112 | 0c00010c | 00200000 | 00000110（0 / 272） | 20 |
 | KiwiMode4 | 112 | 0c00010c | 00200000 | 00000190（0 / 400） | 20 |
 
-W0/W5/W7/W11 为十六进制，括号内是十进制字节。MAC1 的 W0 增加 0x100。共同字段 W1=2048 B，W4=BAR，W6=0xd，W8=0x00900000，MSDU_END=0。qwz 开组播、单播和 Null Data。Boot 65 仅开单播，带有效丢弃阈值 32；另两条 MON_STATUS 选择为 1408 B，过滤全零。Port72 比 qwz 多 RXMON 位及 1 个尾字。**现有三种选择均不能逐字复现 qwz**。Kiwi 的 272 来自原厂静态路径，发送端和解析端均选了 272，现有日志未包含可直接验证实际包起点的数据帧。
+W0/W5/W7/W11 为十六进制，括号内是十进制字节。MAC1 的 W0 增加 0x100。共同字段 W1=2048 B，W4=BAR，W6=0xd，W8=0x00900000，MSDU_END=0。qwz 开组播、单播和 Null Data。Boot 65 仅开单播，带有效丢弃阈值 32；另两条 MON_STATUS 选择为 1408 B，过滤全零。Port72 比 qwz 多 RXMON 位及 1 个尾字。[WifiDp.h](../drivers/soc/wifi/PianoWifi/WifiDp.h) 已新增 `HttRxSelMode::Qwz68`（`piano-wifi-l6rxsel=4`，`httBuildRxSelectionQwz` 68 B + `RxLayout::Port` 400 B 成对回放，不发送 `MON_STATUS` 选择），与 OpenBSD 编译输出逐字一致（`diff == []`）。Kiwi 的 272 来自原厂静态路径，发送端和解析端均选了 272，现有日志未包含可直接验证实际包起点的数据帧。
 
 ## 4. 接收完成与所有权回收
 
@@ -75,9 +75,9 @@ W0/W5/W7/W11 为十六进制，括号内是十进制字节。MAC1 的 W0 增加 
 | 首投和补充 | 只填 HOST1_TO_FW，FW 填两条 MAC 环。2 KiB、RBM 6。回收后换新 mbuf；空余多时可用 free list 补充。此版 host2rxdma 中断掩码为空，不能据此假定有独立低水位中断 | 共享环投 16383 个，MAC 环初始为空。另有每 MAC 1023 个 1408 B、RBM 8 的状态缓冲区。模拟 tail=8222 时 free=8222、待归还 0、无重投。不能只凭 tail 前进就重复提交在途缓冲区。 |
 | Cookie 转换 | 每页 512 项，TX、RX 分页，RX 从第 256 页起。WBM 转换请求 GLOBAL 和 SW3。转换 VA 有 magic 和 in_use 保护 | SPT 共 65536 项，存带标签的索引。RX/TX 索引可重叠，靠环区分，状态 cookie 从 16384 开始。Boot 65 WBM 转换读回 0x1ba。REO 仍以原始地址和 cookie 为主键，转换值用于核对。不能把 qwz 的 RX 起点直接放入本地 SPT。 |
 | REO | 四环各 2048，IX2/3=0x43214321，老化 40/40/40/100 ms，按中断组服务；命令状态有消费者 | 四环各 2048，IX2/3=0x11111111，老化 100/100/100/40 ms，四环共享每轮 64 个名额。REO STATUS 已建，`dpPoll` 没有相应的状态处理。两端异常环 128，SW2WBM 64，REO CMD/STATUS 256/2048。 |
-| REO 正常交付 | 只放行 push reason 1，先回收所有权；支持多缓冲合并 | 字段相同的两个人工单缓冲帧，reason 0 和 1 各交付 1 次。本地未用 push reason 拦截错误。要求 first 且 last、无 continuation、Ethernet 解封装，多 MSDU 和跨缓冲帧会被丢弃。 |
-| REO 异常 | 先看 SW2WBM 空位，按 link 和 RBM 选择释放动作，最后交还 link 描述符 | 人工异常含两个 MSDU，重投数增加 2，SW2WBM 生产索引仍是 0。归还了数据缓冲区，未归还 link。正常环遇到 link 也只有计数。持续异常有耗尽风险。 |
-| WBM2SW3 | 1024 槽。检查类型、来源、RBM 6/8，转换条目取独立 cookie 字段 | 16384 槽。转换条目使用带标签的值。模拟地址和 cookie 正确，但类型为 link 或 RBM 为 0 的条目，分别被重投一次。需在认领前判定类型和来源，再处理合法的特殊路径。 |
+| REO 正常交付 | 只放行 push reason 1，先回收所有权；支持多缓冲合并 | **已修复并完成主机验证**：在回收所有权和检查 HWCC 后拦截 `push_reason != 1`（`rxPushReasonFiltered` 计数）。人工单缓冲帧 `reason=0` 仅回收不交付、`reason=1` 正常交付。多 MSDU 和跨缓冲帧仍丢弃。 |
+| REO 异常 | 先看 SW2WBM 空位，按 link 和 RBM 选择释放动作，最后交还 link 描述符 | **已修复并完成主机验证**：按 `SW2WBM` 空位背压暂停（`excSw2WbmFull`），校验非零槽 RBM，自有条目按 `PUT_IN_IDLE`、异源 RBM 按 `REL_MSDU` 写回 `SW2WBM`（`excLinksReturned`、`excLinksRelMsdu`）。人工双 MSDU 异常 `repost=2` 且 `sw2wbm_head=8`，并通过多缓冲/回绕/重投防护测试。 |
+| WBM2SW3 | 1024 槽。检查类型、来源、RBM 6/8，转换条目取独立 cookie 字段 | **已修复并完成主机验证**：认领前校验描述符类型（仅 `REL_MSDU=0`）、来源（仅 `RXDMA=1` / `REO=2`）与 RBM（仅 `rx->rbm` / `SW3=8`，含 HWCC 位 `12:9`）。人工 `MSDU_LINK`、TQM/FW/SW 来源及 RBM 0/1 均被拦截且 `repost=0`。 |
 | RXDMA 错误环 | `qwz_dp_process_rxdma_err` 的处理体在 `#if 0` 中，不能作为已运行的回收实现 | `httTurn` 只计数并推进尾指针。空白条目模拟得到 seen=1、tail=8 字、repost=0。没有解码动作，真实条目是否附带需归还的 link 仍取决于格式。 |
 | 监听环 | 该版本普通路径未启用 MON_STATUS | 当前按状态环尾指针循环复用，未验证完成 TLV。Boot 63–65 采样的 status tail 均为 0，不能从这里推断出错误回收。 |
 
@@ -99,14 +99,18 @@ W0/W5/W7/W11 为十六进制，括号内是十进制字节。MAC1 的 W0 增加 
 1. **共享环已绑定。** 用每次转储的共享 HP 地址作为 `httPlan` 的唯一地址输入。逐项核对共享环基址、TP、规模，以及两条数据环和两条状态环的基址、HP、容量。三次 `refill[3]+0x58/+0x68` 都指向两条 idx2。HTT 环号 5、固件 refill 表索引 3、固件 RX 索引 2 属于三个编号空间。错误目的环的主机映射未在现有转储中直接验证。
 2. **refill[0] 的来源可缩小。** 基址 0x9931f5c0 位于 QMI 向固件提供的 7360 KiB 内存区间 [0x99000000, 0x99730000)。它不等于主机 HTT 环基址。两个挂接槽空并不能证明少发 HTT 命令。该表项的完整用途仍未知。
 3. **三次最具体的共同线索在第一个 RX 上下文的 idx1。** SP+0x88、+0x8c、+0x9c、+0xac 分别等于上下文、上下文+0xaf4、idx1 硬件对象和 idx1 环对象。SP+0xe0 的两字均为 `01496f70 e0f70410`，在 Boot 64/65 的 idx1 环 0x01484aa8 已保存的前 16 个槽中，均精确命中索引 7（从 0 计）。这条环使用固件 SRAM，32 槽，与主机 idx2、idx4 分开。栈中可能有残留值，现有样本未保存全部槽位，也没有正常对照，不能声称故障指令正在处理这个槽。
-4. **固件边界。** `wal_rx_ring_setup` 在 0x189bee8 对 idx1 特判，写 +0x3a 为 8；环 +0x40 计时器对象的回调字段 +0x54 为 0x1851318，跳向 0x1c01d2c。该目标和断言对 0x1c01bfc / 0x1cbbedc 都不在本机 AMSS ELF 的文件映射段内。0x18510dc 的循环从索引 4 走到 6，也访问上下文 +0xaf4。仅靠地址接近不能把它当作断言调用者。三次 LR 序列一致，缺少触发条件所在代码。
+4. **固件边界与 idx1 初始化链。** `wal_rx_ring_setup`（`0x189be7c`）的硬件基址表为 `0x15189f8 + 0x130*idx`（`idx1.hw = 0x1518b28`，TP 寄存器 `0xe0943018`），共有三个直接调用者：`0x189bcec`（`idx0`）、`0x189c734`（`idx3`）和 `0x189cb74`（包装函数 `0x189cb50`，先建 `idx1`、写 `rx_ctxt+0xcb4/+0xcb6`、再建 `idx3` 和 `dst_ring[0]`）。`0x189cb50` 仅由内置路径 `0x18b6d70`（`idx1`，8 槽 / `0x350` B）与 HTT 路径 `0x189c8a4`（`refill[3]` vs `refill[0]`）调用。Boot 64/65 转储确认 `rx_ring[1].hw` `HP=TP=0x3e`（32 槽）、`rx_ring[1].ring` 前 12 个槽步长固定 `0x3c0`（960 B，RBM=4）并在第 12 槽回绕重复槽 0..3（与 `rx_ctxt+0xcb4 = 0x000c000c` 一致）、`dst_ring[0]` 位于 `ctx0+0x610`。环 `+0x40` 计时器回调 `0x1851318` 跳向 `0x1c01d2c`；环 `+0x60` 回调 `0x1853748` 检查 `+0x3b==2`、`+0x3c` bit 2（`idx!=2` 失败打线 `0x345`）和 `+0x6c==1`（`idx==2` 失败打线 `0x34e`），并通过 `ctx+0xaf4` bit 0 后跳向 `0x1c01d20`。`0x1c01d20/0x1c01d2c/0x1c01bfc/0x1cbbedc` 均不在本机 AMSS ELF 文件映射段内；`bt #10`（`0x18c5a44`）紧随调度循环 `call 0x1279e30`。三次 LR 序列一致，仍缺少正常对照与触发条件所在代码。
 5. **观察盲区。** 所有 30 次扫描采样的共享 tail 为 8222，MAC HP、ERR HP、STATUS TP 均为 0。两个 MAC 预填上限合计 8190，差值 32 的去向没有逐 cookie 证据。MAC 环由固件和硬件使用，主机 HP 影子为 0 无法判定实际空满。Boot 63 的 idx4 长度与本地状态缓冲区大小不符，Boot 64/65 补发两条状态选择后已一致，仍断言。Boot 53-retry1、54、56 未开状态环也曾记录 line 845，不能把状态环当作唯一必要条件。
 
-## 6. 排查次序与复核
+## 6. 排查次序与本轮离线落地
 
-1. **先补证据。** 查找健康基线中 idx1 的槽、硬件指针、对象标志、对应帧和回收记录。现有 `dst_ring[0]` 指向内部 SRAM，尚缺两个主机 ERR 环在固件侧的直接映射。不要把内部索引当成同号 HTT ID。核对 Android 在目标 VDEV 首次挂接时是否实际发过 0x1d010、使用哪个 PDEV 和返回结果。
-2. **只改变一项做模拟。** 可继续离线模拟仅下发哈希种子、禁用实际 LRO 的报文，验证 PDEV 映射、时序与失败处理。另做 qwz 68 B 选择与 400 B 解包的成对回放，不能只改 W7。当前对照没有修改驱动或准备新启动镜像。
-3. **独立处理回收问题。** 按归属和类型校验 WBM、拒绝 REO 错误路由、在 SW2WBM 满时保留异常条目并等待空位。加上重复归还、跨环、回绕和多缓冲测试。与断言实验分开，便于归因。
+1. **已完成的 P0/P1/P2 离线工作（未改默认行为、未上机）**：
+   - **P0-1（`0x1d010` 触发条件与离线实现）**：核实 `dp_rx_hash=1`（编译默认）与 `GROEnable=1`（出厂 INI）共同打开 `dp_vdev_attach_wifi3` 单次分支，并实现 `assocBuildLroConfig` + 默认关闭的 `piano-wifi-rxhash` / `piano-wifi-rxhash-pdev`。
+   - **P0-2（`idx1` 与回调验证）**：在 [wifi-q6-layout.py](../tools/wifi-q6-layout.py) 与 [wifi-qwz-rxdma.py](../tools/wifi-qwz-rxdma.py) 完成 `wal_rx_ring_setup` 三调用链、`+0x60` 回调 `0x1853748`、`bt #10`、`idx1` 12 缓冲回绕与 `dst_ring[0]` 核对。
+   - **P1-1（OpenBSD 68 B / 400 B 模式）**：新增 `HttRxSelMode::Qwz68`（`piano-wifi-l6rxsel=4`）与成对 400 B 回放测试（`diff == []`）。
+   - **P1-2（REO/WBM 回收与过滤）**：补齐 REO push reason 过滤、REO 异常 link 描述符归还（含 SW2WBM 满背压与异源 RBM `REL_MSDU`）及 WBM2SW3 类型/来源/RBM 校验，并在 [dp_host.cpp](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 覆盖回绕、重复与异源用例。
+   - **P2（PPDU 统计与 PDEV 参数核对）**：补充 `dp_htt_ppdu_stats_attach` / `send_dfs_phyerr_offload_en_cmd_tlv` / `send_pdev_param_cmd_tlv` 静态核对与纯离线 `httBuildPpduStatsCfg`（`0x0e670211/0x0e670411`）。
+2. **尚缺的外部证据与后续单变量实验**：仍缺健康基线下的 Q6 `idx1` 状态、Android 实机 `0x1d010` 抓包，以及位于 AMSS 文件映射段之外的 `0x1c01bfc`/`0x1c01d20` 代码。后续若获准上机，应在保持默认值不变的前提下，每次仅启用一个独立开关（如单发 `piano-wifi-rxhash=1` 或 `piano-wifi-l6rxsel=4`）验证。
 
 本机源码缓存位于 `../muyu-build/qwz-ref/e1004a864b5a9a519eb2b0f63988b7e2184ba020/`。也可用 `--src` 指定已有的该版本 OpenBSD `sys/dev/ic`。不提供 `--dump` 时只跑主机对照。测试日志保存在 `../muyu-build/qwz-audit.ylUb1kh8/`，原始转储留在仓库外。
 

@@ -754,7 +754,8 @@ constexpr uint32_t kPreHoldMsDefault = 8000;      // with kPreNoScan: how long t
 // before that. The rings are announced through the firmware's data interface (HTT, transport service 0x0300 on pipes 4 out /
 // 1 in, connected before the message interface, no credit flow control and no receive credits), with a version request after
 // the firmware's ready event. Facts of the Ubuntu tree of §3 (dp_htt, dp_rx, hal): behaviour, message layouts and values only.
-constexpr uint32_t kHttMsgVersionReq = 0x00, kHttMsgSrngSetup = 0x0b, kHttMsgRxRingSelectionCfg = 0x0c;
+constexpr uint32_t kHttMsgVersionReq = 0x00, kHttMsgSrngSetup = 0x0b, kHttMsgRxRingSelectionCfg = 0x0c,
+                   kHttMsgPpduStatsCfg = 0x11;
 constexpr uint32_t kHttT2hVersionConf = 0x00, kHttT2hPeerMap = 0x03;
 constexpr uint32_t kHttT2hPpduIdFormat = 0x30;
 constexpr uint32_t kHttVersionMajor = 3;          // the major version this host speaks
@@ -843,6 +844,18 @@ enum WmiStaTag : uint32_t {
   kWmiTagVdevNssChainParamsCmd = 0x2fb, kWmiTagRegRuleExt = 0x3a9,
   kWmiTagRegChanListCcExtEvent = 0x3aa, kWmiTagMloPeerCreateParams = 0x3d5, kWmiTagMloVdevStartParams = 0x3d6,
 };
+constexpr uint32_t kWmiCmdLroConfig = 0x1d010u, kWmiTagLroInfoCmd = 0x1aau;
+constexpr uint32_t kWmiLroIpv4SeedWords = 5u, kWmiLroIpv6SeedWords = 11u;
+constexpr uint32_t kWmiLroTcpFlagMask = 0x3ffffu, kWmiLroKiwiTcpFlags = 0x1ee10u;   // tcp_flag=0x10, mask=0xf7 << 9
+enum class WmiRxHashMode : uint8_t { Off = 0, HashOnly = 1, KiwiGro = 2 };
+inline const char *wmiRxHashModeName(WmiRxHashMode mode)
+{
+  switch (mode) {
+  case WmiRxHashMode::HashOnly: return "hash-only";
+  case WmiRxHashMode::KiwiGro: return "kiwi-gro";
+  default: return "off";
+  }
+}
 constexpr uint32_t kWmiVdevNssChainParamsWords = 18;  // 72 B payload (0x4c B with TLV header, send_vdev_nss_chain_params_cmd_tlv)
 // The regulatory event (both forms begin with the same fourteen words: status, radio, country (two characters in the low half),
 // radios, country number, domain, radar region, radio bitmap, the two bands' least and largest bandwidths, the two bands' rule
@@ -1121,7 +1134,12 @@ constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPd
 // on the transmit completion ring (stock dp_tx_comp_get_params_from_hal_desc_be, 0x3bfd40 ldrb [x1,#0xb], 0x3bfd44 tbz #6).
 // Without the bit the entry carries the address info as written. A transmit completion on WBM2SW0 has the TQM's reason in
 // 16:13 of info0.
-constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3;
+constexpr uint32_t kDpRelSrcMask = 0x7, kDpRelSrcTqm = 0, kDpRelSrcRxdma = 1, kDpRelSrcReo = 2, kDpRelSrcFw = 3,
+                   kDpRelSrcSw = 4;
+constexpr uint32_t kDpWbmRelBmActShift = 3, kDpWbmRelBmActPutInIdle = 0, kDpWbmRelBmActRelMsdu = 1;
+constexpr uint32_t kDpWbmRelDescTypeShift = 6, kDpWbmRelDescTypeMask = 0x7, kDpWbmRelDescTypeRelMsdu = 0,
+                   kDpWbmRelDescTypeMsduLink = 1;
+constexpr uint32_t kDpWbmRxCcRbmShift = 9, kDpWbmRxCcRbmMask = 0xf;
 constexpr uint32_t kDpTqmReasonShift = 13, kDpTqmReasonMask = 0xf;
 // Cookie conversion (the hardware turning a cookie into a host value through the PPT in the chip's CMEM and the SPT pages in
 // host memory): stock dp_rx_desc_pool_init_be (0x3be428) stores the descriptor's address in SPT page ppt, slot e (8 bytes each,
@@ -1153,6 +1171,7 @@ constexpr uint32_t kDpReoCookieEnables = (1u << 19) | (1u << 20), kDpWbmCookieEn
 constexpr uint32_t kDpMsduFirst = 1u << 0, kDpMsduLast = 1u << 1, kDpMsduContinuation = 1u << 2;
 constexpr uint32_t kDpMsduLenShift = 3, kDpMsduLenMask = 0x3fff;
 constexpr uint32_t kDpReoBufTypeLinkDesc = 1u << 0, kDpReoPushShift = 1, kDpReoErrShift = 3;
+constexpr uint32_t kDpReoPushErrDetected = 0u, kDpReoPushRoutingInstruction = 1u;
 // WCN7850 receive descriptor (400 bytes with the optional 128-byte packet header block):
 // offsets verified by clang offsetof against mainline ath12k wifi7/hal_rx_desc.h.
 constexpr uint32_t kRxDescBytes = 400, kRxDescInfo5 = 50, kRxDescInfo10 = 80, kRxDescInfo11 = 84, kRxDescInfo13 = 128,
@@ -1181,6 +1200,7 @@ constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2
 // word 4 bit 24, multicast, unicast and null data in word 5 bits 18, 21, 24); word 6 the TLVs (MPDU start 0, packet 2, MSDU
 // end 3); word 7 the packet's offset (15:0) and the 802.11 header's (31:16); word 8 the MPDU start's (31:16); word 9 the MSDU
 // end's (15:0); the rest 0.
+constexpr uint32_t kHttRxSelectionQwzWords = 17;
 constexpr uint32_t kHttRxSelectionWords = 18;
 constexpr uint32_t kHttRxSelectionKiwiWords = 28;
 constexpr uint32_t kHttRxSelOffsetValid = 1u << 26, kHttRxSelDropThreshValid = 1u << 27, kHttRxSelRxMon = 1u << 28;
@@ -1190,13 +1210,14 @@ constexpr uint32_t kHttRxSelTlvs = (1u << 0) | (1u << 2) | (1u << 3);
 constexpr uint32_t kHttRxSelKiwiDropThresh = 32u;
 // Opt-in Level 6/7 HTT 0x0c (RX_RING_SELECTION_CFG) diagnostic modes (piano-wifi-l6rxsel).
 // Default Off preserves Boot 51..53 behavior (no 0x0c at Level 6/7).
-enum class HttRxSelMode : uint8_t { Off = 0, Port72 = 1, Kiwi112 = 2, KiwiMode4 = 3 };
+enum class HttRxSelMode : uint8_t { Off = 0, Port72 = 1, Kiwi112 = 2, KiwiMode4 = 3, Qwz68 = 4 };
 inline const char *httRxSelModeName(HttRxSelMode mode)
 {
   switch (mode) {
   case HttRxSelMode::Port72: return "port-72B";
   case HttRxSelMode::Kiwi112: return "kiwi-112B";
   case HttRxSelMode::KiwiMode4: return "kiwi-mode4-112B";
+  case HttRxSelMode::Qwz68: return "qwz-68B";
   default: return "off";
   }
 }

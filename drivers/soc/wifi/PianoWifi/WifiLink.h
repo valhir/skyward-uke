@@ -51,6 +51,8 @@ enum LinkStep : int {
   kLinkCountry = 630,
   // Opt-in HTT 0x0c (RX_RING_SELECTION_CFG) sent right after SRNG setup and before VDEV_CREATE (piano-wifi-l6rxsel).
   kLinkRxSelection = 631,
+  // Opt-in WMI 0x1d010 (WMI_LRO_CONFIG_CMDID, RX hash seed setup) sent before VDEV_CREATE (piano-wifi-rxhash).
+  kLinkRxHash = 632,
 };
 
 enum LinkError : int {
@@ -63,7 +65,7 @@ enum LinkError : int {
 enum LinkPending : uint32_t {
   kLinkSendNothing = 0, kLinkSendMacConfig, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
   kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendStats,
-  kLinkSendHttVersion, kLinkSendSrng, kLinkSendRxSel, kLinkSendCountry,
+  kLinkSendHttVersion, kLinkSendSrng, kLinkSendRxSel, kLinkSendRxHash, kLinkSendCountry,
 };
 
 // The country: where a change stands, and how it ended. A change is done only when the firmware's regulatory event says
@@ -112,6 +114,7 @@ inline const char *linkStepName(int step)
   case kLinkHandOff: return "the scan is done: the virtual device stays for level 7";
   case kLinkCountry: return "setting the country (piano-wifi-country)";
   case kLinkRxSelection: return "the receive ring selection";
+  case kLinkRxHash: return "the receive hash seed configuration";
   default: return "stopped";
   }
 }
@@ -164,6 +167,11 @@ struct LinkOptions {
   uint32_t initW54 = 0;
   uint32_t initExt = 0;
   HttRxSelMode rxSelection = HttRxSelMode::Off;
+  WmiRxHashMode rxHashMode = WmiRxHashMode::Off;
+  uint32_t rxHashPdevId = kWmiPdevIdSoc;
+  uint32_t rxHashIpv4[kWmiLroIpv4SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du};
+  uint32_t rxHashIpv6[kWmiLroIpv6SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du, 0x7c14e923u,
+                                                0x51b93a8fu, 0xa260d4c7u, 0x1e8f75b2u, 0x93c46109u, 0x4b7d28e5u};
   uint32_t statsWaitMs = 1000, httVersionWaitMs = 2000, ringSettleMs = 300;
   // Level 7: after the last scan the virtual device is kept and the ladder hands its transport over (kLinkHandOff) instead of
   // tearing it down.
@@ -366,7 +374,7 @@ struct Link {
   int lastCommandStep = 0;        // the step whose command went out last: what a firmware death comes after
   // P23: the data interface's endpoint, the two scan rounds, every event identifier with its count
   int httEndpoint = -1;
-  bool httRefused = false, httVersionSent = false, vdevSent = false;
+  bool httRefused = false, httVersionSent = false, rxHashSent = false, vdevSent = false;
   WmiVdevNss vdevNss;
   // srngSent is the next ring index, including skipped status slots. HttRx::announced counts actual sends.
   uint32_t srngSent = 0, rxSelSent = 0, monRxSelSent = 0, httMessages = 0, diagCeFrames = 0;
@@ -703,6 +711,29 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     if (rc == 1) enter(link, kLinkReadyWait, nowMs);
     break;
   }
+  case kLinkSendRxHash: {
+    const WmiRxHashMode mode = link.options.rxHashMode;
+    if (mode == WmiRxHashMode::Off || link.rxHashSent) {
+      link.pending = kLinkSendNothing;
+      return false;
+    }
+    const bool lroEnable = mode == WmiRxHashMode::KiwiGro;
+    const uint32_t tcpFlags = lroEnable ? kWmiLroKiwiTcpFlags : 0u;
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      return assocBuildLroConfig(w, at, capacity, link.options.rxHashPdevId, link.options.rxHashIpv4,
+                                 link.options.rxHashIpv6, lroEnable, tcpFlags);
+    });
+    if (rc == 1) {
+      link.rxHashSent = true;
+      link.lastCommandStep = link.step;
+      chooseVdevMac(link);
+      enter(link, kLinkVdev, nowMs);
+      link.pending = kLinkSendVdev;
+      return true;
+    }
+    break;
+  }
   case kLinkSendVdev: {
     const auto nss = stationStreams(link.options.staNss, link.caps.rfChains);
     const uint8_t *mac = link.vdevMac;
@@ -991,6 +1022,11 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
   if ((pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0 && !link.httVersionSent) {
     enter(link, kLinkHttVersion, nowMs);
     link.pending = kLinkSendHttVersion;
+    return;
+  }
+  if (link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
+    enter(link, kLinkRxHash, nowMs);
+    link.pending = kLinkSendRxHash;
     return;
   }
   chooseVdevMac(link);
@@ -1738,6 +1774,12 @@ inline int linkRun(Link &link, uint64_t nowMs)
   if (rxRingsReady && link.pending == kLinkSendNothing && link.ringSettle && nowMs >= link.ringSettle) {
     link.ringSettle = 0;
     if (!link.vdevSent) {
+      if (link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
+        enter(link, kLinkRxHash, nowMs);
+        link.pending = kLinkSendRxHash;
+        sendPending(link, nowMs);
+        return link.step;
+      }
       chooseVdevMac(link);
       enter(link, kLinkVdev, nowMs);
       link.pending = kLinkSendVdev;

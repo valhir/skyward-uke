@@ -246,6 +246,9 @@ struct Firmware {
   std::vector<std::vector<uint8_t>> httPackets;
   uint32_t httAtVdevCreate = 0;
   uint32_t srngSeen = 0, refillRbm = 0xff, refillCookieMax = 0;
+  bool lroSeen = false;
+  uint32_t lroCount = 0, lroEnable = 0, lroTcpFlags = 0, lroPdev = 0, lroTlvLen = 0;
+  uint32_t lroIpv4[kWmiLroIpv4SeedWords] = {}, lroIpv6[kWmiLroIpv6SeedWords] = {};
 
   Ring *ringOf(uint32_t htt, uint32_t radio)
   {
@@ -715,6 +718,21 @@ struct Firmware {
       ++paramsSeen;
       return;
     }
+    case kWmiCmdLroConfig: {
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagLroInfoCmd, &size);
+      CHECK(cmd && size == 19u * 4u);
+      if (!cmd) return;
+      lroSeen = true;
+      ++lroCount;
+      lroTlvLen = size + 4u;
+      lroEnable = wmiGet(cmd, 0);
+      lroTcpFlags = wmiGet(cmd, 1);
+      for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) lroIpv4[i] = wmiGet(cmd, 2 + i);
+      for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) lroIpv6[i] = wmiGet(cmd, 7 + i);
+      lroPdev = wmiGet(cmd, 18);
+      return;
+    }
     case kWmiCmdRequestStats: {
       ++statsRequests;
       uint32_t size = 0;
@@ -973,7 +991,8 @@ struct Firmware {
       return;
     }
     if (type == kHttMsgRxRingSelectionCfg) {
-      CHECK(length == kHttRxSelectionWords * 4 || length == kHttRxSelectionKiwiWords * 4);
+      CHECK(length == kHttRxSelectionWords * 4 || length == kHttRxSelectionKiwiWords * 4 ||
+            length == kHttRxSelectionQwzWords * 4);
       RxSel s;
       s.length = length;
       s.radio = (get32(payload) >> 8) & 0xffu;
@@ -2153,6 +2172,7 @@ static void testStationDp(bool sw1)
   *refill.tail = 6;  // three slots in words
   buffer(dp.reo.va, 0);
   put32(dp.reo.va + 16, 3u | (64u << 3));
+  put32(dp.reo.va + 28, kDpReoPushRoutingInstruction << kDpReoPushShift);
   uint8_t *frame = h.htt.refillVa[0];
   put32(frame + 132, 1u << 31);
   put32(frame + 80, 64);
@@ -4063,6 +4083,131 @@ static void testLevel6RxSelectionReplay()
   }
 }
 
+// Offline WMI 0x1d010 (WMI_LRO_CONFIG_CMDID): exact 80 B TLV / 84 B WMI encoding, HashOnly vs KiwiGro,
+// Link ordering right before VDEV_CREATE, CE backpressure retry, and Off invariance.
+static void testLroRxHashConfig()
+{
+  uint8_t buf[128];
+  WmiWriter w;
+  const uint32_t v4[kWmiLroIpv4SeedWords] = {0x11223344u, 0x55667788u, 0x99aabbcdu, 0xdeadbeefu, 0xcafebabeu};
+  const uint32_t v6[kWmiLroIpv6SeedWords] = {0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u,
+                                               0x11121314u, 0x15161718u, 0x191a1b1cu, 0x1d1e1f20u,
+                                               0x21222324u, 0x25262728u, 0x292a2b2cu};
+  CHECK(assocBuildLroConfig(w, buf, sizeof buf, 0u, nullptr, v6) == 0);
+  CHECK(assocBuildLroConfig(w, buf, sizeof buf, 0u, v4, nullptr) == 0);
+  CHECK(assocBuildLroConfig(w, buf, 83u, 0u, v4, v6) == 0);
+
+  for (bool gro : {false, true}) {
+    for (uint32_t pdev : {0u, 1u}) {
+      const uint32_t n = assocBuildLroConfig(w, buf, sizeof buf, pdev, v4, v6, gro, gro ? kWmiLroKiwiTcpFlags : 0u);
+      CHECK(n == 84u);
+      CHECK(wmiGet(buf, 0) == kWmiCmdLroConfig);
+      CHECK(wmiGet(buf + 4, 0) == (76u | (kWmiTagLroInfoCmd << 16)));
+      CHECK(wmiGet(buf + 4, 1) == (gro ? 1u : 0u));
+      CHECK(wmiGet(buf + 4, 2) == (gro ? kWmiLroKiwiTcpFlags : 0u));
+      for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) CHECK(wmiGet(buf + 4 + 12u, i) == v4[i]);
+      for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) CHECK(wmiGet(buf + 4 + 32u, i) == v6[i]);
+      CHECK(wmiGet(buf + 4 + 76u, 0) == pdev);
+    }
+  }
+
+  // Default Off invariance + opt-in HashOnly & KiwiGro Link ordering (with and without HTT RX rings).
+  for (auto mode : {WmiRxHashMode::Off, WmiRxHashMode::HashOnly, WmiRxHashMode::KiwiGro}) {
+    for (bool withRx : {true, false}) {
+      Host h;
+      CHECK(h.start());
+      LinkOptions opts;
+      opts.pre = withRx ? (kPreDefault | kPreNoMonStatus) : (kPreDefault & ~kPreRxRings);
+      opts.handOff = withRx;
+      if (!withRx) opts.pre |= kPreNoScan;
+      opts.rxHashMode = mode;
+      opts.rxHashPdevId = mode == WmiRxHashMode::KiwiGro ? 1u : 0u;
+      for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) opts.rxHashIpv4[i] = v4[i];
+      for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) opts.rxHashIpv6[i] = v6[i];
+      h.begin(opts);
+      h.firmware.sendReady();
+      CHECK(h.run(1600) == (withRx ? kLinkHandOff : kLinkHold));
+      const auto &order = h.firmware.commandOrder;
+      auto itVdev = std::find(order.begin(), order.end(), uint32_t(kWmiCmdVdevCreate));
+      CHECK(itVdev != order.end());
+      if (mode == WmiRxHashMode::Off) {
+        CHECK(!h.firmware.lroSeen && !h.link.rxHashSent);
+        CHECK(std::find(order.begin(), order.end(), uint32_t(kWmiCmdLroConfig)) == order.end());
+      } else {
+        CHECK(h.firmware.lroSeen && h.firmware.lroCount == 1 && h.link.rxHashSent);
+        CHECK(h.firmware.lroTlvLen == 80u);
+        CHECK(h.firmware.lroEnable == (mode == WmiRxHashMode::KiwiGro ? 1u : 0u));
+        CHECK(h.firmware.lroTcpFlags == (mode == WmiRxHashMode::KiwiGro ? kWmiLroKiwiTcpFlags : 0u));
+        CHECK(h.firmware.lroPdev == opts.rxHashPdevId);
+        for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) CHECK(h.firmware.lroIpv4[i] == v4[i]);
+        for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) CHECK(h.firmware.lroIpv6[i] == v6[i]);
+        auto itLro = std::find(order.begin(), order.end(), uint32_t(kWmiCmdLroConfig));
+        CHECK(itLro != order.end() && itLro + 1 == itVdev);
+      }
+    }
+  }
+
+  // CE buffer starvation during kLinkRxHash retries cleanly then proceeds to VDEV_CREATE.
+  {
+    Host h;
+    CHECK(h.start());
+    LinkOptions opts;
+    opts.pre = kPreDefault | kPreNoMonStatus;
+    opts.handOff = true;
+    opts.rxHashMode = WmiRxHashMode::HashOnly;
+    h.begin(opts);
+    h.firmware.sendReady();
+    for (unsigned turn = 0; turn < 1600 && !(h.link.ringSettle && h.link.pending == kLinkSendNothing); ++turn) h.turn();
+    CHECK(h.link.ringSettle != 0 && h.link.pending == kLinkSendNothing);
+    std::vector<unsigned> held;
+    for (unsigned i = 0; i < kCeSendBuffers; ++i) {
+      const int slot = ceClaim(h.ce);
+      if (slot >= 0) held.push_back(unsigned(slot));
+    }
+    h.now = h.link.ringSettle;
+    const uint32_t waits = h.link.creditWaits;
+    for (unsigned i = 0; i < 2; ++i) {
+      h.turn();
+      CHECK(h.link.step == kLinkRxHash && h.link.pending == kLinkSendRxHash && !h.link.rxHashSent);
+      CHECK(h.link.error == kLinkErrNone);
+    }
+    CHECK(h.link.creditWaits == waits + 2 && !h.firmware.lroSeen);
+    for (unsigned slot : held) ceRelease(h.ce, slot);
+    CHECK(h.run(1600) == kLinkHandOff);
+    CHECK(h.link.rxHashSent && h.firmware.lroCount == 1 && h.firmware.vdevSeen);
+  }
+}
+
+// Standalone OpenBSD qwz 68 B HTT 0x0c Link replay (no MON_STATUS 0x0c) + offline PPDU stats 0x11 builder.
+static void testQwz68SelectionReplay()
+{
+  Host h;
+  CHECK(h.start());
+  LinkOptions opts;
+  opts.pre = kPreDefault | kPreNoMonStatus;
+  opts.handOff = true;
+  opts.rxSelection = HttRxSelMode::Qwz68;
+  h.begin(opts);
+  h.firmware.sendReady();
+  CHECK(h.run(1600) == kLinkHandOff);
+  CHECK(h.link.rxSelSent == 2u && h.link.monRxSelSent == 0u);
+  CHECK(h.firmware.rxSels.size() == 2u && h.firmware.httAtVdevCreate == 8u);
+  for (unsigned i = 0; i < 2u; ++i) {
+    const auto &s = h.firmware.rxSels[i];
+    CHECK(s.radio == i + 1u && s.length == 68u && s.words.size() == 17u);
+    CHECK(s.words[0] == (0x0400000cu | ((i + 1u) << 8)));
+    CHECK(s.words[1] == kRxBufferBytes && s.words[4] == 0x01000000u && s.words[5] == 0x01240000u);
+    CHECK(s.words[6] == 0x0000000du && s.words[7] == 0x01100190u && s.words[8] == 0x00900000u);
+    for (unsigned w = 9; w < 17; ++w) CHECK(s.words[w] == 0u);
+  }
+
+  uint8_t ppdu[8] = {};
+  CHECK(httBuildPpduStatsCfg(ppdu, 3, 1, 0x0e67u) == 0);
+  CHECK(httBuildPpduStatsCfg(ppdu, sizeof ppdu, 0, 0x0e67u) == 0);
+  CHECK(httBuildPpduStatsCfg(ppdu, sizeof ppdu, 1, 0x0e67u) == 4 && get32(ppdu) == 0x0e670211u);
+  CHECK(httBuildPpduStatsCfg(ppdu, sizeof ppdu, 2, 0x0e67u) == 4 && get32(ppdu) == 0x0e670411u);
+}
+
 int main()
 {
   testCodec();
@@ -4092,6 +4237,8 @@ int main()
   testSrngLimitsAndRetry();
   testHttTargetAttachSequence();
   testLevel6RxSelectionReplay();
+  testLroRxHashConfig();
+  testQwz68SelectionReplay();
   testVersionWait();
   testStationDp(false);
   testStationDp(true);
