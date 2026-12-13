@@ -1063,3 +1063,24 @@ findings = [
 next_action = [
   "Choose next step: (A, offline first) trace why RXDMA hardware updates rx0_tp (0x0147f30c) but not rx1_tp/rx3_tp (0x0147f318/31c) despite identical rx_ring.hw config (check HTT 0x0c routing / WMI scan/RX params / RXDMA HW config); or (B, opt-in single diagnostic boot) read rx1/rx3 R0 +0x10/+0x1c/+0x20 and rx1 buffer contents to distinguish 'not consumed by HW' vs 'consumed without tp writeback'.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_rxdma_tp_writeback_offline"
+status = "host-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-rxdma-hwcfg.py",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+]
+findings = [
+  "2026-12-13, Option A pure offline RXDMA hardware-register, pool-ownership, ring-map, and TP-writeback analysis (zero device contact, zero driver/KC edits; tools/wifi-rxdma-hwcfg.py --selftest/--check and all offline audits passed).",
+  "Major pivot via pool ownership: confirmed (direct evidence) that 8/8 dumped dst_ring[0].ring @014a9ec0 entries in both Boot 74b-retry1 and Boot 75 carry W0 inside rx3.m0's 12-buffer pool (0x014a9880..0x014a9e00, stride 0x80) and rx3.m0 recycled 19 entries; strongly inferred that rx1.m0 (12-buffer pool 0x01495530..0x01497e70, stride 0x3c0) is also consumed by RXDMA HW because Boot 75 rx1.m0 has 31/32 slots filled including 19 out-of-order recycled buffers (reusing #0/#4/#7..#10 twice). All 5 ring pools (rx0.m0, rx1.m0/m1, rx3.m0/m1) match identically across Boot 75, Android C1, and Android S. The problem narrows to: RXDMA consumes rx1/rx3 but never writes back TP to 0x0147f318/0x0147f31c (while rx0_tp 0x0147f30c and dst0_hp 0x0147f320 in the same 64B HRAM line DO update).",
+  "Boot 66-75 RXDMA log audit confirmed BAR0 R2 TP reads 0 on all source rings (including active rx0) so R2 TP=0 is not evidence of non-consumption; RING_MISC bit7 (0x80c0->0x8040, polled in seg11 0x014c609c..0x014c6120 on SRNG_ENABLE bit6 toggle) clears identically on rx0/rx1/rx3 after scan.",
+  "Decoded wal_rx_ring_setup (0x0189c008..0x0189c4c0) & 0x018d6cc8: MAC0 idx=1 unconditionally writes 0x09249249 -> 0xe094553c, 0x01249249 -> 0xe0945540 (MAC1 derived 0x24924924/0x04924924 -> 0xe094673c/40), 0x40/0x200 -> 0xe0944058 (=0x240), buf_size 0x350 -> 0xe0945500; idx=3 writes 0x80 -> 0xe0945534; idx=2 writes 0x800 -> 0xe0944000/0xe094401c (explaining 401c=0 before MAC1 rx2 setup in Boot 69-71); ROM 0x01e54b14/c0c writes bit1 -> 0xe0945538/6738. Excludes ring-map error.",
+  "Decoded TP-writeback setup: amss20.bin [0x0141d000]=0x01e54c98 (hal_srng_setup_intr_config in rom_01e54800.asm) writes R0+0x30=0x00040000 and R0+0x34=batch_thr (4 for rx0, 8 for rx1/rx3); 0x01c9488c allocates HRAM tp_addr and sets +0x1c=0x8 uniformly for rx0/rx1/rx3 (identical across Boot 75, Android C1, Android S); host PianoWifi has zero BAR0 writes to 0x940000..0x947fff and kShadowRingsPlanned (36 entries) contains no RXDMA R2 registers.",
+]
+next_action = [
+  "Await user approval for Candidate C (highest value, zero-reboot read-only on rooted Android): read rx0/rx1/rx3 R0 (+0x00..+0x50) and RXDMA control registers via athdiag idx=0x0c (HWIO, avoiding clear-on-read regs) to diff live Android HW state directly against Boot 75 logs, optionally also reading rx3 HCRAM buffer body (0x014a9880, 0x600 B); or Candidate B (single macOS diagnostic boot).",
+]
