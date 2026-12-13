@@ -1489,3 +1489,31 @@ python3 tools/wifi-q6rom-srng-cnss2-xref.py --selftest --check \
 python3 tools/wifi-rxpcu-wbm-h4-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h4_rxpcu_wbm_report.json
 ```
+
+## 39. 主机底层 PCIe / SMMU / MHI / DTS 纯离线深度核查（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线静态核对（零 `adb`、零重启、零 C++/KC/ESP 改动），对照 `../muyu-private-dump/os4040/` 下的 `live-fdt.dts`、`pci-msm-drv.ko`、`cnss2.ko`、`mhi.ko` 与 [`PianoWifi`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 头文件及 `boot76-wifi.log`，由 [`tools/wifi-pcie-mhi-smmu-xref.py`](../tools/wifi-pcie-mhi-smmu-xref.py) 全量自动验证。
+
+### 39.1 `live-fdt.dts` 与 SMMU / DMA 缓存一致性核查
+
+- **PHY 与流映射逐项对平**：[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,pcie@1c00000` 声明 `dma-coherent;`、`qcom,smmu-sid-base = <0x1400>`、`iommu-map`/`msi-map`（`0x00 -> 0x1400`, `0x100 -> 0x1401`）、`qcom,aux-clk-freq = <0x14>`、`qcom,pcie-phy-ver = <0x6b>`、`qcom,drv-supported;`；`qcom,phy-sequence` 共 `115` 组写操作且全 `115` 项延时均为 `0`，与 [`WifiPhySeq.h`](../drivers/soc/wifi/PianoWifi/WifiPhySeq.h#L14-L39) `115/115` 逐字一致（`0` 差异）。
+- **SMMU/CPU DMA 缓存属性一致（并澄清旧注释）**：`cnss_pci_iommu_group0` 声明 `"stall-disable", "HUPCF", "non-fatal"`、`qcom,iommu-pagetable = "coherent"`、`qcom,iommu-dma = "fastmap"`、`qcom,iommu-dma-addr-pool = <0x98000000 0x18000000>`（`qcom,wlan-ramdump-dynamic = <0x780000>`）。[`WifiSmmuWindow.h`](../drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h#L54-L66) 与 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp#L1575-L1589) 实际均按一致性 Normal WB-Cacheable 配置（Bank 69：`sctlr=0x0a5f0127` `WACFG/RACFG=2, SHCFG=1, MEMATTR=0xf`、`tcr=0x00803520`、`mair0=0x000000ff`、`0x98000000 + 128 MiB`；CPU 侧直接沿用 `cached` 地址，零 `NC/WC` 混用），仅 [`WifiSmmuWindow.h:L11-L12`](../drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h#L11-L12) 与 [`WifiMhi.h:L71`](../drivers/soc/wifi/PianoWifi/WifiMhi.h#L71) 旧注释仍残留 "write-combined mapping" 表述；`boot76` 全程 `sGFSR=0`、`CB69 FSR=0x400`（无任何故障位）。
+
+### 39.2 `pci-msm-drv.ko` / `cnss2.ko::cnss_pci_enable_bus` 与 [`WifiBringup.h`](../drivers/soc/wifi/PianoWifi/WifiBringup.h) 对照
+
+| 控制面寄存器 / 属性 | 原厂 `pci-msm-drv.ko` / DTS | macOS `PianoWifi` (`boot76`) | 核查定性 |
+| --- | --- | --- | --- |
+| PARF/DBI 核心写点 | `+0x1000=4`, `+0=0x365e`, `+0x174\|=0x10`, `+0x1a8\|=0x80000000`, `+0x2c4` clr0/set8, `DBI+0x714\|=0x20`, `+0xb40=0x14` | `12` 个 ELF64 `.text` 锚点全覆盖且实机日志值逐位一致（含 `0x0168`/`0x08000020`） | **已对齐** |
+| `PARF_SLV_ADDR_SPACE_SIZE` (`+0x358/35c`) | 写 `0x350=0`、`0x358=0x04000000`（取自 DTS `<0x4000000>` 64 MiB） | 主线 `cfg_1_9_0`：`0x350=0x60000000`、`0x358=0`、`0x35c=0x80000000`、`0x634=0x60001000` | 无害差异（入站地址全覆盖） |
+| `PARF_INT_ALL_MASK` (`+0x22c`) | 写 `0x7f80d202` 启用控制器中断 | 纯轮询宿主保持屏蔽（MSI 落入窗口页 `0x98f01000`） | 无害差异 |
+| `DEVCTL` / 链路速率 (`dbi+0x78` / L1ss) | `DBI+0x78\|=0xf`、`+0x3c\|=0x30000`、`Gen3 x2` + L1ss | `EP/RP devctl=0x2810`（MPS 128B/MRRS 512B/RO/NS）、`Gen2 x2` | 无害（`rx MRd 67237/tx CplD 67237`, `UR=CA=CTO=0`, AER 全 0） |
+
+### 39.3 `cnss2.ko` + `mhi.ko` 与 [`WifiMhi.h`](../drivers/soc/wifi/PianoWifi/WifiMhi.h) / [`WifiChannels.h`](../drivers/soc/wifi/PianoWifi/WifiChannels.h) 对照及全纯离线闭环结论
+
+- **MHI 配置与初始化序列对平（`12 + 7` 个 ELF64 锚点）**：`cnss2.ko::cnss_pci_register_mhi` 在 `0x1107` `major=2`（`boot76` TCSR `0x40170200`）时选中 `cnss_mhi_config_default`（`max_channels=72, timeout_ms=10000, buf_len=32768, num_channels=10, num_events=4`）。[`WifiMhi.h`](../drivers/soc/wifi/PianoWifi/WifiMhi.h#L525-L589) 与 [`WifiChannels.h`](../drivers/soc/wifi/PianoWifi/WifiChannels.h#L138-L165) 在 IPCR 通道 `20/21`（64 项、8 KiB、ER 1）、ER 0/1（32/256 项、`intmod=0`、MSI 1/2）、128 项命令环、高字先写 64 位寄存器（`mhi_init_mmio`）、以及 `BHIe+0x60` 7 字（28 B）清零 + `0x780000` RDDM 大小上完全对齐，仅按精简目标省去非 Wi-Fi 通道（`0/1 LOOPBACK`、`4/5 DIAG`、`50/51/70/71 ADSP`）、ER 2/3 及可选 `mhi_misc_init_mmio`；`boot76` 在 `+476 ms` cleanly 进入 `EE AMSS` 且至 `line#845` 前零 MHI SYSERR。
+- **纯离线全栈审计总结论**：至此，从物理电源/PHY/PARF/DBI/SMMU/MHI 到 QMI/BAR0/HTT/WMI/Q6 ROM 与 RAM 镜像的全部纯离线可控层级已 `100%` 闭环排查，未发现会导致 Q6 片上 `rx1_tp`/`rx3_tp=0` 的主机底层或配置缺陷；`rx1_tp=rx3_tp=0` **仍未解决**，单纯依赖现有本地离线物料已无进一步可掘盲点，后续推进需经授权转入单次受控实机对比（验证 `799bb82` 队列/参数修复并同步采读 macOS `WMAC/RXPCU` 与 `0x00903000/30c0/6000/9000` 对照已齐备的 H2/H3/H4 Android 基线）。
+
+```sh
+python3 tools/wifi-pcie-mhi-smmu-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/pcie_mhi_smmu_report.json
+```

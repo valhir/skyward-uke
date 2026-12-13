@@ -1596,6 +1596,37 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_pcie_mhi_smmu_offline"
+name = "Wi-Fi WCN7850 pure-offline deep audit of live-fdt.dts, pci-msm-drv.ko, cnss2.ko, and mhi.ko against PianoWifi and boot76"
+status = "host-verified"
+sources = [
+  "tools/wifi-pcie-mhi-smmu-xref.py",
+  "drivers/soc/wifi/PianoWifi/WifiBringup.h",
+  "drivers/soc/wifi/PianoWifi/WifiPhySeq.h",
+  "drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h",
+  "drivers/soc/wifi/PianoWifi/WifiMhi.h",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiChannels.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/os4040/live-fdt.dts",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-pcie-mhi-smmu-xref.py --selftest --check: closed all host platform bringup, SMMU, PCIe, and MHI initialization layers against stock OS4.0.4.0 kernel modules and live-fdt.dts.",
+  "Layer 1 DTS & SMMU (live-fdt.dts vs WifiPhySeq.h / WifiSmmuWindow.h / WifiHw.h / PianoWifi.cpp / boot76): verified pcie@1c00000 dma-coherent, smmu-sid-base 0x1400, iommu/msi-map (0->0x1400, 0x100->0x1401), 115/115 qcom,phy-sequence exact match with zero nonzero delays, cnss_pci_iommu_group0 coherent fastmap (0x98000000+0x18000000, RDDM 0x780000), and confirmed PianoWifi CPU-side gArena uses cached Normal WB-Cacheable mapping consistent with SMMU CB69 (sctlr=0a5f0127, tcr=00803520, mair0=0xff; only old comments in WifiSmmuWindow.h/WifiMhi.h still mention WC); boot76 had sGFSR=0 and CB69 FSR=0x400 (zero SMMU faults).",
+  "Layer 2 PCIe host driver (pci-msm-drv.ko 12 ELF64 .text anchors vs WifiBringup.h / boot76): confirmed PARF/DBI/BDF-to-SID/BAR0 parity; cataloged remaining harmless deltas (PARF+0x358/35c 0x04000000 vs 0/0x80000000, PARF+0x22c IRQ mask vs polled, DEVCTL error reporting & Gen2 x2 vs Gen3/L1ss) with boot76 RAS DES proving 67237/67237 MRd/CplD, 0 UR/CA/CTO, and 0 AER errors.",
+  "Layer 3 MHI host driver (cnss2.ko 12 anchors + mhi.ko 7 anchors vs WifiMhi.h / WifiChannels.h / boot76): confirmed 17cb:1107 major=2 selects cnss_mhi_config_default (max_channels=72, timeout=10000, buf_len=32768, 10 channels, 4 events), matching IPCR ch 20/21 (64 elems, ER 1), ER 0/1 (32/256 elems, intmod=0), 128-elem cmd ring, reg64 high-before-low, and 7-word BHIe RXVEC clear, reaching EE AMSS in +476 ms with zero MHI SYSERRs. rx1_tp/rx3_tp=0 remains unsolved after full closure of all offline-auditable layers.",
+]
+next_action = [
+  "With all pure-offline host and firmware layers audited and closed, authorize a single controlled macOS read-only diagnostic boot carrying Part 1 fixes (799bb82) and read-only WMAC/RXPCU + 0x00903000/30c0/6000/9000 snapshots.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
