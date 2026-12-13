@@ -926,3 +926,52 @@ Boot 76 `q6dump rx3buf`（`0x014a9880..0x014aa900`，132 行 `dropped=0`）在�
 - **更正**：(1) 第 20.2 节虽确认 `amss20.bin` 对 `0x017a48c8` 有 `0` 个 `seg10` 指针，但 Q6 ROM `0x01c9857c` 在 `0x01c985f8` 直接使用 PC 相对 `jump 0x017a48c8` 调用该 RAM 函数；(2) `wal_pdev0/1 +0x1a8` 实为 `0x01565450`/`0x01565518`（真实 `whal_ctxt0/1`），而非 `[0x014055f8/fc]`。
 - **推断**：既然 88/88 RXDMA 控制寄存器、全部 `rx0`/`rx1`/`rx3` 静态 `R0`（含 `tp_addr` 翻译路径）以及 `halmac->byte_06` 均已证实无单因缺陷，且硬件确已消费全部 27 帧 `rx1`/`rx3` 并写出 `dst0_hp` 与 `rx0_tp`，则 **`rx1_tp` (`0x0147f318`) / `rx3_tp` (`0x0147f31c`) 写回门控或 DMA 通知缺失必然位于 `0xe094xxxx` RXDMA 控制块之外**——重点嫌疑集中在：`rx1`/`rx3` `R0` 写回触发条件（例如 `cint` / `RING_MISC` / `RXDMA_CMN` / `UMAC`/`CMN` 总线或门控寄存器）、`RXPCU`/`RXOLE`/`WBM`/`CE`/电源门控差异，或 Android `kprobe` 中尚未纳入 `preWmi=4` 的其余冷启动 WMI/QMI 命令（如 `0x35001`/`0x1c005`/`0x21001`/`0x1d009`/`0x0e003` 及未发 `postWmi` 项）。
 - **仍未知**：(1) 在硬件已消费 `rx1`/`rx3` 缓冲并正常回写 `rx0_tp`（`0x0147f30c`）与 `dst0_hp`（`0x0147f320`）的同一片上总线上，究竟是哪一处非 `0xe094xxxx` 硬件门控/寄存器/WMI 初始化项阻止了 `rx1_tp`/`rx3_tp` 的回写；(2) 对应离线差异定位并经主机回归后再决定最小实机验证（本轮零重启，不触发候选 F2）。
+
+---
+
+## 22. 候选 G：纯离线跨启动取证与冷启动全栈对平（`host-verified` + 离线）
+
+本轮全程纯离线分析（零 `adb` 命令、零平板重启、零驱动/KC 修改），结合 Boot 73/73b/74a/74b-r1/75/76 实机日志、`android-baseline-20261213` 冷启动全抓包、`android-rxdma-hwio-20261213` 及 `amss20.bin`/`qca_cld3_kiwi_v2.ko` 完成全栈交叉核对，全部可复现断言已固化至 [`tools/wifi-rxdma-g-offline-xref.py`](../tools/wifi-rxdma-g-offline-xref.py)（`--selftest --check` 全部通过）。
+
+### 22.1 跨 6 次 macOS 启动定量对比、Boot 73 扫前锚定与 BAR0 `R2_TP` artifact（已证实 + 更正）
+
+| 启动日志 | 阶段与条件 | 帧数（`dst0_hp/8`） | `dst0_hp` (`0147f320`) | `rx0_tp` (`0147f30c`) | `rx1_tp`/`rx3_tp` | `rx1` `misc` / `st` | 关键结论 |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- |
+| `boot73` | **扫前 `step 637`**，`postWmi=4`，无 `VDEV`/`SCAN` | `4` | `0x20` | `0x08` (`4*2`) | **`0 / 0`** | **`0x80c0`** (`IDLE`) / `00360008` | **早于 `VDEV_CREATE`/`SCAN` 且 `rx1` 仍空闲即缺 `rx1/3_tp` 回写** |
+| `boot75` | `line#845`（奇数帧，`rx0 empty=0`） | `21` | `0xa8` | `0x2a` (`21*2`) | **`0 / 0`** | `0x8040` / `003c0002` | `rx0_tp` 无须 `empty=1` 或 `batch=4` 倍数即逐帧回写 |
+| `boot73b` | `line#845` | `24` | `0xc0` | `0x30` (`24*2`) | **`0 / 0`** | `0x8040` / `003e0000` | 启用 `httExtra=3`/`56Msi`/`dpStockMmio` 仍同态 |
+| `boot74a` | `line#845`（`preWmi=4`，含 `0xca=1`） | `24` | `0xc0` | `0x30` (`24*2`) | **`0 / 0`** | `0x8040` / `003e0000` | 已发 `0x4003(0,0xca,1)` 仍逐字同态 |
+| `boot74b-r1` | `line#845`（`postWmiReo`/`srngReset`） | `24` | `0xc0` | `0x30` (`24*2`) | **`0 / 0`** | `0x8040` / `003e0000` | `rx0 r2 hp=00 / tp=00`（BAR0 读 `R2_TP` 为 0） |
+| `boot76` | `line#845`（奇数帧，`rx0 empty=1`） | `27` | `0xd8` | `0x36` (`27*2`) | **`0 / 0`** | `0x8040` / `003e0000` | `rx0 r2 hp=06 / tp=00`（BAR0 读 `R2_TP` 仍为 0） |
+
+1. **扫前 `VDEV`/`SCAN` 之前即已复现故障（已证实）**：Boot 73 在 `step 637`（`VDEV_CREATE`/`RX_HASH`/`MAC_CONFIG`/`HTT 0x25` 与 `SCAN` 全未发生、`rx1` `RING_MISC=0x000080c0` 仍处 `IDLE` 且 `st=00360008` 有 `8` 字未预取）时，前 4 帧已令 `dst0_hp=0x20` 与 `rx0_tp=0x08` 同步推进，而 `rx1_tp`/`rx3_tp` 仍为 `0`。由此将故障因果严格收窄至 **`step 637` 之前的冷启动或硬件本身状态**。
+2. **`rx0_tp` 写回条件排除与 Android 双对照（已证实）**：`boot75`（`21` 帧、`rx0 empty=0`）与 `boot76`（`27` 帧）均按 `rx0_tp = 2 * (dst0_hp / 8)` 逐帧回写，证明 `tp_addr` 回写既不受 `cint0`（`0x00040000`）4 批阈值阻塞，也不要求 `empty=1` 或高于 `LOW_THRESHOLD`。Android `s_tp_a.bin` → `s_tp_b.bin` 同窗口实测 `rx0_tp`（`0x1c→0x26`）、`rx1_tp`（`0x3a→0x30`）、`rx3_tp`（`0x12→0x08`）与 `dst0_hp`（`0x48→0x20`）全部非零推进。
+3. **PCIe BAR0 `R2_TP` artifact 彻底闭合（已证实 + 更正）**：在 `boot74b-r1`/`boot75`/`boot76` 中，已正常推进至 `0x30`/`0x2a`/`0x36` 的健康源环 `rx0`，经 macOS PCIe BAR0 读 `0x0094302c`（`R2_TP`）同样返回 `0x00000000`（仅 `R2_HP` `0x00943028` 读回实时值），而 Android `h_r2.bin` 系经 `athdiag mem_type=0x0c`（Q6 侧读 `0xe094302c`）故非零——BAR0 `R2_TP=0` 并非硬件未更新内部指针的证据。
+4. **未读 `R0` 尾部字段清点（已证实 + 仍未知）**：Android `h_r0_rx0m0`/`rx1m0`/`rx3m0.bin` 完整 `120 B`（30 字）中，`+0x38=0x00040000`、`+0x40=1`（`rx0`/`rx1`）或 `3`（`rx3`），而 Boot 76 仅采 `+0x00..+0x34`（`+0x38..+0x74` 在 macOS 尚未读回）。
+
+### 22.2 冷启动全栈对平：WMI（`WMI_INIT` + 108 条 Run 1）、HTT、DP MMIO 与 QMI（已证实 + 更正）
+
+1. **`WMI_INIT` 93 字逐字核对（已证实）**：[`drivers/soc/wifi/PianoWifi/WifiWmi.h`](../drivers/soc/wifi/PianoWifi/WifiWmi.h) `kStockLive`（`wmiBuildResourceConfigStockLive`）与 Android `kprobe_wmi_init_full.txt`（L331..L336）Run 1 `WMI_INIT`（`372 B`, `93` 字）相比，全部 83 个 `wmi_resource_config` 字（`w9..w91`）及固定头尾（`w0..w1`, `w3..w8`, `w92=0x00120000`）共 **92/93 字 100% 逐位一致**（仅 `w2` 回显固件 ABI 次版本 `0x5d2` vs `0x58c`）。
+2. **Android Run 1 全量 108 条 / 30 种 WMI 与 `seg7 wal_pdev_set_param` 零 RXDMA 写点（已证实 + 更正）**：
+   - 核查 `kprobe_wmi_init_full.txt` L331..L975 全部 **108 条 / 30 种 WMI**：首条 `VDEV_CREATE`（`0x5001`）位于 L518，Boot 73（`step 637` 前）之后的 `VDEV`/`PEER`/`WOW`/`MCAST`/`WLM`/`HT_VHT`/`COEX`/`DBGLOG`/`SET_IE`/`0x401f`/`OEM` 已先被排除为 `rx1_tp=0` 主因；其余建 VDEV 前命令（`0x1`, `0xa005`, `0x4034`×2, `0x1d01f`, `0x4003 0xca=1/0xcf=0`, `0x4031`×14, `0x3003`, `0x3007`, `0x3e001`, `0x0e003`）经 `amss20.bin` 反汇编定位均仅配置 DBR/OUI/扫描/TWT/EGAP 或 `wal_pdev_set_param`；对 `amss20.bin` `seg7` `wal_pdev_set_param`（`0x0136cc00..0x0136e800`）全段二进制扫描确认 **`0` 条 `immext(#0xe0xxxxxx)`**，完全不触碰 UMAC RXDMA 寄存器。
+   - **更正 Boot 73 `postWmi=4` 与 `line#456`**：[`drivers/soc/wifi/PianoWifi/WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h) `buildStockPostHttPdevParam` 在 `case 1`（`VDEV_CREATE` 之前）发送了 `0x4003(0, 0x2c, 1)`，而 Android 仅在建 VDEV 之后（**L968**）才发送 `0x2c=1`；且 Boot 73 `boot73-wifi.log` 显示 `line#456` 位于主机 `SOC_RESET_REQ (level 6)` 之后（属主机超时强行触发的 RDDM 转储断言，而非 Boot 70 式的自发 FW 断言）。
+3. **HTT H2T、UMAC DP 控制与 QMI `HOST_CAP` 对平，及未排除增量清单（已证实）**：
+   - `kprobe_cold_init.txt`（10 条 `HTT 0x0b` `[5,6,9,0,7,1,10,0,1,10]` + 2 条 `HTT 0x0c` `kiwi-112B` + `HTT 0x12` FST + `HTT 0x15` FISA）、`kprobe_mmio_init.txt`（21 个非 SRNG WBM/REO/TCL 控制寄存器写入）与 `ipc_logs_pre.txt`（`QMI HOST_CAP` `feat=0x6`, `iova=0x98000000+0x18010000`, `cal_done=1`, `36` 影子槽）均与 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h)/[`WifiHtt.h`](../drivers/soc/wifi/PianoWifi/WifiHtt.h)/Boot 76 对平。
+   - **仍保留的冷启动结构差异**（已明文记录，未下因果结论）：(a) Android 建 **44 个** `hal_srng`（含 `REO2SW1..8`、`TCL1..4`、`WBM2SW0/2/3/4/5` 等）而移植版为子集；(b) Android 不对 MAC1 建 `RXDMA_ERR_DST`（`rid=7(m2)`），仅发送 `m1` 单个 `ERR_DST`；(c) macOS QMI 经自建 BHI/MHI/PARF/SMMU 启动而非 `cnss2`；(d) 下列 `amss20.bin` 已定位但尚未在实机对照的 `0xe094xxxx` 相邻寄存器块：
+
+| 候选未查 `0xe094xxxx` 位点 | `amss20.bin` 段与 VA | 作用线索 |
+| --- | --- | --- |
+| `0xe0942060` / `0xe0942064` | `seg7` `0x013694c4..d4` | `RXDMA` 控制/队列掩码（`& 0x1ff` 与 `0xe0946000`/`0xe0949000` 并列日志采样） |
+| `0xe094455c` / `0xe09445a0` | `seg7` `0x013688b4..c0`、`seg11` `0x014c7050..60` | `RXDMA` 内部超时/暂停控制块（含 `memw(r2+#0x9288)` bit24 轮询后写） |
+| `0xe0946000` / `0x018`、`0xe0947018` | `seg7` `0x013694d8`、`seg11` `0x014c2a48..b18` | MAC0/MAC1 `RXDMA` 状态字（检查 bit8 / bit7） |
+| `0xe0949000`、`0xe094c008` | `seg7` `0x013694e0`、`seg11` `0x014c7098` | 相邻 UMAC 单元寄存器 |
+
+### 22.3 已证实 / 更正 / 推断 / 仍未知与下一步建议
+
+- **已证实**：(1) Boot 73 在 `VDEV_CREATE`/`SCAN` 前及 `rx1 IDLE(0x80c0)` 态即已发生 `dst0_hp=0x20 / rx0_tp=0x08 / rx1_tp=0 / rx3_tp=0`，且 6 次启动严格遵循 `rx0_tp == 2 * (dst0_hp / 8)` 而 `rx1_tp=rx3_tp=0`；(2) `WMI_INIT` 92/93 字（含 83/83 `kStockLive`）、10 条 `HTT 0x0b` 关键参数 / 2 条 `HTT 0x0c` / `0x12` / `0x15`、21 个 DP 控制字及 QMI `HOST_CAP` 已全部与 Android 对平；(3) `amss20.bin` `seg7 wal_pdev_set_param` 含 `0` 条 `0xe0xxxxxx` `immext`。
+- **更正**：(1) macOS BAR0 `R2_TP=0` 是 PCIe 侧读取特征（健康的 `rx0` 亦读为 `0`），非硬件指针归零证据；(2) Boot 73 `postWmi=4` 将 Android L968（建 VDEV 后）的 `0x4003(0,0x2c,1)` 提前到建 VDEV 前，且 Boot 73 `line#456` 系主机 `SOC_RESET_REQ` 触发的 RDDM 转储标记。
+- **推断**：结合 Boot 73（`step 637` 前故障）与 88/88 RXDMA 控制块闭环，全部 `WMI_INIT` 后 WMI 与 `0xe0944000..9c/5500..7c/6700..5c` 控制字均非根因；问题高度收敛于未核查的 `0xe094xxxx` 邻接控制/门控寄存器（`0xe0942060/455c/45a0/6000..18/7000..18/9000/c008`）、`rx0/1/3 R0 +0x38..+0x74` 未采尾部，或硬件自身/SMMU/44 环子集/PCIe 初始化差异引起的 `tp_addr` DMA 写回门控。
+- **仍未知**：(1) Android 实时运行态与 macOS Boot 76 在上述未查 `0xe094xxxx` 块及 `R0 +0x38..+0x74` 上是否存在差异位；(2) 若存在差异，对应硬件门控或主机差异（如 44 环/单 `ERR_DST`）能否直接恢复 `rx1_tp`/`rx3_tp` 写回。
+- **下一步候选（待用户授权）**：
+  - **候选 H1（零重启，首选）**：在已停于 Android `_a` 的平板上只读采集 `0xe0942060/64`、`0xe0944500..ff`、`0xe0946000..30`、`0xe0947000..30`、`0xe0949000`、`0xe094c000..3f` 与对应 `WBM/UMAC` 状态字建立对照基准，离线识别与 `rx1`/`rx3` 写回相关的非零控制/门控寄存器。
+  - **候选 H2（单次可选 macOS 只读诊断，视 H1 需要）**：若 H1 发现可疑差异寄存器，可安排单次仅读 macOS `BAR0` 对应新偏移及 `rx0/1/3 R0 +0x38..+0x74` 进行同址逐字比对，或单独验证 `m1 ERR_DST` 开关。

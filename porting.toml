@@ -1207,3 +1207,57 @@ findings = [
 next_action = [
   "Skip Candidate F2 (ruled out offline by Boot 74a); shift next offline investigation outside 0xe094xxxx RXDMA control regs to identify what gates rx1_tp/rx3_tp (0x0147f318/1c) writeback when rx0_tp and dst0_hp already write back normally.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_g_offline_wmi_srng_audit"
+name = "Wi-Fi WCN7850 Candidate G pure-offline cross-boot forensics & full cold-init WMI/HTT/DP/QMI parity"
+status = "host-verified"
+sources = [
+  "tools/wifi-rxdma-g-offline-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+]
+findings = [
+  "2026-12-13, Candidate G pure offline audit (zero adb, zero tablet reboot, zero driver/KC edits; verified reproducibly by python3 tools/wifi-rxdma-g-offline-xref.py --selftest --check).",
+  "Cross-boot forensic proof (Boot 73, 73b, 74a, 74b-r1, 75, 76 vs Android s_tp_a/s_tp_b): ALL 6 macOS boots follow exact lockstep dst0_hp / 8 == rx0_tp / 2 while rx1_tp[@0147f318]=0 and rx3_tp[@0147f31c]=0, including odd frame counts (21 in Boot 75 with rx0 empty=0; 27 in Boot 76). Crucially, Boot 73 already shows dst0_hp=0x20 (4 frames), rx0_tp=0x08, rx1_tp=0, rx3_tp=0 BEFORE VDEV_CREATE, RX_HASH, MAC_CONFIG, HTT 0x25, and SCAN, while rx1 RING_MISC=0x000080c0 (SRNG_IS_IDLE=1) and st=00360008, narrowing the defect strictly to pre-step-637 cold-init or HW gating.",
+  "Corrected two historical interpretations: (1) PCIe BAR0 R2_TP reads 00000000 even on healthy advancing rx0 (Boot 74b-r1 r2 hp=00/tp=00, Boot 75 r2 hp=3a/tp=00, Boot 76 r2 hp=06/tp=00 vs Q6 SRAM rx0_tp=0x30/0x2a/0x36), whereas Android h_r2.bin reads via QMI athdiag mem_type=0x0c on Q6; (2) Boot 73 postWmi=4 stall occurred because WifiLink.h buildStockPostHttPdevParam case 1 sent 0x4003(0,0x2c,1) pre-VDEV whereas Android only sends 0x2c=1 post-VDEV (kprobe_wmi_init_full.txt L968), and Boot 73 line#456 followed host SOC_RESET_REQ (level 6).",
+  "Full cold-init stack parity: WMI_INIT (kStockLive in WifiWmi.h vs Android L331..L336) matches 92/93 words (83/83 resource_config words, only w2 echoes FW ABI minor 0x5d2 vs 0x58c); all 108 Run 1 WMI cmds / 30 cmd IDs (first VDEV_CREATE at L518) and seg7 wal_pdev_set_param (0x0136cc00..e800, 0 0xe0xxxxxx immext hits) touch zero UMAC RXDMA regs; 10 cold-init HTT 0x0b, 2 HTT 0x0c, HTT 0x12/0x15, 21 UMAC DP control regs, and QMI HOST_CAP (feat=0x6, cal_done=1, iova=0x98000000+0x18010000, shadow=36) match Android.",
+  "Remaining cold-init structural deltas & unchecked sites documented for Candidate H1/H2: 44-ring Android hal_srng setup vs PianoWifi subset, single m1 ERR_DST (no m2 ERR_DST on Android), unread rx0/1/3 R0 +0x38..+0x74 on macOS (h_r0_rx0/1/3m0.bin 120B), and 8 unchecked 0xe094xxxx immext sites in amss20.bin (0xe0942060/64, 0xe094455c, 0xe09445a0, 0xe0946000/18, 0xe0947018, 0xe0949000, 0xe094c008).",
+]
+next_action = [
+  "Candidate H1 (zero-reboot Android read-only capture): capture 0xe0942060/64, 0xe0944500..ff, 0xe0946000..30, 0xe0947000..30, 0xe0949000, 0xe094c000..3f baseline on rooted Android _a before considering any macOS test.",
+]
+
+[[area]]
+id = "usb_host_sm8635"
+name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
+status = "device-verified"
+sources = [
+  "~/muyu-private-dump/os4040/live-fdt.dts",
+  "~/muyu-private-dump/os4040/modules/wifi-ref/gcc-cliffs.ko",
+  "~/muyu-private-dump/os4040/modules/wifi-ref/tcsrcc-pineapple.ko",
+  "~/muyu-private-dump/usb-stage1-xnu.log",
+  "~/muyu-private-dump/usb-stage1-usb.log",
+  "boards/muyu/board.toml",
+  "drivers/soc/usb/host/PianoDwc3/PianoUsbHw.h",
+  "drivers/soc/usb/host/PianoUsbHost/UsbHostHw.h",
+  "drivers/soc/usb/host/common/PianoIrq.h",
+  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
+  "drivers/soc/usb/host/PianoXhciHost/PianoXhciHost.cpp",
+]
+findings = [
+  "Verified SM8635 (cliffs) USB hardware constants from live-fdt.dts, gcc-cliffs.ko, and tcsrcc-pineapple.ko: DWC3 0x0a600000 (QSCRATCH 0x0a6f8800, GIC SPI 133, apps_smmu 0x15000000 SID 0x40), GCC USB30 clocks shifted -4 B vs SM8750 (sleep 0x39024, mock_utmi 0x39028, master_rcg 0x3902c, mock_utmi_rcg 0x39044, phy_aux 0x39060, phy_com_aux 0x39064, phy_pipe 0x39068, cfg_noc_axi 0x39088, aggre_axi 0x3908c), TCSR clkref 0x01f40000 + 0xb1118 (USB2) / + 0xb1108 (USB3), QMP combo PHY 0x088e8000 size 0x3000 with PCS at +0x1c00 and DP PHY at +0x2a00, pm7550ba@7 eusb2-repeater@fd00 (PPID 0x7fd, 12 host tuning pairs), wcd939x_i2c@e on i2c2 (qupv3_se0_i2c@a80000), orientation gpio122, GICD 0x17100000, trace SDAM 0x071 offset 0x72..0x75.",
+  "Ported standalone PianoUsbHost (MUYU_USBHOST_STANDALONE=1, inert when piano-usbhost=0), PianoXhciHost (3-slot AppleUSBXHCI subclass: desired power 3, read64 lo-hi, write64 hi-lo), and PianoUsbHostStackA2 codeless stack.",
+  "Host verification passed: 9/9 C++20 ASan+UBSan unit tests (usbhost_host, xhcihost_host, smmu_identity_host, ucsi_host, reg64_host, dock_power, host_trace, lifecycle, nub_interrupt), xhci-abi.py self-test + check-kc/check-object/check-imports (427/427 slots, instance size 0xf88, 448 imports matching desktop_collection.bin d1003b51...).",
+  "Linked cleanly into ../muyu-build/kernelcollection-persistent.bin (SHA-256 b4680197f42bcd093a78537f7da6a8f41c23dd20053290d4087c8a1b2bd57f62; 89 entries, 365 private segments, 0 problem slots, PianoUsbHost 698 ptrs, PianoXhciHost 465 ptrs, PianoUsbHostStackA2 gating AppleUSBHostResources/IOUSBMassStorageResource on PianoUsbHostStack).",
+  "2026-12-13 Stage 1 device-verified read-only survey (piano-usbhost=2 piano-usbhost-watch=60 piano-usbhost-period=500, usb-stage1/esp.simg, 4606 MMIO loads, 0 MMIO stores, 0 map failures; macos_esp restored to boot58c fd879a62... and verified on Android _a): GCC usb30 (gdsc f822f800 + all 5 clocks 1) & usb3 phy (gdsc f8222800 + aux/com_aux/pipe 1 + TCSR clkref 1/1) live; DWC3 DWC_usb31 GSNPSID=33313130 GVERSION=3139302a PRTCAPDIR=2 (device) GSTS=7e800000 QSCRATCH=00000004/0/0; xHCI 1.10 caplength=0x20 64 slots 3 intrs 2 ports AC64=1 CSZ=1 xECP=0x440; QMP DP_COM mode=USB3 only typec=03030303 (reverse) PCS status1=86868686 (PHY ready).",
+  "Stage 1 SPMI readings on pm7550ba@7: arbiter 0x70010000 (896 APIDs), PM7550BA REVID type=0x51 model=0x4c, charger@0x2600 (subtype 0x89), eUSB2 repeater@0xfd00 (APID 546, status=0x80 enable=0x80 device tuning); probe at 0x2c00 (APID 602, owner EE 0) read snk=00 src=02 sm_status=03 misc=00 legacy=05 mode=00 with 0 changes over 120 samples (60 s), indicating PM7550BA Type-C block offset differs from PMIH010x charger+0x600.",
+]
+next_action = [
+  "Locate PM7550BA (SID 7, model 0x4c, charger 0x2600 subtype 0x89) actual Type-C block offset (e.g. scan SID 7 peripherals read-only on Android/Stage 1) and verify host VBUS/mode control.",
+  "Device Stage 2/3: test piano-usbhost=5 (H5 No-Op probe) and piano-usbhost=6 piano-usbhost-a2=1 (PianoXhciHost) with USB flash drive / dock.",
+]
