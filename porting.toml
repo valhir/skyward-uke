@@ -1319,6 +1319,28 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_k_desc_pmic_audit"
+name = "Wi-Fi WCN7850 Candidate K pure offline audit of rx0/1/3 descriptor rings, 0x0147f300 slots, PMIC/PCIe, and 0xe0xxxxxx peripheral map"
+status = "host-verified"
+sources = [
+  "tools/wifi-k-desc-pmic-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/boot75-wifi.log",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+  "Local ../muyu-private-dump/android-athdiag-20261213/",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+]
+findings = [
+  "2026-12-13, Candidate K pure offline audit (zero adb, zero reboot, zero driver/KC edit) verified by python3 tools/wifi-k-desc-pmic-xref.py --selftest --check: rx0.m0 (0x01482910, 8x1024 B pool, 32/32 wrapped), rx1.m0 (0x01484aa8, 12x960 B pool, 31/32 slots 0..30 filled with (W1&0xfff)==0x410 and slot 31==(0,0) on Boot 75/76; B76 sequential k%12 vs B75 out-of-order recycling), and rx3.m0 (0x01484bb0, 12x128 B pool, 31/32 slots 0..30 filled and slot 31==(0,0)) prove descriptor pools and SW posting are intact, while 0x0147f300..3c shows only +0x08=0x14, +0x0c=0x2a/0x36 (rx0_tp), and +0x20=0xa8/0xd8 (dst0_hp) written back on macOS vs Android H2 +0x0c/+0x18/+0x1c=0x12.",
+  "Boot 76 PMIC/PCIe/MHI cold-boot verified healthy: all 7 WCN7850 rails and 2 PCIe rails stay en 80, SN4 voted 1000000 kB/s, PCIe0 trained Gen2 x2 LTSSM 0x11 L0, BAR0 2048 KiB at 0x60400000, 67074 BHIe DMA reads with 0 failures, EE AMSS mission mode, and MSI vector 1 (00004d41).",
+  "Mapped all 43 64 KiB 0xe0xxxxxx peripheral regions in amss20.bin PF_X immext: 0xe090xxxx (20 bases UMAC_CMN), 0xe091/92xxxx (10/25 + 16/66 RXOLE), 0xe093xxxx (6/16), 0xe094xxxx (33 RXDMA), 0xe095xxxx (14), 0xe0a3xxxx (54 WBM/REO), and 0xe0a4xxxx (22 TCL).",
+]
+next_action = [
+  "Pure-offline audit of all existing captures is now exhausted. Choose either: (1) plan one minimal read-only macOS diagnostic boot (Boot 77) dumping 0x00903080..bc / [0x014052a0] / 0xe091-93 / 0xe095 alongside existing Boot 76 baseline, OR (2) pair with zero-reboot Android read-only capture of RXOLE (0xe091/92) and 0xe093/95 beforehand.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

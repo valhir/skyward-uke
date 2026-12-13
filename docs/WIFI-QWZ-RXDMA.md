@@ -1132,3 +1132,33 @@ python3 tools/wifi-j-deep-offline-xref.py --selftest --check \
 - **已证实**：(1) `#08`/`#25`/`#27`/`#28` 已全部离线定性为 **HTC 服务槽数量（2 vs 多服务）与 `athdiag` 区域填充**，非 `rx1`/`rx3` `tp_addr` 写回缺环原因；(2) `amss20.bin` 全部 **20/89** `0xe090xxxx` 与 **14/34** `0xe095xxxx` 引用均属 `UMAC_CMN` 时钟/投票、无条件冷启表或调试遥测；(3) QMI `0x0055` 属 `pcss_ssr.bin` SSR 级别开关、`CE4_SRC` 在 Boot 76 未回绕（16 < 32）、`REO2SW5..8` 不门控片上 `rx1`/`rx3` `tp_addr` 写回。
 - **推断**：至此，整个已知 `0xe094xxxx`、`0xe090xxxx`、`0xe095xxxx`、HRAM 非 IOVA 差异簇、44 环与 QMI 主流程均已闭环或大幅排清；`rx1_tp`/`rx3_tp` 拒绝写回高度收敛至 **(a) 硬件描述符/环地址本身在 PCIe/iATU/MHI/WBM/RXOLE 中的片上访问或冷启时钟差异**（而非主机少发某个 WMI/HTT 命令），或 **(b) 位于 Q6 ROM `0x01c00000+` 中的冷启/传输条件**。
 - **仍未知**：Boot 75/76 `q6dump hram` 内部真实 `rx0`/`rx1`/`rx3` 缓冲体/描述符与冷启阶段 `PCIe`/PMIC 电源域或 `RXOLE`/`WBM` 默认初始化寄存器是否存在隐藏差异。
+
+## 27. 候选 K：纯离线 `rx0`/`rx1`/`rx3` 描述符本体、`0x0147f300` 全部 16 槽、PMIC/PCIe 与 `0xe0xxxxxx` 外设全景审计（`host-verified`，2026-12-13）
+
+> 边界：纯离线对照 `boot75/76-wifi.log`、`hram_post_*.bin`、`s_tp_area.bin` 与 `amss20.bin`，由 [`tools/wifi-k-desc-pmic-xref.py`](../tools/wifi-k-desc-pmic-xref.py) 验证；零 `adb`、零重启、零驱动或 KC 修改。
+
+### 27.1 `rx0`/`rx1`/`rx3` 环形描述符本体与 `0x0147f300` 16 槽对比
+
+| 环 / 基址 | 缓冲池结构 | Android (`hram_post`) | Boot 75 / Boot 76 (`q6dump`) | 定性结论 |
+| --- | --- | --- | --- | --- |
+| `rx0.m0` (`0x01482910`) | 8 × 1024 B (`0x014a2340..3f40`) | 32/32 非零回绕，`W1&0xfff=0x410` | 32/32 非零回绕，与 Android 池与 `W1` 全等 | `rx0` 正常填消费回绕 |
+| `rx1.m0` (`0x01484aa8`) | 12 × 960 B (`0x01495530..7e70`) | 32/32 非零回绕，`W1&0xfff=0x410` | **0..30 槽全非零（31 条），槽 31 全 0**（`hp=0x3e`；B76 按 `k%12` 顺序、B75 17..30 乱序回收） | 宿主投递完整无错，因未回绕而停在第 31 槽 |
+| `rx3.m0` (`0x01484bb0`) | 12 × 128 B (`0x014a9880..9e00`) | 32/32 非零回绕，`W1&0xfff=0x410` | **0..30 槽全非零（31 条），槽 31 全 0**，同池且 `W1&0xfff=0x410` | 宿主投递完整无错，仅缺 HW 写回 `tp_addr` |
+| `s_tp_area` (`0x0147f300..3c`) | 16 个 4 B 指针槽 | H2: `+0c/+18/+1c=0x12`, `+20=0x48`; POST: `+0c=4,+18=14,+1c=22,+20=88` | 仅 `+08=0x14`, `+0c=0x2a/0x36` (`rx0`), `+20=0xa8/0xd8` (`dst0`) 非零 | `rx1_tp` (`+18`) 与 `rx3_tp` (`+1c`) 零写回 |
+
+### 27.2 Boot 76 PMIC / PCIe0 / MHI 与 `amss20.bin` `0xe0xxxxxx` 全景
+
+- **PMIC 与 PCIe0 / MHI 全链正常（`boot76-wifi.log`）**：7 路 WCN7850 供电（`vddio 1800 mV`、`vddio1p2 1200 mV`、`vddaon 940 mV`、`vdddig 984 mV`、`vddrfa1p8 1900 mV`、`vddrfa1p2 1304 mV`、`vddantshare 1800 mV`）与 2 路 PCIe 供电（`vdda-phy 904 mV`、`vdda-pll 1200 mV`）均处于 `en 80`；`SN4` 投票 `1000000 kB/s`，PCIe0 训成 **`Gen2 x2`（`LTSSM 0x11 L0`）**，BAR0 `2048 KiB @0x60400000`，BHIe 完成 `67074` 次 DMA 读（0 次失败），进入 `EE AMSS (mission mode)` 且 MSI vector 1（`00004d41`）写入正常。
+- **`amss20.bin` 全部 43 个 `0xe0xxxxxx`（64 KiB）外设空间**：扫描全部 `PF_X` `immext` 共覆盖 **43** 个区间，核心数据路径/UMAC 模块分布为：`0xe090xxxx`（20 基址，`UMAC_CMN`）、`0xe091xxxx` / `0xe092xxxx`（10 组/25 次 + 16 组/66 次，`RXOLE`）、`0xe093xxxx`（6 组/16 次）、`0xe094xxxx`（33 组，`RXDMA`）、`0xe095xxxx`（14 组）、`0xe0a3xxxx`（54 组，`WBM`/`REO`）、`0xe0a4xxxx`（22 组，`TCL`）。
+- **验证命令与边界**：
+
+```sh
+python3 tools/wifi-k-desc-pmic-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/k_desc_pmic_report.json
+```
+
+### 27.3 已证实 / 推断 / 仍未知
+
+- **已证实**：(1) Boot 75/76 的 `rx0`/`rx1`/`rx3` 描述符池、地址与 `W1=0x...410` 字段全部正常，且 `rx1`/`rx3` 已填满 0..30 槽（含 B75 乱序回收与 B76 顺序投递，均差最后 1 槽停在 `hp=0x3e`）；(2) Boot 76 冷启 9 路 PMIC、PCIe0 `Gen2 x2 L0`、BAR0、MHI 与 MSI 均正常；(3) 已完整测绘出 `amss20.bin` 全 43 个 `0xe0xxxxxx` 外设空间，除已采的 `0xe094xxxx`/`0xe090xxxx` 外，剩余未知实机差集中于 `0xe091/92`（`RXOLE`）、`0xe093`、`0xe095` 及部分未采样 UMAC/PCIE 内部域。
+- **推断**：现有离线日志与静态固件的审计空间已经穷尽；继续“猜写”某个 WMI/HTT/DP 寄存器缺乏依据。要确认 macOS 运行态到底哪一处片上开关（`0xe09030a4` / `[0x014052a0]` / `RXOLE` / `0xe093` / `0xe095`）与 Android（H2/D2）存在真实数值差异，最具性价比的下一步是**单次只读 macOS 诊断采样**。
+- **仍未知**：macOS 启动态下 `0xe0903080..bc`、`[0x014052a0]`、`0xe091/92`（`RXOLE`）、`0xe093` 与 `0xe095` 寄存器的真实读回值。
