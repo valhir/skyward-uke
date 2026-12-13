@@ -941,3 +941,22 @@ findings = [
 next_action = [
   "Await user decision before any tablet operation: (1) Android root /proc/cldkiwi_v2/athdiagpfs sampling of 0x0147f30c..0x0147f31f & rx_ring[0/1/3].hw; (2) opt-in piano-wifi-q6peek live probe in PianoWifi.cpp; (3) full RDDM dump to macos_esp for offline Q6 ROM analysis.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_android_athdiag_sample"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-athdiag-decode.py",
+  "Local ../muyu-private-dump/android-athdiag-20261213/",
+]
+findings = [
+  "2026-12-13, Phase A read-only Android athdiag sampling (zero reboots, zero flashing, zero SSR; macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4).",
+  "Static RE of amss20.bin 0x18c3b00 / 0x1857874.. + live EIO at pos=0x0147f300 (dmesg: data_valid=1, data_len=0) proved procfs top byte is a region index into 0x01561820, not an address byte: idx=0 HRAM (0x0147f000/0xf000), idx=1 HCRAM (0x0148e000/0x1f000), idx=0x05 SRAM (0x01567e00/0x9f000), idx=0x25 raw VA passthrough. 0x015189f8/0x01533950/0x01561820 lie in 0x01500000..0x01567dff (uncovered by named regions; unreachable via 24-bit procfs).",
+  "Stock Android HRAM tp_area (pos 0x300, len 0x40; 7 samples across idle, 20-pkt gateway ping, post) proved rx0 (0x0147f30c), rx1 (0x0147f318), and rx3 (0x0147f31c) are all non-zero and actively advance/wrap mod 0x40 (5 unique values each; rx1/rx3 lockstep with (rx3-rx1) mod 0x40 == 0x0e, e.g. 0x38/0x06 -> 0x1c/0x2a -> 0x20/0x2e -> 0x24/0x32 -> 0x1c/0x2a -> 0x2a/0x38), decisively answering H2 against macOS boot74b-retry1 (rx0=0x30, rx1=0, rx3=0).",
+  "Full 60 KiB HRAM t0-vs-post diff (10x 0x1800 chunks, verified by wifi-athdiag-decode.py --check): 1431 / 15360 32-bit words changed, including ring pointers at 0x0147f2d4..0x0147f338. Also corrected H3: RDDM contains 4 MiB Q6-SRAM (0x01400000..0x01800000) and no Q6 ROM (0x01c00000+).",
+]
+next_action = [
+  "Plan Phase B: single macOS boot combining opt-in piano-wifi-q6peek (testing QMI mem_type=0x25) and targeted RDDM Q6-SRAM capture of 0x015189f8/0x01533950/0x01561820 at assert time.",
+]
