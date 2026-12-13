@@ -33,6 +33,7 @@ def disassemble(tool, module, functions):
     bodies = dict(zip(sections[1::2], sections[2::2]))
     # Symbol-only objdump truncates these functions in the pinned module.
     for name, start, end in [('htc_try_send', 0x6fb58, 0x71504),
+                             ('dp_vdev_attach_wifi3', 0x17338, 0x17d40),
                              ('hdd_start_adapter', 0x2314a4, 0x231c00),
                              ('wma_mc_process_handler', 0x39c3f0, 0x39e760),
                              ('wma_handle_channel_switch_resp', 0x38028c, 0x380578),
@@ -511,7 +512,7 @@ def check_kiwi_monitor_and_target_attach(symbols, data, rodata, relocs, bodies):
             all(l.startswith('bool level8Turn(') or 'gArgs.level >= 8' in l for l in turn_lines),
             f'review PianoWifi.cpp level8Selection/level8Turn gating: {len(sel_calls)}, {turn_lines}')
     print('Target attach order: htt_ver(0x00) -> refill0(HAL14) -> [IPA refill2] -> per-MAC(buf HAL14, err HAL15, mon_status HAL17) -> rx_sel(0x0c); '
-          'rxdma1_enable=0 skips HAL 16/18/19; port Level 7 omits 0x0c')
+          'rxdma1_enable=0 skips HAL 16/18/19; port Level 6 can send 0x0c before Level 7 handoff (l6rxsel)')
 
 
 def replay_reo_pack(body, count):
@@ -1642,7 +1643,12 @@ def check_lengths(bodies):
                     'review Kiwi vs TCL version request lengths')
             print('Level 8 with TCL metadata v2: HTT/CE=8/16')
             size = 4
-        print(f'{fn}: stock HTT/HIF={stock}/{stock + 8}, port HTT/CE={size}/{size + 8}')
+        if fn == 'htt_h2t_rx_ring_cfg':
+            kiwi = int(re.search(r'\bkHttRxSelectionKiwiWords\s*=\s*(\d+);', hw)[1]) * 4
+            require('bytes = kHttRxSelectionKiwiWords * 4' in code, 'review Kiwi selection size')
+            print(f'{fn}: stock HTT/HIF={stock}/{stock+8}, Port72 HTT/CE={size}/{size+8}, Kiwi HTT/CE={kiwi}/{kiwi+8}')
+        else:
+            print(f'{fn}: stock HTT/HIF={stock}/{stock + 8}, port HTT/CE={size}/{size + 8}')
 
 
 def check_kiwi_reo_and_repost(rodata, bodies):
@@ -1979,6 +1985,47 @@ def check_kiwi_cookie_conversion(bodies):
     print('Cookie conversion: SPT slot and cookie layout, CMEM page words, converted TX/RX release and REO value flags verified')
 
 
+def check_rx_hash_config(symbols, relocs, bodies):
+    # check_kiwi_selection already follows dp_ol_if_ops to soc +8. The first
+    # VDEV can request hash keys even when LRO itself stays disabled.
+    at(bodies['wlan_cfg_is_rx_hash_enabled'], 0x3da968, r'ldrb\s+w0, \[x0, #0x20c\]')
+    v = bodies['dp_vdev_attach_wifi3']
+    at(v, 0x17a04, r'cbz\s+w8, 0x17a20')
+    for pc, off in [(0x17a3c, 0x20e), (0x17a44, 0x210), (0x17a4c, 0x20c)]:
+        at(v, pc, rf'ldrb\s+w[89], \[x8, #{off:#x}\]')
+    at(v, 0x17a50, r'cbz\s+w8, 0x17d34')
+    at(v, 0x17a78, r'cbz\s+w8, 0x17a94')
+    ops = bodies['dp_initialize_arch_ops_be']
+    at(ops, 0x3b97dc, r'R_AARCH64_ADR_PREL_PG_HI21\s+\.text\+0x3bafa4')
+    at(ops, 0x3b97ec, r'stp\s+x10, x13, \[x0, #0x198\]')
+    at(v, 0x17a9c, r'ldr\s+x8, \[x19, #0x678\]')  # 0x4e0 + 0x198
+    at(v, 0x17abc, r'blr\s+x8')
+    key = bodies['dp_get_rx_hash_key_be']
+    at(key, 0x3bafa4, 'paciasp')
+    for pc, count in [(0x3bafbc, 20), (0x3bafc8, 44)]:
+        at(key, pc, rf'mov\s+w1, #{count:#x}')
+        at(key, pc + 4, r'R_AARCH64_CALL26\s+get_random_bytes')
+    for base, name, offset, target in [(0xf0d8, 'dp_ol_if_ops', 0x48, 'target_if_lro_hash_config'),
+                                       (0xd948, 'tlv_ops', 0x260, r'\.text\+0x135018')]:
+        require(re.search(rf'(?m)^0*{base:x}\s+.*\.data\s+\w+\s+{name}$', symbols), name)
+        require(re.search(rf'(?m)^0*{base + offset:x}\s+R_AARCH64_ABS64\s+{target}$', relocs), target)
+    at(v, 0x17ac0, r'ldr\s+x8, \[x19, #0x8\]')
+    at(v, 0x17ac4, r'ldr\s+x8, \[x8, #0x48\]')
+    at(v, 0x17af4, r'blr\s+x8')
+    at(bodies['target_if_lro_hash_config'], 0x92ec4, r'R_AARCH64_CALL26\s+wmi_unified_lro_config_cmd')
+    at(bodies['wmi_unified_lro_config_cmd'], 0x120338, r'ldr\s+x8, \[x8, #0x260\]')
+    cmd = bodies['send_lro_config_cmd_tlv']
+    at(cmd, 0x135018, 'paciasp')
+    at(cmd, 0x135058, r'mov\s+w8, #0x4c')
+    at(cmd, 0x13505c, r'movk\s+w8, #0x1aa, lsl #16')
+    at(cmd, 0x135154, r'str\s+w0, \[x23, #0x4c\]')
+    at(cmd, 0x135188, r'mov\s+w3, #0xd010')
+    at(cmd, 0x135194, r'mov\s+w2, #0x50')
+    at(cmd, 0x135198, r'movk\s+w3, #0x1, lsl #16')
+    at(cmd, 0x1351a4, r'R_AARCH64_CALL26\s+wmi_unified_cmd_send_fl')
+    print('Kiwi conditional VDEV RX hash path: 20+44 seed bytes, WMI 0x1d010 TLV 0x1aa/80 B; runtime use unknown')
+
+
 def check_stock(tool, directory):
     disassemble(tool, directory / 'cnss2.ko', {
         'cnss_pci_dev_powerup': ['cnss_power_on_device', 'cnss_resume_pci_link', 'cnss_pci_start_mhi'],
@@ -2126,6 +2173,12 @@ def check_stock(tool, directory):
         'dp_soc_attach_wifi3': ['dp_configure_arch_ops', 'wlan_set_srng_cfg'],
         'dp_configure_arch_ops': ['dp_initialize_arch_ops_be'],
         'dp_initialize_arch_ops_be': [],
+        'dp_vdev_attach_wifi3': [],
+        'wlan_cfg_is_rx_hash_enabled': [],
+        'dp_get_rx_hash_key_be': ['get_random_bytes'],
+        'target_if_lro_hash_config': ['qdf_mem_copy', 'wmi_unified_lro_config_cmd'],
+        'wmi_unified_lro_config_cmd': [],
+        'send_lro_config_cmd_tlv': ['wmi_unified_cmd_send_fl'],
         'dp_soc_attach_target_wifi3': ['htt_soc_attach_target', 'htt_srng_setup', 'dp_htt_setup_rxdma_err_dst_ring'],
         'dp_htt_setup_rxdma_err_dst_ring': ['htt_srng_setup'],
         'dp_rxdma_ring_sel_cfg_be': ['wlan_cfg_rx_buffer_size', 'htt_h2t_rx_ring_cfg'],
@@ -2268,6 +2321,7 @@ def check_stock(tool, directory):
     check_kiwi_selection(relocs, bodies, threshold, size)
     check_kiwi_monitor_and_target_attach(symbols, data, rodata, relocs, bodies)
     check_kiwi_reo_and_repost(rodata, bodies)
+    check_rx_hash_config(symbols, relocs, bodies)
     check_rx_ownership(bodies)
     check_service_map(bodies)
     check_pre_start(bodies, relocs)

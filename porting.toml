@@ -624,6 +624,18 @@ findings = [
 next_action = ["Compare RXDMA and HTT ring bindings and refill state across the scan and post-start dumps before another device test."]
 
 [[area]]
+id = "wifi_wcn7850_qwz_rxdma_audit"
+status = "host-verified"
+sources = ["docs/WIFI-QWZ-RXDMA.md", "tools/wifi-qwz-rxdma.py", "tools/qwz-rxdma-shim.h", "tools/qwz-rxdma-port.cpp", "tools/wifi-flow-audit.py", "tools/wifi-q6-layout.py"]
+findings = [
+  "2026-12-13 offline only. Compiled OpenBSD src e1004a864b5a9a519eb2b0f63988b7e2184ba020 qwz builders with mocked SRNG parameters. RX filter 68 bytes, full packet offset 400. Boot 65 uses Kiwi 112 bytes and offset 272.",
+  "OpenBSD and the stock Kiwi conditional VDEV attach path configure RX hash seeds via WMI 0x1d010. Port has no equivalent command. Stock runtime use and causal relevance unknown.",
+  "Boot 63..65 refill[3] binds both idx2 rings. Refill[0] lies inside the QMI allocation. The same stacked pair matches a sampled internal idx1 descriptor in Boot 64 and 65. No healthy reference.",
+  "Synthetic REO and WBM inputs expose missing link return, push reason filtering and type/RBM checks. No pre-assertion activity on those completion rings was observed in Boot 65."
+]
+next_action = ["Check healthy idx1 state and actual Kiwi seed command timing, then separately model ownership and error filtering. No driver change or device test in this audit."]
+
+[[area]]
 id = "gpu_adreno735"
 status = "device-verified"
 sources = ["target unit live-fdt.dtb + /sys/class/kgsl + /vendor/firmware + /odm/firmware", "yehua123-oos/UniXNU-muyu (docs/GPU-CLIFFS-MMIO.md)"]
