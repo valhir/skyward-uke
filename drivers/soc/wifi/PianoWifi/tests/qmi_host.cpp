@@ -2431,6 +2431,121 @@ static void testColdBootCalibration()
   }
 }
 
+static void testAthdiag()
+{
+  uint8_t buf[kWlfwAthdiagMax + 64];
+  QmiWriter w;
+  qmiBegin(w, buf, sizeof buf, kQmiRequest, 0x0042, kWlfwAthdiagRead);
+  const uint32_t baseLen = w.length;
+  CHECK(!wlfwBuildAthdiagRead(w, 0x0047f319u, 1u, 16u) && w.length == baseLen);
+  CHECK(!wlfwBuildAthdiagRead(w, 0x0047f318u, 1u, 0u) && w.length == baseLen);
+  CHECK(!wlfwBuildAthdiagRead(w, 0x0047f318u, 1u, kWlfwAthdiagMax + 1u) && w.length == baseLen);
+  CHECK(wlfwBuildAthdiagRead(w, 0x0047f318u, 1u, 16u));
+  const uint32_t reqLen = qmiEnd(w);
+  CHECK(reqLen == kQmiHeaderBytes + 21u);
+
+  QmiMessage req{};
+  CHECK(qmiParse(buf, reqLen, req));
+  CHECK(req.type == kQmiRequest && req.message == kWlfwAthdiagRead);
+  uint32_t off = 0, memType = 0, dataLen = 0;
+  CHECK(qmiReadU32(req, 0x01, &off) && off == 0x0047f318u);
+  CHECK(qmiReadU32(req, 0x02, &memType) && memType == 1u);
+  CHECK(qmiReadU32(req, 0x03, &dataLen) && dataLen == 16u);
+
+  auto parseResp = [&](const uint8_t *pkt, uint32_t pktLen, uint8_t *out, uint32_t cap, uint32_t *got) {
+    QmiMessage m{};
+    CHECK(qmiParse(pkt, pktLen, m));
+    return wlfwParseAthdiagReadResp(m, out, cap, got);
+  };
+
+  uint8_t sample[16];
+  for (unsigned i = 0; i < 16; ++i) sample[i] = uint8_t(0xa0 + i);
+  uint8_t out[64] = {};
+  uint32_t got = 999;
+
+  // Normal response (result 0, 16 bytes)
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0042, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 0, 2);
+  qmiLe(w, 0, 2);
+  qmiTlvEnd(w);
+  qmiTlvBegin(w, 0x10);
+  qmiLe(w, 16, 2);
+  qmiRaw(w, sample, sizeof sample);
+  qmiTlvEnd(w);
+  CHECK(parseResp(buf, qmiEnd(w), out, sizeof out, &got) == 0);
+  CHECK(got == 16 && std::memcmp(out, sample, 16) == 0);
+
+  // Oversize vs caller capacity
+  const int rcCap = parseResp(buf, w.length, out, 8, &got);
+  CHECK(rcCap < 0 && got == 0);
+
+  // Missing result TLV
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0043, kWlfwAthdiagRead);
+  qmiTlvBegin(w, 0x10);
+  qmiLe(w, 4, 2);
+  qmiRaw(w, sample, 4);
+  qmiTlvEnd(w);
+  const int rcNoResult = parseResp(buf, qmiEnd(w), out, sizeof out, &got);
+  CHECK(rcNoResult < 0 && got == 0);
+
+  // Non-zero QMI result
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0044, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 1, 2);
+  qmiLe(w, 73, 2);
+  qmiTlvEnd(w);
+  const int rcFailedResult = parseResp(buf, qmiEnd(w), out, sizeof out, &got);
+  CHECK(rcFailedResult < 0 && rcFailedResult != rcNoResult);
+
+  // Missing TLV 0x10
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0045, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 0, 2);
+  qmiLe(w, 0, 2);
+  qmiTlvEnd(w);
+  const int rcNoData = parseResp(buf, qmiEnd(w), out, sizeof out, &got);
+  CHECK(rcNoData < 0 && rcNoData != rcNoResult && rcNoData != rcFailedResult);
+
+  // Truncated TLV 0x10 (header < 2 bytes, and len > size - 2)
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0046, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 0, 2);
+  qmiLe(w, 0, 2);
+  qmiTlvEnd(w);
+  qmiTlvBegin(w, 0x10);
+  qmiLe(w, 1, 1);
+  qmiTlvEnd(w);
+  const int rcShortHdr = parseResp(buf, qmiEnd(w), out, sizeof out, &got);
+  CHECK(rcShortHdr < 0 && rcShortHdr != rcNoResult && rcShortHdr != rcFailedResult && rcShortHdr != rcNoData);
+
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0047, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 0, 2);
+  qmiLe(w, 0, 2);
+  qmiTlvEnd(w);
+  qmiTlvBegin(w, 0x10);
+  qmiLe(w, 16, 2);
+  qmiRaw(w, sample, 8);
+  qmiTlvEnd(w);
+  CHECK(parseResp(buf, qmiEnd(w), out, sizeof out, &got) == rcShortHdr);
+
+  // Oversize > 6144 bytes (kWlfwAthdiagMax + 1)
+  uint8_t bigOut[kWlfwAthdiagMax + 16] = {};
+  qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0048, kWlfwAthdiagRead);
+  qmiTlvBegin(w, kQmiTlvResult);
+  qmiLe(w, 0, 2);
+  qmiLe(w, 0, 2);
+  qmiTlvEnd(w);
+  qmiTlvBegin(w, 0x10);
+  qmiLe(w, kWlfwAthdiagMax + 1u, 2);
+  for (uint32_t i = 0; i < kWlfwAthdiagMax + 1u; ++i) qmiLe(w, i & 0xffu, 1);
+  qmiTlvEnd(w);
+  const int rcTooBig = parseResp(buf, qmiEnd(w), bigOut, sizeof bigOut, &got);
+  CHECK(rcTooBig == rcCap && rcTooBig != rcNoResult && rcTooBig != rcFailedResult && rcTooBig != rcNoData &&
+        rcTooBig != rcShortHdr);
+}
+
 int main()
 {
   testCodec();
@@ -2446,6 +2561,7 @@ int main()
   testShadowList();
   testWindow();
   testColdBootCalibration();
+  testAthdiag();
   std::printf(failures ? "qmi_host: %d check(s) failed\n" : "qmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

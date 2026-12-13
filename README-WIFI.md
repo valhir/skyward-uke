@@ -3,6 +3,28 @@
 
 更新时间：2026-12-13。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
 
+## 方向调整（2026-12-13，规划 + 离线结果）
+
+经讨论确认，暂停频繁重启平板实机试错，先集中完成**离线逆向与主机回归**再决定下一轮最小实机采样：
+
+1. **机理与当前判断**：
+   - **BAR0 R2 读回不可靠（已证实）**：[`tools/wifi-rxdma-timeline.py`](tools/wifi-rxdma-timeline.py) 复核 Boot 62–74b-retry1 共 18 份日志后发现，`boot73b`/`boot74a`（`rx0 R2 hp=0x30 tp=0x0` vs `Q6 SRAM rx0_tp[@0147f30c]=0x30`）与 `boot74b-retry1`（`rx0 R2 hp=0x0 tp=0x0` vs `rx0_tp=0x30`）中已消费 48 帧的 `rx0` 在 `BAR0 R2_TP` 同样读回 `0`。因此此前 Boot 66 仅凭 `BAR0 R2_TP=0` 作出的“硬件寄存器本身停在 0”结论不可靠，**已证实停住的是 `Q6 SRAM tp_addr`**（详见 [Boot 62–74 RXDMA 时间线复核（离线）](docs/WIFI-MUYU-FLOW.md#boot-6274-rxdma-时间线复核离线) 与 [Boot 66 复核注记](docs/WIFI-MUYU-FLOW.md#L888)）。
+   - **断言前帧数规律（已证实）**：全部含 `dst0` 统计的 `line#845` 日志均在 **22–27 帧**（`dst0_hp / 8`）时触发 `rx1` 的 `line#845` 断言，而 `postWmi=4` 的 `boot69`/`70`/`71-retry1`（0 帧）与 `boot73`（4 帧）均提前停在 `line#456`。同时 `rx1.hw` 在 `line#456` 时为 `+0x38=1, +0x94=0x18/0x20`，到 `line#845` 时变为 `+0x38=0, +0x3c=003e003e, +0x94=0x40`。
+   - **`rx_ring.hw` 结构与偏移修正（已证实 / 推断 / 不在镜像内）**：[`tools/wifi-q6-rxring-xref.py`](tools/wifi-q6-rxring-xref.py) 对 `amss20.bin` 7 个可执行 `PT_LOAD` 段反汇编确认表基址 `0x015189f8 + idx * 0x130 + mac * 0x98`（38 字，平行表 `dst_ring.hw` 为 `0x01519250 + ...`）；并**更正此前 Boot 74b 笔误**——`rx0/1/3` `+0x30=1`、`+0x34=0`、`+0x70=00040000`（`+0x72=4` 或 `HTT 0x0b` W11 定时器，非中断掩码），真正不同的字段是 **`+0x74`**（`+0x76` 四分之一环深阈值：`rx0` 显式覆写为 `4`，`rx1/rx3` `32>>2=8` 得 `00080000`，亦非中断位）；`+0x94` 在 RAM 初始化清零，实机值恒等于 `hp_posted - tp`（**推断**为 ROM 维护的未消费字数）。
+   - **建环分叉（已证实 / 不在镜像内）**：`idx0` 由 `wal_rx_init` 与消息 `#0x74` 建立；内部 `idx1`/`idx3`/`dst0` 由 `0x018c31c0 → 0x018b4cb0 → 0x018b6c7c → 0x0189cb50` 与 `HTT 0x0b`（`#0x37` `htt_rx_ring_setup`）建立；消息 `#0x3f` 仅对 `idx==2` 或 `flags&0x70` 投递；`rx_ring.hw +0x34/+0x38/+0x40/+0x60` 回调及 `tp_addr` 写回均位于 ROM（`0x01c01d20` / `0x01c01d2c` / `0x01c94858` / `0x01c9488c` / `0x01f2c444`，**不在镜像内**）。详见 [`docs/WIFI-QWZ-RXDMA.md` 第 8 节](docs/WIFI-QWZ-RXDMA.md#8-rx_ring-hw-字段与-idx0idx1-分叉离线)。
+   - **`athdiag` / QMI `0x0030` 核查（已证实 / 推断）**：`24 位 offset` 限制仅存在于 `qca_cld3_kiwi_v2.ko` 的 `/proc/cldkiwi_v2/athdiagpfs`；`cnss_wlfw_athdiag_read_send_sync` 与 `amss20.bin` 服务表（`0x01a398d0`）支持完整 `u32 offset`、`data_len ≤ 6144`（请求 21 B，响应最大 `0x180c`）。固件校验表（`0x01533950`）与区段映射表（`0x01561820`，37 项）处于未初始化 BSS、运行期填充，静态无法唯一确定 `mem_type → base`（Android `/proc` 传 `mem_type = 1, offset = 0x47f318` 读 `0x0147f318` 仅支持**推断** `mem_type = 1` 映射 `0x01000000`）。详见 [`docs/WIFI-QWZ-RXDMA.md` 第 9 节](docs/WIFI-QWZ-RXDMA.md#9-原厂-athdiag--qmi-0x0030-离线核查)。已在 [`WifiWlfw.h`](drivers/soc/wifi/PianoWifi/WifiWlfw.h) 新增纯编解码辅助 [`wlfwBuildAthdiagRead`](drivers/soc/wifi/PianoWifi/WifiWlfw.h) / `wlfwParseAthdiagReadResp` 与 [`tests/qmi_host.cpp`](drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp) 单元测试，未接入实机启动流。
+
+2. **假设与路线图**：
+   - **H1**：`rx1`/`rx3` 是由 Q6 ROM/WLAN 内部驱动或特定 host/WMI/HTT 时序唤醒的内部 RX 环，`Line#845` 时 `rx1` 从未推进 `tp_addr` 并在补充至第 22–27 帧后追尾。
+   - **H2**：原厂 Android 运行期中 `rx_ring[0/1/3].hw`（尤其 `+0x34/+0x38/+0x40/+0x70/+0x74/+0x94`）与 `0x0147f30c..0x0147f31f` 的稳态分布将直接区分“原厂也会使用/不推进 `rx1`/`rx3`”还是“原厂在某个节点初始化/推进了 `rx1`/`rx3`”。
+   - **H3**：若 `rx1` 在原厂确实工作，而静态 ELF 的 RAM 段无法覆盖 ROM `0x01c0xxxx`/`0x01c9xxxx` 的触发条件，可通过完整 RDDM 转储在离线反汇编中补齐 ROM 触发条件。
+   - **推进路线**：先完成离线逆向与主机验证 → 视授权做一次原厂 Android 只读采样对照（H2）或单次带内 `q6peek` / 完整 RDDM 转储（H1/H3）→ 再设计针对性驱动修复。
+
+3. **待用户决策（以下 3 项均未授权，本轮未接触平板）**：
+   1. 是否授权在 Android（`root`）下通过 `/proc/cldkiwi_v2/athdiagpfs` 对照采样 `0x0147f30c..0x0147f31f` 与 `rx_ring[0/1/3].hw`（38 字）。
+   2. 是否授权后续在 `PianoWifi.cpp` 接入受开关控制的 `piano-wifi-q6peek`（默认关闭），在 Level 6/7（`VDEV_START` 前、`+2`/`+5 ms`）作单次实机采样。
+   3. 是否授权执行一次完整 RDDM 转储写回 `macos_esp`，以离线分析 Q6 ROM 路径（`0x01c01d20`/`0x01c94858` 等）。
+
 **Boot 74a / 74b 实机（2026-12-13，`device-verified`）** [Boot 74a / 74b 实机结果](docs/WIFI-MUYU-FLOW.md#boot-74a--74b-prewmi4-单项隔离reo-后置编程与-rx0rx1rx3-38-字硬件状态对照实机结果)：`boot74a`（复用 Boot 73 KC `3bcb29cd...`，`esp.img` `c4f55afe...`，`piano-wifi-l6pre=3666879` `0x37f3bf`，`preWmi=4 postWmi=0`）零 `line#456` 跑通扫描并于 `VDEV +11 ms` 命中 `line#845`，证实 `line#456` 仅由 `postWmi=4` 引发且 `preWmi=4` 不修复 `line#845`。新 KC `8c56c97c...`（14 组主机 + 4 组 ASan/UBSan + Python 审计通过）叠加 `kPreStockPostWmiReo | kPreStockSrngReset`（`0xf6f3bf`，`esp.img` `4d0ac08e...`）：`boot74b` 证实 `WMI_INIT` 未覆盖 DP MMIO，且正常 `rx0` 与停滞 `rx1`/`rx3` 在扫前/扫后同为 `st=003e0000 misc=00008040 cint_st=00040000`（该次 `2437=0` 未匹配 AP）；复测 `boot74b-retry1` 匹配 AP 后于 `VDEV +12 ms` 复现 `line#845`，首次采齐 `rx0`/`rx1`/`rx3` 38 字 `.hw`（`rx0` `[+34]=1 [+38]=1 [+70]=0x40000 [+94]=0x10` vs `rx1/rx3` `[+34]=0 [+70]=0x80000 [+94]=0x40` 及 `rx0_tp=0x30` vs `rx1_tp=rx3_tp=0`）。全部测试后 `macos_esp` 均已恢复 Boot 58C `fd879a62...`，Android `_a` 启动完成。
 
 **Boot 73 / 73b 实机（2026-12-13，`device-verified`）** [Boot 73 与 Boot 73b 实机结果](docs/WIFI-MUYU-FLOW.md#boot-73-与-boot-73b-56-b-htt-0x0b-msihtt-0x25原厂-dp-mmio-与-kprestockposthttparams-实机结果)：新 KC `3bcb29cd...`（14 组主机 + 4 组 ASan/UBSan + Python 审计通过）分别实测 `boot73`（`piano-wifi-l6pre=4125631` `0x3ef3bf`，`esp.img` `0ef65cc2...`）与 `boot73b`（`3601343` `0x36f3bf`，`esp.img` `b1490818...`）。`boot73` 证实新增 `kPreStockPostHttParams`（`postWmi=4`，`step 637` 发 `0x1d01f`/`0x4003` + `0x3003`）单独即会耗尽 WMI 信用并命中 `line#456`（`rx1_tp=0`、`rx3_tp=0`、`rx0_tp[@0147f30c]=0x8`）。`boot73b` 关闭该位并同时启用 56 B `HTT 0x0b`+MSI（`0x1b`/`0x1c`）、`HTT 0x25` 与原厂 DP MMIO（`0xa440a4`/`0xa446c0`/`0xa38004/0c/10`）后，零 `line#456` 完成 Level 6 扫描并首次采得 `rxdma snap after-scan`——证实在 `VDEV_START` 前 `rx1` 已呈 `hp=0x38 tp=0 misc=0x8040`，随后于 `VDEV +10 ms` 仍命中 `line#845`，但 Q6 SRAM 证实 `rx0_tp[@0147f30c]=0x30` 正常推进而 `rx1_tp`/`rx3_tp` 恒 0（排除 56 B MSI、`HTT 0x25` 与 DP MMIO 单因）。全部测试后 `macos_esp` 均已恢复 Boot 58C `fd879a62...` 并核对完整哈希，Android `_a` 启动完成。
@@ -108,7 +130,7 @@ python3 tools/wifi-flow-audit.py
 
 ### 2. 运行 14 组主机测试
 
-以下整段在 macOS 的 zsh 中执行，需要 `clang`、`clang++`、Python 和 `rg`。脚本每次新建外部目录，打印路径，遇错即停。可从任意工作区的源码根目录运行，不依赖平板、私有转储或 Docker。
+以下整段在 macOS 的 zsh 中执行，需要 `clang`、`clang++`、Python 和 `rg`（若本机未安装 `rg`，可将第 128 行改为 `grep -qE 'all (checks )?passed' "$T/$name.out"`）。脚本每次新建外部目录，打印路径，遇错即停。可从任意工作区的源码根目录运行，不依赖平板、私有转储或 Docker。
 
 ```zsh
 zsh -eu -o pipefail <<'WIFI_TESTS'

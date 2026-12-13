@@ -170,3 +170,44 @@ python3 tools/wifi-boot-matrix.py --check
    - 原厂冷启动期间对 RXDMA（`0x0094xxxx`）**零写入**（完全由 Q6 固件配置）。
    - 核心 CMEM/HWCC（`0xa38050/54`、`0xa34040/44/7c/90/94`）、REO 配置（`0xa38000=0x807bff0d`、`0xa38b7c=0x0c000008`、`0xa38b08..14`、`0xa38028/2c/4c`）、CE 与 36 影子槽及 `WBM_IDLE_LINK=0x43`/`SW2WBM=0x42`/`SW2REO=0x42`/`REO_CMD=0x42` 均与 `PianoWifi` 一致。
    - 仅有的 MMIO 差异均为 Level 8 TX/RX 多环及中断配置：`0xa440a4=0xc04`（TX bank 6 默认配置）、`0xa446c0=0x00fac688`（PCP-TID 映射）、`0xa38004=0x66543211` 与 `0xa3800c=0x21987321`/`0xa38010=0x73219873`（8 条 REO2SW 环哈希映射），以及第 4 条 TCL 环、第 5 条 WBM2SW 环和各环 MSI/中断阈值，留待 Level 8 跟进。
+
+## 8. `rx_ring` hw 字段与 idx0/idx1 分叉（离线）
+
+由 [wifi-q6-rxring-xref.py](../../tools/wifi-q6-rxring-xref.py) 对 `amss20.bin`（SHA-256 `bccb924d0482c1da...`）全部 7 个可执行 `PT_LOAD` 段反汇编并交叉引用得到：
+
+1. **硬件表编排（已证实）**：
+   - `wal_rx_ring_setup`（`0x0189be7c`，位于 `0x0189c038`、`0x0189c04c`、`0x0189c05c`、`0x0189c21c`、`0x0189c23c`）及 `get_rx_ring_hw`（`0x013691dc`）按 `hw = 0x015189f8 + idx * 0x130 + mac * 0x98` 寻址，每项 `0x98` 字节（38 字，对应日志中的 38 字 `.hw` 转储）。平行表 `dst_ring[i].hw`（`0x013691f4`、`0x018d6528`、`0x019291f0`）位于 `0x01519250 + idx * 0x130 + mac * 0x98`。
+   - 对 `mac = 0`，`rx_ring[0].hw = 0x015189f8`、`rx_ring[1].hw = 0x01518b28`、`rx_ring[3].hw = 0x01518d88`、`dst_ring[0].hw = 0x01519250`。
+
+2. **`boot74b-retry1` 字段偏移更正与语义分级（已证实 / 推断 / 不在镜像内）**：
+   - **更正此前笔误（已证实）**：对照 `boot74b-retry1-wifi.log` 原始 38 字转储，`rx0`/`rx1`/`rx3` 的 `+0x70` 字均为 `00040000`；此前摘要写为 `[+70]=0x40000` vs `0x80000` 的差异实际位于 **`+0x74`**（`rx0` `[+0x74]=00040000`，`rx1`/`rx3` `[+0x74]=00080000`）。
+   - **`+0x70` / `+0x72`（已证实）**：`wal_rx_ring_setup` 在 `0x0189c470` 写 `memh(r21+#0x72)`（`r13[14:0]`）、`0x0189c47c` 写 `memb(r21+#0x70)`（`r13[15]`）。当入参 `r16 == NULL` 时（`idx0_setup` `0x0189bcd0`、`internal_idx1_init` `0x018b6d74`、`idx3_setup` `0x0189c730` 均传 `0`），`0x0189bfd4` 固定赋 `r13 = 4`，故三环 `+0x72` 均得 `4`（`[+0x70]=00040000`）；仅当由 `htt_rx_ring_setup`（`0x0189c800`）经非空 `r18+0x78` 传入 `HTT 0x0b` 解析结果（`0x0192bc50` 放入 `W11` 高 16 位中断定时器）时才覆盖 `+0x72`/`+0x70`。**因此 `+0x72` 不是中断使能掩码**。
+   - **`+0x74` / `+0x76`（已证实）**：`wal_rx_ring_setup` 在 `0x0189c460` 写 `memh(r21+#0x76) = r16`，在 `0x0189c488` 写 `memh(r21+#0x74) = r20 >> 12`。其中 `0x0189bfc4` 置 `r16 = (num_entries + 1) >> 2`，而 `0x0189bfd8` 对 `idx == 0` 显式覆写为 `4`；`rx1`/`rx3` 为 32 项（`r20 = 0x20`），故 `+0x76 = 32 >> 2 = 8`（`[+0x74]=00080000`）。该字段为按环深四分之一派生的批量/阈值参数，亦非中断位。
+   - **`+0x94`（初值已证实；运行期语义推断 + 不在镜像内）**：`wal_rx_ring_setup`（`0x0189c3f0`）将其初始化为 `0`；全镜像 `amss20.bin` 中无任何 RAM 函数改写 `rx_ring.hw` 的 `+0x94`。`wal_rx_ring_setup` 将 `hw` 传入 ROM 辅助函数 `0x01c94858` / `0x01c9486c` / `0x01f2c444`（**不在镜像内**）。对照 `boot74b-retry1`：`rx0` `[+0x90]=0x40`、`[+0x40]=0x30`、`[+0x94]=0x10`，`rx1`/`rx3` `[+0x90]=0x40`、`[+0x40]=0`、`[+0x94]=0x40`；**推断** `+0x94` 为 ROM 维护的未消费/剩余字数计数（`0x40 - tp`），并非环 ID 位。
+   - **`+0x34` / `+0x38` / `+0x40`（不在镜像内 / 未证实）**：全镜像无 RAM 指令直接读写 `rx_ring.hw` 的 `+0x34`/`+0x38`/`+0x40`；`wal_rx_ring_setup`（`0x0189c428`）将 `r21+0x30` 交给 ROM `0x01c94858`（**不在镜像内**），运行时 `+0x60` 回调 `0x01853748` 与 `+0x40` 定时器 `0x01851318` 亦跳往 ROM `0x01c01d20` / `0x01c01d2c`（**不在镜像内**）。`boot74b-retry1` 中 `rx0` `[+34]=1 [+38]=1`、`rx1` `[+34]=0 [+38]=0`、`rx3` `[+34]=0 [+38]=1` 的含义尚未证实。
+   - **`tp_addr` SRAM 地址 `0x0147f30c/318/31c` 与 `cint_st=0x00040000`（已证实 / 不在镜像内）**：全镜像无 `0x0147f30c/318/31c` 字面量及对 `hw+0x70/+0x74` 写入 `0x40000`/`0x80000` 的指令；`wal_rx_ring_setup`（`0x0189c410`）在调用者未传入时调用 ROM `0x01c9488c`（**不在镜像内**）写入 `hw+0x20`（即 `tp_addr`）；`0xe094553c`/`0xe0945540`/`0xe094673c`/`0xe0946740` 的 3-bit 环映射由 `wal_rx_ring_setup` 经 `0x018d6cc8` 编程。
+
+3. **建环调用链与 `idx0` vs `idx1/idx3` 分叉（已证实）**：
+   - **`idx0` 路径**：由 `wal_rx_init`（`0x0191a628` ← `0x0189f644`）以及注册在 `#0x74`（`0x018c5990`）的处理函数 `0x0191ad5c` 调用 `idx0_setup`（`0x0189bc40`）→ `wal_rx_ring_setup`（传 `r16 = NULL`）。
+   - **内部 `idx1`/`idx3`/`dst0` 路径**：`0x018c31c0` → `0x018b4cb0` → `0x018b6c7c`（`0x018b6d70`）→ `0x0189cb50`（传 `r1=1, r2=0x350, r3=8, r16=NULL`），先建 `idx1`，写 `rx_ctxt+0xcb4/+0xcb6`，再调 `idx3_setup`（`0x0189c6f4`）和 `dst_ring[0]`（`0x0189cbe4`）。
+   - **主机 HTT `0x0b` 路径**：`0x0192b694`（HTT `0x0b` 处理函数）解析 W11/W12 后发线程消息至注册在 `#0x37`（`0x018c5f2c`）的 `htt_rx_ring_setup`（`0x0189c800`）；后者对 `type == 2`（`REFILL`）调 `wal_rx_refill_ring_setup`（`0x01936a94`），对其余 `0x0b` 环（非 `type == 2`）再调 `0x0189cb50`（`0x0189c8a4`）与 `wal_rx_ring_setup`。`HTT 0x0c`（`0x0192c544`）不直接调用上述 `rx_ring` 建环函数。
+   - **线程消息 `0x3f`**：`wal_rx_ring_setup`（`0x0189c5ec`）仅对 `idx == 2` 或 `(flags & 0x70) != 0` 投递 `#0x3f` 给 `0x0191a938`（后者置 `memb(ring+#0x3c) |= 2` 并跳往 ROM `0x01c01d2c`）；`idx0`/`idx1`/`idx3` 均不投递 `#0x3f`。`rx1`/`rx3` 尾指针发布和中断使能逻辑位于 ROM（`0x01c01d20` / `0x01c01d2c` / `0x01c94858`，**不在镜像内**），静态上未证实其依赖特定主机 WMI/HTT 消息触发。
+
+## 9. 原厂 `athdiag` / QMI `0x0030` 离线核查
+
+对 `qca_cld3_kiwi_v2.ko`、`cnss2.ko` 与 `amss20.bin` 离线反汇编核查，结论严格区分如下：
+
+1. **主机端 `athdiag` 与 `cnss2.ko`（已证实）**：
+   - `qca_cld3_kiwi_v2.ko` 在 `athdiag_procfs_init` 中创建 `/proc/cldkiwi_v2/athdiagpfs`；`ath_procfs_diag_read`（`0x563cc`）从 `*pos` 拆出 `[63:60]`（`op_type`）与 `[59:52]`（`type`），对 `bus_type == 2`（PCI，`0x565cc`）将低 32 位按 `mem_type = w8 >> 24`、`offset = w8 & 0xffffff` 切分，再经 `pld_athdiag_read`（`0x328f4c`）→ `cnss_athdiag_read`（`0x4258`）→ `cnss_wlfw_athdiag_read_send_sync`（`0x2a17c`）。**24 位 `offset` 限制仅存在于 `procfs` 解析层**。
+   - `cnss_wlfw_athdiag_read_send_sync` 构造 QMI 消息 `0x0030`，请求最大长度 `0x15`（21 字节），显式拒绝 `data_len == 0` 或 `data_len > 0x1800`（6144 字节），并分配 `0x180c`（6156 字节）接收响应；检查 `le16` 返回头 `resp[0]` 作为错误判定。
+   - `wlfw_athdiag_read_req_msg_v01_ei` 与 `wlfw_athdiag_read_resp_msg_v01_ei` 在 `cnss2.ko` 中均为 `*UND*` 外部符号，私有模块转储中不存在定义它们的内核模块。
+
+2. **固件端 `amss20.bin` 服务表与校验/读路径（已证实 / 运行时填充 / 不在镜像内）**：
+   - `amss20.bin` QMI 服务表（`0x01a398d0` 按半字解析）登记：`0x0030`（`tidx=0x1b`，最大长度 `0x15`）与 `0x0031`（`tidx=0x1d`，最大长度 `0x1813`）。
+   - `0x0030` 处理函数（`0x01a2cda8` 起）要求 `data_len != 0`、`data_len <= 0x1800` 且 `offset` 按 4 字节对齐；随后调用 `0x01a2cd0c` 校验 `mem_type <= 0x3f` 并遍历 `0x01533950` 起的 16 项白名单区间表（`stride = 0xc`，含 `flags`/`start`/`end`）。
+   - 实际读取经 `0x018c7000` → `0x018c6ea8`：`offset` 为 `0x41`/`0x44`/`0x45` 时走特殊分支；其余情况走 `0x018c6f70` → `0x018c6e68`，将 `(region_idx < 0x25, offset)` 查表 `0x01561820`（37 项、`stride = 0x28`）校验边界并返回 `base[idx] + offset`。
+   - **静态边界**：`0x01533950` 与 `0x01561820` 均位于未初始化 BSS（`seg11` `filesz=0x3276c < memsz=0x16d6a0`），由运行期代码（如 `0x018c3b00` 按区号分支写入常量基址或经 `0x0125dce0`/`0x014bc668` 动态分配、`0x01a2b450`、`0x018c6fcc` 调 `0x01a2cca4` 注册）填充，ROM 辅助逻辑（`0x01c00000+`）**不在镜像内**。
+
+3. **QMI 线格式与 `mem_type` 地址映射（推断）**：
+   - **QMI `0x0030` 线格式（推断：长度完全吻合 + 上游 IDL）**：因 EI 描述符不在转储中，按包长反推请求 TLV 为 `0x01` `offset`（`u32`，7 字节）、`0x02` `mem_type`（`u32`，7 字节）、`0x03` `data_len`（`u32`，7 字节），合计 `3 × 7 = 21`（`0x15`）；响应 TLV 为 `0x02` `resp`（`u16 result + u16 error`，7 字节）、`0x10` `data`（`u16 len + bytes`，最大 `3 + 2 + 6144 = 6149`，整包 `7 + 6149 = 6156 = 0x180c`）。QMI 本身支持完整 32 位 `offset`。
+   - **`mem_type → base`（推断）**：`mem_type → base` 映射在运行期填充，静态不可定；Android `/proc/cldkiwi_v2/athdiagpfs` 读取 `0x0147f318`/`0x01518b28` 需写为 `mem_type = 1, offset = 0x47f318` / `0x518b28`，据此推断运行时 `mem_type = 1` 映射到 `0x01000000` 基址（仅为**推断**）。

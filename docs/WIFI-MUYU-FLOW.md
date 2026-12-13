@@ -885,7 +885,7 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - Level 4 校准第一遍与正式运行第二遍均正确跳过芯片复位（`7 receive vector words cleared (no chip reset: piano-wifi-socreset=0)`），分别于 476 ms 与 474 ms 进入 AMSS 任务模式（28 次 QMI 请求，36 影子）。
    - Level 6 扫描完成（13 帧，`2412=5 2437=0 2462=8`，13 BSS，refill tail `8222`，REO/EXC/REL `0/0/0`）；Level 7 匹配目标并映射 peer 2 / hw peer 58（17 条 REO 队列），`VDEV_START` 状态 0（34 ms），`+2/+5 ms` 为 `cafecace/cafecace`，`+11 ms` 变为 `014fbff9/000004d8`（0 认证帧），命中逐字相同的 `line#845` 与 12 帧 Q6 回溯。**排除 `socreset=1` 为 `line#845` 诱因**。
 2. **UMAC RXDMA BAR0 与 Q6 SRAM 回读证据**：
-   - `rxdma rx1 hw`：`r2 hp=0000003e tp=00000000`、`int=00000010/deadc0de`、`msi=deadc0de/00040000`；`q6 rxdma ptrs rx1_tp[@0147f318]=00000000`；证明 `rx1` 硬件 `R2_TP` 寄存器本身停在 `0x00000000`（而非仅仅写回 SRAM 的通道故障）。
+   - `rxdma rx1 hw`：`r2 hp=0000003e tp=00000000`、`int=00000010/deadc0de`、`msi=deadc0de/00040000`；`q6 rxdma ptrs rx1_tp[@0147f318]=00000000`；证明 `rx1` 硬件 `R2_TP` 寄存器本身停在 `0x00000000`（而非仅仅写回 SRAM 的通道故障）。*（2026-12-13 离线复核注记：`boot73b`/`boot74a`/`boot74b-retry1` 中已消费 48 帧的 `rx0` 同样出现 `BAR0 R2_TP=0` 但 `Q6 SRAM rx0_tp[@0147f30c]=0x30` 的矛盾，说明固件内部 `rx` ring 的 `BAR0 R2` 读数不能直接等同于固件实际写入的硬件寄存器状态；详见文末“Boot 62–74 RXDMA 时间线复核（离线）”。）*
    - `rxdma dst0 hw`：`r2 hp=000000c8 tp=000000c8`、`int=deadc0de`、`msi=deadc0de/00400000`、`dst0_hp[@0147f320]=000000c8`（`dst0` 已真实推进 25 条、`0xc8` 字）。
    - `rxdma ctl`：`4000=00000800 401c=00000800 4058=00000240 5500=00000350 5534=00000080 5538=00000002 553c=09249249 5540=01249249`（与 `amss20.bin` 配置一致）。
    - 另实机观测 `DP state`：`REO1_GEN_ENABLE=807bff0d`、`REO1_MISC_CTL=0c000008`（`level6DpPhase1()` 在 `WMI_INIT` 之前写入的值已被 `WMI_INIT` 覆盖）。
@@ -1025,3 +1025,20 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
      * `rxdma rx4 hw`：`r2 hp=000007fe tp=00000000 st=002007de misc=000080c2`；`DP post-check` 保持 `ix0=66543211 ix2=21987321 ix3=73219873 remap=0/0 pn=1 tclA4=0xc04 tcl6C0=0xfac688`。排除 `kPreStockPostWmiReo` 与 `kPreStockSrngReset` 消除 `line#845`，并将硬件差异锁定到 `rx0` 与 `rx1`/`rx3` 的 `.hw[+34/+38/+70/+94]`。
 
 3. **回退验证**：`boot74a`、`boot74b` 与 `boot74b-retry1` 每次测试后均已恢复 `macos_esp` 至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 62–74 RXDMA 时间线复核（离线）
+
+由 [`tools/wifi-rxdma-timeline.py`](../tools/wifi-rxdma-timeline.py)（`python3 tools/wifi-rxdma-timeline.py --check`，解析 Boot 62–74b-retry1 共 18 份日志，零未解析项）复核得到以下事实与推断：
+
+1. **BAR0 R2 与 Q6 SRAM 矛盾（已证实）**：
+   - `boot73b` 与 `boot74a` 中，`rx0` 在 `BAR0 R2` 读回 `hp=0x30 tp=0x0`，但同一时刻 `Q6 SRAM rx0_tp[@0147f30c]=0x30`。
+   - `boot74b-retry1` 中，`rx0` 在 `BAR0 R2` 读回 `hp=0x0 tp=0x0`，而 `Q6 SRAM rx0_tp[@0147f30c]=0x30`。
+   - 这证明对固件内部维护的 `rx0`/`rx1`/`rx3` ring 而言，`BAR0 R2` 读回为 `0` 并不能证明硬件 `R2_TP` 寄存器本身停留在 `0x00000000`；此前 Boot 66 据 `BAR0 R2_TP=0` 作出的硬件寄存器结论不可靠（仅 `Q6 SRAM tp_addr` 确实停在 `0`）。
+2. **`line#845` 断言前帧数规律（已证实）**：
+   - 所有含 `dst0` 统计的 `line#845` 日志都在 **22–27 帧**（`dst0_hp / 8`：`boot64` 27、`boot65` 27、`boot66` 25、`boot67` 24、`boot68` 22、`boot71b-retry1` 27、`boot72` 26、`boot73b` 24、`boot74a` 24、`boot74b-retry1` 24）时触发 `rx1` 的 `line#845` 断言。
+   - 相反，开启 `postWmi=4` 的 `boot69`/`boot70`/`boot71-retry1`（0 帧）与 `boot73`（4 帧，`rx0_tp=8`）均未走到 `line#845`，而是提前停在 `line#456`。
+   - **推断**：32 槽位的 `rx1` 初始挂接 12 个 buffer（`hp=0x18`），随着收包再补充 ~20 帧使写指针与旧未消费位置追尾（`003e003e`）后触发 `line#845`。
+3. **`rx1.hw` `+0x38` 与 `+0x94` 状态变化（事实 + 推断）**：
+   - **已证实**：在 `line#456` 停机的 `boot69`/`boot70`/`boot71-retry1`/`boot73` 中，`rx1.hw` 的 `+0x38` 均为 `1`、`+0x3c` 分别为 `00180016` / `0020001e`、`+0x94` 分别为 `0x18` / `0x20`；而在所有采得 `38-word` 的 `line#845` 日志（`boot64..68`/`boot71b-retry1`/`boot72`/`boot73b`/`boot74a`/`boot74b-retry1`）中，`rx1.hw` 均变为 `+0x38=0`、`+0x3c=003e003e`、`+0x94=0x40`。
+   - **已证实**：`boot74b-retry1` 三环同屏对比中，`rx0`（已消费 `tp=0x30`）为 `+0x38=1, +0x3c=0000003e, +0x40=0x30, +0x74=00040000, +94=0x10`，而 `rx1`/`rx3`（`tp=0`）为 `+0x74=00080000, +94=0x40`（其中 `+0x74` 已由 `amss20.bin` 逆向确认为四分之一 ring 阈值，而非此前误读的 `[+70]` 中断掩码；详见 [`docs/WIFI-QWZ-RXDMA.md`](WIFI-QWZ-RXDMA.md#8-rx_ring-hw-字段与-idx0idx1-分叉离线)）。
+   - **推断**：`+0x94` 数值恒等于各环已投递但未消费的字数 `hp_posted - tp`（`0x18 - 0`、`0x20 - 0`、`0x40 - 0`、`0x40 - 0x30 = 0x10`）。

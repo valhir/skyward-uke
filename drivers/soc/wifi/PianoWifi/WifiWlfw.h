@@ -475,6 +475,39 @@ inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
   qmiTlvEnd(w);
 }
 
+// Offline/diagnostic QMI read message (WLFW_ATHDIAG_READ_REQ_V01 / RESP_V01). Not wired into the live bringup path yet.
+constexpr uint16_t kWlfwAthdiagRead = 0x0030;
+constexpr uint32_t kWlfwAthdiagMax = kWlfwMaxDataBytes;
+
+inline bool wlfwBuildAthdiagRead(QmiWriter &w, uint32_t offset, uint32_t memType, uint32_t length)
+{
+  if (!length || length > kWlfwAthdiagMax || (offset & 3u) != 0) return false;
+  qmiU32(w, 0x01, offset);
+  qmiU32(w, 0x02, memType);
+  qmiU32(w, 0x03, length);
+  return true;
+}
+
+// Parses a WLFW_ATHDIAG_READ_RESP_V01 payload into `out`. Distinct negative return values distinguish missing result (-1),
+// non-zero QMI result (-2), missing data TLV (-3), truncated data TLV (-4), and oversized payload (-5).
+inline int wlfwParseAthdiagReadResp(const QmiMessage &m, uint8_t *out, uint32_t capacity, uint32_t *got)
+{
+  if (got) *got = 0;
+  uint16_t result = 0, error = 0;
+  if (!qmiResult(m, &result, &error)) return -1;
+  if (result != 0) return -2;
+  uint32_t size = 0;
+  const uint8_t *at = qmiFind(m, 0x10, &size);
+  if (!at) return -3;
+  if (size < 2) return -4;
+  const uint16_t len = uint16_t(at[0] | uint16_t(at[1]) << 8);
+  if (uint32_t(len) + 2u > size) return -4;
+  if (len > kWlfwAthdiagMax || len > capacity || (len > 0 && !out)) return -5;
+  for (uint32_t i = 0; i < len; ++i) out[i] = at[2 + i];
+  if (got) *got = len;
+  return 0;
+}
+
 // Starts the exchange: the step machine's first request. One exchange per boot (a restart would mean a firmware that has been
 // reloaded, which level 5 does not do).
 inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned shadow, uint64_t ddrStart = 0,
