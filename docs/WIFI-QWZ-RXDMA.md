@@ -1780,3 +1780,32 @@ python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
 python3 tools/wifi-boot79b-offline-closure-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79b-offline-closure-xref.json
 ```
+
+## 49. 候选 H5：零重启 Android 只读采集 `UMAC_REG (0xe014)`、`WCSS_REG (0xe0b4..ba)`、`DMAC_REG (0xe094b/900)` 与 `s_pmm_r2` 基准及 `PHYA0_REG` 更正（`device-verified`，2026-12-14）
+
+> 边界：经用户授权（“零重启 Android 只读采样”）在已停于 Android `_a` 的平板上通过 `/proc/cldkiwi_v2/athdiagpfs` 完成 **`20` 次**白名单只读读取（合计 **`1,740 B`**，全程零重启、零刷机、`rc=0`、`hard_alerts=0`、`soft_alerts=0`、`wifi_ok=True`、`probe_hi == probe_hi_end`、`h_probe == h_probe_end == 0x09249249`，已清理 `/data/local/tmp/athdiag` 且 `macos_esp` 保持 `07a4224c30de...` 前后完全不变）。原始二进制归档于 `../muyu-private-dump/android-wcss-umac14-h5-20261214/`，所有断言由 [`tools/wifi-wcss-umac14-h5-xref.py`](../tools/wifi-wcss-umac14-h5-xref.py) 固化验证。
+
+### 49.1 采前 `PHYA0_REG` 更正（已证实）
+
+- **更正 §48 对 `0x01a6b600..b7d0` 的外设归属判断**：核对 `amss20.bin` `_REG` 描述符表（`0x0153144c..0x0153258c`）证实 `0x01a6b600`（`cnt=15`，含 `0xe03c0000`/`0xe0348000..349000`/`0xe037f200..37f600`/`0xe0440000`/`0xe04c0000`）实为 **`PHYA0_REG`**（`@0x01531b7c`），运行在独立 PHY 电源域（`w11=0x19, w12=0x0`）且 `0xe037fxxx`/`0xe0440xxx` 在全 `amss20.bin` `PF_X` 仅含 `0` 条 RXDMA `immext`（`0xe0348/3c0` 仅各 `1` 条：`0x014c0e3c`/`0x01a25b14`）；因此在未连 AP 的闲置态下未盲采 `PHYA0_REG`，转而采集同属常开 UMAC/WCSS 域（`w11=0x5, w12=0x3`）的未采区块。
+
+### 49.2 Android `H5` 实时基准实测与 `amss20.bin` / 宿主写审计（已证实）
+
+| 采得域 / 快照 | 实测关键值（Android `H5`, `connected=False`） | `amss20.bin` 与 [`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 归因 |
+| --- | --- | --- |
+| `UMAC_REG` (`0xe0140000..4084`) | `0000/0200/0600+0x4 == 0xbc66d227`、`0008=3`、`0240=0xfdff` (`bit0=1`)、`4020=0x0140083f` | `0x01819fc0` 无条件初始化 `0xe0140008=3` 与 `0xe0140240\|=1`；宿主 `0` 写 |
+| `WCSS_REG` (`0xe0b4/b5/b6/ba`) | `0xe0b50230=0x00100000` (`bit8=0`)、`b4_0028..4c` 仲裁矩阵、`b6_0044/60=0x100103/07` | PMM 唤醒检查 `0xe0b50230` `bit8==0` 与常开 PMM/CXC 基态；宿主 `0` 写 |
+| `DMAC_94b` (`0xe094b000..7c`) | `b000..b024 = [0x000f478f, c7ff000f, 8f, 61009, fc78f, fc78f, ffffffff, f000f, c78fc78f, 10e0e]` | `0x018d57b0` 仅作断言 `0x2f` 诊断读表（无写点）；宿主 `0` 写 |
+| `DMAC_900` (`0xe0900000..7c`) | `+0x1c/30/44/58 = 0x22000001 / 22000004 / 22000002 / 1a000004` | 与 `0x018d2ef0` 无条件冷启配置逐字吻合；宿主 `0` 写 |
+| `s_tp_area` & `s_pmm_r2` (`0x01564ec0`) | `tp_m0`: `rx0=rx1=rx3=0x1a, dst0=0x68`；`s_pmm_r2`: `rx1=32/1a, rx0=2a/1a, rx3=32/1a` (`m1` `3c`) | 实证 `0x014c5ca4` 快照表与实时 `s_tp_area` 1:1 吻合 |
+| `rx0/1/3 R0 +0x30..+0x4c` | `+30=40000`, `+34=4/8/8`, `+38=40000`, `+3c=0`, `+40=1/1/3`, `+44/48/4c=0` | `cint`/MSI 槽均一致，`+40` 为状态字段且宿主均置 `0` |
+
+### 49.3 收敛状态与下一步可选项（已证实 vs 仍未知）
+
+- **已证实排清**：全 `kprobe_mmio_init.txt` 未触及的常开 `UMAC_REG`（`0xe014xxxx`）、`WCSS_REG`（`0xe0b4..ba`）与 `DMAC_REG`（`0xe094b`/`0xe0900`）均属 Q6 内部无条件冷启配置或只读遥测，未发现缺失的宿主 MMIO 或 WMI 开关；`s_pmm_r2` 与 `R0 +0x30..+0x4c` 基准均已齐备。
+- **仍未知**：macOS 上 `rx1_tp=rx3_tp=0` 仍聚焦于最后一类尚未直测的运行时因素——(1) macOS `q6peek` 单次只读扩展回读 `rx0`/`rx1`/`rx3` `R0 +0x38..+0x44` 与关键 `UMAC`/`DMAC` 状态（验证运行期 `cint_st` / `+0x40`）；(2) 若确认完全一致，再按需最小化实验宿主侧 `SRNG` `INT_SETUP`/MSI 设位或对比 QMI/BDF 运行期微差。
+
+```sh
+python3 tools/wifi-wcss-umac14-h5-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h5-wcss-umac14-report.json
+```

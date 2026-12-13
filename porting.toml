@@ -1838,6 +1838,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_wcss_umac14_h5_device"
+name = "Wi-Fi WCN7850 Candidate H5 zero-reboot Android read-only capture (UMAC_REG 0xe014, WCSS_REG, DMAC_94b/900, s_pmm_r2)"
+status = "device-verified"
+sources = [
+  "tools/wifi-wcss-umac14-h5-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Private ../muyu-private-dump/android-wcss-umac14-h5-20261214/manifest.json",
+  "Private ../muyu-private-dump/android-wcss-umac14-h5-20261214/SHA256SUMS",
+]
+findings = [
+  "Pre-capture offline correction: amss20.bin _REG descriptors prove 0x01a6b600..b7d0 (0xe0348/37f/3c0/440/4c0, 15 entries) is PHYA0_REG (w11=0x19 separate PHY power domain, 0 PF_X immext hits in 0xe037f/440); skipped raw idle PHY reads and captured always-on UMAC/WCSS/DMAC domains (w11=0x5, w12=0x3) instead.",
+  "2026-12-14 zero-reboot read-only athdiagpfs H5 capture (20/20 reads, 1,740 B, rc=0, 0 hard/soft alerts, wifi_ok=True, probe_hi == probe_hi_end == 40e9ebcc1ebd..., h_probe == h_probe_end == 0x09249249, /data/local/tmp/athdiag cleaned, slot=_a, macos_esp unchanged at 07a4224c30de...).",
+  "Offline xref via wifi-wcss-umac14-h5-xref.py PASS: verified UMAC_REG 0xe0140000/0200/0600/4020 (0xbc66d227, 0008=3, 0240|=1 via 0x01819fc0), WCSS_REG 0xe0b4/b5/b6/ba (0xe0b50230=0x00100000), DMAC_94b (0x018d57b0 assert diagnostic reader), DMAC_900 (matches 0x018d2ef0 word-for-word), s_pmm_r2 (@0x01564ec0 matches s_tp_area 0x1a/0x3c 1:1), and rx0/1/3 R0 +0x30..+0x4c (+0x40=1/1/3), with 0 host MMIO writes in kprobe_mmio_init.txt.",
+]
+next_action = [
+  "User choice: extend macOS q6peek read-only dump to runtime rx0/1/3 R0 +0x38..+0x44 (or test SRNG INT_SETUP/MSI bits) in a single controlled capture.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
