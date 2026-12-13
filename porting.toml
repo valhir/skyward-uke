@@ -1084,3 +1084,22 @@ findings = [
 next_action = [
   "Await user approval for Candidate C (highest value, zero-reboot read-only on rooted Android): read rx0/rx1/rx3 R0 (+0x00..+0x50) and RXDMA control registers via athdiag idx=0x0c (HWIO, avoiding clear-on-read regs) to diff live Android HW state directly against Boot 75 logs, optionally also reading rx3 HCRAM buffer body (0x014a9880, 0x600 B); or Candidate B (single macOS diagnostic boot).",
 ]
+
+[[area]]
+id = "wifi_wcn7850_android_rxdma_hwio_readonly"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-rxdma-hwio-compare.py",
+  "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
+]
+findings = [
+  "2026-12-13, Candidate C controlled read-only Android RXDMA HWIO (mem_type=0x0c) + HCRAM/HRAM (mem_type=0x25) capture (29 reads total, 15,584 B across Phase S/H/B with 5/5 gateway ping between snapshots; h_probe == h_probe_end == 0x09249249; zero hard/soft dmesg alerts, zero SSR; Wi-Fi stayed connected continuously; /data/local/tmp/athdiag removed; sys.boot_completed=1, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; raw dumps archived privately in ../muyu-private-dump/android-rxdma-hwio-20261213/).",
+  "Upgraded rx3->rx1 relationship from strong inference to confirmed (tools/wifi-rxdma-hwio-compare.py --check): 32/32 dst0.m0 and 32/32 dst0.m1 entries carry W0 in their rx3 pools, and 12/12 rx3.m0 + 12/12 rx3.m1 (24/24) 128B buffers reference their exact rx1 buffers at +0x20/+0x24 via consumed-magic 0x12340000|(rx1_addr&0xffff) + exact rx1 W1 cookie/RBM word.",
+  "R0 & control register comparison vs Boot 74b-r1/75: zero static R0 diffs across rx0.m0/rx1.m0/rx3.m0 (+00/+04 base, +08 id, +1c/+20 tp_addr, +30/+34 cint, plus cint_st=0x40000, pf_tmr=1/1/3, pf_st=0, tmr_thr=0 all 100% bit-identical); all 8 Boot-75-dumped ctl regs (4000/401c/4058/5500/5534/5538/553c/5540) match 100% bit-for-bit, and MAC1 673c=0x24924924 / 6740=0x04924924 match offline 0x18d6cc8 simulation bit-for-bit.",
+  "Observed differences & new Android baseline: (1) Android rx0/rx1/rx3 R0 +0x10 RING_MISC is 0x000080c0 (bit7=1 idle) in both A and B, whereas Boot 74b-r1/75 post-scan/crash is 0x00008040 (bit7=0); (2) Android Q6 HWIO R2 TP (0xe0943000..7c) is real, non-zero, and actively advancing on rx2/rx1/rx0/rx3 (clarifying that macOS BAR0 R2 TP=0 across all source rings including active rx0 is a host BAR0 read artifact); (3) captured new Android baseline regs not yet read on macOS (0xe0944060..9c incl. 4078=0x21, 407c=0x9320e43f, 4080..9c; 0xe0945508..74 incl. 5508=0x01480128, 550c=0x01100008, 5510=0x88, 5548/50=0x7, 5564=0x10000, 5568=0x1).",
+]
+next_action = [
+  "Choose next step: (D1, offline first) reverse-engineer writers/semantics of the newly captured Android ctl regs (0xe0944078..9c, 0xe0945508..68) in amss20.bin and captured Q6 ROM windows; then (B, opt-in single macOS diagnostic boot) read macOS 0x944060..9c and 0x945508..68 to diff directly against the Android baseline.",
+]
