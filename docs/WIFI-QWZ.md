@@ -1,6 +1,6 @@
 # WCN7850 连接顺序对照
 
-2026-12-13，分支 `experiment/openbsd-qwz`。本轮只改 Level 7 指定热点诊断的启动顺序。默认关闭。主机模拟通过，尚无实验分支的实机结果。
+2026-12-13，分支 `experiment/openbsd-qwz`。本轮只改 Level 7 指定热点诊断的启动顺序。默认关闭。主机模拟通过。Boot 65 已实测 B 组，先启动 VDEV 仍在 +7 ms 采到断言。
 
 ## 要验证的问题
 
@@ -45,4 +45,8 @@ Boot 63 在扫描期间止于 613。Boot 64 完成扫描，启动前已有 Peer 
 | `control/esp.img` | `3ad3532190f0c829bff6d686f703e94434882b381d2d74113560ebabff73b1bd` |
 | `qwz/esp.img` | `29e31a05fd30ab97d631fc5bd3c3593cc432e6b3033dd311dea6f505a6ce9bb4` |
 
-两个目录各有 `SHA256SUMS`。打包时已验证稀疏镜像的展开哈希。运行 `python3 ../muyu-build/qwz.lUm6CFRz/check.py` 可离线复核两个 BOOT.BIN 内的 KC、数据种子、信任缓存及参数差异。两组均未写入设备。
+两个目录各有 `SHA256SUMS`。打包时已验证稀疏镜像的展开哈希。运行 `python3 ../muyu-build/qwz.lUm6CFRz/check.py` 可离线复核两个 BOOT.BIN 内的 KC、数据种子、信任缓存及参数差异。本轮只启动了 B 组，A 组保留作对照。
+
+## Boot 65 结果
+
+[实机日志对照](WIFI-MUYU-FLOW.md#boot-65-openbsd-qwz-b-组实机结果) 落在判读第 3 种情况。进入 705 后还在等待 500 ms 观察期结束，+7 ms 就检测到异常。没有 `qwz PEER_CREATE sent`，退出摘要确认无 Peer、无队列、无 TX。下一步优先核对扫描与启动后共用的接收环路径。默认顺序不变。

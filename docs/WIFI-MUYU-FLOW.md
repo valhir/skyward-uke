@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 小米平板 7 Pro 的 WCN7850 驱动流程核查
 
-2026-12-13，muyu，PCI `17cb:1107`，原厂 `kiwi_v2`。实机记录截至 Boot 59B。Boot 58A/B/C 均在 Level 6 被动扫描切到信道 6 附近出现 Q6 断言，未到首次认证。[Boot 59A/B 实机结果](#boot-59ab-实机结果) 显示，缩减 HTT 环宣告后仍复现相同断言。`PianoWifi/README.md` 描述的是来源项目的 WCN7860，不能据此推定本机的硬件行为。
+2026-12-13，muyu，PCI `17cb:1107`，原厂 `kiwi_v2`。最新实机结果见 [Boot 65 B 组](#boot-65-openbsd-qwz-b-组实机结果)。Boot 58A/B/C 均在 Level 6 被动扫描切到信道 6 附近出现 Q6 断言，未到首次认证。[Boot 59A/B 实机结果](#boot-59ab-实机结果) 显示，缩减 HTT 环宣告后仍复现相同断言。`PianoWifi/README.md` 描述的是来源项目的 WCN7860，不能据此推定本机的硬件行为。
 
 Level 7 接管后继续回收数据环缓冲区。Level 6 可通过 `piano-wifi-l6rxsel` 在 VDEV 创建前发送接收选择配置。Level 8 如需补发，沿用同一组 HTT radio。下表保留 Boot 51 系列的历史观测。
 
@@ -827,3 +827,22 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
 ## 离线复核
 
 在项目根目录运行 `python3 tools/wifi-flow-audit.py`。默认私有目录是相邻的 `muyu-private-dump`，可通过 `--dump` 指定。工具优先使用 PATH 中的 `llvm-objdump`，也可用 `--objdump` 指定。脚本校验两个模块哈希、250 个函数（`cnss2.ko` 4 个 + `qca_cld3_kiwi_v2.ko` 243 个）、249 项调用关系（7 + 242）、运行时模式编号、服务位 304 及命令与应答 TLV、BE 回调槽、配置表和初始值、HTT 消息分派、SRNG 参数/阈值覆盖范围与 HAL 标志位 3..5、Kiwi `monitor_ops_1_0` / `feature_ops_1_0` 与穷举载荷存储范围、`dp_soc_attach_target_wifi3` 调用顺序与 `rxdma1_enable`/IPA 条件、Kiwi REO `arch_id=1`/`cfg+0x224=0`/IPA `REO2SW4`/选择值 7 `REO2SW5`/HAL REO 寄存器序列、原厂 0 代际位 RX cookie 与 `in_use` 校验、全模块穷举扫描 `tif_ops(+0x1678)=NULL`/`preferred_hw_mode=11`/`W54=7`、`SET_CURRENT_COUNTRY` `0xff → +0xe28 → 0` 与 WMA `PDEV_SET_PARAM` `flag=0 → +0xe00`、RBM 与 REO 路由、INIT 时序和资源字段、VDEV 前置命令、启动响应、服务映射、MAC/PHY 链掩码、分频段配置、同步计时器、诊断与管理帧分发、三处长度到 HIF 的关键指令及三份复测日志。若有 Boot 46 日志，还会对照扫描阶段的诊断摘要。不调用 ADB 或 Fastboot。换模块后需要重新核对符号和偏移。脚本通过仅说明这些证据可重现。
+
+## Boot 65 OpenBSD qwz B 组实机结果
+
+2026-12-13，`device-verified`。仅临时启动 [B 组](WIFI-QWZ.md) 一次。与 Boot 64 使用相同目标和信道（2462 MHz）。本次没有运行同 KC 的 A 组，表中 Boot 64 是历史参照。B 组启动参数相对 Boot 64 只增加 `piano-wifi-qwz=1`，KC 也已换为实验版本。
+
+| 观测 | Boot 64 | Boot 65 |
+| --- | --- | --- |
+| VDEV 启动时 Peer / REO 队列 | 已映射 / 17 | 未创建 / 0 |
+| 成功响应耗时 | 34 ms | 35 ms |
+| 响应后 +2 ms → +7 ms 的 BHI | `cafecace/cafecace` → `014fbff9/000004d8` | 相同 |
+| 同步管理帧 / 目标匹配 | 8 / 0 | 8 / 0 |
+| REO / EXC / REL 条目，认证帧入队 | 0 / 0 / 0，0 | 0 / 0 / 0，0 |
+| 停止时的 STA 步骤 | 718 等待同步 | 705 发送 Peer 前的等待 |
+
+`../muyu-private-dump/boot65-wifi.log` 的原始行号 1636、1710、1717–1742 显示 B 组启用、热点匹配、708 → 705 和断言采样。1773–1775、1786 确认 Peer 未创建、Peer Map 为零、认证帧未构建。末尾 2133 的 `FAILED at stage 718` 是 `PianoWifi.cpp` 对 Level 7 失败的统一标记，实际停止步骤见 1773。+7 ms 为首次检测时刻，异常发生在 (+2, +7] ms。主机随后才强制获取 RDDM（1802）。
+
+1946、1949 记录 `0x1c01bfc:0x1cbbedc, line#845` 和 `01c01bfc 0000034d 00000000`。2066–2077 的 12 个 Q6 返回地址与 Boot 63 扫描断言、Boot 64 启动后断言逐项一致。预先创建 Peer 和配置其队列并非本次异常的必要条件。相同回溯尚不足以证明是同一个上游触发因素。下一步对照三次转储的 RXDMA、HTT 环映射和 refill 挂接关系。
+
+本机归档 `../muyu-build/boot65-qwz/`，运行 `python3 ../muyu-build/boot65-qwz/verify.py` 可离线复核日志和设备回读记录。设备测试时 ESP 哈希与 B 组一致。测试前新备份与 Boot 58C 逐字节一致，回退后设备 SHA-256 为 `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`，与备份一致。Android `_a` 启动完成。

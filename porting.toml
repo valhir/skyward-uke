@@ -613,6 +613,17 @@ findings = [
 next_action = ["Connect the muyu tablet over USB and run ../muyu-build/boot63-shadow-mon/run.zsh boot63 (followed by run.zsh restore to Boot 58C fd879a62...) to test whether the 34-entry shadow table and mon_status fixes clear the post-VDEV_START assertion, or capture the full Q6 Hexagon backtrace and rx_ctxt timer state if it recurs."]
 
 [[area]]
+id = "wifi_wcn7850_boot65_qwz"
+status = "device-verified"
+sources = ["docs/WIFI-QWZ.md", "docs/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiSta.h", "Local ../muyu-build/boot65-qwz/verify.py and ../muyu-private-dump/boot65-wifi.log"]
+findings = [
+  "2026-12-13. One temporary B boot with piano-wifi-qwz=1, ESP 29e31a05fd30ab97d631fc5bd3c3593cc432e6b3033dd311dea6f505a6ce9bb4. Boot 64 is a historical reference. No same-KC control boot.",
+  "VDEV_START success after 35 ms, healthy BHI at +2 ms, assertion signature at +7 ms during the 500 ms wait in step 705. No Peer, no reorder queues, no authentication TX. Pre-creating the Peer is unnecessary to reproduce this failure.",
+  "Boot 63, 64 and 65 have the same twelve Q6 backtrace return addresses and line 845 signature. Android _a boot completed after restoring macos_esp, full SHA-256 matched the pre-test backup.",
+]
+next_action = ["Compare RXDMA and HTT ring bindings and refill state across the scan and post-start dumps before another device test."]
+
+[[area]]
 id = "gpu_adreno735"
 status = "device-verified"
 sources = ["target unit live-fdt.dtb + /sys/class/kgsl + /vendor/firmware + /odm/firmware", "yehua123-oos/UniXNU-muyu (docs/GPU-CLIFFS-MMIO.md)"]
