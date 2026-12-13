@@ -1767,6 +1767,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot79_r2tp_lag_and_79b_offline"
+name = "Wi-Fi WCN7850 Boot 79 pure-offline R2.tp/16-slot/8-frame-lag closure and Boot 79b (dp-full23=1) ESP pack"
+status = "host-verified"
+sources = [
+  "tools/wifi-boot79-r2tp-lag-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-build/boot79b-dp-full23/",
+]
+findings = [
+  "2026-12-14 (100% pure offline: zero adb, zero flashing, zero reboot, macos_esp untouched) closed three remaining Boot 79 clues via tools/wifi-boot79-r2tp-lag-xref.py (--selftest --check PASS):",
+  "1. SRC R2+4 (TP) HW/FW semantics: amss20.bin PMM descriptor 0x01517068 -> table 0x0152d3b8 (279 entries) includes all 32 RXDMA R2 regs (0x00943000..84), and PMM sleep/wake routines 0x014c5dc8/0x014c5e7c call snapshotter 0x014c5ca4 and ROM helpers 0x01e27618/0x01e2769c. Android android-rxdma-hwio-20261213/dmesg-post.txt records 17 PMO WoW/wakeup events in 11:53:xx, including 5 sleep+wake cycles between h_r2 and h_r2_b (last wake 41.27 ms before h_r2_b): rx1/rx3 R2 stayed equal across wraps while s_tp_a->b moved, proving hardware never updates SRC R2+4 live and cold-boot macOS reading R2+4==0 even on active rx0 (0x0147f30c=0x20) is expected.",
+  "2. Complete 0x0147f300..3c 16-slot map & 0x0147f308=0x14 owner: s_rxhw.bin maps 10/16 RXDMA slots, and amss20.bin 0x01893620..3770 (caller 0x018936c4 -> 0x01c9488c) proves 0x0147f308/0x0147f310 belong to WMAC0/WMAC1 DST rings (0x280 words = 32 * 0x14, R0 mac+0x17668, R2 mac+0x1a14c). All 21/21 Android tp dumps satisfy slot[+0x08] % 0x14 == 0 and rx3_tp == (dst0_hp // 4) & 0x3f; Boot 75/76/79 read 0x0147f308=0x14.",
+  "3. Cross-boot after-scan 8-frame lag: all 8/8 after-scan snapshots (Boot 73b/74a/74b/74b-r1/76/77/78/79) satisfy dst0.hp - dst0.tp == 0x40 (8 unreaped frames) and rx0/rx1/rx3 hp tracks dst0.tp/4 while ctl4078 toggles 0x21 -> 0x01; rx0_tp=0x20 in Boot 79 catches up to dst0_hp/4 in all 6/6 RDDM boots once dst0 drains and ctl4078 returns to 0x21, whereas rx1_tp and rx3_tp remain 0 throughout.",
+  "4. Offline-packed Boot 79b (piano-wifi-q6peek=1 piano-wifi-dp-full23=1) in ../muyu-build/boot79b-dp-full23/image/ reusing verified persistent KC c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7: esp.img 09ac6ee883167419e64dfbee2504e29c18261aa64d54c93686eca529170bcbc8, esp.simg 20573898a559df9551e7b87202d4210807f2aae81a28e917f2e7f7d9d2a74596, BOOT.BIN ab92068f18ca4fca889333dc239460c723ecb0abbb3af2795f35496361d85aba, boot-esp-persistent.img 32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899.",
+]
+next_action = [
+  "Await explicit user authorization to execute single controlled Boot 79b test (../muyu-build/boot79b-dp-full23/run.zsh boot79b) testing dp-full23=1 (23 DP rings + CE4=256) with q6peek=1.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

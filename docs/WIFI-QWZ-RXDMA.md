@@ -1675,3 +1675,46 @@ python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
   --log ../muyu-private-dump/boot79-wifi.log \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_live_report.json
 ```
+
+## 46. Boot 79 纯离线深度闭环：SRC `R2+4` 语义、`0x0147f300` 全 16 槽与扫后 8 帧滞后 + Boot 79b (`dp-full23=1`) 离线打包（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线收口（**零 `adb`、零刷机、零重启平板、`macos_esp` 未改动**），基于 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、[`android-rxdma-hwio-20261213`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json)、21 份 Android `tp` 抓包与 Boot 73–79 全部实机日志；所有结论严格区分**已证实**与**推断/未证实**。
+
+### 46.1 SRC `R2+4`（`TP`）冷启 vs Android PMM WoW 机理闭环（已证实）
+
+- **推翻“Q6 HWIO 侧 `R2+4` 实时反映源环消费”假设**：Boot 79 `after-scan` 中，连已正常向 SRAM `0x0147f30c` 写出 `0x20`（`16` 帧）的 `rx0`，在 `QMI 0x0030` 直读 `0xe094302c` 仍返回 `0x00000000`；而同轮 Android 基线 `h_r2.bin` vs `h_r2_b.bin` 经同通路却读得 `rx1=(0x14,0x3c)`、`rx3=(0x2c,0x14)`、`rx0=(0x2e,0x1e)->(0x04,0x34)`。
+- **双重实证证明原因为 PMM 休眠保存/唤醒恢复（非硬件实时更新）**：
+  1. **Android `h_r2` vs `h_r2_b` 与 `s_tp_a/b` 解耦**：[`manifest.json`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json) 与 [`dmesg-post.txt`](../../muyu-private-dump/android-rxdma-hwio-20261213/dmesg-post.txt) 证实 `11:53:xx` 内共发生 `17` 次 PMO WoW/唤醒事件；在 `h_r2`（`11:53:35.214`）与 `h_r2_b`（`11:53:45.148`）之间恰有 **`5` 轮休眠（`drv wow`）+ `5` 次唤醒（`Host wakeup`，末次距 `h_r2_b` 仅 `41.27 ms`）**。其间 `rx1`/`rx3` SRAM `s_tp_a -> s_tp_b` 已从 `0x3a/0x12` 推进至 `0x30/0x08`，而 HWIO `h_r2 -> h_r2_b` 上 `rx1`/`rx3` 恰好停在完全一致的 `(0x14,0x3c)` / `(0x2c,0x14)`，同时 `rx0` 推进 `38` 项并仍严守 `(hp - tp) mod 0x40 == 0x10`（`0x2e-0x1e` → `0x04-0x34`），`rx2` 推进至 `(0xbbc, 0xbbe)`（与 `s_tp_b +0x38=0xbbe` 对平）。
+  2. **`amss20.bin` PMM 寄存器恢复表与反汇编证实**：描述符 `@0x01517068` 指向表 **`0x0152d3b8`**（共 `0x117 = 279` 项），完整囊括全 **32** 个 RXDMA `R2` 寄存器（`0x00943000..0x00943084`，不含 `0x10/14`）；`0x014c5dc8`（PMM 休眠前）调用快照器 `0x014c5ca4` 并尾跳 `0x014c5e74 -> 0x01e27618`，`0x014c5e7c`（PMM 唤醒后，校验 `0xe0b50230` bit8 与 `0xe09425a0==0`）调用 `0x014c5c9c -> 0x01e2769c` 写回 `R2` 并跳 `0x014c5ca4`。
+- **结论边界**：WCN7850 SRNG 源环的硬件 `R2+4`（`TP`）寄存器在正常运行期不随单帧消费更新，仅由建环初值（`=0`）与 PMM 唤醒恢复（`HAL_SRNG`/Q6 固件）软件回填；macOS 处于无 WoW 休眠/唤醒的首次冷启动，故工作环 `rx0` 与停滞环 `rx1`/`rx3` 在 Q6 HWIO 侧 `R2+4 == 0` 均属正常基线。
+
+### 46.2 `0x0147f300..0x0147f33c` 全 16 槽归属表与 `0x0147f308=0x14` 闭环（已证实）
+
+| `0x0147f3xx` | 归属环 / 逻辑名 | 对平依据（`s_rxhw` / `amss20` / Android） | R0 / R2 (`Q6` 基址) | Android `21/21` / Boot 75/76/79 值 |
+| --- | --- | --- | --- | --- |
+| `+0x00` / `+0x04` | 非 RXDMA（`0x28` 字长或 `8` 字环组、`MAC0/1`） | `01c9488c` 分配槽先于 `0x0147f308`；Android `0x188->0x1a8`（差 `0x20`）、`+0x04=0` | 待按需求追踪具体模块 | macOS `0 / 0`；Android `0x188..1a8 / 0` |
+| **`+0x08` / `+0x10`** | **WMAC0 / WMAC1 DST 环**（`0x280` 字 = `32 × 0x14`） | **`0x01893620..3770` (`0x018936c4 -> 0x01c9488c`)**：`r2=#0x280`，写 `r23+#0x28`（DST `hp_addr`） | `R0=mac+0x17668`、`R2=mac+0x1a14c`、`ctl=+0x17660` | Android **`21/21`** 为 `0x14` 整倍；Boot `75/76/79` **`0x14 / 0`**（1 项） |
+| `+0x0c` / `+0x14` | `rx0.m0` / `rx0.m1`（`RX_SRC_RING_LOCAL_STATUS`） | `s_rxhw.bin` `0x015189f8` / `0x01518a90` | `e0942258/3028`、`e09422d0/3030` | Android 随 `dst0` 推进；macOS `rx0.m0=0x20..36` |
+| `+0x18` / `+0x24` | `rx1.m0` / `rx1.m1`（`RX_SRC_RING_LOCAL_PKT`） | `s_rxhw.bin` `0x01518b28` / `0x01518bc0` | `e0942168/3018`、`e09421e0/3020` | Android 活跃推进；macOS **`0 / 0`** |
+| `+0x1c` / `+0x28` | `rx3.m0` / `rx3.m1`（`RX_SRC_RING_LOCAL_DESC`） | `s_rxhw.bin` `0x01518d88` / `0x01518e20` | `e09424b0/3050`、`e0942528/3058` | Android **`21/21` `rx3_tp == dst0_hp/4`**；macOS **`0 / 0`** |
+| `+0x20` / `+0x2c` | `dst0.m0` / `dst0.m1`（`RX_DEST_RING_FW_DEST`） | `s_rxhw.bin` `0x01519250` / `0x015192e8` | `e0942690/3074`、`e0942708/307c` | `dst0_hp = 8 × 帧数`（Boot 79 `after-scan` `0xc0`） |
+| `+0x30` / `+0x34` | 未使用/空闲槽（或同池非活跃环） | Android 全部 `21/21` 样本恒 `0` | — | Android/macOS 恒 `0 / 0` |
+| `+0x38` / `+0x3c` | `rx2.m0` / `rx2.m1`（主机 `4096` 缓冲源环） | `s_rxhw.bin` `0x01518c58` / `0x01518cf0` | `e0942000/3000`、`e0942078/3008` | Android 活跃（与 `R2+4` 对平）；macOS `0 / 0` |
+
+### 46.3 `after-scan` 8 帧滞后跨启动定量对照（Boot 73–79，已证实）
+
+- **全 `8/8` 扫后样本同律**：[`tools/wifi-boot79-r2tp-lag-xref.py`](../tools/wifi-boot79-r2tp-lag-xref.py) 核验 Boot `73b, 74a, 74b, 74b-retry1, 76, 77, 78, 79` 共 `8/8` 份 `after-scan` 快照，**无一例外**满足 `dst0.hp - dst0.tp == 0x40`（恰好 `8` 帧未由 Q6 收割）、`rx0.hp == (0x10 + dst0.tp/4) mod 0x40` 及 `rx1.hp == rx3.hp == (0x18 + dst0.tp/4) mod 0x40`（因 FW 仅在收割 `dst0` 后回补 `rx0/1/3`），且实测 `boot76/77/78/79` 上 **`0x00944078` 均在 `before-scan=0x21 → after-scan=0x01`**（bit 5 清零）。
+- **Boot 79 `rx0_tp=0x20` vs `dst0_hp=0xc0` 差 `8` 帧的定性**：Boot 79 `after-scan` 无 RDDM 退出前采得 `rx0_tp = 0x20`（`= dst0.tp/4`，滞后 `dst0.hp/4 = 0x30` 整 `8` 帧 / `0x10` 字即 `rx0` 全池 8 缓冲深度）；而具有完全相同 `after-scan`（`dst0=0xc0/0x80`）的 Boot `73b`/`74a`/`74b-retry1` 及 Boot `76`（`0xd8/0x98`）进入 `VDEV_START` 后，在 **零新空口帧进入 `dst0`** 的条件下把余下 `8` 帧收割完（`dst0.tp == dst0.hp`，`4078` 恢复 `0x21`、`rx0 pf empty=1` 仅见于 `74b-r1`/`76`，Boot 75 `empty=0` 仍已更新），**`6/6` RDDM 启动中 `rx0_tp` 均追平 `dst0_hp/4`（`0x30`/`0x36`）**。同期 `rx1_tp`/`rx3_tp` 在 `after-scan`（已收割 `16` 帧）与 RDDM（全 `24/27` 帧收割完且 `4078=0x21`）**全程保持 `0x00000000`**，排除该 8 帧滞后现象为 `rx1`/`rx3` 故障机理。
+
+### 46.4 Boot 79b (`dp-full23=1 q6peek=1`) 纯离线打包归档（`host-verified`，未上机）
+
+- 复用 `1ecb6fb` 已验证的离线持久 KC `../muyu-build/boot79-q6peek-dp23-offline/kernelcollection-persistent.bin`（SHA-256 `c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7`，免重编 KC），在 Boot 79 参数基础上仅叠加 `piano-wifi-dp-full23=1`（开齐 `23` DP 环与 `CE4_SRC=256`，保留 `q6peek=1`）离线打包归档至 `../muyu-build/boot79b-dp-full23/image/`（脚本 `pack.py`、`run.zsh`、`readlog.py` 已就位，**未触碰平板 / `macos_esp` 仍为 `1ace86fd...`**）：
+  - `esp.img`: `09ac6ee883167419e64dfbee2504e29c18261aa64d54c93686eca529170bcbc8`
+  - `esp.simg`: `20573898a559df9551e7b87202d4210807f2aae81a28e917f2e7f7d9d2a74596`（稀疏往返核对全一致）
+  - `BOOT.BIN`: `ab92068f18ca4fca889333dc239460c723ecb0abbb3af2795f35496361d85aba`（含 `piano-wifi-q6peek=1 piano-wifi-dp-full23=1`）
+  - `boot-esp-persistent.img`: `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`
+
+```sh
+python3 tools/wifi-boot79-r2tp-lag-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79-r2tp-lag-xref.json
+```
