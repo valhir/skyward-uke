@@ -1564,3 +1564,30 @@ python3 tools/wifi-boot78-h4-compare.py --selftest --check \
 python3 tools/wifi-boot78-h4-compare.py --selftest --check --log ../muyu-private-dump/boot78-wifi.log \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_live_report.json
 ```
+
+## 42. Boot 78 全部 30 处硬件差集纯离线反汇编闭环（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线静态反汇编与表结构核对（零 `adb`、零重启、零 C++/KC/ESP 改动），围绕 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、`26` 个已归档 Q6 ROM 窗口、[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 与 [`boot78-wifi.log`](../../muyu-private-dump/boot78-wifi.log)，由 [`tools/wifi-boot78-30diffs-xref.py`](../tools/wifi-boot78-30diffs-xref.py) 自动验证。
+
+### 42.1 全 30 处差集的 6 类精确分区与固件/硬件机理（0 项可行动宿主缺陷）
+
+[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 对这 **`30`** 个 BAR0 地址的宿主写次数为 **`0`**；全部分为 `6` 类（`2 + 3 + 2 + 5 + 5 + 13 = 30`）：
+
+| 类别 | 数量 | 实测差集（macOS vs Android） | `amss20.bin` / Q6 ROM / `seg13` 关键锚点与定性 |
+| --- | --- | --- | --- |
+| 1. UMAC W1C 原始中断状态 | `2` | `903000`: `0x20` vs `0x1`; `903038`: `0` vs `0x4000` | `seg11` 仅 `4` 处 `immext(#0xe0903000)`（`0x014be69c/e804/ee18/c9380`）；ISR `0x014be844..50`（bank 0 `r19+#0/+#0x40`）与 `0x014bed88..e0`（bank 14 `r19+#0x38/+#0x78`）仅对使能位 W1C 清零，未使能原始粘滞状态位无害 |
+| 2. PMM 休眠历史与醒睡态 | `3` | `906014/909014`: `0` vs `6`; `909020`: `0x03850cf1` vs `0x02850cd0` | `seg7:0x01364e48..fa4`（关联 `seg17` 串 `"_whal_pmm_wlan_pwr_seq_sleep_cmn___RAM"` `@0x01a4a74e`、`"PMM_TOP_AON_INT_RAW_STAT"` `@0x01a4a775`）置 `memw(0xe0906014/9014) \|= 6`；`ROM w_1e53800:0x01e5410c..28` 读 `906020/909020` bit5；Android 闲置态双 MAC 均入过 PMM 休眠且 MAC1 在睡，macOS 冷启未休眠 |
+| 3. 双 MAC `+0xc388` 保持表遗漏 | `2` | `m0_c388/m1_c388`: `0x1000` vs `0` | **`seg16:0x0191a754 -> ROM 0x01e54034 -> seg10:0x0141a1f0(0x0185224c) -> ROM w_1e53800:0x01e54040..fc`** 无条件写 `+c384=0x3200` 与 `+c388=0x1000/0x1100`（`amss20.bin` `PF_X` 零其他写点）；**关键实证**：`seg13:0x01517008/20 -> 0x0152bf90`（`1277` 项，由 `0x01889490` 巡检）保存恢复 `+c384/c38c/c390/c398/cdd4` 却**唯独遗漏 `0x00a8c388`**，致 Android PMM 休眠掉电归零而 macOS 保留冷启初值 `0x1000` |
+| 4. UMAC/WBM/REO 实时计数/状态 | `5` | `a3_00f0`: `0x21` vs `0`; `a3_011c`: `0x1a1a0101` vs `0x303`; `a3_4074`: `4` vs `0`; `a3_8024`; `a3_8030`: `3` vs `0` | `0x014bfb08` / `0x014c15d8` 读 REO 自由运行计时器 `0xe0a38024`；其余 `4` 字在 `amss20.bin` `PF_X` 零写入；`seg13:0x015293a8..bf90`（`2810` 字）覆盖相邻已对齐配置（`0x00a300d8..f4`、`4040/58/7c`、`8000/50`）与 `8024/8030` 却不含 `00f0/011c/4074` |
+| 5. MAC0 RXPCU 只读状态与索引字段 | `5` | `m0_c084`: `0x5a4` vs `0x5ac`; `c4f4/c4fc/ca7c/cdfc` (`0x333/9/0x3c9/0xa0`) | `c4f4/c4fc/ca7c/cdfc` 在 `amss20.bin`/`w_1c20200` 仅读不写（`0x014c86c0`/`0x017a1b5c`）且不在 `0x0152bf90`，与 Android 闲置 MAC1 值（`0x300/0/0x380/0x80`）一致；`+c084` 为 `seg13:0x01528bc8[3]`（`0x014c49bc/e4` 读写、`0x0187186c` 初值 `0x580`），Android 同机双 MAC 亦不同（`0x5ac` vs `0x5ae`） |
+| 6. MAC1 未建 VDEV 闲置态 | `13` | `m1_c084/c09c`, `m1_ca5c` (`bit31=1`), `ca60..70`, `ca74=0x8000`, `ca80..8c` | 全 `13` 项 MAC0 等效偏移（`-0x40000`）均在 `0x0152bf90`（`0x01517020 base=0xe0040000`）；`+c09c` (`0x018d3ca0`)、`+ca5c bit31` (`0x01369c14`)、`+ca74` (`0x017a3c68`) 随 VDEV/Reset 激活，且在 Boot 78 已建 VDEV 的 MAC0 上 `12/13` 与 Android 完全对齐 |
+
+### 42.2 全 BAR0 外设审计总结论与未解边界
+
+- **外设控制面审计完结**：结合 §30–41（H2/H3/H4、88 字 RXDMA、`0xe090..0xe095`、WBM/REO/TCL/PMM/CXC 与 PCIe/SMMU/MHI），所有已采集的 BAR0 块（包括 Boot 78 新发现的 `30` 项差集）**未发现任何导致 `rx1_tp`/`rx3_tp = 0` 的宿主配置或 BAR0 缺口**。
+- **仍未解决的核心问题**：`rx1_tp`（`0x0147f318`）与 `rx3_tp`（`0x0147f31c`）在硬件消费 `dst0`/`rx3` 并使 `rx0/1/3` 出现 `R0_ST=0x003e0000`（`post-wmi-ready -> post-htt-srng` 跳变）与 `RING_MISC=0x80c0 -> 0x8040` 后仍恒为 `0` 这一根本现象**仍未解决**；当前问题边界已彻底脱离已知 BAR0 静态配置，集中在 **Q6 内部 SRAM（`0x0147f300..0x0147f340`、`rx_ring[1].hw`、`post-htt-srng` 至首帧到达期间状态机与 Q6 ROM `tp_addr` 片上写回通路）**，后续需围绕未采样 Q6 ROM/SRAM 运行期行为制定最小化新采样方案后再授权上机。
+
+```sh
+python3 tools/wifi-boot78-30diffs-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_30diffs_report.json
+```

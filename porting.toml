@@ -1673,6 +1673,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot78_30diffs_offline"
+name = "Wi-Fi WCN7850 Boot 78 all 30 diffs pure-offline Hexagon disassembly & seg13 retention-table closure"
+status = "host-verified"
+sources = [
+  "tools/wifi-boot78-30diffs-xref.py",
+  "tools/wifi-boot78-h4-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+]
+findings = [
+  "2026-12-14 (100% pure offline: zero adb, zero reboot, zero C++/KC/ESP changes) verified all 30 Boot 78 before-scan diffs via tools/wifi-boot78-30diffs-xref.py --selftest --check (matched=257/287, diffs=30/30, kprobe_writes=0, actionable_host_bugs=0).",
+  "Group 1 (2 diffs): 0x00903000 (0x20 vs 0x1) and 0x00903038 (0 vs 0x4000) are UMAC W1C raw IRQ status bits; seg11 (0x014be69c/e804/ee18/c9380) and ISR handlers (0x014be844..50, 0x014bed88..e0) only clear enabled bits.",
+  "Group 2 (3 diffs): 0x00906014/9014 (0 vs 6) and 0x00909020 (0x03850cf1 vs 0x02850cd0) trace Android idle PMM sleep history (_whal_pmm_wlan_pwr_seq_sleep_cmn___RAM at seg17:0x01a4a74e, seg7:0x01364e98/fa4 |= 6, ROM w_1e53800:0x01e5410c..28 wake bit 5) vs fresh-boot awake macOS.",
+  "Group 3 (2 diffs): dual-MAC +0xc388 (0x1000 vs 0) proved benign PMM retention omission: seg16:0x0191a754 -> ROM 0x01e54034 -> seg10:0x0141a1f0 (0x0185224c) -> ROM w_1e53800:0x01e54040..fc unconditionally writes +c384=0x3200 and +c388=0x1000/0x1100 (0 other writes in amss20.bin PF_X); seg13 retention table 0x0152bf90 (1277 entries via 0x01517008/20, walked by 0x01889490) saves +c384/c38c/c390/c398/cdd4 while omitting 0x00a8c388, so Android PMM sleep power-collapsed +c388 to 0.",
+  "Groups 4-6 (5 + 5 + 13 diffs): 0xe0a38024 live REO timer (0x014bfb08/15d8), 0xe0a300f0/011c/4074/8030 and m0 +c4f4/c4fc/ca7c/cdfc have 0 SW writes in amss20.bin PF_X (matching Android idle MAC1 0x300/0/0x380/0x80), +c084 is indexed RXPCU entry 3 (0x01528bc8[3], 0x014c49bc/e4, init 0x580 at 0x0187186c), and all 13 MAC1 diffs reflect unstarted MAC1 state (all 13 M0 equivs present in 0x0152bf90; 12/13 matched on Boot 78 MAC0).",
+]
+next_action = [
+  "With all known BAR0 control domains closed (zero host bugs), pivot offline investigation and minimal future device instrumentation to Q6 internal SRAM (0x0147f300..40, rx_ring[1].hw) and ROM/runtime RXDMA tp_addr writeback transitions across post-htt-srng -> first frame arrival (rx1_tp=rx3_tp=0 remains unsolved).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
