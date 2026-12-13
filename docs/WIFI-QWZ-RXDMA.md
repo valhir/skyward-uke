@@ -1539,3 +1539,28 @@ python3 tools/wifi-pcie-mhi-smmu-xref.py --selftest --check \
 python3 tools/wifi-boot78-h4-compare.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_spec_report.json
 ```
+
+## 41. Boot 78 实机采样结果：H2 剩余 / WBM / WMAC-RXPCU 17 块与 `799bb82` 对平（`device-verified`，2026-12-14）
+
+> 边界：单次受控实机只读采样（`piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7`，持久 KC `411d2dd5...`、`esp.img` `8052cca3...`），采后立即回刷原镜像，`macos_esp` 已恢复并实机校验为 `1928c8dca66a1eb0d6ac1bc9255853a36d8764220919cfc6de54d0f7a3342840`，平板已干净停在 Android `_a`（`sys.boot_completed=1`）。私有日志：`../muyu-private-dump/boot78-xnu.log`（`254,360 B`, `30c10808...`）与 `boot78-wifi.log`（`112,535 B`, `a0cc60d2...`）。
+
+### 41.1 `799bb82`（`kStockLive[13]=2`）实机生效与 H2+H3（8 差）实证
+
+- **`0x0092123c` 已彻底对齐**：[`tools/wifi-boot77-umac-compare.py`](../tools/wifi-boot77-umac-compare.py) 对平 `boot78-wifi.log`（`before-scan` `47` 行 / `376` 字 / `101` 洞）证实安全字匹配由 Boot 77 的 **`266/275`（9 差）** 提升至 **`267/275`（8 差）**——`0x0092123c` 已如期由 `0x00610070` 变为与 Android 一致的 **`0x00610073`**，仅余 §31 已闭环的 `8` 处非门控差异。
+- **扫描与 `rx1_tp`/`rx3_tp` 表现**：`before-scan`（`step 607` `VDEV_CREATE` 后）`dst0_hp=0`；Level 6 被动扫描正常完成（`14` BSS / `16` 管理帧，`after-scan` `dst0_hp=0x000000c0 / tp=0x00000080` = 24 帧，`rx0_tp=rx1_tp=rx3_tp=0`，`rx1/rx3 hp=0x38`、`rx0 hp=0x30`、`0x00944090=0x00060a3f`）；因环境无匹配 AP 于 `step 701` 超时退出，未进 `VDEV_START`/RDDM（无 `fail-state` / `q6dump`）。
+
+### 41.2 17 块 H2 剩余 / WBM / WMAC-RXPCU（257/287 一致，30 处精确差集）
+
+| 域 | 实测 `before-scan` vs Android H2/H4 | 关键实测差异（macOS vs Android） |
+| --- | --- | --- |
+| H2 剩余 4 块 (`0x00903000..9000`) | `h2_9030c0` **`16/16` 全等**（`0x9f + [0x1f]×8`）；其余 5 差 | **`903000`: `0x20` vs `0x1`**、**`903038`: `0` vs `0x4000`**；`906014/909014`: `0` vs `6`；`909020`: `0x03850cf1` vs `0x02850cd0` |
+| WBM/REO 3 块 (`0x00a300c0/4040/8000`) | `7` 洞安全跳过，公共控制块 5 差（含 1 动态时间） | **`a3_00f0`: `0x21` vs `0`**、**`a3_011c`: `0x1a1a0101` vs `0x303`**；**`a3_4074`: `4` vs `0`**；**`a3_8030`: `3` vs `0`**；`a3_8024` |
+| MAC0 RXPCU 6 块 (`0x00a8c060..cdc0`) | **`+c384=0x3200`, `+c5a0=[-1×4,1]`, `+ca5c=0x5d0c245e` (`bit31=0`), `+cdd0=0x0703402d`, `+cdd4=0`** 与 Android 一致；6 差 | **`m0_c388`: `0x1000` vs `0`**、**`m0_c4f4`: `0x333` vs `0x300`**、**`m0_c4fc`: `9` vs `0`**、`m0_ca7c`: `0x3c9` vs `0x380`、`m0_cdfc`: `0xa0` vs `0x80`、`m0_c084`: `0x5a4` vs `0x5ac` |
+| MAC1 RXPCU 4 块 (`0x00acc060..cdc0`) | `+c384=0x3200`, `+cdd0=0x0703402d`, `+cdd4=0` 与 Android 一致；14 差 | **`m1_c388`: `0x1000` vs `0`**；MAC1 未建 VDEV 致 **`m1_ca5c=0x8d000000` (`bit31=1`)**、`m1_c09c=0x176f0002`、`m1_ca74=0x8000` 与 9 项统计/窗口词未初始化 |
+
+- **结论与纯离线下一步**：`0x00a8ca5c`（MAC0）在 `VDEV_CREATE` 后本已为 `bit31=0` 且 `c384/c5a0/cdd0/cdd4` 全同 Android，却依然不回写 `rx1_tp`/`rx3_tp`；真正新增的实体硬件差集高度收敛为 **`0x00903000/3038`、`0x00a300f0/011c/4074/8030` 与双 MAC `0x00a8c388`/`c4f4`/`c4fc`（+ MAC1 `ca5c..8c` 未开）**，下一步先在 `amss20.bin` 纯离线反汇编这几个精确偏移的写点与门控逻辑。
+
+```sh
+python3 tools/wifi-boot78-h4-compare.py --selftest --check --log ../muyu-private-dump/boot78-wifi.log \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot78_h4_live_report.json
+```

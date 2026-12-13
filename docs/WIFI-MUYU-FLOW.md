@@ -1115,3 +1115,15 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **扫描完成与写回缺失复现**：Level 6 扫描正常结束（`13` 个 BSS，`after-scan` `dst0_hp=0x000000c0 / tp=0x00000080` 共 24 帧，`rx1_tp=rx3_tp=0` 仍恒 0）；因环境未匹配到目标测试 AP（`step 701` 等待配置超时 `10016 ms`），未触发 `VDEV_START` / RDDM，因此 `fail-state` 0 行且未产出 `q6dump clkvote`/`clkobj`（详见 [`docs/WIFI-QWZ-RXDMA.md` 第 30 节](WIFI-QWZ-RXDMA.md#30-boot-77-实机只读采样umac-h2h3-266275-一致与-9-处精确差集device-verified2026-12-14)）。
 
 3. **回退验证**：单次 Boot 77 采样后已立即执行 `run.zsh restore`，`macos_esp` 已恢复至原 `bt-stage3-l4` 镜像（完整 SHA-256 `4936e8e93a21b593a3203064536305805ebb158a65c2ea9b882b6bfa54c22431` 实机核对一致），平板已安全停在 Android `_a`（`sys.boot_completed=1`）。
+
+## Boot 78 H4（WMAC/RXPCU + WBM + 0xe090 剩余 4 块）与 `799bb82` 实机采样结果
+
+1. **单次受控构建与镜像**：
+   - 持久 KC 归档 `../muyu-build/boot78-h4-rxpcu-offline/`：`kernelcollection-persistent.bin` SHA-256 `411d2dd5d582d3595dab8330ad6dfbada5c3fb9aa1fab9dd43e4cee58497673a`（含 `799bb82` 主机修复与 `rxdmadiag` bit 2，基于纯净 `HEAD` 工作树构建，`78 entries and 321 private segments`、`0 problem slots`）。
+   - Boot 78 镜像包归档 `../muyu-build/boot78-h4-rxpcu/image/`：`esp.img` `8052cca339e4677f29db5d15f4312519f5f9f5832fff749c7ecf580113ac53fd`、`BOOT.BIN` `5ec1b555...`（Boot 74b 参数 + `piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7`）。
+   - 私有日志：`../muyu-private-dump/boot78-xnu.log`（`254,360 B`, `30c10808...`）与 `boot78-wifi.log`（`112,535 B`, `a0cc60d2...`）。
+
+2. **实机核心证实项（[`docs/WIFI-QWZ-RXDMA.md` 第 41 节](WIFI-QWZ-RXDMA.md#41-boot-78-实机采样结果h2-剩余--wbm--wmac-rxpcu-17-块与-799bb82-对平device-verified2026-12-14)）**：
+   - **`799bb82` 生效**：[`tools/wifi-boot77-umac-compare.py`](../tools/wifi-boot77-umac-compare.py) 实测 H2+H3 `before-scan` 从 `266/275`（9 差）收敛为 **`267/275`（8 差）**，`0x0092123c` 已变为 Android 同值 **`0x00610073`**。
+   - **H4 17 块实机对齐与精确差集**：[`tools/wifi-boot78-h4-compare.py`](../tools/wifi-boot78-h4-compare.py) 实测 `before-scan` `37` 行 / `296` 字 / `9` 洞全齐，**`257/287`** 一致、`30` 差集（MAC0 `+c384=0x3200`, `+c5a0=[-1×4,1]`, `+ca5c=0x5d0c245e [bit31=0]`, `+cdd0=0x0703402d`, `+cdd4=0` 与 Android 一致；新发现 **`903000=0x20/903038=0`、`a3_00f0=0x21/a3_011c=0x1a1a0101/a3_4074=4/a3_8030=3`、双 MAC `c388=0x1000`、`m0_c4f4=0x333/c4fc=9`** 及 MAC1 未建 VDEV 态 `ca5c=0x8d000000`）。
+   - **扫描态与回退**：Level 6 扫描完成（`14` BSS，`after-scan` `dst0=0xc0/0x80` 共 24 帧，`rx1_tp=rx3_tp=0`），`step 701` 无 AP 退出未进 RDDM；已执行 `run.zsh restore`，`macos_esp` 恢复为原镜像 `1928c8dca66a1eb0d6ac1bc9255853a36d8764220919cfc6de54d0f7a3342840` 并干净停在 Android `_a`（`sys.boot_completed=1`）。

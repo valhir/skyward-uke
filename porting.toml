@@ -1651,6 +1651,28 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot78_h4_device"
+name = "Wi-Fi WCN7850 Boot 78 controlled device capture: H2-rem/WBM/WMAC-RXPCU 17-block baseline + 799bb82 verification"
+status = "device-verified"
+sources = [
+  "tools/wifi-boot78-h4-compare.py",
+  "tools/wifi-boot77-umac-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "Local ../muyu-build/boot78-h4-rxpcu/ and ../muyu-private-dump/boot78-wifi.log",
+]
+findings = [
+  "2026-12-14, device-verified single controlled tablet run using KC 411d2dd5d582d3595dab8330ad6dfbada5c3fb9aa1fab9dd43e4cee58497673a and esp.img 8052cca339e4677f29db5d15f4312519f5f9f5832fff749c7ecf580113ac53fd (piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7), capturing boot78-xnu.log (254,360 B, 30c10808...) and boot78-wifi.log (112,535 B, a0cc60d2...). Immediately restored macos_esp to pre-test 1928c8dca66a1eb0d6ac1bc9255853a36d8764220919cfc6de54d0f7a3342840 (verified full SHA-256 on Android slot _a, sys.boot_completed=1).",
+  "Verified 799bb82 fix live via tools/wifi-boot77-umac-compare.py: H2+H3 before-scan safe match improved from 266/275 (9 diffs) to 267/275 (8 diffs), with 0x0092123c flipping 0x00610070 -> 0x00610073 (matching Android bit-for-bit).",
+  "Verified 17-block H2-rem/WBM/WMAC-RXPCU snapshot via tools/wifi-boot78-h4-compare.py: 37 rows / 296 words / 9 holes verified cleanly at before-scan, 257/287 safe matches and 30 exact diffs. h2_9030c0 matched 16/16; MAC0 RXPCU already showed +c384=0x3200, +c5a0=[-1x4,1], +ca5c=0x5d0c245e (bit31==0), +cdd0=0x0703402d, and +cdd4=0 yet rx1_tp/rx3_tp remained 0 across 24 scanned frames (after-scan dst0=0xc0/0x80).",
+  "Narrowed all new hardware differences to: h2_903000 (0x20 vs 0x1, +0x38=0 vs 0x4000), h2_906014/909014 (0 vs 6), h2_909020 (0x03850cf1 vs 0x02850cd0), a3_00c0 (+f0=0x21 vs 0, +11c=0x1a1a0101 vs 0x303), a3_4074 (4 vs 0), a3_8030 (3 vs 0), dual-MAC +c388 (0x1000 vs 0), m0 +c4f4/+c4fc/+ca7c/+cdfc/+c084, and unstarted MAC1 state (m1_ca5c=0x8d000000 bit31==1, m1_c09c=0x176f0002).",
+]
+next_action = [
+  "Pure-offline disassemble amss20.bin write/gate sites for the newly observed Boot 78 diffs (0xe0903000/3038, 0xe0a300f0/011c/4074/8030, and 0xe0a8c388/c4f4/c4fc) to identify whether any host WMI/HTT or init ordering causes them.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
