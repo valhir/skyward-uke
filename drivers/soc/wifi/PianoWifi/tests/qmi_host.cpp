@@ -2546,6 +2546,75 @@ static void testAthdiag()
         rcTooBig != rcShortHdr);
 }
 
+static void testRddmSramRows()
+{
+  constexpr uint32_t kBase = 0x01400000u;
+  constexpr uint32_t kSize = 0x400u;
+  std::vector<uint8_t> mem(kSize, 0);
+  // Populate row 1 (+0x20) and row 5 (+0xa0) with non-zero words; keep rows 0, 2, 3, 4, 6..31 zero.
+  put32(mem.data() + 0x20, 0x11223344u);
+  put32(mem.data() + 0x3c, 0x55667788u);
+  put32(mem.data() + 0xa4, 0xdeadbeefu);
+
+  auto readOk = [&](uint64_t off, uint8_t *to, uint32_t n) {
+    if (off + n > mem.size()) return false;
+    std::memcpy(to, mem.data() + off, n);
+    return true;
+  };
+
+  // Full range with no skipping (0x100 bytes = 8 rows)
+  std::vector<uint32_t> addrs;
+  uint32_t firstW0 = 0, firstW7 = 0, fifthW1 = 0;
+  unsigned skipped = 99;
+  const unsigned allRows = rddmDumpSramRows(
+      readOk, kSize, kBase, kBase, 0x100u, false,
+      [&](uint32_t rowAddr, const uint32_t w[8]) {
+        addrs.push_back(rowAddr);
+        if (rowAddr == kBase + 0x20u) {
+          firstW0 = w[0];
+          firstW7 = w[7];
+        }
+        if (rowAddr == kBase + 0xa0u) fifthW1 = w[1];
+      },
+      &skipped);
+  CHECK(allRows == 8u && skipped == 0u && addrs.size() == 8u);
+  CHECK(addrs.front() == kBase && addrs.back() == kBase + 0xe0u);
+  CHECK(firstW0 == 0x11223344u && firstW7 == 0x55667788u && fifthW1 == 0xdeadbeefu);
+
+  // Zero-row skipping (only 2 non-zero rows out of 8)
+  addrs.clear();
+  skipped = 99;
+  const unsigned nzRows = rddmDumpSramRows(
+      readOk, kSize, kBase, kBase, 0x100u, true,
+      [&](uint32_t rowAddr, const uint32_t[8]) { addrs.push_back(rowAddr); }, &skipped);
+  CHECK(nzRows == 2u && skipped == 6u && addrs.size() == 2u);
+  CHECK(addrs[0] == kBase + 0x20u && addrs[1] == kBase + 0xa0u);
+
+  // Reject out-of-range, misaligned, and non-multiple-of-32 ranges
+  auto noopEmit = [](uint32_t, const uint32_t[8]) {};
+  skipped = 7;
+  CHECK(rddmDumpSramRows(readOk, kSize, kBase, kBase - 0x20u, 0x20u, false, noopEmit, &skipped) == 0u && skipped == 0u);
+  skipped = 7;
+  CHECK(rddmDumpSramRows(readOk, kSize, kBase, kBase + kSize - 0x20u, 0x40u, false, noopEmit, &skipped) == 0u && skipped == 0u);
+  skipped = 7;
+  CHECK(rddmDumpSramRows(readOk, kSize, kBase, kBase + 2u, 0x20u, false, noopEmit, &skipped) == 0u && skipped == 0u);
+  skipped = 7;
+  CHECK(rddmDumpSramRows(readOk, kSize, kBase, kBase, 0x10u, false, noopEmit, &skipped) == 0u && skipped == 0u);
+
+  // Mid-way read failure stops cleanly after 3 rows
+  unsigned calls = 0;
+  addrs.clear();
+  skipped = 99;
+  auto readFailAt3 = [&](uint64_t off, uint8_t *to, uint32_t n) {
+    if (calls++ >= 3u) return false;
+    return readOk(off, to, n);
+  };
+  const unsigned partRows = rddmDumpSramRows(
+      readFailAt3, kSize, kBase, kBase, 0x100u, false,
+      [&](uint32_t rowAddr, const uint32_t[8]) { addrs.push_back(rowAddr); }, &skipped);
+  CHECK(partRows == 3u && skipped == 0u && addrs.size() == 3u && addrs.back() == kBase + 0x40u);
+}
+
 int main()
 {
   testCodec();
@@ -2562,6 +2631,7 @@ int main()
   testWindow();
   testColdBootCalibration();
   testAthdiag();
+  testRddmSramRows();
   std::printf(failures ? "qmi_host: %d check(s) failed\n" : "qmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

@@ -137,7 +137,7 @@ struct Args {
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, ctxearly, ras;
-  uint32_t rddm, defer, wake;
+  uint32_t rddm, q6dump, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
@@ -245,6 +245,8 @@ void readArgs()
   // After wifi-4a (docs §10.24), each on by default with its A/B:
   // piano-wifi-rddm=0: no crash dump segments for the chip (WifiRddm.h);
   gArgs.rddm = bootArg("piano-wifi-rddm", 1);
+  // piano-wifi-q6dump=MASK: opt-in targeted Q6-SRAM dump inside RDDM crashReport (bit0 HRAM, bit1 rx/dst hw, bit2 region/allow).
+  gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("piano-wifi-defer", 1);
@@ -579,6 +581,15 @@ void deferFlush()
 
 // A phase change: the helper prints what is held (a stage, a level 4 phase, a level 5 or 6 step).
 void deferPhase() { __atomic_add_fetch(&gDeferPhase, 1u, __ATOMIC_ACQ_REL); }
+
+void noteDrain()
+{
+  if (!gDeferBuf || current_thread() != gDeferThread) return;
+  deferPhase();
+  const uint64_t until = nowMs() + 5000;
+  while (gDeferCount - __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) > kDeferLines / 4 && nowMs() < until)
+    IOSleep(kDeferTickMs);
+}
 
 void reportStack(const char *where)
 {
@@ -2325,6 +2336,30 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
       if (!wordsAt(at, w, 16)) continue;
       note("crash: q6 ptr %08x [-20]: %08x %08x %08x %08x %08x %08x %08x %08x", v, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
       note("crash: q6 ptr %08x [+00]: %08x %08x %08x %08x %08x %08x %08x %08x", v, w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+    }
+    if (gArgs.q6dump) {
+      auto emitRange = [&](const char *tag, uint32_t addr, uint32_t bytes, bool skipZero) {
+        unsigned skipped = 0, sinceDrain = 0;
+        const unsigned rows = rddmDumpSramRows(
+            read, fileSize, kQ6SramBase, addr, bytes, skipZero,
+            [&](uint32_t rowAddr, const uint32_t w[8]) {
+              note("crash: q6dump %s @%08x: %08x %08x %08x %08x %08x %08x %08x %08x", tag, rowAddr, w[0], w[1], w[2], w[3],
+                   w[4], w[5], w[6], w[7]);
+              if (++sinceDrain >= 32u) {
+                noteDrain();
+                sinceDrain = 0;
+              }
+            },
+            &skipped);
+        noteDrain();
+        note("crash: q6dump %s: %u rows, %u zero rows skipped, dropped %u", tag, rows, skipped, gDeferDropped);
+      };
+      if (gArgs.q6dump & 1u) emitRange("hram", 0x0147f000u, 0xf000u, true);
+      if (gArgs.q6dump & 2u) emitRange("rxhw", 0x015189e0u, 0xe60u, false);
+      if (gArgs.q6dump & 4u) {
+        emitRange("region", 0x01561800u, 0x600u, false);
+        emitRange("allow", 0x01533940u, 0x100u, false);
+      }
     }
   }
 }
@@ -7803,6 +7838,7 @@ bool PianoWifi::start(IOService *provider)
     note("options: rddm %u (crash dump), defer %u (lines held from the doorbell, printed by a helper thread), wake %u (device "
          "wake), deadline %u ms (each level's hard deadline)",
          gArgs.rddm, gArgs.defer, gArgs.wake, gArgs.deadlineMs);
+  if (gArgs.q6dump) note("options: q6dump %#x", gArgs.q6dump);
   if (gArgs.level > 8) note("piano-wifi=%u: levels above 8 are not implemented; running up to level 8", gArgs.level);
   note("level 1: loads only, nothing written%s", (gArgs.spmi || gArgs.level >= 2) ? "; SPMI observer read commands for the PMIC part"
                                                                                : "");

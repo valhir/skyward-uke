@@ -459,4 +459,34 @@ inline unsigned rddmWalkQ6Frames(Read read, uint64_t fileSize, uint32_t base, ui
   return count;
 }
 
+// Rows of 8 words of [addr, addr+bytes) of the Q6-SRAM file (addr 4-aligned, bytes a multiple of 32), skipping all-zero rows
+// when skipZero. Returns the rows emitted; *skipped counts the zero rows left out. Nothing is emitted when the range is outside
+// the file.
+template <class Read, class Emit>
+inline unsigned rddmDumpSramRows(Read read, uint64_t fileSize, uint32_t sramBase, uint32_t addr, uint32_t bytes,
+                                 bool skipZero, Emit emit, unsigned *skipped)
+{
+  if (skipped) *skipped = 0;
+  if ((addr & 3u) != 0 || (bytes % 32u) != 0 || addr < sramBase || uint64_t(addr) - sramBase + bytes > fileSize) return 0;
+  unsigned emitted = 0, zeroSkipped = 0;
+  for (uint32_t off = 0; off < bytes; off += 32u) {
+    uint8_t raw[32] = {};
+    if (!read(uint64_t(addr) - sramBase + off, raw, 32u)) break;
+    uint32_t w[8] = {};
+    bool any = false;
+    for (unsigned i = 0; i < 8u; ++i) {
+      w[i] = rddmdetail::get32(raw + 4u * i);
+      if (w[i]) any = true;
+    }
+    if (skipZero && !any) {
+      ++zeroSkipped;
+      continue;
+    }
+    emit(addr + off, w);
+    ++emitted;
+  }
+  if (skipped) *skipped = zeroSkipped;
+  return emitted;
+}
+
 }  // namespace pianowifi
