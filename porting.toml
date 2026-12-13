@@ -960,3 +960,25 @@ findings = [
 next_action = [
   "Plan Phase B: single macOS boot combining opt-in piano-wifi-q6peek (testing QMI mem_type=0x25) and targeted RDDM Q6-SRAM capture of 0x015189f8/0x01533950/0x01561820 at assert time.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_boot75_q6dump"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-MUYU-FLOW.md",
+  "drivers/soc/wifi/PianoWifi/WifiRddm.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
+  "tools/wifi-q6dump-compare.py",
+  "Local ../muyu-build/boot75-q6dump-offline/ and ../muyu-build/boot75-q6dump/",
+]
+findings = [
+  "2026-12-13, Phase B single macOS boot (KC 2903fbcf17697eb1fe52c3cf007de9a210b0300593fcb0df756093360a5ae65c, 78 entries / 321 private segments / 0 problem slots; esp.img 11eb678cc901962f391ed1989d016901e18b8f67315aeef5d5e045914d27c8fb; Boot 74b args + piano-wifi-q6dump=7; 14 host + 4 ASan/UBSan + 7 offline Python audits passed). Deferred live piano-wifi-q6peek to avoid altering post-kWlfwStepDone wlfwReceive state handling.",
+  "Boot 75 hit line#845 in Level 6 scan at +800 ms (stage 613, dst0=0xa8 = 21 frames, rx0 BAR0 R2 3a/0 vs Q6 SRAM 0x2a, rx1_tp=0, rx3_tp=0) and captured all four q6dump ranges with zero dropped lines: hram 355 rows (1565 skipped, dropped 0), rxhw 115 rows (dropped 0), region 48 rows (dropped 0), allow 8 rows (dropped 0). boot75-xnu.log 318583 B (d97caf13...), boot75-wifi.log 176018 B (55b7fd50...).",
+  "wifi-q6dump-compare.py against Phase A Android HRAM: macOS rx0.m0 (0x0147f30c=0x2a) and dst0_hp (0x0147f320=0xa8) advance, while rx1.m0 (0x0147f318=0 vs Android 0x06->0x14), rx3.m0 (0x0147f31c=0 vs 0x14->0x22), rx2.m0 (0x0147f338=0 vs 0x0a6e->0x0ac2), all MAC1 ring pointers, and 1970 Android-constant HRAM words differ (notably 0x0147f000, 0x0147f508, 0x0147f58c, 0x0147fca4, 0x0147fdc0, 0x0147fe24..0x0147fee8, 0x0148013c..0x014801d4, 0x0148035c..0x014803ec). Full dual-MAC rx0..rx4/dst0/dst2 .hw tables captured; all 12 static region entries matched live 0x01561820 (plus CMEM size 0xd000, HWIO 0x04000000, AMSS 0x01457750/0x7800, SRAM_CLADE 0x01748000/0x7000); allowlist 0x01533950 was uninitialized (init=0, enable=0).",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 via run.zsh restore and verified Android _a sys.boot_completed=1.",
+]
+next_action = [
+  "Offline RE of the specific Boot 75 vs Android HRAM static-mismatch addresses (0x0147f508, 0x0147fe24.., 0x0148013c.., 0x0148035c..) and why rx2.m0 (0x0147f338) along with rx1/rx3 stays 0 in amss20.bin before planning the next targeted fix.",
+]

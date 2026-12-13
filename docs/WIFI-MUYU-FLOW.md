@@ -1042,3 +1042,37 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **已证实**：在 `line#456` 停机的 `boot69`/`boot70`/`boot71-retry1`/`boot73` 中，`rx1.hw` 的 `+0x38` 均为 `1`、`+0x3c` 分别为 `00180016` / `0020001e`、`+0x94` 分别为 `0x18` / `0x20`；而在所有采得 `38-word` 的 `line#845` 日志（`boot64..68`/`boot71b-retry1`/`boot72`/`boot73b`/`boot74a`/`boot74b-retry1`）中，`rx1.hw` 均变为 `+0x38=0`、`+0x3c=003e003e`、`+0x94=0x40`。
    - **已证实**：`boot74b-retry1` 三环同屏对比中，`rx0`（已消费 `tp=0x30`）为 `+0x38=1, +0x3c=0000003e, +0x40=0x30, +0x74=00040000, +94=0x10`，而 `rx1`/`rx3`（`tp=0`）为 `+0x74=00080000, +94=0x40`（其中 `+0x74` 已由 `amss20.bin` 逆向确认为四分之一 ring 阈值，而非此前误读的 `[+70]` 中断掩码；详见 [`docs/WIFI-QWZ-RXDMA.md`](WIFI-QWZ-RXDMA.md#8-rx_ring-hw-字段与-idx0idx1-分叉离线)）。
    - **推断**：`+0x94` 数值恒等于各环已投递但未消费的字数 `hp_posted - tp`（`0x18 - 0`、`0x20 - 0`、`0x40 - 0`、`0x40 - 0x30 = 0x10`）。
+
+## Boot 75 RDDM Q6-SRAM 定点转储与 Android HRAM 对照（实机结果）
+
+1. **构建与单变量设计**：
+   - 新增默认关闭的 `piano-wifi-q6dump=<mask>`（[`WifiRddm.h::rddmDumpSramRows`](../drivers/soc/wifi/PianoWifi/WifiRddm.h) + [`PianoWifi.cpp::dumpQ6SramCrash`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) + `noteDrain()` 节流），14 组主机测试（含 `testRddmSramRows()`）+ 4 组 ASan/UBSan + 7 项离线 Python 审计全过。
+   - 持久内核集合归档 `../muyu-build/boot75-q6dump-offline/`：`kernelcollection-persistent.bin` SHA-256 `2903fbcf17697eb1fe52c3cf007de9a210b0300593fcb0df756093360a5ae65c`（`78 entries and 321 private segments`、`0 problem slots`）。
+   - Boot 75 镜像归档 `../muyu-build/boot75-q6dump/`：`esp.img` `11eb678cc901962f391ed1989d016901e18b8f67315aeef5d5e045914d27c8fb`、`esp.simg` `7982ea70...`、`BOOT.BIN` `5c9df3e9...`、`boot-esp-persistent.img` `32b43a7c...`；启动参数沿用 Boot 74b（`piano-wifi=7 l6pre=16184255 l6rxsel=2 rxhash=2 rxhash-postvdev=1 l7=7999 wmiinit-ext=16 qmi-stock=1 piano-reset-after=300`），唯一新增 `piano-wifi-q6dump=7`（开启 `hram`/`rxhw`/`region`/`allow`）。
+   - 私有日志：`../muyu-private-dump/boot75-xnu.log`（`318583 B`，SHA-256 `d97caf1346fcec6b219e09032da09c963e711dc5a8ea9aa344dd8657eaf16354`）与 `boot75-wifi.log`（`176018 B`，SHA-256 `55b7fd5032e5446ddc70a1a9a0784a252294434957476d71adde51f4329b32c8`）。
+
+2. **实机现象与 `q6dump` 采集完整性（已证实）**：
+   - Level 6 扫描于 `+800 ms`（`ring snap 7`、`stage 613`、`refill tail 8222`）触发原 `line#845` 断言（`cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845`），`dst0 hp=tp=0xa8`（21 帧）；`rx0` 再次复现 `BAR0 R2 hp=0x3a tp=0x0` vs `Q6 SRAM rx0_tp[@0147f30c]=0x2a`（[`tools/wifi-rxdma-timeline.py`](../tools/wifi-rxdma-timeline.py) `--check` 零未解析项），`rx1_tp[@0147f318]=0`、`rx3_tp[@0147f31c]=0`。
+   - 四段 `q6dump` 全部 **零丢行（`dropped 0`）**：
+     - `hram`（`0x0147f000..0x0148e000`）：`355 rows, 1565 zero rows skipped, dropped 0`
+     - `rxhw`（`0x015189e0..0x01519840`）：`115 rows, 0 zero rows skipped, dropped 0`
+     - `region`（`0x01561800..0x01561e00`）：`48 rows, 0 zero rows skipped, dropped 0`
+     - `allow`（`0x01533940..0x01533a40`）：`8 rows, 0 zero rows skipped, dropped 0`
+
+3. **与 Android Phase A HRAM 对照结果（[`tools/wifi-q6dump-compare.py`](../tools/wifi-q6dump-compare.py)，已证实）**：
+   - **HRAM 环指针区（`0x0147f2c0..0x0147f340`）**：
+     - macOS 仅 `0x0147f308=0x14`、`0x0147f30c (rx0.m0)=0x2a`、`0x0147f320 (dst0_hp)=0xa8` 非零；
+     - Android 上非零且活跃推进的 `0x0147f318 (rx1.m0: 0x06→0x14)`、`0x0147f31c (rx3.m0: 0x14→0x22)`、**`0x0147f338 (rx2.m0: 0x0a6e→0x0ac2)`**、MAC1 诸环（`rx0.m1` `0x314=0x22`、`rx1.m1` `0x324=0x10`、`rx3.m1` `0x328=0x10`、`rx2.m1` `0x33c=0x12`）及 `0x0147f2cc..0x0147f300` 在 macOS 上全部为 `0`。
+   - **静态差异（Android `t0 == post != macOS` 共 `1970` 字）亮点**：
+     - `0x0147f000`（`0` vs `0x01439148`）、`0x0147f508`（`0x01000401` vs `0x01070401`）、`0x0147f58c`（`0x500` vs `0x600`）、`0x0147fca4`（`0` vs `1`）、`0x0147fdc0`（`0x107` vs `0x10107`）；
+     - `0x0147fe24..0x0147fee8` 与 `0x0148035c..0x014803ec`（Android 有 4 组 `0x01276b6c` + `1` + `0xffff0000` 项）在 macOS 全为 `0`；`0x0148013c..0x014801d4` 4 组结构/回调指针与 Android 不同。
+   - **完整双 MAC `rx_ring`/`dst_ring` `.hw` 表（`0x015189f8` / `0x01519250`）**：
+     - `rx0.m0` (`+20=0147f30c, +38=1, +3c=003a0038, +40=2a, +74=00040000, +94=10`)、`rx0.m1` (`+20=0147f314, +3c=00100000, +40=0, +94=10`)；
+     - `rx1.m0` (`+20=0147f318, +38=0, +3c=003e003e, +40=0, +74=00080000, +94=40`)、`rx1.m1` (`+20=0147f324, +38=1, +3c=00180016, +94=18`)；
+     - `rx2.m0/m1`（`+20=0147f338/33c, +3c=1ffe0402, +40=0, +70=00400000, +74=04000000, +90=2000, +94=2000`）；
+     - `rx3.m0` (`+20=0147f31c, +38=1, +3c=003e003e, +40=0, +94=40`)、`rx3.m1` (`+20=0147f328, +3c=00180000, +94=2`)；
+     - `rx4.m0/m1`（`+20=9982ee1c/9982ee34, +90=800, +94=0`）；`dst0.m0`（`+70=a8, +90=100, +94=40`）、`dst0.m1`、`dst2.m0`。
+   - **区段表（`0x01561820`）与白名单（`0x01533950`）实机核验**：静态表中的 12 个定址项全部 `MATCH`，并实测补全 `CMEM` 大小 `0xd000`、`HWIO` 大小 `0x04000000`、动态 `AMSS`（`0x01457750/0x7800`）与 `SRAM_CLADE`（`0x01748000/0x7000`）；`allow` 呈现 `init=0, enable=0`（16 项全 0，符合未收到 `athdiag` QMI 调用前的未初始化状态）。
+   - **推断**：`0x0147f338`（`rx2.m0`）与 `0x0147f318/31c`（`rx1/rx3`）同时停在 `0` 以及 HRAM 静态区（如 `0x0147f508`/`0x0147fe24..`/`0x0148013c..`/`0x0148035c..`）多处为 `0`，提示不仅是 `rx1`/`rx3`，Q6 侧某类 RX 消费/状态路径（或某个主机初始化状态位）在断言前尚未进入 Android 同等的激活态，值得先离线逆向上述具体 HRAM 偏移的读写者再决定下一轮修复。
+
+4. **回退验证**：实机测试后已执行 `run.zsh restore`，`macos_esp` 已恢复至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（完整 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
