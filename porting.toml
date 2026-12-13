@@ -1184,5 +1184,26 @@ findings = [
   "Exhaustive amss20.bin static audit (all 24 ELF segments) + whalReset ROM callees: ZERO 32-bit pointers to 0x017a48c8 or 0x01369bd8 exist anywhere in amss20.bin, all 5 RAM halmac->byte_06 writers are closed (bits[2:1] 0x017a48dc, bit3 0x017a1f64, bit4 0x017a1f80, bit5 0x017a24f8, bit6 0x01895f48), and all 3 RAM callers of 0x017a48c8 (0x017a15f8/0x017a16a8/0x0189d600) are unit-test paths; disassembled w_1c21100 (0x01c21100..18ff) and w_1e50e80 (0x01e50e80..15ff) have zero 0xe0944080/0xca40 immext hits and do not touch 0xe0944090, wmac+0xca5c, or byte_06 -> Android's byte_06 bits[2:1]=1 setter resides in an uncaptured Q6 ROM path.",
 ]
 next_action = [
-  "Await user approval for Candidate F1: offline narrow WMI_INIT/WMI_PDEV_SET_PARAM/whalAttach calls into uncaptured Q6 ROM (e.g. seg10 0x01c2xxxx slots), then minimal zero-reboot read-only Android ROM read to locate the exact halmac->byte_06 bit1 writer and host trigger before any macOS single-variable test of 0x00944090 bit16.",
+  "Done in Candidate F1 below (wifi_wcn7850_f1_halmac_rom_trigger).",
+]
+
+[[area]]
+id = "wifi_wcn7850_f1_halmac_rom_trigger"
+name = "Wi-Fi WCN7850 Candidate F1 Q6 ROM 0x01c9857c / WMI 0x4003 (0xca=1) closure & Boot 74a offline ruling"
+status = "device-verified"
+sources = [
+  "tools/wifi-halmac-f1-rom-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "Local ../muyu-private-dump/android-q6rom-f1-20261213/",
+]
+findings = [
+  "2026-12-13, Candidate F1 zero-reboot read-only Android athdiag capture (13 mem_type=0x25 reads totaling 25,344 B: probe_hi, s_soc_tbl, s_soc_ctxt, s_wal_pdev0, s_wal_pdev1, s_soc_sub_fc, w_1c98000, w_1c99000, w_1c21900, w_1c1eb00, w_1c5ac00, w_1c20200, probe_hi_end; all rc=0, zero hard/soft alerts, wifi_ok=True, probe_hi==probe_hi_end==40e9ebcc1ebd3380..., w_1c20200[0xf00:] matches Option E w_1c21100[:0x100] byte-for-byte, /data/local/tmp/athdiag removed, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; archived privately in ../muyu-private-dump/android-q6rom-f1-20261213/ and verified by python3 tools/wifi-halmac-f1-rom-xref.py --selftest --check).",
+  "Live Android wal_pdev state verified: [0x015423b0]=0x01621a78 (soc_ctxt), [soc_ctxt+0xfc]=0x01623188 (+0x1c=0x00000001), [soc_ctxt+0x1a4]=0x015b9fd0 (wal_pdev0: +0xe8=0x002200a8 bits[18:17]=1 bits[20:19]=0, +0x1a8 whal_ctxt=0x01565450), [soc_ctxt+0x1a8]=0x015cfff8 (wal_pdev1: +0xe8=0x0023fea8 bits[18:17]=1 bits[20:19]=0, +0x1a8 whal_ctxt=0x01565518).",
+  "Complete 6-step instruction-level causal chain closed: stock Android cold init (kprobe_wmi_init_full.txt L367 & L1034, qca_cld3 wmi_tlv +0x2dc idx 0xb7->0xca) sends WMI_PDEV_SET_PARAM (0x4003, w0=0x52000c, pdev_id=0 SOC broadcast, param_id=0xca, val=1) -> amss20.bin seg16 0x01820e78 -> 0x018283d8 (0x01828be8..fc maps 0xca -> r1=0x65) -> 0x01828e18..20 -> 0x01828fe8 -> 0x018293d0 (dual-MAC broadcast loop) -> seg7 0x0136cc1c (wal_pdev_set_param 0x0136cfa0..b0 loads r2=0x01c9857c, 0x0136d340 callr r2) -> Q6 ROM w_1c98000 0x01c9857c (sets wal_pdev+0xe8 bits[18:17]=1, updates soc_sub_fc+0x1c via 0x018ddf58/64, and at 0x01c985f8 executes direct PC-relative 0x5961e168 jump 0x017a48c8 without seg10) -> seg16 0x017a48c8 (sets halmac0/1->byte_06=0x4a, 0xe0944090=0x00070a3f, wmac+0xca5c bit31=0). Disassembled ROM whalReset tail w_1c21900 (0x01c21900..28ff) has 0 forbidden 0xe0944080/0xca40 immext hits.",
+  "Offline cross-check rules out Candidate F2 and exonerates all 88/88 RXDMA 0xe094xxxx control words with zero tablet reboot: drivers/soc/wifi/PianoWifi/WifiLink.h:537 (buildStockPreScanPdevParam case 2, kPreStockPreScan bit16) already emits wire-identical WMI 0x4003 (0, 0xca, 1); Boot 74b/75/76 had bit16=0 (l6pre=0xf6f3bf) explaining Boot 76 0x00060a3f/byte_06=0x48, whereas Boot 74a (l6pre=0x37f3bf bit16=1, preWmi=4 postWmi=0) already sent 0x4003 (0, 0xca, 1) cleanly yet still hit line#845 at VDEV +11 ms with rx1_tp[@0147f318]=0, rx3_tp[@0147f31c]=0, rx0_tp[@0147f30c]=0x30, dst0_hp[@0147f320]=0xc0.",
+]
+next_action = [
+  "Skip Candidate F2 (ruled out offline by Boot 74a); shift next offline investigation outside 0xe094xxxx RXDMA control regs to identify what gates rx1_tp/rx3_tp (0x0147f318/1c) writeback when rx0_tp and dst0_hp already write back normally.",
 ]

@@ -875,5 +875,54 @@ Boot 76 `q6dump rx3buf`（`0x014a9880..0x014aa900`，132 行 `dropped=0`）在�
 - **推断**：既然 `amss20.bin` RAM 中不存在写 `halmac->byte_06` `bits[2:1] = 1` 的非单测路径，而 Android 正常连接态双 MAC 均被置为 `0x4a`，该位**极可能由尚未采集的 Q6 ROM 函数**（例如 `whalAttach` / `WMI_INIT` / `WMI_PDEV_SET_PARAM` 链路中经 `seg10` 指向 `0x01c2xxxx` 或其他 ROM 区域的原始 ROM 版 `whal` 函数）根据某项主机 WMI/QMI 参数或板级配置写入。
 - **仍未知**：(1) 具体是哪一个 Q6 ROM 函数（以及上游哪条 WMI/QMI/BDF 配置）在 Android 上将 `halmac0/1->byte_06` `bits[2:1]` 设为 `1`；(2) `0xe0944090` bit 16 = 1（及配对 `wmac+0xca5c` bit 31 = 0）的硬件语义究竟是什么，置位后能否直接恢复 macOS 上的 `rx1_tp`/`rx3_tp` 写回并消除 `line#845`。
 - **下一步最小候选（待用户授权）**：
-  - **候选 F1（零重启，先离线缩小 `seg10` `0x01c2xxxx` + `WMI_PDEV_SET_PARAM` 候选，再做极小只读 Android Q6 ROM 采样）**：先离线定位 `WMI_INIT` / `WMI_PDEV_SET_PARAM` / `wal_pdev` 创建链路中所有调用到未采 Q6 ROM 的槽位，只读采集对应 ROM 窗口以找到真正的 `halmac->byte_06` bit 1 写点与原厂主机触发参数；
-  - **候选 F2（单次可选 macOS 受控实验，需显式授权）**：在 `PianoWifi` 仅加默认关闭的单变量诊断开关验证 `0x00944090` bit 16（需先确认是否同步涉及 `wmac+0xca5c` bit 31，优先先做 F1 拿到原厂 WMI 触发源以避免硬写寄存器）。
+  - **候选 F1（零重启，先离线缩小 `seg10` `0x01c2xxxx` + `WMI_PDEV_SET_PARAM` 候选，再做极小只读 Android Q6 ROM 采样）**：先离线定位 `WMI_INIT` / `WMI_PDEV_SET_PARAM` / `wal_pdev` 创建链路中所有调用到未采 Q6 ROM 的槽位，只读采集对应 ROM 窗口以找到真正的 `halmac->byte_06` bit 1 写点与原厂主机触发参数；（已于 [第 21 节](#21-候选-f1q6-rom-0x01c9857c-与-wmi-0x4003-param-0xca1-完整因果链闭环及-boot-74a-离线裁定device-verified--离线) 完成。）
+  - **候选 F2（单次可选 macOS 受控实验，需显式授权）**：在 `PianoWifi` 仅加默认关闭的单变量诊断开关验证 `0x00944090` bit 16（已由第 21.3 节通过 `WifiLink.h` 与 Boot 74a 离线交叉核对排除，无需实机重启）。
+
+---
+
+## 21. 候选 F1：Q6 ROM `0x01c9857c` 与 `WMI 0x4003 (param 0xca=1)` 完整因果链闭环及 Boot 74a 离线裁定（device-verified + 离线）
+
+经用户授权，于 2026-12-13 在已停于 Android `_a` 的平板上完成**零重启、纯只读 13 次 `athdiag`**（仅使用 `mem_type=0x25`，合计 **`25,344 B`**，全部 `rc=0`、`hard_alerts=0`、`soft_alerts=0`、`wifi_ok=True`，首尾探针 `probe_hi == probe_hi_end == 40e9ebcc1ebd3380...`，已清理 `/data/local/tmp/athdiag` 且 `macos_esp` 保持 Boot 58C `fd879a62...` 不变）。原始二进制与 `manifest.json`/`SHA256SUMS` 归档于仓库外私有目录 `../muyu-private-dump/android-q6rom-f1-20261213/`，全部离线与实测断言固化于 [`tools/wifi-halmac-f1-rom-xref.py`](../tools/wifi-halmac-f1-rom-xref.py)（`--selftest` / `--check` 全部通过）。
+
+### 21.1 受控只读 Q6 ROM 与 `wal_pdev` 实测结果（已证实）
+
+| 观测项 | 地址 / 窗口 | 实测结果 | 说明 |
+| --- | --- | --- | --- |
+| `soc_ctxt` 表项 | `[0x015423ac/b0]` | `0x01621c1c` / `0x01621a78` | `wal_pdevs_ptr == soc_ctxt + 0x1a4` |
+| `soc_sub_fc` | `[0x01621a78 + 0xfc]` | `0x01623188`（`+0x1c = 0x00000001`） | `bit0 = 1, bit1 = 0`（由 `0x01c98524`/`0x01c9857c` 维护） |
+| `wal_pdev0` | `[0x01621a78 + 0x1a4]` | `0x015b9fd0`（`+0xe8 = 0x002200a8`） | **`bits[18:17] = 1`**, `bits[20:19] = 0`, `+0x1a8 = 0x01565450` |
+| `wal_pdev1` | `[0x01621a78 + 0x1a8]` | `0x015cfff8`（`+0xe8 = 0x0023fea8`） | **`bits[18:17] = 1`**, `bits[20:19] = 0`, `+0x1a8 = 0x01565518` |
+| ROM 控制器页 | `w_1c98000` + `w_1c99000` | `0x01c98000..0x01c997ff`（6 KiB） | 含 `0x01c9857c` / `0x01c985fc` / `0x01c98524` / `0x01c98650` |
+| ROM `whalReset` 尾部 | `w_1c21900` + `w_1c20200` | `0x01c20200..0x01c228ff`（跨批 256 B 重叠全同） | `w_1c20200[0xf00:]` 与方案 E `w_1c21100[:0x100]` 逐字节一致 |
+
+### 21.2 从原厂主机 WMI 到 `0xe0944090` bit 16 的 6 步指令级因果链（已证实 + 更正）
+
+```text
+1. Android qca_cld3_kiwi_v2 (kprobe L367/L1034, wmi_tlv +0x2dc idx 0xb7 -> 0xca)
+   WMI_PDEV_SET_PARAM_CMDID (0x4003): w0=0x52000c, pdev_id=0, param_id=0xca, val=1
+2. amss20.bin seg16 0x01820e64..78 -> 0x018283d8 -> 0x01828be8..fc (0xca -> r1=0x65)
+   -> 0x01828e18..20 (pdev_id==0 broadcast) -> 0x01828fe8 -> 0x018293d0 (MAC0 & MAC1)
+3. amss20.bin seg7 0x0136cc1c (wal_pdev_set_param): 0x0136cfa0..b0 (r17==0x65)
+   -> 0x0136d33c..40 callr r2 (r2 = 0x01c9857c)
+4. Q6 ROM w_1c98000 0x01c9857c(wal_pdev, 1): wal_pdev+0xe8 bits[18:17]=1,
+   update soc_sub_fc+0x1c via 0x018ddf58/64, 0x01c985f8: direct jump 0x017a48c8!
+5. amss20.bin seg16 0x017a48c8(whal_ctxt, 1): halmac0/1->byte_06 bits[2:1]=1 (0x48->0x4a),
+   0xe0944090 bit16=1 (0x00060a3f->0x00070a3f), wmac+0xca5c bit31=0.
+```
+
+1. **解释方案 E 的“RAM 零生产调用点”现象（已证实 + 更正）**：第 20.2 节发现 `amss20.bin` 全 24 段对 `0x017a48c8` 的 32 位指针数为 `0`（不经 `seg10` 跳板调用）；F1 反汇编 `w_1c98000` 证实 **Q6 ROM `0x01c9857c` 在 `0x01c985f8` 直接以 PC 相对机器码 `0x5961e168`（`jump 0x017a48c8`）尾跳至 RAM `0x017a48c8(wal_pdev->+0x1a8, bits[18:17])`**，这正是 Android 在双 MAC 上同时置位 `halmac0/1->byte_06 = 0x4a` 与 `0xe0944090 = 0x00070a3f` 的真实生产链路。
+2. **双 MAC 同步置位原因（已证实）**：原厂 Android 在冷启动 `WMI_READY` 后立即发送 `pdev_id = 0`（SOC 广播）的 `WMI 0x4003 (param_id = 0xca, val = 1)`（`kprobe_wmi_init_full.txt` L367 与 L1034，紧邻 `0xcf = 0`），经 `0x01828e18..20 → 0x01828fe8 → 0x018293d0` 循环调用 `0x0136cc1c(wal_pdev, 0x65, 1)` 覆盖 MAC0 与 MAC1。
+3. **补充两项细化（已证实 + 更正）**：(a) `wal_pdev0/1 +0x1a8` 实测为 `0x01565450` / `0x01565518`（真实的 `whal_ctxt0/1` 句柄，不同于 `[0x014055f8/fc]` 的 `0x015699c0` / `0x01569c88`）；(b) `w_1c21900`（`0x01c21900..0x01c228ff`）完整覆盖 ROM `whalReset` `0x01c217b0..0x01c2215c` 尾部，全段含 `0` 条 `immext(#0xe0944080)`（`0x0e095102`）与 `0` 条 `immext(#0xca40)`（`0x00004329`），证实 `0xe0944090` bit 16 的运行期维护完全来自 `0x01369bd8`（由 RAM `whalReset` `0x017a2490` 与 `wow_enter`/`wow_resume` `0x0136f770`/`0x0136f9f4` 调用）。
+
+### 21.3 与 `WifiLink.h` / Boot 74a 交叉核对：零重启离线排除候选 F2 与全 88 字 RXDMA 控制块（已证实）
+
+- **代码核对（已证实）**：[`drivers/soc/wifi/PianoWifi/WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h) 第 537 行 `buildStockPreScanPdevParam`（由 `kPreStockPreScan = 1 << 16 = 0x10000` 门控）`case 2` 已构造出与 Android 逐位一致的 **`assocBuildPdevSetParam(w, at, capacity, 0xcau, 1u)`**（线值 `cmd=0x4003, w0=0x52000c, w1=0, w2=0xca, w3=1`），紧随 `case 3` `0xcf = 0`。
+- **为什么 Boot 76 读到 `0x00060a3f` / `byte_06 = 0x48`（已证实）**：Boot 74b / Boot 75 / Boot 76 使用 `piano-wifi-l6pre = 0xf6f3bf`（**bit 16 = 0**，关闭 `kPreStockPreScan`），未发 `0x4003 (0, 0xca, 1)`，故 `wal_pdev->word_e8 bits[18:17]` 与 `halmac0/1->byte_06 bits[2:1]` 保持初值 `0`。
+- **Boot 74a 已有实机结果直接否决候选 F2（已证实）**：此前 **Boot 74a**（`../muyu-private-dump/boot74a-xnu.log`，`piano-wifi-l6pre = 3666879 = 0x37f3bf`，**bit 16 = 1**，`stock init: preWmi=4 postWmi=0`）已在扫描前无报错完整发出包含 `0x4003 (0, 0xca, 1)` 在内的全部 4 条 `preWmi`（零 `line#456`，完成 Level 6 扫描并进入 Level 7 `VDEV_START`），但仍在 `VDEV +11 ms` 命中同一 **`0x1c01bfc:0x1cbbedc, line#845`**，且 Q6 SRAM 指针依旧为 **`rx1_tp[@0147f318]=00000000`、`rx3_tp[@0147f31c]=00000000`、`dst0_hp[@0147f320]=000000c0`、`rx0_tp[@0147f30c]=00000030`**。注：Boot 74a 早于 `rxdmadiag=1` 故日志未直接回读 `0x00944090`，但上述 6 步指令路径为无条件确定性写点，足以在不增加任何实机重启的前提下排除“单独补发 `0x4003 (0, 0xca, 1)` / 置位 `0x00944090` bit 16 修复 `line#845`”（即排除候选 F2）。
+
+### 21.4 已证实 / 更正 / 推断 / 仍未知与下一步离线方向
+
+- **已证实**：(1) Android 实时态下 `wal_pdev0/1`（`0x015b9fd0`/`0x015cfff8`）`+0xe8` 的 `bits[18:17]` 均为 `1`（`0x002200a8`/`0x0023fea8`），且完整 6 步链 `WMI 0x4003 (0, 0xca, 1) → 0x018283d8 → 0x018293d0 → 0x0136cc1c(0x65) → ROM 0x01c9857c → RAM 0x017a48c8` 精确解释了 Boot 76 与 Android 在 `0xe0944090` bit 16 与 `halmac0/1->byte_06` bit 1 上的唯一差异；(2) Boot 74a（`l6pre=0x37f3bf`, `preWmi=4`）已发 `0x4003 (0, 0xca, 1)` 却仍出现 `rx1_tp=rx3_tp=0` 与 `line#845`，故**全部 88/88 字 RXDMA `0xe094xxxx` 控制块（含 `0x00944090` bit 16）与全部静态 `R0` 环寄存器均已闭环排除**；(3) ROM `whalReset` 尾部 `w_1c21900` 不碰 `0xe0944090` 或 `wmac+0xca5c`。
+- **更正**：(1) 第 20.2 节虽确认 `amss20.bin` 对 `0x017a48c8` 有 `0` 个 `seg10` 指针，但 Q6 ROM `0x01c9857c` 在 `0x01c985f8` 直接使用 PC 相对 `jump 0x017a48c8` 调用该 RAM 函数；(2) `wal_pdev0/1 +0x1a8` 实为 `0x01565450`/`0x01565518`（真实 `whal_ctxt0/1`），而非 `[0x014055f8/fc]`。
+- **推断**：既然 88/88 RXDMA 控制寄存器、全部 `rx0`/`rx1`/`rx3` 静态 `R0`（含 `tp_addr` 翻译路径）以及 `halmac->byte_06` 均已证实无单因缺陷，且硬件确已消费全部 27 帧 `rx1`/`rx3` 并写出 `dst0_hp` 与 `rx0_tp`，则 **`rx1_tp` (`0x0147f318`) / `rx3_tp` (`0x0147f31c`) 写回门控或 DMA 通知缺失必然位于 `0xe094xxxx` RXDMA 控制块之外**——重点嫌疑集中在：`rx1`/`rx3` `R0` 写回触发条件（例如 `cint` / `RING_MISC` / `RXDMA_CMN` / `UMAC`/`CMN` 总线或门控寄存器）、`RXPCU`/`RXOLE`/`WBM`/`CE`/电源门控差异，或 Android `kprobe` 中尚未纳入 `preWmi=4` 的其余冷启动 WMI/QMI 命令（如 `0x35001`/`0x1c005`/`0x21001`/`0x1d009`/`0x0e003` 及未发 `postWmi` 项）。
+- **仍未知**：(1) 在硬件已消费 `rx1`/`rx3` 缓冲并正常回写 `rx0_tp`（`0x0147f30c`）与 `dst0_hp`（`0x0147f320`）的同一片上总线上，究竟是哪一处非 `0xe094xxxx` 硬件门控/寄存器/WMI 初始化项阻止了 `rx1_tp`/`rx3_tp` 的回写；(2) 对应离线差异定位并经主机回归后再决定最小实机验证（本轮零重启，不触发候选 F2）。
