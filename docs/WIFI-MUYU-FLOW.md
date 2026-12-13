@@ -1076,3 +1076,28 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **推断**：`0x0147f338`（`rx2.m0`）与 `0x0147f318/31c`（`rx1/rx3`）同时停在 `0` 以及 HRAM 静态区（如 `0x0147f508`/`0x0147fe24..`/`0x0148013c..`/`0x0148035c..`）多处为 `0`，提示不仅是 `rx1`/`rx3`，Q6 侧某类 RX 消费/状态路径（或某个主机初始化状态位）在断言前尚未进入 Android 同等的激活态，值得先离线逆向上述具体 HRAM 偏移的读写者再决定下一轮修复。
 
 4. **回退验证**：实机测试后已执行 `run.zsh restore`，`macos_esp` 已恢复至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（完整 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 76 RXDMA 88 字控制块、RING_MISC 阶段时序与 rx3buf/halmac 转储（实机结果）
+
+1. **单次受控诊断设计与构建（零写入、默认关闭）**：
+   - 在 [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 与 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增默认关闭的纯只读诊断开关 `piano-wifi-rxdmadiag=1`（`dpReadRxdmaCtl88` 避开 7 个 `0xdeadc0de` 空洞共 81 次 BAR0 读回；`dpReadRxdmaStageSnap` 15 次只读采样）及 `piano-wifi-q6dump` bit 3（`8u`，新增 `rx3buf` `0x014a9880..0x014aa900` 132 行 + `halmac` `0x015345e0..0x01534620` 2 行 + 解引用 `halmac0`/`halmac1` 各 1 行）；[`tests/dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 补充空洞跳过与零写入单元测试。
+   - 持久内核集合归档 `../muyu-build/boot76-rxdmadiag-offline/`：`kernelcollection-persistent.bin` SHA-256 `d9387ab9804f55958e8baa89b9ec0f50e52132a1cdb3bf27edc515259110c625`（`78 entries and 321 private segments`、`0 problem slots`）。
+   - Boot 76 镜像归档 `../muyu-build/boot76-rxdmadiag/image/`：`esp.img` `d52d4de0a65d7ad6a00ae4e3557f664bf88e568ade52a7ba79cc196d87ee3fd5`、`BOOT.BIN` `5a18fdbc...`；启动参数沿用 Boot 74b，仅增加 `piano-wifi-q6dump=11 piano-wifi-rxdmadiag=1`（`boot-args.txt` `31975b68...`）。
+   - 私有日志：`../muyu-private-dump/boot76-xnu.log`（`330,759 B`，SHA-256 `07a35769...`）与 `boot76-wifi.log`（`208,073 B`，SHA-256 `c783a485...`）；所有 `q6dump`（`hram` 368 行、`rxhw` 115 行、`rx3buf` 132 行、`halmac` 2 行、`halmac0` 1 行、`halmac1` 1 行）全部 **`dropped = 0`**，[`tools/wifi-rxdma-boot76-compare.py`](../tools/wifi-rxdma-boot76-compare.py) `--check` 全部通过。
+
+2. **实机核心证实项（已证实）**：
+   - **88 字 RXDMA 控制块 87/88 逐位一致，唯一持久差异为 `0x00944090` bit 16**：
+     - `post-wmi-ready`（`+2462 ms`，发 `HTT 0x0b/0x0c` 之前）：**76/88** 字已与 Android 基准一致（含全部 11 个硬件复位/早期 ROM 初值字及全部 14 个 `0x0007ffff/0x0000ffff` 35 位掩码）；仅 12 字不同（11 个由主机 `HTT 0x0b/0x0c` 写入的字 + `0x00944090 = 0x00060a3f`）。
+     - `post-htt-rxsel`（`+2545 ms`）、`before-scan`（`+2865 ms`）与 `fail-state`（`+5942 ms`）：**87/88 字与原厂 Android 100% 逐位一致**，**唯一差异仅 `0x00944090`：`0x00060a3f`（macOS，bit 16 = 0）vs `0x00070a3f`（Android，bit 16 = 1）**。
+     - `after-scan`（`+4041 ms`）`0x00944078` 短暂读为 `0x00000001`（bit 5 = 0），至 `fail-state` 恢复 `0x00000021`（bit 5 = 1），实证 `4078` bit 5 为动态只读硬件状态位。
+   - **7 阶段 `RING_MISC` bit 7（`SRNG_IS_IDLE`）与 `SRNG_STATUS` 时序**：
+     - `post-wmi-ready`（`step=633, dst0_hp=0`）：`rx0/rx1/rx3/dst0/m1_rx1` 全为 `0x000080c0`（`IDLE`），`st(rx0=002e0010, rx1=00260018, rx3=00260018)`（等待 `4078` bit 0 置 1）。
+     - `post-htt-srng`（`step=631, dst0_hp=0`）与 `post-htt-rxsel`（`step=635, dst0_hp=0`）：`4078: 0x20→0x21`，初始条目被预取（`st → 0x003e0000`，与 Android `h_r0_rx0/1/3m0.bin` 一致），`rx2/rx4 → 0x80c2`，但 **`rx0/rx1/rx3` 仍保持 `0x000080c0`（`IDLE`）**——排除 `HTT 0x0b/0x0c` 导致 `!IDLE`。
+     - `before-scan`（`step=607, dst0_hp=0x10` = 已收 2 帧）起至 `first-non-idle`（`dst0_hp=0x20`）、`after-scan` / `fail-state`（`dst0_hp=0xd8` = 27 帧）：**首帧空口到达 MAC0 后** `rx0/rx1/rx3` 同步跌至 `0x00008040`（`!IDLE`），而 `dst0`（`0x004080c0`）、`rx2/rx4`（`0x000080c2`）及零帧的 `m1_rx1`（`0x000080c0`）始终保持 bit 7 = 1。
+   - **同机 `rx3.m0` vs `rx3.m1` 实证硬件消费了全部 27 帧 `rx1`/`rx3`，仅缺 `rx1_tp`/`rx3_tp` 写回**：
+     - `dst0_hp[@0147f320]=0xd8`（27 帧）与 `rx0_tp[@0147f30c]=0x36`（27 帧）1:1 相等，且 `dst0.m0` 全部 `frame[0..26]` 严格按 `i % 12` 轮转引用 `rx3.m0` 12 个缓冲（`2.25` 圈，`frame[27..31]` 全 0）。
+     - 12/12 个 `rx3.m0` 128 B 缓冲（`0x014a9880..0x014a9e00`）均携带硬件写入的 `hdr[3]=0x00010000`、精确匹配 `rx1.m0[0..11]` 的缓冲低 16 位 + `W1` cookie 与非零帧长标志（被 Q6 回收器 `0x01e5416c` 仅复写 `+0x22` 高半字为 `0x1234`），而同机 0 帧的 `rx3.m1`（`0x014aa300..0x014aa880`）12/12 仍保持未触碰初值 `hdr[3]=0`、`s0=(12340000,0,0,0)`、`s1=12340000`。
+     - 因 `rx1_tp[@0147f318]=0`、`rx3_tp[@0147f31c]=0`，Q6 仅能重投 19 次（`12+19=31` 槽 `hp=0x3e`，`slot[31]=0`），于 Level 7 `VDEV_START +6 ms` 在 `hal_srng[2]`（`rx1.m0`）持锁状态（`+0x38=0`）触发 `line#845`。
+   - **`halmac0/1` 实机读数闭环 `0x00944090` bit 16**：`[0x015345f8]=0x01569f50`、`[0x015345fc]=0x0156a068`，两者 `word[1]` 均为 `0x00480001`（`byte_06=0x48`，bits `[2:1]=0`），与 `whalReset`（`0x017a2490`）每次切信道调 `0x01369bd8(hal_mac, (byte_06>>1)&3)` 将 `0xe0944090` 维持在 `0x00060a3f` 完全一致（详见 [`docs/WIFI-QWZ-RXDMA.md` 第 19 节](WIFI-QWZ-RXDMA.md#19-boot-76-macos-vs-android-88-字-rxdma-控制块实机对平与唯一差异-0x00944090-bit-16device-verified)）。
+
+3. **回退验证**：单次 Boot 76 采样后已立即执行 `run.zsh restore`，`macos_esp` 已恢复至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（完整 SHA-256 核对一致），平板已安全停在 Android `_a`（`sys.boot_completed=1`）。

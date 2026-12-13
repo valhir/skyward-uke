@@ -137,7 +137,7 @@ struct Args {
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, ctxearly, ras;
-  uint32_t rddm, q6dump, defer, wake;
+  uint32_t rddm, q6dump, rxdmaDiag, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
@@ -245,8 +245,10 @@ void readArgs()
   // After wifi-4a (docs §10.24), each on by default with its A/B:
   // piano-wifi-rddm=0: no crash dump segments for the chip (WifiRddm.h);
   gArgs.rddm = bootArg("piano-wifi-rddm", 1);
-  // piano-wifi-q6dump=MASK: opt-in targeted Q6-SRAM dump inside RDDM crashReport (bit0 HRAM, bit1 rx/dst hw, bit2 region/allow).
+  // piano-wifi-q6dump=MASK: opt-in targeted Q6-SRAM dump inside RDDM crashReport (bit0 HRAM, bit1 rx/dst hw, bit2 region/allow, bit3 rx3buf/halmac).
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
+  // piano-wifi-rxdmadiag=MASK: opt-in read-only UMAC RXDMA 88-word BAR0 ctl block and post-WMI_READY RING_MISC stage timeline (bit0).
+  gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("piano-wifi-defer", 1);
@@ -2360,6 +2362,16 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
         emitRange("region", 0x01561800u, 0x600u, false);
         emitRange("allow", 0x01533940u, 0x100u, false);
       }
+      if (gArgs.q6dump & 8u) {
+        emitRange("rx3buf", 0x014a9880u, 0x1080u, false);
+        emitRange("halmac", 0x015345e0u, 0x40u, false);
+        for (unsigned mac = 0; mac < 2u; ++mac) {
+          uint32_t ptr = 0;
+          if (wordsAt(0x015345f8u + mac * 4u, &ptr, 1) && ptr >= kQ6SramBase &&
+              uint64_t(ptr & ~3u) - kQ6SramBase + 0x20u <= fileSize)
+            emitRange(mac == 0u ? "halmac0" : "halmac1", ptr & ~3u, 0x20u, false);
+        }
+      }
     }
   }
 }
@@ -3884,6 +3896,29 @@ static __attribute__((noinline)) void dumpRxdmaSnap(const char *when)
        chipRead(0x00942354u), chipRead(0x00942358u));
 }
 
+static __attribute__((noinline)) void dumpRxdmaStage(const char *when, int step)
+{
+  const RxdmaStageSnap s = dpReadRxdmaStageSnap(gChipIo);
+  note("level 6: rxdma stage %s (step=%d): misc(rx0=%08x rx1=%08x rx3=%08x dst0=%08x rx2=%08x rx4=%08x m1_rx1=%08x) "
+       "st(rx0=%08x rx1=%08x rx3=%08x dst0_hp=%08x) ctl(4054=%08x 4078=%08x 4090=%08x 5538=%08x)",
+       when, step, s.rx0Misc, s.rx1Misc, s.rx3Misc, s.dst0Misc, s.rx2Misc, s.rx4Misc, s.m1Rx1Misc,
+       s.rx0St, s.rx1St, s.rx3St, s.dst0Hp, s.ctl4054, s.ctl4078, s.ctl4090, s.ctl5538);
+}
+
+static __attribute__((noinline)) void dumpRxdmaCtl88(const char *when)
+{
+  RxdmaCtl88 c;
+  dpReadRxdmaCtl88(gChipIo, c);
+  auto emitRow = [&](uint32_t base, const uint32_t *w) {
+    note("level 6: rxdma ctl88 (%s) @%08x: %08x %08x %08x %08x %08x %08x %08x %08x",
+         when, base, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+  };
+  emitRow(0x00944000u, c.ctl4000);
+  for (unsigned r = 0; r < 3u; ++r) emitRow(0x00944040u + r * 0x20u, &c.ctl4040[r * 8u]);
+  for (unsigned r = 0; r < 4u; ++r) emitRow(0x00945500u + r * 0x20u, &c.ctl5500[r * 8u]);
+  for (unsigned r = 0; r < 3u; ++r) emitRow(0x00946700u + r * 0x20u, &c.ctl6700[r * 8u]);
+}
+
 static __attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
@@ -3934,6 +3969,10 @@ static __attribute__((noinline)) void dumpL6FailureState()
   note("level 6: rxdma ctl: 4000=%08x 401c=%08x 4058=%08x 5500=%08x 5534=%08x 5538=%08x 553c=%08x 5540=%08x",
        chipRead(0x00944000u), chipRead(0x0094401cu), chipRead(0x00944058u), chipRead(0x00945500u),
        chipRead(0x00945534u), chipRead(0x00945538u), chipRead(0x0094553cu), chipRead(0x00945540u));
+  if (gArgs.rxdmaDiag & 1u) {
+    dumpRxdmaStage("fail-state", gLink.step);
+    dumpRxdmaCtl88("fail-state");
+  }
   note("level 6: rxdma src r2: r00=(%08x %08x) r08=(%08x %08x) r10=(%08x %08x) rx1=(%08x %08x) m1_rx1=(%08x %08x) "
        "rx0=(%08x %08x) rx3=(%08x %08x)",
        chipRead(0x00943000u), chipRead(0x00943004u), chipRead(0x00943008u), chipRead(0x0094300cu),
@@ -4102,13 +4141,31 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
                            ((gArgs.l6pre & kPreDiag) ? 2000u : 0u);
   int step = gLink.step;
   bool postWmiReoDone = false, preScanSnapDone = false;
+  bool wmiReadyDiagDone = false, httSrngDiagDone = false, httRxSelDiagDone = false, firstNonIdleDiagDone = false;
   while (step != kLinkDone && step != kLinkStopped && step != kLinkHandOff) {
     if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
       note("level 6: a suspend asked the radio to stop during %s", linkStepName(step));
       break;
     }
     const uint32_t priorSnaps = gLink.ringSnaps;
+    const int prevStep = step;
     step = linkRun(gLink, nowMs());
+    if (gArgs.rxdmaDiag & 1u) {
+      if (!wmiReadyDiagDone && prevStep == kLinkReadyWait && step != kLinkReadyWait && step != kLinkStopped) {
+        dumpRxdmaStage("post-wmi-ready", step);
+        dumpRxdmaCtl88("post-wmi-ready");
+        wmiReadyDiagDone = true;
+      }
+      if (!httSrngDiagDone && prevStep == kLinkRxRings && step != kLinkRxRings && step != kLinkStopped) {
+        dumpRxdmaStage("post-htt-srng", step);
+        httSrngDiagDone = true;
+      }
+      if (!httRxSelDiagDone && prevStep == kLinkRxSelection && step != kLinkRxSelection && step != kLinkStopped) {
+        dumpRxdmaStage("post-htt-rxsel", step);
+        dumpRxdmaCtl88("post-htt-rxsel");
+        httRxSelDiagDone = true;
+      }
+    }
     const bool readyForScan = step == kLinkVdev || step == kLinkScanStart || step == kLinkScanning;
     if (!postWmiReoDone && gDpPlanned && gDp.programmed && gLink.srngSent >= gLink.options.srngCount() &&
         readyForScan && (gArgs.l6pre & kPreStockPostWmiReo)) {
@@ -4124,6 +4181,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     }
     if (!preScanSnapDone && readyForScan) {
       dumpRxdmaSnap("before-scan");
+      if (gArgs.rxdmaDiag & 1u) {
+        dumpRxdmaStage("before-scan", step);
+        dumpRxdmaCtl88("before-scan");
+      }
       preScanSnapDone = true;
     }
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
@@ -4141,6 +4202,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       RingSnap &snap = gLink.ringSnap[priorSnaps];
       snap.bhiDbg2 = barRd(nullptr, gBoot.bhi + kBhiErrDbg2);
       snap.bhiDbg3 = barRd(nullptr, gBoot.bhi + kBhiErrDbg3);
+      if ((gArgs.rxdmaDiag & 1u) && readyForScan && !firstNonIdleDiagDone && (chipRead(0x00942178u) & 0x80u) == 0u) {
+        dumpRxdmaStage("first-non-idle", step);
+        firstNonIdleDiagDone = true;
+      }
     }
     if (nowMs() > overall || levelLate()) {
       note("level 6: the ladder as a whole ran out of time during %s", linkStepName(step));
@@ -4368,7 +4433,13 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "the scan is done" : "stopped",
        (unsigned long long)(nowMs() - started), done ? gLink.step : gLink.failedStep,
        linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ", ", done ? "" : linkErrorName(gLink.error));
-  if (done && !gChipDead) dumpRxdmaSnap("after-scan");
+  if (done && !gChipDead) {
+    dumpRxdmaSnap("after-scan");
+    if (gArgs.rxdmaDiag & 1u) {
+      dumpRxdmaStage("after-scan", gLink.step);
+      dumpRxdmaCtl88("after-scan");
+    }
+  }
   // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
   if (!handOff) {
     linkTeardown();
@@ -4381,6 +4452,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   owner->setProperty("piano-wifi-level6", state);
   if (!done) {
     if (gChipDead) {
+      if ((gArgs.rxdmaDiag & 1u) && !mhiHealth(gMhiIo, gBoot.bhi).gone) {
+        dumpRxdmaStage("l6-chipdead", gLink.step);
+        dumpRxdmaCtl88("l6-chipdead");
+      }
       crashReport("level 6");
     } else {
       dumpL6FailureState();
@@ -7839,6 +7914,7 @@ bool PianoWifi::start(IOService *provider)
          "wake), deadline %u ms (each level's hard deadline)",
          gArgs.rddm, gArgs.defer, gArgs.wake, gArgs.deadlineMs);
   if (gArgs.q6dump) note("options: q6dump %#x", gArgs.q6dump);
+  if (gArgs.rxdmaDiag) note("options: rxdmadiag %#x", gArgs.rxdmaDiag);
   if (gArgs.level > 8) note("piano-wifi=%u: levels above 8 are not implemented; running up to level 8", gArgs.level);
   note("level 1: loads only, nothing written%s", (gArgs.spmi || gArgs.level >= 2) ? "; SPMI observer read commands for the PMIC part"
                                                                                : "");

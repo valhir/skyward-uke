@@ -1140,5 +1140,29 @@ findings = [
   "Exhaustive 0xe094xxxx audit across all 5,759 D2 instructions (both positive and negative signed immediates) plus all indirect offsets proved ZERO writers in amss20.bin WLAN-PD, the 88/88 RXDMA HAL vtable, or stock host drivers for the remaining 10 ctl words (405c/4084/4088/4090 non-bit16/4094/409c/5550/6750/5564/5568), 4078 bit5, or the 14 MASK_35BIT words -> hardware reset / fixed early chip defaults, not host WMI/HTT-configurable; 0xe0944090 bit16 (0x017a48c8/0x01369bd8, 0x60a3f -> 0x70a3f) is the sole software-toggled bit among those 11 registers.",
 ]
 next_action = [
-  "Await user approval for Candidate B (single opt-in macOS diagnostic boot): read back BAR0 0x944000..9c and 0x945500..74 against the 88-word Android baseline (specifically checking 0x944090 bit16 = 0x70a3f vs 0x60a3f) and sample rx0/rx1/rx3 R0+0x10 RING_MISC bit7 (SRNG_IS_IDLE) across WMI_INIT and HTT 0x0b/0x0c setup stages.",
+  "Done in Boot 76 below (wifi_wcn7850_boot76_rxdma_diag).",
+]
+
+[[area]]
+id = "wifi_wcn7850_boot76_rxdma_diag"
+name = "Wi-Fi WCN7850 Boot 76 RXDMA 88-word control & rx3buf/halmac parity"
+status = "device-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "tools/wifi-rxdma-boot76-compare.py",
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+]
+findings = [
+  "2026-12-13, Candidate B single opt-in read-only macOS diagnostic boot (Boot 76: piano-wifi-q6dump=11 piano-wifi-rxdmadiag=1, zero BAR0 writes, KC d9387ab9..., esp.img d52d4de0...; captured ../muyu-private-dump/boot76-xnu.log 330,759 B and boot76-wifi.log 208,073 B with dropped=0 across all 6 q6dump tags; macos_esp immediately restored to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified on Android _a with sys.boot_completed=1).",
+  "88-word RXDMA control block parity (tools/wifi-rxdma-boot76-compare.py --selftest/--check): post-wmi-ready already matches 76/88 Android words (proving all 10 HW-reset/ROM defaults and 14 35-bit masks match pre-HTT); post-htt-rxsel, before-scan, and fail-state match 87/88 Android words bit-for-bit, with the SOLE difference across all 88 words being 0x00944090 (macOS 0x00060a3f bit16=0 vs Android 0x00070a3f bit16=1, xor=0x00010000); after-scan transiently reads 0x00944078=0x00000001 (bit5=0) returning to 0x00000021 at fail-state, proving 4078 bit5 is a dynamic RO HW status bit.",
+  "halmac0/1 & 0xe0944090 bit16 call-graph: Boot 76 q6dump halmac/halmac0/halmac1 confirmed [0x015345f8]=0x01569f50 and [0x015345fc]=0x0156a068 both carry word[1]=0x00480001 (byte_06=0x48, bits[2:1]=0), so whalReset (0x017a2490) calls 0x01369bd8(hal_mac, 0) on every channel switch keeping 0xe0944090=0x00060a3f and wmac+0xca5c bit31=1; non-unit-test setter chain in amss20.bin is 0x01a2a4c8 (pdev+0xe8 bit18, seg10 [0x01422bc8]=0x01a2a288) -> 0x017bff30 -> 0x017a15fc -> 0x017a48c8.",
+  "7-stage RING_MISC bit7 (SRNG_IS_IDLE) & SRNG_STATUS timeline: rx0/rx1/rx3 stay 0x000080c0 (IDLE) through post-wmi-ready, post-htt-srng (where 4078 0x20->0x21 triggers initial prefetch st 002e0010/00260018 -> 003e0000 matching Android), and post-htt-rxsel; all three drop together to 0x00008040 (!IDLE) upon the first over-the-air MAC0 RX frame (before-scan dst0_hp=0x10 through fail-state dst0_hp=0xd8), while dst0 (0x004080c0), rx2/rx4 (0x000080c2), and 0-frame m1_rx1 (0x000080c0) stay IDLE.",
+  "Same-boot rx3.m0 vs rx3.m1 control group settles consumption vs writeback: dst0_hp=0xd8 (27 frames) == rx0_tp=0x36 (27 frames) with 27 valid dst0.m0 descriptors cycling rx3.m0[0..11] 2.25 laps; 12/12 rx3.m0 128B buffers carry HW-written hdr[3]=0x00010000, exact rx1.m0[0..11] low16+W1 cookies, and non-zero frame length/flags (with +0x22 restamped 0x1234 by 0x01e5416c), whereas 12/12 0-frame rx3.m1 buffers remain untouched (hdr[3]=0, s0=12340000/0/0/0, s1=12340000); missing rx1_tp/rx3_tp writeback caps reposts at 31/32 slots (hp=0x3e) and trips line#845 with hal_srng[2]+0x38==0.",
+]
+next_action = [
+  "Await user approval for zero-reboot read-only Android athdiag check of halmac0/1 (0x01569f50/0x0156a068) and [0x01534928/2c] counters plus offline WMI trigger trace of 0x01a2a4c8/[0x01422bc8] (0xe0944090 bit16), before any single controlled macOS test of 0x00944090 bit16.",
 ]

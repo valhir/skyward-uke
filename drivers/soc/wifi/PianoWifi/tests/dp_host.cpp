@@ -1381,6 +1381,82 @@ int main()
           cReset.regs[kDpReoPnInDest] == 1u);
   }
 
+  {
+    // Read-only RXDMA 88-word control snapshot and stage snapshot (piano-wifi-rxdmadiag):
+    // must never write BAR0 and must skip the 7 unmapped 0xdeadc0de decode holes (4040..50, 4070..74).
+    struct DiagChip {
+      Chip chip;
+      unsigned readCount = 0;
+      bool holeRead = false;
+    } dc;
+    auto isHole = [](uint32_t addr) {
+      return (addr >= 0x00944040u && addr <= 0x00944050u) || addr == 0x00944070u || addr == 0x00944074u;
+    };
+    for (unsigned i = 0; i < 8u; ++i) dc.chip.regs[0x00944000u + i * 4u] = 0x40000000u + i;
+    for (unsigned i = 0; i < 24u; ++i) dc.chip.regs[0x00944040u + i * 4u] = 0x40400000u + i;
+    for (unsigned i = 0; i < 32u; ++i) dc.chip.regs[0x00945500u + i * 4u] = 0x55000000u + i;
+    for (unsigned i = 0; i < 24u; ++i) dc.chip.regs[0x00946700u + i * 4u] = 0x67000000u + i;
+    dc.chip.regs[0x00944090u] = 0x00070a3fu;
+    dc.chip.regs[0x00944078u] = 0x00000021u;
+    dc.chip.regs[0x00944054u] = 0x00000000u;
+    dc.chip.regs[0x00945538u] = 0x00000002u;
+    dc.chip.regs[0x00942268u] = 0x000080c0u;
+    dc.chip.regs[0x00942178u] = 0x00008040u;
+    dc.chip.regs[0x009424c0u] = 0x00008040u;
+    dc.chip.regs[0x009426a0u] = 0x004080c0u;
+    dc.chip.regs[0x00942010u] = 0x000080c2u;
+    dc.chip.regs[0x00942358u] = 0x000080c2u;
+    dc.chip.regs[0x009421f0u] = 0x000080c0u;
+    dc.chip.regs[0x00942264u] = 0x003e0000u;
+    dc.chip.regs[0x00942174u] = 0x003c0002u;
+    dc.chip.regs[0x009424bcu] = 0x003c0002u;
+    dc.chip.regs[0x00943070u] = 0x000000a8u;
+
+    auto trackedRead = [](void *ctx, uint32_t addr) -> uint32_t {
+      auto *d = static_cast<DiagChip *>(ctx);
+      ++d->readCount;
+      if ((addr >= 0x00944040u && addr <= 0x00944050u) || addr == 0x00944070u || addr == 0x00944074u)
+        d->holeRead = true;
+      return chipRead(&d->chip, addr);
+    };
+    auto trackedWrite = [](void *ctx, uint32_t addr, uint32_t val) {
+      auto *d = static_cast<DiagChip *>(ctx);
+      chipWrite(&d->chip, addr, val);
+    };
+    ChipIo ioDiag{&dc, trackedRead, trackedWrite};
+
+    RxdmaCtl88 ctl;
+    dpReadRxdmaCtl88(ioDiag, ctl);
+    CHECK(!dc.holeRead);
+    CHECK(dc.readCount == 81u);
+    CHECK(dc.chip.writes.empty());
+    for (unsigned i = 0; i < 8u; ++i) CHECK(ctl.ctl4000[i] == 0x40000000u + i);
+    for (unsigned i = 0; i < 24u; ++i) {
+      const uint32_t addr = 0x00944040u + i * 4u;
+      if (isHole(addr)) CHECK(ctl.ctl4040[i] == kRxdmaBar0HoleSentinel);
+      else if (addr == 0x00944054u) CHECK(ctl.ctl4040[i] == 0u);
+      else if (addr == 0x00944078u) CHECK(ctl.ctl4040[i] == 0x00000021u);
+      else if (addr == 0x00944090u) CHECK(ctl.ctl4040[i] == 0x00070a3fu);
+      else CHECK(ctl.ctl4040[i] == 0x40400000u + i);
+    }
+    for (unsigned i = 0; i < 32u; ++i) {
+      if (i == 14u) CHECK(ctl.ctl5500[i] == 0x00000002u);
+      else CHECK(ctl.ctl5500[i] == 0x55000000u + i);
+    }
+    for (unsigned i = 0; i < 24u; ++i) CHECK(ctl.ctl6700[i] == 0x67000000u + i);
+
+    dc.readCount = 0;
+    const RxdmaStageSnap st = dpReadRxdmaStageSnap(ioDiag);
+    CHECK(!dc.holeRead);
+    CHECK(dc.readCount == 15u);
+    CHECK(dc.chip.writes.empty());
+    CHECK(st.rx0Misc == 0x000080c0u && st.rx1Misc == 0x00008040u && st.rx3Misc == 0x00008040u);
+    CHECK(st.dst0Misc == 0x004080c0u && st.rx2Misc == 0x000080c2u && st.rx4Misc == 0x000080c2u &&
+          st.m1Rx1Misc == 0x000080c0u);
+    CHECK(st.rx0St == 0x003e0000u && st.rx1St == 0x003c0002u && st.rx3St == 0x003c0002u && st.dst0Hp == 0x000000a8u);
+    CHECK(st.ctl4054 == 0u && st.ctl4078 == 0x00000021u && st.ctl4090 == 0x00070a3fu && st.ctl5538 == 0x00000002u);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

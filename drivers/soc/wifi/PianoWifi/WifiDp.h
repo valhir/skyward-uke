@@ -1156,4 +1156,55 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   return seen;
 }
 
+// Read-only UMAC RXDMA 88-word BAR0 control snapshot (piano-wifi-rxdmadiag, matching Android Candidate C / D1 CTL_SPEC).
+// Unmapped HWIO decode holes (0x00944040..50 and 0x00944070..74) are skipped on BAR0 and filled with 0xdeadc0deu.
+constexpr uint32_t kRxdmaBar0HoleSentinel = 0xdeadc0deu;
+struct RxdmaCtl88 {
+  uint32_t ctl4000[8] = {};    // 0x00944000..0x0094401c
+  uint32_t ctl4040[24] = {};   // 0x00944040..0x0094409c (holes at [0..4] and [12..13])
+  uint32_t ctl5500[32] = {};   // 0x00945500..0x0094557c
+  uint32_t ctl6700[24] = {};   // 0x00946700..0x0094675c
+};
+
+inline bool isRxdmaCtl4040HoleIndex(unsigned idx)
+{
+  return idx < 5u || idx == 12u || idx == 13u;
+}
+
+inline void dpReadRxdmaCtl88(const ChipIo &io, RxdmaCtl88 &out)
+{
+  for (unsigned i = 0; i < 8u; ++i) out.ctl4000[i] = io.read(io.ctx, 0x00944000u + i * 4u);
+  for (unsigned i = 0; i < 24u; ++i)
+    out.ctl4040[i] = isRxdmaCtl4040HoleIndex(i) ? kRxdmaBar0HoleSentinel : io.read(io.ctx, 0x00944040u + i * 4u);
+  for (unsigned i = 0; i < 32u; ++i) out.ctl5500[i] = io.read(io.ctx, 0x00945500u + i * 4u);
+  for (unsigned i = 0; i < 24u; ++i) out.ctl6700[i] = io.read(io.ctx, 0x00946700u + i * 4u);
+}
+
+struct RxdmaStageSnap {
+  uint32_t rx0Misc = 0, rx1Misc = 0, rx3Misc = 0, dst0Misc = 0, rx2Misc = 0, rx4Misc = 0, m1Rx1Misc = 0;
+  uint32_t rx0St = 0, rx1St = 0, rx3St = 0, dst0Hp = 0;
+  uint32_t ctl4054 = 0, ctl4078 = 0, ctl4090 = 0, ctl5538 = 0;
+};
+
+inline RxdmaStageSnap dpReadRxdmaStageSnap(const ChipIo &io)
+{
+  RxdmaStageSnap s;
+  s.rx0Misc = io.read(io.ctx, 0x00942268u);
+  s.rx1Misc = io.read(io.ctx, 0x00942178u);
+  s.rx3Misc = io.read(io.ctx, 0x009424c0u);
+  s.dst0Misc = io.read(io.ctx, 0x009426a0u);
+  s.rx2Misc = io.read(io.ctx, 0x00942010u);
+  s.rx4Misc = io.read(io.ctx, 0x00942358u);
+  s.m1Rx1Misc = io.read(io.ctx, 0x009421f0u);
+  s.rx0St = io.read(io.ctx, 0x00942264u);
+  s.rx1St = io.read(io.ctx, 0x00942174u);
+  s.rx3St = io.read(io.ctx, 0x009424bcu);
+  s.dst0Hp = io.read(io.ctx, 0x00943070u);
+  s.ctl4054 = io.read(io.ctx, 0x00944054u);
+  s.ctl4078 = io.read(io.ctx, 0x00944078u);
+  s.ctl4090 = io.read(io.ctx, 0x00944090u);
+  s.ctl5538 = io.read(io.ctx, 0x00945538u);
+  return s;
+}
+
 }  // namespace pianowifi
