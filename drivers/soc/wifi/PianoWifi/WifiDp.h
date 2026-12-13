@@ -1207,4 +1207,37 @@ inline RxdmaStageSnap dpReadRxdmaStageSnap(const ChipIo &io)
   return s;
 }
 
+// Read-only UMAC / RXOLE / 0xe093 / 0xe095 18-block BAR0 snapshot matching Android Candidates H2 + H3
+// (piano-wifi-rxdmadiag bit1): 376 total words = 275 safe reads + 101 HWIO decode holes filled with 0xdeadc0deu.
+struct UmacH2H3Block {
+  const char *name;
+  uint32_t bar0;
+  uint8_t wordCount;
+  uint32_t holeMask;
+};
+
+inline constexpr UmacH2H3Block kUmacH2H3Blocks[18] = {
+    {"u_3080", 0x00903080u, 16u, 0x00000000u},    {"u_0000", 0x00900000u, 24u, 0x00000000u},
+    {"u_c000", 0x0090c000u, 8u, 0x00000000u},     {"u_f000", 0x0090f000u, 8u, 0x000000e0u},
+    {"r91_0000", 0x00910000u, 16u, 0x0000ff80u},  {"r91_3000", 0x00913000u, 16u, 0x0000ff80u},
+    {"r91_e000", 0x0091e000u, 16u, 0x0000ff00u},  {"r91_f000", 0x0091f000u, 16u, 0x00000000u},
+    {"r92_1000", 0x00921000u, 32u, 0x7e07e040u},  {"r92_1080", 0x00921080u, 32u, 0x002f0f09u},
+    {"r92_1200", 0x00921200u, 32u, 0xff002f0fu},  {"r92_4000", 0x00924000u, 32u, 0x7e07e040u},
+    {"r93_9000", 0x00939000u, 16u, 0x00000000u},  {"r93_a000", 0x0093a000u, 16u, 0x00000000u},
+    {"r93_b000", 0x0093b000u, 16u, 0x00000000u},  {"r95_4000", 0x00954000u, 32u, 0x00000000u},
+    {"r95_a500", 0x0095a500u, 32u, 0xfd0d802au},  {"r95_c000", 0x0095c000u, 16u, 0x0000802au},
+};
+inline constexpr unsigned kUmacH2H3BlockCount = sizeof(kUmacH2H3Blocks) / sizeof(kUmacH2H3Blocks[0]);
+
+inline bool isUmacH2H3Hole(const UmacH2H3Block &b, unsigned idx)
+{
+  return idx < b.wordCount && idx < 32u && ((b.holeMask >> idx) & 1u) != 0u;
+}
+
+inline void dpReadUmacH2H3Block(const ChipIo &io, const UmacH2H3Block &b, uint32_t *out)
+{
+  for (unsigned i = 0; i < b.wordCount; ++i)
+    out[i] = isUmacH2H3Hole(b, i) ? kRxdmaBar0HoleSentinel : io.read(io.ctx, b.bar0 + i * 4u);
+}
+
 }  // namespace pianowifi

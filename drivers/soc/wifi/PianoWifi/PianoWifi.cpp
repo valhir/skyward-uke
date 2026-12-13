@@ -245,9 +245,9 @@ void readArgs()
   // After wifi-4a (docs §10.24), each on by default with its A/B:
   // piano-wifi-rddm=0: no crash dump segments for the chip (WifiRddm.h);
   gArgs.rddm = bootArg("piano-wifi-rddm", 1);
-  // piano-wifi-q6dump=MASK: opt-in targeted Q6-SRAM dump inside RDDM crashReport (bit0 HRAM, bit1 rx/dst hw, bit2 region/allow, bit3 rx3buf/halmac).
+  // piano-wifi-q6dump=MASK: opt-in targeted Q6-SRAM dump inside RDDM crashReport (bit0 HRAM, bit1 rx/dst hw, bit2 region/allow, bit3 rx3buf/halmac, bit4 clkvote/clkobj).
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
-  // piano-wifi-rxdmadiag=MASK: opt-in read-only UMAC RXDMA 88-word BAR0 ctl block and post-WMI_READY RING_MISC stage timeline (bit0).
+  // piano-wifi-rxdmadiag=MASK: opt-in read-only BAR0 dumps (bit0: RXDMA 88-word ctl + stage timeline; bit1: H2/H3 18-block UMAC/RXOLE/0xe093/0xe095).
   gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
@@ -2372,6 +2372,13 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
             emitRange(mac == 0u ? "halmac0" : "halmac1", ptr & ~3u, 0x20u, false);
         }
       }
+      if (gArgs.q6dump & 16u) {
+        emitRange("clkvote", 0x014052a0u, 0x20u, false);
+        uint32_t ptr = 0;
+        if (wordsAt(0x014052a0u, &ptr, 1) && ptr >= kQ6SramBase &&
+            uint64_t(ptr & ~3u) - kQ6SramBase + 0x20u <= fileSize)
+          emitRange("clkobj", ptr & ~3u, 0x20u, false);
+      }
     }
   }
 }
@@ -3919,6 +3926,20 @@ static __attribute__((noinline)) void dumpRxdmaCtl88(const char *when)
   for (unsigned r = 0; r < 3u; ++r) emitRow(0x00946700u + r * 0x20u, &c.ctl6700[r * 8u]);
 }
 
+static __attribute__((noinline)) void dumpUmacH2H3(const char *when)
+{
+  uint32_t buf[32] = {};
+  for (unsigned i = 0; i < kUmacH2H3BlockCount; ++i) {
+    const UmacH2H3Block &b = kUmacH2H3Blocks[i];
+    dpReadUmacH2H3Block(gChipIo, b, buf);
+    for (unsigned off = 0; off < b.wordCount; off += 8u) {
+      const uint32_t *w = &buf[off];
+      note("level 6: umac h2h3 (%s) %s @%08x: %08x %08x %08x %08x %08x %08x %08x %08x",
+           when, b.name, b.bar0 + off * 4u, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+  }
+}
+
 static __attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
@@ -3973,6 +3994,7 @@ static __attribute__((noinline)) void dumpL6FailureState()
     dumpRxdmaStage("fail-state", gLink.step);
     dumpRxdmaCtl88("fail-state");
   }
+  if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("fail-state");
   note("level 6: rxdma src r2: r00=(%08x %08x) r08=(%08x %08x) r10=(%08x %08x) rx1=(%08x %08x) m1_rx1=(%08x %08x) "
        "rx0=(%08x %08x) rx3=(%08x %08x)",
        chipRead(0x00943000u), chipRead(0x00943004u), chipRead(0x00943008u), chipRead(0x0094300cu),
@@ -4185,6 +4207,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
         dumpRxdmaStage("before-scan", step);
         dumpRxdmaCtl88("before-scan");
       }
+      if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("before-scan");
       preScanSnapDone = true;
     }
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted

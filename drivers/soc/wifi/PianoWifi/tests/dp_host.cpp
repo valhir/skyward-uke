@@ -1455,6 +1455,59 @@ int main()
           st.m1Rx1Misc == 0x000080c0u);
     CHECK(st.rx0St == 0x003e0000u && st.rx1St == 0x003c0002u && st.rx3St == 0x003c0002u && st.dst0Hp == 0x000000a8u);
     CHECK(st.ctl4054 == 0u && st.ctl4078 == 0x00000021u && st.ctl4090 == 0x00070a3fu && st.ctl5538 == 0x00000002u);
+
+    // Boot 77 read-only 18-block H2+H3 UMAC/RXOLE/0xe093/0xe095 snapshot:
+    // 376 total words = 275 safe BAR0 reads + 101 skipped HWIO holes filled with kRxdmaBar0HoleSentinel.
+    DiagChip h2h3Dc;
+    CHECK(kUmacH2H3BlockCount == 18u);
+    auto isH2H3HoleAddr = [](uint32_t addr) {
+      for (unsigned bi = 0; bi < kUmacH2H3BlockCount; ++bi) {
+        const UmacH2H3Block &b = kUmacH2H3Blocks[bi];
+        if (addr >= b.bar0 && addr < b.bar0 + b.wordCount * 4u)
+          return isUmacH2H3Hole(b, (addr - b.bar0) / 4u);
+      }
+      return true;
+    };
+    unsigned expectedTotalWords = 0;
+    unsigned expectedHoles = 0;
+    for (unsigned bi = 0; bi < kUmacH2H3BlockCount; ++bi) {
+      const UmacH2H3Block &b = kUmacH2H3Blocks[bi];
+      CHECK(b.wordCount > 0u && b.wordCount <= 32u && (b.wordCount % 8u) == 0u);
+      for (unsigned i = 0; i < b.wordCount; ++i) {
+        ++expectedTotalWords;
+        if (isUmacH2H3Hole(b, i)) ++expectedHoles;
+        h2h3Dc.chip.regs[b.bar0 + i * 4u] = (b.bar0 & 0x00ffffffu) ^ (i * 0x0101u);
+      }
+    }
+    CHECK(expectedTotalWords == 376u);
+    CHECK(expectedHoles == 101u);
+
+    auto h2h3Read = [](void *ctx, uint32_t addr) -> uint32_t {
+      auto *d = static_cast<DiagChip *>(ctx);
+      ++d->readCount;
+      for (unsigned bi = 0; bi < kUmacH2H3BlockCount; ++bi) {
+        const UmacH2H3Block &b = kUmacH2H3Blocks[bi];
+        if (addr >= b.bar0 && addr < b.bar0 + b.wordCount * 4u) {
+          if (isUmacH2H3Hole(b, (addr - b.bar0) / 4u)) d->holeRead = true;
+          break;
+        }
+      }
+      return chipRead(&d->chip, addr);
+    };
+    ChipIo ioH2H3{&h2h3Dc, h2h3Read, trackedWrite};
+    for (unsigned bi = 0; bi < kUmacH2H3BlockCount; ++bi) {
+      const UmacH2H3Block &b = kUmacH2H3Blocks[bi];
+      uint32_t buf[32] = {};
+      dpReadUmacH2H3Block(ioH2H3, b, buf);
+      for (unsigned i = 0; i < b.wordCount; ++i) {
+        const uint32_t expected =
+            isH2H3HoleAddr(b.bar0 + i * 4u) ? kRxdmaBar0HoleSentinel : ((b.bar0 & 0x00ffffffu) ^ (i * 0x0101u));
+        CHECK(buf[i] == expected);
+      }
+    }
+    CHECK(!h2h3Dc.holeRead);
+    CHECK(h2h3Dc.readCount == 275u);
+    CHECK(h2h3Dc.chip.writes.empty());
   }
 
   std::free(window);

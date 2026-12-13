@@ -1359,6 +1359,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot77_umac_diag_offline"
+name = "Wi-Fi WCN7850 Boot 77 read-only H2+H3 UMAC/clkvote diagnostic patch and offline comparator"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "tools/wifi-boot77-umac-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+]
+findings = [
+  "2026-12-14, 100% offline implementation & host verification (zero adb, zero tablet reboot, zero macos_esp touch, zero KC/image packaging; default boot behavior completely unchanged unless opt-in boot-args piano-wifi-rxdmadiag=3 / piano-wifi-q6dump=27 are passed): added 18-block hole-safe kUmacH2H3Blocks table + dpReadUmacH2H3Block (376 words = 275 safe BAR0 reads + 101 0xdeadc0de HWIO holes) to WifiDp.h, wired opt-in dumpUmacH2H3 (rxdmadiag bit1 at before-scan and fail-state) and clkvote/clkobj (q6dump bit4 dumping 0x014052a0+0x20 and its dereferenced 0x20 B object including byte[+0xc]) into PianoWifi.cpp, and verified zero writes / zero hole reads / exact 275 BAR0 reads in dp_host.cpp.",
+  "Added tools/wifi-boot77-umac-compare.py (--selftest --check) cross-checking WifiDp.h::kUmacH2H3Blocks bit-for-bit against Android H2+H3 raw captures and ready to diff an authorized Boot 77 log (--log).",
+]
+next_action = [
+  "Upon explicit user authorization, build KC and execute one single read-only Boot 77 diagnostic run with piano-wifi-rxdmadiag=3 piano-wifi-q6dump=27 (restoring macos_esp afterward), then diff the captured serial log via tools/wifi-boot77-umac-compare.py --check --log.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

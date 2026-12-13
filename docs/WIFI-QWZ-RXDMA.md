@@ -1193,3 +1193,23 @@ python3 tools/wifi-rxole-h3-xref.py --selftest --check \
 - **已证实**：至此 Android 正常基线侧的 **`0xe094`、`0xe090`、`0xe091/92`（`RXOLE`）、`0xe093` 与 `0xe095`** 五大 UMAC/RXDMA 外设域，连同 `[0x014052a0]`、`0x0147f300..3c`、`rx_ring[0/1/3].hw` 及核心 Q6 ROM 窗口，均已**零重启只读采集归档并完成自检闭环**。
 - **推断**：全部 Android 对照基准与离线逆向已完全就绪；下一轮唯一值得上机的动作是**单次只读 `Boot 77` 诊断启动**，在不改变驱动收发逻辑的前提下补采 macOS 侧的 `0xe0903080..bc`、`[0x014052a0]`、`0xe091/92/93/95`，直接与 H2/H3/H1/Boot 76 一键比出唯一实机寄存器差异。
 - **仍未知**：上述 macOS 运行态 `0xe090/91/92/93/95` 与 `[0x014052a0]` 读回值（待后续授权单次 `Boot 77` 只读采集获取）。
+
+## 29. Boot 77 只读诊断扩展与离线比对器（`host-verified`，2026-12-14）
+
+> 边界：**100% 离线实现与主机自检**（零 `adb`、零平板重启、零写入 `macos_esp`、零构建 KC/镜像）。新增能力全部置于默认关闭（`0`）的只读启动参数位之后，默认开机行为零改动，实机 `Boot 77` 采样另待授权。
+
+### 29.1 只读扩展位与安全洞表设计
+
+- **`piano-wifi-rxdmadiag` bit 1（`& 2u`）**（[`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h)、[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)）：在 `before-scan` 与 `fail-state` 阶段调用只读 `dumpUmacH2H3`，按 `kUmacH2H3Blocks[18]` 逐行打印 `47` 条 8 字记录（覆盖 H2 的 4 块 `0x0090xxxx` 与 H3 的 14 块 `0x0091/92/93/95xxxx`）；总计 **`376` 字 = `275` 次安全 BAR0 读取 + `101` 个 `0xdeadc0de` 硬件洞跳过**（经 H2/H3 原厂 `.bin` 位掩码实测核验，绝不触碰未映射 HWIO）。
+- **`piano-wifi-q6dump` bit 4（`& 16u`）**（[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)）：在 RDDM `crashReport` 阶段追加转储 `clkvote`（`0x014052a0` 起 `0x20` B，满足 `rddmDumpSramRows` 32 B 对齐）并解引用 `clkobj`（`[0x014052a0] & ~3u` 起 `0x20` B，覆盖决定 `0x014c609c` 分支走向的 `byte[+0xc]`）。
+- **离线比对器**（[`tools/wifi-boot77-umac-compare.py`](../tools/wifi-boot77-umac-compare.py)）：离线校验 `WifiDp.h::kUmacH2H3Blocks` 与 H2/H3 原始抓包 1:1 对齐，并支持 `--log <boot77.log>` 全量解析 `umac h2h3` 与 `clkvote`/`clkobj` 并与 Android 逐字差分：
+
+```sh
+python3 tools/wifi-boot77-umac-compare.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_spec_report.json
+```
+
+### 29.2 已证实 / 推断 / 仍未知
+
+- **已证实**：14 组 `*_host` C++ 主机测试（含 [`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 验证 18 块、`376` 字、`275` 读、`101` 洞零误读与 `0xdeadc0de` 填充）、4 组 ASan/UBSan、全套 Wi-Fi Python 审计及比对器 `--selftest --check` 已全部离线通过。
+- **仍未知**：macOS 实机态 `0x00903080..bc`（含 `0x009030a4` bit0）、`[0x014052a0]->byte[+0xc]` 与 `0xe091/92/93/95` 运行值（待授权后执行 `piano-wifi-rxdmadiag=3 piano-wifi-q6dump=27` 单次只读 `Boot 77` 采集并用本比对器闭环）。
