@@ -37,6 +37,7 @@ namespace pianowifi {
 constexpr uint32_t kDpTclEntries = 512, kDpTxCompEntries = 1024u, kDpReoEntries = 2048, kDpReoExcEntries = 128,
                    kDpRelEntries = 16384, kDpIdleEntries = 32768;
 constexpr uint32_t kDpSw2WbmEntries = 64, kDpReoReinjectEntries = 32, kDpReoCmdEntries = 256, kDpReoStatusEntries = 2048;
+constexpr uint32_t kDpTcl4Entries = 1024, kDpFullReoExtraRings = 4;
 constexpr uint32_t kDpTxBuffers = kDpTxCompEntries - 1, kDpTxBufferBytes = 2048;
 // Linux ath12k/pci.c netif_napi_add (NAPI_POLL_WEIGHT=64) and wifi7/dp_rx.c:785.
 constexpr uint32_t kDpRxBudget = 64;
@@ -129,6 +130,9 @@ struct Dp {
   CeRing tclExtra[2];
   CeRing txCompExtra[2];
   CeRing reoExtra[kDpReoDstRings - 1];
+  CeRing tcl4, wbm2sw5;
+  CeRing reoFullExtra[kDpFullReoExtraRings];
+  bool full23 = false;
   uint8_t *linkVa = nullptr;
   uint64_t linkBus = 0;
   uint32_t linkDescs = 0;
@@ -286,12 +290,13 @@ inline bool ccCookie(uint64_t va, uint32_t *cookie)
 }  // namespace dpdetail
 
 // Every ring, the link descriptors and the transmit buffers out of the window. False when it has no room.
-inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, RxLayout layout = RxLayout::Port)
+inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, RxLayout layout = RxLayout::Port, bool full23 = false)
 {
   using namespace dpdetail;
   renew(dp);
   dp.rx = rx;
   dp.rxLayout = layout;
+  dp.full23 = full23;
   uint64_t pointersBus = 0;
   uint8_t *pointers = arenaAlloc(arena, 4 * 24, &pointersBus);
   if (!pointers) return false;
@@ -327,6 +332,19 @@ inline bool dpPlan(Dp &dp, Arena &arena, HttRx *rx, RxLayout layout = RxLayout::
     if (!plan(dp.reoExtra[i], arena, kDpReoEntries, kDpReoEntryWords, kDpReo2Sw1R0 + (i + 1) * kDpReoR0Stride,
               kDpReo2Sw1R2 + (i + 1) * kDpReoR2Stride, kDpRingIdReo2Sw1 + (i + 1), pointers, pointersBus, index))
       return false;
+  if (full23) {
+    if (!plan(dp.tcl4, arena, kDpTcl4Entries, kDpTclEntryWords, kDpTcl1R0 + 3 * kDpTclR0Stride,
+              kDpTcl1R2 + 3 * kDpTclR2Stride, 0, pointers, pointersBus, index) ||
+        !plan(dp.wbm2sw5, arena, kDpTxCompEntries, kDpWbmEntryWords, kDpWbm2Sw0R0 + 5 * kDpWbm2SwR0Stride,
+              kDpWbm2Sw0R2 + 5 * kDpWbm2SwR2Stride, kDpRingIdWbm2Sw0 + 5, pointers, pointersBus, index))
+      return false;
+    for (uint32_t i = 0; i < kDpFullReoExtraRings; ++i)
+      if (!plan(dp.reoFullExtra[i], arena, kDpReoEntries, kDpReoEntryWords,
+                kDpReo2Sw1R0 + (kDpReoDstRings + i) * kDpReoR0Stride,
+                kDpReo2Sw1R2 + (kDpReoDstRings + i) * kDpReoR2Stride, kDpRingIdReo2Sw1 + kDpReoDstRings + i,
+                pointers, pointersBus, index))
+        return false;
+  }
   dp.linkDescs = kDpIdleEntries - 1;
   dp.linkVa = arenaAlloc(arena, dp.linkDescs * kDpLinkDescBytes, &dp.linkBus);   // 128-byte aligned (the arena's rule)
   if (!dp.linkVa) return false;
@@ -384,6 +402,11 @@ inline void dpBindShadow(Dp &dp, const uint32_t *shadow, unsigned count)
   for (CeRing &r : dp.reoExtra) bindDst(r);
   bindDst(dp.reoExc);
   bindDst(dp.reoStatus);
+  if (dp.full23) {
+    bindSrc(dp.tcl4);
+    bindDst(dp.wbm2sw5);
+    for (CeRing &r : dp.reoFullExtra) bindDst(r);
+  }
 }
 
 // The register blocks dpProgramRange writes, in two phases matching ath12k:
@@ -443,8 +466,10 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
   case kDpBlockProbe: return DpBlockRange{kDpReoGenEnable, kDpIdleLinkR0 + kRingMisc, 0};
   case kDpBlockIdle: return ring(dp.idle, true);
   case kDpBlockSw2Wbm: return ring(dp.sw2wbm, true);
-  case kDpBlockTcl: return DpBlockRange{dp.tcl.r0, dp.tclExtra[1].r0 + kSrcRingConsumerInt1, dp.tcl.r2};
-  case kDpBlockTxComp: return DpBlockRange{dp.txComp.r0, dp.txCompExtra[1].r0 + kDstRingProducerInt, dp.txComp.r2};
+  case kDpBlockTcl:
+    return DpBlockRange{dp.tcl.r0, (dp.full23 ? dp.tcl4.r0 : dp.tclExtra[1].r0) + kSrcRingConsumerInt1, dp.tcl.r2};
+  case kDpBlockTxComp:
+    return DpBlockRange{dp.txComp.r0, (dp.full23 ? dp.wbm2sw5.r0 : dp.txCompExtra[1].r0) + kDstRingProducerInt, dp.txComp.r2};
   case kDpBlockReoReinject: return ring(dp.reoReinject, true);
   case kDpBlockRel: return ring(dp.rel3, false);
   case kDpBlockReoExc: return ring(dp.reoExc, false);
@@ -454,7 +479,9 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
     return DpBlockRange{kDpReoGenEnable,
                         dp.stockMmio ? kDpTclMiscCtrl6C0 : (kDpTclDscpTidMap + kDpDscpTidTables * kDpDscpTidTblBytes), 0};
   case kDpBlockCc: return DpBlockRange{kDpWbmSwCookieCfg0, kDpReoSwCookieCfg1, 0};
-  case kDpBlockReo: return DpBlockRange{dp.reo.r0, dp.reoExtra[2].r0 + kDstRingProducerInt, dp.reo.r2};
+  case kDpBlockReo:
+    return DpBlockRange{dp.reo.r0, (dp.full23 ? dp.reoFullExtra[kDpFullReoExtraRings - 1].r0 : dp.reoExtra[2].r0) + kDstRingProducerInt,
+                        dp.reo.r2};
   default: return DpBlockRange{};
   }
 }
@@ -488,10 +515,12 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
     case kDpBlockTcl:
       program(dp, io, dp.tcl, true);
       for (CeRing &r : dp.tclExtra) program(dp, io, r, true);
+      if (dp.full23) program(dp, io, dp.tcl4, true);
       break;
     case kDpBlockTxComp:
       program(dp, io, dp.txComp, false);
       for (CeRing &r : dp.txCompExtra) program(dp, io, r, false);
+      if (dp.full23) program(dp, io, dp.wbm2sw5, false);
       break;
     case kDpBlockReoReinject: program(dp, io, dp.reoReinject, true); break;
     case kDpBlockRel: program(dp, io, dp.rel3, false); break;
@@ -576,6 +605,8 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
       renew(dp.rxHistory);
       program(dp, io, dp.reo, false);
       for (CeRing &r : dp.reoExtra) program(dp, io, r, false);
+      if (dp.full23)
+        for (CeRing &r : dp.reoFullExtra) program(dp, io, r, false);
       break;
     default: break;
     }

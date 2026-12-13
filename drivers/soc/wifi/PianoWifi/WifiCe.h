@@ -54,6 +54,8 @@ struct CeBuffer {
 };
 
 constexpr unsigned kCeRxBuffersMax = 64;          // the largest destination ring of kCeHostPipes, less the elements left free
+constexpr unsigned kCeSrcSlotsMax = 256;          // supports opt-in CE4_SRC=256 (piano-wifi-dp-full23=1)
+constexpr uint32_t kCe4FullSrcEntries = 256;      // matches QMI kCePipes[4].entries and Android CE4_SRC
 
 struct CePipe {
   uint8_t pipe = 0;
@@ -62,7 +64,7 @@ struct CePipe {
   CeBuffer rx[kCeRxBuffersMax];
   uint32_t rxCount = 0;
   uint32_t slot[kCeRxBuffersMax + kCeDstKeepFree] = {};   // destination ring slot -> which buffer sits in it
-  uint32_t txSlot[kCeSendBuffers * 4] = {};              // source ring slot -> which send buffer sits in it
+  uint32_t txSlot[kCeSrcSlotsMax] = {};                 // source ring slot -> which send buffer sits in it
 };
 
 struct Ce {
@@ -206,12 +208,14 @@ inline uint32_t freeEntries(const CeRing &r)
 }  // namespace cedetail
 
 // The rings, the buffers and the block of pointers out of the arena. False when the arena has no room for all of it.
-inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
+inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6, bool ce4Full256 = false)
 {
   using namespace cedetail;
   uint32_t rings = 0;
-  for (const CeHostPipe &p : kCeHostPipes)
-    if (pipeMask & (1u << p.pipe)) rings += (p.srcEntries ? 1u : 0u) + (p.dstEntries ? 2u : 0u);
+  for (const CeHostPipe &p : kCeHostPipes) {
+    const uint32_t srcEntries = (ce4Full256 && p.pipe == 4) ? kCe4FullSrcEntries : p.srcEntries;
+    if (pipeMask & (1u << p.pipe)) rings += (srcEntries ? 1u : 0u) + (p.dstEntries ? 2u : 0u);
+  }
   uint64_t pointersBus = 0;
   uint8_t *pointers = arenaAlloc(arena, 4 * rings, &pointersBus);   // the chip's own pointers, in one block of its own
   if (!pointers) return false;
@@ -224,9 +228,10 @@ inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
     if (!(pipeMask & (1u << want.pipe))) continue;   // a pipe this level does not use: no ring, no register written
     const uint32_t srcUnit = kUnitCe0Src + want.pipe * kCeUnitStride;
     const uint32_t dstUnit = kUnitCe0Dst + want.pipe * kCeUnitStride;
-    if (want.srcEntries) {
-      if (want.srcEntries > sizeof pipe.txSlot / sizeof pipe.txSlot[0]) return false;
-      if (!planRing(pipe.src, arena, want.srcEntries, kCeSrcDescWords, srcUnit, srcUnit + kCeR2Hp,
+    const uint32_t srcEntries = (ce4Full256 && want.pipe == 4) ? kCe4FullSrcEntries : want.srcEntries;
+    if (srcEntries) {
+      if (srcEntries > sizeof pipe.txSlot / sizeof pipe.txSlot[0]) return false;
+      if (!planRing(pipe.src, arena, srcEntries, kCeSrcDescWords, srcUnit, srcUnit + kCeR2Hp,
                     kRingIdCe0Src + want.pipe, pointers, pointersBus, pointerIndex))
         return false;
       pipe.hasSrc = true;

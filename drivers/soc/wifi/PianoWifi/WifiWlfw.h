@@ -279,6 +279,11 @@ struct WlfwClient {
   unsigned requests = 0, responses = 0, indications = 0, segments = 0, unexpected = 0;
   uint32_t shadowCount = 0;
   uint32_t shadowRegisters[kShadowRegisters] = {};
+  bool athdiagActive = false, athdiagDone = false;
+  uint16_t athdiagTxn = 0;
+  int athdiagStatus = 0;
+  uint8_t *athdiagOut = nullptr;
+  uint32_t athdiagCap = 0, athdiagGot = 0;
 };
 
 namespace wlfwdetail {
@@ -478,6 +483,8 @@ inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
 // Offline/diagnostic QMI read message (WLFW_ATHDIAG_READ_REQ_V01 / RESP_V01). Not wired into the live bringup path yet.
 constexpr uint16_t kWlfwAthdiagRead = 0x0030;
 constexpr uint32_t kWlfwAthdiagMax = kWlfwMaxDataBytes;
+constexpr uint32_t kWlfwAthdiagMemHwio = 0x0cu;
+constexpr uint32_t kWlfwAthdiagMemRawVa = 0x25u;
 
 inline bool wlfwBuildAthdiagRead(QmiWriter &w, uint32_t offset, uint32_t memType, uint32_t length)
 {
@@ -506,6 +513,42 @@ inline int wlfwParseAthdiagReadResp(const QmiMessage &m, uint8_t *out, uint32_t 
   for (uint32_t i = 0; i < len; ++i) out[i] = at[2 + i];
   if (got) *got = len;
   return 0;
+}
+
+inline void wlfwCancelAthdiagRead(WlfwClient &c)
+{
+  c.athdiagActive = false;
+  c.athdiagDone = false;
+  c.athdiagOut = nullptr;
+  c.athdiagCap = 0;
+  c.athdiagGot = 0;
+}
+
+// Sends a post-kWlfwStepDone synchronous QMI 0x0030 read without disturbing WlfwClient state/error.
+inline bool wlfwStartAthdiagRead(WlfwClient &c, uint32_t offset, uint32_t memType, uint32_t length, uint8_t *out,
+                                 uint32_t capacity)
+{
+  if (c.step != kWlfwStepDone || c.athdiagActive || !out || !length || length > capacity || length > kWlfwAthdiagMax ||
+      (offset & 3u) != 0 || !c.io.claim || !c.io.send)
+    return false;
+  uint32_t cap = 0;
+  uint8_t *buf = c.io.claim(c.io.ctx, &cap);
+  if (!buf || !cap) return false;
+  if (!++c.transaction) c.transaction = 1;
+  QmiWriter w;
+  qmiBegin(w, buf, cap, kQmiRequest, c.transaction, kWlfwAthdiagRead);
+  if (!wlfwBuildAthdiagRead(w, offset, memType, length)) return false;
+  const uint32_t len = qmiEnd(w);
+  if (!len || c.io.send(c.io.ctx, buf, len)) return false;
+  c.athdiagActive = true;
+  c.athdiagDone = false;
+  c.athdiagTxn = c.transaction;
+  c.athdiagStatus = 0;
+  c.athdiagOut = out;
+  c.athdiagCap = capacity;
+  c.athdiagGot = 0;
+  ++c.requests;
+  return true;
 }
 
 // Starts the exchange: the step machine's first request. One exchange per boot (a restart would mean a firmware that has been
@@ -806,7 +849,18 @@ inline int wlfwReceive(WlfwClient &c, const uint8_t *data, uint32_t length)
 {
   using namespace wlfwdetail;
   QmiMessage m;
-  if (c.step == kWlfwStepStopped || c.step == kWlfwStepDone) return c.step;
+  if (c.step == kWlfwStepStopped) return c.step;
+  if (c.step == kWlfwStepDone) {
+    if (!c.athdiagActive) return c.step;
+    if (!qmiParse(data, length, m)) return c.step;
+    if (m.type == kQmiResponse && m.message == kWlfwAthdiagRead && m.transaction == c.athdiagTxn) {
+      ++c.responses;
+      c.athdiagStatus = wlfwParseAthdiagReadResp(m, c.athdiagOut, c.athdiagCap, &c.athdiagGot);
+      c.athdiagActive = false;
+      c.athdiagDone = true;
+    }
+    return c.step;
+  }
   if (!qmiParse(data, length, m)) {
     fail(c, kWlfwErrMessage);
     return c.step;

@@ -1266,6 +1266,19 @@ static void testRings()
   CHECK(claims == kCeSendBuffers);     // our own send buffers run out before pipe 0's sixteen elements do
   CHECK(full.ce.refused >= 1);
 
+  // Opt-in CE4_SRC=256 (piano-wifi-dp-full23=1) vs default 32 entries.
+  {
+    Host hCe4;
+    arenaInit(hCe4.arena, hCe4.device.memory.data(), kBusBase, uint32_t(hCe4.device.memory.size()));
+    CHECK(cePlan(hCe4.ce, hCe4.arena, kCePipeMaskWithHtt, true));
+    CHECK(hCe4.ce.pipes[kCePipeHttOut].src.entries == 256u);
+    ceProgram(hCe4.ce, hCe4.device.io());
+    Device::Ring ce4 = hCe4.device.ring(kUnitCe0Src + 4u * kCeUnitStride, kUnitCe0Src + 4u * kCeUnitStride + kCeR2Hp, true);
+    CHECK(ce4.entries == 256u && ce4.words == kCeSrcDescWords && ce4.enabled);
+    CHECK((hCe4.device.regs[kUnitCe0Src + 4u * kCeUnitStride + kRingBaseMsb] & ~0xffu) == 0x40000u);
+    CHECK(h.ce.pipes[kCePipeHttOut].src.entries == 32u);
+  }
+
   // The teardown disables every ring.
   ceStop(h.ce, h.device.io());
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {

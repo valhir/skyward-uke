@@ -368,6 +368,9 @@ struct Firmware {
   std::vector<uint32_t> regionSizes;
   unsigned memRequests = 0, respondEmpty = 0;
   std::vector<uint32_t> shadow;
+  uint32_t athdiagReqCount = 0, athdiagReqOff = 0, athdiagReqMt = 0, athdiagReqLen = 0;
+  std::vector<uint8_t> athdiagPayload;
+  uint16_t athdiagFailErr = 0;
   unsigned pipes = 0, services = 0;
   uint32_t mode = 0xffffffffu;
   uint8_t expectedCalDone = 0;
@@ -850,6 +853,29 @@ struct Firmware {
       CHECK(mode == kFirmwareModeNormal);
       respond(m.transaction, m.message, kQmiResultSuccess, 0);
       ready = true;
+      return;
+    }
+    case kWlfwAthdiagRead: {
+      ++athdiagReqCount;
+      CHECK(qmiReadU32(m, 0x01, &athdiagReqOff));
+      CHECK(qmiReadU32(m, 0x02, &athdiagReqMt));
+      CHECK(qmiReadU32(m, 0x03, &athdiagReqLen));
+      uint8_t resp[kWlfwAthdiagMax + 64];
+      QmiWriter rw;
+      qmiBegin(rw, resp, sizeof resp, kQmiResponse, m.transaction, m.message);
+      qmiTlvBegin(rw, kQmiTlvResult);
+      qmiLe(rw, athdiagFailErr ? 1u : kQmiResultSuccess, 2);
+      qmiLe(rw, athdiagFailErr, 2);
+      qmiTlvEnd(rw);
+      if (!athdiagFailErr) {
+        qmiTlvBegin(rw, 0x10);
+        qmiLe(rw, uint32_t(athdiagPayload.size()), 2);
+        if (!athdiagPayload.empty()) qmiRaw(rw, athdiagPayload.data(), uint32_t(athdiagPayload.size()));
+        qmiTlvEnd(rw);
+      }
+      const uint32_t respLen = qmiEnd(rw);
+      CHECK(respLen != 0);
+      reply(resp, respLen);
       return;
     }
     default:
@@ -2544,6 +2570,62 @@ static void testAthdiag()
   const int rcTooBig = parseResp(buf, qmiEnd(w), bigOut, sizeof bigOut, &got);
   CHECK(rcTooBig == rcCap && rcTooBig != rcNoResult && rcTooBig != rcFailedResult && rcTooBig != rcNoData &&
         rcTooBig != rcShortHdr);
+
+  // Post-kWlfwStepDone synchronous QMI 0x0030 peek round-trip via wlfwStartAthdiagRead / wlfwReceive / wlfwCancelAthdiagRead.
+  {
+    Host h;
+    h.bring();
+    uint8_t readBuf[128] = {};
+    // Rejected before kWlfwStepDone without altering client state.
+    CHECK(!wlfwStartAthdiagRead(h.client, 0x00943000u, kWlfwAthdiagMemHwio, 128u, readBuf, sizeof readBuf));
+    CHECK(h.client.step == kWlfwStepIdle && h.client.error == kWlfwErrNone);
+
+    CHECK(wlfwStart(h.client, ioOf(h), 1, 1));
+    CHECK(h.run() == kWlfwStepDone && wlfwFinished(h.client));
+
+    // Reject unaligned offset, zero length, oversized capacity, and oversized max length cleanly.
+    CHECK(!wlfwStartAthdiagRead(h.client, 0x00943002u, kWlfwAthdiagMemHwio, 16u, readBuf, sizeof readBuf));
+    CHECK(!wlfwStartAthdiagRead(h.client, 0x00943000u, kWlfwAthdiagMemHwio, 0u, readBuf, sizeof readBuf));
+    CHECK(!wlfwStartAthdiagRead(h.client, 0x00943000u, kWlfwAthdiagMemHwio, 128u, readBuf, 64u));
+    CHECK(wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
+
+    // Unrelated QMI message while athdiagActive == false is a no-op on kWlfwStepDone.
+    qmiBegin(w, buf, sizeof buf, kQmiResponse, 0x0099, kWlfwAthdiagRead);
+    qmiTlvBegin(w, kQmiTlvResult);
+    qmiLe(w, 0, 2);
+    qmiLe(w, 0, 2);
+    qmiTlvEnd(w);
+    CHECK(wlfwReceive(h.client, buf, qmiEnd(w)) == kWlfwStepDone && !h.client.athdiagActive && !h.client.athdiagDone);
+
+    // End-to-end IPCR/QRTR QMI 0x0030 read: mem_type=0x0c, offset=0x00943000, len=128.
+    h.firmware.athdiagPayload.resize(128u);
+    for (unsigned i = 0; i < 128u; ++i) h.firmware.athdiagPayload[i] = uint8_t(0x10 + (i ^ 0x55));
+    CHECK(wlfwStartAthdiagRead(h.client, 0x00943000u, kWlfwAthdiagMemHwio, 128u, readBuf, sizeof readBuf));
+    CHECK(h.client.athdiagActive && !h.client.athdiagDone);
+    // Reject concurrent read while active.
+    CHECK(!wlfwStartAthdiagRead(h.client, 0x0147f300u, kWlfwAthdiagMemRawVa, 64u, readBuf, sizeof readBuf));
+
+    // Pump transport turns until simulated firmware responds on IPCR/QRTR.
+    for (unsigned t = 0; t < 16u && !h.client.athdiagDone; ++t) h.turn();
+    CHECK(h.firmware.athdiagReqCount == 1u && h.firmware.athdiagReqOff == 0x00943000u &&
+          h.firmware.athdiagReqMt == kWlfwAthdiagMemHwio && h.firmware.athdiagReqLen == 128u);
+    CHECK(!h.client.athdiagActive && h.client.athdiagDone && h.client.athdiagStatus == 0 && h.client.athdiagGot == 128u);
+    CHECK(std::memcmp(readBuf, h.firmware.athdiagPayload.data(), 128u) == 0);
+    CHECK(wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
+
+    // Cancel resets state cleanly, and non-zero firmware QMI result reports negative status without killing WlfwClient.
+    CHECK(wlfwStartAthdiagRead(h.client, 0x0147f300u, kWlfwAthdiagMemRawVa, 64u, readBuf, 64u));
+    wlfwCancelAthdiagRead(h.client);
+    CHECK(!h.client.athdiagActive && !h.client.athdiagDone);
+
+    h.firmware.athdiagFailErr = 13;
+    CHECK(wlfwStartAthdiagRead(h.client, 0x0147f300u, kWlfwAthdiagMemRawVa, 64u, readBuf, 64u));
+    for (unsigned t = 0; t < 16u && !h.client.athdiagDone; ++t) h.turn();
+    CHECK(h.firmware.athdiagReqMt == kWlfwAthdiagMemRawVa && h.firmware.athdiagReqOff == 0x0147f300u &&
+          h.firmware.athdiagReqLen == 64u);
+    CHECK(!h.client.athdiagActive && h.client.athdiagDone && h.client.athdiagStatus == -2 && h.client.athdiagGot == 0u);
+    CHECK(wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
+  }
 }
 
 static void testRddmSramRows()

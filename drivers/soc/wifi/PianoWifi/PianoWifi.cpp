@@ -137,7 +137,7 @@ struct Args {
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, ctxearly, ras;
-  uint32_t rddm, q6dump, rxdmaDiag, defer, wake;
+  uint32_t rddm, q6dump, rxdmaDiag, q6peek, dpFull23, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
@@ -249,6 +249,10 @@ void readArgs()
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
   // piano-wifi-rxdmadiag=MASK: opt-in read-only BAR0 dumps (bit0: RXDMA 88-word ctl + stage timeline; bit1: H2/H3 18-block UMAC/RXOLE/0xe093/0xe095; bit2: H2-rem/WBM/WMAC-RXPCU 17-block snapshot).
   gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
+  // piano-wifi-q6peek=1: opt-in synchronous QMI 0x0030 snapshots (Q6 0xe0943000 128 B mt=0x0c + 0x0147f300 64 B mt=0x25).
+  gArgs.q6peek = bootArg("piano-wifi-q6peek", 0);
+  // piano-wifi-dp-full23=1: opt-in 23-ring host DP init (+TCL4/WBM2SW5/REO2SW5..8) and CE4_SRC=256 alignment.
+  gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("piano-wifi-defer", 1);
@@ -3672,7 +3676,7 @@ static __attribute__((noinline)) void level6DpPhase1()
   }
   const uint32_t before = gArena.used;
   const RxLayout layout = rxLayoutForSelectionMode(HttRxSelMode(gArgs.l6rxsel));
-  gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout);
+  gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout, gArgs.dpFull23 != 0);
   if (gDpPlanned) {
     gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
     gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
@@ -3680,11 +3684,11 @@ static __attribute__((noinline)) void level6DpPhase1()
   }
   const uint32_t last = gArgs.l8blocks < uint32_t(kDpBlockReoSetup) ? gArgs.l8blocks : uint32_t(kDpBlockReoSetup);
   gSyncNotes = 1;
-  note("level 6: DP phase 1 %s (%u bytes of the window; %u of %u used); shadow %u cmem valid %u (%#x, %u B) hwcc %u spt %u; "
-       "blocks 0-%u",
+  note("level 6: DP phase 1 %s (%u bytes of the window; %u of %u used); full23 %u shadow %u cmem valid %u (%#x, %u B) "
+       "hwcc %u spt %u; blocks 0-%u",
        gDpPlanned ? "planned" : "NOT planned: the window has no room for them", gArena.used - before, gArena.used,
-       gArena.bytes, gClient.shadowCount, gDp.cmemValid ? 1u : 0u, gDp.cmemBase, gDp.cmemSize, gDp.hwCcWanted ? 1u : 0u,
-       gDp.sptFilled, last);
+       gArena.bytes, gArgs.dpFull23, gClient.shadowCount, gDp.cmemValid ? 1u : 0u, gDp.cmemBase, gDp.cmemSize,
+       gDp.hwCcWanted ? 1u : 0u, gDp.sptFilled, last);
   if (gDpPlanned) {
     dpProgramRange(gDp, gChipIo, 0, last, dpTraceBlock);
     note("level 6: DP phase 1 done: %u/%u blocks, %u writes; REO1_GEN_ENABLE %#x idle misc %#x", gDp.blocksDone, kDpBlocks,
@@ -3759,7 +3763,7 @@ void level8Program(const char *where)
   }
   const uint32_t before = gArena.used;
   const RxLayout layout = rxLayoutForSelectionMode(HttRxSelMode(gArgs.l6rxsel));
-  gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout);
+  gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout, gArgs.dpFull23 != 0);
   if (gDpPlanned) {
     gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
     gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
@@ -3950,6 +3954,70 @@ static __attribute__((noinline)) void dumpBoot78H4(const char *when)
   dumpUmacBlockTable("h4 diag", kBoot78H4Blocks, kBoot78H4BlockCount, when);
 }
 
+static __attribute__((noinline)) bool q6PeekRead(uint32_t offset, uint32_t memType, uint32_t length, uint8_t *out,
+                                                 uint32_t *got, int *rcOut, uint32_t timeoutMs = 250)
+{
+  if (got) *got = 0;
+  if (rcOut) *rcOut = -9;
+  if (gChipDead || !wlfwFinished(gClient) || mhiHealth(gMhiIo, gBoot.bhi).dead()) return false;
+  if (!wlfwStartAthdiagRead(gClient, offset, memType, length, out, length)) {
+    if (rcOut) *rcOut = -8;
+    return false;
+  }
+  const uint64_t deadline = nowMs() + timeoutMs;
+  while (!gClient.athdiagDone && nowMs() < deadline && !levelLate()) {
+    bool stop = false;
+    pump(stop);
+    if (stop) {
+      wlfwCancelAthdiagRead(gClient);
+      if (rcOut) *rcOut = -10;
+      return false;
+    }
+    if (!gClient.athdiagDone) IOSleep(2);
+  }
+  if (!gClient.athdiagDone) {
+    wlfwCancelAthdiagRead(gClient);
+    if (rcOut) *rcOut = -11;
+    return false;
+  }
+  if (got) *got = gClient.athdiagGot;
+  if (rcOut) *rcOut = gClient.athdiagStatus;
+  return gClient.athdiagStatus == 0 && gClient.athdiagGot == length;
+}
+
+static __attribute__((noinline)) void dumpQ6Peek(const char *when)
+{
+  if (!gArgs.q6peek || gChipDead) return;
+  uint8_t r2Buf[128] = {}, tpBuf[64] = {};
+  uint32_t r2Got = 0, tpGot = 0;
+  int r2Rc = 0, tpRc = 0;
+  auto readAndDump = [&](const char *tag, uint32_t mt, uint32_t off, uint32_t dispBase, uint8_t *buf, uint32_t len,
+                         uint32_t *got, int *rc) {
+    const uint64_t t0 = nowMs();
+    const bool ok = q6PeekRead(off, mt, len, buf, got, rc);
+    note("level 6: q6peek %s %s (mt=%#04x off=%08x len=%u): rc=%d got=%u elapsed=%llu ms", when, tag, mt, off, len,
+         *rc, *got, (unsigned long long)(nowMs() - t0));
+    if (!ok) return false;
+    for (uint32_t p = 0; p < len; p += 32u) {
+      uint32_t w[8] = {};
+      for (unsigned k = 0; k < 8u && p + k * 4u + 4u <= len; ++k)
+        w[k] = dpdetail::get32(buf + p + k * 4u);
+      note("level 6: q6peek %s %s @%08x: %08x %08x %08x %08x %08x %08x %08x %08x", when, tag, dispBase + p,
+           w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    return true;
+  };
+  const bool okR2 = readAndDump("r2", kWlfwAthdiagMemHwio, 0x00943000u, 0xe0943000u, r2Buf, sizeof r2Buf, &r2Got, &r2Rc);
+  const bool okTp = readAndDump("tp", kWlfwAthdiagMemRawVa, 0x0147f300u, 0x0147f300u, tpBuf, sizeof tpBuf, &tpGot, &tpRc);
+  if (okR2 && okTp) {
+    auto wr = [&](const uint8_t *b, unsigned idx) { return dpdetail::get32(b + idx * 4u); };
+    note("level 6: q6peek %s summary: r2(rx1=%08x/%08x rx0=%08x/%08x rx3=%08x/%08x dst0=%08x/%08x) "
+         "tp(rx0=%08x rx1=%08x rx3=%08x dst0_hp=%08x)",
+         when, wr(r2Buf, 6), wr(r2Buf, 7), wr(r2Buf, 10), wr(r2Buf, 11), wr(r2Buf, 20), wr(r2Buf, 21),
+         wr(r2Buf, 28), wr(r2Buf, 29), wr(tpBuf, 3), wr(tpBuf, 6), wr(tpBuf, 7), wr(tpBuf, 8));
+  }
+}
+
 static __attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
@@ -4006,6 +4074,7 @@ static __attribute__((noinline)) void dumpL6FailureState()
   }
   if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("fail-state");
   if (gArgs.rxdmaDiag & 4u) dumpBoot78H4("fail-state");
+  if (gArgs.q6peek) dumpQ6Peek("fail-state");
   note("level 6: rxdma src r2: r00=(%08x %08x) r08=(%08x %08x) r10=(%08x %08x) rx1=(%08x %08x) m1_rx1=(%08x %08x) "
        "rx0=(%08x %08x) rx3=(%08x %08x)",
        chipRead(0x00943000u), chipRead(0x00943004u), chipRead(0x00943008u), chipRead(0x0094300cu),
@@ -4048,7 +4117,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   // and their buffers come out of the window and are filled before anything is announced. A window without room for them
   // only leaves them out.
   const bool wantRx = (gArgs.l6pre & kPreRxRings) != 0;
-  if (!cePlan(gCe, gArena, wantRx ? kCePipeMaskWithHtt : kCePipeMaskLevel6)) {
+  if (!cePlan(gCe, gArena, wantRx ? kCePipeMaskWithHtt : kCePipeMaskLevel6, gArgs.dpFull23 != 0)) {
     stage(-600, "level 6: the DMA window has no room for the copy engine's rings and buffers");
     safeOff(gHw, power, opt);
     return -1;
@@ -4073,9 +4142,9 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   ceProgram(gCe, gChipIo);
   unsigned posted = 0;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) posted += cePostRx(gCe, gChipIo, i);
-  note("level 6: %u pipes: 0, 1, 2, 3%s and %u; %u receive buffers posted, %u register writes (shadow %u)",
-       wantRx ? 6u : 5u, wantRx ? ", 4," : "", kCeHostPipes[kCePipeDiagIn].pipe, posted, gCe.writes,
-       gClient.shadowCount);
+  note("level 6: %u pipes: 0, 1, 2, 3%s and %u; ce4=%u, %u receive buffers posted, %u register writes (shadow %u)",
+       wantRx ? 6u : 5u, wantRx ? ", 4," : "", kCeHostPipes[kCePipeDiagIn].pipe,
+       gCe.pipes[kCePipeHttOut].src.entries, posted, gCe.writes, gClient.shadowCount);
   gDpPlanned = false;
   if (gArgs.l6dp || (gArgs.level >= 8 && gHttPlanned && (gArgs.l8 & kL8Rings))) level6DpPhase1();
   LinkOptions options;
@@ -4220,6 +4289,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       }
       if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("before-scan");
       if (gArgs.rxdmaDiag & 4u) dumpBoot78H4("before-scan");
+      if (gArgs.q6peek) dumpQ6Peek("before-scan");
       preScanSnapDone = true;
     }
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
@@ -4474,6 +4544,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       dumpRxdmaStage("after-scan", gLink.step);
       dumpRxdmaCtl88("after-scan");
     }
+    if (gArgs.q6peek) dumpQ6Peek("after-scan");
   }
   // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
   if (!handOff) {
@@ -7950,6 +8021,8 @@ bool PianoWifi::start(IOService *provider)
          gArgs.rddm, gArgs.defer, gArgs.wake, gArgs.deadlineMs);
   if (gArgs.q6dump) note("options: q6dump %#x", gArgs.q6dump);
   if (gArgs.rxdmaDiag) note("options: rxdmadiag %#x", gArgs.rxdmaDiag);
+  if (gArgs.q6peek) note("options: q6peek %#x", gArgs.q6peek);
+  if (gArgs.dpFull23) note("options: dp-full23 %u", gArgs.dpFull23);
   if (gArgs.level > 8) note("piano-wifi=%u: levels above 8 are not implemented; running up to level 8", gArgs.level);
   note("level 1: loads only, nothing written%s", (gArgs.spmi || gArgs.level >= 2) ? "; SPMI observer read commands for the PMIC part"
                                                                                : "");

@@ -1566,6 +1566,62 @@ int main()
     CHECK(h4Dc.chip.writes.empty());
   }
 
+  // ---- opt-in piano-wifi-dp-full23=1 (+TCL4, WBM2SW5, REO2SW5..8 -> 23 host DP rings) vs default 17 rings
+  {
+    uint32_t shadows[kShadowRegisters] = {};
+    const unsigned shadowCount = shadowList(shadows, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount);
+    CHECK(shadowCount == kShadowRingsPlannedTotal);
+
+    // Default (full23=false): TCL4, WBM2SW5, REO2SW5..8 must remain untouched.
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx, RxLayout::Port, false));
+    CHECK(!dp.full23);
+    Chip cDef;
+    ChipIo ioDef{&cDef, chipRead, chipWrite};
+    dpBindShadow(dp, shadows, shadowCount);
+    dpProgram(dp, ioDef);
+    CHECK(!written(cDef, 0x00a44a68u) && !written(cDef, 0x00a46018u));
+    CHECK(!written(cDef, 0x00a35060u) && !written(cDef, 0x00a370f0u));
+    for (uint32_t i = 0; i < 4u; ++i)
+      CHECK(!written(cDef, 0x00a386c4u + i * 0x78u) && !written(cDef, 0x00a3b068u + i * 8u));
+
+    // Opt-in full23=true: TCL4 (1024), WBM2SW5 (1024, rid 133), REO2SW5..8 (2048, rid 5..8) + block ranges + shadows.
+    arena.used = 0;
+    CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx, RxLayout::Port, true));
+    CHECK(dp.full23);
+    dpBindShadow(dp, shadows, shadowCount);
+    CHECK(dp.tcl4.shadowReg != 0 && dp.wbm2sw5.shadowReg != 0);
+    for (const CeRing &r : dp.reoFullExtra) CHECK(r.shadowReg != 0);
+    Chip cFull;
+    ChipIo ioFull{&cFull, chipRead, chipWrite};
+    dpProgram(dp, ioFull);
+
+    CHECK(dpBlockRange(dp, kDpBlockTcl).last == 0x00a44a68u + kSrcRingConsumerInt1);
+    CHECK(dpBlockRange(dp, kDpBlockTxComp).last == 0x00a35060u + kDstRingProducerInt);
+    CHECK(dpBlockRange(dp, kDpBlockReo).last == 0x00a3882cu + kDstRingProducerInt);
+
+    CHECK(cFull.regs[0x00a44a68u] == uint32_t(dp.tcl4.bus));
+    CHECK(cFull.regs[0x00a44a68u + kRingBaseMsb] == (uint32_t(dp.tcl4.bus >> 32) | 0x200000u));
+    CHECK(cFull.regs[0x00a44a68u + kRingId] == 8u);
+    CHECK(cFull.regs[0x00a44a68u + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable));
+    CHECK(cFull.regs[0x00a44a68u + kSrcRingTpAddrLo] == uint32_t(dp.tcl4.theirsBus));
+
+    CHECK(cFull.regs[0x00a35060u] == uint32_t(dp.wbm2sw5.bus));
+    CHECK(cFull.regs[0x00a35060u + kRingBaseMsb] == (uint32_t(dp.wbm2sw5.bus >> 32) | 0x200000u));
+    CHECK(cFull.regs[0x00a35060u + kRingId] == (8u | (133u << kRingIdRingIdShift)));
+    CHECK(cFull.regs[0x00a35060u + kRingMisc] == kRingMiscEnable);
+    CHECK(cFull.regs[0x00a35060u + kDstRingHpAddrLo] == uint32_t(dp.wbm2sw5.theirsBus));
+
+    for (uint32_t i = 0; i < kDpFullReoExtraRings; ++i) {
+      const uint32_t r0 = 0x00a386c4u + i * 0x78u;
+      CHECK(cFull.regs[r0] == uint32_t(dp.reoFullExtra[i].bus));
+      CHECK(cFull.regs[r0 + kRingBaseMsb] == (uint32_t(dp.reoFullExtra[i].bus >> 32) | 0x400000u));
+      CHECK(cFull.regs[r0 + kRingId] == (8u | ((5u + i) << kRingIdRingIdShift)));
+      CHECK(cFull.regs[r0 + kRingMisc] == kRingMiscEnable);
+      CHECK(cFull.regs[r0 + kDstRingHpAddrLo] == uint32_t(dp.reoFullExtra[i].theirsBus));
+    }
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);
