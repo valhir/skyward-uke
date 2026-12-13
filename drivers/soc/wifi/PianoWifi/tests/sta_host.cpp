@@ -486,6 +486,10 @@ struct Model {
   std::vector<uint32_t> checks;                   // every frame check's bits
   uint32_t psMode = 0xffffffff, routing = 0, nonQosTidBus = 0;
   std::vector<uint32_t> tids, nssChainWords;
+  struct AggrCfg {
+    uint32_t vdev = 0, tx = 0, rx = 0, flags = 0;
+  };
+  std::vector<AggrCfg> aggrCfgs;
   uint32_t startFreq = 0, startMode = 0xff, startInfo = 0, startBi = 0, startDtim = 0;
   std::vector<uint32_t> startStreams;
   uint32_t peerAssocAid = 0, peerAssocFlags = 0, peerAssocMode = 0xff, peerAssocRates = 0;
@@ -652,6 +656,12 @@ struct Model {
         nssChainWords.clear();
         for (uint32_t i = 0; i < kWmiVdevNssChainParamsWords; ++i) nssChainWords.push_back(wmiGet(c, i));
       }
+      return;
+    }
+    case kWmiCmdVdevSetCustomAggrSize: {
+      const uint8_t *c = wmiFind(tlvs, left, kWmiTagVdevSetCustomAggrSizeCmd, &size);
+      CHECK(c && size == 16u && left == size + kWmiTlvHeaderBytes);
+      if (c) aggrCfgs.push_back({wmiGet(c, 0), wmiGet(c, 1), wmiGet(c, 2), wmiGet(c, 3)});
       return;
     }
     case kWmiCmdVdevStart: {
@@ -1636,6 +1646,41 @@ static void testNssChainParams()
   }
 }
 
+static void testCustomAggrSize()
+{
+  uint8_t buf[64] = {};
+  WmiWriter w;
+  CHECK(assocBuildVdevCustomAggrSize(w, buf, sizeof buf, 3, kWmiKiwiAmpduAggrSize, kWmiKiwiAmpduAggrSize, 0u) == 24u);
+  CHECK(get32(buf) == kWmiCmdVdevSetCustomAggrSize && get32(buf + 4) == 0x020e0010u);
+  CHECK(get32(buf + 8) == 3u && get32(buf + 12) == 0x400u && get32(buf + 16) == 0x400u && get32(buf + 20) == 0u);
+
+  // Combined stock pre-VDEV_START sequence: 17x 0x6013 -> 0x5021 -> 0x5019 (AMPDU) -> 0x5019 (AMSDU) -> 0x5003.
+  Model m;
+  m.networks();
+  StaOptions opts = fastOptions();
+  opts.flags |= kStaFlagNssChainParams | kStaFlagCustomAggrSize;
+  opts.vdevNss = WmiVdevNss{2, 2};
+  m.begin(opts);
+  CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+  CHECK(m.aggrCfgs.size() == 2u);
+  if (m.aggrCfgs.size() == 2u) {
+    CHECK(m.aggrCfgs[0].vdev == 0u && m.aggrCfgs[0].tx == 0x400u && m.aggrCfgs[0].rx == 0x400u &&
+          m.aggrCfgs[0].flags == 0u);
+    CHECK(m.aggrCfgs[1].vdev == 0u && m.aggrCfgs[1].tx == 0u && m.aggrCfgs[1].rx == 0u &&
+          m.aggrCfgs[1].flags == kWmiAggrFlagAmsdu);
+  }
+  size_t nssIdx = m.commands.size();
+  for (size_t i = 0; i < m.commands.size(); ++i)
+    if (m.commands[i] == kWmiCmdVdevNssChainParams) { nssIdx = i; break; }
+  CHECK(nssIdx > 0 && nssIdx + 3 < m.commands.size());
+  if (nssIdx > 0 && nssIdx + 3 < m.commands.size()) {
+    CHECK(m.commands[nssIdx - 1] == kWmiCmdPeerReorderQueueSetup);
+    CHECK(m.commands[nssIdx + 1] == kWmiCmdVdevSetCustomAggrSize);
+    CHECK(m.commands[nssIdx + 2] == kWmiCmdVdevSetCustomAggrSize);
+    CHECK(m.commands[nssIdx + 3] == kWmiCmdVdevStart);
+  }
+}
+
 int main()
 {
   testBlockedTeardown();
@@ -1649,6 +1694,7 @@ int main()
   testRsn();
   testReorderQueues();
   testNssChainParams();
+  testCustomAggrSize();
   testPeerMap();
   testChoice();
   testJoinWpa2();

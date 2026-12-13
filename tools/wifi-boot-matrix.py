@@ -47,6 +47,7 @@ def parse(path: Path):
     row["w43"] = (re.search(r"WMI_INIT resource W43 (0x[0-9a-f]+)", text) or [None, "-"])[1]
     row["rbm6"] = "software ring 1" in text
     row["rxsel"] = bool(re.search(r"HTT RX selection mode [1-9]", text))
+    row["l5_fail"] = "FAILED at stage 504" in text or "FAILED at stage 501" in text
     row["l6_assert"] = "FAILED at stage 613" in text
     row["l7_assert"] = bool(re.search(r"level 7: VDEV \+\d+ ms before TX BHI 014fbff9", text)) or \
         "level 7 pre-TX assertion" in text
@@ -58,6 +59,8 @@ def parse(path: Path):
 
 
 def outcome(r):
+    if r["l5_fail"]:
+        return "L5 fail"
     if r["l6_assert"]:
         return "L6 assert"
     if r["l7_assert"]:
@@ -94,7 +97,7 @@ def main():
             print(f"{label}, hwcc={h}: {len(group)} runs, {sum(1 for r in group if r['l6_assert'])} Level 6 assertions")
     print(FINDING)
     # --check only verifies that every log was understood; it makes no claim about causes.
-    bad = [r["name"] for r in rows if r["hwcc"] is None or outcome(r) not in ("L6 assert", "L7 assert", "scan ok", "scan open")]
+    bad = [r["name"] for r in rows if (r["hwcc"] is None and not r["l5_fail"]) or outcome(r) not in ("L5 fail", "L6 assert", "L7 assert", "scan ok", "scan open")]
     print("unparsed logs:", bad or "none")
     if args.check and bad:
         return 1

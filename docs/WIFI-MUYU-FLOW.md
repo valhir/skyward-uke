@@ -797,6 +797,25 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - 持久 KC 归档于 `../muyu-build/boot63-shadow-mon-offline/kernelcollection-persistent.bin`（SHA-256 `3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d`，78 entries / 321 private segments）。
    - Boot 63 镜像已沿用 Boot 57/61/62 启动参数（`piano-wifi=7 piano-wifi-l6pre=447 piano-wifi-l6rxsel=2 piano-reset-after=300`）打包验证于 `../muyu-build/boot63-shadow-mon/image/`：`esp.img` `4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647`、`esp.simg` `11e76025c93b9d94e9696908e3a2aed422ce90a361cec79a008804850e826e37`、`BOOT.BIN` `789799f99f1dfbeba65fcc8e9a3f1801d54179e19622a487316f89fa02507ad3`、`boot-esp-persistent.img` `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`（未变）。
    - **下一步实机判据**：接入平板后执行 `../muyu-build/boot63-shadow-mon/run.zsh boot63`（测后 `run.zsh restore` 回退 Boot 58C），观察 `VDEV_START` 后是否越过 `+7 ms` 断言进入首个认证帧；若断言复现，从 `crash: q6 bt`、`crash: q6 sp` 与 `crash: q6 rx_ctxt` 直接定位 `0x01c01bfc` line#845 的上层 Q6 调用者。
+5. **Boot 63 实机结果（2026-12-13，`device-verified`）**：
+   - 使用上列 KC `3460547c...` 与 `../muyu-build/boot63-shadow-mon/image/`（`esp.img` `4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647`，`piano-wifi-l6pre=447 piano-wifi-l6rxsel=2`），在设备端实测验证 34 个影子寄存器、`mon_status` RBM=`SW3 (8)` / 1408 B / SPT 内合法 cookie `16384..18431`、7/7 HTT SRNG、2/2 Kiwi 112 B `HTT 0x0c`、refill tail `8222` 与服务位 304=`yes`。
+   - 于 Level 6 被动扫描切换至 2437 MHz 期间（`+730..+800 ms`，`stage 613`，16 帧 / 13 BSS，`2412=8 2437=0 2462=8`）命中 `cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845`（`q6 err params 01c01bfc 0000034d 00000000`，零 SMMU 故障）。
+   - 捕获完整 12 帧 Hexagon 回溯（`q6 bt #0..#11`: lr `0121dc58, 01cbbc24, 01c01bfc, 01cbbedc, 0127a694, 01d1a560, 01279dd4, 01cbbfc4, 0127a108, 01279e48, 018c5a44, 01293864`）、256 B `SP` 原始栈（`sp+0x80..+0x9f` 指向 mac 0 `rx_ctxt 0162d8a0` / `rx_ring[1] 0162dbe0` / `rx_ring[1].hw 01518b28`）及 `rx_ctxt +0xae0..+0xb5f` 状态；测后 `macos_esp` 恢复 Boot 58C（`fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`）并启动 Android `_a`。
+
+## Boot 64 原厂对齐 D1–D5 与 Q6 RXDMA 转储实机结果
+
+2026-12-13，`host-verified` + `device-verified`。归档 `../muyu-build/boot64-stock-align-offline/` 与 `../muyu-build/boot64-stock-align/`（KC `87ec321415d4c80ff0e496c14f45cd7b9a45c5a583c578a267f13ba271a3a3e9`，`esp.img` `ebb4a405f169d8298ae12b6672ba5f36e72ee54979799dffe23b9f67ceeeabd4`，`piano-wifi-l6pre=959 piano-wifi-l6rxsel=2 piano-wifi-compare=4 piano-wifi-authdelay=1`）。
+
+1. **D1–D5 原厂对齐修复（全数在设备端确认生效）**：
+   - D1：默认关闭 `QMI_WLFW_INI_REQ`（`0x002f`），日志无 `0x1d011` 初始化诊断突发。
+   - D2：清除 `REO1_MISC_CTL` `bar_dest_ring`。
+   - D3：发送 `mon_status` `HTT 0x0c`（112 B，`buf_size=0x580`，2/2 成功）。
+   - D4：`kPreDefault=959` 使 `SW2RXDMA` 默认使用 `RBM=6`（`software ring 1`）。
+   - D5：Host CE Pipe 7 与 36 个影子槽位生效（6 pipes / 36 shadows / 102 reg writes）。
+2. **实机流程与零驻留信标 / line#845 机制定位**：
+   - Level 6 被动扫描完成（13 帧，`2412=8 2437=0 2462=5`，10 BSS，refill tail `8222`）；Level 7 匹配目标并映射 Peer + 17 条 REO 队列，`VDEV_START` 返回状态 0（34 ms）后 `+2 ms` BHI 仍为 `cafecace/cafecace`，`+7 ms` 翻转为 `014fbff9/000004d8`（0 认证帧，REO/EXC/REL `0/0/0`），触发逐字相同的 `line#845` 与 12 帧 Q6 回溯。
+   - Q6 SRAM 转储与多轮日志关联证实：**350 ms 驻留窗内从不产生中断唤醒 Q6 排空信标/WMI 事件**，Q6 仅在切信道刷新或 `VDEV_START` 时批量排空 `dst_ring[0]`（从而解释第 3 扫描信道 2437 MHz 0 帧及 `VDEV_START` 后突发）；崩溃时 mac 0 `rx_ring[1].hw`（`@01518b28`）`+0x3c = 003e003e`（`hp = reap_hp = 0x3e`，`cached_tp = 0`），而 `dst_ring[0].hw`（`@01519250`）`cur_tp = cached_hp = 0xd8`（已消费 27 条）：`rx_ring[1]` 消费者尾指针从未更新，导致第 20 帧回补触发 `wal_rx_ring.c` `hp == reap_hp == 0x3e`（`line#845`）。
+   - 测后 `macos_esp` 恢复 Boot 58C `fd879a62...` 并核对哈希，Android `_a` 正常启动。
 
 ## 主机回放与诊断
 
@@ -857,3 +876,152 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
 - **P1-1（独立 OpenBSD 68 B / 400 B 模式）**：[WifiHw.h](../drivers/soc/wifi/PianoWifi/WifiHw.h)、[WifiDp.h](../drivers/soc/wifi/PianoWifi/WifiDp.h) 与 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增 `HttRxSelMode::Qwz68`（`piano-wifi-l6rxsel=4`，68 B `0x0c` 配 `RxLayout::Port` 400 B 解包，不发 `MON_STATUS` 选择），与 OpenBSD `0x0c` 报文逐字节一致（`diff == []`）。
 - **P1-2（REO/WBM 回收与过滤修复）**：[WifiDp.h](../drivers/soc/wifi/PianoWifi/WifiDp.h) 补齐 REO `push_reason != 1` 过滤、REO 异常 MSDU link 描述符按 `SW2WBM` 空位背压与槽 RBM 归还（`PUT_IN_IDLE` / 异源 RBM `REL_MSDU`），以及 `WBM2SW3` 认领前的描述符类型（`REL_MSDU`）、来源（`RXDMA`/`REO`）与 RBM（`rx->rbm`/`SW3`，含 HWCC 位 `12:9`）校验。
 - **P2（PPDU 统计与 PDEV 初始化对照）**：核实 Kiwi `dp_htt_ppdu_stats_attach`（`0x800` B 环）、`send_dfs_phyerr_offload_en_cmd_tlv`（WMI `0xa005` / TLV `0x250`）与 `send_pdev_param_cmd_tlv`（WMI `0x4003` / TLV `0x52`），并在 [WifiHtt.h](../drivers/soc/wifi/PianoWifi/WifiHtt.h) 新增纯离线构造 `httBuildPpduStatsCfg`（`0x0e670211/0x0e670411` 与 OpenBSD 逐字节一致，未接入默认启动路径）。
+
+## Boot 66 socreset=0 与 UMAC RXDMA BAR0/SRAM 回读实机结果
+
+2026-12-13，`host-verified` + `device-verified`。归档 `../muyu-build/boot66-socreset0-rxdma-diag-offline/` 与 `../muyu-build/boot66-socreset0-rxdma-diag/`（KC `c6cf3c3a9c4cdc6f8a0c17d8c215d989257d0a491345d87fc90a4f4f09975506`，78 entries / 321 private segments；`esp.img` `020d77f3e789d4ae261420b24e5a847cb5899f1fc9bb7dec91d022bd15db86cb`），在 Boot 64 基线参数上仅改 `piano-wifi-socreset=0`，并新增 UMAC RXDMA BAR0（`0x00942168..0x00945540`）及 Q6 SRAM 指针（`rx1_tp @0147f318`、`dst0_hp @0147f320`）回读。
+
+1. **`piano-wifi-socreset=0` 验证与断言复现**：
+   - Level 4 校准第一遍与正式运行第二遍均正确跳过芯片复位（`7 receive vector words cleared (no chip reset: piano-wifi-socreset=0)`），分别于 476 ms 与 474 ms 进入 AMSS 任务模式（28 次 QMI 请求，36 影子）。
+   - Level 6 扫描完成（13 帧，`2412=5 2437=0 2462=8`，13 BSS，refill tail `8222`，REO/EXC/REL `0/0/0`）；Level 7 匹配目标并映射 peer 2 / hw peer 58（17 条 REO 队列），`VDEV_START` 状态 0（34 ms），`+2/+5 ms` 为 `cafecace/cafecace`，`+11 ms` 变为 `014fbff9/000004d8`（0 认证帧），命中逐字相同的 `line#845` 与 12 帧 Q6 回溯。**排除 `socreset=1` 为 `line#845` 诱因**。
+2. **UMAC RXDMA BAR0 与 Q6 SRAM 回读证据**：
+   - `rxdma rx1 hw`：`r2 hp=0000003e tp=00000000`、`int=00000010/deadc0de`、`msi=deadc0de/00040000`；`q6 rxdma ptrs rx1_tp[@0147f318]=00000000`；证明 `rx1` 硬件 `R2_TP` 寄存器本身停在 `0x00000000`（而非仅仅写回 SRAM 的通道故障）。
+   - `rxdma dst0 hw`：`r2 hp=000000c8 tp=000000c8`、`int=deadc0de`、`msi=deadc0de/00400000`、`dst0_hp[@0147f320]=000000c8`（`dst0` 已真实推进 25 条、`0xc8` 字）。
+   - `rxdma ctl`：`4000=00000800 401c=00000800 4058=00000240 5500=00000350 5534=00000080 5538=00000002 553c=09249249 5540=01249249`（与 `amss20.bin` 配置一致）。
+   - 另实机观测 `DP state`：`REO1_GEN_ENABLE=807bff0d`、`REO1_MISC_CTL=0c000008`（`level6DpPhase1()` 在 `WMI_INIT` 之前写入的值已被 `WMI_INIT` 覆盖）。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Android 实机冷启动基线抓包与可选开关落地
+
+2026-12-13，`device-verified`（Android 原厂只读与动态插桩抓包）+ `host-verified`（`PianoWifi` 纯可选对照开关，未改默认参数、未刷机）。完整字段与二进制报文对比见 [RXDMA 与基线对照第 7 节](WIFI-QWZ-RXDMA.md#7-android-实机冷启动基线抓包对照与新增可选开关)。
+
+1. **原厂 Android 冷启动抓包（`con_mode 0→4→0`，原始日志仅存仓库外 `../muyu-private-dump/android-baseline-20261213/`）**：
+   - INI 运行值确认 `dp_rx_hash=1`、`LROEnable=0`、`GROEnable=1`、`dp_rxdma_refill_ring=16384`、`dp_rxdma_buf_ring=4096`、`dp_rxdma_err_dst_ring=1024`、`dp_rxdma_monitor_status_ring=1024`、`dp_rxdma_monitor_buf_ring=4096`、`dp_rxdma_monitor_dst_ring=2048`、`mon_drop_thresh=32`、`full_mon_mode=0`、`delay_mon_replenish=1`。
+   - 实机发出 10 条 `HTT 0x0b`（多出 `refill[1]` `rid=6`、`TX_MON_BUF` `rid=9`、`TX_MON_DST` `rid=10` × 2，且 `RXDMA_ERR_DST` 仅在 `pdev=1` 发 1 条）与仅 2 条 `HTT 0x0c`（`112 B`，`w7=0x110`、`w11=0x20`，Mission 初始化零 `MON_STATUS 0x0c`），并发 `0x12`/`0x15`/`0x25`（无 `0x11`）。
+   - WMI 差异确认：`WMI 0x1` 后发 `0xa005`；首次 `VDEV_CREATE` 后紧随 `0x1d010`（`len=80, w0=0x1aa004c, w1=0x1, w2=0x1ee10, pdev=0`）；`VDEV_START` 前发 `0x5021` + 2×`0x5019`（AMPDU `0x400` / AMSDU `0`+`0x4`）。
+2. **`PianoWifi` 纯可选对照落地（默认路径完全不变）**：
+   - 在 [WifiHw.h](../drivers/soc/wifi/PianoWifi/WifiHw.h)、[WifiAssoc.h](../drivers/soc/wifi/PianoWifi/WifiAssoc.h)、[WifiHtt.h](../drivers/soc/wifi/PianoWifi/WifiHtt.h)、[WifiLink.h](../drivers/soc/wifi/PianoWifi/WifiLink.h)、[WifiSta.h](../drivers/soc/wifi/PianoWifi/WifiSta.h) 与 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增 `kPreSingleErrDst`（`1<<12`）、`kPreNoMonStatusRxSel`（`1<<13`）、`kPreStockExtraHtt`（`1<<14`）、`kPreDfsPhyerrOffload`（`1<<15`）、`piano-wifi-rxhash-postvdev=1` 与 `kStaFlagCustomAggrSize`（`1<<12`），并在 [wmi_host.cpp](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp) 与 [sta_host.cpp](../drivers/soc/wifi/PianoWifi/tests/sta_host.cpp) 通过主机与 ASan/UBSan 验证。
+
+## Boot 67 Android 基线组合实机结果
+
+2026-12-13，`device-verified`。归档 `../muyu-build/boot67-android-combo-offline/` 与 `../muyu-build/boot67-android-combo/`（KC `9928c68bdb7c154b59b668186cba41f9b944eb89afc5f37c855548813fac48dc`，`esp.img` `4e39da931c09e365aabd717cbf1611c7932b0798a0d2b31b4c352de83b6d11d2`），在 Boot 57 基线参数上将 `piano-wifi-l6pre` 改为 `62399`（`0xf3bf = kPreDefault(959) | kPreSingleErrDst | kPreNoMonStatusRxSel | kPreStockExtraHtt | kPreDfsPhyerrOffload`），并启用 `piano-wifi-rxhash=2 piano-wifi-rxhash-postvdev=1 piano-wifi-l7=7999`（`0x1f3f = kStaFlagsDefault | kStaFlagNssChainParams | kStaFlagCustomAggrSize`）。
+
+1. **组合开关实机生效情况**：
+   - `WMI 0xa005`（`step 633`）、10 条 `HTT 0x0b`（`rings announced 10 of 10`，Q6 SRAM `q6 refill[2]` `base=0x998a0000` 证实第二条共享 refill 环已挂接）、2 条 Kiwi 112 B `HTT 0x0c`（`mon 0 of 0`，总数 `13 message(s) out`）与首次 `VDEV_CREATE` 后发出的 `WMI 0x1d010`（`kiwi-gro, pdev 0, post-vdev 1, sent 1`）均顺利发出且未被固件拒绝；收到未识别事件 `0x16005 x1, 0xb00b x1, 0x1d021 x1`。
+2. **断言行为与单变量排除结论**：
+   - 于 Level 6 被动扫描批次 1（`2412/2462/2437`，`stage 613`，16 帧 / 13 BSS，`2412=8 2437=0 2462=8`，refill tail `8222`）在 `+701..+801 ms` 切信道至 `2437 MHz`（`scan event 3: +731 ms`）时，`BHI dbg2/3` 翻转为 `014fbff9/000004d8`，命中逐字相同的 `cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845` 与 12 帧 Q6 回溯。
+   - `rxdma rx1 hw` `r2 hp=0000003e tp=00000000`、`q6 rxdma ptrs rx1_tp[@0147f318]=00000000`，`dst0` 已推进至 `hp=tp=000000c0`（24 条、`0xc0` 字）。由于在 `stage 613` 即触发断言，未进入 Level 7（`0x5021` / `0x5019` 未运行）。
+   - **直接排除结论**：`WMI 0xa005`、10 条 `HTT 0x0b`（`refill1` + `TX_MON_BUF`/`TX_MON_DST` + 单条 `RXDMA_ERR_DST`）、Mission 期零 `MON_STATUS 0x0c` 与 `VDEV_CREATE` 后 `WMI 0x1d010`（`kiwi-gro`）组合均不足以消除 `line#845` / `rx1 R2_TP=0` 断言。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 68 原厂实时 `WMI_INIT` + `QMI` 基线组合实机结果
+
+2026-12-13，`host-verified` + `device-verified`。归档 `../muyu-build/boot68-stock-wmiinit-qmi-offline/` 与 `../muyu-build/boot68-stock-wmiinit-qmi/`（KC `0d3ed929a9157a3b5173b9d0784654b5c23daa64633a95501ac1dd218e82551e`，`esp.img` `7b20372aa7e06eebcbee93684112e6c0deec132d6cda340f4daffa5c87a71143`），在 Boot 67 组合上额外开启 `piano-wifi-wmiinit-ext=16`（原厂实时 83 字 `WMI_INIT` 资源配置）与 `piano-wifi-qmi-stock=1`（原厂 `QMI HOST_CAP feat=0x6`、`mlo_chip_info[0]={0,2,1,1,1,1}` 及 `"5.2.1.91G"`），并保持 `piano-reset-after=300`。
+
+1. **前置抓取与实机生效确认**：
+   - 先行在原厂 Android 抓取 `kprobe_wmi_init_full.txt`（仅存仓库外 `../muyu-private-dump/android-baseline-20261213/`）确认 `hal_reo_config_kiwi` `gen=0x807bff01 misc_b10=0x0`（即 `0x807bff0d`/`0x0c000008`，与本地一致），以及全部 83 字 `WMI_INIT`（`W13=0`、`W43=0x80080600`、`W53=1`、`W54=7`、`W55=0x10`、`W56=50`、`W61=0xffffffff`、`W63=5`、`W67=0x40e0`、`W68=0x407b`、`W72=8`、`W73=1`）。
+   - Boot 68 实机确认：`stock_qmi=1`（`feat=0x6`）与 `WMI_INIT resource W43 0x80080600 W53 1 W54 0x7 W56 50 W68 0x407b (ext 0x10)` 在校准遍和正式遍均获固件接受，随后 `step 633`（`0xa005`）、`10/10 HTT 0x0b`、`2/2 HTT 0x0c` 与 `VDEV_CREATE` 后 `0x1d010` 全部成功发出。
+2. **断言与排除结论**：
+   - 在 Level 6 被动扫描批次 1（`2412=4 2437=0 2462=8`，`12` 帧 / `12` BSS，`stage 613`）切往 `2437 MHz` 期间（`+701..+802 ms`），`BHI dbg2/3` 仍翻转为 `014fbff9/000004d8`，命中逐字相同的 `line#845` 与 12 帧 Q6 回溯；`rxdma rx1 hw` `r2 hp=0000003e tp=00000000`（`rx1_tp[@0147f318]=00000000`），`dst0` 已推进 `hp=tp=000000b0`（22 条）。
+   - **排除结论**：原厂 83 字 `WMI_INIT` + 原厂 `QMI HOST_CAP/WLAN_CFG` + `0xa005` + `10/10 HTT 0x0b` + `2/2 HTT 0x0c` + 后置 `0x1d010` 仍未消除 `rx1 R2_TP=0` / `line#845`。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 69 原厂扫前 PDEV/HTT 参数与 RXDMA/Q6 扩展诊断实机结果
+
+2026-12-13，`host-verified` + `device-verified`（未进入扫描，跳过原计划 Boot 70）。归档 `../muyu-build/boot69-stock-prescan-offline/` 与 `../muyu-build/boot69-stock-prescan/`（KC `40455a065e9bd71947d6d27d295c4aa6f3562677329250ae17d8386956776a80`，`esp.img` `b28d228e091fd01adf9ed40a03704dba3d3933b7dd82c132b72b4c80c7252ec0`，`boot-args`: Boot 68 组合 + `kPreStockPreScan` 即 `piano-wifi-l6pre=127935` `0x1f3bf`，保持 `piano-reset-after=300`）。
+
+1. **新增开关与诊断范围**：
+   - 新增默认关闭的 `kPreStockPreScan`（`1 << 16`，[WifiHw.h](../drivers/soc/wifi/PianoWifi/WifiHw.h)、[WifiHtt.h](../drivers/soc/wifi/PianoWifi/WifiHtt.h)、[WifiWmi.h](../drivers/soc/wifi/PianoWifi/WifiWmi.h)、[WifiLink.h](../drivers/soc/wifi/PianoWifi/WifiLink.h)）：在 `0xa005`（`step 633`）之后、信道表之前发送 11 条原厂扫前 PDEV/MAC 命令（5× `0x1d01f`、5× `0x4003`、1× `0x401f` `0xf8000000 / 0xb8000000`），并在 `HTT 0x0c` 后、`VDEV_CREATE` 前追加 `HTT 0x12`（56 B `dp_htt_rx_flow_fst_setup`，`CMEM 0x114000`）与 `HTT 0x15`（12 B `dp_htt_rx_fisa_config`）。
+   - 在 [PianoWifi.cpp](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 增补 `rxdma src r2`（`rx0`/`rx_b`/`rx_c`/`rx1`/`rx3`）、`rxdma rx0/rx3 r0`，以及 RDDM `q6 rx_ring[0/3].hw+20`、完整 64 字 `q6 rx_ring[1].ring` 和 `q6 dst_ring[0].ring`。
+2. **实机现象（`step 632` 前卡死，未进入扫描 / 未命中 `line#845`）**：
+   - `stock pre-scan sent 11 WMI cmd(s), 2 HTT extra cmd(s), macConfig 1` 均成功发往固件，固件于 `step 606..632` 间多返回 1 条 `WMI 0x4012`（`0x401f` 响应），随后 **`step 607`（`VDEV_CREATE`）后于 `step 632`（`0x1d010`）前耗尽 WMI 信用并超时**（`WMI credits left 0`, `14 credit reports`, `15` 条 pipe 3 WMI 已取走、`4341 credit waits`，未能在 `VDEV_CREATE` 之后发出 `0x1d010` 及 `START_SCAN`）。
+   - 固件此时仍在 `MHISTATUS 00000201 EE AMSS`，但主机发出 `SOC_RESET_REQ` 前 `fail state`（`boot69-wifi.log` 第 1829 行）已出现 `BHI dbg2/3 = 014fbff9 / 000004d8`（`cmnos_thread_patch.c:1240`），表明 `0x1e24b60:0x1e24ab0, line#456` 为真实 Q6 轮询超时自发断言（非主机强制 RDDM 所致）。
+   - 新诊断读数证实 MAC1 / 数据环停在半初始化状态：`refill tail = 545`（非 `8222`），`rxdma ctl 401c=00000000`（MAC1 未启动，`4000=00000800`），`rxdma src r2: rx0=(00000402 00000000) rx_b=(00000000 00000000) rx_c=(deadc0de deadc0de) rx1=(00000018 00000000) rx3=(00000018 00000000)`，`rx_ring[1].ring` 仅填入前 12 槽、`dst_ring[0]` 为全 0、`hp=tp=0`。
+   - **关键线索**：在 `Boot 69` 下，`15` 条 WMI 中有一条（或 `HTT 0x12` CMEM `0x114000` 与 `DP` CMEM PPT 重叠，或 `0x1d01f`/`0x401f` 某参数）导致 WMI/HTT 处理流停止推进、`refill tail` 停在 `545` 且末条 WMI 未归还信用；由于未走到 `START_SCAN`，按计划跳过 Boot 70，须在计划阶段拆分验证 `0x401f` / `0x1d01f+0x4003` / `HTT 0x12+0x15` 并核对 CMEM `0x114000` 地址分配。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 70 拆离 0x401f 与 FST 密钥端序修正实机结果
+
+2026-12-13，`host-verified`（14 组主机 + 4 组 ASan/UBSan + Python 审计）+ `device-verified`。归档 `../muyu-build/boot70-stock-prescan-split-offline/` 与 `../muyu-build/boot70-stock-prescan-split/`（KC `7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161`，`esp.img` `c0e63ffbdc7723d9eb5d8a4a35b5ff094946b46be06af48e1baf30b947f8e093`，`boot-args`: Boot 68 参数叠加 `kPreStockPreScan | kPreStockFstFisa` 即 `piano-wifi-l6pre=259007` `0x3f3bf`，去除扫前 `0x401f` 并修正 `kHttDefaultFstKey` 为小端线序，保留 `piano-reset-after=300`）。
+
+1. **拆分与诊断改动**：
+   - 将原 `kPreStockPreScan` 拆为 `kPreStockPreScan`（`1 << 16`，10 条扫前 PDEV 命令 `0x1d01f`/`0x4003`，不含 `0x401f`）、`kPreStockFstFisa`（`1 << 17`，`HTT 0x12/0x15`）与 `kPreStockDualMacCfg`（`1 << 18`，后置到 `VDEV_CREATE` + `0x1d010` 之后）。
+   - 修正 `kHttDefaultFstKey` 为原厂抓取小端线序，并在 `PianoWifi.cpp` 新增 `rxdma rx1 pf` BAR0 预取/状态寄存器回读（`0x009421a0..d8`）。
+2. **实机现象（复现同 `line#456` 断言，排除 `0x401f` 与 FST 端序）**：
+   - `stock pre-scan sent 10 WMI cmd(s), 2 HTT extra cmd(s), macConfig 0` 全数发出（10 条 WMI + `step 623` 信道表 + `HTT 0x00` 版本 `3.129` + 10 条 `HTT 0x0b` + 2 条 `HTT 0x0c` + `step 635` `HTT 0x12/0x15`），无 `0x4012` 响应；但仍于 `step 607`（`VDEV_CREATE`）后在 `step 632`（`0x1d010`）前耗尽 WMI 信用并超时（`WMI credits left 0`，13 次信用报告对应 14 条 pipe 3 发送、`4161 credit waits`，未进入 `START_SCAN` / 未命中 `line#845`）。
+   - 主机调用 `SOC_RESET_REQ` 前的 `fail state`（`boot70-wifi.log` 第 1874 行）已读出 `MHISTATUS 00000201 EE AMSS`、`BHI dbg2/3 = 014fbff9 / 000004d8`（`cmnos_thread_patch.c:1240`），确认 `0x1e24b60:0x1e24ab0, line#456` 为 Q6 自发超时断言（16 帧 Hexagon 回溯，栈上含 `0x2710` 轮询超时及 BAR0 `0xe0b50200`/`0xe0b51070`/`0xe0b6810f`），且原厂冷启动 MMIO 抓取证实 Android 仅向 `CMEM 0x113000..0x113dfc` 写入 224 次，而 `HTT 0x12` 将 FST 指到 `0x114000`。
+   - 环与 RXDMA 回读与 Boot 69 一致：`refill tail = 545`，`rxdma ctl 401c=00000000`，`rxdma src r2: rx0=(00000402 00000000) rx1=(00000018 00000000) rx3=(00000018 00000000)`，`rxdma rx1 pf: cint_st=00040000 empty=00000000 pf_tmr=00000001 pf_st=00000000 tmr_thr=00000000 b4=00000000 b8=00000000 d8=00000000`，`dst0 hw` 与 `dst_ring[0].ring` 全 0。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 71 与 Boot 71b 二分隔离实机结果（`kPreStockPreScan` vs `kPreStockFstFisa`）
+
+2026-12-13，`device-verified`。直接复用 Boot 70 已验证 KC `7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161`，无代码修改重编，通过启动参数对 `kPreStockPreScan`（`1 << 16`）与 `kPreStockFstFisa`（`1 << 17`）做单开关二分实测（均保持 `piano-reset-after=300`）。
+
+1. **Boot 71 仅开 `kPreStockPreScan`（`../muyu-build/boot71-prescan-only/`，`piano-wifi-l6pre=127935` = `0x1f3bf`，`esp.img` `eb1b5305f823f5008dccda159c60de841726b8779528fe20c91fdac674083c4a`）**：
+   - 首轮 `boot71` 在校准通过后的 Mission Mode 遍于 Level 5 `stage 501` / `504` 超时（MHI 通道 20 启动 2000 ms 无完成，`msi sink = 0x4d40`，未进入 Level 6；已于 `tools/wifi-boot-matrix.py` 记为 `L5 fail`）。
+   - 复测 `boot71-retry1` 进入 Level 6 并准确发出 `stock pre-scan sent 10 WMI cmd(s), 0 HTT extra cmd(s), macConfig 0`（零 `HTT 0x12/0x15`、零 `0x401f`），**仍完整复现与 Boot 69/70 完全一致的阻塞与断言**：`WMI credits left 0`（13 次信用报告 / 14 条 pipe 3 发送、`4183 credit waits`）、`step 632` 超时、`refill tail = 545`、触发 `SOC_RESET_REQ` 前 `fail state BHI dbg2/3 = 014fbff9 / 000004d8`、`Q6-SFR.bin` 断言 `"cmnos_thread_patch.c:1240:0x400Asserted in:0x1e24b60:0x1e24ab0, line#456"`、`rxdma ctl 401c=00000000`、`rxdma src r2: rx0=(00000402 00000000) rx1=(00000018 00000000) rx3=(00000018 00000000)`、`rxdma rx1 pf: cint_st=00040000 empty=00000000 pf_tmr=00000001 pf_st=00000000 tmr_thr=00000000`、`dst0=0`。
+   - **定位结论**：Boot 69–71 的 `line#456` / `refill 545` / WMI 信用耗尽完全由 **`kPreStockPreScan`（扫前 10 条 `0x1d01f`/`0x4003` 命令）独立引发**，与 `0x401f` 及 `HTT 0x12/0x15` 无关。
+
+2. **Boot 71b 仅开 `kPreStockFstFisa`（`../muyu-build/boot71b-fstfisa-only/`，`piano-wifi-l6pre=193471` = `0x2f3bf`，`esp.img` `46f7247b9353f8994c873c7a90c70f6e83d1bb1921ae11731328701e819e0422`）**：
+   - 首轮 `boot71b` 88 秒返回 Android `_a` 但未写入新 `DBGC` NVRAM 数据（退出码 3）；先恢复 Boot 58C 后复测 `boot71b-retry1` 完整采集 `120819 B` Wi-Fi 日志。
+   - `boot71b-retry1` 发出 `stock pre-scan sent 0 WMI cmd(s), 2 HTT extra cmd(s), macConfig 0` 后，**零 `line#456`、零 WMI 信用阻塞**，`refill tail = 8222`（`WMI credits left 1`），无断言跑通 3 信道 Level 6 被动扫描（`ring snap 0..8 cafecace/cafecace`），随后进入 Level 7 创建并映射 Peer（17 个 REO 队列）且发出 `VDEV_START`，于 `VDEV +5 ms`（`+5285 ms`，`VDEV +3 ms` 仍为 `cafecace/cafecace`）命中原 `line#845`（`0x1c01bfc:0x1cbbedc`）。
+   - 新增 BAR0 / Q6 转储证实 `line#845` 现场与前一致并补充关键 RXDMA 状态：
+     * `rxdma ctl`: `4000=00000800 401c=00000800 4058=00000240 5500=00000350 5534=00000080 5538=00000002`；
+     * `rxdma rx1 hw`: `hp=0000003e tp=00000000`（`rx1_tp[@0147f318]=00000000`），`rxdma rx1 pf: cint_st=00040000 empty=00000000 pf_tmr=00000001 pf_st=00000000 tmr_thr=00000000 b4=00000000 b8=00000000 d8=00000000`；
+     * `rxdma src r2`: `rx0=(00001ffe 00000000) rx_b=(00001ffe 00000000) rx_c=(deadc0de deadc0de) rx1=(0000003e 00000000) rx3=(00000018 00000000)`；`rxdma rx0 r0: base=99860000/00200000 st=00201fde misc=000080c2; rx3 r0: base=01484cc0/00004010 st=003e0000 misc=000080c0`；
+     * `dst0`: `hp=tp=000000d8`，`dst_ring[0].ring` 已写入有效条目（`014a9880 e1880410 ...`）；`q6 rx_ring[2]` 为 `000011e4/000011e6`，而 `rx_ring[1].ring` 在 12 槽位循环写入 31 条（第 7 号槽仍为 `01496f70 e0f70410`）且 `tp` 始终未前移。
+
+3. **回退验证**：`boot71`、`boot71-retry1`、`boot71b`、`boot71b-retry1` 每次测试后均立即恢复 `macos_esp` 至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 72 后置 0x401f 与 FST/FISA 组合实机结果
+
+2026-12-13，`device-verified`。继续复用 Boot 70 已验证 KC `7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161`，无代码修改重编，归档 `../muyu-build/boot72-dualmac-postvdev/`（`esp.img` `7864556b12eb35f6fc37dab97101c9befaeae1a162d7735457fd21e90bf85277`，`boot-args`: Boot 68 参数叠加 `kPreStockFstFisa | kPreStockDualMacCfg` 即 `piano-wifi-l6pre=455615` `0x6f3bf`，关闭 `kPreStockPreScan`，保留 `piano-reset-after=300`）。
+
+1. **实机生效与扫描/Level 7 表现**：
+   - 首轮一次性采集 `121238 B` 日志：`stock pre-scan sent 0 WMI cmd(s), 2 HTT extra cmd(s), macConfig 1`、`WMI MAC config: advertised=1 submitted=1 scan=0xf8000000 default-fw=0xbc000000`，并正常收到 `WMI 0x4012 x1` 响应事件。
+   - **零 `line#456`、零 WMI 信用耗尽**（`WMI credits left 1`、`refill tail = 8222`），完整跑通 3 信道 Level 6 被动扫描（`ring snap 0..8 cafecace/cafecace`），随后进入 Level 7 创建并映射 Peer（17 个 REO 队列）与发出 `VDEV_START`；在 `VDEV +2 ms` 与 `VDEV +5 ms` 仍保持 `cafecace/cafecace`，于 `VDEV +11 ms`（`+5168 ms`，跳过认证）命中原 `line#845`（`0x1c01bfc:0x1cbbedc`）。
+2. **BAR0 / Q6 转储与排除结论**：
+   - `rxdma ctl`：`4000=00000800 401c=00000800 4058=00000240 5500=00000350 5534=00000080 5538=00000002`；
+   - `rxdma rx1 hw`：`hp=0000003e tp=00000000`（`rx1_tp[@0147f318]=00000000`），`rxdma rx1 pf: cint_st=00040000 empty=00000000 pf_tmr=00000001 pf_st=00000000 tmr_thr=00000000 b4=00000000 b8=00000000 d8=00000000`；
+   - `rxdma src r2`：`rx0=(00001ffe 00000000) rx_b=(00001ffe 00000000) rx_c=(deadc0de deadc0de) rx1=(0000003e 00000000) rx3=(00000018 00000000)`；
+   - `dst0`：`hp=tp=000000d0`（`dst_ring[0].ring` 写入有效条目），`q6 rx_ring[2]` 为 `0000119e/0000119f`，`rx_ring[1].ring` 仍循环写入第 7 号槽 `01496f70 e0f70410`。
+   - **排除结论**：在已对齐原厂 `WMI_INIT`、`QMI`、`0xa005`、10× `HTT 0x0b`、2× `HTT 0x0c`、后置 `0x1d010`、`HTT 0x12/0x15` 的基础上再补齐后置 `WMI 0x401f`（`0xf8000000 / 0xbc000000`）仍未消除 Level 7 `rx1 R2_TP=0` / `line#845`。
+3. **回退验证**：测后 `macos_esp` 恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 73 与 Boot 73b 56 B `HTT 0x0b` MSI、`HTT 0x25`、原厂 DP MMIO 与 `kPreStockPostHttParams` 实机结果
+
+2026-12-13，`host-verified`（14 组主机 + 4 组 ASan/UBSan + Python 审计）+ `device-verified`。归档 `../muyu-build/boot73-stock-split-offline/`（KC `3bcb29cd97ae849a9a0b23641be053c42c40b4bf722bf921d3a3395cb5279749`）、`../muyu-build/boot73-stock-split/` 与 `../muyu-build/boot73b-htt56-dpmmio/`（复用同份 KC，均保持 `piano-reset-after=300`）。
+
+1. **Boot 73（`../muyu-build/boot73-stock-split/`，`esp.img` `0ef65cc25af5fdf257b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`，`piano-wifi-l6pre=4125631` `0x3ef3bf`）**：
+   - 开关组合为 `preWmi=0 postWmi=4 httExtra=2 htt56Msi=1 htt25=0 macConfig=0 dpStockMmio=1`（开启 `kPreStockPostHttParams | kPreStockHtt56Msi | kPreStockDpMmio`；未置 bit 16 `kPreStockPreScan`）。
+   - `10/10 HTT 0x0b`（56 B + `ERR_DST`/`TX_MON_DST`/`MON_STATUS` MSI `0x1b`/`0x1c`）、`HTT 0x0c` 与 `HTT 0x12/0x15` 顺利完成（`refill tail = 8222`），随后 `step 637` 在信道表前后发出 4 条后置 PDEV 命令（`postHTT 0` `0x1d01f {0xa4,0xa5,0xc1,0xc2}`、`postHTT 1` `0x4003 0x2c=1`、`postHTT 2` `0x4003 0x9a=5`、`WMI_SCAN_CHAN_LIST` `0x3003`、`postHTT 3` `0x4003 0x9b=1`）后耗尽信用（`WMI credits left 0`），命中 `cmnos_thread_patch.c:1240:0x400Asserted in:0x1e24b60:0x1e24ab0, line#456`（栈含 `0xe0b50200`/`0xe0b51070`/`0xe0b6810f`）。
+   - 崩溃读数：`rx1` `hp=00000020 tp=0 st=00360008 misc=000080c0`，`rx3` `hp=00000020 tp=0`，`rx0` `hp=00000018 tp=0`，`dst0` `hp=tp=00000020`；Q6 SRAM `rx1_tp[@0147f318]=00000000`、`dst0_hp[@0147f320]=00000020`、`rx0_tp[@0147f30c]=00000008`、`rx3_tp[@0147f31c]=00000000`、`rx3_r0=e09424b0`。**结论**：`kPreStockPostHttParams`（后置 `0x1d01f`/`0x4003` 子集）单独即触发 `line#456`。
+
+2. **Boot 73b（`../muyu-build/boot73b-htt56-dpmmio/`，`esp.img` `b14908186128b82200776c9cfa0a8e75c5c433bd4f3098f131c3747bd64f666c`，`piano-wifi-l6pre=3601343` `0x36f3bf`）**：
+   - 关闭 `kPreStockPostHttParams` 后为 `preWmi=0 postWmi=0 httExtra=3 htt56Msi=1 htt25=1 macConfig=1 dpStockMmio=1`：零 `line#456` 跑通 `refill tail = 8222`、`WMI 0x4012 x1`、3 信道 Level 6 被动扫描（14 帧）以及 `VDEV_CREATE` + `0x1d010` + `0x401f` + `HTT 0x25` + `VDEV_START`。
+   - **首次采得扫描后、Level 7 前健康窗口 `rxdma snap after-scan`**：在 `VDEV_START` 之前，`rx1` 已经停在 `hp=00000038 tp=00000000 st=003e0000 misc=00008040`（`misc` bit 7 已清零）、`rx3=(hp=00000038 tp=00000000)`、`rx0=(hp=00000030 tp=00000000)`、`dst0=(hp=000000c0 tp=00000080 st=00b80040)`、`rx1 r0_extra (after-scan): 7c=deadc0de 80=deadc0de tp_addr=0147f318/00000010 8c=deadc0de 90=deadc0de 94=deadc0de cint=00040000/00000008`。
+   - 随后于 `VDEV +10 ms`（`events 49`、8 条 post-start `0x7001`）命中原 `line#845`（`rx1 hp=0x3e tp=0`、`rx3=(0000003e 00000000)`、`dst0 hp=tp=0xc0`）。Q6 SRAM 指针对比表明 **`rx0_tp[@0147f30c]=00000030` 正常推进**，而 `rx1_tp[@0147f318]=00000000` 与 `rx3_tp[@0147f31c]=00000000` 始终停在 0（`dst0_hp[@0147f320]=000000c0`、`rx3_r0=e09424b0`）。
+   - **结论**：56 B `HTT 0x0b` + MSI（`0x1b`/`0x1c`）、`HTT 0x25` 与原厂 DP MMIO（`0xa440a4`、`0xa446c0`、`0xa38004/0c/10`）均获固件接受并排除为 `line#845` 单因；问题已收敛至为何 `rx0` 能更新 `tp_addr` 而 `rx1`/`rx3` 在 Level 6 结束前即停止推进。
+
+3. **回退验证**：`boot73` 与 `boot73b` 测后 `macos_esp` 均已恢复 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。
+
+## Boot 74a / 74b `preWmi=4` 单项隔离、REO 后置编程与 `rx0`/`rx1`/`rx3` 38 字硬件状态对照实机结果
+
+2026-12-13，`host-verified`（14 组主机 + 4 组 ASan/UBSan + Python 审计）+ `device-verified`（所有测试保持 `piano-reset-after=300`）。
+
+1. **Boot 74a 仅开 `preWmi=4`（`../muyu-build/boot74a-prewmi-only/`，零重编复用 Boot 73 KC `3bcb29cd97ae849a9a0b23641be053c42c40b4bf722bf921d3a3395cb5279749`，`esp.img` `c4f55afe4636a9e8b2283f446aa3b6b48bdeacea935cb411f506218929d3e91c`，`piano-wifi-l6pre=3666879` `0x37f3bf`）**：
+   - 打开 `kPreStockPreScan`（`preWmi=4`，`step 634` 发送双 `0x1d01f` + `0x4003 0xca=1/0xcf=0`）、关闭 `kPreStockPostHttParams`（`postWmi=0`）。
+   - **零 `line#456` 断言**，`refill tail = 8222`、`WMI 0x4012 x1`，完整跑通 3 信道 Level 6 被动扫描（`15` BSS，`rxdma snap after-scan`: `rx1=(0x38, 0, st=003e0000, misc=0x8040)`, `rx3=(0x38, 0)`, `rx0=(0x30, 0)`, `dst0=(0xc0, 0x80)`），进入 Level 7 `VDEV_START` 后于 `+11 ms` 命中 `line#845`（`rx1 hp=0x3e tp=0`、`dst0 hp=tp=0xc0`、`rx0_tp[@0147f30c]=0x30`、`rx1_tp=0`、`rx3_tp=0`）。
+   - **隔离结论**：`preWmi=4` 本身不触发 `line#456`（确认 `line#456` 仅由 `kPreStockPostHttParams`/`postWmi=4` 触发），也不消除 Level 7 `line#845`。
+
+2. **Boot 74b（`../muyu-build/boot74b-rxdma-diag-offline/` KC `8c56c97cf3be5414ff9a75c693f936eafc8e794350c84263e55d821cb22a70cc`，`../muyu-build/boot74b-rxdma-diag/`，`esp.img` `4d0ac08e07da93823b56370ce64906e49412df21b723f62a69e1c10805d43243`，`piano-wifi-l6pre=16184255` `0xf6f3bf`）**：
+   - 在 `0x36f3bf` 上新增 `kPreStockPostWmiReo`（`1 << 22`，`VDEV` 前补写 11 个原厂后置 REO 寄存器）与 `kPreStockSrngReset`（`1 << 23`，编程 DP SRNG 前写 `kRingMiscReset`），并扩展 `rxdma cmp`、`rxdma rx0/rx3/rx4 hw/pf`、`DP post-check` 与 Q6 `rx_ring[0/1/3].hw` 全 38 字（`+0x00..+0x94`）转储。
+   - **首次 `boot74b`**：`DP pre-postWmiReo`（`+3433 ms`）实测 `gen=807bff0d ix0=66543211 ix2=21987321 ix3=73219873 pn=1 misc=0c000008 tcl=(00000c04 00fac688)`，证实 `WMI_INIT` 未覆盖原厂 DP MMIO；扫描后 `rxdma cmp` 显示正常推进的 `rx0`（`0x10->0x34`）与停滞的 `rx1`/`rx3`（`0x18->0x3c`）在扫描前后具有**完全一致的 `st=003e0000 misc=00008040 cint_st=00040000`**（排除 `misc=0x8040` 为 `rx1` 独有故障）。该次 3 信道扫描（`2437=0`）未捕获目标 AP 信标（`no matching AP in scan`，`stage 701/718` 退出，未触发 `VDEV_START`）。
+   - **复测 `boot74b-retry1`（同 KC/ESP）**：`before-scan` 时 `dst0=(0,0,st=00f80000)` 且 `rx0/rx1/rx3` 均尚为 `misc=000080c0`，至 `after-scan` 时三环同步转为 `misc=00008040`（`rx0 0x30`, `rx1/rx3 0x38`, `dst0 0xc0/0x80`）；在 `2462 MHz` 匹配目标 AP（`14` BSS），`VDEV_START` 后于 `+12 ms` 仍命中 `line#845`。
+   - **关键 `rx0` vs `rx1` vs `rx3` BAR0 + 38 字 `.hw` 对照（`boot74b-retry1` 故障现场）**：
+     * `rxdma rx0 hw/pf`：`r2 hp=00000000 tp=00000000`（`empty=1 pf_tmr=1`，`rx0_tp[@0147f30c]=00000030`），`q6 rx_ring[0].hw` `[+34]=00000001 [+38]=00000001 [+3c]=0000003e [+40]=00000030 [+70]=00040000 [+94]=00000010`。
+     * `rxdma rx1 hw/pf`：`r2 hp=0000003e tp=00000000`（`empty=0 pf_tmr=1`，`rx1_tp[@0147f318]=00000000`），`q6 rx_ring[1].hw` `[+34]=00000000 [+38]=00000000 [+3c]=003e003e [+40]=00000000 [+70]=00080000 [+94]=00000040`。
+     * `rxdma rx3 hw/pf`：`r2 hp=0000003e tp=00000000`（`empty=0 pf_tmr=3`，`rx3_tp[@0147f31c]=00000000`），`q6 rx_ring[3].hw` `[+34]=00000000 [+38]=00000001 [+3c]=003e003e [+40]=00000000 [+70]=00080000 [+94]=00000040`。
+     * `rxdma rx4 hw`：`r2 hp=000007fe tp=00000000 st=002007de misc=000080c2`；`DP post-check` 保持 `ix0=66543211 ix2=21987321 ix3=73219873 remap=0/0 pn=1 tclA4=0xc04 tcl6C0=0xfac688`。排除 `kPreStockPostWmiReo` 与 `kPreStockSrngReset` 消除 `line#845`，并将硬件差异锁定到 `rx0` 与 `rx1`/`rx3` 的 `.hw[+34/+38/+70/+94]`。
+
+3. **回退验证**：`boot74a`、`boot74b` 与 `boot74b-retry1` 每次测试后均已恢复 `macos_esp` 至 Boot 58C `fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4`（预/后 SHA-256 核对一致），Android `_a` 正常启动（`sys.boot_completed=1`）。

@@ -147,7 +147,7 @@ struct Args {
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
-  uint32_t cal, fwlog, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev;
+  uint32_t cal, fwlog, mlo, qmiStock, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev, rxHashPostVdev;
   char country[3];   // piano-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
 Args gArgs;
@@ -217,12 +217,15 @@ void readArgs()
   gArgs.w54 = bootArg("piano-wifi-w54", 0);
   gArgs.wmiInitExt = bootArg("piano-wifi-wmiinit-ext", 0);
   gArgs.fwlog = bootArg("piano-wifi-fwlog", 0) != 0 ? 1u : 0u;
+  gArgs.mlo = bootArg("piano-wifi-mlo", 1) != 0 ? 1u : 0u;
+  gArgs.qmiStock = bootArg("piano-wifi-qmi-stock", 0) == 1 ? 1u : 0u;
   gArgs.l6rxsel = bootArg("piano-wifi-l6rxsel", 0);
   if (gArgs.l6rxsel > uint32_t(HttRxSelMode::Qwz68)) gArgs.l6rxsel = 0;
   gArgs.rxHash = bootArg("piano-wifi-rxhash", 0);
   if (gArgs.rxHash > uint32_t(WmiRxHashMode::KiwiGro)) gArgs.rxHash = 0;
   gArgs.rxHashPdev = bootArg("piano-wifi-rxhash-pdev", kWmiPdevIdSoc);
   if (gArgs.rxHashPdev > 2u) gArgs.rxHashPdev = kWmiPdevIdSoc;
+  gArgs.rxHashPostVdev = bootArg("piano-wifi-rxhash-postvdev", 0) == 1 ? 1u : 0u;
   gArgs.l6regwait = bootArg("piano-wifi-l6regwait", kPreRegWaitMsDefault);
   gArgs.l6pace = bootArg("piano-wifi-l6pace", kPrePaceMsDefault);
   gArgs.l6hold = bootArg("piano-wifi-l6hold", kPreHoldMsDefault);
@@ -2227,12 +2230,22 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
     };
     if (ctxCount > 0) {
       const uint32_t ctx = ctxSeen[0];
-      uint32_t rx1HwAddr = 0, dst0HwAddr = 0;
-      uint32_t r1[30] = {};
+      uint32_t rx0HwAddr = 0, rx1HwAddr = 0, rx3HwAddr = 0, dst0HwAddr = 0;
+      uint32_t r0[30] = {}, r1[30] = {}, r3[30] = {};
+      if (wordsAt(ctx + kQ6RxRingArrayAt, r0, 30) && (r0[3] & 3u) == 0 && r0[3] >= kQ6SramBase &&
+          r0[3] < kQ6SramBase + 0x400000u) {
+        rx0HwAddr = r0[3];
+        dumpSram("q6 rx_ring[0].hw", r0[3], 38);
+      }
       if (wordsAt(ctx + kQ6RxRingArrayAt + kQ6RxRingBytes, r1, 30)) {
         rx1HwAddr = r1[3];
         dumpSram("q6 rx_ring[1].hw", r1[3], 38);
-        dumpSram("q6 rx_ring[1].ring", r1[4], 32);
+        dumpSram("q6 rx_ring[1].ring", r1[4], 64);
+      }
+      if (wordsAt(ctx + kQ6RxRingArrayAt + 3u * kQ6RxRingBytes, r3, 30) && (r3[3] & 3u) == 0 &&
+          r3[3] >= kQ6SramBase && r3[3] < kQ6SramBase + 0x400000u) {
+        rx3HwAddr = r3[3];
+        dumpSram("q6 rx_ring[3].hw", r3[3], 38);
       }
       uint32_t dst0[32] = {};
       if (wordsAt(ctx + 0x610u, dst0, 32)) {
@@ -2242,17 +2255,29 @@ void dumpQ6SramCrash(const Rddm &r, uint64_t fileOff, uint64_t fileSize, uint8_t
                row * 0x20u, dst0[row * 8], dst0[row * 8 + 1], dst0[row * 8 + 2], dst0[row * 8 + 3],
                dst0[row * 8 + 4], dst0[row * 8 + 5], dst0[row * 8 + 6], dst0[row * 8 + 7]);
         dumpSram("q6 dst_ring[0].hw", dst0[1], 38);
+        uint32_t dst0RingBase = 0;
+        if ((dst0HwAddr & 3u) == 0 && dst0HwAddr >= kQ6SramBase && dst0HwAddr < kQ6SramBase + 0x400000u &&
+            wordsAt(dst0HwAddr + 0x08u, &dst0RingBase, 1))
+          dumpSram("q6 dst_ring[0].ring", dst0RingBase, 64);
       }
-      uint32_t rx1TpAddr = 0, rx1TpVal = 0xffffffffu, dst0HpAddr = 0, dst0HpVal = 0xffffffffu;
-      if ((rx1HwAddr & 3u) == 0 && rx1HwAddr >= kQ6SramBase && rx1HwAddr < kQ6SramBase + 0x400000u &&
-          wordsAt(rx1HwAddr + 0x20u, &rx1TpAddr, 1) && (rx1TpAddr & 3u) == 0 && rx1TpAddr >= kQ6SramBase &&
-          rx1TpAddr < kQ6SramBase + 0x400000u)
-        (void)wordsAt(rx1TpAddr, &rx1TpVal, 1);
-      if ((dst0HwAddr & 3u) == 0 && dst0HwAddr >= kQ6SramBase && dst0HwAddr < kQ6SramBase + 0x400000u &&
-          wordsAt(dst0HwAddr + 0x28u, &dst0HpAddr, 1) && (dst0HpAddr & 3u) == 0 && dst0HpAddr >= kQ6SramBase &&
-          dst0HpAddr < kQ6SramBase + 0x400000u)
-        (void)wordsAt(dst0HpAddr, &dst0HpVal, 1);
-      note("crash: q6 rxdma ptrs: rx1_tp[@%08x]=%08x dst0_hp[@%08x]=%08x", rx1TpAddr, rx1TpVal, dst0HpAddr, dst0HpVal);
+      auto readPtrWord = [&](uint32_t hwAddr, uint32_t off, uint32_t &ptrAddr, uint32_t &ptrVal) {
+        ptrAddr = 0;
+        ptrVal = 0xffffffffu;
+        if ((hwAddr & 3u) == 0 && hwAddr >= kQ6SramBase && hwAddr < kQ6SramBase + 0x400000u &&
+            wordsAt(hwAddr + off, &ptrAddr, 1) && (ptrAddr & 3u) == 0 && ptrAddr >= kQ6SramBase &&
+            ptrAddr < kQ6SramBase + 0x400000u)
+          (void)wordsAt(ptrAddr, &ptrVal, 1);
+      };
+      uint32_t rx0TpAddr = 0, rx0TpVal = 0xffffffffu, rx1TpAddr = 0, rx1TpVal = 0xffffffffu,
+               rx3TpAddr = 0, rx3TpVal = 0xffffffffu, dst0HpAddr = 0, dst0HpVal = 0xffffffffu, rx3R0Reg = 0;
+      readPtrWord(rx0HwAddr, 0x20u, rx0TpAddr, rx0TpVal);
+      readPtrWord(rx1HwAddr, 0x20u, rx1TpAddr, rx1TpVal);
+      readPtrWord(rx3HwAddr, 0x20u, rx3TpAddr, rx3TpVal);
+      readPtrWord(dst0HwAddr, 0x28u, dst0HpAddr, dst0HpVal);
+      if ((rx3HwAddr & 3u) == 0 && rx3HwAddr >= kQ6SramBase && rx3HwAddr < kQ6SramBase + 0x400000u)
+        (void)wordsAt(rx3HwAddr + 0x68u, &rx3R0Reg, 1);
+      note("crash: q6 rxdma ptrs: rx1_tp[@%08x]=%08x dst0_hp[@%08x]=%08x rx0_tp[@%08x]=%08x rx3_tp[@%08x]=%08x rx3_r0=%08x",
+           rx1TpAddr, rx1TpVal, dst0HpAddr, dst0HpVal, rx0TpAddr, rx0TpVal, rx3TpAddr, rx3TpVal, rx3R0Reg);
       dumpSram("q6 rx_ctxt_tail", ctx + 0xbc0u, 64);
     }
     // Walk Hexagon FP chain (regs[1]) and dump 256 B raw stack starting at SP (regs[0]).
@@ -3335,8 +3360,10 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   const uint64_t started = nowMs();
   const uint64_t ddrStart = gArgs.iova ? uint64_t(kIovaWindowBase) : 0;
   const uint64_t ddrSize = gArgs.iova ? uint64_t(kIovaDdrRangeBytes) : 0;
+  if (!gArgs.mlo) note("level 5: piano-wifi-mlo=0: omitting QMI HOST_CAP MLO TLVs 0x21..0x26");
+  if (gArgs.qmiStock) note("level 5: piano-wifi-qmi-stock=1: using live stock Android QMI HOST_CAP/WLAN_CFG");
   if (!wlfwStart(gClient, io, gArgs.mode, gArgs.shadow, ddrStart, ddrSize, gMsiSinkBus, calPass, gCalDb.done,
-                 gArgs.fwlog != 0)) {
+                 gArgs.fwlog != 0, gArgs.mlo != 0, gArgs.qmiStock != 0)) {
     note("level 5: the first request was not sent: %s", wlfwErrorName(gClient.error));
     stage(-503, "level 5: the QMI exchange did not start");
     safeOff(gHw, power, opt);
@@ -3430,9 +3457,10 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
     safeOff(gHw, power, opt);
     return -7;
   }
-  note("level 5: host_cap: nm_modem=%#x ddr=%#llx+%#llx build=%u mlo=1 feat=%#llx qdss=%u cal_done=%u cal_pass=%u",
+  note("level 5: host_cap: nm_modem=%#x ddr=%#llx+%#llx build=%u mlo=%u feat=%#llx qdss=%u cal_done=%u cal_pass=%u stock_qmi=%u",
        kHostCapNmModem, (unsigned long long)ddrStart, (unsigned long long)ddrSize, kWlfwHostBuildSecondary,
-       (unsigned long long)kWlfwFeatureList, kHasQdss ? 1u : 0u, gCalDb.done ? 1u : 0u, calPass ? 1u : 0u);
+       unsigned(gClient.mloCapable), (unsigned long long)(gClient.stockQmi ? kWlfwFeatureListStockLive : kWlfwFeatureList),
+       kHasQdss ? 1u : 0u, gCalDb.done ? 1u : 0u, calPass ? 1u : 0u, unsigned(gClient.stockQmi));
   logBhiErr("level 5 (done)", gBoot.bhi);
   return 0;
 }
@@ -3591,7 +3619,11 @@ static __attribute__((noinline)) void level6DpPhase1()
   const uint32_t before = gArena.used;
   const RxLayout layout = rxLayoutForSelectionMode(HttRxSelMode(gArgs.l6rxsel));
   gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout);
-  if (gDpPlanned) prepareDpConfig();
+  if (gDpPlanned) {
+    gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
+    gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
+    prepareDpConfig();
+  }
   const uint32_t last = gArgs.l8blocks < uint32_t(kDpBlockReoSetup) ? gArgs.l8blocks : uint32_t(kDpBlockReoSetup);
   gSyncNotes = 1;
   note("level 6: DP phase 1 %s (%u bytes of the window; %u of %u used); shadow %u cmem valid %u (%#x, %u B) hwcc %u spt %u; "
@@ -3674,7 +3706,11 @@ void level8Program(const char *where)
   const uint32_t before = gArena.used;
   const RxLayout layout = rxLayoutForSelectionMode(HttRxSelMode(gArgs.l6rxsel));
   gDpPlanned = dpPlan(gDp, gArena, gHttPlanned ? &gHtt : nullptr, layout);
-  if (gDpPlanned) prepareDpConfig();
+  if (gDpPlanned) {
+    gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
+    gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
+    prepareDpConfig();
+  }
   gSyncNotes = 1;
   note("level 8: the data path's rings %s %s (%u bytes of the window; %u of %u used); programming blocks 0-%u, each line "
        "printed at once and %u ms before the block's first access",
@@ -3793,6 +3829,26 @@ static __attribute__((noinline)) void logL6Caps()
          c.macPhyRows[i].rxChains5g, c.macPhyRows[i].low5, c.macPhyRows[i].high5, c.macPhyRows[i].words);
 }
 
+static __attribute__((noinline)) void dumpRxdmaSnap(const char *when)
+{
+  note("level 6: rxdma snap %s: rx1=(hp=%08x tp=%08x st=%08x misc=%08x) rx3=(hp=%08x tp=%08x) rx0=(hp=%08x tp=%08x) "
+       "dst0=(hp=%08x tp=%08x st=%08x)",
+       when, chipRead(0x00943018u), chipRead(0x0094301cu), chipRead(0x00942174u), chipRead(0x00942178u),
+       chipRead(0x00943050u), chipRead(0x00943054u), chipRead(0x00943028u), chipRead(0x0094302cu),
+       chipRead(0x00943070u), chipRead(0x00943074u), chipRead(0x0094269cu));
+  note("level 6: rxdma rx1 r0_extra (%s): 7c=%08x 80=%08x tp_addr=%08x/%08x 8c=%08x 90=%08x 94=%08x cint=%08x/%08x",
+       when, chipRead(0x0094217cu), chipRead(0x00942180u), chipRead(0x00942184u), chipRead(0x00942188u),
+       chipRead(0x0094218cu), chipRead(0x00942190u), chipRead(0x00942194u), chipRead(0x00942198u),
+       chipRead(0x0094219cu));
+  note("level 6: rxdma cmp (%s): rx0(st=%08x misc=%08x tp=%08x/%08x cint=%08x/%08x st=%08x) "
+       "rx3(st=%08x misc=%08x tp=%08x/%08x cint=%08x/%08x st=%08x) rx4(r2=%08x/%08x st=%08x misc=%08x)",
+       when, chipRead(0x00942264u), chipRead(0x00942268u), chipRead(0x00942274u), chipRead(0x00942278u),
+       chipRead(0x00942288u), chipRead(0x0094228cu), chipRead(0x00942290u), chipRead(0x009424bcu),
+       chipRead(0x009424c0u), chipRead(0x009424ccu), chipRead(0x009424d0u), chipRead(0x009424e0u),
+       chipRead(0x009424e4u), chipRead(0x009424e8u), chipRead(0x00943038u), chipRead(0x0094303cu),
+       chipRead(0x00942354u), chipRead(0x00942358u));
+}
+
 static __attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
@@ -3828,18 +3884,54 @@ static __attribute__((noinline)) void dumpL6FailureState()
          chipRead(kDpReoGenEnable), chipRead(kDpReoMiscCtrl), chipRead(kDpReoSwCookieCfg0),
          chipRead(kDpReoSwCookieCfg1), chipRead(kDpWbmCookieConvert), chipRead(kDpIdleLinkR0 + kRingMisc),
          chipRead(kDpIdleLinkR2), chipRead(kDpIdleLinkR2 + 4));
-    note("level 6: rxdma rx1 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x misc=%08x tp_addr=%08x/%08x int=%08x/%08x msi=%08x/%08x",
-         chipRead(0x00943018u), chipRead(0x0094301cu), chipRead(0x00942168u), chipRead(0x0094216cu),
-         chipRead(0x00942170u), chipRead(0x00942174u), chipRead(0x00942180u), chipRead(0x00942184u),
-         chipRead(0x00942188u), chipRead(0x0094218cu), chipRead(0x00942190u), chipRead(0x00942198u));
-    note("level 6: rxdma dst0 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x misc=%08x hp_addr=%08x/%08x int=%08x msi=%08x/%08x",
-         chipRead(0x00943070u), chipRead(0x00943074u), chipRead(0x00942690u), chipRead(0x00942694u),
-         chipRead(0x00942698u), chipRead(0x0094269cu), chipRead(0x009426a4u), chipRead(0x009426a8u),
-         chipRead(0x009426acu), chipRead(0x009426b0u), chipRead(0x009426b8u));
-    note("level 6: rxdma ctl: 4000=%08x 401c=%08x 4058=%08x 5500=%08x 5534=%08x 5538=%08x 553c=%08x 5540=%08x",
-         chipRead(0x00944000u), chipRead(0x0094401cu), chipRead(0x00944058u), chipRead(0x00945500u),
-         chipRead(0x00945534u), chipRead(0x00945538u), chipRead(0x0094553cu), chipRead(0x00945540u));
   }
+  note("level 6: rxdma rx1 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x st=%08x misc=%08x tp_addr=%08x/%08x cint=%08x/%08x",
+       chipRead(0x00943018u), chipRead(0x0094301cu), chipRead(0x00942168u), chipRead(0x0094216cu),
+       chipRead(0x00942170u), chipRead(0x00942174u), chipRead(0x00942178u), chipRead(0x00942184u),
+       chipRead(0x00942188u), chipRead(0x00942198u), chipRead(0x0094219cu));
+  note("level 6: rxdma rx1 r0_extra: 7c=%08x 80=%08x 8c=%08x 90=%08x 94=%08x",
+       chipRead(0x0094217cu), chipRead(0x00942180u), chipRead(0x0094218cu), chipRead(0x00942190u),
+       chipRead(0x00942194u));
+  note("level 6: rxdma dst0 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x st=%08x misc=%08x hp_addr=%08x/%08x pint=%08x/%08x",
+       chipRead(0x00943070u), chipRead(0x00943074u), chipRead(0x00942690u), chipRead(0x00942694u),
+       chipRead(0x00942698u), chipRead(0x0094269cu), chipRead(0x009426a0u), chipRead(0x009426a4u),
+       chipRead(0x009426a8u), chipRead(0x009426b4u), chipRead(0x009426b8u));
+  note("level 6: rxdma ctl: 4000=%08x 401c=%08x 4058=%08x 5500=%08x 5534=%08x 5538=%08x 553c=%08x 5540=%08x",
+       chipRead(0x00944000u), chipRead(0x0094401cu), chipRead(0x00944058u), chipRead(0x00945500u),
+       chipRead(0x00945534u), chipRead(0x00945538u), chipRead(0x0094553cu), chipRead(0x00945540u));
+  note("level 6: rxdma src r2: r00=(%08x %08x) r08=(%08x %08x) r10=(%08x %08x) rx1=(%08x %08x) m1_rx1=(%08x %08x) "
+       "rx0=(%08x %08x) rx3=(%08x %08x)",
+       chipRead(0x00943000u), chipRead(0x00943004u), chipRead(0x00943008u), chipRead(0x0094300cu),
+       chipRead(0x00943010u), chipRead(0x00943014u), chipRead(0x00943018u), chipRead(0x0094301cu),
+       chipRead(0x00943020u), chipRead(0x00943024u), chipRead(0x00943028u), chipRead(0x0094302cu),
+       chipRead(0x00943050u), chipRead(0x00943054u));
+  note("level 6: rxdma r0: r2000 base=%08x/%08x st=%08x misc=%08x; m1_rx1 base=%08x/%08x st=%08x misc=%08x",
+       chipRead(0x00942000u), chipRead(0x00942004u), chipRead(0x0094200cu), chipRead(0x00942010u),
+       chipRead(0x009421e0u), chipRead(0x009421e4u), chipRead(0x009421ecu), chipRead(0x009421f0u));
+  note("level 6: rxdma rx1 pf: cint_st=%08x empty=%08x pf_tmr=%08x pf_st=%08x tmr_thr=%08x b4=%08x b8=%08x d8=%08x",
+       chipRead(0x009421a0u), chipRead(0x009421a4u), chipRead(0x009421a8u), chipRead(0x009421acu),
+       chipRead(0x009421b0u), chipRead(0x009421b4u), chipRead(0x009421b8u), chipRead(0x009421d8u));
+  note("level 6: rxdma rx0 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x st=%08x misc=%08x tp_addr=%08x/%08x cint=%08x/%08x",
+       chipRead(0x00943028u), chipRead(0x0094302cu), chipRead(0x00942258u), chipRead(0x0094225cu),
+       chipRead(0x00942260u), chipRead(0x00942264u), chipRead(0x00942268u), chipRead(0x00942274u),
+       chipRead(0x00942278u), chipRead(0x00942288u), chipRead(0x0094228cu));
+  note("level 6: rxdma rx0 pf: cint_st=%08x empty=%08x pf_tmr=%08x pf_st=%08x tmr_thr=%08x",
+       chipRead(0x00942290u), chipRead(0x00942294u), chipRead(0x00942298u), chipRead(0x0094229cu),
+       chipRead(0x009422a0u));
+  note("level 6: rxdma rx3 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x id=%08x st=%08x misc=%08x tp_addr=%08x/%08x cint=%08x/%08x",
+       chipRead(0x00943050u), chipRead(0x00943054u), chipRead(0x009424b0u), chipRead(0x009424b4u),
+       chipRead(0x009424b8u), chipRead(0x009424bcu), chipRead(0x009424c0u), chipRead(0x009424ccu),
+       chipRead(0x009424d0u), chipRead(0x009424e0u), chipRead(0x009424e4u));
+  note("level 6: rxdma rx3 pf: cint_st=%08x empty=%08x pf_tmr=%08x pf_st=%08x tmr_thr=%08x",
+       chipRead(0x009424e8u), chipRead(0x009424ecu), chipRead(0x009424f0u), chipRead(0x009424f4u),
+       chipRead(0x009424f8u));
+  note("level 6: rxdma rx4 hw: r2 hp=%08x tp=%08x r0 base=%08x/%08x st=%08x misc=%08x",
+       chipRead(0x00943038u), chipRead(0x0094303cu), chipRead(0x00942348u), chipRead(0x0094234cu),
+       chipRead(0x00942354u), chipRead(0x00942358u));
+  note("level 6: DP post-check: ix0=%08x ix2=%08x ix3=%08x remap=%08x/%08x pn=%08x tclA4=%08x tcl6C0=%08x",
+       chipRead(kDpReoDestIx0), chipRead(kDpReoDestIx2), chipRead(kDpReoDestIx3),
+       chipRead(kDpReoErrDstRemap0), chipRead(kDpReoErrDstRemap1), chipRead(kDpReoPnInDest),
+       chipRead(kDpTclMiscCtrlA4), chipRead(kDpTclMiscCtrl6C0));
 }
 
 int level6(IOService *owner, PowerState &power, const Options &opt)
@@ -3857,13 +3949,16 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   if (gClient.shadowCount) ceBindShadow(gCe, gClient.shadowRegisters, gClient.shadowCount);
   gHttPlanned = false;
   if (wantRx && gHttPtr) {
-    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)));
+    const bool stockExtraHtt = (gArgs.l6pre & kPreStockExtraHtt) != 0;
+    gHttPlanned = httPlan(gHtt, gArena, (gArgs.l6pre & kPreRbmSw1) || (gArgs.level >= 8 && (gArgs.l8 & kL8RbmSw1)),
+                          stockExtraHtt);
     if (gHttPlanned) httFill(gHtt);
     note("level 6: the receive rings: %s (a refill ring of %u buffers of %u bytes for the firmware, %u radio buffer rings of "
-         "%u, %u error rings of %u, %u status rings of %u buffers, SRNG thresholds %s; the buffers return to %s)",
+         "%u, %u error rings of %u, %u status rings of %u buffers%s, SRNG thresholds %s; the buffers return to %s)",
          gHttPlanned ? "planned and filled for setup before VDEV/scan" : "not planned: the window has no room for them",
          kRxRefillEntries - 1, kRxBufferBytes, kRxRadios, kRxMacBufEntries, kRxRadios, kRxErrDstEntries, kRxRadios,
-         kRxMonStatusEntries - 1, (gArgs.l6pre & kPreZeroSrngThresh) ? "zeroed" : "stock",
+         kRxMonStatusEntries - 1, stockExtraHtt ? ", +stock refill1/tx_mon rings" : "",
+         (gArgs.l6pre & kPreZeroSrngThresh) ? "zeroed" : "stock",
          gHtt.rbm == kRxBufRbmSw1 ? "software ring 1" : "the firmware's own manager");
   } else if (wantRx) {
     note("level 6: the receive rings: not planned: host HttRx state allocation was refused");
@@ -3895,12 +3990,15 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.paceMs = gArgs.l6pace;
   options.holdMs = gArgs.l6hold;
   options.htt = gHttPlanned ? &gHtt : nullptr;
+  options.msiBus = gMsiSinkBus;
+  options.msiDataBase = kMsiSinkData;
   options.requestTclV2 = gArgs.level >= 8;
   options.initW53 = gArgs.w53;
   options.initW54 = gArgs.w54;
   options.initExt = gArgs.wmiInitExt;
   options.rxSelection = HttRxSelMode(gArgs.l6rxsel);
   options.rxHashMode = WmiRxHashMode(gArgs.rxHash);
+  options.rxHashAfterVdev = gArgs.rxHashPostVdev != 0;
   options.rxHashPdevId = gArgs.rxHashPdev;
   if (options.rxHashMode != WmiRxHashMode::Off) {
     uint64_t up = 0;
@@ -3915,8 +4013,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     };
     fillSeed(options.rxHashIpv4, kWmiLroIpv4SeedWords);
     fillSeed(options.rxHashIpv6, kWmiLroIpv6SeedWords);
-    note("level 6: piano-wifi-rxhash=%u (%s), pdev %u", gArgs.rxHash, wmiRxHashModeName(options.rxHashMode),
-         options.rxHashPdevId);
+    note("level 6: piano-wifi-rxhash=%u (%s), pdev %u, post-vdev %u", gArgs.rxHash,
+         wmiRxHashModeName(options.rxHashMode), options.rxHashPdevId, unsigned(options.rxHashAfterVdev));
   }
   options.kiwiDbs = bootArg("piano-wifi-kiwi-dbs", 0) == 1;
   if (options.kiwiDbs)
@@ -3968,6 +4066,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
                            ((gArgs.l6pre & kPreRxRings) ? gArgs.scanWaitMs + 4000u : 0u) +
                            ((gArgs.l6pre & kPreDiag) ? 2000u : 0u);
   int step = gLink.step;
+  bool postWmiReoDone = false, preScanSnapDone = false;
   while (step != kLinkDone && step != kLinkStopped && step != kLinkHandOff) {
     if (__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
       note("level 6: a suspend asked the radio to stop during %s", linkStepName(step));
@@ -3975,6 +4074,23 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
     }
     const uint32_t priorSnaps = gLink.ringSnaps;
     step = linkRun(gLink, nowMs());
+    const bool readyForScan = step == kLinkVdev || step == kLinkScanStart || step == kLinkScanning;
+    if (!postWmiReoDone && gDpPlanned && gDp.programmed && gLink.srngSent >= gLink.options.srngCount() &&
+        readyForScan && (gArgs.l6pre & kPreStockPostWmiReo)) {
+      note("level 6: DP pre-postWmiReo: gen=%08x ix0=%08x ix2=%08x ix3=%08x pn=%08x misc=%08x tcl=(%08x %08x)",
+           chipRead(kDpReoGenEnable), chipRead(kDpReoDestIx0), chipRead(kDpReoDestIx2), chipRead(kDpReoDestIx3),
+           chipRead(kDpReoPnInDest), chipRead(kDpReoMiscCtrl), chipRead(kDpTclMiscCtrlA4),
+           chipRead(kDpTclMiscCtrl6C0));
+      dpProgramPostWmiReo(gDp, gChipIo);
+      postWmiReoDone = true;
+      note("level 6: DP postWmiReo applied: gen=%08x ix2=%08x ix3=%08x pn=%08x misc=%08x",
+           chipRead(kDpReoGenEnable), chipRead(kDpReoDestIx2), chipRead(kDpReoDestIx3),
+           chipRead(kDpReoPnInDest), chipRead(kDpReoMiscCtrl));
+    }
+    if (!preScanSnapDone && readyForScan) {
+      dumpRxdmaSnap("before-scan");
+      preScanSnapDone = true;
+    }
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
     // and dropped (nothing is associated yet).
     if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t) {});
@@ -4080,6 +4196,12 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
          (unsigned long long)took, gLink.countryStatus, gLink.regEvents, gLink.regRefused,
          gLink.reg.seen ? gLink.reg.alpha2 : "none");
   }
+  if (gArgs.l6pre & (kPreStockPreScan | kPreStockFstFisa | kPreStockDualMacCfg | kPreStockPostHttParams |
+                     kPreStockHtt56Msi | kPreStockDpMmio))
+    note("level 6: stock init: preWmi=%u postWmi=%u httExtra=%u htt56Msi=%u htt25=%u macConfig=%u dpStockMmio=%u",
+         gLink.stockPdevSent, gLink.stockPostHttSent, gLink.stockHttSent,
+         unsigned((gArgs.l6pre & kPreStockHtt56Msi) != 0), unsigned(gLink.httVdev25Sent),
+         unsigned(gLink.macConfigSent), unsigned((gArgs.l6pre & kPreStockDpMmio) != 0));
   if (gLink.unknownEvents) {
     char ids[120] = {};
     uint32_t at = 0;
@@ -4211,6 +4333,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   note("level 6: %s after %llu ms (step %d: %s%s%s)", done ? "the scan is done" : "stopped",
        (unsigned long long)(nowMs() - started), done ? gLink.step : gLink.failedStep,
        linkStepName(done ? gLink.step : gLink.failedStep), done ? "" : ", ", done ? "" : linkErrorName(gLink.error));
+  if (done && !gChipDead) dumpRxdmaSnap("after-scan");
   // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
   if (!handOff) {
     linkTeardown();
@@ -7061,18 +7184,19 @@ int level7(IOService *owner)
   env.reg = &gLink.reg;
   env.heRadio = &gLink.caps.heRadio;
   env.svc11ax = gLink.caps.he;
+  env.svcAggrFlag = gLink.caps.svcAggrFlag == WmiSupport::Present;
   env.chanList = &gLink.chanList;
   env.htt = (gHttPlanned && gLink.httEndpoint > 0) ? &gHtt : nullptr;
   for (unsigned i = 0; i < kAssocFrameBuffers; ++i) env.frame[i] = gStaFrames[i];
   env.reoq = gStaReoq;
   o.maxCandidates = gArgs.l7cands;
   note("level 7: piano-wifi-l7=%#x (parameters %u, peer data %u, peer map %u, 5 GHz first %u, radar %u, deauth %u, %s frames, "
-       "dry run %u, transmit power %u, directed probes %u, next access point %u, nss chain params %u)",
+       "dry run %u, transmit power %u, directed probes %u, next access point %u, nss chain params %u, custom aggr %u)",
        o.flags, (o.flags & kStaFlagParams) ? 1u : 0u, (o.flags & kStaFlagPeerData) ? 1u : 0u, (o.flags & kStaFlagPeerMap) ? 1u : 0u,
        (o.flags & kStaFlagPrefer5) ? 1u : 0u, (o.flags & kStaFlagRadarOk) ? 1u : 0u, (o.flags & kStaFlagDeauth) ? 1u : 0u,
        (o.flags & kStaFlagNativeWifi) ? "native Wi-Fi" : "802.3", (o.flags & kStaFlagNoJoin) ? 1u : 0u,
        (o.flags & kStaFlagTxPower) ? 1u : 0u, (o.flags & kStaFlagDirected) ? 1u : 0u, (o.flags & kStaFlagNextAp) ? 1u : 0u,
-       (o.flags & kStaFlagNssChainParams) ? 1u : 0u);
+       (o.flags & kStaFlagNssChainParams) ? 1u : 0u, (o.flags & kStaFlagCustomAggrSize) ? 1u : 0u);
   note("level 7: the profile waited for up to %u ms (the sysctl%s), %u try(s) of %u ms per frame, up to %u access point(s), "
        "watched %u ms%s, %u scan(s) of our own",
        o.profileWaitMs, gArgs.l7file ? " or its root-only file, read every 2 s" : " only", o.frameTries, o.frameWaitMs,

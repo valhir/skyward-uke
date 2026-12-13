@@ -142,7 +142,7 @@ struct Dp {
   uint32_t freeTx = 0;             // index of first free TX cookie, kDpTxBuffers ends the list
   HttRx *rx = nullptr;             // the refill ring the receive buffers go back into
   RxLayout rxLayout = RxLayout::Port;
-  bool planned = false, programmed = false, txReady = false;
+  bool planned = false, programmed = false, txReady = false, stockMmio = false, stockSrngReset = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
@@ -201,6 +201,7 @@ inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool
   const uint32_t sizeWords = r.entries * r.words;
   r.ours = r.taken = 0;
   if (r.theirs) *r.theirs = 0;
+  if (dp.stockSrngReset) write(dp, io, r.r0 + kRingMisc, kRingMiscReset);
   write(dp, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
   write(dp, io, r.r0 + kRingBaseMsb,
         uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
@@ -449,7 +450,9 @@ inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
   case kDpBlockReoExc: return ring(dp.reoExc, false);
   case kDpBlockReoCmd: return ring(dp.reoCmd, true);
   case kDpBlockReoStatus: return ring(dp.reoStatus, false);
-  case kDpBlockReoSetup: return DpBlockRange{kDpReoGenEnable, kDpTclDscpTidMap + kDpDscpTidTables * kDpDscpTidTblBytes, 0};
+  case kDpBlockReoSetup:
+    return DpBlockRange{kDpReoGenEnable,
+                        dp.stockMmio ? kDpTclMiscCtrl6C0 : (kDpTclDscpTidMap + kDpDscpTidTables * kDpDscpTidTblBytes), 0};
   case kDpBlockCc: return DpBlockRange{kDpWbmSwCookieCfg0, kDpReoSwCookieCfg1, 0};
   case kDpBlockReo: return DpBlockRange{dp.reo.r0, dp.reoExtra[2].r0 + kDstRingProducerInt, dp.reo.r2};
   default: return DpBlockRange{};
@@ -512,8 +515,16 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
       write(dp, io, kDpReoAgingIx0 + 4, kDpReoAgingBeUs);
       write(dp, io, kDpReoAgingIx0 + 8, kDpReoAgingBeUs);
       write(dp, io, kDpReoAgingIx0 + 12, kDpReoAgingVoUs);
-      write(dp, io, kDpReoDestIx2, kDpReoHashAllSw1);
-      write(dp, io, kDpReoDestIx3, kDpReoHashAllSw1);
+      if (dp.stockMmio) {
+        write(dp, io, kDpTclMiscCtrlA4, 0x00000c04u);
+        write(dp, io, kDpTclMiscCtrl6C0, 0x00fac688u);
+        write(dp, io, kDpReoDestIx0, 0x66543211u);
+        write(dp, io, kDpReoDestIx2, 0x21987321u);
+        write(dp, io, kDpReoDestIx3, 0x73219873u);
+      } else {
+        write(dp, io, kDpReoDestIx2, kDpReoHashAllSw1);
+        write(dp, io, kDpReoDestIx3, kDpReoHashAllSw1);
+      }
       write(dp, io, kDpReoErrDstRemap0, 0);
       write(dp, io, kDpReoErrDstRemap1, 0);
       write(dp, io, kDpReoPnInDest, 1);
@@ -571,6 +582,23 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
     if (block + 1 > dp.blocksDone) dp.blocksDone = block + 1;
   }
   if (dp.blocksDone >= kDpBlocks) dp.programmed = true;
+}
+
+// Re-program Stock Android's 11 REO control registers after WMI_INIT / HTT setup so firmware WMI_INIT defaults cannot linger.
+inline void dpProgramPostWmiReo(Dp &dp, const ChipIo &io)
+{
+  if (!dp.planned) return;
+  dpdetail::write(dp, io, kDpReoGenEnable, 0x807bff0du);
+  dpdetail::write(dp, io, kDpReoMiscCtrl, 0x0c000008u);
+  dpdetail::write(dp, io, kDpReoAgingIx0 + 0, kDpReoAgingBeUs);
+  dpdetail::write(dp, io, kDpReoAgingIx0 + 4, kDpReoAgingBeUs);
+  dpdetail::write(dp, io, kDpReoAgingIx0 + 8, kDpReoAgingBeUs);
+  dpdetail::write(dp, io, kDpReoAgingIx0 + 12, kDpReoAgingVoUs);
+  dpdetail::write(dp, io, kDpReoDestIx2, 0x21987321u);
+  dpdetail::write(dp, io, kDpReoDestIx3, 0x73219873u);
+  dpdetail::write(dp, io, kDpReoErrDstRemap0, 0u);
+  dpdetail::write(dp, io, kDpReoErrDstRemap1, 0u);
+  dpdetail::write(dp, io, kDpReoPnInDest, 1u);
 }
 
 template <class Trace>

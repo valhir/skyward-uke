@@ -244,6 +244,8 @@ struct WlfwClient {
   unsigned mode = 0, shadow = 0;         // piano-wifi-mode, piano-wifi-shadow
   bool calPass = false, calDone = false; // cold-boot calibration pass vs mission pass after calibration
   bool sendIni = false;                  // opt-in QMI_WLFW_INI_REQ (0x002f, piano-wifi-fwlog)
+  bool mloCapable = true;                // piano-wifi-mlo: emit QMI HOST_CAP MLO TLVs 0x21..0x26
+  bool stockQmi = false;                 // piano-wifi-qmi-stock: match live stock Android cnss2.ko HOST_CAP/WLAN_CFG
   uint64_t ddrStart = 0, ddrSize = 0, msiBus = 0;   // IOVA/DDR window and MSI sink page for QMI host_cap ddr_range (0x1f)
   // what the firmware told us
   uint8_t radios = 0, macs = 0;
@@ -426,9 +428,9 @@ inline bool byAddress(WlfwClient &c, uint16_t message, const char *name)
 
 // The configuration message's TLVs, so that the host tests can read them back on their own: the host version string, the chip's
 // nine copy-engine pipes, the fourteen service-to-pipe entries, and the shadow registers when there are any.
-inline void wlfwBuildCfg(QmiWriter &w, const uint32_t *shadow, unsigned shadowCount)
+inline void wlfwBuildCfg(QmiWriter &w, const uint32_t *shadow, unsigned shadowCount, bool stockQmi = false)
 {
-  qmiString(w, 0x10, kHostVersionString, 16);
+  qmiString(w, 0x10, stockQmi ? kHostVersionStringStock : kHostVersionString, 16);
   qmiTlvBegin(w, 0x11);
   qmiLe(w, kCePipeCount, 1);
   for (const CePipeConfig &pipe : kCePipes) {
@@ -477,7 +479,7 @@ inline void wlfwBuildRespondMem(QmiWriter &w, const WlfwClient &c)
 // reloaded, which level 5 does not do).
 inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned shadow, uint64_t ddrStart = 0,
                       uint64_t ddrSize = 0, uint64_t msiBus = 0, bool calPass = false, bool calDone = false,
-                      bool sendIni = false)
+                      bool sendIni = false, bool mloCapable = true, bool stockQmi = false)
 {
   if (c.step != kWlfwStepIdle) {
     wlfwdetail::fail(c, kWlfwErrState);
@@ -490,6 +492,8 @@ inline bool wlfwStart(WlfwClient &c, const WlfwIo &io, unsigned mode, unsigned s
   c.calPass = calPass;
   c.calDone = calDone;
   c.sendIni = sendIni;
+  c.mloCapable = mloCapable;
+  c.stockQmi = stockQmi;
   c.pendingCalDone = false;
   c.ddrStart = ddrStart;
   c.ddrSize = ddrSize;
@@ -537,24 +541,26 @@ inline bool wlfwEnter(WlfwClient &c, int step)
         qmiTlvEnd(w);
       }
       qmiU32(w, 0x20, kWlfwHostBuildSecondary);   // QMI_HOST_BUILD_TYPE_SECONDARY_V01 (2)
-      qmiU8(w, 0x21, 1);                          // mlo_capable
-      qmiU16(w, 0x22, 0);                         // mlo_chip_id
-      qmiU8(w, 0x23, 0);                          // mlo_group_id
-      qmiU16(w, 0x24, kWlfwMaxMloPeer);           // max_mlo_peer (32)
-      qmiU8(w, 0x25, 1);                          // mlo_num_chips (1)
-      // TLV 0x26: mlo_chip_info[3] STATIC array (18 bytes, no length prefix):
-      // chip 0 = {chip_id=0, num_local_links=2, hw_link_id={0,1}, valid_mlo_link_id={1,1}}, chips 1..2 zeroed.
-      qmiTlvBegin(w, 0x26);
-      for (uint32_t i = 0; i < kWlfwMaxMloChips; ++i) {
-        qmiLe(w, 0, 1);
-        qmiLe(w, i == 0 ? kWlfwMaxMloLinksPerChip : 0, 1);
-        qmiLe(w, 0, 1);
-        qmiLe(w, i == 0 ? 1 : 0, 1);
-        qmiLe(w, i == 0 ? 1 : 0, 1);
-        qmiLe(w, i == 0 ? 1 : 0, 1);
+      if (c.mloCapable) {
+        qmiU8(w, 0x21, 1);                          // mlo_capable
+        qmiU16(w, 0x22, 0);                         // mlo_chip_id
+        qmiU8(w, 0x23, 0);                          // mlo_group_id
+        qmiU16(w, 0x24, kWlfwMaxMloPeer);           // max_mlo_peer (32)
+        qmiU8(w, 0x25, 1);                          // mlo_num_chips (1)
+        // TLV 0x26: mlo_chip_info[3] STATIC array (18 bytes, no length prefix):
+        // default: {0, 2, 0, 1, 1, 1}; stock cnss2.ko: {0, 2, 1, 1, 1, 1}, chips 1..2 zeroed.
+        qmiTlvBegin(w, 0x26);
+        for (uint32_t i = 0; i < kWlfwMaxMloChips; ++i) {
+          qmiLe(w, 0, 1);
+          qmiLe(w, i == 0 ? kWlfwMaxMloLinksPerChip : 0, 1);
+          qmiLe(w, (i == 0 && c.stockQmi) ? 1 : 0, 1);
+          qmiLe(w, i == 0 ? 1 : 0, 1);
+          qmiLe(w, i == 0 ? 1 : 0, 1);
+          qmiLe(w, i == 0 ? 1 : 0, 1);
+        }
+        qmiTlvEnd(w);
       }
-      qmiTlvEnd(w);
-      qmiU64(w, 0x27, kWlfwFeatureList);          // wlan_en_avail (0x04); QDSS enabled
+      qmiU64(w, 0x27, c.stockQmi ? kWlfwFeatureListStockLive : kWlfwFeatureList);   // default 0x04; stock cnss2.ko 0x06
     });
   case kWlfwStepRespondMem:
     c.pendingMemRequest = false;
@@ -583,7 +589,7 @@ inline bool wlfwEnter(WlfwClient &c, int step)
     return request(c, kWlfwWlanIni, [](QmiWriter &w) { qmiU8(w, 0x10, 1); });   // the firmware's own log on
   case kWlfwStepCfg:
     c.shadowCount = c.shadow ? shadowList(c.shadowRegisters, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount) : 0;
-    return request(c, kWlfwWlanCfg, [&c](QmiWriter &w) { wlfwBuildCfg(w, c.shadowRegisters, c.shadowCount); });
+    return request(c, kWlfwWlanCfg, [&c](QmiWriter &w) { wlfwBuildCfg(w, c.shadowRegisters, c.shadowCount, c.stockQmi); });
   case kWlfwStepMode:
     return request(c, kWlfwWlanMode, [&c](QmiWriter &w) {
       qmiU32(w, 0x01, c.calPass ? kFirmwareModeCal : kFirmwareModeNormal);

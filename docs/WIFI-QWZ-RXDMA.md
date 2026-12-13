@@ -123,3 +123,50 @@ python3 tools/wifi-boot-matrix.py --check
 ```
 
 普通和 ASan/UBSan 对照输出相同，原厂模块 252 个函数及 246 项调用检查通过。另按 README-WIFI 运行 14 组普通主机测试和 4 组 ASan/UBSan。这里的通过表示复现了记录的行为，不能代替硬件验证。
+
+## 7. Android 实机冷启动基线抓包对照与新增可选开关
+
+在已 root 原厂 Android（`qca_cld3_kiwi_v2.ko`，通过 `con_mode 0→4→0` 触发冷态 Mission 重建并完成连网；原始转储仅留在仓库外 `../muyu-private-dump/android-baseline-20261213/`）完成只读 INI 读取与 `wmi`/`htt`/`hal_srng`/`lro_cfg`/`htc_htt` 动态插桩抓包，实机验证结果如下：
+
+1. **原厂运行时 INI 与数据路径配置**：
+   - `dp_rx_hash 1`、`LROEnable 0`、`GROEnable 1`、`dp_rx_buffer_size 2048`、`dp_rxdma_refill_ring 16384`、`dp_rxdma_buf_ring 4096`、`dp_rxdma_err_dst_ring 1024`、`dp_rxdma_monitor_status_ring 1024`、`dp_rxdma_monitor_buf_ring 4096`、`dp_rxdma_monitor_dst_ring 2048`、`mon_drop_thresh 32`、`full_mon_mode 0`、`delay_mon_replenish 1`、`dp_rx_fisa_enable 1`、`dp_rx_fst_in_cmem 1`、`dp_rx_flow_search_table_size 256`、`gDualMacFeatureDisable 6`、`dp_pdev_lmac_ring 0`、`dp_base_hw_macid 1`、`dp_reo_dest_rings 8`、`dp_reo_rings_map 63`、`dp_reo_dst_ring 6144`。
+2. **HTT H2T 消息与 10 条 `HTT 0x0b` SRNG 实际序列**：
+   - 仅见 `HTT 0x0b`（10 条）、`HTT 0x0c`（2 条）、`HTT 0x12`（FSE/FISA，`len=56`）、`HTT 0x15`（`len=12`，`w1=0x1f`，`w2=0xffffffff`）与 VDEV 挂接后的 `HTT 0x25`/`0x125`（`len=4`）；**未发 `HTT 0x11`（PPDU stats）**。
+
+| 序号 | `HTT 0x0b` `w0` | `rid` | `pdev` | 方向 / 条目×字 | `w11` / `w12` | 与 `PianoWifi` 默认（7 条）对照 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `0x0205000b` | `5` | `0` | `SW2SW` `16384×2` | `0x400000` / `0x400` | 同 `refill[0]` |
+| 2 | `0x0206000b` | `6` | `0` | `SW2SW` `16384×2` | `0x400000` / `0x400` | 原厂额外 `refill[1]`（`PianoWifi` 默认缺） |
+| 3 | `0x0109010b` | `9` | `1` | `SW2HW` `4096×4` | `0x10000` / `0x1000` | 原厂 `TX_MON_BUF` HAL 24（`PianoWifi` 默认缺） |
+| 4 | `0x0100010b` | `0` | `1` | `SW2HW` `4096×2` | `0x400000` / `0x400` | 同 `mac_buf[0]` |
+| 5 | `0x0007010b` | `7` | `1` | `HW2SW` `1024×8` | `0x10008` / `0x0` | **仅发一条** `RXDMA_ERR_DST`（HAL 15 `max=1`）；`PianoWifi` 默认发 `pdev=1,2` 两条 |
+| 6 | `0x0101010b` | `1` | `1` | `SW2HW` `1024×2` | `0x400002` / `0x100` | 同 `mon_status[0]` |
+| 7 | `0x000a010b` | `10` | `1` | `HW2SW` `2048×4` | `0x0` / `0x0` | 原厂 `TX_MON_DST` HAL 25 `pdev=1`（`PianoWifi` 默认缺） |
+| 8 | `0x0100020b` | `0` | `2` | `SW2HW` `4096×2` | `0x400000` / `0x400` | 同 `mac_buf[1]` |
+| 9 | `0x0101020b` | `1` | `2` | `SW2HW` `1024×2` | `0x400002` / `0x100` | 同 `mon_status[1]` |
+| 10 | `0x000a020b` | `10` | `2` | `HW2SW` `2048×4` | `0x0` / `0x0` | 原厂 `TX_MON_DST` HAL 25 `pdev=2`（`PianoWifi` 默认缺） |
+
+3. **`HTT 0x0c` 与 WMI 时序实测**：
+   - Mission 冷启动仅发 2 条 `HTT 0x0c`（`0x0c00010c`、`0x0c00020c`，`len=112`，`w1=0x800`，`w4=0x1000000`，`w5=0x200000`，`w6=0xd`，`w7=0x110`，`w8=0x900000`，`w11=0x20`），与 `httBuildRxSelectionKiwi(..., mode4=false)` 逐字一致；**Mission 初始化阶段零 `MON_STATUS` `0x0c`**（`0x0801010c`/`0x0801020c` 仅出现在旧会话 teardown）。
+   - **首次 `VDEV_CREATE` 后紧随 `WMI 0x1d010`**：`dp_vdev_attach_wifi3` → `send_lro_config_cmd_tlv`（`lro_en=0x1 tcp_flag=0x1ee10 pdev=0`），报文 `len=80, w0=0x1aa004c`，与 `KiwiGro` 模式逐字节一致（仅触发时机位于 `VDEV_CREATE` 之后）。
+   - **初始化与入网 WMI**：`WMI 0x1` 后紧随 `0xa005`（`send_dfs_phyerr_offload_en_cmd_tlv`，`len=8`, `w0=0x2500004`）；`VDEV_START`（`0x5003`）前依次下发 `0x6001` → `0x6004` → 17×`0x6013` → `0x5021`（`76 B`，`w0=0x2fb0048`）→ 2×`0x5019`（`wma_set_tx_rx_aggr_size`，`len=20`, `w0=0x20e0010`；首条 AMPDU `w2=0x400, w3=0x400, w4=0x0`，次条 AMSDU `w2=0x0, w3=0x0, w4=0x4`，另据服务位 `0xf6` 附加 `0x40`）。
+4. **已合入的纯可选开关（默认启动路径完全不变）**：
+
+| 开关 / 标志位 | 值 | 作用 |
+| --- | --- | --- |
+| `kPreSingleErrDst`（`piano-wifi-l6pre`） | `1u << 12` | 仅宣告 `pdev=1` 单条 `RXDMA_ERR_DST`（跳过 `pdev=2`） |
+| `kPreNoMonStatusRxSel`（`piano-wifi-l6pre`） | `1u << 13` | 仅省去 `MON_STATUS` 的两条 `HTT 0x0c`（保留 10 条或 7 条 `0x0b`） |
+| `kPreStockExtraHtt`（`piano-wifi-l6pre`） | `1u << 14` | 按原厂 10 环序补充规划与宣告 `refill[1]`（`rid=6`）、`TX_MON_BUF`（`rid=9`）与 `TX_MON_DST`（`rid=10`） |
+| `kPreDfsPhyerrOffload`（`piano-wifi-l6pre`） | `1u << 15` | 在 `WMI_READY` 后紧接发送 `WMI 0xa005`（`kLinkDfsPhyerr=633`） |
+| `piano-wifi-rxhash-postvdev` | `1`（默认 `0`） | 将 `WMI 0x1d010` 推迟至首次 `VDEV_CREATE` 之后、首轮扫描之前发出 |
+| `kStaFlagCustomAggrSize`（`piano-wifi-l7`） | `1u << 12` | 于 `VDEV_START` 前（`0x5021` 后）发送两条 `WMI 0x5019`（AMPDU `0x400` 与 AMSDU `0`/`0x4`） |
+| `kWmiInitExtStockLive`（`piano-wifi-wmiinit-ext`） | `16`（`1u << 4`） | 在 `WMI_INIT` 中发送实机抓包还原的完整 83 字 `wmi_resource_config`（`W1=0x11`、`W13=0`、`W43=0x80080600`、`W53=1`、`W54=7`、`W55=0x10`、`W56=0x32`、`W58=2`、`W61=0xffffffff`、`W63=5`、`W67=0x40e0`、`W68=0x407b`、`W72=8`、`W73=1`） |
+| `piano-wifi-qmi-stock` | `1`（默认 `0`） | `QMI HOST_CAP` 使用原厂 `feat=0x6`（`kWlfwFeatureListStockLive`）与 `mlo_chip_info[0]={0,2,1,1,1,1}`，并在 `WLAN_CFG` 写入 `"5.2.1.91G"` |
+
+5. **实机完整 `WMI_INIT` 与 `hal_reo_config_kiwi` 补充抓取（`kprobe_wmi_init_full.txt`，仓库外存档）**：
+   - `hal_reo_config_kiwi` 在原厂 Android 冷启动调用两次：`gen=0x807bff01, misc_b10=0x0`（对应 `REO1_GEN_ENABLE=0x807bff0d`、`REO1_MISC_CTL=0x0c000008`，与 Boot 66/67/68 实机 `DP state` 完全一致，排除 REO 配置差异）。
+   - `WMI 0x0001`（`372 B`）之后、`HTT 0x0b` 之前，原厂还依次发出 `0x0a005`、`2×0x04034`（`send_dbr_cfg_cmd_tlv` `pdev=1,2`，`128×2048 B`）、`2×0x1d01f` 与 `2×0x04003`（`0xca=1, 0xcf=0`）；紧随 `HTT 0x0c` 与 `0x12`/`0x15` 之后下发 `14×0x04031`、`0x1d01f`、`0x03003`、`0x03007`、`0x3e001`、`0x0e003`。
+6. **实机冷启动 MMIO 写寄存器抓包对照（`kprobe_mmio_init.txt`，3734 事件，仓库外存档）**：
+   - 原厂冷启动期间对 RXDMA（`0x0094xxxx`）**零写入**（完全由 Q6 固件配置）。
+   - 核心 CMEM/HWCC（`0xa38050/54`、`0xa34040/44/7c/90/94`）、REO 配置（`0xa38000=0x807bff0d`、`0xa38b7c=0x0c000008`、`0xa38b08..14`、`0xa38028/2c/4c`）、CE 与 36 影子槽及 `WBM_IDLE_LINK=0x43`/`SW2WBM=0x42`/`SW2REO=0x42`/`REO_CMD=0x42` 均与 `PianoWifi` 一致。
+   - 仅有的 MMIO 差异均为 Level 8 TX/RX 多环及中断配置：`0xa440a4=0xc04`（TX bank 6 默认配置）、`0xa446c0=0x00fac688`（PCP-TID 映射）、`0xa38004=0x66543211` 与 `0xa3800c=0x21987321`/`0xa38010=0x73219873`（8 条 REO2SW 环哈希映射），以及第 4 条 TCL 环、第 5 条 WBM2SW 环和各环 MSI/中断阈值，留待 Level 8 跟进。

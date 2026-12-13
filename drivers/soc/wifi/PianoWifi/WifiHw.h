@@ -397,6 +397,7 @@ constexpr uint64_t kWlfwFeatureWlanEnAvail = 1ull << 2, kWlfwFeatureQdssCfgMiss 
                    kWlfwFeaturePerstNoPull = 1ull << 4, kWlfwFeatureAuxUc = 1ull << 6;
 constexpr bool kHasAuxUc = false;
 constexpr uint64_t kWlfwFeatureList = kWlfwFeatureWlanEnAvail;
+constexpr uint64_t kWlfwFeatureListStockLive = (1ull << 1) | kWlfwFeatureWlanEnAvail;   // 0x6 (stock cnss2.ko cnss_stats)
 constexpr bool kHasQdss = (kWlfwFeatureList & kWlfwFeatureQdssCfgMiss) == 0;
 constexpr uint32_t kWlfwMemCfgModeDefault = 0;   // the memory configuration mode: the full-size one
 // The firmware's memory region types, and the download types.
@@ -412,6 +413,7 @@ constexpr uint32_t kBoardFileLimit = 256 * 1024; // this chip's board-file size 
 constexpr uint8_t kBoardIdDefault = 0xff;        // the file identifier when the firmware reports no board identifier
 constexpr uint32_t kFirmwareModeNormal = 0, kFirmwareModeOff = 4, kFirmwareModeCal = 7;
 constexpr const char *kHostVersionString = "WIN";   // the host version string the service expects
+constexpr const char *kHostVersionStringStock = "5.2.1.91G";   // live stock Android cnss_wlfw_wlan_cfg_send_sync
 constexpr uint32_t kWlfwTimeoutMs = 10000;          // the service's own request timeout
 // Stock modem_a image/kiwi/ files for Xiaomi Pad 7 Pro (o81 CN, WCN7850 kiwi_v2).
 constexpr const char *kBoardName = "bd_o81.elf";            // board data, an ELF: download type 1
@@ -515,7 +517,7 @@ constexpr uint32_t kDstRingHpAddrLo = 0x14, kDstRingHpAddrHi = 0x18, kDstRingPro
 constexpr uint32_t kRingBaseMsbAddrHi = 0xffu, kRingBaseMsbSizeShift = 8, kRingBaseMsbSizeMask = 0xfffffu;
 constexpr uint32_t kCeRingSizeMaxWords = 0xffffu;   // what a copy-engine ring's size field takes, narrower than the field
 constexpr uint32_t kRingIdEntrySizeMask = 0xffu, kRingIdRingIdShift = 8;
-constexpr uint32_t kRingMiscEnable = 1u << 6, kRingMiscLoopCountDisable = 1u << 1;
+constexpr uint32_t kRingMiscEnable = 1u << 6, kRingMiscReset = 1u << 7, kRingMiscLoopCountDisable = 1u << 1;
 constexpr uint32_t kRingAddrLowMask = 0xffffffffu, kRingAddrHiShift = 32;
 // The ring identifiers this chip gives its copy-engine rings (a destination-direction ring carries its own in its register).
 constexpr uint32_t kRingIdCe0Src = 64, kRingIdCe0Dst = 81, kRingIdCe0DstStatus = 100;
@@ -584,7 +586,8 @@ constexpr uint32_t kWmiCmdIdMask = 0xffffffu;
 constexpr uint32_t kWmiTlvLenMask = 0xffffu, kWmiTlvTagShift = 16;
 enum WmiCommand : uint32_t {
   kWmiCmdInit = 0x00001, kWmiCmdStartScan = 0x03001, kWmiCmdStopScan = 0x03002, kWmiCmdScanChanList = 0x03003,
-  kWmiCmdPdevSetParam = 0x04003, kWmiCmdPdevSetHwMode = 0x0401e, kWmiCmdVdevCreate = 0x05001, kWmiCmdVdevDelete = 0x05002,
+  kWmiCmdPdevSetParam = 0x04003, kWmiCmdPdevSetHwMode = 0x0401e, kWmiCmdPdevSetDualMacConfig = 0x0401f,
+  kWmiCmdVdevCreate = 0x05001, kWmiCmdVdevDelete = 0x05002,
 };
 enum WmiEvent : uint32_t {
   kWmiEvtServiceReady = 0x00001, kWmiEvtReady = 0x00002, kWmiEvtServiceAvailable = 0x00003, kWmiEvtScan = 0x03001,
@@ -599,7 +602,7 @@ enum WmiTag : uint32_t {
   kWmiTagHostMemoryChunk = 0x04c, kWmiTagStartScanCmd = 0x04d, kWmiTagStopScanCmd = 0x04e, kWmiTagChannel = 0x050,
   kWmiTagPdevSetParamCmd = 0x052, kWmiTagVdevCreateCmd = 0x056, kWmiTagVdevDeleteCmd = 0x057,
   kWmiTagVdevTxrxStreams = 0x19b, kWmiTagServiceReadyExtEvent = 0x1ac, kWmiTagVdevDeleteRespEvent = 0x1c2,
-  kWmiTagPdevSetHwModeCmd = 0x203, kWmiTagPdevSetHwModeResp = 0x206, kWmiTagMacPhyCapabilities = 0x210,
+  kWmiTagPdevSetHwModeCmd = 0x203, kWmiTagPdevSetDualMacConfigCmd = 0x204, kWmiTagPdevSetHwModeResp = 0x206, kWmiTagMacPhyCapabilities = 0x210,
   kWmiTagHwModeCapabilities = 0x211, kWmiTagSocMacPhyHwModeCaps = 0x212, kWmiTagHalRegCapabilitiesExt = 0x213,
   kWmiTagSocHalRegCapabilities = 0x214, kWmiTagServiceAvailableEvent = 0x22f,
   kWmiTagPdevBandToMac = 0x24b, kWmiTagHeRateSet = 0x285,
@@ -657,6 +660,8 @@ constexpr uint32_t kWmiInitExtFlag1PeerMap = 1u << 0;
 constexpr uint32_t kWmiInitExtFlag1Full = 1u << 1;
 constexpr uint32_t kWmiInitExtW56 = 1u << 2;
 constexpr uint32_t kWmiInitExtHostSvc = 1u << 3;
+// bit 4 (16): replace resource_config with exact 83 words captured live from stock Android qca_cld3_kiwi_v2.ko init_cmd_send_tlv
+constexpr uint32_t kWmiInitExtStockLive = 1u << 4;
 constexpr uint32_t kWmiCfgMaxRnrNeighbours = 16u;     // word 69 (0x10 in qca_cld3_kiwi_v2 init_cmd_send_tlv)
 constexpr uint32_t kWmiMaxMemRequests = 32;       // how many the firmware may ask for in its service-ready event
 constexpr uint32_t kWmiPdevIdSoc = 0;
@@ -740,7 +745,23 @@ constexpr uint32_t kPreHwMode = 1u << 0, kPrePdevParams = 1u << 1, kPreChanList 
 constexpr uint32_t kPreRxRings = 1u << 7, kPreDiag = 1u << 8, kPreRbmSw1 = 1u << 9;
 // bit 10: the two RXDMA monitor-status rings are planned but not announced (ath12k's WCN7850 path has none)
 // bit 11: zero HTT 0x0b W11/W12 interrupt/low-threshold words instead of stock Kiwi static SRNG thresholds (A/B diagnostic)
-constexpr uint32_t kPreNoMonStatus = 1u << 10, kPreZeroSrngThresh = 1u << 11;
+// bit 12: announce only a single RXDMA_ERR_DST ring (pdev 1, matching stock Android HAL 15 max=1)
+// bit 13: omit MON_STATUS (rid=1) HTT 0x0c selection messages (matching stock Android cold Mission init)
+// bit 14: include stock Android extra HTT 0x0b rings (refill1 rid=6, TX_MON_BUF rid=9, TX_MON_DST rid=10) in stock order
+// bit 15: send WMI 0xa005 (DFS PHY-error offload enable) after WMI_READY (matching stock Android init)
+// bit 16: send stock Android pre-scan PDEV params (5x 0x1d01f + 5x 0x4003, without 0x401f)
+// bit 17: send stock Android FST/FISA HTT messages (0x12/0x15) after HTT 0x0c and before VDEV_CREATE
+// bit 18: send stock Android WMI 0x401f (dual-MAC scan config) after VDEV_CREATE
+// bit 19: send the 6 post-HTT stock PDEV params (0x1d01f/0x4003) and defer WMI_SCAN_CHAN_LIST (0x3003) after HTT
+// bit 20: emit 56-byte HTT 0x0b with MSI addr/data (w8..w10) on ERR_DST/MON_STATUS/TX_MON_DST and post-VDEV HTT 0x25
+// bit 21: program stock Android non-ring DP MMIO values (0xa440a4, 0xa446c0, 0xa38004/0c/10)
+// bit 22: re-program the 11 stock Android REO control registers after WMI_INIT / HTT setup
+// bit 23: write kRingMiscReset (0x80) before programming each DP SRNG
+constexpr uint32_t kPreNoMonStatus = 1u << 10, kPreZeroSrngThresh = 1u << 11, kPreSingleErrDst = 1u << 12,
+                   kPreNoMonStatusRxSel = 1u << 13, kPreStockExtraHtt = 1u << 14, kPreDfsPhyerrOffload = 1u << 15,
+                   kPreStockPreScan = 1u << 16, kPreStockFstFisa = 1u << 17, kPreStockDualMacCfg = 1u << 18,
+                   kPreStockPostHttParams = 1u << 19, kPreStockHtt56Msi = 1u << 20, kPreStockDpMmio = 1u << 21,
+                   kPreStockPostWmiReo = 1u << 22, kPreStockSrngReset = 1u << 23;
 constexpr uint32_t kPreDefault = kPreHwMode | kPrePdevParams | kPreChanList | kPreVdevMac | kPreRegWait | kPrePace |
                                  kPreRxRings | kPreDiag | kPreRbmSw1;
 constexpr uint32_t kPreRegWaitMsDefault = 2000;   // for the firmware's regulatory event, which it sends after the init
@@ -755,7 +776,12 @@ constexpr uint32_t kPreHoldMsDefault = 8000;      // with kPreNoScan: how long t
 // 1 in, connected before the message interface, no credit flow control and no receive credits), with a version request after
 // the firmware's ready event. Facts of the Ubuntu tree of §3 (dp_htt, dp_rx, hal): behaviour, message layouts and values only.
 constexpr uint32_t kHttMsgVersionReq = 0x00, kHttMsgSrngSetup = 0x0b, kHttMsgRxRingSelectionCfg = 0x0c,
-                   kHttMsgPpduStatsCfg = 0x11;
+                   kHttMsgPpduStatsCfg = 0x11, kHttH2tRxFlowFstSetup = 0x12, kHttH2tRxFisaConfig = 0x15,
+                   kHttH2tVdevStatsCfg = 0x25;
+constexpr uint32_t kHttRxFlowFstBytes = 56, kHttRxFisaBytes = 12;
+constexpr uint32_t kHttFstCmemOffset = 0x00114000u, kHttFstBaseAddrHi = 0x00000010u, kHttFstMaxEntries = 256u,
+                   kHttFstMaxSearch = 16u, kHttFstBaseTypeCmem = 2u;
+constexpr uint32_t kHttFisaEnableMask = 0x1fu, kHttFisaTimeout = 0xffffffffu;
 constexpr uint32_t kHttT2hVersionConf = 0x00, kHttT2hPeerMap = 0x03;
 constexpr uint32_t kHttT2hPpduIdFormat = 0x30;
 constexpr uint32_t kHttVersionMajor = 3;          // the major version this host speaks
@@ -769,6 +795,8 @@ constexpr uint32_t kHttOptionTclMetadataVersion = 5, kHttOptionTclMetadataLength
 // the MSI address and data (none); 11 interrupt timer (31:16, us >> 3) | batch threshold in words (15:0); 12 low threshold in
 // words (15:0, source rings only) and "answer wanted" (none).
 constexpr uint32_t kHttSrngSetupWords = 13;
+constexpr uint32_t kHttSrngSetupWords56 = 14;
+constexpr uint32_t kHttMsiVecErrDst = 0x1bu, kHttMsiVecMonStatus = 0x1cu;
 constexpr uint32_t kHttSrngLoopCountDisable = 1u << 25;
 // Stock Kiwi static SRNG interrupt/low thresholds (qca_cld3_kiwi_v2.ko wlan_srng_*_cfg -> htt_srng_setup):
 //   HAL 14 (SW2RXDMA_BUF, words=2, SRC): timer=512 us, batch=0, low=512 -> W11=0x00400000, W12=0x00000400
@@ -777,9 +805,12 @@ constexpr uint32_t kHttSrngLoopCountDisable = 1u << 25;
 constexpr uint32_t kHttSrngW11RxdmaBuf = 0x00400000u, kHttSrngW12RxdmaBuf = 0x00000400u;
 constexpr uint32_t kHttSrngW11RxdmaErr = 0x00010008u, kHttSrngW12RxdmaErr = 0x00000000u;
 constexpr uint32_t kHttSrngW11MonStatus = 0x00400002u, kHttSrngW12MonStatus = 0x00000100u;
+constexpr uint32_t kHttSrngW11TxMonBuf = 0x00010000u, kHttSrngW12TxMonBuf = 0x00001000u;
+constexpr uint32_t kHttSrngW11TxMonDst = 0x00000000u, kHttSrngW12TxMonDst = 0x00000000u;
 enum HttRingKind : uint32_t { kHttHwToSw = 0, kHttSwToHw = 1, kHttSwToSw = 2 };
 enum HttRingId : uint32_t {
-  kHttRingRxdmaHostBuf = 0, kHttRingRxdmaMonitorStatus = 1, kHttRingHost1ToFwRxbuf = 5, kHttRingRxdmaNonMonitorDest = 7,
+  kHttRingRxdmaHostBuf = 0, kHttRingRxdmaMonitorStatus = 1, kHttRingHost1ToFwRxbuf = 5,
+  kHttRingHost2ToFwRxbuf = 6, kHttRingRxdmaNonMonitorDest = 7, kHttRingTxMonBuf = 9, kHttRingTxMonDst = 10,
 };
 // A receive-buffer entry: word 0 the buffer's address (31:0); word 1 its high bits (7:0), the manager it returns to (11:8) and
 // a cookie of the host's (31:12). The returning manager this chip's host gives its receive buffers is "software ring 1" (6);
@@ -794,6 +825,7 @@ constexpr uint32_t kRxBufAddrHiMask = 0xffu, kRxBufRbmShift = 8, kRxBufCookieShi
 //   rxdma_err_dst_ring (HAL 15, id=7): 1024  (compiled default 0x400, per MAC x 2)
 //   rxdma_mon_status   (HAL 17, id=1): 1024  (compiled default 0x400, per MAC x 2; buf_size=0x580=1408 B, RBM=SW3=8)
 constexpr uint32_t kRxRefillEntries = 16384, kRxMacBufEntries = 4096, kRxErrDstEntries = 1024, kRxMonStatusEntries = 1024;
+constexpr uint32_t kTxMonBufEntries = 4096, kTxMonDstEntries = 2048, kTxMonEntryWords = 4;
 constexpr uint32_t kRxBufferBytes = 2048, kRxMonStatusBufferBytes = 1408, kRxRadios = 2;
 constexpr uint32_t kRxMonStatusCookieBase = kRxRefillEntries;   // 16384..18431, strictly inside 65,536-slot SPT
 // The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
@@ -823,9 +855,10 @@ constexpr uint32_t kWmiStatsEventWords = 11, kWmiPdevStatsWords = 44, kWmiPdevSt
 // code, comment or table of that tree is here.
 enum WmiStaCommand : uint32_t {
   kWmiCmdVdevStart = 0x05003, kWmiCmdVdevUp = 0x05005, kWmiCmdVdevStop = 0x05006, kWmiCmdVdevDown = 0x05007,
-  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdVdevNssChainParams = 0x05021,
-  kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002, kWmiCmdPeerSetParam = 0x06004,
-  kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008, kWmiCmdStaPowersaveMode = 0x09001,
+  kWmiCmdVdevSetParam = 0x05008, kWmiCmdVdevInstallKey = 0x05009, kWmiCmdVdevSetCustomAggrSize = 0x05019,
+  kWmiCmdVdevNssChainParams = 0x05021, kWmiCmdPeerCreate = 0x06001, kWmiCmdPeerDelete = 0x06002,
+  kWmiCmdPeerSetParam = 0x06004, kWmiCmdPeerAssoc = 0x06005, kWmiCmdMgmtTxSend = 0x07008,
+  kWmiCmdStaPowersaveMode = 0x09001, kWmiCmdDfsPhyerrOffloadEn = 0x0a005,
 };
 enum WmiStaEvent : uint32_t {
   kWmiEvtVdevStartResp = 0x05001, kWmiEvtVdevStopped = 0x05002, kWmiEvtVdevInstallKeyComplete = 0x05003,
@@ -840,11 +873,14 @@ enum WmiStaTag : uint32_t {
   kWmiTagPeerSetParamCmd = 0x064, kWmiTagPeerAssocCmd = 0x065, kWmiTagVhtRateSet = 0x066, kWmiTagStaPowersaveModeCmd = 0x06c,
   kWmiTagMgmtTxSendCmd = 0x1a6, kWmiTagMgmtTxComplEvent = 0x1a7, kWmiTagPeerAssocConfEvent = 0x1b2,
   kWmiTagMgmtTxBundle = 0x228, kWmiTagTxSendParams = 0x284,
-  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261,
+  kWmiTagPeerDeleteRespEvent = 0x1c3, kWmiTagVdevSetCustomAggrSizeCmd = 0x20e, kWmiTagDfsPhyerrOffloadEnCmd = 0x250,
+  kWmiTagRegRule = 0x260, kWmiTagRegChanListCcEvent = 0x261,
   kWmiTagVdevNssChainParamsCmd = 0x2fb, kWmiTagRegRuleExt = 0x3a9,
   kWmiTagRegChanListCcExtEvent = 0x3aa, kWmiTagMloPeerCreateParams = 0x3d5, kWmiTagMloVdevStartParams = 0x3d6,
 };
 constexpr uint32_t kWmiCmdLroConfig = 0x1d010u, kWmiTagLroInfoCmd = 0x1aau;
+constexpr uint32_t kWmiCmdPdevVdevMultiSetParam = 0x1d01fu, kWmiTagMultiPdevVdevSetParamCmd = 0x42fu,
+                   kWmiTagMultiParamEntry = 0x430u;
 constexpr uint32_t kWmiLroIpv4SeedWords = 5u, kWmiLroIpv6SeedWords = 11u;
 constexpr uint32_t kWmiLroTcpFlagMask = 0x3ffffu, kWmiLroKiwiTcpFlags = 0x1ee10u;   // tcp_flag=0x10, mask=0xf7 << 9
 enum class WmiRxHashMode : uint8_t { Off = 0, HashOnly = 1, KiwiGro = 2 };
@@ -857,6 +893,7 @@ inline const char *wmiRxHashModeName(WmiRxHashMode mode)
   }
 }
 constexpr uint32_t kWmiVdevNssChainParamsWords = 18;  // 72 B payload (0x4c B with TLV header, send_vdev_nss_chain_params_cmd_tlv)
+constexpr uint32_t kWmiAggrFlagAmsdu = 0x4u, kWmiAggrFlagExt = 0x40u, kWmiKiwiAmpduAggrSize = 0x400u;
 // The regulatory event (both forms begin with the same fourteen words: status, radio, country (two characters in the low half),
 // radios, country number, domain, radar region, radio bitmap, the two bands' least and largest bandwidths, the two bands' rule
 // counts); the extended form follows them with its 6 GHz words. Then one array of rules: the 2.4 GHz band's first, then the
@@ -1103,7 +1140,9 @@ constexpr uint32_t kDpTclEntryWords = 8, kDpWbmEntryWords = 8, kDpReoEntryWords 
 constexpr uint32_t kRingMiscNoRingId = 1u << 0;
 // WCN7850 REO setup offsets (verified against stock qca_cld3_kiwi_v2.ko hal_reo_setup_generic_be / hal_reo_*_kiwi).
 constexpr uint32_t kDpReoGenEnable = kUnitReo + 0x0, kDpReoMiscCtrl = kUnitReo + 0xb7c, kDpReoAgingIx0 = kUnitReo + 0xb08;
-constexpr uint32_t kDpReoDestIx2 = kUnitReo + 0x0c, kDpReoDestIx3 = kUnitReo + 0x10;
+constexpr uint32_t kDpReoDestIx0 = kUnitReo + 0x04, kDpReoDestIx2 = kUnitReo + 0x0c,
+                   kDpReoDestIx3 = kUnitReo + 0x10;
+constexpr uint32_t kDpTclMiscCtrlA4 = kUnitTcl + 0x00a4, kDpTclMiscCtrl6C0 = kUnitTcl + 0x06c0;
 constexpr uint32_t kDpReoErrDstRemap0 = kUnitReo + 0x28, kDpReoErrDstRemap1 = kUnitReo + 0x2c,
                    kDpReoPnInDest = kUnitReo + 0x4c;
 constexpr uint32_t kDpReoGenAgingList = 1u << 2, kDpReoGenAgingFlush = 1u << 3;

@@ -372,6 +372,8 @@ struct Firmware {
   uint32_t mode = 0xffffffffu;
   uint8_t expectedCalDone = 0;
   uint64_t expectedDdrStart = 0, expectedDdrSize = 0;
+  bool expectedMlo = true;
+  bool expectedStockQmi = false;
   bool iniSeen = false, cfgSeen = false, ready = false, memReadySent = false;
   bool calModeSeen = false, calIndSent = false, offModeSeen = false;
   bool refuseBoard = false, refuseHostCap = false, answerPhyCap = true, refuseQdss = false, ignoreQdss = false;
@@ -597,20 +599,25 @@ struct Firmware {
         CHECK(qmiFind(m, 0x1f, nullptr) == nullptr);
       }
       CHECK(qmiReadU32(m, 0x20, &buildType) && buildType == kWlfwHostBuildSecondary);
-      CHECK(qmiReadU8(m, 0x21, &mloCapable) && mloCapable == 1);
-      CHECK(qmiReadU16(m, 0x22, &mloChipId) && mloChipId == 0);
-      CHECK(qmiReadU8(m, 0x23, &mloGroupId) && mloGroupId == 0);
-      CHECK(qmiReadU16(m, 0x24, &maxMloPeer) && maxMloPeer == kWlfwMaxMloPeer);
-      CHECK(qmiReadU8(m, 0x25, &mloNumChips) && mloNumChips == 1);
-      const uint8_t *mloPtr = qmiFind(m, 0x26, &mloSize);
-      CHECK(mloPtr && mloSize == kWlfwMaxMloChips * 6u);
-      if (mloPtr && mloSize == kWlfwMaxMloChips * 6u) {
-        const uint8_t expectedFirst[6] = {0, kWlfwMaxMloLinksPerChip, 0, 1, 1, 1};
-        CHECK(std::memcmp(mloPtr, expectedFirst, sizeof expectedFirst) == 0);
-        for (uint32_t j = 6; j < mloSize; ++j) CHECK(mloPtr[j] == 0);
+      if (expectedMlo) {
+        CHECK(qmiReadU8(m, 0x21, &mloCapable) && mloCapable == 1);
+        CHECK(qmiReadU16(m, 0x22, &mloChipId) && mloChipId == 0);
+        CHECK(qmiReadU8(m, 0x23, &mloGroupId) && mloGroupId == 0);
+        CHECK(qmiReadU16(m, 0x24, &maxMloPeer) && maxMloPeer == kWlfwMaxMloPeer);
+        CHECK(qmiReadU8(m, 0x25, &mloNumChips) && mloNumChips == 1);
+        const uint8_t *mloPtr = qmiFind(m, 0x26, &mloSize);
+        CHECK(mloPtr && mloSize == kWlfwMaxMloChips * 6u);
+        if (mloPtr && mloSize == kWlfwMaxMloChips * 6u) {
+          const uint8_t expectedFirst[6] = {0, kWlfwMaxMloLinksPerChip, expectedStockQmi ? uint8_t(1) : uint8_t(0), 1, 1, 1};
+          CHECK(std::memcmp(mloPtr, expectedFirst, sizeof expectedFirst) == 0);
+          for (uint32_t j = 6; j < mloSize; ++j) CHECK(mloPtr[j] == 0);
+        }
+      } else {
+        for (uint8_t t = 0x21; t <= 0x26; ++t) CHECK(qmiFind(m, t, nullptr) == nullptr);
       }
       CHECK(kHasQdss);
-      CHECK(qmiReadU64(m, 0x27, &features) && features == kWlfwFeatureList);
+      CHECK(qmiReadU64(m, 0x27, &features) &&
+            features == (expectedStockQmi ? kWlfwFeatureListStockLive : kWlfwFeatureList));
       if (refuseHostCap) {
         respond(m.transaction, m.message, 1, 0x10);
         return;
@@ -783,7 +790,9 @@ struct Firmware {
     case kWlfwWlanCfg: {
       uint32_t size = 0;
       const uint8_t *version = qmiFind(m, 0x10, &size);
-      CHECK(version && size == 3 && std::memcmp(version, kHostVersionString, 3) == 0);
+      const char *wantVer = expectedStockQmi ? kHostVersionStringStock : kHostVersionString;
+      const uint32_t wantVerLen = expectedStockQmi ? 9u : 3u;
+      CHECK(version && size == wantVerLen && std::memcmp(version, wantVer, wantVerLen) == 0);
       QmiTlvReader pipeReader = qmiTlvReader(m, 0x11);
       CHECK(!pipeReader.bad);
       pipes = unsigned(qmiTake(pipeReader, 1));
@@ -1563,6 +1572,22 @@ static void testClient()
     CHECK(mloHost.run() == kWlfwStepDone && mloHost.client.regionCount == 4);
     CHECK(mloHost.client.regions[3].type == kMemMloGlobal && mloHost.client.regions[3].address != 0);
     CHECK(mloHost.client.regionGiven == (1u << 20) + (512u << 10) + (64u << 10) + (128u << 10));
+  }
+  // Opt-out mloCapable=false omits QMI HOST_CAP MLO TLVs 0x21..0x26 while still completing the exchange.
+  {
+    Host noMloHost;
+    noMloHost.bring();
+    noMloHost.firmware.expectedMlo = false;
+    CHECK(wlfwStart(noMloHost.client, ioOf(noMloHost), 1, 1, 0, 0, 0, false, false, false, false));
+    CHECK(noMloHost.run() == kWlfwStepDone && !noMloHost.client.mloCapable && noMloHost.client.error == kWlfwErrNone);
+  }
+  // Opt-in stockQmi=true matches live stock Android cnss2.ko HOST_CAP (feat 0x6, mlo_chip_info {0,2,1,1,1,1}) & version.
+  {
+    Host stockHost;
+    stockHost.bring();
+    stockHost.firmware.expectedStockQmi = true;
+    CHECK(wlfwStart(stockHost.client, ioOf(stockHost), 1, 1, 0, 0, 0, false, false, false, true, true));
+    CHECK(stockHost.run() == kWlfwStepDone && stockHost.client.stockQmi && stockHost.client.error == kWlfwErrNone);
   }
 }
 

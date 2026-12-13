@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -233,8 +234,9 @@ struct Firmware {
   uint32_t httOption = 0, statsRequests = 0, framesDelivered = 0, framesDropped = 0, statusTaken = 0, chanInfoSent = 0;
   struct Ring {
     bool seen = false;
-    uint32_t kind = 0, htt = 0, radio = 0, sizeWords = 0, entryWords = 0, flags = 0, w11 = 0, w12 = 0;
-    uint64_t base = 0, head = 0, tail = 0;
+    uint32_t msgBytes = 0, kind = 0, htt = 0, radio = 0, sizeWords = 0, entryWords = 0, flags = 0, w11 = 0, w12 = 0;
+    uint64_t base = 0, head = 0, tail = 0, msiAddr = 0;
+    uint32_t msiData = 0, w13 = 0;
   };
   struct RxSel {
     uint32_t length = 0, radio = 0;
@@ -246,9 +248,17 @@ struct Firmware {
   std::vector<std::vector<uint8_t>> httPackets;
   uint32_t httAtVdevCreate = 0;
   uint32_t srngSeen = 0, refillRbm = 0xff, refillCookieMax = 0;
-  bool lroSeen = false;
-  uint32_t lroCount = 0, lroEnable = 0, lroTcpFlags = 0, lroPdev = 0, lroTlvLen = 0;
+  bool lroSeen = false, dfsPhyerrSeen = false, fstSeen = false, fisaSeen = false, httVdev25Seen = false;
+  uint32_t lroCount = 0, lroEnable = 0, lroTcpFlags = 0, lroPdev = 0, lroTlvLen = 0, dfsPhyerrPdev = 0xffffffffu,
+           httVdev25Word = 0;
   uint32_t lroIpv4[kWmiLroIpv4SeedWords] = {}, lroIpv6[kWmiLroIpv6SeedWords] = {};
+  uint32_t dualMacScanCfg = 0, dualMacFwModeCfg = 0, fisaWord1 = 0, fisaWord2 = 0;
+  struct MultiParamCall {
+    uint32_t length = 0, isVdev = 0, id = 0;
+    std::vector<WmiParamPair> pairs;
+  };
+  std::vector<MultiParamCall> multiParamCalls;
+  std::vector<uint32_t> fstWords;
 
   Ring *ringOf(uint32_t htt, uint32_t radio)
   {
@@ -683,11 +693,15 @@ struct Firmware {
       event(kWmiEvtPdevSetHwModeResp, buffer, 4 + 6 * 4);
       return;
     }
-    case uint32_t(kWmiCmdPdevSetHwMode) + 1: {   // SET_MAC_CONFIG, after the extended capability (no answer)
+    case kWmiCmdPdevSetDualMacConfig: {   // SET_MAC_CONFIG, after the extended capability (no answer)
       macConfigSeen = true;
       uint32_t size = 0;
-      const uint8_t *cmd = wmiFind(tlvs, left, uint32_t(kWmiTagPdevSetHwModeCmd) + 1, &size);
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagPdevSetDualMacConfigCmd, &size);
       CHECK(cmd && size == 3 * 4);
+      if (cmd) {
+        dualMacScanCfg = wmiGet(cmd, 1);
+        dualMacFwModeCfg = wmiGet(cmd, 2);
+      }
       return;
     }
     case kWmiCmdSetCurrentCountry: {   // The radio and the two characters; answered by a regulatory event
@@ -731,6 +745,37 @@ struct Firmware {
       for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) lroIpv4[i] = wmiGet(cmd, 2 + i);
       for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) lroIpv6[i] = wmiGet(cmd, 7 + i);
       lroPdev = wmiGet(cmd, 18);
+      return;
+    }
+    case kWmiCmdDfsPhyerrOffloadEn: {
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagDfsPhyerrOffloadEnCmd, &size);
+      CHECK(cmd && size == 4u);
+      if (!cmd) return;
+      dfsPhyerrSeen = true;
+      dfsPhyerrPdev = wmiGet(cmd, 0);
+      return;
+    }
+    case kWmiCmdPdevVdevMultiSetParam: {
+      uint32_t size = 0;
+      const uint8_t *cmd = wmiFind(tlvs, left, kWmiTagMultiPdevVdevSetParamCmd, &size);
+      CHECK(cmd && size == 2u * 4u);
+      uint32_t arrSize = 0;
+      const uint8_t *arr = wmiFind(tlvs, left, kWmiTagArrayStruct, &arrSize);
+      CHECK(arr && (arrSize % 12u) == 0u);
+      MultiParamCall call;
+      call.length = left;
+      if (cmd) {
+        call.isVdev = wmiGet(cmd, 0);
+        call.id = wmiGet(cmd, 1);
+      }
+      if (arr) {
+        for (uint32_t off = 0; off + 12u <= arrSize; off += 12u) {
+          CHECK(get32(arr + off) == (8u | (uint32_t(kWmiTagMultiParamEntry) << kWmiTlvTagShift)));
+          call.pairs.push_back({wmiGet(arr + off, 1), wmiGet(arr + off, 2)});
+        }
+      }
+      multiParamCalls.push_back(call);
       return;
     }
     case kWmiCmdRequestStats: {
@@ -964,10 +1009,11 @@ struct Firmware {
       return;
     }
     if (type == kHttMsgSrngSetup) {
-      CHECK(length == kHttSrngSetupWords * 4);
+      CHECK(length == kHttSrngSetupWords * 4 || length == kHttSrngSetupWords56 * 4);
       ++srngSeen;
       Ring r;
       r.seen = true;
+      r.msgBytes = length;
       const uint32_t w0 = get32(payload);
       r.radio = (w0 >> 8) & 0xffu;
       r.htt = (w0 >> 16) & 0xffu;
@@ -984,9 +1030,12 @@ struct Firmware {
       CHECK(device->at(r.base, r.sizeWords * 4) != nullptr);
       CHECK(device->at(r.head, 4) != nullptr && device->at(r.tail, 4) != nullptr);
       CHECK((r.kind == kHttSwToHw) == ((r.flags & kHttSrngLoopCountDisable) != 0));
-      for (unsigned i = 8; i < 11; ++i) CHECK(get32(payload + 4 * i) == 0);   // no MSI
+      r.msiAddr = uint64_t(get32(payload + 32)) | uint64_t(get32(payload + 36)) << 32;
+      r.msiData = get32(payload + 40);
+      if (length == kHttSrngSetupWords * 4) CHECK(r.msiAddr == 0 && r.msiData == 0);
       r.w11 = get32(payload + 44);
       r.w12 = get32(payload + 48);
+      if (length == kHttSrngSetupWords56 * 4) r.w13 = get32(payload + 52);
       rings.push_back(r);
       return;
     }
@@ -998,6 +1047,26 @@ struct Firmware {
       s.radio = (get32(payload) >> 8) & 0xffu;
       for (uint32_t off = 0; off + 4 <= length; off += 4) s.words.push_back(get32(payload + off));
       rxSels.push_back(s);
+      return;
+    }
+    if (type == kHttH2tRxFlowFstSetup) {
+      CHECK(length == kHttRxFlowFstBytes);
+      fstSeen = true;
+      fstWords.clear();
+      for (uint32_t off = 0; off + 4 <= length; off += 4) fstWords.push_back(get32(payload + off));
+      return;
+    }
+    if (type == kHttH2tRxFisaConfig) {
+      CHECK(length == kHttRxFisaBytes);
+      fisaSeen = true;
+      fisaWord1 = get32(payload + 4);
+      fisaWord2 = get32(payload + 8);
+      return;
+    }
+    if (type == kHttH2tVdevStatsCfg) {
+      CHECK(length == 4);
+      httVdev25Seen = true;
+      httVdev25Word = get32(payload);
       return;
     }
     CHECK(false);   // a data-interface message this firmware does not know
@@ -1036,7 +1105,8 @@ struct Host {
   Device device;
   Arena arena;
   Ce ce;
-  HttRx htt;
+  std::unique_ptr<HttRx> httStorage = std::make_unique<HttRx>();
+  HttRx &htt = *httStorage;
   bool hasHtt = false;
   Link link;
   ScanEntry scanStorage[kScanEntriesMax];   // the list's entries, the owner's as the kext's are
@@ -1059,13 +1129,13 @@ struct Host {
 
   // The receive rings, planned and filled the way the kext does it when piano-wifi-l6pre asks for them (P23); withHtt=false
   // is the level 6 of the first two tablet boots (four pipes, no rings).
-  bool start(bool withHtt = true, bool rbmSw1 = false)
+  bool start(bool withHtt = true, bool rbmSw1 = false, bool planStockExtra = false)
   {
     arenaInit(arena, device.memory.data(), kBusBase, uint32_t(device.memory.size()));
     if (!cePlan(ce, arena, withHtt ? kCePipeMaskWithHtt : kCePipeMaskLevel6)) return false;
     ceProgram(ce, device.io());
     for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(ce, device.io(), i);
-    hasHtt = withHtt && httPlan(htt, arena, rbmSw1);
+    hasHtt = withHtt && httPlan(htt, arena, rbmSw1, planStockExtra);
     if (hasHtt) httFill(htt);
     firmware.device = &device;
     link.note = &Host::note;
@@ -3339,7 +3409,7 @@ static void testKiwiInitReplay()
 
 static void beginKiwiReplay(Host &h, LinkOptions opts, std::vector<uint8_t> &init)
 {
-  CHECK(h.start(true, true));
+  CHECK(h.start(true, true, opts.stockExtraHtt()));
   auto &fw = h.firmware;
   fw.sendExtended = false;
   fw.sendPdevService = true;
@@ -3823,6 +3893,35 @@ static void testInitExtended()
     CHECK(caps.hwModeRows[0].id == 5u && caps.hwModeRows[1].id == 7u);
     CHECK(caps.macPhyRows[3].hwMode == 7u && caps.macPhyRows[3].low5 == 5170u && caps.macPhyRows[3].high5 == 5835u);
   }
+  // Opt-in kWmiInitExtStockLive (16) reproduces all 83 words of stock Android live WMI_INIT resource_config while
+  // leaving initExt=0 unchanged.
+  {
+    WmiServiceReady caps;
+    caps.ext2Parsed = true;
+    caps.svcPeerMetaV1 = true;
+    caps.svcRegCcExt = true;
+    uint8_t defBuf[512] = {}, stockBuf[512] = {};
+    WmiWriter w0, w1;
+    const uint32_t defBytes = wmiBuildInit(w0, defBuf, sizeof defBuf, caps, 3u, 0u, 0u, 0u);
+    const uint32_t stockBytes = wmiBuildInit(w1, stockBuf, sizeof stockBuf, caps, 3u, 0u, 0u, kWmiInitExtStockLive);
+    CHECK(defBytes == 376u && stockBytes == 376u);
+    // Resource config payload starts at byte 40 (WMI header 4 + fixed TLV 32 + resource TLV header 4).
+    CHECK(get32(defBuf + 40 + 4 * 43) == kWmiCfgFlag1);
+    CHECK(get32(defBuf + 40 + 4 * 53) == 0u && get32(defBuf + 40 + 4 * 54) == 0u);
+    static constexpr uint32_t kWantStock[kWmiResourceConfigWords] = {
+        5,          0x11, 3,    3, 2,    0x22, 0x10, 3,          3,    100,
+        100,        100,  40,   0, 8,    4,    3,    8,          0,    0,
+        0,          0x400, 0,   0, 0,    0,    0,    3,          0x420, 2,
+        2,          8,    3,    0x20, 6, 6,    0,    1,          1,    0,
+        1,          2,    2,    0x80080600u, 0, 0, 0, 0,          0,    0,
+        0,          0,    0,    1, 7,    0x10, 0x32, 0,          2,    0x20,
+        0,          0xffffffffu, 4, 5, 0, 0,   0,    0x40e0,     0x407b, 0x10,
+        0,          0,    8,    1, 0,    0,    0,    0,          0,    0,
+        4,          2,    0,
+    };
+    for (uint32_t i = 0; i < kWmiResourceConfigWords; ++i)
+      CHECK(get32(stockBuf + 40 + 4 * i) == kWantStock[i]);
+  }
 }
 
 // Independent Kiwi INIT W54/preferred-mode and PDEV ID wire-route replay:
@@ -4159,6 +4258,7 @@ static void testLroRxHashConfig()
     h.firmware.sendReady();
     for (unsigned turn = 0; turn < 1600 && !(h.link.ringSettle && h.link.pending == kLinkSendNothing); ++turn) h.turn();
     CHECK(h.link.ringSettle != 0 && h.link.pending == kLinkSendNothing);
+    h.turn();   // reap the final SRNG send completion while still inside the 300 ms ringSettle window
     std::vector<unsigned> held;
     for (unsigned i = 0; i < kCeSendBuffers; ++i) {
       const int slot = ceClaim(h.ce);
@@ -4208,6 +4308,228 @@ static void testQwz68SelectionReplay()
   CHECK(httBuildPpduStatsCfg(ppdu, sizeof ppdu, 2, 0x0e67u) == 4 && get32(ppdu) == 0x0e670411u);
 }
 
+// Stock Android cold-init baseline controls:
+// 1. WMI 0xa005 (assocBuildDfsPhyerrOffloadEn + kPreDfsPhyerrOffload after WMI_READY)
+// 2. Stock 10-ring HTT 0x0b order (refill0 rid=5, refill1 rid=6, TX_MON_BUF rid=9, per-MAC buf/err/mon_status/tx_mon_dst with
+//    kPreSingleErrDst omitting err_dst1) + 2-message HTT 0x0c (kPreNoMonStatusRxSel omitting MON_STATUS 0x0c)
+// 3. Post-VDEV WMI 0x1d010 (rxHashAfterVdev=true sending VDEV_CREATE then LRO/GRO hash config before scan)
+static void testStockAndroidBaselineControls()
+{
+  // Wire encoding of WMI 0xa005 (send_dfs_phyerr_offload_en_cmd_tlv): 12 B WMI / 8 B TLV (0x02500004).
+  {
+    uint8_t buf[16] = {};
+    WmiWriter w;
+    const uint32_t len = assocBuildDfsPhyerrOffloadEn(w, buf, sizeof buf, kWmiPdevIdSoc);
+    CHECK(len == 12u && get32(buf) == kWmiCmdDfsPhyerrOffloadEn);
+    CHECK(get32(buf + 4) == 0x02500004u && get32(buf + 8) == 0u);
+  }
+
+  Host h;
+  auto &fw = h.firmware;
+  std::vector<uint8_t> init;
+  LinkOptions opts;
+  opts.pre = kPreDefault | kPreSingleErrDst | kPreNoMonStatusRxSel | kPreStockExtraHtt | kPreDfsPhyerrOffload;
+  opts.rxSelection = HttRxSelMode::Kiwi112;
+  opts.rxHashMode = WmiRxHashMode::KiwiGro;
+  opts.rxHashAfterVdev = true;
+  opts.rxHashPdevId = kWmiPdevIdSoc;
+  for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) opts.rxHashIpv4[i] = 0x10000000u + i;
+  for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) opts.rxHashIpv6[i] = 0x20000000u + i;
+  opts.handOff = true;
+
+  beginKiwiReplay(h, opts, init);
+  h.link.concurrentScanConfig = 0xf8000000u;
+  h.link.firmwareModeConfig = 0xbc000000u;
+  CHECK(h.run(1600) == kLinkHandOff && h.link.error == kLinkErrNone);
+
+  // Verify WMI order: 0x0001 -> 0xa005 -> ... -> 0x5001 (VDEV_CREATE) -> 0x1d010 (KiwiGro post-VDEV).
+  CHECK(fw.dfsPhyerrSeen && fw.dfsPhyerrPdev == 0u && h.link.dfsPhyerrSent);
+  CHECK(fw.lroSeen && fw.lroCount == 1 && h.link.rxHashSent);
+  CHECK(fw.lroEnable == 1u && fw.lroTcpFlags == kWmiLroKiwiTcpFlags && fw.lroPdev == 0u);
+  const auto &order = fw.commandOrder;
+  auto itInit = std::find(order.begin(), order.end(), uint32_t(kWmiCmdInit));
+  auto itDfs = std::find(order.begin(), order.end(), uint32_t(kWmiCmdDfsPhyerrOffloadEn));
+  auto itVdev = std::find(order.begin(), order.end(), uint32_t(kWmiCmdVdevCreate));
+  auto itLro = std::find(order.begin(), order.end(), uint32_t(kWmiCmdLroConfig));
+  CHECK(itInit != order.end() && itDfs == itInit + 1);
+  CHECK(itVdev != order.end() && itLro == itVdev + 1);
+
+  // Verify exact 10 stock HTT 0x0b messages + exact 2 HTT 0x0c messages (13 HTT messages total).
+  CHECK(opts.srngCount() == 10u && h.htt.announced == 10u && fw.srngSeen == 10u);
+  CHECK(fw.rxSels.size() == 2u && h.link.rxSelSent == 2u && h.link.monRxSelSent == 0u);
+  CHECK(fw.httAtVdevCreate == 13u && fw.httTypes.size() == 13u);
+  struct ExpectRing {
+    uint32_t htt, radio, kind, entries, words, w11, w12;
+  };
+  const ExpectRing want[10] = {
+      {kHttRingHost1ToFwRxbuf, 0, kHttSwToSw, kRxRefillEntries, kRxBufEntryWords, kHttSrngW11RxdmaBuf, kHttSrngW12RxdmaBuf},
+      {kHttRingHost2ToFwRxbuf, 0, kHttSwToSw, kRxRefillEntries, kRxBufEntryWords, kHttSrngW11RxdmaBuf, kHttSrngW12RxdmaBuf},
+      {kHttRingTxMonBuf, 1, kHttSwToHw, kTxMonBufEntries, kTxMonEntryWords, kHttSrngW11TxMonBuf, kHttSrngW12TxMonBuf},
+      {kHttRingRxdmaHostBuf, 1, kHttSwToHw, kRxMacBufEntries, kRxBufEntryWords, kHttSrngW11RxdmaBuf, kHttSrngW12RxdmaBuf},
+      {kHttRingRxdmaNonMonitorDest, 1, kHttHwToSw, kRxErrDstEntries, kRxDmaDstEntryWords, kHttSrngW11RxdmaErr, kHttSrngW12RxdmaErr},
+      {kHttRingRxdmaMonitorStatus, 1, kHttSwToHw, kRxMonStatusEntries, kRxBufEntryWords, kHttSrngW11MonStatus, kHttSrngW12MonStatus},
+      {kHttRingTxMonDst, 1, kHttHwToSw, kTxMonDstEntries, kTxMonEntryWords, kHttSrngW11TxMonDst, kHttSrngW12TxMonDst},
+      {kHttRingRxdmaHostBuf, 2, kHttSwToHw, kRxMacBufEntries, kRxBufEntryWords, kHttSrngW11RxdmaBuf, kHttSrngW12RxdmaBuf},
+      {kHttRingRxdmaMonitorStatus, 2, kHttSwToHw, kRxMonStatusEntries, kRxBufEntryWords, kHttSrngW11MonStatus, kHttSrngW12MonStatus},
+      {kHttRingTxMonDst, 2, kHttHwToSw, kTxMonDstEntries, kTxMonEntryWords, kHttSrngW11TxMonDst, kHttSrngW12TxMonDst},
+  };
+  CHECK(fw.rings.size() == 10u);
+  if (fw.rings.size() == 10u) {
+    for (unsigned i = 0; i < 10u; ++i) {
+      const auto &r = fw.rings[i];
+      CHECK(r.htt == want[i].htt && r.radio == want[i].radio && r.kind == want[i].kind);
+      CHECK(r.entryWords == want[i].words && r.sizeWords == want[i].entries * want[i].words);
+      CHECK(r.w11 == want[i].w11 && r.w12 == want[i].w12);
+    }
+  }
+  for (unsigned i = 0; i < 2u; ++i) {
+    CHECK(fw.rxSels[i].length == 112u && fw.rxSels[i].words[0] == (0x0c00000cu | ((i + 1u) << 8)));
+    CHECK(fw.rxSels[i].words[7] == 0x110u && fw.rxSels[i].words[11] == 0x20u);
+  }
+  // Verify default baseline does NOT emit stock pre-scan commands.
+  CHECK(fw.multiParamCalls.empty() && !fw.fstSeen && !fw.fisaSeen && !fw.macConfigSeen);
+}
+
+// Opt-in kPreStockPreScan / kPreStockFstFisa / kPreStockDualMacCfg: split Boot 70 order and post-VDEV 0x401f.
+static void testStockPreScanControls()
+{
+  {
+    uint8_t fst[64] = {};
+    CHECK(httBuildRxFlowFstSetup(fst, 55, 0, kHttFstCmemOffset, kHttFstBaseAddrHi, kHttDefaultFstKey) == 0);
+    CHECK(httBuildRxFlowFstSetup(fst, sizeof fst, 0, kHttFstCmemOffset, kHttFstBaseAddrHi, kHttDefaultFstKey) ==
+          kHttRxFlowFstBytes);
+    CHECK(get32(fst + 0) == 0x00000012u && get32(fst + 4) == 0x21000100u);
+    CHECK(get32(fst + 8) == 0x00114000u && get32(fst + 12) == 0x00000010u);
+    CHECK(get32(fst + 16) == 0xda565a6du && get32(fst + 20) == 0xc20e5b25u && get32(fst + 24) == 0x3d256741u &&
+          get32(fst + 28) == 0xb08fa343u);
+    CHECK(get32(fst + 52) == 0x041e2805u);
+
+    uint8_t fisa[16] = {};
+    CHECK(httBuildRxFisaConfig(fisa, 11) == 0);
+    CHECK(httBuildRxFisaConfig(fisa, sizeof fisa) == kHttRxFisaBytes);
+    CHECK(get32(fisa + 0) == 0x15u && get32(fisa + 4) == 0x1fu && get32(fisa + 8) == 0xffffffffu);
+
+    uint8_t buf[160] = {};
+    WmiWriter w;
+    const WmiParamPair p3[3] = {{0x94u, 1u}, {0x8bu, 1u}, {0x96u, 0u}};
+    const WmiParamPair p7[7] = {{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {7, 7}};
+    const WmiParamPair p4[4] = {{1, 1}, {2, 2}, {3, 3}, {4, 4}};
+    const WmiParamPair p2[2] = {{1, 1}, {2, 2}};
+    CHECK(wmiBuildMultiSetParam(w, buf, sizeof buf, 0, 0, p3, 3) == 56u);
+    CHECK(get32(buf + 0) == kWmiCmdPdevVdevMultiSetParam && get32(buf + 4) == 0x042f0008u);
+    CHECK(get32(buf + 16) == 0x00120024u && get32(buf + 20) == 0x04300008u && get32(buf + 24) == 0x94u &&
+          get32(buf + 28) == 1u);
+    CHECK(wmiBuildMultiSetParam(w, buf, sizeof buf, 0, 0, p7, 7) == 104u);
+    CHECK(wmiBuildMultiSetParam(w, buf, sizeof buf, 0, 0, p4, 4) == 68u);
+    CHECK(wmiBuildMultiSetParam(w, buf, sizeof buf, 0, 0, p2, 2) == 44u);
+    CHECK(wmiBuildDualMacConfig(w, buf, sizeof buf, 0, 0xf8000000u, 0xb8000000u) == 20u);
+    CHECK(get32(buf + 0) == kWmiCmdPdevSetDualMacConfig && get32(buf + 4) == 0x0204000cu &&
+          get32(buf + 8) == 0u && get32(buf + 12) == 0xf8000000u && get32(buf + 16) == 0xb8000000u);
+  }
+
+  // Case A: Split stock Android order: kPreStockPreScan (4 pre-HTT) + FST/FISA + kPreStockPostHttParams (6 post-HTT +
+  // deferred WMI_SCAN_CHAN_LIST between post-HTT idx 2 and idx 3).
+  {
+    Host h;
+    auto &fw = h.firmware;
+    std::vector<uint8_t> init;
+    LinkOptions opts;
+    opts.pre = kPreDefault | kPreSingleErrDst | kPreNoMonStatusRxSel | kPreStockExtraHtt | kPreDfsPhyerrOffload |
+               kPreStockPreScan | kPreStockFstFisa | kPreStockPostHttParams;
+    opts.rxSelection = HttRxSelMode::Kiwi112;
+    opts.rxHashMode = WmiRxHashMode::KiwiGro;
+    opts.rxHashAfterVdev = true;
+    opts.rxHashPdevId = kWmiPdevIdSoc;
+    for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) opts.rxHashIpv4[i] = 0x10000000u + i;
+    for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) opts.rxHashIpv6[i] = 0x20000000u + i;
+    opts.handOff = true;
+
+    beginKiwiReplay(h, opts, init);
+    h.link.concurrentScanConfig = 0xf8000000u;
+    h.link.firmwareModeConfig = 0xbc000000u;
+    CHECK(h.run(1600) == kLinkHandOff && h.link.error == kLinkErrNone);
+
+    CHECK(h.link.stockPdevSent == 4u && h.link.stockPostHttSent == 6u && h.link.stockHttSent == 2u &&
+          !h.link.httVdev25Sent && !h.link.macConfigSent);
+    CHECK(fw.dfsPhyerrSeen && fw.multiParamCalls.size() == 5u && fw.params.size() == 5u && !fw.macConfigSeen);
+    CHECK(fw.multiParamCalls[0].length == 52u && fw.multiParamCalls[1].length == 100u &&
+          fw.multiParamCalls[2].length == 64u && fw.multiParamCalls[3].length == 40u &&
+          fw.multiParamCalls[4].length == 40u);
+    CHECK(fw.params[0].first == 0xcau && fw.params[0].second == 1u);
+    CHECK(fw.params[1].first == 0xcfu && fw.params[1].second == 0u);
+    CHECK(fw.params[2].first == 0x2cu && fw.params[2].second == 1u);
+    CHECK(fw.params[3].first == 0x9au && fw.params[3].second == 5u);
+    CHECK(fw.params[4].first == 0x9bu && fw.params[4].second == 1u);
+
+    const auto &order = fw.commandOrder;
+    auto itDfs = std::find(order.begin(), order.end(), uint32_t(kWmiCmdDfsPhyerrOffloadEn));
+    auto itVdev = std::find(order.begin(), order.end(), uint32_t(kWmiCmdVdevCreate));
+    CHECK(itDfs != order.end() && itVdev != order.end() && (itDfs + 12) <= itVdev);
+    // 4 pre-HTT params immediately follow 0xa005, then post-HTT 0..2, then WMI_SCAN_CHAN_LIST, then post-HTT 3..5, then VDEV_CREATE.
+    const uint32_t expectedWmi[11] = {
+        kWmiCmdPdevVdevMultiSetParam, kWmiCmdPdevVdevMultiSetParam, kWmiCmdPdevSetParam, kWmiCmdPdevSetParam,
+        kWmiCmdPdevVdevMultiSetParam, kWmiCmdPdevSetParam,          kWmiCmdPdevSetParam, kWmiCmdScanChanList,
+        kWmiCmdPdevSetParam,          kWmiCmdPdevVdevMultiSetParam, kWmiCmdPdevVdevMultiSetParam,
+    };
+    for (unsigned i = 0; i < 11u; ++i) CHECK(*(itDfs + 1 + i) == expectedWmi[i]);
+    CHECK(*(itDfs + 12) == uint32_t(kWmiCmdVdevCreate));
+
+    CHECK(fw.fstSeen && fw.fisaSeen && !fw.httVdev25Seen && fw.fstWords.size() == 14u);
+    CHECK(fw.fstWords[0] == 0x12u && fw.fstWords[1] == 0x21000100u && fw.fstWords[2] == 0x00114000u &&
+          fw.fstWords[3] == 0x10u);
+    CHECK(fw.fstWords[4] == 0xda565a6du && fw.fstWords[5] == 0xc20e5b25u && fw.fstWords[13] == 0x041e2805u);
+    CHECK(fw.fisaWord1 == 0x1fu && fw.fisaWord2 == 0xffffffffu);
+    CHECK(fw.httAtVdevCreate == 15u && fw.httTypes.size() == 15u);
+    CHECK(fw.httTypes[13] == kHttH2tRxFlowFstSetup && fw.httTypes[14] == kHttH2tRxFisaConfig);
+    for (const auto &r : fw.rings) CHECK(r.msgBytes == kHttSrngSetupWords * 4u && r.msiAddr == 0 && r.msiData == 0);
+  }
+
+  // Case B: kPreStockDualMacCfg + kPreStockHtt56Msi (56-byte HTT 0x0b with MSI addr/data + post-VDEV 0x25 after 0x401f).
+  {
+    Host h;
+    auto &fw = h.firmware;
+    std::vector<uint8_t> init;
+    LinkOptions opts;
+    opts.pre = kPreDefault | kPreSingleErrDst | kPreNoMonStatusRxSel | kPreStockExtraHtt | kPreDfsPhyerrOffload |
+               kPreStockPreScan | kPreStockFstFisa | kPreStockDualMacCfg | kPreStockPostHttParams | kPreStockHtt56Msi;
+    opts.rxSelection = HttRxSelMode::Kiwi112;
+    opts.rxHashMode = WmiRxHashMode::KiwiGro;
+    opts.rxHashAfterVdev = true;
+    opts.rxHashPdevId = kWmiPdevIdSoc;
+    opts.msiBus = 0x98000000ULL;
+    opts.msiDataBase = 0x4d40u;
+    for (unsigned i = 0; i < kWmiLroIpv4SeedWords; ++i) opts.rxHashIpv4[i] = 0x10000000u + i;
+    for (unsigned i = 0; i < kWmiLroIpv6SeedWords; ++i) opts.rxHashIpv6[i] = 0x20000000u + i;
+    opts.handOff = true;
+
+    beginKiwiReplay(h, opts, init);
+    h.link.concurrentScanConfig = 0xf8000000u;
+    h.link.firmwareModeConfig = 0xbc000000u;
+    CHECK(h.run(1600) == kLinkHandOff && h.link.error == kLinkErrNone);
+
+    CHECK(h.link.stockPdevSent == 4u && h.link.stockPostHttSent == 6u && h.link.stockHttSent == 3u &&
+          h.link.httVdev25Sent && h.link.dualMacCfgSent && h.link.macConfigSent);
+    CHECK(fw.macConfigSeen && fw.dualMacScanCfg == 0xf8000000u && fw.dualMacFwModeCfg == 0xb8000000u);
+    CHECK(fw.httVdev25Seen && fw.httVdev25Word == kHttH2tVdevStatsCfg && fw.httTypes.size() == 16u &&
+          fw.httTypes[15] == kHttH2tVdevStatsCfg && fw.httAtVdevCreate == 15u);
+    for (const auto &r : fw.rings) {
+      CHECK(r.msgBytes == kHttSrngSetupWords56 * 4u && r.w13 == 0u);
+      if (r.htt == kHttRingRxdmaNonMonitorDest || r.htt == kHttRingTxMonDst)
+        CHECK(r.msiAddr == opts.msiBus && r.msiData == (0x4d40u | kHttMsiVecErrDst));
+      else if (r.htt == kHttRingRxdmaMonitorStatus)
+        CHECK(r.msiAddr == opts.msiBus && r.msiData == (0x4d40u | kHttMsiVecMonStatus));
+      else
+        CHECK(r.msiAddr == 0 && r.msiData == 0);
+    }
+    const auto &order = fw.commandOrder;
+    auto itVdev = std::find(order.begin(), order.end(), uint32_t(kWmiCmdVdevCreate));
+    auto itLro = std::find(order.begin(), order.end(), uint32_t(kWmiCmdLroConfig));
+    auto itDual = std::find(order.begin(), order.end(), uint32_t(kWmiCmdPdevSetDualMacConfig));
+    CHECK(itVdev != order.end() && itLro != order.end() && itDual != order.end());
+    CHECK(itVdev < itLro && itLro < itDual);
+  }
+}
+
 int main()
 {
   testCodec();
@@ -4239,6 +4561,8 @@ int main()
   testLevel6RxSelectionReplay();
   testLroRxHashConfig();
   testQwz68SelectionReplay();
+  testStockAndroidBaselineControls();
+  testStockPreScanControls();
   testVersionWait();
   testStationDp(false);
   testStationDp(true);

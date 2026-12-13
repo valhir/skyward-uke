@@ -38,7 +38,8 @@ struct HttRing {
   bool planned = false, announced = false;
 };
 
-constexpr unsigned kHttRings = 7;             // refill0, then per-MAC (mac_buf, err_dst, mon_status) x 2 (stock attach order)
+constexpr unsigned kHttRings = 7;             // default 7 rings: refill0, then per-MAC (mac_buf, err_dst, mon_status) x 2
+constexpr unsigned kHttMaxRings = 11;         // optional stock extra rings: +refill1, +tx_mon_buf, +tx_mon_dst x 2
 enum HttRingIndex : unsigned {
   kHttRefill = 0,
   kHttMacBuf0 = 1,
@@ -47,11 +48,16 @@ enum HttRingIndex : unsigned {
   kHttMacBuf1 = 4,
   kHttErrDst1 = 5,
   kHttStatus1 = 6,
+  kHttRefill1 = 7,
+  kHttTxMonBuf = 8,
+  kHttTxMonDst0 = 9,
+  kHttTxMonDst1 = 10,
   kHttErrDst = kHttErrDst0,
 };
 inline constexpr unsigned httMacBufIndex(uint32_t radio) { return radio == 0 ? kHttMacBuf0 : kHttMacBuf1; }
 inline constexpr unsigned httErrDstIndex(uint32_t radio) { return radio == 0 ? kHttErrDst0 : kHttErrDst1; }
 inline constexpr unsigned httStatusIndex(uint32_t radio) { return radio == 0 ? kHttStatus0 : kHttStatus1; }
+inline constexpr unsigned httTxMonDstIndex(uint32_t radio) { return radio == 0 ? kHttTxMonDst0 : kHttTxMonDst1; }
 
 // A peer the firmware's data interface named (level 7 waits for its own): the device, the peer identifier the data path
 // carries, the hardware peer, and the address — kept for the join's own comparison, never logged.
@@ -65,7 +71,7 @@ struct HttPeerMap {
 constexpr unsigned kHttPeerMapsKept = 4;
 
 struct HttRx {
-  HttRing ring[kHttRings];
+  HttRing ring[kHttMaxRings];
   HttPeerMap peer[kHttPeerMapsKept];   // the last four peer maps and unmaps, the newest at (peerEvents - 1) % 4
   uint32_t peerEvents = 0, peerUnmaps = 0;
   // the buffers: the refill ring's, then each status ring's
@@ -199,13 +205,15 @@ inline constexpr uint32_t httMonStatusCookie(uint32_t radio, uint32_t index)
 }
 
 // The rings and their buffers out of the window. False when it has no room (nothing the chip knows of has been changed then).
-inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
+// With planStockExtra, also plans stock Android refill1 (rid=6), TX_MON_BUF (rid=9) and TX_MON_DST (rid=10) ring descriptors.
+inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1, bool planStockExtra = false)
 {
   using namespace httdetail;
   renew(rx);
   rx.rbm = rbmSw1 ? kRxBufRbmSw1 : kRxBufRbmFw;
+  const uint32_t pointerSlots = planStockExtra ? kHttMaxRings : kHttRings;
   uint64_t pointersBus = 0;
-  uint8_t *pointers = arenaAlloc(arena, 4 * 2 * kHttRings, &pointersBus);
+  uint8_t *pointers = arenaAlloc(arena, 4 * 2 * pointerSlots, &pointersBus);
   if (!pointers) return false;
   uint32_t index = 0;
   // The refill ring belongs to radio 0 with no offset (a host-to-firmware ring); the receive DMA's rings carry the radio's
@@ -223,6 +231,19 @@ inline bool httPlan(HttRx &rx, Arena &arena, bool rbmSw1)
     if (!planRing(rx.ring[httStatusIndex(radio)], arena, kRxMonStatusEntries, kRxBufEntryWords, kHttRingRxdmaMonitorStatus,
                   kHttSwToHw, radio + 1, kHttSrngW11MonStatus, kHttSrngW12MonStatus, pointers, pointersBus, index))
       return false;
+  }
+  if (planStockExtra) {
+    if (!planRing(rx.ring[kHttRefill1], arena, kRxRefillEntries, kRxBufEntryWords, kHttRingHost2ToFwRxbuf, kHttSwToSw, 0,
+                  kHttSrngW11RxdmaBuf, kHttSrngW12RxdmaBuf, pointers, pointersBus, index))
+      return false;
+    if (!planRing(rx.ring[kHttTxMonBuf], arena, kTxMonBufEntries, kTxMonEntryWords, kHttRingTxMonBuf, kHttSwToHw, 1,
+                  kHttSrngW11TxMonBuf, kHttSrngW12TxMonBuf, pointers, pointersBus, index))
+      return false;
+    for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+      if (!planRing(rx.ring[httTxMonDstIndex(radio)], arena, kTxMonDstEntries, kTxMonEntryWords, kHttRingTxMonDst,
+                    kHttHwToSw, radio + 1, kHttSrngW11TxMonDst, kHttSrngW12TxMonDst, pointers, pointersBus, index))
+        return false;
+    }
   }
   // Refill buffers: 2 KiB each (128-byte aligned by size); monitor-status buffers: stock Kiwi 0x580 (1408 B), 128-byte aligned.
   for (uint32_t i = 0; i + 1 < kRxRefillEntries; ++i)
@@ -260,10 +281,14 @@ inline void httFill(HttRx &rx)
 }
 
 // Reject unrepresentable rings before writing any part of the message.
-inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r, bool withThresholds = true)
+// With stock56Msi, emits the 56-byte (14-word) stock Android wire format and populates w8..w10 MSI target/vector
+// on ERR_DST (rid=7), TX_MON_DST (rid=10), and MON_STATUS (rid=1) when msiBus != 0.
+inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing &r, bool withThresholds = true,
+                                  bool stock56Msi = false, uint64_t msiBus = 0, uint32_t msiDataBase = 0)
 {
   using namespace httdetail;
-  const uint32_t bytes = kHttSrngSetupWords * 4;
+  uint32_t bytes = kHttSrngSetupWords * 4;
+  if (stock56Msi) bytes = kHttSrngSetupWords56 * 4;
   if (!at || capacity < bytes || !r.planned || r.radio > 0xffu || r.htt > 0xffu || r.kind > kHttSwToSw ||
       !r.entryWords || r.entryWords > 0xffu || !r.entries || uint64_t(r.entries) * r.entryWords > 0xffffu) return 0;
   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
@@ -276,12 +301,29 @@ inline uint32_t httBuildSrngSetup(uint8_t *at, uint32_t capacity, const HttRing 
   put32(at + 20, uint32_t(r.headBus >> 32));
   put32(at + 24, uint32_t(r.tailBus & 0xffffffffu));
   put32(at + 28, uint32_t(r.tailBus >> 32));
-  // MSI address and data (W8..W10): none (this host polls). W11/W12: stock Kiwi static SRNG thresholds unless zeroed.
+  // MSI address and data (W8..W10): none unless stock56Msi enables them on ERR_DST / TX_MON_DST / MON_STATUS.
+  if (stock56Msi && msiBus &&
+      (r.htt == kHttRingRxdmaNonMonitorDest || r.htt == kHttRingTxMonDst || r.htt == kHttRingRxdmaMonitorStatus)) {
+    const uint32_t vec =
+        r.htt == kHttRingRxdmaMonitorStatus ? kHttMsiVecMonStatus : kHttMsiVecErrDst;
+    put32(at + 32, uint32_t(msiBus & 0xffffffffu));
+    put32(at + 36, uint32_t(msiBus >> 32));
+    put32(at + 40, (msiDataBase & ~0x1fu) | vec);
+  }
   if (withThresholds) {
     put32(at + 44, r.w11);
     put32(at + 48, r.w12);
   }
   return bytes;
+}
+
+// Stock Android 4-byte HTT H2T message 0x25 / 0x125 (sent after VDEV attach).
+inline uint32_t httBuildVdevMsg25(uint8_t *at, uint32_t capacity, uint8_t vdevId = 0)
+{
+  using namespace httdetail;
+  if (!at || capacity < 4u) return 0;
+  put32(at, kHttH2tVdevStatsCfg | (uint32_t(vdevId) << 8));
+  return 4;
 }
 
 // Kiwi's htt_soc_attach_target sends only the message type. The existing Level 8
@@ -303,6 +345,40 @@ inline uint32_t httBuildPpduStatsCfg(uint8_t *at, uint32_t capacity, uint32_t pd
   if (!at || capacity < 4u || !pdevMask || pdevMask > 0x7fu) return 0;
   put32(at, kHttMsgPpduStatsCfg | ((pdevMask & 0x7fu) << 9) | ((tlvMask & 0xffffu) << 16));
   return 4;
+}
+
+// Stock Android little-endian wire words for the 40-byte Toeplitz FST key (w9 masked to 27 bits in httBuildRxFlowFstSetup).
+inline constexpr uint32_t kHttDefaultFstKey[10] = {
+    0xda565a6du, 0xc20e5b25u, 0x3d256741u, 0xb08fa343u, 0xcb2bcad0u,
+    0x8d30abaeu, 0x7fe6500bu, 0x71123e5cu, 0x4ab53289u, 0x3c1e2805u,
+};
+
+// Stock Kiwi HTT_H2T_MSG_TYPE_RX_FLOW_FST_SETUP (0x12, 56 B, dp_htt_rx_flow_fst_setup).
+inline uint32_t httBuildRxFlowFstSetup(uint8_t *buf, uint32_t cap, uint8_t pdevId, uint32_t cmemLo, uint32_t addrHi,
+                                       const uint32_t keyWords[10])
+{
+  using namespace httdetail;
+  if (!buf || cap < kHttRxFlowFstBytes || !keyWords) return 0;
+  for (uint32_t i = 0; i < kHttRxFlowFstBytes; ++i) buf[i] = 0;
+  put32(buf + 0, kHttH2tRxFlowFstSetup | (uint32_t(pdevId) << 8));
+  put32(buf + 4, (kHttFstMaxEntries & 0xfffffu) | ((kHttFstMaxSearch & 0xffu) << 20) | ((kHttFstBaseTypeCmem & 0x3u) << 28));
+  put32(buf + 8, cmemLo);
+  put32(buf + 12, addrHi);
+  for (unsigned i = 0; i < 9; ++i) put32(buf + 16 + i * 4, keyWords[i]);
+  put32(buf + 52, keyWords[9] & 0x07ffffffu);
+  return kHttRxFlowFstBytes;
+}
+
+// Stock Kiwi HTT_H2T_MSG_TYPE_RX_FISA_CFG (0x15, 12 B, dp_htt_rx_fisa_config).
+inline uint32_t httBuildRxFisaConfig(uint8_t *buf, uint32_t cap, uint32_t word1 = kHttFisaEnableMask,
+                                     uint32_t word2 = kHttFisaTimeout)
+{
+  using namespace httdetail;
+  if (!buf || cap < kHttRxFisaBytes) return 0;
+  put32(buf + 0, kHttH2tRxFisaConfig);
+  put32(buf + 4, word1);
+  put32(buf + 8, word2);
+  return kHttRxFisaBytes;
 }
 
 // Record the version, PPDU format and peer mappings without retaining the receive buffer.

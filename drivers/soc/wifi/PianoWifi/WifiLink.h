@@ -51,8 +51,14 @@ enum LinkStep : int {
   kLinkCountry = 630,
   // Opt-in HTT 0x0c (RX_RING_SELECTION_CFG) sent right after SRNG setup and before VDEV_CREATE (piano-wifi-l6rxsel).
   kLinkRxSelection = 631,
-  // Opt-in WMI 0x1d010 (WMI_LRO_CONFIG_CMDID, RX hash seed setup) sent before VDEV_CREATE (piano-wifi-rxhash).
+  // Opt-in WMI 0x1d010 (WMI_LRO_CONFIG_CMDID, RX hash seed setup) before or after VDEV_CREATE (piano-wifi-rxhash).
   kLinkRxHash = 632,
+  // Opt-in WMI 0xa005 (DFS PHY-error offload enable) right after WMI_READY (kPreDfsPhyerrOffload).
+  kLinkDfsPhyerr = 633,
+  // Opt-in stock Android pre-scan PDEV params (0x1d01f/0x4003), FST/FISA HTT messages (0x12/0x15), and post-VDEV 0x401f.
+  kLinkStockPdevParams = 634, kLinkStockHttExtra = 635, kLinkDualMacCfg = 636,
+  // Opt-in stock Android post-HTT PDEV params + deferred WMI_SCAN_CHAN_LIST, and post-VDEV 4-byte HTT 0x25.
+  kLinkStockPostHttParams = 637, kLinkHttVdev25 = 638,
 };
 
 enum LinkError : int {
@@ -65,7 +71,8 @@ enum LinkError : int {
 enum LinkPending : uint32_t {
   kLinkSendNothing = 0, kLinkSendMacConfig, kLinkSendConnect, kLinkSendSetup, kLinkSendInit, kLinkSendVdev, kLinkSendScan, kLinkSendStopScan,
   kLinkSendDeleteVdev, kLinkSendHwMode, kLinkSendPdevParam, kLinkSendChanList, kLinkSendConnectHtt, kLinkSendStats,
-  kLinkSendHttVersion, kLinkSendSrng, kLinkSendRxSel, kLinkSendRxHash, kLinkSendCountry,
+  kLinkSendHttVersion, kLinkSendSrng, kLinkSendRxSel, kLinkSendRxHash, kLinkSendDfsPhyerr, kLinkSendStockPdevParam,
+  kLinkSendStockHttExtra, kLinkSendDualMacCfg, kLinkSendStockPostHttParam, kLinkSendHttVdev25, kLinkSendCountry,
 };
 
 // The country: where a change stands, and how it ended. A change is done only when the firmware's regulatory event says
@@ -115,6 +122,12 @@ inline const char *linkStepName(int step)
   case kLinkCountry: return "setting the country (piano-wifi-country)";
   case kLinkRxSelection: return "the receive ring selection";
   case kLinkRxHash: return "the receive hash seed configuration";
+  case kLinkDfsPhyerr: return "the DFS PHY-error offload enable";
+  case kLinkStockPdevParams: return "stock pre-scan radio parameters";
+  case kLinkStockHttExtra: return "stock FST and FISA data setup";
+  case kLinkDualMacCfg: return "stock dual-MAC scan configuration";
+  case kLinkStockPostHttParams: return "stock post-HTT radio parameters";
+  case kLinkHttVdev25: return "stock post-VDEV HTT 0x25 message";
   default: return "stopped";
   }
 }
@@ -160,6 +173,8 @@ struct LinkOptions {
   // P23: the receive rings the owner planned and filled (null: no receive buffers, whatever the bit says), how long the
   // statistics and the data interface's version are waited for, and how long the rings settle before the second scan.
   HttRx *htt = nullptr;
+  uint64_t msiBus = 0;
+  uint32_t msiDataBase = 0;
   bool requestTclV2 = false;
   bool kiwiDbs = false;        // piano-wifi-kiwi-dbs=1: require a confirmed runtime mode before HTT setup
   bool singleMacHtt = false;   // piano-wifi-htt1mac=1: restrict HTT announcements only, keep both DMA allocations
@@ -168,6 +183,7 @@ struct LinkOptions {
   uint32_t initExt = 0;
   HttRxSelMode rxSelection = HttRxSelMode::Off;
   WmiRxHashMode rxHashMode = WmiRxHashMode::Off;
+  bool rxHashAfterVdev = false;
   uint32_t rxHashPdevId = kWmiPdevIdSoc;
   uint32_t rxHashIpv4[kWmiLroIpv4SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du};
   uint32_t rxHashIpv6[kWmiLroIpv6SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du, 0x7c14e923u,
@@ -189,13 +205,47 @@ struct LinkOptions {
   char country[3] = {};
   uint32_t countryWaitMs = kCountryWaitMsDefault;
 
-  // httPlan orders the shared refill first, then one contiguous group ending in status per radio.
+  // httPlan orders the shared refill first, then one contiguous group ending in status per radio; with
+  // kPreStockExtraHtt it follows stock Android cold-init order across all 11 HttRingIndex slots.
   uint32_t httRadios() const { return singleMacHtt ? 1u : kRxRadios; }
-  uint32_t srngEnd() const { return httStatusIndex(httRadios() - 1) + 1; }
-  uint32_t srngCount() const { return srngEnd() - ((pre & kPreNoMonStatus) ? httRadios() : 0u); }
+  bool stockExtraHtt() const { return (pre & kPreStockExtraHtt) != 0; }
+  uint32_t srngOrderSlot(uint32_t pos) const
+  {
+    if (!stockExtraHtt()) return pos;
+    static constexpr uint8_t kStockOrder[kHttMaxRings] = {
+        kHttRefill,   kHttRefill1,  kHttTxMonBuf,  kHttMacBuf0, kHttErrDst0, kHttStatus0,
+        kHttTxMonDst0, kHttMacBuf1, kHttErrDst1, kHttStatus1, kHttTxMonDst1,
+    };
+    return pos < kHttMaxRings ? kStockOrder[pos] : pos;
+  }
+  bool srngSlotWanted(uint32_t slot) const
+  {
+    if (httRadios() == 1u &&
+        (slot == kHttMacBuf1 || slot == kHttErrDst1 || slot == kHttStatus1 || slot == kHttTxMonDst1))
+      return false;
+    if ((pre & kPreNoMonStatus) && (slot == kHttStatus0 || slot == kHttStatus1)) return false;
+    if ((pre & kPreSingleErrDst) && slot == kHttErrDst1) return false;
+    if (!stockExtraHtt() && slot >= kHttRings) return false;
+    if (htt && slot < kHttMaxRings && !htt->ring[slot].planned) return false;
+    return true;
+  }
+  uint32_t srngEnd() const
+  {
+    if (stockExtraHtt()) return (httRadios() == 1u) ? 7u : kHttMaxRings;
+    return httStatusIndex(httRadios() - 1) + 1;
+  }
+  uint32_t srngCount() const
+  {
+    const uint32_t end = srngEnd();
+    uint32_t n = 0;
+    for (uint32_t pos = 0; pos < end; ++pos)
+      if (srngSlotWanted(srngOrderSlot(pos))) ++n;
+    return n;
+  }
   bool monRxSelWanted() const
   {
-    return (rxSelection == HttRxSelMode::Kiwi112 || rxSelection == HttRxSelMode::KiwiMode4) && !(pre & kPreNoMonStatus);
+    return (rxSelection == HttRxSelMode::Kiwi112 || rxSelection == HttRxSelMode::KiwiMode4) &&
+           !(pre & kPreNoMonStatus) && !(pre & kPreNoMonStatusRxSel);
   }
   uint32_t monRxSelTarget() const { return monRxSelWanted() ? httRadios() : 0u; }
 };
@@ -374,10 +424,12 @@ struct Link {
   int lastCommandStep = 0;        // the step whose command went out last: what a firmware death comes after
   // P23: the data interface's endpoint, the two scan rounds, every event identifier with its count
   int httEndpoint = -1;
-  bool httRefused = false, httVersionSent = false, rxHashSent = false, vdevSent = false;
+  bool httRefused = false, httVersionSent = false, rxHashSent = false, dfsPhyerrSent = false, vdevSent = false,
+       dualMacCfgSent = false, httVdev25Sent = false;
   WmiVdevNss vdevNss;
   // srngSent is the next ring index, including skipped status slots. HttRx::announced counts actual sends.
   uint32_t srngSent = 0, rxSelSent = 0, monRxSelSent = 0, httMessages = 0, diagCeFrames = 0;
+  uint32_t stockPdevIdx = 0, stockPdevSent = 0, stockPostHttIdx = 0, stockPostHttSent = 0, stockHttIdx = 0, stockHttSent = 0;
   uint32_t round = 0;             // the scan round running (0 the first, 1 the second)
   ScanRound rounds[2];
   uint64_t statsDeadline = 0, httDeadline = 0, ringSettle = 0;
@@ -468,6 +520,90 @@ inline void chooseVdevMac(Link &link)
 // virtual device when they ask for none.
 inline void afterReady(Link &link, uint64_t nowMs);
 inline void afterPre(Link &link, int from, uint64_t nowMs);
+
+inline uint32_t buildStockPreScanPdevParam(uint32_t idx, uint8_t *at, uint32_t capacity)
+{
+  WmiWriter w;
+  switch (idx) {
+  case 0: {
+    static constexpr WmiParamPair p[] = {{0x94u, 1u}, {0x8bu, 1u}, {0x96u, 0u}};
+    return wmiBuildMultiSetParam(w, at, capacity, 0, kWmiPdevIdSoc, p, 3);
+  }
+  case 1: {
+    static constexpr WmiParamPair p[] = {{0x4du, 0u}, {0x6du, 15u}, {0xd5u, 0u}, {0x90u, 0u},
+                                         {0x91u, 0u}, {0x25u, 1u}, {0xe5u, 0u}};
+    return wmiBuildMultiSetParam(w, at, capacity, 0, kWmiPdevIdSoc, p, 7);
+  }
+  case 2: return assocBuildPdevSetParam(w, at, capacity, 0xcau, 1u);
+  case 3: return assocBuildPdevSetParam(w, at, capacity, 0xcfu, 0u);
+  default: return 0;
+  }
+}
+
+inline uint32_t buildStockPostHttPdevParam(uint32_t idx, uint8_t *at, uint32_t capacity)
+{
+  WmiWriter w;
+  switch (idx) {
+  case 0: {
+    static constexpr WmiParamPair p[] = {{0xa4u, 0u}, {0xa5u, 0u}, {0xc1u, 60u}, {0xc2u, 120u}};
+    return wmiBuildMultiSetParam(w, at, capacity, 0, kWmiPdevIdSoc, p, 4);
+  }
+  case 1: return assocBuildPdevSetParam(w, at, capacity, 0x2cu, 1u);
+  case 2: return assocBuildPdevSetParam(w, at, capacity, 0x9au, 5u);
+  case 3: return assocBuildPdevSetParam(w, at, capacity, 0x9bu, 1u);
+  case 4: {
+    static constexpr WmiParamPair p[] = {{0x3u, 286u}, {0x4u, 286u}};
+    return wmiBuildMultiSetParam(w, at, capacity, 0, kWmiPdevIdSoc, p, 2);
+  }
+  case 5: {
+    static constexpr WmiParamPair p[] = {{0x9cu, 1u}, {0x99u, 0u}};
+    return wmiBuildMultiSetParam(w, at, capacity, 0, kWmiPdevIdSoc, p, 2);
+  }
+  default: return 0;
+  }
+}
+
+inline void proceedToVdev(Link &link, uint64_t nowMs)
+{
+  if (!link.options.rxHashAfterVdev && link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
+    enter(link, kLinkRxHash, nowMs);
+    link.pending = kLinkSendRxHash;
+    return;
+  }
+  chooseVdevMac(link);
+  enter(link, kLinkVdev, nowMs);
+  link.pending = kLinkSendVdev;
+}
+
+inline void advanceAfterVdevChain(Link &link, uint64_t nowMs)
+{
+  if (link.options.rxHashAfterVdev && link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
+    enter(link, kLinkRxHash, nowMs);
+    link.pending = kLinkSendRxHash;
+    return;
+  }
+  if ((link.options.pre & kPreStockDualMacCfg) && !link.dualMacCfgSent) {
+    enter(link, kLinkDualMacCfg, nowMs);
+    link.pending = kLinkSendDualMacCfg;
+    return;
+  }
+  if ((link.options.pre & kPreStockHtt56Msi) && !link.httVdev25Sent && link.options.htt && link.httEndpoint > 0) {
+    enter(link, kLinkHttVdev25, nowMs);
+    link.pending = kLinkSendHttVdev25;
+    return;
+  }
+  if (link.step != kLinkVdev) enter(link, kLinkVdev, nowMs);
+  link.settle = nowMs + link.options.settleMs;
+  link.pending = kLinkSendNothing;
+}
+
+inline uint32_t buildStockDualMacCfg(const Link &link, uint8_t *at, uint32_t capacity)
+{
+  WmiWriter w;
+  const uint32_t scanCfg = link.macConfigSeen ? link.concurrentScanConfig : 0xf8000000u;
+  const uint32_t fwModeCfg = link.macConfigSeen ? (link.firmwareModeConfig & 0xf8000000u) : 0xb8000000u;
+  return wmiBuildDualMacConfig(w, at, capacity, kWmiPdevIdSoc, scanCfg, fwModeCfg);
+}
 
 // The pipes a service uses are not negotiated: they are the entries level 5 sent the firmware (WifiHw.h kCeServices).
 inline bool pipesOf(uint32_t service, uint8_t &ulPipe, uint8_t &dlPipe)
@@ -711,6 +847,83 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     if (rc == 1) enter(link, kLinkReadyWait, nowMs);
     break;
   }
+  case kLinkSendDfsPhyerr:
+    rc = send(link, uint8_t(link.endpoint), [](uint8_t *at, uint32_t capacity) {
+      WmiWriter w;
+      return assocBuildDfsPhyerrOffloadEn(w, at, capacity, kWmiPdevIdSoc);
+    });
+    if (rc == 1) {
+      link.dfsPhyerrSent = true;
+      link.pending = kLinkSendNothing;
+      link.lastCommandStep = link.step;
+      afterReady(link, nowMs);
+      return true;
+    }
+    break;
+  case kLinkSendStockPdevParam:
+    if (link.stockPdevIdx >= 4u) {
+      link.pending = kLinkSendNothing;
+      return false;
+    }
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      return buildStockPreScanPdevParam(link.stockPdevIdx, at, capacity);
+    });
+    if (rc == 1) {
+      ++link.stockPdevIdx;
+      ++link.stockPdevSent;
+      link.lastCommandStep = link.step;
+      if (link.stockPdevIdx < 4u) {
+        link.pace = nowMs + link.options.paceMs;
+        link.pending = kLinkSendStockPdevParam;
+        return true;
+      }
+      link.pending = kLinkSendNothing;
+      afterPre(link, kLinkStockPdevParams, nowMs);
+      return true;
+    }
+    break;
+  case kLinkSendStockPostHttParam: {
+    const bool needChanList = (link.options.pre & kPreChanList) != 0 && !link.chanListSent;
+    if (link.stockPostHttIdx == 3u && needChanList) {
+      chanListFromReg(link);
+      const ChanList list = link.chanList;
+      rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+        WmiWriter w;
+        return assocBuildChanList(w, at, capacity, list, false);
+      });
+      if (rc == 1) {
+        link.regApplied = link.regAccepted;
+        link.chanListSent = true;
+        ++link.chanListsSent;
+        link.lastCommandStep = link.step;
+        link.pending = kLinkSendStockPostHttParam;
+        return true;
+      }
+      break;
+    }
+    if (link.stockPostHttIdx >= 6u) {
+      link.pending = kLinkSendNothing;
+      proceedToVdev(link, nowMs);
+      return false;
+    }
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      return buildStockPostHttPdevParam(link.stockPostHttIdx, at, capacity);
+    });
+    if (rc == 1) {
+      ++link.stockPostHttIdx;
+      ++link.stockPostHttSent;
+      link.lastCommandStep = link.step;
+      if (link.stockPostHttIdx < 6u || ((link.options.pre & kPreChanList) != 0 && !link.chanListSent)) {
+        link.pace = nowMs + link.options.paceMs;
+        link.pending = kLinkSendStockPostHttParam;
+        return true;
+      }
+      link.pending = kLinkSendNothing;
+      proceedToVdev(link, nowMs);
+      return true;
+    }
+    break;
+  }
   case kLinkSendRxHash: {
     const WmiRxHashMode mode = link.options.rxHashMode;
     if (mode == WmiRxHashMode::Off || link.rxHashSent) {
@@ -727,9 +940,13 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     if (rc == 1) {
       link.rxHashSent = true;
       link.lastCommandStep = link.step;
-      chooseVdevMac(link);
-      enter(link, kLinkVdev, nowMs);
-      link.pending = kLinkSendVdev;
+      if (link.vdevSent) {
+        advanceAfterVdevChain(link, nowMs);
+      } else {
+        chooseVdevMac(link);
+        enter(link, kLinkVdev, nowMs);
+        link.pending = kLinkSendVdev;
+      }
       return true;
     }
     break;
@@ -741,14 +958,50 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       WmiWriter w;
       return wmiBuildVdevCreate(w, at, capacity, vdevId, mac, kWmiPdevIdSoc, nss);
     });
-    // A virtual device is answered by no event of its own: the scan follows a settle time later.
+    // A virtual device is answered by no event of its own: the scan follows a settle time later
+    // (or stock-ordered post-VDEV 0x1d010 RX hash / 0x401f dual-MAC config / HTT 0x25 fire before settling).
     if (rc == 1) {
       link.vdevSent = true;
       link.vdevNss = nss;
-      link.settle = nowMs + link.options.settleMs;
+      link.lastCommandStep = link.step;
+      advanceAfterVdevChain(link, nowMs);
+      return true;
     }
     break;
   }
+  case kLinkSendDualMacCfg:
+    if (link.dualMacCfgSent) {
+      link.pending = kLinkSendNothing;
+      return false;
+    }
+    rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
+      return buildStockDualMacCfg(link, at, capacity);
+    });
+    if (rc == 1) {
+      link.dualMacCfgSent = true;
+      link.macConfigSent = true;
+      link.lastCommandStep = link.step;
+      advanceAfterVdevChain(link, nowMs);
+      return true;
+    }
+    break;
+  case kLinkSendHttVdev25:
+    if (link.httVdev25Sent || !link.options.htt || link.httEndpoint <= 0) {
+      link.pending = kLinkSendNothing;
+      return false;
+    }
+    rc = send(link, uint8_t(link.httEndpoint), [&](uint8_t *at, uint32_t capacity) {
+      return httBuildVdevMsg25(at, capacity, uint8_t(vdevId));
+    });
+    if (rc == 1) {
+      link.httVdev25Sent = true;
+      ++link.stockHttSent;
+      ++link.httMessages;
+      link.lastCommandStep = link.step;
+      advanceAfterVdevChain(link, nowMs);
+      return true;
+    }
+    break;
   case kLinkSendConnectHtt:
     // The data interface: no credit flow control and no receive credits, as this chip's own host connects it.
     rc = send(link, 0, [](uint8_t *at, uint32_t capacity) {
@@ -783,30 +1036,35 @@ inline bool sendPending(Link &link, uint64_t nowMs)
   case kLinkSendSrng: {
     HttRx *rx = link.options.htt;
     const uint32_t end = link.options.srngEnd();
+    while (link.srngSent < end && !link.options.srngSlotWanted(link.options.srngOrderSlot(link.srngSent)))
+      ++link.srngSent;
     if (!rx || link.srngSent >= end) {
       link.pending = kLinkSendNothing;
       return false;
     }
-    if ((link.options.pre & kPreNoMonStatus) && (link.srngSent == kHttStatus0 || link.srngSent == kHttStatus1))
+    HttRing &ring = rx->ring[link.options.srngOrderSlot(link.srngSent)];
+    const bool withThresholds = (link.options.pre & kPreZeroSrngThresh) == 0;
+    const bool stock56Msi = (link.options.pre & kPreStockHtt56Msi) != 0;
+    rc = send(link, uint8_t(link.httEndpoint), [&](uint8_t *at, uint32_t capacity) {
+      return httBuildSrngSetup(at, capacity, ring, withThresholds, stock56Msi, link.options.msiBus,
+                               link.options.msiDataBase);
+    });
+    if (rc != 1) break;   // retry this ring when a CE buffer becomes available
+    ring.announced = true;
+    ++rx->announced;
+    ++link.srngSent;
+    ++link.httMessages;
+    while (link.srngSent < end && !link.options.srngSlotWanted(link.options.srngOrderSlot(link.srngSent)))
       ++link.srngSent;
-    if (link.srngSent < end) {
-      HttRing &ring = rx->ring[link.srngSent];
-      const bool withThresholds = (link.options.pre & kPreZeroSrngThresh) == 0;
-      rc = send(link, uint8_t(link.httEndpoint), [&](uint8_t *at, uint32_t capacity) {
-        return httBuildSrngSetup(at, capacity, ring, withThresholds);
-      });
-      if (rc != 1) break;   // retry this ring when a CE buffer becomes available
-      ring.announced = true;
-      ++rx->announced;
-      ++link.srngSent;
-      ++link.httMessages;
-    }
-    // A skipped final status slot and a successful final send both finish the same plan.
+    // A skipped final slot and a successful final send both finish the same plan.
     if (link.srngSent < end) {
       link.pending = kLinkSendSrng;
     } else if (link.options.rxSelection != HttRxSelMode::Off) {
       enter(link, kLinkRxSelection, nowMs);
       link.pending = kLinkSendRxSel;
+    } else if ((link.options.pre & kPreStockFstFisa) && link.stockHttIdx < 2u) {
+      enter(link, kLinkStockHttExtra, nowMs);
+      link.pending = kLinkSendStockHttExtra;
     } else {
       link.ringSettle = nowMs + link.options.ringSettleMs;
       link.pending = kLinkSendNothing;
@@ -819,6 +1077,11 @@ inline bool sendPending(Link &link, uint64_t nowMs)
     const uint32_t monTarget = link.options.monRxSelTarget();
     if (link.options.rxSelection == HttRxSelMode::Off || !link.options.htt ||
         (link.rxSelSent >= radios && link.monRxSelSent >= monTarget)) {
+      if ((link.options.pre & kPreStockFstFisa) && link.stockHttIdx < 2u) {
+        enter(link, kLinkStockHttExtra, nowMs);
+        link.pending = kLinkSendStockHttExtra;
+        return false;
+      }
       if (!link.ringSettle) link.ringSettle = nowMs + link.options.ringSettleMs;
       link.pending = kLinkSendNothing;
       return false;
@@ -849,10 +1112,40 @@ inline bool sendPending(Link &link, uint64_t nowMs)
         link.lastCommandStep = link.step;
         return true;
       }
+      if ((link.options.pre & kPreStockFstFisa) && link.stockHttIdx < 2u) {
+        enter(link, kLinkStockHttExtra, nowMs);
+        link.pending = kLinkSendStockHttExtra;
+        link.lastCommandStep = link.step;
+        return true;
+      }
       link.ringSettle = nowMs + link.options.ringSettleMs;
     }
     break;
   }
+  case kLinkSendStockHttExtra:
+    if (link.stockHttIdx >= 2u || !link.options.htt) {
+      if (!link.ringSettle) link.ringSettle = nowMs + link.options.ringSettleMs;
+      link.pending = kLinkSendNothing;
+      return false;
+    }
+    rc = send(link, uint8_t(link.httEndpoint), [&](uint8_t *at, uint32_t capacity) {
+      return link.stockHttIdx == 0
+                 ? httBuildRxFlowFstSetup(at, capacity, kWmiPdevIdSoc, kHttFstCmemOffset, kHttFstBaseAddrHi,
+                                          kHttDefaultFstKey)
+                 : httBuildRxFisaConfig(at, capacity);
+    });
+    if (rc == 1) {
+      ++link.stockHttIdx;
+      ++link.stockHttSent;
+      ++link.httMessages;
+      link.lastCommandStep = link.step;
+      if (link.stockHttIdx < 2u) {
+        link.pending = kLinkSendStockHttExtra;
+        return true;
+      }
+      link.ringSettle = nowMs + link.options.ringSettleMs;
+    }
+    break;
   case kLinkSendHwMode:
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
@@ -981,6 +1274,7 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
   // the wait, the country left out.
   const bool pastCountry = from == kLinkCountry;
   if (pastCountry) from = kLinkRegWait;
+  if (from == kLinkStockPdevParams) from = kLinkPdevParams;
   // ath12k configures DBS first, then applies the firmware's MAC policy (only when neither mobile ext2 nor WMI_INIT hw_mode took over).
   if (!skipLegacyPdevSetup && from == kLinkHwMode && link.macConfigSeen && !link.macConfigSent) {
     link.pending = kLinkSendMacConfig;
@@ -1011,7 +1305,9 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
       return;
     }
   }
-  if (from < kLinkChanList && (pre & kPreChanList)) {
+  const bool deferChanListToPostHtt = (pre & kPreStockPostHttParams) != 0 && (pre & kPreRxRings) != 0 &&
+                                       link.options.htt && link.httEndpoint > 0 && !link.httVersionSent;
+  if (from < kLinkChanList && (pre & kPreChanList) && !deferChanListToPostHtt) {
     // The firmware's own domain when its event arrived, and the static list of WifiHw.h when it did not.
     chanListFromReg(link);
     link.regApplied = link.regAccepted;
@@ -1024,18 +1320,21 @@ inline void afterPre(Link &link, int from, uint64_t nowMs)
     link.pending = kLinkSendHttVersion;
     return;
   }
-  if (link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
-    enter(link, kLinkRxHash, nowMs);
-    link.pending = kLinkSendRxHash;
-    return;
-  }
-  chooseVdevMac(link);
-  enter(link, kLinkVdev, nowMs);
-  link.pending = kLinkSendVdev;
+  proceedToVdev(link, nowMs);
 }
 
 inline void afterReady(Link &link, uint64_t nowMs)
 {
+  if ((link.options.pre & kPreDfsPhyerrOffload) && !link.dfsPhyerrSent) {
+    enter(link, kLinkDfsPhyerr, nowMs);
+    link.pending = kLinkSendDfsPhyerr;
+    return;
+  }
+  if ((link.options.pre & kPreStockPreScan) && link.stockPdevIdx < 4u) {
+    enter(link, kLinkStockPdevParams, nowMs);
+    link.pending = kLinkSendStockPdevParam;
+    return;
+  }
   const bool skipLegacyPdevSetup = wmiSkipLegacyPdevSetup(link.caps);
   // P0-b deliberately tests 0x401e alone. Leave the EXT2 gates in afterPre intact.
   if (link.options.kiwiDbs || (!skipLegacyPdevSetup && (link.options.pre & kPreHwMode))) {
@@ -1768,21 +2067,23 @@ inline int linkRun(Link &link, uint64_t nowMs)
     return link.step;
   }
   const bool rxRingsReady =
-      (link.step == kLinkRxRings && link.srngSent == link.options.srngEnd() && link.options.rxSelection == HttRxSelMode::Off) ||
+      (link.step == kLinkRxRings && link.srngSent == link.options.srngEnd() && link.options.rxSelection == HttRxSelMode::Off &&
+       (!(link.options.pre & kPreStockFstFisa) || link.stockHttIdx >= 2u)) ||
       (link.step == kLinkRxSelection && link.rxSelSent == link.options.httRadios() &&
-       link.monRxSelSent == link.options.monRxSelTarget());
+       link.monRxSelSent == link.options.monRxSelTarget() &&
+       (!(link.options.pre & kPreStockFstFisa) || link.stockHttIdx >= 2u)) ||
+      (link.step == kLinkStockHttExtra && link.stockHttIdx >= 2u);
   if (rxRingsReady && link.pending == kLinkSendNothing && link.ringSettle && nowMs >= link.ringSettle) {
     link.ringSettle = 0;
     if (!link.vdevSent) {
-      if (link.options.rxHashMode != WmiRxHashMode::Off && !link.rxHashSent) {
-        enter(link, kLinkRxHash, nowMs);
-        link.pending = kLinkSendRxHash;
+      if ((link.options.pre & kPreStockPostHttParams) &&
+          (link.stockPostHttIdx < 6u || ((link.options.pre & kPreChanList) && !link.chanListSent))) {
+        enter(link, kLinkStockPostHttParams, nowMs);
+        link.pending = kLinkSendStockPostHttParam;
         sendPending(link, nowMs);
         return link.step;
       }
-      chooseVdevMac(link);
-      enter(link, kLinkVdev, nowMs);
-      link.pending = kLinkSendVdev;
+      proceedToVdev(link, nowMs);
       sendPending(link, nowMs);
       return link.step;
     }
@@ -1898,7 +2199,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
     // The statistics, the data interface's version and the rings have their own waits above; a deadline there is not the
     // level's failure either: the teardown runs with what the first round found.
     if (link.step == kLinkStats || link.step == kLinkHttVersion || link.step == kLinkRxRings ||
-        link.step == kLinkRxSelection) {
+        link.step == kLinkRxSelection || link.step == kLinkStockHttExtra) {
       closeRound(link);
       enter(link, kLinkTeardown, nowMs);
       link.stopped = true;

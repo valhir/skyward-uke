@@ -1327,6 +1327,59 @@ int main()
     *burstRefill.tail = burstRefill.ours * burstRefill.entryWords;
     CHECK(dpTrafficPending(dp) && dpPoll(dp, io, deliver) == 0 && !dpTrafficPending(dp));
   }
+  // ---- Stock Android non-ring DP MMIO overrides (default off vs opt-in stockMmio)
+  {
+    CHECK(!dp.stockMmio);
+    arena.used = 0;
+    Dp dStock;
+    CHECK(dpPlan(dStock, arena, &rx));
+    dStock.stockMmio = true;
+    Chip cStock;
+    ChipIo ioStock{&cStock, chipRead, chipWrite};
+    dpProgramRange(dStock, ioStock, kDpBlockReoSetup, kDpBlockReoSetup, [](uint32_t) {});
+    const DpBlockRange g = dpBlockRange(dStock, kDpBlockReoSetup);
+    CHECK(g.last == kDpTclMiscCtrl6C0);
+    CHECK(cStock.regs[kDpTclMiscCtrlA4] == 0x00000c04u && cStock.regs[kDpTclMiscCtrl6C0] == 0x00fac688u);
+    CHECK(cStock.regs[kDpReoDestIx0] == 0x66543211u && cStock.regs[kDpReoDestIx2] == 0x21987321u &&
+          cStock.regs[kDpReoDestIx3] == 0x73219873u);
+
+    arena.used = 0;
+    Dp dDef;
+    CHECK(dpPlan(dDef, arena, &rx));
+    Chip cDef;
+    ChipIo ioDef{&cDef, chipRead, chipWrite};
+    dpProgramRange(dDef, ioDef, kDpBlockReoSetup, kDpBlockReoSetup, [](uint32_t) {});
+    CHECK(!written(cDef, kDpTclMiscCtrlA4) && !written(cDef, kDpTclMiscCtrl6C0) && !written(cDef, kDpReoDestIx0));
+    CHECK(cDef.regs[kDpReoDestIx2] == kDpReoHashAllSw1 && cDef.regs[kDpReoDestIx3] == kDpReoHashAllSw1);
+
+    // stockSrngReset writes kRingMiscReset (0x80) to r0 + kRingMisc BEFORE r0 BASE_LSB, whereas default does not.
+    CHECK(!dDef.stockSrngReset);
+    dpProgramRange(dDef, ioDef, kDpBlockSw2Wbm, kDpBlockSw2Wbm, [](uint32_t) {});
+    for (const auto &w : cDef.writes)
+      CHECK(!(w.first == dDef.sw2wbm.r0 + kRingMisc && w.second == kRingMiscReset));
+
+    arena.used = 0;
+    Dp dReset;
+    CHECK(dpPlan(dReset, arena, &rx));
+    dReset.stockSrngReset = true;
+    Chip cReset;
+    ChipIo ioReset{&cReset, chipRead, chipWrite};
+    dpProgramRange(dReset, ioReset, kDpBlockSw2Wbm, kDpBlockSw2Wbm, [](uint32_t) {});
+    CHECK(cReset.writes.size() >= 3);
+    CHECK(cReset.writes[0].first == dReset.sw2wbm.r0 + kRingMisc && cReset.writes[0].second == kRingMiscReset);
+    CHECK(cReset.writes[1].first == dReset.sw2wbm.r0);
+    CHECK(cReset.regs[dReset.sw2wbm.r0 + kRingMisc] == (kRingMiscEnable | kRingMiscLoopCountDisable));
+
+    // dpProgramPostWmiReo writes all 11 Stock Android post-WMI_INIT REO control registers.
+    dpProgramPostWmiReo(dReset, ioReset);
+    CHECK(cReset.regs[kDpReoGenEnable] == 0x807bff0du);
+    CHECK(cReset.regs[kDpReoMiscCtrl] == 0x0c000008u);
+    CHECK(cReset.regs[kDpReoAgingIx0 + 0] == kDpReoAgingBeUs && cReset.regs[kDpReoAgingIx0 + 4] == kDpReoAgingBeUs &&
+          cReset.regs[kDpReoAgingIx0 + 8] == kDpReoAgingBeUs && cReset.regs[kDpReoAgingIx0 + 12] == kDpReoAgingVoUs);
+    CHECK(cReset.regs[kDpReoDestIx2] == 0x21987321u && cReset.regs[kDpReoDestIx3] == 0x73219873u);
+    CHECK(cReset.regs[kDpReoErrDstRemap0] == 0u && cReset.regs[kDpReoErrDstRemap1] == 0u &&
+          cReset.regs[kDpReoPnInDest] == 1u);
+  }
 
   std::free(window);
   if (failures) {

@@ -731,3 +731,190 @@ findings = [
   "Working diagnostics channels on cliffs tablets: on-panel high-density console + retained UFS FAT log window (e.g. macoslog) read via recovery.",
 ]
 next_action = ["Design Phase 1 with on-panel diagnostics and optional UFS log window from day one."]
+
+[[area]]
+id = "wifi_wcn7850_android_cold_init_baseline"
+status = "host-verified"
+sources = [
+  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiAssoc.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/WifiSta.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp",
+  "Local ../muyu-private-dump/android-baseline-20261213/ (INI + kprobes on rooted Android qca_cld3_kiwi_v2.ko)",
+]
+findings = [
+  "2026-12-13, device-verified live capture on rooted stock Android (con_mode 0->4->0 cold mission init) + host-verified opt-in PianoWifi alignment controls (default boot/runtime unchanged; no tablet modification/flash).",
+  "Live Android INI & trace confirmed dp_rx_hash=1, LROEnable=0, GROEnable=1, dp_rx_buffer_size=2048, refill=16384, buf=4096, mon_buf=4096, mon_dst=2048, mon_status=1024, err_dst=1024, fisa=1, gDualMacFeatureDisable=6.",
+  "Stock Mission init sends 10 HTT 0x0b messages (refill0 rid=5, refill1 rid=6, TX_MON_BUF rid=9, per-MAC buf/mon_status/TX_MON_DST, and ONLY ONE RXDMA_ERR_DST on pdev=1), 2 HTT 0x0c messages (112 B, w7=0x110, w11=0x20, zero MON_STATUS 0x0c), HTT 0x12/0x15/0x25, and zero HTT 0x11.",
+  "Stock WMI sends 0xa005 after 0x0001, fires 0x1d010 immediately after first VDEV_CREATE (len=80, w0=0x1aa004c, w1=0x1, w2=0x1ee10, pdev=0), and sends 0x5021 + 2x 0x5019 (AMPDU 0x400 / AMSDU 0+0x4 with svc 0xf6 bit 0x40) before VDEV_START.",
+  "Landed opt-in controls: kPreSingleErrDst (1<<12), kPreNoMonStatusRxSel (1<<13), kPreStockExtraHtt (1<<14), kPreDfsPhyerrOffload (1<<15), piano-wifi-rxhash-postvdev=1, and kStaFlagCustomAggrSize (1<<12).",
+]
+next_action = ["Evaluate isolated single-variable experiments on hardware only when ready, keeping default kPreDefault/kStaFlagsDefault unchanged."]
+
+[[area]]
+id = "wifi_wcn7850_boot67_android_combo"
+status = "device-verified"
+sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot67-android-combo-offline/ and ../muyu-build/boot67-android-combo/"]
+findings = [
+  "2026-12-13, device-verified on tablet (Boot 67): KC 9928c68bdb7c154b59b668186cba41f9b944eb89afc5f37c855548813fac48dc, esp.img 4e39da931c09e365aabd717cbf1611c7932b0798a0d2b31b4c352de83b6d11d2, args l6pre=62399 (0xf3bf) l6rxsel=2 rxhash=2 rxhash-postvdev=1 l7=7999 (0x1f3f).",
+  "Confirmed active on device: WMI 0xa005 (step 633), 10/10 HTT 0x0b (with Q6 SRAM refill[2] base=0x998a0000 and single RXDMA_ERR_DST), 2/2 Kiwi 112 B HTT 0x0c (mon 0 of 0), and post-VDEV WMI 0x1d010 (kiwi-gro, pdev 0, sent 1); FW emitted unknown events 0x16005/0xb00b/0x1d021.",
+  "Level 6 passive scan (2412=8 2437=0 2462=8, 16 frames / 13 BSS, refill tail 8222) still asserted at +701..+801 ms (stage 613, ch 2437) with identical line#845, 12-frame Q6 backtrace, rxdma rx1 R2_TP=0 (rx1_tp @0147f318=0), and dst0 hp=tp=0xc0 (24 entries); Level 7 (0x5021/0x5019) not reached.",
+  "Rules out missing 0xa005 + 10-ring HTT 0x0b + omitted MON_STATUS 0x0c + post-VDEV 0x1d010 as sufficient cure for Level 6/7 rx1 R2_TP=0 assertion.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 (verified pre/post SHA-256) and booted Android _a cleanly.",
+]
+next_action = ["Next inspect why Q6 rx1 R2_TP stays 0: test HTT 0x12 (FSE/FISA) + HTT 0x15, WMI_READY-post REO register re-write, WMI 0x4034/0x1d01f/0x4003, or piano-wifi-mlo=0."]
+
+[[area]]
+id = "wifi_wcn7850_boot68_stock_wmiinit_qmi"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
+  "Local ../muyu-build/boot68-stock-wmiinit-qmi-offline/ and ../muyu-build/boot68-stock-wmiinit-qmi/",
+]
+findings = [
+  "2026-12-13, device-verified live Android capture kprobe_wmi_init_full.txt confirmed hal_reo_config_kiwi gen=0x807bff01 misc_b10=0 (same 0x807bff0d/0x0c000008 as PianoWifi, ruling out REO register mismatch) and exact 93-word live WMI_INIT plus pre-scan 0x4034/0x1d01f/0x4003 sequence.",
+  "Implemented opt-in kWmiInitExtStockLive (piano-wifi-wmiinit-ext=16) and piano-wifi-qmi-stock=1 (feat=0x6, mlo_chip_info[0]={0,2,1,1,1,1}, '5.2.1.91G'), host-verified via 14 host + 4 ASan/UBSan suites.",
+  "Boot 68 on tablet (KC 0d3ed929..., esp.img 7b20372a..., args l6pre=62399 l6rxsel=2 rxhash=2 rxhash-postvdev=1 l7=7999 wmiinit-ext=16 qmi-stock=1 reset-after=300) accepted stock QMI/WMI_INIT/HTT but still hit line#845 at +802 ms (stage 613, ch 2437, rx1 R2_TP=0, dst0 hp=tp=0xb0).",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and booted Android _a cleanly.",
+]
+next_action = ["Next inspect HTT 0x12 (FSE/FISA) + HTT 0x15, WMI 0x4034 (DBR)/0x1d01f/0x4003, or Q6 AMSS rx_ring[1] R2_TP/shadow/AXI consumer path."]
+
+[[area]]
+id = "wifi_wcn7850_boot69_stock_prescan"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "Local ../muyu-build/boot69-stock-prescan-offline/ and ../muyu-build/boot69-stock-prescan/",
+]
+findings = [
+  "2026-12-13, host-verified (14 host + 4 ASan/UBSan + Python audits) and device-verified on tablet (Boot 69): KC 40455a065e9bd71947d6d27d295c4aa6f3562677329250ae17d8386956776a80, esp.img b28d228e091fd01adf9ed40a03704dba3d3933b7dd82c132b72b4c80c7252ec0, Boot 68 args + kPreStockPreScan (l6pre=127935, reset-after=300).",
+  "kPreStockPreScan emitted 11 pre-scan WMI commands (5x 0x1d01f, 5x 0x4003, 1x 0x401f) and 2 HTT commands (0x12 FST CMEM 0x114000, 0x15 FISA), receiving WMI 0x4012.",
+  "Stopped at step 632 before START_SCAN (did not hit line#845; Boot 70 skipped): WMI exhausted credits after VDEV_CREATE (WMI credits left 0, 14 credit reports for 15 pipe-3 TX, 4341 credit waits), refill tail stalled at 545, rxdma ctl 401c=00000000 (MAC1 unstarted), rxdma src r2 rx0=0402/0 rx1=0018/0 rx3=0018/0, dst0=0/0.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and booted Android _a cleanly.",
+]
+next_action = ["In Plan Mode, isolate whether HTT 0x12/0x15 (CMEM 0x114000 vs DP SPT overlap), WMI 0x401f, or 0x1d01f/0x4003 stalled WMI credit 15 and refill at 545, then iterate safely."]
+
+[[area]]
+id = "wifi_wcn7850_boot70_stock_prescan_split"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "Local ../muyu-build/boot70-stock-prescan-split-offline/ and ../muyu-build/boot70-stock-prescan-split/",
+]
+findings = [
+  "2026-12-13, device-verified on tablet (Boot 70): KC 7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161, esp.img c0e63ffbdc7723d9eb5d8a4a35b5ff094946b46be06af48e1baf30b947f8e093, Boot 68 args + piano-wifi-l6pre=259007 (0x3f3bf: kPreStockPreScan | kPreStockFstFisa, no pre-scan 0x401f, LE kHttDefaultFstKey, reset-after=300).",
+  "Sent 10 pre-scan WMI commands + 2 HTT extra commands (0x12/0x15) with macConfig 0 and zero 0x4012 events, yet still hit the same pre-scan stall as Boot 69: WMI credits left 0 (13 credit reports for 14 pipe-3 TX, 4161 credit waits), step 632 timeout, refill tail 545, rxdma ctl 401c=0, dst0=0, rxdma rx1 pf cint_st=00040000 empty=0 pf_tmr=1 pf_st=0 tmr_thr=0.",
+  "Confirmed from pre-RDDM fail state (boot70-wifi.log L1874 and boot69-wifi.log L1829) that BHI dbg2/3 = 014fbff9/000004d8 already flipped before SOC_RESET_REQ: 0x1e24b60:0x1e24ab0, line#456 (16-frame backtrace, 0x2710 poll timeout with BAR0 0xe0b50200/0xe0b51070/0xe0b6810f) is a real spontaneous Q6 timeout assert.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and booted Android _a cleanly.",
+]
+next_action = ["Reuse Boot 70 KC 7abe99be... to bisect kPreStockPreScan only (Boot 71, l6pre=127935) vs kPreStockFstFisa only (Boot 71b, l6pre=193471)."]
+
+[[area]]
+id = "wifi_wcn7850_boot71_prescan_bisect"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "tools/wifi-boot-matrix.py",
+  "Local ../muyu-build/boot71-prescan-only/ and ../muyu-build/boot71b-fstfisa-only/",
+]
+findings = [
+  "2026-12-13, device-verified bisect reusing Boot 70 KC 7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161 (zero C++ rebuilds): updated tools/wifi-boot-matrix.py to classify L5 channel timeouts as L5 fail.",
+  "Boot 71 (l6pre=127935, esp.img eb1b5305f823f5008dccda159c60de841726b8779528fe20c91fdac674083c4a, kPreStockPreScan only): initial boot71 hit L5 stage 501 ch 20 timeout (no L6); boot71-retry1 sent 10 WMI + 0 HTT extra + macConfig 0 and still reproduced step 632 WMI credits=0, refill tail=545, pre-RDDM BHI dbg2/3=014fbff9/000004d8, line#456, rxdma ctl 401c=0, dst0=0. Proves kPreStockPreScan (0x1d01f/0x4003 group) alone causes line#456 / refill 545.",
+  "Boot 71b (l6pre=193471, esp.img 46f7247b9353f8994c873c7a90c70f6e83d1bb1921ae11731328701e819e0422, kPreStockFstFisa only): initial boot71b returned in 88s with no new DBGC data; boot71b-retry1 sent 0 WMI + 2 HTT extra (0x12/0x15), avoided line#456 completely, completed L6 scan cleanly (refill tail=8222, WMI credits=1), entered L7 and hit line#845 at VDEV +5 ms with full diagnostics: rxdma ctl 401c=00000800, rx1 hw hp=0x3e tp=0, rx1 pf cint_st=00040000 empty=0 pf_tmr=1 pf_st=0 tmr_thr=0, src r2 rx0=(1ffe,0) rx_b=(1ffe,0) rx1=(3e,0) rx3=(18,0), dst0 hp=tp=0xd8 with valid dst_ring[0].ring entries and wrapped rx_ring[1].ring.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 after every run and booted Android _a cleanly.",
+]
+next_action = ["In Plan Mode, diagnose why kPreStockPreScan (0x1d01f/0x4003) triggers line#456 and why Level 7 still hits line#845 with rxdma src r2 rx0=(1ffe,0) rx1=(3e,0) rx3=(18,0) while dst0 hp=tp=0xd8."]
+
+[[area]]
+id = "wifi_wcn7850_boot72_dualmac_postvdev"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "tools/wifi-boot-matrix.py",
+  "Local ../muyu-build/boot72-dualmac-postvdev/",
+]
+findings = [
+  "2026-12-13, device-verified reusing Boot 70 KC 7abe99be574bd98b44afdd9830b6b72c77f1a8c660ac36adbed186348371a161: esp.img 7864556b12eb35f6fc37dab97101c9befaeae1a162d7735457fd21e90bf85277, piano-wifi-l6pre=455615 (0x6f3bf: kPreStockFstFisa | kPreStockDualMacCfg, no kPreStockPreScan, reset-after=300).",
+  "Sent 0 pre-scan WMI + 2 HTT extra (0x12/0x15) + macConfig 1 (post-VDEV 0x401f 0xf8000000/0xbc000000) and received 0x4012 x1; avoided line#456 completely, finished Level 6 scan cleanly (refill tail=8222, WMI credits=1), entered Level 7 VDEV_START and hit line#845 at VDEV +11 ms.",
+  "Readbacks: rxdma ctl 401c=00000800, rx1 hw hp=0x3e tp=0, rx1 pf cint_st=00040000 empty=0 pf_tmr=1 pf_st=0 tmr_thr=0, src r2 rx0=(1ffe,0) rx_b=(1ffe,0) rx1=(3e,0) rx3=(18,0), dst0 hp=tp=0xd0, rx_ring[2] 0000119e/0000119f.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and booted Android _a cleanly.",
+]
+next_action = ["In Plan Mode, investigate why rxdma src r2 rx0=(1ffe,0) and rx1=(3e,0) stop advancing their consumer tail pointer and trigger line#845."]
+
+[[area]]
+id = "wifi_wcn7850_boot73_stock_split"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "tools/wifi-boot-matrix.py",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiHtt.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "Local ../muyu-build/boot73-stock-split-offline/, ../muyu-build/boot73-stock-split/, and ../muyu-build/boot73b-htt56-dpmmio/",
+]
+findings = [
+  "2026-12-13, host-verified (14 host + 4 ASan/UBSan + Python audits) and device-verified with KC 3bcb29cd97ae849a9a0b23641be053c42c40b4bf722bf921d3a3395cb5279749.",
+  "Boot 73 (esp.img 0ef65cc25af5fdf257b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4, l6pre=4125631 / 0x3ef3bf: preWmi=0 postWmi=4 httExtra=2 htt56Msi=1 htt25=0 macConfig=0 dpStockMmio=1, reset-after=300): emitted postHTT 0..3 around WMI_SCAN_CHAN_LIST at step 637, exhausted WMI credits (left 0) and hit line#456 with rx1 hp=0x20 tp=0, rx3 hp=0x20 tp=0, rx0 hp=0x18 tp=0, rx0_tp[@0147f30c]=0x8, rx1_tp=0, rx3_tp=0. Proves kPreStockPostHttParams alone triggers line#456.",
+  "Boot 73b (reusing KC 3bcb29cd..., esp.img b14908186128b82200776c9cfa0a8e75c5c433bd4f3098f131c3747bd64f666c, l6pre=3601343 / 0x36f3bf: preWmi=0 postWmi=0 httExtra=3 htt56Msi=1 htt25=1 macConfig=1 dpStockMmio=1, reset-after=300): avoided line#456, finished 3-ch Level 6 scan cleanly (refill tail=8222, WMI 0x4012 x1), and captured first rxdma snap after-scan before VDEV_START showing rx1=(hp=0x38 tp=0 misc=0x8040), rx3=(0x38, 0), rx0=(0x30, 0), dst0=(0xc0, 0x80).",
+  "Boot 73b then hit line#845 at VDEV +10 ms (rx1 hp=0x3e tp=0, dst0 hp=tp=0xc0) with Q6 SRAM contrast rx0_tp[@0147f30c]=00000030 vs rx1_tp[@0147f318]=00000000 and rx3_tp[@0147f31c]=00000000, ruling out 56B HTT 0x0b+MSI (0x1b/0x1c), HTT 0x25, and Stock DP MMIO (0xa440a4/0xa446c0/0xa38004/0c/10) as solo fixes.",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 after both runs and verified sys.boot_completed=1 on Android _a.",
+]
+next_action = ["Done in Boot 74a/74b below."]
+
+[[area]]
+id = "wifi_wcn7850_boot74_rxdma_diag"
+status = "device-verified"
+sources = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "README-WIFI.md",
+  "tools/wifi-boot-matrix.py",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "Local ../muyu-build/boot74a-prewmi-only/, ../muyu-build/boot74b-rxdma-diag-offline/, and ../muyu-build/boot74b-rxdma-diag/",
+]
+findings = [
+  "2026-12-13, host-verified (14 host + 4 ASan/UBSan + Python audits) and device-verified with reset-after=300.",
+  "Boot 74a (reusing Boot 73 KC 3bcb29cd..., esp.img c4f55afe4636a9e8b2283f446aa3b6b48bdeacea935cb411f506218929d3e91c, l6pre=3666879 / 0x37f3bf: preWmi=4 postWmi=0): zero line#456, refill tail=8222, 3-ch scan ok (15 BSS), VDEV +11 ms line#845 (rx0_tp=0x30, rx1_tp=0, rx3_tp=0). Proves preWmi=4 alone does not cause line#456 and does not fix line#845.",
+  "Boot 74b (KC 8c56c97cf3be5414ff9a75c693f936eafc8e794350c84263e55d821cb22a70cc, esp.img 4d0ac08e07da93823b56370ce64906e49412df21b723f62a69e1c10805d43243, l6pre=16184255 / 0xf6f3bf: kPreStockPostWmiReo | kPreStockSrngReset): DP pre-postWmiReo proved WMI_INIT kept Stock DP MMIO intact (gen=807bff0d ix0=66543211 ix2=21987321 ix3=73219873 pn=1 misc=0c000008), and rxdma cmp proved rx0, rx1, and rx3 all share st=003e0000 misc=00008040 cint_st=00040000 before/after scan (2437=0 missed AP, L7 stopped at stage 701/718 without VDEV_START).",
+  "Boot 74b-retry1 (same KC/ESP): matched AP (2462 MHz, 14 BSS), VDEV_START -> VDEV +12 ms line#845. Captured full side-by-side rx0/rx1/rx3 BAR0 + 38-word q6 rx_ring[*].hw: rx0 hp=0 tp=0 empty=1 tp_addr=0147f30c=0x30 ([+34]=1 [+38]=1 [+70]=0x40000 [+94]=0x10) vs rx1 hp=0x3e tp=0 empty=0 tp_addr=0147f318=0 ([+34]=0 [+38]=0 [+70]=0x80000 [+94]=0x40) vs rx3 hp=0x3e tp=0 empty=0 tp_addr=0147f31c=0 ([+34]=0 [+38]=1 [+70]=0x80000 [+94]=0x40).",
+  "Restored macos_esp to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 after every run and verified sys.boot_completed=1 on Android _a.",
+]
+next_action = ["In Plan Mode, investigate why rx0 advances tp_addr while rx1/rx3 stop (and why rx_ring[1/3].hw differ from rx_ring[0].hw at [+34/+38/+70/+94] / rx0 uses dst0 while rx1/rx3 route elsewhere)."]

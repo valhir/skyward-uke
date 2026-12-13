@@ -63,6 +63,7 @@ constexpr uint32_t kStaFlagTxPower = 1u << 8;     // the radio's transmit power 
 constexpr uint32_t kStaFlagDirected = 1u << 9;    // level 7's own scans begin with directed probes (a network that hides its name)
 constexpr uint32_t kStaFlagNextAp = 1u << 10;     // an access point that does not answer or refuses: the next candidate is tried
 constexpr uint32_t kStaFlagNssChainParams = 1u << 11;  // opt-in: send WMI 0x5021 (VDEV_NSS_CHAIN_PARAMS) before VDEV_START
+constexpr uint32_t kStaFlagCustomAggrSize = 1u << 12;  // opt-in: send WMI 0x5019 (AMPDU + AMSDU sizes) before VDEV_START
 constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
 
@@ -216,6 +217,7 @@ struct StaEnv {
   const RegDomain *reg = nullptr;
   const HeRadio *heRadio = nullptr;
   bool svc11ax = false;
+  bool svcAggrFlag = false;
   const ChanList *chanList = nullptr;
   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
   StaDma frame[kAssocFrameBuffers];
@@ -274,6 +276,7 @@ struct Sta {
   bool scanFirstDone = false;           // options.scanFirst's scan asked
   uint32_t kickouts = 0, lastKickoutReason = 0;   // kickouts kept in this association
   bool routingSent = false, nssChainSent = false, scanAsked = false, scanDone = false;
+  uint8_t aggrSent = 0;
   bool peerCreated = false, peerMapped = false, vdevStartSent = false, vdevStarted = false, vdevUp = false, authorized = false;
   uint32_t peerId = 0, hwPeerId = 0;
   VdevStartResp startResp;
@@ -735,6 +738,7 @@ inline void resetJoin(Sta &s)
 {
   s.routingSent = false;
   s.nssChainSent = false;
+  s.aggrSent = 0;
   s.tidsSent = 0;
   s.peerCreated = s.peerMapped = s.vdevStartSent = s.vdevStarted = s.vdevUp = s.authorized = false;
   s.peerId = s.hwPeerId = 0;
@@ -1477,6 +1481,22 @@ inline int staRun(Sta &s, uint64_t nowMs)
         break;
       }
       s.nssChainSent = true;
+      break;
+    }
+    if ((s.options.flags & kStaFlagCustomAggrSize) && s.aggrSent < 2) {
+      if (!paced) break;
+      const uint32_t vdev = s.options.vdevId;
+      const uint32_t extFlag = s.env.svcAggrFlag ? kWmiAggrFlagExt : 0u;
+      const bool amsdu = s.aggrSent == 1;
+      const uint32_t size = amsdu ? 0u : kWmiKiwiAmpduAggrSize;
+      const uint32_t flags = extFlag | (amsdu ? kWmiAggrFlagAmsdu : 0u);
+      if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) {
+            return assocBuildVdevCustomAggrSize(w, b, c, vdev, size, size, flags);
+          })) {
+        fail(s, kStaErrBuild, nowMs);
+        break;
+      }
+      ++s.aggrSent;
       break;
     }
     if (!s.vdevStartSent) {

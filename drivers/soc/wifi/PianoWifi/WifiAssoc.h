@@ -298,6 +298,16 @@ inline uint32_t assocBuildSetHwMode(WmiWriter &w, uint8_t *buffer, uint32_t capa
   return wmiEnd(w);
 }
 
+// WMI_PDEV_DFS_PHYERR_OFFLOAD_EN_CMDID (0xa005): 8 B TLV (tag 0x250, pdev_id), sent right after WMI_INIT on stock Kiwi.
+inline uint32_t assocBuildDfsPhyerrOffloadEn(WmiWriter &w, uint8_t *buffer, uint32_t capacity,
+                                            uint32_t pdevId = kWmiPdevIdSoc)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdDfsPhyerrOffloadEn);
+  uint8_t *cmd = wmiStruct(w, kWmiTagDfsPhyerrOffloadEnCmd, 1);
+  if (cmd) wmiPut(cmd, 0, pdevId);
+  return wmiEnd(w);
+}
+
 // WMI_LRO_CONFIG_CMDID (0x1d010): 20 B IPv4 + 44 B IPv6 Toeplitz RX hash seeds (80 B TLV 0x1aa; 84 B WMI).
 // Stock Kiwi dp_vdev_attach_wifi3 sends this when dp_rx_hash=1, leaving lro_enable/tcp_flag 0 unless LRO/GRO is on.
 inline uint32_t assocBuildLroConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t pdevId,
@@ -534,6 +544,21 @@ inline uint32_t assocBuildVdevNssChainParams(WmiWriter &w, uint8_t *buffer, uint
     wmiPut(cmd, 10, n5);  // num_rx_chains_5g
     wmiPut(cmd, 11, n5);  // num_tx_chains_11a
     // words 12..17 (disable_tx/rx_mrc for 2G/5G and reserved) remain zeroed by wmiStruct.
+  }
+  return wmiEnd(w);
+}
+
+// Stock wma_set_tx_rx_aggr_size (WMI 0x5019, tag 0x20e, 4 words / 16 B body, 20 B TLV): AMPDU (flags bit 2=0) or AMSDU (bit 2=1).
+inline uint32_t assocBuildVdevCustomAggrSize(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t vdevId,
+                                             uint32_t txSize, uint32_t rxSize, uint32_t flags)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdVdevSetCustomAggrSize);
+  uint8_t *cmd = wmiStruct(w, kWmiTagVdevSetCustomAggrSizeCmd, 4);
+  if (cmd) {
+    wmiPut(cmd, 0, vdevId & 0xffu);
+    wmiPut(cmd, 1, txSize);
+    wmiPut(cmd, 2, rxSize);
+    wmiPut(cmd, 3, flags);
   }
   return wmiEnd(w);
 }

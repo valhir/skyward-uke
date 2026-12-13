@@ -503,6 +503,27 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask, uint32_t pe
   wmiPut(cfg, 81, kWmiCfgNumMaxMloLinkPerBss);
 }
 
+// Opt-in exact 83-word wmi_resource_config captured live from rooted stock Android (con_mode 0->4->0 cold Mission init).
+inline void wmiBuildResourceConfigStockLive(uint8_t *cfg, uint32_t chainMask)
+{
+  if (!cfg) return;
+  const uint32_t chains = chainMask ? chainMask : 3u;
+  static constexpr uint32_t kStockLive[kWmiResourceConfigWords] = {
+      5,          0x11, 3,    3, 2,    0x22, 0x10, 3,          3,    100,  // 0..9
+      100,        100,  40,   0, 8,    4,    3,    8,          0,    0,    // 10..19
+      0,          0x400, 0,   0, 0,    0,    0,    3,          0x420, 2,   // 20..29
+      2,          8,    3,    0x20, 6, 6,    0,    1,          1,    0,    // 30..39
+      1,          2,    2,    0x80080600u, 0, 0, 0, 0,          0,    0,    // 40..49
+      0,          0,    0,    1, 7,    0x10, 0x32, 0,          2,    0x20, // 50..59
+      0,          0xffffffffu, 4, 5, 0, 0,   0,    0x40e0,     0x407b, 0x10, // 60..69
+      0,          0,    8,    1, 0,    0,    0,    0,          0,    0,    // 70..79
+      4,          2,    0,                                                 // 80..82
+  };
+  for (uint32_t i = 0; i < kWmiResourceConfigWords; ++i) wmiPut(cfg, i, kStockLive[i]);
+  wmiPut(cfg, 7, chains);
+  wmiPut(cfg, 8, chains);
+}
+
 // A ranked row describes a capability candidate. Mode 11 suppresses both the mode TLVs and legacy setup.
 inline bool wmiSkipLegacyPdevSetup(const WmiServiceReady &caps)
 {
@@ -565,7 +586,10 @@ inline uint32_t wmiBuildInit(WmiWriter &w, uint8_t *buffer, uint32_t capacity, c
                                 ((initExt & kWmiInitExtHostSvc) ? kWmiCfgHostSvcKiwiExt : 0u);
   uint8_t *cfg = wmiStruct(w, kWmiTagResourceConfig, kWmiResourceConfigWords);
   // init_deinit_chainmask_config replaces both early defaults from SERVICE_READY before EXT/EXT2.
-  wmiBuildResourceConfig(cfg, chainMask, peerMetaVer, hostSvcFlags, 0u, w53, w54, extraFlag1, w56);
+  if (initExt & kWmiInitExtStockLive)
+    wmiBuildResourceConfigStockLive(cfg, chainMask);
+  else
+    wmiBuildResourceConfig(cfg, chainMask, peerMetaVer, hostSvcFlags, 0u, w53, w54, extraFlag1, w56);
   (void)wmiTlv(w, kWmiTagArrayStruct, 0);             // no memory chunks
   if (wmiInitIncludesMode(caps)) {
     uint8_t *hwm = wmiStruct(w, kWmiTagPdevSetHwModeCmd, 3);
@@ -683,6 +707,48 @@ inline uint32_t wmiBuildVdevDelete(WmiWriter &w, uint8_t *buffer, uint32_t capac
   wmiBegin(w, buffer, capacity, kWmiCmdVdevDelete);
   uint8_t *cmd = wmiStruct(w, kWmiTagVdevDeleteCmd, 1);
   if (cmd) wmiPut(cmd, 0, vdevId);
+  return wmiEnd(w);
+}
+
+struct WmiParamPair {
+  uint32_t id = 0, value = 0;
+};
+
+// Stock Kiwi WMI 0x1d01f (send_multi_pdev_vdev_set_param_cmd_tlv): fixed 2-word header + array of (tag 0x430, id, val).
+inline uint32_t wmiBuildMultiSetParam(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t isVdev, uint32_t id,
+                                      const WmiParamPair *pairs, uint32_t count)
+{
+  if (count && !pairs) return 0;
+  wmiBegin(w, buffer, capacity, kWmiCmdPdevVdevMultiSetParam);
+  uint8_t *cmd = wmiStruct(w, kWmiTagMultiPdevVdevSetParamCmd, 2);
+  if (cmd) {
+    wmiPut(cmd, 0, isVdev);
+    wmiPut(cmd, 1, id);
+  }
+  uint8_t *arr = wmiTlv(w, kWmiTagArrayStruct, count * 12u);
+  if (arr) {
+    const uint32_t entryHdr = 8u | ((uint32_t(kWmiTagMultiParamEntry) & 0xffffu) << kWmiTlvTagShift);
+    for (uint32_t i = 0; i < count; ++i) {
+      uint8_t *entry = arr + i * 12u;
+      wmiPut(entry, 0, entryHdr);
+      wmiPut(entry, 1, pairs[i].id);
+      wmiPut(entry, 2, pairs[i].value);
+    }
+  }
+  return wmiEnd(w);
+}
+
+// Stock Kiwi WMI 0x401f (send_pdev_set_dual_mac_config_cmd_tlv).
+inline uint32_t wmiBuildDualMacConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, uint32_t pdevId, uint32_t scanCfg,
+                                      uint32_t fwModeCfg)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdPdevSetDualMacConfig);
+  uint8_t *cmd = wmiStruct(w, kWmiTagPdevSetDualMacConfigCmd, 3);
+  if (cmd) {
+    wmiPut(cmd, 0, pdevId);
+    wmiPut(cmd, 1, scanCfg);
+    wmiPut(cmd, 2, fwModeCfg);
+  }
   return wmiEnd(w);
 }
 

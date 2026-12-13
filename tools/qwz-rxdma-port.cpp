@@ -38,6 +38,7 @@ int main(int argc, char **argv)
   message("lro", buf, assocBuildLroConfig(w, buf, sizeof buf, kWmiPdevIdSoc, v4, v6));
   for (uint32_t mask : {1u, 2u}) message("ppdu", buf, httBuildPpduStatsCfg(buf, sizeof buf, mask, 0x0e67u));
   for (auto &r : rx->ring) {
+    if (!r.planned) continue;
     message("htt", buf, httBuildSrngSetup(buf, sizeof buf, r));
     r.announced = true;
   }
