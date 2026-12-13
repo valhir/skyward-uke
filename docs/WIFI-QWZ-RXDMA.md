@@ -1022,3 +1022,45 @@ seg10[0x0141ec08] -> 0x018d3f88 (无条件硬件初始化):
 - **已证实**：(1) H1 12 块（200 字）含 `45` 个 `0xdeadc0de` 空洞、`119` 个零字与 **38 个有效非零寄存器**（`+ h_probe`）；(2) H1b 离线反汇编与 VLIW 仿真彻底闭环该 38/38 寄存器（11 个来自 `0x018d3f88`/`0x018d3074` 无条件冷启动初始化，27 个属只读硬件/默认状态），WMI 邻接 `0xe094b07c` 与调试 `45a0` 写点在 Android 均未激活；(3) 至此**整个 `0xe094xxxx` UMAC RXDMA/控制地址空间（88 字控制块 + 全部剩余 38 字）均已排除“漏发主机 WMI/HTT 配置导致不相同”**。
 - **推断**：既然全部 `0xe094xxxx` 控制面与 `WMI_INIT` 后主路径已完全排清，问题必然位于 `0xe094xxxx` 主控制字之外——重点剩余嫌疑集中在：`rx0/1/3 R0 +0x38..+0x74` 未采尾部（仅读确认）、DP 44 环与移植版子集 / Android 单 `m1 ERR_DST` 差异、以及硬件 `tp_addr` DMA 写回通路自身的片上条件（SMMU / PCIe / QMI / WBM / REO / RXOLE / RXPCU）。
 - **仍未知 & 下一步选择（待用户授权）**：(1) 离线核查 `WBM` / `REO` / `RXOLE` / `RXPCU` 与 `HAL_SRNG` `0x98` B 结构体之外的写回相关寄存器或 PCIe/SMMU 差异；或 (2) 单次可选 macOS 只读对比/单变量开关（例如对比 `rx0/1/3 R0 +0x38..+0x74`、`m1` 单 `ERR_DST` 等）。
+
+## 24. 候选 I：`0xe094xxxx` 之外纯离线全量审计（`host-verified` + 离线，2026-12-13）
+
+> 边界：`../muyu-private-dump/`（6 份启动日志、`kprobe_mmio_init.txt`、`ipc_logs_pre.txt`、`h_r0_rx{0,1,3}m0.bin`、`amss20.bin`、`cnss2.ko`）与源码由 [`tools/wifi-rxdma-i-outside-xref.py`](../tools/wifi-rxdma-i-outside-xref.py) 离线交叉验证；零 `adb`、零重启、零驱动或 KC 修改。
+
+### 24.1 两项既定推测的即时更正与 SMMU 彻底排清
+
+1. **更正 #1：`rx0`/`rx1`/`rx3` `R0 +0x38..+0x48` 已在 macOS 采齐并逐位一致**：[`PianoWifi.cpp:3985-4001`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp#L3985-L4001) 在 Boot `74b-retry1`/`75`/`76` 均已打印 `cint_st=00040000`、`empty`、`pf_tmr=1/1/3`、`pf_st=0`、`tmr_thr=0`，对照 `android-rxdma-hwio-20261213/h_r0_rx{0,1,3}m0.bin`（各 30 字），全部静态配置（`base`/`base_msb`/`ring_id`/`tp_addr`/`cint0/1`/`cint_st`/`pf_tmr`/`pf_st`/`tmr_thr`）**100% 逐位相等**，仅动态 `RING_MISC` bit 7（`SRNG_IS_IDLE`）与 `empty` 随收包变化。
+2. **更正 #2：单 `m1 ERR_DST`（10/10 `HTT 0x0b`）已在 Boot 67–76 启用**：[`WifiLink.h:227`](../drivers/soc/wifi/PianoWifi/WifiLink.h#L227)（`if ((pre & kPreSingleErrDst) && slot == kHttErrDst1) return false;`）在 `boot76-wifi.log` 已稳定发出 `rings announced 10 of 10`，并非未测变量。
+3. **SMMU 6/6 启动零故障排清**：[`WifiSmmuWindow.h:59`](../drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h#L59) 定义 `kFsrFaults = 0xc00001feu`；全部 6 份日志（`boot73`、`boot73b`、`boot74a`、`boot74b-retry1`、`boot75`、`boot76`）实测 **`sGFSR == 00000000`** 且 `bank 69 fsr == 00000400`（bit 10，不在 `kFsrFaults` 内，`0x400 & 0xc00001fe == 0`），不存在翻译/权限/格式错误。
+
+### 24.2 `kprobe_mmio_init.txt` 非 SRNG 控制字、44 环 SRNG 与 QMI 全量对照
+
+- **39 个非 SRNG / 非影子 / 非 PPT 控制寄存器**：除影子槽（`0x8fc..0x990`）与 CMEM PPT（`0x0113000..0x0113dfc`）外，Android 冷启动仅写 **39** 个唯一 BAR0 控制寄存器——**5 WBM**（`0xa34040/44/7c/90/94` 与 Boot 76 `wbm0..3`/`conv` 全等）、**14 REO**（`0xa38000/04/0c/10/28/2c/4c/50/54/b08..b14/b7c` 与 [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) `dpStockMmio=1` + `dpProgramPostWmiReo` 全等）、**17 TCL**（除建 VDEV 前尚未写 MAC 站点的 bank0/bank1 `0xa4408c/90` 外，其余与 `WifiDp.h` 全等）与 **3 CE DST CTRL**（`0x1b830b0=0x800`、`0x1b850b0=0xdc0`、`0x1b8f0b0=0x800`，精确匹配 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h) `kCeHostPipes`）。
+
+| 类别 / 环 | Android (`kprobe_mmio_init.txt`, 44 环) | `PianoWifi` (`WifiHw.h` / `WifiDp.h`) | 关键差异与备注 |
+| --- | --- | --- | --- |
+| CE (9 环) | `CE0/3_SRC`(16/32), `CE4_SRC`(256), `CE1/2/7_DST+STAT`(512/256/32) | 相同 6 条管道；`CE4_SRC BAR0=32` | **`CE4_SRC` QMI (`kCePipes[4]=256`) 与 BAR0 (`32`) 不一致**；无 MSI/轮询 |
+| WBM/REO/TCL 主机 DP (23 环) | `WBM_IDLE`(32768), `SW2WBM`(1024), `REO_REINJ`(128), `WBM2SW3`(1024), `REO_EXC`(256, `rid=0`), `REO_CMD/STAT`(128/256), `TCL1..4`(5120×3+1024), `WBM2SW0/2/4/5`(8192×3+1024), `REO2SW1..8`(6144×8) | 缺 `REO2SW5..8`/`WBM2SW5`/`TCL4`；`WBM2SW3=16384`, `SW2WBM=64`, `REO_REINJ=32`, `REO_EXC=128 (rid=0)`, `REO_CMD/STAT=256/2048`, `TCL1..3=512`, `WBM2SW0/2/4=1024`, `REO2SW1..4=2048` | `WBM_IDLE`（`32768×2`, `misc=0x43`）与 `REO_EXC` `rid=0` 一致；macOS `dpStockMmio=1` 写 `IX0/IX2/IX3` 指向 SW5..8 但仅建 1..4 |
+| FW / HTT (12 环) | `rt=14,15,17,20,24,25`（零 BAR0 写） | 10 条 `HTT 0x0b` | `rt=20/24/25` 为片上固件/监控环 |
+| 中断 / MSI | MSI `0x98000040` + `0x03..0x1f` + `cint/pint` | `INT_SETUP=0, MSI=0` | macOS 全程轮询 |
+
+- **QMI Mission Pass 对平（`ipc_logs_pre.txt` vs `boot76-wifi.log` / [`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) / `cnss2.ko`）**：
+  - **已一致**：前置冷启动校准 Pass 1（`mode=7`, `0x003e CAL_DONE`）、`HOST_CAP`（`feat=0x6`, `ddr=0x98000000+0x18010000`, `build=2`）、2 段 `fw_mem`（`0x730000` type 1 + `0x810000` type 4）、4/4 下载文件与字节数（`regdb_xiaomi.bin` `24278 B`、`bd_o81.elf` `88800 B`、`phy_ucode20.elf` `299628 B`=`0x4926c`、`qdss_trace_config_v2.cfg` `4939 B`）、36 项 `shadow_reg_v3`，且 `cnss2.ko` `cnss_wlfw_tme_patch_dnld_send_sync` 仅对 `0x110e` 下发 TME 补丁（`0x1107` 双方均不发）。
+  - **仅剩 3 项可见差异**：(1) macOS 在 `0x0020 IND_REGISTER` 前先发 `0x0057 PHY_CAP`；(2) Android `FW_READY` 后发送 `pcss recovery status: 1`（`cnss_send_subsys_restart_level_msg` / `req 55`）；(3) Android 发送 `0x002f INI`（`fw_log_mode: 1`），Boot 76 默认 `sendIni=false`。
+
+### 24.3 `amss20.bin` `HAL_SRNG` 虚表（`0x0141d000..c0`）与 `0x014c609c`
+
+- **已证实**：虚表 `[0x0141d000]=0x01e54c98`（写 `cint0/1`/`pint` 及仅非零时写 MSI）、`[0x0141d080]=0x014c609c`（SRNG 启停：读取 `[0x014052a0]+#0xc` bit 2 与 `memw(0xe09030a4)` bit 0 并结合 `RING_MISC` bit 7）、`[0x0141d0a0]=0x014c602c` 已由脚本逐字验证。
+- **验证命令与边界**：
+
+```sh
+python3 tools/wifi-rxdma-i-outside-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/i_outside_94_report.json
+```
+
+### 24.4 已证实 / 更正 / 推断 / 仍未知
+
+- **已证实**：(1) SMMU 6/6 启动零故障（`sGFSR=0`、`bank 69 fsr=0x400` 非故障位）；(2) Android 39 个非 SRNG/非影子/非 PPT 寄存器、4/4 QMI 下载、2 段 `fw_mem`、36 影子槽及 TME `0x110e` 空操作已完全核对清楚；(3) `CE4_SRC` 在 macOS 存在 QMI `256` vs BAR0 `32` 长度不一致，且 DP 缺 `REO2SW5..8`/`WBM2SW5`/`TCL4`、全无 MSI；(4) QMI 仅剩 `PHY_CAP` 时序、`pcss recovery`（`req 55`）与 `0x002f INI` 三项差异，以及 `0x014c609c` 引用片外开关 `0xe09030a4`。
+- **更正**：(1) macOS `Boot 74b-r1/75/76` 已采 `rx0/1/3 R0 +0x38..+0x48` 且与 Android 30 字静态字段 100% 逐位一致；(2) 单 `m1 ERR_DST` 已自 Boot 67–76 生效，非未测开关。
+- **推断**：`Q6` 拒绝把 `rx1_tp`/`rx3_tp` 写回 `0x0147f318/1c` 高度可能与 `0xe090xxxx`/`0xe095xxxx`/片上 SRNG 门控或上述 DP/CE4/QMI 门控之一有关（需进一步离线对照确认）。
+- **仍未知**：Android 在线运行态下 `0xe09030a4`、`0x0147f300..40`、`0x015189f8/b28/d88` 实测值，以及 Boot 75/76 `q6dump hram` 剩余非 IOVA 簇 `#08/#25/#27/#28` 与 `CE4`/`REO2SW5..8`/`pcss recovery` 在 `amss20.bin` 中的精确语义。
