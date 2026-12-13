@@ -1465,3 +1465,27 @@ python3 tools/wifi-pre-vdev-cold-init-diff.py --selftest --check \
 python3 tools/wifi-q6rom-srng-cnss2-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom_srng_cnss2_report.json
 ```
+
+## 38. 候选 H4：零重启 Android 只读采集 `WBM/REO (0xe0a3xxxx)` 与 `WMAC/RXPCU (0xe0a8/0xe0ac)` 基准（`device-verified`，2026-12-14）
+
+> 边界：在已 root Android `_a`（`Wifi is enabled / connected=False`）经 `/proc/cldkiwi_v2/athdiagpfs` 完成 **20 次只读读取（`1,268 B`）**；零重启、零写入、零硬/软告警（`rc=0, hard=0, soft=0, wifi_ok=True`），首尾双探针均不变（`probe_hi == probe_hi_end == 40e9ebcc...`、`h_probe == h_probe_end == 0x09249249`），已清理 `/data/local/tmp/athdiag` 且 `macos_esp` 保持 `fd879a62bb61...` 不变。原始归档于私有 `../muyu-private-dump/android-rxpcu-wbm-h4-20261214/`，离线由 [`tools/wifi-rxpcu-wbm-h4-xref.py`](../tools/wifi-rxpcu-wbm-h4-xref.py) 验证。
+
+### 38.1 `WBM/REO (0xe0a3xxxx)` 与 `WMAC/RXPCU (0xe0a8/0xe0ac)` 实测基线对照
+
+| 抓包块 / 域 | 关键非零实测值 | 对照 `Boot 76` / `amss20.bin` 结论 |
+| --- | --- | --- |
+| `a3_00c0` (`0xe0a300c0..11c`) | `+0xd8/dc=0x808`, `+0xe0=0x44000000`, `+0xe4=0x12`, `+0xe8/f4=0x02000000`, `+0x11c=0x303`, `0x00fc/100=0` | `0xe0a300fc/100` 运行态均 0；公共配置与状态基准建立 |
+| `a3_4040` / `a3_70b0` (WBM) | **`4040=0x113000, 4044=0x51310, 407c=0x201d4, 4090=0x4b, 4094=0x1ba`**; `405c=0x7ffff, 4098=0x800100, 409c=0x240000`; `70b8=0xfffe, 70bc=0x1d0` | `5/5` WBM HWCC（`wbm0..3`/`conv`）及 `WBM_IDLE_LINK R2 HP=0xfffe` 与 Boot 76 **100% 逐位一致** |
+| `a3_8000` / `a3_b000` (REO) | **`8000=0x807bff0d, 8004=0x66543211, 800c=0x21987321, 8010=0x73219873, 8028/2c=0, 804c=1, 8050=0x113000, 8054=0x1d1310`**; `b018=0x70` | `dpStockMmio=1` + `dpProgramPostWmiReo` + REO HWCC 与 Boot 76 **100% 逐位一致** |
+| `m0/m1_c060` (`c060..dc`) | `22/23` 非零字双 MAC 完全对称（含 `c064/68=0xffffffff`, `c06c=0x102407`, `c080=0x8000800`, `c09c=0xf9f0002`, `c0cc=0x4a8000`, `c0d0=0x8080`），仅 `+c084` 差 `0x5ac` vs `0x5ae` | 建立完整 `RXPCU` 滤镜/看门狗/参数基线 |
+| `m0/m1_c380`、`m0_c4e0/c5a0` | **`+c384 = 0x00003200` (`12800`)**, `+c38c/98=0x200`, `+c390/94=0x1000`; `c4f0/f4=0x40/0x300`; `c5a0..b0=[-1×4, 1]` | 与 §35 `0x01369108` (`+c384=12800`) 及 `0x017a17d0` (`+c5a0..ac=-1`) 逐位一致 |
+| `m0/m1_ca50`、`m0/m1_cdc0` | **`+ca5c = 0x5d0c245e` (`bit31 == 0`!)**, `+ca50=0x4f003f`, `+ca74=0x5000`, `+ca7c=0x380`; **`+cdd0=0x0703402d` (`bit8==0`)**, **`+cdd4=0`**, `+cddc=0x071ff1ff` | 直接实证 §21/§35：`byte_06=0x4a` 使双 MAC `+ca5c` bit31 保持 `0`、非 WoW `+cdd4=0` |
+
+### 38.2 结论与可对比性
+
+- **已证实**：(1) WBM/REO 全部已审计控制字（`wbm0..3`/`conv`、`reo0..1`、`REO1_GEN_ENABLE=0x807bff0d`、`DEST_IX0/2/3`、`PN_IN_DEST=1`、`WBM_IDLE_LINK HP=0xfffe`）在 Android 实时态与 macOS Boot 76 上 **100% 逐位一致**，排除了宿主 REO/WBM HWCC 配置残余偏差；(2) 双 MAC `WMAC/RXPCU`（`0xe0a8/0xe0ac`）实时值完整补齐了 macOS 下次对比所需全部锚点（含 `+c384=0x3200`、`+ca5c=0x5d0c245e [bit31=0]`、`+cdd0=0x0703402d`、`+cdd4=0`）。
+
+```sh
+python3 tools/wifi-rxpcu-wbm-h4-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h4_rxpcu_wbm_report.json
+```

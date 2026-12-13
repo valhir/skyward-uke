@@ -1576,6 +1576,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_rxpcu_wbm_h4_baseline"
+name = "Wi-Fi WCN7850 Candidate H4 zero-reboot Android read-only WBM/REO (0xe0a3xxxx) and WMAC/RXPCU (0xe0a8/0xe0ac) baseline"
+status = "device-verified"
+sources = [
+  "tools/wifi-rxpcu-wbm-h4-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-rxpcu-wbm-h4-20261214/",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+]
+findings = [
+  "2026-12-14, device-verified zero-reboot read-only Android capture via /proc/cldkiwi_v2/athdiagpfs (20 reads, 1,268 B total, rc=0, 0 hard/soft alerts, wifi_ok=True, connected=False, probe_hi==probe_hi_end, h_probe==0x09249249, /data/local/tmp/athdiag cleaned up, macos_esp unchanged at fd879a62bb61...) verified offline by python3 tools/wifi-rxpcu-wbm-h4-xref.py --selftest --check.",
+  "Verified WBM (0xe0a34040..9c, 70b0..104) & REO (0xe0a38000..5c, b000..6c) live Android values match Boot 76 bit-for-bit on all HWCC and static DP control registers: wbm0..3/conv (0x113000/0x51310/0x4b/0x201d4/0x1ba), reo0/1 (0x113000/0x1d1310), REO1_GEN_ENABLE=0x807bff0d, REO_DEST_IX0/2/3, REO_ERR_DST_REMAP0/1=0, REO_PN_IN_DEST=1, and WBM_IDLE_LINK R2 HP=0xfffe (TP=0x1d0).",
+  "Captured full symmetric MAC0/MAC1 WMAC/RXPCU live baselines across 0xe0a8c060..e00 / 0xe0acc060..de0: +0xc384=0x00003200 (12800 matching 0x01369108), +0xc5a0..b0=[-1x4, 1], +0xca5c=0x5d0c245e (bit31==0 on both MACs), +0xca74=0x5000, +0xcdd0=0x0703402d (bit8==0), +0xcdd4=0 (non-WoW), and m0/m1 c060 identical in 31/32 words (only +0xc084 0x5ac vs 0x5ae).",
+]
+next_action = [
+  "Decide next step with user authorization: run one controlled macOS read-only diagnostic boot carrying 799bb82 fixes plus read-only snapshots of WMAC/RXPCU (0x00a8c060..de0), WBM/REO (0x00a3xxxx), and 0x00903000/30c0/6000/9000, OR continue offline PCIe/MHI/SMMU driver diffing (pci-msm-drv.ko / mhi.ko).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
