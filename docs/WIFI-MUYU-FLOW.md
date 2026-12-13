@@ -1127,3 +1127,16 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **`799bb82` 生效**：[`tools/wifi-boot77-umac-compare.py`](../tools/wifi-boot77-umac-compare.py) 实测 H2+H3 `before-scan` 从 `266/275`（9 差）收敛为 **`267/275`（8 差）**，`0x0092123c` 已变为 Android 同值 **`0x00610073`**。
    - **H4 17 块实机对齐与精确差集**：[`tools/wifi-boot78-h4-compare.py`](../tools/wifi-boot78-h4-compare.py) 实测 `before-scan` `37` 行 / `296` 字 / `9` 洞全齐，**`257/287`** 一致、`30` 差集（MAC0 `+c384=0x3200`, `+c5a0=[-1×4,1]`, `+ca5c=0x5d0c245e [bit31=0]`, `+cdd0=0x0703402d`, `+cdd4=0` 与 Android 一致；新发现 **`903000=0x20/903038=0`、`a3_00f0=0x21/a3_011c=0x1a1a0101/a3_4074=4/a3_8030=3`、双 MAC `c388=0x1000`、`m0_c4f4=0x333/c4fc=9`** 及 MAC1 未建 VDEV 态 `ca5c=0x8d000000`）。
    - **扫描态与回退**：Level 6 扫描完成（`14` BSS，`after-scan` `dst0=0xc0/0x80` 共 24 帧，`rx1_tp=rx3_tp=0`），`step 701` 无 AP 退出未进 RDDM；已执行 `run.zsh restore`，`macos_esp` 恢复为原镜像 `1928c8dca66a1eb0d6ac1bc9255853a36d8764220919cfc6de54d0f7a3342840` 并干净停在 Android `_a`（`sys.boot_completed=1`）。
+
+## Boot 79 `piano-wifi-q6peek=1`（`QMI 0x0030` Q6 `R2`/`tp_area`）实机采样结果
+
+1. **单次受控构建与镜像**：
+   - 持久 KC 归档 `../muyu-build/boot79-q6peek-dp23-offline/`：`kernelcollection-persistent.bin` SHA-256 `c2e89c50ed9857c791f4cfe032e35c5d542dcb5e45a24ad581ab3f26c5a083a7`（基于 `1ecb6fb` 纯净分离工作树构建，`78 entries and 321 private segments`、`0 problem slots`）。
+   - Boot 79 镜像包归档 `../muyu-build/boot79-q6peek-dp23/image/`：`esp.img` `a1b80dde0304a2d57a5975256f1a59d146433e0e816410878673589fb0f82693`、`BOOT.BIN` `ade29878...`（Boot 74b 参数 + `piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=1`，`dp-full23=0`）。
+   - 私有日志：`../muyu-private-dump/boot79-xnu.log`（`258,134 B`, `9f56081a...`）与 `boot79-wifi.log`（`114,545 B`, `c498f02a...`）。
+
+2. **实机核心证实项（[`docs/WIFI-QWZ-RXDMA.md` 第 45 节](WIFI-QWZ-RXDMA.md#45-boot-79-q6peek-qmi-0x0030-实机采样结果与新关键反常device-verified2026-12-14)）**：
+   - **`QMI 0x0030` 实机 2 ms 取回完整 Q6 `0xe0943000` 与 `0x0147f300`**：Level 6 `before-scan`（`13 BSS / 24 帧`前）与 `after-scan`（`step 629` 扫描完成、`step 701` 无 AP 退出且无 RDDM）均在 `2 ms` 内以 `rc=0` 采回 `128 B` `r2` 与 `64 B` `tp`。
+   - **扫描后实时 `tp_area`（无 RDDM 获取）**：`0x0147f308=0x14`、`rx0_tp(@0147f30c)=0x20`（`16` 帧）、`rx1_tp(@0147f318)=0`、`rx3_tp(@0147f31c)=0`、`dst0_hp(@0147f320)=0xc0`（`24` 帧）。
+   - **新关键反常——连已工作且写入 `rx0_tp=0x20` 的 `rx0`，其 Q6 HWIO `R2.tp`（`0xe094302c`）亦读 `0`**：`after-scan` 经 `QMI 0x0030 mem_type=0x0c` 在 Q6 侧直读 `0xe0943000..7f` 时，`dst0` 可读 `hp=0xc0 / tp=0x80`，`rx0/rx1/rx3` `R2.hp` 分别推进为 `0x30/0x38/0x38`，但 **`0xe094301c(rx1)`、`0xe094302c(rx0)`、`0xe0943054(rx3)` 全部读为 `0x00000000`**（对比 Android `h_r2_b.bin` 上三者分别为 `0x3c/0x34/0x14`）。[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py) 与 [`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 全通过。
+   - **回退验证**：已立即执行 `run.zsh restore`，`macos_esp` 恢复为测前 `usb-stage6-ir12-fix` 镜像（完整 SHA-256 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 实机核对一致），平板干净停在 Android `_a`（`sys.boot_completed=1`）。

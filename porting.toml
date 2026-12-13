@@ -1744,6 +1744,29 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot79_q6peek_device"
+name = "Wi-Fi WCN7850 Boot 79 device-verified q6peek (QMI 0x0030) live Q6 R2/tp_area capture"
+status = "device-verified"
+sources = [
+  "tools/wifi-boot79-q6peek-compare.py",
+  "tools/wifi-boot-matrix.py",
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Private ../muyu-private-dump/boot79-xnu.log",
+  "Private ../muyu-private-dump/boot79-wifi.log",
+]
+findings = [
+  "2026-12-14 executed single controlled Boot 79 capture (KC c2e89c50..., esp.img a1b80dde..., piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=1, dp-full23=0) producing boot79-xnu.log (258,134 B, 9f56081a...) and boot79-wifi.log (114,545 B, c498f02a...). Immediately restored macos_esp to pre-test 1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7 (usb-stage6-ir12-fix) and verified on Android _a (sys.boot_completed=1).",
+  "q6peek succeeded in 2 ms (rc=0, 128 B r2 + 64 B tp) at both before-scan (0/0/0/0 tp_area; r2 hp 0x18/0x10/0x18/0) and after-scan (13 BSS / 24 frames, step 701 no-AP exit without RDDM): after-scan tp_area = {0x0147f308=0x14, rx0_tp=0x20, rx1_tp=0, rx3_tp=0, dst0_hp=0xc0}.",
+  "Verified before-scan H2+H3 (267/275) and H4 (257/287) parity unchanged vs Boot 78, and tools/wifi-boot-matrix.py --check + tools/wifi-boot79-q6peek-compare.py --selftest --check --log boot79-wifi.log passed cleanly.",
+  "Key new anomaly observed: on after-scan Q6 HWIO 0xe0943000 (QMI 0x0030 mem_type=0x0c), dst0 reads hp=0xc0/tp=0x80 and rx1/rx0/rx3 read hp=0x38/0x30/0x38, yet EVEN active working rx0 (rx0_tp[@0147f30c]=0x20) reads R2.tp (0xe094302c) = 0x00000000 alongside rx1/rx3 (whereas Android h_r2_b.bin returns R2.tp = 0x3c/0x34/0x14 for rx1/rx0/rx3).",
+]
+next_action = [
+  "Pure-offline investigate why even working rx0 reads R2.tp (0xe094302c) == 0 via QMI 0x0030 on macOS while Android reads non-zero 0x1e/0x34 (HWIO clock/mux/sleep gate or amss20 behavior), then decide whether to test the already-compiled piano-wifi-dp-full23=1 (23 DP rings + CE4=256).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

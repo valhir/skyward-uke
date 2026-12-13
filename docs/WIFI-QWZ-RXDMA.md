@@ -1650,3 +1650,28 @@ python3 tools/wifi-q6-tp-r0st-xref.py --selftest --check \
 python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_q6peek_spec_report.json
 ```
+
+## 45. Boot 79 `q6peek`（`QMI 0x0030`）实机采样结果与新关键反常（`device-verified`，2026-12-14）
+
+> 边界：在用户明确授权下执行单次受控实机（`boot79`：`piano-wifi-q6peek=1`, `dp-full23=0`），测后立即执行 `restore` 恢复 `macos_esp` 至原 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 并在 Android `_a`（`sys.boot_completed=1`）实机核对完整 SHA-256。
+
+### 45.1 `q6peek before-scan` / `after-scan` 实测数据与对比
+
+| 阶段 | Q6 位置 / 语义 | Android 基线 (`h_r2*` / `s_tp_*`) | Boot 79 (`q6peek`, `2 ms` `rc=0`) |
+| --- | --- | --- | --- |
+| `before-scan` | `r2`: `rx1`/`rx0`/`rx3`/`dst0` | `0x14/0x3c`, `0x2e/0x1e`, `0x2c/0x14`, `0x50/0x50` | `0x18/0`, `0x10/0`, `0x18/0`, `0/0` |
+| `before-scan` | `tp @0147f300` (`f308/rx0/rx1/rx3/dst0`) | `0x50/0x1c/0x3a/0x12/0x48` | `0/0/0/0/0` |
+| `after-scan` | `r2 @e0943000` (`rx1`/`rx0`/`rx3`/`dst0`) | `0x14/0x3c`, `0x04/0x34`, `0x2c/0x14`, `0x50/0x50` | `0x38/0`, **`0x30/0`**, `0x38/0`, `0xc0/0x80` |
+| `after-scan` | `tp @0147f300` (`f308/rx0/rx1/rx3/dst0`) | `0x168/0x26/0x30/0x08/0x20` | **`0x14`/`0x20`/`0`/`0`/`0xc0`** |
+
+### 45.2 关键实证与新收敛边界
+
+- **`QMI 0x0030` 通道彻底打通且无需 RDDM 即可读 `tp_area`**：Boot 79 扫描完成（`13` BSS，`24` 帧）后于 `step 701` 无 AP 退出，`q6peek` 在 `before-scan` 与 `after-scan` 均用 **`2 ms`**、零错包取回 Q6 `0xe0943000`（`128 B`）与 `0x0147f300`（`64 B`）；`before-scan` H2+H3（`267/275`）与 H4（`257/287`）与 Boot 78 一致。
+- **新关键反常——Q6 HWIO 侧 `rx0 R2.tp`（`0xe094302c`）亦读 `0`**：按 `wifi-boot79-q6peek-compare.py` 二分支规则，`rx1`/`rx3` 在 Q6 `R2.tp` 与 SRAM 均为 `0`（形式上命中 `branch_b_r2_tp_never_retired_prefetch_only`）；**但对照组 `rx0` 已向 SRAM `0x0147f30c` 正常 DMA 写出 `0x20`（`16` 帧），却在 Q6 侧直读 `0xe094302c` 仍返回 `0x00000000`**（而 Android `h_r2_b.bin` 可经完全相同的 `QMI 0x0030 mem_type=0x0c` 读出 `0x00000034`）。
+- **结论边界**：(1) 确认 `rx0`/`rx1`/`rx3` 的 `R2+4`（`TP`）寄存器在 macOS 扫描态通过 `0xe09430xx` HWIO 读取时均返回 `0`（仅 `dst0` `0xe0943070/74=0xc0/0x80` 非零），因此单靠 `0xe094301c/54==0` 不能再当作“RXDMA 未退休 `rx1`/`rx3` `R2.tp`”的充要判据；(2) `rx1_tp=rx3_tp=0` **仍未解决**，下一步应先纯离线核查 `amss20.bin` 中 RXDMA `R2+4`（`TP`）硬件读出差异的根因（为何 Android `QMI 0x0030` 可读非零而 macOS 连已工作的 `rx0` 都读 `0`），再决定是否试开已编译就绪的 `piano-wifi-dp-full23=1`。
+
+```sh
+python3 tools/wifi-boot79-q6peek-compare.py --selftest --check \
+  --log ../muyu-private-dump/boot79-wifi.log \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot79_live_report.json
+```
