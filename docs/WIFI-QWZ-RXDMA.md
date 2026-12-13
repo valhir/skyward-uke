@@ -1304,3 +1304,32 @@ python3 tools/wifi-boot77-9diffs-xref.py --selftest --check \
 python3 tools/wifi-rxdma-outside-95-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/outside95_report.json
 ```
+
+## 33. `0xe0a3xxxx`（WBM/REO）与 `0xe0b4..0xe0bb`（PMM/CXC）及 38 项芯片 MMIO 表纯离线闭环（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 触碰），通过 [`tools/wifi-e0a3-e0b4bb-xref.py`](../tools/wifi-e0a3-e0b4bb-xref.py)（`--selftest --check`）校验 `amss20.bin` 中 §32 留待审计的 `0xe0a3xxxx`、`0xe0b4..0xe0bb`、38 项完整 MMIO 描述符表、`seg12` 硬件字符串及 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h#L512-L520) `RING_MISC` 定义。
+
+### 33.1 完整 38 项 WCN7850 MMIO 描述符表（`0x01a6af00..0x01a6b600`）
+
+经 ELF 16B 元组 `(va, bar0, 0, size)` 精确解析（`20` 项 `u32` 锚点全匹配），`amss20.bin` 该描述符表恰好包含 **38** 个区间，覆盖 host/UMAC/MAC 侧区域而**不含** `0xe0b4..0xe0bb`（`0` 项）：
+
+| 域 / VA 范围 | 项数 | 代表表项 (`entry_va -> hwio_va`, `size`) | 说明 |
+| --- | --- | --- | --- |
+| TCL (`0xe0a4xxxx`) | `3` | `0x01a6afc0 -> 0xe0a47000` (`0x0dc`)、`0xe0a44000` (`0x8b0`)、`0xe0a40000` (`0x2010`) | TX/TCL 控制块 |
+| WBM/REO (`0xe0a3xxxx`) | `4` | `0x01a6b088 -> 0xe0a30000` (`0x514`)、`0xe0a38000` (`0x30b0`)、`0xe0a3c000` (`0x3040`)、`0xe0a34000` (`0x3108`) | REO/WBM 与 CMN 基址 |
+| UMAC/RXDMA/RXOLE (`0xe090..0xe095`) | `13` | `0xe094b000` (`0x7058`)、`0xe0903000` (`0x700c`)、`0x01a6b1a0 -> 0xe0942000` (`0x5504`) 等 | 与 §31/§32 已闭环空间一致 |
+| MAC0 (`0xe0a8..0xe0a9`) | `9` | `0xe0a92000..0xe0a8f000`（含 `0x01a6b3a8 -> 0xe0a80000`） | 9 块尺寸与 MAC1 完全镜像 |
+| MAC1 (`0xe0ac..0xe0ad`) | `9` | `0xe0ad2000..0xe0acf000`（含 `0x01a6b510 -> 0xe0ac0000`，相对 MAC0 固定 `+0x40000`） | 镜像尺寸 `0x1078..0x214c` |
+
+### 33.2 `0xe0a3xxxx` 与 `0xe0b4..0xe0bb` 指令簇及 `RING_MISC` 对照
+
+- **WBM/REO `0xe0a3xxxx`（`115` 处 `immext` / `28` 簇，gap `> 0x200`）**：涵盖 `hal_reo_enable`（`0x01888ac8 -> 0xe0a38000`）、与 UMAC `0xe0900100`（`0x014c6bb8`）配对的公共寄存器 `0xe0a300fc`/`0xe0a30100`（`0x014c6b30`/`c4`）、WMI 只读 HP/TP 查询 `0xe0a3b050`（`0x01823dc8`），以及跨越 `0xe09430xx` 的 `R2` 指针写点（`0x01888c64` `RXDMA2REO_CMD_RING`、`0x014ca864` `WBM2RXDMA_DESC_RING`、`0x014ca8c4` `RXDMA2WBM_REL_RING`，对应 `seg12` 字符串 `0x014faf94/a7/ba`）。
+- **PMM/GDSCR `0xe0b4..0xe0ba`（`212` 处 `immext`，其中 `0xe0b50000..0fff` 共 `67` 处 / `29` 簇）**：集中于低功耗/电源序列检查，如双 MAC 睡眠定时器 `0x014c1668 -> 0xe0b50254`、`WCORE_DMAC_GDSCR/PWR_ON` 检查 `0x013642c0 -> 0xe0b601c8` 及 `seg12` 调试字符串 `0x014faaa9`/`0x014faae7`/`0x014fafce`（`whal_umac_request_individual_module_idle`）。
+- **CXC COEX `0xe0bbxxxx`（`45` 处 `immext`，其中 `0xe0bb0000..0fff` 共 `35` 处 / `7` 簇且全部位于 ELF `seg16`）**：含 `0x018ff228 -> 0xe0bb000c` BT-WLAN 共存逻辑。
+- **`RING_MISC` 对齐**：[`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h#L512-L520) 定义 `kRingMisc = 0x10`、`kRingMiscEnable = 1u << 6`、`kRingMiscReset = 1u << 7`；固件 `0x014c69dc`（`0x0e095085` → `0xe0942140`，`+0x38` 访问 `rx1.m0` `RING_MISC` `0xe0942178`）通过切换 bit 6 暂停/恢复环（而 Boot 76 扫前/收包实测表现为 bit 7 由 `0x80c0` 变为 `0x8040`）。
+- **收敛与后续离线范围**：至此 `0xe090..0xe095`、`0xe0a3xxxx`、`0xe0b4..0xe0bb` 与 38 项 MMIO 表基线均已建立静态索引；剩余未深挖分支收敛至 `0xe0a4xxxx`（TCL：`45` 处）及 `seg10`/`seg16` 中 `rx1`/`rx3` 消费与丢包路径，暂不上机或打包，待先确定主机已修复双项（Part 1）之上再选定实机或继续深挖 `rx1`/`rx3` 分支。
+
+```sh
+python3 tools/wifi-e0a3-e0b4bb-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/e0a3_e0b4bb_report.json
+```

@@ -1454,6 +1454,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_e0a3_e0b4bb_offline"
+name = "Wi-Fi WCN7850 pure-offline audit of amss20.bin 0xe0a3xxxx (WBM/REO), 0xe0b4..0xe0bb (PMM/CXC), and 38-entry MMIO region table"
+status = "host-verified"
+sources = [
+  "tools/wifi-e0a3-e0b4bb-xref.py",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+]
+findings = [
+  "2026-12-14 (100% offline, zero adb/reboot/driver/KC edits) verified by python3 tools/wifi-e0a3-e0b4bb-xref.py --selftest --check: matched 20 ELF32 u32 anchors, 6 seg12 hardware strings (pmm_dmac_pwr_check, WCORE_DMAC_GDSCR/PWR_ON, RXDMA2WBM_REL_RING, RXDMA2REO_CMD_RING, WBM2RXDMA_DESC_RING, whal_umac_request_individual_module_idle), and the complete 38-entry WCN7850 MMIO descriptor table at 0x01a6af00..0x01a6b600 (TCL 3, WBM/REO 4, UMAC 13, mirrored MAC0 9 + MAC1 9 at +0x40000, and 0 entries in 0xe0b4..0xe0bb).",
+  "Classified all PF_X immext clusters (gap > 0x200) across the audited peripheral domains: 0xe0a3xxxx (WBM/REO: 115 hits / 28 clusters, covering hal_reo_enable 0x01888ac8->0xe0a38000, common pair 0xe0a300fc/100 alongside 0xe0900100, WMI RO HP/TP getter 0x01823dc8->0xe0a3b050, and R2 pointers 0x01888c64/0x014ca864/0x014ca8c4), 0xe0b4..0xe0ba (PMM/GDSCR: 212 hits with 0xe0b50000=67 hits / 29 clusters, e.g. 0x014c1668->0xe0b50254 sleep timer and 0x013642c0->0xe0b601c8 WCORE_DMAC_GDSCR/PWR_ON), and 0xe0bbxxxx (CXC BT-WLAN COEX: 45 hits with 0xe0bb0000=35 hits / 7 clusters all in ELF seg16, e.g. 0x018ff228->0xe0bb000c).",
+  "Cross-checked WifiHw.h kRingMisc (0x10), kRingMiscEnable (bit 6), and kRingMiscReset (bit 7) against amss20.bin srng_pause_rx1_imm (0x014c69dc = 0x0e095085 -> 0xe0942140/+0x38 = 0xe0942178 rx1.m0 RING_MISC bit 6 pause/resume) vs Boot 76 RX transition 0x80c0->0x8040 (bit 7).",
+]
+next_action = [
+  "Continue pure-offline reverse engineering of remaining 0xe0a4xxxx (TCL, 45 hits) or rx1/rx3 consumer and drop paths in seg10/seg16 before deciding on any device test with the Part 1 host fixes.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
