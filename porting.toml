@@ -1813,6 +1813,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot79b_offline_closure"
+name = "Wi-Fi WCN7850 Boot 79b pure-offline closure across 4 R2 rings, 665 BAR0 writes, QMI and HRAM"
+status = "host-verified"
+sources = [
+  "tools/wifi-boot79b-offline-closure-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Private ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+  "Private ../muyu-private-dump/android-q6rom-rxdma-20261213/w_1e53800.bin",
+  "Private ../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt",
+  "Private ../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt",
+  "Private ../muyu-private-dump/boot76-wifi.log",
+  "Private ../muyu-private-dump/boot79b-wifi.log",
+]
+findings = [
+  "100% pure-offline closure (zero adb/flash/reboot; macos_esp untouched) verified by executable tools/wifi-boot79b-offline-closure-xref.py (--selftest --check PASS; refuses --out inside repo with rc=2).",
+  "Closed all 4 unmapped RXDMA R2 rings in w_1e53800.bin + amss20.bin + s_rxhw.bin + boot79b-wifi.log: 0xe0943048=WBM2RXDMA_DESC (0x70/0 vs Android 0x40/42->4c), 0xe0943060=RXDMA2REO_CMD (0/0 vs 0x100/100->128/128), 0xe0943068=RXDMA_ERR_DST (0/0), and 0xe0943080=RXDMA2WBM_REL.",
+  "Audited all 665 non-shadow (+ 22 shadow) BAR0 writes in kprobe_mmio_init.txt against PianoWifi Boot 79b (dp-full23=1): 561/665 already written, and the remaining 104 partition cleanly into 54 SRNG MSI addr/hi + 48 SRNG MSI data/INT_SETUP + 2 TX-only TCL bank config regs (0xa4408c/0xa44090), leaving 0 unexplained non-MSI omissions.",
+  "Verified rx0 vs rx1/rx3 parity across s_rxhw.bin (29/38 identical), 30-word R0 (12 holes, 7 zero, 11 non-zero), and Boot 79b after-scan ctl88 (86/88 identical, differing only on 0x944090 and transient 0x944078); closed ipc_logs_pre QMI extras, 55 non-IOVA Boot 76 HRAM diff clusters (784 words), and 10 extra MMIO descriptor bases (0xe0348000..0xe0440000 at 0x01a6b600..b7d0).",
+]
+next_action = [
+  "Optionally perform zero-reboot read-only athdiag sampling of the 10 extra MMIO bases (0xe0348000..0xe0440000) or single macOS q6peek readback of rx0/rx1/rx3 R0 +0x38..+0x44 (cint_st/timer) before testing MSI/INT_SETUP.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
