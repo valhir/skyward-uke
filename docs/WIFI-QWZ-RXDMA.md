@@ -1097,3 +1097,38 @@ python3 tools/wifi-umac90-h2-xref.py --selftest --check \
 - **已证实**：(1) H2 实测 Android `[0x014052a0]=0x01569568`（`+0xc=0`）且 `0xe09030a4=0x3f`（`bit0=1`），`u_0000/c000/f000` 匹配 `0x018d2ef0`/`0x018d3f88`；(2) 未关联闲置 Android 上 `rx0_tp == rx1_tp == rx3_tp == 0x12` 与 `dst0_hp=0x48` 精确按 `2×帧数` 同步推进；(3) macOS Boot 76 的 `rx_ring[0/1/3].hw` 全部 **34/34** 静态字与 Android 运行态 100% 逐位一致。
 - **推断**：既然 `rx_ring[0/1/3].hw` 静态配置、`0xe094xxxx` 主控制字（88 + 38）及 SMMU 均与 Android 一致，`rx1_tp`/`rx3_tp` 不写回的原因要么在 macOS `0xe090xxxx`/`0xe095xxxx`/Q6 SRAM 某控制字不同（尚未从 macOS 实机读回），要么在主机侧未建环/不同协议参数（`CE4_SRC BAR0 32 vs QMI 256`、`REO2SW5..8`、`pcss recovery req 55` 等）。
 - **仍未知**：macOS 启动态下 `0xe09030a4` 与 `[0x014052a0]` 实值，以及 Boot 75/76 `q6dump hram` 剩余非 IOVA 簇 `#08/#25/#27/#28` 与 `CE4`/`REO2SW5..8`/`0xe090xxxx`/`0xe095xxxx` 在 `amss20.bin` 中的确切写法。
+
+## 26. 候选 J：纯离线深度审计 — HRAM `#08/#25/#27/#28`、`0xe090/0xe095`、`CE4`/QMI `0x0055` 闭环（`host-verified`，2026-12-13）
+
+> 边界：纯离线对照 `amss20.bin`、`cnss2.ko`、`boot75/76-wifi.log`、`hram_post_*.bin` 与 `PianoWifi` 源码，由 [`tools/wifi-j-deep-offline-xref.py`](../tools/wifi-j-deep-offline-xref.py) 自动验证；零 `adb`、零重启、零驱动或 KC 修改。
+
+### 26.1 剩余 HRAM 稳定差异簇 `#08`、`#25`、`#27`、`#28` 语义闭环
+
+| HRAM 簇 / 地址 | Boot 75/76（macOS） | Android（`hram_post`） | 离线定性（`amss20.bin` / `WifiLink.h`） |
+| --- | --- | --- | --- |
+| `#08` `0x0147fd9c/a0/bc` | `0x0198a648`, `0x0198a830`, `0x018c21c8` | 完全一致 | `WMI_PEER_SET_PARAM`(`#0x7006`), `WMI_PEER_CREATE`(`#0x7001`), HTC 服务 ID `0x100/0x107` 路由检查 |
+| `#08` `0x0147fdc0/c4` | `0x00000107`, `0x7f8` | `0x00010107`, `0x7f8` | HTC 最大载荷 `2040 B`（`0x7f8`）及状态字 |
+| `#08` `0x0147fdf4..fef4` (6 槽) | 仅槽 0 激活（`0x02000504`），槽 1–5 全 0 | 全 6 槽激活（`0x00090001..0e0001`） | 对应主机仅连接 2 个 HTC 服务（[`WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h) 仅连 `kSvcWmiControl` + `kSvcHttData`）vs Android 多服务 |
+| `#25` `0x0147f508/0c` | `0x01000401`, `0x07f80102` | `0x01070401`, `0x07f80102` | HTC 控制端点状态字（`+0x04` 随运行次变化 `0x1708`/`0x1608`/`0x3f08`）；非 RXDMA `tp_addr` 逻辑 |
+| `#28` `0x0147f58c` | `0x00000500` | `0x00000600` | 邻近状态/缓冲计数字（与 `#25` 同区）；非 RXDMA 写回路径 |
+| `#27` `0x0147f000` | `0x00000000` | `0x01439148` | `PF_X` 仅 `0x01857878`（`athdiag` HRAM 区段表）引用；属 `athdiag` 访问触发填充 |
+
+### 26.2 `amss20.bin` `0xe090xxxx` / `0xe095xxxx` 全景与主机候选差异常识排清
+
+1. **`0xe090xxxx`（20 组 64 B 基址 / 89 处 `immext`）**：`0x014c6b24/30` 证明 `0xe09000c0` 与 `0xe0a300c0`（WBM/REO）成对，属 **`UMAC_CMN` 公共时钟/电源/遥测模块**；`0x014be69c/a4` 将 `0xe0903000` 与 `0x014052a0` 投票指针（`0x01569568 +0 = 0x7fff == 0xe0903084`）配对；`0x014c9380..45c` 为调试日志转储（`0x1276e00`）。
+2. **`0xe095xxxx`（14 组 64 B 基址 / 34 处 `immext`）**：`0x018d3154/1f0/2ac`（`0xe0959500/5000/2000`）与 `0x018d815c/1f4`（`0xe095c000/a500`，经 `seg10@0x0142222c → 0x018d8be4`）均为 UMAC 无条件冷启动初始化/只读表与遥测转储，**未发现依赖主机额外 WMI/HTT 开关门控 `rx1`/`rx3` 写回的分支**。
+3. **QMI `0x0055`（`pcss recovery`）、`CE4_SRC` 与 `REO2SW5..8` 排清**：
+   - `cnss2.ko` `cnss_send_subsys_restart_level_msg` 编码 `mov w3, #0x55`（`0x52800aa3`），对应 `amss20.bin` `0x01a3995c`（`0x0055`）与 `pcss_ssr.bin`——即 **PCSS 子系统 SSR 恢复级别配置**，而非 RXDMA 使能开关；同表 `0x01a39880..980` 完整收录 `0x0020/22/23/2f/30/34/55/57`。
+   - `CE4_SRC`（[WifiHw.h](file:///Users/yujiale/xiaomipad7pro-macos/drivers/soc/wifi/PianoWifi/WifiHw.h#L437) `kCePipes[4]=256` vs `kCeHostPipes[4]=32`）在 `boot76-wifi.log` 全程仅发送 **`16 message(s) out`**（`< 32` 且零回绕）；而 `REO2SW5..8`/`WBM2SW5`/`TCL4` 为主机侧消费环（`rx1`/`rx3` 属片上内部 RXDMA→FW/WBM 填充与释放环，且 Boot 49–57 `IX2=IX3=0x11111111` 仅指 SW1 时同样触发 `line#845`）。
+4. **验证命令与边界**：
+
+```sh
+python3 tools/wifi-j-deep-offline-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/j_deep_offline_report.json
+```
+
+### 26.3 已证实 / 推断 / 仍未知
+
+- **已证实**：(1) `#08`/`#25`/`#27`/`#28` 已全部离线定性为 **HTC 服务槽数量（2 vs 多服务）与 `athdiag` 区域填充**，非 `rx1`/`rx3` `tp_addr` 写回缺环原因；(2) `amss20.bin` 全部 **20/89** `0xe090xxxx` 与 **14/34** `0xe095xxxx` 引用均属 `UMAC_CMN` 时钟/投票、无条件冷启表或调试遥测；(3) QMI `0x0055` 属 `pcss_ssr.bin` SSR 级别开关、`CE4_SRC` 在 Boot 76 未回绕（16 < 32）、`REO2SW5..8` 不门控片上 `rx1`/`rx3` `tp_addr` 写回。
+- **推断**：至此，整个已知 `0xe094xxxx`、`0xe090xxxx`、`0xe095xxxx`、HRAM 非 IOVA 差异簇、44 环与 QMI 主流程均已闭环或大幅排清；`rx1_tp`/`rx3_tp` 拒绝写回高度收敛至 **(a) 硬件描述符/环地址本身在 PCIe/iATU/MHI/WBM/RXOLE 中的片上访问或冷启时钟差异**（而非主机少发某个 WMI/HTT 命令），或 **(b) 位于 Q6 ROM `0x01c00000+` 中的冷启/传输条件**。
+- **仍未知**：Boot 75/76 `q6dump hram` 内部真实 `rx0`/`rx1`/`rx3` 缓冲体/描述符与冷启阶段 `PCIe`/PMIC 电源域或 `RXOLE`/`WBM` 默认初始化寄存器是否存在隐藏差异。

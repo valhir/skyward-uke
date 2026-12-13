@@ -1297,6 +1297,28 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_j_deep_offline_audit"
+name = "Wi-Fi WCN7850 Candidate J pure offline deep audit (HRAM #08/#25/#27/#28, 0xe090/0xe095, CE4, QMI 0x0055)"
+status = "host-verified"
+sources = [
+  "tools/wifi-j-deep-offline-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "drivers/soc/wifi/PianoWifi/WifiHw.h",
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+  "Local ../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko",
+]
+findings = [
+  "2026-12-13, Candidate J pure offline deep audit (zero adb, zero reboot, zero driver/KC edit) verified by python3 tools/wifi-j-deep-offline-xref.py --selftest --check: closed all 4 remaining non-IOVA HRAM clusters (#08/#25/#27/#28): #08 (0x0147fd80..fef4) fn ptrs 0x0198a648 (WMI_PEER_SET_PARAM #0x7006) / 0x0198a830 (WMI_PEER_CREATE #0x7001) / 0x018c21c8 (HTC service ID 0x100/0x107) match Android, and its 6-slot stride-0x2c array populates 1 slot on Boot 75/76 (0x02000504, matching PianoWifi's 2 HTC connects kSvcWmiControl+kSvcHttData) vs 6 slots on Android (tags 0x00090001..0e0001) with 0x7f8 max HTC payload; #25/#28 are adjacent HTC endpoint state/counters (0x01000401 vs 0x01070401, 0x500 vs 0x600); #27 (0x0147f000) is only referenced at 0x01857878 (athdiag HRAM region table).",
+  "Classified all amss20.bin PT_LOAD PF_X Hexagon immext references to 0xe090xxxx (20 bases / 89 hits) and 0xe095xxxx (14 bases / 34 hits): 0x014c6b24/30 pairs 0xe09000c0 with 0xe0a300c0 (UMAC_CMN parallel to WBM/REO), 0x014be69c/a4 pairs 0xe0903000 with [0x014052a0] (clock/vote manager), 0x014c9380..45c are telemetry prints, and 0x018d3154/1f0/2ac + 0x018d815c/1f4 (via 0x018d8be4) are unconditional init/tables with no missing host WMI/HTT gate.",
+  "Exonerated remaining Candidate I host deltas: cnss2.ko mov w3, #0x55 (0x52800aa3) + amss20.bin 0x01a3995c (0x0055) + pcss_ssr.bin show QMI 0x0055 only sets PCSS SSR recovery level; CE4_SRC (QMI 256 vs BAR0 32) only sent 16 messages (<32, zero wrap) in boot76-wifi.log; REO2SW5..8/WBM2SW5/TCL4 are host consumer/TX rings unrelated to on-chip rx1/rx3 tp_addr writeback.",
+]
+next_action = [
+  "Next pure-offline Candidate K: inspect actual rx0/rx1/rx3 descriptor ring contents and WBM/RXOLE/PCIe/PMIC cold-boot state in boot75/76 q6dump vs Android, OR design a minimal macOS diagnostic read of 0xe090xxxx/0xe095xxxx/RXOLE/WMAC.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
