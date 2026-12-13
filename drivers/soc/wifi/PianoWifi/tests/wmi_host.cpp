@@ -3893,8 +3893,8 @@ static void testInitExtended()
     CHECK(caps.hwModeRows[0].id == 5u && caps.hwModeRows[1].id == 7u);
     CHECK(caps.macPhyRows[3].hwMode == 7u && caps.macPhyRows[3].low5 == 5170u && caps.macPhyRows[3].high5 == 5835u);
   }
-  // Opt-in kWmiInitExtStockLive (16) reproduces all 83 words of stock Android live WMI_INIT resource_config while
-  // leaving initExt=0 unchanged.
+  // Opt-in kWmiInitExtStockLive (16) reproduces all 83 words of stock Android Mission WMI_INIT (con_mode=0,
+  // cfg[13]=2 ETHERNET) while leaving initExt=0 unchanged.
   {
     WmiServiceReady caps;
     caps.ext2Parsed = true;
@@ -3910,7 +3910,7 @@ static void testInitExtended()
     CHECK(get32(defBuf + 40 + 4 * 53) == 0u && get32(defBuf + 40 + 4 * 54) == 0u);
     static constexpr uint32_t kWantStock[kWmiResourceConfigWords] = {
         5,          0x11, 3,    3, 2,    0x22, 0x10, 3,          3,    100,
-        100,        100,  40,   0, 8,    4,    3,    8,          0,    0,
+        100,        100,  40,   2, 8,    4,    3,    8,          0,    0,
         0,          0x400, 0,   0, 0,    0,    0,    3,          0x420, 2,
         2,          8,    3,    0x20, 6, 6,    0,    1,          1,    0,
         1,          2,    2,    0x80080600u, 0, 0, 0, 0,          0,    0,
@@ -4135,9 +4135,12 @@ static void testLevel6RxSelectionReplay()
       CHECK(h.firmware.httTypes[1u + expectedRings + expectedSels + i] == kHttMsgRxRingSelectionCfg);
       const auto &s = h.firmware.rxSels[expectedSels + i];
       CHECK(s.radio == i + 1u && s.length == 112u && s.words.size() == 28u);
-      CHECK(s.words[0] == (kHttMsgRxRingSelectionCfg | ((i + 1u) << 8) | (kHttRingRxdmaMonitorStatus << 16)));
+      CHECK(s.words[0] == (kHttMsgRxRingSelectionCfg | ((i + 1u) << 8) | (kHttRingRxdmaMonitorStatus << 16) |
+                           kHttRxSelDropThreshValid));
       CHECK(s.words[1] == kRxMonStatusBufferBytes);
-      for (unsigned w = 2; w < 28; ++w) CHECK(s.words[w] == 0u);
+      CHECK(s.words[11] == kHttRxSelKiwiDropThresh);
+      for (unsigned w = 2; w < 28; ++w)
+        if (w != 11) CHECK(s.words[w] == 0u);
     }
   };
   for (bool single : {false, true})

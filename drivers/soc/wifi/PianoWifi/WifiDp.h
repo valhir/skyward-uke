@@ -686,15 +686,18 @@ inline uint32_t httBuildRxSelectionKiwi(uint8_t *at, uint32_t capacity, uint32_t
   return bytes;
 }
 
-// Stock dp_cfr_filter_1_0 + htt_h2t_rx_ring_cfg for RXDMA_MONITOR_STATUS (ring_id=1, buf_size=0x580=1408 B, filter words 0).
+// Stock dp_cfr_filter_1_0 + htt_h2t_rx_ring_cfg for RXDMA_MONITOR_STATUS
+// (w0=0x0801010c/0x0801020c with kHttRxSelDropThreshValid, w1=0x580=1408 B, w11=0x20, filter words 0).
 inline uint32_t httBuildRxSelectionMonStatusKiwi(uint8_t *at, uint32_t capacity, uint32_t radio)
 {
   using namespace dpdetail;
   const uint32_t bytes = kHttRxSelectionKiwiWords * 4;
   if (!at || capacity < bytes || radio >= kRxRadios) return 0;
   for (uint32_t i = 0; i < bytes; ++i) at[i] = 0;
-  put32(at + 0, kHttMsgRxRingSelectionCfg | (((radio + 1) & 0xffu) << 8) | (kHttRingRxdmaMonitorStatus << 16));
+  put32(at + 0, kHttMsgRxRingSelectionCfg | (((radio + 1) & 0xffu) << 8) | (kHttRingRxdmaMonitorStatus << 16) |
+                    kHttRxSelDropThreshValid);
   put32(at + 4, kRxMonStatusBufferBytes & 0xffffu);
+  put32(at + 4 * 11, kHttRxSelKiwiDropThresh);
   return bytes;
 }
 

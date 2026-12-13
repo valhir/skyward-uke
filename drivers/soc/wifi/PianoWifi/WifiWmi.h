@@ -503,14 +503,14 @@ inline void wmiBuildResourceConfig(uint8_t *cfg, uint32_t chainMask, uint32_t pe
   wmiPut(cfg, 81, kWmiCfgNumMaxMloLinkPerBss);
 }
 
-// Opt-in exact 83-word wmi_resource_config captured live from rooted stock Android (con_mode 0->4->0 cold Mission init).
+// Opt-in exact 83-word wmi_resource_config captured live from rooted stock Android (Mission con_mode=0, cfg[13]=2 ETHERNET).
 inline void wmiBuildResourceConfigStockLive(uint8_t *cfg, uint32_t chainMask)
 {
   if (!cfg) return;
   const uint32_t chains = chainMask ? chainMask : 3u;
   static constexpr uint32_t kStockLive[kWmiResourceConfigWords] = {
       5,          0x11, 3,    3, 2,    0x22, 0x10, 3,          3,    100,  // 0..9
-      100,        100,  40,   0, 8,    4,    3,    8,          0,    0,    // 10..19
+      100,        100,  40,   2, 8,    4,    3,    8,          0,    0,    // 10..19
       0,          0x400, 0,   0, 0,    0,    0,    3,          0x420, 2,   // 20..29
       2,          8,    3,    0x20, 6, 6,    0,    1,          1,    0,    // 30..39
       1,          2,    2,    0x80080600u, 0, 0, 0, 0,          0,    0,    // 40..49

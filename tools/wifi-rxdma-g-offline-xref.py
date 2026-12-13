@@ -348,14 +348,21 @@ def verify_wmi_init_and_run1_audit(
     fw_path: pathlib.Path,
 ) -> dict[str, Any]:
     lines = kprobe_wmi_path.read_text(errors="replace").splitlines()
-    # Run 1 WMI_INIT spans lines 331..336 (1-indexed)
+    # Run 1 FTM WMI_INIT spans lines 331..336 (cfg[13]=0 RAW); Mission WMI_INIT #2 spans lines 998..1003 (cfg[13]=2 ETHERNET).
     init_words: dict[int, int] = {}
     for ln in lines[330:336]:
         assert "cmd=0x1 " in ln, f"expected cmd=0x1 on WMI_INIT line: {ln[:80]}"
         init_words.update(parse_word_kvs(ln))
     w93 = [init_words[i] for i in range(93)]
+    init2_words: dict[int, int] = {}
+    for ln in lines[997:1003]:
+        assert "cmd=0x1 " in ln, f"expected cmd=0x1 on Mission WMI_INIT line: {ln[:80]}"
+        init2_words.update(parse_word_kvs(ln))
+    w93_mission = [init2_words[i] for i in range(93)]
+    assert [i for i in range(93) if w93[i] != w93_mission[i]] == [22]
+    assert w93[22] == 0 and w93_mission[22] == 2
     cpp83 = parse_cpp_stock_live_83(wmi_h)
-    assert w93[9:92] == cpp83, "WMI_INIT w9..w91 mismatch vs kStockLive"
+    assert w93_mission[9:92] == cpp83, "Mission WMI_INIT #2 w9..w91 mismatch vs kStockLive"
     # Verify header/tail words w0, w1, w3..w8, w92 (w2 echoes firmware ABI minor)
     assert w93[0] == 0x004A001C
     assert w93[1] == 0x01000000

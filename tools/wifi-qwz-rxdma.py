@@ -162,7 +162,7 @@ def compare(ref, port):
                 print(f'0x0c qwz/{name} bytes {4*len(a)}/{4*len(b)}',
                       'exact' if not diff else ' '.join(f'W{k}={a[k]:08x}/{b[k]:08x}' for k in diff))
     mon = decode(port, 'mon')
-    check(len(mon) == 2 and all(m == [0x0001010c + i*256, 1408] + [0]*26
+    check(len(mon) == 2 and all(m == [0x0801010c + i*256, 1408] + [0]*9 + [0x20] + [0]*16
                                for i, m in enumerate(mon)), 'MON_STATUS filter')
     print('Port only: RXDMA_DST pdev 2 and two MON_STATUS setup/filter pairs')
     probe_lines = [line for line in port.splitlines()

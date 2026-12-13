@@ -1279,3 +1279,28 @@ python3 tools/wifi-boot77-umac-compare.py --selftest --check \
 python3 tools/wifi-boot77-9diffs-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot77_9diffs_report.json
 ```
+
+## 32. 纯离线主机双项修复与 `0xe090..0xe095` 之外片上写回通路闭环审计（`host-verified`，2026-12-14）
+
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC 触碰），完成两部分工作：(1) 修复两项经 Boot 77 闭环确认的主机配置对平缺陷并更新全套主机单测与 Python 比对器；(2) 对 `0xe090..0xe095` 之外的全部未审计硬件写回、未发送 WMI、`clkobj`/`HAL_SRNG`、CMEM HWCC 及外设基址完成全景测绘与交叉验证（[`tools/wifi-rxdma-outside-95-xref.py`](../tools/wifi-rxdma-outside-95-xref.py)）。
+
+### 32.1 Part 1：主机双项对平修复与校验对齐
+
+- **Mission `WMI_INIT` `cfg[13]` 对齐**：[`drivers/soc/wifi/PianoWifi/WifiWmi.h`](../drivers/soc/wifi/PianoWifi/WifiWmi.h#L506-L521) 中 `kStockLive[13]` 由 `0`（原误采自 Android `con_mode=4` FTM Init #1）改为 **`2`**（`kWmiCfgDecapModeEthernet`，与 Android Mission `con_mode=0` Init #2 L998..L1003 全 83 字逐位一致）。
+- **`HTT 0x0c` `RXDMA_MONITOR_STATUS` 补全**：[`drivers/soc/wifi/PianoWifi/WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h#L689-L702) `httBuildRxSelectionMonStatusKiwi` 补入 `kHttRxSelDropThreshValid`（`w0` bit 27：`0x0801010c`/`0x0801020c`）与 `put32(at + 4 * 11, kHttRxSelKiwiDropThresh)`（`w11=0x20`），与 Android `kprobe_cold_init.txt` 逐位一致。
+- **单测与审计器同步**：同步更新 [`tests/wmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp)、[`tests/dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp)、[`tools/wifi-qwz-rxdma.py`](../tools/wifi-qwz-rxdma.py)、[`tools/wifi-rxdma-g-offline-xref.py`](../tools/wifi-rxdma-g-offline-xref.py) 及 [`tools/wifi-boot77-9diffs-xref.py`](../tools/wifi-boot77-9diffs-xref.py)。
+
+### 32.2 Part 2：`0xe090..0xe095` 之外片上写回通路闭环与外设全景收敛
+
+| 审计对象 / 地址 | 离线取证锚点 | 核心证实与排清结论 |
+| --- | --- | --- |
+| Run 1 未发 WMI `0x4034` / `0xa005` / `0x1d01f` / `0x5008` | `amss20.bin` `0x0151f918`→`0x0198411c`（DBR）、`0x01a7c3d8`→`0x019b0b58`（DFS）、`0x01a7bd98`→`0x01983810`、`0x0151fbc4`→`0x01826a64` | `0x4034` 仅写 Spectral/CFR 环元数据；`0xa005` 仅置 DFS phyerr 位3；`0x5008` 属 VDEV 建后参数（而 Boot 73 扫前已 `rx1_tp=0`），均非停滞源头 |
+| `HAL_SRNG` 与 `[0x014052a0]`（`clkobj->byte[+0xc]`） | `0x0141d080`→`0x014c609c`、`0x0141d0a0`→`0x014c602c`（`setbit(#15)`）；全 `PF_X` 对 `0x01405280..bf` 共 `17` 处 `immext`（精准 `7` 处读/存 `0x014052a0`） | `0x0181aba4` 创建并初始化 `clkobj`，全 RAM 仅在 `0x014befa4`/`0x014c60b0/1e4` 只读 `bit2`，**`0` 处写非零值到 `+0xc`**——`clkobj` 绝不会将 `0x014c609c` 带入异常门控分支 |
+| 主机 MMIO `0x00113000` CMEM LUT | `kprobe_mmio_init.txt` 仅写 `5` 个 64 KiB 域，其中 `0x00113000..3dfc` 共 `224` 次 | 已定位为 CMEM HWCC SPT 查表写，Boot 76 实机日志已证实 `cmem valid 1 (0x113000, 20480 B) hwcc 1 spt 65` 对平生效 |
+| 30 字 `R0`（`rx0/1/2/3/dst0`）与 Boot 76 `rxhw` | Android `h_r0_*m0.bin`（`rx0/1/3 == _b`）+ Boot 76 `s_rx{0,1,3}_hw` **34/34 静态字全同** | `rx0/rx1/rx3` `R0+0x20 == 0x00000010`（`TP_ADDR_MSB=0x10` 直写 Q6 片上 SRAM `0x0147f30c/18/1c`，不走 PCIe/SMMU），仅 `R0+0x34` 阈值 `4` vs `8` 与 Boot 76 运行态 `rx1.m0 +0x3c=0x003e003e/+0x40=0` 不同 |
+| `0xe090..0xe095` 之外剩余外设普查 | `amss20.bin` 全 `PF_X` `immext` 扫描 | 主机不碰的 **`0xe0b4..0xe0bb`**（WMAC/RXPCU/TXPCU/PDG/SCH：**257 处 / 24 个 4 KiB 页**，含 `0xe0b50000` `67` 处与 `0xe0bb0000` `35` 处）及 Q6 侧 **`0xe0a3xxxx`**（WBM/REO：**115 处 / 10 页**）与 **`0xe0a4xxxx`**（TCL：**45 处 / 7 页**）是目前仅剩未审计硬件域 |
+
+```sh
+python3 tools/wifi-rxdma-outside-95-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/outside95_report.json
+```

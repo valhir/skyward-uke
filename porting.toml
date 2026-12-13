@@ -1424,6 +1424,36 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_part1_2_offline_fixes_and_outside95"
+name = "Wi-Fi WCN7850 Part 1 host parity fixes (kStockLive[13], mon_status) and Part 2 pure-offline audit outside 0xe090..0xe095"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiWmi.h",
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "tools/wifi-qwz-rxdma.py",
+  "tools/wifi-rxdma-g-offline-xref.py",
+  "tools/wifi-boot77-9diffs-xref.py",
+  "tools/wifi-rxdma-outside-95-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "Local ../muyu-private-dump/android-baseline-20261213/",
+  "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
+  "Local ../muyu-private-dump/android-umac90-h2-20261213/",
+  "Local ../muyu-private-dump/boot76-wifi.log",
+  "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
+]
+findings = [
+  "2026-12-14 Part 1 (100% offline host code + test alignment): fixed WifiWmi.h kStockLive[13] 0 -> 2 (ETHERNET decap matching Android Mission con_mode=0 WMI_INIT #2 L998..L1003) and WifiDp.h::httBuildRxSelectionMonStatusKiwi to set kHttRxSelDropThreshValid (bit 27) and w11=0x20 matching Android kprobe_cold_init.txt (w0=0x0801010c/20c). Updated wmi_host.cpp, dp_host.cpp, tools/wifi-qwz-rxdma.py, tools/wifi-rxdma-g-offline-xref.py, and tools/wifi-boot77-9diffs-xref.py.",
+  "2026-12-14 Part 2 (100% offline audit outside 0xe090..0xe095) verified by python3 tools/wifi-rxdma-outside-95-xref.py --selftest --check: closed un-sent Run 1 WMI cmds in amss20.bin (0x4034 DBR->0x0198411c Spectral/CFR only, 0xa005->0x019b0b58 DFS bit3 only, 0x1d01f->0x01983810, 0x5008->0x01826a64 post-VDEV), HAL_SRNG vtables (0x014c609c/2c) & clkobj ([0x014052a0], 7 exact refs, 0 RAM writers to byte[+0xc]), Android kprobe_mmio_init.txt 0x00113000..3dfc (224 CMEM HWCC LUT writes, already active in Boot 76 cmem valid 1 hwcc 1 spt 65), and rx0/1/2/3/dst0 30-word R0 (MSB=0x10 Q6 SRAM 0x0147f30c/18/1c, Boot 76 s_rx{0,1,3}_hw 34/34 static parity, differing only in R0+0x34=4 vs 8 and live rx1.m0 +0x3c=0x003e003e/+0x40=0).",
+  "Mapped remaining un-audited peripheral domains in amss20.bin PF_X immext: 0xe0b40000..0xe0bbffff (WMAC/RXPCU/TXPCU/PDG/SCH: 257 hits across 24 4 KiB pages, led by 0xe0b50000=87 64K / 67 4K and 0xe0bb0000=45 64K / 35 4K), 0xe0a30000 (WBM/REO: 115 hits across 10 4 KiB pages), and 0xe0a40000 (TCL: 45 hits across 7 4 KiB pages).",
+]
+next_action = [
+  "Continue pure-offline reverse engineering of amss20.bin 0xe0b4..0xe0bb (especially 0xe0b50000 and 0xe0bb0000) and Q6-side 0xe0a3xxxx (WBM/REO) + rx1/rx3 consumer/drop-handling paths in seg10/seg16 before planning any device test.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

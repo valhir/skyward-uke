@@ -374,11 +374,11 @@ def run_checks(
         raise ValueError(f"Expected WMI_INIT #1/#2 diff only at w[22] (0 vs 2), got {wmi_diffs}")
 
     kstock_live = parse_kstocklive(wifi_wmi_h)
-    if kstock_live != init1[9:92]:
-        raise ValueError("WifiWmi.h kStockLive mismatch vs Android WMI_INIT #1")
-    cfg_diffs = [i for i in range(83) if kstock_live[i] != init2[9 + i]]
-    if cfg_diffs != [13] or kstock_live[13] != 0 or init2[9 + 13] != 2:
-        raise ValueError(f"Expected kStockLive vs Mission Init #2 diff only at cfg[13], got {cfg_diffs}")
+    if kstock_live != init2[9:92]:
+        raise ValueError("WifiWmi.h kStockLive mismatch vs Android Mission WMI_INIT #2")
+    cfg_diffs = [i for i in range(83) if kstock_live[i] != init1[9 + i]]
+    if cfg_diffs != [13] or kstock_live[13] != 2 or init1[9 + 13] != 0:
+        raise ValueError(f"Expected Mission-fixed kStockLive vs FTM Init #1 diff only at cfg[13], got {cfg_diffs}")
 
     # Android HTT 0x0c mon_status check
     cold_txt = (baseline_dir / "kprobe_cold_init.txt").read_text(encoding="utf-8")
@@ -419,7 +419,8 @@ def run_checks(
         ],
         "host_mmio_hits": 0,
         "wmi_init_diff_indices": wmi_diffs,
-        "kstocklive_13_ftm": kstock_live[13],
+        "kstocklive_13_mission": kstock_live[13],
+        "boot77_prefx_ftm_cfg_13": init1[9 + 13],
         "kprobe_mission_cfg_13": init2[9 + 13],
         "amss_anchors_verified": len(verified_anchors),
         "rxole_91f000_u32_refs": [[f"0x{va:08x}", f"0x{val:08x}"] for va, val in u32_91f],
@@ -500,7 +501,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(
             f"check: PASS ({report['boot77_identical_words']}/{report['boot77_safe_words_checked']} equal, "
-            f"9 diffs closed, kStockLive[13]={report['kstocklive_13_ftm']} vs Mission={report['kprobe_mission_cfg_13']}, "
+            f"9 diffs closed, kStockLive[13]={report['kstocklive_13_mission']} "
+            f"(Mission-aligned; Boot 77 pre-fix={report['boot77_prefx_ftm_cfg_13']}), "
             f"{report['amss_anchors_verified']} amss anchors verified)"
         )
 

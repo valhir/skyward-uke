@@ -197,9 +197,12 @@ static void testRxSelectionAndLayoutPairing(Arena &arena, HttRx &rx, Dp &dp, con
     CHECK(httBuildRxSelectionMonStatusKiwi(msg, 111, radio) == 0);
     for (uint8_t b : msg) CHECK(b == 0xa5);
     CHECK(httBuildRxSelectionMonStatusKiwi(msg, sizeof msg, radio) == 112);
-    CHECK(get32(msg) == (kHttMsgRxRingSelectionCfg | ((radio + 1u) << 8) | (kHttRingRxdmaMonitorStatus << 16)));
+    CHECK(get32(msg) == (kHttMsgRxRingSelectionCfg | ((radio + 1u) << 8) | (kHttRingRxdmaMonitorStatus << 16) |
+                         kHttRxSelDropThreshValid));
     CHECK(get32(msg + 4) == kRxMonStatusBufferBytes);
-    for (unsigned w = 2; w < 28; ++w) CHECK(get32(msg + 4 * w) == 0);
+    CHECK(get32(msg + 44) == kHttRxSelKiwiDropThresh);
+    for (unsigned w = 2; w < 28; ++w)
+      if (w != 11) CHECK(get32(msg + 4 * w) == 0);
     CHECK(get32(msg + 112) == 0xa5a5a5a5u);
   }
   CHECK(httBuildRxSelectionMonStatusKiwi(msg, sizeof msg, 2) == 0);
