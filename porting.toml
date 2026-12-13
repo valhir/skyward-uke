@@ -1002,3 +1002,23 @@ findings = [
 next_action = [
   "Await user decision: (A, recommended, low risk) Android scan-only HRAM + op_type=1 read of rx_ring.hw/rx_ctxt in connected vs scan-only states; (B, medium risk) chunked Q6 ROM read via op_type=1 mem_type=0x25 starting at 0x1c01bfc/0x1c01d20; (C, offline) trace msg #0x97 poster and rx_ring[2]+0x6c / rx_ctxt+0xaf4 writers.",
 ]
+
+[[area]]
+id = "wifi_wcn7850_android_scan_compare"
+status = "device-verified"
+sources = [
+  "README-WIFI.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "tools/wifi-athdiag-states.py",
+  "Local ../muyu-private-dump/android-athdiag-scan-20261213/",
+]
+findings = [
+  "2026-12-13, Option A read-only Android athdiag C1 (connected) vs S (disconnected scan-only via su cmd wifi start/stop-restricting-auto-join-to-subscription-id 99999) vs C2 (reconnected + 5/5 gateway ping) comparison (zero reboots, zero writes, zero HWIO/ROM reads, zero SSR; Wi-Fi restored to same AP in 5s; /data/local/tmp/athdiag removed; sys.boot_completed=1, slot _a, macos_esp unchanged at fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4; 41 bin files archived in ../muyu-private-dump/android-athdiag-scan-20261213/ with SHA256SUMS).",
+  "Device-verified procfs ext path POS=(1<<60)|(0x25<<52)|addr on mapped SRAM/HRAM: extval_hram vs extval_idx0 matched 16/16 words at 0x0147f300; live allowlist 0x01533950 had init=1, enable(0x01533958)=0 with 16 populated slots [0..15]; live region table 0x01561820 matched Boot 75 on 36/37 entries (only idx=0x14 AMSS base differed: Boot 75 0x01457750 vs C1 0x014555a0, both size 0x7800).",
+  "Decisive scan-only tp verdict (tools/wifi-athdiag-states.py --check): during pure disconnected scanning S (5x2s samples, 3 start-scan calls, 31 scan result lines), stock Android actively advanced rx0/rx1/rx3/dst0 on BOTH MAC0 and MAC1 (e.g. rx1.m0 30->16->28->08->10, rx3.m0 14->3a->0c->2c->34 matching rx0.m0, dst0.m0 50->e8->30->b0->d0), proving Boot 75 stuck rx1/rx3=0 is NOT a scan-vs-connected state artifact. Conversely, rx2.m0 (0x0147f338) stayed constant at 0x6c8 across all 5 S samples and advanced to 0x73a after C2 reconnect+ping (rx2.m1 stayed 0 across all states).",
+  "Full 38-word rx_ring/dst_ring .hw comparison (C1/S/C2 vs Boot 75): all static ring configuration fields (+00..+34, +60..+74, +90) across rx0..rx4 and dst0/dst2 are 100% identical; only 20 stable diffs exist (14 host DDR IOVA/MSI fields + 6 state/fill fields: rx1.m0 +0x38 0 vs 1, rx1.m0/rx3.m0/dst0.m0 +0x94 0x40 vs 0x18, rx3.m1 +0x94 0x02 vs 0x18, dst0.m1 +0x94 0x00 vs 0x08). rx_ctxt (0x01630240/0x01631c38, 10 rings via idx=6 SRAM_AUX) also matched Boot 75 in all ring addresses and static fields, differing in m0 +0xaf8 (8 vs 0), m1 +0xafc (2 vs 3) & unarmed +0xb40 timer (ffff0004 vs 00010004), and rx_ctxt_tail +0x44..50 (all 0 vs active counters).",
+  "HRAM 3-state split (Boot 75 vs S, split by C1==S vs C1!=S): 1305 stable config-like words (B75!=S==C1), 1824 state-dependent words (B75!=S!=C1), 495 connected-only words (B75==S!=C1). Cluster #29 (0x0147fca4) eliminated (0 diffs); #15 (0x0148013c..1e4) confirmed as an active 4-slot rotating queue (0x01d5db38 rotates across slots in C1/S alongside 0x01cb38a0/3d24/2f00); #08 (0x0147fdc0..fef4), #25 (0x0147f508), #27 (0x0147f000), and #28 (0x0147f58c) remain stable across both C1 and S vs Boot 75.",
+]
+next_action = [
+  "Choose next step: (1, offline, zero risk) trace amss20.bin writers/readers of rx_ctxt +0xaf8, MAC1 +0xafc/+0xb40, rx_ctxt_tail +0x44..50, and stable HRAM clusters #08/#25/#27/#28; or (2, medium risk, separate approval) read targeted Q6 ROM functions (0x01c01bfc line#845, 0x01c01d20, 0x01cb38a0/3d24) via verified op_type=1 mem_type=0x25 to inspect the exact rx1/rx3 consumer trigger.",
+]
