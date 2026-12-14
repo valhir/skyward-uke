@@ -611,7 +611,7 @@ struct Firmware {
         const uint8_t *mloPtr = qmiFind(m, 0x26, &mloSize);
         CHECK(mloPtr && mloSize == kWlfwMaxMloChips * 6u);
         if (mloPtr && mloSize == kWlfwMaxMloChips * 6u) {
-          const uint8_t expectedFirst[6] = {0, kWlfwMaxMloLinksPerChip, expectedStockQmi ? uint8_t(1) : uint8_t(0), 1, 1, 1};
+          const uint8_t expectedFirst[6] = {0, kWlfwMaxMloLinksPerChip, 0, 1, 1, 1};
           CHECK(std::memcmp(mloPtr, expectedFirst, sizeof expectedFirst) == 0);
           for (uint32_t j = 6; j < mloSize; ++j) CHECK(mloPtr[j] == 0);
         }
@@ -1607,7 +1607,7 @@ static void testClient()
     CHECK(wlfwStart(noMloHost.client, ioOf(noMloHost), 1, 1, 0, 0, 0, false, false, false, false));
     CHECK(noMloHost.run() == kWlfwStepDone && !noMloHost.client.mloCapable && noMloHost.client.error == kWlfwErrNone);
   }
-  // Opt-in stockQmi=true matches live stock Android cnss2.ko HOST_CAP (feat 0x6, mlo_chip_info {0,2,1,1,1,1}) & version.
+  // Opt-in stockQmi=true matches live stock Android cnss2.ko HOST_CAP (feat 0x6, mlo_chip_info {0,2,0,1,1,1}) & version.
   {
     Host stockHost;
     stockHost.bring();

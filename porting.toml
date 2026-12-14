@@ -1925,6 +1925,29 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_qmi_phya_intsetup_closure_offline"
+subsystem = "wifi"
+name = "WCN7850 pure-offline closure: QMI 1:1 audit (stockQmi MLO fix), PHYA0_REG, 48 INT_SETUP/MSI, HRAM C24..C37"
+status = "host-verified"
+paths = [
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+  "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
+  "tools/wifi-qmi-phya-intsetup-closure-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "Fixed WifiWlfw.h stockQmi=true MLO TLV 0x26 bug verified against cnss2.ko .text+0x2d818..0x2d834 ([1,1,1, 0,2,0,1,1,1], i.e. mlo_chip_info[0]={0,2,0,1,1,1}) and updated tests/qmi_host.cpp; qmi_host (standard + ASan/UBSan) and bringup/wmi/dp/sta/ba/assoc_host all passed.",
+  "python3 tools/wifi-qmi-phya-intsetup-closure-xref.py --selftest --check PASS (mlo=[1,1,1,0,2,0,1,1,1], ce=9/15, phya0=3, ce_int=0, reo_tcl_neighbors=11, hram_b80_mhz=2412) and refuses --out inside repo (exit 2).",
+  "1:1 QMI audit: cnss2.ko confirms QMI 0x002f INI sends 2 B (mov w2, #2 @ 0x2aaec) and BIT1 pcss recovery (QMI 0x0055); qca_cld3_kiwi_v2.ko target_ce_config_wlan_kiwi[9] & target_service_to_ce_map_kiwi[15] match WifiHw.h 100%, cfg+0x40/+0x58 are zeroed, amss20.bin has 0 WIN host_version hits; remaining diffs are wake_msi=13, host_ddr_range (384 MiB vs 128 MiB), feature_list (0x06 vs 0x04), platform_name.",
+  "Closed PHYA0_REG (duplex-safe immext filter (w & 0xC000)!=0 leaves 3 amss20.bin hits: PMM sleep, bitmask, QDSS funnel; 0 Q6 ROM hits), 48 INT_SETUP/MSI + 2 TCL bank writes (0 CE hits, 0 Q6 ROM hits, 0x014c077c PMM save/restore only), and HRAM C24..C37 (live HTC/WMI buffers with WMI_VDEV_START 2412 MHz).",
+]
+next_action = [
+  "User-authorized single-variable device test of untested host knobs (piano-wifi-qmi-stock=1 with fixed MLO, piano-wifi-fwlog=1, QMI 0x0055/0x0057, 384 MiB host_ddr_range) or further offline target analysis.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

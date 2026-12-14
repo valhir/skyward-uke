@@ -1899,3 +1899,39 @@ wcss_ba_0000 30/32  +50(0x0 vs 0x400), +54(0x0->0x10 vs 0x4012)
 python3 tools/wifi-boot80-h5-closure-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-h5-closure-report.json
 ```
+
+---
+
+## 53. 纯离线闭环：QMI 1:1 二进制审计（发现并修复 stockQmi MLO 缺陷）、PHYA0_REG、48 项 INT_SETUP/MSI 与 HRAM C24..C37（host-verified，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线核查（零 `adb`、零刷机、`macos_esp` 保持 `07a4224c...` 在 Android `_a` 不变）。以下仅陈述反汇编、二进制对照与主机单元测试直接观测到的事实，未做实机验证，且尚不足以宣称 `rx1_tp=rx3_tp=0` 片上根因已闭环。
+
+### 53.1 QMI 1:1 二进制审计与 `WifiWlfw.h` `stockQmi` MLO 缺陷修复（已证实）
+
+对照 Android `os4040` 原厂模块（`cnss2.ko` + `qca_cld3_kiwi_v2.ko`）与 `amss20.bin` 完成逐条审计：
+
+1. **发现并修复 `WifiWlfw.h` `stockQmi=true` MLO 编码缺陷（已证实 + 主机测试更新）**：反汇编 `cnss2.ko` `cnss_wlfw_server_arrive` 内联 `cnss_wlfw_host_cap_send_sync`（`.text+0x2d818..0x2d834`：`mov x9, #0x0101010101010101; movk x9, #1, lsl #16; movk x9, #2, lsl #32; str x9, [x21, #0x144]; strb w8(#1), [x21, #0x14c]`）证实原厂 `[0x144..0x14c]` 小端字节为 **`[1, 1, 1, 0, 2, 0, 1, 1, 1]`**，即 `mlo_chip_info[0]` 实为 **`{0, 2, 0, 1, 1, 1}`**（`link[0].hw_link_id=0`, `link[1].hw_link_id=1`）。默认 `stockQmi=false` 本已正确，而此前 `WifiWlfw.h` `stockQmi=true` 在字节 `2` 误写 `1` 导致两链路均报 `hw_link_id=1`。现已修正 [`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 统一输出 `{0, 2, 0, 1, 1, 1}` 并更新 [`qmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp) 断言，`qmi_host` 常规与 `ASan+UBSan` 双通过。
+2. **余项 QMI 逐条对平（已证实）**：
+
+| 审计项 | 原厂内核/固件二进制证据 | 与移植版对比结果 |
+| --- | --- | --- |
+| `QMI 0x0034` (`HOST_CAP`) | `cnss2.ko` `.text+0x2d4e0..0x2d900` & `.rodata+0x10b53` | 仅余 `4` 项实差：`wake_msi=13`、`host_ddr_range`（`384 MiB+64 KiB` vs `128 MiB`）、`feature_list`（`0x06` vs `0x04`，原厂串 `"BIT1 -- wlan pcss recovery\n"` 证 bit 1 仅配 `QMI 0x0055`）、`platform_name` |
+| `QMI 0x0023` (`WLAN_CFG`) | `qca_cld3_kiwi_v2.ko` `.data+0x43f0`/`0x41ec`、`hif_wlan_enable`/`pld_pcie_wlan_enable` | `target_ce_config_wlan_kiwi[9]` 与 `target_service_to_ce_map_kiwi[15]` 同 [`WifiHw.h`](../drivers/soc/wifi/PianoWifi/WifiHw.h) `kCePipes`/`kCeServices` `100%` 全等；原厂两函数清零 `cfg+0x40`/`cfg+0x58`；`amss20.bin` 对 `"WIN"`/`"\x00WIN[0-9_]"` 命中 **`0`** 次 |
+| `QMI 0x002f` (`INI`) | `cnss2.ko` `cnss_wlfw_ini_send_sync`（`.text+0x2aaec` `mov w2, #2`） | QMI 仅传 `2 B` 载荷（`valid=1, fw_log_mode=1`）；`WCNSS_qcom_cfg.ini` `157` 项纯在宿主侧解析 |
+| `QMI 0x0055` (`SSSR`) | `cnss2.ko` `cnss_send_subsys_restart_level_msg`（`.text+0x2eba8..0x2ed20`） | 仅发送 `1 B` `pcss_recovery_status=1` |
+
+### 53.2 `PHYA0_REG`、`48` 项 `INT_SETUP`/MSI 与 HRAM `C24..C37` 纯离线闭环（已证实）
+
+1. **`PHYA0_REG`（`0xe0340000..0xe0450000`）闭环与 Hexagon duplex 解码陷阱（已证实）**：此前按 `(w & 0xf0000000) == 0` 粗扫会把 Hexagon parse bits `[15:14]==0b00` 的双工指令（如 `0x017b0720`/`0x0191113c` 处 `0x0e032904`）误判为 `immext`。加入 **`(w & 0x0000c000) != 0`** 过滤后，`amss20.bin` `PF_X` 仅存 **`3`** 处真实 `immext`：`SEG[11]:0x014c0e3c`（`0xe0348000` PMM 睡眠 telemetry）、`SEG[16]:0x01889c3c`（`0xe03fffc0|0x3f`=`0xe03fffff` 纯位掩码）与 `SEG[16]:0x01a25b14`（`0xe03c0e08` QDSS funnel），且 `26` 个已采 Q6 ROM 窗口（`android-q6rom*`）命中 **`0`** 次，无需再补采 Android `PHYA0_REG`。
+2. **`48` 项 SRNG `INT_SETUP`/MSI 与 `2` 项 TCL Bank BAR0 写闭环（已证实）**：`amss20.bin` `PF_X` 对 CE（`0xe1b80000..0xe1bc0000`）命中 **`0`** 次、`26` 个 Q6 ROM 窗口对 REO/TCL `INT_SETUP` 区间命中 **`0`** 次；全 `11` 处邻域命中中，仅 `SEG[11]:0x014c077c`（`0xe0a38500` -> `+0x30 + idx*0x78`）属 PMM 睡眠态保存/恢复 `REO2SW` bit 8 宿主中断使能，`0xe0a4408c/90`（`2` 项 TCL Bank 写）与宿主 MSI data/addr 均 **`0`** 固件引用。
+3. **HRAM `C24..C37`（`0x01480c10..0x01481ec8`）归因（已证实）**：为静态/瞬态 HTC/WMI 消息槽——`0x01480d50/ee0`（`0x00120000` WMI TLV 头）与 `0x01480d80/f00`（`0x015c0002` HTC ep=2 `len=0x15c`）在 Boot 76 / Boot 80 / Android `s_hram` 三者全等；而 `0x01481d48`（Boot 76/80 `0x00006002` `WMI_VDEV_START_REQUEST_CMDID` vs Android `0x00013011`）与 `0x01481dd4/d8`（Boot 76 `2462` → Boot 80 `2412` MHz vs Android `0`）随最新控制帧变化。
+
+### 53.3 事实边界与剩余仍未知候选项
+
+- **已证实**：经 [`tools/wifi-qmi-phya-intsetup-closure-xref.py`](../tools/wifi-qmi-phya-intsetup-closure-xref.py) 全自动核验，`stockQmi` MLO 字节缺陷已修复并通过宿主测试；`QMI 0x002f`、`QMI 0x0023` CE 表/`host_version`、`PHYA0_REG`、`48` 项 SRNG `INT_SETUP`/MSI、`2` 项 TCL Bank 及 HRAM `C24..C37` 已离线闭合。
+- **仍未知（未排查候选项）**：(1) 已编码但未实机验证的 `piano-wifi-qmi-stock=1`（含修复后 MLO、`feature_list=0x06`、`5.2.1.91G`）/ `piano-wifi-fwlog=1` / `QMI 0x0055/0x0057` 及 QMI `wake_msi=13`/`platform_name`/`384 MiB host_ddr_range` 实机效应；(2) `rx1_tp=rx3_tp=0` 的真正片上或尚未覆盖之数据路径/PHY/环门限机制（不作猜测）。
+
+```sh
+python3 tools/wifi-qmi-phya-intsetup-closure-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-phya-intsetup-closure.json
+```

@@ -624,12 +624,12 @@ inline bool wlfwEnter(WlfwClient &c, int step)
         qmiU16(w, 0x24, kWlfwMaxMloPeer);           // max_mlo_peer (32)
         qmiU8(w, 0x25, 1);                          // mlo_num_chips (1)
         // TLV 0x26: mlo_chip_info[3] STATIC array (18 bytes, no length prefix):
-        // default: {0, 2, 0, 1, 1, 1}; stock cnss2.ko: {0, 2, 1, 1, 1, 1}, chips 1..2 zeroed.
+        // both default and stock cnss2.ko (.text+0x2d818..0x2d834) emit {0, 2, 0, 1, 1, 1}, chips 1..2 zeroed.
         qmiTlvBegin(w, 0x26);
         for (uint32_t i = 0; i < kWlfwMaxMloChips; ++i) {
           qmiLe(w, 0, 1);
           qmiLe(w, i == 0 ? kWlfwMaxMloLinksPerChip : 0, 1);
-          qmiLe(w, (i == 0 && c.stockQmi) ? 1 : 0, 1);
+          qmiLe(w, 0, 1);
           qmiLe(w, i == 0 ? 1 : 0, 1);
           qmiLe(w, i == 0 ? 1 : 0, 1);
           qmiLe(w, i == 0 ? 1 : 0, 1);
