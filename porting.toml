@@ -2049,6 +2049,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_l2l5_transport_rxdma_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline closure: remaining 5 L2-L5 transport diffs & full whal_rxdma_ring_setup branches"
+status = "host-verified"
+paths = [
+  "tools/wifi-l2l5-transport-rxdma-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-l2l5-transport-rxdma-xref.py --selftest --check PASS (mhi=10ch/4er, msi=32vecs, m3_first=1015.8s, wake_msi=1/1@0x018186a8, rxdma_setup_merge=0x0189c3d0) and refuses --out inside repo (exit 2).",
+  "Audited cnss2.ko MHI config (cnss_mhi_channels 10x56B LOOPBACK/DIAG/IPCR/ADSP_0..3, cnss_mhi_events 4x32B, msi_users 32 vecs MHI/CE/WAKE/DP), mhi.ko/pci-msm-drv.ko, live-fdt.dts (dma-coherent, smmu_iova_ipa), ipc_logs_pre (Gen1 x1 bw_scale, first M3 SUSPEND at 1015.841s), boot80-wifi.log (Gen2 x2, mair0=0xff), and scanned all amss20 PF_X segments showing wake_msi (0x01533000/04) has exactly 1 reader (seg[16]:0x018186a8 -> 0x0122f000, pure WoW wakeup, 0 RXDMA).",
+  "Disassembled full whal_rxdma_ring_setup (0x0189be7c..0x0189c628), confirming rx0, rx1, and rx3 branches converge identically at 0x0189c3d0 shared tp_addr/vtable setup path (rx0's 0x09249249 filter mask only).",
+]
+next_action = [
+  "Host-side L2-L6 static & protocol layers are 100% closed offline; next step is user-authorized Boot 81 offline prep/test for c19c4c0 fixed-MLO stockQmi=1 + fwlog=1 or read-only Q6 ROM dump.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

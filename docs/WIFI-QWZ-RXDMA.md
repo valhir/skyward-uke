@@ -2153,3 +2153,37 @@ python3 tools/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
 python3 tools/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-wmi-rom-closure.json
 ```
+
+---
+
+## 59. 纯离线闭环：L2–L5 剩余 5 项传输层实差（PCIe Gen / MHI Wake / 10ch+4er / SMMU / MSI+`wake_msi`）与 `whal_rxdma_ring_setup` 全分支对照（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变、`0` 项 C++ 源码修改）。全部结论严格区分**已证实**（来自 [`cnss2.ko`](../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko)、[`mhi.ko`](../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko)、[`pci-msm-drv.ko`](../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko)、[`live-fdt.dts`](../muyu-private-dump/os4040/live-fdt.dts)、[`amss20.bin`](../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) 与实采日志）与**推断/仍未知**。
+
+### 59.1 L2–L5 剩余 `5` 项传输层实差逐项关闭（已证实）
+
+| 差集项 | Android 基线实测 / 模块定义 | macOS Boot 80 实测 / 代码配置 | 二进制 / 日志关闭依据 |
+| --- | --- | --- | --- |
+| PCIe 链路速率 | 冷启 `cnss_mhi_bw_scale: Setting link speed:0x1, width:0x1` + `Gen1 speed` | `status 30220008 (Gen2 x2)`（大于或高于基线速率） | Android 冷启与建环扫描本身跑在 `Gen1 x1`，macOS `Gen2 x2` 不欠带宽 |
+| MHI Wake / 电源态 | 首条 `SUSPEND(6)` 发生在 `1015.841s`（QMI/WMI/扫描全程未入 `M3`） | Mission 后拉高 `dev_wake`（chan `127`）阻止芯片进 `M1/M3` | 冷启扫描期 Android 同样保持常醒，与空闲 `M3` 休眠无关 |
+| MHI `10ch/4er` vs `2ch/2er` | [`cnss2.ko`](../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko) `cnss_mhi_channels` (`560 B`)：`LOOPBACK(0/1)`、`DIAG(4/5)`、`IPCR(20/21)`、`ADSP_0..3(50/51/70/71)`；`cnss_mhi_events` (`4×32 B`, elems `[32,256,32,256]`, `irq [0,1,2,1]`, `irq_mod [1,2,1,2]`) | [`WifiMhi.h`](../drivers/soc/wifi/PianoWifi/WifiMhi.h) 启用 `IPCR(20/21)` + `2` 个事件环 | [`amss20.bin`](../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) 全串无 `"LOOPBACK"`，仅含 `ADSP crash`；多出 8 通道为 BT/音频离线通道与诊断/回环，零 RXDMA 依赖 |
+| SMMU / DMA 一致性 / `ddr_range` | [`live-fdt.dts`](../muyu-private-dump/os4040/live-fdt.dts) `dma-coherent;`、`smmu_iova_ipa = <0xb0000000 0x10000>`；`cnss2` IOVA 窗口 `0x98000000+0x18010000` | `iova: window 0x98000000 + 128 MiB`, `sctlr 0a5f0127`, `tcr 00803520` (`kTcrSh0Ish`), `mair0 000000ff` (`kMair0Wb`), `HOST_CAP` 上报 `0x18010000` | 同域全等一致属性，且与 `rx1/rx3` 相邻同池的 `rx0` 及 `dst0` 均正常 DMA 读写无故障 |
+| MSI 与 QMI `wake_msi` | `msi_users[4]`：`MHI(3@0)`/`CE(10@3)`/`WAKE(1@13)`/`DP(18@14)` 共 `32` 向量写 `0x98000040` | `cap 0x50 010a->015b`, `32` 向量入 `0x98f01000`（实测写回 `+0=00004d41`），未写 `WAKE MSI=13` | 全量扫 `amss20` `PF_X` 证 `HOST_CAP` copy 基址 `0x01532f30+200=0x01532ff8` 中 **`wake_msi_valid (0x01533000)`/`wake_msi (0x01533004)` 仅 `seg[16]:0x018186a8 -> jump 0x0122f000` 唯一读点**（纯 WoW 唤醒中断，零 RXDMA） |
+
+- **补充核验**：[`mhi.ko`](../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko) `mhi_init_mmio` 初始化标准寄存器组 (`0x58..0x6c, 0x80..0x8c, 0x98..0xa4, 0x10`) 后调 `mhi_misc_init_mmio` 查询可选扩展能力 `2/3/6`；[`pci-msm-drv.ko`](../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko) 含 `msm_pcie_cesta_map_apply` 与 `msm_pcie_config_l1ss`。
+
+### 59.2 `whal_rxdma_ring_setup` (`0x0189be7c..0x0189c628`) `rx0`/`rx1`/`rx3` 全分支对照（已证实）
+
+1. **三环同汇同一公共建环尾部 `0x0189c3d0`**：以基址 `r25 = 0xe0944000`（`##-527155200`）分发后：
+   - **`rx0` 分支 (`0x0189c048..c090`, `0x0189c1d4..c1fc`)**：`r9 = 0xe0942258` (`rx0 R0`), `r13 = 0xe0943028` (`rx0 R2`), `r7 = 0xe094551c` → `jump 0x0189c3d0`。
+   - **`rx1` 分支 (`0x0189c0d0..c1d0`)**：`r24 = 0xe0942168` (`rx1 R0`), `r2 = 0xe0943018` (`rx1 R2`), `r26 = 0xe0945500`，写 `0xe0944058` (`memw(r25+#88)`)、`0xe094673c`/`0xe0946740` → `jump 0x0189c3d0`。
+   - **`rx3` 分支 (`0x0189c380..c3cc`)**：`r24 = 0xe09424b0` (`rx3 R0`), `r4 = 0xe0943050` (`rx3 R2`), `r26 = 0xe0946734` (`add(r25,##10036)`) → 顺序落入 `0x0189c3d0`。
+2. **共有段 (`0x0189c3d0..0x0189c4a4`) 与 `rx0` 独有掩码**：三环共同执行 `call 0x01c9488c`（`tp_addr` 槽分配）、`call 0x01c94858`、`call 0x01f2c444`、`call 0x01c9486c`、`call 0x01f2c444`；`rx0` 另有 `0x0189c4f0..c538` 安装 `0x09249249`（`##153391689`）`h_probe` 过滤掩码（仅影响入环帧类，不改变写回路径）。
+
+- **已证实**：(1) §56 遗留的 L2–L5 全部 `5` 项传输层实差（PCIe Gen、MHI `dev_wake`、`10ch/4er`、SMMU/`ddr_range`、`32` 向量 MSI 与 `wake_msi` 唯一读者 `0x018186a8`）均**已由原厂二进制与日志闭环排除为 `rx1_tp=rx3_tp=0` 门槛**；(2) `whal_rxdma_ring_setup` 完整反汇编证实 `rx0`/`rx1`/`rx3` 共享完全相同的 `0x0189c3d0` `tp_addr`/虚表收尾段。至此，**全部已知主机端 L2–L6 静态与协议层已 `100%` 离线核查闭环**，全部核验固化于 [`tools/wifi-l2l5-transport-rxdma-xref.py`](../tools/wifi-l2l5-transport-rxdma-xref.py)。
+- **推断/仍未知**：主机端已无已知待查协议项；剩余验证入口严格收敛为**已合入但尚未实机跑过的 `c19c4c0` MLO 修正（`stockQmi=1`）+ `fwlog=1` 实机回读 Q6 日志，或对未入窗 Q6 ROM（含 `0x01f2c348` 等）进行只读补采**。
+
+```sh
+python3 tools/wifi-l2l5-transport-rxdma-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/l2l5-transport-rxdma-closure.json
+```
