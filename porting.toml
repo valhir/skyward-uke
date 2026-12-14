@@ -2411,6 +2411,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_android_pmk8550_gpio3_r3"
+title = "WCN7850 Candidate R3: HyperOS Zero-Reboot Read-Only PMK8550 GPIO3 (alt_sleep_clk) Baseline vs Boot 84 (docs/WIFI-QWZ-RXDMA.md §75)"
+category = "wifi"
+status = "verified"
+verification_level = "device-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "Zero-reboot read-only HyperOS _a capture via temporary read-only debugfs mount (umount + rmdir immediately after, wifi_ok=True, macos_esp unchanged at f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a) archived to ../muyu-private-dump/android-pmk8550-gpio3-r3-20261214/ (12 files, SHA256SUMS OK).",
+  "pinctrl-pinmux proved HyperOS claims ONLY pin 2 (gpio3) under c42d000.qcom,spmi:qcom,pmk8550@0:pinctrl@b800 as (HOG) function func1 group gpio3 (matching live-fdt.dts alt_sleep_clk_default), while gpio1/2/4/5/6 are MUX UNCLAIMED.",
+  "Contrasted against Boot 84 live macOS SPMI observer readout (PPID 0x0ba, owner EE 0, mode=00 vin=00 pull=04 src=00 out=01 en=80, static high output instead of func1) and SLP_TMR_VAL=0/0 vs Android R2 0x013e24aa.",
+]
+evidence = [
+  "python3 tools/wifi-pmk8550-gpio3-r3-xref.py --selftest --check --out ../muyu-private-dump/android-pmk8550-gpio3-r3-xref.json PASS (files=12, wifi_ok=True, hyperos_gpio3_func1=True, boot84_src=0, slp=(0 vs 0x13e24aa); --out inside repo rc=2).",
+  "docs/WIFI-QWZ-RXDMA.md (§75)",
+  "README-WIFI.md (item 61)",
+]
+blockers = [
+  "Proven that PMK8550 GPIO3 is not switched to func1 on macOS (explaining SLP_TMR_VAL=0), while exact causal link from SLP_TMR=0 to dst0 IRQ silence / DMAC_M0 6030=2/6034=0xe000/603c=2 / rx1_tp=rx3_tp=0 remains to be established.",
+]
+next_action = [
+  "Trace DMAC_M0 0xe0906030/34/3c & dst0/rx1/rx3 hardware handshakes offline in Q6 firmware or decide on opt-in PMK8550 GPIO3 func1 clock experiment.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

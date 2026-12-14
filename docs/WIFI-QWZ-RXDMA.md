@@ -2667,3 +2667,22 @@ python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check \
 python3 tools/wifi-boot84-0db6-offline-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/boot84-0db6-offline-xref.json
 ```
+
+## 75. 候选 R3：HyperOS 零重启只读采样 `PMK8550` GPIO 3（`alt_sleep_clk`）基线与 Boot 84 对照（device-verified + host-verified，2026-12-14）
+
+在零重启、零刷机、Wi-Fi 持续连接（`_a` 槽 `sys.boot_completed=1`）下，临时只读挂载 `debugfs`（`mount -t debugfs -o ro`，采后立即 `umount` + `rmdir` 清理），将 HyperOS 实机 `PMK8550` `pinctrl@b800` 采样归档至 `../muyu-private-dump/android-pmk8550-gpio3-r3-20261214/`（`12` 份校验文件、`SHA256SUMS` 全通过，`macos_esp` 前后均保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 不变）。
+
+| 观测维度 | HyperOS `_a` 实机（候选 R3） | macOS Boot 84 实机 | 结论 |
+| :--- | :--- | :--- | :--- |
+| `PMK8550` `gpio3`（`0x0ba`）引脚复用 | `pmk8550@0:pinctrl@b800` **`(HOG) function func1 group gpio3`**（`gpio1/2/4/5/6` 均 `UNCLAIMED`） | **`owner 0, mode=00, vin=00, pull=04, src=00, out=01, en=80`**（静态高输出，非 `func1`） | **已证实硬件时钟复用分叉** |
+| `PMK8550` DTS 默认 hog 契约 | `alt_sleep_clk_default`: `pins="gpio3"`, `function="func1"`, `output-enable`, `bias-disable` | UEFI 未执行该 hog，`pinctrl-spmi-gpio` 在 macOS 侧尚无驱动 | **解释为何停留在 `src=00 out=01`** |
+| WCN7850 `0xe0b900a8` (`SLP_TMR_VAL`) | `0x013e24aa`（约 `32.83 kHz` 递增，候选 R2） | `0x00000000`（Boot 83/84 全程为 `0`，`GLOTIM` 正常递增） | **直接吻合 `32.768 kHz` 输入缺失** |
+
+- 新增 [`tools/wifi-pmk8550-gpio3-r3-xref.py`](../tools/wifi-pmk8550-gpio3-r3-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`）自动对平上述 `12` 份归档文件、[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts)、`boot84-dmac3070-compare.json` 与 `android-dmac-irq-slp-r2-20261214/h_b900a8.bin`。
+- **已证实**：(1) HyperOS 仅通过 `pmk8550@0:pinctrl@b800` `(HOG)` 将 `gpio3` 切到 **`function func1`**，其余 `gpio1/2/4/5/6` 均为未认领；(2) macOS 上 `gpio3`（`PPID 0x0ba`）归属 **`owner EE 0`**，因 UEFI 未接管该 hog 而停在 `mode=00 src=00 out=01 en=80` 静态高电平态，致使芯片 `SLP_TMR_VAL = 0`。
+- **仍未知（待判断）**：`PMK8550` GPIO 3 `32.768 kHz` 缺失究竟仅导致 `aon_pmm_sync_success 0` 还是同时影响扫描期内 `dst0` 中断 / `DMAC_M0` 排水，须通过纯离线追踪 `0xe0906030/34/3c` 硬件握手或受控对比验证。
+
+```sh
+python3 tools/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/android-pmk8550-gpio3-r3-xref.json
+```
