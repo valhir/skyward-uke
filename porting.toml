@@ -2163,6 +2163,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot82_fwlog_full_offline_prep"
+name = "WCN7850 Boot 82 Offline Prep: Stack-Safe Bit-2 Full 0x1d011 Capture, Data20.msc Decoder & Image Pack"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "tools/wifi-fwlog-decode.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "Added stack-safe default-OFF piano-wifi-fwlog bit 2 (0x4) full tlv=0x11 capture using global BSS gFwlogFullBuf[32768] + compact FwlogFullMeta[24] in Link (sizeof(Link) < 12288), emitting fwlogfull & incremental 16-word fwloghex lines (commit 3f1584a).",
+  "Built offline Data20.msc + WMI 0x1d011 decoder tools/wifi-fwlog-decode.py parsing both MSC sections (VERSION 0x10018568/0x11038136, 13503 ROM / 15007 total entries) and verifying all 24 printed Boot 81b fwlog headers match CONFIG VERSION/BUILD_ID.",
+  "Built persistent KernelCollection from clean detached worktree (.wt-boot82, removed) at ../muyu-build/boot82-fwlog-full-offline/kernelcollection-persistent.bin (112541696 bytes, SHA-256 baaf8e368bdc8a2cd28adee4a05c6e49ac8f13b6d486475d83b54e7c336903dc, 78 entries, 0 problem slots, PianoWifi 871 pointers, PianoWifiEthernet 1675 pointers) and packed 100% offline Boot 82 image at ../muyu-build/boot82-fwlog-full/image/ (piano-wifi-fwlog=7, esp.img c956ffb93a49f9bc7042e677c3e93e1ec299e72d550574ae347e6d3755908d51, esp.simg 66c048b99d6941a953c727a9983d5f0f326c19f058b447b3a42db24642beffbd, BOOT.BIN 4c3b9689c9b37d29ec2b65f1b5517cf37827e95215e497290b4108fdb991bc23) without touching macos_esp (still f5cb9e74 on Android _a).",
+]
+evidence = [
+  "14/14 PianoWifi host unit tests (including stack-safe fwlogFullBuf/drop/tail checks in wmi_host) + 5/5 ASan/UBSan test suites PASS on commit 3f1584a.",
+  "python3 tools/wifi-fwlog-decode.py --selftest --check PASS (msc=0x10018568/0x11038136, headers=24, cfg_ver=24, cfg_build=24; --out inside repo exits 2) and python3 tools/wifi-boot81-fwlog-audit.py --selftest --check PASS.",
+]
+next_action = [
+  "Wait for explicit user authorization to run single controlled Boot 82 live test (../muyu-build/boot82-fwlog-full/image, piano-wifi-fwlog=7) and decode full 0x1d011 payloads with tools/wifi-fwlog-decode.py + Data20.msc.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

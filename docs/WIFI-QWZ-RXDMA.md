@@ -2337,3 +2337,36 @@ python3 tools/wifi-boot-matrix.py --check --min 76
 python3 tools/wifi-q6rom-rxdma-r1-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom-rxdma-r1-report.json
 ```
+
+---
+
+## 65. 纯离线筹备：Boot 82（栈安全 `piano-wifi-fwlog` bit 2 `tlv=0x11` 全量载荷捕获、`Data20.msc` 离线解码器与持久化 KC/镜像包，`host-verified`，2026-12-14）
+
+结合 §62（Boot 81b 首次触发 `29` 条 `0x1d011` diag）与 §63–§64（`Data20.msc` 版本 `0x10018568` / `0x11038136`、含 `13,503` 条 WCN7850 ROM 词条），本节以 **`100%` 纯离线**方式完成 **Boot 82** 筹备（零 `adb`、零刷机、`macos_esp` 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 于 HyperOS `_a` 原封不动）。
+
+### 65.1 栈安全 bit 2 全量载荷捕获与离线解码器（本地提交 `3f1584a`，`host-verified`）
+
+- [`WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h) / [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：为保护 `16 KiB` 内核线程栈（`linkReset` 会调用 `renew(link)`），全量 `32 KiB` 缓冲置于全局静态 BSS `gFwlogFullBuf[kFwlogFullMaxBytes]`（默认未挂接）；仅当启动参数 `piano-wifi-fwlog` 置位 bit 2（Boot 82 使用 `7` = bits `0|1|2`）时将 `options.fwlogFullBuf`/`fwlogFullCap` 指向 `gFwlogFullBuf`，`Link` 内仅增 `FwlogFullMeta[24]` 与偏移计数（`sizeof(Link) < 12288` 静态断言通过）。`dumpFwlog` 增量以 `fwlogfull` 与 `16` 字/行的 `fwloghex[seq] +off/len:...` 输出且跨阶段不重复。
+- [`wmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp)：扩充 `testFwlogCapture()` 覆盖默认 OFF 零记录、外部缓冲 `64 B` 全量写入、非 `4 B` 奇数尾字节安全、满容量 `fwlogFullDropped` 递增及防越界保护；**`14/14` 项主机单测 + `5/5` ASan/UBSan（`wmi_host`、`qmi_host`、`sta_host`、`dp_host`、`ba_host`）+ `wifi-flow-audit.py` + `wifi-boot81-fwlog-audit.py --selftest --check` 全通过**。
+- [`tools/wifi-fwlog-decode.py`](../tools/wifi-fwlog-decode.py)：实现 `Data20.msc`（解析全两段版本 `0x10018568`/`0x11038136`、共 `15,007` 条含 `13,503` ROM 词条）与 `WMI 0x1d011` `wlan_diag_data` 二进制子记录解码，`--selftest --check`（校验实机 `boot81b-wifi.log` `24` 条头均命中 `CONFIG_VERSION` / `CONFIG_BUILD_ID`、`--out` 拒写仓内 `rc=2`）PASS。
+
+### 65.2 干净独立 worktree 持久化 KC 与 Boot 82 纯离线镜像包（已证实）
+
+- **持久化 KC（来自提交 `3f1584a` 干净独立 worktree `.wt-boot82`，构完已移除 worktree）**：
+  - `../muyu-build/boot82-fwlog-full-offline/kernelcollection-persistent.bin`（`112541696` bytes，SHA-256 `baaf8e368bdc8a2cd28adee4a05c6e49ac8f13b6d486475d83b54e7c336903dc`）；`78 entries and 321 private segments; all requested bundles present`、`0 problem slots`、`PianoWifi` (`871` pointers)、`PianoWifiEthernet` (`1675` pointers)。
+- **离线 Boot 82 镜像包（`../muyu-build/boot82-fwlog-full/image/`，`piano-wifi-fwlog=7`，`shasum -a 256 -c` 全 `OK`）**：
+
+| 工件 | 大小（bytes） | SHA-256 | 说明 |
+| :--- | ---: | :--- | :--- |
+| `esp.img` | `1,073,741,824` | `c956ffb93a49f9bc7042e677c3e93e1ec299e72d550574ae347e6d3755908d51` | 内含新 `BOOT.BIN` + `piano-wifi-fwlog=7` |
+| `esp.simg` | `201,330,524` | `66c048b99d6941a953c727a9983d5f0f326c19f058b447b3a42db24642beffbd` | 稀疏烧录镜像（反解哈希与 `esp.img` 一致） |
+| `BOOT.BIN` | `198,874,756` | `4c3b9689c9b37d29ec2b65f1b5517cf37827e95215e497290b4108fdb991bc23` | `KC=baaf8e36...`、`ADT=75296`、`seed=85805360` |
+| `boot-esp-persistent.img` / `boot-args.txt` | `3,633,152` / `1,591` | `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899` / `74051ad735d3df0e00ca619627c402382769810e77b73a321de71eefbdf0ef92` | 与前序 Boot 一致的持久启动镜像与参数 |
+
+- **已证实**：栈安全 bit 2 全量捕获、`14/14` 主机单测 + `5/5` ASan/UBSan、`Data20.msc` + `boot81b` 头解码、`3f1584a` 干净 KC 与 Boot 82 镜像校验全部离线证实。
+- **待实机判定（推断/仍未知）**：Boot 82 实机捕获的完整 `0x1d011` `tlv=0x11` 二进制流经 `Data20.msc` 解码后会报出何种 Q6 运行期内部消息，须待用户明确授权后刷入验证。
+
+```sh
+python3 tools/wifi-fwlog-decode.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/fwlog-decode-boot81b.json
+```
