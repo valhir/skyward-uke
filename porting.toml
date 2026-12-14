@@ -2386,6 +2386,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot84_0db6_offline_closure"
+title = "WCN7850 Pure-Offline Closure of Boot 84 Deltas: 0xe0903070 0x0db6, Boot 77 0xe0903084 & 0xe0906014=0x6 (docs/WIFI-QWZ-RXDMA.md §74)"
+category = "wifi"
+status = "verified"
+verification_level = "host-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "100% pure-offline analysis (zero adb, zero fastboot, zero run.zsh, zero C++/KC/ESP changes) verified via tools/wifi-boot84-0db6-offline-xref.py --selftest --check.",
+  "Corrected Hexagon VLIW packet semantics in whalEnableInterrupts (0x01363b8c..94): { r7 = #0x54; memw(r9) |= r7 } ORs old r7 (0x1/0x8) into 0xe0903070 (explaining Boot 84's 0x00000009) and writes new r7=0x54 into 0xe0906078/9078.",
+  "Closed 0x0db6 (0x00000dbf ^ 0x00000009) and 0xe0903084=0x7fff as paired UMAC/DMAC error+panic interrupt handlers ([0x0141a828]=0x014be7ec ISR slot 0xc, [0x0141a82c]=0x014be69c enable, 0x014bee18 disable, gated by PM 0x013647c4 -> 0x01364748), eliminating 0xe0903070=0x9, 0xe0903084=0, and PMM sleep flag 0xe0906014=0 (0x01364e48 _whal_pmm_wlan_pwr_seq_sleep_cmn___RAM) as causes of dst0 IRQ silence or rx1_tp=rx3_tp=0.",
+]
+evidence = [
+  "python3 tools/wifi-boot84-0db6-offline-xref.py --selftest --check PASS (boot84_903070=0x9, r2=0xdbf, err_delta=0x0db6, 903084=(0x0 vs 0x7fff), 6014_and=0x6; --out inside repo rc=2).",
+  "tools/wifi-boot84-dmac3070-compare.py & tools/wifi-dmac3070-slptmr-offline-xref.py --selftest --check PASS.",
+  "docs/WIFI-QWZ-RXDMA.md (§74)",
+  "README-WIFI.md (item 60)",
+]
+blockers = [
+  "DMAC_M0 non-idle state after scan (0xe0906020 bit24=0, 6030=2, 6034=0xe000, 603c=2) and HyperOS PMK8550 GPIO3 (0x0ba) live register baseline vs macOS mode=00 src=00 out=01 en=80 remain to be explained.",
+]
+next_action = [
+  "Compare HyperOS PMK8550 GPIO3 (0x0ba) live config zero-reboot or trace why DMAC_M0 stays non-idle (6030=2/6034=0xe000/603c=2) and rx1/rx3 TP writeback stays 0.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

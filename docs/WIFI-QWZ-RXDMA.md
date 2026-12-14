@@ -2648,3 +2648,22 @@ python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check \
   --log ../muyu-private-dump/boot84-wifi.log \
   --out /Users/yujiale/muyu-private-dump/boot84-dmac3070-compare.json
 ```
+
+## 74. 纯离线闭环 Boot 84 实机差值：`0xe0903070` 的 `0x0db6`、Boot 77 `0xe0903084` 与 `0xe0906014=0x6` 归因（host-verified，2026-12-14）
+
+在 `100%` 纯离线条件下（零 `adb`、零 `fastboot`、零 C++/KC/ESP 改动），新增 [`tools/wifi-boot84-0db6-offline-xref.py`](../tools/wifi-boot84-0db6-offline-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`），反汇编 `amss20.bin` 彻底闭环 Boot 84 测得的全部 `3` 处寄存器差值：
+
+1. **修正 `whalEnableInterrupts` Hexagon VLIW 语义（解释 Boot 84 `0xe0903070 == 0x9`）**：
+   - `0x01363b8c..0x01363b94` 为同一 VLIW 指令包：`{ r7 = #0x54; memw(r9+#0x0) |= r7 }` 随后 `{ memw(r6+#0x0) |= r7 }`。
+   - 因此 `0xe0903070`（`r9`）实际或入的是**旧 `r7`**（MAC0 为 `0x1`、MAC1 为 `0x8`，合计 **`0x00000009`**），而新值 **`0x54`** 仅写入 `0xe0906078`/`0xe0909078`（`r6`）。`Boot 84` 实机读数 `0x00000009` 正是 `whalEnableInterrupts` 在正常未进 UMAC 错误使能前/后（PM 关断）的预期值。
+2. **`0x0db6`（`0x00000dbf ^ 0x00000009`）与 `0xe0903084 = 0x7fff` 完全闭环为 UMAC 错误/Panic 中断**：
+   - `seg10` 虚表 `[0x0141a828] = 0x014be7ec`（错误/Panic ISR，于槽位 `0xc` 处理 `and(r17,##0xdbf)` 与 `and(r17,##0xdb6)`）及 `[0x0141a82c] = 0x014be69c`（错误使能）：`0x014be69c` 向 `0xe0903030`/`0xe0903070` 置入 **`0x0db6`**，并向 **`0xe0903084`** 与 `clkobj[0]`（`[0x014052a0]`）写入 **`0x7fff`**（对平 Android H2 `h_903080.bin[1] == 0x7fff`）。
+   - 配对关断函数 `0x014bee18` 以 `0x0db6`/`~0x0db6` 清零 `0xe0903070`、`0xe0903084` 与 `clkobj[0]`（对平 Boot 77 `u_3080[1] == 0x0` 及 Boot 84 `0xe0903070 == 0x9`），受 `[0x0141ce18] = 0x013647c4 -> 0x01364748` PM 门控调用——**正式排除 `0xe0903070` 缺 `0x0db6` 与 `0xe0903084 = 0` 为 `dst0` 中断静默或 `rx1_tp=rx3_tp=0` 病因**。
+3. **`0xe0906014 = 0x6` 闭环为 PMM 休眠序列标志**：
+   - `[0x0141ce48] = 0x01364e48`（引用 `0x01a4a74e` `"_whal_pmm_wlan_pwr_seq_sleep_cmn___RAM"`）在 `0x01364f94..fa4` 向 `0xe0906014`（MAC1 `+0x3000`）置入 **`0x6`**，解释运行期有 PM/WoW 休眠循环的 Android 读得 `0x6` 而冷启未眠的 macOS 读得 `0x0`。
+- **仍未知 / 下一步收敛方向**：Boot 84 全 `UMAC`/`DMAC_CMN` 中断差异已全部闭环排除；实机仍待排查的两条物理主线仅为：(1) 扫描收帧后 `DMAC_M0` 为何持续非空闲（`6020=0x02850cd0 bit24=0`、`6030=2/6034=0xe000/603c=2`、`dst0_hp=0x88/tp=0x60` 滞留 `2` 帧）及 Q6 `rx1`/`rx3` `tp_addr` 未写回的硬件原因；(2) `PMK8550` GPIO 3（`0x0ba` `alt_sleep_clk`、`owner EE 0`）与 `SLP_TMR=0` 在 HyperOS 零重启下的实际寄存器对照，以及 `SLP_TMR=0` 是否间接阻止扫描期内正常中断/休眠状态机。
+
+```sh
+python3 tools/wifi-boot84-0db6-offline-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/boot84-0db6-offline-xref.json
+```
