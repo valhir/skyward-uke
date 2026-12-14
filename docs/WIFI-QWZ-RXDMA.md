@@ -2574,3 +2574,34 @@ python3 tools/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
 python3 tools/wifi-dmac3070-slptmr-offline-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/dmac3070-slptmr-offline-xref.json
 ```
+
+## 72. 纯离线筹备 Boot 84：默认关闭只读 R2 `DMAC_CMN`/`SLP_TMR` `q6peek` bit 2 与 `PMK8550` GPIO 3 SPMI 探针、`14/14` 单测、`5/5` ASan 及离线 KC/镜像（host-verified，2026-12-14）
+
+在 `100%` 纯离线约束下（零 `adb`、零 `fastboot`、零 `run.zsh`，`macos_esp` 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 原封不动，不触碰任何无关脏文件），完成 **Boot 84** 默认关闭只读诊断代码、主机测试、比对脚本与干净独立 worktree 持久化 KC / 离线镜像构建。
+
+### 72.1 默认关闭只读诊断扩展与主机测试（本地提交 `3768383`）
+
+- [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h)：新增 `kQ6PeekR2Specs[8]`（`220 B`，`mem_type=0x0c` HWIO 只读 QMI `0x0030`，门控于 `piano-wifi-q6peek` bit 2 = `0x4`），1:1 对齐 Android 候选 R2：`h_903030`（`4 B`）、`h_903070`（`4 B` `DMAC_CMN` 总中断使能）、`h_906000`（`64 B` `DMAC_M0` 空闲位 `0xe0906020`）、`h_906040`（`64 B` `D_ISR_RX_OK`/`D_IMR_RX_OK`）、`h_909040`（`64 B` MAC1 镜像）、`h_b51030`（`8 B` `GLOTIM`）、`h_b9001c`（`4 B`）与 `h_b900a8`（`8 B` `SLP_TMR_VAL`）。
+- [`WifiSurvey.h`](../drivers/soc/wifi/PianoWifi/WifiSurvey.h) 与 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增 `kPmk8550GpioPins[4]`（`SID 0` 页 `0xb8..0xbb`，含 `pmk8550_gpio3` = `PPID 0x0ba` `alt_sleep_clk`）与 `surveyPmk8550Gpios`（严守 `kOpExtReadL` 只读、`piano_wcn_pmu_lock` 持锁运行）；`gArgs.q6peek` 保持默认 `0`，仅当 `gArgs.q6peek & 4u` 时在 `reportPmic()` 读 PMIC GPIO 且在 `dumpQ6Peek()` 各阶段读 `8` 块并输出 `r2_summary` 后调用 `noteDrain()`。
+- [`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 与 [`wifi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wifi_host.cpp)：新增 `kQ6PeekR2Specs` 长度/对齐/非重叠/220 B 约束断言及 `testPmk8550Gpios` 只读 SPMI 模型测试；实跑 **`14/14` 主机单测 + `5/5` ASan/UBSan**（`wmi`/`sta`/`dp`/`ba`/`qmi`，`UBSAN_OPTIONS=halt_on_error=1`）全数 `PASS`。
+- 新增 [`tools/wifi-boot84-dmac3070-compare.py`](../tools/wifi-boot84-dmac3070-compare.py)：`--selftest --check` PASS（`specs=8/8 bytes_per_stage=220 pmk_gpio3=0x0ba artifacts=kc=ab56b9df83cc`），对平 Android R2 `manifest.json`/`.bin`、`live-fdt.dts` 与离线产物，且 `--out` 指向仓内直接以 `rc=2` 拒绝；同步通过 `wifi-boot80-q6peek-h5-compare.py`、`wifi-dmac3070-slptmr-offline-xref.py`、`wifi-dmac-irq-slp-r2-xref.py` 与 `wifi-flow-audit.py`。
+
+### 72.2 干净独立 worktree 持久 KC 与 Boot 84 离线镜像（`.wt-boot84` 构建完毕已清理）
+
+- 在干净独立 detached worktree `.wt-boot84`（指向 `3768383`，使用隔离 APFS CoW 暂存避免干扰共享目录、构后立即移除且 `git worktree list` 仅余主库）编出持久 KC 与 `../muyu-build/boot84-dmac3070/image/`（`shasum -a 256 -c SHA256SUMS` 全 `OK`，相对 Boot 83 仅将 `piano-wifi-q6peek=1` 升为 `piano-wifi-q6peek=5`，保持 `piano-wifi-fwlog=7`、`dp-full23` 为 `0`）：
+
+| 工件 | 大小（bytes） | SHA-256 | 说明 |
+| :--- | ---: | :--- | :--- |
+| `kernelcollection-persistent.bin` | `112,541,696` | `ab56b9df83ccbe6a6b484d44b7928b43d2164a019c4428b033d5c7422ddaf80b` | `78` entries、`0 problem slots`、`PianoWifi` `879` ptrs |
+| `esp.img` | `1,073,741,824` | `4f61a7e7e494afaa12277fcbf3aa16926448815ad3a77ec744ee8adb6a1dac52` | `../muyu-build/boot84-dmac3070/image/` |
+| `esp.simg` | `201,330,524` | `8a986deec35d1ae5f4ed5840b83418cbfc1b0a22d7da4ed970bc801f1852313e` | 稀疏镜像（反解哈希与 `esp.img` 一致） |
+| `BOOT.BIN` | `198,874,756` | `879d0ea745818690ddd5cf54ad3198578993ee09a579b8063008cbd0f60dea11` | `KC=ab56b9df...`、`ADT=75296`、`seed=85805360` |
+| `boot-esp-persistent.img` / `boot-args.txt` | `3,633,152` / `1,591` | `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899` / `8e7c956d4248fa69049c095dd9b7ddc50bdeef96c6e6a8624e5c93bc20a503f3` | `piano-wifi-q6peek=5 piano-wifi-fwlog=7` |
+
+- **已证实**：Boot 84 只读诊断默认关闭、`14/14` 单测 + `5/5` ASan/UBSan + 全套审计、持久 KC（`0 problem slots`）与离线镜像包全部纯离线验真。
+- **待实机判定（推断/仍未知）**：macOS 运行期 `0xe0903070`（是否缺失 bit 0 / 偏离 Android `0x00000dbf`）、`0xe0906040..7f`/`9040..7f`、`0xe0b9001c/a8` 与 `PMK8550` GPIO 3（`0x0ba`）实时配置是否处于关断态，须待用户授权单次 **Boot 84**（`piano-wifi-q6peek=5`）实机采样后由 `--log` 解码核实。
+
+```sh
+python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/boot84-dmac3070-prep-check.json
+```

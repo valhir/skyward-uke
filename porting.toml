@@ -2335,6 +2335,32 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot84_dmac3070_offline_prep"
+title = "WCN7850 Boot 84 Pure-Offline Prep: Default-OFF Read-Only R2 DMAC_CMN/SLP_TMR q6peek Bit2 + PMK8550 GPIO3 SPMI Probe, 14/14 Host Tests, 5/5 ASan & Offline KC/Image (docs/WIFI-QWZ-RXDMA.md §72)"
+category = "wifi"
+status = "verified"
+verification_level = "host-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "100% pure-offline preparation (zero adb, zero fastboot, zero run.zsh, macos_esp unchanged at f5cb9e74..., unrelated workspace files untouched).",
+  "Local commit 3768383 added default-OFF read-only kQ6PeekR2Specs[8] (220 B: 0xe0903030/3070, 0xe0906000..7f, 0xe0909040..7f, 0xe0b51030, 0xe0b9001c/a8) in WifiDp.h, read-only SPMI kPmk8550GpioPins[4] / surveyPmk8550Gpios (SID 0 0xb8..0xbb, gpio3=0x0ba) in WifiSurvey.h, and (gArgs.q6peek & 4u) gating in PianoWifi.cpp + host tests in dp_host.cpp and wifi_host.cpp + tools/wifi-boot84-dmac3070-compare.py.",
+  "Built persistent KernelCollection from clean detached worktree .wt-boot84 (3768383, removed after build) into ../muyu-build/boot84-dmac3070-offline/kernelcollection-persistent.bin (112,541,696 B, SHA-256 ab56b9df83ccbe6a6b484d44b7928b43d2164a019c4428b033d5c7422ddaf80b, 78 entries, 0 problem slots, PianoWifi 879 ptrs) and packed offline image ../muyu-build/boot84-dmac3070/image/ (esp.img SHA-256 4f61a7e7e494afaa12277fcbf3aa16926448815ad3a77ec744ee8adb6a1dac52, BOOT.BIN 879d0ea745818690ddd5cf54ad3198578993ee09a579b8063008cbd0f60dea11, piano-wifi-q6peek=5, piano-wifi-fwlog=7, dp-full23=0).",
+]
+evidence = [
+  "14/14 PianoWifi host unit tests + 5/5 ASan/UBSan (wmi/sta/dp/ba/qmi, UBSAN_OPTIONS=halt_on_error=1) PASS.",
+  "python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check PASS (specs=8/8, bytes=220, pmk_gpio3=0x0ba, kc=ab56b9df83cc; --out inside repo rc=2); wifi-boot80-q6peek-h5-compare.py, wifi-dmac3070-slptmr-offline-xref.py, wifi-dmac-irq-slp-r2-xref.py, wifi-flow-audit.py all PASS.",
+  "shasum -a 256 -c ../muyu-build/boot84-dmac3070/image/SHA256SUMS all OK (esp.simg sparse round-trip verified).",
+  "docs/WIFI-QWZ-RXDMA.md (§72)",
+  "README-WIFI.md (item 58)",
+]
+blockers = [
+  "Live macOS readings for 0xe0903070 (vs Android 0x00000dbf), 0xe0906040..7f, 0xe0b9001c/a8, and PMK8550 GPIO3 (0x0ba) await user authorization for a single controlled Boot 84 run (piano-wifi-q6peek=5).",
+]
+next_action = [
+  "Await user decision on whether to flash ../muyu-build/boot84-dmac3070/image/ for a single Boot 84 read-only capture and compare via python3 tools/wifi-boot84-dmac3070-compare.py --log <boot84-wifi.log>.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
