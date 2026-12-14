@@ -1152,6 +1152,17 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **扫描态、UMAC/H4 与 `q6peek` 对照**：`before-scan` H2+H3（`47/47` 零新增差异）与 H4（`257/287`，`30` 差）；被动扫描（`13 BSS / 24 帧`，`step 701` 无 AP 退出）`after-scan` `q6peek`（`3 ms`/`2 ms` `rc=0`）仍返回 `0x0147f308=0x14, rx0_tp=0x20, rx1_tp=0, rx3_tp=0, dst0_hp=0xc0`，`r2 @e0943000` 亦与 Boot 79 逐字一致——**正式排除“主机 DP 17 环 vs 23 环 / `CE4_SRC` `32` vs `256`”为 `rx1_tp=rx3_tp=0` 根因**。[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py) 与 [`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 全通过。
    - **回退验证**：已立即执行 `run.zsh restore`，`macos_esp` 恢复为测前 `usb-stage6-ir12-fix` 镜像（完整 SHA-256 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 实机核对一致），平板干净停在 Android `_a`（`sys.boot_completed=1`）。
 
+## Boot 81b（`piano-wifi-fwlog=3`：`sendIni=1` + Q6 `0x1d011` diag 捕获、`q6peek=1`）实机采样结果
+
+1. **单次受控测试、备份与恢复**：
+   - 同份 KC `354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb` 下刷入 `../muyu-build/boot81b-fwlog/image/esp.simg`（`esp.img` `f170159b20049fb23a21a43714640c1fb363f0b4f55c39e619dbb22e189b0fb4`，仅新增 `piano-wifi-fwlog=3`）。
+   - 私有日志：`../muyu-private-dump/boot81b-xnu.log`（`259,437 B`, `561c665f2640407d2c81c2fd21a3b827d2c536583321090306e2ae6c335804dc`）与 `boot81b-wifi.log`（`119,492 B`, `781c4a2e858322af2df51099cae7c64c5962dbe4a9201afb7dcf6ff964d05da0`）。
+   - 测后已立即执行 `run.zsh restore`，将 `macos_esp` 恢复至原 SHA-256 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`，平板回到 Android `_a`（`sys.boot_completed=1`）。
+
+2. **实机核心证实项（[`docs/WIFI-QWZ-RXDMA.md` 第 62 节](WIFI-QWZ-RXDMA.md#62-boot-81b-实机结果piano-wifi-fwlog3sendini1--q6-0x1d011-diag-有界捕获与-q6peek1device-verified2026-12-14)）**：
+   - **QMI `0x002f` INI 与 `0x1d011` diag 首次实机闭环**：Run 2 QMI 记录 `step 515: answer to 0x002f (transaction 27) after 2 ms: result 0 error 0 (accepted)`（`29 req / 29 rsp / 0 unexpected`）；扫描期间 `fwlog` 捕获 `29` 条 `0x1d011`（`42,716 B`，`range 5..29`，`tlv=0x11` 二进制 diag 载荷，`0` 条 `0x1d003`）。
+   - **`rx1_tp = rx3_tp = 0` 仍复现，排除 `sendIni=0` 单因**：被动扫描收 `14` 帧（`8 BSSs`）后 `after-scan` `q6peek`（`2–3 ms rc=0`）仍测得 `r2(rx1=0x34/0 rx0=0x2c/0 rx3=0x34/0 dst0=0x90/0x70)` 与 `tp(rx0=0x1c rx1=0 rx3=0 dst0_hp=0x90)`（本轮无匹配 AP 于 `step 701` 退出，[`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 解析 `scan ok`）。
+
 ## Boot 81a（`c19c4c0` MLO TLV `0x26` 修正 + `q6peek=1`、`fwlog=0`）实机采样结果
 
 1. **单次受控测试、备份与恢复**：

@@ -2253,3 +2253,34 @@ python3 tools/wifi-boot81-fwlog-audit.py --selftest --check \
 ```sh
 python3 tools/wifi-boot-matrix.py --check --min 76
 ```
+
+---
+
+## 62. Boot 81b 实机结果（`piano-wifi-fwlog=3`：`sendIni=1` + Q6 `0x1d011` diag 有界捕获与 `q6peek=1`，`device-verified`，2026-12-14）
+
+在用户授权后，使用 §60 构建的 [`boot81b-fwlog`](../../muyu-build/boot81b-fwlog/image/SHA256SUMS) 对平板执行单次受控 **Boot 81b** 实机测试（同份 KC `354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb`，在 Boot 81a 基础上仅开启 `piano-wifi-fwlog=3`，同时启用 bit 0 `sendIni=1` 与 bit 1 `captureFwlog`）。
+
+### 62.1 实机镜像校验、日志指纹与恢复核验（已证实）
+
+- **测前与刷机后 `macos_esp`**：测前平板 `macos_esp` 保持 `full-interactive`（`f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）；刷入 `boot81b` 后实机核对 `macos_esp == f170159b20049fb23a21a43714640c1fb363f0b4f55c39e619dbb22e189b0fb4`。
+- **捕获私有日志**：
+  - `../muyu-private-dump/boot81b-xnu.log`：`259,437` bytes，SHA-256 `561c665f2640407d2c81c2fd21a3b827d2c536583321090306e2ae6c335804dc`。
+  - `../muyu-private-dump/boot81b-wifi.log`：`119,492` bytes，SHA-256 `781c4a2e858322af2df51099cae7c64c5962dbe4a9201afb7dcf6ff964d05da0`。
+- **测后立即恢复**：立即执行 `run.zsh restore`，实机核对 `macos_esp` 完整恢复至 **`f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`**（Android `_a`，`sys.boot_completed=1`）。
+
+### 62.2 QMI INI (`0x002f`)、`fwlog` (`0x1d011`) 与 `q6peek` 对照（已证实）
+
+| 观测阶段 | 实测关键读数（`boot81b-wifi.log`） | 实机证实含义 |
+| :--- | :--- | :--- |
+| Level 5 QMI（`sendIni=1`） | `options: fwlog 0x3`；Run 2 `step 515: answer to 0x002f (transaction 27) after 2 ms: result 0 error 0 (accepted)`（`29 req / 29 rsp / 3 ind / 36 shadow / 0 unexpected`） | **QMI `0x002f` INI 下发被固件明确接受** |
+| `before-scan` | `r2(rx1=0x18/0 rx0=0x10/0 rx3=0x18/0 dst0=0/0)`, `tp(rx0=0 rx1=0 rx3=0 dst0_hp=0)`；`fwlog before-scan: total 0 (diag 0 dbg 0) bytes 0` | 扫描前零 `0x1d011`/`0x1d003` 事件 |
+| Level 6 扫描 & `fwlog` | `3` 信道扫描完成（`14` 管理帧 / `8 BSSs`）；WMI `events by identifier` 首次出现 **`0x1d011 x29`**；`fwlog after-scan: total 29 (diag 29 dbg 0) bytes 42716 range 5..29`（`tlv=0x11`、`1444..1484 B`、头 8 字恒为 `0 0 4 0x10018568 0 0x20004 0x132a6 0`） | **`sendIni=1` 成功打开 Q6 WMI diag 事件流**，头 `8` 字为二进制 `diag` 封装头（无 `0x1d003`） |
+| `after-scan` `q6peek` | `r2(rx1=0x34/0 rx0=0x2c/0 rx3=0x34/0 dst0=0x90/0x70)`、`tp @0x0147f300 = [0, 0, 0x14, 0x18, 0, 0, 0, 0]` 紧接着实得 `tp(rx0=0x1c rx1=0 rx3=0 dst0_hp=0x90)` | **开启 `sendIni=1` + `0x002f` 仍复现 `rx1_tp=rx3_tp=0` 与 `R2_TP=0`** |
+| Level 7 退出 | 本轮 `8 BSSs` 无匹配 AP，`step 701` 等待 `10009 ms` 后于 `FAILED at stage 718` 退出 | `tools/wifi-boot-matrix.py --check` 解析 `boot81b` 为 `scan ok`，无未解析日志 |
+
+- **已证实**：(1) `piano-wifi-fwlog=3` 在实机同步验证了 QMI `0x002f`（`accepted`）及有界 `fwlog` 环形捕获（`29` 条 `0x1d011`、共 `42,716 B`）；(2) **正式排除“`sendIni=0` 未发 QMI `0x002f` INI”作为 `rx1_tp=rx3_tp=0` 与 `R2_TP=0` 单因**。
+- **推断/仍未知**：主机侧已知静态/协议差与 `stockQmi`/`sendIni` 均已逐一排除；若不解析 `0x1d011` 后续 `1.4 KB` 二进制 diag 帧，唯一确定性根因定位入口为 **Android 零重启只读采集缺失的 Q6 ROM 代码段**（如 `0x01f2c348` 等 `amss28` 未入窗段）直读 `rx1`/`rx3` `tp_addr` 写回函数条件。
+
+```sh
+python3 tools/wifi-boot-matrix.py --check --min 76
+```

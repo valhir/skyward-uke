@@ -2117,6 +2117,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot81b_fwlog_live"
+name = "WCN7850 Boot 81b Live: piano-wifi-fwlog=3 (sendIni=1 QMI 0x002f + Bounded 0x1d011 Capture)"
+status = "device-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/WIFI-MUYU-FLOW.md",
+  "tools/wifi-boot-matrix.py",
+]
+findings = [
+  "Executed single controlled Boot 81b live test (../muyu-build/boot81b-fwlog, same KC 354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb, esp.img f170159b20049fb23a21a43714640c1fb363f0b4f55c39e619dbb22e189b0fb4, +piano-wifi-fwlog=3) and immediately restored macos_esp back to f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a.",
+  "Level 5 Run 2 QMI sent INI request 0x002f and received result 0 error 0 (accepted) in 2 ms (29 requests, 29 responses, 0 unexpected messages). During passive scan (3 channels, 14 management frames, 8 BSSs), bounded fwlog captured 29 WMI 0x1d011 diag events (42716 bytes total, range 5..29, binary diag tlv=0x11 headers 0/0/4/0x10018568/0/0x20004/0x132a6/0; 0x1d003 count = 0).",
+  "after-scan q6peek returned r2(rx1=0x34/0 rx0=0x2c/0 rx3=0x34/0 dst0=0x90/0x70) tp(rx0=0x1c rx1=0 rx3=0 dst0_hp=0x90), proving QMI 0x002f sendIni=1 is accepted by Q6 but still leaves rx1_tp=rx3_tp=0 and R2_TP=0 unchanged; Level 7 exited at step 701 (no matching AP in scan).",
+]
+evidence = [
+  "~/muyu-private-dump/boot81b-xnu.log (259437 bytes, SHA-256 561c665f2640407d2c81c2fd21a3b827d2c536583321090306e2ae6c335804dc) & ~/muyu-private-dump/boot81b-wifi.log (119492 bytes, SHA-256 781c4a2e858322af2df51099cae7c64c5962dbe4a9201afb7dcf6ff964d05da0).",
+  "python3 tools/wifi-boot-matrix.py --check PASS (boot81b parsed as scan ok, 0 unparsed logs).",
+  "Post-test run.zsh restore verified macos_esp == f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a (sys.boot_completed=1).",
+]
+next_action = [
+  "Both c19c4c0 fixed-MLO (Boot 81a) and sendIni=1 + 0x1d011 diag (Boot 81b) are now tested and eliminated as rx1_tp=rx3_tp=0 gates; next step is zero-reboot HyperOS read-only dump of uncaptured Q6 ROM regions (e.g. 0x01f2c348) to inspect the exact rx1/rx3 tp_addr writeback condition.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
