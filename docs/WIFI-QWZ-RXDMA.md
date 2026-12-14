@@ -2548,3 +2548,29 @@ python3 tools/wifi-boot83-fwlog-xref.py --selftest --check \
 python3 tools/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/android-dmac-irq-slp-r2-xref.json
 ```
+
+## 71. 纯离线闭环：0xe0903030/3070 DMAC_CMN 总控中断、SLP_TMR 全部 5 处固件引用与 cnss2/PMK8550 时钟契约（host-verified，2026-12-14）
+
+- **100% 纯离线**（零 `adb`、零 `fastboot`、零 `run.zsh`、未改任何 C++/驱动/KC/ESP 与无关脏文件）：新增 [`tools/wifi-dmac3070-slptmr-offline-xref.py`](../tools/wifi-dmac3070-slptmr-offline-xref.py)（`--selftest --check` 全过、`--out` 拒写仓内 `rc=2`），完成以下三项离线闭环：
+
+### 71.1 `0xe0903030` / `0xe0903070` 硬件身份与 `whalDisableInterrupts`（已证实）
+
+- 反汇编 Q6 ROM [`w_1c1eb00.bin`](../../muyu-private-dump/android-q6rom-f1-20261213/w_1c1eb00.bin) **`0x01c1ef04..0x01c1efcc`**（`whalDisableInterrupts`）：
+  - 以 `r5 = 0xe090b02f` 计算 `0xe0903030`（`#-0x7fff`）、`0xe0903070`（`#-0x7fbf`）、`0xe0906074`（`#-0x4fbb`）、`0xe0906078`（`#-0x4fb7`）。
+  - MAC0 关断使用 `combine(#0x1,#-0x2)`（`0xe0903030 |= 1` W1C 状态、`0xe0903070 &= ~1` 总使能）、MAC1 使用 `combine(#0x8,#-0x9)`（bit 3），并向 `0xe0906074` 写 `0x54`、清零 `0xe0906078`。
+  - 对照 Android R2 `0xe0903030 = 0x0`、**`0xe0903070 = 0x00000dbf`**（含 **bit 0 = 1** 与 **bit 3 = 1**），而 `whalEnableInterrupts`（`0x01363b90`）在 `0xe0903070` 仅或入 `0x54`（不含 bit 0/3）——使 `0xe0903070` 成为 macOS 尚未采测的重点目标。
+
+### 71.2 Boot 80 `u14` 证明 Q6 在 macOS 已执行 `0x01819fd0` 且全部 5 处 `SLP_TMR` 属 PMM（已证实）
+
+- **已排除 Q6 漏跑 `SLP_TMR` 初始化**：`amss20.bin` `0x01819fd0..0x0181a038` 同时置 `0xe0b9001c` bit 8、`0xe0140008 = 3`、`0xe0140240` bit 0 与 `0xe0ba0134` bit 3；而 Boot 80 `before-scan` `u14_0000`（`+0x08 = 0x00000003`）与 `u14_0200`（`+0x40 = 0x0000fdff`, bit 0=1）与 Android H5 全部 16+32 字 **0 差异**。这证明 Q6 在 macOS 上已执行 `0x01819fd0`，故 Boot 83 `0xe0b900a8 == 0` 指向芯片外部 `32.768 kHz` 睡眠时钟输入缺失。
+- **穷举全部 5 处 `0xe0b90080` 引用**：扫描 `amss20.bin` 所有可执行 `PT_LOAD` 段（`va >= 0x01300000`），精确命中 **5 处**：`0x013654c0`（`ROM #17055`）、`0x014c0248`、`0x014c1ae8`（`SLP_TMR_EXP`）、`0x014c2194`、`0x014c3820`（`ROM #16999 aon_pmm_sync_success`），全属 PMM/AON 同步与休眠定时，无一处直接门控 `rx1`/`rx3` `tp_addr` 或 `dst0` `D_ISR_RX_OK`。
+
+### 71.3 `cnss2.ko` 与 `PMK8550` 32.768 kHz 时钟 / PDC 契约（已证实 + 仍未知）
+
+- 反汇编 [`cnss2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko)：`cnss_set_xo_clk_gpio_state` 仅针对 `0x1103`（WCN7850 `0x1107` 跳过）；`cnss_get_sleep_clk_supported` 查找 `qcom,sleep-clk-support`，而 [`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,cnss-kiwi@b0000000` 不含该属性；`cnss_aop_pdc_reconfig` 通过 `qcom,qmp = <0x23>`（`aoss_qmp@c300000`）下发 11 项 `qcom,pdc_init_table`；32.768 kHz 外部时钟由 `pmk8550`（`SID 0`）`pinctrl@b800` 默认 `alt_sleep_clk_default`（`gpio3`, `func1`, `output-enable`，`PPID 0xba`）直接提供。
+- **仍未知**：macOS 上 `0xe0903070`（是否缺 bit 0 / 偏离 `0x0dbf`）、`0xe0906040..7f`、`0xe0b9001c/a8` 与 `PMK8550` GPIO 3（`0xba40..46`）的真实状态尚待单次只读采集确认。
+
+```sh
+python3 tools/wifi-dmac3070-slptmr-offline-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/dmac3070-slptmr-offline-xref.json
+```
