@@ -83,17 +83,27 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seed', type=Path, required=True)
     p.add_argument('--trust', type=Path, required=True)
-    p.add_argument('--bundle', type=Path, required=True)
+    p.add_argument('--bundle', type=Path, action='append', required=True,
+                   help='Bundle to copy into Library/GPUBundles (repeatable)')
     p.add_argument('--out-seed', type=Path, required=True)
     p.add_argument('--out-trust', type=Path, required=True)
     p.add_argument('--extra-bin', metavar='SRC:DEST', action='append', default=[])
+    p.add_argument('--publish-marker', metavar='NAME', action='append', default=[],
+                   help='Empty marker filename to create inside Library/GPUBundles (repeatable)')
+    p.add_argument('--remove-bundle', metavar='NAME', action='append', default=[],
+                   help='Bundle directory to remove from Library/GPUBundles before staging (repeatable)')
     args = p.parse_args()
 
-    bundle = args.bundle.resolve()
-    if not (bundle / 'Contents/Info.plist').is_file():
-        raise SystemExit(f'{bundle}: missing Contents/Info.plist')
+    for name in args.remove_bundle:
+        if '/' in name or not name:
+            raise SystemExit(f'Invalid --remove-bundle {name!r}')
 
-    hashes = [h for f in sorted(bundle.rglob('*')) if f.is_file() and (h := cdhash(f))]
+    bundles = [b.resolve() for b in args.bundle]
+    hashes = []
+    for bundle in bundles:
+        if not (bundle / 'Contents/Info.plist').is_file():
+            raise SystemExit(f'{bundle}: missing Contents/Info.plist')
+        hashes.extend(h for f in sorted(bundle.rglob('*')) if f.is_file() and (h := cdhash(f)))
     extras = []
     for spec in args.extra_bin:
         src_s, _, dst_s = spec.partition(':')
@@ -133,31 +143,44 @@ def main():
             try:
                 target = mount / GPU_BUNDLES
                 target.mkdir(parents=True, exist_ok=True)
-                dest_bundle = target / bundle.name
-                shutil.rmtree(dest_bundle, ignore_errors=True)
-                dest_bundle.mkdir(parents=True, exist_ok=True)
-                for src in sorted(bundle.rglob('*')):
-                    rel = src.relative_to(bundle)
-                    dst = dest_bundle / rel
-                    if src.is_symlink():
-                        os.symlink(os.readlink(src), dst)
-                    elif src.is_dir():
-                        dst.mkdir(parents=True, exist_ok=True)
-                        os.chmod(dst, 0o755)
-                    else:
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(src, dst)
-                        os.chmod(dst, 0o755 if os.access(src, os.X_OK) else 0o644)
-                subprocess.run(['xattr', '-cr', str(dest_bundle)], check=False)
+                st_lib = (mount / 'Library').stat()
+                for name in args.remove_bundle:
+                    shutil.rmtree(target / name, ignore_errors=True)
+                    print(f'removed bundle {name}')
+                for bundle in bundles:
+                    dest_bundle = target / bundle.name
+                    shutil.rmtree(dest_bundle, ignore_errors=True)
+                    dest_bundle.mkdir(parents=True, exist_ok=True)
+                    for src in sorted(bundle.rglob('*')):
+                        rel = src.relative_to(bundle)
+                        dst = dest_bundle / rel
+                        if src.is_symlink():
+                            os.symlink(os.readlink(src), dst)
+                        elif src.is_dir():
+                            dst.mkdir(parents=True, exist_ok=True)
+                            os.chmod(dst, 0o755)
+                        else:
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copyfile(src, dst)
+                            os.chmod(dst, 0o755 if os.access(src, os.X_OK) else 0o644)
+                    subprocess.run(['xattr', '-cr', str(dest_bundle)], check=False)
+                    info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+                    exe_name = info['CFBundleExecutable']
+                    st_b = (dest_bundle / 'Contents/MacOS' / exe_name).stat()
+                    print(f'staged {bundle.name} ({exe_name}) uid={st_b.st_uid} gid={st_b.st_gid} mode={oct(st_b.st_mode)} (Library uid={st_lib.st_uid})')
+                for marker_name in args.publish_marker:
+                    if '/' in marker_name or not marker_name:
+                        raise SystemExit(f'Invalid --publish-marker {marker_name!r}')
+                    marker = target / marker_name
+                    marker.write_bytes(b'')
+                    os.chmod(marker, 0o644)
+                    print(f'staged publish marker {marker.relative_to(mount)}')
                 for src, dst in extras:
                     dest_file = mount / dst
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src, dest_file)
                     os.chmod(dest_file, 0o755)
                     subprocess.run(['xattr', '-c', str(dest_file)], check=False)
-                st_lib = (mount / 'Library').stat()
-                st_b = (dest_bundle / 'Contents/MacOS/NativeAdrenoMetal').stat()
-                print(f'staged bundle uid={st_b.st_uid} gid={st_b.st_gid} mode={oct(st_b.st_mode)} (Library uid={st_lib.st_uid})')
             finally:
                 run('diskutil', 'unmount', mount, stdout=subprocess.DEVNULL)
         finally:

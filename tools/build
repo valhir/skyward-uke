@@ -761,10 +761,73 @@ def graphics(output, inputs):
     (output / 'graphics.inputs.sha256').write_text(key)
 
 
+def native_metal_v2(output, inputs):
+    if sys.platform != 'darwin':
+        raise SystemExit('native-metal-v2 target currently requires a macOS host with Xcode/Clang')
+    lock = tomllib.loads((REPO / 'pins/native-metal-v2.lock.toml').read_text())
+    nm_git = inputs / 'git/NativeMetal'
+    mesa_git = inputs / 'git/mesa-nativemetal'
+    sdk = inputs / 'MacOSX26.5.sdk'
+    for req in (nm_git, mesa_git, sdk):
+        if not req.exists():
+            raise SystemExit(f'Missing required input for native-metal-v2: {req}')
+
+    h = hashlib.sha256()
+    for p in [REPO / 'pins/native-metal-v2.lock.toml', REPO / 'tools/build-native-metal-v2.py',
+              REPO / 'userland/native-metal-v2/rust-pac-rewrite.py',
+              *sorted((REPO / 'userland/native-metal-v2/patches').glob('*'))]:
+        if p.is_file():
+            h.update(p.relative_to(REPO).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
+    key = h.hexdigest()
+
+    bundle_out = output / 'graphics/NativeAdrenoMetalV2.bundle'
+    stamp = output / 'native-metal-v2.inputs.sha256'
+    if stamp.is_file() and stamp.read_text() == key and (bundle_out / 'Contents/MacOS/NativeAdrenoMetalV2').is_file():
+        return bundle_out
+
+    nmv2_work = output / 'nmv2-work'
+    src_checkout = nmv2_work / 'src'
+    shutil.rmtree(src_checkout, ignore_errors=True)
+    nmv2_work.mkdir(parents=True, exist_ok=True)
+    run('git', 'clone', '--no-checkout', str(nm_git), str(src_checkout))
+    run('git', '-C', str(src_checkout), 'checkout', '-f', lock['nativemetal']['commit'])
+    for patch_rel in lock['nativemetal'].get('patches', []):
+        run('git', '-C', str(src_checkout), 'apply', str(REPO / patch_rel))
+
+    mesa_checkout = nmv2_work / 'mesa-src'
+    if not (mesa_checkout / 'meson.build').is_file():
+        shutil.rmtree(mesa_checkout, ignore_errors=True)
+        run('git', 'clone', '--no-checkout', str(mesa_git), str(mesa_checkout))
+        run('git', '-C', str(mesa_checkout), 'checkout', '-f', lock['mesa']['commit'])
+
+    venv_dir = output / '.venv'
+    if not (venv_dir / 'bin/python3').is_file():
+        py_ok = subprocess.run([sys.executable, '-c', 'import mako, yaml, packaging'], capture_output=True).returncode == 0
+        if not py_ok:
+            py_base = shutil.which('python3.11', path='/opt/homebrew/opt/python@3.11/bin:' + os.environ.get('PATH', '')) or sys.executable
+            run(py_base, '-m', 'venv', str(venv_dir))
+            run(str(venv_dir / 'bin/pip'), 'install', '--quiet', 'mako', 'pyyaml', 'packaging')
+
+    cmd = [
+        sys.executable, str(REPO / 'tools/build-native-metal-v2.py'),
+        '--src', str(src_checkout),
+        '--mesa-src', str(mesa_checkout),
+        '--out', str(output / 'graphics'),
+        '--work-dir', str(nmv2_work),
+        '--sdk', str(sdk),
+        '--pac-rewrite', str(REPO / lock['pac_rewrite']['local_copy']),
+    ]
+    if (venv_dir / 'bin/python3').is_file():
+        cmd += ['--venv-bin', str(venv_dir / 'bin')]
+    run(*cmd)
+    stamp.write_text(key)
+    return bundle_out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('target', choices=['image', 'firmware', 'kernel', 'collection', 'boot',
-                                           'metal', 'turnip-source', 'turnip', 'graphics'])
+                                           'metal', 'turnip-source', 'turnip', 'graphics', 'native-metal-v2'])
     parser.add_argument('--output', type=Path, required=True, help='external build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and caches')
     parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
@@ -806,6 +869,8 @@ def main():
         turnip(output, inputs)
     elif args.target == 'graphics':
         graphics(output, inputs)
+    elif args.target == 'native-metal-v2':
+        native_metal_v2(output, inputs)
     elif args.target == 'kernel':
         ensure_kernel(output, inputs)
     elif args.target == 'collection':

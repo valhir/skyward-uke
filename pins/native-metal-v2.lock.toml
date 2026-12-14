@@ -1,0 +1,25 @@
+# Upstream pins for NativeMetal V2 (zero-Vulkan Apple AIR -> Mesa NIR -> Adreno IR3 -> PM4)
+# Ported for Xiaomi Pad 7 Pro (muyu, SM8635, Adreno 735, chip_id = 0x43030b00 / Mesa FD735).
+
+[nativemetal]
+url = "https://github.com/UniXNU/NativeMetal.git"
+branch = "main"
+commit = "aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9"
+patches = ["userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch"]
+
+[nativemetal_reference]
+url = "https://github.com/Allenwdk/NativeMetal.git"
+branch = "feat/a735-bringup"
+commit = "d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d"
+notes = "Reference Adreno 732/735 (0x43030b00 / 1.5 MiB GMEM / CCU 0x17a000) silicon profile ported onto UniXNU/NativeMetal main."
+
+[mesa]
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+tree = "b72ff1eb2138026ed6aba524770899faabf7d7c8"
+pin_source = "manifests/mesa_pin.json"
+
+[pac_rewrite]
+source = "https://github.com/Allenwdk/UniXNU/blob/main/scripts/rust-pac-rewrite.py"
+local_copy = "userland/native-metal-v2/rust-pac-rewrite.py"
+flags = ["--retag-uuid"]

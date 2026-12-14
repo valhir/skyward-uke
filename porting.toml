@@ -714,8 +714,9 @@ findings = [
   "Device-verified 11 OPP frequencies: 1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255 MHz.",
   "Device-verified firmware archived: gen71100_gmu.bin (80,680 B, sha256 435c7bac... exact match to UniXNU-muyu), gen71100_sqe.fw (67,348 B, sha256 eee95622...), gen71100_zap.mbn (12,088 B, sha256 5cc22e4a...).",
   "cliffs GPUCC/GCC offsets are NOT SM8550/SM8650 compatible (e.g. gpu_cc_ahb_clk=0x90c8, gpu_cc_cx_gdsc=0x908c, gpu_cc_gx_gdsc=0x9034).",
+  "Offline-verified zero-Vulkan NativeMetal V2 track (UniXNU/NativeMetal aaaa1f9b + Adreno 735 0x43030b00 / Mesa FD735 85fda3b3, 1.5 MiB GMEM, CCU 0x17a000/0xc0000, arm64e PAC rewrite + 4 KiB CDHash 71ad8f53c2a5442306a2d8d99ff2e43f1c946252) alongside m2v+Turnip fallback toggled by muyu-gpu-metal=2 (docs/GPU-NATIVEMETAL-V2.md).",
 ]
-next_action = ["Use archived OS4.0.4.0 gen71100 firmware and 11-level OPP when enabling Adreno 735 Metal."]
+next_action = ["Boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img via volatile fastboot boot (muyu-gpu-metal=2) and capture WindowServer bring-up + drag telemetry before deciding persistent ESP deployment."]
 
 [[area]]
 id = "thermal_safety"

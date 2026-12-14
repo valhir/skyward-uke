@@ -411,11 +411,16 @@ bool AGXAccelerator::start(IOService *provider)
 {
     if (!IOAccelerator::start(provider))
         return false;
+    unsigned metalTrack = bootArg("muyu-gpu-metal", bootArg("sheng-gpu-metal", 1));
+    const char *pluginName = (metalTrack == 2) ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal";
+    if (metalTrack == 2)
+        setProperty("MetalPluginName", pluginName);
     setProperty("model", "Adreno 735");
     setProperty("NativeSandboxGrantProcess", "WindowServer");
     setProperty("NativeSandboxGrantAll", kOSBooleanTrue);
     registerService();
-    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName NativeAdrenoMetal)\n", provider->getName());
+    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName %s, track=%u)\n",
+          provider->getName(), pluginName, metalTrack);
     return true;
 }
 
