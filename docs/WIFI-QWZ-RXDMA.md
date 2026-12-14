@@ -2726,3 +2726,31 @@ python3 tools/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
 python3 tools/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/dmac-m0-6030-offline-xref.json
 ```
+
+## 77. 纯离线深挖：`HAL_SRNG` / `rx_suspend_resume_msg` 写回闭环、`rx0` vs `rx1/rx3` 8 轮实机规律与 Android H2 活态 `DMAC_M1` 对照（host-verified，2026-12-14）
+
+在 `100%` 纯离线条件下（零 `adb`、零 `fastboot`、零 C++/KC/ESP 改动），新增 [`tools/wifi-rx-tp-writeback-offline-xref.py`](../tools/wifi-rx-tp-writeback-offline-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`），深入闭合软件写回路径、全 `24` 份 Android 与 `8` 轮 macOS 实机指针规律以及 Android H2 活态对照：
+
+| 对比维度 | Android H2 MAC0（闲态） | Android H2 **MAC1（活态）** | macOS Boot 80 `before-scan`（收 `2` 帧） | macOS Boot 84 `after-scan`（收 `17` 帧） |
+| :--- | :--- | :--- | :--- | :--- |
+| `s_tp_area`（`rx0/rx1/rx3/dst0_hp`） | `0a / 0a / 0a / 28` | **`20 / 20 / 20 / 80`** | `00 / 00 / 00 / 10` | `18 / 00 / 00 / 88` |
+| `DMAC_IDLE`（`6020` / `9020`） | `0x03850cf1` | **`0x02850cd0`** | `0x02850cd0` | `0x02850cd0` |
+| `6030/34/3c`（`9030/34/3c`） | `0 / 0 / 0` | **`0 / 0 / 0`**（无置位） | `0x2 / 0xe000 / 0x2` | `0x2 / 0xe000 / 0x2` |
+| `rx0/1/3 R0_RING_MISC` | `0x000080c0` | `0x000080c0` | **`0x00008040`** | **`0x00008040`** |
+
+1. **`HAL_SRNG` 软件只读闭环与 `R0_RING_MISC`（bit 6/7/15/`LOOP_CNT`）**：
+   - 核实 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) `HAL_SRNG` 虚表 `0x0141d000..dc` 与 `w_e54800.bin`：`hal_srng_access_start`（`0x01e553b8`）仅读 `*(srng->tp_addr)`，`hal_srng_access_end`（`0x01e55200`）仅写 `R2_HP`；**仅** `hal_srng_advance_tp`（`0x01e5582c`, `[0x0141d078]`）与 `hal_srng_rewind_tp`（`0x01e55908`, `[0x0141d07c]`）写回 `*(srng->tp_addr)` 与 `R2_TP`，而全部 `8` 个 `WAL RX` ROM 窗对其调用数为 **`0`**（同时 `w_c00c00.bin` 在 `line#845` 前仅调用 `0x1e553ac/5d70/5408/5564`）。
+   - `amss20.bin` `0x014c602c..0x014c6174`（`[0x0141d0a0]/[0x0141d080]`）置 bit 15、开关 bit 6（`SRNG_ENABLE`）并轮询 bit 7（`SRNG_IS_IDLE`, `#0x28` 次）；`dst0 R0_RING_MISC` `LOOP_CNT`（`bits[25:22]`）在 Boot 84 从 `0x000080c0`（`0`）进至 `0x004080c0`（`1`），Android `h_r0_dst0m0`/`m1` 分别为 `0x028080c0`（`10`）与 `0x01c080c0`（`7`）。
+2. **`rx_suspend_resume_msg` 延迟排水路径闭环（`w_1c4b000.bin` + `w_c4c000.bin`）**：
+   - `0x01c4be44` 检查 `rx_ctxt->+0x614/+0x34c/+0x2d4`（`0x1e550f4`/`0x1e5504c`）；`0x01c4bf70..bfbc` 读 `rx0 R2_HP/TP` 并打 `0xf2012cb0`（`rx_suspend_resume_msg`）；`w_c4c000.bin` 于 `0x01c4c040` 调 `0x1e535a8` W1C 清 `0xe0906074`，依次执行 `0x1c4be44` -> `0x1c4cdc4/cf2c/e7bc`（排空）与 `0x1c017cc/1d2c`（复环补填）。
+3. **全 `24` 份 Android 与 `8` 轮 macOS 实机定量定律**：
+   - Android `4` 组 `10/10` 连续跃迁严守 **`Δrx1 == Δrx3 == Δ(dst0/4) (mod 0x40)`**（同时 `ping_01->02` 实证 `Δrx0=0x20 > Δ(dst0/4)=0x04`）。
+   - macOS 全 `8/8` 轮 `q6peek`（`boot79/79b/80/81a/81b/82/83/84`）扫后严守 **`rx0_tp == (rx0_hp - 0x10) & 0x3f == dst0_tp/4`**（且 `Boot 80` 扫前 `rx0_hp=0x10 -> rx0_tp=0` 验证预取深度 `0x10`），而 `rx1_hp == rx3_hp >= 0x30`（远超 `0x18` 预取深度）下 **`rx1_tp == rx3_tp == 0` 且全 `R2_TP == 0`**。
+
+- **已证实**：(1) 协议/软件层对 `rx1`/`rx3` `tp_addr` 写回已全排查闭环，`rx1`/`rx3` 缺失回写发生于硬件侧且与 `rx0` 正常消费/写回并存；(2) Android H2 活态 `DMAC_M1`（`0x02850cd0`）下 `9030=9034=903c=0` 与 `misc=0x80c0`，与 macOS 活态 `DMAC_M0` 形成直接硬对比。
+- **推断 / 仍未知**：纯离线静态边界已基本触顶；`macOS` 尚未采集 `dst0 R0 (+0x24/+0x28/+0x2c)` 与 `WBM2RXDMA_LINK R0`，且 `PMK8550` GPIO 3（`32.768 kHz`）与上述硬件差集是否关联需下一步零重启采数或受控实机 A/B 验证。
+
+```sh
+python3 tools/wifi-rx-tp-writeback-offline-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/rx-tp-writeback-offline-xref.json
+```
