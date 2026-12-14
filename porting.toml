@@ -2549,6 +2549,20 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_pmk_clk_default_l7_audit"
+title = "WCN7850 default PMK8550 32.768 kHz GPIO 3 bring-up & pure-offline Level 7 join-path audit"
+status = "host_verified"
+evidence = [
+  "Promoted PMK8550 GPIO 3 func1 (32.768 kHz alt_sleep_clk) configuration to default Level 2+ initialization (piano-wifi-pmk-sleep-clk=0 opt-out) in WifiSurvey.h and PianoWifi.cpp while keeping Level 1 reportPmic() strictly read-only and debug peek/diag knobs default 0.",
+  "Added pmk8550SleepClkConfigured() idempotent fast-path (writesDone=0, why='already configured') and moved execution to ensurePmk8550SleepClk() under piano_wcn_pmu_lock right before powerUp() in both runCalPass() and runPass(); extended wifi_host.cpp unit tests.",
+  "Added pure-offline tools/wifi-l7-join-audit.py verifying Level 7 order (qwzOrder=false) and 8/10 WMI TLV payload byte lengths exact against Android kprobe_cold_init.txt & qca_cld3_kiwi_v2.ko, while logging 2 Kiwi v2 trailing-word watch-items (VDEV_UP 0x5005 36 B vs 40 B, PEER_ASSOC 0x6005 248 B fixed vs 252 B / 428 B stock).",
+  "Verified 14/14 C++ host unit tests + 6/6 ASan/UBSan suites (wmi/sta/dp/ba/qmi/wifi) + wifi-l7-join-audit.py + wifi-boot85-prep-compare.py (--check-boot85b) + wifi-flow-audit.py all PASS offline; documented in docs/WIFI-QWZ-RXDMA.md section 81 and README-WIFI.md item 67.",
+]
+next_action = [
+  "Build clean KC offline and prepare user-authorized single-run Level 7 real association + EAPOL/DHCP/data verification plan with immediate macos_esp restore.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

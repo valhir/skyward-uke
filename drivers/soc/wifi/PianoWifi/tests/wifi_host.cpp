@@ -454,17 +454,24 @@ static void testPmk8550SleepClk()
   for (unsigned i = 0; i < kPmk8550SleepClkWriteCount; ++i)
     CHECK(log[i].reg == kPmk8550SleepClkWrites[i].reg && log[i].val == kPmk8550SleepClkWrites[i].val);
 
+  // 1b. Idempotent already-configured fast-path: issues zero writes.
+  unsigned badWrites = 0;
+  auto wrNoop = [&](int, uint8_t, uint8_t, uint32_t *) -> bool {
+    ++badWrites;
+    return true;
+  };
+  Pmk8550SleepClkResult rAgain;
+  unsigned cAgain = 0;
+  configurePmk8550SleepClk(m.io(), spmiArbiter(m.io()), wrNoop, rAgain, &cAgain);
+  CHECK(rAgain.ok && rAgain.writesDone == 0u && badWrites == 0u && std::strcmp(rAgain.why, "already configured") == 0);
+  CHECK(rAgain.after.regs40[0] == 0x01u && rAgain.after.regs40[4] == 0x02u && rAgain.after.regs40[6] == 0x80u);
+
   // 2. Safety refusals: wrong owner or wrong subtype must issue zero writes.
   Arb badOwner;
   const uint32_t badApid = badOwner.next;
   badOwner.place(0x0ba, 0x10, 0x12);
   badOwner.cnfg[4u * badApid] = 4u;
   badOwner.reg(0x0ba, 0x08, 0x80);
-  unsigned badWrites = 0;
-  auto wrNoop = [&](int, uint8_t, uint8_t, uint32_t *) -> bool {
-    ++badWrites;
-    return true;
-  };
   Pmk8550SleepClkResult rOwner;
   unsigned c2 = 0;
   configurePmk8550SleepClk(badOwner.io(), spmiArbiter(badOwner.io()), wrNoop, rOwner, &c2);
@@ -477,7 +484,10 @@ static void testPmk8550SleepClk()
   configurePmk8550SleepClk(badSubtype.io(), spmiArbiter(badSubtype.io()), wrNoop, rSub, &c2);
   CHECK(!rSub.ok && rSub.writesDone == 0u && badWrites == 0u);
 
-  // 3. Abort early on SPMI write error.
+  // 3. Abort early on SPMI write error (reset registers to unconfigured state first).
+  m.reg(0x0ba, 0x40, 0x00);
+  m.reg(0x0ba, 0x42, 0x04);
+  m.reg(0x0ba, 0x44, 0x00);
   unsigned countErr = 0;
   auto wrFail2 = [&](int, uint8_t, uint8_t, uint32_t *st) -> bool {
     if (++countErr == 2u) {

@@ -380,7 +380,7 @@ inline void surveyPmk8550Gpios(const Io &io, const Arbiter &a, PmicPeripheral (&
   }
 }
 
-// Opt-in (piano-wifi-pmk-sleep-clk=1) configuration of PMK8550 GPIO 3 (SID 0, page 0x0ba, alt_sleep_clk 32.768 kHz).
+// Default Level 2+ (piano-wifi-pmk-sleep-clk=0 opt-out) configuration of PMK8550 GPIO 3 (SID 0, page 0x0ba, alt_sleep_clk 32.768 kHz).
 // Register values match Linux drivers/pinctrl/qcom/pinctrl-spmi-gpio.c (GPIO_LV_VIN2 subtype 0x12) + live-fdt.dts
 // alt_sleep_clk_default: bias-disable, power-source=0, output-enable, function="func1", MASTER_EN=1.
 inline constexpr uint64_t kSpmiChnl = 0x0c500000ULL;
@@ -413,6 +413,12 @@ struct Pmk8550SleepClkResult {
   PmicPeripheral after;
 };
 
+inline bool pmk8550SleepClkConfigured(const PmicPeripheral &p)
+{
+  return p.read && p.result == ReadResult::ok && p.regs40[0] == 0x01u && p.regs40[1] == 0x00u &&
+         p.regs40[2] == 0x05u && p.regs40[4] == 0x02u && p.regs40[6] == 0x80u;
+}
+
 template <class WriteByte>
 inline void configurePmk8550SleepClk(const Io &io, const Arbiter &a, WriteByte writeByte,
                                      Pmk8550SleepClkResult &out, unsigned *commands,
@@ -436,6 +442,12 @@ inline void configurePmk8550SleepClk(const Io &io, const Arbiter &a, WriteByte w
     out.why = "unexpected gpio3 type/subtype";
     return;
   }
+  if (pmk8550SleepClkConfigured(out.before)) {
+    out.after = out.before;
+    out.why = "already configured";
+    out.ok = true;
+    return;
+  }
   for (unsigned i = 0; i < kPmk8550SleepClkWriteCount; ++i) {
     uint32_t st = 0;
     if (!writeByte(out.before.apid, kPmk8550SleepClkWrites[i].reg, kPmk8550SleepClkWrites[i].val, &st)) {
@@ -447,9 +459,7 @@ inline void configurePmk8550SleepClk(const Io &io, const Arbiter &a, WriteByte w
     ++out.writesDone;
   }
   pmicRead(io, a, kPmk8550Gpio3Sid, kPmk8550Gpio3Page, out.after, true, commands, unstable);
-  if (!out.after.read || out.after.result != ReadResult::ok || out.after.regs40[0] != 0x01u ||
-      out.after.regs40[1] != 0x00u || out.after.regs40[2] != 0x05u || out.after.regs40[4] != 0x02u ||
-      out.after.regs40[6] != 0x80u) {
+  if (!pmk8550SleepClkConfigured(out.after)) {
     out.why = "readback mismatch";
     return;
   }

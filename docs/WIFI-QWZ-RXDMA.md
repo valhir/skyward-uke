@@ -2833,3 +2833,33 @@ python3 tools/wifi-boot85-prep-compare.py --selftest --check --check-boot85b \
   --log ../muyu-private-dump/boot85b-wifi.log \
   --out /Users/yujiale/muyu-private-dump/boot85b-compare.json
 ```
+
+---
+
+## 81. 纯离线将 `PMK8550` 32.768 kHz 时钟修复并入默认初始化，并完成 Level 7 入网路径对平审计（host-verified，2026-12-14）
+
+在 Boot 85B 实机确认根因后，100% 纯离线（零 `adb`、零 `fastboot`、零实机刷机、零 `git push`）完成两项收口工作：将 **`PMK8550` GPIO 3 `func1`（`32.768 kHz` `alt_sleep_clk`）** 提升为 Level 2+ 默认初始化并保住 Level 1 只读零写语义，同时对照原厂 Android `kprobe_cold_init.txt` 与 `qca_cld3_kiwi_v2.ko` 核查全套 Level 7 关联命令、时序与交接开关。
+
+1. **`PMK8550` 32.768 kHz 修复并入默认 Level 2+ 上电流程**：
+   - **默认开启 + 显式退回开关**：[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 将 `gArgs.pmkSleepClk` 默认值由 `0` 改为 **`1`**（`bootArg("piano-wifi-pmk-sleep-clk", 1) != 0`；保留 `=0` 作纯 A/B 退回），同时维持所有调试采数参数（`q6peek` / `rxdmadiag` / `q6dump` / `fwlog` / `dpFull23`）默认 **`0`**。
+   - **保住 Level 1 只读零写入契约**：将该配置从 Level 1 `reportPmic()` 迁出至独立辅助函数 **`ensurePmk8550SleepClk(stageName)`**，并在 Level 2 校准流 **`runCalPass()`** 与常规流 **`runPass()`**（持 `piano_wcn_pmu_lock(&gWcn.rails, 1)` 且紧邻 `powerUp()` 前）调用——Level 1（`piano-wifi=1 piano-wifi-spmi=1`）维持 `0 other stores`。
+   - **幂等快路径（`already configured`）**：[`WifiSurvey.h`](../drivers/soc/wifi/PianoWifi/WifiSurvey.h) 新增 `pmk8550SleepClkConfigured()` 辅助函数。若 `before` 回读已匹配目标值（`mode=01 vin=00 pull=05 src=02 en=80`），`configurePmk8550SleepClk()` 直接返回 `ok=true, writesDone=0, why="already configured"`，避免冷校 Pass 1 → 任务 Pass 2 或重复重启多次触发无谓 SPMI 写；若 `!ok` 仅记日志不阻断非目标板流程。[`wifi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wifi_host.cpp) 新增 `1b` 幂等快路径测试并重置失败路径前置状态。
+2. **Level 7 入网路径纯离线对平审计（[`tools/wifi-l7-join-audit.py`](../tools/wifi-l7-join-audit.py)）**：
+   - **默认状态机时序与 Android Mission 1:1 一致**：[`WifiSta.h`](../drivers/soc/wifi/PianoWifi/WifiSta.h) 默认 `qwzOrder = false`，按 `PEER_CREATE (0x6001)` -> `PEER_PARAM (0x6004)` -> `17x REO (0x6013)` ->（`0x1f3f` 可选 `0x5021`/`0x5019`）-> `VDEV_START (0x5003)` -> `MGMT_TX Auth/Assoc (0x7008)` -> `PEER_ASSOC (0x6005)` -> `VDEV_UP (0x5005)` -> `INSTALL_KEY (0x5009)` 推进，与 `kprobe_cold_init.txt` 冷启序列完全一致。
+   - **10 条 Level 7 WMI 线格式核查（`8/10` 逐字节相等，记下 `2` 处 Kiwi v2 尾字观察项）**：
+     - | WMI 命令 | 移植版 TLV 净荷 | Android `kprobe` / `.ko` | 对平判断 |
+     - | :--- | :--- | :--- | :--- |
+     - | `0x6001` `PEER_CREATE` / `0x6004` `PEER_PARAM` / `0x6013` `REO` (`x17`) | `32 B` / `24 B` / `40 B` | `32 B` / `24 B` / `40 B` | **精确相等** |
+     - | `0x5021` `NSS_CHAIN` / `0x5019` `AGGR_SIZE` (`x2`) / `0x5003` `VDEV_START` | `76 B` / `20 B` / `180 B` | `76 B` / `20 B` / `180 B` | **精确相等** |
+     - | `0x7008` `MGMT_TX` (Auth 30 B / Assoc >=64 B) / `0x5009` `INSTALL_KEY` | `92 B` / `124 B` / `124 B` | `92 B` / `124 B` / `124 B`（CCMP 计算一致） | **精确相等** |
+     - | **`0x5005` `VDEV_UP`** | `kWmiVdevUpWords=8` (`36 B` TLV, `32 B` body) | `send_vdev_up_cmd_tlv` **`40 B` TLV (`36 B` body `0x005c0024`, 9 词)** | **少 `1` 尾字（待观察）** |
+     - | **`0x6005` `PEER_ASSOC`** | `kWmiPeerAssocWords=61` (`248 B` 定长 TLV, `244 B` body) | `send_peer_assoc_cmd_tlv` **`252 B` 定长 (`248 B` body `0x006500f8`, 62 词)** + EHT/MLO 共 `428 B` | **少 `1` 尾字 + 扩展数组（待观察）** |
+   - **交接与配置边界澄清**：[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 确认两处 `rxLayoutForSelectionMode(HttRxSelMode(gArgs.l6rxsel))` 严格配对 `HTT 0x0c` 与 `RX` 解析偏移（`level8Selection()` 在 `l6rxsel != 0` 时不重发 18 词旧包）；`piano-wifi-l7target` 探针强制 `l7file=0` 且无密钥（故无匹配 AP 时预期停于 `step 701`），后续真机关联应切用实网配置/菜单触发（并保持 `kBhiErrDbg2=0x014fbff9`/`kBhiErrDbg3=0x4d8` 预检哨兵与 `piano-wifi-l7=0x1f3f`/`kStaFlagsDefault` 基线）。
+3. **验证与已证实 / 下一步边界**：
+   - **已证实（`host-verified`）**：`14/14` C++ 主机单测 + `6/6` ASan/UBSan（`wmi`/`sta`/`dp`/`ba`/`qmi`/`wifi`）+ `tools/wifi-l7-join-audit.py --selftest --check` + `tools/wifi-boot85-prep-compare.py --selftest --check --check-boot85b` + `tools/wifi-flow-audit.py` 全部 PASS。
+   - **尚未实机验证**：新版 KC 编译打包、默认开启 `pmkSleepClk` 在冷启校准/正常扫描的实机表现，以及 **Level 7 真实入网（Auth/Assoc/PEER_ASSOC/VDEV_UP/EAPOL/DHCP 与 `0x5005`/`0x6005` 尾字固件实收反应）**，均须待用户授权单次实机实验。
+
+```sh
+python3 tools/wifi-l7-join-audit.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/l7-join-audit.json
+```

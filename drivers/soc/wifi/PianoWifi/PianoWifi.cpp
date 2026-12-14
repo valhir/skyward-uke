@@ -253,8 +253,8 @@ void readArgs()
   gArgs.q6peek = bootArg("piano-wifi-q6peek", 0);
   // piano-wifi-dp-full23=1: opt-in 23-ring host DP init (+TCL4/WBM2SW5/REO2SW5..8) and CE4_SRC=256 alignment.
   gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
-  // piano-wifi-pmk-sleep-clk=1: opt-in configuration of PMK8550 GPIO3 (0x0ba, owner EE0) to func1 alt_sleep_clk (32.768 kHz).
-  gArgs.pmkSleepClk = bootArg("piano-wifi-pmk-sleep-clk", 0) == 1 ? 1u : 0u;
+  // piano-wifi-pmk-sleep-clk=0: opt-out of default PMK8550 GPIO3 (0x0ba, owner EE0) func1 alt_sleep_clk (32.768 kHz) recovery (Boot 85B).
+  gArgs.pmkSleepClk = bootArg("piano-wifi-pmk-sleep-clk", 1) != 0 ? 1u : 0u;
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("piano-wifi-defer", 1);
@@ -980,36 +980,46 @@ void reportPmic()
            p.regs40[2], p.regs40[4], p.regs40[5], p.regs40[6]);
     }
   }
-  if (gArgs.pmkSleepClk != 0) {
-    Pmk8550SleepClkResult res;
-    auto writeByte = [](int apid, uint8_t reg, uint8_t val, uint32_t *statusOut) -> bool {
-      if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return false;
-      const uint64_t chnlPa = kSpmiChnl + uint64_t(apid) * kSpmiChnlStride;
-      IODeviceMemory *m = IODeviceMemory::withRange(chnlPa, kSpmiChnlStride);
-      IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-      if (m) m->release();
-      if (!map) return false;
-      const uintptr_t va = uintptr_t(map->getVirtualAddress());
-      const auto r = pianospmi::write(
-          [va](uint32_t off) { return rd32(va + uintptr_t(off)); },
-          [va](uint32_t off, uint32_t v) {
-            __asm__ volatile("str %w0, [%1]\ndsb sy" ::"r"(v), "r"(va + uintptr_t(off)) : "memory");
-          },
-          [](unsigned us) { IODelay(us); }, reg, &val, 1, statusOut);
-      map->release();
-      return r == pianospmi::Result::ok;
-    };
-    configurePmk8550SleepClk(gSpmi, s.arbiter, writeByte, res, &s.commands, &s.typeUnstable);
-    note("pmk8550_sleep_clk: ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
-         "after(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) why=%s fail_reg=%02x fail_st=%08x",
-         unsigned(res.ok), res.before.apid, res.before.owner, res.writesDone, res.before.regs40[0], res.before.regs40[1],
-         res.before.regs40[2], res.before.regs40[4], res.before.regs40[5], res.before.regs40[6], res.after.regs40[0],
-         res.after.regs40[1], res.after.regs40[2], res.after.regs40[4], res.after.regs40[5], res.after.regs40[6], res.why,
-         res.failReg, res.failStatus);
-  }
   note("SPMI: %u observer read commands, %u refused stores; TYPE reads: %u tried again for a regulator of the expected kind, %u "
        "read two different values", s.commands, gSpmiRefused, s.typeRetries, s.typeUnstable);
   reportSpmiLock("SPMI");
+}
+
+// Configure PMK8550 GPIO3 (0x0ba, owner EE0) to func1 alt_sleep_clk (32.768 kHz) at Level 2+ (caller holds PMU lock).
+static void ensurePmk8550SleepClk(const char *stageName)
+{
+  if (gArgs.pmkSleepClk == 0) return;
+  if (!spmiObserverMapped()) {
+    note("pmk8550_sleep_clk (%s): SPMI observer window not mapped", stageName);
+    return;
+  }
+  const Arbiter arb = spmiArbiter(gSpmi);
+  Pmk8550SleepClkResult res;
+  unsigned cmds = 0, unstable = 0;
+  auto writeByte = [](int apid, uint8_t reg, uint8_t val, uint32_t *statusOut) -> bool {
+    if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return false;
+    const uint64_t chnlPa = kSpmiChnl + uint64_t(apid) * kSpmiChnlStride;
+    IODeviceMemory *m = IODeviceMemory::withRange(chnlPa, kSpmiChnlStride);
+    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    if (!map) return false;
+    const uintptr_t va = uintptr_t(map->getVirtualAddress());
+    const auto r = pianospmi::write(
+        [va](uint32_t off) { return rd32(va + uintptr_t(off)); },
+        [va](uint32_t off, uint32_t v) {
+          __asm__ volatile("str %w0, [%1]\ndsb sy" ::"r"(v), "r"(va + uintptr_t(off)) : "memory");
+        },
+        [](unsigned us) { IODelay(us); }, reg, &val, 1, statusOut);
+    map->release();
+    return r == pianospmi::Result::ok;
+  };
+  configurePmk8550SleepClk(gSpmi, arb, writeByte, res, &cmds, &unstable);
+  note("pmk8550_sleep_clk: ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
+       "after(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) why=%s fail_reg=%02x fail_st=%08x",
+       unsigned(res.ok), res.before.apid, res.before.owner, res.writesDone, res.before.regs40[0], res.before.regs40[1],
+       res.before.regs40[2], res.before.regs40[4], res.before.regs40[5], res.before.regs40[6], res.after.regs40[0],
+       res.after.regs40[1], res.after.regs40[2], res.after.regs40[4], res.after.regs40[5], res.after.regs40[6], res.why,
+       res.failReg, res.failStatus);
 }
 
 // One line for ioreg and for the repeated samples.
@@ -8474,6 +8484,7 @@ bool PianoWifi::runCalPass(PowerState &power, const Options &opt)
       power.error = rc == PianoWcnBusy ? kErrRailVote : rc;
     } else {
       ranPowerUp = true;
+      ensurePmk8550SleepClk("cal");
       rc = powerUp(power, gHw, opt);
       if (rc) wcnPut();
     }
@@ -8617,6 +8628,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
       power.error = rc == PianoWcnBusy ? kErrRailVote : rc;
     } else {
       ranPowerUp = true;
+      ensurePmk8550SleepClk("level 2");
       rc = powerUp(power, gHw, opt);
       if (rc) wcnPut();
     }
