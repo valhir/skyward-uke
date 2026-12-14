@@ -2435,6 +2435,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_dmac_m0_6030_offline_xref"
+title = "WCN7850 Pure-Offline Closure: DMAC_M0 0xe0906020/6030/6034/603c/6074 & SLP_TMR Coupling (docs/WIFI-QWZ-RXDMA.md §76)"
+category = "wifi"
+status = "verified"
+verification_level = "host-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "100% pure-offline analysis across amss20.bin, Q6 ROM windows (w_1c92c00/w_1c20200/w_1c1eb00/w_1e52600/w_1e53800), Android R2, and Boot 80/84 logs via tools/wifi-dmac-m0-6030-offline-xref.py.",
+  "Mapped all 7 DMAC_M0 ISR/IMR pairs (0xe0906024..3c / 6048..60) via 0x01528cc8 (24-entry table): 6030=0x2 (SFM, IMR 0x148), 6034=0xe000 (RXDMA, IMR 0x5c0), 603c=0x2 (RXD1SRG, IMR 0x0) all have zero masked overlap (ISR & IMR == 0) with Android R2 IMR and w_1c92c00 error/panic masks.",
+  "Dissected 0xe0906020 (0x03850cf1 -> 0x02850cd0, XOR 0x01000021 = bits {0, 5, 24}): bit 24 == 0 directly explains Boot 84 FWLOG whalStopPcuReceive status:0x8 -> rx_suspend status:16 (after 0xe094f034/0xe094e000, 6034 bit 0, and PMAC_IDLE bit 24 passed).",
+  "Verified 0xe0906074 (D_ISR_RX_OK) W1C clearing via [0x0141a804]=0x01e535b4, active Boot 84 dst0 draining (hp=0x88, tp=0x60, rx0_tp=0x18) vs unacknowledged rx1/rx3 (R2_TP=0, tp_addr=0), and confirmed all 5 SLP_TMR (0xe0b900a8/1c) PF_X sites in amss20.bin are strictly PMM/sleep/init with zero direct code edge to RXDMA.",
+]
+evidence = [
+  "python3 tools/wifi-dmac-m0-6030-offline-xref.py --selftest --check --out ../muyu-private-dump/dmac-m0-6030-offline-xref.json PASS (subblocks=24, dmac_channels=7, overlap=0, 6020_xor=0x1000021, dst0=0x88/0x60, rx1_tp=rx3_tp=0, slp_sites=5; --out inside repo rc=2).",
+  "docs/WIFI-QWZ-RXDMA.md (§76)",
+  "README-WIFI.md (item 62)",
+]
+blockers = [
+  "Individual bit field names inside 6030 bit 1 / 6034 bits 13..15 / 603c bit 1 / 6020 bit 5 remain unnamed without internal HWIO docs, and any indirect hardware-level effect of SLP_TMR=0 or un-dumped Q6 ROM on rx1/rx3 tp_addr writeback remains unverified.",
+]
+next_action = [
+  "Either trace Q6 rx1/rx3 consumer tp_addr writeback / missing ROM paths offline or design an opt-in PMK8550 GPIO3 func1 experiment.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

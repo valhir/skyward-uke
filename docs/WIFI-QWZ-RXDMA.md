@@ -2686,3 +2686,43 @@ python3 tools/wifi-boot84-0db6-offline-xref.py --selftest --check \
 python3 tools/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/android-pmk8550-gpio3-r3-xref.json
 ```
+
+## 76. 纯离线闭环 `DMAC_M0` `0xe0906020 / 6030 / 6034 / 603c / 6074` 与 `SLP_TMR` 耦合审计（host-verified，2026-12-14）
+
+在 `100%` 纯离线条件下（零 `adb`、零 `fastboot`、零 C++/KC/ESP 改动），新增 [`tools/wifi-dmac-m0-6030-offline-xref.py`](../tools/wifi-dmac-m0-6030-offline-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`），基于 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、Q6 ROM 窗口（`w_1c92c00.bin`/`w_1c20200.bin`/`w_1c1eb00.bin`/`w_1e52600.bin`/`w_1e53800.bin`）、Android 候选 R2 与 `Boot 80/84` 实机日志完成 `DMAC_M0` 与 `SLP_TMR` 全链路审计：
+
+1. **`0xe0906024..603c` 实为 7 通道 `DMAC_M0` 错误/Panic + 状态 W1C ISR，且与 IMR 交集全为 `0`**：
+   - `amss20.bin` `0x014c9e40..a8` 索引 `0x01528cc8` `24` 项 `8 B` 子模块名表；ROM `w_1c92c00.bin`（`[0x0141a7a0]` `whalGetPendingDmcmnInterrupts`）读取总 ISR/IMR `0xe090606c`/`6070`，按 bit 0..6 分别以 `0x01..0x15` 调 `0x01e51db8`：
+
+| `DMAC_M0` ISR / IMR | `6070` 位 | 模块表 ID/名 | `w_1c92c00` Panic / Err 掩码 | Android R2 `IMR` | Boot 84 扫前 / 扫后 | Boot 80 扫前 | `ISR & IMR` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `6024` / `6048` | bit 0 | `0x01` `TXDMA` | `0x3fffd` / `0x0f5d` | `0x0003fffd` | `0x0` / `0x0` | `0x0` | `0` |
+| `6028` / `604c` | bit 1 | `0x10` `RXPCU1` | `0x00105` / `0x411fd` | `0x00000105` | `0x0` / `0x0` | `0x0` | `0` |
+| `602c` / `6050` | bit 2 | `0x00` `CRYPTO` | `0x0016f` / `0x0163` | `0x0000016f` | `0x0` / `0x0` | `0x0` | `0` |
+| `6030` / `6054` | bit 3 | `0x11` `SFM` | `0x00148` / `0x2240` | `0x00000148` | `0x0` / **`0x2`** | **`0x2`** | **`0`** |
+| `6034` / `6058` | bit 4 | `0x02` `RXDMA` | `0x00580` / `0x0238` (+b6 `0x40`) | `0x000005c0` | `0x0` / **`0xe000`** | **`0xe000`** | **`0`** |
+| `6038` / `605c` | bit 5 | `0x14` `RXDDRG` | `0x00db6` | `0x00000000` | `0x0` / `0x0` | `0x0` | `0` |
+| `603c` / `6060` | bit 6 | `0x15` `RXD1SRG` | `0x0000c` | `0x00000000` | `0x0` / **`0x2`** | **`0x2`** | **`0`** |
+
+   - 上述 `Boot 84` 扫后（`after-scan`）与 `Boot 80` 扫前（`before-scan`）出现的 `0xe0906030=0x2`、`6034=0xe000`、`603c=0x2` 与 Android R2 `IMR`（`0x148`/`0x5c0`/`0`）及 `w_1c92c00` 全错误/Panic 掩码的按位与**全为 `0`**；同时 `w_1c1eb00.bin` `0x01c1f388..d0` 将 `6030` bit 0 作状态轮询，`w_1c20200.bin` `0x01c208cc..0x01c209c0` 将 `6034` bit 0 作 `D_ISR_BUS_REQ`（见 `0x013648c0`）刷新完成位。
+
+2. **`0xe0906020`（`DMAC_M0_R0_DMCMN_DMAC_IDLE`）位级解剖（`0x03850cf1 -> 0x02850cd0`）**：
+   - 两态 XOR 严格等于 **`0x01000021`**（仅清零 **bits `{0, 5, 24}`**，而 `0x01364b78` 检查的 bit 4 与 `0x01c1f3a0` 检查的 bit 7 仍为 `1`）：
+     - **bit 0**（`0x1`）：`amss20` `0x014c276c..74`、`0x014c2830..4c`（`"whal_wmac_dmac_assert_idle"` / `"DMAC_M0_R0_DMCMN_DMAC_IDLE/MAC"`）与 `0x014c51e0..214` 读作 MAC0 总 DMAC 空闲位。
+     - **bit 5**（`0x20`）：虚表 `[0x0141a1f4] = 0x01e5410c`（`w_1e53800.bin`）提取 `extractu(r2,#0x1,#0x5)`。
+     - **bit 24**（`0x01000000`）：`w_1c20200.bin` `0x01c20948..84` 读取 `0xe0906020` 并检测 `tstbit(r2,#0x18)`（通过时清返回值 bit 3 `& 0x17`）。交叉 `boot84-fwlog-decoded.json` 相邻两行：`whalStopPcuReceive: RX flush failure  status: 0x8` -> `rx_suspend on pdev:0, module:2, status:16, flags 1, caller: 1c45f90`（证实 `0xe094f034`/`0xe094e000`、`6034` bit 0 与 `PMAC_IDLE` bit 24 已全过，仅 `6020` bit 24 为 `0`）。
+
+3. **`0xe0906074`（`D_ISR_RX_OK`）W1C 语义与 `Boot 84` `dst0` 已消费 vs `rx1/rx3` 停滞解耦**：
+   - `[0x0141a804] = 0x01e535b4`（`w_1e52600.bin`）读取 `0xe0906074` 并 W1C 回写清零，`[0x0141a820] = 0x01e53770` 只读 `0xe0906074`；`0x01364424..5c` 与 `0x013648c0..954` 按 `6074 & 6078`（`0x54`）计算挂起 `D_ISR_RX_OK`。
+   - `Boot 84` 扫后实证 `dst0_hp=0x88, dst0_tp=0x60`（已消化 `24` dword = `96 B`，匹配 `rx0 tp_addr=0x18`，仅余 `10` dword 待取，且已触发 `12` 帧/`7` BSS 收包）、`0xe0906074 == 0` 符合 Q6 常规 W1C 清零；而 `rx1_hp=rx3_hp=0x30` 下其 `R2_TP` 与 SRAM `tp_addr`（`0x0147f318`/`0x0147f31c`）仍为 **`0`**。
+
+4. **`SLP_TMR`（`0xe0b900a8`/`0xe0b9001c`）在 `amss20.bin` `PF_X` 的穷举扫描**：
+   - 全可执行段仅命中 `5` 处：`0x013654c0`（PMM/GLOTIM 日志）、`0x014c1ae8`（PMM 休眠时长 `* 31 us`）、`0x014c2194`（64 位休眠唤醒阈值比较）、`0x014c3820`（PMM 休眠日志结构体）及 `0x01819fec`（初始化 `0xe0b9001c |= 0x100`）——**全部属于 PMM/休眠子系统，对 `RXDMA`/`rx1`/`rx3`/`dst0`/`DMAC_M0` 存在 `0` 条直接软件代码边**。
+
+- **已证实**：(1) `6030=0x2`（`SFM`）、`6034=0xe000`（`RXDMA`）、`603c=0x2`（`RXD1SRG`）全为**被屏蔽的非错误/非 Panic 状态位**（与 Android R2 `IMR` 交集为 `0`），非错误断言诱因；(2) `6020` 收帧后仅清零 **bits `{0, 5, 24}`**，其中 bit 24=`0` 直接解释 Boot 83/84 日志中的 `whalStopPcuReceive status: 0x8` / `rx_suspend status: 16`；(3) `amss20.bin` 中 `SLP_TMR` 与 RXDMA 无直接固件代码耦合。
+- **推断 / 仍未知**：(1) 缺少内部 HWIO 文档，`6030` bit 1、`6034` bits 13..15、`603c` bit 1 及 `6020` bit 5 的各自精确硅片子字段名未命名（按现象推断为 DMA/SFM/FIFO 忙闲或未清空排队指示）；(2) `PMK8550` GPIO 3 `32.768 kHz` 缺失（`SLP_TMR=0`）或未转储 ROM 是否存在**纯硬件或芯片级间接副作用**导致 `rx1`/`rx3` `tp_addr` 不写回与 `6020` bit 24 不回 `1`，目前纯离线尚不能排除，须在「深追 `rx1`/`rx3` 消费者指针写回链」或「受控打开 `PMK8550` GPIO 3 `func1` 实机对照」之间二选一。
+
+```sh
+python3 tools/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/dmac-m0-6030-offline-xref.json
+```
