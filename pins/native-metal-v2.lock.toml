@@ -5,7 +5,10 @@
 url = "https://github.com/UniXNU/NativeMetal.git"
 branch = "main"
 commit = "aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9"
-patches = ["userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch"]
+patches = [
+    "userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch",
+    "userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch",
+]
 
 [nativemetal_reference]
 url = "https://github.com/Allenwdk/NativeMetal.git"

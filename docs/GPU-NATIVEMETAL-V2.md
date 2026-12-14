@@ -6,7 +6,7 @@
 
 | 项目 | 旧栈 (`m2v + Turnip`) | 新栈 (`NativeMetal V2`) |
 | --- | --- | --- |
-| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`ff090525...`, `14.16 MiB`) |
+| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`f562e69c...`, `14.16 MiB`) |
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
@@ -20,7 +20,7 @@ Switching 前已创建完整可回滚备份：
 
 ## 2. 上游锁定与 Adreno 735 (`0x43030b00` / `FD735`) 适配摘要
 
-版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，补丁见 [0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch)：
+版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，补丁见 [0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch) 与 [0002-cap-vs-fs-constlen-256.patch](../userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch)：
 - 上游主干：`UniXNU/NativeMetal` (`main` @ `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9`，PR #70-#73)
 - 芯片参数参考：`Allenwdk/NativeMetal` (`feat/a735-bringup` @ `d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d`)
 - Mesa 编译器与反汇编器：`85fda3b36405bcaea8bffc64aa4f2651dc90770d`（tree `b72ff1eb2138026ed6aba524770899faabf7d7c8`，包含 `FD735` 定义）
@@ -29,7 +29,7 @@ Switching 前已创建完整可回滚备份：
 Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x43030b00`）核心差异：
 - **GMEM / CCU 几何**：`1.5 MiB` GMEM（`1,572,864` B / `0x180000`），3 个 CCU，`NM_A732_GMEM_COLOR_CCU_OFFSET = 0x17a000`，`NM_A732_SYSMEM_COLOR_CCU_OFFSET = 0xc0000`。
 - **硬件寄存器魔数**（`IbWriter`）：`UCHE_CACHE_WAYS = 0`、`TPL1_DBG_ECO_CNTL1 = 0x00040724`、`PC_UNKNOWN_9E24 = 0x01585600`、`RB_DBG_ECO_CNTL = 1`。
-- **编译器与渲染策略**：`air-to-nir` 禁用 `has_early_preamble`（`a7xx_gen2` 约束），`pm4-a740` 启用 `a732_3d_multitile_demote` 混合策略与零绘制线性 SYSMEM 路由。
+- **编译器与渲染策略**：`air-to-nir` 禁用 `has_early_preamble`（`a7xx_gen2` 约束），`pm4-a740` 启用 `a732_3d_multitile_demote` 混合策略与零绘制线性 SYSMEM 路由；在 `nm_air_compiler_create()`（Gen7）中将图形管线 `max_const_geom` 与 `max_const_frag` 上限设为 `256` vec4（计算管线保持 `max_const_compute = 512`）并更新缓存版本号后缀 `-c256`，防止 `QuartzCore` `fixed_frag_lph_cpf` 在无 `safe_constlen` 回退时贪婪填满 `512` vec4 常量文件而导致 `nm_air_link_vs_fs` 与 `fixed_vert_lph_gen`（`20` vec4）合并超限返回 `-13`（`NM_AIR_ERR_IR3_COMPILE_FAILED`）。
 - **KMD 兼容性**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 保留现有 ABI v2（Methods 1..18），`backend-xnu-adreno` 探测 Method 21/19 后平滑回退到传统 Method 5 `SUBMIT` 与 Method 6 `WAIT_FENCE`。`AGXAccelerator::start` 读取 `muyu-gpu-metal`（回退 `sheng-gpu-metal`，默认 `1`），当值为 `2` 时将 `MetalPluginName` 覆写为 `NativeAdrenoMetalV2`。
 - **Publish 标志**：`NativeAdrenoMetalV2.mm` 启动检查 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。
 
@@ -44,26 +44,37 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 | ObjC++ Host Runtime + Mesa AIR | `python3 tools/run_objc_tests.py --mesa-src ... --mesa-build ...` | **PASS**（`ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`） |
 | AIR -> NIR -> IR3 单元测试 | `test_air_v6_unit`（链接 Mesa `85fda3b3`） | `[PASS] muyu_a735_compiler_create_and_compile: chip=0x43030b00 ir3=128B`；另有 4 项 `UniXNU/NativeMetal` `aaaa1f9b` 上游陈旧断言（`v10` / `pr71` 期望 `v25`/`v34` 实为 `v35`、`r8b` 16M vs 64M 上限、`fc-harvest`） |
 | KMD 主机测试 | `gpu_preset_host.cpp`（ASan/UBSan） | **PASS**（`gpu_preset_host: all passed (25 checks)`；注：`drivers/soc/gpu/include/tests/run.sh` 在既有 `spmi_lock_host.cpp` 缺失 `PianoWifi/SpmiObserver.h` 处失败） |
-| `arm64e` PAC 与零 Vulkan 审计 | `rust-pac-rewrite.py --audit-only`、`file`、`otool -L`、`nm -u`、`codesign -d --verbose=4` | **PASS**：`50 jump-table br preserved, 55 tail-call br + 593 blr`；`Mach-O 64-bit bundle arm64e`；零 Vulkan/Turnip/m2v/Homebrew 依赖；`Page size=4096`；`CDHash=71ad8f53c2a5442306a2d8d99ff2e43f1c946252` |
+| `arm64e` PAC 与零 Vulkan 审计 | `rust-pac-rewrite.py --audit-only`、`file`、`otool -L`、`nm -u`、`codesign -d --verbose=4` | **PASS**：`50 jump-table br preserved, 55 tail-call br + 593 blr`；`Mach-O 64-bit bundle arm64e`；零 Vulkan/Turnip/m2v/Homebrew 依赖；`Page size=4096`；`CDHash=d4cc3a7468ec8387c5d8b9f3c64ff8e8bfac052d` |
 | 补丁净合入验证 | `git apply --check` @ `aaaa1f9b` 独立 worktree | **PASS** |
 
 ## 4. 构建产物与打包说明（`/Users/yujiale/muyu-build/native-metal-v2/`）
 
-`tools/boot-build-kc.py` 对单次 `fastboot boot` 临时 RAM 镜像强制限制在 `240 MiB`（`251,658,240` 字节）以内。双 bundle 种子（`143,506,864` B）与新版持久 KC（`112,820,224` B）合并会超出该上限，因此同时产出了两份数据种子：
+`tools/boot-build-kc.py` 对单次 `fastboot boot` 临时 RAM 镜像强制限制在 `240 MiB`（`251,658,240` 字节）以内。双 bundle 种子（`143,494,624` B）与新版持久 KC（`112,820,224` B）合并会超出该上限，因此同时产出了两份数据种子：
 - **`scratch-data-nmv2.img`**：保留 `NativeAdrenoMetal.bundle` + `NativeAdrenoMetalV2.bundle` + `NativeAdrenoMetalV2.publish`，供后续 **ESP `BOOT.BIN` / UFS** 双轨持久化部署与 `muyu-gpu-metal=1/2` 热切换使用。
 - **`scratch-data-nmv2-ram.img`**：通过 `--remove-bundle NativeAdrenoMetal.bundle` 裁掉旧 bundle，仅供受 `240 MiB` 约束的单次易失 `fastboot boot` RAM 镜像装载；tablet 上原有持久化分区中的 `NativeAdrenoMetal.bundle` 未受任何影响。
 
 | 文件 | 大小 (B) | SHA-256 |
 | --- | ---: | --- |
-| `boot-native-metal-v2-ram.img` | 245,633,024 | `387dc0daed484e824216f369d4f7fd8490846fc8c73e2a71f7e0e8568580d6b7` |
+| `boot-native-metal-v2-ram.img` | 245,620,736 | `130033cb96a8ba15ad237c09c31501e21a33bf99da0c47ba089b5c90afbf7fbb` |
 | `kernelcollection-persistent.bin` | 112,820,224 | `62424cffc7079011b6ceee4893c88d412e6412ed1c6dac9c28206a425906cb7e` |
-| `scratch-data-nmv2-ram.img` | 128,654,752 | `c0fe39db81a6af44abe91776e60f4e601dbb7a2873cb94fa5647e5f56348024b` |
-| `scratch-data-nmv2.img`（双 bundle） | 143,506,864 | `7a1bfdd6b5d1cab62e95e09afda0467f32369f7849e5a391a657352f6df9d367` |
-| `apple-gpu-nmv2.trustcache` | 451,492 | `52e224611bae895afd3ff19d980d08a57d9bc7827961a7497271c1d78a5be331` |
+| `scratch-data-nmv2-ram.img` | 128,642,512 | `2c11764d4a78df72b84f7c5d5b98d44fd00e64b419dce7e3b80ab8648dab1710` |
+| `scratch-data-nmv2.img`（双 bundle） | 143,494,624 | `6c170ec83a0291cf2905f5815907ef207d906b85f41fe835d93dabf10da61b4f` |
+| `apple-gpu-nmv2.trustcache` | 451,492 | `80d267bbf12c373f4c9123e5b90d5efc4de7c5e68496524a4aa84bd7e9a8ad06` |
 | `muyu.fd` | 3,145,728 | `95ee72818af751b9b2d546af2aaadc8b5f6f72a030306cedad4ee508d508929a` |
-| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 14,851,584 | `ff090525441134e3b114f475fafb2a654173e16d091bd2d4dfd674af1a667011` |
+| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 14,851,584 | `f562e69cc25a41b3aabd78c2272a57d995695ddd4280de24ab1465f38882832e` |
 
-## 5. 上机试跑与回退命令
+## 5. 真机验证结果（易失性 RAM 启动 `gpu-nmv2-01..07`）
+
+在平板 `117cdd7a`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测：
+- **问题定位（`gpu-nmv2-01..05`）**：初版真机启动中 `WindowServer` 于 `nm_air_compile` 阶段触发 `SIGABRT`；通过帧指针与 `QuartzCore` `abort_with_payload` 负载反汇编定位为 `fixed_vert_lph_gen` + `fixed_frag_lph_cpf`（`spec=PBGRA_Xghfc`）触发 `nm_air_link_vs_fs` 返回 `-13`（`20 + 512 = 532 > 512`）。合入 `0002-cap-vs-fs-constlen-256.patch` 后，`fixed_frag_lph_cpf` 收敛至 `constlen=256`、`pvt=0`、合并常量 `276 <= 512` 且链接返回 `NM_AIR_OK`。
+- **桌面点亮与运行遥测（`gpu-nmv2-07`，180 s RAM 启动，`avail=8 running=7`）**：
+  - `NativeRamBlock: Data is volatile this boot (state 7, data-persist=2)`（UFS 分区未修改）。
+  - `MuyuGpu: AGXAccelerator started on NativeAdrenoGpu (MetalPluginName NativeAdrenoMetalV2, track=2)`。
+  - `WindowServer`（`31555 ms`）零崩溃、`AMFI: Denying core dump` 为 `0` 次、全周期 `F0` 零 GPU Fault。
+  - `NativeGopDisplay: first frame (swap 1); boot console released from the screen (at 58563 ms)`；累计 `751` 次 swap 提交、`747` 帧显示、`746` 次零拷贝直翻（`&BGA` plane 0）、`0` 丢帧、`0` 卡顿，早期桌面合成峰值速率 `at most 66 frames in a second`（`44..66 fps`）。
+  - 累计 `5,402+` 次 GPU 提交（`q5402`，fence `f151f`），共 `19` 个 macOS 用户态客户端正常使用 Metal V2：`WindowServer`、`Installer Progress`、`MenuBarAgent`、`NotificationCenter`、`Assistive Control`、`iconservicesagent`、`ControlCenter`、`AccessibilityVisual`、`Siri AI`、`Finder`、`loginwindow`、`TextInputMenuAgent`、`CursorUIViewService`、`WallpaperAerialsExt`、`VTDecoderXPCService`、`avconferenced`、`com.apple.dock.extr`、`TextInputSwitcher`、`System Information`。
+
+## 6. 上机试跑与回退命令
 
 临时 RAM 启动验证（零写入 UFS，携带 `muyu-gpu-metal=2 data-persist=2 data-store-flatten=0 piano-reset-after=300`）：
 
