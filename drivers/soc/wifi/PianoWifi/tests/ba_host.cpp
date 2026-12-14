@@ -220,6 +220,23 @@ int main()
   CHECK(c && size >= kWmiReorderQueueSetupWords * 4);
   if (c) CHECK(wmiGet(c, 8) == 256u);
 
+  // ---- 16-bit-safe ADDBA response descriptor IDs (disjoint from staTx 1..N)
+  CHECK(baMakeDescId(0) == 0xba01u);
+  CHECK(baMakeDescId(1) == 0xba01u);
+  CHECK(baMakeDescId(255) == 0xbaffu);
+  CHECK(baMakeDescId(256) == 0xba01u);
+  for (uint32_t seq = 1; seq <= 512; ++seq) {
+    const uint32_t id = baMakeDescId(seq);
+    CHECK((id & 0xffffu) == id);
+    CHECK(baIsDescId(id));
+  }
+  CHECK(!baIsDescId(0));
+  CHECK(!baIsDescId(1));
+  CHECK(!baIsDescId(2));
+  CHECK(!baIsDescId(0xba00u));
+  CHECK(!baIsDescId(0x0ba00001u));
+  CHECK(!baIsDescId(0x1ba01u));
+
   if (failures) return 1;
   std::printf("ba_host: all checks passed\n");
   return 0;

@@ -266,6 +266,26 @@ static void testRsn()
   const uint8_t other[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x50, 0xf2, 4, 1, 0, 0x00, 0x0f, 0xac, 2};
   wmiParseRsn(o, other, sizeof other);
   CHECK(o.pairwise == (1u << 31) && o.akm == (1u << kRsnAkmPsk));
+  // PMF required with AKM PSK-SHA256, 1 PMKID skipped, and explicit BIP-CMAC-128 group management cipher
+  ScanSecurity pmf;
+  const uint8_t pmfRsn[] = {
+      1, 0,
+      0x00, 0x0f, 0xac, 4,
+      1, 0, 0x00, 0x0f, 0xac, 4,
+      2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 6,
+      0xc0, 0x00,
+      1, 0,
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+      0x00, 0x0f, 0xac, 6,
+  };
+  wmiParseRsn(pmf, pmfRsn, sizeof pmfRsn);
+  CHECK(pmf.rsn && !pmf.truncated && pmf.akm == ((1u << kRsnAkmPsk) | (1u << kRsnAkmPskSha256)));
+  CHECK(pmf.rsnCaps == (kRsnCapMfpRequired | kRsnCapMfpCapable) && pmf.groupMgmtCipher == kRsnCipherBip);
+  // 1-byte truncated rsnCaps field must mark truncated
+  ScanSecurity truncCaps;
+  const uint8_t cutCaps[] = {1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0x80};
+  wmiParseRsn(truncCaps, cutCaps, sizeof cutCaps);
+  CHECK(truncCaps.truncated);
 }
 
 // =================================================================================== the reorder queues and the peer map
@@ -449,8 +469,18 @@ static void testChoice()
   sec.security = PianoWifiSecOpen;
   CHECK(!stadetail::securityFits(sec));                      // an open profile for a network with privacy
   sec.security = PianoWifiSecWpa2Psk;
-  sec.choice.net.security.rsnCaps = kRsnCapMfpRequired;
-  CHECK(!stadetail::securityFits(sec));                      // protected management frames required: not in v1
+  sec.choice.net.security.rsnCaps = kRsnCapMfpRequired | kRsnCapMfpCapable;
+  sec.choice.net.security.groupMgmtCipher = 0;
+  CHECK(stadetail::securityFits(sec) && sec.pmf && sec.akm == kRsnAkmPsk);   // MFP required with PSK + omitted BIP (default)
+  sec.choice.net.security.akm = (1u << kRsnAkmPsk) | (1u << kRsnAkmPskSha256);
+  sec.choice.net.security.groupMgmtCipher = kRsnCipherBip;
+  CHECK(stadetail::securityFits(sec) && sec.pmf && sec.akm == kRsnAkmPskSha256);
+  sec.choice.net.security.groupMgmtCipher = 0xff;
+  CHECK(!stadetail::securityFits(sec));                      // MFP required with unsupported/foreign group management cipher
+  sec.choice.net.security.groupMgmtCipher = 0;
+  sec.choice.net.security.rsnCaps = kRsnCapMfpCapable;
+  sec.choice.net.security.akm = 1u << kRsnAkmPskSha256;
+  CHECK(stadetail::securityFits(sec) && sec.pmf && sec.akm == kRsnAkmPskSha256);
   sec.choice.net.security.rsnCaps = 0;
   sec.choice.net.security.akm = 1u << kRsnAkmSae;
   CHECK(!stadetail::securityFits(sec));                      // WPA3 only

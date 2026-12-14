@@ -893,7 +893,7 @@ void reportCmdDb()
 // Discover the physical regulator endpoints used for the PMU requests.
 // A rail with no regulator although the arbiter maps one of its pages: its reads failed, or its identity read as another kind (the
 // 01:19 probe, v34p: ldof3's TYPE 0x00 and smpi7's 0x04 with an "ok" status), so the survey found no regulator for that rail.
-static bool railUnread(const PmicSurvey &s)
+bool railUnread(const PmicSurvey &s)
 {
   for (unsigned i = 0; i < kRailCount; ++i) {
     const RailState &st = s.rails[i];
@@ -986,7 +986,7 @@ void reportPmic()
 }
 
 // Configure PMK8550 GPIO3 (0x0ba, owner EE0) to func1 alt_sleep_clk (32.768 kHz) at Level 2+ (caller holds PMU lock).
-static void ensurePmk8550SleepClk(const char *stageName)
+void ensurePmk8550SleepClk(const char *stageName)
 {
   if (gArgs.pmkSleepClk == 0) return;
   if (!spmiObserverMapped()) {
@@ -1014,9 +1014,9 @@ static void ensurePmk8550SleepClk(const char *stageName)
     return r == pianospmi::Result::ok;
   };
   configurePmk8550SleepClk(gSpmi, arb, writeByte, res, &cmds, &unstable);
-  note("pmk8550_sleep_clk: ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
+  note("pmk8550_sleep_clk (%s): ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
        "after(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) why=%s fail_reg=%02x fail_st=%08x",
-       unsigned(res.ok), res.before.apid, res.before.owner, res.writesDone, res.before.regs40[0], res.before.regs40[1],
+       stageName, unsigned(res.ok), res.before.apid, res.before.owner, res.writesDone, res.before.regs40[0], res.before.regs40[1],
        res.before.regs40[2], res.before.regs40[4], res.before.regs40[5], res.before.regs40[6], res.after.regs40[0],
        res.after.regs40[1], res.after.regs40[2], res.after.regs40[4], res.after.regs40[5], res.after.regs40[6], res.why,
        res.failReg, res.failStatus);
@@ -3605,8 +3605,8 @@ Dp *gDpPtr;                         // level 8: the data path's rings (WifiDp.h)
 #define gDp (*gDpPtr)
 bool gDpPlanned;
 Link gLink;
-static uint8_t gFwlogFullBuf[kFwlogFullMaxBytes];
-static FwlogFullMeta gFwlogFullMeta[kFwlogFullMaxFrames];
+uint8_t *gFwlogFullBuf;
+FwlogFullMeta *gFwlogFullMeta;
 volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
 volatile uint32_t gRadioUsable;     // 1 from a pass's level 6 hand-off to level 7 until chip-down or level 7's end (DRIVER_AVAILABLE)
 volatile uint32_t gStopRequested;   // set by the power hook, read by the ladder each turn
@@ -3986,7 +3986,7 @@ static __attribute__((noinline)) void dumpRxdmaCtl88(const char *when)
   for (unsigned r = 0; r < 3u; ++r) emitRow(0x00946700u + r * 0x20u, &c.ctl6700[r * 8u]);
 }
 
-static void dumpUmacBlockTable(const char *tag, const UmacH2H3Block *blocks, unsigned count, const char *when)
+void dumpUmacBlockTable(const char *tag, const UmacH2H3Block *blocks, unsigned count, const char *when)
 {
   uint32_t buf[32] = {};
   for (unsigned i = 0; i < count; ++i) {
@@ -4176,10 +4176,10 @@ static __attribute__((noinline)) void dumpFwlog(const char *when)
          e.length, hexBuf);
   }
   gLink.fwlogPrinted = total;
-  if ((gArgs.fwlog & 4u) != 0) {
+  if ((gArgs.fwlog & 4u) != 0 && gFwlogFullBuf && gFwlogFullMeta) {
     noteDrain();
     note("fwlogfull %s: frames %u/%u bytes %u/%u dropped %u", when, gLink.fwlogFullPrinted, gLink.fwlogFullCount,
-         gLink.fwlogFullUsed, uint32_t(sizeof gFwlogFullBuf), gLink.fwlogFullDropped);
+         gLink.fwlogFullUsed, kFwlogFullMaxBytes, gLink.fwlogFullDropped);
     for (uint32_t i = gLink.fwlogFullPrinted; i < gLink.fwlogFullCount; ++i) {
       const FwlogFullMeta &m = gFwlogFullMeta[i];
       for (uint32_t off = 0; off < m.length; off += 64u) {
@@ -4201,7 +4201,7 @@ static __attribute__((noinline)) void dumpFwlog(const char *when)
   }
 }
 
-static __attribute__((noinline)) void dumpL6FailureState()
+__attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
   const uint32_t errCode = gBoot.bhi ? barRd(nullptr, gBoot.bhi + kBhiErrCode) : 0;
@@ -4354,10 +4354,15 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.msiDataBase = kMsiSinkData;
   options.captureFwlog = (gArgs.fwlog & 2u) != 0;
   if (gArgs.fwlog & 4u) {
-    options.fwlogFullBuf = gFwlogFullBuf;
-    options.fwlogFullCap = sizeof gFwlogFullBuf;
-    options.fwlogFullMeta = gFwlogFullMeta;
-    options.fwlogFullMaxFrames = kFwlogFullMaxFrames;
+    if (!gFwlogFullBuf) gFwlogFullBuf = static_cast<uint8_t *>(IOMallocZero(kFwlogFullMaxBytes));
+    if (!gFwlogFullMeta)
+      gFwlogFullMeta = static_cast<FwlogFullMeta *>(IOMallocZero(sizeof(FwlogFullMeta) * kFwlogFullMaxFrames));
+    if (gFwlogFullBuf && gFwlogFullMeta) {
+      options.fwlogFullBuf = gFwlogFullBuf;
+      options.fwlogFullCap = kFwlogFullMaxBytes;
+      options.fwlogFullMeta = gFwlogFullMeta;
+      options.fwlogFullMaxFrames = kFwlogFullMaxFrames;
+    }
   }
   options.requestTclV2 = gArgs.level >= 8;
   options.initW53 = gArgs.w53;
@@ -5471,19 +5476,17 @@ BaState gBa;
 
 bool baTxComplete(const MgmtTxComplete &c)
 {
-  if ((c.descId & 0xfff00000u) != kBaDescBase) return false;
-  {
-    const bool ok = c.status == kWmiMgmtTxStatusOk;
-    ok ? ++gBa.acked : ++gBa.notAcked;
-    for (uint32_t t = 0; t < kBaTids; ++t)
-      if (gBa.tid[t].descId == c.descId) {
-        if (gBa.acked + gBa.notAcked <= 12 || !ok)
-          note("level 8: our ADDBA response %u (TID %u): %s (completion status %u)", c.descId & 0xfffffu, t,
-               ok ? "acknowledged" : "not acknowledged", c.status);
-        gBa.tid[t].descId = 0;
-      }
-    return true;
-  }
+  if (!baIsDescId(c.descId)) return false;
+  const bool ok = c.status == kWmiMgmtTxStatusOk;
+  ok ? ++gBa.acked : ++gBa.notAcked;
+  for (uint32_t t = 0; t < kBaTids; ++t)
+    if (gBa.tid[t].descId == c.descId) {
+      if (gBa.acked + gBa.notAcked <= 12 || !ok)
+        note("level 8: our ADDBA response %u (TID %u): %s (completion status %u)", c.descId & kBaDescSeqMask, t,
+             ok ? "acknowledged" : "not acknowledged", c.status);
+      gBa.tid[t].descId = 0;
+    }
+  return true;
 }
 
 bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
@@ -5556,10 +5559,10 @@ bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint6
 }
 
 // Sample the pre-hook WMI count at the exact boundaries of the current candidate's sync wait.
-static uint32_t gSyncMgmtStart;
-static bool gSyncCounting;
+uint32_t gSyncMgmtStart;
+bool gSyncCounting;
 
-static __attribute__((noinline)) void stationSyncReport()
+__attribute__((noinline)) void stationSyncReport()
 {
   if (!gSyncCounting) return;
   gSyncCounting = false;
@@ -6342,7 +6345,7 @@ void portSendLink(uint32_t state)
     const ScanEntry &net = gSta.choice.net;
     l.ap_rsn_len = net.rsnElementLength <= sizeof l.ap_rsn ? net.rsnElementLength : 0;
     for (uint32_t i = 0; i < l.ap_rsn_len; ++i) l.ap_rsn[i] = net.rsnElement[i];
-    l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm));
+    l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, gSta.groupCipher, gSta.pairwise, gSta.akm, gSta.pmf));
   }
   if (state == PIANO_WIFI_8021X_STATE_ASSOCIATED) portSendProfile(l.generation);
   uint8_t m[kNetHdrBytes + sizeof l];
@@ -6827,11 +6830,12 @@ void level8Requests(uint64_t now)
     const bool ok = answered && gL8.key.status == 0;
     gL8.keyAnswered = false;
     IOLockLock(gPortLock);
-    const bool group = gKeys.inFlightGroup;
+    const uint8_t kind = gKeys.inFlightKind;
     const uint32_t seq = netKeysDone(gKeys, ok);
     IOLockUnlock(gPortLock);
     if (!answered) ++gL8.keyTimeouts;
-    note("level 8: the %s key: %s", group ? "group" : "pairwise",
+    note("level 8: the %s key: %s",
+         kind == PIANO_WIFI_KEY_IGTK ? "IGTK" : kind == PIANO_WIFI_KEY_GTK ? "group" : "pairwise",
          ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
     portResult(seq, PIANO_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
   }
@@ -6844,7 +6848,9 @@ void level8Requests(uint64_t now)
     k.vdevId = gLink.options.vdevId;
     k.index = next->index;
     k.group = next->group != 0;
-    k.cipher = next->cipher == kRsnCipherTkip ? kWmiCipherTkip : kWmiCipherCcmp;
+    k.cipher = next->cipher == kRsnCipherTkip ? kWmiCipherTkip
+             : next->cipher == kRsnCipherBip  ? kWmiCipherCmac
+                                              : kWmiCipherCcmp;
     for (unsigned i = 0; i < 6; ++i) k.peer[i] = gSta.bssid[i];
     // A TKIP group key comes as the GTK KDE carries it: the key, the authenticator's transmit Michael key, its receive one.
     // The firmware takes the station's view (its transmit Michael key, then its receive one), so the two halves change
@@ -6866,13 +6872,14 @@ void level8Requests(uint64_t now)
     for (volatile uint8_t *at = gL8Out; at < gL8Out + sizeof gL8Out; ++at) *at = 0;   // the key's bytes do not stay in our buffers
     for (volatile uint8_t *at = keyBytes; at < keyBytes + sizeof keyBytes; ++at) *at = 0;
     if (rc == 1) {
-      const bool group = k.group;
-      netKeysSent(gKeys, group, now);
+      const uint8_t kind = next->group;
+      netKeysSent(gKeys, kind, now);
       IOLockUnlock(gPortLock);
       ++gL8.keyCommands;
       gL8.keyAnswered = false;
-      note("level 8: the %s key sent to the firmware (index %u, %u bytes, %s)", group ? "group" : "pairwise", k.index,
-           k.keyBytes, k.cipher == kWmiCipherTkip ? "TKIP" : "CCMP-128");
+      note("level 8: the %s key sent to the firmware (index %u, %u bytes, %s)",
+           kind == PIANO_WIFI_KEY_IGTK ? "IGTK" : kind == PIANO_WIFI_KEY_GTK ? "group" : "pairwise", k.index, k.keyBytes,
+           k.cipher == kWmiCipherTkip ? "TKIP" : k.cipher == kWmiCipherCmac ? "BIP-CMAC-128" : "CCMP-128");
       return;
     }
     IOLockUnlock(gPortLock);
@@ -6880,13 +6887,22 @@ void level8Requests(uint64_t now)
     return;
   }
   const bool authorize = gPortAuthorizeWanted && !gKeys.inFlight;
+  const bool keysReady = !gSta.rsn ||
+                         (gKeys.pairwiseDone && gKeys.assocRefused == 0 &&
+                          !gKeys.pairwiseWaiting && !gKeys.groupWaiting && !gKeys.igtkWaiting);
   const uint32_t authorizeSeq = gPortAuthorizeSeq;
   const bool leave = gPortLeaveWanted;
   const uint32_t leaveSeq = gPortLeaveSeq;
   const uint16_t leaveReason = gPortLeaveReason;
   IOLockUnlock(gPortLock);
   if (authorize) {
-    if (gSta.authorized) {
+    if (!keysReady) {
+      IOLockLock(gPortLock);
+      gPortAuthorizeWanted = false;
+      IOLockUnlock(gPortLock);
+      note("level 8: the 802.1X client asked to authorize, but key installation failed or is incomplete: refused");
+      portResult(authorizeSeq, PIANO_WIFI_8021X_AUTHORIZE, EIO, 0, generation);
+    } else if (gSta.authorized) {
       IOLockLock(gPortLock);
       gPortAuthorizeWanted = false;
       IOLockUnlock(gPortLock);
@@ -7317,7 +7333,7 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
     const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans);
     MgmtTx tx;
     tx.vdevId = gSta.options.vdevId;
-    tx.descId = kBaDescBase | ((++gBa.responses & 0xfffffu));
+    tx.descId = baMakeDescId(++gBa.responses);
     tx.freq = 0;
     tx.bus = slots.bus + tid * kBaFrameSlot;
     tx.frame = f;
@@ -7350,13 +7366,13 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
         note("level 8: block-ack agreement on TID %u: window %u (asked %u), A-MSDU %u (asked %u), timeout %u TU, starting "
              "sequence %u; its queue fresh memory of the pool (take %u), the firmware told, our response %u sent",
              tid, t.ans.window, t.req.window, t.ans.amsdu ? 1u : 0u, t.req.amsdu ? 1u : 0u, t.req.timeout, t.req.ssn,
-             gReoPool.takes, tx.descId & 0xfffffu);
+             gReoPool.takes, tx.descId & kBaDescSeqMask);
     } else {
       ++gBa.declined;
       ++gBa.totalDeclined;
       if (gBa.declined <= 4)
         note("level 8: block-ack request on TID %u declined (status %u, %s): our response %u sent", tid, t.ans.status, t.ans.why,
-             tx.descId & 0xfffffu);
+             tx.descId & kBaDescSeqMask);
     }
     return;
   }
@@ -8028,9 +8044,13 @@ int level7(IOService *owner)
     note("level 7: probe results at exit: %u BSSs, %u management events, %u ignored, %u WMI events, last event %#x",
          gLink.scan.count, gLink.mgmtFrames, gLink.scan.ignored, gLink.events, gLink.lastEvent);
   const int at = done ? gSta.step : gSta.failedStep;
+  const char *secName = !gSta.rsn ? (gSta.profileSet ? "open" : "no profile")
+                      : gSta.akm == kRsnAkmPskSha256
+                          ? (gSta.pmf ? "WPA2-PSK-SHA256 (CCMP, PMF)" : "WPA2-PSK-SHA256 (CCMP)")
+                          : (gSta.pmf ? "WPA2-PSK (CCMP, PMF)" : "WPA2-PSK (CCMP, PSK)");
   note("level 7: %s after %llu ms (step %d: %s%s%s); %s; %u join(s)", done ? "done" : stoppedOnRequest ? "stopped on request" : "stopped",
        (unsigned long long)(nowMs() - started), at, staStepName(at), done ? "" : ", ", done ? "" : staErrorName(gSta.error),
-       gSta.rsn ? "WPA2-PSK (CCMP, PSK)" : gSta.profileSet ? "open" : "no profile", joins);
+       secName, joins);
   note("level 7: %u command(s) (%u transport wait(s)), %u event(s), %u management frame(s) of the join and %u of others, %u "
        "frame(s) built, %u queued, %u completed, %u acknowledged",
        gSta.commands, sendWaits, gSta.events, gSta.mgmtOurs, gSta.mgmtOthers, gSta.descId, gSta.txQueued,

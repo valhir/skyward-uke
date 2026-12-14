@@ -263,7 +263,7 @@ struct Sta {
   int candResult[kStaCandidatesMax] = {};
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
-  bool rsn = false;
+  bool rsn = false, pmf = false;
   uint8_t groupCipher = 0, pairwise = 0, akm = 0;
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
@@ -479,17 +479,35 @@ inline bool securityFits(Sta &s)
   const ScanSecurity &sec = n.security;
   if (s.security == 0) {   // open
     s.rsn = false;
+    s.pmf = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.akm & (1u << kRsnAkmPsk))) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (sec.rsnCaps & kRsnCapMfpRequired) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
+  const bool bipOk = sec.groupMgmtCipher == 0 || sec.groupMgmtCipher == kRsnCipherBip;
+  bool usePmf = false;
+  uint8_t chosenAkm = 0;
+  if (sec.rsnCaps & kRsnCapMfpRequired) {
+    if (!bipOk) return false;
+    if (sec.akm & (1u << kRsnAkmPskSha256)) chosenAkm = kRsnAkmPskSha256;
+    else if (sec.akm & (1u << kRsnAkmPsk)) chosenAkm = kRsnAkmPsk;
+    else return false;
+    usePmf = true;
+  } else if (sec.akm & (1u << kRsnAkmPsk)) {
+    chosenAkm = kRsnAkmPsk;
+    usePmf = false;
+  } else if ((sec.akm & (1u << kRsnAkmPskSha256)) && bipOk) {
+    chosenAkm = kRsnAkmPskSha256;
+    usePmf = (sec.rsnCaps & kRsnCapMfpCapable) != 0;
+  } else {
+    return false;
+  }
   s.rsn = true;
+  s.pmf = usePmf;
   s.groupCipher = sec.groupCipher;
   s.pairwise = kRsnCipherCcmp;
-  s.akm = kRsnAkmPsk;
+  s.akm = chosenAkm;
   return true;
 }
 
@@ -597,6 +615,7 @@ inline bool postAssoc(Sta &s)
   r.seq = ++s.seq;
   r.net = &s.choice.net;
   r.rsn = s.rsn;
+  r.pmf = s.pmf;
   r.groupCipher = s.groupCipher;
   r.pairwise = s.pairwise;
   r.akm = s.akm;
@@ -685,7 +704,7 @@ inline bool postPeerAssoc(Sta &s)
   }
   a.needPtk4Way = s.rsn;
   a.needGtk2Way = false;
-  a.pmf = false;
+  a.pmf = s.pmf;
   a.newAssoc = true;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerAssoc(w, b, c, a); });
 }
@@ -714,7 +733,7 @@ inline bool postVdevStart(Sta &s)
   v.maxPowerDbm = s.choice.powerDbm;
   v.passive = s.choice.passive;
   v.radar = false;   // the radar flag is an access point's business; a station's channel is only passive
-  v.pmf = false;
+  v.pmf = s.pmf;
   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildVdevStart(w, b, c, v); });
 }
 
@@ -1074,7 +1093,8 @@ inline StaSyncResult staJoinFrameResult(const Sta &s, const WmiMgmtRx &rx)
   if (!named) return kSyncWrongName;
   if (security.truncated) return kSyncMalformed;
   if (security.rsn != s.rsn || (s.rsn && (security.groupCipher != s.groupCipher || !(security.pairwise & (1u << s.pairwise)) ||
-      !(security.akm & (1u << s.akm)) || (security.rsnCaps & kRsnCapMfpRequired)))) return kSyncSecurity;
+      !(security.akm & (1u << s.akm)) || ((security.rsnCaps & kRsnCapMfpRequired) && !s.pmf) ||
+      (s.pmf && security.groupMgmtCipher && security.groupMgmtCipher != kRsnCipherBip)))) return kSyncSecurity;
   return kSyncMatched;
 }
 

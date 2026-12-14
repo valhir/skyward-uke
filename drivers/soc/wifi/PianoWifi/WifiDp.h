@@ -1030,9 +1030,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   // entry so it drains on a later poll.
   {
     CeRing &r = dp.reoExc;
-    const uint32_t available = pending(r);
-    history.observe(RxPostHistory::exc, available);
-    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    const uint32_t excAvailable = pending(r);
+    history.observe(RxPostHistory::exc, excAvailable);
+    const uint32_t budget = excAvailable < kDpRxBudget ? excAvailable : kDpRxBudget;
     uint32_t sw2wbmRoom = srcFree(dp.sw2wbm);
     bool moved = false, sw2wbmMoved = false;
     for (uint32_t i = 0; i < budget; ++i) {
@@ -1101,9 +1101,9 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
   // ---- released receive buffers (ring 3, this chip's host's receive error ring)
   {
     CeRing &r = dp.rel3;
-    const uint32_t available = pending(r);
-    history.observe(RxPostHistory::rel, available);
-    const uint32_t budget = available < kDpRxBudget ? available : kDpRxBudget;
+    const uint32_t relAvailable = pending(r);
+    history.observe(RxPostHistory::rel, relAvailable);
+    const uint32_t budget = relAvailable < kDpRxBudget ? relAvailable : kDpRxBudget;
     bool moved = false;
     for (uint32_t i = 0; i < budget; ++i) {
       const uint8_t *e = r.va + r.ours * r.words * 4;

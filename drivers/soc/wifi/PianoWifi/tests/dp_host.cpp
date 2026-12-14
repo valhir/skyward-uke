@@ -1297,7 +1297,7 @@ int main()
     burstRefill.announced = true;
     uint32_t produced = 0, delivered = 0;
     for (unsigned burst : {200u, 2047u}) {
-      const uint32_t postedBefore = rx.refillPosted;
+      const uint32_t burstPostedBefore = rx.refillPosted;
       unsigned head = dp.reo.ours;
       for (unsigned i = 0; i < burst; ++i) {
         const unsigned tail = *burstRefill.tail / burstRefill.entryWords;
@@ -1322,7 +1322,7 @@ int main()
         CHECK(rx.refillPosted == before + slice && !rx.returnCount);
         remaining -= slice;
       }
-      CHECK(!dpTrafficPending(dp) && delivered == produced && rx.refillPosted == postedBefore + burst);
+      CHECK(!dpTrafficPending(dp) && delivered == produced && rx.refillPosted == burstPostedBefore + burst);
     }
     // Deferred refill credit also wakes dpTrafficPending once firmware advances tail.
     *burstRefill.tail = ((burstRefill.ours + 1) % burstRefill.entries) * burstRefill.entryWords;

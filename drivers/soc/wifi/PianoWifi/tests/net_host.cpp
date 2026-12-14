@@ -119,6 +119,25 @@ int main()
     g.key_len = 32;
     m = message(PIANO_WIFI_8021X_KEY, 8, g);
     CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    // IGTK (group == 2, index 4 or 5, cipher 6 BIP-CMAC-128, 16 bytes)
+    piano_wifi_8021x_key ig = {};
+    ig.generation = 3;
+    ig.group = 2;
+    ig.index = 4;
+    ig.cipher = kRsnCipherBip;
+    ig.key_len = 16;
+    ig.rsc = 0x0000123456789abcu;
+    for (unsigned i = 0; i < 16; ++i) ig.key[i] = uint8_t(0xb0 + i);
+    m = message(PIANO_WIFI_8021X_KEY, 9, ig);
+    r = netParseRequest(m.data(), uint32_t(m.size()));
+    CHECK(r.kind == kNetReqKey && r.key.group == 2 && r.key.index == 4 && r.key.cipher == kRsnCipherBip);
+    ig.index = 5;
+    m = message(PIANO_WIFI_8021X_KEY, 10, ig);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    bad = ig; bad.index = 3; CHECK(refused(bad));
+    bad = ig; bad.cipher = kRsnCipherCcmp; CHECK(refused(bad));
+    bad = ig; bad.key_len = 32; CHECK(refused(bad));
+    bad = ig; bad.group = 3; CHECK(refused(bad));
     m.push_back(0);   // one byte too many
     m[2] = uint8_t(m.size());
     CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqNone);
@@ -151,6 +170,14 @@ int main()
     l.freq = 5200;
     l.own_rsn_len = uint8_t(netRsnElement(l.own_rsn, sizeof l.own_rsn, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPsk));
     CHECK(l.own_rsn_len == 22 && l.own_rsn[0] == 48 && l.own_rsn[1] == 20 && l.own_rsn[7] == 4 && l.own_rsn[19] == 2);
+    uint8_t pmfRsn[32] = {};
+    uint8_t dot11Pmf[32] = {};
+    const uint32_t pmfRsnLen = netRsnElement(pmfRsn, sizeof pmfRsn, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPskSha256, true);
+    CHECK(pmfRsnLen == 28 && pmfRsn[0] == 48 && pmfRsn[1] == 26 && pmfRsn[19] == 6 && pmfRsn[20] == 0x80 &&
+          pmfRsn[21] == 0 && pmfRsn[22] == 0 && pmfRsn[23] == 0 && pmfRsn[27] == kRsnCipherBip);
+    CHECK(dot11BuildRsnElement(dot11Pmf, sizeof dot11Pmf, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPskSha256, true) == 28);
+    CHECK(std::memcmp(pmfRsn, dot11Pmf, 28) == 0);
+    CHECK(netRsnElement(pmfRsn, 27, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPskSha256, true) == 0);
     uint8_t m[PIANO_WIFI_8021X_MSG_MAX];
     const uint32_t n = netBuildLink(m, sizeof m, 11, l);
     CHECK(n == 8 + 164);
@@ -263,11 +290,27 @@ int main()
     CHECK(next && next->group && next->key[0] == 0x22 && seq == 31);
     netKeysSent(k, true, 1100);
     CHECK(k.group.key[0] == 0);
-    CHECK(netKeysDone(k, false) == 31 && k.refused == 1 && k.installed == 1);
-    // a new association: nothing of the old one waits, the counters stay
+    CHECK(netKeysDone(k, false) == 31 && k.assocRefused == 1 && k.refused == 1 && k.installed == 1);
+    // IGTK follows pairwise (and after GTK if both wait), is wiped once sent
+    piano_wifi_8021x_key ig = {};
+    ig.group = 2;
+    ig.index = 4;
+    ig.cipher = kRsnCipherBip;
+    ig.key_len = 16;
+    ig.key[0] = 0x33;
+    CHECK(netKeysOffer(k, ig, 35));
+    CHECK(!netKeysOffer(k, ig, 36));
+    next = netKeysNext(k, &seq);
+    CHECK(next && next->group == 2 && next->key[0] == 0x33 && seq == 35);
+    netKeysSent(k, 2, 1200);
+    CHECK(k.igtk.key[0] == 0 && k.inFlight && k.inFlightKind == 2 && k.inFlightGroup);
+    CHECK(netKeysDone(k, true) == 35 && k.installed == 2);
+    // a new association: nothing of the old one waits, per-association failures reset, cumulative counters stay
     CHECK(netKeysOffer(k, gk, 40));
+    CHECK(netKeysOffer(k, ig, 41));
     netKeysReset(k);
-    CHECK(!k.groupWaiting && !k.pairwiseDone && k.group.key[0] == 0 && k.installed == 1);
+    CHECK(!k.groupWaiting && !k.igtkWaiting && !k.pairwiseDone && k.assocRefused == 0 &&
+          k.group.key[0] == 0 && k.igtk.key[0] == 0 && k.installed == 2 && k.refused == 1);
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);

@@ -891,6 +891,7 @@ inline const char *wmiScanReasonName(uint32_t reason)
 struct ScanSecurity {
   bool rsn = false, wpa1 = false;
   uint8_t groupCipher = 0;          // the 00-0F-AC type, 0 when none or another organisation's
+  uint8_t groupMgmtCipher = 0;      // 00-0F-AC group management cipher type (0 omitted -> default BIP-CMAC-128, 0xff foreign)
   uint32_t pairwise = 0, akm = 0;   // bit N: 00-0F-AC type N; bit 31: a suite of another organisation
   uint16_t rsnCaps = 0;
   bool truncated = false;           // the element ended inside a field: nothing after that field is believed
@@ -1030,7 +1031,35 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
       else bits |= 1u << 31;
     }
   }
-  if (bytes >= at + 2) out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+  if (bytes > at) {
+    if (bytes < at + 2) {
+      out.truncated = true;
+      return;
+    }
+    out.rsnCaps = uint16_t(body[at] | body[at + 1] << 8);
+    at += 2;
+    if (bytes > at) {
+      if (bytes < at + 2) {
+        out.truncated = true;
+        return;
+      }
+      const uint32_t pmkidCount = uint32_t(body[at] | body[at + 1] << 8);
+      at += 2;
+      if (pmkidCount > 16 || bytes < at + 16 * pmkidCount) {
+        out.truncated = true;
+        return;
+      }
+      at += 16 * pmkidCount;
+      if (bytes > at) {
+        if (bytes < at + 4) {
+          out.truncated = true;
+          return;
+        }
+        uint8_t mgmtType = 0;
+        out.groupMgmtCipher = (suite(at, mgmtType) && mgmtType != 0) ? mgmtType : 0xffu;
+      }
+    }
+  }
 }
 
 inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)

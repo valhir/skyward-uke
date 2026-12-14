@@ -109,6 +109,7 @@ struct AssocRequest {
   uint16_t listenInterval = kStaListenInterval;
   const ScanEntry *net = nullptr;   // the network's capability, rates and RSN element decide what is offered
   bool rsn = false;                 // WPA2: an RSN element of our choice goes in
+  bool pmf = false;                 // 802.11w management frame protection (MFPC + BIP-CMAC-128)
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
@@ -130,6 +131,25 @@ inline uint16_t dot11AssocCapability(const AssocRequest &r)
   return cap;
 }
 
+// RSN element as sent in AssocReq and EAPOL M2: 22 bytes (WPA2-PSK), or 28 bytes with PMF (MFPC + PMKID=0 + BIP-CMAC-128).
+inline uint32_t dot11BuildRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
+                                     bool pmf = false)
+{
+  const uint32_t need = pmf ? 28u : 22u;
+  if (!out || capacity < need) return 0;
+  const uint8_t e[28] = {
+      uint8_t(kDot11ElementRsn), uint8_t(need - 2u), 1, 0,
+      0x00, 0x0f, 0xac, group,
+      1, 0, 0x00, 0x0f, 0xac, pairwise,
+      1, 0, 0x00, 0x0f, 0xac, akm,
+      pmf ? uint8_t(kRsnCapMfpCapable) : uint8_t(0), 0,
+      0, 0,
+      0x00, 0x0f, 0xac, kRsnCipherBip,
+  };
+  for (uint32_t i = 0; i < need; ++i) out[i] = e[i];
+  return need;
+}
+
 // Returns the frame's length, 0 when it does not fit or a field is missing.
 inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const AssocRequest &r)
 {
@@ -140,7 +160,7 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const uint32_t supported = rateCount > 8 ? 8 : rateCount, extended = rateCount - supported;
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
-                   (r.rsn ? 2 + 20 : 0) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                   (r.rsn ? (r.pmf ? 28u : 22u) : 0u) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
@@ -171,26 +191,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // version 1, the group suite, one pairwise suite, one key-management suite, no capabilities (no management frame
-    // protection in the first version)
-    f[at++] = kDot11ElementRsn;
-    f[at++] = 20;
-    put16(f + at, 1);
-    at += 2;
-    const uint8_t oui[3] = {0x00, 0x0f, 0xac};
-    auto suite = [&](uint8_t type) {
-      for (unsigned i = 0; i < 3; ++i) f[at++] = oui[i];
-      f[at++] = type;
-    };
-    suite(r.groupCipher);
-    put16(f + at, 1);
-    at += 2;
-    suite(r.pairwise);
-    put16(f + at, 1);
-    at += 2;
-    suite(r.akm);
-    put16(f + at, 0);
-    at += 2;
+    // Version 1, group suite, pairwise suite, AKM suite, RSN caps (MFPC if PMF, else 0);
+    // appends PMKID=0 and BIP-CMAC-128 when PMF is active.
+    const uint32_t rsnLen = dot11BuildRsnElement(f + at, capacity - at, r.groupCipher, r.pairwise, r.akm, r.pmf);
+    if (!rsnLen) return 0;
+    at += rsnLen;
   }
   // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
   if (r.ht) {

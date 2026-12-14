@@ -563,9 +563,9 @@ struct Firmware {
       });
       return;
     case kWlfwIndRegister: {
-      uint8_t ready = 0, mem = 0, memReady = 0, init = 0, cal = 0;
+      uint8_t indReady = 0, mem = 0, memReady = 0, init = 0, cal = 0;
       uint32_t client = 0;
-      CHECK(qmiReadU8(m, 0x10, &ready) && ready == 1);
+      CHECK(qmiReadU8(m, 0x10, &indReady) && indReady == 1);
       CHECK(qmiReadU32(m, 0x15, &client) && client == kWlfwClientId);
       CHECK(qmiReadU8(m, 0x16, &mem) && mem == 1);
       CHECK(qmiReadU8(m, 0x17, &memReady) && memReady == 1);
@@ -720,9 +720,9 @@ struct Firmware {
       lastFileId = id;
       CHECK(qmiReadU32(m, 0x11, &total));
       CHECK(qmiReadU32(m, 0x12, &segment));
-      const uint8_t *data = qmiFind(m, 0x13, &size);
-      CHECK(data && size >= 2);
-      const uint32_t bytes = uint32_t(data[0] | data[1] << 8);
+      const uint8_t *bdfData = qmiFind(m, 0x13, &size);
+      CHECK(bdfData && size >= 2);
+      const uint32_t bytes = uint32_t(bdfData[0] | bdfData[1] << 8);
       CHECK(size == bytes + 2 && bytes <= kWlfwMaxDataBytes);
       CHECK(qmiReadU8(m, 0x14, &end));
       CHECK(qmiReadU8(m, 0x15, &type));
@@ -731,7 +731,7 @@ struct Firmware {
       if (type != kBdfTypeRegdb) boardType = type;
       std::string &sink = type == kBdfTypeRegdb ? regdb : board;
       CHECK(segment == (type == kBdfTypeRegdb ? regdbSegments : boardSegments));
-      sink.append(reinterpret_cast<const char *>(data + 2), bytes);
+      sink.append(reinterpret_cast<const char *>(bdfData + 2), bytes);
       if (type == kBdfTypeRegdb) ++regdbSegments;
       else ++boardSegments;
       ++downloads;
@@ -748,12 +748,12 @@ struct Firmware {
       uint32_t total = 0, segment = 0, size = 0;
       CHECK(qmiReadU32(m, 0x10, &total));
       CHECK(qmiReadU32(m, 0x11, &segment) && segment == qdssSegments);
-      const uint8_t *data = qmiFind(m, 0x12, &size);
-      CHECK(data && size >= 2);
-      const uint32_t bytes = uint32_t(data[0] | data[1] << 8);
+      const uint8_t *qdssData = qmiFind(m, 0x12, &size);
+      CHECK(qdssData && size >= 2);
+      const uint32_t bytes = uint32_t(qdssData[0] | qdssData[1] << 8);
       CHECK(size == bytes + 2);
       CHECK(qmiReadU8(m, 0x13, &end) && end == (total == bytes ? 1 : 0));
-      qdss.append(reinterpret_cast<const char *>(data + 2), bytes);
+      qdss.append(reinterpret_cast<const char *>(qdssData + 2), bytes);
       ++qdssSegments;
       if (ignoreQdss) return;   // a firmware that never answers the trace configuration
       if (refuseQdss) {   // a firmware that does not take the trace configuration, and starts all the same

@@ -1,7 +1,37 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 小米平板 7 Pro Wi-Fi 操作与交接
 
-更新时间：2026-12-14。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
+更新时间：2026-12-15。目标设备为 `muyu`，SM8635，WCN7850 `kiwi_v2`，PCI `17cb:1107`。本机源码在 `/Users/yujiale/xiaomipad7pro-macos`。下文命令都从项目根目录执行。
+
+## Wi-Fi 驱动收尾状态（2026-12-15，实机已通网 + Boot 87 离线加固就绪）
+
+1. **实机已验证里程碑（`device-verified`）**：
+   - **Boot 85B**：恢复 `PMK8550` GPIO 3 `func1`（`32.768 kHz` `alt_sleep_clk`），同步修通 `SLP_TMR`、`rx1`/`rx3` `tp_addr` 写回、`DMAC_M0` 空闲与首信道实时出帧；该修复已并入 Level 2+ 默认初始化（`piano-wifi-pmk-sleep-clk` 默认 `1`）。
+   - **Boot 86e → 86f → 86g**：定位 `piano-wifi-dp-full23=1` 下 REO `IX2/IX3` 将流路由至未轮询的 `REO2SW5..8` 导致数据面无收包的根因；恢复默认 `dp-full23=0`（`REO2SW1..4` + `IX2/IX3=0x11111111`）后实机打通 macOS 原生 Wi-Fi 菜单扫描/关联、WPA2-PSK 四次握手、DHCP/DNS/公网连通及 2.4 GHz / 5 GHz 热点切换；Boot 86g 启用 `piano-wifi-phy=3` 后协商至 Wi-Fi 6 HE 80 MHz 2×2 MIMO（PHY `1201 Mbps`）、RX BA256，连续传输 `126.7 MB` 零错零掉线。
+
+2. **驱动收尾改动与两轮代码审查加固（`host-verified`）**：
+   - 16 位安全 RX BA `descId`（[`WifiBa.h`](drivers/soc/wifi/PianoWifi/WifiBa.h)：`kBaDescBase = 0x0000ba00u`、`baMakeDescId`/`baIsDescId`，消除 `seq == 0` 碰撞与 16 位截断）。
+   - 802.11w PMF / WPA2-PSK-SHA256 / BIP-CMAC-128 IGTK 全链路支持（[`WifiHw.h`](drivers/soc/wifi/PianoWifi/WifiHw.h) / [`WifiWmi.h`](drivers/soc/wifi/PianoWifi/WifiWmi.h) / [`WifiDot11.h`](drivers/soc/wifi/PianoWifi/WifiDot11.h) / [`WifiSta.h`](drivers/soc/wifi/PianoWifi/WifiSta.h) / [`PianoWifiNet.h`](drivers/soc/wifi/PianoWifi/PianoWifiNet.h) / [`WifiNet.h`](drivers/soc/wifi/PianoWifi/WifiNet.h) / [`PianoWifi.cpp`](drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 及加固用户态 `../muyu-build/boot87-daily-wifi/piano-wifi-supplicant.c` 的 RFC 4493 AES-CMAC-128 / IEEE 802.11 KDF-SHA256 / IGTK KDE / PMF M3 强制检查），完全保留既有非 MFPR 的 WPA2-PSK 与 WPA2/WPA3-Transition 兼容路径。
+   - 两轮代码审查与风格清理：加固 `AUTHORIZE` 门控（要求 `pairwiseDone && assocRefused == 0` 且无在途密钥安装）、1 字节截断 `rsnCaps` 标记、去重 `dot11BuildRsnElement`、[`PianoWifiEthernet.cpp`](drivers/soc/wifi/PianoWifi/PianoWifiEthernet.cpp) `start()` 空指针及 `fMedium`/`fMedium11` 释放防护、`gFwlogFullBuf`/`gFwlogFullMeta`（64 KiB）改为按需 `IOMallocZero` 分配、清理匿名命名空间内冗余 `static`；supplicant 侧增加常量时间 MIC 比较、`CCCrypt`/长度溢出校验与可移植 `#include "PianoWifiNet.h"`。
+   - **严格验证全过**：`14/14` Wi-Fi 主机单测在 `-std=c++20 -O2 -Wall -Wextra -Wshadow -Wundef -Wimplicit-fallthrough -Werror -fsanitize=address,undefined` 下零警告全过，[`WifiQrtr.c`](drivers/soc/wifi/PianoWifi/WifiQrtr.c) 以 C11 `-Wall -Wextra -Werror` 全过，全目录 `0` Tab / `0` CRLF / `0` 行尾空格 / `100%` SPDX；`piano-wifi-supplicant --self-test` 在 `-std=c11 -Wshadow -Wconversion -Werror -fsanitize=address,undefined` 下 `PASS: 0 failure(s)`。
+
+3. **已验证离线日用交付物（`../muyu-build/`，未刷机）**：
+   - 持久 KC：`../muyu-build/boot87-daily-wifi-kc/kernelcollection-persistent.bin`（SHA-256 `79b04e56c94952b2924ef97651aa9575aa222c551490399588521a9d2796ca23`，`0 problem slots`）
+   - 日用 `data-persist=2` ESP 镜像包：`../muyu-build/boot87-daily-wifi/image/`（`shasum -a 256 -c SHA256SUMS` 全过）：
+     - `esp.img`: `b5f982cc47e9cfb54ebbf769b31cf84d6a691a81ad1760b8e1772306c5cd5ddc`
+     - `esp.simg`: `a6d44f15e56ba9f34c85a5e4bbad6073ffb8d7d12b919cb57f5b3baf7b0212ed`
+     - `BOOT.BIN`: `459be1a16432e67d44b2422d6929685328e61373645a0cd5a950af43dea72f85`
+     - `boot-esp-persistent.img`: `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`
+     - `boot-args.txt`: `54187dd6f4fdc2fa5e81179ce8f7a19163908fa7bda547b6d3a3489c6d0d9ef9`（含 `data-persist=2 data-store-flatten=1 piano-wifi=8 piano-wifi-apple80211=1 piano-wifi-native-boot=1 piano-wifi-boot-on=1 piano-wifi-phy=3`）
+   - 加固 `arm64` supplicant 与 TrustCache：`../muyu-build/boot87-daily-wifi/piano-wifi-supplicant`（SHA-256 `9301530875761f33140d9dc50f207f77718d091b8cc9ff0dda9c7ac4fb3d37d7`，CDHash `68811bcfc66aad2d55eec851769652d842730d64`）、`../muyu-build/boot87-daily-wifi/apple-gpu-wifi.trustcache`（SHA-256 `59cbd04b5993f5107352741beb6c2b7d7d38d11a2eccb2552cb3f954f71b49bf`）、源码 `../muyu-build/boot87-daily-wifi/piano-wifi-supplicant.c`
+   - 实机切换步骤（须待显式授权后执行，不动 `boot_a`、不擦 `macos_data`）：
+     1. 主机侧仅刷 `macos_esp`：`zsh ../muyu-build/boot87-daily-wifi/run.zsh boot87`
+     2. 进 macOS 桌面后更新已有 `data-persist=2` 持久化卷中的 supplicant：`sudo sh install-piano-wifi-supplicant.sh`（源自 `../muyu-build/boot87-daily-wifi/install-piano-wifi-supplicant.sh`）
+
+4. **已知遗留项（已记录，未阻塞日用）**：
+   1. 纯 WPA3-Only（SAE Dragonfly P-256 + 内核↔用户态 Auth 帧中继 + macOS 27.3 `airportd` WPA3 能力位逆向）；WPA2/WPA3-Transition 热点可正常以 WPA2-PSK 接入。
+   2. 真实 802.11w PMF 热点下，Kiwi 固件对 Robust Management Frame（Category 3 ADDBA/DELBA 及单播 Deauth/Disassoc）TX/RX 加密的实机核验。
+   3. Boot 86g 已协商 HE 80 MHz 1201 Mbps 链路，但实测外网单流吞吐约 7–9 Mbps，外部限速 vs 2 ms 轮询周期 A/B 留作后续专项。
 
 ## 方向调整（2026-12-13，规划 + 离线结果）
 

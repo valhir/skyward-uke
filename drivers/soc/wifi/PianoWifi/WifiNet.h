@@ -6,6 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include "PianoWifiNet.h"
+#include "WifiDot11.h"
 #include "WifiHw.h"
 
 namespace pianowifi {
@@ -90,10 +91,18 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(piano_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip;
-    if (r.key.group > 1 || (!ccmp && !tkip) || (tkip && !r.key.group)) break;
-    if ((ccmp && r.key.key_len != 16) || (tkip && r.key.key_len != 32)) break;
-    if ((!r.key.group && r.key.index != 0) || (r.key.group && (r.key.index < 1 || r.key.index > 3))) break;
+    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip,
+               bip = r.key.cipher == kRsnCipherBip;
+    if (r.key.group == PIANO_WIFI_KEY_PAIRWISE) {
+      if (!ccmp || r.key.key_len != 16 || r.key.index != 0) break;
+    } else if (r.key.group == PIANO_WIFI_KEY_GTK) {
+      if (!((ccmp && r.key.key_len == 16) || (tkip && r.key.key_len == 32))) break;
+      if (r.key.index < 1 || r.key.index > 3) break;
+    } else if (r.key.group == PIANO_WIFI_KEY_IGTK) {
+      if (!bip || r.key.key_len != 16 || (r.key.index != 4 && r.key.index != 5)) break;
+    } else {
+      break;
+    }
     r.kind = kNetReqKey;
     return r;
   }
@@ -179,14 +188,10 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
 }
 
 // ------------------------------------------------------------------------------------------------ EAPOL frames
-// Our RSN element as the association request carries it (WifiDot11.h builds the same bytes): 22 bytes.
-inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm)
+// Our RSN element as the association request carries it (delegates to dot11BuildRsnElement): 22 bytes, or 28 with PMF.
+inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm, bool pmf = false)
 {
-  if (!out || capacity < 22) return 0;
-  const uint8_t e[22] = {kDot11ElementRsn, 20, 1, 0, 0x00, 0x0f, 0xac, group, 1, 0, 0x00, 0x0f, 0xac, pairwise, 1, 0, 0x00,
-                         0x0f, 0xac, akm, 0, 0};
-  netdetail::copy(out, e, 22);
-  return 22;
+  return dot11BuildRsnElement(out, capacity, group, pairwise, akm, pmf);
 }
 
 // An EAPOL PDU into an Ethernet frame: to the access point, from the station, type 0x888e.
@@ -360,20 +365,22 @@ inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
 // until the pairwise key's completion. One key is in flight at a time (its completion event names it).
 struct NetKeys {
-  piano_wifi_8021x_key pairwise = {}, group = {};
-  uint32_t pairwiseSeq = 0, groupSeq = 0;
-  bool pairwiseWaiting = false, groupWaiting = false;   // given by the client, not sent yet
+  piano_wifi_8021x_key pairwise = {}, group = {}, igtk = {};
+  uint32_t pairwiseSeq = 0, groupSeq = 0, igtkSeq = 0;
+  bool pairwiseWaiting = false, groupWaiting = false, igtkWaiting = false;   // given by the client, not sent yet
   bool inFlight = false, inFlightGroup = false;
+  uint8_t inFlightKind = 0;     // 0 pairwise, 1 GTK group, 2 IGTK group management
   uint32_t inFlightSeq = 0;
   uint64_t inFlightAt = 0;
   bool pairwiseDone = false;
-  uint32_t installed = 0, refused = 0;
+  uint32_t assocRefused = 0, installed = 0, refused = 0;
 };
 
 inline void netKeysReset(NetKeys &k)
 {
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.pairwise), sizeof k.pairwise);
   netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
   const uint32_t installed = k.installed, refused = k.refused;
   renew(k);
   k.installed = installed;
@@ -383,7 +390,14 @@ inline void netKeysReset(NetKeys &k)
 // A key of the client's. False (EBUSY) when one of the same kind is already waiting.
 inline bool netKeysOffer(NetKeys &k, const piano_wifi_8021x_key &key, uint32_t seq)
 {
-  if (key.group) {
+  if (key.group == PIANO_WIFI_KEY_IGTK) {
+    if (k.igtkWaiting) return false;
+    netdetail::copy(reinterpret_cast<uint8_t *>(&k.igtk), reinterpret_cast<const uint8_t *>(&key), sizeof key);
+    k.igtkSeq = seq;
+    k.igtkWaiting = true;
+    return true;
+  }
+  if (key.group == PIANO_WIFI_KEY_GTK) {
     if (k.groupWaiting) return false;
     netdetail::copy(reinterpret_cast<uint8_t *>(&k.group), reinterpret_cast<const uint8_t *>(&key), sizeof key);
     k.groupSeq = seq;
@@ -397,7 +411,7 @@ inline bool netKeysOffer(NetKeys &k, const piano_wifi_8021x_key &key, uint32_t s
   return true;
 }
 
-// The key to send now, if any: the pairwise one first, a group one only after the pairwise key's completion (or when the
+// The key to send now, if any: the pairwise one first, group keys only after the pairwise key's completion (or when the
 // pairwise key of this association was installed before). Null when nothing may go out.
 inline const piano_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 {
@@ -410,16 +424,25 @@ inline const piano_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
     if (seq) *seq = k.groupSeq;
     return &k.group;
   }
+  if (k.igtkWaiting && k.pairwiseDone) {
+    if (seq) *seq = k.igtkSeq;
+    return &k.igtk;
+  }
   return nullptr;
 }
 
 // The key netKeysNext gave went out: its copy is wiped, its completion awaited.
-inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
+inline void netKeysSent(NetKeys &k, uint8_t kind, uint64_t nowMs)
 {
   k.inFlight = true;
-  k.inFlightGroup = group;
+  k.inFlightKind = kind;
+  k.inFlightGroup = kind != PIANO_WIFI_KEY_PAIRWISE;
   k.inFlightAt = nowMs;
-  if (group) {
+  if (kind == PIANO_WIFI_KEY_IGTK) {
+    k.inFlightSeq = k.igtkSeq;
+    k.igtkWaiting = false;
+    netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.igtk), sizeof k.igtk);
+  } else if (kind == PIANO_WIFI_KEY_GTK) {
     k.inFlightSeq = k.groupSeq;
     k.groupWaiting = false;
     netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&k.group), sizeof k.group);
@@ -437,8 +460,9 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok)
   k.inFlight = false;
   if (ok) {
     ++k.installed;
-    if (!k.inFlightGroup) k.pairwiseDone = true;
+    if (k.inFlightKind == PIANO_WIFI_KEY_PAIRWISE) k.pairwiseDone = true;
   } else {
+    ++k.assocRefused;
     ++k.refused;
   }
   return k.inFlightSeq;

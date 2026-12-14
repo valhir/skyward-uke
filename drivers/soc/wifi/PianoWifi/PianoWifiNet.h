@@ -179,16 +179,32 @@ struct piano_wifi_8021x_eapol {
   uint16_t pdu_len;
 } __attribute__((packed));
 
+enum {
+  PIANO_WIFI_KEY_PAIRWISE = 0,
+  PIANO_WIFI_KEY_GTK = 1,
+  PIANO_WIFI_KEY_IGTK = 2
+};
+enum {
+  PIANO_WIFI_CIPHER_TKIP = 2,
+  PIANO_WIFI_CIPHER_CCMP = 4,
+  PIANO_WIFI_CIPHER_BIP = 6
+};
+enum {
+  PIANO_WIFI_AKM_PSK = 2,
+  PIANO_WIFI_AKM_PSK_SHA256 = 6
+};
+
 /* KEY: one key. Pairwise (`group` 0): index 0, the TK of the PTK (16 bytes for CCMP-128). Group (`group` 1): the GTK's index
  * (1-3) from the KDE, its bytes (16 for CCMP-128; 32 for TKIP: exactly as the GTK KDE carries them, the key, then the
  * authenticator's transmit Michael key, then its receive one; the kext puts them in the station's order for the firmware),
- * and its receive sequence counter (the RSC of message 3, the low 6 bytes used). The kext copies the bytes into the firmware's
- * command and wipes every copy of its own as soon as the command is sent. */
+ * and its receive sequence counter (the RSC of message 3, the low 6 bytes used). IGTK (`group` 2): key index 4 or 5, cipher 6
+ * (BIP-CMAC-128), 16 bytes, and its 6-byte IPN in `rsc`. The kext copies the bytes into the firmware's command and wipes
+ * every copy of its own as soon as the command is sent. */
 struct piano_wifi_8021x_key {
   uint32_t generation;
-  uint8_t group;           /* 0 pairwise, 1 group */
+  uint8_t group;           /* 0 pairwise, 1 GTK group, 2 IGTK group management */
   uint8_t index;
-  uint8_t cipher;          /* the suite type: 4 CCMP-128 (pairwise and group), 2 TKIP (group only) */
+  uint8_t cipher;          /* the suite type: 4 CCMP-128 (pairwise/GTK), 2 TKIP (GTK only), 6 BIP-CMAC-128 (IGTK only) */
   uint8_t key_len;         /* bytes used in key */
   uint64_t rsc;
   uint8_t key[32];

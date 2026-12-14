@@ -38,7 +38,15 @@ static_assert(kReoQueueQosBytes == 1536 && kReoQueueExtCount == 3,
 constexpr uint32_t kBaTids = 8;                     // the QoS user priorities an agreement can name
 constexpr uint32_t kBaRequestBody = 9, kBaResponseBody = 9, kBaDelbaBody = 6;
 constexpr uint32_t kBaFrameSlot = 128;              // one response frame per TID in the action frame buffer
-constexpr uint32_t kBaDescBase = 0x0ba00000;        // the management frames' completion ids of the responses (TID in the low bits)
+// Kiwi firmware truncates WMI management TX descId to 16 bits in bundle completions.
+// Keep BA completion IDs in 0xba01..0xbaff (low 8 bits 1..255), disjoint from staTx (1..N).
+constexpr uint32_t kBaDescBase = 0x0000ba00u;
+constexpr uint32_t kBaDescSeqMask = 0x000000ffu;
+inline uint32_t baMakeDescId(uint32_t seq) { return kBaDescBase | (((seq ? seq - 1u : 0u) % kBaDescSeqMask) + 1u); }
+inline bool baIsDescId(uint32_t descId)
+{
+  return (descId & ~kBaDescSeqMask) == kBaDescBase && (descId & kBaDescSeqMask) != 0;
+}
 // piano-wifi-rxba's values
 enum BaMode : uint32_t { kBaModeOff = 0, kBaModeAccept = 1, kBaModeDecline = 2, kBaModeAcceptAmsdu = 3 };
 
@@ -87,7 +95,8 @@ inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, co
 {
   using namespace badetail;
   if (!f || !own || !bssid || length < kDot11HeaderBytes + 2) return kBaNone;
-  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action || (f[1] & 0x40)) return kBaNone;   // not protected
+  // PMF robust-action frame protection policy on Kiwi is handled separately; ignore protected frames for now.
+  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action || (f[1] & 0x40)) return kBaNone;
   if (!same(f + 4, own) || !same(f + 10, bssid) || !same(f + 16, bssid)) return kBaNone;
   const uint8_t *b = f + kDot11HeaderBytes;
   const uint32_t n = length - kDot11HeaderBytes;

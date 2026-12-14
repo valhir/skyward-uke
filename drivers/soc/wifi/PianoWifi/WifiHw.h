@@ -1020,10 +1020,11 @@ constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapSh
                    kDot11CapShortSlot = 0x0400;
 constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50;
 constexpr uint16_t kDot11ReasonLeaving = 3;
-// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
+// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 6 BIP-CMAC-128; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
-constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
+constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnCipherBip = 6,
+                  kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
 // How long level 7 waits, by default (piano-wifi-assoc's bits change none of them).
 constexpr uint32_t kAssocProfileWaitMs = 600000;  // for the join profile (machdep.piano_wifi_join), after level 6's scan

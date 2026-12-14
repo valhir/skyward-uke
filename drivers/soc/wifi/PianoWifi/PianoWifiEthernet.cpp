@@ -117,6 +117,8 @@ class PianoWifiEthernet : public IOEthernetController {
   }
   void free() override
   {
+    OSSafeReleaseNULL(fMedium);
+    OSSafeReleaseNULL(fMedium11);
     OSSafeReleaseNULL(fWorkLoop);
     IOEthernetController::free();
   }
@@ -489,7 +491,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   OSDictionary *media = OSDictionary::withCapacity(2);
   IONetworkMedium *medium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex),
                                                     kLinkSpeed);
-  if (apple80211On) {
+  if (apple80211On && media && medium) {
     if (IONetworkMedium *medium11 = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), kLinkSpeed)) {
       if (IONetworkMedium::addMedium(media, medium11)) fMedium11 = medium11;
       else medium11->release();
@@ -514,6 +516,8 @@ bool PianoWifiEthernet::start(IOService *provider)
          "selected (piano-wifi-sheng bit 0x1, machdep.piano_wifi_sheng re-selects at run time)",
          fMedium11On ? "the 802.11 one" : "the Ethernet one");
   if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
+    OSSafeReleaseNULL(fMedium);
+    OSSafeReleaseNULL(fMedium11);
     note("cannot attach the interface");
     return false;
   }
