@@ -1622,6 +1622,24 @@ int main()
     }
   }
 
+  // ---- opt-in piano-wifi-q6peek bit1 (kQ6PeekH5Specs[15] read-only QMI 0x0030 H5 table)
+  {
+    CHECK(kQ6PeekH5SpecCount == 15u);
+    for (unsigned i = 0; i < kQ6PeekH5SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekH5Specs[i];
+      CHECK(sp.tag != nullptr);
+      CHECK(sp.length > 0u && sp.length <= 128u && (sp.length & 3u) == 0u);
+      CHECK((sp.offset & 3u) == 0u);
+      CHECK(sp.memType == 0x0cu || sp.memType == 0x25u);
+      CHECK(sp.dispBase == (sp.memType == 0x0cu ? (0xe0000000u + sp.offset) : sp.offset));
+    }
+    CHECK(kQ6PeekH5Specs[0].offset == 0x00942288u && kQ6PeekH5Specs[0].length == 32u);
+    CHECK(kQ6PeekH5Specs[1].offset == 0x00942198u && kQ6PeekH5Specs[1].length == 32u);
+    CHECK(kQ6PeekH5Specs[2].offset == 0x009424e0u && kQ6PeekH5Specs[2].length == 32u);
+    CHECK(kQ6PeekH5Specs[14].memType == 0x25u && kQ6PeekH5Specs[14].offset == 0x01564ec0u &&
+          kQ6PeekH5Specs[14].length == 128u);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

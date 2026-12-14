@@ -1289,4 +1289,33 @@ inline constexpr UmacH2H3Block kBoot78H4Blocks[17] = {
 };
 inline constexpr unsigned kBoot78H4BlockCount = sizeof(kBoot78H4Blocks) / sizeof(kBoot78H4Blocks[0]);
 
+// Read-only QMI 0x0030 Q6 peek table (piano-wifi-q6peek bit1): runtime rx0/1/3 R0 +0x30..+0x4c plus
+// Candidate H5 always-on UMAC_REG (0xe014), WCSS_REG (0xe0b4/b5/b6/ba), DMAC_REG (0xe094b/900), and s_pmm_r2.
+struct Q6PeekH5Spec {
+  const char *tag;
+  uint32_t memType;    // 0x0c = HWIO (BAR0 offset), 0x25 = Q6 raw VA
+  uint32_t offset;
+  uint32_t dispBase;
+  uint32_t length;     // <= 128 B, 4-byte aligned
+};
+
+inline constexpr Q6PeekH5Spec kQ6PeekH5Specs[15] = {
+    {"r0_rx0_30", 0x0cu, 0x00942288u, 0xe0942288u, 32u},
+    {"r0_rx1_30", 0x0cu, 0x00942198u, 0xe0942198u, 32u},
+    {"r0_rx3_30", 0x0cu, 0x009424e0u, 0xe09424e0u, 32u},
+    {"u14_0000", 0x0cu, 0x00140000u, 0xe0140000u, 64u},
+    {"u14_0200", 0x0cu, 0x00140200u, 0xe0140200u, 128u},
+    {"u14_0600", 0x0cu, 0x00140600u, 0xe0140600u, 128u},
+    {"u14_4020", 0x0cu, 0x00144020u, 0xe0144020u, 100u},
+    {"wcss_b5_0000", 0x0cu, 0x00b50000u, 0xe0b50000u, 128u},
+    {"wcss_b5_0200", 0x0cu, 0x00b50200u, 0xe0b50200u, 128u},
+    {"wcss_b6_0000", 0x0cu, 0x00b60000u, 0xe0b60000u, 128u},
+    {"wcss_b4_0000", 0x0cu, 0x00b40000u, 0xe0b40000u, 128u},
+    {"wcss_ba_0000", 0x0cu, 0x00ba0000u, 0xe0ba0000u, 128u},
+    {"dmac_94b000", 0x0cu, 0x0094b000u, 0xe094b000u, 128u},
+    {"dmac_900000", 0x0cu, 0x00900000u, 0xe0900000u, 128u},
+    {"s_pmm_r2", 0x25u, 0x01564ec0u, 0x01564ec0u, 128u},
+};
+inline constexpr unsigned kQ6PeekH5SpecCount = sizeof(kQ6PeekH5Specs) / sizeof(kQ6PeekH5Specs[0]);
+
 }  // namespace pianowifi

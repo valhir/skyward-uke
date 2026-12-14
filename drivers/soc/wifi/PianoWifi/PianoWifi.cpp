@@ -249,7 +249,7 @@ void readArgs()
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
   // piano-wifi-rxdmadiag=MASK: opt-in read-only BAR0 dumps (bit0: RXDMA 88-word ctl + stage timeline; bit1: H2/H3 18-block UMAC/RXOLE/0xe093/0xe095; bit2: H2-rem/WBM/WMAC-RXPCU 17-block snapshot).
   gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
-  // piano-wifi-q6peek=1: opt-in synchronous QMI 0x0030 snapshots (Q6 0xe0943000 128 B mt=0x0c + 0x0147f300 64 B mt=0x25).
+  // piano-wifi-q6peek=MASK: opt-in synchronous QMI 0x0030 snapshots (bit0: r2 0xe0943000 + tp 0x0147f300; bit1: rx0/1/3 R0 +0x30..+0x4c + H5 12-block UMAC/WCSS/DMAC/s_pmm_r2).
   gArgs.q6peek = bootArg("piano-wifi-q6peek", 0);
   // piano-wifi-dp-full23=1: opt-in 23-ring host DP init (+TCL4/WBM2SW5/REO2SW5..8) and CE4_SRC=256 alignment.
   gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
@@ -4007,14 +4007,26 @@ static __attribute__((noinline)) void dumpQ6Peek(const char *when)
     }
     return true;
   };
-  const bool okR2 = readAndDump("r2", kWlfwAthdiagMemHwio, 0x00943000u, 0xe0943000u, r2Buf, sizeof r2Buf, &r2Got, &r2Rc);
-  const bool okTp = readAndDump("tp", kWlfwAthdiagMemRawVa, 0x0147f300u, 0x0147f300u, tpBuf, sizeof tpBuf, &tpGot, &tpRc);
-  if (okR2 && okTp) {
-    auto wr = [&](const uint8_t *b, unsigned idx) { return dpdetail::get32(b + idx * 4u); };
-    note("level 6: q6peek %s summary: r2(rx1=%08x/%08x rx0=%08x/%08x rx3=%08x/%08x dst0=%08x/%08x) "
-         "tp(rx0=%08x rx1=%08x rx3=%08x dst0_hp=%08x)",
-         when, wr(r2Buf, 6), wr(r2Buf, 7), wr(r2Buf, 10), wr(r2Buf, 11), wr(r2Buf, 20), wr(r2Buf, 21),
-         wr(r2Buf, 28), wr(r2Buf, 29), wr(tpBuf, 3), wr(tpBuf, 6), wr(tpBuf, 7), wr(tpBuf, 8));
+  if (gArgs.q6peek & 1u) {
+    const bool okR2 = readAndDump("r2", kWlfwAthdiagMemHwio, 0x00943000u, 0xe0943000u, r2Buf, sizeof r2Buf, &r2Got, &r2Rc);
+    const bool okTp = readAndDump("tp", kWlfwAthdiagMemRawVa, 0x0147f300u, 0x0147f300u, tpBuf, sizeof tpBuf, &tpGot, &tpRc);
+    if (okR2 && okTp) {
+      auto wr = [&](const uint8_t *b, unsigned idx) { return dpdetail::get32(b + idx * 4u); };
+      note("level 6: q6peek %s summary: r2(rx1=%08x/%08x rx0=%08x/%08x rx3=%08x/%08x dst0=%08x/%08x) "
+           "tp(rx0=%08x rx1=%08x rx3=%08x dst0_hp=%08x)",
+           when, wr(r2Buf, 6), wr(r2Buf, 7), wr(r2Buf, 10), wr(r2Buf, 11), wr(r2Buf, 20), wr(r2Buf, 21),
+           wr(r2Buf, 28), wr(r2Buf, 29), wr(tpBuf, 3), wr(tpBuf, 6), wr(tpBuf, 7), wr(tpBuf, 8));
+    }
+  }
+  if (gArgs.q6peek & 2u) {
+    uint8_t h5Buf[128] = {};
+    for (unsigned i = 0; i < kQ6PeekH5SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekH5Specs[i];
+      uint32_t got = 0;
+      int rc = 0;
+      for (uint32_t k = 0; k < sizeof h5Buf; ++k) h5Buf[k] = 0;
+      readAndDump(sp.tag, sp.memType, sp.offset, sp.dispBase, h5Buf, sp.length, &got, &rc);
+    }
   }
 }
 
