@@ -263,10 +263,15 @@ enum : uint32_t {
 // bit is absent.  The WPA fallback at 0x1c4647bec tests handle[0x59] bit 5; bit 6
 // of that byte is the existing WPA2 gate.  Keep all three advertised for the
 // mixed WPA/WPA2 networks accepted by the native supplicant.
-constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
-constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
-constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
-constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19};
+constexpr uint8_t kCapTkip = 1;      // RSN group cipher 2 (TKIP), confirmed in Associate2.
+constexpr uint8_t kCapWpa = 13;      // WPA fallback gate, inferred from handle+0x59 bit 5.
+constexpr uint8_t kCapWpa2 = 14;     // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
+constexpr uint8_t kCapMfp = 48;      // 802.11w MFP capable, confirmed from handle+0x5e bit 0.
+constexpr uint8_t kCapMfpRequired = 49; // 802.11w MFP required, confirmed from handle+0x5e bit 1.
+constexpr uint8_t kCapWpa3Sae = 75;  // WPA3-SAE (AKM 8), confirmed from handle+0x61 bit 3.
+constexpr uint8_t kCapBits[] = {
+    kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapMfp, kCapMfpRequired, kCapWpa3Sae,
+};
 constexpr uint32_t kCapBytes = 23;
 constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
 constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
@@ -394,6 +399,8 @@ struct Bss {
   uint8_t rateCount = 0;
   uint8_t rsn[64] = {};          // the RSN element whole (48, length, body)
   uint8_t rsnLength = 0;
+  uint8_t rsnxe[16] = {};        // the RSNXE whole (244, length, body)
+  uint8_t rsnxeLength = 0;
 };
 
 struct ScanSnapshot {
@@ -461,6 +468,10 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity)
   if (rates > 8) put(50, b.rates + 8, rates - 8);
   if (b.rsnLength >= 2 && b.rsn[0] == 48 && uint32_t(b.rsn[1]) + 2 <= b.rsnLength && n + b.rsn[1] + 2u <= capacity) {
     for (uint32_t i = 0; i < uint32_t(b.rsn[1]) + 2; ++i) out[n++] = b.rsn[i];
+  }
+  if (b.rsnxeLength >= 3 && b.rsnxe[0] == 244 && uint32_t(b.rsnxe[1]) + 2 <= b.rsnxeLength &&
+      n + b.rsnxe[1] + 2u <= capacity) {
+    for (uint32_t i = 0; i < uint32_t(b.rsnxe[1]) + 2; ++i) out[n++] = b.rsnxe[i];
   }
   return n;
 }
@@ -864,14 +875,15 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
     return false;
   }
   // Associate2's selector is open-system (1); the upper word is the upper
-  // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
-  // (the value a real 27.3 menu join sends: wifi-join8, "h0c 00000008"),
-  // and the 0x10 / 0x40 encodings of the host fixtures.  Reject a keyed
-  // request without one of them and an open request with any.
+  // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08/0x0400
+  // (0x08 confirmed on a real 27.3 menu join), SAE 0x1000 / 0x2000 (confirmed
+  // in 27.3 Apple80211Associate2), and the 0x10 / 0x40 / 0x0800 host encodings.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40;
-  if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
+  const bool wpa2Flags =
+      flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400 || flags == 0x0800;
+  const bool wpa3Flags = flags == 0x1000 || flags == 0x2000;
+  if (selector != 1 || (network->key_length ? !(wpa2Flags || wpa3Flags) : flags != 0)) {
     associateProblem(a, kAssociateProblemAuth, layout);
     wipe(&wire, sizeof wire);
     return false;
@@ -886,16 +898,21 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
     wipe(&wire, sizeof wire);
     return false;
   }
-  if (network->key_length && !((network->key_cipher == 6 && network->key_length == 32) ||
-                               (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63))) {
-    associateProblem(a, kAssociateProblemCipher, layout);
-    wipe(&wire, sizeof wire);
-    return false;
+  if (network->key_length) {
+    const bool cipherOk = wpa3Flags
+                              ? (network->key_cipher == 10 && network->key_length >= 1 && network->key_length <= 63)
+                              : ((network->key_cipher == 6 && network->key_length == 32) ||
+                                 (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63));
+    if (!cipherOk) {
+      associateProblem(a, kAssociateProblemCipher, layout);
+      wipe(&wire, sizeof wire);
+      return false;
+    }
   }
   piano_wifi_profile &p = a.associationProfileData;
   p.magic = PIANO_WIFI_PROFILE_MAGIC;
   p.version = PIANO_WIFI_PROFILE_VERSION;
-  p.security = network->key_length ? PianoWifiSecWpa2Psk : PianoWifiSecOpen;
+  p.security = !network->key_length ? PianoWifiSecOpen : wpa3Flags ? PianoWifiSecWpa3Sae : PianoWifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -1055,6 +1072,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     case kCipherKey:
     case kAuthType:
     case kRsnIe:
+    case kRsnXe:
       // The native supplicant owns the join.  airportd may still issue these
       // legacy commands while binding; accept them as an idempotent request
       // and report the real link through the following gets/events.
@@ -1178,7 +1196,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       for (unsigned i = 0; i < 6; ++i) b.bssid[i] = s.association.bssid[i];
       b.ssidLength = s.association.ssidLength; for (unsigned i = 0; i < b.ssidLength; ++i) b.ssid[i] = s.association.ssid[i];
       b.channel = s.association.channel; b.freq = s.association.frequency; b.rssi = s.association.rssi;
-      if (s.association.authType == 2) b.capability |= 0x11; // ESS + privacy even after cache clear
+      if (s.association.authType >= 2) b.capability |= 0x11; // ESS + privacy even after cache clear
       if (!b.rateCount) {
         b.rateCount = 1;
         b.rates[0] = uint8_t(s.association.rate > 63 ? 126 : s.association.rate * 2);
@@ -1188,7 +1206,10 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType:
-    w[0] = 1; w[1] = 1; w[2] = s.association.authType == 2 ? 0x10 : 0; w[3] = 0;
+    w[0] = 1;
+    w[1] = 1;
+    w[2] = s.association.authType == 4 ? 0x1000u : s.association.authType == 3 ? 0x0400u : s.association.authType == 2 ? 0x10u : 0u;
+    w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;
   case kRsnIe:

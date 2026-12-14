@@ -894,6 +894,7 @@ struct ScanSecurity {
   uint8_t groupMgmtCipher = 0;      // 00-0F-AC group management cipher type (0 omitted -> default BIP-CMAC-128, 0xff foreign)
   uint32_t pairwise = 0, akm = 0;   // bit N: 00-0F-AC type N; bit 31: a suite of another organisation
   uint16_t rsnCaps = 0;
+  uint8_t rsnxeCap = 0;             // first octet of RSNXE capabilities (bit 5 = SAE H2E)
   bool truncated = false;           // the element ended inside a field: nothing after that field is believed
 };
 
@@ -920,6 +921,8 @@ struct ScanEntry {
   ScanSecurity security;
   uint8_t rsnElement[64] = {};      // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
   uint8_t rsnElementLength = 0;     // there is none or it is longer than this (the handshake's check then has nothing to compare)
+  uint8_t rsnxe[16] = {};           // whole RSNXE (id 244, len, body) when present
+  uint8_t rsnxeLength = 0;
   // HT, VHT and WMM (level 7's piano-wifi-phy, boot 10r): the elements' bodies as the frame carried them (the HT operation's
   // first two bytes, the VHT operation's first three), and whether the network speaks WMM (QoS: HT needs it)
   uint8_t htCap[26] = {}, htOp[2] = {}, vhtCap[12] = {}, vhtOp[3] = {};
@@ -1102,6 +1105,12 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
         for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnElement[i] = frame[at + i];
         out.rsnElementLength = uint8_t(2 + bytes);
       }
+    } else if (id == kDot11ElementRsnxe && bytes >= 1) {
+      out.security.rsnxeCap = body[0];
+      if (2 + bytes <= sizeof out.rsnxe) {
+        for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnxe[i] = frame[at + i];
+        out.rsnxeLength = uint8_t(2 + bytes);
+      }
     } else if (id == kDot11ElementHtCap) {
       out.ht = true;
       if (bytes >= kDot11HtCapBytes) {
@@ -1213,6 +1222,11 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
     }
+    if (found.rsnxeLength) {
+      have.rsnxeLength = found.rsnxeLength;
+      for (unsigned k = 0; k < sizeof have.rsnxe; ++k) have.rsnxe[k] = found.rsnxe[k];
+    }
+    if (found.security.rsnxeCap) have.security.rsnxeCap = found.security.rsnxeCap;
     if (found.htCapSeen) {
       for (unsigned k = 0; k < sizeof have.htCap; ++k) have.htCap[k] = found.htCap[k];
       have.htCapSeen = true;

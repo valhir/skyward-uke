@@ -20,7 +20,7 @@
 #define PIANO_WIFI_CURRENT_JOIN_SYSCTL "machdep." PIANO_WIFI_CURRENT_JOIN_OID
 #define PIANO_WIFI_PROFILE_PATH "/private/var/db/piano-wifi/profile"
 
-enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1 };
+enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1, PianoWifiSecWpa3Sae = 2 };
 enum { PianoWifiProfileBssid = 1u << 0, PianoWifiProfileMac = 1u << 1 };
 
 struct piano_wifi_profile {
@@ -76,11 +76,19 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
         const uint8_t c = p->psk[i];
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return "a 64-character key that is not hex";
       }
-    } else {
+    } else if (p->security == PianoWifiSecWpa3Sae) {
+    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
+    for (i = 0; i < p->psk_len; ++i)
+      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
+  } else {
       if (p->psk_len < 8 || p->psk_len > 63) return "a passphrase that is not 8 to 63 characters";
       for (i = 0; i < p->psk_len; ++i)
         if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
     }
+  } else if (p->security == PianoWifiSecWpa3Sae) {
+    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
+    for (i = 0; i < p->psk_len; ++i)
+      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
   } else {
     return "an unknown security kind";
   }
@@ -96,7 +104,10 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
 
 static inline const char *piano_wifi_security_name(uint8_t security)
 {
-  return security == PianoWifiSecOpen ? "open" : security == PianoWifiSecWpa2Psk ? "WPA2-PSK" : "unknown";
+  return security == PianoWifiSecOpen   ? "open"
+       : security == PianoWifiSecWpa2Psk ? "WPA2-PSK"
+       : security == PianoWifiSecWpa3Sae ? "WPA3-SAE"
+                                         : "unknown";
 }
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,
@@ -167,6 +178,7 @@ static inline const char *piano_wifi_profile_parse(const uint8_t *text, uint32_t
       } else if (piano_wifi_profile_key(key, eq, "security")) {
         if (piano_wifi_profile_key(value, vn, "open")) p->security = PianoWifiSecOpen;
         else if (piano_wifi_profile_key(value, vn, "wpa2-psk")) p->security = PianoWifiSecWpa2Psk;
+        else if (piano_wifi_profile_key(value, vn, "wpa3-sae")) p->security = PianoWifiSecWpa3Sae;
         else bad = 2;
       } else if (piano_wifi_profile_key(key, eq, "psk")) {
         if (vn > 64) bad = 3;
@@ -180,7 +192,11 @@ static inline const char *piano_wifi_profile_parse(const uint8_t *text, uint32_t
       } else if (piano_wifi_profile_key(key, eq, "mac")) {
         if (piano_wifi_profile_mac(value, vn, p->mac)) bad = 5;
         else p->flags |= PianoWifiProfileMac;
-      } else {
+      } else if (p->security == PianoWifiSecWpa3Sae) {
+    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
+    for (i = 0; i < p->psk_len; ++i)
+      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
+  } else {
         bad = 6;
       }
     }

@@ -2883,3 +2883,18 @@ python3 tools/wifi-l7-join-audit.py --selftest --check \
    1. 纯 WPA3-Only（SAE Dragonfly P-256 + 内核↔用户态 Auth 中继 + `airportd` WPA3 能力位逆向）；WPA2/WPA3-Transition 仍可按 WPA2-PSK 正常接入。
    2. 真实 802.11w PMF 热点下，Kiwi 固件对 Robust Management Frame（Category 3 ADDBA/DELBA 及单播 Deauth/Disassoc）TX/RX 加密的实机核验。
    3. Boot 86g 已协商 HE 80 MHz 1201 Mbps 链路，实测外网单流吞吐约 7–9 Mbps，外部限速 vs 2 ms 轮询周期 A/B 留作后续专项。
+
+## 83. Pure WPA3-Only（WPA3-SAE / Group 19 NIST P-256 / PMF-Required）全栈离线实现与 Boot 88 就绪
+
+1. **macOS `Apple80211` 能力位与认证参数核实（静态反汇编 `IO80211::Apple80211Associate2`，`0x25ed243d0`）**：
+   - `WifiApple80211.h` 补齐 `kCapBits`：`kCapMfp = 48`（`handle+0x5e` bit 0）、`kCapMfpRequired = 49`（`handle+0x5e` bit 1）、`kCapWpa3Sae = 75`（`handle+0x61` bit 3）。
+   - `parseAssociate()` 依据实机二进制逻辑接纳 `auth_upper & (0x1000 | 0x2000)` 发起 Pure WPA3-SAE 关联（仅允许 key cipher `10` 与 1..63 字节口令，拒绝 cipher `6` 原始 PMK）；`kCurrentNetwork` 与 `kAuthType` 按 `auth_type` 返回 `0x0400`（`3`, WPA2-PSK-SHA256）或 `0x1000`（`4`, WPA3-SAE），新增 `kRsnXe` 属性并联动扫描发布的 `"rsnxe"`（IE `244`）。
+2. **内核 SAE Auth 中继、RSNXE 与 PMF-Required 联动**：
+   - [PianoWifiNet.h](drivers/soc/wifi/PianoWifi/PianoWifiNet.h) 与 [WifiNet.h](drivers/soc/wifi/PianoWifi/WifiNet.h)：新增 `PIANO_WIFI_8021X_AUTH_MAX = 512`、`STATE_AUTHENTICATING = 3`、`AUTH_RX = 5`、`AUTH_TX = 21`、`AUTH_DONE = 22`、`PIANO_WIFI_AKM_SAE = 8` 与 12 字节 `struct piano_wifi_8021x_auth`；WPA3-SAE 使用 `RSN` MFPR+MFPC 与 `RSNXE` H2E 能力位 `1u << 5`。
+   - [WifiSta.h](drivers/soc/wifi/PianoWifi/WifiSta.h) 与 [PianoWifi.cpp](drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增 8000 ms `awaitAuthentication()` SAE 认证窗口、双向 Auth 帧收发队列、认证通过后复用 `generation` 切换到 `STATE_ASSOCIATED`，以及 SAE 阶段 Deauth 不盲目重试约束。
+3. **`piano-wifi-supplicant` 常时间 P-256 实现与外部 Oracle 校验**：
+   - 外部构建目录 `../muyu-build/boot88-wpa3-sae/piano-wifi-supplicant.c` 实现常时间 Montgomery 域 NIST P-256、H&P（40 轮）与 H2E（`HKDF-Extract/Expand` + RFC 9380 SSWU）、Anti-Clogging（status `76`）、SAE Commit/Confirm（status `0/77/126` 处置与 `KCK`/`PMK`/`PMKID`）以及 AKM `8` 四次握手（`desc_ver = 0`、`AES-CMAC-128`、`KDF-SHA256`、`M2 RSNXE`、`M3 IGTK`）。
+   - `--self-test` 在 C11 ASan/UBSan `-Werror` 下零警告零失败通过（`PASS: 0 failure(s)`），导出的 `PT`、`PWE_H2E`、`PWE_HP`、`KCK_DET`、`PMK_DET`、`PMKID_DET` 向量与独立纯 Python P-256 / SSWU / SAE 参考脚本逐比特一致；14 组主机测试 `ALL_14_STRICT_PASS`。
+4. **`boot88-wpa3-sae` 离线镜像与脚本就绪（外部目录，未执行刷写）**：
+   - `../muyu-build/boot88-wpa3-sae/piano-wifi-supplicant`（`4dca83ca5fdfbdc0ca7beb71b37475c6ef6f8c4da893aabcce8faa18463d5040`，`CDHash=fb4a0a3eb91306c9d4c3c0b9c4182e1b5a88bd29`）、`install-piano-wifi-supplicant.sh`（内嵌 base64 SHA-256 校验通过）、`apple-gpu-wifi.trustcache`（`3daac142817ba4f036e4178ff9feeeee6b1ccbfa469533873d81796df4157eb0`）。
+   - `../muyu-build/boot88-wpa3-sae-kc/kernelcollection-persistent.bin`（`8b3c9d5544665ca3932614ac1eba735433536cc1408a7bda81aa2296402abf42`）与 `../muyu-build/boot88-wpa3-sae/image/{BOOT.BIN,esp.img,esp.simg,boot-esp-persistent.img,boot-args.txt}` 打包并通过 `shasum -a 256 -c SHA256SUMS` 校验，[run.zsh](file:///Users/yujiale/muyu-build/boot88-wpa3-sae/run.zsh) 语法检查通过；实机 WPA3-Only 入网待下次上机验证。

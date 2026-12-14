@@ -92,6 +92,7 @@ int piano_wifi_net_send(const uint8_t *frame, uint32_t length);
 #define PIANO_WIFI_8021X_VERSION 1u
 #define PIANO_WIFI_8021X_MSG_MAX 2048u
 #define PIANO_WIFI_8021X_EAPOL_MAX 1500u   /* an EAPOL PDU, from its version byte on */
+#define PIANO_WIFI_8021X_AUTH_MAX 512u     /* an 802.11 authentication body (from auth algorithm on) */
 #define PIANO_WIFI_POST_JOIN_DISCONNECT_GRACE_MS 500u
 
 struct piano_wifi_8021x_hdr {
@@ -106,13 +107,16 @@ enum {
   PIANO_WIFI_8021X_EAPOL_RX = 2,    /* struct piano_wifi_8021x_eapol, then the PDU */
   PIANO_WIFI_8021X_RESULT = 3,      /* struct piano_wifi_8021x_result */
   PIANO_WIFI_8021X_PROFILE = 4,     /* struct piano_wifi_8021x_profile; ephemeral menu credential */
+  PIANO_WIFI_8021X_AUTH_RX = 5,     /* struct piano_wifi_8021x_auth, then the 802.11 auth body */
   /* client -> kext */
   PIANO_WIFI_8021X_EAPOL_TX = 16,   /* struct piano_wifi_8021x_eapol (src ignored), then the PDU */
   PIANO_WIFI_8021X_KEY = 17,        /* struct piano_wifi_8021x_key */
   PIANO_WIFI_8021X_AUTHORIZE = 18,  /* struct piano_wifi_8021x_request */
   PIANO_WIFI_8021X_LINK_QUERY = 19, /* struct piano_wifi_8021x_request (generation ignored): a LINK message comes back */
-  PIANO_WIFI_8021X_LEAVE = 20       /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
+  PIANO_WIFI_8021X_LEAVE = 20,      /* struct piano_wifi_8021x_request: the client gives up (a wrong passphrase, say): the
                                        kext deauthenticates and the association ends (the LINK message says so) */
+  PIANO_WIFI_8021X_AUTH_TX = 21,    /* struct piano_wifi_8021x_auth (peer ignored), then the 802.11 auth body */
+  PIANO_WIFI_8021X_AUTH_DONE = 22   /* struct piano_wifi_8021x_request (reason 0 = SAE ok, reserved bit 0 = H2E used) */
 };
 
 /* A menu SET 20 has no root-only file for the supplicant to read.  The kext sends
@@ -121,9 +125,9 @@ enum {
 struct piano_wifi_8021x_profile {
   uint32_t version;
   uint32_t generation;
-  uint8_t security;                /* 0 open, 1 WPA2-PSK */
+  uint8_t security;                /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE */
   uint8_t ssid_len;
-  uint8_t psk_len;                 /* 0, 8..63 passphrase, or 64 hex PMK */
+  uint8_t psk_len;                 /* 0, 8..63 passphrase, or 64 hex PMK (1..63 for WPA3-SAE) */
   uint8_t reserved;
   uint8_t ssid[32];
   uint8_t psk[64];
@@ -131,9 +135,10 @@ struct piano_wifi_8021x_profile {
 static const uint32_t PIANO_WIFI_8021X_PROFILE_VERSION = 1u;
 
 enum {
-  PIANO_WIFI_8021X_STATE_IDLE = 0,        /* no association (yet, or any more) */
-  PIANO_WIFI_8021X_STATE_ASSOCIATED = 1,  /* associated, the port closed: the handshake's turn */
-  PIANO_WIFI_8021X_STATE_AUTHORIZED = 2   /* the port is open */
+  PIANO_WIFI_8021X_STATE_IDLE = 0,          /* no association (yet, or any more) */
+  PIANO_WIFI_8021X_STATE_ASSOCIATED = 1,    /* associated, the port closed: the handshake's turn */
+  PIANO_WIFI_8021X_STATE_AUTHORIZED = 2,    /* the port is open */
+  PIANO_WIFI_8021X_STATE_AUTHENTICATING = 3 /* 802.11 SAE auth exchange in user space */
 };
 
 /* The BSD link is usable for DHCP only after the 802.1X port is authorized.
@@ -160,7 +165,7 @@ struct piano_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK (the join profile's) */
+  uint8_t security;        /* PIANO_WIFI_LINK_SEC_* (0 open, 1 WPA2, 2 SAE H&P, 3 SAE H2E) */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */
@@ -179,6 +184,12 @@ struct piano_wifi_8021x_eapol {
   uint16_t pdu_len;
 } __attribute__((packed));
 
+struct piano_wifi_8021x_auth {
+  uint32_t generation;
+  uint8_t peer[6];
+  uint16_t body_len;
+} __attribute__((packed));
+
 enum {
   PIANO_WIFI_KEY_PAIRWISE = 0,
   PIANO_WIFI_KEY_GTK = 1,
@@ -191,7 +202,14 @@ enum {
 };
 enum {
   PIANO_WIFI_AKM_PSK = 2,
-  PIANO_WIFI_AKM_PSK_SHA256 = 6
+  PIANO_WIFI_AKM_PSK_SHA256 = 6,
+  PIANO_WIFI_AKM_SAE = 8
+};
+enum {
+  PIANO_WIFI_LINK_SEC_OPEN = 0,
+  PIANO_WIFI_LINK_SEC_WPA2 = 1,
+  PIANO_WIFI_LINK_SEC_SAE = 2,
+  PIANO_WIFI_LINK_SEC_SAE_H2E = 3
 };
 
 /* KEY: one key. Pairwise (`group` 0): index 0, the TK of the PTK (16 bytes for CCMP-128). Group (`group` 1): the GTK's index

@@ -312,6 +312,54 @@ int main()
     CHECK(!k.groupWaiting && !k.igtkWaiting && !k.pairwiseDone && k.assocRefused == 0 &&
           k.group.key[0] == 0 && k.igtk.key[0] == 0 && k.installed == 2 && k.refused == 1);
   }
+  // ---- WPA3-SAE auth relay & MFPR RSN element
+  {
+    std::vector<uint8_t> authBody = {0x03, 0x00, 0x01, 0x00, 0x7e, 0x00, 0x13, 0x00};
+    for (uint8_t i = 0; i < 96; ++i) authBody.push_back(uint8_t(i + 1));
+    piano_wifi_8021x_auth authReq = {};
+    authReq.generation = 5;
+    authReq.body_len = uint16_t(authBody.size());
+    std::vector<uint8_t> m = message(PIANO_WIFI_8021X_AUTH_TX, 81, authReq, authBody);
+    NetRequest r = netParseRequest(m.data(), uint32_t(m.size()));
+    CHECK(r.kind == kNetReqAuthTx && r.generation == 5 && r.seq == 81 &&
+          r.authBodyLength == authBody.size() && std::memcmp(r.authBody, authBody.data(), authBody.size()) == 0);
+    netWipeRequest(r);
+    CHECK(r.authBody == nullptr && r.authBodyLength == 0);
+
+    // AUTH_TX below minimum 6-byte auth header or exceeding max is refused
+    std::vector<uint8_t> shortBody = {0x03, 0x00, 0x01, 0x00};
+    authReq.body_len = uint16_t(shortBody.size());
+    std::vector<uint8_t> badTx = message(PIANO_WIFI_8021X_AUTH_TX, 82, authReq, shortBody);
+    CHECK(netParseRequest(badTx.data(), uint32_t(badTx.size())).kind == kNetReqNone);
+
+    // AUTH_DONE carries generation, reason (status), and H2E flag in reserved
+    piano_wifi_8021x_request doneReq = {};
+    doneReq.generation = 5;
+    doneReq.reason = 0;
+    doneReq.reserved = 1;
+    std::vector<uint8_t> doneMsg = message(PIANO_WIFI_8021X_AUTH_DONE, 83, doneReq);
+    r = netParseRequest(doneMsg.data(), uint32_t(doneMsg.size()));
+    CHECK(r.kind == kNetReqAuthDone && r.generation == 5 && r.reason == 0 && r.flags == 1);
+
+    // AUTH_RX build & decode
+    uint8_t rxBuf[PIANO_WIFI_8021X_MSG_MAX];
+    const uint8_t ap[6] = {0x10, 0x22, 0x33, 0x44, 0x55, 0x66};
+    const uint32_t rxLen = netBuildAuthRx(rxBuf, sizeof rxBuf, 9, 5, ap, authBody.data(), uint32_t(authBody.size()));
+    CHECK(rxLen == sizeof(piano_wifi_8021x_hdr) + sizeof(piano_wifi_8021x_auth) + authBody.size());
+    piano_wifi_8021x_hdr rxHdr;
+    piano_wifi_8021x_auth rxAuth;
+    std::memcpy(&rxHdr, rxBuf, sizeof rxHdr);
+    std::memcpy(&rxAuth, rxBuf + sizeof rxHdr, sizeof rxAuth);
+    CHECK(rxHdr.type == PIANO_WIFI_8021X_AUTH_RX && rxHdr.length == rxLen && rxHdr.seq == 9);
+    CHECK(rxAuth.generation == 5 && rxAuth.body_len == authBody.size() && std::memcmp(rxAuth.peer, ap, 6) == 0);
+    CHECK(std::memcmp(rxBuf + sizeof rxHdr + sizeof rxAuth, authBody.data(), authBody.size()) == 0);
+
+    // RSN element with MFPR+MFPC for WPA3-SAE
+    uint8_t rsn[64];
+    CHECK(netRsnElement(rsn, sizeof rsn, PIANO_WIFI_CIPHER_CCMP, PIANO_WIFI_CIPHER_CCMP, PIANO_WIFI_AKM_SAE, true, true) ==
+          28);
+    CHECK(rsn[19] == PIANO_WIFI_AKM_SAE && rsn[20] == 0xc0 && rsn[27] == PIANO_WIFI_CIPHER_BIP);
+  }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);
     return 1;

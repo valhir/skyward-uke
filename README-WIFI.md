@@ -306,3 +306,16 @@ Boot 58A/B/C 已实机验证的 **P0/P1 持久内核集合**（含 Kiwi REO QDES
 - 只有离线证据无法区分具体假设时再安排真机。先记下待验证假设、对照版本、唯一变量、预期观测、停止条件和回退办法。需更新 `macos_esp` 时先备份并校验。出现已知 BHI 标记就停止关联。不要放宽目标匹配或索取密码。
 - 私有模块、原始日志、设备身份和校准数据留在本机外部目录。共享交接材料只放源码、脚本、脱敏摘要和证据路径。
 - 回报时说明改了什么、哪些测试通过、哪些仍未证实。更新 [流程核查](docs/WIFI-MUYU-FLOW.md) 和 [进度台账](porting.toml)，新条目注明 `host-verified` 或 `device-verified`。下次实机的首个判据是异常窗口是否仍出现、目标帧是否到达、首个认证帧是否被传输层接受。关联和联网分别验证。
+
+## Boot 88：Pure WPA3-Only（WPA3-SAE / Group 19）离线完成（待实机验证）
+
+- **状态**：Pure WPA3-Only（`WPA3-SAE`，Group 19 NIST P-256，Hunting-and-Pecking + H2E，PMF-Required + IGTK）全栈已完成 100% 离线实现、主机验证与打包；实机 WPA3-Only AP 入网测试待下次授权上机。
+- **macOS `Apple80211` / 内核侧**：核实 macOS 26.7.3 `IO80211::Apple80211Associate2` 位图索引（`kCapMfp = 48`、`kCapMfpRequired = 49`、`kCapWpa3Sae = 75`）与 `auth_upper` 标志（`0x1000` / `0x2000`，仅接纳 cipher `10` 与 1..63 字节口令），补充 `kRsnXe`（IE 244，H2E `1u << 5`）与 `kAuthType`（`3 -> 0x0400`、`4 -> 0x1000`）；扩展 [PianoWifiNet.h](drivers/soc/wifi/PianoWifi/PianoWifiNet.h) / [WifiNet.h](drivers/soc/wifi/PianoWifi/WifiNet.h)（`STATE_AUTHENTICATING = 3`、`AUTH_RX = 5`、`AUTH_TX = 21`、`AUTH_DONE = 22`、`PIANO_WIFI_AKM_SAE = 8`）及 [WifiSta.h](drivers/soc/wifi/PianoWifi/WifiSta.h) / [PianoWifi.cpp](drivers/soc/wifi/PianoWifi/PianoWifi.cpp) SAE Auth 帧中继。
+- **用户态 Supplicant（`piano-wifi-supplicant`）**：在外部构建目录实现常时间 Montgomery NIST P-256 运算、H&P（40 轮）与 H2E（`HKDF-Extract/Expand` + RFC 9380 SSWU）、Anti-Clogging 回传、SAE Commit/Confirm/KCK/PMK/PMKID 推导，以及 WPA3 四次握手（`desc_ver = 0`、`AES-CMAC-128` MIC、`KDF-SHA256` PTK、M2 RSNXE 与 M3 IGTK 下发）。
+- **离线验证**：14/14 严格模式 ASan/UBSan 主机测试全部通过（`ALL_14_STRICT_PASS`），`piano-wifi-supplicant --self-test` 在 C11 ASan/UBSan `-Werror` 下通过且 6 组向量（`PT`、`PWE_H2E`、`PWE_HP`、`KCK_DET`、`PMK_DET`、`PMKID_DET`）与独立纯 Python P-256 / SSWU / SAE 验证器逐比特一致；代码风格检查通过。
+- **离线打包产物（外部目录 `../muyu-build/`）**：
+  - `../muyu-build/boot88-wpa3-sae-kc/kernelcollection-persistent.bin`：`8b3c9d5544665ca3932614ac1eba735433536cc1408a7bda81aa2296402abf42`
+  - `../muyu-build/boot88-wpa3-sae/piano-wifi-supplicant`：`4dca83ca5fdfbdc0ca7beb71b37475c6ef6f8c4da893aabcce8faa18463d5040`（`CDHash=fb4a0a3eb91306c9d4c3c0b9c4182e1b5a88bd29`）
+  - `../muyu-build/boot88-wpa3-sae/apple-gpu-wifi.trustcache`：`3daac142817ba4f036e4178ff9feeeee6b1ccbfa469533873d81796df4157eb0`
+  - `../muyu-build/boot88-wpa3-sae/image/BOOT.BIN`：`45ff1e685f813585208a708cf308477ed222d5f0c30752efdfe11430eaee1b9b`
+  - `../muyu-build/boot88-wpa3-sae/image/esp.img`：`9c5c073114aaae5af647df960bc6b93ae0902f3424118e300d6287ae7d01e67d`（`esp.simg`：`16bfff5f612a575fd7b8b810418da30ba6468b1b909cc59d989bba69c998c347`，`boot-esp-persistent.img`：`32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`）

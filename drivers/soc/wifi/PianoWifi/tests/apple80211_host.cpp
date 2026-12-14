@@ -341,6 +341,9 @@ int main()
     CHECK(r.at(0)[kCapTkip / 8] & (1u << (kCapTkip % 8)));
     CHECK(r.at(0)[kCapWpa / 8] & (1u << (kCapWpa % 8)));
     CHECK(r.at(0)[kCapWpa2 / 8] & (1u << (kCapWpa2 % 8)));
+    CHECK(r.at(0)[kCapMfp / 8] & (1u << (kCapMfp % 8)));
+    CHECK(r.at(0)[kCapMfpRequired / 8] & (1u << (kCapMfpRequired % 8)));
+    CHECK(r.at(0)[kCapWpa3Sae / 8] & (1u << (kCapWpa3Sae % 8)));
     CHECK((r.at(0)[0] & 0x1) == 0);                          // no WEP
     CHECK((r.at(0)[46 / 8] & (1u << (46 % 8))) == 0);        // no wait for a scan-done event (sheng bit 0x4 adds it)
     CHECK((r.at(0)[73 / 8] & (1u << (73 % 8))) == 0);        // directed scans as SCAN_REQ
@@ -604,7 +607,19 @@ int main()
           a.associationProfileData.psk_len == 13 && std::memcmp(a.associationProfileData.ssid, "test", 4) == 0);
     CHECK(a.associationHeaderValid && a.associationHeader0 == 1 && a.associationHeader8 == 1 &&
           a.associationHeaderC == 0x08 && a.associationCredentialLength == 13 && a.associationCredentialCipher == 10);
-    for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u}) { r.wpaFlags = f; CHECK(r.associate().error == 0); }
+    for (uint32_t f : {0x02u, 0x08u, 0x10u, 0x40u, 0x0400u, 0x0800u}) {
+      r.wpaFlags = f;
+      a = r.associate();
+      CHECK(a.error == 0 && a.associationProfileData.security == PianoWifiSecWpa2Psk);
+    }
+    for (uint32_t f : {0x1000u, 0x2000u}) {
+      r.wpaFlags = f;
+      a = r.associate(sizeof(AssociateRequest27), 10, 1);
+      CHECK(a.error == 0 && a.associationProfileData.security == PianoWifiSecWpa3Sae &&
+            a.associationProfileData.psk_len == 1);
+      a = r.associate(sizeof(AssociateRequest27), 6, 32);   // WPA3-SAE must not take raw 32-byte PMK
+      CHECK(a.error == kErrInval && a.associationProblem == kAssociateProblemCipher);
+    }
     r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
     r.wpaFlags = 0x08;
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
@@ -683,6 +698,12 @@ int main()
     CHECK(r.ask(false, kRate, 0, false).error == 0 && r.rq.value == 433);
     CHECK(r.ask(false, kRssi, 52).error == 0 && int32_t(r.u32(28)) == -47);
     CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(4) == 1 && r.u32(8) == 0x10);
+    r.st.association.authType = 3;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0400);
+    r.st.association.authType = 4;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x1000);
+    CHECK(r.ask(true, kRsnXe, 4).error == 0);
+    r.st.association.authType = 2;
     CHECK(r.ask(false, kNoise, 52).error == 0 && int32_t(r.u32(28)) == -95);
     CHECK(r.ask(false, kAssociateResult, 0, false).error == 0 && r.rq.value == 1);
     CHECK(r.ask(false, kChannel, 16).error == 0 && r.u32(0) == 1 && r.u32(4) == 1 && r.u32(8) == 36 &&
@@ -699,11 +720,18 @@ int main()
     candidate.rsn[0] = 48;
     candidate.rsn[1] = 2;
     candidate.rsn[2] = 1;
+    candidate.rsnxeLength = 3;
+    candidate.rsnxe[0] = 244;
+    candidate.rsnxe[1] = 1;
+    candidate.rsnxe[2] = 0x20;
     candidate.beaconInterval = 125;
     r.st.scan.count = 1;
     CHECK(r.ask(false, kCurrentNetwork, kScanResultBytes27).error == 0);
     std::memcpy(&joined, r.at(0), sizeof joined);
-    CHECK(joined.beaconInterval == 125 && joined.rssi == -47 && joined.elements[joined.elementsLength - 4] == 48);
+    CHECK(joined.beaconInterval == 125 && joined.rssi == -47 &&
+          joined.elements[joined.elementsLength - 7] == 48 &&
+          joined.elements[joined.elementsLength - 3] == 244 &&
+          joined.elements[joined.elementsLength - 1] == 0x20);
     CHECK(r.associate().error == 0 && r.ask(true, kDisassociate, 0).error == 0);
   }
 

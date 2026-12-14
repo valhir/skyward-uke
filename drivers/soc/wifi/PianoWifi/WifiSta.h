@@ -263,7 +263,7 @@ struct Sta {
   int candResult[kStaCandidatesMax] = {};
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
-  bool rsn = false, pmf = false;
+  bool rsn = false, pmf = false, pmfRequired = false, sae = false, saeH2e = false;
   uint8_t groupCipher = 0, pairwise = 0, akm = 0;
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
@@ -304,6 +304,7 @@ struct Sta {
   uint32_t events = 0, mgmtSeen = 0, mgmtOurs = 0, mgmtOthers = 0;
   void (*note)(void *ctx, int step, const char *what) = nullptr;
   void (*report)(void *ctx, uint32_t what, uint32_t a, uint32_t b) = nullptr;
+  void (*onSaeRx)(void *ctx, const uint8_t *body, uint32_t length) = nullptr;
   void *ctx = nullptr;
 };
 
@@ -470,22 +471,36 @@ inline StaChoice choose(const Sta &s)
   return n ? list[0] : none;
 }
 
-// The security the profile wants against the network's: an open profile needs an open network; WPA2-PSK needs an RSN element
-// with PSK key management and CCMP, and no required management frame protection (not in the first version). Returns false
+// The security the profile wants against the network's: open (0), WPA2-PSK (1), or WPA3-SAE (2). Returns false
 // when the join must not be tried.
 inline bool securityFits(Sta &s)
 {
   const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
+  s.pmf = false;
+  s.pmfRequired = false;
+  s.sae = false;
+  s.saeH2e = false;
   if (s.security == 0) {   // open
     s.rsn = false;
-    s.pmf = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
   if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
   const bool bipOk = sec.groupMgmtCipher == 0 || sec.groupMgmtCipher == kRsnCipherBip;
+  if (s.security == 2) {   // WPA3-SAE (always PMF capable, H2E when RSNXE bit 5 is advertised)
+    if (!(sec.akm & (1u << kRsnAkmSae)) || !(sec.rsnCaps & kRsnCapMfpCapable) || !bipOk) return false;
+    s.rsn = true;
+    s.pmf = true;
+    s.pmfRequired = (sec.rsnCaps & kRsnCapMfpRequired) != 0;
+    s.sae = true;
+    s.saeH2e = (sec.rsnxeCap & kRsnxeCapSaeH2e) != 0;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = kRsnCipherCcmp;
+    s.akm = kRsnAkmSae;
+    return true;
+  }
   bool usePmf = false;
   uint8_t chosenAkm = 0;
   if (sec.rsnCaps & kRsnCapMfpRequired) {
@@ -505,6 +520,7 @@ inline bool securityFits(Sta &s)
   }
   s.rsn = true;
   s.pmf = usePmf;
+  s.pmfRequired = usePmf && (sec.rsnCaps & kRsnCapMfpRequired) != 0;
   s.groupCipher = sec.groupCipher;
   s.pairwise = kRsnCipherCcmp;
   s.akm = chosenAkm;
@@ -616,6 +632,8 @@ inline bool postAssoc(Sta &s)
   r.net = &s.choice.net;
   r.rsn = s.rsn;
   r.pmf = s.pmf;
+  r.mfpr = s.pmfRequired;
+  r.rsnxeH2e = s.sae && s.saeH2e;
   r.groupCipher = s.groupCipher;
   r.pairwise = s.pairwise;
   r.akm = s.akm;
@@ -790,7 +808,7 @@ inline void awaitAuthentication(Sta &s, uint64_t nowMs)
   if (s.options.waitForJoinFrame && !s.syncMatched)
     enter(s, kStaJoinSync, nowMs, s.options.stepMs);
   else
-    enter(s, kStaAuth, nowMs, s.options.frameWaitMs + s.options.authDelayMs);
+    enter(s, kStaAuth, nowMs, s.sae ? 8000u : (s.options.frameWaitMs + s.options.authDelayMs));
 }
 
 inline void afterPeerSetup(Sta &s, uint64_t nowMs)
@@ -892,6 +910,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
 {
   const auto note = s.note;
   const auto report = s.report;
+  const auto onSaeRx = s.onSaeRx;
   void *const ctx = s.ctx;
   // A profile handed in before the machine began (the kext hands it whenever it is set) is kept.
   const bool hadProfile = s.profileSet;
@@ -903,6 +922,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   renew(s);
   s.note = note;
   s.report = report;
+  s.onSaeRx = onSaeRx;
   s.ctx = ctx;
   if (hadProfile) {
     s.profileSet = true;
@@ -919,11 +939,11 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   stadetail::enter(s, kStaProfileWait, nowMs, options.profileWaitMs);
 }
 
-// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK) and, when given, the access point to
-// prefer. The passphrase is not the kernel's business at this level (the four-way handshake is user space's, piece 3).
+// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK, 2 WPA3-SAE) and, when given, the access
+// point to prefer. The passphrase is not the kernel's business at this level (auth/handshake run in user space, piece 3).
 inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 1) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 2) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;
@@ -988,7 +1008,7 @@ inline void staSent(Sta &s, uint64_t nowMs)
     const uint32_t cmd = wmiGet(s.out, 0) & kWmiCmdIdMask;
     if (cmd == kWmiCmdMgmtTxSend) {
       ++s.txQueued;
-      if (s.outStep == kStaAuth || s.outStep == kStaAssoc)
+      if ((s.outStep == kStaAuth && !s.sae) || s.outStep == kStaAssoc)
         s.deadline = nowMs + uint64_t(s.options.frameWaitMs) * (s.outStep == kStaAuth ? 1u : 2u);
     }
     // A blocked PEER_CREATE can be cancelled while the VDEV is already running.
@@ -1035,6 +1055,38 @@ inline uint32_t staAppleAssociateResult(const Sta &s, bool newRequest = false)
   if (!s.assocAnswered) return 0;
   if (s.assocStatus != kDot11StatusSuccess || s.disconnect) return 2u;
   return s.vdevUp && s.authorized ? 1u : 0u;
+}
+
+inline bool staQueueSaeAuthTx(Sta &s, const uint8_t *body, uint32_t bodyLength, uint64_t nowMs)
+{
+  if (!s.sae || s.step != kStaAuth || s.authAnswered || s.outLength || !body || bodyLength < kDot11AuthBodyBytes ||
+      bodyLength > kDot11AuthBodyMax || !s.env.ownMac)
+    return false;
+  const StaDma &d = s.env.frame[kStaFrameAuth];
+  const uint32_t length = dot11BuildAuthRaw(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, body, bodyLength);
+  if (!length || !stadetail::postFrame(s, kStaFrameAuth, length, kDot11Auth)) return false;
+  s.frameOut = true;
+  const uint64_t next = nowMs + 4000u, cap = s.stepAt + 15000u;
+  s.deadline = next < cap ? next : cap;
+  return true;
+}
+
+inline bool staSaeComplete(Sta &s, bool ok, bool usedH2e, uint16_t status, uint64_t nowMs)
+{
+  if (!s.sae || s.step != kStaAuth || s.authAnswered) return false;
+  s.authAnswered = true;
+  s.authStatus = status;
+  s.authMs = nowMs >= s.stepAt ? uint32_t(nowMs - s.stepAt) : 0;
+  stadetail::say(s, kStaRepAuthAnswer, status, s.authMs);
+  if (!ok) {
+    stadetail::failCandidate(s, kStaErrAuthRefused, nowMs);
+    return true;
+  }
+  s.saeH2e = usedH2e;
+  s.tries = 0;
+  s.frameOut = false;
+  stadetail::enter(s, kStaAssoc, nowMs, s.options.frameWaitMs * 2);
+  return true;
 }
 
 inline bool staTxComplete(Sta &s, const MgmtTxComplete &c)
@@ -1182,9 +1234,18 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       ++s.mgmtOthers;
       return false;   // a beacon or someone else's: the scan list's
     }
-    if (a.kind == kDot11AnsAuth && a.toUs && a.authSeq == kDot11AuthRespSeq) {
+    if (a.kind == kDot11AnsAuth && a.toUs && (s.sae || a.authSeq == kDot11AuthRespSeq)) {
+      if (s.sae && a.authAlg != kDot11AuthSae) return true;
       ++s.mgmtOurs;
-      if (s.step != kStaAuth || s.authAnswered || s.lastCommandStep != kStaAuth) return true;
+      if (s.step != kStaAuth || s.authAnswered) return true;
+      if (s.sae) {
+        const uint64_t next = nowMs + 4000u, cap = s.stepAt + 15000u;
+        s.deadline = next < cap ? next : cap;
+        if (s.onSaeRx && rx.bytes >= kDot11HeaderBytes + kDot11AuthBodyBytes)
+          s.onSaeRx(s.ctx, rx.frame + kDot11HeaderBytes, rx.bytes - kDot11HeaderBytes);
+        return true;
+      }
+      if (s.lastCommandStep != kStaAuth) return true;
       s.authAnswered = true;
       s.authStatus = a.status;
       s.authMs = uint32_t(nowMs - s.sentAt);
@@ -1230,7 +1291,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
       ++s.mgmtOurs;
-      if ((s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
+      if (!s.sae && (s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
         s.frameOut = false;
         s.authAnswered = false;
         s.pace = nowMs + 120;
@@ -1540,6 +1601,10 @@ inline int staRun(Sta &s, uint64_t nowMs)
   case kStaAuth:
   case kStaAssoc: {
     const bool auth = s.step == kStaAuth;
+    if (auth && s.sae) {
+      if (nowMs > s.deadline) failCandidate(s, kStaErrNoAnswer, nowMs);
+      break;
+    }
     if (!s.frameOut) {
       if (!paced) break;
       if (s.tries >= s.options.frameTries) {

@@ -99,6 +99,17 @@ inline uint32_t dot11BuildAuth(uint8_t *f, uint32_t capacity, const uint8_t *own
   return bytes;
 }
 
+// Raw authentication frame (used for WPA3 SAE commit/confirm): copies body (from algorithm word on) after the 24-byte header.
+inline uint32_t dot11BuildAuthRaw(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
+                                  const uint8_t *body, uint32_t bodyLength)
+{
+  using namespace dot11detail;
+  if (!f || !own || !bssid || !body || bodyLength < kDot11AuthBodyBytes || kDot11HeaderBytes + bodyLength > capacity) return 0;
+  header(f, kDot11Auth, bssid, own, bssid, seq);
+  for (uint32_t i = 0; i < bodyLength; ++i) f[kDot11HeaderBytes + i] = body[i];
+  return kDot11HeaderBytes + bodyLength;
+}
+
 // ----------------------------------------------------------------------------------------- the association request
 struct AssocRequest {
   const uint8_t *own = nullptr, *bssid = nullptr;
@@ -110,6 +121,8 @@ struct AssocRequest {
   const ScanEntry *net = nullptr;   // the network's capability, rates and RSN element decide what is offered
   bool rsn = false;                 // WPA2: an RSN element of our choice goes in
   bool pmf = false;                 // 802.11w management frame protection (MFPC + BIP-CMAC-128)
+  bool mfpr = false;                // announce MFP Required in RSN capabilities when PMF is active
+  bool rsnxeH2e = false;            // announce SAE H2E support in RSNXE (element 244)
   uint8_t groupCipher = kRsnCipherCcmp, pairwise = kRsnCipherCcmp, akm = kRsnAkmPsk;
   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
   int8_t minPowerDbm = 0, maxPowerDbm = 20;
@@ -131,18 +144,19 @@ inline uint16_t dot11AssocCapability(const AssocRequest &r)
   return cap;
 }
 
-// RSN element as sent in AssocReq and EAPOL M2: 22 bytes (WPA2-PSK), or 28 bytes with PMF (MFPC + PMKID=0 + BIP-CMAC-128).
+// RSN element as sent in AssocReq and EAPOL M2: 22 bytes (WPA2-PSK), or 28 bytes with PMF (MFPC[|MFPR] + PMKID=0 + BIP-CMAC-128).
 inline uint32_t dot11BuildRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm,
-                                     bool pmf = false)
+                                     bool pmf = false, bool mfpr = false)
 {
   const uint32_t need = pmf ? 28u : 22u;
   if (!out || capacity < need) return 0;
+  const uint8_t rsnCap0 = pmf ? uint8_t(kRsnCapMfpCapable | (mfpr ? kRsnCapMfpRequired : 0u)) : uint8_t(0);
   const uint8_t e[28] = {
       uint8_t(kDot11ElementRsn), uint8_t(need - 2u), 1, 0,
       0x00, 0x0f, 0xac, group,
       1, 0, 0x00, 0x0f, 0xac, pairwise,
       1, 0, 0x00, 0x0f, 0xac, akm,
-      pmf ? uint8_t(kRsnCapMfpCapable) : uint8_t(0), 0,
+      rsnCap0, 0,
       0, 0,
       0x00, 0x0f, 0xac, kRsnCipherBip,
   };
@@ -161,7 +175,8 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
   const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
                    (r.rsn ? (r.pmf ? 28u : 22u) : 0u) + (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
-                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
+                   (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.rsn && r.rsnxeH2e ? 3u : 0u) + (r.wmm ? 2 + 7 : 0) +
+                   (r.he ? 2 + heIeSize(*r.he) : 0);
   if (capacity < bytes) return 0;
   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
   uint32_t at = kDot11HeaderBytes;
@@ -191,13 +206,13 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     f[at++] = r.channelCount;
   }
   if (r.rsn) {
-    // Version 1, group suite, pairwise suite, AKM suite, RSN caps (MFPC if PMF, else 0);
+    // Version 1, group suite, pairwise suite, AKM suite, RSN caps (MFPC[|MFPR] if PMF, else 0);
     // appends PMKID=0 and BIP-CMAC-128 when PMF is active.
-    const uint32_t rsnLen = dot11BuildRsnElement(f + at, capacity - at, r.groupCipher, r.pairwise, r.akm, r.pmf);
+    const uint32_t rsnLen = dot11BuildRsnElement(f + at, capacity - at, r.groupCipher, r.pairwise, r.akm, r.pmf, r.mfpr);
     if (!rsnLen) return 0;
     at += rsnLen;
   }
-  // HT's capability (after RSN, in the standard's order), then VHT's, then WMM's information element (a vendor element, last)
+  // HT's capability (after RSN, in the standard's order), then VHT's, RSNXE, HE, and WMM last
   if (r.ht) {
     f[at++] = kDot11ElementHtCap;
     f[at++] = kDot11HtCapBytes;
@@ -221,6 +236,11 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
     put16(body + 8, kOwnVhtMcsMap);      // transmit
     put16(body + 10, 0);
     at += kDot11VhtCapBytes;
+  }
+  if (r.rsn && r.rsnxeH2e) {
+    f[at++] = uint8_t(kDot11ElementRsnxe);
+    f[at++] = 1;
+    f[at++] = uint8_t(kRsnxeCapSaeH2e);
   }
   if (r.he) {
     f[at++] = kHeExtensionId;
@@ -349,6 +369,9 @@ inline const char *dot11StatusName(uint16_t status)
   case 40: return "an invalid element";
   case 43: return "an invalid key-management suite";
   case 45: return "an invalid RSN capability field";
+  case 76: return "anti-clogging token required";
+  case 77: return "unsupported finite cyclic group";
+  case 126: return "SAE hash-to-element";
   default: return "a status of the standard's table";
   }
 }

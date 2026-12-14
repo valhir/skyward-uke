@@ -112,9 +112,18 @@ int main()
     CHECK(piano_wifi_profile_stamp_same(&s1, &s2));
     s2.ctime_nsec = 5;   // a chmod
     CHECK(!piano_wifi_profile_stamp_same(&s1, &s2));
+    const char sae[] = "ssid=wpa3net\nsecurity=wpa3-sae\npsk=a\n";
+    CHECK(piano_wifi_profile_parse(reinterpret_cast<const uint8_t *>(sae), sizeof sae - 1, &q) == nullptr);
+    CHECK(q.security == PianoWifiSecWpa3Sae && q.psk_len == 1 &&
+          std::strcmp(piano_wifi_security_name(PianoWifiSecWpa3Sae), "WPA3-SAE") == 0);
+    // WPA3-SAE requires a raw 1..63 ASCII passphrase, not a 64-hex WPA2 PMK
+    const char saeHex[] = "ssid=wpa3net\nsecurity=wpa3-sae\n"
+                          "psk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    CHECK(piano_wifi_profile_parse(reinterpret_cast<const uint8_t *>(saeHex), sizeof saeHex - 1, &q) != nullptr);
     const char *bad[] = {"ssid=x\nsecurity=wep\n", "ssid=x\n", "ssid=x\nsecurity=open\ncolour=blue\n",
                          "ssid=x\nsecurity=wpa2-psk\npsk=short\n", "ssid=x\nsecurity=open\nmac=02:00:00:00:00\n",
-                         "ssid=012345678901234567890123456789012\nsecurity=open\n"};
+                         "ssid=012345678901234567890123456789012\nsecurity=open\n",
+                         "ssid=x\nsecurity=wpa3-sae\n"};
     for (const char *b : bad)
       CHECK(piano_wifi_profile_parse(reinterpret_cast<const uint8_t *>(b), uint32_t(std::strlen(b)), &q) != nullptr);
   }

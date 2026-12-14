@@ -1015,10 +1015,14 @@ constexpr uint32_t kWmiMgmtTxStatusOk = 0;        // the completion's status: 0 
 // 802.11 frames of the association (the frame control's first byte, type management, and the fields each body begins with).
 constexpr uint8_t kDot11AssocRequest = 0x00, kDot11AssocResponse = 0x10, kDot11Disassoc = 0xa0, kDot11Auth = 0xb0,
                   kDot11Deauth = 0xc0;
-constexpr uint32_t kDot11AuthOpen = 0, kDot11AuthBodyBytes = 6, kDot11AssocRespFixedBytes = 6;
+constexpr uint32_t kDot11AuthOpen = 0, kDot11AuthSae = 3, kDot11AuthSaeCommit = 1, kDot11AuthSaeConfirm = 2;
+constexpr uint32_t kDot11AuthBodyBytes = 6, kDot11AuthBodyMax = 512, kDot11AssocRespFixedBytes = 6;
+constexpr uint16_t kDot11StatusAntiClogging = 76, kDot11StatusUnsupportedGroup = 77, kDot11StatusHashToElement = 126;
 constexpr uint16_t kDot11CapEss = 0x0001, kDot11CapPrivacy = 0x0010, kDot11CapShortPreamble = 0x0020,
                    kDot11CapShortSlot = 0x0400;
-constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50;
+constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRsn = 48, kDot11ElementExtRates = 50,
+                   kDot11ElementRsnxe = 244;
+constexpr uint8_t kRsnxeCapSaeH2e = 1u << 5;
 constexpr uint16_t kDot11ReasonLeaving = 3;
 // RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 6 BIP-CMAC-128; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
 // capability bits 6 (management frame protection required) and 7 (capable).

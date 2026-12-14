@@ -483,7 +483,16 @@ static void testChoice()
   CHECK(stadetail::securityFits(sec) && sec.pmf && sec.akm == kRsnAkmPskSha256);
   sec.choice.net.security.rsnCaps = 0;
   sec.choice.net.security.akm = 1u << kRsnAkmSae;
-  CHECK(!stadetail::securityFits(sec));                      // WPA3 only
+  CHECK(!stadetail::securityFits(sec));                      // WPA3 only refused under WPA2-PSK profile
+  sec.security = PianoWifiSecWpa3Sae;
+  CHECK(!stadetail::securityFits(sec));                      // SAE requires MFPC
+  sec.choice.net.security.rsnCaps = kRsnCapMfpCapable | kRsnCapMfpRequired;
+  sec.choice.net.security.rsnxeCap = kRsnxeCapSaeH2e;
+  CHECK(stadetail::securityFits(sec) && sec.rsn && sec.sae && sec.saeH2e && sec.pmf && sec.pmfRequired &&
+        sec.akm == kRsnAkmSae);
+  sec.choice.net.security.rsnxeCap = 0;
+  sec.choice.net.security.rsnCaps = kRsnCapMfpCapable;
+  CHECK(stadetail::securityFits(sec) && sec.rsn && sec.sae && !sec.saeH2e && sec.pmf && !sec.pmfRequired);
 }
 
 // ================================================================================================ the machine, end to end
@@ -1711,6 +1720,114 @@ static void testCustomAggrSize()
   }
 }
 
+static void testJoinWpa3Sae()
+{
+  auto saeBeacon = [&](bool h2e) {
+    // RSN IE: CCMP group, 1x CCMP pairwise, 1x SAE (00-0f-ac:8), MFPC|MFPR (0x00c0), PMKID count 0, BIP-CMAC-128
+    std::vector<uint8_t> body = {
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+        0x01, 0x00, 0x00, 0x0f, 0xac, 0x08,
+        0xc0, 0x00,
+        0x00, 0x00,
+        0x00, 0x0f, 0xac, 0x06,
+    };
+    std::vector<uint8_t> f(kDot11HeaderBytes + 12, 0);
+    f[0] = kDot11SubtypeBeacon;
+    std::memset(f.data() + 4, 0xff, 6);
+    std::memcpy(f.data() + 10, kAp5, 6);
+    std::memcpy(f.data() + 16, kAp5, 6);
+    f[kDot11HeaderBytes + 8] = 100;
+    const uint16_t cap = kDot11CapEss | kDot11CapPrivacy | kDot11CapSpectrumMgmt;
+    f[kDot11HeaderBytes + 10] = uint8_t(cap);
+    f[kDot11HeaderBytes + 11] = uint8_t(cap >> 8);
+    f.push_back(0); f.push_back(sizeof kName); f.insert(f.end(), kName, kName + sizeof kName);
+    f.push_back(1); f.push_back(3); f.push_back(0x8c); f.push_back(0x98); f.push_back(0xb0);
+    f.push_back(uint8_t(kDot11ElementRsn)); f.push_back(uint8_t(body.size()));
+    f.insert(f.end(), body.begin(), body.end());
+    if (h2e) {
+      f.push_back(uint8_t(kDot11ElementRsnxe)); f.push_back(1); f.push_back(kRsnxeCapSaeH2e);
+    }
+    return f;
+  };
+
+  // Happy path: SAE H2E commit/confirm exchange relayed through user-space callbacks -> AssocReq w/ SAE+MFPR+RSNXE -> VDEV_UP
+  {
+    Model m;
+    addToList(m.list, saeBeacon(true), 5180, -45);
+    m.answerAuth = false;   // Model must NOT send Open System AuthResp
+    std::vector<std::vector<uint8_t>> saeRxBodies;
+    m.sta.onSaeRx = [](void *ctx, const uint8_t *body, uint32_t len) {
+      reinterpret_cast<std::vector<std::vector<uint8_t>> *>(ctx)->emplace_back(body, body + len);
+    };
+    StaOptions o = fastOptions();
+    o.holdMs = 0;
+    m.begin(o, true, PianoWifiSecWpa3Sae);
+    m.sta.ctx = &saeRxBodies;   // preserve Model::report/note expectations or run step-by-step
+    m.sta.note = nullptr;
+    m.sta.report = nullptr;
+
+    for (unsigned n = 0; n < 3000 && m.sta.step != kStaAuth; ++n) m.turn();
+    CHECK(m.sta.step == kStaAuth && m.sta.sae && m.sta.saeH2e && m.sta.pmfRequired);
+    // Advance several ms without Open System TX happening on its own
+    m.turn(100);
+    CHECK(m.sta.step == kStaAuth && m.authFrame.empty());
+
+    // Queue SAE Commit (alg=3, seq=1, status=126 H2E, group=19)
+    std::vector<uint8_t> commitBody = {0x03, 0x00, 0x01, 0x00, 0x7e, 0x00, 0x13, 0x00};
+    for (uint8_t i = 0; i < 96; ++i) commitBody.push_back(uint8_t(i + 1));
+    CHECK(staQueueSaeAuthTx(m.sta, commitBody.data(), uint32_t(commitBody.size()), m.now));
+    for (unsigned n = 0; n < 50 && m.authFrame.empty(); ++n) m.turn();
+    CHECK(m.authFrame.size() == kDot11HeaderBytes + commitBody.size());
+    CHECK(std::memcmp(m.authFrame.data() + kDot11HeaderBytes, commitBody.data(), commitBody.size()) == 0);
+
+    // Simulate AP SAE Commit & Confirm arriving
+    m.frameUp(1, answerFrame(kDot11Auth, kOwn, kAp5, commitBody), 5180);
+    std::vector<uint8_t> confirmBody = {0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00};
+    for (uint8_t i = 0; i < 32; ++i) confirmBody.push_back(uint8_t(0xa0 + i));
+    m.frameUp(2, answerFrame(kDot11Auth, kOwn, kAp5, confirmBody), 5180);
+    for (unsigned n = 0; n < 20 && saeRxBodies.size() < 2; ++n) m.turn();
+    CHECK(saeRxBodies.size() == 2 && saeRxBodies[0] == commitBody && saeRxBodies[1] == confirmBody);
+
+    // Complete SAE auth -> enters kStaAssoc, sends AssocReq with SAE+MFPR+RSNXE, completes VDEV_UP
+    CHECK(staSaeComplete(m.sta, true, true, 0, m.now));
+    CHECK(m.sta.step == kStaAssoc);
+    for (unsigned n = 0; n < 3000 && m.sta.step != kStaAssociated; ++n) m.turn();
+    CHECK(m.sta.step == kStaAssociated && m.sta.vdevUp && !m.sta.authorized && m.sta.sae && m.sta.pmf);
+    CHECK((m.peerAssocFlags & (kWmiPeerFlagNeedPtk4Way | kWmiPeerFlagPmf | kWmiPeerFlagAuth)) ==
+          (kWmiPeerFlagNeedPtk4Way | kWmiPeerFlagPmf));
+
+    // Verify AssocReq contains AKM 8 + MFPC|MFPR (0xc0) + RSNXE (0xf4 0x01 0x20)
+    bool sawRsn = false, sawRsnxe = false;
+    const size_t bodyOff = kDot11HeaderBytes + 4;
+    for (size_t at = bodyOff; at + 2 <= m.assocFrame.size();) {
+      const uint8_t id = m.assocFrame[at], len = m.assocFrame[at + 1];
+      if (at + 2 + len > m.assocFrame.size()) break;
+      if (id == kDot11ElementRsn && len == 26) {
+        sawRsn = m.assocFrame[at + 2 + 17] == kRsnAkmSae && m.assocFrame[at + 2 + 18] == 0xc0;
+      } else if (id == kDot11ElementRsnxe && len == 1) {
+        sawRsnxe = m.assocFrame[at + 2] == kRsnxeCapSaeH2e;
+      }
+      at += 2 + len;
+    }
+    CHECK(sawRsn && sawRsnxe);
+  }
+
+  // SAE failure / timeout path tears down cleanly
+  {
+    Model m;
+    addToList(m.list, saeBeacon(false), 5180, -45);
+    m.answerAuth = false;
+    StaOptions o = fastOptions();
+    m.begin(o, true, PianoWifiSecWpa3Sae);
+    for (unsigned n = 0; n < 3000 && m.sta.step != kStaAuth; ++n) m.turn();
+    CHECK(m.sta.step == kStaAuth && !m.sta.saeH2e);
+    CHECK(staSaeComplete(m.sta, false, false, kDot11StatusUnsupportedGroup, m.now));
+    CHECK(m.run() == kStaStopped && m.sta.error == kStaErrAuthRefused &&
+          m.sta.authStatus == kDot11StatusUnsupportedGroup && m.sta.peerDeleted && m.sta.vdevStopped);
+  }
+}
+
 int main()
 {
   testBlockedTeardown();
@@ -1728,6 +1845,7 @@ int main()
   testPeerMap();
   testChoice();
   testJoinWpa2();
+  testJoinWpa3Sae();
   testJoinOpen();
   testFailures();
   std::printf(failures ? "sta_host: %d check(s) failed\n" : "sta_host: all passed\n", failures);
