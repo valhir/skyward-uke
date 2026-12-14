@@ -137,7 +137,7 @@ struct Args {
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
   uint32_t noc, socreset, msi, ctxearly, ras;
-  uint32_t rddm, q6dump, rxdmaDiag, q6peek, dpFull23, defer, wake;
+  uint32_t rddm, q6dump, rxdmaDiag, q6peek, dpFull23, pmkSleepClk, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
   bool nativeBoot, currentJoinReceipt;
@@ -249,10 +249,12 @@ void readArgs()
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
   // piano-wifi-rxdmadiag=MASK: opt-in read-only BAR0 dumps (bit0: RXDMA 88-word ctl + stage timeline; bit1: H2/H3 18-block UMAC/RXOLE/0xe093/0xe095; bit2: H2-rem/WBM/WMAC-RXPCU 17-block snapshot).
   gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
-  // piano-wifi-q6peek=MASK: opt-in synchronous QMI 0x0030 snapshots (bit0: r2 0xe0943000 + tp 0x0147f300; bit1: rx0/1/3 R0 +0x30..+0x4c + H5 12-block UMAC/WCSS/DMAC/s_pmm_r2; bit2: R2 8-block DMAC_CMN/DMAC_M0-M1/GLOTIM/SLP_TMR + PMK8550 GPIO1..4 SPMI).
+  // piano-wifi-q6peek=MASK: opt-in synchronous QMI 0x0030 snapshots (bit0: r2 0xe0943000 + tp 0x0147f300; bit1: rx0/1/3 R0 +0x30..+0x4c + H5 12-block UMAC/WCSS/DMAC/s_pmm_r2; bit2: R2 8-block DMAC_CMN/DMAC_M0-M1/GLOTIM/SLP_TMR + PMK8550 GPIO1..4 SPMI; bit3: R4 4-block WBM2RXDMA_LINK/RXDMA2REO_CMD/RXDMA_ERR_DST/dst0 R0).
   gArgs.q6peek = bootArg("piano-wifi-q6peek", 0);
   // piano-wifi-dp-full23=1: opt-in 23-ring host DP init (+TCL4/WBM2SW5/REO2SW5..8) and CE4_SRC=256 alignment.
   gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
+  // piano-wifi-pmk-sleep-clk=1: opt-in configuration of PMK8550 GPIO3 (0x0ba, owner EE0) to func1 alt_sleep_clk (32.768 kHz).
+  gArgs.pmkSleepClk = bootArg("piano-wifi-pmk-sleep-clk", 0) == 1 ? 1u : 0u;
   // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
   //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
   gArgs.defer = bootArg("piano-wifi-defer", 1);
@@ -977,6 +979,33 @@ void reportPmic()
            kPmk8550GpioPins[i].name, p.ppid, p.apid, p.owner, p.type, p.subtype, p.status, p.regs40[0], p.regs40[1],
            p.regs40[2], p.regs40[4], p.regs40[5], p.regs40[6]);
     }
+  }
+  if (gArgs.pmkSleepClk != 0) {
+    Pmk8550SleepClkResult res;
+    auto writeByte = [](int apid, uint8_t reg, uint8_t val, uint32_t *statusOut) -> bool {
+      if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return false;
+      const uint64_t chnlPa = kSpmiChnl + uint64_t(apid) * kSpmiChnlStride;
+      IODeviceMemory *m = IODeviceMemory::withRange(chnlPa, kSpmiChnlStride);
+      IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+      if (m) m->release();
+      if (!map) return false;
+      const uintptr_t va = uintptr_t(map->getVirtualAddress());
+      const auto r = pianospmi::write(
+          [va](uint32_t off) { return rd32(va + uintptr_t(off)); },
+          [va](uint32_t off, uint32_t v) {
+            __asm__ volatile("str %w0, [%1]\ndsb sy" ::"r"(v), "r"(va + uintptr_t(off)) : "memory");
+          },
+          [](unsigned us) { IODelay(us); }, reg, &val, 1, statusOut);
+      map->release();
+      return r == pianospmi::Result::ok;
+    };
+    configurePmk8550SleepClk(gSpmi, s.arbiter, writeByte, res, &s.commands, &s.typeUnstable);
+    note("pmk8550_sleep_clk: ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
+         "after(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) why=%s fail_reg=%02x fail_st=%08x",
+         unsigned(res.ok), res.before.apid, res.before.owner, res.writesDone, res.before.regs40[0], res.before.regs40[1],
+         res.before.regs40[2], res.before.regs40[4], res.before.regs40[5], res.before.regs40[6], res.after.regs40[0],
+         res.after.regs40[1], res.after.regs40[2], res.after.regs40[4], res.after.regs40[5], res.after.regs40[6], res.why,
+         res.failReg, res.failStatus);
   }
   note("SPMI: %u observer read commands, %u refused stores; TYPE reads: %u tried again for a regulator of the expected kind, %u "
        "read two different values", s.commands, gSpmiRefused, s.typeRetries, s.typeUnstable);
@@ -4076,6 +4105,43 @@ static __attribute__((noinline)) void dumpQ6Peek(const char *when)
     note("level 6: q6peek %s r2_summary: 903030=%08x 903070=%08x 906020=%08x 906074=%08x 906078=%08x 909078=%08x "
          "glotim=%08x:%08x b9001c=%08x slptmr=%08x:%08x (ok=%#x)",
          when, v903030, v903070, v906020, v906074, v906078, v909078, glotimLo, glotimHi, vB9001c, slpLo, slpHi,
+         okMask);
+    noteDrain();
+  }
+  if (gArgs.q6peek & 8u) {
+    uint8_t r4DiagBuf[128] = {};
+    uint32_t okMask = 0;
+    uint32_t wbmSize = 0, wbmMisc = 0, wbmTp = 0, wbm3c = 0, wbm44 = 0;
+    uint32_t cmdMisc = 0, cmdHp = 0, cmd2c = 0, errMisc = 0, dstMisc = 0, dstHp = 0, dst24 = 0, dst28 = 0;
+    for (unsigned i = 0; i < kQ6PeekR4SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekR4Specs[i];
+      uint32_t got = 0;
+      int rc = 0;
+      for (uint32_t k = 0; k < sizeof r4DiagBuf; ++k) r4DiagBuf[k] = 0;
+      if (!readAndDump(sp.tag, sp.memType, sp.offset, sp.dispBase, r4DiagBuf, sp.length, &got, &rc)) continue;
+      okMask |= (1u << i);
+      if (i == 0) {
+        wbmSize = dpdetail::get32(r4DiagBuf + 0x0cu);
+        wbmMisc = dpdetail::get32(r4DiagBuf + 0x10u);
+        wbmTp = dpdetail::get32(r4DiagBuf + 0x1cu);
+        wbm3c = dpdetail::get32(r4DiagBuf + 0x3cu);
+        wbm44 = dpdetail::get32(r4DiagBuf + 0x44u);
+      } else if (i == 1) {
+        cmdMisc = dpdetail::get32(r4DiagBuf + 0x10u);
+        cmdHp = dpdetail::get32(r4DiagBuf + 0x14u);
+        cmd2c = dpdetail::get32(r4DiagBuf + 0x2cu);
+      } else if (i == 2) {
+        errMisc = dpdetail::get32(r4DiagBuf + 0x10u);
+      } else if (i == 3) {
+        dstMisc = dpdetail::get32(r4DiagBuf + 0x10u);
+        dstHp = dpdetail::get32(r4DiagBuf + 0x14u);
+        dst24 = dpdetail::get32(r4DiagBuf + 0x24u);
+        dst28 = dpdetail::get32(r4DiagBuf + 0x28u);
+      }
+    }
+    note("level 6: q6peek %s r4_summary: wbm(sz=%08x misc=%08x tp=%08x w3c=%08x w44=%08x) cmd(misc=%08x hp=%08x w2c=%08x) "
+         "err(misc=%08x) dst0(misc=%08x hp=%08x w24=%08x w28=%08x) (ok=%#x)",
+         when, wbmSize, wbmMisc, wbmTp, wbm3c, wbm44, cmdMisc, cmdHp, cmd2c, errMisc, dstMisc, dstHp, dst24, dst28,
          okMask);
     noteDrain();
   }

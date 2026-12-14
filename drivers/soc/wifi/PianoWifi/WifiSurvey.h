@@ -380,6 +380,82 @@ inline void surveyPmk8550Gpios(const Io &io, const Arbiter &a, PmicPeripheral (&
   }
 }
 
+// Opt-in (piano-wifi-pmk-sleep-clk=1) configuration of PMK8550 GPIO 3 (SID 0, page 0x0ba, alt_sleep_clk 32.768 kHz).
+// Register values match Linux drivers/pinctrl/qcom/pinctrl-spmi-gpio.c (GPIO_LV_VIN2 subtype 0x12) + live-fdt.dts
+// alt_sleep_clk_default: bias-disable, power-source=0, output-enable, function="func1", MASTER_EN=1.
+inline constexpr uint64_t kSpmiChnl = 0x0c500000ULL;
+inline constexpr uint32_t kSpmiChnlStride = 0x1000u;
+inline constexpr uint8_t kPmk8550Gpio3Sid = 0u, kPmk8550Gpio3Page = 0xbau;
+inline constexpr uint8_t kPmicGpioType = 0x10u, kPmicGpioSubtypeLvVin2 = 0x12u;
+
+struct PmicGpioRegWrite {
+  uint8_t reg;
+  uint8_t val;
+};
+
+inline constexpr PmicGpioRegWrite kPmk8550SleepClkWrites[5] = {
+    {0x41u, 0x00u},  // DIG_VIN_CTL: power-source 0
+    {0x42u, 0x05u},  // DIG_PULL_CTL: PMIC_GPIO_PULL_DISABLE (bias-disable)
+    {0x40u, 0x01u},  // MODE_CTL: LV/MV DIGITAL_OUTPUT (input-disable, output-enable)
+    {0x44u, 0x02u},  // LV_MV_DIG_OUT_SOURCE_CTL: func1 (non-inverted)
+    {0x46u, 0x80u},  // EN_CTL: MASTER_EN
+};
+inline constexpr unsigned kPmk8550SleepClkWriteCount =
+    sizeof(kPmk8550SleepClkWrites) / sizeof(kPmk8550SleepClkWrites[0]);
+
+struct Pmk8550SleepClkResult {
+  bool ok = false;
+  unsigned writesDone = 0;
+  uint8_t failReg = 0;
+  uint32_t failStatus = 0;
+  const char *why = "";
+  PmicPeripheral before;
+  PmicPeripheral after;
+};
+
+template <class WriteByte>
+inline void configurePmk8550SleepClk(const Io &io, const Arbiter &a, WriteByte writeByte,
+                                     Pmk8550SleepClkResult &out, unsigned *commands,
+                                     unsigned *unstable = nullptr)
+{
+  out = Pmk8550SleepClkResult();
+  if (!a.v7) {
+    out.why = "arbiter not v7";
+    return;
+  }
+  pmicRead(io, a, kPmk8550Gpio3Sid, kPmk8550Gpio3Page, out.before, true, commands, unstable);
+  if (!out.before.present || !out.before.read || out.before.result != ReadResult::ok) {
+    out.why = "gpio3 not readable";
+    return;
+  }
+  if (out.before.owner != 0u) {
+    out.why = "gpio3 owner != EE 0";
+    return;
+  }
+  if (out.before.type != kPmicGpioType || out.before.subtype != kPmicGpioSubtypeLvVin2) {
+    out.why = "unexpected gpio3 type/subtype";
+    return;
+  }
+  for (unsigned i = 0; i < kPmk8550SleepClkWriteCount; ++i) {
+    uint32_t st = 0;
+    if (!writeByte(out.before.apid, kPmk8550SleepClkWrites[i].reg, kPmk8550SleepClkWrites[i].val, &st)) {
+      out.failReg = kPmk8550SleepClkWrites[i].reg;
+      out.failStatus = st;
+      out.why = "spmi write failed";
+      return;
+    }
+    ++out.writesDone;
+  }
+  pmicRead(io, a, kPmk8550Gpio3Sid, kPmk8550Gpio3Page, out.after, true, commands, unstable);
+  if (!out.after.read || out.after.result != ReadResult::ok || out.after.regs40[0] != 0x01u ||
+      out.after.regs40[1] != 0x00u || out.after.regs40[2] != 0x05u || out.after.regs40[4] != 0x02u ||
+      out.after.regs40[6] != 0x80u) {
+    out.why = "readback mismatch";
+    return;
+  }
+  out.ok = true;
+}
+
 // --------------------------------------------------------------------------------------------------- apps SMMU, read only
 // Every stream-match group that matches a stream (ARM SMMUv2: SMR valid bit 31, mask 30:16, id 14:0; S2CR type 17:16 (0 translate
 // through context bank 7:0, 1 bypass, 2 fault)), with the bank's SCTLR when it translates.

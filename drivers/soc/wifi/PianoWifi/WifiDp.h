@@ -1332,4 +1332,14 @@ inline constexpr Q6PeekH5Spec kQ6PeekR2Specs[8] = {
 };
 inline constexpr unsigned kQ6PeekR2SpecCount = sizeof(kQ6PeekR2Specs) / sizeof(kQ6PeekR2Specs[0]);
 
+// Read-only QMI 0x0030 Q6 peek table (piano-wifi-q6peek bit3): Candidate R4 missing RXDMA R0 baselines
+// (WBM2RXDMA_LINK, RXDMA2REO_CMD, RXDMA_ERR_DST, and DST0 M0 full 30-word R0 windows).
+inline constexpr Q6PeekH5Spec kQ6PeekR4Specs[4] = {
+    {"r0_wbm2rxdma_link", 0x0cu, 0x00942438u, 0xe0942438u, 120u},
+    {"r0_rxdma2reo_cmd", 0x0cu, 0x009425a0u, 0xe09425a0u, 120u},
+    {"r0_rxdma_err_dst", 0x0cu, 0x00942618u, 0xe0942618u, 120u},
+    {"r0_dst0_m0", 0x0cu, 0x00942690u, 0xe0942690u, 120u},
+};
+inline constexpr unsigned kQ6PeekR4SpecCount = sizeof(kQ6PeekR4Specs) / sizeof(kQ6PeekR4Specs[0]);
+
 }  // namespace pianowifi

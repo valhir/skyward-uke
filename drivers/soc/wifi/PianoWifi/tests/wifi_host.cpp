@@ -416,6 +416,81 @@ static void testPmk8550Gpios()
   CHECK(oldCmds == 0u && old.commands == 0u);
 }
 
+static void testPmk8550SleepClk()
+{
+  CHECK(kPmk8550SleepClkWriteCount == 5u);
+  CHECK(kSpmiChnl == 0x0c500000ULL && kSpmiChnlStride == 0x1000u);
+
+  // 1. Happy path: owner EE 0, type 0x10 / subtype 0x12, Boot 84 initial state -> func1 alt_sleep_clk.
+  Arb m;
+  const int apid = int(m.next);
+  m.place(0x0ba, 0x10, 0x12);
+  m.reg(0x0ba, 0x08, 0x80);
+  m.reg(0x0ba, 0x40, 0x00);
+  m.reg(0x0ba, 0x41, 0x00);
+  m.reg(0x0ba, 0x42, 0x04);
+  m.reg(0x0ba, 0x44, 0x00);
+  m.reg(0x0ba, 0x45, 0x01);
+  m.reg(0x0ba, 0x46, 0x80);
+  struct WriteLog {
+    uint8_t reg;
+    uint8_t val;
+  };
+  std::vector<WriteLog> log;
+  auto wr = [&](int gotApid, uint8_t reg, uint8_t val, uint32_t *st) -> bool {
+    CHECK(gotApid == apid);
+    log.push_back({reg, val});
+    m.reg(0x0ba, reg, val);
+    *st = 0x1u;
+    return true;
+  };
+  Pmk8550SleepClkResult res;
+  unsigned cmds = 0, unstable = 0;
+  configurePmk8550SleepClk(m.io(), spmiArbiter(m.io()), wr, res, &cmds, &unstable);
+  CHECK(res.ok && res.writesDone == 5u && log.size() == 5u);
+  CHECK(res.before.owner == 0u && res.before.regs40[0] == 0x00u && res.before.regs40[2] == 0x04u);
+  CHECK(res.after.regs40[0] == 0x01u && res.after.regs40[1] == 0x00u && res.after.regs40[2] == 0x05u &&
+        res.after.regs40[4] == 0x02u && res.after.regs40[5] == 0x01u && res.after.regs40[6] == 0x80u);
+  for (unsigned i = 0; i < kPmk8550SleepClkWriteCount; ++i)
+    CHECK(log[i].reg == kPmk8550SleepClkWrites[i].reg && log[i].val == kPmk8550SleepClkWrites[i].val);
+
+  // 2. Safety refusals: wrong owner or wrong subtype must issue zero writes.
+  Arb badOwner;
+  const uint32_t badApid = badOwner.next;
+  badOwner.place(0x0ba, 0x10, 0x12);
+  badOwner.cnfg[4u * badApid] = 4u;
+  badOwner.reg(0x0ba, 0x08, 0x80);
+  unsigned badWrites = 0;
+  auto wrNoop = [&](int, uint8_t, uint8_t, uint32_t *) -> bool {
+    ++badWrites;
+    return true;
+  };
+  Pmk8550SleepClkResult rOwner;
+  unsigned c2 = 0;
+  configurePmk8550SleepClk(badOwner.io(), spmiArbiter(badOwner.io()), wrNoop, rOwner, &c2);
+  CHECK(!rOwner.ok && rOwner.writesDone == 0u && badWrites == 0u);
+
+  Arb badSubtype;
+  badSubtype.place(0x0ba, 0x10, 0x10);
+  badSubtype.reg(0x0ba, 0x08, 0x80);
+  Pmk8550SleepClkResult rSub;
+  configurePmk8550SleepClk(badSubtype.io(), spmiArbiter(badSubtype.io()), wrNoop, rSub, &c2);
+  CHECK(!rSub.ok && rSub.writesDone == 0u && badWrites == 0u);
+
+  // 3. Abort early on SPMI write error.
+  unsigned countErr = 0;
+  auto wrFail2 = [&](int, uint8_t, uint8_t, uint32_t *st) -> bool {
+    if (++countErr == 2u) {
+      *st = 0x5u;
+      return false;
+    }
+    return true;
+  };
+  Pmk8550SleepClkResult rErr;
+  configurePmk8550SleepClk(m.io(), spmiArbiter(m.io()), wrFail2, rErr, &c2);
+  CHECK(!rErr.ok && rErr.writesDone == 1u && rErr.failReg == 0x42u && rErr.failStatus == 0x5u);
+}
+
 int main()
 {
   testHandoverOff();
@@ -426,6 +501,7 @@ int main()
   testPmic();
   testPmicGlitch();
   testPmk8550Gpios();
+  testPmk8550SleepClk();
   if (failures) {
     std::printf("wifi_host: %d failures\n", failures);
     return 1;

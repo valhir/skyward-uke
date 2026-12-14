@@ -1670,6 +1670,32 @@ int main()
     CHECK(kQ6PeekR2Specs[7].offset == 0x00b900a8u && kQ6PeekR2Specs[7].length == 8u);
   }
 
+  // ---- opt-in piano-wifi-q6peek bit3 (kQ6PeekR4Specs[4] read-only QMI 0x0030 R4 R0 table)
+  {
+    CHECK(kQ6PeekR4SpecCount == 4u);
+    uint32_t totalBytes = 0;
+    for (unsigned i = 0; i < kQ6PeekR4SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekR4Specs[i];
+      CHECK(sp.tag != nullptr);
+      CHECK(sp.length == 120u && (sp.length & 3u) == 0u);
+      CHECK((sp.offset & 3u) == 0u);
+      CHECK(sp.memType == 0x0cu);
+      CHECK(sp.dispBase == 0xe0000000u + sp.offset);
+      totalBytes += sp.length;
+      for (unsigned j = i + 1u; j < kQ6PeekR4SpecCount; ++j) {
+        const Q6PeekH5Spec &other = kQ6PeekR4Specs[j];
+        const bool disjoint =
+            (sp.offset + sp.length <= other.offset) || (other.offset + other.length <= sp.offset);
+        CHECK(disjoint);
+      }
+    }
+    CHECK(totalBytes == 480u);
+    CHECK(kQ6PeekR4Specs[0].offset == 0x00942438u);
+    CHECK(kQ6PeekR4Specs[1].offset == 0x009425a0u);
+    CHECK(kQ6PeekR4Specs[2].offset == 0x00942618u);
+    CHECK(kQ6PeekR4Specs[3].offset == 0x00942690u);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);
