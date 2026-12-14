@@ -362,6 +362,24 @@ inline void surveyPmic(const Io &io, PmicSurvey &s)
   }
 }
 
+// Opt-in read-only SPMI observer survey of PMK8550 pinctrl@b800 GPIOs 1..4 (SID 0, pages 0xb8..0xbb; gpio3 = 0x0ba alt_sleep_clk).
+inline constexpr PmicPin kPmk8550GpioPins[4] = {
+    {"pmk8550_gpio1", 0u, 0xb8u},
+    {"pmk8550_gpio2", 0u, 0xb9u},
+    {"pmk8550_gpio3", 0u, 0xbau},
+    {"pmk8550_gpio4", 0u, 0xbbu},
+};
+inline constexpr unsigned kPmk8550GpioPinCount = sizeof(kPmk8550GpioPins) / sizeof(kPmk8550GpioPins[0]);
+inline void surveyPmk8550Gpios(const Io &io, const Arbiter &a, PmicPeripheral (&out)[kPmk8550GpioPinCount],
+                               unsigned *commands, unsigned *unstable = nullptr)
+{
+  if (!a.v7) return;
+  for (unsigned i = 0; i < kPmk8550GpioPinCount; ++i) {
+    out[i] = PmicPeripheral();
+    pmicRead(io, a, kPmk8550GpioPins[i].sid, kPmk8550GpioPins[i].page, out[i], true, commands, unstable);
+  }
+}
+
 // --------------------------------------------------------------------------------------------------- apps SMMU, read only
 // Every stream-match group that matches a stream (ARM SMMUv2: SMR valid bit 31, mask 30:16, id 14:0; S2CR type 17:16 (0 translate
 // through context bank 7:0, 1 bypass, 2 fault)), with the bank's SCTLR when it translates.

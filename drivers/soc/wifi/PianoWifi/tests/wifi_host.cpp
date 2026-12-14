@@ -380,6 +380,42 @@ static void testPmicGlitch()
   CHECK(t.rails[4].chosen == -1 && t.rails[4].primary.present && t.rails[4].unexpected());
 }
 
+static void testPmk8550Gpios()
+{
+  CHECK(kPmk8550GpioPinCount == 4u);
+  for (unsigned i = 0; i < kPmk8550GpioPinCount; ++i) {
+    CHECK(kPmk8550GpioPins[i].sid == 0u);
+    CHECK(kPmk8550GpioPins[i].page == uint8_t(0xb8u + i));
+  }
+  Arb m;
+  m.place(0x0ba, 0x10, 0x09);   // pmk8550_gpio3 (alt_sleep_clk)
+  m.reg(0x0ba, 0x08, 0x80);
+  m.reg(0x0ba, 0x40, 0x11);     // mode
+  m.reg(0x0ba, 0x41, 0x00);     // vin
+  m.reg(0x0ba, 0x42, 0x05);     // pull
+  m.reg(0x0ba, 0x44, 0x02);     // src (func1)
+  m.reg(0x0ba, 0x45, 0x00);     // out
+  m.reg(0x0ba, 0x46, 0x80);     // en
+  PmicPeripheral gpios[kPmk8550GpioPinCount];
+  unsigned cmds = 0, unstable = 0;
+  surveyPmk8550Gpios(m.io(), spmiArbiter(m.io()), gpios, &cmds, &unstable);
+  CHECK(gpios[0].ppid == 0x0b8u && !gpios[0].present && !gpios[0].read);
+  CHECK(gpios[1].ppid == 0x0b9u && !gpios[1].present && !gpios[1].read);
+  CHECK(gpios[2].ppid == 0x0bau && gpios[2].present && gpios[2].read);
+  CHECK(gpios[2].type == 0x10u && gpios[2].subtype == 0x09u && gpios[2].status == 0x80u);
+  CHECK(gpios[2].regs40[0] == 0x11u && gpios[2].regs40[2] == 0x05u && gpios[2].regs40[4] == 0x02u &&
+        gpios[2].enabled());
+  CHECK(gpios[3].ppid == 0x0bbu && !gpios[3].present && !gpios[3].read);
+  CHECK(m.otherWrites == 0u && m.commands == cmds && unstable == 0u);
+
+  Arb old;
+  old.core[0] = 0x50000000;
+  unsigned oldCmds = 0;
+  PmicPeripheral oldGpios[kPmk8550GpioPinCount];
+  surveyPmk8550Gpios(old.io(), spmiArbiter(old.io()), oldGpios, &oldCmds);
+  CHECK(oldCmds == 0u && old.commands == 0u);
+}
+
 int main()
 {
   testHandoverOff();
@@ -389,6 +425,7 @@ int main()
   testCmdDb();
   testPmic();
   testPmicGlitch();
+  testPmk8550Gpios();
   if (failures) {
     std::printf("wifi_host: %d failures\n", failures);
     return 1;

@@ -249,7 +249,7 @@ void readArgs()
   gArgs.q6dump = bootArg("piano-wifi-q6dump", 0);
   // piano-wifi-rxdmadiag=MASK: opt-in read-only BAR0 dumps (bit0: RXDMA 88-word ctl + stage timeline; bit1: H2/H3 18-block UMAC/RXOLE/0xe093/0xe095; bit2: H2-rem/WBM/WMAC-RXPCU 17-block snapshot).
   gArgs.rxdmaDiag = bootArg("piano-wifi-rxdmadiag", 0);
-  // piano-wifi-q6peek=MASK: opt-in synchronous QMI 0x0030 snapshots (bit0: r2 0xe0943000 + tp 0x0147f300; bit1: rx0/1/3 R0 +0x30..+0x4c + H5 12-block UMAC/WCSS/DMAC/s_pmm_r2).
+  // piano-wifi-q6peek=MASK: opt-in synchronous QMI 0x0030 snapshots (bit0: r2 0xe0943000 + tp 0x0147f300; bit1: rx0/1/3 R0 +0x30..+0x4c + H5 12-block UMAC/WCSS/DMAC/s_pmm_r2; bit2: R2 8-block DMAC_CMN/DMAC_M0-M1/GLOTIM/SLP_TMR + PMK8550 GPIO1..4 SPMI).
   gArgs.q6peek = bootArg("piano-wifi-q6peek", 0);
   // piano-wifi-dp-full23=1: opt-in 23-ring host DP init (+TCL4/WBM2SW5/REO2SW5..8) and CE4_SRC=256 alignment.
   gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
@@ -961,6 +961,21 @@ void reportPmic()
       }
       note("pmic pin %s: ppid %03x type %02x/%02x status %02x mode %02x vin %02x pull %02x src %02x out %02x en %02x", kPmicPins[i].name,
            p.ppid, p.type, p.subtype, p.status, p.regs40[0], p.regs40[1], p.regs40[2], p.regs40[4], p.regs40[5], p.regs40[6]);
+    }
+  }
+  if ((gArgs.q6peek & 4u) != 0) {
+    PmicPeripheral gpios[kPmk8550GpioPinCount];
+    surveyPmk8550Gpios(gSpmi, s.arbiter, gpios, &s.commands, &s.typeUnstable);
+    for (unsigned i = 0; i < kPmk8550GpioPinCount; ++i) {
+      const PmicPeripheral &p = gpios[i];
+      if (!p.read) {
+        note("q6peek pmk8550 %s: ppid %03x apid %d owner %u %s (read %s)", kPmk8550GpioPins[i].name, p.ppid, p.apid,
+             p.owner, p.present ? "not readable" : "absent", resultName(p.result));
+        continue;
+      }
+      note("q6peek pmk8550 %s: ppid %03x apid %d owner %u type %02x/%02x status %02x mode %02x vin %02x pull %02x src %02x out %02x en %02x",
+           kPmk8550GpioPins[i].name, p.ppid, p.apid, p.owner, p.type, p.subtype, p.status, p.regs40[0], p.regs40[1],
+           p.regs40[2], p.regs40[4], p.regs40[5], p.regs40[6]);
     }
   }
   note("SPMI: %u observer read commands, %u refused stores; TYPE reads: %u tried again for a regulator of the expected kind, %u "
@@ -4029,6 +4044,40 @@ static __attribute__((noinline)) void dumpQ6Peek(const char *when)
       for (uint32_t k = 0; k < sizeof h5Buf; ++k) h5Buf[k] = 0;
       readAndDump(sp.tag, sp.memType, sp.offset, sp.dispBase, h5Buf, sp.length, &got, &rc);
     }
+  }
+  if (gArgs.q6peek & 4u) {
+    uint8_t r2DiagBuf[64] = {};
+    uint32_t okMask = 0;
+    uint32_t v903030 = 0, v903070 = 0, v906020 = 0, v906074 = 0, v906078 = 0, v909078 = 0;
+    uint32_t glotimLo = 0, glotimHi = 0, vB9001c = 0, slpLo = 0, slpHi = 0;
+    for (unsigned i = 0; i < kQ6PeekR2SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekR2Specs[i];
+      uint32_t got = 0;
+      int rc = 0;
+      for (uint32_t k = 0; k < sizeof r2DiagBuf; ++k) r2DiagBuf[k] = 0;
+      if (!readAndDump(sp.tag, sp.memType, sp.offset, sp.dispBase, r2DiagBuf, sp.length, &got, &rc)) continue;
+      okMask |= (1u << i);
+      if (i == 0) v903030 = dpdetail::get32(r2DiagBuf + 0u);
+      else if (i == 1) v903070 = dpdetail::get32(r2DiagBuf + 0u);
+      else if (i == 2) v906020 = dpdetail::get32(r2DiagBuf + 0x20u);
+      else if (i == 3) {
+        v906074 = dpdetail::get32(r2DiagBuf + 0x34u);
+        v906078 = dpdetail::get32(r2DiagBuf + 0x38u);
+      } else if (i == 4) v909078 = dpdetail::get32(r2DiagBuf + 0x38u);
+      else if (i == 5) {
+        glotimLo = dpdetail::get32(r2DiagBuf + 0u);
+        glotimHi = dpdetail::get32(r2DiagBuf + 4u);
+      } else if (i == 6) vB9001c = dpdetail::get32(r2DiagBuf + 0u);
+      else if (i == 7) {
+        slpLo = dpdetail::get32(r2DiagBuf + 0u);
+        slpHi = dpdetail::get32(r2DiagBuf + 4u);
+      }
+    }
+    note("level 6: q6peek %s r2_summary: 903030=%08x 903070=%08x 906020=%08x 906074=%08x 906078=%08x 909078=%08x "
+         "glotim=%08x:%08x b9001c=%08x slptmr=%08x:%08x (ok=%#x)",
+         when, v903030, v903070, v906020, v906074, v906078, v909078, glotimLo, glotimHi, vB9001c, slpLo, slpHi,
+         okMask);
+    noteDrain();
   }
 }
 

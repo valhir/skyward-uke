@@ -1318,4 +1318,18 @@ inline constexpr Q6PeekH5Spec kQ6PeekH5Specs[15] = {
 };
 inline constexpr unsigned kQ6PeekH5SpecCount = sizeof(kQ6PeekH5Specs) / sizeof(kQ6PeekH5Specs[0]);
 
+// Read-only QMI 0x0030 Q6 peek table (piano-wifi-q6peek bit2): Candidate R2 DMAC_CMN (0xe0903030/3070),
+// DMAC_M0/M1 IRQ/IDLE (0xe0906000..7f, 0xe0909040..7f), GLOTIM (0xe0b51030), and SLP_TMR (0xe0b9001c/a8).
+inline constexpr Q6PeekH5Spec kQ6PeekR2Specs[8] = {
+    {"h_903030", 0x0cu, 0x00903030u, 0xe0903030u, 4u},
+    {"h_903070", 0x0cu, 0x00903070u, 0xe0903070u, 4u},
+    {"h_906000", 0x0cu, 0x00906000u, 0xe0906000u, 64u},
+    {"h_906040", 0x0cu, 0x00906040u, 0xe0906040u, 64u},
+    {"h_909040", 0x0cu, 0x00909040u, 0xe0909040u, 64u},
+    {"h_b51030", 0x0cu, 0x00b51030u, 0xe0b51030u, 8u},
+    {"h_b9001c", 0x0cu, 0x00b9001cu, 0xe0b9001cu, 4u},
+    {"h_b900a8", 0x0cu, 0x00b900a8u, 0xe0b900a8u, 8u},
+};
+inline constexpr unsigned kQ6PeekR2SpecCount = sizeof(kQ6PeekR2Specs) / sizeof(kQ6PeekR2Specs[0]);
+
 }  // namespace pianowifi

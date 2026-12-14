@@ -1640,6 +1640,36 @@ int main()
           kQ6PeekH5Specs[14].length == 128u);
   }
 
+  // ---- opt-in piano-wifi-q6peek bit2 (kQ6PeekR2Specs[8] read-only QMI 0x0030 R2 table)
+  {
+    CHECK(kQ6PeekR2SpecCount == 8u);
+    uint32_t totalBytes = 0;
+    for (unsigned i = 0; i < kQ6PeekR2SpecCount; ++i) {
+      const Q6PeekH5Spec &sp = kQ6PeekR2Specs[i];
+      CHECK(sp.tag != nullptr);
+      CHECK(sp.length > 0u && sp.length <= 64u && (sp.length & 3u) == 0u);
+      CHECK((sp.offset & 3u) == 0u);
+      CHECK(sp.memType == 0x0cu);
+      CHECK(sp.dispBase == 0xe0000000u + sp.offset);
+      totalBytes += sp.length;
+      for (unsigned j = i + 1u; j < kQ6PeekR2SpecCount; ++j) {
+        const Q6PeekH5Spec &other = kQ6PeekR2Specs[j];
+        const bool disjoint =
+            (sp.offset + sp.length <= other.offset) || (other.offset + other.length <= sp.offset);
+        CHECK(disjoint);
+      }
+    }
+    CHECK(totalBytes == 220u);
+    CHECK(kQ6PeekR2Specs[0].offset == 0x00903030u && kQ6PeekR2Specs[0].length == 4u);
+    CHECK(kQ6PeekR2Specs[1].offset == 0x00903070u && kQ6PeekR2Specs[1].length == 4u);
+    CHECK(kQ6PeekR2Specs[2].offset == 0x00906000u && kQ6PeekR2Specs[2].length == 64u);
+    CHECK(kQ6PeekR2Specs[3].offset == 0x00906040u && kQ6PeekR2Specs[3].length == 64u);
+    CHECK(kQ6PeekR2Specs[4].offset == 0x00909040u && kQ6PeekR2Specs[4].length == 64u);
+    CHECK(kQ6PeekR2Specs[5].offset == 0x00b51030u && kQ6PeekR2Specs[5].length == 8u);
+    CHECK(kQ6PeekR2Specs[6].offset == 0x00b9001cu && kQ6PeekR2Specs[6].length == 4u);
+    CHECK(kQ6PeekR2Specs[7].offset == 0x00b900a8u && kQ6PeekR2Specs[7].length == 8u);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);
