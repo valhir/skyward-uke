@@ -66,6 +66,19 @@ R4_SUMMARY_RE = re.compile(
     r"dst0\(misc=(?P<dst_misc>[0-9a-fA-F]+)\s+hp=(?P<dst_hp>[0-9a-fA-F]+)\s+"
     r"w24=(?P<dst_w24>[0-9a-fA-F]+)\s+w28=(?P<dst_w28>[0-9a-fA-F]+)\)\s+\(ok=(?P<ok>[^)]+)\)"
 )
+TP_SUMMARY_RE = re.compile(
+    r"q6peek\s+(?P<stage>\S+)\s+summary:\s+r2\(rx1=(?P<r2_rx1_hp>[0-9a-fA-F]+)/(?P<r2_rx1_tp>[0-9a-fA-F]+)\s+"
+    r"rx0=(?P<r2_rx0_hp>[0-9a-fA-F]+)/(?P<r2_rx0_tp>[0-9a-fA-F]+)\s+"
+    r"rx3=(?P<r2_rx3_hp>[0-9a-fA-F]+)/(?P<r2_rx3_tp>[0-9a-fA-F]+)\s+"
+    r"dst0=(?P<r2_dst0_hp>[0-9a-fA-F]+)/(?P<r2_dst0_tp>[0-9a-fA-F]+)\)\s+"
+    r"tp\(rx0=(?P<tp_rx0>[0-9a-fA-F]+)\s+rx1=(?P<tp_rx1>[0-9a-fA-F]+)\s+"
+    r"rx3=(?P<tp_rx3>[0-9a-fA-F]+)\s+dst0_hp=(?P<tp_dst0>[0-9a-fA-F]+)\)"
+)
+RXDMA_STAGE_RE = re.compile(
+    r"rxdma\s+stage\s+(?P<stage>\S+)\s+\(step=(?P<step>\d+)\):\s+"
+    r"misc\(rx0=(?P<rx0_misc>[0-9a-fA-F]+)\s+rx1=(?P<rx1_misc>[0-9a-fA-F]+)\s+"
+    r"rx3=(?P<rx3_misc>[0-9a-fA-F]+)\s+dst0=(?P<dst0_misc>[0-9a-fA-F]+)"
+)
 
 
 def is_inside_repo(path: pathlib.Path, repo_root: pathlib.Path = ROOT) -> bool:
@@ -214,11 +227,49 @@ def verify_build_artifacts(build_root: pathlib.Path) -> dict[str, Any]:
 
 
 def parse_boot85_log(log_text: str) -> dict[str, Any]:
-    """Decode pmk8550_sleep_clk, r2_summary, and r4_summary entries from a Boot 85 log."""
+    """Decode pmk8550_sleep_clk, rxdma stage, r2/tp summaries, and r4_summary entries."""
     sleep_clk = [m.groupdict() for m in PMK_SLEEP_LOG_RE.finditer(log_text)]
     r2 = [m.groupdict() for m in R2_SUMMARY_RE.finditer(log_text)]
     r4 = [m.groupdict() for m in R4_SUMMARY_RE.finditer(log_text)]
-    return {"sleep_clk": sleep_clk, "r2_summary": r2, "r4_summary": r4}
+    tp = [m.groupdict() for m in TP_SUMMARY_RE.finditer(log_text)]
+    rxdma = [m.groupdict() for m in RXDMA_STAGE_RE.finditer(log_text)]
+    return {
+        "sleep_clk": sleep_clk,
+        "r2_summary": r2,
+        "r4_summary": r4,
+        "tp_summary": tp,
+        "rxdma_stage": rxdma,
+    }
+
+
+def verify_boot85b_live(log_text: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Assert Boot 85B single-variable PMK8550 sleep clock recovery invariants."""
+    sc = parsed["sleep_clk"]
+    assert len(sc) == 1 and sc[0]["ok"] == "1" and sc[0]["writes"] == "5"
+    assert sc[0]["after"] == "mode=01 vin=00 pull=05 src=02 out=01 en=80"
+
+    r2_by_stage = {e["stage"]: e for e in parsed["r2_summary"]}
+    before_r2, after_r2 = r2_by_stage["before-scan"], r2_by_stage["after-scan"]
+    s0 = int(before_r2["slptmr"].split(":")[0], 16)
+    s1 = int(after_r2["slptmr"].split(":")[0], 16)
+    assert s0 > 0 and s1 > s0, f"SLP_TMR did not tick: {before_r2['slptmr']} -> {after_r2['slptmr']}"
+    assert after_r2["r906020"] == "03850cf1", f"DMAC_M0 not idle: {after_r2['r906020']}"
+
+    tp_after = {e["stage"]: e for e in parsed["tp_summary"]}["after-scan"]
+    assert tp_after["tp_rx0"] == tp_after["tp_rx1"] == tp_after["tp_rx3"] == "00000030"
+    assert tp_after["r2_dst0_hp"] == tp_after["r2_dst0_tp"] == "000000c0"
+
+    rx_after = {e["stage"]: e for e in parsed["rxdma_stage"]}["after-scan"]
+    assert rx_after["rx0_misc"] == rx_after["rx1_misc"] == rx_after["rx3_misc"] == "000080c0"
+    assert "whalStopPcuReceive" not in log_text
+    assert "step 701: waiting for the join profile" in log_text
+    return {
+        "slptmr_before": s0,
+        "slptmr_after": s1,
+        "dmac_m0_6020": after_r2["r906020"],
+        "tp_after": tp_after["tp_rx1"],
+        "dst0_after": tp_after["r2_dst0_tp"],
+    }
 
 
 def run_selftest() -> None:
@@ -249,6 +300,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--log", type=pathlib.Path, default=None, help="Optional Boot 85 wifi log")
     ap.add_argument("--selftest", action="store_true", help="Run unit self-tests")
     ap.add_argument("--check", action="store_true", help="Verify headers, KC, and dual offline images")
+    ap.add_argument("--check-boot85b", action="store_true", help="Verify Boot 85B live breakthrough invariants in --log")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Output JSON outside git repo")
     return ap.parse_args(argv)
 
@@ -267,7 +319,13 @@ def main(argv: list[str] | None = None) -> int:
         report["headers"] = verify_header_contracts(args.dump)
         report["build"] = verify_build_artifacts(args.build)
         if args.log is not None:
-            report["log"] = parse_boot85_log(args.log.read_text(errors="replace"))
+            log_text = args.log.read_text(errors="replace")
+            report["log"] = parse_boot85_log(log_text)
+            if args.check_boot85b:
+                report["boot85b_live"] = verify_boot85b_live(log_text, report["log"])
+        elif args.check_boot85b:
+            print("ERROR: --check-boot85b requires --log", file=sys.stderr)
+            return 2
 
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -2801,3 +2801,35 @@ python3 tools/wifi-rxdma-r4-xref.py --selftest --check \
 python3 tools/wifi-boot85-prep-compare.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/boot85-prep-check.json
 ```
+
+---
+
+## 80. Boot 85B 单变量实机突破：恢复 `PMK8550` GPIO 3 `func1`（`32.768 kHz` `alt_sleep_clk`）一并修通 `SLP_TMR`、`rx1`/`rx3` `tp_addr` 回写、`DMAC_M0` 空闲与实时收帧（device-verified + host-verified，2026-12-14）
+
+在用户显式授权下对严格单变量对照包 **`boot85b-pmk-clk`**（`esp.img` SHA-256 `4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10`，仅较 `boot84`/`boot85a` 多出 **`piano-wifi-pmk-sleep-clk=1`**，带只读 `q6peek=13`）执行单次实机启动，随后立即执行 `restore` 退回 HyperOS `_a`（`macos_esp` 核验恢复 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）。离线日志 [`boot85b-wifi.log`](../../muyu-private-dump/boot85b-wifi.log) 与 [`boot85b-fwlog-decoded.json`](../../muyu-private-dump/boot85b-fwlog-decoded.json)（[`tools/wifi-fwlog-decode.py`](../tools/wifi-fwlog-decode.py) `msgs=1583, matched=1583/1583, exact_argc=1573/1583`）证实 **`PMK8550` GPIO 3 `alt_sleep_clk` 缺失即导致 `rx1`/`rx3` 停滞在首访信道末才被动刷新与 `DMAC_M0` 假忙的总硬件根因**：
+
+1. **`PMK8550` GPIO 3 `func1` 在 UEFI/macOS 接管期可无阻塞直配并恢复 32.768 kHz `SLP_TMR`**：
+   - 探测到 `ppid 0x0ba`, `apid 494`, `owner EE 0`, `type=0x10/subtype=0x12`，`writes=5` 零失败：`before(mode=00 vin=00 pull=04 src=00 out=01 en=80)` -> **`after(mode=01 vin=00 pull=05 src=02 out=01 en=80)`**（与 Android R3 `func1` 一致）。
+   - Q6 `SLP_TMR_VAL`（`0xe0b900a8`）立即按 **`32,765.87 Hz`** 稳定递增：扫前 `glotim=00269fce` / `slptmr=0001448f` -> 扫后 `glotim=004d5f05` / `slptmr=00028992`（`dg=2,539,319 us`, `ds=83,203 ticks`）；FWLOG `aon_pmm_sync_success` 由 Boot 84 的 **`0`（8 次全败）**变为 **`1`（2/2 一次通过：`SLP_TMR_VAL_LO 1ff14`, `22b72`）**。
+2. **仅补这一路 32.768 kHz 时钟，`rx1`/`rx3` `tp_addr` 写回、`DMAC_M0` 与 `RXDMA` 全链路同步恢复**：
+   - | 观测项 | Boot 84（无 `pmk-sleep-clk`） | Boot 85B（`+piano-wifi-pmk-sleep-clk=1`） | 变化结论 |
+   - | :--- | :--- | :--- | :--- |
+   - | **`SLP_TMR` / `aon_pmm_sync_success`** | `0` / `0`（8 次失败） | `0x1448f -> 0x28992`（`32.766 kHz`）/ **`1`**（`2/2`） | **32 kHz 同步恢复** |
+   - | **扫后 `rx0 / rx1 / rx3` `tp_addr`** | `0x18 / 0x00 / 0x00`（`dst0_hp=0x88`） | **`0x30 / 0x30 / 0x30`**（`dst0=0xc0/0xc0` `1:1:1:4`） | **`rx1`/`rx3` 回写彻底恢复** |
+   - | **扫后 SRC `R2` (`rx0 / rx1 / rx3`)** | `0x28/0, 0x30/0, 0x30/0`（TP 停 `0`） | **`0x00/0x30, 0x08/0x30, 0x08/0x30`**（DST 满排 `0xc0/0xc0`） | **三环双向 100% 消费** |
+   - | **扫后 `R0_RING_MISC` (`rx0/1/3`)** | 全卡 `0x00008040`（`IS_IDLE=0`） | 全回 **`0x000080c0`**（`SRNG_ENABLE=1, IS_IDLE=1`） | **与 Android R4/H2 一致** |
+   - | **扫前 -> 扫后 `DMAC_M0 0xe0906020`** | `0x03850cf1 -> 0x02850cd0`（失空闲） | **`0x03850cf1 -> 0x03850cf1`**（`bit24=1` 保持空闲） | **不再卡忙（`6038=0x241`）** |
+   - | **`whalStopPcuReceive status: 0x8` / `rx_suspend status:16`** | 各 **`1`** 次 | 双双清零：**`0` / `0`**（`status:0` x4） | **扫描尾刷新失败清零** |
+   - | **管理帧实机到达与 `wal_rx.c:2256`** | `+727 ms` (`visits 3`) 才吐 `12` 帧 / `7 BSSs`（`wal_rx=8`） | **`+73 ms` (`visits 1`) 即实时出帧**，共 `24` 帧 / `12 BSSs`（`wal_rx=20`） | **首信道实时投递，零迟滞** |
+   - 另核对扫前/扫后 `DMAC_M0` `6030=0x2`/`6034=0xe000`/`603c=0x2` 在 Boot 85B 正常空闲态下仍现（`ISR & IMR == 0`，见 §76 证明其为无害正常状态锁存而非阻塞源），驱动最终按预期无报错停于 **`step 701: waiting for the join profile, no join profile was set`**。
+3. **只读 `q6peek` bit 3（R4 4 环 `R0`）对照 Android R4/H2 完全闭环**：
+   - Boot 85B 扫后 `r0_wbm2rxdma_link` (`28/30` 词全同；仅 `+0x0c SIZE` `0x280056` vs `0x2e0050`、`+0x44` 计 `0x2a` vs `0`)、`r0_rxdma2reo_cmd` (`28/30` 词全同；仅 `+0x10` `LOOP_CNT` `0x028080c3` vs `0x000080c3`、`+0x2c` `0x73` vs `0`)、`r0_dst0_m0` (`28/30` 词全同；仅 `+0x10` `0x028080c0` vs `0x004080c0`、`+0x2c` `0x2b` vs `0`) 与 `r0_rxdma_err_dst` (`25/30` 词全同；仅 5 处宿主 IOVA/运行指针不同) 全部一致，排除任何隐藏 SRNG 结构差异。
+4. **已证实 / 下一步判断边界**：
+   - **已证实**：macOS 下 WCN7850 Level 6 `RXDMA`/`DMAC_M0` 不空闲与 `rx1`/`rx3` 首轮停滞的唯一根因为 **`PMK8550` GPIO 3 `func1` (`32.768 kHz`) 未使能**；开启 `piano-wifi-pmk-sleep-clk=1` 后 Level 6 扫描期实时收帧、双环回写、三环归零空闲与 `DMAC_M0` 空闲已 **100% 通畅**。回归锁已固化至 [`tools/wifi-boot85-prep-compare.py`](../tools/wifi-boot85-prep-compare.py)（`--check-boot85b`）。
+   - **下一步（尚未上机验证）**：(1) 将 `PMK8550` GPIO 3 `func1` 时钟恢复从调试开关转为默认安全初始化路径（或先在正常模式加 `piano-wifi-pmk-sleep-clk=1` 并闭关调试 peek）；(2) 进行 **Level 7 真实关联（WPA2-PSK/开放热点入网 + DHCP/EAPOL/数据面）** 实机推进（需先筹备 KC 与单步计划，并待用户明确授权后执行）。
+
+```sh
+python3 tools/wifi-boot85-prep-compare.py --selftest --check --check-boot85b \
+  --log ../muyu-private-dump/boot85b-wifi.log \
+  --out /Users/yujiale/muyu-private-dump/boot85b-compare.json
+```
