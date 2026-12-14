@@ -2754,3 +2754,26 @@ python3 tools/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
 python3 tools/wifi-rx-tp-writeback-offline-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/rx-tp-writeback-offline-xref.json
 ```
+
+## 78. 候选 R4：HyperOS 零重启只读补采（突发 `t0/t1`、`WBM2RXDMA_LINK` 等 `3` 环 `R0` 与缺失 Q6 ROM `w_1c4cc00/1c4e400/1e51800`，device-verified + host-verified，2026-12-14）
+
+在用户授权下对已停留在 HyperOS `_a` 的平板执行零重启、零刷写、全只读采集（通过 `/proc/cldkiwi_v2/athdiagpfs` 完成 **31/31 次白名单只读读取，合计 `12,716 B`**，全部 `rc=0`、零硬/软 `dmesg` 告警、`wifi_ok=True`、`probe_hi == probe_hi_end == 40e9ebcc1ebd...`、`h_probe == h_probe_end == 0x09249249`，采毕立即清理 `/data/local/tmp/athdiag` 并复核 `macos_esp` SHA-256 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 不变）。原始镜像与 `manifest.json`/`SHA256SUMS` 归档于仓外私有 `../muyu-private-dump/android-rxdma-r4-20261214/`，所有结论由 [`tools/wifi-rxdma-r4-xref.py`](../tools/wifi-rxdma-r4-xref.py) 离线验真。
+
+1. **活态突发流量采样（`t0 -> 网关 3 包 ping -> t1`）实证 `MAC0` 跨越 3 圈回绕下的指针定律与 `DMAC` 态**：
+   - `t0..t1` 间 `m1` 保持静止，`m0` 的 `dst0` 推进并回绕 3 圈：`dst0_m0_misc` `LOOP_CNT`（`bits[25:22]`）从 `6` 升至 `9`（`0x018080c0 -> 0x024080c0`），`s_tp_area` `dst0.m0` 由 `0x0f8 -> 0x0c0`（线性推进 **`0x2c8` B = 178 个描述符**，`mod 0x40 = 0x32`）；同步测得 `rx1.m0` (`0x26 -> 0x18`) 与 `rx3.m0` (`0x3e -> 0x30`) 均为 **`+0x32 (mod 0x40)`**，与 **`Δrx1 == Δrx3 == Δ(dst0/4)`** 实时吻合（`rx0.m0`: `0x1a -> 0x14`，`rx2.m0`: `0xc8a -> 0xc92`）。
+   - 在上述活跃突发下，双 MAC 的 `DMAC_M0/M1` (`0xe0906000`/`9000`) 快照均返回 **`6020=9020=0x03850cf1`**、**`6030=6034=603c=9030=9034=903c=0`** 及 **`6074=9074=0`**；且 `m0` 与 `m1` 的 `rx0/rx1/rx3` `R0_RING_MISC` 在 `t0` 和 `t1` 全部读回 **`0x000080c0`**（`SRNG_ENABLE=1, SRNG_IS_IDLE=1`），与 macOS Boot 80/84 扫后仍滞留 `0x00008040`、`6020=0x02850cd0` 及 `6030=0x2/6034=0xe000/603c=0x2` 形成直接硬对比。
+2. **补齐缺失 `3` 块 RXDMA `R0` 原厂基线（`120 B/块`）**：
+   - **`WBM2RXDMA_LINK` (`0xe0942438`)**：`SIZE=0x00280056`、`MISC=0x000080c3`、`TP_ADDR=0x00a3709c`（`0xe0a3709c`）、`+0x3c/+0x40/+0x44 = 0x1 / 0x3 / 0x2a`（对照 macOS Boot 83/84 `whal_ilp.c` 唯一非零空环计数 `WBM2RXDMA_LINK 0x1`）。
+   - **`RXDMA2REO_CMD` (`0xe09425a0`)**：`SIZE=0x01f80000`、`MISC=0x028080c3`（`LOOP_CNT=10`）、`HP_ADDR=0x00a3b000`（`0xe0a3b000`）、`+0x2c=0x73`；**`RXDMA_ERR_DST` (`0xe0942618`)**：主机 `BASE=0x2009b540000`、`SIZE=0x1ff80000`、`MISC=0x000080c0`、`+0x24/+0x28 = 0x10008 / 0x10000`。
+3. **缺失 Q6 ROM 窗（`w_1c4cc00` / `w_1c4e400` / `w_1e51800`）Hexagon v68 反汇编闭环**：
+   - **`w_1c4cc00.bin` (`0x01c4cdc4` & `0x01c4cf2c`)**：`rx_suspend_resume_msg`（`w_c4c000.bin` `0x01c4c060..68`）调用的两处工作者均为纯软件/描述符队列清理与轮询（`0x01c4cdc4` 循环 `7` 个 `0x78`-stride 源项与 `5` 个 `0xc0`-stride 目的项调用 `0x01c4a094`；`0x01c4cf2c` 轮询状态字调用 `0x01c4d054` `timeout=0x2710`），**含 `0` 处 `0xe09xxxxx` HWIO 访问**；同窗 `0x01c4d0e0..d184` 调用 `amss20` `0x014c40a0` 快照 `0xe0906020` 与 `dst0 R2`（`0xe0943070/74`）至 `0x01564328`。
+   - **`w_1c4e400.bin` (`0x01c4e7bc`)**：`rx_suspend_resume_msg` 第三工作者仅围绕 **`dst0` (`*(rx_ctx+0x2d4)`)** 工作（调 `0x01e54e60`/`0x01c4be44(3,1)` 存 `##0x0151e298`，若 `rx_ctx+0xaf4` bit 4 与 `+0xd44` 非零则调 `0x01e54f70/53ac/5cf4/5564` 排空并写 `##0x0151e29c` 后调 `0x01c4be44(1,0)`），**同样含 `0` 处 `0xe09xxxxx` HWIO 访问**且不涉及 `rx1`/`rx3`。
+   - **`w_1e51800.bin` (`0x01e51db8` & `[0x0141a784..98]`)**：`0x01e51db8` 实为经 `[0x0141a788]` 跳往本窗 **`0x01e51dc4`** 的跳转桩（DMAC/UMAC 中断日志记录器，被 `w_1c92c00.bin` 在 `16` 处调用并受 `0x01405006/07` 等门控）；邻接 `[0x0141a784]=0x01e51c88`、`[0x0141a78c]=0x01e51f24`、`[0x0141a790]=0x01e520f0` 及 RAM 补丁 `[0x0141a794]=0x014befac` 则构成 `0xe0a40034` / `0xe0b682c4` `UMAC_CMN` 总控中断分发链。
+
+- **已证实**：(1) Android 活态突发（178 帧回绕 `dst0`）下 `Δrx1 == Δrx3 == Δ(dst0/4)` 实时成立，同时 `6030/34/3c == 0` 且 `rx0/1/3 R0_RING_MISC == 0x80c0`；(2) `rx_suspend_resume_msg` 全 3 个延迟工作者仅软件排空 `dst0`，零直接 HWIO 或 `rx1`/`rx3` 写回；(3) `0x01e51db8` 系经 `[0x0141a788]` 指向 `0x01e51dc4` 的 DMAC/UMAC 中断日志桩；(4) `WBM2RXDMA_LINK` / `RXDMA2REO_CMD` / `RXDMA_ERR_DST` 原厂 `R0` 基线已完整采样。
+- **推断 / 仍未知**：因 `athdiagpfs` 快照在发/收 ping 后微秒级捕获时 Q6 已排空并回 `IS_IDLE=1`（故 `t0/t1` `6020=0x03850cf1` 属稳态间隔）；macOS 上 `rx1/rx3` 未写回与 `6020 bit 24=0` / `6030=2` / `6034=0xe000` / `603c=2` 滞留的最终区分点仍在两项硬件对比：（A）**macOS 单次只读 `WBM2RXDMA_LINK` / `dst0 R0` 与（B）受控开启 `PMK8550 GPIO 3` `func1`（恢复 `32.768 kHz` `SLP_TMR`）的实机单变量 A/B 验证**。
+
+```sh
+python3 tools/wifi-rxdma-r4-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/android-rxdma-r4-xref.json
+```
