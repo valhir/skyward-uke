@@ -1935,3 +1935,39 @@ python3 tools/wifi-boot80-h5-closure-xref.py --selftest --check \
 python3 tools/wifi-qmi-phya-intsetup-closure-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-phya-intsetup-closure.json
 ```
+
+---
+
+## 54. 纯离线深度逆向：Boot 53–80 历史纠偏、全 36 种 Run 2 WMI/83 字 WMI_INIT 闭环、`RING_MISC` bit 7 与 `rx0_tp` 异常及全局 902 处 MMIO 地图（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线深度逆向与日志对平（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变）。全部结果仅陈述二进制、反汇编与既有实机日志中直接观测到的事实，严禁对硬件因果做猜测。
+
+### 54.1 Boot 53–80 `stock_qmi` / `ddr` 历史纠偏与全量 `WMI_INIT`/描述符对平（已证实）
+
+1. **历史日志纠偏（推翻“未曾实机测试 `stock_qmi=1` 或 `384 MiB DDR`”）**：
+   - `boot53-retry1..boot67`（`18` 份日志）实际均发 **`ddr=0x98000000+0x18010000`** 与 **`feat=0x4`（`stock_qmi=0`，含正确 `{0,2,0,1,1,1}` MLO）**，均止于 `line#845`。
+   - `boot70..boot80`（除 L5 失败的 `boot71` 外共 `16` 份日志）实际已全数切至 **`feat=0x6, stock_qmi=1`**（且同样使用 `384 MiB + 64 KiB DDR`），其中 `boot73` 为 `postWmi=4`、`boot74a` 为 `preWmi=4`（含 `0x4034` FTM、`23` 组 `pdev`、`FST/FISA`），但有记录的 `rx1_tp`/`rx3_tp` 均仍为 `0`。第 53 节对 `WifiWlfw.h` 的修复仅针对 `stock_qmi=1` 中 `mlo_chip_info[0]` 字节 `2` 的 `1 → 0`（在 `feat=0x4, stock_qmi=0` 轮次 `0` 本已测过且仍复现 `line#845`）。
+2. **`WMI_INIT`（`83` 字）与 `rx0`/`rx1`/`rx3`/`dst0` 环描述符全等**：对照 [`WifiWmi.h`](../drivers/soc/wifi/PianoWifi/WifiWmi.h) `kStockLive[83]` 与 Android Run 2 `WMI_INIT`（`w09..w91`），**`83/83` 字 `0` 差异**；Android `s_rx0ring`/`s_rx13ring` 与 Boot 80 `rx0`/`rx1`/`rx3` 的 `W1` tag/cookie 集合 **`8`/`12`/`12` 全部一致**，且 Android `s_hcram_rx3_dst0.bin` 同时包含 `W3=0x0e` 与 `W3=0x00` 条目（扫描/未关联帧同样走通回写）。
+
+### 54.2 Android Run 2 全 `36` 种 WMI 命令（`195` 条）及独立处理器 3 跳 MMIO 扫描（已证实）
+
+解析 `kprobe_wmi_init_full.txt` Run 2 全部 `195` 条 WMI 命令（`36` 种唯一 ID），在 `amss20.bin` 数据段全数命中 `36/36` 分发槽；对全部 `19` 个独立处理器（含从未发过的 `0x03007`/`0x04031`/`0x0e003`/`0x3e001` 等）执行受函数 prologue/epilogue 边界约束的 `3` 跳调用图扫描，**`18/19` 为 `0` MMIO `immext` 命中**，仅 `0x0a005`（移植版已发送）经 `0x01a2a1a4` 访问 `0xe0800000`。
+
+### 54.3 两项新揭露的硬件行为反常（已证实现象，因果仍未知）
+
+| 观测维度 | Android 基线实测证据 | macOS 实机（Boots 74b–80）实测证据 | 已证实编码 / 边界 |
+| --- | --- | --- | --- |
+| `RING_MISC` bit 7 (`SRNG_IS_IDLE`, `R0+0x10`) | 连续唤醒 `18.2 s`（`11:53:22.643856 → 11:53:40.870004`，无 WoW 事件）期间 `rx0`/`rx1`/`rx3` 均读 `0x000080c0`（bit 7=`1` 空闲） | `boot76/77/79/79b/80` 在 `after-scan` 及 `4078=0x21` 恢复后的 `fail-state` 下 `rx0`/`rx1`/`rx3` 均滞留 **`0x00008040`**（bit 7=`0` 忙；`dst0=004080c0`, `rx2/4=80c2`, `m1_rx1=80c0`） | `amss20` `0x014c60c4/11c`（`tstbit(r2,#7)`）与 `cld3` `0x3ddd48/6c` 证实 bit 7 为硬件 `SRNG_IS_IDLE`；原因未知 |
+| `rx0_tp` 写回与 `10 ms` 未冲刷 / `R0_ST` 差异 | `android-srng-h2` `s_tp_area.bin` 与 `s_rx0_hw` 满足 `(rx0_hw_hp-0x10)&0x3f == rx0_tp == rx1_tp == rx3_tp == 0x0a`（`dst0_hp=0x28`, `m1=0x20`） | 全部 **`10/10`** 快照（`74b-r1`/`75`/`76`/`79`/`79b`/`80`）均精确满足 **`rx0_tp == (rx0_hw_hp - 0x10) mod 0x40`**；且 Boot 80 `before-scan` 已有 `dst0_hp=0x10, rx0.misc=8040` 后 `10 ms` 采样 `rx0_tp=0`；`first-non-idle` 现 `rx0.st=003e0000` vs `rx1/3.st=003a0004` | 仅证实“水线滞后 `0x10` + 非定时冲刷”规律与 `rx1/3` 在 `first-non-idle` 已率先进入预取；片上触发门槛仍未知 |
+
+### 54.4 `amss20.bin` 全局 `0xe0..0xe1xxxxxx` 双工安全 MMIO 全图（已证实）
+
+全可执行段（按高段号去重 + 过滤 `[15:14]==0b00` 双工指令）扫描确认共 **`902` 处 `immext` 命中，跨 `46` 个 64 KiB 域**（其中 `0xe094xxxx` `130` 处/`33` 基址，`0xe0a3/a4` `115/45` 处，`0xe0b4..bb` `257` 处，`0xe102` `WCSSDBG_REG` 由 `0x01a25358` 写 `0xc5acce55` 解锁，`0xe000/0xe004` `PMAC0/1_REG` 由 `0x014c49cc/d4` 切换，`0x014c6688..0x014c6a40` 覆写 `HAL_SRNG` bit 6 使能）。全部 assertions 由 [`tools/wifi-rxdma-deep-offline-xref.py`](../tools/wifi-rxdma-deep-offline-xref.py) 固化验证。
+
+- **已证实**：`WMI_INIT` `83/83`、`Run 2` `36` WMI 处理器、`rx0/1/3` `W1` 标签集、Boot 53–80 主机 `stock_qmi`/DDR 覆盖事实、两项硬件行为反常及 `902@46` 全局 MMIO 地图。
+- **仍未知**：`rx1_tp=rx3_tp=0` 与 `rx0/1/3` `RING_MISC` bit 7 清零（`0x8040`）的片上直接成因（不猜测）；尚未验证的已编码开关组合为 `piano-wifi-fwlog=1` / 修复 MLO 后结合新参数或 Q6 内片上只读调试。
+
+```sh
+python3 tools/wifi-rxdma-deep-offline-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-deep-offline-closure.json
+```

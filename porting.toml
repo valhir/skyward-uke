@@ -1948,6 +1948,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_rxdma_deep_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline deep audit: Boot 53-80 history, 36 Run-2 WMI/WMI_INIT 83w, RING_MISC/rx0_tp anomalies, 902-site MMIO map"
+status = "host-verified"
+paths = [
+  "tools/wifi-rxdma-deep-offline-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-rxdma-deep-offline-xref.py --selftest --check PASS (wmi_init=83/83, run2_wmi=36/195, rx0_lag_snaps=10, mmio_map=902@46) and refuses --out inside repo (exit 2).",
+  "Corrected history: Boots 53..67 sent feat=0x4 + 384 MiB DDR (hit line#845); Boots 70..80 (except L5-fail boot71) sent feat=0x6 + stock_qmi=1 + 384 MiB DDR with rx1_tp=rx3_tp=0. WifiWmi.h kStockLive[83] matches Android Run 2 WMI_INIT 83/83; rx0/1/3 W1 cookie sets match Android 100%; Android dst0 holds both W3=0x0e and W3=0x00.",
+  "Resolved all 36 unique WMI command IDs (195 Run 2 cmds) in amss20.bin dispatch tables; bounded 3-hop call-graph scan shows 18/19 standalone handlers have 0 MMIO immext hits (only 0x0a005 hits 0xe0800000).",
+  "Documented two newly observed hardware anomalies: Android 18.2s continuous awake window keeps rx0/1/3 RING_MISC=0x000080c0 (SRNG_IS_IDLE bit 7=1) whereas macOS Boots 76/77/79/79b/80 stay at 0x00008040; and 10/10 macOS snapshots follow rx0_tp == (rx0_hw_hp - 0x10) mod 0x40 with Boot 80 before-scan 10 ms non-flush.",
+]
+next_action = [
+  "Further pure-offline disassembly of Q6 ROM / amss20 rx_ring flush & RING_MISC bit 7 paths, or user-authorized single-variable device test.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
