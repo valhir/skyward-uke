@@ -1989,6 +1989,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_wmi17_l2l5_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline audit: remaining 17 shared/ROM WMI handlers, 0xe0944..52 RXDMA state sites & L2-L5 diff"
+status = "host-verified"
+paths = [
+  "tools/wifi-wmi-l2l5-offline-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-wmi-l2l5-offline-xref.py --selftest --check PASS (run2=36/195, shared=17, zero_mmio=9, e094_state=7, l2l5_diffs=6) and refuses --out inside repo (exit 2).",
+  "Closed all 17 remaining Run 2 WMI IDs alongside the 19 standalone handlers in sec 54: 0x04007/0x04008 fall through as NO-OPs in 0x018207b4; 9 expandable RAM sub-handlers (0x00001/0401f/0402e/04031/04034/1d010/05001/05013/1d012) have 0 MMIO immext in 3-hop amss20 PF_X trace; 0x04003 & 0x13004/5 reach DP/WoW MMIO; 0x05008/0x1c005/0x29002 dispatch into Q6 ROM.",
+  "Audited 30 RXDMA state sites across 0xe0944540(7), 0xe0944580(5), 0xe094c000(10), 0xe094e000(1 ROM), 0xe094f000(3), 0xe0951000(1 ROM), 0xe0952000(3) and 1:1 diffed L2-L5 cnss2.ko/Android vs boot80: cnss_pci_config_regs (0x1101/0x1103) and cnss_pci_load_tme_patch (0x110e) are NO-OPs on 0x1107, 2-pass caldb (119168/2113536 words) matches, leaving 6 verified host-side diffs (PCIe Gen2, wake=1 vs M0..M3, 2ch/2er vs 10ch/4er, 128MiB SMMU vs 384MiB cap, polled MSI, and post-boot80 c19c4c0 MLO fix).",
+]
+next_action = [
+  "User-authorized single-variable device test (fixed-MLO stock_qmi=1 / fwlog=1) or focused offline disassembly of remaining unmapped ROM RXDMA/SRNG/PMM handlers.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

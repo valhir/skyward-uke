@@ -2011,3 +2011,56 @@ python3 tools/wifi-rxdma-deep-offline-xref.py --selftest --check \
 python3 tools/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-r2tp-srng-closure.json
 ```
+
+---
+
+## 56. 纯离线闭环：Run 2 剩余 17 种共享/ROM WMI 子处理器、`0xe0944..0xe0952` RXDMA 状态机与 L2–L5 冷启/Mission 1:1 对照（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变）。全部结论仅陈述直接观测事实，严禁猜测片上硬件因果。
+
+### 56.1 Run 2 全部 17 种共享/ROM WMI 子处理器全量审计（`36/36` 收口，已证实）
+
+与 §54 已审 `19` 种独立 WMI 命令严格互补（`19 + 17 = 36`，无重叠、覆盖 [`kprobe_wmi_init_full.txt`](../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt) Run 2 全部 `195` 条命令），由 `qca_cld3_kiwi_v2.ko` 符号表与 `amss20.bin` 机器码实证：
+
+| WMI ID | Run 2 次数 / `cld3` 发送符号名 | `amss20` 顶层注册入口 | 分支解析 / 3 跳 `0xe0..0xe1` MMIO 行为 |
+| --- | --- | --- | --- |
+| `0x00001` | `1` (`WMI_INIT_CMDID`) | `0x018b4ca8` | 3 跳 `0` MMIO（`5` RAM 函数、`3` ROM 边） |
+| `0x04003` | `9` (`WMI_PDEV_SET_PARAM_CMDID`) | `0x01cb5f50`(ROM), `0x018207b4` | `r4=0x03 -> 0x018283d8`；含参数化路由到 `0x014c6348`（`0xe0942..c000`/`0xe0a3xxxx`）；`PianoWifi` 已齐 `23/23` |
+| `0x04007` | `6` (`wma_process_set_pdev_ht_ie_req`) | `0x018207b4`（唯一） | **NO-OP**：`0x01821450..64` 仅判 `r4∈{6,9,0xa}`，落至 `0x01821f4c -> 0x012b5c70` 直接返回 |
+| `0x04008` | `6` (`wma_process_set_pdev_vht_ie_req`) | `0x018207b4`（唯一） | **NO-OP**：同上落至 `0x01821f4c` 直接返回 |
+| `0x0401f` | `1` (`WMI_PDEV_SET_DUAL_MAC_CONFIG`) | `0x018207b4` | `0x0182173c call 0x0198f6d4` + `0x01c106ac`(ROM)；`0x0198f6d4` 3 跳 `0` MMIO |
+| `0x0402e` | `2` (`send_set_del_pmkid_cache_cmd_tlv`) | `0x018207b4` | `r7=0x01840afc`；3 跳 `0` MMIO（PMKID 缓存） |
+| `0x04031` | `14` (`WMI_PDEV_SET_ACTION_OUI`) | `0x018207b4` | `0x018219a0 jump 0x019830f0`；3 跳 `0` MMIO |
+| `0x04034` | `2` (`WMI_PDEV_DMA_RING_CFG_REQ`) | `0x018207b4` | `0x01821aac jump 0x0198411c`；3 跳 `0` MMIO（仅 CFR/Spectral 环配置） |
+| `0x1d010` | `1` (`WMI_LRO_CONFIG_CMDID`) | `0x018207b4` | `0x01821338`/`0x01821688 -> 0x0191a1d0`/`0x0191a250`；3 跳 `amss20` `0` MMIO（含 `7` ROM 边） |
+| `0x05001` | `3` (`WMI_VDEV_CREATE_CMDID`) | `0x01826a64` | `r7=0x0183ab40`；3 跳 `0` MMIO |
+| `0x05008` | `10` (`WMI_VDEV_SET_PARAM_CMDID`) | `0x01826a64` | `r7=0x01c84860`（**Q6 ROM 独占**，未入 `28` `w_*.bin` 窗） |
+| `0x05013` | `28` (`send_process_set_ie_info_cmd_tlv`) | `0x01826a64` | `r7=0x0183b3f8`；3 跳 `0` MMIO（Beacon/Probe IE 载荷） |
+| `0x1c005` | `2` (`send_set_sta_keep_alive_cmd_tlv`) | `0x01826a64` | `r7=0x01c14c1c`（**Q6 ROM 独占**，STA 保活） |
+| `0x13004` | `2` (`WMI_WOW_ENABLE_CMDID`) | `0x01815bd8` | `0x01815c0c jump 0x01a0d3a0`；WoW 睡眠冲刷 `0xe0944540`/`0xe0943040`/`0xe0b500c0` |
+| `0x13005` | `1` (`WMI_WOW_HOSTWAKEUP_FROM_SLEEP`) | `0x01815bd8` | `0x01815c4c jump 0x01824794`；WoW 唤醒恢复（`0xe0942..7000`/`0xe0a3xxxx`/`0xe0b5xxxx`） |
+| `0x1d012` | `3` (`send_enable_enhance_multicast_offload_tlv`) | `0x019d76bc` | `r2=0x12 -> 0x019d7380`；3 跳 `0` MMIO |
+| `0x29002` | `2` (`send_process_ch_avoid_update_cmd_tlv`) | `0x01f00c54` | **Q6 ROM 独占**（信道规避更新，未入 `28` `w_*.bin` 窗） |
+
+### 56.2 `0xe0944000..0xe0952000` RXDMA 状态机现场汇总（已证实）
+
+在合并 `amss20.bin` `PF_X` + `28` 个 `android-*/w_*.bin` ROM 窗中精确定位 `7` 组 RXDMA 状态/冲刷/空闲寄存器基址：`0xe0944540`（`7` 处，含 WoW 休眠冲刷 `0x013688b4` 轮询 `tx/rx` 队列 bit 18 并经 `0x0136892c` 检查 `0xe090e000`；另含 `0x01c21080`）、`0xe0944580`（`5` 处，如 `0x014c7050`、`0x018d31fc`）、`0xe094c000`（`10` 处，如 `0x014c64bc`、`0x014c7098` 配合 `0xe0954000`）、以及 **MAC0/MAC1 休眠唤醒/状态检查域** `0xe094e000`（`1` 处，ROM 独占 `0x01c208a8`）、`0xe094f000`（`3` 处，`0x018d3288/9c` + ROM `0x01c2083c` 读 `0xe094f034`）、`0xe0951000`（`1` 处，ROM 独占 `0x01c208b4`）与 `0xe0952000`（`3` 处，`0x018d32ac/bc` + ROM `0x01c207a0`）。
+
+### 56.3 Level 2–5 冷启与 Mission Pass 1:1 对照（`cnss2.ko`/Android vs `Boot 80`/`PianoWifi`，已证实）
+
+| 阶段 / 子系统 | Android (`cnss2.ko` + `dmesg_wlan.txt` + `ipc_logs_pre.txt`) | macOS Boot 80 (`boot80-wifi.log` + `PianoWifi`) | 1:1 对照结论 |
+| --- | --- | --- | --- |
+| **双阶段冷启 + `caldb`** | `6.789s` Pass 1 (`8316ms`, `HW_XPA:1 CalDB:0`) → `15.535s` 断链 → `16.171s` Pass 2 (`ready_extract_init_status_tlv:0`, `regdb=24278`, `bdf=88800`) | Pass 1 (`mode=7 cal=1`, `0x003e`, `caldb 8256 KiB @ 0x9f000000`, `119168/2113536` 非零字, `finishCal` 仅失败清零) → Pass 2 (`cal_done=1`, 同 `regdb`/`bdf`/`phy_ucode`) | 流程与固件载荷文件**一致**（Android `DMS QMI` 未连同为非阻塞） |
+| **`cnss2.ko` 专属钩子** | `cnss_pci_config_regs` 仅判 `0x1103`/`0x1101`；`cnss_pci_load_tme_patch` 仅判 `0x110e` | 未调用两函数 | 对 WCN7850 `0x1107` 均属 **NO-OP**（`0` 实差） |
+| **PCIe 链路 / L1ss** | `cnss_wlfw_send_pcie_gen_speed_sync`（支持 Gen3）+ PCIe DRV 休眠 (`cnss_pci_set_link_down`) | `Gen2 x2` (`status 30220008`)，无 ASPM/L1ss 休眠 | **已证实实差 1**（`PianoWifi` 故意保守） |
+| **MHI 电源与通道拓扑** | `mhi_pm_fast_suspend/resume`（活跃 M0↔M1↔M2↔M3）；`cnss_mhi_channels` `10` 通道 + `4` 事件环 (`[32,256,32,256]`)，其中 `IPCR 20/21` 为 `64` 槽 `er=1` | `device wake` 常拉高（`0` 次 M0/M1）；仅 `2` 通道 (`IPCR 20/21`, `64` 槽) + `2` 事件环 (`32/256`) | **已证实实差 2–3**（IPCR 几何 1:1 相同，缺省为省电状态机与 LOOPBACK/DIAG/ADSP 通道） |
+| **SMMU S1 与 MSI** | 实硬件 GIC MSI IRQ；`qcom,iommu-dma=fastmap` 全窗 | 32-bit 窗 `0x98000000+128 MiB`（`0` SMMU 错），而 `HOST_CAP 0x1f` 报 `384 MiB` (`0x18010000`)；轮询 RAM MSI 页 `0x98f01000` | **已证实实差 4–5**（Boot 80 全部 QMI 分配均在 `128 MiB` 内：`0x99000000` + `0x9f000000`） |
+| **`stockQmi` MLO 字节** | `cnss2.ko` `0x2d818..34` 实发 `[1,1,1, 0,2,0,1,1,1]` | Boot 80 早于 `c19c4c0` 修复，现 [`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 已改为 `{0,2,0,1,1,1}` | **已证实实差 6**（代码已修，待实机测） |
+
+- **已证实**：(1) Run 2 全部 `36/36`（`19 + 17`）WMI 命令分发已完全审计：`0x04007`/`0x04008` 为 `0x018207b4` NO-OP，除 `0x04003`（`23/23` 已齐）与 `0x13004`/`0x13005`（WoW 休眠/唤醒）外，全部可展开的 `9` 个 RAM 子处理器（含 `0x0401f`/`0x0402e`/`0x04031`/`0x04034`/`0x1d010`/`0x05001`/`0x05013`/`0x1d012`）3 跳扫描 `0` `0xe094xxxx` 写入，另 `3` 个（`0x05008`/`0x1c005`/`0x29002`）位于未进窗 Q6 ROM；(2) `0xe0944..0xe0952` `7` 组状态机基址共 `30` 处命中全数归位；(3) `cnss_pci_config_regs`/`cnss_pci_load_tme_patch` 对 `0x1107` 均 NO-OP，L2–L5 与 Android 精确存在上述 `6` 项实差。全部检查固化于 [`tools/wifi-wmi-l2l5-offline-xref.py`](../tools/wifi-wmi-l2l5-offline-xref.py)。
+- **推断/仍未知**：RXDMA `rx1/rx3` `R2_TP == 0`、`RING_MISC` 首帧后停于 `0x8040`、及 `rx0_tp == (dst0_hp/4)&0x3f` 的确切片上原因仍未揭示（禁猜硬件）；未上机组合包含已修 MLO 的 `piano-wifi-qmi-stock=1` / `piano-wifi-fwlog=1` 与 `0x05008`/`0x1c005`/`0x29002` 三条 Q6 ROM-only 路径。
+
+```sh
+python3 tools/wifi-wmi-l2l5-offline-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmi17-l2l5-closure.json
+```
