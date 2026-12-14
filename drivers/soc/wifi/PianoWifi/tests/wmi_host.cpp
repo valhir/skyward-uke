@@ -1991,6 +1991,72 @@ static void testScanDiag()
   CHECK(link.diagCount == kScanDiagMax + 2);
 }
 
+static void testFwlogCapture()
+{
+  // Default captureFwlog == false must record zero entries for 0x1d011 and 0x1d003.
+  {
+    Host h;
+    CHECK(h.start(false));
+    h.now = 500;
+    h.begin();
+    Link &link = h.link;
+    CHECK(!link.options.captureFwlog);
+    uint8_t ev[16] = {};
+    wmiPut(ev, 0, kWmiEvtDiag);
+    wmiPut(ev, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | 8u);
+    wmiPut(ev, 2, 0x11112222u);
+    wmiPut(ev, 3, 0x33334444u);
+    linkdetail::onEvent(link, ev, sizeof ev, 510);
+    wmiPut(ev, 0, kWmiEvtDebugMessage);
+    linkdetail::onEvent(link, ev, sizeof ev, 511);
+    CHECK(link.fwlogCount == 0 && link.fwlogBytes == 0 && link.fwlogDiagCount == 0 && link.fwlogDebugCount == 0);
+  }
+  // captureFwlog == true captures both event IDs across non-scan steps, caps at kFwlogWords, and wraps safely.
+  Host h;
+  CHECK(h.start(false));
+  h.now = 1000;
+  LinkOptions opts;
+  opts.captureFwlog = true;
+  h.begin(opts);
+  Link &link = h.link;
+  link.step = kLinkReadyWait;
+
+  uint8_t bigDiag[4 + 4 + (kFwlogWords + 2) * 4] = {};
+  wmiPut(bigDiag, 0, kWmiEvtDiag);
+  wmiPut(bigDiag, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | uint32_t((kFwlogWords + 2) * 4));
+  for (unsigned k = 0; k < kFwlogWords + 2; ++k) wmiPut(bigDiag, 2 + k, 0xA0000000u + k);
+  linkdetail::onEvent(link, bigDiag, sizeof bigDiag, 1025);
+  CHECK(link.fwlogCount == 1 && link.fwlogDiagCount == 1 && link.fwlogDebugCount == 0);
+  CHECK(link.fwlogBytes == sizeof bigDiag - 4);
+  CHECK(link.fwlog[0].atMs == 25 && link.fwlog[0].eventId == kWmiEvtDiag && link.fwlog[0].step == kLinkReadyWait);
+  CHECK(link.fwlog[0].tag == kWmiTagArrayByte && link.fwlog[0].length == (kFwlogWords + 2) * 4);
+  CHECK(link.fwlog[0].wordCount == kFwlogWords);
+  for (unsigned k = 0; k < kFwlogWords; ++k) CHECK(link.fwlog[0].words[k] == 0xA0000000u + k);
+
+  uint8_t truncEv[7] = {};
+  wmiPut(truncEv, 0, kWmiEvtDebugMessage);
+  truncEv[4] = 0x10;
+  link.step = kLinkHandOff;
+  linkdetail::onEvent(link, truncEv, sizeof truncEv, 1050);
+  CHECK(link.fwlogCount == 2 && link.fwlogDiagCount == 1 && link.fwlogDebugCount == 1);
+  CHECK(link.fwlog[1].atMs == 50 && link.fwlog[1].eventId == kWmiEvtDebugMessage && link.fwlog[1].step == kLinkHandOff);
+  CHECK(link.fwlog[1].wordCount == 0 && link.fwlog[1].tag == 0 && link.fwlog[1].length == 0);
+
+  uint8_t dbgEv[16] = {};
+  wmiPut(dbgEv, 0, kWmiEvtDebugMessage);
+  wmiPut(dbgEv, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | 8u);
+  for (unsigned i = 0; i < kFwlogRingMax + 5; ++i) {
+    wmiPut(dbgEv, 2, 0xBEEF0000u + i);
+    wmiPut(dbgEv, 3, i);
+    linkdetail::onEvent(link, dbgEv, sizeof dbgEv, 1100 + i);
+  }
+  const uint32_t expectedTotal = 2 + kFwlogRingMax + 5;
+  CHECK(link.fwlogCount == expectedTotal);
+  const FwlogEntry &last = link.fwlog[(expectedTotal - 1) % kFwlogRingMax];
+  CHECK(last.eventId == kWmiEvtDebugMessage && last.wordCount == 2);
+  CHECK(last.words[0] == 0xBEEF0000u + kFwlogRingMax + 4 && last.words[1] == kFwlogRingMax + 4);
+}
+
 // ============================================================== level 7's hand-off: the device kept, the transport its
 static unsigned gHooked;
 static uint32_t gHookedId;
@@ -4569,6 +4635,7 @@ int main()
   testSingleChannel();
   testChannelComparison();
   testScanDiag();
+  testFwlogCapture();
   testStartDiag();
   testHandOff();
   testSyncMgmtRx();

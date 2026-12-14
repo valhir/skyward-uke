@@ -216,7 +216,7 @@ void readArgs()
   gArgs.w53 = bootArg("piano-wifi-w53", 0) ? 1u : 0u;
   gArgs.w54 = bootArg("piano-wifi-w54", 0);
   gArgs.wmiInitExt = bootArg("piano-wifi-wmiinit-ext", 0);
-  gArgs.fwlog = bootArg("piano-wifi-fwlog", 0) != 0 ? 1u : 0u;
+  gArgs.fwlog = bootArg("piano-wifi-fwlog", 0);
   gArgs.mlo = bootArg("piano-wifi-mlo", 1) != 0 ? 1u : 0u;
   gArgs.qmiStock = bootArg("piano-wifi-qmi-stock", 0) == 1 ? 1u : 0u;
   gArgs.l6rxsel = bootArg("piano-wifi-l6rxsel", 0);
@@ -3421,7 +3421,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   if (!gArgs.mlo) note("level 5: piano-wifi-mlo=0: omitting QMI HOST_CAP MLO TLVs 0x21..0x26");
   if (gArgs.qmiStock) note("level 5: piano-wifi-qmi-stock=1: using live stock Android QMI HOST_CAP/WLAN_CFG");
   if (!wlfwStart(gClient, io, gArgs.mode, gArgs.shadow, ddrStart, ddrSize, gMsiSinkBus, calPass, gCalDb.done,
-                 gArgs.fwlog != 0, gArgs.mlo != 0, gArgs.qmiStock != 0)) {
+                 (gArgs.fwlog & 1u) != 0, gArgs.mlo != 0, gArgs.qmiStock != 0)) {
     note("level 5: the first request was not sent: %s", wlfwErrorName(gClient.error));
     stage(-503, "level 5: the QMI exchange did not start");
     safeOff(gHw, power, opt);
@@ -4030,6 +4030,27 @@ static __attribute__((noinline)) void dumpQ6Peek(const char *when)
   }
 }
 
+static __attribute__((noinline)) void dumpFwlog(const char *when)
+{
+  const uint32_t total = gLink.fwlogCount;
+  uint32_t start = gLink.fwlogPrinted;
+  if (total > kFwlogRingMax && start < total - kFwlogRingMax) start = total - kFwlogRingMax;
+  note("fwlog %s: total %u (diag %u dbg %u) bytes %u range %u..%u", when, total, gLink.fwlogDiagCount,
+       gLink.fwlogDebugCount, gLink.fwlogBytes, start, total);
+  for (uint32_t i = start; i < total; ++i) {
+    const FwlogEntry &e = gLink.fwlog[i % kFwlogRingMax];
+    char hexBuf[kFwlogWords * 9 + 1] = {};
+    unsigned pos = 0;
+    for (uint32_t k = 0; k < e.wordCount && k < kFwlogWords && pos + 9 < sizeof hexBuf; ++k) {
+      const int wrote = snprintf(hexBuf + pos, sizeof hexBuf - pos, k ? " %08x" : "%08x", e.words[k]);
+      if (wrote > 0) pos += unsigned(wrote);
+    }
+    note("fwlog[%u] +%ums step=%u id=%#x bytes=%u tlv=%#x/%u:%s", i, e.atMs, e.step, e.eventId, e.bytes, e.tag,
+         e.length, hexBuf);
+  }
+  gLink.fwlogPrinted = total;
+}
+
 static __attribute__((noinline)) void dumpL6FailureState()
 {
   const MhiHealth h = mhiHealth(gMhiIo, gBoot.bhi);
@@ -4087,6 +4108,7 @@ static __attribute__((noinline)) void dumpL6FailureState()
   if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("fail-state");
   if (gArgs.rxdmaDiag & 4u) dumpBoot78H4("fail-state");
   if (gArgs.q6peek) dumpQ6Peek("fail-state");
+  if (gArgs.fwlog & 2u) dumpFwlog("fail-state");
   note("level 6: rxdma src r2: r00=(%08x %08x) r08=(%08x %08x) r10=(%08x %08x) rx1=(%08x %08x) m1_rx1=(%08x %08x) "
        "rx0=(%08x %08x) rx3=(%08x %08x)",
        chipRead(0x00943000u), chipRead(0x00943004u), chipRead(0x00943008u), chipRead(0x0094300cu),
@@ -4180,6 +4202,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.htt = gHttPlanned ? &gHtt : nullptr;
   options.msiBus = gMsiSinkBus;
   options.msiDataBase = kMsiSinkData;
+  options.captureFwlog = (gArgs.fwlog & 2u) != 0;
   options.requestTclV2 = gArgs.level >= 8;
   options.initW53 = gArgs.w53;
   options.initW54 = gArgs.w54;
@@ -4302,6 +4325,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       if (gArgs.rxdmaDiag & 2u) dumpUmacH2H3("before-scan");
       if (gArgs.rxdmaDiag & 4u) dumpBoot78H4("before-scan");
       if (gArgs.q6peek) dumpQ6Peek("before-scan");
+      if (gArgs.fwlog & 2u) dumpFwlog("before-scan");
       preScanSnapDone = true;
     }
     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
@@ -4557,6 +4581,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       dumpRxdmaCtl88("after-scan");
     }
     if (gArgs.q6peek) dumpQ6Peek("after-scan");
+    if (gArgs.fwlog & 2u) dumpFwlog("after-scan");
   }
   // Level 7 keeps the device and the rings: its own teardown comes after the join (level7()).
   if (!handOff) {
@@ -8034,6 +8059,7 @@ bool PianoWifi::start(IOService *provider)
   if (gArgs.q6dump) note("options: q6dump %#x", gArgs.q6dump);
   if (gArgs.rxdmaDiag) note("options: rxdmadiag %#x", gArgs.rxdmaDiag);
   if (gArgs.q6peek) note("options: q6peek %#x", gArgs.q6peek);
+  if (gArgs.fwlog) note("options: fwlog %#x", gArgs.fwlog);
   if (gArgs.dpFull23) note("options: dp-full23 %u", gArgs.dpFull23);
   if (gArgs.level > 8) note("piano-wifi=%u: levels above 8 are not implemented; running up to level 8", gArgs.level);
   note("level 1: loads only, nothing written%s", (gArgs.spmi || gArgs.level >= 2) ? "; SPMI observer read commands for the PMIC part"

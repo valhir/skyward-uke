@@ -184,6 +184,7 @@ struct LinkOptions {
   HttRxSelMode rxSelection = HttRxSelMode::Off;
   WmiRxHashMode rxHashMode = WmiRxHashMode::Off;
   bool rxHashAfterVdev = false;
+  bool captureFwlog = false;
   uint32_t rxHashPdevId = kWmiPdevIdSoc;
   uint32_t rxHashIpv4[kWmiLroIpv4SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du};
   uint32_t rxHashIpv6[kWmiLroIpv6SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du, 0x7c14e923u,
@@ -294,6 +295,11 @@ constexpr unsigned kScanDiagMax = 12;
 struct ScanDiag {
   uint32_t atMs = 0, visits = 0, bytes = 0, tag = 0, length = 0, first = 0, second = 0;
 };
+constexpr unsigned kFwlogRingMax = 24, kFwlogWords = 8;
+struct FwlogEntry {
+  uint32_t atMs = 0, eventId = 0, step = 0, bytes = 0, tag = 0, length = 0, wordCount = 0;
+  uint32_t words[kFwlogWords] = {};
+};
 
 // Only keep the shape of Kiwi's byte-array diagnostic. Its inner data is opaque.
 struct StartDiagStats {
@@ -374,6 +380,9 @@ struct Link {
   uint32_t compareRx[4] = {}; // WMI-reported RX frequency: 1, 6, 11, other or unspecified
   uint64_t nextBatchAt = 0;
   ScanDiag diag[kScanDiagMax];
+  FwlogEntry fwlog[kFwlogRingMax];
+  uint32_t fwlogCount = 0, fwlogBytes = 0, fwlogDiagCount = 0, fwlogDebugCount = 0, fwlogPrinted = 0;
+  uint64_t fwlogEpochMs = 0;
   StartEventTrace startTrace;
   uint32_t diagCount = 0;
   RingSnap ringSnap[kRingSnapMax];
@@ -1528,6 +1537,32 @@ inline bool initCapabilitiesReady(const Link &link, uint64_t nowMs)
   return c.svcReadyExt2 == WmiSupport::Unknown && nowMs >= link.extSettle;
 }
 
+// Record bounded WMI diagnostic/debug event payload into Link's ring without retaining CE buffer pointers.
+inline void recordFwlog(Link &link, uint32_t id, const uint8_t *payload, uint32_t payloadLength, uint64_t nowMs)
+{
+  if (!link.options.captureFwlog) return;
+  link.fwlogBytes += payloadLength;
+  if (id == kWmiEvtDiag) ++link.fwlogDiagCount;
+  else if (id == kWmiEvtDebugMessage) ++link.fwlogDebugCount;
+  FwlogEntry &e = link.fwlog[link.fwlogCount++ % kFwlogRingMax];
+  e = FwlogEntry{};
+  e.atMs = nowMs >= link.fwlogEpochMs ? uint32_t(nowMs - link.fwlogEpochMs) : 0u;
+  e.eventId = id;
+  e.step = uint32_t(link.step);
+  e.bytes = payloadLength;
+  const uint8_t *p = payload;
+  uint32_t left = payloadLength;
+  WmiTlvRef tlv;
+  if (wmiNext(p, left, tlv)) {
+    e.tag = tlv.tag;
+    e.length = tlv.length;
+    uint32_t nw = tlv.length / 4u;
+    if (nw > kFwlogWords) nw = kFwlogWords;
+    e.wordCount = nw;
+    for (uint32_t k = 0; k < nw; ++k) e.words[k] = wmiGet(tlv.value, k);
+  }
+}
+
 inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_t nowMs)
 {
   const uint32_t id = wmiEventId(message, length);
@@ -1786,6 +1821,7 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     (void)wmiParseServiceAvailable(link.caps, payload, payloadLength);
     return;
   case kWmiEvtDiag:
+    recordFwlog(link, id, payload, payloadLength, nowMs);
     if (link.scanSentAt && link.step == kLinkScanning && (!link.options.handOff || link.options.batchScan)) {
       // Keep only the diagnostic header, never a pointer into a recycled CE buffer. Print after the scan.
       ScanDiag &d = link.diag[link.diagCount++ % kScanDiagMax];
@@ -1804,8 +1840,10 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       }
     }
     return;
-  case kWmiEvtVdevDeleteResp:
   case kWmiEvtDebugMessage:
+    recordFwlog(link, id, payload, payloadLength, nowMs);
+    return;                     // read and counted, acted on by no step of this level
+  case kWmiEvtVdevDeleteResp:
     return;                     // read and counted, acted on by no step of this level
   default:
     ++link.unexpected;
@@ -1855,6 +1893,7 @@ inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &o
   link.onInitBuilt = onInitBuilt;
   link.onInitBuiltCtx = onInitBuiltCtx;
   link.began = nowMs;
+  link.fwlogEpochMs = nowMs;
   htcBegin(link.htc);
   link.request.scanId = kWmiScanId;
   link.request.requestorId = kWmiScanRequestorId;
