@@ -2064,10 +2064,13 @@ static void testFwlogCapture()
   fh.now = 2000;
   uint8_t extBuf[128] = {};
   std::memset(extBuf, 0xA5, sizeof extBuf);
+  FwlogFullMeta fmeta[4] = {};
   LinkOptions fopts;
   fopts.captureFwlog = true;
   fopts.fwlogFullBuf = extBuf;
   fopts.fwlogFullCap = 96;
+  fopts.fwlogFullMeta = fmeta;
+  fopts.fwlogFullMaxFrames = 4;
   fh.begin(fopts);
   Link &flink = fh.link;
   flink.step = kLinkScanning;
@@ -2078,8 +2081,8 @@ static void testFwlogCapture()
   for (unsigned k = 0; k < 16; ++k) wmiPut(full64, 2 + k, 0xD1A00000u + k);
   linkdetail::onEvent(flink, full64, sizeof full64, 2015);
   CHECK(flink.fwlogFullCount == 1 && flink.fwlogFullUsed == 64 && flink.fwlogFullDropped == 0);
-  CHECK(flink.fwlogFullMeta[0].seq == 0 && flink.fwlogFullMeta[0].offset == 0 && flink.fwlogFullMeta[0].length == 64);
-  CHECK(flink.fwlogFullMeta[0].eventId == kWmiEvtDiag && flink.fwlogFullMeta[0].tag == kWmiTagArrayByte);
+  CHECK(fmeta[0].seq == 0 && fmeta[0].offset == 0 && fmeta[0].length == 64);
+  CHECK(fmeta[0].eventId == kWmiEvtDiag && fmeta[0].tag == kWmiTagArrayByte);
   for (unsigned k = 0; k < 16; ++k) CHECK(wmiGet(extBuf, k) == 0xD1A00000u + k);
 
   // Odd 5-byte payload fits inside 96-byte cap, while a third 64-byte payload drops without touching guard bytes.
@@ -2094,6 +2097,45 @@ static void testFwlogCapture()
   linkdetail::onEvent(flink, full64, sizeof full64, 2025);
   CHECK(flink.fwlogFullCount == 2 && flink.fwlogFullUsed == 69 && flink.fwlogFullDropped == 1);
   for (unsigned i = 96; i < sizeof extBuf; ++i) CHECK(extBuf[i] == 0xA5);
+
+  // Boot 83 lossless 64 KiB / 48-frame metadata & byte capacity checks.
+  CHECK(kFwlogFullMaxFrames == 48u && kFwlogFullMaxBytes == 65536u);
+  Host fh83;
+  CHECK(fh83.start(false));
+  fh83.now = 3000;
+  static uint8_t bigExtBuf[kFwlogFullMaxBytes] = {};
+  static FwlogFullMeta bigMeta[kFwlogFullMaxFrames] = {};
+  LinkOptions opts83;
+  opts83.captureFwlog = true;
+  opts83.fwlogFullBuf = bigExtBuf;
+  opts83.fwlogFullCap = sizeof bigExtBuf;
+  opts83.fwlogFullMeta = bigMeta;
+  opts83.fwlogFullMaxFrames = kFwlogFullMaxFrames;
+  fh83.begin(opts83);
+  Link &link83 = fh83.link;
+  link83.step = kLinkScanning;
+
+  uint8_t frame8[4 + 4 + 8] = {};
+  wmiPut(frame8, 0, kWmiEvtDiag);
+  wmiPut(frame8, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | 8u);
+  for (unsigned i = 0; i < 30; ++i) {
+    wmiPut(frame8, 2, 0xCA000000u + i);
+    wmiPut(frame8, 3, i);
+    linkdetail::onEvent(link83, frame8, sizeof frame8, 3010 + i);
+  }
+  CHECK(link83.fwlogFullCount == 30 && link83.fwlogFullUsed == 240 && link83.fwlogFullDropped == 0);
+  CHECK(bigMeta[29].seq == 29 && bigMeta[29].offset == 29 * 8u);
+
+  for (unsigned i = 30; i < kFwlogFullMaxFrames; ++i) {
+    wmiPut(frame8, 2, 0xCA000000u + i);
+    wmiPut(frame8, 3, i);
+    linkdetail::onEvent(link83, frame8, sizeof frame8, 3010 + i);
+  }
+  CHECK(link83.fwlogFullCount == kFwlogFullMaxFrames && link83.fwlogFullDropped == 0);
+
+  // 49th frame exceeds kFwlogFullMaxFrames (48) even with remaining byte space.
+  linkdetail::onEvent(link83, frame8, sizeof frame8, 3099);
+  CHECK(link83.fwlogFullCount == kFwlogFullMaxFrames && link83.fwlogFullDropped == 1);
 }
 
 // ============================================================== level 7's hand-off: the device kept, the transport its

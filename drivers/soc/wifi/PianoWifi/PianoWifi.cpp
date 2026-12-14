@@ -3552,6 +3552,7 @@ Dp *gDpPtr;                         // level 8: the data path's rings (WifiDp.h)
 bool gDpPlanned;
 Link gLink;
 static uint8_t gFwlogFullBuf[kFwlogFullMaxBytes];
+static FwlogFullMeta gFwlogFullMeta[kFwlogFullMaxFrames];
 volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
 volatile uint32_t gRadioUsable;     // 1 from a pass's level 6 hand-off to level 7 until chip-down or level 7's end (DRIVER_AVAILABLE)
 volatile uint32_t gStopRequested;   // set by the power hook, read by the ladder each turn
@@ -4051,10 +4052,11 @@ static __attribute__((noinline)) void dumpFwlog(const char *when)
   }
   gLink.fwlogPrinted = total;
   if ((gArgs.fwlog & 4u) != 0) {
+    noteDrain();
     note("fwlogfull %s: frames %u/%u bytes %u/%u dropped %u", when, gLink.fwlogFullPrinted, gLink.fwlogFullCount,
          gLink.fwlogFullUsed, uint32_t(sizeof gFwlogFullBuf), gLink.fwlogFullDropped);
     for (uint32_t i = gLink.fwlogFullPrinted; i < gLink.fwlogFullCount; ++i) {
-      const FwlogFullMeta &m = gLink.fwlogFullMeta[i];
+      const FwlogFullMeta &m = gFwlogFullMeta[i];
       for (uint32_t off = 0; off < m.length; off += 64u) {
         char lineBuf[16 * 9 + 1] = {};
         unsigned lpos = 0;
@@ -4068,6 +4070,7 @@ static __attribute__((noinline)) void dumpFwlog(const char *when)
         }
         note("fwloghex[%u] +%u/%u:%s", m.seq, off, m.length, lineBuf);
       }
+      noteDrain();
     }
     gLink.fwlogFullPrinted = gLink.fwlogFullCount;
   }
@@ -4228,6 +4231,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   if (gArgs.fwlog & 4u) {
     options.fwlogFullBuf = gFwlogFullBuf;
     options.fwlogFullCap = sizeof gFwlogFullBuf;
+    options.fwlogFullMeta = gFwlogFullMeta;
+    options.fwlogFullMaxFrames = kFwlogFullMaxFrames;
   }
   options.requestTclV2 = gArgs.level >= 8;
   options.initW53 = gArgs.w53;
