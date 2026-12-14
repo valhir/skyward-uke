@@ -1969,6 +1969,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_rxdma_r2tp_srng_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline audit: RXDMA R2_TP==0 vs tp_addr paradox, HAL_SRNG vtable/line#845, s_rxhw 920w & amss20+28 ROM 0xe094/90"
+status = "host-verified"
+paths = [
+  "tools/wifi-rxdma-r2tp-srng-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-rxdma-r2tp-srng-xref.py --selftest --check PASS (snaps=19, rddm_rx0=7, vtable=44, hram=1101@27, e094=36) and refuses --out inside repo (exit 2).",
+  "Android android-rxdma-hwio had 0 WoW events across 11:53:22.687..11:53:37.427 (s_tp_a..h_r2..h_ctl6700, 12.5s s_tp_a->h_r2) while all 5 RXDMA SRC rings updated R2_TP and rx0/1/3 RING_MISC held 0x80c0; macOS Boots 73..80 show 19/19 snaps with R2_TP==0 on all RXDMA SRC rings (while CE3/wbm_idle/dst0 update R2_TP), 5/5 zero-frame 0x80c0 -> 14/14 post-frame 0x8040, and 7/7 RDDM rx0_tp == (dst0_hp/4) & 0x3f.",
+  "Closed 44-slot HAL_SRNG vtable (0x0141d000..bf, software read-only on SRC tp_addr), exact w_c00c00.bin line#845 assert chain (0x01c01a50->0x01e55408, 0x01c01a5c #0x34d -> 0x01c01bf8/c), Boot 80 920-word q6dump rxhw vs s_rxhw.bin (Ring[0/2/6] 0 static diffs; rx1 locked=0 hi_wm=0x40), 12 rx3buf + 26 dst0, 27 aligned HRAM clusters (1,101 words), and merged amss20+28 ROM 36 0xe094 / 20 0xe090 bases.",
+]
+next_action = [
+  "User-authorized single-variable device test with fixed-MLO stock_qmi=1 / fwlog=1 or further offline disassembly of RXDMA/WMAC initialization.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

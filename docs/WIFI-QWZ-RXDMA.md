@@ -1971,3 +1971,43 @@ python3 tools/wifi-qmi-phya-intsetup-closure-xref.py --selftest --check \
 python3 tools/wifi-rxdma-deep-offline-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-deep-offline-closure.json
 ```
+
+---
+
+## 55. 纯离线深度逆向：RXDMA 源环 `R2_TP == 0` vs `tp_addr` 硬件反常、`HAL_SRNG` 虚表与 `line#845` 闭环、`s_rxhw` 920 字及 `amss20`+28 窗 `0xe094/0xe090` 审计（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变）。全部结论仅陈述直接观测事实，严禁猜测片上硬件因果。
+
+### 55.1 RXDMA 源环 `R2_TP == 0` vs `tp_addr` 硬件反常与 Android 12.5 s 零 WoW 唤醒实证（已证实）
+
+| 环形域 | Android 零 WoW 清醒窗 (`h_r2` vs `s_tp_a`) | macOS Boots 73–80 实机实测 | 关键观测边界 |
+| --- | --- | --- | --- |
+| 非 RXDMA 源环 (`CE3` / `WBM_IDLE`) | `pipe3 hp=tp=sh`（正常推新） | Boot 80: `pipe3 hp=tp=0x24`、`wbm_idle tp=0x1d0`、`misc` bit 7=`1` | 同板非 RXDMA SRC 环 `R2_TP` 正常推进 |
+| RXDMA `dst0` (`0xe0943070/74`) | `hp=tp=0x50`（`+0x14 tp_addr=0x0147f320`） | Boot 79/80 正常：`0xd0/0x90 -> 0xd0/0xd0`、`misc=0x004080c0` | `dst0` 硬件写 `hp_addr` 与软件推 `R2_TP` 正常 |
+| RXDMA `rxbuf_m0` (`3000/04`) & `rel` (`3048/4c`) | `0x0bb2/0x0bb4`、`0x0040/0x0042` | Boot 80 扫后：`0x1ffe/0x0000`、`0x0070/0x0000` | `q6peek after-scan r2`（Boot 79/79b/80）**全部 5 个 RXDMA SRC `R2_TP == 0`** |
+| RXDMA `rx0` (`3028/2c` / `tp@f30c`) | `hp=0x2e tp=0x1e`（`s_tp_a 0x1c -> +2`） | `19/19 snap` **`R2_TP == 0`**；`7/7 RDDM` `rx0_tp == (dst0_hp/4)&0x3f` | Boot 79/79b=`0x20`, Boot 80=`0x24 -> 0x34`（滞后 `0x10`） |
+| RXDMA `rx1` & `rx3` (`3018/50` / `tp@f318/1c`) | `0x14/0x3c`、`0x2c/0x14`（`s_tp_a -> +2`）；`h5 s_pmm_r2 == s_tp_area == 0x1a` | `19/19 snap` **`R2_TP == 0`**；`rx1_tp == rx3_tp == 0`；零帧 `0x80c0` (`5/5`) -> 收帧后恒 `0x8040` (`14/14`) | Android `android-rxdma-hwio` 在 `11:53:22.687..37.427`（`s_tp_a..h_r2..h_ctl6700`, 含 `12.5 s` 间隔）**`0` 次 WoW/唤醒**（首次 WoW 发生于 `11:53:40.870` 后 `_b` 段），且 `h_r0_rx{0,1,3}m0` bit 7=`1` (`0x80c0`) |
+
+### 55.2 `HAL_SRNG` 44 项虚表、零软件 `tp_addr` 写回与 `w_c00c00.bin` `line#845` 精确闭环（已证实）
+
+1. **`HAL_SRNG` 虚表（`amss20.bin` `0x0141d000..bf`）**：共 `44` 个非零函数指针，关键槽位包括 `+0x00=0x01e54c98`（`src/dst_hw_init`）、`+0x0c=0x014c604c`、`+0x10=0x01e54e6c`（`get_hp_tp`）、`+0x14=0x01e54ee4`、`+0x18=0x01e54f7c`、`+0x30=0x01e55184`、`+0x34=0x01e55200`（仅 `access_end` 调用，写回 `R2` HP/TP）、`+0x4c=0x01e55414`（`get_next_entry`）、`+0x58=0x01e55570`（`src access_end`）、`+0x5c=0x01e555c4`（`dst access_end`）、`+0x7c=0x01e55908`、`+0x80=0x014c609c`（`enable_disable`）、`+0xa0=0x014c602c`。反汇编确认 `w_e54800.bin` 与 `amss20.bin` 在 SRC 环上仅通过 `[+0x10]`/`+0x18` **只读** `*tp_addr`，软件从不代替硬件向 `tp_addr` 写回。
+2. **`line#845` 断言指令链（`w_c00c00.bin` `0x01c01a50..64` -> `0x01c01bf8`）**：`0x01c01a50` 调用 `0x01e55408`（`vtable[+0x4c]`）取 `rx1` 空槽；返回 `r0 == 0` 时 `0x01c01a5c`（`0x7e0369a0`）置 `r0 = #0x34d`（`845`）并经 `0x01c01a60`（`0x1000c0ce`）跳至 `0x01c01bf8`（`0x5a12d1b2` `call 0x1c93f5c`，返回地址即为日志报告的 `0x01c01bfc`）。
+3. **Q6 对 `R2_TP` 的软件访问**：`amss20` `0x014c5ca4` PMM 保存路径读取 `0xe09420bc + 0xf60/f70/f98`（即 `0xe094301c/2c/54` = `rx1/rx0/rx3 R2_TP`）；`0x018d66b0` 与 `w_1c20200` `0x01c20e10/ed8` 检查相同 `R2_TP`；Boot 80 `s_pmm_r2`（`0x01564ec0..f3f`）全 `0` 仅因 macOS 未进 Q6 PMM 睡眠。
+
+### 55.3 `s_rxhw` 920 字、`rx3buf`/`dst0` 载荷与对齐 HRAM 27 簇闭环（已证实）
+
+1. **`q6dump rxhw` 全量 `920` 字对比 `s_rxhw.bin`**：在 `24` 个 `0x98` B 环结构中，`Ring[0]`（`rx0`, `0x015189f8`）仅 `+0x3c`（`hp/chp`）与 `+0x40`（`tp`）不同；`Ring[2]`（`rx1`, `0x01518b28`）仅多 `+0x38`（`locked=0` 断言瞬间）与 `+0x94`（`hi_wm=0x40` 满环高水位 vs Android `0x18`）；`Ring[6]`（`rx3`, `0x01518d88`）仅 `+0x3c/+0x40/+0x94=0x40`。**全部静态基址/掩码/门限字段与 Android 逐字相同 (`0` 差)**。
+2. **Boot 80 `rx3buf` & `dst0` 实装载荷**：`0x014a9880..0x014a9e00` 共 `12` 个 `rx3` 缓冲全部首字为 `0x00000061` 且 `+0x20` 含 `0x1234xxxx` 标记；`dst0` `@0x014a9ec0..0x014aa1ff` 共 `26` 条非零完成描述符（`[0..25]`）均有效指向上述 `rx3buf`。
+3. **对齐 HRAM 27 簇差集**：按正确基址 `0x0147f000` 对齐比对 Boot 80 `2,944` 字 `q6dump hram` 与 `android-athdiag-scan/s_hram_00..09.bin`，实得 **`1,101` 差字 / `27` 簇**（`gap > 0x40`）：`rx0` 环（`0x01482910`）`32/32` 槽位与 Android 逐位相同，`rx1`/`rx3`（`0x01484aa8`/`0x01484bb0`）填满前 `31` 槽且 `[31] == (0, 0)`。
+
+### 55.4 合并 `amss20` + `28` ROM 窗 `0xe094`/`0xe090` 审计（已证实）
+
+对 `amss20.bin` 全 `PF_X` 段与全部 **`28` 个 `android-*/w_*.bin` Q6 ROM 窗**合并执行双工安全 `immext` 扫描，共覆盖 **`36` 个唯一 `0xe094xxxx` 基址**（`amss20` `33` 个 + ROM 独占 `3` 个：`0xe0942400`、`0xe0942780`、`0xe094e000`）与 **`20` 个 `0xe090xxxx` 基址**。其中 `0x014be69c`/`0x014be7d8..e4` 同时向 `0xe0903084` 与 `[0x014052a0][0]` 写 `0x7fff`（UMAC 错误中断掩码，ISR 清零后变为 `0`）。全部检查固化于 [`tools/wifi-rxdma-r2tp-srng-xref.py`](../tools/wifi-rxdma-r2tp-srng-xref.py)。
+
+- **已证实**：(1) Android 零 WoW 连续清醒 `12.5 s`（`11:53:22.687..37.427`）期间全 `5` 个 RXDMA SRC 环均更新 `R2_TP` 且 `rx0/1/3 RING_MISC=0x80c0`，而 macOS Boots 73–80 在 `19/19` `snap` 保持全 `5` 个 RXDMA SRC `R2_TP == 0`、`5/5` 零帧 `0x80c0`、`14/14` 收帧后 `0x8040`、`7/7` `RDDM rx0_tp == (dst0_hp/4)&0x3f`；(2) `HAL_SRNG` 软件侧对 `tp_addr` 只读，`line#845` 为 `0x01c01a5c` 因 `rx1` 空槽耗尽断言；(3) `s_rxhw` `Ring[0/2/6]` 静态零差，`rx0` 环 `32/32` 相同，合并 `amss20+28 ROM` 覆盖 `36` 组 `0xe094` 基址。
+- **仍未知**：RXDMA 硬件为何只在 macOS 上令 `rx0/1/3/rxbuf_m0/rel` 的 **`R2_TP == 0`** 且 `rx1`/`rx3` 写入 `tp_addr` 停在 `0`、`rx0/1/3` `RING_MISC` bit 7 在首帧后停于 `0x8040` 的片上硬件原因（仍待核查，禁止猜测）；纯代码层尚未上机实测的组合为已修复 MLO 的 `piano-wifi-qmi-stock=1` / `piano-wifi-fwlog=1` 或进一步纯离线逆向其余 Q6 RXDMA/WMAC 初始化路径。
+
+```sh
+python3 tools/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-r2tp-srng-closure.json
+```
