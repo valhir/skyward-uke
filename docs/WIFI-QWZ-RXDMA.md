@@ -2465,3 +2465,56 @@ python3 tools/wifi-fwlog-decode.py --check \
   --msc /Users/yujiale/muyu-private-dump/kiwi-Data20.msc \
   --log /Users/yujiale/muyu-private-dump/boot83-wifi.log
 ```
+
+## 69. Boot 83 Q6 固件日志纯离线交叉反汇编：whalStopPcuReceive status:0x8、DMAC_M0 中断路由与 SLP_TMR=0（host-verified，2026-12-14）
+
+- **100% 纯离线**（零 `adb`、零 `fastboot`、零 `run.zsh`、未修改任何 C++/驱动/KC/ESP 与无关脏文件）：新增 [`tools/wifi-boot83-fwlog-xref.py`](../tools/wifi-boot83-fwlog-xref.py)（`--selftest --check` 全过、`--out` 拒写仓内返回 `rc=2`），对 Boot 83 无损解码全量 `28/28`（`1608/1608`）消息、`amss20.bin`、`w_1c20200.bin` / `w_1e52600.bin`、`kiwi-Data20.msc`、`boot80`/`boot83` 实机日志与 Android 基准完成交叉反汇编与定量对平：
+
+### 69.1 核实 `Data20.msc` 与 Hexagon `VA` 映射公式（已证实）
+
+- 核对 `kiwi-Data20.msc` 与 `amss20.bin`：Q6 ROM 日志虚地址（`0xf2000000+`）满足 `id = 16384 + ((va - 0xf2000000) >> 4)`，RAM 日志（`0xf0000000+`）满足 `id = (va - 0xf0000000) >> 4`：
+  - `0xf2003400` → **`#17216`**（`whal_recv_recipes.c:1409 whalStopPcuReceive: RX flush failure  status: 0x%x`）；
+  - `0xf2002860` → **`#17030`**（`whal_power_config_seq_patch.c:574 ... D_ISR_BUS_REQ:0x%x D_ISR_RX_OK:0x%x`）；
+  - `0xf2012cb0` → **`#21195`**（`wal_rx_mgmt.c:374 rx_suspend_resume_msg`）；
+  - `0xf2011180` → **`#20760`**（`rx_dest_ring_setup`）；
+  - `0xf2002670` → **`#16999`**（`whal_wmac_recipes_patch.c:2605 aon_pmm_sync_success`）；
+  - `0xf0003f30` → **`#1011`**（RAM 版 `D_ISR_RX_OK`）。
+
+### 69.2 Boot 83 停留期零中断与切信道突发排水时间线（已证实）
+
+| 时刻 / 事件 | 信道 | `boot83-wifi.log` 主机观测 | 对应 Q6 `boot83-fwlog-decoded.json` 证据 |
+| --- | --- | --- | --- |
+| `+21 ms` `scan event 1` | `2412 MHz` | `ring snap 0..2`（`+100..+300 ms`）恒卡 **`events 13`**（0 信标） | 期间 `dst0.misc=0x004080c0`, `dst0_hp=0x18`, **0 条** `wal_rx.c:2256` |
+| `+432 ms` `scan event 2` | `2462 MHz` | `ring snap 4`（`+500 ms`）跳 **`events 37`**（突发 8 信标），`5..6` 卡 `37..38` | `seq=19 +103605`：`status: 0x8` → `rx_suspend(status:16)` → 唤醒 `s=15` 排出 **8/8** `wal_rx.c:2256` |
+| `+729 ms` `scan event 3` | `2437 MHz` | `ring snap 7`（`+801 ms`）跳 **`events 61`**（突发 7 信标），`8` 卡 `61` | `seq=24 +7923` `FORCE_RESET rx_stop\|tx_stop=0x90001` → `seq=24 +20436` `head 20` 排出 7 信标 |
+| `+1071 ms` `scan event 4` | `COMPLETED` | `9 BSSs, 15 mgmt`（ch6 报告 `0`），`dst0=0xb0/0x80` | 无下次切信道，`2437 MHz` **3 帧**继续滞留 `dst0` 未排 |
+
+### 69.3 `whalStopPcuReceive: RX flush failure status: 0x8` 与 `status: 16` 反汇编闭环（已证实）
+
+- `amss20.bin` `seg7` `whalStopPcuReceive`（`0x013687c0..0x01368e40`）于 `0x01368b64` 调用 `0x01364dc8`（跳至 Q6 ROM [`w_1c20200.bin`](../../muyu-private-dump/android-q6rom-f1-20261213/w_1c20200.bin) `0x01c20a08 → 0x01c20798`）。
+- ROM `0x01c20798..0x01c209c4` 将 `r17` 初始化为 4 位掩码 **`0xf`（`0b1111`）**，逐项等待清零：
+  - **bit 0（`0x1`）**：`mac_base + 0xc4ec` bit 17（`RXPCU` 冲刷）→ `and(r17,#0x1e)` 已清；
+  - **bit 1（`0x2`）**：`0xe090e01f - 0x7feb = 0xe0906034` bit 0 → `and(r17,#0x1d)` 已清；
+  - **bit 2（`0x4`）**：`mac_base + 0x9288` bit 24 → `and(r17,#0x1b)` 已清；
+  - **bit 3（`0x8`，`0x01c20944..0x01c20984`）**：轮询 **`0xe0906020`**（`0xe090e01f - 0x7fff`，即 `DMAC_M0_R0_DMCMN_DMAC_IDLE`）**bit 24（`0x01000000`）** 5 次超时未置 1 → 保留 `r17 = 0x8` 返回！
+- 回到 `seg7` `0x01368dbc` 记录 `ROM #17216`（`status: 0x8`），并在 **`0x01368de8` 测试 `tstbit(r20,#0x3)`** 后直接置 **`r19 = #0x10`（`status = 16`）** 传给 `rx_suspend`（从而正式排除此前猜测 `0x014c8664` `0xe094c004==0x3aa0` 作为本处 `status:16` 的成因）。
+- **跨启动硬件实证**：Boot 78 零帧/扫描前 `0x00906020 = 0x03850cf1`（bit 24=1 `IDLE`、`6030/34/3c = 0`）；Boot 80 `before-scan` 刚收 2 帧（`dst0_hp=0x10`）即观测到 **`0x00906020 = 0x02850cd0`**（`xor 0x01000021`：bit 24/5/0 全清零），伴随 **`0x00906030 = 0x2`**、**`0x00906034 = 0xe000`**（`D_ISR_BUS_REQ` bits 13/14/15）、**`0x0090603c = 0x2`**。对照 Android `h_906000.bin` 为 `0x03850cf1`（`0/0/0/0`）、Android MAC1 `h_909000.bin` 为 `0x02850cd0`（`0/0/0/0`）。
+
+### 69.4 `FORCE_RESET (rx_stop=0x9)`、`DMAC_M0` 中断控制器与 `SLP_TMR=0`（已证实 / 推断与仍未知）
+
+- **`rx_stop = 0x9` 与 `D_ISR_RX_OK`（`0xe0906074`/`6078`）**：
+  - `amss20.bin` `0x018d6b3c..0x018d6c10` 在信道重置路径先调 `0x018d6ad8` 检查 `rx1 R2_HP == R2_TP`；因 macOS `rx1 R2_TP == 0` 跳过 `dst0`（`0x018d6ae0`）及 `0x01e53764`（读 `0xe0906074` 并 **`tstbit(r0,#0x1)`**，bit 1 对应 `dst0` 就绪状态），直接返回 `0x9`（`rx_stop|tx_stop = 0x90001`）。
+  - `whalEnableInterrupts` ROM（`w_1e52600.bin` `0x01e527e0`）通过 `[0x0141a7ac]` 重定向至 `amss20.bin` **`0x01363ae4`**；在 `r1=4`（`dst0_setup` 尾部 `0x0191a18c` 所调）分支向 `0xe0903030 |= 1`、`0xe0903070 |= 0x54`、**`0xe0906078 |= 0x54`**（ROM 原版为 `0x64`，RAM 补丁均为 **`0x54` = bits 6/4/2**——均不含 bit 1 `0x2`）；`0x013648c0`（`ROM #17030`）证实 `0xe0906034/6058` 为 `D_ISR_BUS_REQ`、`0xe0906074/6078` 为 `D_ISR_RX_OK`。另确认 `0x01c01d2c` 所调 `0x01850d64` 仅更新 `+0x37a8..+0x37cc` 计数（非中断控制）。
+- **`aon_pmm_sync_success 0` 与 `dst0 R0_MISC`**：
+  - `seg11` `0x014c37d4..0x014c3900`（`ROM #16999`）同时读 `0xe0b51030`（`GLOTIM_US_TIMER` 正常走时）与 **`0xe0b900a8`**（`SLP_TMR_VAL_LO/HI`，Boot 83 `seq=15`/`24` 共 `8` 次均卡在 **`0 / 0`**；初始化位于 `0x01819fd0` 写 `0xe0b9001c` bit 8）。
+  - Android `h_r0_dst0m0.bin` `R0_MISC = 0x028080c0`（`+0x2c = 0x2b`）、`h_r0_dst0m1.bin = 0x01c080c0`，而 macOS 驻留期间始终停留 `0x004080c0`（`bits[29:22]` 含义尚待核实）。
+- **明确仍未知 / 待采证边界**：
+  1. Android `h_906000.bin` 仅采 `0xe0906000..3f`（`64 B`），双平台均缺 `0xe0906040..0xe090607f`（`D_IMR_BUS_REQ`、`D_ISR_RX_OK`、`D_IMR_RX_OK`）实机值，未知 bit 1 是否于运行期其它路径开启或被屏蔽；
+  2. 未采 Android 实机 `0xe0b900a8`（`SLP_TMR_VAL_LO/HI`），尚不能判定 `SLP_TMR=0` 系宿主未提供睡眠时钟抑或正常行为；
+  3. `caller 0x1c45f90` 所在 Q6 ROM 窗口（`0x01c45800..0x01c46400`）未采集；
+  4. `0xe0906020` bit 24 在首帧到达即清 0 且伴生 `6034=0xe000` / `6030=0x2` / `603c=0x2` 的根因尚待确定（仍与 `rx1_tp=rx3_tp=0` 共同指向 RXDMA/DMAC 写回或中断阻断）。
+
+```sh
+python3 tools/wifi-boot83-fwlog-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/boot83-fwlog-xref.json
+```

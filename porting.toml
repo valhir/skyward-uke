@@ -2260,6 +2260,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot83_fwlog_xref_offline"
+title = "WCN7850 Boot 83 pure-offline Q6 disassembly: whalStopPcuReceive status:0x8, DMAC_M0 IRQ routing, and SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §69)"
+category = "wifi"
+status = "verified"
+verification_level = "host-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "100% pure-offline analysis (zero adb, zero fastboot, zero run.zsh, zero C++/KC/ESP changes) verified via tools/wifi-boot83-fwlog-xref.py --selftest --check against boot83-fwlog-decoded.json (1608/1608 msgs), boot83-wifi.log, boot80-wifi.log, kiwi-Data20.msc, amss20.bin, w_1c20200.bin, w_1e52600.bin, and Android HW dumps.",
+  "Correlated Boot 83 dwell/drain timing: 2412 MHz dwell (350 ms) held ring snap 0..2 at events 13 (0 wal_rx.c:2256 events) despite dst0_misc=004080c0 / dst0_hp=0x18 until channel switch triggered whalStopPcuReceive status:0x8 -> rx_suspend(status:16) -> rx_suspend_resume_msg draining 8 beacons in seq=19; 2437 MHz left 3 beacons stuck in dst0=0xb0/0x80.",
+  "Disassembled whalStopPcuReceive (seg7 0x013687c0..0x01368e40 -> 0x01368b64 -> ROM w_1c20200 0x01c20798..0x01c209c4): 4-bit flush mask r17=0xf clears bits 0/1/2 cleanly and stalls on bit 3 (0xe0906020 DMAC_M0_R0_DMCMN_DMAC_IDLE bit 24 == 0) returning status=0x8, which 0x01368de8 maps directly (tstbit(r20,#0x3)) to status=16; cross-checked with Boot 80 before-scan (0x00906020=0x02850cd0, 6030=0x2, 6034=0xe000 D_ISR_BUS_REQ, 603c=0x2 vs Android MAC0 0x03850cf1 / MAC1 0x02850cd0).",
+  "Disassembled FORCE_RESET rx_stop=0x9 (0x018d6b3c..0x018d6c10: rx1 R2_TP==0 skips dst0 and 0xe0906074 D_ISR_RX_OK bit-1 check), patched whalEnableInterrupts ([0x0141a7ac]=0x01363ae4 writing 0xe0906078 |= 0x54 vs ROM 0x64, neither enabling bit 1 0x2), aon_pmm_sync_success 0 (0x014c37d4: 0xe0b51030 ticking while 0xe0b900a8 SLP_TMR=0/0 across 8 attempts), and 0x01850d64 stats updater.",
+]
+evidence = [
+  "python3 tools/wifi-boot83-fwlog-xref.py --selftest --check PASS (msgs=1608/1608, wal_rx_burst=8, slp_tmr_zero=8, whal_en_intr=0x01363ae4, boot80_906020=02850cd0, android_906020=03850cf1, dst0_r0_misc=004080c0/028080c0/01c080c0; --out inside repo rc=2).",
+  "docs/WIFI-QWZ-RXDMA.md (§69)",
+  "README-WIFI.md (item 55)",
+]
+blockers = [
+  "Android h_906000.bin (64 B) stops at +0x3c so live 0xe0906040..7f (D_IMR_BUS_REQ/D_ISR_RX_OK/D_IMR_RX_OK) and Android 0xe0b900a8 (SLP_TMR) plus Q6 ROM caller 0x1c45f90 window (0x01c45800..0x01c46400) remain uncaptured.",
+]
+next_action = [
+  "Zero-reboot HyperOS read-only dump of 0xe0906040..7f, 0xe0b900a8 (SLP_TMR), and Q6 ROM 0x01c45800..0x01c46400 (or single Boot 84 read-only q6peek for macOS 0xe0906040..7f + 0xe0b900a8).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
