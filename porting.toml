@@ -1879,6 +1879,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot80_q6peek_h5_device"
+subsystem = "wifi"
+name = "WCN7850 Boot 80 (piano-wifi-q6peek=3) device capture: rx0/1/3 R0 +0x30..+0x4c & H5 15-block comparison"
+status = "device-verified"
+paths = [
+  "docs/WIFI-MUYU-FLOW.md",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "tools/wifi-boot80-q6peek-h5-compare.py",
+  "tools/wifi-boot79-q6peek-compare.py",
+  "tools/wifi-boot78-h4-compare.py",
+]
+evidence = [
+  "Backed up original macos_esp (07a4224c30de3d8bc3a5a8c8a61381aef3023ca6a01b72701e01d58bfe0849c6) to ../muyu-build/boot80-q6peek-h5/backup-orig/esp.img before single controlled Boot 80 capture (KC d8023d68..., esp.img c8530047..., piano-wifi-q6peek=3 dp-full23=0)",
+  "Captured ../muyu-private-dump/boot80-xnu.log (402,055 B, 06749561...) and ../muyu-private-dump/boot80-wifi.log (244,595 B, ab8c2b99...); immediately restored macos_esp to 07a4224c30de3d8bc3a5a8c8a61381aef3023ca6a01b72701e01d58bfe0849c6 on Android _a (sys.boot_completed=1)",
+  "wifi-boot80-q6peek-h5-compare.py --selftest --check --log ../muyu-private-dump/boot80-wifi.log PASS: before-scan & after-scan both fetched all 15/15 blocks (1,540 B) in 2-3 ms with rc=0; 10/15 blocks matched Android H5 100% (before-scan 357/385 words, after-scan 353/385 words)",
+  "rx0/1/3 R0 +0x30..+0x4c (r0_rx0_30, r0_rx1_30, r0_rx3_30) matched Android H5 8/8 words bit-for-bit in both before-scan and after-scan; u14_0000/0200/0600/4020, wcss_b6_0000, dmac_94b000, and dmac_900000 also matched 100%",
+  "Remaining 5/15 blocks differed: s_pmm_r2 (15/32, expected cold-boot no-WoW zeros), wcss_b5_0200 (25->23/32), wcss_b5_0000 (31/32, +0x1c=0 vs 4), wcss_b4_0000 (31->29/32), wcss_ba_0000 (30/32)",
+  "Level 6 scan after-scan dst0_hp=0xd0 rx0_tp=0x24; Level 7 hit VDEV +12 ms Q6 assert cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845 (BHI 014fbff9/000004d8); fail-state q6peek stopped at 10/15 (rc=-11/-8); RDDM q6dump showed rx0_tp=0x34 and rx1_tp=rx3_tp=0",
+]
+next_action = [
+  "Pure-offline: disassemble amss20.bin around 0x1c01bfc/0x1cbbedc and trace wcss_b5_0000+0x1c, wcss_b4_0000, and wcss_ba_0000 writers before planning any next target.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

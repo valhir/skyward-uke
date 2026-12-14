@@ -1828,3 +1828,40 @@ python3 tools/wifi-wcss-umac14-h5-xref.py --selftest --check \
 python3 tools/wifi-boot80-q6peek-h5-compare.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-q6peek-h5-spec.json
 ```
+
+---
+
+## 51. Boot 80（`piano-wifi-q6peek=3`）实机采样结果：Q6 侧 `rx0/1/3 R0 +0x30..+0x4c` 与 H5 15 块对平（`device-verified`，2026-12-14）
+
+> **本节核心结论**：经授权先完整备份当前 `macos_esp` 后完成单次受控 **Boot 80** 实机（`boot80-wifi.log`，`244,595 B`，SHA-256 `ab8c2b99...`，测后已立即恢复至原 `07a4224c...`）。**已证实**：`before-scan` 与 `after-scan` 两次同步取回全部 `15/15` 块（`1,540 B`、`2–3 ms`、`rc=0`），其中 `rx0/1/3` `R0 +0x30..+0x4c` 全部 **`8/8` 与 Android H5 逐位相同**，且 `u14_0000/0200/0600/4020`、`wcss_b6_0000`、`dmac_94b000/900000` 全部 `100%` 一致（`10/15` 块全等）；余 `5/15` 块差集落在 `s_pmm_r2` 与 `wcss_b5/b4/ba`。
+
+### 51.1 构建、备份与回退验证
+
+1. **受控镜像与日志**：备份原 `macos_esp`（`../muyu-build/boot80-q6peek-h5/backup-orig/esp.img`，SHA-256 `07a4224c30de3d8bc3a5a8c8a61381aef3023ca6a01b72701e01d58bfe0849c6`），刷入纯净持久 KC `d8023d68...` + `esp.img` `c8530047...`（`piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=3`，`dp-full23=0`、`ce4=32`），采得 `../muyu-private-dump/boot80-xnu.log`（`402,055 B`，`06749561...`）与 `boot80-wifi.log`（`244,595 B`，`ab8c2b99...`）。
+2. **回退完成**：测后立即执行 `../muyu-build/boot80-q6peek-h5/run.zsh restore`，回刷原 `esp.simg` 并核对平板 `macos_esp` SHA-256 回到 `07a4224c30de3d8bc3a5a8c8a61381aef3023ca6a01b72701e01d58bfe0849c6`，干净停在 Android `_a`（`sys.boot_completed=1`）。
+
+### 51.2 H5 15 块实机对平汇总（[`tools/wifi-boot80-q6peek-h5-compare.py`](../tools/wifi-boot80-q6peek-h5-compare.py)）
+
+1. **阶段完整性**：`before-scan` 与 `after-scan` 均为 **`15/15` 块 `rc=0`**（`1,540 B` 全到，单次 `2–3 ms`）；`fail-state`（`+7429..+8183 ms`）因在此前 `Level 7 VDEV +12 ms`（`+5967 ms`）已触发 Q6 断言，前 `4` 块 `QMI` 超时 `rc=-11`、后 `6` 块 `rc=-8` 后提前中止（`10/15` 块均 `0` 字节）。
+2. **`10/15` 块 `before-scan` / `after-scan` 双阶段 `100%` 全等（共 `357/385` 字匹配于扫前、`353/385` 字匹配于扫后）**：
+   - **`r0_rx0_30`（`0xe0942288`）、`r0_rx1_30`（`0xe0942198`）、`r0_rx3_30`（`0xe09424e0`）**：`before-scan` 与 `after-scan` 均 **`8/8` 逐位匹配 Android H5**——`rx0` `[0x40000, 0x4, 0x40000, 0, 1, 0, 0, 0]`、`rx1` `[0x40000, 0x8, 0x40000, 0, 1, 0, 0, 0]`、`rx3` `[0x40000, 0x8, 0x40000, 0, 3, 0, 0, 0]`。
+   - **UMAC `0xe014xxxx` 与 WCSS B6 / DMAC**：`u14_0000`（`16/16`）、`u14_0200`（`32/32`）、`u14_0600`（`32/32`）、`u14_4020`（`25/25`）、`wcss_b6_0000`（`32/32`）、`dmac_94b000`（`32/32`）、`dmac_900000`（`32/32`）全部 `100%` 吻合 Android。
+3. **余 `5/15` 块精确差集**：
+
+```text
+s_pmm_r2     15/32  mac 全 0（17 槽无 WoW 休眠快照；第 46 节已证属 PMM WoW 行为）
+wcss_b5_0200 25->23 +00/+04/+08/+20(后)/+30(0 vs 0x100000)/+3c/+44/+54(后)/+58
+wcss_b5_0000 31/32  0xe0b5001c: mac 0x0 vs and 0x4（两阶段同差 1 字）
+wcss_b4_0000 31->29 +00(0x80->0x180 vs 0x280); 扫后增 +58(0x1018 vs 0x1008)、+68(0x80014 vs 0x80001)
+wcss_ba_0000 30/32  +50(0x0 vs 0x400), +54(0x0->0x10 vs 0x4012)
+```
+
+### 51.3 扫描、Level 7 pre-TX 断言、UMAC/H4 与事实/推断边界
+
+1. **已证实事实**：
+   - `before-scan` H2+H3 为 `47` 行 `267/275`（`8` 差不变）、H4 为 `252/287`（`35` 差，较 Boot 79b 多出的 `5` 差为 `0x00906030/34/3c` 等运行期动态计数）。
+   - `after-scan`（`+5204 ms`）`q6peek` 返回 `dst0_hp=0xd0`、`rx0_tp=0x24`、`rx1_tp=rx3_tp=0`、`r2` 与 Boot 79/79b 一致；进 Level 7 后建 `peer 2 / hw_peer 58`、`17` 队列，于 **`VDEV +12 ms` pre-TX** 发生 Q6 断言 `Q6-SFR.bin`: `"cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845"`（`BHI 014fbff9/000004d8`）；RDDM `q6dump` 中 `rx0_tp=0x34` 追平 `dst0_hp=0xd0`（`26` 帧），而 `rx1_tp=rx3_tp=0`。
+   - **关键排除**：运行期 Q6 侧 **`rx0/1/3 R0 +0x30..+0x4c`（`cint`、`hw_state`、`MSI +44..+4c`）与 `UMAC 0xe014xxxx`/`DMAC 0xe094b/0xe0900` 与 Android 全等**，不再是导致 `rx1_tp=rx3_tp=0` 的隐藏差集。
+2. **推断 / 仍未知**：
+   - `wcss_b5_0200`（尤其 `0xe0b50230=0`）与 `s_pmm_r2` 已由第 46/49 节在 `amss20.bin` 归因为 PMM/休眠域，但 **`wcss_b5_0000 +0x1c`（`0` vs `4`）、`wcss_b4_0000 +0x00/+58/+68` 与 `wcss_ba_0000 +50/+54`** 究竟同属电源/时钟门控遥测还是含 RX 门槛，**尚未反汇编定位写入点（仍未知）**。
+   - 本次 `VDEV +12 ms` 断言（`0x1c01bfc:0x1cbbedc, line#845`）与 `rx1_tp=rx3_tp=0` 是否相关、以及真正拦住 `rx1/rx3` 写入 `tp_addr` 的芯片侧条件（如 CE/DP/VDEV 之前的 Q6 侧状态机、非已排除的 `R0 +30..+4c` 与 `UMAC14`/`DMAC`）亦待后续**纯离线**在 `amss20.bin` 反汇编 `0x1c01bfc` 与余下 `wcss_b4/b5/ba` 调用点后再定案。
