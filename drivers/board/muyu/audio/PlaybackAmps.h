@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+#include "AmpBus.h"
+#if __has_include(<MuyuAudioBank.h>)
+#include <MuyuAudioBank.h>
+#endif
+
+namespace muyuaudio {
+
+// AW88261 quad-amp I2C control for Core Audio playback and diagnostics.
+// Preserves the stock four-slot ACF while suppressing DSP IV feedback.
+struct PlaybackAmps {
+    AmpBus bus;
+    Survey ids;
+    unsigned failedChannel, failedRegister;
+    uint16_t status[4], temp[4];
+    bool configured, audible;
+
+    bool read(unsigned i, uint8_t reg, uint16_t &v) {
+        uint8_t bytes[2];
+        if (bus.master.writeRead(kAmps[i].address, &reg, 1, bytes, 2) != pianoaudio::I2c::ok) {
+            failedChannel = i;
+            failedRegister = reg;
+            return false;
+        }
+        v = (uint16_t(bytes[0]) << 8) | bytes[1];
+        return true;
+    }
+
+    bool write(unsigned i, uint8_t reg, uint16_t v) {
+        uint8_t bytes[] = {reg, uint8_t(v >> 8), uint8_t(v)};
+        if (bus.master.write(kAmps[i].address, bytes, 3) == pianoaudio::I2c::ok) return true;
+        failedChannel = i;
+        failedRegister = reg;
+        return false;
+    }
+
+    static int signed10(uint16_t v) { return int(v & 511) - int(v & 512); }
+
+    bool control(unsigned i, unsigned bits) {
+        uint16_t v;
+        return read(i, 4, v) && write(i, 4, (v & ~0x4103u) | bits) &&
+               read(i, 4, v) && (v & 0x4103u) == bits;
+    }
+
+    bool preset(void (*delay)(void *, unsigned), uint16_t atten = 0x100) {
+#if __has_include(<MuyuAudioBank.h>)
+        if (ids.matched != 15) return false;
+        const uint16_t clampedAtten = atten & 0x3ffu;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto *p = lookup(kStockBank, ids, i, 0);
+            if (!p || !write(i, 0, 0x55aa)) return false;
+            delay(nullptr, 2000);
+            for (auto r : p->registers) {
+                if (r.address == 0x50) continue;  // per-device calibration below
+                if (r.address == 4) r.value |= 0x4103;
+                if (r.address == 5) r.value = (r.value & 0xfc00u) | clampedAtten;
+                if (r.address == 8) r.value &= ~0x40;
+                if (!write(i, r.address, r.value)) return false;
+            }
+            uint16_t a, b, c, d, v;
+            if (!read(i, 0x78, a) || !read(i, 0x7c, b) || !read(i, 0x79, c) || !read(i, 0x7d, d)) return false;
+            const unsigned cal = 8192 * (1000 + signed10(a & b)) / (1000 + signed10(c & d));
+            if (!write(i, 0x50, cal) || !read(i, 0x50, v) || v != cal || !control(i, 0x4103) ||
+                !read(i, 5, v) || (v & 1023u) != clampedAtten || !read(i, 8, v) || (v & 0x40)) {
+                return false;
+            }
+        }
+        configured = true;
+#else
+        (void)delay;
+        (void)atten;
+#endif
+        return configured;
+    }
+
+    bool healthy() {
+        for (unsigned i = 0; i < 4; ++i) {
+            failedChannel = i;
+            if (!read(i, 1, status[i]) || (status[i] & 0x483b) != 0x11 ||
+                !read(i, 0x22, temp[i]) || signed10(temp[i]) > 65 || signed10(temp[i]) < -10) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool waitHealthy(void (*delay)(void *, unsigned), unsigned maxTries, unsigned stepUs) {
+        for (unsigned attempt = 0; attempt < maxTries; ++attempt) {
+            if (healthy()) return true;
+            if ((status[failedChannel] & 0x480au) != 0 ||
+                signed10(temp[failedChannel]) > 65 || signed10(temp[failedChannel]) < -10) {
+                return false;
+            }
+            if (attempt + 1 < maxTries) delay(nullptr, stepUs);
+        }
+        return false;
+    }
+
+    bool setAtten(uint16_t atten) {
+        if (!configured) return false;
+        const uint16_t clamped = atten & 0x3ffu;
+        for (unsigned i = 0; i < 4; ++i) {
+            uint16_t v = 0;
+            if (!read(i, 5, v) || !write(i, 5, (v & 0xfc00u) | clamped) ||
+                !read(i, 5, v) || (v & 1023u) != clamped) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool powerMuted(void (*delay)(void *, unsigned)) {
+        if (!configured) return false;
+        for (unsigned i = 0; i < 4; ++i) if (!control(i, 0x4102)) return false;
+        delay(nullptr, 2000);
+        if (!waitHealthy(delay, 10, 2000)) return false;
+        for (unsigned i = 0; i < 4; ++i) if (!control(i, 0x4100)) return false;
+        delay(nullptr, 2000);
+        return waitHealthy(delay, 5, 2000);
+    }
+
+    bool unmute() {
+        if (!healthy()) return false;
+        for (unsigned i = 0; i < 4; ++i) if (!control(i, 0)) return false;
+        audible = true;
+        return true;
+    }
+
+    bool muteOnly() {
+        if (!configured) return false;
+        for (unsigned i = 0; i < 4; ++i) if (!control(i, 0x4100)) return false;
+        audible = false;
+        return true;
+    }
+
+    void shutdown() {
+        if (!bus.acquired) return;
+        if (configured) for (unsigned i = 0; i < 4; ++i) control(i, 0x4103);
+        for (unsigned i = 2; i < 6; ++i) bus.store(bus.pin(i) + 1, 0);
+        audible = configured = false;
+        bus.restore(6);
+    }
+};
+
+}  // namespace muyuaudio

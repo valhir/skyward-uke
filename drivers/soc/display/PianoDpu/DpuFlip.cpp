@@ -17,7 +17,7 @@
 //   piano-dpu-clean-threads=N  the clean of a flip (the same DC CVAC over the same lines, then DSB) split over N threads, 1..8
 //                         (default 1: the flip's thread alone, as before); a band whose thread does not start is cleaned by the flip's;
 //                         at piano-dpu-flip=4 also machdep.piano_dpu_clean_threads (root writes 1..8 at run time: one boot compares)
-//   piano-dpu-cadence=S   a "cadence N:" line every S s of flips: latched-flip intervals, the clean, the latch wait (default 0: off)
+//   piano-dpu-cadence=S   latched-flip intervals, clean and latch wait every S s (10 with piano-dpu-status, otherwise 0: off)
 //   piano-dpu-watch=S     the fault/underrun check while a surface is on the panel (default 10, 0 off; nothing wakes while the boot
 //                         framebuffer is)
 #include <IOKit/IOService.h>
@@ -489,11 +489,13 @@ class KernelHw {
     return 0;
 #endif
   }
-  flip::CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)
+  flip::CleanPages surfaceAttributes(const uint64_t *pages, unsigned count, bool verifiedBacking)
   {
+    // The aperture and excluded ranges are fixed at boot. A wired slot keeps
+    // the same PTEs until eviction. WIMG can change, so read it on every flip.
     return flip::cachePages(count, [&](unsigned i) { return pages[i] & smmu::kOutMask; },
-                            [](uint64_t pa, unsigned &attr) {
-                              if (!aperturePage(pa)) return false;
+                            [verifiedBacking](uint64_t pa, unsigned &attr) {
+                              if (!verifiedBacking && !aperturePage(pa)) return false;
                               attr = pmap_cache_attributes(ppnum_t(pa >> 12));
                               return true;
                             }, VM_WIMG_MASK, VM_WIMG_WCOMB);
@@ -946,7 +948,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.cleanThreads > kMaxCleanThreads) cfg.cleanThreads = kMaxCleanThreads;
   if ((cfg.cleanThreads > 1 || cfg.level == 4) && !gCleanLock) gCleanLock = IOLockAlloc();   // level 4: the sysctl may raise it
   if (!gCleanLock) cfg.cleanThreads = 1;
-  cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
+  cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
   gHw.cleanPolicy = cfg.clean;
   gHw.cleanSkip = cfg.cleanSkip;

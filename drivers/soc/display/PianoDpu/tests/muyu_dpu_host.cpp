@@ -74,6 +74,7 @@ struct Sm8635Model {
   uint64_t tablePa = 0x100000000ull;
   uint64_t guardPa = 0x100200000ull;
   bool allWc = true;
+  unsigned fullChecks = 0, reusedChecks = 0;
   uint32_t surfMode = flip::kSurfaceWriteCombined;
   uint64_t physCleanCalls = 0;
   uint64_t aliasCleanCalls = 0;
@@ -304,7 +305,9 @@ struct Sm8635Model {
   }
   bool surfaceClean(void *, uint64_t, uint64_t) { ++aliasCleanCalls; return true; }
   uint32_t surfaceCacheMode(void *) { return surfMode; }
-  flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) {
+  flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count, bool verifiedBacking) {
+    if (verifiedBacking) ++reusedChecks;
+    else ++fullChecks;
     return allWc ? flip::CleanPages{count, 0, 0} : flip::CleanPages{0, count, 0};
   }
   bool surfaceCleanPhysical(const uint64_t *, uint64_t, uint64_t) { ++physCleanCalls; return true; }
@@ -390,9 +393,9 @@ static void testDpu10xStagingAndSurvey() {
   CHECK(!bad.ok);
 }
 
-static void testSmmu0x1c00And60HzFlips() {
+static void testSmmu0x1c00AndFlips(uint32_t periodUs) {
   Sm8635Model m;
-  m.framePeriodUs = 16667;  // 60 Hz!
+  m.framePeriodUs = periodUs;
   Survey s;
   s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
   surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
@@ -412,10 +415,10 @@ static void testSmmu0x1c00And60HzFlips() {
   CHECK(m.irqLive() && m.totalMisses == 0);
   CHECK(!f.scaleReady);  // SM8635 has 2 VIG pipes (no 4-VIG QSEED4)
 
-  // 20 consecutive 60 Hz zero-copy flips across 3 IOSurfaces
+  // 20 consecutive zero-copy flips across 3 IOSurfaces
   int surfObjs[3] = {1, 2, 3};
   int memObjs[3] = {11, 12, 13};
-  for (unsigned i = 0; i < 20; ++i) {
+  const auto show = [&](unsigned i) {
     PianoDpuFlipRequest req{};
     req.size = sizeof(req);
     req.version = kPianoDpuFlipVersion;
@@ -429,10 +432,25 @@ static void testSmmu0x1c00And60HzFlips() {
     req.planes = 1;
     const uint32_t res = f.request(req, true);
     CHECK(res == kPianoDpuFlipShown && req.latched == 1 && req.latchSeq > 0 && req.latchTimeAbs > 0);
-  }
+  };
+  for (unsigned i = 0; i < 20; ++i) show(i);
   CHECK(m.irqLive() && m.totalMisses == 0);
   CHECK(f.st.flips == 20 && f.st.maps == 3 && f.st.cleanInits == 3 && f.st.cleanSkips == 17);
   CHECK(m.physCleanCalls == 3);  // only once per new WC backing!
+  CHECK(m.fullChecks == 9 && m.reusedChecks == 17);
+
+  // Live attributes still gate each reuse. A change forces a physical clean
+  // and the next eligible flip must validate both sides of the initial clean.
+  m.allWc = false;
+  show(20);
+  CHECK(m.reusedChecks == 18 && m.physCleanCalls == 4 && f.st.cleanFull == 1);
+  m.allWc = true;
+  show(21);
+  show(20);
+  CHECK(m.fullChecks == 11 && m.reusedChecks == 19 && m.physCleanCalls == 5);
+  f.invalidateCleanEpochs();
+  show(22);
+  CHECK(m.fullChecks == 13 && m.reusedChecks == 19 && m.physCleanCalls == 6);
 
   // VblankGate: verify idle countdown turns off kVsyncIntf1
   f.vblankKeepFrames = 2;
@@ -517,7 +535,8 @@ static void testUnderrunAndDeadIrqFallback() {
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
-  testSmmu0x1c00And60HzFlips();
+  testSmmu0x1c00AndFlips(16667);
+  testSmmu0x1c00AndFlips(8333);
   testUnderrunAndDeadIrqFallback();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);

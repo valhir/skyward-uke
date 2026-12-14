@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Offline ASan/UBSan host tests for MuyuChargePolicy.h:
+// - Read-only mode and unverified layout produce zero writes
+// - 80%/75% hysteresis charge hold & resume
+// - Charge current cap clamping (500..12300 mA)
+// - USB input suspend (0 / 0xffffffff)
+// - Per-lever 4000 ms retry backoff on refusal/timeout
+// - Shutdown restore of modified levers
+#include "MuyuChargePolicy.h"
+#include <cstdio>
+
+static int failures = 0;
+#define CHECK(c)                                                        \
+    do {                                                                \
+        if (!(c)) {                                                     \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);    \
+            ++failures;                                                 \
+        }                                                               \
+    } while (0)
+
+using namespace muyupower;
+
+namespace {
+
+PbmState makeValidQti(int32_t socPct, int32_t baselineLimUa = 8000000, int32_t maxLimUa = 12300000)
+{
+    PbmState b;
+    pagani_bm_init(&b);
+    b.layout = PbmLayoutQti;
+    b.cycles_done = 1;
+    b.value[PbmChargeLimit] = baselineLimUa;
+    b.valid |= pagani_bm_bit(PbmChargeLimit);
+    b.value[PbmChargeLimitMax] = maxLimUa;
+    b.valid |= pagani_bm_bit(PbmChargeLimitMax);
+    b.value[PbmCapacity] = socPct * 100;
+    b.valid |= pagani_bm_bit(PbmCapacity);
+    return b;
+}
+
+PowerValues makeValidPower(int64_t socPct)
+{
+    PowerValues pv;
+    pv.valid = true;
+    pv.installed = true;
+    pv.online = true;
+    pv.percent = socPct;
+    return pv;
+}
+
+void testReadOnlyAndUnverifiedGates()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = false;
+    pol.cfg.chargeLimitPct = 80u;
+    pol.cfg.inputSuspend = true;
+    PbmState b = makeValidQti(85);
+    PowerValues pv = makeValidPower(85);
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(b.queued == 0u && !pol.inFlight);
+
+    // Active mode with layout_assumed = 1 must also refuse writes
+    pol.resetAll();
+    pol.cfg.activeMode = true;
+    pol.cfg.chargeLimitPct = 80u;
+    b.layout_assumed = 1;
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(b.queued == 0u && !pol.inFlight);
+}
+
+void testHysteresisAndRestore()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.chargeLimitPct = 80u;
+
+    PbmState b = makeValidQti(78, 8000000, 12300000);
+    // Below 80%: baseline captured, no unnecessary write
+    pol.evaluate(b, makeValidPower(78), 1000ULL);
+    CHECK(pol.baselineCaptured && pol.baselineChargeLimitUa == 8000000u);
+    CHECK(!pol.holdActive && b.queued == 0u);
+
+    // Hits 80%: enters hold and queues 0 uA write
+    pol.evaluate(b, makeValidPower(80), 2000ULL);
+    CHECK(pol.holdActive && pol.inFlight && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_BATTERY_SET && b.queue[0].property == PbmPropChargeControlLimit && b.queue[0].value == 0u);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 0u, 0, 2050ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.modifiedChargeLimit && pol.appliedChargeLimitUa == 0u);
+
+    // Drops to 76% (above 75% resume threshold): stays held
+    pol.evaluate(b, makeValidPower(76), 3000ULL);
+    CHECK(pol.holdActive && b.queued == 0u);
+
+    // Drops to 75%: exits hold and restores baseline 8000000 uA
+    pol.evaluate(b, makeValidPower(75), 4000ULL);
+    CHECK(!pol.holdActive && pol.inFlight && b.queued == 1u);
+    CHECK(b.queue[0].value == 8000000u);
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 8000000u, 0, 4050ULL);
+    b.set_in_flight = 0;
+    CHECK(!pol.modifiedChargeLimit && pol.appliedChargeLimitUa == 8000000u);
+
+    // Charge cap (3000 mA) + stop restore
+    pol.cfg.chargeCapMa = 3000u;
+    pol.evaluate(b, makeValidPower(60), 5000ULL);
+    CHECK(pol.inFlight && b.queue[0].value == 3000000u);
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 3000000u, 0, 5050ULL);
+    b.set_in_flight = 0;
+    CHECK(pol.modifiedChargeLimit);
+
+    pol.stopping = true;
+    pol.evaluate(b, makeValidPower(60), 6000ULL);
+    CHECK(pol.inFlight && b.queue[0].value == 8000000u);
+}
+
+void testInputSuspendAndBackoff()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.inputSuspend = true;
+
+    PbmState b = makeValidQti(50);
+    PowerValues pv = makeValidPower(50);
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverInputLimit && b.queue[0].value == 0u);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    // Simulate firmware refusal (-5) -> 4000 ms backoff
+    pol.onWriteFinished(kLeverInputLimit, 0u, -5, 1100ULL);
+    b.set_in_flight = 0;
+    CHECK(pol.writesRefused == 1u && pol.inputRetryAtMs == 5100ULL);
+
+    pol.evaluate(b, pv, 5099ULL);
+    CHECK(b.queued == 0u);
+    pol.evaluate(b, pv, 5100ULL);
+    CHECK(b.queued == 1u && b.queue[0].value == 0u);
+
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverInputLimit, 0u, 0, 5150ULL);
+    b.set_in_flight = 0;
+    CHECK(pol.modifiedInputLimit && pol.appliedInputLimitUa == 0u);
+
+    // Stop restores 0xffffffff
+    pol.stopping = true;
+    pol.evaluate(b, pv, 6000ULL);
+    CHECK(pol.inFlight && b.queue[0].opcode == PBM_OP_USB_SET && b.queue[0].value == kInputLimitUnrestricted);
+}
+
+void testThermalIndexModeMuyu()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.chargeLimitPct = 80u;
+
+    // Stage 1 muyu live values: clim=0, clmax=15 (thermal index 0..15)
+    PbmState b = makeValidQti(78, 0, 15);
+    pol.evaluate(b, makeValidPower(78), 1000ULL);
+    CHECK(pol.baselineCaptured && pol.thermalIndexMode);
+    CHECK(pol.baselineChargeLimitUa == 0u && pol.baselineMaxUa == 15u);
+    CHECK(!pol.holdActive && b.queued == 0u);
+
+    // Hit 80%: enters hold and writes thermal level 15 (minimum 500 mA)
+    pol.evaluate(b, makeValidPower(80), 2000ULL);
+    CHECK(pol.holdActive && pol.inFlight && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_BATTERY_SET && b.queue[0].property == PbmPropChargeControlLimit && b.queue[0].value == 15u);
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 15u, 0, 2050ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.modifiedChargeLimit && pol.appliedChargeLimitUa == 15u);
+
+    // Drop to 75%: resumes and restores baseline 0 (unthrottled)
+    pol.evaluate(b, makeValidPower(75), 3000ULL);
+    CHECK(!pol.holdActive && pol.inFlight && b.queued == 1u);
+    CHECK(b.queue[0].value == 0u);
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 0u, 0, 3050ULL);
+    b.set_in_flight = 0;
+    CHECK(!pol.modifiedChargeLimit && pol.appliedChargeLimitUa == 0u);
+
+    // Charge cap 3000 mA -> index 10; 5000 mA -> index 7
+    pol.cfg.chargeCapMa = 3000u;
+    pol.evaluate(b, makeValidPower(60), 4000ULL);
+    CHECK(pol.inFlight && b.queue[0].value == 10u);
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 10u, 0, 4050ULL);
+    b.set_in_flight = 0;
+
+    pol.cfg.chargeCapMa = 5000u;
+    pol.evaluate(b, makeValidPower(60), 5000ULL);
+    CHECK(pol.inFlight && b.queue[0].value == 7u);
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverChargeLimit, 7u, 0, 5050ULL);
+    b.set_in_flight = 0;
+    CHECK(pol.modifiedChargeLimit);
+
+    // Stop restores baseline index 0
+    pol.stopping = true;
+    pol.evaluate(b, makeValidPower(60), 6000ULL);
+    CHECK(pol.inFlight && b.queue[0].value == 0u);
+}
+
+void testLiftInheritedInputCap()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+
+    // Offline (uon=0, icl=0) must not emit USB_SET
+    PbmState b = makeValidQti(50, 0, 15);
+    b.value[PbmUsbInputLimit] = 0;
+    b.valid |= pagani_bm_bit(PbmUsbInputLimit);
+    PowerValues pv = makeValidPower(50);
+    pv.online = false;
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(b.queued == 0u && !pol.inFlight);
+
+    // Online with inherited 1200000 uA (1.2 A) cap -> lifts once to 0xffffffff
+    pv.online = true;
+    b.value[PbmUsbInputLimit] = 1200000;
+    pol.evaluate(b, pv, 2000ULL);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverInputLimit && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_USB_SET && b.queue[0].property == PbmPropUsbInputLimit &&
+          b.queue[0].value == kInputLimitUnrestricted);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == 24u);
+    pol.onWriteFinished(kLeverInputLimit, kInputLimitUnrestricted, 0, 2050ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.inputKnown && pol.appliedInputLimitUa == kInputLimitUnrestricted && !pol.modifiedInputLimit);
+
+    // Even if firmware readback stays 1200000, policy must not loop-write in the same online session
+    pol.evaluate(b, pv, 3000ULL);
+    CHECK(b.queued == 0u && !pol.inFlight);
+
+    // Unplugging resets inputKnown; replugging with 1200000 lifts again
+    pv.online = false;
+    b.value[PbmUsbInputLimit] = 0;
+    pol.evaluate(b, pv, 4000ULL);
+    CHECK(!pol.inputKnown && b.queued == 0u);
+
+    pv.online = true;
+    b.value[PbmUsbInputLimit] = 1200000;
+    pol.evaluate(b, pv, 5000ULL);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverInputLimit && b.queued == 1u);
+    CHECK(b.queue[0].value == kInputLimitUnrestricted);
+}
+
+void testXmFastChargeUnlock()
+{
+    // PbmLayoutOplus must refuse PBM_OP_XM_SET
+    PbmState oplus = makeValidQti(50, 0, 15);
+    oplus.layout = PbmLayoutOplus;
+    CHECK(pagani_bm_set(&oplus, PBM_OP_XM_SET, PbmPropXmAuthentic, 1u, kLeverXmAuthentic) == -2);
+
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.xmFastChargeUnlock = true;
+
+    PbmState b = makeValidQti(50, 0, 15);
+    PowerValues pv = makeValidPower(50);
+    pv.online = true;
+    pv.adapterKind = AdapterKind::UsbPd;
+    PortHint port;
+    port.known = true;
+    port.connected = true;
+    port.sink = true;
+    port.pd = true;
+    port.powerMode = 3u;
+    port.partnerType = 1u;  // DFP
+
+    uint8_t req[PBM_VDM_REQUEST_BYTES];
+    auto finish24 = [&](PolicyLever lever, uint32_t expectProp, uint32_t expectVal, uint64_t t, int32_t res = 0) {
+        CHECK(pol.inFlight && pol.inFlightLever == lever && b.queued == 1u);
+        CHECK(b.queue[0].opcode == PBM_OP_XM_SET && b.queue[0].property == expectProp && b.queue[0].value == expectVal);
+        CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+        pol.onWriteFinished(lever, expectVal, res, t);
+        b.set_in_flight = 0;
+        b.queued = 0;
+    };
+
+    // 1. Primary + slave authentic=1
+    pol.evaluate(b, pv, port, 1000ULL);
+    finish24(kLeverXmAuthentic, PbmPropXmAuthentic, 1u, 1050ULL);
+    pol.evaluate(b, pv, port, 1100ULL);
+    finish24(kLeverXmSlaveAuthentic, PbmPropXmSlaveAuthentic, 1u, 1150ULL);
+    CHECK(pol.xmAuthenticSent && pol.xmSlaveAuthenticSent);
+
+    // 2. 5V-only / pre-PD (pdo2 == 0) stays Idle without DR_SWAP or VDM; once pdo2 != 0, starts DR_SWAP seamlessly
+    b.value[PbmXmPdo2] = 0;
+    b.valid |= pagani_bm_bit(PbmXmPdo2);
+    pol.evaluate(b, pv, port, 1200ULL);
+    CHECK(!pol.takeDrSwapToHost() && pol.vdmStage == XmVdmStage::Idle && b.queued == 0u);
+
+    // Unplug resets vdmStage to Idle while keeping auth flags
+    pv.online = false;
+    pol.evaluate(b, pv, port, 1300ULL);
+    CHECK(pol.xmAuthenticSent && pol.xmSlaveAuthenticSent && pol.vdmStage == XmVdmStage::Idle);
+
+    // 3. Delayed PD negotiation: starts at pdo2 == 0, then updates to pdo2 != 0 without unplugging
+    pv.online = true;
+    b.value[PbmXmPdo2] = 0;
+    pol.evaluate(b, pv, port, 1500ULL);
+    CHECK(!pol.takeDrSwapToHost() && pol.vdmStage == XmVdmStage::Idle && b.queued == 0u);
+
+    // 4. Xiaomi fast charger (pdo2 != 0, DFP partner, SVID=0x2717): DR_SWAP -> 10-step VDM
+    b.value[PbmXmPdo2] = 0x0002d12c;
+    pol.evaluate(b, pv, port, 2000ULL);
+    CHECK(pol.takeDrSwapToHost() && pol.vdmStage == XmVdmStage::WaitDrSwap && b.queued == 0u);
+
+    pol.evaluate(b, pv, port, 2600ULL);
+    CHECK(pol.vdmStage == XmVdmStage::CheckSvid && pol.takeNeedRefresh() && b.queued == 0u);
+
+    b.value[PbmXmAdapterSvid] = 0x2717;
+    b.valid |= pagani_bm_bit(PbmXmAdapterSvid);
+    uint64_t t = 2850ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVerifyProcess, 1u, t + 10);
+
+    t += 60ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVdmCmd1, 0u, t + 10);
+
+    t += 90ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVdmCmd2, 0u, t + 10);
+
+    t += 90ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVdmCmd3, 0u, t + 10);
+
+    // 32B SESSION_SEED
+    t += 90ULL;
+    pol.evaluate(b, pv, port, t);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverXmVdm && b.queued == 1u);
+    CHECK(b.queue[0].is_vdm_blob == 1 && b.queue[0].property == PbmPropXmVdmSeed);
+    CHECK(pagani_bm_next(&b, req) == PBM_VDM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverXmVdm, 0u, 0, t + 10);
+    b.set_in_flight = 0;
+    b.queued = 0;
+
+    // 32B RANDOM
+    t += 260ULL;
+    pol.evaluate(b, pv, port, t);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverXmVdm && b.queued == 1u);
+    CHECK(b.queue[0].is_vdm_blob == 1 && b.queue[0].property == PbmPropXmVdmRandom);
+    CHECK(pagani_bm_next(&b, req) == PBM_VDM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverXmVdm, 0u, 0, t + 10);
+    b.set_in_flight = 0;
+    b.queued = 0;
+
+    t += 310ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVdmRemoveComp, 1u, t + 10);
+
+    t += 90ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVdmVerify, 1u, t + 10);
+
+    t += 110ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmVdm, PbmPropXmVerifyProcess, 0u, t + 10);
+
+    t += 60ULL;
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmPdVerified, PbmPropXmPdVerified, 1u, t + 10);
+    CHECK(pol.vdmStage == XmVdmStage::Done && pol.xmPdVerifiedSent);
+
+    // 5. Non-Xiaomi PD charger (svid=0 after 5 checks) skips VDM and sets pd_verifed=1
+    pv.online = false;
+    pol.evaluate(b, pv, port, t + 100);
+    pv.online = true;
+    b.value[PbmXmAdapterSvid] = 0;
+    port.partnerType = 2u;  // already UFP, no DR_SWAP needed
+    t += 200ULL;
+    for (int i = 0; i < 5; ++i) {
+        pol.evaluate(b, pv, port, t);
+        CHECK(pol.vdmStage == XmVdmStage::CheckSvid && pol.takeNeedRefresh() && b.queued == 0u);
+        t += 400ULL;
+    }
+    pol.evaluate(b, pv, port, t);
+    finish24(kLeverXmPdVerified, PbmPropXmPdVerified, 1u, t + 10);
+    CHECK(pol.vdmStage == XmVdmStage::Done && pol.xmPdVerifiedSent);
+}
+
+void testXmVdmErrorRecoveryAndBackoff()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.xmFastChargeUnlock = true;
+    pol.xmAuthenticSent = true;
+    pol.xmSlaveAuthenticSent = true;
+    pol.vdmStage = XmVdmStage::Cmd2;
+    pol.xmNextStepMs = 1000ULL;
+
+    PbmState b = makeValidQti(50, 0, 15);
+    PowerValues pv = makeValidPower(50);
+    pv.online = true;
+    pv.adapterKind = AdapterKind::UsbPdPps;
+    PortHint port;
+
+    uint8_t req[PBM_VDM_REQUEST_BYTES];
+    uint64_t t = 1000ULL;
+    for (uint8_t err = 1u; err <= kMaxXmVdmErrors; ++err) {
+        pol.evaluate(b, pv, port, t);
+        CHECK(pol.inFlight && pol.inFlightLever == kLeverXmVdm && b.queued == 1u);
+        CHECK(b.queue[0].property == PbmPropXmVdmCmd2);
+        CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+        pol.onWriteFinished(kLeverXmVdm, 0u, -5, t + 10ULL);
+        b.set_in_flight = 0;
+        b.queued = 0;
+        CHECK(pol.xmNextStepMs == 0ULL);
+        if (err < kMaxXmVdmErrors) {
+            CHECK(pol.xmRetryAtMs == t + 10ULL + kRetryBackoffMs && pol.vdmStage == XmVdmStage::Cmd2);
+            t += 10ULL + kRetryBackoffMs;
+        }
+    }
+    // After 3 errors in Cmd2, cleans up via VerifyProcEnd (verify_process=0) and completes at Done.
+    CHECK(pol.vdmStage == XmVdmStage::VerifyProcEnd && pol.xmVdmAbortAfterCleanup && pol.xmRetryAtMs == 0ULL);
+    pol.evaluate(b, pv, port, t + 20ULL);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverXmVdm && b.queued == 1u);
+    CHECK(b.queue[0].property == PbmPropXmVerifyProcess && b.queue[0].value == 0u);
+    CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverXmVdm, 0u, 0, t + 30ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.vdmStage == XmVdmStage::Done && !pol.xmVdmAbortAfterCleanup && !pol.xmPdVerifiedSent);
+}
+
+void testMidVdmStopCleanupAndNextWake()
+{
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.xmFastChargeUnlock = true;
+    pol.xmAuthenticSent = true;
+    pol.xmSlaveAuthenticSent = true;
+    pol.vdmStage = XmVdmStage::Cmd2;
+    pol.xmNextStepMs = 1500ULL;
+
+    PbmState b = makeValidQti(50, 0, 15);
+    PowerValues pv = makeValidPower(50);
+    pv.online = true;
+    pv.adapterKind = AdapterKind::UsbPd;
+    pol.observeBaseline(b, pv);
+    CHECK(pol.baselineCaptured);
+
+    // Must not busy-spin if adapter kind drops away from PD during VDM.
+    pv.adapterKind = AdapterKind::TypeC;
+    CHECK(pol.nextWakeMs(b, pv, 2000ULL) == 0ULL);
+
+    // Stopping mid-VDM session requires restore write, wakes immediately, and emits verify_process=0.
+    pv.adapterKind = AdapterKind::UsbPd;
+    pol.vdmStage = XmVdmStage::Cmd4Seed;
+    pol.xmNextStepMs = 2500ULL;
+    pol.stopping = true;
+    CHECK(pol.vdmSessionActive());
+    CHECK(pol.needsRestoreWrite());
+    CHECK(pol.nextWakeMs(b, pv, 2100ULL) == 2100ULL);
+
+    pol.evaluate(b, pv, PortHint{}, 2100ULL);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverXmVdm && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_XM_SET && b.queue[0].property == PbmPropXmVerifyProcess && b.queue[0].value == 0u);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverXmVdm, 0u, 0, 2120ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.vdmStage == XmVdmStage::Done && !pol.vdmSessionActive() && !pol.needsRestoreWrite());
+}
+
+}  // namespace
+
+int main()
+{
+    testReadOnlyAndUnverifiedGates();
+    testHysteresisAndRestore();
+    testInputSuspendAndBackoff();
+    testThermalIndexModeMuyu();
+    testLiftInheritedInputCap();
+    testXmFastChargeUnlock();
+    testXmVdmErrorRecoveryAndBackoff();
+    testMidVdmStopCleanupAndNextWake();
+    if (failures) {
+        std::printf("charge_policy_host: %d FAILURE(S)\n", failures);
+        return 1;
+    }
+    std::printf("charge_policy_host: all passed\n");
+    return 0;
+}

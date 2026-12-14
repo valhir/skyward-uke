@@ -704,7 +704,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     for(const auto &earlier:jobs_)
         if(earlier.active && earlier.queue==queue) {index=earlier.ring;break;}
     NativeAdrenoRing *const target=ring(index);
-    {
+    /* Diagnostic only. A system BO without a kernel mapping takes a fresh
+     * physical map/unmap for each of these 28 words, under the submit lock.
+     * The WC audits, publication and recovery checks above remain independent. */
+    if(native_adreno_diag || ib_check) {
         const uint32_t slot=native_adreno_ib_log_count&3;uint32_t head[28];
         (void)vm_->peekWords(buffers[0].iova,head,28);
         native_adreno_ib_log[slot][0]=target->lastSubmitted()+1;native_adreno_ib_log[slot][1]=(uint32_t)buffers[0].iova;

@@ -2517,6 +2517,11 @@ void probeThread(void *, wait_result_t) {
 }
 }
 
+// The channel is static for the lifetime of MuyuGpu, including GPU recovery.
+extern "C" volatile uint32_t *native_gpu_display_irq(void) {
+    return gIrqAttached ? &gIrqCount : nullptr;
+}
+
 extern "C" void native_gpu_note_input_event(void) {
     if (&native_hid_input_events)
         __atomic_add_fetch(&native_hid_input_events[6], 1u, __ATOMIC_RELEASE);

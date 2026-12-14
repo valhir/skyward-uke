@@ -741,6 +741,43 @@ static void testPersistentWorkerPool()
 // ============================================================================
 // 9. DisplayHold protocol (WindowServer 0x4148 selector 17 <-> NativeGopDisplay)
 // ============================================================================
+static void testDisplayFenceSignal()
+{
+    DisplayFenceSignal signal;
+    volatile uint32_t irq = UINT32_MAX;
+    uint32_t done = 6;
+    uint64_t now = 0;
+    unsigned reads = 0, pauses = 0;
+    auto read = [&](uint32_t *retired) {
+        ++reads;
+        signal.sample(&irq);
+        *retired = done;
+        // A different job interrupts between the fence read and waiter registration.
+        if (reads == 1) __atomic_add_fetch(&irq, 1u, __ATOMIC_RELEASE);
+        return true;
+    };
+    auto pause = [&](uint32_t) {
+        ++pauses;
+        if (signal.changed()) return;
+        now += 75000;
+        done = 7;
+        __atomic_add_fetch(&irq, 1u, __ATOMIC_RELEASE);
+    };
+    auto result = gopfence::wait(7, 2000000, false, read, [&] { return now; }, pause);
+    CHECK(result.retired && reads == 3 && pauses == 2 && now == 75000);
+    CHECK(!signal.changed() && signal.seen == 1);
+
+    // No interrupt source: retirement must still be checked after every timer wake.
+    signal.sample(nullptr);
+    CHECK(!signal.changed() && !signal.sequence);
+    now = 0;
+    result = gopfence::wait(8, 1000000, false, [&](uint32_t *retired) {
+        *retired = done;
+        return true;
+    }, [&] { return now; }, [&](uint32_t) { now += 500000; });
+    CHECK(!result.retired && result.timedOut && now == 1000000);
+}
+
 static void testDisplayHoldProtocol()
 {
     DisplayHoldTracker tracker;
@@ -751,6 +788,7 @@ static void testDisplayHoldProtocol()
     // Empty snapshot has watermark 0 and no active holds.
     DisplayHoldSnapshot s0 = tracker.snapshot();
     CHECK(s0.watermark == 0 && s0.activeCount == 0 && s0.fenceCount == 0);
+    CHECK(tracker.watermark() == 0);
     CHECK(tracker.drained(0));
 
     // WindowServer takes hold ticket 1 before encoding thread submits fence 42.
@@ -758,6 +796,7 @@ static void testDisplayHoldProtocol()
     CHECK(t1 == 1);
     DisplayHoldSnapshot s1 = tracker.snapshot();
     CHECK(s1.watermark == 1 && s1.activeCount == 1);
+    CHECK(tracker.watermark() == s1.watermark);
     CHECK(!tracker.drained(s1.watermark));
 
     // Encoding thread submits GPU fence 42 and ends ticket 1.
@@ -765,6 +804,7 @@ static void testDisplayHoldProtocol()
     uint64_t bound = 0;
     CHECK(tracker.end(ownerA, wsPid, t1, &bound));
     CHECK(bound == 42);
+    CHECK(tracker.watermark() == 0);
     CHECK(tracker.drained(s1.watermark));
 
     // Display wait collects the exact submitted fence 42 for watermark 1.
@@ -778,15 +818,22 @@ static void testDisplayHoldProtocol()
     const uint64_t t3 = tracker.take(ownerB, wsPid + 1);
     CHECK(t2 == 2 && t3 == 3);
     CHECK(tracker.abandon(ownerA, t2));
+    CHECK(tracker.watermark() == t3);
     CHECK(!tracker.drained(t3));
     CHECK(tracker.releaseOwner(ownerB) == 1);
+    CHECK(tracker.watermark() == 0);
     CHECK(tracker.drained(t3));
 
     // Double-end and wrong-owner end must be rejected.
     CHECK(!tracker.end(ownerA, wsPid, t1, &bound));
     const uint64_t t4 = tracker.take(ownerA, wsPid);
     CHECK(!tracker.end(ownerB, wsPid, t4, &bound));
+    CHECK(tracker.watermark() == t4);
+    const uint64_t t5 = tracker.take(ownerB, wsPid + 1);
+    CHECK(tracker.watermark() == t5 && tracker.abandon(ownerB, t5));
+    CHECK(tracker.watermark() == t4);
     CHECK(tracker.releaseOwner(ownerA) == 1);
+    CHECK(tracker.watermark() == 0);
 
     // Pass 4 regression: abandoned hold ticket yields fenceCount == 0; display must still wait on fallback job.fence.
     DisplayHoldTracker tAbandon{};
@@ -1067,6 +1114,7 @@ int main()
     testSwapChainTimelineBudgets();
     testDirectBgraAndCacheability();
     testPersistentWorkerPool();
+    testDisplayFenceSignal();
     testDisplayHoldProtocol();
     testEpssLutDecodeAndClamp();
     testGen7110HwInitAndWalkFsrMask();

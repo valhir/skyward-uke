@@ -41,7 +41,8 @@ class NativeAdrenoVm final {
         uint64_t handle=0,iova=0;
         size_t spans=0,mapped_spans=0;
         unsigned permissions=0,writeback=0,shareability=0,jobs=0,upper=0;
-        bool shared=false;
+        uint32_t publish_index=0;   /* 1-based slot in publish_slots_ (0 = absent) */
+        bool shared=false,in_reassert=false,in_coherent_skip=false;
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex index_;   /* live handle -> its mappings_ slot */
@@ -59,6 +60,9 @@ class NativeAdrenoVm final {
      * moved the list's tail and whose growth copied it under the driver's lock (i fc8d9e7fe: BoMap held it up to 70 ms, 3.0 s in all). */
     uint32_t *order_=nullptr;
     size_t order_count_[2]{};
+    uint32_t *publish_slots_=nullptr;
+    size_t publish_count_=0,reassert_wc_count_=0,coherent_skip_count_=0;
+    uint32_t publish_io_coherent_=0;
     /* One mapping's spans as the table transaction takes them, and the kit's physical-alias sort scratch
      * (ArmSmmu4KLiveArena::alias_scratch) for them: capacity_ entries each, grown to the largest mapping. */
     ArmSmmu4KRange *changes_=nullptr;
@@ -97,6 +101,12 @@ class NativeAdrenoVm final {
     size_t orderAt(unsigned upper,uint64_t iova) const;
     void insert(Mapping *);
     bool erase(Mapping *);
+    static bool mappingNeedsReassert(const Mapping &m);
+    static bool mappingCoherentSkip(const Mapping &m,uint32_t ioCoherent);
+    static bool mappingNeedsTrustedPublish(const Mapping &m,uint32_t ioCoherent);
+    void rebuildPublishIndex(uint32_t ioCoherent);
+    void indexMappingAdd(Mapping *record);
+    void indexMappingRemove(Mapping *record);
     IOReturn preflight(const NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,bool exclusive) const;
     bool exclusivePages(const NativeAdrenoMemory *,unsigned cls) const;
 public:

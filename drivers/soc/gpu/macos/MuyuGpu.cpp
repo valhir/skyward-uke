@@ -23,7 +23,8 @@ bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 void native_adreno_fence_timeout(uint32_t fence, uint32_t waitMs);
 void native_gpu_note_input_event(void);
 void native_gpu_note_fence_deadline(uint32_t fence, uint64_t deadlineAbs);
-bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out);
+volatile uint32_t *native_gpu_display_irq(void);
+bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out, bool watermarkOnly);
 IOReturn native_adreno_display_hold_wait(uint64_t watermark, uint32_t timeoutMs, DisplayHoldWaitResult *out);
 IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type,
                                        OSDictionary *properties, IOUserClient **handler, unsigned limit);
@@ -351,6 +352,8 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
     if (functionName && functionName->isEqualTo("native-adreno-fences")) {
         if (!param1 || !param2)
             return kIOReturnBadArgument;
+        if (param3)
+            static_cast<DisplayFenceSignal *>(param3)->sample(native_gpu_display_irq());
         return native_adreno_fences(static_cast<uint32_t *>(param1), static_cast<uint32_t *>(param2))
                    ? kIOReturnSuccess
                    : kIOReturnNotReady;
@@ -375,7 +378,7 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
             auto *snap = static_cast<DisplayHoldSnapshot *>(param2);
             if (!snap)
                 return kIOReturnBadArgument;
-            return native_adreno_display_hold_snapshot(snap) ? kIOReturnSuccess : kIOReturnNotReady;
+            return native_adreno_display_hold_snapshot(snap, param3 != nullptr) ? kIOReturnSuccess : kIOReturnNotReady;
         }
         if (op == 1) {
             auto *res = static_cast<DisplayHoldWaitResult *>(param4);

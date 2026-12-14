@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Publish the built-in Speaker IOAudio2Device when PianoUsbHost marks PlaybackTransportReady,
+// and participate in system sleep/wake via PianoPowerContract + AudioPower.
+#include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/c++/OSBoolean.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include "../../../../soc/gpu/include/PianoPowerContract.h"
+#include "AudioPcm.h"
+#include "AudioPower.h"
+
+extern "C" const PianoPcmTransport *muyu_audio_pcm_transport(void);
+extern "C" int erhai_audio_devices_attach_mask(const PianoPcmTransport *, unsigned);
+
+class MuyuAudioOutput : public IOService {
+    OSDeclareDefaultStructors(MuyuAudioOutput)
+    IOLock *publishLock = nullptr;
+    thread_call_t publishCall = nullptr;
+    IONotifier *interest = nullptr;
+    unsigned publishedMask = 0;
+    bool pmJoined = false;
+    bool pmSeenOn = false;
+    bool pmSleeping = false;
+    bool pmRequestedSleep = false;
+    static void publishLater(thread_call_param_t target, thread_call_param_t) {
+        static_cast<MuyuAudioOutput *>(target)->publishReady();
+    }
+    static IOReturn changed(void *target, void *, UInt32 type, IOService *, void *, vm_size_t) {
+        auto *self = static_cast<MuyuAudioOutput *>(target);
+        if (type == kIOMessageServicePropertyChange && self->publishCall) thread_call_enter(self->publishCall);
+        return kIOReturnSuccess;
+    }
+    void handlePower(bool sleep) {
+        const PianoPcmTransport *transport = muyu_audio_pcm_transport();
+        if (sleep) {
+            (void)piano_audio_devices_power(1);
+            if (transport && transport->power) (void)transport->power(transport->context, 1);
+        } else {
+            if (transport && transport->power) (void)transport->power(transport->context, 0);
+            (void)piano_audio_devices_power(0);
+        }
+    }
+
+    static void powerThread(void *target, wait_result_t) {
+        auto *self = static_cast<MuyuAudioOutput *>(target);
+        const bool sleep = __atomic_load_n(&self->pmRequestedSleep, __ATOMIC_ACQUIRE);
+        self->handlePower(sleep);
+        self->acknowledgeSetPowerState();
+        self->release();
+    }
+
+    void publishReady() {
+        IOLockLock(publishLock);
+        IOService *provider = getProvider();
+        unsigned mask = 0;
+        if (provider && !provider->isInactive()) {
+            if (provider->getProperty("PlaybackTransportReady") == kOSBooleanTrue) mask |= 1u;
+            if (provider->getProperty("CaptureTransportReady") == kOSBooleanTrue) mask |= 2u;
+        }
+        const unsigned missing = mask & ~publishedMask;
+        const PianoPcmTransport *transport = missing ? muyu_audio_pcm_transport() : nullptr;
+        if (transport) {
+            const int devices = erhai_audio_devices_attach_mask(transport, mask);
+            const int stage = piano_audio_devices_stage();
+            setProperty("PublishedDirections", devices >= 0 ? unsigned(devices) : 0u, 32);
+            setProperty("FrontendStage", stage >= 0 ? unsigned(stage) : 0u, 32);
+            if (devices > 0) publishedMask = unsigned(devices);
+            IOLog("MuyuAudioOutput: published mask=%#x devices=%d stage=%d\n", mask, devices, stage);
+        }
+        IOLockUnlock(publishLock);
+    }
+
+public:
+    bool start(IOService *provider) override {
+        if (!IOService::start(provider)) return false;
+        publishLock = IOLockAlloc();
+        if (!publishLock) return false;
+        publishCall = thread_call_allocate_with_options(
+            publishLater, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        if (!publishCall) {
+            IOLockFree(publishLock);
+            publishLock = nullptr;
+            return false;
+        }
+        interest = provider->registerInterest(gIOGeneralInterest, changed, this);
+        if (!interest) {
+            thread_call_free(publishCall);
+            publishCall = nullptr;
+            IOLockFree(publishLock);
+            publishLock = nullptr;
+            return false;
+        }
+        pmJoined = (pianopower::join(this) == kIOReturnSuccess);
+        publishReady();
+        registerService();
+        return true;
+    }
+
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (!pmJoined) return pianopower::kAckNow;
+        if (state == pianopower::kOn && !pmSeenOn) {
+            pmSeenOn = true;
+            return pianopower::kAckNow;
+        }
+        if (!pmSeenOn) return pianopower::kAckNow;
+        const bool wantSleep = (state == pianopower::kOff);
+        if (wantSleep == pmSleeping) return pianopower::kAckNow;
+        pmSleeping = wantSleep;
+        __atomic_store_n(&pmRequestedSleep, wantSleep, __ATOMIC_RELEASE);
+        retain();
+        thread_t t = nullptr;
+        if (kernel_thread_start(powerThread, this, &t) == KERN_SUCCESS) {
+            thread_deallocate(t);
+            return 3000000;
+        }
+        release();
+        handlePower(wantSleep);
+        return pianopower::kAckNow;
+    }
+
+    void stop(IOService *provider) override {
+        if (pmJoined) {
+            PMstop();
+            pmJoined = false;
+        }
+        if (interest) {
+            interest->remove();
+            interest = nullptr;
+        }
+        if (publishCall) thread_call_cancel_wait(publishCall);
+        IOService::stop(provider);
+    }
+
+    void free() override {
+        if (publishCall) {
+            thread_call_free(publishCall);
+            publishCall = nullptr;
+        }
+        if (publishLock) {
+            IOLockFree(publishLock);
+            publishLock = nullptr;
+        }
+        IOService::free();
+    }
+};
+
+OSDefineMetaClassAndStructors(MuyuAudioOutput, IOService)

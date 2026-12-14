@@ -6,172 +6,262 @@
 // TouchScreenHid.h (Contact Identifier = slot + 1), handles clean lifts, palm cancellation (Tip + Untouch
 // followed by release, blocked until every contact lifts), and recovery cancellation in landscape panel
 // axes (rotated by BackBoard via displayUUID).
-#ifndef ERHAI_TOUCH_NATIVE_H
-#define ERHAI_TOUCH_NATIVE_H
+#ifndef MUYU_TOUCH_NATIVE_H
+#define MUYU_TOUCH_NATIVE_H
+
 #include <stdint.h>
 #include "TouchScreenHid.h"
 
-namespace pianotouch {
+namespace muyutouch {
 
 struct NativeContact {
-  uint8_t id;
-  bool palm;
-  int32_t x, y;        // landscape panel pixels
+    uint8_t id;
+    bool palm;
+    int32_t x;        // landscape panel pixels
+    int32_t y;
 };
 
-enum class NativeSlotState : uint8_t { free, touching, lifting };
+enum class NativeSlotState : uint8_t { Free, Touching, Lifting };
+
 struct NativeSlotRec {
-  NativeSlotState state = NativeSlotState::free;
-  uint8_t track = 0;
-  uint16_t x = 0, y = 0;
+    NativeSlotState state = NativeSlotState::Free;
+    uint8_t track = 0;
+    uint16_t x = 0;
+    uint16_t y = 0;
 };
 
-enum class NativeNoteKind : uint8_t { down, up, cancel, palm, full };
+enum class NativeNoteKind : uint8_t { Down, Up, Cancel, Palm, Full };
+
 struct NativeNote {
-  NativeNoteKind kind;
-  uint8_t slot, track;
-  uint16_t x, y;
+    NativeNoteKind kind;
+    uint8_t slot;
+    uint8_t track;
+    uint16_t x;
+    uint16_t y;
 };
 
 struct NativeRouter {
-  NativeSlotRec slot[kScreenSlots];
-  bool blocked = false;        // after a palm cancel: nothing until every contact is up
-  uint32_t reports = 0, downs = 0, ups = 0, cancels = 0, palms = 0, full = 0, maxFingers = 0;
+    NativeSlotRec slot[kScreenSlots];
+    bool blocked = false;        // after a palm cancel: nothing until every contact is up
+    uint32_t reports = 0;
+    uint32_t downs = 0;
+    uint32_t ups = 0;
+    uint32_t cancels = 0;
+    uint32_t palms = 0;
+    uint32_t full = 0;
+    uint32_t maxFingers = 0;
 };
 
-constexpr unsigned kNativeMaxReports = 2, kNativeMaxNotes = 3 * kScreenSlots;
+constexpr unsigned kNativeMaxReports = 2;
+constexpr unsigned kNativeMaxNotes = 3 * kScreenSlots;
+
 struct NativeOut {
-  unsigned count = 0;
-  uint8_t report[kNativeMaxReports][kScreenReportBytes];
-  unsigned noteCount = 0;
-  NativeNote notes[kNativeMaxNotes];
+    unsigned count = 0;
+    uint8_t report[kNativeMaxReports][kScreenReportBytes];
+    unsigned noteCount = 0;
+    NativeNote notes[kNativeMaxNotes];
 };
 
 inline void nativeReset(NativeRouter &r)
 {
-  r = NativeRouter{};
+    r = NativeRouter{};
 }
 
 inline bool nativeIdle(const NativeRouter &r)
 {
-  if (r.blocked) return false;
-  for (const NativeSlotRec &s : r.slot)
-    if (s.state == NativeSlotState::touching) return false;
-  return true;
+    if (r.blocked) {
+        return false;
+    }
+    for (const NativeSlotRec &s : r.slot) {
+        if (s.state == NativeSlotState::Touching) {
+            return false;
+        }
+    }
+    return true;
 }
 
 namespace detail {
+
 inline void nativeNote(NativeOut &o, NativeNoteKind k, unsigned slot, const NativeSlotRec &s)
 {
-  if (o.noteCount < kNativeMaxNotes) o.notes[o.noteCount++] = NativeNote{k, uint8_t(slot), s.track, s.x, s.y};
+    if (o.noteCount < kNativeMaxNotes) {
+        o.notes[o.noteCount++] = NativeNote{k, static_cast<uint8_t>(slot), s.track, s.x, s.y};
+    }
 }
+
 inline void nativeEmit(NativeRouter &r, NativeOut &o, const ScreenSlot slots[kScreenSlots])
 {
-  if (o.count >= kNativeMaxReports) return;
-  screenReport(slots, o.report[o.count++]);
-  ++r.reports;
+    if (o.count >= kNativeMaxReports) {
+        return;
+    }
+    screenReport(slots, o.report[o.count++]);
+    ++r.reports;
 }
+
 // Cancel every active touch with Tip + Untouch, then release them.
 inline void nativeCancelAll(NativeRouter &r, NativeOut &o)
 {
-  ScreenSlot a[kScreenSlots] = {}, b[kScreenSlots] = {};
-  bool any = false;
-  for (unsigned s = 0; s < kScreenSlots; ++s) {
-    NativeSlotRec &k = r.slot[s];
-    if (k.state != NativeSlotState::touching) continue;
-    any = true;
-    a[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch), uint8_t(s + 1), k.x, k.y};
-    b[s] = ScreenSlot{uint8_t(kSlotValid), uint8_t(s + 1), k.x, k.y};
-    nativeNote(o, NativeNoteKind::cancel, s, k);
-  }
-  for (NativeSlotRec &k : r.slot) k = NativeSlotRec{};
-  if (!any) return;
-  ++r.cancels;
-  nativeEmit(r, o, a);
-  nativeEmit(r, o, b);
+    ScreenSlot a[kScreenSlots] = {};
+    ScreenSlot b[kScreenSlots] = {};
+    bool any = false;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        NativeSlotRec &k = r.slot[s];
+        if (k.state != NativeSlotState::Touching) {
+            continue;
+        }
+        any = true;
+        a[s] = ScreenSlot{
+            static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch),
+            static_cast<uint8_t>(s + 1),
+            k.x,
+            k.y,
+        };
+        b[s] = ScreenSlot{
+            static_cast<uint8_t>(kSlotValid),
+            static_cast<uint8_t>(s + 1),
+            k.x,
+            k.y,
+        };
+        nativeNote(o, NativeNoteKind::Cancel, s, k);
+    }
+    for (NativeSlotRec &k : r.slot) {
+        k = NativeSlotRec{};
+    }
+    if (!any) {
+        return;
+    }
+    ++r.cancels;
+    nativeEmit(r, o, a);
+    nativeEmit(r, o, b);
 }
+
 }  // namespace detail
 
 inline void nativeCancel(NativeRouter &r, NativeOut &o)
 {
-  o = NativeOut{};
-  detail::nativeCancelAll(r, o);
-  r.blocked = false;
+    o = NativeOut{};
+    detail::nativeCancelAll(r, o);
+    r.blocked = false;
 }
 
 inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, int32_t panelW, int32_t panelH,
                          NativeOut &o)
 {
-  o = NativeOut{};
-  // Slots a lift emptied on the previous frame are free from this frame on.
-  for (NativeSlotRec &k : r.slot)
-    if (k.state == NativeSlotState::lifting) k = NativeSlotRec{};
-  if (r.blocked) {
-    if (n == 0) r.blocked = false;
-    return;
-  }
-  // A followed finger that turned palm cancels every active touch until all contacts lift.
-  for (unsigned i = 0; i < n; ++i) {
-    if (!c[i].palm) continue;
-    for (const NativeSlotRec &k : r.slot)
-      if (k.state == NativeSlotState::touching && k.track == c[i].id) {
-        ++r.palms;
-        NativeSlotRec tmp = k;
-        detail::nativeNote(o, NativeNoteKind::palm, unsigned(&k - r.slot), tmp);
-        detail::nativeCancelAll(r, o);
-        r.blocked = n > 0;
+    o = NativeOut{};
+    // Slots a lift emptied on the previous frame are free from this frame on.
+    for (NativeSlotRec &k : r.slot) {
+        if (k.state == NativeSlotState::Lifting) {
+            k = NativeSlotRec{};
+        }
+    }
+    if (r.blocked) {
+        if (n == 0) {
+            r.blocked = false;
+        }
         return;
-      }
-  }
-  auto pos = [&](const NativeContact &k, uint16_t &x, uint16_t &y) {
-    x = screenScale(k.x, panelW);
-    y = screenScale(k.y, panelH);
-  };
-  ScreenSlot out[kScreenSlots] = {};
-  bool send = false;
-  for (unsigned s = 0; s < kScreenSlots; ++s) {
-    NativeSlotRec &k = r.slot[s];
-    if (k.state != NativeSlotState::touching) continue;
-    const NativeContact *found = nullptr;
-    for (unsigned i = 0; i < n && !found; ++i)
-      if (!c[i].palm && c[i].id == k.track) found = &c[i];
-    send = true;
-    if (found) {
-      pos(*found, k.x, k.y);
-      out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid), uint8_t(s + 1), k.x, k.y};
-    } else {
-      out[s] = ScreenSlot{uint8_t(kSlotValid), uint8_t(s + 1), k.x, k.y};
-      k.state = NativeSlotState::lifting;
-      ++r.ups;
-      detail::nativeNote(o, NativeNoteKind::up, s, k);
     }
-  }
-  for (unsigned i = 0; i < n; ++i) {
-    if (c[i].palm) continue;
-    bool known = false;
-    for (const NativeSlotRec &k : r.slot) known = known || (k.state != NativeSlotState::free && k.track == c[i].id);
-    if (known) continue;
-    unsigned s = 0;
-    while (s < kScreenSlots && r.slot[s].state != NativeSlotState::free) ++s;
-    if (s == kScreenSlots) {
-      ++r.full;
-      if (o.noteCount < kNativeMaxNotes) o.notes[o.noteCount++] = NativeNote{NativeNoteKind::full, 0xff, c[i].id, 0, 0};
-      continue;
+    // A followed finger that turned palm cancels every active touch until all contacts lift.
+    for (unsigned i = 0; i < n; ++i) {
+        if (!c[i].palm) {
+            continue;
+        }
+        for (const NativeSlotRec &k : r.slot) {
+            if (k.state == NativeSlotState::Touching && k.track == c[i].id) {
+                ++r.palms;
+                NativeSlotRec tmp = k;
+                detail::nativeNote(o, NativeNoteKind::Palm, static_cast<unsigned>(&k - r.slot), tmp);
+                detail::nativeCancelAll(r, o);
+                r.blocked = n > 0;
+                return;
+            }
+        }
     }
-    NativeSlotRec &k = r.slot[s];
-    k.state = NativeSlotState::touching;
-    k.track = c[i].id;
-    pos(c[i], k.x, k.y);
-    out[s] = ScreenSlot{uint8_t(kSlotTip | kSlotInRange | kSlotValid), uint8_t(s + 1), k.x, k.y};
-    send = true;
-    ++r.downs;
-    detail::nativeNote(o, NativeNoteKind::down, s, k);
-  }
-  unsigned touching = 0;
-  for (const NativeSlotRec &k : r.slot) touching += k.state == NativeSlotState::touching;
-  if (touching > r.maxFingers) r.maxFingers = touching;
-  if (send) detail::nativeEmit(r, o, out);
+    auto pos = [&](const NativeContact &k, uint16_t &x, uint16_t &y) {
+        x = screenScale(k.x, panelW);
+        y = screenScale(k.y, panelH);
+    };
+    ScreenSlot out[kScreenSlots] = {};
+    bool send = false;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        NativeSlotRec &k = r.slot[s];
+        if (k.state != NativeSlotState::Touching) {
+            continue;
+        }
+        const NativeContact *found = nullptr;
+        for (unsigned i = 0; i < n && !found; ++i) {
+            if (!c[i].palm && c[i].id == k.track) {
+                found = &c[i];
+            }
+        }
+        send = true;
+        if (found) {
+            pos(*found, k.x, k.y);
+            out[s] = ScreenSlot{
+                static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid),
+                static_cast<uint8_t>(s + 1),
+                k.x,
+                k.y,
+            };
+        } else {
+            out[s] = ScreenSlot{
+                static_cast<uint8_t>(kSlotValid),
+                static_cast<uint8_t>(s + 1),
+                k.x,
+                k.y,
+            };
+            k.state = NativeSlotState::Lifting;
+            ++r.ups;
+            detail::nativeNote(o, NativeNoteKind::Up, s, k);
+        }
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        if (c[i].palm) {
+            continue;
+        }
+        bool known = false;
+        for (const NativeSlotRec &k : r.slot) {
+            known = known || (k.state != NativeSlotState::Free && k.track == c[i].id);
+        }
+        if (known) {
+            continue;
+        }
+        unsigned s = 0;
+        while (s < kScreenSlots && r.slot[s].state != NativeSlotState::Free) {
+            ++s;
+        }
+        if (s == kScreenSlots) {
+            ++r.full;
+            if (o.noteCount < kNativeMaxNotes) {
+                o.notes[o.noteCount++] = NativeNote{NativeNoteKind::Full, 0xff, c[i].id, 0, 0};
+            }
+            continue;
+        }
+        NativeSlotRec &k = r.slot[s];
+        k.state = NativeSlotState::Touching;
+        k.track = c[i].id;
+        pos(c[i], k.x, k.y);
+        out[s] = ScreenSlot{
+            static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid),
+            static_cast<uint8_t>(s + 1),
+            k.x,
+            k.y,
+        };
+        send = true;
+        ++r.downs;
+        detail::nativeNote(o, NativeNoteKind::Down, s, k);
+    }
+    unsigned touching = 0;
+    for (const NativeSlotRec &k : r.slot) {
+        touching += k.state == NativeSlotState::Touching;
+    }
+    if (touching > r.maxFingers) {
+        r.maxFingers = touching;
+    }
+    if (send) {
+        detail::nativeEmit(r, o, out);
+    }
 }
 
-}  // namespace pianotouch
+}  // namespace muyutouch
+
 #endif

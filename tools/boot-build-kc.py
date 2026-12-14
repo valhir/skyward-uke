@@ -50,6 +50,7 @@ USERLAND_BOOT_PREFIXES = (
     "native-ufs-root",
     "data-",
     "piano-rotate",
+    "sm8750-bt",
     "ca-",
 )
 

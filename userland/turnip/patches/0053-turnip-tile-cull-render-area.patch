@@ -2,7 +2,7 @@ SPDX-License-Identifier: MIT
 Design reference: Thxsry/unixnu-elden f1609a8417ad34aabbedb9244040832be232663d
 (gpu-metal/mesa-patches/turnip-r41-p4-tile-cull-load-store-pred.patch, MIT).
 
-Reuse Mesa's render-area visibility for A8XX hardware-binned GMEM passes
+Reuse Mesa's render-area visibility for A7XX+ hardware-binned GMEM passes
 with one single-sampled color subpass and no replay-sensitive operations.
 Keep the hardware binning pass and original tile/pipe indices.
 
@@ -35,7 +35,7 @@ index 9a0f558..49a9936 100644
 +   /* A standalone secondary may be recorded before its caller's query or
 +    * conditional rendering state is known.
 +    */
-+   if (CHIP != A8XX || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++   if (CHIP < A7XX || cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
 +       has_fdm || pass.has_fdm || state.fdm_any_subsampled ||
 +       state.per_layer_render_area || pass.num_views ||
 +       pass.subpass_count != 1 || fb.layers != 1 || pass.has_msrtss ||

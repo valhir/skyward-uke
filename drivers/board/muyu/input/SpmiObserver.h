@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Read-only access to PMICs through the SM8635 SPMI PMIC arbiter v7 (spmi@c400000, qcom,ee = 0):
+//   core  +0x0000: version, +0x0004: peripheral count (bits 10:0), +0x2000: APID map (PPID in 19:8)
+//   cnfg  +0x0000: owner table, 4 bytes per APID, owner EE in bits 2:0
+//   obsv  +0x0020 * APID: EE 0 observer (read) channel (+0x00 CMD, +0x08 STATUS, +0x18 RDATA0)
+// Nothing here ever writes a PMIC register: the only MMIO stores are observer EXT_READL commands,
+// serialized across all native kexts via PianoSpmi.h (piano_spmi_words in ARMPlatformStandIn).
+#ifndef MUYU_INPUT_SPMI_OBSERVER_H
+#define MUYU_INPUT_SPMI_OBSERVER_H
+#include <stdint.h>
+#include <PianoSpmi.h>
+#ifdef MUYU_INPUT_BOARD
+#include <MuyuInputBoard.h>
+#endif
+
+namespace pianoinput {
+
+#ifdef MUYU_INPUT_BOARD
+constexpr uint64_t kSpmiCore = MUYU_INPUT_SPMI_CORE;
+constexpr uint64_t kSpmiCnfg = MUYU_INPUT_SPMI_CNFG;
+constexpr uint64_t kSpmiObsv = MUYU_INPUT_SPMI_OBSV;
+#else
+constexpr uint64_t kSpmiCore = 0x0c400000ULL;
+constexpr uint64_t kSpmiCnfg = 0x0c42d000ULL;
+constexpr uint64_t kSpmiObsv = 0x0c440000ULL;
+#endif
+constexpr uint32_t kSpmiCoreBytes = 0x3000u, kSpmiCnfgBytes = 0x1000u, kSpmiObsvBytes = 0x8000u, kSpmiMaxApids = 1024u;
+constexpr uint32_t kSpmiApidMap = 0x2000u, kObsvStride = 0x20u, kObsvCmd = 0x00u, kObsvStatus = 0x08u, kObsvData = 0x18u;
+constexpr uint32_t kOpExtReadL = 1u, kStatusDone = 1u << 0, kStatusErrors = 0xeu;
+
+enum class Window : uint8_t { core, cnfg, obsv };
+
+struct Io {
+  void *ctx;
+  uint32_t (*rd)(void *ctx, Window w, uint32_t offset);
+  void (*wr)(void *ctx, Window w, uint32_t offset, uint32_t value);
+  void (*delayUs)(void *ctx, unsigned us);
+};
+
+struct Arbiter {
+  uint32_t version = 0, count = 0;
+  bool v7 = false;
+};
+
+inline Arbiter spmiArbiter(const Io &io)
+{
+  Arbiter a;
+  a.version = io.rd(io.ctx, Window::core, 0u);
+  a.count = io.rd(io.ctx, Window::core, 4u) & 0x7ffu;
+  a.v7 = a.version >= 0x70000000u && a.version < 0x80000000u && a.count != 0u && a.count <= kSpmiMaxApids;
+  return a;
+}
+
+struct Apid {
+  int apid = -1;       // -1: the PPID is not in the map
+  uint32_t owner = 0;  // owner EE of the chosen entry
+};
+
+// Look up the APID for `ppid` (SID << 8 | peripheral base >> 8); an entry owned by EE 0 wins over any other.
+inline Apid spmiFindApid(const Io &io, const Arbiter &a, uint16_t ppid)
+{
+  Apid found;
+  for (uint32_t i = 0; i < a.count; ++i) {
+    const uint32_t map = io.rd(io.ctx, Window::core, kSpmiApidMap + 4u * i);
+    if (!map || ((map >> 8) & 0xfffu) != ppid) continue;
+    const uint32_t owner = io.rd(io.ctx, Window::cnfg, 4u * i) & 7u;
+    if (found.apid < 0 || (owner == 0u && found.owner != 0u)) {
+      found.apid = int(i);
+      found.owner = owner;
+    }
+  }
+  return found;
+}
+
+enum class ReadResult : uint8_t { ok, error, timeout };  // matches pianospmi::Result
+
+// Read 1 byte at register `reg` of peripheral `apid` via the shared SPMI bus lock.
+inline ReadResult spmiRead8(const Io &io, int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr)
+{
+  if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return ReadResult::error;
+  const uint32_t ch = kObsvStride * uint32_t(apid);
+  return ReadResult(uint8_t(pianospmi::readOnce(
+      [&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
+      [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
+      [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, 1u, status)));
+}
+
+}  // namespace pianoinput
+#endif

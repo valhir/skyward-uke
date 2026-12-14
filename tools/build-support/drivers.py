@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 
 PROJECT = Path('/project')
@@ -325,8 +326,48 @@ def touch_driver():
         'MuyuTouch', sources, [INCLUDE, OUTPUT / 'include-shim', touch],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
         descriptor=touch / 'MuyuTouch.json',
-        extra_flags=['-Wno-sign-compare', '-Wno-unused-function', '-Wno-missing-field-initializers',
-                     '-Wno-incompatible-pointer-types-discards-qualifiers'],
+    )
+
+
+def input_driver():
+    inp = DRIVERS / 'board/muyu/input'
+    gen_dir = Path('/build/input')
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, inp / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
+        gen_dir / 'MuyuInputBoard.h')
+    compile_driver(
+        'PianoInput',
+        [inp / 'PianoInput.cpp'],
+        [gen_dir, inp, DRIVERS / 'soc/gpu/include', DRIVERS / 'soc/display/common',
+         INCLUDE, OUTPUT / 'include-shim'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_INPUT_BOARD=1'],
+        descriptor=inp / 'PianoInput.json',
+    )
+
+
+def backlight_driver():
+    bl = DRIVERS / 'board/muyu/backlight'
+    gen_dir = Path('/build/backlight')
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, bl / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
+        gen_dir / 'MuyuBacklightBoard.h')
+    compile_driver(
+        'MuyuBacklight',
+        [bl / 'MuyuBacklight.cpp'],
+        [gen_dir, bl, DRIVERS / 'board/muyu/audio', INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=bl / 'MuyuBacklight.json',
+    )
+
+
+def policy_driver():
+    pol = DRIVERS / 'common/policy'
+    compile_driver(
+        'PianoPolicy',
+        [pol / 'PianoPolicy.cpp'],
+        [pol, DRIVERS / 'soc/gpu/include', INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=pol / 'PianoPolicy.json',
     )
 
 
@@ -429,6 +470,107 @@ def wifi_drivers():
     )
 
 
+def bluetooth_driver():
+    bt = DRIVERS / 'soc/bluetooth'
+    stage = Path('/build/bluetooth/kernel-source')
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    archive = stage / 'bt.tar'
+    run('git', '-C', str(NATIVE), 'archive', '--output', archive, 'HEAD',
+        'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
+        'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
+        'package/include/PianoPowerContract.h')
+    with tarfile.open(archive) as files:
+        files.extractall(stage, filter='data')
+    archive.unlink()
+    shutil.copyfile(DRIVERS / 'soc/wifi/include/PianoSpmi.h', stage / 'package/include/PianoSpmi.h')
+    board_header = Path('/build/bluetooth/MuyuWifiBoard.h')
+    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/muyu/board.toml', board_header)
+    wcn_inc = DRIVERS / 'soc/wifi/include'
+    includes = ['/build/bluetooth', bt, wcn_inc, stage / 'package/PianoPower',
+                stage / 'package/PianoKeyboard', stage / 'package/include', INCLUDE]
+    sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
+               stage / 'package/PianoPower/FatVolume.c']
+    compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+                   descriptor=bt / 'Sm8750Bluetooth.json')
+
+
+def usb_host_drivers():
+    board = PROJECT / 'boards/muyu/board.toml'
+    host = DRIVERS / 'soc/usb/host'
+    adsp = host / 'adsp'
+    reach = DRIVERS / 'board/muyu/audio/reach'
+    capture = DRIVERS / 'board/muyu/audio/capture'
+    audio_gen = OUTPUT / 'audio-include'
+    audio_gen.mkdir(exist_ok=True)
+    run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', board, audio_gen / 'MuyuWifiBoard.h')
+    run(sys.executable, capture / 'board-header.py', board, audio_gen / 'MuyuMicBoard.h')
+    acf = INPUTS / 'vendor/aw882xx_acf.bin'
+    bank = audio_gen / 'MuyuAudioBank.h'
+    if acf.exists():
+        run(sys.executable, PROJECT / 'tools/muyu-audio-acf.py', acf, '--out-dir', audio_gen)
+    else:
+        bank.unlink(missing_ok=True)
+    power = DRIVERS / 'soc/power'
+    run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
+    compile_driver(
+        'PianoUsbHost',
+        [
+            host / 'PianoUsbHost/PianoUsbHost.cpp',
+            adsp / 'MuyuAdspGlink.cpp',
+            reach / 'AudioSequence.c', reach / 'PianoGpr.c', reach / 'PianoAudioReach.c', reach / 'PcmDma.cpp',
+            capture / 'SoundWire.cpp', capture / 'Wcd9395.cpp', capture / 'CaptureHardware.cpp',
+            capture / 'HardwareJobs.cpp',
+            adsp / 'MuyuAdspFirmware.c',
+            adsp / 'QcomSmem.c',
+            adsp / 'QcomSmp2p.c',
+            adsp / 'QcomQmp.c',
+            adsp / 'QcomRpmh.c',
+            adsp / 'QcomMdt.c',
+            adsp / 'QcomGlink.c',
+            adsp / 'Sm8750Scm.c',
+            adsp / 'FatVolume.c',
+            power / 'protocol/BatteryBattmgr.c',
+            power / 'MuyuPowerSource.cpp',
+        ],
+        [
+            host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', host / 'include', adsp,
+            power, power / 'protocol', INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output',
+        ],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_USBHOST_STANDALONE=1'],
+        descriptor=host / 'PianoUsbHost.json',
+        extra_flags=['-Wno-unused-variable'],
+    )
+    audio_out = reach.parent / 'output'
+    compile_driver(
+        'MuyuAudioOutput',
+        [audio_out / 'MuyuAudioOutput.cpp', audio_out / 'PianoAudioDevice.cpp'],
+        [audio_out, INCLUDE],
+        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=audio_out / 'MuyuAudioOutput.json',
+    )
+    abi = host / 'tooling/k27/xhci-abi.py'
+    base = INPUTS / 'desktop_collection.bin'
+    out = OUTPUT / 'PianoXhciHost'
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(exist_ok=True)
+    obj = out / 'PianoXhciHost.o'
+    thunks = out / 'xhci-thunks.o'
+    run(sys.executable, abi, 'check-kc', base)
+    run(sys.executable, abi, 'header', '--out', out)
+    _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out, INCLUDE])
+    run(sys.executable, abi, 'thunks', obj, '--out', out)
+    run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
+        out / 'xhci-thunks.S', '-o', thunks)
+    run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
+    run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
+    (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
+    spec = json.loads((host / 'PianoXhciHost.json').read_text())
+    spec['objects'] = str(out / 'objects.json')
+    (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
+    shutil.copyfile(host / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
+
+
 def mvp_group(persistent=False):
     platform_standin()
     storage_driver(persistent=persistent)
@@ -439,8 +581,13 @@ def mvp_group(persistent=False):
     null_ethernet()
     software_aes()
     touch_driver()
+    input_driver()
+    backlight_driver()
+    policy_driver()
     gpu_driver()
+    usb_host_drivers()
     wifi_drivers()
+    bluetooth_driver()
 
 
 if __name__ == '__main__':

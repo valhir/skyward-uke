@@ -577,7 +577,12 @@ private:
     IOService *fGpu;                  // retained once found (written once, by the swap path)
     const OSSymbol *fGpuFenceSymbol;
     uint64_t fGpuLookupNext;          // mach time of the next lookup while none was found
-    uint64_t fGpuWaits, fGpuWaitNs, fGpuWaitMaxNs, fGpuTimeouts;
+    bool fGpuFenceIrq = false;
+    bool fGpuWaitLog = false;
+    struct GpuWaitTiming {
+        uint64_t waits = 0, waitNs = 0, maxNs = 0, timeouts = 0;
+        uint64_t irqChanges = 0, timerWakes = 0, holds = 0, holdNs = 0;
+    } fGpuTiming;  // protected by fCopyLock
     uint64_t fUnfinishedTotal = 0;
     uint32_t fGpuFencePollMode = gopfence::Unavailable;  // atomic, sampled once per wait
     struct sysctl_oid fGpuFencePollOid = {};
@@ -702,7 +707,7 @@ private:
     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
     bool ensureGpu();
     bool gpuFence(uint32_t *fence, uint32_t *retiredOut = nullptr);
-    bool gpuHoldSnapshot(DisplayHoldSnapshot *out);
+    uint64_t gpuHoldWatermark();
     IOReturn waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out);
     void armGpuFenceDeadline(uint32_t fence);
     bool waitGpuFence(uint32_t fence, bool *answered);
@@ -1074,7 +1079,7 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-vbl", &vbl, sizeof(vbl));
     fVblDarkStop = vbl != 0 && !fExternal;
     fVblIdleStop = vbl >= 2 && !fExternal;
-    unsigned backlight = 0;
+    unsigned backlight = 2;
     PE_parse_boot_argn("erhai-backlight", &backlight, sizeof(backlight));
     fBacklightCallout = backlight >= 2 && !fExternal;
     if (!fExternal)
@@ -1126,6 +1131,11 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-flip", &flip, sizeof(flip));
     fFlipMode = flip != 0 && !fExternal;
     if (fFlipMode) {
+        unsigned irq = 1, status = 0;
+        PE_parse_boot_argn("native-gop-fence-irq", &irq, sizeof(irq));
+        PE_parse_boot_argn("piano-dpu-status", &status, sizeof(status));
+        fGpuFenceIrq = irq != 0;
+        fGpuWaitLog = status != 0;
         fDpuFlipSymbol = OSSymbol::withCString(kPianoDpuFlipFunction);
         fFlipMode = fDpuFlipSymbol != nullptr;
         fDefer = gopcompose::kDeferAlways;
@@ -1142,6 +1152,7 @@ bool NativeGopDisplay::start(IOService *provider)
             GOPLOG("flip mode: machdep.native_gop_flip_lossless=%u (root writes 0/1: copied or flipped '&BGA' frames)\n", lossless ? 1u : 0u);
         }
     }
+    fGpuWaitLog = fGpuWaitLog || fStatusLog;
     static const char *const deferNames[3] = {"at once (native-gop-display-defer=0)",
                                               "at once unless the copy thread reads a surface it takes off the screen",
                                               "once its frame or cursor is on the panel"};
@@ -1693,9 +1704,17 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                   fFenceWaitNs / fFenceWaits / 1000, fFenceWaitMaxNs / 1000);
         GOPSTATUS("scheduling: %llu copy wakeups over 20 ms (longest %llu ms), %llu VBL ticks over 20 ms late (latest by %llu ms)\n",
               fWakeLate, fWakeMaxNs / 1000000, fVBLLate, fVBLLateMaxNs / 1000000);
-        if (fGpuWaits)
-            GOPSTATUS("%llu copies waited for the GPU's fence, mean %llu us max %llu us, %llu gave up after %u ms\n", fGpuWaits,
-                  fGpuWaitNs / fGpuWaits / 1000, fGpuWaitMaxNs / 1000, fGpuTimeouts, fGpuFenceWaitMs);
+        if (fGpuWaitLog) {
+            IOLockLock(fCopyLock);
+            const auto t = fGpuTiming;
+            fGpuTiming = {};
+            IOLockUnlock(fCopyLock);
+            if (t.waits || t.holds)
+                GOPLOG("GPU sync: %llu holds mean %llu us, %llu fence waits mean %llu us max %llu us, "
+                       "%llu timeouts, %llu IRQ changes, %llu timer wakes\n",
+                       t.holds, t.holds ? t.holdNs / t.holds / 1000 : 0, t.waits,
+                       t.waits ? t.waitNs / t.waits / 1000 : 0, t.maxNs / 1000, t.timeouts, t.irqChanges, t.timerWakes);
+        }
         if (__atomic_load_n(&fGpuFencePollMode, __ATOMIC_ACQUIRE) != gopfence::Unavailable) {
             FencePollTiming samples[2];
             IOLockLock(fCopyLock);
@@ -1729,7 +1748,6 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             __atomic_store_n(&fCopyModeWanted, fCopyModeWanted ^ kCopyCachedRead, __ATOMIC_RELEASE);
         }
         fRefreshSkipped = 0;
-        fGpuWaits = fGpuWaitNs = fGpuWaitMaxNs = fGpuTimeouts = 0;
         fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
         fPeakFps = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
@@ -2511,14 +2529,13 @@ void NativeGopDisplay::program_hardware_gated()
         layers.mask &= ~2u;
         layers.surface[1] = nullptr;
     }
-    DisplayHoldSnapshot holdSnap{};
-    const bool hasHold = gpuHoldSnapshot(&holdSnap) && holdSnap.watermark != 0;
+    const uint64_t holdWatermark = gpuHoldWatermark();
     uint32_t fence = 0, retired = 0;
     const bool fenced = gpuFence(&fence, &retired);
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
-    if (hasHold)
-        job.holdWatermark = holdSnap.watermark;
+    if (holdWatermark)
+        job.holdWatermark = holdWatermark;
     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
     if (fenced && job.kind != Job::kNone && static_cast<int32_t>(retired - fence) < 0)
         armGpuFenceDeadline(fence);
@@ -3028,14 +3045,14 @@ bool NativeGopDisplay::gpuFence(uint32_t *fence, uint32_t *retiredOut)
     return ok;
 }
 
-bool NativeGopDisplay::gpuHoldSnapshot(DisplayHoldSnapshot *out)
+uint64_t NativeGopDisplay::gpuHoldWatermark()
 {
-    if (!out)
-        return false;
-    *out = DisplayHoldSnapshot{};
     if (!fGpuHoldSymbol || !ensureGpu())
-        return false;
-    return fGpu->callPlatformFunction(fGpuHoldSymbol, false, nullptr, out, nullptr, nullptr) == kIOReturnSuccess;
+        return 0;
+    // Request just the watermark. Older providers ignore param3 and fill the full snapshot.
+    DisplayHoldSnapshot snap{};
+    const auto status = fGpu->callPlatformFunction(fGpuHoldSymbol, false, nullptr, &snap, reinterpret_cast<void *>(1), nullptr);
+    return status == kIOReturnSuccess ? snap.watermark : 0;
 }
 
 IOReturn NativeGopDisplay::waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out)
@@ -3083,49 +3100,62 @@ bool NativeGopDisplay::waitGpuFence(uint32_t fence, bool *answered)
         absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
         return ns;
     };
+    DisplayFenceSignal signal;
+    uint64_t irqChanges = 0, timerWakes = 0;
     const auto readFence = [&](uint32_t *retired) {
         uint32_t submitted = 0;
-        return gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, retired, nullptr, nullptr) == kIOReturnSuccess;
+        return gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, retired,
+                                         fGpuFenceIrq ? &signal : nullptr, nullptr) == kIOReturnSuccess;
     };
+    const uint32_t pollNs = fGpuFenceIrq ? gopfence::kIrqGuardNs : gopfence::kPollNs;
     const auto sleepPoll = [&](uint32_t delayNs) {
         const uint64_t before = mode == gopfence::Unavailable ? 0 : elapsed();
-        if (deadline) {
-            // The interval uses a 1 ns scale. Only the display worker waits on this channel.
-            if (assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&fGpuFencePollMode), THREAD_UNINT,
-                    TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY, delayNs, 0, 1) == THREAD_WAITING)
-                thread_block(THREAD_CONTINUE_NULL);
-        } else {
-            // 500 us low-leeway poll avoids 1-2 ms timer coalescing jitter while keeping CPU idle during GPU render.
-            const uint32_t waitNs = delayNs < 500000u ? delayNs : 500000u;
-            if (assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&fGpuFencePollMode), THREAD_UNINT,
-                    TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY, waitNs, 0, 1) == THREAD_WAITING)
-                thread_block(THREAD_CONTINUE_NULL);
+        // When the GPU IRQ wait channel is attached, let the interrupt wake the thread and keep a 10 ms guard timeout;
+        // a missing IRQ or disabled fence IRQ retains the original 500 us low-leeway timer.
+        const uint32_t waitNs = signal.sequence ? delayNs : (deadline || delayNs < 500000u ? delayNs : 500000u);
+        const event_t channel = signal.sequence ? const_cast<uint32_t *>(signal.sequence)
+                                                : reinterpret_cast<event_t>(&fGpuFencePollMode);
+        if (assert_wait_timeout_with_leeway(channel, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY,
+                                            waitNs, 0, 1) == THREAD_WAITING) {
+            // Close the race between the provider's pre-read sample and assert_wait.
+            // Every wake, including unrelated interrupts, returns to the fence test.
+            if (signal.changed()) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+                ++irqChanges;
+            } else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) {
+                ++timerWakes;
+            } else if (signal.changed()) {
+                ++irqChanges;
+            }
         }
         if (mode != gopfence::Unavailable) {
             const uint64_t slept = elapsed() - before;
             sample.sleeps++;
             sample.sleepNs += slept;
-            sample.lateSleeps += slept > 2 * gopfence::kPollNs;
+            sample.lateSleeps += slept > 2 * (signal.sequence ? pollNs : gopfence::kPollNs);
         }
     };
-    const auto result = gopfence::wait(fence, fGpuFenceWaitMs * 1000000ull, deadline, readFence, elapsed, sleepPoll);
+    const auto result = gopfence::wait(fence, fGpuFenceWaitMs * 1000000ull, deadline, readFence, elapsed, sleepPoll, pollNs);
     const uint64_t waited = elapsed();
-    if (mode != gopfence::Unavailable) {
+    if (fGpuWaitLog) {
         IOLockLock(fCopyLock);
-        auto &sum = fFencePollTiming[deadline ? 1 : 0];
-        sum.waits++;
-        sum.sleeps += sample.sleeps;
-        sum.sleepNs += sample.sleepNs;
-        sum.lateSleeps += sample.lateSleeps;
+        auto &t = fGpuTiming;
+        ++t.waits;
+        t.waitNs += waited;
+        if (waited > t.maxNs) t.maxNs = waited;
+        t.timeouts += result.timedOut;
+        t.irqChanges += irqChanges;
+        t.timerWakes += timerWakes;
+        if (mode != gopfence::Unavailable) {
+            auto &sum = fFencePollTiming[deadline ? 1 : 0];
+            sum.waits++;
+            sum.sleeps += sample.sleeps;
+            sum.sleepNs += sample.sleepNs;
+            sum.lateSleeps += sample.lateSleeps;
+        }
         IOLockUnlock(fCopyLock);
     }
     *answered = result.answered;
-    if (result.timedOut)
-        fGpuTimeouts++;
-    fGpuWaits++;
-    fGpuWaitNs += waited;
-    if (waited > fGpuWaitMaxNs)
-        fGpuWaitMaxNs = waited;
     return result.retired;
 }
 
@@ -3193,7 +3223,16 @@ void NativeGopDisplay::copyLoop()
         bool tracedFenced = job.fenced;
         if (job.holdWatermark) {
             DisplayHoldWaitResult holdRes{};
+            const uint64_t holdStart = fGpuWaitLog ? mach_absolute_time() : 0;
             const IOReturn holdStatus = waitGpuHold(job.holdWatermark, &holdRes);
+            if (fGpuWaitLog) {
+                uint64_t ns = 0;
+                absolutetime_to_nanoseconds(mach_absolute_time() - holdStart, &ns);
+                IOLockLock(fCopyLock);
+                ++fGpuTiming.holds;
+                fGpuTiming.holdNs += ns;
+                IOLockUnlock(fCopyLock);
+            }
             if (holdStatus == kIOReturnSuccess) {
                 bool sawFallbackFence = false;
                 if (holdRes.fenceCount) {

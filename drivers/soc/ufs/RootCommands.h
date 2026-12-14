@@ -114,11 +114,12 @@ struct PartitionRange {
 static PartitionRange gAllowedData;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 static PartitionRange gAllowedLog;
+static unsigned storeMode ();
 #if NATIVE_UFS_DATA_WRITES
 static uint64_t gLogRegionFirst, gLogRegionBlocks;
 static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
 {
-  if (gAllowedData.contains (lba, blocks) && gStoreRegionBlocks &&
+  if (storeMode () == 2 && gAllowedData.contains (lba, blocks) && gStoreRegionBlocks &&
       lba >= gStoreRegionFirst && lba - gStoreRegionFirst < gStoreRegionBlocks &&
       blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst)) return true;
   if (gAllowedLog.contains (lba, blocks) && gLogRegionBlocks &&
@@ -129,7 +130,6 @@ static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
 #endif
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
 static uint64_t gStoreUnmapFloor;
-static unsigned storeMode ();
 
 static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
                                      uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
@@ -141,14 +141,14 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   if (direction == 1 || (slot.ucd[0] == 1 && (slot.ucd[16] == 0x2a || slot.ucd[16] == 0x42))) {
 #if NATIVE_UFS_DATA_WRITES
     const uint8_t *cdb = slot.ucd + 16;
-    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || slot.ucd[2] != 0 || direction != 1 || storeMode () != 2)
+    if (slot.ucd[0] != 1 || slot.ucd[1] != 0x20 || slot.ucd[2] != 0 || direction != 1)
       return kIOReturnNotWritable;
     if (cdb[0] == 0x42) {
       // UNMAP (RootUnmap.h): its blocks are named in the parameter list, which is sent from the slot's data area (never a caller's
       // pages: what is checked here is what the controller sends), and they must lie in the window's page area.
       uint64_t lba = 0;
       uint32_t blocks = 0;
-      if (prds || !gStoreUnmapFloor ||
+      if (storeMode () != 2 || prds || !gStoreUnmapFloor ||
           !ufsUnmapAllowed (cdb, slot.data, dataBytes, gStoreRegionFirst + gStoreUnmapFloor, gStoreRegionFirst + gStoreRegionBlocks,
                             &lba, &blocks) ||
           !gAllowedData.contains (lba, blocks)) return kIOReturnNotWritable;

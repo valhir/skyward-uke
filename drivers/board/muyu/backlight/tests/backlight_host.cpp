@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for MuyuBacklight:
+//   - generated MuyuBacklightBoard.h constants & monotonic 256-entry KTZ8866 calibration curve
+//   - strict register-write contract: applyLamps ONLY ever writes {0x04, 0x05, 0x08}
+//   - ON (0x7f) / OFF (0x3f + code 0) readback verification and PolicyState.policyBlank override
+//   - syncLamps retry & sequence preemption, stepTarget, and formatSleepLine
+#include "BacklightLogic.h"
+#include "MuyuBacklightBoard.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <map>
+#include <vector>
+
+using namespace muyubacklight;
+
+struct MockLampIo {
+  std::map<uint8_t, uint8_t> regs[2];
+  std::vector<std::pair<unsigned, uint8_t>> writes;
+  unsigned failWritesAfter = 0xffffffffu;
+  unsigned failReadsAfter = 0xffffffffu;
+  unsigned writeCount = 0u;
+  unsigned readCount = 0u;
+  unsigned recovers = 0u;
+
+  MockLampIo()
+  {
+    for (unsigned i = 0u; i < 2u; ++i) {
+      regs[i][kRegDevId] = 0x18u;
+      regs[i][kRegCfg1] = 0x9cu;
+      regs[i][kRegCfg2] = 0x60u;
+      regs[i][kRegBrtLsb] = 0x00u;
+      regs[i][kRegBrtMsb] = 0x80u;
+      regs[i][kRegBlEn] = 0x7fu;
+      regs[i][kRegLcdBias1] = 0x9eu;
+      regs[i][kRegFlags] = 0x00u;
+    }
+  }
+
+  bool read(unsigned i, uint8_t reg, uint8_t &value)
+  {
+    if (++readCount > failReadsAfter) return false;
+    value = regs[i][reg];
+    return true;
+  }
+
+  bool write(unsigned i, uint8_t reg, uint8_t value)
+  {
+    // Safety contract: NEVER write config/bias/protection registers on KTZ8866.
+    assert(reg == kRegBrtLsb || reg == kRegBrtMsb || reg == kRegBlEn);
+    if (++writeCount > failWritesAfter) return false;
+    writes.push_back({i, reg});
+    regs[i][reg] = value;
+    return true;
+  }
+
+  void recover() { ++recovers; }
+};
+
+static void testBoardConstantsAndCurve()
+{
+  assert(kTlmm == 0x0f100000ULL);
+  assert(kPins[0][0] == 52u && kPins[0][1] == 53u);
+  assert(kPins[1][0] == 176u && kPins[1][1] == 177u);
+  assert(kAddress == 0x11u);
+  assert(kSinks == 0x3fu);
+  assert(kMinCode == 17u && kMaxCode == 2047u && kDefaultCode == 1400u);
+  assert(kMinLevel == 0u && kLastLevel == 255u);
+  assert(kPanel[0].code == kMinCode);
+  assert(kPanel[255].code == kMaxCode);
+
+  for (unsigned i = 1u; i <= kLastLevel; ++i) {
+    assert(kPanel[i].nits > kPanel[i - 1u].nits);
+    assert(kPanel[i].code >= kPanel[i - 1u].code);
+  }
+  // Check exponential mapping around mid-range (~31.6 nits -> ~4 octaves below 500 nits -> ~2047 - 912 = ~1135).
+  const unsigned midIdx = nearestIndex(kPanel, kLastLevel + 1u, uint32_t(std::lround(31.622776 * 65536.0)), false);
+  assert(kPanel[midIdx].code > 1050u && kPanel[midIdx].code < 1220u);
+}
+
+static void testReadAndApplyContract()
+{
+  MockLampIo io;
+  LampState s[2]{};
+  assert(readLampState(io, 0u, s[0]) && readLampState(io, 1u, s[1]));
+  assert(s[0].code == (0x80u << 3) && s[0].on() && !s[0].fullyOff());
+
+  // Turning off clears BL_EN bit 6 -> 0x3f and writes code 0, leaving LCD bias / cfg registers untouched.
+  LampState rb[2]{};
+  assert(applyLamps(io, 0u, false, kSinks, rb));
+  for (unsigned i = 0u; i < 2u; ++i) {
+    assert(rb[i].code == 0u && rb[i].blEn == 0x3fu && !rb[i].on() && rb[i].fullyOff());
+    assert(io.regs[i][kRegDevId] == 0x18u);
+    assert(io.regs[i][kRegCfg1] == 0x9cu);
+    assert(io.regs[i][kRegCfg2] == 0x60u);
+    assert(io.regs[i][kRegLcdBias1] == 0x9eu);
+  }
+
+  // Redundant OFF emits zero writes.
+  const size_t beforeWrites = io.writes.size();
+  assert(applyLamps(io, 1200u, false, kSinks, rb));
+  assert(io.writes.size() == beforeWrites);
+
+  // Turning ON writes LSB/MSB and 0x7f to BL_EN.
+  assert(applyLamps(io, 1405u, true, kSinks, rb));
+  for (unsigned i = 0u; i < 2u; ++i) {
+    assert(rb[i].code == 1405u && rb[i].blEn == 0x7fu && rb[i].on());
+    assert(io.regs[i][kRegBrtLsb] == (1405u & 7u));
+    assert(io.regs[i][kRegBrtMsb] == (1405u >> 3));
+  }
+
+  // Code clamp > 2047 clamps to 2047; code == 0 with on=true forces BL off safely.
+  assert(applyLamps(io, 5000u, true, kSinks, rb));
+  assert(rb[0].code == 2047u && rb[1].code == 2047u && rb[0].on());
+  assert(applyLamps(io, 0u, true, kSinks, rb));
+  assert(rb[0].code == 0u && rb[0].blEn == 0x3fu && !rb[0].on());
+}
+
+static void testPolicyAndSync()
+{
+  PolicyState p{};
+  assert(!p.wantOn() && p.wantCode() == 0u);
+  p.ready = true;
+  p.displayPower = true;
+  p.systemAwake = true;
+  p.target = 1400u;
+  assert(p.wantOn() && p.wantCode() == 1400u);
+
+  p.policyBlank = true;
+  assert(!p.wantOn() && p.wantCode() == 0u);
+
+  p.policyBlank = false;
+  p.systemAwake = false;
+  assert(!p.wantOn() && p.wantCode() == 0u);
+
+  // Retry succeeds on second attempt when write transiently fails.
+  MockLampIo io;
+  p.systemAwake = true;
+  p.seq = 5u;
+  io.failWritesAfter = 1u;  // first apply fails on 2nd write, second apply succeeds
+  LampState rb[2]{};
+  unsigned appliedCalls = 0u;
+  const bool ok = syncLamps(
+      io, kSinks,
+      [&](bool &r, unsigned &c, bool &o, uint64_t &s) {
+        if (io.writeCount >= 1u) io.failWritesAfter = 0xffffffffu;
+        r = p.ready;
+        c = p.wantCode();
+        o = p.wantOn();
+        s = p.seq;
+      },
+      [&](uint64_t seq, bool appliedOk, unsigned, bool, const LampState[2]) {
+        p.appliedSeq = seq;
+        ++appliedCalls;
+        assert(appliedOk);
+      },
+      rb);
+  assert(ok && appliedCalls == 1u && io.recovers == 1u && p.appliedSeq == 5u && rb[0].code == 1400u);
+
+  // Stepper & sleep line formatting.
+  const unsigned up = stepTarget(kPanel, kLastLevel + 1u, kDefaultCode, 1);
+  const unsigned down = stepTarget(kPanel, kLastLevel + 1u, kDefaultCode, -1);
+  assert(up > kDefaultCode && down < kDefaultCode);
+
+  LampState off[2] = {{0u, 0x3fu}, {0u, 0x3fu}};
+  char line[160]{};
+  formatSleepLine(line, sizeof(line), 3u, true, off);
+  assert(std::string_view(line).find("lamps off") != std::string_view::npos);
+}
+
+int main()
+{
+  testBoardConstantsAndCurve();
+  testReadAndApplyContract();
+  testPolicyAndSync();
+  std::printf("backlight_host: all passed\n");
+  return 0;
+}

@@ -183,6 +183,9 @@ void shiftName(char names[3][17]) {
     memcpy(names[1], names[0], 17);
     proc_selfname(names[0], 17);
 }
+struct SubmitTiming {
+    uint64_t start=0,count=0,wait=0,dispatch=0,maxWait=0,maxDispatch=0;
+};
 struct Published {
     bool published=false;
     NativeAdrenoVm *vm=nullptr;
@@ -211,6 +214,8 @@ struct Published {
     uint32_t viewDropWait=0;
     uint64_t displayHoldTicketed=0;
     uint64_t displayHoldSync=0;
+    uint64_t reportInterval=0;
+    SubmitTiming compositor;   /* under g.lock, all WindowServer connections */
 } g;
 }
 /* GPU hangs (msm hangcheck, NativeAdrenoSubmit::hangCheck) and restarts: [0] hangs, [1] restarts, [2] failed restarts, [3] the last hung
@@ -820,6 +825,9 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         /* i e38a0b1eb: a BoFree held the lock up to 38 ms, unwiring and freeing a large BO's pages; they now go after the lock. */
         NativeAdrenoSystemPages freed{};
         const bool freeing=method==NativeAdrenoMethodBoFree;
+        const bool measure=g.reportInterval && method==NativeAdrenoMethodSubmit &&
+            !strncmp(connection->name_,UKE_RENDER_SERVER_NAME,sizeof connection->name_);
+        const uint64_t beforeLock=measure?mach_absolute_time():0;
         lockTimed(lockWait);
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
@@ -839,7 +847,25 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         if(g.submit && g.submit->poisoned())IOLockWakeup(g.lock,&g.displayHoldWait,false);
         spans=native_adreno_bo_memory[1]-spans;
         dispatched=mach_absolute_time();
+        SubmitTiming report{};
+        if(measure && !status) {
+            auto &t=g.compositor;
+            if(!t.start)t.start=locked;
+            const uint64_t wait=locked-beforeLock,work=dispatched-locked;
+            ++t.count;t.wait+=wait;t.dispatch+=work;
+            if(wait>t.maxWait)t.maxWait=wait;
+            if(work>t.maxDispatch)t.maxDispatch=work;
+            if(dispatched-t.start>=g.reportInterval) {
+                report=t;
+                t={};
+            }
+        }
         unlockTimed(lockWait);
+        if(report.count)
+            IOLog("MuyuGpu: WindowServer submits %llu in %u ms: lock mean %u max %u us, dispatch mean %u max %u us\n",
+                  (unsigned long long)report.count,microseconds(report.start,dispatched)/1000,
+                  microseconds(0,report.wait/report.count),microseconds(0,report.maxWait),
+                  microseconds(0,report.dispatch/report.count),microseconds(0,report.maxDispatch));
         const bool taken=offered && !pages.descriptor;
         NativeAdrenoMemory::discardSystem(&pages);
         if(freed.descriptor) {native_adreno_freed_outside=native_adreno_freed_outside+1;NativeAdrenoMemory::discardSystem(&freed);}
@@ -1460,11 +1486,15 @@ static bool displayHoldGpuLost()
 {
     return !g.submit || g.submit->poisoned();
 }
-extern "C" bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out)
+extern "C" bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out,bool watermarkOnly)
 {
     if(!out)return false;
     *out=DisplayHoldSnapshot{};
     if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock || displayHoldGpuLost())return false;
+    if(watermarkOnly) {
+        out->watermark=g.displayHold.watermark();
+        return true;
+    }
     IOLockLock(g.lock);
     *out=g.displayHold.snapshot();
     IOLockUnlock(g.lock);
@@ -1519,6 +1549,9 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
 {
     if(g.published || !vm || !submit || !ring || !clock || !clock->now_us)return kIOReturnBadArgument;
     gpuTraceInit();
+    unsigned displayStatus=0;
+    if(PE_parse_boot_argn("piano-dpu-status",&displayStatus,sizeof displayStatus) && displayStatus)
+        nanoseconds_to_absolutetime(10000000000ull,&g.reportInterval);
     g.lock=IOLockAlloc();
     g.marker_lock=IOLockAlloc();
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;

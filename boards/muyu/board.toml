@@ -60,10 +60,20 @@ width_per_link = 1600
 max_brightness = 4095
 
 [display.backlight]
-# Device-verified on i2c-2@0x11 and i2c-7@0x11.
+# Device-verified on i2c-2@0x11 (qup0_se0, TLMM GPIO 52/53) and i2c-7@0x11 (qup1_se4, TLMM GPIO 176/177).
+# Stock msm_drm.ko ktz_update_status uses KTZ8866 reg 0x08 (0x7f on / 0x3f off) + 11-bit reg 0x04/0x05 (0..2047).
 controller = "ktz8866"
 address = 0x11
 i2c_buses = [2, 7]
+tlmm = 0x0f100000
+i2c_pins = [[52, 53], [176, 177]]
+led_sources = [0, 1, 2, 3, 4, 5]
+min_code = 17
+max_code = 2047
+min_nits = 2.0
+max_nits = 500.0
+codes_per_octave = 228
+default_code = 1400
 
 [display.hidpi]
 vendor_id = 0x610
@@ -518,4 +528,96 @@ sha256 = "fe836ef87eb1ec0d7991503a35d2aebd66b9a3e42e2c392a2c27603e1f5adc1d"
 name = "qdss_trace_config_v2.cfg"
 size = 4939
 sha256 = "c988785abef4d29a4524691f11b2a28c1ac1635574ca9632a5c1095334559f2b"
+
+[usb.repeater]
+# Verified from live-fdt.dts pm7550ba@7 eusb2-repeater@fd00 qcom,param-override-seq-host.
+tuning = [
+  [0x50, 0x00], [0x51, 0x08], [0x52, 0x05], [0x53, 0x07],
+  [0x54, 0x02], [0x55, 0x01], [0x56, 0x00], [0x57, 0x06],
+  [0x58, 0x02], [0x59, 0x00], [0x5a, 0x03], [0x5b, 0x02],
+]
+
+[usb.host]
+# Verified from live-fdt.dts: wcd939x_i2c@e on qupv3_se0_i2c@a80000, usb3phy_portselect gpio122.
+sbu_mux = "qcom,wcd939x-usbss"
+sbu_i2c_bus = 2
+sbu_i2c_address = 0x0e
+orientation_gpio = 122
+# PMK8550 SDAM2 ([boot.uefi] sdam_ppid = 0x071): 4-byte host hand-off trace at 0x72..0x75
+# (free window between reset cause 0x66 and stock alarm_log 0x76).
+trace_sdam_offset = 0x72
+pon_log_ppids = [0x074, 0x075]
+
+[power]
+# Verified from live-fdt.dts (qcom,pmic_glink, pm7550ba@7, smb1393@34/@35) and dumpsys-battery.txt.
+glink_channel = "PMIC_RTR_ADSP_APPS"
+protection_domain = "msm/adsp/charger_pd"
+pmic = "pm7550ba"
+pmic_sid = 7
+charge_pumps = ["smb1393@34", "smb1393@35"]
+shutdown_mv = 3150
+max_charge_ma = 12300
+technology = "Li-poly"
+design_mah_nominal = 8850
+
+[audio]
+# Verified from live-fdt.dts, stock gpr_send_pkt trace, OS4.0.4.0 aw882xx_acf.bin, and slottest2/muyu-audio=62.
+glink_channel = "adsp_apps"
+backend = "LPAIF_VA"
+lpaif_type = 3
+intf_idx = 0
+sync_mode = 0
+data_delay = 1
+sample_rate = 48000
+tdm_slots = 4
+slot_width = 32
+smmu_base = 0x15000000
+smmu_size = 0x100000
+smmu_sids = [0x1001, 0x1081, 0x1061]
+lpi_tlmm_base = 0x06e86000
+lpi_gpios = [6, 7, 8, 9]
+i2c_sda_gpio = 44
+i2c_scl_gpio = 45
+amp_model = "aw88261"
+amp_chip_id = 0x2113
+amp_addresses = [0x34, 0x35, 0x36, 0x37]
+amp_reset_gpios = [30, 149, 123, 124]
+amp_irq_gpios = [47, 69, 31, 129]
+landscape_slot_positions = ["bottom-left", "top-right", "top-left", "bottom-right"]
+default_atten = 0x60
+min_atten = 0x40
+max_atten = 0x180
+volume_floor_db = -42
+
+[audio.capture]
+# Verified from OS4.0.4.0 live-fdt.dts, /sys/class/regulator, and wcd939x/lpass_cdc module disassembly.
+channels = 2
+tx_master = 0x06d30000
+rx_master = 0x06ad0000
+tx_macro = 0x06ae0000
+rx_macro = 0x06ac0000
+va_macro = 0x06d44000
+lpi = 0x06e80000
+tx_clock_pin = 0
+tx_data_pins = [1, 2, 14]
+rx_clock_pin = 3
+rx_data_pins = [4, 5]
+lpi_reset_pin = 12
+tx_uid = 3
+rx_uid = 4
+manufacturer = 0x0217
+part = 0x010e
+tx_dout_ports = 1
+tx_port_mapping = [2, 2, 3, 4]
+tx_sample_interval = [0, 1, 1, 3, 3]
+tx_offset1 = [0, 0, 0, 1, 1]
+tx_offset2 = [0, 0, 0, 0, 0]
+tx_lane = [255, 1, 2, 0, 0]
+micbias_mv = 2750
+adc_gain = 12
+decimator_gain_db = 24
+paths = [[1, 1, 1, 0], [5, 4, 4, 1]]
+supply_names = ["bobb1", "ldob7"]
+supply_mv = [0, 1800]
+ldo_ppids = [0x1e4, 0x1c7]
 

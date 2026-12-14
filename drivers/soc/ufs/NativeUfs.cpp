@@ -2919,7 +2919,7 @@ bool NativeUfs::startRoot (IOService *provider)
 #if NATIVE_UFS_DATA_WRITES
   unsigned nvramLog = 0;
   if (PE_parse_boot_argn ("piano-nvram-log", &nvramLog, sizeof (nvramLog)) && nvramLog == 1 &&
-      storeMode () == 2 && gAllowedLog.first) {
+      gAllowedLog.first) {
     thread_t logThread = nullptr;
     if (kernel_thread_start (nvramLogThread, nullptr, &logThread) == KERN_SUCCESS) {
       thread_deallocate (logThread);

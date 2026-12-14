@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Portable policy state machine for Xiaomi Pad 7 Pro (muyu) power-key / display-blank / sleep coordination.
+// No kernel headers: unit-tested directly on host under ASan + UBSan.
+#ifndef PIANO_POLICY_POLICY_H
+#define PIANO_POLICY_POLICY_H
+
+#include <stdint.h>
+
+namespace pianopolicy {
+
+enum class Screen : uint8_t { unknown, on, off };
+enum class Power : uint8_t { unknown, battery, external };
+enum class Key : uint8_t { passThrough, sleep, wakeDisplay, blankDisplay, unblankDisplay };
+
+constexpr uint32_t kWakePowerKey = 1u;
+constexpr uint32_t kSleepNow = 1u << 0;
+constexpr uint32_t kLongPressMs = 1500u;
+
+struct Config {
+  bool act = false;             // piano-policy=2 (1: log decisions only)
+  bool powerKey = true;         // piano-policy-powerkey=1
+  bool blankOnNoSleep = true;   // piano-policy-blank=1: toggle backlight + touch blank when !sleepOn
+};
+
+struct Inputs {
+  Screen screen = Screen::unknown;
+  Power power = Power::unknown;
+  bool sleepOn = false;
+  uint32_t wakeMask = 0u;
+  bool blanked = false;
+};
+
+enum class Kind : uint8_t { root, userActive, backlightBlank, touchBlank };
+
+struct Action {
+  Kind kind;
+  uint32_t value;
+  const char *why;
+};
+
+struct Actions {
+  static constexpr unsigned kMax = 8u;
+  Action a[kMax]{};
+  unsigned n = 0u;
+
+  void add(Kind k, uint32_t v, const char *why)
+  {
+    if (n < kMax) a[n++] = Action{k, v, why};
+  }
+};
+
+class Engine {
+ public:
+  explicit Engine(const Config &c) : c_(c) {}
+  const Config &config() const { return c_; }
+
+  Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
+  {
+    out.n = 0u;
+    if (!c_.act) {
+      *why = "piano-policy=1: decisions only";
+      return Key::passThrough;
+    }
+    if (!c_.powerKey) {
+      *why = "piano-policy-powerkey=0";
+      return Key::passThrough;
+    }
+    if (heldMs >= kLongPressMs) {
+      *why = "long press stays macOS's";
+      return Key::passThrough;
+    }
+    if (in.screen == Screen::off) {
+      if (in.blanked) {
+        out.add(Kind::backlightBlank, 0u, "display wake");
+        out.add(Kind::touchBlank, 0u, "display wake");
+      }
+      out.add(Kind::userActive, 0u, "power key");
+      *why = "display is off: wake it";
+      return Key::wakeDisplay;
+    }
+    if (in.sleepOn) {
+      out.add(Kind::root, kSleepNow, "power key");
+      *why = in.screen == Screen::on ? "display on, system sleep on: sleep now"
+                                     : "display state unknown, system sleep on: sleep now";
+      return Key::sleep;
+    }
+    if (c_.blankOnNoSleep) {
+      if (in.blanked) {
+        out.add(Kind::backlightBlank, 0u, "power key unblank");
+        out.add(Kind::touchBlank, 0u, "power key unblank");
+        out.add(Kind::userActive, 0u, "power key unblank");
+        *why = "sleep disabled, unblanking backlight and touch";
+        return Key::unblankDisplay;
+      }
+      out.add(Kind::backlightBlank, 1u, "power key blank");
+      out.add(Kind::touchBlank, 1u, "power key blank");
+      *why = "sleep disabled, blanking backlight and touch";
+      return Key::blankDisplay;
+    }
+    *why = "no system sleep and blanking disabled: macOS's own power key";
+    return Key::passThrough;
+  }
+
+ private:
+  Config c_;
+};
+
+// Parse machdep.piano_sleep string ("on; state 1, ..., wake mask 0x13, ..." or "off; ...").
+inline void parseSleep(const char *s, bool *on, uint32_t *mask)
+{
+  *on = false;
+  *mask = 0u;
+  if (!s) return;
+  *on = s[0] == 'o' && s[1] == 'n' && s[2] == ';';
+  static const char kKey[] = "wake mask ";
+  for (const char *p = s; *p; ++p) {
+    unsigned i = 0u;
+    while (kKey[i] && p[i] == kKey[i]) ++i;
+    if (kKey[i]) continue;
+    p += i;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    uint32_t v = 0u;
+    for (;; ++p) {
+      const char ch = *p;
+      const int d = (ch >= '0' && ch <= '9')   ? (ch - '0')
+                    : (ch >= 'a' && ch <= 'f') ? (ch - 'a' + 10)
+                    : (ch >= 'A' && ch <= 'F') ? (ch - 'A' + 10)
+                                               : -1;
+      if (d < 0) break;
+      if (v > UINT32_MAX / 16u) return;
+      v = v * 16u + uint32_t(d);
+    }
+    if (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\n') return;
+    *mask = v;
+    return;
+  }
+}
+
+enum class SleepSource : uint8_t { kernel, bootArgs, absent, unreadable };
+constexpr int kErrPerm = 1, kErrNoEnt = 2;
+
+inline SleepSource resolveSleep(int err, const char *s, uint32_t argSleep, uint32_t argWake, bool *on, uint32_t *mask)
+{
+  if (err == 0) {
+    parseSleep(s, on, mask);
+    return SleepSource::kernel;
+  }
+  parseSleep(nullptr, on, mask);
+  if (err == kErrNoEnt) return SleepSource::absent;
+  if (err != kErrPerm) return SleepSource::unreadable;
+  *on = argSleep == 1u;
+  *mask = *on ? argWake : kWakePowerKey;
+  return SleepSource::bootArgs;
+}
+
+inline const char *screenName(Screen s) { return s == Screen::on ? "on" : s == Screen::off ? "off" : "unknown"; }
+inline const char *powerName(Power p)
+{
+  return p == Power::external ? "external power" : p == Power::battery ? "battery" : "unknown";
+}
+inline const char *keyName(Key k)
+{
+  switch (k) {
+    case Key::passThrough: return "passThrough";
+    case Key::sleep: return "sleep";
+    case Key::wakeDisplay: return "wakeDisplay";
+    case Key::blankDisplay: return "blankDisplay";
+    case Key::unblankDisplay: return "unblankDisplay";
+  }
+  return "?";
+}
+
+}  // namespace pianopolicy
+#endif

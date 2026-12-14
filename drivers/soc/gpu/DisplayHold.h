@@ -38,6 +38,25 @@ struct DisplayHoldSnapshot {
   DisplayHoldFence fences[kDisplayHoldMaxRings];
 };
 
+// Optional third argument to native-adreno-fences. The GPU owns this permanent
+// wait channel. Sample it before reading retirement, then check again after
+// enqueuing the waiter. Only a fresh fence read can authorize scanout.
+struct DisplayFenceSignal {
+  volatile uint32_t *sequence = nullptr;
+  uint32_t seen = 0;
+
+  void sample(volatile uint32_t *channel)
+  {
+    sequence = channel;
+    seen = channel ? __atomic_load_n(channel, __ATOMIC_ACQUIRE) : 0;
+  }
+
+  bool changed() const
+  {
+    return sequence && __atomic_load_n(sequence, __ATOMIC_ACQUIRE) != seen;
+  }
+};
+
 struct DisplayHoldWaitResult {
   uint64_t watermark;
   uint32_t fenceCount;
@@ -79,6 +98,11 @@ struct DisplayHoldTracker {
   EndedEntry ended[kDisplayHoldEndedHistory]{};
   uint32_t endedCursor = 0;
 
+  // Writers hold the submission lock. The display work loop needs only the
+  // highest active ticket. The worker still collects fences under the lock.
+  uint64_t publishedWatermark = 0;
+  uint64_t watermark() const { return __atomic_load_n(&publishedWatermark, __ATOMIC_ACQUIRE); }
+
   void noteSubmit(int32_t pid, uint32_t ring, uint64_t seqno)
   {
     if (!seqno || ring >= kDisplayHoldMaxRings) return;
@@ -100,6 +124,7 @@ struct DisplayHoldTracker {
     uint64_t ticket = nextTicket++;
     if (!ticket) ticket = nextTicket++;
     slots[slotCount++] = Slot{ticket, owner, pid};
+    publishWatermark();
     return ticket;
   }
 
@@ -120,12 +145,15 @@ struct DisplayHoldTracker {
       ended[endedCursor] = rec;
       endedCursor = (endedCursor + 1) % kDisplayHoldEndedHistory;
     }
+    publishWatermark();
     return true;
   }
 
   bool abandon(const void *owner, uint64_t ticket)
   {
-    return ticket && removeSlot(owner, ticket);
+    if (!ticket || !removeSlot(owner, ticket)) return false;
+    publishWatermark();
+    return true;
   }
 
   uint32_t releaseOwner(const void *owner)
@@ -142,6 +170,7 @@ struct DisplayHoldTracker {
         ++i;
       }
     }
+    if (removed) publishWatermark();
     return removed;
   }
 
@@ -180,16 +209,23 @@ struct DisplayHoldTracker {
   DisplayHoldSnapshot snapshot() const
   {
     DisplayHoldSnapshot s{};
-    uint64_t wm = 0;
-    for (uint32_t i = 0; i < slotCount; ++i)
-      if (slots[i].ticket > wm) wm = slots[i].ticket;
-    s.watermark = wm;
+    s.watermark = activeWatermark();
     s.activeCount = slotCount;
-    if (wm) collectFences(wm, s.fences, &s.fenceCount);
+    if (s.watermark) collectFences(s.watermark, s.fences, &s.fenceCount);
     return s;
   }
 
 private:
+  uint64_t activeWatermark() const
+  {
+    uint64_t wm = 0;
+    for (uint32_t i = 0; i < slotCount; ++i)
+      if (slots[i].ticket > wm) wm = slots[i].ticket;
+    return wm;
+  }
+
+  void publishWatermark() { __atomic_store_n(&publishedWatermark, activeWatermark(), __ATOMIC_RELEASE); }
+
   bool removeSlot(const void *owner, uint64_t ticket)
   {
     for (uint32_t i = 0; i < slotCount; ++i) {

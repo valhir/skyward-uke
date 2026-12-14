@@ -2,7 +2,7 @@
 // MuyuTouch: native macOS 27.3 direct multi-touch driver for Xiaomi Pad 7 Pro (muyu, SM8635 cliffs, NT36532E).
 //
 // Hardware bring-up sequence follows muyu-verified NativeNovatekTouch (UniXNU-muyu-17-build):
-//   GCC wrap0 vote + SE4 RCG with CMD_ROOT_EN (BIT 1) -> TLMM GPIO16..19 = 0x184 (qup0_se4) ->
+//   GCC wrap0 vote + SE4 RCG with CMD_ROOT_EN (BIT 1) -> TLMM GPIO16..19 = 0x84 (qup0_se4) ->
 //   apps-SMMU SID 0xa3 bypass (guarded by Sm8750AppsSmmuGuard) + SE DMA ->
 //   GENI SPI at 400 kHz with manual SPI_CS_ASSERT(8)/SPI_CS_DEASSERT(9) ->
 //   nvt_identify -> host firmware download (with cascade-map retry) -> nvt_get_fw_info ->
@@ -17,6 +17,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <kern/clock.h>
@@ -38,19 +39,62 @@ extern const uint32_t native_touch_firmware_size;
 }
 
 #include "SmmuStream.h"
+#include "TouchHelpers.h"
 #include "TouchNative.h"
 #include "TouchScreenHid.h"
 
+using namespace muyutouch;
+
 namespace {
 
-using namespace pianotouch;
-
-constexpr uint32_t kSpiCsAssert = 8u;
-constexpr uint32_t kSpiCsDeassert = 9u;
 constexpr size_t kDmaBytes = 64 * 1024;
 constexpr uint64_t kAppsSmmuBase = 0x15000000ULL;
 constexpr uint64_t kAppsSmmuSize = 0x100000ULL;
 constexpr uint16_t kQupSmmuSid = 0xa3;
+constexpr uint32_t kSmmuLockTag = 0x54434830u;   // 'TCH0'
+constexpr uint64_t kGpuPerfThrottleNs = 8000000ULL;
+constexpr uint64_t kGpuLookupRetryNs = 1000000000ULL;
+constexpr uint64_t kActiveHoldWindowMs = 1000ULL;
+constexpr uint64_t kLiveStatsIntervalMs = 1000ULL;
+constexpr unsigned kActivePollMs = 2u;
+constexpr unsigned kIdlePollMs = 6u;
+constexpr unsigned kErrorPollMs = 10u;
+constexpr unsigned kWakeRetryMs = 50u;
+constexpr unsigned kPeriodicLogFrames = 3000u;
+constexpr unsigned kClockFallbackDlPeeks = 600u;
+constexpr unsigned kClockFallbackIdPeeks = 1200u;
+constexpr const char *kDisplayPowerKey = "piano-display-power";
+constexpr const char *kDisplayPowerMessagesKey = "piano-display-power-messages";
+
+enum class CacheOp { Clean, CleanInvalidate, Invalidate };
+
+struct GccVoteGuard {
+    bool held = false;
+
+    explicit GccVoteGuard(uint32_t tag)
+    {
+        for (uint32_t i = 0; i < 5000u; ++i) {
+            uint32_t expected = 0u;
+            if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &expected, tag, false,
+                                              __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                held = true;
+                return;
+            }
+            IODelay(10u);
+        }
+    }
+
+    ~GccVoteGuard()
+    {
+        if (held) {
+            __atomic_store_n(&sm8750_gcc_vote_owner, 0u, __ATOMIC_RELEASE);
+            held = false;
+        }
+    }
+
+    GccVoteGuard(const GccVoteGuard &) = delete;
+    GccVoteGuard &operator=(const GccVoteGuard &) = delete;
+};
 
 struct Region {
     IOMemoryMap *keep = nullptr;
@@ -62,10 +106,14 @@ bool mapRegion(uint64_t phys, uint64_t length, Region &region)
     region.keep = nullptr;
     region.va = 0;
     IODeviceMemory *memory = IODeviceMemory::withRange(phys, length);
-    if (!memory) return false;
+    if (!memory) {
+        return false;
+    }
     region.keep = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
     memory->release();
-    if (region.keep) region.va = static_cast<uintptr_t>(region.keep->getVirtualAddress());
+    if (region.keep) {
+        region.va = static_cast<uintptr_t>(region.keep->getVirtualAddress());
+    }
     return region.va != 0;
 }
 
@@ -78,22 +126,36 @@ void unmapRegion(Region &region)
     region.va = 0;
 }
 
-uint32_t rd32(uintptr_t base, uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); }
+uint32_t rd32(uintptr_t base, uint32_t reg)
+{
+    return *reinterpret_cast<volatile uint32_t *>(base + reg);
+}
+
 void wr32(uintptr_t base, uint32_t reg, uint32_t value)
 {
     *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-uint32_t ioRd(void *ctx, uint32_t reg) { return rd32(reinterpret_cast<uintptr_t>(ctx), reg); }
-void ioWr(void *ctx, uint32_t reg, uint32_t value) { wr32(reinterpret_cast<uintptr_t>(ctx), reg, value); }
+uint32_t ioRd(void *ctx, uint32_t reg)
+{
+    return rd32(reinterpret_cast<uintptr_t>(ctx), reg);
+}
+
+void ioWr(void *ctx, uint32_t reg, uint32_t value)
+{
+    wr32(reinterpret_cast<uintptr_t>(ctx), reg, value);
+}
+
 void ioDelayUs(void *, unsigned us)
 {
     if (us > 50u) {
         IODelay(us);
         return;
     }
-    uint64_t freq = 0, start = 0, now = 0;
+    uint64_t freq = 0;
+    uint64_t start = 0;
+    uint64_t now = 0;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(start));
     const uint64_t ticks = ((freq ? freq : 19200000ULL) * us) / 1000000ULL + 1ULL;
@@ -101,6 +163,7 @@ void ioDelayUs(void *, unsigned us)
         __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
     } while (now - start < ticks);
 }
+
 void smmuWr32(uintptr_t base, uint32_t off, uint32_t value)
 {
     // Qualcomm Gunyah EL2 traps apps-SMMU MMIO and rejects stores from wzr.
@@ -108,7 +171,7 @@ void smmuWr32(uintptr_t base, uint32_t off, uint32_t value)
     __asm__ volatile("str %w0, [%1]\n\tdsb sy" :: "r"(v), "r"(base + off) : "memory");
 }
 
-void cacheRange(void *p, size_t len, int op)
+void cacheRange(void *p, size_t len, CacheOp op)
 {
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -116,37 +179,30 @@ void cacheRange(void *p, size_t len, int op)
     uintptr_t at = reinterpret_cast<uintptr_t>(p) & ~(line - 1);
     const uintptr_t end = reinterpret_cast<uintptr_t>(p) + len;
     for (; at < end; at += line) {
-        if (op == 0) __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
-        else if (op == 1) __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
-        else __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
+        if (op == CacheOp::Clean) {
+            __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+        } else if (op == CacheOp::CleanInvalidate) {
+            __asm__ volatile("dc civac, %0" :: "r"(at) : "memory");
+        } else {
+            __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
+        }
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
-void dmaClean(void *, void *p, size_t len) { cacheRange(p, len, 0); }
-void dmaCleanInval(void *, void *p, size_t len) { cacheRange(p, len, 1); }
-void dmaInval(void *, void *p, size_t len) { cacheRange(p, len, 2); }
 
-int csCommand(uintptr_t se, uint32_t opcode)
+void dmaClean(void *, void *p, size_t len)
 {
-    // Wait briefly if a prior M_CMD is still winding down.
-    for (unsigned wait = 0; wait < 2000u && (rd32(se, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE); ++wait)
-        ioDelayUs(nullptr, 5u);
-    if (rd32(se, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE) return -2;
-    wr32(se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
-    wr32(se, SE_GENI_M_CMD0, opcode << GENI_M_OPCODE_SHIFT);
-    for (unsigned poll = 0; poll < 2000u; ++poll) {
-        const uint32_t status = rd32(se, SE_GENI_M_IRQ_STATUS);
-        if (status & GENI_M_ERRORS) {
-            wr32(se, SE_GENI_M_IRQ_CLEAR, status);
-            return -3;
-        }
-        if ((status & GENI_M_CMD_DONE) && !(rd32(se, SE_GENI_STATUS) & GENI_STATUS_M_ACTIVE)) {
-            wr32(se, SE_GENI_M_IRQ_CLEAR, status);
-            return 0;
-        }
-        ioDelayUs(nullptr, 5u);
-    }
-    return -1;
+    cacheRange(p, len, CacheOp::Clean);
+}
+
+void dmaCleanInval(void *, void *p, size_t len)
+{
+    cacheRange(p, len, CacheOp::CleanInvalidate);
+}
+
+void dmaInval(void *, void *p, size_t len)
+{
+    cacheRange(p, len, CacheOp::Invalidate);
 }
 
 struct CsBus {
@@ -157,13 +213,27 @@ struct CsBus {
 int csBusXfer(void *ctx, const uint8_t *out, uint8_t *in, size_t len)
 {
     CsBus *bus = static_cast<CsBus *>(ctx);
-    if (csCommand(bus->se, kSpiCsAssert)) return -1;
+    auto rd = [bus](uint32_t reg) {
+        return rd32(bus->se, reg);
+    };
+    auto wr = [bus](uint32_t reg, uint32_t value) {
+        wr32(bus->se, reg, value);
+    };
+    auto delay = [](unsigned us) {
+        ioDelayUs(nullptr, us);
+    };
+    if (geniCsCommand(rd, wr, delay, kSpiCsAssert) != CsResult::Ok) {
+        return -1;
+    }
     const int rc = geni_spi_transfer(bus->spi, out, in, len, 1);
-    const int deRc = csCommand(bus->se, kSpiCsDeassert);
-    return (rc || deRc) ? -1 : 0;
+    const CsResult deRc = geniCsCommand(rd, wr, delay, kSpiCsDeassert);
+    return (rc || deRc != CsResult::Ok) ? -1 : 0;
 }
 
-void busDelayMs(void *, unsigned ms) { IOSleep(ms); }
+void busDelayMs(void *, unsigned ms)
+{
+    IOSleep(ms);
+}
 
 uint32_t bootArgU32(const char *name, uint32_t fallback)
 {
@@ -171,21 +241,74 @@ uint32_t bootArgU32(const char *name, uint32_t fallback)
     return PE_parse_boot_argn(name, &value, sizeof(value)) ? value : fallback;
 }
 
+uint64_t nowNs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+uint64_t nowMs()
+{
+    return nowNs() / 1000000ULL;
+}
+
+bool isFakeDisplay(IOService *svc)
+{
+    OSObject *roleObj = svc ? svc->copyProperty("NativeGopDisplayRole") : nullptr;
+    const OSString *role = OSDynamicCast(OSString, roleObj);
+    const bool fake = role && role->isEqualTo("piano-dp-fake");
+    OSSafeReleaseNULL(roleObj);
+    return fake;
+}
+
+bool isMarkedDisplay(IOService *svc)
+{
+    OSObject *obj = svc ? svc->copyProperty(kDisplayPowerMessagesKey) : nullptr;
+    const OSBoolean *b = OSDynamicCast(OSBoolean, obj);
+    const bool marked = b && b->isTrue();
+    OSSafeReleaseNULL(obj);
+    return marked;
+}
+
+int readDisplayPower(IOService *svc)
+{
+    if (!svc) {
+        return static_cast<int>(DisplayPowerState::Unknown);
+    }
+    OSObject *obj = svc->copyProperty(kDisplayPowerKey);
+    int state = static_cast<int>(DisplayPowerState::Unknown);
+    if (const OSBoolean *b = OSDynamicCast(OSBoolean, obj)) {
+        state = b->isTrue() ? static_cast<int>(DisplayPowerState::On) : static_cast<int>(DisplayPowerState::Off);
+    } else if (const OSNumber *n = OSDynamicCast(OSNumber, obj)) {
+        state = n->unsigned32BitValue() ? static_cast<int>(DisplayPowerState::On)
+                                        : static_cast<int>(DisplayPowerState::Off);
+    }
+    OSSafeReleaseNULL(obj);
+    return state;
+}
+
 bool panelDisplayUuid(char *out, size_t size)
 {
     bool found = false;
     OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
-    if (!match) return false;
+    if (!match) {
+        return false;
+    }
     if (OSIterator *it = IOService::getMatchingServices(match)) {
         while (OSObject *o = it->getNextObject()) {
             IOService *svc = OSDynamicCast(IOService, o);
-            if (!svc) continue;
-            const OSString *role = OSDynamicCast(OSString, svc->getProperty("NativeGopDisplayRole"));
-            if (role && role->isEqualTo("piano-dp-fake")) continue;
-            const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
+            if (!svc || isFakeDisplay(svc)) {
+                continue;
+            }
+            OSObject *uuidObj = svc->copyProperty("IOMFBUUID");
+            const OSString *u = OSDynamicCast(OSString, uuidObj);
             if (u && screenUuidValid(u->getCStringNoCopy())) {
                 strlcpy(out, u->getCStringNoCopy(), size);
                 found = true;
+            }
+            OSSafeReleaseNULL(uuidObj);
+            if (found) {
                 break;
             }
         }
@@ -204,19 +327,46 @@ class MuyuTouchScreenHID : public IOHIDDevice {
 public:
     IOReturn newReportDescriptor(IOMemoryDescriptor **d) const override
     {
-        *d = IOBufferMemoryDescriptor::withBytes(pianotouch::kScreenDescriptor.bytes,
-                                                 pianotouch::kScreenDescriptor.length, kIODirectionNone);
+        *d = IOBufferMemoryDescriptor::withBytes(kScreenDescriptor.bytes,
+                                                 kScreenDescriptor.length, kIODirectionNone);
         return *d ? kIOReturnSuccess : kIOReturnNoMemory;
     }
-    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
-    OSString *newManufacturerString() const override { return OSString::withCString("Xiaomi"); }
-    OSString *newProductString() const override { return OSString::withCString("NT36532E Touch Screen"); }
-    OSString *newSerialNumberString() const override { return OSString::withCString("MuyuTouchScreen"); }
-    OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(pianotouch::kScreenVendorId, 32); }
-    OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(pianotouch::kScreenProductId, 32); }
-    OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(pianotouch::kScreenLocationId, 32); }
-    OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(pianotouch::kPageDigitizer, 32); }
-    OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(pianotouch::kUsageTouchScreen, 32); }
+    OSString *newTransportString() const override
+    {
+        return OSString::withCString("SPI");
+    }
+    OSString *newManufacturerString() const override
+    {
+        return OSString::withCString("Xiaomi");
+    }
+    OSString *newProductString() const override
+    {
+        return OSString::withCString("NT36532E Touch Screen");
+    }
+    OSString *newSerialNumberString() const override
+    {
+        return OSString::withCString("MuyuTouchScreen");
+    }
+    OSNumber *newVendorIDNumber() const override
+    {
+        return OSNumber::withNumber(kScreenVendorId, 32);
+    }
+    OSNumber *newProductIDNumber() const override
+    {
+        return OSNumber::withNumber(kScreenProductId, 32);
+    }
+    OSNumber *newLocationIDNumber() const override
+    {
+        return OSNumber::withNumber(kScreenLocationId, 32);
+    }
+    OSNumber *newPrimaryUsagePageNumber() const override
+    {
+        return OSNumber::withNumber(kPageDigitizer, 32);
+    }
+    OSNumber *newPrimaryUsageNumber() const override
+    {
+        return OSNumber::withNumber(kUsageTouchScreen, 32);
+    }
 };
 
 OSDefineMetaClassAndStructors(MuyuTouchScreenHID, IOHIDDevice)
@@ -229,24 +379,69 @@ public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
     void free() override;
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                  void *param3, void *param4) override;
 
 private:
+    struct PumpStats {
+        unsigned frames = 0;
+        unsigned peeks = 0;
+        unsigned badHdr = 0;
+        unsigned errors = 0;
+        unsigned loggedTouches = 0;
+        unsigned lastLog = 0;
+        unsigned lastType = 0;
+        unsigned fallbackStep = 0;
+        int lastMn = 0;
+        int lastMx = 0;
+        int peakDmin = 0;
+        int peakDmax = 0;
+        int lastX = -1;
+        int lastY = -1;
+        uint64_t nextPropMs = 0;
+        char lastLive[192] = {};
+    };
+
     static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
+    static bool displayServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
+    static IOReturn displayInterestHandler(void *target, void *refCon, UInt32 type,
+                                           IOService *provider, void *arg, vm_size_t argSize);
     static void workerEntry(void *self, wait_result_t);
+
+    void adoptDisplay(IOService *service);
+    void updateDisplayPower(int next);
+    bool isDisplayOff() const;
+    void wakePowerWaiters();
     bool publishNative(const char *uuid);
-    void deliverNative(const pianotouch::NativeOut &o);
+    void unpublishNative();
+    void deliverNative(const NativeOut &o);
+    void cancelActiveTouches();
     void notifyGpuInput();
     bool clockOn();
     bool setPads();
     bool armDma();
     bool openBus();
+    bool initChip();
     bool bringUp();
+    bool reinitHardware();
+    void publishLiveStats(PumpStats &st, uint64_t now);
+    void handleBadHeader(const uint8_t *header, PumpStats &st);
+    void handlePumpFault(RecoveryPolicy &recovery, uint64_t now, unsigned frames, const char *reason,
+                         unsigned &lastCounter, uint64_t &lastFrameNs);
+    bool parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastCounter, uint64_t &lastFrameNs);
+    bool dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs, PumpStats &st);
     void pump();
     void worker();
 
-    Region gccMapped{}, tlmmMapped{}, qupMapped{}, smmuMapped{};
-    uintptr_t se = 0, wrapper = 0;
+    Region gccMapped{};
+    Region tlmmMapped{};
+    Region qupMapped{};
+    Region smmuMapped{};
+    uintptr_t se = 0;
+    uintptr_t wrapper = 0;
     IOBufferMemoryDescriptor *dmaMemory = nullptr;
+    bool dmaPrepared = false;
     uint8_t *dmaVirt = nullptr;
     uint64_t dmaPhys = 0;
 
@@ -259,15 +454,28 @@ private:
     uint8_t *rx = nullptr;
 
     IOLock *screenLock = nullptr;
+    IOLock *displayLock = nullptr;
+    IOLock *powerLock = nullptr;
     MuyuTouchScreenHID *screen = nullptr;
     IONotifier *eventPublished = nullptr;
+    IONotifier *displayPublished = nullptr;
+    IONotifier *displayInterest = nullptr;
+    IOService *displaySvc = nullptr;
+    uint32_t displayMarked = 0;
+    int displayPower = static_cast<int>(DisplayPowerState::Unknown);
+    uint32_t policyBlank = 0;
+    uint32_t needWakeCheck = 0;
+
     IOService *gpuPerfSvc = nullptr;
     const OSSymbol *gpuPerfSym = nullptr;
-    uint64_t gpuPerfLastNs = 0, gpuPerfLookupNs = 0;
-    pianotouch::NativeRouter nativeRouter{};
+    uint64_t gpuPerfLastNs = 0;
+    uint64_t gpuPerfLookupNs = 0;
+    NativeRouter nativeRouter{};
     uint32_t rotMode = 0;
-    volatile uint32_t quit = 0, running = 0;
-    volatile uint32_t nativeSent = 0, nativeErrors = 0;
+    uint32_t quit = 0;
+    uint32_t running = 0;
+    uint32_t nativeSent = 0;
+    uint32_t nativeErrors = 0;
     char statusText[160] = "init";
     void noteStatus(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
@@ -284,38 +492,151 @@ void MuyuTouchHID::noteStatus(const char *fmt, ...)
     IOLog("MuyuTouch: %s\n", statusText);
 }
 
+bool MuyuTouchHID::isDisplayOff() const
+{
+    return __atomic_load_n(&displayPower, __ATOMIC_ACQUIRE) == static_cast<int>(DisplayPowerState::Off) ||
+           __atomic_load_n(&policyBlank, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void MuyuTouchHID::updateDisplayPower(int next)
+{
+    const uint32_t prevBlank =
+        (next == static_cast<int>(DisplayPowerState::On)) ? __atomic_exchange_n(&policyBlank, 0u, __ATOMIC_ACQ_REL) : 0u;
+    const int prev = __atomic_exchange_n(&displayPower, next, __ATOMIC_ACQ_REL);
+    if (prev != next || prevBlank != 0u) {
+        if (next == static_cast<int>(DisplayPowerState::On) &&
+            (prev == static_cast<int>(DisplayPowerState::Off) || prevBlank != 0u)) {
+            __atomic_store_n(&needWakeCheck, 1u, __ATOMIC_RELEASE);
+        }
+        wakePowerWaiters();
+    }
+}
+
+IOReturn MuyuTouchHID::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                            void *param3, void *param4)
+{
+    if (functionName && functionName->isEqualTo("MuyuTouchBlank")) {
+        const uint32_t blank = param1 != nullptr ? 1u : 0u;
+        const uint32_t prev = __atomic_exchange_n(&policyBlank, blank, __ATOMIC_ACQ_REL);
+        if (prev != blank) {
+            if (!blank) {
+                __atomic_store_n(&needWakeCheck, 1u, __ATOMIC_RELEASE);
+            }
+            wakePowerWaiters();
+            IOLog("MuyuTouch: policy blank %u\n", blank);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+void MuyuTouchHID::wakePowerWaiters()
+{
+    if (!powerLock) {
+        return;
+    }
+    IOLockLock(powerLock);
+    IOLockWakeup(powerLock, &displayPower, false);
+    IOLockUnlock(powerLock);
+}
+
 bool MuyuTouchHID::eventServicePublished(void *target, void *, IOService *service, IONotifier *)
 {
     auto *self = static_cast<MuyuTouchHID *>(target);
     for (IOService *provider = service->getProvider(); provider; provider = provider->getProvider()) {
         if (OSDynamicCast(MuyuTouchScreenHID, provider)) {
             auto flag = [service](const char *key) {
-                const OSObject *o = service->getProperty(key);
-                return o == kOSBooleanTrue ? 1 : o == kOSBooleanFalse ? 0 : -1;
+                OSObject *o = service->copyProperty(key);
+                const int val = (o == kOSBooleanTrue) ? 1 : (o == kOSBooleanFalse) ? 0 : -1;
+                OSSafeReleaseNULL(o);
+                return val;
             };
             const char *driver = service->getMetaClass()->getClassName();
             const int dispInt = flag("DisplayIntegrated");
             const int builtIn = flag("Built-In");
-            const OSDictionary *dig = OSDynamicCast(OSDictionary, service->getProperty("Digitizer"));
+
+            OSObject *digObj = service->copyProperty("Digitizer");
+            const OSDictionary *dig = OSDynamicCast(OSDictionary, digObj);
             const OSObject *cd = dig ? dig->getObject("collectionDispatch") : nullptr;
-            const int coll = cd == kOSBooleanTrue ? 1 : cd == kOSBooleanFalse ? 0 : -1;
-            const OSNumber *pg = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsagePage"));
-            const OSNumber *us = OSDynamicCast(OSNumber, service->getProperty("PrimaryUsage"));
+            const int coll = (cd == kOSBooleanTrue) ? 1 : (cd == kOSBooleanFalse) ? 0 : -1;
+            OSSafeReleaseNULL(digObj);
+
+            OSObject *pgObj = service->copyProperty("PrimaryUsagePage");
+            const OSNumber *pg = OSDynamicCast(OSNumber, pgObj);
+            const uint32_t usagePage = pg ? pg->unsigned32BitValue() : 0u;
+            OSSafeReleaseNULL(pgObj);
+
+            OSObject *usObj = service->copyProperty("PrimaryUsage");
+            const OSNumber *us = OSDynamicCast(OSNumber, usObj);
+            const uint32_t usage = us ? us->unsigned32BitValue() : 0u;
+            OSSafeReleaseNULL(usObj);
+
+            OSObject *uuidObj = provider->copyProperty("displayUUID");
+            OSString *uuid = OSDynamicCast(OSString, uuidObj);
             const char *loggedUuid = "none";
-            if (OSString *uuid = OSDynamicCast(OSString, provider->getProperty("displayUUID"))) {
+            if (uuid) {
                 service->setProperty("displayUUID", uuid);
                 loggedUuid = uuid->getCStringNoCopy();
             }
             char evBuf[160];
             snprintf(evBuf, sizeof(evBuf), "%s dispInt=%d builtIn=%d coll=%d usage=%#x/%#x uuid=%s",
-                     driver, dispInt, builtIn, coll, pg ? pg->unsigned32BitValue() : 0u,
-                     us ? us->unsigned32BitValue() : 0u, loggedUuid);
+                     driver, dispInt, builtIn, coll, usagePage, usage, loggedUuid);
+            OSSafeReleaseNULL(uuidObj);
+
             self->setProperty("MuyuTouchEventService", evBuf);
             IOLog("MuyuTouch: event service %s\n", evBuf);
             break;
         }
     }
     return true;
+}
+
+bool MuyuTouchHID::displayServicePublished(void *target, void *, IOService *service, IONotifier *)
+{
+    static_cast<MuyuTouchHID *>(target)->adoptDisplay(service);
+    return true;
+}
+
+IOReturn MuyuTouchHID::displayInterestHandler(void *target, void *, UInt32 type,
+                                              IOService *provider, void *arg, vm_size_t)
+{
+    if (type != kIOMessageServicePropertyChange) {
+        return kIOReturnUnsupported;
+    }
+    const char *name = static_cast<const char *>(arg);
+    if (!name || strcmp(name, kDisplayPowerKey) != 0) {
+        return kIOReturnSuccess;
+    }
+    auto *self = static_cast<MuyuTouchHID *>(target);
+    self->updateDisplayPower(readDisplayPower(provider));
+    return kIOReturnSuccess;
+}
+
+void MuyuTouchHID::adoptDisplay(IOService *service)
+{
+    if (!service || isFakeDisplay(service) || !displayLock) {
+        return;
+    }
+    const bool marked = isMarkedDisplay(service);
+    IOLockLock(displayLock);
+    if (service == displaySvc || (displaySvc != nullptr && (displayMarked || !marked))) {
+        IOLockUnlock(displayLock);
+        return;
+    }
+    IOService *oldDisplay = displaySvc;
+    IONotifier *oldInterest = displayInterest;
+    service->retain();
+    displaySvc = service;
+    displayMarked = marked ? 1u : 0u;
+    displayInterest = service->registerInterest(gIOGeneralInterest, displayInterestHandler, this, nullptr);
+    IOLockUnlock(displayLock);
+
+    if (oldInterest) {
+        oldInterest->remove();
+    }
+    OSSafeReleaseNULL(oldDisplay);
+
+    updateDisplayPower(readDisplayPower(service));
 }
 
 bool MuyuTouchHID::publishNative(const char *uuid)
@@ -329,7 +650,9 @@ bool MuyuTouchHID::publishNative(const char *uuid)
     s->setProperty("Built-In", true);
     s->setProperty("DisplayIntegrated", true);
     s->setProperty("DigitizerCollectionDispatch", true);
-    if (uuid && uuid[0]) s->setProperty("displayUUID", uuid);
+    if (uuid && uuid[0]) {
+        s->setProperty("displayUUID", uuid);
+    }
     if (!s->attach(this)) {
         OSSafeReleaseNULL(s);
         IOLog("MuyuTouch: native screen attach failed\n");
@@ -342,73 +665,129 @@ bool MuyuTouchHID::publishNative(const char *uuid)
         return false;
     }
     s->registerService();
-    pianotouch::nativeReset(nativeRouter);
+    nativeReset(nativeRouter);
     IOLockLock(screenLock);
     screen = s;
     IOLockUnlock(screenLock);
     IOLog("MuyuTouch: native touch screen published (%u-byte descriptor, displayUUID=%s)\n",
-          pianotouch::kScreenDescriptor.length, (uuid && uuid[0]) ? uuid : "none");
+          kScreenDescriptor.length, (uuid && uuid[0]) ? uuid : "none");
     return true;
+}
+
+void MuyuTouchHID::unpublishNative()
+{
+    if (!screenLock) {
+        return;
+    }
+    IOLockLock(screenLock);
+    MuyuTouchScreenHID *old = screen;
+    screen = nullptr;
+    IOLockUnlock(screenLock);
+    if (old) {
+        old->terminate(kIOServiceSynchronous);
+        old->release();
+    }
 }
 
 void MuyuTouchHID::notifyGpuInput()
 {
-    uint64_t now = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
-    if (gpuPerfLastNs && now - gpuPerfLastNs < 8000000ULL) return;
+    const uint64_t now = nowNs();
+    if (gpuPerfLastNs && now - gpuPerfLastNs < kGpuPerfThrottleNs) {
+        return;
+    }
     gpuPerfLastNs = now;
     if (!gpuPerfSvc) {
-        if (gpuPerfLookupNs && now - gpuPerfLookupNs < 1000000000ULL) return;
+        if (gpuPerfLookupNs && now - gpuPerfLookupNs < kGpuLookupRetryNs) {
+            return;
+        }
         gpuPerfLookupNs = now;
         OSDictionary *match = IOService::serviceMatching("MuyuGpu");
         if (match) {
             gpuPerfSvc = IOService::copyMatchingService(match);
             match->release();
         }
-        if (!gpuPerfSvc) return;
+        if (!gpuPerfSvc) {
+            return;
+        }
     }
-    if (gpuPerfSvc->isInactive()) return;
-    if (!gpuPerfSym) gpuPerfSym = OSSymbol::withCStringNoCopy("piano-perf-input");
-    if (gpuPerfSym)
+    if (gpuPerfSvc->isInactive()) {
+        return;
+    }
+    if (!gpuPerfSym) {
+        gpuPerfSym = OSSymbol::withCStringNoCopy("piano-perf-input");
+    }
+    if (gpuPerfSym) {
         gpuPerfSvc->callPlatformFunction(gpuPerfSym, false, reinterpret_cast<void *>(uintptr_t(1u)),
                                          nullptr, nullptr, nullptr);
+    }
 }
 
-void MuyuTouchHID::deliverNative(const pianotouch::NativeOut &o)
+void MuyuTouchHID::deliverNative(const NativeOut &o)
 {
     bool delivered = false;
     for (unsigned i = 0; i < o.count; ++i) {
-        auto *report = IOBufferMemoryDescriptor::withBytes(o.report[i], pianotouch::kScreenReportBytes, kIODirectionNone);
+        auto *report = IOBufferMemoryDescriptor::withBytes(o.report[i], kScreenReportBytes, kIODirectionNone);
         MuyuTouchScreenHID *target = nullptr;
         if (screenLock) {
             IOLockLock(screenLock);
             target = screen;
-            if (target) target->retain();
+            if (target) {
+                target->retain();
+            }
             IOLockUnlock(screenLock);
         }
         const IOReturn rc = !report ? kIOReturnNoMemory : target ? target->handleReport(report) : kIOReturnOffline;
-        if (target) target->release();
+        if (target) {
+            target->release();
+        }
         OSSafeReleaseNULL(report);
-        if (rc == kIOReturnOffline) continue;
+        if (rc == kIOReturnOffline) {
+            continue;
+        }
         __atomic_add_fetch(&nativeSent, 1u, __ATOMIC_RELAXED);
-        if (rc == kIOReturnSuccess) delivered = true;
-        else if (__atomic_add_fetch(&nativeErrors, 1u, __ATOMIC_RELAXED) <= 5)
+        if (rc == kIOReturnSuccess) {
+            delivered = true;
+        } else if (__atomic_add_fetch(&nativeErrors, 1u, __ATOMIC_RELAXED) <= 5) {
             IOLog("MuyuTouch: handleReport %#x\n", rc);
+        }
     }
-    if (delivered) notifyGpuInput();
+    if (delivered) {
+        notifyGpuInput();
+    }
+}
+
+void MuyuTouchHID::cancelActiveTouches()
+{
+    if (nativeIdle(nativeRouter)) {
+        return;
+    }
+    NativeOut no;
+    nativeCancel(nativeRouter, no);
+    if (no.count) {
+        deliverNative(no);
+    }
 }
 
 bool MuyuTouchHID::clockOn()
 {
-    if (!gccMapped.va) return false;
+    if (!gccMapped.va) {
+        return false;
+    }
     // Vote GPLL0 (feeds wrap0 core/AHB branches) and all wrap0 branches (CORE_2X, CORE, M_AHB, S_AHB, S4).
-    wr32(gccMapped.va, TM_GCC_GPLL0_ENABLE, rd32(gccMapped.va, TM_GCC_GPLL0_ENABLE) | 1u);
-    wr32(gccMapped.va, TM_GCC_VOTE_REG, rd32(gccMapped.va, TM_GCC_VOTE_REG) | TM_VOTE_WRAP0_ALL);
-    // Match clk-rcg2.c (TOUCH-PORT.md §8.4): force the RCG root on first so CFG_UPDATE has a running clock edge,
+    {
+        GccVoteGuard voteGuard(kSmmuLockTag);
+        if (!voteGuard.held) {
+            IOLog("MuyuTouch: GCC vote lock timeout; updating vote registers anyway\n");
+        }
+        wr32(gccMapped.va, TM_GCC_GPLL0_ENABLE, rd32(gccMapped.va, TM_GCC_GPLL0_ENABLE) | 1u);
+        wr32(gccMapped.va, TM_GCC_VOTE_REG, rd32(gccMapped.va, TM_GCC_VOTE_REG) | TM_VOTE_WRAP0_ALL);
+    }
+    // Match clk-rcg2.c: force the RCG root on first so CFG_UPDATE has a running clock edge,
     // then unconditionally program TCXO / 1 (19.2 MHz) and keep ROOT_EN asserted (no AOP clock controller here).
     wr32(gccMapped.va, TM_S4_RCG_CMD, rd32(gccMapped.va, TM_S4_RCG_CMD) | TM_CMD_RCG_ROOT_EN);
-    for (unsigned poll = 0; poll < 2000u && (rd32(gccMapped.va, TM_S4_RCG_CMD) & TM_CMD_RCG_ROOT_OFF); ++poll)
+    for (unsigned poll = 0; poll < 2000u && (rd32(gccMapped.va, TM_S4_RCG_CMD) & TM_CMD_RCG_ROOT_OFF); ++poll) {
         ioDelayUs(nullptr, 10u);
+    }
     wr32(gccMapped.va, TM_S4_RCG_M, 0u);
     wr32(gccMapped.va, TM_S4_RCG_N, 0u);
     wr32(gccMapped.va, TM_S4_RCG_D, 0u);
@@ -416,10 +795,14 @@ bool MuyuTouchHID::clockOn()
     wr32(gccMapped.va, TM_S4_RCG_CMD, rd32(gccMapped.va, TM_S4_RCG_CMD) | TM_CMD_RCG_ROOT_EN | TM_CMD_RCG_UPDATE);
     for (unsigned poll = 0; poll < 2000u; ++poll) {
         const uint32_t c = rd32(gccMapped.va, TM_S4_RCG_CMD);
-        if (!(c & TM_CMD_RCG_UPDATE) && !(c & TM_CMD_RCG_ROOT_OFF)) break;
+        if (!(c & TM_CMD_RCG_UPDATE) && !(c & TM_CMD_RCG_ROOT_OFF)) {
+            break;
+        }
         ioDelayUs(nullptr, 10u);
     }
-    auto ahbRunning = [](uint32_t cbcr) { return !(cbcr & TM_CBCR_CLK_OFF) || (cbcr & 2u); };
+    auto ahbRunning = [](uint32_t cbcr) {
+        return !(cbcr & TM_CBCR_CLK_OFF) || (cbcr & 2u);
+    };
     bool ok = false;
     for (unsigned poll = 0; poll < 2000u && !ok; ++poll) {
         ok = ahbRunning(rd32(gccMapped.va, TM_GCC_HALT_M_AHB)) &&
@@ -427,7 +810,9 @@ bool MuyuTouchHID::clockOn()
              !(rd32(gccMapped.va, TM_GCC_HALT_CORE) & TM_CBCR_CLK_OFF) &&
              !(rd32(gccMapped.va, TM_GCC_HALT_CORE_2X) & TM_CBCR_CLK_OFF) &&
              !(rd32(gccMapped.va, TM_GCC_HALT_S4) & TM_CBCR_CLK_OFF);
-        if (!ok) ioDelayUs(nullptr, 10u);
+        if (!ok) {
+            ioDelayUs(nullptr, 10u);
+        }
     }
     const uint32_t gpll = rd32(gccMapped.va, TM_GCC_GPLL0_ENABLE);
     const uint32_t vote = rd32(gccMapped.va, TM_GCC_VOTE_REG);
@@ -446,7 +831,9 @@ bool MuyuTouchHID::clockOn()
 
 bool MuyuTouchHID::setPads()
 {
-    if (!tlmmMapped.va) return false;
+    if (!tlmmMapped.va) {
+        return false;
+    }
     const unsigned pads[4] = {TM_GPIO_MISO, TM_GPIO_MOSI, TM_GPIO_CLK, TM_GPIO_CS};
     uint32_t rb[4] = {};
     for (unsigned i = 0; i < 4; ++i) {
@@ -463,12 +850,14 @@ bool MuyuTouchHID::setPads()
 bool MuyuTouchHID::armDma()
 {
     dmaMemory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         2 * kDmaBytes, 0xfffffff000ULL);
     if (!dmaMemory || dmaMemory->prepare() != kIOReturnSuccess) {
         IOLog("MuyuTouch: dma memory failed\n");
         return false;
     }
+    dmaPrepared = true;
     addr64_t segment = 0;
     dmaPhys = dmaMemory->getPhysicalSegment(0, &segment);
     dmaVirt = static_cast<uint8_t *>(dmaMemory->getBytesNoCopy());
@@ -477,26 +866,34 @@ bool MuyuTouchHID::armDma()
         return false;
     }
     memset(dmaVirt, 0, 2 * kDmaBytes);
-    cacheRange(dmaVirt, 2 * kDmaBytes, 1);
+    cacheRange(dmaVirt, 2 * kDmaBytes, CacheOp::CleanInvalidate);
     if (!mapRegion(kAppsSmmuBase, kAppsSmmuSize, smmuMapped)) {
         IOLog("MuyuTouch: apps-smmu map failed\n");
         return false;
     }
     const char *smmuErr = nullptr;
-    pianowifi::SmmuPlan plan{};
+    SmmuPlan plan{};
     {
-        Sm8750AppsSmmuGuard smmuGuard(0x54434830u);
+        Sm8750AppsSmmuGuard smmuGuard(kSmmuLockTag);
         if (!smmuGuard.held) {
             smmuErr = "apps-smmu lock timeout";
         } else {
-            auto rd = [this](uint32_t off) { return rd32(smmuMapped.va, off); };
-            auto wr = [this](uint32_t off, uint32_t val) { smmuWr32(smmuMapped.va, off, val); };
+            auto rd = [this](uint32_t off) {
+                return rd32(smmuMapped.va, off);
+            };
+            auto wr = [this](uint32_t off, uint32_t val) {
+                smmuWr32(smmuMapped.va, off, val);
+            };
             uint64_t deadline = 0;
             clock_interval_to_deadline(200, kMillisecondScale, &deadline);
-            auto expired = [deadline]() { return mach_absolute_time() >= deadline; };
-            plan = pianowifi::planSmmuStream(kQupSmmuSid, kAppsSmmuSize, rd, dmaPhys, 2 * kDmaBytes);
+            auto expired = [deadline]() {
+                return mach_absolute_time() >= deadline;
+            };
+            plan = planSmmuStream(kQupSmmuSid, kAppsSmmuSize, rd, dmaPhys, 2 * kDmaBytes);
             smmuErr = plan.error;
-            if (!smmuErr) smmuErr = pianowifi::applySmmuStream(plan, kQupSmmuSid, rd, wr, expired);
+            if (!smmuErr) {
+                smmuErr = applySmmuStream(plan, kQupSmmuSid, rd, wr, expired);
+            }
         }
     }
     if (smmuErr) {
@@ -506,10 +903,11 @@ bool MuyuTouchHID::armDma()
     char smmuBuf[128];
     snprintf(smmuBuf, sizeof(smmuBuf), "ok slot=%u bank=%u/%u reuse=%u keep=%u dma=%#llx",
              plan.slot, plan.bank, plan.banks, plan.reuse ? 1u : 0u, plan.keep ? 1u : 0u,
-             (unsigned long long)dmaPhys);
+             static_cast<unsigned long long>(dmaPhys));
     setProperty("MuyuTouchSmmu", smmuBuf);
     IOLog("MuyuTouch: smmu %s\n", smmuBuf);
     spi.use_dma = 1;
+    spi.rx_canary = 0;
     spi.dma.ctx = nullptr;
     spi.dma.clean = dmaClean;
     spi.dma.clean_inval = dmaCleanInval;
@@ -542,56 +940,44 @@ bool MuyuTouchHID::openBus()
     spi.poll_only = 2;
     spi.allow_fifo_disabled = 1;
     spi.use_dma = 0;
-    if (!armDma()) return false;
+    if (!armDma()) {
+        return false;
+    }
     int rc = geni_spi_init(&spi);
-    if (rc == 0) rc = geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
-    if (rc == 0) rc = geni_spi_setup(&spi, 0, 0);
+    if (rc == 0) {
+        rc = geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
+    }
+    if (rc == 0) {
+        rc = geni_spi_setup(&spi, 0, 0);
+    }
     if (rc) {
         noteStatus("geni init/clock/setup rc=%d proto=%u fifo_dis=%u", rc, spi.info.protocol, spi.info.fifo_disabled);
         return false;
     }
     // Internal GENI loopback self-test: proves SE DMA + SMMU + packing + clocks before talking to the touch IC.
-    {
-        static const uint8_t pat[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
-                                        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
-        uint8_t got[16] = {};
-        geni_spi_setup(&spi, GENI_SPI_LOOP, 0);
-        const int lrc = geni_spi_transfer(&spi, pat, got, sizeof(pat), 0);
-        geni_spi_setup(&spi, 0, 0);
-        const bool match = (lrc == 0) && (memcmp(pat, got, sizeof(pat)) == 0);
-        char lbBuf[96];
-        snprintf(lbBuf, sizeof(lbBuf), "rc=%d match=%u txin=%u rxin=%u got=%02x%02x%02x%02x",
-                 lrc, match ? 1u : 0u, spi.last_tx_in, spi.last_rx_in, got[0], got[1], got[2], got[3]);
-        setProperty("MuyuTouchLoopback", lbBuf);
-        IOLog("MuyuTouch: loopback %s\n", lbBuf);
-        if (!match) {
-            noteStatus("geni loopback failed: %s", lbBuf);
-            return false;
-        }
+    static const uint8_t pat[16] = {
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00,
+    };
+    uint8_t got[16] = {};
+    geni_spi_setup(&spi, GENI_SPI_LOOP, 0);
+    const int lrc = geni_spi_transfer(&spi, pat, got, sizeof(pat), 0);
+    geni_spi_setup(&spi, 0, 0);
+    const bool match = (lrc == 0) && (memcmp(pat, got, sizeof(pat)) == 0);
+    char lbBuf[96];
+    snprintf(lbBuf, sizeof(lbBuf), "rc=%d match=%u txin=%u rxin=%u got=%02x%02x%02x%02x",
+             lrc, match ? 1u : 0u, spi.last_tx_in, spi.last_rx_in, got[0], got[1], got[2], got[3]);
+    setProperty("MuyuTouchLoopback", lbBuf);
+    IOLog("MuyuTouch: loopback %s\n", lbBuf);
+    if (!match) {
+        noteStatus("geni loopback failed: %s", lbBuf);
+        return false;
     }
     return true;
 }
 
-bool MuyuTouchHID::bringUp()
+bool MuyuTouchHID::initChip()
 {
-    tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
-    rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
-    if (!tx || !rx) {
-        noteStatus("bus buffers failed");
-        return false;
-    }
-    memset(&chip, 0, sizeof chip);
-    memset(&bus, 0, sizeof bus);
-    csb.se = se;
-    csb.spi = &spi;
-    bus.ctx = &csb;
-    bus.xfer = csBusXfer;
-    bus.delay_ms = busDelayMs;
-    chip.bus = &bus;
-    chip.scratch = tx;
-    chip.rxbuf = rx;
-
-    if (!openBus()) return false;
     const uint32_t lcdId = tlmmMapped.va ? (rd32(tlmmMapped.va, tm_tlmm_io_reg(TM_GPIO_LCD_ID)) & 1u) : 2u;
     const int idRc = nvt_identify(&chip);
     char idBuf[112];
@@ -653,9 +1039,9 @@ bool MuyuTouchHID::bringUp()
     // Stock muyu nt36532_touch.ko starts THP scanning immediately after Boot_Update_Firmware and never pokes
     // sheng's hardcoded DLM address 0x113718 (which sits inside o81 DLM data). Send only the safe host-mailbox
     // commands (0x19 idle baseline, 0x01 active/doze mode); raw 0x113718 poke is opt-in via muyu-touch-doze=1.
-    const int baseline = nvt_set_custom_cmd(&chip, 0x19, 0x0000);
+    const int baseline = nvt_set_custom_cmd(&chip, NVT_CMD_IDLE_BASELINE, 0x0000);
     const int doze = bootArgU32("muyu-touch-doze", 0) ? nvt_set_doze_delay(&chip, 120) : 0;
-    const int scan = nvt_set_custom_cmd(&chip, 0x01, 0x0002);
+    const int scan = nvt_set_custom_cmd(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE_DOZE);
     IOLog("MuyuTouch: scan cmds c19=%d doze=%d c01=%d\n", baseline, doze, scan);
     if (geni_spi_set_clock(&spi, TM_SPI_HZ, TM_SPI_HZ, 0)) {
         noteStatus("19.2 MHz clock failed");
@@ -665,163 +1051,382 @@ bool MuyuTouchHID::bringUp()
     return true;
 }
 
+bool MuyuTouchHID::bringUp()
+{
+    tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
+    rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
+    if (!tx || !rx) {
+        noteStatus("bus buffers failed");
+        return false;
+    }
+    memset(&chip, 0, sizeof chip);
+    memset(&bus, 0, sizeof bus);
+    csb.se = se;
+    csb.spi = &spi;
+    bus.ctx = &csb;
+    bus.xfer = csBusXfer;
+    bus.delay_ms = busDelayMs;
+    chip.bus = &bus;
+    chip.scratch = tx;
+    chip.rxbuf = rx;
+
+    if (!openBus()) {
+        return false;
+    }
+    return initChip();
+}
+
+bool MuyuTouchHID::reinitHardware()
+{
+    if (!clockOn() || !setPads()) {
+        return false;
+    }
+    int rc = geni_spi_init(&spi);
+    if (rc == 0) {
+        rc = geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
+    }
+    if (rc == 0) {
+        rc = geni_spi_setup(&spi, 0, 0);
+    }
+    if (rc) {
+        noteStatus("reinit geni rc=%d", rc);
+        return false;
+    }
+    if (!initChip()) {
+        return false;
+    }
+    nvt_touch_reset(core);
+    return true;
+}
+
+void MuyuTouchHID::publishLiveStats(PumpStats &st, uint64_t now)
+{
+    if (now < st.nextPropMs) {
+        return;
+    }
+    st.nextPropMs = now + kLiveStatsIntervalMs;
+    char live[192];
+    snprintf(live, sizeof(live),
+             "pk=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u sent=%u hErr=%u xy=%d,%d",
+             st.peeks, st.badHdr, st.frames, st.lastType, st.errors, st.lastMn, st.lastMx,
+             st.peakDmin, st.peakDmax, nativeRouter.downs, nativeRouter.ups,
+             __atomic_load_n(&nativeSent, __ATOMIC_RELAXED),
+             __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED), st.lastX, st.lastY);
+    if (strcmp(live, st.lastLive) != 0) {
+        strlcpy(st.lastLive, live, sizeof(st.lastLive));
+        setProperty("MuyuTouchLive", live);
+    }
+}
+
+void MuyuTouchHID::handleBadHeader(const uint8_t *header, PumpStats &st)
+{
+    ++st.badHdr;
+    if (st.badHdr == 1) {
+        char hb[80];
+        snprintf(hb, sizeof(hb), "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
+                 header[0], header[1], header[2], header[3], header[4], header[5],
+                 header[6], header[7], header[8], header[9], header[10], header[11]);
+        setProperty("MuyuTouchBadHdr", hb);
+        IOLog("MuyuTouch: bad hdr %s\n", hb);
+    }
+    if (!st.frames && st.peeks >= kClockFallbackDlPeeks && st.fallbackStep == 0) {
+        st.fallbackStep = 1;
+        geni_spi_set_clock(&spi, TM_SPI_DL_HZ, TM_SPI_HZ, 0);
+        IOLog("MuyuTouch: no valid frame at 19.2 MHz, stepping down to %u kHz\n", TM_SPI_DL_HZ / 1000u);
+    } else if (!st.frames && st.peeks >= kClockFallbackIdPeeks && st.fallbackStep == 1) {
+        st.fallbackStep = 2;
+        geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
+        IOLog("MuyuTouch: no valid frame at 4.8 MHz, stepping down to %u kHz\n", TM_SPI_ID_HZ / 1000u);
+    }
+}
+
+void MuyuTouchHID::handlePumpFault(RecoveryPolicy &recovery, uint64_t now, unsigned frames, const char *reason,
+                                   unsigned &lastCounter, uint64_t &lastFrameNs)
+{
+    if (recovery.shouldCancelTouches()) {
+        cancelActiveTouches();
+    }
+    if (recovery.shouldRecover(now, frames > 0)) {
+        recovery.onRecoveryAttempt(now);
+        cancelActiveTouches();
+        IOLog("MuyuTouch: recovery #%u after %s\n", recovery.recoveryCount, reason);
+        if (reinitHardware()) {
+            lastCounter = 0xffffffffu;
+            lastFrameNs = 0;
+        }
+    }
+}
+
+bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastCounter, uint64_t &lastFrameNs)
+{
+    cancelActiveTouches();
+    nvt_touch_reset(core);
+    lastCounter = 0xffffffffu;
+    lastFrameNs = 0;
+    IOLog("MuyuTouch: panel off, parking touch pump\n");
+    if (powerLock) {
+        IOLockLock(powerLock);
+        while (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE) && isDisplayOff()) {
+            IOLockSleep(powerLock, &displayPower, THREAD_UNINT);
+        }
+        IOLockUnlock(powerLock);
+    } else {
+        IOSleep(kWakeRetryMs);
+    }
+    if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    __atomic_store_n(&needWakeCheck, 0u, __ATOMIC_RELEASE);
+    uint8_t probe[NVT_THP_PEEK_LEN];
+    if (!nvt_peek_frame_header(&chip, probe) && nvt_peek_valid(probe)) {
+        recovery.onValidFrame();
+        IOLog("MuyuTouch: panel on, touch IC alive\n");
+        return true;
+    }
+    IOLog("MuyuTouch: panel on, reinitializing touch IC\n");
+    bool ok = reinitHardware();
+    if (!ok && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+        IOSleep(kWakeRetryMs);
+        if (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+            ok = reinitHardware();
+        }
+    }
+    if (ok) {
+        recovery.onValidFrame();
+    } else {
+        IOLog("MuyuTouch: wake reinit failed; deferring to recovery\n");
+        recovery.onPeekError();
+    }
+    return true;
+}
+
+bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs, PumpStats &st)
+{
+    nvt_frame_matrix(frame, matrix);
+    int mn = matrix[0];
+    int mx = matrix[0];
+    int dmin = 0;
+    int dmax = 0;
+    for (unsigned q = 0; q < NVT_NODES; ++q) {
+        if (matrix[q] < mn) {
+            mn = matrix[q];
+        }
+        if (matrix[q] > mx) {
+            mx = matrix[q];
+        }
+        if (core->have_reference) {
+            const int d = static_cast<int>(matrix[q]) - static_cast<int>(core->reference[q]);
+            if (d < dmin) {
+                dmin = d;
+            }
+            if (d > dmax) {
+                dmax = d;
+            }
+        }
+    }
+    st.lastMn = mn;
+    st.lastMx = mx;
+    if (dmin < st.peakDmin) {
+        st.peakDmin = dmin;
+    }
+    if (dmax > st.peakDmax) {
+        st.peakDmax = dmax;
+    }
+
+    struct nvt_contact contacts[NVT_SLOTS];
+    const int n = nvt_touch_process_dt(core, matrix, type, dtUs, contacts, NVT_SLOTS);
+    if (n < 0) {
+        return false;
+    }
+
+    NativeContact nc[NVT_SLOTS];
+    unsigned outCount = 0;
+    int firstFinger = -1;
+    for (int i = 0; i < n && outCount < NVT_SLOTS; ++i) {
+        int32_t x = contacts[i].x;
+        int32_t y = contacts[i].y;
+        applyPanelRotation(x, y, rotMode, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX);
+        const uint8_t id = static_cast<uint8_t>((contacts[i].tracking_id & 0x7f) + 1);
+        const bool palm = contacts[i].area >= NVT_PALM_MIN_NODES;
+        if (!palm && firstFinger < 0) {
+            firstFinger = static_cast<int>(outCount);
+        }
+        nc[outCount++] = NativeContact{id, palm, x, y};
+    }
+    if (firstFinger >= 0) {
+        st.lastX = nc[firstFinger].x;
+        st.lastY = nc[firstFinger].y;
+    }
+    NativeOut no;
+    nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
+    if (no.count) {
+        deliverNative(no);
+    }
+    if (firstFinger >= 0 && st.loggedTouches < 5) {
+        ++st.loggedTouches;
+        IOLog("MuyuTouch: touch #%u n=%u (%d,%d) reports=%u sent=%u\n", st.loggedTouches, outCount,
+              nc[firstFinger].x, nc[firstFinger].y, nativeRouter.reports,
+              __atomic_load_n(&nativeSent, __ATOMIC_RELAXED));
+    }
+    return firstFinger >= 0 || no.count > 0 || !nativeIdle(nativeRouter);
+}
+
 void MuyuTouchHID::pump()
 {
     uint8_t *frame = static_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN + 1));
     int16_t *matrix = static_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
     if (!frame || !matrix) {
-        if (frame) IOFree(frame, NVT_THP_FRAME_LEN + 1);
-        if (matrix) IOFree(matrix, NVT_NODES * sizeof(int16_t));
+        if (frame) {
+            IOFree(frame, NVT_THP_FRAME_LEN + 1);
+        }
+        if (matrix) {
+            IOFree(matrix, NVT_NODES * sizeof(int16_t));
+        }
         IOLog("MuyuTouch: frame buffers failed\n");
         return;
     }
-    struct nvt_contact contacts[NVT_SLOTS];
-    unsigned lastCounter = 0xffffffffu, frames = 0, peeks = 0, badHdr = 0, errors = 0, loggedTouches = 0, lastLog = 0;
-    unsigned lastType = 0, fallbackStep = 0;
-    int lastMn = 0, lastMx = 0, peakDmin = 0, peakDmax = 0, lastX = -1, lastY = -1;
-    uint64_t nextPropMs = 0;
-    auto nowMs = []() {
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-        return ns / 1000000ULL;
-    };
+    PumpStats st;
+    RecoveryPolicy recovery;
+    unsigned lastCounter = 0xffffffffu;
+    uint64_t lastFrameNs = 0;
+    uint64_t lastTouchMs = 0;
     IOLog("MuyuTouch: pumping at %u kHz (rot=%u)\n", TM_SPI_HZ / 1000, rotMode);
     while (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
-        uint8_t header[NVT_THP_PEEK_LEN];
-        ++peeks;
-        const uint64_t now = nowMs();
-        if (now >= nextPropMs) {
-            nextPropMs = now + 1000;
-            char live[192];
-            snprintf(live, sizeof(live),
-                     "pk=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u sent=%u hErr=%u xy=%d,%d",
-                     peeks, badHdr, frames, lastType, errors, lastMn, lastMx, peakDmin, peakDmax,
-                     nativeRouter.downs, nativeRouter.ups,
-                     __atomic_load_n(&nativeSent, __ATOMIC_RELAXED),
-                     __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED), lastX, lastY);
-            setProperty("MuyuTouchLive", live);
+        if (isDisplayOff()) {
+            if (!parkWhileDisplayOff(recovery, lastCounter, lastFrameNs)) {
+                break;
+            }
+            continue;
         }
+        if (__atomic_exchange_n(&needWakeCheck, 0u, __ATOMIC_ACQ_REL)) {
+            uint8_t probe[NVT_THP_PEEK_LEN];
+            if (nvt_peek_frame_header(&chip, probe) || !nvt_peek_valid(probe)) {
+                cancelActiveTouches();
+                if (reinitHardware()) {
+                    recovery.onValidFrame();
+                    lastCounter = 0xffffffffu;
+                    lastFrameNs = 0;
+                }
+                continue;
+            }
+        }
+
+        uint8_t header[NVT_THP_PEEK_LEN];
+        ++st.peeks;
+        const uint64_t now = nowMs();
+        publishLiveStats(st, now);
+
         if (nvt_peek_frame_header(&chip, header)) {
-            if (++errors == 1) noteStatus("peek failed");
-            IOSleep(10);
+            if (++st.errors == 1) {
+                noteStatus("peek failed");
+            }
+            recovery.onPeekError();
+            handlePumpFault(recovery, now, st.frames, "peek errors", lastCounter, lastFrameNs);
+            IOSleep(kErrorPollMs);
             continue;
         }
         if (!nvt_peek_valid(header)) {
-            ++badHdr;
-            if (badHdr == 1) {
-                char hb[80];
-                snprintf(hb, sizeof(hb), "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
-                         header[0], header[1], header[2], header[3], header[4], header[5],
-                         header[6], header[7], header[8], header[9], header[10], header[11]);
-                setProperty("MuyuTouchBadHdr", hb);
-                IOLog("MuyuTouch: bad hdr %s\n", hb);
-            }
-            if (!frames && peeks >= 600 && fallbackStep == 0) {
-                fallbackStep = 1;
-                geni_spi_set_clock(&spi, TM_SPI_DL_HZ, TM_SPI_HZ, 0);
-                IOLog("MuyuTouch: no valid frame at 19.2 MHz, stepping down to %u kHz\n", TM_SPI_DL_HZ / 1000u);
-            } else if (!frames && peeks >= 1200 && fallbackStep == 1) {
-                fallbackStep = 2;
-                geni_spi_set_clock(&spi, TM_SPI_ID_HZ, TM_SPI_HZ, 0);
-                IOLog("MuyuTouch: no valid frame at 4.8 MHz, stepping down to %u kHz\n", TM_SPI_ID_HZ / 1000u);
-            }
-            IOSleep(2);
+            handleBadHeader(header, st);
+            recovery.onBadHeader();
+            handlePumpFault(recovery, now, st.frames, "bad headers", lastCounter, lastFrameNs);
+            IOSleep(kActivePollMs);
             continue;
         }
         const unsigned counter = nvt_peek_counter(header);
         if (counter == lastCounter) {
-            IOSleep(2);
+            const bool active = !nativeIdle(nativeRouter) ||
+                                (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
+            IOSleep(active ? kActivePollMs : kIdlePollMs);
             continue;
         }
-        lastCounter = counter;
-        const unsigned type = nvt_peek_type(header);
-        lastType = type;
-        if (type != 2 && type != 3 && type != 4) continue;
+        const unsigned peekType = nvt_peek_type(header);
+        if (!nvt_frame_type_valid(peekType)) {
+            lastCounter = counter;
+            st.lastType = peekType;
+            continue;
+        }
         if (nvt_read_frame(&chip, frame) || !nvt_frame_header_valid(frame)) {
-            ++errors;
+            ++st.errors;
+            recovery.onPeekError();
+            handlePumpFault(recovery, now, st.frames, "frame read errors", lastCounter, lastFrameNs);
+            IOSleep(kActivePollMs);
             continue;
         }
-        ++frames;
-        nvt_frame_matrix(frame, matrix);
-        {
-            int mn = matrix[0], mx = matrix[0], dmin = 0, dmax = 0;
-            for (unsigned q = 0; q < NVT_NODES; ++q) {
-                if (matrix[q] < mn) mn = matrix[q];
-                if (matrix[q] > mx) mx = matrix[q];
-                if (core->have_reference) {
-                    const int d = static_cast<int>(matrix[q]) - static_cast<int>(core->reference[q]);
-                    if (d < dmin) dmin = d;
-                    if (d > dmax) dmax = d;
-                }
-            }
-            lastMn = mn;
-            lastMx = mx;
-            if (dmin < peakDmin) peakDmin = dmin;
-            if (dmax > peakDmax) peakDmax = dmax;
+        const unsigned frameCounter = nvt_frame_counter(frame);
+        const unsigned frameType = nvt_frame_type(frame);
+        if (frameCounter != counter || !nvt_frame_type_valid(frameType)) {
+            ++st.errors;
+            recovery.onBadHeader();
+            handlePumpFault(recovery, now, st.frames, "frame mismatch", lastCounter, lastFrameNs);
+            IOSleep(kActivePollMs);
+            continue;
         }
-        if (frames == 1) {
-            IOLog("MuyuTouch: first valid THP frame c=%u t=%u mn=%d mx=%d\n", counter, type, lastMn, lastMx);
+        lastCounter = frameCounter;
+        st.lastType = frameType;
+        recovery.onValidFrame();
+
+        const uint64_t frameNs = nowNs();
+        unsigned dtUs = 0;
+        if (lastFrameNs != 0 && frameNs > lastFrameNs) {
+            const uint64_t diffUs = (frameNs - lastFrameNs) / 1000ULL;
+            dtUs = diffUs > 1000000ULL ? 1000000u : static_cast<unsigned>(diffUs);
         }
-        const int n = nvt_touch_process(core, matrix, type, contacts, NVT_SLOTS);
-        if (n >= 0) {
-            pianotouch::NativeContact nc[NVT_SLOTS];
-            unsigned outCount = 0;
-            for (int i = 0; i < n && outCount < NVT_SLOTS; ++i) {
-                int32_t x = contacts[i].x;
-                int32_t y = contacts[i].y;
-                if (rotMode == 0) {
-                    y = (NVT_SHORT_AXIS_MAX - 1) - y;
-                } else if (rotMode == 2) {
-                    x = (NVT_LONG_AXIS_MAX - 1) - x;
-                    y = (NVT_SHORT_AXIS_MAX - 1) - y;
-                } else if (rotMode == 3) {
-                    x = (NVT_LONG_AXIS_MAX - 1) - x;
-                }
-                const uint8_t id = static_cast<uint8_t>((contacts[i].tracking_id & 0x7f) + 1);
-                const bool palm = contacts[i].area >= NVT_PALM_MIN_NODES;
-                nc[outCount++] = pianotouch::NativeContact{id, palm, x, y};
-            }
-            if (outCount > 0) { lastX = nc[0].x; lastY = nc[0].y; }
-            pianotouch::NativeOut no;
-            pianotouch::nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
-            if (no.count) deliverNative(no);
-            if (outCount > 0 && loggedTouches < 5) {
-                ++loggedTouches;
-                IOLog("MuyuTouch: touch #%u n=%u (%d,%d) reports=%u sent=%u\n", loggedTouches, outCount, nc[0].x,
-                      nc[0].y, nativeRouter.reports, __atomic_load_n(&nativeSent, __ATOMIC_RELAXED));
-            }
+        lastFrameNs = frameNs;
+
+        ++st.frames;
+        if (dispatchFrame(frame, matrix, frameType, dtUs, st)) {
+            lastTouchMs = now;
         }
-        if (frames - lastLog >= 3000) {
-            lastLog = frames;
-            IOLog("MuyuTouch: frames=%u downs=%u ups=%u sent=%u err=%u\n", frames, nativeRouter.downs, nativeRouter.ups,
-                  __atomic_load_n(&nativeSent, __ATOMIC_RELAXED), errors);
+        if (st.frames == 1) {
+            IOLog("MuyuTouch: first valid THP frame c=%u t=%u mn=%d mx=%d\n",
+                  frameCounter, frameType, st.lastMn, st.lastMx);
+        }
+        if (st.frames - st.lastLog >= kPeriodicLogFrames) {
+            st.lastLog = st.frames;
+            IOLog("MuyuTouch: frames=%u downs=%u ups=%u sent=%u err=%u\n", st.frames, nativeRouter.downs,
+                  nativeRouter.ups, __atomic_load_n(&nativeSent, __ATOMIC_RELAXED), st.errors);
         }
     }
+    cancelActiveTouches();
     IOFree(frame, NVT_THP_FRAME_LEN + 1);
     IOFree(matrix, NVT_NODES * sizeof(int16_t));
 }
 
 void MuyuTouchHID::worker()
 {
-    char uuid[40] = {};
-    for (unsigned wait = 0; wait < 120 && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE); ++wait) {
-        if (panelDisplayUuid(uuid, sizeof(uuid))) break;
-        IOSleep(250);
-    }
-    if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) return;
-    publishNative(uuid);
-
     if (bootArgU32("muyu-touch", 1) == 0) {
         IOLog("MuyuTouch: disabled by muyu-touch=0\n");
         return;
     }
-    const unsigned delaySec = bootArgU32("muyu-touch-delay", 1);
-    for (unsigned i = 0; i < delaySec * 10 && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE); ++i) IOSleep(100);
-    if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) return;
 
-    if (!mapRegion(TM_GCC_BASE, 0x200000, gccMapped) || !mapRegion(TM_TLMM_BASE, 0x200000, tlmmMapped) ||
+    char uuid[40] = {};
+    for (unsigned wait = 0; wait < 120 && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE); ++wait) {
+        if (panelDisplayUuid(uuid, sizeof(uuid))) {
+            break;
+        }
+        IOSleep(250);
+    }
+    if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    if (!publishNative(uuid)) {
+        return;
+    }
+
+    const unsigned delaySec = bootArgU32("muyu-touch-delay", 1);
+    for (unsigned i = 0; i < delaySec * 10 && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE); ++i) {
+        IOSleep(100);
+    }
+    if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+        unpublishNative();
+        return;
+    }
+
+    if (!mapRegion(TM_GCC_BASE, TM_GCC_WINDOW_SIZE, gccMapped) ||
+        !mapRegion(TM_TLMM_BASE, TM_TLMM_WINDOW_SIZE, tlmmMapped) ||
         !mapRegion(TM_QUP_WINDOW_BASE, TM_QUP_WINDOW_SIZE, qupMapped)) {
         noteStatus("register window mapping failed");
+        unpublishNative();
         return;
     }
     se = qupMapped.va + TM_QUP_SE_OFFSET;
@@ -829,12 +1434,14 @@ void MuyuTouchHID::worker()
     core = static_cast<struct nvt_touch_core *>(IOMalloc(sizeof *core));
     if (!core) {
         noteStatus("touch core alloc failed");
+        unpublishNative();
         return;
     }
     nvt_touch_reset(core);
 
     if (!bringUp()) {
         IOLog("MuyuTouch: hardware bring-up failed (%s)\n", statusText);
+        unpublishNative();
         return;
     }
     pump();
@@ -846,17 +1453,34 @@ void MuyuTouchHID::workerEntry(void *self, wait_result_t)
     if (driver) {
         driver->worker();
         __atomic_store_n(&driver->running, 0u, __ATOMIC_RELEASE);
+        driver->release();
     }
     thread_terminate(current_thread());
 }
 
 bool MuyuTouchHID::start(IOService *provider)
 {
-    if (!IOService::start(provider)) return false;
+    if (!IOService::start(provider)) {
+        return false;
+    }
     rotMode = bootArgU32("muyu-touch-rot", 0);
     setProperty("Built-In", true);
     screenLock = IOLockAlloc();
-    if (!screenLock) {
+    displayLock = IOLockAlloc();
+    powerLock = IOLockAlloc();
+    if (!screenLock || !displayLock || !powerLock) {
+        if (screenLock) {
+            IOLockFree(screenLock);
+            screenLock = nullptr;
+        }
+        if (displayLock) {
+            IOLockFree(displayLock);
+            displayLock = nullptr;
+        }
+        if (powerLock) {
+            IOLockFree(powerLock);
+            powerLock = nullptr;
+        }
         IOService::stop(provider);
         return false;
     }
@@ -865,15 +1489,35 @@ bool MuyuTouchHID::start(IOService *provider)
                                                             eventServicePublished, this, nullptr);
         matching->release();
     }
+    if (OSDictionary *dispMatch = IOService::serviceMatching("NativeGopDisplay")) {
+        displayPublished = IOService::addMatchingNotification(gIOPublishNotification, dispMatch,
+                                                              displayServicePublished, this, nullptr);
+        dispMatch->release();
+    }
     __atomic_store_n(&quit, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&running, 1u, __ATOMIC_RELEASE);
+    this->retain();
     thread_t thread = nullptr;
     if (kernel_thread_start(workerEntry, this, &thread) != KERN_SUCCESS) {
         __atomic_store_n(&running, 0u, __ATOMIC_RELEASE);
+        this->release();
+        if (displayPublished) {
+            displayPublished->remove();
+            displayPublished = nullptr;
+        }
+        if (displayInterest) {
+            displayInterest->remove();
+            displayInterest = nullptr;
+        }
+        OSSafeReleaseNULL(displaySvc);
         if (eventPublished) {
             eventPublished->remove();
             eventPublished = nullptr;
         }
+        IOLockFree(powerLock);
+        powerLock = nullptr;
+        IOLockFree(displayLock);
+        displayLock = nullptr;
         IOLockFree(screenLock);
         screenLock = nullptr;
         IOService::stop(provider);
@@ -888,21 +1532,31 @@ bool MuyuTouchHID::start(IOService *provider)
 void MuyuTouchHID::stop(IOService *provider)
 {
     __atomic_store_n(&quit, 1u, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < 300 && __atomic_load_n(&running, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
+    wakePowerWaiters();
+    for (unsigned i = 0; i < 600 && __atomic_load_n(&running, __ATOMIC_ACQUIRE); ++i) {
+        IOSleep(10);
+    }
+    if (displayPublished) {
+        displayPublished->remove();
+        displayPublished = nullptr;
+    }
+    if (displayLock) {
+        IOLockLock(displayLock);
+        IONotifier *oldInterest = displayInterest;
+        IOService *oldDisplay = displaySvc;
+        displayInterest = nullptr;
+        displaySvc = nullptr;
+        IOLockUnlock(displayLock);
+        if (oldInterest) {
+            oldInterest->remove();
+        }
+        OSSafeReleaseNULL(oldDisplay);
+    }
     if (eventPublished) {
         eventPublished->remove();
         eventPublished = nullptr;
     }
-    if (screenLock) {
-        IOLockLock(screenLock);
-        MuyuTouchScreenHID *old = screen;
-        screen = nullptr;
-        IOLockUnlock(screenLock);
-        if (old) {
-            old->terminate(kIOServiceSynchronous);
-            old->release();
-        }
-    }
+    unpublishNative();
     IOService::stop(provider);
 }
 
@@ -921,7 +1575,10 @@ void MuyuTouchHID::free()
         rx = nullptr;
     }
     if (dmaMemory) {
-        if (dmaVirt) dmaMemory->complete();
+        if (dmaPrepared) {
+            dmaMemory->complete();
+            dmaPrepared = false;
+        }
         dmaMemory->release();
         dmaMemory = nullptr;
         dmaVirt = nullptr;
@@ -932,6 +1589,14 @@ void MuyuTouchHID::free()
     unmapRegion(gccMapped);
     OSSafeReleaseNULL(gpuPerfSvc);
     OSSafeReleaseNULL(gpuPerfSym);
+    if (powerLock) {
+        IOLockFree(powerLock);
+        powerLock = nullptr;
+    }
+    if (displayLock) {
+        IOLockFree(displayLock);
+        displayLock = nullptr;
+    }
     if (screenLock) {
         IOLockFree(screenLock);
         screenLock = nullptr;

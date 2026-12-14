@@ -2004,6 +2004,37 @@ static void testFencePoll()
         r = wait(1, 3 * kPollNs, deadline, stopsAnswering, elapsed, sleep);
         CHECK(r.answered && !r.retired && !r.timedOut && sleeps.size() == 1);
     }
+
+    {
+        uint64_t now = 0;
+        std::vector<uint32_t> sleeps;
+        auto elapsed = [&] { return now; };
+        auto readIrqEarly = [&](uint32_t *retired) {
+            *retired = now >= 3000000ull ? 1 : 0;
+            return true;
+        };
+        auto sleepIrqEarly = [&](uint32_t ns) {
+            sleeps.push_back(ns);
+            now += 3000000ull; // simulated early IRQ wakeup before the 10 ms guard
+        };
+        auto r = wait(1, 50000000ull, false, readIrqEarly, elapsed, sleepIrqEarly, kIrqGuardNs);
+        CHECK(r.answered && r.retired && !r.timedOut);
+        CHECK(sleeps == (std::vector<uint32_t>{kIrqGuardNs}));
+
+        now = 0;
+        sleeps.clear();
+        auto readNever = [](uint32_t *retired) {
+            *retired = 0;
+            return true;
+        };
+        auto sleepFull = [&](uint32_t ns) {
+            sleeps.push_back(ns);
+            now += ns;
+        };
+        r = wait(1, kIrqGuardNs + kIrqGuardNs / 2, false, readNever, elapsed, sleepFull, kIrqGuardNs);
+        CHECK(r.answered && !r.retired && r.timedOut);
+        CHECK(sleeps == (std::vector<uint32_t>{kIrqGuardNs, kIrqGuardNs / 2}));
+    }
 }
 
 // The Night Shift observer's helpers (GopColorLog.h): two's-complement S31.32 as QuartzCore sends set_matrix's words, 16.16 corrections.

@@ -19,7 +19,7 @@
 //                                                prepared (wired), listed as 4 KiB pages, the clean alias made
 //   bool surfaceClean(void *cookie, uint64_t offset, uint64_t bytes)             legacy clean through the alias
 //   uint32_t surfaceCacheMode(void *cookie)                                      IOSurface allocation mode (0 if unknown)
-//   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)           physical attributes of a page list or PTEs
+//   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count, bool verifiedBacking)  live physical cache attributes
 //   bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes)  PoC clean through the DRAM aperture
 //   void surfaceRelease(void *cookie)
 //   bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)   level 3's 3200x2136 pattern, drawn and cleaned
@@ -839,7 +839,7 @@ class Flipper {
       }
       if (cfg.cleanSkip) {
         const uint64_t start = hw.nowUs();
-        before = hw.surfaceAttributes(pages, count);
+        before = hw.surfaceAttributes(pages, count, false);
         st.cleanCheckUs += hw.nowUs() - start;
       }
       if (!mapPages(unsigned(s), count, &why)) {
@@ -1111,7 +1111,8 @@ class Flipper {
     const auto verify = [&] {
       const uint64_t start = hw.nowUs();
       mode = hw.surfaceCacheMode(slot.cookie);
-      if (reportMap || mode == kSurfaceWriteCombined) after = hw.surfaceAttributes(ptes, slot.pages);
+      if (reportMap || mode == kSurfaceWriteCombined)
+        after = hw.surfaceAttributes(ptes, slot.pages, cleanEpochs[s].initialized);
       st.cleanCheckUs += hw.nowUs() - start;
       return cleanEligibility(mode, after);
     };

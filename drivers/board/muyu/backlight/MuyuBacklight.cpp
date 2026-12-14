@@ -1,0 +1,625 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// MuyuBacklight (IOClass "ErhaiBacklight"): dual KTZ8866 backlight controller driver for Xiaomi Pad 7 Pro (muyu, SM8635).
+// Hardware facts (verified from live-fdt.dts and stock msm_drm.ko):
+//   - Primary KTZ8866 on i2c-2@0x11 (qup0_se0, TLMM GPIO 52 SDA / 53 SCL, shared with wcd939x_i2c@0e)
+//   - Secondary KTZ8866 on i2c-7@0x11 (qup1_se4, TLMM GPIO 176 SDA / 177 SCL)
+//   - Only brightness registers 0x04/0x05 (11-bit code) and 0x08 (BL_EN bit 6 | sink mask) are written.
+//   - TLMM pins are muxed open-drain strictly for the duration of an I2C burst and immediately restored.
+//
+// Boot arguments (default: erhai-backlight=2 active; set erhai-backlight=0 to disable, 1 for read-only survey):
+//   erhai-backlight=0  disabled (probe returns nullptr)
+//   erhai-backlight=1  read-only probe of both KTZ8866 devices (logs registers 0x01..0x0f, zero writes)
+//   erhai-backlight=2  active backlight control (default; also enables NativeGopDisplay callout & PianoPolicy blanking)
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOService.h>
+#include <LogLine.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <BitI2c.h>
+#include "BacklightLogic.h"
+#include "MuyuBacklightBoard.h"
+
+namespace {
+
+using muyubacklight::kAddress;
+using muyubacklight::kDefaultCode;
+using muyubacklight::kLastLevel;
+using muyubacklight::kMinLevel;
+using muyubacklight::kPanel;
+using muyubacklight::kPins;
+using muyubacklight::kSinks;
+using muyubacklight::kTlmm;
+using pianoaudio::BitI2c;
+using pianoaudio::I2c;
+
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void note(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  erhai_log::vlogf("MuyuBacklight: ", fmt, ap);
+  va_end(ap);
+}
+
+void delayUs(void *, unsigned us)
+{
+  uint64_t interval = 0;
+  nanoseconds_to_absolutetime(uint64_t(us) * 1000ULL, &interval);
+  const uint64_t start = mach_absolute_time();
+  while (mach_absolute_time() - start < interval) {
+    __asm__ volatile("yield" ::: "memory");
+  }
+}
+
+struct Pin {
+  IOMemoryMap *map = nullptr;
+  volatile uint32_t *regs = nullptr;
+  uint32_t original = 0, output = 0, released = 0;
+  bool owned = false;
+
+  void write(unsigned word, uint32_t value)
+  {
+    regs[word] = value;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  bool acquire(unsigned number)
+  {
+    IODeviceMemory *memory = IODeviceMemory::withRange(kTlmm + number * 0x1000ULL, 4096u);
+    if (!memory) return false;
+    map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+    memory->release();
+    if (!map) return false;
+    regs = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
+    original = regs[0];
+    output = regs[1] & 2u;
+    // Do not touch pins configured as eGPIO owned by another subsystem (bit 11 set, AP enable bit 12 clear).
+    if ((original & (1u << 11)) && !(original & (1u << 12))) {
+      OSSafeReleaseNULL(map);
+      regs = nullptr;
+      return false;
+    }
+    released = (original & ~0x23fu) | 3u;
+    owned = true;
+    return true;
+  }
+  void mux()
+  {
+    if (!owned) return;
+    write(1u, 0u);
+    write(0u, released);
+  }
+  void restore()
+  {
+    if (!owned) return;
+    write(0u, released);
+    write(1u, output);
+    write(0u, original);
+  }
+  void line(bool high) { write(0u, high ? released : (released | (1u << 9))); }
+  bool high() const { return (regs[1] & 1u) != 0u; }
+  void close()
+  {
+    if (owned) {
+      restore();
+      owned = false;
+    }
+    OSSafeReleaseNULL(map);
+    regs = nullptr;
+  }
+};
+
+struct Lamp {
+  Pin sda, scl;
+  BitI2c bus;
+  bool muxed = false;
+  using State = muyubacklight::LampState;
+
+  bool acquire(unsigned i)
+  {
+    if (!sda.acquire(kPins[i][0])) return false;
+    if (!scl.acquire(kPins[i][1])) {
+      sda.close();
+      return false;
+    }
+    bus.configure({this,
+                   [](void *ctx, bool high) { static_cast<Lamp *>(ctx)->sda.line(high); },
+                   [](void *ctx, bool high) { static_cast<Lamp *>(ctx)->scl.line(high); },
+                   [](void *ctx) { return static_cast<Lamp *>(ctx)->sda.high(); },
+                   [](void *ctx) { return static_cast<Lamp *>(ctx)->scl.high(); },
+                   delayUs},
+                  5u, 2000u);
+    return true;
+  }
+  void ensureMuxed()
+  {
+    if (muxed) return;
+    sda.mux();
+    scl.mux();
+    muxed = true;
+    delayUs(nullptr, 12u);
+  }
+  void finishBurst()
+  {
+    if (!muxed) return;
+    sda.restore();
+    scl.restore();
+    muxed = false;
+  }
+  void close()
+  {
+    finishBurst();
+    scl.close();
+    sda.close();
+  }
+  bool recover()
+  {
+    ensureMuxed();
+    return bus.recover();
+  }
+  bool write(uint8_t reg, uint8_t value)
+  {
+    ensureMuxed();
+    const uint8_t tx[] = {reg, value};
+    return bus.write(kAddress, tx, sizeof(tx)) == I2c::ok;
+  }
+  bool read(uint8_t reg, uint8_t &value)
+  {
+    ensureMuxed();
+    return bus.writeRead(kAddress, &reg, 1u, &value, 1u) == I2c::ok;
+  }
+};
+
+struct LampArrayIo {
+  Lamp *lamps;
+  ~LampArrayIo() { finishBurst(); }
+  void finishBurst()
+  {
+    lamps[0].finishBurst();
+    lamps[1].finishBurst();
+  }
+  bool read(unsigned i, uint8_t reg, uint8_t &value) { return lamps[i].read(reg, value); }
+  bool write(unsigned i, uint8_t reg, uint8_t value) { return lamps[i].write(reg, value); }
+  void recover()
+  {
+    (void)lamps[0].recover();
+    (void)lamps[1].recover();
+  }
+};
+
+uint32_t milli(uint32_t fixed) { return uint32_t((uint64_t(fixed) * 1000ULL + 32768ULL) >> 16); }
+
+class NativeProperties {
+ public:
+  explicit NativeProperties(IOService &service) : service_(service), fields_(OSDictionary::withCapacity(6)) {}
+  ~NativeProperties() { OSSafeReleaseNULL(fields_); }
+
+  bool range(const char *key, uint32_t min, uint32_t max, uint32_t value)
+  {
+    OSDictionary *r = OSDictionary::withCapacity(3);
+    const bool ok = fields_ && r && put(r, "min", min) && put(r, "max", max) && put(r, "value", value) &&
+                    fields_->setObject(key, r);
+    OSSafeReleaseNULL(r);
+    return ok;
+  }
+  bool number(const char *key, uint32_t value) { return put(fields_, key, value); }
+  bool scalar(const char *key, uint32_t value) { return service_.setProperty(key, uint64_t(value), 32); }
+  bool data(const char *key, const void *bytes, unsigned size)
+  {
+    OSData *d = OSData::withBytes(bytes, size);
+    const bool ok = d && service_.setProperty(key, d);
+    OSSafeReleaseNULL(d);
+    return ok;
+  }
+  bool commit(const char *key) { return fields_ && service_.setProperty(key, fields_); }
+
+ private:
+  static bool put(OSDictionary *dict, const char *key, uint32_t value)
+  {
+    OSNumber *n = OSNumber::withNumber(uint64_t(value), 32);
+    const bool ok = dict && n && dict->setObject(key, n);
+    OSSafeReleaseNULL(n);
+    return ok;
+  }
+  IOService &service_;
+  OSDictionary *fields_;
+};
+
+}  // namespace
+
+class ErhaiBacklight : public IOService {
+  OSDeclareDefaultStructors(ErhaiBacklight)
+
+  Lamp lamps[2];
+  IOLock *stateLock = nullptr;
+  IOLock *hwLock = nullptr;
+  thread_call_t work = nullptr;
+  bool pmJoined = false;
+  uint32_t level = 0u;
+  muyubacklight::PolicyState policy{};
+  uint64_t failures = 0u;
+
+  static void applyCall(thread_call_param_t self, thread_call_param_t);
+  bool publish(unsigned code, bool calibration);
+  void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
+  bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
+  IOReturn requestDisplay(bool on, bool sync);
+  IOReturn requestBlank(bool blank, bool sync);
+  IOReturn requestNits(int64_t value);
+  IOReturn requestStep(intptr_t delta);
+  void runReadOnlySurvey();
+  void shutdown();
+
+ public:
+  IOService *probe(IOService *provider, SInt32 *score) override;
+  bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
+  void free() override;
+  IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+  using IOService::callPlatformFunction;
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+};
+
+OSDefineMetaClassAndStructors(ErhaiBacklight, IOService)
+
+IOService *ErhaiBacklight::probe(IOService *provider, SInt32 *score)
+{
+  uint32_t mode = 2u;
+  PE_parse_boot_argn("erhai-backlight", &mode, sizeof(mode));
+  if (mode == 0u || !OSDynamicCast(IOPlatformExpertDevice, provider)) {
+    return nullptr;
+  }
+  return IOService::probe(provider, score);
+}
+
+bool ErhaiBacklight::publish(unsigned code, bool calibration)
+{
+  const uint32_t lo = kPanel[kMinLevel].nits, hi = kPanel[kLastLevel].nits;
+  const uint32_t nits = code ? kPanel[muyubacklight::nearestIndex(kPanel, kLastLevel + 1u, code, true)].nits : 0u;
+  NativeProperties params(*this);
+  if (!params.range("brightness", kPanel[kMinLevel].code, kPanel[kLastLevel].code, code) ||
+      !params.range("BrightnessMilliNits", milli(lo), milli(hi), milli(nits)) ||
+      !params.commit("IODisplayParameters")) {
+    return false;
+  }
+  if (!calibration) return true;
+  const uint32_t table[] = {lo, kPanel[(kMinLevel + kLastLevel) / 2u].nits, hi};
+  NativeProperties props(*this);
+  return props.number("lMinProduct", table[0]) && props.number("lMidProduct", table[1]) &&
+         props.number("lMaxProduct", table[2]) && props.number("lMinPanel", table[0]) &&
+         props.number("lMidPanel", table[1]) && props.number("lMaxPanel", table[2]) &&
+         props.commit("backlight-calibration-parameters") &&
+         props.data("backlight-marketing-table", table, sizeof(table)) &&
+         props.data("LmaxProduct", &table[2], sizeof(table[2])) &&
+         props.scalar("LminProduct", (table[0] + 32768u) >> 16) &&
+         props.scalar("LmidProduct", (table[1] + 32768u) >> 16) &&
+         setProperty("backlight-control", true);
+}
+
+void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq)
+{
+  for (unsigned i = 0u; i < 2u; ++i) {
+    setProperty(i == 0u ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
+    setProperty(i == 0u ? "erhai-primary-bl-en" : "erhai-secondary-bl-en", uint64_t(readback[i].blEn), 32);
+  }
+  const bool done = ok && publish(on ? code : 0u, false);
+  if (!done) {
+    IOLockLock(stateLock);
+    const uint64_t errs = ++failures;
+    IOLockUnlock(stateLock);
+    setProperty("erhai-backlight-errors", errs, 64);
+  }
+  setProperty("erhai-backlight-applied", done);
+  setProperty("erhai-backlight-request", seq, 64);
+}
+
+bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut)
+{
+  IOLockLock(hwLock);
+  LampArrayIo io{lamps};
+  const bool ok = muyubacklight::syncLamps(
+      io, kSinks,
+      [this](bool &r, unsigned &c, bool &o, uint64_t &s) {
+        IOLockLock(stateLock);
+        r = policy.ready;
+        c = policy.wantCode();
+        o = policy.wantOn();
+        s = policy.seq;
+        IOLockUnlock(stateLock);
+      },
+      [this](uint64_t seq, bool appliedOk, unsigned code, bool on, const Lamp::State rb[2]) {
+        IOLockLock(stateLock);
+        policy.appliedSeq = seq;
+        IOLockUnlock(stateLock);
+        recordReadback(rb, appliedOk, code, on, seq);
+      },
+      readback);
+  IOLockUnlock(hwLock);
+  if (okOut) *okOut = ok;
+  return ok;
+}
+
+void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t)
+{
+  auto *self = static_cast<ErhaiBacklight *>(arg);
+  Lamp::State readback[2]{};
+  (void)self->syncNow(readback);
+}
+
+IOReturn ErhaiBacklight::requestDisplay(bool on, bool sync)
+{
+  IOLockLock(stateLock);
+  if (!policy.ready) {
+    IOLockUnlock(stateLock);
+    return kIOReturnNotReady;
+  }
+  policy.displayPower = on;
+  if (on) policy.policyBlank = false;
+  ++policy.seq;
+  if (!sync) thread_call_enter(work);
+  IOLockUnlock(stateLock);
+  if (!sync) return kIOReturnSuccess;
+  Lamp::State readback[2]{};
+  return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn ErhaiBacklight::requestBlank(bool blank, bool sync)
+{
+  IOLockLock(stateLock);
+  if (!policy.ready) {
+    IOLockUnlock(stateLock);
+    return kIOReturnNotReady;
+  }
+  policy.policyBlank = blank;
+  ++policy.seq;
+  if (!sync) thread_call_enter(work);
+  IOLockUnlock(stateLock);
+  if (!sync) return kIOReturnSuccess;
+  Lamp::State readback[2]{};
+  return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
+}
+
+IOReturn ErhaiBacklight::requestNits(int64_t value)
+{
+  IOLockLock(stateLock);
+  if (!policy.ready) {
+    IOLockUnlock(stateLock);
+    return kIOReturnNotReady;
+  }
+  if (value > 0) {
+    const uint32_t clamped = value > INT32_MAX ? uint32_t(INT32_MAX) : uint32_t(value);
+    policy.target = kPanel[muyubacklight::nearestIndex(kPanel, kLastLevel + 1u, clamped, false)].code;
+  } else if (value == 0) {
+    policy.target = 0u;
+  } else {
+    IOLockUnlock(stateLock);
+    return kIOReturnBadArgument;
+  }
+  ++policy.seq;
+  thread_call_enter(work);
+  IOLockUnlock(stateLock);
+  return kIOReturnSuccess;
+}
+
+IOReturn ErhaiBacklight::requestStep(intptr_t delta)
+{
+  IOLockLock(stateLock);
+  if (!policy.ready) {
+    IOLockUnlock(stateLock);
+    return kIOReturnNotReady;
+  }
+  const int d = delta > 16 ? 16 : delta < -16 ? -16 : int(delta);
+  policy.target = muyubacklight::stepTarget(kPanel, kLastLevel + 1u, policy.target, d);
+  policy.policyBlank = false;
+  ++policy.seq;
+  thread_call_enter(work);
+  IOLockUnlock(stateLock);
+  return kIOReturnSuccess;
+}
+
+IOReturn ErhaiBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *)
+{
+  const bool wake = powerStateOrdinal != 0u;
+  IOLockLock(stateLock);
+  if (!policy.ready) {
+    IOLockUnlock(stateLock);
+    return kIOPMAckImplied;
+  }
+  policy.systemAwake = wake;
+  ++policy.seq;
+  const uint32_t sleepId = wake ? 0u : ++policy.sleepSeq;
+  IOLockUnlock(stateLock);
+
+  Lamp::State readback[2]{};
+  bool ok = false;
+  (void)syncNow(readback, &ok);
+  if (!wake) {
+    char line[160];
+    muyubacklight::formatSleepLine(line, sizeof(line), sleepId, ok, readback);
+    IOLog("%s\n", line);
+  }
+  return kIOPMAckImplied;
+}
+
+IOReturn ErhaiBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+  if (level >= 2u && name) {
+    if (name->isEqualTo("ErhaiBacklightNits")) return requestNits(int32_t(uintptr_t(p1)));
+    if (name->isEqualTo("ErhaiBacklightDisplay")) return requestDisplay(uintptr_t(p1) != 0u, p4 != nullptr);
+    if (name->isEqualTo("ErhaiBacklightBlank")) return requestBlank(uintptr_t(p1) != 0u, p4 != nullptr);
+    if (name->isEqualTo("ErhaiBacklightStep")) return requestStep(intptr_t(p1));
+  }
+  return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}
+
+void ErhaiBacklight::runReadOnlySurvey()
+{
+  static const uint8_t kRegs[] = {
+    muyubacklight::kRegDevId, muyubacklight::kRegCfg1,   muyubacklight::kRegCfg2,   muyubacklight::kRegBrtLsb,
+    muyubacklight::kRegBrtMsb, muyubacklight::kRegBlEn,  muyubacklight::kRegLcdBias1, muyubacklight::kRegFlags,
+  };
+  for (unsigned i = 0u; i < 2u; ++i) {
+    Lamp::State st{};
+    uint8_t vals[sizeof(kRegs)]{};
+    bool ok = true;
+    {
+      LampArrayIo io{lamps};
+      for (unsigned r = 0u; r < sizeof(kRegs); ++r) {
+        if (!lamps[i].read(kRegs[r], vals[r])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) ok = muyubacklight::readLampState(io, i, st);
+    }
+    if (ok) {
+      note("survey lamp %u (GPIO %u/%u addr 0x%02x): id=%02x cfg1=%02x cfg2=%02x "
+           "bl_lsb=%02x bl_msb=%02x bl_en=%02x bias=%02x flags=%02x (code=%u on=%u)",
+           i, kPins[i][0], kPins[i][1], kAddress, vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
+           st.code, unsigned(st.on()));
+      setProperty(i == 0u ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(st.code), 32);
+      setProperty(i == 0u ? "erhai-primary-bl-en" : "erhai-secondary-bl-en", uint64_t(st.blEn), 32);
+    } else {
+      note("survey lamp %u (GPIO %u/%u addr 0x%02x): I2C read failed", i, kPins[i][0], kPins[i][1], kAddress);
+    }
+  }
+}
+
+bool ErhaiBacklight::start(IOService *provider)
+{
+  level = 2u;
+  PE_parse_boot_argn("erhai-backlight", &level, sizeof(level));
+  if (level == 0u) return false;
+  if (!IOService::start(provider)) return false;
+
+  setProperty("erhai-backlight", level, 32);
+  stateLock = IOLockAlloc();
+  hwLock = IOLockAlloc();
+  work = thread_call_allocate_with_options(applyCall, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+  if (!stateLock || !hwLock || !work || !lamps[0].acquire(0u) || !lamps[1].acquire(1u)) {
+    note("FAILED: could not acquire TLMM GPIO pins (%u/%u, %u/%u) or locks",
+         kPins[0][0], kPins[0][1], kPins[1][0], kPins[1][1]);
+    shutdown();
+    return false;
+  }
+
+  if (level == 1u) {
+    runReadOnlySurvey();
+    for (Lamp &lamp : lamps) lamp.close();
+    setProperty("muyu-backlight-survey", true);
+    registerService();
+    return true;
+  }
+
+  Lamp::State s[2]{};
+  bool probed = false;
+  {
+    LampArrayIo io{lamps};
+    probed = muyubacklight::readLampState(io, 0u, s[0]) && muyubacklight::readLampState(io, 1u, s[1]);
+    if (!probed) {
+      (void)lamps[0].recover();
+      (void)lamps[1].recover();
+      probed = muyubacklight::readLampState(io, 0u, s[0]) && muyubacklight::readLampState(io, 1u, s[1]);
+    }
+  }
+  if (!probed) {
+    note("FAILED: initial KTZ8866 I2C readback failed");
+    shutdown();
+    return false;
+  }
+
+  policy.target = s[0].code ? s[0].code : kDefaultCode;
+  policy.displayPower = s[0].on();
+  policy.systemAwake = true;
+  policy.policyBlank = false;
+
+  Lamp::State rb[2]{};
+  bool applied = false;
+  {
+    LampArrayIo io{lamps};
+    applied = muyubacklight::applyLamps(io, policy.target, policy.displayPower, kSinks, rb);
+  }
+  if (!applied || !publish(policy.displayPower ? policy.target : 0u, true)) {
+    note("FAILED: initial apply or property publish failed");
+    shutdown();
+    return false;
+  }
+  recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+  IOLockLock(stateLock);
+  policy.ready = true;
+  IOLockUnlock(stateLock);
+
+  static IOPMPowerState states[2] = {
+    {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
+  };
+  PMinit();
+  pmJoined = true;
+  if (auto *plat = IOService::getPlatform()) plat->PMRegisterDevice(provider, this);
+  if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
+
+  registerService();
+  note("dual KTZ8866 ready (GPIO %u/%u, %u/%u), inherited code %u (bl_en 0x%02x/0x%02x), display power %u",
+       kPins[0][0], kPins[0][1], kPins[1][0], kPins[1][1],
+       policy.target, rb[0].blEn, rb[1].blEn, unsigned(policy.displayPower));
+  return true;
+}
+
+void ErhaiBacklight::shutdown()
+{
+  bool wasReady = false;
+  if (stateLock) {
+    IOLockLock(stateLock);
+    wasReady = policy.ready;
+    policy.systemAwake = false;
+    ++policy.seq;
+    IOLockUnlock(stateLock);
+  }
+  if (wasReady && hwLock) {
+    Lamp::State rb[2]{};
+    (void)syncNow(rb);
+  }
+  if (stateLock) {
+    IOLockLock(stateLock);
+    policy.ready = false;
+    IOLockUnlock(stateLock);
+  }
+  if (work) {
+    thread_call_cancel_wait(work);
+    thread_call_free(work);
+    work = nullptr;
+  }
+  if (pmJoined) {
+    pmJoined = false;
+    PMstop();
+  }
+  for (Lamp &lamp : lamps) lamp.close();
+}
+
+void ErhaiBacklight::stop(IOService *provider)
+{
+  shutdown();
+  IOService::stop(provider);
+}
+
+void ErhaiBacklight::free()
+{
+  shutdown();
+  if (stateLock) {
+    IOLockFree(stateLock);
+    stateLock = nullptr;
+  }
+  if (hwLock) {
+    IOLockFree(hwLock);
+    hwLock = nullptr;
+  }
+  IOService::free();
+}

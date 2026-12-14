@@ -16,8 +16,10 @@ INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
-           'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'MuyuGpu',
-           'PianoWifi', 'PianoWifiEthernet')
+           'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
+           'MuyuBacklight', 'PianoPolicy', 'MuyuGpu',
+           'PianoUsbHost', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi', 'PianoWifiEthernet',
+           'Sm8750Bluetooth')
 
 SANDBOX = 'com.apple.security.sandbox'
 SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
@@ -103,6 +105,49 @@ def load_copyrights(specs, driver_root):
     return copyrights
 
 
+def verify_bluetooth_stack(path, bluetooth, standin):
+    """Verify the linked Bluetooth family, singleton gating, and inert hardware personalities."""
+    sys.path.insert(0, str(WORK / 'scripts'))
+    from fileset_kc import Kernelcache
+    collection = Kernelcache(path.read_bytes())
+    info = next(s for s in collection.segments if s['name'] == '__PRELINK_INFO')['sections'][0]
+    start = info['fileoff']
+    entries = {row['CFBundleIdentifier']: row for row in plistlib.loads(collection.data[start:start + info['size']].rstrip(b'\0'))['_PrelinkInfoDictionary']}
+    executables = set(collection.entries)
+    problems = []
+    for bundle_id, entry in entries.items():
+        absent = sorted(set(entry.get('OSBundleLibraries', {})) - set(entries))
+        if absent:
+            problems.append(f'{bundle_id}: unresolved library metadata {", ".join(absent)}')
+    usb_profile = any(b in entries for b in ('com.unixnu.driver.PianoUsbHostStack', 'com.unixnu.driver.PianoUsbHostStackA2'))
+    if standin['bundle'] not in executables:
+        problems.append('native platform stand-in executable absent')
+    for bundle_id in standin.get('stands_in_for', ()):
+        if bundle_id in entries:
+            problems.append(f'{bundle_id}: Apple-only hardware implementation was retained')
+    for bundle_id, patches in bluetooth['patch_personalities'].items():
+        if usb_profile and bundle_id != 'com.apple.iokit.IOBluetoothFamily':
+            continue
+        entry = entries.get(bundle_id)
+        if entry is None:
+            problems.append(f'{bundle_id}: absent from collection')
+            continue
+        personalities = entry.get('IOKitPersonalities', {})
+        for name, props in personalities.items():
+            if bundle_id == 'com.apple.iokit.IOBluetoothFamily' and name == 'IOBluetoothHCIController':
+                if props.get('IOProviderClass') != 'IOResources' or props.get('IOResourceMatch') != 'Sm8750BluetoothStack':
+                    problems.append('Bluetooth singleton is not gated on Sm8750BluetoothStack')
+            elif props.get('IOProviderClass') != 'Sm8750BluetoothUnusedHardware':
+                problems.append(f'{bundle_id}/{name}: hardware personality remains active')
+        if set(personalities) != set(patches):
+            problems.append(f'{bundle_id}: personality set differs from reviewed dependency closure')
+    if 'com.apple.iokit.IOBluetoothFamily' not in executables:
+        problems.append('BluetoothFamily executable absent (a fake personality is insufficient)')
+    if problems:
+        raise ValueError('\n'.join(problems))
+    print('Bluetooth stack: real Family retained, singleton gated, imported hardware personalities inert')
+
+
 def main():
     native = INPUTS / 'native'
     persistent = sys.argv[1:] == ['--persistent-data']
@@ -122,6 +167,13 @@ def main():
             for patch in sorted((native / 'patches' / group).glob('*.patch')):
                 subprocess.run(['git', '-C', builder, 'apply', patch], check=True)
         (builder / 'configs/kc-keep.txt').write_text(KEEP.read_text())
+        normalized = staging / 'desktop_collection.normalized.bin'
+        subprocess.run(['python3', native / 'tooling/k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
+        index = MODULES.index('Sm8750Bluetooth')
+        bluetooth = json.loads(specs[index].read_text())
+        del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
+        specs[index] = staging / 'Sm8750Bluetooth.json'
+        specs[index].write_text(json.dumps(bluetooth))
         identity = runpy.run_path('/project/tools/project_identity.py')
         descriptors = [json.loads(path.read_text()) for path in specs]
         identifiers = {spec['bundle'] for spec in descriptors}
@@ -155,13 +207,13 @@ def main():
             "['extra_rebinds']([a for a in sys.argv[1:] if not a.startswith('-')][0], module.fileset_kc)")
         driver.write_text(driver_source)
         layout = staging / 'segments.json'
-        subprocess.run(['python3', builder / 'k27/kc27-layout.py', base, kernel,
+        subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
                         '--natives', OBJECTS], check=True)
         segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']
         layout.write_text(json.dumps(dict(DATA_CONST_START=segments['__DATA_CONST'], DATA_START=segments['__KLDDATA'])))
         candidate = staging / 'collection.bin'
         env = dict(os.environ, KC_NATIVE_PLACEMENT='best-fit', KC_SEGADDRS_JSON=str(layout))
-        command = ['python3', builder / 'k27/kc-build273-piano.py', base, kernel, candidate, '--keep', *keep,
+        command = ['python3', builder / 'k27/kc-build273-piano.py', normalized, kernel, candidate, '--keep', *keep,
                    '--native', *specs]
         with (Path('/build') / f'collection{suffix}.log').open('w') as report:
             subprocess.run(command, env=env, check=True, stdout=report, stderr=subprocess.STDOUT)
@@ -171,6 +223,7 @@ def main():
         compacted = staging / 'collection.compact.bin'
         subprocess.run(['python3', native / 'tooling/k273/compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
+        verify_bluetooth_stack(candidate, bluetooth, json.loads(specs[MODULES.index('ARMPlatformStandIn')].read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
                  {s['bundle'] for s in descriptors if 'objects' not in s})

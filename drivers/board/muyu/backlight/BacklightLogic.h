@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Portable dual-KTZ8866 backlight state machine for Xiaomi Pad 7 Pro (muyu, SM8635).
+// Hardware protocol matched to stock msm_drm.ko ktz_update_status:
+//   - Only writes registers 0x04 (LSB bits 2:0), 0x05 (MSB bits 10:3), and 0x08 (BL_EN bit 6 | sink mask).
+//   - Never writes 0x01, 0x02, 0x03, 0x09 (LCD bias), 0x11, or 0x15.
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
+
+namespace muyubacklight {
+
+constexpr uint8_t kRegDevId = 0x01u;
+constexpr uint8_t kRegCfg1 = 0x02u;
+constexpr uint8_t kRegCfg2 = 0x03u;
+constexpr uint8_t kRegBrtLsb = 0x04u;
+constexpr uint8_t kRegBrtMsb = 0x05u;
+constexpr uint8_t kRegBlEn = 0x08u;
+constexpr uint8_t kRegLcdBias1 = 0x09u;
+constexpr uint8_t kRegFlags = 0x0fu;
+constexpr uint8_t kBlEnBit = 0x40u;
+
+struct LampState {
+  unsigned code = 0u;
+  uint8_t blEn = 0u;
+
+  bool on() const { return (blEn & kBlEnBit) != 0u && (blEn & 0x3fu) != 0u; }
+  bool fullyOff() const { return code == 0u && (blEn & kBlEnBit) == 0u; }
+};
+
+struct PolicyState {
+  bool ready = false;
+  bool displayPower = false;
+  bool systemAwake = true;
+  bool policyBlank = false;
+  unsigned target = 0u;
+  uint64_t seq = 0u;
+  uint64_t appliedSeq = 0u;
+  uint32_t sleepSeq = 0u;
+
+  bool wantOn() const { return ready && systemAwake && displayPower && !policyBlank && target != 0u; }
+  unsigned wantCode() const { return wantOn() ? target : 0u; }
+};
+
+template <class Io>
+inline bool readLampState(Io &io, unsigned i, LampState &s)
+{
+  uint8_t lo = 0u, hi = 0u;
+  if (!io.read(i, kRegBlEn, s.blEn) || !io.read(i, kRegBrtLsb, lo) || !io.read(i, kRegBrtMsb, hi)) {
+    return false;
+  }
+  s.code = (unsigned(hi) << 3) | (lo & 7u);
+  return true;
+}
+
+template <class Io>
+inline bool applyLamps(Io &io, unsigned code, bool on, uint8_t kSinks, LampState out[2])
+{
+  LampState initial[2]{};
+  if (!readLampState(io, 0u, initial[0]) || !readLampState(io, 1u, initial[1])) {
+    return false;
+  }
+
+  const unsigned clamped = code > 2047u ? 2047u : code;
+  const unsigned actual = on ? clamped : 0u;
+  const bool wantOn = on && actual != 0u;
+  const uint8_t wantBlEn = wantOn ? uint8_t(kBlEnBit | kSinks) : uint8_t(kSinks);
+
+  for (unsigned i = 0u; i < 2u; ++i) {
+    if (wantOn) {
+      const bool turningOn = !initial[i].on();
+      if (turningOn || initial[i].code != actual) {
+        if (!io.write(i, kRegBrtLsb, uint8_t(actual & 7u)) ||
+            !io.write(i, kRegBrtMsb, uint8_t(actual >> 3))) {
+          return false;
+        }
+      }
+      if (turningOn || initial[i].blEn != wantBlEn) {
+        if (!io.write(i, kRegBlEn, wantBlEn)) {
+          return false;
+        }
+      }
+    } else {
+      if (initial[i].blEn != wantBlEn) {
+        if (!io.write(i, kRegBlEn, wantBlEn)) {
+          return false;
+        }
+      }
+      if (initial[i].code != 0u) {
+        if (!io.write(i, kRegBrtLsb, 0u) || !io.write(i, kRegBrtMsb, 0u)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  bool complete = true;
+  for (unsigned i = 0u; i < 2u; ++i) {
+    if (!readLampState(io, i, out[i])) {
+      complete = false;
+      continue;
+    }
+    if (out[i].code != actual || out[i].blEn != wantBlEn) {
+      complete = false;
+    }
+  }
+  return complete;
+}
+
+template <class Io, class NextDesired, class OnApplied>
+inline bool syncLamps(Io &io, uint8_t kSinks, NextDesired &&nextDesired, OnApplied &&onApplied,
+                      LampState readback[2], unsigned maxRetries = 2u)
+{
+  bool lastOk = false;
+  for (;;) {
+    bool ready = false, on = false;
+    unsigned code = 0u;
+    uint64_t seq = 0u;
+    nextDesired(ready, code, on, seq);
+    if (!ready) {
+      return false;
+    }
+    bool done = false;
+    for (unsigned attempt = 0u; attempt <= maxRetries; ++attempt) {
+      done = applyLamps(io, code, on, kSinks, readback);
+      if (done) {
+        break;
+      }
+      bool r2 = false, on2 = false;
+      unsigned c2 = 0u;
+      uint64_t seq2 = 0u;
+      nextDesired(r2, c2, on2, seq2);
+      if (!r2 || seq2 != seq) {
+        break;
+      }
+      if (attempt < maxRetries) {
+        if constexpr (requires(Io &x) { x.recover(); }) {
+          io.recover();
+        }
+      }
+    }
+    onApplied(seq, done, code, on, readback);
+    lastOk = done;
+
+    bool rNext = false, onNext = false;
+    unsigned cNext = 0u;
+    uint64_t seqNext = 0u;
+    nextDesired(rNext, cNext, onNext, seqNext);
+    if (!rNext || seqNext == seq) {
+      break;
+    }
+  }
+  return lastOk;
+}
+
+template <class Point>
+inline unsigned nearestIndex(const Point *table, unsigned count, uint32_t value, bool byCode)
+{
+  if (!table || count == 0u) return 0u;
+  unsigned first = 0u, last = count - 1u;
+  auto at = [&](unsigned n) -> uint32_t { return byCode ? uint32_t(table[n].code) : table[n].nits; };
+  if (value <= at(first)) return first;
+  if (value >= at(last)) return last;
+  while (last - first > 1u) {
+    const unsigned mid = (first + last) / 2u;
+    if (at(mid) < value) first = mid;
+    else last = mid;
+  }
+  return (value - at(first)) <= (at(last) - value) ? first : last;
+}
+
+template <class Point>
+inline unsigned stepTarget(const Point *table, unsigned count, unsigned currentCode, int delta, unsigned steps = 16u)
+{
+  if (!table || count == 0u) return 0u;
+  if (delta == 0) return currentCode ? currentCode : table[0].code;
+  const unsigned maxIdx = count - 1u;
+  const unsigned stride = (steps && maxIdx >= steps) ? (maxIdx / steps) : 1u;
+  const int curIdx = currentCode ? int(nearestIndex(table, count, currentCode, true)) : 0;
+  int nextIdx = curIdx + delta * int(stride);
+  if (nextIdx < 0) nextIdx = 0;
+  if (nextIdx > int(maxIdx)) nextIdx = int(maxIdx);
+  return table[unsigned(nextIdx)].code;
+}
+
+inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readOk, const LampState s[2])
+{
+  if (!buf || !cap) return;
+  const bool off = readOk && s[0].fullyOff() && s[1].fullyOff();
+  snprintf(buf, cap,
+           "MuyuBacklight: sleep #%u: lamps %s (code %u/%u, bl_en 0x%x/0x%x)",
+           sleepSeq, off ? "off" : "ON", s[0].code, s[1].code, unsigned(s[0].blEn), unsigned(s[1].blEn));
+}
+
+}  // namespace muyubacklight
