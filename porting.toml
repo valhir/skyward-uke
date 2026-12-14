@@ -2208,6 +2208,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot83_fwlog_all_offline_prep"
+name = "WCN7850 Boot 82 Q6 Cross-Ref & Boot 83 Lossless 64KiB/48-Frame noteDrain Offline Prep"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "tools/wifi-boot82-fwlog-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "Built tools/wifi-boot82-fwlog-xref.py verifying all 8 wpm_change_req strings in amss20.bin, Hexagon v68 disassembly of wal_rx_ring_setup_msg_handler (0x0189ca04 call 0x01c49c68 -> 0x0189ca08 -> 0x0189ca5c call 0x01288438 -> 0x0189ca64 call 0x0136fa90), Android vs macOS 0x3003 SCAN_SET_CHAN_LIST reg_info diffs, 58 CTL_ENGINE Rule NOT FOUND hits (52 with regDmn=255), and gDeferDropped=316 root cause (480-line kDeferLines overflow).",
+  "Implemented Boot 83 lossless fwlog capture (commit fe3d0d2): expanded full capture capacity to kFwlogFullMaxBytes=65536u / kFwlogFullMaxFrames=48, moved FwlogFullMeta into global BSS gFwlogFullMeta[48] alongside gFwlogFullBuf[65536] (zero stack impact, sizeof(Link) < 12288), kept kFwlogRingMax=24 / kFwlogWords=8 intact, and added noteDrain() before loop & per frame in dumpFwlog.",
+  "Built clean detached-worktree (.wt-boot83, removed) persistent KernelCollection at ../muyu-build/boot83-fwlog-all-offline/kernelcollection-persistent.bin (112541696 bytes, SHA-256 1541a64cf933b5bf5a1b3f4c5d5c4a26c67859da7680183a57b50bfdf3fcf94c, 78 entries, 0 problem slots, PianoWifi 871 pointers) and packed 100% offline Boot 83 image at ../muyu-build/boot83-fwlog-all/image/ (piano-wifi-fwlog=7, esp.img 6ae81dcd64ab4eb251e08e5f43b291a99adc32c744e1c801293ca7a3db0fba1d, esp.simg 98b01ede22b6f1d02edb0c704f1b4e3be1c46b61a0257d84686725b563bbbc18, BOOT.BIN d5daeeac5b62c664751958dcfe70885c1e9ab48c024a9a9d066cc2bdca0eaa24) without touching macos_esp (still f5cb9e74 on Android _a).",
+]
+evidence = [
+  "14/14 PianoWifi host unit tests + 5/5 ASan/UBSan test suites PASS on commit fe3d0d2.",
+  "python3 tools/wifi-boot82-fwlog-xref.py --selftest --check PASS (boot82=478/478 defer_drop=316, ctl255=52, ini_unalloc=1, boot83=65536B/48f/drain=2; --out inside repo exits 2) and all regression scripts PASS.",
+]
+next_action = [
+  "Wait for explicit user authorization to run single controlled Boot 83 live test (../muyu-build/boot83-fwlog-all/image, piano-wifi-fwlog=7) to capture seq 0..28 (including during-scan seq 15..28) losslessly.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

@@ -2406,3 +2406,37 @@ python3 tools/wifi-fwlog-decode.py --check \
   --log /Users/yujiale/muyu-private-dump/boot82-wifi.log \
   --out /Users/yujiale/muyu-private-dump/boot82-fwlog-decoded.json
 ```
+
+---
+
+## 67. 纯离线分析与 Boot 83 筹备（Boot 82 Q6 交叉反汇编、`gDeferDropped=316` 根因修复、`64 KiB`/`48` 帧 + `noteDrain()` 持久化 KC 与离线镜像包，`host-verified`，2026-12-14）
+
+在零 `adb`、零刷机、`macos_esp` 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`（Android `_a`）原封不动的约束下，本节完成 Boot 82 解码暴露的 Q6 调用点纯离线反汇编、核平 `seq 10..21` 截断与 `316` 行日志丢失根因，并构出无损全量捕获的 **Boot 83** 持久化 KC 与离线镜像包（本地提交 `fe3d0d2`）。
+
+### 67.1 Boot 82 Q6 交叉反汇编、`0x3003` 对比与 `gDeferDropped=316` 根因（`host-verified`）
+
+- 新增纯离线脚本 [`tools/wifi-boot82-fwlog-xref.py`](../tools/wifi-boot82-fwlog-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`）：
+  1. **`wpm_change_req` 函数定位与 `caller 0x0189ca08` Hexagon v68 反汇编**：解析 `amss20.bin` 内全部 `8` 个字符串地址（`0x014fb9bd` `wal_soc_fast_wake_request`、`0x01a5b044` `wal_rx_ring_setup_msg_handler`、`0x01a5b690` `wal_tx_mon_ring_setup_msg_handler`、`0x01a5b02d` `wal_rx_fse_msg_handler`、`0x01a5b00e` `wal_rx_fisa_config_msg_handler`、`0x01a5f3c0` `dispatch_wlan_pdev_cmds`、`0x01a5afea` `wal_rx_enable_lro`、`0x01a59ba8` `wal_channel_change___RAM`），并在 `seg[16]` `0x0189c940..0x0189cb00`（即 `wal_rx_ring_setup_msg_handler`，`0x189cadc` 加载 `##0x1a5b044`）精准还原 `0x189ca04: call 0x1c49c68`（`wal_rx_suspend`）-> `0x189ca5c: call 0x1288438`（`rx_ring_setup`）-> `0x189ca64: call 0x136fa90`（`wal_rx_resume`）；`wal_rx_control.c`、`wal_rx_mgmt.c`、`whal_recv_config_patch.c` 及 `caller 0x01c45f90` 均驻留 Q6 ROM。
+  2. **Android vs Boot 82 `0x3003`（`CTL_ENGINE`）与 `g_ini_iteminfo`**：核平 `android-baseline-20261213/kprobe_wmi_init_full.txt` `cmd=0x3003`（`12` 行采样，`w16=0x221801, w17=0x170000, w18=0x11700`）vs Boot 82 解码 `SCAN_SET_CHAN_LIST` `13` 信道（`ch_info=0x1, reg_info_1=0x2e2e00, reg_info_2=0x2e00`）；Boot 82 `seq 8..9` 共报 `58` 次 `CTL_ENGINE: Rule NOT FOUND!`（`regDmn = 255`: `52` 次、`regDmn = 1`: `4` 次、`regDmn = 0`: `2` 次），`seq 0` 报 `1` 次 `g_ini_iteminfo is not allocated`。
+  3. **`seq 10..28` 截断双因实证**：`boot82-wifi.log` 末行实录 **`316 line(s) came while 480 held ones were not printed yet and were not kept`**，证明并非单纯 `IOLog` 限流，而是 `dumpFwlog` 一次性突发写入超过 `kDeferLines = 480` 环形队列触发直接丢行（导致 `seq 9 +256/1484` 至 `seq 21` 丢失），同时后 `7` 帧（`seq 22..28`）超出原 `32 KiB`（`24` 帧上限）。
+
+### 67.2 Boot 83 栈安全无损 `64 KiB`/`48` 帧 + `noteDrain()` 改造与离线镜像（本地提交 `fe3d0d2`）
+
+- [`WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h) / [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) / [`wmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp)：将 `kFwlogFullMaxBytes` 扩至 `65536u`、`kFwlogFullMaxFrames` 设为 `48`（保留 `kFwlogRingMax = 24, kFwlogWords = 8` 不变），并将 `gFwlogFullMeta[kFwlogFullMaxFrames]` 与 `gFwlogFullBuf[kFwlogFullMaxBytes]` 同置全局静态 BSS（零栈增量，`sizeof(Link) < 12288`）；`dumpFwlog` 于输出头后及每帧 `fwloghex` 后调用 `noteDrain()` 排空 `480` 行队列，阻止 `gDeferDropped`。**`14/14` 项主机单测 + `5/5` ASan/UBSan + 全套审计 PASS**。
+- **干净独立 worktree `.wt-boot83`（`fe3d0d2`，构完已移除）持久 KC 与离线 Boot 83 镜像包（`../muyu-build/boot83-fwlog-all/image/`，`piano-wifi-fwlog=7`，`shasum -a 256 -c` 全 `OK`）**：
+
+| 工件 | 大小（bytes） | SHA-256 | 说明 |
+| :--- | ---: | :--- | :--- |
+| `kernelcollection-persistent.bin` | `112,541,696` | `1541a64cf933b5bf5a1b3f4c5d5c4a26c67859da7680183a57b50bfdf3fcf94c` | `78` entries、`0 problem slots`、`PianoWifi` `871` ptrs |
+| `esp.img` | `1,073,741,824` | `6ae81dcd64ab4eb251e08e5f43b291a99adc32c744e1c801293ca7a3db0fba1d` | `../muyu-build/boot83-fwlog-all/image/` |
+| `esp.simg` | `201,330,524` | `98b01ede22b6f1d02edb0c704f1b4e3be1c46b61a0257d84686725b563bbbc18` | 稀疏镜像（反解哈希与 `esp.img` 一致） |
+| `BOOT.BIN` | `198,874,756` | `d5daeeac5b62c664751958dcfe70885c1e9ab48c024a9a9d066cc2bdca0eaa24` | `KC=1541a64c...`、`ADT=75296`、`seed=85805360` |
+| `boot-esp-persistent.img` / `boot-args.txt` | `3,633,152` / `1,591` | `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899` / `74051ad735d3df0e00ca619627c402382769810e77b73a321de71eefbdf0ef92` | 与前序 Boot 一致（`piano-wifi-fwlog=7`） |
+
+- **已证实**：Boot 82 Q6 调用链/告警全部离线交叉定位、`gDeferDropped=316` 根因已修、Boot 83 全 `14/14` 单测 + `5/5` ASan/UBSan + KC/镜像包纯离线证实。
+- **待实机判定（推断/仍未知）**：扫描收包窗 `seq 15..28`（含 `+1885ms step=626` 收帧至 `rx0_tp=0x18, dst0_hp=0x80` 全过程）的 Q6 `tlv=0x11` 消息，须待用户授权 **Boot 83** 实机采集后由 `wifi-fwlog-decode.py` 全量解码。
+
+```sh
+python3 tools/wifi-boot82-fwlog-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/boot82-fwlog-xref.json
+```
