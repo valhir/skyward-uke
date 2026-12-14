@@ -2284,3 +2284,56 @@ python3 tools/wifi-boot-matrix.py --check --min 76
 ```sh
 python3 tools/wifi-boot-matrix.py --check --min 76
 ```
+
+---
+
+## 63. 离线参考物料归档：WoA FastConnect 7800（`1.0.4392.1500`）CAB 拆解与 `Data20.msc` ROM 诊断字典匹配（纯离线，2026-12-14）
+
+- **来源与仓外归档路径**：Microsoft Update Catalog `Qualcomm Communications Inc. - Net - 1.0.4392.1500`（Update ID `d8265830-14dc-43bb-9a44-33e654974577`，CAB SHA-256 `5b2933f8c066c392cc70a30cf65e96207d4e5cdc6d0e20fb2bbe998234494a41`，来自 WoA 通用打包 `UkeWoA_WiFi_ARM64_FastConnect7800_20261213.zip`；其 `README.txt` 注明尚未在平板 Windows 读取完整 `SUBSYS` ID，不适配小米板级 BDF）。按仓外隔离原则，仅从 CAB 提取 `3` 份具离线逆向/交叉对照价值的物料至 `../muyu-private-dump/woa-fastconnect7800-1.0.4392.1500/` 并写入 `SHA256SUMS`。
+
+| 文件名 | 大小（bytes） | SHA-256 | 定位与适用边界 |
+| :--- | ---: | :--- | :--- |
+| `Data20.msc` | `1,510,137` | `44f472870771bb5022764e62e29c1f5625d53b47b0e0a79cd86849b5a446bbaa` | Q6 固件二进制诊断日志（`WMI 0x1d011`）解码字典；`VERSION:268535144`（`0x10018568`）；共 `15,007` 条解析词条，其中 `13,503` 条 `ID 16384..30280` 属 WCN7850 v2 硅片 Q6 ROM 共用词条（覆盖 `whal_sring_patch.c`、`whal_recv_recovery.c`、`whal_error_handler.c`、`wal_rx_recovery_control.c`、`wal_rx_fast.c` 等），`1,504` 条 `ID 0..1503` 属 Windows 分支 `WLAN.HMT.1.1.c5` RAM patch（与原厂 `2.0.c2` 不保证 1:1 对应） |
+| `qcwlanhmt8380.sys` | `3,867,488` | `6088b3f894be99a83fcb0badd2393218473810252b66416803a479e9b7f155fd` | 高通 Windows ARM64 官方 `TARGET_TYPE_WCN7850` 独立驱动（单文件合入 MHI、QMI WLFW、DP/SRNG/RXDMA、HTT、WMI，保留 `dp_rxdma_ring_config`/`hal_srng_setup`/`htt_h2t_rx_ring_cfg`/`tp_addr`/`wlfw_*` 等字符串），可作脱离 Linux/Android `cnss2` 平台层的跨 OS 离线交叉参照（无 PDB 符号，优先级低于原厂 Android 基线） |
+| `wlanfw20.mbn` | `6,082,624` | `74f2ffde049d523cba7bc7660f4d9806110bbe1d1ecac9565f50028652a861f3` | `WLAN.HMT.1.1.c5-00310-QCAHMTSWPL_V1.0_V2.0_SILICONZ-1`（同变体 `7850.wlanfw.eval_v2_TOQ`），仅作与原厂 `amss20.bin`（`WLAN.HMT.2.0.c2-00035`）的离线反汇编差异对照 |
+
+- **已证实关键交叉匹配**：
+  1. `Data20.msc` 的 `VERSION:268535144`（`0x10018568`）与平板原厂 `amss20.bin`（偏移 `0xdf098`：`0x10018568` / `0x000132a6`）、CAB 内 `wlanfw20.mbn`（偏移 `0xe8098`：`0x10018568` / `0x000132a6`）以及 **Boot 81b** 实机捕获的 `29` 条 `0x1d011` WMI diag 封装头（`00000004 10018568 00000000 00020004 000132a6`）完全一致。
+  2. 当前 Boot 81b 仅打印每条 `0x1d011` 前 `8` 字（`kFwlogWords=8`，仅含外层版本头）；后续如需查看 Q6 内部运行期日志，只需扩展导出 `0x1d011` 完整 `tlv=0x11` 载荷，即可直接用 `Data20.msc` 解码全部 ROM 词条。
+- **明确边界**：CAB 内 `bdwlan*.elf` 全为 PC OEM 模组（NCM825/NCM865A）配置、不含小米 `bd_o81.elf`，`wlanfw20.mbn` 与 `bdwlan*.elf` **严禁**直接替换平板 `modem_a` 原厂固件；`Install-WiFi.*`/`*.inf`/`*.cat` 对 macOS 移植无用未归档。
+
+---
+
+## 64. 零重启 HyperOS 只读补采：候选 R1 缺失 Q6 ROM 窗与 Boot 81b `0x1d011` 交叉闭环（`device-verified` 采集 + `host-verified` 离线反汇编，2026-12-14）
+
+在 §63 归档 WoA 离线字典并由 Boot 81a/81b 实机排除 MLO TLV `0x26` 与 `sendIni=0` 后，按零重启白名单流程对停在 HyperOS Android `_a`（`macos_esp` 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 原封不动）执行候选 **R1** 只读补采，并完成 `100%` 纯离线 Hexagon 反汇编与脚本固化（[`tools/wifi-q6rom-rxdma-r1-xref.py`](../tools/wifi-q6rom-rxdma-r1-xref.py)）。
+
+### 64.1 零重启白名单只读采集实证（`device-verified`）
+
+- **仓外输出目录**：`../muyu-private-dump/android-q6rom-rxdma-r1-20261214/`（`12` 项只读读取、总计 **`30,336 B`**、`mem_type=0x25`，`0` 写入、`0` 重启）。
+- **一致性与零扰动校验**：全部 `12` 次读取 `rc=0`、`hard=0`、`soft=0`、`wifi_ok=True`；首尾探针 `probe_hi == probe_hi_end == 4ddb9308348b...`；采完已清理 `/data/local/tmp/athdiag`，`macos_esp` 校验仍为 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`。
+
+| 文件 | Q6 VA 范围 | 大小（B） | SHA-256（前 16 位） | 主要涵盖入口 / 用途 |
+| :--- | :--- | ---: | :--- | :--- |
+| `probe_hi.bin` / `probe_hi_end.bin` | `0x0147f000+0x40` | 64 | `4ddb9308348bdf66` | 前后只读探针全等 |
+| `w_1f20800.bin` / `w_1c92c00.bin` | `0x01f20800..1800`, `0x01c92c00..3400` | 4096 / 2048 | `cd2eda3542c25c1d` / `90ea297c368e11dc` | `HAL_SRNG` 虚表尾 `+0xa8..+0xdc`（`14` 槽）及 `0xe0906000/9000` |
+| `w_1e56000.bin` / `w_1e57000.bin` | `0x01e56000..0x01e58000` | 4096 / 4096 | `c187d67e68f1033f` / `00a726e21810e8d3` | `w_e54800` 续段（`0xe090f008`、`0xe0954140`、`0xf30041a0..5580`） |
+| `w_1c1fb00.bin` / `w_1c21200.bin` | `0x01c1fb00..0200`, `0x01c21200..1900` | 1792 / 1792 | `13b5e1a3aa227452` / `6cfdd4a3c371d999` | 填平 `w_1c1eb00..w_1c21900` 间空隙 |
+| `w_1c23000.bin` / `w_1c24000.bin` | `0x01c23000..0x01c24800` | 4096 / 2048 | `71d7da114f6b59d0` / `89e3183dd287133a` | `0x01c23b28` (`0xe094afc0`) 与 `0x01c24020`（`w_c94400` 跳转目标） |
+| `w_1c4b000.bin` / `w_1e43c00.bin` | `0x01c4b000..c000`, `0x01e43c00..4400` | 4096 / 2048 | `1a4d275a23cf83c8` / `e20da8d59a3064e5` | `line#845` 助手 `0x01c4be38` 与 `tp_addr` 槽分配器 `0x01e43ff0` |
+
+### 64.2 纯离线 Hexagon 反汇编核心证实（`host-verified`）
+
+1. **`HAL_SRNG` 虚表 `+0xa8..+0xdc`（`14` 槽）全部归因 `WFSS_PMM` 休眠保持（零 `tp_addr` 写回）**：`+0xa8`/`+0xac`/`+0xb0`/`+0xb4`/`+0xb8`/`+0xbc`/`+0xc0`/`+0xc4`/`+0xc8` 仅读写 `0xe0b42054`/`58`/`5c`/`60`/`6c`/`74`/`a0` 与 `0x01532780`，`+0xcc..+0xdc` 为调用 `0x01f21894` 与 `0x0141d0b8..dc` 的 PMM 存/取钩子。
+2. **`tp_addr` 槽分配器（`0x01c9488c` -> `0x01e43ff0`）与 `line#845` Refill 助手（`0x01c4be38`）闭环**：
+   - `0x01e43ff0` (`r7 = *(0x0141d878)` -> `0x01e43ffc` + `0x01e44194`) 为通用位图/空闲表分配器，以 `ct0` 从 `pool+0x48` 位图分配 `pool+0x20 + idx * pool+0x8` 槽位；`0x01c9488c` 在 `rx0`/`rx1`/`rx3` 三环统一分配 `4 B` SRAM `tp_addr` 并写 `0`。
+   - `0x01c4be38` 检查 `*(r18+0x614)`/`*(r18+0x34c)`/`*(r18+0x2d4)` 并调用 `0x01e5504c`/`0x01e550f4`（SRNG `+0x20/+0x28`）与 `*(r18+0xcb4)` 门槛以完成 `line#845` 前的缓冲补给。
+3. **`hal_srng_advance_tp` (`0x01e5582c`) 零新增调用者与 Boot 81b `0x1d011` 头证实**：`0x01c24020` 转入 `0x01e557a8`（`+0x74`），全 `10` 个 R1 新窗内对 `0x01e5582c` 仍为 **`0` 处直接调用**；另证实 Boot 81b `0x1d011` 头 `0x10018568` / `0x000132a6` 精确对应 `amss20.bin` `seg[14] @0x01405090 = {1, 0xe3, 0x10018568, 0x000132a6}` 与 §63 `Data20.msc` 版本一致。
+
+- **已证实**：至此 `amss20` 及已采 `36` 块（`122,496 B`）Q6 ROM 窗中，**主机侧可控静态与 `HAL_SRNG` 虚表机制全量清零**。
+- **推断/仍未知**：由于不解析 `0x1d011` `1.4 KB` 载荷内究竟上报了哪一条 `Data20.msc` 事件，Q6 内部在运行期跳过/阻塞 `rx1`/`rx3` `tp_addr` 推进的具体固件条件仍未知；下一步可在 `boot82` 导出完整 `0x1d011` `tlv=0x11` 二进制流配合 §63 `Data20.msc` 解码，或继续顺 `0x01e4` / `0x01c1e` 等零重启只读窗追索。
+
+```sh
+python3 tools/wifi-q6rom-rxdma-r1-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/q6rom-rxdma-r1-report.json
+```

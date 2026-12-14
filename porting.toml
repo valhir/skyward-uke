@@ -2142,6 +2142,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_q6rom_rxdma_r1_audit"
+name = "WCN7850 Candidate R1: Zero-Reboot HyperOS Q6 ROM Gap Capture (30,336 B) & Boot 81b 0x1d011 Cross-Reference"
+status = "device-verified"
+sources = [
+  "tools/wifi-q6rom-rxdma-r1-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "Captured 12 zero-reboot read-only entries (30,336 B, mem_type=0x25) on HyperOS _a via athdiagpfs into ../muyu-private-dump/android-q6rom-rxdma-r1-20261214/ with macos_esp untouched at f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a (rc=0, hard=0, soft=0, wifi_ok=True, probe_hi == probe_hi_end == 4ddb9308348b).",
+  "Disassembled all 14 HAL_SRNG vtable tail slots +0xa8..+0xdc (w_1f20800.bin, w_1c92c00.bin), proving they are 100% WFSS_PMM retention/power glue (0xe0b42054..a0 + 0x01532780 + 0x0141d0b8..dc), with zero RXDMA tp_addr writeback logic.",
+  "Disassembled 0x01e43ff0 (bitmap/slab slot allocator invoked by 0x01c9488c tp_addr setup), 0x01c4be38 (line#845 refill helper calling 0x01e5504c/0x01e550f4 and checking +0xcb4), and confirmed 0 direct callers of hal_srng_advance_tp (0x01e5582c) across all 10 new R1 ROM windows; verified Boot 81b 0x1d011 header words 0x10018568/0x000132a6 match amss20 seg[14] @0x01405090..9c and Data20.msc.",
+]
+evidence = [
+  "python3 tools/wifi-q6rom-rxdma-r1-xref.py --selftest --check PASS (r1=12/30336B, vt_tail=14, adv_tp_callers=0, diag_hdr=0x10018568/0x000132a6; --out inside repo exits 2).",
+  "llvm-objdump --mcpu=hexagonv68 verification across all 10 new R1 Q6 ROM windows and amss20.bin seg[14].",
+]
+next_action = [
+  "Either add full WMI 0x1d011 tlv=0x11 payload export (paired with offline Data20.msc decoding) or continue read-only Q6 ROM gap tracing when explicitly authorized.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
