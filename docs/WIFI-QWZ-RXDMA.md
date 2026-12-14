@@ -2222,3 +2222,34 @@ python3 tools/wifi-boot81-fwlog-audit.py --selftest --check \
   --image-dir ../muyu-build/boot81a-mlo-fix/image \
   --image-dir ../muyu-build/boot81b-fwlog/image
 ```
+
+---
+
+## 61. Boot 81a 实机结果（`c19c4c0` MLO TLV `0x26` 修正首发 + `piano-wifi-fwlog=0`、`q6peek=1`，`device-verified`，2026-12-14）
+
+在获得用户明确实机授权后，使用 §60 构建的 [`boot81a-mlo-fix`](../../muyu-build/boot81a-mlo-fix/image/SHA256SUMS) 对平板执行单次受控 **Boot 81a** 实机测试（单变量测试 `c19c4c0` 修复后的原厂对称 MLO TLV `0x26` `{0,2,0,1,1,1}` + `piano-wifi-qmi-stock=1`，`piano-wifi-fwlog` 保持默认 `0`）。
+
+### 61.1 实机镜像校验、日志指纹与恢复核验（已证实）
+
+- **测前与测中 `macos_esp`**：测前平板 `macos_esp` 为 `full-interactive`（SHA-256 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`，已 APFS 克隆备份至 `../muyu-build/boot81a-mlo-fix/backup-orig` 并校验 `esp.img`/`esp.simg` OK）；刷入 Boot 81a 后实机核对 `macos_esp` == `7cb10b2efddd51018f7c77b0243cce33e9195f7bbffa7a90a48bed52a85723eb`。
+- **捕获私有日志**：
+  - `../muyu-private-dump/boot81a-xnu.log`：`263,841` bytes，SHA-256 `a8dbcd3fd6fa399fe83790a6153c99860708560d5dc1ebce28a9b88dba3ab439`。
+  - `../muyu-private-dump/boot81a-wifi.log`：`113,923` bytes，SHA-256 `823ad6a43fb732fb820f958aaa205b3545d6da30ce330839449880cee5cea5b2`。
+- **测后立即恢复**：立即执行 `run.zsh restore` 将 `macos_esp` 恢复至 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`，平板回到 Android `_a`（`sys.boot_completed=1`）并实机核对完整 SHA-256 一致。
+
+### 61.2 QMI、扫描与 `q6peek` 核心对照（已证实）
+
+| 观测阶段 | 实测关键读数（`boot81a-wifi.log`） | 与 Boot 79 / Boot 80 对照结论 |
+| :--- | :--- | :--- |
+| Level 5 QMI（Run 1 / Run 2） | Run 1 `28 req / 28 rsp / 1 unexpected (0x0021)`, Run 2 `28 req / 28 rsp / 3 ind / 36 shadow / 0 unexpected`, `mlo=1 feat=0x6 cal_done=1 stock_qmi=1` | 修复 `stockQmi` MLO TLV `0x26` 后 QMI 双阶段全无错完成 |
+| `before-scan` `q6peek` | `r2(rx1=0x18/0 rx0=0x10/0 rx3=0x18/0 dst0=0/0)`, `tp(rx0=0 rx1=0 rx3=0 dst0_hp=0)`（`2 ms rc=0`） | 与 Boot 79 / Boot 80 一致 |
+| Level 6 扫描 | `3` 信道扫描完成（`+6109 ms`），`12 management frames`（`0 unreadable`），`8 BSSs` | `rxdma ctl88` / UMAC H2+H3 / H4 照旧齐整 |
+| `after-scan` `q6peek`（`+6116 ms`） | `r2(rx1=0x30/0 rx0=0x28/0 rx3=0x30/0 dst0=0x90/0x60)`, `tp @0x0147f300 = [0, 0, 0x14, 0x18, 0, 0, 0, 0]` (`rx0=0x18`, **`rx1=0`, `rx3=0`**, `dst0_hp=0x90`) | **`rx1_tp=rx3_tp=0` 与全 `5` RXDMA SRC 环 `R2.tp=0` 仍原样复现**（`rx0_tp == (rx0_hw_hp - 0x10) mod 0x40`） |
+| Level 7 退出 | 本轮 `8 BSSs` 未命中目标 AP（`no matching AP in scan`），`step 701` 等待 `10011 ms` 后于 `FAILED at stage 718` 退出（未进 `VDEV_START`/`line#845`） | `tools/wifi-boot-matrix.py --check` 解析 `boot81a` 为 `scan ok`，零未解析日志 |
+
+- **已证实**：在 `stockQmi=1` 下修复为与 `cnss2.ko` 逐字节对称的 MLO TLV `0x26`（`c19c4c0`）并经实机 **Boot 81a** 验证后，**`rx1_tp = rx3_tp = 0` 与 `R2_TP = 0` 依然复现**，从而正式排除“此前 `stockQmi=1` MLO TLV `0x26` 错位”作为 `rx1_tp=rx3_tp=0` 单因。
+- **推断/仍未知**：主机端所有已知 L2–L6 静态配置与 MLO QMI 差异均已实机或离线排除后，下一条实机可观测路径为已打包好的 **`../muyu-build/boot81b-fwlog/image`**（开启 `piano-wifi-fwlog=3`，即 `sendIni=1` + 捕获 Q6 `0x1d011`/`0x1d003` 事件）或对未入窗 Q6 ROM 只读转储，须待用户明确授权后执行。
+
+```sh
+python3 tools/wifi-boot-matrix.py --check --min 76
+```

@@ -2093,6 +2093,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot81a_mlo_fix_live"
+name = "WCN7850 Boot 81a Live: Single-Variable c19c4c0 Fixed-MLO TLV 0x26 + q6peek=1 Result"
+status = "device-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/WIFI-MUYU-FLOW.md",
+  "tools/wifi-boot-matrix.py",
+]
+findings = [
+  "Executed single controlled Boot 81a live test (../muyu-build/boot81a-mlo-fix, KC 354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb, esp.img 7cb10b2efddd51018f7c77b0243cce33e9195f7bbffa7a90a48bed52a85723eb) after backing up pre-test macos_esp (full-interactive f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a) and restoring macos_esp back to f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a.",
+  "Level 5 Run 2 QMI completed cleanly with the c19c4c0 fixed MLO TLV 0x26 (28 requests, 28 responses, 3 indications, 36 shadow registers, 0 unexpected messages, mlo=1 feat=0x6 cal_done=1 stock_qmi=1). Passive scan (3 channels, 12 management frames, 8 BSSs) finished cleanly, and q6peek after-scan (+6116 ms) returned r2(rx1=0x30/0 rx0=0x28/0 rx3=0x30/0 dst0=0x90/0x60) tp(rx0=0x18 rx1=0 rx3=0 dst0_hp=0x90).",
+  "Boot 81a formally eliminates the prior stockQmi=1 MLO TLV 0x26 byte mismatch as a single-cause gate for rx1_tp=rx3_tp=0 and R2_TP=0; Level 7 exited cleanly at step 701 (no matching AP in scan).",
+]
+evidence = [
+  "~/muyu-private-dump/boot81a-xnu.log (263841 bytes, SHA-256 a8dbcd3fd6fa399fe83790a6153c99860708560d5dc1ebce28a9b88dba3ab439) & ~/muyu-private-dump/boot81a-wifi.log (113923 bytes, SHA-256 823ad6a43fb732fb820f958aaa205b3545d6da30ce330839449880cee5cea5b2).",
+  "python3 tools/wifi-boot-matrix.py --check PASS (boot81a parsed as scan ok, 0 unparsed logs).",
+  "Post-test run.zsh restore verified macos_esp == f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a (sys.boot_completed=1).",
+]
+next_action = [
+  "Request user authorization for single controlled Boot 81b live test (../muyu-build/boot81b-fwlog/image, +piano-wifi-fwlog=3) to capture Q6 WMI diag/debug logs (0x1d011/0x1d003) and test sendIni=1, or read-only Q6 ROM dump.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

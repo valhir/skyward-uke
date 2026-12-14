@@ -1152,6 +1152,16 @@ Boot 46 仅扫描并完成步骤 611。它和 Boot 51、51b、51c 的**扫描阶
    - **扫描态、UMAC/H4 与 `q6peek` 对照**：`before-scan` H2+H3（`47/47` 零新增差异）与 H4（`257/287`，`30` 差）；被动扫描（`13 BSS / 24 帧`，`step 701` 无 AP 退出）`after-scan` `q6peek`（`3 ms`/`2 ms` `rc=0`）仍返回 `0x0147f308=0x14, rx0_tp=0x20, rx1_tp=0, rx3_tp=0, dst0_hp=0xc0`，`r2 @e0943000` 亦与 Boot 79 逐字一致——**正式排除“主机 DP 17 环 vs 23 环 / `CE4_SRC` `32` vs `256`”为 `rx1_tp=rx3_tp=0` 根因**。[`tools/wifi-boot79-q6peek-compare.py`](../tools/wifi-boot79-q6peek-compare.py) 与 [`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 全通过。
    - **回退验证**：已立即执行 `run.zsh restore`，`macos_esp` 恢复为测前 `usb-stage6-ir12-fix` 镜像（完整 SHA-256 `1ace86fd9f290fe048f29134af7585a052f0a8d84e7c04eb80e38afd78cf18c7` 实机核对一致），平板干净停在 Android `_a`（`sys.boot_completed=1`）。
 
+## Boot 81a（`c19c4c0` MLO TLV `0x26` 修正 + `q6peek=1`、`fwlog=0`）实机采样结果
+
+1. **单次受控测试、备份与恢复**：
+   - 先将平板当前 `macos_esp`（`full-interactive` `1,073,741,824 B`，SHA-256 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）克隆备份至 `../muyu-build/boot81a-mlo-fix/backup-orig`，再刷入 `../muyu-build/boot81a-mlo-fix/image/esp.simg`（`esp.img` `7cb10b2efddd51018f7c77b0243cce33e9195f7bbffa7a90a48bed52a85723eb`，KC `354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb`），启动单变量测试 `c19c4c0` 修复后 MLO TLV `0x26` + `piano-wifi-qmi-stock=1`（`piano-wifi-fwlog` 默认 `0`）。
+   - 私有日志：`../muyu-private-dump/boot81a-xnu.log`（`263,841 B`, `a8dbcd3fd6fa399fe83790a6153c99860708560d5dc1ebce28a9b88dba3ab439`）与 `boot81a-wifi.log`（`113,923 B`, `823ad6a43fb732fb820f958aaa205b3545d6da30ce330839449880cee5cea5b2`）。
+   - 测后已立即执行 `run.zsh restore`，将 `macos_esp` 恢复至原 SHA-256 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`，平板停在 Android `_a`（`sys.boot_completed=1`）。
+
+2. **实机核心证实项（[`docs/WIFI-QWZ-RXDMA.md` 第 61 节](WIFI-QWZ-RXDMA.md#61-boot-81a-实机结果c19c4c0-mlo-tlv-0x26-修正首发--piano-wifi-fwlog0q6peek1device-verified2026-12-14)）**：
+   - **QMI `stock_qmi=1` 修复后 MLO 正常完成，但 `rx1_tp = rx3_tp = 0` 仍复现**：Run 2 QMI 达 `28 requests, 28 responses, 3 indications, 36 shadow registers, 0 unexpected messages`（`mlo=1 feat=0x6 cal_done=1 stock_qmi=1`）；被动扫描 `3` 信道收 `12` 帧（`8 BSSs`），`after-scan`（`+6116 ms`）`q6peek` 回读 `r2(rx1=0x30/0 rx0=0x28/0 rx3=0x30/0 dst0=0x90/0x60)` 与 `tp(rx0=0x18 rx1=0 rx3=0 dst0_hp=0x90)`（`rx0_tp == (rx0_hw_hp - 0x10) mod 0x40`），证实 **MLO TLV `0x26` 修正不解锁 `rx1_tp`/`rx3_tp`**。本轮因无匹配 AP 在 `step 701` 超时退出（`scan ok`）。[`tools/wifi-boot-matrix.py`](../tools/wifi-boot-matrix.py) 解析通过。
+
 ## Boot 80（`piano-wifi-q6peek=3` H5 15 块与 `rx0/1/3 R0 +0x30..+0x4c`）实机采样结果
 
 1. **单次受控构建、备份与恢复**：
