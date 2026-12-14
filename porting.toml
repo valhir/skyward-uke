@@ -1858,6 +1858,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot80_q6peek_h5_offline"
+name = "Wi-Fi WCN7850 Boot 80 offline prep (default-off q6peek bit1 H5 + R0+30..4c and KC/ESP archive)"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiDp.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
+  "tools/wifi-boot80-q6peek-h5-compare.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+]
+findings = [
+  "Added default-off piano-wifi-q6peek bit1 (kQ6PeekH5Specs[15], 1,540 B/stage) in WifiDp.h + PianoWifi.cpp covering runtime rx0/1/3 R0 +0x30..+0x4c, UMAC_REG (0xe014), WCSS_REG (0xe0b4/b5/b6/ba), DMAC_REG (0xe094b/900), and s_pmm_r2 (@0x01564ec0), preserving bit0 (r2+tp) and default bootArg=0.",
+  "All 14/14 host tests and 4/4 ASan/UBSan suites (wmi_host, sta_host, dp_host, ba_host), plus wifi-boot80-q6peek-h5-compare.py --selftest --check, wifi-boot79-q6peek-compare.py, wifi-wcss-umac14-h5-xref.py, wifi-boot79b-offline-closure-xref.py, wifi-flow-audit.py, and wifi-boot-matrix.py passed.",
+  "Built persistent KC from clean detached worktree f74ced4 into ../muyu-build/boot80-q6peek-h5-offline/ (d8023d68d09c326003bf346ef157604428e5c56c8c246e9a9ae6f6217056e7b0, 78 entries, 321 segments, 0 problem slots, PianoWifi 871 pointers, PianoWifiEthernet 1675 pointers) and packed Boot 80 image in ../muyu-build/boot80-q6peek-h5/image/ (esp.img c8530047..., esp.simg 0789ab19..., BOOT.BIN 96b4360b..., piano-wifi-q6peek=3). Tablet untested; macos_esp untouched at 07a4224c30de....",
+]
+next_action = [
+  "If authorized for Boot 80 device capture: first back up or confirm restore target for the tablet's current macos_esp (07a4224c30de...) before flashing esp.simg (0789ab19...).",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

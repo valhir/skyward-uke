@@ -1809,3 +1809,22 @@ python3 tools/wifi-boot79b-offline-closure-xref.py --selftest --check \
 python3 tools/wifi-wcss-umac14-h5-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/h5-wcss-umac14-report.json
 ```
+
+## 50. Boot 80 离线准备：默认关闭 `piano-wifi-q6peek` bit1（`rx0/1/3 R0 +0x30..+0x4c` + H5 12 域）与持久 KC/镜像打包（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线编码、单元测试、离线持久 KC 构建与 Boot 80 镜像打包（**未刷机、未重启平板、当前设备 `macos_esp` 仍保持 `07a4224c30de...` 未触碰**）；`piano-wifi-q6peek` 默认保持 `0`，不改变默认启动路径。
+
+### 50.1 驱动扩展与 Host / ASan 回归（已证实）
+
+- **默认关闭 `q6peek` bit 1（仅只读 `QMI 0x0030`）**：[`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 新增 `kQ6PeekH5Specs[15]`（与 §49 `H5` 清单及 `manifest.json` 1:1 绑定：`r0_rx0_30` `0x00942288`、`r0_rx1_30` `0x00942198`、`r0_rx3_30` `0x009424e0` 各 `32 B`，以及 `u14_*`/`wcss_*`/`dmac_*`/`s_pmm_r2` 共 `1,540 B`/阶段）；[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 将原 `r2`/`tp` 拆分至 `gArgs.q6peek & 1u`，在 `& 2u` 时顺序回读这 15 块并在 [`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 校验全表边界；[`tools/wifi-boot80-q6peek-h5-compare.py`](../tools/wifi-boot80-q6peek-h5-compare.py) 验证 C++ 表定义与 H5 基准精确对齐并支持 `--log` 逐字比对。
+- **全量回归通过**：`14/14` 主机测试 + `4/4` ASan/UBSan（`wmi_host`、`sta_host`、`dp_host`、`ba_host`）+ `wifi-boot80-q6peek-h5-compare.py --selftest --check` + `wifi-boot79-q6peek-compare.py --selftest --check --log ../muyu-private-dump/boot79b-wifi.log` + `wifi-flow-audit.py` + `wifi-boot-matrix.py` 全过。
+
+### 50.2 离线持久 KC 与 Boot 80 镜像包归档（待授权上机）
+
+- **持久 KC（自干净分离工作树 `f74ced4` 构建）**：归档于 `../muyu-build/boot80-q6peek-h5-offline/`，`78 entries and 321 private segments; all requested bundles present`，`PianoWifi`（`871 pointers`）与 `PianoWifiEthernet`（`1675 pointers`, `0 problem slots`），`kernelcollection-persistent.bin` SHA-256 = `d8023d68d09c326003bf346ef157604428e5c56c8c246e9a9ae6f6217056e7b0`。
+- **Boot 80 镜像包（`piano-wifi-q6dump=27 piano-wifi-rxdmadiag=7 piano-wifi-q6peek=3`）**：归档于 `../muyu-build/boot80-q6peek-h5/image/`，稀疏往返与 bundle 核验全过：`esp.img` `c85300474ea6cbfff069256cf241c1493b23dcf6afaca27e6a9bffbb825e64d9`、`esp.simg` `0789ab194f0f4f2949f2bd28346feea31a56aebb3f2f4fac26ae438d048545d0`、`BOOT.BIN` `96b4360bdf5b5235742f0df4ef593b4b1e20c3461086cb9c80e760f48e309259`、`boot-esp-persistent.img` `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899`。注意实机刷入前需由用户授权并备份/确认当前平板 `macos_esp`（`07a4224c30de...`）的恢复基线。
+
+```sh
+python3 tools/wifi-boot80-q6peek-h5-compare.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-q6peek-h5-spec.json
+```
