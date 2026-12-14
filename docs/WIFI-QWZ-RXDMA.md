@@ -2440,3 +2440,28 @@ python3 tools/wifi-fwlog-decode.py --check \
 python3 tools/wifi-boot82-fwlog-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/boot82-fwlog-xref.json
 ```
+
+## 68. Boot 83 实机验证（无损全量 `28/28` 帧 `1608/1608` Q6 日志解码：锁定 `dst0` 中断失灵、`whalStopPcuReceive status:0x8` 与延迟排水根因，`device-verified` + `host-verified`，2026-12-14）
+
+- **单次受控实机采样与即时恢复（`device-verified`）**：按严格流程将离线镜像 `../muyu-build/boot83-fwlog-all/image/`（`esp.img` SHA-256 `6ae81dcd...`，`piano-wifi-fwlog=7`）单次刷入 `macos_esp` 后立即恢复 HyperOS `macos_esp`（`Android muyu _a, ESP verified`，`/Users/yujiale/muyu-build/boot83-fwlog-all/restore/device.sha256 == f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）：
+  - `../muyu-private-dump/boot83-xnu.log`：`396988` bytes（SHA-256 `d2b4d0cca411d865f35bf0229346a1e0e590052db70f76bd6b07f3cc16ff7ea6`）
+  - `../muyu-private-dump/boot83-wifi.log`：`245874` bytes（SHA-256 `2a3379eca4a882fb3759a096b476e30e7100f0e2ff94eb8a194824a21faae209`）
+- **无损日志完整性实测（彻底消除 Boot 82 截断）**：
+  - `options: q6peek 0x1`、`options: fwlog 0x7`，QMI `0x002f` `result 0 error 0 (accepted)`；
+  - `fwlog after-scan: total 28 (diag 28 dbg 0) bytes 41272 range 4..28 [+6782 ms]`；
+  - `fwlogfull after-scan: frames 0/28 bytes 41160/65536 dropped 0 [+10839 ms]`（`64 KiB` / `48` 帧环形缓冲零溢出）；
+  - `log: 1117 line(s) held for 23592 ms, 1117 printed by the helper thread and 0 now`（零 `were not kept` 丢行，`noteDrain()` 完全生效）；
+  - 使用 [`tools/wifi-fwlog-decode.py`](../tools/wifi-fwlog-decode.py) 对照 `../muyu-private-dump/kiwi-Data20.msc`（`VERSION 0x10018568/0x20008023`，`13287` ROM / `14791` total）全量离线解码产出 `../muyu-private-dump/boot83-fwlog-decoded.json`：**`CHECK PASS: ... headers=24, full=28, partial=0, complete_trailing=0, cfg_ver=28, cfg_build=28, msgs=1608, matched=1608/1608, exact_argc=1596/1608`**（`host-verified`）。
+- **核心硬件/固件阻塞机理突破（解码 `seq 0..27` 与 `q6peek` 实证）**：
+  1. **停留期间无 RX 中断，仅靠信道切换冲刷被动排出**：首个信道 `2412 MHz` 驻留约 `350 ms` 期间 `ring snap 0..2`（`+100/+200/+300 ms`）始终卡在 `events 13` 且 **0 条** `wal_rx.c:2256` 事件，尽管主机 `rxdma stage first-non-idle (step=609)` 已见 `dst0=004080c0`（bit 22 置位）与 `dst0_hp=0x18`。直至 `2412 -> 2462 MHz` 切信道时，Q6 才触发 `seq=19 +103605: [ROM #17216 s=0d] [ whal_recv_recipes.c : 1409 ] whalStopPcuReceive: RX flush failure status: 0x8` → `rx_suspend on pdev:0, module:2, status:16, flags 1, caller: 1c45f90` → `rx_suspend_resume_msg on pdev:0, data_value:1, status ring flag 1, head 10, tail 0`（`s=15`），进而唤醒 Q6 RX 线程 `s=15` 排出滞留的 `8` 个信标（`seq=19 +107192..123977 wal_rx.c:2256`, `gid:12, dup_drop|mask:0x137`），随后 `seq=24 +7923: WAL_DBGID_CHANNEL_CHANGE_FORCE_RESET: rx_stop|tx_stop = 0x90001 pf_cnt = 65535`、`seq=24 +20436: rx_suspend_resume_msg ... data_value:0 ... head 20, tail 0`、`seq=25 +1115: wal_channel_change: ... rx_suspend = 110367 ... rx_resume = 2884` 及 `seq=26` `FORWARD_TO_HOST: mgmt pkt` → `WMI_EVT_SEND EvtId=0x7001`；末信道 `2437 MHz` 因无后续切信道，残余 `3` 帧（`dst0=0xb0/0x80`）继续滞留未排。
+  2. **`rx0`/`rx1`/`rx3` 消费与补充正常，`dst0`（`RXDMA2FW`）实为阻塞焦点**：`q6peek after-scan summary` 实测 `r2(rx1=00000038/00000000 rx0=00000030/00000000 rx3=00000038/00000000 dst0=000000b0/00000080) tp(rx0=00000020 rx1=00000000 rx3=00000000 dst0_hp=000000b0)`，`rx0_hp`（`0x10->0x30`）、`rx1_hp`（`0x18->0x38`）、`rx3_hp`（`0x18->0x38`）均正常递增 `+0x20`，证实 Q6 已正常消费并补充 `rx1`/`rx3` buffer，真正卡死点在于 **`dst0`（`RXDMA2FW`）驻留期内未能触发 Q6 实时 RX 中断**及 `whalStopPcuReceive` 返回 `status: 0x8`。
+  3. **`whal_ilp.c` 满/空计数器排除 REO/RXDMA 环溢满**：扫描前（`seq=5..6`）与扫描后（`seq=26 +891624..892130`）`whal_ilp.c:101..125` 均打印 `PRODUCER RING FULL COUNTERS: REO2SW0..8=0x0, REO2FW=0x0, RXDMA2REO=0x0, RXDMA2FW: M0 0x0 M1 0x0`；`CONSUMER RING EMPTY COUNTERS` 除扫描前已存在且扫描后保持不变的 `WBM2RXDMA_LINK 0x1` 外其余均为 `0x0 0x0`。
+  4. **扫描汇总实测**：`scan batch 1/1 id 0xa000 freq 2412/2462/2437 MHz sent 0 ms visits 3 completed 1 duration 1071 ms BSS total 9 passive`，`probe results at exit: 9 BSSs, 15 management events, 0 ignored, 68 WMI events, last event 0x1d004`。
+- **离线交叉复现与下一步路线（纯离线优先）**：
+  - 优先离线交叉反汇编 `Data20.msc` / `amss20.bin` / Q6 ROM：`whal_recv_recipes.c:1409`（`whalStopPcuReceive status:0x8` 触发条件与 SRNG/PCU 注册表检查）、`rx_suspend` `caller 0x1c45f90` 与 `wal_channel_change_hw_patch` / `wal_rx.c:2256`、`dst0` (`RXDMA2FW`) UMAC/CE/MSI-X 或 LM/MAC 中断映射，并核对 MHI/QMI 阶段（含 `0x0024`/`0x002f`/BDF/regDmn）是否有导致 `dst0` IRQ 未路由或 `WBM2RXDMA_LINK=0x1` 的初始化差异。
+
+```sh
+python3 tools/wifi-fwlog-decode.py --check \
+  --msc /Users/yujiale/muyu-private-dump/kiwi-Data20.msc \
+  --log /Users/yujiale/muyu-private-dump/boot83-wifi.log
+```

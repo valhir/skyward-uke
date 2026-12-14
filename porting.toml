@@ -2232,6 +2232,34 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot83_fwlog_all_live"
+title = "WCN7850 Boot 83 live test: lossless 28/28 frames 1608/1608 Q6 fwlog decode + RX flush/dst0 IRQ root-cause clue (docs/WIFI-QWZ-RXDMA.md §68)"
+category = "wifi"
+status = "verified"
+verification_level = "device-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "Executed single controlled Boot 83 live test from ../muyu-build/boot83-fwlog-all/image (piano-wifi-fwlog=7, q6peek=1, QMI 0x002f accepted) and immediately restored HyperOS macos_esp (Android muyu _a, ESP verified, restore SHA-256 f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a).",
+  "Captured ../muyu-private-dump/boot83-xnu.log (396988 B, SHA-256 d2b4d0cca411d865f35bf0229346a1e0e590052db70f76bd6b07f3cc16ff7ea6) and ../muyu-private-dump/boot83-wifi.log (245874 B, SHA-256 2a3379eca4a882fb3759a096b476e30e7100f0e2ff94eb8a194824a21faae209): fwlog after-scan total 28 bytes 41272 range 4..28; fwlogfull after-scan frames 0/28 bytes 41160/65536 dropped 0; helper log held/printed 1117/1117 (0 gDeferDropped).",
+  "Decoded ../muyu-private-dump/boot83-fwlog-decoded.json against ../muyu-private-dump/kiwi-Data20.msc via tools/wifi-fwlog-decode.py --check: full=28/28, partial=0, msgs=1608, matched=1608/1608, exact_argc=1596/1608.",
+  "Root-cause clue across seq 0..27: 2412 MHz dwell (350 ms) had 0 wal_rx.c:2256 events (ring snap 0..2 stuck at events 13) despite rxdma stage first-non-idle dst0=004080c0 / dst0_hp=0x18; only 2412->2462 channel switch triggered whal_recv_recipes.c:1409 whalStopPcuReceive: RX flush failure status: 0x8 -> rx_suspend (status:16, flags 1, caller 1c45f90) -> rx_suspend_resume_msg (data_value:1, head 10, tail 0) waking Q6 s=15 to drain 8 queued beacons -> WAL_DBGID_CHANNEL_CHANGE_FORCE_RESET -> FORWARD_TO_HOST -> WMI_EVT_SEND EvtId=0x7001, while final channel 2437 MHz left dst0=0xb0/0x80 (3 frames) undrained.",
+  "Confirmed rx0/rx1/rx3 advance normally (+0x20: rx0=0x30/0x00 tp=0x20, rx1=0x38/0x00, rx3=0x38/0x00) and whal_ilp.c PRODUCER RING FULL COUNTERS all 0x0 pre- and post-scan (only WBM2RXDMA_LINK=0x1 in consumer empty counters pre-existing at seq=6).",
+]
+evidence = [
+  "../muyu-private-dump/boot83-xnu.log (396988 B, sha256 d2b4d0cca411d865f35bf0229346a1e0e590052db70f76bd6b07f3cc16ff7ea6)",
+  "../muyu-private-dump/boot83-wifi.log (245874 B, sha256 2a3379eca4a882fb3759a096b476e30e7100f0e2ff94eb8a194824a21faae209)",
+  "../muyu-private-dump/boot83-fwlog-decoded.json (tools/wifi-fwlog-decode.py --check: 28/28 full, 1608/1608 matched)",
+  "docs/WIFI-QWZ-RXDMA.md (§68)",
+  "README-WIFI.md (item 54)",
+]
+blockers = [
+  "Live RX during scan dwell is blocked because dst0 (RXDMA2FW) frames do not fire Q6 live RX IRQ and whalStopPcuReceive returns status: 0x8 until channel-change force reset/suspend-resume drains buffered frames.",
+]
+next_action = [
+  "Offline Q6 amss20.bin/ROM + Data20.msc cross-disassembly of whal_recv_recipes.c:1409 (whalStopPcuReceive status:0x8), caller 0x1c45f90, dst0 (RXDMA2FW) IRQ routing, and MHI/QMI/BDF init diff.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
