@@ -2389,7 +2389,8 @@ static void testColdBootCalibration()
     CHECK(tail != nullptr && (tailBus & ((2u << 20) - 1)) == 0);
     CHECK(tailBus >= 0x98800000ull && tailBus + (1500u << 10) <= 0x98800000ull + (16u << 20));
     CHECK(a.bytes == uint32_t(tailBus - 0x98800000ull));
-    for (uint32_t i = 0; i < (1500u << 10); ++i) CHECK(tail[i] == 0);
+    if (tail)
+      for (uint32_t i = 0; i < (1500u << 10); ++i) CHECK(tail[i] == 0);
     uint64_t frontBus = 0;
     CHECK(arenaAlloc(a, a.bytes + 1, &frontBus) == nullptr);
     CHECK(arenaAlloc(a, 8u << 20, &frontBus) != nullptr && frontBus == 0x98800000ull);
