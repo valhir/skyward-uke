@@ -2187,6 +2187,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot82_fwlog_full_live"
+name = "WCN7850 Boot 82 Live Test & Stock kiwi/Data20.msc 478/478 Full tlv=0x11 Decode"
+status = "device-verified"
+sources = [
+  "tools/wifi-fwlog-decode.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "Boot 82 (piano-wifi-fwlog=7, q6peek=1) captured 29 0x1d011 events (42700 B) and fwlogfull 22/32288 B (dropped 7) alongside after-scan q6peek rx0_tp=0x18 rx1_tp=0 rx3_tp=0 dst0_hp=0x80; immediately restored macos_esp to f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a.",
+  "Cracked WCN7850 tlv=0x11 diag_type == 7 binary framing (word0=0x07xxxxxx, word1=ts_delta, word2=(msg_id<<16)|(sub<<8)|arg_bytes) and pulled stock HyperOS /vendor/firmware_mnt/image/kiwi/Data20.msc into ../muyu-private-dump/kiwi-Data20.msc (1488166 bytes, SHA-256 150cabef741bfbd0a59b7982f27e06ef9f72f57dc0e457cadab881e468617f5a, VERSION 0x10018568/0x20008023, 14791 entries).",
+  "Updated tools/wifi-fwlog-decode.py to decode all 9 complete payloads (seq 0..8, complete_trailing=0) and partial seq 9 (320/1484 B), achieving 478/478 (100%) exact ID and argument-count matches; exposed htt_tgt_sring_setup (ring 2/4 only), wal_rx_control.c:2292/wal_rx_mgmt.c:374 rx0 suspend/resume (caller 0x189ca08/0x1c45f90), reg_rx_filter=0x2000, g_ini_iteminfo unallocated, CTL_ENGINE regDmn=255 (58x), and identified IOLog burst throttle + 32 KiB cap as why seq 10..28 were cut off.",
+]
+evidence = [
+  "~/muyu-private-dump/boot82-xnu.log (286037 bytes, SHA-256 d8db4d02c9a717011e677656ec6adde91d24bb34d7e00c48b3cf046b1651dce7) & ~/muyu-private-dump/boot82-wifi.log (158333 bytes, SHA-256 1f13e33d88ff6d5d0058cf82d281b7c054bb73512d740962723477d258470a8e).",
+  "python3 tools/wifi-fwlog-decode.py --check --msc ../muyu-private-dump/kiwi-Data20.msc --log ../muyu-private-dump/boot82-wifi.log --out ../muyu-private-dump/boot82-fwlog-decoded.json PASS (full=9, partial=1, complete_trailing=0, msgs=478, matched=478/478, exact_argc=478/478).",
+]
+next_action = [
+  "Pure offline follow-up: cross-disassemble Boot 82 callers 0x189ca08/0x1c45f90, wal_rx_control.c, and whal_recv_config_patch.c in Q6 ROM, and prepare Boot 83 with rate-limited IOLog batching + wider/latest-frame buffer to capture the during-scan seq 15..28 window cleanly.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

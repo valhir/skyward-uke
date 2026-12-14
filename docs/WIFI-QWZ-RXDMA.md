@@ -2370,3 +2370,39 @@ python3 tools/wifi-q6rom-rxdma-r1-xref.py --selftest --check \
 python3 tools/wifi-fwlog-decode.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/fwlog-decode-boot81b.json
 ```
+
+---
+
+## 66. Boot 82 实机验证（`piano-wifi-fwlog=7` 全量 `tlv=0x11` 捕获 + 原厂 `kiwi/Data20.msc` `100%` `478/478` 解码，`device-verified` + `host-verified`，2026-12-14）
+
+经用户明确授权，使用 §65 构建的 Boot 82 镜像包（`../muyu-build/boot82-fwlog-full/image/`，`piano-wifi-fwlog=7`）完成单次受控实机并立刻执行 `run.zsh restore` 恢复 `macos_esp` 至原基线 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`（Android `_a` 核验一致）；随后只读拉取本机原厂 HyperOS `/vendor/firmware_mnt/image/kiwi/Data20.msc` 并更新 [`tools/wifi-fwlog-decode.py`](../tools/wifi-fwlog-decode.py)，实现对捕获 `tlv=0x11` 固件日志的 **`478/478`（`100%`）精确解码**。
+
+### 66.1 实机采集、立即回滚与 `WCN7850` `tlv=0x11` 线格式破译
+
+- **实机日志与恢复证据**：
+  - `../muyu-private-dump/boot82-xnu.log`：`286,037` bytes（SHA-256 `d8db4d02c9a717011e677656ec6adde91d24bb34d7e00c48b3cf046b1651dce7`）。
+  - `../muyu-private-dump/boot82-wifi.log`：`158,333` bytes（SHA-256 `1f13e33d88ff6d5d0058cf82d281b7c054bb73512d740962723477d258470a8e`）。
+  - 核心日志：`options: q6peek 0x1`、`options: fwlog 0x7`、QMI `0x002f` `result 0 error 0 (accepted)`、`after-scan` `q6peek` `rx0_tp=0x18, rx1_tp=0, rx3_tp=0, dst0_hp=0x80`、`fwlog after-scan: total 29 (diag 29 dbg 0) bytes 42700 range 5..29`、`fwlogfull after-scan: frames 0/22 bytes 32288/32768 dropped 7 [+4731 ms]`。
+  - **线格式实测定型**：`tlv=0x11` 前缀为 `dropped`（`u32`）后接对齐子记录：
+    - `diag_type == 0`：配置/时间戳记录（`rec_id=0` `VERSION=0x10018568`、`rec_id=2` `BUILD_ID=0x000132a6`、`rec_id=1` `8 B` `TS_BASE`）。
+    - `diag_type == 7`（`WLAN_DIAG_TYPE_MSG_V2`）：`word0=0x07xxxxxx`、`word1=ts_delta`、`word2=(msg_id<<16)|(sub<<8)|arg_bytes`（低字节为参数字节数，后接 `arg_bytes/4` 个 `u32` 参数）。
+- **原厂字典核对与 `100%` 解码结果**：
+  - 只读提取原厂 HyperOS `/vendor/firmware_mnt/image/kiwi/Data20.msc` -> `../muyu-private-dump/kiwi-Data20.msc`（`1,488,166` bytes，SHA-256 `150cabef741bfbd0a59b7982f27e06ef9f72f57dc0e457cadab881e468617f5a`；含 `VERSION: 0x10018568` RAM `1,504` 条 + `0x20008023` ROM `13,287` 条，共 `14,791` 条）。
+  - [`tools/wifi-fwlog-decode.py`](../tools/wifi-fwlog-decode.py) 对 `boot82-wifi.log` 完整解码 `seq 0..8`（`complete_trailing=0`，共 `13,196 B`）及部分打印的 `seq 9`（`320/1484 B`），产出 **`msgs=478, matched=478/478, exact_argc=478/478`**（输出写入 `../muyu-private-dump/boot82-fwlog-decoded.json`）。
+
+### 66.2 已解码 `seq 0..9` 的 Q6 运行期关键发现与 `seq 10..28` 截断原因
+
+1. **HTT SRNG 配置（`seq 2..3`）**：`htt_tgt_sring_setup`（`htt_tgt_rx.c:76/213`）仅调用 `wal_rx_control.c:1550`（`rx_src_ring_setup ring_id:2` 与 `ring_id:4`）、`wal_rx_control.c:1837`（`rx_dest_ring_setup ring_id:2`）及 `wal_tx_mon.c`；`rx0`/`rx1`/`rx3` 并不经由 HTT SRNG 消息创建。
+2. **`rx0` 挂起/恢复与硬件过滤（`seq 3, 7`）**：`wal_rx_control.c:2292`（`rx_suspend on pdev:0, module:12/2`）与 `wal_rx_mgmt.c:374`（`rx_suspend_resume_msg on pdev:0, data_value:1/0, status ring flag 1, head 10, tail 0`）直接追踪到 `caller: 0x189ca08`（HTT 建环期）及 `caller: 0x1c45f90`（切信道前）对 `head=0x10, tail=0` 状态环的处理；`whal_recv_config_patch.c:161` 在 `mac=0` 置位 `reg_rx_filter=00002000, reg_rx_filter2=00000000`。
+3. **INI 与 CTL 告警（`seq 0, 8..9`）**：`wlan_firmware_ini.c:330` 报 `g_ini_iteminfo is not allocated. No need to print`；`hca_HwComponentTrxHamilton_bdf.cpp:15635` 在扫描 CTL 阶段连续刷屏 `CTL_ENGINE: Rule NOT FOUND! found_rule = 0, regDmn = 255`（`seq 8..9` 共 `58` 次）。
+4. **`seq 10..28`（尤以 `+1885ms step=626` `seq 15..28` 为主）未完整打印原因**：`fwlogfull` 报告共缓存 `22` 帧（`32,288/32,768 B`），后 `7` 帧（`seq 22..28`）超出 `32 KiB` 上限被 `dropped 7`；且一次突发输出 `seq 0..21` 时在 `seq 9 +256/1484` 触发 XNU `IOLog` ~240 行/ms 突发限流，致使 `seq 10..21` 被内核串口/DBGC 丢失，扫描实际收包（`rx0_tp=0x18` / `dst0_hp=0x80`）所处的 `seq 15..28` 尚未完整落盘。
+
+- **已证实**：Boot 82 栈安全采集正常、`macos_esp` 已无损恢复 `f5cb9e74...`、原厂 `kiwi/Data20.msc` 解码 `diag_type=7` 达 **`478/478`** 精确匹配。
+- **推断/仍未知**：扫描实际收包窗口 `seq 15..28` 中的 RXDMA 固件消息尚待后续“限速分批输出 + 覆盖/扩大捕获窗”实机补采，或先纯离线交叉反汇编 `0x189ca08`/`0x1c45f90` 与 `wal_rx_control.c`/`whal_recv_config_patch.c`。
+
+```sh
+python3 tools/wifi-fwlog-decode.py --check \
+  --msc /Users/yujiale/muyu-private-dump/kiwi-Data20.msc \
+  --log /Users/yujiale/muyu-private-dump/boot82-wifi.log \
+  --out /Users/yujiale/muyu-private-dump/boot82-fwlog-decoded.json
+```
