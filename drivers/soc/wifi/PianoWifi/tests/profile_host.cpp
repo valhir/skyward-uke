@@ -123,7 +123,9 @@ int main()
     const char *bad[] = {"ssid=x\nsecurity=wep\n", "ssid=x\n", "ssid=x\nsecurity=open\ncolour=blue\n",
                          "ssid=x\nsecurity=wpa2-psk\npsk=short\n", "ssid=x\nsecurity=open\nmac=02:00:00:00:00\n",
                          "ssid=012345678901234567890123456789012\nsecurity=open\n",
-                         "ssid=x\nsecurity=wpa3-sae\n"};
+                         "ssid=x\nsecurity=wpa3-sae\n",
+                         "ssid=x\nsecurity=wpa3-sae\npsk=goodpass\ncolour=blue\n",
+                         "ssid=x\nsecurity=wpa3-sae\npsk=bad\x07pass\n"};
     for (const char *b : bad)
       CHECK(piano_wifi_profile_parse(reinterpret_cast<const uint8_t *>(b), uint32_t(std::strlen(b)), &q) != nullptr);
   }

@@ -76,11 +76,7 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
         const uint8_t c = p->psk[i];
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return "a 64-character key that is not hex";
       }
-    } else if (p->security == PianoWifiSecWpa3Sae) {
-    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
-    for (i = 0; i < p->psk_len; ++i)
-      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
-  } else {
+    } else {
       if (p->psk_len < 8 || p->psk_len > 63) return "a passphrase that is not 8 to 63 characters";
       for (i = 0; i < p->psk_len; ++i)
         if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
@@ -112,7 +108,7 @@ static inline const char *piano_wifi_security_name(uint8_t security)
 
 // The profile file's text (the owner's file, root:wheel 600 in a root 700 directory) into the structure: lines `key=value`,
 // the value to the end of the line (a trailing CR is dropped), `#` comments and empty lines skipped; keys ssid, security
-// (open | wpa2-psk), psk, bssid and mac (aa:bb:cc:dd:ee:ff). Returns what is wrong, or 0. Shared by the helper
+// (open | wpa2-psk | wpa3-sae), psk, bssid and mac (aa:bb:cc:dd:ee:ff). Returns what is wrong, or 0. Shared by the helper
 // (piano-wifi-join) and the kext, which reads the same file itself while level 7 waits for a profile; neither ever prints a
 // byte of it. No library function is used, so the kernel and the host run the same code.
 static inline int piano_wifi_profile_hex(uint8_t c)
@@ -192,18 +188,14 @@ static inline const char *piano_wifi_profile_parse(const uint8_t *text, uint32_t
       } else if (piano_wifi_profile_key(key, eq, "mac")) {
         if (piano_wifi_profile_mac(value, vn, p->mac)) bad = 5;
         else p->flags |= PianoWifiProfileMac;
-      } else if (p->security == PianoWifiSecWpa3Sae) {
-    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
-    for (i = 0; i < p->psk_len; ++i)
-      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
-  } else {
+      } else {
         bad = 6;
       }
     }
     at = end + 1;
   }
   if (bad) return "a line the profile does not allow (its key or the form of its value)";
-  if (p->security == 0xff) return "no security line (security=open or security=wpa2-psk)";
+  if (p->security == 0xff) return "no security line (security=open, security=wpa2-psk or security=wpa3-sae)";
   return piano_wifi_profile_problem(p, sizeof *p);
 }
 

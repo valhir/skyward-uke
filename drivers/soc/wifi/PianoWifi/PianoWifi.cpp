@@ -6404,7 +6404,7 @@ void portSendLink(uint32_t state)
 
 void saeAuthRx(void *, const uint8_t *body, uint32_t bodyLength)
 {
-  if (!gL8.on || !body || bodyLength < kDot11AuthBodyBytes || bodyLength > PIANO_WIFI_8021X_AUTH_MAX) return;
+  if (!gL8.on || !gL8.saeAuth || !body || bodyLength < kDot11AuthBodyBytes || bodyLength > PIANO_WIFI_8021X_AUTH_MAX) return;
   IOLockLock(gPortLock);
   const bool client = gCtlUnit != 0;
   IOLockUnlock(gPortLock);
@@ -6941,7 +6941,7 @@ void level8Requests(uint64_t now)
       gPortAuthTxLen = 0;
       netdetail::wipe(gPortAuthTxBody, sizeof gPortAuthTxBody);
     }
-    const bool authDone = !leave && !authTx && gPortAuthDonePending;
+    const bool authDone = !leave && !gPortAuthTxPending && !gSta.outLength && gPortAuthDonePending;
     const uint32_t authDoneSeq = gPortAuthDoneSeq;
     const uint16_t authDoneReason = gPortAuthDoneReason;
     const bool authDoneH2e = gPortAuthDoneH2e;
