@@ -185,6 +185,8 @@ struct LinkOptions {
   WmiRxHashMode rxHashMode = WmiRxHashMode::Off;
   bool rxHashAfterVdev = false;
   bool captureFwlog = false;
+  uint8_t *fwlogFullBuf = nullptr;
+  uint32_t fwlogFullCap = 0;
   uint32_t rxHashPdevId = kWmiPdevIdSoc;
   uint32_t rxHashIpv4[kWmiLroIpv4SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du};
   uint32_t rxHashIpv6[kWmiLroIpv6SeedWords] = {0x6d5a1fa7u, 0x25f50e63u, 0x8a3c4b91u, 0xd4e2715bu, 0x39a8c60du, 0x7c14e923u,
@@ -296,9 +298,13 @@ struct ScanDiag {
   uint32_t atMs = 0, visits = 0, bytes = 0, tag = 0, length = 0, first = 0, second = 0;
 };
 constexpr unsigned kFwlogRingMax = 24, kFwlogWords = 8;
+constexpr uint32_t kFwlogFullMaxBytes = 32768u;
 struct FwlogEntry {
   uint32_t atMs = 0, eventId = 0, step = 0, bytes = 0, tag = 0, length = 0, wordCount = 0;
   uint32_t words[kFwlogWords] = {};
+};
+struct FwlogFullMeta {
+  uint32_t seq = 0, atMs = 0, step = 0, eventId = 0, tag = 0, offset = 0, length = 0;
 };
 
 // Only keep the shape of Kiwi's byte-array diagnostic. Its inner data is opaque.
@@ -382,6 +388,8 @@ struct Link {
   ScanDiag diag[kScanDiagMax];
   FwlogEntry fwlog[kFwlogRingMax];
   uint32_t fwlogCount = 0, fwlogBytes = 0, fwlogDiagCount = 0, fwlogDebugCount = 0, fwlogPrinted = 0;
+  FwlogFullMeta fwlogFullMeta[kFwlogRingMax];
+  uint32_t fwlogFullCount = 0, fwlogFullUsed = 0, fwlogFullDropped = 0, fwlogFullPrinted = 0;
   uint64_t fwlogEpochMs = 0;
   StartEventTrace startTrace;
   uint32_t diagCount = 0;
@@ -1544,7 +1552,8 @@ inline void recordFwlog(Link &link, uint32_t id, const uint8_t *payload, uint32_
   link.fwlogBytes += payloadLength;
   if (id == kWmiEvtDiag) ++link.fwlogDiagCount;
   else if (id == kWmiEvtDebugMessage) ++link.fwlogDebugCount;
-  FwlogEntry &e = link.fwlog[link.fwlogCount++ % kFwlogRingMax];
+  const uint32_t seq = link.fwlogCount++;
+  FwlogEntry &e = link.fwlog[seq % kFwlogRingMax];
   e = FwlogEntry{};
   e.atMs = nowMs >= link.fwlogEpochMs ? uint32_t(nowMs - link.fwlogEpochMs) : 0u;
   e.eventId = id;
@@ -1560,6 +1569,16 @@ inline void recordFwlog(Link &link, uint32_t id, const uint8_t *payload, uint32_
     if (nw > kFwlogWords) nw = kFwlogWords;
     e.wordCount = nw;
     for (uint32_t k = 0; k < nw; ++k) e.words[k] = wmiGet(tlv.value, k);
+    if (link.options.fwlogFullBuf && link.options.fwlogFullCap && tlv.length > 0) {
+      if (link.fwlogFullCount < kFwlogRingMax && tlv.length <= link.options.fwlogFullCap - link.fwlogFullUsed) {
+        const uint32_t off = link.fwlogFullUsed;
+        for (uint32_t b = 0; b < tlv.length; ++b) link.options.fwlogFullBuf[off + b] = tlv.value[b];
+        link.fwlogFullMeta[link.fwlogFullCount++] = FwlogFullMeta{seq, e.atMs, e.step, id, tlv.tag, off, tlv.length};
+        link.fwlogFullUsed = off + tlv.length;
+      } else {
+        ++link.fwlogFullDropped;
+      }
+    }
   }
 }
 

@@ -3551,6 +3551,7 @@ Dp *gDpPtr;                         // level 8: the data path's rings (WifiDp.h)
 #define gDp (*gDpPtr)
 bool gDpPlanned;
 Link gLink;
+static uint8_t gFwlogFullBuf[kFwlogFullMaxBytes];
 volatile bool gLinkRunning;         // the ladder's thread is inside level 6 or 7: the power hook asks it to stop instead of racing
 volatile uint32_t gRadioUsable;     // 1 from a pass's level 6 hand-off to level 7 until chip-down or level 7's end (DRIVER_AVAILABLE)
 volatile uint32_t gStopRequested;   // set by the power hook, read by the ladder each turn
@@ -4049,6 +4050,27 @@ static __attribute__((noinline)) void dumpFwlog(const char *when)
          e.length, hexBuf);
   }
   gLink.fwlogPrinted = total;
+  if ((gArgs.fwlog & 4u) != 0) {
+    note("fwlogfull %s: frames %u/%u bytes %u/%u dropped %u", when, gLink.fwlogFullPrinted, gLink.fwlogFullCount,
+         gLink.fwlogFullUsed, uint32_t(sizeof gFwlogFullBuf), gLink.fwlogFullDropped);
+    for (uint32_t i = gLink.fwlogFullPrinted; i < gLink.fwlogFullCount; ++i) {
+      const FwlogFullMeta &m = gLink.fwlogFullMeta[i];
+      for (uint32_t off = 0; off < m.length; off += 64u) {
+        char lineBuf[16 * 9 + 1] = {};
+        unsigned lpos = 0;
+        const uint32_t chunkBytes = (m.length - off) < 64u ? (m.length - off) : 64u;
+        for (uint32_t woff = 0; woff < chunkBytes && lpos + 9 < sizeof lineBuf; woff += 4u) {
+          uint32_t word = 0;
+          for (uint32_t b = 0; b < 4u && (woff + b) < chunkBytes; ++b)
+            word |= uint32_t(gFwlogFullBuf[m.offset + off + woff + b]) << (b * 8u);
+          const int wrote = snprintf(lineBuf + lpos, sizeof lineBuf - lpos, woff ? " %08x" : "%08x", word);
+          if (wrote > 0) lpos += unsigned(wrote);
+        }
+        note("fwloghex[%u] +%u/%u:%s", m.seq, off, m.length, lineBuf);
+      }
+    }
+    gLink.fwlogFullPrinted = gLink.fwlogFullCount;
+  }
 }
 
 static __attribute__((noinline)) void dumpL6FailureState()
@@ -4203,6 +4225,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.msiBus = gMsiSinkBus;
   options.msiDataBase = kMsiSinkData;
   options.captureFwlog = (gArgs.fwlog & 2u) != 0;
+  if (gArgs.fwlog & 4u) {
+    options.fwlogFullBuf = gFwlogFullBuf;
+    options.fwlogFullCap = sizeof gFwlogFullBuf;
+  }
   options.requestTclV2 = gArgs.level >= 8;
   options.initW53 = gArgs.w53;
   options.initW54 = gArgs.w54;

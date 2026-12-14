@@ -2055,6 +2055,45 @@ static void testFwlogCapture()
   const FwlogEntry &last = link.fwlog[(expectedTotal - 1) % kFwlogRingMax];
   CHECK(last.eventId == kWmiEvtDebugMessage && last.wordCount == 2);
   CHECK(last.words[0] == 0xBEEF0000u + kFwlogRingMax + 4 && last.words[1] == kFwlogRingMax + 4);
+  CHECK(link.fwlogFullCount == 0 && link.fwlogFullUsed == 0 && link.fwlogFullDropped == 0);
+
+  // External fwlogFullBuf mode: bounded full tlv=0x11 capture with stack-safe metadata & overflow accounting.
+  static_assert(sizeof(Link) < 12288u, "Link must fit comfortably in the ladder's 16 KiB stack");
+  Host fh;
+  CHECK(fh.start(false));
+  fh.now = 2000;
+  uint8_t extBuf[128] = {};
+  std::memset(extBuf, 0xA5, sizeof extBuf);
+  LinkOptions fopts;
+  fopts.captureFwlog = true;
+  fopts.fwlogFullBuf = extBuf;
+  fopts.fwlogFullCap = 96;
+  fh.begin(fopts);
+  Link &flink = fh.link;
+  flink.step = kLinkScanning;
+
+  uint8_t full64[4 + 4 + 64] = {};
+  wmiPut(full64, 0, kWmiEvtDiag);
+  wmiPut(full64, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | 64u);
+  for (unsigned k = 0; k < 16; ++k) wmiPut(full64, 2 + k, 0xD1A00000u + k);
+  linkdetail::onEvent(flink, full64, sizeof full64, 2015);
+  CHECK(flink.fwlogFullCount == 1 && flink.fwlogFullUsed == 64 && flink.fwlogFullDropped == 0);
+  CHECK(flink.fwlogFullMeta[0].seq == 0 && flink.fwlogFullMeta[0].offset == 0 && flink.fwlogFullMeta[0].length == 64);
+  CHECK(flink.fwlogFullMeta[0].eventId == kWmiEvtDiag && flink.fwlogFullMeta[0].tag == kWmiTagArrayByte);
+  for (unsigned k = 0; k < 16; ++k) CHECK(wmiGet(extBuf, k) == 0xD1A00000u + k);
+
+  // Odd 5-byte payload fits inside 96-byte cap, while a third 64-byte payload drops without touching guard bytes.
+  uint8_t tail5[4 + 4 + 5] = {};
+  wmiPut(tail5, 0, kWmiEvtDiag);
+  wmiPut(tail5, 1, (kWmiTagArrayByte << kWmiTlvTagShift) | 5u);
+  tail5[8] = 0x11; tail5[9] = 0x22; tail5[10] = 0x33; tail5[11] = 0x44; tail5[12] = 0x55;
+  linkdetail::onEvent(flink, tail5, sizeof tail5, 2020);
+  CHECK(flink.fwlogFullCount == 2 && flink.fwlogFullUsed == 69 && flink.fwlogFullDropped == 0);
+  CHECK(extBuf[64] == 0x11 && extBuf[68] == 0x55);
+
+  linkdetail::onEvent(flink, full64, sizeof full64, 2025);
+  CHECK(flink.fwlogFullCount == 2 && flink.fwlogFullUsed == 69 && flink.fwlogFullDropped == 1);
+  for (unsigned i = 96; i < sizeof extBuf; ++i) CHECK(extBuf[i] == 0xA5);
 }
 
 // ============================================================== level 7's hand-off: the device kept, the transport its
