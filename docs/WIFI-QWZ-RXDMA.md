@@ -2064,3 +2064,44 @@ python3 tools/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
 python3 tools/wifi-wmi-l2l5-offline-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/wmi17-l2l5-closure.json
 ```
+
+---
+
+## 57. 纯离线闭环：`whal_rxdma_ring_setup` (`0x0189be7c`)、`HTT 0x0b/0x0c` 1:1 核验、`hal_srng_advance_tp` 与 `11` 次实机 `rx0_tp` vs `rx1/rx3_tp` 解耦分析（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变）。全部结论严格区分**已证实**（直接来自固件机器码、`qca_cld3_kiwi_v2.ko` 符号/反汇编及实采日志）与**推断/仍未知**，严禁猜测未证实片上硬件因果。
+
+### 57.1 `whal_rxdma_ring_setup` (`0x0189be7c`) 调用图、描述符编码与环表对照（已证实）
+
+1. **`rx0`/`rx1`/`rx3`/`dst0` 固件建环调用图**：`amss20.bin` WLAN User-PD（`SEG[16]`）精确存在 `11` 条直接建环调用边：
+   - `rx0_setup` (`0x0189bc40`, 由 `0x0191a6bc` 与 `0x0191ad88` 调用) → `0x0189bcec call 0x0189be7c`（`whal_rxdma_ring_setup`），配 `buf_size = 0x400`、`32` 项、初填 `8` 项（`hp = 0x10`）。
+   - `rx1_rx3_dst0_setup` (`0x0189cb50`, 由 `wal_rx_ring_setup_msg_handler` `0x0189c8a4` 与 `0x018b6d70` 调用) → `0x0189cb74 call 0x0189be7c`（配 `rx1`）、`0x0189cbc0 call 0x0189c6f4`（`rx3_setup`）、`0x0189cbcc call 0x0189cbe4`（`dst0_setup`）；`rx3_setup` (`0x0189c6f4`, 亦由 `0x0191ad8c` 调用) 经 `0x0189c734 call 0x0189be7c` 配 `buf_size = 0x80`、`32` 项、初填 `12` 项（`hp = 0x18`）；`0x0189c800` 另于 `0x0189c904` 调用 `0x0189cbe4`。
+2. **统一描述符格式器 `0x01e54b40`（`w_e54800.bin` `0x01e54b4c..0x01e54be4`）**：固定置位 `dword1` bit 10（`0x400`）并拼装 `(rbm << 28) | (ring_id << 23) | (cookie << 12)`。该格式器在 `amss20.bin` `rx0_setup` (`0x0189bdb0`)、`rx3_setup` (`0x0189c77c`) 与 Q6 ROM `w_c00c00.bin` 运行时 `rx1` 补环 (`0x01c01a34`) 中**完全共享**。
+3. **Boot 80 RDDM vs Android 环描述符逐项对照**：
+   - `rx0` (`0x01482910`) 在 Boot 80 RDDM 与 Android [`s_rx0ring.bin`](../muyu-private-dump/android-rxdma-hwio-20261213/s_rx0ring.bin) 上 **`32/32` 项 64 位描述符逐字全等**（`8` 个 `0x400` B 槽 `0x014a2340..0x014a3f40` 严格按 `4×` 轮转）。
+   - `rx1` (`0x01484aa8`, `0x3c0` B 步长) 与 `rx3` (`0x01484bb0`, `0x80` B 步长) 在 Boot 80 RDDM 中均有 **`31/32` (`[0..30]`) 已填充**（`12` 初填 + `19` 补环 → `hp = 0x3e`），仅保留硬件自由槽 `[31] == 0/0`。
+
+### 57.2 `qca_cld3_kiwi_v2.ko` `HTT 0x0b/0x0c` 1:1 核验、`s_rxhw` 与 `ctl88` 对平（已证实）
+
+1. **Android 驱动符号与包长核验**：[`qca_cld3_kiwi_v2.ko`](../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko) 含全部 `15` 枚已审 HTT/RXDMA/REO/MON 符号；反汇编证实 `htt_srng_setup` 通过 `mov w1, #0x38` + `skb_put` 严格构造 `56 B` 消息（类型 `0xb`），`htt_h2t_rx_ring_cfg` 通过 `mov w1, #0x70` + `skb_put` 严格构造 `112 B` 消息（类型 `0xc`），与 [`WifiHtt.h`](../drivers/soc/wifi/PianoWifi/WifiHtt.h) / [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 一致，**`rx0/1/2/3/4/dst0` 硬件配置未发现剩余主机端 `HTT` 线协议缺陷**。
+2. **`s_rxhw` 与 `ctl88` 全量比对**：[`s_rxhw.bin`](../muyu-private-dump/android-rxdma-hwio-20261213/s_rxhw.bin) 与 Boot 80 `q6dump rxhw` 的全部 `12` 个活跃槽（SRC `slot[0..9]` 查 `+0x10/+0x14/+0x18/+0x1c/+0x68/+0x70/+0x74/+0x88/+0x90`，DST `slot[14..15]` 查 `+0x18/+0x1c/+0x20/+0x40/+0x48/+0x4c/+0x60`）呈 **`0` 处静态配置差**；`fail-state` `88` 字控制块 (`h_ctl4000/4040/5500/6700`) 呈 **`87/88` 逐位全等**，唯一差异为已由 Boot 74a 排除单因的 `0x944090` bit 16（Android `0x00070a3f` vs Boot 80 `0x00060a3f`）。
+
+### 57.3 `hal_srng_advance_tp` 与 `11` 次实机 `rx0_tp` vs `rx1/rx3_tp` 定量解耦（已证实）
+
+| 观测对象 | 关键样本 / 阶段 | 指针与状态观测值 | 定量不变量 / 结论 |
+| --- | --- | --- | --- |
+| `boot74b..80` `snap` | 全 `11` 轮 `17` 处 `snap` | `rx0/1/3 R2_TP == 0`；未收帧 `misc=0x80c0`，首帧后 `0x8040` | 冷启硬件/固件均不实时写 SRC `R2_TP` |
+| `boot79/79b/80` `q6peek` | `4` 处未排空 (`dst0_hp > dst0_tp`) | `boot80 b4`: `10/00 -> rx0_tp=0x00`；`79/79b after`: `c0/80 -> 0x20`；`80 after`: `d0/90 -> 0x24` | 严格服从 `rx0_tp == (dst0_tp // 4) & 0x3f`，同期 `rx0 R2_TP == 0` |
+| `boot73..80` RDDM | `6` 处 `dst0` 排空态 (`dst0_hp == dst0_tp`) | `73: 20->08`, `73b/74a: c0->30`, `75: a8->2a`, `76: d8->36`, `80: d0->34` | `rx0_tp` 全部追平，而 `rx1_tp == rx3_tp == 0` 保持 `6/6` |
+| `boot73` 特例 | 超时停在 `step 637` 前 | `rx1 hp=0x20 tp=0 st=00360008 misc=000080c0`; `r2000 misc=0x8082`; `dst0=20/20` | `rx1` 首补环未追尾、`misc` 保 `0x80c0`，仍已写 `rx0_tp=0x08` 且 `rx1/rx3_tp=0` |
+| Android 基准 | `h_r2`, `s_tp_b -> h_r2_b` | `h_r2` 差 `(hp-tp)&0x3f` = `0x10 / 0x18 / 0x18`；`_b` 步进 `rx1/3 +0x0c (+6)`, `dst0 +0x30 (+6)`, `rx0 +0x0e (+7)` | 硬件常驻维持 `rx0/1/3` `8/12/12` 槽预取差并独立写回三个 `*tp_addr` |
+
+- **`hal_srng_advance_tp` (`w_e54800.bin` `0x01e55820 -> vtable+0x78`, 函数体 `0x01e5582c..0x01e558f8`)**：仅当软件显式调用时才无条件写 `*tp_addr` (`0x01e558e8: 0xa1a0d200 memw(r0+#0x0) = r2.new`) 并按 `r3` 门控条件写 `R2_TP` (`0x01e558f8: 0x4482c308 if (!p0) memw(r2+#0x4) = r3`)；全量扫描 `amss20.bin` `PF_X` 与全部 `28` 个已采集 `android-*/w_*.bin` ROM 窗确认**对其直接调用点为 `0` 处**——Android 与 macOS 正常运行时三个 RXDMA SRC `*tp_addr` 的推进均来自硬件 RXDMA DMA 写回或未入窗 ROM。
+
+- **已证实**：(1) `amss20.bin` 全部 `11` 条 RXDMA 建环调用边、`0x01e54b40` 共用描述符编码器及 Boot 80 vs Android `rx0` (`32/32` 相同) / `rx1`/`rx3` (`31/32` `[31]=0/0`) 闭环；(2) `qca_cld3_kiwi_v2.ko` `15` 符号 / `56 B HTT 0x0b` / `112 B HTT 0x0c` 与 `s_rxhw` `12` 活跃槽 (`0` 静态差)、`ctl88` (`87/88` 同) 闭环；(3) 全 `11` 次 macOS 实机（含 `4` 个未排空 `q6peek` 点与 `6` 个 RDDM 点）严守 `rx0_tp == (dst0_tp // 4) & 0x3f` 而 `rx1_tp == rx3_tp == 0`，且 `hal_srng_advance_tp` (`0x01e5582c`) 在 `amss20+28` 窗零直接调用。全部检查固化于 [`tools/wifi-rxdma-htt-srng-setup-xref.py`](../tools/wifi-rxdma-htt-srng-setup-xref.py)。
+- **推断/仍未知**：为何同一 RXDMA 硬件引擎在 macOS 上持续向 `0x0147f30c` (`rx0_tp`) 写回且 `0` 写向同池相邻的 `0x0147f318`/`0x0147f31c` (`rx1_tp`/`rx3_tp`)，以及 QMI `0x0055`/`0x0057`、`stockQmi` 已修 MLO（`c19c4c0`）或未进窗 Q6 ROM 是否影响该硬件写回通道，仍待后续分析或授权实机验证。
+
+```sh
+python3 tools/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-htt-srng-setup-closure.json
+```

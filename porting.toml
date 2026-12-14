@@ -2009,6 +2009,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_rxdma_htt_srng_setup_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline audit: whal_rxdma_ring_setup, HTT 0x0b/0x0c 1:1 diff & 11-boot rx0_tp vs rx1/rx3_tp"
+status = "host-verified"
+paths = [
+  "tools/wifi-rxdma-htt-srng-setup-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-rxdma-htt-srng-setup-xref.py --selftest --check PASS (amss_calls=11, adv_tp_callers=0, cld3_syms=15, s_rxhw_static_diffs=0, ctl88_id=87/88, boots=11, unflushed_q6peek=4, rddm=6) and refuses --out inside repo (exit 2).",
+  "Audited amss20.bin whal_rxdma_ring_setup (0x0189be7c) 11 setup call edges, shared descriptor formatter 0x01e54b40 (0x0189bdb0, 0x0189c77c, w_c00c00 0x01c01a34), and Boot 80 RDDM rx0 (32/32 identical to Android s_rx0ring.bin) vs rx1/rx3 (31/32 entries populated, slot[31]=0).",
+  "Verified qca_cld3_kiwi_v2.ko 15 HTT/RXDMA/REO/MON symbols, 56 B htt_srng_setup (0xb) and 112 B htt_h2t_rx_ring_cfg (0xc), 0 static diffs across all 12 active s_rxhw slots, 87/88 ctl88 match (sole diff 0x944090 bit 16 already ruled out in sec 19-21), and rx0_tp==(dst0_tp//4)&0x3f across all 11 boots (4 unflushed q6peek + 6 RDDM + boot73 misc=0x80c0) while hal_srng_advance_tp (0x01e5582c) has 0 direct callers in amss20+28 ROM windows.",
+]
+next_action = [
+  "User-authorized single-variable device test (fixed-MLO stock_qmi=1 / fwlog=1) or further offline audit of QMI 0x0055/0x0057 and unmapped ROM regions.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
