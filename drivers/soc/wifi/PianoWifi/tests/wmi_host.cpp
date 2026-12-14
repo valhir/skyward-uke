@@ -2651,7 +2651,6 @@ static void testHandOff()
   CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
 }
 
-
 // The country of piano-wifi-country before the channel list (the firmware's domain is "CN" until asked), and level 7's
 // change on the hand-off. The channel list always follows the domain the firmware confirmed; a refusal or silence leaves it.
 static bool chanListHas(const Firmware &f, uint32_t freq)

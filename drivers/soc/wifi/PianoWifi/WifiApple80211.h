@@ -355,10 +355,6 @@ static_assert(sizeof(ScanResult) == 1164 && __builtin_offsetof(ScanResult, rssi)
               __builtin_offsetof(ScanResult, ageMs) == 0x84 && __builtin_offsetof(ScanResult, elementsLength) == 0x8a &&
               __builtin_offsetof(ScanResult, elements) == 0x8c, "scan result layout");
 
-// POWER: {version, radios, state per radio}; 24 bytes on 27.3 as in sheng's. The set reads state[0]; airportd's set first gets the
-// radio count, so radios must not be 0.
-
-
 // PHY_MODE: {version, supported modes, the active mode}.
 struct PhyMode {
   uint32_t version, supported, active;
