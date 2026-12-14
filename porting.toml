@@ -2285,6 +2285,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_android_dmac_irq_slp_r2"
+title = "WCN7850 Candidate R2: Zero-reboot HyperOS read-only DMAC_M0/M1 IRQ masks (0xe0906078=0x54), SLP_TMR 32.8 kHz, and Q6 ROM caller 0x1c45f90/rx_suspend (docs/WIFI-QWZ-RXDMA.md §70)"
+category = "wifi"
+status = "verified"
+verification_level = "device-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "Executed zero-reboot read-only HyperOS _a capture (15/15 reads, 8,612 B, rc=0, 0 hard/soft alerts, wifi_ok=True, connected=True, probe_hi == probe_hi_end == 40e9ebcc1ebd..., h_probe == h_probe_end == 0x09249249, /data/local/tmp/athdiag removed, macos_esp unchanged at f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a) archived privately in ../muyu-private-dump/android-dmac-irq-slp-r2-20261214/.",
+  "Eliminated missing D_IMR_RX_OK bit 1 (0x2): live Android reads 0xe0906078 == 0xe0909078 == 0x00000054 (matching amss20.bin 0x01363ae4 bit-for-bit across +0x48..+0x7c, with M1 +0x54=0x48 vs M0 +0x54=0x148) alongside 0xe0903030=0 and 0xe0903070=0x00000dbf.",
+  "Identified major new hardware delta in AON sleep clock: Android reads GLOTIM_US_TIMER=0x25d9fb7c (635.04 s), 0xe0b9001c=0x100, and SLP_TMR_VAL=0x013e24aa (~32.83 kHz ticking normally, backed by live-fdt.dts pmk8550 GPIO3 alt_sleep_clk & qcom,pdc_init_table), whereas macOS Boot 83 logged 8/8 aon_pmm_sync_success 0 with SLP_TMR_VAL_LO/HI stuck at 0/0.",
+  "Disassembled w_1c45800.bin & w_1c49800.bin: 0x01c45f84..8c call 0x01c49c68 gives LR=0x01c45f90 (exact Boot 83 caller 1c45f90); rx_suspend (0x01c49c68, ROM #20761) calls 0x01c4a08c->0x01368784 (whalStopPcuReceive), maps status 16 -> 0x9 at 0x01c49e60..64, and posts rx_suspend_resume_msg via 0x1c49f50 -> 0x1c965fc.",
+]
+evidence = [
+  "python3 tools/wifi-dmac-irq-slp-r2-xref.py --selftest --check PASS (reads=15/15, bytes=8612, 903070=00000dbf, 6078=00000054, 9078=00000054, slp_tmr=0x013e24aa @ 32832.18 Hz, boot83_slp_zero=8; --out inside repo rc=2).",
+  "docs/WIFI-QWZ-RXDMA.md (§70)",
+  "README-WIFI.md (item 56)",
+]
+blockers = [
+  "Unproven whether SLP_TMR=0 causes scan-dwell dst0 IRQ silence or rx1_tp=rx3_tp=0; 0xe0903070=0x0dbf source and macOS live readings for PMK8550 GPIO3 (0xba00), 0xe0903070, 0xe0906040..7f, and 0xe0b9001c/a8 remain unverified.",
+]
+next_action = [
+  "Pure-offline trace 0xe0903070=0x0dbf source, SLP_TMR dependencies in amss20.bin/ROM, and PMK8550 alt_sleep_clk/PDC contract; optionally capture macOS Boot 84 read-only q6peek/SPMI parity.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

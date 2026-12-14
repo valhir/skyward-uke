@@ -2518,3 +2518,33 @@ python3 tools/wifi-fwlog-decode.py --check \
 python3 tools/wifi-boot83-fwlog-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/boot83-fwlog-xref.json
 ```
+
+## 70. 候选 R2：HyperOS 零重启只读补采 DMAC_M0/M1 中断屏蔽、SLP_TMR 32 kHz 基准与 Q6 ROM caller 0x1c45f90/rx_suspend（device-verified + host-verified，2026-12-14）
+
+- **零重启安全采集（`device-verified`）**：在已 root HyperOS `_a`（`wifi_ok=True`, `connected=True`）经 `/proc/cldkiwi_v2/athdiagpfs` 完成 **15/15 次** 受控只读读取（共 `8,612 B`，归档至 `../muyu-private-dump/android-dmac-irq-slp-r2-20261214/`，均未进仓库）：全部 `rc=0`、`0` 硬/软 `dmesg` 告警、`probe_hi == probe_hi_end == 40e9ebcc1ebd...`、`h_probe == h_probe_end == 0x09249249`、已验证清除 `/data/local/tmp/athdiag` 且 `macos_esp` 测前测后均保持 **`f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`** 不变。
+
+### 70.1 彻底排除 `D_IMR_RX_OK` bit 1 (`0x2`) 缺失（已证实）
+
+| 寄存器 / 偏移 | Android R2 实测 (`M0` / `M1`) | `amss20.bin` 对比与裁定 |
+| --- | --- | --- |
+| `0xe0903030` / `0xe0903070` | `0x00000000` / **`0x00000dbf`** | `DMAC_CMN` RX_OK 含 bits 11/10/8/7/5..0 |
+| `0xe0906020` / `6030..3c` | `0x03850cf1` / `0, 0, 0, 0` | `M0` 空闲（bit 24=1）且零挂起中断 |
+| `0xe0906048..58` (`+0x48..58`) | `0x3fffd / 0x105 / 0x16f / 0x148 (M1: 0x48) / 0x5c0` | 与 `0x01363ae4` 写入掩码 **100% 逐位一致** |
+| **`0xe0906074` / `6078` (`D_ISR/IMR_RX_OK`)** | `0x00000000` / **`0x00000054`**（`M1` `9078=0x54`） | **健康运行 Android 同样为 `0x54`（bit 1 = `0`）**，排除 `whalEnableInterrupts` 漏设 `0x2` |
+
+### 70.2 重大新实机差异：`PMM_TOP_AON_SLP_TMR_VAL`（`0xe0b900a8`，已证实）
+
+- **Android 实机**：`0xe0b51030`（`GLOTIM_US_TIMER_L/H`）= **`0x25d9fb7c / 0x0`**（`635.04 s`），`0xe0b9001c = 0x00000100`（bit 8 = 1），**`0xe0b900a8`（`SLP_TMR_VAL_LO/HI`）= `0x013e24aa / 0x0`**（约 `20.85M` 计数 ≈ **`32.83 kHz` 外部睡眠时钟正常走时**）；同时 `s_tp_area`（`0x0147f300`）全部活跃（`rx0=0x1c, rx1=0x22, rx3=0x34, dst0_hp=0xd0`）。
+- **macOS Boot 83 对照**：`boot83-fwlog-decoded.json` `seq=15` 与 `seq=24` 共 **`8/8` 次** `aon_pmm_sync_success 0` 期间 `GLOTIM_US_TIMER_L` 正常递增（`0x52ab78 → 0x58f572`），而 **`SLP_TMR_VAL_LO/HI` 全程停死于 `0 / 0`**。
+- **DT 时钟/电源契约核查**：[`os4040/live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `pmk8550`（`pinctrl@b800`）配置了 `alt_sleep_clk_default`（`pins = "gpio3"`, `function = "func1"`, `output-enable`），且 `qcom,cnss-kiwi@b0000000` 带有 `qcom,pdc_init_table`（`PianoWifi` 当前均未编程或核对）。
+
+### 70.3 Q6 ROM `caller 0x1c45f90` 与 `rx_suspend`（`0x01c49c68`）反汇编闭环（已证实）
+
+- [`w_1c45800.bin`](../../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c45800.bin) `0x01c45f84..8c` 三指令包调用 `0x01c49c68`，返回 `LR = 0x01c45f90`（精确对应 Boot 83 日志 `caller: 1c45f90`）；邻接 `0x01c4638c` 使用 `immext(#0xf200e940)` 记录 `ROM #20116`（`WAL_DBGID_CHANNEL_CHANGE_FORCE_RESET`）。
+- [`w_1c49800.bin`](../../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c49800.bin) **`0x01c49c68`**（`ROM #20761 wal_rx_control.c:2292 rx_suspend`）：`0x01c49de0` 调 `0x01c4a08c → 0x01368784`（`whalStopPcuReceive` 返回 `status=16`）、`0x01c49dfc` 记 `ROM #20761`、**`0x01c49e60..64`（`cmp.eq(r22,#0x10)` → `mux(p0,#0x9,#0x3)`）映射 `status=16` 为 `0x9`**，并仍于 `0x01c49f50` 调 `0x1c965fc` 向 `s=15` 投递 `rx_suspend_resume_msg` 排空滞留帧。
+- **推断 / 仍未知**：(1) 目前尚无证据证明 `SLP_TMR = 0` 直接导致 `dst0` 驻留期无 RX 中断或 `rx1_tp=rx3_tp=0`（需离线核查 `SLP_TMR` 对 `WMAC`/`DMAC` 的实际依赖，并在 `PMK8550` GPIO 3 `0xba00` 上核实 macOS 实际配置）；(2) `0xe0903070`（Android `0x0dbf`）的来源与 macOS 实测值（含 `0xe0906040..7f` 与 `0xe0b9001c/a8`）尚待确认。
+
+```sh
+python3 tools/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/android-dmac-irq-slp-r2-xref.json
+```
