@@ -2361,6 +2361,31 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot84_dmac3070_live"
+title = "WCN7850 Boot 84 Live Read-Only Capture: 0xe0903070=0x9 (Missing 0x0db6), 0xe0906040..7f Parity & PMK8550 GPIO3 src=00/SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §73)"
+category = "wifi"
+status = "verified"
+verification_level = "device-verified"
+last_updated = "2026-12-14"
+current_state = [
+  "Authorized single Boot 84 run using ../muyu-build/boot84-dmac3070/image/ (esp.img 4f61a7e7...) with immediate run.zsh restore verifying macos_esp returned to f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a.",
+  "Captured boot84-xnu.log (392,188 B, SHA-256 0b3619cf318532f5d2e9f3f938f59902e0f487324373e16f04a2a134d90a454d) and boot84-wifi.log (252,034 B, SHA-256 2c99350147d3e72557a372d3f82299bd94705d86061f2645a0f090e8c3e8352a), 1157/1157 deferred lines, fwlogfull 28/28 frames dropped=0 (1610/1610 decoded), scan 12 frames / 7 BSS, step 701 timeout.",
+  "tools/wifi-boot84-dmac3070-compare.py proved: (1) 0xe0906040..7f (6078=0x54), 0xe0909040..7f (9078=0x54), and 0xe0b9001c=0x100 match Android R2 100% bit-for-bit at both before-scan and after-scan; (2) 0xe0903070 = 0x00000009 (bits 0 and 3 set, missing 0x0db6 vs Android 0x00000dbf); (3) PMK8550 GPIO3 (PPID 0x0ba, APID 494, owner EE 0) reads mode=00 vin=00 pull=04 src=00 out=01 en=80 (static high output rather than func1 alt_sleep_clk) while GLOTIM advances (0x31f7a7 -> 0x4e73cd) and 0xe0b900a8 SLP_TMR_VAL=0/0.",
+]
+evidence = [
+  "python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check --log ../muyu-private-dump/boot84-wifi.log --out ../muyu-private-dump/boot84-dmac3070-compare.json PASS.",
+  "python3 tools/wifi-fwlog-decode.py --selftest --check --log ../muyu-private-dump/boot84-wifi.log PASS (1610/1610 decoded).",
+  "docs/WIFI-QWZ-RXDMA.md (§73)",
+  "README-WIFI.md (item 59)",
+]
+blockers = [
+  "Source of 0x0db6 bits in 0xe0903070 on Android (vs macOS 0x9) and Android PMK8550 GPIO3 register encoding (vs macOS mode=00 src=00 out=01 en=80) remain to be traced.",
+]
+next_action = [
+  "Pure-offline trace 0x0db6 bit writers in amss20.bin/ROM and optionally sample HyperOS PMK8550 GPIO3 (0xba04..46) zero-reboot via read-only debugfs/sysfs before deciding next intervention.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

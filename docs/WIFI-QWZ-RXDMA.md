@@ -2605,3 +2605,46 @@ python3 tools/wifi-dmac3070-slptmr-offline-xref.py --selftest --check \
 python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/boot84-dmac3070-prep-check.json
 ```
+
+## 73. Boot 84 实机验证：macOS `0xe0903070=0x9`（缺 `0x0db6`）、`0xe0906040..7f`/`9040..7f` 全等与 `PMK8550` GPIO 3 未配为 `func1` / `SLP_TMR=0`（device-verified + host-verified，2026-12-14）
+
+经授权刷入 `../muyu-build/boot84-dmac3070/image/`（`esp.img` `4f61a7e7...`，`piano-wifi-q6peek=5 piano-wifi-fwlog=7`，`dp-full23` 关闭）完成单次受控 **Boot 84** 只读采集，测后立即通过 `run.zsh restore` 将 `macos_esp` 恢复至原 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`（`Android muyu _a, ESP verified`）。采得 `boot84-xnu.log`（`392,188 B`, SHA-256 `0b3619cf318532f5d2e9f3f938f59902e0f487324373e16f04a2a134d90a454d`）与 `boot84-wifi.log`（`252,034 B`, SHA-256 `2c99350147d3e72557a372d3f82299bd94705d86061f2645a0f090e8c3e8352a`），全日志 `1157/1157` 行零丢行、`fwlogfull` `28/28` 帧 `dropped=0`（`wifi-fwlog-decode.py --check` `1610/1610` 全解码）；扫描收 `12` 帧/`7` BSS（无匹配目标热点，于 `step 701` 超时退出），`after-scan` 仍为 `rx0_tp=0x18, rx1_tp=0, rx3_tp=0, dst0_hp=0x88`。
+
+### 73.1 Boot 84 R2 8 块 `q6peek`（`220 B`）vs Android 候选 R2 实机对平（`device-verified`）
+
+- [`tools/wifi-boot84-dmac3070-compare.py`](../tools/wifi-boot84-dmac3070-compare.py) `--log` 在 `before-scan`（`+3556..3572 ms`）与 `after-scan`（`+5422..5439 ms`）均 `2–3 ms` 内零错误取回全 `8/8` 块（`rc=0, ok=0xff`）：
+
+| 区域 / 偏移 | macOS `before-scan` | macOS `after-scan` | Android 候选 R2 | 裁定 |
+| :--- | :--- | :--- | :--- | :--- |
+| `0xe0903030` (`DMAC_CMN` W1C) | `0x00000000` | `0x00000000` | `0x00000000` | **全等（`1/1`）** |
+| `0xe0903070` (`DMAC_CMN` 总使能) | **`0x00000009`** | **`0x00000009`** | **`0x00000dbf`** | **差异 `0x0db6`（bits 1,2,4,5,7,8,10,11 为 0）** |
+| `0xe0906020` (`DMAC_M0` 空闲) | `0x03850cf1` (`bit24=1`) | `0x02850cd0` (`bit24=0`) | `0x03850cf1` | **扫描后跌出空闲 + `6030=2/6034=e000/603c=2`** |
+| `0xe0906040..7f` (`D_IMR_RX_OK` 等) | `6074=0, 6078=0x54` | `6074=0, 6078=0x54` | `6074=0, 6078=0x54` | **全等（`16/16` 字）** |
+| `0xe0909040..7f` (MAC1 镜像) | `9054=0x48, 9078=0x54` | `9054=0x48, 9078=0x54` | `9054=0x48, 9078=0x54` | **全等（`16/16` 字）** |
+| `0xe0b51030` (`GLOTIM_US_TIMER`) | `0x0031f7a7` (`3.27 s`) | `0x004e73cd` (`5.14 s`) | `0x25d9fb7c` (`635.04 s`) | **正常递增** |
+| `0xe0b9001c` | `0x00000100` | `0x00000100` | `0x00000100` | **全等（`1/1`）** |
+| `0xe0b900a8` (`SLP_TMR_VAL`) | **`0x00000000:0`** | **`0x00000000:0`** | **`0x013e24aa:0`** | **macOS 停 `0`（Q6 `aon_pmm_sync_success 0`）** |
+
+- **两项决定性排除与定位**：
+  1. **排清 `0xe0906040..7f` / `0xe0909040..7f` 差异**：macOS 与 Android 在 `before-scan` 和 `after-scan` 的这 `32` 个字 `100%` 逐位一致；真正缺失的是 **`0xe0903070` 上的 `0x0db6` 位掩码**（MAC0 bit 0 与 MAC1 bit 3 已在位呈 `0x9`，而 `0x0db6` 未置位）。
+  2. **`0xe0b9001c == 0x100` 且 `GLOTIM` 递增，但 `0xe0b900a8 == 0`**：再次实证 `Q6` 本身已完成时钟控制字初始化，外部 `32.768 kHz` 睡眠时钟未起振。
+
+### 73.2 `PMK8550` GPIO 1..4 只读 SPMI 观测：实证 GPIO 3（`alt_sleep_clk`）处于静态高电平输出态
+
+- Boot 84 持 `piano_wcn_pmu_lock`（`kOpExtReadL` 只读）采得 `PMK8550` `pinctrl@b800` 全部 `4` 路 GPIO：
+
+| 引脚 | `PPID` / `APID` / `owner` | `type/sub` | `status` | `mode` / `vin` / `pull` | `src` / `out` / `en` | 含义 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `pmk8550_gpio1` | `0x0b8` / `107` / `EE 4` | `10/12` | `0x80` | `00 / 00 / 04` | `00 / 01 / 80` | 使能态静态输出高（owner EE4） |
+| `pmk8550_gpio2` | `0x0b9` / `108` / `EE 4` | `10/12` | `0x80` | `00 / 00 / 04` | `00 / 01 / 80` | 使能态静态输出高（owner EE4） |
+| **`pmk8550_gpio3`** | **`0x0ba` / `494` / `EE 0`** | **`10/12`** | **`0x80`** | **`00 / 00 / 04`** | **`00 / 01 / 80`** | **APPS `EE 0` 拥有，但 `src=00`（未配 `func1` `alt_sleep_clk`）** |
+| `pmk8550_gpio4` | `0x0bb` / `109` / `EE 4` | `10/12` | `0x80` | `00 / 00 / 04` | `00 / 01 / 80` | 使能态静态输出高（owner EE4） |
+
+- **已证实**：(1) `macos_esp` 在测后立即恢复 `f5cb9e74...`；(2) `0xe0906040..7f`/`9040..7f` 与 `0xe0b9001c` 与 Android 逐位相同；(3) `0xe0903070` 在 macOS 为 `0x00000009`（缺 `0x0db6`）；(4) `PMK8550` GPIO 3（`PPID 0x0ba`, APPS `EE 0` 拥有）在 UEFI/macOS 冷启后呈 `mode=00, src=00, out=01, en=80`（未切换至 `func1` 时钟复用），且芯片内 `SLP_TMR_VAL` 始终为 `0`。
+- **推断与下一步（纯离线先行）**：建议先 **100% 纯离线**追查两项：(1) 在 Q6 镜像/ROM 与 `whalEnableInterrupts`（`0x01363ae4`）逆向确认 `0xe0903070` 中 **`0x0db6`** 的每一位归属及为何 macOS 仅剩 `0x9`；(2) 在 HyperOS/UEFI/`PMK8550` 文档或只读检查下确认 Android `PMK8550` GPIO 3（`0x0ba`）正常时的 `mode/src/en` 寄存器值，以及 `qcom,pdc_init_table` 与 `alt_sleep_clk` 对 `dst0` 中断 / `rx1_tp=rx3_tp=0` 的实际因果。
+
+```sh
+python3 tools/wifi-boot84-dmac3070-compare.py --selftest --check \
+  --log ../muyu-private-dump/boot84-wifi.log \
+  --out /Users/yujiale/muyu-private-dump/boot84-dmac3070-compare.json
+```
