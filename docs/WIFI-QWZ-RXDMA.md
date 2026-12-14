@@ -2105,3 +2105,51 @@ python3 tools/wifi-wmi-l2l5-offline-xref.py --selftest --check \
 python3 tools/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/rxdma-htt-srng-setup-closure.json
 ```
+
+---
+
+## 58. 纯离线闭环：Q6 QMI WLFW 全量分发树（`0x34`/`0x44`/`0x53`/`0x55`/`0x57`/`0x5b`/`0x3b`）、Run 2 ROM 独占 WMI（`0x05008`/`0x1c005`/`0x29002`）与 `HAL_SRNG` vtable `+0xa0`（`host-verified`，2026-12-14）
+
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变、`0` 项 C++ 源码修改）。全部结论严格区分**已证实**（来自 `amss20.bin` Hexagon 反汇编、`cnss2.ko`/`qca_cld3_kiwi_v2.ko` ARM64 反汇编、`w_f2c000.bin` 与实采日志）与**推断/仍未知**。
+
+### 58.1 Q6 QMI WLFW 全量分发树与 `cnss2.ko` / `ipc_logs_pre` 1:1 闭环（已证实）
+
+1. **`amss20.bin` `seg[16]` QMI WLFW 请求分发器（`0x01822c0c..0x018236f8` & `0x01823a48..0x01823ab0`）**：Hexagon 分组反汇编证实共分发 **`35`** 个 `cmp.eq(r17,#<id>)` QMI 请求号（`0x20, 0x22..0x27, 0x29, 0x2f..0x31, 0x33..0x34, 0x36, 0x3c, 0x40, 0x42..0x45, 0x49..0x4a, 0x4c, 0x4e..0x50, 0x53, 0x55..0x57, 0x59..0x5b, 0x5d..0x5e`），`cmp.gt(r17,#59)` 直接二分 `<=59`（`#52/#54`）与 `>59`（`#60+`），**`QMI 0x003b`（`DYNAMIC_FEATURE_MASK`）在固件分发器中彻底缺席（`0` 命中）**。
+2. **Android Pass 2 冷启实发 QMI 全序（[`ipc_logs_pre.txt`](../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt) `16.171s..16.513s`）与 `cnss2.ko` 逐项审计**：Android Pass 2 实际在线路发送 **`11`** 种 QMI 请求，[`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 已实现其中 **`10/11`**（含常被误认为缺失的 `kWlfwQdssDownload` `0x0044` 与 `kWlfwWlanIni` `0x002f`），唯一未发送的 `0x0055` 经完整反汇编证实为纯 PCSS 崩溃恢复开关：
+
+| QMI 消息 ID | 名称 | Android Pass 2 实发 | `cnss2.ko` 行为 | `amss20.bin` `seg[16]` 处理器行为 | `WifiWlfw.h` 状态 |
+| --- | --- | --- | --- | --- | --- |
+| `0x0034` (`#52`) | `HOST_CAP` | 实发 (`16.181s`, `feat=0x6`) | `cnss_wlfw_server_arrive` (`568 B` 结构) | 拷 `#568 B` 至 `r25+#200`；**`feature_list` 仅测 bit 0/4/2(`0x014baad4` 写 `0x015288b0`)/3，未测 bit 1 (`0x02`)** | 已实现（`c19c4c0` 修 MLO） |
+| `0x0044` (`#68`) | `QDSS_DNLD` | 实发 (`16.398s`, `4939 B`) | `cnss_wlfw_qdss_dnld_send_sync` (`qdss_trace_config_v2.cfg`) | `0x01822da8` 置位后 `call 0x01a27b10`（QDSS 配置） | 已实现（`kWlfwStepQdss`） |
+| `0x0053` (`#83`) | `PCIE_GEN` | **未发** (`16.417s` 早退) | `cbz w8` 判空后打 `"PCIE Gen speed not setup"` 返回 | `0x01823288` 切换 PCIe 速率模式 | 无需发送 |
+| `0x0055` (`#85`) | `SUBSYS_RESTART_LEVEL` | **实发** (`16.417s`, `pcss=1`, `req 55 success`) | `cnss_send_subsys_restart_level_msg` (`4 B`, `w3=#0x55`) | `0x01822e18` 打 `"QMI Platform: restart level req received"` (`seg[22]:0x0166e270`) 并写 `.bss` **`0x015423b4`**，**`0` `0xe0xxxxxx` MMIO** | 未实现（仅改 PCSS 自恢复） |
+| `0x0057` (`#87`) | `PHY_CAP` | **未发** (`0` 调用点) | `cnss2.ko` 全 `33` 处 `qmi_send_request` 中 **`0` 处含 `#0x57`** | `0x018231cc -> call 0x0196dcec -> jump 0x018235c4` 只读查询，`0` MMIO | 已实现（可选） |
+| `0x005b` (`#91`) | `TME_PATCH` | **未发**（早退） | `mov w9, #0x110e; cmp x8, x9; b.ne -> ret 0`（对 `0x1107` 实作 NO-OP） | `0x018234bc` 处理 TME 补丁下载 | 无需发送 |
+| `0x003b` (`#59`) | `DYN_FEAT_MASK` | **未发** | 仅响应特定异步路径，冷启不触发 | 分发器完全缺席 | 无需发送 |
+
+3. **`QMI 0x0055` 写入目标 `0x015423b4`（`##22291380`）全固件交叉引用**：扫描全部 `amss20.bin` `PF_X` 段及全 `28` 个 `android-*/w_*.bin` ROM 窗，精确锁定 `0x015423b4` 在 `amss20.bin` 仅 **`4`** 处引用（`seg[7]:0x0136fbc8` PCSS 模式分支、`seg[16]:0x01822e18` QMI `0x55` 写入、`seg[16]:0x018997d4` 设置器、`seg[16]:0x018d6428` 在 `call 0x01279434 (r0=#392)` 断言前决定是否尝试 `0x01cbc020` PCSS 自恢复），全 `28` 个 ROM 窗 **`0` 命中**——确认 macOS 不发 `0x0055` 仅保留断言触发 RDDM 抓包，不构成 `rx1_tp=rx3_tp=0` 门槛。
+
+### 58.2 Run 2 ROM 独占 `14` 条 WMI 命令（`0x05008`/`0x1c005`/`0x29002`）全解码（已证实）
+
+1. **[`kprobe_wmi_init_full.txt`](../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt)（Run 2 `lines[997:]`）全部 `14` 条 ROM 独占命令逐条解码**，并于 [`qca_cld3_kiwi_v2.ko`](../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko) 反汇编中逐一定位发送函数，证实**无一涉及 RXDMA/HWIO/SRNG 配置**：
+
+| WMI 命令 ID | 次数 | 解析载荷（`vdev` / 字段） | `qca_cld3_kiwi_v2.ko` 精确调用点与语义 |
+| --- | --- | --- | --- |
+| `0x05008` (`WMI_VDEV_SET_PARAM_CMDID`) | `3` | `param=0x30 (48), val=1`, `vdev=0/1/2` | `wma_post_vdev_create_setup` (`ucfg_get_enable_sifs_burst`, `mov w2, #0x30 -> wma_vdev_set_param`, SIFS burst) |
+| `0x05008` (`WMI_VDEV_SET_PARAM_CMDID`) | `3` | `param=0x2c (44), val=0x21`, `vdev=0/1/2` | `hdd_vdev_create` (`mov w1, #0x2c -> wma_cli_set_command`, RTS/CTS 门限) |
+| `0x05008` (`WMI_VDEV_SET_PARAM_CMDID`) | `2` | `param=0x81 (129), val=1`, `vdev=0/1` | `hdd_vdev_create` (`wlan_mlme_get_rtt_mac_randomization`, `mov w1, #0x81 -> wma_cli_set_command`, RTT MAC 随机化) |
+| `0x05008` (`WMI_VDEV_SET_PARAM_CMDID`) | `2` | `param=0xbe (190), val=4`, `vdev=0/2` | `hdd_set_vdev_phy_mode` (`mov w1, #0xbe -> wma_cli_set_command`, VDEV PHY 模式) |
+| `0x1c005` (`WMI_STA_KEEP_ALIVE_CMDID`) | `2` | `len=40`, `vdev=0/1`, `method=1`, `interval=0x1e (30 s)` | `send_set_sta_keep_alive_cmd_tlv`（STA ARP 保活开关，`w6..w15==0`） |
+| `0x29002` (`WMI_CH_AVOID_UPDATE_CMDID`) | `2` | `len=4`, `w0=0x01140000`（空 TLV） | `send_process_ch_avoid_update_cmd_tlv`（LTE/BT 信道避让通知） |
+
+### 58.3 `HAL_SRNG` vtable (`0x0141d000`) `+0xa4` / `+0xa0` (`0x014c602c`) 闭环（已证实）
+
+1. **`whal_rxdma_ring_setup` (`0x0189be7c`) 收尾分发链闭合**：[`w_f2c000.bin`](../muyu-private-dump/android-q6rom-20261213/w_f2c000.bin) `0x01f2c444` 从表基址 `0x0141d000`（`+0x78=0x01e5582c`）加载 `+0xa4` (`0x0141d0a4 -> 0x01f2c450`) 校验环参数（`+0x30` / `+0x60`），随后经 `+0xa0` (`0x0141d0a0 -> 0x014c602c`) 进入 `amss20.bin` `0x014c602c..0x014c6048`：`call 0x014c6044 (jump 0x01f2c348)` 并执行 `r2 = memw(r16+#8); memw(r2+#16) = setbit(#15); dealloc_return`（置位结构 `+0x10` bit 15）。
+
+- **已证实**：(1) `amss20.bin` `seg[16]` QMI 分发器全 `35` ID、`0x003b` 缺席、`0x0057` 只读、`0x0034` `568 B`/`feature_list` 仅测 bit `{0,2,3,4}`、`0x0055`（Android Pass 2 实发 `req 55` `pcss=1`）仅写 `0x015423b4`（`amss20` `4` 处/`28` ROM 窗 `0` 处、`0` MMIO）且 `cnss2.ko` 对 `0x0053`/`0x005b` 均早退、`WifiWlfw.h` 已覆 `10/11` Pass 2 QMI；(2) Run 2 ROM 独占 `14` 条 WMI（`0x05008 ×10` `4` 类 param、`0x1c005 ×2`、`0x29002 ×2`）全解码至 `qca_cld3_kiwi_v2.ko` 语义调用点；(3) `HAL_SRNG` vtable `+0xa4`/`+0xa0` (`0x014c602c`) 闭环。全部核验固化于 [`tools/wifi-qmi-wmi-rom-closure-xref.py`](../tools/wifi-qmi-wmi-rom-closure-xref.py)。
+- **推断/仍未知**：主线主机协议（PCIe L2–L5 QMI 已知消息及 `stockQmi` 外差异、WMI Run 2 全 `36` 种、HTT `0x0b`/`0x0c` 与已知 DP MMIO）现已 **100% 离线核查闭环**；`rx1_tp == rx3_tp == 0` 剩余待验证项已精准收敛至两类：**已编码未实机测的 `c19c4c0` MLO 修正（`stockQmi=1`）或 `0x01c00000..0x01f80000` 未进窗 Q6 ROM（可于授权后通过 `fwlog=1` 或针对性 `q6peek` / 单变量实机确认）**。
+
+```sh
+python3 tools/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/qmi-wmi-rom-closure.json
+```

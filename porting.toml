@@ -2029,6 +2029,26 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_qmi_wmi_rom_offline_audit"
+subsystem = "wifi"
+name = "WCN7850 pure-offline closure: Q6 QMI WLFW dispatcher, Run 2 ROM-only WMI & HAL_SRNG vtable +0xa0"
+status = "host-verified"
+paths = [
+  "tools/wifi-qmi-wmi-rom-closure-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-qmi-wmi-rom-closure-xref.py --selftest --check PASS (amss_qmi=35, 0x015423b4=4amss/0rom, feat_bits=[0, 2, 3, 4], pass2_qmi=11, run2_rom_wmi=14 (0x5008=10/4uniq, 0x1c005=2, 0x29002=2), vt_a0=0x014c602c) and refuses --out inside repo (exit 2).",
+  "Disassembled amss20.bin seg[16] QMI dispatcher (35 IDs): 0x003b absent, 0x0057 read-only, 0x0034 copies 568 B and checks only feature_list bits {0,2,3,4} (bit 1 unused), and 0x0055 (sent in ipc_logs_pre Pass 2 as pcss_recovery=1) writes .bss 0x015423b4 with only 4 amss20 PF_X refs (seg[7]:0x0136fbc8, seg[16]:0x01822e18/0x018997d4/0x018d6428) and 0 hits across all 28 captured ROM windows (0 MMIO); WifiWlfw.h implements 10/11 Pass 2 QMI requests while cnss2.ko skips 0x0053/0x005b on WCN7850.",
+  "Decoded all 14 Run 2 ROM-only WMI cmds in kprobe_wmi_init_full.txt and mapped exact qca_cld3_kiwi_v2.ko callers: 0x05008 x10 (0x30=1 sifs_burst, 0x2c=0x21 rts/cts, 0x81=1 rtt_mac_rand, 0xbe=4 vdev_phy_mode), 0x1c005 x2 (sta_keep_alive 30s), 0x29002 x2 (ch_avoid); closed HAL_SRNG vtable 0x0141d000 +0xa4 (w_f2c000 0x01f2c450) -> +0xa0 (amss20 0x014c602c setting bit 15).",
+]
+next_action = [
+  "User-authorized single-variable device test of fixed-MLO stock_qmi=1 / fwlog=1 (or Q6 runtime trace) to check whether uncaptured Q6 ROM differs between rx0 and rx1/rx3.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
