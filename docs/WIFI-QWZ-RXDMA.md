@@ -1865,3 +1865,37 @@ wcss_ba_0000 30/32  +50(0x0 vs 0x400), +54(0x0->0x10 vs 0x4012)
 2. **推断 / 仍未知**：
    - `wcss_b5_0200`（尤其 `0xe0b50230=0`）与 `s_pmm_r2` 已由第 46/49 节在 `amss20.bin` 归因为 PMM/休眠域，但 **`wcss_b5_0000 +0x1c`（`0` vs `4`）、`wcss_b4_0000 +0x00/+58/+68` 与 `wcss_ba_0000 +50/+54`** 究竟同属电源/时钟门控遥测还是含 RX 门槛，**尚未反汇编定位写入点（仍未知）**。
    - 本次 `VDEV +12 ms` 断言（`0x1c01bfc:0x1cbbedc, line#845`）与 `rx1_tp=rx3_tp=0` 是否相关、以及真正拦住 `rx1/rx3` 写入 `tp_addr` 的芯片侧条件（如 CE/DP/VDEV 之前的 Q6 侧状态机、非已排除的 `R0 +30..+4c` 与 `UMAC14`/`DMAC`）亦待后续**纯离线**在 `amss20.bin` 反汇编 `0x1c01bfc` 与余下 `wcss_b4/b5/ba` 调用点后再定案。
+
+---
+
+## 52. Boot 80 后纯离线全量闭环：H5 剩余 5 块 `WFSS_PMM`/`wcss_b4/b5/ba`、`VDEV +12 ms` 断言与 HRAM 54 簇（`host-verified`，2026-12-14）
+
+> 边界：`100%` 纯离线静态反汇编与跨日志核验（**零 `adb`、零刷机、零重启平板、`macos_esp` 保持 `07a4224c...` 不变**，零 C++/KC 改动），由 [`tools/wifi-boot80-h5-closure-xref.py`](../tools/wifi-boot80-h5-closure-xref.py)（`--selftest --check`）固化校验。
+
+### 52.1 H5 剩余 `5/15` 块 `amss20.bin` 闭合归因（已证实 `0` 处 RXDMA 门槛）
+
+1. **ELF 重叠段陷阱（已证实）**：`amss20.bin` 在 `0x017a0690` 处存在两个重叠 `PT_LOAD` 段——`SEG[2]`（`va=0x01795000..0x017a7504`, `off=0x2000`, `flg=0x3000005`）与 `SEG[16]`（`va=0x01792000..0x01a36000`, `off=0xe0000`, `flg=0x100005`）；静态工具必须取高索引可执行段 **`SEG[16]`**，方能正确反汇编 `0x017a0660`/`0x017a0690`/`0x017a06f4`。
+2. **全 `5` 块差集固件定性（已证实，`kprobe_mmio_init.txt` 对以下域写入均为 `0`）**：
+
+| H5 差异块 | Boot 80 扫前→扫后 vs Android | `amss20.bin` 反汇编 / 数据表精确归因（已证实） |
+| --- | --- | --- |
+| `wcss_b5_0200` | `25/32 → 23/32` | **`WFSS_PMM_R0_*`**（串 `0x014faa25/5b/82`）：`0x014c34cc`（`0xe0b50204`）、`0x014c0e34`（`+20`）、`0x014c02dc/fc` & `0x014c5e8c..fdc`（`+30`）与 `0x01405b38..68` PMM 掩码表（`(0x11111111 & 0xeffefeff) & ~0x10 = 0x01101001`，保留 bit 20 `0x00100000`）；`+54/+58` 为 `0x014c1668/9c` 双 MAC 睡眠态；`+00/+08/+3c/+44` 在 `PF_X` 零直接写 |
+| `wcss_b5_0000` | `31/32`（`+1c: 0 vs 4`） | `PF_X` 唯一 `0xe0b50000` `immext` 位于 `SEG[16]:0x0181a360`（读 `0xe0b50014` `-0x1f4affec` 写 `+0/+0x84`，紧跟 `0xe09030c4..e4` 低功耗滞后循环）；`0xe0b5001c` 在 `PF_X` 与 `seg13` 零引用 |
+| `wcss_b4_0000` | `31/32 → 29/32` | **`+58=0x1008` 与 `+68=0x80001` 在 Boot 80 `before-scan` 与 Android 逐位相等**，仅 `after-scan` 转为 `0x1018` / `0x80014`；`0xe0b40040` 由 `SEG[7]:0x0136286c/cec`（`+58/+60`）与 `SEG[16]:0x017a0660/690/6f4`（`+58/+5c/+60`）访问，`0xe0b40000` 在 `PF_X` 零命中、仅见于描述符表 `0x01a6a548`（`size=0x718`） |
+| `wcss_ba_0000` | `30/32`（`+50/+54`） | `0xe0ba0000..007f` 在 `PF_X` 零 `immext` 命中；`seg13`（`0x01528998..cc`）`14` 项仅覆盖 `0xe0ba0080..0170`，`0x014b4d60` 将 `0xe0ba0098..114` 转存调试环 `0x01563128` |
+| `s_pmm_r2` | `15/32`（全 `0`） | Android 含 `15` 个 0 与 `17` 个 WoW 休眠快照槽；macOS 冷启零 WoW 周期 |
+
+### 52.2 Boot 80 `VDEV +12 ms` pre-TX 断言与 `54` 簇 HRAM / `33` 组 `0xe094xxxx`
+
+1. **`VDEV +12 ms` 断言定量闭环（已证实）**：`amss20.bin` `0x014fbff9` 即 `"cmnos_thread_patch.c"`，`0x04d8 == 1240`，正是第 14 节在 `w_c00c00.bin` 闭环的同一 **`line#845`（`#0x34d`）`rx_ring[1]` 追尾满环断言**（`0x01c01a3c..a68` → `0x01c01bf8: call 0x1c93f5c`）——扫前 `dst0_hp=0x10 / rx0..3_tp=0` → 扫后 `dst0=0xd0/0x90, rx0_tp=0x24, rx1/3_tp=0` → RDDM `q6dump` 见 `rx0_tp=0x34`（`.hw +3c=0x00040002, +40=0x34, +94=0x10`）追平 `dst0_hp=0xd0`，而 `rx1.hw`（`+38=0, +3c=0x003e003e, +40=0, +94=0x40`）与 `rx3.hw`（`+3c=0x003e003e, +40=0, +94=0x40`）仍因 `rx1_tp=rx3_tp=0` 在后续预取/回补推进至 `hp=0x3e` 处触发 `free == 0`。
+2. **官方 RXDMA 命名、`33` 组 `0xe094xxxx` 与 HRAM `54` 簇**：`seg17` 官方命名表（`0x01a4aa5b` `whal_rxdma_release_ring_leaked`、`0x01a4aad4..abbc` `RX_SRC_RING_LOCAL_{STATUS,PKT,DESC}`、`RX_SRC_RING_REMOTE_PKT`、`RX_DEST_RING_FW_DEST`）由 `0x01926bcc/bec` 与 `0x01368f0c` 索引；`amss20.bin` `PF_X` 仅含 `33` 个唯一 `0xe094xxxx` `immext` 基址；对照 Boot 76 & Boot 80 `q6dump hram`（`2,944` 字）与 Android `s_hram`/`c1_hram` 得到 `799` 个非 IOVA 稳定差字、聚为 **`54` 簇**（代表如 `C00..04` HTC 状态、`C05..14`/`C17..22` CE 描述符、`C38/C39` `33w` 宿主 DDR PA/尺寸、`C42..C47` `rx1`/`rx3` 环描述符及 `C48..C52` `5 × 0x5e0` 步长 `0x07000000` VDEV/睡眠槽）。
+
+### 52.3 事实边界与全局剩余未排查差集
+
+- **已证实**：至此**所有已采 H5 块（含 `r0_rx0/1/3_30`、`u14_*`、`wcss_b6`、`dmac_*` 与剩余 `5` 块 `WFSS_PMM`/`wcss_b4/b5/ba`/`s_pmm_r2`）**及 Boot 80 `line#845` 均已闭合，`0` 处隐藏 RXDMA 写回门槛落入 H5 差集。
+- **仍未知（全局收窄后的少数未经组合/实机验证候选）**：(1) **已实现但从未实机测试的主机开关**：[`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) / [`WifiWlfw.h`](../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 中的 **`piano-wifi-qmi-stock=1`**（Android 实机 `HOST_CAP`/`WLAN_CFG`）与 **`piano-wifi-fwlog=1`**（`QMI 0x002f INI`，对应 `WCNSS_qcom_cfg.ini` 中 `157` 项默认参数 / `dp_reo_rings_map=0x3F` 等），以及 **QMI `0x0055`（SSSR）/ `0x0057` 时序**；(2) **`128 MiB` vs `384 MiB` IOVA** 与 **`48` 项 SRNG `INT_SETUP`/MSI**；(3) **尚未采样/对照的外设与 SRAM**：**`PHYA0_REG`（`0xe0348000..0xe0440000` `10` 组）** 与 HRAM `54` 簇中仍未知的小计数槽；(4) 硬件层真正在芯片内部判定仅写 `rx0_tp`（`+0x0c`）而跳过 `rx1_tp`/`rx3_tp`（`+0x18/+0x1c`）的片上开关。
+
+```sh
+python3 tools/wifi-boot80-h5-closure-xref.py --selftest --check \
+  --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/boot80-h5-closure-report.json
+```

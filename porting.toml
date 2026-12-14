@@ -1904,6 +1904,27 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot80_h5_closure_offline"
+subsystem = "wifi"
+name = "WCN7850 Boot 80 pure-offline closure: H5 5 diff blocks, VDEV +12ms assert, and 54 HRAM clusters"
+status = "host-verified"
+paths = [
+  "tools/wifi-boot80-h5-closure-xref.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+  "README-WIFI.md",
+  "porting.toml",
+]
+evidence = [
+  "python3 tools/wifi-boot80-h5-closure-xref.py --selftest --check PASS (assert=cmnos_thread_patch.c:1240, overlap=[2, 16], e094_bases=33, hram_clusters=54) and refuses --out inside repo (exit 2)",
+  "Closed Boot 80 VDEV +12 ms assert: amss20.bin 0x014fbff9='cmnos_thread_patch.c', 0x04d8=1240, w_c00c00.bin 0x01c01a3c..a68 / 0x01c01bf8 = line#845 rx_ring[1] full-ring tail stall with rx1.hw +38=0, +3c=0x003e003e, +94=0x40 while rx0_tp caught up to 0x34 (= dst0_hp 0xd0)",
+  "Resolved amss20.bin PT_LOAD overlap at 0x017a0690 (SEG[2] vs executable SEG[16]) and closed all 5 remaining H5 diff blocks with 0 RXDMA gates and 0 kprobe_mmio_init writes: wcss_b5_0200 (WFSS_PMM_R0_* + 0x01405b38 mask table leaving bit20 set), wcss_b5_0000 (sole 0xe0b50000 immext @ SEG[16]:0x0181a360 writes 0xe0b50014; 0xe0b5001c unreferenced), wcss_b4_0000 (+58/+68 match before-scan, shift only after-scan; 0x01a6a548 size=0x718), wcss_ba_0000 (+50/+54 0 immext hits; seg13 covers 0xe0ba0080..0170), and s_pmm_r2 (15 zeros / 17 WoW snapshots)",
+  "Verified official RX_SRC_RING_LOCAL_* / whal_rxdma_release_ring_leaked strings (seg17), 33 distinct 0xe094xxxx PF_X immext bases, and 54-cluster (799 non-IOVA words) Boot 76/80 HRAM diff classification vs Android",
+]
+next_action = [
+  "Pure-offline or user-authorized single-variable follow-up: audit untested piano-wifi-qmi-stock=1 + piano-wifi-fwlog=1 (QMI 0x002f / WCNSS_qcom_cfg.ini) / QMI 0x0055/0x0057 / IOVA 384 MiB / 48 SRNG INT_SETUP & MSI / PHYA0_REG.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"
