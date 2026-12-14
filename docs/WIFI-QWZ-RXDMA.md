@@ -2777,3 +2777,27 @@ python3 tools/wifi-rx-tp-writeback-offline-xref.py --selftest --check \
 python3 tools/wifi-rxdma-r4-xref.py --selftest --check \
   --out /Users/yujiale/muyu-private-dump/android-rxdma-r4-xref.json
 ```
+
+## 79. 纯离线筹备 Boot 85：默认关闭只读 R4 4 环 `q6peek` bit 3、可选 `PMK8550` GPIO 3 `func1` 时钟与双单变量隔离镜像包（host-verified，2026-12-14）
+
+在 `100%` 纯离线条件下（**零 `adb`、零 `fastboot`、零刷机、`macos_esp` 保持 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a` 原封不动**，不触碰无关脏文件），完成 **Boot 85** 单变量对照筹备（C++ 提交 `cf00fbf`），使实机阶段可在不重编内核的前提下严格单变量验证 `WBM2RXDMA_LINK`/`dst0 R0` 与 `PMK8550` GPIO 3 `32.768 kHz` `alt_sleep_clk` 的影响：
+
+1. **默认关闭代码与单元测试（`cf00fbf`，`0` 默认行为变化）**：
+   - [`WifiDp.h`](../drivers/soc/wifi/PianoWifi/WifiDp.h) 与 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增受 `piano-wifi-q6peek` bit 3（`0x8`）控制的 `kQ6PeekR4Specs[4]`（`480 B`/阶段，纯 `QMI 0x0030 mem_type=0x0c` 只读：`r0_wbm2rxdma_link` `0xe0942438`、`r0_rxdma2reo_cmd` `0xe09425a0`、`r0_rxdma_err_dst` `0xe0942618` 与 `r0_dst0_m0` `0xe0942690`，输出 `r4_summary`）；默认仍为 `0`。
+   - [`WifiSurvey.h`](../drivers/soc/wifi/PianoWifi/WifiSurvey.h) 与 [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增严格门控于 `piano-wifi-pmk-sleep-clk=1`（默认 `0`）的 `configurePmk8550SleepClk` 与 `kPmk8550SleepClkWrites[5]`（`{0x41:0x00, 0x42:0x05, 0x40:0x01, 0x44:0x02, 0x46:0x80}`，精确对齐主线 `pinctrl-spmi-gpio.c` `GPIO_LV_VIN2` 寄存器语义与 [`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) `alt_sleep_clk_default`），写入前锁定检查 `arbiter.v7`、`owner == EE 0` 与 `type=0x10 / subtype=0x12`，仅临时映射目标 `APID` 写通道（`0x0c500000 + 0x1000 * apid`），写毕读回校验并打印 `pmk8550_sleep_clk` 行（保持 `spmiWr()` 观察窗口只读不变）。
+   - [`dp_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 与 [`wifi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wifi_host.cpp)：补齐 `kQ6PeekR4Specs` 与 `testPmk8550SleepClk`（含正确路径、`owner != 0` 拒绝、`subtype != 0x12` 拒绝与写错早停）；实跑 **`14/14` 全部 C++ 主机测试 + `6/6` ASan/UBSan（`wifi`/`wmi`/`sta`/`dp`/`ba`/`qmi`，`UBSAN_OPTIONS=halt_on_error=1`）+ Python 审计全 PASS**。
+2. **干净独立 worktree `.wt-boot85` 持久化 KC 与双单变量隔离离线镜像（构后已清理 `.wt-boot85`）**：
+
+| 工件 | 大小（bytes） | SHA-256 | 单变量差异 / 说明 |
+| :--- | ---: | :--- | :--- |
+| `boot85-pmk-clk-offline/kernelcollection-persistent.bin` | `112,541,696` | `52e2382cb0fd8ada0010c1b5a0b24e18a6bffddee78758d353eb4d1381c924ec` | `78` entries、全虚表 `0 problem slots`、`PianoWifi` `889` ptrs |
+| `boot85a-r0-ro/image/esp.img` / `esp.simg` | `1,073,741,824` / `201,330,524` | `f1481a20e2be11db2bd6af4c7b990ce7554ce41c595ac47e8e5bc7bbfea9df40` / `b03fdb135d63949e636199a8297e01954c47821c6f3760f546bce26133994782` | **85A 基线对照**：`piano-wifi-q6peek=13`（仅只读 `+R4`），无 `pmk-sleep-clk` |
+| `boot85b-pmk-clk/image/esp.img` / `esp.simg` | `1,073,741,824` / `201,330,524` | `4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10` / `d0e3b8b4e8127ee2edf58380dbfa216c2c9f7e18c109eaa54b9f3203d3f7dbfb` | **85B 单变量实验**：同 KC + `boot-esp-persistent.img`（`32b43a7c...`），仅新增 **`piano-wifi-pmk-sleep-clk=1`** |
+
+- **已证实**：(1) 全 `14` 组主机单测、`6` 组 ASan/UBSan、持久化 KC（`0 problem slots`）与双单变量镜像（`SHA256SUMS` 全 `OK`，[`tools/wifi-boot85-prep-compare.py`](../tools/wifi-boot85-prep-compare.py) 验真仅相差 `["piano-wifi-pmk-sleep-clk=1"]`）全部纯离线通过；(2) `macos_esp` 保持 `f5cb9e74...` 未动，`.wt-boot85` 与临时暂存目录均已清理。
+- **待实机判定（推断 / 仍未知）**：`WBM2RXDMA_LINK`/`dst0 R0` 在 macOS 运行期的真实值（85A），以及恢复 `PMK8550` GPIO 3 `func1`（`SLP_TMR` 32.768 kHz 恢复计数）后 `rx1`/`rx3` `tp_addr` 写回与 `DMAC_M0` `6020`/`6030`/`6034`/`603c` 是否发生变化（85B），均须待用户授权单次实机验证。
+
+```sh
+python3 tools/wifi-boot85-prep-compare.py --selftest --check \
+  --out /Users/yujiale/muyu-private-dump/boot85-prep-check.json
+```
