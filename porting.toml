@@ -2069,6 +2069,30 @@ next_action = [
 ]
 
 [[area]]
+id = "wifi_wcn7850_boot81_mlo_fwlog_offline_prep"
+name = "WCN7850 Boot 81 Offline Prep: c19c4c0 Fixed-MLO + Default-OFF piano-wifi-fwlog Bit 1 (0x1d011/0x1d003) & Dual Image Packs"
+status = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/WifiLink.h",
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
+  "tools/wifi-boot81-fwlog-audit.py",
+  "docs/WIFI-QWZ-RXDMA.md",
+]
+findings = [
+  "Added default-OFF piano-wifi-fwlog=0 support with bit 1 (options.captureFwlog) bounded 24-entry x 8-word ring capture of WMI diag (0x1d011) and debug message (0x1d003) events via linkdetail::recordFwlog and dumpFwlog(before-scan/after-scan/fail-state), committed locally at 1847fba.",
+  "Built persistent KernelCollection from clean detached worktree (.wt-boot81, removed after packing) at ../muyu-build/boot81-mlo-fwlog-offline/kernelcollection-persistent.bin (112541696 bytes, SHA-256 354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb, 78 entries, 0 problem slots, PianoWifi 871 pointers, PianoWifiEthernet 1675 pointers).",
+  "Packed two 100% pure-offline Boot 81 image sets reusing boot80-q6peek-h5/pack.py without touching macos_esp (still 07a4224c on Android _a): ../muyu-build/boot81a-mlo-fix/image (single-variable c19c4c0 MLO TLV 0x26 test, esp.img 7cb10b2efddd51018f7c77b0243cce33e9195f7bbffa7a90a48bed52a85723eb, BOOT.BIN 7a0c03d16f9edf299e1b6e8758fbcadfccf7729c463c8f359c1b68a15ccf4391) and ../muyu-build/boot81b-fwlog/image (+ piano-wifi-fwlog=3, esp.img f170159b20049fb23a21a43714640c1fb363f0b4f55c39e619dbb22e189b0fb4, BOOT.BIN f0e153b93c406596a0404a8389361926a8126722cbfb78629bea93cb6f091982).",
+]
+evidence = [
+  "14/14 PianoWifi host unit tests (including testFwlogCapture) + 5/5 ASan/UBSan test suites + wifi-flow-audit.py + wifi-boot-matrix.py --check PASS on commit 1847fba.",
+  "python3 tools/wifi-boot81-fwlog-audit.py --selftest --check --kc-dir ../muyu-build/boot81-mlo-fwlog-offline --image-dir ../muyu-build/boot81a-mlo-fix/image --image-dir ../muyu-build/boot81b-fwlog/image PASS (ring=24, words=8, default_off=True, mlo_clean=True, kc=354404f4b415, images=2; --out inside repo exits 2).",
+]
+next_action = [
+  "Wait for explicit user authorization to flash Boot 81a (../muyu-build/boot81a-mlo-fix/image) first to test c19c4c0 fixed-MLO stockQmi=1, and fallback to Boot 81b (../muyu-build/boot81b-fwlog/image, +piano-wifi-fwlog=3) if rxdma_ring0_hp still stays 0.",
+]
+
+[[area]]
 id = "usb_host_sm8635"
 name = "USB Host (PianoUsbHost + PianoXhciHost Path A2 + PianoUsbHostStackA2) for SM8635"
 status = "device-verified"

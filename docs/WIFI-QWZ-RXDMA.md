@@ -2187,3 +2187,38 @@ python3 tools/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
 python3 tools/wifi-l2l5-transport-rxdma-xref.py --selftest --check \
   --out /Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch/l2l5-transport-rxdma-closure.json
 ```
+
+---
+
+## 60. 纯离线筹备：Boot 81（`c19c4c0` MLO TLV `0x26` 实机首发 + 默认关闭 `piano-wifi-fwlog` bit 1 `0x1d011`/`0x1d003` 有界捕获、干净 worktree 持久化 KC 与双镜像包，`host-verified`，2026-12-14）
+
+在 §58–§59 将已知主机端 L2–L6 静态与协议层全部离线闭环后，本节以 **`100%` 纯离线**方式完成下一阶段实机验证所需全部代码、持久化 KernelCollection 与双路径刷机镜像筹备（**零 `adb`、零刷机、`macos_esp` 保持 `07a4224c30de3d8bc3a5a8c8a61381aef3023ca6a01b72701e01d58bfe0849c6` 于 Android `_a` 原封不动**）。
+
+### 60.1 代码新增与单元测试（本地提交 `1847fba`，`host-verified`）
+
+- [`WifiLink.h`](../drivers/soc/wifi/PianoWifi/WifiLink.h)：新增 `LinkOptions::captureFwlog = false`（默认关闭）、`kFwlogRingMax = 24`、`kFwlogWords = 8`、`FwlogEntry` 与 `Link` 环形计数（`fwlogRing` / `fwlogHead` / `fwlogCount` / `fwlogTotal` / `fwlogDropped` / `fwlogEpochMs`），抽出统一助手 `linkdetail::recordFwlog` 并在 `onEvent` 的 `kWmiEvtDiag` (`0x1d011`) 与 `kWmiEvtDebugMessage` (`0x1d003`) 两条事件分支共享调用。
+- [`PianoWifi.cpp`](../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：`gArgs.fwlog = bootArg("piano-wifi-fwlog", 0);`（bit 0 控制 `wlfwStart` 的 `sendIni`，bit 1 控制 `options.captureFwlog`）；新增有界只读转储 `dumpFwlog(const char *when)`，仅当 `(gArgs.fwlog & 2u)` 置位时于 `before-scan` / `after-scan` / `fail-state` 输出最近至多 `24` 条、`每条 <= 8` 个 `uint32_t` 的日志。
+- [`wmi_host.cpp`](../drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp) 与 [`tools/wifi-boot81-fwlog-audit.py`](../tools/wifi-boot81-fwlog-audit.py)：新增并注册 `testFwlogCapture()`（验证默认 OFF 零记录、非扫描阶段开启后可捕获、截断 TLV 安全、`kFwlogWords=8` 上限与超过 `24` 条滚动覆盖）；新增审计脚本固化上述源码不变量及 `boot81a/81b` 工件校验（`--out` 拒写仓内，`rc=2`）。
+- **主机自测全部通过**：`14/14` 项主机单元测试 + `5/5` ASan/UBSan（`wmi_host`、`qmi_host`、`sta_host`、`dp_host`、`ba_host`）+ `wifi-flow-audit.py` + `wifi-boot-matrix.py --check` + `wifi-boot81-fwlog-audit.py --selftest --check` 全 `PASS`。
+
+### 60.2 干净独立 worktree 持久化 KC 与 Boot 81a / Boot 81b 双镜像包（已证实）
+
+1. **持久化 KC（来自提交 `1847fba` 干净独立 worktree `.wt-boot81`，构完已删除 worktree）**：
+   - 产物：`../muyu-build/boot81-mlo-fwlog-offline/kernelcollection-persistent.bin`（`112541696` bytes，SHA-256 `354404f4b4150d3d109d03822e91b039bceb6fa668007088f923d061936c85eb`）。
+   - 链接结果（`collection-persistent.log`）：`78 entries and 321 private segments; all requested bundles present`、`0 problem slots`、`com.unixnu.driver.PianoWifi` (`871` pointers)、`com.unixnu.driver.PianoWifiEthernet` (`1675` pointers)。
+2. **双路纯离线 Boot 81 镜像包**（完全复用 `boot80-q6peek-h5/pack.py` Docker 流程与基线 boot-args，`--selftest --check --kc-dir ... --image-dir ...` 全通过）：
+
+| 镜像包 | `boot-args` 差异 | `esp.img` SHA-256 | `esp.simg` SHA-256 | `BOOT.BIN` SHA-256 | `boot-esp-persistent.img` / `boot-args.txt` |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `../muyu-build/boot81a-mlo-fix/image` | 单变量实机首测 `c19c4c0` MLO TLV `0x26`（`piano-wifi-qmi-stock=1`，`piano-wifi-fwlog` 默认 `0`） | `7cb10b2efddd51018f7c77b0243cce33e9195f7bbffa7a90a48bed52a85723eb` | `128ac5ed086b3113aedaf135fa77a1e678bd86c2aa0215a3fab2ccafe6d27756` | `7a0c03d16f9edf299e1b6e8758fbcadfccf7729c463c8f359c1b68a15ccf4391` | `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899` / `93d283ad1746188770b761aa6d657860023196067c18f6939f2d7423c41180e7` |
+| `../muyu-build/boot81b-fwlog/image` | 同 KC 叠加 `piano-wifi-fwlog=3`（若 `81a` 仍卡 `rxdma_ring0_hp == 0`，启用 `sendIni=1` + `0x1d011`/`0x1d003` 有界回读） | `f170159b20049fb23a21a43714640c1fb363f0b4f55c39e619dbb22e189b0fb4` | `bd67e5e51db75cf1a3ef5616634ae2707432d90f9e4edd9bf3c1afc2255f1523` | `f0e153b93c406596a0404a8389361926a8126722cbfb78629bea93cb6f091982` | `32b43a7cadbe4fca4b308732e2961f79672b8f1d324995479e58b2bc48910899` / `c0619b8359faabccb40ca3d55aea7f32197644468feb21480808f739988eb148` |
+
+- **已证实**：默认 OFF 的 `piano-wifi-fwlog` bit 1 有界 `0x1d011`/`0x1d003` 捕获、`c19c4c0` 原厂对称 MLO TLV `0x26` 洁净状态、干净 worktree 持久化 KC 与 Boot 81a/81b 双镜像包完整哈希一致性均已在主机与镜像层面离线证实，且实机零改动。
+- **待实机判定（推断/仍未知）**：`c19c4c0` MLO TLV `0x26` 修正能否在实机解锁 `rxdma_ring0_hp > 0`，以及若仍未解锁时 Q6 `0x1d011`/`0x1d003` 会报出何种内部门限或拒绝码，须待用户明确授权刷入 Boot 81a（必要时 Boot 81b）后实机验证。
+
+```sh
+python3 tools/wifi-boot81-fwlog-audit.py --selftest --check \
+  --kc-dir ../muyu-build/boot81-mlo-fwlog-offline \
+  --image-dir ../muyu-build/boot81a-mlo-fix/image \
+  --image-dir ../muyu-build/boot81b-fwlog/image
+```
