@@ -34,6 +34,13 @@ public:
     /* Historical name kept for the A740 call sites and tests. */
     static IOReturn buildA740(int (*read)(void *,uint32_t,uint32_t *),void *cookie,
         uint8_t *out,size_t capacity,size_t *written);
+    /* Pack the 55-register A735 IFPC list, 17-register preemption list, and
+     * BR/BV GRAS_NC_MODE_CNTL dynamic triplets. Restores CP_APERTURE_CNTL_HOST
+     * to PIPE_NONE even on read/pack failure. */
+    static IOReturn buildA7xxIfpc(
+        int (*read)(void *,uint32_t,uint32_t *),
+        int (*write)(void *,uint32_t,uint32_t),
+        void *cookie,uint8_t *out,size_t capacity,size_t *written);
     static IOReturn pack(const NativeAdrenoPwrupCounts &,
         const uint32_t *ifpc_regs,const uint32_t *ifpc_values,
         const uint32_t *preemption_regs,const uint32_t *preemption_values,

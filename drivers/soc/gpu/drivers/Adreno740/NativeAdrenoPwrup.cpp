@@ -26,6 +26,50 @@ IOReturn NativeAdrenoPwrupList::buildA740(int (*read)(void *,uint32_t,uint32_t *
     return pack(counts,nullptr,nullptr,NativeAdrenoA740PwrupRegs,values,nullptr,
         out,capacity,written);
 }
+IOReturn NativeAdrenoPwrupList::buildA7xxIfpc(
+    int (*read)(void *,uint32_t,uint32_t *),
+    int (*write)(void *,uint32_t,uint32_t),
+    void *cookie,uint8_t *out,size_t capacity,size_t *written)
+{
+    if(written)*written=0;
+    if(!read || !write || !out || !written)return kIOReturnBadArgument;
+    uint32_t ifpc_values[NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT]={};
+    for(size_t index=0;index<NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT;++index)
+        if(read(cookie,NativeAdrenoA735IfpcPwrupRegs[index],&ifpc_values[index]))
+            return kIOReturnIOError;
+    uint32_t preempt_values[NATIVE_ADRENO_A740_PWRUP_COUNT]={};
+    for(size_t index=0;index<NATIVE_ADRENO_A740_PWRUP_COUNT;++index)
+        if(read(cookie,NativeAdrenoA740PwrupRegs[index],&preempt_values[index]))
+            return kIOReturnIOError;
+    const uint32_t pipes[2]={NativeAdrenoA7xxPipeBr,NativeAdrenoA7xxPipeBv};
+    uint32_t dynamic_triplets[2*3]={};
+    IOReturn dyn_err=kIOReturnSuccess;
+    for(size_t p=0;p<2;++p) {
+        if(write(cookie,NativeAdrenoA7xxApertureCntlHost,pipes[p])) {
+            dyn_err=kIOReturnIOError;
+            break;
+        }
+        uint32_t val=0;
+        if(read(cookie,NativeAdrenoA7xxGrasNcModeCntl,&val)) {
+            dyn_err=kIOReturnIOError;
+            break;
+        }
+        dynamic_triplets[p*3+0]=pipes[p];
+        dynamic_triplets[p*3+1]=NativeAdrenoA7xxGrasNcModeCntl;
+        dynamic_triplets[p*3+2]=val;
+    }
+    if(write(cookie,NativeAdrenoA7xxApertureCntlHost,0u) && !dyn_err)
+        dyn_err=kIOReturnIOError;
+    if(dyn_err)return dyn_err;
+    const NativeAdrenoPwrupCounts counts={
+        NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT,
+        NATIVE_ADRENO_A740_PWRUP_COUNT,
+        2u
+    };
+    return pack(counts,NativeAdrenoA735IfpcPwrupRegs,ifpc_values,
+        NativeAdrenoA740PwrupRegs,preempt_values,dynamic_triplets,
+        out,capacity,written);
+}
 IOReturn NativeAdrenoPwrupList::pack(const NativeAdrenoPwrupCounts &counts,
     const uint32_t *ifpc_regs,const uint32_t *ifpc_values,
     const uint32_t *preemption_regs,const uint32_t *preemption_values,

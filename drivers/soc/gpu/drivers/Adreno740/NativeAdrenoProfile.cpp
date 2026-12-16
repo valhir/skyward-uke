@@ -9,8 +9,7 @@
  * MCC45TR/senemos-uke-kernel-mainline patch 0036: same family and register
  * tables, gen71100 firmware, 1.5 MiB GMEM, gmu_chipid 0x70b0000,
  * gmu_cgc_mode 0x00020202 and a 2196 KiB preemption record. OEM gen7_11_0 enables preemption (adreno-gpulist.h,
- * ed4ad0d1ad00); upstream keeps IFPC off. The historical mainline candidate
- * excluded these features from its qualification; ACD levels are part of
+ * ed4ad0d1ad00) and ADRENO_IFPC (BIT(6), hysteresis 0x1680); ACD levels are part of
  * the live pwrlevel table, so the ACD vote stays enabled. */
 static const NativeAdrenoProfile kA740 = {
     /*chip_id*/0x43050a01u,/*name*/"Adreno740",/*gmem_bytes*/0x300000u,
@@ -26,7 +25,7 @@ static const NativeAdrenoProfile kA732 = {
     /*preempt_record_bytes*/0x225000u,/*ubwc_version*/4u,
     /*highest_bank_bit*/16u,/*ubwc_swizzle*/6u,/*gmu_gpu_delta*/0x68000u,
     /*sqe_firmware*/"gen71100_sqe.fw",/*gmu_firmware*/"gen71100_gmu.bin",
-    /*zap_firmware*/"gen71100_zap.mbn",/*acd*/true,/*preemption*/true,/*ifpc*/false,
+    /*zap_firmware*/"gen71100_zap.mbn",/*acd*/true,/*preemption*/true,/*ifpc*/true,
 };
 
 const NativeAdrenoProfile *NativeAdrenoProfileTable::a740() {return &kA740;}

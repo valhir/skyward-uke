@@ -11,6 +11,13 @@ struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;siz
     uint64_t made=0,wired=0;};
 class IOMemoryDescriptor;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
+struct NativeAdrenoImportedPages {
+    IOMemoryDescriptor *descriptor=nullptr;
+    NativeAdrenoPhysicalSpan *spans=nullptr;
+    size_t bytes=0,span_count=0,span_capacity=0;
+    bool read_only=false,owner_uncached=false;
+    IOReturn status=kIOReturnSuccess;
+};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
     uint64_t kernel_page_bytes,kernel_map_page_bytes;
@@ -97,7 +104,11 @@ public:
     /* Pins bytes at address in task (a user task's own pages) instead of allocating; prepare() wires them until release().
      * There is no kernel mapping: the owner keeps its CPU mapping and does its own cache maintenance around GPU use, so
      * publishForDevice/acquireDeviceWrites have nothing to do for this object. Spans and PA bounds are checked as for allocate. */
-    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget);
+    static IOReturn prepareImported(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        struct NativeAdrenoImportedPages *out);
+    static void discardImported(struct NativeAdrenoImportedPages *);
+    IOReturn importTask(void *task,uint64_t address,size_t bytes,unsigned output_bits,size_t byte_budget,
+        struct NativeAdrenoImportedPages *prepared=nullptr);
     /* Takes over a contiguous block another object owns (its kernel mapping, physical address and size), zeroed here; release() only
      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
@@ -124,6 +135,7 @@ public:
     /* release() for a BO of system memory whose pages may go after the driver's lock: its descriptor (still wired) is handed to out,
      * for discardSystem to unwire and free once the lock is let go. Any other BO, or an out that holds pages, is released here. */
     IOReturn releaseSystemInto(struct NativeAdrenoSystemPages *out);
+    IOReturn releaseImportedInto(struct NativeAdrenoImportedPages *out);
     IOReturn holdForDevice();
     IOReturn retireAfterQuiescence();
     void quarantine() {quarantined_=true;}

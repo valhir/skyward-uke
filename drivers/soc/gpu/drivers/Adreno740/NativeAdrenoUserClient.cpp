@@ -44,9 +44,10 @@ extern "C" {volatile uint32_t native_adreno_window_overflow[4][3];}   /* {count,
 /* Reserved clientMemoryForType selectors handled by AGXDeviceUserClient before BO tokens.
  * Never issue a BO token equal to any of these values, or IOConnectMapMemory64 maps the
  * kernel fence page / firmware scanout / shared mailbox instead of the client's BO. */
+extern "C" bool native_adreno_status_page_ready(void) __attribute__((weak));
 static bool reservedBoToken(uint32_t token)
 {
-    return token==0x464Eu || token==0x5343u || token==0xC0DEu;
+    return token==0x464Eu || token==NativeAdrenoStatusPageType || token==0x5343u || token==0xC0DEu;
 }
 NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
 {
@@ -229,7 +230,9 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     if(!open_)return kIOReturnNotReady;
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
-    params->flags=NativeAdrenoParamsHostImport|(ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
+    params->flags=NativeAdrenoParamsHostImport|NativeAdrenoParamsImportUncachedProbe|
+        ((&native_adreno_status_page_ready && native_adreno_status_page_ready())?NativeAdrenoParamsStatusPage:0u)|
+        (ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -307,7 +310,8 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     }
     Entry *entry=free();
     if(!entry) {noteImport(kIOReturnNoResources,2,request->bytes,request->address);return kIOReturnNoResources;}
-    const IOReturn status=entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes);
+    const IOReturn status=entry->memory.importTask(task,request->address,(size_t)request->bytes,output_bits_,(size_t)request->bytes,
+        offered_imported_);
     if(status) {
         noteImport(status,native_adreno_import_stage,request->bytes,request->address);
         clear(*entry);
@@ -331,7 +335,8 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     if(!request || !reply)return kIOReturnBadArgument;reply->iova=0;
     if(!open_)return kIOReturnNotReady;
     if(!(request->permissions&1) || (request->permissions&~3u) || request->writeback>1 ||
-        (request->shareability!=2 && request->shareability!=3) || request->reserved ||
+        (request->shareability!=2 && request->shareability!=3) ||
+        (request->reserved&~NativeAdrenoMapFlagRequireUncached) ||
         (request->iova&4095))return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
@@ -350,6 +355,12 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     uint64_t handle=0;
     /* Memory the owner maps read-only could only be pinned for reading: the GPU gets the read half of what was asked. */
     const unsigned permissions=entry->memory.readOnly()?(request->permissions&~2u):request->permissions;
+    if(request->reserved&NativeAdrenoMapFlagRequireUncached) {
+        if(!entry->memory.imported() || request->writeback!=0u || request->shareability!=2u || !(permissions&2u))
+            return kIOReturnBadArgument;
+        if(!entry->memory.ownerUncached())
+            return kIOReturnUnsupported;
+    }
     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
      * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
@@ -390,7 +401,9 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const size_t bytes=entry->memory.bytes();
-    const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();
+    const IOReturn release=
+        (entry->imported && freed_imported_)?entry->memory.releaseImportedInto(freed_imported_):
+        (freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release());
     if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
     if(!entry->imported) {
         owned_bytes_-=bytes<owned_bytes_?bytes:owned_bytes_;

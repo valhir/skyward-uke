@@ -68,7 +68,7 @@ class NativeAdrenoRing final {
      * the one the CP runs appends its words without moving CP_RB_WPTR: the switch writes it after the CP arrives (msm's
      * ring->restore_wptr), which restoreWptr() does. secondary_: this ring never programs CP_RB_* (the CP has one ring register
      * set; the second ring's base, read-pointer shadow and control word reach it through its preemption record). */
-    bool preempt_=false,secondary_=false,restore_wptr_=false;
+    bool preempt_=false,secondary_=false,restore_wptr_=false,rptr_shadow_only_=false;
     /* Whether this ring's write pointer may be written to the register now: the CP runs this ring and no switch is in flight (msm's
      * a6xx_flush writes CP_RB_WPTR only for cur_ring, and not while a6xx_in_preempt). The first ring starts as the one the CP runs. A
      * ring that is not current appends its words and leaves restore_wptr_ for the switch's arrival. */
@@ -116,6 +116,7 @@ public:
      * never carries the record packet, as before. */
     IOReturn setPreempt(uint64_t record,uint64_t smmu_info,uint64_t bv_rptr_addr);
     bool preemption() const {return preempt_;}
+    void setRptrShadowOnly(bool on) {rptr_shadow_only_=on;}
     /* Initialize while idle, or read the TTBR0 the CP last installed, not the last queued table. */
     IOReturn resetExecutedTable(uint64_t ttbr0);
     IOReturn executedTable(uint64_t *ttbr0);

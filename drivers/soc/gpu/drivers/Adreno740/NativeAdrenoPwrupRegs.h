@@ -26,4 +26,74 @@ static const uint32_t NativeAdrenoA740PwrupRegs[]={
 };
 #define NATIVE_ADRENO_A740_PWRUP_COUNT \
     (sizeof(NativeAdrenoA740PwrupRegs)/sizeof(NativeAdrenoA740PwrupRegs[0]))
+
+/* A735 (gen7_11_0 / SM8635) static IFPC-only restore list: 54 registers from
+ * stock msm_kgsl.ko gen7_ifpc_pwrup_reglist plus 0x0500 RBBM_PERFCTR_CNTL
+ * (upstream a750_ifpc_reglist_regs / gpuHwInit). */
+static const uint32_t NativeAdrenoA735IfpcPwrupRegs[]={
+    0x00000500,
+    0x0000b604,
+    0x0000ae02,
+    0x00000843,
+    0x0000084f,
+    0x00000b09,
+    0x00000850,
+    0x00000851,
+    0x00000852,
+    0x00000853,
+    0x00000854,
+    0x00000855,
+    0x00000856,
+    0x00000857,
+    0x00000858,
+    0x00000859,
+    0x0000085a,
+    0x0000085b,
+    0x0000085c,
+    0x0000085d,
+    0x0000085e,
+    0x0000085f,
+    0x00000860,
+    0x00000861,
+    0x00000862,
+    0x00000863,
+    0x00000864,
+    0x00000865,
+    0x00000866,
+    0x00000867,
+    0x00000868,
+    0x00000869,
+    0x0000086a,
+    0x0000086b,
+    0x0000086c,
+    0x0000086d,
+    0x0000086e,
+    0x0000086f,
+    0x00000870,
+    0x00000871,
+    0x00000872,
+    0x00000873,
+    0x00000874,
+    0x00000875,
+    0x00000876,
+    0x00000877,
+    0x00000878,
+    0x00000879,
+    0x0000087a,
+    0x0000087b,
+    0x0000087c,
+    0x0000087d,
+    0x0000087e,
+    0x0000087f,
+    0x0000098d,
+};
+#define NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT \
+    (sizeof(NativeAdrenoA735IfpcPwrupRegs)/sizeof(NativeAdrenoA735IfpcPwrupRegs[0]))
+
+enum : uint32_t {
+    NativeAdrenoA7xxApertureCntlHost = 0x00000a00u,
+    NativeAdrenoA7xxGrasNcModeCntl = 0x00008602u,
+    NativeAdrenoA7xxPipeBr = 1u << 12,
+    NativeAdrenoA7xxPipeBv = 2u << 12,
+};
 #endif

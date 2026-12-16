@@ -77,6 +77,7 @@ class NativeAdrenoUserClient final {
     uint64_t next_handle_=1;
     bool open_=false;
     NativeAdrenoSystemPages *offered_pages_=nullptr,*freed_pages_=nullptr;
+    NativeAdrenoImportedPages *offered_imported_=nullptr,*freed_imported_=nullptr;
     Entry *find(uint64_t);
     const Entry *find(uint64_t) const;
     Entry *free();
@@ -124,6 +125,9 @@ public:
     /* Where the next freeBo under the lock leaves a system BO's pages (NativeAdrenoMemory::releaseSystemInto), for the caller to unwire
      * and free once the lock is let go (null: freed under it). */
     void collectFreedPages(NativeAdrenoSystemPages *pages) {freed_pages_=pages;}
+    void offerImportedPages(NativeAdrenoImportedPages *pages) {offered_imported_=pages;}
+    void collectFreedImportedPages(NativeAdrenoImportedPages *pages) {freed_imported_=pages;}
+    uint32_t outputBits() const {return output_bits_;}
     /* What prepareSystem needs before the lock: whether this client's BOs are write-combined, and its largest BO. */
     static bool systemWriteCombined();
     uint64_t boLimit() const {return maxBoBytes();}

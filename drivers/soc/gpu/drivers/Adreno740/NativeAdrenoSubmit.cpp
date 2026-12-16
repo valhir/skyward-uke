@@ -360,6 +360,24 @@ bool NativeAdrenoSubmit::fenceProgress(uint32_t *submitted,uint32_t *retired,uin
     if(rings){rings[0]=done[0];rings[1]=done[1];}
     *submitted=issued;*retired=prefix;return true;
 }
+bool NativeAdrenoSubmit::softwareProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings) const
+{
+    if(!attached_ || poisoned_ || !submitted || !retired)return false;
+    uint32_t issued=fence_issued_;
+    for(unsigned i=0;i<ring_count_;++i)
+        if((int32_t)(ring(i)->lastSubmitted()-issued)>0)issued=ring(i)->lastSubmitted();
+    uint32_t prefix=issued;
+    uint32_t rprefix[2]={issued,issued};
+    for(const auto &job:jobs_) {
+        if(!job.active)continue;
+        if(!job.fence)return false;
+        const uint32_t pred=job.fence-1u;
+        if((int32_t)(pred-prefix)<0)prefix=pred;
+        if(job.ring<2u && (int32_t)(pred-rprefix[job.ring])<0)rprefix[job.ring]=pred;
+    }
+    if(rings){rings[0]=rprefix[0];rings[1]=rprefix[1];}
+    *submitted=issued;*retired=prefix;return true;
+}
 bool NativeAdrenoSubmit::fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings) const
 {
     if(!submitted || !retired)return false;
@@ -1006,14 +1024,12 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
     const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
     if(!last)return kIOReturnSuccess;
-    /* A job on the second ring that the CP cannot reach: the ring was given up (dead), or it has waited so long that the switch is
-     * not coming. The first ring's progress hides this from the check below, so it is judged on its own. */
+    /* A job on either non-loaded ring that the CP cannot reach (preempt_dead_, or stranded while the loaded ring is idle). */
     if(preemption()) {
         const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
-        /* A busy high ring starves the low one by design (driveSwitch lets it through after PreemptAgingUs); only a low-ring job that waits
-         * with the high ring idle and no switch in flight is a CP that cannot be reached. */
-        const bool reachable=!preempt_.inFlight() && !pendingOn(0);
-        for(auto &job:jobs_)if(job.active && job.ring==1 && job.ring!=preempt_.loaded()) {
+        const uint32_t loaded=preempt_.loaded();
+        const bool reachable=!preempt_.inFlight() && !pendingOn(loaded);
+        for(auto &job:jobs_)if(job.active && job.ring!=loaded) {
             const bool aged=reachable && now && job.submit_us && now-job.submit_us>PreemptStrandedUs;
             if(preempt_dead_ || aged) {
                 markPreemptDead(preempt_dead_?dead_reason_:3);
@@ -1022,11 +1038,26 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
             }
         }
     }
-    NativeAdrenoRing *const r=ringOfFence(last)?ringOfFence(last):ring(0);
+    /* Observe the oldest unretired active job across all rings so completion on one ring cannot hide a stall on the other. */
+    uint32_t targetFence=last;
+    NativeAdrenoRing *r=ringOfFence(last)?ringOfFence(last):ring(0);
+    bool haveUnretired=false;
+    for(const auto &job:jobs_) {
+        if(!job.active)continue;
+        NativeAdrenoRing *const jr=ringOfFence(job.fence)?ringOfFence(job.fence):ring(0);
+        uint32_t jdone=0;
+        const NativeAdrenoRingFence jst=jr->observeFence(job.fence,nullptr,0,&jdone);
+        if(jst==NativeAdrenoRingFencePoisoned)return poison();
+        if(jst!=NativeAdrenoRingFenceComplete && (!haveUnretired || (int32_t)(job.fence-targetFence)<0)) {
+            targetFence=job.fence;r=jr;haveUnretired=true;
+        }
+    }
     uint32_t fence=0;
-    if(r->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
+    if(r->observeFence(targetFence,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
     if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
-    if((fence && (int32_t)(fence-last)>=0) || madeProgress())return kIOReturnSuccess;
+    if(!haveUnretired && fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
+    if(haveUnretired && fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
+    if(madeProgress())return kIOReturnSuccess;
     progress_retries_=0;++stats_.hangs;*hung=true;
     return kIOReturnSuccess;
 }

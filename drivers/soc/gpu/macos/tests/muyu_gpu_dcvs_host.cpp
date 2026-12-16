@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Adversarial host unit tests for SM8635 Adreno 735 tiered GPU DCVS policy (ASan + UBSan).
+#include "../../package/MuyuGpuDcvsPolicy.h"
+#include <cstdio>
+
+using namespace muyu_gpu_dcvs;
+
+static int gFails = 0;
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        ++gFails; \
+    } \
+} while (0)
+
+static constexpr uint64_t MS = 1000000ull;
+
+int main() {
+    // 1. Idle lock at L1 (255 MHz), ignoring sub-0.5% XO jitter, zero votes
+    {
+        GpuDcvsState s{};
+        s.cur = 2; // start at 353 MHz
+        uint64_t now = 1000 * MS;
+        s.resetTiming(now, 0);
+
+        // 0.3% noise (30 us in 16 ms): not active; waits 200 ms then drops to floor=1
+        for (int i = 0; i < 14; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample in{now, 16 * MS, 48000ull, false, 0, false, 1, 11, 0, 450 * MS};
+            auto d = s.step(in);
+            CHECK(!d.active);
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == 1 && s.idle);
+
+        // Next 1.2s at floor=1 -> transitions cleanly to deepIdle (250 ms cadence eligible)
+        for (int i = 0; i < 12; ++i) {
+            now += 100 * MS;
+            GpuDcvsSample in{now, 100 * MS, 200000ull, false, 0, false, 1, 11, 0, 450 * MS};
+            auto d = s.step(in);
+            CHECK(!d.active && !d.voteChanged && d.wantLevel == 1);
+            if (i >= 10) CHECK(d.deepIdle);
+        }
+    }
+
+    // 2. Single tap -> L6 (736 MHz) for <= 350 ms -> drops back to L1 cleanly
+    {
+        GpuDcvsState s{};
+        uint64_t now = 5000 * MS;
+        s.resetTiming(now, 10);
+        s.idle = true;
+
+        now += 16 * MS;
+        auto d = s.step(GpuDcvsSample{now, 16 * MS, 0, false, 11, false, 1, 11, 0, 450 * MS});
+        CHECK(d.wantLevel == kTapBoostLevel && d.reason == 5 && d.tapBoostStarted);
+        s.commitVote(d.wantLevel, true);
+
+        // Within 350 ms tap window, holds L6 (736 MHz) instead of burning L11 (1100 MHz)
+        now += 200 * MS;
+        d = s.step(GpuDcvsSample{now, 200 * MS, 0, false, 11, false, 1, 11, 0, 450 * MS});
+        CHECK(d.wantLevel == kTapBoostLevel && !d.deepIdle);
+
+        // After 350 ms expires and idle for >= 80 ms, drops cleanly to floor L1 (255 MHz)
+        now += 200 * MS;
+        d = s.step(GpuDcvsSample{now, 200 * MS, 0, false, 11, false, 1, 11, 0, 450 * MS});
+        CHECK(d.wantLevel == 1 && d.reason == 4);
+    }
+
+    // 3. Sustained drag (3+ touch reports within 250 ms) -> L9 (950 MHz), latches L11 (1100 MHz) briefly (300 ms) only on >=55% busy (or deadline + >=45%)
+    {
+        GpuDcvsState s{};
+        uint64_t now = 10000 * MS;
+        s.resetTiming(now, 0);
+
+        // Report 1 & 2: tap tier (even at 20% busy, tap stays at L6)
+        now += 50 * MS;
+        auto d = s.step(GpuDcvsSample{now, 50 * MS, 10 * MS, true, 1, false, 1, 11, 0, 600 * MS});
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kTapBoostLevel);
+
+        now += 60 * MS;
+        d = s.step(GpuDcvsSample{now, 60 * MS, 10 * MS, true, 2, false, 1, 11, 0, 600 * MS});
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kTapBoostLevel && s.touchStreak == 2);
+
+        // Report 3 moderate drag (busy = 24% < 55%): holds kDragBoostLevel (L9, 950 MHz, full 16.50 GB/s DDR)
+        now += 60 * MS;
+        d = s.step(GpuDcvsSample{now, 60 * MS, 14400000ull, true, 3, false, 1, 11, 0, 600 * MS});
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.touchStreak == 3 && s.cur == kDragBoostLevel);
+
+        // 38.75% busy drag (without deadline) and 40% busy (with deadline) BOTH stay at L9 (Wave 33B: no premature L11 lock)
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 6200000ull, true, 3, false, 1, 11, 0, 600 * MS});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kDragBoostLevel);
+
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 6400000ull, true, 3, true, 1, 11, 0, 600 * MS});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kDragBoostLevel);
+
+        // Isolated heavy drag tick (62.5% >= 60%): stays L9 on tick 1; second consecutive 62.5% tick latches dragTurbo (120 ms) -> L11
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 10 * MS, true, 3, false, 1, 11, 0, 600 * MS});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kDragBoostLevel);
+
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 10 * MS, true, 3, false, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11 && (d.reason == 2 || d.reason == 5));
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == 11);
+
+        // Light tick +60 ms later (< 120 ms kDragTurboHoldNs): still holds L11 via dragTurboEndNs
+        now += 60 * MS;
+        d = s.step(GpuDcvsSample{now, 60 * MS, 6 * MS, true, 3, false, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11);
+
+        // Once 120 ms kDragTurboHoldNs expires while drag continues (new touchCount=4, light 10% load),
+        // steps directly back down L11 -> L9 within 3 ticks!
+        now += 70 * MS;
+        for (int i = 0; i < 4; ++i) {
+            now += 16 * MS;
+            d = s.step(GpuDcvsSample{now, 16 * MS, 1600000ull, true, 4, false, 1, 11, 0, 600 * MS});
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == kDragBoostLevel && now < s.dragEndNs);
+
+        // Two consecutive deadlineBoost + >=50% busy ticks during drag latch L11 cleanly
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 8400000ull, true, 4, true, 1, 11, 0, 600 * MS});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kDragBoostLevel);
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 8400000ull, true, 4, true, 1, 11, 0, 600 * MS});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == 11);
+
+        // Idle > 200 ms after dragHoldNs (600 ms) expires -> drops cleanly to L1 (255 MHz)
+        now += 700 * MS;
+        d = s.step(GpuDcvsSample{now, 700 * MS, 0, false, 4, false, 1, 11, 0, 600 * MS});
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == 1 && d.reason == 4);
+
+        // Deadline boost at moderate load (24% < 50%, cur=1) targets tiered L9 (950 MHz) with reason=9 and stays L9
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 3840000ull, true, 4, true, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == kDeadlineBoostLevel && d.reason == 9);
+        s.commitVote(d.wantLevel, true);
+
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 3840000ull, true, 4, true, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == kDeadlineBoostLevel);
+
+        // Isolated 75% busy deadline tick stays L9; second consecutive >=60% (or single >90%) escalates to L11
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 12 * MS, true, 4, true, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == kDeadlineBoostLevel);
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 12 * MS, true, 4, true, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11 && (d.reason == 2 || d.reason == 9));
+
+        GpuDcvsState heavy{};
+        heavy.resetTiming(now, 4);
+        now += 16 * MS;
+        d = heavy.step(GpuDcvsSample{now, 16 * MS, 14800000ull, true, 4, true, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11 && d.reason == 1);
+    }
+
+    // 4. Thermal cap overrides touch/drag boost, and boostMs=0 disables touch boost
+    {
+        GpuDcvsState s{};
+        uint64_t now = 20000 * MS;
+        s.resetTiming(now, 0);
+        auto d = s.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 15 * MS, true, 1, true, 1, 11, 4, 450 * MS});
+        CHECK(d.wantLevel == 4);
+
+        GpuDcvsState noBoost{};
+        noBoost.resetTiming(now, 0);
+        d = noBoost.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 0, false, 5, false, 1, 11, 0, 0});
+        CHECK(d.wantLevel == 1);
+    }
+
+    // 5. Wave 32A frame-stream hold: single swap does NOT latch L9, sustained stream holds L9 (950 MHz)
+    //    even at 14% busy with zero downclock votes, then drops cleanly after frameHoldNs + idleDropNs.
+    {
+        GpuDcvsState s{};
+        uint64_t now = 30000 * MS;
+        s.resetTiming(now, 0);
+        s.idle = true;
+
+        // Isolated single frame (no deadlineBoost): wake boost only, must NOT latch frameHold L9
+        now += 16 * MS;
+        auto d = s.step(GpuDcvsSample{now, 16 * MS, 1600000ull, false, 0, false, 1, 11, 0, 1000 * MS, true});
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.frameStreak == 1 && s.frameHoldEndNs == 0 && s.cur < kFrameHoldLevel);
+
+        // Two consecutive display frames at ~14% busy -> latches 250 ms L9 (950 MHz) frame hold
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 2240000ull, false, 0, false, 1, 11, 0, 1000 * MS, true});
+        CHECK(d.wantLevel == kFrameHoldLevel && d.reason == 9 && d.voteChanged);
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.frameStreak == 2 && s.cur == kFrameHoldLevel);
+
+        // Next 20 ticks (320 ms) of 14% busy + frameActivity: 0 downclock votes, pinned at L9
+        for (int i = 0; i < 20; ++i) {
+            now += 16 * MS;
+            d = s.step(GpuDcvsSample{now, 16 * MS, 2240000ull, false, 0, false, 1, 11, 0, 1000 * MS, true});
+            CHECK(!d.voteChanged && d.wantLevel == kFrameHoldLevel);
+        }
+
+        // Stop frames & go idle: stays above floor while frameHold active (<250 ms), then drops to L1 after >= 250 ms
+        now += 100 * MS;
+        d = s.step(GpuDcvsSample{now, 100 * MS, 0, false, 0, false, 1, 11, 0, 1000 * MS, false});
+        CHECK(d.wantLevel == kFrameHoldLevel && !d.deepIdle);
+        s.commitVote(d.wantLevel, true);
+
+        now += 200 * MS; // total 300 ms idle > max(kFrameHoldNs=250ms, kIdleDropNs=200ms)
+        d = s.step(GpuDcvsSample{now, 200 * MS, 0, false, 0, false, 1, 11, 0, 1000 * MS, false});
+        CHECK(d.wantLevel == 1 && d.reason == 4);
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == 1);
+        d = s.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 0, false, 0, false, 1, 11, 0, 1000 * MS, false});
+        CHECK(s.cur == 1 && s.idle && !d.voteChanged);
+
+        // Thermal cap overrides frameHold
+        GpuDcvsState capped{};
+        capped.resetTiming(now, 0);
+        d = capped.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 2240000ull, false, 0, true, 1, 11, 4, 1000 * MS, true});
+        CHECK(d.wantLevel == 4);
+    }
+
+    // 6. Wave 34A: kNominalTop (L9 950 MHz) caps single-tick 48-56% spikes and steps down directly L11 -> L9 <= 48%
+    {
+        GpuDcvsState s{};
+        uint64_t now = 40000 * MS;
+        s.resetTiming(now, 0);
+        s.cur = kNominalTop;
+
+        // Isolated 50% busy tick without touch/deadline stays at L9 (does NOT jump to L11 via need*1.1)
+        now += 16 * MS;
+        auto d = s.step(GpuDcvsSample{now, 16 * MS, 8 * MS, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(!d.voteChanged && s.cur == kNominalTop);
+
+        // Single 62% busy tick stays at L9 (turboHighStreak == 1); second consecutive 62% tick enters L11
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 9920000ull, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(!d.voteChanged && s.turboHighStreak == 1 && s.cur == kNominalTop);
+
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 9920000ull, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11 && d.reason == 2 && s.turboHighStreak == 2);
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == 11 && s.hold == 1);
+
+        // At cur=11, 50% busy (> 48%) stays in TURBO (no oscillation)
+        for (int i = 0; i < 6; ++i) {
+            now += 16 * MS;
+            d = s.step(GpuDcvsSample{now, 16 * MS, 8 * MS, true, 0, false, 1, 11, 0, 600 * MS});
+            CHECK(!d.voteChanged && s.cur == 11);
+        }
+
+        // At cur=11, sustained 40% busy (<= 48%) steps DIRECTLY L11 -> L9 on tick 3 (Wave 36A: 48 ms exit)
+        for (int i = 0; i < 2; ++i) {
+            now += 16 * MS;
+            d = s.step(GpuDcvsSample{now, 16 * MS, 6400000ull, true, 0, false, 1, 11, 0, 600 * MS});
+            CHECK(!d.voteChanged && s.cur == 11);
+        }
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 6400000ull, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == kNominalTop && d.reason == 3);
+        s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kNominalTop);
+
+        // Single 66% spike stays at L9; single >90% (92%) spike enters L11 immediately
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 10560000ull, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(!d.voteChanged && s.cur == kNominalTop);
+        now += 16 * MS;
+        d = s.step(GpuDcvsSample{now, 16 * MS, 14720000ull, true, 0, false, 1, 11, 0, 600 * MS});
+        CHECK(d.wantLevel == 11 && d.reason == 1);
+    }
+
+    // 7. Wave 35A: <12 ms sub-frame wakeups do not alias 25% load into L11 while keeping 0 ms L6/L9 response
+    {
+        GpuDcvsState s{};
+        uint64_t now = 50000 * MS;
+        s.resetTiming(now, 0);
+        s.idle = true;
+
+        // 1 ms touch wakeup from idle -> jumps immediately to tap boost L6 (0 ms latency), no L11
+        now += 1 * MS;
+        auto d = s.step(GpuDcvsSample{now, 1 * MS, 1 * MS, true, 1, false, 1, 11, 0, 600 * MS, true});
+        CHECK(d.wantLevel == kTapBoostLevel && d.tapBoostStarted);
+        s.commitVote(d.wantLevel, true);
+
+        // Start drag (reports 2,3), closing the initial 12 ms window at 25% busy (3 ms / 12 ms)
+        // so the steady 25% loop below starts on a clean utilization window boundary.
+        now += 5 * MS;
+        d = s.step(GpuDcvsSample{now, 5 * MS, 1 * MS, true, 2, false, 1, 11, 0, 600 * MS, true});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        now += 6 * MS;
+        d = s.step(GpuDcvsSample{now, 6 * MS, 1 * MS, true, 3, false, 1, 11, 0, 600 * MS, true});
+        if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        CHECK(s.cur == kNominalTop && s.utilDtNs == 0);
+
+        uint32_t touch = 4;
+        for (int frame = 0; frame < 20; ++frame) {
+            for (int sub = 0; sub < 4; ++sub) {
+                now += 4 * MS;
+                const uint64_t b = (sub == 0) ? (4 * MS) : 0ull;
+                const bool dl = (sub == 0);
+                if ((frame % 2) == 0 && sub == 0) ++touch;
+                d = s.step(GpuDcvsSample{now, 4 * MS, b, b > 0, touch, dl, 1, 11, 0, 600 * MS, dl});
+                if (d.voteChanged) s.commitVote(d.wantLevel, true);
+                CHECK(s.cur <= kNominalTop && s.cur >= kNominalTop);
+            }
+        }
+        CHECK(s.cur == kNominalTop);
+
+        // Genuine 62.5% load over >=12 ms (2x 4ms busy + 2ms busy + 6ms idle = 10ms / 16ms) DOES promote to L11
+        for (int frame = 0; frame < 2; ++frame) {
+            const uint64_t dts[4] = {4 * MS, 4 * MS, 2 * MS, 6 * MS};
+            const uint64_t busys[4] = {4 * MS, 4 * MS, 2 * MS, 0ull};
+            for (int sub = 0; sub < 4; ++sub) {
+                now += dts[sub];
+                d = s.step(GpuDcvsSample{now, dts[sub], busys[sub], busys[sub] > 0, touch, true, 1, 11, 0, 600 * MS, sub == 0});
+                if (d.voteChanged) s.commitVote(d.wantLevel, true);
+            }
+        }
+        CHECK(s.cur == 11);
+    }
+
+    // 8. Wave 36A: sparse 16.8 fps pulse (75% for 16 ms + 3x 16 ms idle = 64 ms/frame) stays at L9 (0 L11 votes)
+    {
+        GpuDcvsState s{};
+        uint64_t now = 70000 * MS;
+        s.resetTiming(now, 0);
+        uint32_t touch = 1;
+        // Engage drag -> L9
+        for (int i = 0; i < 3; ++i) {
+            now += 16 * MS;
+            auto d = s.step(GpuDcvsSample{now, 16 * MS, 2 * MS, true, ++touch, false, 1, 11, 0, 600 * MS, true});
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == kNominalTop);
+
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            for (int tick = 0; tick < 4; ++tick) {
+                now += 16 * MS;
+                const uint64_t b = (tick == 0) ? (12 * MS) : 0ull; // 75% spike once every 64 ms
+                const bool dl = (tick == 0);
+                if (tick == 0) ++touch;
+                auto d = s.step(GpuDcvsSample{now, 16 * MS, b, b > 0, touch, dl, 1, 11, 0, 600 * MS, dl});
+                if (d.voteChanged) s.commitVote(d.wantLevel, true);
+                CHECK(s.cur == kNominalTop);
+            }
+        }
+
+        // Sustained 2-frame 62.5% drag DOES escalate cleanly to L11, then drops back to L9 after 120 ms hold + 3 ticks
+        for (int i = 0; i < 2; ++i) {
+            now += 16 * MS;
+            auto d = s.step(GpuDcvsSample{now, 16 * MS, 10 * MS, true, touch, true, 1, 11, 0, 600 * MS, true});
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == 11);
+
+        now += 125 * MS;
+        for (int i = 0; i < 3; ++i) {
+            now += 16 * MS;
+            auto d = s.step(GpuDcvsSample{now, 16 * MS, 2 * MS, true, ++touch, false, 1, 11, 0, 600 * MS, false});
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == kNominalTop);
+    }
+
+    if (gFails) {
+        std::fprintf(stderr, "muyu_gpu_dcvs_host: %d failure(s)\n", gFails);
+        return 1;
+    }
+    std::printf("muyu_gpu_dcvs_host: ALL PASSED\n");
+    return 0;
+}

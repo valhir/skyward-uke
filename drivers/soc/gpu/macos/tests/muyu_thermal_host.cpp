@@ -154,6 +154,279 @@ int main() {
         CHECK(targetLutIndex(1, 75u) == 0u);
     }
 
+    // 7. Decoupled CPU Warm vs GPU Warm/Hot/Emergency behavior
+    {
+        auto mk = [](int32_t soc, int32_t gpu) {
+            ThermalSample s{};
+            s.socMaxDeci = soc;
+            s.cpuMaxDeci = soc;
+            s.gpuMaxDeci = gpu;
+            s.validCount = 30;
+            return s;
+        };
+        ThermalGuardState g{};
+
+        // CPU-only Warm (94 C SoC, 68 C GPU): trims CPU to 75%, keeps GPU uncapped (0)
+        auto d = g.update(mk(940, 680), 85);
+        CHECK(d.stage == 1 && d.cpuPct == kWarmCpuCapPct && kWarmCpuCapPct == 75u && d.gpuCapLevel == 0 && d.changed);
+
+        // CPU Hot (99.5 C SoC, 70 C GPU): drops CPU to 40% and sheds GPU to Warm cap (7)
+        d = g.update(mk(995, 700), 85);
+        CHECK(d.stage == 2 && d.cpuPct == kHotCpuCapPct && d.gpuCapLevel == kWarmGpuCapLevel && d.changed);
+
+        // Cooldown to Nominal
+        d = g.update(mk(800, 650), 85);
+        CHECK(d.stage == 0 && d.cpuPct == 85 && d.gpuCapLevel == 0 && d.changed);
+
+        // GPU Warm (88 C SoC, 86 C GPU): caps GPU to 7
+        d = g.update(mk(880, 860), 85);
+        CHECK(d.stage == 1 && d.cpuPct == kWarmCpuCapPct && d.gpuCapLevel == kWarmGpuCapLevel && d.changed);
+
+        // Emergency (105.5 C SoC, 94 C GPU): caps both CPU and GPU to emergency (1)
+        d = g.update(mk(1055, 940), 85);
+        CHECK(d.stage == 3 && d.cpuPct == kEmergCpuPct && d.gpuCapLevel == kEmergGpuCapLevel && d.changed);
+    }
+
+    // 8. Activity-aware per-domain CPU EPSS policy
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        CHECK(eq(computeDomainCpuPcts(0, 70, 45, true, 75), 0, 0, 0));
+        CHECK(eq(computeDomainCpuPcts(0, 70, 45, false, 75), 0, 0, 0));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, true, 85), 85, 85, 70));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, true, 75), 75, 75, 70));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, true, 40), 40, 40, 40));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, false, 85), 45, 45, 45));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 0, false, 85), 85, 85, 70));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, false, 40), 40, 40, 40));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, true, kEmergCpuPct), kEmergCpuPct, kEmergCpuPct, kEmergCpuPct));
+        CHECK(eq(computeDomainCpuPcts(85, 70, 45, false, kEmergCpuPct), kEmergCpuPct, kEmergCpuPct, kEmergCpuPct));
+    }
+
+    // 9. Smart per-cluster governor: touch/drag decoupled from Prime-X4, mid tier for light taps
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        const CpuEpssTargets uncapped{{100, 100, 100}};
+
+        // Idle screen, no cpu activity -> dom0=40, dom1=40, dom2=35
+        SmartCpuGovInput in{};
+        in.basePct = 85;
+        in.midPct = 65;
+        in.primePct = 65;
+        in.idlePct = 40;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 40, 40, 35));
+
+        // Single light tap: dom0/dom1 use mid=65%, Prime-X4 stays at 35%
+        in.touchActive = true;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 65, 35));
+
+        // Sustained drag (no cpu7 spill): dom0 capped at kDom0InteractiveMaxPct=65, dom1=85, Prime-X4 STILL at 35%
+        in.sustainedDrag = true;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 35));
+
+        // Compositor busy without touch: dom0 capped at 65, dom1=85, Prime-X4 stays at 35%
+        in.touchActive = false;
+        in.sustainedDrag = false;
+        in.compositorBusy = true;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 35));
+    }
+
+    // 10. SRB & voltage-cliff aware CPU burst policy: background clamped below 800 mV, interactive bursts open
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        const CpuEpssTargets uncapped{{100, 100, 100}};
+
+        SmartCpuGovInput in{};
+        in.basePct = 85;
+        in.midPct = 65;
+        in.primePct = 65;
+        in.idlePct = 40;
+        // Baseline XNU idle tick/SGI noise (eRate=2200, pRate=650, xRate=5 over 1000 ms) must stay at idlePct!
+        in.activity = CoreActivityDelta{2200, 650, 5, 1000};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 40, 40, 35));
+
+        // Non-interactive moderate P-core + E-core activity (eRate=3000, pRate=1200, xRate=0) stays <= 58/48%
+        in.activity = CoreActivityDelta{600, 240, 0, 200};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 58, 48, 35));
+
+        // Non-interactive heavy P-core load (pRate=2750/s) clamps dom1 at 48% to avoid SRB boosting dom2 to 828 mV!
+        in.activity = CoreActivityDelta{600, 550, 0, 200};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 58, 48, 35));
+
+        // Non-interactive moderate c7 spill (xRate=100/s) -> Prime-X4 steps to 40%
+        in.activity = CoreActivityDelta{600, 550, 20, 200};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 58, 48, 40));
+
+        // Non-interactive heavy c7 spill (xRate=350/s) + heavy E load (eRate=5500/s) -> 58/48/40%
+        in.activity = CoreActivityDelta{1100, 550, 70, 200};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 58, 48, 40));
+
+        // Interactive heavy c7 spill (touchActive) -> dom0=65%, dom1=mid(65%), Prime-X4 opens to primePct=65%
+        in.touchActive = true;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 65, 65));
+        in.touchActive = false;
+
+        // Interactive sustainedDrag with Wave 18 boot-args (base=70, mid=48, prime=55, idle=15) & exact LUT cliffs
+        SmartCpuGovInput dragGov{70, 48, 55, 15, true, true, false, CoreActivityDelta{1100, 550, 70, 200}};
+        CHECK(eq(computeSmartDomainCpuPcts(dragGov, uncapped), 65, 70, 55));
+        CHECK(targetLutIndex(15, 65) == 9u);
+        CHECK(targetLutIndex(15, 58) == 8u);
+        CHECK(targetLutIndex(20, 70) == 13u);
+        CHECK(targetLutIndex(20, 48) == 9u);
+
+        // Spill ends -> immediately drops back to 40/40/35
+        in.activity = CoreActivityDelta{10, 5, 0, 200};
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 40, 40, 35));
+
+        // Read-only / idlePct=0 compatibility
+        in.idlePct = 0;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 85, 85, 65));
+        in.basePct = 0;
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 0, 0, 0));
+    }
+
+    // 11. Smooth proportional thermal taper (85/89/93 C) + 4 C hysteresis + hard stage integration
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        auto mk = [](int32_t soc, int32_t gpu) {
+            ThermalSample s{};
+            s.socMaxDeci = soc;
+            s.cpuMaxDeci = soc;
+            s.gpuMaxDeci = gpu;
+            s.validCount = 30;
+            return s;
+        };
+        ThermalGuardState hard{};
+        SmoothThermalState smooth{};
+
+        // Verify LUT index mapping crosses below the 800 mV (idx 10..13) plateau cleanly.
+        CHECK(targetLutIndex(20, 48) == 9);
+        CHECK(targetLutIndex(20, 27) == 5);
+        CHECK(targetLutIndex(20, 15) == 2);
+        CHECK(targetLutIndex(15, 15) == 2);
+
+        // 84.5 C -> Band 0 uncapped
+        auto caps = smooth.update(mk(845, 600), hard.update(mk(845, 600), 85));
+        CHECK(smooth.band == 0 && eq(caps, 85, 85, 85));
+
+        // 85.5 C -> Band 1 trims 65/70/55%, GPU uncapped
+        auto hd = hard.update(mk(855, 620), 85);
+        caps = smooth.update(mk(855, 620), hd);
+        CHECK(smooth.band == 1 && hd.gpuCapLevel == 0 && eq(caps, 65, 70, 55));
+
+        // 82.5 C jitter -> stays Band 1 (exit <= 81.0 C)
+        caps = smooth.update(mk(825, 620), hard.update(mk(825, 620), 85));
+        CHECK(smooth.band == 1 && eq(caps, 65, 70, 55));
+
+        // 89.5 C -> Band 2 trims 58/48/40% (dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 @ 704 mV)
+        hd = hard.update(mk(895, 650), 85);
+        caps = smooth.update(mk(895, 650), hd);
+        CHECK(smooth.band == 2 && hd.gpuCapLevel == 0 && eq(caps, 58, 48, 40));
+
+        // 93.5 C -> Band 3 tapers 43/37/30%, hard Warm caps cpuPct=75, GPU still 0!
+        hd = hard.update(mk(935, 700), 85);
+        caps = smooth.update(mk(935, 700), hd);
+        CHECK(smooth.band == 3 && hd.stage == 1 && hd.gpuCapLevel == 0 && eq(caps, 43, 37, 30));
+
+        // Single-step cooldown from Band 3 at 80.5 C (prevents sawtooth 3 -> 0 jump)
+        hd = hard.update(mk(805, 580), 85);
+        caps = smooth.update(mk(805, 580), hd);
+        CHECK(smooth.band == 2 && hd.stage == 0 && eq(caps, 58, 48, 40));
+        hd = hard.update(mk(805, 580), 85);
+        caps = smooth.update(mk(805, 580), hd);
+        CHECK(smooth.band == 1 && hd.stage == 0 && eq(caps, 65, 70, 55));
+        hd = hard.update(mk(805, 580), 85);
+        caps = smooth.update(mk(805, 580), hd);
+        CHECK(smooth.band == 0 && hd.stage == 0 && eq(caps, 85, 85, 85));
+
+        // 12. Emergency 105.5 C overrides even heavy load + sustained drag
+        hd = hard.update(mk(1055, 720), 85);
+        caps = smooth.update(mk(1055, 720), hd);
+        CHECK(eq(caps, kEmergCpuPct, kEmergCpuPct, kEmergCpuPct));
+        SmartCpuGovInput dragIn{85, 65, 65, 40, true, true, true, CoreActivityDelta{500, 500, 500, 200}};
+        CHECK(eq(computeSmartDomainCpuPcts(dragIn, caps), kEmergCpuPct, kEmergCpuPct, kEmergCpuPct));
+    }
+
+    // 13. BusDcvsState tier transitions & SM8635 BCM/L3 constants
+    {
+        const auto pIdle = busParamsForTier(BusTier::Idle);
+        const auto pMid = busParamsForTier(BusTier::Mid);
+        const auto pHigh = busParamsForTier(BusTier::High);
+        CHECK(pIdle.mc0Data == 0x60478824u && pIdle.sh1Data == 0x20000001u && pIdle.sh0Data == 0x604791dbu && pIdle.l3Idx == 1u);
+        CHECK(pMid.mc0Data == 0x612c1724u && pMid.sh1Data == 0x20000001u && pMid.sh0Data == 0x612c23b7u && pMid.l3Idx == 5u);
+        CHECK(pHigh.mc0Data == 0x62582f6du && pHigh.sh1Data == 0x20000001u && pHigh.sh0Data == 0x6258378au && pHigh.l3Idx == 9u);
+
+        BusDcvsState bus{};
+        CHECK(bus.tier == BusTier::High);
+        CHECK(!bus.update(1499ull, false, false));
+        CHECK(bus.tier == BusTier::High);
+        CHECK(bus.update(1500ull, false, false));
+        CHECK(bus.tier == BusTier::Mid);
+        CHECK(!bus.update(2999ull, false, false));
+        CHECK(bus.tier == BusTier::Mid);
+        CHECK(bus.update(3000ull, false, false));
+        CHECK(bus.tier == BusTier::Idle);
+
+        // Instant promotion from Idle -> Mid, then Mid -> High
+        CHECK(bus.update(3100ull, false, true));
+        CHECK(bus.tier == BusTier::Mid);
+        CHECK(bus.update(3150ull, true, false));
+        CHECK(bus.tier == BusTier::High);
+
+        // Hold High across quiet -> Mid -> Idle, then instant Idle -> High
+        CHECK(bus.update(4650ull, false, false) && bus.tier == BusTier::Mid);
+        CHECK(bus.update(6150ull, false, false) && bus.tier == BusTier::Idle);
+        CHECK(bus.update(6200ull, true, false) && bus.tier == BusTier::High);
+    }
+
+    // 14. True cpuidle busy% decouples CPU/Bus DCVS from WFI/IPI noise + dynamic RPMh CX/MX corners
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        const CpuEpssTargets uncapped{{100, 100, 100}};
+
+        // Even with 10,000 events/s WFI/IPI noise on P/E/X cores, low true busy % (5/5/2%) drops to idlePct (15/15/15)!
+        SmartCpuGovInput noisyIdle{};
+        noisyIdle.basePct = 70;
+        noisyIdle.midPct = 48;
+        noisyIdle.primePct = 55;
+        noisyIdle.idlePct = 15;
+        noisyIdle.activity = CoreActivityDelta{10000, 10000, 3000, 1000, true, 5, 5, 2};
+        CHECK(eq(computeSmartDomainCpuPcts(noisyIdle, uncapped), 15, 15, 15));
+
+        bool hi = true, mid = true;
+        evalBusDemand(false, false, false, false, noisyIdle.activity, hi, mid);
+        CHECK(!hi && !mid); // allows BusTier::Mid -> BusTier::Idle!
+
+        // Moderate P-core busy (30%) -> mid demand, background dom1=48%
+        noisyIdle.activity = CoreActivityDelta{0, 0, 0, 1000, true, 15, 30, 5};
+        CHECK(eq(computeSmartDomainCpuPcts(noisyIdle, uncapped), 15, 48, 15));
+        evalBusDemand(false, false, false, false, noisyIdle.activity, hi, mid);
+        CHECK(!hi && mid);
+
+        // Heavy P-core busy (60%) -> high demand for bus, background SRB cap keeps dom1 <= 48%, dom2 <= 40%
+        noisyIdle.activity = CoreActivityDelta{0, 0, 0, 1000, true, 70, 60, 55};
+        CHECK(eq(computeSmartDomainCpuPcts(noisyIdle, uncapped), 58, 48, 40));
+        evalBusDemand(false, false, false, false, noisyIdle.activity, hi, mid);
+        CHECK(hi && mid);
+
+        // RPMh CX/MX corners per BusTier
+        const auto cI = rpmhCornersForBusTier(BusTier::Idle);
+        const auto cM = rpmhCornersForBusTier(BusTier::Mid);
+        const auto cH = rpmhCornersForBusTier(BusTier::High);
+        CHECK(cI.cxVlvl == 128u && cI.mxVlvl == 192u);
+        CHECK(cM.cxVlvl == 192u && cM.mxVlvl == 192u);
+        CHECK(cH.cxVlvl == 256u && cH.mxVlvl == 256u);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_thermal_host: %d failure(s)\n", gFails);
         return 1;

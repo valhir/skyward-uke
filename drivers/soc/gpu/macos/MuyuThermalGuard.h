@@ -38,7 +38,7 @@ static constexpr int32_t kEmergSocExit = 980;    // 98.0 C
 static constexpr int32_t kEmergGpuExit = 900;    // 90.0 C
 
 static constexpr uint32_t kInvalidStreakLimit = 5u;
-static constexpr uint32_t kWarmCpuCapPct = 65u;
+static constexpr uint32_t kWarmCpuCapPct = 75u;
 static constexpr uint32_t kHotCpuCapPct = 40u;
 static constexpr uint32_t kEmergCpuPct = 1u;     // sentinel: LUT index 0 (lowest OPP)
 static constexpr uint32_t kWarmGpuCapLevel = 7u; // 835 MHz
@@ -130,10 +130,33 @@ struct ThermalDecision {
 
 struct ThermalGuardState {
     uint32_t stage = 0;
+    uint32_t cpuStage = 0;
+    uint32_t gpuStage = 0;
+    uint32_t effGpuStage = 0;
     uint32_t invalidStreak = 0;
     bool everValid = false;
     bool unreadableActive = false;
     int32_t peakDeci = -2049;
+
+    static inline uint32_t stepDomain(uint32_t cur, int32_t temp, int32_t wEnter, int32_t wExit,
+                                      int32_t hEnter, int32_t hExit, int32_t eEnter, int32_t eExit) {
+        if (temp >= eEnter) return 3u;
+        if (temp >= hEnter) {
+            if (cur < 2u) return 2u;
+            if (cur == 3u && temp <= eExit) return 2u;
+            return cur;
+        }
+        if (temp >= wEnter) {
+            if (cur < 1u) return 1u;
+            if (cur == 3u && temp <= eExit) return 2u;
+            if (cur == 2u && temp <= hExit) return 1u;
+            return cur;
+        }
+        if (cur == 3u && temp <= eExit) cur = 2u;
+        if (cur == 2u && temp <= hExit) cur = 1u;
+        if (cur == 1u && temp <= wExit) cur = 0u;
+        return cur;
+    }
 
     static inline uint32_t cpuPctForStage(uint32_t basePct, uint32_t st) {
         if (!basePct) return 0u;
@@ -159,7 +182,8 @@ struct ThermalGuardState {
             const uint32_t limit = everValid ? kInvalidStreakLimit : 3u;
             if (invalidStreak >= limit) {
                 unreadableActive = true;
-                if (stage < 1u) stage = 1u;
+                if (cpuStage < 1u) cpuStage = 1u;
+                if (gpuStage < 1u) gpuStage = 1u;
             }
         } else {
             everValid = true;
@@ -167,33 +191,23 @@ struct ThermalGuardState {
             unreadableActive = false;
             if (sample.socMaxDeci > peakDeci) peakDeci = sample.socMaxDeci;
 
-            const int32_t soc = sample.socMaxDeci;
-            const int32_t gpu = sample.gpuMaxDeci;
-
-            // Step up immediately on any hotter threshold breach.
-            if (soc >= kEmergSocEnter || gpu >= kEmergGpuEnter) {
-                stage = 3u;
-            } else if (soc >= kHotSocEnter || gpu >= kHotGpuEnter) {
-                if (stage < 2u) stage = 2u;
-                else if (stage == 3u && soc <= kEmergSocExit && gpu <= kEmergGpuExit) stage = 2u;
-            } else if (soc >= kWarmSocEnter || gpu >= kWarmGpuEnter) {
-                if (stage < 1u) stage = 1u;
-                else if (stage == 3u && soc <= kEmergSocExit && gpu <= kEmergGpuExit) stage = 2u;
-                else if (stage == 2u && soc <= kHotSocExit && gpu <= kHotGpuExit) stage = 1u;
-            } else {
-                // Below all enter thresholds: step down smoothly respecting hysteresis.
-                if (stage == 3u && soc <= kEmergSocExit && gpu <= kEmergGpuExit) stage = 2u;
-                if (stage == 2u && soc <= kHotSocExit && gpu <= kHotGpuExit) stage = 1u;
-                if (stage == 1u && soc <= kWarmSocExit && gpu <= kWarmGpuExit) stage = 0u;
-            }
+            cpuStage = stepDomain(cpuStage, sample.socMaxDeci, kWarmSocEnter, kWarmSocExit,
+                                  kHotSocEnter, kHotSocExit, kEmergSocEnter, kEmergSocExit);
+            gpuStage = stepDomain(gpuStage, sample.gpuMaxDeci, kWarmGpuEnter, kWarmGpuExit,
+                                  kHotGpuEnter, kHotGpuExit, kEmergGpuEnter, kEmergGpuExit);
         }
+
+        stage = (cpuStage >= gpuStage) ? cpuStage : gpuStage;
+        const uint32_t cpuEffGpu = (cpuStage >= 3u) ? 3u : (cpuStage == 2u ? 1u : 0u);
+        const uint32_t nextEffGpu = (gpuStage >= cpuEffGpu) ? gpuStage : cpuEffGpu;
 
         ThermalDecision d{};
         d.stage = stage;
         d.cpuPct = cpuPctForStage(basePct, stage);
-        d.gpuCapLevel = gpuCapForStage(stage);
-        d.changed = (stage != prevStage) || (unreadableActive != prevUnreadable);
+        d.gpuCapLevel = gpuCapForStage(nextEffGpu);
+        d.changed = (stage != prevStage) || (nextEffGpu != effGpuStage) || (unreadableActive != prevUnreadable);
         d.unreadableFallback = unreadableActive;
+        effGpuStage = nextEffGpu;
         return d;
     }
 };
@@ -206,5 +220,288 @@ static inline unsigned targetLutIndex(unsigned count, uint32_t targetPct) {
     if (idx >= count) idx = count - 1u;
     return idx;
 }
+
+struct CpuEpssTargets {
+    uint32_t pct[3] = {0u, 0u, 0u}; // dom0=E-A520, dom1=P-A720, dom2=Prime-X4
+    bool operator==(const CpuEpssTargets &o) const {
+        return pct[0] == o.pct[0] && pct[1] == o.pct[1] && pct[2] == o.pct[2];
+    }
+    bool operator!=(const CpuEpssTargets &o) const { return !(*this == o); }
+};
+
+static inline CpuEpssTargets computeDomainCpuPcts(uint32_t basePct, uint32_t primeCapPct, uint32_t idlePct,
+                                                  bool active, uint32_t thermalCpuPct) {
+    CpuEpssTargets out{};
+    if (!basePct) return out;
+    const uint32_t cap = (thermalCpuPct != 0u) ? thermalCpuPct : basePct;
+    if (cap == kEmergCpuPct) {
+        out.pct[0] = out.pct[1] = out.pct[2] = kEmergCpuPct;
+        return out;
+    }
+    auto clampCap = [cap](uint32_t v) -> uint32_t { return v < cap ? v : cap; };
+    if (!active && idlePct > 0u) {
+        const uint32_t idle = idlePct < basePct ? idlePct : basePct;
+        const uint32_t c = clampCap(idle);
+        out.pct[0] = out.pct[1] = out.pct[2] = c;
+        return out;
+    }
+    const uint32_t primeBase = (primeCapPct > 0u && primeCapPct < basePct) ? primeCapPct : basePct;
+    out.pct[0] = clampCap(basePct);
+    out.pct[1] = clampCap(basePct);
+    out.pct[2] = clampCap(primeBase);
+    return out;
+}
+
+// Per-cluster activity delta derived from ArmCpu armcpu_core_timer[0..7] + armcpu_core_sgi[0..7],
+// and (when available) true counter-based busy % from piano_cpuidle_snapshot_ticks.
+struct CoreActivityDelta {
+    uint32_t eEvents = 0;   // cpu0..2 (E-A520)
+    uint32_t pEvents = 0;   // cpu3..6 (P-A720)
+    uint32_t xEvents = 0;   // cpu7    (Prime-X4)
+    uint64_t dtMs = 1000ull;
+    bool hasBusyPct = false;
+    uint8_t eBusyPct = 0;
+    uint8_t pBusyPct = 0;
+    uint8_t xBusyPct = 0;
+};
+
+struct SmartCpuGovInput {
+    uint32_t basePct = 0;
+    uint32_t midPct = 0;
+    uint32_t primePct = 0;
+    uint32_t idlePct = 0;
+    bool touchActive = false;
+    bool sustainedDrag = false;
+    bool compositorBusy = false;
+    CoreActivityDelta activity{};
+};
+
+// SM8635 hardware VLUT cliffs (silicon-verified):
+// - dom0 (E-A520, lut=15): idx 8=1344MHz@676mV (58%), idx 9=1478MHz@704mV (65%), idx 10=1594MHz@800mV (+96mV cliff)
+// - dom1 (P-A720, lut=20) & dom2 (Prime-X4, lut=18) share APC1 with SRB=1:
+//   dom1 idx 9=1594MHz@704mV (48%) keeps dom2 <= 1651MHz@704mV; dom1 idx 13=2074MHz@800mV (70%) saves -28mV vs idx 14 (828mV).
+static constexpr uint32_t kDom0InteractiveMaxPct = 65u; // dom0 idx 9 = 1478 MHz @ 704 mV
+static constexpr uint32_t kDom0BackgroundMaxPct  = 58u; // dom0 idx 8 = 1344 MHz @ 676 mV
+static constexpr uint32_t kDom1BackgroundMaxPct  = 48u; // dom1 idx 9 = 1594 MHz @ 704 mV (locks SRB dom2 <= 704 mV)
+static constexpr uint32_t kDom2BackgroundMaxPct  = 40u; // dom2 idx 6 = 1325 MHz @ 660 mV
+
+// Proportional pre-Warm thermal taper starting at 85.0 C (4.0 C hysteresis per band)
+// so transient ~80-82 C Prime-X4 spikes do not oscillate into throttling while keeping strong pre-Warm headroom.
+static constexpr int32_t kSmoothB1Enter = 850; // 85.0 C
+static constexpr int32_t kSmoothB1Exit  = 810; // 81.0 C
+static constexpr int32_t kSmoothB2Enter = 890; // 89.0 C
+static constexpr int32_t kSmoothB2Exit  = 850; // 85.0 C
+static constexpr int32_t kSmoothB3Enter = 930; // 93.0 C
+static constexpr int32_t kSmoothB3Exit  = 890; // 89.0 C
+
+struct SmoothThermalState {
+    uint32_t band = 0;
+
+    static inline CpuEpssTargets capsForBand(uint32_t b) {
+        switch (b) {
+            case 1u:  return CpuEpssTargets{{65u, 70u, 55u}}; // gentle first step (E <= 704 mV cliff, P @ 2074 MHz 800 mV sweet spot, X tapered)
+            case 2u:  return CpuEpssTargets{{58u, 48u, 40u}}; // dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 (1594 MHz < 800 mV), dom2 -> idx 6 (1325 MHz)
+            case 3u:  return CpuEpssTargets{{43u, 37u, 30u}}; // dom0 -> idx 6, dom1 -> idx 7 (1402 MHz), dom2 -> idx 5 (1210 MHz)
+            default:  return CpuEpssTargets{{100u, 100u, 100u}};
+        }
+    }
+
+    static inline uint32_t stepSmoothBand(uint32_t cur, int32_t temp) {
+        if (temp >= kSmoothB3Enter) return 3u;
+        if (cur == 3u) return (temp <= kSmoothB3Exit) ? 2u : 3u;
+        if (temp >= kSmoothB2Enter) return (cur < 2u) ? 2u : cur;
+        if (cur == 2u) return (temp <= kSmoothB2Exit) ? 1u : 2u;
+        if (temp >= kSmoothB1Enter) return (cur < 1u) ? 1u : cur;
+        if (cur == 1u) return (temp <= kSmoothB1Exit) ? 0u : 1u;
+        return cur;
+    }
+
+    CpuEpssTargets update(const ThermalSample &sample, const ThermalDecision &hardDec) {
+        if (hardDec.cpuPct == 0u) return CpuEpssTargets{{0u, 0u, 0u}};
+        if (sample.validCount > 0u && sample.socMaxDeci > -2000) {
+            band = stepSmoothBand(band, sample.socMaxDeci);
+        }
+        if (hardDec.cpuPct == kEmergCpuPct) {
+            return CpuEpssTargets{{kEmergCpuPct, kEmergCpuPct, kEmergCpuPct}};
+        }
+        CpuEpssTargets caps = capsForBand(band);
+        for (unsigned d = 0; d < 3u; ++d) {
+            if (hardDec.cpuPct < caps.pct[d]) caps.pct[d] = hardDec.cpuPct;
+        }
+        return caps;
+    }
+};
+
+static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &in,
+                                                       const CpuEpssTargets &thermalDomainCaps) {
+    CpuEpssTargets out{};
+    if (!in.basePct) return out;
+    if (thermalDomainCaps.pct[0] == kEmergCpuPct ||
+        thermalDomainCaps.pct[1] == kEmergCpuPct ||
+        thermalDomainCaps.pct[2] == kEmergCpuPct) {
+        out.pct[0] = out.pct[1] = out.pct[2] = kEmergCpuPct;
+        return out;
+    }
+    const uint32_t effPrime = (in.primePct > 0u && in.primePct < in.basePct) ? in.primePct : in.basePct;
+    if (in.idlePct == 0u) {
+        out.pct[0] = in.basePct;
+        out.pct[1] = in.basePct;
+        out.pct[2] = effPrime;
+    } else {
+        const uint32_t effIdle = (in.idlePct < in.basePct) ? in.idlePct : in.basePct;
+        const uint32_t rawMid = (in.midPct > 0u) ? in.midPct : 65u;
+        uint32_t effMid = (rawMid < in.basePct) ? rawMid : in.basePct;
+        if (effMid < effIdle) effMid = effIdle;
+
+        const uint64_t dt = in.activity.dtMs ? in.activity.dtMs : 1ull;
+        const uint64_t eRate = (uint64_t(in.activity.eEvents) * 1000ull) / dt;
+        const uint64_t pRate = (uint64_t(in.activity.pEvents) * 1000ull) / dt;
+        const uint64_t xRate = (uint64_t(in.activity.xEvents) * 1000ull) / dt;
+
+        const bool interactive = in.touchActive || in.sustainedDrag || in.compositorBusy;
+
+        // dom0 (E-A520, cpu0..2): capped below 800 mV cliff (idx 9 = 1478 MHz @ 65% interactive, idx 8 = 1344 MHz @ 58% background).
+        const uint32_t eMaxInteractive = (in.basePct < kDom0InteractiveMaxPct) ? in.basePct : kDom0InteractiveMaxPct;
+        const uint32_t eMaxBg = (in.basePct < kDom0BackgroundMaxPct) ? in.basePct : kDom0BackgroundMaxPct;
+        const bool eHeavy = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 65u) : (eRate >= 5200ull);
+        const bool eMod = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 30u) : (eRate >= 2600ull);
+        if (in.sustainedDrag || in.compositorBusy) {
+            out.pct[0] = eMaxInteractive;
+        } else if (eHeavy) {
+            out.pct[0] = interactive ? eMaxInteractive : eMaxBg;
+        } else if (in.touchActive) {
+            out.pct[0] = (effMid < eMaxInteractive) ? effMid : eMaxInteractive;
+        } else if (eMod) {
+            out.pct[0] = (effMid < eMaxBg) ? effMid : eMaxBg;
+        } else {
+            out.pct[0] = effIdle;
+        }
+
+        // dom1 (P-A720, cpu3..6): SRB-aware — background loads clamp <= 48% (704 mV) so Prime-X4 isn't pulled to 800/828 mV.
+        const uint32_t pMaxBg = (in.basePct < kDom1BackgroundMaxPct) ? in.basePct : kDom1BackgroundMaxPct;
+        const bool pHeavy = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 55u) : (pRate >= 2600ull);
+        const bool pMod = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 25u) : (pRate >= 1000ull);
+        if (in.sustainedDrag || in.compositorBusy) {
+            out.pct[1] = in.basePct;
+        } else if (in.touchActive) {
+            out.pct[1] = effMid;
+        } else if (pHeavy) {
+            out.pct[1] = pMaxBg;
+        } else if (pMod) {
+            out.pct[1] = (effMid < pMaxBg) ? effMid : pMaxBg;
+        } else {
+            out.pct[1] = effIdle;
+        }
+
+        // dom2 (Prime-X4, cpu7): decoupled from touch/drag; background bursts stay <= kDom2BackgroundMaxPct (40%).
+        const uint32_t bgX = (effPrime < kDom2BackgroundMaxPct) ? effPrime : kDom2BackgroundMaxPct;
+        const uint32_t effBgX = (effIdle > bgX) ? (effIdle < effPrime ? effIdle : effPrime) : bgX;
+        const bool xHeavy = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 50u) : (xRate >= 320ull);
+        const bool xMod = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 20u) : (xRate >= 80ull);
+        if (xHeavy) {
+            out.pct[2] = interactive ? effPrime : effBgX;
+        } else if (xMod) {
+            out.pct[2] = effBgX;
+        } else {
+            out.pct[2] = (effIdle < 35u) ? effIdle : 35u;
+        }
+    }
+
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (thermalDomainCaps.pct[d] != 0u && thermalDomainCaps.pct[d] < out.pct[d]) {
+            out.pct[d] = thermalDomainCaps.pct[d];
+        }
+    }
+    return out;
+}
+
+// SM8635 (cliffs) dynamic bus DCVS policy for DDR (MC0), LLCC (SH1/SH0), and L3 EPSS (0x17d90090).
+enum class BusTier : uint8_t { Idle = 0, Mid = 1, High = 2 };
+
+struct BusTierParams {
+    uint32_t mc0Data;
+    uint32_t sh1Data;
+    uint32_t sh0Data;
+    uint32_t l3Idx;
+    const char *tag;
+};
+
+static inline BusTierParams busParamsForTier(BusTier t) {
+    switch (t) {
+        case BusTier::Idle:
+            return BusTierParams{0x60478824u, 0x20000001u, 0x604791dbu, 1u, "I"};
+        case BusTier::Mid:
+            return BusTierParams{0x612c1724u, 0x20000001u, 0x612c23b7u, 5u, "M"};
+        case BusTier::High:
+        default:
+            return BusTierParams{0x62582f6du, 0x20000001u, 0x6258378au, 9u, "H"};
+    }
+}
+
+struct RpmhRailCorners {
+    uint32_t cxVlvl;
+    uint32_t mxVlvl;
+};
+
+static inline RpmhRailCorners rpmhCornersForBusTier(BusTier t) {
+    switch (t) {
+        case BusTier::Idle:
+            return RpmhRailCorners{128u, 192u}; // CX LOW_SVS, MX SVS (keeps UFS/USB/QUP/PCIe headroom)
+        case BusTier::Mid:
+            return RpmhRailCorners{192u, 192u}; // CX SVS, MX SVS
+        case BusTier::High:
+        default:
+            return RpmhRailCorners{256u, 256u}; // CX NOM, MX NOM
+    }
+}
+
+static inline void evalBusDemand(bool bootWarmup, bool touchActive, bool sustainedDrag, bool compositorBusy,
+                                 const CoreActivityDelta &act, bool &highDemand, bool &midDemand) {
+    if (act.hasBusyPct) {
+        highDemand = bootWarmup || sustainedDrag || compositorBusy ||
+                     (act.pBusyPct >= 55u) || (act.xBusyPct >= 65u);
+        midDemand = touchActive || (act.pBusyPct >= 25u) ||
+                    (act.eBusyPct >= 55u) || (act.xBusyPct >= 25u);
+        return;
+    }
+    const uint64_t dt = act.dtMs ? act.dtMs : 1ull;
+    const uint64_t eRate = (uint64_t(act.eEvents) * 1000ull) / dt;
+    const uint64_t pRate = (uint64_t(act.pEvents) * 1000ull) / dt;
+    const uint64_t xRate = (uint64_t(act.xEvents) * 1000ull) / dt;
+    highDemand = bootWarmup || sustainedDrag || compositorBusy || (pRate >= 2600ull);
+    midDemand = touchActive || (pRate >= 1000ull) || (eRate >= 2600ull) || (xRate >= 80ull);
+}
+
+struct BusDcvsState {
+    BusTier tier = BusTier::High;
+    uint64_t lastHighMs = 0;
+    uint64_t lastMidMs = 0;
+    static constexpr uint64_t kHighHoldMs = 1500ull;
+    static constexpr uint64_t kMidHoldMs = 3000ull;
+
+    bool update(uint64_t nowMs, bool highDemand, bool midDemand) {
+        const BusTier prev = tier;
+        if (highDemand) {
+            lastHighMs = nowMs;
+            lastMidMs = nowMs;
+            tier = BusTier::High;
+        } else if (midDemand) {
+            lastMidMs = nowMs;
+            if (tier == BusTier::Idle) {
+                tier = BusTier::Mid;
+            } else if (tier == BusTier::High && nowMs >= lastHighMs && (nowMs - lastHighMs) >= kHighHoldMs) {
+                tier = BusTier::Mid;
+            }
+        } else {
+            if (tier == BusTier::High && nowMs >= lastHighMs && (nowMs - lastHighMs) >= kHighHoldMs) {
+                tier = BusTier::Mid;
+            }
+            if (tier == BusTier::Mid && nowMs >= lastMidMs && (nowMs - lastMidMs) >= kMidHoldMs) {
+                tier = BusTier::Idle;
+            }
+        }
+        return tier != prev;
+    }
+};
 
 } // namespace muyu_thermal

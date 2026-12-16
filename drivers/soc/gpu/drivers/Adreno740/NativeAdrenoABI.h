@@ -43,7 +43,9 @@ struct NativeAdrenoAbiParams {
 enum {
     NativeAdrenoParamsHostImport = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsOwnedCoherent = 2, /* BOs are cacheable for the CPU and mapped write-back inner-shareable for the GPU (IO coherence): map them with the default cache mode, not write-combined */
-    NativeAdrenoParamsMemoryPressure = 4   /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsStatusPage = 32,     /* RO shared 'STAT' page (NativeAdrenoSharedStatus) available via clientMemoryForType */
+    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved = NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are kernel-verified ownerUncached */
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
@@ -60,13 +62,16 @@ struct NativeAdrenoAbiBoImport {
     uint64_t address;             /* 4KiB aligned */
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
 };
+enum {
+    NativeAdrenoMapFlagRequireUncached = 1 /* reserved bit0: map RW non-coherent import iff every page is ownerUncached, else kIOReturnUnsupported */
+};
 struct NativeAdrenoAbiBoMap {
     uint64_t handle;
     uint64_t iova;                /* 4KiB aligned, inside the mounted aperture */
     uint32_t permissions;         /* bit0 read, bit1 write; read required */
     uint32_t writeback;           /* 0 normal non-coherent, 1 WB/WA */
     uint32_t shareability;        /* 2 outer, 3 inner */
-    uint32_t reserved;            /* zero */
+    uint32_t reserved;            /* NativeAdrenoMapFlag* or zero */
 };
 struct NativeAdrenoAbiBoMapReply {
     uint64_t iova;
@@ -162,7 +167,23 @@ struct NativeAdrenoAbiDeviceInfo {
     uint32_t flags;
     uint32_t reserved;            /* zero */
 };
+enum : uint32_t {
+    NativeAdrenoStatusPageType = 0x53544154u,     /* 'STAT' */
+    NativeAdrenoStatusPageMagic = 0x41445253u,    /* 'ADRS' */
+    NativeAdrenoStatusPageVersion = 1u,
+    NativeAdrenoStatusFlagIrqRetire = 1u << 0,
+    NativeAdrenoStatusFlagPoisoned = 1u << 1,
+    NativeAdrenoStatusFlagPreemption = 1u << 2
+};
+struct NativeAdrenoSharedStatus {
+    uint32_t magic, version, seq, flags;
+    uint32_t submitted, global_retired;
+    uint32_t ring_retired[2];
+    uint32_t fault_epoch, suspends, recovery_epoch;
+    uint32_t reserved[5];
+};
 #if defined(__cplusplus)
+static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared status layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
 static_assert(sizeof(NativeAdrenoAbiParams) == 24, "ABI params layout");
 static_assert(sizeof(NativeAdrenoAbiBoAlloc) == 16, "ABI alloc layout");

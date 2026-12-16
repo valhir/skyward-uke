@@ -138,7 +138,7 @@ IOReturn NativeAdrenoRing::readRptr(uint32_t *value)
     uint32_t rptr=0;
     /* A secondary ring has no CP_RB_RPTR of its own: the CP keeps its read pointer in the ring's record, whose rptr shadow the CP
      * writes to msm_rbmemptrs.rptr (the fence page's first word, the address the record names) whenever it switches away. */
-    if(secondary_ || preempt_) {
+    if(secondary_ || preempt_ || rptr_shadow_only_) {
         if(cache_.acquire(cache_.cookie,fence_,fence_bytes_))return poison();
         rptr=fence_[0];
     } else if(io_.read32(io_.cookie,RingRptr,&rptr))return poison();
@@ -162,7 +162,7 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
     if(!out)return kIOReturnBadArgument;
     for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
-        if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+        if(io_.read32(io_.cookie,regs[i],&out[i]))return kIOReturnIOError;
     return kIOReturnSuccess;
 }
 void NativeAdrenoRing::peekRing(uint32_t at,uint32_t *out,unsigned n) const

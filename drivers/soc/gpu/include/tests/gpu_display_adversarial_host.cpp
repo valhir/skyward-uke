@@ -900,6 +900,15 @@ static void testEpssLutDecodeAndClamp()
 static void testGen7110HwInitAndWalkFsrMask()
 {
     // Verified against stock msm_kgsl.ko (gen7_start & gen7_2_0_gbif_regs) for chip 0x70b00 (Adreno 735).
+    CHECK(A740_GBIF_SCACHE_CNTL0 == 0x03c01u);
+    CHECK(A740_GBIF_SCACHE_CNTL1 == 0x03c02u);
+    {
+        constexpr uint32_t scid = 9u;
+        constexpr uint32_t scacheCntl1 = (scid << 25) | (scid << 20) | (scid << 15) | (scid << 10) | (scid << 5) | scid;
+        constexpr uint32_t scacheCntl0 = 0x100u | (scid << 10);
+        CHECK(scacheCntl1 == 0x1294a529u);
+        CHECK(scacheCntl0 == 0x00002500u);
+    }
     CHECK(A740_GBIF_QSB_SIDE0 == 0x03c03u);
     CHECK(A740_GBIF_QSB_SIDE1 == 0x03c04u);
     CHECK(A740_GBIF_QSB_SIDE2 == 0x03c05u);
