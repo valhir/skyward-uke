@@ -1,6 +1,6 @@
+/* SPDX-License-Identifier: MIT */
 #define NATIVE_GPU_TRACE_OPTIONAL
 #include "NativeGpuTrace.h"
-/* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoSubmit.h"
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>

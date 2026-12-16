@@ -907,23 +907,17 @@ void progressLoggerThread(void *, wait_result_t)
                 int64_t sysLoadMw = 0, battPwrMw = 0;
                 const bool hasPwr = readBatteryPowerMw(sysLoadMw, battPwrMw);
                 const char *busTag = busDcvsEnabled ? muyu_thermal::busParamsForTier(busDcvs.tier).tag : "off";
+                char pwrBuf[48] = "";
                 if (hasPwr) {
-                    IOLog("MuyuThermal: stage %u->%u band=%u soc=%s (t%u.s%u) cpu=%s gpu=%s valid=%u pwr=%lldmW -> cpuCap=%u/%u/%u%% dom=%u/%u/%u%% bus=%s act=%u%% gpuCap=%u%s\n",
-                          prevThermalStage, dec.stage, smoothThermal.band, sSoc,
-                          unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor),
-                          sCpu, sGpu, unsigned(sample.validCount), (long long)sysLoadMw,
-                          thermalDomainCaps.pct[0], thermalDomainCaps.pct[1], thermalDomainCaps.pct[2],
-                          desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct, dec.gpuCapLevel,
-                          dec.unreadableFallback ? " [sensor-fallback]" : "");
-                } else {
-                    IOLog("MuyuThermal: stage %u->%u band=%u soc=%s (t%u.s%u) cpu=%s gpu=%s valid=%u -> cpuCap=%u/%u/%u%% dom=%u/%u/%u%% bus=%s act=%u%% gpuCap=%u%s\n",
-                          prevThermalStage, dec.stage, smoothThermal.band, sSoc,
-                          unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor),
-                          sCpu, sGpu, unsigned(sample.validCount),
-                          thermalDomainCaps.pct[0], thermalDomainCaps.pct[1], thermalDomainCaps.pct[2],
-                          desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct, dec.gpuCapLevel,
-                          dec.unreadableFallback ? " [sensor-fallback]" : "");
+                    snprintf(pwrBuf, sizeof pwrBuf, " pwr=%lldmW", (long long)sysLoadMw);
                 }
+                IOLog("MuyuThermal: stage %u->%u band=%u soc=%s (t%u.s%u) cpu=%s gpu=%s valid=%u%s -> cpuCap=%u/%u/%u%% dom=%u/%u/%u%% bus=%s act=%u%% gpuCap=%u%s\n",
+                      prevThermalStage, dec.stage, smoothThermal.band, sSoc,
+                      unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor),
+                      sCpu, sGpu, unsigned(sample.validCount), pwrBuf,
+                      thermalDomainCaps.pct[0], thermalDomainCaps.pct[1], thermalDomainCaps.pct[2],
+                      desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct, dec.gpuCapLevel,
+                      dec.unreadableFallback ? " [sensor-fallback]" : "");
                 if (desired.pct[0] || desired.pct[1] || desired.pct[2]) {
                     applyCpuEpssMapped("thermal", epssMaps, desired.pct, true, false, false, elapsedMs >= 30000ull);
                     appliedTargets = desired;
@@ -948,24 +942,18 @@ void progressLoggerThread(void *, wait_result_t)
                 int64_t sysLoadMw = 0, battPwrMw = 0;
                 const bool hasPwr = readBatteryPowerMw(sysLoadMw, battPwrMw);
                 const char *busTag = busDcvsEnabled ? muyu_thermal::busParamsForTier(busDcvs.tier).tag : "off";
+                char pwrBuf[64] = "";
                 if (hasPwr) {
-                    IOLog("MuyuThermal: stage=%u band=%u soc=%s (t%u.s%u peak=%s) cpu=%s gpu=%s valid=%u pwr=%lldmW batt=%lldmW dom=%u/%u/%u%% bus=%s act=%u%% busy=%u/%u/%u%% gpuCap=%u\n",
-                          dec.stage, smoothThermal.band, sSoc,
-                          unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor), sPeak,
-                          sCpu, sGpu, unsigned(sample.validCount),
-                          (long long)sysLoadMw, (long long)battPwrMw,
-                          desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct,
-                          unsigned(actDelta.eBusyPct), unsigned(actDelta.pBusyPct), unsigned(actDelta.xBusyPct),
-                          dec.gpuCapLevel);
-                } else {
-                    IOLog("MuyuThermal: stage=%u band=%u soc=%s (t%u.s%u peak=%s) cpu=%s gpu=%s valid=%u dom=%u/%u/%u%% bus=%s act=%u%% busy=%u/%u/%u%% gpuCap=%u\n",
-                          dec.stage, smoothThermal.band, sSoc,
-                          unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor), sPeak,
-                          sCpu, sGpu, unsigned(sample.validCount),
-                          desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct,
-                          unsigned(actDelta.eBusyPct), unsigned(actDelta.pBusyPct), unsigned(actDelta.xBusyPct),
-                          dec.gpuCapLevel);
+                    snprintf(pwrBuf, sizeof pwrBuf, " pwr=%lldmW batt=%lldmW",
+                             (long long)sysLoadMw, (long long)battPwrMw);
                 }
+                IOLog("MuyuThermal: stage=%u band=%u soc=%s (t%u.s%u peak=%s) cpu=%s gpu=%s valid=%u%s dom=%u/%u/%u%% bus=%s act=%u%% busy=%u/%u/%u%% gpuCap=%u\n",
+                      dec.stage, smoothThermal.band, sSoc,
+                      unsigned(sample.hottestCtrl), unsigned(sample.hottestSensor), sPeak,
+                      sCpu, sGpu, unsigned(sample.validCount), pwrBuf,
+                      desired.pct[0], desired.pct[1], desired.pct[2], busTag, actPct,
+                      unsigned(actDelta.eBusyPct), unsigned(actDelta.pBusyPct), unsigned(actDelta.xBusyPct),
+                      dec.gpuCapLevel);
                 activeMsAcc = 0;
                 totalActMsAcc = 0;
                 lastLoggedSocDeci = sample.socMaxDeci;

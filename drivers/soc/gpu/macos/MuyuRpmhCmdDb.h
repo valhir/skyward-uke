@@ -31,19 +31,16 @@ struct BcmAux {
     uint8_t vcd = 0;
 };
 
-static inline uint16_t rd16(const uint8_t *p)
-{
+static inline uint16_t rd16(const uint8_t *p) {
     return uint16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
 }
 
-static inline uint32_t rd32(const uint8_t *p)
-{
+static inline uint32_t rd32(const uint8_t *p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
            (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 
-static inline void copyEntryName(const uint8_t raw[8], char out[9])
-{
+static inline void copyEntryName(const uint8_t raw[8], char out[9]) {
     unsigned len = 0;
     while (len < 8u && raw[len] != 0u) {
         out[len] = static_cast<char>(raw[len]);
@@ -52,8 +49,7 @@ static inline void copyEntryName(const uint8_t raw[8], char out[9])
     out[len] = '\0';
 }
 
-static inline bool entryNameMatches(const uint8_t raw[8], const char *name)
-{
+static inline bool entryNameMatches(const uint8_t raw[8], const char *name) {
     if (!name)
         return false;
     uint8_t target[8] = {};
@@ -65,8 +61,7 @@ static inline bool entryNameMatches(const uint8_t raw[8], const char *name)
     return memcmp(raw, target, 8u) == 0;
 }
 
-static inline bool parseArcResource(const uint8_t *db, size_t dbBytes, const char *name, ArcAux &out)
-{
+static inline bool parseArcResource(const uint8_t *db, size_t dbBytes, const char *name, ArcAux &out) {
     out = ArcAux{};
     if (!db || !name || dbBytes < kCmdDbHeaderBytes)
         return false;
@@ -119,8 +114,7 @@ static inline bool parseArcResource(const uint8_t *db, size_t dbBytes, const cha
     return false;
 }
 
-static inline int findArcHlvl(const ArcAux &arc, uint16_t minVlvl, uint16_t maxAcceptableVlvl)
-{
+static inline int findArcHlvl(const ArcAux &arc, uint16_t minVlvl, uint16_t maxAcceptableVlvl) {
     if (!arc.found || arc.count == 0u)
         return -1;
     if (minVlvl == 0u)
@@ -133,8 +127,7 @@ static inline int findArcHlvl(const ArcAux &arc, uint16_t minVlvl, uint16_t maxA
 }
 
 static inline unsigned parseBcmRange(const uint8_t *db, size_t dbBytes, uint32_t minAddr,
-                                     uint32_t maxAddr, BcmAux *out, unsigned maxOut)
-{
+                                     uint32_t maxAddr, BcmAux *out, unsigned maxOut) {
     if (!db || !out || maxOut == 0u || dbBytes < kCmdDbHeaderBytes)
         return 0u;
     if (rd32(db + 4u) != kCmdDbMagic)

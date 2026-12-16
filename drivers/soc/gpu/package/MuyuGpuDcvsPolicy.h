@@ -220,7 +220,7 @@ struct GpuDcvsState {
         // Tiered touch boost:
         //   - Single tap (<3 events): L6 (736 MHz) avoids max DDR ACV perfmode=8.
         //   - Sustained drag (>=3 events): L9 (950 MHz, full 16.5 GB/s DDR) for dragHoldNs, or
-        //     short L11 (1100 MHz) turbo latch (<=300 ms) once genuinely shader-bound (busy >= 55% or deadline + >= 45%).
+        //     short L11 (1100 MHz) turbo latch (<=120 ms) once genuinely shader-bound (busy >= 60% or deadline + >= 50%).
         const bool inDrag = (in.dragHoldNs > 0ull) && (in.nowNs < dragEndNs);
         const bool inTap = (in.dragHoldNs > 0ull) && (in.nowNs < tapEndNs);
         if (inDrag) {

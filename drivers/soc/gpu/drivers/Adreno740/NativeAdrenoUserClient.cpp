@@ -1,6 +1,6 @@
+/* SPDX-License-Identifier: MIT */
 #define NATIVE_GPU_TRACE_OPTIONAL
 #include "NativeGpuTrace.h"
-/* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
 #include <kern/task.h>
 #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
