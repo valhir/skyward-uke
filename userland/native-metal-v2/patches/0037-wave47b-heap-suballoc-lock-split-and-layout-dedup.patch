@@ -1,0 +1,1232 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2963459..0b393f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -16200,7 +16200,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                                                         NSUInteger mips,
+                                                         BOOL is3D,
+                                                         NSUInteger slices,
+-                                                        uint32_t chipId) {
++                                                        uint32_t chipId,
++                                                        NmA740Ubwc4Layout *outUbwc = nullptr,
++                                                        NmA740Tiled63Layout *outTiled = nullptr) {
+     static const BOOL sDisableHeapTiled = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+@@ -16250,12 +16252,14 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                          fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++            if (outUbwc) *outUbwc = ubwc;
+             return NM_LAYOUT_UBWC_4;
+         }
+     }
+     NmA740Tiled63Layout tiled{};
+     if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                        fmt, 1u, 1u, &tiled) == NM_EMIT_OK) {
++        if (outTiled) *outTiled = tiled;
+         return NM_LAYOUT_TILED_6_3;
+     }
+     return NM_LAYOUT_LINEAR;
+@@ -16295,9 +16299,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+ 
+     const uint64_t tLay0 = wsT ? mach_absolute_time() : 0ULL;
+     const BOOL layoutOk = ([&]() -> BOOL {
++        NmA740Ubwc4Layout preUbwc{};
++        NmA740Tiled63Layout preTiled{};
+         const uint16_t heapColorLayout = isDepthStencil
+             ? NM_LAYOUT_LINEAR
+-            : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
++            : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId,
++                                               &preUbwc, &preTiled);
+ 
+         if (is3D && mips > 1) {
+             if (isDepthStencil || sampleCount > 1 ||
+@@ -16327,26 +16334,16 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+             totalBytes = tiled.total_bo_bytes;
+             align = 4096ULL;
+         } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+-            NmA740Ubwc4Layout ubwc{};
+-            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                             1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
+-                return NO;
+-            }
+             layout = NM_LAYOUT_UBWC_4;
+-            pitch = ubwc.pixel_pitch;
+-            layerSizeBytes = (uint32_t)ubwc.total_bo_bytes;
+-            totalBytes = ubwc.total_bo_bytes;
++            pitch = preUbwc.pixel_pitch;
++            layerSizeBytes = (uint32_t)preUbwc.total_bo_bytes;
++            totalBytes = preUbwc.total_bo_bytes;
+             align = 4096ULL;
+         } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+-            NmA740Tiled63Layout tiled{};
+-            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                               1u, 1u, &tiled) != NM_EMIT_OK) {
+-                return NO;
+-            }
+             layout = NM_LAYOUT_TILED_6_3;
+-            pitch = tiled.pixel_pitch;
+-            layerSizeBytes = tiled.layer_size;
+-            totalBytes = tiled.total_bo_bytes;
++            pitch = preTiled.pixel_pitch;
++            layerSizeBytes = preTiled.layer_size;
++            totalBytes = preTiled.total_bo_bytes;
+             align = 4096ULL;
+         } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
+             if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -36789,19 +36786,14 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+         }
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+-    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
++    NmA740Ubwc4Layout preUbwc{};
++    NmA740Tiled63Layout preTiled{};
++    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(
++        desc, fmt, sampleCount, mips, is3D, slices, chipId, &preUbwc, &preTiled);
+     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+-        NmA740Ubwc4Layout ubwc{};
+-        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                         1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
+-            return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
+-        }
++        return MTLSizeAndAlign{ (NSUInteger)preUbwc.total_bo_bytes, 4096u };
+     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           1u, 1u, &tiled) == NM_EMIT_OK) {
+-            return MTLSizeAndAlign{ (NSUInteger)tiled.total_bo_bytes, 4096u };
+-        }
++        return MTLSizeAndAlign{ (NSUInteger)preTiled.total_bo_bytes, 4096u };
+     }
+     if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
+         NmV2LinearMipLayout ml{};
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index ea6a0f4..11371e7 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1565,16 +1565,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     /// `byte_offset` to `0xFF` (uncompressed), cleaning CPU dcache when owned BOs are not
+     /// hardware I/O coherent. Writes strictly the flag plane inside
+     /// `[byte_offset, byte_offset + size_bytes)` and leaves adjacent/pixel bytes intact.
+-    pub fn validate_ubwc_flag_plane_at_offset(
++    pub fn validate_ubwc_flag_plane_ptr_at_offset(
+         &self,
+         token: NmResourceToken,
+         byte_offset: u64,
+         size_bytes: u64,
+-        width: u32,
+-        height: u32,
+-        pixel_format: u16,
+-        sample_count: u32,
+-        stride_bytes: u32,
++        flag_total_bytes: u64,
+     ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+         let bo = self
+             .bos
+@@ -1586,20 +1582,6 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 "init_ubwc_flag_plane_at_offset requires live owned BO",
+             ));
+         }
+-        let eff_samples = if sample_count == 0 { 1 } else { sample_count };
+-        let Some(u) = metal_plan::compute_ubwc4_layout(
+-            width,
+-            height,
+-            pixel_format,
+-            eff_samples,
+-            1,
+-            1,
+-        )
+-        .filter(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes) else {
+-            return Err(XnuAdrenoError::InvalidArgument(
+-                "init_ubwc_flag_plane_at_offset layout mismatch",
+-            ));
+-        };
+         let Some(end) = byte_offset.checked_add(size_bytes) else {
+             return Err(XnuAdrenoError::InvalidArgument(
+                 "init_ubwc_flag_plane_at_offset range overflow",
+@@ -1615,7 +1597,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 "init_ubwc_flag_plane_at_offset BO has no CPU mapping",
+             ));
+         };
+-        let flag_len = (u.flag_total_bytes as usize).min(size_bytes as usize);
++        let flag_len = (flag_total_bytes as usize).min(size_bytes as usize);
+         let sub_ptr = if !ptr.is_null() && flag_len > 0 {
+             unsafe { ptr.add(byte_offset as usize) }
+         } else {
+@@ -1624,6 +1606,39 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         Ok((sub_ptr, flag_len))
+     }
+ 
++    pub fn validate_ubwc_flag_plane_at_offset(
++        &self,
++        token: NmResourceToken,
++        byte_offset: u64,
++        size_bytes: u64,
++        width: u32,
++        height: u32,
++        pixel_format: u16,
++        sample_count: u32,
++        stride_bytes: u32,
++    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
++        let eff_samples = if sample_count == 0 { 1 } else { sample_count };
++        let Some(u) = metal_plan::compute_ubwc4_layout(
++            width,
++            height,
++            pixel_format,
++            eff_samples,
++            1,
++            1,
++        )
++        .filter(|u| u.pixel_pitch == stride_bytes && size_bytes >= u.total_bo_bytes) else {
++            return Err(XnuAdrenoError::InvalidArgument(
++                "init_ubwc_flag_plane_at_offset layout mismatch",
++            ));
++        };
++        self.validate_ubwc_flag_plane_ptr_at_offset(
++            token,
++            byte_offset,
++            size_bytes,
++            u.flag_total_bytes,
++        )
++    }
++
+     pub fn init_ubwc_flag_plane_at_offset(
+         &mut self,
+         token: NmResourceToken,
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index fe20b90..b8ff1a5 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -470,7 +470,7 @@ pub struct ResourceRegistry {
+     address_space_generation: u64,
+     limits: MemoryLimits,
+     resources: FxHashMap<u64, ManagedResource>,
+-    heap_children: FxHashMap<u64, Vec<u64>>,
++    heap_children: FxHashMap<u64, Vec<(u64, u32, u64, u64)>>,
+     pending_retire_records: VecDeque<NmRetireRecord>,
+     descriptors: BindlessDescriptorPool,
+     retired_total: u64,
+@@ -671,7 +671,7 @@ impl ResourceRegistry {
+             self.heap_children
+                 .entry(hr.heap_token.id)
+                 .or_default()
+-                .push(token.id);
++                .push((token.id, hr.heap_token.generation, hr.offset, hr.size));
+         }
+         self.resources.insert(
+             token.id,
+@@ -736,48 +736,88 @@ impl ResourceRegistry {
+         height: u32,
+         stride_bytes: u32,
+     ) -> Result<NmResourceToken, ResourceError> {
+-        let heap = self
+-            .resources
+-            .get(&heap_token.id)
+-            .ok_or(ResourceError::ParentNotLive(heap_token))?
+-            .clone();
+-        if heap.descriptor.token != heap_token || heap.state != ResourceLifecycleState::Live {
++        self.create_heap_subresource_prevalidated(
++            heap_token,
++            sub_token,
++            offset,
++            size_bytes,
++            align_bytes,
++            layout,
++            pixel_format,
++            width,
++            height,
++            stride_bytes,
++            None,
++        )
++    }
++
++    pub fn create_heap_subresource_prevalidated(
++        &mut self,
++        heap_token: NmResourceToken,
++        sub_token: NmResourceToken,
++        offset: u64,
++        size_bytes: u64,
++        align_bytes: u32,
++        layout: ImageLayout,
++        pixel_format: u16,
++        width: u32,
++        height: u32,
++        stride_bytes: u32,
++        prevalidated_ubwc: Option<&crate::layout::Ubwc4Layout>,
++    ) -> Result<NmResourceToken, ResourceError> {
++        let (heap_desc_token, heap_state, heap_gpu_addr, heap_visibility) = {
++            let heap = self
++                .resources
++                .get(&heap_token.id)
++                .ok_or(ResourceError::ParentNotLive(heap_token))?;
++            (
++                heap.descriptor.token,
++                heap.state,
++                heap.descriptor.gpu_addr,
++                heap.descriptor.visibility,
++            )
++        };
++        if heap_desc_token != heap_token || heap_state != ResourceLifecycleState::Live {
+             return Err(ResourceError::ParentNotLive(heap_token));
+         }
+         if align_bytes == 0 || !align_bytes.is_power_of_two() || offset % u64::from(align_bytes) != 0 {
+             return Err(ResourceError::AlignmentInvalid { align: align_bytes });
+         }
+-        let va = heap
+-            .descriptor
+-            .gpu_addr
++        let va = heap_gpu_addr
+             .va
+             .checked_add(offset)
+             .ok_or(ResourceError::RangeOutOfBounds)?;
+         let end = offset
+             .checked_add(size_bytes)
+             .ok_or(ResourceError::RangeOutOfBounds)?;
+-        if end > heap.descriptor.gpu_addr.size_bytes {
++        if end > heap_gpu_addr.size_bytes {
+             return Err(ResourceError::RangeOutOfBounds);
+         }
+ 
+-        let mut vis = heap.descriptor.visibility;
++        let mut vis = heap_visibility;
+         vis.capability_flags |= visibility_flags::ALIASED_IN_HEAP;
+         if layout == ImageLayout::Ubwc4 {
+             if (vis.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+                 return Err(ResourceError::RangeOutOfBounds);
+             }
+-            let Some(ubwc) = crate::layout::compute_ubwc4_layout(
+-                width,
+-                height,
+-                pixel_format,
+-                1,
+-                1,
+-                1,
+-            ) else {
+-                return Err(ResourceError::RangeOutOfBounds);
+-            };
+-            if ubwc.pixel_pitch != stride_bytes || size_bytes < ubwc.total_bo_bytes {
+-                return Err(ResourceError::RangeOutOfBounds);
++            if let Some(ubwc) = prevalidated_ubwc {
++                if ubwc.pixel_pitch != stride_bytes || size_bytes < ubwc.total_bo_bytes {
++                    return Err(ResourceError::RangeOutOfBounds);
++                }
++            } else {
++                let Some(ubwc) = crate::layout::compute_ubwc4_layout(
++                    width,
++                    height,
++                    pixel_format,
++                    1,
++                    1,
++                    1,
++                ) else {
++                    return Err(ResourceError::RangeOutOfBounds);
++                };
++                if ubwc.pixel_pitch != stride_bytes || size_bytes < ubwc.total_bo_bytes {
++                    return Err(ResourceError::RangeOutOfBounds);
++                }
+             }
+             vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+             vis.capability_flags &= !visibility_flags::SCANOUT_COMPATIBLE;
+@@ -790,7 +830,7 @@ impl ResourceRegistry {
+                 address_space_generation: self.address_space_generation,
+                 size_bytes,
+                 align_bytes,
+-                flags: heap.descriptor.gpu_addr.flags,
++                flags: heap_gpu_addr.flags,
+             },
+             visibility: vis,
+             layout: layout as u16,
+@@ -819,16 +859,18 @@ impl ResourceRegistry {
+         let Some(children) = self.heap_children.get(&heap_token.id) else {
+             return false;
+         };
+-        let query = HeapSubRange {
+-            heap_token,
+-            offset,
+-            size,
+-        };
+-        children.iter().any(|id| {
+-            self.resources
+-                .get(id)
+-                .and_then(|r| r.effective_heap_range)
+-                .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
++        let q_end = offset.checked_add(size);
++        children.iter().any(|&(_, hgen, off, sz)| {
++            if hgen != heap_token.generation {
++                return false;
++            }
++            let Some(b_end) = q_end else {
++                return true;
++            };
++            let Some(a_end) = off.checked_add(sz) else {
++                return true;
++            };
++            off < b_end && offset < a_end
+         })
+     }
+ 
+@@ -844,7 +886,7 @@ impl ResourceRegistry {
+             self.heap_children.remove(&removed.descriptor.token.id);
+         } else if let Some(hr) = removed.effective_heap_range {
+             if let Some(children) = self.heap_children.get_mut(&hr.heap_token.id) {
+-                if let Some(pos) = children.iter().position(|&cid| cid == id) {
++                if let Some(pos) = children.iter().position(|&(cid, _, _, _)| cid == id) {
+                     children.swap_remove(pos);
+                 }
+                 if children.is_empty() {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ed62807..2f14774 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -551,12 +551,44 @@ fn ex_root_key(tok: NmResourceToken) -> ExRootKey {
+     (tok.id, tok.generation, tok.kind, tok.flags)
+ }
+ 
++struct CachedHeapMeta {
++    token: NmResourceToken,
++    gpu_va: u64,
++    size_bytes: u64,
++    visibility: NmVisibilityContract,
++    is_imported: bool,
++    cpu_ptr: Option<(usize, usize)>,
++    live_ranges: Vec<(u64, u64, u64)>,
++}
++
++struct PendingHeapSuballoc {
++    heap_tok: NmResourceToken,
++    root_tok: NmResourceToken,
++    sub_tok: NmResourceToken,
++    byte_offset: u64,
++    size_bytes: u64,
++    eff_align: u32,
++    img_layout: ImageLayout,
++    pixel_format: u16,
++    width: u32,
++    height: u32,
++    stride_bytes: u32,
++    ubwc: Option<metal_plan::Ubwc4Layout>,
++}
++
++#[derive(Default)]
++struct HeapSuballocState {
++    heaps: metal_plan::FxHashMap<u64, CachedHeapMeta>,
++    pending_suballocs: Vec<PendingHeapSuballoc>,
++}
++
+ struct DeviceInner {
+     backend: XnuAdrenoBackend<ActiveTransport>,
+     registry: ResourceRegistry,
+     lifecycle: BatchLifecycleManager,
+     cache: CacheOwnershipTracker,
+-    next_view_seq: u64,
++    heap_suballoc: Arc<Mutex<HeapSuballocState>>,
++    pending_heap_suballocs_nonempty: Arc<AtomicBool>,
+     last_submitted_fence: u64,
+     last_completed_fence: u64,
+     start_time: std::time::Instant,
+@@ -1016,9 +1048,13 @@ impl DeviceInner {
+         self.retry_pending_bo_frees();
+         self.drain_pending_lrz_bo_frees();
+         self.drain_pending_vsc_bo_frees();
++        let mut retired_view_roots: Vec<(u64, u64)> = Vec::new();
++        let mut retired_heap_ids: Vec<u64> = Vec::new();
+         for tok in retired_tokens {
+             if self.is_view_token(tok.id) {
+-                self.view_to_root.remove(&tok.id);
++                if let Some(root_tok) = self.view_to_root.remove(&tok.id) {
++                    retired_view_roots.push((root_tok.id, tok.id));
++                }
+                 self.tiled_sample_counts.remove(&tok.id);
+                 self.cache.remove(tok);
+                 let key = ex_root_key(tok);
+@@ -1034,6 +1070,9 @@ impl DeviceInner {
+                     None
+                 };
+                 if self.free_or_defer_bo(tok) {
++                    if tok.kind == ResourceKind::Heap as u16 {
++                        retired_heap_ids.push(tok.id);
++                    }
+                     if let Some((va, sz)) = freed_va {
+                         if va != 0 && sz > 0 {
+                             self.pending_lrz_invalidations.push((va, sz));
+@@ -1041,8 +1080,8 @@ impl DeviceInner {
+                     }
+                     self.tiled_sample_counts.remove(&tok.id);
+                     self.root_cpu_write_gen.remove(&tok.id);
+-                self.root_cleaned_cpu_gen.remove(&tok.id);
+-                self.root_dirty_byte_range.remove(&tok.id);
++                    self.root_cleaned_cpu_gen.remove(&tok.id);
++                    self.root_dirty_byte_range.remove(&tok.id);
+                     self.cache.remove(tok);
+                     let key = ex_root_key(tok);
+                     if self.pending_ex_roots.remove(&key) {
+@@ -1053,6 +1092,20 @@ impl DeviceInner {
+                 }
+             }
+         }
++        if (!retired_view_roots.is_empty() || !retired_heap_ids.is_empty())
++            && let Ok(mut hs) = self.heap_suballoc.lock()
++        {
++            for (root_id, sub_id) in retired_view_roots {
++                if let Some(hm) = hs.heaps.get_mut(&root_id) {
++                    if let Some(pos) = hm.live_ranges.iter().position(|&(sid, _, _)| sid == sub_id) {
++                        hm.live_ranges.swap_remove(pos);
++                    }
++                }
++            }
++            for hid in retired_heap_ids {
++                hs.heaps.remove(&hid);
++            }
++        }
+     }
+ 
+     /// 0-trap proactive retirement of GPU-completed fences via the RO shared status page so
+@@ -1190,6 +1243,12 @@ impl DeviceInner {
+         let bg = self.backend.address_space_generation();
+         if bg > self.registry.address_space_generation() {
+             self.retired_fence.store(0, Ordering::Release);
++            if let Ok(mut hs) = self.heap_suballoc.lock() {
++                hs.heaps.clear();
++                hs.pending_suballocs.clear();
++                self.pending_heap_suballocs_nonempty
++                    .store(false, Ordering::Release);
++            }
+             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
+             self.finish_retired_tokens(retired);
+             self.drain_retired_fence_bo_frees(true);
+@@ -1251,6 +1310,7 @@ pub struct NmV2Device {
+     device_id: u64,
+     chip_id: u32,
+     next_batch_id: AtomicU64,
++    next_view_seq: AtomicU64,
+     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
+     retired_fence: Arc<AtomicU64>,
+     /// Unlocked submit counter for throttling `/tmp/nm_prof_trigger_*` existence checks outside `d.inner`.
+@@ -1273,6 +1333,8 @@ pub struct NmV2Device {
+     pending_destroys_nonempty: AtomicBool,
+     pending_aliasables: Mutex<Vec<NmResourceToken>>,
+     pending_aliasables_nonempty: AtomicBool,
++    heap_suballoc: Arc<Mutex<HeapSuballocState>>,
++    pending_heap_suballocs_nonempty: Arc<AtomicBool>,
+     ready_to_free_nonempty: AtomicBool,
+     /// Immutable render PSO registry shared across batches created from this device.
+     pso_registry: Arc<std::sync::RwLock<RenderPsoRegistry>>,
+@@ -1286,11 +1348,60 @@ pub struct NmV2Device {
+ }
+ 
+ impl NmV2Device {
++    fn apply_pending_heap_suballocs(
++        &self,
++        g: &mut DeviceInner,
++        pending: Vec<PendingHeapSuballoc>,
++    ) {
++        for item in pending {
++            if g.registry
++                .create_heap_subresource_prevalidated(
++                    item.heap_tok,
++                    item.sub_tok,
++                    item.byte_offset,
++                    item.size_bytes,
++                    item.eff_align,
++                    item.img_layout,
++                    item.pixel_format,
++                    item.width,
++                    item.height,
++                    item.stride_bytes,
++                    item.ubwc.as_ref(),
++                )
++                .is_ok()
++            {
++                g.view_to_root.insert(item.sub_tok.id, item.root_tok);
++            }
++        }
++    }
++
++    fn drain_pending_heap_suballocs(&self, g: &mut DeviceInner) {
++        if !self
++            .pending_heap_suballocs_nonempty
++            .load(Ordering::Acquire)
++        {
++            return;
++        }
++        let pending = {
++            let Ok(mut hs) = self.heap_suballoc.lock() else {
++                return;
++            };
++            self.pending_heap_suballocs_nonempty
++                .store(false, Ordering::Release);
++            if hs.pending_suballocs.is_empty() {
++                return;
++            }
++            core::mem::take(&mut hs.pending_suballocs)
++        };
++        self.apply_pending_heap_suballocs(g, pending);
++    }
++
+     fn drain_pending_destroys(&self, g: &mut DeviceInner) {
+         self.drain_pending_destroys_opts(g, true);
+     }
+ 
+     fn drain_pending_aliasables(&self, g: &mut DeviceInner) {
++        self.drain_pending_heap_suballocs(g);
+         if !self.pending_aliasables_nonempty.load(Ordering::Acquire) {
+             return;
+         }
+@@ -1336,6 +1447,7 @@ impl NmV2Device {
+     }
+ 
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
++        self.drain_pending_heap_suballocs(g);
+         if !self.pending_cpu_writes_nonempty.load(Ordering::Acquire) {
+             return;
+         }
+@@ -1460,10 +1572,13 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
+     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
+     let retired_fence = Arc::new(AtomicU64::new(0));
++    let heap_suballoc = Arc::new(Mutex::new(HeapSuballocState::default()));
++    let pending_heap_suballocs_nonempty = Arc::new(AtomicBool::new(false));
+     let dev = Box::new(NmV2Device {
+         device_id,
+         chip_id,
+         next_batch_id: AtomicU64::new(1),
++        next_view_seq: AtomicU64::new(1),
+         retired_fence: Arc::clone(&retired_fence),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         prof_poll_seq: AtomicU64::new(0),
+@@ -1479,6 +1594,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         pending_destroys_nonempty: AtomicBool::new(false),
+         pending_aliasables: Mutex::new(Vec::with_capacity(64)),
+         pending_aliasables_nonempty: AtomicBool::new(false),
++        heap_suballoc: Arc::clone(&heap_suballoc),
++        pending_heap_suballocs_nonempty: Arc::clone(&pending_heap_suballocs_nonempty),
+         ready_to_free_nonempty: AtomicBool::new(false),
+         pso_registry: Arc::new(std::sync::RwLock::new(RenderPsoRegistry::default())),
+         batch_pools: Arc::clone(&batch_pools),
+@@ -1489,7 +1606,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             registry,
+             lifecycle: BatchLifecycleManager::new(DESKTOP_MAX_INFLIGHT_BATCHES),
+             cache: CacheOwnershipTracker::default(),
+-            next_view_seq: 1,
++            heap_suballoc,
++            pending_heap_suballocs_nonempty,
+             last_submitted_fence: 0,
+             last_completed_fence: 0,
+             start_time: std::time::Instant::now(),
+@@ -2330,9 +2448,24 @@ fn resource_alloc_impl(
+     } else if req.kind == ResourceKind::Texture2D as u16 || pixel_format != 0 {
+         g.telemetry.linear_alloc_count = g.telemetry.linear_alloc_count.saturating_add(1);
+     }
+-    let cpu_ptr = g
+-        .backend
+-        .bo_cpu_ptr(desc.token)
++    let cpu_info = g.backend.bo_cpu_ptr(desc.token);
++    if desc.token.kind == ResourceKind::Heap as u16
++        && let Ok(mut hs) = d.heap_suballoc.lock()
++    {
++        hs.heaps.insert(
++            desc.token.id,
++            CachedHeapMeta {
++                token: desc.token,
++                gpu_va: desc.gpu_addr.va,
++                size_bytes: desc.gpu_addr.size_bytes,
++                visibility: desc.visibility,
++                is_imported: host_import_addr != 0,
++                cpu_ptr: cpu_info.map(|(p, sz)| (p as usize, sz)),
++                live_ranges: Vec::new(),
++            },
++        );
++    }
++    let cpu_ptr = cpu_info
+         .map(|(p, _)| p.cast::<c_void>())
+         .unwrap_or(core::ptr::null_mut());
+     if !out_gpu_access_mask.is_null() {
+@@ -2491,6 +2624,7 @@ fn resource_create_view_impl(
+     let Ok(mut g) = d.inner.lock() else {
+         return NM_V2_ERR_FAULT;
+     };
++    d.drain_pending_heap_suballocs(&mut g);
+     g.last_error.clear();
+     let parent_tok = token_from_raw(parent_id, parent_gen, parent_kind, parent_flags);
+     let parent_desc = match g.registry.get_live(parent_tok) {
+@@ -2641,8 +2775,7 @@ fn resource_create_view_impl(
+         })
+         .unwrap_or(core::ptr::null_mut());
+ 
+-    let seq = g.next_view_seq;
+-    g.next_view_seq += 1;
++    let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
+     let view_tok = NmResourceToken {
+         id: VIEW_TOKEN_TAG | seq,
+         generation: parent_desc.token.generation,
+@@ -2873,24 +3006,35 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+         let timing = res_kind != 0
+             && res_kind != (ResourceKind::Buffer as u16)
+             && HEAP_TEX_TIMING_ENABLED.load(Ordering::Relaxed);
++        let pre_ubwc = if img_layout == ImageLayout::Ubwc4 {
++            metal_plan::compute_ubwc4_layout(width, height, pixel_format, 1, 1, 1)
++        } else {
++            None
++        };
++        let heap_tok = token_from_raw(heap_id, heap_gen, heap_kind, heap_flags);
++        let sub_kind = if res_kind == 0 {
++            ResourceKind::Buffer as u16
++        } else {
++            res_kind
++        };
+         let d = unsafe { &*dev };
+-        let (sub_tok, sub_va, sub_cpu_ptr, coherency_mode, ubwc_init_work) = {
+-            struct InLockTimer(Option<std::time::Instant>);
+-            impl Drop for InLockTimer {
+-                fn drop(&mut self) {
+-                    if let Some(t0) = self.0 {
+-                        let ns = std::time::Instant::now()
+-                            .saturating_duration_since(t0)
+-                            .as_nanos() as u64;
+-                        HEAP_TEX_TIMING_IN_LOCK_NS.fetch_add(ns, Ordering::Relaxed);
+-                    }
++
++        struct InLockTimer(Option<std::time::Instant>);
++        impl Drop for InLockTimer {
++            fn drop(&mut self) {
++                if let Some(t0) = self.0 {
++                    let ns = std::time::Instant::now()
++                        .saturating_duration_since(t0)
++                        .as_nanos() as u64;
++                    HEAP_TEX_TIMING_IN_LOCK_NS.fetch_add(ns, Ordering::Relaxed);
+                 }
+             }
++        }
++
++        let finish_with_inner = |mut g: std::sync::MutexGuard<'_, DeviceInner>,
++                                 t_lock0: Option<std::time::Instant>|
++         -> Result<(NmResourceToken, u64, *mut c_void, u32, Option<(usize, usize)>), i32> {
+             let mut in_lock_timer = InLockTimer(None);
+-            let t_lock0 = if timing { Some(std::time::Instant::now()) } else { None };
+-            let Ok(mut g) = d.inner.lock() else {
+-                return NM_V2_ERR_FAULT;
+-            };
+             if let Some(t0) = t_lock0 {
+                 let t_in0 = std::time::Instant::now();
+                 let wait_ns = t_in0.saturating_duration_since(t0).as_nanos() as u64;
+@@ -2898,43 +3042,35 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+                 HEAP_TEX_TIMING_CALLS.fetch_add(1, Ordering::Relaxed);
+                 in_lock_timer.0 = Some(t_in0);
+             }
++            d.drain_pending_heap_suballocs(&mut g);
+             if d.pending_destroys_nonempty.load(Ordering::Acquire) {
+                 g.defer_bo_frees = true;
+                 d.drain_pending_destroys_opts(&mut g, false);
+                 g.defer_bo_frees = false;
+             }
+-            let heap_tok = token_from_raw(heap_id, heap_gen, heap_kind, heap_flags);
+-            let heap_desc = match g.registry.get_live(heap_tok) {
+-                Ok(r) => r.descriptor,
+-                Err(_) => return NM_V2_ERR_PLAN,
+-            };
++            let heap_desc = g.registry.get_live(heap_tok).map_err(|_| NM_V2_ERR_PLAN)?.descriptor;
+             let Some(sub_va) = heap_desc.gpu_addr.va.checked_add(byte_offset) else {
+-                return NM_V2_ERR_INVALID_ARG;
++                return Err(NM_V2_ERR_INVALID_ARG);
+             };
+             let Some(end_off) = byte_offset.checked_add(size_bytes) else {
+-                return NM_V2_ERR_INVALID_ARG;
++                return Err(NM_V2_ERR_INVALID_ARG);
+             };
+             if end_off > heap_desc.gpu_addr.size_bytes {
+-                return NM_V2_ERR_INVALID_ARG;
++                return Err(NM_V2_ERR_INVALID_ARG);
+             }
+ 
+-            let seq = g.next_view_seq;
+-            g.next_view_seq += 1;
++            let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
+             let sub_tok = NmResourceToken {
+                 id: VIEW_TOKEN_TAG | seq,
+                 generation: heap_desc.token.generation,
+-                kind: if res_kind == 0 {
+-                    ResourceKind::Buffer as u16
+-                } else {
+-                    res_kind
+-                },
++                kind: sub_kind,
+                 flags: 0,
+             };
+             let has_heap_overlap = img_layout == ImageLayout::Ubwc4
+                 && g.registry
+                     .heap_range_has_overlap(heap_tok, byte_offset, size_bytes);
+             if g.registry
+-                .create_heap_subresource(
++                .create_heap_subresource_prevalidated(
+                     heap_tok,
+                     sub_tok,
+                     byte_offset,
+@@ -2945,10 +3081,11 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+                     width,
+                     height,
+                     stride_bytes,
++                    pre_ubwc.as_ref(),
+                 )
+                 .is_err()
+             {
+-                return NM_V2_ERR_PLAN;
++                return Err(NM_V2_ERR_PLAN);
+             }
+ 
+             let root_tok = g.root_bo_token(heap_tok);
+@@ -2959,25 +3096,23 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+                 .unwrap_or(sub_va);
+             let total_off = sub_va.saturating_sub(root_va);
+             let ubwc_init_work = if img_layout == ImageLayout::Ubwc4 && !has_heap_overlap {
+-                g.backend
+-                    .validate_ubwc_flag_plane_at_offset(
+-                        root_tok,
+-                        total_off,
+-                        size_bytes,
+-                        width,
+-                        height,
+-                        pixel_format,
+-                        1,
+-                        stride_bytes,
+-                    )
+-                    .ok()
+-                    .and_then(|(ptr, flag_len)| {
+-                        if !ptr.is_null() && flag_len > 0 {
+-                            Some((ptr as usize, flag_len))
+-                        } else {
+-                            None
+-                        }
+-                    })
++                pre_ubwc.as_ref().and_then(|u| {
++                    g.backend
++                        .validate_ubwc_flag_plane_ptr_at_offset(
++                            root_tok,
++                            total_off,
++                            size_bytes,
++                            u.flag_total_bytes,
++                        )
++                        .ok()
++                        .and_then(|(ptr, flag_len)| {
++                            if !ptr.is_null() && flag_len > 0 {
++                                Some((ptr as usize, flag_len))
++                            } else {
++                                None
++                            }
++                        })
++                })
+             } else {
+                 None
+             };
+@@ -2994,14 +3129,162 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+                 })
+                 .unwrap_or(core::ptr::null_mut());
+             g.view_to_root.insert(sub_tok.id, root_tok);
+-            (
++            if let Ok(mut hs) = d.heap_suballoc.lock()
++                && let Some(hm) = hs.heaps.get_mut(&root_tok.id)
++                && hm.token == root_tok
++            {
++                hm.live_ranges.push((sub_tok.id, byte_offset, size_bytes));
++            }
++            Ok((
+                 sub_tok,
+                 sub_va,
+                 sub_cpu_ptr,
+                 heap_desc.visibility.coherency_mode,
+                 ubwc_init_work,
+-            )
++            ))
+         };
++
++        let t_lock0 = if timing { Some(std::time::Instant::now()) } else { None };
++        let (sub_tok, sub_va, sub_cpu_ptr, coherency_mode, ubwc_init_work) =
++            match d.inner.try_lock() {
++                Ok(g) => match finish_with_inner(g, t_lock0) {
++                    Ok(v) => v,
++                    Err(rc) => return rc,
++                },
++                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
++                Err(std::sync::TryLockError::WouldBlock) => {
++                    // Contended fast path: `d.inner` is busy (e.g. background `batch_commit_impl`);
++                    // allocate against the leaf-locked `heap_suballoc` cache & queue into
++                    // `pending_suballocs` without blocking on `d.inner`!
++                    enum ContendedOutcome {
++                        Done((NmResourceToken, u64, *mut c_void, u32, Option<(usize, usize)>)),
++                        Fallback,
++                    }
++                    let outcome = {
++                        let mut in_lock_timer = InLockTimer(None);
++                        let Ok(mut hs) = d.heap_suballoc.lock() else {
++                            return NM_V2_ERR_FAULT;
++                        };
++                        if let Some(t0) = t_lock0 {
++                            let t_in0 = std::time::Instant::now();
++                            let wait_ns = t_in0.saturating_duration_since(t0).as_nanos() as u64;
++                            HEAP_TEX_TIMING_LOCK_WAIT_NS.fetch_add(wait_ns, Ordering::Relaxed);
++                            HEAP_TEX_TIMING_CALLS.fetch_add(1, Ordering::Relaxed);
++                            in_lock_timer.0 = Some(t_in0);
++                        }
++                        if let Some(hm) = hs.heaps.get_mut(&heap_id).filter(|m| m.token == heap_tok) {
++                            let Some(sub_va) = hm.gpu_va.checked_add(byte_offset) else {
++                                return NM_V2_ERR_INVALID_ARG;
++                            };
++                            let Some(end_off) = byte_offset.checked_add(size_bytes) else {
++                                return NM_V2_ERR_INVALID_ARG;
++                            };
++                            if end_off > hm.size_bytes {
++                                return NM_V2_ERR_INVALID_ARG;
++                            }
++                            if img_layout == ImageLayout::Ubwc4 {
++                                if (hm.visibility.capability_flags
++                                    & native_metal_schema::visibility_flags::EXTERNAL_SHARED)
++                                    != 0
++                                {
++                                    return NM_V2_ERR_PLAN;
++                                }
++                                let Some(ref u) = pre_ubwc else {
++                                    return NM_V2_ERR_PLAN;
++                                };
++                                if u.pixel_pitch != stride_bytes || size_bytes < u.total_bo_bytes {
++                                    return NM_V2_ERR_PLAN;
++                                }
++                            }
++                            let has_heap_overlap = img_layout == ImageLayout::Ubwc4
++                                && hm.live_ranges.iter().any(|&(_, off, sz)| {
++                                    let Some(a_end) = off.checked_add(sz) else {
++                                        return true;
++                                    };
++                                    off < end_off && byte_offset < a_end
++                                });
++                            let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
++                            let sub_tok = NmResourceToken {
++                                id: VIEW_TOKEN_TAG | seq,
++                                generation: hm.token.generation,
++                                kind: sub_kind,
++                                flags: 0,
++                            };
++                            let off_usize = byte_offset as usize;
++                            let in_cpu_bounds = hm.cpu_ptr.and_then(|(base, sz)| {
++                                if off_usize.saturating_add(size_bytes as usize) <= sz {
++                                    Some((base, sz))
++                                } else {
++                                    None
++                                }
++                            });
++                            let sub_cpu_ptr = in_cpu_bounds
++                                .map(|(base, _)| unsafe {
++                                    (base as *mut u8).add(off_usize).cast::<c_void>()
++                                })
++                                .unwrap_or(core::ptr::null_mut());
++                            let ubwc_init_work = if img_layout == ImageLayout::Ubwc4
++                                && !has_heap_overlap
++                                && !hm.is_imported
++                            {
++                                pre_ubwc.as_ref().and_then(|u| {
++                                    in_cpu_bounds.and_then(|(base, _)| {
++                                        let flag_len =
++                                            (u.flag_total_bytes as usize).min(size_bytes as usize);
++                                        let ptr = base + off_usize;
++                                        if ptr != 0 && flag_len > 0 {
++                                            Some((ptr, flag_len))
++                                        } else {
++                                            None
++                                        }
++                                    })
++                                })
++                            } else {
++                                None
++                            };
++                            let coherency_mode = hm.visibility.coherency_mode;
++                            hm.live_ranges.push((sub_tok.id, byte_offset, size_bytes));
++                            hs.pending_suballocs.push(PendingHeapSuballoc {
++                                heap_tok,
++                                root_tok: heap_tok,
++                                sub_tok,
++                                byte_offset,
++                                size_bytes,
++                                eff_align,
++                                img_layout,
++                                pixel_format,
++                                width,
++                                height,
++                                stride_bytes,
++                                ubwc: pre_ubwc,
++                            });
++                            d.pending_heap_suballocs_nonempty
++                                .store(true, Ordering::Release);
++                            ContendedOutcome::Done((
++                                sub_tok,
++                                sub_va,
++                                sub_cpu_ptr,
++                                coherency_mode,
++                                ubwc_init_work,
++                            ))
++                        } else {
++                            ContendedOutcome::Fallback
++                        }
++                    };
++                    match outcome {
++                        ContendedOutcome::Done(v) => v,
++                        ContendedOutcome::Fallback => {
++                            let Ok(g) = d.inner.lock() else {
++                                return NM_V2_ERR_FAULT;
++                            };
++                            match finish_with_inner(g, t_lock0) {
++                                Ok(v) => v,
++                                Err(rc) => return rc,
++                            }
++                        }
++                    }
++                }
++            };
+         if let Some((ptr_addr, flag_len)) = ubwc_init_work {
+             let t_ub0 = if timing { Some(std::time::Instant::now()) } else { None };
+             unsafe {
+@@ -3184,7 +3467,21 @@ fn resource_destroy_locked(
+         return (NM_V2_OK, NM_V2_DESTROY_FREED);
+     }
+ 
+-    let _ = d;
++    if !is_view && tok.kind == ResourceKind::Heap as u16 {
++        let pending = {
++            if let Ok(mut hs) = d.heap_suballoc.lock() {
++                hs.heaps.remove(&token_id);
++                d.pending_heap_suballocs_nonempty
++                    .store(false, Ordering::Release);
++                core::mem::take(&mut hs.pending_suballocs)
++            } else {
++                Vec::new()
++            }
++        };
++        d.apply_pending_heap_suballocs(g, pending);
++    } else {
++        d.drain_pending_heap_suballocs(g);
++    }
+     match g.registry.request_destroy(tok) {
+         Ok(true) => {
+             // Zero active GPU leases -> immediately safe to retire!
+@@ -3196,7 +3493,15 @@ fn resource_destroy_locked(
+                 } else if g.pending_ex_roots.remove(&key) {
+                     g.retired_freed_ex_roots.insert(key);
+                 }
+-                g.view_to_root.remove(&token_id);
++                if let Some(root_tok) = g.view_to_root.remove(&token_id)
++                    && let Ok(mut hs) = d.heap_suballoc.lock()
++                    && let Some(hm) = hs.heaps.get_mut(&root_tok.id)
++                {
++                    if let Some(pos) = hm.live_ranges.iter().position(|&(sid, _, _)| sid == token_id)
++                    {
++                        hm.live_ranges.swap_remove(pos);
++                    }
++                }
+                 g.tiled_sample_counts.remove(&token_id);
+                 g.cache.remove(tok);
+                 (NM_V2_OK, NM_V2_DESTROY_FREED)
+@@ -3768,6 +4073,7 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        d.drain_pending_heap_suballocs(&mut g);
+         let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+         let root_tok = g.root_bo_token(tok);
+         if let Err(e) = g.backend.reset_ubwc_flag_plane(
+@@ -5902,9 +6208,10 @@ pub extern "C" fn nm_v2_batch_has_write_to(
+             return 0;
+         }
+         let d = unsafe { &*dev };
+-        let Ok(g) = d.inner.lock() else {
++        let Ok(mut g) = d.inner.lock() else {
+             return 0;
+         };
++        d.drain_pending_heap_suballocs(&mut g);
+         let target_root_id = g
+             .view_to_root
+             .get(&token_id)
+@@ -21995,4 +22302,186 @@ mod tests {
+         assert_eq!(nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags), NM_V2_OK);
+         nm_v2_device_destroy(dev);
+     }
++
++    #[test]
++    fn wave47b_contended_heap_alloc_ubwc_overlap_and_causal_drain() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        let u = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
++            .unwrap();
++        let heap_bytes = 262_144u64.max(u.total_bo_bytes * 4);
++        let mut heap = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Heap as u16,
++                heap_bytes,
++                4096,
++                PixelFormat::None as u16,
++                heap_bytes as u32,
++                1,
++                heap_bytes as u32,
++                0,
++                &mut heap,
++            ),
++            NM_V2_OK
++        );
++
++        nm_v2_enable_heap_tex_timing(1);
++        nm_v2_take_heap_tex_timing(
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
++
++        let sub_off = 4096u64;
++        let mut tex1 = NmV2ResourceInfo::default();
++        let mut tex2 = NmV2ResourceInfo::default();
++
++        // Hold `d.inner.lock()` across contended heap sub-allocations and make_aliasable!
++        {
++            let d = unsafe { &*dev };
++            let _held = d.inner.lock().unwrap();
++
++            assert_eq!(
++                nm_v2_resource_alloc_in_heap(
++                    dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                    ResourceKind::Texture2D as u16, sub_off, u.total_bo_bytes, 4096,
++                    PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                    128, 128, u.pixel_pitch, &mut tex1,
++                ),
++                NM_V2_OK
++            );
++            assert!(d.pending_heap_suballocs_nonempty.load(Ordering::Acquire));
++
++            // Write a sentinel into the initialized UBWC flag plane (must remain intact on overlap).
++            unsafe {
++                let p = tex1.cpu_ptr.cast::<u8>();
++                assert_eq!(*p, metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE);
++                *p = 0x5A;
++            }
++
++            // Overlapping sub-alloc while `d.inner` is still contended must see `live_ranges` overlap
++            // and skip UBWC flag wipe!
++            assert_eq!(
++                nm_v2_resource_alloc_in_heap(
++                    dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                    ResourceKind::Texture2D as u16, sub_off, u.total_bo_bytes, 4096,
++                    PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                    128, 128, u.pixel_pitch, &mut tex2,
++                ),
++                NM_V2_OK
++            );
++            unsafe {
++                assert_eq!(*tex2.cpu_ptr.cast::<u8>(), 0x5A);
++            }
++
++            // Contended make_aliasable also succeeds without blocking.
++            assert_eq!(
++                nm_v2_resource_make_aliasable(
++                    dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags,
++                ),
++                NM_V2_OK
++            );
++        }
++
++        let (mut calls, _, _, _, _, mut inits) = (0, 0, 0, 0, 0, 0);
++        nm_v2_take_heap_tex_timing(
++            &mut calls, core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), &mut inits,
++        );
++        assert_eq!(calls, 2);
++        assert_eq!(inits, 1, "only non-overlapping suballoc must init UBWC flags");
++        nm_v2_enable_heap_tex_timing(0);
++
++        // Causal drain checks: `is_aliasable` and commit on contended `tex2` succeed cleanly!
++        let mut aliasable = 0u32;
++        assert_eq!(
++            nm_v2_resource_is_aliasable(
++                dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags,
++                &mut aliasable,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(aliasable, 1);
++
++        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++        let mut stream: Vec<u8> = Vec::new();
++        let ur = NmV2RStreamUseResource {
++            op: NM_V2_RSTREAM_USE_RESOURCE,
++            is_write: 0,
++            token_id: tex2.token_id,
++            token_gen: tex2.token_generation,
++            token_kind: tex2.token_kind,
++            token_flags: tex2.token_flags,
++        };
++        unsafe {
++            let bytes = core::slice::from_raw_parts(
++                (&ur as *const NmV2RStreamUseResource).cast::<u8>(),
++                core::mem::size_of::<NmV2RStreamUseResource>(),
++            );
++            stream.extend_from_slice(bytes);
++        }
++        unsafe {
++            assert_eq!(
++                nm_v2_batch_replay_render_stream(b, stream.as_ptr(), stream.len()),
++                NM_V2_OK
++            );
++        }
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++        nm_v2_batch_destroy(b);
++
++        // `tex1` had no leases so it retires immediately; `tex2` has an active GPU lease on `fence`
++        // so it must remain in `live_ranges` until `nm_v2_wait_fence` retires `fence`!
++        assert_eq!(nm_v2_resource_destroy(dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, tex2.token_id, tex2.token_generation, tex2.token_kind, tex2.token_flags), NM_V2_OK);
++        {
++            let d = unsafe { &*dev };
++            let hs = d.heap_suballoc.lock().unwrap();
++            assert_eq!(hs.heaps[&heap.token_id].live_ranges.len(), 1);
++            assert_eq!(hs.heaps[&heap.token_id].live_ranges[0].0, tex2.token_id);
++        }
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        {
++            let d = unsafe { &*dev };
++            let hs = d.heap_suballoc.lock().unwrap();
++            assert!(hs.heaps[&heap.token_id].live_ranges.is_empty());
++        }
++
++        // Queue another contended sub-alloc, then destroy heap directly and verify fail-closed cleanup.
++        let mut tex3 = NmV2ResourceInfo::default();
++        {
++            let d = unsafe { &*dev };
++            let _held = d.inner.lock().unwrap();
++            assert_eq!(
++                nm_v2_resource_alloc_in_heap(
++                    dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                    ResourceKind::Texture2D as u16, sub_off, u.total_bo_bytes, 4096,
++                    PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                    128, 128, u.pixel_pitch, &mut tex3,
++                ),
++                NM_V2_OK
++            );
++        }
++        assert_eq!(nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags), NM_V2_OK);
++        let mut tex_dead = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, sub_off, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex_dead,
++            ),
++            NM_V2_ERR_PLAN
++        );
++        assert_eq!(nm_v2_resource_destroy(dev, tex3.token_id, tex3.token_generation, tex3.token_kind, tex3.token_flags), NM_V2_OK);
++        assert_eq!(
++            nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags),
++            NM_V2_ERR_PLAN
++        );
++
++        nm_v2_device_destroy(dev);
++    }
+ }
