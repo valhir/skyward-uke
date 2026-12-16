@@ -1,0 +1,48 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Host unit tests (ASan + UBSan by default) for Xiaomi Pad 7 Pro (muyu) Adreno 735 KMD helpers.
+set -euo pipefail
+
+TESTS_DIR=$(cd "$(dirname "$0")" && pwd)
+GPU_DIR=$(cd "$TESTS_DIR/../.." && pwd)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+SAN_FLAGS=(-fsanitize=address,undefined -fno-omit-frame-pointer)
+if [[ ${1:-} == --no-sanitize ]]; then
+  SAN_FLAGS=()
+fi
+
+CXX=${CXX:-clang++}
+CC=${CC:-clang}
+WARN_FLAGS=(-Wall -Wextra -Werror)
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/package" \
+  "$TESTS_DIR/muyu_gpu_dcvs_host.cpp" -o "$TMP/muyu_gpu_dcvs_host"
+"$TMP/muyu_gpu_dcvs_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/macos" -I "$GPU_DIR/package" \
+  "$TESTS_DIR/muyu_thermal_host.cpp" -o "$TMP/muyu_thermal_host"
+"$TMP/muyu_thermal_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/macos" \
+  "$TESTS_DIR/muyu_rpmh_cmddb_host.cpp" -o "$TMP/muyu_rpmh_cmddb_host"
+"$TMP/muyu_rpmh_cmddb_host"
+
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
+  -c "$GPU_DIR/kits/AdrenoPM4/AdrenoPM4.c" -o "$TMP/AdrenoPM4.o"
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
+  "$TESTS_DIR/muyu_ifpc_pwrup_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPwrup.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoTimer.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoProfile.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPreempt.cpp" \
+  "$TMP/AdrenoPM4.o" \
+  -o "$TMP/muyu_ifpc_pwrup_host"
+"$TMP/muyu_ifpc_pwrup_host"

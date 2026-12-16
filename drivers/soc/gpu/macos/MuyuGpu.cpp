@@ -1130,9 +1130,9 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 {
     const unsigned limit = bootArg("muyu-gpu-metal-opens", 0);
     const IOReturn status = native_adreno_new_user_client(this, owningTask, securityID, type, properties, handler, limit);
-    static unsigned logged;
-    if (logged < 160) {
-        logged++;
+    static unsigned logged = 0;
+    if (__atomic_load_n(&logged, __ATOMIC_RELAXED) < 160u &&
+        __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 160u) {
         char name[20] = {};
         proc_selfname(name, sizeof name);
         uint64_t ns = 0;
@@ -1146,9 +1146,10 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 static void notePropertyRead(const char *key)
 {
     native_adreno_note_property_read(key);
-    static unsigned logged;
-    if (key && !strcmp(key, "MetalPluginName") && logged < 96) {
-        logged++;
+    static unsigned logged = 0;
+    if (key && !strcmp(key, "MetalPluginName") &&
+        __atomic_load_n(&logged, __ATOMIC_RELAXED) < 96u &&
+        __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 96u) {
         char name[20] = {};
         proc_selfname(name, sizeof name);
         IOLog("MuyuGpu: %s reads MetalPluginName\n", name);
