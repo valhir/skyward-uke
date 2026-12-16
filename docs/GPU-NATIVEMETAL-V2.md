@@ -6,7 +6,7 @@
 
 | 项目 | 旧栈 (`m2v + Turnip`) | 新栈 (`NativeMetal V2`) |
 | --- | --- | --- |
-| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`f562e69c...`, `14.16 MiB`) |
+| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`7b603205...`, `14.40 MiB`) |
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
@@ -20,7 +20,9 @@ Switching 前已创建完整可回滚备份：
 
 ## 2. 上游锁定与 Adreno 735 (`0x43030b00` / `FD735`) 适配摘要
 
-版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，补丁见 [0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch) 与 [0002-cap-vs-fs-constlen-256.patch](../userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch)：
+版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，全套 **35 个补丁**（`0001`–`0035`，冻结于 Wave 46，`nmv2-work/src` 提交 `ac32ba4 wave45-46 baseline`）按顺序定义在 [userland/native-metal-v2/patches/series](../userland/native-metal-v2/patches/series)，并由 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) 索引，与 `pins/native-metal-v2.lock.toml` 逐项、同序一致：
+- 基础适配补丁：[0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch) 与 [0002-cap-vs-fs-constlen-256.patch](../userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch)。
+- 性能与收尾补丁序列：`0003`–`0035`（覆盖 120 Hz、GMEM/SYSMEM、FB-fetch、DCVS/温控协同、PSO/DAG/UCHE、compact bindless 与 Wave 45–46 紧凑渲染流/切片直出）。
 - 上游主干：`UniXNU/NativeMetal` (`main` @ `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9`，PR #70-#73)
 - 芯片参数参考：`Allenwdk/NativeMetal` (`feat/a735-bringup` @ `d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d`)
 - Mesa 编译器与反汇编器：`85fda3b36405bcaea8bffc64aa4f2651dc90770d`（tree `b72ff1eb2138026ed6aba524770899faabf7d7c8`，包含 `FD735` 定义）
@@ -33,56 +35,50 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 - **KMD 兼容性**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 保留现有 ABI v2（Methods 1..18），`backend-xnu-adreno` 探测 Method 21/19 后平滑回退到传统 Method 5 `SUBMIT` 与 Method 6 `WAIT_FENCE`。`AGXAccelerator::start` 读取 `muyu-gpu-metal`（回退 `sheng-gpu-metal`，默认 `1`），当值为 `2` 时将 `MetalPluginName` 覆写为 `NativeAdrenoMetalV2`。
 - **Publish 标志**：`NativeAdrenoMetalV2.mm` 启动检查 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。
 
-## 3. 离线验证结果
+## 3. 离线验证结果（Wave 46 冻结基线实测）
 
-| 验证项 | 命令 / 范围 | 观测结果 |
+| 验证项 | 命令 / 范围 | 实际观测结果 |
 | --- | --- | --- |
-| Schema 契约校验 | `python3 tools/verify_schemas.py` | **PASS**（4 schemas、34 structs、0 padding；`schema_layout_test` ASan/UBSan + `native_metal_schema` 4 Rust 测试全绿） |
-| 修改 crate 严格 Rust | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` | **PASS**（75/75：4 + 49 + 22，含 `muyu_a735_device_info_must_match_exact_geometry`） |
-| 全工作区 Rust | `cargo test --workspace` | **PASS**（123/123：22 + 49 + 7 + 4 + 39 + 2；注：`-D warnings` 会在未改动的 `backend-linux-msm` / `native-metal-v2-ffi` 上游冗余告警处失败） |
-| C++ PM4 + Shim ASan/UBSan | `pm4_a740_test` + `compiler_shim_test` | **PASS**（含 `test_uke_a732_gmem`、`test_uke_msaa_clear_sysmem_fallback`；另注：`tools/run_cpp_tests.py` 与 `verify_rust_cpp_e2e.py` 的 `cffdump` 在 `full_rd`/`split_rd`/`sysmem_3d.rd`/`gmem_3d.rd` 全过，但脚本保留了上游 PR #73 前的旧 token 期望 `CACHE_FLUSH7` / A740 1x `RM6_BIN_RENDER_START` / `BLIT_EVENT_LOAD`） |
-| ObjC++ Host Runtime + Mesa AIR | `python3 tools/run_objc_tests.py --mesa-src ... --mesa-build ...` | **PASS**（`ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`） |
-| AIR -> NIR -> IR3 单元测试 | `test_air_v6_unit`（链接 Mesa `85fda3b3`） | `[PASS] muyu_a735_compiler_create_and_compile: chip=0x43030b00 ir3=128B`；另有 4 项 `UniXNU/NativeMetal` `aaaa1f9b` 上游陈旧断言（`v10` / `pr71` 期望 `v25`/`v34` 实为 `v35`、`r8b` 16M vs 64M 上限、`fc-harvest`） |
-| KMD 主机测试 | `gpu_preset_host.cpp`（ASan/UBSan） | **PASS**（`gpu_preset_host: all passed (25 checks)`；注：`drivers/soc/gpu/include/tests/run.sh` 在既有 `spmi_lock_host.cpp` 缺失 `PianoWifi/SpmiObserver.h` 处失败） |
-| `arm64e` PAC 与零 Vulkan 审计 | `rust-pac-rewrite.py --audit-only`、`file`、`otool -L`、`nm -u`、`codesign -d --verbose=4` | **PASS**：`50 jump-table br preserved, 55 tail-call br + 593 blr`；`Mach-O 64-bit bundle arm64e`；零 Vulkan/Turnip/m2v/Homebrew 依赖；`Page size=4096`；`CDHash=d4cc3a7468ec8387c5d8b9f3c64ff8e8bfac052d` |
-| 补丁净合入验证 | `git apply --check` @ `aaaa1f9b` 独立 worktree | **PASS** |
+| Schema 契约校验 | `python3 tools/verify_schemas.py` | **FAIL (exit 1)**：4 个 schema（34 structs，0 implicit padding）与 C++ `schema_layout_test`（ASan/UBSan）**PASS**，但在后续 `gcc -std=c11 -Werror` 头检查报错 `schema/include/native_metal/command_batch.h:888:11: error: unknown type name 'bool'` |
+| 修改 crate 严格 Rust | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` | **PASS**（`4 + 67 + 25 = 96/96` 全过，0 告警，含 `muyu_a735_device_info_must_match_exact_geometry`） |
+| Rust FFI (`host-mock`) | `cargo test -p native-metal-v2-ffi --features host-mock -- --test-threads=1` | **PASS**（`47/47`，含 `wave46_compact_render_stream_parity_with_legacy_stream`） |
+| C++ PM4 + Shim ASan/UBSan | `tools/run_cpp_tests.py` / `pm4_a740_test` + `compiler_shim_test` | **`pm4_a740_test` PASS**（ASan/UBSan clean，默认及 `NATIVE_METAL_DISABLE_SYSMEM_R3D_CLEAR=1`、`NATIVE_METAL_DISABLE_FAST_SYNC=1` 均通过）与 **`compiler_shim_test` PASS**（ASan/UBSan clean）；但 `run_cpp_tests.py` 因缺失可选 Linux `cffdump` 返回 exit 1（跳过 `run_compiler_shim_tests`），直接运行 `run_compiler_shim_tests` 时 `c11_cabi_check.c` 同样命中 `command_batch.h:888` `bool` 编译失败 |
+| ObjC++ Host Runtime | `python3 tools/run_objc_tests.py` | **FAIL (exit 1)**：`NativeAdrenoMetalV2.mm:12079..12123` 因 `-Werror,-Wignored-qualifiers`（`ARC __unsafe_unretained` 返回值修饰符）中止；附加 `-Wno-ignored-qualifiers -Wno-unused-function` 链接 `mesa-host` 编译运行则 `ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED` |
+| KMD 主机测试 | `muyu_thermal_host.cpp` + `muyu_gpu_dcvs_host.cpp`（ASan/UBSan） | **PASS**（`muyu_thermal_host: ALL PASSED`、`muyu_gpu_dcvs_host: ALL PASSED`） |
+| `arm64e` PAC 与签名审计 | `build-native-metal-v2.py`、`rust-pac-rewrite.py --audit-only`、`codesign -d --verbose=4` | **PASS**：`AUDIT PASS: 50 jump-table br preserved, 55 tail-call br + 598 blr routed through PAC trampolines`；`Mach-O 64-bit bundle arm64e`；仅依赖系统框架与 `/usr/lib/libz.1.dylib`；`Page size=4096`；`CDHash=e185fb4fbd0a328880bf36aacc37357cf27bdbed` |
+| 35 补丁全序列净合入验证 | `git apply --check && git apply`（`0001..0035` @ 干净 `aaaa1f9b` 临时 worktree） | **PASS**：`35/35` 补丁顺序净合入，且 `diff -rq --exclude=.git --exclude=target` 与 `nmv2-work/src`（`ac32ba4`）仅差 `tools/__pycache__` |
 
-## 4. 构建产物与打包说明（`/Users/yujiale/muyu-build/native-metal-v2/`）
+## 4. 构建产物与当前部署状态（`/Users/yujiale/muyu-build/native-metal-v2/`）
 
-`tools/boot-build-kc.py` 对单次 `fastboot boot` 临时 RAM 镜像强制限制在 `240 MiB`（`251,658,240` 字节）以内。双 bundle 种子（`143,494,624` B）与新版持久 KC（`112,820,224` B）合并会超出该上限，因此同时产出了两份数据种子：
-- **`scratch-data-nmv2.img`**：保留 `NativeAdrenoMetal.bundle` + `NativeAdrenoMetalV2.bundle` + `NativeAdrenoMetalV2.publish`，供后续 **ESP `BOOT.BIN` / UFS** 双轨持久化部署与 `muyu-gpu-metal=1/2` 热切换使用。
-- **`scratch-data-nmv2-ram.img`**：通过 `--remove-bundle NativeAdrenoMetal.bundle` 裁掉旧 bundle，仅供受 `240 MiB` 约束的单次易失 `fastboot boot` RAM 镜像装载；tablet 上原有持久化分区中的 `NativeAdrenoMetal.bundle` 未受任何影响。
+- **当前启动方式**：**仅使用易失性 RAM 启动镜像**通过 `fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img`（携带 `muyu-gpu-metal=2 data-persist=2 data-store-flatten=0 piano-reset-after=240`）引导，**尚未持久化刷写到 ESP `BOOT.BIN` 或平板 UFS 分区**。平板持久化分区中的原有内容未受影响。
+- `boot-native-metal-v2-ram.img` 受单次 `fastboot boot` 240 MiB 上限约束，`scratch-data-nmv2-ram.img` 基于干净底包仅注入 `NativeAdrenoMetalV2.bundle` 与 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。
 
 | 文件 | 大小 (B) | SHA-256 |
 | --- | ---: | --- |
-| `boot-native-metal-v2-ram.img` | 245,620,736 | `130033cb96a8ba15ad237c09c31501e21a33bf99da0c47ba089b5c90afbf7fbb` |
-| `kernelcollection-persistent.bin` | 112,820,224 | `62424cffc7079011b6ceee4893c88d412e6412ed1c6dac9c28206a425906cb7e` |
-| `scratch-data-nmv2-ram.img` | 128,642,512 | `2c11764d4a78df72b84f7c5d5b98d44fd00e64b419dce7e3b80ab8648dab1710` |
-| `scratch-data-nmv2.img`（双 bundle） | 143,494,624 | `6c170ec83a0291cf2905f5815907ef207d906b85f41fe835d93dabf10da61b4f` |
-| `apple-gpu-nmv2.trustcache` | 451,492 | `80d267bbf12c373f4c9123e5b90d5efc4de7c5e68496524a4aa84bd7e9a8ad06` |
+| `boot-native-metal-v2-ram.img` | 174,571,520 | `b680c3f5a8c0340ce1af183a52555c39748e4d4ce55e0e2191525d11871765a9` |
+| `kernelcollection-persistent.bin` | 112,820,224 | `8ae96b9aaa5d0ccc615a6596f18bdca3e1b548f6e4450e0e4e717e3bed17ffc5` |
+| `scratch-data-nmv2-ram.img` | 57,592,752 | `cdfddb771350bbcf8b4fe8a070729720692b5f502870d441c825eb9ddfcd2def` |
+| `apple-gpu-nmv2.trustcache` | 451,316 | `85bc93e50d534499e81bfd5b5800ac119f7c3afaca6a125f7d73624aca5307f2` |
 | `muyu.fd` | 3,145,728 | `95ee72818af751b9b2d546af2aaadc8b5f6f72a030306cedad4ee508d508929a` |
-| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 14,851,584 | `f562e69cc25a41b3aabd78c2272a57d995695ddd4280de24ab1465f38882832e` |
+| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 15,099,216 | `7b60320579d118acba4cf29e870dbf4bd996b53edae7d084ab270a9a6278ce17` |
 
-## 5. 真机验证结果（易失性 RAM 启动 `gpu-nmv2-01..07`）
+## 5. 真机验证记录与日志边界
 
-在平板 `117cdd7a`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测：
-- **问题定位（`gpu-nmv2-01..05`）**：初版真机启动中 `WindowServer` 于 `nm_air_compile` 阶段触发 `SIGABRT`；通过帧指针与 `QuartzCore` `abort_with_payload` 负载反汇编定位为 `fixed_vert_lph_gen` + `fixed_frag_lph_cpf`（`spec=PBGRA_Xghfc`）触发 `nm_air_link_vs_fs` 返回 `-13`（`20 + 512 = 532 > 512`）。合入 `0002-cap-vs-fs-constlen-256.patch` 后，`fixed_frag_lph_cpf` 收敛至 `constlen=256`、`pvt=0`、合并常量 `276 <= 512` 且链接返回 `NM_AIR_OK`。
-- **桌面点亮与运行遥测（`gpu-nmv2-07`，180 s RAM 启动，`avail=8 running=7`）**：
-  - `NativeRamBlock: Data is volatile this boot (state 7, data-persist=2)`（UFS 分区未修改）。
-  - `MuyuGpu: AGXAccelerator started on NativeAdrenoGpu (MetalPluginName NativeAdrenoMetalV2, track=2)`。
-  - `WindowServer`（`31555 ms`）零崩溃、`AMFI: Denying core dump` 为 `0` 次、全周期 `F0` 零 GPU Fault。
-  - `NativeGopDisplay: first frame (swap 1); boot console released from the screen (at 58563 ms)`；累计 `751` 次 swap 提交、`747` 帧显示、`746` 次零拷贝直翻（`&BGA` plane 0）、`0` 丢帧、`0` 卡顿，早期桌面合成峰值速率 `at most 66 frames in a second`（`44..66 fps`）。
-  - 累计 `5,402+` 次 GPU 提交（`q5402`，fence `f151f`），共 `19` 个 macOS 用户态客户端正常使用 Metal V2：`WindowServer`、`Installer Progress`、`MenuBarAgent`、`NotificationCenter`、`Assistive Control`、`iconservicesagent`、`ControlCenter`、`AccessibilityVisual`、`Siri AI`、`Finder`、`loginwindow`、`TextInputMenuAgent`、`CursorUIViewService`、`WallpaperAerialsExt`、`VTDecoderXPCService`、`avconferenced`、`com.apple.dock.extr`、`TextInputSwitcher`、`System Information`。
+在平板 `117cdd7a`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测（注：原始 `DBGC` 设备日志保存于对话与本地转储目录，未纳入本 Git 仓库）：
+- 早期 `gpu-nmv2-01..07` 阶段已通过 `0002-cap-vs-fs-constlen-256.patch` 解决 `fixed_frag_lph_cpf` 常量超限（`532 > 512`）并实现桌面点亮（`19` 个用户态客户端运行、零 `AMFI` 崩溃、零 GPU Fault）。
+- Wave 46 冻结镜像在本次 `fastboot boot`（`boot-native-metal-v2-ram.img`、`b680c3f5...`）提取的 NVRAM `DBGC` 中：零崩溃 / 零挂起，`42.4 s` 打开 `AGXAccelerator type=0x4147 -> 0`，`72.7 s` 输出首帧；活跃窗帧间隔 `p50 = 8.50 ms`（120 Hz），`soc` 峰值 `89.2°C` 时仅触发 CPU 平滑降频（`gpuCap=0` / `tcap=0`）。
 
-## 6. 上机试跑与回退命令
+## 6. 上机试跑与完整回退路径
 
-临时 RAM 启动验证（零写入 UFS，携带 `muyu-gpu-metal=2 data-persist=2 data-store-flatten=0 piano-reset-after=300`）：
+临时 RAM 启动验证（零写入 UFS）：
 
 ```bash
 fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img
 ```
 
-回退方式：
-1. **断电/超时重启**：`300 s` 看门狗触发或正常重启后直接回到平板当前状态（未改写任何持久化分区）。
-2. **切回 `m2v + Turnip` 临时启动**：`fastboot boot /Users/yujiale/muyu-build/metal-drag.VEm4Xx/boot-persistent.img`（默认 `muyu-gpu-metal=1`）。
-3. **代码仓回退**：`git checkout backup/m2v-turnip-20261214` 或从 `/Users/yujiale/muyu-build/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle` 恢复。
+回退路径：
+1. **设备易失启动回退（断电/超时重启）**：因未刷写 ESP `BOOT.BIN` 或 UFS 分区，触发 `piano-reset-after=240` 看门狗或重启后设备即回到既有持久化系统状态。
+2. **Git 标签 / 分支回退**：
+   - `git checkout backup/pre-nativemetal-v2-20261214`（tag `52c791f568fb4d88ed1684fb1730e9ad5a787efb`）
+   - `git checkout backup/m2v-turnip-20261214`（分支 `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`）
+3. **离线 Git Bundle 恢复**：从 `/Users/yujiale/muyu-build/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle` 克隆或解包恢复。
