@@ -1,0 +1,55 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4274,10 +4274,10 @@
+                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
+                             if (!pre_vsc_fb_guard_disabled()) {
+                                 const bool is_a732_compact_gmem = (limits.chip_id == NM_ADRENO732_CHIP_ID);
+-                                const uint32_t fb_max_tiles = is_a732_compact_gmem ? 16u : 4u;
+-                                const uint32_t fb_max_draws = is_a732_compact_gmem ? 12u : 4u;
+-                                const uint32_t fb_max_barriers = is_a732_compact_gmem ? 4u : 2u;
+-                                const uint64_t fb_max_barrier_tiles = is_a732_compact_gmem ? 32ULL : 12ULL;
++                                const uint32_t fb_max_tiles = is_a732_compact_gmem ? 8u : 4u;
++                                const uint32_t fb_max_draws = is_a732_compact_gmem ? 8u : 4u;
++                                const uint32_t fb_max_barriers = is_a732_compact_gmem ? 3u : 2u;
++                                const uint64_t fb_max_barrier_tiles = is_a732_compact_gmem ? 20ULL : 12ULL;
+                                 if (gmem_active_tiles > fb_max_tiles &&
+                                     (pass_draw_count >= fb_max_draws ||
+                                      fb_fetch_barrier_count >= fb_max_barriers ||
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13141,17 +13141,19 @@
+         auto st_1t = run_case(3048u, 2032u, 1u, NM_LAYOUT_LINEAR, false, false, false, 2u, true, 0u, 0u, 256u, 256u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_LOAD);
+         assert(st_1t.gmem_emitted == 1u && st_1t.sysmem_emitted == 0u && st_1t.a740_high_tile_demoted == 0u);
+     }
+-    // 2c. A735 (0x43030b00) Wave 13 HW-VSC & FB-fetch sweet-spot:
++    // 2c. A735 (0x43030b00) Wave 13/14 HW-VSC & FB-fetch sweet-spot:
+     //     - 6-tile WindowServer pass (1536x640 with backed Depth32) & 4 draws stays in GMEM (and promotes to HW-VSC when VSC BO is present)
+-    //     - full-screen 3200x2136 (>16 tiles) 1x UBWC FB-fetch pass: 8 draws (<12) stays in GMEM, 12 draws (>=12) demotes to SYSMEM
++    //     - <=8-tile FB-fetch pass (1536x1024, 6 draws) stays in GMEM; full-screen 3200x2136 (>8 tiles) FB-fetch pass: 4 draws (<8) stays in GMEM, 8 draws (>=8) demotes to SYSMEM
+     //     - full-screen 3200x2136 1x UBWC 4+ draws with VSC BO stays in GMEM with HW-VSC active
+     {
+         auto st_ws = run_case(1536u, 640u, 1u, NM_LAYOUT_UBWC_4, true, false, false, 4u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
+         assert(st_ws.gmem_emitted == 1u && st_ws.sysmem_emitted == 0u);
++        auto st_fb_small = run_case(1536u, 1024u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 6u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
++        assert(st_fb_small.gmem_emitted == 1u && st_fb_small.sysmem_emitted == 0u);
++        auto st_fb4 = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 4u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
++        assert(st_fb4.gmem_emitted == 1u && st_fb4.sysmem_emitted == 0u);
+         auto st_fb8 = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 8u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
+-        assert(st_fb8.gmem_emitted == 1u && st_fb8.sysmem_emitted == 0u);
+-        auto st_fb12 = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 12u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
+-        assert(st_fb12.sysmem_emitted == 1u && st_fb12.gmem_emitted == 0u);
++        assert(st_fb8.sysmem_emitted == 1u && st_fb8.gmem_emitted == 0u);
+         auto st_vsc = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 4u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_CLEAR, 0x00000001C0000000ULL);
+         assert(st_vsc.gmem_emitted == 1u && st_vsc.sysmem_emitted == 0u && st_vsc.hw_vsc_passes == 1u && st_vsc.non_vsc_gmem_passes == 0u);
+     }
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1144,7 +1144,7 @@
+     if (e != nullptr && e[0] != '\0') {
+         return (strcmp(e, "0") == 0) ? YES : NO;
+     }
+-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
++    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO;
+ }
+ #if NM_V2_HAS_AIR_REFLECTION_TYPES
+ static inline BOOL nm_v2_tier2_argbuf_enabled(id<MTLDevice> airDev) {

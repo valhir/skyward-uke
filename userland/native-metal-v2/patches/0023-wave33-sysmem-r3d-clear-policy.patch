@@ -1,0 +1,213 @@
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 757f78a..0732f8e 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -960,16 +961,27 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    static const uint64_t sR3dClearMaxPixels = []() -> uint64_t {
++        const char *e = std::getenv("NATIVE_METAL_SYSMEM_R3D_CLEAR_MAX_PIXELS");
++        if (!e || e[0] == '\0') return 65536ULL; // 256x256 (<=256 KiB @ 4bpp, strictly CCU-resident)
++        char *end = nullptr;
++        unsigned long long v = std::strtoull(e, &end, 10);
++        if (end == e) return 65536ULL;
++        return static_cast<uint64_t>(v);
++    }();
+     const bool will_z_clear =
+         pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
+     const bool will_s_clear =
+         pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR;
+     const bool ds_needs_clear = will_z_clear || will_s_clear;
++    const uint64_t clear_pixels =
++        static_cast<uint64_t>(pl.render_width) * static_cast<uint64_t>(pl.render_height);
+     const bool use_r3d_clear =
+         (r3d_clear != nullptr && r3d_clear->sds_va != 0ULL && r3d_clear->sds_dwords > 0u &&
+          r3d_clear->vs_va != 0ULL && r3d_clear->fs_va != 0ULL) &&
+         r3d_clear_enabled() &&
+         !sDisableSysmemClearClip &&
++        sR3dClearMaxPixels > 0ULL &&
+         samples == 1u &&
+         pl.reserved <= 1u &&
+         !ds_is_s8_only &&
+@@ -977,6 +989,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         !ds_needs_clear &&
+         pl.color_count == 1u &&
+         pl.colors[0].pixel_format != NM_FMT_NONE &&
++        !color_is_ubwc[0] &&
++        clear_pixels <= sR3dClearMaxPixels &&
+         pl.colors[0].load_action == NM_LOAD_ACTION_CLEAR &&
+         pl.render_width <= pl.colors[0].width &&
+         pl.render_height <= pl.colors[0].height &&
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 099dbd1..9e2831f 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -18794,6 +18794,14 @@ int main(int argc, char **argv) {
+     {
+         const char *r3d_dis_env = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_R3D_CLEAR");
+         const bool r3d_env_disabled = (r3d_dis_env && r3d_dis_env[0] != '\0' && r3d_dis_env[0] != '0');
++        const char *r3d_max_env = std::getenv("NATIVE_METAL_SYSMEM_R3D_CLEAR_MAX_PIXELS");
++        uint64_t r3d_max_px = 65536ULL;
++        if (r3d_max_env && r3d_max_env[0] != '\0') {
++            char *endp = nullptr;
++            unsigned long long v = std::strtoull(r3d_max_env, &endp, 10);
++            if (endp != r3d_max_env) r3d_max_px = static_cast<uint64_t>(v);
++        }
++        const bool r3d_eff_disabled = r3d_env_disabled || (r3d_max_px == 0ULL);
+         const char *sc_dis_env = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_STATE_CACHE");
+         const bool sc_disabled = (sc_dis_env && sc_dis_env[0] != '\0' && sc_dis_env[0] != '0');
+         const uint64_t as_gen = 1ULL;
+@@ -18843,10 +18851,15 @@ int main(int argc, char **argv) {
+             uint64_t pitch = ((static_cast<uint64_t>(w) * bpp + 63ULL) & ~63ULL);
+             uint64_t sz = pitch * h;
+             NmA740Tiled63Layout t63{};
++            NmA740Ubwc4Layout u4{};
+             if (layout == NM_LAYOUT_TILED_6_3) {
+                 assert(nm_a740_compute_tiled63_layout(w, h, fmt, 1u, 1u, &t63) == NM_EMIT_OK);
+                 pitch = t63.pixel_pitch;
+                 sz = t63.total_bo_bytes;
++            } else if (layout == NM_LAYOUT_UBWC_4) {
++                assert(nm_a740_compute_ubwc4_layout(w, h, fmt, 1u, 1u, 1u, &u4) == NM_EMIT_OK);
++                pitch = u4.pixel_pitch;
++                sz = u4.total_bo_bytes;
+             }
+             std::vector<NmResourceDescriptor> ress = {
+                 make_res(1, NM_RES_TEXTURE_2D, NM_ADRENO740_VA_START + 0x200000ULL, sz, as_gen, fmt, w, h, static_cast<uint32_t>(pitch), layout),
+@@ -18980,16 +18993,16 @@ int main(int argc, char **argv) {
+ 
+         struct ClearFmtCase { uint16_t fmt; uint32_t hw_fmt; bool exp_srgb; uint32_t w; uint32_t h; };
+         const ClearFmtCase cases[3] = {
+-            {NM_FMT_BGRA8_UNORM, static_cast<uint32_t>(FMT6_8_8_8_8_UNORM), false, 512u, 512u},
+-            {NM_FMT_BGRA8_UNORM_SRGB, static_cast<uint32_t>(FMT6_8_8_8_8_UNORM), true, 512u, 512u},
+-            {NM_FMT_RGBA16_FLOAT, static_cast<uint32_t>(FMT6_16_16_16_16_FLOAT), false, 384u, 384u},
++            {NM_FMT_BGRA8_UNORM, static_cast<uint32_t>(FMT6_8_8_8_8_UNORM), false, 256u, 256u},
++            {NM_FMT_BGRA8_UNORM_SRGB, static_cast<uint32_t>(FMT6_8_8_8_8_UNORM), true, 256u, 256u},
++            {NM_FMT_RGBA16_FLOAT, static_cast<uint32_t>(FMT6_16_16_16_16_FLOAT), false, 192u, 192u},
+         };
+         for (const auto &cf : cases) {
+             std::vector<uint32_t> words;
+             auto st = run_sysmem_clear(cf.fmt, NM_LAYOUT_TILED_6_3, cf.w, cf.h, 1u, false, false, false, &words);
+             assert(st.sysmem_emitted == 1u && st.sysmem_1tile_passes == 1u && st.sysmem_0_1_draw_passes == 1u);
+             assert(st.sysmem_linear_passes == 0u);
+-            if (r3d_env_disabled) {
++            if (r3d_eff_disabled || (static_cast<uint64_t>(cf.w) * cf.h > r3d_max_px)) {
+                 assert(st.r3d_clear_passes == 0u && st.sysmem_clear_passes == 1u);
+             } else {
+                 assert(st.r3d_clear_passes == 1u && st.sysmem_clear_passes == 0u);
+@@ -19046,11 +19059,11 @@ int main(int argc, char **argv) {
+         }
+ 
+         // 0-draw r3d_clear + COLOR_OUTPUT -> FRAGMENT barrier emits CCU_CLEAN_COLOR and 0 CCU_CLEAN_DEPTH.
+-        if (!r3d_env_disabled) {
++        if (!r3d_eff_disabled) {
+             std::vector<uint32_t> words;
+-            auto st = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 1280u, 800u, 1u, false, false, true, &words);
++            auto st = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 256u, 256u, 1u, false, false, true, &words);
+             assert(st.r3d_clear_passes == 1u && st.sysmem_clear_passes == 0u);
+-            assert(st.sysmem_1tile_passes == 0u && st.sysmem_linear_passes == 1u && st.sysmem_0_1_draw_passes == 1u);
++            assert(st.sysmem_1tile_passes == 1u && st.sysmem_linear_passes == 1u && st.sysmem_0_1_draw_passes == 1u);
+             uint32_t ccu_clean_col = 0u, ccu_clean_dep = 0u, cache_inv7 = 0u, wmw = 0u, wfi_cnt = 0u;
+             for (size_t i = 0; i < words.size();) {
+                 const uint32_t hdr = words[i];
+@@ -19074,7 +19087,7 @@ int main(int argc, char **argv) {
+         }
+ 
+         // Consecutive r3d_clear passes preserve marker_live when state cache is enabled.
+-        if (!r3d_env_disabled && !sc_disabled) {
++        if (!r3d_eff_disabled && !sc_disabled) {
+             nm::pm4::IbLimits lim{};
+             lim.chip_id = NM_ADRENO732_CHIP_ID;
+             lim.r3d_clear = rcfg;
+@@ -19084,13 +19097,13 @@ int main(int argc, char **argv) {
+             rp.render_mode = NM_RENDER_MODE_SYSMEM;
+             rp.color_count = 1u;
+             rp.sample_count = 1u;
+-            rp.render_width = 512u;
+-            rp.render_height = 512u;
++            rp.render_width = 256u;
++            rp.render_height = 256u;
+             rp.colors[0].va = NM_ADRENO740_VA_START + 0x200000ULL;
+-            rp.colors[0].size_bytes = 512ULL * 512ULL * 4ULL;
+-            rp.colors[0].width = 512u;
+-            rp.colors[0].height = 512u;
+-            rp.colors[0].stride_bytes = 512u * 4u;
++            rp.colors[0].size_bytes = 256ULL * 256ULL * 4ULL;
++            rp.colors[0].width = 256u;
++            rp.colors[0].height = 256u;
++            rp.colors[0].stride_bytes = 256u * 4u;
+             rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+             rp.colors[0].layout = NM_LAYOUT_LINEAR;
+             rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+@@ -19126,17 +19139,36 @@ int main(int argc, char **argv) {
+             assert(p2_set_mode == 0u && p2_vis_ovr == 0u && p2_skip_ib2 == 0u);
+         }
+ 
+-        // Fallbacks: RGBA8_UINT, RGB9E5_FLOAT, 2-MRT, DS-clear, override off, and post-multi-MRT dirty.
+-        assert(run_sysmem_clear(NM_FMT_RGBA8_UINT, NM_LAYOUT_LINEAR, 512u, 512u, 1u, false, false, false).sysmem_clear_passes == 1u);
+-        assert(run_sysmem_clear(NM_FMT_RGB9E5_FLOAT, NM_LAYOUT_LINEAR, 512u, 512u, 1u, false, false, false).sysmem_clear_passes == 1u);
+-        assert(run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 512u, 512u, 2u, false, false, false).sysmem_clear_passes == 1u);
+-        assert(run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 512u, 512u, 1u, true, false, false).sysmem_clear_passes == 1u);
++        // Fallbacks: RGBA8_UINT, RGB9E5_FLOAT, 2-MRT, DS-clear, override off, Wave 33A UBWC/area policy, and post-multi-MRT dirty.
++        assert(run_sysmem_clear(NM_FMT_RGBA8_UINT, NM_LAYOUT_LINEAR, 256u, 256u, 1u, false, false, false).sysmem_clear_passes == 1u);
++        assert(run_sysmem_clear(NM_FMT_RGB9E5_FLOAT, NM_LAYOUT_LINEAR, 256u, 256u, 1u, false, false, false).sysmem_clear_passes == 1u);
++        assert(run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 256u, 256u, 2u, false, false, false).sysmem_clear_passes == 1u);
++        assert(run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 256u, 256u, 1u, true, false, false).sysmem_clear_passes == 1u);
+         {
+             nm_pm4_a740_set_r3d_clear_override(0);
+-            auto st_ov = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 512u, 512u, 1u, false, false, false);
++            auto st_ov = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 256u, 256u, 1u, false, false, false);
+             assert(st_ov.r3d_clear_passes == 0u && st_ov.sysmem_clear_passes == 1u);
+             nm_pm4_a740_set_r3d_clear_override(-1);
+         }
++        // Wave 33A fallbacks: large LINEAR (>256x256) and ANY UBWC 4.0 surface ALWAYS use A2D CP_BLIT;
++        // small LINEAR <=256x256 uses r3d_clear when enabled.
++        if (r3d_max_px < 262144ULL) {
++            auto st_lg = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 512u, 512u, 1u, false, false, false);
++            assert(st_lg.r3d_clear_passes == 0u && st_lg.sysmem_clear_passes == 1u);
++        }
++        if (r3d_max_px < 1024000ULL) {
++            auto st_xl = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 1280u, 800u, 1u, false, false, false);
++            assert(st_xl.sysmem_1tile_passes == 0u && st_xl.sysmem_linear_passes == 1u);
++            assert(st_xl.r3d_clear_passes == 0u && st_xl.sysmem_clear_passes == 1u);
++        }
++        {
++            auto st_ubwc = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, 128u, 128u, 1u, false, false, false);
++            assert(st_ubwc.r3d_clear_passes == 0u && st_ubwc.sysmem_clear_passes == 1u);
++        }
++        if (!r3d_eff_disabled) {
++            auto st_sm = run_sysmem_clear(NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, 256u, 256u, 1u, false, false, false);
++            assert(st_sm.r3d_clear_passes == 1u && st_sm.sysmem_clear_passes == 0u);
++        }
+         {
+             nm::pm4::IbLimits lim{};
+             lim.chip_id = NM_ADRENO732_CHIP_ID;
+@@ -19147,14 +19179,14 @@ int main(int argc, char **argv) {
+             rp_mrt2.render_mode = NM_RENDER_MODE_SYSMEM;
+             rp_mrt2.color_count = 2u;
+             rp_mrt2.sample_count = 1u;
+-            rp_mrt2.render_width = 512u;
+-            rp_mrt2.render_height = 512u;
++            rp_mrt2.render_width = 256u;
++            rp_mrt2.render_height = 256u;
+             for (int k = 0; k < 2; ++k) {
+                 rp_mrt2.colors[k].va = NM_ADRENO740_VA_START + (k ? 0x400000ULL : 0x200000ULL);
+-                rp_mrt2.colors[k].size_bytes = 512ULL * 512ULL * 4ULL;
+-                rp_mrt2.colors[k].width = 512u;
+-                rp_mrt2.colors[k].height = 512u;
+-                rp_mrt2.colors[k].stride_bytes = 512u * 4u;
++                rp_mrt2.colors[k].size_bytes = 256ULL * 256ULL * 4ULL;
++                rp_mrt2.colors[k].width = 256u;
++                rp_mrt2.colors[k].height = 256u;
++                rp_mrt2.colors[k].stride_bytes = 256u * 4u;
+                 rp_mrt2.colors[k].pixel_format = NM_FMT_BGRA8_UNORM;
+                 rp_mrt2.colors[k].layout = NM_LAYOUT_LINEAR;
+                 rp_mrt2.colors[k].load_action = NM_LOAD_ACTION_LOAD;

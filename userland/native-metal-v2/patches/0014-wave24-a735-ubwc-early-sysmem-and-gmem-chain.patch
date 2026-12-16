@@ -1,0 +1,251 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 14c4441..6e94415 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2973,6 +2973,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 bool has_hdr_float_color = false;
+                                 bool any_load = false;
+                                 bool any_clear = false;
++                                const bool allow_ubwc4_persistent_early =
++                                    (limits.chip_id == NM_ADRENO732_CHIP_ID);
+                                 for (uint32_t k = 0; k < rp.color_count; ++k) {
+                                     const auto &att = rp.colors[k];
+                                     if (att.pixel_format == NM_FMT_NONE) continue;
+@@ -2999,7 +3001,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         att.pixel_format == NM_FMT_R32_FLOAT) {
+                                         has_hdr_float_color = true;
+                                     }
+-                                    if (att.layout != NM_LAYOUT_TILED_6_3 || !has_io || att.va == 0ULL) {
++                                    if ((att.layout != NM_LAYOUT_TILED_6_3 &&
++                                         !(allow_ubwc4_persistent_early && att.layout == NM_LAYOUT_UBWC_4)) ||
++                                        !has_io || att.va == 0ULL) {
+                                         all_persistent_tiled63 = false;
+                                     }
+                                 }
+@@ -3023,7 +3027,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         }
+                                     }
+                                     if (ds.load_action == NM_LOAD_ACTION_LOAD) any_load = true;
+-                                    if (ds.layout != NM_LAYOUT_TILED_6_3 || !has_io || ds.va == 0ULL) {
++                                    if ((ds.layout != NM_LAYOUT_TILED_6_3 &&
++                                         !(allow_ubwc4_persistent_early && ds.layout == NM_LAYOUT_UBWC_4)) ||
++                                        !has_io || ds.va == 0ULL) {
+                                         all_persistent_tiled63 = false;
+                                     }
+                                     if (has_sep_stencil) {
+@@ -5092,18 +5098,42 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     }
+                                 }
+                             }
+-                            // Always emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
+-                            // on BOTH A740 and A750 so UCHE/SSBO/image writes stay coherent across
+-                            // pass boundaries even if the next pass demotes to SYSMEM or splits segments.
+-                            st = emit_gmem_pass_epilogue(writer);
+-                            if (st != NM_EMIT_OK) return st;
+-                            if (gmem_has_oq) {
+-                                st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
+-                                                      cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
+-                                                      static_cast<uint32_t>(cur_pass_oq.slots.size()));
++                            static const bool sDisableGmemChain = []() {
++                                const char *e = std::getenv("NATIVE_METAL_DISABLE_GMEM_CHAIN");
++                                return e && e[0] != '\0' && e[0] != '0';
++                            }();
++                            bool can_chain_next_gmem = false;
++                            if (limits.chip_id == NM_ADRENO732_CHIP_ID && !sDisableGmemChain &&
++                                !run_hw_vsc && !gmem_has_oq && !gmem_lrz_was_active &&
++                                !gmem_hoisted_signal_fence &&
++                                !writer.would_exceed_current_segment(72u, 0u, 0u, 0u) &&
++                                (cur_end_ci + 1u < hdr.command_count)) {
++                                const auto &nxt = commands[cur_end_ci + 1u];
++                                if (nxt.opcode == NM_CMD_BEGIN_PASS &&
++                                    nxt.payload_bytes >= sizeof(NmRenderPassBeginPayload)) {
++                                    NmRenderPassBeginPayload nrp{};
++                                    std::memcpy(&nrp, batch_bytes + hdr.payload_offset + nxt.payload_offset,
++                                                sizeof(nrp));
++                                    can_chain_next_gmem = (nrp.render_mode == NM_RENDER_MODE_GMEM);
++                                }
++                            }
++                            if (can_chain_next_gmem) {
++                                st = emit_gmem_inter_pass_sync(writer);
+                                 if (st != NM_EMIT_OK) return st;
++                                gmem_ccu_active = true;
++                            } else {
++                                // Emit full GMEM pass epilogue (CACHE_FLUSH7 + CCU clean/inv + WFI)
++                                // so UCHE/SSBO/image writes stay coherent across non-chained pass boundaries.
++                                st = emit_gmem_pass_epilogue(writer);
++                                if (st != NM_EMIT_OK) return st;
++                                if (gmem_has_oq) {
++                                    st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
++                                                          cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
++                                                          static_cast<uint32_t>(cur_pass_oq.slots.size()));
++                                    if (st != NM_EMIT_OK) return st;
++                                }
++                                gmem_ccu_active = false;
+                             }
+-                            gmem_ccu_active = false;
+                             if (gmem_hoisted_signal_fence) {
+                                 BarrierOriginScope origin(writer, NmBarrierOrigin::Fence);
+                                 st = writer.emit_a740_barrier(true, true, !gmem_ccu_active);
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index e796de3..2f0ffdd 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13164,6 +13164,158 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
+         assert(st_load1.sysmem_emitted == 1u && st_load1.gmem_emitted == 0u);
+         auto st_vsc = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 4u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_CLEAR, 0x00000001C0000000ULL);
+         assert(st_vsc.gmem_emitted == 1u && st_vsc.sysmem_emitted == 0u && st_vsc.hw_vsc_passes == 1u && st_vsc.non_vsc_gmem_passes == 0u);
++        auto st_dc1 = run_case(1536u, 1024u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_DONT_CARE);
++        assert(st_dc1.sysmem_emitted == 1u && st_dc1.gmem_emitted == 0u);
++    }
++    // 2d. A735 (0x43030b00) Wave 24 GMEM CCU chaining & GMEM -> SYSMEM epilogue transition
++    {
++        auto emit_two_pass_chain = [&](uint32_t chip_id, bool second_is_sysmem_multi_tile,
++                                       uint32_t *out_wfi_cnt, uint32_t *out_direct_markers,
++                                       uint32_t *out_word_count) -> NmPm4PassEmitStats {
++            NmA740Ubwc4Layout u1{}, u2{};
++            const uint32_t w2 = second_is_sysmem_multi_tile ? 1536u : 512u;
++            const uint32_t h2 = second_is_sysmem_multi_tile ? 1024u : 512u;
++            assert(nm_a740_compute_ubwc4_layout(512u, 512u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u1) == NM_EMIT_OK);
++            assert(nm_a740_compute_ubwc4_layout(w2, h2, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u2) == NM_EMIT_OK);
++            std::vector<NmResourceDescriptor> ress = {
++                make_res(1, NM_RES_SHADER_BINARY, 0x00000001B1000000ULL, 4096ULL, as_gen),
++                make_res(2, NM_RES_SHADER_BINARY, 0x00000001B1010000ULL, 4096ULL, as_gen),
++                make_res(3, NM_RES_TEXTURE_2D, 0x00000001B2000000ULL, u1.total_bo_bytes, as_gen,
++                         NM_FMT_BGRA8_UNORM, 512u, 512u, u1.pixel_pitch, NM_LAYOUT_UBWC_4),
++                make_res(4, NM_RES_TEXTURE_2D, 0x00000001B4000000ULL, u2.total_bo_bytes, as_gen,
++                         NM_FMT_BGRA8_UNORM, w2, h2, u2.pixel_pitch, NM_LAYOUT_UBWC_4),
++            };
++            NmRenderPassBeginPayload rp1{};
++            rp1.render_mode = NM_RENDER_MODE_GMEM;
++            rp1.color_count = 1u;
++            rp1.sample_count = 1u;
++            rp1.render_width = 512u;
++            rp1.render_height = 512u;
++            rp1.colors[0].va = ress[2].gpu_addr.va;
++            rp1.colors[0].size_bytes = u1.total_bo_bytes;
++            rp1.colors[0].width = 512u;
++            rp1.colors[0].height = 512u;
++            rp1.colors[0].stride_bytes = u1.pixel_pitch;
++            rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++            rp1.colors[0].layout = NM_LAYOUT_UBWC_4;
++            rp1.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
++            rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
++
++            NmRenderPassBeginPayload rp2{};
++            rp2.render_mode = NM_RENDER_MODE_GMEM;
++            rp2.color_count = 1u;
++            rp2.sample_count = 1u;
++            rp2.render_width = w2;
++            rp2.render_height = h2;
++            rp2.colors[0].va = ress[3].gpu_addr.va;
++            rp2.colors[0].size_bytes = u2.total_bo_bytes;
++            rp2.colors[0].width = w2;
++            rp2.colors[0].height = h2;
++            rp2.colors[0].stride_bytes = u2.pixel_pitch;
++            rp2.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++            rp2.colors[0].layout = NM_LAYOUT_UBWC_4;
++            rp2.colors[0].load_action = second_is_sysmem_multi_tile ? NM_LOAD_ACTION_DONT_CARE : NM_LOAD_ACTION_CLEAR;
++            rp2.colors[0].store_action = NM_STORE_ACTION_STORE;
++
++            const NmRenderPipelinePayload pso = make_simple_pso(ress[0].gpu_addr.va, ress[1].gpu_addr.va, 1u, 0u);
++            std::vector<uint8_t> pl;
++            auto push_b = [&](const void *p, size_t n) -> uint32_t {
++                while (pl.size() % 8u != 0u) pl.push_back(0u);
++                uint32_t off = static_cast<uint32_t>(pl.size());
++                pl.resize(off + n);
++                std::memcpy(pl.data() + off, p, n);
++                return off;
++            };
++            const uint32_t rp1_off = push_b(&rp1, sizeof(rp1));
++            const uint32_t rp2_off = push_b(&rp2, sizeof(rp2));
++            const uint32_t pso_off = push_b(&pso, sizeof(pso));
++
++            std::vector<NmCommandRecord> cmds;
++            auto push_pass = [&](uint32_t pid, uint32_t res_idx, uint32_t rp_off) {
++                NmCommandRecord b{};
++                b.opcode = NM_CMD_BEGIN_PASS;
++                b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++                b.pass_id = pid;
++                b.resource_start = res_idx;
++                b.resource_count = 1u;
++                b.payload_offset = rp_off;
++                b.payload_bytes = sizeof(rp1);
++                b.inline_args[0] = pid;
++                b.inline_args[1] = 1u;
++                cmds.push_back(b);
++
++                NmCommandRecord p{};
++                p.opcode = NM_CMD_BIND_RENDER_PIPELINE;
++                p.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++                p.pass_id = pid;
++                p.resource_start = 0u;
++                p.resource_count = 2u;
++                p.payload_offset = pso_off;
++                p.payload_bytes = sizeof(pso);
++                cmds.push_back(p);
++
++                NmCommandRecord d{};
++                d.opcode = NM_CMD_DRAW_PRIMITIVES;
++                d.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++                d.pass_id = pid;
++                d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++                d.inline_args[1] = 3ULL << 32u;
++                d.inline_args[2] = 1ULL;
++                cmds.push_back(d);
++
++                NmCommandRecord e{};
++                e.opcode = NM_CMD_END_PASS;
++                e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++                e.pass_id = pid;
++                e.inline_args[0] = pid;
++                cmds.push_back(e);
++            };
++            push_pass(1u, 2u, rp1_off);
++            push_pass(2u, 3u, rp2_off);
++
++            auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
++            nm_pm4_a740_reset_pass_emit_stats();
++            NmPm4EmitConfig cfg{65536u, 256u, 1024u, 128u, chip_id,
++                                NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++            NmPm4SegmentedResult res{};
++            assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++            assert(res.segment_count == 1u);
++            uint32_t wfi_cnt = 0u, direct_cnt = 0u;
++            const uint32_t wc = res.segments[0].word_count;
++            for (uint32_t i = 0u; i < wc;) {
++                const uint32_t h = res.words[i];
++                const uint32_t ty = h >> 28u;
++                const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
++                if (ty == 7u) {
++                    const uint32_t op = (h >> 16u) & 0x7Fu;
++                    if (op == CP_WAIT_FOR_IDLE) ++wfi_cnt;
++                    if (op == CP_SET_MARKER && cnt >= 1u &&
++                        res.words[i + 1u] == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
++                        ++direct_cnt;
++                    }
++                }
++                i += 1u + cnt;
++            }
++            if (out_wfi_cnt) *out_wfi_cnt = wfi_cnt;
++            if (out_direct_markers) *out_direct_markers = direct_cnt;
++            if (out_word_count) *out_word_count = wc;
++            nm_pm4_a740_result_free(&res);
++            NmPm4PassEmitStats st{};
++            nm_pm4_a740_get_pass_emit_stats(&st);
++            return st;
++        };
++
++        uint32_t wfi_a735 = 0u, dir_a735 = 0u, wc_a735 = 0u;
++        uint32_t wfi_a740 = 0u, dir_a740 = 0u, wc_a740 = 0u;
++        auto st735 = emit_two_pass_chain(NM_ADRENO732_CHIP_ID, false, &wfi_a735, &dir_a735, &wc_a735);
++        auto st740 = emit_two_pass_chain(NM_ADRENO740_CHIP_ID, false, &wfi_a740, &dir_a740, &wc_a740);
++        assert(st735.gmem_emitted == 2u && st735.sysmem_emitted == 0u);
++        assert(st740.gmem_emitted == 2u && st740.sysmem_emitted == 0u);
++        assert(wfi_a735 < wfi_a740 && wc_a735 < wc_a740 && dir_a735 == 1u && dir_a740 == 2u);
++
++        uint32_t dir_mix = 0u;
++        auto st_mix = emit_two_pass_chain(NM_ADRENO732_CHIP_ID, true, nullptr, &dir_mix, nullptr);
++        assert(st_mix.gmem_emitted == 1u && st_mix.sysmem_emitted == 1u && dir_mix == 2u);
+     }
+     // 3. A740 3048x2032 1x Linear Load+Store? (Clear+Store with tight scissor covering 1 tile <= 4) -> wait: Clear+Store ignores scissor clip so full 9 tiles -> demotes;
+     //    test <=4-tile native pass (512x512 = 1 tile) -> MUST stay in GMEM!

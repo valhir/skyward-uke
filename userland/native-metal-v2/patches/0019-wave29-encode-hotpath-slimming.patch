@@ -1,0 +1,1827 @@
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 7c61c45..2c773e6 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -342,6 +342,32 @@ public:
+     // Emit compute pipeline state registers using A740 CP_CONTEXT_REG_BUNCH.
+     NmEmitStatus emit_compute_pipeline_state(const PersistentComputeState &state);
+ 
++    // Consecutive SYSMEM render-pass state cache (reset on segment boundary, GMEM, or compute).
++    struct SysmemStateCache {
++        bool active = false;
++        bool marker_active = false;
++        uint8_t mrt_nonzero_mask = 0xFFu;
++        uint32_t samples = 0u;
++        uint32_t arr_sz = 0xFFFFFFFFu;
++        uint32_t win_w = 0u;
++        uint32_t win_h = 0u;
++        bool last_had_ds = true;
++        bool last_had_stencil = true;
++        uint32_t dyn_dirty_mask = 0x7Fu; // NM_DYN_RESET_ALL | NM_DYN_RESET_LRZ
++        uint32_t last_vp_w = 0u;
++        uint32_t last_vp_h = 0u;
++    };
++    [[nodiscard]] const SysmemStateCache &sysmem_state() const { return sysmem_state_; }
++    [[nodiscard]] SysmemStateCache &sysmem_state_mut() { return sysmem_state_; }
++    void invalidate_sysmem_state() { sysmem_state_ = SysmemStateCache{}; }
++    void invalidate_sysmem_marker() { sysmem_state_.marker_active = false; }
++    void mark_sysmem_dyn_dirty(uint32_t bits) { sysmem_state_.dyn_dirty_mask |= bits; }
++    void clear_sysmem_dyn_dirty(uint32_t vp_w, uint32_t vp_h) {
++        sysmem_state_.dyn_dirty_mask = 0u;
++        sysmem_state_.last_vp_w = vp_w;
++        sysmem_state_.last_vp_h = vp_h;
++    }
++
+     // Finalize current segment and move out completed SegmentedBatch.
+     NmEmitStatus finish(SegmentedBatch &out);
+ 
+@@ -408,6 +434,7 @@ private:
+     uint32_t active_pass_id_ = 0;
+     bool pass_unsplittable_ = false;
+     PersistentComputeState compute_state_{};
++    SysmemStateCache sysmem_state_{};
+     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
+ };
+ 
+@@ -464,7 +491,8 @@ constexpr uint32_t NM_DYN_RESET_DEPTH_BIAS    = 1u << 2; // 10 dwords
+ constexpr uint32_t NM_DYN_RESET_VIEWPORT      = 1u << 3; // 30 dwords
+ constexpr uint32_t NM_DYN_RESET_FS_PREFETCH   = 1u << 4; //  2 dwords
+ constexpr uint32_t NM_DYN_RESET_PRIM_RESTART  = 1u << 5; //  4 dwords
+-constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords
++constexpr uint32_t NM_DYN_RESET_LRZ           = 1u << 6; //  6 dwords
++constexpr uint32_t NM_DYN_RESET_ALL           = 0x3Fu;   // 63 dwords (plus LRZ when == NM_DYN_RESET_ALL)
+ 
+ // Optional render-area clip for the per-tile GMEM load / store / clear rectangles of a pass,
+ // [x0, x1) x [y0, y1) in render-target pixels.
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 15d2929..aa20805 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1627,6 +1627,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                                      bool raster_order_feedback,
+                                      bool skip_ccu_setup,
+                                      const NmRenderPassAttachmentDesc *sep_stencil) {
++    writer.invalidate_sysmem_state();
+     NmEmitStatus st = NM_EMIT_OK;
+     if (!skip_ccu_setup) {
+         // 1. Clean & invalidate CCU before switching RB_CCU_CACHE_CNTL to GMEM layout (tu_cmd_buffer.cc:717-740).
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index b131249..7dbd5cc 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -190,6 +190,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     seg_had_cp_reg_to_mem_ = false;
+     seg_had_lrz_flush_ = false;
+     reset_barrier_state();
++    invalidate_sysmem_state();
+     current_segment_ib2_dwords_ = 0;
+     seg_bo_index_.reset();
+ 
+@@ -664,10 +665,21 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+     }
+     if (!in_barrier_emit_) {
+         switch (opcode) {
++            case CP_SET_MARKER:
++                if (count > 0u && payload) {
++                    const uint32_t m = payload[0];
++                    if (m == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
++                        sysmem_state_.marker_active = true;
++                    } else if (m == A6XX_CP_SET_MARKER_0_MODE(RM6_BLIT2DSCALE)) {
++                        sysmem_state_.marker_active = false;
++                    } else {
++                        invalidate_sysmem_state();
++                    }
++                }
++                break;
+             case CP_NOP:
+             case CP_SET_MODE:
+             case CP_THREAD_CONTROL:
+-            case CP_SET_MARKER:
+             case CP_SKIP_IB2_ENABLE_GLOBAL:
+             case CP_SKIP_IB2_ENABLE_LOCAL:
+             case CP_SET_VISIBILITY_OVERRIDE:
+@@ -693,6 +705,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+             case CP_EXEC_CS:
+             case CP_EXEC_CS_INDIRECT:
+                 reset_barrier_state();
++                invalidate_sysmem_state();
+                 dirty_domains_ |= NM_DIRTY_UCHE_WRITE;
+                 break;
+             case CP_MEMCPY:
+@@ -703,6 +716,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+                 break;
+             case CP_BLIT:
+                 reset_barrier_state();
++                invalidate_sysmem_marker();
+                 dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE;
+                 break;
+             case CP_EVENT_WRITE7: {
+@@ -1999,6 +2013,7 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf(bool gmem, bool already_both_threa
+ }
+ 
+ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState &state) {
++    invalidate_sysmem_state();
+     // Complete A740 compute pipeline state via Mesa A7XX/A6XX generated pack builders,
+     // cross-checked against golden silicon capture 07_api_boundary__pid2909__sub11.txt.
+     // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 468c145..57c3cc5 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1322,64 +1322,90 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     const uint32_t arr_sz = (pl.reserved > 1u) ? std::min<uint32_t>(pl.reserved - 1u, 2047u) : 0u;
+     const auto cl_arr_sys = GRAS_CL_ARRAY_SIZE(A7XX, .gras_cl_array_size = arr_sz);
+ 
++    static const bool sDisableSysmemStateCache = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_STATE_CACHE");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const auto prev_sys = writer.sysmem_state();
++    const bool fast_cont = !sDisableSysmemStateCache && prev_sys.active;
++    const bool marker_live = fast_cont && prev_sys.marker_active;
++    const bool win_changed = !fast_cont ||
++                             pl.render_width != prev_sys.win_w ||
++                             pl.render_height != prev_sys.win_h;
++    const bool has_ds = (pl.has_depth_stencil != 0u);
++    const bool has_stencil = (has_ds && ds_has_stencil);
++
+     // Emit window scissor, A2D scissor, window offsets, bin size, buffer/clear/CCU regs via PKT4
+     // BEFORE RM6_DIRECT_RENDER (exact Mesa Turnip tu6_sysmem_render_begin sequence).
+-    const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
+-    st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
+-    if (st != NM_EMIT_OK) return st;
+-    const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
+-    st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
+-    if (st != NM_EMIT_OK) return st;
++    if (win_changed) {
++        const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
++        st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (win_changed || !marker_live) {
++        const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
++        st = writer.emit_pkt4(a2d_tl.reg, a2d_sc, 2);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+-    const std::pair<uint32_t, uint32_t> wo_bunch[5] = {
+-        {rb_wo_sys.reg, static_cast<uint32_t>(rb_wo_sys.value)},
+-        {rbr_wo_sys.reg, static_cast<uint32_t>(rbr_wo_sys.value)},
+-        {sp_wo_sys.reg, static_cast<uint32_t>(sp_wo_sys.value)},
+-        {tpl_wo_sys.reg, static_cast<uint32_t>(tpl_wo_sys.value)},
+-        {tpla_wo_sys.reg, static_cast<uint32_t>(tpla_wo_sys.value)},
+-    };
+-    st = writer.emit_context_reg_bunch(wo_bunch, 5);
+-    if (st != NM_EMIT_OK) return st;
++    if (!fast_cont) {
++        const std::pair<uint32_t, uint32_t> wo_bunch[5] = {
++            {rb_wo_sys.reg, static_cast<uint32_t>(rb_wo_sys.value)},
++            {rbr_wo_sys.reg, static_cast<uint32_t>(rbr_wo_sys.value)},
++            {sp_wo_sys.reg, static_cast<uint32_t>(sp_wo_sys.value)},
++            {tpl_wo_sys.reg, static_cast<uint32_t>(tpl_wo_sys.value)},
++            {tpla_wo_sys.reg, static_cast<uint32_t>(tpla_wo_sys.value)},
++        };
++        st = writer.emit_context_reg_bunch(wo_bunch, 5);
++        if (st != NM_EMIT_OK) return st;
+ 
+-    st = writer.emit_reg32(gras_bin_sys);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(rb_cntl_sys);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(res_cntl3_sys);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(vfd_rm_sys);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(buf_cntl);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(clear_tgt);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(ccu_cache);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_a750_vpc_attr_buf(false);
+-    if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(gras_bin_sys);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(rb_cntl_sys);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(res_cntl3_sys);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(vfd_rm_sys);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(buf_cntl);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(clear_tgt);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(ccu_cache);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_a750_vpc_attr_buf(false);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER);
+     st = writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const uint32_t skip_ib2_off = 0u;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    const uint32_t vis_override_on = 1u;
+-    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    const uint32_t mode0 = 0u;
+-    st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    const auto ev_lrz_q = CP_EVENT_WRITE7_0(
+-        .event = LRZ_Q_CACHE_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+-    const uint32_t w_lrz_q = static_cast<uint32_t>(ev_lrz_q.value);
+-    st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_lrz_q, 1);
+-    if (st != NM_EMIT_OK) return st;
++    if (!marker_live) {
++        const uint32_t skip_ib2_off = 0u;
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t vis_override_on = 1u;
++        st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_override_on, 1);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t mode0 = 0u;
++        st = writer.emit_pkt7(CP_SET_MODE, &mode0, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (!fast_cont || has_ds || prev_sys.last_had_ds) {
++        const auto ev_lrz_q = CP_EVENT_WRITE7_0(
++            .event = LRZ_Q_CACHE_INVALIDATE, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++        const uint32_t w_lrz_q = static_cast<uint32_t>(ev_lrz_q.value);
++        st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_lrz_q, 1);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     // Emit PKT4-only renderpass control registers via PKT4 (matching golden Turnip 100%).
++    if (!fast_cont) {
++        st = writer.emit_reg32(rb_render);
++        if (st != NM_EMIT_OK) return st;
++    }
+     const struct fd_reg_pair rp_pkt4[] = {
+-        rb_render,
+         gras_sc,
+         rb_sfreq,
+         gras_sfreq,
+@@ -1436,7 +1462,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         };
+         st = writer.emit_pkt4(dflag_base.reg, df_regs, 3);
+         if (st != NM_EMIT_OK) return st;
+-    } else {
++    } else if (!fast_cont || prev_sys.last_had_ds) {
+         const auto dinfo = RB_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE, .tilemode = TILE6_LINEAR);
+         const auto gras_dinfo = GRAS_SU_DEPTH_BUFFER_INFO(A7XX, .depth_format = DEPTH6_NONE);
+         const auto dflag_base = pack_A6XX_RB_DEPTH_FLAG_BUFFER_BASE({.qword = 0u});
+@@ -1448,7 +1474,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (pl.has_depth_stencil && ds_has_stencil) {
++    if (has_stencil) {
+         // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
+         // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so D32S8 slice-to-slice
+         // stencil stride equals `ds_tiled.layer_size`, while standalone S8 uses `ds_stencil_tiled.layer_size`.
+@@ -1470,7 +1496,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         };
+         st = writer.emit_pkt4(st_info.reg, st_regs, 6);
+         if (st != NM_EMIT_OK) return st;
+-    } else {
++    } else if (!fast_cont || prev_sys.last_had_stencil) {
+         st = writer.emit_reg32(RB_STENCIL_BUFFER_INFO(A7XX, .dword = 0u));
+         if (st != NM_EMIT_OK) return st;
+     }
+@@ -1479,24 +1505,32 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     std::pair<uint32_t, uint32_t> bunch[100];
+     size_t bunch_n = 0;
+     auto push_bunch = [&](uint32_t reg, uint32_t val) { bunch[bunch_n++] = {reg, val}; };
+-    push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
+-    push_bunch(gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value));
+-    push_bunch(rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value));
+-    push_bunch(rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value));
+-    push_bunch(tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value));
+-    push_bunch(tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value));
+-    push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
+-    push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
+-    push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
+-    push_bunch(rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value));
+-    push_bunch(sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value));
+-    push_bunch(cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value));
+-
+-    // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero inactive/sparse MRTs (#225.2).
++    if (!fast_cont || samples != prev_sys.samples) {
++        push_bunch(gras_ras_msaa.reg, static_cast<uint32_t>(gras_ras_msaa.value));
++        push_bunch(gras_dst_msaa.reg, static_cast<uint32_t>(gras_dst_msaa.value));
++        push_bunch(rb_ras_msaa.reg, static_cast<uint32_t>(rb_ras_msaa.value));
++        push_bunch(rb_dst_msaa.reg, static_cast<uint32_t>(rb_dst_msaa.value));
++        push_bunch(tpl_ras_msaa.reg, static_cast<uint32_t>(tpl_ras_msaa.value));
++        push_bunch(tpl_dst_msaa.reg, static_cast<uint32_t>(tpl_dst_msaa.value));
++        push_bunch(gras_spos.reg, static_cast<uint32_t>(gras_spos.value));
++        push_bunch(rb_spos.reg, static_cast<uint32_t>(rb_spos.value));
++        push_bunch(tpl_spos.reg, static_cast<uint32_t>(tpl_spos.value));
++    }
++    if (!fast_cont) {
++        push_bunch(rb_dither_sys.reg, static_cast<uint32_t>(rb_dither_sys.value));
++        push_bunch(sp_dither_sys.reg, static_cast<uint32_t>(sp_dither_sys.value));
++    }
++    if (!fast_cont || arr_sz != prev_sys.arr_sz) {
++        push_bunch(cl_arr_sys.reg, static_cast<uint32_t>(cl_arr_sys.value));
++    }
++
++    // Program active RB_MRT[0..7] Sysmem buffers and explicitly zero only previously active inactive slots (#225.2).
+     enum a6xx_format mrt0_hw_fmt = FMT6_NONE;
++    uint8_t cur_mrt_mask = 0u;
+     for (uint32_t i = 0; i < 8u; ++i) {
+         const bool active = (i < pl.color_count && pl.colors[i].pixel_format != NM_FMT_NONE);
+         if (active) {
++            cur_mrt_mask |= static_cast<uint8_t>(1u << i);
+             const auto &att = pl.colors[i];
+             enum a3xx_color_swap sw{};
+             enum a6xx_2d_ifmt ifmt{};
+@@ -1533,13 +1567,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             push_bunch(cflag_addr.reg, static_cast<uint32_t>(cflag_addr.value & 0xFFFFFFFFu));
+             push_bunch(cflag_addr.reg + 1, static_cast<uint32_t>((cflag_addr.value >> 32) & 0xFFFFFFFFu));
+             push_bunch(cflag_pitch.reg, static_cast<uint32_t>(cflag_pitch.value));
+-        } else {
++        } else if (!fast_cont || (prev_sys.mrt_nonzero_mask & (1u << i)) != 0u) {
+             const auto info = RB_MRT_BUF_INFO(A7XX, i, .dword = 0u);
++            const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
++            const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
+             const auto pitch = A6XX_RB_MRT_PITCH(i, .dword = 0u);
+             const auto apitch = A6XX_RB_MRT_ARRAY_PITCH(i, .dword = 0u);
+             const auto base = pack_A6XX_RB_MRT_BASE(i, {.qword = 0u});
+-            const auto gmem = A6XX_RB_MRT_BASE_GMEM(i, .dword = 0u);
+-            const auto cflag_addr = pack_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(i, {.qword = 0u});
+             const auto cflag_pitch = A6XX_RB_COLOR_FLAG_BUFFER_PITCH(i, .dword = 0u);
+             push_bunch(info.reg, static_cast<uint32_t>(info.value));
+             push_bunch(pitch.reg, 0u);
+@@ -1562,10 +1596,29 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         writer.mark_ccu_color_multi_mrt_or_layered();
+     }
+ 
+-    // Reset full Metal default dynamic render-encoder state at every Sysmem pass begin
+-    // so zero depth/stencil/blend-color/depth-bias/cull/winding/clip/viewport/prefetch/restart
+-    // state can ever leak from a preceding pass in the same command buffer.
+-    return emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height);
++    // Reset only dirty Metal default dynamic render-encoder state categories on consecutive SYSMEM
++    // passes so zero dynamic state leaks from a preceding pass in the same command buffer.
++    uint32_t dyn_reset_mask = fast_cont ? prev_sys.dyn_dirty_mask : (NM_DYN_RESET_ALL | NM_DYN_RESET_LRZ);
++    if (fast_cont && (pl.render_width != prev_sys.last_vp_w || pl.render_height != prev_sys.last_vp_h)) {
++        dyn_reset_mask |= NM_DYN_RESET_VIEWPORT;
++    }
++    if (dyn_reset_mask != 0u) {
++        st = emit_metal_default_dynamic_state(writer, pl.render_width, pl.render_height, dyn_reset_mask);
++        if (st != NM_EMIT_OK) return st;
++    }
++    auto &sc = writer.sysmem_state_mut();
++    sc.active = true;
++    sc.marker_active = true;
++    sc.mrt_nonzero_mask = cur_mrt_mask;
++    sc.samples = samples;
++    sc.arr_sz = arr_sz;
++    sc.win_w = pl.render_width;
++    sc.win_h = pl.render_height;
++    sc.last_had_ds = has_ds;
++    sc.last_had_stencil = has_stencil;
++    // Must clear AFTER emit_metal_default_dynamic_state() because default reset invokes the sub-writers.
++    writer.clear_sysmem_dyn_dirty(pl.render_width, pl.render_height);
++    return NM_EMIT_OK;
+ }
+ 
+ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
+@@ -2745,6 +2798,7 @@ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipeline
+                                         const NmRenderPipelineMrtExtPayload *mrt_ext,
+                                         const NmRenderPipelineLinkageExtPayload *link_ext,
+                                         const NmRenderPipelineExt2Payload *ext2) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_DEPTH_BIAS | NM_DYN_RESET_FS_PREFETCH);
+     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, true);
+ }
+ 
+@@ -2761,6 +2815,7 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
+     const NmRenderPipelineMrtExtPayload *mrt_ext,
+     const NmRenderPipelineLinkageExtPayload *link_ext,
+     const NmRenderPipelineExt2Payload *ext2) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_DEPTH_BIAS | NM_DYN_RESET_FS_PREFETCH);
+     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+ }
+ 
+@@ -3185,6 +3240,7 @@ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportSci
+     if (!pls || count == 0u || count > 16u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_VIEWPORT);
+ 
+     uint32_t gbh = 511u;
+     uint32_t gbv = 511u;
+@@ -3474,6 +3530,7 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+ }
+ 
+ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayload &pl) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_DEPTH_STENCIL);
+     const bool ztest = pl.depth_test_enable != 0;
+     const bool zwrite = pl.depth_write_enable != 0;
+     const bool sten = pl.stencil_enable != 0;
+@@ -3559,6 +3616,7 @@ NmEmitStatus emit_depth_stencil_state(IbWriter &writer, const NmDepthStencilPayl
+ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slope_scale,
+                                    float clamp, uint32_t depth_clip_clamp, uint32_t flags,
+                                    uint32_t fallback_cull_mode, bool fallback_front_cw) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_DEPTH_BIAS);
+     const bool poly_en = (flags & NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN) != 0u;
+     const bool has_cull = (flags & NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u;
+     const uint32_t eff_cull = has_cull
+@@ -3608,6 +3666,7 @@ NmEmitStatus emit_depth_bias_state(IbWriter &writer, float depth_bias, float slo
+ }
+ 
+ NmEmitStatus emit_blend_color_state(IbWriter &writer, float r, float g, float b, float a) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_BLEND_COLOR);
+     const auto r_reg = A6XX_RB_BLEND_CONSTANT_RED_FP32(.rb_blend_constant_red_fp32 = r);
+     const uint32_t rgba[4] = {
+         std::bit_cast<uint32_t>(r),
+@@ -3666,7 +3725,7 @@ NmEmitStatus emit_metal_default_dynamic_state(IbWriter &writer, uint32_t render_
+         st = writer.emit_reg32(VPC_PC_CNTL(A7XX, .primitive_restart = false));
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (reset_mask == NM_DYN_RESET_ALL) {
++    if ((reset_mask & NM_DYN_RESET_LRZ) != 0u || reset_mask == NM_DYN_RESET_ALL) {
+         // Ensure LRZ starts explicitly disabled at every render pass begin (both GMEM and Sysmem)
+         // since GRAS_LRZ_CNTL / RB_LRZ_CNTL are managed dynamically outside precompiled PSO SDS.
+         st = writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
+@@ -3685,6 +3744,7 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+                                    NmSysmemLrzState &lrz_out,
+                                    bool is_reuse,
+                                    uint32_t saved_clear_depth_bits) {
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_LRZ);
+     lrz_out = NmSysmemLrzState{};
+     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
+         return NM_EMIT_OK;
+@@ -4245,6 +4305,7 @@ NmEmitStatus emit_fs_prefetch_state(IbWriter &writer, const NmFsPrefetchPayload
+     if (pl.count > 4u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_FS_PREFETCH);
+     const auto cntl = A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(
+         .count = pl.count,
+         .ij_write_disable = (pl.ij_write_disable != 0),
+@@ -4401,6 +4462,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+     // Metal enables primitive restart by default for all indexed draws (0xFFFF for U16, 0xFFFFFFFF
+     // for U32) with optional SPI override via setPrimitiveRestartEnabled[:index:].
+     if (emit_prim_restart) {
++        writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_PRIM_RESTART);
+         if (prim_restart_enable) {
+             const uint32_t restart_idx = has_custom_restart_index
+                 ? (is_u32 ? custom_restart_index : (custom_restart_index & 0xFFFFu))
+@@ -4518,6 +4580,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+         if (st != NM_EMIT_OK) return st;
+     }
+     if (emit_prim_restart) {
++        writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_PRIM_RESTART);
+         if (prim_restart_enable) {
+             const uint32_t restart_idx = has_custom_restart_index
+                 ? (is_u32 ? custom_restart_index : (custom_restart_index & 0xFFFFu))
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index b83fba6..6e77641 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -18674,6 +18674,103 @@ int main(int argc, char **argv) {
+     }
+     test_uke_a732_gmem();
+     test_uke_msaa_clear_sysmem_fallback();
++
++    // Wave 29B: Consecutive SYSMEM pass state cache & dirty dynamic state reset verification.
++    {
++        const char *dis_env = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_STATE_CACHE");
++        const bool cache_disabled = (dis_env && dis_env[0] != '\0' && dis_env[0] != '0');
++        const uint64_t va0 = NM_ADRENO740_VA_START + 0x200000ULL;
++        const uint64_t va1 = NM_ADRENO740_VA_START + 0x400000ULL;
++        NmRenderPassBeginPayload rp1{};
++        rp1.render_width = 512u;
++        rp1.render_height = 512u;
++        rp1.render_mode = NM_RENDER_MODE_SYSMEM;
++        rp1.color_count = 1u;
++        rp1.sample_count = 1u;
++        rp1.colors[0].va = va0;
++        rp1.colors[0].size_bytes = 512ULL * 512ULL * 4ULL;
++        rp1.colors[0].width = 512u;
++        rp1.colors[0].height = 512u;
++        rp1.colors[0].stride_bytes = 512u * 4u;
++        rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++        rp1.colors[0].layout = NM_LAYOUT_LINEAR;
++        rp1.colors[0].load_action = NM_LOAD_ACTION_LOAD;
++        rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
++
++        nm::pm4::IbWriter w(nm::pm4::IbLimits{});
++        assert(w.ensure_budget(4096u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++
++        // Pass 1 (1 MRT): full SYSMEM emit; dirty blend_color only.
++        assert(w.begin_pass(1, true) == NM_EMIT_OK);
++        const uint32_t p1_start = w.word_count();
++        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, rp1, nullptr, 0u) == NM_EMIT_OK);
++        const uint32_t p1_begin_dw = w.word_count() - p1_start;
++        assert(nm::pm4::emit_blend_color_state(w, 0.25f, 0.5f, 0.75f, 1.0f) == NM_EMIT_OK);
++        assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
++        assert(w.end_pass(1) == NM_EMIT_OK);
++
++        // Pass 2 (identical 1 MRT): should skip MRT[1..7] zeroing & untouched dyn state (depth/stencil/vp).
++        assert(w.begin_pass(2, true) == NM_EMIT_OK);
++        const uint32_t p2_start = w.word_count();
++        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, rp1, nullptr, 0u) == NM_EMIT_OK);
++        const uint32_t p2_begin_dw = w.word_count() - p2_start;
++        assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
++        assert(w.end_pass(2) == NM_EMIT_OK);
++
++        // Pass 3 (2 MRTs): binds MRT0 + MRT1.
++        NmRenderPassBeginPayload rp2 = rp1;
++        rp2.color_count = 2u;
++        rp2.colors[1] = rp1.colors[0];
++        rp2.colors[1].va = va1;
++        assert(w.begin_pass(3, true) == NM_EMIT_OK);
++        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, rp2, nullptr, 0u) == NM_EMIT_OK);
++        assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
++        assert(w.end_pass(3) == NM_EMIT_OK);
++
++        // Pass 4 (1 MRT again): MUST zero MRT1 (but still skip MRT2..7).
++        assert(w.begin_pass(4, true) == NM_EMIT_OK);
++        const uint32_t p4_start = w.word_count();
++        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, rp1, nullptr, 0u) == NM_EMIT_OK);
++        const uint32_t p4_begin_dw = w.word_count() - p4_start;
++        assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
++        assert(w.end_pass(4) == NM_EMIT_OK);
++
++        // Pass 5 (intervening compute): invalidates SYSMEM state cache; Pass 6 must emit full state.
++        assert(w.ensure_budget(512u, 0u, 0u, NM_IB_SEG_CONTAINS_COMPUTE) == NM_EMIT_OK);
++        const uint32_t cs_pl[4] = {0u, 1u, 1u, 1u};
++        assert(w.emit_pkt7(CP_EXEC_CS, cs_pl, 4u) == NM_EMIT_OK);
++        assert(w.begin_pass(6, true) == NM_EMIT_OK);
++        const uint32_t p6_start = w.word_count();
++        assert(nm::pm4::emit_sysmem_render_pass_begin_mrt(w, rp1, nullptr, 0u) == NM_EMIT_OK);
++        const uint32_t p6_begin_dw = w.word_count() - p6_start;
++        assert(nm::pm4::emit_sysmem_render_pass_end(w) == NM_EMIT_OK);
++        assert(w.end_pass(6) == NM_EMIT_OK);
++
++        nm::pm4::SegmentedBatch batch{};
++        assert(w.finish(batch) == NM_EMIT_OK);
++
++        if (cache_disabled) {
++            assert(p2_begin_dw == p1_begin_dw);
++            assert(p4_begin_dw == p1_begin_dw);
++            assert(p6_begin_dw == p1_begin_dw);
++        } else {
++            assert(p2_begin_dw < p1_begin_dw / 2u);
++            assert(p4_begin_dw > p2_begin_dw && p4_begin_dw < p1_begin_dw);
++            assert(p6_begin_dw == p1_begin_dw);
++            // Check Pass 2 emitted blend color reset (0.0f), skipped RB_DEPTH_CNTL, and Pass 4 zeroed RB_MRT1_BUF_INFO.
++            const uint32_t reg_blend_r = A6XX_RB_BLEND_CONSTANT_RED_FP32(.rb_blend_constant_red_fp32 = 0.0f).reg;
++            const uint32_t reg_depth_cntl = A6XX_RB_DEPTH_CNTL(.z_test_enable = false).reg;
++            const uint32_t reg_mrt1_info = RB_MRT_BUF_INFO(A7XX, 1, .dword = 0u).reg;
++            std::vector<uint32_t> p2_words(batch.words.begin() + p2_start, batch.words.begin() + p2_start + p2_begin_dw);
++            std::vector<uint32_t> p4_words(batch.words.begin() + p4_start, batch.words.begin() + p4_start + p4_begin_dw);
++            uint32_t tmp = 0xDEADBEEFu;
++            assert(::last_reg_value(p2_words, reg_blend_r, &tmp) && tmp == 0u);
++            assert(!::last_reg_value(p2_words, reg_depth_cntl, &tmp));
++            assert(::last_reg_value(p4_words, reg_mrt1_info, &tmp) && tmp == 0u);
++        }
++        std::printf("PASS: Wave 29B consecutive SYSMEM state cache + selective dyn/MRT reset\n");
++    }
++
+     std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
+     return 0;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0b4e47a..7caa484 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7556,15 +7556,16 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                          encMean, (uint32_t)eMax);
+                 nm_v2_ws_send_telemetry(self->_acceleratorPort, b1);
+                 nm_v2_ws_send_telemetry(self->_acceleratorPort, b2);
+-                uint64_t tCnt = 0ULL, p1Ns = 0ULL, p2sNs = 0ULL, p2eNs = 0ULL, p3Ns = 0ULL;
+-                nm_v2_take_commit_timing(&tCnt, &p1Ns, &p2sNs, &p2eNs, &p3Ns);
++                uint64_t tCnt = 0ULL, p1Ns = 0ULL, p2sNs = 0ULL, p2eNs = 0ULL, p3Ns = 0ULL, p3IoNs = 0ULL;
++                nm_v2_take_commit_timing(&tCnt, &p1Ns, &p2sNs, &p2eNs, &p3Ns, &p3IoNs);
+                 if (tCnt > 0ULL) {
+                     char b3[64];
+-                    snprintf(b3, sizeof b3, "p1=%u p2s=%u p2e=%u p3=%u n=%u",
++                    snprintf(b3, sizeof b3, "p1=%u p2s=%u p2e=%u p3=%u io=%u n=%u",
+                              (unsigned)(p1Ns / (tCnt * 1000ULL)),
+                              (unsigned)(p2sNs / (tCnt * 1000ULL)),
+                              (unsigned)(p2eNs / (tCnt * 1000ULL)),
+                              (unsigned)(p3Ns / (tCnt * 1000ULL)),
++                             (unsigned)(p3IoNs / (tCnt * 1000ULL)),
+                              (unsigned)tCnt);
+                     nm_v2_ws_send_telemetry(self->_acceleratorPort, b3);
+                 }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 69eec81..7edad4a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1080,7 +1080,8 @@ void nm_v2_take_commit_timing(uint64_t *out_count,
+                               uint64_t *out_p1_ns,
+                               uint64_t *out_p2s_ns,
+                               uint64_t *out_p2e_ns,
+-                              uint64_t *out_p3_ns);
++                              uint64_t *out_p3_ns,
++                              uint64_t *out_p3_io_ns);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+ 
+ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index cfa21df..cbf32d3 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -689,6 +689,15 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         self.manifest_submit_supported && (self.params.flags & params_flags::SUBMIT_MANIFEST) != 0
+     }
+ 
++    pub fn needs_scoped_imports(&self) -> bool {
++        self.manifest_submit_active() || self.scoped_submit_supported
++    }
++
++    #[doc(hidden)]
++    pub fn set_scoped_submit_supported_for_test(&mut self, supported: bool) {
++        self.scoped_submit_supported = supported;
++    }
++
+     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
+     pub fn manifest_flex_active(&self) -> bool {
+         self.manifest_flex_supported
+@@ -2155,6 +2164,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             total_bytes: usize,
+             aligned_64: usize,
+             placed_ib2: Vec<(u32, u32, usize)>,
++            patch_bo_offs: Vec<usize>,
+         }
+         let mut prepared_segs: Vec<PreparedSeg> = Vec::with_capacity(segments.len());
+         let mut total_ring_bytes: usize = 0;
+@@ -2165,10 +2175,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 _ => return Err(XnuAdrenoError::EmptySubmission),
+             };
+             let mut placed_ib2: Vec<(u32, u32, usize)> = Vec::new();
++            let mut patch_bo_offs: Vec<usize> = Vec::with_capacity(seg.ib2_patches.len());
+             let mut total_bytes = ib1_byte_len;
+             if !seg.ib2_patches.is_empty() {
+                 let mut cursor = ib1_byte_len;
+                 let mut used_spans: Vec<(usize, usize)> = Vec::with_capacity(seg.ib2_patches.len());
++                let mut last_pkt_end: usize = 0;
++                let mut monotonic_spans = true;
++                let mut placed_map: Option<BTreeMap<(u32, u32), usize>> =
++                    if seg.ib2_patches.len() > 16 {
++                        Some(BTreeMap::new())
++                    } else {
++                        None
++                    };
+                 for p in seg.ib2_patches {
+                     let ib1_off = p.ib1_word_offset as usize;
+                     let ib2_off = p.ib2_word_offset as usize;
+@@ -2208,19 +2227,45 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             "malformed or out-of-bounds IB2 patch",
+                         ));
+                     };
+-                    if used_spans
+-                        .iter()
+-                        .any(|&(s, e)| pkt_start < e && s < pkt_end)
+-                    {
+-                        return Err(XnuAdrenoError::InvalidArgument(
+-                            "duplicate or overlapping IB1 patch destination",
+-                        ));
++                    if monotonic_spans && pkt_start >= last_pkt_end {
++                        last_pkt_end = pkt_end;
++                    } else {
++                        monotonic_spans = false;
++                        if used_spans
++                            .iter()
++                            .any(|&(s, e)| pkt_start < e && s < pkt_end)
++                        {
++                            return Err(XnuAdrenoError::InvalidArgument(
++                                "duplicate or overlapping IB1 patch destination",
++                            ));
++                        }
+                     }
+                     used_spans.push((pkt_start, pkt_end));
+-                    if !placed_ib2
++                    let bo_off = if let Some(ref mut map) = placed_map {
++                        if let Some(&existing) = map.get(&(p.ib2_word_offset, p.ib2_word_count)) {
++                            existing
++                        } else {
++                            let aligned_cur = cursor
++                                .checked_add(IB2_BLOCK_ALIGN_BYTES - 1)
++                                .map(|v| v & !(IB2_BLOCK_ALIGN_BYTES - 1))
++                                .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
++                            let ib2_bytes = ib2_cnt
++                                .checked_mul(4)
++                                .ok_or(XnuAdrenoError::InvalidArgument("IB2 byte overflow"))?;
++                            let next_cur = aligned_cur
++                                .checked_add(ib2_bytes)
++                                .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
++                            placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
++                            map.insert((p.ib2_word_offset, p.ib2_word_count), aligned_cur);
++                            cursor = next_cur;
++                            aligned_cur
++                        }
++                    } else if let Some(&(_, _, existing)) = placed_ib2
+                         .iter()
+-                        .any(|&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
++                        .find(|&&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+                     {
++                        existing
++                    } else {
+                         let aligned_cur = cursor
+                             .checked_add(IB2_BLOCK_ALIGN_BYTES - 1)
+                             .map(|v| v & !(IB2_BLOCK_ALIGN_BYTES - 1))
+@@ -2233,7 +2278,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                             .ok_or(XnuAdrenoError::InvalidArgument("IB2 layout overflow"))?;
+                         placed_ib2.push((p.ib2_word_offset, p.ib2_word_count, aligned_cur));
+                         cursor = next_cur;
+-                    }
++                        aligned_cur
++                    };
++                    patch_bo_offs.push(bo_off);
+                 }
+                 total_bytes = cursor;
+             }
+@@ -2249,6 +2296,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 total_bytes,
+                 aligned_64,
+                 placed_ib2,
++                patch_bo_offs,
+             });
+         }
+ 
+@@ -2278,13 +2326,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                                 (word_cnt as usize) * 4,
+                             );
+                         }
+-                        for p in seg.ib2_patches {
+-                            let bo_off = prep
+-                                .placed_ib2
+-                                .iter()
+-                                .find(|&&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+-                                .map(|&(_, _, off)| off)
+-                                .unwrap_or(0);
++                        for (p, &bo_off) in seg.ib2_patches.iter().zip(prep.patch_bo_offs.iter()) {
+                             let target_iova = seg_iova.wrapping_add(bo_off as u64);
+                             let lo = (target_iova as u32).to_le_bytes();
+                             let hi = ((target_iova >> 32) as u32).to_le_bytes();
+@@ -2479,12 +2521,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     let src_ptr = seg.ib2_words.as_ptr().add(src_off as usize).cast::<u8>();
+                     core::ptr::copy_nonoverlapping(src_ptr, ptr.add(bo_off), (word_cnt as usize) * 4);
+                 }
+-                for p in seg.ib2_patches {
+-                    let bo_off = placed_ib2
+-                        .iter()
+-                        .find(|&&(o, c, _)| o == p.ib2_word_offset && c == p.ib2_word_count)
+-                        .map(|&(_, _, off)| off)
+-                        .unwrap_or(0);
++                for (p, &bo_off) in seg.ib2_patches.iter().zip(prep.patch_bo_offs.iter()) {
+                     let target_iova = iova.wrapping_add(bo_off as u64);
+                     let lo = (target_iova as u32).to_le_bytes();
+                     let hi = ((target_iova >> 32) as u32).to_le_bytes();
+@@ -4930,5 +4967,60 @@ mod tests {
+             Err(XnuAdrenoError::UnsupportedChip(0x4303_0B01))
+         ));
+     }
++
++    #[test]
++    fn wave29d_ib2_patch_linear_many_and_out_of_order_overlap_reject() {
++        let mut tr = MockXnuTransport::default();
++        tr.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST;
++        let mut bk = XnuAdrenoBackend::new(tr, 1).unwrap();
++        assert!(bk.needs_scoped_imports());
++
++        let mut tr_nom = MockXnuTransport::default();
++        tr_nom.params_flags &= !params_flags::SUBMIT_MANIFEST;
++        let mut bk_nom = XnuAdrenoBackend::new(tr_nom, 1).unwrap();
++        assert!(bk_nom.needs_scoped_imports());
++        bk_nom.set_scoped_submit_supported_for_test(false);
++        assert!(!bk_nom.needs_scoped_imports());
++
++        // > 32 monotonic IB2 patches (exercises BTreeMap dedup + O(P) monotonic span path).
++        let n_patches = 36usize;
++        let mut ib1 = Vec::with_capacity(n_patches * 4 + 2);
++        let mut patches = Vec::with_capacity(n_patches);
++        for i in 0..n_patches {
++            let base = ib1.len() as u32;
++            ib1.push(CP_INDIRECT_BUFFER_PKT7_HDR_3);
++            ib1.push(0);
++            ib1.push(0);
++            ib1.push(4);
++            patches.push(Ib2Patch {
++                ib1_word_offset: base + 1,
++                ib2_word_offset: if i % 2 == 0 { 0 } else { 4 },
++                ib2_word_count: 4,
++            });
++        }
++        let ib2 = [0x1111_1111u32; 8];
++        let seg = IbSubmitSegment {
++            ib1_words: &ib1,
++            ib2_words: &ib2,
++            ib2_patches: &patches,
++        };
++        assert!(bk.submit_ib_segments_with_manifest(&[seg], &[], None, 1_000_000).is_ok());
++
++        // Out-of-order overlap must still be rejected cleanly.
++        let bad_patches = [
++            Ib2Patch { ib1_word_offset: 5, ib2_word_offset: 0, ib2_word_count: 4 },
++            Ib2Patch { ib1_word_offset: 1, ib2_word_offset: 0, ib2_word_count: 4 },
++            Ib2Patch { ib1_word_offset: 5, ib2_word_offset: 4, ib2_word_count: 4 },
++        ];
++        let bad_seg = IbSubmitSegment {
++            ib1_words: &ib1,
++            ib2_words: &ib2,
++            ib2_patches: &bad_patches,
++        };
++        assert!(matches!(
++            bk.submit_ib_segments_with_manifest(&[bad_seg], &[], None, 1_000_000),
++            Err(XnuAdrenoError::InvalidArgument("duplicate or overlapping IB1 patch destination"))
++        ));
++    }
+ }
+ 
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index b4ff1e9..52c8184 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -411,15 +411,30 @@ pub mod iokit {
+                 }
+                 TransportChannel::Tunnel { selector } => {
+                     let total_len = 8 + input.len();
+-                    let mut stack_buf = [0u8; 4096];
++                    let mut stack_buf = core::mem::MaybeUninit::<[u8; 4096]>::uninit();
+                     let mut heap_buf: Vec<u8>;
+-                    let send_slice: &[u8] = if total_len <= stack_buf.len() {
+-                        stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+-                        stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
+-                        if !input.is_empty() {
+-                            stack_buf[8..total_len].copy_from_slice(input);
++                    let send_slice: &[u8] = if total_len <= 4096 {
++                        unsafe {
++                            let dst = stack_buf.as_mut_ptr().cast::<u8>();
++                            core::ptr::copy_nonoverlapping(
++                                NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes().as_ptr(),
++                                dst,
++                                4,
++                            );
++                            core::ptr::copy_nonoverlapping(
++                                abi_method.to_le_bytes().as_ptr(),
++                                dst.add(4),
++                                4,
++                            );
++                            if !input.is_empty() {
++                                core::ptr::copy_nonoverlapping(
++                                    input.as_ptr(),
++                                    dst.add(8),
++                                    input.len(),
++                                );
++                            }
++                            core::slice::from_raw_parts(dst, total_len)
+                         }
+-                        &stack_buf[..total_len]
+                     } else {
+                         heap_buf = Vec::with_capacity(total_len);
+                         heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index dc9e292..89ec7a9 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2838,7 +2838,13 @@ impl CommandPlan {
+             }
+             v[idx] = true;
+         };
+-        {
++        let has_any_ds_pass = !self.pass_separate_stencil.is_empty()
++            || self
++                .arenas
++                .pass_descs
++                .iter()
++                .any(|d| d.depth_stencil_attachment.is_some());
++        if has_any_ds_pass {
+             static DISABLE_RO_DS_NO_FB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+             let disable_ro_ds = *DISABLE_RO_DS_NO_FB.get_or_init(|| {
+                 matches!(std::env::var("NATIVE_METAL_DISABLE_RO_DS_NO_FB").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+@@ -3015,7 +3021,9 @@ impl CommandPlan {
+         // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
+         // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
+         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
++        // Also accumulates per-pass draw counts in the same pass so Pass 4 can skip when 0 passes fuse.
+         let pass_flags = &mut scratch.pass_flags;
++        let pass_draw_counts = &mut scratch.pass_draw_counts;
+         {
+             let mut scan_pid: u32 = 0;
+             let mut scan_self_fb = false;
+@@ -3071,6 +3079,21 @@ impl CommandPlan {
+             };
+             let arenas = &self.arenas;
+             for op in &self.ops {
++                if scan_pid != 0 {
++                    let draws = match op {
++                        PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
++                        | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => *draw_count,
++                        op if is_draw_op(op) => 1,
++                        _ => 0,
++                    };
++                    if draws != 0 {
++                        let idx = scan_pid as usize;
++                        if idx >= pass_draw_counts.len() {
++                            pass_draw_counts.resize(idx + 1, 0);
++                        }
++                        pass_draw_counts[idx] = pass_draw_counts[idx].saturating_add(draws);
++                    }
++                }
+                 match op {
+                     PlannedOp::BeginPass { pass_id, desc, .. } => {
+                         scan_pid = *pass_id;
+@@ -3312,10 +3335,9 @@ impl CommandPlan {
+                 self.max_ib_relocs,
+             );
+         }
+-        // Draws per pass after fusion (an indirect draw counts its maximum draw count), for the
+-        // single-draw Load+Store SYSMEM routing below.
+-        let pass_draw_counts = &mut scratch.pass_draw_counts;
+-        {
++        // Re-scan draws per pass only if Phase 5A fused passes (updating merged pass_id draw counts).
++        if telemetry.gmem_fused_pass_count > 0 {
++            pass_draw_counts.clear();
+             let mut scan_pid: u32 = 0;
+             for op in &self.ops {
+                 let draws = match op {
+@@ -3341,15 +3363,17 @@ impl CommandPlan {
+                 }
+             }
+         }
+-        let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
++        let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<u32, PlanError> {
+             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+-                if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch)
+-                    || crate::layout::validate_ubwc4_surface(desc, samples).is_none()
+-                {
++                if !crate::layout::ubwc_eligible(desc, allow_ubwc_batch) {
+                     return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                 }
++                let Some(u) = crate::layout::validate_ubwc4_surface(desc, samples) else {
++                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                };
++                return Ok(u.pixel_layer_size);
+             }
+-            Ok(())
++            Ok(0)
+         };
+ 
+         let arenas = &self.arenas;
+@@ -3723,7 +3747,7 @@ impl CommandPlan {
+                             }
+                             let ridx = ensure_res(att.texture, &mut resources, res_index_by_id)?;
+                             let rdesc = resources[ridx as usize];
+-                            validate_ubwc_usage(&rdesc, samples)?;
++                            let color_ubwc_layer_size = validate_ubwc_usage(&rdesc, samples)?;
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+@@ -3770,7 +3794,7 @@ impl CommandPlan {
+                                 if res_desc.pixel_format != rdesc.pixel_format {
+                                     return Err(PlanError::Emit(EmitStatus::InvalidArgument));
+                                 }
+-                                validate_ubwc_usage(&res_desc, 1)?;
++                                let res_ubwc_layer_size = validate_ubwc_usage(&res_desc, 1)?;
+                                 emit_barrier_if_needed(
+                                     hazards,
+                                     &mut commands,
+@@ -3792,9 +3816,7 @@ impl CommandPlan {
+                                 } else if res_desc.layout
+                                     == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                 {
+-                                    crate::layout::validate_ubwc4_surface(&res_desc, 1)
+-                                        .map(|u| u.pixel_layer_size)
+-                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
++                                    res_ubwc_layer_size
+                                 } else {
+                                     res_desc.stride_bytes.saturating_mul(res_desc.height)
+                                 };
+@@ -3826,9 +3848,7 @@ impl CommandPlan {
+                             } else if rdesc.layout
+                                 == native_metal_schema::ImageLayout::Ubwc4 as u16
+                             {
+-                                crate::layout::validate_ubwc4_surface(&rdesc, samples)
+-                                    .map(|u| u.pixel_layer_size)
+-                                    .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
++                                color_ubwc_layer_size
+                             } else {
+                                 rdesc.stride_bytes.saturating_mul(rdesc.height)
+                             };
+@@ -8266,15 +8286,79 @@ fn fuse_legal_intra_cb_gmem_passes(
+     let max_fused_pass_ops: usize = if allow_subset_mrt { 1024 } else { 192 };
+     let max_fused_pass_draws: usize = if allow_subset_mrt { 128 } else { 48 };
+ 
+-    // Fusion needs an EndPass immediately followed by a described BeginPass. Without one the
+-    // rewrite below reproduces `ops` unchanged, so skip it (the common single-pass case).
+-    let has_adjacent_passes = ops.windows(2).any(|w| {
+-        matches!(
+-            (w[0], w[1]),
+-            (PlannedOp::EndPass { .. }, PlannedOp::BeginPass { desc: Some(_), .. })
+-        )
+-    });
+-    if !has_adjacent_passes {
++    // Fast zero-copy pre-check: fusion requires two directly adjacent GMEM passes with matching
++    // dimensions/samples/array_len and at least one shared color (Store->Load) or DS attachment.
++    let mut has_fusion_candidate = false;
++    {
++        let mut cur_begin: Option<(u32, u32)> = None;
++        let mut last_ended: Option<(u32, u32)> = None;
++        for op in ops.iter() {
++            match *op {
++                PlannedOp::BeginPass {
++                    desc: Some(d2_idx),
++                    array_len: arr2,
++                    ..
++                } => {
++                    if let Some((d1_idx, arr1)) = last_ended {
++                        if arr1 == arr2 {
++                            let d1 = &arenas.pass_descs[d1_idx as usize];
++                            let d2 = &arenas.pass_descs[d2_idx as usize];
++                            if d1.render_mode == RenderMode::Gmem
++                                && d2.render_mode == RenderMode::Gmem
++                                && d1.render_width == d2.render_width
++                                && d1.render_height == d2.render_height
++                                && d1.sample_count.max(1) == d2.sample_count.max(1)
++                            {
++                                let color_match = d1
++                                    .color_attachments
++                                    .iter()
++                                    .zip(d2.color_attachments.iter())
++                                    .any(|(a1, a2)| {
++                                        a1.texture.id != 0
++                                            && a1.texture == a2.texture
++                                            && a1.resolve_texture.is_none()
++                                            && a1.store_action == StoreAction::Store
++                                            && a2.load_action == LoadAction::Load
++                                    });
++                                let ds_match = match (
++                                    d1.depth_stencil_attachment,
++                                    d2.depth_stencil_attachment,
++                                ) {
++                                    (Some(ds1), Some(ds2)) => {
++                                        ds1.texture == ds2.texture
++                                            && ds1.resolve_texture.is_none()
++                                            && ds2.resolve_texture.is_none()
++                                            && (ds2.load_action == LoadAction::Load
++                                                || (d2.stencil_flags
++                                                    & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS)
++                                                    != 0)
++                                    }
++                                    _ => false,
++                                };
++                                if color_match || ds_match {
++                                    has_fusion_candidate = true;
++                                    break;
++                                }
++                            }
++                        }
++                    }
++                    cur_begin = Some((d2_idx, arr2));
++                    last_ended = None;
++                }
++                PlannedOp::BeginPass { desc: None, .. } => {
++                    cur_begin = None;
++                    last_ended = None;
++                }
++                PlannedOp::EndPass { .. } => {
++                    last_ended = cur_begin.take();
++                }
++                _ => {
++                    last_ended = None;
++                }
++            }
++        }
++    }
++    if !has_fusion_candidate {
+         return 0;
+     }
+ 
+@@ -10112,4 +10196,61 @@ mod occlusion_query_tests {
+                 && c.inline_args[2] == 4
+         }));
+     }
++
++    #[test]
++    fn wave29c_skip_ds_scan_draw_count_and_fusion_precheck() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let flags_all = batch_flags::RELEASE_NO_SAMPLING
++            | batch_flags::ALLOW_GMEM_BINNING
++            | batch_flags::ALLOW_UBWC;
++
++        let rt0 = reg_rt(&mut reg, 5001);
++        let rt1 = reg_rt(&mut reg, 5002);
++
++        // 1. Two 0-DS single-draw Load+Store passes on disjoint targets: skips DS scan & fusion copy,
++        //    accurately counts draws per pass so single-draw Load+Store routes to SYSMEM!
++        let mut sys_plan = CommandPlan::new(71, BackendKind::XnuAdreno, 0, flags_all);
++        for rt in [rt0, rt1] {
++            let color = [RenderPassAttachment {
++                texture: rt,
++                resolve_texture: None,
++                load_action: LoadAction::Load,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            sys_plan
++                .begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0)
++                .unwrap();
++            sys_plan
++                .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
++                .unwrap();
++            sys_plan.end_render_pass().unwrap();
++        }
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen_sys = sys_plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        assert_eq!(frozen_sys.telemetry.gmem_fused_pass_count, 0);
++        assert_eq!(frozen_sys.telemetry.sysmem_pass_count, 2);
++
++        // 2. Adjacent GMEM Clear+Store -> Load+Store on same target still hits fusion pre-check & fuses.
++        let mut gmem_plan = CommandPlan::new(72, BackendKind::XnuAdreno, 0, flags_all);
++        for load in [LoadAction::Clear, LoadAction::Load] {
++            let color = [RenderPassAttachment {
++                texture: rt0,
++                resolve_texture: None,
++                load_action: load,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            gmem_plan
++                .begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Gmem, 0, 0, false, 0)
++                .unwrap();
++            gmem_plan
++                .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
++                .unwrap();
++            gmem_plan.end_render_pass().unwrap();
++        }
++        let mut cache2 = CacheOwnershipTracker::default();
++        let frozen_gmem = gmem_plan.freeze_to_batch_inprocess(&reg, &mut cache2, 1).unwrap();
++        assert_eq!(frozen_gmem.telemetry.gmem_fused_pass_count, 1);
++    }
+ }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 209ec49..45f5260 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -430,6 +430,10 @@ struct DeviceInner {
+     submitted_fences: BTreeMap<u64, NmFenceToken>,
+     /// Root BO tokens whose `free_bo()` returned an error and must be retried until freed.
+     pending_bo_free_retries: Vec<NmResourceToken>,
++    /// Wave 29D: When `true` (during pre-submit `drain_pending_destroys`), `free_or_defer_bo` pushes
++    /// retired root BO tokens onto `ready_to_free_bos` so synchronous `BO_FREE` traps run AFTER GPU submit.
++    defer_bo_frees: bool,
++    ready_to_free_bos: Vec<NmResourceToken>,
+     /// Owned root BOs destroyed with zero explicit leases while GPU fences were still in flight;
+     /// kept mapped in SMMU until `retire_fence` completes so Tier-2 bindless shaders referencing
+     /// them via `gpuAddress`/`gpuResourceID` can never hit a use-after-unmap translation fault.
+@@ -650,6 +654,27 @@ impl DeviceInner {
+             }
+         }
+     }
++    fn free_or_defer_bo(&mut self, tok: NmResourceToken) -> bool {
++        if self.defer_bo_frees {
++            self.ready_to_free_bos.push(tok);
++            true
++        } else {
++            self.backend.free_bo(tok).is_ok()
++        }
++    }
++
++    fn flush_ready_to_free_bos(&mut self) {
++        self.defer_bo_frees = false;
++        if self.ready_to_free_bos.is_empty() {
++            return;
++        }
++        let toks = core::mem::take(&mut self.ready_to_free_bos);
++        for tok in toks {
++            if self.backend.free_bo(tok).is_err() {
++                self.queue_failed_bo_free(tok);
++            }
++        }
++    }
+ }
+ 
+ #[allow(dead_code)]
+@@ -667,6 +692,7 @@ fn parse_vsc_bo_bytes(env_val: Option<&str>) -> u64 {
+ 
+ impl Drop for DeviceInner {
+     fn drop(&mut self) {
++        self.flush_ready_to_free_bos();
+         if let Some((_, tok, _, _)) = self.lrz_scratch_bo.take() {
+             let _ = self.backend.free_bo(tok);
+         }
+@@ -794,7 +820,7 @@ impl DeviceInner {
+                 } else {
+                     None
+                 };
+-                if self.backend.free_bo(tok).is_ok() {
++                if self.free_or_defer_bo(tok) {
+                     if let Some((va, sz)) = freed_va {
+                         if va != 0 && sz > 0 {
+                             self.pending_lrz_invalidations.push((va, sz));
+@@ -901,7 +927,7 @@ impl DeviceInner {
+             }
+             if let Some((_, tok)) = self.pending_fence_bo_frees.pop_front() {
+                 self.note_lrz_bo_freed(tok);
+-                if self.backend.free_bo(tok).is_ok() {
++                if self.free_or_defer_bo(tok) {
+                     self.tiled_sample_counts.remove(&tok.id);
+                     self.root_cpu_write_gen.remove(&tok.id);
+                     self.cache.remove(tok);
+@@ -1129,6 +1155,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             tiled_sample_counts: metal_plan::FxHashMap::default(),
+             submitted_fences: BTreeMap::new(),
+             pending_bo_free_retries: Vec::new(),
++            defer_bo_frees: false,
++            ready_to_free_bos: Vec::new(),
+             pending_fence_bo_frees: std::collections::VecDeque::new(),
+             pending_ex_roots: BTreeSet::new(),
+             retired_freed_ex_roots: BTreeSet::new(),
+@@ -2756,7 +2784,7 @@ fn resource_destroy_locked(
+                     }
+                 }
+                 g.note_lrz_bo_freed(tok);
+-                if g.backend.free_bo(tok).is_err() {
++                if !g.free_or_defer_bo(tok) {
+                     // C2-P0.4: Retain token in retry queue and propagate kernel BO_FREE failure.
+                     g.queue_failed_bo_free(tok);
+                     if track_ex_status {
+@@ -8114,6 +8142,7 @@ static COMMIT_TIMING_P1_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::At
+ static COMMIT_TIMING_P2S_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static COMMIT_TIMING_P2E_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static COMMIT_TIMING_P3_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static COMMIT_TIMING_P3_IO_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_enable_commit_timing(enable: u32) {
+@@ -8127,12 +8156,14 @@ pub extern "C" fn nm_v2_take_commit_timing(
+     out_p2s_ns: *mut u64,
+     out_p2e_ns: *mut u64,
+     out_p3_ns: *mut u64,
++    out_p3_io_ns: *mut u64,
+ ) {
+     let cnt = COMMIT_TIMING_COUNT.swap(0, Ordering::Relaxed);
+     let p1 = COMMIT_TIMING_P1_NS.swap(0, Ordering::Relaxed);
+     let p2s = COMMIT_TIMING_P2S_NS.swap(0, Ordering::Relaxed);
+     let p2e = COMMIT_TIMING_P2E_NS.swap(0, Ordering::Relaxed);
+     let p3 = COMMIT_TIMING_P3_NS.swap(0, Ordering::Relaxed);
++    let p3_io = COMMIT_TIMING_P3_IO_NS.swap(0, Ordering::Relaxed);
+     unsafe {
+         if !out_count.is_null() {
+             *out_count = cnt;
+@@ -8149,6 +8180,9 @@ pub extern "C" fn nm_v2_take_commit_timing(
+         if !out_p3_ns.is_null() {
+             *out_p3_ns = p3;
+         }
++        if !out_p3_io_ns.is_null() {
++            *out_p3_io_ns = p3_io;
++        }
+     }
+ }
+ 
+@@ -8872,7 +8906,9 @@ fn batch_commit_impl(
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
++        g.defer_bo_frees = true;
+         d.drain_pending_destroys(&mut g);
++        g.defer_bo_frees = false;
+         d.drain_pending_cpu_writes(&mut g);
+ 
+         // Mirror view cache transitions onto their owning root BO token and evaluate verified
+@@ -9060,6 +9096,7 @@ fn batch_commit_impl(
+             g.clean_roots_scratch = clean_roots;
+         }
+         if let Some((root_tok, e)) = clean_err {
++            g.flush_ready_to_free_bos();
+             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
+             return NM_V2_ERR_BACKEND;
+         }
+@@ -9098,6 +9135,7 @@ fn batch_commit_impl(
+         let prepared_submit = match prepared_submit {
+             Ok(p) => p,
+             Err(e) => {
++                g.flush_ready_to_free_bos();
+                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
+                 return NM_V2_ERR_PLAN;
+             }
+@@ -9106,99 +9144,101 @@ fn batch_commit_impl(
+         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
+         // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
+         // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
+-        let mut import_seed_map = core::mem::take(&mut g.import_seed_map_scratch);
+-        import_seed_map.clear();
+-        let use_seed_map = import_seeds.len() > 8;
+-        if use_seed_map {
+-            for entry in import_seeds {
+-                match import_seed_map.entry(entry.token_id) {
+-                    std::collections::hash_map::Entry::Vacant(v) => {
+-                        v.insert(Some(entry.seed));
+-                    }
+-                    std::collections::hash_map::Entry::Occupied(mut o) => {
+-                        if *o.get() != Some(entry.seed) {
+-                            *o.get_mut() = None;
++        let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
++        scoped_imports.clear();
++        if g.backend.needs_scoped_imports() {
++            let mut import_seed_map = core::mem::take(&mut g.import_seed_map_scratch);
++            import_seed_map.clear();
++            let use_seed_map = import_seeds.len() > 8;
++            if use_seed_map {
++                for entry in import_seeds {
++                    match import_seed_map.entry(entry.token_id) {
++                        std::collections::hash_map::Entry::Vacant(v) => {
++                            v.insert(Some(entry.seed));
++                        }
++                        std::collections::hash_map::Entry::Occupied(mut o) => {
++                            if *o.get() != Some(entry.seed) {
++                                *o.get_mut() = None;
++                            }
+                         }
+                     }
+                 }
+             }
+-        }
+-        let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
+-            if import_seeds.is_empty() {
+-                return 0;
+-            }
+-            let matched_seed: Option<u32> = if use_seed_map {
+-                match import_seed_map.get(&root_id) {
+-                    Some(Some(seed)) => Some(*seed),
+-                    _ => return 0,
++            let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
++                if import_seeds.is_empty() {
++                    return 0;
+                 }
+-            } else {
+-                let mut ms: Option<u32> = None;
+-                for entry in import_seeds {
+-                    if entry.token_id == root_id {
+-                        match ms {
+-                            None => ms = Some(entry.seed),
+-                            Some(prev) if prev == entry.seed => {}
+-                            Some(_) => return 0,
++                let matched_seed: Option<u32> = if use_seed_map {
++                    match import_seed_map.get(&root_id) {
++                        Some(Some(seed)) => Some(*seed),
++                        _ => return 0,
++                    }
++                } else {
++                    let mut ms: Option<u32> = None;
++                    for entry in import_seeds {
++                        if entry.token_id == root_id {
++                            match ms {
++                                None => ms = Some(entry.seed),
++                                Some(prev) if prev == entry.seed => {}
++                                Some(_) => return 0,
++                            }
+                         }
+                     }
+-                }
+-                ms
+-            };
+-            let Some(seed) = matched_seed else {
+-                return 0;
++                    ms
++                };
++                let Some(seed) = matched_seed else {
++                    return 0;
++                };
++                let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
++                (1u64 << 63) | (u64::from(cpu_gen & 0x7fff_ffff) << 32) | u64::from(seed)
+             };
+-            let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
+-            (1u64 << 63) | (u64::from(cpu_gen & 0x7fff_ffff) << 32) | u64::from(seed)
+-        };
+ 
+-        // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
+-        // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+-        let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
+-        scoped_imports.clear();
+-        if prepared_submit.leases().len() <= 16 {
+-            for (tok, access) in prepared_submit.leases().iter() {
+-                let root_tok = g.root_bo_token(tok);
+-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+-                if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
+-                {
+-                    existing.is_write |= is_write;
+-                } else {
+-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+-                    scoped_imports.push(ScopedImportAccess {
+-                        token: root_tok,
+-                        is_write,
+-                        cpu_tag,
+-                    });
++            // Collect deduplicated root BO leases (`ScopedImportAccess`) for kernel Method 19
++            // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
++            if prepared_submit.leases().len() <= 16 {
++                for (tok, access) in prepared_submit.leases().iter() {
++                    let root_tok = g.root_bo_token(tok);
++                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
++                    if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
++                    {
++                        existing.is_write |= is_write;
++                    } else {
++                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
++                        scoped_imports.push(ScopedImportAccess {
++                            token: root_tok,
++                            is_write,
++                            cpu_tag,
++                        });
++                    }
+                 }
+-            }
+-        } else {
+-            let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
+-            idx_by_id.clear();
+-            for (tok, access) in prepared_submit.leases().iter() {
+-                let root_tok = g.root_bo_token(tok);
+-                let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+-                if let Some(&idx) = idx_by_id.get(&root_tok.id) {
+-                    scoped_imports[idx].is_write |= is_write;
+-                } else {
+-                    idx_by_id.insert(root_tok.id, scoped_imports.len());
+-                    let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
+-                    scoped_imports.push(ScopedImportAccess {
+-                        token: root_tok,
+-                        is_write,
+-                        cpu_tag,
+-                    });
++            } else {
++                let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
++                idx_by_id.clear();
++                for (tok, access) in prepared_submit.leases().iter() {
++                    let root_tok = g.root_bo_token(tok);
++                    let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
++                    if let Some(&idx) = idx_by_id.get(&root_tok.id) {
++                        scoped_imports[idx].is_write |= is_write;
++                    } else {
++                        idx_by_id.insert(root_tok.id, scoped_imports.len());
++                        let cpu_tag = compute_cpu_tag(root_tok.id, &g.root_cpu_write_gen);
++                        scoped_imports.push(ScopedImportAccess {
++                            token: root_tok,
++                            is_write,
++                            cpu_tag,
++                        });
++                    }
++                }
++                if idx_by_id.capacity() <= 1024 {
++                    idx_by_id.clear();
++                    g.scoped_idx_scratch = idx_by_id;
+                 }
+             }
+-            if idx_by_id.capacity() <= 1024 {
+-                idx_by_id.clear();
+-                g.scoped_idx_scratch = idx_by_id;
++            if import_seed_map.capacity() <= 1024 {
++                import_seed_map.clear();
++                g.import_seed_map_scratch = import_seed_map;
+             }
+         }
+-        if import_seed_map.capacity() <= 1024 {
+-            import_seed_map.clear();
+-            g.import_seed_map_scratch = import_seed_map;
+-        }
+ 
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         if seg_res.segment_count == 0
+@@ -9226,6 +9266,7 @@ fn batch_commit_impl(
+             }
+             lrz_commit_pin.disarm_locked(&mut g);
+             vsc_commit_pin.disarm_locked(&mut g);
++            g.flush_ready_to_free_bos();
+             drop(borrowed_pm4);
+             drop(g);
+             d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
+@@ -9236,13 +9277,21 @@ fn batch_commit_impl(
+             return NM_V2_OK;
+         }
+ 
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        let mut p3_io_ns: u64 = 0;
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let fence = {
+             let submit_res = if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+-                g.backend
+-                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                let t_io0 = timing_on.then(std::time::Instant::now);
++                let r = g
++                    .backend
++                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000);
++                if let Some(t_io0) = t_io0 {
++                    p3_io_ns = t_io0.elapsed().as_nanos() as u64;
++                }
++                r
+             } else {
+                 // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
+                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
+@@ -9255,6 +9304,7 @@ fn batch_commit_impl(
+                     let wc = seg_res.word_count;
+                     let i2w = seg_res.ib2_word_count;
+                     let i2p = seg_res.ib2_patch_count;
++                    g.flush_ready_to_free_bos();
+                     g.last_error = format!(
+                         "pm4 emitter returned null ptrs segs={} words={} ib2_words={} ib2_patches={}",
+                         sc, wc, i2w, i2p
+@@ -9293,6 +9343,7 @@ fn batch_commit_impl(
+                     let wc = seg_res.word_count;
+                     let i2w = seg_res.ib2_word_count;
+                     let i2p = seg_res.ib2_patch_count;
++                    g.flush_ready_to_free_bos();
+                     g.last_error = format!(
+                         "pm4 emitter invalid segment/ib2 slice segs={} words={} ib2_words={} ib2_patches={}",
+                         sc, wc, i2w, i2p
+@@ -9401,8 +9452,14 @@ fn batch_commit_impl(
+                         eprintln!("[NM-V2-RUST] COMMIT-SKIPPED shader IB (cs={} rp={}) -> CP_NOP", has_compute, has_render);
+                     }
+                     let nop = [0x7010_0001u32, 0u32];
+-                    g.backend
+-                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                    let t_io0 = timing_on.then(std::time::Instant::now);
++                    let r = g
++                        .backend
++                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000);
++                    if let Some(t_io0) = t_io0 {
++                        p3_io_ns = t_io0.elapsed().as_nanos() as u64;
++                    }
++                    r
+                 } else {
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
+@@ -9416,12 +9473,16 @@ fn batch_commit_impl(
+                             ib2_patches: patches.as_slice(),
+                         })
+                         .collect();
++                    let t_io0 = timing_on.then(std::time::Instant::now);
+                     let r = g.backend.submit_ib_segments_with_manifest(
+                         &submit_segs,
+                         &scoped_imports,
+                         None,
+                         5_000_000_000,
+                     );
++                    if let Some(t_io0) = t_io0 {
++                        p3_io_ns = t_io0.elapsed().as_nanos() as u64;
++                    }
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
+                     }
+@@ -9432,12 +9493,15 @@ fn batch_commit_impl(
+             match submit_res {
+                 Ok(f) => f,
+                 Err(e) => {
++                    g.flush_ready_to_free_bos();
+                     g.last_error = format!("submit_ibs failed: {:?}", e);
+                     return NM_V2_ERR_BACKEND;
+                 }
+             }
+         };
+ 
++        #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
++        let mut p3_io_ns: u64 = 0;
+         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+         let fence = {
+             #[cfg(any(test, feature = "host-mock"))]
+@@ -9448,12 +9512,17 @@ fn batch_commit_impl(
+                 g.last_frozen_as_gen = as_gen;
+             }
+             let nop = [0x7010_0001u32, 0u32];
+-            match g
++            let t_io0 = timing_on.then(std::time::Instant::now);
++            let sub_res = g
+                 .backend
+-                .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
+-            {
++                .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000);
++            if let Some(t_io0) = t_io0 {
++                p3_io_ns = t_io0.elapsed().as_nanos() as u64;
++            }
++            match sub_res {
+                 Ok(f) => f,
+                 Err(e) => {
++                    g.flush_ready_to_free_bos();
+                     g.last_error = format!("submit_ibs failed: {:?}", e);
+                     return NM_V2_ERR_BACKEND;
+                 }
+@@ -9493,6 +9562,7 @@ fn batch_commit_impl(
+         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+         lrz_commit_pin.disarm_locked(&mut g);
+         vsc_commit_pin.disarm_locked(&mut g);
++        g.flush_ready_to_free_bos();
+         unsafe {
+             *out_fence_value = fence.value;
+         }
+@@ -9532,6 +9602,7 @@ fn batch_commit_impl(
+             COMMIT_TIMING_P2S_NS.fetch_add(t2.saturating_duration_since(t1).as_nanos() as u64, Ordering::Relaxed);
+             COMMIT_TIMING_P2E_NS.fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
+             COMMIT_TIMING_P3_NS.fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Ordering::Relaxed);
++            COMMIT_TIMING_P3_IO_NS.fetch_add(p3_io_ns, Ordering::Relaxed);
+             COMMIT_TIMING_COUNT.fetch_add(1, Ordering::Relaxed);
+         }
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+@@ -14582,7 +14653,7 @@ mod tests {
+         nm_v2_enable_commit_timing(1);
+         nm_v2_take_commit_timing(
+             core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
+-            core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
+         );
+         let mut fence = 0u64;
+         assert_eq!(
+@@ -14596,11 +14667,13 @@ mod tests {
+         let mut p2s = 0u64;
+         let mut p2e = 0u64;
+         let mut p3 = 0u64;
+-        nm_v2_take_commit_timing(&mut cnt, &mut p1, &mut p2s, &mut p2e, &mut p3);
++        let mut p3_io = 0u64;
++        nm_v2_take_commit_timing(&mut cnt, &mut p1, &mut p2s, &mut p2e, &mut p3, &mut p3_io);
+         assert!(cnt >= 1);
++        assert!(p3_io <= p3);
+         let mut cnt2 = 99u64;
+         nm_v2_take_commit_timing(&mut cnt2, core::ptr::null_mut(), core::ptr::null_mut(),
+-                                 core::ptr::null_mut(), core::ptr::null_mut());
++                                 core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+         assert_eq!(cnt2, 0);
+         nm_v2_enable_commit_timing(0);
+ 
+@@ -14627,6 +14700,64 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    #[test]
++    fn wave29d_skip_scoped_imports_and_post_submit_bo_free() {
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST;
++        mock.auto_retire_status_page = true;
++        let mut backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
++        backend.set_scoped_submit_supported_for_test(false);
++        assert!(!backend.needs_scoped_imports());
++        let dev = device_create_with_backend(backend);
++        assert!(!dev.is_null());
++
++        let mut info1 = NmV2ResourceInfo::default();
++        let mut eff1 = 0u32;
++        assert_eq!(
++            nm_v2_resource_alloc_ex(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16,
++                ImageLayout::Linear as u16, 0, 0, 0, 0, ACCESS_READ | ACCESS_WRITE,
++                &mut eff1, &mut info1,
++            ),
++            NM_V2_OK
++        );
++        // Contended destroy queues into pending_destroys, drained inside next commit AFTER GPU submit.
++        {
++            let d = unsafe { &*dev };
++            let mut pd = d.pending_destroys.lock().unwrap();
++            pd.push(NmResourceToken {
++                id: info1.token_id,
++                generation: info1.token_generation,
++                kind: info1.token_kind,
++                flags: info1.token_flags,
++            });
++            d.pending_destroys_nonempty.store(true, Ordering::Release);
++        }
++
++        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++        let mut f = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b, &mut f), NM_V2_OK);
++        assert_eq!(f, 1);
++
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            assert!(!g.defer_bo_frees);
++            assert!(g.ready_to_free_bos.is_empty());
++            assert!(g.backend.bo_descriptor(NmResourceToken {
++                id: info1.token_id,
++                generation: info1.token_generation,
++                kind: info1.token_kind,
++                flags: info1.token_flags,
++            }).is_none());
++            assert!(g.backend.transport().last_manifest_accesses.is_empty());
++        }
++        assert_eq!(nm_v2_wait_fence(dev, f, 1_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(b);
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn nm02_validate_and_slice_segments_with_ib2_routes_and_rejects_bad_patches() {
+         let all_words = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index e622587..7b15fd8 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -882,62 +882,89 @@ static inline NmEmitStatus nm_command_batch_validate_opts(const uint8_t *batch_b
+     }
+ 
+     /* Validate every resource's address_space_generation and VA bounds. */
++    const uintptr_t res_ptr_addr = (uintptr_t)(batch_bytes + hdr.resources_offset);
++    const bool res_aligned = (hdr.resource_count == 0) || ((res_ptr_addr % _Alignof(NmResourceDescriptor)) == 0u);
++    const NmResourceDescriptor *res_tbl = res_aligned
++        ? (const NmResourceDescriptor *)(const void *)(batch_bytes + hdr.resources_offset)
++        : NULL;
+     for (uint32_t i = 0; i < hdr.resource_count; ++i) {
+-        NmResourceDescriptor desc;
+-        memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc), sizeof(desc));
+-        if (desc.token.id == 0) {
++        NmResourceDescriptor desc_tmp;
++        const NmResourceDescriptor *desc = res_tbl
++            ? &res_tbl[i]
++            : (memcpy(&desc_tmp, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc_tmp), sizeof(desc_tmp)), &desc_tmp);
++        if (desc->token.id == 0) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+-        if (desc.gpu_addr.va > UINT64_MAX - desc.gpu_addr.size_bytes) {
++        if (desc->gpu_addr.va > UINT64_MAX - desc->gpu_addr.size_bytes) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        if (desc.gpu_addr.address_space_generation != hdr.address_space_generation) {
++        if (desc->gpu_addr.address_space_generation != hdr.address_space_generation) {
+             return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+         }
+     }
+ 
+     /* Validate command resource slices and payload ranges. */
++    const uintptr_t cmd_ptr_addr = (uintptr_t)(batch_bytes + hdr.commands_offset);
++    const NmCommandRecord *cmd_tbl = (hdr.command_count > 0 && (cmd_ptr_addr % _Alignof(NmCommandRecord)) == 0u)
++        ? (const NmCommandRecord *)(const void *)(batch_bytes + hdr.commands_offset)
++        : NULL;
+     for (uint32_t i = 0; i < hdr.command_count; ++i) {
+-        NmCommandRecord cmd;
+-        memcpy(&cmd, batch_bytes + hdr.commands_offset + (size_t)i * sizeof(cmd), sizeof(cmd));
+-        uint64_t res_end = (uint64_t)cmd.resource_start + (uint64_t)cmd.resource_count;
++        NmCommandRecord cmd_tmp;
++        const NmCommandRecord *cmd = cmd_tbl
++            ? &cmd_tbl[i]
++            : (memcpy(&cmd_tmp, batch_bytes + hdr.commands_offset + (size_t)i * sizeof(cmd_tmp), sizeof(cmd_tmp)), &cmd_tmp);
++        uint64_t res_end = (uint64_t)cmd->resource_start + (uint64_t)cmd->resource_count;
+         if (res_end > (uint64_t)hdr.resource_count) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        uint64_t pay_end = (uint64_t)cmd.payload_offset + (uint64_t)cmd.payload_bytes;
++        uint64_t pay_end = (uint64_t)cmd->payload_offset + (uint64_t)cmd->payload_bytes;
+         if (pay_end > (uint64_t)hdr.payload_bytes) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+     }
+ 
+     /* Validate reloc indices, overflow-safe VA arithmetic, and offsets. */
++    const uintptr_t rel_ptr_addr = (uintptr_t)(batch_bytes + hdr.relocs_offset);
++    const NmRelocEntry *rel_tbl = (hdr.reloc_count > 0 && (rel_ptr_addr % _Alignof(NmRelocEntry)) == 0u)
++        ? (const NmRelocEntry *)(const void *)(batch_bytes + hdr.relocs_offset)
++        : NULL;
+     for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
+-        NmRelocEntry reloc;
+-        memcpy(&reloc, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc), sizeof(reloc));
+-        if (reloc.command_index >= hdr.command_count || reloc.resource_index >= hdr.resource_count) {
++        NmRelocEntry reloc_tmp;
++        const NmRelocEntry *reloc = rel_tbl
++            ? &rel_tbl[i]
++            : (memcpy(&reloc_tmp, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc_tmp), sizeof(reloc_tmp)), &reloc_tmp);
++        if (reloc->command_index >= hdr.command_count || reloc->resource_index >= hdr.resource_count) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        NmResourceDescriptor desc;
+-        memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)reloc.resource_index * sizeof(desc), sizeof(desc));
+-        if (reloc.offset_in_resource > desc.gpu_addr.size_bytes) {
++        NmResourceDescriptor desc_tmp;
++        const NmResourceDescriptor *desc = res_tbl
++            ? &res_tbl[reloc->resource_index]
++            : (memcpy(&desc_tmp, batch_bytes + hdr.resources_offset + (size_t)reloc->resource_index * sizeof(desc_tmp), sizeof(desc_tmp)), &desc_tmp);
++        if (reloc->offset_in_resource > desc->gpu_addr.size_bytes) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        if (reloc.offset_in_resource > UINT64_MAX - desc.gpu_addr.va) {
++        if (reloc->offset_in_resource > UINT64_MAX - desc->gpu_addr.va) {
+             return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+         }
+-        if (desc.gpu_addr.va + reloc.offset_in_resource != reloc.expected_va) {
++        if (desc->gpu_addr.va + reloc->offset_in_resource != reloc->expected_va) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+     }
+ 
+     /* Validate fence entries belong to the batch backend domain and valid op_kind. */
++    const uintptr_t fnc_ptr_addr = (uintptr_t)(batch_bytes + hdr.fences_offset);
++    const NmFenceDependency *fnc_tbl = (hdr.fence_count > 0 && (fnc_ptr_addr % _Alignof(NmFenceDependency)) == 0u)
++        ? (const NmFenceDependency *)(const void *)(batch_bytes + hdr.fences_offset)
++        : NULL;
+     for (uint32_t i = 0; i < hdr.fence_count; ++i) {
+-        NmFenceDependency fence;
+-        memcpy(&fence, batch_bytes + hdr.fences_offset + (size_t)i * sizeof(fence), sizeof(fence));
+-        if (fence.token.backend_kind != hdr.backend_kind) {
++        NmFenceDependency fence_tmp;
++        const NmFenceDependency *fence = fnc_tbl
++            ? &fnc_tbl[i]
++            : (memcpy(&fence_tmp, batch_bytes + hdr.fences_offset + (size_t)i * sizeof(fence_tmp), sizeof(fence_tmp)), &fence_tmp);
++        if (fence->token.backend_kind != hdr.backend_kind) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+-        if (fence.op_kind < NM_FENCE_OP_WAIT || fence.op_kind > NM_FENCE_OP_EVENT_WAIT) {
++        if (fence->op_kind < NM_FENCE_OP_WAIT || fence->op_kind > NM_FENCE_OP_EVENT_WAIT) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+     }

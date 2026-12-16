@@ -1,0 +1,1034 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 0e9fd34..4e06ce1 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2856,6 +2856,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     uint32_t pre_fb_fetch_mask = 0u;
+                     bool pre_has_any_barrier = false;
+                     bool pre_has_fb_fetch_barrier = false;
++                    bool pre_has_general_midpass_barrier = false;
++                    uint32_t pre_fb_fetch_barrier_count = 0u;
+                     uint32_t pre_draw_count = 0u;
+                     bool pre_has_indirect_draw = false;
+                     bool pre_has_pipe_bind = false;
+@@ -2870,6 +2872,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         pre_fb_fetch_mask = 0u;
+                         pre_has_any_barrier = false;
+                         pre_has_fb_fetch_barrier = false;
++                        pre_has_general_midpass_barrier = false;
++                        pre_fb_fetch_barrier_count = 0u;
+                         pre_draw_count = 0u;
+                         pre_has_indirect_draw = false;
+                         pre_has_pipe_bind = false;
+@@ -2969,6 +2973,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     pre_has_non_state_cmd = true;
+                                     if (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL) {
+                                         pre_has_fb_fetch_barrier = true;
++                                        ++pre_fb_fetch_barrier_count;
++                                    } else {
++                                        pre_has_general_midpass_barrier = true;
+                                     }
+                                     pre_est_inner_dw += 32ULL;
+                                     break;
+@@ -3242,17 +3249,198 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // Pre-VSC early SYSMEM short-circuit (BEFORE recording GMEM preamble/body
+                         // scratch IBs or O(N^2) BO dedup): without HW VSC tile-visibility culling,
+                         // keep 1-tile TILED/UBWC, tight-scissored, MSAA, memoryless/transient, and
+-                        // FB-fetch passes in GMEM, while routing multi-tile (>4) persistent color,
+-                        // all-TILE6_3 multi-tile, heavy multi-tile 3D depth (>=16 draws), multi-tile
+-                        // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
++                        // <=fb_max_tiles FB-fetch passes in GMEM, while routing multi-tile (>4)
++                        // persistent color, high-tile FB-fetch passes, all-TILE6_3 multi-tile,
++                        // heavy multi-tile 3D depth (>=16 draws), multi-tile HDR float, and A750 /
++                        // NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
+                         if (!sPreferGmemTiled1xEarly &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                             !raster_order_feedback &&
+                             can_fallback_to_sysmem(rp)) {
+                             const bool has_fb_fetch =
+                                 (pre_fb_fetch_mask != 0u) || pre_has_fb_fetch_barrier;
++                            const uint32_t early_draw_count = pre_draw_count;
++                            auto compute_early_tiles = [&](bool &out_scissor_blocks) -> uint32_t {
++                                // Wave 25A: Compute exact active scissor-clipped tile count only when
++                                // secondary demotion heuristics or early FB guard need `early_tiles`.
++                                bool has_scissor_cmd = false;
++                                bool early_clip_ok = !sDisableEarlyScissorClip &&
++                                                     resolve_mask == 0u &&
++                                                     rp.reserved <= 1u &&
++                                                     rp.render_width > 0u &&
++                                                     rp.render_height > 0u;
++                                uint32_t early_align_w = NM_A740_GMEM_ALIGN_W;
++                                uint32_t early_align_h = NM_A740_GMEM_ALIGN_H;
++                                if (early_clip_ok) {
++                                    auto early_check_att = [&](const NmRenderPassAttachmentDesc &att,
++                                                               uint32_t load_act, uint32_t store_act) -> bool {
++                                        const bool loads = (load_act == NM_LOAD_ACTION_LOAD);
++                                        if (store_act != NM_STORE_ACTION_DONT_CARE && !loads) return false;
++                                        if ((loads || store_act != NM_STORE_ACTION_DONT_CARE) &&
++                                            att.layout == NM_LAYOUT_UBWC_4) {
++                                            NmA740Ubwc4Layout ubwc{};
++                                            if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
++                                                                             1u, 1u, 1u, &ubwc) != NM_EMIT_OK ||
++                                                ubwc.block_width == 0u || ubwc.block_height == 0u ||
++                                                (ubwc.block_width & (ubwc.block_width - 1u)) != 0u ||
++                                                (ubwc.block_height & (ubwc.block_height - 1u)) != 0u) {
++                                                return false;
++                                            }
++                                            early_align_w = std::max(early_align_w, ubwc.block_width);
++                                            early_align_h = std::max(early_align_h, ubwc.block_height);
++                                        }
++                                        return true;
++                                    };
++                                    for (uint32_t k = 0; k < rp.color_count && early_clip_ok; ++k) {
++                                        const auto &att = rp.colors[k];
++                                        if (att.pixel_format == NM_FMT_NONE) continue;
++                                        if (!early_check_att(att, att.load_action, att.store_action)) {
++                                            early_clip_ok = false;
++                                        }
++                                    }
++                                    if (early_clip_ok && rp.has_depth_stencil) {
++                                        const auto &ds = rp.depth_stencil;
++                                        const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
++                                        if (!is_s8_only && !early_check_att(ds, ds.load_action, ds.store_action)) {
++                                            early_clip_ok = false;
++                                        }
++                                        if (early_clip_ok &&
++                                            (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
++                                            const bool has_s = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
++                                            const uint32_t s_load = has_s
++                                                ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
++                                                : ds.load_action;
++                                            const uint32_t s_store = has_s
++                                                ? ((ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK)
++                                                : ds.store_action;
++                                            if (!early_check_att(ds, s_load, s_store)) {
++                                                early_clip_ok = false;
++                                            }
++                                        }
++                                        if (early_clip_ok && has_sep_stencil &&
++                                            !early_check_att(sep_stencil, sep_stencil.load_action, sep_stencil.store_action)) {
++                                            early_clip_ok = false;
++                                        }
++                                    }
++                                }
++                                bool early_sc_valid = false;
++                                uint32_t early_sx0 = 0u, early_sy0 = 0u, early_sx1 = 0u, early_sy1 = 0u;
++                                uint32_t early_ux0 = rp.render_width, early_uy0 = rp.render_height;
++                                uint32_t early_ux1 = 0u, early_uy1 = 0u;
++                                for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
++                                    const auto &cmd = commands[j];
++                                    const uint32_t op = cmd.opcode;
++                                    if (early_clip_ok) {
++                                        if (op == NM_CMD_WRITE_TIMESTAMP ||
++                                            ((op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE) &&
++                                             cmd.inline_args[0] != 0ULL)) {
++                                            early_clip_ok = false;
++                                        } else if (op != NM_CMD_BIND_RENDER_PIPELINE) {
++                                            for (const auto &rel : relocs_by_cmd[j]) {
++                                                if ((rel.access_flags & 2u) != 0u) {
++                                                    early_clip_ok = false;
++                                                    break;
++                                                }
++                                            }
++                                        }
++                                    }
++                                    switch (op) {
++                                        case NM_CMD_SET_VIEWPORT_SCISSOR:
++                                            has_scissor_cmd = true;
++                                            if (early_clip_ok) {
++                                                if (cmd.payload_bytes != sizeof(NmViewportScissorPayload)) {
++                                                    early_clip_ok = false;
++                                                } else {
++                                                    NmViewportScissorPayload vp{};
++                                                    std::memcpy(&vp, batch_bytes + hdr.payload_offset + cmd.payload_offset,
++                                                                sizeof(vp));
++                                                    if (vp.viewport_index != 0u || vp.viewport_count > 1u) {
++                                                        early_clip_ok = false;
++                                                    } else {
++                                                        const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
++                                                        const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
++                                                        early_sx0 = std::min(vp.scissor_x, rp.render_width);
++                                                        early_sy0 = std::min(vp.scissor_y, rp.render_height);
++                                                        early_sx1 = static_cast<uint32_t>(std::min<uint64_t>(ex, rp.render_width));
++                                                        early_sy1 = static_cast<uint32_t>(std::min<uint64_t>(ey, rp.render_height));
++                                                        early_sc_valid = true;
++                                                    }
++                                                }
++                                            }
++                                            break;
++                                        case NM_CMD_BIND_RENDER_PIPELINE:
++                                            if (early_clip_ok) {
++                                                const uint32_t off_link = static_cast<uint32_t>(
++                                                    sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload));
++                                                if (cmd.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
++                                                    NmRenderPipelineLinkageExtPayload link{};
++                                                    std::memcpy(&link,
++                                                                batch_bytes + hdr.payload_offset + cmd.payload_offset + off_link,
++                                                                sizeof(link));
++                                                    if (link.viewport_loc < 255u) early_clip_ok = false;
++                                                }
++                                            }
++                                            break;
++                                        case NM_CMD_DRAW_PRIMITIVES:
++                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES:
++                                        case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
++                                        case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
++                                            if (early_clip_ok) {
++                                                if (!early_sc_valid) {
++                                                    early_clip_ok = false;
++                                                } else if (early_sx0 < early_sx1 && early_sy0 < early_sy1) {
++                                                    early_ux0 = std::min(early_ux0, early_sx0);
++                                                    early_uy0 = std::min(early_uy0, early_sy0);
++                                                    early_ux1 = std::max(early_ux1, early_sx1);
++                                                    early_uy1 = std::max(early_uy1, early_sy1);
++                                                }
++                                            }
++                                            break;
++                                        case NM_CMD_NOP:
++                                        case NM_CMD_SET_VERTEX_BUFFERS:
++                                        case NM_CMD_SET_DEPTH_STENCIL_STATE:
++                                        case NM_CMD_SET_DEPTH_BIAS:
++                                        case NM_CMD_SET_VISIBILITY_RESULT:
++                                        case NM_CMD_SET_BLEND_COLOR:
++                                        case NM_CMD_SET_GRAPHICS_CONSTANTS:
++                                        case NM_CMD_SET_GRAPHICS_BINDLESS:
++                                        case NM_CMD_SET_SHADER_UBO:
++                                        case NM_CMD_SET_FS_PREFETCH:
++                                        case NM_CMD_WAIT_FENCE:
++                                        case NM_CMD_SIGNAL_FENCE:
++                                        case NM_CMD_BARRIER:
++                                            break;
++                                        default:
++                                            early_clip_ok = false;
++                                            break;
++                                    }
++                                }
++                                uint32_t early_active_tiles = plan.total_tiles;
++                                if (early_clip_ok && early_draw_count > 0u &&
++                                    early_ux0 < early_ux1 && early_uy0 < early_uy1) {
++                                    NmA740GmemClipRect early_rect{};
++                                    early_rect.x0 = early_ux0 & ~(early_align_w - 1u);
++                                    early_rect.y0 = early_uy0 & ~(early_align_h - 1u);
++                                    early_rect.x1 = std::min((early_ux1 + early_align_w - 1u) & ~(early_align_w - 1u),
++                                                             plan.resolve_w_aligned);
++                                    early_rect.y1 = std::min((early_uy1 + early_align_h - 1u) & ~(early_align_h - 1u),
++                                                             plan.resolve_h_aligned);
++                                    uint32_t clipped_tiles = 0u;
++                                    for (uint32_t ty = 0u; ty < plan.tile_count_y; ++ty) {
++                                        for (uint32_t tx = 0u; tx < plan.tile_count_x; ++tx) {
++                                            if (gmem_tile_hits_clip(plan, early_rect, tx, ty)) {
++                                                ++clipped_tiles;
++                                            }
++                                        }
++                                    }
++                                    if (clipped_tiles > 0u) {
++                                        early_active_tiles = clipped_tiles;
++                                    }
++                                }
++                                out_scissor_blocks = sDisableEarlyScissorClip && has_scissor_cmd;
++                                return sDisableEarlyScissorClip ? plan.total_tiles : early_active_tiles;
++                            };
+                             if (!has_fb_fetch) {
+-                                const uint32_t early_draw_count = pre_draw_count;
+                                 const bool has_indirect_draw = pre_has_indirect_draw;
+                                 const bool early_has_pipe_bind = pre_has_pipe_bind;
+ 
+@@ -3297,184 +3485,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     (has_tiled_or_ubwc || plan.total_tiles > 1u)) {
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                 } else if (!keep_a750_vsc_transient) {
+-                                    // Wave 25A: Compute exact active scissor-clipped tile count only when
+-                                    // secondary demotion heuristics need `early_tiles` / `early_scissor_blocks`.
+-                                    bool has_scissor_cmd = false;
+-                                    bool early_clip_ok = !sDisableEarlyScissorClip &&
+-                                                         resolve_mask == 0u &&
+-                                                         rp.reserved <= 1u &&
+-                                                         rp.render_width > 0u &&
+-                                                         rp.render_height > 0u;
+-                                    uint32_t early_align_w = NM_A740_GMEM_ALIGN_W;
+-                                    uint32_t early_align_h = NM_A740_GMEM_ALIGN_H;
+-                                    if (early_clip_ok) {
+-                                        auto early_check_att = [&](const NmRenderPassAttachmentDesc &att,
+-                                                                   uint32_t load_act, uint32_t store_act) -> bool {
+-                                            const bool loads = (load_act == NM_LOAD_ACTION_LOAD);
+-                                            if (store_act != NM_STORE_ACTION_DONT_CARE && !loads) return false;
+-                                            if ((loads || store_act != NM_STORE_ACTION_DONT_CARE) &&
+-                                                att.layout == NM_LAYOUT_UBWC_4) {
+-                                                NmA740Ubwc4Layout ubwc{};
+-                                                if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
+-                                                                                 1u, 1u, 1u, &ubwc) != NM_EMIT_OK ||
+-                                                    ubwc.block_width == 0u || ubwc.block_height == 0u ||
+-                                                    (ubwc.block_width & (ubwc.block_width - 1u)) != 0u ||
+-                                                    (ubwc.block_height & (ubwc.block_height - 1u)) != 0u) {
+-                                                    return false;
+-                                                }
+-                                                early_align_w = std::max(early_align_w, ubwc.block_width);
+-                                                early_align_h = std::max(early_align_h, ubwc.block_height);
+-                                            }
+-                                            return true;
+-                                        };
+-                                        for (uint32_t k = 0; k < rp.color_count && early_clip_ok; ++k) {
+-                                            const auto &att = rp.colors[k];
+-                                            if (att.pixel_format == NM_FMT_NONE) continue;
+-                                            if (!early_check_att(att, att.load_action, att.store_action)) {
+-                                                early_clip_ok = false;
+-                                            }
+-                                        }
+-                                        if (early_clip_ok && rp.has_depth_stencil) {
+-                                            const auto &ds = rp.depth_stencil;
+-                                            const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+-                                            if (!is_s8_only && !early_check_att(ds, ds.load_action, ds.store_action)) {
+-                                                early_clip_ok = false;
+-                                            }
+-                                            if (early_clip_ok &&
+-                                                (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+-                                                const bool has_s = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
+-                                                const uint32_t s_load = has_s
+-                                                    ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+-                                                    : ds.load_action;
+-                                                const uint32_t s_store = has_s
+-                                                    ? ((ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK)
+-                                                    : ds.store_action;
+-                                                if (!early_check_att(ds, s_load, s_store)) {
+-                                                    early_clip_ok = false;
+-                                                }
+-                                            }
+-                                            if (early_clip_ok && has_sep_stencil &&
+-                                                !early_check_att(sep_stencil, sep_stencil.load_action, sep_stencil.store_action)) {
+-                                                early_clip_ok = false;
+-                                            }
+-                                        }
+-                                    }
+-                                    bool early_sc_valid = false;
+-                                    uint32_t early_sx0 = 0u, early_sy0 = 0u, early_sx1 = 0u, early_sy1 = 0u;
+-                                    uint32_t early_ux0 = rp.render_width, early_uy0 = rp.render_height;
+-                                    uint32_t early_ux1 = 0u, early_uy1 = 0u;
+-                                    for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+-                                        const auto &cmd = commands[j];
+-                                        const uint32_t op = cmd.opcode;
+-                                        if (early_clip_ok) {
+-                                            if (op == NM_CMD_WRITE_TIMESTAMP ||
+-                                                ((op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE) &&
+-                                                 cmd.inline_args[0] != 0ULL)) {
+-                                                early_clip_ok = false;
+-                                            } else if (op != NM_CMD_BIND_RENDER_PIPELINE) {
+-                                                for (const auto &rel : relocs_by_cmd[j]) {
+-                                                    if ((rel.access_flags & 2u) != 0u) {
+-                                                        early_clip_ok = false;
+-                                                        break;
+-                                                    }
+-                                                }
+-                                            }
+-                                        }
+-                                        switch (op) {
+-                                            case NM_CMD_SET_VIEWPORT_SCISSOR:
+-                                                has_scissor_cmd = true;
+-                                                if (early_clip_ok) {
+-                                                    if (cmd.payload_bytes != sizeof(NmViewportScissorPayload)) {
+-                                                        early_clip_ok = false;
+-                                                    } else {
+-                                                        NmViewportScissorPayload vp{};
+-                                                        std::memcpy(&vp, batch_bytes + hdr.payload_offset + cmd.payload_offset,
+-                                                                    sizeof(vp));
+-                                                        if (vp.viewport_index != 0u || vp.viewport_count > 1u) {
+-                                                            early_clip_ok = false;
+-                                                        } else {
+-                                                            const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
+-                                                            const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
+-                                                            early_sx0 = std::min(vp.scissor_x, rp.render_width);
+-                                                            early_sy0 = std::min(vp.scissor_y, rp.render_height);
+-                                                            early_sx1 = static_cast<uint32_t>(std::min<uint64_t>(ex, rp.render_width));
+-                                                            early_sy1 = static_cast<uint32_t>(std::min<uint64_t>(ey, rp.render_height));
+-                                                            early_sc_valid = true;
+-                                                        }
+-                                                    }
+-                                                }
+-                                                break;
+-                                            case NM_CMD_BIND_RENDER_PIPELINE:
+-                                                if (early_clip_ok) {
+-                                                    const uint32_t off_link = static_cast<uint32_t>(
+-                                                        sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload));
+-                                                    if (cmd.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
+-                                                        NmRenderPipelineLinkageExtPayload link{};
+-                                                        std::memcpy(&link,
+-                                                                    batch_bytes + hdr.payload_offset + cmd.payload_offset + off_link,
+-                                                                    sizeof(link));
+-                                                        if (link.viewport_loc < 255u) early_clip_ok = false;
+-                                                    }
+-                                                }
+-                                                break;
+-                                            case NM_CMD_DRAW_PRIMITIVES:
+-                                            case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+-                                            case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+-                                            case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+-                                                if (early_clip_ok) {
+-                                                    if (!early_sc_valid) {
+-                                                        early_clip_ok = false;
+-                                                    } else if (early_sx0 < early_sx1 && early_sy0 < early_sy1) {
+-                                                        early_ux0 = std::min(early_ux0, early_sx0);
+-                                                        early_uy0 = std::min(early_uy0, early_sy0);
+-                                                        early_ux1 = std::max(early_ux1, early_sx1);
+-                                                        early_uy1 = std::max(early_uy1, early_sy1);
+-                                                    }
+-                                                }
+-                                                break;
+-                                            case NM_CMD_NOP:
+-                                            case NM_CMD_SET_VERTEX_BUFFERS:
+-                                            case NM_CMD_SET_DEPTH_STENCIL_STATE:
+-                                            case NM_CMD_SET_DEPTH_BIAS:
+-                                            case NM_CMD_SET_VISIBILITY_RESULT:
+-                                            case NM_CMD_SET_BLEND_COLOR:
+-                                            case NM_CMD_SET_GRAPHICS_CONSTANTS:
+-                                            case NM_CMD_SET_GRAPHICS_BINDLESS:
+-                                            case NM_CMD_SET_SHADER_UBO:
+-                                            case NM_CMD_SET_FS_PREFETCH:
+-                                            case NM_CMD_WAIT_FENCE:
+-                                            case NM_CMD_SIGNAL_FENCE:
+-                                            case NM_CMD_BARRIER:
+-                                                break;
+-                                            default:
+-                                                early_clip_ok = false;
+-                                                break;
+-                                        }
+-                                    }
+-                                    uint32_t early_active_tiles = plan.total_tiles;
+-                                    if (early_clip_ok && early_draw_count > 0u &&
+-                                        early_ux0 < early_ux1 && early_uy0 < early_uy1) {
+-                                        NmA740GmemClipRect early_rect{};
+-                                        early_rect.x0 = early_ux0 & ~(early_align_w - 1u);
+-                                        early_rect.y0 = early_uy0 & ~(early_align_h - 1u);
+-                                        early_rect.x1 = std::min((early_ux1 + early_align_w - 1u) & ~(early_align_w - 1u),
+-                                                                 plan.resolve_w_aligned);
+-                                        early_rect.y1 = std::min((early_uy1 + early_align_h - 1u) & ~(early_align_h - 1u),
+-                                                                 plan.resolve_h_aligned);
+-                                        uint32_t clipped_tiles = 0u;
+-                                        for (uint32_t ty = 0u; ty < plan.tile_count_y; ++ty) {
+-                                            for (uint32_t tx = 0u; tx < plan.tile_count_x; ++tx) {
+-                                                if (gmem_tile_hits_clip(plan, early_rect, tx, ty)) {
+-                                                    ++clipped_tiles;
+-                                                }
+-                                            }
+-                                        }
+-                                        if (clipped_tiles > 0u) {
+-                                            early_active_tiles = clipped_tiles;
+-                                        }
+-                                    }
+-                                    const bool early_scissor_blocks = sDisableEarlyScissorClip && has_scissor_cmd;
+-                                    const uint32_t early_tiles = sDisableEarlyScissorClip ? plan.total_tiles : early_active_tiles;
++                                    bool early_scissor_blocks = false;
++                                    const uint32_t early_tiles = compute_early_tiles(early_scissor_blocks);
+                                     const bool all_persistent_tiled63 =
+                                         any_att && all_persistent_tiled63_att && !early_scissor_blocks && (early_tiles > 1u);
+                                     const uint32_t a732_high_tile_limit = is_a732_chip ? 8u : 4u;
+@@ -3533,6 +3545,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                     }
+                                 }
++                            } else if (!pre_vsc_fb_guard_disabled() && rp.reserved <= 1u) {
++                                // Wave 34B: Early FB-fetch pre-VSC demote BEFORE GMEM scratch preamble/body IB
++                                // recording, eliminating 2x CPU PM4 encoding on >fb_max_tiles FB-fetch passes.
++                                const uint32_t fb_max_tiles = is_a732_chip ? 12u : 4u;
++                                const uint32_t fb_max_draws = is_a732_chip ? 16u : 4u;
++                                const uint32_t fb_max_barriers = is_a732_chip ? 6u : 2u;
++                                const uint64_t fb_max_barrier_tiles = is_a732_chip ? 96ULL : 12ULL;
++                                if (plan.total_tiles > fb_max_tiles &&
++                                    (early_draw_count >= fb_max_draws ||
++                                     pre_fb_fetch_barrier_count >= fb_max_barriers ||
++                                     static_cast<uint64_t>(pre_fb_fetch_barrier_count) * plan.total_tiles > fb_max_barrier_tiles)) {
++                                    bool fb_scissor_blocks = false;
++                                    const uint32_t early_fb_tiles = compute_early_tiles(fb_scissor_blocks);
++                                    if (!fb_scissor_blocks &&
++                                        early_fb_tiles > fb_max_tiles &&
++                                        (early_draw_count >= fb_max_draws ||
++                                         pre_fb_fetch_barrier_count >= fb_max_barriers ||
++                                         static_cast<uint64_t>(pre_fb_fetch_barrier_count) * early_fb_tiles > fb_max_barrier_tiles)) {
++                                        atomic_update_max(g_fb_guard_max_tiles, early_fb_tiles);
++                                        atomic_update_max(g_fb_guard_max_draws, early_draw_count);
++                                        atomic_update_max(g_fb_guard_max_barriers, pre_fb_fetch_barrier_count);
++                                        g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
++                                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                    }
++                                }
+                             }
+                         }
+                     }
+@@ -4577,23 +4614,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         bool has_fb_fetch_barrier = false;
+                         uint32_t fb_fetch_barrier_count = 0u;
+                         uint32_t pass_draw_count = 0u;
+-                        for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+-                            const uint16_t op = commands[j].opcode;
+-                            if (op == NM_CMD_BARRIER) {
+-                                if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
+-                                    has_fb_fetch_barrier = true;
+-                                    fb_fetch_barrier_count += 1u;
+-                                } else {
+-                                    has_general_midpass_barrier = true;
++                        uint32_t gmem_fb_fetch_mask = 0u;
++                        if (fused_spans.size() == 1u && pre_scan_valid && cur_end_ci == pre_end_ci) {
++                            has_general_midpass_barrier = pre_has_general_midpass_barrier;
++                            has_fb_fetch_barrier = pre_has_fb_fetch_barrier;
++                            fb_fetch_barrier_count = pre_fb_fetch_barrier_count;
++                            pass_draw_count = pre_draw_count;
++                            gmem_fb_fetch_mask = pre_fb_fetch_mask;
++                        } else {
++                            for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
++                                const uint16_t op = commands[j].opcode;
++                                if (op == NM_CMD_BARRIER) {
++                                    if (commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
++                                        has_fb_fetch_barrier = true;
++                                        fb_fetch_barrier_count += 1u;
++                                    } else {
++                                        has_general_midpass_barrier = true;
++                                    }
++                                } else if (op == NM_CMD_DRAW_PRIMITIVES ||
++                                           op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                                           op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                                           op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                                    pass_draw_count += 1u;
+                                 }
+-                            } else if (op == NM_CMD_DRAW_PRIMITIVES ||
+-                                       op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+-                                       op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+-                                       op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+-                                pass_draw_count += 1u;
+                             }
++                            gmem_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, cur_end_ci);
+                         }
+-                        const uint32_t gmem_fb_fetch_mask = scan_pass_fb_fetch_mask(ci, cur_end_ci);
+                         const bool is_fb_fetch_pass = (gmem_fb_fetch_mask != 0u || has_fb_fetch_barrier);
+                         // Pre-VSC FB-fetch cost guard (`nm04a`): without HW VSC tile-visibility
+                         // culling (`nm04b`), high-tile (>4 tiles) multi-draw / multi-barrier FB-fetch
+@@ -4700,12 +4746,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
+                         bool pass_has_indirect_draw = false;
+-                        for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
+-                            const uint16_t op = commands[j].opcode;
+-                            if (op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+-                                op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+-                                pass_has_indirect_draw = true;
+-                                break;
++                        if (fused_spans.size() == 1u && pre_scan_valid && cur_end_ci == pre_end_ci) {
++                            pass_has_indirect_draw = pre_has_indirect_draw;
++                        } else {
++                            for (uint32_t j = ci + 1u; j < cur_end_ci; ++j) {
++                                const uint16_t op = commands[j].opcode;
++                                if (op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                                    pass_has_indirect_draw = true;
++                                    break;
++                                }
+                             }
+                         }
+                         bool post_has_hdr_float_color = false;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 0b264d4..ec4e29d 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3025,6 +3025,7 @@ impl CommandPlan {
+         let pass_flags = &mut scratch.pass_flags;
+         let pass_draw_counts = &mut scratch.pass_draw_counts;
+         let mut gmem_pass_count: u32 = 0;
++        let mut has_gmem_fusion_candidate = false;
+         {
+             let mut scan_pid: u32 = 0;
+             let mut scan_self_fb = false;
+@@ -3032,6 +3033,8 @@ impl CommandPlan {
+             let mut scan_uav_w = false;
+             let mut scan_color_count: usize = 0;
+             let mut scan_targets_alias_buf = false;
++            let mut fuse_cur_begin: Option<(u32, u32)> = None;
++            let mut fuse_last_ended: Option<(u32, u32)> = None;
+             // Each entry: (token_id, backing_va_start, backing_va_end)
+             let scan_targets = &mut scratch.scan_targets;
+             let scan_seen = &mut scratch.scan_seen;
+@@ -3096,7 +3099,12 @@ impl CommandPlan {
+                     }
+                 }
+                 match op {
+-                    PlannedOp::BeginPass { pass_id, desc, .. } => {
++                    PlannedOp::BeginPass {
++                        pass_id,
++                        desc,
++                        array_len,
++                        ..
++                    } => {
+                         scan_pid = *pass_id;
+                         scan_self_fb = false;
+                         scan_color_fb = false;
+@@ -3105,6 +3113,52 @@ impl CommandPlan {
+                         scan_targets_alias_buf = false;
+                         scan_targets.clear();
+                         scan_seen.clear();
++                        if !has_gmem_fusion_candidate {
++                            if let (Some(d2_idx), Some((d1_idx, arr1))) = (*desc, fuse_last_ended) {
++                                if arr1 == *array_len {
++                                    let d1 = &arenas.pass_descs[d1_idx as usize];
++                                    let d2 = &arenas.pass_descs[d2_idx as usize];
++                                    if d1.render_mode == RenderMode::Gmem
++                                        && d2.render_mode == RenderMode::Gmem
++                                        && d1.render_width == d2.render_width
++                                        && d1.render_height == d2.render_height
++                                        && d1.sample_count.max(1) == d2.sample_count.max(1)
++                                    {
++                                        let color_match = d1
++                                            .color_attachments
++                                            .iter()
++                                            .zip(d2.color_attachments.iter())
++                                            .any(|(a1, a2)| {
++                                                a1.texture.id != 0
++                                                    && a1.texture == a2.texture
++                                                    && a1.resolve_texture.is_none()
++                                                    && a1.store_action == StoreAction::Store
++                                                    && a2.load_action == LoadAction::Load
++                                            });
++                                        let ds_match = match (
++                                            d1.depth_stencil_attachment,
++                                            d2.depth_stencil_attachment,
++                                        ) {
++                                            (Some(ds1), Some(ds2)) => {
++                                                ds1.texture == ds2.texture
++                                                    && ds1.resolve_texture.is_none()
++                                                    && ds2.resolve_texture.is_none()
++                                                    && (ds2.load_action == LoadAction::Load
++                                                        || (d2.stencil_flags
++                                                            & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS)
++                                                            != 0)
++                                            }
++                                            _ => false,
++                                        };
++                                        if color_match || ds_match {
++                                            has_gmem_fusion_candidate = true;
++                                        }
++                                    }
++                                }
++                            }
++                            fuse_cur_begin = desc.map(|d| (d, *array_len));
++                            fuse_last_ended = None;
++                        }
+                         if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
+                             if rp.render_mode == RenderMode::Gmem {
+                                 gmem_pass_count += 1;
+@@ -3176,6 +3230,9 @@ impl CommandPlan {
+                         }
+                     }
+                     PlannedOp::EndPass { .. } => {
++                        if !has_gmem_fusion_candidate {
++                            fuse_last_ended = fuse_cur_begin.take();
++                        }
+                         scan_pid = 0;
+                         scan_self_fb = false;
+                         scan_color_fb = false;
+@@ -3309,7 +3366,11 @@ impl CommandPlan {
+                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_MIDPASS_BARRIER);
+                         }
+                     }
+-                    _ => {}
++                    _ => {
++                        if scan_pid == 0 && !has_gmem_fusion_candidate {
++                            fuse_last_ended = None;
++                        }
++                    }
+                 }
+             }
+         }
+@@ -3321,8 +3382,8 @@ impl CommandPlan {
+         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
+         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
+         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+-        // Skip the extra full-ops fusion scan completely unless at least 2 GMEM passes exist.
+-        if allow_gmem_batch && gmem_pass_count >= 2 {
++        // Skip the extra full-ops fusion scan completely unless >=2 GMEM passes & an adjacent candidate exist.
++        if allow_gmem_batch && gmem_pass_count >= 2 && has_gmem_fusion_candidate {
+             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
+                 &mut self.ops,
+                 &mut self.arenas,
+@@ -4867,16 +4928,25 @@ impl CommandPlan {
+                         if b.offset >= rdesc.gpu_addr.size_bytes {
+                             return Err(EmitStatus::BoundsOverflow.into());
+                         }
+-                        // C1-P1.1: register VBO read hazard so prior compute/blit writes emit barrier.
+-                        emit_barrier_if_needed(
+-                            hazards,
+-                            &mut commands,
+-                            cur_pass_id,
+-                            cur_pass_unsplittable,
+-                            b.buffer,
+-                            stage_mask::VERTEX,
+-                            ACCESS_READ,
+-                        );
++                        // C1-P1.1: register VBO read hazard so prior compute/blit writes emit barrier,
++                        // deduplicating identical in-pass read checks via stage-scoped pass_read_synced.
++                        if cur_pass_id == 0
++                            || pass_read_synced.insert((
++                                b.buffer.id,
++                                b.buffer.generation,
++                                stage_mask::VERTEX,
++                            ))
++                        {
++                            emit_barrier_if_needed(
++                                hazards,
++                                &mut commands,
++                                cur_pass_id,
++                                cur_pass_unsplittable,
++                                b.buffer,
++                                stage_mask::VERTEX,
++                                ACCESS_READ,
++                            );
++                        }
+                         let va = rdesc.gpu_addr.va.checked_add(b.offset).ok_or(EmitStatus::BoundsOverflow)?;
+                         let rem = rdesc.gpu_addr.size_bytes - b.offset;
+                         let clamped_sz = if !binding_sizes.is_empty() {
+@@ -5081,15 +5151,19 @@ impl CommandPlan {
+                         5 => stage_mask::COMPUTE,
+                         _ => stage_mask::ALL_COMMANDS,
+                     };
+-                    emit_barrier_if_needed(
+-                        &mut *hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        buffer,
+-                        const_stage,
+-                        ACCESS_READ,
+-                    );
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((buffer.id, buffer.generation, const_stage))
++                    {
++                        emit_barrier_if_needed(
++                            &mut *hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            buffer,
++                            const_stage,
++                            ACCESS_READ,
++                        );
++                    }
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::SetGraphicsConstants as u16,
+@@ -5144,14 +5218,17 @@ impl CommandPlan {
+                     if (va & 0x3Fu64) != 0 {
+                         return Err(EmitStatus::InvalidAlignment.into());
+                     }
+-                    if cur_pass_id == 0 || pass_read_synced.insert((pool.id, pool.generation)) {
++                    let gfx_bindless_stage = stage_mask::VERTEX | stage_mask::FRAGMENT;
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((pool.id, pool.generation, gfx_bindless_stage))
++                    {
+                         emit_barrier_if_needed(
+                             hazards,
+                             &mut commands,
+                             cur_pass_id,
+                             cur_pass_unsplittable,
+                             pool,
+-                            stage_mask::VERTEX | stage_mask::FRAGMENT,
++                            gfx_bindless_stage,
+                             ACCESS_READ,
+                         );
+                     }
+@@ -5167,17 +5244,19 @@ impl CommandPlan {
+                                 cur_pass_id,
+                                 cur_pass_unsplittable,
+                                 tok,
+-                                stage_mask::VERTEX | stage_mask::FRAGMENT,
++                                gfx_bindless_stage,
+                                 access,
+                             );
+-                        } else if cur_pass_id == 0 || pass_read_synced.insert((tok.id, tok.generation)) {
++                        } else if cur_pass_id == 0
++                            || pass_read_synced.insert((tok.id, tok.generation, gfx_bindless_stage))
++                        {
+                             emit_barrier_if_needed(
+                                 hazards,
+                                 &mut commands,
+                                 cur_pass_id,
+                                 cur_pass_unsplittable,
+                                 tok,
+-                                stage_mask::VERTEX | stage_mask::FRAGMENT,
++                                gfx_bindless_stage,
+                                 access,
+                             );
+                         }
+@@ -5313,15 +5392,19 @@ impl CommandPlan {
+                         5 => stage_mask::COMPUTE,
+                         _ => stage_mask::ALL_COMMANDS,
+                     };
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        buffer,
+-                        ubo_stage,
+-                        ACCESS_READ,
+-                    );
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((buffer.id, buffer.generation, ubo_stage))
++                    {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            buffer,
++                            ubo_stage,
++                            ACCESS_READ,
++                        );
++                    }
+                     let va = rdesc.gpu_addr.va.checked_add(offset).ok_or(EmitStatus::BoundsOverflow)?;
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+@@ -5438,15 +5521,23 @@ impl CommandPlan {
+                     // C1-P1.1 / R15-3: consecutive DrawIndexedPrimitives reading the exact same
+                     // index buffer with zero intervening ops cannot introduce a new hazard.
+                     if !same_ib {
+-                        emit_barrier_if_needed(
+-                            hazards,
+-                            &mut commands,
+-                            cur_pass_id,
+-                            cur_pass_unsplittable,
+-                            index_buffer,
+-                            stage_mask::VERTEX,
+-                            ACCESS_READ,
+-                        );
++                        if cur_pass_id == 0
++                            || pass_read_synced.insert((
++                                index_buffer.id,
++                                index_buffer.generation,
++                                stage_mask::VERTEX,
++                            ))
++                        {
++                            emit_barrier_if_needed(
++                                hazards,
++                                &mut commands,
++                                cur_pass_id,
++                                cur_pass_unsplittable,
++                                index_buffer,
++                                stage_mask::VERTEX,
++                                ACCESS_READ,
++                            );
++                        }
+                         last_ib_read = Some((index_buffer, ridx));
+                     }
+                     let (pay_off, pay_len) = if prim_restart_flags != 0 {
+@@ -5517,15 +5608,23 @@ impl CommandPlan {
+                         .va
+                         .checked_add(indirect_offset)
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        indirect_buffer,
+-                        stage_mask::VERTEX,
+-                        ACCESS_READ,
+-                    );
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((
++                            indirect_buffer.id,
++                            indirect_buffer.generation,
++                            stage_mask::VERTEX,
++                        ))
++                    {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            indirect_buffer,
++                            stage_mask::VERTEX,
++                            ACCESS_READ,
++                        );
++                    }
+                     let cmd_idx = commands.len() as u32;
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::DrawPrimitivesIndirect as u16,
+@@ -5607,24 +5706,40 @@ impl CommandPlan {
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+                     let max_indices = ((ib_desc.gpu_addr.size_bytes - index_offset) / elem_bytes)
+                         .min(u64::from(u32::MAX)) as u32;
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        index_buffer,
+-                        stage_mask::VERTEX,
+-                        ACCESS_READ,
+-                    );
+-                    emit_barrier_if_needed(
+-                        hazards,
+-                        &mut commands,
+-                        cur_pass_id,
+-                        cur_pass_unsplittable,
+-                        indirect_buffer,
+-                        stage_mask::VERTEX,
+-                        ACCESS_READ,
+-                    );
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((
++                            index_buffer.id,
++                            index_buffer.generation,
++                            stage_mask::VERTEX,
++                        ))
++                    {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            index_buffer,
++                            stage_mask::VERTEX,
++                            ACCESS_READ,
++                        );
++                    }
++                    if cur_pass_id == 0
++                        || pass_read_synced.insert((
++                            indirect_buffer.id,
++                            indirect_buffer.generation,
++                            stage_mask::VERTEX,
++                        ))
++                    {
++                        emit_barrier_if_needed(
++                            hazards,
++                            &mut commands,
++                            cur_pass_id,
++                            cur_pass_unsplittable,
++                            indirect_buffer,
++                            stage_mask::VERTEX,
++                            ACCESS_READ,
++                        );
++                    }
+                     let (pay_off, pay_len) = if prim_restart_flags != 0 {
+                         while payload.len() % 4 != 0 {
+                             payload.push(0);
+@@ -7210,7 +7325,7 @@ pub struct PrepareScratch {
+     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
+     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,
+     hoist_targets: Vec<(NmResourceToken, u32, u32)>,
+-    pass_read_synced: crate::FxHashSet<(u64, u32)>,
++    pass_read_synced: crate::FxHashSet<(u64, u32, u32)>,
+     ext2_relocs: Vec<(u32, u64)>,
+     vb_relocs: Vec<(u32, u64, u64)>,
+     ref_indices: Vec<(u32, u32)>,
+@@ -10279,5 +10394,116 @@ mod occlusion_query_tests {
+         let mut cache3 = CacheOwnershipTracker::default();
+         let frozen_single_gmem = single_gmem_plan.freeze_to_batch_inprocess(&reg, &mut cache3, 1).unwrap();
+         assert_eq!(frozen_single_gmem.telemetry.gmem_fused_pass_count, 0);
++
++        // 4. Wave 34C: Two GMEM passes separated by a SYSMEM pass skip fusion pre-scan cleanly.
++        let mut non_adj_plan = CommandPlan::new(74, BackendKind::XnuAdreno, 0, flags_all);
++        for (idx, mode) in [RenderMode::Gmem, RenderMode::Sysmem, RenderMode::Gmem]
++            .into_iter()
++            .enumerate()
++        {
++            let color = [RenderPassAttachment {
++                texture: if idx == 1 { rt1 } else { rt0 },
++                resolve_texture: None,
++                load_action: if idx == 0 {
++                    LoadAction::Clear
++                } else {
++                    LoadAction::Load
++                },
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            non_adj_plan
++                .begin_render_pass_from_parts(&color, None, 256, 256, 1, mode, 0, 0, false, 0)
++                .unwrap();
++            non_adj_plan
++                .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
++                .unwrap();
++            non_adj_plan.end_render_pass().unwrap();
++        }
++        let mut cache4 = CacheOwnershipTracker::default();
++        let frozen_non_adj = non_adj_plan
++            .freeze_to_batch_inprocess(&reg, &mut cache4, 1)
++            .unwrap();
++        assert_eq!(frozen_non_adj.telemetry.gmem_fused_pass_count, 0);
++    }
++
++    #[test]
++    fn wave34c_stage_scoped_pass_read_synced_preserves_cross_stage_and_post_write_barriers() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let flags_all = batch_flags::RELEASE_NO_SAMPLING
++            | batch_flags::ALLOW_GMEM_BINNING
++            | batch_flags::ALLOW_UBWC;
++
++        let rt = reg_rt(&mut reg, 5101);
++        let shared_buf = reg_buf(&mut reg, 5102, 4096);
++        let uav_buf = reg_buf(&mut reg, 5103, 4096);
++
++        let mut plan = CommandPlan::new(75, BackendKind::XnuAdreno, 0, flags_all);
++        let color = [RenderPassAttachment {
++            texture: rt,
++            resolve_texture: None,
++            load_action: LoadAction::Clear,
++            store_action: StoreAction::Store,
++            clear_value: [0; 4],
++        }];
++        let vb = VertexBufferBindingSpec {
++            buffer: shared_buf,
++            offset: 0,
++            stride: 16,
++            per_instance: false,
++        };
++        let va = VertexAttributeSpec {
++            buffer_index: 0,
++            offset: 0,
++            format: native_metal_schema::VertexFormat::Float2,
++            dst_regid: 0,
++        };
++
++        // In-pass UAV write -> repeated VERTEX reads -> FRAGMENT UBO reads -> second UAV write -> FRAGMENT UBO:
++        // (gf, VERTEX) clears pending write; (gf, gf) WAR proves FRAGMENT read was tracked (src has FRAGMENT);
++        // (gf, FRAGMENT) post-write RAW proves second UAV write cleared pass_read_synced.
++        plan.begin_render_pass_from_parts(&color, None, 256, 256, 1, RenderMode::Sysmem, 0, 0, false, 0)
++            .unwrap();
++        plan.set_graphics_bindless_with_refs(0, uav_buf, vec![(shared_buf, ACCESS_WRITE)])
++            .unwrap();
++        plan.set_vertex_buffers_slice(&[vb], &[256], &[va]).unwrap();
++        plan.set_vertex_buffers_slice(&[vb], &[256], &[va]).unwrap();
++        plan.draw_indexed_primitives(
++            PrimitiveType::TriangleList,
++            shared_buf,
++            0,
++            IndexType::UInt16,
++            3,
++            1,
++            0,
++            0,
++        )
++        .unwrap();
++        plan.set_shader_ubo(4, 0, shared_buf, 0, 256).unwrap();
++        plan.set_shader_ubo(4, 0, shared_buf, 0, 256).unwrap();
++        plan.set_graphics_bindless_with_refs(0, uav_buf, vec![(shared_buf, ACCESS_WRITE)])
++            .unwrap();
++        plan.set_shader_ubo(4, 0, shared_buf, 0, 256).unwrap();
++        plan.end_render_pass().unwrap();
++
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let barriers: Vec<(u32, u32)> = cmds
++            .iter()
++            .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
++            .map(|c| (c.inline_args[0] as u32, c.inline_args[1] as u32))
++            .collect();
++        let gf = stage_mask::VERTEX | stage_mask::FRAGMENT;
++        assert_eq!(
++            barriers,
++            vec![
++                (gf, stage_mask::VERTEX),
++                (gf, gf),
++                (gf, stage_mask::FRAGMENT),
++            ],
++            "expected [RAW->VERTEX, WAR(VERTEX|FRAGMENT)->WRITE, post-write RAW->FRAGMENT]: {:?}",
++            barriers
++        );
+     }
+ }

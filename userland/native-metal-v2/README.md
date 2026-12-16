@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Native Metal v2 补丁索引
+
+`patches/series` 定义 NativeMetal 源码树的应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 应与之逐项、同序一致。当前两处均列出 29 个补丁。
+
+| 序号 | 范围 | 主题 |
+| --- | --- | --- |
+| 0001–0002 | 基础适配 | Adreno 735 / gen71100 支持与 shader 常量长度限制 |
+| 0003–0011 | 启动与早期调优 | 120 Hz、WindowServer 缓冲与唤醒、遥测、GMEM / framebuffer fetch 调优 |
+| 0012–0029 | 后续性能迭代 | GMEM / sysmem、clear 与 barrier、编码和 Objective-C 热路径、VSC、stall、framebuffer fetch 调优 |
+
+`wave` 编号是开发迭代标签，不表示补丁可脱离该序列独立挑选。以补丁内容和实际验证记录判断效果，不从文件名推定设备验收状态。
+
+项目背景与验证边界见 [GPU Native Metal v2 路线](../../docs/GPU-NATIVEMETAL-V2.md)。构建脚本见 [`tools/build-native-metal-v2.py`](../../tools/build-native-metal-v2.py)。

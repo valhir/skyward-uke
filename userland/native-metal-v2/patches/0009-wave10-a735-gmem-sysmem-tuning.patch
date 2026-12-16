@@ -1,0 +1,95 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -3109,8 +3109,10 @@
+                                        ((plan.total_tiles >= 3u && early_draw_count >= 4u) ||
+                                         (plan.total_tiles == 2u && early_draw_count >= 8u) ||
+                                         (plan.total_tiles == 1u && early_draw_count >= 8u)))));
++                                const bool is_a732_chip = (limits.chip_id == NM_ADRENO732_CHIP_ID);
++                                const uint32_t a732_high_tile_limit = is_a732_chip ? 8u : 4u;
+                                 const bool multi_tile_heavy =
+-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
++                                    !has_scissor_cmd && (plan.total_tiles > a732_high_tile_limit) &&
+                                     any_persistent_color && !has_transient_att &&
+                                     (early_draw_count >= 4u);
+                                 // Goal 5 (#169 P2): heavy 3D chunk passes (e.g. Minecraft) use Clear+DontCare
+@@ -3135,7 +3137,7 @@
+                                 const bool a740_high_tile_color_early =
+                                     (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                      limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
++                                    !has_scissor_cmd && (plan.total_tiles > a732_high_tile_limit) &&
+                                     (early_draw_count >= 1u) &&
+                                     any_persistent_color && !has_transient_color &&
+                                     !has_memoryless_ds;
+@@ -3148,15 +3150,14 @@
+                                     const char *e = getenv("NATIVE_METAL_DISABLE_ZERO_DRAW_SYSMEM");
+                                     return e && e[0] != '\0' && e[0] != '0';
+                                 }();
+-                                const bool is_a732_chip = (limits.chip_id == NM_ADRENO732_CHIP_ID);
+                                 const bool a740_zero_draw_linear_multi_tile =
+                                     (limits.chip_id == NM_ADRENO740_CHIP_ID || is_a732_chip) && !sDisableZeroDrawSysmem &&
+                                     early_draw_count == 0u && plan.total_tiles > 1u &&
+                                     has_stored_linear_color;
+                                 const bool a732_3d_multitile_demote =
+                                     is_a732_chip &&
+-                                    !has_scissor_cmd && (plan.total_tiles > 1u) &&
+-                                    ((early_draw_count >= 16u) || rp.has_depth_stencil);
++                                    !has_scissor_cmd && (plan.total_tiles > 8u) &&
++                                    ((early_draw_count >= 24u) || (rp.has_depth_stencil && early_draw_count >= 8u));
+                                 // Pre-VSC A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing:
+                                 // Empirically verified on A740 (Cyberpunk 2077 512x384 / 1024x768):
+                                 // - Routes 1-tile depth pre-pass & G-buffer passes to SYSMEM so cross-pass
+@@ -4269,10 +4270,10 @@
+                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
+                             if (!pre_vsc_fb_guard_disabled()) {
+                                 const bool is_a732_compact_gmem = (limits.chip_id == NM_ADRENO732_CHIP_ID);
+-                                const uint32_t fb_max_tiles = is_a732_compact_gmem ? 16u : 4u;
+-                                const uint32_t fb_max_draws = is_a732_compact_gmem ? 12u : 4u;
+-                                const uint32_t fb_max_barriers = is_a732_compact_gmem ? 4u : 2u;
+-                                const uint64_t fb_max_barrier_tiles = is_a732_compact_gmem ? 32ULL : 12ULL;
++                                const uint32_t fb_max_tiles = is_a732_compact_gmem ? 28u : 4u;
++                                const uint32_t fb_max_draws = is_a732_compact_gmem ? 20u : 4u;
++                                const uint32_t fb_max_barriers = is_a732_compact_gmem ? 8u : 2u;
++                                const uint64_t fb_max_barrier_tiles = is_a732_compact_gmem ? 96ULL : 12ULL;
+                                 if (gmem_active_tiles > fb_max_tiles &&
+                                     (pass_draw_count >= fb_max_draws ||
+                                      fb_fetch_barrier_count >= fb_max_barriers ||
+@@ -4592,8 +4593,10 @@
+                             (gmem_active_tiles > 1u) &&
+                             (post_linear_ls_mrts >= 2u) &&
+                             (pass_draw_count < 32u);
++                        const uint32_t post_a732_tile_limit =
++                            (limits.chip_id == NM_ADRENO732_CHIP_ID) ? 8u : 4u;
+                         const uint32_t post_color_tile_limit =
+-                            a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
++                            a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : post_a732_tile_limit;
+                         const bool a740_high_tile_color_demote =
+                             (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                              limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+@@ -4612,7 +4615,7 @@
+                             (all_persistent_tiled63_1x ||
+                              (!sPreferGmemTiled1x && !vsc_eligible_base &&
+                               (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+-                              !is_fb_fetch_pass && (gmem_active_tiles > 4u) &&
++                              !is_fb_fetch_pass && (gmem_active_tiles > post_a732_tile_limit) &&
+                               post_any_persistent_color && !post_has_transient_att &&
+                               (pass_draw_count >= 4u)) ||
+                              (!vsc_eligible_base && post_heavy_3d_transient_ds) ||
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13136,6 +13136,15 @@
+         auto st_1t = run_case(3048u, 2032u, 1u, NM_LAYOUT_LINEAR, false, false, false, 2u, true, 0u, 0u, 256u, 256u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_LOAD);
+         assert(st_1t.gmem_emitted == 1u && st_1t.sysmem_emitted == 0u && st_1t.a740_high_tile_demoted == 0u);
+     }
++    // 2c. A735 (0x43030b00) Wave 10 GMEM retention:
++    //     - 6-tile WindowServer pass (1536x640 with backed Depth32) & 4 draws stays in GMEM
++    //     - full-screen 3200x2136 1x UBWC FB-fetch pass (8 draws) stays in GMEM
++    {
++        auto st_ws = run_case(1536u, 640u, 1u, NM_LAYOUT_UBWC_4, true, false, false, 4u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
++        assert(st_ws.gmem_emitted == 1u && st_ws.sysmem_emitted == 0u);
++        auto st_fb = run_case(3200u, 2136u, 1u, NM_LAYOUT_UBWC_4, false, false, true, 8u, false, 0u, 0u, 0u, 0u, NM_ADRENO732_CHIP_ID);
++        assert(st_fb.gmem_emitted == 1u && st_fb.sysmem_emitted == 0u);
++    }
+     // 3. A740 3048x2032 1x Linear Load+Store? (Clear+Store with tight scissor covering 1 tile <= 4) -> wait: Clear+Store ignores scissor clip so full 9 tiles -> demotes;
+     //    test <=4-tile native pass (512x512 = 1 tile) -> MUST stay in GMEM!
+     {

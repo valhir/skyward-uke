@@ -1,0 +1,27 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -4267,12 +4267,18 @@
+                             atomic_update_max(g_fb_guard_max_tiles, gmem_active_tiles);
+                             atomic_update_max(g_fb_guard_max_draws, pass_draw_count);
+                             atomic_update_max(g_fb_guard_max_barriers, fb_fetch_barrier_count);
+-                            if (!pre_vsc_fb_guard_disabled() &&
+-                                gmem_active_tiles > 4u &&
+-                                (pass_draw_count >= 4u ||
+-                                 fb_fetch_barrier_count >= 2u ||
+-                                 static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > 12ULL)) {
+-                                fb_fetch_pre_vsc_demote = true;
++                            if (!pre_vsc_fb_guard_disabled()) {
++                                const bool is_a732_compact_gmem = (limits.chip_id == NM_ADRENO732_CHIP_ID);
++                                const uint32_t fb_max_tiles = is_a732_compact_gmem ? 16u : 4u;
++                                const uint32_t fb_max_draws = is_a732_compact_gmem ? 12u : 4u;
++                                const uint32_t fb_max_barriers = is_a732_compact_gmem ? 4u : 2u;
++                                const uint64_t fb_max_barrier_tiles = is_a732_compact_gmem ? 32ULL : 12ULL;
++                                if (gmem_active_tiles > fb_max_tiles &&
++                                    (pass_draw_count >= fb_max_draws ||
++                                     fb_fetch_barrier_count >= fb_max_barriers ||
++                                     static_cast<uint64_t>(fb_fetch_barrier_count) * gmem_active_tiles > fb_max_barrier_tiles)) {
++                                    fb_fetch_pre_vsc_demote = true;
++                                }
+                             }
+                         }
+                         // SB6_FS_TEX reload points: when the body binds framebuffer-fetch pipelines,

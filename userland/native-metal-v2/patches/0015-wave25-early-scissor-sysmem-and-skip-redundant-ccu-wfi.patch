@@ -1,0 +1,478 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 6e94415..a798cee 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2929,6 +2929,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const char *e = getenv("NATIVE_METAL_PREFER_GMEM_1X");
+                             return e && e[0] != '\0' && e[0] != '0';
+                         }();
++                        static const bool sDisableEarlyScissorClip = []() {
++                            const char *e = std::getenv("NATIVE_METAL_DISABLE_EARLY_SCISSOR_CLIP");
++                            return e && e[0] != '\0' && e[0] != '0';
++                        }();
+                         const bool a740_prefer_sysmem_1x =
+                             (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                              limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+@@ -2942,25 +2946,192 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             bool has_scissor_cmd = false;
+                             bool early_has_pipe_bind = false;
+                             uint32_t early_draw_count = 0u;
++
++                            // Wave 25A: Compute exact active scissor-clipped tile count in the early
++                            // lookahead using the same invariants as compute_gmem_scissor_clip(), so
++                            // multi-tile passes with a full-RT or large scissor short-circuit directly
++                            // to SYSMEM without recording & discarding GMEM scratch IBs.
++                            bool early_clip_ok = !sDisableEarlyScissorClip &&
++                                                 resolve_mask == 0u &&
++                                                 rp.reserved <= 1u &&
++                                                 rp.render_width > 0u &&
++                                                 rp.render_height > 0u;
++                            uint32_t early_align_w = NM_A740_GMEM_ALIGN_W;
++                            uint32_t early_align_h = NM_A740_GMEM_ALIGN_H;
++                            if (early_clip_ok) {
++                                auto early_check_att = [&](const NmRenderPassAttachmentDesc &att,
++                                                           uint32_t load_act, uint32_t store_act) -> bool {
++                                    const bool loads = (load_act == NM_LOAD_ACTION_LOAD);
++                                    if (store_act != NM_STORE_ACTION_DONT_CARE && !loads) return false;
++                                    if ((loads || store_act != NM_STORE_ACTION_DONT_CARE) &&
++                                        att.layout == NM_LAYOUT_UBWC_4) {
++                                        NmA740Ubwc4Layout ubwc{};
++                                        if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format,
++                                                                         1u, 1u, 1u, &ubwc) != NM_EMIT_OK ||
++                                            ubwc.block_width == 0u || ubwc.block_height == 0u ||
++                                            (ubwc.block_width & (ubwc.block_width - 1u)) != 0u ||
++                                            (ubwc.block_height & (ubwc.block_height - 1u)) != 0u) {
++                                            return false;
++                                        }
++                                        early_align_w = std::max(early_align_w, ubwc.block_width);
++                                        early_align_h = std::max(early_align_h, ubwc.block_height);
++                                    }
++                                    return true;
++                                };
++                                for (uint32_t k = 0; k < rp.color_count && early_clip_ok; ++k) {
++                                    const auto &att = rp.colors[k];
++                                    if (att.pixel_format == NM_FMT_NONE) continue;
++                                    if (!early_check_att(att, att.load_action, att.store_action)) {
++                                        early_clip_ok = false;
++                                    }
++                                }
++                                if (early_clip_ok && rp.has_depth_stencil) {
++                                    const auto &ds = rp.depth_stencil;
++                                    const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
++                                    if (!is_s8_only && !early_check_att(ds, ds.load_action, ds.store_action)) {
++                                        early_clip_ok = false;
++                                    }
++                                    if (early_clip_ok &&
++                                        (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
++                                        const bool has_s = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
++                                        const uint32_t s_load = has_s
++                                            ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
++                                            : ds.load_action;
++                                        const uint32_t s_store = has_s
++                                            ? ((ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & NM_ATT_FLAG_STENCIL_STORE_MASK)
++                                            : ds.store_action;
++                                        if (!early_check_att(ds, s_load, s_store)) {
++                                            early_clip_ok = false;
++                                        }
++                                    }
++                                    if (early_clip_ok && has_sep_stencil &&
++                                        !early_check_att(sep_stencil, sep_stencil.load_action, sep_stencil.store_action)) {
++                                        early_clip_ok = false;
++                                    }
++                                }
++                            }
++                            bool early_sc_valid = false;
++                            uint32_t early_sx0 = 0u, early_sy0 = 0u, early_sx1 = 0u, early_sy1 = 0u;
++                            uint32_t early_ux0 = rp.render_width, early_uy0 = rp.render_height;
++                            uint32_t early_ux1 = 0u, early_uy1 = 0u;
+                             for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+-                                const uint32_t op = commands[j].opcode;
+-                                if (op == NM_CMD_BARRIER && commands[j].inline_args[0] == 1ULL && commands[j].inline_args[1] == 0ULL) {
++                                const auto &cmd = commands[j];
++                                const uint32_t op = cmd.opcode;
++                                if (op == NM_CMD_BARRIER && cmd.inline_args[0] == 1ULL && cmd.inline_args[1] == 0ULL) {
+                                     has_fb_fetch = true;
+                                     break;
+                                 }
+-                                if (op == NM_CMD_SET_VIEWPORT_SCISSOR) {
+-                                    has_scissor_cmd = true;
++                                if (early_clip_ok) {
++                                    if (op == NM_CMD_WRITE_TIMESTAMP ||
++                                        ((op == NM_CMD_WAIT_FENCE || op == NM_CMD_SIGNAL_FENCE) &&
++                                         cmd.inline_args[0] != 0ULL)) {
++                                        early_clip_ok = false;
++                                    } else if (op != NM_CMD_BIND_RENDER_PIPELINE) {
++                                        for (const auto &rel : relocs_by_cmd[j]) {
++                                            if ((rel.access_flags & 2u) != 0u) {
++                                                early_clip_ok = false;
++                                                break;
++                                            }
++                                        }
++                                    }
++                                }
++                                switch (op) {
++                                    case NM_CMD_SET_VIEWPORT_SCISSOR:
++                                        has_scissor_cmd = true;
++                                        if (early_clip_ok) {
++                                            if (cmd.payload_bytes != sizeof(NmViewportScissorPayload)) {
++                                                early_clip_ok = false;
++                                            } else {
++                                                NmViewportScissorPayload vp{};
++                                                std::memcpy(&vp, batch_bytes + hdr.payload_offset + cmd.payload_offset,
++                                                            sizeof(vp));
++                                                if (vp.viewport_index != 0u || vp.viewport_count > 1u) {
++                                                    early_clip_ok = false;
++                                                } else {
++                                                    const uint64_t ex = static_cast<uint64_t>(vp.scissor_x) + vp.scissor_w;
++                                                    const uint64_t ey = static_cast<uint64_t>(vp.scissor_y) + vp.scissor_h;
++                                                    early_sx0 = std::min(vp.scissor_x, rp.render_width);
++                                                    early_sy0 = std::min(vp.scissor_y, rp.render_height);
++                                                    early_sx1 = static_cast<uint32_t>(std::min<uint64_t>(ex, rp.render_width));
++                                                    early_sy1 = static_cast<uint32_t>(std::min<uint64_t>(ey, rp.render_height));
++                                                    early_sc_valid = true;
++                                                }
++                                            }
++                                        }
++                                        break;
++                                    case NM_CMD_BIND_RENDER_PIPELINE:
++                                        early_has_pipe_bind = true;
++                                        if (early_clip_ok) {
++                                            const uint32_t off_link = static_cast<uint32_t>(
++                                                sizeof(NmRenderPipelinePayload) + sizeof(NmRenderPipelineMrtExtPayload));
++                                            if (cmd.payload_bytes >= off_link + sizeof(NmRenderPipelineLinkageExtPayload)) {
++                                                NmRenderPipelineLinkageExtPayload link{};
++                                                std::memcpy(&link,
++                                                            batch_bytes + hdr.payload_offset + cmd.payload_offset + off_link,
++                                                            sizeof(link));
++                                                if (link.viewport_loc < 255u) early_clip_ok = false;
++                                            }
++                                        }
++                                        break;
++                                    case NM_CMD_DRAW_PRIMITIVES:
++                                    case NM_CMD_DRAW_INDEXED_PRIMITIVES:
++                                    case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
++                                    case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
++                                        ++early_draw_count;
++                                        if (early_clip_ok) {
++                                            if (!early_sc_valid) {
++                                                early_clip_ok = false;
++                                            } else if (early_sx0 < early_sx1 && early_sy0 < early_sy1) {
++                                                early_ux0 = std::min(early_ux0, early_sx0);
++                                                early_uy0 = std::min(early_uy0, early_sy0);
++                                                early_ux1 = std::max(early_ux1, early_sx1);
++                                                early_uy1 = std::max(early_uy1, early_sy1);
++                                            }
++                                        }
++                                        break;
++                                    case NM_CMD_NOP:
++                                    case NM_CMD_SET_VERTEX_BUFFERS:
++                                    case NM_CMD_SET_DEPTH_STENCIL_STATE:
++                                    case NM_CMD_SET_DEPTH_BIAS:
++                                    case NM_CMD_SET_VISIBILITY_RESULT:
++                                    case NM_CMD_SET_BLEND_COLOR:
++                                    case NM_CMD_SET_GRAPHICS_CONSTANTS:
++                                    case NM_CMD_SET_GRAPHICS_BINDLESS:
++                                    case NM_CMD_SET_SHADER_UBO:
++                                    case NM_CMD_SET_FS_PREFETCH:
++                                    case NM_CMD_WAIT_FENCE:
++                                    case NM_CMD_SIGNAL_FENCE:
++                                    case NM_CMD_BARRIER:
++                                        break;
++                                    default:
++                                        early_clip_ok = false;
++                                        break;
+                                 }
+-                                if (op == NM_CMD_BIND_RENDER_PIPELINE) {
+-                                    early_has_pipe_bind = true;
++                            }
++                            uint32_t early_active_tiles = plan.total_tiles;
++                            if (!has_fb_fetch && early_clip_ok && early_draw_count > 0u &&
++                                early_ux0 < early_ux1 && early_uy0 < early_uy1) {
++                                NmA740GmemClipRect early_rect{};
++                                early_rect.x0 = early_ux0 & ~(early_align_w - 1u);
++                                early_rect.y0 = early_uy0 & ~(early_align_h - 1u);
++                                early_rect.x1 = std::min((early_ux1 + early_align_w - 1u) & ~(early_align_w - 1u),
++                                                         plan.resolve_w_aligned);
++                                early_rect.y1 = std::min((early_uy1 + early_align_h - 1u) & ~(early_align_h - 1u),
++                                                         plan.resolve_h_aligned);
++                                uint32_t clipped_tiles = 0u;
++                                for (uint32_t ty = 0u; ty < plan.tile_count_y; ++ty) {
++                                    for (uint32_t tx = 0u; tx < plan.tile_count_x; ++tx) {
++                                        if (gmem_tile_hits_clip(plan, early_rect, tx, ty)) {
++                                            ++clipped_tiles;
++                                        }
++                                    }
+                                 }
+-                                if (op == NM_CMD_DRAW_PRIMITIVES ||
+-                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+-                                    op == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+-                                    op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+-                                    ++early_draw_count;
++                                if (clipped_tiles > 0u) {
++                                    early_active_tiles = clipped_tiles;
+                                 }
+                             }
++                            const bool early_scissor_blocks = sDisableEarlyScissorClip && has_scissor_cmd;
++                            const uint32_t early_tiles = sDisableEarlyScissorClip ? plan.total_tiles : early_active_tiles;
+                             if (!has_fb_fetch) {
+                                 bool any_att = false;
+                                 bool all_persistent_tiled63 = true;
+@@ -3047,7 +3218,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                      rp.depth_stencil.layout == NM_LAYOUT_UBWC_4)) {
+                                     has_tiled_or_ubwc = true;
+                                 }
+-                                all_persistent_tiled63 = any_att && all_persistent_tiled63 && !has_scissor_cmd && (plan.total_tiles > 1u);
++                                all_persistent_tiled63 = any_att && all_persistent_tiled63 && !early_scissor_blocks && (early_tiles > 1u);
+                                 (void)any_load;
+                                 bool has_indirect_draw = false;
+                                 for (uint32_t j = ci + 1u; j < gmem_end_ci; ++j) {
+@@ -3126,21 +3297,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         (plan.total_tiles == 2u && early_draw_count >= 8u)))));
+                                 const uint32_t a732_high_tile_limit = is_a732_chip ? 8u : 4u;
+                                 const bool multi_tile_heavy =
+-                                    !has_scissor_cmd && (plan.total_tiles > a732_high_tile_limit) &&
++                                    !early_scissor_blocks && (early_tiles > a732_high_tile_limit) &&
+                                     any_persistent_color && !has_transient_att &&
+                                     (early_draw_count >= 4u);
+                                 // Goal 5 (#169 P2): heavy 3D chunk passes (e.g. Minecraft) use Clear+DontCare
+                                 // backed depth with >=32 draws across >4 tiles; pre-VSC GMEM replays every draw
+                                 // per tile, whereas SYSMEM + 3 MiB CCU + HW LRZ avoids N*tiles amplification.
+                                 const bool heavy_3d_transient_ds =
+-                                    !has_scissor_cmd && (plan.total_tiles > 4u) &&
++                                    !early_scissor_blocks && (early_tiles > 4u) &&
+                                     any_persistent_color && !has_transient_color &&
+                                     has_transient_ds_backed && !has_memoryless_ds &&
+                                     (early_draw_count >= 32u);
+                                 // Upstream PR #64: early-demote multi-tile 3D depth passes (>=16 draws) and
+                                 // multi-tile HDR float passes on A740 (when persistent, non-scissored, non-memoryless).
+                                 const bool a740_hdr_or_heavy_depth =
+-                                    !is_a750_chip && !has_scissor_cmd && (plan.total_tiles > 1u) &&
++                                    !is_a750_chip && !early_scissor_blocks && (early_tiles > 1u) &&
+                                     any_persistent_color && !has_transient_color && !has_memoryless_ds &&
+                                     ((rp.has_depth_stencil && early_draw_count >= 16u) ||
+                                      has_hdr_float_color);
+@@ -3151,7 +3322,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 const bool a740_high_tile_color_early =
+                                     (limits.chip_id == NM_ADRENO740_CHIP_ID ||
+                                      limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+-                                    !has_scissor_cmd && (plan.total_tiles > a732_high_tile_limit) &&
++                                    !early_scissor_blocks && (early_tiles > a732_high_tile_limit) &&
+                                     (early_draw_count >= 1u) &&
+                                     any_persistent_color && !has_transient_color &&
+                                     !has_memoryless_ds;
+@@ -3170,7 +3341,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     has_stored_linear_color;
+                                 const bool a732_3d_multitile_demote =
+                                     is_a732_chip &&
+-                                    !has_scissor_cmd && (plan.total_tiles > 8u) &&
++                                    !early_scissor_blocks && (early_tiles > 8u) &&
+                                     ((early_draw_count >= 24u) || (rp.has_depth_stencil && early_draw_count >= 8u));
+                                 // Pre-VSC A740 1..4-tile 3D/HDR/MRT/0-draw SYSMEM routing:
+                                 // Empirically verified on A740 (Cyberpunk 2077 512x384 / 1024x768):
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index fe694d2..468c145 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1201,22 +1201,29 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     }
+ 
+     // 2. Align Sysmem 3D pass begin 1:1 with Mesa Turnip tu6_sysmem_render_begin (tu_cmd_buffer.cc:3295-3326):
+-    //    Emit WFI + RB_CCU_CNTL, window/A2D scissor (PKT4), 5 window offsets (CRB), bin size &
+-    //    SYSMEM buffer/clear/CCU regs (PKT4) BEFORE CP_SET_MARKER(RM6_DIRECT_RENDER).
+-    const auto ccu_cntl = RB_CCU_CNTL(
+-        A7XX,
+-        .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
+-        .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
+-    );
+-    // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+-    // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
++    //    Emit WFI + RB_CCU_CNTL when not yet initialized for this IB1 segment (ensure_a740_3d_static_init()
++    //    already programs the identical RB_CCU_CNTL value once per segment), then window/A2D scissor (PKT4),
++    //    5 window offsets (CRB), bin size & SYSMEM buffer/clear/CCU regs (PKT4) BEFORE CP_SET_MARKER(RM6_DIRECT_RENDER).
++    static const bool sDisableSysmemSkipCcuCntl = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_SKIP_CCU_CNTL");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
+     NmEmitStatus st = NM_EMIT_OK;
+-    if (!writer.last_pkt_was_wfi()) {
+-        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (!writer.hw_3d_init_emitted() || sDisableSysmemSkipCcuCntl) {
++        const auto ccu_cntl = RB_CCU_CNTL(
++            A7XX,
++            .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
++            .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
++        );
++        // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
++        // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
++        if (!writer.last_pkt_was_wfi()) {
++            st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++        }
++        st = writer.emit_reg32(ccu_cntl);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    st = writer.emit_reg32(ccu_cntl);
+-    if (st != NM_EMIT_OK) return st;
+ 
+     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
+     // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!).
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 2f0ffdd..7be8aac 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13317,6 +13317,155 @@ static void test_r6_a740_high_tile_demote_and_pass_emit_stats() {
+         auto st_mix = emit_two_pass_chain(NM_ADRENO732_CHIP_ID, true, nullptr, &dir_mix, nullptr);
+         assert(st_mix.gmem_emitted == 1u && st_mix.sysmem_emitted == 1u && dir_mix == 2u);
+     }
++    // 2e. A735 (0x43030b00) Wave 25A (inline scissor early-SYSMEM) & Wave 25B (skip redundant SYSMEM WFI + RB_CCU_CNTL)
++    {
++        // Wave 25A:
++        // - Full-RT scissored 1536x1024 UBWC_4 LOAD+STORE -> early SYSMEM (not GMEM->fallback).
++        // - Tight 1-tile scissored 1536x1024 UBWC_4 LOAD+STORE -> stays GMEM.
++        // - Tight scissored 1536x1024 UBWC_4 DONT_CARE+STORE -> cannot scissor-clip in GMEM, so early SYSMEM.
++        auto st_full_sc = run_case(1536u, 1024u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u,
++                                   true, 0u, 0u, 1536u, 1024u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        assert(st_full_sc.sysmem_emitted == 1u && st_full_sc.gmem_emitted == 0u);
++        auto st_tight_load = run_case(1536u, 1024u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u,
++                                      true, 16u, 16u, 64u, 64u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        assert(st_tight_load.gmem_emitted == 1u && st_tight_load.sysmem_emitted == 0u);
++        auto st_tight_dc = run_case(1536u, 1024u, 1u, NM_LAYOUT_UBWC_4, false, false, false, 1u,
++                                    true, 16u, 16u, 64u, 64u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_DONT_CARE);
++        assert(st_tight_dc.sysmem_emitted == 1u && st_tight_dc.gmem_emitted == 0u);
++
++        // Wave 25B: Two back-to-back non-clearing SYSMEM passes in one IB1 segment emit only
++        // static-init RB_CCU_CNTL (count == 1) and zero CP_WAIT_FOR_IDLE between passes.
++        NmA740Ubwc4Layout u1{}, u2{};
++        assert(nm_a740_compute_ubwc4_layout(1536u, 1024u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u1) == NM_EMIT_OK);
++        assert(nm_a740_compute_ubwc4_layout(1536u, 1024u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u2) == NM_EMIT_OK);
++        std::vector<NmResourceDescriptor> ress = {
++            make_res(1, NM_RES_SHADER_BINARY, 0x00000001C1000000ULL, 4096ULL, as_gen),
++            make_res(2, NM_RES_SHADER_BINARY, 0x00000001C1010000ULL, 4096ULL, as_gen),
++            make_res(3, NM_RES_TEXTURE_2D, 0x00000001C2000000ULL, u1.total_bo_bytes, as_gen,
++                     NM_FMT_BGRA8_UNORM, 1536u, 1024u, u1.pixel_pitch, NM_LAYOUT_UBWC_4),
++            make_res(4, NM_RES_TEXTURE_2D, 0x00000001C4000000ULL, u2.total_bo_bytes, as_gen,
++                     NM_FMT_BGRA8_UNORM, 1536u, 1024u, u2.pixel_pitch, NM_LAYOUT_UBWC_4),
++        };
++        auto mk_rp = [&](uint64_t va, uint64_t sz, uint32_t pitch) {
++            NmRenderPassBeginPayload r{};
++            r.render_mode = NM_RENDER_MODE_GMEM;
++            r.color_count = 1u;
++            r.sample_count = 1u;
++            r.render_width = 1536u;
++            r.render_height = 1024u;
++            r.colors[0].va = va;
++            r.colors[0].size_bytes = sz;
++            r.colors[0].width = 1536u;
++            r.colors[0].height = 1024u;
++            r.colors[0].stride_bytes = pitch;
++            r.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++            r.colors[0].layout = NM_LAYOUT_UBWC_4;
++            r.colors[0].load_action = NM_LOAD_ACTION_DONT_CARE;
++            r.colors[0].store_action = NM_STORE_ACTION_STORE;
++            return r;
++        };
++        const NmRenderPassBeginPayload rp1 = mk_rp(ress[2].gpu_addr.va, u1.total_bo_bytes, u1.pixel_pitch);
++        const NmRenderPassBeginPayload rp2 = mk_rp(ress[3].gpu_addr.va, u2.total_bo_bytes, u2.pixel_pitch);
++        const NmRenderPipelinePayload pso = make_simple_pso(ress[0].gpu_addr.va, ress[1].gpu_addr.va, 1u, 0u);
++        std::vector<uint8_t> pl;
++        auto push_b = [&](const void *p, size_t n) -> uint32_t {
++            while (pl.size() % 8u != 0u) pl.push_back(0u);
++            uint32_t off = static_cast<uint32_t>(pl.size());
++            pl.resize(off + n);
++            std::memcpy(pl.data() + off, p, n);
++            return off;
++        };
++        const uint32_t rp1_off = push_b(&rp1, sizeof(rp1));
++        const uint32_t rp2_off = push_b(&rp2, sizeof(rp2));
++        const uint32_t pso_off = push_b(&pso, sizeof(pso));
++        std::vector<NmCommandRecord> cmds;
++        auto push_sys_pass = [&](uint32_t pid, uint32_t res_idx, uint32_t rp_off) {
++            NmCommandRecord b{};
++            b.opcode = NM_CMD_BEGIN_PASS;
++            b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            b.pass_id = pid;
++            b.resource_start = res_idx;
++            b.resource_count = 1u;
++            b.payload_offset = rp_off;
++            b.payload_bytes = sizeof(rp1);
++            b.inline_args[0] = pid;
++            b.inline_args[1] = 1u;
++            cmds.push_back(b);
++
++            NmCommandRecord p{};
++            p.opcode = NM_CMD_BIND_RENDER_PIPELINE;
++            p.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            p.pass_id = pid;
++            p.resource_start = 0u;
++            p.resource_count = 2u;
++            p.payload_offset = pso_off;
++            p.payload_bytes = sizeof(pso);
++            cmds.push_back(p);
++
++            NmCommandRecord d{};
++            d.opcode = NM_CMD_DRAW_PRIMITIVES;
++            d.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            d.pass_id = pid;
++            d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
++            d.inline_args[1] = 3ULL << 32u;
++            d.inline_args[2] = 1ULL;
++            cmds.push_back(d);
++
++            NmCommandRecord e{};
++            e.opcode = NM_CMD_END_PASS;
++            e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++            e.pass_id = pid;
++            e.inline_args[0] = pid;
++            cmds.push_back(e);
++        };
++        push_sys_pass(1u, 2u, rp1_off);
++        push_sys_pass(2u, 3u, rp2_off);
++
++        auto batch = build_batch(as_gen, cmds, ress, {}, {}, pl);
++        nm_pm4_a740_reset_pass_emit_stats();
++        NmPm4EmitConfig cfg{65536u, 256u, 1024u, 128u, NM_ADRENO732_CHIP_ID,
++                            NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES};
++        NmPm4SegmentedResult res{};
++        assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++        assert(res.segment_count == 1u);
++        assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
++
++        uint32_t ccu_cntl_cnt = 0u, direct_cnt = 0u, between_wfi_cnt = 0u;
++        const uint32_t wc = res.segments[0].word_count;
++        for (uint32_t i = 0u; i < wc;) {
++            const uint32_t h = res.words[i];
++            const uint32_t ty = h >> 28u;
++            const uint32_t cnt = (ty == 4u) ? (h & 0x7Fu) : (h & 0x7FFFu);
++            if (ty == 4u) {
++                const uint32_t reg = (h >> 8u) & 0x3FFFFu;
++                for (uint32_t k = 0u; k < cnt; ++k) {
++                    if (reg + k == REG_A7XX_RB_CCU_CNTL) ++ccu_cntl_cnt;
++                }
++            } else {
++                const uint32_t op = (h >> 16u) & 0x7Fu;
++                if (op == CP_WAIT_FOR_IDLE && direct_cnt == 1u) ++between_wfi_cnt;
++                if (op == CP_SET_MARKER && cnt >= 1u &&
++                    res.words[i + 1u] == A6XX_CP_SET_MARKER_0_MODE(RM6_DIRECT_RENDER)) {
++                    ++direct_cnt;
++                }
++            }
++            i += 1u + cnt;
++        }
++        assert(direct_cnt == 2u);
++        const char *skip_off_env = std::getenv("NATIVE_METAL_DISABLE_SYSMEM_SKIP_CCU_CNTL");
++        const bool skip_off = skip_off_env && skip_off_env[0] != '\0' && skip_off_env[0] != '0';
++        if (!skip_off) {
++            assert(ccu_cntl_cnt == 1u);
++            assert(between_wfi_cnt == 0u);
++        } else {
++            assert(ccu_cntl_cnt == 3u);
++            assert(between_wfi_cnt == 1u);
++        }
++        nm_pm4_a740_result_free(&res);
++        NmPm4PassEmitStats st_sys{};
++        nm_pm4_a740_get_pass_emit_stats(&st_sys);
++        assert(st_sys.sysmem_emitted == 2u && st_sys.gmem_emitted == 0u);
++    }
+     // 3. A740 3048x2032 1x Linear Load+Store? (Clear+Store with tight scissor covering 1 tile <= 4) -> wait: Clear+Store ignores scissor clip so full 9 tiles -> demotes;
+     //    test <=4-tile native pass (512x512 = 1 tile) -> MUST stay in GMEM!
+     {

@@ -1,0 +1,70 @@
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1093,7 +1093,9 @@
+     }();
+     static std::atomic<uint32_t> g_lrz_miss_log_cnt{0};
+     const bool a740_ubwc_uche_ok =
+-        (limits.chip_id == NM_ADRENO740_CHIP_ID) && !sDisableUbwcUcheCoherent;
++        (limits.chip_id == NM_ADRENO740_CHIP_ID ||
++         limits.chip_id == NM_ADRENO732_CHIP_ID) &&
++        !sDisableUbwcUcheCoherent;
+     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
+         const auto rspan = relocs_by_cmd[idx];
+         for (const auto &rel : rspan) {
+@@ -3085,7 +3087,8 @@
+                                 // Restricted to <=4 tiles or <=8 draws with no stored LINEAR color targets
+                                 // so non-VSC A740 avoids N*tiles replay blowup and slow LINEAR store_cp_blit.
+                                 const bool a740_gmem_clear_ubwc =
+-                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&
++                                    (limits.chip_id == NM_ADRENO740_CHIP_ID ||
++                                     limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                                     a740_gmem_clear_ubwc_enabled() &&
+                                     has_tiled_or_ubwc && !has_stored_linear_color &&
+                                     any_clear && !any_load && !has_indirect_draw &&
+@@ -4413,7 +4416,8 @@
+                             return (e && e[0] != '\0') ? static_cast<uint32_t>(strtoul(e, nullptr, 10)) : 0u;
+                         }();
+                         bool post_a740_gmem_clear_ubwc = false;
+-                        if (limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                        if ((limits.chip_id == NM_ADRENO740_CHIP_ID ||
++                             limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                             a740_gmem_clear_ubwc_enabled() &&
+                             !sPreferGmemTiled1x &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+@@ -4573,7 +4577,8 @@
+                             !post_any_linear_color &&
+                             (pass_draw_count >= a740_vsc_promote_min_draws());
+                         const bool a740_linear_mrt_ls_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            (limits.chip_id == NM_ADRENO740_CHIP_ID ||
++                             limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                             a740_demote_linear_mrt_ls_enabled() &&
+                             !sPreferGmemTiled1x &&
+                             (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+@@ -4584,7 +4589,8 @@
+                         const uint32_t post_color_tile_limit =
+                             a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr) ? 1u : 4u;
+                         const bool a740_high_tile_color_demote =
+-                            limits.chip_id == NM_ADRENO740_CHIP_ID &&
++                            (limits.chip_id == NM_ADRENO740_CHIP_ID ||
++                             limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+                             !post_a740_gmem_clear_ubwc &&
+                             !a740_vsc_promote_ok &&
+                             !sPreferGmemTiled1x &&
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13127,6 +13127,14 @@
+     {
+         auto st = run_case(3048u, 2032u, 1u, NM_LAYOUT_LINEAR, true, false, false, 8u, true, 0u, 0u, 3048u, 2032u, NM_ADRENO740_CHIP_ID);
+         assert(st.sysmem_emitted == 1u && st.gmem_emitted == 0u && st.a740_high_tile_demoted == 1u);
++    }
++    // 2b. A735 (0x43030b00) Wave 5 parity: scissored multi-tile 1x Linear -> SYSMEM via a740_high_tile_color_demote,
++    //     while tight 1-tile scissored LOAD stays in GMEM.
++    {
++        auto st_hi = run_case(3048u, 2032u, 1u, NM_LAYOUT_LINEAR, true, false, false, 8u, true, 0u, 0u, 3048u, 2032u, NM_ADRENO732_CHIP_ID);
++        assert(st_hi.sysmem_emitted == 1u && st_hi.gmem_emitted == 0u && st_hi.a740_high_tile_demoted == 1u);
++        auto st_1t = run_case(3048u, 2032u, 1u, NM_LAYOUT_LINEAR, false, false, false, 2u, true, 0u, 0u, 256u, 256u, NM_ADRENO732_CHIP_ID, NM_LOAD_ACTION_LOAD);
++        assert(st_1t.gmem_emitted == 1u && st_1t.sysmem_emitted == 0u && st_1t.a740_high_tile_demoted == 0u);
+     }
+     // 3. A740 3048x2032 1x Linear Load+Store? (Clear+Store with tight scissor covering 1 tile <= 4) -> wait: Clear+Store ignores scissor clip so full 9 tiles -> demotes;
+     //    test <=4-tile native pass (512x512 = 1 tile) -> MUST stay in GMEM!

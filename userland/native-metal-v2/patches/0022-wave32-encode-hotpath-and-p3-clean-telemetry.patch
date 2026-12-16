@@ -1,0 +1,889 @@
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index d1c30f6..0e9fd34 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5585,11 +5585,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 ((sys_fb_tex_count > 0u || sys_fb_raster_order) ? 16ULL : 0ULL) +
+                                 100ULL * static_cast<uint64_t>(std::popcount(resolve_mask)) +
+                                 static_cast<uint64_t>(cur_pass_oq.extra_host_dwords());
+-                            PassTokenList unseen_bos;
++                            uint32_t unseen_bo_cnt = 0u;
+                             uint32_t pass_relocs = 0u;
+                             if (limits.skip_reloc_tables) {
+                                 est_dw += pre_est_inner_dw;
+                             } else {
++                                PassTokenList unseen_bos;
+                                 est_dw += pre_est_inner_dw;
+                                 auto note_unseen = [&](const NmResourceToken &tok) {
+                                     if (tok.id == 0 || writer.has_bo_ref(tok)) return;
+@@ -5611,6 +5612,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 if (limits.r3d_clear.sds_va != 0ULL && limits.r3d_clear.bo_token.id != 0u) {
+                                     note_unseen(limits.r3d_clear.bo_token);
+                                 }
++                                unseen_bo_cnt = static_cast<uint32_t>(unseen_bos.size());
+                             }
+                             if (!cur_pass_oq.slots.empty()) {
+                                 est_dw += 8ULL * static_cast<uint64_t>(pre_draw_count);
+@@ -5619,7 +5621,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
+                             st = writer.prepare_segment_for_pass(
+                                 est_dw32,
+-                                static_cast<uint32_t>(unseen_bos.size()),
++                                unseen_bo_cnt,
+                                 pass_relocs,
+                                 NM_IB_SEG_CONTAINS_RENDER_PASS,
+                                 static_cast<uint32_t>(sys_fb_desc_words.size()));
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index c742e32..757f78a 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2877,34 +2877,82 @@ NmEmitStatus emit_sysmem_r3d_color_clear(IbWriter &writer, const NmPm4R3dClearCo
+                                          const uint32_t clear_value[4]) {
+     if (cfg.vs_va == 0ULL || (cfg.vs_va & 0x7FULL) != 0ULL ||
+         cfg.fs_va == 0ULL || (cfg.fs_va & 0x7FULL) != 0ULL ||
+-        cfg.sds_va == 0ULL || cfg.sds_dwords == 0u) {
++        cfg.sds_va == 0ULL || cfg.sds_dwords == 0u ||
++        cfg.vs_constlen_vec4s > 512u || cfg.fs_constlen_vec4s > 512u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     NmEmitStatus st = writer.emit_draw_state_group(0u, cfg.sds_va, cfg.sds_dwords);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    const NmRenderPipelinePayload pl = build_r3d_clear_pipeline_payload(cfg);
+-    NmRenderPipelineExt2Payload ext2{};
+-    if (cfg.fs_mrt0_regid == 0xFCu) {
+-        ext2.reserved0 = 0xFu; // A750 alias.rt constant-output mode writes MRT0 via SP_PS_OUTPUT_CONST
+-    }
+-    const NmRenderPipelineExt2Payload *ext2_ptr = (cfg.fs_mrt0_regid == 0xFCu) ? &ext2 : nullptr;
+-    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_DEPTH_BIAS | NM_DYN_RESET_FS_PREFETCH);
+-    st = emit_render_pipeline_state_impl(writer, pl, nullptr, nullptr, ext2_ptr, false, true, false);
+-    if (st != NM_EMIT_OK) return st;
++    // Emit only the dynamic/mutable pipeline & format registers directly (skipping full
++    // NmRenderPipelinePayload validation & unchanged state setup) and mark ONLY FS_PREFETCH dirty.
++    writer.mark_sysmem_dyn_dirty(NM_DYN_RESET_FS_PREFETCH);
+ 
++    const uint32_t aligned_vs_cl = (cfg.vs_constlen_vec4s + 3u) & ~3u;
++    const uint32_t eff_vs_constlen = (aligned_vs_cl < 8u) ? 8u : aligned_vs_cl;
++    const uint32_t aligned_fs_cl = (cfg.fs_constlen_vec4s + 3u) & ~3u;
++    const uint32_t eff_fs_constlen = (aligned_fs_cl < 4u) ? 4u : aligned_fs_cl;
++
++    const auto sp_mode = A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
++    const auto sp_upd = SP_UPDATE_CNTL(
++        A7XX,
++        .vs_state = true, .hs_state = true, .ds_state = true, .gs_state = true,
++        .fs_state = true, .gfx_uav = true);
++    const auto vs_ccfg = SP_VS_CONST_CONFIG(A7XX, .constlen = eff_vs_constlen, .enabled = true);
++    const auto hs_ccfg = SP_HS_CONST_CONFIG(A7XX, .dword = 0u);
++    const auto ds_ccfg = SP_DS_CONST_CONFIG(A7XX, .dword = 0u);
++    const auto gs_ccfg = SP_GS_CONST_CONFIG(A7XX, .dword = 0u);
++    const auto ps_ccfg = SP_PS_CONST_CONFIG(A7XX, .constlen = eff_fs_constlen, .enabled = true);
++    const auto vs_cfg = A6XX_SP_VS_CONFIG(
++        .bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true, .enabled = true);
++    const auto hs_cfg = A6XX_SP_HS_CONFIG(.enabled = false);
++    const auto ds_cfg = A6XX_SP_DS_CONFIG(.enabled = false);
++    const auto gs_cfg = A6XX_SP_GS_CONFIG(.enabled = false);
++    const auto ps_cfg = A6XX_SP_PS_CONFIG(
++        .bindless_tex = true, .bindless_samp = true, .bindless_uav = true, .bindless_ubo = true,
++        .enabled = true, .ntex = 0u);
+     const auto sp_srgb = A6XX_SP_SRGB_CNTL(.srgb_mrt0 = srgb);
+     const auto rb_srgb = A6XX_RB_SRGB_CNTL(.srgb_mrt0 = srgb);
+     const auto sp_mrt0 = A6XX_SP_PS_MRT_REG(
+         0, .color_format = hw_fmt, .color_sint = false, .color_uint = false);
+-    const std::pair<uint32_t, uint32_t> fmt_crb[3] = {
++    const std::pair<uint32_t, uint32_t> clear_crb[15] = {
++        {sp_mode.reg, static_cast<uint32_t>(sp_mode.value)},
++        {sp_upd.reg, static_cast<uint32_t>(sp_upd.value)},
++        {vs_ccfg.reg, static_cast<uint32_t>(vs_ccfg.value)},
++        {hs_ccfg.reg, static_cast<uint32_t>(hs_ccfg.value)},
++        {ds_ccfg.reg, static_cast<uint32_t>(ds_ccfg.value)},
++        {gs_ccfg.reg, static_cast<uint32_t>(gs_ccfg.value)},
++        {ps_ccfg.reg, static_cast<uint32_t>(ps_ccfg.value)},
++        {vs_cfg.reg, static_cast<uint32_t>(vs_cfg.value)},
++        {hs_cfg.reg, static_cast<uint32_t>(hs_cfg.value)},
++        {ds_cfg.reg, static_cast<uint32_t>(ds_cfg.value)},
++        {gs_cfg.reg, static_cast<uint32_t>(gs_cfg.value)},
++        {ps_cfg.reg, static_cast<uint32_t>(ps_cfg.value)},
+         {sp_srgb.reg, static_cast<uint32_t>(sp_srgb.value)},
+         {rb_srgb.reg, static_cast<uint32_t>(rb_srgb.value)},
+         {sp_mrt0.reg, static_cast<uint32_t>(sp_mrt0.value)},
+     };
+-    st = writer.emit_context_reg_bunch(fmt_crb, 3);
++    st = writer.emit_context_reg_bunch(clear_crb, 15u);
+     if (st != NM_EMIT_OK) return st;
+ 
++    const struct fd_reg_pair clear_dyn[9] = {
++        A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL(.count = 0u, .ij_write_disable = true, .endofquad = false,
++                                         .constslotid = 0x1FFu, .constslotid4coord = 0x1FFu),
++        VPC_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES),
++        VPC_PS_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES),
++        PC_DGEN_RAST_CNTL(A7XX, .mode = POLYMODE6_TRIANGLES),
++        GRAS_SU_CNTL(A7XX, .cull_front = false, .cull_back = false, .front_cw = true,
++                     .linehalfwidth = 0.5f, .line_mode = RECTANGULAR),
++        GRAS_CL_CNTL(A7XX, .z_clamp_enable = true, .zero_gb_scale_z = true, .vp_clip_code_ignore = true),
++        A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_EARLY_Z),
++        GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = A6XX_EARLY_Z),
++        A6XX_VFD_CNTL_0(.fetch_cnt = 0, .decode_cnt = 0),
++    };
++    for (const auto &r : clear_dyn) {
++        st = writer.emit_reg32(r);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = 0u));
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = 0u));
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 202df31..0263836 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7722,6 +7722,16 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                          (unsigned long long)gNmv2WsWaitCompletedCount.exchange(0ULL, std::memory_order_relaxed),
+                          (unsigned long long)gNmv2WsTiledReplaceCount.exchange(0ULL, std::memory_order_relaxed));
+                 nm_v2_ws_send_telemetry(self->_acceleratorPort, b5);
++                if (tCnt > 0ULL) {
++                    uint64_t clnNs = 0ULL, clnCalls = 0ULL, clnBytes = 0ULL;
++                    nm_v2_take_commit_p3_clean_timing(&clnNs, &clnCalls, &clnBytes);
++                    char b6[64];
++                    snprintf(b6, sizeof b6, "cln=%u/%llu/%llu",
++                             (unsigned)(clnNs / (tCnt * 1000ULL)),
++                             (unsigned long long)clnCalls,
++                             (unsigned long long)(clnBytes >> 10));
++                    nm_v2_ws_send_telemetry(self->_acceleratorPort, b6);
++                }
+             }
+ #endif
+         }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 0b044e0..cf71c88 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1118,6 +1118,9 @@ void nm_v2_take_commit_timing(uint64_t *out_count,
+                               uint64_t *out_p2e_ns,
+                               uint64_t *out_p3_ns,
+                               uint64_t *out_p3_io_ns);
++void nm_v2_take_commit_p3_clean_timing(uint64_t *out_clean_ns,
++                                       uint64_t *out_clean_calls,
++                                       uint64_t *out_clean_bytes);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+ 
+ uint32_t nm_v2_required_linear_bytes_per_row(uint16_t pixel_format, uint32_t width);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 89ec7a9..0b264d4 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3024,6 +3024,7 @@ impl CommandPlan {
+         // Also accumulates per-pass draw counts in the same pass so Pass 4 can skip when 0 passes fuse.
+         let pass_flags = &mut scratch.pass_flags;
+         let pass_draw_counts = &mut scratch.pass_draw_counts;
++        let mut gmem_pass_count: u32 = 0;
+         {
+             let mut scan_pid: u32 = 0;
+             let mut scan_self_fb = false;
+@@ -3105,6 +3106,9 @@ impl CommandPlan {
+                         scan_targets.clear();
+                         scan_seen.clear();
+                         if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
++                            if rp.render_mode == RenderMode::Gmem {
++                                gmem_pass_count += 1;
++                            }
+                             for a in &rp.color_attachments {
+                                 if a.texture.id == 0 {
+                                     continue;
+@@ -3317,7 +3321,8 @@ impl CommandPlan {
+         // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
+         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
+         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+-        if allow_gmem_batch {
++        // Skip the extra full-ops fusion scan completely unless at least 2 GMEM passes exist.
++        if allow_gmem_batch && gmem_pass_count >= 2 {
+             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
+                 &mut self.ops,
+                 &mut self.arenas,
+@@ -10252,5 +10257,27 @@ mod occlusion_query_tests {
+         let mut cache2 = CacheOwnershipTracker::default();
+         let frozen_gmem = gmem_plan.freeze_to_batch_inprocess(&reg, &mut cache2, 1).unwrap();
+         assert_eq!(frozen_gmem.telemetry.gmem_fused_pass_count, 1);
++
++        // 3. Wave 32B: batches with <2 GMEM passes skip fusion cleanly (0 fused passes).
++        let mut single_gmem_plan = CommandPlan::new(73, BackendKind::XnuAdreno, 0, flags_all);
++        for (idx, mode) in [RenderMode::Gmem, RenderMode::Sysmem].into_iter().enumerate() {
++            let color = [RenderPassAttachment {
++                texture: if idx == 0 { rt0 } else { rt1 },
++                resolve_texture: None,
++                load_action: LoadAction::Clear,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }];
++            single_gmem_plan
++                .begin_render_pass_from_parts(&color, None, 256, 256, 1, mode, 0, 0, false, 0)
++                .unwrap();
++            single_gmem_plan
++                .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
++                .unwrap();
++            single_gmem_plan.end_render_pass().unwrap();
++        }
++        let mut cache3 = CacheOwnershipTracker::default();
++        let frozen_single_gmem = single_gmem_plan.freeze_to_batch_inprocess(&reg, &mut cache3, 1).unwrap();
++        assert_eq!(frozen_single_gmem.telemetry.gmem_fused_pass_count, 0);
+     }
+ }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 288575e..8ee8321 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -642,6 +642,15 @@ struct DeviceInner {
+     scoped_imports_scratch: Vec<ScopedImportAccess>,
+     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
+     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
++    #[allow(dead_code)]
++    ib1_slices_scratch: Vec<(usize, usize)>,
++    #[allow(dead_code)]
++    ib_index_to_slice_scratch: Vec<(u32, usize)>,
++    #[allow(dead_code)]
++    ib2_patches_scratch: Vec<Ib2Patch>,
++    #[allow(dead_code)]
++    seg_patch_ranges_scratch: Vec<(usize, usize)>,
++    retired_leases_scratch: Vec<metal_plan::ResourceLeaseSet>,
+     /// Host-mock test inspection buffer holding the most recently committed frozen CommandBatch.
+     #[cfg(any(test, feature = "host-mock"))]
+     last_frozen_batch_bytes: Vec<u8>,
+@@ -979,38 +988,63 @@ impl DeviceInner {
+     }
+ 
+     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
+-        let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+-        let keys_to_drain: Vec<u64> = self
+-            .submitted_fences
+-            .range(..=fence_value)
+-            .map(|(&k, _)| k)
+-            .collect();
+-        for k in keys_to_drain {
+-            if let Some(f) = self.submitted_fences.remove(&k) {
+-                let gk = (f.backend_kind, f.ctx_id, f.generation);
+-                max_per_gen
+-                    .entry(gk)
+-                    .and_modify(|cur| {
++        let mut max_arr: [Option<((u32, u32, u64), NmFenceToken)>; 4] = [None; 4];
++        let mut max_overflow: Vec<((u32, u32, u64), NmFenceToken)> = Vec::new();
++        let mut any_drained = false;
++        while let Some(entry) = self.submitted_fences.first_entry() {
++            if *entry.key() > fence_value {
++                break;
++            }
++            let f = entry.remove();
++            any_drained = true;
++            let gk = (f.backend_kind, f.ctx_id, f.generation);
++            let mut placed = false;
++            for slot in &mut max_arr {
++                match slot {
++                    Some((sk, cur)) if *sk == gk => {
+                         if f.value > cur.value {
+                             *cur = f;
+                         }
+-                    })
+-                    .or_insert(f);
++                        placed = true;
++                        break;
++                    }
++                    None => {
++                        *slot = Some((gk, f));
++                        placed = true;
++                        break;
++                    }
++                    _ => {}
++                }
++            }
++            if !placed {
++                if let Some((_, cur)) = max_overflow.iter_mut().find(|(k, _)| *k == gk) {
++                    if f.value > cur.value {
++                        *cur = f;
++                    }
++                } else {
++                    max_overflow.push((gk, f));
++                }
+             }
+         }
+-        if max_per_gen.is_empty() {
+-            max_per_gen.insert(
++        if !any_drained {
++            max_arr[0] = Some((
+                 (
+                     fallback_fence.backend_kind,
+                     fallback_fence.ctx_id,
+                     fallback_fence.generation,
+                 ),
+                 fallback_fence,
+-            );
++            ));
+         }
+         let mut all_retired = Vec::new();
+-        let mut recycled_leases = Vec::new();
+-        for (_, f) in max_per_gen {
++        let mut recycled_leases = core::mem::take(&mut self.retired_leases_scratch);
++        recycled_leases.clear();
++        for f in max_arr
++            .into_iter()
++            .flatten()
++            .map(|(_, f)| f)
++            .chain(max_overflow.into_iter().map(|(_, f)| f))
++        {
+             let _ = self.backend.retire(f);
+             let mut retired = self.lifecycle.on_gpu_completion_recycling(
+                 &mut self.registry,
+@@ -1018,16 +1052,26 @@ impl DeviceInner {
+                 &mut recycled_leases,
+                 MAX_POOLED_PLANS,
+             );
+-            all_retired.append(&mut retired);
++            if !retired.is_empty() {
++                if all_retired.is_empty() {
++                    all_retired = retired;
++                } else {
++                    all_retired.append(&mut retired);
++                }
++            }
+         }
+         if !recycled_leases.is_empty() {
+             if let Ok(mut bp) = self.batch_pools.lock() {
+-                for leases in recycled_leases {
++                for leases in recycled_leases.drain(..) {
+                     if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
+                         bp.lease_set_pool.push(leases);
+                     }
+                 }
+             }
++            recycled_leases.clear();
++        }
++        if recycled_leases.capacity() <= 64 {
++            self.retired_leases_scratch = recycled_leases;
+         }
+         self.last_completed_fence = self.last_completed_fence.max(fence_value);
+         self.retired_fence
+@@ -1320,6 +1364,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             scoped_imports_scratch: Vec::with_capacity(64),
+             scoped_idx_scratch: metal_plan::FxHashMap::default(),
+             lease_ancestors_scratch: Vec::with_capacity(128),
++            ib1_slices_scratch: Vec::with_capacity(8),
++            ib_index_to_slice_scratch: Vec::with_capacity(8),
++            ib2_patches_scratch: Vec::with_capacity(32),
++            seg_patch_ranges_scratch: Vec::with_capacity(8),
++            retired_leases_scratch: Vec::with_capacity(8),
+             #[cfg(any(test, feature = "host-mock"))]
+             last_frozen_batch_bytes: Vec::new(),
+             #[cfg(any(test, feature = "host-mock"))]
+@@ -8264,16 +8313,21 @@ pub extern "C" fn nm_v2_batch_blit_copy_texture_to_buffer(
+ }
+ 
+ /// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
+-/// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
+-#[allow(dead_code)]
+-fn validate_and_slice_segments_with_ib2<'a>(
+-    all_words: &'a [u32],
++/// per-segment intra-BO IB2 patches into caller-supplied scratch buffers (zero steady-state allocs).
++fn validate_and_slice_segments_with_ib2_into(
++    all_words_len: usize,
+     segs: &[NmIbSegmentDesc],
+-    ib2_words: &'a [u32],
++    ib2_words_len: usize,
+     ib2_patches: &[NmPm4Ib2Patch],
+-) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
+-    let mut slices = Vec::with_capacity(segs.len());
+-    let mut ib_index_to_slice: Vec<(u32, usize)> = Vec::with_capacity(segs.len());
++    out_slices: &mut Vec<(usize, usize)>,
++    out_ib_index_to_slice: &mut Vec<(u32, usize)>,
++    out_patches: &mut Vec<Ib2Patch>,
++    out_seg_ranges: &mut Vec<(usize, usize)>,
++) -> Result<(), i32> {
++    out_slices.clear();
++    out_ib_index_to_slice.clear();
++    out_patches.clear();
++    out_seg_ranges.clear();
+     for s in segs {
+         if s.word_count == 0 {
+             continue;
+@@ -8283,29 +8337,127 @@ fn validate_and_slice_segments_with_ib2<'a>(
+         let Some(end) = start.checked_add(len) else {
+             return Err(NM_V2_ERR_EMIT);
+         };
+-        if end > all_words.len() {
++        if end > all_words_len {
+             return Err(NM_V2_ERR_EMIT);
+         }
+-        let idx = slices.len();
+-        slices.push(&all_words[start..end]);
+-        ib_index_to_slice.push((s.ib_index, idx));
++        let idx = out_slices.len();
++        out_slices.push((start, end));
++        out_ib_index_to_slice.push((s.ib_index, idx));
+     }
+-    let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
+-    for p in ib2_patches {
+-        let Some(&(_, slice_idx)) = ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index) else {
++    let n_slices = out_slices.len();
++    out_seg_ranges.resize(n_slices, (0, 0));
++    if ib2_patches.is_empty() || n_slices == 0 {
++        if !ib2_patches.is_empty() {
++            return Err(NM_V2_ERR_EMIT);
++        }
++        return Ok(());
++    }
++    if n_slices == 1 {
++        let expected_ib_idx = out_ib_index_to_slice[0].0;
++        for p in ib2_patches {
++            if p.segment_index != expected_ib_idx {
++                return Err(NM_V2_ERR_EMIT);
++            }
++            let ib2_start = p.ib2_word_offset as usize;
++            let ib2_len = p.ib2_word_count as usize;
++            if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words_len) {
++                return Err(NM_V2_ERR_EMIT);
++            }
++            out_patches.push(Ib2Patch {
++                ib1_word_offset: p.ib1_word_offset,
++                ib2_word_offset: p.ib2_word_offset,
++                ib2_word_count: p.ib2_word_count,
++            });
++        }
++        out_seg_ranges[0] = (0, out_patches.len());
++        return Ok(());
++    }
++    let mut cached = (u32::MAX, 0usize);
++    let mut cached_valid = false;
++    let resolve_slice = |seg_idx: u32,
++                         cached: &mut (u32, usize),
++                         cached_valid: &mut bool,
++                         map: &[(u32, usize)]|
++     -> Result<usize, i32> {
++        if *cached_valid && cached.0 == seg_idx {
++            return Ok(cached.1);
++        }
++        let Some(&(_, slice_idx)) = map.iter().find(|&&(ib_i, _)| ib_i == seg_idx) else {
+             return Err(NM_V2_ERR_EMIT);
+         };
++        *cached = (seg_idx, slice_idx);
++        *cached_valid = true;
++        Ok(slice_idx)
++    };
++    for p in ib2_patches {
++        let slice_idx = resolve_slice(p.segment_index, &mut cached, &mut cached_valid, out_ib_index_to_slice)?;
+         let ib2_start = p.ib2_word_offset as usize;
+         let ib2_len = p.ib2_word_count as usize;
+-        if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words.len()) {
++        if ib2_len == 0 || ib2_start.checked_add(ib2_len).is_none_or(|e| e > ib2_words_len) {
+             return Err(NM_V2_ERR_EMIT);
+         }
+-        per_seg_patches[slice_idx].push(Ib2Patch {
++        out_seg_ranges[slice_idx].1 += 1;
++    }
++    let mut total_patches = 0usize;
++    for r in out_seg_ranges.iter_mut() {
++        let count = r.1;
++        r.0 = total_patches;
++        r.1 = total_patches;
++        total_patches += count;
++    }
++    out_patches.resize(
++        total_patches,
++        Ib2Patch {
++            ib1_word_offset: 0,
++            ib2_word_offset: 0,
++            ib2_word_count: 0,
++        },
++    );
++    cached_valid = false;
++    for p in ib2_patches {
++        let slice_idx = resolve_slice(p.segment_index, &mut cached, &mut cached_valid, out_ib_index_to_slice)?;
++        let dst_idx = out_seg_ranges[slice_idx].1;
++        out_seg_ranges[slice_idx].1 = dst_idx + 1;
++        out_patches[dst_idx] = Ib2Patch {
+             ib1_word_offset: p.ib1_word_offset,
+             ib2_word_offset: p.ib2_word_offset,
+             ib2_word_count: p.ib2_word_count,
+-        });
++        };
+     }
++    Ok(())
++}
++
++/// Overflow- and bounds-checked slicing of `NmPm4SegmentedResult` IB1 segments paired with
++/// per-segment intra-BO IB2 patches (P1-2 + NM02 G2-2 fail-closed validation).
++#[allow(dead_code)]
++fn validate_and_slice_segments_with_ib2<'a>(
++    all_words: &'a [u32],
++    segs: &[NmIbSegmentDesc],
++    ib2_words: &'a [u32],
++    ib2_patches: &[NmPm4Ib2Patch],
++) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
++    let mut slice_ranges = Vec::with_capacity(segs.len());
++    let mut ib_index_to_slice = Vec::with_capacity(segs.len());
++    let mut flat_patches = Vec::with_capacity(ib2_patches.len());
++    let mut seg_ranges = Vec::with_capacity(segs.len());
++    validate_and_slice_segments_with_ib2_into(
++        all_words.len(),
++        segs,
++        ib2_words.len(),
++        ib2_patches,
++        &mut slice_ranges,
++        &mut ib_index_to_slice,
++        &mut flat_patches,
++        &mut seg_ranges,
++    )?;
++    let slices = slice_ranges
++        .into_iter()
++        .map(|(s, e)| &all_words[s..e])
++        .collect();
++    let per_seg_patches = seg_ranges
++        .into_iter()
++        .map(|(s, e)| flat_patches[s..e].to_vec())
++        .collect();
+     Ok((slices, per_seg_patches))
+ }
+ 
+@@ -8337,6 +8489,11 @@ static COMMIT_TIMING_P2S_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
+ static COMMIT_TIMING_P2E_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static COMMIT_TIMING_P3_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static COMMIT_TIMING_P3_IO_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static COMMIT_TIMING_P3_CLEAN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static COMMIT_TIMING_P3_CLEAN_CALLS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static COMMIT_TIMING_P3_CLEAN_BYTES: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_enable_commit_timing(enable: u32) {
+@@ -8380,6 +8537,28 @@ pub extern "C" fn nm_v2_take_commit_timing(
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_take_commit_p3_clean_timing(
++    out_clean_ns: *mut u64,
++    out_clean_calls: *mut u64,
++    out_clean_bytes: *mut u64,
++) {
++    let cln_ns = COMMIT_TIMING_P3_CLEAN_NS.swap(0, Ordering::Relaxed);
++    let cln_calls = COMMIT_TIMING_P3_CLEAN_CALLS.swap(0, Ordering::Relaxed);
++    let cln_bytes = COMMIT_TIMING_P3_CLEAN_BYTES.swap(0, Ordering::Relaxed);
++    unsafe {
++        if !out_clean_ns.is_null() {
++            *out_clean_ns = cln_ns;
++        }
++        if !out_clean_calls.is_null() {
++            *out_clean_calls = cln_calls;
++        }
++        if !out_clean_bytes.is_null() {
++            *out_clean_bytes = cln_bytes;
++        }
++    }
++}
++
+ /// Commit variant carrying commit-time `IOSurfaceGetSeed()` snapshots for `UniXNU/Adreno740`
+ /// Method 19 `SubmitManifest` `P0-B1` `cpu_tag` `impw` cache-clean skipping.
+ /// Non-IOSurface imports (or any token absent from `import_seeds`) conservatively receive
+@@ -9271,6 +9450,9 @@ fn batch_commit_impl(
+             );
+         }
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
++        let mut p3_clean_calls: u64 = 0;
++        let mut p3_clean_bytes: u64 = 0;
++        let t_cln0 = (timing_on && !clean_roots.is_empty()).then(std::time::Instant::now);
+         for &(root_tok, managed_info) in &clean_roots {
+             let (clean_res, cleaned_bytes) = if let Some((_, sz_bytes)) = managed_info {
+                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+@@ -9281,12 +9463,23 @@ fn batch_commit_impl(
+                     _ => (g.backend.make_gpu_visible(root_tok), sz_bytes),
+                 }
+             } else {
+-                (g.backend.make_gpu_visible(root_tok), 0)
++                let sz = if timing_on {
++                    g.backend
++                        .bo_descriptor(root_tok)
++                        .map_or(0, |d| d.gpu_addr.size_bytes)
++                } else {
++                    0
++                };
++                (g.backend.make_gpu_visible(root_tok), sz)
+             };
+             if let Err(e) = clean_res {
+                 clean_err = Some((root_tok, e));
+                 break;
+             }
++            if timing_on {
++                p3_clean_calls = p3_clean_calls.saturating_add(1);
++                p3_clean_bytes = p3_clean_bytes.saturating_add(cleaned_bytes);
++            }
+             g.root_dirty_byte_range.remove(&root_tok.id);
+             if let Some((cur_gen, _)) = managed_info {
+                 g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
+@@ -9294,6 +9487,7 @@ fn batch_commit_impl(
+                 g.telemetry.cache_clean_bytes = g.telemetry.cache_clean_bytes.saturating_add(cleaned_bytes);
+             }
+         }
++        let p3_clean_ns: u64 = t_cln0.map_or(0, |t| t.elapsed().as_nanos() as u64);
+         if clean_roots.capacity() <= 1024 {
+             clean_roots.clear();
+             g.clean_roots_scratch = clean_roots;
+@@ -9539,9 +9733,37 @@ fn batch_commit_impl(
+                         )
+                     }
+                 };
+-                let Ok((slices, per_seg_patches)) =
+-                    validate_and_slice_segments_with_ib2(all_words, segs, ib2_words, ib2_patches)
+-                else {
++                let mut slice_ranges = core::mem::take(&mut g.ib1_slices_scratch);
++                let mut ib_index_to_slice = core::mem::take(&mut g.ib_index_to_slice_scratch);
++                let mut flat_patches = core::mem::take(&mut g.ib2_patches_scratch);
++                let mut seg_ranges = core::mem::take(&mut g.seg_patch_ranges_scratch);
++                let slice_res = validate_and_slice_segments_with_ib2_into(
++                    all_words.len(),
++                    segs,
++                    ib2_words.len(),
++                    ib2_patches,
++                    &mut slice_ranges,
++                    &mut ib_index_to_slice,
++                    &mut flat_patches,
++                    &mut seg_ranges,
++                );
++                if ib_index_to_slice.capacity() <= 1024 {
++                    ib_index_to_slice.clear();
++                    g.ib_index_to_slice_scratch = ib_index_to_slice;
++                }
++                if slice_res.is_err() {
++                    if slice_ranges.capacity() <= 1024 {
++                        slice_ranges.clear();
++                        g.ib1_slices_scratch = slice_ranges;
++                    }
++                    if flat_patches.capacity() <= 1024 {
++                        flat_patches.clear();
++                        g.ib2_patches_scratch = flat_patches;
++                    }
++                    if seg_ranges.capacity() <= 1024 {
++                        seg_ranges.clear();
++                        g.seg_patch_ranges_scratch = seg_ranges;
++                    }
+                     let sc = seg_res.segment_count;
+                     let wc = seg_res.word_count;
+                     let i2w = seg_res.ib2_word_count;
+@@ -9553,6 +9775,7 @@ fn batch_commit_impl(
+                     );
+                     return NM_V2_ERR_EMIT;
+                 };
++                let slice_count = slice_ranges.len();
+                 let has_compute = segs.iter().any(|s| (s.flags & 0x8u32) != 0);
+                 let has_render = segs.iter().any(|s| (s.flags & 0x20u32) != 0);
+                 let has_shaders = has_compute || has_render;
+@@ -9602,7 +9825,7 @@ fn batch_commit_impl(
+                             let txt_path = format!("{}/batch_{:04}.txt", dir, next_id);
+                             let mut info = format!(
+                                 "batch_id={} cmds={} leases={} words={} segs={} scoped_imports={} has_compute={} has_render={} gmem={} sysmem={}\n",
+-                                next_id, frozen.command_count, prepared_submit.leases().len(), all_words.len(), slices.len(),
++                                next_id, frozen.command_count, prepared_submit.leases().len(), all_words.len(), slice_count,
+                                 scoped_imports.len(), has_compute, has_render,
+                                 frozen.telemetry.gmem_pass_count, frozen.telemetry.sysmem_pass_count
+                             );
+@@ -9638,14 +9861,14 @@ fn batch_commit_impl(
+                     eprintln!(
+                         "[NM-V2-RUST] COMMIT-STEP3 batch_id={} segs={} words={} scoped_imports={} has_compute={} has_render={}",
+                         next_id,
+-                        slices.len(),
++                        slice_count,
+                         all_words.len(),
+                         scoped_imports.len(),
+                         has_compute,
+                         has_render
+                     );
+                 }
+-                if slices.is_empty()
++                let submit_out = if slice_count == 0
+                     || (skip_compute && has_compute)
+                     || (skip_shaders && has_shaders)
+                     || skip_batch_id == Some(next_id)
+@@ -9668,11 +9891,13 @@ fn batch_commit_impl(
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
+                     }
+                     let t_io0 = timing_on.then(std::time::Instant::now);
+-                    let r = if slices.len() == 1 {
++                    let r = if slice_count == 1 {
++                        let (s0, e0) = slice_ranges[0];
++                        let (ps, pe) = seg_ranges[0];
+                         let single = [IbSubmitSegment {
+-                            ib1_words: slices[0],
++                            ib1_words: &all_words[s0..e0],
+                             ib2_words,
+-                            ib2_patches: per_seg_patches[0].as_slice(),
++                            ib2_patches: &flat_patches[ps..pe],
+                         }];
+                         g.backend.submit_ib_segments_with_manifest(
+                             &single,
+@@ -9681,13 +9906,13 @@ fn batch_commit_impl(
+                             5_000_000_000,
+                         )
+                     } else {
+-                        let submit_segs: Vec<IbSubmitSegment<'_>> = slices
++                        let submit_segs: Vec<IbSubmitSegment<'_>> = slice_ranges
+                             .iter()
+-                            .zip(per_seg_patches.iter())
+-                            .map(|(&ib1_w, patches)| IbSubmitSegment {
+-                                ib1_words: ib1_w,
++                            .zip(seg_ranges.iter())
++                            .map(|(&(s, e), &(ps, pe))| IbSubmitSegment {
++                                ib1_words: &all_words[s..e],
+                                 ib2_words,
+-                                ib2_patches: patches.as_slice(),
++                                ib2_patches: &flat_patches[ps..pe],
+                             })
+                             .collect();
+                         g.backend.submit_ib_segments_with_manifest(
+@@ -9704,7 +9929,20 @@ fn batch_commit_impl(
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
+                     }
+                     r
++                };
++                if slice_ranges.capacity() <= 1024 {
++                    slice_ranges.clear();
++                    g.ib1_slices_scratch = slice_ranges;
++                }
++                if flat_patches.capacity() <= 1024 {
++                    flat_patches.clear();
++                    g.ib2_patches_scratch = flat_patches;
++                }
++                if seg_ranges.capacity() <= 1024 {
++                    seg_ranges.clear();
++                    g.seg_patch_ranges_scratch = seg_ranges;
+                 }
++                submit_out
+             };
+             drop(borrowed_pm4);
+             match submit_res {
+@@ -9820,6 +10058,9 @@ fn batch_commit_impl(
+             COMMIT_TIMING_P2E_NS.fetch_add(t3.saturating_duration_since(t2).as_nanos() as u64, Ordering::Relaxed);
+             COMMIT_TIMING_P3_NS.fetch_add(t4.saturating_duration_since(t3).as_nanos() as u64, Ordering::Relaxed);
+             COMMIT_TIMING_P3_IO_NS.fetch_add(p3_io_ns, Ordering::Relaxed);
++            COMMIT_TIMING_P3_CLEAN_NS.fetch_add(p3_clean_ns, Ordering::Relaxed);
++            COMMIT_TIMING_P3_CLEAN_CALLS.fetch_add(p3_clean_calls, Ordering::Relaxed);
++            COMMIT_TIMING_P3_CLEAN_BYTES.fetch_add(p3_clean_bytes, Ordering::Relaxed);
+             COMMIT_TIMING_COUNT.fetch_add(1, Ordering::Relaxed);
+         }
+         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path);
+@@ -14872,6 +15113,9 @@ mod tests {
+             core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
+             core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
+         );
++        nm_v2_take_commit_p3_clean_timing(
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
+         let mut fence = 0u64;
+         assert_eq!(
+             nm_v2_batch_commit_with_seeds(dev, batch, seeds.as_ptr(), seeds.len() as u32, &mut fence),
+@@ -14888,6 +15132,16 @@ mod tests {
+         nm_v2_take_commit_timing(&mut cnt, &mut p1, &mut p2s, &mut p2e, &mut p3, &mut p3_io);
+         assert!(cnt >= 1);
+         assert!(p3_io <= p3);
++        let mut cln_ns = 99u64;
++        let mut cln_calls = 99u64;
++        let mut cln_bytes = 99u64;
++        nm_v2_take_commit_p3_clean_timing(&mut cln_ns, &mut cln_calls, &mut cln_bytes);
++        assert_eq!(cln_calls, 0);
++        assert_eq!(cln_bytes, 0);
++        assert_eq!(cln_ns, 0);
++        let mut cln_calls2 = 77u64;
++        nm_v2_take_commit_p3_clean_timing(core::ptr::null_mut(), &mut cln_calls2, core::ptr::null_mut());
++        assert_eq!(cln_calls2, 0);
+         let mut cnt2 = 99u64;
+         nm_v2_take_commit_timing(&mut cnt2, core::ptr::null_mut(), core::ptr::null_mut(),
+                                  core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+@@ -18013,4 +18267,94 @@ mod tests {
+ 
+         nm_v2_device_destroy(dev);
+     }
++
++    #[test]
++    fn wave32b_commit_p3_clean_timing_counts_non_coherent_import() {
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.reject_rw_coherent_map = true;
++        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
++        let dev = device_create_with_backend(backend);
++        assert!(!dev.is_null());
++
++        let mut backing_src = vec![0u8; 8192];
++        let mut backing_dst = vec![0u8; 8192];
++        let addr_src = ((backing_src.as_mut_ptr() as usize + 4095) & !4095) as u64;
++        let addr_dst = ((backing_dst.as_mut_ptr() as usize + 4095) & !4095) as u64;
++        let mut imp_src = NmV2ResourceInfo::default();
++        let mut imp_dst = NmV2ResourceInfo::default();
++        let mut eff_src = 0u32;
++        let mut eff_dst = 0u32;
++        assert_eq!(
++            nm_v2_resource_alloc_ex(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16,
++                ImageLayout::Linear as u16, 0, 0, 0, addr_src, ACCESS_READ | ACCESS_WRITE,
++                &mut eff_src, &mut imp_src,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_alloc_ex(
++                dev, ResourceKind::Buffer as u16, 4096, 4096, PixelFormat::None as u16,
++                ImageLayout::Linear as u16, 0, 0, 0, addr_dst, ACCESS_READ | ACCESS_WRITE,
++                &mut eff_dst, &mut imp_dst,
++            ),
++            NM_V2_OK
++        );
++
++        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_blit_copy_buffer(
++                batch,
++                imp_src.token_id, imp_src.token_generation, imp_src.token_kind, imp_src.token_flags, 0,
++                imp_dst.token_id, imp_dst.token_generation, imp_dst.token_kind, imp_dst.token_flags, 0,
++                256,
++            ),
++            NM_V2_OK
++        );
++
++        nm_v2_enable_commit_timing(1);
++        nm_v2_take_commit_timing(
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
++        nm_v2_take_commit_p3_clean_timing(
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        assert_eq!(fence, 1);
++
++        let mut cnt = 0u64;
++        let mut p3 = 0u64;
++        nm_v2_take_commit_timing(
++            &mut cnt, core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), &mut p3, core::ptr::null_mut(),
++        );
++        assert_eq!(cnt, 1);
++        let mut cln_ns = 0u64;
++        let mut cln_calls = 0u64;
++        let mut cln_bytes = 0u64;
++        nm_v2_take_commit_p3_clean_timing(&mut cln_ns, &mut cln_calls, &mut cln_bytes);
++        assert!(cln_calls >= 1);
++        assert!(cln_bytes >= 4096);
++        assert!(cln_ns <= p3);
++
++        let mut cln_calls2 = 77u64;
++        nm_v2_take_commit_p3_clean_timing(core::ptr::null_mut(), &mut cln_calls2, core::ptr::null_mut());
++        assert_eq!(cln_calls2, 0);
++        nm_v2_enable_commit_timing(0);
++
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(batch);
++        assert_eq!(
++            nm_v2_resource_destroy(dev, imp_src.token_id, imp_src.token_generation, imp_src.token_kind, imp_src.token_flags),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_destroy(dev, imp_dst.token_id, imp_dst.token_generation, imp_dst.token_kind, imp_dst.token_flags),
++            NM_V2_OK
++        );
++        nm_v2_device_destroy(dev);
++    }
+ }
