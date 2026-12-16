@@ -43,6 +43,7 @@ patches = [
     "userland/native-metal-v2/patches/0035-wave45-46-pm4-heap-dag-compact-stream.patch",
     "userland/native-metal-v2/patches/0036-wave47-gate-green-heap-tex-subtimers.patch",
     "userland/native-metal-v2/patches/0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch",
+    "userland/native-metal-v2/patches/0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch",
 ]
 
 [nativemetal_reference]

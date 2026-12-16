@@ -35,3 +35,4 @@
 0035-wave45-46-pm4-heap-dag-compact-stream.patch
 0036-wave47-gate-green-heap-tex-subtimers.patch
 0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch
+0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch
