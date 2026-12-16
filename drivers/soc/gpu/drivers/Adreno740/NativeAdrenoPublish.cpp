@@ -807,6 +807,12 @@ static bool fencePending(uint64_t fence)
     const uint32_t target=uint32_t(fence);
     return (int32_t)(target-submitted)<=0 && (int32_t)(retired-target)<0;
 }
+static inline bool isSubmitMethod(uint32_t method)
+{
+    return method==NativeAdrenoMethodSubmit ||
+           method==NativeAdrenoMethodSubmitManifest ||
+           method==NativeAdrenoMethodSubmitManifestFlex;
+}
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
@@ -904,7 +910,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         NativeAdrenoImportedPages freedImp{};
         const bool freeing=method==NativeAdrenoMethodBoFree;
         const bool isWs=g.reportInterval && connection->isCompositor_;
-        const bool measure=isWs && method==NativeAdrenoMethodSubmit;
+        const bool measure=isWs && isSubmitMethod(method);
         const bool measureMem=isWs && !alloc && method==NativeAdrenoMethodBoMap;
         const uint64_t beforeLock=(measure || measureMem)?mach_absolute_time():0;
         lockTimed(lockWait);
@@ -916,7 +922,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             connection->core_->collectFreedImportedPages(&freedImp);
         }
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
-        if(method==NativeAdrenoMethodSubmit && !status && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
+        if(isSubmitMethod(method) && !status && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
             NativeAdrenoAbiSubmitReply submitReply{};
             memcpy(&submitReply,output,sizeof(submitReply));
             if(submitReply.fence) {
@@ -933,7 +939,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                 if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
         if(g.submit && g.submit->poisoned())IOLockWakeup(g.lock,&g.displayHoldWait,false);
-        if(method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodWaitFence ||
+        if(isSubmitMethod(method) || method==NativeAdrenoMethodWaitFence ||
            method==NativeAdrenoMethodBoFree || method==NativeAdrenoMethodGetStatus)
             refreshStatusPageLocked();
         spans=native_adreno_bo_memory[1]-spans;
@@ -948,7 +954,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         SubmitTiming report{};
         uint64_t rWaitCount=0,rWaitUsSum=0,rWaitUsMax=0,rWaitFast=0;
         uint64_t rBoImp=0,rMemCount=0,rMemUsSum=0,rMemUsMax=0;
-        if(method==NativeAdrenoMethodSubmit && connection->isCompositor_ && !status)
+        if(isSubmitMethod(method) && connection->isCompositor_ && !status)
             __atomic_fetch_add(&g.wsSubmitTotal,1ull,__ATOMIC_RELAXED);
         if(measure && !status) {
             auto &t=g.compositor;
@@ -1021,7 +1027,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 hook(&trace);
             }
     }
-    if(method==NativeAdrenoMethodWaitFence || method==NativeAdrenoMethodSubmit)
+    if(method==NativeAdrenoMethodWaitFence || isSubmitMethod(method))
         native_adreno_fence_page_refresh();
     native_adreno_metal_diag.inflight=0;
     native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
@@ -1304,7 +1310,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         {&action,0,0,0,sizeof(NativeAdrenoAbiDeviceInfo)},
         {&action,0,sizeof(NativeAdrenoAbiBoImport),0,sizeof(NativeAdrenoAbiBoAllocReply)},
         {&action,0,sizeof(NativeAdrenoAbiPriority),0,0},
-        {&action,0,sizeof(NativeAdrenoAbiNote),0,0}};
+        {&action,0,sizeof(NativeAdrenoAbiNote),0,0},
+        {&action,0,sizeof(NativeAdrenoAbiSubmitManifest),0,sizeof(NativeAdrenoAbiSubmitReply)},
+        {&action,0,sizeof(NativeAdrenoAbiSurfaceGenQuery),0,sizeof(NativeAdrenoAbiSurfaceGenReply)},
+        {&action,0,kIOUCVariableStructureSize,0,sizeof(NativeAdrenoAbiSubmitReply)}};
     native_adreno_metal_diag.ext_entries=native_adreno_metal_diag.ext_entries+1;
     if(selector<256)native_adreno_metal_diag.sel_bits[selector>>5]|=1u<<(selector&31);
     /* Tunnel. The sandbox resolves a filter policy for this class at open time and then admits only the selectors its profile lists,

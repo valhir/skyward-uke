@@ -557,6 +557,13 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
 IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
     uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock)
 {
+    return submit(vm,buffers,count,queue,fence,clock,nullptr,0,false,false,false);
+}
+IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitBuffer *buffers,size_t count,
+    uint64_t queue,uint32_t *fence,const NativeAdrenoRingClock *clock,
+    const NativeAdrenoVmManifestAccess *manifest,size_t manifest_count,
+    bool has_manifest,bool manifest_complete,bool manifest_has_cpu_tags)
+{
     if(!fence)return kIOReturnBadArgument;*fence=0;
     if(!vm)vm=vm_;
     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
@@ -660,7 +667,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     static uint32_t coherence_turn;
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
-    IOReturn status=vm_->publishMapped();
+    IOReturn status=has_manifest?vm_->publishManifest(manifest,manifest_count,manifest_complete,manifest_has_cpu_tags):vm_->publishMapped();
     /* uke: every IB's own lines reach DRAM before the write pointer moves (Snapintosh cleans each packet to PoC before its doorbell). */
     for(size_t i=0;i<count && !status && ib_publish;++i) {
         const IOReturn published=vm_->publishRange(buffers[i].iova,(size_t)buffers[i].bytes);

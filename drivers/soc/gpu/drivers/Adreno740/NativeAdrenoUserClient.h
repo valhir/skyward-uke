@@ -73,6 +73,8 @@ class NativeAdrenoUserClient final {
     uint32_t priority_told_=0;
     NativeAdrenoSubmitBuffer submit_buffers_[NativeAdrenoAbiMaxBuffers]{};   /* submit()'s list: too large for the kernel stack */
     NativeAdrenoAbiSubmit submit_request_{};   /* the submit request as copied in, for the same reason */
+    NativeAdrenoAbiSubmitManifest manifest_request_{};
+    NativeAdrenoVmManifestAccess manifest_accesses_[NativeAdrenoAbiMaxManifestFlexAccesses]{};
     uint64_t window_start_=0,window_bytes_=0,window_peak_=0;
     uint64_t next_handle_=1;
     bool open_=false;
@@ -139,8 +141,18 @@ public:
     /* Unmaps if still mapped, then releases the backing object. A failure at
      * either step keeps the entry live and unmapped where possible. */
     IOReturn freeBo(const NativeAdrenoAbiBoFree *);
+    IOReturn submitCommon(uint32_t buffer_count,const NativeAdrenoAbiSubmitBuffer *wire_buffers,
+        uint64_t queue,uint64_t wait_fence,uint64_t wait_timeout_ns,
+        const NativeAdrenoVmManifestAccess *manifest,size_t manifest_count,
+        bool has_manifest,bool manifest_complete,bool manifest_has_cpu_tags,
+        NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock);
     IOReturn submit(const NativeAdrenoAbiSubmit *,NativeAdrenoAbiSubmitReply *,
         const NativeAdrenoRingClock *);
+    IOReturn submitManifest(const NativeAdrenoAbiSubmitManifest *,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn submitManifestFlex(const void *input,size_t input_size,NativeAdrenoAbiSubmitReply *,
+        const NativeAdrenoRingClock *);
+    IOReturn getSurfaceGen(const NativeAdrenoAbiSurfaceGenQuery *,NativeAdrenoAbiSurfaceGenReply *);
     IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *,NativeAdrenoAbiBoCpuMapReply *);
     IOReturn cpuUnmap(const NativeAdrenoAbiBoCpuUnmap *);
     IOReturn createQueue(NativeAdrenoAbiQueueReply *);

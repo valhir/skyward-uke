@@ -1,0 +1,691 @@
+// SPDX-License-Identifier: MIT
+// Host unit tests (ASan + UBSan) for KMD Methods 19/20/21 manifest submit, cpu_tag dedup, surface_gen, and preemption routing.
+#include "AdrenoPM4.h"
+#include "NativeAdrenoABI.h"
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoPreempt.h"
+#include "NativeAdrenoRing.h"
+#include "NativeAdrenoSubmit.h"
+#include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoVm.h"
+#include <sys/resource_private.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+static int gFails = 0;
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        ++gFails; \
+    } \
+} while (0)
+
+// ---- Host stubs required by NativeAdrenoVm / Submit / UserClient ----
+
+static int gRoleOverride = 0;
+
+extern "C" {
+volatile uint32_t native_adreno_trace_stage = 0;
+volatile uint32_t native_adreno_import_stage = 0;
+int proc_selfpid(void) { return 4242; }
+void proc_selfname(char *buf, int len) {
+    if (buf && len > 0) std::snprintf(buf, size_t(len), "host-test");
+}
+int task_get_gpu_role(void *) { return gRoleOverride; }
+boolean_t PE_parse_boot_argn(const char *, void *, int) { return 0; }
+bool native_adreno_status_page_ready(void) { return false; }
+uint64_t native_adreno_now_us(void) { return 0; }
+void native_gpu_dcvs_note_submit(uint32_t) {}
+void native_gpu_dcvs_note_retire(uint32_t) {}
+void native_gpu_dcvs(void) {}
+void native_gpu_trace_record(uint32_t, int32_t, uint64_t, uint32_t) {}
+NativeAdrenoGpuContext *NativeAdrenoGpuContextObject() { return nullptr; }
+}
+void NativeAdrenoNotePhase(unsigned, size_t) {}
+IOReturn NativeAdrenoMaintainOwnedPages(void *, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
+IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *, size_t, uint32_t *reset) {
+    if (reset) *reset = 0;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoBindSmmuVisibility(NativeAdrenoTablePages *, ArmSmmu4KLiveVisibility *) {
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeAdrenoGpuContext::endFault(uint32_t *) { return kIOReturnSuccess; }
+IOReturn NativeAdrenoTimer::read(uint64_t *out) const { if (out) *out = 0; return kIOReturnSuccess; }
+IOReturn NativeAdrenoMemory::makeWriteCombined() { write_combined_ = true; return kIOReturnSuccess; }
+IOReturn NativeAdrenoMemory::allocate(size_t bytes, unsigned, bool, size_t) {
+    return allocateSystem(bytes, 36, bytes, false, nullptr);
+}
+bool NativeAdrenoTablePages::overlaps(uint64_t, uint64_t) const { return false; }
+
+// ---- Tracked fake physical memory & NativeAdrenoMemory stubs ----
+
+struct FakeMemState {
+    uint64_t addr = 0;
+    size_t bytes = 0;
+    bool imported = false;
+    bool read_only = false;
+    bool owner_uncached = false;
+    bool write_combined = false;
+    bool system_mem = false;
+    uint32_t publish_calls = 0;
+    size_t last_pub_off = 0;
+    size_t last_pub_len = 0;
+    NativeAdrenoPhysicalSpan span{};
+};
+
+static std::unordered_map<const NativeAdrenoMemory *, std::unique_ptr<FakeMemState>> gMem;
+static bool gPressure = false;
+static uint64_t gNextPhys = 0x80000000ull;
+
+static uint64_t gTotalPublishCalls = 0;
+
+bool NativeAdrenoMemory::memoryPressure() { return gPressure; }
+bool NativeAdrenoMemory::ownsAnyPage(const NativeAdrenoPhysicalSpan *, size_t) { return false; }
+
+IOReturn NativeAdrenoMemory::prepareSystem(size_t, bool, NativeAdrenoSystemPages *out) {
+    if (out) *out = {};
+    return kIOReturnSuccess;
+}
+void NativeAdrenoMemory::discardSystem(NativeAdrenoSystemPages *p) {
+    if (p) *p = {};
+}
+IOReturn NativeAdrenoMemory::prepareImported(void *, uint64_t, size_t, unsigned, size_t, NativeAdrenoImportedPages *out) {
+    if (out) *out = {};
+    return kIOReturnSuccess;
+}
+void NativeAdrenoMemory::discardImported(NativeAdrenoImportedPages *p) {
+    if (p) *p = {};
+}
+
+IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes, unsigned, size_t, bool write_combined, NativeAdrenoSystemPages *) {
+    if (!bytes || (bytes & 4095u)) return kIOReturnBadArgument;
+    auto st = std::make_unique<FakeMemState>();
+    st->bytes = bytes;
+    st->write_combined = write_combined;
+    st->system_mem = true;
+    st->span = {0, gNextPhys, bytes};
+    gNextPhys += ((bytes + 4095ull) & ~4095ull);
+    mapping_ = std::calloc(1, bytes);
+    if (!mapping_) return kIOReturnNoMemory;
+    FakeMemState *raw = st.get();
+    gMem[this] = std::move(st);
+    descriptor_ = reinterpret_cast<IOBufferMemoryDescriptor *>(0x1);
+    bytes_ = bytes;
+    span_count_ = 1;
+    spans_ = &raw->span;
+    write_combined_ = write_combined;
+    system_ = true;
+    prepared_ = true;
+    owned_ = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeAdrenoMemory::importTask(void *, uint64_t address, size_t bytes, unsigned, size_t, NativeAdrenoImportedPages *) {
+    if (!bytes || (bytes & 4095u)) return kIOReturnBadArgument;
+    auto st = std::make_unique<FakeMemState>();
+    st->addr = address;
+    st->bytes = bytes;
+    st->imported = true;
+    st->span = {0, gNextPhys, bytes};
+    gNextPhys += ((bytes + 4095ull) & ~4095ull);
+    FakeMemState *raw = st.get();
+    gMem[this] = std::move(st);
+    imported_ = reinterpret_cast<IOMemoryDescriptor *>(0x1);
+    bytes_ = bytes;
+    span_count_ = 1;
+    spans_ = &raw->span;
+    prepared_ = true;
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeAdrenoMemory::release() {
+    if (device_references_) return kIOReturnBusy;
+    if (mapping_) {
+        std::free(mapping_);
+        mapping_ = nullptr;
+    }
+    gMem.erase(this);
+    descriptor_ = nullptr;
+    imported_ = nullptr;
+    spans_ = nullptr;
+    bytes_ = 0;
+    span_count_ = 0;
+    prepared_ = false;
+    system_ = false;
+    owned_ = false;
+    return kIOReturnSuccess;
+}
+
+IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *) { return release(); }
+IOReturn NativeAdrenoMemory::releaseImportedInto(NativeAdrenoImportedPages *) { return release(); }
+IOReturn NativeAdrenoMemory::holdForDevice() {
+    ++device_references_;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMemory::retireAfterQuiescence() {
+    if (!device_references_) return kIOReturnInternalError;
+    --device_references_;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMemory::publishForDevice(size_t offset, size_t bytes, bool, bool, unsigned) {
+    auto it = gMem.find(this);
+    if (it != gMem.end()) {
+        ++it->second->publish_calls;
+        it->second->last_pub_off = offset;
+        it->second->last_pub_len = bytes;
+    }
+    ++gTotalPublishCalls;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t, size_t, unsigned) {
+    return kIOReturnSuccess;
+}
+
+// ---- Minimal ArmSmmu4K stubs for host VM unit testing ----
+
+extern "C" {
+ArmSmmu4KStatus ArmSmmu4KObserveStreams(const ArmSmmu4KIo *, const ArmSmmu4KStreamState *,
+                                        const ArmSmmu4KContextConfig *, ArmSmmu4KStreamResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KObserveOwnedStreams(const ArmSmmu4KIo *, const ArmSmmu4KStreamState *,
+                                             const ArmSmmu4KContextConfig *, ArmSmmu4KStreamResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KFaultStreams(const ArmSmmu4KIo *, ArmSmmu4KStreamState *, ArmSmmu4KStreamResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KLiveAuditContext(const ArmSmmu4KContextConfig *, const ArmSmmu4KLiveRegion *,
+                                          const ArmSmmu4KLiveRegion *, ArmSmmu4KLiveResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *, unsigned, const ArmSmmu4KContextConfig *,
+                                                     const ArmSmmu4KLiveRegion *, const ArmSmmu4KLiveRegion *,
+                                                     unsigned, const ArmSmmu4KLiveVisibility *,
+                                                     const ArmSmmu4KRange *, size_t, unsigned, ArmSmmu4KLiveResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *, unsigned, const ArmSmmu4KContextConfig *,
+                                                const ArmSmmu4KLiveRegion *, const ArmSmmu4KLiveRegion *,
+                                                unsigned, const ArmSmmu4KLiveVisibility *,
+                                                const ArmSmmu4KRange *, size_t, unsigned, unsigned,
+                                                ArmSmmu4KLiveResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *, uint64_t, unsigned, unsigned,
+                                        unsigned, ArmSmmu4KProgramResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *, uint64_t, unsigned,
+                                             const ArmSmmu4KRange *, size_t, unsigned, ArmSmmu4KProgramResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KInvalidateAllOwnedContext(const ArmSmmu4KIo *, unsigned, const ArmSmmu4KContextConfig *,
+                                                   unsigned, ArmSmmu4KProgramResult *r) {
+    if (r) std::memset(r, 0, sizeof(*r));
+    return ArmSmmu4KSuccess;
+}
+}
+
+struct FakeTableStore {
+    std::unordered_map<uint64_t, uint64_t *> pages;
+    static int allocFn(void *ctx, uint64_t *phys, volatile uint64_t **map) {
+        auto *s = static_cast<FakeTableStore *>(ctx);
+        *phys = 0x40000000ull + s->pages.size() * 4096ull;
+        auto *p = static_cast<uint64_t *>(std::calloc(512, sizeof(uint64_t)));
+        s->pages[*phys] = p;
+        *map = p;
+        return 0;
+    }
+    static volatile uint64_t *findFn(void *ctx, uint64_t phys) {
+        auto *s = static_cast<FakeTableStore *>(ctx);
+        auto it = s->pages.find(phys);
+        return it == s->pages.end() ? nullptr : it->second;
+    }
+    static int overlapsFn(void *, uint64_t, uint64_t) { return 0; }
+    ~FakeTableStore() {
+        for (auto &kv : pages) std::free(kv.second);
+    }
+};
+
+static FakeTableStore *gActiveTableStore = nullptr;
+int NativeAdrenoTablePages::allocatePage(void *ctx, uint64_t *phys, volatile uint64_t **map) {
+    return FakeTableStore::allocFn(ctx, phys, map);
+}
+volatile uint64_t *NativeAdrenoTablePages::findPage(void *ctx, uint64_t phys) {
+    return FakeTableStore::findFn(ctx, phys);
+}
+int NativeAdrenoTablePages::overlapsPages(void *ctx, uint64_t p, uint64_t b) {
+    return FakeTableStore::overlapsFn(ctx, p, b);
+}
+IOReturn NativeAdrenoTablePages::begin(unsigned output_bits) {
+    limit_ = 1ull << output_bits;
+    provider_ = {gActiveTableStore, allocatePage, findPage, overlapsPages};
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoTablePages::release() {
+    limit_ = 0;
+    return kIOReturnSuccess;
+}
+
+namespace {
+
+struct FakeRingHw {
+    uint32_t wptr0 = 0;
+    uint32_t preempt_trig = 0;
+    uint32_t preempt_cntl = 0;
+    std::vector<uint32_t> ring0_fence_history;
+    uint8_t *ring0_buf = nullptr;
+    uint32_t *fence0 = nullptr;
+    uint8_t *ring1_buf = nullptr;
+    uint32_t *fence1 = nullptr;
+    uint8_t *preempt_rec0 = nullptr;
+    uint8_t *preempt_rec1 = nullptr;
+    uint8_t *smmu_info0 = nullptr;
+    uint8_t *smmu_info1 = nullptr;
+
+    static int rd32(void *, uint32_t reg, uint32_t *out) {
+        if (reg == 0x0802u) *out = 0;
+        else *out = 0;
+        return 0;
+    }
+    static int wr32(void *ctx, uint32_t reg, uint32_t val) {
+        auto *h = static_cast<FakeRingHw *>(ctx);
+        if (reg == 0x0803u) {
+            h->wptr0 = val;
+            // Immediately retire fence by echoing last seqno issued into fence0[1] (completed timestamp).
+            (void)val;
+        } else if (reg == 0x0882u) {
+            h->preempt_trig = val;
+        }
+        return 0;
+    }
+    static int preemptWr(void *ctx, uint32_t reg, uint32_t val) {
+        auto *h = static_cast<FakeRingHw *>(ctx);
+        if (reg == 0x0882u) h->preempt_trig = val;
+        else if (reg == 0x0883u) h->preempt_cntl = val;
+        return 0;
+    }
+    static int gmuWr(void *, uint32_t, uint32_t) { return 0; }
+    static int bar(void *) { return 0; }
+    static int cachePublish(void *, const volatile uint32_t *, size_t) { return 0; }
+    static int cacheAcquire(void *, volatile uint32_t *, size_t) { return 0; }
+    static uint64_t nowUs(void *) {
+        static uint64_t t = 1000;
+        t += 10;
+        return t;
+    }
+    static int idleFn(void *) { return 0; }
+};
+
+void testAbiLayoutAndMethods() {
+    CHECK(NativeAdrenoMethodSubmitManifest == 19);
+    CHECK(NativeAdrenoMethodGetSurfaceGen == 20);
+    CHECK(NativeAdrenoMethodSubmitManifestFlex == 21);
+    CHECK(NativeAdrenoParamsSubmitManifest == 8);
+    CHECK(NativeAdrenoParamsSubmitManifestSeed == 16);
+    CHECK(NativeAdrenoParamsSubmitManifestFlex == 64);
+
+    CHECK(NativeAdrenoUserClient::inputSize(NativeAdrenoMethodSubmitManifest) == sizeof(NativeAdrenoAbiSubmitManifest));
+    CHECK(NativeAdrenoUserClient::outputSize(NativeAdrenoMethodSubmitManifest) == sizeof(NativeAdrenoAbiSubmitReply));
+    CHECK(NativeAdrenoUserClient::inputSize(NativeAdrenoMethodGetSurfaceGen) == sizeof(NativeAdrenoAbiSurfaceGenQuery));
+    CHECK(NativeAdrenoUserClient::outputSize(NativeAdrenoMethodGetSurfaceGen) == sizeof(NativeAdrenoAbiSurfaceGenReply));
+    CHECK(NativeAdrenoUserClient::inputSize(NativeAdrenoMethodSubmitManifestFlex) == sizeof(NativeAdrenoAbiSubmitManifestFlexHdr));
+    CHECK(NativeAdrenoUserClient::outputSize(NativeAdrenoMethodSubmitManifestFlex) == sizeof(NativeAdrenoAbiSubmitReply));
+}
+
+struct EnvFixture {
+    FakeTableStore tstore;
+    NativeAdrenoTablePages table_pages{};
+    ArmSmmu4KConfig arena_cfg{};
+    ArmSmmu4KContextConfig cfg{};
+    ArmSmmu4KStreamState streams{};
+    ArmSmmu4KLiveArena lower_arena{};
+    ArmSmmu4KLiveState lower_state{};
+    ArmSmmu4KLiveVisibility vis{};
+    ArmSmmu4KIo smmu_io{};
+    NativeAdrenoVm vm;
+    FakeRingHw hw;
+    NativeAdrenoRing ring0, ring1;
+    NativeAdrenoSubmit submit;
+    NativeAdrenoRingIo rio{};
+    NativeAdrenoRingCache rcache{};
+    NativeAdrenoRingClock rclock{};
+    bool attached = false;
+
+    bool init(bool enable_preempt = false, unsigned preempt_mode = 1) {
+        gActiveTableStore = &tstore;
+        if (table_pages.begin(36) != kIOReturnSuccess)
+            return false;
+        uint64_t root_phys = 0;
+        volatile uint64_t *root_map = nullptr;
+        FakeTableStore::allocFn(&tstore, &root_phys, &root_map);
+        arena_cfg = {};
+        arena_cfg.input_bits = 36;
+        arena_cfg.output_bits = 36;
+        arena_cfg.table_physical = root_phys;
+        lower_state = {};
+        lower_state.prepared = 1;
+        cfg = {};
+        cfg.lower = &arena_cfg;
+        cfg.lower_tables = &lower_state.tables;
+        cfg.asid = 1;
+        streams = {};
+        streams.bank = 0;
+        lower_arena = {};
+        lower_arena.config = arena_cfg;
+        lower_arena.iova = 0x100000ull;
+        lower_arena.bytes = 0x100000000ull;
+        lower_arena.pages = table_pages.provider();
+        vis = {};
+        smmu_io = {};
+        smmu_io.register_bytes = 0x100000;
+
+        NativeAdrenoVmRegion lower_reg{&table_pages, &lower_arena, &lower_state};
+        if (vm.attach(&smmu_io, &cfg, &streams, &lower_reg, nullptr, 64, 100) != kIOReturnSuccess)
+            return false;
+
+        hw.ring0_buf = static_cast<uint8_t *>(std::calloc(1, 8192));
+        hw.fence0 = static_cast<uint32_t *>(std::calloc(1, 4096));
+        hw.ring1_buf = static_cast<uint8_t *>(std::calloc(1, 8192));
+        hw.fence1 = static_cast<uint32_t *>(std::calloc(1, 4096));
+        hw.preempt_rec0 = static_cast<uint8_t *>(std::calloc(1, 4096));
+        hw.preempt_rec1 = static_cast<uint8_t *>(std::calloc(1, 4096));
+        hw.smmu_info0 = static_cast<uint8_t *>(std::calloc(1, 4096));
+        hw.smmu_info1 = static_cast<uint8_t *>(std::calloc(1, 4096));
+
+        rio.cookie = &hw;
+        rio.write32 = FakeRingHw::wr32;
+        rio.read32 = FakeRingHw::rd32;
+        rio.barrier = FakeRingHw::bar;
+        rio.fence_cookie = nullptr;
+        rio.fence_status = nullptr;
+        rcache.cookie = &hw;
+        rcache.publish = FakeRingHw::cachePublish;
+        rcache.acquire = FakeRingHw::cacheAcquire;
+        rclock.cookie = &hw;
+        rclock.now_us = FakeRingHw::nowUs;
+        rclock.idle = FakeRingHw::idleFn;
+
+        if (ring0.attach(&rio, &rcache, hw.ring0_buf, 8192, 0x200000ull, hw.fence0, 4096, 0x300000ull) != kIOReturnSuccess)
+            return false;
+        if (submit.attach(&vm, &ring0) != kIOReturnSuccess)
+            return false;
+
+        if (enable_preempt) {
+            if (ring1.attachSecondary(&rio, &rcache, hw.ring1_buf, 8192, 0x30000000ull,
+                                      hw.fence1, 4096, 0x30008000ull) != kIOReturnSuccess)
+                return false;
+            if (ring0.setPreempt(0x10000000ull, 0x20000000ull, 0x300008ull) != kIOReturnSuccess)
+                return false;
+            if (ring1.setPreempt(0x10418000ull, 0x20001000ull, 0x30008008ull) != kIOReturnSuccess)
+                return false;
+            NativeAdrenoSubmit::PreemptSetup ps{};
+            ps.mode = preempt_mode;
+            ps.now = FakeRingHw::nowUs;
+            ps.clock = &hw;
+            ps.pages.record[0] = 0x10000000ull; ps.pages.record[1] = 0x10418000ull;
+            ps.pages.smmu_info[0] = 0x20000000ull; ps.pages.smmu_info[1] = 0x20001000ull;
+            ps.pages.record_cpu[0] = hw.preempt_rec0;
+            ps.pages.record_cpu[1] = hw.preempt_rec1;
+            ps.pages.smmu_cpu[0] = hw.smmu_info0;
+            ps.pages.smmu_cpu[1] = hw.smmu_info1;
+            ps.io = {&hw, FakeRingHw::preemptWr, FakeRingHw::rd32, FakeRingHw::bar, nullptr, FakeRingHw::gmuWr};
+            if (submit.setPreemption(&ring0, &ring1, ps, true) != kIOReturnSuccess)
+                return false;
+        }
+        attached = true;
+        return true;
+    }
+
+    ~EnvFixture() {
+        if (attached) {
+            hw.fence0[1] = ring0.lastSubmitted();
+            hw.fence1[1] = ring1.lastSubmitted();
+            (void)submit.retireCompleted();
+            (void)submit.detach();
+            (void)ring0.detach();
+            (void)ring1.detach();
+            (void)vm.detach();
+        }
+        std::free(hw.ring0_buf);
+        std::free(hw.fence0);
+        std::free(hw.ring1_buf);
+        std::free(hw.fence1);
+        std::free(hw.preempt_rec0);
+        std::free(hw.preempt_rec1);
+        std::free(hw.smmu_info0);
+        std::free(hw.smmu_info1);
+    }
+};
+
+void testManifestAndSurfaceGen() {
+    EnvFixture env;
+    CHECK(env.init(false));
+
+    NativeAdrenoUserClient uc;
+    CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+
+    // 1. Query capability flags: 19/20/21 present, RW coherent (128) absent!
+    NativeAdrenoAbiParams qp{};
+    CHECK(uc.dispatch(NativeAdrenoMethodQuery, nullptr, 0, &qp, sizeof(qp), &env.rclock) == kIOReturnSuccess);
+    CHECK((qp.flags & NativeAdrenoParamsSubmitManifest) != 0);
+    CHECK((qp.flags & NativeAdrenoParamsSubmitManifestSeed) != 0);
+    CHECK((qp.flags & NativeAdrenoParamsSubmitManifestFlex) != 0);
+    CHECK((qp.flags & NativeAdrenoParamsImportUncachedProbe) != 0);
+    CHECK((qp.flags & 128u) == 0u);
+
+    // 2. Alloc + map 1 IB BO and 2 imported surface BOs.
+    NativeAdrenoAbiBoAlloc ib_alloc{4096, 12, 0};
+    NativeAdrenoAbiBoAllocReply ib_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoAlloc, &ib_alloc, sizeof(ib_alloc), &ib_rep, sizeof(ib_rep), &env.rclock) == kIOReturnSuccess);
+    NativeAdrenoAbiBoMap ib_map{ib_rep.handle, 0x10000000ull, 1u, 0u, 2u, 0u};
+    NativeAdrenoAbiBoMapReply ib_map_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &ib_map, sizeof(ib_map), &ib_map_rep, sizeof(ib_map_rep), &env.rclock) == kIOReturnSuccess);
+
+    NativeAdrenoAbiBoImport imp1_req{0x50000000ull, 8192};
+    NativeAdrenoAbiBoAllocReply imp1_rep{};
+    CHECK(uc.importBo(&imp1_req, reinterpret_cast<void *>(0x1), &imp1_rep) == kIOReturnSuccess);
+    NativeAdrenoAbiBoMap imp1_map{imp1_rep.handle, 0x10010000ull, 3u, 0u, 2u, 0u};
+    NativeAdrenoAbiBoMapReply imp1_map_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &imp1_map, sizeof(imp1_map), &imp1_map_rep, sizeof(imp1_map_rep), &env.rclock) == kIOReturnSuccess);
+
+    NativeAdrenoAbiBoImport imp2_req{0x51000000ull, 8192};
+    NativeAdrenoAbiBoAllocReply imp2_rep{};
+    CHECK(uc.importBo(&imp2_req, reinterpret_cast<void *>(0x1), &imp2_rep) == kIOReturnSuccess);
+    NativeAdrenoAbiBoMap imp2_map{imp2_rep.handle, 0x10020000ull, 3u, 0u, 2u, 0u};
+    NativeAdrenoAbiBoMapReply imp2_map_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &imp2_map, sizeof(imp2_map), &imp2_map_rep, sizeof(imp2_map_rep), &env.rclock) == kIOReturnSuccess);
+
+    // Reset counters after initial BoMap publish calls.
+    std::memset((void *)native_adreno_manifest_stats, 0, sizeof(native_adreno_manifest_stats));
+    const uint64_t pub_base = gTotalPublishCalls;
+
+    // 3. Method 19 COMPLETE manifest referencing ONLY imp1 (with cpu_tag + WRITE) -> imp2 must NOT be cleaned!
+    NativeAdrenoAbiSubmitManifest m19{};
+    m19.base.buffer_count = 1;
+    m19.base.buffers[0] = {ib_rep.handle, ib_map_rep.iova, 64};
+    m19.manifest_flags = NativeAdrenoManifestHasManifest | NativeAdrenoManifestComplete | NativeAdrenoManifestHasCpuTags;
+    m19.access_count = 1;
+    m19.manifest_seq = 1;
+    m19.accesses[0] = {imp1_rep.handle, 0, 2u | NativeAdrenoAccessRead | NativeAdrenoAccessWrite, 0x8000000100000001ull};
+    NativeAdrenoAbiSubmitReply sub_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifest, &m19, sizeof(m19), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(sub_rep.fence > 0);
+    CHECK(gTotalPublishCalls - pub_base == 1);
+    CHECK(native_adreno_manifest_stats[0] == 1); // manifest submits
+    CHECK(native_adreno_manifest_stats[3] == 1); // cleaned accesses
+    CHECK(native_adreno_manifest_stats[6] == 1); // surface_gen bumps
+
+    // 4. Method 20 GetSurfaceGen: imp1 == 1, imp2 == 0.
+    NativeAdrenoAbiSurfaceGenQuery sg_q{imp1_rep.handle};
+    NativeAdrenoAbiSurfaceGenReply sg_r{};
+    CHECK(uc.dispatch(NativeAdrenoMethodGetSurfaceGen, &sg_q, sizeof(sg_q), &sg_r, sizeof(sg_r), &env.rclock) == kIOReturnSuccess);
+    CHECK(sg_r.surface_gen == 1);
+    sg_q.handle = imp2_rep.handle;
+    CHECK(uc.dispatch(NativeAdrenoMethodGetSurfaceGen, &sg_q, sizeof(sg_q), &sg_r, sizeof(sg_r), &env.rclock) == kIOReturnSuccess);
+    CHECK(sg_r.surface_gen == 0);
+    CHECK(native_adreno_manifest_stats[7] == 2);
+
+    // 5. Same cpu_tag -> skipped! Different cpu_tag -> cleaned!
+    m19.manifest_seq = 2;
+    m19.accesses[0].pages_and_flags = 2u | NativeAdrenoAccessRead;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifest, &m19, sizeof(m19), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(gTotalPublishCalls - pub_base == 1);
+    CHECK(native_adreno_manifest_stats[4] == 1); // cpu_tag skipped
+
+    m19.manifest_seq = 3;
+    m19.accesses[0].cpu_tag = 0x8000000200000001ull;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifest, &m19, sizeof(m19), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(gTotalPublishCalls - pub_base == 2);
+    CHECK(native_adreno_manifest_stats[3] == 2);
+
+    // 6. Method 21 Flex: 0-access COMPLETE manifest -> 0 cleans!
+    {
+        uint8_t wire[sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) + sizeof(NativeAdrenoAbiSubmitBuffer)]{};
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+        hdr.buffer_count = 1;
+        hdr.access_count = 0;
+        hdr.manifest_flags = NativeAdrenoManifestHasManifest | NativeAdrenoManifestComplete | NativeAdrenoManifestHasCpuTags;
+        hdr.manifest_seq = 4;
+        std::memcpy(wire, &hdr, sizeof(hdr));
+        NativeAdrenoAbiSubmitBuffer b{ib_rep.handle, ib_map_rep.iova, 64};
+        std::memcpy(wire + sizeof(hdr), &b, sizeof(b));
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, wire, sizeof(wire), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnSuccess);
+        CHECK(gTotalPublishCalls - pub_base == 2);
+        CHECK(native_adreno_manifest_stats[1] == 1); // flex count
+    }
+
+    // 7. Method 21 Flex incomplete manifest -> falls back to publishMapped() AND still bumps surface_gen!
+    {
+        uint8_t wire[sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) + sizeof(NativeAdrenoAbiSubmitBuffer) + sizeof(NativeAdrenoAbiSubmitAccess)]{};
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+        hdr.buffer_count = 1;
+        hdr.access_count = 1;
+        hdr.manifest_flags = NativeAdrenoManifestHasManifest | NativeAdrenoManifestHasCpuTags | (1u << NativeAdrenoManifestReasonShift);
+        hdr.manifest_seq = 5;
+        std::memcpy(wire, &hdr, sizeof(hdr));
+        NativeAdrenoAbiSubmitBuffer b{ib_rep.handle, ib_map_rep.iova, 64};
+        NativeAdrenoAbiSubmitAccess a{imp2_rep.handle, 0, 2u | NativeAdrenoAccessRead | NativeAdrenoAccessWrite, 0};
+        std::memcpy(wire + sizeof(hdr), &b, sizeof(b));
+        std::memcpy(wire + sizeof(hdr) + sizeof(b), &a, sizeof(a));
+        const uint64_t before_fb = native_adreno_manifest_stats[2];
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, wire, sizeof(wire), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnSuccess);
+        CHECK(native_adreno_manifest_stats[2] == before_fb + 1);
+        CHECK(gTotalPublishCalls - pub_base == 4); // both imp1 and imp2 published on fallback
+        sg_q.handle = imp2_rep.handle;
+        CHECK(uc.dispatch(NativeAdrenoMethodGetSurfaceGen, &sg_q, sizeof(sg_q), &sg_r, sizeof(sg_r), &env.rclock) == kIOReturnSuccess);
+        CHECK(sg_r.surface_gen == 1);
+    }
+
+    // 8. Negative wire validation checks for Methods 19/20/21.
+    {
+        uint8_t bad[4080]{};
+        NativeAdrenoAbiSubmitManifestFlexHdr hdr{};
+        // buffer_count = 0 -> reject
+        hdr.buffer_count = 0; hdr.access_count = 0;
+        std::memcpy(bad, &hdr, sizeof(hdr));
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, bad, sizeof(hdr), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnBadArgument);
+
+        // buffer_count + access_count > 168 (20 + 149) -> reject
+        hdr.buffer_count = 20; hdr.access_count = 149;
+        std::memcpy(bad, &hdr, sizeof(hdr));
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, bad, sizeof(bad), &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnBadArgument);
+
+        // truncated length -> reject
+        hdr.buffer_count = 1; hdr.access_count = 1;
+        std::memcpy(bad, &hdr, sizeof(hdr));
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, bad, sizeof(hdr) + sizeof(NativeAdrenoAbiSubmitBuffer),
+                          &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnBadArgument);
+
+        // unknown manifest_flags -> reject
+        hdr.buffer_count = 1; hdr.access_count = 0; hdr.manifest_flags = 1u << 7;
+        std::memcpy(bad, &hdr, sizeof(hdr));
+        CHECK(uc.dispatch(NativeAdrenoMethodSubmitManifestFlex, bad, sizeof(hdr) + sizeof(NativeAdrenoAbiSubmitBuffer),
+                          &sub_rep, sizeof(sub_rep), &env.rclock) == kIOReturnBadArgument);
+
+        // unknown handle on Method 20 -> reject
+        sg_q.handle = 0xdeadbeefull;
+        CHECK(uc.dispatch(NativeAdrenoMethodGetSurfaceGen, &sg_q, sizeof(sg_q), &sg_r, sizeof(sg_r), &env.rclock) == kIOReturnBadArgument);
+    }
+
+    // Complete outstanding fences before teardown.
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    CHECK(uc.releaseAll(&env.rclock, 100000) == kIOReturnSuccess);
+    CHECK(uc.liveObjects() == 0);
+}
+
+void testPreemptionRouting() {
+    EnvFixture env;
+    CHECK(env.init(true, 1));
+    auto dummyWriteTable = [](void *, uint64_t) -> IOReturn { return kIOReturnSuccess; };
+    CHECK(env.submit.setTableSwitching(2, dummyWriteTable, nullptr) == kIOReturnSuccess);
+
+    NativeAdrenoUserClient uc;
+    CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+
+    NativeAdrenoAbiBoAlloc ib_alloc{4096, 12, 0};
+    NativeAdrenoAbiBoAllocReply ib_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoAlloc, &ib_alloc, sizeof(ib_alloc), &ib_rep, sizeof(ib_rep), &env.rclock) == kIOReturnSuccess);
+    NativeAdrenoAbiBoMap ib_map{ib_rep.handle, 0x10000000ull, 1u, 0u, 2u, 0u};
+    NativeAdrenoAbiBoMapReply ib_map_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &ib_map, sizeof(ib_map), &ib_map_rep, sizeof(ib_map_rep), &env.rclock) == kIOReturnSuccess);
+
+    // High-priority queue -> ring 0.
+    gRoleOverride = PRIO_DARWIN_GPU_ALLOW;
+    CHECK(uc.setPriority(0, 2) == kIOReturnSuccess);
+    NativeAdrenoAbiSubmit sub{};
+    sub.buffer_count = 1;
+    sub.buffers[0] = {ib_rep.handle, ib_map_rep.iova, 64};
+    NativeAdrenoAbiSubmitReply rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(env.ring0.lastSubmitted() >= 1);
+
+    // Retire ring 0 so new queue can route to ring 1 on low priority (mode=1 routes p==2/3 -> ring 1).
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    CHECK(env.submit.retireCompleted() == kIOReturnSuccess);
+
+    NativeAdrenoAbiQueue qreq{};
+    NativeAdrenoAbiQueueReply qrep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodCreateQueue, &qreq, sizeof(qreq), &qrep, sizeof(qrep), &env.rclock) == kIOReturnSuccess);
+    gRoleOverride = PRIO_DARWIN_GPU_BACKGROUND;
+    sub.queue = qrep.queue;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(env.ring1.lastSubmitted() >= 1);
+
+    gRoleOverride = 0;
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    env.hw.fence1[1] = env.ring1.lastSubmitted();
+    CHECK(uc.releaseAll(&env.rclock, 100000) == kIOReturnSuccess);
+    CHECK(uc.liveObjects() == 0);
+}
+
+} // namespace
+
+int main() {
+    testAbiLayoutAndMethods();
+    testManifestAndSurfaceGen();
+    testPreemptionRouting();
+    if (gFails) {
+        std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
+        return 1;
+    }
+    std::printf("muyu_submit_manifest_host: ALL PASSED\n");
+    return 0;
+}

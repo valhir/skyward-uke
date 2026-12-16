@@ -13,7 +13,8 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
  * ADRENO_QUIRK_HAS_CACHED_COHERENT behind the dma-coherent GPU SMMU, which Linux maps with IOMMU_CACHE): a mapping with write-back
  * attributes then needs no CPU cache maintenance. 0 keeps every mapping maintained as before. Counters: maintenance passes skipped for
  * coherent mappings at map, unmap, submission and completion. */
-extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
+extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];
+volatile uint64_t native_adreno_manifest_stats[8];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
 /* GPU-written imports (render targets) are mapped non-coherent (the GPU stopped inside its end-of-pass clean writing them through
  * write-back mappings), and the CPU never touches their pixels while the GPU owns them: they were cleaned when mapped and need no
@@ -584,21 +585,90 @@ IOReturn NativeAdrenoVm::publishMapped()
         if(ioCoherent!=publish_io_coherent_)rebuildPublishIndex(ioCoherent);
         if(coherent_skip_count_)native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+uint32_t(coherent_skip_count_);
         for(size_t k=0;k<publish_count_;++k) {
-            const Mapping &m=mappings_[publish_slots_[k]];
+            Mapping &m=mappings_[publish_slots_[k]];
             const bool head=preemptRecordHeadOnly(m.iova,m.memory->bytes());
             if(head)native_uke_record_head_only=native_uke_record_head_only+1;
             if(m.memory->publishForDevice(0,head?4096:m.memory->bytes(),true,false,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError,"publishMapped");
+            m.last_cpu_tag=0;
         }
         return kIOReturnSuccess;
     }
     for(size_t i=0;i<high_;++i) {
-        const Mapping &m=mappings_[i];
+        Mapping &m=mappings_[i];
         if(!m.memory)continue;
         if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
         const bool head=preemptRecordHeadOnly(m.iova,m.memory->bytes());
         if(head)native_uke_record_head_only=native_uke_record_head_only+1;
         if(m.memory->publishForDevice(0,head?4096:m.memory->bytes(),true,true,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError,"publishMapped");
+        m.last_cpu_tag=0;
     }
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::publishManifest(const NativeAdrenoVmManifestAccess *accesses,size_t count,bool complete,bool has_cpu_tags)
+{
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(count && !accesses)return kIOReturnBadArgument;
+    native_adreno_manifest_stats[0]=native_adreno_manifest_stats[0]+1;
+    for(size_t i=0;i<count;++i) {
+        const Mapping *m=find(accesses[i].handle);
+        if(!m || !m->memory)return kIOReturnBadArgument;
+    }
+    for(size_t i=0;i<count;++i) {
+        if(accesses[i].pages_and_flags&NativeAdrenoAccessWrite) {
+            if(Mapping *m=find(accesses[i].handle)) {
+                m->surface_gen=m->surface_gen+1;
+                native_adreno_manifest_stats[6]=native_adreno_manifest_stats[6]+1;
+            }
+        }
+    }
+    if(!complete || distrust_write_combined_) {
+        native_adreno_manifest_stats[2]=native_adreno_manifest_stats[2]+1;
+        return publishMapped();
+    }
+    const uint32_t ioCoherent=native_adreno_io_coherent;
+    if(ioCoherent!=publish_io_coherent_)rebuildPublishIndex(ioCoherent);
+    if(coherent_skip_count_)native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+uint32_t(coherent_skip_count_);
+    for(size_t k=0;k<publish_count_;++k) {
+        Mapping &m=mappings_[publish_slots_[k]];
+        if(m.memory->imported())continue;
+        const bool head=preemptRecordHeadOnly(m.iova,m.memory->bytes());
+        if(head)native_uke_record_head_only=native_uke_record_head_only+1;
+        if(m.memory->publishForDevice(0,head?4096:m.memory->bytes(),true,false,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError,"publishManifest");
+        m.last_cpu_tag=0;
+    }
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoVmManifestAccess &a=accesses[i];
+        Mapping *m=find(a.handle);
+        if(!m || !m->memory)return kIOReturnBadArgument;
+        if(mappingCoherentSkip(*m,ioCoherent) || m->memory->writeCombined() ||
+           (m->memory->imported() && m->memory->ownerUncached())) {
+            native_adreno_manifest_stats[5]=native_adreno_manifest_stats[5]+1;
+            continue;
+        }
+        if(has_cpu_tags && a.cpu_tag!=0 && m->last_cpu_tag==a.cpu_tag) {
+            native_adreno_manifest_stats[4]=native_adreno_manifest_stats[4]+1;
+            continue;
+        }
+        const size_t total=m->memory->bytes();
+        const size_t off=size_t(a.offset_pages)<<12;
+        if(off>=total)continue;
+        const uint32_t pages=a.pages_and_flags&NativeAdrenoAccessPageCountMask;
+        const size_t max_len=total-off;
+        size_t len=pages==0?max_len:(size_t(pages)<<12);
+        if(len>max_len)len=max_len;
+        if(m->memory->publishForDevice(off,len,true,false,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError,"publishManifest");
+        native_adreno_manifest_stats[3]=native_adreno_manifest_stats[3]+1;
+        m->last_cpu_tag=(off==0 && len==total && has_cpu_tags && a.cpu_tag!=0)?a.cpu_tag:0;
+    }
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::surfaceGen(uint64_t handle,uint64_t *out_gen) const
+{
+    if(!out_gen)return kIOReturnBadArgument;*out_gen=0;
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    const Mapping *m=find(handle);
+    if(!m || !m->memory)return kIOReturnBadArgument;
+    *out_gen=m->surface_gen;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::publishRange(uint64_t iova,size_t bytes) const

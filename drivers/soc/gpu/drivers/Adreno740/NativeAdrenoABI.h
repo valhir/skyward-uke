@@ -31,6 +31,14 @@ enum {
     NativeAdrenoMethodBoImport = 16,
     NativeAdrenoMethodSetPriority = 17,
     NativeAdrenoMethodNote = 18,
+    NativeAdrenoMethodSubmitManifest = 19,
+    NativeAdrenoMethodGetSurfaceGen = 20,
+    NativeAdrenoMethodSubmitManifestFlex = 21,
+    NativeAdrenoAbiMaxManifestAccesses = 40,
+    NativeAdrenoAbiMaxManifestFlexBuffers = 32,
+    NativeAdrenoAbiMaxManifestFlexAccesses = 160,
+    NativeAdrenoAbiMaxManifestFlexEntries = 168,
+    NativeAdrenoAbiMaxManifestFlexWireBytes = 4080,
     NativeAdrenoAbiMetadataBytes = 64
 };
 struct NativeAdrenoAbiParams {
@@ -44,7 +52,10 @@ enum {
     NativeAdrenoParamsHostImport = 1,  /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
     NativeAdrenoParamsOwnedCoherent = 2, /* BOs are cacheable for the CPU and mapped write-back inner-shareable for the GPU (IO coherence): map them with the default cache mode, not write-combined */
     NativeAdrenoParamsMemoryPressure = 4,  /* now: the system could not give the last user BO its memory; give cached BOs back */
+    NativeAdrenoParamsSubmitManifest = 8,
+    NativeAdrenoParamsSubmitManifestSeed = 16,
     NativeAdrenoParamsStatusPage = 32,     /* RO shared 'STAT' page (NativeAdrenoSharedStatus) available via clientMemoryForType */
+    NativeAdrenoParamsSubmitManifestFlex = 64,
     NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved = NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are kernel-verified ownerUncached */
 };
 struct NativeAdrenoAbiBoAlloc {
@@ -182,6 +193,48 @@ struct NativeAdrenoSharedStatus {
     uint32_t fault_epoch, suspends, recovery_epoch;
     uint32_t reserved[5];
 };
+enum : uint32_t {
+    NativeAdrenoManifestHasManifest = 1u << 0,
+    NativeAdrenoManifestComplete = 1u << 1,
+    NativeAdrenoManifestHasCpuTags = 1u << 2,
+    NativeAdrenoManifestReasonShift = 8u,
+    NativeAdrenoManifestReasonMask = 0xFFu,
+    NativeAdrenoManifestKnownMask = NativeAdrenoManifestHasManifest | NativeAdrenoManifestComplete |
+                                    NativeAdrenoManifestHasCpuTags |
+                                    (NativeAdrenoManifestReasonMask << NativeAdrenoManifestReasonShift),
+    NativeAdrenoAccessPageCountMask = 0x3FFFFFFFu,
+    NativeAdrenoAccessRead = 1u << 30,
+    NativeAdrenoAccessWrite = 1u << 31
+};
+struct NativeAdrenoAbiSubmitAccess {
+    uint64_t handle;
+    uint32_t offset_pages;
+    uint32_t pages_and_flags;
+    uint64_t cpu_tag;
+};
+struct NativeAdrenoAbiSubmitManifest {
+    NativeAdrenoAbiSubmit base;
+    uint32_t manifest_flags;
+    uint32_t access_count;
+    uint64_t manifest_seq;
+    NativeAdrenoAbiSubmitAccess accesses[NativeAdrenoAbiMaxManifestAccesses];
+};
+struct NativeAdrenoAbiSubmitManifestFlexHdr {
+    uint32_t buffer_count;
+    uint32_t access_count;
+    uint32_t manifest_flags;
+    uint32_t reserved;
+    uint64_t queue;
+    uint64_t wait_fence;
+    uint64_t wait_timeout_ns;
+    uint64_t manifest_seq;
+};
+struct NativeAdrenoAbiSurfaceGenQuery {
+    uint64_t handle;
+};
+struct NativeAdrenoAbiSurfaceGenReply {
+    uint64_t surface_gen;
+};
 #if defined(__cplusplus)
 static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared status layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
@@ -200,5 +253,14 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitAccess) == 24, "ABI submit access layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifest) == 4080, "ABI submit manifest layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) == 48, "ABI submit manifest flex hdr layout");
+static_assert(sizeof(NativeAdrenoAbiSubmitManifestFlexHdr) +
+                  sizeof(NativeAdrenoAbiSubmitAccess) * NativeAdrenoAbiMaxManifestFlexEntries ==
+                  NativeAdrenoAbiMaxManifestFlexWireBytes,
+              "ABI submit manifest flex wire limit");
+static_assert(sizeof(NativeAdrenoAbiSurfaceGenQuery) == 8, "ABI surface gen query layout");
+static_assert(sizeof(NativeAdrenoAbiSurfaceGenReply) == 8, "ABI surface gen reply layout");
 #endif
 #endif

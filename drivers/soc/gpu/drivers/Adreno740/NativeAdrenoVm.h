@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NATIVE_ADRENO_VM_H
 #define NATIVE_ADRENO_VM_H
+#include "NativeAdrenoABI.h"
 #include "NativeAdrenoSmmuMemory.h"
 #include "ArmSmmu4KStreams.h"
 #include "NativeAdrenoHandleIndex.h"
@@ -35,6 +36,13 @@ extern "C" int (*native_adreno_cached_read32)(uint64_t physical,uint32_t *value)
  * DRAM (a fresh uncached mapping) read it. A line that differs is cleaned and invalidated and DRAM read again: when DRAM then holds the
  * cached copy the line was dirty (*dirty), when DRAM is unchanged it was a stale clean copy (*stale). 0 on success. */
 extern "C" int (*native_adreno_line_audit)(uint64_t physical,size_t bytes,uint32_t *dirty,uint32_t *stale);
+struct NativeAdrenoVmManifestAccess {
+    uint64_t handle;
+    uint32_t offset_pages;
+    uint32_t pages_and_flags;
+    uint64_t cpu_tag;
+};
+extern "C" volatile uint64_t native_adreno_manifest_stats[8];
 class NativeAdrenoVm final {
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
@@ -43,6 +51,8 @@ class NativeAdrenoVm final {
         unsigned permissions=0,writeback=0,shareability=0,jobs=0,upper=0;
         uint32_t publish_index=0;   /* 1-based slot in publish_slots_ (0 = absent) */
         bool shared=false,in_reassert=false,in_coherent_skip=false;
+        uint64_t last_cpu_tag=0;
+        uint64_t surface_gen=0;
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex index_;   /* live handle -> its mappings_ slot */
@@ -137,6 +147,8 @@ public:
      * no CPU cache line can hold data the GPU should see or hide what it wrote. Lines are physically tagged, so this also reaches
      * lines a user mapping of the same pages left behind. int-070 runs it before every submission. */
     IOReturn publishMapped();
+    IOReturn publishManifest(const NativeAdrenoVmManifestAccess *accesses,size_t count,bool complete,bool has_cpu_tags);
+    IOReturn surfaceGen(uint64_t handle,uint64_t *out_gen) const;
     /* The submit path saw a CPU-cached word that DRAM did not hold yet in a client's BO: from now on write-combined BOs are maintained
      * like any other (sticky; the safe behaviour of int-070..097). */
     void distrustWriteCombined() {distrust_write_combined_=true;}

@@ -46,3 +46,15 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/AdrenoPM4.o" \
   -o "$TMP/muyu_ifpc_pwrup_host"
 "$TMP/muyu_ifpc_pwrup_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/muyu_submit_manifest_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoUserClient.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoSubmit.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoVm.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoPreempt.cpp" \
+  "$TMP/AdrenoPM4.o" \
+  -o "$TMP/muyu_submit_manifest_host"
+"$TMP/muyu_submit_manifest_host"
