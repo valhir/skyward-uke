@@ -1,0 +1,718 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index cc10c10..2963459 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -106,6 +106,11 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
+ static std::atomic<uint64_t> gNmv2WsCmpCount{0}, gNmv2WsBltCount{0};
+ static std::atomic<uint64_t> gNmv2WsRepTexCount{0}, gNmv2WsRepHbufCount{0}, gNmv2WsRepHtexCount{0};
+ static std::atomic<uint64_t> gNmv2WsSynCount{0}, gNmv2WsFlCount{0};
++static std::atomic<uint64_t> gNmv2WsHtexCalls{0}, gNmv2WsHtexOk{0}, gNmv2WsHtexFail{0};
++static std::atomic<uint64_t> gNmv2WsHtexLayTicks{0}, gNmv2WsHtexOffTicks{0};
++static std::atomic<uint64_t> gNmv2WsHtexFfiTicks{0}, gNmv2WsHtexObjTicks{0};
++static std::atomic<uint64_t> gNmv2WsHtexRclTicks{0}, gNmv2WsHtexRclCount{0};
++static std::atomic<uint64_t> gNmv2WsHtexAliasRclTicks{0}, gNmv2WsHtexAliasRclCount{0};
+ static std::atomic<uint32_t> gNmv2WsCommitWaitCount{0}, gNmv2WsCommitAsyncCount{0};
+ static std::atomic<uint32_t> gNmv2WsIosWriteCbCount{0};
+ static std::atomic<uintptr_t> gNmv2WsCompositorTid{0};
+@@ -170,6 +175,39 @@ static inline void nm_v2_ws_note_syn(void) {
+ static inline void nm_v2_ws_note_fl(void) {
+     if (nm_v2_ws_telemetry_enabled()) gNmv2WsFlCount.fetch_add(1ULL, std::memory_order_relaxed);
+ }
++static inline void nm_v2_ws_note_htex_begin(void) {
++    gNmv2WsHtexCalls.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_htex_ok(void) {
++    gNmv2WsHtexOk.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_htex_fail(void) {
++    gNmv2WsHtexFail.fetch_add(1ULL, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_htex_span(std::atomic<uint64_t> &acc, uint64_t t0, uint64_t t1) {
++    if (t1 > t0) acc.fetch_add(t1 - t0, std::memory_order_relaxed);
++}
++static inline void nm_v2_ws_note_htex_lay(uint64_t t0, uint64_t t1) {
++    nm_v2_ws_note_htex_span(gNmv2WsHtexLayTicks, t0, t1);
++}
++static inline void nm_v2_ws_note_htex_off(uint64_t t0, uint64_t t1) {
++    nm_v2_ws_note_htex_span(gNmv2WsHtexOffTicks, t0, t1);
++}
++static inline void nm_v2_ws_note_htex_ffi(uint64_t t0, uint64_t t1) {
++    nm_v2_ws_note_htex_span(gNmv2WsHtexFfiTicks, t0, t1);
++}
++static inline void nm_v2_ws_note_htex_obj(uint64_t t0, uint64_t t1) {
++    nm_v2_ws_note_htex_span(gNmv2WsHtexObjTicks, t0, t1);
++}
++static inline void nm_v2_ws_note_htex_rcl(uint64_t t0, uint64_t t1, BOOL fromAlias) {
++    if (fromAlias) {
++        gNmv2WsHtexAliasRclCount.fetch_add(1ULL, std::memory_order_relaxed);
++        nm_v2_ws_note_htex_span(gNmv2WsHtexAliasRclTicks, t0, t1);
++    } else {
++        gNmv2WsHtexRclCount.fetch_add(1ULL, std::memory_order_relaxed);
++        nm_v2_ws_note_htex_span(gNmv2WsHtexRclTicks, t0, t1);
++    }
++}
+ static inline uint64_t nm_v2_ws_ticks_to_us(uint64_t ticks) {
+     static mach_timebase_info_data_t base;
+     if (!base.denom) mach_timebase_info(&base);
+@@ -351,8 +389,16 @@ static inline void nm_v2_ws_note_rep_hbuf(void) {}
+ static inline void nm_v2_ws_note_rep_htex(void) {}
+ static inline void nm_v2_ws_note_syn(void) {}
+ static inline void nm_v2_ws_note_fl(void) {}
+-static inline void nm_v2_ws_note_frame_begin(uint64_t) {}
+-static inline void nm_v2_ws_note_frame_end(uint64_t, uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_begin(void) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_ok(void) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_fail(void) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_lay(uint64_t, uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_off(uint64_t, uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_ffi(uint64_t, uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_obj(uint64_t, uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_htex_rcl(uint64_t, uint64_t, BOOL) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_frame_begin(uint64_t) {}
++static inline __attribute__((unused)) void nm_v2_ws_note_frame_end(uint64_t, uint64_t) {}
+ static inline void nm_v2_ws_note_cb_create(uint64_t) {}
+ static inline void nm_v2_ws_note_commit_span(uint64_t, uint64_t, BOOL, BOOL) {}
+ static inline bool nm_v2_ws_display_hold_call(io_service_t, uint32_t, uint64_t, uint64_t *outTicket) {
+@@ -7955,6 +8001,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+         static dispatch_once_t commitTimingOnce;
+         dispatch_once(&commitTimingOnce, ^{
+             nm_v2_enable_commit_timing(1u);
++            nm_v2_enable_heap_tex_timing(1u);
+         });
+     }
+     const uint64_t tCommitStartNs = wsTelem ? nm_v2_uptime_ns() : 0ULL;
+@@ -8170,6 +8217,56 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                     nm_v2_ws_send_telemetry(self->_acceleratorPort, b10);
+                     nm_v2_ws_send_telemetry(self->_acceleratorPort, b11);
+                     nm_v2_ws_send_telemetry(self->_acceleratorPort, b12);
++                    const uint64_t htxCalls = gNmv2WsHtexCalls.exchange(0ULL, std::memory_order_relaxed);
++                    const uint64_t htxOk = gNmv2WsHtexOk.exchange(0ULL, std::memory_order_relaxed);
++                    const uint64_t htxFail = gNmv2WsHtexFail.exchange(0ULL, std::memory_order_relaxed);
++                    const uint64_t htxLayUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexLayTicks.exchange(0ULL, std::memory_order_relaxed));
++                    const uint64_t htxOffUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexOffTicks.exchange(0ULL, std::memory_order_relaxed));
++                    const uint64_t htxFfiUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexFfiTicks.exchange(0ULL, std::memory_order_relaxed));
++                    const uint64_t htxObjUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexObjTicks.exchange(0ULL, std::memory_order_relaxed));
++                    const uint64_t htxRclCnt =
++                        gNmv2WsHtexRclCount.exchange(0ULL, std::memory_order_relaxed);
++                    const uint64_t htxRclUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexRclTicks.exchange(0ULL, std::memory_order_relaxed));
++                    const uint64_t htxAlCnt =
++                        gNmv2WsHtexAliasRclCount.exchange(0ULL, std::memory_order_relaxed);
++                    const uint64_t htxAlUs = nm_v2_ws_ticks_to_us(
++                        gNmv2WsHtexAliasRclTicks.exchange(0ULL, std::memory_order_relaxed));
++                    uint64_t rCalls = 0ULL, rLkNs = 0ULL, rInNs = 0ULL;
++                    uint64_t rUbNs = 0ULL, rPwNs = 0ULL, rUbInits = 0ULL;
++                    nm_v2_take_heap_tex_timing(
++                        &rCalls, &rLkNs, &rInNs, &rUbNs, &rPwNs, &rUbInits);
++                    if (htxCalls > 0ULL || htxRclCnt > 0ULL || htxAlCnt > 0ULL || rCalls > 0ULL) {
++                        char b13[64], b14[64], b15[64];
++                        snprintf(b13, sizeof b13,
++                                 "htc=%llu/%llu/%llu rc=%llu/%llu al=%llu/%llu",
++                                 (unsigned long long)htxCalls,
++                                 (unsigned long long)htxOk,
++                                 (unsigned long long)htxFail,
++                                 (unsigned long long)htxRclCnt,
++                                 (unsigned long long)htxRclUs,
++                                 (unsigned long long)htxAlCnt,
++                                 (unsigned long long)htxAlUs);
++                        snprintf(b14, sizeof b14, "hto=%llu/%llu/%llu/%llu",
++                                 (unsigned long long)htxOffUs,
++                                 (unsigned long long)htxLayUs,
++                                 (unsigned long long)htxFfiUs,
++                                 (unsigned long long)htxObjUs);
++                        snprintf(b15, sizeof b15, "htr=%llu/%llu %llu/%llu/%llu/%llu",
++                                 (unsigned long long)rCalls,
++                                 (unsigned long long)rUbInits,
++                                 (unsigned long long)(rLkNs / 1000ULL),
++                                 (unsigned long long)(rInNs / 1000ULL),
++                                 (unsigned long long)(rUbNs / 1000ULL),
++                                 (unsigned long long)(rPwNs / 1000ULL));
++                        nm_v2_ws_send_telemetry(self->_acceleratorPort, b13);
++                        nm_v2_ws_send_telemetry(self->_acceleratorPort, b14);
++                        nm_v2_ws_send_telemetry(self->_acceleratorPort, b15);
++                    }
+                 }
+             }
+ #endif
+@@ -12076,7 +12173,7 @@ static inline void nm_v2_cb_direct_tex_memo_note(__unsafe_unretained NMV2Command
+     }
+ }
+ 
+-static inline __attribute__((always_inline)) __unsafe_unretained NMV2Buffer *
++static inline __attribute__((always_inline)) NMV2Buffer *
+ nm_v2_as_buffer(__unsafe_unretained id obj) {
+     if (!obj) return nil;
+     static Class sCls = nil;
+@@ -12087,7 +12184,7 @@ static inline __attribute__((always_inline)) __unsafe_unretained NMV2Buffer *
+     return [obj isKindOfClass:sCls] ? (NMV2Buffer *)obj : nil;
+ }
+ 
+-static inline __attribute__((always_inline)) __unsafe_unretained NMV2Texture *
++static inline __attribute__((always_inline)) NMV2Texture *
+ nm_v2_as_texture(__unsafe_unretained id obj) {
+     if (!obj) return nil;
+     static Class sCls = nil;
+@@ -12098,7 +12195,7 @@ static inline __attribute__((always_inline)) __unsafe_unretained NMV2Texture *
+     return [obj isKindOfClass:sCls] ? (NMV2Texture *)obj : nil;
+ }
+ 
+-static inline __attribute__((always_inline)) __unsafe_unretained NMV2SamplerState *
++static inline __attribute__((always_inline)) NMV2SamplerState *
+ nm_v2_as_sampler(__unsafe_unretained id obj) {
+     if (!obj) return nil;
+     static Class sCls = nil;
+@@ -12109,7 +12206,7 @@ static inline __attribute__((always_inline)) __unsafe_unretained NMV2SamplerStat
+     return [obj isKindOfClass:sCls] ? (NMV2SamplerState *)obj : nil;
+ }
+ 
+-static inline __attribute__((always_inline)) __unsafe_unretained NMV2DepthStencilState *
++static inline __attribute__((always_inline)) NMV2DepthStencilState *
+ nm_v2_as_depth_stencil(__unsafe_unretained id obj) {
+     if (!obj) return nil;
+     static Class sCls = nil;
+@@ -12120,7 +12217,7 @@ static inline __attribute__((always_inline)) __unsafe_unretained NMV2DepthStenci
+     return [obj isKindOfClass:sCls] ? (NMV2DepthStencilState *)obj : nil;
+ }
+ 
+-static inline __attribute__((always_inline)) __unsafe_unretained NMV2RenderPipelineState *
++static inline __attribute__((always_inline)) NMV2RenderPipelineState *
+ nm_v2_as_render_pso(__unsafe_unretained id obj) {
+     if (!obj) return nil;
+     static Class sCls = nil;
+@@ -14503,7 +14600,9 @@ - (void)makeAliasable {
+         nm_v2_resource_make_aliasable(dev, _res.token_id, _res.token_generation,
+                                       _res.token_kind, _res.token_flags);
+     }
++    const uint64_t tRcl0 = nm_v2_ws_telemetry_enabled() ? mach_absolute_time() : 0ULL;
+     [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
++    if (tRcl0 != 0ULL) nm_v2_ws_note_htex_rcl(tRcl0, mach_absolute_time(), YES);
+ }
+ - (BOOL)isAliasable { return _aliasable; }
+ - (pid_t)responsibleProcess { return _responsiblePid; }
+@@ -15836,7 +15935,9 @@ - (void)dealloc {
+         }
+     }
+     if (_heap && !_aliasable && _heapAllocSize > 0) {
++        const uint64_t tRcl0 = nm_v2_ws_telemetry_enabled() ? mach_absolute_time() : 0ULL;
+         [_heap _reclaimAliasableRangeOffset:_heapOffset size:_heapAllocSize];
++        if (tRcl0 != 0ULL) nm_v2_ws_note_htex_rcl(tRcl0, mach_absolute_time(), NO);
+     }
+ }
+ // Remote (cross-GPU) views are not supported.
+@@ -16165,14 +16266,20 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                               hasExplicitOffset:(BOOL)hasExplicit {
+     NMV2_WS_SCOPE(&gNmv2WsOthTicks);
+     nm_v2_ws_note_rep_htex();
++    const BOOL wsT = nm_v2_ws_telemetry_enabled();
++    if (wsT) nm_v2_ws_note_htex_begin();
++    auto failNil = [&]() -> id<MTLTexture> {
++        if (wsT) nm_v2_ws_note_htex_fail();
++        return nil;
++    };
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
++    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return failNil();
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
++    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return failNil();
+     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return nil;
++    if (fmt == NM_FMT_NONE) return failNil();
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+@@ -16186,109 +16293,121 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     NmV2LinearMipLayout mipLayout{};
+     BOOL hasMip = NO;
+ 
+-    const uint16_t heapColorLayout = isDepthStencil
+-        ? NM_LAYOUT_LINEAR
+-        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
++    const uint64_t tLay0 = wsT ? mach_absolute_time() : 0ULL;
++    const BOOL layoutOk = ([&]() -> BOOL {
++        const uint16_t heapColorLayout = isDepthStencil
++            ? NM_LAYOUT_LINEAR
++            : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId);
+ 
+-    if (is3D && mips > 1) {
+-        if (isDepthStencil || sampleCount > 1 ||
+-            !nm_v2_compute_3d_linear_mip_layout(desc, fmt, mips, &mipLayout)) {
+-            if (nm_v2_diag_sky_enabled()) {
+-                nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (3d_mips) fmt=%u %lux%lux%lu mips=%lu",
+-                                (unsigned)fmt, (unsigned long)desc.width, (unsigned long)desc.height,
+-                                (unsigned long)desc.depth, (unsigned long)mips);
++        if (is3D && mips > 1) {
++            if (isDepthStencil || sampleCount > 1 ||
++                !nm_v2_compute_3d_linear_mip_layout(desc, fmt, mips, &mipLayout)) {
++                if (nm_v2_diag_sky_enabled()) {
++                    nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (3d_mips) fmt=%u %lux%lux%lu mips=%lu",
++                                    (unsigned)fmt, (unsigned long)desc.width, (unsigned long)desc.height,
++                                    (unsigned long)desc.depth, (unsigned long)mips);
++                }
++                return NO;
+             }
+-            return nil;
+-        }
+-        pitch = mipLayout.level_pitch[0];
+-        layerSizeBytes = mipLayout.layer_size_bytes;
+-        totalBytes = mipLayout.total_bo_bytes;
+-        align = 4096ULL;
+-        hasMip = YES;
+-    } else if (isDepthStencil) {
+-        if (mips > 1 || is3D) return nil;
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-            return nil;
+-        }
+-        layout = NM_LAYOUT_TILED_6_3;
+-        pitch = tiled.pixel_pitch;
+-        layerSizeBytes = tiled.layer_size;
+-        totalBytes = tiled.total_bo_bytes;
+-        align = 4096ULL;
+-    } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+-        NmA740Ubwc4Layout ubwc{};
+-        if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                         1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
+-            return nil;
+-        }
+-        layout = NM_LAYOUT_UBWC_4;
+-        pitch = ubwc.pixel_pitch;
+-        layerSizeBytes = (uint32_t)ubwc.total_bo_bytes;
+-        totalBytes = ubwc.total_bo_bytes;
+-        align = 4096ULL;
+-    } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           1u, 1u, &tiled) != NM_EMIT_OK) {
+-            return nil;
+-        }
+-        layout = NM_LAYOUT_TILED_6_3;
+-        pitch = tiled.pixel_pitch;
+-        layerSizeBytes = tiled.layer_size;
+-        totalBytes = tiled.total_bo_bytes;
+-        align = 4096ULL;
+-    } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
+-        if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                            (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
+-            return nil;
+-        }
+-        pitch = mipLayout.level_pitch[0];
+-        layerSizeBytes = mipLayout.layer_size_bytes;
+-        totalBytes = mipLayout.total_bo_bytes;
+-        align = 4096ULL;
+-        hasMip = YES;
+-    } else {
+-        if (sampleCount > 1 && mips > 1) return nil;
+-        const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
+-        const uint32_t alignedW = isBc ? (uint32_t)desc.width : (((uint32_t)desc.width + 15u) & ~15u);
+-        const uint32_t bh = nm_v2_block_height(fmt);
+-        const uint32_t rawRows = ((uint32_t)desc.height + bh - 1u) / bh;
+-        const uint32_t alignedRows = isBc ? ((rawRows + 3u) & ~3u) : (uint32_t)nm_v2_linear_alloc_height(desc, sampleCount);
+-        pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
+-        if (pitch == 0 || alignedRows == 0 || (uint64_t)alignedRows > (UINT64_MAX / (uint64_t)pitch)) return nil;
+-        const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedRows;
+-        if (slices > 1) {
+-            const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
+-            if (sliceStride == 0 || sliceStride > UINT32_MAX || slices > (NSUInteger)(UINT64_MAX / sliceStride)) {
+-                return nil;
++            pitch = mipLayout.level_pitch[0];
++            layerSizeBytes = mipLayout.layer_size_bytes;
++            totalBytes = mipLayout.total_bo_bytes;
++            align = 4096ULL;
++            hasMip = YES;
++        } else if (isDepthStencil) {
++            if (mips > 1 || is3D) return NO;
++            NmA740Tiled63Layout tiled{};
++            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++                return NO;
++            }
++            layout = NM_LAYOUT_TILED_6_3;
++            pitch = tiled.pixel_pitch;
++            layerSizeBytes = tiled.layer_size;
++            totalBytes = tiled.total_bo_bytes;
++            align = 4096ULL;
++        } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
++            NmA740Ubwc4Layout ubwc{};
++            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                             1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
++                return NO;
++            }
++            layout = NM_LAYOUT_UBWC_4;
++            pitch = ubwc.pixel_pitch;
++            layerSizeBytes = (uint32_t)ubwc.total_bo_bytes;
++            totalBytes = ubwc.total_bo_bytes;
++            align = 4096ULL;
++        } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
++            NmA740Tiled63Layout tiled{};
++            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                               1u, 1u, &tiled) != NM_EMIT_OK) {
++                return NO;
++            }
++            layout = NM_LAYOUT_TILED_6_3;
++            pitch = tiled.pixel_pitch;
++            layerSizeBytes = tiled.layer_size;
++            totalBytes = tiled.total_bo_bytes;
++            align = 4096ULL;
++        } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
++            if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
++                return NO;
+             }
+-            layerSizeBytes = (uint32_t)sliceStride;
+-            totalBytes = sliceStride * (uint64_t)slices;
++            pitch = mipLayout.level_pitch[0];
++            layerSizeBytes = mipLayout.layer_size_bytes;
++            totalBytes = mipLayout.total_bo_bytes;
+             align = 4096ULL;
++            hasMip = YES;
+         } else {
+-            totalBytes = (rawSlice + 255ULL) & ~255ULL;
+-            align = 256ULL;
++            if (sampleCount > 1 && mips > 1) return NO;
++            const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
++            const uint32_t alignedW = isBc ? (uint32_t)desc.width : (((uint32_t)desc.width + 15u) & ~15u);
++            const uint32_t bh = nm_v2_block_height(fmt);
++            const uint32_t rawRows = ((uint32_t)desc.height + bh - 1u) / bh;
++            const uint32_t alignedRows = isBc ? ((rawRows + 3u) & ~3u) : (uint32_t)nm_v2_linear_alloc_height(desc, sampleCount);
++            pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
++            if (pitch == 0 || alignedRows == 0 || (uint64_t)alignedRows > (UINT64_MAX / (uint64_t)pitch)) return NO;
++            const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedRows;
++            if (slices > 1) {
++                const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
++                if (sliceStride == 0 || sliceStride > UINT32_MAX || slices > (NSUInteger)(UINT64_MAX / sliceStride)) {
++                    return NO;
++                }
++                layerSizeBytes = (uint32_t)sliceStride;
++                totalBytes = sliceStride * (uint64_t)slices;
++                align = 4096ULL;
++            } else {
++                totalBytes = (rawSlice + 255ULL) & ~255ULL;
++                align = 256ULL;
++            }
+         }
+-    }
++        return YES;
++    })();
++    if (tLay0 != 0ULL) nm_v2_ws_note_htex_lay(tLay0, mach_absolute_time());
++    if (!layoutOk) return failNil();
+ 
+     uint64_t off = 0;
+-    if (![self _allocateOffset:&off size:totalBytes align:align
+-                explicitOffset:explicitOff hasExplicitOffset:hasExplicit]) {
++    const uint64_t tOff0 = wsT ? mach_absolute_time() : 0ULL;
++    const BOOL gotOff = [self _allocateOffset:&off size:totalBytes align:align
++                               explicitOffset:explicitOff hasExplicitOffset:hasExplicit];
++    if (tOff0 != 0ULL) nm_v2_ws_note_htex_off(tOff0, mach_absolute_time());
++    if (!gotOff) {
+         if (nm_v2_diag_sky_enabled()) {
+             nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (allocOffset) type=%lu fmt=%u %lux%lux%lu mips=%lu sz=%llu heapSz=%llu",
+                             (unsigned long)desc.textureType, (unsigned)fmt,
+                             (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
+                             (unsigned long)mips, (unsigned long long)totalBytes, (unsigned long long)_res.size_bytes);
+         }
+-        return nil;
++        return failNil();
+     }
+     NmV2ResourceInfo info{};
+-    if (nm_v2_resource_alloc_in_heap(
+-            dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
+-            NM_RES_TEXTURE_2D, off, totalBytes, (uint32_t)align, fmt, layout,
+-            (uint32_t)desc.width, (uint32_t)desc.height, pitch, &info) != NM_V2_OK) {
++    const uint64_t tFfi0 = wsT ? mach_absolute_time() : 0ULL;
++    const int32_t ffiRc = nm_v2_resource_alloc_in_heap(
++        dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
++        NM_RES_TEXTURE_2D, off, totalBytes, (uint32_t)align, fmt, layout,
++        (uint32_t)desc.width, (uint32_t)desc.height, pitch, &info);
++    if (tFfi0 != 0ULL) nm_v2_ws_note_htex_ffi(tFfi0, mach_absolute_time());
++    if (ffiRc != NM_V2_OK) {
+         [self _reclaimAliasableRangeOffset:off size:totalBytes];
+         if (nm_v2_diag_sky_enabled()) {
+             nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (ffi_alloc_in_heap) type=%lu fmt=%u %lux%lux%lu mips=%lu off=%llu sz=%llu",
+@@ -16296,12 +16415,13 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                             (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
+                             (unsigned long)mips, (unsigned long long)off, (unsigned long long)totalBytes);
+         }
+-        return nil;
++        return failNil();
+     }
+     if (isDepthStencil && sampleCount > 1) {
+         nm_v2_resource_set_sample_count(dev, info.token_id, (uint32_t)sampleCount);
+     }
+ 
++    const uint64_t tObj0 = wsT ? mach_absolute_time() : 0ULL;
+     NMV2Texture *tex = [[NMV2Texture alloc] init];
+     tex->_device = _device;
+     tex->_backendBox = _backendBox;
+@@ -16319,6 +16439,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     tex->_layout = layout;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++    if (tObj0 != 0ULL) nm_v2_ws_note_htex_obj(tObj0, mach_absolute_time());
++    if (wsT) nm_v2_ws_note_htex_ok();
+     if (!isDepthStencil && (layout == NM_LAYOUT_UBWC_4 || layout == NM_LAYOUT_TILED_6_3)) {
+         static const BOOL sLogHeapUbwc = []() {
+             const char *e = getenv("NATIVE_METAL_LOG_FAST_SYNC");
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index c11b70a..c7525e6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -1441,6 +1441,13 @@ void nm_v2_take_commit_timing(uint64_t *out_count,
+ void nm_v2_take_commit_p3_clean_timing(uint64_t *out_clean_ns,
+                                        uint64_t *out_clean_calls,
+                                        uint64_t *out_clean_bytes);
++void nm_v2_enable_heap_tex_timing(uint32_t enable);
++void nm_v2_take_heap_tex_timing(uint64_t *out_calls,
++                                uint64_t *out_lock_wait_ns,
++                                uint64_t *out_in_lock_ns,
++                                uint64_t *out_ubwc_memset_ns,
++                                uint64_t *out_pw_lock_ns,
++                                uint64_t *out_ubwc_inits);
+ void nm_v2_take_dag_reorder_stats(uint64_t *out_moved, uint64_t *out_collapsed,
+                                   uint64_t *out_sysmem_coalesced);
+ int32_t nm_v2_wait_fence(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 3899d4d..ed62807 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2870,11 +2870,34 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             }
+         }
+ 
++        let timing = res_kind != 0
++            && res_kind != (ResourceKind::Buffer as u16)
++            && HEAP_TEX_TIMING_ENABLED.load(Ordering::Relaxed);
+         let d = unsafe { &*dev };
+         let (sub_tok, sub_va, sub_cpu_ptr, coherency_mode, ubwc_init_work) = {
++            struct InLockTimer(Option<std::time::Instant>);
++            impl Drop for InLockTimer {
++                fn drop(&mut self) {
++                    if let Some(t0) = self.0 {
++                        let ns = std::time::Instant::now()
++                            .saturating_duration_since(t0)
++                            .as_nanos() as u64;
++                        HEAP_TEX_TIMING_IN_LOCK_NS.fetch_add(ns, Ordering::Relaxed);
++                    }
++                }
++            }
++            let mut in_lock_timer = InLockTimer(None);
++            let t_lock0 = if timing { Some(std::time::Instant::now()) } else { None };
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
++            if let Some(t0) = t_lock0 {
++                let t_in0 = std::time::Instant::now();
++                let wait_ns = t_in0.saturating_duration_since(t0).as_nanos() as u64;
++                HEAP_TEX_TIMING_LOCK_WAIT_NS.fetch_add(wait_ns, Ordering::Relaxed);
++                HEAP_TEX_TIMING_CALLS.fetch_add(1, Ordering::Relaxed);
++                in_lock_timer.0 = Some(t_in0);
++            }
+             if d.pending_destroys_nonempty.load(Ordering::Acquire) {
+                 g.defer_bo_frees = true;
+                 d.drain_pending_destroys_opts(&mut g, false);
+@@ -2980,6 +3003,7 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             )
+         };
+         if let Some((ptr_addr, flag_len)) = ubwc_init_work {
++            let t_ub0 = if timing { Some(std::time::Instant::now()) } else { None };
+             unsafe {
+                 core::ptr::write_bytes(
+                     ptr_addr as *mut u8,
+@@ -2987,10 +3011,24 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+                     flag_len,
+                 );
+             }
++            if let Some(t0) = t_ub0 {
++                let ub_ns = std::time::Instant::now()
++                    .saturating_duration_since(t0)
++                    .as_nanos() as u64;
++                HEAP_TEX_TIMING_UBWC_MEMSET_NS.fetch_add(ub_ns, Ordering::Relaxed);
++                HEAP_TEX_TIMING_UBWC_INITS.fetch_add(1, Ordering::Relaxed);
++            }
++            let t_pw0 = if timing { Some(std::time::Instant::now()) } else { None };
+             if let Ok(mut pw) = d.pending_cpu_writes.lock() {
+                 pw.push((sub_tok, Some((0u64, flag_len as u64))));
+                 d.pending_cpu_writes_nonempty.store(true, Ordering::Release);
+             }
++            if let Some(t0) = t_pw0 {
++                let pw_ns = std::time::Instant::now()
++                    .saturating_duration_since(t0)
++                    .as_nanos() as u64;
++                HEAP_TEX_TIMING_PW_LOCK_NS.fetch_add(pw_ns, Ordering::Relaxed);
++            }
+         }
+         unsafe {
+             *out_res = NmV2ResourceInfo {
+@@ -10749,6 +10787,19 @@ static DAG_REORDER_COLLAPSED_EDGES: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(0);
+ static SYSMEM_COALESCED_PASSES: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_ENABLED: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++static HEAP_TEX_TIMING_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_LOCK_WAIT_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_IN_LOCK_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_UBWC_MEMSET_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_PW_LOCK_NS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static HEAP_TEX_TIMING_UBWC_INITS: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
+ 
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_enable_commit_timing(enable: u32) {
+@@ -10814,6 +10865,48 @@ pub extern "C" fn nm_v2_take_commit_p3_clean_timing(
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_enable_heap_tex_timing(enable: u32) {
++    HEAP_TEX_TIMING_ENABLED.store(enable != 0, Ordering::Relaxed);
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_take_heap_tex_timing(
++    out_calls: *mut u64,
++    out_lock_wait_ns: *mut u64,
++    out_in_lock_ns: *mut u64,
++    out_ubwc_memset_ns: *mut u64,
++    out_pw_lock_ns: *mut u64,
++    out_ubwc_inits: *mut u64,
++) {
++    let calls = HEAP_TEX_TIMING_CALLS.swap(0, Ordering::Relaxed);
++    let lock_wait = HEAP_TEX_TIMING_LOCK_WAIT_NS.swap(0, Ordering::Relaxed);
++    let in_lock = HEAP_TEX_TIMING_IN_LOCK_NS.swap(0, Ordering::Relaxed);
++    let ubwc_memset = HEAP_TEX_TIMING_UBWC_MEMSET_NS.swap(0, Ordering::Relaxed);
++    let pw_lock = HEAP_TEX_TIMING_PW_LOCK_NS.swap(0, Ordering::Relaxed);
++    let ubwc_inits = HEAP_TEX_TIMING_UBWC_INITS.swap(0, Ordering::Relaxed);
++    unsafe {
++        if !out_calls.is_null() {
++            *out_calls = calls;
++        }
++        if !out_lock_wait_ns.is_null() {
++            *out_lock_wait_ns = lock_wait;
++        }
++        if !out_in_lock_ns.is_null() {
++            *out_in_lock_ns = in_lock;
++        }
++        if !out_ubwc_memset_ns.is_null() {
++            *out_ubwc_memset_ns = ubwc_memset;
++        }
++        if !out_pw_lock_ns.is_null() {
++            *out_pw_lock_ns = pw_lock;
++        }
++        if !out_ubwc_inits.is_null() {
++            *out_ubwc_inits = ubwc_inits;
++        }
++    }
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_take_dag_reorder_stats(
+     out_moved: *mut u64,
+@@ -21822,4 +21915,84 @@ mod tests {
+         assert_eq!(nm_v2_resource_destroy(dev, vs.token_id, vs.token_generation, vs.token_kind, vs.token_flags), NM_V2_OK);
+         nm_v2_device_destroy(dev);
+     }
++
++    #[test]
++    fn wave47a_heap_tex_timing_gate_and_reset() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        nm_v2_enable_heap_tex_timing(0);
++        nm_v2_take_heap_tex_timing(
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
++
++        let u = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
++            .unwrap();
++        let heap_bytes = u.total_bo_bytes * 4;
++        let mut heap = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Heap as u16,
++                heap_bytes,
++                4096,
++                PixelFormat::None as u16,
++                heap_bytes as u32,
++                1,
++                heap_bytes as u32,
++                0,
++                &mut heap,
++            ),
++            NM_V2_OK
++        );
++
++        let mut tex0 = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, 0, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex0,
++            ),
++            NM_V2_OK
++        );
++        let mut calls0 = 99u64;
++        let mut inits0 = 99u64;
++        nm_v2_take_heap_tex_timing(
++            &mut calls0, core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), &mut inits0,
++        );
++        assert_eq!(calls0, 0);
++        assert_eq!(inits0, 0);
++
++        nm_v2_enable_heap_tex_timing(1);
++        let mut tex1 = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, u.total_bo_bytes, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex1,
++            ),
++            NM_V2_OK
++        );
++        let (mut calls1, mut lk1, mut in_lk1, mut ub1, mut pw1, mut inits1) = (0, 0, 0, 0, 0, 0);
++        nm_v2_take_heap_tex_timing(&mut calls1, &mut lk1, &mut in_lk1, &mut ub1, &mut pw1, &mut inits1);
++        assert_eq!(calls1, 1);
++        assert_eq!(inits1, 1);
++        // Verify drain resets counters back to 0.
++        let mut calls_after = 99u64;
++        nm_v2_take_heap_tex_timing(
++            &mut calls_after, core::ptr::null_mut(), core::ptr::null_mut(),
++            core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
++        );
++        assert_eq!(calls_after, 0);
++        nm_v2_enable_heap_tex_timing(0);
++
++        assert_eq!(nm_v2_resource_destroy(dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, tex0.token_id, tex0.token_generation, tex0.token_kind, tex0.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
+ }
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index bd61abb..55f2e66 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -3,6 +3,7 @@
+ #ifndef NATIVE_METAL_COMMAND_BATCH_H
+ #define NATIVE_METAL_COMMAND_BATCH_H
+ 
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <string.h>

@@ -41,6 +41,7 @@ patches = [
     "userland/native-metal-v2/patches/0033-wave43-thermal-objc-dag-commit.patch",
     "userland/native-metal-v2/patches/0034-wave44-compact-bindless-dag-sysmem-p3-dcvs.patch",
     "userland/native-metal-v2/patches/0035-wave45-46-pm4-heap-dag-compact-stream.patch",
+    "userland/native-metal-v2/patches/0036-wave47-gate-green-heap-tex-subtimers.patch",
 ]
 
 [nativemetal_reference]
