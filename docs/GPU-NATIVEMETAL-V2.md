@@ -20,7 +20,7 @@ Switching 前已创建完整可回滚备份：
 
 ## 2. 上游锁定与 Adreno 735 (`0x43030b00` / `FD735`) 适配摘要
 
-版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，全套 **37 个补丁**（`0001`–`0037`，Wave 46 冻结功能基线 `ac32ba4` 之上叠加 Wave 47-A `231bf09` 与 Wave 47-B `559795f wave47b-heap-lock-split baseline`）按顺序定义在 [userland/native-metal-v2/patches/series](../userland/native-metal-v2/patches/series)，并由 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) 索引，与 `pins/native-metal-v2.lock.toml` 逐项、同序一致：
+版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，**已于 Wave 47-B 正式冻结收尾**——全套 **37 个补丁**（`0001`–`0037`，Wave 46 冻结功能基线 `ac32ba4` 之上叠加 Wave 47-A `231bf09` 与 Wave 47-B `559795f wave47b-heap-lock-split baseline`）按顺序定义在 [userland/native-metal-v2/patches/series](../userland/native-metal-v2/patches/series)，并由 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) 索引，与 `pins/native-metal-v2.lock.toml` 逐项、同序一致：
 - 基础适配补丁：[0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch) 与 [0002-cap-vs-fs-constlen-256.patch](../userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch)。
 - 性能与收尾补丁序列：`0003`–`0035`（覆盖 120 Hz、GMEM/SYSMEM、FB-fetch、DCVS/温控协同、PSO/DAG/UCHE、compact bindless 与 Wave 45–46 紧凑渲染流/切片直出）。
 - Wave 47-A 门禁回绿与分段计时：[0036-wave47-gate-green-heap-tex-subtimers.patch](../userland/native-metal-v2/patches/0036-wave47-gate-green-heap-tex-subtimers.patch)（修复 `command_batch.h` C11 `<stdbool.h>` 与 ObjC 返回值 `__unsafe_unretained`；在 `nm_v2_ws_telemetry_enabled()` 门控下为 heap 纹理分配路径加入 ObjC/Rust/dealloc 分段计时）。
@@ -76,7 +76,10 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 在平板 `117cdd7a`（`muyu` 槽位 `_a`）全程仅使用 `fastboot boot` + `data-persist=2 data-store-flatten=0` 零写入 UFS 实测（注：原始 `DBGC` 设备日志保存于对话与本地转储目录，未纳入本 Git 仓库）：
 - 早期 `gpu-nmv2-01..07` 阶段已通过 `0002-cap-vs-fs-constlen-256.patch` 解决 `fixed_frag_lph_cpf` 常量超限（`532 > 512`）并实现桌面点亮（`19` 个用户态客户端运行、零 `AMFI` 崩溃、零 GPU Fault）。
 - Wave 47-A 包（`boot-native-metal-v2-ram.img`、`ba7a8d9a...`）真机实测 NVRAM `DBGC`（NVRAM SHA-256 `eb2175ec...`）：零崩溃 / 零挂起，`44.59 s` 打开 `AGXAccelerator type=0x4147 -> 0`，`74.83 s` 输出首帧；重载滚动活跃窗帧间隔 `p50 = 8.50 ms`（120 Hz），`soc` 峰值 `90.3°C` 时仅触发 CPU 平滑降频（`gpuCap=0` / `tcap=0`）。10 个窗口共 `44,534` 次 heap 纹理分配中稳态滚动（`41,562` 次）均耗 `19.23 us/张`：Rust `d.inner.lock()` 等锁 `7.11 us`（`37.0%`）、Rust 锁内 `3.12 us`（`16.2%`）、ObjC `alloc+copy+ivar` `3.49 us`（`18.2%`）、布局 `1.39 us`（`7.2%`）、`_allocateOffset` `0.86 us`（`4.5%`）、UBWC `write_bytes` `0.62 us`（`3.2%`）；`makeAliasable` 回收 `100%` 命中（`1.57 us`）、`dealloc` 回收 `0` 次。
-- Wave 47-B 新包（`boot-native-metal-v2-ram.img`、`d7b948b5...`）对 `lock_wait` / `in_lock` / `lay` 的实机优化收益：**待测**（尚待上机 `fastboot boot` 并抓取 NVRAM `DBGC`）。
+- **Wave 47-B 冻结基线实测（`boot-native-metal-v2-ram.img`、`d7b948b5...`，NVRAM SHA-256 `e66761dc...`，正式冻结收尾）**：
+  - 稳定性与温控：零崩溃 / 零挂起 / 零 GPU Fault / `0 timeouts`，`41.80 s` 打开 `AGXAccelerator type=0x4147 -> 0`，`72.01 s` 输出首帧；`33,427 / 33,427` 次 heap 纹理分配零失败（`fail=0`）；全程 `MuyuThermal: stage=0 band=0`（`soc` 峰值 `83.2°C`，CPU/GPU 双零降频，`gpuCap=0` / `tcap=0`）。
+  - heap 纹理分配实测对比（稳态重载滚动窗口 `31,335` 次）：`lock_wait` 由 `7.11 -> 0.87 us/张`（**-87.8%，快 8.2×**），`in_lock` 由 `3.12 -> 2.74 us/张`（-12.2%），`lay` 由 `1.39 -> 1.29 us/张`（-7.2%），Rust FFI 总计由 `13.48 -> 7.24 us/张`（-46.3%），`_newHeapTextureWithDescriptor` 单张总计由 `19.23 -> 13.07 us/张`（-32.0%），含 `makeAliasable` 回收（`1.56 us/张`，100% 命中、`dealloc` 0 次）由 `20.79 -> 14.63 us/张`（-29.6%）；同等 `cb=2.0` 重载窗 `oth` 为 `1,530–1,666 us/帧`（`7,262–8,644` 次分配）。
+  - 帧率与尾延迟：高负载滚动窗口 `PianoDpu: cadence 7` 达成 `555 flips (49.0/s)`，帧间隔 `p50 = 8.50 ms`（120 Hz 帧占比 `76.0%`，`419/551`），`p95` 从 `41.50 -> 17.00 ms`（-59%），`p99` 从 `91.64 -> 25.25 ms`（-72%），`mean = 10.54 ms`，`arrive p95 = 10.25 ms / p99 = 18.00 ms`。
 
 ## 6. 上机试跑与完整回退路径
 
