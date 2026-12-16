@@ -6,7 +6,7 @@
 
 | 项目 | 旧栈 (`m2v + Turnip`) | 新栈 (`NativeMetal V2`) |
 | --- | --- | --- |
-| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`18b354b9...`, `14.42 MiB`) |
+| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`1823a283...`, `14.42 MiB`) |
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
@@ -47,7 +47,7 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 | 工作区全部 Rust crate（严格 `-D warnings`） | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` 与 `RUSTFLAGS="-D warnings" cargo test -p native-metal-v2-ffi --features host-mock -- --test-threads=1`，及 `RUSTFLAGS="-D warnings" cargo check --release -p native-metal-v2-ffi --target aarch64-apple-darwin` | **PASS**（`4 + 67 + 25 = 96/96` + `49/49` = **`145/145` 全过，0 告警**；`arm64e --release` 同样 **0 告警**） |
 | C++ PM4 + Shim ASan/UBSan | `tools/run_cpp_tests.py` / `pm4_a740_test` + `compiler_shim_test` + `c11_cabi_check` | **`pm4_a740_test` PASS**、**`compiler_shim_test` PASS**、**`c11_cabi_check` PASS**（ASan/UBSan clean）；`tools/run_cpp_tests.py` 因上游硬编码 `/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump` 缺失而退出码 1（属上游既有限制） |
 | ObjC++ Host Runtime | `python3 tools/run_objc_tests.py` | **PASS**（`ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`，零 `-Werror` 失败） |
-| KMD 主机测试 | `muyu_gpu_dcvs_host.cpp`、`muyu_thermal_host.cpp`、`muyu_rpmh_cmddb_host.cpp`、`muyu_ifpc_pwrup_host.cpp`（`-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined`，配最小 `<IOKit/IOLib.h>` stub `drivers/soc/gpu/macos/tests/stubs/IOKit/IOLib.h`） | **PASS**（**4/4 全部通过**，零告警、ASan/UBSan clean） |
+| KMD 主机测试 | `bash drivers/soc/gpu/macos/tests/run-host-tests.sh`（覆盖 `muyu_gpu_dcvs_host`、`muyu_thermal_host`、`muyu_rpmh_cmddb_host`、`muyu_ifpc_pwrup_host`，`-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined`；可由 `sh tools/test-host.sh` 自动发现；对应 KMD 清理提交 `db6d701` + `b7dbd2c`） | **PASS**（**4/4 全部通过**，零告警、ASan/UBSan clean） |
 | `arm64e` PAC 与签名审计 | `build-native-metal-v2.py`、`rust-pac-rewrite.py`、`codesign -d --verbose=4` | **PASS**：`AUDIT PASS: 50 jump-table br preserved, 55 tail-call br + 598 blr routed through PAC trampolines`；`Mach-O 64-bit bundle arm64e`；`Page size=4096`；`CDHash=3b699da4c33ad7857b037c8f09e78bfd119dec17` |
 | 38 补丁全序列净合入验证 | `git apply --check && git apply`（`0001..0038` @ 干净 `aaaa1f9b` 临时 worktree） | **PASS**：`APPLIED_COUNT=38`，且 `diff -rq -x '.git' -x 'target' -x '__pycache__' -x 'build'` 与 `nmv2-work/src`（`791d574`）退出码 0（`DIFF_EXIT=0`，零差异） |
 
@@ -92,7 +92,8 @@ fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram
 
 回退路径：
 1. **设备易失启动回退（断电/超时重启）**：因未刷写 ESP `BOOT.BIN` 或 UFS 分区，触发 `piano-reset-after=240` 看门狗或重启后设备即回到既有持久化系统状态。
-2. **Git 标签 / 分支回退**：
+2. **Git 冻结与回退标签 / 分支**：
+   - 冻结里程碑标签：`gpu/nativemetal-v2-freeze-20261216`（Wave 47-B 实机基线 + Wave 47-C 审查清理 + KMD 测试闭环，38 补丁）
    - `git checkout backup/pre-nativemetal-v2-20261214`（tag `52c791f568fb4d88ed1684fb1730e9ad5a787efb`）
    - `git checkout backup/m2v-turnip-20261214`（分支 `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`）
 3. **离线 Git Bundle 恢复**：从 `/Users/yujiale/muyu-build/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle` 克隆或解包恢复。
