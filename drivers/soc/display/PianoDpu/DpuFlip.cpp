@@ -485,7 +485,11 @@ class KernelHw {
 #if PIANO_DPU_IOSURFACE_CACHE_MODE
     const Cookie *c = static_cast<Cookie *>(cookie);
     const auto *surface = c->surface->metaCast("IOSurface");
-    return surface ? ioSurfaceCacheMode(reinterpret_cast<const IOSurface *>(surface)) : 0;
+    if (surface) return ioSurfaceCacheMode(reinterpret_cast<const IOSurface *>(surface));
+    // Companion UBWC4 backing passes the companion IOMemoryDescriptor itself as both surface and memory;
+    // cleanSlotForFlip() immediately validates every page's live VM_WIMG_WCOMB attribute via surfaceAttributes().
+    if (c->surface == c->memory && c->memory) return flip::kSurfaceWriteCombined;
+    return 0;
 #else
     return 0;
 #endif

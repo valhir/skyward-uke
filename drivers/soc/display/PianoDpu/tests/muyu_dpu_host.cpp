@@ -655,10 +655,12 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[dma0 + kOutXy] == ((100u << 16) | 1580u));
   CHECK(m.mmio[dma0 + kSrc0Addr] == smmu::cursorSlotIova(0));
   CHECK(m.mmio[dma0 + kSrcFormat] == flip::kCursorFormatBgra);
+  CHECK(m.mmio[dma0 + kOpMode] == flip::kOpModePeOverride);
   CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 44u));
   CHECK(m.mmio[dma1 + kSrcXy] == 20u);
   CHECK(m.mmio[dma1 + kOutXy] == ((100u << 16) | 0u));
   CHECK(m.mmio[dma1 + kSrc0Addr] == smmu::cursorSlotIova(0));
+  CHECK(m.mmio[dma1 + kOpMode] == flip::kOpModePeOverride);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] == flip::kLmBlendOpPremul);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == flip::kLmConstAlphaFull);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x3u);
@@ -758,6 +760,33 @@ static void testHwCursorAndUbwc4() {
   f.watch();
   CHECK(f.state == flip::State::failed && !f.smmuOn);
   CHECK(f.slots.used() == 0 && f.cursorSlots.used() == 0);
+
+  // checkSurface overflow & dimension guard: huge r.width / r.height must be rejected before 64-bit byte math.
+  {
+    PianoDpuFlipRequest bad{};
+    bad.size = sizeof(bad);
+    bad.version = kPianoDpuFlipVersion;
+    bad.format = flip::kFourccBgra;
+    bad.planes = 2;
+    bad.width = kPanelWidth;
+    bad.height = 0x1000000000000000ull;
+    bad.sourceWidth = kPanelWidth;
+    bad.sourceHeight = kPanelHeight;
+    bad.rowBytes = 12800u;
+    bad.metaRowBytes = 256u;
+    bad.offset = 0x24000u;
+    bad.metaOffset = 0u;
+    bad.flags = kPianoDpuFlipFlagUbwc4;
+    CHECK(flip::checkSurface(bad, true).result == kPianoDpuFlipSize);
+
+    bad.flags = 0;
+    bad.planes = 1;
+    CHECK(flip::checkSurface(bad, true).result == kPianoDpuFlipSize);
+
+    bad.height = kPanelHeight;
+    bad.width = 9000u;
+    CHECK(flip::checkSurface(bad, true).result == kPianoDpuFlipSize);
+  }
 }
 
 static void testDmaSplashSpareCursor() {

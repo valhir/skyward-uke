@@ -681,6 +681,18 @@ private:
     IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
     gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
     void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
+    static constexpr unsigned kAnchorCacheSlots = 4;
+    struct AnchorPaSlot {
+        IOSurface *surface = nullptr;
+        IOMemoryDescriptor *memory = nullptr;
+        uint64_t length = 0;
+        uint64_t anchorPa = 0;
+        uint64_t seq = 0;
+    };
+    AnchorPaSlot fAnchorCache[kAnchorCacheSlots]{};
+    uint64_t fAnchorCacheSeq = 0;
+    uint64_t lookupOrWireAnchorPa(IOSurface *surface, IOMemoryDescriptor *memory);
+    void clearAnchorCache();
     struct CursorFlipInfo {
         IOSurface *surface = nullptr;
         gopcompose::Overlay overlay{};
@@ -2750,6 +2762,66 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
     fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
 }
 
+uint64_t NativeGopDisplay::lookupOrWireAnchorPa(IOSurface *surface, IOMemoryDescriptor *memory)
+{
+    if (!surface || !memory)
+        return 0;
+    const uint64_t memLen = static_cast<uint64_t>(memory->getLength());
+    unsigned empty = kAnchorCacheSlots;
+    unsigned oldest = 0;
+    uint64_t oldestSeq = UINT64_MAX;
+    for (unsigned i = 0; i < kAnchorCacheSlots; ++i) {
+        AnchorPaSlot &slot = fAnchorCache[i];
+        if (slot.surface == surface && slot.memory == memory && slot.length == memLen && slot.anchorPa) {
+            slot.seq = ++fAnchorCacheSeq;
+            return slot.anchorPa;
+        }
+        if (!slot.surface && empty == kAnchorCacheSlots)
+            empty = i;
+        else if (slot.surface && slot.seq < oldestSeq) {
+            oldestSeq = slot.seq;
+            oldest = i;
+        }
+    }
+    uint64_t anchorPa = 0;
+    const PianoPrepared ubwcPrep = pianoPrepareSurface(
+        [memory](bool readOnly) {
+            return memory->prepare(readOnly ? kIODirectionOut : kIODirectionNone) == kIOReturnSuccess;
+        });
+    if (ubwcPrep != pianoPrepareNone) {
+        IOByteCount segLen = 0;
+        anchorPa = memory->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+        memory->complete();
+    }
+    if (!anchorPa)
+        return 0;
+    const unsigned target = (empty < kAnchorCacheSlots) ? empty : oldest;
+    AnchorPaSlot &dst = fAnchorCache[target];
+    if (dst.surface)
+        reinterpret_cast<OSObject *>(dst.surface)->release();
+    if (dst.memory)
+        dst.memory->release();
+    reinterpret_cast<OSObject *>(surface)->retain();
+    memory->retain();
+    dst.surface = surface;
+    dst.memory = memory;
+    dst.length = memLen;
+    dst.anchorPa = anchorPa;
+    dst.seq = ++fAnchorCacheSeq;
+    return anchorPa;
+}
+
+void NativeGopDisplay::clearAnchorCache()
+{
+    for (unsigned i = 0; i < kAnchorCacheSlots; ++i) {
+        if (fAnchorCache[i].surface)
+            reinterpret_cast<OSObject *>(fAnchorCache[i].surface)->release();
+        if (fAnchorCache[i].memory)
+            fAnchorCache[i].memory->release();
+        fAnchorCache[i] = AnchorPaSlot{};
+    }
+}
+
 // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
 // hardware latched it. PianoDpu's service is looked up once a second until found (it registers only with piano-dpu=2).
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete,
@@ -2823,32 +2895,28 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
         }
         request->format = layout.format;
         request->planes = planes;
-        if (!ubwc && fGpuUbwcSymbol && surfaceMem &&
-            (__atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0 || fFlipUbwc) &&
+        if (!ubwc && fGpuUbwcSymbol && surfaceMem && fFlipUbwc &&
+            __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0 &&
             (format == gopcompose::kFormatBGRALossless || format == gopcompose::kFormatBGRA)) {
             IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
             if (!gpu && ensureGpu(true))
                 gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
             if (gpu) {
-                uint64_t anchorPa = 0;
-                const PianoPrepared ubwcPrep = pianoPrepareSurface(
-                    [surfaceMem](bool readOnly) {
-                        return surfaceMem->prepare(readOnly ? kIODirectionOut : kIODirectionNone) == kIOReturnSuccess;
-                    });
-                if (ubwcPrep != pianoPrepareNone) {
-                    IOByteCount segLen = 0;
-                    anchorPa = surfaceMem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-                    surfaceMem->complete();
-                }
+                const uint64_t anchorPa = lookupOrWireAnchorPa(surface, surfaceMem);
                 if (anchorPa) {
                     MuyuGpuUbwcQuery q{};
                     q.anchorPa = anchorPa;
                     if (gpu->callPlatformFunction(fGpuUbwcSymbol, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
                         q.found) {
-                        const bool alignOk = (q.pixelOffset % 4096u) == 0 &&
+                        const uint64_t alignedH = request->height <= 8192u ? ((request->height + 15u) & ~15ull) : 0ull;
+                        const uint64_t expectedDataBytes = alignedH ? (((uint64_t(q.pixelPitch) * alignedH) + 4095ull) & ~4095ull) : 0ull;
+                        const bool alignOk = alignedH != 0 &&
+                                             (q.pixelOffset % 4096u) == 0 &&
                                              q.pixelPitch >= 256u && (q.pixelPitch % 256u) == 0 && q.pixelPitch <= 0xffffu &&
                                              q.flagPitch >= 64u && (q.flagPitch % 64u) == 0 && q.flagPitch <= 0xffffu &&
-                                             q.totalBytes > q.pixelOffset;
+                                             q.totalBytes > q.pixelOffset &&
+                                             expectedDataBytes <= uint64_t(q.totalBytes) - q.pixelOffset &&
+                                             (request->rowBytes == 0 || q.pixelPitch == request->rowBytes);
                         IOMemoryDescriptor *compMd = q.companion
                             ? OSDynamicCast(IOMemoryDescriptor, static_cast<OSObject *>(q.companion))
                             : nullptr;
@@ -2901,6 +2969,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
                     GOPLOG("hw-cursor layout refused: %llux%llu fmt %#x planes %u row %llu off %llu\n",
                            ioSurfaceWidth(cursor->surface), ioSurfaceHeight(cursor->surface), cFmt, cPlanes,
                            ioSurfaceBytesPerRow(cursor->surface), ioSurfaceBaseOffset(cursor->surface));
+                if (ubwcCompanion)
+                    ubwcCompanion->release();
                 return false;
             }
             fCursorFlipRequests++;
@@ -2928,6 +2998,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
             GOPLOG("flip '&BGA' UBWC4: data off %llu row %llu, meta off %llu row %u -> 'BGRA' request\n",
                    request->offset, request->rowBytes, request->metaOffset, request->metaRowBytes);
         }
+    } else {
+        clearAnchorCache();
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kPianoDpuFlipProducerComplete) : nullptr;
     const IOReturn flipCallSt = fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr);
@@ -2937,6 +3009,17 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
         return false;
     static unsigned refusals;
     if (surface && request->result != kPianoDpuFlipShown) {
+        const bool fatalDpu = request->result == kPianoDpuFlipUbwc ||
+                              request->result == kPianoDpuFlipFault ||
+                              request->result == kPianoDpuFlipUnderrun ||
+                              request->result == kPianoDpuFlipLatch ||
+                              (ubwc && request->result == kPianoDpuFlipOff);
+        if (fatalDpu) {
+            clearAnchorCache();
+            if (__atomic_exchange_n(&gOpd2404DpuUbwcScanout, 0, __ATOMIC_ACQ_REL) != 0)
+                GOPLOG("PianoDpu reverted (%s): disabled machdep.opd2404_dpu_ubwc_scanout -> 0\n",
+                       pianoDpuFlipResultName(request->result));
+        }
         const bool curReq = (request->flags & kPianoDpuFlipFlagCursorPresent) != 0;
         if (curReq) fHwCursorRefusals++;
         if (refusals++ < 8)
@@ -3877,6 +3960,7 @@ void NativeGopDisplay::stopCopies()
     if (left)
         releaseJob(job);
     setFlippedSurface(nullptr, {});
+    clearAnchorCache();
     IOLockFree(fCopyLock);
     fCopyLock = nullptr;
     stopPool();

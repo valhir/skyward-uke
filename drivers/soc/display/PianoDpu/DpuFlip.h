@@ -67,6 +67,7 @@ constexpr uint32_t kLmBlendOpPremul = 0x00000600u;    // fg * 1.0 + bg * (1 - fg
 constexpr uint32_t kLmConstAlphaFull = 0x00ff00ffu;   // fg_const=0xff, bg_const=0xff
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
 constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_MDP_OP_BWC_EN
+constexpr uint32_t kOpModePeOverride = 1u << 31;      // SSPP_SRC_OP_MODE MDSS_MDP_OP_PE_OVERRIDE
 constexpr uint32_t kFetchConfigReset = 0x00000087u;   // DPU_FETCH_CONFIG_RESET_VALUE
 constexpr uint32_t kUbwcErrorClear = 1u << 31;        // SSPP_UBWC_ERROR_STATUS clear bit
 constexpr uint32_t kCtlFlushSelfBit = 1u << 17;       // CTL_FLUSH bit for CTL staging/active registers
@@ -324,7 +325,8 @@ inline Need checkSurface(const PianoDpuFlipRequest &r, bool ubwcEnabled = false)
   if (isUbwc) {
     if (!ubwcEnabled || r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
     else if (r.planes != 2) n.result = kPianoDpuFlipPlanes;
-    else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height)
+    else if (!w || !h || w > 8192 || h > 8192 || r.width > 8192 || r.height > 8192 ||
+             uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height)
       n.result = kPianoDpuFlipSize;
     else {
       const uint64_t minRow = alignUp64(r.width * 4, 256);
@@ -348,7 +350,8 @@ inline Need checkSurface(const PianoDpuFlipRequest &r, bool ubwcEnabled = false)
   }
   if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
-  else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kPianoDpuFlipSize;
+  else if (!w || !h || w > 8192 || h > 8192 || r.width > 8192 || r.height > 8192 ||
+           uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kPianoDpuFlipSize;
   else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kPianoDpuFlipAlign;
   if (n.result != kPianoDpuFlipShown) return n;
@@ -730,7 +733,7 @@ class Flipper {
           hw.wr(pb + kYStride0, ct.stride & 0xffffu);
           hw.wr(pb + kSrcFormat, kCursorFormatBgra);
           hw.wr(pb + kUnpack, kCursorUnpackBgra);
-          hw.wr(pb + kOpMode, 0u);
+          hw.wr(pb + kOpMode, kOpModePeOverride);
           hw.wr(pb + kUbwcStatic, 0u);
           hw.wr(pb + kMultirect, 0u);
           hw.wr(pb + kFetchConfig, path.refFetchConfig);

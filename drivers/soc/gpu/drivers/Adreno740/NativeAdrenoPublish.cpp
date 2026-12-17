@@ -212,7 +212,7 @@ struct Published {
     const NativeAdrenoAbiDeviceInfo *info=nullptr;
     IOLock *lock=nullptr;
     IOLock *marker_lock=nullptr;   /* serializes concurrent diagnostic marker streams (0x8000 / 0x7000) without contending on g.lock */
-    IOLock *ubwc_lock=nullptr;     /* leaf lock for PA-keyed UBWC scanout registry (never acquired inside g.lock) */
+    IOLock *ubwc_lock=nullptr;     /* leaf lock for PA-keyed UBWC scanout registry (lock order: g.lock -> ubwc_lock; never acquire g.lock while holding ubwc_lock) */
     IOService *service=nullptr;
     NativeAdrenoGpuContext *context=nullptr;
     bool rows[4]{};   /* the board log's client rows (NativeAdrenoUserClient::setStatsSlot): 0 the render server, 1..3 the next processes */
