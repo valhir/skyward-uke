@@ -14,6 +14,7 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "DisplayHold.h"
+#include "MuyuGpuUbwc.h"
 #include "MuyuRpmhCmdDb.h"
 #include "MuyuThermalGuard.h"
 
@@ -1090,6 +1091,13 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
                                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3)), res);
         }
         return kIOReturnBadArgument;
+    }
+    if (functionName && functionName->isEqualTo("muyu-gpu-ubwc")) {
+        auto *q = static_cast<MuyuGpuUbwcQuery *>(param1);
+        if (!q)
+            return kIOReturnBadArgument;
+        (void)native_adreno_ubwc_lookup(q->anchorPa, q);
+        return kIOReturnSuccess;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }

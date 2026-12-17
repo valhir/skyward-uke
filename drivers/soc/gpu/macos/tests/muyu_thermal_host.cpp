@@ -233,10 +233,10 @@ int main() {
         in.compositorBusy = true;
         CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
 
-        // Thermal caps still clamp interactive boost cleanly (Band 1 65/70/55, Band 2 58/48/40)
+        // Thermal caps still clamp interactive boost cleanly (Band 1 58/65/64, Band 2 58/48/40)
         SmartCpuGovInput ramBootIn{95, 85, 95, 15, true, false, true, {}};
         CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, uncapped), 65, 95, 95));
-        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{65, 70, 55}}), 65, 70, 55));
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 65, 64}}), 58, 65, 64));
         CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 48, 40}}), 58, 48, 40));
     }
 
@@ -322,14 +322,18 @@ int main() {
         auto caps = smooth.update(mk(845, 600), hard.update(mk(845, 600), 85));
         CHECK(smooth.band == 0 && eq(caps, 85, 85, 85));
 
-        // 85.5 C -> Band 1 trims 65/70/55%, GPU uncapped
+        // 85.5 C -> Band 1 trims 58/65/64% (dom2 knee raised to 64%, dom0 <= 58%, dom1 <= 65%), GPU uncapped
         auto hd = hard.update(mk(855, 620), 85);
         caps = smooth.update(mk(855, 620), hd);
-        CHECK(smooth.band == 1 && hd.gpuCapLevel == 0 && eq(caps, 65, 70, 55));
+        CHECK(smooth.band == 1 && hd.gpuCapLevel == 0 && eq(caps, 58, 65, 64));
 
         // 82.5 C jitter -> stays Band 1 (exit <= 81.0 C)
         caps = smooth.update(mk(825, 620), hard.update(mk(825, 620), 85));
-        CHECK(smooth.band == 1 && eq(caps, 65, 70, 55));
+        CHECK(smooth.band == 1 && eq(caps, 58, 65, 64));
+
+        // Interactive WindowServer / touch in Band 1 gets dom2=64% while dom0<=58%, dom1<=65%
+        SmartCpuGovInput band1Interactive{80, 70, 72, 15, true, false, true, {}};
+        CHECK(eq(computeSmartDomainCpuPcts(band1Interactive, caps), 58, 65, 64));
 
         // 89.5 C -> Band 2 trims 58/48/40% (dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 @ 704 mV)
         hd = hard.update(mk(895, 650), 85);
@@ -347,7 +351,7 @@ int main() {
         CHECK(smooth.band == 2 && hd.stage == 0 && eq(caps, 58, 48, 40));
         hd = hard.update(mk(805, 580), 85);
         caps = smooth.update(mk(805, 580), hd);
-        CHECK(smooth.band == 1 && hd.stage == 0 && eq(caps, 65, 70, 55));
+        CHECK(smooth.band == 1 && hd.stage == 0 && eq(caps, 58, 65, 64));
         hd = hard.update(mk(805, 580), 85);
         caps = smooth.update(mk(805, 580), hd);
         CHECK(smooth.band == 0 && hd.stage == 0 && eq(caps, 85, 85, 85));

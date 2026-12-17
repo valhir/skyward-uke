@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #include <IOKit/IOUserClient.h>
 #include <string.h>
+#include "MuyuGpuUbwc.h"
 #include <kern/clock.h>
 #include <kern/thread.h>
 extern "C" kern_return_t clear_wait(thread_t thread, wait_result_t result);
@@ -211,6 +212,7 @@ struct Published {
     const NativeAdrenoAbiDeviceInfo *info=nullptr;
     IOLock *lock=nullptr;
     IOLock *marker_lock=nullptr;   /* serializes concurrent diagnostic marker streams (0x8000 / 0x7000) without contending on g.lock */
+    IOLock *ubwc_lock=nullptr;     /* leaf lock for PA-keyed UBWC scanout registry (never acquired inside g.lock) */
     IOService *service=nullptr;
     NativeAdrenoGpuContext *context=nullptr;
     bool rows[4]{};   /* the board log's client rows (NativeAdrenoUserClient::setStatsSlot): 0 the render server, 1..3 the next processes */
@@ -843,13 +845,17 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
         const NativeAdrenoAbiMetadata *meta=static_cast<const NativeAdrenoAbiMetadata *>(input);
-        /* The raw test's line and the Turnip phase's line ("T ..." result or "W ..." watchdog sample) are kept apart, so neither hides the other. */
-        const bool turnip=meta->bytes>=2 && (meta->text[0]=='T' || meta->text[0]=='W') && meta->text[1]==' ';
-        char *line=turnip?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
-        uint32_t n=meta->bytes<sizeof(native_adreno_metal_diag.report)-1?meta->bytes:uint32_t(sizeof(native_adreno_metal_diag.report)-1);
-        memset(line,0,sizeof(native_adreno_metal_diag.report));
-        memcpy(line,meta->text,n);
-        native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;
+        const bool isUbwcMeta=meta->bytes>=4 &&
+            (!memcmp(meta->text,"DPUQ",4) || !memcmp(meta->text,"UBWC",4) || !memcmp(meta->text,"UBWI",4));
+        if(!isUbwcMeta) {
+            /* The raw test's line and the Turnip phase's line ("T ..." result or "W ..." watchdog sample) are kept apart, so neither hides the other. */
+            const bool turnip=meta->bytes>=2 && (meta->text[0]=='T' || meta->text[0]=='W') && meta->text[1]==' ';
+            char *line=turnip?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
+            uint32_t n=meta->bytes<sizeof(native_adreno_metal_diag.report)-1?meta->bytes:uint32_t(sizeof(native_adreno_metal_diag.report)-1);
+            memset(line,0,sizeof(native_adreno_metal_diag.report));
+            memcpy(line,meta->text,n);
+            native_adreno_metal_diag.reports=native_adreno_metal_diag.reports+1;
+        }
     }
     /* A call that is still running when the boot page is photographed shows as inflight = its method number + 1 (0 = none), so a hang in the
      * kernel is attributable to one ABI method. */
@@ -1835,9 +1841,11 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         nanoseconds_to_absolutetime(10000000000ull,&g.reportInterval);
     g.lock=IOLockAlloc();
     g.marker_lock=IOLockAlloc();
+    g.ubwc_lock=IOLockAlloc();
     NativeAdrenoGpuPublished *service=new NativeAdrenoGpuPublished;
-    if(!g.lock || !g.marker_lock || !service || !service->init() || !service->attach(IOService::getPlatform())) {
+    if(!g.lock || !g.marker_lock || !g.ubwc_lock || !service || !service->init() || !service->attach(IOService::getPlatform())) {
         if(service)service->release();
+        if(g.ubwc_lock) {IOLockFree(g.ubwc_lock);g.ubwc_lock=nullptr;}
         if(g.marker_lock) {IOLockFree(g.marker_lock);g.marker_lock=nullptr;}
         if(g.lock) {IOLockFree(g.lock);g.lock=nullptr;}
         return kIOReturnNoMemory;
@@ -1999,4 +2007,109 @@ extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed)
 extern "C" IOService *native_adreno_published_service()
 {
     return g.service;
+}
+
+namespace {
+constexpr size_t kUbwcSlots=64;
+struct UbwcSlot {
+    bool valid=false;
+    uint64_t anchorPa=0;
+    uint64_t companionPa=0;
+    IOMemoryDescriptor *companion=nullptr;
+    uint32_t pixelOffset=0;
+    uint32_t pixelPitch=0;
+    uint32_t flagPitch=0;
+    uint32_t totalBytes=0;
+    uint64_t seq=0;
+};
+UbwcSlot gUbwcSlots[kUbwcSlots];
+uint64_t gUbwcSeq=0;
+
+IOReturn ubwcRegisterSlot(uint64_t anchor_pa,IOMemoryDescriptor *companion_md,uint64_t companion_pa,
+    uint32_t pixel_offset,uint32_t pixel_pitch,uint32_t flag_pitch,uint32_t total_bytes)
+{
+    if(!anchor_pa || !g.ubwc_lock)return kIOReturnBadArgument;
+    if(companion_md)companion_md->retain();
+    IOMemoryDescriptor *displaced=nullptr;
+    IOLockLock(g.ubwc_lock);
+    size_t target=kUbwcSlots;
+    size_t empty=kUbwcSlots;
+    size_t oldest=0;
+    uint64_t oldestSeq=UINT64_MAX;
+    for(size_t i=0;i<kUbwcSlots;++i) {
+        if(gUbwcSlots[i].valid) {
+            if(gUbwcSlots[i].anchorPa==anchor_pa) {target=i;break;}
+            if(gUbwcSlots[i].seq<oldestSeq) {oldestSeq=gUbwcSlots[i].seq;oldest=i;}
+        } else if(empty==kUbwcSlots) {
+            empty=i;
+        }
+    }
+    if(target==kUbwcSlots)target=(empty<kUbwcSlots)?empty:oldest;
+    if(gUbwcSlots[target].valid && gUbwcSlots[target].companion)
+        displaced=gUbwcSlots[target].companion;
+    gUbwcSlots[target].valid=true;
+    gUbwcSlots[target].anchorPa=anchor_pa;
+    gUbwcSlots[target].companionPa=companion_pa;
+    gUbwcSlots[target].companion=companion_md;
+    gUbwcSlots[target].pixelOffset=pixel_offset;
+    gUbwcSlots[target].pixelPitch=pixel_pitch;
+    gUbwcSlots[target].flagPitch=flag_pitch;
+    gUbwcSlots[target].totalBytes=total_bytes;
+    gUbwcSlots[target].seq=++gUbwcSeq;
+    IOLockUnlock(g.ubwc_lock);
+    if(displaced)displaced->release();
+    return kIOReturnSuccess;
+}
+}  // namespace
+
+extern "C" IOReturn native_adreno_ubwc_register_companion(uint64_t anchor_pa,void *companion_md,uint64_t companion_pa,
+    uint32_t pixel_offset,uint32_t pixel_pitch,uint32_t flag_pitch,uint32_t total_bytes)
+{
+    IOMemoryDescriptor *md=OSDynamicCast(IOMemoryDescriptor,static_cast<OSObject *>(companion_md));
+    if(!md || !companion_pa)return kIOReturnBadArgument;
+    return ubwcRegisterSlot(anchor_pa,md,companion_pa,pixel_offset,pixel_pitch,flag_pitch,total_bytes);
+}
+extern "C" IOReturn native_adreno_ubwc_register_inplace(uint64_t anchor_pa,
+    uint32_t pixel_offset,uint32_t pixel_pitch,uint32_t flag_pitch,uint32_t total_bytes)
+{
+    return ubwcRegisterSlot(anchor_pa,nullptr,0,pixel_offset,pixel_pitch,flag_pitch,total_bytes);
+}
+extern "C" void native_adreno_ubwc_forget_pa(uint64_t pa)
+{
+    if(!pa || !g.ubwc_lock)return;
+    IOMemoryDescriptor *toRelease[kUbwcSlots];
+    size_t releaseCount=0;
+    IOLockLock(g.ubwc_lock);
+    for(size_t i=0;i<kUbwcSlots;++i) {
+        if(!gUbwcSlots[i].valid)continue;
+        if(gUbwcSlots[i].anchorPa==pa || (gUbwcSlots[i].companion && gUbwcSlots[i].companionPa==pa)) {
+            if(gUbwcSlots[i].companion)toRelease[releaseCount++]=gUbwcSlots[i].companion;
+            gUbwcSlots[i]=UbwcSlot{};
+        }
+    }
+    IOLockUnlock(g.ubwc_lock);
+    for(size_t i=0;i<releaseCount;++i)toRelease[i]->release();
+}
+extern "C" bool native_adreno_ubwc_lookup(uint64_t anchor_pa,struct MuyuGpuUbwcQuery *out)
+{
+    if(!out)return false;
+    *out=MuyuGpuUbwcQuery{};
+    out->anchorPa=anchor_pa;
+    if(!anchor_pa || !g.ubwc_lock)return false;
+    IOLockLock(g.ubwc_lock);
+    for(size_t i=0;i<kUbwcSlots;++i) {
+        if(gUbwcSlots[i].valid && gUbwcSlots[i].anchorPa==anchor_pa) {
+            out->found=true;
+            out->companion=gUbwcSlots[i].companion;
+            if(gUbwcSlots[i].companion)gUbwcSlots[i].companion->retain();
+            out->pixelOffset=gUbwcSlots[i].pixelOffset;
+            out->pixelPitch=gUbwcSlots[i].pixelPitch;
+            out->flagPitch=gUbwcSlots[i].flagPitch;
+            out->totalBytes=gUbwcSlots[i].totalBytes;
+            gUbwcSlots[i].seq=++gUbwcSeq;
+            break;
+        }
+    }
+    IOLockUnlock(g.ubwc_lock);
+    return out->found;
 }

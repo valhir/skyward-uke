@@ -299,7 +299,7 @@ struct SmoothThermalState {
 
     static inline CpuEpssTargets capsForBand(uint32_t b) {
         switch (b) {
-            case 1u:  return CpuEpssTargets{{65u, 70u, 55u}}; // gentle first step (E <= 704 mV cliff, P @ 2074 MHz 800 mV sweet spot, X tapered)
+            case 1u:  return CpuEpssTargets{{58u, 65u, 64u}}; // dom0 <= 58% (676 mV), dom1 <= 65%, Prime-X4 interactive knee up to 64%
             case 2u:  return CpuEpssTargets{{58u, 48u, 40u}}; // dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 (1594 MHz < 800 mV), dom2 -> idx 6 (1325 MHz)
             case 3u:  return CpuEpssTargets{{43u, 37u, 30u}}; // dom0 -> idx 6, dom1 -> idx 7 (1402 MHz), dom2 -> idx 5 (1210 MHz)
             default:  return CpuEpssTargets{{100u, 100u, 100u}};

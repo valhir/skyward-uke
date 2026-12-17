@@ -8,6 +8,7 @@
 #include "NativeAdrenoSubmit.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoVm.h"
+#include "MuyuGpuUbwc.h"
 #include <sys/resource_private.h>
 
 #include <cstdint>
@@ -50,6 +51,72 @@ extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_import_rw_coherent;
 extern volatile uint32_t native_adreno_smmu_observe_diag[12];
+
+struct HostUbwcSlot {
+    uint64_t anchor_pa = 0;
+    uint64_t companion_pa = 0;
+    void *companion = nullptr;
+    uint32_t pixel_offset = 0;
+    uint32_t pixel_pitch = 0;
+    uint32_t flag_pitch = 0;
+    uint32_t total_bytes = 0;
+};
+static std::vector<HostUbwcSlot> gHostUbwcSlots;
+
+IOReturn native_adreno_ubwc_register_companion(uint64_t anchor_pa, void *companion_md, uint64_t companion_pa,
+                                               uint32_t pixel_offset, uint32_t pixel_pitch,
+                                               uint32_t flag_pitch, uint32_t total_bytes) {
+    if (!anchor_pa || !companion_md || !companion_pa) return kIOReturnBadArgument;
+    for (auto &s : gHostUbwcSlots) {
+        if (s.anchor_pa == anchor_pa) {
+            s = {anchor_pa, companion_pa, companion_md, pixel_offset, pixel_pitch, flag_pitch, total_bytes};
+            return kIOReturnSuccess;
+        }
+    }
+    gHostUbwcSlots.push_back({anchor_pa, companion_pa, companion_md, pixel_offset, pixel_pitch, flag_pitch, total_bytes});
+    return kIOReturnSuccess;
+}
+IOReturn native_adreno_ubwc_register_inplace(uint64_t anchor_pa,
+                                             uint32_t pixel_offset, uint32_t pixel_pitch,
+                                             uint32_t flag_pitch, uint32_t total_bytes) {
+    if (!anchor_pa) return kIOReturnBadArgument;
+    for (auto &s : gHostUbwcSlots) {
+        if (s.anchor_pa == anchor_pa) {
+            s = {anchor_pa, 0, nullptr, pixel_offset, pixel_pitch, flag_pitch, total_bytes};
+            return kIOReturnSuccess;
+        }
+    }
+    gHostUbwcSlots.push_back({anchor_pa, 0, nullptr, pixel_offset, pixel_pitch, flag_pitch, total_bytes});
+    return kIOReturnSuccess;
+}
+void native_adreno_ubwc_forget_pa(uint64_t pa) {
+    if (!pa) return;
+    for (size_t i = 0; i < gHostUbwcSlots.size();) {
+        if (gHostUbwcSlots[i].anchor_pa == pa ||
+            (gHostUbwcSlots[i].companion != nullptr && gHostUbwcSlots[i].companion_pa == pa)) {
+            gHostUbwcSlots.erase(gHostUbwcSlots.begin() + i);
+        } else {
+            ++i;
+        }
+    }
+}
+bool native_adreno_ubwc_lookup(uint64_t anchor_pa, struct MuyuGpuUbwcQuery *out) {
+    if (!out) return false;
+    *out = MuyuGpuUbwcQuery{};
+    out->anchorPa = anchor_pa;
+    for (const auto &s : gHostUbwcSlots) {
+        if (s.anchor_pa == anchor_pa) {
+            out->found = true;
+            out->companion = s.companion;
+            out->pixelOffset = s.pixel_offset;
+            out->pixelPitch = s.pixel_pitch;
+            out->flagPitch = s.flag_pitch;
+            out->totalBytes = s.total_bytes;
+            return true;
+        }
+    }
+    return false;
+}
 }
 void NativeAdrenoNotePhase(unsigned, size_t) {}
 IOReturn NativeAdrenoMaintainOwnedPages(void *, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
@@ -910,6 +977,119 @@ void testUnlockedTwoPhaseRetireFixB() {
     native_adreno_io_coherent = saved_io;
 }
 
+static void writeLe32(uint8_t *p, uint32_t v) {
+    p[0] = uint8_t(v & 0xffu);
+    p[1] = uint8_t((v >> 8) & 0xffu);
+    p[2] = uint8_t((v >> 16) & 0xffu);
+    p[3] = uint8_t((v >> 24) & 0xffu);
+}
+static void writeLe64(uint8_t *p, uint64_t v) {
+    writeLe32(p, uint32_t(v & 0xffffffffu));
+    writeLe32(p + 4, uint32_t(v >> 32));
+}
+
+void testUbwcScanoutMetadata() {
+    gHostUbwcSlots.clear();
+    EnvFixture env;
+    CHECK(env.init(false));
+
+    NativeAdrenoUserClient uc;
+    CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+
+    // Import anchor (3200x2136 tight) & companion (UBWC4 padded 27,582,464 B aligned to 4K = 27,582,464) + oversized inplace
+    const uint32_t ubwcOffset = 139264u;
+    const uint32_t ubwcPitch = 12800u;
+    const uint32_t ubwcFlagPitch = 256u;
+    const uint32_t ubwcTotal = 27582464u;
+
+    NativeAdrenoAbiBoImport anchor_req{0x60000000ull, 27340800u};
+    NativeAdrenoAbiBoAllocReply anchor_rep{};
+    CHECK(uc.importBo(&anchor_req, reinterpret_cast<void *>(0x1), &anchor_rep) == kIOReturnSuccess);
+    NativeAdrenoAbiBoImport comp_req{0x62000000ull, ubwcTotal};
+    NativeAdrenoAbiBoAllocReply comp_rep{};
+    CHECK(uc.importBo(&comp_req, reinterpret_cast<void *>(0x1), &comp_rep) == kIOReturnSuccess);
+
+    // 1. DPUQ on imported anchor succeeds; wrong length or un-imported BO fails.
+    NativeAdrenoAbiMetadata meta{};
+    meta.handle = anchor_rep.handle;
+    meta.bytes = 4;
+    std::memcpy(meta.text, "DPUQ", 4);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+
+    meta.bytes = 5;
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnBadArgument);
+
+    NativeAdrenoAbiBoAlloc owned_req{8192, 12, 0};
+    NativeAdrenoAbiBoAllocReply owned_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoAlloc, &owned_req, sizeof(owned_req), &owned_rep, sizeof(owned_rep), &env.rclock) == kIOReturnSuccess);
+    meta.handle = owned_rep.handle;
+    meta.bytes = 4;
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnBadArgument);
+
+    // 2. UBWC (28 B) registers companion by anchor PA.
+    meta = {};
+    meta.handle = anchor_rep.handle;
+    meta.bytes = 28;
+    std::memcpy(meta.text, "UBWC", 4);
+    writeLe64(reinterpret_cast<uint8_t *>(meta.text) + 4, comp_rep.handle);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 12, ubwcOffset);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 16, ubwcPitch);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 20, ubwcFlagPitch);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 24, ubwcTotal);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+
+    const uint64_t anchorPa = uc.memoryOf(anchor_rep.handle)->spans()[0].physical;
+    MuyuGpuUbwcQuery q{};
+    CHECK(native_adreno_ubwc_lookup(anchorPa, &q));
+    CHECK(q.found && q.companion != nullptr && q.pixelOffset == ubwcOffset && q.pixelPitch == ubwcPitch &&
+          q.flagPitch == ubwcFlagPitch && q.totalBytes == ubwcTotal);
+
+    // 3. Reject bad alignment (non-256-aligned pixel pitch) and oversized totalBytes.
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 16, 12864u);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnBadArgument);
+
+    // 4. Freeing companion BO forgets the PA pairing!
+    NativeAdrenoAbiBoFree free_comp{comp_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_comp, sizeof(free_comp), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    CHECK(!native_adreno_ubwc_lookup(anchorPa, &q));
+
+    // 5. UBWI (20 B) via 4096-byte link_scanout_address probe: freeing the 4096 B probe BO keeps PA entry;
+    //    freeing a full-size BO forgets the PA entry.
+    NativeAdrenoAbiBoImport probe_req{0x64000000ull, 4096u};
+    NativeAdrenoAbiBoAllocReply probe_rep{};
+    CHECK(uc.importBo(&probe_req, reinterpret_cast<void *>(0x1), &probe_rep) == kIOReturnSuccess);
+    meta = {};
+    meta.handle = probe_rep.handle;
+    meta.bytes = 20;
+    std::memcpy(meta.text, "UBWI", 4);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 4, ubwcOffset);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 8, ubwcPitch);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 12, ubwcFlagPitch);
+    writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 16, ubwcTotal);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    const uint64_t probePa = uc.memoryOf(probe_rep.handle)->spans()[0].physical;
+    NativeAdrenoAbiBoFree free_probe{probe_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_probe, sizeof(free_probe), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    CHECK(native_adreno_ubwc_lookup(probePa, &q));
+    CHECK(q.found && q.companion == nullptr && q.pixelOffset == ubwcOffset && q.totalBytes == ubwcTotal);
+
+    NativeAdrenoAbiBoImport inplace_req{0x65000000ull, ubwcTotal};
+    NativeAdrenoAbiBoAllocReply inplace_rep{};
+    CHECK(uc.importBo(&inplace_req, reinterpret_cast<void *>(0x1), &inplace_rep) == kIOReturnSuccess);
+    meta.handle = inplace_rep.handle;
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    const uint64_t inplacePa = uc.memoryOf(inplace_rep.handle)->spans()[0].physical;
+    CHECK(native_adreno_ubwc_lookup(inplacePa, &q));
+    CHECK(q.found && q.companion == nullptr && q.pixelOffset == ubwcOffset && q.totalBytes == ubwcTotal);
+
+    NativeAdrenoAbiBoFree free_inplace{inplace_rep.handle};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoFree, &free_inplace, sizeof(free_inplace), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    CHECK(!native_adreno_ubwc_lookup(inplacePa, &q));
+
+    CHECK(uc.releaseAll(&env.rclock, 1000) == kIOReturnSuccess);
+    gHostUbwcSlots.clear();
+}
+
 } // namespace
 
 int main() {
@@ -919,6 +1099,7 @@ int main() {
     testSmmuObserveRetryAndPhysIndex();
     testImportRwCoherentFixA();
     testUnlockedTwoPhaseRetireFixB();
+    testUbwcScanoutMetadata();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

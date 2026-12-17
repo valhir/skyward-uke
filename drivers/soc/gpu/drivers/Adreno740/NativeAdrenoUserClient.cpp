@@ -2,6 +2,7 @@
 #define NATIVE_GPU_TRACE_OPTIONAL
 #include "NativeGpuTrace.h"
 #include "NativeAdrenoUserClient.h"
+#include "MuyuGpuUbwc.h"
 #include <kern/task.h>
 #include <sys/resource_private.h>   /* PRIO_DARWIN_GPU_*: the process's GPU role, set by the system */
 extern "C" volatile uint32_t native_adreno_trace_stage;
@@ -418,10 +419,13 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         entry->mapped_state=false;entry->mapped=0;entry->iova=0;
     }
     const size_t bytes=entry->memory.bytes();
+    const uint64_t forgetPa=(entry->imported && bytes>4096u && entry->memory.spanCount()>0)
+        ?entry->memory.spans()[0].physical:0;
     const IOReturn release=
         (entry->imported && freed_imported_)?entry->memory.releaseImportedInto(freed_imported_):
         (freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release());
     if(release) {noteFreeRefused(entry->imported,entry->handle,release);return release;}
+    if(forgetPa)native_adreno_ubwc_forget_pa(forgetPa);
     if(!entry->imported) {
         owned_bytes_-=bytes<owned_bytes_?bytes:owned_bytes_;
         native_adreno_client_bytes[stats_slot_<4?stats_slot_:4][0]=(uint32_t)(owned_bytes_>>20);
@@ -914,6 +918,21 @@ IOReturn NativeAdrenoUserClient::closeQueue(const NativeAdrenoAbiQueue *request)
     queue={};
     return kIOReturnSuccess;
 }
+static inline uint32_t readU32Le(const uint8_t *p)
+{
+    return uint32_t(p[0]) | (uint32_t(p[1])<<8) | (uint32_t(p[2])<<16) | (uint32_t(p[3])<<24);
+}
+static inline uint64_t readU64Le(const uint8_t *p)
+{
+    return uint64_t(readU32Le(p)) | (uint64_t(readU32Le(p+4))<<32);
+}
+static bool validUbwcScanoutLayout(uint32_t pixelOffset,uint32_t pixelPitch,uint32_t flagPitch,uint32_t totalBytes)
+{
+    return pixelOffset!=0 && (pixelOffset%4096u)==0 &&
+           pixelPitch>=256u && (pixelPitch%256u)==0 && pixelPitch<=0xffffu &&
+           flagPitch>=64u && (flagPitch%64u)==0 && flagPitch<=0xffffu &&
+           totalBytes>pixelOffset;
+}
 IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *request)
 {
     if(!request)return kIOReturnBadArgument;
@@ -921,6 +940,58 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
+    if(request->bytes>=4) {
+        const uint8_t *p=reinterpret_cast<const uint8_t *>(request->text);
+        if(!memcmp(p,"DPUQ",4)) {
+            if(request->bytes!=4 || !entry->memory.imported() || !entry->memory.spanCount() ||
+               !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+            memcpy(entry->metadata,request->text,request->bytes);
+            entry->metadata_bytes=request->bytes;
+            return kIOReturnSuccess;
+        }
+        if(!memcmp(p,"UBWC",4)) {
+            if(request->bytes!=28 || !entry->memory.imported() || !entry->memory.spanCount() ||
+               !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+            const uint64_t compHandle=readU64Le(p+4);
+            const uint32_t pixelOffset=readU32Le(p+12);
+            const uint32_t pixelPitch=readU32Le(p+16);
+            const uint32_t flagPitch=readU32Le(p+20);
+            const uint32_t totalBytes=readU32Le(p+24);
+            if(!validUbwcScanoutLayout(pixelOffset,pixelPitch,flagPitch,totalBytes))return kIOReturnBadArgument;
+            Entry *comp=find(compHandle);
+            if(!comp || comp==entry || comp->unreleasable || !comp->memory.imported() ||
+               !comp->memory.spanCount() || !comp->memory.spans()[0].physical ||
+               !comp->memory.importedDescriptor() || comp->memory.bytes()<totalBytes)
+                return kIOReturnBadArgument;
+            const IOReturn st=native_adreno_ubwc_register_companion(
+                entry->memory.spans()[0].physical,
+                comp->memory.importedDescriptor(),
+                comp->memory.spans()[0].physical,
+                pixelOffset,pixelPitch,flagPitch,totalBytes);
+            if(st)return st;
+            memcpy(entry->metadata,request->text,request->bytes);
+            entry->metadata_bytes=request->bytes;
+            return kIOReturnSuccess;
+        }
+        if(!memcmp(p,"UBWI",4)) {
+            if(request->bytes!=20 || !entry->memory.imported() || !entry->memory.spanCount() ||
+               !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+            const uint32_t pixelOffset=readU32Le(p+4);
+            const uint32_t pixelPitch=readU32Le(p+8);
+            const uint32_t flagPitch=readU32Le(p+12);
+            const uint32_t totalBytes=readU32Le(p+16);
+            if(!validUbwcScanoutLayout(pixelOffset,pixelPitch,flagPitch,totalBytes) ||
+               (entry->memory.bytes()>4096u && entry->memory.bytes()<totalBytes))
+                return kIOReturnBadArgument;
+            const IOReturn st=native_adreno_ubwc_register_inplace(
+                entry->memory.spans()[0].physical,
+                pixelOffset,pixelPitch,flagPitch,totalBytes);
+            if(st)return st;
+            memcpy(entry->metadata,request->text,request->bytes);
+            entry->metadata_bytes=request->bytes;
+            return kIOReturnSuccess;
+        }
+    }
     if(request->bytes)memcpy(entry->metadata,request->text,request->bytes);
     entry->metadata_bytes=request->bytes;
     return kIOReturnSuccess;
