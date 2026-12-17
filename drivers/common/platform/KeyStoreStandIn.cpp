@@ -12,6 +12,9 @@
 // keybagd, opendirectoryd, APFS, LocalAuthenticationRemoteService, authd, SecurityAgent) receive
 // kIOReturnNotReady on open(), and unauthorized -uid device-state queries return kIOReturnNotFound
 // (matching upstream AppleKeyStoreState) so LocalAuthentication stays on OpenDirectory / acm_fastsim=1.
+#ifdef MUYU_KEYSTORE_HOST_TEST
+#include "tests/KeyStoreHostFixture.h"
+#else
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -23,6 +26,7 @@
 #include <libkern/crypto/sha2.h>
 #include <string.h>
 #include <sys/kauth.h>
+#endif
 
 namespace erhai_aks {
 constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;

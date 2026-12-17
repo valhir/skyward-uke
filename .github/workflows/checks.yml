@@ -1,0 +1,56 @@
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repository:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Scanner self-test
+        run: python3 tools/privacy-scan.py --self-test
+      - name: Whole tree privacy and artifact scan
+        run: python3 tools/privacy-scan.py
+      - name: Changed lines and commit messages
+        env:
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          BASE_PUSH: ${{ github.event.before }}
+        run: |
+          base="${BASE_PR:-$BASE_PUSH}"
+          if [ -z "$base" ] || [ "$base" = 0000000000000000000000000000000000000000 ]; then
+            echo "No previous revision, whole-tree scan covers this run"
+          else
+            python3 tools/privacy-scan.py --diff "$base"
+          fi
+      - name: Porting ledger
+        run: python3 tools/check-porting.py
+      - name: Python syntax
+        run: python3 -m py_compile tools/host-tests.py tools/check-porting.py tools/privacy-scan.py
+
+  host-tests:
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run complete host test matrix
+        run: tools/test-host.sh --all
