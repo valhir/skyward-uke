@@ -197,6 +197,10 @@ void testOplusProbeDetection()
     runCycle(b, f);
     CHECK(pagani_bm_has(&b, PbmTemperature) && b.value[PbmTemperature] == 2950);
     CHECK(pagani_bm_has(&b, PbmDesign) && b.value[PbmDesign] == 8850000);
+
+    // Cold QTI battery around 0.00..0.15 C with zero prop 12 must not misclassify as OPLUS.
+    CHECK(pagani_bm_layout_from_probes(1, 0, 1, 5) == PbmLayoutUnknown);
+    CHECK(pagani_bm_layout_from_probes(1, 0, 1, 0) == PbmLayoutQti);
 }
 
 void testUndecidedFallbackIsQtiAndRefusesWrites()

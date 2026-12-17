@@ -81,6 +81,37 @@ void testMuyuBoundsAndTelemetry()
     // Negative raw SoC (-10 centi-percent) must be rejected before rounding
     PbmState negSoc = makeQtiState(2, -10, 4410000, 1200000, false);
     CHECK(!mapPower(negSoc, port, sign, false).valid);
+
+    // Full-charge overshoot (rawCap=10050 -> clamped 100%, rawMah > fullMah * 1.05, or missing ChargeCounter)
+    // must remain valid rather than freezing AppleSmartBattery and disabling policy writes.
+    PbmState overFull = makeQtiState(4, 10050, 4450000, 0, true, 9000000, 100000, 6u);
+    overFull.value[PbmChargeCounter] = 9500000;  // 9500 mAh vs 8700 mAh full
+    PowerValues pOver = mapPower(overFull, port, sign, false);
+    CHECK(pOver.valid && pOver.percent == 100 && pOver.rawMah == 9500 && pOver.full);
+
+    PbmState noCc = makeQtiState(2, 5000, 3900000, 500000, false);
+    noCc.valid &= ~pagani_bm_bit(PbmChargeCounter);
+    PowerValues pNoCc = mapPower(noCc, port, sign, false);
+    CHECK(pNoCc.valid && pNoCc.rawMah == 4350);
+
+    // Online must stay true when PbmUsbOnline=1 and UCSI merely reports disconnected/lagging,
+    // while explicit OTG sourcing (connected && !sink) suppresses online.
+    PortHint ucsiLag;
+    ucsiLag.known = true;
+    ucsiLag.connected = false;
+    ucsiLag.sink = false;
+    PbmState usbOn = makeQtiState(1, 5000, 4000000, -1500000, true, 5000000, 1000000, 5u);
+    CHECK(mapPower(usbOn, ucsiLag, sign, false).online);
+    PortHint otgSrc;
+    otgSrc.known = true;
+    otgSrc.connected = true;
+    otgSrc.sink = false;
+    CHECK(!mapPower(usbOn, otgSrc, sign, false).online);
+
+    // Active hold must still report charging=true when real battery net amperage > 0, and false at <= 0.
+    CHECK(mapPower(usbOn, port, sign, true).charging);
+    PbmState zeroChg = makeQtiState(1, 5000, 4000000, 0, true, 5000000, 200000, 5u);
+    CHECK(!mapPower(zeroChg, port, sign, true).charging);
 }
 
 void testCurrentSignAutoDetect()
@@ -90,20 +121,27 @@ void testCurrentSignAutoDetect()
     PortHint port;
 
     // Below 50 mA threshold should not lock sign
-    sign.observe(1, 20000);
+    sign.observe(2, 20000);
     CHECK(!sign.locked);
 
-    // QTI standard: status=1 (charging) with negative raw current -> DischargePositive
-    sign.observe(1, -2500000);
+    // Weak USB port: status=1 (CHARGING) with positive net discharge current must NOT mis-lock ChargePositive!
+    sign.observe(1, 1111000);
+    CHECK(!sign.locked && !sign.chargePositive);
+    PbmState fastAfterWeak = makeQtiState(1, 5000, 4155000, -9540000, true, 8813000, 75000, 8u);
+    PowerValues pFast = mapPower(fastAfterWeak, port, sign, false);
+    CHECK(pFast.valid && pFast.charging && pFast.amperageMa == 9540);
+
+    // QTI standard: status=2 (discharging) with positive raw current -> DischargePositive
+    sign.observe(2, 2500000);
     CHECK(sign.locked && !sign.chargePositive);
     PbmState b = makeQtiState(1, 6000, 4000000, -2500000, true, 9000000, 1500000, 6u);
     PowerValues p = mapPower(b, port, sign, false);
     CHECK(p.valid && p.charging && p.amperageMa == 2500);
 
-    // Alternate firmware: status=1 (charging) with positive raw current -> ChargePositive
+    // Alternate firmware: status=2 (discharging) with negative raw current -> ChargePositive
     CurrentSignTracker sign2;
     sign2.configure(CurrentSignMode::Auto);
-    sign2.observe(1, 2500000);
+    sign2.observe(2, -2500000);
     CHECK(sign2.locked && sign2.chargePositive);
     PbmState b2 = makeQtiState(1, 6000, 4000000, 2500000, true, 9000000, 1500000, 6u);
     PowerValues p2 = mapPower(b2, port, sign2, false);
@@ -142,6 +180,20 @@ void testAdapterClassificationAndHvc()
     PbmState bQc = makeQtiState(1, 7500, 4100000, -3000000, true, 9000000, 1800000, 0x81u);
     PowerValues pQc = mapPower(bQc, noPd, sign, false);
     CHECK(pQc.adapterKind == AdapterKind::QuickCharge && std::strcmp(pQc.description, "QC") == 0);
+
+    // PD PPS (type=8) stays UsbPdPps even with port.pd=true and QC real_type=0x81
+    PbmState bPps = makeQtiState(1, 7500, 4100000, -4000000, true, 9000000, 2200000, 8u);
+    bPps.value[PbmUsbRealType] = 0x81;
+    bPps.valid |= pagani_bm_bit(PbmUsbRealType);
+    PowerValues pPps = mapPower(bPps, port, sign, false);
+    CHECK(pPps.adapterKind == AdapterKind::UsbPdPps && std::strcmp(pPps.description, "PD PPS") == 0);
+
+    // USB PD (type=6) is not downgraded to QuickCharge by PbmUsbRealType=0x81
+    PbmState bPdQc = makeQtiState(1, 7500, 4100000, -4000000, true, 9000000, 2200000, 6u);
+    bPdQc.value[PbmUsbRealType] = 0x81;
+    bPdQc.valid |= pagani_bm_bit(PbmUsbRealType);
+    PowerValues pPdQc = mapPower(bPdQc, noPd, sign, false);
+    CHECK(pPdQc.adapterKind == AdapterKind::UsbPd && std::strcmp(pPdQc.description, "PD") == 0);
 }
 
 void testReserveWeakAdapterAndCritical()

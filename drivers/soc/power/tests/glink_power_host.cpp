@@ -309,10 +309,12 @@ void testMultiplexedPowerAndUcsi()
     CHECK(bs.valid && bs.layout == PbmLayoutQti && !bs.layoutAssumed);
     CHECK(bs.power.percent == 82 && bs.power.voltageMv == 4310 && bs.power.online);
     CHECK(bs.power.adapterKind == AdapterKind::UsbPd);
-    // 82% >= 80% limit -> active charge hold should have written thermal index 15 to battery[10]
-    CHECK(bs.policy.thermalIndexMode && bs.policy.holdActive && sim.battery[10] == 15 && sim.batterySets >= 1u);
-    CHECK(bs.lastSetDone >= 1u && bs.lastSetTag == kLeverChargeLimit && bs.lastSetValue == 15u &&
-          bs.lastSetResult == 0);
+    // 82% >= 80% limit -> active charge hold writes thermal index 15 to battery[10],
+    // and Lever 2 lifts inherited usb[5]=3000000 to kInputLimitUnrestricted (0xffffffff).
+    CHECK(bs.policy.thermalIndexMode && bs.policy.holdActive && sim.battery[10] == 15 && sim.batterySets >= 2u);
+    CHECK(static_cast<uint32_t>(sim.usb[5]) == kInputLimitUnrestricted);
+    CHECK(bs.policy.appliedChargeLimitUa == 15u && bs.policy.appliedInputLimitUa == kInputLimitUnrestricted);
+    CHECK(bs.lastSetResult == 0);
     // Automatic immediate readback after SET reflects rawChargeLimitUa == 15
     step(20, 10ULL);
     CHECK(pmic.battmgr.latest.rawChargeLimitUa == 15u);

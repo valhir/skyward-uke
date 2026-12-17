@@ -8,13 +8,12 @@
 
 namespace muyupower {
 
-constexpr uint32_t kMinChargeLimitPct = 50u;
-constexpr uint32_t kMaxChargeLimitPct = 95u;
+constexpr uint32_t kMinChargeLimitPct = 20u;
+constexpr uint32_t kMaxChargeLimitPct = 99u;
 constexpr uint32_t kLimitHysteresisPct = 5u;
 constexpr uint32_t kMinChargeCapMa = 500u;
 constexpr uint32_t kMaxChargeCapMa = 12300u;  // live-fdt.dts mi,thermal ceiling
 constexpr uint32_t kDefaultMaxChargeUa = 12300000u;
-constexpr uint32_t kMinUnthrottledInputUa = 2000000u;  // lift inherited USB_INPUT_CURR_LIMIT caps (e.g. 1.2 A)
 constexpr uint32_t kInputLimitUnrestricted = 0xffffffffu;
 constexpr uint64_t kRetryBackoffMs = 4000ULL;
 constexpr uint32_t kThermalIndexMaxProbe = 64u;
@@ -65,7 +64,7 @@ enum class XmVdmStage : uint8_t {
 
 struct ChargePolicyConfig {
     bool activeMode = false;       // muyu-power >= 2
-    uint32_t chargeLimitPct = 0;   // 0 = disabled, or 50..95
+    uint32_t chargeLimitPct = 0;   // 0 = disabled, or 20..99
     uint32_t chargeCapMa = 0;      // 0 = disabled, or 500..12300
     bool inputSuspend = false;
     bool xmFastChargeUnlock = false;
@@ -183,13 +182,15 @@ class MuyuChargePolicy {
                 static_cast<uint32_t>(b.value[PbmChargeLimitMax]) <= kThermalIndexMaxProbe) {
                 thermalIndexMode = true;
                 baselineMaxUa = static_cast<uint32_t>(b.value[PbmChargeLimitMax]);
-                if (pagani_bm_has(&b, PbmChargeLimit) && b.value[PbmChargeLimit] >= 0 &&
-                    static_cast<uint32_t>(b.value[PbmChargeLimit]) <= baselineMaxUa) {
-                    baselineChargeLimitUa = static_cast<uint32_t>(b.value[PbmChargeLimit]);
-                } else {
-                    baselineChargeLimitUa = 0u;
-                }
+                baselineChargeLimitUa = 0u;
                 baselineCaptured = true;
+                if (!chargeKnown) {
+                    appliedChargeLimitUa =
+                        (pagani_bm_has(&b, PbmChargeLimit) && b.value[PbmChargeLimit] >= 0)
+                            ? static_cast<uint32_t>(b.value[PbmChargeLimit])
+                            : 0u;
+                    chargeKnown = true;
+                }
             } else {
                 thermalIndexMode = false;
                 if (pagani_bm_has(&b, PbmChargeLimitMax) &&
@@ -320,8 +321,11 @@ class MuyuChargePolicy {
                     }
                 }
             }
+            const bool liftInheritedThermalCap =
+                !stopping && thermalIndexMode && chargeKnown && appliedChargeLimitUa != 0u && wantChargeVal == 0u;
             const bool needChargeWrite =
-                stopping ? modifiedChargeLimit : (modifiedChargeLimit || wantChargeVal != baselineChargeLimitUa);
+                stopping ? modifiedChargeLimit
+                         : (modifiedChargeLimit || liftInheritedThermalCap || wantChargeVal != baselineChargeLimitUa);
             if (needChargeWrite && (!chargeKnown || appliedChargeLimitUa != wantChargeVal)) {
                 if (pagani_bm_set(&b, PBM_OP_BATTERY_SET, PbmPropChargeControlLimit, wantChargeVal, kLeverChargeLimit) == 0) {
                     inFlight = true;
@@ -340,8 +344,8 @@ class MuyuChargePolicy {
             const bool wantSuspend = !stopping && cfg.inputSuspend;
             const bool liftInheritedInputCap =
                 !stopping && !wantSuspend && pv.online && !inputKnown &&
-                pagani_bm_has(&b, PbmUsbInputLimit) && b.value[PbmUsbInputLimit] > 0 &&
-                static_cast<uint32_t>(b.value[PbmUsbInputLimit]) < kMinUnthrottledInputUa;
+                pagani_bm_has(&b, PbmUsbInputLimit) &&
+                static_cast<uint32_t>(b.value[PbmUsbInputLimit]) != kInputLimitUnrestricted;
             const uint32_t wantInputUa = wantSuspend ? 0u : kInputLimitUnrestricted;
             const bool needInputWrite =
                 stopping ? modifiedInputLimit : (modifiedInputLimit || wantSuspend || liftInheritedInputCap);

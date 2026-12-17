@@ -111,10 +111,9 @@ struct CurrentSignTracker {
         if (mode != CurrentSignMode::Auto || locked) return;
         const int64_t absUa = rawCurrentUa < 0 ? -int64_t(rawCurrentUa) : int64_t(rawCurrentUa);
         if (absUa < kCurrentSignThresholdUa) return;
-        if (status == 1) {  // POWER_SUPPLY_STATUS_CHARGING
-            chargePositive = rawCurrentUa > 0;
-            locked = true;
-        } else if (status == 2) {  // POWER_SUPPLY_STATUS_DISCHARGING
+        // Only infer sign from POWER_SUPPLY_STATUS_DISCHARGING (status == 2): on weak USB ports
+        // firmware reports status == 1 (CHARGING) even while the battery suffers net discharge.
+        if (status == 2) {  // POWER_SUPPLY_STATUS_DISCHARGING
             chargePositive = rawCurrentUa < 0;
             locked = true;
         }
@@ -169,17 +168,17 @@ inline unsigned firmwareMinutes(bool has, int32_t seconds)
 
 inline AdapterKind classifyAdapter(const PbmState &b, const PortHint &port, bool contractKnown)
 {
-    if (contractKnown) return AdapterKind::UsbPd;
-    if (port.known && port.connected && port.sink && port.pd) return AdapterKind::UsbPd;
-
     const uint32_t adap = pagani_bm_has(&b, PbmUsbAdapter) ? uint32_t(b.value[PbmUsbAdapter]) : 0;
     const uint32_t real = pagani_bm_has(&b, PbmUsbRealType) ? uint32_t(b.value[PbmUsbRealType]) : 0;
     const uint32_t type = adap ? adap : (pagani_bm_has(&b, PbmUsbType) ? uint32_t(b.value[PbmUsbType]) : 0);
 
+    if (type == 8u || real == 8u) return AdapterKind::UsbPdPps;
+    if (contractKnown || (port.known && port.connected && port.sink && port.pd) ||
+        type == 6u || type == 7u || type == 17u) {
+        return AdapterKind::UsbPd;
+    }
     if ((adap >= 0x80u && adap <= 0x82u) || (real >= 0x80u && real <= 0x82u)) return AdapterKind::QuickCharge;
     switch (type) {
-        case 8: return AdapterKind::UsbPdPps;
-        case 6: case 7: case 17: return AdapterKind::UsbPd;
         case 2: case 9: return AdapterKind::Dedicated;
         case 3: return AdapterKind::UsbCdp;
         case 5: return AdapterKind::TypeC;
@@ -214,7 +213,7 @@ inline PowerValues mapPower(const PbmState &b, const PortHint &port, const Curre
     PowerValues p = {};
     static const int kRequired[] = {
         PbmStatus, PbmPresent, PbmCapacity, PbmVoltage, PbmCurrent,
-        PbmTemperature, PbmChargeCounter, PbmDesign, PbmFull, PbmUsbOnline
+        PbmTemperature, PbmDesign, PbmFull, PbmUsbOnline
     };
     for (int f : kRequired) {
         if (!pagani_bm_has(&b, f)) return p;
@@ -223,33 +222,35 @@ inline PowerValues mapPower(const PbmState &b, const PortHint &port, const Curre
     const int32_t *v = b.value;
     p.installed = v[PbmPresent] != 0;
     const int32_t rawCap = v[PbmCapacity];
-    p.percent = rawCap < 0 ? -1 : (int64_t(rawCap) + 50) / 100;
+    p.percent = rawCap < 0 ? -1 : rawCap > 10000 ? 100 : (int64_t(rawCap) + 50) / 100;
     p.fullMah = int64_t(v[PbmFull]) / 1000;
     p.designMah = int64_t(v[PbmDesign]) / 1000;
-    p.rawMah = int64_t(v[PbmChargeCounter]) / 1000;
+    p.rawMah = (pagani_bm_has(&b, PbmChargeCounter) && v[PbmChargeCounter] >= 0)
+                   ? int64_t(v[PbmChargeCounter]) / 1000
+                   : (p.percent >= 0 ? (p.fullMah * p.percent) / 100 : -1);
     p.voltageMv = int64_t(v[PbmVoltage]) / 1000;
     p.temperatureCenti = v[PbmTemperature];
     p.temperatureValid = p.temperatureCenti >= -4000 && p.temperatureCenti <= 9000;
 
     // 1S2P dual-parallel pack on Xiaomi Pad 7 Pro (~8850 mAh combined, single-cell 2.5 V - 4.8 V).
-    p.valid = rawCap >= 0 && rawCap <= 10000 &&
+    p.valid = rawCap >= 0 && rawCap <= 10500 &&
               p.percent >= 0 && p.percent <= 100 &&
               p.fullMah >= 2000 && p.fullMah <= 15000 &&
               p.designMah >= 2000 && p.designMah <= 15000 &&
-              p.rawMah >= 0 && p.rawMah <= p.fullMah + p.fullMah / 20 &&
+              p.rawMah >= 0 && p.rawMah <= 25000 &&
               p.voltageMv >= 2500 && p.voltageMv <= 4800 &&
               p.temperatureValid;
     if (!p.valid) return p;
 
     const bool usbOnline = v[PbmUsbOnline] != 0;
-    p.online = usbOnline && !(port.known && !(port.connected && port.sink));
+    p.online = usbOnline && !(port.known && port.connected && !port.sink);
 
     const int64_t macOsUa = sign.toMacOsMicroamps(v[PbmCurrent]);
     p.amperageMa = int(divRoundSigned(macOsUa, 1000));
 
     const int32_t status = v[PbmStatus];
     p.full = p.online && (status == 4 || p.percent >= 100);
-    p.charging = p.online && !p.full && !chargeHoldActive && (p.amperageMa > 0 || (status == 1 && p.amperageMa >= 0));
+    p.charging = p.online && !p.full && (p.amperageMa > 0 || (!chargeHoldActive && status == 1 && p.amperageMa >= 0));
 
     if (pagani_bm_has(&b, PbmCycles) && v[PbmCycles] >= 0) {
         p.cycles = v[PbmCycles];

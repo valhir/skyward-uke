@@ -246,11 +246,42 @@ void testLiftInheritedInputCap()
     pol.evaluate(b, pv, 4000ULL);
     CHECK(!pol.inputKnown && b.queued == 0u);
 
+    // Replugging with >= 2A inherited cap (e.g. 2000000 or 3000000 uA) must also lift to 0xffffffff
     pv.online = true;
-    b.value[PbmUsbInputLimit] = 1200000;
+    b.value[PbmUsbInputLimit] = 2000000;
     pol.evaluate(b, pv, 5000ULL);
     CHECK(pol.inFlight && pol.inFlightLever == kLeverInputLimit && b.queued == 1u);
     CHECK(b.queue[0].value == kInputLimitUnrestricted);
+}
+
+void testLiftInheritedThermalThrottleAndLimitRange()
+{
+    CHECK(MuyuChargePolicy::validLimitPct(0u));
+    CHECK(MuyuChargePolicy::validLimitPct(20u));
+    CHECK(MuyuChargePolicy::validLimitPct(40u));
+    CHECK(MuyuChargePolicy::validLimitPct(99u));
+    CHECK(!MuyuChargePolicy::validLimitPct(19u));
+    CHECK(!MuyuChargePolicy::validLimitPct(100u));
+
+    // Booting in thermalIndexMode (clmax=15) with warm inherited prop 10 = 10 (3000 mA)
+    // must keep baseline=0 and actively clear prop 10 to 0.
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    PbmState b = makeValidQti(50, 10, 15);
+    PowerValues pv = makeValidPower(50);
+
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(pol.baselineCaptured && pol.thermalIndexMode && pol.baselineChargeLimitUa == 0u);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverChargeLimit && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_BATTERY_SET && b.queue[0].property == PbmPropChargeControlLimit &&
+          b.queue[0].value == 0u);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverChargeLimit, 0u, 0, 1020ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(pol.appliedChargeLimitUa == 0u && !pol.modifiedChargeLimit);
 }
 
 void testXmFastChargeUnlock()
@@ -488,6 +519,7 @@ int main()
     testXmFastChargeUnlock();
     testXmVdmErrorRecoveryAndBackoff();
     testMidVdmStopCleanupAndNextWake();
+    testLiftInheritedThermalThrottleAndLimitRange();
     if (failures) {
         std::printf("charge_policy_host: %d FAILURE(S)\n", failures);
         return 1;

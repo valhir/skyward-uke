@@ -8,7 +8,7 @@ Native macOS 27 battery telemetry and charging management for Xiaomi Pad 7 Pro (
 |---|---|---|
 | BATTMGR GLINK codec | `protocol/BatteryBattmgr.c`, `BatteryBattmgr.h`, `BatteryText.h` | Owner `0x800a` (`32778`) codec, `PbmLayoutQti` / `PbmLayoutOplus` probe detection, safe QTI-only write gating |
 | Telemetry & Reserve | `MuyuPowerValues.h` | 1S2P dual-parallel pack (~8850 mAh combined, single-cell 2.5 V - 4.8 V) validation, current-sign auto-detection, `AdapterDetails` classification, `PowerTelemetryData`, low-battery / weak-adapter `Reserve` policy |
-| Charging Policy | `MuyuChargePolicy.h` | Opt-in SoC charge limit with 5% hysteresis, charge current cap (`500..12300 mA`), USB input suspend, Xiaomi OEM fast-charge unlock (`0x50`/`0x51`), UCSI DR_SWAP, SVID `0x2717` PD VDM handshake, baseline capture & graceful stop cleanup |
+| Charging Policy | `MuyuChargePolicy.h` | Opt-in SoC charge limit with 5% hysteresis (`20..99%`), charge current cap (`500..12300 mA`), USB input suspend, Xiaomi OEM fast-charge unlock (`0x50`/`0x51`), UCSI DR_SWAP, SVID `0x2717` PD VDM handshake, baseline capture & graceful stop cleanup |
 | Protocol Client | `MuyuBattmgrClient.h` | Bridges `PmicGlinkUcsi` (`PMIC_RTR_ADSP_APPS`) with `PbmState`, UCSI port hints, and `MuyuChargePolicy` |
 | IOKit Publisher | `MuyuPowerSource.cpp`, `MuyuPowerSource.h` | Publishes `AppleSmartBattery` (`IOPMPowerSource`) for `powerd` and menu-bar battery status |
 | Host Tests | `tests/` | 4 standalone ASan/UBSan C++20 offline test suites |
@@ -37,7 +37,7 @@ Native macOS 27 battery telemetry and charging management for Xiaomi Pad 7 Pro (
   - `1`: Read-only battery telemetry + `AppleSmartBattery` publication (no charger writes). Works standalone (`piano-usbhost=0 muyu-power=1`) or alongside USB host (`piano-usbhost=6 muyu-power=1`).
   - `2` (default): Telemetry + active charging management + Xiaomi OEM fast-charge unlock (`0x50`/`0x51` + SVID `0x2717` PD VDM handshake).
 - `muyu-power-delay=S` (default `10`, max `600`): Delay before ADSP startup in power-only mode (`piano-usbhost=0`).
-- `muyu-charge-limit=N` (`0` or `50..95`, default `0`): Stop charging at `N%` and resume at `(N - 5)%` (requires `muyu-power=2`).
+- `muyu-charge-limit=N` (`0` or `20..99`, default `0`): Stop charging at `N%` and resume at `(N - 5)%` (requires `muyu-power=2`).
 - `muyu-charge-ma=N` (`0` or `500..12300`, default `0`): Cap charge current to `N mA` (requires `muyu-power=2`).
 - `muyu-power-current-sign=0|1|2` (default `0`): `0` auto-detect from `PbmStatus` + `>=50 mA` current, `1` discharge-positive (QTI standard), `2` charge-positive.
 - `muyu-power-emergency=0|1` (default `0`): Opt-in `kIOPMPowerEmergency` notification at critical level (`<=2%`).
@@ -45,7 +45,7 @@ Native macOS 27 battery telemetry and charging management for Xiaomi Pad 7 Pro (
 
 ## Runtime Properties (`PianoUsbHost::setProperties`)
 
-- `muyu-charge-limit` (`0` or `50..95`, requires `muyu-power=2`)
+- `muyu-charge-limit` (`0` or `20..99`, requires `muyu-power=2`)
 - `muyu-charge-ma` (`0` or `500..12300`, requires `muyu-power=2`)
 - `muyu-input-suspend` (`0|1`, requires `muyu-power=2`)
 - `muyu-power-refresh` (`1`, triggers immediate refresh)
