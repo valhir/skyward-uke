@@ -680,7 +680,8 @@ private:
     uint64_t fHwCursorRefusals = 0;
     IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
     gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
-    void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry);
+    bool fFlippedUbwc = false;                    // copy thread: whether fFlippedSurface is scanned as UBWC4
+    void setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry, bool ubwc = false);
     static constexpr unsigned kAnchorCacheSlots = 4;
     struct AnchorPaSlot {
         IOSurface *surface = nullptr;
@@ -2752,7 +2753,7 @@ void NativeGopDisplay::program_hardware_gated()
     swap_complete_gated();
 }
 
-void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry)
+void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::BaseGeometry &geometry, bool ubwc)
 {
     if (surface)
         reinterpret_cast<OSObject *>(surface)->retain();
@@ -2760,6 +2761,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
         reinterpret_cast<OSObject *>(fFlippedSurface)->release();
     fFlippedSurface = surface;
     fFlippedGeometry = surface ? geometry : gopcompose::BaseGeometry{};
+    fFlippedUbwc = surface && ubwc;
 }
 
 uint64_t NativeGopDisplay::lookupOrWireAnchorPa(IOSurface *surface, IOMemoryDescriptor *memory)
@@ -3234,7 +3236,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             fUnfinishedJobs++;
             const Rect whole = gopcompose::panelRect(uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
             const gopcompose::UnfinishedBootBack fallback =
-                gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole);
+                gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole, fFlippedUbwc);
             bootBack = fallback.bootBack;
             if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
                 if (fallback.preserve)
@@ -3314,7 +3316,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             latched = request.latched != 0;
             fFlips++;
             if (base)
-                setFlippedSurface(base, geometry);
+                setFlippedSurface(base, geometry, (request.flags & kPianoDpuFlipFlagUbwc4) != 0);
             if (flipScaled)
                 setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
         } else if (flipScaled) {

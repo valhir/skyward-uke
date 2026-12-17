@@ -1257,6 +1257,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     NativeAdrenoRecovery *out)
 {
     if(!out)return kIOReturnBadArgument;*out={};
+    native_adreno_recover_trace[0]=0;native_adreno_recover_trace[1]=0;
     if(!attached_)return kIOReturnNotReady;
     if(!restart)return kIOReturnUnsupported;
     /* The newest fence of either ring and what the CP last wrote on the ring the restart left it on (the first ring). */

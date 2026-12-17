@@ -882,12 +882,15 @@ struct UnfinishedBootBack {
   Job job;                // full-frame job carrying flippedSurface and its flippedGeometry when preserve is true
 };
 inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refresh, const void *flippedSurface,
-                                             const BaseGeometry &flippedGeometry, const Rect &whole)
+                                             const BaseGeometry &flippedGeometry, const Rect &whole,
+                                             bool flippedUbwc = false)
 {
   UnfinishedBootBack out;
   if (refresh || !panel.flipped) return out;
   out.bootBack = true;
-  if (!flippedSurface || whole.empty()) return out;
+  // An in-place or companion UBWC4 surface cannot be CPU-composed as linear BGRA into the boot framebuffer
+  // (doing so writes raw compressed macrotiles/metadata onto the panel).
+  if (!flippedSurface || flippedUbwc || whole.empty()) return out;
   out.preserve = true;
   out.plan.rect[0] = whole;
   out.plan.count = 1;

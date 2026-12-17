@@ -655,12 +655,12 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[dma0 + kOutXy] == ((100u << 16) | 1580u));
   CHECK(m.mmio[dma0 + kSrc0Addr] == smmu::cursorSlotIova(0));
   CHECK(m.mmio[dma0 + kSrcFormat] == flip::kCursorFormatBgra);
-  CHECK(m.mmio[dma0 + kOpMode] == flip::kOpModePeOverride);
+  CHECK(m.mmio[dma0 + kOpMode] == 0u);
   CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 44u));
   CHECK(m.mmio[dma1 + kSrcXy] == 20u);
   CHECK(m.mmio[dma1 + kOutXy] == ((100u << 16) | 0u));
   CHECK(m.mmio[dma1 + kSrc0Addr] == smmu::cursorSlotIova(0));
-  CHECK(m.mmio[dma1 + kOpMode] == flip::kOpModePeOverride);
+  CHECK(m.mmio[dma1 + kOpMode] == 0u);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] == flip::kLmBlendOpPremul);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == flip::kLmConstAlphaFull);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x3u);

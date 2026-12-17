@@ -2450,6 +2450,21 @@ static void testLayerRoles()
   CHECK(!p.flipped && p.current && p.cursor == curRect);
 }
 
+static void testUnfinishedBootBack()
+{
+  PanelState p{};
+  p.flipped = true;
+  const int dummySurface = 1;
+  const BaseGeometry geom{};
+  const Rect whole = panelRect(3200, 2136);
+
+  const UnfinishedBootBack lin = unfinishedBootBack(p, false, &dummySurface, geom, whole, false);
+  CHECK(lin.bootBack && lin.preserve);
+
+  const UnfinishedBootBack ubwc = unfinishedBootBack(p, false, &dummySurface, geom, whole, true);
+  CHECK(ubwc.bootBack && !ubwc.preserve);
+}
+
 int main()
 {
     testPresentationContent();
@@ -2478,6 +2493,7 @@ int main()
   testSimulation();
   testStartFill();
   testSharedPrepare();
+  testUnfinishedBootBack();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

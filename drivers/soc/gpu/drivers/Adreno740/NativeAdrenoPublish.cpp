@@ -36,6 +36,8 @@ static void nativeAdrenoRetireWorker(void *, wait_result_t);
 
 extern "C" void proc_selfname(char *, int);
 extern "C" volatile uint32_t native_adreno_table_switches[8];
+extern "C" volatile uint32_t native_adreno_recover_trace[4];
+extern "C" uint32_t native_gpu_restart[4] __attribute__((weak));
 /* The plugin's telemetry table (rows of text the Metal bridge keeps), sent as markers: 0xC000|row starts a row, 0x8000|(a<<7)|b appends two characters. */
 extern "C" {char native_adreno_metal_rows[48][96];volatile uint32_t native_adreno_metal_rows_seq;}
 
@@ -385,8 +387,13 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                     row[5]=result.replayed;row[6]=(g.submit->lastRecoveryStranded()?1u:0u)|(result.guilty?2u:0u);row[7]=g.submit->deadReason();
                     for(unsigned i=0;i<4;++i)row[8+i]=g.submit->recoveryInfo(i);
                     native_adreno_recover_log_count=n+1;
-                    IOLog("NativeAdreno recovery: n=%u fence=%u status=%x replay=%u flags=%x dead=%u info=%x/%x/%x/%x fsr=%x far=%x/%x syn=%x\n",
-                          row[0],row[3],row[4],row[5],row[6],row[7],row[8],row[9],row[10],row[11],
+                    const uint32_t *const rst=native_gpu_restart;
+                    const uint32_t rstCnt=rst?rst[0]:0u,rstStep=rst?rst[1]:0u,rstSt=rst?rst[2]:0u,rstRbbm=rst?rst[3]:0u;
+                    IOLog("NativeAdreno recovery: n=%u fence=%u status=%x rstat=%x trace=%u/%x rst=%u/%u/%x/%x replay=%u flags=%x dead=%u info=%x/%x/%x/%x fsr=%x far=%x/%x syn=%x\n",
+                          row[0],row[3],row[4],uint32_t(result.status),
+                          native_adreno_recover_trace[0],native_adreno_recover_trace[1],
+                          rstCnt,rstStep,rstSt,rstRbbm,
+                          row[5],row[6],row[7],row[8],row[9],row[10],row[11],
                           fault[0],fault[1],fault[2],fault[3]);
                 }
                 if(status)g.status.noteFault();
