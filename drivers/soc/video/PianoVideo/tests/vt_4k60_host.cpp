@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host regression suite for PianoVideo VT 4K60 upgrade:
+//   - AVC 4K High L5.1 admission + normalization
+//   - HEVC Main / Main10 (10-bit P010) + multi-VPS/SPS/PPS retention + 4K alignment
+//   - HEVC Random Access (IRAP/IDR/CRA/BLA/RASL/RADL), Seek DropNoOutput & bounded async cancel
+//   - 4K60 5-stage latency histograms (VideoTiming.h) & FrameClock cadence (PianoVideoCadence.h)
+//   - VideoDecodeControls policy & VP9 clean software-decode fallback
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "VideoTiming.h"
+#include "VideoDecodeControls.h"
+#include "VideoStreamState.h"
+#include "VideoDirectAttributes.h"
+#include "VideoBuffers.h"
+#include "VideoSmmu.h"
+#include "vt/PianoVideoVTContract.h"
+#include "vt/PianoVideoHevcRandomAccess.h"
+#include "vt/PianoVideoCadence.h"
+
+namespace {
+
+int gFailures = 0;
+#define CHECK(cond)                                                                         \
+  do {                                                                                      \
+    if (!(cond)) {                                                                          \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                           \
+      ++gFailures;                                                                          \
+    }                                                                                       \
+  } while (false)
+
+struct BitW {
+  std::vector<uint8_t> raw;
+  unsigned bit = 0;
+  void put(uint32_t v, unsigned n)
+  {
+    for (unsigned i = n; i; --i) {
+      if (!bit) raw.push_back(0);
+      raw.back() |= uint8_t(((v >> (i - 1u)) & 1u) << (7u - bit));
+      bit = (bit + 1u) & 7u;
+    }
+  }
+  void ue(uint32_t n)
+  {
+    ++n;
+    unsigned bits = 0;
+    for (uint32_t v = n; v; v >>= 1u) ++bits;
+    put(0, bits - 1u);
+    put(n, bits);
+  }
+  std::vector<uint8_t> finishAvc(uint8_t hdr)
+  {
+    put(1, 1);
+    while (bit) put(0, 1);
+    std::vector<uint8_t> out{hdr};
+    unsigned zeros = 0;
+    for (uint8_t b : raw) {
+      if (zeros >= 2 && b <= 3) {
+        out.push_back(3);
+        zeros = 0;
+      }
+      out.push_back(b);
+      zeros = b ? 0u : (zeros + 1u);
+    }
+    return out;
+  }
+  std::vector<uint8_t> finishHevcSps(uint8_t h0 = 0x42, uint8_t h1 = 0x01)
+  {
+    put(1, 1);
+    while (bit) put(0, 1);
+    std::vector<uint8_t> out{h0, h1};
+    unsigned zeros = 0;
+    for (uint8_t b : raw) {
+      if (zeros >= 2 && b <= 3) {
+        out.push_back(3);
+        zeros = 0;
+      }
+      out.push_back(b);
+      zeros = b ? 0u : (zeros + 1u);
+    }
+    return out;
+  }
+};
+
+std::vector<uint8_t> makeHevcSps(uint32_t w, uint32_t h, uint8_t level, uint8_t profile, unsigned bitDepth)
+{
+  BitW b;
+  b.put(0, 4); // vps_id
+  b.put(0, 3); // max_sub_layers_minus1
+  b.put(1, 1); // temporal_id_nesting
+  b.put(0, 2); // profile_space
+  b.put(0, 1); // tier
+  b.put(profile, 5);
+  b.put(profile == 2u ? 0x20000000u : 0x60000000u, 32);
+  b.put(0, 32);
+  b.put(0, 16);
+  b.put(level, 8);
+  b.ue(0); // sps_seq_parameter_set_id
+  b.ue(1); // chroma_format_idc = 4:2:0
+  b.ue(w);
+  b.ue(h);
+  b.put(0, 1); // conformance_window_flag
+  b.ue(bitDepth - 8u);
+  b.ue(bitDepth - 8u);
+  // Add sps_sub_layer_ordering_info so optional reorder/dpb parsing is exercised too.
+  b.put(0, 1);
+  b.ue(4); // max_dec_pic_buffering_minus1 -> 5
+  b.ue(2); // max_num_reorder_pics -> 2
+  b.ue(0);
+  return b.finishHevcSps(0x42, 0x01);
+}
+
+std::vector<uint8_t> makeHevcSlice(uint8_t nalType, bool firstSlice = true, uint8_t payloadByte = 0xaf)
+{
+  const uint8_t h0 = uint8_t((nalType & 0x3fu) << 1);
+  const uint8_t h1 = 0x01u;
+  const uint8_t b2 = firstSlice ? 0x80u : 0x00u;
+  return {h0, h1, b2, payloadByte};
+}
+
+std::vector<uint8_t> lengthPrefixAu(const std::vector<std::vector<uint8_t>> &nals)
+{
+  std::vector<uint8_t> out;
+  for (const auto &n : nals) {
+    const uint32_t sz = uint32_t(n.size());
+    out.push_back(uint8_t(sz >> 24));
+    out.push_back(uint8_t(sz >> 16));
+    out.push_back(uint8_t(sz >> 8));
+    out.push_back(uint8_t(sz));
+    out.insert(out.end(), n.begin(), n.end());
+  }
+  return out;
+}
+
+void testAvc4K()
+{
+  using namespace pianovideo;
+  BitW sb;
+  sb.put(100, 8); sb.put(0x00, 8); sb.put(51, 8); sb.ue(0); // High Profile L5.1
+  sb.ue(1); sb.ue(0); sb.ue(0); sb.put(0, 1); sb.put(0, 1); // 4:2:0 8-bit
+  sb.ue(0); sb.ue(0); sb.ue(2); sb.ue(2); sb.put(0, 1); // log2_max_frame=0, pocType=0, log2_max_poc=2, refs=2, gaps=0
+  sb.ue(239); sb.ue(134); // 240*16=3840 x 135*16=2160
+  sb.put(1, 1); sb.put(1, 1); sb.put(0, 1); sb.put(0, 1);
+  auto sps = sb.finishAvc(0x67);
+
+  BitW pb;
+  pb.ue(0); pb.ue(0); pb.put(1, 1); pb.put(0, 1); pb.ue(0); pb.ue(1); pb.ue(0);
+  pb.put(1, 1); pb.put(2, 2); pb.ue(0); pb.ue(0); pb.ue(0); // weighted, bipred=2, se(0)x3 = ue(0)x3
+  pb.put(0, 1); pb.put(0, 1); pb.put(0, 1); // deblocking, constrained_intra, redundant_pic
+  pb.put(1, 1); pb.put(0, 1); pb.ue(0); // High profile: transform_8x8=1, scaling=0, second_chroma=se(0)=ue(0)
+  auto pps = pb.finishAvc(0x68);
+
+  std::vector<uint8_t> avcc{1, sps[1], sps[2], sps[3], 0xff, 0xe1, uint8_t(sps.size() >> 8), uint8_t(sps.size())};
+  avcc.insert(avcc.end(), sps.begin(), sps.end());
+  avcc.push_back(1);
+  avcc.push_back(uint8_t(pps.size() >> 8));
+  avcc.push_back(uint8_t(pps.size()));
+  avcc.insert(avcc.end(), pps.begin(), pps.end());
+
+  codec::Config cfg;
+  cfg.clear();
+  CHECK(avc::config(avcc.data(), uint32_t(avcc.size()), cfg.avc));
+  cfg.syncAvcInPlace();
+  CHECK(cfg.width == 3840u && cfg.height == 2160u && cfg.bitDepth == 8u);
+  CHECK(cfg.hfiProfile() == 4u && cfg.hfiLevel() == 15u); // High + L5.1
+
+  BitW idrB;
+  idrB.ue(0); idrB.ue(7); idrB.ue(0); idrB.put(0, 4); idrB.ue(0); idrB.put(0, 6);
+  auto idrNal = idrB.finishAvc(0x65);
+  auto au = lengthPrefixAu({idrNal});
+  bool isKey = false;
+  CHECK(cfg.accessUnit(au.data(), uint32_t(au.size()), &isKey) && isKey);
+  std::vector<uint8_t> out(au.size() + 256u);
+  const uint32_t nLen = cfg.normalize(au.data(), uint32_t(au.size()), out.data(), uint32_t(out.size()), true);
+  CHECK(nLen > au.size() && cfg.normalized(out.data(), nLen, &isKey) && isKey);
+}
+
+void testHevcMain10AndFullParams()
+{
+  using namespace pianovideo;
+  const std::vector<uint8_t> vps{0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x99};
+  const auto sps = makeHevcSps(3840u, 2160u, 153u, 2u, 10u);
+  const std::vector<uint8_t> pps0{0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89};
+  const std::vector<uint8_t> pps1{0x44, 0x01, 0xc0, 0xf2, 0xa1, 0x11, 0x22};
+
+  std::vector<uint8_t> hvcc(23, 0);
+  hvcc[0] = 1;
+  hvcc[1] = 2; // Main10
+  hvcc[2] = 0x20;
+  hvcc[12] = 153; // L5.1
+  hvcc[16] = 0xfd; // chroma 4:2:0
+  hvcc[17] = 0xfa; // bitDepthLumaMinus8 = 2 (10-bit)
+  hvcc[18] = 0xfa; // bitDepthChromaMinus8 = 2 (10-bit)
+  hvcc[21] = 0x03; // lengthSizeMinusOne = 3
+  hvcc[22] = 3;    // 3 arrays (VPS, SPS, PPS x2)
+
+  auto pushArray = [&](uint8_t type, const std::vector<std::vector<uint8_t>> &nals) {
+    hvcc.push_back(uint8_t(0x80u | type));
+    hvcc.push_back(uint8_t(nals.size() >> 8));
+    hvcc.push_back(uint8_t(nals.size()));
+    for (const auto &nal : nals) {
+      hvcc.push_back(uint8_t(nal.size() >> 8));
+      hvcc.push_back(uint8_t(nal.size()));
+      hvcc.insert(hvcc.end(), nal.begin(), nal.end());
+    }
+  };
+  pushArray(32u, {vps});
+  pushArray(33u, {sps});
+  pushArray(34u, {pps0, pps1});
+
+  codec::Config cfg;
+  cfg.clear();
+  CHECK(hevc::config(hvcc.data(), uint32_t(hvcc.size()), cfg.hevc));
+  cfg.syncHevcInPlace();
+  CHECK(cfg.bitDepth == 10u && cfg.width == 3840u && cfg.height == 2160u);
+  CHECK(cfg.hfiProfile() == 1u && cfg.hfiLevel() == 8u);
+  CHECK(cfg.hevc.s.maxDpb == 5u && cfg.hevc.s.maxReorder == 2u);
+  // All 4 parameter NALs preserved cleanly (1 VPS + 1 SPS + 2 PPSs)!
+  CHECK(cfg.hevc.paramCount == 4u && cfg.hevc.vpsCount == 1u && cfg.hevc.spsCount == 1u && cfg.hevc.ppsCount == 2u);
+
+  // Config::same detects differences in PPS #2!
+  auto hvccMut = hvcc;
+  hvccMut.back() ^= 1u;
+  codec::Config cfg2;
+  cfg2.clear();
+  CHECK(hevc::config(hvccMut.data(), uint32_t(hvccMut.size()), cfg2.hevc));
+  cfg2.syncHevcInPlace();
+  CHECK(!cfg.same(cfg2));
+
+  // Normalization prepends ALL 4 parameter NALs cleanly when AU lacks inline params.
+  auto craAu = lengthPrefixAu({makeHevcSlice(21u, true, 0x99)});
+  std::vector<uint8_t> norm(512);
+  const uint32_t nLen = cfg.normalize(craAu.data(), uint32_t(craAu.size()), norm.data(), uint32_t(norm.size()), true);
+  CHECK(nLen == cfg.hevc.parameterBytes() + 4u + 4u);
+  hevc::Picture np;
+  CHECK(hevc::normalized(norm.data(), nLen, cfg.hevc, &np) && np.irap && np.cra && np.hasVps && np.hasSps && np.hasPps);
+
+  // AU already carrying inline VPS+SPS+PPS does not duplicate parameter sets.
+  auto inlineAu = lengthPrefixAu({vps, sps, pps0, makeHevcSlice(19u, true, 0x55)});
+  const uint32_t nInline = cfg.normalize(inlineAu.data(), uint32_t(inlineAu.size()), norm.data(), uint32_t(norm.size()), true);
+  CHECK(nInline == inlineAu.size());
+
+  // 4K Main10 P010 Direct Output attributes + layout verification.
+  const auto p10Attrs = direct::attributesFor(3840u, 2160u, 3840u, 2160u, 10u);
+  CHECK(p10Attrs.pixelFormat == 0x78343230u && p10Attrs.bytesPerRowAlignment == 256u && p10Attrs.planeAlignment == 4096u);
+  CHECK(p10Attrs.expectedStride == 7680u && p10Attrs.extendedPixelsBottom == 16u);
+  CHECK(p10Attrs.expectedRawBytes == session::p010Bytes(3840u, 2160u));
+}
+
+void testHevcRandomAccessAndCancel()
+{
+  using namespace pianovideo;
+  hevc::RandomAccessState ra;
+  const auto craInline = [&] {
+    hevc::Picture p{};
+    p.irap = p.cra = p.firstSlice = true;
+    p.hasVps = p.hasSps = p.hasPps = true;
+    return p;
+  }();
+  const auto craBare = [&] {
+    hevc::Picture p{};
+    p.irap = p.cra = p.firstSlice = true;
+    return p;
+  }();
+  const auto rasl = [&] { hevc::Picture p{}; p.rasl = p.firstSlice = true; return p; }();
+  const auto radl = [&] { hevc::Picture p{}; p.radl = p.firstSlice = true; return p; }();
+  const auto trail = [&] { hevc::Picture p{}; p.trail = p.firstSlice = true; return p; }();
+
+  // First non-IRAP frame rejected cleanly.
+  CHECK(ra.classify(trail, true) == hevc::RaAction::RejectWaitIrap);
+
+  // Initial open-GOP CRA -> skip RASL (DropNoOutput), decode RADL & TRAIL.
+  CHECK(ra.classify(craBare, true) == hevc::RaAction::PrependParamsAndDecode);
+  CHECK(ra.classify(rasl, false) == hevc::RaAction::DropNoOutput);
+  CHECK(ra.classify(rasl, false) == hevc::RaAction::DropNoOutput);
+  CHECK(ra.classify(radl, false) == hevc::RaAction::Decode);
+  CHECK(ra.classify(trail, false) == hevc::RaAction::Decode);
+
+  // Continuous playback hitting mid-stream CRA keeps RASL decodable.
+  CHECK(ra.classify(craInline, false) == hevc::RaAction::Decode);
+  CHECK(ra.classify(rasl, false) == hevc::RaAction::Decode);
+
+  // Seek resets random-access window so post-seek CRA prepends params and drops RASL!
+  ra.reset(true);
+  CHECK(ra.resets == 1u);
+  CHECK(ra.classify(rasl, false) == hevc::RaAction::DropNoOutput); // stale pre-IRAP packet
+  CHECK(ra.classify(craInline, false) == hevc::RaAction::PrependParamsAndDecode);
+  CHECK(ra.classify(rasl, false) == hevc::RaAction::DropNoOutput);
+  CHECK(ra.classify(trail, false) == hevc::RaAction::Decode);
+  CHECK(ra.droppedRasl == 4u && ra.decodedRadl == 1u);
+
+  // Verify DroppedFrames + Owner/Ledger/Guest cancel loop never leaks credits or poisons owner.
+  stream::Owner owner;
+  for (unsigned iter = 0; iter < 5u; ++iter) {
+    uint32_t sid = 0;
+    CHECK(owner.acquire(&sid) == 0 && owner.start(sid));
+    stream::Ledger ledger;
+    stream::Guest guest;
+    vtcontract::DroppedFrames drops;
+    CHECK(ledger.accept(100 + iter, 1u, true) && ledger.submit(100 + iter, 0u));
+    CHECK(ledger.pictureZc(100 + iter, 1u));
+    CHECK(drops.push(200 + iter));
+    CHECK(guest.begin(iter + 1u, 0x44627566u, 1000u));
+
+    // Simulate release of held ZC slot before close + bounded cancel.
+    CHECK(ledger.releaseZc(1u, 100 + iter) && ledger.retire(100 + iter));
+    guest.cancel();
+    ledger.cancel();
+    int64_t tok = 0;
+    CHECK(drops.pop(tok) && tok == int64_t(200 + iter));
+    CHECK(ledger.loansEmpty() && ledger.pending == 0u);
+    CHECK(owner.closing(sid, false) == 0);
+    owner.closed(false);
+    CHECK(owner.phase == stream::Owner::Idle);
+  }
+}
+
+void testTimingAndCadence()
+{
+  using namespace pianovideo;
+  timing::PipelineTiming pt;
+  cadence::FrameClock clk;
+  clk.init(3840u, 2160u, 60u);
+  CHECK(clk.highRate && clk.targetIntervalUs == 16667ull);
+  CHECK(clk.targetPrefetchDepth(true, true) == 4u);
+  CHECK(clk.workerWaitMs(true, 2u, false) == 2u);
+  CHECK(clk.workerWaitMs(true, 0u, true) == 10u);
+
+  pt.reset(clk.targetIntervalUs);
+  uint64_t t = 1000000ull;
+  for (unsigned i = 1; i <= 200u; ++i) {
+    const uint64_t tok = i * 1000ull;
+    pt.onAccept(tok, t);
+    pt.onSubmit(tok, t + 250u);
+    pt.onEbd(tok, t + 1200u);
+    const uint64_t fbdDelta = (i == 50u || i == 150u) ? 24000ull : 6000ull; // 2 intentional late spikes
+    pt.onFbd(tok, t + 250u + fbdDelta);
+    pt.onDirectOrCopyDone(tok, t + 250u + fbdDelta + 80u);
+    pt.onEmit(tok, t + 250u + fbdDelta + 150u);
+    pt.onAck(tok, t + 250u + fbdDelta + 650u);
+    (void)clk.onDelivered(t + fbdDelta, fbdDelta);
+    t += 16667ull;
+  }
+
+  const auto &hFbd = pt.stages[unsigned(timing::Stage::SubmitFbd)];
+  CHECK(hFbd.count == 200u && hFbd.lateCount == 2u);
+  CHECK(hFbd.minUs == 6000u && hFbd.maxUs == 24000u);
+  CHECK(hFbd.avgUs() >= 6000u && hFbd.avgUs() < 7000u);
+  CHECK(hFbd.p95BucketUpperUs() == 8000u);
+  CHECK(pt.stages[unsigned(timing::Stage::FbdDirect)].avgUs() == 80u);
+  CHECK(clk.delivered == 200u);
+}
+
+void testDecodeControlsAndVp9Fallback()
+{
+  using namespace pianovideo;
+  controls::DecodeControls ctl;
+  CHECK(ctl.vp9Mode == controls::Vp9Mode::DisabledFallbackSw);
+
+  // Default VP9 cleanly returns kUnsupported (-12910) -> SW decode fallback.
+  auto rVp9Off = controls::evaluate(ctl, {session::Codec::Vp9, 1920u, 1080u, 8u, 8u, false, true});
+  CHECK(rVp9Off.verdict == controls::Verdict::Vp9FallbackSw && rVp9Off.vtStatus == -12910);
+
+  // Opt-in VP9 admits within 12 GB limits.
+  ctl.vp9Mode = controls::Vp9Mode::EnabledBringup;
+  auto rVp9On = controls::evaluate(ctl, {session::Codec::Vp9, 3840u, 2160u, 10u, 8u, false, true});
+  CHECK(rVp9On.verdict == controls::Verdict::Admit && rVp9On.vtStatus == 0);
+  CHECK(rVp9On.geom.peakWiredBytes <= geometry::kMuyuDirectSessionCapBytes);
+
+  // 4K60 HEVC Main10 admitted within 448 MiB Direct Output budget + Portrait/DCI 4K supported.
+  auto rHevc4k10 = controls::evaluate(ctl, {session::Codec::Hevc, 3840u, 2160u, 10u, 12u, false, true});
+  CHECK(rHevc4k10.verdict == controls::Verdict::Admit && rHevc4k10.geom.peakWiredBytes <= geometry::kMuyuDirectSessionCapBytes);
+  CHECK(controls::evaluate(ctl, {session::Codec::Hevc, 2160u, 3840u, 10u, 8u, false, true}).verdict == controls::Verdict::Admit);
+  CHECK(controls::evaluate(ctl, {session::Codec::Avc, 4096u, 2160u, 8u, 8u, false, true}).verdict == controls::Verdict::Admit);
+
+  // Relaxed container/codec edge cases: hvcC level=0 mismatch, 2-byte lengthSize, Dolby Vision NAL 62.
+  {
+    const auto sps = makeHevcSps(3840u, 2160u, 153u, 2u, 10u);
+    const std::vector<uint8_t> pps{0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89};
+    std::vector<uint8_t> hvcc(23, 0);
+    hvcc[0] = 1; hvcc[1] = 0x02u; hvcc[12] = 0u; // level=0 in box header mismatches SPS level 153
+    hvcc[16] = 0xfdu; hvcc[17] = 0xfau; hvcc[18] = 0xfau; hvcc[21] = 0x01u; // lengthSizeMinusOne=1 -> 2-byte NAL len
+    hvcc[22] = 2u;
+    auto pushArr = [&](uint8_t nt, const std::vector<uint8_t> &nal) {
+      hvcc.push_back(uint8_t(0x80u | nt));
+      hvcc.push_back(0); hvcc.push_back(1);
+      hvcc.push_back(uint8_t(nal.size() >> 8)); hvcc.push_back(uint8_t(nal.size()));
+      hvcc.insert(hvcc.end(), nal.begin(), nal.end());
+    };
+    pushArr(33u, sps); pushArr(34u, pps);
+    codec::Config hc;
+    CHECK(hevc::config(hvcc.data(), uint32_t(hvcc.size()), hc.hevc) && hc.hevc.lengthSize == 2u);
+    hc.syncHevcInPlace();
+    const auto idr = makeHevcSlice(19u, true);
+    const std::vector<uint8_t> dvRpu{0x7cu, 0x01u, 0x19u, 0x08u}; // NAL type 62 (Dolby Vision RPU)
+    std::vector<uint8_t> au2;
+    auto push2 = [&](const std::vector<uint8_t> &n) {
+      au2.push_back(uint8_t(n.size() >> 8)); au2.push_back(uint8_t(n.size()));
+      au2.insert(au2.end(), n.begin(), n.end());
+    };
+    push2(idr); push2(dvRpu);
+    bool isKey = false;
+    CHECK(hc.accessUnit(au2.data(), uint32_t(au2.size()), &isKey) && isKey);
+    std::vector<uint8_t> out(256);
+    const uint32_t nLen = hc.normalize(au2.data(), uint32_t(au2.size()), out.data(), uint32_t(out.size()), true);
+    CHECK(nLen > 0 && hc.normalized(out.data(), nLen, &isKey) && isKey);
+  }
+
+  // Disabling HEVC 10-bit falls back cleanly to SW decode.
+  ctl.allowHevc10Bit = false;
+  auto rNo10 = controls::evaluate(ctl, {session::Codec::Hevc, 1920u, 1080u, 10u, 8u, false, true});
+  CHECK(rNo10.verdict == controls::Verdict::UnsupportedBitDepth && rNo10.vtStatus == -12910);
+
+  // Protected content, >7680 / >4K-only codecs, and impossible RAM cap all cleanly return -12910.
+  CHECK(controls::evaluate(ctl, {session::Codec::Avc, 1920u, 1080u, 8u, 8u, true, true}).verdict == controls::Verdict::ProtectedContent);
+  auto rHevc8k = controls::evaluate(ctl, {session::Codec::Hevc, 7680u, 4320u, 8u, 8u, false, true});
+  CHECK(rHevc8k.verdict == controls::Verdict::Admit && rHevc8k.geom.peakWiredBytes <= geometry::kMuyu8KDirectSessionCapBytes);
+  CHECK(controls::evaluate(ctl, {session::Codec::Av1, 7680u, 4320u, 8u, 8u, false, true}).verdict == controls::Verdict::UnsupportedResolution);
+  CHECK(controls::evaluate(ctl, {session::Codec::Vp9, 7680u, 4320u, 8u, 8u, false, true}).verdict == controls::Verdict::UnsupportedResolution);
+  CHECK(controls::evaluate(ctl, {session::Codec::Hevc, 8192u, 4320u, 8u, 8u, false, true}).verdict == controls::Verdict::UnsupportedResolution);
+  ctl.maxWiredBytes = 16u << 20;
+  CHECK(controls::evaluate(ctl, {session::Codec::Avc, 3840u, 2160u, 8u, 8u, false, false}).verdict == controls::Verdict::Exceeds12GbBudget);
+  ctl.maxWiredBytes8K = 128u << 20;
+  CHECK(controls::evaluate(ctl, {session::Codec::Hevc, 7680u, 4320u, 8u, 8u, false, true}).verdict == controls::Verdict::Exceeds12GbBudget);
+}
+
+void test8KDecodeContracts()
+{
+  using namespace pianovideo;
+  // AVC 8K High Profile Level 6.0 (7680x4320 = 480x270 MBs) config + VT format check.
+  BitW sb;
+  sb.put(100, 8); sb.put(0x00, 8); sb.put(60, 8); sb.ue(0); // High L6.0
+  sb.ue(1); sb.ue(0); sb.ue(0); sb.put(0, 1); sb.put(0, 1);
+  sb.ue(0); sb.ue(0); sb.ue(2); sb.ue(4); sb.put(0, 1);
+  sb.ue(479); sb.ue(269); // 480*16=7680 x 270*16=4320
+  sb.put(1, 1); sb.put(1, 1); sb.put(0, 1); sb.put(0, 1);
+  auto spsAvc = sb.finishAvc(0x67);
+  BitW pb;
+  pb.ue(0); pb.ue(0); pb.put(1, 1); pb.put(0, 1); pb.ue(0); pb.ue(1); pb.ue(0);
+  pb.put(1, 1); pb.put(2, 2); pb.ue(0); pb.ue(0); pb.ue(0);
+  pb.put(0, 1); pb.put(0, 1); pb.put(0, 1); pb.put(1, 1); pb.put(0, 1); pb.ue(0);
+  auto ppsAvc = pb.finishAvc(0x68);
+  std::vector<uint8_t> avcc{1, spsAvc[1], spsAvc[2], spsAvc[3], 0xff, 0xe1, uint8_t(spsAvc.size() >> 8), uint8_t(spsAvc.size())};
+  avcc.insert(avcc.end(), spsAvc.begin(), spsAvc.end());
+  avcc.push_back(1);
+  avcc.push_back(uint8_t(ppsAvc.size() >> 8));
+  avcc.push_back(uint8_t(ppsAvc.size()));
+  avcc.insert(avcc.end(), ppsAvc.begin(), ppsAvc.end());
+
+  codec::Config cfgAvc;
+  cfgAvc.clear();
+  CHECK(avc::config(avcc.data(), uint32_t(avcc.size()), cfgAvc.avc));
+  cfgAvc.syncAvcInPlace();
+  CHECK(cfgAvc.width == 7680u && cfgAvc.height == 4320u && cfgAvc.hfiLevel() == 17u);
+
+  // HEVC 8K Main10 Level 6.0 (7680x4320) config + P010 Direct attributes + 128 MiB surface contract.
+  const auto spsHevc = makeHevcSps(7680u, 4320u, 180u, 2u, 10u);
+  const std::vector<uint8_t> ppsHevc{0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89};
+  std::vector<uint8_t> hvcc(23, 0);
+  hvcc[0] = 1; hvcc[1] = 2; hvcc[2] = 0x20; hvcc[12] = 180;
+  hvcc[16] = 0xfd; hvcc[17] = 0xfa; hvcc[18] = 0xfa; hvcc[21] = 0x03; hvcc[22] = 2;
+  auto pushArr = [&](uint8_t nt, const std::vector<uint8_t> &nal) {
+    hvcc.push_back(uint8_t(0x80u | nt)); hvcc.push_back(0); hvcc.push_back(1);
+    hvcc.push_back(uint8_t(nal.size() >> 8)); hvcc.push_back(uint8_t(nal.size()));
+    hvcc.insert(hvcc.end(), nal.begin(), nal.end());
+  };
+  pushArr(33u, spsHevc); pushArr(34u, ppsHevc);
+  codec::Config cfgHevc;
+  cfgHevc.clear();
+  CHECK(hevc::config(hvcc.data(), uint32_t(hvcc.size()), cfgHevc.hevc));
+  cfgHevc.syncHevcInPlace();
+  CHECK(cfgHevc.width == 7680u && cfgHevc.height == 4320u && cfgHevc.bitDepth == 10u);
+  CHECK(cfgHevc.hfiProfile() == 1u && cfgHevc.hfiLevel() == 10u);
+
+  const auto p10 = direct::attributesFor(7680u, 4320u, 7680u, 4320u, 10u);
+  CHECK(p10.expectedRawBytes == session::p010Bytes(7680u, 4320u));
+  CHECK(p10.expectedRawBytes <= vsmmu::kZcSlotStride8K);
+  vtcontract::Surface surf{};
+  surf.base = 4096u;
+  surf.id = 99u;
+  surf.format = vtwire::cc("x420");
+  surf.planes = 2u;
+  surf.plane[0] = {7680u, 4320u, 4096u, p10.expectedStride, 0u};
+  surf.plane[1] = {3840u, 2160u, 4096u + p10.expectedUvOffset, p10.expectedStride, 0u};
+  surf.size = 4096u + p10.expectedRawBytes;
+  CHECK(surf.size <= vtcontract::kMaxSurfaceBytes && vtcontract::surface(surf, 7680u, 4320u));
+
+  // vtcontract::format() accepts 8K avc1/hvc1 and rejects 8K av01/vp09.
+  auto wrapExt = [&](uint32_t extType, const std::vector<uint8_t> &payload) {
+    std::vector<uint8_t> out(8u + payload.size());
+    vtwire::put32(out.data(), uint32_t(out.size()));
+    vtwire::put32(out.data() + 4u, extType);
+    memcpy(out.data() + 8u, payload.data(), payload.size());
+    return out;
+  };
+  auto extAvc = wrapExt(vtwire::cc("avcC"), avcc);
+  vtwire::ImageDescription dAvc{vtwire::cc("avc1"), 7680u, 4320u, extAvc.data(), uint32_t(extAvc.size())};
+  vtcontract::FormatReport rep;
+  CHECK(vtcontract::format(dAvc, &rep, &cfgAvc));
+  auto extHevc = wrapExt(vtwire::cc("hvcC"), hvcc);
+  vtwire::ImageDescription dHevc{vtwire::cc("hvc1"), 7680u, 4320u, extHevc.data(), uint32_t(extHevc.size())};
+  CHECK(vtcontract::format(dHevc, &rep, &cfgHevc));
+  const std::vector<uint8_t> av1c{0x81u, 0x10u, 0x0cu, 0x00u};
+  auto extAv1 = wrapExt(vtwire::cc("av1C"), av1c);
+  vtwire::ImageDescription dAv1{vtwire::cc("av01"), 7680u, 4320u, extAv1.data(), uint32_t(extAv1.size())};
+  CHECK(!vtcontract::format(dAv1, &rep));
+
+  // 8K30 FrameClock defaults to 30 fps (33333 us).
+  cadence::FrameClock clk8k;
+  clk8k.init(7680u, 4320u);
+  CHECK(clk8k.targetIntervalUs == cadence::kDefault30Us && clk8k.highRate);
+}
+
+}  // namespace
+
+int main()
+{
+  testAvc4K();
+  testHevcMain10AndFullParams();
+  testHevcRandomAccessAndCancel();
+  testTimingAndCadence();
+  testDecodeControlsAndVp9Fallback();
+  test8KDecodeContracts();
+  if (gFailures) {
+    std::printf("PianoVideo VT 4K60 host tests: %d failed\n", gFailures);
+    return 1;
+  }
+  std::printf("PianoVideo VT 4K60 host tests: all passed\n");
+  return 0;
+}

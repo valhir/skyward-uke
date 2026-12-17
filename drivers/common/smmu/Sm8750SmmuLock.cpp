@@ -6,6 +6,9 @@ volatile uint32_t sm8750_apps_smmu_owner = 0;
 volatile uint32_t sm8750_gcc_vote_owner = 0;
 volatile uint32_t piano_wcn_rails_state = 0;
 volatile uint32_t piano_wcn_pmu_owner = 0;
+volatile uint32_t sm8750_scm_owner = 0;
+volatile uint32_t piano_mm_votes_owner = 0;
+volatile uint32_t piano_mm_votes[32] = {};
 
 struct PianoSpmiWords {
     volatile uint32_t owner;

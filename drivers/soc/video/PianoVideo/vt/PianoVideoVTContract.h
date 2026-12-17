@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 Leo Zhang.
+// V5a qualification contract, deliberately narrower than general AVC decoding.
+#pragma once
+#include "PianoVideoVTWire.h"
+#include "PianoVideoNative.h"
+#include "../VideoFixture.h"
+#include "PianoVideoCodec.h"
+namespace pianovideo { namespace vtcontract {
+constexpr uint32_t kMaxAuBytes = 12u << 20;
+// Bound snapshots independently of the native AU limit. Rejected frames still
+// need completion; a dfrm error reply alone does not retire a VT frame.
+constexpr uint32_t kMaxMessageBytes = 16u << 20;
+constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // bounded task wiring up to 8K 8-bit/10-bit
+constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
+inline bool atoms(const uint8_t *p, uint32_t n) {
+  const uint8_t *at = p, *end = p + n;
+  vtwire::Atom a;
+  unsigned count = 0;
+  while (at != end) if (++count > 128 || !vtwire::next(at, end, a)) return false;
+  return true;
+}
+inline bool unique(const uint8_t *p, uint32_t n, uint32_t type, vtwire::Atom &result) {
+  if (!atoms(p, n)) return false;
+  const uint8_t *at = p, *end = p + n;
+  vtwire::Atom a; bool found = false;
+  while (vtwire::next(at, end, a)) if (a.type == type) {
+    if (found) return false;
+    found = true; result = a;
+  }
+  return found;
+}
+inline bool message(const uint8_t *p, uint32_t n) {
+  if (!p || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !atoms(p, n)) return false;
+  const uint8_t *at = p + vtwire::HeaderBytes, *end = p + n;
+  vtwire::Atom a;
+  while (vtwire::next(at, end, a)) {
+    if (a.type != vtwire::cc("para") || a.size < 8) return false;
+    const uint8_t *q = p + vtwire::HeaderBytes;
+    vtwire::Atom b;
+    while (q < at - a.size - 8 && vtwire::next(q, end, b))
+      if (vtwire::be32(b.body) == vtwire::be32(a.body)) return false;
+  }
+  return true;
+}
+// Read only the bounded slice-header prefix needed for the supported progressive
+// Baseline SPS (POC type2). Emulation prevention is skipped without an extra copy.
+struct Bits {
+  const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
+  uint32_t read(unsigned count) {
+    uint32_t v = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      if (!bit && byte < n && zeros >= 2 && p[byte] == 3) { ++byte; zeros = 0; }
+      if (byte >= n) { good = false; return 0; }
+      v = (v << 1) | ((p[byte] >> (7-bit)) & 1);
+      if (++bit == 8) { zeros = p[byte] ? 0 : zeros + 1; ++byte; bit = 0; }
+    }
+    return v;
+  }
+  uint32_t ue() {
+    unsigned leading = 0;
+    while (good && !read(1)) if (++leading > 20) { good = false; return 0; }
+    return good ? ((1u << leading) - 1 + read(leading)) : 0;
+  }
+};
+inline bool idr(const uint8_t *p, uint32_t n) {
+  if (!p || n < 4 || n > kMaxAuBytes - kParameterBytes - 4 || p[0] != 0x65) return false;
+  Bits b{p + 1, n - 1};
+  const uint32_t first = b.ue(), slice = b.ue(), pps = b.ue();
+  const uint32_t frame = b.read(4), id = b.ue();
+  // No P/B slices or multiple slices/pictures; one IDR starts the only AU.
+  return b.good && first == 0 && (slice == 2 || slice == 7) && pps == 0 && frame == 0 && id <= 65535;
+}
+inline bool sample(const uint8_t *p, uint32_t n) {
+  return p && n >= 8 && n <= kMaxAuBytes - kParameterBytes && vtwire::be32(p) == n - 4 && idr(p + 4, n - 4);
+}
+inline bool normalizedAu(const uint8_t *p, uint32_t n) {
+  if (!p || n < kParameterBytes + 8 || n > kMaxAuBytes || memcmp(p, session::kAccessUnit, kParameterBytes)) return false;
+  const uint8_t start[4] = {0, 0, 0, 1};
+  if (memcmp(p + kParameterBytes, start, 4) || !idr(p + kParameterBytes + 4, n - kParameterBytes - 4)) return false;
+  // Another Annex-B start code is a second slice/AU or unsupported NAL. Reject
+  // forbidden raw 00 00 {00,01,02}; emulation-prevented fixture passes.
+  for (uint32_t i = kParameterBytes + 5; i + 2 < n; ++i)
+    if (!p[i] && !p[i+1] && p[i+2] < 3) return false;
+  return true;
+}
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap) {
+  if (!sample(p, n) || !out || cap < n + kParameterBytes) return 0;
+  memcpy(out, session::kAccessUnit, kParameterBytes);
+  vtwire::put32(out + kParameterBytes, 1);
+  memcpy(out + kParameterBytes + 4, p + 4, n - 4);
+  const uint32_t bytes = n + kParameterBytes;
+  return normalizedAu(out, bytes) ? bytes : 0;
+}
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const codec::Config &cfg, bool prepend) {
+  return cfg.normalize(p,n,out,cap,prepend);
+}
+inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const avc::Config &cfg, bool prepend) {
+  return avc::normalize(p,n,out,cap,cfg,prepend);
+}
+// Target version6 indexed keys are stable table positions, confirmed in the
+// decoded 27.3 initializer: SampleDescriptionExtensionAtoms=49 (0x1972d1cd8),
+// avcC=105 and sinf=109 (0x1972d2038; constant strings 0x19735aff4).
+inline bool dictionaryEntry(const uint8_t *p, uint32_t n, uint16_t index, const char *name, vtwire::Atom &out, bool *present = nullptr) {
+  if (!atoms(p,n)) return false;
+  const uint8_t *at=p,*end=p+n; vtwire::Atom item; bool found=false;
+  while (vtwire::next(at,end,item)) {
+    if (item.type != vtwire::cc("keyv") || !atoms(item.body,item.size)) return false;
+    const uint8_t *q=item.body,*e=q+item.size;vtwire::Atom key,value;
+    if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
+    bool match=false;
+    if (key.type==vtwire::cc("idxk")) {
+      if (key.size!=2) return false;
+      match=(uint32_t(key.body[0])|(uint32_t(key.body[1])<<8))==index;
+    } else if (key.type==vtwire::cc("strk")) {
+      char text[128];if(!vtwire::plistString(key.body,key.size,text,sizeof text))return false;
+      match=!strcmp(text,name);
+    } else return false;
+    if (match) { if(present)*present=true;if(found)return false;found=true;out=value; }
+  }
+  return found;
+}
+inline bool plistData(const uint8_t *p,uint32_t n,const uint8_t *&bytes,uint32_t &count) {
+  if (!p || n<41 || memcmp(p,"bplist00",8))return false;
+  const uint8_t *t=p+n-32;const unsigned os=t[6];
+  if (!os || os>8 || t[7]!=1 || vtwire::be64(t+8)!=1 || vtwire::be64(t+16)!=0)return false;
+  const uint64_t table=vtwire::be64(t+24);if(table<9 || table>n-32 || os>n-32-table)return false;
+  uint64_t at=0;for(unsigned i=0;i<os;++i)at=(at<<8)|p[table+i];
+  if(at<8 || at>=table || (p[at]&0xf0)!=0x40)return false;
+  uint64_t length=p[at++]&15;
+  if(length==15){if(at>=table || (p[at]&0xf0)!=0x10 || (p[at]&15)>3)return false;
+    const unsigned size=1u<<(p[at++]&15);if(size>table-at)return false;
+    length=0;for(unsigned i=0;i<size;++i)length=(length<<8)|p[at++];
+  }
+  if(length>UINT32_MAX || length!=table-at)return false;
+  bytes=p+at;count=uint32_t(length);return true;
+}
+struct ScratchGuard {
+  codec::Config *p = nullptr;
+  bool own = false;
+  ~ScratchGuard() { if (own) delete p; }
+};
+inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec::Config *scratch=nullptr) {
+  using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
+  auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
+  if (!unique(fdsc.body,fdsc.size,cc("mdia"),media) || media.size!=4 || le32(media.body)!=cc("vide") ||
+      !unique(fdsc.body,fdsc.size,cc("codc"),codec) || codec.size!=4 ||
+      !unique(fdsc.body,fdsc.size,cc("vdim"),dimensions) || dimensions.size!=8 ||
+      le32(dimensions.body)!=cfg.width || le32(dimensions.body+4)!=cfg.height ||
+      !unique(fdsc.body,fdsc.size,cc("extn"),extensions) || !unique(extensions.body,extensions.size,cc("dict"),dictionary))return false;
+  const uint32_t fourcc=le32(codec.body);
+  const bool codecMatch=(cfg.kind==session::Codec::Avc && fourcc==cc("avc1")) ||
+                        (cfg.kind==session::Codec::Hevc && (fourcc==cc("hvc1") || fourcc==cc("hev1"))) ||
+                        (cfg.kind==session::Codec::Av1 && fourcc==cc("av01")) ||
+                        (cfg.kind==session::Codec::Vp9 && fourcc==cc("vp09"));
+  if (!codecMatch) return false;
+  Atom protection; bool protectedData=false;
+  dictionaryEntry(dictionary.body,dictionary.size,101,"CommonEncryptionProtected",protection,&protectedData);
+  dictionaryEntry(dictionary.body,dictionary.size,102,"CommonEncryptionTrackEncryptionBox",protection,&protectedData);
+  dictionaryEntry(dictionary.body,dictionary.size,103,"CommonEncryptionOriginalFormat",protection,&protectedData);
+  if (protectedData || !dictionaryEntry(dictionary.body,dictionary.size,49,"SampleDescriptionExtensionAtoms",description) || description.type!=cc("dict"))return false;
+  dictionaryEntry(description.body,description.size,109,"sinf",protection,&protectedData);
+  if (protectedData) return false;
+  const uint16_t extIdx=(cfg.kind==session::Codec::Avc)?105:0xffff;
+  const char *extName=(cfg.kind==session::Codec::Avc)?"avcC":(cfg.kind==session::Codec::Hevc)?"hvcC":(cfg.kind==session::Codec::Av1)?"av1C":"vpcC";
+  ScratchGuard guard{scratch?scratch:new codec::Config(),!scratch};
+  codec::Config *incoming=guard.p;
+  if (!incoming) return false;
+  auto parseConfig=[&](const uint8_t *p, uint32_t n) -> bool {
+    incoming->clear();
+    if (cfg.kind==session::Codec::Avc) { if (!avc::config(p,n,incoming->avc)) return false; incoming->syncAvcInPlace(); }
+    else if (cfg.kind==session::Codec::Hevc) { if (!hevc::config(p,n,incoming->hevc)) return false; incoming->syncHevcInPlace(); }
+    else if (cfg.kind==session::Codec::Av1) { if (!av1::config(p,n,cfg.width,cfg.height,incoming->av1)) return false; incoming->syncAv1InPlace(); }
+    else if (cfg.kind==session::Codec::Vp9) { if (!vp9::config(p,n,cfg.width,cfg.height,incoming->vp9)) return false; incoming->syncVp9InPlace(); }
+    else return false;
+    return true;
+  };
+  if (dictionaryEntry(description.body,description.size,extIdx,extName,configuration)) {
+    if (configuration.type!=cc("datv")) return false;
+    const uint8_t *p=nullptr; uint32_t n=0;
+    if (!plistData(configuration.body,configuration.size,p,n)) return false;
+    if (!parseConfig(p,n)) return false;
+    return cfg.same(*incoming);
+  }
+  if (cfg.kind==session::Codec::Avc) return false;
+  // CoreMedia serializes SampleDescriptionExtensionAtoms keys as numeric idxk table indices.
+  if (!atoms(description.body,description.size)) return false;
+  const uint8_t *at=description.body,*end=description.body+description.size;
+  vtwire::Atom item; unsigned matched=0;
+  while (vtwire::next(at,end,item)) {
+    if (item.type!=cc("keyv") || !atoms(item.body,item.size)) return false;
+    const uint8_t *q=item.body,*e=q+item.size; vtwire::Atom key,value;
+    if (!vtwire::next(q,e,key) || !vtwire::next(q,e,value) || q!=e) return false;
+    if (key.type!=cc("idxk") || key.size!=2 || value.type!=cc("datv")) continue;
+    const uint16_t idx=uint16_t(uint16_t(key.body[0])|(uint16_t(key.body[1])<<8));
+    if (idx==105 || idx==109) continue;
+    const uint8_t *p=nullptr; uint32_t n=0;
+    if (!plistData(value.body,value.size,p,n)) continue;
+    if (!parseConfig(p,n)) continue;
+    if (!cfg.same(*incoming)) return false;
+    ++matched;
+  }
+  return matched==1;
+}
+inline bool sampleFormat(const vtwire::Atom &fdsc,const avc::Config &cfg) {
+  ScratchGuard guard{new codec::Config(),true};
+  if (!guard.p) return false;
+  guard.p->clear(); guard.p->avc=cfg; guard.p->syncAvcInPlace();
+  return sampleFormat(fdsc,*guard.p);
+}
+struct InputReport {
+  int64_t token = 0;
+  int64_t durVal = 0;
+  int32_t durScale = 0;
+  bool hasToken = false, transportReject = false, isKey = false, isHevc = false;
+  uint32_t flags = 0;
+  avc::Picture picture;
+  hevc::Picture hevcPicture;
+  uint32_t parameterType = 0, bytes = 0;
+  const uint8_t *data = nullptr;
+  const char *decision = "frame-parameter";
+};
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, codec::Config *scratch = nullptr) {
+  r = InputReport{};
+  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
+  vtwire::Param p; vtwire::Atom sbuf,sdat;
+  if (cfg) {
+    if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    r.decision = "decode-flags";
+    if (!vtwire::param(m,n,vtwire::cc(",dfl"),p) || p.type != vtwire::cc("=u32") || p.size != 4) { r.transportReject = true; return false; }
+    r.flags = vtwire::be32(p.value);
+    // A synchronous callback cannot wait for a guest reply through selector3.
+    if (!(r.flags & 1) || (r.flags & ~15u)) { r.transportReject = true; return false; }
+    r.decision = "unsupported-frame-options";
+    if (vtwire::param(m,n,vtwire::cc(",fop"),p)) { r.transportReject = true; return false; }
+  }
+  r.decision = "sample-parameter";
+  if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
+  r.parameterType = p.type;
+  if (p.type != vtwire::cc("=sbf")) return false;
+  r.decision = "sbuf-layout";
+  if (!unique(p.value,p.size,vtwire::cc("sbuf"),sbuf)) return false;
+  r.decision = "sdat-layout";
+  if (!unique(sbuf.body,sbuf.size,vtwire::cc("sdat"),sdat)) return false;
+  r.data = sdat.body; r.bytes = sdat.size; r.decision = "sample-not-qualified";
+  if (cfg) {
+    r.decision = "sample-metadata";
+    vtwire::Atom number, sizes, timing, outputPts, protectedAtom;
+    auto le32 = [](const uint8_t *q) { uint32_t v; memcpy(&v,q,4); return v; };
+    // Payloads here are memory blocks in the target serializer, unlike BE atoms
+    // and PV scalar parameters (decoded 27.3 AppendNumSamples/SizeArray).
+    if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
+        !unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes ||
+        !unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72) return false;
+    auto finiteTime = [&](const uint8_t *q, bool required) {
+      const uint32_t scale = le32(q+8), flags = le32(q+12);
+      if (!required && flags == 0) return true; // explicitly invalid DTS is legal
+      return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
+    };
+    if (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false)) return false;
+    {
+      const uint32_t dflags = le32(timing.body + 12);
+      if (dflags & 1u) {
+        int64_t dv = 0;
+        memcpy(&dv, timing.body, 8);
+        r.durVal = dv;
+        r.durScale = int32_t(le32(timing.body + 8));
+      }
+    }
+    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) &&
+        (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
+    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("crpt"),protectedAtom) ||
+        vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),protectedAtom)) return false;
+    r.decision = "sample-format-change";
+    vtwire::Atom fdsc;
+    if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) &&
+        (!unique(sbuf.body,sbuf.size,vtwire::cc("fdsc"),fdsc) || !sampleFormat(fdsc,*cfg,scratch)))return false;
+    r.decision = "sample-not-qualified";
+    if (cfg->kind == session::Codec::Avc) {
+      if (!avc::accessUnit(r.data,r.bytes,cfg->avc,&r.picture)) return false;
+      r.isKey = r.picture.idr;
+    } else if (cfg->kind == session::Codec::Hevc) {
+      if (!hevc::accessUnit(r.data,r.bytes,cfg->hevc,&r.hevcPicture)) return false;
+      r.isHevc = true;
+      r.isKey = r.hevcPicture.irap;
+    } else if (!cfg->accessUnit(r.data,r.bytes,&r.isKey)) return false;
+  } else if (!sample(r.data,r.bytes)) return false;
+  r.decision = "accept"; return true;
+}
+inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const avc::Config *cfg) {
+  if (!cfg) return inputRequest(m,n,r,static_cast<const codec::Config *>(nullptr));
+  ScratchGuard guard{new codec::Config(),true};
+  if (!guard.p) return false;
+  guard.p->clear(); guard.p->avc=*cfg; guard.p->syncAvcInPlace();
+  return inputRequest(m,n,r,guard.p);
+}
+struct FormatReport {
+  uint32_t parameterType = 0, bytes = 0, declared = 0, codec = 0, width = 0, height = 0;
+  uint32_t extensionBytes = 0, atomBytes = 0, avcBytes = 0;
+  bool terminalZero = false;
+  const char *decision = "missing-fds";
+};
+// QuickTime ImageDescription extensions alone may end in a zero u32. The
+// native CM bridge includes it in the declared size. Recognize it only at an
+// atom boundary and at the exact end; message/sample atoms remain strict.
+inline bool imageExtensions(const uint8_t *p, uint32_t n, uint32_t &atomBytes, bool &terminalZero) {
+  atomBytes = 0; terminalZero = false;
+  if (!p) return false;
+  const uint8_t *at = p, *end = p + n;
+  vtwire::Atom a;
+  unsigned count = 0;
+  while (at != end) {
+    if (end - at == 4 && !vtwire::be32(at)) { terminalZero = true; atomBytes = n - 4; return true; }
+    if (++count > 128 || !vtwire::next(at, end, a)) return false;
+  }
+  atomBytes = n;
+  return true;
+}
+inline bool format(const vtwire::ImageDescription &d, FormatReport *report = nullptr, codec::Config *config = nullptr) {
+  using namespace vtwire;
+  FormatReport local;
+  FormatReport &r = report ? *report : local;
+  r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
+  r.avcBytes = 0;
+  r.decision = "extension-layout";
+  if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
+  r.decision = "codec";
+  const bool isAvc = d.codec == cc("avc1");
+  const bool isHevc = d.codec == cc("hvc1") || d.codec == cc("hev1");
+  const bool isAv1 = d.codec == cc("av01");
+  const bool isVp9 = d.codec == cc("vp09");
+  if (!isAvc && !isHevc && !isAv1 && !isVp9) return false;
+  r.decision = "dimensions";
+  const uint32_t maxDim = (isAvc || isHevc) ? 7680u : 4096u;
+  const uint64_t maxArea = (isAvc || isHevc) ? (138240ull * 256ull) : (4096ull * 2176ull);
+  if (d.width < 64 || d.width > maxDim || d.height < 64 || d.height > maxDim ||
+      uint64_t(d.width) * uint64_t(d.height) > maxArea || (d.width & 1) || (d.height & 1))
+    return false;
+  Atom protectedAtom;
+  r.decision = "protected";
+  if (find(d.extensions, r.atomBytes, cc("sinf"), protectedAtom)) return false;
+  ScratchGuard guard{config?config:new codec::Config(),!config};
+  codec::Config *parsed=guard.p;
+  if (!parsed) { r.decision="no-memory"; return false; }
+  parsed->clear();
+  parsed->fourcc = d.codec;
+  if (isAvc) {
+    r.decision = "protected-or-hevc";
+    if (find(d.extensions, r.atomBytes, cc("hvcC"), protectedAtom) || find(d.extensions, r.atomBytes, cc("av1C"), protectedAtom) ||
+        find(d.extensions, r.atomBytes, cc("vpcC"), protectedAtom)) return false;
+    r.decision = "avcC-missing-or-duplicate";
+    Atom avcAtom;
+    if (!unique(d.extensions, r.atomBytes, cc("avcC"), avcAtom)) return false;
+    r.avcBytes = avcAtom.size;
+    r.decision = "avcC-configuration";
+    if (!avc::config(avcAtom.body, avcAtom.size, parsed->avc)) return false;
+    r.decision = "dimensions";
+    if (d.width != parsed->avc.s.width || d.height != parsed->avc.s.height) return false;
+    parsed->syncAvcInPlace();
+  } else if (isHevc) {
+    r.decision = "protected-or-conflict";
+    if (find(d.extensions, r.atomBytes, cc("avcC"), protectedAtom) || find(d.extensions, r.atomBytes, cc("av1C"), protectedAtom) ||
+        find(d.extensions, r.atomBytes, cc("vpcC"), protectedAtom)) return false;
+    r.decision = "hvcC-missing-or-duplicate";
+    Atom hvcAtom;
+    if (!unique(d.extensions, r.atomBytes, cc("hvcC"), hvcAtom)) return false;
+    r.avcBytes = hvcAtom.size;
+    r.decision = "hvcC-configuration";
+    if (!hevc::config(hvcAtom.body, hvcAtom.size, parsed->hevc)) return false;
+    r.decision = "dimensions";
+    if (d.width != parsed->hevc.s.width || d.height != parsed->hevc.s.height) return false;
+    parsed->syncHevcInPlace();
+  } else if (isAv1) {
+    r.decision = "protected-or-conflict";
+    if (find(d.extensions, r.atomBytes, cc("avcC"), protectedAtom) || find(d.extensions, r.atomBytes, cc("hvcC"), protectedAtom) ||
+        find(d.extensions, r.atomBytes, cc("vpcC"), protectedAtom)) return false;
+    r.decision = "av1C-missing-or-duplicate";
+    Atom av1Atom;
+    if (!unique(d.extensions, r.atomBytes, cc("av1C"), av1Atom)) return false;
+    r.avcBytes = av1Atom.size;
+    r.decision = "av1C-configuration";
+    if (!av1::config(av1Atom.body, av1Atom.size, d.width, d.height, parsed->av1)) return false;
+    parsed->syncAv1InPlace();
+  } else {
+    r.decision = "protected-or-conflict";
+    if (find(d.extensions, r.atomBytes, cc("avcC"), protectedAtom) || find(d.extensions, r.atomBytes, cc("hvcC"), protectedAtom) ||
+        find(d.extensions, r.atomBytes, cc("av1C"), protectedAtom)) return false;
+    r.decision = "vpcC-missing-or-duplicate";
+    Atom vpcAtom;
+    if (!unique(d.extensions, r.atomBytes, cc("vpcC"), vpcAtom)) return false;
+    r.avcBytes = vpcAtom.size;
+    r.decision = "vpcC-configuration";
+    if (!vp9::config(vpcAtom.body, vpcAtom.size, d.width, d.height, parsed->vp9)) return false;
+    parsed->syncVp9InPlace();
+  }
+  r.decision = "accept";
+  return true;
+}
+inline bool format(const vtwire::ImageDescription &d, FormatReport *report, avc::Config *config) {
+  ScratchGuard guard{config?new codec::Config():nullptr,config!=nullptr};
+  if (config && !guard.p) return false;
+  if (!format(d, report, guard.p)) return false;
+  if (config) {
+    if (guard.p->kind != session::Codec::Avc) return false;
+    *config = guard.p->avc;
+  }
+  return true;
+}
+// Shared by dsta/dcan and by the real CoreMedia serializer host test.
+inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::Config *config = nullptr) {
+  using namespace vtwire;
+  r = FormatReport{};
+  r.decision = "message-layout";
+  if (!message(m, n)) return false;
+  Param p;
+  r.decision = "missing-fds";
+  if (!param(m, n, cc(",fds"), p)) return false;
+  r.parameterType = p.type; r.bytes = p.size;
+  if (p.size >= 4) r.declared = be32(p.value);
+  r.decision = "fds-type";
+  if (p.type != cc("=fds")) return false;
+  ImageDescription d;
+  r.decision = "image-description";
+  if (!imageDescription(p.value, p.size, d)) return false;
+  r.codec = d.codec; r.width = d.width; r.height = d.height; r.extensionBytes = d.extensionsSize;
+  r.decision = "declared-size";
+  if (r.declared != p.size) return false;
+  return format(d, &r, config);
+}
+inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, avc::Config *config) {
+  ScratchGuard guard{config ? new codec::Config() : nullptr, config != nullptr};
+  if (config && !guard.p) { r.decision = "no-memory"; return false; }
+  if (!formatRequest(m, n, r, guard.p)) return false;
+  if (config) {
+    if (guard.p->kind != session::Codec::Avc) return false;
+    *config = guard.p->avc;
+  }
+  return true;
+}
+inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
+  return rows && width && stride >= width && offset <= size && width <= size-offset && rows-1 <= (size-offset-width)/stride;
+}
+inline bool layout(const native::Layout &l, uint64_t length, uint32_t expectW = 320, uint32_t expectH = 240) {
+  const uint32_t bpp = (l.bitdepth == 10 && l.format == vtwire::cc("x420")) ? 2u
+                     : (l.bitdepth == 8  && l.format == vtwire::cc("420v")) ? 1u : 0u;
+  return bpp && l.width == expectW && l.height == expectH && !(l.cropX & 1) && !(l.cropY & 1) &&
+    l.stride >= (l.cropX + l.width) * bpp && l.scanlines >= l.cropY + l.height &&
+    l.yOffset == 0 && l.uvOffset >= uint64_t(l.stride) * l.scanlines && l.bytes <= length &&
+    extent(l.yOffset + uint64_t(l.cropY) * l.stride + uint64_t(l.cropX) * bpp, l.stride, l.height, uint64_t(l.width) * bpp, l.bytes) &&
+    extent(l.uvOffset + uint64_t(l.cropY / 2) * l.stride + uint64_t(l.cropX) * bpp, l.stride, l.height / 2, uint64_t(l.width) * bpp, l.bytes);
+}
+struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t nonlinear = 0; };
+struct Surface {
+  uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[2];
+};
+inline bool surface(const Surface &s, uint32_t expectW = 320, uint32_t expectH = 240) {
+  const uint32_t bpp = (s.format == vtwire::cc("x420")) ? 2u
+                     : ((s.format == vtwire::cc("420v") || s.format == vtwire::cc("420f")) ? 1u : 0u);
+  return bpp && s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX-s.size && s.planes == 2 &&
+    s.plane[0].width == expectW && s.plane[0].height == expectH &&
+    s.plane[1].width == expectW / 2 && s.plane[1].height == expectH / 2 &&
+    !s.plane[0].nonlinear && !s.plane[1].nonlinear &&
+    extent(s.plane[0].offset, s.plane[0].stride, expectH, uint64_t(expectW) * bpp, s.size) &&
+    extent(s.plane[1].offset, s.plane[1].stride, expectH / 2, uint64_t(expectW) * bpp, s.size) &&
+    s.plane[1].offset >= s.plane[0].offset + uint64_t(expectH - 1) * s.plane[0].stride + uint64_t(expectW) * bpp;
+}
+// Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
+// IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
+// GetBaseAddressOfPlane 0x1876b7c2c. Neighbouring bytes are not this flag.
+inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t expectW = 320, uint32_t expectH = 240) {
+  if (!b || n != 0xc68) return false;
+  auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x,b+at,8); return x; };
+  auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x,b+at,4); return x; };
+  v.base=u64(0); v.id=u32(0x18); v.size=u64(0x20); v.format=u32(0x48); v.planes=u32(0x58);
+  for (unsigned p=0;p<2;++p) {
+    const uint32_t at=0x88+p*0x98;
+    v.plane[p]={u64(at),u64(at+8),u64(at+0x18),u64(at+0x20),b[at+0x6c]};
+  }
+  return v.id==id && surface(v, expectW, expectH);
+}
+// All calls under the session lock. Invalid input does not consume the one-AU
+// budget. Cancellation suppresses success, settles an accepted frame once.
+struct RejectedFrame { int64_t token = 0; int error = 0; };
+// Independent of the single accepted AU. A full queue fails the transport, so
+// the guest's send-error path completes its frame without losing a token.
+struct RejectedFrames {
+  static constexpr unsigned Capacity = 8;
+  RejectedFrame frames[Capacity];
+  unsigned head = 0, count = 0;
+  bool push(int64_t token, int error) {
+    if (!error || count == Capacity) return false;
+    frames[(head + count) % Capacity] = {token,error}; ++count; return true;
+  }
+  bool pop(RejectedFrame &frame) {
+    if (!count) return false;
+    frame = frames[head]; head = (head + 1) % Capacity; --count; return true;
+  }
+};
+// Undecodable random-access skipped pictures (e.g. post-seek HEVC RASL) retire with err=0, inf=3 and no IOSurface.
+struct DroppedFrames {
+  static constexpr unsigned Capacity = 8;
+  int64_t tokens[Capacity] = {};
+  unsigned head = 0, count = 0;
+  bool push(int64_t token) {
+    if (count == Capacity) return false;
+    tokens[(head + count) % Capacity] = token;
+    ++count;
+    return true;
+  }
+  bool pop(int64_t &token) {
+    if (!count) return false;
+    token = tokens[head];
+    head = (head + 1) % Capacity;
+    --count;
+    return true;
+  }
+};
+struct State {
+  bool started = false, accepted = false, completed = false, terminal = false, cancelled = false;
+  bool accept() { if (!started || accepted || terminal || cancelled) return false; accepted = true; return true; }
+  bool complete() { if (!accepted || completed) return false; completed = true; return true; }
+  bool success() const { return accepted && !completed && !cancelled; }
+  // VT's WaitForAsynchronousFrames calls FinishDelayedFrames even after a
+  // rejected sample. No native input means nothing to drain or terminate.
+  void finish() { if (accepted) terminal = true; }
+  void cancel() { cancelled = terminal = true; }
+};
+} }
