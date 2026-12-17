@@ -1,0 +1,34 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 文档索引
+
+## 项目与移植状态
+
+- [项目首页与当前概览](../README.md)
+- [移植证据台账](../porting.toml)：按子系统记录硬件事实、来源和验证等级。
+- [升级与演进计划](UPGRADE-PLAN.md)：对照 `UniXNU-sheng` 与 `UniXNU-xiaomipad8pro` 的分阶段改进路线（Phase A–D）。
+- [早期调研与路线规划](RESEARCH-PHASE0.md)：背景资料；阶段计划可能落后于当前实现。
+
+## GPU / 图形
+
+- [Adreno 735 Native Metal v2](GPU-NATIVEMETAL-V2.md)
+- [GPU 拖动与性能记录](GPU-MUYU-DRAG.md)
+
+## Wi-Fi
+
+- [操作与交接](../README-WIFI.md)：当前实机结果、离线交付物和后续操作入口。
+- [驱动流程核查](WIFI-MUYU-FLOW.md)：上电、接收与入网流程索引。
+- [Boot 与复测历史](WIFI-MUYU-FLOW-HISTORY.md)：Boot 55–88 等历史实验记录。
+- [QWZ 研究记录](WIFI-QWZ.md)
+- [QWZ RXDMA 主索引](WIFI-QWZ-RXDMA.md)：保留原章节锚点，正文拆为 [第 1–20 节](WIFI-QWZ-RXDMA-01-20.md)、[第 21–38 节](WIFI-QWZ-RXDMA-21-38.md)、[第 39–60 节](WIFI-QWZ-RXDMA-39-60.md)、[第 61–83 节](WIFI-QWZ-RXDMA-61-83.md)。
+
+## 子系统驱动文档
+
+[驱动目录布局说明](../drivers/README.md) 介绍板级实现、SoC 服务和公共组件的职责边界。驱动实现、启动参数和测试说明放在各组件目录的 README 中：
+
+- [Wi-Fi](../drivers/soc/wifi/PianoWifi/README.md)
+- [蓝牙](../drivers/soc/bluetooth/README.md)
+- [电源](../drivers/soc/power/README.md)
+- [音频](../drivers/board/muyu/audio/README.md)
+- [触控](../drivers/board/muyu/touch/README.md)
+- [背光](../drivers/board/muyu/backlight/README.md)
+- [按键](../drivers/board/muyu/input/README.md)
