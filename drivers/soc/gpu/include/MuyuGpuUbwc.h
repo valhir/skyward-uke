@@ -28,6 +28,8 @@ IOReturn native_adreno_ubwc_register_inplace(uint64_t anchor_pa,
                                              uint32_t flag_pitch, uint32_t total_bytes);
 void native_adreno_ubwc_forget_pa(uint64_t pa);
 bool native_adreno_ubwc_lookup(uint64_t anchor_pa, struct MuyuGpuUbwcQuery *out);
+void native_adreno_dpu_note_pa(uint64_t anchor_pa);
+bool native_adreno_dpu_pa_seen(uint64_t anchor_pa);
 
 #ifdef __cplusplus
 }

@@ -945,6 +945,8 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
         if(!memcmp(p,"DPUQ",4)) {
             if(request->bytes!=4 || !entry->memory.imported() || !entry->memory.spanCount() ||
                !entry->memory.spans()[0].physical)return kIOReturnBadArgument;
+            if(!native_adreno_dpu_pa_seen(entry->memory.spans()[0].physical))
+                return kIOReturnNotFound;
             memcpy(entry->metadata,request->text,request->bytes);
             entry->metadata_bytes=request->bytes;
             return kIOReturnSuccess;

@@ -19,7 +19,7 @@ static constexpr unsigned kDeadlineBoostLevel = 9u;  // 950 MHz (16.50 GB/s full
 static constexpr unsigned kNominalTop = 9u;          // 950 MHz (16.50 GB/s full DDR, NOMINAL ACD 0xa8285ffd)
 static constexpr uint64_t kUtilWindowNs = 12000000ull; // 12 ms minimum frame-scale utilization window
 static constexpr uint64_t kTapHoldMaxNs = 350000000ull;       // 350 ms single-tap pulse
-static constexpr uint64_t kDragTurboHoldNs = 120000000ull;    // 120 ms L11 turbo latch (independent of L9 dragHoldNs)
+static constexpr uint64_t kDragTurboHoldNs = 250000000ull;    // 250 ms L11 turbo latch (independent of L9 dragHoldNs)
 static constexpr uint64_t kTouchStreakGapNs = 250000000ull;   // <=250 ms between events builds drag streak
 static constexpr uint64_t kWakeHoldNs = 150000000ull;         // 150 ms on idle->active resume
 static constexpr uint64_t kIdleDropNs = 200000000ull;         // 200 ms idle before floor drop (prevents inter-frame IFPC thrashing)
@@ -123,17 +123,18 @@ struct GpuDcvsState {
         unsigned reason = 0u;
         if (utilReady) {
             runNs = (evalBusy * 100ull >= evalDt * 95ull) ? (runNs + evalDt) : 0ull;
-            if (evalBusy * 100ull >= evalDt * 60ull) {
+            if (evalBusy * 100ull >= evalDt * 45ull) {
                 if (turboHighStreak < 8u) ++turboHighStreak;
             } else {
                 turboHighStreak = 0u;
             }
-            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * 50ull) {
+            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * 40ull) {
                 if (dragDeadlineStreak < 8u) ++dragDeadlineStreak;
             } else {
                 dragDeadlineStreak = 0u;
             }
-            if (evalBusy * 100ull > evalDt * 90ull || runNs >= 32000000ull) {
+            if (evalBusy * 100ull > evalDt * 75ull || runNs >= 24000000ull ||
+                (in.deadlineBoost && evalBusy * 100ull >= evalDt * 45ull)) {
                 want = top;
                 reason = 1u;
             } else {
@@ -146,9 +147,9 @@ struct GpuDcvsState {
                 } else if (utilActive) {
                     if (cur > nomTop) {
                         // In TURBO voltage tier (L10/L11, ACD 0xa02f5ffd): step directly back to nominal full-DDR
-                        // L9 (950 MHz) once busy <= 48% for 3 consecutive >=12ms windows (~48 ms), avoiding sticky L11 on sparse pulses.
-                        if (evalBusy * 100ull <= evalDt * 48ull) {
-                            if (++down >= 3u) {
+                        // L9 (950 MHz) once busy <= 32% for 4 consecutive >=12ms windows, avoiding mid-scroll oscillation.
+                        if (evalBusy * 100ull <= evalDt * 32ull) {
+                            if (++down >= 4u) {
                                 want = nomTop;
                                 reason = 3u;
                             }
@@ -220,15 +221,12 @@ struct GpuDcvsState {
         // Tiered touch boost:
         //   - Single tap (<3 events): L6 (736 MHz) avoids max DDR ACV perfmode=8.
         //   - Sustained drag (>=3 events): L9 (950 MHz, full 16.5 GB/s DDR) for dragHoldNs, or
-        //     short L11 (1100 MHz) turbo latch (<=120 ms) once genuinely shader-bound (busy >= 60% or deadline + >= 50%).
+        //     L11 (1100 MHz) turbo latch (250 ms) once busy >= 45% (2 windows), deadline + >= 40%, or >75% spike.
         const bool inDrag = (in.dragHoldNs > 0ull) && (in.nowNs < dragEndNs);
         const bool inTap = (in.dragHoldNs > 0ull) && (in.nowNs < tapEndNs);
         if (inDrag) {
-            // 15-59% busy dragging fits cleanly at L9 (950 MHz) with full 16.50 GB/s DDR bandwidth;
-            // only latch L11 (1100 MHz TURBO_L2) briefly (120 ms) when genuinely sustained-heavy
-            // (2 consecutive >=12 ms windows at >=60% busy or deadline + >=50% busy, or >90% single spike).
-            if (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 2u ||
-                              evalBusy * 100ull > evalDt * 90ull)) {
+            if (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
+                              evalBusy * 100ull > evalDt * 75ull)) {
                 const uint64_t turboHold = (in.dragHoldNs < kDragTurboHoldNs) ? in.dragHoldNs : kDragTurboHoldNs;
                 if (dragTurboEndNs < in.nowNs + turboHold) {
                     dragTurboEndNs = in.nowNs + turboHold;
@@ -249,8 +247,8 @@ struct GpuDcvsState {
         }
 
         if (in.deadlineBoost) {
-            const unsigned dlLvl = (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 2u ||
-                                                  evalBusy * 100ull > evalDt * 90ull))
+            const unsigned dlLvl = (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
+                                                  evalBusy * 100ull > evalDt * 75ull))
                 ? top
                 : (kDeadlineBoostLevel < top ? kDeadlineBoostLevel : top);
             if (want < dlLvl) {

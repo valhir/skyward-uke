@@ -62,6 +62,23 @@ struct HostUbwcSlot {
     uint32_t total_bytes = 0;
 };
 static std::vector<HostUbwcSlot> gHostUbwcSlots;
+static std::vector<uint64_t> gHostDpuSeenPas;
+
+void native_adreno_dpu_note_pa(uint64_t anchor_pa) {
+    if (!anchor_pa) return;
+    for (uint64_t pa : gHostDpuSeenPas) {
+        if (pa == anchor_pa) return;
+    }
+    gHostDpuSeenPas.push_back(anchor_pa);
+}
+
+bool native_adreno_dpu_pa_seen(uint64_t anchor_pa) {
+    if (!anchor_pa) return false;
+    for (uint64_t pa : gHostDpuSeenPas) {
+        if (pa == anchor_pa) return true;
+    }
+    return false;
+}
 
 IOReturn native_adreno_ubwc_register_companion(uint64_t anchor_pa, void *companion_md, uint64_t companion_pa,
                                                uint32_t pixel_offset, uint32_t pixel_pitch,
@@ -99,11 +116,19 @@ void native_adreno_ubwc_forget_pa(uint64_t pa) {
             ++i;
         }
     }
+    for (size_t i = 0; i < gHostDpuSeenPas.size();) {
+        if (gHostDpuSeenPas[i] == pa) {
+            gHostDpuSeenPas.erase(gHostDpuSeenPas.begin() + i);
+        } else {
+            ++i;
+        }
+    }
 }
 bool native_adreno_ubwc_lookup(uint64_t anchor_pa, struct MuyuGpuUbwcQuery *out) {
     if (!out) return false;
     *out = MuyuGpuUbwcQuery{};
     out->anchorPa = anchor_pa;
+    native_adreno_dpu_note_pa(anchor_pa);
     for (const auto &s : gHostUbwcSlots) {
         if (s.anchor_pa == anchor_pa) {
             out->found = true;
@@ -990,6 +1015,7 @@ static void writeLe64(uint8_t *p, uint64_t v) {
 
 void testUbwcScanoutMetadata() {
     gHostUbwcSlots.clear();
+    gHostDpuSeenPas.clear();
     EnvFixture env;
     CHECK(env.init(false));
 
@@ -1009,11 +1035,19 @@ void testUbwcScanoutMetadata() {
     NativeAdrenoAbiBoAllocReply comp_rep{};
     CHECK(uc.importBo(&comp_req, reinterpret_cast<void *>(0x1), &comp_rep) == kIOReturnSuccess);
 
-    // 1. DPUQ on imported anchor succeeds; wrong length or un-imported BO fails.
+    // 1. DPUQ rejects unseen PAs (kIOReturnNotFound), succeeds once display scanout notes the PA,
+    //    and forgets it again on native_adreno_ubwc_forget_pa(); wrong length or owned BO returns kIOReturnBadArgument.
     NativeAdrenoAbiMetadata meta{};
     meta.handle = anchor_rep.handle;
     meta.bytes = 4;
     std::memcpy(meta.text, "DPUQ", 4);
+    const uint64_t anchorPa = uc.memoryOf(anchor_rep.handle)->spans()[0].physical;
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnNotFound);
+    native_adreno_dpu_note_pa(anchorPa);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
+    native_adreno_ubwc_forget_pa(anchorPa);
+    CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnNotFound);
+    native_adreno_dpu_note_pa(anchorPa);
     CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
 
     meta.bytes = 5;
@@ -1038,7 +1072,6 @@ void testUbwcScanoutMetadata() {
     writeLe32(reinterpret_cast<uint8_t *>(meta.text) + 24, ubwcTotal);
     CHECK(uc.dispatch(NativeAdrenoMethodSetMetadata, &meta, sizeof(meta), nullptr, 0, &env.rclock) == kIOReturnSuccess);
 
-    const uint64_t anchorPa = uc.memoryOf(anchor_rep.handle)->spans()[0].physical;
     MuyuGpuUbwcQuery q{};
     CHECK(native_adreno_ubwc_lookup(anchorPa, &q));
     CHECK(q.found && q.companion != nullptr && q.pixelOffset == ubwcOffset && q.pixelPitch == ubwcPitch &&

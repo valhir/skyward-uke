@@ -2024,6 +2024,28 @@ struct UbwcSlot {
 };
 UbwcSlot gUbwcSlots[kUbwcSlots];
 uint64_t gUbwcSeq=0;
+constexpr size_t kDpuSeenPas=32;
+uint64_t gDpuSeenPas[kDpuSeenPas];
+size_t gDpuSeenNext=0;
+
+void noteDpuPaLocked(uint64_t anchor_pa)
+{
+    if(!anchor_pa)return;
+    for(size_t i=0;i<kDpuSeenPas;++i) {
+        if(gDpuSeenPas[i]==anchor_pa)return;
+    }
+    gDpuSeenPas[gDpuSeenNext%kDpuSeenPas]=anchor_pa;
+    ++gDpuSeenNext;
+}
+
+bool seenDpuPaLocked(uint64_t anchor_pa)
+{
+    if(!anchor_pa)return false;
+    for(size_t i=0;i<kDpuSeenPas;++i) {
+        if(gDpuSeenPas[i]==anchor_pa)return true;
+    }
+    return false;
+}
 
 IOReturn ubwcRegisterSlot(uint64_t anchor_pa,IOMemoryDescriptor *companion_md,uint64_t companion_pa,
     uint32_t pixel_offset,uint32_t pixel_pitch,uint32_t flag_pitch,uint32_t total_bytes)
@@ -2087,8 +2109,26 @@ extern "C" void native_adreno_ubwc_forget_pa(uint64_t pa)
             gUbwcSlots[i]=UbwcSlot{};
         }
     }
+    for(size_t i=0;i<kDpuSeenPas;++i) {
+        if(gDpuSeenPas[i]==pa)gDpuSeenPas[i]=0;
+    }
     IOLockUnlock(g.ubwc_lock);
     for(size_t i=0;i<releaseCount;++i)toRelease[i]->release();
+}
+extern "C" void native_adreno_dpu_note_pa(uint64_t anchor_pa)
+{
+    if(!anchor_pa || !g.ubwc_lock)return;
+    IOLockLock(g.ubwc_lock);
+    noteDpuPaLocked(anchor_pa);
+    IOLockUnlock(g.ubwc_lock);
+}
+extern "C" bool native_adreno_dpu_pa_seen(uint64_t anchor_pa)
+{
+    if(!anchor_pa || !g.ubwc_lock)return false;
+    IOLockLock(g.ubwc_lock);
+    const bool seen=seenDpuPaLocked(anchor_pa);
+    IOLockUnlock(g.ubwc_lock);
+    return seen;
 }
 extern "C" bool native_adreno_ubwc_lookup(uint64_t anchor_pa,struct MuyuGpuUbwcQuery *out)
 {
@@ -2097,6 +2137,7 @@ extern "C" bool native_adreno_ubwc_lookup(uint64_t anchor_pa,struct MuyuGpuUbwcQ
     out->anchorPa=anchor_pa;
     if(!anchor_pa || !g.ubwc_lock)return false;
     IOLockLock(g.ubwc_lock);
+    noteDpuPaLocked(anchor_pa);
     for(size_t i=0;i<kUbwcSlots;++i) {
         if(gUbwcSlots[i].valid && gUbwcSlots[i].anchorPa==anchor_pa) {
             out->found=true;

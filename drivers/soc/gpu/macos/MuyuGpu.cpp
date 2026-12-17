@@ -1117,12 +1117,15 @@ public:
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
+static const char *gMetalPluginName = "NativeAdrenoMetal";
+
 bool AGXAccelerator::start(IOService *provider)
 {
     if (!IOAccelerator::start(provider))
         return false;
     unsigned metalTrack = bootArg("muyu-gpu-metal", bootArg("sheng-gpu-metal", 1));
     const char *pluginName = (metalTrack == 2) ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal";
+    gMetalPluginName = pluginName;
     if (metalTrack == 2)
         setProperty("MetalPluginName", pluginName);
     setProperty("model", "Adreno 735");
@@ -1161,7 +1164,7 @@ static void notePropertyRead(const char *key)
         __atomic_fetch_add(&logged, 1u, __ATOMIC_RELAXED) < 96u) {
         char name[20] = {};
         proc_selfname(name, sizeof name);
-        IOLog("MuyuGpu: %s reads MetalPluginName\n", name);
+        IOLog("MuyuGpu: %s reads MetalPluginName (%s)\n", name, gMetalPluginName);
     }
 }
 
