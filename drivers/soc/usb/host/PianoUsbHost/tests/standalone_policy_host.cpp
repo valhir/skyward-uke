@@ -105,11 +105,17 @@ int main()
   CHECK(!standalone::defaultUtmiAsPipe(true));
   CHECK(standalone::defaultUtmiAsPipe(false));
 
+  CHECK(standalone::defaultHostLevel(true) == 6u);
+  CHECK(standalone::defaultHostLevel(false) == 0u);
+
   CHECK(standalone::defaultHostDelay(true, 1) == 0);
   CHECK(standalone::defaultHostDelay(true, 4) == 0);
-  CHECK(standalone::defaultHostDelay(true, 5) == 10);
-  CHECK(standalone::defaultHostDelay(true, 6) == 10);
+  CHECK(standalone::defaultHostDelay(true, 5) == 3);
+  CHECK(standalone::defaultHostDelay(true, 6) == 3);
   CHECK(standalone::defaultHostDelay(false, 6) == 0);
+  CHECK(standalone::defaultHostProbe(true, 5));
+  CHECK(!standalone::defaultHostProbe(true, 6));
+  CHECK(standalone::defaultHostProbe(false, 6));
   CHECK(standalone::defaultUseA2(true));
   CHECK(!standalone::defaultUseA2(false));
   CHECK(standalone::defaultQmpMux(true));
@@ -387,6 +393,16 @@ int main()
   CHECK(standalone::ir12PollWaitMs(true, true, 63) == 0u);
   CHECK(standalone::ir12PollWaitMs(false, true, 64) == standalone::kIr12ActivePollMs);
   CHECK(standalone::ir12PollWaitMs(true, true, 64) == standalone::kIr12ActivePollMs);
+
+  CHECK(standalone::ir12PollWaitUs(false, false, 0, false, false) == standalone::kIr12IdlePollUs);
+  CHECK(standalone::ir12PollWaitUs(true, false, 0, false, false) == standalone::kIr12ActivePollUs);
+  CHECK(standalone::ir12PollWaitUs(false, false, 0, false, true) == standalone::kIr12ActivePollUs);
+  CHECK(standalone::ir12PollWaitUs(false, false, 0, true, false) == standalone::kIr12IoPollUs);
+  CHECK(standalone::ir12PollWaitUs(false, false, 0, true, true) == standalone::kIr12IoPollUs);
+  CHECK(standalone::ir12PollWaitUs(true, true, 1, false, false) == 0u);
+  CHECK(standalone::ir12PollWaitUs(true, true, 63, false, false) == 0u);
+  CHECK(standalone::ir12PollWaitUs(false, true, 64, false, false) == standalone::kIr12IoPollUs);
+  CHECK(standalone::ir12PollWaitUs(true, true, 64, true, true) == standalone::kIr12IoPollUs);
 
   if (failures) {
     std::printf("standalone_policy_host: %d FAILURE(S)\n", failures);

@@ -133,12 +133,9 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 }
 
 #if defined(MUYU_USBHOST_STANDALONE)
-uint32_t muyuAudioMode() { return bootArg("muyu-audio", 0); }
-bool muyuAudioMicTest() {
-  const unsigned mode = muyuAudioMode();
-  return mode == 130u || bootArg("muyu-audio-mic-test", 0) != 0;
-}
-bool muyuAudioCore() { return (muyuAudioMode() & 0x40u) != 0; }
+uint32_t muyuAudioMode() { return bootArg("muyu-audio", 192u); }
+bool muyuAudioMicTest() { return bootArg("muyu-audio-mic-test", 0) != 0; }
+bool muyuAudioCore() { return !muyuAudioMicTest() && (muyuAudioMode() & 0x40u) != 0; }
 bool muyuAudioCoreMic() { return !muyuAudioMicTest() && (muyuAudioMode() & 0x80u) != 0; }
 bool muyuAudioStandalone() { return muyuAudioCore() || muyuAudioCoreMic() || muyuAudioMicTest(); }
 
@@ -146,15 +143,19 @@ muyuadsp::MuyuAdspConfig buildAdspConfig(void *owner)
 {
   muyuadsp::MuyuAdspConfig cfg;
   const unsigned mode = muyuAudioMode();
-  cfg.coreAudio = (mode & 0x40u) != 0;
+  cfg.coreAudio = muyuAudioCore();
   cfg.micTest = muyuAudioMicTest();
-  cfg.coreAudioMic = !cfg.micTest && ((mode & 0x80u) != 0);
+  cfg.coreAudioMic = muyuAudioCoreMic();
   cfg.audio = ((mode & 2u) != 0) || cfg.coreAudio || cfg.coreAudioMic || cfg.micTest;
   cfg.slotTest = !cfg.coreAudio && !cfg.micTest && mode == 62;
   cfg.play = !cfg.coreAudio && !cfg.micTest && (mode == 14 || mode == 30 || cfg.slotTest);
   cfg.tone = !cfg.coreAudio && !cfg.micTest && (mode == 30 || cfg.slotTest);
   cfg.audioAtten = muyuaudio::muyu_clamp_atten(bootArg("muyu-audio-atten", muyuaudio::kDefaultCoreAudioAtten));
   cfg.audioSwapLR = bootArg("muyu-audio-swap-lr", 0) != 0;
+  const uint32_t adcGain = bootArg("muyu-mic-adc-gain", 0xffffffffu);
+  const uint32_t decGain = bootArg("muyu-mic-dec-gain", 0xffffffffu);
+  if (adcGain != 0xffffffffu) cfg.micAdcGain = int32_t(adcGain > 31u ? 31u : adcGain);
+  if (decGain != 0xffffffffu) cfg.micDecGain = int32_t(decGain > 84u ? 84u : decGain);
   cfg.stopStep = gArgs.adspStop;
   cfg.qmp = gArgs.adspQmp;
   cfg.rpmh = gArgs.adspRpmh;
@@ -172,10 +173,11 @@ muyuadsp::MuyuAdspConfig buildAdspConfig(void *owner)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-usbhost", 0);
 #if defined(MUYU_USBHOST_STANDALONE)
+  gArgs.level = bootArg("piano-usbhost", standalone::defaultHostLevel(true));
   gArgs.delay = bootArg("piano-usbhost-delay", standalone::defaultHostDelay(true, gArgs.level >= 1 && gArgs.level <= 6 ? gArgs.level : 2));
 #else
+  gArgs.level = bootArg("piano-usbhost", 0);
   gArgs.delay = bootArg("piano-usbhost-delay", 0);
 #endif
   if (gArgs.delay > 600) gArgs.delay = 600;
@@ -211,11 +213,11 @@ void readArgs()
   gArgs.attach = bootArg("piano-usbhost-attach", 1);   // 0 nub only, 1 the personality, 2 an allocation by name, 3 one then the other
   if (gArgs.attach > 3) gArgs.attach = 1;
   gArgs.irq = bootArg("piano-usbhost-irq", 1) != 0;
-  gArgs.probe = bootArg("piano-usbhost-probe", 1) != 0;
   // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: three overrides of the collection's
   // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
 #if defined(MUYU_USBHOST_STANDALONE)
   const uint32_t effectiveLevel = (gArgs.level >= 1 && gArgs.level <= 6) ? gArgs.level : 2;
+  gArgs.probe = bootArg("piano-usbhost-probe", standalone::defaultHostProbe(true, effectiveLevel) ? 1u : 0u) != 0;
   gArgs.a2 = bootArg("piano-usbhost-a2", standalone::defaultUseA2(true) ? 1u : 0u) != 0;
   gArgs.drp = bootArg("piano-usbhost-drp", standalone::defaultHostDrp(true) ? 1u : 0u) != 0;
   gArgs.repeater = bootArg("piano-usbhost-repeater", 1) != 0;
@@ -242,6 +244,7 @@ void readArgs()
   gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
   gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
 #else
+  gArgs.probe = bootArg("piano-usbhost-probe", 1) != 0;
   gArgs.a2 = bootArg("piano-usbhost-a2", 0) != 0;
   gArgs.drp = 0;
   gArgs.repeater = 0;
@@ -304,7 +307,7 @@ struct Page {
   IOMemoryMap *map;
   uintptr_t va;
 };
-constexpr unsigned kMaxPages = 32;
+constexpr unsigned kMaxPages = 128;
 Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures;
 uint64_t gLoads, gStores;
@@ -314,7 +317,14 @@ uintptr_t pageVa(uint64_t pa)
   const uint64_t base = pa & ~0xfffull;
   for (unsigned i = 0; i < gPageCount; ++i)
     if (gPages[i].pa == base) return gPages[i].va;
-  if (gPageCount == kMaxPages) return 0;
+  if (gPageCount == kMaxPages) {
+    static bool fullLogged = false;
+    if (!fullLogged) {
+      fullLogged = true;
+      note("mmio: page table full (%u pages) at %#llx", kMaxPages, (unsigned long long)base);
+    }
+    return 0;
+  }
   IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
   IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
   if (m) m->release();
@@ -1423,7 +1433,8 @@ void nubIr12Poll(void *, wait_result_t)
   thread_set_thread_name(current_thread(), "piano-usbhost-ir12");
   NubIrq &q = gNubIrq;
   unsigned burst = 0;
-  uint64_t hotUntilMs = 0;
+  uint64_t ioHotUntilMs = 0;
+  uint64_t plugHotUntilMs = 0;
   for (;;) {
     const uint32_t seen = q.extraWake.now();
     const uintptr_t rt = __atomic_load_n(&q.rtVa, __ATOMIC_ACQUIRE);
@@ -1431,7 +1442,8 @@ void nubIr12Poll(void *, wait_result_t)
     const bool live2 = q.extra[1].live();
     if (!rt || (!live1 && !live2)) {
       burst = 0;
-      hotUntilMs = 0;
+      ioHotUntilMs = 0;
+      plugHotUntilMs = 0;
       q.extraWake.wait(seen, 60000);
       continue;
     }
@@ -1465,13 +1477,17 @@ void nubIr12Poll(void *, wait_result_t)
     if (delivered) ++burst;
     const bool boosted = __atomic_exchange_n(&q.hotBoost, 0u, __ATOMIC_ACQ_REL) != 0u;
     const uint64_t now = nowMs();
-    if (delivered || boosted) hotUntilMs = now + standalone::kIr12HotWindowMs;
-    const bool hot = hotUntilMs != 0 && now < hotUntilMs;
+    if (delivered || boosted) {
+      ioHotUntilMs = now + standalone::kIr12IoWindowMs;
+      plugHotUntilMs = now + standalone::kIr12HotWindowMs;
+    }
+    const bool ioHot = ioHotUntilMs != 0 && now < ioHotUntilMs;
+    const bool plugHot = plugHotUntilMs != 0 && now < plugHotUntilMs;
     const bool active = __atomic_load_n(&q.portActive, __ATOMIC_ACQUIRE) != 0;
-    const uint32_t waitMs = standalone::ir12PollWaitMs(active, delivered, burst, hot);
-    if (waitMs != 0u) {
+    const uint32_t waitUs = standalone::ir12PollWaitUs(active, delivered, burst, ioHot, plugHot);
+    if (waitUs != 0u) {
       burst = 0;
-      q.extraWake.wait(seen, waitMs);
+      q.extraWake.waitUs(seen, waitUs);
     }
   }
 }
@@ -2559,13 +2575,13 @@ void hostSession(char *line, size_t size)
   gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
 #if defined(MUYU_USBHOST_STANDALONE)
   __atomic_store_n(&gStandaloneRestored, 0u, __ATOMIC_RELEASE);
-  if (standalone::shouldRunAdspSurvey(kStandaloneBuild, gArgs.adsp) && !gArgs.power) {
+  if (standalone::shouldRunAdspSurvey(kStandaloneBuild, gArgs.adsp)) {
     muyuadsp::MuyuAdspSurvey sv;
     (void)muyuadsp::muyu_adsp_survey(&sv);
     note("adsp survey: mapped %d part %d items %#x slave %d aoss %#x rsc %#x crash \"%s\"",
          sv.mapped, sv.partition, sv.items, sv.slave, sv.aoss, sv.rscId, sv.crash);
   } else if (standalone::shouldStartAdspGlink(kStandaloneBuild, gArgs.adsp) ||
-             ((gArgs.power > 0 || muyuAudioCore()) && gArgs.adsp != 1)) {
+             ((gArgs.power > 0 || muyuAudioStandalone()) && gArgs.adsp != 1)) {
     const muyuadsp::MuyuAdspConfig cfg = buildAdspConfig(gStandaloneService);
     note("adsp: starting ADSP + PMIC GLINK (stop=%u qmp=%u rpmh=%u map=%u power=%u fw=%s)",
          cfg.stopStep, cfg.qmp, cfg.rpmh, cfg.mapMode, cfg.power, cfg.fwDir[0] ? cfg.fwDir : "modem:");
@@ -3247,7 +3263,7 @@ IOService *PianoUsbHost::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
 #if defined(MUYU_USBHOST_STANDALONE)
-  if ((!gArgs.level && !gArgs.power && !muyuAudioCore()) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if ((!gArgs.level && !gArgs.power && !muyuAudioStandalone()) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
 #else
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
 #endif
@@ -3265,11 +3281,16 @@ IOReturn PianoUsbHost::setProperties(OSObject *properties)
   OSObject *refreshObj = dict->getObject("muyu-power-refresh");
   OSObject *attenObj = dict->getObject("muyu-audio-atten");
   OSObject *swapObj = dict->getObject("muyu-audio-swap-lr");
-  if (!limitObj && !capObj && !suspendObj && !refreshObj && !attenObj && !swapObj) return kIOReturnBadArgument;
+  OSObject *micAdcObj = dict->getObject("muyu-mic-adc-gain");
+  OSObject *micDecObj = dict->getObject("muyu-mic-dec-gain");
+  if (!limitObj && !capObj && !suspendObj && !refreshObj && !attenObj && !swapObj && !micAdcObj && !micDecObj) {
+    return kIOReturnBadArgument;
+  }
 
   if ((limitObj || capObj || suspendObj) && gArgs.power < 2) return kIOReturnNotPermitted;
   if (refreshObj && gArgs.power == 0) return kIOReturnNotPermitted;
   if ((attenObj || swapObj) && !muyuAudioCore()) return kIOReturnNotPermitted;
+  if ((micAdcObj || micDecObj) && !muyuAudioCoreMic()) return kIOReturnNotPermitted;
 
   uint32_t newLimit = 0;
   bool setLimit = false;
@@ -3345,6 +3366,20 @@ IOReturn PianoUsbHost::setProperties(OSObject *properties)
     }
   }
 
+  int micAdcGain = -1;
+  if (micAdcObj) {
+    OSNumber *n = OSDynamicCast(OSNumber, micAdcObj);
+    if (!n || n->unsigned64BitValue() > 31u) return kIOReturnBadArgument;
+    micAdcGain = int(n->unsigned32BitValue());
+  }
+
+  int micDecGain = -1;
+  if (micDecObj) {
+    OSNumber *n = OSDynamicCast(OSNumber, micDecObj);
+    if (!n || n->unsigned64BitValue() > 84u) return kIOReturnBadArgument;
+    micDecGain = int(n->unsigned32BitValue());
+  }
+
   if (setLimit) {
     gArgs.chargeLimit = newLimit;
     muyuadsp::muyu_adsp_set_charge_limit(newLimit);
@@ -3364,6 +3399,9 @@ IOReturn PianoUsbHost::setProperties(OSObject *properties)
   }
   if (setSwap) {
     muyuadsp::muyu_adsp_set_audio_swap_lr(newSwap);
+  }
+  if (micAdcGain >= 0 || micDecGain >= 0) {
+    muyuadsp::muyu_adsp_set_mic_gain(micAdcGain, micDecGain);
   }
   return kIOReturnSuccess;
 #else
@@ -3565,7 +3603,7 @@ void PianoUsbHost::run()
     if (standaloneStopRequested()) return;
   }
 #if defined(MUYU_USBHOST_STANDALONE)
-  const unsigned audio = bootArg("muyu-audio", 0);
+  const unsigned audio = muyuAudioMode();
   if (audio & 1u) muyuadsp::muyu_audio_probe_amps((audio & 4u) != 0);
   if ((audio & 2u) && (gArgs.adsp != 2 || gArgs.level < 5))
     note("audio GPR requires standalone ADSP mode 2 and USB host level 5/6");

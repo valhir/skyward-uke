@@ -10,7 +10,20 @@ Native macOS 27 USB Host support for Xiaomi Pad 7 Pro (`muyu`, SM8635) on Qualco
 | `AppleUSBXHCI` A2 subclass | `PianoXhciHost/` | 3-slot vtable override over collection `AppleUSBXHCI` (`desiredPower=3`, 64-bit lo-hi read, DWC3 64-bit hi-lo write quirk) |
 | ADSP + PMIC GLINK + UCSI | `adsp/` | Loads & authenticates ADSP firmware from UFS `modem_a`/`modem_b` via SCM PAS, brings up SMP2P + IPCC + GLINK (`PMIC_RTR_ADSP_APPS`), drives UCSI (`v1.10`) and PAN orientation/VBUS policy |
 | Hardware constants & helpers | `PianoDwc3/`, `spmi/`, `include/`, `common/` | Shared DWC3/SMMU/SPMI/UCSI contract definitions |
-| ABI & host verification | `tooling/`, `tests/`, `PianoUsbHost/tests/`, `PianoXhciHost/tests/`, `adsp/tests/` | `AppleUSBXHCI` ABI verification + 11 ASan/UBSan offline C++ host tests |
+| ABI data & host verification | `data/usb-xhci/`, `tooling/`, `tests/` and the component `tests/` directories | `AppleUSBXHCI` ABI verification + 11 ASan/UBSan offline C++ host tests |
+
+## Directory and Build Map
+
+The three kext descriptors stay beside the USB Host build entry points: `PianoUsbHost.json`, `PianoXhciHost.json` and `PianoUsbHostStackA2.json`. Their implementation is split by runtime responsibility:
+
+- `PianoUsbHost/` contains the core host service and portable policy helpers.
+- `PianoXhciHost/` contains the A2 `AppleUSBXHCI` subclass.
+- `PianoDwc3/` contains DWC3 and handoff hardware definitions shared with the device-mode driver.
+- `adsp/` contains ADSP firmware, GLINK and PMIC UCSI support; `spmi/`, `include/` and `common/` hold shared contracts and helpers.
+- `data/usb-xhci/` stores derived ABI facts; `tooling/k27/` validates the ABI and builds the kexts. Generated headers and objects go under `out/`.
+- `tests/` contains host tests for shared host lifecycle behavior. Component-specific tests remain beside `PianoUsbHost/`, `PianoXhciHost/` and `adsp/`; the parent `tests/run-host-tests.sh` compiles and runs all of them.
+
+The descriptors are intentionally kept at the host package root because build tooling consumes them by path. Shared headers stay in the USB Host tree when they define USB-specific contracts; cross-subsystem interfaces belong in the subsystem include directories.
 
 ## How Multi-Interrupter & Type-C Bring-up Works
 
@@ -22,13 +35,15 @@ Native macOS 27 USB Host support for Xiaomi Pad 7 Pro (`muyu`, SM8635) on Qualco
 
 ## Boot Arguments (`MUYU_USBHOST_STANDALONE`)
 
-With a standalone build, enabling host mode only requires:
+With a standalone build, USB Host is **enabled by default** (`piano-usbhost=6`, opt-out with `piano-usbhost=0`):
 
-- `piano-usbhost=6` (defaults applied automatically for level 6: `adsp=2`, `a2=1`, `probe=1`, `smmu=2`, `delay=10`, `utmi=0`, `repeater=1`, `drp=0`, `qmp-mux=1`, `back=0`, `diag=0`)
+- Automatic level-6 defaults: `adsp=2`, `a2=1`, `probe=0`, `smmu=2`, `delay=3`, `utmi=0`, `repeater=1`, `drp=0`, `qmp-mux=1`, `back=0`, `diag=0` (`ir1/ir2` adaptive polling: `200 us` active I/O, `1 ms` connected idle, `20 ms` unplugged idle)
 
 Optional tuning / debug overrides:
 
-- `piano-usbhost-delay=15` — wait N seconds before ADSP/xHCI takeover so early boot & UFS NVRAM settle
+- `piano-usbhost=0` — disable USB Host (keeps ADSP power/audio active if requested)
+- `piano-usbhost-delay=N` — wait N seconds before ADSP/xHCI takeover (default `3`)
+- `piano-usbhost-probe=1` — run legacy H5 No-Op probe before handing off to `AppleUSBXHCI` (default `0`)
 - `piano-usbhost-period=500` — Type-C / xHCI status poll interval in ms
 - `piano-usbhost-adsp=0|1|2` — override ADSP mode (`2` = start ADSP + PMIC GLINK, default on level 6)
 - `piano-usbhost-diag=1` — enable verbose `xHCI diag` / `ir0..ir2` / `xHCI tree` / transfer-ring NVRAM dumps (default `0`; SMMU faults always log if non-zero)

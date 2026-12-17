@@ -35,10 +35,19 @@ constexpr uint8_t repeaterForceByte(uint8_t current, bool host)
   return host ? uint8_t(current | kRepForce19p2) : uint8_t(current & uint8_t(~kRepForce19p2));
 }
 
-/// Defer standalone host takeover so NativeUfs nvram-log and early boot settle first.
+/// Standalone SM8635 defaults to USB Host level 6 (opt-out via piano-usbhost=0).
+constexpr uint32_t defaultHostLevel(bool standalone) { return standalone ? 6u : 0u; }
+
+/// Defer standalone host takeover briefly so NativeUfs early boot settles first.
 constexpr uint32_t defaultHostDelay(bool standalone, uint32_t level)
 {
-  return (standalone && level >= 5) ? 10u : 0u;
+  return (standalone && level >= 5) ? 3u : 0u;
+}
+
+/// Level 6 standalone hands control directly to PianoXhciHost without spending extra DMA/time on the H5 probe.
+constexpr bool defaultHostProbe(bool standalone, uint32_t level)
+{
+  return !(standalone && level == 6u);
 }
 
 /// True when level 6 standalone host mode runs continuously until shutdown/panic (`back == 0`).
@@ -236,10 +245,26 @@ constexpr unsigned resolveStandaloneOrientation(bool glinkConnected, unsigned uc
   return 0u;
 }
 
+constexpr uint32_t kIr12IoPollUs = 200u;
+constexpr uint32_t kIr12ActivePollUs = 1000u;
+constexpr uint32_t kIr12IdlePollUs = 20000u;
 constexpr uint32_t kIr12ActivePollMs = 1u;
 constexpr uint32_t kIr12IdlePollMs = 20u;
 constexpr unsigned kIr12MaxBurstDeliveries = 64u;
+constexpr uint64_t kIr12IoWindowMs = 100u;
 constexpr uint64_t kIr12HotWindowMs = 500u;
+
+/// Wait interval (us) for secondary xHCI interrupter polling:
+///   - 0 us during a bounded delivery burst (< 64);
+///   - 200 us during active I/O (within 100 ms of a completion or ir0 boost) or after hitting the burst cap;
+///   - 1000 us while a port is connected or within the 500 ms plug hot-window;
+///   - 20000 us when unplugged and idle.
+constexpr uint32_t ir12PollWaitUs(bool portConnected, bool delivered, unsigned burstCount, bool ioHot, bool plugHot)
+{
+  if (delivered && burstCount < kIr12MaxBurstDeliveries) return 0u;
+  if (delivered || ioHot) return kIr12IoPollUs;
+  return (portConnected || plugHot) ? kIr12ActivePollUs : kIr12IdlePollUs;
+}
 
 /// Wait interval (ms) for secondary xHCI interrupter polling: 0 ms during a bounded burst,
 /// 1 ms while a port is connected (or during a recent activity hot-window / burst cap), and 20 ms when idle.

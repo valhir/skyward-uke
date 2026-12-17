@@ -66,6 +66,14 @@
         },
         {
           "DeviceUsagePage": 1,
+          "DeviceUsage": 4
+        },
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 5
+        },
+        {
+          "DeviceUsagePage": 1,
           "DeviceUsage": 6
         },
         {
@@ -73,8 +81,28 @@
           "DeviceUsage": 7
         },
         {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 8
+        },
+        {
           "DeviceUsagePage": 12,
           "DeviceUsage": 1
+        },
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 1
+        },
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 2
+        },
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 4
+        },
+        {
+          "DeviceUsagePage": 13,
+          "DeviceUsage": 5
         }
       ],
       "IOProbeScore": 2000

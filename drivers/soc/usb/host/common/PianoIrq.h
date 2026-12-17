@@ -279,14 +279,13 @@ inline void kick(volatile uint32_t *gen)   // any context, also primary interrup
   __atomic_add_fetch(gen, 1, __ATOMIC_RELEASE);
   thread_wakeup_prim((event_t)(uintptr_t)gen, FALSE, THREAD_AWAKENED);
 }
-// True: woken (the generation is not `seen` any more); false: the timeout ended.
-inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
+inline bool waitForScale(volatile uint32_t *gen, uint32_t seen, uint32_t amount, uint32_t leewayThreshold, uint32_t scale)
 {
   if (generation(gen) != seen) return true;
-  const uint32_t leeway = ms >= 20 ? ms / 8 : 0;
+  const uint32_t leeway = amount >= leewayThreshold ? amount / 8 : 0;
   assert_wait_timeout_with_leeway((event_t)(uintptr_t)gen, THREAD_UNINT,
-                                  leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL, ms ? ms : 1,
-                                  leeway, NSEC_PER_MSEC);
+                                  leeway ? TIMEOUT_URGENCY_SYS_NORMAL | TIMEOUT_URGENCY_LEEWAY : TIMEOUT_URGENCY_SYS_NORMAL,
+                                  amount ? amount : 1, leeway, scale);
   if (generation(gen) != seen) {
     clear_wait(current_thread(), THREAD_AWAKENED);
     return true;
@@ -294,11 +293,21 @@ inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
   const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
   return r == THREAD_AWAKENED || generation(gen) != seen;
 }
+// True: woken (the generation is not `seen` any more); false: the timeout ended.
+inline bool waitFor(volatile uint32_t *gen, uint32_t seen, uint32_t ms)
+{
+  return waitForScale(gen, seen, ms, 20u, NSEC_PER_MSEC);
+}
+inline bool waitForUs(volatile uint32_t *gen, uint32_t seen, uint32_t us)
+{
+  return waitForScale(gen, seen, us, 20000u, NSEC_PER_USEC);
+}
 struct Waiter {
   volatile uint32_t gen;
   uint32_t now() const { return generation(&gen); }
   void kick() { pianoirq::kick(&gen); }
   bool wait(uint32_t seen, uint32_t ms) { return waitFor(&gen, seen, ms); }
+  bool waitUs(uint32_t seen, uint32_t us) { return waitForUs(&gen, seen, us); }
 };
 
 // One GIC SPI through ArmCpu. The owner's handler reports entries that found nothing to deassert (stray()); a storm of them
