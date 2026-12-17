@@ -93,10 +93,10 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("sm8750-bt", 0);
+  gArgs.level = bootArg("sm8750-bt", 5);
   uint32_t v = 0;
   gArgs.delayDefaulted = !PE_parse_boot_argn("sm8750-bt-delay", &v, sizeof v);
-  const bool wifiActive = bootArg("piano-wifi", 0) >= 2;
+  const bool wifiActive = bootArg("piano-wifi", 8) >= 2;
   gArgs.delay = gArgs.delayDefaulted ? (gArgs.level >= 2 ? (wifiActive ? 5u : 2u) : 0u) : v;
   if (gArgs.delay > 600) gArgs.delay = 600;
   gArgs.se = bootArg("sm8750-bt-se", 1);
@@ -638,7 +638,7 @@ int hwRailsGet(void *)
 // this boot, nothing is withdrawn.
 unsigned hwRailsPut(void *, bool release)
 {
-  const bool wifiAlone = bootArg("piano-wifi", 0) >= 2 && !(piano_wcn_rails_owners(&gWcn.rails) & PIANO_WCN_WLAN);
+  const bool wifiAlone = bootArg("piano-wifi", 8) >= 2 && !(piano_wcn_rails_owners(&gWcn.rails) & PIANO_WCN_WLAN);
   return piano_wcn_rails_put(&gWcn.rails, PIANO_WCN_BT | (release && !wifiAlone ? unsigned(PIANO_WCN_RELEASE) : 0u));
 }
 

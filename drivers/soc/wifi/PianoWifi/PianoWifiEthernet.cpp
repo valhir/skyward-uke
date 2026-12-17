@@ -475,7 +475,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   // piano-wifi-en0: by default at level 8 (piano-wifi=8, since boot 10o-en0) this interface takes en0 over from
   // PianoNullEthernet; the same default as PianoWifi's, whose station takes the null's address for it.
   uint32_t level = 0, takeEn0 = 0;
-  if (!PE_parse_boot_argn("piano-wifi", &level, sizeof level)) level = 0;
+  if (!PE_parse_boot_argn("piano-wifi", &level, sizeof level)) level = 8;
   if (!PE_parse_boot_argn("piano-wifi-en0", &takeEn0, sizeof takeEn0)) takeEn0 = level >= 8 ? 1 : 0;
   fTakeEn0 = takeEn0 != 0;
   uint32_t txErrno = 1;

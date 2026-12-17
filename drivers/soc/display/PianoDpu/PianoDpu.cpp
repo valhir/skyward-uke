@@ -74,7 +74,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-dpu", 0);
+  gArgs.level = bootArg("piano-dpu", 2);
   gArgs.smmu = bootArg("piano-dpu-smmu", 2);
   if (gArgs.smmu > 3) gArgs.smmu = 3;
   gArgs.measure = bootArg("piano-dpu-measure", 1000);

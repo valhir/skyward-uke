@@ -98,7 +98,7 @@ uint32_t clampArg(const char *name, uint32_t fallback, uint32_t most)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-video", 0);
+  gArgs.level = bootArg("piano-video", 6);
   gArgs.cc = bootArg("piano-video-cc", 1) ? 1 : 0;
   gArgs.smmu = clampArg("piano-video-smmu", 2, 2);
   gArgs.carveout = bootArg("piano-video-carveout", 0) ? 1 : 0;
@@ -1642,7 +1642,7 @@ OSDefineMetaClassAndStructors(PianoVideo, IOService)
 IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  const bool vt = bootArg("piano-video-vt", 0) != 0;
+  const bool vt = bootArg("piano-video-vt", 1) != 0;
   if ((!gArgs.level && !vt) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
@@ -1658,7 +1658,7 @@ bool PianoVideo::start(IOService *provider)
     note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
     note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
   }
-  if (bootArg("piano-video-vt", 0)) {
+  if (bootArg("piano-video-vt", 1)) {
     const int vt = piano_video_vt_attach();
     note("vt attach: piano-video-vt=1 result=%d", vt);
   }

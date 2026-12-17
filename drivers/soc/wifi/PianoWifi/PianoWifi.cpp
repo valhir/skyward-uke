@@ -164,7 +164,7 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 
 void readArgs()
 {
-  gArgs.level = bootArg("piano-wifi", 0);
+  gArgs.level = bootArg("piano-wifi", 8);
   gArgs.spmi = bootArg("piano-wifi-spmi", 0);
   gArgs.smmu = bootArg("piano-wifi-smmu", 1);
   gArgs.cmddb = bootArg("piano-wifi-cmddb", 1);
