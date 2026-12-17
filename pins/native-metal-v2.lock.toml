@@ -44,6 +44,7 @@ patches = [
     "userland/native-metal-v2/patches/0036-wave47-gate-green-heap-tex-subtimers.patch",
     "userland/native-metal-v2/patches/0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch",
     "userland/native-metal-v2/patches/0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch",
+    "userland/native-metal-v2/patches/0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch",
 ]
 
 [nativemetal_reference]

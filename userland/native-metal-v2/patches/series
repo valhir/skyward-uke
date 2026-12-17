@@ -36,3 +36,4 @@
 0036-wave47-gate-green-heap-tex-subtimers.patch
 0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch
 0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch
+0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch
