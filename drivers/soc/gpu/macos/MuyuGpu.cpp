@@ -993,16 +993,17 @@ void progressLoggerThread(void *, wait_result_t)
             }
         }
 
-        if (!isActive && elapsedMs >= 35000ull && wakeLock) {
+        if (wakeLock && (isActive || elapsedMs >= 35000ull)) {
             IOLockLock(wakeLock);
             if (__atomic_load_n(&native_hid_input_events[6], __ATOMIC_ACQUIRE) == prevTouch) {
+                const uint64_t sleepNs = isActive ? 50000000ull : 1000000000ull; // 50 ms active, 1000 ms idle
                 uint64_t sleepAbs = 0;
-                nanoseconds_to_absolutetime(1000000000ull, &sleepAbs);
+                nanoseconds_to_absolutetime(sleepNs, &sleepAbs);
                 IOLockSleepDeadline(wakeLock, &gCpuWakeEvt, mach_absolute_time() + sleepAbs, THREAD_UNINT);
             }
             IOLockUnlock(wakeLock);
         } else {
-            IOSleep(200);
+            IOSleep(isActive ? 50 : 200);
         }
     }
 }

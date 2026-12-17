@@ -377,14 +377,13 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
             out.pct[0] = effIdle;
         }
 
-        // dom1 (P-A720, cpu3..6): SRB-aware — background loads clamp <= 48% (704 mV) so Prime-X4 isn't pulled to 800/828 mV.
+        // dom1 (P-A720, cpu3..6): interactive touch/drag/compositor boosts immediately to in.basePct;
+        // SRB-aware background loads clamp <= 48% (704 mV) so Prime-X4 isn't pulled to 800/828 mV.
         const uint32_t pMaxBg = (in.basePct < kDom1BackgroundMaxPct) ? in.basePct : kDom1BackgroundMaxPct;
         const bool pHeavy = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 55u) : (pRate >= 2600ull);
         const bool pMod = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 25u) : (pRate >= 1000ull);
-        if (in.sustainedDrag || in.compositorBusy) {
+        if (interactive) {
             out.pct[1] = in.basePct;
-        } else if (in.touchActive) {
-            out.pct[1] = effMid;
         } else if (pHeavy) {
             out.pct[1] = pMaxBg;
         } else if (pMod) {
@@ -393,14 +392,15 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
             out.pct[1] = effIdle;
         }
 
-        // dom2 (Prime-X4, cpu7): decoupled from touch/drag; background bursts stay <= kDom2BackgroundMaxPct (40%).
+        // dom2 (Prime-X4, cpu7): interactive touch/drag/compositor boosts immediately to effPrime;
+        // background bursts stay <= kDom2BackgroundMaxPct (40%) and thermalDomainCaps still clamp all domains.
         const uint32_t bgX = (effPrime < kDom2BackgroundMaxPct) ? effPrime : kDom2BackgroundMaxPct;
         const uint32_t effBgX = (effIdle > bgX) ? (effIdle < effPrime ? effIdle : effPrime) : bgX;
         const bool xHeavy = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 50u) : (xRate >= 320ull);
         const bool xMod = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 20u) : (xRate >= 80ull);
-        if (xHeavy) {
-            out.pct[2] = interactive ? effPrime : effBgX;
-        } else if (xMod) {
+        if (interactive) {
+            out.pct[2] = effPrime;
+        } else if (xHeavy || xMod) {
             out.pct[2] = effBgX;
         } else {
             out.pct[2] = (effIdle < 35u) ? effIdle : 35u;

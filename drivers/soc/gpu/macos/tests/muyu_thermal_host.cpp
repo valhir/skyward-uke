@@ -219,19 +219,25 @@ int main() {
         in.idlePct = 40;
         CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 40, 40, 35));
 
-        // Single light tap: dom0/dom1 use mid=65%, Prime-X4 stays at 35%
+        // Single light tap: dom0 capped at kDom0InteractiveMaxPct=65, dom1=85, Prime-X4 boosts to 65%
         in.touchActive = true;
-        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 65, 35));
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
 
-        // Sustained drag (no cpu7 spill): dom0 capped at kDom0InteractiveMaxPct=65, dom1=85, Prime-X4 STILL at 35%
+        // Sustained drag: dom0 capped at kDom0InteractiveMaxPct=65, dom1=85, Prime-X4 boosts to 65%
         in.sustainedDrag = true;
-        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 35));
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
 
-        // Compositor busy without touch: dom0 capped at 65, dom1=85, Prime-X4 stays at 35%
+        // Compositor busy without touch: dom0 capped at 65, dom1=85, Prime-X4 boosts to 65%
         in.touchActive = false;
         in.sustainedDrag = false;
         in.compositorBusy = true;
-        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 35));
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
+
+        // Thermal caps still clamp interactive boost cleanly (Band 1 65/70/55, Band 2 58/48/40)
+        SmartCpuGovInput ramBootIn{95, 85, 95, 15, true, false, true, {}};
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, uncapped), 65, 95, 95));
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{65, 70, 55}}), 65, 70, 55));
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 48, 40}}), 58, 48, 40));
     }
 
     // 10. SRB & voltage-cliff aware CPU burst policy: background clamped below 800 mV, interactive bursts open
@@ -266,9 +272,9 @@ int main() {
         in.activity = CoreActivityDelta{1100, 550, 70, 200};
         CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 58, 48, 40));
 
-        // Interactive heavy c7 spill (touchActive) -> dom0=65%, dom1=mid(65%), Prime-X4 opens to primePct=65%
+        // Interactive heavy c7 spill (touchActive) -> dom0=65%, dom1=base(85%), Prime-X4 opens to primePct=65%
         in.touchActive = true;
-        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 65, 65));
+        CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
         in.touchActive = false;
 
         // Interactive sustainedDrag with Wave 18 boot-args (base=70, mid=48, prime=55, idle=15) & exact LUT cliffs
