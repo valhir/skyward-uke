@@ -54,6 +54,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 extern "C" {
@@ -72,6 +73,7 @@ extern "C" void NativeAdrenoGpuContextSetChip(uint32_t);
 #include <IOKit/IOMemoryDescriptor.h>
 #include "NativeAdrenoCpInit.h"
 #include "MuyuGpuDcvsPolicy.h"
+#include "MuyuGpuIfpc.h"
 #include "NativeAdrenoPwrup.h"
 #include "NativeAdrenoA740HwInit.h"
 #include "NativeGpuPerfCounters.h"
@@ -357,8 +359,18 @@ bool gIfpcWanted = false;
 volatile uint32_t gIfpcActive = 0;
 IOLock *gIfpcOobLock = nullptr;
 bool gIfpcPerfHeld = false;
+bool gIfpcRecovering = false;
 volatile uint32_t gIfpcOobTransitions = 0;
 volatile bool gDcvsRunning = false;
+int ifpcReadGmu(void *, uint32_t dword, uint32_t *out) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(dword), out);
+}
+int ifpcWriteGmu(void *, uint32_t dword, uint32_t val) {
+    return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(dword), val);
+}
+void ifpcBarrier(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
+void ifpcDelayUs(void *, uint32_t us) { IODelay(us); }
+const muyu_gpu_ifpc::Ops kIfpcOps = {ifpcReadGmu, ifpcWriteGmu, ifpcBarrier, ifpcDelayUs};
 bool gmuSetOob(uint32_t setBit, uint32_t ackBit) {
     ShengGmuIo &io = gColdDevice.io;
     io.write32(io.cookie, ShengGmuCore, kH2gSet, 1u << setBit);
@@ -392,6 +404,10 @@ static void applySm8635GbifScacheIfReady();
 void ifpcHoldGx() {
     if (!gIfpcWanted) return;
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    if (gIfpcRecovering) {
+        if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+        return;
+    }
     if (!gIfpcPerfHeld) {
         if (gmuSetOobPerf()) {
             gIfpcPerfHeld = true;
@@ -406,6 +422,10 @@ void ifpcHoldGx() {
 void ifpcAllowCollapse() {
     if (!gIfpcWanted) return;
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    if (gIfpcRecovering) {
+        if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+        return;
+    }
     if (gIfpcPerfHeld) {
         __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
         gmuClearOobPerf();
@@ -797,6 +817,18 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 extern volatile uint64_t armcpu_spi_unhandled;
 }
 volatile uint32_t gIrqLast, gIrqSeen, gIrqEmpty;
+static thread_call_t gPreemptCall = nullptr;
+static thread_call_t gFaultLogCall = nullptr;
+static bool gFaultIrqEnabled = true;
+static muyu_gpu_ifpc::FaultIrqLatch gFaultLatch{};
+extern "C" {
+volatile uint32_t native_gpu_fault_irq[8];
+volatile uint32_t native_gpu_ifpc_irq_timeouts;
+}
+static void finishPreemption(thread_call_param_t, thread_call_param_t) {
+    if (&native_adreno_preempt_irq) (void)native_adreno_preempt_irq();
+}
+static void logFaultIrq(thread_call_param_t, thread_call_param_t);
 // Synchronizes gpuIrq() against gpuRestart()'s GX reset window (only set AFTER RBBM_INT_0_MASK = 0 and
 // RBBM_INT_CLEAR_CMD = ~0u, and cleared BEFORE gpuHwInit() re-enables RBBM_INT_0_MASK, so level-triggered SPI 332
 // never storms and CP_ME_INIT's fence IRQ is never dropped).
@@ -809,7 +841,9 @@ void gpuIrq(void *) {
         __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
         return;
     }
-    if (__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) && !gxOn()) {
+    const bool ifpc = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) != 0;
+    if (ifpc && muyu_gpu_ifpc::irqEnterIfpc(&kIfpcOps, nullptr) != 0) {
+        __atomic_add_fetch(&native_gpu_ifpc_irq_timeouts, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
         return;
     }
@@ -826,13 +860,35 @@ void gpuIrq(void *) {
     gIrqSeen = gIrqSeen | status;
     gIrqEmpty = status ? 0 : gIrqEmpty + 1;
     if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
-    // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW, as a6xx_irq's a6xx_preempt_irq): the driver gives the ring the
-    // CP moved to its write pointer. Every other source keeps the fence waiters' own polling.
+    if (gFaultIrqEnabled) {
+        uint32_t newMask = 0;
+        if (gFaultLatch.record(status, &newMask)) {
+            uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
+            (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
+            (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAoBusyStatus, &ao);
+            (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAhbFenceStatus, &ahb);
+            const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+            native_gpu_fault_irq[0] = gFaultLatch.count;
+            native_gpu_fault_irq[1] = status;
+            native_gpu_fault_irq[2] = gFaultLatch.seenMask;
+            native_gpu_fault_irq[3] = gx;
+            native_gpu_fault_irq[4] = ao;
+            native_gpu_fault_irq[5] = ahb;
+            native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
+            native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
+            __asm__ volatile("dsb sy" ::: "memory");
+            if (newMask != 0u) gpuWr(A740_RBBM_INT_0_MASK, newMask);
+            if (gFaultLogCall) thread_call_enter(gFaultLogCall);
+        }
+    }
+    // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW): defer completion out of hardirq
+    // because even IOLockUnlock() waking a waiter in hardirq corrupts the interrupted thread's turnstile state.
     if (status & (1u << 8)) {
         native_gpu_preempt[1] = native_gpu_preempt[1] + 1;   // CP_SW interrupts seen, whether or not a switch was in flight
         native_gpu_preempt[2] = status;
-        if (&native_adreno_preempt_irq) (void)native_adreno_preempt_irq();
+        if (gPreemptCall) thread_call_enter(gPreemptCall);
     }
+    if (ifpc) (void)muyu_gpu_ifpc::irqExitIfpc(&kIfpcOps, nullptr);
     if (&native_adreno_fence_page_refresh) native_adreno_fence_page_refresh();
     if (&native_adreno_irq_retire_kick) native_adreno_irq_retire_kick();
     __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELEASE);
@@ -872,6 +928,17 @@ void irqAndTimer() {
     // set, so a working line fires as soon as it is enabled; one more fence (CP_NOP) must fire it again.
     uint32_t readback = 0;
     uint64_t router = ~0ull;
+    if (&native_adreno_preempt_irq && !gPreemptCall)
+        gPreemptCall = thread_call_allocate_with_options(finishPreemption, nullptr,
+            THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    if (!gFaultLogCall)
+        gFaultLogCall = thread_call_allocate_with_options(logFaultIrq, nullptr,
+            THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+    {
+        unsigned faultIrq = 1;
+        PE_parse_boot_argn("gpu-fault-irq", &faultIrq, sizeof faultIrq);
+        gFaultIrqEnabled = (faultIrq != 0);
+    }
     q[0] = armcpu_spi_attach ? uint32_t(armcpu_spi_attach(332, false, gpuIrq, nullptr, &readback, &router)) : 0xdead;
     gIrqAttached = q[0] == 0;
     q[1] = readback;
@@ -2030,6 +2097,30 @@ struct GpuAuxReadGuard {
         if (active) __atomic_fetch_sub(&gGpuAuxReaders, 1u, __ATOMIC_RELEASE);
     }
 };
+static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
+    const uint32_t cnt = native_gpu_fault_irq[0];
+    const uint32_t st = native_gpu_fault_irq[1];
+    const uint32_t gx = native_gpu_fault_irq[3];
+    const uint32_t ao = native_gpu_fault_irq[4];
+    const uint32_t ahb = native_gpu_fault_irq[5];
+    const uint32_t rp = native_gpu_fault_irq[6];
+    const uint32_t fn = native_gpu_fault_irq[7];
+    uint32_t rbbm = 0xdeadbeefu, cpInt = 0xdeadbeefu, cpFault = 0xdeadbeefu, cpProt = 0xdeadbeefu;
+    GpuAuxReadGuard aux;
+    if (aux.active) {
+        const bool ifpc = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) != 0;
+        const bool entered = ifpc && (muyu_gpu_ifpc::irqEnterIfpc(&kIfpcOps, nullptr) == 0);
+        if ((!ifpc || entered) && gxOn() && muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr)) {
+            rbbm = gpuRd(A740_RBBM_STATUS);
+            cpInt = gpuRd(0x0823);
+            cpFault = gpuRd(A740_CP_HW_FAULT);
+            cpProt = gpuRd(0x0824);
+        }
+        if (entered) (void)muyu_gpu_ifpc::irqExitIfpc(&kIfpcOps, nullptr);
+    }
+    IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x\n",
+          cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt);
+}
 IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     struct RestartGuard {
         RestartGuard() {
@@ -2043,6 +2134,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         GmuOobRestartGuard() {
             if (gIfpcWanted) {
                 if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+                gIfpcRecovering = true;
                 oobAcquired = gmuSetOobGpuSet();
                 if (oobAcquired) __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
                 if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
@@ -2054,8 +2146,14 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
                 if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
                     if (gmuSetOobPerf()) gIfpcPerfHeld = true;
                 }
-                __atomic_store_n(&gIfpcActive, gIfpcPerfHeld ? 0u : 1u, __ATOMIC_RELEASE);
+                if (!gIfpcPerfHeld) {
+                    (void)muyu_gpu_ifpc::resetAhbFenceOnIfpcResume(&kIfpcOps, nullptr);
+                    __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
+                }
                 if (oobAcquired) gmuClearOobGpuSet();
+                gIfpcRecovering = false;
                 if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
             }
         }
@@ -2437,7 +2535,9 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         const uint64_t busy = gpuBusyTicks(), t = mach_absolute_time();
         const bool gx = gxOn();
-        if (tracePerf && gx && !(++perfTick & 1)) gpuPerfTick(busy);
+        if (tracePerf && !__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) && gx &&
+            muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr) && !(++perfTick & 1))
+            gpuPerfTick(busy);
         const uint64_t ns = gpuMachNs(t - lastT);
         const uint64_t nowNs = gpuMachNs(t);
         uint64_t busyNs = busy >= lastBusy ? (busy - lastBusy) * 625 / 12 : 0;   // 52.083 ns per XO tick
@@ -2572,7 +2672,8 @@ void heartbeat() {
                 }
             } oobLock;
             gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kG2hInfo, &info);
-            const bool gx = !__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) && gxOn();
+            const bool gx = !__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) && gxOn() &&
+                            muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr);
             const uint32_t rptr = gx ? gpuRd(A740_CP_RB_RPTR) : 0;
             const uint32_t wptr = gx ? gpuRd(A740_CP_RB_WPTR) : 0;
             const bool activeRing = gx && rptr != wptr;

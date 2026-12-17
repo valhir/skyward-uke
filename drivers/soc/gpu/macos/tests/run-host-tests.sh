@@ -36,7 +36,7 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
   -c "$GPU_DIR/kits/AdrenoPM4/AdrenoPM4.c" -o "$TMP/AdrenoPM4.o"
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
-  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
+  -I "$TESTS_DIR/stubs" -I "$GPU_DIR/package" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
   "$TESTS_DIR/muyu_ifpc_pwrup_host.cpp" \
   "$GPU_DIR/drivers/Adreno740/NativeAdrenoPwrup.cpp" \
   "$GPU_DIR/drivers/Adreno740/NativeAdrenoRing.cpp" \

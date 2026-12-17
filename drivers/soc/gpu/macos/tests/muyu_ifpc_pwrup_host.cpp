@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Host unit tests (ASan + UBSan) for A735 IFPC pwrup list, GMU AO timer, and IFPC-safe ring.
 #include "AdrenoPM4.h"
+#include "MuyuGpuIfpc.h"
 #include "NativeAdrenoProfile.h"
 #include "NativeAdrenoPwrup.h"
 #include "NativeAdrenoPwrupRegs.h"
@@ -239,6 +240,117 @@ int main() {
         uint32_t stall[NativeAdrenoRingStallWords] = {};
         CHECK(ring.stallState(stall) == kIOReturnIOError);
         CHECK(!ring.poisoned());
+    }
+
+    // 6. MuyuGpuIfpc: irqEnterIfpc / irqExitIfpc / resetAhbFenceOnIfpcResume / ahbFenceClean / FaultIrqLatch.
+    {
+        struct FakeGmuOps {
+            uint32_t keepalive = 0;
+            uint32_t fenceCtrl = 0;
+            uint32_t fenceStatus = 0;
+            uint32_t fenceClr = 0;
+            uint32_t pollsUntilClear = 0;
+            uint32_t readCount = 0;
+            uint32_t barriers = 0;
+            uint32_t delayUs = 0;
+            int failRead = 0;
+            int failWrite = 0;
+            std::vector<std::pair<uint32_t, uint32_t>> writes;
+
+            static int rd(void *ctx, uint32_t dword, uint32_t *out) {
+                auto *s = static_cast<FakeGmuOps *>(ctx);
+                ++s->readCount;
+                if (s->failRead) return -1;
+                if (dword == muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl) {
+                    if (s->pollsUntilClear > 0) {
+                        --s->pollsUntilClear;
+                        *out = 1u;
+                    } else {
+                        *out = s->fenceCtrl;
+                    }
+                    return 0;
+                }
+                if (dword == muyu_gpu_ifpc::kGmuRegAhbFenceStatus) {
+                    *out = s->fenceStatus;
+                    return 0;
+                }
+                *out = 0;
+                return 0;
+            }
+            static int wr(void *ctx, uint32_t dword, uint32_t val) {
+                auto *s = static_cast<FakeGmuOps *>(ctx);
+                if (s->failWrite) return -1;
+                s->writes.push_back({dword, val});
+                if (dword == muyu_gpu_ifpc::kGmuRegKeepalive) s->keepalive = val;
+                else if (dword == muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl) s->fenceCtrl = val;
+                else if (dword == muyu_gpu_ifpc::kGmuRegAhbFenceStatusClr) s->fenceClr = val;
+                return 0;
+            }
+            static void bar(void *ctx) { ++static_cast<FakeGmuOps *>(ctx)->barriers; }
+            static void dly(void *ctx, uint32_t us) { static_cast<FakeGmuOps *>(ctx)->delayUs += us; }
+        };
+
+        const muyu_gpu_ifpc::Ops ops{FakeGmuOps::rd, FakeGmuOps::wr, FakeGmuOps::bar, FakeGmuOps::dly};
+
+        // 6a. Immediate clear: keepalive=1 held, zero delays.
+        FakeGmuOps g{};
+        CHECK(muyu_gpu_ifpc::irqEnterIfpc(&ops, &g) == 0);
+        CHECK(g.keepalive == 1u && g.readCount == 1u && g.delayUs == 0u && g.barriers == 1u);
+        CHECK(muyu_gpu_ifpc::irqExitIfpc(&ops, &g) == 0);
+        CHECK(g.keepalive == 0u && g.barriers == 2u);
+
+        // 6b. Delayed clear after 5 polls.
+        FakeGmuOps g2{};
+        g2.pollsUntilClear = 5u;
+        CHECK(muyu_gpu_ifpc::irqEnterIfpc(&ops, &g2) == 0);
+        CHECK(g2.keepalive == 1u && g2.readCount == 6u && g2.delayUs == 5u);
+
+        // 6c. Timeout must release keepalive=0!
+        FakeGmuOps g3{};
+        g3.fenceCtrl = 1u;
+        CHECK(muyu_gpu_ifpc::irqEnterIfpc(&ops, &g3, 4u) == -3);
+        CHECK(g3.keepalive == 0u && g3.readCount == 4u && g3.delayUs == 4u);
+
+        // 6d. Read failure must release keepalive=0!
+        FakeGmuOps g4{};
+        g4.failRead = 1;
+        CHECK(muyu_gpu_ifpc::irqEnterIfpc(&ops, &g4) == -2);
+        CHECK(g4.keepalive == 0u);
+
+        // 6e. Restart IFPC resume AHB fence clear sequence.
+        FakeGmuOps g5{};
+        g5.keepalive = 1u;
+        g5.fenceCtrl = 3u;
+        CHECK(muyu_gpu_ifpc::resetAhbFenceOnIfpcResume(&ops, &g5) == 0);
+        CHECK(g5.keepalive == 0u && g5.fenceClr == 0x7u && g5.fenceCtrl == 0u);
+        CHECK(g5.barriers == 1u && g5.delayUs == muyu_gpu_ifpc::kIfpcResumeDelayUs);
+
+        // 6f. ahbFenceClean checks bits 0..1 and read failure.
+        FakeGmuOps g6{};
+        g6.fenceStatus = 0u;
+        CHECK(muyu_gpu_ifpc::ahbFenceClean(&ops, &g6) == true);
+        g6.fenceStatus = 1u;
+        CHECK(muyu_gpu_ifpc::ahbFenceClean(&ops, &g6) == false);
+        g6.fenceStatus = 2u;
+        CHECK(muyu_gpu_ifpc::ahbFenceClean(&ops, &g6) == false);
+        g6.failRead = 1;
+        CHECK(muyu_gpu_ifpc::ahbFenceClean(&ops, &g6) == false);
+
+        // 6g. FaultIrqLatch ignores CP_SW / CP_CACHE_FLUSH_TS and throttles on 4th fault.
+        muyu_gpu_ifpc::FaultIrqLatch latch{};
+        uint32_t newMask = 0u;
+        CHECK(latch.record((1u << 8) | (1u << 20), &newMask) == false);
+        CHECK(latch.count == 0u && newMask == 0u && !latch.masked);
+        for (unsigned i = 1; i <= 3u; ++i) {
+            CHECK(latch.record(1u << 9, &newMask) == true);
+            CHECK(latch.count == i && newMask == 0u && !latch.masked);
+        }
+        CHECK(latch.record(1u << 23, &newMask) == true);
+        CHECK(latch.count == 4u && latch.masked);
+        CHECK(newMask == (muyu_gpu_ifpc::kRbbmInt0MaskDefault & ~muyu_gpu_ifpc::kFaultIrqMask));
+        CHECK((newMask & (1u << 8)) != 0u);   // CP_SW preserved
+        CHECK((newMask & (1u << 20)) != 0u);  // CP_CACHE_FLUSH_TS preserved
+        CHECK((newMask & muyu_gpu_ifpc::kFaultIrqMask) == 0u);
     }
 
     if (gFails) {
