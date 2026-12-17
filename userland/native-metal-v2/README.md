@@ -3,7 +3,7 @@
 
 基于上游 `UniXNU/NativeMetal` (`9ab2d5afa41a32601cbdb9a6d870a22409c403e9`，含 PR #74 + PR #75，已自带 `ca-triple-buffer=1` / `ca-free-wakeup=1` / `finishExternalUpdate:` WindowServer PRI 79R 异步 offload / `<32K px` `TILE6_3` 小纹理 / `heap_root_idle` 快速路径 / lazy UBWC4 / AIR v115)。
 
-`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致。当前两处均列出 4 个补丁：
+`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致。当前两处均列出 5 个补丁：
 
 | 序号 | 文件 | 主题 |
 | --- | --- | --- |
@@ -11,5 +11,6 @@
 | 0002 | `0002-a735-adaptive-constlen-and-air-cache-fsync.patch` | 图形 `max_const_geom=256`、`max_const_frag=480` + VS/FS 超限 `NM_AIR_FLAG_SAFE_CONSTLEN` 重试（`-c480` 缓存版本号）与 `NM_AIR_CACHE_FSYNC=1` opt-in 落盘同步 |
 | 0003 | `0003-a735-ws-telemetry-and-build-parity.patch` | `ca-metal-stats=1` WindowServer DBGC (`MuyuGpu` `0x4148` selector 9) 轻量遥测桥、`NM_V2_HOST_TEST` mock-backend 对 `v229` 纯 GPU 线性拷贝的条件门控，以及移除未定义 `ir3_nir_cap_icache_loop_unroll` 调用以匹配 pin 定 Mesa `85fda3b36405` |
 | 0004 | `0004-muyu-ubwc4-scanout-support.patch` | Xiaomi Pad 7 Pro `3200x2136` CSOT O81 显示面板 UBWC4 尺寸匹配与原地 `"UBWI"` 20B 物理地址元数据注册（含 `backend-xnu-adreno` 编码与 `mock` 测试） |
+| 0005 | `0005-a735-unlock-gmem-vsc-msaa-ubwc.patch` | 解锁 A735 HW-VSC（`max_draws=4096`）、GMEM 保留（删 `a732_3d_multitile_demote` 等）、原生 MSAA、`tiled63_mips`、`small_cs_tile63`、`load_shader_consts_via_preamble=true`（保留 `has_early_preamble=false`）、`recommendedMaxWorkingSetSize` `min(phys*3/8, 2560 MiB)`、HiDPI WindowServer UBWC4（`<= 60 MiB`、`640..4352 x 480..2944`）、4 KiB `kern.bootargs` 缓冲修复、`0x41470001`/`0x414700ee`/`0x414700ef` WindowServer 发现诊断 marker 及 `_binningVariant` clone 修复 |
 
 历史 Wave 1–53（PR #73 `aaaa1f9b` + 42 补丁）已打 tag `gpu/nativemetal-v2-wave53-pr73-20261217` 保留回滚路径。项目背景与验证边界见 [GPU Native Metal v2 路线](../../docs/GPU-NATIVEMETAL-V2.md)。构建脚本见 [`tools/build-native-metal-v2.py`](../../tools/build-native-metal-v2.py)。

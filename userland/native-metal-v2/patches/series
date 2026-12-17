@@ -2,3 +2,4 @@
 0002-a735-adaptive-constlen-and-air-cache-fsync.patch
 0003-a735-ws-telemetry-and-build-parity.patch
 0004-muyu-ubwc4-scanout-support.patch
+0005-a735-unlock-gmem-vsc-msaa-ubwc.patch
