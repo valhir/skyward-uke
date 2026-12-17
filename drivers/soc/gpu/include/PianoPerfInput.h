@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The input boost's event (2026-11-22, the owner's "touch/input boost"; docs/drivers/thermal.md section 15): every input kext tells
-// PianoThermal that it just sent macOS a HID report, without a link dependency: callPlatformFunction("piano-perf-input", source) on
-// the registered PianoThermal service, at most once per kMinGapNs per kext. PianoThermal stamps the time, wakes its thread when no
-// input boost holds, and raises the CPU floors for piano-cpufreq-input-ms after the last report (its own rules decide; nothing here).
-// Call notify() only where the kext calls IOHIDDevice::handleReport (thread context, no spin lock held): the first call looks the
-// service up (IOService::copyMatchingService), later ones only call it. A kext without PianoThermal in the collection pays one failed
-// lookup per second at most.
+// MuyuThermal input boost. Called on the HID reporting thread with no spin lock held.
+// Cache one retained service for this boot and rate-limit late discovery.
 #ifndef PIANO_PERF_INPUT_H
 #define PIANO_PERF_INPUT_H
 #include <IOKit/IOService.h>
@@ -20,7 +15,7 @@ enum Source : uint32_t { kTouch = 1, kKeyboard = 2, kPointer = 3, kButtons = 4 }
 class InputNotifier {
  public:
   static constexpr uint64_t kMinGapNs = 8000000ull;    // 8 ms: one event per frame at 120 Hz is plenty
-  static constexpr uint64_t kRetryNs = 1000000000ull;  // a missing PianoThermal is looked up again after 1 s
+  static constexpr uint64_t kRetryNs = 1000000000ull;  // a missing MuyuThermal is looked up again after 1 s
 
   void notify(uint32_t source)
   {
@@ -55,7 +50,7 @@ class InputNotifier {
   }
   static IOService *lookup()
   {
-    OSDictionary *match = IOService::serviceMatching("PianoThermal");
+    OSDictionary *match = IOService::serviceMatching("MuyuThermal");
     IOService *s = match ? IOService::copyMatchingService(match) : nullptr;
     OSSafeReleaseNULL(match);
     return s;   // retained, kept for the boot

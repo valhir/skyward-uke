@@ -1,0 +1,1094 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/OSAtomic.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include "MuyuRpmhCmdDb.h"
+#include "Governor.h"
+#include <PianoDisplayFollow.h>
+#include <kern/cpu_number.h>
+#include <sys/errno.h>
+#include <sys/reboot.h>
+#include <sys/sysctl.h>
+
+SYSCTL_DECL(_machdep);
+
+extern "C" {
+void native_gop_thermal_listen(IOService *) __attribute__((weak));
+uint64_t native_gop_display_swaps(void) __attribute__((weak));
+// Real ArmCpu kernel symbols (defined in ArmCpu.cpp inside kernelcollection.bin — do NOT weak-stub).
+extern volatile uint64_t armcpu_ipi_interrupts;
+extern volatile uint64_t armcpu_ipi_sent;
+extern volatile uint32_t armcpu_core_timer[8];
+extern volatile uint32_t armcpu_core_sgi[8];
+extern volatile uint32_t armcpu_smp_requested;
+extern volatile uint32_t armcpu_smp_running;
+extern volatile uint32_t armcpu_smp_conduit;
+extern volatile uint32_t armcpu_smp_step[8];
+extern volatile uint32_t armcpu_smp_fail[8];
+extern volatile int32_t armcpu_smp_psci_rc[8];
+extern unsigned int processor_avail_count;
+
+// XNU piano_rpmh_write_batch owns sm8750_rpmh_drv2_owner (APSS DRV-2 at 0x17a20000).
+// Never take it recursively or program a TCS directly.
+struct MuyuRpmhCmd {
+    uint32_t addr;
+    uint32_t data;
+    uint32_t wait;
+};
+int piano_rpmh_write_batch(uint32_t state, const struct MuyuRpmhCmd *cmds, uint32_t count);
+int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]) __attribute__((weak));
+}
+
+
+class MuyuThermal : public IOService {
+    OSDeclareDefaultStructors(MuyuThermal)
+public:
+    bool start(IOService *provider) override;
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
+};
+
+OSDefineMetaClassAndStructors(MuyuThermal, IOService)
+
+namespace {
+
+unsigned bootArg(const char *name, unsigned fallback)
+{
+    unsigned value = fallback;
+    PE_parse_boot_argn(name, &value, sizeof value);
+    return value;
+}
+
+// SM8635 (cliffs) Qualcomm EPSS cpufreq domains (verified from live qcom,cpufreq-hw/reg & qcom-cpufreq-hw-debug.ko):
+//   domain 0 (CPU 0..2, Cortex-A520):    0x17d91000 (3 cores)
+//   domain 1 (CPU 3..6, Cortex-A720):    0x17d92000 (4 cores)
+//   domain 2 (CPU 7,    Cortex-X4):      0x17d93000 (1 core)
+// Offsets: ENABLE=0x00, DOMAIN_STATE=0x20 (low 8 bits = live L_VAL), DCVS_CTRL=0xB0 (bit 0 = per_core_dcvs),
+//          FREQ_LUT=0x100 (4B stride), PERF_STATE=0x320 (+ i*4 per core when per_core_dcvs).
+static constexpr uint64_t kEpssBase[3] = {0x17d91000ull, 0x17d92000ull, 0x17d93000ull};
+static constexpr const char *kEpssName[3] = {"E-A520", "P-A720", "Prime-X4"};
+static constexpr unsigned kEpssCores[3] = {3u, 4u, 1u};
+static constexpr uint32_t kRegEnable = 0x000u;
+static constexpr uint32_t kRegDebugStatus = 0x01cu;
+static constexpr uint32_t kRegDomainState = 0x020u;
+static constexpr uint32_t kRegDcvsCtrl = 0x0b0u;
+static constexpr uint32_t kRegDebugSrb = 0x0bcu;
+static constexpr uint32_t kRegFreqLut = 0x100u;
+static constexpr uint32_t kRegPerfState = 0x320u;
+static constexpr unsigned kMaxLut = 40u;
+
+static IOMemoryMap *mapMmioWindow(uint64_t phys, uint32_t bytes)
+{
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, bytes);
+    if (!mem)
+        return nullptr;
+    IOMemoryMap *map = mem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    mem->release();
+    return map;
+}
+
+static void dumpEpssFloorRegistersOnce(unsigned d, const volatile uint32_t *regs, uint32_t liveMhz,
+                                       uint32_t targetMhz, bool postBoot)
+{
+    static bool dumped[2][3] = {};
+    const unsigned bucket = postBoot ? 1u : 0u;
+    if (d >= 3u || dumped[bucket][d] || !regs)
+        return;
+    dumped[bucket][d] = true;
+
+    // SM8635 live.fdt qcom,link-list + EPSS reg verified safe register whitelist inside the 4 KiB EPSS domain page.
+    static constexpr uint16_t kSafeOffs[] = {
+        0x014u, 0x024u, 0x028u, 0x02cu, 0x030u, 0x034u, 0x038u, 0x03cu,
+        0x040u, 0x044u, 0x048u, 0x04cu, 0x050u, 0x054u, 0x058u, 0x05cu,
+        0x060u, 0x064u, 0x068u, 0x06cu, 0x070u, 0x074u, 0x078u,
+        0x080u, 0x084u, 0x088u, 0x08cu, 0x090u, 0x0b8u,
+        0x0d0u, 0x0d4u, 0x0d8u, 0x0dcu, 0x0e0u, 0x0e4u, 0x0e8u, 0x0ecu, 0x0f0u,
+        0x300u, 0x304u, 0x308u, 0x30cu, 0x310u,
+        0x34cu, 0x350u, 0x360u, 0x364u, 0x368u, 0x36cu, 0x370u,
+        0x3b0u, 0x3b4u, 0x3b8u, 0x3bcu, 0x3c0u, 0x3c4u,
+        0x3e0u, 0x3e4u, 0x404u, 0x408u, 0x40cu,
+        0x420u, 0x430u, 0x450u, 0x470u,
+    };
+
+    char line[168] = {};
+    size_t pos = 0;
+    unsigned chunk = 0;
+    const char *phase = postBoot ? "post30s" : "boot";
+    for (uint16_t off : kSafeOffs) {
+        const uint32_t v = regs[off / 4u];
+        if (!v)
+            continue;
+        char entry[24];
+        const int elen = snprintf(entry, sizeof entry, "%03x=%#x", unsigned(off), v);
+        if (elen <= 0)
+            continue;
+        if (pos + (pos ? 1u : 0u) + size_t(elen) >= sizeof(line)) {
+            IOLog("MuyuCpuFreq(floor-dump:%s): dom%u (%s) live=%uMHz > req=%uMHz [%u] %s\n",
+                  phase, d, kEpssName[d], liveMhz, targetMhz, chunk++, line);
+            pos = 0;
+            line[0] = '\0';
+        }
+        const int wrote = snprintf(line + pos, sizeof(line) - pos, "%s%s", pos ? " " : "", entry);
+        if (wrote > 0 && size_t(wrote) < sizeof(line) - pos)
+            pos += size_t(wrote);
+    }
+    if (pos > 0) {
+        IOLog("MuyuCpuFreq(floor-dump:%s): dom%u (%s) live=%uMHz > req=%uMHz [%u] %s\n",
+              phase, d, kEpssName[d], liveMhz, targetMhz, chunk, line);
+    } else if (chunk == 0) {
+        IOLog("MuyuCpuFreq(floor-dump:%s): dom%u (%s) live=%uMHz > req=%uMHz [all zero]\n",
+              phase, d, kEpssName[d], liveMhz, targetMhz);
+    }
+}
+
+static void applyCpuEpssMapped(const char *tag, IOMemoryMap *const maps[3], const uint32_t targetPct[3],
+                               bool allowLower, bool logUnchanged, bool quiet = false, bool postBoot = false)
+{
+    auto lvalMhz = [](uint32_t lval) -> uint32_t { return (lval * 192u + 5u) / 10u; };
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (!maps[d])
+            continue;
+        const unsigned domPct = targetPct ? targetPct[d] : 0u;
+        auto *regs = reinterpret_cast<volatile uint32_t *>(maps[d]->getVirtualAddress());
+        const uint32_t enable = regs[kRegEnable / 4];
+        const uint32_t dbgBefore = regs[kRegDebugStatus / 4];
+        const uint32_t domBefore = regs[kRegDomainState / 4];
+        const uint32_t dcvsCtrl = regs[kRegDcvsCtrl / 4];
+        const uint32_t dbgSrb = regs[kRegDebugSrb / 4];
+        const bool perCore = (dcvsCtrl & 1u) != 0u;
+        uint32_t slotBefore[4] = {};
+        for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i)
+            slotBefore[i] = regs[(kRegPerfState / 4) + i] & 0xffu;
+        const uint32_t perfBefore = slotBefore[0];
+        uint32_t lutLval[kMaxLut] = {};
+        unsigned count = 0;
+        for (unsigned i = 0; i < kMaxLut; ++i) {
+            const uint32_t lval = regs[(kRegFreqLut / 4) + i] & 0xffu;
+            if (!lval)
+                break;
+            if (count > 0 && lval == lutLval[count - 1])
+                break;
+            lutLval[count++] = lval;
+        }
+        bool anyExtraVote = false;
+        for (unsigned i = 1u; i < kEpssCores[d] && i < 4u; ++i) {
+            if (slotBefore[i] > 0u && slotBefore[i] < count)
+                anyExtraVote = true;
+        }
+        const unsigned slots = (perCore || anyExtraVote) ? kEpssCores[d] : 1u;
+        const uint32_t liveMhzBefore = lvalMhz(domBefore & 0xffu);
+        const uint32_t maxMhz = count ? lvalMhz(lutLval[count - 1]) : 0;
+        if (domPct && (enable & 1u) && count >= 2u) {
+            const unsigned targetIdx = muyu_thermal::targetLutIndex(count, domPct);
+            const uint32_t curIdx = perfBefore;
+            const uint32_t targetMhz = lvalMhz(lutLval[targetIdx]);
+            bool needRaise = liveMhzBefore < targetMhz;
+            bool needLower = false;
+            for (unsigned i = 0; i < slots; ++i) {
+                if (slotBefore[i] >= count || slotBefore[i] < targetIdx)
+                    needRaise = true;
+                if (allowLower && slotBefore[i] > targetIdx)
+                    needLower = true;
+            }
+            if (needRaise || needLower) {
+                // If slot 0 already holds targetIdx while DOMAIN_STATE is stuck lower,
+                // step down all active slots by 1 first so EPSS latches a fresh upward transition.
+                if (!needLower && curIdx == targetIdx && liveMhzBefore < targetMhz && targetIdx > 0u) {
+                    for (unsigned i = 0; i < slots; ++i)
+                        regs[(kRegPerfState / 4) + i] = targetIdx - 1u;
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    IODelay(100);
+                }
+                for (unsigned i = 0; i < slots; ++i)
+                    regs[(kRegPerfState / 4) + i] = targetIdx;
+                __asm__ volatile("dsb sy" ::: "memory");
+                if (!quiet) {
+                    IOSleep(5);
+                    const uint32_t domAfter = regs[kRegDomainState / 4];
+                    const uint32_t dbgAfter = regs[kRegDebugStatus / 4];
+                    uint32_t slotAfter[4] = {};
+                    for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i)
+                        slotAfter[i] = regs[(kRegPerfState / 4) + i] & 0xffu;
+                    const uint32_t liveAfter = lvalMhz(domAfter & 0xffu);
+                    IOLog("MuyuCpuFreq(%s): dom%u (%s) en=%#x dcvs=%#x slots=%u lut=%u max=%uMHz idx %u->%u live %uMHz->%uMHz (req=%uMHz s=%u/%u/%u/%u dbg=%#x->%#x srb=%#x)\n",
+                          tag, d, kEpssName[d], enable, dcvsCtrl, slots, count, maxMhz, curIdx, slotAfter[0],
+                          liveMhzBefore, liveAfter, targetMhz, slotAfter[0], slotAfter[1], slotAfter[2], slotAfter[3],
+                          dbgBefore, dbgAfter, dbgSrb);
+                    if (liveAfter > targetMhz)
+                        dumpEpssFloorRegistersOnce(d, regs, liveAfter, targetMhz, postBoot);
+                }
+            } else if (logUnchanged && !quiet) {
+                IOLog("MuyuCpuFreq(%s): dom%u (%s) en=%#x dcvs=%#x slots=%u lut=%u max=%uMHz idx=%u live=%uMHz (already at req %uMHz s=%u/%u/%u/%u dbg=%#x srb=%#x)\n",
+                      tag, d, kEpssName[d], enable, dcvsCtrl, slots, count, maxMhz, curIdx, liveMhzBefore, targetMhz,
+                      slotBefore[0], slotBefore[1], slotBefore[2], slotBefore[3], dbgBefore, dbgSrb);
+                if (liveMhzBefore > targetMhz)
+                    dumpEpssFloorRegistersOnce(d, regs, liveMhzBefore, targetMhz, postBoot);
+            }
+        } else if (logUnchanged && !quiet) {
+            IOLog("MuyuCpuFreq(%s): dom%u (%s) en=%#x dcvs=%#x slots=%u lut=%u max=%uMHz idx=%u live=%uMHz (read-only s=%u/%u/%u/%u dbg=%#x srb=%#x)\n",
+                  tag, d, kEpssName[d], enable, dcvsCtrl, slots, count, maxMhz, perfBefore, liveMhzBefore,
+                  slotBefore[0], slotBefore[1], slotBefore[2], slotBefore[3], dbgBefore, dbgSrb);
+        }
+    }
+}
+
+struct RpmhDynamicRails {
+    bool valid = false;
+    uint32_t cxAddr = 0;
+    uint32_t mxAddr = 0;
+    uint32_t cxHlvl[3] = {};
+    uint32_t mxHlvl[3] = {};
+    uint32_t cxVlvl[3] = {};
+    uint32_t mxVlvl[3] = {};
+};
+RpmhDynamicRails gDynamicRails{};
+
+static void probeSm8635RpmhBootVotesOnce(IOMemoryMap *const epssMaps[3])
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+
+    muyu_rpmh::ArcAux cxArc{}, mxArc{}, mxcArc{}, mmcxArc{};
+
+    // Read-only snapshot of cmd-db (0x81C60000, 128 KiB) using aligned 32-bit device reads.
+    constexpr uint64_t kCmdDbPhys = 0x81C60000ull;
+    constexpr uint32_t kCmdDbBytes = 0x20000u;
+    IOMemoryMap *dbMap = mapMmioWindow(kCmdDbPhys, kCmdDbBytes);
+    uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbBytes));
+    if (dbMap && db) {
+        auto *dbWords = reinterpret_cast<volatile const uint32_t *>(dbMap->getVirtualAddress());
+        for (uint32_t i = 0; i < kCmdDbBytes / 4u; ++i) {
+            const uint32_t w = dbWords[i];
+            memcpy(db + 4u * i, &w, 4u);
+        }
+        uint32_t magic = 0;
+        memcpy(&magic, db + 4u, 4u);
+        if (magic == muyu_rpmh::kCmdDbMagic) {
+            muyu_rpmh::parseArcResource(db, kCmdDbBytes, "cx.lvl", cxArc);
+            muyu_rpmh::parseArcResource(db, kCmdDbBytes, "mx.lvl", mxArc);
+            muyu_rpmh::parseArcResource(db, kCmdDbBytes, "mxc.lvl", mxcArc);
+            muyu_rpmh::parseArcResource(db, kCmdDbBytes, "mmcx.lvl", mmcxArc);
+            IOLog("MuyuRpmh(cmd-db): cx.lvl=%#x mx.lvl=%#x mxc.lvl=%#x mmcx.lvl=%#x\n",
+                  cxArc.addr, mxArc.addr, mxcArc.addr, mmcxArc.addr);
+
+            struct ArcNamed { const char *name; const muyu_rpmh::ArcAux *arc; };
+            const ArcNamed kArcList[4] = {
+                {"cx.lvl", &cxArc},
+                {"mx.lvl", &mxArc},
+                {"mxc.lvl", &mxcArc},
+                {"mmcx.lvl", &mmcxArc},
+            };
+            for (const auto &item : kArcList) {
+                if (!item.arc->found)
+                    continue;
+                char vbuf[144] = {};
+                size_t vpos = 0;
+                for (unsigned j = 0; j < unsigned(item.arc->count); ++j) {
+                    const int w = snprintf(vbuf + vpos, sizeof(vbuf) - vpos, "%s%u",
+                                           j ? "," : "", unsigned(item.arc->levels[j]));
+                    if (w > 0 && size_t(w) < sizeof(vbuf) - vpos)
+                        vpos += size_t(w);
+                }
+                IOLog("MuyuRpmh(arc-aux): %s(%#x) n=%u: %s\n",
+                      item.name, item.arc->addr, unsigned(item.arc->count), vbuf);
+            }
+
+            muyu_rpmh::BcmAux bcms[32] = {};
+            const unsigned bcnt = muyu_rpmh::parseBcmRange(db, kCmdDbBytes, 0x50000u, 0x50070u, bcms, 32u);
+            char bline[180] = {};
+            size_t bpos = 0;
+            for (unsigned i = 0; i < bcnt; ++i) {
+                char entry[48];
+                const int elen = snprintf(entry, sizeof(entry), "%s(%#x)=u%u/w%u/v%u",
+                                          bcms[i].name, bcms[i].addr, bcms[i].unit,
+                                          unsigned(bcms[i].width), unsigned(bcms[i].vcd));
+                if (elen <= 0)
+                    continue;
+                if (bpos + (bpos ? 1u : 0u) + size_t(elen) >= sizeof(bline)) {
+                    IOLog("MuyuRpmh(bcm-aux): %s\n", bline);
+                    bpos = 0;
+                    bline[0] = '\0';
+                }
+                const int w = snprintf(bline + bpos, sizeof(bline) - bpos, "%s%s", bpos ? " " : "", entry);
+                if (w > 0 && size_t(w) < sizeof(bline) - bpos)
+                    bpos += size_t(w);
+            }
+            if (bpos > 0)
+                IOLog("MuyuRpmh(bcm-aux): %s\n", bline);
+        } else {
+            IOLog("MuyuRpmh(cmd-db): bad magic=%#x\n", magic);
+        }
+    } else {
+        IOLog("MuyuRpmh(cmd-db): map=%p buf=%p failed\n", (void *)dbMap, (void *)db);
+    }
+    if (db)
+        IOFreeData(db, kCmdDbBytes);
+    if (dbMap)
+        dbMap->release();
+
+    auto logDomVlut = [](const char *tag, IOMemoryMap *map, const unsigned *indices, unsigned count) {
+        if (!map)
+            return;
+        auto *regs = reinterpret_cast<volatile const uint32_t *>(map->getVirtualAddress());
+        char vline[180] = {};
+        size_t vpos = 0;
+        for (unsigned k = 0; k < count; ++k) {
+            const unsigned idx = indices[k];
+            const uint32_t vlut = regs[(0x200u / 4u) + idx];
+            const uint32_t lval = regs[(kRegFreqLut / 4u) + idx] & 0xffu;
+            const uint32_t mhz = (lval * 192u + 5u) / 10u;
+            const int w = snprintf(vline + vpos, sizeof(vline) - vpos, "%s%u:%#x/%u",
+                                   vpos ? " " : "", idx, vlut, mhz);
+            if (w > 0 && size_t(w) < sizeof(vline) - vpos)
+                vpos += size_t(w);
+        }
+        IOLog("MuyuCpuFreq(%s): %s\n", tag, vline);
+    };
+    if (epssMaps) {
+        static constexpr unsigned kDom0Idx[] = {0u, 2u, 5u, 8u, 10u, 14u};
+        static constexpr unsigned kDom1Idx[] = {0u, 1u, 5u, 10u, 11u, 12u, 13u, 14u, 19u};
+        static constexpr unsigned kDom2Idx[] = {0u, 1u, 5u, 7u, 9u, 12u, 17u};
+        logDomVlut("dom0-vlut", epssMaps[0], kDom0Idx, sizeof(kDom0Idx) / sizeof(kDom0Idx[0]));
+        logDomVlut("dom1-vlut", epssMaps[1], kDom1Idx, sizeof(kDom1Idx) / sizeof(kDom1Idx[0]));
+        logDomVlut("dom2-vlut", epssMaps[2], kDom2Idx, sizeof(kDom2Idx) / sizeof(kDom2Idx[0]));
+    }
+
+    // Boot-arg gated RPMh boot-proxy release (muyu-rpmh-unproxy=1).
+    const unsigned unproxy = bootArg("muyu-rpmh-unproxy", 0);
+    if (unproxy >= 1u) {
+        const int mxHlvl = muyu_rpmh::findArcHlvl(mxArc, 256u, 320u);
+        const int cxHlvl = muyu_rpmh::findArcHlvl(cxArc, 256u, 320u);
+        if (!mxcArc.found || !mxArc.found || !cxArc.found || mxHlvl <= 0 || cxHlvl <= 0) {
+            IOLog("MuyuRpmh(unproxy): skipped (incomplete cmd-db aux: mxc=%d mx=%d/%d cx=%d/%d)\n",
+                  mxcArc.found ? 1 : 0, mxArc.found ? 1 : 0, mxHlvl, cxArc.found ? 1 : 0, cxHlvl);
+            return;
+        }
+        const MuyuRpmhCmd cmds[3] = {
+            {mxcArc.addr, 0u, 1u},
+            {mxArc.addr, static_cast<uint32_t>(mxHlvl), 1u},
+            {cxArc.addr, static_cast<uint32_t>(cxHlvl), 1u},
+        };
+        const int kr = piano_rpmh_write_batch(0u, cmds, 3u);
+        IOLog("MuyuRpmh(unproxy): mxc(%#x)=0 mx(%#x)=hlvl%d(%u) cx(%#x)=hlvl%d(%u) kr=%d\n",
+              mxcArc.addr, mxArc.addr, mxHlvl, unsigned(mxArc.levels[mxHlvl]),
+              cxArc.addr, cxHlvl, unsigned(cxArc.levels[cxHlvl]), kr);
+        gDynamicRails = {};
+        if (!kr && unproxy >= 2u) {
+            bool allOk = true;
+            for (unsigned ti = 0; ti < 3u; ++ti) {
+                const auto rc = muyu_thermal::rpmhCornersForBusTier(static_cast<muyu_thermal::BusTier>(ti));
+                const int ch = muyu_rpmh::findArcHlvl(cxArc, rc.cxVlvl, rc.cxVlvl + 64u);
+                const int mh = muyu_rpmh::findArcHlvl(mxArc, rc.mxVlvl, rc.mxVlvl + 64u);
+                if (ch <= 0 || mh <= 0) {
+                    allOk = false;
+                    break;
+                }
+                gDynamicRails.cxHlvl[ti] = static_cast<uint32_t>(ch);
+                gDynamicRails.mxHlvl[ti] = static_cast<uint32_t>(mh);
+                gDynamicRails.cxVlvl[ti] = cxArc.levels[ch];
+                gDynamicRails.mxVlvl[ti] = mxArc.levels[mh];
+            }
+            if (allOk) {
+                gDynamicRails.cxAddr = cxArc.addr;
+                gDynamicRails.mxAddr = mxArc.addr;
+                gDynamicRails.valid = true;
+                IOLog("MuyuRpmh(dyn-rails): idle=cx:%u/%u,mx:%u/%u mid=cx:%u/%u,mx:%u/%u high=cx:%u/%u,mx:%u/%u\n",
+                      gDynamicRails.cxHlvl[0], gDynamicRails.cxVlvl[0], gDynamicRails.mxHlvl[0], gDynamicRails.mxVlvl[0],
+                      gDynamicRails.cxHlvl[1], gDynamicRails.cxVlvl[1], gDynamicRails.mxHlvl[1], gDynamicRails.mxVlvl[1],
+                      gDynamicRails.cxHlvl[2], gDynamicRails.cxVlvl[2], gDynamicRails.mxHlvl[2], gDynamicRails.mxVlvl[2]);
+            }
+        }
+    }
+}
+
+static void logSmpSnapshot(const char *tag)
+{
+    IOLog("MuyuSmp(%s): avail=%u running=%u req=%u conduit=%u ipi_sent=%llu ipi_rx=%llu\n",
+          tag, processor_avail_count, unsigned(armcpu_smp_running), unsigned(armcpu_smp_requested),
+          unsigned(armcpu_smp_conduit), (unsigned long long)armcpu_ipi_sent,
+          (unsigned long long)armcpu_ipi_interrupts);
+    IOLog("MuyuSmp(%s) c0..3: 0(%u/%u/%d t%u i%u) 1(%u/%u/%d t%u i%u) 2(%u/%u/%d t%u i%u) 3(%u/%u/%d t%u i%u)\n",
+          tag,
+          unsigned(armcpu_smp_step[0]), unsigned(armcpu_smp_fail[0]), int(armcpu_smp_psci_rc[0]), unsigned(armcpu_core_timer[0]), unsigned(armcpu_core_sgi[0]),
+          unsigned(armcpu_smp_step[1]), unsigned(armcpu_smp_fail[1]), int(armcpu_smp_psci_rc[1]), unsigned(armcpu_core_timer[1]), unsigned(armcpu_core_sgi[1]),
+          unsigned(armcpu_smp_step[2]), unsigned(armcpu_smp_fail[2]), int(armcpu_smp_psci_rc[2]), unsigned(armcpu_core_timer[2]), unsigned(armcpu_core_sgi[2]),
+          unsigned(armcpu_smp_step[3]), unsigned(armcpu_smp_fail[3]), int(armcpu_smp_psci_rc[3]), unsigned(armcpu_core_timer[3]), unsigned(armcpu_core_sgi[3]));
+    IOLog("MuyuSmp(%s) c4..7: 4(%u/%u/%d t%u i%u) 5(%u/%u/%d t%u i%u) 6(%u/%u/%d t%u i%u) 7(%u/%u/%d t%u i%u)\n",
+          tag,
+          unsigned(armcpu_smp_step[4]), unsigned(armcpu_smp_fail[4]), int(armcpu_smp_psci_rc[4]), unsigned(armcpu_core_timer[4]), unsigned(armcpu_core_sgi[4]),
+          unsigned(armcpu_smp_step[5]), unsigned(armcpu_smp_fail[5]), int(armcpu_smp_psci_rc[5]), unsigned(armcpu_core_timer[5]), unsigned(armcpu_core_sgi[5]),
+          unsigned(armcpu_smp_step[6]), unsigned(armcpu_smp_fail[6]), int(armcpu_smp_psci_rc[6]), unsigned(armcpu_core_timer[6]), unsigned(armcpu_core_sgi[6]),
+          unsigned(armcpu_smp_step[7]), unsigned(armcpu_smp_fail[7]), int(armcpu_smp_psci_rc[7]), unsigned(armcpu_core_timer[7]), unsigned(armcpu_core_sgi[7]));
+}
+
+static void formatDeciC(int32_t deci, char *buf, size_t n)
+{
+    if (deci < -2000) {
+        snprintf(buf, n, "n/a");
+        return;
+    }
+    const bool neg = deci < 0;
+    const int32_t mag = neg ? -deci : deci;
+    snprintf(buf, n, "%s%d.%dC", neg ? "-" : "", int(mag / 10), int(mag % 10));
+}
+
+static IOLock *gCpuWakeLock = nullptr;
+static uint32_t gCpuWakeEvt = 0;
+
+static void wakeCpuGovernor()
+{
+    IOLock *lk = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
+    if (!lk)
+        return;
+    IOLockLock(lk);
+    IOLockWakeup(lk, &gCpuWakeEvt, true);
+    IOLockUnlock(lk);
+}
+
+static uint64_t uptimeMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000ull;
+}
+
+static void snapshotCoreActivity(uint32_t out[8])
+{
+    for (unsigned c = 0; c < 8u; ++c) {
+        const uint32_t t = __atomic_load_n(&armcpu_core_timer[c], __ATOMIC_RELAXED);
+        const uint32_t s = __atomic_load_n(&armcpu_core_sgi[c], __ATOMIC_RELAXED);
+        out[c] = t + s;
+    }
+}
+
+using namespace muyu_thermal;
+
+static IOService *copyService(const char *name)
+{
+    auto *match = IOService::serviceMatching(name);
+    if (!match) return nullptr;
+    auto *svc = IOService::copyMatchingService(match);
+    match->release();
+    return svc;
+}
+
+static int property(IOService *svc, const char *key, int missing = -1)
+{
+    OSObject *obj = svc ? svc->copyProperty(key) : nullptr;
+    int value = missing;
+    if (auto *n = OSDynamicCast(OSNumber, obj)) value = static_cast<int32_t>(n->unsigned32BitValue());
+    else if (auto *b = OSDynamicCast(OSBoolean, obj)) value = b->isTrue();
+    OSSafeReleaseNULL(obj);
+    return value;
+}
+
+static Power readPower(bool performance)
+{
+    Power p{};
+    auto *svc = copyService("AppleSmartBattery");
+    if (!svc) return p;
+    const int ext = property(svc, "ExternalConnected");
+    if (property(svc, "TelemetryValid") == 1 && (ext == 0 || ext == 1)) {
+        p.valid = true;
+        p.ac = ext == 1;
+        p.percent = property(svc, "CurrentCapacity");
+        if (p.percent > 100 || p.percent < 0) p.percent = -1;
+        p.low = property(svc, "AtWarnLevel") == 1 || property(svc, "AtCriticalLevel") == 1 ||
+                property(svc, "LowPowerMode") == 1;
+        // MuyuPowerActiveMode is charge control, not a CPU performance request.
+        p.high = performance || property(svc, "HighPowerMode") == 1;
+        const int centi = property(svc, "Temperature", -10000);
+        if (centi >= -4000 && centi <= 9000) p.battery = centi / 10;
+        // Optional, explicitly unit-tagged. Never substitute battery or charger temperature.
+        const int die = property(svc, "PmicDieDeciC", -2049);
+        if (die >= -400 && die <= 1500) p.pmic = die;
+        auto *obj = svc->copyProperty("PowerTelemetryData");
+        if (auto *dict = OSDynamicCast(OSDictionary, obj)) {
+            if (auto *n = OSDynamicCast(OSNumber, dict->getObject("SystemLoad")))
+                p.loadMw = static_cast<int64_t>(n->unsigned64BitValue());
+            if (auto *n = OSDynamicCast(OSNumber, dict->getObject("BatteryPower")))
+                p.batteryMw = static_cast<int64_t>(n->unsigned64BitValue());
+        }
+        OSSafeReleaseNULL(obj);
+    }
+    svc->release();
+    return p;
+}
+
+struct Snapshot {
+    ThermalSample sample{};
+    Power power{};
+    Profile mode = Profile::Unknown;
+    ClampMonitor dom[3]{};
+    CoreActivityDelta activity{};
+    uint64_t timeMs = 0;
+    uint32_t stage = 0, band = 0, cap = 0, interval = 0;
+    bool critical = false, fallback = false, shutdown = false;
+};
+
+static Snapshot gStatus;
+static struct sysctl_oid gOid;
+static IOLock *gStatusLock;
+
+static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    IOLockLock(gStatusLock);
+    const Snapshot s = gStatus;
+    IOLockUnlock(gStatusLock);
+    const auto &t = s.sample;
+    const auto &p = s.power;
+    char buf[768];
+    const int len = snprintf(buf, sizeof(buf),
+        "ms=%llu sample_ms=%u valid=%u soc=%d cpu=%d gpu=%d video=%d ddr=%d camera=%d modem=%d aoss=%d "
+        "battery=%d pmic=%d unit=deciC stage=%u band=%u gpuCap=%u critical=%u shutdown=%u fallback=%u "
+        "profile=%s ac=%d percent=%d load_mW=%lld battery_mW=%lld "
+        "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u",
+        (unsigned long long)s.timeMs, s.interval, unsigned(t.validCount), t.socMaxDeci, t.cpuMaxDeci,
+        t.gpuMaxDeci, t.videoDeci, t.ddrDeci, t.cameraDeci, t.modemDeci, t.aossDeci,
+        p.battery, p.pmic, s.stage, s.band, s.cap, unsigned(s.critical), unsigned(s.shutdown), unsigned(s.fallback),
+        profileName(s.mode), p.valid ? int(p.ac) : -1, p.percent, (long long)p.loadMw, (long long)p.batteryMw,
+        unsigned(s.activity.hasBusyPct), unsigned(s.activity.eBusyPct), unsigned(s.activity.pBusyPct),
+        unsigned(s.activity.xBusyPct), s.dom[0].live, s.dom[1].live, s.dom[2].live, s.dom[0].requested, s.dom[1].requested, s.dom[2].requested,
+        s.dom[0].episodes, s.dom[1].episodes, s.dom[2].episodes);
+    if (len < 0 || size_t(len) >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, size_t(len) + 1);
+}
+
+static void publish(IOService *svc, const Snapshot &s)
+{
+    const auto &t = s.sample;
+    auto number = [svc](const char *key, uint32_t value) { svc->setProperty(key, value, 32); };
+    svc->setProperty("SampleTimeMs", s.timeMs, 64);
+    svc->setProperty("PowerProfile", profileName(s.mode));
+    svc->setProperty("SensorFallback", s.fallback);
+    svc->setProperty("CriticalSustained", s.critical);
+    svc->setProperty("ShutdownEnabled", s.shutdown);
+    svc->setProperty("CpuBusyValid", s.activity.hasBusyPct);
+    number("Cpu0BusyPct", s.activity.eBusyPct);
+    number("Cpu1BusyPct", s.activity.pBusyPct);
+    number("Cpu2BusyPct", s.activity.xBusyPct);
+    svc->setProperty("PowerValid", s.power.valid);
+    svc->setProperty("OnAC", s.power.ac);
+    svc->setProperty("PmicTempValid", s.power.pmic != -2049);
+    number("BatteryPercent", s.power.percent);
+    number("SampleIntervalMs", s.interval);
+    number("ThermalStage", s.stage);
+    number("SmoothBand", s.band);
+    number("ValidSensors", t.validCount);
+    number("gpuCapLevel", s.cap);
+    number("SocMaxDeciC", t.socMaxDeci);
+    number("CpuMaxDeciC", t.cpuMaxDeci);
+    number("GpuMaxDeciC", t.gpuMaxDeci);
+    number("VideoDeciC", t.videoDeci);
+    number("DdrDeciC", t.ddrDeci);
+    number("CameraMaxDeciC", t.cameraDeci);
+    number("ModemMaxDeciC", t.modemDeci);
+    number("AossMaxDeciC", t.aossDeci);
+    number("BatteryDeciC", s.power.battery);
+    number("PmicDieDeciC", s.power.pmic);
+    for (unsigned d = 0; d < 3; ++d) {
+        char key[40];
+        snprintf(key, sizeof(key), "Cpu%uLiveMHz", d);
+        number(key, s.dom[d].live);
+        snprintf(key, sizeof(key), "Cpu%uRequestMHz", d);
+        number(key, s.dom[d].requested);
+        snprintf(key, sizeof(key), "Cpu%uClampEpisodes", d);
+        number(key, s.dom[d].episodes);
+    }
+}
+
+static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_t now, bool busy)
+{
+    auto *r = map ? reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
+    uint32_t requested = 0, live = 0;
+    if (r && (r[kRegEnable / 4] & 1u)) {
+        live = ((r[kRegDomainState / 4] & 255u) * 192u + 5u) / 10u;
+        unsigned idx = 0;
+        const unsigned slots = (r[kRegDcvsCtrl / 4] & 1u) ? kEpssCores[d] : 1u;
+        for (unsigned i = 0; i < slots; ++i) {
+            const unsigned vote = r[kRegPerfState / 4 + i] & 255u;
+            if (vote > idx) idx = vote;
+        }
+        if (idx < kMaxLut) requested = ((r[kRegFreqLut / 4 + idx] & 255u) * 192u + 5u) / 10u;
+    }
+    m.observe(now, requested, live, busy);
+}
+
+static pianodisplay::Follow gDisplay;
+static uint32_t gBlanked = 2, gGeneration, gParked;
+static uint64_t gLastFrameMs;
+
+static void signalChange()
+{
+    __atomic_add_fetch(&gGeneration, 1u, __ATOMIC_RELEASE);
+    wakeCpuGovernor();
+}
+
+static void noteFrame()
+{
+    if (__atomic_load_n(&gParked, __ATOMIC_ACQUIRE)) return;
+    const uint64_t now = uptimeMs();
+    const uint64_t last = __atomic_exchange_n(&gLastFrameMs, now, __ATOMIC_ACQ_REL);
+    if (!last || now - last > 250) signalChange();
+}
+
+static uint32_t gGpuCapLevel;
+static uint32_t gTouchEvents;
+static uint64_t gSubmits;
+static uint32_t gFrameEvents;
+
+static void governorThread(void *context, wait_result_t)
+{
+    auto *service = static_cast<MuyuThermal *>(context);
+    unsigned basePct = bootArg("muyu-cpufreq", 0);
+    if (basePct > 95u)
+        basePct = 95u;
+    unsigned midPct = bootArg("muyu-cpufreq-mid", 65);
+    if (midPct > basePct)
+        midPct = basePct;
+    unsigned primePct = bootArg("muyu-cpufreq-prime", basePct);
+    if (primePct > 95u)
+        primePct = 95u;
+    unsigned idlePct = bootArg("muyu-cpufreq-idle", 0);
+    if (idlePct > basePct)
+        idlePct = basePct;
+    const bool thermalEnabled = bootArg("muyu-thermal-off", 0) == 0;
+    const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 0) >= 1u;
+
+    IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
+
+    IOMemoryMap *epssMaps[3] = {};
+    for (unsigned d = 0; d < 3u; ++d)
+        epssMaps[d] = mapMmioWindow(kEpssBase[d], 0x1000u);
+
+    IOMemoryMap *tsensMap0 = thermalEnabled ? mapMmioWindow(muyu_thermal::kTsens0Base, muyu_thermal::kTsensMapBytes) : nullptr;
+    IOMemoryMap *tsensMap1 = thermalEnabled ? mapMmioWindow(muyu_thermal::kTsens1Base, muyu_thermal::kTsensMapBytes) : nullptr;
+    auto *tsens0 = tsensMap0 ? reinterpret_cast<volatile const uint32_t *>(tsensMap0->getVirtualAddress()) : nullptr;
+    auto *tsens1 = tsensMap1 ? reinterpret_cast<volatile const uint32_t *>(tsensMap1->getVirtualAddress()) : nullptr;
+    IOMemoryMap *tsensMap2 = thermalEnabled ? mapMmioWindow(muyu_thermal::kTsens2Base, muyu_thermal::kTsensMapBytes) : nullptr;
+    auto *tsens2 = tsensMap2 ? reinterpret_cast<volatile const uint32_t *>(tsensMap2->getVirtualAddress()) : nullptr;
+    service->setProperty("EpssMapMask", (epssMaps[0] ? 1u : 0u) | (epssMaps[1] ? 2u : 0u) |
+                         (epssMaps[2] ? 4u : 0u), 32);
+    service->setProperty("ThermalEnabled", thermalEnabled);
+    service->setProperty("gpuCapLevel", static_cast<unsigned long long>(0), 32);
+    service->setProperty("TsensMapMask", (tsens0 ? 1u : 0u) | (tsens1 ? 2u : 0u) | (tsens2 ? 4u : 0u), 32);
+    service->setProperty("BusTier", busDcvsEnabled ? "pending" : "off");
+
+    muyu_thermal::ThermalGuardState thermal{};
+    muyu_thermal::SmoothThermalState smoothThermal{};
+    muyu_thermal::CpuEpssTargets thermalDomainCaps{{basePct, basePct, basePct}};
+    if (!thermalEnabled) {
+        thermalDomainCaps = muyu_thermal::SmoothThermalState::capsForBand(0);
+    }
+    const uint64_t startMs = uptimeMs();
+    uint64_t lastLoopMs = startMs;
+    uint64_t lastPeriodicLogMs = 0;
+    uint64_t touchActiveUntilMs = startMs + 35000ull;
+    uint64_t sustainedDragUntilMs = 0;
+    uint64_t wsBusyUntilMs = startMs + 35000ull;
+    uint64_t touchWindowStartMs = 0;
+    uint32_t touchBurstCount = 0;
+    bool did6s = false, did30s = false;
+    muyu_thermal::BusDcvsState busDcvs{};
+    busDcvs.lastHighMs = startMs;
+    busDcvs.lastMidMs = startMs;
+    bool busDcvsArmed = false;
+    uint32_t busTransitions = 0;
+
+    auto applyBusTier = [service, &busTransitions](muyu_thermal::BusTier tier, bool forceLog) {
+        const auto p = muyu_thermal::busParamsForTier(tier);
+        MuyuRpmhCmd cmds[5] = {
+            {0x50000u, p.mc0Data, 1u},
+            {0x50008u, p.sh1Data, 0u},
+            {0x50004u, p.sh0Data, 1u},
+            {0u, 0u, 0u},
+            {0u, 0u, 0u},
+        };
+        uint32_t cmdCount = 3u;
+        const unsigned tierIdx = static_cast<unsigned>(tier);
+        const bool withRails = gDynamicRails.valid && (tierIdx < 3u);
+        if (withRails) {
+            cmds[3] = {gDynamicRails.cxAddr, gDynamicRails.cxHlvl[tierIdx], 1u};
+            cmds[4] = {gDynamicRails.mxAddr, gDynamicRails.mxHlvl[tierIdx], 1u};
+            cmdCount = 5u;
+        }
+        const int kr = piano_rpmh_write_batch(0u, cmds, cmdCount);
+        service->setProperty("BusVoteResult", static_cast<uint32_t>(kr), 32);
+        if (!kr)
+            service->setProperty("BusTier", p.tag);
+        ++busTransitions;
+        if (forceLog || busTransitions <= 12u || kr != 0) {
+            if (withRails) {
+                IOLog("MuyuBusDcvs: tier=%s mc0=%#x sh0=%#x cx=hlvl%u(%u) mx=hlvl%u(%u) kr=%d (n=%u)\n",
+                      p.tag, p.mc0Data, p.sh0Data,
+                      gDynamicRails.cxHlvl[tierIdx], gDynamicRails.cxVlvl[tierIdx],
+                      gDynamicRails.mxHlvl[tierIdx], gDynamicRails.mxVlvl[tierIdx],
+                      kr, busTransitions);
+            } else {
+                IOLog("MuyuBusDcvs: tier=%s mc0=%#x sh0=%#x kr=%d (n=%u)\n",
+                      p.tag, p.mc0Data, p.sh0Data, kr, busTransitions);
+            }
+        }
+    };
+
+    uint32_t prevTouch = __atomic_load_n(&gTouchEvents, __ATOMIC_ACQUIRE);
+    uint32_t prevFrames = 0;
+    uint64_t prevWsSub = 0, prevFramePoll = startMs;
+    uint64_t prevDispSwaps = (&native_gop_display_swaps) ? native_gop_display_swaps() : 0ull;
+    uint32_t prevCoreEv[8] = {};
+    snapshotCoreActivity(prevCoreEv);
+    uint64_t prevMach = mach_absolute_time();
+    uint64_t prevIdleNow = 0;
+    uint64_t prevIdleTicks[8] = {};
+    bool havePrevIdle = (&piano_cpuidle_snapshot_ticks != nullptr) &&
+                        (piano_cpuidle_snapshot_ticks(&prevIdleNow, prevIdleTicks) != 0);
+    muyu_thermal::CpuEpssTargets appliedTargets{};
+    bool first = true;
+    bool pendingSmp = !__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE);
+
+    if (thermalEnabled) {
+        IOLog("MuyuThermal: guard armed (tsens0=%s tsens1=%s tsens2=%s baseCpuPct=%u%% midPct=%u%% primePct=%u%% idlePct=%u%% busDcvs=%u srbGuard=1, smooth=85/89/93C warm=92C/86C hot=99C/92C emerg=105C/97C)\n",
+              tsens0 ? "ok" : "nomap", tsens1 ? "ok" : "nomap", tsens2 ? "ok" : "nomap", basePct, midPct, primePct, idlePct, busDcvsEnabled ? 1u : 0u);
+    } else {
+        IOLog("MuyuThermal: disabled via muyu-thermal-off=1\n");
+    }
+
+    Snapshot status{};
+    status.shutdown = thermalEnabled && bootArg("muyu-thermal-shutdown", 0) == 1;
+    const bool performance = bootArg("muyu-thermal-performance", 0) == 1;
+    Protection protection{};
+    bool emergencyVoted = false;
+    bool halted = false, low = false, dark = false, seenDisplayOn = false;
+    uint64_t nextSample = 0, nextPower = 0, nextPublish = 0, nextLoad = 0;
+    uint64_t selfTicks[8] = {};
+    CoreActivityDelta actDelta{};
+    IOService *gpu = nullptr;
+    auto *policy = copyService("PianoPolicy");
+    if (policy) {
+        uint32_t unset = 2;
+        __atomic_compare_exchange_n(&gBlanked, &unset, uint32_t(property(policy, "piano-policy-blanked") == 1),
+                                    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        policy->release();
+    }
+    if (native_gop_thermal_listen) native_gop_thermal_listen(service);
+    gDisplay.start([](void *, int) { signalChange(); }, nullptr);
+
+    for (;;) {
+        const unsigned runningCpu = unsigned(cpu_number());
+        const uint64_t began = thread_get_runtime_self();
+        const uint32_t generation = __atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE);
+        const uint64_t nowMs = uptimeMs();
+        const uint64_t elapsedMs = nowMs - startMs;
+        const bool wasDark = dark;
+        if (gDisplay.state() == pianodisplay::kOn) seenDisplayOn = true;
+        dark = (seenDisplayOn && gDisplay.dark()) || __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
+        __atomic_store_n(&gParked, uint32_t(dark), __ATOMIC_RELEASE);
+        if (dark != wasDark) {
+            __atomic_store_n(&gLastFrameMs, 0ull, __ATOMIC_RELEASE);
+            touchActiveUntilMs = dark ? 0 : nowMs + 600;
+            sustainedDragUntilMs = wsBusyUntilMs = 0;
+            touchBurstCount = 0;
+            havePrevIdle = false;
+            nextLoad = nextSample = nextPower = 0;
+        }
+        bool changed = first || dark != wasDark;
+        bool trip = false;
+        if (thermalEnabled && nowMs >= nextSample) {
+            auto &sample = status.sample;
+            sample = sampleSm8635Tsens(
+                tsens0 != nullptr, [tsens0](uint32_t off) { return tsens0[off / 4u]; },
+                tsens1 != nullptr, [tsens1](uint32_t off) { return tsens1[off / 4u]; },
+                tsens2 != nullptr, [tsens2](uint32_t off) { return tsens2[off / 4u]; });
+            const auto decision = thermal.update(sample, basePct);
+            thermalDomainCaps = smoothThermal.update(sample, decision);
+            trip = protection.update(nowMs, sample, decision.stage, smoothThermal.band);
+            // A previously critical channel disappearing is not evidence of cooling.
+            if (protection.missingHot && basePct) thermalDomainCaps = {{1, 1, 1}};
+            const unsigned cap = protection.missingHot ? 1u : decision.gpuCapLevel;
+            changed |= decision.changed || status.band != smoothThermal.band ||
+                       status.critical != protection.sustained || cap != status.cap;
+            status.timeMs = nowMs;
+            status.stage = decision.stage;
+            status.band = smoothThermal.band;
+            status.critical = protection.sustained;
+            status.fallback = decision.unreadableFallback;
+            status.interval = protection.intervalMs(dark);
+            nextSample = nowMs + status.interval;
+            if (!protection.missingHot) emergencyVoted = false;
+            if (protection.missingHot && !basePct && status.shutdown) {
+                // Explicit shutdown opt-in permits an emergency-only downvote in diagnostic mode.
+                // Do not raise the clocks afterwards without a configured CPU governor.
+                if (!emergencyVoted || trip) {
+                    const uint32_t minimum[] = {1, 1, 1};
+                    emergencyVoted = true;
+                    applyCpuEpssMapped("critical", epssMaps, minimum, true, false, true);
+                }
+            }
+            if (cap != status.cap) {
+                status.cap = cap;
+                __atomic_store_n(&gGpuCapLevel, cap, __ATOMIC_RELEASE);
+                if (!gpu) gpu = copyService("MuyuGpu");
+                if (gpu) gpu->callPlatformFunction("muyu-thermal-ceiling", false, &status.cap, nullptr, nullptr, nullptr);
+            }
+        }
+        if (nowMs >= nextPower && !protection.missingHot) {
+            status.power = readPower(performance);
+            low = profile(status.power, false, low) == Profile::Low;
+            nextPower = nowMs + (dark ? 5000 : 1000);
+        }
+        const Profile mode = profile(status.power, dark, low);
+        changed |= mode != status.mode;
+        status.mode = mode;
+
+        const uint64_t dtMs = nowMs > lastLoopMs ? nowMs - lastLoopMs : 1ull;
+        if (dark) {
+            actDelta = {};
+        } else if (nowMs >= nextLoad) {
+            nextLoad = nowMs + 50;
+            lastLoopMs = nowMs;
+            actDelta = {};
+            uint32_t curCoreEv[8] = {};
+            snapshotCoreActivity(curCoreEv);
+            actDelta.dtMs = dtMs;
+            for (unsigned c = 0; c < 3u; ++c)
+                actDelta.eEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
+            for (unsigned c = 3u; c < 7u; ++c)
+                actDelta.pEvents += uint32_t(curCoreEv[c] - prevCoreEv[c]);
+            actDelta.xEvents = uint32_t(curCoreEv[7] - prevCoreEv[7]);
+            for (unsigned c = 0; c < 8u; ++c)
+                prevCoreEv[c] = curCoreEv[c];
+            if (&piano_cpuidle_snapshot_ticks != nullptr) {
+                uint64_t curIdleNow = 0;
+                uint64_t curIdleTicks[8] = {};
+                const bool valid = piano_cpuidle_snapshot_ticks(&curIdleNow, curIdleTicks) != 0;
+                const uint64_t mach = mach_absolute_time();
+                if (valid) {
+                    if (havePrevIdle && curIdleNow > prevIdleNow && mach > prevMach && dtMs <= 1500) {
+                        const uint64_t dtTicks = curIdleNow - prevIdleNow;
+                        auto clusterBusyPct = [&](unsigned lo, unsigned hi) -> uint8_t {
+                            uint64_t busySum = 0;
+                            const uint64_t count = uint64_t(hi - lo);
+                            for (unsigned c = lo; c < hi; ++c) {
+                                const uint64_t dIdle = (curIdleTicks[c] >= prevIdleTicks[c]) ? (curIdleTicks[c] - prevIdleTicks[c]) : 0ull;
+                                busySum += adjustedBusy(dtTicks, dIdle, mach - prevMach, selfTicks[c]);
+                            }
+                            return static_cast<uint8_t>(busySum / count);
+                        };
+                        actDelta.hasBusyPct = true;
+                        actDelta.eBusyPct = clusterBusyPct(0u, 3u);
+                        actDelta.pBusyPct = clusterBusyPct(3u, 7u);
+                        actDelta.xBusyPct = clusterBusyPct(7u, 8u);
+                    }
+                    prevMach = mach;
+                    prevIdleNow = curIdleNow;
+                    for (unsigned c = 0; c < 8u; ++c)
+                        prevIdleTicks[c] = curIdleTicks[c];
+                }
+                havePrevIdle = valid;
+            }
+            for (auto &ticks : selfTicks) ticks = 0;
+        }
+
+        const uint32_t curTouch = __atomic_load_n(&gTouchEvents, __ATOMIC_ACQUIRE);
+        if (dark) prevTouch = curTouch;
+        if (curTouch != prevTouch) {
+            const uint32_t touchDiff = uint32_t(curTouch - prevTouch);
+            prevTouch = curTouch;
+            if (touchWindowStartMs == 0 || nowMs - touchWindowStartMs > 300ull) {
+                touchWindowStartMs = nowMs;
+                touchBurstCount = touchDiff;
+            } else {
+                touchBurstCount += touchDiff;
+            }
+            if (nowMs + 600ull > touchActiveUntilMs)
+                touchActiveUntilMs = nowMs + 600ull;
+            if (touchBurstCount >= 3u && nowMs + 1200ull > sustainedDragUntilMs)
+                sustainedDragUntilMs = nowMs + 1200ull;
+        }
+        const uint64_t frameDt = nowMs > prevFramePoll ? nowMs - prevFramePoll : 1;
+        prevFramePoll = nowMs;
+        const uint64_t wsSub = __atomic_load_n(&gSubmits, __ATOMIC_ACQUIRE);
+        const uint32_t frames = __atomic_load_n(&gFrameEvents, __ATOMIC_ACQUIRE);
+        const uint64_t lastFrame = __atomic_load_n(&gLastFrameMs, __ATOMIC_ACQUIRE);
+        if (!dark && lastFrame && nowMs >= lastFrame && lastFrame + 2000 > wsBusyUntilMs)
+            wsBusyUntilMs = lastFrame + 2000;
+        if (frames != prevFrames || muyu_thermal::frameDemand(prevWsSub, wsSub, frameDt, 6u))
+            wsBusyUntilMs = nowMs + 2000ull;
+        prevFrames = frames;
+        prevWsSub = wsSub;
+        if (&native_gop_display_swaps) {
+            const uint64_t dispSwaps = native_gop_display_swaps();
+            if (muyu_thermal::frameDemand(prevDispSwaps, dispSwaps, frameDt, 4u))
+                wsBusyUntilMs = nowMs + 2000ull;
+            prevDispSwaps = dispSwaps;
+        }
+
+        const bool bootWarmup = !dark && elapsedMs < 35000ull;
+        const bool touchActive = !dark && (bootWarmup || nowMs < touchActiveUntilMs);
+        const bool sustainedDrag = !dark && nowMs < sustainedDragUntilMs;
+        const bool compositorBusy = !dark && (bootWarmup || nowMs < wsBusyUntilMs);
+        const SmartCpuGovInput govIn{basePct, midPct, primePct, idlePct,
+                                     touchActive, sustainedDrag, compositorBusy, actDelta};
+        const auto desired = limitTargets(computeSmartDomainCpuPcts(govIn, thermalDomainCaps), mode);
+        const bool smp = pendingSmp && !first && (elapsedMs >= 500 || __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
+        const bool at6 = !did6s && elapsedMs >= 6000 && !protection.fast;
+        const bool at30 = !did30s && elapsedMs >= 30000 && !protection.fast;
+        if (smp) pendingSmp = false;
+        if (first || smp || at6 || at30 || desired != appliedTargets || trip) {
+            const bool verbose = !protection.fast && (first || smp || at6 || at30);
+            applyCpuEpssMapped(first ? "boot" : at6 ? "post-smp" : at30 ? "30s" : smp ? "boot-smp" : "dcvs",
+                               epssMaps, desired.pct, true, verbose, !verbose, elapsedMs >= 30000);
+            appliedTargets = desired;
+        }
+        if (at6 || at30) {
+            logSmpSnapshot(at6 ? "6s" : "30s");
+            if (at6 && (busDcvsEnabled || bootArg("muyu-rpmh-unproxy", 0)))
+                probeSm8635RpmhBootVotesOnce(epssMaps);
+            did6s |= at6;
+            did30s |= at30;
+        }
+        // Avoid a blocking RSC transaction during the critical countdown.
+        if (busDcvsEnabled && did6s && !protection.missingHot) {
+            bool high = false, mid = false;
+            if (!dark) evalBusDemand(bootWarmup, touchActive, sustainedDrag, compositorBusy, actDelta, high, mid);
+            const auto old = busDcvs.tier;
+            if (dark) {
+                busDcvs.tier = BusTier::Idle;
+            } else {
+                busDcvs.update(nowMs, high, mid);
+            }
+            if (!busDcvsArmed || old != busDcvs.tier) {
+                applyBusTier(busDcvs.tier, !busDcvsArmed);
+                busDcvsArmed = true;
+            }
+        }
+        if (changed || nowMs >= nextPublish) {
+            nextPublish = nowMs + (dark ? 1000 : 250);
+            status.activity = actDelta;
+            const unsigned busy[] = {actDelta.eBusyPct, actDelta.pBusyPct, actDelta.xBusyPct};
+            for (unsigned d = 0; d < 3; ++d)
+                observeDomain(status.dom[d], epssMaps[d], d, nowMs, actDelta.hasBusyPct && busy[d] >= 50);
+            publish(service, status);
+            service->setProperty("Cpu0TargetPct", desired.pct[0], 32);
+            service->setProperty("Cpu1TargetPct", desired.pct[1], 32);
+            service->setProperty("Cpu2TargetPct", desired.pct[2], 32);
+            service->setProperty("FrameEvents", frames, 32);
+            service->setProperty("CompositorSubmits", wsSub, 64);
+            service->setProperty("FrameFloor", compositorBusy);
+        }
+        IOLockLock(gStatusLock);
+        gStatus = status;
+        IOLockUnlock(gStatusLock);
+        if (changed || nowMs - lastPeriodicLogMs >= 60000) {
+            lastPeriodicLogMs = nowMs;
+            char temp[16];
+            formatDeciC(status.sample.socMaxDeci, temp, sizeof(temp));
+            IOLog("MuyuThermal: %s stage=%u band=%u soc=%s valid=%u interval=%ums dom=%u/%u/%u gpuCap=%u load=%lldmW fallback=%u\n",
+                  profileName(mode), status.stage, status.band, temp, unsigned(status.sample.validCount), status.interval,
+                  desired.pct[0], desired.pct[1], desired.pct[2], status.cap, (long long)status.power.loadMw, unsigned(status.fallback));
+        }
+        if (trip && !halted) {
+            IOLog("MuyuThermal: critical >=107C for 1s, shutdown=%u\n", unsigned(status.shutdown));
+            if (status.shutdown) {
+                halted = true;
+                char reason[] = "MuyuThermal sustained critical TSENS";
+                const int rc = reboot_kernel(RB_HALT, reason);
+                IOLog("MuyuThermal: RB_HALT returned %d, retaining emergency limits\n", rc);
+            }
+        }
+        first = false;
+        const bool interactive = touchActive || sustainedDrag || compositorBusy;
+        uint64_t deadline = nowMs + (dark ? 1000 : interactive ? 50 : 250);
+        if (thermalEnabled && deadline > nextSample) deadline = nextSample;
+        // Only attribute runtime to a core when both endpoints agree. Never bind or wake remote CPUs.
+        const uint64_t end = thread_get_runtime_self();
+        if (!dark && runningCpu < 8 && runningCpu == unsigned(cpu_number()) && end >= began)
+            selfTicks[runningCpu] += end - began;
+        IOLockLock(wakeLock);
+        if (__atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE) == generation) {
+            uint64_t absolute = 0;
+            nanoseconds_to_absolutetime(deadline * 1000000ull, &absolute);
+            IOLockSleepDeadline(wakeLock, &gCpuWakeEvt, absolute, THREAD_UNINT);
+        }
+        IOLockUnlock(wakeLock);
+    }
+}
+
+} // namespace
+
+bool MuyuThermal::start(IOService *provider)
+{
+    if (!IOService::start(provider))
+        return false;
+    // IOResources singleton, resident for the lifetime of this boot.
+    IOLock *wake = IOLockAlloc();
+    gStatusLock = IOLockAlloc();
+    if (!wake || !gStatusLock) {
+        if (wake) IOLockFree(wake);
+        if (gStatusLock) IOLockFree(gStatusLock);
+        return false;
+    }
+    __atomic_store_n(&gCpuWakeLock, wake, __ATOMIC_RELEASE);
+    thread_t thread = nullptr;
+    retain();
+    if (kernel_thread_start(governorThread, this, &thread) != KERN_SUCCESS) {
+        __atomic_store_n(&gCpuWakeLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
+        IOLockFree(wake);
+        IOLockFree(gStatusLock);
+        release();
+        IOLog("MuyuThermal: governor thread start failed\n");
+        return false;
+    }
+    thread_deallocate(thread);
+    gOid.oid_parent = &sysctl__machdep_children;
+    gOid.oid_number = OID_AUTO;
+    gOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gOid.oid_name = "muyu_thermal";
+    gOid.oid_handler = statusRead;
+    gOid.oid_fmt = "A";
+    gOid.oid_descr = "SM8635 thermal and CPU frequency snapshot";
+    gOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gOid);
+    registerService();
+    return true;
+}
+
+IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (name && name->isEqualTo("muyu-thermal-gpu")) {
+        if (!p1 || !p2 || !p3)
+            return kIOReturnBadArgument;
+        const uint64_t submits = *static_cast<const uint64_t *>(p1);
+        const uint32_t frames = *static_cast<const uint32_t *>(p3);
+        const bool frameChanged = __atomic_exchange_n(&gFrameEvents, frames, __ATOMIC_ACQ_REL) != frames;
+        const uint64_t old = __atomic_exchange_n(&gSubmits, submits, __ATOMIC_ACQ_REL);
+        if (frameChanged || submits > old) noteFrame();
+        if (p4) *static_cast<uint32_t *>(p4) = __atomic_load_n(&gParked, __ATOMIC_ACQUIRE);
+        *static_cast<uint32_t *>(p2) = __atomic_load_n(&gGpuCapLevel, __ATOMIC_ACQUIRE);
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-thermal-frame")) {
+        noteFrame();
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-thermal-blank")) {
+        if (__atomic_exchange_n(&gBlanked, uint32_t(p1 != nullptr), __ATOMIC_ACQ_REL) != uint32_t(p1 != nullptr))
+            signalChange();
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("piano-perf-input")) {
+        __atomic_add_fetch(&gTouchEvents, 1u, __ATOMIC_RELEASE);
+        if (!__atomic_load_n(&gParked, __ATOMIC_ACQUIRE)) signalChange();
+        return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+}

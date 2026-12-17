@@ -424,8 +424,8 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
-  bool cursorEnabled = false; // piano-dpu-cursor=1 (default 0 off): HW cursor pipe on dual-LM DPU 10.x
-  bool ubwcEnabled = false;   // piano-dpu-ubwc=1 (default 0 off): 2-plane UBWC4 'BGRA' zero-copy scanout
+  bool cursorEnabled = false; // piano-dpu-cursor (runtime default 1 on, =0 off): HW cursor pipe on dual-LM DPU 10.x
+  bool ubwcEnabled = false;   // piano-dpu-ubwc (runtime default 2 on, =0 off): 2-plane UBWC4 'BGRA' zero-copy scanout
 };
 
 enum class State : uint8_t { off, ready, failed };

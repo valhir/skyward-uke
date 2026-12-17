@@ -29,11 +29,11 @@ struct NativeAdrenoProfile {
 class NativeAdrenoProfileTable final {
     NativeAdrenoProfileTable() = delete;
 public:
-    /* The A740 (SM8550, 0x43050a01) and A732 (SM7675, 0x43030b00) entries.
+    /* The A740 (SM8550, 0x43050a01) and A735 (SM8635 cliffs / gen7_11_0, 0x43030b00, shared lineage with SM7675) entries.
      * An unknown chip id returns nullptr; a driver that cannot name every
      * value for a chip must not touch it. */
     static const NativeAdrenoProfile *a740();
-    static const NativeAdrenoProfile *a732();
+    static const NativeAdrenoProfile *a735();
     static const NativeAdrenoProfile *find(uint32_t chip_id);
     /* GMU always-on counter low word, inside the GPU register window, for a
      * profile whose GMU window starts `delta` bytes after the GPU window. */

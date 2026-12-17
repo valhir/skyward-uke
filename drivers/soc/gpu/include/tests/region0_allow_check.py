@@ -8,9 +8,9 @@ import re
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[5]
 J = ROOT / "firmware/patches/darwinboot/region0-allow.json"
-H = ROOT / "package/include/PianoExtraRam.h"
+H = Path(__file__).resolve().parents[1] / "PianoExtraRam.h"
 PATCH_DIR = J.parent
 SLAB = 2 << 20
 USE = {"UseAny": 0, "UseGpu": 1, "UseDsp": 2, "UseVideo": 3, "UseCamera": 4, "UseDisplay": 5, "UseNone": None}
@@ -25,11 +25,31 @@ def table(src, name):
 
 
 def main():
-    d = json.loads(J.read_text())
     src = H.read_text()
     allowed = [r for r in table(src, "kAllowed") if r[2] == "Region0"]
     never = [r for r in table(src, "kNever") if r[2] == "Region0"]
     errors = []
+    if sys.argv[1:] == ["--header-only"]:
+        # muyu does not ship the Piano DarwinBoot manifest. Still check
+        # the local table, including reserved spans and slab alignment.
+        if not allowed or not never:
+            sys.exit("region0_allow_check: empty Region0 table")
+        for a, b, _, use, stage, name in allowed:
+            if not (0x80000000 <= a < b <= 0x100000000 and a % SLAB == b % SLAB == 0
+                    and use is not None and stage > 0):
+                errors.append(f"invalid allowed span {name}")
+            for x, y, _, _, _, reserved in never:
+                if a < y and x < b:
+                    errors.append(f"{name} overlaps reserved {reserved}")
+        spans = sorted(allowed)
+        for left, right in zip(spans, spans[1:]):
+            if left[1] > right[0]:
+                errors.append(f"{left[5]} overlaps {right[5]}")
+        if errors:
+            sys.exit("region0_allow_check: " + ", ".join(errors))
+        print(f"region0_allow_check: ok (header only, {len(allowed)} allowed, {len(never)} reserved, no firmware manifest)")
+        return 0
+    d = json.loads(J.read_text())
     ja = [(int(r["base"], 16), int(r["base"], 16) + int(r["size"], 16), "Region0", r["use"], r["stage"], r["name"]) for r in d["allow"]]
     jn = [(int(r["base"], 16), int(r["end"], 16), r["name"]) for r in d["never"]]
     patch = next(PATCH_DIR.glob("0002-*.patch")).read_text()

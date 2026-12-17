@@ -87,6 +87,17 @@ extern "C" task_t kernel_task;
 SYSCTL_DECL(_machdep);
 static volatile uint32_t gCopyThreads = 4;
 static uint64_t gGopDisplaySwaps = 0;
+// Resident singleton. No service lookup, allocation or IORegistry access under the swap gate.
+static IOService *gThermalListener;
+static const OSSymbol *gThermalFrame;
+extern "C" void native_gop_thermal_listen(IOService *service)
+{
+    gThermalFrame = OSSymbol::withCStringNoCopy("muyu-thermal-frame");
+    if (gThermalFrame) {
+        service->retain();
+        __atomic_store_n(&gThermalListener, service, __ATOMIC_RELEASE);
+    }
+}
 extern "C" uint64_t native_gop_display_swaps(void)
 {
     return __atomic_load_n(&gGopDisplaySwaps, __ATOMIC_RELAXED);
@@ -1236,7 +1247,7 @@ bool NativeGopDisplay::start(IOService *provider)
         if (lossless)
             GOPLOG("flip mode: '&BGA' plane-0 flips enabled (native-gop-display-flip-lossless=1): plane 0's offset and row bytes are "
                   "offered as linear 'BGRA'; other layouts are copied\n");
-        unsigned ubwc = 0;
+        unsigned ubwc = 2;
         PE_parse_boot_argn("piano-dpu-ubwc", &ubwc, sizeof(ubwc));
         PE_parse_boot_argn("native-gop-display-flip-ubwc", &ubwc, sizeof(ubwc));
         fFlipUbwc = fFlipMode && (ubwc != 0);
@@ -1246,7 +1257,7 @@ bool NativeGopDisplay::start(IOService *provider)
         PE_parse_boot_argn("piano-dpu-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         PE_parse_boot_argn("native-gop-display-flip-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         fFlipUbwcAdv = fFlipUbwc && (ubwcAdv != 0);
-        unsigned hwCursor = 0;
+        unsigned hwCursor = 1;
         PE_parse_boot_argn("piano-dpu-cursor", &hwCursor, sizeof(hwCursor));
         PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
         fHwCursorMode = fFlipMode && (hwCursor != 0) && (fCursorMode != 0);
@@ -4958,6 +4969,8 @@ IOReturn NativeGopDisplay::get_dot_pitch(unsigned int *pitch)
 IOReturn NativeGopDisplay::verify_swap(IOMFBSwapIORequest *)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
 {
     __atomic_fetch_add(&gGopDisplaySwaps, 1ull, __ATOMIC_RELAXED);
+    if (auto *listener = __atomic_load_n(&gThermalListener, __ATOMIC_ACQUIRE))
+        listener->callPlatformFunction(gThermalFrame, false, nullptr, nullptr, nullptr, nullptr);
     if (!fSubmitted++)
         GOPLOG("first swap submitted\n");
     return 1;

@@ -169,6 +169,13 @@ int main() {
         auto d = s.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 15 * MS, true, 1, true, 1, 11, 4, 450 * MS});
         CHECK(d.wantLevel == 4);
 
+        CHECK(thermalLimit(11, 1) == 1);
+        CHECK(thermalLimit(11, 0) == 11);
+        CHECK(thermalLimit(3, 7) == 3);
+        // Even a configured performance floor cannot defeat the emergency OPP.
+        d = s.step(GpuDcvsSample{now + 32 * MS, 16 * MS, 15 * MS, true, 2, true, 8, 11, 1, 450 * MS, true});
+        CHECK(d.wantLevel == 1 && d.effectiveCapLevel == 1);
+
         GpuDcvsState noBoost{};
         noBoost.resetTiming(now, 0);
         d = noBoost.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 0, false, 5, false, 1, 11, 0, 0});

@@ -41,6 +41,7 @@ constexpr uint32_t gicdBit(uint32_t id) { return 1u << (id % 32); }
 constexpr uint32_t kSpiDwc3 = 133;          // usb@a600000 "dwc_usb3": the core's event-buffer interrupt
 constexpr uint32_t kSpiDwc3PwrEvent = 130;  // "pwr_event" (QSCRATCH)
 constexpr uint32_t kSpiDwc3HsPhy = 131;     // "hs_phy_irq"
+constexpr uint32_t kSpiIris = 174;          // video-codec@aa00000 (SM8635 cliffs Iris 3.0 2P, GIC INTID 206, level-high)
 constexpr uint32_t kSpiTlmmSummary = 208;   // pinctrl@f100000: every TLMM GPIO whose INTR_CFG targets the apps processor (KPSS)
 constexpr uint32_t kSpiQup1Se2 = 355;       // spi@a88000 (the touch controller's serial engine)
 constexpr uint32_t kSpiQup1Se6 = 363;       // i2c@a98000 (the keyboard cover's serial engine; PianoKeyboard bit-bangs the pins)
@@ -76,9 +77,9 @@ constexpr uint64_t kPdcSpiCfg = 0x164400f0;
 constexpr uint32_t kPdcSpiCfgBytes = 0x64;
 
 namespace tlmm {
-// pinctrl@f100000 (sm8750-tlmm, 216 GPIOs, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.
+// pinctrl@f100000 (sm8635 cliffs pinctrl-cliffs.ko: 178 GPIOs, GPIO_0..177, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.
 constexpr uint64_t kBase = 0x0f100000;
-constexpr uint32_t kBytes = 0x102000, kStride = 0x1000, kGpios = 216;
+constexpr uint32_t kBytes = 0xb2000, kStride = 0x1000, kGpios = 178;
 constexpr uint32_t kCtl = 0x0, kIo = 0x4, kIntrCfg = 0x8, kIntrStatus = 0xc;
 // INTR_CFG: bit 0 enable (to the target's line), 1 polarity, 3:2 detection (0 level, 1 rising, 2 falling, 3 both; every edge
 // mode with the polarity bit set), 4 raw status (latch into INTR_STATUS even while not enabled), 6 wakeup present (read only),

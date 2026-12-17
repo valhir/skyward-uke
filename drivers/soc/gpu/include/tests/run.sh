@@ -9,6 +9,13 @@ set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 flags=(-Wall -Wextra -Werror)
+ROOT=$(cd "$P/../../../.." && pwd)
+if [[ -n ${SPMI_REFERENCE:-} ]]; then
+  for h in PianoThermal/PmicAdc.h PianoTorch/TorchCore.h; do
+    [[ -f "$SPMI_REFERENCE/package/$h" ]] || { echo "Missing $SPMI_REFERENCE/package/$h" >&2; exit 1; }
+  done
+  flags+=(-I "$SPMI_REFERENCE/package")
+fi
 if [[ ${1:-} == --sanitize ]]; then
   flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
@@ -17,7 +24,11 @@ for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_ho
   "$T/$t"
 done
 # PianoExtraRam.h's allow/never tables against firmware/patches/darwinboot/region0-allow.json (docs/extra-ram.md).
-python3 "$P/tests/region0_allow_check.py"
+if [[ -f "$ROOT/firmware/patches/darwinboot/region0-allow.json" ]]; then
+  python3 "$P/tests/region0_allow_check.py"
+else
+  python3 "$P/tests/region0_allow_check.py" --header-only
+fi
 # The protocol halves are plain C too.
 printf '#include "PianoScmLock.h"\n#include "PianoWcnRails.h"\n#include "PianoMmVotes.h"\n#include "PianoSpmi.h"\nint main(void) { return piano_scm_lock_owner(0) == 0 && piano_wcn_rails_owners(0) == 0 && piano_mm_need(0, 0, 0) == 0 && piano_spmi_owner(0) == 0 ? 0 : 1; }\n' > "$T/c.c"
 "${CC:-cc}" -std=c11 "${flags[@]}" -I "$P" "$T/c.c" -o "$T/c" && "$T/c"

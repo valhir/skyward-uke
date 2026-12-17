@@ -960,8 +960,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (!gCleanLock) cfg.cleanThreads = 1;
   cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 0) != 0;
-  cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 0) != 0;
+  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 1) != 0;
+  cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 2) != 0;
   gHw.cleanPolicy = cfg.clean;
   gHw.cleanSkip = cfg.cleanSkip;
   gHw.cleanThreads = cfg.cleanThreads;

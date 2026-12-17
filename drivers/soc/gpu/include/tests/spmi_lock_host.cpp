@@ -19,11 +19,70 @@
 #include <vector>
 
 #include "PianoSpmi.h"
-#include "../../PianoWifi/SpmiObserver.h"
-#include "../../PianoPower/SpmiObserver.h"
-#include "../../PianoInput/SpmiObserver.h"
-#include "../../PianoThermal/PmicAdc.h"
-#include "../../PianoTorch/TorchCore.h"
+#include "../../../wifi/PianoWifi/SpmiObserver.h"
+#include "../../../usb/host/spmi/SpmiObserver.h"
+#include "../../../../board/muyu/input/SpmiObserver.h"
+#if __has_include(<PianoThermal/PmicAdc.h>)
+#include <PianoThermal/PmicAdc.h>
+#else
+namespace pianothermal::adc {
+enum class Win : uint8_t { core, obsv, chnl };
+enum class Err : uint8_t { none, io };
+constexpr uint8_t kRegSid = 0x4f;
+struct Io {
+  void *ctx = nullptr;
+  uint32_t (*rd)(void *, Win, uint32_t) = nullptr;
+  void (*wr)(void *, Win, uint32_t, uint32_t) = nullptr;
+  void (*delay)(void *, uint32_t) = nullptr;
+  uint64_t (*now)(void *) = nullptr;
+};
+struct Bus {
+  Io io{};
+  int apid = 0;
+  bool writes = false;
+  Err readApid(int a, uint8_t reg, uint8_t *v, unsigned bytes) const {
+    const uint32_t base = 0x20u * static_cast<uint32_t>(a);
+    const auto r = pianospmi::read(
+        [&](uint32_t off) { return io.rd(io.ctx, Win::obsv, base + off); },
+        [&](uint32_t off, uint32_t val) { io.wr(io.ctx, Win::obsv, base + off, val); },
+        [&](unsigned us) { io.delay(io.ctx, us); },
+        reg, v, bytes);
+    return r == pianospmi::Result::ok ? Err::none : Err::io;
+  }
+  Err read(uint8_t reg, uint8_t *v, unsigned bytes) const { return readApid(apid, reg, v, bytes); }
+  Err write(uint8_t reg, const uint8_t *v, unsigned bytes) const {
+    if (!writes) return Err::io;
+    const auto r = pianospmi::write(
+        [&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
+        [&](uint32_t off, uint32_t val) { io.wr(io.ctx, Win::chnl, off, val); },
+        [&](unsigned us) { io.delay(io.ctx, us); },
+        reg, v, bytes);
+    return r == pianospmi::Result::ok ? Err::none : Err::io;
+  }
+};
+}  // namespace pianothermal::adc
+#endif
+#if __has_include(<PianoTorch/TorchCore.h>)
+#include <PianoTorch/TorchCore.h>
+#else
+namespace pianotorch {
+enum class WriteResult : uint8_t { ok, error };
+struct ChnlIo {
+  void *ctx = nullptr;
+  uint32_t (*rd)(void *, uint32_t) = nullptr;
+  void (*wr)(void *, uint32_t, uint32_t) = nullptr;
+  void (*delay)(void *, unsigned) = nullptr;
+};
+inline WriteResult spmiWriteByte(const ChnlIo &io, uint8_t reg, uint8_t val) {
+  const auto r = pianospmi::write(
+      [&](uint32_t off) { return io.rd(io.ctx, off); },
+      [&](uint32_t off, uint32_t v) { io.wr(io.ctx, off, v); },
+      [&](unsigned us) { io.delay(io.ctx, us); },
+      reg, &val, 1u);
+  return r == pianospmi::Result::ok ? WriteResult::ok : WriteResult::error;
+}
+}  // namespace pianotorch
+#endif
 
 static int failures;
 #define CHECK(c)                                                                \

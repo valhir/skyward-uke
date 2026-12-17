@@ -110,10 +110,15 @@ uint32_t rd32(const uint8_t *p, size_t off) {
 }  // namespace
 
 int main() {
-    // 1. Profile check: A735/A732 has IFPC enabled.
+    // 1. Profile check: A735 (SM8635 cliffs, 0x43030b00) has IFPC + gen71100 firmware enabled.
     {
         const auto *p = NativeAdrenoProfileTable::find(0x43030b00u);
         CHECK(p != nullptr);
+        CHECK(NativeAdrenoProfileTable::a735() == p);
+        CHECK(std::strcmp(p->name, "Adreno735") == 0);
+        CHECK(std::strcmp(p->sqe_firmware, "gen71100_sqe.fw") == 0);
+        CHECK(std::strcmp(p->gmu_firmware, "gen71100_gmu.bin") == 0);
+        CHECK(std::strcmp(p->zap_firmware, "gen71100_zap.mbn") == 0);
         CHECK(p->ifpc == true);
         CHECK(p->preemption == true);
         CHECK(p->acd == true);

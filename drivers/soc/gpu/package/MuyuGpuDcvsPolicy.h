@@ -62,6 +62,10 @@ struct GpuCeilingSlots {
     }
 };
 
+inline unsigned thermalLimit(unsigned level, unsigned cap) {
+    return cap && cap < level ? cap : level;
+}
+
 inline unsigned pollIntervalMs(bool active, bool shallowIdle, bool deepIdle, bool tracePerf) {
     if (tracePerf || active || !shallowIdle) return 16u;
     return deepIdle ? 250u : 100u;
@@ -347,7 +351,9 @@ struct GpuDcvsState {
         ceilings.set(kCeilingSlotPowerMode, in.powerCapLevel);
         ceilings.set(kCeilingSlotExternal, in.extCapLevel);
         const unsigned effectiveCap = ceilings.effective(top);
-        const unsigned finalCap = (effectiveCap < floor) ? floor : effectiveCap;
+        // Thermal protection must outrank even an explicit performance floor.
+        const unsigned policyCap = (effectiveCap < floor) ? floor : effectiveCap;
+        const unsigned finalCap = thermalLimit(policyCap, in.thermalCapLevel);
         if (want > finalCap) {
             want = finalCap;
             reason = 3u;

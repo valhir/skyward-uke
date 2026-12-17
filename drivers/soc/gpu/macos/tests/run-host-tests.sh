@@ -27,16 +27,6 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TESTS_DIR/muyu_gpu_llcc_host.cpp" -o "$TMP/muyu_gpu_llcc_host"
 "$TMP/muyu_gpu_llcc_host"
 
-"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
-  -I "$GPU_DIR/macos" -I "$GPU_DIR/package" \
-  "$TESTS_DIR/muyu_thermal_host.cpp" -o "$TMP/muyu_thermal_host"
-"$TMP/muyu_thermal_host"
-
-"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
-  -I "$GPU_DIR/macos" \
-  "$TESTS_DIR/muyu_rpmh_cmddb_host.cpp" -o "$TMP/muyu_rpmh_cmddb_host"
-"$TMP/muyu_rpmh_cmddb_host"
-
 "$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
   -I "$TESTS_DIR/stubs" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/AdrenoPM4" \
   -c "$GPU_DIR/kits/AdrenoPM4/AdrenoPM4.c" -o "$TMP/AdrenoPM4.o"

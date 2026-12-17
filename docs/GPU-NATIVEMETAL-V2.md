@@ -1,6 +1,15 @@
 # NativeMetal V2 (`AIR -> NIR -> IR3 -> PM4`) on `muyu`
 
-本文档记录将 Xiaomi Pad 7 Pro（`muyu`，SM8635 / `cliffs`，Adreno 735 `chip_id = 0x43030b00`）图形栈从 `m2v + Turnip` 双跳架构切换为零 Vulkan 直出管线 **NativeMetal V2** 的离线构建、适配、双轨切换与验证结果。所有操作均未触及平板持久化分区。
+本文档记录将 Xiaomi Pad 7 Pro（`muyu`，SM8635 / `cliffs`，Adreno 735 `chip_id = 0x43030b00`）图形栈从 `m2v + Turnip` 双跳架构切换为零 Vulkan 直出管线 **NativeMetal V2** 的离线构建、适配、双轨切换与验证结果。下文各轮的存储与日志配置分别记录。
+
+## 2026-12-18 RAM 回归记录
+
+117cdd7a，f8eb733 加工作区改动，300 秒配置，Data 易失，仅开启专用 macos_nvram 日志写入。原始 DBGC SHA-256 前八位为 6b7b16ab（模式 0）与 1057a86e（模式 9）。历史桌面通过记录不覆盖本轮。
+
+- 两轮分别有 5 和 4 个 WindowServer PID 出现 AMFI 拒绝 core dump。缺少退出信号与崩溃栈，不能据此归因于 AMFI。模式 0 明确关闭 GPU，仍需单独排查共用的用户态与显示路径。
+- 模式 9 的 9.log 第 298、305–308 行记录 0x7f 和 P6 g1 k0 e0 t4 n1 167ms。首条 HFI 性能命令已发布，最后一次轮询为空，确认掩码为零。GpuPowerProbe.cpp:2788–2811 的冷启动失败阻止 gpuOn()。AdrenoHfiStartup.c:106、138–156 有时间及轮询次数两条超时路径，失败后会标记会话不可复用。
+- 第 570–571 行确认 LLCC 四个 bank、SCID 1/9/11 激活成功，verify=1/1。第 260、519、584–587 行确认硬件光标、UBWC4、两层上限与 120 Hz 配置，QSEED 报启动几何不支持全屏缩放。第 482 行 VT attach 返回 0。缺少实际翻帧、Metal 客户端和视频解码证据。
+- 首轮对照只将 sheng-gpu-delay=0 恢复为默认 1，观察 HFI 确认及 AGX 客户端。保持 ifpc=0、preempt=1，恢复桌面后再逐项测试 IFPC 和 preempt=2。若仍超时，记录首命令前后队列读写位置、poll_reads 与时间预算。禁止在已失效的会话内盲重发。
 
 ## 1. 架构切换与基线备份
 
@@ -10,7 +19,7 @@
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
-| 内核选择器 (`boot-arg`) | 默认 / `muyu-gpu-metal=1` -> `NativeAdrenoMetal` | `muyu-gpu-metal=2` -> `NativeAdrenoMetalV2` |
+| 内核选择器 (`boot-arg`) | `muyu-gpu-metal=1` -> `NativeAdrenoMetal`（保留回退） | **默认** / `muyu-gpu-metal=2` -> `NativeAdrenoMetalV2` + `IOGLBundleName=AppleMetalOpenGLRenderer`（`muyu-gpu-gl=0` 可关闭） |
 
 Switching 前已创建完整可回滚备份：
 - 基线分支与提交：`experiment/openbsd-qwz` @ `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`
@@ -42,7 +51,7 @@ Switching 前已创建完整可回滚备份：
   - PR #37：[`NativeAdrenoUserClient.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoUserClient.cpp) / [`NativeAdrenoMemory.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoMemory.cpp) / [`NativeAdrenoSubmit.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoSubmit.cpp) / [`NativeAdrenoPublish.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp) 引入 Fix A（非 compositor 且缓存支持的客户端读写导入可请求 WB-IS，`NativeAdrenoParamsImportRwCoherent = 128`，对 WindowServer / uncached / non-IS 拒绝）与 Fix B（两阶段无锁 `dc civac` 完成退休：`NativeAdrenoRetireWorker` 持锁 `beginRetireCompleted` -> 释放 `g.lock` 执行物理 span 并行 `acquireDeviceWrites` -> 回锁 `finishRetireCompleted`、单环顺序阻塞、全域提交互斥与有界 `WaitFence` 超时处理）。
 - 历史 Wave 01–53 及 XNU + Clutch 调度 + 交互 CPU DVFS 基线说明：
   - 内核侧保留前述 13 个 XNU 性能与调度补丁（无 UBSan 156 补丁内核 + `CA_RENDER_SERVER`/`FRAME_COMPOSITOR` `CRITICAL | STRICT_TIMERS`）及 Wave 48–49 KMD/Display（Methods 19/20/21、`sheng-gpu-preempt=1`、[`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) / `PianoDpu`）改进。
-  - KMD / CPU DVFS 侧：[`MuyuThermalGuard.h`](../drivers/soc/gpu/macos/MuyuThermalGuard.h) `computeSmartDomainCpuPcts` 将交互期间 `dom1`/`dom2` 拉升并受 85/89/93°C 与 92/99/105°C 温控钳位；[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) `IOLockSleepDeadline` 50 ms 活跃轮询；RAM 包 CPU DVFS 基线调回 `muyu-cpufreq=80 muyu-cpufreq-mid=70 muyu-cpufreq-prime=72`。
+  - KMD / CPU DVFS 侧：[`MuyuThermalGuard.h`](../drivers/soc/thermal/MuyuThermalGuard.h) `computeSmartDomainCpuPcts` 将交互期间 `dom1`/`dom2` 拉升并受 85/89/93°C 与 92/99/105°C 温控钳位；[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) `IOLockSleepDeadline` 50 ms 活跃轮询；RAM 包 CPU DVFS 基线调回 `muyu-cpufreq=80 muyu-cpufreq-mid=70 muyu-cpufreq-prime=72`。
 - 上游主干：`UniXNU/NativeMetal` (`main` @ `9ab2d5afa41a32601cbdb9a6d870a22409c403e9`，PR #74 + #75)
 - 芯片参数参考：`Allenwdk/NativeMetal` (`feat/a735-bringup` @ `d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d`)
 - Mesa 编译器与反汇编器：`85fda3b36405bcaea8bffc64aa4f2651dc90770d`（tree `b72ff1eb2138026ed6aba524770899faabf7d7c8`，包含 `FD735` 定义）
@@ -52,7 +61,8 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 - **GMEM / CCU 几何**：`1.5 MiB` GMEM（`1,572,864` B / `0x180000`），3 个 CCU，`NM_A732_GMEM_COLOR_CCU_OFFSET = 0x17a000`，`NM_A732_SYSMEM_COLOR_CCU_OFFSET = 0xc0000`。
 - **硬件寄存器魔数**（`IbWriter`）：`UCHE_CACHE_WAYS = 0`、`TPL1_DBG_ECO_CNTL1 = 0x00040724`、`PC_UNKNOWN_9E24 = 0x01585600`、`RB_DBG_ECO_CNTL = 1`。
 - **编译器与渲染策略**：`air-to-nir` 禁用 `has_early_preamble`（`a7xx_gen2` 约束），`pm4-a740` 启用 `a732_3d_multitile_demote` 混合策略与零绘制线性 SYSMEM 路由（Wave 50 修复瞬态深度 + 线性 `LOAD` 保持 HW VSC GMEM）；在 `nm_air_compiler_create()`（Gen7）中 `max_const_geom = 256`、`max_const_frag = 480`（Wave 50，计算管线 `max_const_compute = 512`，版本号 `v36-...-c480`），配合链接溢流时克隆 FS 使用 `NM_AIR_FLAG_SAFE_CONSTLEN`（`max_const_safe = 256`）避免 `QuartzCore` `fixed_frag_lph_cpf` 与 `fixed_vert_lph_gen` 合并超 `512` 返回 `-13`。
-- **KMD 兼容性**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 支持 ABI v2（Methods 1..18）及 Modern Submit ABI（Methods 19/20/21 manifest 提交与 `surface_gen`，`5f5ca03`）。`AGXAccelerator::start` 读取 `muyu-gpu-metal`（回退 `sheng-gpu-metal`，默认 `1`），当值为 `2` 时将 `MetalPluginName` 覆写为 `NativeAdrenoMetalV2`。
+- **KMD 兼容性与工程化收尾**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 支持 ABI v2（Methods 1..18）及 Modern Submit ABI（Methods 19/20/21 manifest 提交与 `surface_gen`，`5f5ca03`）；`AGXAccelerator::start` 默认挂载 `MetalPluginName="NativeAdrenoMetalV2"` 与 `IOGLBundleName="AppleMetalOpenGLRenderer"`（分别保留 `muyu-gpu-metal=1` 与 `muyu-gpu-gl=0` 逃生开关）；[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 与 [`GpuPowerProbe.cpp`](../drivers/soc/gpu/package/GpuPowerProbe.cpp) 移除了未使用的 iPadOS/ForSheng 桩与冗余 `NativeSandboxGrantAll`（XNU 仅按 `NativeSandboxGrantProcess="WindowServer"` 放行，`AGXDeviceUserClient` 常规客户走系统 Seatbelt + `type` 校验）；[`NativeAdrenoProfile.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoProfile.cpp) 与主机测试对齐 `0x43030b00` 为 `Adreno735` / `gen71100`；[`drivers.py`](../tools/build-support/drivers.py) `gpu_driver()` 已清零全部 7 个 `-Wno-*` 编译屏蔽。
+- **默认参数转正与逃生开关（同步记录于 [`boards/muyu/board.toml`](../boards/muyu/board.toml) `[gpu.defaults]`）**：`sheng-gpu-power=9`（`=0` 关闭）、`muyu-gpu-metal=2`（`=1` 回退 m2v+Turnip）、`muyu-gpu-gl=1`（`=0` 关闭 OpenGL-over-Metal）、`muyu-gpu-llcc=3`（`=0` 关闭）、`sheng-gpu-dcvs=1`（`=0` 关闭）、`sheng-gpu-ifpc=1`（`=0` 关闭）、`sheng-gpu-acd=1`（`=0` 关闭）、`sheng-gpu-preempt=1`（`=0` 单环 FIFO，`=2` 双环普通抢占）、`sheng-gpu-owned-coherent=1`（`=0` 关闭）、`sheng-gpu-delay=1`（`=0` 取消延迟）、flip 模式下 `piano-dpu-ubwc=2`（`=0` 关闭）与 `piano-dpu-cursor=1`（`=0` 关闭）。
 - **Publish 标志**：`NativeAdrenoMetalV2.mm` 启动检查 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。注：PR #75 首版 RAM 镜像（Dec 17 20:02 `272244b6...`）因 `stage-metal-seed.py` 漏传 `--publish-marker NativeAdrenoMetalV2.publish`，导致 `initWithAcceleratorPort:` 返回 `nil`、WindowServer 回退打开 `IOGPUAccelerator type=0x5 -> 0xe00002c7` 并连续崩溃循环（`AMFI: Denying core dump`）。现已在构建流程强制注入并只读挂载复核 `NativeAdrenoMetalV2.publish`。
 - **120/144 Hz 零拷贝显示闭环升级（`GopLayerRoles` + `DpuSlices` + 端到端 UBWC4 + Band-1 温控拐点）**：
   - **2 层 IOMFB 与硬件光标角色（`hw-cursor`）**：[`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) 与 [`GopCompose.h`](../drivers/soc/display/NativeGopDisplay/GopCompose.h)、[`GopLayerRoles.h`](../drivers/soc/display/NativeGopDisplay/GopLayerRoles.h) 将 `IOMFBNumLayers.MaxNumLayers` 提升至 `2`（支持 `native-gop-display-layers` 覆写），发布 `IOMFBRGBSupportsCursorOnSCLregionKey=true` 并禁用 YUV 拆层（`IOMFBYUVSupportKey=false` / `IOMFBYUV420UnSupported=true` / `IOMFBYUVPackedUnSupported=true`），按几何动态识别光标层与主平面，在 DMA4 拒绝时无损回退合成路径。
@@ -65,30 +75,31 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 
 | 验证项 | 命令 / 范围 | 实际观测结果 |
 | --- | --- | --- |
-| Display GOP 主机测试 | `c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined ... gop_host.cpp` | **PASS**（`ok: 2590 checks, 0 failures`，含 `testLayerRoles()`） |
+| Display GOP 主机测试 | `c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined ... gop_host.cpp` | **PASS**（`ok: 2592 checks, 0 failures`，含 `testLayerRoles()`） |
 | Display DPU SM8635 主机测试 | `c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined ... muyu_dpu_host.cpp` | **PASS**（`ALL SM8635 PIANODPU HOST TESTS PASSED!`，含 VFP 60/120 Hz 与 HFP 144 Hz 切换及 underrun 回退） |
-| KMD 主机测试（全 5 套，ASan/UBSan） | `bash drivers/soc/gpu/macos/tests/run-host-tests.sh` | **PASS**（`muyu_gpu_dcvs_host` 含解锁 L11 用例、`muyu_thermal_host`、`muyu_rpmh_cmddb_host`、`muyu_ifpc_pwrup_host`、`muyu_submit_manifest_host` 含 `"DPUQ"` unseen -> noted -> forgotten 与 `"UBWC"`/`"UBWI"` 4K probe 用例全部 PASSED） |
+| KMD & 独立温控主机测试（ASan/UBSan） | `bash drivers/soc/gpu/include/tests/run.sh --sanitize`、`bash drivers/soc/gpu/macos/tests/run-host-tests.sh`、`bash drivers/soc/thermal/tests/run-host-tests.sh` | **PASS**：`spmi_lock_host`、`scm_lock_host`、`wcn_rails_host`、`mm_votes_host`、`gpu_preset_host`、`extra_ram_host`、`muyu_gpu_dcvs_host`、`muyu_gpu_llcc_host`、`muyu_ifpc_pwrup_host`（含 `Adreno735` / `gen71100` 固件校验）、`muyu_submit_manifest_host`、`muyu_thermal_host`、`governor_host`、`muyu_rpmh_cmddb_host` 全部 PASSED |
+| `MuyuGpu` 零告警屏蔽 KC 构建 | `python3 tools/build --output /Users/yujiale/muyu-build/native-metal-v2 --inputs /Users/yujiale/muyu-inputs --persistent-data collection` | **PASS**：移除 `gpu_driver()` 全部 7 个 `-Wno-*` 参数并在严格 `-Wall -Wextra -Werror` 下无告警编译全部 48 个目标文件；`collection-persistent.log` 确认 `MuyuThermal` (341)、`MuyuGpu` (2701)、`PianoDpu` (363)、`NativeGopDisplay` (873) 无错链接；KC 内验证含 `IOGLBundleName` / `AppleMetalOpenGLRenderer` / `Adreno735` / `NativeAdrenoMetalV2` 且无 `NativeSandboxGrantAll` / `Adreno732` |
 | C11 头文件严格检查 | `cc -std=c11 -Wall -Werror -I schema/include -fsyntax-only` (`command_batch.h`) | **PASS**（exit 0） |
 | Schema 契约校验 | `python3 tools/verify_schemas.py` | **PASS**（`4 schemas validated (35 structs, 0 implicit padding)`、`C++ schema_layout_test`、`native_metal_schema` 4/4、跨语言全绿） |
 | Rust 核心 3 crate（严格 `-D warnings`） | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` | **PASS**（`4 + 24 + 50 = 78/78`，0 告警） |
 | Rust FFI crate（保留上游未改代码） | `cargo test -p native-metal-v2-ffi -- --test-threads=1` | **PASS**（`39 passed; 0 failed`） |
 | C++ PM4 + Shim ASan/UBSan | `compiler_shim_test` 与 `pm4_a740_test`（`-fsanitize=address,undefined`） | **PASS**（含 `muyu_a735_gmem_profile`、`muyu_a735_hw_vsc_gmem_retained` 与 `NM_ADRENO732_CHIP_ID` shim 用例） |
 | ObjC++ Host Runtime（双模式全绿） | `python3 tools/run_objc_tests.py` 及 `--mesa-src ... --mesa-build ...` | **PASS**（两种编译模式均 `ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`，含 `NM_AIR_CHIP_ADRENO_732` MSAA 与 `_binningVariant` clone 校验） |
-| `arm64e` PAC 与 seed 挂载复核（Patch `0007` 最新包） | `build-native-metal-v2.py`、`stage-metal-seed.py`、`pack-nmv2-ram.py` | **PASS**：`AUDIT PASS: 51 jump-table br preserved, 55 tail-call br + 607 blr routed through PAC trampolines`；`Page size=4096`；`CDHash=b0fb59a219c2759d3b87e5c9974a4fb61913b6d4`；`stage-metal-seed.py` 输出 `+2 CDHash(es): 21734427bf754036fe5a3dda9340414c4f437e8e b0fb59a219c2759d3b87e5c9974a4fb61913b6d4` 并注入 `NativeAdrenoMetalV2.publish`；`pack-nmv2-ram.py` 生成 `175,108,096 B`（`167.00 MiB`）纯 RAM 启动镜像 |
+| `arm64e` PAC 与 seed 挂载复核（Patch `0007` + `MuyuThermal` 独立拆分最新包） | `build-native-metal-v2.py`、`stage-metal-seed.py`、`tools/build --persistent-data collection`、`pack-nmv2-ram.py` | **PASS**：`AUDIT PASS: 51 jump-table br preserved, 55 tail-call br + 607 blr routed through PAC trampolines`；`Page size=4096`；`CDHash=b0fb59a219c2759d3b87e5c9974a4fb61913b6d4`；`stage-metal-seed.py` 输出 `+2 CDHash(es): 21734427bf754036fe5a3dda9340414c4f437e8e b0fb59a219c2759d3b87e5c9974a4fb61913b6d4` 并注入 `NativeAdrenoMetalV2.publish`；`collection-persistent.log` 确认 `MuyuThermal`（341 pointers）与 `MuyuGpu`（2713 pointers）均无错链接；`pack-nmv2-ram.py` 生成 `175,108,096 B`（`167.00 MiB`）纯 RAM 启动镜像 |
 | 7 补丁全序列净合入验证（Patch `0007`） | `git apply --check && git apply`（`0001`–`0007` @ 干净 `9ab2d5af` 临时 worktree）+ `diff -rq` | **PASS**：7 条补丁依次无冲突合入，`diff -rq` 输出空（`PARITY_CHECK_7=PASS`），`0001`–`0006` SHA-256 字节零变化 |
 | Patch `0007` 用户态离线全套门禁 | `command_batch.h` C11 严格检查、`verify_schemas.py`、`RUSTFLAGS="-D warnings" cargo test`、`cargo test -p native-metal-v2-ffi -- --test-threads=1`、`run_objc_tests.py`（标准 + `--mesa-src/--mesa-build` 双模式） | **PASS**：C11 exit 0；Schema 4/4；Rust 严格 3 crate `4+50+24=78/78`（0 告警）；FFI `39/39`；ObjC++ 双模式 `ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`（含 `test_small_buf_slab_idle_trim`、`test_cross_process_gpu_reclaim_notify`、`test_sandbox_metal_cache_and_legacy_fallback`） |
 
 ## 4. 构建产物与当前部署状态（`/Users/yujiale/muyu-build/native-metal-v2/`）
 
-- **当前启动方式**：**仅构建易失性 RAM 启动镜像**（`boot-native-metal-v2-ram.img`，`167.00 MiB < 240 MiB`，携带 `muyu-gpu-metal=2 sheng-gpu-preempt=1 muyu-gpu-llcc=3 piano-dpu-cursor=1 piano-dpu-ubwc=2 ca-metal-stats=1 ca-triple-buffer=1 ca-free-wakeup=1 muyu-cpufreq=80 muyu-cpufreq-mid=70 muyu-cpufreq-prime=72 muyu-cpufreq-idle=15 vm_compressor=2 data-persist=2 data-store-flatten=0 piano-reset-after=240`），**尚未刷入设备或写入 ESP `BOOT.BIN` / UFS 分区**。
+- **当前启动方式**：**仅构建易失性 RAM 启动镜像**（`boot-native-metal-v2-ram.img`，`167.00 MiB < 240 MiB`）。本版 `pack-nmv2-ram.py` 已**移除**已转正的默认 GPU/OpenGL/UBWC4/hw-cursor 显式 boot-arg（仅保留 `piano-dpu=2 piano-dpu-flip=4 piano-dpu-cadence=10 ca-metal-stats=1 ca-free-wakeup=1` 等与 `data-persist=2 data-store-flatten=0 piano-reset-after=240`），用于纯 RAM 验证默认开启行为，**尚未刷入设备或写入 ESP `BOOT.BIN` / UFS 分区**。
 - **纯 RAM 对比验证命令（零写入持久化分区）**：
-  - 默认 120 Hz + UBWC4 零拷贝 + 硬件光标：`fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img`
-  - 若需实机对比 144 Hz HFP 动态切换 / 不同 `ubwc` 模式：可在开机后通过 root 读取/调参 `sysctl machdep.opd2404_dpu_ubwc_scanout`、`sysctl machdep.native_gop_flip_lossless` 与 `DBGC` 中的 `flips/s`、`p50/p95/p99`、`hw-cursor`、`ubwc`、`underrun` 计数；所有真机运行指标当前均为 **待实机验证**。
+  - 默认 120 Hz + NativeMetal V2 + OpenGL-over-Metal + UBWC4 + 硬件光标：`fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img`
+  - 若需验证关闭逃生开关或读取内核状态：可在启动参数追加 `muyu-gpu-gl=0` / `sheng-gpu-power=0` / `piano-dpu-ubwc=0` / `piano-dpu-cursor=0`，或开机后检查 `ioreg -r -c AGXAccelerator -l | grep -E "MetalPluginName|IOGLBundleName|NativeSandboxGrant"`、OpenGL/WebGL 应用兼容性及 NVRAM `DBGC`；默认转正与 `gl=1` 启动已由纯 RAM 冒烟（`95e5ad35...`，NVRAM `fe94fd20...`）实证，桌面应用矩阵（TestUFO / WebGL2 / WebGPU / VS Code / 15 分钟长稳）仍**待实机逐项测试**。
 
 | 文件 | 大小 (B) | SHA-256 |
 | --- | ---: | --- |
-| `boot-native-metal-v2-ram.img` | 175,108,096 | `6969b465a8269a1b2ce27aecbda7164782dae2e7df1984cbe33646777a3a01d0` |
-| `kernelcollection-persistent.bin` | 112,771,072 | `b641fc13a29a3c2bd1b90b16483b0b355a0c4f6238558603c186d756a7ad8533` |
+| `boot-native-metal-v2-ram.img` | 175,108,096 | `95e5ad3542fef70eecbe75c7d404cbc7c89d309e5722bcf751fe23580720f5ef` |
+| `kernelcollection-persistent.bin` | 112,771,072 | `79bffebd7dcbd02b02ac736641f5d5dec5bc9112f493872a9e0fef7e48fd0129` |
 | `scratch-data-nmv2-ram.img` | 58,178,544 | `77126e1e8c71bc127a3997389171ad42d95a77aab5254483f93242c80ae8350a` |
 | `apple-gpu-nmv2.trustcache` | 451,340 | `9dfc999ed92e5a82abdadec2f94fa2701970c639894bc376ca4340277b237812` |
 | `muyu.fd` | 3,145,728 | `95ee72818af751b9b2d546af2aaadc8b5f6f72a030306cedad4ee508d508929a` |
@@ -121,7 +132,15 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
   - 重载 5 窗（`#1024,#1536,#1792,#2048,#2304`，合计 `40,867/40,867` 次 heap 纹理分配、`fail=0`）：`il` **`1.46 us/张`**（`-46.5%`）、`ffi` **`5.64 us/张`**（`-14.2%`）、`lay` **`1.37 us/张`**、单张分配合计 **`11.19 us/张`**（含 `makeAliasable` 回收共 **`12.80 us/张`**）；`p1` `741–845 us/CB`，`p3` `256–308 us/CB`。
   - 瓶颈归因（推动随后 XNU + DVFS 波次）：活跃滚动期 GPU 仅忙 `29–38%`（`cadence 8` `460 flips (45.9/s)`、`iv p50=16.75 ms p95=25.25 ms p99=41.75 ms`、`arrive p50=11.50 ms`；`cadence 9` `388 flips (38.7/s)`、`iv p50=17.00 ms`、`arrive p50=16.25 ms`），而全核 CPU 持续处于 `busy=99/99/99%`（`upd=8,079–11,288 us/帧`）。
 - **PR #75 首版（Dec 17 20:02 `272244b6...`）实机反馈**：实机启动出现 WindowServer 反复崩溃黑屏（`WindowServer opens IOGPUAccelerator type=0x5 -> 0xe00002c7`、`opens MetalPluginName`、`AMFI: Denying core dump for pid ...`），已定位为 `scratch-data-nmv2-ram.img` 遗漏 `NativeAdrenoMetalV2.publish` 标志文件所致。
-- **最新构建包（Patch `0007` + KMD LLCC/DCVS/IFPC 加固，纯 RAM 镜像 `boot-native-metal-v2-ram.img` `6969b465...`）**：全部离线门禁、7 补丁净合入、PAC 审计与纯 RAM 打包已通过，**实机 10 分钟稳定性验收待执行**。
+- **240 s 集成验收实测（`boot-native-metal-v2-ram.img` `65e6d52c...`，NVRAM `DBGC` `414,422` B / `3,763` 行，SHA-256 `4c22db3cb5b3e574b94f5cebce436265ad6090c200f9349bbe98ac121481a724`，Patch `0007` + 独立 `MuyuThermal` `seenDisplayOn` 修复）**：
+  - 稳定性与挂载：`WindowServer`（`46.76 s`）与 15+ 系统/沙盒进程（`Finder`、`System Settings`、`GeneralSettings`、`NotificationCenter`、`WallpaperAgent`、`VTDecoderXPCService` 等）正常打开 `NativeAdrenoMetalV2`（`0` 崩溃、`0` AMFI 转储、`0` GPU recovery / hang / fault / timeout）；`WS-Metal #1024` 稳态 `wsa=256/0/256`（100% 异步）、`htx=7,424/55,095`（`7.42 us/纹理`）。
+  - 显示零拷贝与 120 Hz：INTF1/INTF2 实测 `119.877 Hz`；**`554 / 554`（100%）`ubwc` 零拷贝翻转**、**`30 / 30` `hw-cursor`（`req 30 refused 0`）**、**`0 copied` / `0 underrun`**（`hw-latch 553 / hw-vsync 230 / fallback 2`）；活跃滚动窗 `cadence 6` 达成 `318 flips (31.7/s，峰值 102 fps)`，**`iv p50 = 8,500 us`（`88.1%` 落在 120 Hz 档）**、`p95 = 16.75 ms`、`p99 = 33.50 ms`（桌面启动并发编译期 `cadence 4` 出现过单次 `173.1 ms` fence wait 尖刺，稳态回落至均值 `671 us`）。
+  - 硬件电源、LLCC 与温控：`LLCC v50` `banks=4` `scid1/9/11=ok(0x2->0x1)` + `GBIF_SCACHE cntl0=0x2500 / cntl1=0x1294a529` 校验通过；31/31 活跃心跳全 `F0/G0`（`87` 次 `gx-off`，`q5393/f1524`）；23 个 DCVS 窗口全 `tcap=0 pcap=0 ecap=0`（空载 `ifpc=100% / 255 MHz`，活跃冲至 `1100 MHz L11`）；`MuyuThermal` `seenDisplayOn` 修复后无早停 park，峰值 `soc=77.3°C (9523 mW)` 全程 `stage=0 gpuCap=0`、`MuyuBusDcvs` `12x H<->M kr=0`。
+- **生态补齐与默认转正纯 RAM 冒烟实测（`boot-native-metal-v2-ram.img` `95e5ad35...`，NVRAM `DBGC` `441,048` B / `4,021` 行，SHA-256 `fe94fd20b8828ffaee8790438a81c680644c910a2a602fb6d0411f5dc455dd36`）**：
+  - **无显式开关默认启动验证**：`boot-args` 不含 `sheng-gpu-power` / `muyu-gpu-metal` / `muyu-gpu-gl` / `muyu-gpu-llcc` / `sheng-gpu-dcvs` / `sheng-gpu-ifpc` / `sheng-gpu-preempt` / `piano-dpu-ubwc` / `piano-dpu-cursor`，系统仍按默认自动拉起 `MuyuGpu: starting Adreno 735 (SM8635 cliffs, gen7_11_0) bring-up mode=9`、`AGXAccelerator started on NativeAdrenoGpu (MetalPluginName NativeAdrenoMetalV2, track=2, gl=1)`、`IFPC enabled`、`DCVS armed`、`SM8635 LLCC v50 activate (banks=4): scid1/9/11=ok`、`GBIF_SCACHE enabled` 及 `hw-cursor=1 ubwc=1`。
+  - **去 `NativeSandboxGrantAll` 与客户端挂载**：WindowServer（`43.42 s`）与 `Finder`、`System Settings`、`GeneralSettings`、`System Information`、`WallpaperLegacyExte`、`VTDecoderXPCService`、`avconferenced`、`NotificationsSettin` 等共 `27` 次 `AGXAccelerator type=0x4147 -> 0` + `1` 次 `0x4148 -> 0` 全部放行，**`0` GPU MACF 拒绝 / `0` 崩溃 / `0` AMFI 转储**；`WS-Metal #5376` 累计 `s=188674`，`htx=4002/29117`（`7.28 us/纹理`）。
+  - **高负载 DCVS、显示零拷贝与温控**：INTF1/INTF2 `119.861 Hz`，累计 **`3,163 / 3,163`（100%）`ubwc` 零拷贝翻转**、**`23 / 23` `hw-cursor`（`0 refused`）**、**`0 copied` / `0 underrun`**；活跃窗 `cadence 8` `559 flips (54.3/s，峰值 91 fps)`，`iv p50 = 8,500 us`（120 Hz）。50/50 活跃心跳全 `F0/G0`（`q9792`、`68` 次 `gx-off`、`0` recovery/hang/fault）；高负载窗 `DCVS 10s: busy=52% ifpc=0% avg=1029MHz top11=62% tcap=0`；`MuyuThermal` 峰值 `soc=90.7°C (9989–12763 mW)` 时平滑切至 CPU `band=2`（`dom=58/48/40`），全程 `gpuCap=0` / `tcap=0`。
+  - **待测项（本次 240 s 冒烟未覆盖）**：实际启动 OpenGL / Chrome WebGL2 / WebGPU / Safari WebGPU / VS Code 应用验证渲染输出与 `com.apple.metal` 沙盒着色器缓存命中率，以及放宽 `piano-reset-after` 后的 15 分钟连续长稳与 `muyu-reclaim` 高压内存回收验证。
 
 ## 6. 实机 10 分钟稳定性验收清单与回退路径
 

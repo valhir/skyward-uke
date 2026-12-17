@@ -68,11 +68,52 @@ int main() {
         r1[9] = makeStatus(790);   // gpuss-1
         auto s = sampleSm8635Tsens(
             true, [&](uint32_t off) { return r0[(off - kTsensStatusBase) / 4u]; },
-            true, [&](uint32_t off) { return r1[(off - kTsensStatusBase) / 4u]; });
+            true, [&](uint32_t off) { return r1[(off - kTsensStatusBase) / 4u]; },
+            false, [](uint32_t) { CHECK(false); return 0u; });
         CHECK(s.validCount == kTsens0Count + kTsens1Count);
         CHECK(s.socMaxDeci == 835 && s.hottestCtrl == 0 && s.hottestSensor == 12);
         CHECK(s.cpuMaxDeci == 835);
         CHECK(s.gpuMaxDeci == 790);
+    }
+
+    // All 35 channels, including the last TSENS2 status word. A local hot spot
+    // must clamp all CPU domains and the GPU even under compositor demand.
+    {
+        static_assert(kTsens0Base == 0x0c228000 && kTsens1Base == 0x0c229000 && kTsens2Base == 0x0c22a000);
+        static_assert(kTsens0Count == 14 && kTsens1Count == 16 && kTsens2Count == 5);
+        unsigned reads = 0;
+        auto s = sampleSm8635Tsens(
+            true, [](uint32_t) { return makeStatus(420); },
+            true, [](uint32_t) { return makeStatus(450); },
+            true, [&](uint32_t off) {
+                CHECK(off == 0xa0u + 4u * reads);
+                ++reads;
+                return makeStatus(off == 0xb0u ? 1050 : 410);
+            });
+        CHECK(reads == 5 && s.validCount == 35);
+        CHECK(s.hottestCtrl == 2 && s.hottestSensor == 4 && s.socMaxDeci == 1050);
+        CHECK(s.cpuMaxDeci == 450 && s.gpuMaxDeci == 450);
+        ThermalGuardState guard{};
+        SmoothThermalState smooth{};
+        auto decision = guard.update(s, 90);
+        CHECK(decision.stage == 3 && decision.gpuCapLevel == 1);
+        SmartCpuGovInput input{90, 65, 80, 15, false, false, true, {}};
+        auto caps = smooth.update(s, decision);
+        auto targets = computeSmartDomainCpuPcts(input, caps);
+        for (auto pct : targets.pct) CHECK(pct == 1);
+        input.basePct = 0;
+        targets = computeSmartDomainCpuPcts(input, caps);
+        for (auto pct : targets.pct) CHECK(pct == 0);
+    }
+
+    {
+        CHECK(!frameDemand(9, 8, 50, 6));
+        CHECK(!frameDemand(9, 9, 50, 6));
+        CHECK(!frameDemand(9, 10, 0, 6));
+        CHECK(!frameDemand(9, 14, 1000, 6));
+        CHECK(frameDemand(9, 15, 1000, 6));
+        CHECK(frameDemand(4, 5, 250, 4));
+        CHECK(!frameDemand(4, 5, 251, 4));
     }
 
     // 4. Full 4-stage escalation + hysteresis cooldown
@@ -364,14 +405,14 @@ int main() {
         CHECK(eq(computeSmartDomainCpuPcts(dragIn, caps), kEmergCpuPct, kEmergCpuPct, kEmergCpuPct));
     }
 
-    // 13. BusDcvsState tier transitions & SM8635 BCM/L3 constants
+    // 13. BusDcvsState tier transitions & SM8635 BCM constants
     {
         const auto pIdle = busParamsForTier(BusTier::Idle);
         const auto pMid = busParamsForTier(BusTier::Mid);
         const auto pHigh = busParamsForTier(BusTier::High);
-        CHECK(pIdle.mc0Data == 0x60478824u && pIdle.sh1Data == 0x20000001u && pIdle.sh0Data == 0x604791dbu && pIdle.l3Idx == 1u);
-        CHECK(pMid.mc0Data == 0x612c1724u && pMid.sh1Data == 0x20000001u && pMid.sh0Data == 0x612c23b7u && pMid.l3Idx == 5u);
-        CHECK(pHigh.mc0Data == 0x62582f6du && pHigh.sh1Data == 0x20000001u && pHigh.sh0Data == 0x6258378au && pHigh.l3Idx == 9u);
+        CHECK(pIdle.mc0Data == 0x60478824u && pIdle.sh1Data == 0x20000001u && pIdle.sh0Data == 0x604791dbu);
+        CHECK(pMid.mc0Data == 0x612c1724u && pMid.sh1Data == 0x20000001u && pMid.sh0Data == 0x612c23b7u);
+        CHECK(pHigh.mc0Data == 0x62582f6du && pHigh.sh1Data == 0x20000001u && pHigh.sh0Data == 0x6258378au);
 
         BusDcvsState bus{};
         CHECK(bus.tier == BusTier::High);

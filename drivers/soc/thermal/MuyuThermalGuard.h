@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Read-only SM8635 (cliffs / muyu) TSENS v2 thermal guard policy for MuyuGpu.
+// Read-only SM8635 (cliffs / muyu) TSENS v2 thermal guard policy for MuyuThermal.
 // Hardware layout verified directly from live-fdt.dts:
 //   tsens0@0x0c228000 (14 sensors): s0=aoss-0, s1..2=cpuss-0..1, s3..10=cpu-1-0..3 (P-A720), s11..13=cpu-2-0-0..2 (Prime-X4)
 //   tsens1@0x0c229000 (16 sensors): s0=aoss-1, s1..3=cpu-0-0..2 (E-A520), s4..7=nsp, s8..11=gpuss-0..3, s12..15=video/ddr/cam
+//   tsens2@0x0c22a000 (5 sensors): s0=aoss-2, s1..4=mdmss-0..3
 // Pure C++20 header (no IOKit dependencies) so host ASan/UBSan tests exercise the exact kernel code.
 #pragma once
 
@@ -12,9 +13,14 @@ namespace muyu_thermal {
 
 static constexpr uint64_t kTsens0Base = 0x0c228000ull;
 static constexpr uint64_t kTsens1Base = 0x0c229000ull;
+static constexpr uint64_t kTsens2Base = 0x0c22a000ull;
 static constexpr uint32_t kTsensMapBytes = 0x1000u;
 static constexpr unsigned kTsens0Count = 14u;
 static constexpr unsigned kTsens1Count = 16u;
+static constexpr unsigned kTsens2Count = 5u;
+static constexpr unsigned kChannelCount = kTsens0Count + kTsens1Count + kTsens2Count;
+static_assert(kChannelCount <= 64);
+static constexpr int32_t kCriticalDeci = 1070;
 static constexpr uint32_t kTsensStatusBase = 0xa0u;
 static constexpr uint32_t kTsensValidBit = 1u << 21;
 static constexpr uint32_t kTsensTempMask = 0xfffu;
@@ -62,11 +68,15 @@ static inline bool decodeTsensStatus(uint32_t raw, int32_t &deciOut) {
 // Linux tsens-v2 get_temp_tsens_valid retry: up to 3 reads for VALID bit 21;
 // if VALID stayed clear, accept two identical consecutive temperature readings.
 template <typename ReadFn>
-static inline bool readTsensSensor(ReadFn &&read32, unsigned sensor, int32_t &deciOut) {
+static inline bool readTsensSensor(ReadFn &&read32, unsigned sensor, int32_t &deciOut, bool *verified = nullptr) {
+    if (verified) *verified = false;
     uint32_t reads[3] = {};
     for (unsigned r = 0; r < 3u; ++r) {
         reads[r] = read32(kTsensStatusBase + 4u * sensor);
-        if (decodeTsensStatus(reads[r], deciOut)) return true;
+        if (decodeTsensStatus(reads[r], deciOut)) {
+            if (verified) *verified = true;
+            return true;
+        }
     }
     uint32_t matched = 0;
     if ((reads[0] & kTsensTempMask) == (reads[1] & kTsensTempMask)) matched = reads[1];
@@ -78,45 +88,57 @@ static inline bool readTsensSensor(ReadFn &&read32, unsigned sensor, int32_t &de
     return true;
 }
 
+// A reset of the producer counter must not look like a burst.
+static inline bool frameDemand(uint64_t before, uint64_t after, uint64_t dtMs, unsigned fps) {
+    return dtMs && after > before && after - before >= (dtMs * fps + 999ull) / 1000ull;
+}
+
 struct ThermalSample {
     int32_t socMaxDeci = -2049;
     int32_t cpuMaxDeci = -2049;
     int32_t gpuMaxDeci = -2049;
+    int32_t videoDeci = -2049, ddrDeci = -2049, cameraDeci = -2049;
+    int32_t modemDeci = -2049, aossDeci = -2049;
+    uint64_t criticalMask = 0;  // VALID samples only, packed 14 + 16 + 5
+    uint64_t verifiedMask = 0;
     uint8_t hottestCtrl = 0;
     uint8_t hottestSensor = 0;
     uint16_t validCount = 0;
 };
 
-template <typename Read0Fn, typename Read1Fn>
-static inline ThermalSample sampleSm8635Tsens(bool has0, Read0Fn &&read0, bool has1, Read1Fn &&read1) {
+template <typename Read0Fn, typename Read1Fn, typename Read2Fn>
+static inline ThermalSample sampleSm8635Tsens(bool has0, Read0Fn &&read0, bool has1, Read1Fn &&read1,
+                                             bool has2, Read2Fn &&read2) {
     ThermalSample s{};
-    if (has0) {
-        for (unsigned i = 0; i < kTsens0Count; ++i) {
+    auto scan = [&](unsigned ctrl, unsigned count, unsigned start, auto &read) {
+        for (unsigned i = 0; i < count; ++i) {
             int32_t t = 0;
-            if (!readTsensSensor(read0, i, t)) continue;
+            bool verified = false;
+            if (!readTsensSensor(read, i, t, &verified)) continue;
             ++s.validCount;
+            if (verified) {
+                s.verifiedMask |= 1ull << (start + i);
+                if (t >= kCriticalDeci) s.criticalMask |= 1ull << (start + i);
+            }
             if (t > s.socMaxDeci) {
                 s.socMaxDeci = t;
-                s.hottestCtrl = 0;
+                s.hottestCtrl = static_cast<uint8_t>(ctrl);
                 s.hottestSensor = static_cast<uint8_t>(i);
             }
-            if (i >= 1u && t > s.cpuMaxDeci) s.cpuMaxDeci = t;
-        }
-    }
-    if (has1) {
-        for (unsigned i = 0; i < kTsens1Count; ++i) {
-            int32_t t = 0;
-            if (!readTsensSensor(read1, i, t)) continue;
-            ++s.validCount;
-            if (t > s.socMaxDeci) {
-                s.socMaxDeci = t;
-                s.hottestCtrl = 1;
-                s.hottestSensor = static_cast<uint8_t>(i);
+            if (!i && t > s.aossDeci) s.aossDeci = t;
+            if (i && (!ctrl || (ctrl == 1 && i <= 3)) && t > s.cpuMaxDeci) s.cpuMaxDeci = t;
+            if (ctrl == 1) {
+                if (i >= 8 && i <= 11 && t > s.gpuMaxDeci) s.gpuMaxDeci = t;
+                if (i == 12) s.videoDeci = t;
+                if (i == 13) s.ddrDeci = t;
+                if (i >= 14 && t > s.cameraDeci) s.cameraDeci = t;
             }
-            if (i >= 1u && i <= 3u && t > s.cpuMaxDeci) s.cpuMaxDeci = t;
-            if (i >= 8u && i <= 11u && t > s.gpuMaxDeci) s.gpuMaxDeci = t;
+            if (ctrl == 2 && i && t > s.modemDeci) s.modemDeci = t;
         }
-    }
+    };
+    if (has0) scan(0, kTsens0Count, 0, read0);
+    if (has1) scan(1, kTsens1Count, kTsens0Count, read1);
+    if (has2) scan(2, kTsens2Count, kTsens0Count + kTsens1Count, read2);
     return s;
 }
 
@@ -415,26 +437,25 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
     return out;
 }
 
-// SM8635 (cliffs) dynamic bus DCVS policy for DDR (MC0), LLCC (SH1/SH0), and L3 EPSS (0x17d90090).
+// SM8635 (cliffs) dynamic bus DCVS policy for DDR (MC0) and LLCC (SH1/SH0).
 enum class BusTier : uint8_t { Idle = 0, Mid = 1, High = 2 };
 
 struct BusTierParams {
     uint32_t mc0Data;
     uint32_t sh1Data;
     uint32_t sh0Data;
-    uint32_t l3Idx;
     const char *tag;
 };
 
 static inline BusTierParams busParamsForTier(BusTier t) {
     switch (t) {
         case BusTier::Idle:
-            return BusTierParams{0x60478824u, 0x20000001u, 0x604791dbu, 1u, "I"};
+            return BusTierParams{0x60478824u, 0x20000001u, 0x604791dbu, "I"};
         case BusTier::Mid:
-            return BusTierParams{0x612c1724u, 0x20000001u, 0x612c23b7u, 5u, "M"};
+            return BusTierParams{0x612c1724u, 0x20000001u, 0x612c23b7u, "M"};
         case BusTier::High:
         default:
-            return BusTierParams{0x62582f6du, 0x20000001u, 0x6258378au, 9u, "H"};
+            return BusTierParams{0x62582f6du, 0x20000001u, 0x6258378au, "H"};
     }
 }
 
