@@ -37,6 +37,7 @@
 #include "PianoWifiNet.h"
 #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
                               // that acts on them is included at the end of this file)
+#include "WifiAssocSnapshot.h"
 
 namespace {
 constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
@@ -95,6 +96,13 @@ class PianoWifiEthernet : public IOEthernetController {
   // the hook for the sheng event pair.
   virtual void linkChanged(bool) {}
   void syncRunning(bool authorized, bool force = false);
+  UInt64 currentLinkSpeed() const
+  {
+    if (!fLinkUp) return 0;
+    struct piano_wifi_assoc_snapshot snap = {};
+    if (piano_wifi_assoc_snapshot(&snap) == 0 && snap.rate_mbps) return UInt64(snap.rate_mbps) * 1000000ULL;
+    return kLinkSpeed;
+  }
 
   // The link's medium, for PianoWifi80211 (the subclass included at the end of this file): the Ethernet one is always there,
   // the IEEE 802.11 one (piano-wifi-sheng bit 0x1, the UniXNU-sheng macOS fact: "the framework lists wireless interfaces by
@@ -239,7 +247,7 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
   ++self->fLinkChanges;
   IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
   self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
-                      now ? kLinkSpeed : 0);
+                      self->currentLinkSpeed());
   self->syncRunning(now, true);
   self->linkChanged(now);
   note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");

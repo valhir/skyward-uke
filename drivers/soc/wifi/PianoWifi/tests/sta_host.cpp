@@ -493,6 +493,17 @@ static void testChoice()
   sec.choice.net.security.rsnxeCap = 0;
   sec.choice.net.security.rsnCaps = kRsnCapMfpCapable;
   CHECK(stadetail::securityFits(sec) && sec.rsn && sec.sae && !sec.saeH2e && sec.pmf && !sec.pmfRequired);
+  // GCMP-256 + BIP-GMAC-256 (WPA3 / 6 GHz suite) accepted; CCMP still preferred when both CCMP & GCMP are offered
+  sec.choice.net.security.pairwise = 1u << kRsnCipherGcmp256;
+  sec.choice.net.security.groupCipher = kRsnCipherGcmp256;
+  sec.choice.net.security.groupMgmtCipher = kRsnCipherBipGmac256;
+  CHECK(stadetail::securityFits(sec) && sec.pairwise == kRsnCipherGcmp256 && sec.groupCipher == kRsnCipherGcmp256 &&
+        sec.groupMgmtCipher == kRsnCipherBipGmac256);
+  sec.choice.net.security.pairwise = (1u << kRsnCipherCcmp) | (1u << kRsnCipherGcmp);
+  sec.choice.net.security.groupCipher = kRsnCipherGcmp;
+  sec.choice.net.security.groupMgmtCipher = kRsnCipherBipGmac128;
+  CHECK(stadetail::securityFits(sec) && sec.pairwise == kRsnCipherCcmp && sec.groupCipher == kRsnCipherGcmp &&
+        sec.groupMgmtCipher == kRsnCipherBipGmac128);
 }
 
 // ================================================================================================ the machine, end to end

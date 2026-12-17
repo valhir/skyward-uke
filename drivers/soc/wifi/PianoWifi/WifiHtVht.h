@@ -189,13 +189,15 @@ inline unsigned heCommonNss(uint16_t rx, uint16_t tx)
   return n;
 }
 
-// Negotiates 5 GHz HE80/HE160 (or HE40/HE20 when narrower) on top of HT/VHT choice, falling back to VHT/HT/legacy
+// Negotiates 5 GHz HE80/HE160 or 2.4/5 GHz HE40/HE20 on top of HT/VHT choice, falling back to VHT/HT/legacy
 // when wish < kPhyHe, firmware lacks 11ax/EXT caps, regulatory forbids 11ax, or the AP does not speak HE.
 inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains, bool band5, uint32_t freq,
-                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar)
+                           const HeRadio *heRadio, bool svc11ax, const RegDomain *reg, bool allowRadar,
+                           const HeRadio *heRadio2g = nullptr)
 {
   PhyChoice c = phyChoose(net, wish, chains, band5, freq);
-  if (wish < kPhyHe || !band5 || !svc11ax || !heRadio || !heRadio->caps.seen || !c.qos) return c;
+  const HeRadio *radio = band5 ? heRadio : heRadio2g;
+  if (wish < kPhyHe || !svc11ax || !radio || !radio->caps.seen || !c.qos) return c;
   if (!net.he.seen || !net.heOp.seen) {
     c.why = "the network sends no HE capability or operation element";
     return c;
@@ -204,14 +206,15 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.why = "the regulatory domain disables 11ax";
     return c;
   }
-  const uint32_t primaryCh = (freq >= 5000) ? (freq - 5000) / 5 : 0;
+  const uint32_t primaryCh = band5 ? (freq >= 5000 ? (freq - 5000) / 5 : 0)
+                                   : (freq == 2484 ? 14u : (freq >= 2412 && freq < 2484 ? (freq - 2407) / 5 : 0));
   if (net.htPrimary && net.htPrimary != primaryCh) {
     c.why = "AP HT primary channel disagrees with BSS frequency";
     return c;
   }
 
-  HeCenters centers = net.vhtOpSeen ? heCenters(freq, net.vhtOp) : HeCenters{};
-  if (net.heOp.params & (1u << 14)) {
+  HeCenters centers = (band5 && net.vhtOpSeen) ? heCenters(freq, net.vhtOp) : HeCenters{};
+  if (band5 && (net.heOp.params & (1u << 14))) {
     const HeCenters emb = heCenters(freq, net.heOp.vht);
     if (!net.vhtOpSeen) centers = emb;
     else if (centers.primary80 != emb.primary80 || centers.wide != emb.wide) {
@@ -221,7 +224,7 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   }
 
   const uint32_t streams = chains >= 2 ? 2 : 1;
-  HeCaps own = heRadio->caps;
+  HeCaps own = radio->caps;
   own.rx[0] = wmiHeMcs(own.rx[0], streams);
   own.tx[0] = wmiHeMcs(own.tx[0], streams);
   own.rx[1] = wmiHeMcs(own.rx[1], streams);
@@ -254,12 +257,12 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
 
   // Preserve 40 MHz center from HT op before narrowing if 80/160 MHz is selected or unavailable.
   const uint32_t ht40Center = c.bw40 ? (c.ht40Above ? freq + 10 : freq - 10) : 0;
-  const uint32_t wideNss = heCommonNss(peer.rx[1], peer.tx[1]);
+  const uint32_t wideNss = band5 ? heCommonNss(peer.rx[1], peer.tx[1]) : 0;
   const bool htPairOk = !c.bw80 || (c.bw40 && ht40Center == (freq < centers.primary80 ? centers.primary80 - 20 : centers.primary80 + 20));
   bool picked = false;
-  if (c.bw80 && centers.primary80 && htPairOk && centers.wide && wideNss &&
+  if (band5 && c.bw80 && centers.primary80 && htPairOk && centers.wide && wideNss &&
       (own.phy[0] & peer.phy[0] & kHePhyCap0Bw160) &&
-      heRadio->covers(centers.wide, 160) && regOk(centers.wide, 160)) {
+      radio->covers(centers.wide, 160) && regOk(centers.wide, 160)) {
     c.bw160 = true;
     c.phyMode = kWmiModeHe160;
     c.centerFreq = centers.primary80;
@@ -269,8 +272,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerHeMcsCount = 2;
     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
     picked = true;
-  } else if (c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
-             heRadio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
+  } else if (band5 && c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
+             radio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
     c.bw160 = false;
     c.phyMode = kWmiModeHe80;
     c.centerFreq = centers.primary80;
@@ -278,28 +281,31 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80;
     c.peerHeMcsCount = 1;
     picked = true;
-  } else if (c.bw40 && ht40Center && heRadio->covers(ht40Center, 40) && regOk(ht40Center, 40)) {
+  } else if (c.bw40 && ht40Center &&
+             (band5 || (own.phy[0] & peer.phy[0] & kHePhyCap0Bw40_2g)) &&
+             radio->covers(ht40Center, 40) && regOk(ht40Center, 40)) {
     c.bw80 = false;
     c.bw160 = false;
     c.peerFlags = (c.peerFlags & ~kWmiPeerFlag80) | kWmiPeerFlagHe;
-    c.phyMode = kWmiModeHe40;
+    c.phyMode = band5 ? kWmiModeHe40 : kWmiModeHe40G;
     c.centerFreq = ht40Center;
     c.centerFreq2 = 0;
     c.peerHeMcsCount = 1;
     picked = true;
-  } else if (heRadio->covers(freq, 20) && regOk(freq, 20)) {
+  } else if (radio->covers(freq, 20) && regOk(freq, 20)) {
     c.bw40 = false;
     c.bw80 = false;
     c.bw160 = false;
     c.peerFlags = (c.peerFlags & ~(kWmiPeerFlag40 | kWmiPeerFlag80)) | kWmiPeerFlagHe;
-    c.phyMode = kWmiModeHe20;
+    c.phyMode = band5 ? kWmiModeHe20 : kWmiModeHe20G;
     c.centerFreq = 0;
     c.centerFreq2 = 0;
     c.peerHeMcsCount = 1;
     picked = true;
   }
   if (!picked) {
-    c.why = "radio or regulatory domain excludes 5 GHz HE channels";
+    c.why = band5 ? "radio or regulatory domain excludes 5 GHz HE channels"
+                  : "radio or regulatory domain excludes 2.4 GHz HE channels";
     return c;
   }
 
@@ -314,6 +320,10 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
   if (!c.bw160) {
     peer.phy[0] &= ~kHePhyCap0Bw160;
     own.phy[0] &= ~kHePhyCap0Bw160;
+  }
+  if (!band5 && !c.bw40) {
+    peer.phy[0] &= ~kHePhyCap0Bw40_2g;
+    own.phy[0] &= ~kHePhyCap0Bw40_2g;
   }
   c.heOpParams = net.heOp.params & 0x00ffffffu;
   c.heMuMode = heComputeMuMode(own.phy, peer.phy);

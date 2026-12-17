@@ -934,7 +934,7 @@ constexpr uint32_t kWmiModeLegacy5 = 0, kWmiModeLegacy24 = 1, kWmiModeLegacy24Cc
 // capabilities of a peer, the channel's HT40-above bit, and 802.11's elements and fields.
 constexpr uint32_t kWmiModeHt20 = 4, kWmiModeHt20G = 5, kWmiModeHt40 = 6, kWmiModeHt40G = 7, kWmiModeVht20 = 8,
                    kWmiModeVht40 = 9, kWmiModeVht80 = 10, kWmiModeHe20 = 16, kWmiModeHe40 = 17, kWmiModeHe80 = 18,
-                   kWmiModeHe160 = 20;
+                   kWmiModeHe160 = 20, kWmiModeHe20G = 21, kWmiModeHe40G = 22;
 constexpr uint32_t kWmiPeerFlagHe = 0x400, kWmiPeerFlagHt = 0x1000, kWmiPeerFlag40 = 0x2000, kWmiPeerFlagStbc = 0x8000,
                    kWmiPeerFlagLdpc = 0x10000, kWmiPeerFlagDynMimoPs = 0x20000, kWmiPeerFlagStaticMimoPs = 0x40000,
                    kWmiPeerFlagSpatialMux = 0x200000, kWmiPeerFlagVht = 0x02000000, kWmiPeerFlag80 = 0x04000000,
@@ -1000,7 +1000,8 @@ constexpr uint32_t kWmiPeerAssocWords = 61, kWmiVhtRateSetWords = 5;
 // (23, 24). Then the key itself as a byte array, padded to a whole word (its real length is word 20).
 constexpr uint32_t kWmiInstallKeyWords = 25;
 constexpr uint32_t kWmiKeyPairwise = 0, kWmiKeyGroup = 1;
-constexpr uint32_t kWmiCipherNone = 0, kWmiCipherTkip = 2, kWmiCipherCcmp = 4, kWmiCipherCmac = 7;
+constexpr uint32_t kWmiCipherNone = 0, kWmiCipherTkip = 2, kWmiCipherCcmp = 4, kWmiCipherCmac = 7,
+                   kWmiCipherGcm = 9, kWmiCipherGmac = 10;
 constexpr uint32_t kWmiTkipMicBytes = 8;   // each Michael key of a TKIP key (transmit, then receive)
 constexpr uint32_t kWmiPeerFlagAuth = 0x1, kWmiPeerFlagQos = 0x2, kWmiPeerFlagNeedPtk4Way = 0x4, kWmiPeerFlagNeedGtk2Way = 0x10,
                    kWmiPeerFlagPmf = 0x08000000;
@@ -1024,10 +1025,11 @@ constexpr uint32_t kDot11ElementRates = 1, kDot11ElementTim = 5, kDot11ElementRs
                    kDot11ElementRsnxe = 244;
 constexpr uint8_t kRsnxeCapSaeH2e = 1u << 5;
 constexpr uint16_t kDot11ReasonLeaving = 3;
-// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 6 BIP-CMAC-128; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN
-// capability bits 6 (management frame protection required) and 7 (capable).
+// RSN suites: the 00-0F-AC organisation; ciphers 2 TKIP, 4 CCMP, 6 BIP-CMAC-128, 8 GCMP-128, 9 GCMP-256, 11 BIP-GMAC-128,
+// 12 BIP-GMAC-256; key management 2 PSK, 6 PSK with SHA-256, 8 SAE. RSN capability bits 6 (MFP required) and 7 (capable).
 constexpr uint32_t kRsnOui = 0x000fac;
-constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnCipherBip = 6,
+constexpr uint8_t kRsnCipherTkip = 2, kRsnCipherCcmp = 4, kRsnCipherBip = 6, kRsnCipherGcmp = 8, kRsnCipherGcmp256 = 9,
+                  kRsnCipherBipGmac128 = 11, kRsnCipherBipGmac256 = 12,
                   kRsnAkmPsk = 2, kRsnAkmPskSha256 = 6, kRsnAkmSae = 8;
 constexpr uint16_t kRsnCapMfpRequired = 1u << 6, kRsnCapMfpCapable = 1u << 7;
 // How long level 7 waits, by default (piano-wifi-assoc's bits change none of them).

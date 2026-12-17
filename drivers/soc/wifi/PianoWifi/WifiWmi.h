@@ -167,7 +167,7 @@ struct WmiServiceReady {
   WmiSupport svcHwModeOffload = WmiSupport::Unknown;
   WmiSupport svcNssChain = WmiSupport::Unknown, svcAggrFlag = WmiSupport::Unknown;
   uint32_t peerMetaVer = 0, extBytes = 0, ext2Bytes = 0;
-  HeRadio heRadio;
+  HeRadio heRadio, heRadio2g;
   uint32_t hwMode = 0, phyMap = 0, hwModeConfig = 0;
   WmiBandToMac bandToMac[4] = {};
   uint32_t bandToMacCount = 0;
@@ -290,6 +290,7 @@ inline bool wmiParseServiceReadyExt2(WmiServiceReady &out, const uint8_t *payloa
 inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *payload, uint32_t length)
 {
   out.heRadio = {};
+  out.heRadio2g = {};
   out.hwMode = out.phyMap = out.hwModeConfig = 0;
   out.regCap1 = out.regCap2 = out.regModes = 0;
   out.regCapsSeen = false;
@@ -363,9 +364,9 @@ inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *
   };
   MacRow macs[4] = {};
   uint32_t macCount = 0;
-  WmiTlvRef candidate;
+  WmiTlvRef candidate, candidate2g, reg2g;
   PhyFreqRange candidateRange;
-  uint32_t macRows = 0, seenPhys = 0, bestPhy = 0;
+  uint32_t macRows = 0, seenPhys = 0, bestPhy = 0, bestPhy2g = 0;
   ap = arrays[1].value;
   al = arrays[1].length;
   while (wmiNext(ap, al, row)) {
@@ -391,8 +392,13 @@ inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *
     const uint32_t id = wmiGet(row.value, 2);
     if (id >= phys || !(out.phyMap & (1u << id)) || (seenPhys & (1u << id))) return "mac_phy_id";
     seenPhys |= 1u << id;
-    if (macCount < 4) macs[macCount++] = MacRow{pdevId, id, wmiGet(row.value, 4)};
-    if (!(wmiGet(row.value, 4) & 2u)) continue;  // WMI_HOST_WLAN_5GHZ_CAP = BIT(1)
+    const uint32_t bands = wmiGet(row.value, 4);
+    if (macCount < 4) macs[macCount++] = MacRow{pdevId, id, bands};
+    if ((bands & 1u) && (!candidate2g.value || id > bestPhy2g)) {
+      bestPhy2g = id;
+      candidate2g = row;
+    }
+    if (!(bands & 2u)) continue;  // WMI_HOST_WLAN_5GHZ_CAP = BIT(1)
     const PhyFreqRange range{row.length >= 57 * 4 ? wmiGet(row.value, 56) : 0,
                              row.length >= 58 * 4 ? wmiGet(row.value, 57) : 0};
     if (range.high && range.low > range.high) return "mac_range";
@@ -430,6 +436,7 @@ inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *
       out.bandToMac[k] = WmiBandToMac{macs[k].pdevId, sf, ef};
     }
     if (candidate.value && id == bestPhy) reg = row;
+    if (candidate2g.value && id == bestPhy2g) reg2g = row;
   }
   if (al || regRows != phys) return "reg_count";
   out.bandToMacCount = macCount;
@@ -443,6 +450,10 @@ inline const char *wmiParseServiceReadyExt(WmiServiceReady &out, const uint8_t *
   const char *err = wmiHeRadioCaps(out.heRadio, candidate.value, candidate.length);
   out.heRadio.macRange = candidateRange;
   out.heRadio.halRange = {wmiGet(reg.value, 8), wmiGet(reg.value, 9)};
+  if (candidate2g.value && reg2g.value) {
+    if (wmiHeRadioCaps2g(out.heRadio2g, candidate2g.value, candidate2g.length)) out.heRadio2g = {};
+    else out.heRadio2g.halRange = {wmiGet(reg2g.value, 6), wmiGet(reg2g.value, 7)};
+  }
   return err;
 }
 
@@ -919,7 +930,7 @@ struct ScanEntry {
   uint8_t rateCount = 0;
   bool ht = false;
   ScanSecurity security;
-  uint8_t rsnElement[64] = {};      // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
+  uint8_t rsnElement[128] = {};     // the RSN element whole (identifier, length, body) for level 8's 802.1X port; 0 bytes when
   uint8_t rsnElementLength = 0;     // there is none or it is longer than this (the handshake's check then has nothing to compare)
   uint8_t rsnxe[16] = {};           // whole RSNXE (id 244, len, body) when present
   uint8_t rsnxeLength = 0;
@@ -987,7 +998,11 @@ inline bool wmiParseMgmtRx(WmiMgmtRx &out, const uint8_t *payload, uint32_t leng
 // is then the header's. 0 when the number is no channel of ours.
 inline uint32_t dot11ChannelFreq(uint32_t channel, uint32_t heard)
 {
-  if (heard >= 5925) return 0;
+  if (heard >= 5925) {
+    if (channel == 2) return 5935;
+    if (channel >= 1 && channel <= 233) return 5950 + 5 * channel;
+    return heard;
+  }
   if (channel >= 1 && channel <= 13) return 2407 + 5 * channel;
   if (channel == 14) return 2484;
   if (channel >= 32 && channel <= 177) return 5000 + 5 * channel;

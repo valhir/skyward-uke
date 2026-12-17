@@ -8,7 +8,7 @@
 namespace pianowifi {
 
 constexpr uint8_t kHeExtensionId = 255, kHeExtCapId = 35, kHeExtOpId = 36;
-constexpr uint8_t kHePhyCap0Bw80 = 0x04, kHePhyCap0Bw160 = 0x08, kHePhyCap0Bw80p80 = 0x10;
+constexpr uint8_t kHePhyCap0Bw40_2g = 0x02, kHePhyCap0Bw80 = 0x04, kHePhyCap0Bw160 = 0x08, kHePhyCap0Bw80p80 = 0x10;
 constexpr uint32_t kWmiHe80Mode = 18, kWmiHe160Mode = 20;
 // MAC_PHY_CAPABILITIES value words, excluding the TLV header. Shared with the per-mode diagnostic.
 constexpr unsigned kMacPhyTxMask2g = 12, kMacPhyRxMask2g = 13, kMacPhyTxMask5g = 20, kMacPhyRxMask5g = 21;
@@ -148,12 +148,11 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
   HeCaps c;
   for (unsigned i = 0; i < 6; ++i) c.mac[i] = i < 4 ? v[18 * 4 + i] : uint8_t(r.mac5Ext >> (8 * (i - 4)));
   for (unsigned i = 0; i < 11; ++i) c.phy[i] = v[25 * 4 + i];
-  // Restrict HE MAC caps to features supported by our station data path (no TWT, no fragmented MSDU, no A-MSDU-in-AMPDU/short BA).
+  // Restrict HE MAC caps to features supported by our station data path (no TWT, no fragmented MSDU, no +HTC short BA).
   c.mac[0] &= 0x01u;
   c.mac[1] &= 0x0cu;
   c.mac[2] &= ~0x30u;
   c.mac[3] &= ~0x40u;
-  c.mac[4] &= ~0x40u;
   c.phy[0] &= kHePhyCap0Bw80 | kHePhyCap0Bw160;
   if (!(c.phy[0] & kHePhyCap0Bw80) || !wmiWidthAllows80(r.maxWidth)) return "width";
 
@@ -182,6 +181,57 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
     for (unsigned ss = 0; ss <= last; ++ss) ppet[ss] = heGet32(v + (40 + ss) * 4);
     const uint32_t n = wmiHeGenPpe(last, mask, ppet, c.ppe, sizeof c.ppe);
     if (!n) return "ppe";
+    c.ppeBytes = uint8_t(n);
+  }
+  c.seen = true;
+  r.caps = c;
+  return nullptr;
+}
+
+// Decodes 2.4 GHz HE capabilities from one WMI_TAG_MAC_PHY_CAPABILITIES TLV (ath12k/wmi.h:2751-2789).
+inline const char *wmiHeRadioCaps2g(HeRadio &r, const uint8_t *v, uint32_t bytes)
+{
+  if (!v || bytes < 25 * 4) return "short_he_2g";
+  r.hwMode = heGet32(v + 0 * 4);
+  r.pdevId = wmiMacPhyTargetPdev(v);
+  r.phyId = heGet32(v + 2 * 4);
+  r.flags = heGet32(v + 3 * 4);
+  r.bands = heGet32(v + 4 * 4);
+  r.maxWidth = heGet32(v + 6 * 4);
+  r.mac5 = heGet32(v + 10 * 4);
+  r.mcs = heGet32(v + 11 * 4);
+  r.txChains = heGet32(v + kMacPhyTxMask2g * 4);
+  r.rxChains = heGet32(v + kMacPhyRxMask2g * 4);
+  for (unsigned i = 0; i < 3; ++i) r.phy5[i] = heGet32(v + (22 + i) * 4);
+  if (bytes >= 51 * 4) r.mac5Ext = heGet32(v + 50 * 4);
+  r.macRange = {};
+
+  if (!(r.flags & (1u << 5))) return "no_ax_flag";
+  HeCaps c;
+  for (unsigned i = 0; i < 6; ++i) c.mac[i] = i < 4 ? v[10 * 4 + i] : uint8_t(r.mac5Ext >> (8 * (i - 4)));
+  for (unsigned i = 0; i < 11; ++i) c.phy[i] = v[22 * 4 + i];
+  c.mac[0] &= 0x01u;
+  c.mac[1] &= 0x0cu;
+  c.mac[2] &= ~0x30u;
+  c.mac[3] &= ~0x40u;
+  c.phy[0] &= kHePhyCap0Bw40_2g;
+  if (r.maxWidth < 1) c.phy[0] &= ~kHePhyCap0Bw40_2g;
+
+  const unsigned tx = unsigned(__builtin_popcount(r.txChains));
+  const unsigned rx = unsigned(__builtin_popcount(r.rxChains));
+  if (!tx || !rx || tx > 2 || rx > 2) return "chains";
+  c.rx[0] = wmiHeMcs(uint16_t(r.mcs), rx);
+  c.tx[0] = wmiHeMcs(uint16_t(r.mcs), tx);
+  if (c.rx[0] == 0xffff || c.tx[0] == 0xffff) return "mcs2g";
+
+  if (c.phy[6] & 0x80u) {
+    if (bytes < 30 * 4) return "short_ppe_2g";
+    const uint32_t last = heGet32(v + 28 * 4), mask = heGet32(v + 29 * 4);
+    if (last >= 8 || !mask || mask > 15 || bytes < (31 + last) * 4) return "ppe_2g";
+    uint32_t ppet[8] = {};
+    for (unsigned ss = 0; ss <= last; ++ss) ppet[ss] = heGet32(v + (30 + ss) * 4);
+    const uint32_t n = wmiHeGenPpe(last, mask, ppet, c.ppe, sizeof c.ppe);
+    if (!n) return "ppe_2g";
     c.ppeBytes = uint8_t(n);
   }
   c.seen = true;

@@ -4692,6 +4692,55 @@ static void testStockPreScanControls()
   }
 }
 
+static void testLongRsnScanEntry()
+{
+  uint8_t frame[160] = {};
+  frame[0] = 0x80;   // beacon
+  frame[4] = 0xff;
+  frame[10] = 0x02;
+  frame[15] = 0x11;
+  frame[16] = 0x02;
+  frame[21] = 0x11;
+  uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
+  frame[at++] = 0;
+  frame[at++] = 4;
+  std::memcpy(frame + at, "test", 4);
+  at += 4;
+  frame[at++] = 48;
+  frame[at++] = 70;
+  frame[at] = 1;
+  frame[at + 1] = 0;
+  at += 70;
+  ScanEntry entry;
+  bool isProbe = true;
+  CHECK(wmiParseBeacon(entry, frame, at, isProbe) && !isProbe);
+  CHECK(entry.rsnElementLength == 72 && entry.rsnElement[0] == 48 && entry.rsnElement[1] == 70);
+}
+
+static void testHe2gCaps()
+{
+  uint8_t row[60 * 4] = {};
+  wmiPut(row, 0, 1);         // hwMode
+  wmiPut(row, 2, 0);         // phyId
+  wmiPut(row, 3, 1u << 5);   // 11ax
+  wmiPut(row, 4, 1u);        // 2G
+  wmiPut(row, 6, 1u);        // 40 MHz max width 2G
+  wmiPut(row, 10, 0xffffffffu);
+  wmiPut(row, 11, 0xfffau);
+  wmiPut(row, 12, 0x3u);
+  wmiPut(row, 13, 0x3u);
+  wmiPut(row, 22, kHePhyCap0Bw40_2g);
+  wmiPut(row, 50, 0x0040u);   // mac[4] bit 0x40 (A-MSDU-in-AMPDU) in bits [7:0] of word 50
+  HeRadio r2;
+  CHECK(wmiHeRadioCaps2g(r2, row, sizeof row) == nullptr);
+  CHECK(r2.caps.seen && (r2.caps.phy[0] & kHePhyCap0Bw40_2g) && (r2.caps.mac[4] & 0x40u));
+  CHECK(r2.caps.rx[0] == 0xfffau && r2.caps.tx[0] == 0xfffau);
+  // 6 GHz channel frequency mapping
+  CHECK(dot11ChannelFreq(2, 5935) == 5935u);
+  CHECK(dot11ChannelFreq(1, 5955) == 5955u);
+  CHECK(dot11ChannelFreq(37, 6135) == 6135u);
+}
+
 int main()
 {
   testCodec();
@@ -4734,6 +4783,8 @@ int main()
   testOffice();
   testCountry();
   testScanCapacity();
+  testLongRsnScanEntry();
+  testHe2gCaps();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

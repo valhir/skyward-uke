@@ -818,6 +818,24 @@ void PianoWifi80211::refreshScanLocked()
       b.rsnxeLength = uint8_t(rsnxe->getLength() <= sizeof b.rsnxe ? rsnxe->getLength() : 0);
       memcpy(b.rsnxe, rsnxe->getBytesNoCopy(), b.rsnxeLength);
     }
+    if (OSData *htCap = OSDynamicCast(OSData, d->getObject("ht-cap"))) {
+      if (htCap->getLength() == sizeof b.htCap) {
+        memcpy(b.htCap, htCap->getBytesNoCopy(), sizeof b.htCap);
+        b.htCapSeen = true;
+      }
+    }
+    if (OSData *vhtCap = OSDynamicCast(OSData, d->getObject("vht-cap"))) {
+      if (vhtCap->getLength() == sizeof b.vhtCap) {
+        memcpy(b.vhtCap, vhtCap->getBytesNoCopy(), sizeof b.vhtCap);
+        b.vhtCapSeen = true;
+      }
+    }
+    if (OSData *heCap = OSDynamicCast(OSData, d->getObject("he-cap"))) {
+      if (heCap->getLength() >= 22 && heCap->getLength() <= sizeof b.heCap) {
+        b.heCapLength = uint8_t(heCap->getLength());
+        memcpy(b.heCap, heCap->getBytesNoCopy(), b.heCapLength);
+      }
+    }
     b.hidden = d->getObject("hidden") == kOSBooleanTrue;
     ++snap.count;
   }
@@ -1218,7 +1236,7 @@ void PianoWifi80211::applyMedium()
   if (!chosen || !fMedium11 || on11 == fMedium11On) return;
   fMedium11On = on11;
   setSelectedMedium(chosen);
-  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, fLinkUp ? kLinkSpeed : 0);
+  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, currentLinkSpeed());
   note80211("%s: the selected medium is %s (the family's SIOCGIFMEDIA answer follows it)", fIfName,
             on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
 }

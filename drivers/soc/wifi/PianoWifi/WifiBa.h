@@ -27,6 +27,7 @@
 namespace pianowifi {
 
 constexpr uint8_t kDot11Action = 0xd0;              // the management subtype "action"
+constexpr uint8_t kDot11FcProtected = 0x40;         // Frame Control Protected Frame bit
 constexpr uint8_t kBaCategory = 3;                  // block ack
 constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
 constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours
@@ -90,16 +91,24 @@ inline bool same(const uint8_t *a, const uint8_t *b)
 
 // A management frame: a block-ack action of the network's, addressed to us. Returns its action (kBaAddbaRequest with `req`
 // filled, kBaDelba with `del`, kBaAddbaResponse) or kBaNone; every field is checked against the frame's length.
+// When `allowProtected` is set (PMF/WPA3), protected action frames are accepted either with firmware-stripped headers (body at
+// offset 24) or with an intact 8-byte CCMP/GCMP IV header (ExtIV bit 0x20 at offset 27, body at offset 32).
 inline uint8_t baParse(const uint8_t *f, uint32_t length, const uint8_t *own, const uint8_t *bssid, BaRequest &req,
-                       BaDelbaInfo &del)
+                       BaDelbaInfo &del, bool allowProtected = false)
 {
   using namespace badetail;
   if (!f || !own || !bssid || length < kDot11HeaderBytes + 2) return kBaNone;
-  // PMF robust-action frame protection policy on Kiwi is handled separately; ignore protected frames for now.
-  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action || (f[1] & 0x40)) return kBaNone;
+  const bool protectedFrame = (f[1] & kDot11FcProtected) != 0;
+  if ((f[0] & (kDot11FcTypeMask | kDot11FcSubtypeMask)) != kDot11Action || (protectedFrame && !allowProtected))
+    return kBaNone;
   if (!same(f + 4, own) || !same(f + 10, bssid) || !same(f + 16, bssid)) return kBaNone;
-  const uint8_t *b = f + kDot11HeaderBytes;
-  const uint32_t n = length - kDot11HeaderBytes;
+  uint32_t bodyOff = kDot11HeaderBytes;
+  if (protectedFrame && f[bodyOff] != kBaCategory) {
+    if (length < kDot11HeaderBytes + 8 + 2 || !(f[kDot11HeaderBytes + 3] & 0x20u)) return kBaNone;
+    bodyOff += 8;
+  }
+  const uint8_t *b = f + bodyOff;
+  const uint32_t n = length - bodyOff;
   if (b[0] != kBaCategory) return kBaNone;
   switch (b[1]) {
   case kBaAddbaRequest: {
@@ -166,13 +175,14 @@ inline BaAnswer baDecide(const BaRequest &r, uint32_t mode, bool he = false)
 
 // Our ADDBA response: the request's dialog token, TID, policy and timeout; the status; the window and A-MSDU bit we accept.
 inline uint32_t baBuildResponse(uint8_t *f, uint32_t capacity, const uint8_t *own, const uint8_t *bssid, uint16_t seq,
-                                const BaRequest &r, const BaAnswer &a)
+                                const BaRequest &r, const BaAnswer &a, bool protect = false)
 {
   using namespace badetail;
   const uint32_t bytes = kDot11HeaderBytes + kBaResponseBody;
   if (!f || capacity < bytes || !own || !bssid) return 0;
   for (uint32_t i = 0; i < bytes; ++i) f[i] = 0;
   f[0] = kDot11Action;
+  f[1] = protect ? kDot11FcProtected : 0;
   for (unsigned i = 0; i < 6; ++i) {
     f[4 + i] = bssid[i];
     f[10 + i] = own[i];

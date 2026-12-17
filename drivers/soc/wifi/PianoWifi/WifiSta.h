@@ -71,7 +71,7 @@ constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFl
 // radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
 // "transmission on a passive or radar channel is blocked" from "our frame is wrong everywhere".
 enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
-constexpr unsigned kStaCandidatesMax = 6;
+constexpr unsigned kStaCandidatesMax = 12;
 
 inline const char *staClassName(uint32_t c)
 {
@@ -192,7 +192,7 @@ struct StaOptions {
   uint32_t frameWaitMs = kAssocFrameWaitMs, frameTries = kAssocFrameTries;
   uint32_t holdMs = kAssocHoldMs;      // associated: how long the watch runs; 0: until the owner stops it
   uint32_t rescans = 3, scanWaitMs = kScanWaitMsDefault;
-  uint32_t maxCandidates = 4;          // how many access points of the name are tried, one after another (bit 10)
+  uint32_t maxCandidates = 8;          // how many access points of the name are tried, one after another (bit 10)
   uint32_t paceMs = 20;                // between the many small commands of 704 and 707
   uint32_t authDelayMs = 0;            // optional observation period after a successful VDEV start
   int32_t minRssi5 = -82;              // a 5 GHz access point weaker than this loses to a stronger 2.4 GHz one
@@ -216,6 +216,7 @@ struct StaEnv {
   const ScanList *scan = nullptr;
   const RegDomain *reg = nullptr;
   const HeRadio *heRadio = nullptr;
+  const HeRadio *heRadio2g = nullptr;
   bool svc11ax = false;
   bool svcAggrFlag = false;
   const ChanList *chanList = nullptr;
@@ -264,7 +265,7 @@ struct Sta {
   bool nextCandidate = false;           // the teardown running is between two candidates: the next one follows it
   uint8_t bssid[6] = {};
   bool rsn = false, pmf = false, pmfRequired = false, sae = false, saeH2e = false;
-  uint8_t groupCipher = 0, pairwise = 0, akm = 0;
+  uint8_t groupCipher = 0, pairwise = 0, akm = 0, groupMgmtCipher = 0;
   // the outbox: one command waiting to be sent, and what it is
   uint8_t out[kStaOutBytes] = {};
   uint32_t outLength = 0;
@@ -481,14 +482,23 @@ inline bool securityFits(Sta &s)
   s.pmfRequired = false;
   s.sae = false;
   s.saeH2e = false;
+  s.groupMgmtCipher = 0;
   if (s.security == 0) {   // open
     s.rsn = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip) return false;
-  const bool bipOk = sec.groupMgmtCipher == 0 || sec.groupMgmtCipher == kRsnCipherBip;
+  const uint8_t chosenPairwise = (sec.pairwise & (1u << kRsnCipherCcmp))   ? kRsnCipherCcmp
+                               : (sec.pairwise & (1u << kRsnCipherGcmp))   ? kRsnCipherGcmp
+                               : (sec.pairwise & (1u << kRsnCipherGcmp256)) ? kRsnCipherGcmp256
+                                                                            : 0;
+  if (!chosenPairwise) return false;
+  if (sec.groupCipher != kRsnCipherCcmp && sec.groupCipher != kRsnCipherTkip && sec.groupCipher != kRsnCipherGcmp &&
+      sec.groupCipher != kRsnCipherGcmp256)
+    return false;
+  const bool bipOk = sec.groupMgmtCipher == 0 || sec.groupMgmtCipher == kRsnCipherBip ||
+                     sec.groupMgmtCipher == kRsnCipherBipGmac128 || sec.groupMgmtCipher == kRsnCipherBipGmac256;
+  const uint8_t chosenMgmt = sec.groupMgmtCipher ? sec.groupMgmtCipher : kRsnCipherBip;
   if (s.security == 2) {   // WPA3-SAE (always PMF capable, H2E when RSNXE bit 5 is advertised)
     if (!(sec.akm & (1u << kRsnAkmSae)) || !(sec.rsnCaps & kRsnCapMfpCapable) || !bipOk) return false;
     s.rsn = true;
@@ -497,8 +507,9 @@ inline bool securityFits(Sta &s)
     s.sae = true;
     s.saeH2e = (sec.rsnxeCap & kRsnxeCapSaeH2e) != 0;
     s.groupCipher = sec.groupCipher;
-    s.pairwise = kRsnCipherCcmp;
+    s.pairwise = chosenPairwise;
     s.akm = kRsnAkmSae;
+    s.groupMgmtCipher = chosenMgmt;
     return true;
   }
   bool usePmf = false;
@@ -522,8 +533,9 @@ inline bool securityFits(Sta &s)
   s.pmf = usePmf;
   s.pmfRequired = usePmf && (sec.rsnCaps & kRsnCapMfpRequired) != 0;
   s.groupCipher = sec.groupCipher;
-  s.pairwise = kRsnCipherCcmp;
+  s.pairwise = chosenPairwise;
   s.akm = chosenAkm;
+  s.groupMgmtCipher = usePmf ? chosenMgmt : 0;
   return true;
 }
 
@@ -637,6 +649,7 @@ inline bool postAssoc(Sta &s)
   r.groupCipher = s.groupCipher;
   r.pairwise = s.pairwise;
   r.akm = s.akm;
+  r.groupMgmtCipher = s.groupMgmtCipher ? s.groupMgmtCipher : kRsnCipherBip;
   r.maxPowerDbm = int8_t(s.choice.powerDbm);
   // the supported channels of the spectrum-management pair: the 5 GHz sub-band the network is in, four channels of 20 MHz
   r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
@@ -732,7 +745,8 @@ inline bool postVdevStart(Sta &s)
   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
   const uint32_t nss = s.options.vdevNss.forBand(s.choice.band5);
   s.phy = phyChoose(s.choice.net, s.options.phy, nss, s.choice.band5, s.choice.freq,
-                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
+                    s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0,
+                    s.env.heRadio2g);
   VdevStart v;
   v.vdevId = s.options.vdevId;
   v.freq = s.choice.freq;

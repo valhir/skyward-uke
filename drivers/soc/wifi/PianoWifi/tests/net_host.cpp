@@ -138,6 +138,30 @@ int main()
     bad = ig; bad.cipher = kRsnCipherCcmp; CHECK(refused(bad));
     bad = ig; bad.key_len = 32; CHECK(refused(bad));
     bad = ig; bad.group = 3; CHECK(refused(bad));
+    // GCMP-128 (16 B), GCMP-256 (32 B) pairwise/group, and BIP-GMAC-128 (16 B) / BIP-GMAC-256 (32 B) IGTK
+    piano_wifi_8021x_key gcmp = k;
+    gcmp.cipher = kRsnCipherGcmp;
+    m = message(PIANO_WIFI_8021X_KEY, 11, gcmp);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    gcmp.cipher = kRsnCipherGcmp256;
+    CHECK(refused(gcmp));   // GCMP-256 requires 32-byte key
+    gcmp.key_len = 32;
+    m = message(PIANO_WIFI_8021X_KEY, 12, gcmp);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    gcmp.group = PIANO_WIFI_KEY_GTK;
+    gcmp.index = 1;
+    m = message(PIANO_WIFI_8021X_KEY, 13, gcmp);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    piano_wifi_8021x_key gmac = ig;
+    gmac.cipher = kRsnCipherBipGmac128;
+    m = message(PIANO_WIFI_8021X_KEY, 14, gmac);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    gmac.cipher = kRsnCipherBipGmac256;
+    CHECK(refused(gmac));   // BIP-GMAC-256 requires 32-byte key
+    gmac.key_len = 32;
+    m = message(PIANO_WIFI_8021X_KEY, 15, gmac);
+    CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqKey);
+    bad = gmac; bad.cipher = 99; CHECK(refused(bad));
     m.push_back(0);   // one byte too many
     m[2] = uint8_t(m.size());
     CHECK(netParseRequest(m.data(), uint32_t(m.size())).kind == kNetReqNone);
@@ -177,6 +201,10 @@ int main()
           pmfRsn[21] == 0 && pmfRsn[22] == 0 && pmfRsn[23] == 0 && pmfRsn[27] == kRsnCipherBip);
     CHECK(dot11BuildRsnElement(dot11Pmf, sizeof dot11Pmf, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPskSha256, true) == 28);
     CHECK(std::memcmp(pmfRsn, dot11Pmf, 28) == 0);
+    uint8_t gmacRsn[32] = {};
+    CHECK(netRsnElement(gmacRsn, sizeof gmacRsn, kRsnCipherGcmp256, kRsnCipherGcmp256, kRsnAkmSae, true, true,
+                        kRsnCipherBipGmac256) == 28 &&
+          gmacRsn[7] == kRsnCipherGcmp256 && gmacRsn[13] == kRsnCipherGcmp256 && gmacRsn[27] == kRsnCipherBipGmac256);
     CHECK(netRsnElement(pmfRsn, 27, kRsnCipherCcmp, kRsnCipherCcmp, kRsnAkmPskSha256, true) == 0);
     uint8_t m[PIANO_WIFI_8021X_MSG_MAX];
     const uint32_t n = netBuildLink(m, sizeof m, 11, l);

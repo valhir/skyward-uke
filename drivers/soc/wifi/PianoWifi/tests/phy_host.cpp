@@ -85,6 +85,32 @@ int main()
     for (int i = 3; i < 13; ++i) empty.htCap[i] = 0;
     const PhyChoice ec = phyChoose(empty, kPhyHt, 2, true, 5180);
     CHECK(ec.htRateCount == 8 && ec.nss == 1);
+    // 2.4 GHz HE20 and HE40 when firmware advertises 2.4 GHz HE capabilities
+    ScanEntry gHe = ap;
+    gHe.channel = 6;
+    gHe.freq = 2437;
+    gHe.htPrimary = 6;
+    gHe.htOp[0] = 6;
+    gHe.htOp[1] = 0x00;   // 20 MHz
+    gHe.he.seen = true;
+    gHe.he.phy[0] = kHePhyCap0Bw40_2g;
+    gHe.he.rx[0] = 0xfffau;
+    gHe.he.tx[0] = 0xfffau;
+    gHe.heOp.seen = true;
+    gHe.heOp.basic = 0xfffcu;
+    HeRadio r2g;
+    r2g.caps.seen = true;
+    r2g.caps.phy[0] = kHePhyCap0Bw40_2g;
+    r2g.caps.rx[0] = 0xfffau;
+    r2g.caps.tx[0] = 0xfffau;
+    r2g.halRange = {2402, 2482};
+    const PhyChoice he20g = phyChoose(gHe, kPhyHe, 2, false, 2437, nullptr, true, nullptr, true, &r2g);
+    CHECK(he20g.kind == kPhyHe && he20g.phyMode == kWmiModeHe20G && !he20g.bw40 && he20g.nss == 2);
+    CHECK(phyMetrics(he20g, gHe).rateMbps == 287u);
+    gHe.htOp[1] = 0x05;   // secondary above, 40 MHz permitted
+    const PhyChoice he40g = phyChoose(gHe, kPhyHe, 2, false, 2437, nullptr, true, nullptr, true, &r2g);
+    CHECK(he40g.kind == kPhyHe && he40g.phyMode == kWmiModeHe40G && he40g.bw40 && he40g.centerFreq == 2447);
+    CHECK(phyMetrics(he40g, gHe).rateMbps == 574u);
   }
   // ---- the association request: the three elements, in order after RSN
   {

@@ -27,7 +27,7 @@ struct piano_wifi_profile {
   uint32_t magic, version, flags;
   uint8_t security;       // PianoWifiSec*
   uint8_t ssid_len;       // 1..32
-  uint8_t psk_len;        // 0 for an open network; 8..63 for a passphrase, 64 for a key in hex
+  uint8_t psk_len;        // 0 for an open network; 8..63 or 64 hex for WPA2-PSK; 1..64 UTF-8 for WPA3-SAE
   uint8_t reserved;
   uint8_t ssid[32];
   uint8_t bssid[6];       // with PianoWifiProfileBssid: the access point to prefer
@@ -60,8 +60,8 @@ static inline int piano_wifi_profile_stamp_same(const struct piano_wifi_profile_
 }
 
 // What is wrong with a profile, or 0. The checks are the ones a supplicant makes: a name of 1 to 32 bytes, a passphrase of 8
-// to 63 printable characters or 64 hex digits for WPA2-PSK and none for an open network, an address of the station that is
-// locally administered and not a group address. Nothing else of the profile is looked at.
+// to 63 printable characters or 64 hex digits for WPA2-PSK, 1 to 64 non-control UTF-8 bytes for WPA3-SAE, and none for an open
+// network, an address of the station that is locally administered and not a group address. Nothing else of the profile is looked at.
 static inline const char *piano_wifi_profile_problem(const struct piano_wifi_profile *p, uint32_t size)
 {
   uint32_t i;
@@ -82,9 +82,9 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
         if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
     }
   } else if (p->security == PianoWifiSecWpa3Sae) {
-    if (p->psk_len < 1 || p->psk_len > 63) return "a passphrase that is not 1 to 63 characters";
+    if (p->psk_len < 1 || p->psk_len > 64) return "a passphrase that is not 1 to 64 bytes";
     for (i = 0; i < p->psk_len; ++i)
-      if (p->psk[i] < 0x20 || p->psk[i] > 0x7e) return "a passphrase with a character that is not printable ASCII";
+      if (p->psk[i] < 0x20 || p->psk[i] == 0x7f) return "a passphrase with a control character";
   } else {
     return "an unknown security kind";
   }

@@ -99,15 +99,19 @@ inline NetRequest netParseRequest(const uint8_t *m, uint32_t length)
     if (bodyLength != sizeof(piano_wifi_8021x_key)) break;
     copy(reinterpret_cast<uint8_t *>(&r.key), body, sizeof r.key);
     r.generation = r.key.generation;
-    const bool ccmp = r.key.cipher == kRsnCipherCcmp, tkip = r.key.cipher == kRsnCipherTkip,
-               bip = r.key.cipher == kRsnCipherBip;
+    const uint8_t c = r.key.cipher;
+    const uint16_t len = r.key.key_len;
+    const bool ccmp = c == kRsnCipherCcmp, tkip = c == kRsnCipherTkip, gcmp = c == kRsnCipherGcmp,
+               gcmp256 = c == kRsnCipherGcmp256;
+    const bool igtkOk = (c == kRsnCipherBip && len == 16) || (c == kRsnCipherBipGmac128 && len == 16) ||
+                        (c == kRsnCipherBipGmac256 && len == 32);
     if (r.key.group == PIANO_WIFI_KEY_PAIRWISE) {
-      if (!ccmp || r.key.key_len != 16 || r.key.index != 0) break;
+      if (!(((ccmp || gcmp) && len == 16) || (gcmp256 && len == 32)) || r.key.index != 0) break;
     } else if (r.key.group == PIANO_WIFI_KEY_GTK) {
-      if (!((ccmp && r.key.key_len == 16) || (tkip && r.key.key_len == 32))) break;
+      if (!(((ccmp || gcmp) && len == 16) || ((tkip || gcmp256) && len == 32))) break;
       if (r.key.index < 1 || r.key.index > 3) break;
     } else if (r.key.group == PIANO_WIFI_KEY_IGTK) {
-      if (!bip || r.key.key_len != 16 || (r.key.index != 4 && r.key.index != 5)) break;
+      if (!igtkOk || (r.key.index != 4 && r.key.index != 5)) break;
     } else {
       break;
     }
@@ -230,9 +234,9 @@ inline uint32_t netBuildResult(uint8_t *m, uint32_t capacity, uint32_t seq, uint
 // ------------------------------------------------------------------------------------------------ EAPOL frames
 // Our RSN element as the association request carries it (delegates to dot11BuildRsnElement): 22 bytes, or 28 with PMF.
 inline uint32_t netRsnElement(uint8_t *out, uint32_t capacity, uint8_t group, uint8_t pairwise, uint8_t akm, bool pmf = false,
-                              bool mfpr = false)
+                              bool mfpr = false, uint8_t groupMgmtCipher = kRsnCipherBip)
 {
-  return dot11BuildRsnElement(out, capacity, group, pairwise, akm, pmf, mfpr);
+  return dot11BuildRsnElement(out, capacity, group, pairwise, akm, pmf, mfpr, groupMgmtCipher);
 }
 
 // An EAPOL PDU into an Ethernet frame: to the access point, from the station, type 0x888e.

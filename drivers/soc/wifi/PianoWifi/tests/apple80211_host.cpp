@@ -612,15 +612,37 @@ int main()
       a = r.associate();
       CHECK(a.error == 0 && a.associationProfileData.security == PianoWifiSecWpa2Psk);
     }
-    for (uint32_t f : {0x1000u, 0x2000u}) {
+    for (uint32_t f : {0x1000u, 0x2000u, 0x1008u, 0x2008u, 0x1400u}) {
       r.wpaFlags = f;
       a = r.associate(sizeof(AssociateRequest27), 10, 1);
       CHECK(a.error == 0 && a.associationProfileData.security == PianoWifiSecWpa3Sae &&
             a.associationProfileData.psk_len == 1);
+      a = r.associate(sizeof(AssociateRequest27), 10, 64);
+      CHECK(a.error == 0 && a.associationProfileData.security == PianoWifiSecWpa3Sae &&
+            a.associationProfileData.psk_len == 64);
       a = r.associate(sizeof(AssociateRequest27), 6, 32);   // WPA3-SAE must not take raw 32-byte PMK
       CHECK(a.error == kErrInval && a.associationProblem == kAssociateProblemCipher);
     }
-    r.wpaFlags = 0x00; CHECK(r.associate().error != 0);   // a keyed request without an upper-auth bit is refused
+    // UTF-8 passphrase accepted for WPA3-SAE
+    r.wpaFlags = 0x1000u;
+    std::memset(r.user.mem.data(), 0, sizeof(AssociateRequest27));
+    r.put32(0, 1);
+    r.put16(4, 2);
+    r.put32(8, 1);
+    r.put32(0x0c, 0x1000u);
+    r.put32(0x10, 4);
+    std::memcpy(r.user.mem.data() + 0x14, "test", 4);
+    r.put32(0x10 + 0x2c, 1);
+    r.put32(0x10 + 0x30, 6);
+    r.put32(0x10 + 0x34, 10);
+    std::memcpy(r.user.mem.data() + 0x10 + 0x3c, "\xe5\xaf\x86\xe7\xa0\x81", 6);
+    a = r.ask(true, kAssociate, sizeof(AssociateRequest27));
+    CHECK(a.error == 0 && a.associationProfile && a.associationProfileData.security == PianoWifiSecWpa3Sae &&
+          a.associationProfileData.psk_len == 6);
+    for (uint32_t badFlag : {0x00u, 0x1001u, 0x8000u}) {
+      r.wpaFlags = badFlag;
+      CHECK(r.associate().error == kErrInval && r.associate().associationProblem == kAssociateProblemAuth);
+    }
     r.wpaFlags = 0x08;
     a = r.associate(sizeof(AssociateRequestLegacy), 10, 8);
     CHECK(a.error == 0 && a.associationProfile && a.associationLayout == 592 && a.associationProfileData.psk_len == 8);
@@ -878,6 +900,31 @@ int main()
     b.rsn[1] = 200;   // a length the element does not have: left out
     uint8_t big[400];
     CHECK(buildElements(b, big, sizeof big) == 34 + 10 + 3 + 6);
+    // RSN IE > 64 B (e.g. 72 B total = id + 70-byte body) is preserved cleanly (5 GHz: SSID 9 + rates 10 + ext 6 + RSN 72)
+    Bss longRsn = network(4, "longrsn", 5180, -55, true);
+    longRsn.rsnLength = 72;
+    longRsn.rsn[0] = 48;
+    longRsn.rsn[1] = 70;
+    for (uint32_t i = 2; i < 72; ++i) longRsn.rsn[i] = uint8_t(i);
+    CHECK(buildElements(longRsn, big, sizeof big) == 9 + 10 + 6 + 72);
+    // HT (45), VHT (191), and HE (255 ext 35) IEs emitted in scan results for macOS menu
+    Bss capBss = network(5, "wifi6ap", 5180, -45, true);
+    capBss.htCapSeen = capBss.vhtCapSeen = true;
+    capBss.htCap[0] = 0xef;
+    capBss.vhtCap[0] = 0x91;
+    capBss.heCapLength = 22;
+    capBss.heCap[0] = 35;
+    const uint32_t baseLen = 9 + 10 + 6 + 22;
+    const uint32_t withCapsLen = buildElements(capBss, big, sizeof big);
+    CHECK(withCapsLen == baseLen + 28 + 14 + 24);
+    CHECK(big[baseLen] == 45 && big[baseLen + 1] == 26 && big[baseLen + 2] == 0xef);
+    CHECK(big[baseLen + 28] == 191 && big[baseLen + 28 + 1] == 12 && big[baseLen + 28 + 2] == 0x91);
+    CHECK(big[baseLen + 42] == 255 && big[baseLen + 42 + 1] == 22 && big[baseLen + 42 + 2] == 35);
+    // 6 GHz channel number & flag helpers
+    CHECK(channelOfFreq(5935) == 2 && channelOfFreq(5955) == 1 && channelOfFreq(6135) == 37);
+    Channel ch6;
+    fillChannel(ch6, 6135, 0, 160);
+    CHECK(ch6.channel == 37 && ch6.flags == (kChan160MHz | kChan6GHz));
   }
 
   // ---- the log's table: a kind once, its repeats not, a full table counted
@@ -892,11 +939,11 @@ int main()
 
   // ---- the front end's memory: three fixed allocations at its start (the state, the scratch buffer, the kind table), none per
   // request (the handler has no allocator: every answer is built in the scratch buffer). wm3's boot failed for kernel memory
-  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 32 KiB for the whole boot, whatever airportd asks
-  // (the scan snapshot of kScanEntriesMax networks is most of it).
+  // (decmpfs ENOMEM); this bounds what PianoWifi80211 can have taken: under 64 KiB for the whole boot, whatever airportd asks
+  // (the scan snapshot of kScanEntriesMax networks with 128 B RSN + HT/VHT/HE capability IEs is most of it).
   {
     const size_t total = sizeof(State) + kScratchBytes + sizeof(Seen);
-    CHECK(total < 32 * 1024);
+    CHECK(total < 64 * 1024);
     Rig r;
     r.st.scan.bss[0] = network(1, "a", 2412, -50, false);
     r.st.scan.count = 1;

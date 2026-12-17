@@ -60,7 +60,18 @@ int main()
   CHECK(baParse(f, n, other, kAp, r, d) == kBaNone);      // not to us
   CHECK(baParse(f, n, kOwn, other, r, d) == kBaNone);     // not the network's
   f[1] = 0x40;
-  CHECK(baParse(f, n, kOwn, kAp, r, d) == kBaNone);       // protected: not read
+  CHECK(baParse(f, n, kOwn, kAp, r, d) == kBaNone);       // protected: ignored when PMF is off
+  CHECK(baParse(f, n, kOwn, kAp, r, d, true) == kBaAddbaRequest);   // accepted when PMF is active (stripped header)
+  CHECK(r.dialog == 7 && r.tid == 0 && r.window == 64 && r.amsdu && r.immediate && r.ssn == 0x123);
+  // intact 8-byte CCMP/GCMP IV header (ExtIV 0x20 at f[27], category 3 at f[32])
+  uint8_t ivf[64] = {};
+  std::memcpy(ivf, f, 24);
+  ivf[27] = 0x20;
+  std::memcpy(ivf + 32, f + 24, 9);
+  BaRequest rIv;
+  CHECK(baParse(ivf, 24 + 8 + 9, kOwn, kAp, rIv, d, true) == kBaAddbaRequest);
+  CHECK(rIv.dialog == 7 && rIv.tid == 0 && rIv.window == 64 && rIv.ssn == 0x123);
+  CHECK(baParse(ivf, 24 + 8 + 8, kOwn, kAp, rIv, d, true) == kBaNone);
   f[1] = 0;
   f[24] = 4;
   CHECK(baParse(f, n, kOwn, kAp, r, d) == kBaNone);       // another category
@@ -121,6 +132,8 @@ int main()
   n = baBuildResponse(resp, sizeof resp, kOwn, kAp, 78, r, a);
   CHECK(n == 33 && uint32_t(resp[27] | resp[28] << 8) == 37 && ((uint32_t(resp[29] | resp[30] << 8) >> 6) & 0x3ff) == 0);
   CHECK(baBuildResponse(resp, 32, kOwn, kAp, 1, r, a) == 0);
+  // PMF protected response sets Frame Control Protected bit (0x40)
+  CHECK(baBuildResponse(resp, sizeof resp, kOwn, kAp, 79, r, a, true) == 33 && resp[1] == kDot11FcProtected);
 
   // ---- a DELBA of the access point (the originator) for TID 0, reason 37 (the peer's end of the agreement)
   std::memset(f, 0, sizeof f);

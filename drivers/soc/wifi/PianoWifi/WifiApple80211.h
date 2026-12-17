@@ -251,7 +251,7 @@ constexpr uint32_t kPhySupported = kPhyAuto | kPhy11a | kPhy11b | kPhy11g | kPhy
 // Channel flags (27.3 ChanSpecConvToApple80211Channel): width, band, 40 MHz extension direction, and active scan bit.
 enum : uint32_t {
   kChan20MHz = 0x2, kChan40MHz = 0x4, kChan2GHz = 0x8, kChan5GHz = 0x10,
-  kChanActive = 0x80, kChanExtAbv = 0x200, kChan80MHz = 0x400, kChan160MHz = 0x800,
+  kChanActive = 0x80, kChanExtAbv = 0x200, kChan80MHz = 0x400, kChan160MHz = 0x800, kChan6GHz = 0x2000,
 };
 // Card capabilities, the bit numbers of the bitmap: AES, AES-CCM, power management, short slot, short preamble, WPA2, short
 // guard interval at 20 MHz, TSN — sheng's set (what this station does: WPA2-PSK with CCMP, power save, 11n). 27.3 (host analysis
@@ -393,10 +393,16 @@ struct Bss {
   uint16_t beaconInterval = 0;   // TU (0: 100)
   uint8_t rates[16] = {};        // as the frame carried them (bit 7: basic), 500 kb/s units
   uint8_t rateCount = 0;
-  uint8_t rsn[64] = {};          // the RSN element whole (48, length, body)
+  uint8_t rsn[128] = {};         // the RSN element whole (48, length, body)
   uint8_t rsnLength = 0;
   uint8_t rsnxe[16] = {};        // the RSNXE whole (244, length, body)
   uint8_t rsnxeLength = 0;
+  uint8_t htCap[26] = {};
+  bool htCapSeen = false;
+  uint8_t vhtCap[12] = {};
+  bool vhtCapSeen = false;
+  uint8_t heCap[40] = {};        // HE Capabilities IE body starting at Extension ID (35)
+  uint8_t heCapLength = 0;
 };
 
 struct ScanSnapshot {
@@ -428,6 +434,8 @@ inline uint32_t channelOfFreq(uint32_t mhz)
   if (mhz == 2484) return 14;
   if (mhz >= 2412 && mhz < 2484) return (mhz - 2407) / 5;
   if (mhz >= 5000 && mhz < 5900) return (mhz - 5000) / 5;
+  if (mhz == 5935) return 2;
+  if (mhz >= 5955 && mhz <= 7115) return (mhz - 5950) / 5;
   return 0;
 }
 
@@ -439,7 +447,7 @@ inline void fillChannel(Channel &c, uint32_t mhz, uint32_t channel, uint32_t ban
   if (bandwidthMhz == 160) widthFlag = kChan160MHz;
   else if (bandwidthMhz == 80) widthFlag = kChan80MHz;
   else if (bandwidthMhz == 40) widthFlag = kChan40MHz | (ht40Above ? kChanExtAbv : 0u);
-  c.flags = widthFlag | (mhz >= 4900 ? kChan5GHz : kChan2GHz);
+  c.flags = widthFlag | (mhz >= 5925 ? kChan6GHz : mhz >= 4900 ? kChan5GHz : kChan2GHz);
 }
 
 // The elements of a scan result, rebuilt from what the list keeps (the list does not keep the frame's elements): SSID (0), the
@@ -469,6 +477,9 @@ inline uint32_t buildElements(const Bss &b, uint8_t *out, uint32_t capacity)
       n + b.rsnxe[1] + 2u <= capacity) {
     for (uint32_t i = 0; i < uint32_t(b.rsnxe[1]) + 2; ++i) out[n++] = b.rsnxe[i];
   }
+  if (b.htCapSeen) put(45, b.htCap, sizeof b.htCap);
+  if (b.vhtCapSeen) put(191, b.vhtCap, sizeof b.vhtCap);
+  if (b.heCapLength >= 22 && b.heCapLength <= sizeof b.heCap && b.heCap[0] == 35) put(255, b.heCap, b.heCapLength);
   return n;
 }
 
@@ -870,15 +881,15 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
     wipe(&wire, sizeof wire);
     return false;
   }
-  // Associate2's selector is open-system (1); the upper word is the upper
-  // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08/0x0400
-  // (0x08 confirmed on a real 27.3 menu join), SAE 0x1000 / 0x2000 (confirmed
-  // in 27.3 Apple80211Associate2), and the 0x10 / 0x40 / 0x0800 host encodings.
+  // Associate2's selector is open-system (1); the upper word is a bitmask of
+  // upper authentication bits (transition-mode APs may set both WPA2 and SAE bits).
+  constexpr uint32_t kAuthMaskWpa2 = 0x02u | 0x08u | 0x10u | 0x40u | 0x0400u | 0x0800u;
+  constexpr uint32_t kAuthMaskWpa3 = 0x1000u | 0x2000u;
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
-  const bool wpa2Flags =
-      flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400 || flags == 0x0800;
-  const bool wpa3Flags = flags == 0x1000 || flags == 0x2000;
+  const bool unknownFlags = (flags & ~(kAuthMaskWpa2 | kAuthMaskWpa3)) != 0;
+  const bool wpa3Flags = !unknownFlags && (flags & kAuthMaskWpa3) != 0;
+  const bool wpa2Flags = !unknownFlags && !wpa3Flags && (flags & kAuthMaskWpa2) != 0;
   if (selector != 1 || (network->key_length ? !(wpa2Flags || wpa3Flags) : flags != 0)) {
     associateProblem(a, kAssociateProblemAuth, layout);
     wipe(&wire, sizeof wire);
@@ -896,7 +907,7 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   }
   if (network->key_length) {
     const bool cipherOk = wpa3Flags
-                              ? (network->key_cipher == 10 && network->key_length >= 1 && network->key_length <= 63)
+                              ? (network->key_cipher == 10 && network->key_length >= 1 && network->key_length <= 64)
                               : ((network->key_cipher == 6 && network->key_length == 32) ||
                                  (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63));
     if (!cipherOk) {
