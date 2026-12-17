@@ -12,6 +12,7 @@ patches = [
     "userland/native-metal-v2/patches/0004-muyu-ubwc4-scanout-support.patch",
     "userland/native-metal-v2/patches/0005-a735-unlock-gmem-vsc-msaa-ubwc.patch",
     "userland/native-metal-v2/patches/0006-muyu-ubwc-sysctl-machdep.patch",
+    "userland/native-metal-v2/patches/0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch",
 ]
 
 [nativemetal_reference]
