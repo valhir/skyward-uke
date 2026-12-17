@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Stage NativeAdrenoMetal.bundle (and optional helper binaries) into scratch-data.img + trustcache without sudo."""
+"""Stage NativeAdrenoMetalV2.bundle (and optional helper binaries) into scratch-data.img + trustcache without sudo."""
 import argparse
 import hashlib
 import os

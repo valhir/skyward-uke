@@ -210,7 +210,7 @@ next_action = ["Continue the offline receive-path comparison in wifi_wcn7850_off
 [[area]]
 id = "wifi_wcn7850_offline_rx_handoff"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local boot52-offline kernel collection and host test outputs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local boot52-offline kernel collection and host test outputs"]
 findings = [
   "Level 7 now continues polling an already programmed data path after scan handoff. It discards payloads and returns buffers. Level 8 retains exclusive delivery. No HTT message formats or RX filters changed.",
   "The host model covered concurrent WMI and data events, ring wrap, deferred refill, bounded work, unknown addresses, teardown and Level 8 isolation. All 14 host suites and sanitized WMI and DP tests passed. The local kernel collection linked both Wi-Fi drivers.",
@@ -221,7 +221,7 @@ next_action = ["Continue the RX selection and buffer routing comparison in wifi_
 [[area]]
 id = "wifi_wcn7850_kiwi_rx_layout"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-rx-offline kernel collection and host test outputs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-rx-offline kernel collection and host test outputs"]
 findings = [
   "Static Kiwi BE selection uses packet offset 272 unless cds_get_conparam returns 4, which selects 400. Both branches clear the header offset. The port defaults to packet offset 400 and header offset 272. The runtime branch on the tablet remains unconfirmed.",
   "The stock BE branch gives W5 0x00200000 and the port uses 0x01240000. Only the verified portion of the stock selection was modeled. No new HTT command was enabled.",
@@ -232,7 +232,7 @@ next_action = ["Continue the HTT comparison in wifi_wcn7850_kiwi_htt_defaults."]
 [[area]]
 id = "wifi_wcn7850_kiwi_htt_defaults"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-offline kernel collection and host tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-offline kernel collection and host tests"]
 findings = [
   "The stock metadata table and cfg_parse initialization give dp_pdev_lmac_ring=0, mon_drop_thresh=32 and dp_rx_buffer_size=2048. These are compiled defaults. Runtime overrides and HAL ring flags on the tablet remain unknown.",
   "With HAL flag bit 3 clear and these defaults, RX selection W0 is 0x0c00010c or 0x0c00020c, W1 is 2048 and W11 is 32. QDF control-area clearing does not establish the contents of SRNG W13 or the untouched RX extension words.",
@@ -243,7 +243,7 @@ next_action = ["Continue with wifi_wcn7850_kiwi_rx_ownership for receive routing
 [[area]]
 id = "wifi_wcn7850_kiwi_rx_ownership"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-rbm-offline kernel collection and test outputs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-rbm-offline kernel collection and test outputs"]
 findings = [
   "The stock BE receive pool sets return manager 6. A sanity branch accepts 6 and 8. All three Boot 51 retries used manager 4. The Kiwi four-destination branch computes IX2 and IX3 as 0x73217321, while the port routes to one ring. Actual stock routing at runtime remains unknown.",
   "A synthetic duplicate completion while waiting for refill space was delivered again in the original code. The port now claims each buffer before delivery, records the observed manager and ignores duplicates until repost. Both manager configurations passed handoff replay. All 14 host suites, sanitized WMI and DP runs, and the local collection build passed.",
@@ -254,7 +254,7 @@ next_action = ["Continue the receive and pre-start comparison in wifi_wcn7850_ki
 [[area]]
 id = "wifi_wcn7850_kiwi_reo_poll"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-offline kernel collection and host tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-offline kernel collection and host tests"]
 findings = [
   "The original poller missed frames placed on the fourth programmed destination ring in both direct and shadow register simulations. All four programmed rings now share a 64-entry RX budget. Each active ring publishes its own tail and all rings use a common deferred refill queue. Hardware steering and RBM defaults are unchanged.",
   "Stock service index 0xa0 maps to wire bit 173 for NSS/chain setup. Index 0xf6 maps to wire bit 292 for aggregation flag 0x40. Diagnostics distinguish unavailable bitmap data from a cleared bit. No new WMI command is sent. Stock compiled TX/RX aggregation defaults are 1024/256 and the AMSDU count default is zero. Runtime overrides remain unknown.",
@@ -265,7 +265,7 @@ next_action = ["Continue the first-join comparison in wifi_wcn7850_kiwi_join_syn
 [[area]]
 id = "wifi_wcn7850_kiwi_join_sync"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-join-offline kernel collection and host tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-join-offline kernel collection and host tests"]
 findings = [
   "The stock join path has beacon and probe-response callbacks, paired timer cleanup on success and timeout, and result dispatch through 0x3ed. Separate direct confirmation paths exist. The eight per-band chain and NSS fields default to 0x02492492 before hardware and coexistence limits.",
   "The Level 7 exact-target diagnostic now waits for a matching management event after VDEV start. The optional delay and BHI sampling remain anchored to the start response. Normal joins retain their timing. No new probe request or configuration command was added.",
@@ -276,7 +276,7 @@ next_action = ["Continue the management frame comparison in wifi_wcn7850_kiwi_mg
 [[area]]
 id = "wifi_wcn7850_kiwi_mgmt_rx"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-mgmt-offline kernel collection and host tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-mgmt-offline kernel collection and host tests"]
 findings = [
   "Stock WMI management event 0x7001 uses the same channel, length, status and frequency offsets as the port. The stock beacon filter removal branch requires a channel switch in progress and a per-VDEV flag. Host BSSID checks and optional beacon rate limiting are separate.",
   "The Level 7 exact-target diagnostic now counts management events before dispatch and at the station, with first-event times and one result per station event. No new wire command or change to target eligibility. The Boot 51b management event was already present at +2 ms and its subtype remains unknown.",
@@ -287,7 +287,7 @@ next_action = ["Continue the first-join comparison in wifi_wcn7850_kiwi_start_re
 [[area]]
 id = "wifi_wcn7850_kiwi_start_response"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/assoc_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-start-offline kernel collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/assoc_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-start-offline kernel collection and tests"]
 findings = [
   "Kiwi reads ten words from the start response, selects a timer by response type, and dispatches through VDEV and MLME callbacks. The MAC ID adjustment is conditional. Runtime MAC ID, streams and maximum power are unknown for Boot 51.",
   "The station now starts the response timer on transport acceptance and ignores restart, unknown-type and out-of-window responses. Canceling a pending start no longer sends a stop for an unsubmitted command. The exact-target diagnostic retains metadata for the first eight WMI events during synchronization.",
@@ -298,7 +298,7 @@ next_action = ["Continue the diagnostic and MAC ID comparison in wifi_wcn7850_ki
 [[area]]
 id = "wifi_wcn7850_kiwi_diag"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-pdev-offline kernel collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-pdev-offline kernel collection and tests"]
 findings = [
   "Kiwi maps 0x1d011 to diag_fw_handler. Boot 46 completed its scan with the same diagnostic count and retained length sequence as the Boot 51 scans. The old logs do not establish post-start payload contents or an assertion cause.",
   "Service 99 in SERVICE_READY feeds the stock resource field copied to INIT word 53 and checked during MAC ID conversion. VDEV_CREATE and SCAN_CHAN_LIST use a replaceable PDEV converter. SET_CURRENT_COUNTRY uses another slot and PDEV_SET_PARAM selects by a flag. The port records service 99 and actual INIT words 53 and 54 without changing commands.",
@@ -310,7 +310,7 @@ next_action = ["Continue the radio capability and PDEV comparison in wifi_wcn785
 [[area]]
 id = "wifi_wcn7850_kiwi_macphy"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHe.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-macphy-offline kernel collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHe.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-macphy-offline kernel collection and tests"]
 findings = [
   "Stock MAC/PHY extraction and WMA field labels place the 2.4 GHz and 5 GHz TX/RX masks at words 12/13 and 20/21. The old diagnostic printed words 9 through 12. The Boot 51 logs establish a 2.4 GHz TX mask of 3 for PHY 0 in modes 0 and 5. The other masks are unavailable.",
   "The port now extracts the target PDEV from the low byte of word 1. A synthetic nonzero upper byte previously reached the optional non-EXT2 INIT band map. The Boot 51 path omits this map. Stock first PDEV attach and channel list inputs are zero. The converter switch and final stock INIT word 54 remain unconfirmed at runtime.",
@@ -321,7 +321,7 @@ next_action = ["Continue the VDEV stream and RX ownership comparison in wifi_wcn
 [[area]]
 id = "wifi_wcn7850_kiwi_streams"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-stream-offline collection and test outputs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local kiwi-stream-offline collection and test outputs"]
 findings = [
   "The stock STA create path caps the configured receive stream count separately for each band and writes identical TX and RX counts within a band. The port retains the two-stream default and carries the submitted counts through candidate selection, PHY and VDEV start. A simulated 5 GHz to 2.4 GHz fallback updated only NSS.",
   "The previous poller failed three checks when duplicate completions were visible before repost but processed later. The driver now compares ring positions with the recorded producer boundaries at repost. A 16383-entry release backlog drained without dropping the first new use of the cookie. Completions first seen after repost remain ambiguous.",
@@ -333,7 +333,7 @@ next_action = ["Continue the initialization comparison in wifi_wcn7850_kiwi_init
 [[area]]
 id = "wifi_wcn7850_kiwi_init"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-init-offline collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-init-offline collection and tests"]
 findings = [
   "Service bits 77 and 220 gate EXT and EXT2. The port now waits for announced events, rejects premature or malformed EXT2 and freezes inputs before INIT. Stock preference 11 skips ranking and mode TLVs. Ranked row 5 in Boot 51 does not prove which hardware mode was active.",
   "The stock service-ready callback replaces the initial TX and RX masks with a mask derived from the radio chain count. The port no longer forces 7 after EXT2. The host replay sends 3 for both masks with two chains and uses peer metadata version 2 when service 365 is set.",
@@ -345,7 +345,7 @@ next_action = ["Continue the HTT comparison in wifi_wcn7850_kiwi_htt_wire."]
 [[area]]
 id = "wifi_wcn7850_kiwi_htt_wire"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-wire-offline collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-htt-wire-offline collection and tests"]
 findings = [
   "Kiwi sends a four-byte version request. Levels 6 and 7 now use that encoding. Level 8 and above keep the TCL metadata v2 option. The version wait starts at transport acceptance and ignores premature, duplicate and late responses.",
   "The stock handler compares HTT 3.134 with the reported version. Boot 51 logs show 3.129 and message types 0 and 0x30. Type 0x30 carries PPDU link field information. The port records only counts and the last valid width and offset.",
@@ -357,7 +357,7 @@ next_action = ["Continue the HTT target-attach and RX selection audit in wifi_wc
 [[area]]
 id = "wifi_wcn7850_kiwi_htt_target_attach"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-htt-target-attach-offline audit and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local kiwi-htt-target-attach-offline audit and tests"]
 findings = [
   "Static audit of dp_soc_attach_target_wifi3 confirms the stock order: 0x00 version request, HAL 14 HTT 5 refill0, optional IPA-gated HAL 14 HTT 6 refill2, per-MAC HAL 14 HTT 0 buffer and HAL 15 HTT 7 error rings, monitor ring setup, and 0x0c RX ring selection before VDEV_CREATE and VDEV_START. The port omits 0x0c at Level 7 and keeps 0x0c gated under Level 8.",
   "hal_attach maps Kiwi/Mango/Peach target types 31, 34 and 37 to hal_kiwi_attach, and dp_mon_ops_register maps all three to monitor_ops_1_0 rather than monitor_ops_2_0. dp_mon_register_feature_ops_1_0 zeroes optional 0x0c callbacks +0x330/+0x340/+0x348/+0x350/+0x358/+0x360 and installs a no-op +0x3e8. On Kiwi, 0x0c writes W0..W11, W16=0 and W20=0; W12..W15, W17..W19 and W21..W27 (+0x54..+0x6f) are never written by the driver.",
@@ -369,20 +369,20 @@ next_action = ["Continue the REO, repost, INIT and PDEV closure audit in wifi_wc
 [[area]]
 id = "wifi_wcn7850_kiwi_reo_init_closure"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-init-offline audit and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local kiwi-reo-init-offline audit and tests"]
 findings = [
   "Static audit of Kiwi REO config proves PCI 0x1107 maps to arch_id=1 (CDP_ARCH_TYPE_BE, soc+0x4648), dp_soc_cfg_attach forces cfg+0x224=0 (always using cfg+0x24 dp_reo_dest_rings=8 and dp_reo_frag_dst_set=0), and compiled defaults set dp_rx_hash=1 and dp_reo_rings_map=0x7. Because dp_ipa_ring_resource_setup reserves reo_dest_ring[3] (soc+0x1558, REO2SW4, selector 4, IX=0x44444444) for IPA and dp_get_num_rx_contexts masks ~0x88 (excluding indices 3 and 7), selector 7 maps to index 4 = REO2SW5 (SRNG ID 5, R0 0xa386c4, R2 0xa3b068). The port programs REO2SW1..4 only and keeps IX2=IX3=0x11111111.",
   "Static audit of stock RX repost handling proves dp_rx_desc_cookie_2_va_be and dp_rx_wbm_err_reap_desc_be use 11-bit page + 9-bit offset cookies with zero generation bits; dp_rx_process_be and dp_rx_wbm_err_reap_desc_be check only rx_desc->in_use before repost (asserting via dp_rx_dump_info_and_assert) while dp_rx_wbm_desc_nbuf_sanity_check is a no-op. The port keeps wire cookie encoding unchanged and relies on RxPostHistory for pre-repost duplicates.",
   "Module-wide .text scans prove target_info+0x1678 (tif_ops) is never written outside unrelated cfg_parse (0x2490) -> always NULL, so all four optional INIT/EXT callbacks (+0x40/+0x48/+0/+0x60) are unconditionally skipped and mobile CLD3 uses wma_legacy_service_ready_event_handler. preferred_hw_mode (+0x1e8) has only 3 target stores and stays 11 on multi-mode Kiwi EXT (0, 5, 8). W54 (target_info+0x140 = resource+0x100) is written pre-INIT only by wma_rx_service_ready_event as unconditional 7 (port sends 0; all 3 lmac_get_tgt_res_cfg callers are post-INIT).",
   "Static audit closes PDEV ID routes: reg_set_country unconditionally passes 0xff to reg_get_psoc_tx_ops+0x28 -> tgt_if_regulatory_set_country_code (sole caller of wmi_unified_set_country_cmd_send) -> send_set_country_cmd_tlv (+0xe28, 0xff > 2 -> wire 0). All WMA callers of wmi_unified_pdev_param_send clear param+0x8=0 (selecting +0xe00 legacy, wire 0). Both match port kWmiPdevIdSoc=0.",
-  "Independent host replays (dp_host.cpp::testKiwiReoGeometryAndPostRepostScope and wmi_host.cpp::testKiwiInitW54AndPdevRoutes), wifi-flow-audit.py (227 functions, 230 calls), all 14 host suites (-Werror) and ASan/UBSan WMI/STA/DP runs passed. No non-test driver code changed and no tablet run was performed; a single-variable Level 7 decoupling plan (baseline 0 vs 0x0c vs HAL 17 vs W54=7) is documented in docs/WIFI-MUYU-FLOW.md; the Boot 51 pre-auth firmware assertion remains unresolved.",
+  "Independent host replays (dp_host.cpp::testKiwiReoGeometryAndPostRepostScope and wmi_host.cpp::testKiwiInitW54AndPdevRoutes), wifi-flow-audit.py (227 functions, 230 calls), all 14 host suites (-Werror) and ASan/UBSan WMI/STA/DP runs passed. No non-test driver code changed and no tablet run was performed; a single-variable Level 7 decoupling plan (baseline 0 vs 0x0c vs HAL 17 vs W54=7) is documented in docs/wifi/WIFI-MUYU-FLOW.md; the Boot 51 pre-auth firmware assertion remains unresolved.",
 ]
 next_action = ["Continue with wifi_wcn7850_boot52_53_rddm for Boot 52 baseline and Boot 53-retry1 Level 7 RDDM findings."]
 
 [[area]]
 id = "wifi_wcn7850_boot52_53_rddm"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/boot52 and ../muyu-build/boot53 archives, host tests, and tablet Boot 52/53/53-retry1 logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/boot52 and ../muyu-build/boot53 archives, host tests, and tablet Boot 52/53/53-retry1 logs"]
 findings = [
   "Boot 52 (Experiment 0 baseline using kiwi-htt-wire-offline KC 54470cec..., esp.img f0f88575...) verified all prior offline fixes on hardware: EXT service 77 yes (received 1), EXT2 service 220 yes (parsed 1, 0 bad messages), 4-byte HTT version request -> 3.129 (0x30 valid, link bits/offset 3/21), Kiwi PDEV service 99 yes, NSS/chain service 173 yes, aggregation service 292 no, WMI_INIT 376 B with TX/RX masks 0x3/0x3, W53=0, W54=0, HAL 17 already OFF (l6pre=0x5bf, rings announced 4 of 6), and continuous dpPoll. Despite all fixes, VDEV_START still returned status 0 (37 ms) and BHI DBG2/3 flipped to 014fbff9/000004d8 at +7 ms with 0 auth frames built/queued.",
   "Added opt-in boot-arg piano-wifi-w54 (default 0) wired into wmiBuildResourceConfig/wmiBuildInit/LinkOptions and added Level 7 pre-TX RDDM capture (dumpL6FailureState before linkTeardown + forceRddmAndReport on preTxAsserted && gArgs.rddm). All 14 host suites, ASan/UBSan WMI/STA/DP runs, wifi-flow-audit.py (227 functions, 230 calls), and local KC build passed (Boot 53 KC 902d40f860f81af1e53f1449bc36532281edfa016db1f40dbfb9e14b471da035, 78 entries / 321 private segments, 0 problem slots; esp.img ecfd6771...).",
@@ -395,7 +395,7 @@ next_action = ["Continue with wifi_wcn7850_w53_rxsel_toggles for offline W53/W54
 [[area]]
 id = "wifi_wcn7850_w53_rxsel_toggles"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-w53-rxsel-offline kernel collection and tests"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-w53-rxsel-offline kernel collection and tests"]
 findings = [
   "Added independent opt-in boot-arg piano-wifi-w53 (default 0, clamped 0/1) alongside piano-wifi-w54 (default 0) wired via LinkOptions::initW53/initW54 into wmiBuildInit/wmiBuildResourceConfig. Default behavior stays W53=0, W54=0.",
   "Added independent opt-in boot-arg piano-wifi-l6rxsel (HttRxSelMode: 0=off default, 1=port-72B, 2=kiwi-112B, 3=kiwi-mode4-112B) wired into WifiLink.h via step kLinkRxSelection (631) / kLinkSendRxSel immediately after HTT SRNG setups and before VDEV_CREATE, matching stock dp_soc_attach_target_wifi3 ordering. Kept httBuildRxSelection refusing Kiwi layouts and added explicit diagnostic builder httBuildRxSelectionKiwi (112 B, audited W0..W11/W16=0/W20=0 with zero-initialized monitor-1.0 tail words), paired automatically with dpPlan RxLayout via rxLayoutForSelectionMode and deduplicated in level8Begin.",
@@ -407,7 +407,7 @@ next_action = ["Continue with wifi_wcn7850_boot54_56_single_var for Boot 54 (W53
 [[area]]
 id = "wifi_wcn7850_boot54_56_single_var"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot54, ../muyu-build/boot55 and ../muyu-build/boot56 archives and tablet Boot 54/55/56 logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot54, ../muyu-build/boot55 and ../muyu-build/boot56 archives and tablet Boot 54/55/56 logs"]
 findings = [
   "Executed three single-variable tablet A/B tests using KC 75799dcf55f105d2c856a07329fa220baa1bb256d3420ac1d9694a5b1b2db53a (flashing only macos_esp with verified pre/post SHA-256 and returning cleanly to Android slot _a after each run). All three captured full RDDM with bit-for-bit identical Q6-SFR.bin ('cmnos_thread_patch.c:1240:0x400Asserted in:0x1c01bfc:0x1cbbedc, line#845', q6 err params 01c01bfc 0000034d 00000000) and zero SMMU faults (sGFSR 00000000, bank fsr 00000400).",
   "Boot 54 (piano-wifi-w53=1 piano-wifi-w54=7, esp.img b1c0b74a...): firmware accepted WMI_INIT W53=1 W54=0x7 and changed VDEV_START_RESP MAC ID raw from 0 to 1 (confirming firmware honored W53=1), refill tail stayed 4640, REO/EXC/REL=0/0/0, yet asserted at +5 ms (+3 ms clean) post-VDEV_START. Rules out WMI_INIT W53/W54 as root cause.",
@@ -419,7 +419,7 @@ next_action = ["Continue with wifi_wcn7850_offline_wal_rx_audit for full offline
 [[area]]
 id = "wifi_wcn7850_offline_wal_rx_audit"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local stock amss20.bin, WCNSS_qcom_cfg.ini, qca_cld3_kiwi_v2.ko and cnss2.ko", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiSta.h"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local stock amss20.bin, WCNSS_qcom_cfg.ini, qca_cld3_kiwi_v2.ko and cnss2.ko", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiSta.h"]
 findings = [
   "Firmware crash localization (amss20.bin): Q6-SFR.bin assertion '0x1c01bfc:0x1cbbedc, line#845' (0x34d, 0 SMMU faults) sits inside Q6 ROM wal_rx RX ring management (16 bytes before ROM function 0x01c01c0c; RAM patch helpers 0x1850f30/0x18510dc -> 0x1850d64 invoke 0x01c01c0c for per-MAC RXDMA rings). Both l6rxsel=0 (+5..+12 ms post-VDEV_START, refill=4640) and l6rxsel=2 (Boot 55 Level 6 scan +728..+801 ms, refill=8191) hit the identical wal_rx ROM assertion.",
   "Verified exact matches (ruled out as primary crash cause): CE pipes (9 pipes, 0..8) and CE services (15 entries) match stock target_ce_config_wlan_kiwi and target_service_to_ce_map_kiwi bit-for-bit; UMAC SRNG R0/R2 bases/strides match hw_srng_table_kiwi; HTT 0x0b ring IDs/types/HP-TP pointer order/W3[25] match htt_srng_setup; dp_mon_htt_dest_srng_setup skips HAL 16/18 on Kiwi (full_mon_mode=0); httBuildRxSelectionKiwi (112 B) matches stock dp_rxdma_ring_sel_cfg_be W0..W11; WMI VDEV_START (32 words) and PEER_REORDER_QUEUE_SETUP (9 words) payload sizes match stock.",
@@ -434,7 +434,7 @@ next_action = ["Continue with wifi_wcn7850_rxdma_reo_hwcc_stageab for implemente
 [[area]]
 id = "wifi_wcn7850_rxdma_reo_hwcc_stageab"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/bringup_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local ../muyu-build/kiwi-rxdma-stageab-offline kernel collection and test outputs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "drivers/soc/wifi/PianoWifi/tests/bringup_host.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "Local ../muyu-build/kiwi-rxdma-stageab-offline kernel collection and test outputs"]
 findings = [
   "Stage A offline RXDMA alignment implemented: raised kRxRefillEntries 8192 -> 16384 and kRxMonStatusEntries 64 -> 1024, expanded kHttRings 6 -> 7 in exact stock dp_soc_attach_target_wifi3 attach order (refill0, MAC 1 buf/err/mon, MAC 2 buf/err/mon), added MAC 2 HAL 15 err_dst draining in httTurn() and RingSnap::errHead1, encoded stock Kiwi HTT 0x0b W11/W12 thresholds (HAL 14 0x00400000/0x400, HAL 15 0x00010008/0, HAL 17 0x00400002/0x100) with diagnostic opt-out bit kPreZeroSrngThresh (1<<11), and raised kDmaWindowBytesL5 96 -> 128 MiB (64 x 2 MiB SMMU blocks with 128->96->64 MiB fallback).",
   "Stage B offline REO and HWCC alignment implemented after bit-exact stock disassembly verification: confirmed non-IPA Kiwi never writes REO IX_0/1 (hal_reo_read_write_ctrl_ix is IPA-only); added kDpReoErrDstRemap0 (0xa38028=0), kDpReoErrDstRemap1 (0xa3802c=0), and kDpReoPnInDest (0xa3804c=1) in kDpBlockReoSetup; updated kDpBlockCc HWCC to match stock hal_cookie_conversion_reg_cfg_generic_be bit-for-bit (REO_SW_COOKIE_CFG1=0x001d1310, WBM_SW_COOKIE_CFG1=0x00051310, WBM_SW_COOKIE_CFG2 |= 0x4b, WBM_SW_COOKIE_CONVERT_CFG |= 0x1ba, WBM_SW_COOKIE_CFG3 0xa3407c |= 0x20000) with readback dp.wbmCookieCfg3.",
@@ -446,7 +446,7 @@ next_action = ["Continue with wifi_wcn7850_boot57_stageab for Boot 57 Stage C de
 [[area]]
 id = "wifi_wcn7850_boot57_stageab"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot57 archive and tablet Boot 57 logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot57 archive and tablet Boot 57 logs"]
 findings = [
   "Executed controlled Stage C tablet verification (Boot 57) using Stage A+B KC 1f497b2a60431cd419346a509d71a2c9799f6cf7a29f24dc8accacb32550570a (../muyu-build/boot57/, esp.img 8dac8acbee88bb66b1f8db1e7bfe4f40eb50ea738c3062360ac3fd7c721ecdd4, BOOT.BIN 9da898c6...; piano-wifi-l6pre=447 piano-wifi-l6rxsel=2 piano-wifi-rddm=1, default 128 MiB DMA window and Stage B REO/HWCC). Verified pre/post macos_esp SHA-256 and returned cleanly to Android slot _a.",
   "All Stage A + Stage B changes ran cleanly on hardware: heap htt/dp state 1/1, 128 MiB SMMU window (64 x 2 MiB blocks, 73.9 MiB / 112 MiB used), Stage B HWCC readback bit-exact (reo0=0x113000 reo1=0x1d1310 wbm0=0x113000 wbm1=0x51310 wbm2=0x4b wbm3=0x201d4 conv=0x1ba), rings announced 7 of 7 (incl. MAC 2 HAL 15 1024 and dual-MAC HAL 17 1024 with stock W11/W12 thresholds), and 2/2 Kiwi 112 B HTT 0x0c sent.",
@@ -459,7 +459,7 @@ next_action = ["Continue with wifi_wcn7850_post_boot57_offline_re for the post-B
 [[area]]
 id = "wifi_wcn7850_post_boot57_offline_re"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiWlfw.h"]
 findings = [
   "Completed 100% offline deep reverse-engineering audit after Boot 57 (no driver edits, no tablet reboot/flash) comparing stock qca_cld3_kiwi_v2.ko, cnss2.ko, and WCNSS_qcom_cfg.ini against PianoWifi, strictly separating Class-A shared Level 5/6+RX discrepancies (able to explain Boot 44/45/48 scan + Boot 51b zero-queue + Boot 57 assertions) from Class-B confirmed Level 7 hardware-descriptor/pre-start bugs.",
   "P0-A (Class-A shared RX/DP): Boot 53-57 all enabled HW Cookie Conversion (hwcc=1, reo1=0x1d1310, wbm2=0x4b, conv=0x1ba) while WifiDp.h's 128-page dp.sptVa remains all-zero (never populated with buffer VAs, unlike stock dp_hw_cookie_conversion_init 0x3b917c); additionally Boot 57 ran posted RBM=4 with 7/7 rings + l6rxsel=2 whereas stock Kiwi always pairs RBM=6 (WBM2SW1_BM_ID) with 7/7 rings + 0x0c (never yet tested together).",
@@ -473,7 +473,7 @@ next_action = ["Continue with wifi_wcn7850_p0_reodsc_wmi_offline for the offline
 [[area]]
 id = "wifi_wcn7850_p0_reodsc_wmi_offline"
 status = "host-verified"
-sources = ["drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiBa.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/ba_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "docs/WIFI-MUYU-FLOW.md"]
+sources = ["drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiAssoc.h", "drivers/soc/wifi/PianoWifi/WifiBa.h", "drivers/soc/wifi/PianoWifi/WifiWmi.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/WifiSta.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/sta_host.cpp", "drivers/soc/wifi/PianoWifi/tests/ba_host.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "docs/wifi/WIFI-MUYU-FLOW.md"]
 findings = [
   "Fixed confirmed Kiwi REO QDESC hardware bugs (P0-C + P0-D): changed kReoDescTypeQueueExt 9 -> 10 (0xA, producing stock hal_reo_qdesc_setup_be ext headers 0xadbeefa4/0xbdbeefa4/0xcdbeefa4), expanded kReoQueueQosBytes 0x200 -> 0x600 (1536 B, matching hal_get_reo_qdesc_size_kiwi; kStaReoqBytes = 24,704 B, kReoPoolStep = 1536 B), and removed the QoS ba_window 1->2 bump in reoQueueInit so ba_window==1 encodes ba_window_size=0 + retry=1 (0x103) for all TIDs.",
   "Changed piano-wifi-hwcc default from 1 to 0 in PianoWifi.cpp (P0-A safety fix while dp.sptVa's 128 pages remain unpopulated all-zeros; piano-wifi-hwcc=1 stays opt-in for A/B and Stage B REO setup remains active).",
@@ -486,7 +486,7 @@ next_action = ["Continue with wifi_wcn7850_boot58a for the controlled Boot 58A t
 [[area]]
 id = "wifi_wcn7850_boot58a"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58a archive and tablet Boot 58A logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot58a archive and tablet Boot 58A logs"]
 findings = [
   "Executed controlled single-variable tablet verification (Boot 58A) using archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58a/, esp.img 2eb2d112136dbff358fcc817d3771ce2a1df41bc79266a6aea69e627efaac18f, BOOT.BIN 261550e613ddb111a847455a114047b7e454ad24ce3f5624455648f03beb890d) with boot-args byte-identical to Boot 57 (piano-wifi-l6pre=447 piano-wifi-l6rxsel=2). Verified pre-flash macos_esp against boot57/esp.img, flashed only macos_esp, temporary-booted boot-esp-persistent.img, verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
   "Confirmed new KC behavior on hardware: hwcc=0 active (DP phase 2: reo0=0 reo1=0x111700 wbm0=0 wbm1=0 wbm2=0x40 wbm3=0x1d4 conv=0, Stage B REO preserved while HWCC bypassed), WMI_INIT baseline unchanged (W43 0x40000600 W53 0 W54 0 W56 0 W68 0x32, ext 0), rings announced 7 of 7, 2/2 Kiwi 112 B HTT 0x0c sent, refill tail stabilized at 8222 (< 16383).",
@@ -498,7 +498,7 @@ next_action = ["Continue with wifi_wcn7850_boot58b for the controlled Boot 58B t
 [[area]]
 id = "wifi_wcn7850_boot58b"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58b archive and tablet Boot 58B logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot58b archive and tablet Boot 58B logs"]
 findings = [
   "Executed controlled single-variable tablet verification (Boot 58B) using the same archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58b/, esp.img 3a9273a112a3751b8b2f6eea8fbcbc2b291c67a94d1898c9eaa2125c1f8dbff4, BOOT.BIN b5059ca41cf96c22d4ac48516ad776f539b8bda62b203c6239a489b89320d1ec), changing only piano-wifi-l6pre=447 -> 959 (0x3bf, kPreRbmSw1 => stock RBM=6 + 7/7 rings + l6rxsel=2 + 16384 refill + hwcc=0). Verified pre-flash macos_esp against boot58a/esp.img, flashed only macos_esp, temporary-booted boot-esp-persistent.img, verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
   "Confirmed stock RBM=6 (software ring 1) + 7/7 RXDMA rings + 2/2 Kiwi 112 B HTT 0x0c + hwcc=0 active on hardware, with refill tail stabilized at 8222 (< 16383).",
@@ -510,7 +510,7 @@ next_action = ["Continue with wifi_wcn7850_boot58c for the controlled Boot 58C t
 [[area]]
 id = "wifi_wcn7850_boot58c"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot58c archive and tablet Boot 58C logs"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot58c archive and tablet Boot 58C logs"]
 findings = [
   "Executed controlled single-variable tablet verification (Boot 58C / boot58c-retry1) using the same archived P0/P1 KC 34c5fb9c4b0bc787da52005665467103d81d503da0baca4e96cff193fcc42743 (../muyu-build/boot58c/, esp.img fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4, BOOT.BIN 4d069e3a90af10dc2cada5f74f489c216df97bd477721d447c9b83746134b185), appending only piano-wifi-wmiinit-ext=14 on top of Boot 58B. Verified pre-flash macos_esp against boot58b/esp.img, flashed only macos_esp, ran temporary boot (1 retry after initial transient no-log reset), verified post-boot macos_esp SHA-256 and clean return to Android slot _a.",
   "Confirmed stock WMI_INIT extended flags active and accepted by firmware: W43 0xc4180600, W56 50, W68 0x607b (ext 0xe), WMI_READY status 0, RBM=6, hwcc=0, 7/7 rings, 2/2 Kiwi 112 B HTT 0x0c, refill tail stabilized at 8222 (< 16383).",
@@ -522,7 +522,7 @@ next_action = ["See wifi_wcn7850_p0a_htt1mac for the offline comparison followin
 [[area]]
 id = "wifi_wcn7850_p0a_htt1mac"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0a-offline.JpyEE3Rq/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0a-offline.JpyEE3Rq/"]
 findings = [
   "Only piano-wifi-htt1mac=1 restricts HTT announcements to shared refill pdev 0 and RX pdev 1. The default retains both MACs. Both groups keep identical DMA allocation and WMI setup. Neither the active firmware mode nor the ROM assert predicate is established.",
   "With Boot 58C options and synthetic Kiwi EXT/EXT2, HTT messages before VDEV_CREATE changed from 10 to 6 (7 to 4 SRNG and 2 to 1 RX selection). Retained payloads and WMI_INIT matched byte for byte. All 14 host suites and WMI/STA/DP/BA ASan+UBSan passed.",
@@ -533,7 +533,7 @@ next_action = ["See wifi_wcn7850_boot59ab for the completed tablet comparison an
 [[area]]
 id = "wifi_wcn7850_boot59ab"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot59-p0a/ and ../muyu-private-dump/boot59a-wifi.log, boot59b-wifi.log"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot59-p0a/ and ../muyu-private-dump/boot59a-wifi.log, boot59b-wifi.log"]
 findings = [
   "2026-12-13. Both temporary boots used the P0-a KC 491c3586d9c5e3774889526d7bd9afa5f0fe9da3daaf1c56c43e390d26d0ccce. Kept RBM 6, hwcc 0, l6pre 959, l6rxsel 2, wmiinit-ext 14 and target matching unchanged.",
   "59A dual control received 9 management frames across 8 BSSs. HTT sent 10 messages (7 rings, 2 selections). All 12 refill samples were 8222. The 2437 MHz event at +733 ms was inside the (701,801] ms BHI transition window.",
@@ -546,7 +546,7 @@ next_action = ["See wifi_wcn7850_p0b_runtime_dbs for the offline audit and guard
 [[area]]
 id = "wifi_wcn7850_p0b_runtime_dbs"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0b-offline.0K9BLGML/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp", "Local ../muyu-build/kiwi-p0b-offline.0K9BLGML/"]
 findings = [
   "Kiwi matching returns the packed MAC_PHY ID low three bits. For the observed DBS capability, ID 5 at ordinal 1 yields 5. Offload service 304 (internal 0x100) inhibits host callback registration. The recorded Boot 59 logs lack this bit. The Android kernel log filter gave no value. No Wi-Fi toggle, reboot or partition write this round.",
   "Opt-in piano-wifi-kiwi-dbs=1 requests only 0x401e when service 304 is explicitly absent and topology matches. Require 0x4010 status 0, configured mode 5 and no VDEV mappings before HTT setup. A separate 0x401f policy command has response 0x4012. No evidence both always follow READY.",
@@ -557,7 +557,7 @@ next_action = ["Avoid repeated boots. Capture service 304 during a necessary run
 [[area]]
 id = "wifi_wcn7850_hwcc_confound"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi/boot/wifi-boot-matrix.py", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-private-dump/boot44..boot59b wifi logs", "Local ../muyu-build/kiwi-hwcc1-offline/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "tools/wifi/boot/wifi-boot-matrix.py", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-private-dump/boot44..boot59b wifi logs", "Local ../muyu-build/kiwi-hwcc1-offline/"]
 findings = [
   "2026-12-13, offline only, tablet untouched. tools/wifi/boot/wifi-boot-matrix.py reduces every device log to HWCC state, HTT rings, refill and firmware tail, scan outcome and first abnormal BHI time. Runs from Boot 49 on with an undrained refill ring: hwcc=1 gave 17 runs and 0 Level 6 scan assertions; hwcc=0 gave 5 runs (Boot 58A, 58B, 58C, 59A, 59B) and 5 Level 6 scan assertions at about +800 ms.",
   "Boot 57 and Boot 58A used identical boot args. Their Level 5/6 logs differ only in the HWCC register read-backs (reo1 0x1d1310 vs 0x111700, wbm2 0x4b vs 0x40, wbm3 0x201d4 vs 0x1d4, conv 0x1ba vs 0) and added W56/W68 prints. Boot 57 finished the scan with 16 frames and asserted 6 ms after VDEV_START; every hwcc=0 run asserted during the scan and never reached Level 7.",
@@ -570,7 +570,7 @@ next_action = ["If a boot is unavoidable, reuse Boot 59A args with the new hwcc=
 [[area]]
 id = "wifi_wcn7850_spt_cc_descriptors"
 status = "host-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-spt-cc-offline/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "tools/wifi/firmware/wifi-flow-audit.py", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp", "Local ../muyu-build/kiwi-spt-cc-offline/"]
 findings = [
   "2026-12-13, offline only, tablet untouched. With hwcc=1 the hardware converts cookies through the PPT in CMEM and the SPT in host memory. The port wrote the PPT but left all 128 SPT pages zero, and parsed the WBM2SW0 transmit completions and WBM2SW3 receive releases as unconverted.",
   "Stock evidence (qca_cld3_kiwi_v2.ko, checked by wifi-flow-audit.py check_kiwi_cookie_conversion): SPT slot holds the descriptor address, cookie is (page<<9)|slot with slot wrapping at 512 (dp_rx_desc_pool_init_be 0x3be4f8/0x3be50c/0x3be524); CMEM word is page address >> 12 (0x3b9238); transmit completion info0 bit 30 and receive release info0 bit 16 mean words 0/1 are the SPT value (0x3bfd40.., 0x3bea38/0x3bea6c); REO words 5/6 are read only when the push reason (word 7 bits 2:1) is nonzero (0x3bc9ac..0x3bc9c0).",
@@ -583,7 +583,7 @@ next_action = ["If a boot is unavoidable, use Boot 59A args with hwcc=1 and chec
 [[area]]
 id = "wifi_wcn7850_boot60_spt"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot60-spt/ and ../muyu-private-dump/boot60-wifi.log"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot60-spt/ and ../muyu-private-dump/boot60-wifi.log"]
 findings = [
   "2026-12-13. Boot 59A arguments (htt1mac=0, l6pre=959, l6rxsel=2, wmiinit-ext=14) with KC 98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51 (hwcc default 1, SPT filled). esp.img 292a932e79636e8cf0db7fa22c39c5e7b928d1a44baa6d570bfc7a3b727b0b6c. One temporary boot gave a log; macos_esp restored to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android slot _a booted.",
   "Confirmed on hardware: hwcc 1 spt 65536, reo1 0x1d1310 wbm2 0x4b wbm3 0x201d4 conv 0x1ba, 7/7 rings, 2/2 selection, refill tail 8222. Service 304 (HW mode offload) is yes: the firmware manages the hardware mode, so 0x401e must not be sent.",
@@ -595,7 +595,7 @@ next_action = ["One run: current KC, Boot 57 arguments (l6pre=447, no wmiinit-ex
 [[area]]
 id = "wifi_wcn7850_boot61_k57args"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot61-k57args/ and ../muyu-private-dump/boot61-wifi.log"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot61-k57args/ and ../muyu-private-dump/boot61-wifi.log"]
 findings = [
   "2026-12-13. KC 98dd03be8e2c711f497d8a4a6859f68b1c2f013cdf9716d14c1ce10921f0de51 (hwcc 1, SPT filled) with the Boot 57 arguments verbatim (l6pre=447, no wmiinit-ext/htt1mac/hwcc). esp.img cc11ad69e83c3f3afbb5f30551f0ce83dec00bf65d976c736b0b4925ce237433. One temporary boot; macos_esp restored to fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android _a booted.",
   "Level 6 scan completed (14 frames, end event at +1070 ms). Level 7: target matched, peer mapped, 17 REO queues, VDEV_START status 0 after 37 ms, BHI normal at +2 ms and 014fbff9/000004d8 at +7 ms, authentication never queued, stage 718. Q6-SFR 0x1c01bfc:0x1cbbedc line#845, zero SMMU faults.",
@@ -607,7 +607,7 @@ next_action = ["The post-VDEV_START assertion does not involve REO/WBM at all (n
 [[area]]
 id = "wifi_wcn7850_boot62_q6rings"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "tools/wifi/firmware/wifi-q6-layout.py", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot62-q6rings/ and ../muyu-private-dump/boot62-q6rings.txt"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "tools/wifi/firmware/wifi-q6-layout.py", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot62-q6rings/ and ../muyu-private-dump/boot62-q6rings.txt"]
 findings = [
   "2026-12-13. RDDM now also prints the firmware's wal_rx ring tables found in Q6-SRAM.bin (rddmFindQ6RxRings by callback 0x01853748 plus self pointer, rddmQ6Follow for the refill table at [[[0x015423b0]+0xfc]+4] + 0xc0*id). Layout verified against amss20.bin by tools/wifi/firmware/wifi-q6-layout.py (with a negative test); host tests in bringup_host.cpp; 14 suites and sanitizers pass; KC a36dfa3b5384673d5076415088676de370a4bb0bae709a01a565646c0fe1118a (78 entries, 321 private segments, 0 problem slots).",
   "Boot 62: KC above with Boot 57 arguments, esp.img 29d348f1981d1557c239b553d27291987af8877831c6bfd273a07ae78d22a804, one temporary boot, macos_esp restored to fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified, Android _a booted. The Level 7 assertion reproduced (VDEV +2 ms normal, +7 ms 014fbff9/000004d8, 0x1c01bfc:0x1cbbedc line#845).",
@@ -619,7 +619,7 @@ next_action = ["Offline: decode what refill id 0 (base 0x9931f5c0) is and which 
 [[area]]
 id = "wifi_wcn7850_boot63_shadow_mon_q6bt"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot63-shadow-mon-offline/ and ../muyu-build/boot63-shadow-mon/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiRddm.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot63-shadow-mon-offline/ and ../muyu-build/boot63-shadow-mon/"]
 findings = [
   "2026-12-13, host-verified + device-verified. Boot 63 KC 3460547ceeac4f3f860c1d46c6c46ba058547b86e6ee2b9409382a81ec72b63d (../muyu-build/boot63-shadow-mon/image/, esp.img 4c464f7e4f6cadcbe915f442a1471e00379ad656783c5e6577b489c9fc550647) with Boot 57/61/62 args (piano-wifi-l6pre=447 piano-wifi-l6rxsel=2). After the run, macos_esp was restored to Boot 58C (fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4) and Android slot _a booted.",
   "Stock Kiwi HAL/CE/WMI audit confirmed exact matches for HWCC registers, CMEM PPT writes, REO setup/remap/PN, SRNG RING_MISC (0x43/0x42/0x40), kCePipes, kCeServices, wmiBuildVdevCreate trailing empty MLO array, and httBuildRxSelectionKiwi W5=0x00200000.",
@@ -632,7 +632,7 @@ next_action = ["Continue with wifi_wcn7850_boot64_stock_align_rxdma for D1-D5 st
 [[area]]
 id = "wifi_wcn7850_boot64_stock_align_rxdma"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot64-stock-align-offline/ and ../muyu-build/boot64-stock-align/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "drivers/soc/wifi/PianoWifi/WifiWlfw.h", "drivers/soc/wifi/PianoWifi/WifiHw.h", "drivers/soc/wifi/PianoWifi/WifiHtt.h", "drivers/soc/wifi/PianoWifi/WifiDp.h", "drivers/soc/wifi/PianoWifi/WifiLink.h", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot64-stock-align-offline/ and ../muyu-build/boot64-stock-align/"]
 findings = [
   "2026-12-13, host-verified + device-verified. Implemented stock-alignment fixes D1-D5 (D1: gate QMI_WLFW_INI_REQ 0x002f off by default; D2: clear bar_dest_ring in REO1_MISC_CTL; D3: send mon_status HTT 0x0c 112 B buf_size=0x580; D4: default SW2RXDMA RBM=6 via kPreDefault=959; D5: add Host CE Pipe 7 + 36 shadow slots) and Q6 SRAM rx_ring[1].hw / dst_ring[0] / rx_ctxt_tail dumps.",
   "All 14 host suites, 4 ASan/UBSan suites, wifi-flow-audit.py, wifi-q6-layout.py, and wifi-boot-matrix.py --check passed; Boot 64 temporary run used KC 87ec321415d4c80ff0e496c14f45cd7b9a45c5a583c578a267f13ba271a3a3e9 (esp.img ebb4a405f169d8298ae12b6672ba5f36e72ee54979799dffe23b9f67ceeeabd4, piano-wifi-l6pre=959 piano-wifi-l6rxsel=2 piano-wifi-compare=4 piano-wifi-authdelay=1). Restored macos_esp to Boot 58C fd879a62... and verified Android slot _a.",
@@ -644,7 +644,7 @@ next_action = ["Continue with wifi_wcn7850_boot65_qwz and wifi_wcn7850_boot66_so
 [[area]]
 id = "wifi_wcn7850_boot65_qwz"
 status = "device-verified"
-sources = ["docs/WIFI-QWZ.md", "docs/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiSta.h", "Local ../muyu-build/boot65-qwz/verify.py and ../muyu-private-dump/boot65-wifi.log"]
+sources = ["docs/wifi/WIFI-QWZ.md", "docs/wifi/WIFI-MUYU-FLOW.md", "drivers/soc/wifi/PianoWifi/WifiSta.h", "Local ../muyu-build/boot65-qwz/verify.py and ../muyu-private-dump/boot65-wifi.log"]
 findings = [
   "2026-12-13. One temporary B boot with piano-wifi-qwz=1, ESP 29e31a05fd30ab97d631fc5bd3c3593cc432e6b3033dd311dea6f505a6ce9bb4. Boot 64 is a historical reference. No same-KC control boot.",
   "VDEV_START success after 35 ms, healthy BHI at +2 ms, assertion signature at +7 ms during the 500 ms wait in step 705. No Peer, no reorder queues, no authentication TX. Pre-creating the Peer is unnecessary to reproduce this failure.",
@@ -655,7 +655,7 @@ next_action = ["Compare RXDMA and HTT ring bindings and refill state across the 
 [[area]]
 id = "wifi_wcn7850_qwz_rxdma_audit"
 status = "host-verified"
-sources = ["docs/WIFI-QWZ-RXDMA.md", "tools/wifi/qwz/wifi-qwz-rxdma.py", "tools/wifi/qwz/qwz-rxdma-shim.h", "tools/wifi/qwz/qwz-rxdma-port.cpp", "tools/wifi/firmware/wifi-flow-audit.py", "tools/wifi/firmware/wifi-q6-layout.py"]
+sources = ["docs/wifi/WIFI-QWZ-RXDMA.md", "tools/wifi/qwz/wifi-qwz-rxdma.py", "tools/wifi/qwz/qwz-rxdma-shim.h", "tools/wifi/qwz/qwz-rxdma-port.cpp", "tools/wifi/firmware/wifi-flow-audit.py", "tools/wifi/firmware/wifi-q6-layout.py"]
 findings = [
   "2026-12-13 offline only. Compiled OpenBSD src e1004a864b5a9a519eb2b0f63988b7e2184ba020 qwz builders with mocked SRNG parameters. RX filter 68 bytes, full packet offset 400. Boot 65 uses Kiwi 112 bytes and offset 272.",
   "OpenBSD and the stock Kiwi conditional VDEV attach path configure RX hash seeds via WMI 0x1d010. Port has no equivalent command. Stock runtime use and causal relevance unknown.",
@@ -667,7 +667,7 @@ next_action = ["Continue with wifi_wcn7850_boot66_socreset0_rxdma_diag for Boot 
 [[area]]
 id = "wifi_wcn7850_boot66_socreset0_rxdma_diag"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot66-socreset0-rxdma-diag-offline/ and ../muyu-build/boot66-socreset0-rxdma-diag/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "drivers/soc/wifi/PianoWifi/PianoWifi.cpp", "Local ../muyu-build/boot66-socreset0-rxdma-diag-offline/ and ../muyu-build/boot66-socreset0-rxdma-diag/"]
 findings = [
   "2026-12-13, host-verified + device-verified. Tested piano-wifi-socreset=0 (with l6pre=959, l6rxsel=2, compare=4, authdelay=1) + UMAC RXDMA BAR0 (0x00942168..0x00945540) and Q6 SRAM pointer readbacks (rx1_tp @0147f318, dst0_hp @0147f320). Persistent KC c6cf3c3a9c4cdc6f8a0c17d8c215d989257d0a491345d87fc90a4f4f09975506 (78 entries / 321 private segments), esp.img 020d77f3e789d4ae261420b24e5a847cb5899f1fc9bb7dec91d022bd15db86cb.",
   "Both Level 4 calibration pass 1 and mission pass 2 skipped chip reset cleanly ('7 receive vector words cleared (no chip reset: piano-wifi-socreset=0)') and reached AMSS mission mode in 476 ms and 474 ms (28 QMI requests, 36 shadows).",
@@ -694,7 +694,7 @@ sources = [
   "tools/wifi/firmware/wifi-q6-layout.py",
   "tools/wifi/qwz/wifi-qwz-rxdma.py",
   "tools/wifi/qwz/qwz-rxdma-port.cpp",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "2026-12-13 offline only (no device test; default boot behavior unchanged). Static audit confirms stock qca_cld3_kiwi_v2.ko compiled defaults dp_rx_hash=1/LROEnable=0/GROEnable=0 plus factory WCNSS_qcom_cfg.ini GROEnable=1 enable dp_vdev_attach_wifi3 once-per-pdev WMI 0x1d010 (TLV 0x1aa / 80 B, pdev_id converted via convert_host_pdev_id_to_target_pdev_id). Implemented opt-in assocBuildLroConfig, kLinkRxHash=632, and piano-wifi-rxhash/piano-wifi-rxhash-pdev (default Off), byte-exact against OpenBSD 0x1d010. Live Android WMI capture still uncollected.",
@@ -773,9 +773,9 @@ next_action = ["Design Phase 1 with on-panel diagnostics and optional UFS log wi
 id = "wifi_wcn7850_android_cold_init_baseline"
 status = "host-verified"
 sources = [
-  "docs/WIFI-QWZ-RXDMA.md",
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiAssoc.h",
   "drivers/soc/wifi/PianoWifi/WifiHtt.h",
@@ -798,7 +798,7 @@ next_action = ["Evaluate isolated single-variable experiments on hardware only w
 [[area]]
 id = "wifi_wcn7850_boot67_android_combo"
 status = "device-verified"
-sources = ["docs/WIFI-MUYU-FLOW.md", "README-WIFI.md", "Local ../muyu-build/boot67-android-combo-offline/ and ../muyu-build/boot67-android-combo/"]
+sources = ["docs/wifi/WIFI-MUYU-FLOW.md", "docs/wifi/README.md", "Local ../muyu-build/boot67-android-combo-offline/ and ../muyu-build/boot67-android-combo/"]
 findings = [
   "2026-12-13, device-verified on tablet (Boot 67): KC 9928c68bdb7c154b59b668186cba41f9b944eb89afc5f37c855548813fac48dc, esp.img 4e39da931c09e365aabd717cbf1611c7932b0798a0d2b31b4c352de83b6d11d2, args l6pre=62399 (0xf3bf) l6rxsel=2 rxhash=2 rxhash-postvdev=1 l7=7999 (0x1f3f).",
   "Confirmed active on device: WMI 0xa005 (step 633), 10/10 HTT 0x0b (with Q6 SRAM refill[2] base=0x998a0000 and single RXDMA_ERR_DST), 2/2 Kiwi 112 B HTT 0x0c (mon 0 of 0), and post-VDEV WMI 0x1d010 (kiwi-gro, pdev 0, sent 1); FW emitted unknown events 0x16005/0xb00b/0x1d021.",
@@ -812,9 +812,9 @@ next_action = ["Next inspect why Q6 rx1 R2_TP stays 0: test HTT 0x12 (FSE/FISA) 
 id = "wifi_wcn7850_boot68_stock_wmiinit_qmi"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiWmi.h",
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
@@ -835,8 +835,8 @@ next_action = ["Next inspect HTT 0x12 (FSE/FISA) + HTT 0x15, WMI 0x4034 (DBR)/0x
 id = "wifi_wcn7850_boot69_stock_prescan"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiHtt.h",
   "drivers/soc/wifi/PianoWifi/WifiWmi.h",
@@ -857,9 +857,9 @@ next_action = ["In Plan Mode, isolate whether HTT 0x12/0x15 (CMEM 0x114000 vs DP
 id = "wifi_wcn7850_boot70_stock_prescan_split"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiHtt.h",
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
@@ -879,8 +879,8 @@ next_action = ["Reuse Boot 70 KC 7abe99be... to bisect kPreStockPreScan only (Bo
 id = "wifi_wcn7850_boot71_prescan_bisect"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
   "Local ../muyu-build/boot71-prescan-only/ and ../muyu-build/boot71b-fstfisa-only/",
 ]
@@ -896,8 +896,8 @@ next_action = ["In Plan Mode, diagnose why kPreStockPreScan (0x1d01f/0x4003) tri
 id = "wifi_wcn7850_boot72_dualmac_postvdev"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
   "Local ../muyu-build/boot72-dualmac-postvdev/",
 ]
@@ -913,8 +913,8 @@ next_action = ["In Plan Mode, investigate why rxdma src r2 rx0=(1ffe,0) and rx1=
 id = "wifi_wcn7850_boot73_stock_split"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiHtt.h",
@@ -938,8 +938,8 @@ next_action = ["Done in Boot 74a/74b below."]
 id = "wifi_wcn7850_boot74_rxdma_diag"
 status = "device-verified"
 sources = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiDp.h",
@@ -960,9 +960,9 @@ next_action = ["In Plan Mode, investigate why rx0 advances tp_addr while rx1/rx3
 id = "wifi_wcn7850_rxring_tp_offline"
 status = "host-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-q6-rxring-xref.py",
   "tools/wifi/rxdma/wifi-rxdma-timeline.py",
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
@@ -983,8 +983,8 @@ next_action = [
 id = "wifi_wcn7850_android_athdiag_sample"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-athdiag-decode.py",
   "Local ../muyu-private-dump/android-athdiag-20261213/",
 ]
@@ -1002,8 +1002,8 @@ next_action = [
 id = "wifi_wcn7850_boot75_q6dump"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
   "drivers/soc/wifi/PianoWifi/WifiRddm.h",
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
@@ -1024,8 +1024,8 @@ next_action = [
 id = "wifi_wcn7850_hram_offline_re"
 status = "host-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-q6dump-compare.py",
   "tools/wifi/firmware/wifi-hram-objects.py",
 ]
@@ -1044,8 +1044,8 @@ next_action = [
 id = "wifi_wcn7850_android_scan_compare"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-athdiag-states.py",
   "Local ../muyu-private-dump/android-athdiag-scan-20261213/",
 ]
@@ -1064,8 +1064,8 @@ next_action = [
 id = "wifi_wcn7850_rx_pause_offline_re"
 status = "host-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-q6-rxpause-xref.py",
   "tools/wifi/firmware/wifi-athdiag-states.py",
   "tools/wifi/rxdma/wifi-rxdma-timeline.py",
@@ -1085,8 +1085,8 @@ next_action = [
 id = "wifi_wcn7850_q6rom_readonly"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/firmware/wifi-q6rom-disasm.py",
   "Local ../muyu-private-dump/android-q6rom-20261213/",
 ]
@@ -1105,8 +1105,8 @@ next_action = [
 id = "wifi_wcn7850_rxdma_tp_writeback_offline"
 status = "host-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/rxdma/wifi-rxdma-hwcfg.py",
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
@@ -1126,8 +1126,8 @@ next_action = [
 id = "wifi_wcn7850_android_rxdma_hwio_readonly"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/rxdma/wifi-rxdma-hwio-compare.py",
   "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
 ]
@@ -1145,8 +1145,8 @@ next_action = [
 id = "wifi_wcn7850_rxdma_ctl_offline_re"
 status = "host-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/rxdma/wifi-rxdma-ctl-xref.py",
 ]
 findings = [
@@ -1164,8 +1164,8 @@ next_action = [
 id = "wifi_wcn7850_q6rom_rxdma_vtable"
 status = "device-verified"
 sources = [
-  "README-WIFI.md",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
   "tools/wifi/rxdma/wifi-rxdma-rom-xref.py",
   "Local ../muyu-private-dump/android-q6rom-rxdma-20261213/",
 ]
@@ -1189,9 +1189,9 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
   "tools/wifi/rxdma/wifi-rxdma-boot76-compare.py",
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
 ]
 findings = [
   "2026-12-13, Candidate B single opt-in read-only macOS diagnostic boot (Boot 76: piano-wifi-q6dump=11 piano-wifi-rxdmadiag=1, zero BAR0 writes, KC d9387ab9..., esp.img d52d4de0...; captured ../muyu-private-dump/boot76-xnu.log 330,759 B and boot76-wifi.log 208,073 B with dropped=0 across all 6 q6dump tags; macos_esp immediately restored to Boot 58C fd879a62bb6116e357b57271a7cf93c09078c35b03ea750b1e380cda67b9e4f4 and verified on Android _a with sys.boot_completed=1).",
@@ -1210,8 +1210,8 @@ name = "Wi-Fi WCN7850 Option E 0xe0944090 bit16 / halmac0-1 / [0x01534928-2c] An
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-halmac-4090-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-halmac-4090-20261213/",
 ]
 findings = [
@@ -1230,8 +1230,8 @@ name = "Wi-Fi WCN7850 Candidate F1 Q6 ROM 0x01c9857c / WMI 0x4003 (0xca=1) closu
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-halmac-f1-rom-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
   "Local ../muyu-private-dump/android-q6rom-f1-20261213/",
 ]
@@ -1251,8 +1251,8 @@ name = "Wi-Fi WCN7850 Candidate G pure-offline cross-boot forensics & full cold-
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-rxdma-g-offline-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiWmi.h",
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
@@ -1275,8 +1275,8 @@ name = "Wi-Fi WCN7850 Candidate H1 zero-reboot Android read-only baseline of rem
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-rxdma-h1-ext-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-rxdma-h1-20261213/",
 ]
 findings = [
@@ -1294,8 +1294,8 @@ name = "Wi-Fi WCN7850 Candidate I pure offline audit outside 0xe094xxxx (R0 tail
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-rxdma-i-outside-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiDp.h",
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
@@ -1320,8 +1320,8 @@ name = "Wi-Fi WCN7850 Candidate H2 zero-reboot Android read-only capture of 0xe0
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-umac90-h2-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-umac90-h2-20261213/",
 ]
 findings = [
@@ -1339,8 +1339,8 @@ name = "Wi-Fi WCN7850 Candidate J pure offline deep audit (HRAM #08/#25/#27/#28,
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-j-deep-offline-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
   "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
@@ -1361,8 +1361,8 @@ name = "Wi-Fi WCN7850 Candidate K pure offline audit of rx0/1/3 descriptor rings
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-k-desc-pmic-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/boot75-wifi.log",
   "Local ../muyu-private-dump/boot76-wifi.log",
   "Local ../muyu-private-dump/android-athdiag-20261213/",
@@ -1383,8 +1383,8 @@ name = "Wi-Fi WCN7850 Candidate H3 zero-reboot Android read-only capture of RXOL
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-rxole-h3-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-rxole-h3-20261213/",
 ]
 findings = [
@@ -1404,8 +1404,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
   "tools/wifi/boot/wifi-boot77-umac-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
 ]
 findings = [
   "2026-12-14, 100% offline implementation & host verification (zero adb, zero tablet reboot, zero macos_esp touch, zero KC/image packaging; default boot behavior completely unchanged unless opt-in boot-args piano-wifi-rxdmadiag=3 / piano-wifi-q6dump=27 are passed): added 18-block hole-safe kUmacH2H3Blocks table + dpReadUmacH2H3Block (376 words = 275 safe BAR0 reads + 101 0xdeadc0de HWIO holes) to WifiDp.h, wired opt-in dumpUmacH2H3 (rxdmadiag bit1 at before-scan and fail-state) and clkvote/clkobj (q6dump bit4 dumping 0x014052a0+0x20 and its dereferenced 0x20 B object including byte[+0xc]) into PianoWifi.cpp, and verified zero writes / zero hole reads / exact 275 BAR0 reads in dp_host.cpp.",
@@ -1421,9 +1421,9 @@ name = "Wi-Fi WCN7850 Boot 77 controlled read-only H2+H3 live capture and 9-word
 status = "device-verified"
 sources = [
   "tools/wifi/boot/wifi-boot77-umac-compare.py",
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/boot77-xnu.log",
   "Local ../muyu-private-dump/boot77-wifi.log",
 ]
@@ -1442,8 +1442,8 @@ status = "host-verified"
 sources = [
   "tools/wifi/boot/wifi-boot77-9diffs-xref.py",
   "drivers/soc/wifi/PianoWifi/WifiWmi.h",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/boot77-wifi.log",
   "Local ../muyu-private-dump/android-umac90-h2-20261213/",
   "Local ../muyu-private-dump/android-rxole-h3-20261213/",
@@ -1473,8 +1473,8 @@ sources = [
   "tools/wifi/rxdma/wifi-rxdma-g-offline-xref.py",
   "tools/wifi/boot/wifi-boot77-9diffs-xref.py",
   "tools/wifi/rxdma/wifi-rxdma-outside-95-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-baseline-20261213/",
   "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
   "Local ../muyu-private-dump/android-umac90-h2-20261213/",
@@ -1497,8 +1497,8 @@ status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-e0a3-e0b4bb-xref.py",
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
 ]
 findings = [
@@ -1516,8 +1516,8 @@ name = "Wi-Fi WCN7850 pure-offline closure of amss20.bin 0xe0a4xxxx (TCL), globa
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-tcl-rxdma-rings-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
   "Local ../muyu-private-dump/android-rxdma-hwio-20261213/",
   "Local ../muyu-private-dump/boot75-wifi.log",
@@ -1538,8 +1538,8 @@ name = "Wi-Fi WCN7850 pure-offline closure of indirect WMAC/RXPCU (0xe0a8xxxx/0x
 status = "host-verified"
 sources = [
   "tools/wifi/rxdma/wifi-wmac-rxpcu-indirect-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
   "Local ../muyu-private-dump/android-halmac-4090-20261213/",
   "Local ../muyu-private-dump/android-baseline-20261213/kprobe_cold_init.txt",
@@ -1565,8 +1565,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/WifiHtt.h",
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
   "drivers/soc/wifi/PianoWifi/WifiWmi.h",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-baseline-20261213/",
   "Local ../muyu-private-dump/boot76-wifi.log",
   "Local ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
@@ -1588,8 +1588,8 @@ name = "Wi-Fi WCN7850 pure-offline closure of Q6 ROM HAL_SRNG vtable, untested 0
 status = "host-verified"
 sources = [
   "tools/wifi/firmware/wifi-q6rom-srng-cnss2-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-q6rom-20261213/",
   "Local ../muyu-private-dump/android-q6rom-rxdma-20261213/",
   "Local ../muyu-private-dump/android-q6rom-f1-20261213/",
@@ -1618,8 +1618,8 @@ name = "Wi-Fi WCN7850 Candidate H4 zero-reboot Android read-only WBM/REO (0xe0a3
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-rxpcu-wbm-h4-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/android-rxpcu-wbm-h4-20261214/",
   "Local ../muyu-private-dump/boot76-wifi.log",
 ]
@@ -1645,8 +1645,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/WifiHw.h",
   "drivers/soc/wifi/PianoWifi/WifiChannels.h",
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-private-dump/os4040/live-fdt.dts",
   "Local ../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko",
   "Local ../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko",
@@ -1672,8 +1672,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
   "tools/wifi/boot/wifi-boot78-h4-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-build/boot78-h4-rxpcu-offline/",
   "Local ../muyu-build/boot78-h4-rxpcu/",
 ]
@@ -1694,9 +1694,9 @@ status = "device-verified"
 sources = [
   "tools/wifi/boot/wifi-boot78-h4-compare.py",
   "tools/wifi/boot/wifi-boot77-umac-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "docs/WIFI-MUYU-FLOW.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/README.md",
   "Local ../muyu-build/boot78-h4-rxpcu/ and ../muyu-private-dump/boot78-wifi.log",
 ]
 findings = [
@@ -1716,8 +1716,8 @@ status = "host-verified"
 sources = [
   "tools/wifi/boot/wifi-boot78-30diffs-xref.py",
   "tools/wifi/boot/wifi-boot78-h4-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
 ]
 findings = [
   "2026-12-14 (100% pure offline: zero adb, zero reboot, zero C++/KC/ESP changes) verified all 30 Boot 78 before-scan diffs via tools/wifi/boot/wifi-boot78-30diffs-xref.py --selftest --check (matched=257/287, diffs=30/30, kprobe_writes=0, actionable_host_bugs=0).",
@@ -1736,8 +1736,8 @@ name = "Wi-Fi WCN7850 Q6 tp_addr writeback, 0x0147f300 pool & R0_ST FIFO pure-of
 status = "host-verified"
 sources = [
   "tools/wifi/firmware/wifi-q6-tp-r0st-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
 ]
 findings = [
   "2026-12-14 (100% pure offline: zero adb, zero reboot, zero C++/KC/ESP changes) verified via tools/wifi/firmware/wifi-q6-tp-r0st-xref.py --selftest --check.",
@@ -1763,8 +1763,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
   "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
   "tools/wifi/boot/wifi-boot79-q6peek-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-build/boot79-q6peek-dp23-offline/",
   "Local ../muyu-build/boot79-q6peek-dp23/",
 ]
@@ -1787,9 +1787,9 @@ status = "device-verified"
 sources = [
   "tools/wifi/boot/wifi-boot79-q6peek-compare.py",
   "tools/wifi/boot/wifi-boot-matrix.py",
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Private ../muyu-private-dump/boot79-xnu.log",
   "Private ../muyu-private-dump/boot79-wifi.log",
 ]
@@ -1809,8 +1809,8 @@ name = "Wi-Fi WCN7850 Boot 79 pure-offline R2.tp/16-slot/8-frame-lag closure and
 status = "host-verified"
 sources = [
   "tools/wifi/boot/wifi-boot79-r2tp-lag-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Local ../muyu-build/boot79b-dp-full23/",
 ]
 findings = [
@@ -1833,9 +1833,9 @@ sources = [
   "tools/wifi/boot/wifi-boot77-umac-compare.py",
   "tools/wifi/boot/wifi-boot78-h4-compare.py",
   "tools/wifi/boot/wifi-boot-matrix.py",
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Private ../muyu-private-dump/boot79b-xnu.log",
   "Private ../muyu-private-dump/boot79b-wifi.log",
 ]
@@ -1855,8 +1855,8 @@ name = "Wi-Fi WCN7850 Boot 79b pure-offline closure across 4 R2 rings, 665 BAR0 
 status = "host-verified"
 sources = [
   "tools/wifi/boot/wifi-boot79b-offline-closure-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Private ../muyu-private-dump/os4040/firmware/kiwi/amss20.bin",
   "Private ../muyu-private-dump/android-q6rom-rxdma-20261213/w_1e53800.bin",
   "Private ../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt",
@@ -1880,8 +1880,8 @@ name = "Wi-Fi WCN7850 Candidate H5 zero-reboot Android read-only capture (UMAC_R
 status = "device-verified"
 sources = [
   "tools/wifi/rxdma/wifi-wcss-umac14-h5-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "Private ../muyu-private-dump/android-wcss-umac14-h5-20261214/manifest.json",
   "Private ../muyu-private-dump/android-wcss-umac14-h5-20261214/SHA256SUMS",
 ]
@@ -1903,8 +1903,8 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/dp_host.cpp",
   "tools/wifi/boot/wifi-boot80-q6peek-h5-compare.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
 ]
 findings = [
   "Added default-off piano-wifi-q6peek bit1 (kQ6PeekH5Specs[15], 1,540 B/stage) in WifiDp.h + PianoWifi.cpp covering runtime rx0/1/3 R0 +0x30..+0x4c, UMAC_REG (0xe014), WCSS_REG (0xe0b4/b5/b6/ba), DMAC_REG (0xe094b/900), and s_pmm_r2 (@0x01564ec0), preserving bit0 (r2+tp) and default bootArg=0.",
@@ -1921,9 +1921,9 @@ subsystem = "wifi"
 name = "WCN7850 Boot 80 (piano-wifi-q6peek=3) device capture: rx0/1/3 R0 +0x30..+0x4c & H5 15-block comparison"
 status = "device-verified"
 paths = [
-  "docs/WIFI-MUYU-FLOW.md",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "tools/wifi/boot/wifi-boot80-q6peek-h5-compare.py",
   "tools/wifi/boot/wifi-boot79-q6peek-compare.py",
   "tools/wifi/boot/wifi-boot78-h4-compare.py",
@@ -1947,8 +1947,8 @@ name = "WCN7850 Boot 80 pure-offline closure: H5 5 diff blocks, VDEV +12ms asser
 status = "host-verified"
 paths = [
   "tools/wifi/boot/wifi-boot80-h5-closure-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -1970,8 +1970,8 @@ paths = [
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
   "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
   "tools/wifi/rxdma/wifi-qmi-phya-intsetup-closure-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -1991,8 +1991,8 @@ name = "WCN7850 pure-offline deep audit: Boot 53-80 history, 36 Run-2 WMI/WMI_IN
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-rxdma-deep-offline-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2012,8 +2012,8 @@ name = "WCN7850 pure-offline audit: RXDMA R2_TP==0 vs tp_addr paradox, HAL_SRNG 
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-rxdma-r2tp-srng-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2032,8 +2032,8 @@ name = "WCN7850 pure-offline audit: remaining 17 shared/ROM WMI handlers, 0xe094
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-wmi-l2l5-offline-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2052,8 +2052,8 @@ name = "WCN7850 pure-offline audit: whal_rxdma_ring_setup, HTT 0x0b/0x0c 1:1 dif
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2072,8 +2072,8 @@ name = "WCN7850 pure-offline closure: Q6 QMI WLFW dispatcher, Run 2 ROM-only WMI
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2092,8 +2092,8 @@ name = "WCN7850 pure-offline closure: remaining 5 L2-L5 transport diffs & full w
 status = "host-verified"
 paths = [
   "tools/wifi/rxdma/wifi-l2l5-transport-rxdma-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "README-WIFI.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/README.md",
   "porting.toml",
 ]
 evidence = [
@@ -2114,7 +2114,7 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
   "tools/wifi/boot/wifi-boot81-fwlog-audit.py",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "Added default-OFF piano-wifi-fwlog=0 support with bit 1 (options.captureFwlog) bounded 24-entry x 8-word ring capture of WMI diag (0x1d011) and debug message (0x1d003) events via linkdetail::recordFwlog and dumpFwlog(before-scan/after-scan/fail-state), committed locally at 1847fba.",
@@ -2135,8 +2135,8 @@ name = "WCN7850 Boot 81a Live: Single-Variable c19c4c0 Fixed-MLO TLV 0x26 + q6pe
 status = "device-verified"
 sources = [
   "drivers/soc/wifi/PianoWifi/WifiWlfw.h",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "docs/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
 ]
 findings = [
@@ -2160,8 +2160,8 @@ status = "device-verified"
 sources = [
   "drivers/soc/wifi/PianoWifi/WifiLink.h",
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
-  "docs/WIFI-QWZ-RXDMA.md",
-  "docs/WIFI-MUYU-FLOW.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-MUYU-FLOW.md",
   "tools/wifi/boot/wifi-boot-matrix.py",
 ]
 findings = [
@@ -2184,7 +2184,7 @@ name = "WCN7850 Candidate R1: Zero-Reboot HyperOS Q6 ROM Gap Capture (30,336 B) 
 status = "device-verified"
 sources = [
   "tools/wifi/firmware/wifi-q6rom-rxdma-r1-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "Captured 12 zero-reboot read-only entries (30,336 B, mem_type=0x25) on HyperOS _a via athdiagpfs into ../muyu-private-dump/android-q6rom-rxdma-r1-20261214/ with macos_esp untouched at f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a (rc=0, hard=0, soft=0, wifi_ok=True, probe_hi == probe_hi_end == 4ddb9308348b).",
@@ -2208,7 +2208,7 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
   "tools/wifi/firmware/wifi-fwlog-decode.py",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "Added stack-safe default-OFF piano-wifi-fwlog bit 2 (0x4) full tlv=0x11 capture using global BSS gFwlogFullBuf[32768] + compact FwlogFullMeta[24] in Link (sizeof(Link) < 12288), emitting fwlogfull & incremental 16-word fwloghex lines (commit 3f1584a).",
@@ -2229,7 +2229,7 @@ name = "WCN7850 Boot 82 Live Test & Stock kiwi/Data20.msc 478/478 Full tlv=0x11 
 status = "device-verified"
 sources = [
   "tools/wifi/firmware/wifi-fwlog-decode.py",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "Boot 82 (piano-wifi-fwlog=7, q6peek=1) captured 29 0x1d011 events (42700 B) and fwlogfull 22/32288 B (dropped 7) alongside after-scan q6peek rx0_tp=0x18 rx1_tp=0 rx3_tp=0 dst0_hp=0x80; immediately restored macos_esp to f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a on Android _a.",
@@ -2253,7 +2253,7 @@ sources = [
   "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
   "drivers/soc/wifi/PianoWifi/tests/wmi_host.cpp",
   "tools/wifi/boot/wifi-boot82-fwlog-xref.py",
-  "docs/WIFI-QWZ-RXDMA.md",
+  "docs/wifi/WIFI-QWZ-RXDMA.md",
 ]
 findings = [
   "Built tools/wifi/boot/wifi-boot82-fwlog-xref.py verifying all 8 wpm_change_req strings in amss20.bin, Hexagon v68 disassembly of wal_rx_ring_setup_msg_handler (0x0189ca04 call 0x01c49c68 -> 0x0189ca08 -> 0x0189ca5c call 0x01288438 -> 0x0189ca64 call 0x0136fa90), Android vs macOS 0x3003 SCAN_SET_CHAN_LIST reg_info diffs, 58 CTL_ENGINE Rule NOT FOUND hits (52 with regDmn=255), and gDeferDropped=316 root cause (480-line kDeferLines overflow).",
@@ -2270,7 +2270,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot83_fwlog_all_live"
-title = "WCN7850 Boot 83 live test: lossless 28/28 frames 1608/1608 Q6 fwlog decode + RX flush/dst0 IRQ root-cause clue (docs/WIFI-QWZ-RXDMA.md §68)"
+title = "WCN7850 Boot 83 live test: lossless 28/28 frames 1608/1608 Q6 fwlog decode + RX flush/dst0 IRQ root-cause clue (docs/wifi/WIFI-QWZ-RXDMA.md §68)"
 category = "wifi"
 status = "device-verified"
 verification_level = "device-verified"
@@ -2286,8 +2286,8 @@ evidence = [
   "../muyu-private-dump/boot83-xnu.log (396988 B, sha256 d2b4d0cca411d865f35bf0229346a1e0e590052db70f76bd6b07f3cc16ff7ea6)",
   "../muyu-private-dump/boot83-wifi.log (245874 B, sha256 2a3379eca4a882fb3759a096b476e30e7100f0e2ff94eb8a194824a21faae209)",
   "../muyu-private-dump/boot83-fwlog-decoded.json (tools/wifi/firmware/wifi-fwlog-decode.py --check: 28/28 full, 1608/1608 matched)",
-  "docs/WIFI-QWZ-RXDMA.md (§68)",
-  "README-WIFI.md (item 54)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§68)",
+  "docs/wifi/README.md (item 54)",
 ]
 blockers = [
   "Live RX during scan dwell is blocked because dst0 (RXDMA2FW) frames do not fire Q6 live RX IRQ and whalStopPcuReceive returns status: 0x8 until channel-change force reset/suspend-resume drains buffered frames.",
@@ -2298,7 +2298,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot83_fwlog_xref_offline"
-title = "WCN7850 Boot 83 pure-offline Q6 disassembly: whalStopPcuReceive status:0x8, DMAC_M0 IRQ routing, and SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §69)"
+title = "WCN7850 Boot 83 pure-offline Q6 disassembly: whalStopPcuReceive status:0x8, DMAC_M0 IRQ routing, and SLP_TMR=0 (docs/wifi/WIFI-QWZ-RXDMA.md §69)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2311,8 +2311,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/boot/wifi-boot83-fwlog-xref.py --selftest --check PASS (msgs=1608/1608, wal_rx_burst=8, slp_tmr_zero=8, whal_en_intr=0x01363ae4, boot80_906020=02850cd0, android_906020=03850cf1, dst0_r0_misc=004080c0/028080c0/01c080c0; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§69)",
-  "README-WIFI.md (item 55)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§69)",
+  "docs/wifi/README.md (item 55)",
 ]
 blockers = [
   "Android h_906000.bin (64 B) stops at +0x3c so live 0xe0906040..7f (D_IMR_BUS_REQ/D_ISR_RX_OK/D_IMR_RX_OK) and Android 0xe0b900a8 (SLP_TMR) plus Q6 ROM caller 0x1c45f90 window (0x01c45800..0x01c46400) remain uncaptured.",
@@ -2323,7 +2323,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_android_dmac_irq_slp_r2"
-title = "WCN7850 Candidate R2: Zero-reboot HyperOS read-only DMAC_M0/M1 IRQ masks (0xe0906078=0x54), SLP_TMR 32.8 kHz, and Q6 ROM caller 0x1c45f90/rx_suspend (docs/WIFI-QWZ-RXDMA.md §70)"
+title = "WCN7850 Candidate R2: Zero-reboot HyperOS read-only DMAC_M0/M1 IRQ masks (0xe0906078=0x54), SLP_TMR 32.8 kHz, and Q6 ROM caller 0x1c45f90/rx_suspend (docs/wifi/WIFI-QWZ-RXDMA.md §70)"
 category = "wifi"
 status = "device-verified"
 verification_level = "device-verified"
@@ -2336,8 +2336,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-dmac-irq-slp-r2-xref.py --selftest --check PASS (reads=15/15, bytes=8612, 903070=00000dbf, 6078=00000054, 9078=00000054, slp_tmr=0x013e24aa @ 32832.18 Hz, boot83_slp_zero=8; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§70)",
-  "README-WIFI.md (item 56)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§70)",
+  "docs/wifi/README.md (item 56)",
 ]
 blockers = [
   "Unproven whether SLP_TMR=0 causes scan-dwell dst0 IRQ silence or rx1_tp=rx3_tp=0; 0xe0903070=0x0dbf source and macOS live readings for PMK8550 GPIO3 (0xba00), 0xe0903070, 0xe0906040..7f, and 0xe0b9001c/a8 remain unverified.",
@@ -2348,7 +2348,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_dmac3070_slptmr_offline"
-title = "WCN7850 Pure-Offline Closure: DMAC_CMN 0xe0903030/3070, All 5 SLP_TMR Firmware Refs, and cnss2/PMK8550 Clock/PDC Contract (docs/WIFI-QWZ-RXDMA.md §71)"
+title = "WCN7850 Pure-Offline Closure: DMAC_CMN 0xe0903030/3070, All 5 SLP_TMR Firmware Refs, and cnss2/PMK8550 Clock/PDC Contract (docs/wifi/WIFI-QWZ-RXDMA.md §71)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2361,8 +2361,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-dmac3070-slptmr-offline-xref.py --selftest --check PASS (903070=00000dbf, boot80_u14_diffs=0, u14=(00000003,0000fdff), slp_hits=5/5, pdc=11, xo=0x1103; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§71)",
-  "README-WIFI.md (item 57)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§71)",
+  "docs/wifi/README.md (item 57)",
 ]
 blockers = [
   "macOS live values for 0xe0903070 (vs Android 0x00000dbf), 0xe0906040..7f, 0xe0b9001c/a8, and PMK8550 GPIO3 (SID 0 PPID 0xba) remain unmeasured on macOS.",
@@ -2373,7 +2373,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot84_dmac3070_offline_prep"
-title = "WCN7850 Boot 84 Pure-Offline Prep: Default-OFF Read-Only R2 DMAC_CMN/SLP_TMR q6peek Bit2 + PMK8550 GPIO3 SPMI Probe, 14/14 Host Tests, 5/5 ASan & Offline KC/Image (docs/WIFI-QWZ-RXDMA.md §72)"
+title = "WCN7850 Boot 84 Pure-Offline Prep: Default-OFF Read-Only R2 DMAC_CMN/SLP_TMR q6peek Bit2 + PMK8550 GPIO3 SPMI Probe, 14/14 Host Tests, 5/5 ASan & Offline KC/Image (docs/wifi/WIFI-QWZ-RXDMA.md §72)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2387,8 +2387,8 @@ evidence = [
   "14/14 PianoWifi host unit tests + 5/5 ASan/UBSan (wmi/sta/dp/ba/qmi, UBSAN_OPTIONS=halt_on_error=1) PASS.",
   "python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check PASS (specs=8/8, bytes=220, pmk_gpio3=0x0ba, kc=ab56b9df83cc; --out inside repo rc=2); wifi-boot80-q6peek-h5-compare.py, wifi-dmac3070-slptmr-offline-xref.py, wifi-dmac-irq-slp-r2-xref.py, wifi-flow-audit.py all PASS.",
   "shasum -a 256 -c ../muyu-build/boot84-dmac3070/image/SHA256SUMS all OK (esp.simg sparse round-trip verified).",
-  "docs/WIFI-QWZ-RXDMA.md (§72)",
-  "README-WIFI.md (item 58)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§72)",
+  "docs/wifi/README.md (item 58)",
 ]
 blockers = [
   "Live macOS readings for 0xe0903070 (vs Android 0x00000dbf), 0xe0906040..7f, 0xe0b9001c/a8, and PMK8550 GPIO3 (0x0ba) await user authorization for a single controlled Boot 84 run (piano-wifi-q6peek=5).",
@@ -2399,7 +2399,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot84_dmac3070_live"
-title = "WCN7850 Boot 84 Live Read-Only Capture: 0xe0903070=0x9 (Missing 0x0db6), 0xe0906040..7f Parity & PMK8550 GPIO3 src=00/SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §73)"
+title = "WCN7850 Boot 84 Live Read-Only Capture: 0xe0903070=0x9 (Missing 0x0db6), 0xe0906040..7f Parity & PMK8550 GPIO3 src=00/SLP_TMR=0 (docs/wifi/WIFI-QWZ-RXDMA.md §73)"
 category = "wifi"
 status = "device-verified"
 verification_level = "device-verified"
@@ -2412,8 +2412,8 @@ current_state = [
 evidence = [
   "python3 tools/wifi/boot/wifi-boot84-dmac3070-compare.py --selftest --check --log ../muyu-private-dump/boot84-wifi.log --out ../muyu-private-dump/boot84-dmac3070-compare.json PASS.",
   "python3 tools/wifi/firmware/wifi-fwlog-decode.py --selftest --check --log ../muyu-private-dump/boot84-wifi.log PASS (1610/1610 decoded).",
-  "docs/WIFI-QWZ-RXDMA.md (§73)",
-  "README-WIFI.md (item 59)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§73)",
+  "docs/wifi/README.md (item 59)",
 ]
 blockers = [
   "Source of 0x0db6 bits in 0xe0903070 on Android (vs macOS 0x9) and Android PMK8550 GPIO3 register encoding (vs macOS mode=00 src=00 out=01 en=80) remain to be traced.",
@@ -2424,7 +2424,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot84_0db6_offline_closure"
-title = "WCN7850 Pure-Offline Closure of Boot 84 Deltas: 0xe0903070 0x0db6, Boot 77 0xe0903084 & 0xe0906014=0x6 (docs/WIFI-QWZ-RXDMA.md §74)"
+title = "WCN7850 Pure-Offline Closure of Boot 84 Deltas: 0xe0903070 0x0db6, Boot 77 0xe0903084 & 0xe0906014=0x6 (docs/wifi/WIFI-QWZ-RXDMA.md §74)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2437,8 +2437,8 @@ current_state = [
 evidence = [
   "python3 tools/wifi/boot/wifi-boot84-0db6-offline-xref.py --selftest --check PASS (boot84_903070=0x9, r2=0xdbf, err_delta=0x0db6, 903084=(0x0 vs 0x7fff), 6014_and=0x6; --out inside repo rc=2).",
   "tools/wifi/boot/wifi-boot84-dmac3070-compare.py & tools/wifi/rxdma/wifi-dmac3070-slptmr-offline-xref.py --selftest --check PASS.",
-  "docs/WIFI-QWZ-RXDMA.md (§74)",
-  "README-WIFI.md (item 60)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§74)",
+  "docs/wifi/README.md (item 60)",
 ]
 blockers = [
   "DMAC_M0 non-idle state after scan (0xe0906020 bit24=0, 6030=2, 6034=0xe000, 603c=2) and HyperOS PMK8550 GPIO3 (0x0ba) live register baseline vs macOS mode=00 src=00 out=01 en=80 remain to be explained.",
@@ -2449,7 +2449,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_android_pmk8550_gpio3_r3"
-title = "WCN7850 Candidate R3: HyperOS Zero-Reboot Read-Only PMK8550 GPIO3 (alt_sleep_clk) Baseline vs Boot 84 (docs/WIFI-QWZ-RXDMA.md §75)"
+title = "WCN7850 Candidate R3: HyperOS Zero-Reboot Read-Only PMK8550 GPIO3 (alt_sleep_clk) Baseline vs Boot 84 (docs/wifi/WIFI-QWZ-RXDMA.md §75)"
 category = "wifi"
 status = "device-verified"
 verification_level = "device-verified"
@@ -2461,8 +2461,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py --selftest --check --out ../muyu-private-dump/android-pmk8550-gpio3-r3-xref.json PASS (files=12, wifi_ok=True, hyperos_gpio3_func1=True, boot84_src=0, slp=(0 vs 0x13e24aa); --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§75)",
-  "README-WIFI.md (item 61)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§75)",
+  "docs/wifi/README.md (item 61)",
 ]
 blockers = [
   "Proven that PMK8550 GPIO3 is not switched to func1 on macOS (explaining SLP_TMR_VAL=0), while exact causal link from SLP_TMR=0 to dst0 IRQ silence / DMAC_M0 6030=2/6034=0xe000/603c=2 / rx1_tp=rx3_tp=0 remains to be established.",
@@ -2473,7 +2473,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_dmac_m0_6030_offline_xref"
-title = "WCN7850 Pure-Offline Closure: DMAC_M0 0xe0906020/6030/6034/603c/6074 & SLP_TMR Coupling (docs/WIFI-QWZ-RXDMA.md §76)"
+title = "WCN7850 Pure-Offline Closure: DMAC_M0 0xe0906020/6030/6034/603c/6074 & SLP_TMR Coupling (docs/wifi/WIFI-QWZ-RXDMA.md §76)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2486,8 +2486,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py --selftest --check --out ../muyu-private-dump/dmac-m0-6030-offline-xref.json PASS (subblocks=24, dmac_channels=7, overlap=0, 6020_xor=0x1000021, dst0=0x88/0x60, rx1_tp=rx3_tp=0, slp_sites=5; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§76)",
-  "README-WIFI.md (item 62)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§76)",
+  "docs/wifi/README.md (item 62)",
 ]
 blockers = [
   "Individual bit field names inside 6030 bit 1 / 6034 bits 13..15 / 603c bit 1 / 6020 bit 5 remain unnamed without internal HWIO docs, and any indirect hardware-level effect of SLP_TMR=0 or un-dumped Q6 ROM on rx1/rx3 tp_addr writeback remains unverified.",
@@ -2498,7 +2498,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_rx_tp_writeback_offline_xref"
-title = "WCN7850 Pure-Offline Deep Dive: HAL_SRNG / rx_suspend_resume_msg Writeback & Active MAC1 Contrast (docs/WIFI-QWZ-RXDMA.md §77)"
+title = "WCN7850 Pure-Offline Deep Dive: HAL_SRNG / rx_suspend_resume_msg Writeback & Active MAC1 Contrast (docs/wifi/WIFI-QWZ-RXDMA.md §77)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2511,8 +2511,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-rx-tp-writeback-offline-xref.py --selftest --check --out ../muyu-private-dump/rx-tp-writeback-offline-xref.json PASS (vt=8, wal_rx_win=8, adv_tp_calls=0, android_tp=24, transitions=10, macos_boots=8, h2_mac1_9030_34_3c=['0x0','0x0','0x0']; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§77)",
-  "README-WIFI.md (item 63)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§77)",
+  "docs/wifi/README.md (item 63)",
 ]
 blockers = [
   "Pure-offline software/config boundary reached; dst0 R0 (+0x24/+0x28/+0x2c) and WBM2RXDMA_LINK R0 are unread on macOS, and whether hardware 32.768 kHz sleep clock (PMK8550 GPIO3 func1) or un-dumped Q6 ROM gates rx1/rx3 writeback remains unverified.",
@@ -2523,7 +2523,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_android_rxdma_r4"
-title = "WCN7850 Candidate R4: Zero-Reboot HyperOS Burst t0/t1, Missing RXDMA R0 Baselines & Q6 ROM Disassembly (docs/WIFI-QWZ-RXDMA.md §78)"
+title = "WCN7850 Candidate R4: Zero-Reboot HyperOS Burst t0/t1, Missing RXDMA R0 Baselines & Q6 ROM Disassembly (docs/wifi/WIFI-QWZ-RXDMA.md §78)"
 category = "wifi"
 status = "device-verified"
 verification_level = "device-verified + host-verified"
@@ -2536,8 +2536,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/rxdma/wifi-rxdma-r4-xref.py --selftest --check --out ../muyu-private-dump/android-rxdma-r4-xref.json PASS (reads=31, bytes=12716, esp_ok=True, dst0_descs=178, rx1_d=0x32, rx3_d=0x32, c9_calls=16; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§78)",
-  "README-WIFI.md (item 64)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§78)",
+  "docs/wifi/README.md (item 64)",
 ]
 blockers = [
   "macOS WBM2RXDMA_LINK/dst0 R0 remain uninspected live and hardware PMK8550 GPIO3 func1 (32.768 kHz SLP_TMR) A/B remains untested.",
@@ -2548,7 +2548,7 @@ next_action = [
 
 [[area]]
 id = "wifi_wcn7850_boot85_pmk_clk_offline_prep"
-title = "WCN7850 Boot 85 Offline Prep: Default-OFF R4 R0 q6peek + PMK8550 GPIO3 func1 Switch & Dual Single-Variable Images (docs/WIFI-QWZ-RXDMA.md §79)"
+title = "WCN7850 Boot 85 Offline Prep: Default-OFF R4 R0 q6peek + PMK8550 GPIO3 func1 Switch & Dual Single-Variable Images (docs/wifi/WIFI-QWZ-RXDMA.md §79)"
 category = "wifi"
 status = "host-verified"
 verification_level = "host-verified"
@@ -2561,8 +2561,8 @@ current_state = [
 ]
 evidence = [
   "python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check --out ../muyu-private-dump/boot85-prep-check.json PASS (specs=4, bytes=480, writes=5, kc=52e2382cb0fd, esp85a=f1481a20e2be, esp85b=4b54f10066f7, diff=['piano-wifi-pmk-sleep-clk=1']; --out inside repo rc=2).",
-  "docs/WIFI-QWZ-RXDMA.md (§79)",
-  "README-WIFI.md (item 65)",
+  "docs/wifi/WIFI-QWZ-RXDMA.md (§79)",
+  "docs/wifi/README.md (item 65)",
 ]
 blockers = [
   "Live macOS WBM2RXDMA_LINK/dst0 R0 baseline (Boot 85A) and whether restoring PMK8550 GPIO 3 func1 / SLP_TMR unblocks rx1/rx3 tp_addr writeback (Boot 85B) await user-authorized single-run device testing.",
@@ -2579,7 +2579,7 @@ evidence = [
   "User-authorized single Boot 85B run using isolated esp.img SHA-256 4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10 (+piano-wifi-pmk-sleep-clk=1 only over Boot 84/85A), followed by immediate restore back to HyperOS _a with macos_esp SHA-256 f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a verified.",
   "PMK8550 GPIO 3 (ppid 0x0ba apid 494 owner 0 type 10/12) configured cleanly (ok=1 writes=5 after mode=01 vin=00 pull=05 src=02 out=01 en=80); Q6 SLP_TMR ticked at 32,765.87 Hz (0x1448f -> 0x28992) and FWLOG aon_pmm_sync_success rose from 0 (8x fail in Boot 84) to 1 (2/2).",
   "Single variable restored full Level 6 RXDMA/DMAC health: rx1_tp=rx3_tp=rx0_tp=0x30 (dst0 0xc0/0xc0, exact 1:1:1:4), rx0/1/3 R0_RING_MISC returned to 0x000080c0, DMAC_M0 0xe0906020 stayed 0x03850cf1 (bit24=1 idle), whalStopPcuReceive status:0x8 and rx_suspend status:16 both dropped to 0, management frames streamed from +73 ms (visits 1, 24 frames / 12 BSSs, wal_rx.c:2256=20), and read-only q6peek=13 R4 4x R0 dumps matched Android R4/H2 (28/30 link/cmd/dst0, 25/30 err_dst modulo runtime pointers/counters).",
-  "Host regression locked by python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check --check-boot85b --log ../muyu-private-dump/boot85b-wifi.log and python3 tools/wifi/firmware/wifi-fwlog-decode.py --check (1583/1583 decoded); documented in docs/WIFI-QWZ-RXDMA.md section 80 and README-WIFI.md item 66.",
+  "Host regression locked by python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check --check-boot85b --log ../muyu-private-dump/boot85b-wifi.log and python3 tools/wifi/firmware/wifi-fwlog-decode.py --check (1583/1583 decoded); documented in docs/wifi/WIFI-QWZ-RXDMA.md section 80 and docs/wifi/README.md item 66.",
 ]
 next_action = [
   "Integrate PMK8550 GPIO 3 func1 32.768 kHz recovery into default PianoWifi bring-up path and prepare Level 7 real association (join + EAPOL/DHCP/data) test upon user authorization.",
@@ -2593,7 +2593,7 @@ evidence = [
   "Promoted PMK8550 GPIO 3 func1 (32.768 kHz alt_sleep_clk) configuration to default Level 2+ initialization (piano-wifi-pmk-sleep-clk=0 opt-out) in WifiSurvey.h and PianoWifi.cpp while keeping Level 1 reportPmic() strictly read-only and debug peek/diag knobs default 0.",
   "Added pmk8550SleepClkConfigured() idempotent fast-path (writesDone=0, why='already configured') and moved execution to ensurePmk8550SleepClk() under piano_wcn_pmu_lock right before powerUp() in both runCalPass() and runPass(); extended wifi_host.cpp unit tests.",
   "Added pure-offline tools/wifi/firmware/wifi-l7-join-audit.py verifying Level 7 order (qwzOrder=false) and 8/10 WMI TLV payload byte lengths exact against Android kprobe_cold_init.txt & qca_cld3_kiwi_v2.ko, while logging 2 Kiwi v2 trailing-word watch-items (VDEV_UP 0x5005 36 B vs 40 B, PEER_ASSOC 0x6005 248 B fixed vs 252 B / 428 B stock).",
-  "Verified 14/14 C++ host unit tests + 6/6 ASan/UBSan suites (wmi/sta/dp/ba/qmi/wifi) + wifi-l7-join-audit.py + wifi-boot85-prep-compare.py (--check-boot85b) + wifi-flow-audit.py all PASS offline; documented in docs/WIFI-QWZ-RXDMA.md section 81 and README-WIFI.md item 67.",
+  "Verified 14/14 C++ host unit tests + 6/6 ASan/UBSan suites (wmi/sta/dp/ba/qmi/wifi) + wifi-l7-join-audit.py + wifi-boot85-prep-compare.py (--check-boot85b) + wifi-flow-audit.py all PASS offline; documented in docs/wifi/WIFI-QWZ-RXDMA.md section 81 and docs/wifi/README.md item 67.",
 ]
 next_action = [
   "Build clean KC offline and prepare user-authorized single-run Level 7 real association + EAPOL/DHCP/data verification plan with immediate macos_esp restore.",

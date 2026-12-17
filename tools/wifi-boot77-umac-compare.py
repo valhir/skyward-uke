@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot77-umac-compare.py

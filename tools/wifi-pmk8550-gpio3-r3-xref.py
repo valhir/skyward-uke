@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py

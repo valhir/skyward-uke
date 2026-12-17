@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot79-q6peek-compare.py

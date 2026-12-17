@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-pre-vdev-cold-init-diff.py

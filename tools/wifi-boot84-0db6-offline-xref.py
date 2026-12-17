@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot84-0db6-offline-xref.py

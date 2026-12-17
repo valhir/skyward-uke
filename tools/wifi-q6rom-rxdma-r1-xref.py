@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6rom-rxdma-r1-xref.py

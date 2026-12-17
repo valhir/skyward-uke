@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot80-q6peek-h5-compare.py

@@ -8,6 +8,6 @@ Wi-Fi 专项分析脚本按用途分组。命令从仓库根目录运行；涉�
 - [`rxdma/`](rxdma/)：RXDMA、SRNG、DMAC、UMAC/WBM、QMI/WMI 路径交叉核对。
 - [`qwz/`](qwz/)：OpenBSD QWZ 对照工具及其主机模拟 C++ 适配层。
 
-先运行脚本的 `--help`，并阅读对应的 [Wi-Fi 流程记录](../../docs/WIFI-MUYU-FLOW.md) 或 [RXDMA 文档索引](../../docs/WIFI-QWZ-RXDMA.md)。主机静态分析不等于设备验证；输出、固件和原始日志应保存在仓库外。
+先运行脚本的 `--help`，并阅读对应的 [Wi-Fi 流程记录](../../docs/wifi/WIFI-MUYU-FLOW.md) 或 [RXDMA 文档索引](../../docs/wifi/WIFI-QWZ-RXDMA.md)。主机静态分析不等于设备验证；输出、固件和原始日志应保存在仓库外。
 
-旧的 `tools/wifi-*.py`、`tools/qwz-rxdma-port.cpp` 与 `tools/qwz-rxdma-shim.h` 路径保留为符号链接兼容入口。新文档和代码请使用本目录下的实际路径。
+所有分析脚本统一从本目录的分组子目录直接调用。

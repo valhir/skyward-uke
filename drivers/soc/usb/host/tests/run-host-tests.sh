@@ -27,7 +27,7 @@ for csrc in FatVolume.c QcomGlink.c QcomMdt.c QcomQmp.c QcomRpmh.c QcomSmem.c Qc
   "$CC" "${CFLAGS[@]}" \
     -I"$HOST_DIR/adsp" \
     -I"$HOST_DIR/PianoUsbHost" \
-    -I"$HOST_DIR/include" \
+    -I"$ROOT/drivers/common/include" \
     -c "$HOST_DIR/adsp/$csrc" -o "$obj"
   ADSP_OBJS+=("$obj")
 done
@@ -35,7 +35,7 @@ done
 "$CXX" "${CXXFLAGS[@]}" \
   -I"$HOST_DIR/adsp" \
   -I"$HOST_DIR/PianoUsbHost" \
-  -I"$HOST_DIR/include" \
+  -I"$ROOT/drivers/common/include" \
   "$HOST_DIR/adsp/tests/pmic_glink_ucsi_host.cpp" "${ADSP_OBJS[@]}" \
   -o "$TMP_DIR/pmic_glink_ucsi_host"
 "$TMP_DIR/pmic_glink_ucsi_host"
@@ -51,7 +51,7 @@ run_cxx_test() {
 COMMON_CXX_INCS=(
   -I"$HOST_DIR/PianoUsbHost"
   -I"$HOST_DIR/PianoDwc3"
-  -I"$HOST_DIR/include"
+  -I"$ROOT/drivers/common/include"
   -I"$ROOT/drivers/common/smmu"
   -I"$TMP_DIR"
 )

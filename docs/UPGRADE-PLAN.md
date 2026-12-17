@@ -7,7 +7,7 @@
   - `UniXNU/UniXNU-sheng`（小米平板 6S Pro / SM8550）：组件化目录契约、CI/台账校验、AWDL/AirDrop、`QcomIris`、`KeyboardCover`、Audio HAL、睡眠静默（`ShengSleep`）
   - `lenzhang/UniXNU-xiaomipad8pro`（小米平板 8 Pro / SM8750，`piano`）：36 模块清晰拆分、`PianoDpu` 完整切片、`PianoThermal`、`PianoSensors`/`PianoAuto`、桌面 UX/OSK、可复现构建与持久化安装/回滚体系
 
-> **安全红线（延续自 [Phase 0 调研报告](RESEARCH-PHASE0.md#4-小米平板-7-pro-muyu-硬性安全红线前人实机血泪教训)）**：
+> **安全红线（延续自 [Phase 0 调研报告](archive/RESEARCH-PHASE0.md#4-小米平板-7-pro-muyu-硬性安全红线前人实机血泪教训)）**：
 > 1. 绝不重新上锁 Bootloader，绝不刷写低版本底包或触碰 31 个受保护原厂分区；
 > 2. 所有内核/驱动/用户态改动先通过主机 ASan/UBSan 门禁，再经 `fastboot boot` + `data-persist=2 data-store-flatten=0` 易失性 RAM 启动验证，通过后再讨论 `macos_esp` 持久化更新；
 > 3. 绝不直接照搬 SM8550/SM8750 寄存器偏移、OPP 表或安全/硬件身份固件，所有 `cliffs`/SM8635 硬件常量必须以本机 `live-fdt`、厂商模块核对或实机只读探测为准。
@@ -23,7 +23,7 @@
 | 基础平台 | `ARMPlatformStandIn` | [drivers/common/platform/](../drivers/common/platform/) + 外部 `native` | `device-verified` | 核心源直接抽取自外部 `UniXNU-xiaomipad8pro` 旧提交 `2438556c` |
 | 存储 | `NativeUfs` / `NativeRamBlock` | [drivers/soc/ufs/](../drivers/soc/ufs/) / [ramblock/](../drivers/common/ramblock/) | `device-verified` | 编译宏仍沿用 `NATIVE_UFS_SM8750=1`；`tests/` 未接入统一运行器 |
 | 密码与占位网 | `SoftwareAES` / `PianoNullEthernet` | [crypto/](../drivers/common/crypto/) / [network/](../drivers/common/network/) | `device-verified` | 基础稳定 |
-| 显示与 DPU | `NativeGopDisplay` / `PianoDpu` | [drivers/soc/display/](../drivers/soc/display/) | `device-verified` | 链接 [MuyuDpuSlicesStub.cpp](../drivers/soc/display/PianoDpu/MuyuDpuSlicesStub.cpp)，刷新率切换/夜览 PCC/面板休眠均为 stub；实机曾见 `hw-cursor=0`、`ubwc=0` |
+| 显示与 DPU | `NativeGopDisplay` / `PianoDpu` | [drivers/soc/display/](../drivers/soc/display/) | `device-verified` | 已切换到 [DpuSlices.cpp](../drivers/soc/display/PianoDpu/DpuSlices.cpp)（原占位 stub 已移除）；刷新率切换、夜览 PCC、面板休眠与 120 Hz UBWC4 零拷贝仍需持续回归与补强 |
 | 触控/背光/按键 | `MuyuTouch` / `MuyuBacklight` / `PianoInput` / `PianoPolicy` | [drivers/board/muyu/](../drivers/board/muyu/) / [policy/](../drivers/common/policy/) | `device-verified` | `PianoPolicy` 仅实现背光+触控“假息屏”，尚未接真系统睡眠；背光仍使用 `ErhaiBacklight` 名称 |
 | GPU 与 Metal | `MuyuGpu` + `NativeMetal V2` / `Turnip` | [drivers/soc/gpu/](../drivers/soc/gpu/) / [userland/native-metal-v2/](../userland/native-metal-v2/) | `device-verified` (至 Wave 52) | **Wave 53（`0042` 补丁）待 RAM 实机验证**；`MuyuThermalGuard` 与 CPU EPSS 耦合在 `MuyuGpu.cpp` 内；缺少应用兼容矩阵 |
 | 视频硬解 | `PianoVideo` | [drivers/soc/video/PianoVideo/](../drivers/soc/video/PianoVideo/) | `host-verified` | Iris 3.0 2-pipe 已移植并过主机测试，**尚未执行 `piano-video=1..6` 真机验证** |
@@ -63,7 +63,7 @@ flowchart LR
    - 使用 `/Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img`（`muyu-gpu-metal=2`）实机验证 Wave 53 `NMV2Heap` 布局缓存与叶锁优化，对比 Wave 52 遥测基线。
    - 参照 `UniXNU-xiaomipad8pro` 的应用检查清单，补充 **Chrome / Safari WebGPU、VS Code（Electron）、着色器缓存二次启动、常规 Metal 3D** 回归结果。
 2. **Wi-Fi Boot 87 & Boot 88（WPA3-SAE）**：
-   - 按 [README-WIFI.md](../README-WIFI.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
+   - 按 [wifi/README.md](wifi/README.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
 3. **Video 硬解（`PianoVideo`）**：
    - 执行 [porting.toml](../porting.toml) 中待办的 `piano-video=1..6 piano-video-vt=1` 阶梯 RAM 验证（只读调查 -> 192 MHz 上下电 -> PAS 9 固件 `vpu30_2v.mbn` -> SMMU/HFI -> H.264/HEVC 单帧与 4K 解码），重点观测 12 GB RAM 机型下的 VPU 页锁定内存开销。
 
@@ -93,7 +93,7 @@ flowchart LR
   4. `PianoUsbHost` 仅保留 Type-C 角色管理、UCSI 客户端、QMP/eUSB2 PHY 与 DWC3/xHCI 切换。
 
 #### B2. 拆分独立温控与 CPUFreq 子系统（`MuyuThermal`）
-- **现状问题**：[MuyuThermalGuard.h](../drivers/soc/gpu/macos/MuyuThermalGuard.h) 与 CPU EPSS 调频逻辑直接写在 `MuyuGpu.cpp` 内，缺少独立的 `PianoThermal` kext。
+- **现状问题**：[MuyuThermalGuard.h](../drivers/soc/thermal/MuyuThermalGuard.h) 原先与 CPU EPSS 调频逻辑直接耦合在 `MuyuGpu.cpp` 内（现已拆出 `MuyuThermal` kext，仍在持续解耦完善中）。
 - **重构目标**（对标 `piano` `PianoThermal` 与 `sheng` `ThermalProbe` / `CpuFreqProbe`）：
   1. 新建 `drivers/soc/thermal/`（发布 `MuyuThermal`），独立负责三组 `tsens-v2`（`0x0c228000` / `0x0c229000` / `0x0c22a000`）、PMIC ADC / NTC 温度采样、三簇 CPU EPSS（A520 / A720 / X4）与 L3 EPSS 调频、触控/渲染帧升频联动，以及 LMh 限频统计。
   2. `MuyuGpu` 仅通过 `IOService::callPlatformFunction` 或共享原子状态接收 GPU 温控限频挡位，自身不再越权管理 CPU EPSS。
@@ -113,7 +113,7 @@ flowchart LR
 
 **目标**：对标 `UniXNU-sheng` 与 `UniXNU-xiaomipad8pro` 的日常可用标准，补足显示高刷/护眼、真睡眠唤醒、AirDrop/AWDL 与音频保护。
 
-#### C1. 完整实现 `PianoDpu` 切片（替换 `MuyuDpuSlicesStub.cpp`）
+#### C1. 完整完善 `PianoDpu` 切片与显示高级特性
 - **参考**：`UniXNU-xiaomipad8pro` `package/PianoDpu/DpuSlices.cpp` 及 [DpuSlices.h](../drivers/soc/display/PianoDpu/DpuSlices.h)。
 - **实施要点**：
   1. 以本机 CSOT O81 面板实测参数替换头文件里残留的 SM8750 `2310` 行等常量（确认 `muyu` 120/144/60 Hz 的准确 `TOTAL` / `VFP` / `HFP` / DPU TOP 中断号）。

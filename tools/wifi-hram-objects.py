@@ -1,1 +1,0 @@
-wifi/firmware/wifi-hram-objects.py

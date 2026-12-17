@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py

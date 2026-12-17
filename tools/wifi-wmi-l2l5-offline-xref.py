@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-wmi-l2l5-offline-xref.py

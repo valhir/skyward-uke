@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6-rxring-xref.py

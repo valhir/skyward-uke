@@ -66,7 +66,7 @@
 #include "GopShot.h"
 #include "GopShotDiagnostics.h"
 #include "CopyRows.h"
-#include "../include/PianoGpuQualificationDisplay.h"
+#include <PianoGpuQualificationDisplay.h>
 #include "DisplayHold.h"
 #include "MuyuGpuUbwc.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)

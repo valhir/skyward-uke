@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6-layout.py

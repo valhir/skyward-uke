@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot78-h4-compare.py

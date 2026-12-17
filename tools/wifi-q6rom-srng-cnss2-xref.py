@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6rom-srng-cnss2-xref.py

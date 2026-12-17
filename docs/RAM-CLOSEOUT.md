@@ -80,6 +80,6 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic|
 - [ ] desktop 确认 V2、gl=1 和 AppleMetalOpenGLRenderer。TestUFO 前台稳定 60 s，记录 Hz、FPS 和掉帧。Chrome 检查 chrome://gpu，分别运行 WebGL2 和 WebGPU 场景，Safari 运行 WebGPU，记录适配器与实际画面，排除软件渲染。VS Code 查看 GPU 状态，连续滚动、切窗口和缩放，检查黑屏、花屏及崩溃。
 - [ ] 另计连续 10–15 分钟混合负载，建议满 15 分钟。记录起止、每分钟温度和帧率、前后及空闲后 wired 页，检查心跳、重置、卡死和持续内存增长。复位时间从启动算，余量不足单独重启。240 s 冒烟不能替代长稳。
 - [ ] video 先查 VT attach result=0。QuickTime 和 Safari 各播 3840×2160 60 fps AVC、HEVC Main10 各 60 s，逐格记录 VT 硬解会话、NV12 / P010 (x420)、呈现帧率、丢帧、音画同步。前后跨关键帧拖动五次、连续 Seek 后取消或关窗并重开，查旧帧、卡死、SMMU fault、超时。缺少格式或会话证据则该项待证。用支持 VP9 的客户端确认 VT 拒绝 -12910、软件解码继续播放、再次播放 AVC 成功。只见拒绝码不能判软解通过。
-- [ ] Wi-Fi 可选。仅已有易失 supplicant 时按 [Boot 88](../README-WIFI.md) 核对配置，沿用本页启动方式。用 WPA2 对照和 WPA3-only AP，记录 SAE Group 19、PMF、四次握手、协商 PHY/BA/密码套件、DHCP、网关 ping、重连及双向流量。排除降级 PSK。312cac5 各项解限只计实际协商到的组合，未启用标跳过。
+- [ ] Wi-Fi 可选。仅已有易失 supplicant 时按 [Boot 88](wifi/README.md) 核对配置，沿用本页启动方式。用 WPA2 对照和 WPA3-only AP，记录 SAE Group 19、PMF、四次握手、协商 PHY/BA/密码套件、DHCP、网关 ping、重连及双向流量。排除降级 PSK。312cac5 各项解限只计实际协商到的组合，未启用标跳过。
 
 每轮回传 Git SHA、镜像 SHA、启动参数、UTC 操作时间线、采样和应用观测，按通过、失败、待证、跳过分别记录。可附已有 DBGC 的散列及脱敏原文，标清所属轮次。本轮关闭持久日志，旧 DBGC 不能代替现场输出。删去口令、密钥和网络标识。

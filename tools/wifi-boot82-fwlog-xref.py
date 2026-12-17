@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot82-fwlog-xref.py

@@ -19,7 +19,7 @@
 
 ## Wi-Fi 离线分析工具
 
-Wi-Fi 专项脚本已按用途整理到 [`tools/wifi/`](wifi/README.md)；旧路径保留符号链接兼容入口。交接状态与研究记录见 [Wi-Fi 文档索引](../docs/README.md#wifi)。
+Wi-Fi 专项脚本已按用途整理到 [`tools/wifi/`](wifi/README.md)。交接状态与研究记录见 [Wi-Fi 文档索引](../docs/README.md#wifi)。
 
 ### Unified host-test and CI checks
 

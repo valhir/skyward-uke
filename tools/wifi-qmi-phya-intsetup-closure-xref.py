@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-qmi-phya-intsetup-closure-xref.py

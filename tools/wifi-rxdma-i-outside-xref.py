@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-rxdma-i-outside-xref.py

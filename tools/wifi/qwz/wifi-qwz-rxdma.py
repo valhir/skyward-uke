@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline WCN7850 RXDMA comparison. Compile pinned qwz definitions and packet builders
 with synthetic ring addresses, then compare the port's real builders and saved Q6 logs.
-No device or network access. See docs/WIFI-QWZ-RXDMA.md.
+No device or network access. See docs/wifi/WIFI-QWZ-RXDMA.md.
 """
 import argparse
 import hashlib

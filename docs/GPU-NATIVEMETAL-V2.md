@@ -23,14 +23,13 @@
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
-| 内核选择器 (`boot-arg`) | `muyu-gpu-metal=1` -> `NativeAdrenoMetal`（保留回退） | **默认** / `muyu-gpu-metal=2` -> `NativeAdrenoMetalV2` + `IOGLBundleName=AppleMetalOpenGLRenderer`（`muyu-gpu-gl=0` 可关闭） |
+| 内核选择器 (`boot-arg`) | 已清理旧双跳用户态栈 | **默认** -> `NativeAdrenoMetalV2` + `IOGLBundleName=AppleMetalOpenGLRenderer`（`muyu-gpu-gl=0` 可关闭） |
 
-Switching 前已创建完整可回滚备份：
-- 基线分支与提交：`experiment/openbsd-qwz` @ `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`
-- Wave 53 / PR #73 回滚标签：`gpu/nativemetal-v2-wave53-pr73-20261217`（`964e6bf`）
-- 只读备份分支与标签：`backup/m2v-turnip-20261214`、`backup/pre-nativemetal-v2-20261214`（`52c791f568fb4d88ed1684fb1730e9ad5a787efb`）
+Switching 前已创建完整可回滚离线备份（分支与临时标签收口后已并入 `main` 单分支，历史基线提交 hash 保留在 Git 历史中）：
+- 切换前基线提交：`f5bdfdb6a5f41e12811e98b27f525256f7ec078a` / `52c791f568fb4d88ed1684fb1730e9ad5a787efb`
+- Wave 53 / PR #73 基线提交：`964e6bf`
 - 离线 Git Bundle：`/Users/yujiale/muyu-build/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle`（`git bundle verify` 通过）
-- 当前开发分支：`feat/native-metal-v2`
+- 当前唯一主分支：`main`
 
 ## 2. 上游锁定与 Adreno 735 (`0x43030b00` / `FD735`) 适配摘要
 
@@ -71,9 +70,9 @@ Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x430
 - **120/144 Hz 零拷贝显示闭环升级（`GopLayerRoles` + `DpuSlices` + 端到端 UBWC4 + Band-1 温控拐点）**：
   - **2 层 IOMFB 与硬件光标角色（`hw-cursor`）**：[`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) 与 [`GopCompose.h`](../drivers/soc/display/NativeGopDisplay/GopCompose.h)、[`GopLayerRoles.h`](../drivers/soc/display/NativeGopDisplay/GopLayerRoles.h) 将 `IOMFBNumLayers.MaxNumLayers` 提升至 `2`（支持 `native-gop-display-layers` 覆写），发布 `IOMFBRGBSupportsCursorOnSCLregionKey=true` 并禁用 YUV 拆层（`IOMFBYUVSupportKey=false` / `IOMFBYUV420UnSupported=true` / `IOMFBYUVPackedUnSupported=true`），按几何动态识别光标层与主平面，在 DMA4 拒绝时无损回退合成路径。
   - **SM8635 `DpuSlices` 与时间轴反馈**：[`DpuSlices.cpp`](../drivers/soc/display/PianoDpu/DpuSlices.cpp)、[`DpuRefresh.h`](../drivers/soc/display/PianoDpu/DpuRefresh.h)、[`DpuModeSwitch.h`](../drivers/soc/display/PianoDpu/DpuModeSwitch.h) 与 [`SwapChainTimeline.h`](../drivers/soc/display/SwapChainTimeline.h) 实现 CSOT O81（`htotal=572/477`, `vtotal=2310/4620`, `158,558,400 Hz`）60/120 Hz VFP 与 144 Hz HFP 切换及 `PresentFeedbackTracker` / 硬件 VSync 边沿反馈，解决 `ErhaiDpuBoard.h` 与 `pianodpu::slices` 命名空间冲突（重命名为 `kBoard*`）。
-  - **端到端 UBWC4 零拷贝扫出协议与 `"DPUQ"` 实显槽位校验（`Metal V2 ↔ KMD ↔ NativeGopDisplay ↔ PianoDpu`）**：新增 [`MuyuGpuUbwc.h`](../drivers/soc/gpu/include/MuyuGpuUbwc.h)；[`NativeAdrenoPublish.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp) 使用独立叶锁 `g.ubwc_lock` 维护 64 槽 PA 索引注册表（兼容 4 KiB 临时探测 BO 与伴随描述符释放），并新增 32 槽 DPU 实显 PA 环追踪（`native_adreno_dpu_note_pa` / `native_adreno_dpu_pa_seen` / `native_adreno_ubwc_forget_pa` 同步清理）；[`NativeAdrenoUserClient.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoUserClient.cpp) 在 `setMetadata` 处理 `"DPUQ"` (4 B，仅在 `native_adreno_dpu_pa_seen(pa)` 命中时返回成功，否则返回 `kIOReturnNotFound`)、`"UBWC"` (28 B 伴随)、`"UBWI"` (20 B 原地) 并严格校验 `4096/256/64` 对齐；[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 记录 `gMetalPluginName` 并打印 `MuyuGpu: %s reads MetalPluginName (%s)` 诊断日志、暴露 `"muyu-gpu-ubwc"` 平台查询；[`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) 暴露 `machdep.opd2404_dpu_ubwc_scanout` sysctl 并在 `dpuFlip()` 查询填充双平面 UBWC4 请求（默认开启 `piano-dpu-ubwc=2`）。
+  - **端到端 UBWC4 零拷贝扫出协议与 `"DPUQ"` 实显槽位校验（`Metal V2 ↔ KMD ↔ NativeGopDisplay ↔ PianoDpu`）**：新增 [`MuyuGpuUbwc.h`](../drivers/common/include/MuyuGpuUbwc.h)；[`NativeAdrenoPublish.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp) 使用独立叶锁 `g.ubwc_lock` 维护 64 槽 PA 索引注册表（兼容 4 KiB 临时探测 BO 与伴随描述符释放），并新增 32 槽 DPU 实显 PA 环追踪（`native_adreno_dpu_note_pa` / `native_adreno_dpu_pa_seen` / `native_adreno_ubwc_forget_pa` 同步清理）；[`NativeAdrenoUserClient.cpp`](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoUserClient.cpp) 在 `setMetadata` 处理 `"DPUQ"` (4 B，仅在 `native_adreno_dpu_pa_seen(pa)` 命中时返回成功，否则返回 `kIOReturnNotFound`)、`"UBWC"` (28 B 伴随)、`"UBWI"` (20 B 原地) 并严格校验 `4096/256/64` 对齐；[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 记录 `gMetalPluginName` 并打印 `MuyuGpu: %s reads MetalPluginName (%s)` 诊断日志、暴露 `"muyu-gpu-ubwc"` 平台查询；[`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) 暴露 `machdep.opd2404_dpu_ubwc_scanout` sysctl 并在 `dpuFlip()` 查询填充双平面 UBWC4 请求（默认开启 `piano-dpu-ubwc=2`）。
   - **GPU DCVS L11 Turbo 解锁与双环抢占（`sheng-gpu-preempt=2`）**：[`MuyuGpuDcvsPolicy.h`](../drivers/soc/gpu/package/MuyuGpuDcvsPolicy.h) 将 `kDragTurboHoldNs` 扩至 `250 ms`，下调高频/拖拽 Turbo 门限（`turboHighStreak >= 45%`、`dragDeadlineStreak >= 40%`，单窗 `>75%` 或 `runNs >= 24 ms` 或 `deadlineBoost && >=45%` 立即冲 L11，降档门限 `<=32%` 连 4 窗），并默认将纯 RAM 包切换为 `sheng-gpu-preempt=2`（`pack-nmv2-ram.py`）。
-  - **Band-1 交互 CPU 温控拐点调整**：[`MuyuThermalGuard.h`](../drivers/soc/gpu/macos/MuyuThermalGuard.h) 将 Smooth Band 1（`85–89°C`）钳位调整为 `dom0=58%, dom1=65%, dom2=64%`（保持 `dom0 <= 58%`, `dom1 <= 65%`，提高交互 Prime-X4 预算至 `64%`）。
+  - **Band-1 交互 CPU 温控拐点调整**：[`MuyuThermalGuard.h`](../drivers/soc/thermal/MuyuThermalGuard.h) 将 Smooth Band 1（`85–89°C`）钳位调整为 `dom0=58%, dom1=65%, dom2=64%`（保持 `dom0 <= 58%`, `dom1 <= 65%`，提高交互 Prime-X4 预算至 `64%`）。
 
 ## 3. 离线验证结果（对抗审查全修 + Patch `0005` + 门禁全绿实测）
 
@@ -164,9 +163,8 @@ fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram
 
 回退路径：
 1. **设备易失启动回退（断电/超时重启）**：因未刷写 ESP `BOOT.BIN` 或 UFS 分区，触发 `piano-reset-after=240` 看门狗或重启后设备即回到既有持久化系统状态。
-2. **Git 冻结与回退标签 / 分支**：
-   - Wave 53 / PR #73 回滚标签：`gpu/nativemetal-v2-wave53-pr73-20261217`（`964e6bf`）
-   - 冻结里程碑标签：`gpu/nativemetal-v2-freeze-20261216`（Wave 47-B 实机基线 + Wave 47-C 审查清理 + KMD 测试闭环，38 补丁）
-   - `git checkout backup/pre-nativemetal-v2-20261214`（tag `52c791f568fb4d88ed1684fb1730e9ad5a787efb`）
-   - `git checkout backup/m2v-turnip-20261214`（分支 `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`）
+2. **Git 历史提交参考**（仓库已收敛至 `main` 单分支并移除旧 `userland/metal`、`userland/turnip`）：
+   - Wave 53 / PR #73 节点提交：`964e6bf`
+   - 冻结里程碑提交：`d11d854`（Wave 47-B 实机基线 + Wave 47-C 审查清理 + KMD 测试闭环，38 补丁）
+   - 切换前基线提交：`52c791f568fb4d88ed1684fb1730e9ad5a787efb` / `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`
 3. **离线 Git Bundle 恢复**：从 `/Users/yujiale/muyu-build/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle` 克隆或解包恢复。

@@ -70,8 +70,10 @@ def run_suite(out_dir: Path, inputs: Path) -> None:
         str(bt_dir),
         "-I",
         str(out_dir),
-        "-I",
+                "-I",
         str(wifi_dir / "include"),
+        "-I",
+        str(repo / "drivers/common/include"),
         "-I",
         str(cmd_db_dir),
     ]

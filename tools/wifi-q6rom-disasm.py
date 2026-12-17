@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6rom-disasm.py

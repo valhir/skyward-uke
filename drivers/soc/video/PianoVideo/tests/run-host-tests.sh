@@ -4,7 +4,7 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(cd "$P/../../../.." && pwd)
-INC="$ROOT/drivers/soc/gpu/include"
+INC="$ROOT/drivers/common/include"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 

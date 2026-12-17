@@ -1,1 +1,0 @@
-wifi/firmware/wifi-athdiag-decode.py

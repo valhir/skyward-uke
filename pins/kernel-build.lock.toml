@@ -82,19 +82,3 @@ __PLK_DATA_CONST = 0x5b10000
 __PLK_LLVM_COV = 0x5b14000
 __PLK_LINKEDIT = 0x5b18000
 __LINKINFO = 0x5d3c000
-
-[mesa]
-url = "https://gitlab.freedesktop.org/mesa/mesa.git"
-commit = "6faf5977d56fb4d7b859a6047590e30b2573f811"
-
-[darling]
-image = "gunyahvm-macos-appleclang:20260608"
-url = "https://github.com/darlinghq/darling/releases/download/v0.1.20260608/debs_20260608.zip"
-filename = "debs_20260608.zip"
-sha256 = "27469ef3932da2e91dd7fb34b70e3628a3e54b7af9fb5480051f44af35eca1fd"
-
-[signer]
-url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-filename = "apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-commit = "2312b1e5bd77322c019613e0ca624e222c6c6e08"
-sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"

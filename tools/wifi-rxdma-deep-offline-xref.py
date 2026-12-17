@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-rxdma-deep-offline-xref.py

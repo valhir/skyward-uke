@@ -18,16 +18,16 @@
 | USB、按键、背光与触控 | 多项设备交互及外设场景 | 已有实机验证，逐项状态见对应文档 |
 | Adreno 735 / Metal | NativeMetal V2（补丁 `0001`–`0007`）+ OpenGL-over-Metal (`gl=1`) + UBWC4/hw-cursor `120 Hz` + 独立 `MuyuThermal` | 默认转正纯 RAM 冒烟已实机验证（240 s、`3,163` 次 100% UBWC4 零拷贝翻转、零告警/零故障）；桌面 WebGL/OpenGL 应用矩阵与 15 分钟长稳待测 |
 
-详细操作、验证条件和限制可能随开发变化，请优先查阅专项文档。`README-WIFI.md` 是 Wi-Fi 当前交接入口。
+详细操作、验证条件和限制可能随开发变化，请优先查阅专项文档。[Wi-Fi 操作与交接](docs/wifi/README.md) 是 Wi-Fi 当前交接入口。
 
 ## 文档导航
 
 - [完整文档索引](docs/README.md) · [驱动目录说明](drivers/README.md) · [工具索引](tools/README.md)
 
-- [Wi-Fi 操作与交接](README-WIFI.md)：最新设备结果、离线验证、构建交付物和后续步骤。
-- [Wi-Fi 驱动流程核查](docs/WIFI-MUYU-FLOW.md)：驱动与固件流程分析及验证边界。
+- [Wi-Fi 操作与交接](docs/wifi/README.md)：最新设备结果、离线验证、构建交付物和后续步骤。
+- [Wi-Fi 驱动流程核查](docs/wifi/WIFI-MUYU-FLOW.md)：驱动与固件流程分析及验证边界。
 - [Adreno 735 原生 Metal 路线](docs/GPU-NATIVEMETAL-V2.md)：GPU 驱动和用户态补丁开发记录。
-- [Phase 0 调研与早期路线图](docs/RESEARCH-PHASE0.md)：硬件差异、上游参考与项目早期规划；部分阶段描述可能已过时。
+- [Phase 0 调研与早期路线图（归档）](docs/archive/RESEARCH-PHASE0.md)：硬件差异、上游参考与项目早期规划；部分阶段描述已过时。
 - [移植证据台账](porting.toml)：子系统硬件事实、来源与验证等级。
 - [板级配置](boards/muyu/board.toml)：`muyu` 板级参数来源。
 
@@ -39,7 +39,7 @@
 
 ## 参考项目
 
-项目借鉴了 SM8750 平板的 macOS 移植工程、`muyu`/SM8635 硬件资料、SM7675 上游 macOS 桌面与 Adreno Metal 实现，以及 Project-Silicium 的板级 UEFI 工程。具体来源和使用范围请查阅 [调研报告](docs/RESEARCH-PHASE0.md)。
+项目借鉴了 SM8750 平板的 macOS 移植工程、`muyu`/SM8635 硬件资料、SM7675 上游 macOS 桌面与 Adreno Metal 实现，以及 Project-Silicium 的板级 UEFI 工程。具体来源和使用范围请查阅 [调研报告](docs/archive/RESEARCH-PHASE0.md)。
 
 ## 开发与验证
 

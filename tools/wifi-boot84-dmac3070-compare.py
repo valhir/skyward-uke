@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot84-dmac3070-compare.py

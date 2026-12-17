@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-tcl-rxdma-rings-xref.py

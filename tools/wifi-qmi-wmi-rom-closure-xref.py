@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py

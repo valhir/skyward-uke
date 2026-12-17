@@ -1,1 +1,0 @@
-wifi/boot/wifi-boot85-prep-compare.py

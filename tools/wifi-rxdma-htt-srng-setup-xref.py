@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py

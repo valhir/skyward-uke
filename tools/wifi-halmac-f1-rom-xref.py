@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-halmac-f1-rom-xref.py

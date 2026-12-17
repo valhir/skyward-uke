@@ -1,1 +1,0 @@
-wifi/qwz/wifi-qwz-rxdma.py

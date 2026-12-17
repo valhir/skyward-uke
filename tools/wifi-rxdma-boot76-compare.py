@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-rxdma-boot76-compare.py

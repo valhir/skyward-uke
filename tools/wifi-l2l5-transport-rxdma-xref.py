@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-l2l5-transport-rxdma-xref.py

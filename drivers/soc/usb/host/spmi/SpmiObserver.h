@@ -11,7 +11,7 @@
 #ifndef PIANO_POWER_SPMI_OBSERVER_H
 #define PIANO_POWER_SPMI_OBSERVER_H
 #include <stdint.h>
-#include "../include/PianoSpmi.h"   // the SPMI lock and the transactions every kext shares
+#include <PianoSpmi.h>   // the SPMI lock and the transactions every kext shares
 
 namespace pianopower {
 

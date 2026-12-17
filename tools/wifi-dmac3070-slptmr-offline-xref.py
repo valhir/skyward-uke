@@ -1,1 +1,0 @@
-wifi/rxdma/wifi-dmac3070-slptmr-offline-xref.py

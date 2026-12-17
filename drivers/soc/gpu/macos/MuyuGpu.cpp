@@ -280,14 +280,13 @@ public:
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
-static const char *gMetalPluginName = "NativeAdrenoMetal";
+static const char *gMetalPluginName = "NativeAdrenoMetalV2";
 
 bool AGXAccelerator::start(IOService *provider)
 {
     if (!IOAccelerator::start(provider))
         return false;
-    unsigned metalTrack = bootArg("muyu-gpu-metal", bootArg("sheng-gpu-metal", 2));
-    const char *pluginName = (metalTrack == 2) ? "NativeAdrenoMetalV2" : "NativeAdrenoMetal";
+    const char *pluginName = "NativeAdrenoMetalV2";
     gMetalPluginName = pluginName;
     setProperty("MetalPluginName", pluginName);
     const bool glEnabled = bootArg("muyu-gpu-gl", 1) != 0;
@@ -298,8 +297,8 @@ bool AGXAccelerator::start(IOService *provider)
     // Seatbelt admission combined with NativeAdrenoPublish's open type filter (0x4147 / 0x4148).
     setProperty("NativeSandboxGrantProcess", "WindowServer");
     registerService();
-    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName %s, track=%u, gl=%u)\n",
-          provider->getName(), pluginName, metalTrack, glEnabled ? 1u : 0u);
+    IOLog("MuyuGpu: AGXAccelerator started on %s (MetalPluginName %s, gl=%u)\n",
+          provider->getName(), pluginName, glEnabled ? 1u : 0u);
     return true;
 }
 

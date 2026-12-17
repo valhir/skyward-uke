@@ -8,7 +8,7 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-flags=(-I "$P/../../../common/include" -Wall -Wextra -Werror)
+flags=(-I "$P/../../../common/include" -I "$P/tests" -Wall -Wextra -Werror)
 ROOT=$(cd "$P/../../../.." && pwd)
 "${CC:-cc}" -std=c11 -c "$P/../kits/AdrenoPM4/AdrenoPM4.c" -o "$T/pm4.o"
 adreno="$P/../drivers/Adreno740"

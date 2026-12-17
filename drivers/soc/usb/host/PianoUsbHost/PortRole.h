@@ -14,7 +14,7 @@
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
-#include "../include/PianoUsbcContract.h"
+#include <PianoUsbcContract.h>
 
 namespace pianousbhost {
 

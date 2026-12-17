@@ -36,7 +36,7 @@ def run(path, tmp):
     src = path.parent.parent
     cmd = ([os.getenv("CC", "clang"), "-std=c11"] if path.suffix == ".c"
            else [os.getenv("CXX", "clang++"), "-std=c++20"])
-    cmd += ["-O1", "-pthread", "-I", str(src), str(path)]
+    cmd += ["-O1", "-pthread", "-I", str(src), "-I", str(ROOT / "drivers/common/include"), str(path)]
     cmd += ["-I", str(tmp)]
     if src.name == "PianoDpu":
         sys.path.insert(0, str(ROOT / "tools/build-support"))

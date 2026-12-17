@@ -1,1 +1,0 @@
-wifi/firmware/wifi-l7-join-audit.py

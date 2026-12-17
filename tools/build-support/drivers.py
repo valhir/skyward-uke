@@ -38,7 +38,7 @@ def stage_common_headers():
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
                 DRIVERS / 'common/log/LogLine.h',
                 DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h',
-                DRIVERS / 'soc/gpu/include/MuyuGpuUbwc.h'):
+                DRIVERS / 'common/include/MuyuGpuUbwc.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
             dst.write_bytes(src.read_bytes())
@@ -455,7 +455,7 @@ def video_driver(persistent):
         video / 'fw',
         video / 'vt',
         DRIVERS / 'soc/display/common',
-        DRIVERS / 'soc/gpu/include',
+        DRIVERS / 'common/include',
         INCLUDE,
         OUTPUT / 'include-shim',
     ]
@@ -519,7 +519,7 @@ def bluetooth_driver():
     with tarfile.open(archive) as files:
         files.extractall(stage, filter='data')
     archive.unlink()
-    shutil.copyfile(DRIVERS / 'soc/wifi/include/PianoSpmi.h', stage / 'package/include/PianoSpmi.h')
+    shutil.copyfile(DRIVERS / 'common/include/PianoSpmi.h', stage / 'package/include/PianoSpmi.h')
     board_header = Path('/build/bluetooth/MuyuWifiBoard.h')
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/muyu/board.toml', board_header)
     wcn_inc = DRIVERS / 'soc/wifi/include'
@@ -570,7 +570,7 @@ def usb_host_drivers():
             power / 'MuyuPowerSource.cpp',
         ],
         [
-            host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', host / 'include', adsp,
+            host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', adsp,
             power, power / 'protocol', INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output',
         ],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_USBHOST_STANDALONE=1'],

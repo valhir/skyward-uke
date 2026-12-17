@@ -1,1 +1,0 @@
-wifi/firmware/wifi-q6dump-compare.py
