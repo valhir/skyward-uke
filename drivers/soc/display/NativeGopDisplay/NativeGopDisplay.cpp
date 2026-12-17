@@ -2830,9 +2830,13 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
             if (!gpu && ensureGpu(true))
                 gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
             if (gpu) {
-                IOByteCount segLen = 0;
-                uint64_t anchorPa = surfaceMem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
-                if (!anchorPa && surfaceMem->prepare(kIODirectionOut) == kIOReturnSuccess) {
+                uint64_t anchorPa = 0;
+                const PianoPrepared ubwcPrep = pianoPrepareSurface(
+                    [surfaceMem](bool readOnly) {
+                        return surfaceMem->prepare(readOnly ? kIODirectionOut : kIODirectionNone) == kIOReturnSuccess;
+                    });
+                if (ubwcPrep != pianoPrepareNone) {
+                    IOByteCount segLen = 0;
                     anchorPa = surfaceMem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
                     surfaceMem->complete();
                 }
