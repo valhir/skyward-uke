@@ -9,6 +9,12 @@ namespace pianodpu::modes {
 
 using namespace slices;
 
+constexpr bool pixelClockMatches(uint64_t actualHz, uint64_t targetHz)
+{
+  const uint64_t diff = actualHz >= targetHz ? actualHz - targetHz : targetHz - actualHz;
+  return targetHz != 0 && diff * 200ull <= targetHz;
+}
+
 template <class Io>
 LinkLive readTiming(Io &io, const Link &link, unsigned l)
 {
@@ -310,10 +316,10 @@ Result switchTiming(Io &io, unsigned hz, const Options &o)
     }
     for (const Mode &m : kModes) {
       const auto w = plan(g, m);
-      if (w.pixelClockHz == kPixelClockHz && !firstDifference(w, live)) before[l] = w;
+      if (pixelClockMatches(w.pixelClockHz, kPixelClockHz) && !firstDifference(w, live)) before[l] = w;
     }
     after[l] = plan(g, *target);
-    if (!before[l].hz || (l && before[l].hz != before[0].hz) || after[l].pixelClockHz != kPixelClockHz ||
+    if (!before[l].hz || (l && before[l].hz != before[0].hz) || !pixelClockMatches(after[l].pixelClockHz, kPixelClockHz) ||
         ((p.link[l].config & kIntfConfigProgFetchEn) && !g.fetchLines)) {
       r.why = "live timing or programmable fetch is outside the panel's mode family";
       return r;

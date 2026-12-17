@@ -34,7 +34,7 @@ namespace pianodpu {
 namespace modes {
 
 constexpr unsigned kModeCount = sizeof kModes / sizeof kModes[0];
-constexpr uint64_t kPixelClockHz = 159667200;   // 576 x 2310 x 120, the same for every mode
+constexpr uint64_t kPixelClockHz = pianodpu::kBoardLinkPixelClockHz;   // SM8635 CSOT O81: 572 x 2310 x 120
 // The 60/120 profiles use the VFP-only path. Fixed 144 needs the MM0 bandwidth vote.
 constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
 
@@ -247,8 +247,8 @@ struct RateGroup {
   DcsWrite w[4];
   unsigned count = 0;
 };
-// XN242 does not use the donor panel's DCS rate-group protocol.
-inline bool sameGroup(const Mode &, const Mode &) { return false; }
+// SM8635 CSOT O81 modes with matching vertical sync + back porch need no DCS rate-group write.
+inline bool sameGroup(const Mode &a, const Mode &b) { return a.vsync == b.vsync && a.vbp == b.vbp; }
 inline RateGroup rateGroup(const Mode &, bool) { return {}; }
 
 } // namespace modes

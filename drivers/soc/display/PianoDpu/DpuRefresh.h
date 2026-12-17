@@ -59,6 +59,23 @@ inline bool rateOk(uint64_t milliHz, unsigned vtotal, uint32_t toleranceMilli)
   return e && (milliHz >= e ? milliHz - e : e - milliHz) <= tol;
 }
 
+// Extract programmable-fetch lead lines & intra-line offset when INTF_CONFIG bit 31 is active.
+inline bool progFetchLines(const Link &k, unsigned *fetchLines, unsigned *fetchOffset)
+{
+  if (!(k.config & kIntfConfigProgFetch)) {
+    if (fetchLines) *fetchLines = 0;
+    if (fetchOffset) *fetchOffset = 0;
+    return true;
+  }
+  if (!k.htotal || !k.vtotal || !k.progFetch) return false;
+  const uint32_t at = k.progFetch - 1u;
+  const unsigned startLine = at / k.htotal;
+  if (startLine < kVActiveEnd || startLine >= k.vtotal) return false;
+  if (fetchLines) *fetchLines = k.vtotal - startLine;
+  if (fetchOffset) *fetchOffset = at % k.htotal;
+  return true;
+}
+
 // Whether this path takes a VFP switch at all (read only).
 inline const char *refuse(const LivePath &p)
 {
@@ -68,7 +85,11 @@ inline const char *refuse(const LivePath &p)
     return "INTF vtotal is neither 2310 nor 4620 (not the 120 Hz family)";
   if (a.dsiVtotal() != a.vtotal || b.dsiVtotal() != b.vtotal) return "a DSI TOTAL does not match its INTF's vtotal";
   if ((a.dsiTotal & 0xffffu) != (b.dsiTotal & 0xffffu)) return "the two DSI controllers' horizontal totals differ";
-  if ((a.config | b.config) & kIntfConfigProgFetch) return "programmable fetch is on (its start line would have to move)";
+  if ((a.config & kIntfConfigProgFetch) != (b.config & kIntfConfigProgFetch))
+    return "INTF1 and INTF2 disagree on programmable fetch";
+  unsigned fa = 0, oa = 0, fb = 0, ob = 0;
+  if (!progFetchLines(a, &fa, &oa) || !progFetchLines(b, &fb, &ob))
+    return "programmable fetch start is outside the vertical front porch";
   return nullptr;
 }
 
@@ -82,7 +103,7 @@ struct Switch {
   unsigned stores = 0;
   unsigned tries = 0;        // windows tried
   int32_t latchUs = -1;
-  uint32_t period[2] = {0, 0}, dsiTotal[2] = {0, 0}, underrun = 0;
+  uint32_t period[2] = {0, 0}, dsiTotal[2] = {0, 0}, progFetch[2] = {0, 0}, underrun = 0;
   Rate rate;
 };
 
@@ -92,7 +113,7 @@ struct Store {
   uint32_t v;
 };
 struct Plan {
-  Store frame[10];
+  Store frame[12];
   unsigned frameCount = 0;
   Store after[2];
   unsigned afterCount = 0;
@@ -106,7 +127,12 @@ inline Plan plan(const LivePath &p, unsigned vtotal, Db d)
     r.frame[r.frameCount++] = {dsiReg(l, kDsiTotal), (vtotal - 1) << 16 | (p.link[l].dsiTotal & 0xffffu)};
     if (db.flush) r.frame[r.frameCount++] = {dsiReg(l, db.flush), 1};
   }
-  for (unsigned i = 0; i < 2; ++i) r.frame[r.frameCount++] = {intfReg(i + 1, kIntfVsyncPeriod), vtotal * p.link[i].htotal};
+  for (unsigned i = 0; i < 2; ++i) {
+    unsigned fetchLines = 0, fetchOffset = 0;
+    if ((p.link[i].config & kIntfConfigProgFetch) && progFetchLines(p.link[i], &fetchLines, &fetchOffset) && vtotal > fetchLines)
+      r.frame[r.frameCount++] = {intfReg(i + 1, kIntfProgFetch), (vtotal - fetchLines) * p.link[i].htotal + 1u + fetchOffset};
+    r.frame[r.frameCount++] = {intfReg(i + 1, kIntfVsyncPeriod), vtotal * p.link[i].htotal};
+  }
   r.frame[r.frameCount++] = {ctlReg(unsigned(p.ctl), kCtlIntfFlush), kIntfFlushDsi};
   r.frame[r.frameCount++] = {ctlReg(unsigned(p.ctl), kCtlFlush), kFlushIntf};
   if (db.mode)   // after the latch (SunUEFI: at the commit's completion)
@@ -149,11 +175,19 @@ const char *verify(Io &io, unsigned vtotal, const LivePath &p, const Options &o,
   for (unsigned i = 0; i < 2; ++i) {
     s.period[i] = io.rd(intfReg(i + 1, kIntfVsyncPeriod));
     s.dsiTotal[i] = io.rd(dsiReg(i, kDsiTotal));
+    s.progFetch[i] = (p.link[i].config & kIntfConfigProgFetch) ? io.rd(intfReg(i + 1, kIntfProgFetch)) : 0u;
   }
   s.rate = measureRate(io, o.measureMs);
   s.underrun = io.rd(kMdp + kTopIntrStatus) & kUnderrunBits;
-  for (unsigned i = 0; i < 2; ++i)
+  for (unsigned i = 0; i < 2; ++i) {
     if (s.period[i] != vtotal * p.link[i].htotal) return "an INTF period did not read back";
+    if (p.link[i].config & kIntfConfigProgFetch) {
+      unsigned fetchLines = 0, fetchOffset = 0;
+      if (!progFetchLines(p.link[i], &fetchLines, &fetchOffset) || vtotal <= fetchLines ||
+          s.progFetch[i] != (vtotal - fetchLines) * p.link[i].htotal + 1u + fetchOffset)
+        return "an INTF programmable fetch did not read back";
+    }
+  }
   if (!s.rate.milliHz) return "the frame counter stopped";
   if (!rateOk(s.rate.milliHz, vtotal, o.toleranceMilli)) return "the measured refresh is not the expected one";
   if (!s.rate.lockstep) return "INTF2 did not count the frames INTF1 counted (the halves are out of step)";

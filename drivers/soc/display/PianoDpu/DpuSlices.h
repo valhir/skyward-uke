@@ -38,9 +38,9 @@ constexpr uint32_t kFlushIntf = 1u << 31, kFlushDspp = 1u << 29, kDsppFlushPcc =
 constexpr uint32_t kIntfStatusOn = 1u, kIntfConfigProgFetch = 1u << 31, kCountersOn = 3u;
 // The 120 Hz family's line time: 2310 lines at 120 Hz (dpu.md §2: refresh by HFP, 60 Hz = the same line with VFP + 2310), so a
 // VFP change keeps it: 1e9 / (120 * 2310) ns.
-constexpr uint32_t kLineNs = 3608;
-constexpr unsigned kVtotal120 = 2310, kVtotal60 = 4620;
-constexpr unsigned kVActiveEnd = 2242;   // Legacy VFP-only panel sequence, unused on XN242.
+constexpr uint32_t kLineNs = pianodpu::kBoardLineNs120;
+constexpr unsigned kVtotal120 = pianodpu::kBoardVtotal120, kVtotal60 = pianodpu::kBoardVtotal60;
+constexpr unsigned kVActiveEnd = pianodpu::kBoardVActiveEnd;   // CSOT O81 SM8635 vsync(2) + vbp(146) + vactive(2136)
 
 // Absolute addresses.
 constexpr uint64_t intfReg(unsigned i, uint32_t off) { return kMdp + kIntfBase + uint64_t(kIntfStride) * i + off; }
@@ -103,7 +103,7 @@ inline bool storeAllowed(uint64_t pa, uint32_t v, bool modeTiming = false, int p
 // INTF1+INTF2, its LMs and their DSPPs (LM n -> DSPP n for n < 4, the catalog's wiring), both INTFs' timing words and engine state,
 // both DSI controllers' control and TOTAL words.
 struct Link {
-  uint32_t en = 0, status = 0, config = 0, hsyncCtl = 0, period = 0, countEn = 0, frame = 0, line = 0;
+  uint32_t en = 0, status = 0, config = 0, hsyncCtl = 0, period = 0, countEn = 0, frame = 0, line = 0, progFetch = 0;
   uint32_t htotal = 0, vtotal = 0;           // INTF clocks per line, lines per frame (VSYNC_PERIOD_F0 / htotal)
   uint32_t dsiCtrl = 0, dsiTotal = 0, dsiTrig = 0;
   bool engine() const { return (en & 1u) && (status & kIntfStatusOn); }
@@ -130,6 +130,7 @@ void readLink(Io &io, unsigned i, Link &k)
   k.countEn = io.rd(intfReg(i + 1, kIntfCountEn));
   k.frame = io.rd(intfReg(i + 1, kIntfFrameCount));
   k.line = io.rd(intfReg(i + 1, kIntfLineCount));
+  k.progFetch = io.rd(intfReg(i + 1, kIntfProgFetch));
   k.htotal = k.hsyncCtl >> 16;
   k.vtotal = k.htotal && k.period % k.htotal == 0 ? k.period / k.htotal : 0;
   k.dsiCtrl = io.rd(dsiReg(i, kDsiCtrl));

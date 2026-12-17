@@ -668,7 +668,7 @@ class Flipper {
         hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
         hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
         hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
-        hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
+        hw.wr(b + kUbwcStatic, ps.ubwcStatic ? ps.ubwcStatic : kUbwcStaticRgb4);
         hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
       } else {
         if (restoreLinear) {
@@ -722,6 +722,7 @@ class Flipper {
           hw.wr(pb + kFetchConfig, path.refFetchConfig);
           hw.wr(pb + kQosCtrl, path.refQosCtrl);
           flushMask |= 1u << pipe.flushBit;
+          lmDirty = true;
           if (!wasActive) {
             hw.wr(lmBase + stOff + kLmConstAlpha, kLmConstAlphaFull);
             hw.wr(lmBase + stOff + kLmBlendOp, kLmBlendOpPremul);

@@ -12,6 +12,8 @@
 
 #include "DpuAhbVote.h"
 #include "DpuFlip.h"
+#include "DpuModeSwitch.h"
+#include "DpuRefresh.h"
 #include "DpuSurvey.h"
 
 using namespace pianodpu;
@@ -208,6 +210,14 @@ struct Sm8635Model {
     if (pa == kMdp + kTopIntrEn) return topIntrEn;
     if (pa == kMdp + kTopIntrStatus) return topIntrStatus;
     if (pa == kMdp + kCtlBase + kCtlFlush) return ctl0Flush;
+    if (pa == slices::intfReg(1, kIntfLineCount) || pa == slices::intfReg(2, kIntfLineCount)) {
+      const uint32_t dsiTotal = mmio[slices::dsiReg(0, kDsiTotal)];
+      const uint32_t vt = dsiTotal ? ((dsiTotal >> 16) + 1u) : 2310u;
+      if (!framePeriodUs) return 0u;
+      const uint64_t rem = nextFrameUs > nowUsVal ? (nextFrameUs - nowUsVal) : 0;
+      const uint64_t elapsed = framePeriodUs > rem ? (framePeriodUs - rem) : 0;
+      return uint32_t((elapsed * vt) / framePeriodUs) % vt;
+    }
     if (pa == kMdp + kIntfBase + kIntfStride + kIntfFrameCount ||
         pa == kMdp + kIntfBase + 2 * kIntfStride + kIntfFrameCount)
       return frameCount;
@@ -328,6 +338,7 @@ struct Sm8635Model {
     mmio[vig0 + kSrcFormat] = bgraFmt;
     mmio[vig0 + kUnpack] = bgraUnpack;
     mmio[vig0 + kFetchConfig] = 0x87u;
+    mmio[vig0 + kUbwcStatic] = 0xc0000101u;
     mmio[vig1 + kSrcSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
     mmio[vig1 + kOutSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
     mmio[vig1 + kSrc0Addr] = uint32_t(kSplash + (kPanelWidth / 2) * 4);
@@ -335,6 +346,7 @@ struct Sm8635Model {
     mmio[vig1 + kSrcFormat] = bgraFmt;
     mmio[vig1 + kUnpack] = bgraUnpack;
     mmio[vig1 + kFetchConfig] = 0x87u;
+    mmio[vig1 + kUbwcStatic] = 0xc0000101u;
     const uint64_t ctl0 = kMdp + kCtlBase;
     mmio[ctl0 + kCtlFetchActive] = (1u << 16) | (1u << 17);  // VIG0 + VIG1
     mmio[ctl0 + kCtlLayerBase + 0] = 1u << 0;  // VIG0 rect0 at stage 1 on LM0
@@ -637,12 +649,14 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == flip::kLmConstAlphaFull);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x3u);
 
-  // Move cursor entirely onto left half (cur1) + ping-pong slot 1; DMA1 must unstage cleanly.
+  // Move cursor entirely onto left half (cur1) + ping-pong slot 1; DMA1 must unstage cleanly,
+  // and LM0 flush bit must stay set even when cursor was already active on LM0.
   req.cursorSurface = &cur1;
   req.cursorMemory = &curMem1;
   req.cursorDstX = 200;
   CHECK(f.request(req, true) == kPianoDpuFlipShown && f.cursorSlots.shown == 1);
   CHECK(f.slots.used() == 1);  // base slot NOT evicted by cursor!
+  CHECK((f.lastFlushMask & (1u << kLmFlushBit[f.path.cursor[0].lm])) != 0u);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x1u);
 
   // 3rd cursor glyph evicts LRU slot 0 -> slot 0 becomes shown.
@@ -689,7 +703,7 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[vig1 + kSrcXy] == 1600u);
   CHECK(m.mmio[vig0 + kYStride1] == 256u);
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 2u);
-  CHECK(m.mmio[vig0 + kUbwcStatic] == flip::kUbwcStaticRgb4);
+  CHECK(m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
 
   // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, frameFormat=0
   req = {};
@@ -704,7 +718,7 @@ static void testHwCursorAndUbwc4() {
   req.planes = 1;
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 0u);
-  CHECK(m.mmio[vig0 + kUbwcStatic] == 0u);
+  CHECK(m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
   CHECK(m.mmio[vig1 + kSrc0Addr] == smmu::slotIova(uint32_t(f.slots.shown)) + (kPanelWidth / 2) * 4);
 
   // Flip UBWC4 again then inject kUbwcError -> watch() must auto-revert cleanly
@@ -733,6 +747,125 @@ static void testDmaSplashSpareCursor() {
   CHECK(fp.cursor[0].pipe == 4 && fp.cursor[1].pipe == 5);  // DMA2 + DMA3
 }
 
+struct Sm8635SlicesIo {
+  Sm8635Model &m;
+  bool allowModeTiming = false;
+  bool injectUnderrun = false;
+  uint32_t frameUs(uint64_t period) const {
+    return uint32_t((period * 1000000ull + modes::kPixelClockHz / 2) / modes::kPixelClockHz);
+  }
+  uint32_t rd(uint64_t pa) {
+    return m.rd(pa);
+  }
+  bool wr(uint64_t pa, uint32_t v) {
+    if (!slices::storeAllowed(pa, v, allowModeTiming)) return false;
+    m.wr(pa, v);
+    if (pa == slices::intfReg(1, kIntfVsyncPeriod) && v) {
+      m.framePeriodUs = frameUs(v);
+      if (m.nextFrameUs > m.nowUsVal + m.framePeriodUs) m.nextFrameUs = m.nowUsVal + m.framePeriodUs;
+    }
+    if (injectUnderrun && pa == slices::ctlReg(0, kCtlFlush) && (v & slices::kFlushIntf)) {
+      m.topIntrStatus |= flip::kUnderrunBits;
+      injectUnderrun = false;
+    }
+    for (unsigned l = 0; l < 2; ++l) {
+      if (pa == slices::dsiReg(l, slices::kDsiTrigDma) && v == 1u)
+        m.mmio[slices::dsiReg(l, kDsiIntrCtrl)] |= panel::kIntDmaDone;
+    }
+    return true;
+  }
+  void delayUs(uint32_t us) { m.delayUs(us); }
+  void sleepMs(uint32_t ms) { m.sleepMs(ms); }
+  uint64_t nowUs() const { return m.nowUs(); }
+  uintptr_t irqOff() { return 0; }
+  void irqRestore(uintptr_t) {}
+  uint32_t modeUnderruns() { return rd(kMdp + kTopIntrStatus) & flip::kUnderrunBits; }
+  bool clearModeUnderruns() {
+    if (rd(kMdp + kTopIntrStatus) & flip::kUnderrunBits)
+      return wr(kMdp + slices::kTopIntrClear, flip::kUnderrunBits);
+    return true;
+  }
+  bool voteModeBandwidth(const Mode &) { return true; }
+};
+
+static void seedCsotO81Timings(Sm8635Model &m) {
+  // Exact CSOT O81 120 Hz words from w53-dbgc.log (htotal=572, vtotal=2310, progFetch=0x0013f18d).
+  for (unsigned l = 0; l < 2; ++l) {
+    const uint64_t ib = kMdp + kIntfBase + kIntfStride * (l + 1);
+    const uint64_t db = kDsi[l];
+    m.mmio[ib + kIntfConfig] = 0x80800000u;
+    m.mmio[ib + kIntfHsyncCtl] = 0x023c0010u;
+    m.mmio[ib + kIntfVsyncPeriod] = 0x00142968u;
+    m.mmio[ib + kIntfVsyncWidth] = 0x00000478u;
+    m.mmio[ib + kIntfDispVStart] = 0x00014ab0u;
+    m.mmio[ib + kIntfDispVEnd] = 0x0013ef4fu;
+    m.mmio[ib + kIntfDispHctl] = 0x01ca0020u;
+    m.mmio[ib + kIntfProgFetch] = 0x0013f18du;
+    m.mmio[ib + kIntfLineCount] = 400u;
+    m.mmio[db + kDsiCtrl] = 0x000001f7u;
+    m.mmio[db + kDsiTotal] = 0x0905023bu;
+    m.mmio[db + kDsiActiveH] = 0x01cb0020u;
+    m.mmio[db + kDsiActiveV] = 0x08ec0094u;
+    m.mmio[db + slices::kDsiTrigCtrl] = 0x00000004u;
+  }
+  m.framePeriodUs = 8333;
+  m.nextFrameUs = m.nowUsVal + 8333;
+}
+
+static void testSm8635RefreshAnd144HzModes() {
+  CHECK(modes::kPixelClockHz == 158558400ULL);
+  CHECK(slices::kVActiveEnd == 2284u);
+
+  Sm8635Model m;
+  seedCsotO81Timings(m);
+  Sm8635SlicesIo io{m, false};
+
+  const slices::LivePath lp = slices::readPath(io, true);
+  CHECK(lp.ok && lp.ctl == 0 && lp.link[0].htotal == 572u && lp.link[0].vtotal == 2310u);
+  CHECK(refresh::refuse(lp) == nullptr);  // programmable fetch ON is supported on SM8635!
+
+  // 120 -> 60 Hz VFP switch updates PROG_FETCH_START = 4595 * 572 + 1 = 0x281af5
+  refresh::Options ro{};
+  ro.measureMs = 60;
+  refresh::Switch sw60 = refresh::switchTo(io, lp, slices::kVtotal60, ro);
+  CHECK(sw60.ok && !sw60.reverted && sw60.refused == 0);
+  CHECK(sw60.progFetch[0] == 4595u * 572u + 1u && sw60.progFetch[1] == 4595u * 572u + 1u);
+  CHECK(sw60.rate.milliHz >= 58800u && sw60.rate.milliHz <= 61200u);
+
+  // 60 -> 120 Hz back restores PROG_FETCH_START = 0x0013f18d
+  const slices::LivePath lp60 = slices::readPath(io, true);
+  refresh::Switch sw120 = refresh::switchTo(io, lp60, slices::kVtotal120, ro);
+  CHECK(sw120.ok && sw120.progFetch[0] == 0x0013f18du);
+  CHECK(sw120.rate.milliHz >= 117600u && sw120.rate.milliHz <= 122400u);
+
+  // 120 -> 144 Hz candidate HFP mode switch (htotal=477, vtotal=2310, progFetch=2285*477+1=0x10a19a)
+  io.allowModeTiming = true;
+  modes::Options mo{};
+  mo.hwGatedAhb = true;
+  mo.fixedHz = 144;
+  bool invalidated = false;
+  const modes::Result mr144 = modes::switchTo(io, 144, mo, [&]() { invalidated = true; }, []() {});
+  CHECK(!mr144.why && invalidated && mr144.from == 120);
+  CHECK(m.rd(slices::intfReg(1, kIntfHsyncCtl)) == ((477u << 16) | 16u));
+  CHECK(m.rd(slices::intfReg(1, kIntfProgFetch)) == 2285u * 477u + 1u);
+  CHECK(m.rd(slices::dsiReg(0, kDsiTotal)) == ((2309u << 16) | 476u));
+
+  // Verify classify recognizes 144 Hz and an injected underrun reverts cleanly back to 120 Hz.
+  const slices::LivePath lp144 = slices::readPath(io, true);
+  modes::LinkLive live[2] = {modes::readTiming(io, lp144.link[0], 0), modes::readTiming(io, lp144.link[1], 1)};
+  CHECK(modes::classify(live).hz == 144u);
+
+  io.injectUnderrun = true;
+  mo.fixedHz = 120;
+  mo.allowUnqualified = true;
+  const modes::Result mrRevert = modes::switchTo(io, 120, mo, []() {}, []() {});
+  CHECK(mrRevert.reverted && !mrRevert.restoreWhy);
+  io.injectUnderrun = false;
+  const slices::LivePath lpRestored = slices::readPath(io, true);
+  modes::LinkLive liveRestored[2] = {modes::readTiming(io, lpRestored.link[0], 0), modes::readTiming(io, lpRestored.link[1], 1)};
+  CHECK(modes::classify(liveRestored).hz == 144u);
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -741,6 +874,7 @@ int main() {
   testUnderrunAndDeadIrqFallback();
   testHwCursorAndUbwc4();
   testDmaSplashSpareCursor();
+  testSm8635RefreshAnd144HzModes();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

@@ -36,9 +36,11 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
+#include "GopLayerRoles.h"
 #include "GopFence.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
+#include "../SwapChainTimeline.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
 #include "../../PianoDpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
@@ -2271,6 +2273,181 @@ static void testHwCursorAndUbwcLayout()
   cursorOnly.overlayChanged = false;
   pl = planJob(p, cursorOnly, cursorB, whole, false, true);
   CHECK(!pl.tryFlip && pl.count == 0);
+
+  // cursorLayout handles 0-plane 'BGRA', 1-plane 'BGRA', 1-plane '&BGA', and rejects >1 plane.
+  const CursorLayout cl0 = cursorLayout(kFormatBGRA, 0, 0, 256, 0, 0, 0);
+  CHECK(cl0.ok && cl0.offset == 0 && cl0.rowBytes == 256 && cl0.format == kFormatBGRA);
+  const CursorLayout cl1 = cursorLayout(kFormatBGRALossless, 1, 0, 64, 4096, 256, 4);
+  CHECK(cl1.ok && cl1.offset == 4096 && cl1.rowBytes == 256 && cl1.format == kFormatBGRA);
+  const CursorLayout clBad = cursorLayout(kFormatBGRALossless, 2, 0, 64, 4096, 256, 4);
+  CHECK(!clBad.ok);
+
+  // ubwcPackedFlipLayout requires explicit producerTag=true and exact flag+pixel size (0x22000 + 0x1a2c000 for 3200x2136).
+  const FlipLayout pkUntagged = ubwcPackedFlipLayout(kFormatBGRALossless, 3200, 2136, 30000000ull, true, false);
+  CHECK(!pkUntagged.ubwc);
+  const FlipLayout pkTooSmall = ubwcPackedFlipLayout(kFormatBGRALossless, 3200, 2136, 27340800ull, true, true);
+  CHECK(!pkTooSmall.ubwc);
+  const FlipLayout pkOk = ubwcPackedFlipLayout(kFormatBGRALossless, 3200, 2136, 0x22000ull + 0x1a2c000ull, true, true);
+  CHECK(pkOk.ubwc && pkOk.metaOffset == 0 && pkOk.metaRowBytes == 256 && pkOk.offset == 0x22000ull &&
+        pkOk.rowBytes == 12800 && pkOk.format == kFormatBGRA);
+}
+
+static void testPresentFeedbackTracker()
+{
+  using gopswap::PresentFeedbackTracker;
+  using gopswap::PresentSource;
+  using gopswap::PresentTimestampResult;
+  PresentFeedbackTracker tr{};
+  const uint64_t period120 = 200000ull;  // 8.333 ms @ 24 MHz
+  const uint64_t period144 = 166667ull;  // 6.944 ms @ 24 MHz
+
+  // Fresh HW latch timestamp preferred.
+  PresentTimestampResult r = tr.resolve(1000000, 990000, 1005000, 1020000, period120, true);
+  CHECK(r.timestampAbs == 1000000 && r.source == PresentSource::HardwareLatch && !r.clamped);
+  CHECK(tr.hwLatchCount == 1);
+
+  // Stale HW latch (> 4 periods old) falls back to fresh HW VSync.
+  r = tr.resolve(1000000, 1900000, 1890000, 1950000, period120, true);
+  CHECK(r.timestampAbs == 1900000 && r.source == PresentSource::HardwareVsync && !r.clamped);
+  CHECK(tr.hwVsyncCount == 1);
+
+  // Future timestamp (> nowAbs) rejected; stale VSync (> 2 periods) falls back to familyTime.
+  r = tr.resolve(2600000, 1900000, 2400000, 2500000, period144, true);
+  CHECK(r.timestampAbs == 2400000 && r.source == PresentSource::FamilyTime && !r.clamped);
+  CHECK(tr.softFallbackCount == 1);
+
+  // Non-monotonic timestamp is clamped to lastPresentedAbs.
+  r = tr.resolve(2350000, 2340000, 2345000, 2510000, period120, true);
+  CHECK(r.timestampAbs == 2400000 && r.clamped && tr.clampedCount == 1);
+
+  // No HW VSync live -> ignores HW timestamps, uses nowAbs when familyTime missing.
+  r = tr.resolve(2600000, 2610000, 0, 2620000, period120, false);
+  CHECK(r.timestampAbs == 2620000 && r.source == PresentSource::NowFallback && !r.clamped);
+}
+
+static void testHdrFormats()
+{
+  CHECK(baseFormat(kFormatW30R) && baseFormat(kFormatL10R) && baseFormat(kFormatR10K));
+  CHECK(bytesPerPixel(kFormatW30R) == 4 && bytesPerPixel(kFormatL10R) == 4 && bytesPerPixel(kFormatR10K) == 4);
+  // halfToByteHdr: monotonic on positive values, SDR preserved <= 0.85, highlights compressed smoothly into [217..255]
+  CHECK(halfToByteHdr(0x0000) == 0 && halfToByteHdr(0xbc00) == 0 && halfToByteHdr(0x7e00) == 0);
+  CHECK(halfToByteHdr(0x3800) == 128); // 0.5 unchanged
+  CHECK(halfToByteHdr(0x3c00) >= 217 && halfToByteHdr(0x3c00) < 255); // 1.0 leaves headroom for >1.0 HDR
+  CHECK(halfToByteHdr(0x4000) > halfToByteHdr(0x3c00)); // 2.0 > 1.0
+  CHECK(halfToByteHdr(0x4400) > halfToByteHdr(0x4000)); // 4.0 > 2.0
+  CHECK(halfToByteHdr(0x7c00) == 255); // +Inf
+  // pq10ToByte: monotonic, 0 -> 0, 1023 -> 255
+  CHECK(pq10ToByte(0) == 0 && pq10ToByte(1023) == 255);
+  bool pqMono = true;
+  for (uint32_t c = 1; c < 1024; ++c)
+    if (pq10ToByte(c) < pq10ToByte(c - 1)) pqMono = false;
+  CHECK(pqMono);
+  // Tables with HDR PQ enabled: verify w30r, l10r, R10k conversions
+  Tables *th = new Tables();
+  th->init(true, true);
+  uint32_t out[2] = {};
+  uint32_t w30r[1] = {894u << 20 | 384u << 10 | 1023u};
+  convertSpan(kFormatW30R, w30r, out, 1, *th);
+  CHECK((out[0] >> 24) == 0xff && ((out[0] >> 8) & 0xff) == 0 && (out[0] & 0xff) > ((out[0] >> 16) & 0xff));
+  uint32_t l10r[1] = {1023u << 20 | 512u << 10 | 0u};
+  convertSpan(kFormatL10R, l10r, out, 1, *th);
+  CHECK(out[0] == (0xff000000u | 255u << 16 | uint32_t(pq10ToByte(512)) << 8 | 0u));
+  uint8_t r10k[4] = {uint8_t(1023u >> 2), uint8_t(((1023u & 3u) << 6) | (512u >> 4)), uint8_t((512u & 0xfu) << 4), 0};
+  convertSpan(kFormatR10K, r10k, out, 1, *th);
+  CHECK(out[0] == (0xff000000u | 255u << 16 | uint32_t(pq10ToByte(512)) << 8 | 0u));
+  delete th;
+}
+
+static void testLayerRoles()
+{
+  const uint64_t W = 3200, H = 2136;
+  LayerRoles roles{};
+  LayerState retained{};
+  const void *surfA = reinterpret_cast<const void *>(0x1001);
+  const void *surfB = reinterpret_cast<const void *>(0x1002);
+  const void *curA = reinterpret_cast<const void *>(0x2001);
+  const void *vidA = reinterpret_cast<const void *>(0x3001);
+
+  // 1. Standard 2-layer: slot 0 desktop ('&BGA'), slot 1 cursor ('BGRA').
+  SwapLayers s0{};
+  s0.mask = 0x3u;
+  s0.surface[0] = surfA;
+  s0.surface[1] = curA;
+  s0.x1 = 120;
+  s0.y1 = 340;
+  SlotKind k0[kLayers] = {
+      slotKind(0, kFormatBGRALossless, W, H, W, H),
+      slotKind(1, kFormatBGRA, 64, 64, W, H),
+  };
+  SwapLayers out0 = roles.resolve(s0, k0, &retained);
+  CHECK((out0.mask & 3u) == 3u && out0.surface[0] == surfA && out0.surface[1] == curA);
+  CHECK(out0.x1 == 120 && out0.y1 == 340);
+  (void)applySwap(retained, out0);
+
+  // 2. Detached swap: slot 0 cleared, slot 1 promoted '&BGA' desktop, slot 2 '420v' video.
+  SwapLayers s1{};
+  s1.mask = 0x7u;
+  s1.surface[0] = nullptr;
+  s1.surface[1] = surfB;
+  s1.surface[2] = vidA;
+  SlotKind k1[kLayers] = {
+      SlotKind::none,
+      slotKind(1, kFormatBGRALossless, W, H, W, H),
+      slotKind(2, fourcc('4', '2', '0', 'v'), 1920, 1080, W, H),
+  };
+  SwapLayers out1 = roles.resolve(s1, k1, &retained);
+  CHECK((out1.mask & 1u) && out1.surface[0] == surfB);
+  CHECK((out1.mask & 2u) && out1.surface[1] == nullptr);
+  CHECK(roles.baseSlot == 1);
+  (void)applySwap(retained, out1);
+
+  // 3. Reversed slot order: slot 0 cursor with destination coords, slot 1 holds desktop.
+  SwapLayers s2{};
+  s2.mask = 0x1u;
+  s2.surface[0] = curA;
+  s2.geometryMask = 0x1u;
+  s2.destination[0] = {500, 600, 64, 64};
+  SlotKind k2[kLayers] = {slotKind(0, kFormatBGRA, 64, 64, W, H)};
+  SwapLayers out2 = roles.resolve(s2, k2, &retained);
+  CHECK((out2.mask & 2u) && out2.surface[1] == curA && out2.x1 == 500 && out2.y1 == 600);
+  (void)applySwap(retained, out2);
+
+  // 4. Retained low-slot desktop promotion when active base slot clears without re-sending slot 0.
+  LayerRoles roles2{};
+  LayerState ret2{};
+  SwapLayers sa{};
+  sa.mask = 0x3u;
+  sa.surface[0] = surfA;
+  sa.surface[1] = surfB;
+  SlotKind ka[kLayers] = {
+      slotKind(0, kFormatBGRALossless, W, H, W, H),
+      slotKind(1, kFormatBGRALossless, W, H, W, H),
+  };
+  SwapLayers oa = roles2.resolve(sa, ka, &ret2);
+  (void)applySwap(ret2, oa);
+  CHECK(roles2.baseSlot == 0 && ret2.surface[0] == surfA && ret2.surface[2] == surfB);
+
+  SwapLayers sb{};
+  sb.mask = 0x1u;
+  sb.surface[0] = nullptr;
+  SlotKind kb[kLayers] = {SlotKind::none};
+  SwapLayers ob = roles2.resolve(sb, kb, &ret2);
+  CHECK((ob.mask & 1u) && ob.surface[0] == surfB && roles2.baseSlot == 1);
+
+  // 5. DMA4 cursor refusal fallback to CPU composition preserves cursor overlay in BootFB.
+  PanelState p{};
+  p.flipped = true;
+  Job j{};
+  j.kind = Job::kFull;
+  j.flip = true;
+  j.base = surfB;
+  j.overlay = curA;
+  const Rect curRect = {500, 600, 64, 64};
+  const Rect whole = panelRect(W, H);
+  const Plan plFlip = planJob(p, j, curRect, whole, false, true);
+  CHECK(plFlip.tryFlip);
+  commitJob(p, plFlip, false, curRect);
+  CHECK(!p.flipped && p.current && p.cursor == curRect);
 }
 
 int main()
@@ -2286,8 +2463,11 @@ int main()
   testGeometry();
   testParallelRows();
   testPixels();
-  testFlipLayout();
-  testHwCursorAndUbwcLayout();
+  testHdrFormats();
+    testFlipLayout();
+    testHwCursorAndUbwcLayout();
+    testPresentFeedbackTracker();
+  testLayerRoles();
   testOverlay();
   testCompose();
   testLayers();

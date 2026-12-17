@@ -35,6 +35,9 @@ constexpr uint32_t fourcc(char a, char b, char c, char d)
 static constexpr uint32_t kFormatBGRA = fourcc('B', 'G', 'R', 'A');
 static constexpr uint32_t kFormatRGhA = fourcc('R', 'G', 'h', 'A');
 static constexpr uint32_t kFormatB3A8 = fourcc('b', '3', 'a', '8');
+static constexpr uint32_t kFormatW30R = fourcc('w', '3', '0', 'r');
+static constexpr uint32_t kFormatL10R = fourcc('l', '1', '0', 'r');
+static constexpr uint32_t kFormatR10K = fourcc('R', '1', '0', 'k');
 // '&BGA': Apple's lossless-compressed spelling of BGRA, one plane. macOS 27.3's WindowServer takes it for its framebuffers on the
 // Mac17,11 identity (2026-11-13, ram-k273-desk-dev-s1b: "a frame surface 3200x2136 format 0x26424741 row 3200 ... is not read").
 // Nothing here compresses: the Metal plugin's frontend renders a planar surface at its plane's address and rows, so plane 0 holds
@@ -66,6 +69,46 @@ inline FlipLayout flipLayout(uint32_t format, uint32_t planes, uint64_t baseOffs
     if (losslessEnabled && format == kFormatBGRALossless && planes == 1 && planeBytesPerElement == 4)
         return {planeOffset, planeRowBytes, kFormatBGRA, false, 0, 0};
     return {baseOffset, baseRowBytes, format, false, 0, 0};
+}
+
+struct CursorLayout {
+    uint64_t offset = 0, rowBytes = 0;
+    uint32_t format = 0;
+    bool ok = false;
+};
+
+inline CursorLayout cursorLayout(uint32_t format, uint32_t planes, uint64_t baseOffset, uint64_t baseRowBytes,
+                                 uint64_t plane0Offset, uint64_t plane0RowBytes, uint64_t plane0Bpe)
+{
+    if (planes > 1)
+        return {};
+    if (format == kFormatBGRA) {
+        if (planes == 1 && plane0RowBytes)
+            return {plane0Offset, plane0RowBytes, kFormatBGRA, true};
+        return {baseOffset, baseRowBytes, kFormatBGRA, true};
+    }
+    if (format == kFormatBGRALossless && planes == 1 && plane0Bpe == 4 && plane0RowBytes)
+        return {plane0Offset, plane0RowBytes, kFormatBGRA, true};
+    return {};
+}
+
+// Explicitly producer-tagged single-buffer packed UBWC4 layout matching ubwc_a740.h
+// (flag/meta plane at offset 0, macrotile pixel plane at 4 KiB-aligned flag end).
+inline FlipLayout ubwcPackedFlipLayout(uint32_t format, uint32_t width, uint32_t height, uint64_t allocBytes,
+                                       bool ubwcEnabled, bool producerTagged)
+{
+    if (!ubwcEnabled || !producerTagged || (format != kFormatBGRA && format != kFormatBGRALossless) ||
+        width < 16 || height < 16 || width > 8192 || height > 8192)
+        return {};
+    const uint64_t flagPitch = (((uint64_t(width) + 15u) / 16u) + 63u) & ~63ull;
+    const uint64_t flagRows = (((uint64_t(height) + 3u) / 4u) + 15u) & ~15ull;
+    const uint64_t flagBytes = (flagPitch * flagRows + 4095u) & ~4095ull;
+    const uint64_t pixelPitch = (uint64_t(width) * 4u + 255u) & ~255ull;
+    const uint64_t pixelRows = (uint64_t(height) + 15u) & ~15ull;
+    const uint64_t pixelBytes = (pixelPitch * pixelRows + 4095u) & ~4095ull;
+    if (pixelPitch > 0xffffu || flagPitch > 0xffffu || allocBytes < flagBytes + pixelBytes)
+        return {};
+    return {flagBytes, pixelPitch, kFormatBGRA, true, 0, uint32_t(flagPitch)};
 }
 static constexpr uint32_t kBlack = 0xff000000u;
 static constexpr unsigned kLayers = 4;         // the family's layers in a swap (IOMFBSwapIORequest: surfaces at 2944 + 8 * i)
@@ -176,19 +219,68 @@ inline uint8_t halfToByte(uint16_t half)
   const unsigned shift = exponent ? 25 - exponent : 24;
   return static_cast<uint8_t>((scaled + (1u << (shift - 1))) >> shift);
 }
+// Perceptual HDR tone-mapping (pure integer arithmetic; SDR [0..0.85] untouched, highlights compressed smoothly into [217..255]).
+inline uint8_t halfToByteHdr(uint16_t half)
+{
+  const unsigned exponent = (half >> 10) & 31, mantissa = half & 1023;
+  if (half & 0x8000 || (exponent == 31 && mantissa)) return 0;   // negative or NaN
+  if (exponent == 31) return 255;                                 // +Inf
+  uint32_t v10 = 0;                                               // 1024 == 1.0
+  if (exponent < 15) {
+    const unsigned shift = exponent ? 15 - exponent : 14;
+    const uint32_t sig = exponent ? (1024u + mantissa) : mantissa;
+    v10 = (sig + (1u << (shift - 1))) >> shift;
+  } else {
+    const unsigned expShift = exponent - 15;
+    v10 = expShift >= 6 ? 65535u : ((1024u + mantissa) << expShift);
+  }
+  if (v10 <= 870u) return halfToByte(half);
+  const uint32_t ex = v10 - 870u;
+  const uint32_t out = 217u + (38u * ex + (ex + 340u) / 2u) / (ex + 340u);
+  return static_cast<uint8_t>(out > 255u ? 255u : out);
+}
+inline uint8_t xr10ToByteHdr(uint32_t value)
+{
+  if (value <= 384u) return 0;
+  if (value <= 817u) return static_cast<uint8_t>((value - 384u) * 255u / 510u);
+  const uint32_t ex = value - 817u;
+  const uint32_t out = 217u + (38u * ex) / (ex + 85u);
+  return static_cast<uint8_t>(out > 255u ? 255u : out);
+}
+// ST 2084 PQ (10-bit code [0..1023]) -> BT.2390-style highlight rolloff -> sRGB 8-bit byte.
+inline uint8_t pq10ToByte(uint32_t code10)
+{
+  static constexpr uint8_t kKnots[17] = {0, 2, 10, 25, 44, 68, 98, 134, 180, 222, 234, 242, 248, 251, 253, 254, 255};
+  if (code10 >= 1023u) return 255;
+  const uint32_t seg = code10 >> 6, rem = code10 & 63u;
+  const uint32_t lo = kKnots[seg], hi = kKnots[seg + 1u];
+  return static_cast<uint8_t>(lo + ((hi - lo) * rem + 32u) / 64u);
+}
 // The conversion tables, made once.
 struct Tables {
   uint8_t half[16384];   // 'RGhA': indexed by a half float >> 2 (8 bits of mantissa left, finer than a byte's step in [0, 1]);
                          // +infinity shares its index with NaNs and reads 0 (Core Animation's frames hold none)
-  uint8_t xr10[1024];    // 'b3a8': a 10-bit extended-range channel (384 is 0.0, 894 is 1.0)
-  void init()
+  uint8_t xr10[1024];    // 'b3a8'/'w30r': a 10-bit extended-range channel (384 is 0.0, 894 is 1.0)
+  uint8_t rgb10[1024];   // 'l10r'/'R10k': straight 10-bit or PQ ST 2084 10-bit channel -> 8-bit panel byte
+  void init(bool hdrToneMap = false, bool pqMode = false)
   {
-    for (uint32_t index = 0; index < 16384; index++) half[index] = halfToByte(static_cast<uint16_t>(index << 2 | 2));
-    for (uint32_t value = 0; value < 1024; value++)
-      xr10[value] = value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510);
+    for (uint32_t index = 0; index < 16384; index++) {
+      const uint16_t h = static_cast<uint16_t>(index << 2 | 2);
+      half[index] = hdrToneMap ? halfToByteHdr(h) : halfToByte(h);
+    }
+    for (uint32_t value = 0; value < 1024; value++) {
+      xr10[value] = hdrToneMap
+          ? xr10ToByteHdr(value)
+          : (value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510));
+      rgb10[value] = pqMode ? pq10ToByte(value) : static_cast<uint8_t>((value * 255u + 511u) / 1023u);
+    }
   }
 };
-inline bool baseFormat(uint32_t format) {return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8;}
+inline bool baseFormat(uint32_t format)
+{
+  return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8 ||
+         format == kFormatW30R || format == kFormatL10R || format == kFormatR10K;
+}
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
 
 // Only visible bytes of the final row need to be mapped.
@@ -198,19 +290,37 @@ inline bool surfaceRowsFit(uint64_t length, uint64_t offset, uint64_t stride, ui
   return height == 1 || stride <= (length - offset - rowBytes) / (height - 1);
 }
 
-// count pixels as read from a base surface into out (0xAARRGGBB). 'BGRA' and 'b3a8' may convert in place (src == out).
+// count pixels as read from a base surface into out (0xAARRGGBB). 'BGRA', 'b3a8', 'w30r', 'l10r', 'R10k' may convert in place.
 inline void convertSpan(uint32_t format, const void *src, uint32_t *out, uint32_t count, const Tables &t)
 {
   if (format == kFormatBGRA) {
     if (src != out) memmove(out, src, size_t(count) * 4);
     return;
   }
-  if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2; alpha (the second plane) is not shown
+  if (format == kFormatB3A8 || format == kFormatW30R) {   // blue in the low bits, as BGR10A2; alpha (the second plane) is not shown
     const uint8_t *p = static_cast<const uint8_t *>(src);
     for (uint32_t x = 0; x < count; x++) {
       uint32_t bgr;
       memcpy(&bgr, p + size_t(x) * sizeof(bgr), sizeof(bgr));
       out[x] = kBlack | uint32_t(t.xr10[bgr >> 20 & 1023]) << 16 | uint32_t(t.xr10[bgr >> 10 & 1023]) << 8 | t.xr10[bgr & 1023];
+    }
+    return;
+  }
+  if (format == kFormatL10R) {   // little-endian A2R10G10B10: R[29:20] G[19:10] B[9:0]
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    for (uint32_t x = 0; x < count; x++) {
+      uint32_t rgb;
+      memcpy(&rgb, p + size_t(x) * sizeof(rgb), sizeof(rgb));
+      out[x] = kBlack | uint32_t(t.rgb10[rgb >> 20 & 1023]) << 16 | uint32_t(t.rgb10[rgb >> 10 & 1023]) << 8 | t.rgb10[rgb & 1023];
+    }
+    return;
+  }
+  if (format == kFormatR10K) {   // big-endian 30RGB: R[31:22] G[21:12] B[11:2]
+    const uint8_t *p = static_cast<const uint8_t *>(src);
+    for (uint32_t x = 0; x < count; x++) {
+      const uint8_t *q = p + size_t(x) * 4;
+      const uint32_t be = (uint32_t(q[0]) << 24) | (uint32_t(q[1]) << 16) | (uint32_t(q[2]) << 8) | uint32_t(q[3]);
+      out[x] = kBlack | uint32_t(t.rgb10[be >> 22 & 1023]) << 16 | uint32_t(t.rgb10[be >> 12 & 1023]) << 8 | t.rgb10[be >> 2 & 1023];
     }
     return;
   }
@@ -407,6 +517,8 @@ inline AuditPoints auditPoints(uint32_t &state, uint32_t panelWidth, uint32_t pa
 struct SwapLayers {
   BaseGeometry geometry;
   uint32_t mask = 0;
+  uint8_t geometryMask = 0;
+  Rect destination[kLayers];
   const void *surface[kLayers] = {};
   int32_t x1 = 0, y1 = 0;
   DirtyRegion dirty;

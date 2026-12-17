@@ -1,0 +1,776 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// PianoDpu's writing slices for SM8635 (muyu, CSOT O81 dual-DSI DSC):
+// B1c dynamic VFP refresh (DpuRefresh.h) & porch-based mode switching (DpuModeSwitch.h, 60/120/144 Hz),
+// B1d Night Light PCC matrix & gamma fitting (DpuPcc.h), B1e panel light sleep/wake (DpuPanel.h).
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLocks.h>
+#include <libkern/libkern.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+#include <string.h>
+#include "DpuFlipKernel.h"
+#include "DpuModeSwitch.h"
+#include "DpuPanel.h"
+#include "DpuPcc.h"
+#include "DpuRefresh.h"
+#include "DpuSliceArgs.h"
+
+using namespace pianodpu;
+using namespace pianodpu::slices;
+
+extern "C" {
+extern volatile int32_t piano_dpu_stage;
+volatile int32_t piano_dpu_slices_stage = 0;
+}
+
+bool dpuSlicesWanted();
+void dpuSlicesReadArgs();
+void dpuSlicesStart(IOService *dpu);
+bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
+void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
+
+namespace {
+
+SliceArgs gA;
+bool gArgsRead = false;
+
+bool readBootNumber(const char *name, void *buf, uint32_t bytes)
+{
+  return PE_parse_boot_argn(name, buf, int(bytes));
+}
+
+bool readBootString(const char *name, char *buf, uint32_t bytes)
+{
+  return PE_parse_boot_arg_str(name, buf, int(bytes));
+}
+
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void note(const char *fmt, ...)
+{
+  char line[480];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  IOLog("PianoDpu: %s\n", line);
+}
+
+uint64_t nowUs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000;
+}
+uint64_t nowMs() { return nowUs() / 1000; }
+
+inline uint32_t rd32(uintptr_t a)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+inline void wr32(uintptr_t a, uint32_t v)
+{
+  __asm__ volatile("str %w0, [%1]\n dsb sy" ::"r"(v), "r"(a) : "memory");
+}
+
+struct Page {
+  uint64_t pa;
+  IOMemoryMap *map;
+  uintptr_t va;
+};
+constexpr unsigned kMaxPages = 40;
+Page gPages[kMaxPages];
+unsigned gPageCount = 0, gMapFailures = 0, gRefused = 0, gIrqOffMisses = 0;
+uint64_t gLoads = 0, gStores = 0;
+int gPanelCtl = -1;
+
+uintptr_t pageVa(uint64_t pa)
+{
+  const uint64_t base = pa & ~0xfffull;
+  for (unsigned i = 0; i < gPageCount; ++i)
+    if (gPages[i].pa == base) return gPages[i].va;
+  if (!ml_get_interrupts_enabled()) {
+    ++gIrqOffMisses;
+    return 0;
+  }
+  if (gPageCount == kMaxPages) return 0;
+  IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
+  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+  if (m) m->release();
+  if (!map) return 0;
+  gPages[gPageCount] = {base, map, uintptr_t(map->getVirtualAddress())};
+  return gPages[gPageCount++].va;
+}
+
+struct KernelIo {
+  uint32_t rd(uint64_t pa)
+  {
+    const uintptr_t va = pageVa(pa);
+    if (!va) {
+      ++gMapFailures;
+      return 0xffffffffu;
+    }
+    ++gLoads;
+    return rd32(va + uintptr_t(pa & 0xfff));
+  }
+  bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)
+  {
+    if (!storeAllowed(pa, v, gA.modesEnabled(), panelCtl >= 0 ? panelCtl : gPanelCtl)) {
+      if (++gRefused <= 8) note("REFUSED store %#llx = %08x (not a register of the slices)", (unsigned long long)pa, v);
+      return false;
+    }
+    const uintptr_t va = pageVa(pa);
+    if (!va) {
+      ++gMapFailures;
+      return false;
+    }
+    ++gStores;
+    wr32(va + uintptr_t(pa & 0xfff), v);
+    return true;
+  }
+  void delayUs(uint32_t us) { IODelay(us); }
+  void sleepMs(uint32_t ms) { IOSleep(ms); }
+  uint64_t nowUs() { return ::nowUs(); }
+  uint64_t pollDeadline(uint32_t us) { return ::nowUs() + us; }
+  void pollWait(uint64_t deadline, bool sleep)
+  {
+    const uint64_t now = ::nowUs();
+    if (now >= deadline) return;
+    const uint64_t rem = deadline - now;
+    if (sleep && rem >= 1000) IOSleep(uint32_t(rem / 1000));
+    else IODelay(uint32_t(rem > 1000 ? 1000 : rem));
+  }
+  uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
+  void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
+  uint32_t modeUnderruns() { return (rd(kMdp + kTopIntrStatus) | flipPendingUnderruns(false)) & kUnderrunBits; }
+  bool clearModeUnderruns()
+  {
+    (void)flipPendingUnderruns(true);
+    if (rd(kMdp + kTopIntrStatus) & kUnderrunBits) return wr(kMdp + kTopIntrClear, kUnderrunBits);
+    return true;
+  }
+  bool voteModeBandwidth(const Mode &) { return true; }   // SM8635 boot keeps MDP/MMCX clocks capable of 144 Hz HFP mode
+};
+KernelIo gIo;
+
+bool premap()
+{
+  const uint64_t at[] = {
+      kGcc + kGccDispAhb, kDispCc + kCcMdssGdsc, kDispCc + kCcAhb, kDispCc + kCcNonGdscAhb,
+      kDispCc + kCcMdp, kDispCc + kCcPclk0, kDispCc + kCcPclk1, kDispCc + kCcByte0,
+      kDispCc + kCcByte1, kDispCc + kCcEsc0, kDispCc + kCcMdpRcg, kMdp,
+      intfReg(1, 0), intfReg(2, 0), dsiReg(0, 0), dsiReg(1, 0),
+  };
+  for (uint64_t pa : at)
+    if (!pageVa(pa)) return false;
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    if (!pageVa(pccReg(d, 0))) return false;
+  for (unsigned c = 0; c < kCtlCount; ++c)
+    if (!pageVa(ctlReg(c, 0))) return false;
+  return true;
+}
+
+IOService *gService = nullptr;
+IOLock *gLock = nullptr;
+struct Shared {
+  bool wake = false;
+  bool started = false;
+  refresh::Policy policy;
+  pcc::State color;
+  bool colorDirty = false;
+  uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, panelCalls = 0;
+  uint64_t lastRaw[9] = {};
+  uint32_t lastFunction = 0, lastArg = 0;
+  const char *lastMatrixWhy = "";
+  bool matrixLog = false, lastMatrixOk = false;
+  const char *lastGammaWhy = "";
+  uint32_t gammaWorstMilli = 0, gammaWords = 0;
+  bool gammaLog = false;
+  int panelWant = -1;
+  unsigned modeWant = 0;
+  bool modeDone = false;
+  IOReturn modeResult = kIOReturnSuccess;
+  unsigned modeVerifiedHz = 0;
+} gS;
+
+LivePath gPath;
+bool gAsleep = false, gEnginesStopped = false, gRefreshBroken = false, gPanelBroken = false, gPccBroken = false;
+bool gScanoutActive = true;
+unsigned gHz = 120;
+uint32_t gSwitches = 0, gSwitchFailures = 0, gSleeps = 0, gPccApplies = 0, gPccFailures = 0;
+pcc::Matrix gPccBase = pcc::identity(), gPccLast = pcc::identity();
+bool gPccLastValid = false;
+refresh::Options gRefreshOptions;
+panel::Options gPanelOptions;
+panel::Fetch gPanelFetch{};
+
+struct ScopedFlipLock {
+  IOLock *lock = nullptr;
+  ScopedFlipLock() : lock(flipTransactionLock())
+  {
+    if (lock) IOLockLock(lock);
+  }
+  ~ScopedFlipLock()
+  {
+    if (lock) IOLockUnlock(lock);
+  }
+};
+
+void milliHz(uint64_t mhz, unsigned *whole, unsigned *frac)
+{
+  *whole = unsigned(mhz / 1000);
+  *frac = unsigned(mhz % 1000);
+}
+
+void publish()
+{
+  if (!gService) return;
+  gService->setProperty("piano-dpu-refresh-hz", gHz, 32);
+  gService->setProperty("piano-display-scanout", gScanoutActive ? kOSBooleanTrue : kOSBooleanFalse);
+  if (gA.panel) gService->setProperty("piano-dpu-panel", gAsleep ? "asleep" : "awake");
+  if ((gA.pcc || gA.nightShift) && gPccLastValid) {
+    char s[96];
+    snprintf(s, sizeof s, "%d %d %d", pcc::milli(gPccLast.m[0][0]), pcc::milli(gPccLast.m[1][1]), pcc::milli(gPccLast.m[2][2]));
+    gService->setProperty("piano-dpu-pcc", s);
+  }
+}
+
+bool reread(const char *after)
+{
+  const LivePath p = readPath(gIo, gA.ahbVote == 1);
+  if (!p.ok) {
+    note("path after %s: %s", after, p.why);
+    return false;
+  }
+  gPath = p;
+  if (p.link[0].vtotal == kVtotal60) {
+    gHz = 60;
+  } else {
+    const uint32_t h120 = kBoardLinkHtotal120;
+    gHz = (p.link[0].htotal && p.link[0].htotal < h120 - 40u) ? 144u : 120u;
+  }
+  gScanoutActive = p.ok;
+  return true;
+}
+
+bool doSwitch(unsigned hz, const char *why)
+{
+  const unsigned vt = hz == 60 ? kVtotal60 : kVtotal120;
+  refresh::Switch s;
+  uint32_t us = 0;
+  {
+    ScopedFlipLock guard;
+    const uint64_t t0 = nowUs();
+    s = refresh::switchTo(gIo, gPath, vt, gRefreshOptions);
+    us = uint32_t(nowUs() - t0);
+    if (s.stores) flipInvalidateCleanEpochs();
+  }
+  unsigned w, f;
+  milliHz(s.rate.milliHz, &w, &f);
+  ++gSwitches;
+  if (s.ok) {
+    if (gSwitches <= 50 || gSwitches % 100 == 0)
+      note("refresh: %u -> %u lines (%u Hz, %s): ok in %u us: latched in %d us, %u stores, line window %u of 3; measured %u.%03u Hz (frames "
+           "%u/%u in %llu us, lockstep); periods %08x/%08x dsi totals %08x/%08x; switch %u",
+           s.from, s.to, hz, why, us, s.latchUs, s.stores, s.tries - 1, w, f, s.rate.frames[0], s.rate.frames[1],
+           (unsigned long long)s.rate.us, s.period[0], s.period[1], s.dsiTotal[0], s.dsiTotal[1], gSwitches);
+  } else {
+    ++gSwitchFailures;
+    note("refresh: %u -> %u lines (%u Hz, %s): %s: %s%s; latched %d us, %u stores (%u refused), measured %u.%03u Hz (frames %u/%u), "
+         "underrun %08x, periods %08x/%08x dsi totals %08x/%08x",
+         s.from, s.to, hz, why, s.reverted ? "ANOMALY" : "refused", s.why,
+         s.reverted ? (s.revertOk ? "; switched back, verified" : "; SWITCHED BACK BUT THAT FAILED TOO") : "",
+         s.latchUs, s.stores, s.refused, w, f, s.rate.frames[0], s.rate.frames[1], s.underrun, s.period[0], s.period[1], s.dsiTotal[0],
+         s.dsiTotal[1]);
+    gRefreshBroken = true;
+    IOLockLock(gLock);
+    gS.policy.disable();
+    IOLockUnlock(gLock);
+    note("refresh: off for this boot");
+  }
+  reread("a switch");
+  publish();
+  return s.ok;
+}
+
+void refreshStart()
+{
+  gRefreshOptions.db = refresh::Db(gA.refreshDb);
+  const char *why = refresh::refuse(gPath);
+  note("refresh: %s; now %u lines (%u Hz, htotal %u, progFetch %08x); DSI timing shadow: %s (mode +%#x, flush +%#x); policy idle %u ms, burst %u in %u ms, dwell %u ms; %s",
+       gA.refresh == kRefreshPlan ? "plan only (nothing written)" : gA.refresh == kRefreshAuto ? "auto" : gA.refresh == 60 ? "60 Hz" : "120 Hz",
+       gPath.link[0].vtotal, gHz, gPath.link[0].htotal, gPath.link[0].progFetch,
+       refresh::dbName(gRefreshOptions.db), refresh::dbWords(gRefreshOptions.db).mode,
+       refresh::dbWords(gRefreshOptions.db).flush, gA.policy.idleMs, gA.policy.burstSwaps, gA.policy.burstWindowMs, gA.policy.dwellMs,
+       why ? why : "the path takes a VFP switch");
+  if (why) {
+    gRefreshBroken = true;
+    return;
+  }
+  if (gA.refresh == kRefreshPlan) {
+    const refresh::Plan pl = refresh::plan(gPath, gHz == 60 ? kVtotal120 : kVtotal60, gRefreshOptions.db);
+    char s[480];
+    size_t n = 0;
+    for (unsigned k = 0; k < pl.frameCount && n < sizeof s; ++k)
+      n += size_t(snprintf(s + n, sizeof s - n, "%s%#llx=%08x", k ? " " : "", (unsigned long long)pl.frame[k].pa, pl.frame[k].v));
+    note("refresh: plan to %u Hz, inside INTF1 lines %u..%u: %s", gHz == 60 ? 120 : 60, refresh::kWindowLo, refresh::kWindowHi, s);
+    gRefreshBroken = true;
+    return;
+  }
+  if (gA.refreshTest) {
+    unsigned ok = 0;
+    const uint64_t t0 = nowUs();
+    for (unsigned k = 0; k < gA.refreshTest && !gRefreshBroken; ++k) {
+      if (doSwitch(60, "test")) ++ok;
+      IOSleep(1000);
+      if (!gRefreshBroken && doSwitch(120, "test")) ++ok;
+      IOSleep(1000);
+    }
+    note("refresh: test: %u of %u switches ok in %llu s", ok, 2 * gA.refreshTest, (unsigned long long)((nowUs() - t0) / 1000000));
+  }
+  if (gRefreshBroken) return;
+  if (gA.refresh == 60 && gHz != 60) doSwitch(60, "piano-dpu-refresh=60");
+  else if (gA.refresh == 120 && gHz != 120) doSwitch(120, "piano-dpu-refresh=120");
+  else if (gA.refresh == 60 || gA.refresh == 120) note("refresh: already %u Hz", gHz);
+  IOLockLock(gLock);
+  gS.policy.applied(gHz, nowMs());
+  if (gA.refresh != kRefreshAuto) gS.policy.disable();
+  IOLockUnlock(gLock);
+  publish();
+}
+
+void logMatrix(const char *what, const pcc::Matrix &m)
+{
+  note("pcc: %s [%d %d %d | %d %d %d | %d %d %d] (thousandths)", what,
+       pcc::milli(m.m[0][0]), pcc::milli(m.m[0][1]), pcc::milli(m.m[0][2]),
+       pcc::milli(m.m[1][0]), pcc::milli(m.m[1][1]), pcc::milli(m.m[1][2]),
+       pcc::milli(m.m[2][0]), pcc::milli(m.m[2][1]), pcc::milli(m.m[2][2]));
+}
+
+bool pccApply(const pcc::Matrix &m, const char *why)
+{
+  ScopedFlipLock guard;
+  const pcc::Apply a = pcc::apply(gIo, gPath, m, gA.pccNegative != 0);
+  ++gPccApplies;
+  if (a.ok) {
+    gPccLast = m;
+    gPccLastValid = true;
+  } else {
+    ++gPccFailures;
+  }
+  if (!a.ok || gPccApplies <= 20 || gPccApplies % 100 == 0) {
+    note("pcc: %s -> dspp mask %x: %s; latched in %d us, %u stores (%u refused)", why, a.dspps, a.ok ? "ok" : a.why,
+         a.latchUs, a.stores, a.refused);
+  }
+  if (gPccFailures >= 3 && !gPccBroken) {
+    gPccBroken = true;
+    note("pcc: off for this boot after %u failed writes", gPccFailures);
+  }
+  publish();
+  return a.ok;
+}
+
+pcc::Matrix pccWanted(bool *approximate)
+{
+  IOLockLock(gLock);
+  const pcc::Matrix user = gS.color.pcc(gA.pccEncode != 0, approximate);
+  gS.colorDirty = false;
+  IOLockUnlock(gLock);
+  return pcc::multiply(gPccBase, user);
+}
+
+void pccStart()
+{
+  pcc::Matrix found[kDsppCount];
+  bool enabled[kDsppCount] = {}, sameAll = true;
+  int first = -1;
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    if (!((gPath.dspps >> d) & 1u)) continue;
+    enabled[d] = gIo.rd(pccReg(d, 0)) & 1u;
+    for (unsigned o = 0; o < 3; ++o)
+      for (unsigned i = 0; i < 3; ++i) {
+        int32_t v = int32_t(gIo.rd(pccReg(d, kPccCoef[o][i])) & 0x3ffffu);
+        if (v & 0x20000) v -= 0x40000;
+        found[d].m[o][i] = enabled[d] ? v * 2 : (o == i ? pcc::kOne : 0);
+      }
+    if (first < 0) first = int(d);
+    else sameAll &= enabled[d] == enabled[first] && pcc::same(found[d], found[first]);
+  }
+  if (first < 0 || !sameAll) {
+    gPccBroken = true;
+    note("pcc: off (%s)", first < 0 ? "no DSPP on active LMs" : "halves disagree");
+    return;
+  }
+  gPccBase = found[first];
+  logMatrix("base", gPccBase);
+  pccApply(gPccBase, pcc::isIdentity(gPccBase) ? "identity" : "found matrix");
+  if (gA.pccTest) {
+    const pcc::Matrix t = pcc::multiply(gPccBase, pcc::diagonal(pcc::fromMilli(gA.pccTestMilli[0]), pcc::fromMilli(gA.pccTestMilli[1]),
+                                                                 pcc::fromMilli(gA.pccTestMilli[2])));
+    pccApply(t, "test diagonal");
+  }
+}
+
+void pccUpdate(bool force, const char *why)
+{
+  if (gPccBroken || gAsleep) return;
+  bool approximate = false;
+  const pcc::Matrix m = pccWanted(&approximate);
+  if (!force && gPccLastValid && pcc::same(m, gPccLast)) return;
+  pccApply(m, why);
+}
+
+IOReturn doModeSwitch(unsigned hz, unsigned &verifiedHz)
+{
+  modes::Options opts;
+  opts.db = refresh::Db(gA.refreshDb);
+  opts.hwGatedAhb = gA.ahbVote == 1;
+  opts.fixedHz = hz;
+  modes::Result r;
+  {
+    ScopedFlipLock guard;
+    r = modes::switchTo(
+        gIo, hz, opts,
+        []() { flipInvalidateCleanEpochs(); },
+        []() {});
+  }
+  reread("mode switch");
+  verifiedHz = gHz;
+  if (!r.why) {
+    unsigned w, f;
+    milliHz(r.rate.milliHz, &w, &f);
+    note("mode: %u -> %u Hz verified (%u.%03u Hz, lockstep, underruns %u)", r.from, gHz, w, f, r.underruns);
+    publish();
+    return kIOReturnSuccess;
+  }
+  modes::logFailure(r, hz, [](const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char buf[384];
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    note("%s", buf);
+  });
+  publish();
+  return r.reverted ? (r.restoreWhy ? kIOReturnOffline : kIOReturnAborted) : kIOReturnUnsupported;
+}
+
+bool panelSleep()
+{
+  if (gAsleep || gPanelBroken) return false;
+  flipPanelBegin();
+  const panel::Result r = panel::panelOff(gIo, gPath, gPanelOptions);
+  if (r.ok) {
+    gAsleep = true;
+    gEnginesStopped = r.enginesStopped;
+    gPanelFetch = r.fetch;
+    gScanoutActive = !r.enginesStopped;
+    ++gSleeps;
+  } else {
+    gPanelBroken = true;
+    flipPanelEnd(false);
+    note("panel: sleep failed (%s); off for this boot", r.why ? r.why : "?");
+  }
+  publish();
+  return r.ok;
+}
+
+bool panelWake()
+{
+  if (!gAsleep) return false;
+  const panel::Result r = panel::panelOn(gIo, gPath, gPanelOptions, gEnginesStopped, gPanelFetch);
+  gPanelFetch = {};
+  gAsleep = false;
+  gEnginesStopped = false;
+  gScanoutActive = r.ok;
+  flipPanelEnd(!r.ok);
+  if (!r.ok) {
+    gPanelBroken = true;
+    note("panel: wake failed (%s)", r.why ? r.why : "?");
+  }
+  reread("wake");
+  if (r.ok && (gA.pcc || gA.nightShift)) pccUpdate(true, "re-applied at wake");
+  publish();
+  return r.ok;
+}
+
+void panelStart()
+{
+  gPanelOptions.lowPower = !gA.panelHs;
+  gPanelOptions.engines = gA.panelEngines != 0;
+  for (unsigned k = 0; k < gA.panelTest && !gPanelBroken; ++k) {
+    if (!panelSleep()) break;
+    IOSleep(5000);
+    if (!panelWake()) break;
+    IOSleep(5000);
+  }
+}
+
+void serve()
+{
+  uint64_t nextAlive = nowMs() + 600000;
+  for (;;) {
+    IOLockLock(gLock);
+    uint64_t due = nextAlive;
+    const refresh::Policy::Decision d0 = gS.policy.decide(nowMs());
+    if (gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
+    if (!gS.wake && !(gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.hz != gHz) && !gS.modeWant) {
+      const uint64_t now = nowMs();
+      if (due > now) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(uint32_t(due - now), kMillisecondScale, &deadline);
+        IOLockSleepDeadline(gLock, &gS, deadline, THREAD_UNINT);
+      }
+    }
+    gS.wake = false;
+    const int want = gS.panelWant;
+    gS.panelWant = -1;
+    const unsigned modeWant = gS.modeWant;
+    gS.modeWant = 0;
+    const bool colorDirty = gS.colorDirty;
+    const refresh::Policy::Decision d = gS.policy.decide(nowMs());
+    IOLockUnlock(gLock);
+
+    if (want == 0 && gA.panel) panelSleep();
+    if (want == 1 && gA.panel) panelWake();
+    if (modeWant) {
+      unsigned verifiedHz = gHz;
+      const IOReturn mr = doModeSwitch(modeWant, verifiedHz);
+      IOLockLock(gLock);
+      gS.modeResult = mr;
+      gS.modeVerifiedHz = verifiedHz;
+      gS.modeDone = true;
+      IOLockWakeup(gLock, &gS.modeDone, true);
+      IOLockUnlock(gLock);
+    }
+    if (colorDirty && (gA.pcc || gA.nightShift)) pccUpdate(false, "macOS matrices");
+    if (gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d.hz != gHz) {
+      const bool ok = doSwitch(d.hz, d.hz == 60 ? "idle" : "swaps");
+      IOLockLock(gLock);
+      if (ok) gS.policy.applied(gHz, nowMs());
+      IOLockUnlock(gLock);
+    }
+    if (nowMs() >= nextAlive) {
+      nextAlive = nowMs() + 600000;
+      IOLockLock(gLock);
+      const uint64_t swaps = gS.policy.swaps();
+      IOLockUnlock(gLock);
+      note("slices: alive: refresh %u Hz%s (%u switches, %u failed, %llu swaps); pcc %u applies; panel %s; %llu loads %llu stores %u refused",
+           gHz, gRefreshBroken ? " (off)" : "", gSwitches, gSwitchFailures, (unsigned long long)swaps, gPccApplies,
+           gAsleep ? "asleep" : "awake", (unsigned long long)gLoads, (unsigned long long)gStores, gRefused);
+    }
+  }
+}
+
+void worker(void *, wait_result_t)
+{
+  thread_set_thread_name(current_thread(), "piano-dpu-slices");
+  piano_dpu_slices_stage = 1;
+  const int32_t targetStage = (gA.level >= 2) ? 8 : 5;
+  for (unsigned i = 0; i < 1200; ++i) {
+    const int32_t st = __atomic_load_n(&piano_dpu_stage, __ATOMIC_ACQUIRE);
+    if (st < 0 || st >= targetStage) break;
+    IOSleep(100);
+  }
+  const int32_t stNow = __atomic_load_n(&piano_dpu_stage, __ATOMIC_ACQUIRE);
+  if (stNow < 0 && stNow > -6) {
+    __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
+    note("slices: off: survey failed at stage %d", -stNow);
+    return;
+  }
+  piano_dpu_slices_stage = 2;
+  if (!premap()) {
+    __atomic_store_n(&piano_dpu_slices_stage, -2, __ATOMIC_RELEASE);
+    note("slices: off: register premap failed (%u mapped)", gPageCount);
+    return;
+  }
+  const LivePath p = readPath(gIo, gA.ahbVote == 1);
+  if (!p.ok) {
+    __atomic_store_n(&piano_dpu_slices_stage, -2, __ATOMIC_RELEASE);
+    note("slices: off: %s", p.why);
+    return;
+  }
+  gPath = p;
+  gPanelCtl = p.ctl;
+  gScanoutActive = true;
+  if (p.link[0].vtotal == kVtotal60) gHz = 60;
+  else gHz = (p.link[0].htotal && p.link[0].htotal < kBoardLinkHtotal120 - 40u) ? 144u : 120u;
+
+  if (((gA.refresh && gA.refresh != kRefreshPlan) || gA.panel) && !countersOn(gIo, gPath)) {
+    note("slices: INTF counters off (%x/%x): refresh & panel disabled", gPath.link[0].countEn, gPath.link[1].countEn);
+    gRefreshBroken = gPanelBroken = true;
+  }
+  if (gA.pcc || gA.nightShift) {
+    piano_dpu_slices_stage = 3;
+    pccStart();
+  }
+  if (gA.refresh) {
+    piano_dpu_slices_stage = 4;
+    refreshStart();
+  } else {
+    gRefreshBroken = true;
+  }
+  if (gA.panel) {
+    piano_dpu_slices_stage = 5;
+    panelStart();
+  }
+  __atomic_store_n(&piano_dpu_slices_stage, 6, __ATOMIC_RELEASE);
+  note("slices: serving (refresh %s, modes %u Hz, pcc %s, panel %s)",
+       gA.refresh == kRefreshAuto && !gRefreshBroken ? "auto" : gRefreshBroken ? "off" : "fixed",
+       gA.modeHz, (gA.pcc || gA.nightShift) && !gPccBroken ? "on" : "off", gA.panel && !gPanelBroken ? "on" : "off");
+  publish();
+  serve();
+}
+
+}  // namespace
+
+void dpuSlicesReadArgs()
+{
+  if (gArgsRead) return;
+  gArgsRead = true;
+  gA = readStartupArgs(readBootNumber, readBootString);
+}
+
+bool dpuSlicesWanted()
+{
+  dpuSlicesReadArgs();
+  return gA.wanted();
+}
+
+void dpuSlicesStart(IOService *dpu)
+{
+  if (!dpuSlicesWanted() || gLock) return;
+  note("slices: SM8635 CSOT O81 active (refresh=%s modes=%u pcc=%u nightShift=%u panel=%u)",
+       gA.refresh == kRefreshAuto ? "auto" : gA.refresh == kRefreshPlan ? "plan" : gA.refresh == 60 ? "60" : gA.refresh == 120 ? "120" : "off",
+       gA.modeHz, gA.pcc, unsigned(gA.nightShift), gA.panel);
+  if (!gA.level) return;
+  gLock = IOLockAlloc();
+  thread_t t = nullptr;
+  if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+    __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
+    note("slices: FAILED to allocate lock/thread");
+    return;
+  }
+  thread_deallocate(t);
+  IOLockLock(gLock);
+  gS.policy = refresh::Policy(gA.policy);
+  gS.started = true;
+  IOLockUnlock(gLock);
+  gService = dpu;
+  dpu->registerService();
+}
+
+bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result)
+{
+  if (!name || !gLock) return false;
+  if (name->isEqualTo("PianoDpuSwap")) {
+    IOLockLock(gLock);
+    ++gS.swapCalls;
+    if (gS.policy.swap(nowMs())) {
+      gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+    }
+    IOLockUnlock(gLock);
+    *result = kIOReturnSuccess;
+    return true;
+  }
+  if (name->isEqualTo("PianoDpuMode")) {
+    const unsigned reqHz = unsigned(uintptr_t(p1));
+    unsigned *verifiedOut = static_cast<unsigned *>(p2);
+    const int32_t st = __atomic_load_n(&piano_dpu_slices_stage, __ATOMIC_ACQUIRE);
+    if (st < 0) {
+      *result = kIOReturnOffline;
+      return true;
+    }
+    if (st < 6) {
+      *result = kIOReturnNotReady;
+      return true;
+    }
+    IOLockLock(gLock);
+    gS.modeDone = false;
+    gS.modeWant = reqHz;
+    gS.wake = true;
+    IOLockWakeup(gLock, &gS, false);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+    while (!gS.modeDone) {
+      if (IOLockSleepDeadline(gLock, &gS.modeDone, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED && !gS.modeDone) {
+        gS.modeWant = 0;
+        IOLockUnlock(gLock);
+        *result = kIOReturnTimeout;
+        return true;
+      }
+    }
+    if (verifiedOut) *verifiedOut = gS.modeVerifiedHz;
+    *result = gS.modeResult;
+    IOLockUnlock(gLock);
+    return true;
+  }
+  if (name->isEqualTo("PianoDpuColorMatrix")) {
+    if ((!gA.pcc && !gA.nightShift) || !p1) {
+      *result = kIOReturnUnsupported;
+      return true;
+    }
+    uint64_t raw[9];
+    memcpy(raw, p1, sizeof raw);
+    const pcc::Decoded d = pcc::decodeS3132(raw);
+    const uint32_t function = uint32_t(uintptr_t(p2));
+    IOLockLock(gLock);
+    ++gS.matrixCalls;
+    memcpy(gS.lastRaw, raw, sizeof raw);
+    gS.lastFunction = function;
+    gS.lastArg = uint32_t(uintptr_t(p3));
+    gS.lastMatrixOk = d.ok && gS.color.setMatrix(function, d.m);
+    if (gS.lastMatrixOk) gS.colorDirty = true;
+    else ++gS.matrixRefused;
+    gS.wake = true;
+    IOLockWakeup(gLock, &gS, false);
+    IOLockUnlock(gLock);
+    *result = d.ok ? kIOReturnSuccess : kIOReturnBadArgument;
+    return true;
+  }
+  if (name->isEqualTo("PianoDpuGammaTable")) {
+    const uint32_t words = uint32_t(uintptr_t(p2));
+    pcc::GammaFit f;
+    if (gA.pcc >= 2 && p1 && words >= pcc::kGammaWords) f = pcc::fitGamma(static_cast<const uint32_t *>(p1), words);
+    IOLockLock(gLock);
+    ++gS.gammaCalls;
+    if (f.ok) {
+      ++gS.gammaFits;
+      gS.color.setGamma(f.m);
+      gS.colorDirty = gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+    }
+    IOLockUnlock(gLock);
+    *result = f.ok ? kIOReturnSuccess : kIOReturnUnsupported;
+    return true;
+  }
+  if (name->isEqualTo("PianoDpuPanel")) {
+    IOLockLock(gLock);
+    ++gS.panelCalls;
+    gS.panelWant = p1 ? 1 : 0;
+    gS.wake = true;
+    IOLockWakeup(gLock, &gS, false);
+    IOLockUnlock(gLock);
+    *result = gA.panel ? kIOReturnSuccess : kIOReturnUnsupported;
+    return true;
+  }
+  return false;
+}
+
+void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout)
+{
+  if (started) *started = gLock != nullptr && gS.started;
+  if (displayOff) *displayOff = gAsleep;
+  if (panelManaged) *panelManaged = gA.panel != 0 && !gPanelBroken;
+  if (panelState) *panelState = !gA.panel ? "unmanaged" : gPanelBroken ? "broken" : gAsleep ? "asleep" : "awake";
+  if (scanout) *scanout = gScanoutActive;
+}

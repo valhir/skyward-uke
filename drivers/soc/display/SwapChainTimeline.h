@@ -257,4 +257,82 @@ struct SwapChainTimeline {
     }
 };
 
+enum class PresentSource : uint8_t {
+    HardwareLatch = 0,
+    HardwareVsync = 1,
+    FamilyTime = 2,
+    NowFallback = 3,
+};
+
+struct PresentTimestampResult {
+    uint64_t timestampAbs = 0;
+    PresentSource source = PresentSource::NowFallback;
+    bool clamped = false;
+};
+
+// Resolve presentation timestamp for RelbufInfo / SwapInfo notifications from hardware DPU
+// latch or INTF1 VSync timestamps with strict freshness and monotonicity bounds.
+struct PresentFeedbackTracker {
+    uint64_t lastPresentedAbs = 0;
+    uint64_t hwLatchCount = 0;
+    uint64_t hwVsyncCount = 0;
+    uint64_t softFallbackCount = 0;
+    uint64_t clampedCount = 0;
+
+    constexpr void reset()
+    {
+        *this = PresentFeedbackTracker{};
+    }
+
+    constexpr PresentTimestampResult resolve(uint64_t latchAbs, uint64_t vsyncAbs,
+                                             uint64_t familyTimeAbs, uint64_t nowAbs,
+                                             uint64_t periodAbs, bool hwVsyncLive)
+    {
+        const uint64_t latchMaxAge = periodAbs ? 4ull * periodAbs : 0ull;
+        const uint64_t vsyncMaxAge = periodAbs ? 2ull * periodAbs : 0ull;
+        uint64_t chosen = 0;
+        PresentSource src = PresentSource::NowFallback;
+
+        if (hwVsyncLive && latchAbs != 0 && latchAbs <= nowAbs &&
+            (!latchMaxAge || (nowAbs - latchAbs) <= latchMaxAge)) {
+            chosen = latchAbs;
+            src = PresentSource::HardwareLatch;
+        } else if (hwVsyncLive && vsyncAbs != 0 && vsyncAbs <= nowAbs &&
+                   (!vsyncMaxAge || (nowAbs - vsyncAbs) <= vsyncMaxAge)) {
+            chosen = vsyncAbs;
+            src = PresentSource::HardwareVsync;
+        } else if (familyTimeAbs != 0 && familyTimeAbs <= nowAbs &&
+                   (!latchMaxAge || (nowAbs - familyTimeAbs) <= latchMaxAge)) {
+            chosen = familyTimeAbs;
+            src = PresentSource::FamilyTime;
+        } else {
+            chosen = nowAbs;
+            src = PresentSource::NowFallback;
+        }
+
+        bool clamped = false;
+        if (lastPresentedAbs != 0 && chosen < lastPresentedAbs) {
+            chosen = lastPresentedAbs;
+            clamped = true;
+            ++clampedCount;
+        }
+        lastPresentedAbs = chosen;
+
+        switch (src) {
+        case PresentSource::HardwareLatch:
+            ++hwLatchCount;
+            break;
+        case PresentSource::HardwareVsync:
+            ++hwVsyncCount;
+            break;
+        case PresentSource::FamilyTime:
+        case PresentSource::NowFallback:
+            ++softFallbackCount;
+            break;
+        }
+
+        return {chosen, src, clamped};
+    }
+};
+
 }  // namespace gopswap

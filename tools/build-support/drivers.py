@@ -35,7 +35,8 @@ def stage_common_headers():
     INCLUDE.mkdir(parents=True, exist_ok=True)
     for src in (DRIVERS / 'common/smmu/Sm8750SmmuLock.h', DRIVERS / 'common/smmu/DramStage1.h',
                 DRIVERS / 'common/log/LogLine.h',
-                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h'):
+                DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h',
+                DRIVERS / 'soc/gpu/include/MuyuGpuUbwc.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
             dst.write_bytes(src.read_bytes())
@@ -251,7 +252,14 @@ def _write_muyu_dpu_board_header():
         f'constexpr uint32_t kSmmuSlotBytes = {slot_bytes:#x}u;\n'
         f'constexpr uint32_t kProductId = {product_id:#x}u;\n'
         f'constexpr uint64_t kBuiltinProductId = {builtin_id:#x}ULL;\n'
-        '// CSOT O81 DSC 1.1 parameters verified from live-fdt.dts (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid).\n'
+        '// CSOT O81 (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid) live-verified SM8635 timings:\n'
+        '// Per-link 120 Hz: htotal=572 (hsync=16 hbp=16 active=427 hfp=113), vtotal=2310 (vsync=2 vbp=146 active=2136 vfp=26).\n'
+        'constexpr uint32_t kBoardLinkHtotal120 = 572u;\n'
+        'constexpr uint32_t kBoardVtotal120 = 2310u;\n'
+        'constexpr uint32_t kBoardVtotal60 = 4620u;\n'
+        'constexpr uint32_t kBoardVActiveEnd = 2284u;\n'
+        'constexpr uint64_t kBoardLinkPixelClockHz = 158558400ULL;\n'
+        'constexpr uint32_t kBoardLineNs120 = 3607u;\n'
         'constexpr uint32_t kDscMinor = 1u;\n'
         'constexpr uint32_t kDscBpc = 10u;\n'
         'constexpr uint32_t kDscBpp = 8u;\n'
@@ -263,6 +271,7 @@ def _write_muyu_dpu_board_header():
         'constexpr Mode kModes[] = {\n'
         '  {120, 226, 32, 32, 26, 2, 146},\n'
         '  {60, 226, 32, 32, 2336, 2, 146},\n'
+        '  {144, 36, 32, 32, 26, 2, 146},\n'
         '};\n'
         '} // namespace pianodpu\n'
     )
@@ -275,7 +284,7 @@ def dpu_driver():
     adapter = display / 'dpu'
     compile_driver(
         'PianoDpu',
-        [dpu / 'PianoDpu.cpp', dpu / 'DpuFlip.cpp', dpu / 'MuyuDpuSlicesStub.cpp'],
+        [dpu / 'PianoDpu.cpp', dpu / 'DpuFlip.cpp', dpu / 'DpuSlices.cpp'],
         [INCLUDE, adapter],
         ['PIANO_DPU_IOSURFACE_CACHE_MODE=1'],
         descriptor=adapter / 'PianoDpu.json',
@@ -447,6 +456,76 @@ def gpu_driver():
     )
 
 
+def video_driver():
+    video = DRIVERS / 'soc/video/PianoVideo'
+    fw_path = INPUTS / 'vendor/vpu30_2v.mbn'
+    expected_size = 2331336
+    expected_sha = '900bd7ff545789b8a0c4cac214a842dfa16071f51bcdc286c12a1d520a7540e9'
+    if fw_path.is_file():
+        fw_bytes = fw_path.read_bytes()
+        fw_sha = hashlib.sha256(fw_bytes).hexdigest()
+        if len(fw_bytes) != expected_size or fw_sha != expected_sha:
+            sys.exit(f'Unexpected video firmware pin for {fw_path}: {len(fw_bytes)} B {fw_sha}')
+    gen_dir = Path('/build/video')
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    digest_bytes = ', '.join(f'0x{expected_sha[i:i + 2]}' for i in range(0, 64, 2))
+    (gen_dir / 'PianoVideoFirmwarePins.h').write_text(
+        '/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n'
+        '#pragma once\n'
+        '#include <PianoFirmware.h>\n'
+        f'PIANO_FW_PIN(piano_fw_pianovideo_vpu30_2v_pin, "PianoVideo/vpu30_2v.mbn", {expected_size}ULL, 0U,\n'
+        f'    {digest_bytes});\n'
+        'static const uint8_t *const piano_fw_pianovideo_vpu30_2v = nullptr;\n'
+        'static const uint64_t piano_fw_pianovideo_vpu30_2v_size = 0ULL;\n'
+    )
+    target = OUTPUT / 'PianoVideo'
+    shutil.rmtree(target, ignore_errors=True)
+    sources = [
+        video / 'PianoVideo.cpp',
+        video / 'vt/PianoVideoVTParavirt.cpp',
+        video / 'vt/PianoVideoVTHost.cpp',
+        video / 'fw/PianoFirmware.cpp',
+        video / 'fw/PianoFirmwareCore.c',
+        video / 'fw/PianoFirmwareZlib.c',
+        video / 'FatVolume.c',
+        video / 'QcomMdt.c',
+        video / 'Sm8750Scm.c',
+        GLUE,
+    ]
+    includes = [
+        gen_dir,
+        video,
+        video / 'fw',
+        video / 'vt',
+        DRIVERS / 'soc/display/common',
+        DRIVERS / 'soc/gpu/include',
+        INCLUDE,
+        OUTPUT / 'include-shim',
+    ]
+    _compile_objects(
+        'PianoVideo',
+        sources,
+        target,
+        includes=includes,
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+    )
+    vt_obj = target / 'PianoVideoVTParavirt.o'
+    vt_late = target / 'PianoVideoVTParavirt.late.o'
+    run(
+        '/usr/lib/llvm-21/bin/llvm-objcopy',
+        '--remove-section=__DATA,__mod_init_func',
+        '--globalize-symbol=__GLOBAL__sub_I_PianoVideoVTParavirt.cpp',
+        vt_obj,
+        vt_late,
+    )
+    objects_json = target / 'objects.json'
+    objects = [str(vt_late) if item == str(vt_obj) else item for item in json.loads(objects_json.read_text())]
+    objects_json.write_text(json.dumps(objects, indent=1) + '\n')
+    spec = json.loads((DRIVERS / 'soc/video/PianoVideo.json').read_text())
+    spec['objects'] = str(objects_json)
+    (OUTPUT / 'PianoVideo.json').write_text(json.dumps(spec, indent=2) + '\n')
+
+
 def wifi_drivers():
     wifi_root = DRIVERS / 'soc/wifi'
     wifi = wifi_root / 'PianoWifi'
@@ -585,6 +664,7 @@ def mvp_group(persistent=False):
     backlight_driver()
     policy_driver()
     gpu_driver()
+    video_driver()
     usb_host_drivers()
     wifi_drivers()
     bluetooth_driver()
