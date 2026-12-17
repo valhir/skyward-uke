@@ -46,6 +46,7 @@ patches = [
     "userland/native-metal-v2/patches/0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch",
     "userland/native-metal-v2/patches/0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch",
     "userland/native-metal-v2/patches/0040-wave51-encode-hotpath-flatten.patch",
+    "userland/native-metal-v2/patches/0041-wave52-p1-r3d-and-objc-rp-drw-fastpath.patch",
 ]
 
 [nativemetal_reference]

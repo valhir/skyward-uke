@@ -1,0 +1,2057 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 69e2063..654dabe 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -11783,6 +11783,14 @@ - (void)dealloc {
+     uint32_t draw_prim_restart_index;
+ };
+ 
++struct NMV2StageBytesMruEntry {
++    uint32_t length;
++    uint32_t pad;
++    uint64_t hash;
++    __unsafe_unretained NMV2TransientBO *tbo;
++    uint64_t offset;
++};
++
+ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+ @public
+     NMV2Lock _lock;
+@@ -11836,6 +11844,8 @@ @interface NMV2CommandBuffer : NMV2Object <MTLCommandBuffer> {
+     uint64_t _cbDescLocalCur;
+     uint64_t _cbDescLocalEnd;
+     uint32_t _cbDescLocalRefills;
++    NMV2StageBytesMruEntry _stageBytesMru[4];
++    uint8_t _stageBytesMruNext;
+     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
+     NSCondition *_waitCond;
+     os_unfair_lock _waitStateLock;
+@@ -12031,6 +12041,7 @@ @interface NMV2RenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
+     uint32_t _singleSampleResolveCount;
+     NMV2RenderSlotTable *_slots;
+     BOOL _ownsSlots;
++    BOOL _singleColorFastSlots;
+     uint32_t _viewportCount;
+     uint32_t _scissorCount;
+     BOOL _viewportScissorDirty;
+@@ -22335,6 +22346,8 @@ - (BOOL)_sealCurrentBatchSegment {
+         // re-mark the chunk CPU-dirty before the later segment commits.
+         _dataArenaMarkedForBatch = NO;
+         _descArenaMarkedForBatch = NO;
++        memset(_stageBytesMru, 0, sizeof(_stageBytesMru));
++        _stageBytesMruNext = 0u;
+     }
+     _hasGpuCommands = NO;
+     return YES;
+@@ -23540,6 +23553,8 @@ - (void)_deliverPresentsAndFinishCompletion:(NSArray<NMV2PendingPresent *> *)pre
+         _cbDescLocalCur = 0ULL;
+         _cbDescLocalEnd = 0ULL;
+         os_unfair_lock_unlock(&_cbArenaLocalLock);
++        memset(_stageBytesMru, 0, sizeof(_stageBytesMru));
++        _stageBytesMruNext = 0u;
+         _sharedArenaDirtyBos.clear();
+         // Pass D1/D2 P1 + Phase 5 P0: Whenever any submitted kernel fence is NOT confirmed retired
+         // (whether timeout OR fault/I/O error), the GPU may STILL be reading transient/arena BOs!
+@@ -23667,6 +23682,8 @@ - (void)_sealArenasForCommitWithDeviceState:(NMV2DeviceState *)st {
+         _cbDescLocalChunk = nil;
+         _cbDescLocalCur = 0ULL;
+         _cbDescLocalEnd = 0ULL;
++        memset(_stageBytesMru, 0, sizeof(_stageBytesMru));
++        _stageBytesMruNext = 0u;
+         sharedArenaDirtyBos.swap(_sharedArenaDirtyBos);
+     }
+     if (st && st->_dev && !sharedArenaDirtyBos.empty()) {
+@@ -24971,6 +24988,79 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+     }
+ }
+ 
++static inline BOOL nm_v2_rp_desc_opengl_mode(__unsafe_unretained MTLRenderPassDescriptor *desc) {
++    static SEL sGlModeSel = nil;
++    static dispatch_once_t sGlModeOnce;
++    dispatch_once(&sGlModeOnce, ^{
++        sGlModeSel = sel_registerName("openGLModeEnabled");
++    });
++    static Class sCachedDescCls = nil;
++    static BOOL sCachedDescHasGl = NO;
++    Class descCls = desc ? object_getClass(desc) : nil;
++    if (descCls && descCls != sCachedDescCls) {
++        sCachedDescHasGl = [desc respondsToSelector:sGlModeSel];
++        sCachedDescCls = descCls;
++    }
++    return (descCls && sCachedDescHasGl) ? ((BOOL (*)(id, SEL))objc_msgSend)(desc, sGlModeSel) : NO;
++}
++
++static inline void nm_v2_render_enc_init_defaults(
++    __unsafe_unretained NMV2RenderCommandEncoder *enc,
++    __unsafe_unretained MTLRenderPassDescriptor *desc,
++    uint32_t derivedWidth,
++    uint32_t derivedHeight,
++    BOOL singleColorFastSlots) {
++    enc->_renderWidth = derivedWidth;
++    enc->_renderHeight = derivedHeight;
++    enc->_singleColorFastSlots = singleColorFastSlots;
++    enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
++    enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
++    enc->_viewportCount = 1u;
++    enc->_scissorCount = 1u;
++    // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
++    // viewport/scissor and (0,0,0,0) blend color on pass begin; leave dirty=NO so passes using
++    // default dynamic state skip redundant FFI calls and avoid per-tile GMEM viewport resets!
++    enc->_viewportScissorDirty = NO;
++    enc->_cullMode = NM_CULL_NONE;
++    // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
++    enc->_frontFacingCw = 1u;
++    enc->_fillMode = 0u;
++    enc->_stencilFrontRef = 0;
++    enc->_stencilBackRef = 0;
++    enc->_blendColor[0] = 0.0f;
++    enc->_blendColor[1] = 0.0f;
++    enc->_blendColor[2] = 0.0f;
++    enc->_blendColor[3] = 0.0f;
++    enc->_blendColorDirty = NO;
++    enc->_depthBias = 0.0f;
++    enc->_depthSlopeScale = 0.0f;
++    enc->_depthBiasClamp = 0.0f;
++    enc->_depthClipClamp = 0u;
++    enc->_viewportTransformEnabled = YES;
++    enc->_passOpenGLModeEnabled = nm_v2_rp_desc_opengl_mode(desc);
++    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
++    if (enc->_passOpenGLModeEnabled) {
++        enc->_viewportScissorDirty = YES;
++        enc->_depthBiasDirty = YES;
++    } else {
++        enc->_depthBiasDirty = NO;
++    }
++    enc->_pipelineStateDirty = NO;
++    enc->_depthStencilDirty = NO;
++    enc->_vertexBuffersDirty = NO;
++    enc->_vsBindlessDirty = YES;
++    enc->_fsBindlessDirty = YES;
++    enc->_vsDirtyBufMask = 0u;
++    enc->_fsDirtyBufMask = 0u;
++    // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
++    // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
++    enc->_primitiveRestartEnabled = YES;
++    enc->_hasCustomPrimitiveRestartIndex = NO;
++    enc->_primitiveRestartIndex = 0u;
++    enc->_hasDrawnInPass = NO;
++    enc->_ended = NO;
++}
++
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+     NMV2_WS_SCOPE(&gNmv2WsRpTicks);
+     if (!desc || !_batch) {
+@@ -24980,7 +25070,6 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+         return nil;
+     }
+ 
+-    NmV2RenderPassDesc rp{};
+     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
+     // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
+     // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
+@@ -24991,43 +25080,13 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+         const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
+         sForceSysmem = (env != nullptr && env[0] == '1');
+     });
+-    rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
+-    rp.sample_count = 1;
+-    uint32_t passSampleCount = 0;
+-    uint32_t passApiSampleCount = 0;
+-    uint32_t resolveMask = 0u;
+-    NmV2RenderAttachmentDesc resolveColors[8];
+-    __unsafe_unretained id passTextures[20];
+-    NSUInteger passTextureCount = 0u;
+-    auto trackSubView = [&](__unsafe_unretained id sv) {
+-        if (sv) nm_v2_cb_retain_internal_fast(self, sv);
+-    };
++    const uint32_t defaultRenderMode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
+     const uint32_t renderArrayLen = (uint32_t)desc.renderTargetArrayLength;
+-    const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
+-    NMV2SingleSampleResolveCopy ssResolveCopies[10];
+-    uint32_t ssResolveCount = 0u;
+-    BOOL depthDirectSwapped = NO;
+-
+     const NSUInteger rtW = desc.renderTargetWidth;
+     const NSUInteger rtH = desc.renderTargetHeight;
+     const BOOL explicitWidth = (rtW > 0);
+     const BOOL explicitHeight = (rtH > 0);
+-    uint32_t derivedWidth = explicitWidth ? (uint32_t)rtW : 0u;
+-    uint32_t derivedHeight = explicitHeight ? (uint32_t)rtH : 0u;
+-    __unsafe_unretained NMV2Texture *colorTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+-    __unsafe_unretained NMV2Texture *resolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+-    __unsafe_unretained NMV2Texture *candidateResolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
+-    __unsafe_unretained NMV2Texture *depth0Tex = nil;
+-    __unsafe_unretained NMV2Texture *depthResolveTex = nil;
+-    __unsafe_unretained NMV2Texture *stencil0Tex = nil;
+-    __unsafe_unretained NMV2Texture *stencilResolveTex = nil;
+-    BOOL stencil0Stores = NO;
+-    NmV2RenderAttachmentDesc sepStencilAtt{};
+-    BOOL hasSepStencil = NO;
+-    __unsafe_unretained id<MTLTexture> depthRawTex = nil;
+-    NSUInteger depthRawLevel = 0;
+-    NSUInteger depthRawSlice = 0;
+-    uint32_t activeColorCount = 0u;
++    __unsafe_unretained id<MTLBuffer> visBufObj = desc.visibilityResultBuffer;
+ 
+     // Fast PassCache attachment extraction (adapted from ios-on-switch-lmao PassCache):
+     // reads internal slot array directly to skip untouched NULL slots without triggering
+@@ -25060,6 +25119,164 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+         }
+     }
+ 
++    // Wave 52: Strict 1-color, 1x, no-DS, no-resolve, no-visibility, level0/slice0 fast path.
++    // Positioned before the ~1.5 KiB multi-MRT stack structs so common WindowServer passes
++    // skip zero-init, 8-slot attachment/resolve loops, and NmV2RenderPassDesc marshaling.
++    if (__builtin_expect(
++            useFastSlots &&
++            fastColorSlots[0] != nullptr &&
++            (((uintptr_t)fastColorSlots[1] | (uintptr_t)fastColorSlots[2] | (uintptr_t)fastColorSlots[3] |
++              (uintptr_t)fastColorSlots[4] | (uintptr_t)fastColorSlots[5] | (uintptr_t)fastColorSlots[6] |
++              (uintptr_t)fastColorSlots[7] | (uintptr_t)fastDepthSlot | (uintptr_t)fastStencilSlot) == 0u) &&
++            renderArrayLen <= 1u &&
++            visBufObj == nil &&
++            !nm_v2_disable_render_stream(),
++            1)) {
++        __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *att =
++            (__bridge MTLRenderPassColorAttachmentDescriptor *)fastColorSlots[0];
++        __unsafe_unretained id<MTLTexture> texObj = att.texture;
++        __unsafe_unretained NMV2Texture *tex = texObj ? nm_v2_as_texture(texObj) : nil;
++        if (tex && tex->_res.token_id != 0ULL && !tex->_gpuReadOnly && !tex->_isImmutableGpuRo) {
++            nm_v2_tex_ensure_pod(tex);
++            const MTLStoreAction attStore = att.storeAction;
++            const BOOL storeOk = (attStore == MTLStoreActionUnknown ||
++                                  attStore == MTLStoreActionStore ||
++                                  attStore == MTLStoreActionDontCare);
++            if (tex->_descPodValid &&
++                tex->_cachedTexType != MTLTextureType3D &&
++                tex->_cachedSampleCount == 1u &&
++                nm_v2_tex_hw_sample_count(tex) == 1u &&
++                storeOk &&
++                att.level == 0 &&
++                att.slice == 0) {
++                const uint32_t fastW = explicitWidth ? (uint32_t)rtW : tex->_cachedWidth;
++                const uint32_t fastH = explicitHeight ? (uint32_t)rtH : tex->_cachedHeight;
++                if (fastW > 0u && fastH > 0u) {
++                    const uint32_t cStore = (attStore == MTLStoreActionUnknown)
++                        ? ((tex->_cachedStorageMode == MTLStorageModeMemoryless)
++                               ? NM_STORE_ACTION_DONT_CARE
++                               : NM_STORE_ACTION_STORE)
++                        : ((attStore == MTLStoreActionStore) ? NM_STORE_ACTION_STORE : NM_STORE_ACTION_DONT_CARE);
++                    const MTLLoadAction cLoadAction = att.loadAction;
++                    const uint32_t cLoad = nm_v2_map_load_action(cLoadAction);
++                    const BOOL writesColor = (!tex->_iosurfaceShadowRoot) ||
++                        (cStore != NM_STORE_ACTION_DONT_CARE) ||
++                        (cLoad == NM_LOAD_ACTION_CLEAR);
++                    const uint8_t w = writesColor ? 1u : 0u;
++                    if (!nm_v2_cb_direct_tex_memo_hit(self, tex, w)) {
++                        std::vector<NMV2CmdPhysAccess> &passAccesses = _passAccessesScratch;
++                        passAccesses.clear();
++                        nm_v2_append_texture_accesses(passAccesses, tex, writesColor);
++                        if (!passAccesses.empty()) {
++                            if (![self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr]) {
++                                return nil;
++                            }
++                            if (nm_v2_tex_is_direct_memo_eligible(tex)) {
++                                nm_v2_cb_direct_tex_memo_note(self, tex, w);
++                            }
++                        }
++                    }
++                    if (cLoad == NM_LOAD_ACTION_CLEAR) {
++                        NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
++                        if (st && !st->_r3dClearInitAttempted.load(std::memory_order_acquire)) {
++                            [st _ensureR3dClearConfig];
++                        }
++                    }
++                    NMV2RenderStreamBuf *stream = _renderCmdStream;
++                    if (!stream) {
++                        stream = _queue ? [_queue _takeRenderStream] : new NMV2RenderStreamBuf();
++                        _renderCmdStream = stream;
++                    }
++                    NmV2RStreamBeginPass1C bp1c{};
++                    bp1c.op = NM_V2_RSTREAM_BEGIN_PASS_1C;
++                    bp1c.render_width = fastW;
++                    bp1c.render_height = fastH;
++                    bp1c.render_mode = (uint8_t)defaultRenderMode;
++                    bp1c.load_action = (uint8_t)cLoad;
++                    bp1c.store_action = (uint8_t)cStore;
++                    bp1c._pad0 = 0u;
++                    bp1c.token_id = tex->_res.token_id;
++                    bp1c.token_gen = tex->_res.token_generation;
++                    bp1c.token_kind = tex->_res.token_kind;
++                    bp1c.token_flags = tex->_res.token_flags;
++                    if (cLoadAction == MTLLoadActionClear) {
++                        const MTLClearColor cc = att.clearColor;
++                        const uint16_t cFmt = tex->_nmPixelFormat;
++                        bp1c.clear_value[0] = nm_v2_pack_clear_channel(cFmt, cc.red);
++                        bp1c.clear_value[1] = nm_v2_pack_clear_channel(cFmt, cc.green);
++                        bp1c.clear_value[2] = nm_v2_pack_clear_channel(cFmt, cc.blue);
++                        bp1c.clear_value[3] = nm_v2_pack_clear_channel(cFmt, cc.alpha);
++                    }
++                    nm_v2_rstream_append_pod(stream, bp1c);
++                    nm_v2_cb_retain_user_fast(self, tex);
++                    _hasGpuCommands = YES;
++                    _inRenderPass = YES;
++
++                    NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
++                    enc->_cmdBuf = self;
++                    enc->_visibilityResultBuffer = nil;
++                    enc->_visibilityMode = MTLVisibilityResultModeDisabled;
++                    enc->_visibilityOffset = 0u;
++                    if (!_renderSlotTableInUse) {
++                        if (!_renderSlotTable) {
++                            _renderSlotTable = _queue ? [_queue _takeSlotTable] : new NMV2RenderSlotTable{};
++                        }
++                        enc->_slots = _renderSlotTable;
++                        enc->_ownsSlots = NO;
++                        _renderSlotTableInUse = YES;
++                    } else {
++                        enc->_slots = new NMV2RenderSlotTable{};
++                        enc->_ownsSlots = YES;
++                    }
++                    enc->_slots->colorAttachments[0] = tex;
++                    enc->_depthAttachment = nil;
++                    enc->_stencilAttachment = nil;
++                    enc->_singleSampleResolveCount = 0u;
++                    nm_v2_render_enc_init_defaults(enc, desc, fastW, fastH, !enc->_ownsSlots);
++                    _diagLastRpW = fastW;
++                    _diagLastRpH = fastH;
++                    _diagLastRpMrt = 1u;
++                    _diagLastRpLay = tex->_layout;
++                    return enc;
++                }
++            }
++        }
++    }
++
++    NmV2RenderPassDesc rp{};
++    rp.render_mode = defaultRenderMode;
++    rp.sample_count = 1;
++    uint32_t passSampleCount = 0;
++    uint32_t passApiSampleCount = 0;
++    uint32_t resolveMask = 0u;
++    NmV2RenderAttachmentDesc resolveColors[8];
++    __unsafe_unretained id passTextures[20];
++    NSUInteger passTextureCount = 0u;
++    auto trackSubView = [&](__unsafe_unretained id sv) {
++        if (sv) nm_v2_cb_retain_internal_fast(self, sv);
++    };
++    const uint32_t resolveCopyLayers = renderArrayLen ? renderArrayLen : 1u;
++    NMV2SingleSampleResolveCopy ssResolveCopies[10];
++    uint32_t ssResolveCount = 0u;
++    BOOL depthDirectSwapped = NO;
++
++    uint32_t derivedWidth = explicitWidth ? (uint32_t)rtW : 0u;
++    uint32_t derivedHeight = explicitHeight ? (uint32_t)rtH : 0u;
++    __unsafe_unretained NMV2Texture *colorTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
++    __unsafe_unretained NMV2Texture *resolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
++    __unsafe_unretained NMV2Texture *candidateResolveTextures[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
++    __unsafe_unretained NMV2Texture *depth0Tex = nil;
++    __unsafe_unretained NMV2Texture *depthResolveTex = nil;
++    __unsafe_unretained NMV2Texture *stencil0Tex = nil;
++    __unsafe_unretained NMV2Texture *stencilResolveTex = nil;
++    BOOL stencil0Stores = NO;
++    NmV2RenderAttachmentDesc sepStencilAtt{};
++    BOOL hasSepStencil = NO;
++    __unsafe_unretained id<MTLTexture> depthRawTex = nil;
++    NSUInteger depthRawLevel = 0;
++    NSUInteger depthRawSlice = 0;
++    uint32_t activeColorCount = 0u;
++
+     // Phase 3 Layer 7: Multi-MRT (1..8) including sparse unused slots and per-MRT resolve targets!
+     for (NSUInteger i = 0; i < 8; ++i) {
+         __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *att = useFastSlots
+@@ -25899,7 +26116,6 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+     __unsafe_unretained NMV2Buffer *visBuf = nil;
+     NmV2VisibilityPassDesc visDesc{};
+     BOOL hasVisDesc = NO;
+-    __unsafe_unretained id<MTLBuffer> visBufObj = desc.visibilityResultBuffer;
+     if (visBufObj) {
+         __unsafe_unretained NMV2Buffer *vb = nm_v2_as_buffer(visBufObj);
+         if (!vb) {
+@@ -26122,72 +26338,7 @@ static inline void nm_v2_tex_ensure_pod(__unsafe_unretained NMV2Texture *tex) {
+     for (uint32_t ri = 0u; ri < ssResolveCount; ++ri) {
+         enc->_slots->singleSampleResolveCopies[ri] = ssResolveCopies[ri];
+     }
+-    enc->_renderWidth = derivedWidth;
+-    enc->_renderHeight = derivedHeight;
+-    enc->_slots->viewports[0] = MTLViewport{0.0, 0.0, (double)derivedWidth, (double)derivedHeight, 0.0, 1.0};
+-    enc->_slots->scissors[0] = MTLScissorRect{0, 0, derivedWidth, derivedHeight};
+-    enc->_viewportCount = 1u;
+-    enc->_scissorCount = 1u;
+-    // pm4-a740 `emit_metal_default_dynamic_state` already emits exact (0,0,W,H,0,1) default
+-    // viewport/scissor and (0,0,0,0) blend color on pass begin; leave dirty=NO so passes using
+-    // default dynamic state skip redundant FFI calls and avoid per-tile GMEM viewport resets!
+-    enc->_viewportScissorDirty = NO;
+-    enc->_cullMode = NM_CULL_NONE;
+-    // Pass D1/D2 P1: Metal default front-facing winding is MTLWindingClockwise (1), NOT CCW (0)!
+-    enc->_frontFacingCw = 1u;
+-    enc->_fillMode = 0u;
+-    enc->_stencilFrontRef = 0;
+-    enc->_stencilBackRef = 0;
+-    enc->_blendColor[0] = 0.0f;
+-    enc->_blendColor[1] = 0.0f;
+-    enc->_blendColor[2] = 0.0f;
+-    enc->_blendColor[3] = 0.0f;
+-    enc->_blendColorDirty = NO;
+-    enc->_depthBias = 0.0f;
+-    enc->_depthSlopeScale = 0.0f;
+-    enc->_depthBiasClamp = 0.0f;
+-    enc->_depthClipClamp = 0u;
+-    enc->_viewportTransformEnabled = YES;
+-    {
+-        static SEL sGlModeSel = nil;
+-        static dispatch_once_t sGlModeOnce;
+-        dispatch_once(&sGlModeOnce, ^{
+-            sGlModeSel = sel_registerName("openGLModeEnabled");
+-        });
+-        static Class sCachedDescCls = nil;
+-        static BOOL sCachedDescHasGl = NO;
+-        Class descCls = desc ? object_getClass(desc) : nil;
+-        if (descCls && descCls != sCachedDescCls) {
+-            sCachedDescHasGl = [desc respondsToSelector:sGlModeSel];
+-            sCachedDescCls = descCls;
+-        }
+-        if (descCls && sCachedDescHasGl) {
+-            enc->_passOpenGLModeEnabled = ((BOOL (*)(id, SEL))objc_msgSend)(desc, sGlModeSel);
+-        } else {
+-            enc->_passOpenGLModeEnabled = NO;
+-        }
+-    }
+-    // When pass-level openGLModeEnabled is set, force emitting the [-1,1] Z-clip flags.
+-    if (enc->_passOpenGLModeEnabled) {
+-        enc->_viewportScissorDirty = YES;
+-        enc->_depthBiasDirty = YES;
+-    } else {
+-        enc->_depthBiasDirty = NO;
+-    }
+-    enc->_pipelineStateDirty = NO;
+-    enc->_depthStencilDirty = NO;
+-    enc->_vertexBuffersDirty = NO;
+-    enc->_vsBindlessDirty = YES;
+-    enc->_fsBindlessDirty = YES;
+-    enc->_vsDirtyBufMask = 0u;
+-    enc->_fsDirtyBufMask = 0u;
+-    // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
+-    // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
+-    enc->_primitiveRestartEnabled = YES;
+-    enc->_hasCustomPrimitiveRestartIndex = NO;
+-    enc->_primitiveRestartIndex = 0u;
+-    enc->_hasDrawnInPass = NO;
+-    enc->_ended = NO;
++    nm_v2_render_enc_init_defaults(enc, desc, derivedWidth, derivedHeight, NO);
+     _diagLastRpW = rp.render_width;
+     _diagLastRpH = rp.render_height;
+     _diagLastRpMrt = rp.color_count;
+@@ -30285,7 +30436,22 @@ static inline void nm_v2_render_set_fragment_texture(__unsafe_unretained NMV2Ren
+     if (index < 64u) enc->_fsTexMaskLo |= (1ULL << index);
+     else enc->_fsTexMaskHi |= (1ULL << (index - 64u));
+     nm_v2_cb_retain_user_fast(enc->_cmdBuf, t);
+-    enc->_fsBindlessDirty = YES;
++    BOOL affectsFs = YES;
++    __unsafe_unretained NMV2RenderPipelineState *pso = enc->_pipeline;
++    if (enc->_hasEmittedFsBindless && pso && !nm_v2_disable_bindless_skip()) {
++        if (pso->_fsUsesDescSet1) {
++            if (pso->_fsHasBindingReflection && !pso->_fsUsesArgbufSlots) {
++                const uint64_t m = (index < 64u) ? pso->_fsUsedTexSlotMaskLo : pso->_fsUsedTexSlotMaskHi;
++                const uint32_t b = (uint32_t)(index < 64u ? index : (index - 64u));
++                affectsFs = ((m >> b) & 1ULL) != 0ULL;
++            }
++        } else if (pso->_hasBindingReflection && !pso->_usesArgbufSlots) {
++            const uint64_t m = (index < 64u) ? pso->_usedTexSlotMaskLo : pso->_usedTexSlotMaskHi;
++            const uint32_t b = (uint32_t)(index < 64u ? index : (index - 64u));
++            affectsFs = ((m >> b) & 1ULL) != 0ULL;
++        }
++    }
++    if (affectsFs) enc->_fsBindlessDirty = YES;
+ }
+ 
+ static inline void nm_v2_render_set_fragment_sampler(__unsafe_unretained NMV2RenderCommandEncoder *enc,
+@@ -30784,6 +30950,10 @@ - (void)setRenderPipelineState:(__unsafe_unretained id<MTLRenderPipelineState>)p
+          _lastFsBindlessPso->_fsUsesCompactBindless != pso->_fsUsesCompactBindless ||
+          pso->_fsUsesCompactBindless ||
+          _lastFsBindlessPso->_fsUsesDescSet1 != pso->_fsUsesDescSet1 ||
++         (!pso->_fsUsesDescSet1 &&
++          (_lastFsBindlessPso->_usedTexSlotMaskLo != pso->_usedTexSlotMaskLo ||
++           _lastFsBindlessPso->_usedTexSlotMaskHi != pso->_usedTexSlotMaskHi ||
++           _lastFsBindlessPso->_usedBufSlotMask != pso->_usedBufSlotMask)) ||
+          _lastFsBindlessPso->_fsUsesArgbufSlots != pso->_fsUsesArgbufSlots ||
+          _lastFsBindlessPso->_fsHasBindingReflection != pso->_fsHasBindingReflection ||
+          _lastFsBindlessPso->_fsMaxBindlessSlot < pso->_fsMaxBindlessSlot ||
+@@ -31047,11 +31217,55 @@ - (void)setVertexBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+                  offsets:(const NSUInteger [__nonnull])offsets
+                withRange:(NSRange)range {
+     NMV2_WS_SCOPE(&gNmv2WsSetTicks);
++    if (_ended || !_slots || range.length == 0) return;
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         nm_v2_render_set_vertex_buffer(self, buffers ? buffers[i] : nil, offsets ? offsets[i] : 0, range.location + i);
+     }
+ }
+ 
++static inline BOOL nm_v2_bytes_eq_fast(const void *a, const void *b, size_t len) {
++    if (len == 0u) return YES;
++    const uint8_t *pa = (const uint8_t *)a;
++    const uint8_t *pb = (const uint8_t *)b;
++    if (len >= 8u) {
++        uint64_t a0 = 0, b0 = 0;
++        memcpy(&a0, pa, 8);
++        memcpy(&b0, pb, 8);
++        if (a0 != b0) return NO;
++        if (len == 8u) return YES;
++        if (len <= 64u) {
++            size_t off = 8u;
++            while (off + 8u <= len) {
++                memcpy(&a0, pa + off, 8);
++                memcpy(&b0, pb + off, 8);
++                if (a0 != b0) return NO;
++                off += 8u;
++            }
++            if (off < len) {
++                memcpy(&a0, pa + (len - 8u), 8);
++                memcpy(&b0, pb + (len - 8u), 8);
++                if (a0 != b0) return NO;
++            }
++            return YES;
++        }
++        return memcmp(pa + 8, pb + 8, len - 8u) == 0;
++    }
++    return memcmp(pa, pb, len) == 0;
++}
++
++static inline uint64_t nm_v2_stage_bytes_hash(const void *bytes, size_t len) {
++    uint64_t lo = 0, hi = 0;
++    if (len >= 8u) {
++        memcpy(&lo, bytes, 8);
++        memcpy(&hi, (const uint8_t *)bytes + (len - 8u), 8);
++    } else {
++        memcpy(&lo, bytes, len);
++    }
++    uint64_t h = lo ^ ((hi << 13) | (hi >> 51)) ^ ((uint64_t)len * 0x9e3779b97f4a7c15ULL);
++    h ^= h >> 30;
++    return h;
++}
++
+ static inline void nm_v2_render_set_stage_bytes(__unsafe_unretained NMV2RenderCommandEncoder *enc,
+                                                 const void *bytes,
+                                                 NSUInteger length,
+@@ -31072,21 +31286,9 @@ static inline void nm_v2_render_set_stage_bytes(__unsafe_unretained NMV2RenderCo
+         if (prevTbo && !prevTbo->_isStandaloneWritable &&
+             szs[index] == (uint64_t)length &&
+             prevTbo->_res.cpu_ptr != nullptr &&
+-            offs[index] + (uint64_t)length <= prevTbo->_res.size_bytes) {
+-            const uint8_t *prevPtr = (const uint8_t *)prevTbo->_res.cpu_ptr + offs[index];
+-            BOOL sameBytes = NO;
+-            if (length >= 8u) {
+-                uint64_t a0 = 0, b0 = 0;
+-                memcpy(&a0, prevPtr, 8);
+-                memcpy(&b0, bytes, 8);
+-                if (a0 == b0) {
+-                    sameBytes = (length == 8u ||
+-                                 memcmp(prevPtr + 8, (const uint8_t *)bytes + 8, (size_t)length - 8u) == 0);
+-                }
+-            } else {
+-                sameBytes = (memcmp(prevPtr, bytes, (size_t)length) == 0);
+-            }
+-            if (sameBytes) return;
++            offs[index] + (uint64_t)length <= prevTbo->_res.size_bytes &&
++            nm_v2_bytes_eq_fast((const uint8_t *)prevTbo->_res.cpu_ptr + offs[index], bytes, (size_t)length)) {
++            return;
+         }
+     }
+     const uint32_t bit = 1u << (uint32_t)index;
+@@ -31119,23 +31321,56 @@ static inline void nm_v2_render_set_stage_bytes(__unsafe_unretained NMV2RenderCo
+                                     : @"setFragmentBytes exceeds 4096-byte Metal limit")];
+         return;
+     }
+-    // Sub-allocate into CB linear data arena (16B alignment) with content dedup above.
+-    const size_t allocLen = ((size_t)length + 15u) & ~15u;
+     uint64_t sliceOff = 0ULL;
+     __unsafe_unretained NMV2TransientBO *tbo = nil;
+-    (void)nm_v2_cb_data_arena_slice_fast(
+-        enc->_cmdBuf, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
++    uint64_t mruHash = 0ULL;
++    const BOOL canMru = (length <= 256u);
++    NMV2CommandBuffer *cb = enc->_cmdBuf;
++    if (canMru) {
++        mruHash = nm_v2_stage_bytes_hash(bytes, (size_t)length);
++        for (uint32_t mi = 0u; mi < 4u; ++mi) {
++            const NMV2StageBytesMruEntry &e = cb->_stageBytesMru[mi];
++            if (e.tbo && !e.tbo->_isStandaloneWritable &&
++                e.length == (uint32_t)length && e.hash == mruHash &&
++                e.tbo->_res.cpu_ptr != nullptr &&
++                e.offset + (uint64_t)length <= e.tbo->_res.size_bytes &&
++                nm_v2_bytes_eq_fast((const uint8_t *)e.tbo->_res.cpu_ptr + e.offset, bytes, (size_t)length)) {
++                tbo = e.tbo;
++                sliceOff = e.offset;
++                if (!bufs[index] && tbufs[index] == tbo && offs[index] == sliceOff &&
++                    szs[index] == (uint64_t)length) {
++                    return;
++                }
++                break;
++            }
++        }
++    }
+     if (!tbo) {
+-        bufs[index] = nil;
+-        tbufs[index] = nil;
+-        offs[index] = 0;
+-        szs[index] = 0;
+-        if (isVertex) enc->_vsBufMask &= ~bit;
+-        else enc->_fsBufMask &= ~bit;
+-        [enc _recordError:NM_V2_ERR_BACKEND
+-                  message:(isVertex ? @"setVertexBytes transient arena alloc failed"
+-                                    : @"setFragmentBytes transient arena alloc failed")];
+-        return;
++        // Sub-allocate into CB linear data arena (16B alignment) with content dedup above.
++        const size_t allocLen = ((size_t)length + 15u) & ~15u;
++        (void)nm_v2_cb_data_arena_slice_fast(
++            cb, bytes, (size_t)length, allocLen, &tbo, &sliceOff);
++        if (!tbo) {
++            bufs[index] = nil;
++            tbufs[index] = nil;
++            offs[index] = 0;
++            szs[index] = 0;
++            if (isVertex) enc->_vsBufMask &= ~bit;
++            else enc->_fsBufMask &= ~bit;
++            [enc _recordError:NM_V2_ERR_BACKEND
++                      message:(isVertex ? @"setVertexBytes transient arena alloc failed"
++                                        : @"setFragmentBytes transient arena alloc failed")];
++            return;
++        }
++        if (canMru && !tbo->_isStandaloneWritable) {
++            NMV2StageBytesMruEntry &dst = cb->_stageBytesMru[cb->_stageBytesMruNext & 3u];
++            cb->_stageBytesMruNext += 1u;
++            dst.length = (uint32_t)length;
++            dst.pad = 0u;
++            dst.hash = mruHash;
++            dst.tbo = tbo;
++            dst.offset = sliceOff;
++        }
+     }
+     bufs[index] = nil;
+     tbufs[index] = tbo;
+@@ -31258,6 +31493,7 @@ - (void)setFragmentBuffers:(const id<MTLBuffer> __nullable [__nonnull])buffers
+                    offsets:(const NSUInteger [__nonnull])offsets
+                  withRange:(NSRange)range {
+     NMV2_WS_SCOPE(&gNmv2WsSetTicks);
++    if (_ended || !_slots || range.length == 0) return;
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         nm_v2_render_set_fragment_buffer(self, buffers ? buffers[i] : nil, offsets ? offsets[i] : 0, range.location + i);
+     }
+@@ -31275,6 +31511,7 @@ - (void)setFragmentTexture:(__unsafe_unretained id<MTLTexture>)texture atIndex:(
+ 
+ - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
+     NMV2_WS_SCOPE(&gNmv2WsSetTicks);
++    if (_ended || !_slots || range.length == 0) return;
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         nm_v2_render_set_fragment_texture(self, textures ? textures[i] : nil, range.location + i);
+     }
+@@ -31287,6 +31524,7 @@ - (void)setFragmentSamplerState:(__unsafe_unretained id<MTLSamplerState>)sampler
+ 
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+     NMV2_WS_SCOPE(&gNmv2WsSetTicks);
++    if (_ended || !_slots || range.length == 0) return;
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         nm_v2_render_set_fragment_sampler(self, samplers ? samplers[i] : nil, range.location + i);
+     }
+@@ -31539,20 +31777,21 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+         bnd.stencil_back_ref = _stencilBackRef;
+     }
+ 
+-    const uint32_t vsReflBufMask = nm_v2_disable_bindless_skip()
++    const BOOL disableBindlessSkip = nm_v2_disable_bindless_skip();
++    const uint32_t vsReflBufMask = disableBindlessSkip
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+-    const uint32_t fsReflBufMask = nm_v2_disable_bindless_skip()
++    const uint32_t fsReflBufMask = disableBindlessSkip
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+-    const uint64_t vsReflTexLo = nm_v2_disable_bindless_skip()
++    const uint64_t vsReflTexLo = disableBindlessSkip
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
+-    const uint64_t vsReflTexHi = nm_v2_disable_bindless_skip()
++    const uint64_t vsReflTexHi = disableBindlessSkip
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
+-    const uint64_t fsReflTexLo = nm_v2_disable_bindless_skip()
++    const uint64_t fsReflTexLo = disableBindlessSkip
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
+-    const uint64_t fsReflTexHi = nm_v2_disable_bindless_skip()
++    const uint64_t fsReflTexHi = disableBindlessSkip
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
+-    const BOOL needVsBindless = nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u);
+-    const BOOL needFsBindless = nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u);
++    const BOOL needVsBindless = disableBindlessSkip || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u);
++    const BOOL needFsBindless = disableBindlessSkip || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u);
+     const BOOL useCompactStream = !nm_v2_disable_render_stream() &&
+         ((bnd.flags & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) == 0u || bnd.pso_id != 0u);
+     BOOL preparedVsBindless = NO;
+@@ -31657,7 +31896,10 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+             auto slotPtr = [&](uint32_t slot) -> uint32_t * {
+                 return reinterpret_cast<uint32_t *>(poolBase + (size_t)slot * NM_A740_BINDLESS_DESC_BYTES);
+             };
+-            uint64_t writtenSlotMask[4] = {};
++            uint64_t writtenSlotMask[4];
++            if (!stageUseCompact) {
++                memset(writtenSlotMask, 0, sizeof(writtenSlotMask));
++            }
+             auto markWritten = [&](uint32_t slot) {
+                 if (slot < NM_A740_BINDLESS_SLOT_COUNT) {
+                     writtenSlotMask[slot >> 6u] |= (1ULL << (slot & 63u));
+@@ -31715,8 +31957,8 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                 uint64_t sz = 0;
+                 __unsafe_unretained NMV2Buffer *chosenBuf = nil;
+                 uint64_t chosenOff = 0;
+-                NmV2ResourceInfo chosenResVal{};
+-                BOOL hasChosenRes = NO;
++                const NmV2ResourceInfo *chosenResPtr = nullptr;
++                NmV2ResourceInfo stagedResVal;
+                 BOOL isTransient = NO;
+                 BOOL usedFallbackTbuf = NO;
+                 __unsafe_unretained NMV2TransientBO *chosenTbuf = nil;
+@@ -31725,30 +31967,26 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                     chosenOff = offs[slot];
+                     va = chosenBuf->_res.gpu_va + chosenOff;
+                     sz = szs[slot] ? szs[slot] : (chosenBuf->_length - chosenOff);
+-                    chosenResVal = chosenBuf->_res;
+-                    hasChosenRes = YES;
++                    chosenResPtr = &chosenBuf->_res;
+                 } else if (tbufs && tbufs[slot] && tbufs[slot]->_res.gpu_va != 0) {
+                     chosenTbuf = tbufs[slot];
+                     chosenOff = offs ? offs[slot] : 0ULL;
+                     va = chosenTbuf->_res.gpu_va + chosenOff;
+                     sz = szs[slot] ? szs[slot] : (chosenTbuf->_res.size_bytes - chosenOff);
+-                    chosenResVal = chosenTbuf->_res;
+-                    hasChosenRes = YES;
++                    chosenResPtr = &chosenTbuf->_res;
+                     isTransient = YES;
+                 } else if (fallbackBufs && fallbackBufs[slot] && fallbackBufs[slot]->_res.gpu_va != 0) {
+                     chosenBuf = fallbackBufs[slot];
+                     chosenOff = fallbackOffs[slot];
+                     va = chosenBuf->_res.gpu_va + chosenOff;
+                     sz = fallbackSzs[slot] ? fallbackSzs[slot] : (chosenBuf->_length - chosenOff);
+-                    chosenResVal = chosenBuf->_res;
+-                    hasChosenRes = YES;
++                    chosenResPtr = &chosenBuf->_res;
+                 } else if (fallbackTbufs && fallbackTbufs[slot] && fallbackTbufs[slot]->_res.gpu_va != 0) {
+                     chosenTbuf = fallbackTbufs[slot];
+                     chosenOff = fallbackOffs ? fallbackOffs[slot] : 0ULL;
+                     va = chosenTbuf->_res.gpu_va + chosenOff;
+                     sz = fallbackSzs[slot] ? fallbackSzs[slot] : (chosenTbuf->_res.size_bytes - chosenOff);
+-                    chosenResVal = chosenTbuf->_res;
+-                    hasChosenRes = YES;
++                    chosenResPtr = &chosenTbuf->_res;
+                     isTransient = YES;
+                     usedFallbackTbuf = YES;
+                 }
+@@ -31800,15 +32038,20 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                             chosenTbuf = rwBo;
+                             chosenOff = 0ULL;
+                         }
+-                        chosenResVal = chosenTbuf->_res;
++                        chosenResPtr = &chosenTbuf->_res;
+                         va = chosenTbuf->_res.gpu_va + chosenOff;
+                     }
+-                    const NmEmitStatus pst = (isUbo && chosenBuf)
+-                        ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
+-                                                  dstPtr, &chosenResVal, nullptr, YES)
+-                        : (isUbo
++                    NmEmitStatus pst;
++                    if (isUbo && chosenBuf) {
++                        stagedResVal = chosenBuf->_res;
++                        pst = nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, chosenBuf, chosenOff, sz,
++                                                      dstPtr, &stagedResVal, nullptr, YES);
++                        chosenResPtr = &stagedResVal;
++                    } else {
++                        pst = isUbo
+                             ? nm_a740_pack_ubo_descriptor_fast(va, sz, dstPtr)
+-                            : nm_a740_pack_buffer_descriptor_fast(va, sz, dstPtr));
++                            : nm_a740_pack_buffer_descriptor_fast(va, sz, dstPtr);
++                    }
+                     if (pst != NM_EMIT_OK) {
+                         [self _recordError:NM_V2_ERR_INVALID_ARG
+                                    message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
+@@ -31816,11 +32059,11 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                         return NO;
+                     }
+                     if (!stageUseCompact) markWritten(dstSlot);
+-                    if (hasChosenRes) {
++                    if (chosenResPtr) {
+                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
+                             nm_v2_append_buffer_subrange_access(_cmdBuf->_renderScratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
+                         }
+-                        pushRef(chosenResVal, slotIsWrite);
++                        pushRef(*chosenResPtr, slotIsWrite);
+                     }
+                 } else if (zeroMissing) {
+                     memset(dstPtr, 0, NM_A740_BINDLESS_DESC_BYTES);
+@@ -32225,13 +32468,13 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+ 
+         if (_pipeline->_fsUsesDescSet1) {
+             const BOOL vsBindlessEmpty =
+-                !nm_v2_disable_bindless_skip() &&
++                !disableBindlessSkip &&
+                 _pipeline->_vsHasBindingReflection &&
+                 !_pipeline->_vsUsesArgbufSlots &&
+                 _pipeline->_vsUsesCompactBindless &&
+                 _pipeline->_vsCompactSlots.empty();
+             const BOOL fsBindlessEmpty =
+-                !nm_v2_disable_bindless_skip() &&
++                !disableBindlessSkip &&
+                 _pipeline->_fsHasBindingReflection &&
+                 !_pipeline->_fsUsesArgbufSlots &&
+                 _pipeline->_fsUsesCompactBindless &&
+@@ -32294,9 +32537,9 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+                                       _pipeline->_hasReflectedSlotMask, _pipeline->_reflectedSlotMask,
+                                       _pipeline->_maxBindlessSlot, _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
+-                                      ((_fsBufMask | _vsBufMask) & (nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)),
+-                                      ((_fsTexMaskLo | _vsTexMaskLo) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskLo)),
+-                                      ((_fsTexMaskHi | _vsTexMaskHi) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskHi)), (uint16_t)(_fsSampMask | _vsSampMask),
++                                      ((_fsBufMask | _vsBufMask) & (disableBindlessSkip ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)),
++                                      ((_fsTexMaskLo | _vsTexMaskLo) & (disableBindlessSkip ? ~0ULL : _pipeline->_usedTexSlotMaskLo)),
++                                      ((_fsTexMaskHi | _vsTexMaskHi) & (disableBindlessSkip ? ~0ULL : _pipeline->_usedTexSlotMaskHi)), (uint16_t)(_fsSampMask | _vsSampMask),
+                                       _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                       _slots->fragmentOffsets, _slots->fragmentSizes,
+                                       _slots->vertexBuffers, _slots->vertexTransientBuffers,
+@@ -32450,32 +32693,18 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+     }
+ 
+-    if (drawTail && (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED))) {
+-        bnd.flags |= (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED));
+-        bnd.draw_prim_type = drawTail->draw_prim_type;
+-        bnd.draw_vertex_start = drawTail->draw_vertex_start;
+-        bnd.draw_count = drawTail->draw_count;
+-        bnd.draw_instance_count = drawTail->draw_instance_count;
+-        bnd.draw_base_instance = drawTail->draw_base_instance;
+-        bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
+-        bnd.draw_index_type = drawTail->draw_index_type;
+-        bnd.draw_idx_id = drawTail->draw_idx_id;
+-        bnd.draw_idx_gen = drawTail->draw_idx_gen;
+-        bnd.draw_idx_kind = drawTail->draw_idx_kind;
+-        bnd.draw_idx_flags = drawTail->draw_idx_flags;
+-        bnd.draw_idx_offset = drawTail->draw_idx_offset;
+-        bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
+-        bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
+-    }
+-
+-    if (bnd.flags != 0u) {
++    const uint32_t drawFlags = drawTail
++        ? (drawTail->flags & (NM_V2_DRAW_BUNDLE_DRAW_DIRECT | NM_V2_DRAW_BUNDLE_DRAW_INDEXED))
++        : 0u;
++    const uint32_t combinedFlags = bnd.flags | drawFlags;
++    if (combinedFlags != 0u) {
+         if (useCompactStream) {
+             NMV2RenderStreamBuf *stream = _cmdBuf->_renderCmdStream;
+             if (!stream) {
+                 stream = _cmdBuf->_queue ? [_cmdBuf->_queue _takeRenderStream] : new NMV2RenderStreamBuf();
+                 _cmdBuf->_renderCmdStream = stream;
+             }
+-            const uint32_t f = bnd.flags;
++            const uint32_t f = combinedFlags;
+             const BOOL bindPipe = (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0u;
+             const BOOL hasPvt = bindPipe && (bnd.vs_pvt_id != 0ULL || bnd.fs_pvt_id != 0ULL);
+             const BOOL hasPrefetch = (f & NM_V2_DRAW_BUNDLE_FS_PREFETCH) != 0u && bnd.fs_prefetch != nullptr;
+@@ -32697,28 +32926,28 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+             }
+             if ((f & NM_V2_DRAW_BUNDLE_DRAW_DIRECT) != 0u) {
+                 NmV2RStreamDrawDirectSub dd{};
+-                dd.prim_type = bnd.draw_prim_type;
+-                dd.vertex_start = bnd.draw_vertex_start;
+-                dd.count = bnd.draw_count;
+-                dd.instance_count = bnd.draw_instance_count;
+-                dd.base_instance = bnd.draw_base_instance;
++                dd.prim_type = drawTail->draw_prim_type;
++                dd.vertex_start = drawTail->draw_vertex_start;
++                dd.count = drawTail->draw_count;
++                dd.instance_count = drawTail->draw_instance_count;
++                dd.base_instance = drawTail->draw_base_instance;
+                 dd._pad = 0u;
+                 nm_v2_rstream_put_pod(p, dd);
+             } else if ((f & NM_V2_DRAW_BUNDLE_DRAW_INDEXED) != 0u) {
+                 NmV2RStreamDrawIndexedSub di{};
+-                di.prim_type = bnd.draw_prim_type;
+-                di.count = bnd.draw_count;
+-                di.instance_count = bnd.draw_instance_count;
+-                di.base_instance = bnd.draw_base_instance;
+-                di.vertex_offset = bnd.draw_vertex_offset;
+-                di.index_type = bnd.draw_index_type;
+-                di.idx_id = bnd.draw_idx_id;
+-                di.idx_gen = bnd.draw_idx_gen;
+-                di.idx_kind = bnd.draw_idx_kind;
+-                di.idx_flags = bnd.draw_idx_flags;
+-                di.idx_offset = bnd.draw_idx_offset;
+-                di.prim_restart_flags = bnd.draw_prim_restart_flags;
+-                di.prim_restart_index = bnd.draw_prim_restart_index;
++                di.prim_type = drawTail->draw_prim_type;
++                di.count = drawTail->draw_count;
++                di.instance_count = drawTail->draw_instance_count;
++                di.base_instance = drawTail->draw_base_instance;
++                di.vertex_offset = drawTail->draw_vertex_offset;
++                di.index_type = drawTail->draw_index_type;
++                di.idx_id = drawTail->draw_idx_id;
++                di.idx_gen = drawTail->draw_idx_gen;
++                di.idx_kind = drawTail->draw_idx_kind;
++                di.idx_flags = drawTail->draw_idx_flags;
++                di.idx_offset = drawTail->draw_idx_offset;
++                di.prim_restart_flags = drawTail->draw_prim_restart_flags;
++                di.prim_restart_index = drawTail->draw_prim_restart_index;
+                 nm_v2_rstream_put_pod(p, di);
+             }
+             if ((size_t)(p - start) != totalBytes) {
+@@ -32727,6 +32956,23 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NMV2DrawTail *)drawTail {
+             }
+             _cmdBuf->_hasGpuCommands = YES;
+         } else {
++            if (drawFlags != 0u) {
++                bnd.flags = combinedFlags;
++                bnd.draw_prim_type = drawTail->draw_prim_type;
++                bnd.draw_vertex_start = drawTail->draw_vertex_start;
++                bnd.draw_count = drawTail->draw_count;
++                bnd.draw_instance_count = drawTail->draw_instance_count;
++                bnd.draw_base_instance = drawTail->draw_base_instance;
++                bnd.draw_vertex_offset = drawTail->draw_vertex_offset;
++                bnd.draw_index_type = drawTail->draw_index_type;
++                bnd.draw_idx_id = drawTail->draw_idx_id;
++                bnd.draw_idx_gen = drawTail->draw_idx_gen;
++                bnd.draw_idx_kind = drawTail->draw_idx_kind;
++                bnd.draw_idx_flags = drawTail->draw_idx_flags;
++                bnd.draw_idx_offset = drawTail->draw_idx_offset;
++                bnd.draw_prim_restart_flags = drawTail->draw_prim_restart_flags;
++                bnd.draw_prim_restart_index = drawTail->draw_prim_restart_index;
++            }
+             NmV2RenderPipelineDesc pipeDesc;
+             if ((bnd.flags & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0u) {
+                 pipeDesc = _pipeline->_descTemplate;
+@@ -33415,7 +33661,7 @@ - (void)endEncoding {
+     if (_ended) return;
+     _ended = YES;
+     (void)[self _flushPendingDraws];
+-    NMV2SingleSampleResolveCopy ssCopies[10]{};
++    NMV2SingleSampleResolveCopy ssCopies[10];
+     uint32_t ssCopyCount = 0u;
+     if (_slots) {
+         if (_singleSampleResolveCount > 0u) {
+@@ -33427,6 +33673,16 @@ - (void)endEncoding {
+         _singleSampleResolveCount = 0u;
+         if (_ownsSlots) {
+             delete _slots;
++        } else if (_singleColorFastSlots && ssCopyCount == 0u &&
++                   !_hasDrawnInPass &&
++                   (_vsBufMask | _fsBufMask | _vsStrideMask | _vsVftMask | _fsVftMask |
++                    (uint32_t)_vsSampMask | (uint32_t)_fsSampMask) == 0u &&
++                   (_vsTexMaskLo | _vsTexMaskHi | _fsTexMaskLo | _fsTexMaskHi) == 0ULL &&
++                   !_useMemoDirty) {
++            _slots->colorAttachments[0] = nil;
++            if (_cmdBuf && _cmdBuf->_renderSlotTable == _slots) {
++                _cmdBuf->_renderSlotTableInUse = NO;
++            }
+         } else {
+             // O(popcount) dirty-slot reset so the CB-owned slot table returns 100% zeroed
+             // without a 5.6 KiB bzero between render passes.
+@@ -33503,9 +33759,13 @@ - (void)endEncoding {
+                 m &= (m - 1u);
+                 stbl->fragmentSamplers[i] = nil;
+             }
+-            for (int i = 0; i < 8; ++i) {
+-                stbl->colorAttachments[i] = nil;
+-                stbl->resolveAttachments[i] = nil;
++            if (_singleColorFastSlots) {
++                stbl->colorAttachments[0] = nil;
++            } else {
++                for (int i = 0; i < 8; ++i) {
++                    stbl->colorAttachments[i] = nil;
++                    stbl->resolveAttachments[i] = nil;
++                }
+             }
+             if (_useMemoDirty) {
+                 memset(stbl->useMemo, 0, sizeof(stbl->useMemo));
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index dfd5135..789c255 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2891,12 +2891,14 @@ impl CommandPlan {
+             let (dag_moved, dag_collapsed) = self.reorder_independent_render_passes(
+                 registry,
+                 &scratch.res_index_by_id,
++                &mut scratch.meta_cache,
+                 &mut scratch.dag,
+             );
+             telemetry.dag_reordered_passes = dag_moved;
+             telemetry.dag_collapsed_edges = dag_collapsed;
+         }
+-        let res_index_by_id = &mut scratch.res_index_by_id;
++        let leased_res = &scratch.res_index_by_id;
++        let meta_cache = &mut scratch.meta_cache;
+ 
+         let mut cur_pass_id = 0u32;
+         let mut cur_pass_unsplittable = false;
+@@ -2954,25 +2956,23 @@ impl CommandPlan {
+                 let mut ds_has_combined_stencil = false;
+                 let mut depth_ro = false;
+                 let mut stencil_ro = false;
+-                let tok_va = |tok: NmResourceToken| -> (u64, u64) {
+-                    registry
+-                        .get_live(tok)
+-                        .map(|m| {
+-                            let va = m.descriptor.gpu_addr.va;
+-                            let sz = m.descriptor.gpu_addr.size_bytes;
+-                            (va, va.saturating_add(sz))
+-                        })
++                let tok_va = |mc: &mut MetaLookupCache, tok: NmResourceToken| -> (u64, u64) {
++                    mc.get_or_resolve(registry, leased_res, tok)
++                        .map(|m| (m.va, m.va_end))
+                         .unwrap_or((0, 0))
+                 };
+                 let ranges_overlap = |a: (u64, u64, u64), b: (u64, u64, u64)| -> bool {
+                     a.0 == b.0
+                         || (a.1 != 0 && a.2 > a.1 && b.1 != 0 && b.2 > b.1 && a.1 < b.2 && b.1 < a.2)
+                 };
+-                let overlaps_target = |tok: NmResourceToken, t: (u64, u64, u64)| -> bool {
++                let overlaps_target = |mc: &mut MetaLookupCache, tok: NmResourceToken, t: (u64, u64, u64)| -> bool {
+                     if tok.id == t.0 {
+                         return true;
+                     }
+-                    let (va, end) = tok_va(tok);
++                    let (va, end) = mc
++                        .get_or_resolve(registry, leased_res, tok)
++                        .map(|m| (m.va, m.va_end))
++                        .unwrap_or((0, 0));
+                     va != 0 && end > va && t.1 != 0 && t.2 > t.1 && va < t.2 && t.1 < end
+                 };
+                 for op in &self.ops {
+@@ -2988,7 +2988,7 @@ impl CommandPlan {
+                             if let Some(rp) = desc.map(|i| &self.arenas.pass_descs[i as usize]) {
+                                 let sep_st = pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id);
+                                 if let Some(st) = sep_st {
+-                                    let (sva, send) = tok_va(st.texture);
++                                    let (sva, send) = tok_va(meta_cache, st.texture);
+                                     let st_t = (st.texture.id, sva, send);
+                                     st_target = Some(st_t);
+                                     stencil_ro = !matches!(st.load_action, LoadAction::Clear);
+@@ -3011,7 +3011,7 @@ impl CommandPlan {
+                                         } else {
+                                             matches!(ds.load_action, LoadAction::Clear)
+                                         };
+-                                    let (va, end) = tok_va(ds.texture);
++                                    let (va, end) = tok_va(meta_cache, ds.texture);
+                                     let ds_t = (ds.texture.id, va, end);
+                                     ds_target = Some(ds_t);
+                                     if let Some(st_t) = st_target {
+@@ -3033,10 +3033,10 @@ impl CommandPlan {
+                                         if utok.kind != native_metal_schema::ResourceKind::Heap as u16
+                                             && (acc & ACCESS_WRITE) != 0
+                                         {
+-                                            if depth_ro && ds_target.is_some_and(|t| overlaps_target(utok, t)) {
++                                            if depth_ro && ds_target.is_some_and(|t| overlaps_target(meta_cache, utok, t)) {
+                                                 depth_ro = false;
+                                             }
+-                                            if stencil_ro && st_target.is_some_and(|t| overlaps_target(utok, t)) {
++                                            if stencil_ro && st_target.is_some_and(|t| overlaps_target(meta_cache, utok, t)) {
+                                                 stencil_ro = false;
+                                             }
+                                         }
+@@ -3091,10 +3091,10 @@ impl CommandPlan {
+                             let refs = referenced_resources.of(&self.arenas.resource_refs);
+                             for &(rtok, acc) in refs {
+                                 if (acc & ACCESS_WRITE) != 0 {
+-                                    if depth_ro && ds_target.is_some_and(|t| overlaps_target(rtok, t)) {
++                                    if depth_ro && ds_target.is_some_and(|t| overlaps_target(meta_cache, rtok, t)) {
+                                         depth_ro = false;
+                                     }
+-                                    if stencil_ro && st_target.is_some_and(|t| overlaps_target(rtok, t)) {
++                                    if stencil_ro && st_target.is_some_and(|t| overlaps_target(meta_cache, rtok, t)) {
+                                         stencil_ro = false;
+                                     }
+                                 }
+@@ -3134,32 +3134,18 @@ impl CommandPlan {
+             let scan_seen_set = &mut scratch.scan_seen;
+             let mut scan_seen_hashed = false;
+             scan_seen_small.clear();
+-            let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
+-                if let Some(m) = res_index_by_id.lookup_meta(tok) {
+-                    return (m.va, m.va_end);
+-                }
+-                registry
+-                    .get_live(tok)
+-                    .map(|m| {
+-                        let va = m.descriptor.gpu_addr.va;
+-                        let sz = m.descriptor.gpu_addr.size_bytes;
+-                        (va, va.saturating_add(sz))
+-                    })
++            let token_va_range = |mc: &mut MetaLookupCache, tok: NmResourceToken| -> (u64, u64) {
++                mc.get_or_resolve(registry, leased_res, tok)
++                    .map(|m| (m.va, m.va_end))
+                     .unwrap_or((0, 0))
+             };
+-            let target_can_alias_buf = |tok: NmResourceToken| -> bool {
+-                if let Some(m) = res_index_by_id.lookup_meta(tok) {
+-                    return m.can_alias_buf;
+-                }
+-                registry.get_live(tok).map_or(true, |m| {
+-                    m.root_is_heap
+-                        || m.aliasable
+-                        || m.root_token.kind == native_metal_schema::ResourceKind::Buffer as u16
+-                        || tok.kind == native_metal_schema::ResourceKind::Buffer as u16
+-                })
++            let target_can_alias_buf = |mc: &mut MetaLookupCache, tok: NmResourceToken| -> bool {
++                mc.get_or_resolve(registry, leased_res, tok)
++                    .map_or(true, |m| m.can_alias_buf)
+             };
+             // Returns (matched_any, matched_color).
+-            let matches_target_kind = |tok: NmResourceToken,
++            let matches_target_kind = |mc: &mut MetaLookupCache,
++                                       tok: NmResourceToken,
+                                        targets: &[(u64, u64, u64)],
+                                        color_count: usize,
+                                        seen_small: &mut Vec<(u64, u32)>,
+@@ -3190,7 +3176,7 @@ impl CommandPlan {
+                 } else if !seen_set.insert(k) {
+                     return (false, false);
+                 }
+-                let (va, end) = token_va_range(tok);
++                let (va, end) = token_va_range(mc, tok);
+                 let mut hit_any = false;
+                 let mut hit_color = false;
+                 for (ti, &(tid, tva, tend)) in targets.iter().enumerate() {
+@@ -3303,15 +3289,15 @@ impl CommandPlan {
+                                 if a.texture.id == 0 {
+                                     continue;
+                                 }
+-                                let (va, end) = token_va_range(a.texture);
++                                let (va, end) = token_va_range(meta_cache, a.texture);
+                                 scan_targets.push((a.texture.id, va, end));
+-                                if target_can_alias_buf(a.texture) {
++                                if target_can_alias_buf(meta_cache, a.texture) {
+                                     scan_targets_alias_buf = true;
+                                 }
+                                 if let Some(rt) = a.resolve_texture {
+-                                    let (rva, rend) = token_va_range(rt);
++                                    let (rva, rend) = token_va_range(meta_cache, rt);
+                                     scan_targets.push((rt.id, rva, rend));
+-                                    if target_can_alias_buf(rt) {
++                                    if target_can_alias_buf(meta_cache, rt) {
+                                         scan_targets_alias_buf = true;
+                                     }
+                                 }
+@@ -3319,18 +3305,18 @@ impl CommandPlan {
+                             scan_color_count = scan_targets.len();
+                             if let Some(ds) = rp.depth_stencil_attachment {
+                                 if !pass_depth_read_only.get(*pass_id as usize).copied().unwrap_or(false) {
+-                                    let (va, end) = token_va_range(ds.texture);
++                                    let (va, end) = token_va_range(meta_cache, ds.texture);
+                                     scan_targets.push((ds.texture.id, va, end));
+-                                    if target_can_alias_buf(ds.texture) {
++                                    if target_can_alias_buf(meta_cache, ds.texture) {
+                                         scan_targets_alias_buf = true;
+                                     }
+                                 }
+                             }
+                             if let Some(st) = pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id) {
+                                 if !pass_stencil_read_only.get(*pass_id as usize).copied().unwrap_or(false) {
+-                                    let (va, end) = token_va_range(st.texture);
++                                    let (va, end) = token_va_range(meta_cache, st.texture);
+                                     scan_targets.push((st.texture.id, va, end));
+-                                    if target_can_alias_buf(st.texture) {
++                                    if target_can_alias_buf(meta_cache, st.texture) {
+                                         scan_targets_alias_buf = true;
+                                     }
+                                 }
+@@ -3341,6 +3327,7 @@ impl CommandPlan {
+                                         continue;
+                                     }
+                                     let (hit_any, hit_color) = matches_target_kind(
++                                        meta_cache,
+                                         tok,
+                                         &scan_targets,
+                                         scan_color_count,
+@@ -3413,6 +3400,7 @@ impl CommandPlan {
+                                     continue;
+                                 }
+                                 let (hit_any, hit_color) = matches_target_kind(
++                                    meta_cache,
+                                     tok,
+                                     &scan_targets,
+                                     scan_color_count,
+@@ -3455,6 +3443,7 @@ impl CommandPlan {
+                         pass_hoist_entries.push((*buffer, ubo_stage, ACCESS_READ));
+                         if scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) {
+                             let (hit_any, hit_color) = matches_target_kind(
++                                meta_cache,
+                                 *buffer,
+                                 &scan_targets,
+                                 scan_color_count,
+@@ -3477,6 +3466,7 @@ impl CommandPlan {
+                             pass_hoist_entries.push((b.buffer, stage_mask::VERTEX, ACCESS_READ));
+                             if scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) {
+                                 let (hit_any, hit_color) = matches_target_kind(
++                                    meta_cache,
+                                     b.buffer,
+                                     &scan_targets,
+                                     scan_color_count,
+@@ -3502,6 +3492,7 @@ impl CommandPlan {
+                         }
+                         if scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) {
+                             let (hit_any, hit_color) = matches_target_kind(
++                                meta_cache,
+                                 *index_buffer,
+                                 &scan_targets,
+                                 scan_color_count,
+@@ -3525,6 +3516,7 @@ impl CommandPlan {
+                         pass_hoist_entries.push((*indirect_buffer, stage_mask::VERTEX, ACCESS_READ));
+                         if scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) {
+                             let (hit_any, hit_color) = matches_target_kind(
++                                meta_cache,
+                                 *indirect_buffer,
+                                 &scan_targets,
+                                 scan_color_count,
+@@ -3552,6 +3544,7 @@ impl CommandPlan {
+                         if scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) {
+                             for tok in [*index_buffer, *indirect_buffer] {
+                                 let (hit_any, hit_color) = matches_target_kind(
++                                    meta_cache,
+                                     tok,
+                                     &scan_targets,
+                                     scan_color_count,
+@@ -3690,6 +3683,7 @@ impl CommandPlan {
+         };
+ 
+         let arenas = &self.arenas;
++        let res_index_by_id = &mut scratch.res_index_by_id;
+         let pass_visibility = &self.pass_visibility;
+         let pass_separate_stencil = &self.pass_separate_stencil;
+         let hoist_scan_valid =
+@@ -4744,8 +4738,16 @@ impl CommandPlan {
+                                 );
+                                 !prefer_gmem && !disable_sysmem && !gmem_clear_ubwc
+                             });
++                            static A732_R3D_CLEAR_ALLOWED: std::sync::OnceLock<bool> =
++                                std::sync::OnceLock::new();
++                            let a732_r3d_clear_env = *A732_R3D_CLEAR_ALLOWED.get_or_init(|| {
++                                !matches!(
++                                    std::env::var("NATIVE_METAL_DISABLE_SYSMEM_R3D_CLEAR").as_deref(),
++                                    Ok(v) if !v.is_empty() && v != "0"
++                                )
++                            });
+                             let no_memoryless_va0 = !check_refs.iter().any(|c| c.desc.gpu_addr.va == 0);
+-                            let early_a732_sysmem = self.chip_id == native_metal_schema::ADRENO732_CHIP_ID
++                            let a732_sysmem_precond = self.chip_id == native_metal_schema::ADRENO732_CHIP_ID
+                                 && skip_non_gmem_relocs
+                                 && a732_early_sysmem_env
+                                 && allow_gmem_batch
+@@ -4758,7 +4760,8 @@ impl CommandPlan {
+                                 && !sysmem_illegal_ds
+                                 && sep_stencil_att_pl.is_none()
+                                 && resolve_descs.is_empty()
+-                                && no_memoryless_va0
++                                && no_memoryless_va0;
++                            let early_a732_draw_sysmem = a732_sysmem_precond
+                                 && pass_draws >= 1
+                                 && a732_pass_routes_to_sysmem(
+                                     rp,
+@@ -4766,6 +4769,22 @@ impl CommandPlan {
+                                     pass_draws,
+                                     has_ind_draw,
+                                 );
++                            let early_a732_zero_draw_clear = a732_sysmem_precond
++                                && a732_r3d_clear_env
++                                && pass_draws == 0
++                                && !has_ind_draw
++                                && rp.depth_stencil_attachment.is_none()
++                                && pl.color_count == 1
++                                && check_refs.len() == 1
++                                && pl.colors[0].pixel_format != PixelFormat::None as u16
++                                && pl.colors[0].load_action == LoadAction::Clear as u16
++                                && pl.colors[0].store_action == StoreAction::Store as u16
++                                && a732_zero_draw_clear_surface_ok(
++                                    check_refs[0].desc,
++                                    rp.render_width,
++                                    rp.render_height,
++                                );
++                            let early_a732_sysmem = early_a732_draw_sysmem || early_a732_zero_draw_clear;
+                             let fast_sysmem_single_draw = early_a732_sysmem
+                                 || (allow_gmem_batch
+                                     && !has_feedback
+@@ -8211,6 +8230,133 @@ impl BatchResCache {
+     }
+ }
+ 
++/// Per-batch reusable metadata cache for pre-Pass-5 lookups (DAG + DS pre-scan + Pass 2)
++/// so repeated tokens avoid hitting `ResourceRegistry` before `res_index_by_id` is populated
++/// without altering `resources` vector ordering.
++#[derive(Debug)]
++struct MetaLookupCache {
++    map: crate::FxHashMap<(u64, u32), u32>,
++    entries: Vec<BatchResMeta>,
++    recent: [((u64, u32), u32); 256],
++}
++
++impl Default for MetaLookupCache {
++    fn default() -> Self {
++        Self {
++            map: crate::FxHashMap::default(),
++            entries: Vec::new(),
++            recent: [((0, 0), 0); 256],
++        }
++    }
++}
++
++impl MetaLookupCache {
++    #[inline]
++    fn reset(&mut self, est_res: usize) {
++        self.map.clear();
++        if self.map.capacity() < est_res {
++            self.map.reserve(est_res - self.map.capacity());
++        }
++        clear_and_cap(&mut self.entries);
++        if self.entries.capacity() < est_res {
++            self.entries.reserve(est_res - self.entries.capacity());
++        }
++        self.recent = [((0, 0), 0); 256];
++    }
++
++    #[inline]
++    fn get_or_resolve(
++        &mut self,
++        registry: &ResourceRegistry,
++        leased: &BatchResCache,
++        tok: NmResourceToken,
++    ) -> Option<BatchResMeta> {
++        if tok.id == 0 {
++            return None;
++        }
++        if let Some(m) = leased.lookup_meta(tok) {
++            return Some(*m);
++        }
++        let key = (tok.id, tok.generation);
++        let s = BatchResCache::slot(key.0);
++        if self.recent[s].0 == key {
++            return self.entries.get(self.recent[s].1 as usize).copied();
++        }
++        if let Some(&idx) = self.map.get(&key) {
++            self.recent[s] = (key, idx);
++            return self.entries.get(idx as usize).copied();
++        }
++        let managed = registry.get_live(tok).ok()?;
++        let meta = BatchResMeta::from_managed(tok, managed);
++        let idx = self.entries.len() as u32;
++        self.entries.push(meta);
++        self.map.insert(key, idx);
++        self.recent[s] = (key, idx);
++        Some(meta)
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct DagKeySummary {
++    va_min: u64,
++    va_max: u64,
++    root_bloom: u64,
++    heap_bloom: u64,
++    hr_off_min: u64,
++    hr_off_max: u64,
++    has_heap_wild: bool,
++}
++
++impl Default for DagKeySummary {
++    #[inline]
++    fn default() -> Self {
++        Self {
++            va_min: u64::MAX,
++            va_max: 0,
++            root_bloom: 0,
++            heap_bloom: 0,
++            hr_off_min: u64::MAX,
++            hr_off_max: 0,
++            has_heap_wild: false,
++        }
++    }
++}
++
++impl DagKeySummary {
++    #[inline]
++    fn bloom_bits(id: u64) -> u64 {
++        let h = id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        (1u64 << (h & 63)) | (1u64 << ((h >> 6) & 63))
++    }
++
++    #[inline]
++    fn note(&mut self, key: DagResKey) {
++        if key.va != 0 && key.va_end > key.va {
++            self.va_min = self.va_min.min(key.va);
++            self.va_max = self.va_max.max(key.va_end);
++        }
++        use crate::resource::AliasDomain;
++        match key.domain {
++            AliasDomain::WholeRoot(r) => {
++                self.root_bloom |= Self::bloom_bits(r.id);
++            }
++            AliasDomain::WholeHeap(h) => {
++                self.has_heap_wild = true;
++                self.heap_bloom |= Self::bloom_bits(h.id);
++            }
++            AliasDomain::HeapUnrangedChild { heap_token: h, .. } => {
++                self.has_heap_wild = true;
++                self.heap_bloom |= Self::bloom_bits(h.id);
++            }
++            AliasDomain::HeapRange(r) => {
++                self.heap_bloom |= Self::bloom_bits(r.heap_token.id);
++                self.hr_off_min = self.hr_off_min.min(r.offset);
++                self.hr_off_max = self.hr_off_max.max(r.offset.saturating_add(r.size));
++            }
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ struct DagResKey {
+     va: u64,
+@@ -8269,6 +8415,9 @@ struct DagScratch {
+     pass_reads: Vec<Vec<DagResKey>>,
+     pass_shader_reads: Vec<Vec<DagResKey>>,
+     pass_writes: Vec<Vec<DagResKey>>,
++    read_sum: Vec<DagKeySummary>,
++    shader_read_sum: Vec<DagKeySummary>,
++    write_sum: Vec<DagKeySummary>,
+     rt_keys: Vec<DagRtKey>,
+     edges: Vec<bool>,
+     raw_edges: Vec<bool>,
+@@ -8352,10 +8501,36 @@ fn dag_lists_collide(a: &[DagResKey], b: &[DagResKey]) -> bool {
+     false
+ }
+ 
+-fn dag_push_unique(dst: &mut Vec<DagResKey>, key: DagResKey) {
++#[inline]
++fn dag_lists_collide_fast(
++    a: &[DagResKey],
++    sa: &DagKeySummary,
++    b: &[DagResKey],
++    sb: &DagKeySummary,
++) -> bool {
++    if a.is_empty() || b.is_empty() {
++        return false;
++    }
++    if a.len() == 1 && b.len() == 1 {
++        return a[0].collides(&b[0]);
++    }
++    if (sa.va_max <= sb.va_min || sb.va_max <= sa.va_min)
++        && (sa.root_bloom & sb.root_bloom) == 0
++        && ((sa.heap_bloom & sb.heap_bloom) == 0
++            || (!sa.has_heap_wild
++                && !sb.has_heap_wild
++                && (sa.hr_off_max <= sb.hr_off_min || sb.hr_off_max <= sa.hr_off_min)))
++    {
++        return false;
++    }
++    dag_lists_collide(a, b)
++}
++
++fn dag_push_unique(dst: &mut Vec<DagResKey>, sum: &mut DagKeySummary, key: DagResKey) {
+     if !dst.iter().any(|k| {
+         k.domain == key.domain && k.va == key.va && k.va_end == key.va_end
+     }) {
++        sum.note(key);
+         dst.push(key);
+     }
+ }
+@@ -8369,6 +8544,7 @@ impl CommandPlan {
+         &mut self,
+         registry: &ResourceRegistry,
+         res_index_by_id: &BatchResCache,
++        meta_cache: &mut MetaLookupCache,
+         dag: &mut DagScratch,
+     ) -> (u32, u32) {
+         if self.ops.len() < 6 {
+@@ -8475,17 +8651,9 @@ impl CommandPlan {
+             return (0, 0);
+         }
+ 
+-        let resolve_key = |tok: NmResourceToken| -> Option<DagResKey> {
+-            if tok.id == 0 {
+-                return None;
+-            }
+-            if let Some(m) = res_index_by_id.lookup_meta(tok) {
+-                return Some(DagResKey::from_meta(tok, m));
+-            }
+-            registry
+-                .get_live(tok)
+-                .ok()
+-                .map(|m| DagResKey::from_meta(tok, &BatchResMeta::from_managed(tok, m)))
++        let resolve_key = |mc: &mut MetaLookupCache, tok: NmResourceToken| -> Option<DagResKey> {
++            mc.get_or_resolve(registry, res_index_by_id, tok)
++                .map(|m| DagResKey::from_meta(tok, &m))
+         };
+ 
+         let mut total_moved = 0u32;
+@@ -8528,6 +8696,12 @@ impl CommandPlan {
+                     if dag.pass_writes.len() < n {
+                         dag.pass_writes.resize_with(n, Vec::new);
+                     }
++                    dag.read_sum.clear();
++                    dag.read_sum.resize(n, DagKeySummary::default());
++                    dag.shader_read_sum.clear();
++                    dag.shader_read_sum.resize(n, DagKeySummary::default());
++                    dag.write_sum.clear();
++                    dag.write_sum.resize(n, DagKeySummary::default());
+                     for i in 0..n {
+                         dag.pass_reads[i].clear();
+                         dag.pass_shader_reads[i].clear();
+@@ -8544,31 +8718,34 @@ impl CommandPlan {
+                         let rvec = &mut dag.pass_reads[local_i];
+                         let srvec = &mut dag.pass_shader_reads[local_i];
+                         let wvec = &mut dag.pass_writes[local_i];
++                        let rsum = &mut dag.read_sum[local_i];
++                        let srsum = &mut dag.shader_read_sum[local_i];
++                        let wsum = &mut dag.write_sum[local_i];
+                         if let Some(sep_st) =
+                             pass_separate_stencil_for(&self.pass_separate_stencil, ps.pass_id)
+                         {
+-                            let Some(k) = resolve_key(sep_st.texture) else {
++                            let Some(k) = resolve_key(meta_cache, sep_st.texture) else {
+                                 all_resolved = false;
+                                 break 'outer;
+                             };
+-                            dag_push_unique(rvec, k);
+-                            dag_push_unique(wvec, k);
++                            dag_push_unique(rvec, rsum, k);
++                            dag_push_unique(wvec, wsum, k);
+                         }
+                         if let Some(used) = self.pass_use_resources.get(&ps.pass_id) {
+                             for &(utok, uacc) in used {
+                                 if utok.id == 0 {
+                                     continue;
+                                 }
+-                                let Some(k) = resolve_key(utok) else {
++                                let Some(k) = resolve_key(meta_cache, utok) else {
+                                     all_resolved = false;
+                                     break 'outer;
+                                 };
+-                                dag_push_unique(rvec, k);
+-                                dag_push_unique(srvec, k);
++                                dag_push_unique(rvec, rsum, k);
++                                dag_push_unique(srvec, srsum, k);
+                                 if (uacc & ACCESS_WRITE) != 0
+                                     || utok.kind == ResourceKind::Heap as u16
+                                 {
+-                                    dag_push_unique(wvec, k);
++                                    dag_push_unique(wvec, wsum, k);
+                                 }
+                             }
+                         }
+@@ -8579,33 +8756,33 @@ impl CommandPlan {
+                                     let mut c0_key = None;
+                                     for (ci, att) in rp.color_attachments.iter().enumerate() {
+                                         if att.texture.id != 0 {
+-                                            let Some(k) = resolve_key(att.texture) else {
++                                            let Some(k) = resolve_key(meta_cache, att.texture) else {
+                                                 all_resolved = false;
+                                                 break 'outer;
+                                             };
+                                             if ci == 0 {
+                                                 c0_key = Some(k);
+                                             }
+-                                            dag_push_unique(wvec, k);
++                                            dag_push_unique(wvec, wsum, k);
+                                             if matches!(att.load_action, LoadAction::Load) {
+-                                                dag_push_unique(rvec, k);
++                                                dag_push_unique(rvec, rsum, k);
+                                             }
+                                         }
+                                         if let Some(rtok) = att.resolve_texture {
+-                                            let Some(k) = resolve_key(rtok) else {
++                                            let Some(k) = resolve_key(meta_cache, rtok) else {
+                                                 all_resolved = false;
+                                                 break 'outer;
+                                             };
+-                                            dag_push_unique(wvec, k);
++                                            dag_push_unique(wvec, wsum, k);
+                                         }
+                                     }
+                                     let ds_key = if let Some(ds) = rp.depth_stencil_attachment {
+-                                        let Some(k) = resolve_key(ds.texture) else {
++                                        let Some(k) = resolve_key(meta_cache, ds.texture) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(wvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(wvec, wsum, k);
+                                         Some(k)
+                                     } else {
+                                         None
+@@ -8618,24 +8795,24 @@ impl CommandPlan {
+                                 PlannedOp::SetVertexBuffers { bindings, .. } => {
+                                     for b in bindings.of(&self.arenas.vb_bindings) {
+                                         if b.buffer.id != 0 {
+-                                            let Some(k) = resolve_key(b.buffer) else {
++                                            let Some(k) = resolve_key(meta_cache, b.buffer) else {
+                                                 all_resolved = false;
+                                                 break 'outer;
+                                             };
+-                                            dag_push_unique(rvec, k);
+-                                            dag_push_unique(srvec, k);
++                                            dag_push_unique(rvec, rsum, k);
++                                            dag_push_unique(srvec, srsum, k);
+                                         }
+                                     }
+                                 }
+                                 PlannedOp::SetGraphicsConstantsIndirect { buffer, .. }
+                                 | PlannedOp::SetShaderUbo { buffer, .. } => {
+                                     if buffer.id != 0 {
+-                                        let Some(k) = resolve_key(buffer) else {
++                                        let Some(k) = resolve_key(meta_cache, buffer) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(srvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(srvec, srsum, k);
+                                     }
+                                 }
+                                 PlannedOp::SetGraphicsBindless {
+@@ -8644,47 +8821,47 @@ impl CommandPlan {
+                                     ..
+                                 } => {
+                                     if pool.id != 0 {
+-                                        let Some(k) = resolve_key(pool) else {
++                                        let Some(k) = resolve_key(meta_cache, pool) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(srvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(srvec, srsum, k);
+                                     }
+                                     for &(rtok, acc) in
+                                         referenced_resources.of(&self.arenas.resource_refs)
+                                     {
+                                         if rtok.id != 0 {
+-                                            let Some(k) = resolve_key(rtok) else {
++                                            let Some(k) = resolve_key(meta_cache, rtok) else {
+                                                 all_resolved = false;
+                                                 break 'outer;
+                                             };
+-                                            dag_push_unique(rvec, k);
+-                                            dag_push_unique(srvec, k);
++                                            dag_push_unique(rvec, rsum, k);
++                                            dag_push_unique(srvec, srsum, k);
+                                             if (acc & ACCESS_WRITE) != 0 {
+-                                                dag_push_unique(wvec, k);
++                                                dag_push_unique(wvec, wsum, k);
+                                             }
+                                         }
+                                     }
+                                 }
+                                 PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
+                                     if index_buffer.id != 0 {
+-                                        let Some(k) = resolve_key(index_buffer) else {
++                                        let Some(k) = resolve_key(meta_cache, index_buffer) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(srvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(srvec, srsum, k);
+                                     }
+                                 }
+                                 PlannedOp::DrawPrimitivesIndirect { indirect_buffer, .. } => {
+                                     if indirect_buffer.id != 0 {
+-                                        let Some(k) = resolve_key(indirect_buffer) else {
++                                        let Some(k) = resolve_key(meta_cache, indirect_buffer) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(srvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(srvec, srsum, k);
+                                     }
+                                 }
+                                 PlannedOp::DrawIndexedPrimitivesIndirect {
+@@ -8694,27 +8871,27 @@ impl CommandPlan {
+                                 } => {
+                                     for tok in [index_buffer, indirect_buffer] {
+                                         if tok.id != 0 {
+-                                            let Some(k) = resolve_key(tok) else {
++                                            let Some(k) = resolve_key(meta_cache, tok) else {
+                                                 all_resolved = false;
+                                                 break 'outer;
+                                             };
+-                                            dag_push_unique(rvec, k);
+-                                            dag_push_unique(srvec, k);
++                                            dag_push_unique(rvec, rsum, k);
++                                            dag_push_unique(srvec, srsum, k);
+                                         }
+                                     }
+                                 }
+                                 PlannedOp::UseResource { token, access_mask } => {
+                                     if token.id != 0 {
+-                                        let Some(k) = resolve_key(token) else {
++                                        let Some(k) = resolve_key(meta_cache, token) else {
+                                             all_resolved = false;
+                                             break 'outer;
+                                         };
+-                                        dag_push_unique(rvec, k);
+-                                        dag_push_unique(srvec, k);
++                                        dag_push_unique(rvec, rsum, k);
++                                        dag_push_unique(srvec, srsum, k);
+                                         if (access_mask & ACCESS_WRITE) != 0
+                                             || token.kind == ResourceKind::Heap as u16
+                                         {
+-                                            dag_push_unique(wvec, k);
++                                            dag_push_unique(wvec, wsum, k);
+                                         }
+                                     }
+                                 }
+@@ -8744,23 +8921,31 @@ impl CommandPlan {
+                     dag.level.resize(n, 0);
+                     dag.in_deg.clear();
+                     dag.in_deg.resize(n, 0);
++                    let mut max_level = 0u32;
+                     for i in 0..n {
++                        let wi = &dag.pass_writes[i];
++                        let ri = &dag.pass_reads[i];
++                        let wsi = &dag.write_sum[i];
++                        let rsi = &dag.read_sum[i];
++                        let li_next = dag.level[i] + 1;
+                         for j in (i + 1)..n {
+-                            let w_vs_r = dag_lists_collide(&dag.pass_writes[i], &dag.pass_reads[j]);
++                            let w_vs_r = dag_lists_collide_fast(wi, wsi, &dag.pass_reads[j], &dag.read_sum[j]);
+                             let is_raw = w_vs_r
+-                                && dag_lists_collide(&dag.pass_writes[i], &dag.pass_shader_reads[j]);
++                                && dag_lists_collide_fast(wi, wsi, &dag.pass_shader_reads[j], &dag.shader_read_sum[j]);
+                             let conflict = w_vs_r
+-                                || dag_lists_collide(&dag.pass_reads[i], &dag.pass_writes[j])
+-                                || dag_lists_collide(&dag.pass_writes[i], &dag.pass_writes[j]);
++                                || dag_lists_collide_fast(ri, rsi, &dag.pass_writes[j], &dag.write_sum[j])
++                                || dag_lists_collide_fast(wi, wsi, &dag.pass_writes[j], &dag.write_sum[j]);
+                             if is_raw {
+                                 dag.raw_edges[i * n + j] = true;
+                             }
+                             if conflict {
+                                 dag.edges[i * n + j] = true;
+                                 dag.in_deg[j] += 1;
+-                                let cand = dag.level[i] + 1;
+-                                if cand > dag.level[j] {
+-                                    dag.level[j] = cand;
++                                if li_next > dag.level[j] {
++                                    dag.level[j] = li_next;
++                                    if li_next > max_level {
++                                        max_level = li_next;
++                                    }
+                                 }
+                             }
+                         }
+@@ -8834,16 +9019,18 @@ impl CommandPlan {
+                         &dag.level,
+                         &dag.rt_keys,
+                     );
+-                    run_kahn(
+-                        true,
+-                        &mut dag.order_sticky,
+-                        &mut dag.work_deg,
+-                        &mut dag.ready,
+-                        &dag.in_deg,
+-                        &dag.edges,
+-                        &dag.level,
+-                        &dag.rt_keys,
+-                    );
++                    if max_level > 0 {
++                        run_kahn(
++                            true,
++                            &mut dag.order_sticky,
++                            &mut dag.work_deg,
++                            &mut dag.ready,
++                            &dag.in_deg,
++                            &dag.edges,
++                            &dag.level,
++                            &dag.rt_keys,
++                        );
++                    }
+                     dag.identity.clear();
+                     dag.identity.extend(0..n);
+ 
+@@ -8902,14 +9089,16 @@ impl CommandPlan {
+                         (raw_ep, eff_ep, -adj_same_rt)
+                     };
+ 
+-                    let orig_score = score_seq(&dag.identity);
+                     let lvl_score = score_seq(&dag.order_level);
+-                    let stk_score = score_seq(&dag.order_sticky);
+-
+-                    let (use_sticky, best_score) = if stk_score < lvl_score {
+-                        (true, stk_score)
+-                    } else {
++                    let (use_sticky, best_score) = if max_level == 0 {
+                         (false, lvl_score)
++                    } else {
++                        let stk_score = score_seq(&dag.order_sticky);
++                        if stk_score < lvl_score {
++                            (true, stk_score)
++                        } else {
++                            (false, lvl_score)
++                        }
+                     };
+                     let best_seq = if use_sticky {
+                         &dag.order_sticky
+@@ -8917,7 +9106,9 @@ impl CommandPlan {
+                         &dag.order_level
+                     };
+ 
+-                    if *best_seq != dag.identity
++                    let moved_any = *best_seq != dag.identity;
++                    let orig_score = if moved_any { score_seq(&dag.identity) } else { best_score };
++                    if moved_any
+                         && best_score < orig_score
+                         && best_score.0 <= orig_score.0
+                     {
+@@ -8962,6 +9153,7 @@ impl CommandPlan {
+ #[derive(Debug, Default)]
+ pub struct PrepareScratch {
+     res_index_by_id: BatchResCache,
++    meta_cache: MetaLookupCache,
+     hazards: HazardTracker,
+     uche_cached_domains: crate::FxHashSet<u64>,
+     pass_flags: Vec<u8>,
+@@ -9000,6 +9192,7 @@ pub struct PrepareScratch {
+ impl PrepareScratch {
+     pub fn reset(&mut self, est_res: usize, pass_cap: usize, est_ops: usize) {
+         self.res_index_by_id.reset(est_res);
++        self.meta_cache.reset(est_res);
+         self.hazards.clear();
+         self.uche_cached_domains.clear();
+         self.pass_flags.clear();
+@@ -10652,6 +10845,45 @@ fn a732_is_1tile_gmem_fit(
+     need <= gmem_usable
+ }
+ 
++#[inline]
++fn a732_zero_draw_clear_surface_ok(
++    desc: &NmResourceDescriptor,
++    render_w: u32,
++    render_h: u32,
++) -> bool {
++    if render_w == 0
++        || render_h == 0
++        || render_w > 16384
++        || render_h > 16384
++        || desc.gpu_addr.va == 0
++        || desc.width < render_w
++        || desc.height < render_h
++    {
++        return false;
++    }
++    if desc.layout == ImageLayout::Linear as u16 {
++        let cpp = crate::layout::bytes_per_pixel(desc.pixel_format);
++        if cpp == 0
++            || (desc.gpu_addr.va & 63) != 0
++            || desc.stride_bytes == 0
++            || (desc.stride_bytes & 63) != 0
++        {
++            return false;
++        }
++        let min_row = u64::from(desc.width).saturating_mul(u64::from(cpp));
++        let req = u64::from(desc.height.saturating_sub(1))
++            .saturating_mul(u64::from(desc.stride_bytes))
++            .saturating_add(min_row);
++        u64::from(desc.stride_bytes) >= min_row && desc.gpu_addr.size_bytes >= req
++    } else if desc.layout == ImageLayout::Ubwc4 as u16 {
++        crate::layout::validate_ubwc4_surface(desc, 1).is_some()
++    } else if desc.layout == ImageLayout::Tiled6_3 as u16 {
++        crate::layout::validate_tiled63_surface(desc, 1).is_some()
++    } else {
++        false
++    }
++}
++
+ fn a732_pass_routes_to_sysmem(
+     rp: &RenderPassDescriptor,
+     pl: &NmRenderPassBeginPayload,
+@@ -14320,4 +14552,185 @@ mod occlusion_query_tests {
+             .count();
+         assert!(fb_barriers >= 1, "expected seam FB-fetch barrier before P2 draws");
+     }
++
++    #[test]
++    fn wave52_dag_summary_fast_reject_matches_exact_collide() {
++        use crate::resource::{AliasDomain, HeapSubRange};
++        let tok = |id: u64| NmResourceToken {
++            id,
++            generation: 1,
++            kind: ResourceKind::Texture2D as u16,
++            flags: 0,
++        };
++        let heap1 = NmResourceToken {
++            id: 9001,
++            generation: 1,
++            kind: ResourceKind::Heap as u16,
++            flags: 0,
++        };
++        let heap2 = NmResourceToken {
++            id: 9002,
++            generation: 1,
++            kind: ResourceKind::Heap as u16,
++            flags: 0,
++        };
++        let samples = [
++            DagResKey {
++                va: ADRENO740_VA_START + 0x10_0000,
++                va_end: ADRENO740_VA_START + 0x11_0000,
++                domain: AliasDomain::WholeRoot(tok(101)),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x10_8000,
++                va_end: ADRENO740_VA_START + 0x12_0000,
++                domain: AliasDomain::WholeRoot(tok(102)),
++            },
++            DagResKey {
++                va: 0,
++                va_end: 0,
++                domain: AliasDomain::WholeRoot(tok(101)),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x20_0000,
++                va_end: ADRENO740_VA_START + 0x21_0000,
++                domain: AliasDomain::HeapRange(HeapSubRange {
++                    heap_token: heap1,
++                    offset: 0,
++                    size: 0x1_0000,
++                }),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x21_0000,
++                va_end: ADRENO740_VA_START + 0x22_0000,
++                domain: AliasDomain::HeapRange(HeapSubRange {
++                    heap_token: heap1,
++                    offset: 0x1_0000,
++                    size: 0x1_0000,
++                }),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x20_8000,
++                va_end: ADRENO740_VA_START + 0x21_8000,
++                domain: AliasDomain::HeapRange(HeapSubRange {
++                    heap_token: heap1,
++                    offset: 0x8000,
++                    size: 0x1_0000,
++                }),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x30_0000,
++                va_end: ADRENO740_VA_START + 0x31_0000,
++                domain: AliasDomain::WholeHeap(heap1),
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x40_0000,
++                va_end: ADRENO740_VA_START + 0x41_0000,
++                domain: AliasDomain::HeapUnrangedChild {
++                    heap_token: heap1,
++                    subtree_root: tok(301),
++                },
++            },
++            DagResKey {
++                va: ADRENO740_VA_START + 0x50_0000,
++                va_end: ADRENO740_VA_START + 0x51_0000,
++                domain: AliasDomain::WholeHeap(heap2),
++            },
++        ];
++
++        for i in 0..samples.len() {
++            for j in 0..samples.len() {
++                for p in 0..samples.len() {
++                    let mut va_list = Vec::new();
++                    let mut sa = DagKeySummary::default();
++                    dag_push_unique(&mut va_list, &mut sa, samples[i]);
++                    dag_push_unique(&mut va_list, &mut sa, samples[j]);
++                    let mut vb_list = Vec::new();
++                    let mut sb = DagKeySummary::default();
++                    dag_push_unique(&mut vb_list, &mut sb, samples[p]);
++                    dag_push_unique(&mut vb_list, &mut sb, samples[(p + 3) % samples.len()]);
++                    assert_eq!(
++                        dag_lists_collide_fast(&va_list, &sa, &vb_list, &sb),
++                        dag_lists_collide(&va_list, &vb_list),
++                        "mismatch for ({i},{j}) vs ({p},..)"
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn wave52_a732_zero_draw_clear_routes_sysmem_early() {
++        use native_metal_schema::{batch_flags, ADRENO732_CHIP_ID, LoadAction, RenderMode, StoreAction};
++
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::HostImportExplicitMaint, false);
++        vis.capability_flags |= visibility_flags::GMEM_APPROVED_BY_BACKEND;
++        let rt_desc = NmResourceDescriptor {
++            token: NmResourceToken {
++                id: 8101,
++                generation: 1,
++                kind: ResourceKind::Texture2D as u16,
++                flags: 0,
++            },
++            gpu_addr: NmGpuAddress {
++                va: ADRENO740_VA_START + 0x9000_0000,
++                address_space_generation: 1,
++                size_bytes: 512 * 4 * 512,
++                align_bytes: 4096,
++                flags: 0,
++            },
++            visibility: vis,
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::Bgra8Unorm as u16,
++            width: 512,
++            height: 512,
++            stride_bytes: 512 * 4,
++        };
++        let rt = reg.register_resource(rt_desc, None, None).unwrap();
++
++        let mut plan = CommandPlan::new(
++            120,
++            BackendKind::XnuAdreno,
++            0,
++            batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC,
++        );
++        plan.chip_id = ADRENO732_CHIP_ID;
++        plan.begin_render_pass_from_parts(
++            &[RenderPassAttachment {
++                texture: rt,
++                resolve_texture: None,
++                load_action: LoadAction::Clear,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }],
++            None,
++            512,
++            512,
++            1,
++            RenderMode::Gmem,
++            0,
++            0,
++            true,
++            0,
++        )
++        .unwrap();
++        plan.end_render_pass().unwrap();
++
++        let mut scratch = PrepareScratch::default();
++        scratch.skip_non_gmem_relocs = true;
++        let mut cache = CacheOwnershipTracker::default();
++        let vecs = PreparedVecs::default();
++        let frozen = plan
++            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache, 1, &mut scratch, vecs)
++            .unwrap();
++        assert_eq!(frozen.telemetry.sysmem_pass_count, 1);
++        assert_eq!(frozen.telemetry.gmem_pass_count, 0);
++        // Unpadded bad-stride linear target fails linear validation and is rejected by the fast check.
++        let mut bad_desc = rt_desc;
++        bad_desc.token.id = 8102;
++        bad_desc.width = 300;
++        bad_desc.height = 150;
++        bad_desc.stride_bytes = 1200; // not 64-byte aligned
++        assert!(!a732_zero_draw_clear_surface_ok(&bad_desc, 300, 150));
++    }
+ }

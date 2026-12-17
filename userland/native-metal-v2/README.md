@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Native Metal v2 补丁索引
 
-`patches/series` 定义 NativeMetal 源码树的应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 应与之逐项、同序一致。当前两处均列出 40 个补丁。
+`patches/series` 定义 NativeMetal 源码树的应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 应与之逐项、同序一致。当前两处均列出 41 个补丁。
 
 | 序号 | 范围 | 主题 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@
 | 0038 | Wave 47-C 审查清理 | 修复死堆 `Fallback` 路径遥测双计、`drain_pending_destroys_opts` 批量回收 `heap_suballoc` 视图、清零 `native-metal-v2-ffi`（`host-mock` 15 条 + `arm64e --release` 4 条）Rust 告警与 `nm_v2_msl_cache_path` 未使用告警 |
 | 0039 | Wave 50 AIR/3D/缓存 | 图形 `max_const_frag=480` + link 溢流 `NM_AIR_FLAG_SAFE_CONSTLEN`（256 vec4）克隆重试、`NM_AIR_CACHE_FSYNC=1` opt-in 落盘同步、版本号升级至 `v36-...-c480`，及 A735 多瓦片瞬态深度 + 线性 `LOAD` 保持 HW VSC GMEM（`vsc_max_draws_limit()` / `post_has_transient_depth`） |
 | 0040 | Wave 51 编码热路径拍平 | 复用 `DagScratch.items` / `PrepareScratch.{coalesce_target_ranges,gmem_checks,resolve_descs}`、单 pass 跳过 SYSMEM 合并扫描；新增 `nm_v2_batch_replay_and_commit_with_seeds` 合一尾批 replay 与 commit 锁/FFI 边界；渲染热路径参数 `__unsafe_unretained` 标注（零返回值限定符） |
+| 0041 | Wave 52 `p1`/ObjC 热路径拍平 | Rust `metal-plan` 新增 `MetaLookupCache` 跨 DAG/DS 预扫/Pass 2 复用查找、DAG `DagKeySummary` + `dag_lists_collide_fast` O(1) 不相交拒绝与 `max_level==0` 单次 Kahn 短路、A732 `0-draw` Clear+Store `r3d_clear` 提前 SYSMEM 旁路；ObjC 新增严格单色 1x 无 D/S 无 resolve 快速路径（直出 `BEGIN_PASS_1C` 且避免 1.5 KiB 栈结构体零初始化）与 `0-draw` `endEncoding` 快速清理、`setBytes` 4 项 MRU 去重缓存、`setFragmentTexture` 反射掩码脏标记过滤，以及 `_flushDrawStateAndCommitDraw:` 紧凑流直读 `drawTail` |
 
 `wave` 编号是开发迭代标签，不表示补丁可脱离该序列独立挑选。以补丁内容和实际验证记录判断效果，不从文件名推定设备验收状态。
 

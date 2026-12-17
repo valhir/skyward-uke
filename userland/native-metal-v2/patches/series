@@ -38,3 +38,4 @@
 0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch
 0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch
 0040-wave51-encode-hotpath-flatten.patch
+0041-wave52-p1-r3d-and-objc-rp-drw-fastpath.patch
