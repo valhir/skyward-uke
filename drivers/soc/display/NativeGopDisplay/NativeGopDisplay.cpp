@@ -854,12 +854,10 @@ int sysctlUbwcScanout(struct sysctl_oid *oidp, void *, int, struct sysctl_req *r
     if (v < 0 || v > 2)
         return EINVAL;
     __atomic_store_n(&gOpd2404DpuUbwcScanout, int32_t(v), __ATOMIC_RELEASE);
-    IOLog("NativeGopDisplay: hw.opd2404_dpu_ubwc_scanout=%d\n", v);
+    IOLog("NativeGopDisplay: machdep.opd2404_dpu_ubwc_scanout=%d\n", v);
     return 0;
 }
 }  // namespace
-
-SYSCTL_DECL(_hw);
 
 static void registerUbwcScanoutSysctl()
 {
@@ -867,7 +865,7 @@ static void registerUbwcScanoutSysctl()
         return;
     gOidUbwcScanoutRegistered = true;
     struct sysctl_oid &o = gOidUbwcScanout;
-    o.oid_parent = &sysctl__hw_children;
+    o.oid_parent = &sysctl__machdep_children;
     o.oid_number = OID_AUTO;
     o.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
     o.oid_arg1 = nullptr;
@@ -1248,7 +1246,7 @@ bool NativeGopDisplay::start(IOService *provider)
         if (fFlipMode) {
             registerFlipLosslessSysctl();
             registerUbwcScanoutSysctl();
-            GOPLOG("flip mode: machdep.native_gop_flip_lossless=%u hw.opd2404_dpu_ubwc_scanout=%d\n",
+            GOPLOG("flip mode: machdep.native_gop_flip_lossless=%u machdep.opd2404_dpu_ubwc_scanout=%d\n",
                    lossless ? 1u : 0u, __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE));
         }
     }
