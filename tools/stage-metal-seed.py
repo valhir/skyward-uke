@@ -179,7 +179,7 @@ def main():
                     dest_file = mount / dst
                     dest_file.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(src, dest_file)
-                    os.chmod(dest_file, 0o755)
+                    os.chmod(dest_file, 0o755 if os.access(src, os.X_OK) else 0o644)
                     subprocess.run(['xattr', '-c', str(dest_file)], check=False)
             finally:
                 run('diskutil', 'unmount', mount, stdout=subprocess.DEVNULL)
