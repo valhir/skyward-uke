@@ -463,6 +463,9 @@ static void testSmmu0x1c00AndFlips(uint32_t periodUs) {
   CHECK(f.rawLatch);
   CHECK(m.irqLive() && m.totalMisses == 0);
   CHECK(!f.scaleReady);  // SM8635 has 2 VIG pipes (no 4-VIG QSEED4)
+  CHECK(m.mmio.find(kMdss + kMdssUbwcStatic) == m.mmio.end());
+  CHECK(m.mmio.find(kMdss + kMdssUbwcCtrl2) == m.mmio.end());
+  CHECK(m.mmio.find(kMdss + kMdssUbwcPredMode) == m.mmio.end());
 
   // 20 consecutive zero-copy flips across 3 IOSurfaces
   int surfObjs[3] = {1, 2, 3};
@@ -601,6 +604,9 @@ static void testHwCursorAndUbwc4() {
   CHECK(f.ladder(s, sm, false));
   CHECK(f.path.cursorCapable);
   CHECK(f.path.cursor[0].pipe == 2 && f.path.cursor[1].pipe == 3);  // DMA0 + DMA1
+  CHECK(m.mmio[kMdss + kMdssUbwcStatic] == kMdssUbwcStaticVal);
+  CHECK(m.mmio[kMdss + kMdssUbwcCtrl2] == kMdssUbwcCtrl2Val);
+  CHECK(m.mmio[kMdss + kMdssUbwcPredMode] == kMdssUbwcPredModeVal);
 
   int base0 = 1, baseMem0 = 11, base1 = 2, baseMem1 = 12;
   int cur0 = 100, curMem0 = 110, cur1 = 101, curMem1 = 111, cur2 = 102, curMem2 = 112;
@@ -703,7 +709,8 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[vig1 + kSrcXy] == 1600u);
   CHECK(m.mmio[vig0 + kYStride1] == 256u);
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 2u);
-  CHECK(m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
+  CHECK(m.mmio[vig0 + kUbwcStatic] == flip::kUbwcStaticRgb4);
+  CHECK(m.mmio[vig1 + kUbwcStatic] == flip::kUbwcStaticRgb4);
 
   // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, frameFormat=0
   req = {};

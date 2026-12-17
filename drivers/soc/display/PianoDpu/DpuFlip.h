@@ -668,7 +668,7 @@ class Flipper {
         hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
         hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
         hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
-        hw.wr(b + kUbwcStatic, ps.ubwcStatic ? ps.ubwcStatic : kUbwcStaticRgb4);
+        hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
         hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
       } else {
         if (restoreLinear) {
@@ -857,6 +857,20 @@ class Flipper {
             path.cursorCapable ? path.cursor[0].ctlStage : 0u,
             path.cursorCapable ? path.cursor[1].ctlStage : 0u,
             cfg.ubwcEnabled ? "ready" : "off");
+    if (cfg.ubwcEnabled) {
+      const uint32_t prevStatic = hw.rd(kMdss + kMdssUbwcStatic);
+      const uint32_t prevCtrl2 = hw.rd(kMdss + kMdssUbwcCtrl2);
+      const uint32_t prevPred = hw.rd(kMdss + kMdssUbwcPredMode);
+      hw.wr(kMdss + kMdssUbwcStatic, kMdssUbwcStaticVal);
+      hw.wr(kMdss + kMdssUbwcCtrl2, kMdssUbwcCtrl2Val);
+      hw.wr(kMdss + kMdssUbwcPredMode, kMdssUbwcPredModeVal);
+      hw.barrier();
+      const uint32_t nowStatic = hw.rd(kMdss + kMdssUbwcStatic);
+      const uint32_t nowCtrl2 = hw.rd(kMdss + kMdssUbwcCtrl2);
+      const uint32_t nowPred = hw.rd(kMdss + kMdssUbwcPredMode);
+      hw.note("B1b: ubwc4 mdss decoder: static %08x->%08x ctrl2 %08x->%08x pred %08x->%08x",
+              prevStatic, nowStatic, prevCtrl2, nowCtrl2, prevPred, nowPred);
+    }
     foundIntrEn = hw.rd(kMdp + kTopIntrEn);
     writeEn(0);
     hw.wr(kMdp + kTopIntrClear, 0xffffffffu);

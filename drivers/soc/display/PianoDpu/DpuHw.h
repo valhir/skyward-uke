@@ -39,6 +39,13 @@ constexpr uint32_t kCcMdssGdsc = 0x9000, kCcAhb = 0x80a4, kCcMdp = 0x800c, kCcVs
 
 // ------------------------------------------------------------------------------------------------------------- MDSS top
 constexpr uint32_t kMdssHwVersion = 0x00, kMdssIntrStatus = 0x10;   // HW_INTR_STATUS, bit 0 = DPU (hwirq 0)
+constexpr uint32_t kMdssUbwcStatic = 0x144, kMdssUbwcCtrl2 = 0x150, kMdssUbwcPredMode = 0x154;
+// SM8635 cliffs live FDT: ubwc-version=0x40030001 (UBWC 4.3), swizzle=6 (LVL2+LVL3), ubwc-static=1,
+// highest-bank-bit=3 (HBB=16 for LPDDR5/LPDDR5X), macrotile-mode=1 (8-channel).
+// Matches Linux msm_mdss_setup_ubwc_dec_40().
+constexpr uint32_t kMdssUbwcStaticVal = (6u & 0x7u) | ((1u & 0x1u) << 3) | ((3u & 0x7u) << 4) | ((1u & 0x1u) << 12); // 0x0000103e
+constexpr uint32_t kMdssUbwcCtrl2Val = 3u;     // UBWC 4.3
+constexpr uint32_t kMdssUbwcPredModeVal = 1u;  // prediction enabled
 
 // ---------------------------------------------------------------------------------------------------------------- DPU top
 // Verified from stock msm_drm.ko (sde_hw_intr_init TOP0_INTR table): INTR_EN 0x010, INTR_STATUS 0x014, INTR_CLEAR 0x018.

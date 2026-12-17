@@ -95,6 +95,7 @@ struct TopRegs {
 struct Survey {
   ClockGate clocks;
   uint32_t mdssVersion = 0, mdssIntr = 0;
+  uint32_t mdssUbwcStatic = 0, mdssUbwcCtrl2 = 0, mdssUbwcPredMode = 0;
   TopRegs top{};
   PipeRegs pipes[kPipeCount]{};
   CtlRegs ctls[kCtlCount]{};
@@ -169,6 +170,9 @@ void surveyDpu(Survey &s, Load load)
   };
   s.mdssVersion = rd(kMdss + kMdssHwVersion);
   s.mdssIntr = rd(kMdss + kMdssIntrStatus);
+  s.mdssUbwcStatic = rd(kMdss + kMdssUbwcStatic);
+  s.mdssUbwcCtrl2 = rd(kMdss + kMdssUbwcCtrl2);
+  s.mdssUbwcPredMode = rd(kMdss + kMdssUbwcPredMode);
   TopRegs &t = s.top;
   t.intfSel = rd(kMdp + kTopIntfSel);
   t.intr2En = rd(kMdp + kTopIntr2En);

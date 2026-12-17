@@ -307,7 +307,8 @@ class KernelHw {
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {   // MDSS top is read only here; nothing outside the DPU
+    const bool mdssUbwcReg = pa == kMdss + kMdssUbwcStatic || pa == kMdss + kMdssUbwcCtrl2 || pa == kMdss + kMdssUbwcPredMode;
+    if (!mdss || (pa & 3u) || (!mdssUbwcReg && (pa < kMdp || pa > kMdp + kMdpBytes - 4))) {   // only MDSS UBWC decoder regs below kMdp
       ++refusedStores;
       return;
     }
