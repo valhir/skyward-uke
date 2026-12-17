@@ -1104,21 +1104,37 @@ static void testHidAndRouter()
         CHECK(ch.touch && ch.finger);
     }
 
-    // Turn finger 3 into a palm -> cancels all 4 touches
+    // Turn finger 3 into a palm -> cancels only finger 3 (contact 2), keeping fingers 1, 2, 4 touching
     c4[1].palm = true;
     nativeUpdate(r, c4, 4, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
-    CHECK(o.count == 2 && r.palms == 1 && r.cancels == 1 && !nativeIdle(r));
+    CHECK(o.count == 2 && r.palms == 1 && r.cancels == 1 && r.ups == 0 && !nativeIdle(r));
     CHECK(dm.report(o.report[0], col) && col.children.size() == 4);
     for (const auto &ch : col.children) {
-        CHECK((ch.mask & kMaskCancel) != 0);
+        if (ch.index == 2) {
+            CHECK((ch.mask & kMaskCancel) != 0);
+        } else {
+            CHECK(ch.touch && (ch.mask & kMaskCancel) == 0);
+        }
     }
     CHECK(dm.report(o.report[1], col) && col.children.size() == 4);
     for (const auto &ch : col.children) {
-        CHECK(!ch.touch);
+        if (ch.index == 2) {
+            CHECK(!ch.touch && !ch.range);
+        } else {
+            CHECK(ch.touch);
+        }
     }
-    // Lift all -> unblocked & idle
+    // Unaffected 3 fingers keep moving without lifting everything, then clean lift of all 3
+    NativeContact c3[3] = {
+        {2, false, 4500, 5200},
+        {4, false, 20000, 5000},
+        {5, false, 28000, 5000},
+    };
+    nativeUpdate(r, c3, 3, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
+    CHECK(o.count == 1 && r.downs == 4 && r.ups == 0 && !nativeIdle(r));
+    CHECK(dm.report(o.report[0], col));
     nativeUpdate(r, nullptr, 0, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, o);
-    CHECK(o.count == 0 && nativeIdle(r) && dm.overloads == 0);
+    CHECK(o.count == 1 && r.ups == 3 && r.cancels == 1 && r.palms == 1 && nativeIdle(r) && dm.overloads == 0);
 }
 
 static void addBlobRadius(int16_t matrix[NVT_NODES], int centerRow, int centerCol, int peak, int radius)
@@ -1199,34 +1215,48 @@ static void testPalmDynamicDtAndHelpers()
     std::memcpy(mat, base, sizeof(mat));
     addBlobRadius(mat, 15, 25, 3500, 4);
     stepCore(mat, 8333, cols);
-    CHECK(router.palms == 1 && router.cancels == 1 && router.blocked);
+    CHECK(router.palms == 1 && router.cancels == 1 && nativeIdle(router));
     CHECK(cols.size() == 2);
     CHECK(cols[0].children.size() == 1 && (cols[0].children[0].mask & kMaskCancel) != 0);
     CHECK(cols[1].children.size() == 1 && !cols[1].children[0].touch);
 
-    // Palm stays resting -> blocked, zero new reports
+    // Palm stays resting -> zero new reports, and other contacts are NOT locked out
     cols.clear();
     for (int k = 0; k < 3; ++k) {
         std::memcpy(mat, base, sizeof(mat));
         addBlobRadius(mat, 15, 25, 3500, 4);
         stepCore(mat, 8333, cols);
     }
-    CHECK(cols.empty() && router.blocked);
+    CHECK(cols.empty() && nativeIdle(router));
 
-    // Palm lifts -> unblocked and idle, next finger tap succeeds
-    stepCore(base, 8333, cols);
-    CHECK(cols.empty() && !router.blocked && nativeIdle(router));
+    // Tap a second finger while palm stays resting -> succeeds cleanly
     for (int k = 0; k < 3; ++k) {
         std::memcpy(mat, base, sizeof(mat));
-        addFingerBlob(mat, 20, 35, 600);
+        addBlobRadius(mat, 15, 25, 3500, 4);
+        addFingerBlob(mat, 25, 40, 600);
         stepCore(mat, 8333, cols);
     }
-    CHECK(router.downs == 2 && !cols.empty());
-    // Lift finger cleanly (NVT_HOLD_FRAMES + 1)
+    CHECK(router.downs == 2 && !cols.empty() && !nativeIdle(router));
+    // Lift finger cleanly (NVT_HOLD_FRAMES + 1) while palm remains resting
     for (int k = 0; k <= NVT_HOLD_FRAMES; ++k) {
-        stepCore(base, 8333, cols);
+        std::memcpy(mat, base, sizeof(mat));
+        addBlobRadius(mat, 15, 25, 3500, 4);
+        stepCore(mat, 8333, cols);
     }
     CHECK(router.ups == 1 && router.cancels == 1 && nativeIdle(router));
+
+    // nvt_touch_clear_slots clears slots without dropping calibrated reference baseline
+    std::memcpy(mat, base, sizeof(mat));
+    addFingerBlob(mat, 20, 35, 600);
+    CHECK(nvt_touch_process_dt(core, mat, 4, 8333, contacts, NVT_SLOTS) == 0);
+    CHECK(core->slots[0].active == 1);
+    nvt_touch_clear_slots(core);
+    CHECK(core->have_reference == 1 && core->slots[0].active == 0);
+    for (int k = 0; k < 2; ++k) {
+        std::memcpy(mat, base, sizeof(mat));
+        addFingerBlob(mat, 20, 35, 600);
+        CHECK(nvt_touch_process_dt(core, mat, 4, 8333, contacts, NVT_SLOTS) == k);
+    }
 
     // Separate palm on empty screen -> zero touches; separate palm far from active finger -> finger stays active
     nvt_touch_reset(core);
@@ -1236,7 +1266,7 @@ static void testPalmDynamicDtAndHelpers()
     std::memcpy(mat, base, sizeof(mat));
     addBlobRadius(mat, 10, 10, 3500, 4);
     stepCore(mat, 8333, cols);
-    CHECK(cols.empty() && router.downs == 0 && !router.blocked && nativeIdle(router));
+    CHECK(cols.empty() && router.downs == 0 && nativeIdle(router));
 
     for (int k = 0; k < 3; ++k) {
         std::memcpy(mat, base, sizeof(mat));
@@ -1267,7 +1297,7 @@ static void testPalmDynamicDtAndHelpers()
     const int step60 = runStepDt(16667);
     CHECK(step240 > 0 && step120 > step240 && step60 > step120);
 
-    // 6c. RecoveryPolicy state machine & exponential backoff
+    // 6c. RecoveryPolicy state machine & exponential backoff (including pre-first-frame recovery)
     RecoveryPolicy rp;
     for (unsigned i = 0; i < RecoveryPolicy::kCancelErrorThreshold - 1; ++i) {
         rp.onPeekError();
@@ -1279,7 +1309,7 @@ static void testPalmDynamicDtAndHelpers()
     for (unsigned i = RecoveryPolicy::kCancelErrorThreshold; i < RecoveryPolicy::kRecoverErrorThreshold; ++i) {
         rp.onPeekError();
     }
-    CHECK(!rp.shouldRecover(5000, false));
+    CHECK(rp.shouldRecover(5000, false));
     CHECK(rp.shouldRecover(5000, true));
     rp.onRecoveryAttempt(5000);
     CHECK(rp.recoveryCount == 1 && !rp.shouldCancelTouches() && rp.backoffMs == 4000ULL);
@@ -1288,6 +1318,11 @@ static void testPalmDynamicDtAndHelpers()
     }
     CHECK(!rp.shouldRecover(8999, true));
     CHECK(rp.shouldRecover(9000, true));
+    CHECK(!rp.shouldRecover(9000, false));
+    for (unsigned i = RecoveryPolicy::kRecoverBadHdrThreshold; i < RecoveryPolicy::kPreFrameRecoverBadHdrThreshold; ++i) {
+        rp.onBadHeader();
+    }
+    CHECK(rp.shouldRecover(9000, false));
     rp.onRecoveryAttempt(9000);
     CHECK(rp.backoffMs == 8000ULL);
     rp.onValidFrame();

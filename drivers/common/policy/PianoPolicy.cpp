@@ -271,6 +271,7 @@ void PianoPolicy::refreshState()
 {
   const Inputs in = gather();
   setProperty("piano-policy-blanked", in.blanked ? 1u : 0u, 32);
+  (void)callDriver("MuyuThermal", "muyu-thermal-blank", in.blanked ? 1u : 0u, false);
   setProperty("piano-policy-keys", __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), 32);
   IOLockLock(gStatusLock);
   snprintf(gStatus, sizeof(gStatus),
@@ -319,6 +320,7 @@ bool PianoPolicy::start(IOService *provider)
   fSysctlRegistered = true;
 
   setProperty("piano-policy", gArgs.level, 32);
+  setProperty("piano-policy-powerkey", fConfig.powerKey ? 1u : 0u, 32);
   refreshState();
   registerService();
   piano_policy_stage = 2;

@@ -3,9 +3,10 @@
 // Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (package/PianoTouch/TouchNative.h)
 //
 // Native direct-touch slot router: maps tracked contacts onto the eight HID Finger collections of
-// TouchScreenHid.h (Contact Identifier = slot + 1), handles clean lifts, palm cancellation (Tip + Untouch
-// followed by release, blocked until every contact lifts), and recovery cancellation in landscape panel
-// axes (rotated by BackBoard via displayUUID).
+// TouchScreenHid.h (Contact Identifier = slot + 1), handles clean lifts, per-contact palm
+// cancellation (Tip + Untouch followed by release for any tracked finger that turned palm, while
+// unaffected fingers keep tracking), and recovery cancellation in landscape panel axes (rotated by
+// BackBoard via displayUUID).
 #ifndef MUYU_TOUCH_NATIVE_H
 #define MUYU_TOUCH_NATIVE_H
 
@@ -42,7 +43,6 @@ struct NativeNote {
 
 struct NativeRouter {
     NativeSlotRec slot[kScreenSlots];
-    bool blocked = false;        // after a palm cancel: nothing until every contact is up
     uint32_t reports = 0;
     uint32_t downs = 0;
     uint32_t ups = 0;
@@ -69,9 +69,6 @@ inline void nativeReset(NativeRouter &r)
 
 inline bool nativeIdle(const NativeRouter &r)
 {
-    if (r.blocked) {
-        return false;
-    }
     for (const NativeSlotRec &s : r.slot) {
         if (s.state == NativeSlotState::Touching) {
             return false;
@@ -141,40 +138,63 @@ inline void nativeCancel(NativeRouter &r, NativeOut &o)
 {
     o = NativeOut{};
     detail::nativeCancelAll(r, o);
-    r.blocked = false;
 }
 
 inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, int32_t panelW, int32_t panelH,
                          NativeOut &o)
 {
     o = NativeOut{};
-    // Slots a lift emptied on the previous frame are free from this frame on.
+    // Slots a lift or cancel emptied on the previous frame are free from this frame on.
     for (NativeSlotRec &k : r.slot) {
         if (k.state == NativeSlotState::Lifting) {
             k = NativeSlotRec{};
         }
     }
-    if (r.blocked) {
-        if (n == 0) {
-            r.blocked = false;
-        }
-        return;
-    }
-    // A followed finger that turned palm cancels every active touch until all contacts lift.
-    for (unsigned i = 0; i < n; ++i) {
-        if (!c[i].palm) {
+    // Per-contact palm cancellation: any followed finger that turned palm gets Tip + Untouch
+    // followed by release, while unaffected fingers stay down and keep tracking.
+    bool palmSlot[kScreenSlots] = {};
+    bool anyPalm = false;
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        const NativeSlotRec &k = r.slot[s];
+        if (k.state != NativeSlotState::Touching) {
             continue;
         }
-        for (const NativeSlotRec &k : r.slot) {
-            if (k.state == NativeSlotState::Touching && k.track == c[i].id) {
-                ++r.palms;
-                NativeSlotRec tmp = k;
-                detail::nativeNote(o, NativeNoteKind::Palm, static_cast<unsigned>(&k - r.slot), tmp);
-                detail::nativeCancelAll(r, o);
-                r.blocked = n > 0;
-                return;
+        for (unsigned i = 0; i < n; ++i) {
+            if (c[i].palm && c[i].id == k.track) {
+                palmSlot[s] = true;
+                anyPalm = true;
+                break;
             }
         }
+    }
+    if (anyPalm) {
+        ScreenSlot cancelFrame[kScreenSlots] = {};
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            const NativeSlotRec &k = r.slot[s];
+            if (k.state != NativeSlotState::Touching) {
+                continue;
+            }
+            if (palmSlot[s]) {
+                ++r.palms;
+                cancelFrame[s] = ScreenSlot{
+                    static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid | kSlotUntouch),
+                    static_cast<uint8_t>(s + 1),
+                    k.x,
+                    k.y,
+                };
+                detail::nativeNote(o, NativeNoteKind::Palm, s, k);
+                detail::nativeNote(o, NativeNoteKind::Cancel, s, k);
+            } else {
+                cancelFrame[s] = ScreenSlot{
+                    static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid),
+                    static_cast<uint8_t>(s + 1),
+                    k.x,
+                    k.y,
+                };
+            }
+        }
+        ++r.cancels;
+        detail::nativeEmit(r, o, cancelFrame);
     }
     auto pos = [&](const NativeContact &k, uint16_t &x, uint16_t &y) {
         x = screenScale(k.x, panelW);
@@ -185,6 +205,17 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
     for (unsigned s = 0; s < kScreenSlots; ++s) {
         NativeSlotRec &k = r.slot[s];
         if (k.state != NativeSlotState::Touching) {
+            continue;
+        }
+        if (palmSlot[s]) {
+            out[s] = ScreenSlot{
+                static_cast<uint8_t>(kSlotValid),
+                static_cast<uint8_t>(s + 1),
+                k.x,
+                k.y,
+            };
+            k.state = NativeSlotState::Lifting;
+            send = true;
             continue;
         }
         const NativeContact *found = nullptr;

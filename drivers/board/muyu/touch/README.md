@@ -30,13 +30,14 @@
 ## 核心实现与代码加固
 
 1. **原生 `IOHIDEventDriver` 集成与多显示联动**：[TouchScreenHid.h](TouchScreenHid.h) 保持字节级一致的 609 字节 HID 描述符，自动绑定非 `piano-dp-fake` 主屏 `NativeGopDisplay` 的 `IOMFBUUID` 为 `displayUUID`（`dispInt=1 builtIn=1 coll=1 usage=0xd/0x4`），并在触控按下时节流上报 `piano-perf-input` 辅助 GPU DCVS 升频。
-2. **显示休眠唤醒联动与无死锁设计**：监听 `NativeGopDisplay` 的 `piano-display-power` 属性变化；面板熄屏时通过 `powerLock` 挂起轮询线程，亮屏唤醒后自动触发总线/芯片状态重检与 `RecoveryPolicy` 退避恢复；拆分 `displayLock` 与 `powerLock` 彻底消除 `adoptDisplay()` 与 `displayInterestHandler()` 之间的 AB-BA 死锁。
-3. **THP 算法防误触与动态采样**：[NvtTouchCore.c](NvtTouchCore.c) 实现按真实帧间隔 `dt_us`（覆盖 60/120/240 Hz）自适应滤波、手掌接触即刻发射 `palm_events` 取消对应手指状态并确保取消事件优先于普通指针帧输出、`delta[]`/`label[]` 驻留 `struct nvt_touch_core` 以保障 XNU 内核栈安全。
-4. **严格编译零告警与并发防护**：[tools/build-support/drivers.py](../../../tools/build-support/drivers.py) 移除 `touch_driver()` 中所有 `-Wno-*` 抑制选项；`GccVoteGuard` 协调共享 GCC vote 寄存器，`MuyuTouchHID::workerEntry` 使用 `retain()`/`release()` 保障线程生命周期安全，所有 `copyProperty()` 返回对象按 `OSSafeReleaseNULL` 配对释放。
+2. **显示休眠唤醒联动与无死锁设计**：监听 `NativeGopDisplay` 的 `piano-display-power` 属性变化与 `MuyuTouchBlank` 息屏调用；面板熄屏时通过 `powerLock` 挂起轮询线程且仅清空追踪槽位（保留已校准基线避免亮屏盲等 72 帧），亮屏唤醒后自动触发总线/芯片状态重检与含首帧前退避在内的 `RecoveryPolicy` 恢复；拆分 `displayLock` 与 `powerLock` 彻底消除 `adoptDisplay()` 与 `displayInterestHandler()` 之间的 AB-BA 死锁，开机阶段支持最多 5 次退避重试 `bringUp()`。
+3. **THP 算法防误触与动态采样**：[NvtTouchCore.c](NvtTouchCore.c) 实现按真实帧间隔 `dt_us`（覆盖 60/120/240 Hz）自适应滤波、手掌接触即刻发射 `palm_events` 按路单独取消变掌触点（不锁死其他手指正常触控，并确保取消事件优先输出）、`delta[]`/`label[]` 驻留 `struct nvt_touch_core` 以保障 XNU 内核栈安全。
+4. **严格编译零告警与并发防护**：[tools/build-support/drivers.py](../../../../tools/build-support/drivers.py) 移除 `touch_driver()` 中所有 `-Wno-*` 抑制选项；`GccVoteGuard` 协调共享 GCC vote 寄存器，`MuyuTouchHID::workerEntry` 使用 `retain()`/`release()` 保障线程生命周期安全，所有 `copyProperty()` 返回对象按 `OSSafeReleaseNULL` 配对释放。
 
 ## 启动参数与遥测属性
 
 - `muyu-touch=0|1`（默认 `1`）：设为 `0` 禁用触控驱动发布与硬件访问。
+- `muyu-touch-irq=0|1`（默认 `0`）：默认使用 `2 ms / 6 ms` 自适应轮询；设为 `1` 可选启用 GPIO 54 边沿中断唤醒（最多等待 `50 ms`，带 `MissGuard` 自动回退）。
 - `muyu-touch-delay=S`（默认 `1`）：工作线程在 `openBus()` 前等待 `S` 秒。
 - `muyu-touch-rot=0..3`（默认 `0`）：输入坐标旋转模式（`0=0°`、`1=90°`、`2=180°`、`3=270°`）。
 - `muyu-touch-dl-hz=HZ`（默认 `4800000`）：覆盖固件下载阶段 SPI 时钟频率。

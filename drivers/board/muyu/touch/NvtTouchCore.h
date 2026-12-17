@@ -129,6 +129,7 @@ struct nvt_touch_core {
 #define NVT_FRAME_TYPE_DIFF     4u
 
 void nvt_touch_reset(struct nvt_touch_core *core);
+void nvt_touch_clear_slots(struct nvt_touch_core *core);
 // Feed one touch matrix (row-major, 40x60 int16). Returns the number of visible contacts written to
 // out[0..max) (-1 while the startup baseline is still being collected). frame_type 2 = baseline frame.
 // dt_us is the elapsed time in microseconds since the previous frame (0 defaults to 1000000 / NVT_FRAME_HZ).

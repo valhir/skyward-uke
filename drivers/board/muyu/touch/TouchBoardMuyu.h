@@ -87,6 +87,7 @@
 #define TM_TLMM_DT_BASE         0x0f000000ULL
 #define TM_TLMM_GIC_SPI         208u          // DT pinctrl interrupts = <0 0xd0 4>
 #define TM_GPIO_IRQ             54u           // DTBO: novatek,irq-gpio = <&tlmm 0x36 0x2001>
+#define TM_PIN_IRQ_CTL          0u            // GPIO func 0, input (OE=0), no-pull
 #define TM_TOUCH_NODES_X        60u           // Novatek NT36532E 60x40 node matrix
 #define TM_TOUCH_NODES_Y        40u
 

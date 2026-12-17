@@ -70,15 +70,17 @@ static void testPowerKeyLevelsAndGuards()
     assert(e.powerKey(in, 200u, out, &why) == Key::passThrough && out.n == 0u);
   }
 
-  // Long press (>= 1500 ms) always passes through to macOS.
+  // Long press (>= 600 ms) always passes through to macOS.
   {
     Config c{};
     c.act = true;
     Engine e(c);
     Actions out;
     const char *why = "";
+    assert(e.powerKey(in, 599u, out, &why) == Key::blankDisplay);
+    in.blanked = false;
+    assert(e.powerKey(in, 600u, out, &why) == Key::passThrough && out.n == 0u);
     assert(e.powerKey(in, 1500u, out, &why) == Key::passThrough && out.n == 0u);
-    assert(e.powerKey(in, 2500u, out, &why) == Key::passThrough && out.n == 0u);
   }
 }
 

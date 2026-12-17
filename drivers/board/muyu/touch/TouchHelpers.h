@@ -88,6 +88,7 @@ struct RecoveryPolicy {
     static constexpr unsigned kCancelBadHdrThreshold = 5u;
     static constexpr unsigned kRecoverErrorThreshold = 50u;
     static constexpr unsigned kRecoverBadHdrThreshold = 150u;
+    static constexpr unsigned kPreFrameRecoverBadHdrThreshold = 1500u;
     static constexpr uint64_t kBaseBackoffMs = 2000ULL;
     static constexpr uint64_t kMaxBackoffMs = 16000ULL;
 
@@ -119,12 +120,10 @@ struct RecoveryPolicy {
         return consecutiveErrors >= kCancelErrorThreshold || consecutiveBadHdr >= kCancelBadHdrThreshold;
     }
 
-    bool shouldRecover(uint64_t nowMs, bool hadValidFrames) const
+    bool shouldRecover(uint64_t nowMs, bool hadValidFrames = true) const
     {
-        if (!hadValidFrames) {
-            return false;
-        }
-        if (consecutiveErrors < kRecoverErrorThreshold && consecutiveBadHdr < kRecoverBadHdrThreshold) {
+        const unsigned badHdrLimit = hadValidFrames ? kRecoverBadHdrThreshold : kPreFrameRecoverBadHdrThreshold;
+        if (consecutiveErrors < kRecoverErrorThreshold && consecutiveBadHdr < badHdrLimit) {
             return false;
         }
         return lastRecoveryMs == 0 || (nowMs - lastRecoveryMs) >= backoffMs;

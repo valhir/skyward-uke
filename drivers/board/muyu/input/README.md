@@ -16,7 +16,7 @@
 
 - 发布纯 **Consumer Control (`0x0C / 0x01`)** `IOHIDDevice`（VID `0x1af4`、PID `0x5042`、`Built-In = true`），由内核自带 `IOHIDEventDriver` 匹配。
 - 1 字节无 Report ID 报告，不包含 Keyboard Collection（避免触发 Keyboard Setup Assistant）：
-  - bit 0：`Power (0x30)`（无 `PianoPolicy` 时直通 macOS；预留 `PianoPolicy` 1.5 s 短/长按钩子）
+  - bit 0：`Power (0x30)`（无主动 `PianoPolicy` 时直通 macOS；启用时 600 ms 短/长按分界，且自动抑制与音量键同时按下的短按误触）
   - bit 1：`Volume Increment (0xE9)`
   - bit 2：`Volume Decrement (0xEA)`
   - bits 3..7：常量填充
@@ -26,10 +26,10 @@
 默认启用（`piano-input=1`）；如需关闭或开启详细调试日志可通过 boot-arg 覆盖：
 
 - `piano-input=0`：禁用（`probe()` 返回 `nullptr`）
-- `piano-input=1`（默认）：发布 `Muyu Buttons` HID 设备并启动自适应轮询（活跃及释放后 1 s 内 10 ms，空闲 40 ms，32 ms 消抖）
+- `piano-input=1`（默认）：发布 `Muyu Buttons` HID 设备并启动自适应轮询（活跃及释放后 1 s 内 10 ms，空闲 25 ms，逐键独立 20 ms 消抖）
 - `piano-input=2`：同上，并记录每次防抖按键边沿、原始 `PON [10]` / `GPIO6 [10]` 寄存器及 `handleReport` 返回码
 - `piano-input-mask=N`：上报掩码（bit 0 = Power，bit 1 = Vol+，bit 2 = Vol-，默认 `7`）
-- `piano-input-idle=MS`：空闲轮询周期（默认 `40` ms，上限 `200` ms，`<= 10` 关闭自适应退避）
+- `piano-input-idle=MS`：空闲轮询周期（默认 `25` ms，上限 `200` ms，`<= 10` 关闭自适应退避）
 - `piano-input-dark=MS`：监听 `NativeGopDisplay` 的 `piano-display-power`，灭屏时拉伸空闲轮询周期（默认 `0`，上限 `200` ms）
 - `piano-wake-log=S`：休眠唤醒/轮询统计日志周期（秒，默认 `60`，`0` 关闭）
 

@@ -3,7 +3,7 @@
 //   power  PMK8550 PON (SID 0 0x1300, PPID 0x013), INT_RT_STS 0x10 bit 7 (0x80, KPDPWR, active high)
 //   vol-   PMK8550 PON (SID 0 0x1300, PPID 0x013), INT_RT_STS 0x10 bit 6 (0x40, RESIN, active high)
 //   vol+   PMXR2230@1 GPIO6 (SID 1 0x8D00, PPID 0x18D), INT_RT_STS 0x10 bit 0 (0x01, active low)
-// Read-only adaptive polling: 10 ms while busy or for 1 s after activity, piano-input-idle (default 40 ms) otherwise.
+// Read-only adaptive polling: 10 ms while busy or for 1 s after activity, piano-input-idle (default 25 ms) otherwise.
 #ifndef MUYU_INPUT_BUTTONS_H
 #define MUYU_INPUT_BUTTONS_H
 #include <stdint.h>
@@ -33,12 +33,15 @@ constexpr uint8_t kGpioVolUpBit = 0x01u;
 constexpr uint8_t kGpioVolDownBit = 0x00u;
 #endif
 constexpr bool kNeedsGpio = (kGpioVolUpBit != 0u || kGpioVolDownBit != 0u);
+constexpr uint8_t kPonKeysMask = uint8_t((kPonPowerBit ? kKeyPower : 0u) | (kPonVolUpBit ? kKeyVolumeUp : 0u) |
+                                         (kPonVolDownBit ? kKeyVolumeDown : 0u));
+constexpr uint8_t kGpioKeysMask = uint8_t((kGpioVolUpBit ? kKeyVolumeUp : 0u) | (kGpioVolDownBit ? kKeyVolumeDown : 0u));
 
 constexpr uint8_t kRegType = 0x04u, kRegSubtype = 0x05u, kRegRtStatus = 0x10u, kRegGpioMode = 0x40u, kRegGpioEnable = 0x46u;
 constexpr uint8_t kRegIntSetType = 0x11u, kRegIntPolarityHigh = 0x12u, kRegIntPolarityLow = 0x13u, kRegIntEnable = 0x15u,
                   kRegIntLatched = 0x18u, kRegIntPending = 0x19u;
-constexpr uint32_t kPollMs = 10u, kDebounceMs = 32u;
-constexpr uint32_t kIdlePollMs = 40u, kActiveHoldMs = 1000u, kIdlePollMaxMs = 200u;
+constexpr uint32_t kPollMs = 10u, kDebounceMs = 20u;
+constexpr uint32_t kIdlePollMs = 25u, kActiveHoldMs = 1000u, kIdlePollMaxMs = 200u;
 
 // Decode PON INT_RT_STS (active high) and PMIC GPIO INT_RT_STS (active low) into HidReports.h kKey* bits.
 inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
@@ -55,29 +58,47 @@ inline uint8_t decodeKeys(uint8_t pon, uint8_t gpio)
   return uint8_t(power | volUp | volDown);
 }
 
-// A key changes state only after remaining stable for kDebounceMs. An invalid sample counts as all keys up so a
-// sustained SPMI fault releases stuck keys. A key already held at start (or after wake) is armed only once seen up.
+// Each key is debounced independently over kDebounceMs so noise or changes on one key never reset another key's
+// timer. An unreadable PMIC channel counts only that PMIC's keys as up without disturbing the other PMIC. A key held
+// at start (or after wake) is armed only once seen up.
 struct Debounce {
-  uint8_t candidate = 0, stable = 0, armed = 0;
-  bool primed = false, settled = false;
-  uint64_t since = 0;
+  static constexpr unsigned kCount = 3u;
+  bool candidate[kCount]{};
+  bool stable[kCount]{};
+  bool primed[kCount]{};
+  bool settled[kCount]{};
+  bool armed[kCount]{};
+  uint64_t since[kCount]{};
 
-  uint8_t update(bool valid, uint8_t keys, uint64_t ms)
+  uint8_t updateMasked(uint8_t validMask, uint8_t keys, uint64_t ms)
   {
-    keys = valid ? uint8_t(keys & kKeysAll) : 0u;
-    if (!primed || keys != candidate || ms < since) {
-      candidate = keys;
-      since = ms;
-      primed = true;
-    } else if (ms - since >= kDebounceMs) {
-      stable = candidate;
-      settled = true;
+    uint8_t out = 0u;
+    for (unsigned i = 0u; i < kCount; ++i) {
+      const uint8_t mask = uint8_t(1u << i);
+      const bool k = (validMask & mask) != 0u && (keys & mask) != 0u;
+      if (!primed[i] || k != candidate[i] || ms < since[i]) {
+        candidate[i] = k;
+        since[i] = ms;
+        primed[i] = true;
+      } else if (ms - since[i] >= kDebounceMs) {
+        stable[i] = candidate[i];
+        settled[i] = true;
+      }
+      if (settled[i] && !stable[i]) armed[i] = true;
+      if (stable[i] && armed[i]) out = uint8_t(out | mask);
     }
-    if (settled) armed |= uint8_t(~stable & kKeysAll);
-    return uint8_t(stable & armed);
+    return out;
   }
 
-  bool busy() const { return candidate != 0u || stable != 0u || !settled; }
+  uint8_t update(bool valid, uint8_t keys, uint64_t ms) { return updateMasked(valid ? kKeysAll : 0u, keys, ms); }
+
+  bool busy() const
+  {
+    for (unsigned i = 0u; i < kCount; ++i) {
+      if (candidate[i] || stable[i] || !settled[i]) return true;
+    }
+    return false;
+  }
 };
 
 struct PollPlan {

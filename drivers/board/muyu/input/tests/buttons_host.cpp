@@ -4,9 +4,9 @@
 //   - SPMI Arbiter v7 mock (EE 0 selection, read-only guarantee, error/denied, timeout + 5 ms drain, non-v7 rejection)
 //   - host-side PianoSpmiLock acquisition, release, nesting, and multi-thread contention counting
 //   - decodeKeys (all 8 key combinations, active-high PON, active-low PMXR2230 GPIO6, unrelated bits ignored)
-//   - Debounce (32 ms press/release, 20 ms bounce, held-at-start arming, read-error release, timestamp backstep guard)
+//   - Debounce (20 ms per-key press/release, independent timers, held-at-start arming, per-PMIC fault release)
 //   - PollPlan & darkPeriod adaptive polling and display-off stretching
-//   - PowerKey state machine (pass-through, PianoPolicy taken/not-taken, 1500 ms threshold, mask, wake reset)
+//   - PowerKey state machine (pass-through, PianoPolicy taken/not-taken, 600 ms threshold, combo suppression, wake reset)
 //   - HID 1.11 Consumer Control report descriptor parser (no Report ID, no Keyboard usage)
 #include "SpmiObserver.h"
 #include "Buttons.h"
@@ -234,60 +234,73 @@ static void testDecode()
 
 static void testDebounce()
 {
-  {  // 32 ms press/release; 20 ms bounce ignored
+  {  // 20 ms press/release; 10 ms release bounce ignored
     Debounce d;
     uint64_t t = 0u;
     for (; t < 100u; t += kPollMs) CHECK(d.update(true, 0u, t) == 0u);
-    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);
+    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);            // 0 ms
     t += kPollMs;
-    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);
+    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);            // 10 ms < 20 ms
     t += kPollMs;
-    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);
+    CHECK(d.update(true, kKeyVolumeUp, t) == kKeyVolumeUp);  // 20 ms
     t += kPollMs;
-    CHECK(d.update(true, kKeyVolumeUp, t) == 0u);  // 30 ms
+    CHECK(d.update(true, 0u, t) == kKeyVolumeUp);            // 10 ms release bounce
     t += kPollMs;
-    CHECK(d.update(true, kKeyVolumeUp, t) == kKeyVolumeUp);  // 40 ms
+    CHECK(d.update(true, kKeyVolumeUp, t) == kKeyVolumeUp);  // bounce recovered
     t += kPollMs;
-    CHECK(d.update(true, 0u, t) == kKeyVolumeUp);
+    CHECK(d.update(true, 0u, t) == kKeyVolumeUp);            // release 0 ms
     t += kPollMs;
-    CHECK(d.update(true, 0u, t) == kKeyVolumeUp);
+    CHECK(d.update(true, 0u, t) == kKeyVolumeUp);            // release 10 ms
     t += kPollMs;
-    CHECK(d.update(true, kKeyVolumeUp, t) == kKeyVolumeUp);
-    for (unsigned i = 0u; i < 4u; ++i) CHECK(d.update(true, 0u, t += kPollMs) == kKeyVolumeUp);
-    CHECK(d.update(true, 0u, t += kPollMs) == 0u);
+    CHECK(d.update(true, 0u, t) == 0u);                      // release 20 ms
   }
   {  // key held at start is ignored until seen released once
     Debounce d;
     uint64_t t = 1000u;
     for (unsigned i = 0u; i < 20u; ++i, t += kPollMs) CHECK(d.update(true, kKeyPower, t) == 0u);
-    for (unsigned i = 0u; i < 6u; ++i, t += kPollMs) CHECK(d.update(true, 0u, t) == 0u);
+    for (unsigned i = 0u; i < 4u; ++i, t += kPollMs) CHECK(d.update(true, 0u, t) == 0u);
     uint8_t got = 0u;
-    for (unsigned i = 0u; i < 6u; ++i, t += kPollMs) got = d.update(true, kKeyPower, t);
+    for (unsigned i = 0u; i < 4u; ++i, t += kPollMs) got = d.update(true, kKeyPower, t);
     CHECK(got == kKeyPower);
   }
   {  // sustained read error releases held keys; short error keeps state
     Debounce d;
     uint64_t t = 0u;
     for (unsigned i = 0u; i < 10u; ++i, t += kPollMs) d.update(true, 0u, t);
-    for (unsigned i = 0u; i < 6u; ++i, t += kPollMs) d.update(true, kKeyVolumeDown, t);
+    for (unsigned i = 0u; i < 4u; ++i, t += kPollMs) d.update(true, kKeyVolumeDown, t);
     CHECK(d.update(true, kKeyVolumeDown, t) == kKeyVolumeDown);
     t += kPollMs;
     CHECK(d.update(false, 0u, t) == kKeyVolumeDown);
     t += kPollMs;
     CHECK(d.update(true, kKeyVolumeDown, t) == kKeyVolumeDown);
     uint8_t got = kKeyVolumeDown;
-    for (unsigned i = 0u; i < 6u; ++i) got = d.update(false, kKeyVolumeDown, t += kPollMs);
+    for (unsigned i = 0u; i < 4u; ++i) got = d.update(false, kKeyVolumeDown, t += kPollMs);
     CHECK(got == 0u);
+  }
+  {  // per-key independence & independent PMIC failure: Vol- bounce never resets Power; GPIO failure never drops PON
+    Debounce d;
+    uint64_t t = 0u;
+    for (; t < 100u; t += kPollMs) d.update(true, 0u, t);
+    CHECK(d.update(true, kKeyPower, t) == 0u);                           // Power since=100
+    t += kPollMs;
+    CHECK(d.update(true, kKeyPower | kKeyVolumeDown, t) == 0u);          // Power 10ms, Vol- since=110
+    t += kPollMs;
+    CHECK(d.update(true, kKeyPower, t) == kKeyPower);                    // Power 20ms fires even as Vol- bounced
+    for (unsigned i = 0u; i < 4u; ++i) d.update(true, kKeyPower | kKeyVolumeUp, t += kPollMs);
+    CHECK(d.update(true, kKeyPower | kKeyVolumeUp, t) == (kKeyPower | kKeyVolumeUp));
+    uint8_t got = 0u;
+    for (unsigned i = 0u; i < 4u; ++i) got = d.updateMasked(kPonKeysMask, kKeyPower, t += kPollMs);
+    CHECK(got == kKeyPower);
   }
   {  // timestamp backstep resets debounce window safely without underflow
     Debounce d;
     uint64_t t = 500u;
-    for (unsigned i = 0u; i < 6u; ++i, t += kPollMs) d.update(true, 0u, t);
+    for (unsigned i = 0u; i < 4u; ++i, t += kPollMs) d.update(true, 0u, t);
     CHECK(d.update(true, kKeyPower, 600u) == 0u);
-    CHECK(d.update(true, kKeyPower, 620u) == 0u);
+    CHECK(d.update(true, kKeyPower, 610u) == 0u);
     CHECK(d.update(true, kKeyPower, 590u) == 0u);  // backstep (< 600) resets since=590
-    CHECK(d.update(true, kKeyPower, 621u) == 0u);  // 31 ms < 32 ms
-    CHECK(d.update(true, kKeyPower, 622u) == kKeyPower);
+    CHECK(d.update(true, kKeyPower, 609u) == 0u);  // 19 ms < 20 ms
+    CHECK(d.update(true, kKeyPower, 610u) == kKeyPower);
   }
 }
 
@@ -339,25 +352,25 @@ static void testDarkPolling()
 
 static void testAdaptivePolling()
 {
-  CHECK(!PollPlan(0u).adaptive() && !PollPlan(10u).adaptive() && PollPlan(40u).adaptive());
+  CHECK(!PollPlan(0u).adaptive() && !PollPlan(10u).adaptive() && PollPlan(25u).adaptive());
   CHECK(PollPlan(5000u).backoff.idleMs == kIdlePollMaxMs);
   {
-    const PressRun r = runPress(0u, 10000u, 60u);
+    const PressRun r = runPress(0u, 10000u, 50u);
     CHECK(r.reported && r.released && r.idleSecondSamples == 100u);
   }
-  for (uint64_t phase = 0u; phase < 40u; ++phase) {
-    for (uint64_t length : {82ull, 100ull, 150ull, 400ull, 2000ull}) {
+  for (uint64_t phase = 0u; phase < 25u; ++phase) {
+    for (uint64_t length : {55ull, 75ull, 100ull, 300ull, 1000ull}) {
       const PressRun r = runPress(kIdlePollMs, 10000u + phase, length);
       CHECK(r.reported && r.released);
       CHECK(r.reportedAfter <= kIdlePollMs + kDebounceMs + kPollMs);
-      CHECK(r.idleSecondSamples >= 24u && r.idleSecondSamples <= 26u);
+      CHECK(r.idleSecondSamples >= 39u && r.idleSecondSamples <= 41u);
     }
-    const PressRun power = runPress(kIdlePollMs, 20000u + phase, 120u, kKeyPower);
+    const PressRun power = runPress(kIdlePollMs, 20000u + phase, 100u, kKeyPower);
     CHECK(power.reported && power.released);
   }
   {
-    CHECK(!runPress(0u, 10000u, 30u).reported);
-    CHECK(!runPress(kIdlePollMs, 10003u, 30u).reported);
+    CHECK(!runPress(0u, 10000u, 15u).reported);
+    CHECK(!runPress(kIdlePollMs, 10003u, 15u).reported);
   }
   {
     PollPlan plan(kIdlePollMs);
@@ -403,9 +416,10 @@ struct KeyRun {
   {
     const uint8_t down = d.update(true, raw, t);
     const bool power = (down & kKeyPower) != 0u;
+    const bool otherKeys = (down & uint8_t(~kKeyPower & kKeysAll)) != 0u;
     const bool hold = k.starts(power) && (mask & kKeyPower) && policyThere;
     uint32_t held = 0u;
-    const PowerStep step = k.update(power, hold, t, &held);
+    const PowerStep step = k.update(power, hold, t, &held, otherKeys);
     const uint8_t report = k.report(down, mask);
     if (step == PowerStep::ask) {
       asks.push_back({t, held});
@@ -456,31 +470,38 @@ static void testPowerKey()
     CHECK(r.reports.size() == 2u && r.reports[0].second == kKeyPower && r.reports[1].second == 0u &&
           r.reports[0].first == r.asks[0].at && r.reports[1].first == r.asks[0].at);
   }
-  {  // long press (>= 1500 ms)
+  {  // long press (>= 600 ms)
     KeyRun r;
-    r.press(1000u, 2500u, 5000u);
+    r.press(1000u, 1000u, 3500u);
     CHECK(r.asks.empty());
     CHECK(r.reports.size() == 2u && r.reports[0].second == kKeyPower && r.reports[1].second == 0u);
     const uint64_t pressed = r.reports[0].first - kLongPressMs;
     CHECK(pressed >= 1000u + kDebounceMs && pressed <= 1000u + kDebounceMs + kPollMs);
-    CHECK(r.reports[1].first >= 3500u + kDebounceMs && r.reports[1].first <= 3500u + kDebounceMs + kPollMs);
+    CHECK(r.reports[1].first >= 2000u + kDebounceMs && r.reports[1].first <= 2000u + kDebounceMs + kPollMs);
     CHECK(r.k.longPresses() == 1u && r.k.shortPresses() == 0u);
   }
-  {  // exact 1500 ms threshold
+  {  // exact 600 ms threshold
     KeyRun s;
-    s.press(1000u, 1490u, 4000u);
-    CHECK(s.asks.size() == 1u && s.asks[0].heldMs == 1490u && s.reports.empty());
+    s.press(1000u, 590u, 2500u);
+    CHECK(s.asks.size() == 1u && s.asks[0].heldMs == 590u && s.reports.empty());
     KeyRun l;
-    l.press(1000u, 1510u, 4000u);
+    l.press(1000u, 610u, 2500u);
     CHECK(l.asks.empty() && l.reports.size() == 2u);
   }
-  {  // concurrent volume keys stay reported while power key is held back
+  {  // concurrent volume keys stay reported, and short combo with Power suppresses accidental short-press ask
     KeyRun r;
     for (uint64_t t = 0u; t < 4000u; t += kPollMs) {
       r.sample(uint8_t(((t >= 500u && t < 3000u) ? kKeyVolumeUp : 0u) | ((t >= 1000u && t < 1400u) ? kKeyPower : 0u)), t);
     }
-    CHECK(r.asks.size() == 1u);
+    CHECK(r.asks.empty() && r.k.comboSuppressed() == 1u);
     CHECK(r.reports.size() == 2u && r.reports[0].second == kKeyVolumeUp && r.reports[1].second == 0u);
+  }
+  {  // holding combo >= 600 ms still falls through to macOS long-press Power
+    KeyRun r;
+    for (uint64_t t = 0u; t < 3500u; t += kPollMs) {
+      r.sample(uint8_t(((t >= 500u && t < 1500u) ? kKeyVolumeDown : 0u) | ((t >= 1000u && t < 2000u) ? kKeyPower : 0u)), t);
+    }
+    CHECK(r.asks.empty() && r.k.longPresses() == 1u && r.k.comboSuppressed() == 0u);
   }
   {  // masked power key
     KeyRun r;

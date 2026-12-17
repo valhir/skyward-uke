@@ -9,7 +9,7 @@
 //   piano-input=1        publish the buttons HID device and poll (default)
 //   piano-input=2        the same, and log every debounced key edge and HID report
 //   piano-input-mask=N   bitmask of keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7)
-//   piano-input-idle=MS  poll period in ms while idle (default 40; 0/<=10: 10 ms always; capped at 200)
+//   piano-input-idle=MS  poll period in ms while idle (default 25; 0/<=10: 10 ms always; capped at 200)
 //   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 0, <= 200)
 //   piano-wake-log=S     periodic wakeup summary period in seconds (default 60, 0 disables)
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -17,6 +17,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
+#include <PianoPerfInput.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <LogLine.h>
@@ -162,7 +163,9 @@ class PianoInput : public IOService {
   uint64_t fSamples = 0, fStartMs = 0;
   uint32_t fReadErrors = 0, fEdges = 0, fReports = 0, fSendErrors = 0;
   PowerKey fPower;
+  pianoperf::InputNotifier fPerf;
   IOService *fPolicy = nullptr;
+  bool fPolicyActive = false;
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
   IOLock *fLock = nullptr;
   bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
@@ -222,7 +225,7 @@ bool PianoInput::start(IOService *provider)
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
   setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
   note("power key: %s; system sleep: the poll thread parks while suspended (power tree joined: %#x)",
-       gArgs.mask & kKeyPower ? "pass-through when PianoPolicy absent (else held up to 1.5 s)"
+       gArgs.mask & kKeyPower ? "pass-through when acting PianoPolicy absent (else held up to 600 ms)"
                               : "masked (piano-input-mask): neither macOS nor PianoPolicy gets it",
        pianopower::join(this));
   return true;
@@ -417,24 +420,31 @@ void PianoInput::pollThread(void *self, wait_result_t)
 void PianoInput::poll()
 {
   uint8_t pon = 0, gpio = 0xffu;
-  uint32_t status = 0;
-  ReadResult result = spmiRead8(gIo, fPonApid, kRegRtStatus, &pon, &status);
-  const char *which = "PON";
-  if (result == ReadResult::ok && kNeedsGpio) {
-    result = spmiRead8(gIo, fGpioApid, kRegRtStatus, &gpio, &status);
-    which = "GPIO6";
+  uint32_t ponStatus = 0, gpioStatus = 0;
+  const ReadResult ponRes = spmiRead8(gIo, fPonApid, kRegRtStatus, &pon, &ponStatus);
+  const bool ponOk = ponRes == ReadResult::ok;
+  if (ponOk) {
+    fPon = pon;
+  } else if (++fReadErrors <= 5u || fReadErrors % 1000u == 0u) {
+    note("read error %u: PON %s (status %08x); PON keys counted as up", fReadErrors, resultName(ponRes), ponStatus);
   }
-  const bool valid = result == ReadResult::ok;
+  bool gpioOk = !kNeedsGpio;
+  if (kNeedsGpio) {
+    const ReadResult gpioRes = spmiRead8(gIo, fGpioApid, kRegRtStatus, &gpio, &gpioStatus);
+    gpioOk = gpioRes == ReadResult::ok;
+    if (gpioOk) {
+      fGpio = gpio;
+    } else if (++fReadErrors <= 5u || fReadErrors % 1000u == 0u) {
+      note("read error %u: GPIO6 %s (status %08x); GPIO6 keys counted as up", fReadErrors, resultName(gpioRes), gpioStatus);
+    }
+  }
   const uint64_t now = nowMs();
   ++fSamples;
-  if (valid) {
-    fPon = pon;
-    fGpio = gpio;
-  } else if (++fReadErrors <= 5u || fReadErrors % 1000u == 0u) {
-    note("read error %u: %s %s (status %08x); counted as all keys up", fReadErrors, which, resultName(result), status);
-  }
-  const uint8_t down = fFilter.update(valid, valid ? decodeKeys(pon, gpio) : 0u, now);
+  const uint8_t validMask = uint8_t((ponOk ? kPonKeysMask : 0u) | (gpioOk ? kGpioKeysMask : 0u));
+  const uint8_t rawKeys = decodeKeys(ponOk ? pon : 0u, gpioOk ? gpio : 0xffu);
+  const uint8_t down = fFilter.updateMasked(validMask, rawKeys, now);
   if (const uint8_t changed = down ^ fDown) {
+    if (changed & down & gArgs.mask) fPerf.notify(pianoperf::kButtons);
     fDown = down;
     for (uint8_t bit = 1u; bit & kKeysAll; bit = uint8_t(bit << 1)) {
       if (!(changed & bit)) continue;
@@ -445,26 +455,41 @@ void PianoInput::poll()
     }
   }
   const bool power = (down & kKeyPower) != 0u;
-  const bool hold = fPower.starts(power) && (gArgs.mask & kKeyPower) && policy();
+  const bool otherKeys = (down & uint8_t(~kKeyPower & kKeysAll)) != 0u;
+  const bool hold = fPower.starts(power) && (gArgs.mask & kKeyPower) && policy() != nullptr;
   uint32_t heldMs = 0;
   const uint32_t longs = fPower.longPresses();
-  const PowerStep step = fPower.update(power, hold, now, &heldMs);
+  const uint32_t combos = fPower.comboSuppressed();
+  const PowerStep step = fPower.update(power, hold, now, &heldMs, otherKeys);
   const uint8_t report = fPower.report(down, uint8_t(gArgs.mask));
   if (step == PowerStep::ask)
     askPolicy(heldMs, report);
   else if (fPower.longPresses() != longs)
     note("power key: held %u ms: a long press, macOS's (HID Power usage down now, up at the release)", kLongPressMs);
+  else if (fPower.comboSuppressed() != combos && gArgs.level >= 2u)
+    note("power key: combo press released; skipped short-press policy");
   if (report != fSent) send(report);
 }
 
 IOService *PianoInput::policy()
 {
-  if (fPolicy) return fPolicy;
-  OSDictionary *match = IOService::serviceMatching("PianoPolicy");
-  fPolicy = match ? IOService::copyMatchingService(match) : nullptr;
-  OSSafeReleaseNULL(match);
-  if (fPolicy) note("power key: PianoPolicy found: a press under %u ms is asked of it on the release", kLongPressMs);
-  return fPolicy;
+  if (!fPolicy) {
+    OSDictionary *match = IOService::serviceMatching("PianoPolicy");
+    fPolicy = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (fPolicy) {
+      OSObject *lvlObj = fPolicy->copyProperty("piano-policy");
+      OSObject *pkObj = fPolicy->copyProperty("piano-policy-powerkey");
+      const uint32_t lvl = OSDynamicCast(OSNumber, lvlObj) ? static_cast<OSNumber *>(lvlObj)->unsigned32BitValue() : 2u;
+      const uint32_t pk = OSDynamicCast(OSNumber, pkObj) ? static_cast<OSNumber *>(pkObj)->unsigned32BitValue() : 1u;
+      OSSafeReleaseNULL(lvlObj);
+      OSSafeReleaseNULL(pkObj);
+      fPolicyActive = (lvl >= 2u && pk != 0u);
+      note("power key: PianoPolicy found (%s): %s", fPolicyActive ? "acting" : "passive",
+           fPolicyActive ? "presses under 600 ms are asked of it on release" : "power key passed directly to macOS");
+    }
+  }
+  return fPolicyActive ? fPolicy : nullptr;
 }
 
 void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
@@ -481,6 +506,7 @@ void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
   ++fPolicyPassed;
   note("power key: short press %u ms: macOS's (HID Power usage)", heldMs);
   send(uint8_t(report | kKeyPower));
+  IOSleep(20);
   send(report);
 }
 

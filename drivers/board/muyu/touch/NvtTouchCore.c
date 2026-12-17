@@ -84,6 +84,11 @@ void nvt_touch_reset(struct nvt_touch_core *core)
     memset(core, 0, sizeof(*core));
 }
 
+void nvt_touch_clear_slots(struct nvt_touch_core *core)
+{
+    memset(core->slots, 0, sizeof(core->slots));
+}
+
 // The lowest identifier no active slot holds, 1..NVT_SLOTS. The identifier is the contact's path index
 // upstream, and backboardd drops every path whose index reaches its path limit (int-267: after about
 // 33 strokes no touch reached SpringBoard), so identifiers are reused once their finger is up instead of
@@ -669,7 +674,6 @@ static int is_supported_frame_type(unsigned frame_type)
 
 static int collect_output(const struct nvt_touch_core *core, const struct nvt_contact *found, int nfound,
                           const struct nvt_contact *palm_events, int npalm_events,
-                          const struct palm_blob *palms, int npalms,
                           struct nvt_contact *out, int max)
 {
     int count = 0;
@@ -693,16 +697,6 @@ static int collect_output(const struct nvt_touch_core *core, const struct nvt_co
         out[count].y = slot->ry;
         out[count].peak = 0;
         out[count].area = 0;
-        out[count].weight = 0;
-        ++count;
-    }
-    for (int p = 0; p < npalms && count < max; ++p) {
-        out[count].slot = -1;
-        out[count].tracking_id = 0;
-        out[count].x = palms[p].x;
-        out[count].y = palms[p].y;
-        out[count].peak = 0;
-        out[count].area = palms[p].area;
         out[count].weight = 0;
         ++count;
     }
@@ -745,7 +739,7 @@ int nvt_touch_process_dt(struct nvt_touch_core *core, const int16_t *matrix, uns
     struct nvt_contact palm_events[NVT_SLOTS];
     int npalm_events = 0;
     update_slots(core, found, nfound, palms, npalms, clamp_dt_us(dt_us), palm_events, &npalm_events);
-    return collect_output(core, found, nfound, palm_events, npalm_events, palms, npalms, out, max);
+    return collect_output(core, found, nfound, palm_events, npalm_events, out, max);
 }
 
 int nvt_touch_process(struct nvt_touch_core *core, const int16_t *matrix, unsigned frame_type,

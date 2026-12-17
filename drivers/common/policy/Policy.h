@@ -14,7 +14,7 @@ enum class Key : uint8_t { passThrough, sleep, wakeDisplay, blankDisplay, unblan
 
 constexpr uint32_t kWakePowerKey = 1u;
 constexpr uint32_t kSleepNow = 1u << 0;
-constexpr uint32_t kLongPressMs = 1500u;
+constexpr uint32_t kLongPressMs = 600u;
 
 struct Config {
   bool act = false;             // piano-policy=2 (1: log decisions only)
