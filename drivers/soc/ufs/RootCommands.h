@@ -189,6 +189,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   gRootDiagnostic.sense = 0;
   uint8_t *utrd = slot.utrd;
   uint64_t ucdPhys = slot.ucdPhys;
+  if (!utrd || !ucdPhys) return kIOReturnBadArgument;
   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
   for (unsigned index = 0; index < 8; index++) {
     words[index] = 0;
@@ -216,7 +217,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
+  cacheCivac (slot.utrd, 32);
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (dataBytes && !dataSynced) {
     const uint64_t cleanStart = hostPerfNow ();

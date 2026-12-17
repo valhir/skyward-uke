@@ -854,13 +854,17 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
   if (!listVirt) { list->release (); return; }
   for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  __asm__ volatile ("dsb sy" ::: "memory");
+  cacheCivac (listVirt, 4096);
+  const IOOptionBits listCache = map->getMapOptions () & kIOMapCacheMask;
+  const bool listUncached = (listCache == kIOMapWriteCombineCache || listCache == kIOMapInhibitCache);
   gListDma = list; gListMap = map; gUtrlPhys = listPhys;
   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  gListUncached = listUncached;
+  IOLog ("NativeUfs: UTRL upgrade phys=%llx cache=%#x uncached=%d\n", (unsigned long long) listPhys,
+         static_cast<unsigned> (listCache), listUncached ? 1 : 0);
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
@@ -1433,7 +1437,9 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
 }
 
 extern "C" int native_ufs_log_sync (void) { return 0; }
+#if !NATIVE_UFS_DATA_WRITES
 extern "C" int native_ufs_log_panic (void) { return 0; }
+#endif
 
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
 extern "C" unsigned native_ufs_store_gpt_check (void)
@@ -2470,6 +2476,65 @@ static void ioLogThread (void *argument, wait_result_t)
 }
 
 #if NATIVE_UFS_DATA_WRITES
+static OSSharedPtr<IOMemoryMap> gLogPstoreMap;
+static uintptr_t gLogPstoreVa = 0;
+static uint64_t gLogPstoreBytes = 0;
+static uint8_t *gLogPanicBounce = nullptr;
+static int (*gOrigHaltRestart) (unsigned int type) = nullptr;
+static volatile uint32_t gPanicFlushed = 0;
+
+static bool nvramFlushToUfs (uintptr_t va, uint64_t pstoreBytes, uint8_t *bounce,
+                             uint32_t *outStart, uint32_t *outSize,
+                             bool checkUnchanged, uint32_t lastStart, uint32_t lastSize)
+{
+  volatile const uint32_t *hdr = reinterpret_cast<volatile const uint32_t *> (va);
+  const uint32_t sig = hdr[0];
+  const uint32_t start = hdr[1];
+  const uint32_t size = hdr[2];
+  __asm__ volatile ("dmb ishld" ::: "memory");
+  if (sig != 0x43474244U) return true;
+  if (checkUnchanged && start == lastStart && size == lastSize) return true;
+  const uint32_t cap = static_cast<uint32_t> (pstoreBytes) - 12U;
+  const uint32_t clampedSize = size <= cap ? size : cap;
+  uint32_t writeBlocks = (12U + clampedSize + 4095U) / 4096U;
+  if (writeBlocks == 0) writeBlocks = 1;
+  if (writeBlocks > gLogRegionBlocks) writeBlocks = static_cast<uint32_t> (gLogRegionBlocks);
+  const uint32_t maxChunkBlocks = kDataMax / 4096U;
+  for (uint32_t done = 0; done < writeBlocks; done += maxChunkBlocks) {
+    const uint32_t chunk = (writeBlocks - done > maxChunkBlocks) ? maxChunkBlocks : (writeBlocks - done);
+    const uint32_t words = chunk * (4096U / 8U);
+    // Use aligned 64-bit volatile reads from kIOMapInhibitCache (Device memory) — never libc memcpy!
+    volatile const uint64_t *src64 = reinterpret_cast<volatile const uint64_t *> (va + static_cast<uintptr_t> (done) * 4096U);
+    uint64_t *dst64 = reinterpret_cast<uint64_t *> (bounce);
+    for (uint32_t w = 0; w < words; ++w) dst64[w] = src64[w];
+    if (hostWrite4k (0, gLogRegionFirst + done, chunk, bounce, true) != kIOReturnSuccess) return false;
+  }
+  (void) hostSyncCache ();
+  if (outStart) *outStart = start;
+  if (outSize) *outSize = size;
+  return true;
+}
+
+extern "C" int native_ufs_log_panic (void)
+{
+  if (__atomic_exchange_n (&gPanicFlushed, 1U, __ATOMIC_ACQ_REL)) return 0;
+  const uintptr_t va = __atomic_load_n (&gLogPstoreVa, __ATOMIC_ACQUIRE);
+  if (!va || !gLogPanicBounce || !gLogRegionBlocks || !gHost.ready || gHost.poisoned) return 0;
+  gHostPanic = true;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  uint32_t start = 0, size = 0;
+  return nvramFlushToUfs (va, gLogPstoreBytes, gLogPanicBounce, &start, &size, false, 0, 0) ? 1 : 0;
+}
+
+static int nvramPanicHaltRestart (unsigned int type)
+{
+  if (type == kPEPanicRestartCPU || type == kPERestartCPU || type == kPEHaltCPU ||
+      type == kPEPanicRestartCPUNoCallouts || panic_active ()) {
+    (void) native_ufs_log_panic ();
+  }
+  return gOrigHaltRestart ? gOrigHaltRestart (type) : -1;
+}
+
 static void nvramLogThread (void *, wait_result_t)
 {
   uint64_t pstoreBase = 0, pstoreBytes = 0x100000;
@@ -2481,8 +2546,7 @@ static void nvramLogThread (void *, wait_result_t)
     IOLog ("NativeUfs: nvram-log: macos_nvram range invalid for %llu blocks\n", totalBlocks);
     return;
   }
-  OSSharedPtr<IOMemoryMap> pstoreMap;
-  const uintptr_t va = mapPhys (pstoreBase, pstoreBytes, pstoreMap);
+  const uintptr_t va = mapPhys (pstoreBase, pstoreBytes, gLogPstoreMap);
   if (!va) {
     IOLog ("NativeUfs: nvram-log: mapPhys(0x%llx, 0x%llx) failed\n", pstoreBase, pstoreBytes);
     return;
@@ -2492,45 +2556,25 @@ static void nvramLogThread (void *, wait_result_t)
     IOLog ("NativeUfs: nvram-log: bounce alloc failed\n");
     return;
   }
+  gLogPanicBounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, 4096));
   gLogRegionFirst = gAllowedLog.first;
   gLogRegionBlocks = totalBlocks;
+  gLogPstoreBytes = pstoreBytes;
+  __atomic_store_n (&gLogPstoreVa, va, __ATOMIC_RELEASE);
+  if (gLogPanicBounce && PE_halt_restart && PE_halt_restart != nvramPanicHaltRestart) {
+    gOrigHaltRestart = PE_halt_restart;
+    PE_halt_restart = nvramPanicHaltRestart;
+    IOLog ("NativeUfs: nvram-log panic flush armed via PE_halt_restart (slot 31 polling)\n");
+  }
   IOLog ("NativeUfs: nvram-log armed: LBA %llu (+%llu blocks) <- pstore 0x%llx (+0x%llx)\n",
          gLogRegionFirst, gLogRegionBlocks, pstoreBase, pstoreBytes);
-  const uint32_t maxChunkBlocks = kDataMax / 4096U;
   uint32_t lastStart = 0xffffffffU, lastSize = 0xffffffffU;
   bool errLogged = false;
   IOSleep (3000);
   for (unsigned tick = 0; tick < 720; ++tick) {
-    if (!gHost.ready || gHost.poisoned || hostAsyncPoisoned ()) break;
-    volatile const uint32_t *hdr = reinterpret_cast<volatile const uint32_t *> (va);
-    const uint32_t sig = hdr[0];
-    const uint32_t start = hdr[1];
-    const uint32_t size = hdr[2];
-    __asm__ volatile ("dmb ishld" ::: "memory");
-    if (sig == 0x43474244U && (start != lastStart || size != lastSize)) {
-      const uint32_t cap = static_cast<uint32_t> (pstoreBytes) - 12U;
-      const uint32_t clampedSize = size <= cap ? size : cap;
-      uint32_t writeBlocks = (12U + clampedSize + 4095U) / 4096U;
-      if (writeBlocks == 0) writeBlocks = 1;
-      if (writeBlocks > totalBlocks) writeBlocks = static_cast<uint32_t> (totalBlocks);
-      bool ok = true;
-      for (uint32_t done = 0; done < writeBlocks; done += maxChunkBlocks) {
-        const uint32_t chunk = (writeBlocks - done > maxChunkBlocks) ? maxChunkBlocks : (writeBlocks - done);
-        const uint32_t words = chunk * (4096U / 8U);
-        // Use aligned 64-bit volatile reads from kIOMapInhibitCache (Device memory) — never libc memcpy!
-        volatile const uint64_t *src64 = reinterpret_cast<volatile const uint64_t *> (va + static_cast<uintptr_t> (done) * 4096U);
-        uint64_t *dst64 = reinterpret_cast<uint64_t *> (bounce);
-        for (uint32_t w = 0; w < words; ++w) dst64[w] = src64[w];
-        if (hostWrite4k (0, gLogRegionFirst + done, chunk, bounce, true) != kIOReturnSuccess) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        (void) hostSyncCache ();
-        lastStart = start;
-        lastSize = size;
-      } else if (!errLogged) {
+    if (!gHost.ready || gHost.poisoned || hostAsyncPoisoned () || gHostPanic) break;
+    if (!nvramFlushToUfs (va, pstoreBytes, bounce, &lastStart, &lastSize, true, lastStart, lastSize)) {
+      if (!errLogged) {
         errLogged = true;
         IOLog ("NativeUfs: nvram-log write failed\n");
       }

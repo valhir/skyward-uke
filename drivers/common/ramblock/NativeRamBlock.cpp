@@ -905,7 +905,9 @@ public:
                     native_data_persist_state, native_data_persist_header, native_data_persist_first_lba, native_data_persist_pages, direct,
                     ours, theirs, native_data_persist_flags, overlay.generation, overlay.present);
     storeTrace("set-up done");
+    const bool growWorkers = direct && directConcurrent;
     IOLockUnlock(gate);
+    if (growWorkers) io.addWorkers(31, "NativeRamBlock.IO");
   }
 
   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
@@ -1159,7 +1161,7 @@ bool NativeRamBlock::start(IOService *provider)
   native_ram_block_bytes = logical;
   native_ram_block_sparse=(sparse.pages||isBig)?1:0;
   native_ram_block_resident_bytes=isBig?big.resident:sparse.pages?sparse.resident:logical;
-  if (!io.start(31, "NativeRamBlock.IO")) return false;
+  if (!io.start(1, "NativeRamBlock.IO")) return false;
   online = true;
   native_ram_block_ready = 1;
   if(projectBytes)projectDisk=prepareProjectDisk(provider,projectImage,projectBytes);

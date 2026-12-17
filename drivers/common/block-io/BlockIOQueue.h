@@ -53,7 +53,12 @@ class BlockIOQueue {
       Request *r = q->head;
       q->head = r->next;
       if (!q->head) q->tail = nullptr;
-      if (!Ordered) q->barrier.startRequest();
+      if (!Ordered) {
+        q->barrier.startRequest();
+        if (q->head && q->barrier.canStart(q->head->ticket)) {
+          IOLockWakeup(q->lock, &q->head, true);
+        }
+      }
       IOLockUnlock(q->lock);
       r->result = r->device->transfer(r->buffer, r->block, r->count, r->start);
       IOLockLock(q->lock);
@@ -62,7 +67,10 @@ class BlockIOQueue {
         IOLockWakeup(q->lock, &q->head, false);
       } else {
         q->barrier.finishRequest();
-        if (q->barrier.waiting) IOLockWakeup(q->lock, &q->barrier, false);
+        if (q->barrier.waiting && q->barrier.inFlight == 0 &&
+            (!q->head || q->head->ticket > q->barrier.fenceSeq)) {
+          IOLockWakeup(q->lock, &q->barrier, false);
+        }
       }
       r->next = nullptr;
       if (q->doneTail) q->doneTail->next = r;
@@ -77,28 +85,35 @@ class BlockIOQueue {
   static void deliver(thread_call_param_t arg, thread_call_param_t) {
     auto *q = static_cast<BlockIOQueue *>(arg);
     IOLockLock(q->lock);
-    Request *r = q->doneHead;
-    q->doneHead = r->next;
-    if (q->doneHead) thread_call_enter(q->delivery);
-    else q->doneTail = nullptr;
-    Device *device = r->device;
-    IOMemoryDescriptor *buffer = r->buffer;
-    IOStorageCompletion completion = r->completion;
-    BlockIOResult result = r->result;
-    bool reserved = r->reserved;
-    if (reserved) {
-      r->next = q->unused;
-      q->unused = r;
+    for (;;) {
+      Request *r = q->doneHead;
+      if (!r) {
+        q->doneTail = nullptr;
+        IOLockUnlock(q->lock);
+        return;
+      }
+      q->doneHead = r->next;
+      if (!q->doneHead) q->doneTail = nullptr;
+      Device *device = r->device;
+      IOMemoryDescriptor *buffer = r->buffer;
+      IOStorageCompletion completion = r->completion;
+      BlockIOResult result = r->result;
+      bool reserved = r->reserved;
+      if (reserved) {
+        r->next = q->unused;
+        q->unused = r;
+      }
+      IOLockUnlock(q->lock);
+      if (!reserved) IOFree(r, sizeof(Request));
+      // A quarantined direct DMA retains the buffer and withholds completion:
+      // the controller may still own the wired pages.
+      if (!result.dmaHeld) {
+        completion.action(completion.target, completion.parameter, result.status, result.bytes);
+        buffer->release();
+      }
+      device->release();
+      IOLockLock(q->lock);
     }
-    IOLockUnlock(q->lock);
-    if (!reserved) IOFree(r, sizeof(Request));
-    // A quarantined direct DMA retains the buffer and withholds completion:
-    // the controller may still own the wired pages.
-    if (!result.dmaHeld) {
-      completion.action(completion.target, completion.parameter, result.status, result.bytes);
-      buffer->release();
-    }
-    device->release();
   }
 
 public:
@@ -122,6 +137,23 @@ public:
     }
     IOLockUnlock(lock);
     return count;
+  }
+
+  unsigned addWorkers(unsigned totalWanted, const char *name) {
+    if (!lock) return 0;
+    IOLockLock(lock);
+    if (!closed) {
+      while (count < totalWanted && count < MaxWorkers) {
+        thread_t th;
+        if (kernel_thread_start(work, this, &th) != KERN_SUCCESS) break;
+        thread_set_thread_name(th, name);
+        threads[count++] = th;
+        ++running;
+      }
+    }
+    const unsigned total = count;
+    IOLockUnlock(lock);
+    return total;
   }
 
   thread_t threadAt(unsigned i) const { return threads[i]; }
@@ -182,8 +214,12 @@ public:
     if (Ordered) { endOrdered(); return; }
     IOLockLock(lock);
     barrier.leave();
-    IOLockWakeup(lock, &head, false);
-    IOLockWakeup(lock, &barrier, false);
+    if (head && barrier.canStart(head->ticket)) {
+      IOLockWakeup(lock, &head, true);
+    }
+    if (barrier.nextTicket > barrier.finishedTicket) {
+      IOLockWakeup(lock, &barrier, false);
+    }
     IOLockUnlock(lock);
   }
 
