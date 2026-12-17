@@ -65,6 +65,9 @@ constexpr uint32_t kCursorUnpackBgra = 0x03020001u;   // B=1, G=0, R=2, A=3
 constexpr uint32_t kLmBlendOpPremul = 0x00000600u;    // fg * 1.0 + bg * (1 - fg_alpha)
 constexpr uint32_t kLmConstAlphaFull = 0x00ff00ffu;   // fg_const=0xff, bg_const=0xff
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
+constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_MDP_OP_BWC_EN
+constexpr uint32_t kFetchConfigReset = 0x00000087u;   // DPU_FETCH_CONFIG_RESET_VALUE
+constexpr uint32_t kUbwcErrorClear = 1u << 31;        // SSPP_UBWC_ERROR_STATUS clear bit
 constexpr uint32_t kCtlFlushSelfBit = 1u << 17;       // CTL_FLUSH bit for CTL staging/active registers
 
 constexpr uint64_t alignUp64(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
@@ -105,6 +108,7 @@ struct PipeState {
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
   uint32_t srcXy = 0, src2Addr = 0, ystride1 = 0, ubwcStatic = 0;
+  uint32_t opMode = 0, fetchConfig = 0;
   uint32_t originX = 0, originY = 0;
 };
 struct CursorPipe {
@@ -173,6 +177,8 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.src2Addr = r.addr[2];
     ps.ystride1 = r.ystride[1];
     ps.ubwcStatic = r.ubwcStatic;
+    ps.opMode = r.opMode;
+    ps.fetchConfig = r.fetchConfig;
     ps.originX = v.origin[0].valid ? v.origin[0].x : 0u;
     ps.originY = v.origin[0].valid ? v.origin[0].y : 0u;
     if (f.count == 1) {
@@ -633,7 +639,7 @@ class Flipper {
       const uint32_t v = hw.rd(b + kUbwcError);
       if (v) {
         err |= v;
-        hw.wr(b + kUbwcError, v);
+        hw.wr(b + kUbwcError, kUbwcErrorClear);
       }
     }
     return err;
@@ -661,8 +667,8 @@ class Flipper {
       }
       const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
       if (t.ubwc) {
-        const uint32_t curErr = hw.rd(b + kUbwcError);
-        if (curErr) hw.wr(b + kUbwcError, curErr);
+        const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
+        hw.wr(b + kFetchConfig, fetchCfg);
         hw.wr(b + kSrc0Addr, t.base);
         hw.wr(b + kSrc2Addr, t.metaBase);
         hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
@@ -670,12 +676,16 @@ class Flipper {
         hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
         hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
         hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
+        hw.wr(b + kOpMode, ps.opMode | kOpModeBwcEn);
+        hw.wr(b + kUbwcError, kUbwcErrorClear);
       } else {
         if (restoreLinear) {
+          hw.wr(b + kFetchConfig, ps.fetchConfig);
           hw.wr(b + kSrcXy, ps.srcXy);
           hw.wr(b + kSrc2Addr, ps.src2Addr);
           hw.wr(b + kYStride1, ps.ystride1);
           hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+          hw.wr(b + kOpMode, ps.opMode);
         }
         hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
         if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));

@@ -229,6 +229,12 @@ struct Sm8635Model {
     if (pa == kMdp + kTopIntrEn) { topIntrEn = v; return; }
     if (pa == kMdp + flip::kTopIntrClear) { topIntrStatus &= ~v; return; }
     if (pa == kMdp + kCtlBase + kCtlFlush) { ctl0Flush |= v; return; }
+    for (unsigned i = 0; i < kPipeCount; ++i) {
+      if (pa == kMdp + kPipes[i].base + kUbwcError) {
+        if (v & flip::kUbwcErrorClear) mmio[pa] = 0u;
+        return;
+      }
+    }
     mmio[pa] = v;
   }
   void barrier() {}
@@ -337,6 +343,7 @@ struct Sm8635Model {
     mmio[vig0 + kYStride0] = kSplashStride;
     mmio[vig0 + kSrcFormat] = bgraFmt;
     mmio[vig0 + kUnpack] = bgraUnpack;
+    mmio[vig0 + kOpMode] = 0x80000000u;
     mmio[vig0 + kFetchConfig] = 0x87u;
     mmio[vig0 + kUbwcStatic] = 0xc0000101u;
     mmio[vig1 + kSrcSize] = (kPanelHeight << 16) | (kPanelWidth / 2);
@@ -345,6 +352,7 @@ struct Sm8635Model {
     mmio[vig1 + kYStride0] = kSplashStride;
     mmio[vig1 + kSrcFormat] = bgraFmt;
     mmio[vig1 + kUnpack] = bgraUnpack;
+    mmio[vig1 + kOpMode] = 0x80000000u;
     mmio[vig1 + kFetchConfig] = 0x87u;
     mmio[vig1 + kUbwcStatic] = 0xc0000101u;
     const uint64_t ctl0 = kMdp + kCtlBase;
@@ -711,8 +719,12 @@ static void testHwCursorAndUbwc4() {
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 2u);
   CHECK(m.mmio[vig0 + kUbwcStatic] == flip::kUbwcStaticRgb4);
   CHECK(m.mmio[vig1 + kUbwcStatic] == flip::kUbwcStaticRgb4);
+  CHECK(m.mmio[vig0 + kOpMode] == (0x80000000u | flip::kOpModeBwcEn));
+  CHECK(m.mmio[vig1 + kOpMode] == (0x80000000u | flip::kOpModeBwcEn));
+  CHECK(m.mmio[vig0 + kFetchConfig] == (0x87u | (kMdssUbwcHbbCode << 18)));
+  CHECK(m.mmio[vig1 + kFetchConfig] == (0x87u | (kMdssUbwcHbbCode << 18)));
 
-  // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, frameFormat=0
+  // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, kOpMode, kFetchConfig, frameFormat=0
   req = {};
   req.size = sizeof(req);
   req.version = kPianoDpuFlipVersion;
@@ -726,6 +738,8 @@ static void testHwCursorAndUbwc4() {
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 0u);
   CHECK(m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
+  CHECK(m.mmio[vig0 + kOpMode] == 0x80000000u);
+  CHECK(m.mmio[vig0 + kFetchConfig] == 0x87u);
   CHECK(m.mmio[vig1 + kSrc0Addr] == smmu::slotIova(uint32_t(f.slots.shown)) + (kPanelWidth / 2) * 4);
 
   // Flip UBWC4 again then inject kUbwcError -> watch() must auto-revert cleanly
