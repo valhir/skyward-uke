@@ -57,3 +57,5 @@ drivers/soc/power/tests/run-host-tests.sh
 drivers/soc/usb/host/tests/run-host-tests.sh
 python3 tools/build collection --output ../muyu-build --inputs ../muyu-inputs
 ```
+
+PMIC die temperature remains unavailable to MuyuPowerSource. The device-tree ADC labels are discovery leads only. Follow [the read-only probe plan](PMIC-DIE-READONLY-PROBE.md) before adding a provider. Never guess SPMI addresses or reuse battery temperature as die telemetry.

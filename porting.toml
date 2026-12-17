@@ -30,6 +30,7 @@ target_milestone = "Phase 1 MVP: boot to macOS Finder desktop"
 
 [[area]]
 id = "host_env"
+sources = ["Local build host inventory recorded below"]
 status = "host-verified"
 findings = [
   "Apple Silicon arm64 host: 18 CPUs, 64 GiB RAM, macOS 26.7.3 (25G342), 187 GiB free on /System/Volumes/Data.",
@@ -42,6 +43,7 @@ next_action = ["Host build environment complete for Route A (macOS 27.3)."]
 
 [[area]]
 id = "stock_backup_and_dts"
+sources = ["Stock device backup and live device tree inventory below"]
 status = "device-verified"
 findings = [
   "Full Phase 0 read-only dump collected on 2026-12-10 into ~/muyu-private-dump/os4040/ (KernelSU root, zero partitions touched).",
@@ -109,9 +111,9 @@ findings = [
   "Device-verified dual KTZ8866 backlight controllers on i2c-2@0x11 and i2c-7@0x11 (same family as erhai dual KTZ8868@0x11).",
   "Device-verified physical scanout is portrait 2136x3200 with ORIENTATION_270 (3200x2136 landscape), 30..144 Hz, MaxBrightness=4095.",
   "Device-verified live splash_region=0x00E3940000 (43 MiB), matching Mu-Silicium muyuPkg Display_Reserved.",
-  "Device-verified NativeGopDisplay + PianoDpu 120 Hz default-on B1b live on XNU 27.3 (NVRAM DBGC fe94fd20, boot-native-metal-v2-ram.img 95e5ad35 with zero explicit UBWC/cursor boot-args): 3200x2136 (119.861 Hz INTF), hw-cursor=1 ubwc=1 active by default, 3163/3163 (100%) UBWC4 zero-copy flips, 23/23 hw-cursor (0 refused), 0 copied, 0 underrun; active scroll cadence 8 p50=8500 us (559 flips, max 91 fps, 65.5% 120 Hz frames).",
+  "Device-verified NativeGopDisplay + PianoDpu 120 Hz default-on B1b live on XNU 27.3 (NVRAM DBGC fe94fd20 -> 6910af4e): hw-cursor=1 ubwc=1 active by default; fe94fd20 achieved 3163/3163 UBWC4 flips + 23/23 hw-cursor; 6910af4e achieved 2922/2922 (100%) UBWC4 flips, 18/18 hw-cursor (0 refused), 0 copied, 0 underrun, cadence 6 926 flips (92.5/s, peak 118 fps, iv p50=8500 us, 91.7% at 120 Hz).",
 ]
-next_action = ["Run desktop app regression matrix (TestUFO, Safari/Chrome WebGPU/WebGL, VS Code) and 15-min soak (with relaxed piano-reset-after)."]
+next_action = ["Boot boot-nmv2-soak-20m.img (piano-reset-after=1200) to run desktop app regression matrix (TestUFO, Safari/Chrome WebGPU/WebGL, VS Code) and 15-min soak."]
 
 [[area]]
 id = "input_touch"
@@ -711,15 +713,15 @@ id = "gpu_adreno735"
 status = "device-verified"
 sources = ["target unit live-fdt.dtb + /sys/class/kgsl + /vendor/firmware + /odm/firmware", "yehua123-oos/UniXNU-muyu (docs/GPU-CLIFFS-MMIO.md)"]
 findings = [
-  "2026-12-18 volatile RAM DBGC 1057a86e: LLCC SCID 1/9/11 activation and DPU UBWC4/cursor setup observed. GMU cold start failed at the first HFI performance command (P6 g1 k0 t4 n1). No desktop, Metal or 120 Hz acceptance for this run. See docs/GPU-NATIVEMETAL-V2.md.",
+  "2026-12-18 volatile RAM regression 1057a86e CLOSED: root-caused to sheng-gpu-delay=0 starting HFI before secondary CPUs were online plus clock_check running before AdrenoHfiPoll; verified clean on boot-nmv2-hfi-ctrl.img (DBGC 6910af4e, cmd1=165us 2 polls cmd1_q0=0/0->60/60 cmd1_q1=0/0->4/4, 117/117 F0/G0 heartbeats, 23 AGXAccelerator opens -> 0, peak 118 fps) and fixed permanently in AdrenoHfiStartup.c + GpuPowerProbe.cpp (muyu_hfi_startup_host 4/4 PASS).",
   "Device-verified Adreno735: kgsl-3d0@0x03d00000, gmu@0x03d68000, gpucc@0x03d90000, kgsl-smmu@0x03da0000.",
   "Device-verified 11 OPP frequencies: 1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255 MHz.",
   "Device-verified firmware archived: gen71100_gmu.bin (80,680 B, sha256 435c7bac... exact match to UniXNU-muyu), gen71100_sqe.fw (67,348 B, sha256 eee95622...), gen71100_zap.mbn (12,088 B, sha256 5cc22e4a...).",
   "cliffs GPUCC/GCC offsets are NOT SM8550/SM8650 compatible (e.g. gpu_cc_ahb_clk=0x90c8, gpu_cc_cx_gdsc=0x908c, gpu_cc_gx_gdsc=0x9034).",
   "Offline-verified zero-Vulkan NativeMetal V2 track (UniXNU/NativeMetal 9ab2d5af + Adreno 735 0x43030b00 / Mesa FD735 85fda3b3, 1.5 MiB GMEM, CCU 0x17a000/0xc0000, patches 0001..0007 incl. sandbox com.apple.metal cache & 2000 ms BO trim/reclaim, arm64e PAC CDHash b0fb59a219c2759d3b87e5c9974a4fb61913b6d4).",
-  "Device-verified default-on promotion + ecosystem cleanup (NVRAM DBGC fe94fd20, boot-native-metal-v2-ram.img 95e5ad35 with zero explicit GPU/OpenGL/UBWC/cursor boot-args): MuyuGpu mode=9, NativeAdrenoMetalV2 track=2 gl=1 (IOGLBundleName=AppleMetalOpenGLRenderer), LLCC v50 scid1/9/11 + GBIF_SCACHE active, IFPC enabled, L11 DCVS armed (active window busy=52% avg=1029 MHz tcap=0, thermal peak soc=90.7 C cpu band=2 gpuCap=0), 50/50 F0/G0 heartbeats (q9792), WS-Metal #5376 htx=7.28 us/tex, 27 AGXAccelerator opens -> 0 across sandboxed clients with NativeSandboxGrantAll removed (0 GPU MACF/AMFI errors).",
+  "Device-verified default-on promotion + ecosystem cleanup (NVRAM DBGC fe94fd20 + 6910af4e): MuyuGpu mode=9, NativeAdrenoMetalV2 track=2 gl=1 (IOGLBundleName=AppleMetalOpenGLRenderer), LLCC v50 scid1/9/11 + GBIF_SCACHE active, IFPC=1 & IFPC=0 both verified, L11 DCVS armed (tcap=0, thermal peak soc=90.7 C gpuCap=0), preempt=1 zero recovery, 0 GPU MACF/AMFI errors with NativeSandboxGrantAll removed.",
 ]
-next_action = ["Run OpenGL/WebGL2/WebGPU desktop app matrix (TestUFO, Chrome/Safari WebGPU, VS Code) and 15-min soak on RAM boot, then decide persistent commit."]
+next_action = ["Boot boot-nmv2-soak-20m.img (b59cb68e..., piano-reset-after=1200) to verify OpenGL/WebGL2/WebGPU desktop app matrix (TestUFO, Chrome/Safari WebGPU, VS Code, Patch 0007 cache hits) and 15-min soak."]
 
 [[area]]
 id = "thermal_safety"
@@ -729,7 +731,7 @@ findings = [
   "Device-verified all three tsens-v2 controllers (0x0c228000 / 0x0c229000 / 0x0c22a000) and thermal_zone0..49 (cpuss, gpuss-0..3, ddr, video, pmxr2230, pm7550ba).",
   "Hardware emergency trips: GPU 95 C, CPU 110 C, reset-mon 115 C; light CPU-composited boot plateaus ~59 C.",
 ]
-next_action = ["Check the macOS sensor map against the live device and validate the PMIC die temperature source before enabling any ADC access."]
+next_action = ["Follow drivers/soc/power/README.md for read-only Android zone correlation. Local live FDT lists pmxr2230_die_temp and pm7550ba_die_temp but no BATTMGR die property or scale is established. Keep PmicTempValid false pending provider verification."]
 
 [[area]]
 id = "muyu_thermal_governor"
@@ -747,6 +749,7 @@ next_action = ["Verify long-soak thermal throttling ceilings (muyu-thermal-ceili
 
 [[area]]
 id = "phase1a_ram_boot"
+sources = ["Phase 1A RAM boot observations recorded below"]
 status = "device-verified"
 findings = [
   "Device-verified full Phase 1A zero-partition RAM boot chain on 2026-12-11: ABL (load 0xA8000000) -> shim -> UEFI muyu.fd (3.0 MiB, DXE_Heap moved to 0xC0000000) -> UniXNU/DarwinBoot -> patched arm64e XNU 27.3 (135 patches incl. SM8635 apps_rsc drv-2 0x17A20000 + cliffs ArmCpu arch IRQ patch + armcpu-spi-ipi=1).",
@@ -2269,7 +2272,7 @@ next_action = [
 id = "wifi_wcn7850_boot83_fwlog_all_live"
 title = "WCN7850 Boot 83 live test: lossless 28/28 frames 1608/1608 Q6 fwlog decode + RX flush/dst0 IRQ root-cause clue (docs/WIFI-QWZ-RXDMA.md §68)"
 category = "wifi"
-status = "verified"
+status = "device-verified"
 verification_level = "device-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2297,7 +2300,7 @@ next_action = [
 id = "wifi_wcn7850_boot83_fwlog_xref_offline"
 title = "WCN7850 Boot 83 pure-offline Q6 disassembly: whalStopPcuReceive status:0x8, DMAC_M0 IRQ routing, and SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §69)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2322,7 +2325,7 @@ next_action = [
 id = "wifi_wcn7850_android_dmac_irq_slp_r2"
 title = "WCN7850 Candidate R2: Zero-reboot HyperOS read-only DMAC_M0/M1 IRQ masks (0xe0906078=0x54), SLP_TMR 32.8 kHz, and Q6 ROM caller 0x1c45f90/rx_suspend (docs/WIFI-QWZ-RXDMA.md §70)"
 category = "wifi"
-status = "verified"
+status = "device-verified"
 verification_level = "device-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2347,7 +2350,7 @@ next_action = [
 id = "wifi_wcn7850_dmac3070_slptmr_offline"
 title = "WCN7850 Pure-Offline Closure: DMAC_CMN 0xe0903030/3070, All 5 SLP_TMR Firmware Refs, and cnss2/PMK8550 Clock/PDC Contract (docs/WIFI-QWZ-RXDMA.md §71)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2372,7 +2375,7 @@ next_action = [
 id = "wifi_wcn7850_boot84_dmac3070_offline_prep"
 title = "WCN7850 Boot 84 Pure-Offline Prep: Default-OFF Read-Only R2 DMAC_CMN/SLP_TMR q6peek Bit2 + PMK8550 GPIO3 SPMI Probe, 14/14 Host Tests, 5/5 ASan & Offline KC/Image (docs/WIFI-QWZ-RXDMA.md §72)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2398,7 +2401,7 @@ next_action = [
 id = "wifi_wcn7850_boot84_dmac3070_live"
 title = "WCN7850 Boot 84 Live Read-Only Capture: 0xe0903070=0x9 (Missing 0x0db6), 0xe0906040..7f Parity & PMK8550 GPIO3 src=00/SLP_TMR=0 (docs/WIFI-QWZ-RXDMA.md §73)"
 category = "wifi"
-status = "verified"
+status = "device-verified"
 verification_level = "device-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2423,7 +2426,7 @@ next_action = [
 id = "wifi_wcn7850_boot84_0db6_offline_closure"
 title = "WCN7850 Pure-Offline Closure of Boot 84 Deltas: 0xe0903070 0x0db6, Boot 77 0xe0903084 & 0xe0906014=0x6 (docs/WIFI-QWZ-RXDMA.md §74)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2448,7 +2451,7 @@ next_action = [
 id = "wifi_wcn7850_android_pmk8550_gpio3_r3"
 title = "WCN7850 Candidate R3: HyperOS Zero-Reboot Read-Only PMK8550 GPIO3 (alt_sleep_clk) Baseline vs Boot 84 (docs/WIFI-QWZ-RXDMA.md §75)"
 category = "wifi"
-status = "verified"
+status = "device-verified"
 verification_level = "device-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2472,7 +2475,7 @@ next_action = [
 id = "wifi_wcn7850_dmac_m0_6030_offline_xref"
 title = "WCN7850 Pure-Offline Closure: DMAC_M0 0xe0906020/6030/6034/603c/6074 & SLP_TMR Coupling (docs/WIFI-QWZ-RXDMA.md §76)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2497,7 +2500,7 @@ next_action = [
 id = "wifi_wcn7850_rx_tp_writeback_offline_xref"
 title = "WCN7850 Pure-Offline Deep Dive: HAL_SRNG / rx_suspend_resume_msg Writeback & Active MAC1 Contrast (docs/WIFI-QWZ-RXDMA.md §77)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2522,7 +2525,7 @@ next_action = [
 id = "wifi_wcn7850_android_rxdma_r4"
 title = "WCN7850 Candidate R4: Zero-Reboot HyperOS Burst t0/t1, Missing RXDMA R0 Baselines & Q6 ROM Disassembly (docs/WIFI-QWZ-RXDMA.md §78)"
 category = "wifi"
-status = "verified"
+status = "device-verified"
 verification_level = "device-verified + host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2547,7 +2550,7 @@ next_action = [
 id = "wifi_wcn7850_boot85_pmk_clk_offline_prep"
 title = "WCN7850 Boot 85 Offline Prep: Default-OFF R4 R0 q6peek + PMK8550 GPIO3 func1 Switch & Dual Single-Variable Images (docs/WIFI-QWZ-RXDMA.md §79)"
 category = "wifi"
-status = "verified"
+status = "host-verified"
 verification_level = "host-verified"
 last_updated = "2026-12-14"
 current_state = [
@@ -2571,7 +2574,7 @@ next_action = [
 [[area]]
 id = "wifi_wcn7850_boot85b_pmk_clk_live"
 title = "WCN7850 Boot 85B single-variable live PMK8550 GPIO 3 func1 fix (SLP_TMR, rx1/rx3 tp_addr, DMAC_M0 idle, real-time RX)"
-status = "device_verified"
+status = "device-verified"
 evidence = [
   "User-authorized single Boot 85B run using isolated esp.img SHA-256 4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10 (+piano-wifi-pmk-sleep-clk=1 only over Boot 84/85A), followed by immediate restore back to HyperOS _a with macos_esp SHA-256 f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a verified.",
   "PMK8550 GPIO 3 (ppid 0x0ba apid 494 owner 0 type 10/12) configured cleanly (ok=1 writes=5 after mode=01 vin=00 pull=05 src=02 out=01 en=80); Q6 SLP_TMR ticked at 32,765.87 Hz (0x1448f -> 0x28992) and FWLOG aon_pmm_sync_success rose from 0 (8x fail in Boot 84) to 1 (2/2).",
@@ -2585,7 +2588,7 @@ next_action = [
 [[area]]
 id = "wifi_wcn7850_pmk_clk_default_l7_audit"
 title = "WCN7850 default PMK8550 32.768 kHz GPIO 3 bring-up & pure-offline Level 7 join-path audit"
-status = "host_verified"
+status = "host-verified"
 evidence = [
   "Promoted PMK8550 GPIO 3 func1 (32.768 kHz alt_sleep_clk) configuration to default Level 2+ initialization (piano-wifi-pmk-sleep-clk=0 opt-out) in WifiSurvey.h and PianoWifi.cpp while keeping Level 1 reportPmic() strictly read-only and debug peek/diag knobs default 0.",
   "Added pmk8550SleepClkConfigured() idempotent fast-path (writesDone=0, why='already configured') and moved execution to ensurePmk8550SleepClk() under piano_wcn_pmu_lock right before powerUp() in both runCalPass() and runPass(); extended wifi_host.cpp unit tests.",
