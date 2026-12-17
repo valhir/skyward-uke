@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Native Metal v2 补丁索引
 
-`patches/series` 定义 NativeMetal 源码树的应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 应与之逐项、同序一致。当前两处均列出 38 个补丁。
+`patches/series` 定义 NativeMetal 源码树的应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 应与之逐项、同序一致。当前两处均列出 40 个补丁。
 
 | 序号 | 范围 | 主题 |
 | --- | --- | --- |
@@ -12,6 +12,8 @@
 | 0036 | Wave 47-A 门禁与插桩 | 修复 `command_batch.h` C11 `<stdbool.h>` 与 ObjC 返回类型 `__unsafe_unretained` 门禁，新增 `nm_v2_ws_telemetry_enabled()` 门控的 heap 纹理分配分段计时（含 Rust/ObjC/dealloc） |
 | 0037 | Wave 47-B heap 锁解耦与去重 | 将 `nm_v2_resource_alloc_in_heap` 与 `d.inner.lock()` 竞争解耦（叶锁 `heap_suballoc` + `commit` 批量 drain），内联 `heap_children` 范围并消除 UBWC4/Tiled63 重复布局计算 |
 | 0038 | Wave 47-C 审查清理 | 修复死堆 `Fallback` 路径遥测双计、`drain_pending_destroys_opts` 批量回收 `heap_suballoc` 视图、清零 `native-metal-v2-ffi`（`host-mock` 15 条 + `arm64e --release` 4 条）Rust 告警与 `nm_v2_msl_cache_path` 未使用告警 |
+| 0039 | Wave 50 AIR/3D/缓存 | 图形 `max_const_frag=480` + link 溢流 `NM_AIR_FLAG_SAFE_CONSTLEN`（256 vec4）克隆重试、`NM_AIR_CACHE_FSYNC=1` opt-in 落盘同步、版本号升级至 `v36-...-c480`，及 A735 多瓦片瞬态深度 + 线性 `LOAD` 保持 HW VSC GMEM（`vsc_max_draws_limit()` / `post_has_transient_depth`） |
+| 0040 | Wave 51 编码热路径拍平 | 复用 `DagScratch.items` / `PrepareScratch.{coalesce_target_ranges,gmem_checks,resolve_descs}`、单 pass 跳过 SYSMEM 合并扫描；新增 `nm_v2_batch_replay_and_commit_with_seeds` 合一尾批 replay 与 commit 锁/FFI 边界；渲染热路径参数 `__unsafe_unretained` 标注（零返回值限定符） |
 
 `wave` 编号是开发迭代标签，不表示补丁可脱离该序列独立挑选。以补丁内容和实际验证记录判断效果，不从文件名推定设备验收状态。
 

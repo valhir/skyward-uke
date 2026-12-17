@@ -37,3 +37,4 @@
 0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch
 0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch
 0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch
+0040-wave51-encode-hotpath-flatten.patch

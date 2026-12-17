@@ -6,7 +6,7 @@
 
 | 项目 | 旧栈 (`m2v + Turnip`) | 新栈 (`NativeMetal V2`) |
 | --- | --- | --- |
-| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`1823a283...`, `14.42 MiB`) |
+| Metal Bundle | `NativeAdrenoMetal.bundle` (`cb1d8e1f...`) | `NativeAdrenoMetalV2.bundle` (`89952b8a...`, `14.42 MiB`) |
 | 着色器编译路径 | Metal AIR -> `metal2vulkan` -> SPIR-V -> Turnip NIR -> IR3 | Apple AIR (`mtlb_parser` / `bitcode_reader`) -> `air-to-nir` -> Mesa `FD735` NIR/IR3 (`85fda3b3`) |
 | 命令编码路径 | `NativeAdrenoMetal` -> Turnip Vulkan ICD -> MSM/XNU | Rust `metal-plan` + C++ `pm4-a740` -> Rust `backend-xnu-adreno` |
 | 运行时动态库依赖 | `libvulkan_freedreno.dylib` + `NativeAdrenoMetal` | **零 Vulkan / 零 Turnip / 零 Homebrew**（仅 macOS 系统库与静态链接 Mesa 编译器） |
@@ -20,12 +20,14 @@ Switching 前已创建完整可回滚备份：
 
 ## 2. 上游锁定与 Adreno 735 (`0x43030b00` / `FD735`) 适配摘要
 
-版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，**功能基线已于 Wave 47-B 正式冻结收尾，Wave 47-C 完成代码审查清理**——全套 **38 个补丁**（`0001`–`0038`，Wave 46 冻结功能基线 `ac32ba4` 之上叠加 Wave 47-A `231bf09`、Wave 47-B `559795f` 与 Wave 47-C `791d574 wave47c-review-cleanup baseline`）按顺序定义在 [userland/native-metal-v2/patches/series](../userland/native-metal-v2/patches/series)，并由 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) 索引，与 `pins/native-metal-v2.lock.toml` 逐项、同序一致：
+版本锁定见 [pins/native-metal-v2.lock.toml](../pins/native-metal-v2.lock.toml)，**在 Wave 47-B/C 冻结基线之上完成 Wave 48–51 架构级升级**——全套 **40 个补丁**（`0001`–`0040`，在 `791d574 wave47c-review-cleanup baseline` 之上叠加 Wave 50 `27bc745` 与 Wave 51 `ba036f7 wave51-encode-hotpath-flatten baseline`）按顺序定义在 [userland/native-metal-v2/patches/series](../userland/native-metal-v2/patches/series)，并由 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) 索引，与 `pins/native-metal-v2.lock.toml` 逐项、同序一致：
 - 基础适配补丁：[0001-adreno735-gen71100-support.patch](../userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch) 与 [0002-cap-vs-fs-constlen-256.patch](../userland/native-metal-v2/patches/0002-cap-vs-fs-constlen-256.patch)。
 - 性能与收尾补丁序列：`0003`–`0035`（覆盖 120 Hz、GMEM/SYSMEM、FB-fetch、DCVS/温控协同、PSO/DAG/UCHE、compact bindless 与 Wave 45–46 紧凑渲染流/切片直出）。
-- Wave 47-A 门禁回绿与分段计时：[0036-wave47-gate-green-heap-tex-subtimers.patch](../userland/native-metal-v2/patches/0036-wave47-gate-green-heap-tex-subtimers.patch)（修复 `command_batch.h` C11 `<stdbool.h>` 与 ObjC 返回值 `__unsafe_unretained`；在 `nm_v2_ws_telemetry_enabled()` 门控下为 heap 纹理分配路径加入 ObjC/Rust/dealloc 分段计时）。
-- Wave 47-B heap 子分配锁解耦与布局去重：[0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch](../userland/native-metal-v2/patches/0037-wave47b-heap-suballoc-lock-split-and-layout-dedup.patch)（`nm_v2_resource_alloc_in_heap` 遇 `d.inner.lock()` 争用改走叶锁 `heap_suballoc` 维护活跃区间重叠与 UBWC 首用清零，并在 `commit`/单资源路径入口因果 drain；`heap_children` 内联范围，消除 ObjC 与 Rust 侧重复 UBWC4/Tiled63 布局计算）。
-- Wave 47-C 代码与风格审查清理：[0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch](../userland/native-metal-v2/patches/0038-wave47c-review-cleanup-warnings-and-fallback-timing.patch)（修复 `nm_v2_resource_alloc_in_heap` 死堆 `Fallback` 遥测双计、`drain_pending_destroys_opts` 批量移除 `heap_suballoc` 视图；清零 `native-metal-v2-ffi` 全量 Rust 告警与 ObjC `nm_v2_msl_cache_path` `-Wunused-function` 告警；零渲染行为改动）。
+- Wave 47-A/B/C（`0036`–`0038`）：C11/ObjC 门禁回绿与 heap 纹理分段计时（`0036`）、叶锁 `heap_suballoc` 解耦与 UBWC/Tiled63 布局去重（`0037`）、审查清理与告警归零（`0038`）。
+- Wave 48（KMD，提交 `5f5ca03`）：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 实现 Modern Submit ABI Methods 19/20/21 manifest 提交与 `surface_gen` 追踪，支持双环抢占（启动参数 `sheng-gpu-preempt=1`）。
+- Wave 49（Display ↔ GPU，提交 `f4984b0`）：[`DpuFlip.h`](../drivers/soc/display/PianoDpu/DpuFlip.h) / [`DpuSmmu.h`](../drivers/soc/display/PianoDpu/DpuSmmu.h) / [`NativeGopDisplay.cpp`](../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp) 落地 PianoDpu 硬件光标管线（双 2 MiB SMMU 光标槽 + spare DMA 混合）与 2-plane UBWC4零拷贝扫出（启动参数 `piano-dpu-cursor=1 piano-dpu-ubwc=1`）。
+- Wave 50（AIR / 缓存 / 3D VSC）：[0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch](../userland/native-metal-v2/patches/0039-wave50-adaptive-constlen-air-cache-a735-vsc.patch)（图形 `max_const_frag` 提升至 `480` vec4 并于 `newRenderPipelineStateWithDescriptor:` 链接溢流时克隆 FS 启用 `NM_AIR_FLAG_SAFE_CONSTLEN` -> Mesa `max_const_safe=256` 重试；`air_cache` 默认跳过逐条 `F_FULLFSYNC` 阻塞并改由 `NM_AIR_CACHE_FSYNC=1` opt-in 控制，版本号升级至 `air-to-nir-v36-a740noep-a750r3-up67-c480`；`emitter.cpp` 修复 A735 多瓦片瞬态深度 + 线性 `LOAD` 颜色 pass 保留 HW VSC GMEM，使用 `vsc_max_draws_limit()`）。
+- Wave 51（编码热路径拍平）：[0040-wave51-encode-hotpath-flatten.patch](../userland/native-metal-v2/patches/0040-wave51-encode-hotpath-flatten.patch)（Rust `metal-plan` 复用 `DagScratch.items` / `PrepareScratch.{coalesce_target_ranges,gmem_checks,resolve_descs}` 且单 pass 跳过 SYSMEM 合并扫描；FFI 新增 `nm_v2_batch_replay_and_commit_with_seeds` 合一尾批 replay 与 commit；ObjC `_executeCommitOnSubmitQueue` 尾批直出走融合路径并补充渲染热设置器/绘制方法参数 `__unsafe_unretained` 标注）。
 - 上游主干：`UniXNU/NativeMetal` (`main` @ `aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9`，PR #70-#73)
 - 芯片参数参考：`Allenwdk/NativeMetal` (`feat/a735-bringup` @ `d3eaca6c8faf0c87b8176e7aae148ea77a66ee7d`)
 - Mesa 编译器与反汇编器：`85fda3b36405bcaea8bffc64aa4f2651dc90770d`（tree `b72ff1eb2138026ed6aba524770899faabf7d7c8`，包含 `FD735` 定义）
@@ -34,37 +36,37 @@ Switching 前已创建完整可回滚备份：
 Adreno 735（`a7xx_gen2`，对应头文件常量 `NM_ADRENO732_CHIP_ID` = `0x43030b00`）核心差异：
 - **GMEM / CCU 几何**：`1.5 MiB` GMEM（`1,572,864` B / `0x180000`），3 个 CCU，`NM_A732_GMEM_COLOR_CCU_OFFSET = 0x17a000`，`NM_A732_SYSMEM_COLOR_CCU_OFFSET = 0xc0000`。
 - **硬件寄存器魔数**（`IbWriter`）：`UCHE_CACHE_WAYS = 0`、`TPL1_DBG_ECO_CNTL1 = 0x00040724`、`PC_UNKNOWN_9E24 = 0x01585600`、`RB_DBG_ECO_CNTL = 1`。
-- **编译器与渲染策略**：`air-to-nir` 禁用 `has_early_preamble`（`a7xx_gen2` 约束），`pm4-a740` 启用 `a732_3d_multitile_demote` 混合策略与零绘制线性 SYSMEM 路由；在 `nm_air_compiler_create()`（Gen7）中将图形管线 `max_const_geom` 与 `max_const_frag` 上限设为 `256` vec4（计算管线保持 `max_const_compute = 512`）并更新缓存版本号后缀 `-c256`，防止 `QuartzCore` `fixed_frag_lph_cpf` 在无 `safe_constlen` 回退时贪婪填满 `512` vec4 常量文件而导致 `nm_air_link_vs_fs` 与 `fixed_vert_lph_gen`（`20` vec4）合并超限返回 `-13`（`NM_AIR_ERR_IR3_COMPILE_FAILED`）。
-- **KMD 兼容性**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 保留现有 ABI v2（Methods 1..18），`backend-xnu-adreno` 探测 Method 21/19 后平滑回退到传统 Method 5 `SUBMIT` 与 Method 6 `WAIT_FENCE`。`AGXAccelerator::start` 读取 `muyu-gpu-metal`（回退 `sheng-gpu-metal`，默认 `1`），当值为 `2` 时将 `MetalPluginName` 覆写为 `NativeAdrenoMetalV2`。
+- **编译器与渲染策略**：`air-to-nir` 禁用 `has_early_preamble`（`a7xx_gen2` 约束），`pm4-a740` 启用 `a732_3d_multitile_demote` 混合策略与零绘制线性 SYSMEM 路由（Wave 50 修复瞬态深度 + 线性 `LOAD` 保持 HW VSC GMEM）；在 `nm_air_compiler_create()`（Gen7）中 `max_const_geom = 256`、`max_const_frag = 480`（Wave 50，计算管线 `max_const_compute = 512`，版本号 `v36-...-c480`），配合链接溢流时克隆 FS 使用 `NM_AIR_FLAG_SAFE_CONSTLEN`（`max_const_safe = 256`）避免 `QuartzCore` `fixed_frag_lph_cpf` 与 `fixed_vert_lph_gen` 合并超 `512` 返回 `-13`。
+- **KMD 兼容性**：[`MuyuGpu.cpp`](../drivers/soc/gpu/macos/MuyuGpu.cpp) 支持 ABI v2（Methods 1..18）及 Modern Submit ABI（Methods 19/20/21 manifest 提交与 `surface_gen`，`5f5ca03`）。`AGXAccelerator::start` 读取 `muyu-gpu-metal`（回退 `sheng-gpu-metal`，默认 `1`），当值为 `2` 时将 `MetalPluginName` 覆写为 `NativeAdrenoMetalV2`。
 - **Publish 标志**：`NativeAdrenoMetalV2.mm` 启动检查 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。
 
-## 3. 离线验证结果（Wave 47-C 审查清理门禁实测）
+## 3. 离线验证结果（Wave 48–51 门禁实测）
 
 | 验证项 | 命令 / 范围 | 实际观测结果 |
 | --- | --- | --- |
-| C11 头文件严格检查 | `cc -std=c11 -Wall -Werror -I schema/include -fsyntax-only /tmp/probe.c`（及全部 4 个公开头） | **PASS**（exit 0，`command_batch.h`/`fence_contract.h`/`resource_contract.h`/`rpc_protocol.h` 全过） |
-| Schema 契约校验 | `python3 tools/verify_schemas.py` | **PASS**（`PASS: 4 schemas validated (34 structs, 0 implicit padding)`、`PASS: C++ schema_layout_test (Contracts 1-5 + ABI v1.1 3D, ASan/UBSan clean)`、`native_metal_schema` 4/4 passed、`PASS: All cross-language schema contract checks green`） |
-| 工作区全部 Rust crate（严格 `-D warnings`） | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` 与 `RUSTFLAGS="-D warnings" cargo test -p native-metal-v2-ffi --features host-mock -- --test-threads=1`，及 `RUSTFLAGS="-D warnings" cargo check --release -p native-metal-v2-ffi --target aarch64-apple-darwin` | **PASS**（`4 + 67 + 25 = 96/96` + `49/49` = **`145/145` 全过，0 告警**；`arm64e --release` 同样 **0 告警**） |
-| C++ PM4 + Shim ASan/UBSan | `tools/run_cpp_tests.py` / `pm4_a740_test` + `compiler_shim_test` + `c11_cabi_check` | **`pm4_a740_test` PASS**、**`compiler_shim_test` PASS**、**`c11_cabi_check` PASS**（ASan/UBSan clean）；`tools/run_cpp_tests.py` 因上游硬编码 `/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump` 缺失而退出码 1（属上游既有限制） |
-| ObjC++ Host Runtime | `python3 tools/run_objc_tests.py` | **PASS**（`ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`，零 `-Werror` 失败） |
-| KMD 主机测试 | `bash drivers/soc/gpu/macos/tests/run-host-tests.sh`（覆盖 `muyu_gpu_dcvs_host`、`muyu_thermal_host`、`muyu_rpmh_cmddb_host`、`muyu_ifpc_pwrup_host`，`-std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined`；可由 `sh tools/test-host.sh` 自动发现；对应 KMD 清理提交 `db6d701` + `b7dbd2c`） | **PASS**（**4/4 全部通过**，零告警、ASan/UBSan clean） |
-| `arm64e` PAC 与签名审计 | `build-native-metal-v2.py`、`rust-pac-rewrite.py`、`codesign -d --verbose=4` | **PASS**：`AUDIT PASS: 50 jump-table br preserved, 55 tail-call br + 598 blr routed through PAC trampolines`；`Mach-O 64-bit bundle arm64e`；`Page size=4096`；`CDHash=3b699da4c33ad7857b037c8f09e78bfd119dec17` |
-| 38 补丁全序列净合入验证 | `git apply --check && git apply`（`0001..0038` @ 干净 `aaaa1f9b` 临时 worktree） | **PASS**：`APPLIED_COUNT=38`，且 `diff -rq -x '.git' -x 'target' -x '__pycache__' -x 'build'` 与 `nmv2-work/src`（`791d574`）退出码 0（`DIFF_EXIT=0`，零差异） |
+| C11 头文件严格检查 | `cc -std=c11 -Wall -Werror -I schema/include -fsyntax-only /tmp/probe.c` | **PASS**（exit 0，`C11 PROBE PASS`） |
+| Schema 契约校验 | `python3 tools/verify_schemas.py` | **PASS**（`4 schemas validated (34 structs, 0 implicit padding)`、`C++ schema_layout_test` clean、`native_metal_schema` 4/4 passed） |
+| 工作区全部 Rust crate（严格 `-D warnings`） | `RUSTFLAGS="-D warnings" cargo test -p native-metal-schema -p metal-plan -p backend-xnu-adreno` 与 `RUSTFLAGS="-D warnings" cargo test -p native-metal-v2-ffi -- --test-threads=1`，及 `--target arm64e-apple-darwin --release` | **PASS**（`4 + 67 + 25 + 50 = 146/146` 全部通过、**0 告警**；含 Wave 51 `wave51_fused_replay_and_commit_with_seeds_valid_and_truncated`；`arm64e --release` 同样 **0 告警**） |
+| C++ PM4 + Shim ASan/UBSan | `pm4_a740_test` + `compiler_shim_test`（`-fsanitize=address,undefined`）；及 `tools/run_cpp_tests.py` | **`pm4_a740_test` PASS**（含 Wave 50 A735 瞬态深度+线性 `LOAD` 保持 HW VSC 测试）、**`compiler_shim_test` PASS**（ASan/UBSan clean）；`tools/run_cpp_tests.py` 因上游硬编码 Linux `/home/rinnrei/.../cffdump` 缺失而退出码 1（既有限制） |
+| AIR -> NIR -> IR3 单元测试 | `test_air_v6_unit`（ASan/UBSan + host Mesa） | **Wave 50 新增与 v36 测试 PASS**（`wave50_adaptive_constlen_and_cache_key`、`pr71` `v36`）；保留上游 `791d574` 既有 3 项旧失败（`v10 const-buf` 预期 `v25`、`fc-harvest` JSONL 与 `r8b_ir3_spill_matrix_budget_guard`）未改 |
+| ObjC++ Host Runtime（含活体 AIR） | `python3 tools/run_objc_tests.py --mesa-src .../mesa-nativemetal --mesa-build .../mesa-host` | **PASS**（`ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED`，零 `-Werror` 失败） |
+| Display / KMD 主机测试与 KC 重编 | `muyu_dpu_host`、`gop_host`、`bash drivers/soc/gpu/macos/tests/run-host-tests.sh`、`python3 tools/build collection ... --persistent-data` | **全部 PASS**：`muyu_dpu_host` PASS、`gop_host` `2553 checks, 0 failures`、KMD **5/5 PASSED**（含 `muyu_submit_manifest_host`）、KC 重编 exit 0（`kernelcollection-persistent.bin` `9ad85680...`） |
+| `arm64e` PAC 与签名审计 | `build-native-metal-v2.py`、`rust-pac-rewrite.py`、`codesign -d --verbose=4` | **PASS**：`AUDIT PASS: 50 jump-table br preserved, 55 tail-call br + 599 blr routed through PAC trampolines`；`Mach-O 64-bit bundle arm64e`；`Page size=4096`；`CDHash=614f6dd885dff38514e65f095a357cb81759402e` |
+| 40 补丁全序列净合入验证 | `git apply --check && git apply`（`0001..0040` @ 干净 `aaaa1f9b` 临时 worktree）+ `0001..0038` 字节比对 | **PASS**：`Patch count: 40`、`DIFF CLEAN (40 patches)`、`0001-0038 BYTE-IDENTICAL OK` |
 
 ## 4. 构建产物与当前部署状态（`/Users/yujiale/muyu-build/native-metal-v2/`）
 
-- **当前启动方式**：**仅使用易失性 RAM 启动镜像**通过 `fastboot boot /Users/yujiale/muyu-build/native-metal-v2/boot-native-metal-v2-ram.img`（携带 `muyu-gpu-metal=2 ca-metal-stats=1 data-persist=2 data-store-flatten=0 piano-reset-after=240`）引导，**尚未持久化刷写到 ESP `BOOT.BIN` 或平板 UFS 分区**。平板持久化分区中的原有内容未受影响。
-- Wave 47-C 包已完成用户态 `NativeAdrenoMetalV2.bundle` 重编与 RAM 镜像重打包并全量通过离线门禁；`kernelcollection-persistent.bin`（`8ae96b9a...`）复用既有一份，本轮 KMD 源码清理待下次内核容器重建 KC 时合入（实机最新真机遥测基线仍为 Wave 47-B）。
-- `boot-native-metal-v2-ram.img` 受单次 `fastboot boot` 240 MiB 上限约束，`scratch-data-nmv2-ram.img` 基于干净底包仅注入 `NativeAdrenoMetalV2.bundle` 与 `Library/GPUBundles/NativeAdrenoMetalV2.publish`。
+- **当前启动方式**：**仅构建易失性 RAM 启动镜像**（`boot-native-metal-v2-ram.img`，携带 `muyu-gpu-metal=2 sheng-gpu-preempt=1 piano-dpu-cursor=1 piano-dpu-ubwc=1 ca-metal-stats=1 data-persist=2 data-store-flatten=0 piano-reset-after=240`），**尚未刷入设备或写入 ESP `BOOT.BIN` / UFS 分区**。Wave 48–51 待下一步 `fastboot boot` 上机取遥测验证，实机最新已采集遥测仍为 Wave 47-B/C（另见章节 5）。
+- `kernelcollection-persistent.bin` 已于本轮重编合入 Wave 48 KMD（Methods 19/20/21 + 双环抢占）与 Wave 49 Display（`PianoDpu` + `NativeGopDisplay` 硬件光标/UBWC4）；`scratch-data-nmv2-ram.img` 已通过 `stage-metal-seed.py` 注入最新 Wave 51 `NativeAdrenoMetalV2.bundle` 与 `.publish` 标记。
 
 | 文件 | 大小 (B) | SHA-256 |
 | --- | ---: | --- |
-| `boot-native-metal-v2-ram.img` | 174,575,616 | `297ed698ddf50cab8e9fdeaacf55e58f3370c9fbf07abd5c843cc298145e1165` |
-| `kernelcollection-persistent.bin` | 112,820,224 | `8ae96b9aaa5d0ccc615a6596f18bdca3e1b548f6e4450e0e4e717e3bed17ffc5` |
-| `scratch-data-nmv2-ram.img` | 57,596,848 | `7f30d3966668fa041a191ad8fbb726e42932a3e5ad78def02e72a4976ccef795` |
-| `apple-gpu-nmv2.trustcache` | 451,316 | `cc828acd4279586226c16651ec1a1d79c40cd1c18e8d40bc7c9583aabbe23958` |
+| `boot-native-metal-v2-ram.img` | 174,886,912 | `553248e8bbb565c1b73e410daa89db9af3e2f0d6c9617b411d9d88cbf73239c2` |
+| `kernelcollection-persistent.bin` | 112,820,224 | `9ad85680e34dd6e3aebc452c5c1b0f956129023679442987267d963a8812d99f` |
+| `scratch-data-nmv2-ram.img` | 57,908,272 | `49db9d58c2918bee677e9d635835dc3fe1f66a28c344622b9c97d7d5deb97010` |
+| `apple-gpu-nmv2.trustcache` | 451,316 | `b08ea1f0cbf49841d3ed24b3b0b7c1a4472fff095b79b0dfb94c717d520ba500` |
 | `muyu.fd` | 3,145,728 | `95ee72818af751b9b2d546af2aaadc8b5f6f72a030306cedad4ee508d508929a` |
-| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 15,117,728 | `1823a2838499d7aff0ce565898d3894f3aa7b7738bc0e268eb5c015b10410670` |
+| `graphics/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2` | 15,117,664 | `89952b8afc4324bf64007926e332df0cd3e43059c04ba8e2d7fa9aee992ad783` |
 
 ### Wave 47-A `WS-Metal` heap 纹理分配分段遥测字段说明
 仅当 `WindowServer` 且内核启动参数包含 `ca-metal-stats=1` 时，`logPassEmitPeriodic` 会在现有遥测通道附带 3 行短字段（关闭时零开销）：
