@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import tomllib
+import zlib
 
 PROJECT = Path('/project')
 WORK = Path.cwd()
@@ -332,7 +334,7 @@ def touch_driver():
         fw_c,
     ]
     compile_driver(
-        'MuyuTouch', sources, [INCLUDE, OUTPUT / 'include-shim', touch],
+        'MuyuTouch', sources, [INCLUDE, OUTPUT / 'include-shim', touch, DRIVERS / 'soc/gpu/include'],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
         descriptor=touch / 'MuyuTouch.json',
     )
@@ -449,14 +451,10 @@ def gpu_driver():
         'MuyuGpu', sources, includes,
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', build_id_def],
         descriptor=gpu / 'MuyuGpu.json',
-        extra_flags=['-Wno-sign-compare', '-Wno-unused-function', '-Wno-unused-variable',
-                     '-Wno-missing-field-initializers', '-Wno-overloaded-virtual',
-                     '-Wno-incompatible-pointer-types-discards-qualifiers',
-                     '-Wno-pointer-bool-conversion'],
     )
 
 
-def video_driver():
+def video_driver(persistent):
     video = DRIVERS / 'soc/video/PianoVideo'
     fw_path = INPUTS / 'vendor/vpu30_2v.mbn'
     expected_size = 2331336
@@ -468,6 +466,19 @@ def video_driver():
             sys.exit(f'Unexpected video firmware pin for {fw_path}: {len(fw_bytes)} B {fw_sha}')
     gen_dir = Path('/build/video')
     gen_dir.mkdir(parents=True, exist_ok=True)
+    # Volatile boots have no ESP dependency. Reuse the checked NGPUADD2
+    # unpacker so the compressed payload fits the KC's read-only segment.
+    ram_addon = not persistent and fw_path.is_file()
+    if ram_addon:
+        name = b'EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn\0'
+        packed = zlib.compress(fw_bytes, 9)
+        entry = (struct.pack('<IIQQ', len(name), 0o644, len(fw_bytes), len(packed))
+                 + name + bytes(-len(name) % 8) + packed + bytes(-len(packed) % 8))
+        addon = struct.pack('<8sIIQ', b'NGPUADD2', 1, 0, 24 + len(entry)) + entry
+        (gen_dir / 'PianoVideoRamAddon.h').write_text(
+            'static const uint8_t kRamAddon[] = {\n' +
+            ''.join(','.join(map(str, addon[i:i+32])) + ',\n' for i in range(0, len(addon), 32)) +
+            '};\n')
     digest_bytes = ', '.join(f'0x{expected_sha[i:i + 2]}' for i in range(0, 64, 2))
     (gen_dir / 'PianoVideoFirmwarePins.h').write_text(
         '/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n'
@@ -507,7 +518,7 @@ def video_driver():
         sources,
         target,
         includes=includes,
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'] + (['MUYU_VIDEO_RAM_ADDON=1'] if ram_addon else []),
     )
     vt_obj = target / 'PianoVideoVTParavirt.o'
     vt_late = target / 'PianoVideoVTParavirt.late.o'
@@ -663,8 +674,11 @@ def mvp_group(persistent=False):
     input_driver()
     backlight_driver()
     policy_driver()
+    thermal = DRIVERS / 'soc/thermal'
+    compile_driver('MuyuThermal', [thermal / 'MuyuThermal.cpp'], [INCLUDE, DRIVERS / 'soc/gpu/include'],
+                   ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'MuyuThermal.json')
     gpu_driver()
-    video_driver()
+    video_driver(persistent)
     usb_host_drivers()
     wifi_drivers()
     bluetooth_driver()

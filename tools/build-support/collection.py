@@ -17,7 +17,7 @@ OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
            'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
-           'MuyuBacklight', 'PianoPolicy', 'MuyuGpu',
+           'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
            'PianoUsbHost', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi', 'PianoWifiEthernet',
            'Sm8750Bluetooth')
 
@@ -161,7 +161,9 @@ def main():
     base = INPUTS / 'desktop_collection.bin'
     with tempfile.TemporaryDirectory(dir='/build') as temp:
         staging = Path(temp)
-        subprocess.run(['git', 'clone', '-q', '--local', WORK, staging / 'builder'], check=True)
+        # The pinned builder can be shallow. Git cannot hardlink a shallow clone.
+        clone_mode = '--no-local' if (WORK / '.git/shallow').is_file() else '--local'
+        subprocess.run(['git', 'clone', '-q', clone_mode, WORK, staging / 'builder'], check=True)
         builder = staging / 'builder'
         for group in ('k27-kc', 'k273-kc'):
             for patch in sorted((native / 'patches' / group).glob('*.patch')):
@@ -171,7 +173,8 @@ def main():
         subprocess.run(['python3', native / 'tooling/k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
         index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())
-        del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
+        bluetooth['patch_personalities'].pop('com.apple.iokit.IOUSBHostFamily', None)
+        bluetooth['patch_personalities'].pop('com.apple.driver.AppleUSBHostMergeProperties', None)
         specs[index] = staging / 'Sm8750Bluetooth.json'
         specs[index].write_text(json.dumps(bluetooth))
         identity = runpy.run_path('/project/tools/project_identity.py')

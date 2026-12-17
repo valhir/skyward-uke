@@ -134,6 +134,19 @@ firmware_gmu = "gen71100_gmu.bin"
 firmware_sqe = "gen71100_sqe.fw"
 firmware_zap = "gen71100_zap.mbn"
 
+[gpu.defaults]
+# Promoted default-on runtime policy (every flag retains its boot-arg =0/rollback override).
+metal_plugin = "NativeAdrenoMetalV2"
+opengl_bundle = "AppleMetalOpenGLRenderer"
+power_mode = 9
+dcvs = true
+ifpc = true
+llcc_mode = 3
+preempt_mode = 1
+owned_coherent = true
+dpu_ubwc = 2
+dpu_hw_cursor = 1
+
 [thermal]
 # Device-verified tsens-v2 controllers.
 tsens_tm = [0x0c228000, 0x0c229000, 0x0c22a000]
@@ -585,7 +598,7 @@ amp_reset_gpios = [30, 149, 123, 124]
 amp_irq_gpios = [47, 69, 31, 129]
 landscape_slot_positions = ["bottom-left", "top-right", "top-left", "bottom-right"]
 default_atten = 0x60
-min_atten = 0x40
+min_atten = 0x18
 max_atten = 0x180
 volume_floor_db = -42
 
@@ -621,3 +634,45 @@ supply_names = ["bobb1", "ldob7"]
 supply_mv = [0, 1800]
 ldo_ppids = [0x1e4, 0x1c7]
 
+[video]
+# Verified from OS4.0.4.0 live-fdt.dts, videocc-pineapple.ko, gcc-cliffs.ko, msm_video.ko, and live dmesg (PROD_IRIS3_2P).
+compatible = "qcom,cliffs-vidc"
+core_base = 0x0aa00000
+core_size = 0xf0000
+gic_spi = 174
+vpp_pipes = 2
+videocc_base = 0x0aaf0000
+videocc_size = 0x10000
+carveout_base = 0x9899c000
+carveout_size = 0x800000
+smmu_base = 0x15000000
+smmu_size = 0x100000
+smmu_streams = [0x1940, 0x1947]
+firmware = "vpu30_2v.mbn"
+firmware_size = 2331336
+firmware_sha256 = "900bd7ff545789b8a0c4cac214a842dfa16071f51bcdc286c12a1d520a7540e9"
+pas_id = 9
+gcc_video_ahb_clk = 0x32004
+gcc_video_axi0_clk = 0x32018
+gcc_video_axi1_clk = 0x32024
+videocc_mvs0c_gdsc = 0x804c
+videocc_mvs0c_clk = 0x8064
+videocc_mvs0c_div2 = 0x8070
+videocc_mvs0_gdsc = 0x80a4
+videocc_mvs0_clk = 0x80b8
+videocc_mvs0_div = 0x80c4
+videocc_mvs0_rcg = 0x8000
+videocc_ahb_clk = 0x80f4
+videocc_xo_clk = 0x8124
+videocc_sleep_clk = 0x8140
+videocc_mvs0_shift = 0x8128
+videocc_mvs0c_shift = 0x812c
+pll0_l = 0x1e
+pll0_cal_l = 0x44
+pll0_alpha = 0x0
+pll0_config_ctl = 0x20485699
+pll0_config_ctl_u = 0x00182261
+pll0_config_ctl_u1 = 0x82aa299c
+pll0_user_ctl_u = 0x5
+opp_mhz = [192, 240, 338, 366, 444, 533]
+ubwc_config = [8, 32, 16, 0, 1, 1, 1]
