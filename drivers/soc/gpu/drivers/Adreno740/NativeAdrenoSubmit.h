@@ -63,6 +63,7 @@ private:
         uint64_t handles[NativeAdrenoSubmitMaxBuffers]{};
         uint64_t queue=0;
         bool active=false;
+        bool retiring=false;  /* Claimed by two-phase unlocked acquireDeviceWrites() pass */
         uint64_t vm_next=0;   /* NativeAdrenoVm::nextHandle() at submission: a mapping with a handle from it on came later */
         NativeAdrenoVm *vm=nullptr;   /* the GPU address space (process page table) the job's buffers belong to */
         uint32_t context=0;           /* the ring context it ran in (NativeAdrenoRing::useContext) */
@@ -118,6 +119,7 @@ private:
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptAgingUs=24000,PreemptAgingSliceUs=4000};   /* switch watchdog 1 s; a ring-1 job unreached for 2 s */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
+    bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0;
     void markPreemptDead(uint32_t reason);
@@ -141,7 +143,7 @@ private:
     uint32_t scratch_words_[NativeAdrenoSubmitMaxBuffers*4]{};
     Job *find(uint32_t fence);
     Job *free();
-    IOReturn release(Job &);
+    IOReturn release(Job &,bool acquire_imports=true);
     IOReturn poison();
     int32_t next_owner_=0;
     /* Lock-free fence progress snapshot (seqlock-protected): updated under the caller's lock on every submit,
@@ -156,6 +158,7 @@ private:
         uint32_t frozen_issued=0;
         uint32_t frozen_retired=0;
         bool active=false;
+        bool retiring=false;  /* Claimed by two-phase unlocked acquireDeviceWrites() pass */
         bool recovering=false;
     };
     mutable uint32_t fence_seq_=0;
@@ -186,6 +189,10 @@ public:
     bool preemptIrq();
     /* Global completed prefix for scanout: later completions on another ring cannot skip pending work. */
     bool fenceProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr);
+    bool hasRetiringFenceAtOrBefore(uint32_t fence) const;
+    bool isFenceRetiring(uint32_t fence) const {return hasRetiringFenceAtOrBefore(fence);}
+    bool hasAnyRetiring() const;
+    void setDeferSubmitAcquire(bool on) {defer_submit_acquire_=on;}
     /* Lock-free global completed prefix using the seqlock snapshot + hardware memptrs reads (never blocks on g.lock). */
     bool fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
     /* Software-retired prefix (every fence <= *retired has strictly finished release(*job)); caller holds g.lock. */
@@ -238,7 +245,23 @@ public:
     IOReturn waitRange(uint64_t first,uint64_t count,const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* Retires (without waiting) every job whose fence the CP has already passed, so completed work never pins buffers or
      * job slots just because nobody called wait(). */
-    IOReturn retireCompleted();
+    static constexpr size_t RetireBatchMaxJobs=8;
+    static constexpr size_t RetireBatchMaxAcquires=32;
+    struct RetireBatch {
+        Job *jobs[RetireBatchMaxJobs]{};
+        size_t job_count=0;
+        NativeAdrenoVm::AcquireItem acquires[RetireBatchMaxAcquires]{};
+        size_t acquire_count=0;
+        uint32_t inline_retired=0;
+        bool more=false;
+    };
+    IOReturn retireCompleted(bool skip_acquire_jobs=false);
+    /* Two-phase unlocked retirement: beginRetireCompleted() retires zero-maint jobs inline and collects
+     * pinned dc civac items for jobs needing cache invalidation; caller unlocks g.lock to run
+     * acquireDeviceWrites(), then calls finishRetireCompleted() back under g.lock. */
+    IOReturn beginRetireCompleted(RetireBatch *batch);
+    IOReturn finishRetireCompleted(const RetireBatch &batch);
+    void abortRetireBatch(RetireBatch &batch);
     /* Waits for every outstanding job in submission order and retires its references. */
     IOReturn waitAll(const NativeAdrenoRingClock *,uint32_t timeout_us);
     /* Polls the CP timestamp; on completion retires every buffer reference. A fence whose job was already retired (by

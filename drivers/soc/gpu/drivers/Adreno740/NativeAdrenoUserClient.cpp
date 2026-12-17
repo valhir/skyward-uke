@@ -8,8 +8,18 @@ extern "C" volatile uint32_t native_adreno_trace_stage;
 /* 0 keeps user BOs cacheable and maintained before every submission (int-070..097); the board sets it from the sheng-gpu-wc boot argument. */
 /* sheng-gpu-owned-coherent=1: the GPU's own BOs use the IO-coherent path (CPU write-back view, GPU write-back inner-shareable mapping) instead of
  * write-combine: no write-combined audit and no cache maintenance per submission. Effective only once the board proved IO coherence. */
-extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0;extern volatile uint32_t native_adreno_io_coherent;}
-static bool ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
+extern "C" {volatile uint32_t native_adreno_wc_enabled=1,native_adreno_owned_coherent=0,native_adreno_import_rw_coherent=~0u;extern volatile uint32_t native_adreno_io_coherent;}
+bool NativeAdrenoUserClient::ownedCoherent() {return native_adreno_owned_coherent && native_adreno_io_coherent;}
+bool NativeAdrenoUserClient::importRwCoherentEnabled()
+{
+    if(native_adreno_import_rw_coherent==~0u) {
+        uint32_t on=1;
+        PE_parse_boot_argn("gpu-import-rw-coherent",&on,sizeof on);
+        native_adreno_import_rw_coherent=on?1u:0u;
+    }
+    return native_adreno_import_rw_coherent!=0;
+}
 bool NativeAdrenoUserClient::systemWriteCombined() {return native_adreno_wc_enabled && !ownedCoherent();}
 /* BoImport record: [0] calls, [1] refused, [2..5] last refusal (status, stage, bytes, address), [6..9] first refusal. Stages 1..3 are this file's
  * checks, 10..19 NativeAdrenoMemory::importTask's. */
@@ -235,6 +245,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
         NativeAdrenoParamsSubmitManifestFlex|
         ((&native_adreno_status_page_ready && native_adreno_status_page_ready())?NativeAdrenoParamsStatusPage:0u)|
         (ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
+        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
         (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
@@ -362,6 +373,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
             return kIOReturnBadArgument;
         if(!entry->memory.ownerUncached())
             return kIOReturnUnsupported;
+    }
+    if(entry->memory.imported() && (permissions&2u) && request->writeback) {
+        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
+            return kIOReturnBadArgument;
     }
     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
      * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay

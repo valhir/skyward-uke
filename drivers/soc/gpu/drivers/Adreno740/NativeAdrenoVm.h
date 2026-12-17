@@ -5,6 +5,7 @@
 #include "NativeAdrenoSmmuMemory.h"
 #include "ArmSmmu4KStreams.h"
 #include "NativeAdrenoHandleIndex.h"
+#include "NativeAdrenoPhysPageIndex.h"
 struct NativeAdrenoVmRegion {
     NativeAdrenoTablePages *tables;
     ArmSmmu4KLiveArena *arena;
@@ -44,6 +45,8 @@ struct NativeAdrenoVmManifestAccess {
 };
 extern "C" volatile uint64_t native_adreno_manifest_stats[8];
 class NativeAdrenoVm final {
+    enum : uint8_t { AliasSelf = 1, AliasOwned = 2 };
+    struct AliasEdge { uint32_t a, b; }; /* symmetric live imported alias pair (a < b, mappings_[] indices) */
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
         uint64_t handle=0,iova=0;
@@ -53,9 +56,24 @@ class NativeAdrenoVm final {
         bool shared=false,in_reassert=false,in_coherent_skip=false;
         uint64_t last_cpu_tag=0;
         uint64_t surface_gen=0;
+        uint32_t gpu_write_jobs=0; /* M4.8 R1-2: submitted GPU-write jobs not yet retired via acquireImported* */
+        uint32_t maint_pins=0;     /* Active unlocked acquireDeviceWrites() passes pinning this mapping against unmap */
+        uint8_t alias_flags=0;     /* AliasSelf | AliasOwned */
+        uint32_t alias_peers=0;    /* incident count in alias_edges_ */
+        uint64_t phys_min=0,phys_max=0; /* [min physical, max physical+bytes) of mapped spans */
     };
     Mapping *mappings_=nullptr;
     NativeAdrenoHandleIndex index_;   /* live handle -> its mappings_ slot */
+    NativeAdrenoPhysPageIndex phys_index_; /* lazy 4 KiB pfn4 -> owner/refcount for live imported mappings */
+    AliasEdge *alias_edges_=nullptr;
+    size_t alias_edges_count_=0,alias_edges_capacity_=0;
+    uint32_t imported_count_=0,imported_aliases_owned_=0;
+    bool alias_degraded_=false;
+    uint32_t vm_maint_pins_=0;
+    bool addAliasEdge(uint32_t s1,uint32_t s2);
+    void removeAliasEdgesFor(uint32_t slot);
+    void trackImportedMap(Mapping *record,uint32_t my_slot);
+    void trackImportedUnmap(Mapping *record,uint32_t my_slot);
     size_t free_hint_=0;   /* no free mappings_ slot below it */
     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
     size_t class_spans_[16]{};   /* mapped spans per alias class, so a map counts the other classes without a walk */
@@ -167,6 +185,22 @@ public:
      * (an IOSurface) reads what the GPU wrote, not a line prefetched while the GPU ran. Jobs name only their IBs, so every such BO
      * is covered. int-071: an imported render target read back 672 of 4096 texels stale. */
     IOReturn acquireImported();
+    struct AcquireItem {
+        NativeAdrenoVm *vm=nullptr;
+        uint64_t vm_handle=0;
+        NativeAdrenoMemory *memory=nullptr;
+        size_t offset=0;
+        size_t bytes=0;
+        uint32_t gpu_write_dec=0;
+        IOReturn status=kIOReturnSuccess;
+    };
+    enum class AcquireCollect : uint8_t { DoneInline, Collected, Overflow, Error };
+    bool needsAcquireWork() const;
+    AcquireCollect collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count);
+    IOReturn finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status);
+    void unpinAcquireItem(uint64_t vm_handle);
+    bool hasPinnedConflict(const NativeAdrenoVmManifestAccess *manifest,size_t manifest_count,
+        bool manifest_complete,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring=false) const;
     /* Diagnostic, never a proof of coherence: the 32-bit word at a mapped GPU address as the kernel's cacheable alias reads it
      * and, when the board installed native_adreno_dram_read32, as DRAM reads it through an uncached mapping (else ~0). */
     IOReturn sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const;

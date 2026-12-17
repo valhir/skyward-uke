@@ -46,6 +46,10 @@ void native_gpu_dcvs_note_retire(uint32_t) {}
 void native_gpu_dcvs(void) {}
 void native_gpu_trace_record(uint32_t, int32_t, uint64_t, uint32_t) {}
 NativeAdrenoGpuContext *NativeAdrenoGpuContextObject() { return nullptr; }
+extern volatile uint32_t native_adreno_io_coherent;
+extern volatile uint32_t native_adreno_owned_coherent;
+extern volatile uint32_t native_adreno_import_rw_coherent;
+extern volatile uint32_t native_adreno_smmu_observe_diag[12];
 }
 void NativeAdrenoNotePhase(unsigned, size_t) {}
 IOReturn NativeAdrenoMaintainOwnedPages(void *, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
@@ -83,9 +87,13 @@ struct FakeMemState {
 
 static std::unordered_map<const NativeAdrenoMemory *, std::unique_ptr<FakeMemState>> gMem;
 static bool gPressure = false;
+static bool gImportUncachedNext = false;
+static bool gForceAcquireError = false;
+static int gObserveInjectRemaining = 0;
 static uint64_t gNextPhys = 0x80000000ull;
 
 static uint64_t gTotalPublishCalls = 0;
+static uint64_t gTotalAcquireCalls = 0;
 
 bool NativeAdrenoMemory::memoryPressure() { return gPressure; }
 bool NativeAdrenoMemory::ownsAnyPage(const NativeAdrenoPhysicalSpan *, size_t) { return false; }
@@ -134,11 +142,13 @@ IOReturn NativeAdrenoMemory::importTask(void *, uint64_t address, size_t bytes, 
     st->addr = address;
     st->bytes = bytes;
     st->imported = true;
+    st->owner_uncached = gImportUncachedNext;
     st->span = {0, gNextPhys, bytes};
     gNextPhys += ((bytes + 4095ull) & ~4095ull);
     FakeMemState *raw = st.get();
     gMem[this] = std::move(st);
     imported_ = reinterpret_cast<IOMemoryDescriptor *>(0x1);
+    owner_uncached_ = gImportUncachedNext;
     bytes_ = bytes;
     span_count_ = 1;
     spans_ = &raw->span;
@@ -155,6 +165,7 @@ IOReturn NativeAdrenoMemory::release() {
     gMem.erase(this);
     descriptor_ = nullptr;
     imported_ = nullptr;
+    owner_uncached_ = false;
     spans_ = nullptr;
     bytes_ = 0;
     span_count_ = 0;
@@ -186,7 +197,8 @@ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset, size_t bytes, bool,
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t, size_t, unsigned) {
-    return kIOReturnSuccess;
+    ++gTotalAcquireCalls;
+    return gForceAcquireError ? kIOReturnIOError : kIOReturnSuccess;
 }
 
 // ---- Minimal ArmSmmu4K stubs for host VM unit testing ----
@@ -195,11 +207,19 @@ extern "C" {
 ArmSmmu4KStatus ArmSmmu4KObserveStreams(const ArmSmmu4KIo *, const ArmSmmu4KStreamState *,
                                         const ArmSmmu4KContextConfig *, ArmSmmu4KStreamResult *r) {
     if (r) std::memset(r, 0, sizeof(*r));
+    if (gObserveInjectRemaining > 0) {
+        --gObserveInjectRemaining;
+        return ArmSmmu4KStateMismatch;
+    }
     return ArmSmmu4KSuccess;
 }
 ArmSmmu4KStatus ArmSmmu4KObserveOwnedStreams(const ArmSmmu4KIo *, const ArmSmmu4KStreamState *,
                                              const ArmSmmu4KContextConfig *, ArmSmmu4KStreamResult *r) {
     if (r) std::memset(r, 0, sizeof(*r));
+    if (gObserveInjectRemaining > 0) {
+        --gObserveInjectRemaining;
+        return ArmSmmu4KStateMismatch;
+    }
     return ArmSmmu4KSuccess;
 }
 ArmSmmu4KStatus ArmSmmu4KFaultStreams(const ArmSmmu4KIo *, ArmSmmu4KStreamState *, ArmSmmu4KStreamResult *r) {
@@ -369,7 +389,7 @@ struct EnvFixture {
     NativeAdrenoRingClock rclock{};
     bool attached = false;
 
-    bool init(bool enable_preempt = false, unsigned preempt_mode = 1) {
+    bool init(bool enable_preempt = false, unsigned preempt_mode = 1, bool ttbr0_switched = false) {
         gActiveTableStore = &tstore;
         if (table_pages.begin(36) != kIOReturnSuccess)
             return false;
@@ -386,6 +406,7 @@ struct EnvFixture {
         cfg.lower = &arena_cfg;
         cfg.lower_tables = &lower_state.tables;
         cfg.asid = 1;
+        cfg.ttbr0_switched = ttbr0_switched ? 1u : 0u;
         streams = {};
         streams.bank = 0;
         lower_arena = {};
@@ -676,12 +697,228 @@ void testPreemptionRouting() {
     CHECK(uc.liveObjects() == 0);
 }
 
+void testSmmuObserveRetryAndPhysIndex() {
+    // PR #38: inject 2 transient StateMismatch errors during vm.attach()->observe() with ttbr0_switched=1.
+    for (int i = 0; i < 12; ++i) native_adreno_smmu_observe_diag[i] = 0;
+    {
+        EnvFixture env_retry;
+        gObserveInjectRemaining = 2;
+        CHECK(env_retry.init(false, 1, true));
+        CHECK(native_adreno_smmu_observe_diag[0] == 1);
+        CHECK(native_adreno_smmu_observe_diag[1] == 2);
+        CHECK(native_adreno_smmu_observe_diag[2] == 2);
+        CHECK((native_adreno_smmu_observe_diag[11] & 0x1000u) != 0u);
+    }
+
+    // >64 consecutive StateMismatch -> attach fails cleanly and records failure in diag[11].
+    {
+        EnvFixture env_fail;
+        gObserveInjectRemaining = 65;
+        CHECK(!env_fail.init(false, 1, true));
+        CHECK((native_adreno_smmu_observe_diag[11] & 0x1000u) == 0u);
+        gObserveInjectRemaining = 0;
+        (void)env_fail.table_pages.release();
+    }
+
+    // PR #36: publishManifest over imported BO hits O(pages) phys_index_ path cleanly without poisoning.
+    EnvFixture env;
+    CHECK(env.init(false));
+    NativeAdrenoMemory bo3;
+    CHECK(bo3.importTask(nullptr, 0x30020000ull, 8192, 36, 8192, nullptr) == kIOReturnSuccess);
+    uint64_t h3 = 0;
+    CHECK(env.vm.map(&bo3, 0, 0x20000000ull, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u, &h3) == kIOReturnSuccess);
+    NativeAdrenoVmManifestAccess acc{};
+    acc.handle = h3;
+    acc.offset_pages = 0;
+    acc.pages_and_flags = 2u | NativeAdrenoAccessRead | NativeAdrenoAccessWrite;
+    acc.cpu_tag = 1u;
+    CHECK(env.vm.publishManifest(&acc, 1, true, true) == kIOReturnSuccess);
+    CHECK(env.vm.unmap(h3) == kIOReturnSuccess);
+    CHECK(bo3.release() == kIOReturnSuccess);
+}
+
+void testImportRwCoherentFixA() {
+    const uint32_t saved_io = native_adreno_io_coherent;
+    const uint32_t saved_owned = native_adreno_owned_coherent;
+    const uint32_t saved_rw = native_adreno_import_rw_coherent;
+
+    native_adreno_io_coherent = 1u;
+    native_adreno_owned_coherent = 1u;
+    native_adreno_import_rw_coherent = ~0u;
+
+    {
+        EnvFixture env;
+        CHECK(env.init(false));
+
+        NativeAdrenoUserClient app;
+        CHECK(app.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+        app.setRenderServer(false);
+        NativeAdrenoAbiParams params{};
+        CHECK(app.query(&params) == kIOReturnSuccess);
+        CHECK((params.flags & NativeAdrenoParamsImportRwCoherent) != 0u);
+
+        NativeAdrenoUserClient ws;
+        CHECK(ws.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+        ws.setRenderServer(true);
+        NativeAdrenoAbiParams ws_params{};
+        CHECK(ws.query(&ws_params) == kIOReturnSuccess);
+        CHECK((ws_params.flags & NativeAdrenoParamsImportRwCoherent) == 0u);
+
+        // App client: RW WB-IS (writeback=1, shareability=3) succeeds on cached import.
+        NativeAdrenoAbiBoImport imp{};
+        imp.address = 0x50000000ull;
+        imp.bytes = 4096;
+        NativeAdrenoAbiBoAllocReply imp_rep{};
+        CHECK(app.importBo(&imp, reinterpret_cast<void *>(0x1), &imp_rep) == kIOReturnSuccess);
+
+        NativeAdrenoAbiBoMap mreq{};
+        mreq.handle = imp_rep.handle;
+        mreq.iova = 0x30000000ull;
+        mreq.permissions = ArmSmmu4KRead | ArmSmmu4KWrite;
+        mreq.writeback = 1u;
+        mreq.shareability = 3u;
+        NativeAdrenoAbiBoMapReply mrep{};
+        CHECK(app.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnSuccess);
+
+        // Non-IS (shareability=2) with writeback=1 -> rejected on a fresh import.
+        NativeAdrenoAbiBoImport imp_nonis{};
+        imp_nonis.address = 0x50010000ull;
+        imp_nonis.bytes = 4096;
+        NativeAdrenoAbiBoAllocReply imp_nonis_rep{};
+        CHECK(app.importBo(&imp_nonis, reinterpret_cast<void *>(0x1), &imp_nonis_rep) == kIOReturnSuccess);
+        mreq.handle = imp_nonis_rep.handle;
+        mreq.iova = 0x30010000ull;
+        mreq.shareability = 2u;
+        CHECK(app.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnBadArgument);
+
+        // Owner uncached imported BO -> writeback=1 RW rejected.
+        gImportUncachedNext = true;
+        NativeAdrenoAbiBoImport imp_uc{};
+        imp_uc.address = 0x50020000ull;
+        imp_uc.bytes = 4096;
+        NativeAdrenoAbiBoAllocReply imp_uc_rep{};
+        CHECK(app.importBo(&imp_uc, reinterpret_cast<void *>(0x1), &imp_uc_rep) == kIOReturnSuccess);
+        gImportUncachedNext = false;
+        mreq.handle = imp_uc_rep.handle;
+        mreq.iova = 0x30020000ull;
+        mreq.shareability = 3u;
+        CHECK(app.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnBadArgument);
+
+        // Render server (WindowServer) -> writeback=1 RW rejected on imported BO.
+        NativeAdrenoAbiBoImport ws_imp{};
+        ws_imp.address = 0x50030000ull;
+        ws_imp.bytes = 4096;
+        NativeAdrenoAbiBoAllocReply ws_imp_rep{};
+        CHECK(ws.importBo(&ws_imp, reinterpret_cast<void *>(0x1), &ws_imp_rep) == kIOReturnSuccess);
+        mreq.handle = ws_imp_rep.handle;
+        mreq.iova = 0x30030000ull;
+        mreq.writeback = 1u;
+        mreq.shareability = 3u;
+        CHECK(ws.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnBadArgument);
+
+        // Kill-switch native_adreno_import_rw_coherent=0 hides param and rejects writeback=1 RW.
+        native_adreno_import_rw_coherent = 0u;
+        CHECK(app.query(&params) == kIOReturnSuccess);
+        CHECK((params.flags & NativeAdrenoParamsImportRwCoherent) == 0u);
+        CHECK(app.releaseAll(&env.rclock, 100000) == kIOReturnSuccess);
+        CHECK(ws.releaseAll(&env.rclock, 100000) == kIOReturnSuccess);
+    }
+
+    native_adreno_io_coherent = saved_io;
+    native_adreno_owned_coherent = saved_owned;
+    native_adreno_import_rw_coherent = saved_rw;
+}
+
+void testUnlockedTwoPhaseRetireFixB() {
+    const uint32_t saved_io = native_adreno_io_coherent;
+    native_adreno_io_coherent = 0u; // force needsAcquireWork() == true on non-coherent imported RW BO
+
+    {
+        EnvFixture env;
+        CHECK(env.init(false));
+
+        NativeAdrenoMemory ib, imp;
+        CHECK(ib.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+        CHECK(imp.importTask(nullptr, 0x60000000ull, 8192, 36, 8192, nullptr) == kIOReturnSuccess);
+        uint64_t ib_h = 0, imp_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+        CHECK(env.vm.map(&imp, 0, 0x10010000ull, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u, &imp_h) == kIOReturnSuccess);
+
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        uint32_t f1 = 0, f2 = 0;
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f1, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f2, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        CHECK(env.submit.outstanding() == 2);
+
+        // Mark both f1 and f2 completed on ring 0.
+        env.hw.fence0[1] = f2;
+        NativeAdrenoSubmit::RetireBatch batch{};
+        CHECK(env.submit.beginRetireCompleted(&batch) == kIOReturnSuccess);
+        // f1 and f2 both collect; f1/f2 marked retiring=true, imp pinned against unmap.
+        CHECK(batch.job_count >= 1 && batch.acquire_count >= 1);
+        CHECK(env.submit.hasAnyRetiring());
+        CHECK(env.submit.hasRetiringFenceAtOrBefore(f1));
+        CHECK(env.vm.unmap(imp_h) == kIOReturnBusy);
+
+        // Full submit exclusion + wait/observeFence guard while retiring.
+        uint32_t f_busy = 0;
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f_busy, &env.rclock, nullptr, 0, false, false, false) == kIOReturnBusy);
+        CHECK(env.submit.wait(f1, &env.rclock, 0) == kIOReturnBusy);
+        CHECK(env.submit.observeFence(f1, &env.rclock, 0) == kIOReturnBusy);
+
+        // Run unlocked dc civac phase then finish.
+        const uint64_t acq_before = gTotalAcquireCalls;
+        for (size_t i = 0; i < batch.acquire_count; ++i) {
+            auto &it = batch.acquires[i];
+            it.status = it.memory->acquireDeviceWrites(it.offset, it.bytes, NativeAdrenoPhaseComplete);
+        }
+        CHECK(gTotalAcquireCalls == acq_before + batch.acquire_count);
+        CHECK(env.submit.finishRetireCompleted(batch) == kIOReturnSuccess);
+        CHECK(!env.submit.hasAnyRetiring());
+        if (env.submit.outstanding() > 0) {
+            NativeAdrenoSubmit::RetireBatch batch2{};
+            CHECK(env.submit.beginRetireCompleted(&batch2) == kIOReturnSuccess);
+            for (size_t i = 0; i < batch2.acquire_count; ++i) {
+                auto &it = batch2.acquires[i];
+                it.status = it.memory->acquireDeviceWrites(it.offset, it.bytes, NativeAdrenoPhaseComplete);
+            }
+            CHECK(env.submit.finishRetireCompleted(batch2) == kIOReturnSuccess);
+        }
+        CHECK(env.submit.outstanding() == 0);
+        CHECK(env.vm.unmap(imp_h) == kIOReturnSuccess);
+
+        // Abort path unpins maint_pins and clears job.retiring cleanly.
+        CHECK(env.vm.map(&imp, 0, 0x10010000ull, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u, &imp_h) == kIOReturnSuccess);
+        uint32_t f3 = 0;
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f3, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        env.hw.fence0[1] = f3;
+        NativeAdrenoSubmit::RetireBatch batch_abort{};
+        CHECK(env.submit.beginRetireCompleted(&batch_abort) == kIOReturnSuccess);
+        CHECK(env.submit.hasAnyRetiring());
+        env.submit.abortRetireBatch(batch_abort);
+        CHECK(!env.submit.hasAnyRetiring());
+        CHECK(env.submit.retireCompleted(false) == kIOReturnSuccess);
+        CHECK(env.submit.outstanding() == 0);
+
+        CHECK(env.vm.unmap(imp_h) == kIOReturnSuccess);
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(imp.release() == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+        CHECK(env.submit.detach() == kIOReturnSuccess);
+    }
+
+    native_adreno_io_coherent = saved_io;
+}
+
 } // namespace
 
 int main() {
     testAbiLayoutAndMethods();
     testManifestAndSurfaceGen();
     testPreemptionRouting();
+    testSmmuObserveRetryAndPhysIndex();
+    testImportRwCoherentFixA();
+    testUnlockedTwoPhaseRetireFixB();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

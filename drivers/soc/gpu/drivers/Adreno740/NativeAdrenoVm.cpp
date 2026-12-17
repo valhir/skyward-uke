@@ -57,14 +57,56 @@ struct PhaseClock {
     }
 };
 }
+/* Transient SMMU observe diagnostics for concurrent CP_SMMU_TABLE_UPDATE read races:
+ * [0]=recoveries [1]=total_attempts [2]=max_attempts [3]=last_scr0 [4]=last_tcr
+ * [5]=last_tcr2 [6]=last_sctlr [7]=last_cbar [8]=last_cba2r [9]=last_mair0
+ * [10]=last_streams_verified [11]=last_phase_flags */
+extern "C" {volatile uint32_t native_adreno_smmu_observe_diag[12];}
+static ArmSmmu4KStatus observeStreamsChecked(const ArmSmmu4KIo *io,const ArmSmmu4KStreamState *s,
+    const ArmSmmu4KContextConfig *c,ArmSmmu4KStreamResult *routes,bool all_streams)
+{
+    auto run=[&]() -> ArmSmmu4KStatus {
+        return all_streams?ArmSmmu4KObserveStreams(io,s,c,routes):ArmSmmu4KObserveOwnedStreams(io,s,c,routes);
+    };
+    ArmSmmu4KStatus status=run();
+    if(status!=ArmSmmu4KStateMismatch || !c || !c->ttbr0_switched)return status;
+    /* With in-ring per-process TTBR0 switching (CP_SMMU_TABLE_UPDATE), the GPU CP can briefly
+     * update CB0 TCR/SCTLR while another CPU thread runs observe*(). Re-observe across a bounded
+     * ~200 us window before concluding SMMU state is genuinely corrupted and poisoning the VM. */
+    const ArmSmmu4KStreamResult first=*routes;
+    unsigned attempts=0;
+    for(attempts=1;attempts<=64;++attempts) {
+        IODelay(3);
+        status=run();
+        if(status!=ArmSmmu4KStateMismatch)break;
+    }
+    native_adreno_smmu_observe_diag[3]=first.scr0;
+    native_adreno_smmu_observe_diag[4]=first.context.readback.tcr;
+    native_adreno_smmu_observe_diag[5]=first.context.readback.tcr2;
+    native_adreno_smmu_observe_diag[6]=first.context.readback.sctlr;
+    native_adreno_smmu_observe_diag[7]=first.context.readback.cbar;
+    native_adreno_smmu_observe_diag[8]=first.context.readback.cba2r;
+    native_adreno_smmu_observe_diag[9]=first.context.readback.mair0;
+    native_adreno_smmu_observe_diag[10]=first.streams_verified;
+    native_adreno_smmu_observe_diag[11]=(first.context.phase&0xffu)|(all_streams?0x100u:0u)|
+        (status==ArmSmmu4KSuccess?0x1000u:0u);
+    if(status==ArmSmmu4KSuccess) {
+        __atomic_add_fetch(&native_adreno_smmu_observe_diag[0],1u,__ATOMIC_RELAXED);
+        __atomic_add_fetch(&native_adreno_smmu_observe_diag[1],attempts,__ATOMIC_RELAXED);
+        uint32_t prev_max=__atomic_load_n(&native_adreno_smmu_observe_diag[2],__ATOMIC_RELAXED);
+        while(attempts>prev_max && !__atomic_compare_exchange_n(&native_adreno_smmu_observe_diag[2],
+            &prev_max,attempts,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+    }
+    return status;
+}
 ArmSmmu4KStatus NativeAdrenoVm::observe() const
 {
     ArmSmmu4KStreamResult routes;
-    ArmSmmu4KStatus status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);if(status)return status;
+    ArmSmmu4KStatus status=observeStreamsChecked(&io_,streams_,context_,&routes,true);if(status)return status;
     ArmSmmu4KLiveRegion lower=region(0),upper=region(1);ArmSmmu4KLiveResult audit;
     status=ArmSmmu4KLiveAuditContext(context_,lower.arena?&lower:nullptr,upper.arena?&upper:nullptr,&audit);
     if(status)return status;
-    return ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
+    return observeStreamsChecked(&io_,streams_,context_,&routes,true);
 }
 /* Global policy, the context image and the owned routes only. The scan of every other slot for a conflicting route read each
  * SMR/S2CR of the SMMU twice per map and unmap (int-152: 0.75 ms a pass, 1.3 s of the 3.2 s of 807 maps); observe(), which
@@ -72,7 +114,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observe() const
 ArmSmmu4KStatus NativeAdrenoVm::observeStreamsOnly() const
 {
     ArmSmmu4KStreamResult routes;
-    return ArmSmmu4KObserveOwnedStreams(&io_,streams_,context_,&routes);
+    return observeStreamsChecked(&io_,streams_,context_,&routes,false);
 }
 /* Every 64th table operation scans the SMMU's routes for a conflict with the owned ones; the ones between read no SMMU register
  * before the table transaction (int-159: a map read the owned routes before and after its transaction, 0.4 ms of its 1.7 ms). The
@@ -83,7 +125,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
     if(++since_audit_>=64) {
         since_audit_=0;
         ArmSmmu4KStreamResult routes;
-        ArmSmmu4KStatus status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
+        ArmSmmu4KStatus status=observeStreamsChecked(&io_,streams_,context_,&routes,true);
         if(status==ArmSmmu4KFault && !fault_streams_) {
             /* A transient CB0 context fault from another process or hang recovery may still be latched until the
              * 500 ms hangcheck clears it. Clear any latched CB0 fault and re-observe once before poisoning this VM. */
@@ -92,7 +134,7 @@ ArmSmmu4KStatus NativeAdrenoVm::observeCheap()
                 if(!ctx->endFault(fault) && fault[0]) {
                     IOLog("NativeAdrenoVm: observeCheap cleared transient CB0 fault asid=%u fsr=%#x far=%#x/%#x syn=%#x\n",
                           asid(),fault[0],fault[1],fault[2],fault[3]);
-                    status=ArmSmmu4KObserveStreams(&io_,streams_,context_,&routes);
+                    status=observeStreamsChecked(&io_,streams_,context_,&routes,true);
                 }
             }
         }
@@ -138,6 +180,8 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
     memset(mappings_,0,sizeof(Mapping)*64);
     free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));order_count_[0]=order_count_[1]=0;
     publish_count_=reassert_wc_count_=coherent_skip_count_=0;
+    imported_count_=imported_aliases_owned_=vm_maint_pins_=0;
+    alias_degraded_=false;
     publish_io_coherent_=native_adreno_io_coherent;
     io_=*io;context_=context;streams_=streams;budget_=budget;
     if(lower)regions_[0]=*lower;if(upper)regions_[1]=*upper;
@@ -181,6 +225,11 @@ void NativeAdrenoVm::freeTables()
     if(order_)IODeleteData(order_,uint32_t,mapping_capacity_);
     if(publish_slots_)IODeleteData(publish_slots_,uint32_t,mapping_capacity_);
     index_.release();
+    phys_index_.release();
+    if(alias_edges_)IODeleteData(alias_edges_,AliasEdge,alias_edges_capacity_);
+    alias_edges_=nullptr;alias_edges_count_=0;alias_edges_capacity_=0;
+    imported_count_=imported_aliases_owned_=vm_maint_pins_=0;
+    alias_degraded_=false;
     changes_=nullptr;alias_scratch_=nullptr;mappings_=nullptr;order_=nullptr;publish_slots_=nullptr;
     capacity_=mapping_capacity_=publish_count_=reassert_wc_count_=coherent_skip_count_=0;
 }
@@ -263,31 +312,57 @@ IOReturn NativeAdrenoVm::preflight(const NativeAdrenoMemory *memory,unsigned upp
     }
     if(a->config.output_bits<32 || a->config.output_bits>48)return kIOReturnBadArgument;
     uint64_t offset=0,limit=UINT64_C(1)<<a->config.output_bits;
+    uint64_t mem_phys_min=UINT64_MAX,mem_phys_max=0;
     for(size_t j=0;j<memory->spanCount();++j) {
         const auto &span=memory->spans()[j];
         if(span.offset!=offset || !span.physical || !span.bytes || ((span.physical|span.bytes)&4095) ||
             span.bytes>memory->bytes()-offset || span.physical>=limit || span.bytes>limit-span.physical)
             return kIOReturnBadArgument;
         for(const auto &r:regions_)if(r.arena && r.tables->overlaps(span.physical,span.bytes))return kIOReturnBadArgument;
+        if(span.physical<mem_phys_min)mem_phys_min=span.physical;
+        const uint64_t span_end=span.physical+span.bytes;
+        if(span_end>mem_phys_max)mem_phys_max=span_end;
         offset+=span.bytes;
     }
     if(offset!=memory->bytes())return kIOReturnBadArgument;
     /* exclusive (exclusivePages): no mapped range can alias these pages in conflict, so the pass over every other class's ranges is
      * not needed. i568: this pass and the table transaction's walked every one of about 50000 ranges on each map, 0.6 ms of its 0.66. */
     if(exclusive)return kIOReturnSuccess;
-    /* Only another cache/shareability/privilege class can conflict. The new spans are indexed by physical address in the scratch (the
-     * caller grew it to them) and every mapped span of another class is looked up in O(log n). Pages of this driver's own buffers are
-     * all in its ownership map: an import none of whose pages is there can only alias another import. */
+    /* Only another cache/shareability/privilege class can conflict. Pages of this driver's own buffers are all in its ownership map:
+     * an import none of whose pages is there can only alias another import, which phys_index_ tracks per 4 KiB PFN in O(1). */
     const unsigned mine=aliasClass(permissions,writeback,shareability);
     if(spanCount()==class_spans_[mine&15])return kIOReturnSuccess;
     if(!alias_scratch_ || memory->spanCount()>capacity_)return kIOReturnNoResources;
     const bool importsOnly=memory->imported() && !NativeAdrenoMemory::ownsAnyPage(memory->spans(),memory->spanCount());
+    if(importsOnly && !alias_degraded_) {
+        if(!phys_index_.count())return kIOReturnSuccess;
+        bool need_fallback=false;
+        for(size_t i=0;i<memory->spanCount() && !need_fallback;++i) {
+            const auto &span=memory->spans()[i];
+            const uint64_t end=span.physical+span.bytes;
+            for(uint64_t pa=span.physical;pa<end;pa+=4096) {
+                uint32_t owner=NativeAdrenoPhysPageIndex::kSlotUnknown,cnt=0;
+                if(!phys_index_.findPage(pa>>12,&owner,&cnt))continue;
+                if(cnt==1u && owner!=NativeAdrenoPhysPageIndex::kSlotUnknown && owner<high_) {
+                    const Mapping &m=mappings_[owner];
+                    if(m.memory && m.mapped_spans) {
+                        if(aliasClass(m.permissions,m.writeback,m.shareability)!=mine)return kIOReturnBadArgument;
+                        continue;
+                    }
+                }
+                need_fallback=true;
+                break;
+            }
+        }
+        if(!need_fallback)return kIOReturnSuccess;
+    }
     for(size_t i=0;i<memory->spanCount();++i)alias_scratch_[i]=(uint32_t)i;
     NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> index(memory->spans(),alias_scratch_,memory->spanCount());
     for(size_t k=0;k<high_;++k) {
         const Mapping &m=mappings_[k];
         if(!m.memory || !m.mapped_spans || aliasClass(m.permissions,m.writeback,m.shareability)==mine)continue;
         if(importsOnly && !m.memory->imported())continue;
+        if(m.phys_min<m.phys_max && (m.phys_max<=mem_phys_min || mem_phys_max<=m.phys_min))continue;
         for(size_t j=0;j<m.memory->spanCount();++j)
             if(index.overlaps(m.memory->spans()[j].physical,m.memory->spans()[j].bytes))return kIOReturnBadArgument;
     }
@@ -388,10 +463,16 @@ IOReturn NativeAdrenoVm::mapInternal(NativeAdrenoMemory *memory,unsigned upper,u
     /* Every span in one table transaction (the scratch was grown to them). */
     const size_t spans=record->spans;
     ArmSmmu4KRange *changes=changes_;
+    uint64_t phys_min=UINT64_MAX,phys_max=0;
     for(size_t i=0;i<spans;++i) {
         const auto &span=memory->spans()[i];
         changes[i]={iova+span.offset,span.physical,span.bytes,permissions,writeback,shareability};
+        if(span.physical<phys_min)phys_min=span.physical;
+        const uint64_t end=span.physical+span.bytes;
+        if(end>phys_max)phys_max=end;
     }
+    record->phys_min=spans?phys_min:0;
+    record->phys_max=phys_max;
     /* preflight cleared the pages of conflicting aliases with every range of both regions (exclusive, or checked against the other
      * classes' ranges there), so the table transaction does not check them against the existing ranges a second time: that pass
      * sorted every other-class range on each import map (i35abaf83: imports not exclusive 1679 maps, 3.56 ms each, 79% of all map
@@ -410,7 +491,10 @@ IOReturn NativeAdrenoVm::mapInternal(NativeAdrenoMemory *memory,unsigned upper,u
     if(status)return fail(status,"map:live");
     clock.lap(0,3);
     insert(record);record->mapped_spans=spans;result_.completed_spans=spans;
-    if(memory->imported())import_spans_[cls]+=spans;
+    if(memory->imported()) {
+        import_spans_[cls]+=spans;
+        trackImportedMap(record,(uint32_t)(record-mappings_));
+    }
     clock.lap(0,4);clock.done(0,memory->bytes());
     {
         const unsigned kind=!memory->imported()?0:exclusive?1:2;
@@ -427,7 +511,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     native_adreno_trace_stage=10;
     result_={};if(!attached_ || poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
-    if(record->jobs)return kIOReturnBusy;
+    if(record->jobs || record->maint_pins)return kIOReturnBusy;
     PhaseClock clock;
     ArmSmmu4KStatus status=observeCheap();
     native_adreno_trace_stage=11;
@@ -462,7 +546,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch,"unmap:retire");
     clock.lap(1,5);clock.done(1,record->memory->bytes());
-    if(record->memory->imported())import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+    if(record->memory->imported()) {
+        import_spans_[aliasClass(record->permissions,record->writeback,record->shareability)&15]-=spans;
+        trackImportedUnmap(record,(uint32_t)(record-mappings_));
+    }
     {
         const unsigned kind=record->memory->bytes()<=(size_t)ArmSmmu4KTlbPageLimit*4096?3:4;   /* page TLBIs, else the ASID */
         native_adreno_vm_kind_us[kind][0]=native_adreno_vm_kind_us[kind][0]+1;
@@ -711,6 +798,243 @@ IOReturn NativeAdrenoVm::acquireImported()
         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError,"acquireImported");
     }
     return kIOReturnSuccess;
+}
+static bool sortSpansByPhysical(const NativeAdrenoPhysicalSpan *spans,uint32_t *order,size_t count)
+{
+    for(size_t i=0;i<count;++i)order[i]=(uint32_t)i;
+    auto less=[&](uint32_t a,uint32_t b) {
+        return spans[a].physical<spans[b].physical ||
+            (spans[a].physical==spans[b].physical && spans[a].bytes<spans[b].bytes);
+    };
+    auto sift=[&](size_t root,size_t n) {
+        while(root<n/2) {
+            size_t child=root*2+1;
+            if(child+1<n && less(order[child],order[child+1]))++child;
+            if(!less(order[root],order[child]))break;
+            uint32_t t=order[root];order[root]=order[child];order[child]=t;root=child;
+        }
+    };
+    for(size_t i=count/2;i-->0;)sift(i,count);
+    for(size_t n=count;n>1;) {
+        --n;
+        uint32_t t=order[0];order[0]=order[n];order[n]=t;
+        sift(0,n);
+    }
+    bool self_overlap=false;
+    for(size_t i=1;i<count;++i) {
+        const auto &prev=spans[order[i-1]];
+        const auto &curr=spans[order[i]];
+        if(prev.physical+prev.bytes>curr.physical) {self_overlap=true;break;}
+    }
+    return self_overlap;
+}
+bool NativeAdrenoVm::addAliasEdge(uint32_t s1,uint32_t s2)
+{
+    if(s1==s2) {
+        if(s1<mapping_capacity_)mappings_[s1].alias_flags|=AliasSelf;
+        return true;
+    }
+    const uint32_t a=s1<s2?s1:s2,b=s1<s2?s2:s1;
+    for(size_t i=0;i<alias_edges_count_;++i) {
+        if(alias_edges_[i].a==a && alias_edges_[i].b==b)return true;
+    }
+    if(alias_edges_count_>=alias_edges_capacity_) {
+        const size_t next=alias_edges_capacity_?alias_edges_capacity_*2:64;
+        if(next>SIZE_MAX/sizeof(AliasEdge))return false;
+        AliasEdge *made=IONewData(AliasEdge,next);
+        if(!made)return false;
+        if(alias_edges_) {
+            memcpy(made,alias_edges_,alias_edges_count_*sizeof(AliasEdge));
+            IODeleteData(alias_edges_,AliasEdge,alias_edges_capacity_);
+        }
+        alias_edges_=made;alias_edges_capacity_=next;
+    }
+    alias_edges_[alias_edges_count_++]={a,b};
+    if(a<mapping_capacity_)++mappings_[a].alias_peers;
+    if(b<mapping_capacity_)++mappings_[b].alias_peers;
+    return true;
+}
+void NativeAdrenoVm::removeAliasEdgesFor(uint32_t slot)
+{
+    size_t i=0;
+    while(i<alias_edges_count_) {
+        const AliasEdge e=alias_edges_[i];
+        if(e.a==slot || e.b==slot) {
+            if(e.a<mapping_capacity_ && mappings_[e.a].alias_peers)--mappings_[e.a].alias_peers;
+            if(e.b<mapping_capacity_ && mappings_[e.b].alias_peers)--mappings_[e.b].alias_peers;
+            alias_edges_[i]=alias_edges_[--alias_edges_count_];
+        } else {
+            ++i;
+        }
+    }
+}
+void NativeAdrenoVm::trackImportedMap(Mapping *record,uint32_t my_slot)
+{
+    ++imported_count_;
+    const NativeAdrenoMemory *memory=record->memory;
+    const NativeAdrenoPhysicalSpan *spans=memory->spans();
+    const size_t sc=memory->spanCount();
+    if(NativeAdrenoMemory::ownsAnyPage(spans,sc)) {
+        record->alias_flags|=AliasOwned;
+        ++imported_aliases_owned_;
+    }
+    if(alias_degraded_)return;
+    if(my_slot>=NativeAdrenoPhysPageIndex::kSlotUnknown) {
+        alias_degraded_=true;
+        return;
+    }
+    const size_t bo_4k_pages=memory->bytes()>>12;
+    if(bo_4k_pages>SIZE_MAX-phys_index_.count() || !phys_index_.reserve(phys_index_.count()+bo_4k_pages)) {
+        alias_degraded_=true;
+        return;
+    }
+    bool need_exact_scan=false;
+    for(size_t si=0;si<sc && !alias_degraded_;++si) {
+        const uint64_t base=spans[si].physical;
+        const uint64_t end=base+spans[si].bytes;
+        for(uint64_t pa=base;pa<end;pa+=4096) {
+            uint32_t owner=NativeAdrenoPhysPageIndex::kSlotUnknown;
+            const auto res=phys_index_.addPage(pa>>12,my_slot,&owner);
+            switch(res) {
+            case NativeAdrenoPhysPageIndex::InsertedUnique:
+                break;
+            case NativeAdrenoPhysPageIndex::DuplicateSameSlot:
+                record->alias_flags|=AliasSelf;
+                break;
+            case NativeAdrenoPhysPageIndex::CollidedWithOwner:
+                if(!addAliasEdge(my_slot,owner)) {alias_degraded_=true;}
+                break;
+            case NativeAdrenoPhysPageIndex::CollidedMultiOrUnknown:
+                need_exact_scan=true;
+                break;
+            case NativeAdrenoPhysPageIndex::Saturated:
+            case NativeAdrenoPhysPageIndex::Full:
+                alias_degraded_=true;
+                break;
+            }
+            if(alias_degraded_)break;
+        }
+    }
+    if(!alias_degraded_ && need_exact_scan) {
+        if(!alias_scratch_ || sc>capacity_) {
+            alias_degraded_=true;
+            return;
+        }
+        if(sortSpansByPhysical(spans,alias_scratch_,sc))record->alias_flags|=AliasSelf;
+        for(size_t i=0;i<sc;++i)alias_scratch_[i]=(uint32_t)i;
+        NativeAdrenoPhysicalIndex<NativeAdrenoPhysicalSpan> idx(spans,alias_scratch_,sc);
+        for(size_t k=0;k<high_ && !alias_degraded_;++k) {
+            if(k==my_slot)continue;
+            const Mapping &other=mappings_[k];
+            if(!other.memory || !other.mapped_spans || !other.memory->imported())continue;
+            if(other.phys_max<=record->phys_min || record->phys_max<=other.phys_min)continue;
+            const NativeAdrenoPhysicalSpan *osp=other.memory->spans();
+            const size_t osc=other.memory->spanCount();
+            for(size_t j=0;j<osc;++j) {
+                if(idx.overlaps(osp[j].physical,osp[j].bytes)) {
+                    if(!addAliasEdge(my_slot,(uint32_t)k))alias_degraded_=true;
+                    break;
+                }
+            }
+        }
+    }
+}
+void NativeAdrenoVm::trackImportedUnmap(Mapping *record,uint32_t my_slot)
+{
+    if(record->alias_flags&AliasOwned) {
+        if(imported_aliases_owned_)--imported_aliases_owned_;
+    }
+    if(record->alias_peers>0)removeAliasEdgesFor(my_slot);
+    if(!alias_degraded_) {
+        const NativeAdrenoPhysicalSpan *spans=record->memory->spans();
+        const size_t sc=record->memory->spanCount();
+        for(size_t si=0;si<sc;++si) {
+            const uint64_t base=spans[si].physical;
+            const uint64_t end=base+spans[si].bytes;
+            for(uint64_t pa=base;pa<end;pa+=4096)phys_index_.removePage(pa>>12,my_slot);
+        }
+    }
+    if(imported_count_)--imported_count_;
+    if(!imported_count_) {
+        phys_index_.release();
+        alias_edges_count_=0;
+        imported_aliases_owned_=0;
+        alias_degraded_=false;
+    }
+}
+bool NativeAdrenoVm::needsAcquireWork() const
+{
+    if(!attached_ || poisoned_)return false;
+    for(size_t i=0;i<high_;++i) {
+        const Mapping &m=mappings_[i];
+        if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions))continue;
+        if(m.memory->needsAcquireDeviceWrites())return true;
+    }
+    return false;
+}
+NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t vm_next,AcquireItem *out,size_t capacity,size_t *count)
+{
+    if(!out || !count || *count>capacity)return AcquireCollect::Error;
+    if(!attached_ || poisoned_)return AcquireCollect::Error;
+    const size_t start=*count;
+    size_t local=0;
+    uint32_t coh=0;
+    for(size_t i=0;i<high_;++i) {
+        Mapping &m=mappings_[i];
+        if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
+        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions)) {++coh;continue;}
+        if(!m.memory->needsAcquireDeviceWrites())continue;
+        if(start+local>=capacity)return AcquireCollect::Overflow;
+        const uint32_t dec=(!vm_next || m.handle<vm_next)?1u:0u;
+        out[start+local++]={this,m.handle,m.memory,0,m.memory->bytes(),dec,kIOReturnSuccess};
+    }
+    native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+coh;
+    for(size_t i=0;i<high_;++i) {
+        Mapping &m=mappings_[i];
+        if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) ||
+           coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions))continue;
+        if(!m.memory->needsAcquireDeviceWrites() && (!vm_next || m.handle<vm_next) && m.gpu_write_jobs)--m.gpu_write_jobs;
+    }
+    for(size_t i=0;i<local;++i) {
+        Mapping *m=find(out[start+i].vm_handle);
+        if(m) {++m->maint_pins;++vm_maint_pins_;}
+    }
+    *count=start+local;
+    return local?AcquireCollect::Collected:AcquireCollect::DoneInline;
+}
+IOReturn NativeAdrenoVm::finishAcquireItem(uint64_t vm_handle,uint32_t gpu_write_dec,IOReturn item_status)
+{
+    Mapping *m=find(vm_handle);
+    if(m) {
+        if(m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
+        if(item_status==kIOReturnSuccess && gpu_write_dec)
+            m->gpu_write_jobs=m->gpu_write_jobs>gpu_write_dec?m->gpu_write_jobs-gpu_write_dec:0;
+    }
+    if(item_status!=kIOReturnSuccess)return fail(ArmSmmu4KIoError,"finishAcquireItem");
+    return kIOReturnSuccess;
+}
+void NativeAdrenoVm::unpinAcquireItem(uint64_t vm_handle)
+{
+    Mapping *m=find(vm_handle);
+    if(m && m->maint_pins) {--m->maint_pins;if(vm_maint_pins_)--vm_maint_pins_;}
+}
+bool NativeAdrenoVm::hasPinnedConflict(const NativeAdrenoVmManifestAccess *manifest,size_t manifest_count,
+    bool manifest_complete,const uint64_t *ib_handles,size_t ib_count,bool cross_vm_retiring) const
+{
+    if(!vm_maint_pins_ && !cross_vm_retiring)return false;
+    for(size_t i=0;i<ib_count;++i) {
+        const Mapping *m=find(ib_handles[i]);
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags ||
+           (cross_vm_retiring && m->memory && m->memory->imported()))return true;
+    }
+    if(!manifest || !manifest_complete || alias_degraded_ || imported_aliases_owned_>0)return true;
+    for(size_t ei=0;ei<manifest_count;++ei) {
+        const Mapping *m=find(manifest[ei].handle);
+        if(!m || m->maint_pins || m->alias_peers || m->alias_flags ||
+           (cross_vm_retiring && m->memory && m->memory->imported()))return true;
+    }
+    return false;
 }
 IOReturn NativeAdrenoVm::sampleWord(uint64_t iova,uint32_t *cached,uint32_t *dram) const
 {
