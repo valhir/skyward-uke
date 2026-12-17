@@ -723,8 +723,10 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[vig1 + kOpMode] == (0x80000000u | flip::kOpModeBwcEn));
   CHECK(m.mmio[vig0 + kFetchConfig] == (0x87u | (kMdssUbwcHbbCode << 18)));
   CHECK(m.mmio[vig1 + kFetchConfig] == (0x87u | (kMdssUbwcHbbCode << 18)));
+  CHECK(m.mmio[vig0 + kUnpack] == flip::kUbwcUnpackRgba);
+  CHECK(m.mmio[vig1 + kUnpack] == flip::kUbwcUnpackRgba);
 
-  // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, kOpMode, kFetchConfig, frameFormat=0
+  // Switch back to linear -> restores kSrcXy, kSrc2Addr, kYStride1, kUbwcStatic, kOpMode, kFetchConfig, kUnpack, frameFormat=0
   req = {};
   req.size = sizeof(req);
   req.version = kPianoDpuFlipVersion;
@@ -738,6 +740,7 @@ static void testHwCursorAndUbwc4() {
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
   CHECK((m.mmio[vig0 + kSrcFormat] >> 30) == 0u);
   CHECK(m.mmio[vig0 + kUbwcStatic] == 0xc0000101u);
+  CHECK(m.mmio[vig0 + kUnpack] == 0x03020001u);
   CHECK(m.mmio[vig0 + kOpMode] == 0x80000000u);
   CHECK(m.mmio[vig0 + kFetchConfig] == 0x87u);
   CHECK(m.mmio[vig1 + kSrc0Addr] == smmu::slotIova(uint32_t(f.slots.shown)) + (kPanelWidth / 2) * 4);

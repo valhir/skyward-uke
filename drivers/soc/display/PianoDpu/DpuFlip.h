@@ -62,6 +62,7 @@ constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuf
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 constexpr uint32_t kCursorFormatBgra = 0x000237ffu;   // linear 8-8-8-8 BGRA with UNPACK_TIGHT=1 and SRCC3_EN=1
 constexpr uint32_t kCursorUnpackBgra = 0x03020001u;   // B=1, G=0, R=2, A=3
+constexpr uint32_t kUbwcUnpackRgba = 0x03010002u;     // R=2, G=0, B=1, A=3 (Adreno TILE6_3 / UBWC4 WZYX order)
 constexpr uint32_t kLmBlendOpPremul = 0x00000600u;    // fg * 1.0 + bg * (1 - fg_alpha)
 constexpr uint32_t kLmConstAlphaFull = 0x00ff00ffu;   // fg_const=0xff, bg_const=0xff
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
@@ -108,7 +109,7 @@ struct PipeState {
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
   uint32_t srcXy = 0, src2Addr = 0, ystride1 = 0, ubwcStatic = 0;
-  uint32_t opMode = 0, fetchConfig = 0;
+  uint32_t opMode = 0, fetchConfig = 0, unpack = 0;
   uint32_t originX = 0, originY = 0;
 };
 struct CursorPipe {
@@ -179,6 +180,7 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.ubwcStatic = r.ubwcStatic;
     ps.opMode = r.opMode;
     ps.fetchConfig = r.fetchConfig;
+    ps.unpack = r.unpack;
     ps.originX = v.origin[0].valid ? v.origin[0].x : 0u;
     ps.originY = v.origin[0].valid ? v.origin[0].y : 0u;
     if (f.count == 1) {
@@ -676,6 +678,7 @@ class Flipper {
         hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
         hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
         hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
+        hw.wr(b + kUnpack, kUbwcUnpackRgba);
         hw.wr(b + kOpMode, ps.opMode | kOpModeBwcEn);
         hw.wr(b + kUbwcError, kUbwcErrorClear);
       } else {
@@ -685,6 +688,7 @@ class Flipper {
           hw.wr(b + kSrc2Addr, ps.src2Addr);
           hw.wr(b + kYStride1, ps.ystride1);
           hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+          hw.wr(b + kUnpack, ps.unpack);
           hw.wr(b + kOpMode, ps.opMode);
         }
         hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
