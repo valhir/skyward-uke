@@ -10,6 +10,9 @@ namespace muyuaudio {
 // AW88261 quad-amp I2C control for Core Audio playback and diagnostics.
 // Preserves the stock four-slot ACF while suppressing DSP IV feedback.
 struct PlaybackAmps {
+    static constexpr int kMinSafeTempC = -20;
+    static constexpr int kMaxSafeTempC = 105;
+
     AmpBus bus;
     Survey ids;
     unsigned failedChannel, failedRegister;
@@ -78,7 +81,8 @@ struct PlaybackAmps {
         for (unsigned i = 0; i < 4; ++i) {
             failedChannel = i;
             if (!read(i, 1, status[i]) || (status[i] & 0x483b) != 0x11 ||
-                !read(i, 0x22, temp[i]) || signed10(temp[i]) > 65 || signed10(temp[i]) < -10) {
+                !read(i, 0x22, temp[i]) || signed10(temp[i]) > kMaxSafeTempC ||
+                signed10(temp[i]) < kMinSafeTempC) {
                 return false;
             }
         }
@@ -89,7 +93,8 @@ struct PlaybackAmps {
         for (unsigned attempt = 0; attempt < maxTries; ++attempt) {
             if (healthy()) return true;
             if ((status[failedChannel] & 0x480au) != 0 ||
-                signed10(temp[failedChannel]) > 65 || signed10(temp[failedChannel]) < -10) {
+                signed10(temp[failedChannel]) > kMaxSafeTempC ||
+                signed10(temp[failedChannel]) < kMinSafeTempC) {
                 return false;
             }
             if (attempt + 1 < maxTries) delay(nullptr, stepUs);

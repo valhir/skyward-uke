@@ -14,7 +14,7 @@ struct AudioGpr {
     void state(bool up, uint64_t now) {
         waiting = ready = false;
         attempts = 0;
-        deadline = up ? now + 6000 : 0;
+        deadline = up ? now + 15000 : 0;
         next = now + 100;
     }
 

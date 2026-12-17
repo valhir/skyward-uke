@@ -34,6 +34,7 @@ struct MuyuAdspConfig {
   bool audio = false, play = false, tone = false, slotTest = false, coreAudio = false, audioSwapLR = false;
   bool coreAudioMic = false, micTest = false;
   uint16_t audioAtten = 0x60;
+  int32_t micAdcGain = -1, micDecGain = -1;
   uint32_t stopStep = 0;
   uint32_t qmp = 1;
   uint32_t rpmh = 1;
@@ -91,5 +92,6 @@ void muyu_adsp_set_input_suspend(bool suspend);
 void muyu_adsp_force_battery_refresh(void);
 void muyu_adsp_set_audio_atten(uint16_t atten);
 void muyu_adsp_set_audio_swap_lr(bool swapLR);
+void muyu_adsp_set_mic_gain(int adcGain, int decGain);
 
 }  // namespace muyuadsp

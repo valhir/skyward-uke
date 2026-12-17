@@ -6,6 +6,20 @@
 namespace muyucapture {
 namespace {
 
+static_assert(sizeof(muyu::micboard::tx_port_mapping) / sizeof(unsigned) >= 1u, "tx_port_mapping must have DP1 entry");
+static_assert(muyu::micboard::tx_port_mapping[0] >= 1u &&
+                  muyu::micboard::tx_port_mapping[0] <= sizeof(muyu::micboard::tx_sample_interval) / sizeof(unsigned),
+              "tx_port_mapping[0] out of tx_sample_interval bounds");
+static_assert(sizeof(muyu::micboard::tx_lane) / sizeof(unsigned) ==
+                      sizeof(muyu::micboard::tx_sample_interval) / sizeof(unsigned) &&
+                  sizeof(muyu::micboard::tx_offset1) / sizeof(unsigned) ==
+                      sizeof(muyu::micboard::tx_sample_interval) / sizeof(unsigned) &&
+                  sizeof(muyu::micboard::tx_offset2) / sizeof(unsigned) ==
+                      sizeof(muyu::micboard::tx_sample_interval) / sizeof(unsigned),
+              "SoundWire TX array sizes mismatch");
+static_assert(muyu::micboard::tx_lane[muyu::micboard::tx_port_mapping[0] - 1u] < 8u,
+              "SoundWire TX lane sentinel/out of range");
+
 constexpr unsigned kFifoStatus = 0x5050, kIrqStatus = 0x5000, kIrqClear = 0x5008;
 constexpr unsigned kTransactionErrors = (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 9) | (1u << 19);
 constexpr unsigned kBroadcastDone = 1u << 10;

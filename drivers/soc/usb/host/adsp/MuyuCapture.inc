@@ -35,7 +35,8 @@ struct Capture {
   bool micTestArmed = false, micTestStarted = false, micTestStopping = false, micTestDone = false;
   uint64_t micTestStartAt = 0, micTestStopAt = 0;
   AudioCapturePcm micTestPcm = {};
-  uint32_t lastClockUndoErr = 0, lastGraphUndoErr = 0;
+  uint32_t lastClockUndoErr = 0, lastGraphUndoErr = 0, midStreamRestarts = 0;
+  bool wantRecovery = false;
 
   bool enabled() const { return gCfg.coreAudioMic || gCfg.micTest; }
   bool active() const { return phase != Idle; }
@@ -91,7 +92,7 @@ struct Capture {
     if (n > first) memcpy(dst + first * kChannels, fifo, (n - first) * sizeof(fifo[0]));
     rd = (rd + n) % kFifoFrames;
     frames -= n;
-    if (mute) {
+    if (mute || level == 0u) {
       bzero(dst, n * sizeof(fifo[0]));
     } else if (level != 100u) {
       const int32_t gainQ15 = piano_audio_input_q15(int(level));
@@ -116,7 +117,7 @@ struct Capture {
     }
   }
 
-  uint64_t nextDeadline(uint64_t now) const {
+  uint64_t nextDeadline(uint64_t now) {
     if (!enabled()) return 0;
     uint64_t dl = due;
     if (phase == ClockUp || phase == ClockDown) {
@@ -130,9 +131,17 @@ struct Capture {
     } else if (phase == HardwareOn || phase == HardwareOff) {
       const uint64_t poll = now + 20ULL;
       if (!dl || poll < dl) dl = poll;
-    } else if (phase == Idle && want && !sleeping && !stopRequested() && usable()) {
-      const uint64_t poll = now + 5ULL;
-      if (!dl || poll < dl) dl = poll;
+    } else if (phase == Idle && !stopRequested() && usable()) {
+      bool wantStart = false;
+      if (gAudioLock) {
+        IOLockLock(gAudioLock);
+        wantStart = needsStartLocked() && !sleeping;
+        IOLockUnlock(gAudioLock);
+      }
+      if (wantStart) {
+        const uint64_t poll = now + 5ULL;
+        if (!dl || poll < dl) dl = poll;
+      }
     }
     if (gCfg.micTest && micTestArmed && !micTestStarted && micTestStartAt && (!dl || micTestStartAt < dl)) {
       dl = micTestStartAt;
@@ -151,13 +160,28 @@ struct Capture {
         ar_seq_step_name(&s, s.failed_step), s.error, s.error_status, s.undo_errors);
   }
 
-  static bool uncertain(const ArSeq &s) { return s.undo_errors || s.dsp_down || s.timed_out_step >= 0; }
+  static bool mapUncertain(const ArSeq &s) {
+    return s.dsp_down || s.undo_errors ||
+           (s.timed_out_step >= 0 &&
+            (s.handle != 0 || !strcmp(ar_seq_step_name(&s, s.timed_out_step), "map the capture buffer")));
+  }
+  static bool clockUncertain(const ArSeq &s) { return s.dsp_down || s.undo_errors; }
 
   void enterIdle() {
     if (gAudioLock) {
       IOLockLock(gAudioLock);
       frames = rd = wr = 0;
+      if (wantRecovery && !disabled && !dspLost && want && epoch == openedEpoch && !sleeping && !stopRequested()) {
+        wantRecovery = false;
+        ++midStreamRestarts;
+        attempted = false;
+        say("capture CoreAudio mid-stream recovery attempt=%u", midStreamRestarts);
+      } else {
+        wantRecovery = false;
+      }
       IOLockUnlock(gAudioLock);
+    } else {
+      wantRecovery = false;
     }
     setPhase(Idle, disabled ? "capture unavailable" : "idle");
   }
@@ -217,8 +241,10 @@ struct Capture {
     IOLockLock(gAudioLock);
     const bool beginNow = needsStartLocked();
     if (beginNow) {
+      if (openedEpoch != epoch) midStreamRestarts = 0;
       openedEpoch = epoch;
       attempted = true;
+      wantRecovery = false;
       frames = wr = rd = 0;
     }
     IOLockUnlock(gAudioLock);
@@ -252,7 +278,7 @@ struct Capture {
   void copyPeriod(const ArAnswer &answer) {
     const unsigned bytesCount = answer.data_bytes;
     const unsigned n = bytesCount / (kChannels * sizeof(int16_t));
-    if (!n || answer.offset + bytesCount > kPeriodBytes) return;
+    if (!n || answer.offset > kPeriodBytes || bytesCount > kPeriodBytes - answer.offset) return;
     const unsigned offset = muyupcm::pcmDirectionBytes + pump.last_slot * kPeriodBytes + answer.offset;
     void *src = muyupcm::pcmAt(offset);
     muyupcm::dmaInvalidate(src, bytesCount);
@@ -287,6 +313,7 @@ struct Capture {
 
   void disconnect(bool down) {
     disabled = true;
+    wantRecovery = false;
     dspLost = down;
     bytes = 0;
     due = 0;
@@ -344,7 +371,7 @@ struct Capture {
     if (graph.state == ArSeqUp && !streaming && wanted) {
       uint64_t addr = 0;
       if (ar_dsp_address(plan.buffer_phys, plan.stream_id, &addr) ||
-          ar_pump_init_capture(&pump, addr, graph.handle, kDataPort, kSlots, kPeriodBytes, kDepth, 500u)) {
+          ar_pump_init_capture(&pump, addr, graph.handle, kDataPort, kSlots, kPeriodBytes, kDepth, 1500u)) {
         ar_seq_abort(&graph, ArSeqErrBuild, 0);
         return;
       }
@@ -385,7 +412,10 @@ struct Capture {
     if (graph.state == ArSeqDown || graph.state == ArSeqFailed) {
       lastGraphUndoErr = graph.undo_errors;
       if (graph.error && graph.error != ArSeqErrAbort) publishFailure(graph);
-      if (uncertain(graph)) disabled = true;
+      if (mapUncertain(graph)) disabled = true;
+      if (graph.state == ArSeqFailed && !disabled && !dspLost && stillWanted() && midStreamRestarts < 3u) {
+        wantRecovery = true;
+      }
       if (graph.state == ArSeqDown) setPropU32("CaptureGraphStops", ++stops);
       publishStats();
       streaming = false;
@@ -489,7 +519,8 @@ struct Capture {
         } else if (clocks.state == ArSeqFailed) {
           lastClockUndoErr = clocks.undo_errors;
           if (clocks.error != ArSeqErrAbort) publishFailure(clocks);
-          if (uncertain(clocks)) disabled = true;
+          if (clockUncertain(clocks)) disabled = true;
+          if (!disabled && !dspLost && stillWanted() && midStreamRestarts < 3u) wantRecovery = true;
           enterIdle();
         }
         return;
@@ -502,8 +533,12 @@ struct Capture {
         const int rc = muyucapture::runHardwareAction(muyucapture::captureHardwareOn, owner);
         if (rc != ArLocalPending) {
           setPropU32("CaptureHardwareOnResult", uint32_t(rc));
-          if (!rc && stillWanted()) startGraph();
-          else startJob(false);
+          if (!rc && stillWanted()) {
+            startGraph();
+          } else {
+            if (rc && !disabled && !dspLost && stillWanted() && midStreamRestarts < 3u) wantRecovery = true;
+            startJob(false);
+          }
         }
         return;
       }
@@ -529,7 +564,7 @@ struct Capture {
         sendStep(clocks, now, allowCommand);
         if (clocks.state == ArSeqDown || clocks.state == ArSeqFailed) {
           lastClockUndoErr = clocks.undo_errors;
-          if (uncertain(clocks)) {
+          if (clockUncertain(clocks)) {
             disabled = true;
             publishFailure(clocks);
           }
@@ -551,13 +586,13 @@ struct Capture {
 
   void abortOnShutdown() {
     if (phase == Idle) return;
+    wantRecovery = false;
     streaming = false;
     bytes = 0;
     due = 0;
     if (phase == Graph) ar_seq_abort(&graph, ArSeqErrDspDown, 1);
-    if (!muyucapture::hasHardwareAction(muyucapture::captureHardwareOn)) {
-      (void)muyucapture::captureHardwareOff(gCfg.powerOwner);
-    }
+    muyucapture::cancelHardwareJobs();
+    (void)muyucapture::captureHardwareOff(gCfg.powerOwner);
     if (phase == ClockUp || phase == ClockDown || phase == HardwareOn || phase == HardwareOff) {
       ar_seq_abort(&clocks, ArSeqErrDspDown, 1);
     }

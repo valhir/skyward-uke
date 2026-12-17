@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Publish the built-in Speaker IOAudio2Device when PianoUsbHost marks PlaybackTransportReady,
-// and participate in system sleep/wake via PianoPowerContract + AudioPower.
+// Publish built-in Speaker and Mic IOAudio2Device instances when PianoUsbHost marks
+// PlaybackTransportReady / CaptureTransportReady, and handle sleep/wake via PianoPowerContract + AudioPower.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOLib.h>

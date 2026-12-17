@@ -788,7 +788,12 @@ void PianoAudioDevice::run() {
             IOLockSleep(lock,&gDeviceSleep,THREAD_UNINT);
         }
         powerParked=false;
-        if (reanchor) {done=0; reanchor=false;}
+        if (reanchor) {
+            done = 0;
+            inputDelivered = 0;
+            firstInput = 0;
+            reanchor = false;
+        }
         const bool live = running;
         IOLockUnlock(lock);
         if (!live) break;
@@ -802,7 +807,8 @@ void PianoAudioDevice::run() {
         if (late > maxLate) maxLate = late;
         if (late > absolute(tp.periodFrames)) ++latePeriods;
         if (isInput) {
-            const uint32_t captured = gTransport->capture(gTransport->context, period, tp.periodFrames);
+            uint32_t captured = gTransport->capture ? gTransport->capture(gTransport->context, period, tp.periodFrames) : 0u;
+            if (captured > tp.periodFrames) captured = tp.periodFrames;
             if (captured < tp.periodFrames) bzero(period + captured * ch, (tp.periodFrames - captured) * 2 * ch);
             piano_audio_copy_to_ring(buffer, tp.ringFrames, uint32_t(done % tp.ringFrames), period, tp.periodFrames, ch);
             inputDelivered += captured;
@@ -841,7 +847,7 @@ void PianoAudioDevice::run() {
         IOLog("PianoAudio: mic HAL stop: seed %u requested %llu delivered %llu startup-or-missing %llu "
               "first-frame %llu read-end %llu\n",
               seed, (unsigned long long)done, (unsigned long long)inputDelivered,
-              (unsigned long long)(done - inputDelivered),
+              (unsigned long long)(done >= inputDelivered ? done - inputDelivered : 0ULL),
               (unsigned long long)firstInput, (unsigned long long)status()->reserved);
     }
     uint64_t maxLateNs;

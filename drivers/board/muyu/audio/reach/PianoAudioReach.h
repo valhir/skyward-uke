@@ -4,8 +4,9 @@
  * the buffer commands, the PRM requests and the answer parser, hardware-verified on SM8550) with piano's graphs instead of sheng's:
  *   speaker device subgraph 0x4005:  [LOG 0x6050] -> [MFC 0x6051] -> [TDM sink 0x6052] (LPAIF_VA primary TDM, 4 x 32-bit slots)
  *   playback stream subgraph 0x4001: [WR_SH 0x6001] -> [PCM DEC 0x6002] -> [PCM CNV 0x6003] -> [LOG 0x6004] -> device LOG 0x6050
- *   mic device subgraph 0x4008:      [codec DMA source 0x6080 (VA TX0)] -> [LOG 0x6081]
- *   capture stream subgraph 0x4003:  device LOG 0x6081 -> [LOG 0x6020] -> [MFC 0x6021] -> [PCM CNV 0x6022] -> [PCM ENC 0x6023] -> [RD_SH 0x6024]
+ *   mic device subgraph 0x4009:      [codec DMA source 0x6090 (LPAIF_RXTX TX3)] -> [LOG 0x6091]
+ *   capture stream subgraph 0x4003:  device LOG 0x6091 -> [LOG 0x6020] -> [MFC 0x6021] -> [PCM CNV 0x6022]
+ *                                    -> [PCM ENC 0x6023] -> [RD_SH 0x6024]
  * (xiaomipad-8pro-mainline device/audio/Xiaomi-Pad-8-Pro.m4 and linux-msm audioreach-topology, BSD-3-Clause: the graphs Ubuntu plays
  * and records with on piano). Module, parameter and payload layouts are the AudioReach API's (as Linux's q6apm/audioreach implement it:
  * GPL-2.0, read as a specification only). Each packet stays within one GLINK intent (GPR_MAX_PACKET). Pure encoding: no I/O, no waits. */

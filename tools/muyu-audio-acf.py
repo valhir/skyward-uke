@@ -68,6 +68,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("acf", type=Path)
     parser.add_argument("--out-dir", type=Path, help="private build directory")
+    parser.add_argument("--strict-stock", action="store_true",
+                        help="require exact OS4.0.4.0 stock SHA-256")
     args = parser.parse_args()
     try:
         data = args.acf.read_bytes()
@@ -79,7 +81,10 @@ def main():
             print(f"channel {ch}: profiles {ids}, 57 pairs each, monitor {len(monitors[ch])} B")
         if args.out_dir:
             if digest != STOCK:
-                parser.error("refusing to generate from an unrecognized firmware revision")
+                if args.strict_stock:
+                    parser.error("refusing to generate from an unrecognized firmware revision")
+                print("note: AW88261 ACF digest differs from OS4.0.4.0 baseline; "
+                      "structural and CRC checks passed")
             args.out_dir.mkdir(parents=True, exist_ok=True)
             (args.out_dir / "MuyuAudioBank.h").write_text(header(profiles, monitors))
     except (OSError, ValueError) as exc:

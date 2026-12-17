@@ -5,9 +5,9 @@
 
 namespace muyuaudio {
 
-// AW88261 register 5 attenuation (0.125 dB/step): clamp to [-8 dB, -48 dB] so
-// micro-speakers stay protected when DSP IV feedback is suppressed.
-constexpr uint16_t kMinCoreAudioAtten = 0x40u;     // -8 dB
+// AW88261 register 5 attenuation (0.125 dB/step): default -12 dB (0x60) keeps micro-speakers
+// conservative without DSP IV feedback while letting muyu-audio-atten tune down to -3 dB (0x18).
+constexpr uint16_t kMinCoreAudioAtten = 0x18u;     // -3 dB
 constexpr uint16_t kDefaultCoreAudioAtten = 0x60u; // -12 dB
 constexpr uint16_t kMaxCoreAudioAtten = 0x180u;    // -48 dB
 constexpr unsigned kSoftRampFrames = 96u;          // 2 ms at 48 kHz

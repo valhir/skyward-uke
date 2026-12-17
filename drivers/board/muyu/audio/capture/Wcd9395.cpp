@@ -6,6 +6,18 @@
 namespace muyucapture {
 namespace {
 
+static_assert(muyu::micboard::micbias_mv >= 1000u && muyu::micboard::micbias_mv <= 4150u, "WCD9395 micbias out of range");
+static_assert(muyu::micboard::adc_gain <= 31u, "WCD9395 ADC gain out of range");
+constexpr bool validCapturePaths()
+{
+    for (auto p : muyu::micboard::paths) {
+        if (p.adc < 1u || p.adc > 4u || p.bias < 1u || p.bias > 4u || p.amic >= 6u) return false;
+        if (p.adc >= 3u && p.amic == 2u) return false;
+    }
+    return true;
+}
+static_assert(validCapturePaths(), "Invalid WCD9395 capture path index");
+
 constexpr unsigned kAnaBias = 0x3001, kAnaClock = 0x3408, kDigitalClock = 0x3409, kTxBiasClock = 0x3417;
 constexpr unsigned kReq = 0x3457, kSwrRate = 0x3405;
 constexpr unsigned kBiasControl[] = {0x3022, 0x3023, 0x3025, 0x3026};
@@ -41,7 +53,7 @@ bool prepareWcd(SoundWire &bus)
     return true;
 }
 
-bool setWcdCapture(SoundWire &bus, bool enable)
+bool setWcdCapture(SoundWire &bus, bool enable, unsigned adcGain)
 {
     bool ok = true;
     if (enable) {
@@ -52,6 +64,7 @@ bool setWcdCapture(SoundWire &bus, bool enable)
             if (!bus.update(0x306cu + 3u * i, 7u, 1u)) return false;
         }
     }
+    const unsigned gain = adcGain <= 31u ? adcGain : muyu::micboard::adc_gain;
     const unsigned micbiasCode = (muyu::micboard::micbias_mv - 1000u) / 50u;
     for (auto path : muyu::micboard::paths) {
         const unsigned n = path.adc - 1u;
@@ -65,7 +78,7 @@ bool setWcdCapture(SoundWire &bus, bool enable)
                 !bus.update(c.mode, modeMask, 1u << c.modeShift) ||
                 !bus.update(kDigitalClock, clock, clock) ||
                 !bus.update(c.init, 1u << c.initBit, 0u) ||
-                !bus.update(kGainRegister[n], 31u, muyu::micboard::adc_gain))
+                !bus.update(kGainRegister[n], 31u, gain))
                 return false;
             if (!bus.verify(c.mux, muxMask, unsigned(c.select[path.amic]) << c.muxShift) ||
                 !bus.verify(c.mode, modeMask, 1u << c.modeShift) ||

@@ -100,11 +100,12 @@ bool bind(uint64_t tablePa, unsigned oas) {
 
 template <bool invalidate>
 static void syncCache(void *p, unsigned bytes) {
+    if (!bytes) return;
     uint64_t ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
     const uintptr_t line = 4ULL << ((ctr >> 16) & 15);
     for (uintptr_t at = uintptr_t(p) & ~(line - 1); at < uintptr_t(p) + bytes; at += line) {
-        if (invalidate) asm volatile("dc ivac, %0" :: "r"(at) : "memory");
+        if constexpr (invalidate) asm volatile("dc ivac, %0" :: "r"(at) : "memory");
         else asm volatile("dc cvac, %0" :: "r"(at) : "memory");
     }
     asm volatile("dsb sy" ::: "memory");

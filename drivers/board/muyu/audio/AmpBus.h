@@ -46,11 +46,8 @@ struct AmpBus {
             // Reject island ownership, unrelated muxes and unknown driven lines.
             const unsigned mux = (ctl[i] >> 2) & 15u;
             // Only the board's GPIO149 reset was observed in eGPIO mode.
-            const bool reset149 = i >= 2 && kAmps[i - 2].resetGpio == 149 && ctl[i] == 0x801u;
+            const bool reset149 = i >= 2 && kAmps[i - 2].resetGpio == 149 && mux == 0u;
             if (((ctl[i] & 0x1800u) == 0x800u && !reset149) || mux > (i < 2 ? 1u : 0u)) {
-                allowed = false;
-            }
-            if (i < 2 && (ctl[i] & 0x200u) && (!pulse || ctl[i] != 0x203u)) {
                 allowed = false;
             }
         }

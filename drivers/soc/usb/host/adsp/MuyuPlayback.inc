@@ -24,7 +24,7 @@ struct Playback {
   int32_t lastLeftGainQ15 = 0, lastRightGainQ15 = 0;
   bool mute = false, requested = false, swapLR = false, attenDirty = false;
   uint16_t targetAtten = muyuaudio::kDefaultCoreAudioAtten, appliedAtten = 0;
-  bool coreReady = false, speakerFailed = false, sleeping = false;
+  bool coreReady = false, speakerFailed = false, sleeping = false, unmapUncertain = false;
   uint32_t sleepReqSeq = 0, sleepAckSeq = 0;
   bool priming = false, primeHaveBase = false, readyNotified = false, needUnmute = false, mutedOnStop = false;
   uint64_t periodTicks = 0, primeBaseHost = 0, primeAnchor = 0, lastRxTime = 0, coreProbeNextMs = 0;
@@ -106,7 +106,7 @@ struct Playback {
       IOLockUnlock(gAudioLock);
     }
     if (!running && !coreReady && !isSleeping && coreProbeAttempts > 0u &&
-        coreProbeAttempts < 5u && coreProbeNextMs) {
+        coreProbeAttempts < 30u && coreProbeNextMs) {
       return coreProbeNextMs;
     }
     return muyuaudio::CoreAudioSessionPolicy::nextWorkerDeadline(
@@ -197,7 +197,10 @@ struct Playback {
   void receive(const uint8_t *p, unsigned len, uint64_t rxTime = 0) {
     if (!running) return;
     if (seq.state == ArSeqWaiting) {
-      if (ar_seq_receive(&seq, p, len) != ArSeqIgnored) {
+      const bool wasUnmapUndo = seq.pending_undo && seq.pending_opcode == AR_OP_MEM_UNMAP;
+      const int rc = ar_seq_receive(&seq, p, len);
+      if (rc == ArSeqError && wasUnmapUndo) unmapUncertain = true;
+      if (rc != ArSeqIgnored) {
         if (!gCfg.coreAudio) {
           say("play ack token=%x op=%x status=%x",
               seq.pending_token, seq.last_opcode, seq.last_status);
@@ -304,7 +307,7 @@ struct Playback {
     Window p{}, r[4]{};
     if (!mapWindow(p, 0xf12c000, 8192)) {
       say("audio CoreAudio GPIO map failed attempt=%u", coreProbeAttempts);
-      coreProbeNextMs = nowMs() + 2000u;
+      coreProbeNextMs = nowMs() + (coreProbeAttempts < 5u ? 2000u : 10000u);
       return;
     }
     muyuaudio::AmpBus bus{};
@@ -329,7 +332,7 @@ struct Playback {
     if (!idle || probed.matched != 0xf || !hasBank || !muyupcm::preparePcmWindow()) {
       say("audio CoreAudio transport unavailable attempt=%u idle=%u matched=%#x bank=%u",
           coreProbeAttempts, unsigned(idle), unsigned(probed.matched), unsigned(hasBank));
-      coreProbeNextMs = nowMs() + 2000u;
+      coreProbeNextMs = nowMs() + (coreProbeAttempts < 5u ? 2000u : 10000u);
       return;
     }
     nanoseconds_to_absolutetime(480ULL * 1000000000ULL / 48000ULL, &periodTicks);
@@ -365,6 +368,7 @@ struct Playback {
     seq = {};
     bytes = 0;
     bad = false;
+    unmapUncertain = false;
     priming = true;
     primeHaveBase = false;
     readyNotified = false;
@@ -440,7 +444,7 @@ struct Playback {
       IOLockUnlock(gAudioLock);
     }
     const uint64_t nowCheck = nowMs();
-    if (!coreReady && coreProbeAttempts < 5u && nowCheck >= coreProbeNextMs && !isSleeping && !stopRequested() &&
+    if (!coreReady && coreProbeAttempts < 30u && nowCheck >= coreProbeNextMs && !isSleeping && !stopRequested() &&
         gAudio.ready && !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) {
       probeCoreReady();
     }
@@ -501,11 +505,13 @@ struct Playback {
       abortGraph(ArSeqErrDspDown, 1);
     } else if (bad) {
       bad = false;
+    unmapUncertain = false;
       abortGraph(ArSeqErrLocal, 0);
     }
     if (!sendPending(now)) return;
     if (seq.state == ArSeqWaiting && now >= timeout) {
       say("play timeout token=%x", seq.pending_token);
+      if (seq.pending_undo && seq.pending_opcode == AR_OP_MEM_UNMAP) unmapUncertain = true;
       bytes = 0;
       ar_seq_timeout(&seq);
     }
@@ -607,9 +613,10 @@ struct Playback {
       if (!sendPending(now)) return;
     }
     if (seq.state == ArSeqFailed || seq.state == ArSeqDown) {
-      const bool mapUncertain = seq.dsp_down || seq.undo_errors ||
+      const bool mapUncertain =
+          (seq.dsp_down && seq.handle != 0) || unmapUncertain ||
           (seq.timed_out_step >= 0 &&
-           (seq.handle != 0 || !strcmp(ar_seq_step_name(&seq, seq.timed_out_step), "map the period buffer")));
+           !strcmp(ar_seq_step_name(&seq, seq.timed_out_step), "map the period buffer"));
       if (mapUncertain) speakerFailed = true;
       finish();
       if (isSleeping && gAudioLock) {
@@ -679,10 +686,12 @@ struct Playback {
       bytes = 0;
       ar_seq_abort(&seq, ArSeqErrAbort, 0);
       bad = false;
+    unmapUncertain = false;
       end = now + 5000;
     }
     if (seq.state == ArSeqWaiting && now >= timeout) {
       say("play timeout token=%x", seq.pending_token);
+      if (seq.pending_undo && seq.pending_opcode == AR_OP_MEM_UNMAP) unmapUncertain = true;
       bytes = 0;
       ar_seq_timeout(&seq);
     }

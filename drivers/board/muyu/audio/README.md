@@ -1,6 +1,6 @@
-# muyu 内置扬声器
+# muyu 内置扬声器与双麦克风（全双工 AudioReach + Core Audio）
 
-当前通过 `PianoUsbHost` 提供 AudioReach 传输与硬件控制，并由独立前端 kext [`MuyuAudioOutput`](output/MuyuAudioOutput.cpp)（`com.unixnu.driver.MuyuAudioOutput`）向 macOS Core Audio 发布内建扬声器 `IOAudio2Device`（`UID "Speaker"`）。用仓库根目录运行以下命令生成私有配置，省略 --out-dir 可只查看摘要。
+当前通过 `PianoUsbHost` 提供 AudioReach 传输与硬件控制，并由独立前端 kext [`MuyuAudioOutput`](output/MuyuAudioOutput.cpp)（`com.unixnu.driver.MuyuAudioOutput`）向 macOS Core Audio 发布内建扬声器 [`IOAudio2Device`](output/PianoAudioDevice.cpp)（`UID "Speaker"`）与内建双麦克风（`UID "Mic"`），支持立体声全双工。用仓库根目录运行以下命令生成私有配置，省略 --out-dir 可只查看摘要。
 
 ```sh
 python3 tools/muyu-audio-acf.py ../muyu-private-dump/os4040/firmware/aw882xx_acf.bin --out-dir ../muyu-build/audio-muyu
@@ -25,13 +25,13 @@ python3 tools/muyu-audio-acf.py ../muyu-private-dump/os4040/firmware/aw882xx_acf
 
 Android rpmsg 的 adsp_apps 下可见 spf_core:2:3、q6prm:2:7 和 audio-pkt:2:17。设备树 audio_gpr 声明 20 个 512 字节缓冲。以源端口 3、目标 APM 端口 1 发起 GET_SPF_STATE，已收到 macOS 实机应答。
 
-启动参数 muyu-audio 默认 0。仅在包含 PianoUsbHost 的内核集合中生效。
+启动参数 muyu-audio 默认 64（单独开启内建扬声器 Core Audio 播放；传 `muyu-audio=0` 可完全关闭）。仅在包含 PianoUsbHost 的内核集合中生效。
 
 - 位 0 开启一次 ID 读取，可单用 piano-usbhost=1 muyu-audio=1。AmpBus 临时切换 GPIO44/45 为开漏模拟 I²C，读寄存器 0 后恢复引脚。BitI2c.h 来自 onepluspad-2pro-macos/drivers/soc/audio/PianoAudio/BitI2c.h。仅在总线无其他主控时启用。位 0 单独启用时不拉复位脚。成功标志为 audio I2C responded=0xf matched=0xf。
-- 位 2 配合位 0 启用板级复位。muyu-audio=5 仅探测功放，7 同时开启 GPR。仅允许接管启动时实测的 GPIO 输出配置 0x203，GPIO149 的 0x801 配置允许临时置 eGPIO bit 12。四路复位同时拉低 1 ms，再拉高 2 ms，释放 SDA/SCL 并确认总线空闲后才读 ID。结束时恢复引脚，复位脉冲会清除功放运行状态，仅用于启动探测。
-- 位 1 依赖已有独立 USB 主机会话和 piano-usbhost-adsp=2。沿用可启动 ADSP 的 USB 参数，附加 muyu-audio=2，或用 3 同时探测两项。USB 会话本身会配置 Type-C 和控制器。音频通道等待远端打开，注册后 15 秒未打开会记录超时，通道打开后最多发送 5 次查询。仅当 audio GPR reply 中 op=0x2001007、status=0x1、ready=1 同时成立时确认 SPF 就绪。PMIC 通道成功、通道打开或普通 ACK 均不足以证明音频服务可用。
+- 位 2 配合位 0 启用板级复位。muyu-audio=5 仅探测功放，7 同时开启 GPR。预检按位放行合理的 GPIO44/45 I²C mux（`<= 1`）以及 GPIO149 的 eGPIO 位（其他复位脚拒绝未知孤岛 eGPIO 占用与非 0 mux）。四路复位同时拉低 1 ms，再拉高 2 ms，释放 SDA/SCL 并确认总线空闲后才读 ID。结束时恢复引脚，复位脉冲会清除功放运行状态，仅用于启动探测。
+- 位 1 依赖已有独立 USB 主机会话和 piano-usbhost-adsp=2。沿用可启动 ADSP 的 USB 参数，附加 muyu-audio=2，或用 3 同时探测两项。USB 会话本身会配置 Type-C 和控制器。音频通道等待远端打开，注册后 15 秒未打开会记录超时，通道打开后允许最多 20 次 `GET_SPF_STATE` 查询。仅当 audio GPR reply 中 op=0x2001007、status=0x1、ready=1 同时成立时确认 SPF 就绪。PMIC 通道成功、通道打开或普通 ACK 均不足以证明音频服务可用。
 - Stage 3 重试已确认四颗 ID 和 SPF 就绪。
-- 位 6（`muyu-audio=64`）开启 Core Audio 内建扬声器实时播放模式（可单用，也可配合 `piano-usbhost=5/6` 或 `muyu-power`）。`PianoUsbHost` 就绪后设置 `PlaybackTransportReady`，`MuyuAudioOutput` 发布 `IOAudio2Device`（`Speaker`，48 kHz 立体声输入在 [`SpeakerMix.h`](SpeakerMix.h) 按实机横屏验证槽位路由至 4 路 TDM：`slot 0/2 -> 左下 0x35 / 左上 0x34`（左声道），`slot 1/3 -> 右上 0x36 / 右下 0x37`（右声道），起播及取消静音带 96 帧 / 2 ms 线性淡入防爆音）。可用 `muyu-audio-atten` 设置 AW88261 寄存器 5 硬件衰减（默认 `0x60` 即 `-12 dB`，限幅区间 `[0x40, 0x180]` 即 `-8 dB .. -48 dB`），可用 `muyu-audio-swap-lr=1` 对调左右声道，二者均支持运行期通过 `PianoUsbHost` `setProperties` 动态调整。
+- 位 6（默认 `muyu-audio=64`）开启 Core Audio 内建扬声器实时播放模式（可单用，也可配合 `piano-usbhost=5/6`、`muyu-power` 或全双工 `muyu-audio=192`；传 `muyu-audio=0` 关闭）。`PianoUsbHost` 就绪后设置 `PlaybackTransportReady`，`MuyuAudioOutput` 发布 `IOAudio2Device`（`Speaker`，48 kHz 立体声输入在 [`SpeakerMix.h`](SpeakerMix.h) 按实机横屏验证槽位路由至 4 路 TDM：`slot 0/2 -> 左下 0x35 / 左上 0x34`（左声道），`slot 1/3 -> 右上 0x36 / 右下 0x37`（右声道），起播及取消静音带 96 帧 / 2 ms 线性淡入防爆音）。可用 `muyu-audio-atten` 设置 AW88261 寄存器 5 硬件衰减（默认保守值 `0x60` 即 `-12 dB`，允许调节区间 `[0x18, 0x180]` 即 `-3 dB .. -48 dB`），可用 `muyu-audio-swap-lr=1` 对调左右声道，二者均支持运行期通过 `PianoUsbHost` `setProperties` 动态调整。
 - 主音量曲线已按 HyperOS 校准为 `-42..0 dB`，并实现独立左右声道平衡与 2 ms 平滑插值；原厂 ACF 配置 `6/10` 及 IV 运行时监控保护留作后续可选扩展。
 
 ## 2026-12-14 首次 macOS 实机探测
@@ -85,4 +85,20 @@ ESP b9eb26e8，muyu-audio=7。首次卡死后 NVRAM 与 Stage 2 完全一致，�
 
 - **实机阶段完成度**：`silent2`（静音闭环）、`tone1`（1 kHz 测试音）、`coreaudio1/2`（Core Audio 协议与容错）、`interactive1`（桌面 21,534 周期约 3.6 分钟持续播放零丢帧）、`slottest2`（四声道单槽实机定位验证）与 `interactive2`（USB + 蓝牙 + 扬声器联动桌面引导）均已在 `117cdd7a` 实机验证。
 - **审查与代码规范收口**：已补充 [`.clang-format`](.clang-format)、[`PROVENANCE.md`](PROVENANCE.md) 与自包含测试脚本 [`tests/run-host-tests.sh`](tests/run-host-tests.sh)，完成三轮并发/锁/休眠握手/退流/重锚/配置去重缺陷修复及 26 个文件无 Tab/无尾空格/`<= 132` 列规范检查；严格 C11 + C++17 ASan/UBSan 主机单测全过，XNU 27.3 持久内核集合（`afbb9d63...`，91 entries / 373 segments）零编译 warning 编过。
-- **启用参数与后续可选抛光**：通过启动参数 `muyu-audio=64` 启用内建扬声器 Core Audio 播放（可选 `muyu-audio-atten=0x60`、`muyu-audio-swap-lr=0`；`muyu-audio=62` 专用于四槽位序自检）；后续如需继续完善，可在最新内核镜像上复测桌面左右平衡滑块与休眠唤醒听感，并按需接入原厂 ACF 配置 `6/10` 或 AW88261 IV 运行时保护。
+- **启用参数与后续可选抛光**：默认 `muyu-audio=64` 开启内建扬声器 Core Audio 播放（传 `muyu-audio=0` 关闭，传 `muyu-audio=192` 为全双工；可选 `muyu-audio-atten=0x60`（允许 `[0x18, 0x180]`）、`muyu-audio-swap-lr=0`；`muyu-audio=62` 专用于四槽位序自检）；后续如需继续完善，可在最新内核镜像上复测桌面左右平衡滑块与休眠唤醒听感，并按需接入原厂 ACF 配置 `6/10` 或 AW88261 IV 运行时保护。
+
+## 内建双麦克风录音（WCD9395 + SoundWire v2 + AudioReach + Core Audio）
+
+- **板级与硬件架构（[`boards/muyu/board.toml`](../../../../boards/muyu/board.toml) `[audio.capture]` 与 [`capture/`](capture/)）**：
+  - **电源与复位**：通过 `adsp_apps` VRM 投票请求 `bobb1` 与 `ldob7`（`1800 mV`），配置 LPI `GPIO 12` 复位 WCD9395，启用 LPASS `va_macro`（`0x06d44000`）、`tx_macro`（`0x06ae0000`）、`rx_macro`（`0x06ac0000`）与 LPI pinmux（`0x06e80000`）。
+  - **SoundWire v2 与编解码链路**：[`SoundWire.cpp`](capture/SoundWire.cpp) 枚举 TX master（`0x06d30000`，UID `3`）与 RX master（`0x06ad0000`，UID `4`）上的 WCD9395（厂商 `0x0217`、器件 `0x010e`）；[`Wcd9395.cpp`](capture/Wcd9395.cpp) 在 `MICBIAS = 2750 mV`、`ADC = 12`、`Decimator = 24 dB` 下打通两路录音通路（`AMIC1 -> ADC1 -> TX_CH1 -> DEC0` 与 `AMIC5 -> ADC4 -> TX_CH4 -> DEC1`），并由 [`CaptureHardware.cpp`](capture/CaptureHardware.cpp) / [`HardwareJobs.cpp`](capture/HardwareJobs.cpp) 与 `MuyuAdspGlink.cpp` 的 `muyu_adsp_vrm_enable` / `PianoPowerContract` 休眠唤醒联动。
+  - **AudioReach 与 Core Audio 隔离**：[`MuyuCapture.inc`](../../../soc/usb/host/adsp/MuyuCapture.inc) 使用独立于播放端 `(3, 7, AR_PORT_DATA)` 的 GPR 端口 `(AR_PORT_APM=1, AR_PORT_PRM=2, AR_PORT_DATA+1)`、256 KiB 对齐池的上半段 `32 KiB`（`IOVA 0x10038000`）DMA 缓冲以及 `16,384` 帧双声道 16-bit 环形缓冲，打开 `CODEC_DMA-LPAIF_RXTX-TX-3`（48 kHz 双声道）；[`AudioCapture.h`](output/AudioCapture.h) 提供 `-36..0 dB` 输入音量增益曲线与静音门控，通过 [`MuyuAudioOutput.cpp`](output/MuyuAudioOutput.cpp) 按 `publishedMask` 发布 `UID "Mic"`（`piano-audio-in`）。
+- **启动参数（现默认 `muyu-audio=192`）**：
+  - `muyu-audio=192`（默认，bit 6 + bit 7）：同时开启四扬声器播放与双麦克风录音（全双工模式；设为 `0` 完全关闭）。
+  - `muyu-audio=128`：仅开启内建双麦克风 Core Audio 录音（bit 7 `0x80`）。
+  - `muyu-audio-mic-test=1`：无人值守内置麦克风自测模式（不再占用 `muyu-audio=130`）。
+  - `muyu-mic-adc-gain=0..31`、`muyu-mic-dec-gain=0..84`：可选启动参数及 `PianoUsbHost` 运行期 `setProperties` 调节 WCD9395 ADC 增益与 LPASS Decimator 数字增益（默认 `12` / `24 dB`）。
+- **实机验证结果（`117cdd7a` 纯 RAM 启动）**：
+  - **Stage 1/2 无人值守自测（`muyu-audio=130` 旧参数 / 现为 `muyu-audio-mic-test=1`）**：`bobb1`/`ldob7` VRM `rc=0`、Capture 图启动零欠载：`muyu mic-test: DONE returned=403 errors=0 dropped=0 frames=193440 nonzero=193251 peak=16022 clipped=0 meanSq=5305875 clkUndo=0 graphUndo=0`，`0` panic。
+  - **Stage 3/4 Core Audio 全双工交互实测（`muyu-audio=192`）**：`PlaybackTransportReady` 与 `CaptureTransportReady` 同时就绪（`MuyuAudioOutput: published mask=0x3 devices=3 stage=4`）；桌面环境下 Speaker（17 次启停 `error=0 undo=0 zero-pad=0`）与 Mic（10 次启停、单次最高 `665k+` 帧、`late-periods=0`）并发工作稳定且无 panic。
+- **审查、健壮性与去限制收尾**：已补齐 `HardwareJobs::cancelHardwareJobs()` 卸载同步与空指针防护、`MuyuCapture` `gAudioLock` 时序锁与唤醒重启/防空转修复、`1500 ms` 捕获泵超时、最多 3 次中流自动重连恢复（仅真正 map/PRM 不确定才锁定 `disabled`）、`captureHardwareOff()` 无论从机停流成功与否必定释放时钟与引脚、`CaptureRxAttached` 非阻塞降级记录、默认 `muyu-audio=192` 开放双麦与 `muyu-mic-adc-gain`/`muyu-mic-dec-gain` 运行期调节、`PianoAudioDevice` 输入重锚下溢修复、`MuyuMicBoard.h` 编译期不变量及 [`PROVENANCE.md`](PROVENANCE.md) 许可边界；全套风格检查、C11+C++20 主机单测及持久 KC 均已通过。

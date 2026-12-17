@@ -6,8 +6,11 @@
 #include <unordered_map>
 #include <vector>
 
+#include "AudioGpr.h"
+#include "AmpBus.h"
 #include "MuyuAudio.h"
 #include "MuyuMicBoard.h"
+#include "PlaybackAmps.h"
 #include "SpeakerMix.h"
 #include "output/AudioCapture.h"
 #include "output/AudioControl.h"
@@ -70,7 +73,8 @@ void testOutputVolume() {
 void testSpeakerMix() {
     using namespace muyuaudio;
     assert(muyu_clamp_atten(0x00) == kMinCoreAudioAtten);
-    assert(muyu_clamp_atten(0x3f) == kMinCoreAudioAtten);
+    assert(muyu_clamp_atten(0x17) == kMinCoreAudioAtten);
+    assert(muyu_clamp_atten(0x18) == 0x18);
     assert(muyu_clamp_atten(0x40) == 0x40);
     assert(muyu_clamp_atten(0x60) == kDefaultCoreAudioAtten);
     assert(muyu_clamp_atten(0x180) == 0x180);
@@ -582,6 +586,10 @@ void testMicBoardAndWcd9395() {
     assert((hw.slaveRegs[0x3011] & 31u) == 12u);       // ADC4 gain
     assert(hw.slaveRegs[0x3405] == 0u);
 
+    assert(muyucapture::setWcdCapture(bus, true, 18u));
+    assert((hw.slaveRegs[0x300e] & 31u) == 18u);
+    assert((hw.slaveRegs[0x3011] & 31u) == 18u);
+
     assert(bus.stream(true));
     const unsigned activeMaskReg = 0x120u + 0x10u * hw.activeBank;
     assert(hw.slaveRegs[activeMaskReg] == 0x09u); // ADC1 | ADC4 on DP1
@@ -593,6 +601,17 @@ void testMicBoardAndWcd9395() {
     assert((hw.slaveRegs[0x3022] & 0xc0u) == 0u);
     assert((hw.slaveRegs[0x3026] & 0xc0u) == 0u);
     assert((hw.slaveRegs[0x3408] & 0x18u) == 0u);
+
+    uint8_t dummy = 0xffu;
+    hw.irqStatus |= 1u << 4;
+    assert(!bus.read(0x3001u, dummy) && (bus.lastIrq & (1u << 4)));
+    hw.irqStatus &= ~(1u << 4);
+    hw.readFifo.clear();
+    bus.readId = 0u;
+    hw.readFifo.push_back((14u << 8) | 0x5au);
+    assert(!bus.read(0x3001u, dummy));
+    hw.readFifo.clear();
+    assert(bus.read(0x3001u, dummy));
 }
 
 void runCaptureSeqToEnd(ArSeq &seq, bool stop) {
@@ -687,11 +706,71 @@ void testCaptureSequenceAndPump() {
     assert(pcmStats.frames == 4u && pcmStats.nonzero == 3u && pcmStats.peak == 32768u && pcmStats.clipped == 2u);
 }
 
+void testLimitsAndPreflight() {
+    using namespace muyuaudio;
+    AudioGpr gpr{};
+    gpr.state(true, 1000u);
+    assert(gpr.deadline == 16000u && gpr.next == 1100u);
+
+    assert(kMinCoreAudioAtten == 0x18u);
+    assert(PlaybackAmps::kMinSafeTempC <= -20 && PlaybackAmps::kMaxSafeTempC >= 105);
+
+    // Bitwise GPIO preflight accepts varied pull/drive bits (even with pulse=false),
+    // while still rejecting non-149 eGPIO island bits and invalid muxes.
+    // On a flat RAM buffer (without open-drain pull-up hardware on bit 0), passing
+    // preflight executes drive/restore (changing pins[1] from 3u to 2u) whereas
+    // preflight rejection returns before touching pins[1] (leaving pins[1] == 3u).
+    uint32_t pins[2048] = {};
+    uint32_t resets[4][4] = {};
+    auto initValid = [&](uint32_t sdaCtl, uint32_t sclCtl, uint32_t r149Ctl) {
+        memset(pins, 0, sizeof pins);
+        memset(resets, 0, sizeof resets);
+        pins[0] = sdaCtl;
+        pins[1] = 3u;
+        pins[1024] = sclCtl;
+        pins[1025] = 3u;
+        resets[0][0] = 0x1u;
+        resets[1][0] = r149Ctl;
+        resets[2][0] = 0x1u;
+        resets[3][0] = 0x1u;
+    };
+    auto setupBus = [&](AmpBus &b) {
+        b = {};
+        b.base = pins;
+        for (unsigned i = 0; i < 4; ++i) b.reset[i] = resets[i];
+    };
+
+    AmpBus bus{};
+    Survey sv{};
+    initValid(0x201u, 0x205u, 0x803u);
+    setupBus(bus);
+    (void)bus.probe(sv, [](void *, unsigned) {}, false, false);
+    assert(pins[1] == 2u && pins[1025] == 2u);
+
+    initValid(0x203u, 0x203u, 0x801u);
+    setupBus(bus);
+    (void)bus.probe(sv, [](void *, unsigned) {}, true, false);
+    assert(pins[1] == 2u && bus.resetHigh[0] == 2u && bus.resetHigh[1] == 2u);
+
+    // Reject unrelated mux on I2C lines (mux > 1) and eGPIO ownership on non-149 reset pins.
+    initValid(0x209u, 0x203u, 0x801u);
+    setupBus(bus);
+    assert(!bus.probe(sv, [](void *, unsigned) {}, true, false));
+    assert(pins[1] == 3u && bus.resetHigh[0] == 0u);
+
+    initValid(0x203u, 0x203u, 0x801u);
+    resets[0][0] = 0x801u;
+    setupBus(bus);
+    assert(!bus.probe(sv, [](void *, unsigned) {}, true, false));
+    assert(pins[1] == 3u && bus.resetHigh[0] == 0u);
+}
+
 }  // namespace
 
 int main() {
     testOutputVolume();
     testSpeakerMix();
+    testLimitsAndPreflight();
     testSlotTest();
     testControlAndTiming();
     testSurveyAndLookup();

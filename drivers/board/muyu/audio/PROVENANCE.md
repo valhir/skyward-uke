@@ -1,13 +1,16 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Provenance and Per-File License Boundaries (`MuyuAudio`)
 
-Quad-speaker (`4x AW88261`) AudioReach + Core Audio stack for Xiaomi Pad 7 Pro (`muyu`, SM8635).
+Quad-speaker (`4x AW88261`) + dual-mic (`WCD9395` SoundWire TX) AudioReach + Core Audio stack for Xiaomi Pad 7 Pro (`muyu`, SM8635).
 
-## 1. Newly Authored `muyu` Hardware, Mixing, Output Publication & Tooling
+## 1. Newly Authored `muyu` Hardware, Mixing, Capture, Publication & Tooling
 - **License**:
   - `BSD-2-Clause-Patent`:
     - `.clang-format`, `PROVENANCE.md`, `README.md`
     - `SpeakerMix.h`
+    - `capture/board-header.py`, `capture/SoundWire.{h,cpp}`, `capture/Wcd9395.h`
+    - `capture/CaptureHardware.{h,cpp}`, `capture/HardwareJobs.{h,cpp}`
+    - `drivers/soc/usb/host/adsp/MuyuCapture.inc`
     - `output/MuyuAudioOutput.cpp`, `output/MuyuAudioOutput.json`
     - `tests/run-host-tests.sh`, `tests/audio_host.cpp` (reuses `Soc`/`CHECK` test style from `UniXNU-piano`)
   - `BSD-3-Clause`:
@@ -15,6 +18,8 @@ Quad-speaker (`4x AW88261`) AudioReach + Core Audio stack for Xiaomi Pad 7 Pro (
     - `reach/MuyuReachBoard.h`
     - `drivers/soc/usb/host/adsp/MuyuPlayback.inc`
     - `tools/muyu-audio-acf.py`
+  - `GPL-2.0-only`:
+    - `capture/Wcd9395.cpp` (register sequence and programming order derived from Linux WCD9395 / SoundWire codec driver)
 
 ## 2. Reused Upstream `UniXNU-piano` / `UniXNU-sheng` / `onepluspad-2pro-macos` Modules
 - **License**: `BSD-2-Clause-Patent` (see `reach/UPSTREAM` and `reach/LICENSE` for exact commit/SHA-256 origins)

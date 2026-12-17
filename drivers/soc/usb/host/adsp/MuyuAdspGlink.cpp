@@ -911,6 +911,7 @@ int muyuAudioPower(void *, int sleep)
   IOLockLock(gAudioLock);
   playback.sleeping = sleep != 0;
   capture.sleeping = sleep != 0;
+  if (!sleep && capture.want) ++capture.epoch;
   const uint32_t seq = ++playback.sleepReqSeq;
   const uint32_t capSeq = ++capture.sleepReqSeq;
   IOLockUnlock(gAudioLock);
@@ -988,7 +989,7 @@ void pumpAudio()
   if (!gAudio.deadline) return;
   const uint64_t now = nowMs();
   if (gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL) || now >= gAudio.deadline ||
-      (now >= gAudio.next && gAudio.attempts >= 5)) {
+      (now >= gAudio.next && gAudio.attempts >= 20)) {
     say("audio GPR stopped attempts=%u waiting=%u broken=%u slave=%#x",
         gAudio.attempts, unsigned(gAudio.waiting), unsigned(gGlink.broken), gSlave);
     gAudio.state(false, now);
@@ -1540,6 +1541,9 @@ void muyu_adsp_start(const MuyuAdspConfig *cfg)
   playback.targetAtten = gCfg.audioAtten;
   playback.swapLR = gCfg.audioSwapLR;
   IOLockUnlock(gAudioLock);
+  if (gCfg.micAdcGain >= 0 || gCfg.micDecGain >= 0) {
+    muyucapture::setCaptureHardwareGain(gCfg.micAdcGain, gCfg.micDecGain);
+  }
   if (gCfg.power > 0) {
     muyupower::BattmgrConfig pcfg;
     pcfg.enabled = true;
@@ -1653,6 +1657,15 @@ void muyu_adsp_set_audio_swap_lr(bool swapLR)
   IOLockUnlock(gAudioLock);
   if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
     owner->setProperty("PlaybackSwapLR", swapLR ? kOSBooleanTrue : kOSBooleanFalse);
+  }
+}
+
+void muyu_adsp_set_mic_gain(int adcGain, int decGain)
+{
+  muyucapture::setCaptureHardwareGain(adcGain, decGain);
+  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
+    if (adcGain >= 0) owner->setProperty("CaptureAdcGain", uint64_t(adcGain > 31 ? 31 : adcGain), 32);
+    if (decGain >= 0) owner->setProperty("CaptureDecimatorGainDb", uint64_t(decGain > 84 ? 84 : decGain), 32);
   }
 }
 

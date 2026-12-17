@@ -12,10 +12,35 @@ extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts);
 namespace muyucapture {
 namespace {
 
+static_assert(sizeof(muyu::micboard::supply_names) / sizeof(*muyu::micboard::supply_names) ==
+                  sizeof(muyu::micboard::supply_mv) / sizeof(*muyu::micboard::supply_mv),
+              "supply_names and supply_mv lengths mismatch");
+static_assert(muyu::micboard::decimator_gain_db <= 255u, "decimator_gain_db out of 8-bit range");
+constexpr bool validBoardPinsAndDecs()
+{
+    if (muyu::micboard::lpi_reset_pin >= 0x20u || muyu::micboard::tx_clock_pin >= 0x20u ||
+        muyu::micboard::rx_clock_pin >= 0x20u)
+        return false;
+    for (unsigned p : muyu::micboard::tx_data_pins) {
+        if (p >= 0x20u) return false;
+    }
+    for (unsigned p : muyu::micboard::rx_data_pins) {
+        if (p >= 0x20u) return false;
+    }
+    for (auto p : muyu::micboard::paths) {
+        if (p.dec >= 8u) return false;
+    }
+    return true;
+}
+static_assert(validBoardPinsAndDecs(), "Capture LPI pin or decimator index out of range");
+
 SoundWire txBus, rxBus;
 Mmio lpi, txMacro, rxMacro, vaMacro;
-bool railsOn, resetReleased, codecPrepared, clocksOn, controlsTouched, portTouched, decimatorsOn, online;
-unsigned starts, stops;
+bool railsOn = false, resetReleased = false, codecPrepared = false, clocksOn = false;
+bool controlsTouched = false, portTouched = false, decimatorsOn = false, online = false;
+unsigned starts = 0, stops = 0;
+volatile uint32_t gAdcGain = muyu::micboard::adc_gain;
+volatile uint32_t gDecGain = muyu::micboard::decimator_gain_db;
 
 struct Gate {
     Mmio *region;
@@ -141,6 +166,7 @@ void hpf(unsigned reg, unsigned value)
 bool enableDecimators()
 {
     decimatorsOn = true;
+    const unsigned decGain = __atomic_load_n(&gDecGain, __ATOMIC_ACQUIRE);
     for (auto p : muyu::micboard::paths) {
         const unsigned reg = 0x400u + 0x80u * p.dec, mux = 0x100u + 8u * p.dec;
         bits(txMacro, mux, 15u, p.adc);
@@ -150,7 +176,7 @@ bool enableDecimators()
         hpf(reg, 2u);
     }
     IOSleep(6);
-    for (auto p : muyu::micboard::paths) txMacro.write(0x40cu + 0x80u * p.dec, muyu::micboard::decimator_gain_db);
+    for (auto p : muyu::micboard::paths) txMacro.write(0x40cu + 0x80u * p.dec, decGain);
     IOSleep(94);
     for (auto p : muyu::micboard::paths) bits(txMacro, 0x400u + 0x80u * p.dec, 16u, 0u);
     IOSleep(200);
@@ -159,7 +185,7 @@ bool enableDecimators()
         hpf(reg, 1u);
         if ((txMacro.read(reg) & 0x3fu) != 0x24u || (txMacro.read(mux) & 15u) != p.adc ||
             (txMacro.read(mux + 4u) & 3u) != 1u || (txMacro.read(reg + 4u) & 0x60u) != 0x20u ||
-            (txMacro.read(reg + 12u) & 255u) != muyu::micboard::decimator_gain_db)
+            (txMacro.read(reg + 12u) & 255u) != decGain)
             return false;
     }
     return true;
@@ -180,6 +206,7 @@ void disableDecimators()
 
 void reportBus(IOService *s, SoundWire &bus, bool tx)
 {
+    if (!s) return;
     s->setProperty(tx ? "CaptureTxMasterVersion" : "CaptureRxMasterVersion", bus.version, 32);
     s->setProperty(tx ? "CaptureTxSlaveID" : "CaptureRxSlaveID", bus.identifier, 64);
     s->setProperty(tx ? "CaptureTxDeviceNumber" : "CaptureRxDeviceNumber", bus.slave, 32);
@@ -224,10 +251,12 @@ unsigned observeCodecSupplies(uint32_t *levels, unsigned count)
 
 int fail(IOService *s, const char *phase, int error = -5)
 {
-    s->setProperty("CaptureHardwarePhase", phase);
-    s->setProperty("CaptureLastRegister", txBus.lastRegister, 32);
-    s->setProperty("CaptureLastSoundWireIRQ", txBus.lastIrq, 32);
-    s->setProperty("CaptureLastRegisterValue", txBus.lastResponse, 32);
+    if (s) {
+        s->setProperty("CaptureHardwarePhase", phase);
+        s->setProperty("CaptureLastRegister", txBus.lastRegister, 32);
+        s->setProperty("CaptureLastSoundWireIRQ", txBus.lastIrq, 32);
+        s->setProperty("CaptureLastRegisterValue", txBus.lastResponse, 32);
+    }
     return error;
 }
 
@@ -247,13 +276,15 @@ int captureHardwareOn(void *owner)
             rc = muyu_adsp_vrm_enable(muyu::micboard::supply_names[i], muyu::micboard::supply_mv[i]);
             if (!rc) votes |= 1u << i;
         }
-        s->setProperty("CaptureSupplyVotes", votes, 32);
+        if (s) s->setProperty("CaptureSupplyVotes", votes, 32);
         if (rc) return fail(s, "codec supply vote failed", rc);
         uint32_t observed[2] = {};
         const unsigned valid = observeCodecSupplies(observed, 2u);
-        s->setProperty("CaptureSupplyReadMask", valid, 32);
-        s->setProperty("CaptureSupplyBobb1", observed[0], 32);
-        s->setProperty("CaptureSupplyLdob7", observed[1], 32);
+        if (s) {
+            s->setProperty("CaptureSupplyReadMask", valid, 32);
+            s->setProperty("CaptureSupplyBobb1", observed[0], 32);
+            s->setProperty("CaptureSupplyLdob7", observed[1], 32);
+        }
         railsOn = true;
     }
     if (!resetReleased) {
@@ -265,7 +296,10 @@ int captureHardwareOn(void *owner)
         IOSleep(2);
         resetReleased = true;
     }
-    if (!enablePins()) return fail(s, "SoundWire pin configuration failed");
+    if (!enablePins()) {
+        restorePins();
+        return fail(s, "SoundWire pin configuration failed");
+    }
     enableClocks();
     const bool txAttached = txBus.start(muyu::micboard::tx_uid);
     reportBus(s, txBus, true);
@@ -275,10 +309,12 @@ int captureHardwareOn(void *owner)
     uint8_t chip = 0, status = 0, efuse = 0;
     if (!txBus.read(0x3402u, chip) || !txBus.read(0x30efu, status) || !txBus.read(0x34b0u, efuse))
         return fail(s, "WCD chip identification failed");
-    s->setProperty("CaptureWcdChipID1", chip, 32);
-    s->setProperty("CaptureWcdEarStatus", status, 32);
-    s->setProperty("CaptureWcdVariant", (efuse >> 1) & 15u, 32);
-    if (!rxAttached) return fail(s, "RX slave enumeration failed");
+    if (s) {
+        s->setProperty("CaptureWcdChipID1", chip, 32);
+        s->setProperty("CaptureWcdEarStatus", status, 32);
+        s->setProperty("CaptureWcdVariant", (efuse >> 1) & 15u, 32);
+        s->setProperty("CaptureRxAttached", rxAttached ? kOSBooleanTrue : kOSBooleanFalse);
+    }
     uint8_t analogBias = 0;
     if (!txBus.read(0x3001u, analogBias)) return fail(s, "WCD analog bias read failed");
     if (!codecPrepared || !(analogBias & 0x80u)) {
@@ -286,28 +322,48 @@ int captureHardwareOn(void *owner)
         codecPrepared = true;
     }
     controlsTouched = true;
-    if (!setWcdCapture(txBus, true)) return fail(s, "WCD analog route failed");
+    const unsigned adcGain = __atomic_load_n(&gAdcGain, __ATOMIC_ACQUIRE);
+    const unsigned decGain = __atomic_load_n(&gDecGain, __ATOMIC_ACQUIRE);
+    if (!setWcdCapture(txBus, true, adcGain)) return fail(s, "WCD analog route failed");
     portTouched = true;
     if (!txBus.stream(true)) return fail(s, "SoundWire capture port failed");
     if (!enableDecimators()) return fail(s, "LPASS decimator readback failed");
     online = true;
-    s->setProperty("CaptureHardwareStarts", ++starts, 32);
-    s->setProperty("CaptureHardwarePhase", "ADC1/ADC4 and DEC0/DEC1 active");
+    ++starts;
+    if (s) {
+        s->setProperty("CaptureHardwareStarts", starts, 32);
+        s->setProperty("CaptureAdcGain", adcGain, 32);
+        s->setProperty("CaptureDecimatorGainDb", decGain, 32);
+        s->setProperty("CaptureHardwarePhase", "ADC1/ADC4 and DEC0/DEC1 active");
+    }
     return 0;
+}
+
+void setCaptureHardwareGain(int adcGain, int decGain)
+{
+    if (adcGain >= 0) {
+        const uint32_t clamped = adcGain > 31 ? 31u : uint32_t(adcGain);
+        __atomic_store_n(&gAdcGain, clamped, __ATOMIC_RELEASE);
+    }
+    if (decGain >= 0) {
+        const uint32_t clamped = decGain > 84 ? 84u : uint32_t(decGain);
+        __atomic_store_n(&gDecGain, clamped, __ATOMIC_RELEASE);
+    }
 }
 
 int captureHardwareOff(void *owner)
 {
     auto *s = static_cast<IOService *>(owner);
     if (!clocksOn) return 0;
+    const char *warn = nullptr;
     if (decimatorsOn) disableDecimators();
     if (portTouched) {
-        if (!txBus.stream(false)) return fail(s, "SoundWire port disable failed");
         portTouched = false;
+        if (!txBus.stream(false)) warn = "SoundWire port disable failed";
     }
     if (controlsTouched) {
-        if (!setWcdCapture(txBus, false)) return fail(s, "WCD analog disable failed");
         controlsTouched = false;
+        if (!setWcdCapture(txBus, false) && !warn) warn = "WCD analog disable failed";
     }
     if ((txBus.version >> 24) == 2u) txBus.master.write(0x5004u, 0u);
     if ((rxBus.version >> 24) == 2u) rxBus.master.write(0x5004u, 0u);
@@ -315,8 +371,15 @@ int captureHardwareOff(void *owner)
     restorePins();
     if (online) {
         online = false;
-        s->setProperty("CaptureHardwareStops", ++stops, 32);
-        s->setProperty("CaptureHardwarePhase", "idle");
+        ++stops;
+        if (s) {
+            s->setProperty("CaptureHardwareStops", stops, 32);
+            s->setProperty("CaptureHardwarePhase", "idle");
+        }
+    }
+    if (warn) {
+        (void)fail(s, warn, 0);
+        if (s) s->setProperty("CaptureHardwareStopWarning", warn);
     }
     return 0;
 }

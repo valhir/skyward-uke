@@ -5,6 +5,6 @@
 namespace muyucapture {
 
 bool prepareWcd(SoundWire &bus);
-bool setWcdCapture(SoundWire &bus, bool enable);
+bool setWcdCapture(SoundWire &bus, bool enable, unsigned adcGain = 0xffu);
 
 } // namespace muyucapture

@@ -17,15 +17,17 @@ int result;
 
 void execute(thread_call_param_t, thread_call_param_t)
 {
+    if (!lock) return;
     IOLockLock(lock);
     HardwareAction action = pending;
     void *context = owner;
     IOLockUnlock(lock);
+    if (!action) return;
     const int rc = action(context);
     IOLockLock(lock);
     result = rc;
     done = true;
-    notifyLocked();
+    if (notifyLocked) notifyLocked();
     IOLockUnlock(lock);
 }
 
@@ -41,6 +43,7 @@ bool initializeHardwareJobs(IOLock *sharedLock, void (*notify)())
 
 bool hasHardwareAction(HardwareAction action)
 {
+    if (!lock) return false;
     IOLockLock(lock);
     const bool ours = pending == action;
     IOLockUnlock(lock);
@@ -49,7 +52,7 @@ bool hasHardwareAction(HardwareAction action)
 
 int runHardwareAction(HardwareAction action, void *context)
 {
-    if (!work) return action(context);
+    if (!work || !lock) return action(context);
     IOLockLock(lock);
     if (pending) {
         int rc = ArLocalPending;
@@ -67,6 +70,17 @@ int runHardwareAction(HardwareAction action, void *context)
     IOLockUnlock(lock);
     thread_call_enter(work);
     return ArLocalPending;
+}
+
+void cancelHardwareJobs()
+{
+    if (work) thread_call_cancel_wait(work);
+    if (!lock) return;
+    IOLockLock(lock);
+    pending = nullptr;
+    owner = nullptr;
+    done = false;
+    IOLockUnlock(lock);
 }
 
 } // namespace muyucapture
