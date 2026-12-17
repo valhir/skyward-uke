@@ -41,7 +41,7 @@ PY
   -DMUYU_INPUT_BOARD=1 \
   -I"$TMP_DIR" \
   -I"$INPUT_DIR" \
-  -I"$ROOT/drivers/soc/gpu/include" \
+  -I"$ROOT/drivers/common/include" \
   -I"$ROOT/drivers/soc/display/common" \
   "$INPUT_DIR/tests/buttons_host.cpp" \
   -o "$TMP_DIR/buttons_host"

@@ -8,8 +8,14 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-flags=(-Wall -Wextra -Werror)
+flags=(-I "$P/../../../common/include" -Wall -Wextra -Werror)
 ROOT=$(cd "$P/../../../.." && pwd)
+"${CC:-cc}" -std=c11 -c "$P/../kits/AdrenoPM4/AdrenoPM4.c" -o "$T/pm4.o"
+adreno="$P/../drivers/Adreno740"
+display="$ROOT/drivers/soc/display"
+"${CXX:-c++}" -std=c++20 -pthread -O1 -I "$P" -I "$P/../kits/AdrenoPM4" -I "$P/tests/stubs" -I "$adreno" -I "$display" -I "$display/NativeGopDisplay" \
+  "$P/tests/gpu_display_adversarial_host.cpp" "$adreno/NativeAdrenoRing.cpp" "$adreno/NativeAdrenoPreempt.cpp" "$T/pm4.o" -o "$T/gpu_display"
+"$T/gpu_display"
 if [[ -n ${SPMI_REFERENCE:-} ]]; then
   for h in PianoThermal/PmicAdc.h PianoTorch/TorchCore.h; do
     [[ -f "$SPMI_REFERENCE/package/$h" ]] || { echo "Missing $SPMI_REFERENCE/package/$h" >&2; exit 1; }

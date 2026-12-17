@@ -8,7 +8,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
-#include "../../../../soc/gpu/include/PianoPowerContract.h"
+#include "../../../../common/include/PianoPowerContract.h"
 #include "AudioPcm.h"
 #include "AudioPower.h"
 
