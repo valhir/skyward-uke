@@ -27,6 +27,46 @@ static constexpr uint64_t kFrameHoldNs = 250000000ull;        // 250 ms active d
 static constexpr unsigned kFrameHoldLevel = 9u;               // 950 MHz (16.50 GB/s full DDR without L11 turbo over-volt)
 static constexpr uint64_t kDeepIdleWaitNs = 1000000000ull;    // 1.0 s at floor before 250 ms poll
 
+// Multi-slot ceiling arbitration (referenced from PianoGpuCeiling):
+// Slot 0 = thermal guard, Slot 1 = power profile / Energy Mode, Slot 2 = external/sweep, Slot 3 = spare.
+static constexpr unsigned kCeilingSlotThermal = 0u;
+static constexpr unsigned kCeilingSlotPowerMode = 1u;
+static constexpr unsigned kCeilingSlotExternal = 2u;
+static constexpr unsigned kCeilingSlotSpare = 3u;
+static constexpr unsigned kCeilingSlotCount = 4u;
+
+// Tri-state display-wake policy (referenced from UniXNU-sheng GpuDcvsPolicy.h):
+//   0 = off (never boost from display swaps/deadlines alone)
+//   1 = desktop-only (boost 120 Hz desktop/UI frames, suppress during sustained heavy 3D rendering)
+//   2 = always (always honor display-wake / frame-hold boosts)
+static constexpr unsigned kDisplayWakeOff = 0u;
+static constexpr unsigned kDisplayWakeDesktop = 1u;
+static constexpr unsigned kDisplayWakeAlways = 2u;
+
+struct GpuCeilingSlots {
+    unsigned slots[kCeilingSlotCount] = {};
+
+    void set(unsigned slot, unsigned maxLevel) {
+        if (slot < kCeilingSlotCount) slots[slot] = maxLevel;
+    }
+    void clear(unsigned slot) {
+        if (slot < kCeilingSlotCount) slots[slot] = 0u;
+    }
+    unsigned effective(unsigned defaultTop) const {
+        unsigned cap = defaultTop;
+        for (unsigned i = 0u; i < kCeilingSlotCount; ++i) {
+            const unsigned s = slots[i];
+            if (s >= 1u && s < cap) cap = s;
+        }
+        return cap;
+    }
+};
+
+inline unsigned pollIntervalMs(bool active, bool shallowIdle, bool deepIdle, bool tracePerf) {
+    if (tracePerf || active || !shallowIdle) return 16u;
+    return deepIdle ? 250u : 100u;
+}
+
 static inline unsigned gpuLevelFor(uint64_t mhz, unsigned top) {
     unsigned l = 1u;
     while (l < top && kGpuMHz[l] < mhz) ++l;
@@ -42,9 +82,13 @@ struct GpuDcvsSample {
     bool deadlineBoost = false;
     unsigned floor = 1u;
     unsigned top = 11u;
-    unsigned thermalCapLevel = 0u; // 0 = uncapped
+    unsigned thermalCapLevel = 0u; // 0 = uncapped (slot 0)
     uint64_t dragHoldNs = 600000000ull; // 0 = touch boost disabled
     bool frameActivity = false;
+    unsigned powerCapLevel = 0u;   // 0 = uncapped (slot 1)
+    unsigned extCapLevel = 0u;     // 0 = uncapped (slot 2)
+    unsigned displayWakeMode = kDisplayWakeDesktop;
+    bool activeGpuRender = false;
 };
 
 struct GpuDcvsDecision {
@@ -57,6 +101,8 @@ struct GpuDcvsDecision {
     bool voteChanged = false;
     bool tapBoostStarted = false;
     bool wakeBoostStarted = false;
+    unsigned effectiveCapLevel = 11u;
+    bool displayWakeSuppressed = false;
 };
 
 struct GpuDcvsState {
@@ -78,6 +124,7 @@ struct GpuDcvsState {
     uint64_t frameHoldEndNs = 0u;
     uint32_t turboHighStreak = 0u;
     uint32_t dragDeadlineStreak = 0u;
+    uint32_t heavyRenderStreak = 0u;
     uint64_t utilDtNs = 0u;
     uint64_t utilBusyNs = 0u;
 
@@ -91,6 +138,7 @@ struct GpuDcvsState {
         frameHoldEndNs = 0u;
         turboHighStreak = 0u;
         dragDeadlineStreak = 0u;
+        heavyRenderStreak = 0u;
         utilDtNs = 0u;
         utilBusyNs = 0u;
     }
@@ -203,7 +251,24 @@ struct GpuDcvsState {
         // Track active display cadence from swap deadlines: consecutive frames within kFrameHoldNs
         // (or an active deadline boost) latch a 250 ms L9 (950 MHz) frame-stream hold so low-busy%
         // bursts (e.g. 14% after r3d_clear) are not repeatedly downclocked mid-animation.
-        if (in.frameActivity || in.deadlineBoost) {
+        // Under displayWakeMode == kDisplayWakeDesktop, suppress display-wake holds during sustained
+        // heavy 3D rendering (>=60% busy for 6+ utilization windows without touch, or activeGpuRender).
+        const bool inDrag = (in.dragHoldNs > 0ull) && (in.nowNs < dragEndNs);
+        const bool inTap = (in.dragHoldNs > 0ull) && (in.nowNs < tapEndNs);
+        if (utilReady) {
+            if (!inDrag && !inTap && evalBusy * 100ull >= evalDt * 60ull) {
+                if (heavyRenderStreak < 16u) ++heavyRenderStreak;
+            } else if (evalBusy * 100ull < evalDt * 50ull || inDrag || inTap) {
+                heavyRenderStreak = 0u;
+            }
+        }
+        const bool sustainedHeavyRender = in.activeGpuRender || (heavyRenderStreak >= 6u);
+        const bool allowDisplayWake =
+            (in.displayWakeMode == kDisplayWakeAlways) ||
+            (in.displayWakeMode == kDisplayWakeDesktop && !sustainedHeavyRender);
+        out.displayWakeSuppressed = !allowDisplayWake && (in.deadlineBoost || in.frameActivity);
+
+        if (allowDisplayWake && (in.frameActivity || in.deadlineBoost)) {
             if (lastFrameNs != 0ull && in.nowNs >= lastFrameNs && (in.nowNs - lastFrameNs) <= kFrameHoldNs) {
                 if (frameStreak < 8u) ++frameStreak;
             } else {
@@ -215,15 +280,16 @@ struct GpuDcvsState {
                     frameHoldEndNs = in.nowNs + kFrameHoldNs;
                 }
             }
+        } else if (!allowDisplayWake) {
+            frameStreak = 0u;
+            frameHoldEndNs = 0u;
         }
-        const bool inFrameHold = (in.nowNs < frameHoldEndNs);
+        const bool inFrameHold = allowDisplayWake && (in.nowNs < frameHoldEndNs);
 
         // Tiered touch boost:
         //   - Single tap (<3 events): L6 (736 MHz) avoids max DDR ACV perfmode=8.
         //   - Sustained drag (>=3 events): L9 (950 MHz, full 16.5 GB/s DDR) for dragHoldNs, or
         //     L11 (1100 MHz) turbo latch (250 ms) once busy >= 45% (2 windows), deadline + >= 40%, or >75% spike.
-        const bool inDrag = (in.dragHoldNs > 0ull) && (in.nowNs < dragEndNs);
-        const bool inTap = (in.dragHoldNs > 0ull) && (in.nowNs < tapEndNs);
         if (inDrag) {
             if (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
                               evalBusy * 100ull > evalDt * 75ull)) {
@@ -246,7 +312,7 @@ struct GpuDcvsState {
             }
         }
 
-        if (in.deadlineBoost) {
+        if (allowDisplayWake && in.deadlineBoost) {
             const unsigned dlLvl = (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
                                                   evalBusy * 100ull > evalDt * 75ull))
                 ? top
@@ -276,12 +342,14 @@ struct GpuDcvsState {
             want = floor;
             reason = 7u;
         }
-        if (want > top) {
-            want = top;
-            reason = 3u;
-        }
-        if (in.thermalCapLevel >= 1u && want > in.thermalCapLevel) {
-            want = in.thermalCapLevel;
+        GpuCeilingSlots ceilings{};
+        ceilings.set(kCeilingSlotThermal, in.thermalCapLevel);
+        ceilings.set(kCeilingSlotPowerMode, in.powerCapLevel);
+        ceilings.set(kCeilingSlotExternal, in.extCapLevel);
+        const unsigned effectiveCap = ceilings.effective(top);
+        const unsigned finalCap = (effectiveCap < floor) ? floor : effectiveCap;
+        if (want > finalCap) {
+            want = finalCap;
             reason = 3u;
         }
 
@@ -290,10 +358,11 @@ struct GpuDcvsState {
         out.active = active;
         out.idle = idle;
         out.needMhz = need;
+        out.effectiveCapLevel = finalCap;
         out.voteChanged = (want != cur);
-        out.deepIdle = idle && cur == floor && want == floor && !in.deadlineBoost &&
+        out.deepIdle = idle && cur == floor && want == floor && !(allowDisplayWake && in.deadlineBoost) &&
                        in.nowNs >= tapEndNs && in.nowNs >= dragEndNs && in.nowNs >= dragTurboEndNs &&
-                       in.nowNs >= wakeEndNs && in.nowNs >= frameHoldEndNs &&
+                       in.nowNs >= wakeEndNs && (!allowDisplayWake || in.nowNs >= frameHoldEndNs) &&
                        in.nowNs >= idleSinceNs && (in.nowNs - idleSinceNs) >= kDeepIdleWaitNs;
         return out;
     }

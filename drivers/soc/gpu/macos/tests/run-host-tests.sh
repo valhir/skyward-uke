@@ -23,6 +23,11 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
 "$TMP/muyu_gpu_dcvs_host"
 
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/package" \
+  "$TESTS_DIR/muyu_gpu_llcc_host.cpp" -o "$TMP/muyu_gpu_llcc_host"
+"$TMP/muyu_gpu_llcc_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
   -I "$GPU_DIR/macos" -I "$GPU_DIR/package" \
   "$TESTS_DIR/muyu_thermal_host.cpp" -o "$TMP/muyu_thermal_host"
 "$TMP/muyu_thermal_host"

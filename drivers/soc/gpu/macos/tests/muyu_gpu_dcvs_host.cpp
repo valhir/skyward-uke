@@ -370,6 +370,71 @@ int main() {
         CHECK(s.cur == kNominalTop);
     }
 
+    // 9. Multi-slot ceiling arbitration (slot 0 thermal, slot 1 power, slot 2 external):
+    //    lowest nonzero slot wins, and clearing one slot never clobbers another.
+    {
+        GpuCeilingSlots c{};
+        CHECK(c.effective(11u) == 11u);
+        c.set(kCeilingSlotPowerMode, 8u);
+        CHECK(c.effective(11u) == 8u);
+        c.set(kCeilingSlotThermal, 5u);
+        CHECK(c.effective(11u) == 5u);
+        c.clear(kCeilingSlotThermal);
+        CHECK(c.effective(11u) == 8u);  // power cap preserved!
+        c.set(kCeilingSlotExternal, 4u);
+        CHECK(c.effective(11u) == 4u);
+
+        GpuDcvsState s{};
+        uint64_t now = 80000 * MS;
+        s.resetTiming(now, 0);
+        // thermalCap=9, powerCap=6, extCap=0 -> effectiveCap=6 overrides L9 drag/deadline boost.
+        auto d = s.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 4 * MS, true, 1, true, 1, 11, 9, 600 * MS, true, 6, 0, kDisplayWakeDesktop, false});
+        CHECK(d.effectiveCapLevel == 6u && d.wantLevel == 6u);
+    }
+
+    // 10. Tri-state displayWakeMode:
+    //     - kDisplayWakeOff: frameActivity / deadlineBoost do NOT force L9.
+    //     - kDisplayWakeDesktop: normal desktop 120 Hz holds L9, sustained heavy 3D (>=60% x6) suppresses display-wake.
+    //     - kDisplayWakeAlways: honors deadlineBoost even when activeGpuRender=true.
+    {
+        GpuDcvsState off{};
+        uint64_t now = 90000 * MS;
+        off.resetTiming(now, 0);
+        for (int i = 0; i < 3; ++i) {
+            now += 16 * MS;
+            auto d = off.step(GpuDcvsSample{now, 16 * MS, 2240000ull, false, 0, true, 1, 11, 0, 600 * MS, true, 0, 0, kDisplayWakeOff, false});
+            CHECK(d.displayWakeSuppressed && d.wantLevel < kFrameHoldLevel);
+            if (d.voteChanged) off.commitVote(d.wantLevel, true);
+        }
+
+        GpuDcvsState desk{};
+        desk.resetTiming(now, 0);
+        // Heavy 3D (>=60% busy over 6+ windows without touch) engages suppression:
+        for (int i = 0; i < 6; ++i) {
+            now += 16 * MS;
+            auto d = desk.step(GpuDcvsSample{now, 16 * MS, 11 * MS, true, 0, false, 1, 11, 0, 600 * MS, false, 0, 0, kDisplayWakeDesktop, false});
+            if (d.voteChanged) desk.commitVote(d.wantLevel, true);
+        }
+        CHECK(desk.heavyRenderStreak >= 6u);
+        now += 16 * MS;
+        auto dHeavy = desk.step(GpuDcvsSample{now, 16 * MS, 10 * MS, true, 0, true, 1, 11, 0, 600 * MS, true, 0, 0, kDisplayWakeDesktop, false});
+        CHECK(dHeavy.displayWakeSuppressed);
+
+        GpuDcvsState always{};
+        always.resetTiming(now, 0);
+        auto dAlways = always.step(GpuDcvsSample{now + 16 * MS, 16 * MS, 0, false, 0, true, 1, 11, 0, 600 * MS, true, 0, 0, kDisplayWakeAlways, true});
+        CHECK(!dAlways.displayWakeSuppressed && dAlways.wantLevel == kDeadlineBoostLevel);
+    }
+
+    // 11. pollIntervalMs: 16 ms active/trace, 100 ms shallowIdle, 250 ms deepIdle.
+    {
+        CHECK(pollIntervalMs(true, true, true, false) == 16u);
+        CHECK(pollIntervalMs(false, false, false, false) == 16u);
+        CHECK(pollIntervalMs(false, true, false, false) == 100u);
+        CHECK(pollIntervalMs(false, true, true, false) == 250u);
+        CHECK(pollIntervalMs(false, true, true, true) == 16u);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_gpu_dcvs_host: %d failure(s)\n", gFails);
         return 1;
