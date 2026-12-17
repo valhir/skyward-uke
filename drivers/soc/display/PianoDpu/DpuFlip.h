@@ -60,6 +60,32 @@ constexpr uint32_t kFormatAlphaEnable = 1u << 8;   // SRC_FORMAT SRCC3_EN: per-p
 constexpr uint32_t kFourccBgra = 0x42475241u;      // 'BGRA'
 constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuffer shown 64 rows lower
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
+constexpr uint32_t kCursorFormatBgra = 0x000237ffu;   // linear 8-8-8-8 BGRA with UNPACK_TIGHT=1 and SRCC3_EN=1
+constexpr uint32_t kCursorUnpackBgra = 0x03020001u;   // B=1, G=0, R=2, A=3
+constexpr uint32_t kLmBlendOpPremul = 0x00000600u;    // fg * 1.0 + bg * (1 - fg_alpha)
+constexpr uint32_t kLmConstAlphaFull = 0x00ff00ffu;   // fg_const=0xff, bg_const=0xff
+constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
+constexpr uint32_t kCtlFlushSelfBit = 1u << 17;       // CTL_FLUSH bit for CTL staging/active registers
+
+constexpr uint64_t alignUp64(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+inline void setCtlDmaStage(uint32_t &l0, uint32_t &e1, uint32_t &e2, uint32_t &e4, unsigned dmaId, unsigned stage)
+{
+  const uint32_t s = stage & 0xfu;
+  if (dmaId == 0) {
+    l0 = (l0 & ~(7u << 18)) | ((s & 7u) << 18);
+    e1 = (e1 & ~0x10000u) | (((s >> 3) & 1u) << 16);
+  } else if (dmaId == 1) {
+    l0 = (l0 & ~(7u << 21)) | ((s & 7u) << 21);
+    e1 = (e1 & ~0x40000u) | (((s >> 3) & 1u) << 18);
+  } else if (dmaId == 2) {
+    e2 = (e2 & ~0xfu) | s;
+  } else if (dmaId == 3) {
+    e2 = (e2 & ~0xf0u) | (s << 4);
+  } else if (dmaId == 4) {
+    e4 = (e4 & ~0xfu) | s;
+  }
+}
 
 // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
 // stray (the caller's storm guard counts it).
@@ -78,6 +104,17 @@ struct PipeState {
   unsigned pipe = 0;          // kPipes index
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
+  uint32_t srcXy = 0, src2Addr = 0, ystride1 = 0, ubwcStatic = 0;
+  uint32_t originX = 0, originY = 0;
+};
+struct CursorPipe {
+  bool available = false;
+  unsigned pipe = 0;          // kPipes index (spare non-VIG DMA pipe)
+  unsigned lm = 0;            // LM index (left/right)
+  unsigned ctlStage = 2;      // CTL_LAYER stage (2..11 -> LM blend stage = ctlStage - 2)
+  int32_t panelX0 = 0;
+  int32_t panelX1 = 0;
+  uint32_t savedOp = 0, savedAlpha = 0;
 };
 struct FlipPath {
   bool ok = false;
@@ -89,6 +126,12 @@ struct FlipPath {
   unsigned rects = 0;
   bool alpha = false;         // a rect's format uses per-pixel alpha: cleared while a surface is shown
   bool counter = false;       // INTF1's frame counter runs
+  // HW cursor pipe allocation on dual-LM DPU 10.x paths
+  bool cursorCapable = false;
+  CursorPipe cursor[2];
+  uint32_t savedLayer[2] = {}, savedLayerExt[2] = {}, savedLayerExt2[2] = {}, savedLayerExt4[2] = {};
+  uint32_t savedFetchActive = 0;
+  uint32_t refFetchConfig = 0x87u, refQosCtrl = 0;
   uint64_t flushPa() const { return kMdp + kCtlBase + kCtlStride * unsigned(ctl) + kCtlFlush; }
 };
 inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
@@ -126,6 +169,16 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.ystride0 = r.ystride[0];
     ps.format[0] = r.format;
     ps.format[1] = r.format1;
+    ps.srcXy = r.srcXy;
+    ps.src2Addr = r.addr[2];
+    ps.ystride1 = r.ystride[1];
+    ps.ubwcStatic = r.ubwcStatic;
+    ps.originX = v.origin[0].valid ? v.origin[0].x : 0u;
+    ps.originY = v.origin[0].valid ? v.origin[0].y : 0u;
+    if (f.count == 1) {
+      f.refFetchConfig = r.fetchConfig ? r.fetchConfig : 0x87u;
+      f.refQosCtrl = r.qos;
+    }
     for (unsigned k = 0; k < (v.rect1 ? 2u : 1u); ++k) {
       ps.addr[k] = v.addr[k];
       ps.offset[k] = v.addr[k] - uint32_t(kSplash);
@@ -133,6 +186,68 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     }
   }
   f.flushMask = flushOverride ? flushOverride : flipFlushMask(p.splashPipes);
+  // Allocate 2 spare non-VIG DMA pipes on dual-LM DPU 10.x paths for split HW cursor.
+  const CtlRegs &ctl = s.ctls[f.ctl];
+  unsigned lms[kLmCount] = {}, lmCount = 0;
+  for (unsigned l = 0; l < kLmCount; ++l)
+    if ((p.view.lms >> l) & 1u) lms[lmCount++] = l;
+  if (lmCount == 2 && ctl.layerActive == 0) {
+    unsigned lmLeft = lms[0], lmRight = lms[1];
+    if ((s.lms[lmLeft].opMode >> 31) != 0 && (s.lms[lmRight].opMode >> 31) == 0) {
+      lmLeft = lms[1];
+      lmRight = lms[0];
+    }
+    const LmView lv = viewLm(s.lms[lmLeft]), rv = viewLm(s.lms[lmRight]);
+    if (lv.out.w && rv.out.w && lv.out.w + rv.out.w == kPanelWidth &&
+        lv.out.h == kPanelHeight && rv.out.h == kPanelHeight) {
+      unsigned spare[2] = {}, spareCount = 0;
+      for (unsigned i = 0; i < kPipeCount && spareCount < 2; ++i) {
+        if (kPipes[i].vig || ((p.splashPipes >> i) & 1u) || viewPipe(s.pipes[i]).configured) continue;
+        bool staged = false;
+        for (unsigned l = 0; l < kLmCount; ++l)
+          if (ctlPipeStage(ctl, l, i, 0) || ctlPipeStage(ctl, l, i, 1)) staged = true;
+        if (!staged) spare[spareCount++] = i;
+      }
+      if (spareCount == 2) {
+        const unsigned pairLm[2] = {lmLeft, lmRight};
+        bool stageOk = true;
+        for (unsigned idx = 0; idx < 2; ++idx) {
+          const unsigned lm = pairLm[idx];
+          unsigned maxSt = 0;
+          for (unsigned pi = 0; pi < kPipeCount; ++pi)
+            for (unsigned rec = 0; rec < 2; ++rec) {
+              const unsigned st = ctlPipeStage(ctl, lm, pi, rec);
+              if (st > maxSt) maxSt = st;
+            }
+          const unsigned cStage = maxSt >= 2u ? maxSt + 1u : 2u;
+          if (cStage < 2u || cStage - 2u >= kLmStages || cStage > 15u) {
+            stageOk = false;
+            break;
+          }
+          f.savedLayer[idx] = ctl.layer[lm];
+          f.savedLayerExt[idx] = ctl.layerExt[lm];
+          f.savedLayerExt2[idx] = ctl.layerExt2[lm];
+          f.savedLayerExt4[idx] = ctl.layerExt4[lm];
+          CursorPipe &cp = f.cursor[idx];
+          cp.available = true;
+          cp.pipe = spare[idx];
+          cp.lm = lm;
+          cp.ctlStage = cStage;
+          cp.panelX0 = idx == 0 ? 0 : int32_t(lv.out.w);
+          cp.panelX1 = idx == 0 ? int32_t(lv.out.w) : int32_t(kPanelWidth);
+          cp.savedOp = s.lms[lm].op[cStage - 2u];
+          cp.savedAlpha = s.lms[lm].alpha[cStage - 2u];
+        }
+        if (stageOk) {
+          f.savedFetchActive = ctl.fetchActive;
+          f.cursorCapable = true;
+        } else {
+          f.cursor[0] = CursorPipe{};
+          f.cursor[1] = CursorPipe{};
+        }
+      }
+    }
+  }
   f.ok = true;
   return f;
 }
@@ -143,6 +258,20 @@ struct Target {
   uint32_t base = uint32_t(kSplash), stride = kSplashStride;
   bool surface = false;       // not the boot framebuffer (the alpha bit cleared when the path has one)
   uint32_t sourceX = 0, sourceY = 0, sourceWidth = kPanelWidth, sourceHeight = kPanelHeight;
+  bool ubwc = false;
+  uint32_t metaBase = 0, metaStride = 0;
+};
+struct CursorTarget {
+  bool active = false;
+  uint32_t base = 0, stride = 0;
+  int32_t srcX = 0, srcY = 0, srcW = 0, srcH = 0, dstX = 0, dstY = 0;
+  bool operator==(const CursorTarget &o) const
+  {
+    if (!active && !o.active) return true;
+    return active == o.active && base == o.base && stride == o.stride &&
+           srcX == o.srcX && srcY == o.srcY && srcW == o.srcW && srcH == o.srcH &&
+           dstX == o.dstX && dstY == o.dstY;
+  }
 };
 constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
@@ -163,19 +292,18 @@ inline bool sameTarget(const Target &a, const Target &b)
 {
   return a.base == b.base && a.stride == b.stride && a.surface == b.surface &&
          a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
-         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
+         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
+         a.ubwc == b.ubwc && a.metaBase == b.metaBase && a.metaStride == b.metaStride;
 }
 
-// The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
-// not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
-// it, an odd surface is copied instead. Only plain 'BGRA' is taken: an '&BGA' frame (27.3's WindowServer framebuffers) arrives here
-// already normalized by its producer (NativeGopDisplay, native-gop-display-flip-lossless=1: plane 0's offset and rows as 'BGRA'),
-// since this driver has no plane accessors to repair a top-level layout itself.
+// The surface rules (linear 'BGRA' or 2-plane UBWC4 'BGRA' requests NativeGopDisplay sends).
 struct Need {
   uint32_t result = kPianoDpuFlipShown;
-  uint64_t bytes = 0;         // from the offset: the last row's end
+  uint64_t bytes = 0;         // linear: from offset to last row end; UBWC4: aligned data plane bytes
+  uint64_t metaBytes = 0;     // UBWC4: aligned meta plane bytes
+  bool ubwc = false;
 };
-inline Need checkSurface(const PianoDpuFlipRequest &r)
+inline Need checkSurface(const PianoDpuFlipRequest &r, bool ubwcEnabled = false)
 {
   Need n;
   if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) {
@@ -183,6 +311,33 @@ inline Need checkSurface(const PianoDpuFlipRequest &r)
     return n;
   }
   const uint32_t w = r.sourceWidth ? r.sourceWidth : kPanelWidth, h = r.sourceHeight ? r.sourceHeight : kPanelHeight;
+  const bool isUbwc = (r.flags & kPianoDpuFlipFlagUbwc4) != 0;
+  n.ubwc = isUbwc;
+  if (isUbwc) {
+    if (!ubwcEnabled || r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
+    else if (r.planes != 2) n.result = kPianoDpuFlipPlanes;
+    else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height)
+      n.result = kPianoDpuFlipSize;
+    else {
+      const uint64_t minRow = alignUp64(r.width * 4, 256);
+      const uint64_t minMetaRow = alignUp64((r.width + 15) / 16, 64);
+      if (r.rowBytes > 0xffff || r.rowBytes < minRow || (r.rowBytes % 256) ||
+          r.metaRowBytes > 0xffff || r.metaRowBytes < minMetaRow || (r.metaRowBytes % 64))
+        n.result = kPianoDpuFlipStride;
+      else if ((r.offset % 4096) || (r.metaOffset % 4096))
+        n.result = kPianoDpuFlipAlign;
+    }
+    if (n.result != kPianoDpuFlipShown) return n;
+    n.bytes = alignUp64(r.rowBytes * alignUp64(r.height, 16), 4096);
+    const uint64_t metaRows = alignUp64((r.height + 3) / 4, 16);
+    n.metaBytes = alignUp64(uint64_t(r.metaRowBytes) * metaRows, 4096);
+    const uint64_t slotLimit = smmu::kSlotBytes - smmu::kGuardPages * 4096ull;
+    if (r.offset > slotLimit || r.metaOffset > slotLimit ||
+        n.bytes + 4096 > slotLimit - r.offset || n.metaBytes + 4096 > slotLimit - r.metaOffset ||
+        !(r.offset + n.bytes <= r.metaOffset || r.metaOffset + n.metaBytes <= r.offset))
+      n.result = kPianoDpuFlipSize;
+    return n;
+  }
   if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
   else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kPianoDpuFlipSize;
@@ -193,6 +348,34 @@ inline Need checkSurface(const PianoDpuFlipRequest &r)
   if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
     n.result = kPianoDpuFlipSize;
   return n;
+}
+
+inline uint32_t checkCursor(const PianoDpuFlipRequest &r, bool enabled, bool capable, uint64_t *bytesOut)
+{
+  if (!(r.flags & kPianoDpuFlipFlagCursorPresent)) {
+    *bytesOut = 0;
+    return kPianoDpuFlipShown;
+  }
+  if (!enabled || !capable) return kPianoDpuFlipOff;
+  if (!r.cursorSurface || !r.cursorMemory) return kPianoDpuFlipMemory;
+  if (!r.cursorWidth || !r.cursorHeight || r.cursorWidth > 512 || r.cursorHeight > 512 ||
+      r.cursorDstX < 0 || r.cursorDstY < 0 || r.cursorSrcW <= 0 || r.cursorSrcH <= 0 ||
+      r.cursorSrcX < 0 || r.cursorSrcY < 0 ||
+      uint64_t(r.cursorDstX) + uint64_t(r.cursorSrcW) > kPanelWidth ||
+      uint64_t(r.cursorDstY) + uint64_t(r.cursorSrcH) > kPanelHeight ||
+      uint64_t(r.cursorSrcX) + uint64_t(r.cursorSrcW) > r.cursorWidth ||
+      uint64_t(r.cursorSrcY) + uint64_t(r.cursorSrcH) > r.cursorHeight)
+    return kPianoDpuFlipSize;
+  if (r.cursorRowBytes > 0xffff || r.cursorRowBytes < r.cursorWidth * 4 || (r.cursorRowBytes % kRowAlign))
+    return kPianoDpuFlipStride;
+  if (r.cursorOffset % kRowAlign) return kPianoDpuFlipAlign;
+  const uint64_t need = (uint64_t(r.cursorSrcY) + uint64_t(r.cursorSrcH) - 1) * r.cursorRowBytes +
+                        (uint64_t(r.cursorSrcX) + uint64_t(r.cursorSrcW)) * 4;
+  if (r.cursorOffset > smmu::kCursorSlotBytes ||
+      r.cursorOffset + need + 4096 > smmu::kCursorSlotBytes - smmu::kGuardPages * 4096ull)
+    return kPianoDpuFlipSize;
+  *bytesOut = need;
+  return kPianoDpuFlipShown;
 }
 
 // The boot loader's translation of the splash, walked every 2 MiB and at its last page (a bank with translation on is taken over
@@ -231,6 +414,8 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
+  bool cursorEnabled = false; // piano-dpu-cursor=1 (default 0 off): HW cursor pipe on dual-LM DPU 10.x
+  bool ubwcEnabled = false;   // piano-dpu-ubwc=1 (default 0 off): 2-plane UBWC4 'BGRA' zero-copy scanout
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -316,6 +501,7 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, aliasFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
+  uint64_t cursorFlips = 0, cursorHides = 0, ubwcFlips = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
   {
@@ -358,12 +544,20 @@ class Flipper {
   smmu::BankRegs found;
   smmu::Tables tables;
   smmu::Slots slots;
+  smmu::CursorSlots cursorSlots;
   uint64_t guardPa = 0;
   scale::Saved scaling[4];
   bool scaleReady = false;
   Target current;             // what the pipes fetch (latched)
   Target programmed;          // shadow register state, including a flush that has not latched
   bool programmedValid = false;
+  CursorTarget currentCursor;
+  CursorTarget programmedCursor;
+  bool programmedCursorValid = false;
+  bool programmedCursorSlice[2] = {false, false};
+  uint32_t ctlLayer[2] = {}, ctlLayerExt[2] = {}, ctlLayerExt2[2] = {}, ctlLayerExt4[2] = {};
+  uint32_t ctlFetchActive = 0;
+  uint32_t lastFlushMask = 0;
   uint32_t intrEn = 0;        // TOP INTR_EN as this driver keeps it
   uint32_t baseEn = 0;        // bits enabled whenever we run (the underruns, when their status does not latch by itself)
   VblankGate vblank;
@@ -376,12 +570,16 @@ class Flipper {
   Cadence cad;
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
+  CleanEpoch cursorCleanEpochs[smmu::kCursorSlots];
+  uint64_t cursorBackingBytes[smmu::kCursorSlots] = {};
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (kSlotPages * 8 bytes: not in the kext's __DATA)
 
   void invalidateCleanEpochs()
   {
     for (auto &epoch : cleanEpochs) epoch = {};
+    for (auto &epoch : cursorCleanEpochs) epoch = {};
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
+    programmedCursorValid = false;
   }
 
   // --------------------------------------------------------------------------------------------- the interrupt enables
@@ -427,6 +625,19 @@ class Flipper {
     return bits;
   }
   uint32_t fsr() { return smmuOn ? hw.smmuRd(plan.cb + smmu::kFsr) : 0; }
+  uint32_t ubwcErrors()
+  {
+    uint32_t err = 0;
+    for (unsigned i = 0; i < path.count; ++i) {
+      const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+      const uint32_t v = hw.rd(b + kUbwcError);
+      if (v) {
+        err |= v;
+        hw.wr(b + kUbwcError, v);
+      }
+    }
+    return err;
+  }
   uint32_t frames() { return hw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount); }
 
   // ------------------------------------------------------------------------------------------------- program and latch
@@ -435,9 +646,10 @@ class Flipper {
   // On Erhai (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
   // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
-  void program(const Target &t)
+  uint32_t program(const Target &t, const CursorTarget &ct = CursorTarget{})
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
+    const bool restoreLinear = !t.ubwc && (!programmedValid || programmed.ubwc);
     for (unsigned i = 0; i < path.count; ++i) {
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
@@ -447,29 +659,123 @@ class Flipper {
         else
           scale::restore(hw, b, scaling[i]);
       }
-      hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
-      if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
-      hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
       const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
-      hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
-      if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+      if (t.ubwc) {
+        const uint32_t curErr = hw.rd(b + kUbwcError);
+        if (curErr) hw.wr(b + kUbwcError, curErr);
+        hw.wr(b + kSrc0Addr, t.base);
+        hw.wr(b + kSrc2Addr, t.metaBase);
+        hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
+        hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
+        hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
+        hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
+        hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
+      } else {
+        if (restoreLinear) {
+          hw.wr(b + kSrcXy, ps.srcXy);
+          hw.wr(b + kSrc2Addr, ps.src2Addr);
+          hw.wr(b + kYStride1, ps.ystride1);
+          hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+        }
+        hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+        if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
+        hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
+        hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
+        if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+      }
+    }
+    uint32_t flushMask = path.flushMask;
+    if (path.cursorCapable && (!programmedCursorValid ? ct.active : !(programmedCursor == ct))) {
+      const uint64_t ctlBase = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
+      bool fetchDirty = false;
+      for (unsigned idx = 0; idx < 2; ++idx) {
+        const CursorPipe &cp = path.cursor[idx];
+        const Pipe &pipe = kPipes[cp.pipe];
+        const bool wasActive = programmedCursorValid && programmedCursorSlice[idx];
+        const bool nowActive = ct.active && ct.srcW > 0 && ct.srcH > 0 &&
+                               ct.dstX < cp.panelX1 && (ct.dstX + ct.srcW) > cp.panelX0;
+        const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
+        const uint32_t stOff = lmStage(cp.ctlStage - 2u);
+        bool lmDirty = false;
+        bool ctlDirty = false;
+        if (nowActive) {
+          const int32_t sx0 = ct.dstX > cp.panelX0 ? ct.dstX : cp.panelX0;
+          const int32_t sx1 = (ct.dstX + ct.srcW) < cp.panelX1 ? (ct.dstX + ct.srcW) : cp.panelX1;
+          const uint32_t sliceW = uint32_t(sx1 - sx0);
+          const uint32_t sliceH = uint32_t(ct.srcH);
+          const uint32_t srcX = uint32_t(ct.srcX + (sx0 - ct.dstX));
+          const uint32_t srcY = uint32_t(ct.srcY);
+          const uint32_t outX = uint32_t(sx0 - cp.panelX0);
+          const uint32_t outY = uint32_t(ct.dstY);
+          const uint64_t pb = kMdp + pipe.base;
+          hw.wr(pb + kSrcSize, (sliceH << 16) | sliceW);
+          hw.wr(pb + kSrcXy, (srcY << 16) | srcX);
+          hw.wr(pb + kOutSize, (sliceH << 16) | sliceW);
+          hw.wr(pb + kOutXy, (outY << 16) | outX);
+          hw.wr(pb + kSrc0Addr, ct.base);
+          hw.wr(pb + kYStride0, ct.stride & 0xffffu);
+          hw.wr(pb + kSrcFormat, kCursorFormatBgra);
+          hw.wr(pb + kUnpack, kCursorUnpackBgra);
+          hw.wr(pb + kOpMode, 0u);
+          hw.wr(pb + kUbwcStatic, 0u);
+          hw.wr(pb + kMultirect, 0u);
+          hw.wr(pb + kFetchConfig, path.refFetchConfig);
+          hw.wr(pb + kQosCtrl, path.refQosCtrl);
+          flushMask |= 1u << pipe.flushBit;
+          if (!wasActive) {
+            hw.wr(lmBase + stOff + kLmConstAlpha, kLmConstAlphaFull);
+            hw.wr(lmBase + stOff + kLmBlendOp, kLmBlendOpPremul);
+            lmDirty = true;
+            setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, cp.ctlStage);
+            ctlDirty = true;
+            ctlFetchActive |= 1u << pipe.activeBit;
+            fetchDirty = true;
+          }
+        } else if (wasActive) {
+          hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
+          hw.wr(lmBase + stOff + kLmBlendOp, cp.savedOp);
+          lmDirty = true;
+          setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, 0u);
+          ctlDirty = true;
+          ctlFetchActive &= ~(1u << pipe.activeBit);
+          fetchDirty = true;
+        }
+        if (lmDirty) flushMask |= 1u << kLmFlushBit[cp.lm];
+        if (ctlDirty) {
+          hw.wr(ctlBase + kCtlLayerBase + 4u * cp.lm, ctlLayer[idx]);
+          hw.wr(ctlBase + kCtlLayerExtBase + 4u * cp.lm, ctlLayerExt[idx]);
+          hw.wr(ctlBase + kCtlLayerExt2Base + 4u * cp.lm, ctlLayerExt2[idx]);
+          hw.wr(ctlBase + kCtlLayerExt4Base + 4u * cp.lm, ctlLayerExt4[idx]);
+          flushMask |= kCtlFlushSelfBit;
+        }
+        programmedCursorSlice[idx] = nowActive;
+      }
+      if (fetchDirty) {
+        hw.wr(ctlBase + kCtlFetchActive, ctlFetchActive);
+        flushMask |= kCtlFlushSelfBit;
+      }
+      programmedCursor = ct;
+      programmedCursorValid = true;
     }
     // Follow staged values, not current: rollback must restore a failed flush too.
     programmed = t;
     programmedValid = true;
+    lastFlushMask = flushMask;
     hw.barrier();
-    hw.wr(path.flushPa(), path.flushMask);
+    hw.wr(path.flushPa(), flushMask);
     hw.barrier();
+    return flushMask;
   }
-  Latch waitLatch(uint64_t beforeSeq = 0)
+  Latch waitLatch(uint64_t beforeSeq = 0, uint32_t expectedMask = 0)
   {
+    const uint32_t waitMask = expectedMask ? expectedMask : path.flushMask;
     Latch l;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
     for (;;) {
       l.flush = hw.rd(path.flushPa());
       const uint64_t dt = hw.nowUs() - t0;
       l.us = uint32_t(dt);
-      if (!(l.flush & path.flushMask)) {
+      if (!(l.flush & waitMask)) {
         l.ok = true;
         const uint64_t seqNow = hw.lastVsyncSeq();
         const uint64_t tsNow = hw.lastVsyncAbs();
@@ -494,15 +800,18 @@ class Flipper {
       }
     }
   }
-  // One flush to t with the vsync interrupt on for it. current follows only a latch.
-  Latch flushTo(const Target &t)
+  // One flush to t + ct with the vsync interrupt on for it. current follows only a latch.
+  Latch flushTo(const Target &t, const CursorTarget &ct = CursorTarget{})
   {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     vsyncOn();
-    program(t);
-    const Latch l = waitLatch(beforeSeq);
+    const uint32_t mask = program(t, ct);
+    const Latch l = waitLatch(beforeSeq, mask);
     vsyncOff();
-    if (l.ok) current = t;
+    if (l.ok) {
+      current = t;
+      currentCursor = ct;
+    }
     return l;
   }
 
@@ -513,11 +822,22 @@ class Flipper {
   bool setup(const Survey &s)
   {
     programmedValid = false;
+    programmedCursorValid = false;
+    currentCursor = CursorTarget{};
+    programmedCursor = CursorTarget{};
+    programmedCursorSlice[0] = programmedCursorSlice[1] = false;
     path = flipPath(s, cfg.flush);
     if (!path.ok) {
       hw.note("B1b: not flippable: %s", path.why);
       return false;
     }
+    for (unsigned idx = 0; idx < 2; ++idx) {
+      ctlLayer[idx] = path.savedLayer[idx];
+      ctlLayerExt[idx] = path.savedLayerExt[idx];
+      ctlLayerExt2[idx] = path.savedLayerExt2[idx];
+      ctlLayerExt4[idx] = path.savedLayerExt4[idx];
+    }
+    ctlFetchActive = path.savedFetchActive;
     scaleReady = path.count == 4;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
@@ -528,7 +848,14 @@ class Flipper {
       programmed = Target{};
       programmedValid = true;
     }
-    hw.note("QSEED full-panel scaling: %s", scaleReady ? "ready" : "unsupported boot geometry");
+    hw.note("QSEED full-panel scaling: %s; hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+            scaleReady ? "ready" : "unsupported boot geometry",
+            (cfg.cursorEnabled && path.cursorCapable) ? "ready" : !cfg.cursorEnabled ? "off" : "no spare pipes",
+            path.cursorCapable ? kPipes[path.cursor[0].pipe].name : "-",
+            path.cursorCapable ? kPipes[path.cursor[1].pipe].name : "-",
+            path.cursorCapable ? path.cursor[0].ctlStage : 0u,
+            path.cursorCapable ? path.cursor[1].ctlStage : 0u,
+            cfg.ubwcEnabled ? "ready" : "off");
     foundIntrEn = hw.rd(kMdp + kTopIntrEn);
     writeEn(0);
     hw.wr(kMdp + kTopIntrClear, 0xffffffffu);
@@ -631,10 +958,12 @@ class Flipper {
       return false;
     }
     hw.note("smmu: bank %u (group %u, %s, cbar %08x cba2r %08x) as found: sctlr %08x tcr %08x tcr2 %08x ttbr0 %08x%08x mair0 %08x; idr0 %08x "
-            "idr2 %08x (output %u bits); our table at %#llx (%u pages): identity 0x80000000-0xffffffff, windows %#x + %u x %u MiB",
+            "idr2 %08x (output %u bits); our table at %#llx (%u pages): identity 0x80000000-0xffffffff, windows %#x + %u x %u MiB, "
+            "cursor %#x + %u x %u MiB",
             plan.bank, plan.group, plan.stage == smmu::Stage::s1 ? "stage 1" : "stage 2", plan.cbar, plan.cba2r, found.sctlr, found.tcr,
             found.tcr2, found.ttbr0hi, found.ttbr0lo, found.mair0, idr0, idr2, smmu::kPaBits[plan.pasize], (unsigned long long)tables.pa,
-            smmu::kTablePages, smmu::kWindowBase, smmu::kSlots, smmu::kSlotBytes >> 20);
+            smmu::kTablePages, smmu::kWindowBase, smmu::kSlots, smmu::kSlotBytes >> 20,
+            smmu::kCursorWindowBase, smmu::kCursorSlots, smmu::kCursorSlotBytes >> 20);
     const smmu::EnableResult r = smmu::enableBank(plan, found, tables.pa, 50000, io);
     const smmu::BankRegs now = smmu::readBank(io, plan.cb);
     if (!r.ok) {
@@ -659,28 +988,37 @@ class Flipper {
     return ok;
   }
 
-  // Map pages into slot s (TLB synced), checked through our own tables. False: the slot left empty.
-  bool mapPages(unsigned s, unsigned count, const char **why)
+  // Map pages into a base or cursor slot (TLB synced), checked through our own tables.
+  bool mapSlotPages(bool cursor, unsigned s, unsigned count, const char **why)
   {
-    if (!smmu::mapSlot(tables, s, pages, count, guardPa, [&](const void *p, size_t n) { hw.clean(p, n); }, why)) return false;
+    auto cleanCb = [&](const void *p, size_t n) { hw.clean(p, n); };
+    const bool ok = cursor ? smmu::mapCursorSlot(tables, s, pages, count, guardPa, cleanCb, why)
+                           : smmu::mapSlot(tables, s, pages, count, guardPa, cleanCb, why);
+    if (!ok) return false;
     SmmuIo io{hw};
-    const Walk first = smmu::lookup(tables, smmu::slotIova(s)), last = smmu::lookup(tables, smmu::slotIova(s) + (count - 1) * 4096u + 4092u);
-    const Walk guard = smmu::lookup(tables, smmu::slotIova(s) + count * 4096u);
+    const uint32_t iovaBase = cursor ? smmu::cursorSlotIova(s) : smmu::slotIova(s);
+    const Walk first = smmu::lookup(tables, iovaBase), last = smmu::lookup(tables, iovaBase + (count - 1) * 4096u + 4092u);
+    const Walk guard = smmu::lookup(tables, iovaBase + count * 4096u);
     const bool synced = smmu::tlbSync(io, plan.cb);
     if (!first.ok || first.pa != pages[0] || !last.ok || last.pa != pages[count - 1] + 4092 || !guard.ok || guard.pa != guardPa || !synced) {
       *why = synced ? "the window does not translate as written" : "TLB sync timeout";
-      smmu::unmapSlot(tables, s, [&](const void *p, size_t n) { hw.clean(p, n); });
+      if (cursor) smmu::unmapCursorSlot(tables, s, cleanCb);
+      else smmu::unmapSlot(tables, s, cleanCb);
       smmu::tlbSync(io, plan.cb);
       return false;
     }
     return true;
   }
-  void unmap(unsigned s)
+  bool mapPages(unsigned s, unsigned count, const char **why) { return mapSlotPages(false, s, count, why); }
+  void unmapSlotPages(bool cursor, unsigned s)
   {
     SmmuIo io{hw};
-    smmu::unmapSlot(tables, s, [&](const void *p, size_t n) { hw.clean(p, n); });
+    auto cleanCb = [&](const void *p, size_t n) { hw.clean(p, n); };
+    if (cursor) smmu::unmapCursorSlot(tables, s, cleanCb);
+    else smmu::unmapSlot(tables, s, cleanCb);
     smmu::tlbSync(io, plan.cb);
   }
+  void unmap(unsigned s) { unmapSlotPages(false, s); }
 
   // Step 3: the test pattern at IOVA 0x10000000 for holdMs and back, then the minute's fault check, then the bank as found.
   bool pattern()
@@ -779,10 +1117,18 @@ class Flipper {
   // ------------------------------------------------------------------------------------------------------- the service
   void evict(unsigned s)
   {
-    unmap(s);
+    unmapSlotPages(false, s);
     hw.surfaceRelease(slots.slot[s].cookie);
     slots.clear(s);
     cleanEpochs[s] = {};
+    ++st.evictions;
+  }
+  void evictCursor(unsigned s)
+  {
+    unmapSlotPages(true, s);
+    hw.surfaceRelease(cursorSlots.slot[s].cookie);
+    cursorSlots.clear(s);
+    cursorCleanEpochs[s] = {};
     ++st.evictions;
   }
   uint32_t refuse(PianoDpuFlipRequest &r, uint32_t why)
@@ -793,90 +1139,166 @@ class Flipper {
     summary(false);
     return why;
   }
-  uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false)
+  static PianoDpuFlipRequest makeCursorReq(const PianoDpuFlipRequest &r)
   {
-    const uint64_t t0 = hw.nowUs();
-    r.latchUs = r.workUs = 0;
-    if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
-    const Need need = checkSurface(r);
-    if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
-    const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
-    if (sw != kPanelWidth || sh != kPanelHeight || r.sourceX || r.sourceY) {
-      if (!scaleReady) return refuse(r, kPianoDpuFlipSize);
-      for (unsigned i = 0; i < path.count; ++i)
-        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kPianoDpuFlipSize);
-    }
+    PianoDpuFlipRequest cr{};
+    cr.size = sizeof(cr);
+    cr.version = kPianoDpuFlipVersion;
+    cr.surface = const_cast<void *>(r.cursorSurface);
+    cr.memory = r.cursorMemory;
+    cr.offset = r.cursorOffset;
+    cr.rowBytes = r.cursorRowBytes;
+    cr.width = r.cursorWidth;
+    cr.height = r.cursorHeight;
+    cr.format = kFourccBgra;
+    cr.planes = 1;
+    return cr;
+  }
+  template <unsigned N>
+  uint32_t mapAndCleanSlot(bool isCursor, smmu::SlotBank<N> &bank, CleanEpoch (&epochs)[N], uint64_t (&lengths)[N],
+                           const PianoDpuFlipRequest &mapReq, const PianoDpuFlipRequest &cleanReq, uint64_t spanEnd,
+                           uint64_t cleanOff, uint64_t cleanBytes, uint64_t metaOff, uint64_t metaBytes,
+                           unsigned maxSlotPages, bool producerComplete, bool &mappedOut, int &slotOut,
+                           CleanEpoch::Action &actionOut, uint64_t t0)
+  {
     if (cfg.cleanSkip)
-      for (unsigned i = 0; i < smmu::kSlots; ++i)
-        if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
-    int s = slots.find(r.surface, r.memory);
-    const uint64_t length = hw.surfaceLength(r);
-    const bool spanFits = r.offset <= length && need.bytes <= length - r.offset;
-    if (s >= 0 && (length != backingBytes[s] || !spanFits)) {
-      cleanEpochs[s] = {};
+      for (unsigned i = 0; i < N; ++i)
+        if (bank.slot[i].key == mapReq.surface && bank.slot[i].key2 != mapReq.memory) epochs[i] = {};
+    int s = bank.find(mapReq.surface, mapReq.memory);
+    const uint64_t length = hw.surfaceLength(mapReq);
+    const bool spanFits = spanEnd <= length;
+    if (s >= 0 && (length != lengths[s] || !spanFits)) {
+      epochs[s] = {};
       if (cfg.cleanSkip) ++st.cleanReasons[unsigned(CleanReason::backing)];
-      return refuse(r, kPianoDpuFlipSize);
+      return kPianoDpuFlipSize;
     }
-    if (!spanFits || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
-      return refuse(r, kPianoDpuFlipSize);
-    uint64_t mapUs = 0;
-    bool mapped = false;
+    if (!spanFits || length > uint64_t(maxSlotPages) * 4096)
+      return kPianoDpuFlipSize;
+    mappedOut = false;
     CleanPages before{};
     if (s < 0) {
-      s = slots.victim();
-      if (s < 0) return refuse(r, kPianoDpuFlipSlots);
-      if (slots.slot[s].key) evict(unsigned(s));
+      s = bank.victim();
+      if (s < 0) return kPianoDpuFlipSlots;
+      if (bank.slot[s].key) {
+        if (isCursor) evictCursor(unsigned(s));
+        else evict(unsigned(s));
+      }
       unsigned count = 0;
       void *cookie = nullptr;
       const char *why = "?";
-      if (!hw.surfaceMap(r, pages, smmu::kSlotPages - smmu::kGuardPages, &count, &cookie, &why)) {
-        hw.note("flip: a %llux%llu surface not mapped: %s", (unsigned long long)r.width, (unsigned long long)r.height, why);
-        return refuse(r, kPianoDpuFlipMemory);
+      if (!hw.surfaceMap(mapReq, pages, maxSlotPages, &count, &cookie, &why)) {
+        hw.note("flip: a %llux%llu surface not mapped: %s", (unsigned long long)mapReq.width, (unsigned long long)mapReq.height, why);
+        return kPianoDpuFlipMemory;
       }
-      if (uint64_t(count) * 4096 < r.offset + need.bytes) {
+      if (uint64_t(count) * 4096 < spanEnd) {
         hw.surfaceRelease(cookie);
-        return refuse(r, kPianoDpuFlipSize);
+        return kPianoDpuFlipSize;
       }
       if (cfg.cleanSkip) {
         const uint64_t start = hw.nowUs();
         before = hw.surfaceAttributes(pages, count, false);
         st.cleanCheckUs += hw.nowUs() - start;
       }
-      if (!mapPages(unsigned(s), count, &why)) {
-        hw.note("flip: a %llux%llu surface not mapped into window %d: %s", (unsigned long long)r.width, (unsigned long long)r.height, s, why);
+      if (!mapSlotPages(isCursor, unsigned(s), count, &why)) {
+        hw.note("flip: a %llux%llu surface not mapped into %s window %d: %s", (unsigned long long)mapReq.width,
+                (unsigned long long)mapReq.height, isCursor ? "cursor" : "base", s, why);
         hw.surfaceRelease(cookie);
-        return refuse(r, kPianoDpuFlipMemory);
+        return kPianoDpuFlipMemory;
       }
-      slots.take(unsigned(s), r.surface, r.memory, cookie, count);
-      backingBytes[s] = length;
-      cleanEpochs[s] = {};
-      mapUs = hw.nowUs() - t0;
-      mapped = true;
+      bank.take(unsigned(s), mapReq.surface, mapReq.memory, cookie, count);
+      lengths[s] = length;
+      epochs[s] = {};
+      mappedOut = true;
       ++st.maps;
-      st.mapUs += mapUs;
+      st.mapUs += hw.nowUs() - t0;
     }
     const uint64_t c0 = hw.nowUs();
-    auto action = CleanEpoch::Action::refused;
+    actionOut = CleanEpoch::Action::refused;
     if (cfg.cleanSkip) {
-      action = cleanForFlip(unsigned(s), r, need.bytes, producerComplete, mapped ? &before : nullptr);
-      if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
+      const uint64_t *ptes = isCursor ? tables.cursorSlotL3(unsigned(s)) : tables.slotL3(unsigned(s));
+      actionOut = cleanSlotForFlip(bank.slot[s], epochs[s], lengths[s], ptes, cleanReq, cleanOff, cleanBytes,
+                                   metaOff, metaBytes, producerComplete, mappedOut ? &before : nullptr);
+      if (actionOut == CleanEpoch::Action::refused) return kPianoDpuFlipClean;
     } else if (cfg.clean) {
-      const bool cleaned = hw.surfaceClean(slots.slot[s].cookie, r.offset, need.bytes);
+      bool cleaned = hw.surfaceClean(bank.slot[s].cookie, cleanOff, cleanBytes);
+      if (cleaned && metaBytes) cleaned = hw.surfaceClean(bank.slot[s].cookie, metaOff, metaBytes);
       st.cleanUs += hw.nowUs() - c0;
       if (cleaned) ++st.cleans;
       else {
         ++st.aliasFailures;
-        if (cfg.clean >= 2) return refuse(r, kPianoDpuFlipClean);
+        if (cfg.clean >= 2) return kPianoDpuFlipClean;
         if (!st.uncleaned++) hw.note("flip: no cacheable alias of a surface to clean the caches with: flipped without (piano-dpu-clean=2 copies instead)");
       }
     }
-    const uint64_t cleanUs = hw.nowUs() - c0;
-    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh};
-    if (s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t)) {
+    slotOut = s;
+    return kPianoDpuFlipShown;
+  }
+  uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false)
+  {
+    const uint64_t t0 = hw.nowUs();
+    r.latchUs = r.workUs = 0;
+    r.outFlags = 0;
+    if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
+    const Need need = checkSurface(r, cfg.ubwcEnabled);
+    if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
+    uint64_t cursorBytes = 0;
+    const uint32_t cursorErr = checkCursor(r, cfg.cursorEnabled, path.cursorCapable, &cursorBytes);
+    if (cursorErr != kPianoDpuFlipShown) return refuse(r, cursorErr);
+    const bool cursorPresent = (r.flags & kPianoDpuFlipFlagCursorPresent) != 0;
+    const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
+    if (sw != kPanelWidth || sh != kPanelHeight || r.sourceX || r.sourceY) {
+      if (need.ubwc || !scaleReady) return refuse(r, kPianoDpuFlipSize);
+      for (unsigned i = 0; i < path.count; ++i)
+        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kPianoDpuFlipSize);
+    }
+    if (need.ubwc) {
+      for (unsigned i = 0; i < path.count; ++i)
+        if (path.pipe[i].multirect) return refuse(r, kPianoDpuFlipFormat);
+    }
+    const uint64_t baseSpanEnd = need.ubwc
+        ? (r.offset + need.bytes > r.metaOffset + need.metaBytes ? r.offset + need.bytes : r.metaOffset + need.metaBytes)
+        : (r.offset + need.bytes);
+    bool mapped = false;
+    int s = -1;
+    CleanEpoch::Action action = CleanEpoch::Action::refused;
+    const uint32_t baseErr = mapAndCleanSlot(
+        false, slots, cleanEpochs, backingBytes, r, r, baseSpanEnd,
+        r.offset, need.bytes, need.ubwc ? r.metaOffset : 0, need.ubwc ? need.metaBytes : 0,
+        smmu::kSlotPages - smmu::kGuardPages, producerComplete, mapped, s, action, t0);
+    if (baseErr != kPianoDpuFlipShown) return refuse(r, baseErr);
+    int cs = -1;
+    CursorTarget ct{};
+    if (cursorPresent) {
+      bool cursorMapped = false;
+      CleanEpoch::Action cursorAction = CleanEpoch::Action::refused;
+      const PianoDpuFlipRequest cr = makeCursorReq(r);
+      const uint32_t cMapErr = mapAndCleanSlot(
+          true, cursorSlots, cursorCleanEpochs, cursorBackingBytes, cr, cr,
+          r.cursorOffset + cursorBytes, r.cursorOffset, cursorBytes, 0, 0,
+          smmu::kCursorSlotPages - smmu::kGuardPages, producerComplete, cursorMapped, cs, cursorAction, t0);
+      if (cMapErr != kPianoDpuFlipShown) return refuse(r, cMapErr);
+      ct.active = true;
+      ct.base = smmu::cursorSlotIova(unsigned(cs)) + uint32_t(r.cursorOffset);
+      ct.stride = r.cursorRowBytes;
+      ct.srcX = r.cursorSrcX;
+      ct.srcY = r.cursorSrcY;
+      ct.srcW = r.cursorSrcW;
+      ct.srcH = r.cursorSrcH;
+      ct.dstX = r.cursorDstX;
+      ct.dstY = r.cursorDstY;
+    }
+    const uint64_t cDone = hw.nowUs();
+    const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh,
+                   need.ubwc, need.ubwc ? smmu::slotIova(unsigned(s)) + uint32_t(r.metaOffset) : 0u,
+                   need.ubwc ? r.metaRowBytes : 0u};
+    const bool cursorSame = (currentCursor == ct) && programmedCursorValid && (programmedCursor == ct) &&
+                            (!ct.active || cs == cursorSlots.shown);
+    if (s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t) && cursorSame) {
       ++st.reshows;
       if (cfg.cleanSkip) st.recordCleanShown(action);
       if (cfg.cadenceS) ++cad.reshows;
       ++st.windowFlips;
+      if (ct.active) r.outFlags |= kPianoDpuFlipOutCursorShown;
       r.result = kPianoDpuFlipShown;
       r.workUs = uint32_t(hw.nowUs() - t0);
       st.workUs += r.workUs;
@@ -885,19 +1307,26 @@ class Flipper {
       return r.result;
     }
     slots.pending = s;
+    cursorSlots.pending = cs;
     const uint64_t p0 = hw.nowUs();
-    const Latch l = flushTo(t);
+    const bool wasCursorActive = currentCursor.active;
+    const Latch l = flushTo(t, ct);
     r.latchUs = l.us;
     if (!l.ok) {
       revert("a flip did not latch");
       return refuse(r, kPianoDpuFlipLatch);
     }
-    const uint32_t f = fsr(), u = underruns();
+    const uint32_t f = fsr(), u = underruns(), ue = t.ubwc ? ubwcErrors() : 0u;
     if (f & smmu::kFsrFaults) {
       hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
               hw.smmuRd(plan.cb + smmu::kFsynr0));
       revert("an SMMU fault at a flip");
       return refuse(r, kPianoDpuFlipFault);
+    }
+    if (ue) {
+      hw.note("flip: UBWC error %08x at a flip", ue);
+      revert("a UBWC decode error at a flip");
+      return refuse(r, kPianoDpuFlipUbwc);
     }
     if (cfg.underrun && u) {
       hw.note("flip: underrun %08x at a flip", u);
@@ -906,10 +1335,20 @@ class Flipper {
     }
     slots.shown = s;
     slots.pending = -1;
+    cursorSlots.shown = cs;
+    cursorSlots.pending = -1;
+    if (ct.active) {
+      r.outFlags |= kPianoDpuFlipOutCursorShown;
+      ++st.cursorFlips;
+    } else if (wasCursorActive) {
+      ++st.cursorHides;
+    }
+    if (t.ubwc) ++st.ubwcFlips;
     r.latched = 1;
     r.latchTimeAbs = l.latchTimeAbs;
     r.latchSeq = l.latchSeq;
     const uint64_t work = p0 - t0;   // map + clean: the CPU's part (the latch is a wait)
+    const uint64_t cleanUs = cDone - t0;
     if (cfg.cadenceS) cadenceFlip(hw.nowUs(), t0, cleanUs, l.us, work);
     r.result = kPianoDpuFlipShown;
     r.workUs = uint32_t(work);
@@ -921,21 +1360,25 @@ class Flipper {
     st.workUs += work;
     st.copyUs += r.copyUs ? r.copyUs : 39000;
     if (st.flips <= cfg.detailFlips)
-      hw.note("flip %llu: %llux%llu row %llu -> window %d iova %#x%s, clean %llu us, ctl%d flush %08x latched in %u us (%u vsync "
+      hw.note("flip %llu: %llux%llu row %llu%s -> window %d iova %#x%s, cursor=%s, ctl%d flush %08x latched in %u us (%u vsync "
               "interrupts)", (unsigned long long)st.flips, (unsigned long long)r.width, (unsigned long long)r.height,
-              (unsigned long long)r.rowBytes, s, t.base, mapped ? " (mapped now)" : "", (unsigned long long)cleanUs, path.ctl,
-              path.flushMask, l.us, l.irqs);
+              (unsigned long long)r.rowBytes, t.ubwc ? " (UBWC4)" : "", s, t.base, mapped ? " (mapped now)" : "",
+              ct.active ? "hw" : "off", path.ctl, lastFlushMask, l.us, l.irqs);
     summary(false);
     return r.result;
   }
-  // Back to the boot framebuffer (the caller copied a frame there).
+  // Back to the boot framebuffer (the caller copied a frame there); also unstages any HW cursor.
   uint32_t toBoot(PianoDpuFlipRequest &r)
   {
     r.result = kPianoDpuFlipShown;
-    r.latchUs = r.workUs = 0;
-    if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0) return r.result;
+    r.latchUs = r.workUs = r.outFlags = 0;
+    if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0 &&
+        currentCursor == CursorTarget{} && programmedCursorValid && programmedCursor == CursorTarget{} && cursorSlots.pending < 0)
+      return r.result;
     if (state != State::ready) return r.result = kPianoDpuFlipOff;
-    const Latch l = flushTo(Target{});
+    cursorSlots.pending = -1;
+    const bool wasCursorActive = currentCursor.active;
+    const Latch l = flushTo(Target{}, CursorTarget{});
     r.latchUs = l.us;
     if (!l.ok) {
       revert("the flip back to the boot framebuffer did not latch");
@@ -943,6 +1386,8 @@ class Flipper {
       return r.result;
     }
     slots.shown = -1;
+    cursorSlots.shown = -1;
+    if (wasCursorActive) ++st.cursorHides;
     r.latched = 1;
     r.latchTimeAbs = l.latchTimeAbs;
     r.latchSeq = l.latchSeq;
@@ -956,20 +1401,24 @@ class Flipper {
       return kPianoDpuFlipVersionMismatch;
     }
     r.latched = 0;
+    r.outFlags = 0;
     r.latchTimeAbs = 0;
     r.latchSeq = 0;
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }
 
-  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault or an underrun reverts. Also the summary.
+  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault, UBWC error, or underrun reverts.
   void watch()
   {
-    if (state == State::ready && slots.shown >= 0) {
-      const uint32_t f = fsr(), u = underruns();
+    if (state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0)) {
+      const uint32_t f = fsr(), u = underruns(), ue = current.ubwc ? ubwcErrors() : 0u;
       if (f & smmu::kFsrFaults) {
         hw.note("watch: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
                 hw.smmuRd(plan.cb + smmu::kFsynr0));
         revert("an SMMU fault while a surface was shown");
+      } else if (ue) {
+        hw.note("watch: UBWC error %08x while a surface was shown", ue);
+        revert("a UBWC decode error while a surface was shown");
       } else if (cfg.underrun && u) {
         hw.note("watch: underrun %08x while a surface was shown", u);
         revert("an underrun while a surface was shown");
@@ -977,7 +1426,7 @@ class Flipper {
     }
     summary(false);
   }
-  bool watching() const { return state == State::ready && slots.shown >= 0 && cfg.watchS; }
+  bool watching() const { return state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0) && cfg.watchS; }
 
   // piano-dpu-cadence: one latched flip of a new surface at latchedUs (just after its latch: the presented time to within the wake-up),
   // whose request reached the flip at arrivedUs (after the caller's GPU fence wait): arrive = arrivedUs - the previous latch, so a
@@ -1075,19 +1524,27 @@ class Flipper {
   {
     hw.note("revert: %s: the pipes back to the boot framebuffer", why);
     fail(why);
-    const Latch l = flushTo(Target{});
+    const Latch l = flushTo(Target{}, CursorTarget{});
     if (!l.ok) {
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
       return;
     }
     slots.shown = slots.pending = -1;
+    cursorSlots.shown = cursorSlots.pending = -1;
     const bool restored = smmuStop("revert");
     for (unsigned i = 0; i < smmu::kSlots; ++i) {
       if (!slots.slot[i].key) continue;
-      if (!restored) unmap(i);
+      if (!restored) unmapSlotPages(false, i);
       hw.surfaceRelease(slots.slot[i].cookie);
       slots.clear(i);
       cleanEpochs[i] = {};
+    }
+    for (unsigned i = 0; i < smmu::kCursorSlots; ++i) {
+      if (!cursorSlots.slot[i].key) continue;
+      if (!restored) unmapSlotPages(true, i);
+      hw.surfaceRelease(cursorSlots.slot[i].cookie);
+      cursorSlots.clear(i);
+      cursorCleanEpochs[i] = {};
     }
     hw.withIntrLock([&] {
       vblankKeepFrames = 0;
@@ -1101,10 +1558,10 @@ class Flipper {
   }
 
  private:
-  CleanEpoch::Action cleanForFlip(unsigned s, const PianoDpuFlipRequest &r, uint64_t bytes, bool producerComplete, const CleanPages *before)
+  CleanEpoch::Action cleanSlotForFlip(const smmu::Slot &slot, CleanEpoch &epoch, uint64_t backingLen, const uint64_t *ptes,
+                                      const PianoDpuFlipRequest &r, uint64_t cleanOff, uint64_t cleanBytes,
+                                      uint64_t metaOff, uint64_t metaBytes, bool producerComplete, const CleanPages *before)
   {
-    const smmu::Slot &slot = slots.slot[s];
-    const uint64_t *ptes = tables.slotL3(s);
     const bool reportMap = before && st.maps <= cfg.detailFlips;
     uint32_t mode = 0;
     CleanPages after{};
@@ -1112,7 +1569,7 @@ class Flipper {
       const uint64_t start = hw.nowUs();
       mode = hw.surfaceCacheMode(slot.cookie);
       if (reportMap || mode == kSurfaceWriteCombined)
-        after = hw.surfaceAttributes(ptes, slot.pages, cleanEpochs[s].initialized);
+        after = hw.surfaceAttributes(ptes, slot.pages, epoch.initialized);
       st.cleanCheckUs += hw.nowUs() - start;
       return cleanEligibility(mode, after);
     };
@@ -1125,17 +1582,23 @@ class Flipper {
     const CleanPages mappedAttributes = after;
     const auto clean = [&](bool wholeBacking) {
       const uint64_t start = hw.nowUs();
-      const bool ok = hw.surfaceCleanPhysical(ptes, wholeBacking ? 0 : r.offset, wholeBacking ? backingBytes[s] : bytes);
+      bool ok = true;
+      if (wholeBacking) {
+        ok = hw.surfaceCleanPhysical(ptes, 0, backingLen);
+      } else {
+        ok = hw.surfaceCleanPhysical(ptes, cleanOff, cleanBytes);
+        if (ok && metaBytes) ok = hw.surfaceCleanPhysical(ptes, metaOff, metaBytes);
+      }
       st.cleanUs += hw.nowUs() - start;
       if (ok) ++st.cleans;
       else ++st.cleanFailures;
       return ok;
     };
-    const auto result = cleanEpochs[s].prepare(reason, clean, verify, [&] { hw.barrier(); });
+    const auto result = epoch.prepare(reason, clean, verify, [&] { hw.barrier(); });
     if (result.reason != CleanReason::eligible) ++st.cleanReasons[unsigned(result.reason)];
     if (reportMap)
       hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u -> %u/%u/%u init %u reason %s",
-              static_cast<unsigned long long>(st.maps), unsigned(backingBytes[s]), unsigned(r.offset), unsigned(r.rowBytes), mode,
+              static_cast<unsigned long long>(st.maps), unsigned(backingLen), unsigned(r.offset), unsigned(r.rowBytes), mode,
               before->wc, before->other, before->unknown, mappedAttributes.wc, mappedAttributes.other, mappedAttributes.unknown,
               result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
     return result.action;

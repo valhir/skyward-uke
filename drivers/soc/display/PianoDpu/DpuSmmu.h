@@ -77,14 +77,22 @@ constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = kSmmuSlotBytes;
 constexpr unsigned kSlots = 4;
 constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
 constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
+// Dedicated 2-slot HW cursor IOVA pool (0x20000000..0x203fffff, 2 MiB each, 1 L3 table per slot).
+constexpr uint32_t kCursorWindowBase = 0x20000000u, kCursorSlotBytes = 0x200000u;
+constexpr unsigned kCursorSlots = 2;
+constexpr unsigned kCursorSlotPages = kCursorSlotBytes / 4096;   // 512 PTEs per cursor slot (2 MiB)
+constexpr unsigned kCursorL3PerSlot = kCursorSlotBytes >> 21;    // 1 level-3 table per cursor slot
 constexpr unsigned kGuardPages = 4;                              // one 16 KiB scratch page after every surface
 constexpr unsigned kL1Page = 0, kL2Page = 1, kL3FirstPage = 2;
-constexpr unsigned kTablePages = kL3FirstPage + kSlots * kL3PerSlot;   // 130 pages, 520 KiB, physically contiguous
+constexpr unsigned kCursorL3FirstPage = kL3FirstPage + kSlots * kL3PerSlot;
+constexpr unsigned kTablePages = kCursorL3FirstPage + kCursorSlots * kCursorL3PerSlot;   // 132 pages, 528 KiB, contiguous
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
 constexpr uint64_t kIdentityBase = 0x80000000ull, kIdentityEnd = 0x100000000ull;
 constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * slot; }
-static_assert(slotIova(kSlots) <= 0x80000000u, "the windows stay below 2 GiB, out of the identity range");
-static_assert((kWindowBase >> 30) == 0 && ((slotIova(kSlots) - 1) >> 30) == 0, "every window under L1[0]");
+constexpr uint32_t cursorSlotIova(unsigned slot) { return kCursorWindowBase + kCursorSlotBytes * slot; }
+static_assert(slotIova(kSlots) <= kCursorWindowBase, "base windows stay below cursor windows");
+static_assert(cursorSlotIova(kCursorSlots) <= 0x80000000u, "cursor windows stay below 2 GiB, out of the identity range");
+static_assert((kWindowBase >> 30) == 0 && ((cursorSlotIova(kCursorSlots) - 1) >> 30) == 0, "every window under L1[0]");
 
 // XNU's managed pages include disjoint grants and exclude reserved holes.
 bool managedPage(uint64_t pa);
@@ -97,6 +105,7 @@ struct Tables {
   uint64_t *page(unsigned i) const { return cpu + 512 * size_t(i); }
   uint64_t pagePa(unsigned i) const { return pa + 4096ull * i; }
   uint64_t *slotL3(unsigned slot) const { return page(kL3FirstPage + kL3PerSlot * slot); }
+  uint64_t *cursorSlotL3(unsigned slot) const { return page(kCursorL3FirstPage + kCursorL3PerSlot * slot); }
 };
 
 // Everything zeroed, then the identity blocks and the window's tables; the whole buffer cleaned.
@@ -109,15 +118,17 @@ void buildTables(Tables &t, Clean clean)
   l1[2] = blockDesc(t.stage, kIdentityBase, true);
   l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);
   for (unsigned k = 0; k < kSlots * kL3PerSlot; ++k) l2[(kWindowBase >> 21) + k] = tableDesc(t.pagePa(kL3FirstPage + k));
+  for (unsigned k = 0; k < kCursorSlots * kCursorL3PerSlot; ++k)
+    l2[(kCursorWindowBase >> 21) + k] = tableDesc(t.pagePa(kCursorL3FirstPage + k));
   clean(t.cpu, size_t(kTableBytes));
 }
 
-// A slot's pages: count 4 KiB physical pages (each 4 KiB aligned, inside XNU's RAM), then the guard pages, read-only; the rest of
-// the slot invalid. False (the slot left invalid) when they do not fit or a page is unfit.
+// Shared slot-page mapper for both base (64 MiB) and cursor (2 MiB) windows.
 template <class Clean>
-bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
+bool mapL3Range(Stage stage, uint64_t *l3, unsigned slotPages, const uint64_t *pages, unsigned count, uint64_t guardPa,
+                Clean clean, const char **why)
 {
-  if (slot >= kSlots || !count || count > kSlotPages - kGuardPages) {
+  if (!count || count > slotPages - kGuardPages) {
     *why = "does not fit the SMMU window";
     return false;
   }
@@ -130,12 +141,31 @@ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, ui
     *why = "the guard page";
     return false;
   }
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i)
-    l3[i] = i < count ? pageDesc(t.stage, pages[i], false)
-                      : i < count + kGuardPages ? pageDesc(t.stage, guardPa + 4096ull * (i - count), false) : 0;
-  clean(l3, size_t(kSlotPages) * 8);
+  for (unsigned i = 0; i < slotPages; ++i)
+    l3[i] = i < count ? pageDesc(stage, pages[i], false)
+                      : i < count + kGuardPages ? pageDesc(stage, guardPa + 4096ull * (i - count), false) : 0;
+  clean(l3, size_t(slotPages) * 8);
   return true;
+}
+
+template <class Clean>
+bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
+{
+  if (slot >= kSlots) {
+    *why = "does not fit the SMMU window";
+    return false;
+  }
+  return mapL3Range(t.stage, t.slotL3(slot), kSlotPages, pages, count, guardPa, clean, why);
+}
+
+template <class Clean>
+bool mapCursorSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, uint64_t guardPa, Clean clean, const char **why)
+{
+  if (slot >= kCursorSlots) {
+    *why = "does not fit the cursor SMMU window";
+    return false;
+  }
+  return mapL3Range(t.stage, t.cursorSlotL3(slot), kCursorSlotPages, pages, count, guardPa, clean, why);
 }
 
 template <class Clean>
@@ -145,6 +175,15 @@ void unmapSlot(Tables &t, unsigned slot, Clean clean)
   uint64_t *l3 = t.slotL3(slot);
   for (unsigned i = 0; i < kSlotPages; ++i) l3[i] = 0;
   clean(l3, size_t(kSlotPages) * 8);
+}
+
+template <class Clean>
+void unmapCursorSlot(Tables &t, unsigned slot, Clean clean)
+{
+  if (slot >= kCursorSlots) return;
+  uint64_t *l3 = t.cursorSlotL3(slot);
+  for (unsigned i = 0; i < kCursorSlotPages; ++i) l3[i] = 0;
+  clean(l3, size_t(kCursorSlotPages) * 8);
 }
 
 // The translation our own tables give an IOVA (the survey's walk over the CPU's view): the self-check before a flip.
@@ -364,7 +403,7 @@ EnableResult enableBank(const BankPlan &p, const BankRegs &found, uint64_t table
 }
 
 // ------------------------------------------------------------------------------------------------- the IOVA windows
-// kSlots windows, least recently used first, never the one on screen or the one waiting to latch. key/key2: the surface and its
+// N windows, least recently used first, never the one on screen or the one waiting to latch. key/key2: the surface and its
 // memory (the caller keeps both alive while the slot holds them).
 struct Slot {
   const void *key = nullptr, *key2 = nullptr;
@@ -372,13 +411,14 @@ struct Slot {
   unsigned pages = 0;
   uint64_t used = 0;
 };
-struct Slots {
-  Slot slot[kSlots];
+template <unsigned N>
+struct SlotBank {
+  Slot slot[N];
   uint64_t clock = 0;
   int shown = -1, pending = -1;
   int find(const void *key, const void *key2)
   {
-    for (unsigned i = 0; i < kSlots; ++i)
+    for (unsigned i = 0; i < N; ++i)
       if (slot[i].key && slot[i].key == key && slot[i].key2 == key2) {
         slot[i].used = ++clock;
         return int(i);
@@ -389,7 +429,7 @@ struct Slots {
   int victim() const
   {
     int pick = -1;
-    for (unsigned i = 0; i < kSlots; ++i) {
+    for (unsigned i = 0; i < N; ++i) {
       if (int(i) == shown || int(i) == pending) continue;
       if (!slot[i].key) return int(i);
       // Compare elapsed uses so timestamps on either side of clock wrap keep their order.
@@ -409,6 +449,8 @@ struct Slots {
     return n;
   }
 };
+using Slots = SlotBank<kSlots>;
+using CursorSlots = SlotBank<kCursorSlots>;
 
 }  // namespace smmu
 }  // namespace pianodpu

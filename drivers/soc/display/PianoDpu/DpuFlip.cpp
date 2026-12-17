@@ -680,8 +680,13 @@ IOReturn scanoutRead(PianoDpuScanoutRequest *request, PianoDpuScanoutDiagnostics
   const int shown = gFlipper.slots.shown;
   Cookie *cookie = nullptr;
   uint64_t offset = 0;
-  if (target.surface && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
+  if (target.surface && state == flip::State::ready && unsigned(shown) < smmu::kSlots) {
+    if (target.ubwc) {
+      IOLockUnlock(lock);
+      return kIOReturnUnsupported;
+    }
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
+  }
   if (cookie) {
     offset = (target.base - smmu::slotIova(unsigned(shown))) +
              uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4;
@@ -950,13 +955,16 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (!gCleanLock) cfg.cleanThreads = 1;
   cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
+  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 0) != 0;
+  cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 0) != 0;
   gHw.cleanPolicy = cfg.clean;
   gHw.cleanSkip = cfg.cleanSkip;
   gHw.cleanThreads = cfg.cleanThreads;
   if (cfg.level == 4) registerCleanThreadsSysctl(&gHw.cleanThreads, &cfg.cleanThreads);
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s", cfg.level,
-       cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cleanThreads, cfg.cadenceS);
+  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u",
+       cfg.level, cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cleanThreads, cfg.cadenceS,
+       cfg.cursorEnabled, cfg.ubwcEnabled);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   if (!mdss) {
     stage(-6, "B1b: the MDSS/DPU block does not map");

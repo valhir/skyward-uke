@@ -22,7 +22,12 @@
 
 #define kPianoDpuServiceClass "PianoDpu"
 #define kPianoDpuFlipFunction "PianoDpuFlip"
-#define kPianoDpuFlipVersion 4u
+#define kPianoDpuFlipVersion 5u
+
+constexpr uint32_t kPianoDpuFlipFlagUbwc4 = 1u << 0;         // scanout is 2-plane UBWC 4.0 'BGRA' (metaOffset/metaRowBytes valid)
+constexpr uint32_t kPianoDpuFlipFlagCursorPresent = 1u << 1; // stage HW cursor pipe alongside base frame (cursor* fields valid)
+
+constexpr uint32_t kPianoDpuFlipOutCursorShown = 1u << 0;    // HW cursor pipe is staged and latched on panel
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with PianoDpu's IRQ lock held.
@@ -98,27 +103,45 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipUnderrun,      // an underrun: reverted, off for the boot
   kPianoDpuFlipVersionMismatch,
   kPianoDpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
+  kPianoDpuFlipUbwc,          // UBWC decode error reported by DPU: reverted, off for the boot
   kPianoDpuFlipResults
 };
 
 struct PianoDpuFlipRequest {
   uint32_t size;              // sizeof(PianoDpuFlipRequest)
   uint32_t version;           // kPianoDpuFlipVersion
-  // in (surface == nullptr: back to the boot framebuffer, the rest ignored)
+  // in (surface == nullptr: back to the boot framebuffer, the rest ignored; flags == 0 for linear)
   void *surface;              // the IOSurface (an OSObject): the window cache's key; retained while it has a window
   void *memory;               // its IOMemoryDescriptor (retained and prepared while it has a window)
   uint64_t offset;            // the pixels' offset in that memory (IOSurface base offset)
   uint64_t rowBytes, width, height;
   uint32_t format;            // the IOSurface pixel format, e.g. 'BGRA'
-  uint32_t planes;            // its plane count (0 or 1 for 'BGRA')
+  uint32_t planes;            // its plane count (0 or 1 for linear 'BGRA'; 2 for UBWC4 'BGRA')
   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for PianoDpu's log
   // Full-panel source ROI; zero width/height keeps the legacy native request.
   uint32_t sourceX, sourceY, sourceWidth, sourceHeight;
+  // v5 extensions: UBWC4 metadata plane & hardware cursor overlay pipe
+  uint32_t flags;             // kPianoDpuFlipFlag*
+  uint32_t metaRowBytes;      // UBWC4 meta plane stride (bytes, multiple of 64)
+  uint64_t metaOffset;        // UBWC4 meta plane byte offset in memory (4 KiB aligned)
+  const void *cursorSurface;  // HW cursor IOSurface (cache key, retained while in cursor slot)
+  void *cursorMemory;         // HW cursor IOMemoryDescriptor
+  uint64_t cursorOffset;      // byte offset of cursor pixel (0, 0) in cursorMemory
+  uint32_t cursorRowBytes;    // cursor pitch in bytes (64-byte aligned, >= cursorWidth * 4)
+  uint32_t cursorWidth;       // cursor surface width
+  uint32_t cursorHeight;      // cursor surface height
+  int32_t cursorSrcX;         // visible cropped source X inside cursor surface
+  int32_t cursorSrcY;         // visible cropped source Y inside cursor surface
+  int32_t cursorSrcW;         // visible cropped width on panel (> 0 when CursorPresent)
+  int32_t cursorSrcH;         // visible cropped height on panel (> 0 when CursorPresent)
+  int32_t cursorDstX;         // panel X (>= 0, clipped)
+  int32_t cursorDstY;         // panel Y (>= 0, clipped)
   // out
   uint32_t result;            // PianoDpuFlipResult
   uint32_t latchUs;           // flush to latch
   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
   uint32_t latched;           // 1 only after a new target latched; 0 for a reshow
+  uint32_t outFlags;          // kPianoDpuFlipOut*
   uint64_t latchTimeAbs;      // mach_absolute_time() of the hardware vsync IRQ that latched this flip (0 if reshow/polled)
   uint64_t latchSeq;          // hardware vsync sequence number at latch (0 if none)
 };
@@ -131,7 +154,7 @@ inline bool pianoDpuFlipResultFits(uint32_t bytes)
 inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused"};
+                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused", "ubwc"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
 }
 

@@ -48,14 +48,24 @@ static constexpr uint32_t kFormatBGRALossless = fourcc('&', 'B', 'G', 'A');
 struct FlipLayout {
     uint64_t offset, rowBytes;
     uint32_t format;
+    bool ubwc = false;
+    uint64_t metaOffset = 0;
+    uint32_t metaRowBytes = 0;
 };
 
 inline FlipLayout flipLayout(uint32_t format, uint32_t planes, uint64_t baseOffset, uint64_t baseRowBytes, uint64_t planeOffset,
-                             uint64_t planeRowBytes, uint64_t planeBytesPerElement, bool losslessEnabled)
+                             uint64_t planeRowBytes, uint64_t planeBytesPerElement, bool losslessEnabled,
+                             bool ubwcEnabled = false, uint64_t metaOffset = 0, uint64_t metaRowBytes = 0,
+                             uint64_t metaBytesPerElement = 0)
 {
+    if (ubwcEnabled && format == kFormatBGRALossless && planes == 2 &&
+        planeBytesPerElement == 4 && metaBytesPerElement == 1 &&
+        (planeOffset & 4095u) == 0 && (planeRowBytes % 256) == 0 &&
+        (metaOffset & 4095u) == 0 && (metaRowBytes % 64) == 0 && metaRowBytes <= 0xffffu)
+        return {planeOffset, planeRowBytes, kFormatBGRA, true, metaOffset, uint32_t(metaRowBytes)};
     if (losslessEnabled && format == kFormatBGRALossless && planes == 1 && planeBytesPerElement == 4)
-        return {planeOffset, planeRowBytes, kFormatBGRA};
-    return {baseOffset, baseRowBytes, format};
+        return {planeOffset, planeRowBytes, kFormatBGRA, false, 0, 0};
+    return {baseOffset, baseRowBytes, format, false, 0, 0};
 }
 static constexpr uint32_t kBlack = 0xff000000u;
 static constexpr unsigned kLayers = 4;         // the family's layers in a swap (IOMFBSwapIORequest: surfaces at 2944 + 8 * i)
@@ -610,16 +620,24 @@ inline void addRect(Plan &plan, const Rect &r)
 // refresh: the frame on screen was), no whole composition is due. Then a frame whose job knows its damage, on a boot framebuffer that
 // is on the panel and holds the composition, recomposes only that damage and the cursor's old and new rectangles; every other frame
 // the whole panel, as before.
-inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor, const Rect &whole, bool damageOk = false)
+inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor, const Rect &whole, bool damageOk = false,
+                    bool hwCursor = false)
 {
   Plan plan;
   if (job.kind == Job::kNone) return plan;
   if (panel.flipped && job.refresh) return plan;   // the DPU reads the surface itself every frame
   const bool fullJob = job.kind == Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base)) {
-    if (panel.flipped && !fullJob && cursor.empty()) return plan;   // still no cursor over the flipped surface
-    if (job.flip && !job.refresh && fullJob && job.base && cursor.empty()) plan.tryFlip = true;
-    plan.cursorForced = job.flip && !cursor.empty();
+    if (panel.flipped && !fullJob) {
+      if (!hwCursor) {
+        if (cursor.empty()) return plan;           // still no cursor over the flipped surface
+      } else {
+        if (!job.overlayChanged && panel.cursor == cursor) return plan;
+        if (job.flip) plan.tryFlip = true;
+      }
+    }
+    if (job.flip && !job.refresh && fullJob && job.base && (cursor.empty() || hwCursor)) plan.tryFlip = true;
+    plan.cursorForced = job.flip && !cursor.empty() && !hwCursor;
     if (damageOk && fullJob && !job.frameAll && panel.current && !panel.flipped) {
       plan.damage = true;
       plan.frameRect = intersect(job.refresh ? panel.sinceFull : job.frameDamage, whole);
@@ -659,7 +677,7 @@ inline void commitJob(PanelState &panel, const Plan &plan, bool flipped, const R
   if (plan.tryFlip && flipped) {
     panel.flipped = true;
     panel.current = false;
-    panel.cursor = Rect();
+    panel.cursor = cursor;
     panel.sinceFull = Rect();
     return;
   }

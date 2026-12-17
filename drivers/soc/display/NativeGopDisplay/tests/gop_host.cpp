@@ -2233,6 +2233,46 @@ static void testTimedPresent()
     CHECK(evaluatePresent(nextEdge + (P * 7) / 8, aged) == PresentVerdict::HoldUntilEdge);
 }
 
+static void testHwCursorAndUbwcLayout()
+{
+  // UBWC4 2-plane '&BGA' normalized only when ubwcEnabled=true and alignments match.
+  FlipLayout ul = flipLayout(kFormatBGRALossless, 2, 0, 3200, 0x24000, 12800, 4, true, true, 0, 256, 1);
+  CHECK(ul.ubwc && ul.format == kFormatBGRA && ul.offset == 0x24000 && ul.rowBytes == 12800 &&
+        ul.metaOffset == 0 && ul.metaRowBytes == 256);
+  FlipLayout ulOff = flipLayout(kFormatBGRALossless, 2, 0, 3200, 0x24000, 12800, 4, true, false, 0, 256, 1);
+  CHECK(!ulOff.ubwc && ulOff.format == kFormatBGRALossless);
+
+  // HW cursor allows flips with visible cursor and cursor-only flips over flipped frame.
+  PanelState p{};
+  const Rect whole = panelRect(3200, 2136);
+  const Rect cursorA = makeRect(100, 100, 164, 164);
+  const Rect cursorB = makeRect(1580, 100, 1644, 164);
+  int baseSurf = 1;
+  Job fullWithCursor{};
+  fullWithCursor.kind = Job::kFull;
+  fullWithCursor.base = &baseSurf;
+  fullWithCursor.flip = true;
+
+  Plan pl = planJob(p, fullWithCursor, cursorA, whole, false, true);
+  CHECK(pl.tryFlip && !pl.cursorForced);
+  commitJob(p, pl, true, cursorA);
+  CHECK(p.flipped && p.cursor == cursorA);
+
+  Job cursorOnly{};
+  cursorOnly.kind = Job::kCursor;
+  cursorOnly.flip = true;
+  cursorOnly.overlayChanged = true;
+  pl = planJob(p, cursorOnly, cursorB, whole, false, true);
+  CHECK(pl.tryFlip);
+  commitJob(p, pl, true, cursorB);
+  CHECK(p.flipped && p.cursor == cursorB);
+
+  // Unchanged cursor over flipped frame needs no work.
+  cursorOnly.overlayChanged = false;
+  pl = planJob(p, cursorOnly, cursorB, whole, false, true);
+  CHECK(!pl.tryFlip && pl.count == 0);
+}
+
 int main()
 {
     testPresentationContent();
@@ -2247,6 +2287,7 @@ int main()
   testParallelRows();
   testPixels();
   testFlipLayout();
+  testHwCursorAndUbwcLayout();
   testOverlay();
   testCompose();
   testLayers();
