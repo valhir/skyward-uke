@@ -15,6 +15,7 @@ struct Fifo {
 
   void push(const uint8_t *p, size_t n) { bytes.insert(bytes.end(), p, p + n); }
   void push(std::initializer_list<uint8_t> il) { bytes.insert(bytes.end(), il.begin(), il.end()); }
+  bool empty() const { return pos >= bytes.size(); }
 
   uint32_t take(uint8_t *out, uint32_t max)
   {
@@ -387,7 +388,7 @@ static void testHfpScoVscRoutingAndFraming()
   txIn.push(scoTooBig.data(), scoTooBig.size());
   txIn.push(scoValid.data(), scoValid.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
-  assert(toCtrl.size() == 1u && toCtrl[0] == scoValid);
+  assert(toCtrl.size() == 1u && toCtrl[0] == scoValid && shim.scoTxDropped == 2u);
 
   // RX H4 SCO 0x03 frame passes cleanly byte-by-byte through RxFramer.
   rxOut.clear();
@@ -452,6 +453,7 @@ static void testHfpScoVscRoutingAndFraming()
   const auto &c = toCtrl[1];
   assert(c.size() == 4u + 59u && c[0] == 0x01 && c[1] == 0x3d && c[2] == 0x04 && c[3] == 59);
   assert(c[4 + 10] == 0x02 && c[4 + 15] == 0x02);
+  assert(c[4 + 20] == 0u && c[4 + 22] == 0u);
   assert(c[4 + 32] == 0x04 && c[4 + 37] == 0x04);
   assert(c[4 + 24] == 0x80 && c[4 + 25] == 0x3e && c[4 + 28] == 0x80 && c[4 + 29] == 0x3e);  // 16000
   assert(c[4 + 42] == 16 && c[4 + 44] == 16 && c[4 + 46] == 0x02 && c[4 + 47] == 0x02);
@@ -492,6 +494,90 @@ static void testHfpScoVscRoutingAndFraming()
       0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04,
   };
   assert(rxOut == expectedCs);
+
+  // voice=0x0063 (macOS WBS PCM + air mSBC): hwMsbcOverHci=true maps to mSBC (0x05) <-> Linear PCM (0x04) at 32000 B/s;
+  // hwMsbcOverHci=false falls back to Transparent (0x03) <-> Transparent (0x03) at 8000 B/s.
+  std::vector<uint8_t> legacyWbsPcm = legacyMsbc;
+  legacyWbsPcm[4 + 12] = 0x63;
+  legacyWbsPcm[4 + 13] = 0x00;
+
+  toCtrl.clear();
+  shim.hwMsbcOverHci = true;
+  txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  const auto &w = toCtrl[0];
+  assert(w[4 + 10] == 0x05 && w[4 + 15] == 0x05 && w[4 + 20] == 60 && w[4 + 22] == 60);
+  assert(w[4 + 24] == 0x00 && w[4 + 25] == 0x7d && w[4 + 28] == 0x00 && w[4 + 29] == 0x7d);  // 32000 B/s
+  assert(w[4 + 32] == 0x04 && w[4 + 37] == 0x04 && w[4 + 42] == 16 && w[4 + 44] == 16);
+  assert(w[4 + 46] == 0x02 && w[4 + 47] == 0x02 && w[4 + 48] == 0x00 && w[4 + 49] == 0x00);
+  assert(w[4 + 50] == 0x00 && w[4 + 51] == 0x00 && w[4 + 52] == 0x00 && w[4 + 53] == 0x00);
+
+  toCtrl.clear();
+  shim.hwMsbcOverHci = false;
+  txIn.push(legacyWbsPcm.data(), legacyWbsPcm.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  const auto &wt = toCtrl[0];
+  assert(wt[4 + 10] == 0x03 && wt[4 + 15] == 0x03 && wt[4 + 32] == 0x03 && wt[4 + 37] == 0x03);
+  assert(wt[4 + 24] == 0x40 && wt[4 + 25] == 0x1f && wt[4 + 42] == 8 && wt[4 + 50] == 0x00);
+
+  // Non-Linear voice setting (voice=0x0163: mu-law input) stays Transparent (0x03) even when hwMsbcOverHci=true,
+  // and CVSD 16-bit Linear PCM with txBw=0xffffffff avoids 32-bit multiplication overflow.
+  shim.resetController();
+  std::vector<uint8_t> nonLinearWbs = legacyWbsPcm;
+  nonLinearWbs[4 + 13] = 0x01;
+  std::vector<uint8_t> maxBwCvsd = legacyCvsd;
+  maxBwCvsd[4 + 2] = 0xff; maxBwCvsd[4 + 3] = 0xff; maxBwCvsd[4 + 4] = 0xff; maxBwCvsd[4 + 5] = 0xff;
+  toCtrl.clear();
+  shim.hwMsbcOverHci = true;
+  txIn.push(nonLinearWbs.data(), nonLinearWbs.size());
+  txIn.push(maxBwCvsd.data(), maxBwCvsd.size());
+  txIn.push(legacyAccept.data(), legacyAccept.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 3u);
+  assert(toCtrl[0][4 + 10] == 0x03 && toCtrl[0][4 + 32] == 0x03);
+  assert(toCtrl[1][4 + 24] == 0xff && toCtrl[1][4 + 25] == 0xff &&
+         toCtrl[1][4 + 26] == 0xff && toCtrl[1][4 + 27] == 0xff);
+  assert(shim.rxFramer.mapScoSetupStatus == 2u && shim.rxFramer.mapScoAcceptStatus == 1u);
+
+  // Unrelated Command Status for 0x203d / 0x203e must pass through intact and leave SCO counters unchanged,
+  // including when split right between opcode low byte (pos 5) and high byte (pos 6).
+  const uint8_t splitUnrelatedPrefix[] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d};
+  const uint8_t unrelated203e[] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3e, 0x20};
+  const uint8_t splitScoPrefix[] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d};
+  const uint8_t matchedAccept[] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3e, 0x04};
+  const uint8_t matchedSetup2[] = {0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04};
+  rxOut.clear();
+  assert(shim.forwardRealRx(splitUnrelatedPrefix, sizeof(splitUnrelatedPrefix),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) == 5u);
+  const uint8_t splitUnrelatedTail[] = {0x3d, 0x20};
+  assert(shim.forwardRealRx(splitUnrelatedTail, sizeof(splitUnrelatedTail),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) == 2u);
+  assert(shim.forwardRealRx(unrelated203e, sizeof(unrelated203e),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) ==
+         sizeof(unrelated203e));
+  assert(shim.rxFramer.mapScoSetupStatus == 2u && shim.rxFramer.mapScoAcceptStatus == 1u);
+  assert(shim.forwardRealRx(splitScoPrefix, sizeof(splitScoPrefix),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) == 5u);
+  const uint8_t splitScoTail[] = {0x3d, 0x04};
+  assert(shim.forwardRealRx(splitScoTail, sizeof(splitScoTail),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) == 2u);
+  assert(shim.forwardRealRx(matchedAccept, sizeof(matchedAccept),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) ==
+         sizeof(matchedAccept));
+  assert(shim.forwardRealRx(matchedSetup2, sizeof(matchedSetup2),
+                            [&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; }) ==
+         sizeof(matchedSetup2));
+  assert(shim.rxFramer.mapScoSetupStatus == 0u && shim.rxFramer.mapScoAcceptStatus == 0u);
+  const std::vector<uint8_t> expectedSplit = {
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x20,
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x3e, 0x20,
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x28, 0x04,
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x29, 0x04,
+      0x04, 0x0f, 0x04, 0x00, 0x01, 0x28, 0x04,
+  };
+  assert(rxOut == expectedSplit);
 }
 
 static void testLeAclPacketBoundarySanitization()
@@ -582,7 +668,7 @@ static void testLeAclPacketBoundarySanitization()
   };
   feedRx(badAcl, sizeof(badAcl));
   feedRx(leEnhV2Ev, sizeof(leEnhV2Ev));
-  assert(shim.isLeHandle(0x0055u));
+  assert(shim.isLeHandle(0x0055u) && shim.rxOversizedResets == 1u);
 
   // Synchronous_Connection_Complete (0x2c) clears an LE handle if the numeric handle ID is reused by eSCO.
   const uint8_t syncConnEv[] = {
@@ -730,6 +816,52 @@ static void testLeEventMaskAndLinkReadySynthesis()
   assert(streamOut[7] == 0x04u && streamOut[11] == 0x01u && streamOut[12] == 0xfcu);
 }
 
+void testShimCountersAndLeEviction()
+{
+  ErhaiBtHciShim shim;
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // 1. synthesizeLeReadyEvents = false suppresses injected 0x3e/0x07 & 0x3e/0x0c while keeping 0x2001 mask patching.
+  shim.enableLeReadyEvents = true;
+  shim.synthesizeLeReadyEvents = false;
+  txIn.push({0x01, 0x01, 0x20, 0x08, 0x5f, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && (toCtrl[0][4 + 0] & 0x40u) == 0x40u && (toCtrl[0][4 + 1] & 0x08u) == 0x08u);
+
+  const uint8_t connEv[] = {
+      0x04, 0x3e, 0x13, 0x01, 0x00, 0x40, 0x00, 0x00,
+      0x00, 1, 2, 3, 4, 5, 6, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
+  };
+  const uint8_t remFeatEv[] = {
+      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x40, 0x00, 0x20, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  shim.forwardRealRx(connEv, sizeof(connEv), [](const uint8_t *, size_t n) { return n; });
+  shim.forwardRealRx(remFeatEv, sizeof(remFeatEv), [](const uint8_t *, size_t n) { return n; });
+  assert(shim.rxAvailable() == 0u);
+
+  // 2. Adding 65 LE handles evicts the oldest handle cleanly and increments leHandleEvictions.
+  shim.resetController();
+  for (uint16_t i = 0; i <= ErhaiBtHciShim::kMaxLeHandles; ++i) {
+    shim.addLeHandle(uint16_t(0x0100u + i));
+  }
+  assert(shim.leHandleCount == ErhaiBtHciShim::kMaxLeHandles && shim.leHandleEvictions == 1u);
+  assert(!shim.isLeHandle(0x0100u) && shim.isLeHandle(0x0101u) && shim.isLeHandle(0x0140u));
+
+  // 3. Oversized TX frame (> kTxBufBytes) increments txOversizedDropped and drains cleanly.
+  std::vector<uint8_t> bigTx(5u + ErhaiBtHciShim::kTxBufBytes, 0x33u);
+  bigTx[0] = 0x02u;
+  bigTx[1] = 0x40u;
+  bigTx[2] = 0x00u;
+  bigTx[3] = uint8_t(ErhaiBtHciShim::kTxBufBytes & 0xffu);
+  bigTx[4] = uint8_t(ErhaiBtHciShim::kTxBufBytes >> 8);
+  toCtrl.clear();
+  txIn.push(bigTx.data(), bigTx.size());
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty() && shim.txOversizedDropped == 1u && txIn.empty());
+}
+
 }  // namespace
 
 int main()
@@ -740,6 +872,7 @@ int main()
   testHfpScoVscRoutingAndFraming();
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
+  testShimCountersAndLeEviction();
   std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
 }

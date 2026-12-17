@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile and run all 9 Sm8750Bluetooth host unit tests under ASan + UBSan."""
+"""Compile and run all 8 Sm8750Bluetooth host unit tests under ASan + UBSan."""
 
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ def main() -> int:
     parser.add_argument(
         "--inputs",
         type=Path,
-        default=Path(os.environ.get("MUYU_INPUTS", str(Path(__file__).resolve().parents[3].parent / "muyu-inputs"))),
+        default=Path(os.environ.get("MUYU_INPUTS", str(Path(__file__).resolve().parents[4].parent / "muyu-inputs"))),
         help="Inputs directory containing git/native/package/PianoKeyboard/CmdDb.h",
     )
     args = parser.parse_args()

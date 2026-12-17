@@ -381,6 +381,15 @@ static void bt_tty_flush_input_locked(void)
         bt_kick();
     }
 }
+static void bt_tty_flush_output_locked(void)
+{
+    if(bt_tty.tx_len || bt_tty.tx_dirty) {
+        bt_tty.tx_head=bt_tty.tx_len=0;
+        bt_tty_cancel_drain();
+        bt_tty_wake_writers();
+        bt_kick();
+    }
+}
 static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __unused,struct proc *p __unused)
 {
     int error=0;
@@ -406,6 +415,7 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_TIOCFLUSH: {
         int what;memcpy(&what,data,sizeof(what));
         if(!what || (what&FREAD)) bt_tty_flush_input_locked();
+        if(!what || (what&FWRITE)) bt_tty_flush_output_locked();
         break;
     }
     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}

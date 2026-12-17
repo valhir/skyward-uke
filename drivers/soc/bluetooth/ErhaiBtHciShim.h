@@ -35,7 +35,7 @@ struct ErhaiBtHciShim {
   static constexpr size_t kRxBufBytes = 1024;
   // H4 wire frame bound: 1-byte H4 indicator + 4-byte ACL/ISO header + 2064-byte payload (1 + H4Decoder::kMax).
   static constexpr size_t kMaxRxFrameBytes = 5u + kTxBufBytes;
-  static constexpr size_t kMaxLeHandles = 32;
+  static constexpr size_t kMaxLeHandles = 64;
   static constexpr uint8_t kBcm4355ChipId = 0x85;
 
   uint8_t txBuf[kTxBufBytes] = {};
@@ -64,6 +64,8 @@ struct ErhaiBtHciShim {
   } rxFramer;
 
   bool enableLeReadyEvents = true;
+  bool synthesizeLeReadyEvents = true;
+  bool hwMsbcOverHci = true;
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
   bool hasLeFeatures = false;
@@ -79,6 +81,10 @@ struct ErhaiBtHciShim {
   uint64_t lastLeMaskTo = 0;
   uint64_t vscCount = 0;
   uint64_t leAclPbFixed = 0;
+  uint64_t scoTxDropped = 0;
+  uint64_t txOversizedDropped = 0;
+  uint64_t rxOversizedResets = 0;
+  uint64_t leHandleEvictions = 0;
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
@@ -128,11 +134,17 @@ struct ErhaiBtHciShim {
       leHandleReadySeen[idx] = 0;
       return;
     }
-    if (leHandleCount < kMaxLeHandles) {
-      leHandles[leHandleCount] = handle;
-      leHandleReadySeen[leHandleCount] = 0;
-      ++leHandleCount;
+    if (leHandleCount == kMaxLeHandles) {
+      ++leHandleEvictions;
+      for (size_t i = 1; i < kMaxLeHandles; ++i) {
+        leHandles[i - 1] = leHandles[i];
+        leHandleReadySeen[i - 1] = leHandleReadySeen[i];
+      }
+      --leHandleCount;
     }
+    leHandles[leHandleCount] = handle;
+    leHandleReadySeen[leHandleCount] = 0;
+    ++leHandleCount;
   }
 
   void markLeReadySeen(uint16_t handle, uint8_t bit)
@@ -163,6 +175,7 @@ struct ErhaiBtHciShim {
 
   void translateLegacyScoToEnhanced(uint8_t *buf, size_t &len, bool isAccept)
   {
+    static_assert(4u + 63u <= kTxBufBytes, "enhanced SCO frame exceeds txBuf");
     const size_t expected = isAccept ? (4u + 21u) : (4u + 17u);
     if (len != expected) return;
     uint8_t orig[21] = {};
@@ -191,18 +204,36 @@ struct ErhaiBtHciShim {
     const uint8_t airCoding = airBits == 0u ? 0x02u : airBits == 1u ? 0x00u : airBits == 2u ? 0x01u : 0x03u;
     out[8] = airCoding;
     out[13] = airCoding;
-    out[18] = 60u;
-    out[20] = 60u;
+    out[18] = airBits == 3u ? 60u : 0u;
+    out[20] = airBits == 3u ? 60u : 0u;
 
     const uint32_t txBw = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
     const uint32_t rxBw = uint32_t(p[4]) | (uint32_t(p[5]) << 8) | (uint32_t(p[6]) << 16) | (uint32_t(p[7]) << 24);
     uint32_t inBw = txBw;
     uint32_t outBw = rxBw;
     if (airBits == 3u) {
-      out[30] = 0x03u;
-      out[35] = 0x03u;
-      out[40] = 8u;
-      out[42] = 8u;
+      if (hwMsbcOverHci && (voice & 0x03e0u) == 0x0060u) {
+        // macOS requests WBS/mSBC on air with 16-bit 2's complement Linear PCM on the host (voice=0x0063):
+        // configure on-chip hardware mSBC (0x05) <-> 16-bit Linear PCM (0x04) conversion over HCI (0x00).
+        out[8] = 0x05u;
+        out[13] = 0x05u;
+        inBw = 32000u;
+        outBw = 32000u;
+        out[30] = 0x04u;
+        out[35] = 0x04u;
+        out[40] = 16u;
+        out[42] = 16u;
+        const uint8_t inMsbPos = uint8_t((voice >> 2) & 0x07u);
+        out[44] = 0x02u;
+        out[45] = 0x02u;
+        out[46] = inMsbPos;
+        out[47] = inMsbPos;
+      } else {
+        out[30] = 0x03u;
+        out[35] = 0x03u;
+        out[40] = 8u;
+        out[42] = 8u;
+      }
     } else {
       const uint8_t inCodeBits = uint8_t((voice >> 8) & 0x03u);
       const uint8_t inCoding = inCodeBits == 1u ? 0x00u : inCodeBits == 2u ? 0x01u : 0x04u;
@@ -210,8 +241,8 @@ struct ErhaiBtHciShim {
       const uint16_t inSampleBits = (voice & 0x0020u) ? 16u : 8u;
       const uint8_t inMsbPos = uint8_t((voice >> 2) & 0x07u);
       if (inCoding == 0x04u && inSampleBits == 16u) {
-        inBw = txBw * 2u;
-        outBw = rxBw * 2u;
+        if (txBw <= 0x7fffffffu) inBw = txBw * 2u;
+        if (rxBw <= 0x7fffffffu) outBw = rxBw * 2u;
       }
       out[30] = inCoding;
       out[35] = inCoding;
@@ -340,7 +371,7 @@ struct ErhaiBtHciShim {
 
   void onLeRemoteFeatures(const uint8_t *m)
   {
-    if (!enableLeReadyEvents || m[1] != 0x00u) return;
+    if (!enableLeReadyEvents || !synthesizeLeReadyEvents || m[1] != 0x00u) return;
     const uint16_t handle = uint16_t(m[2]) | (uint16_t(m[3] & 0x0fu) << 8);
     const int idx = findLeHandle(handle);
     if (idx < 0) return;
@@ -372,7 +403,7 @@ struct ErhaiBtHciShim {
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
   // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
   // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
-  static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr)
+  static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr, int nextByte = -1)
   {
     if (f.pos == 0) {
       f.hdr[0] = b;
@@ -399,6 +430,7 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x02u && f.pos == 4) {
       f.total = 5u + (size_t(f.hdr[3]) | (size_t(b) << 8));
       if (f.total > kMaxRxFrameBytes) {
+        if (self) ++self->rxOversizedResets;
         f.pos = 0;
         f.total = 0;
         return b;
@@ -406,6 +438,7 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x05u && f.pos == 4) {
       f.total = 5u + ((size_t(f.hdr[3]) | (size_t(b) << 8)) & 0x3fffu);
       if (f.total > kMaxRxFrameBytes) {
+        if (self) ++self->rxOversizedResets;
         f.pos = 0;
         f.total = 0;
         return b;
@@ -445,7 +478,7 @@ struct ErhaiBtHciShim {
     }
 
     if (f.hdr[0] == 0x04u && f.hdr[1] == 0x0fu && f.hdr[2] == 0x04u) {
-      if (f.pos == 5u) {
+      if (f.pos == 5u && nextByte == 0x04) {
         if (b == 0x3du && f.mapScoSetupStatus > 0u) {
           b = 0x28u;
           f.mappedScoStatus = 1u;
@@ -507,15 +540,26 @@ struct ErhaiBtHciShim {
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
-        tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
+        const uint8_t cur = p[totalAccepted + i];
+        if (trial.hdr[0] == 0x04u && trial.hdr[1] == 0x0fu && trial.hdr[2] == 0x04u && trial.pos == 5u &&
+            (trial.mapScoSetupStatus > 0u || trial.mapScoAcceptStatus > 0u) && (cur == 0x3du || cur == 0x3eu) &&
+            i + 1u >= limit) {
+          chunk = i;
+          break;
+        }
+        const int nextB = (i + 1u < limit) ? int(p[totalAccepted + i + 1u]) : -1;
+        tmp[i] = filterRxByte(trial, cur, nullptr, nextB);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0)) {
           chunk = i + 1u;
           break;
         }
       }
+      if (!chunk) break;
       const size_t took = deliver(tmp, chunk);
-      for (size_t i = 0; i < took; ++i)
-        (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
+      for (size_t i = 0; i < took; ++i) {
+        const int nextB = (totalAccepted + i + 1u < n) ? int(p[totalAccepted + i + 1u]) : -1;
+        (void)filterRxByte(rxFramer, p[totalAccepted + i], this, nextB);
+      }
       totalAccepted += took;
       if (took < chunk) break;
     }
@@ -660,6 +704,7 @@ struct ErhaiBtHciShim {
         if (txHave < hdr) return 0;
         txNeed = frameTotal(txBuf);
         if (!txNeed || txNeed > kTxBufBytes) {
+          ++txOversizedDropped;
           txDiscard = txNeed > txHave ? (txNeed - txHave) : 0;
           txHave = 0;
           txNeed = 0;
@@ -700,6 +745,7 @@ struct ErhaiBtHciShim {
           ++leAclPbFixed;
         }
       } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+        ++scoTxDropped;
         txHave = 0;
         txNeed = 0;
         continue;

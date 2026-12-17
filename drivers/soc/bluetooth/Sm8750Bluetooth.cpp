@@ -23,12 +23,10 @@
 // pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put). Below sm8750-bt=2 the radio is never powered. From level
 // 2 the driver joins the power tree (package/include/PianoPowerContract.h): system sleep takes the radio down the same way and the
 // wake brings it back to the same level.
-// Other arguments: sm8750-bt-delay=S (wait first; 30 by default at level 2 and up when piano-wifi runs in the same boot, whose SPMI
-// reads must not overlap ours), sm8750-bt-se=0, sm8750-bt-smmu=0, sm8750-bt-hwcg=1, sm8750-bt-spmi=0|1 (the survey's; levels 2 and up
-// read BT_EN regardless), sm8750-bt-baud=B (the operating speed, default 3200000; 115200 stays at the initial one), sm8750-bt-peri=0
-// (no WCN7860 peripheral baud frame), sm8750-bt-ibs=1 (keep the NVM's in-band sleep bit), sm8750-bt-reset0=0 (no HCI_Reset before
-// the version), sm8750-bt-loop=0 (no loopback self test), sm8750-bt-release=0 (never withdraw a rail enable), sm8750-bt-blind=1 (vote a
-// rail whose PMIC state could not be read), sm8750-bt-addr=0 (keep the NVM's default address), sm8750-bt-stop=N (return after step N).
+// Other arguments: sm8750-bt-delay=S (default 5 s when piano-wifi>=2, 2 s otherwise at level>=2), sm8750-bt-se=0, sm8750-bt-smmu=0,
+// sm8750-bt-hwcg=1, sm8750-bt-spmi=0|1 (levels 2 and up read BT_EN regardless), sm8750-bt-baud=B (default 3200000),
+// sm8750-bt-peri=0|1, sm8750-bt-ibs=0|1 (Tag 27 SIBS + runtime IBS), sm8750-bt-reset0=0, sm8750-bt-loop=0, sm8750-bt-addr=0|1,
+// sm8750-bt-stop=N, sm8750-bt-sco-mode=1|0 (1 hardware mSBC<->PCM, 0 transparent), sm8750-bt-synth-le-ready=1|0.
 // Level 5: sm8750-bt-lemask=1 ORs LE Data Length Change and LE PHY Update Complete into the host's LE Set Event Mask
 // (bluetoothd's type-zero mask lacks both, and its LE link-ready state machine waits for them); machdep.sm8750_bt_lemask updates it.
 #include <IOKit/IOService.h>
@@ -81,7 +79,7 @@ namespace {
 
 struct Args {
   uint32_t level, delay, se, smmu, hwcg, spmi;
-  uint32_t baud, peri, patchCfg, ibs, reset0, loop, release, blind, addr, stop;
+  uint32_t baud, peri, patchCfg, ibs, reset0, loop, release, blind, addr, stop, scoMode, synthLeReady;
   bool spmiDefaulted, delayDefaulted;
 };
 Args gArgs;
@@ -98,33 +96,39 @@ void readArgs()
   gArgs.level = bootArg("sm8750-bt", 0);
   uint32_t v = 0;
   gArgs.delayDefaulted = !PE_parse_boot_argn("sm8750-bt-delay", &v, sizeof v);
-  // PianoWifi's level 1 PMIC survey and level 2 read the same peripherals over the observer channel without a PMU lock yet;
-  // at level 2 and up, by default, wait before starting.
-  gArgs.delay = gArgs.delayDefaulted ? (gArgs.level >= 2 ? 5 : 0) : v;
+  const bool wifiActive = bootArg("piano-wifi", 0) >= 2;
+  gArgs.delay = gArgs.delayDefaulted ? (gArgs.level >= 2 ? (wifiActive ? 5u : 2u) : 0u) : v;
   if (gArgs.delay > 600) gArgs.delay = 600;
   gArgs.se = bootArg("sm8750-bt-se", 1);
   gArgs.smmu = bootArg("sm8750-bt-smmu", 1);
   gArgs.hwcg = bootArg("sm8750-bt-hwcg", 0);
-  const bool wifiReadsBtEn = bootArg("piano-wifi-spmi", 0) != 0 || bootArg("piano-wifi", 0) >= 2;
+  const bool wifiReadsBtEn = bootArg("piano-wifi-spmi", 0) != 0 || wifiActive;
   gArgs.spmiDefaulted = !PE_parse_boot_argn("sm8750-bt-spmi", &v, sizeof v);
   gArgs.spmi = gArgs.spmiDefaulted ? (wifiReadsBtEn && gArgs.level < 2 ? 0 : 1) : v;
-  gArgs.baud = bootArg("sm8750-bt-baud", kOperBaud);
-  if (baudCode(gArgs.baud) < 0 || baudCode(gArgs.baud) > kBaudCodeMax) gArgs.baud = kOperBaud;
+  uint32_t baudVal = kOperBaud;
+  const bool baudSet = PE_parse_boot_argn("sm8750-bt-baud", &baudVal, sizeof baudVal);
+  gArgs.baud = baudSet && baudCode(baudVal) >= 0 && baudCode(baudVal) <= kBaudCodeMax ? baudVal : kOperBaud;
   gArgs.peri = bootArg("sm8750-bt-peri", 0);
   gArgs.patchCfg = bootArg("sm8750-bt-patchcfg", 1);
-  gArgs.ibs = bootArg("sm8750-bt-ibs", 0);
+  uint32_t ibsVal = 0;
+  const bool ibsSet = PE_parse_boot_argn("sm8750-bt-ibs", &ibsVal, sizeof ibsVal);
+  gArgs.ibs = ibsSet ? ibsVal : 0;
   gArgs.reset0 = bootArg("sm8750-bt-reset0", 1);
   gArgs.loop = bootArg("sm8750-bt-loop", 1);
   gArgs.release = 0; // APPS DRV-2 shares rail votes with consumers outside WCN PMU.
   gArgs.blind = 0;   // Shared rail changes require a valid PMIC reading.
-  gArgs.addr = bootArg("sm8750-bt-addr", 1);
+  uint32_t addrVal = 1;
+  const bool addrSet = PE_parse_boot_argn("sm8750-bt-addr", &addrVal, sizeof addrVal);
+  gArgs.addr = addrSet ? addrVal : 1;
   gArgs.stop = bootArg("sm8750-bt-stop", 0);
+  gArgs.scoMode = bootArg("sm8750-bt-sco-mode", 1) ? 1u : 0u;
+  gArgs.synthLeReady = bootArg("sm8750-bt-synth-le-ready", 1) ? 1u : 0u;
   if (gArgs.level == 5) {
     // /dev/cu.BLTH presents an initialized H4 stream; runtime Qualcomm IBS bytes are
     // handled and stripped before forwarding frames to the POSIX TTY client.
-    gArgs.baud = kOperBaud;
-    gArgs.ibs = 0;
-    gArgs.addr = 1;
+    if (!baudSet) gArgs.baud = kOperBaud;
+    if (!ibsSet) gArgs.ibs = 0;
+    if (!addrSet) gArgs.addr = 1;
   }
 }
 
@@ -829,6 +833,16 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
     note("level 4: done: the controller is set up at %u bit/s", r.baud);
 }
 
+void formatHex(const uint8_t *buf, size_t n, size_t maxBytes, char *out, size_t cap)
+{
+  if (!cap) return;
+  out[0] = '\0';
+  size_t pos = 0;
+  const size_t limit = n < maxBytes ? n : maxBytes;
+  for (size_t i = 0; i < limit && pos + 3 < cap; ++i)
+    pos += size_t(snprintf(out + pos, cap - pos, "%s%02x", i ? " " : "", buf[i]));
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
@@ -853,7 +867,7 @@ class Sm8750Bluetooth : public IOService {
   IOLock *fLock = nullptr;
   bool fWant = false, fSuspended = false, fUartSuspended = false, fJoined = false, fStopping = false, fThreadRunning = false;
   unsigned fRuns = 0;
-  bool fTransport = false, fPowerRequest = false;
+  bool fTransport = false, fPowerRequest = false, fPowerOffRequest = false;
   int fBootError = EAGAIN;
   IOService *fRadio = nullptr;
   uint64_t fNextStats = 0;
@@ -878,7 +892,7 @@ class Sm8750Bluetooth : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void systemWillShutdown(IOOptionBits specifier) override;
   void quiesce(const char *why);
-  void tearDownRadio(int err);
+  void tearDownRadio(int err, int powerResult = -1);
 };
 
 OSDefineMetaClassAndStructors(Sm8750Bluetooth, IOService)
@@ -898,8 +912,8 @@ bool Sm8750Bluetooth::start(IOService *provider)
                         bootArg("sm8750-bt-wait-baseline", 0) == 1;
   qbt_bt_lemask = bootArg("sm8750-bt-lemask", 1) == 1 ? 1 : 0;
   if (gArgs.level == 5) {
-    note("bt-lemask1: sm8750-bt-lemask=%u (machdep.sm8750_bt_lemask changes it for the next LE Set Event Mask)",
-         qbt_bt_lemask);
+    note("bt-lemask1: sm8750-bt-lemask=%u sm8750-bt-sco-mode=%u (1=hw mSBC<->PCM over HCI, 0=transparent)",
+         qbt_bt_lemask, gArgs.scoMode);
   }
   if (qbt_bt_trace_enabled) {
     thread_t sampler = nullptr;
@@ -1038,9 +1052,17 @@ void Sm8750Bluetooth::transportWake(void *context)
 int Sm8750Bluetooth::transportPower(void *context, bool enabled)
 {
   Sm8750Bluetooth *self = static_cast<Sm8750Bluetooth *>(context);
-  if (!enabled) return ENOTSUP;
   IOLockLock(self->fLock);
   if (self->fSuspended) { IOLockUnlock(self->fLock); return ENETDOWN; }
+  if (!enabled) {
+    self->fWant = false;
+    self->fPowerRequest = false;
+    self->fPowerOffRequest = true;
+    self->fUartIrq.kick();
+    IOLockUnlock(self->fLock);
+    return 0;
+  }
+  self->fPowerOffRequest = false;
   // Re-run hardware bring-up when a previous bring-up or runtime TX failure left the controller down.
   if ((!gB.up || self->fBootError) && self->fBootError != EAGAIN) {
     self->fWant = true;
@@ -1232,15 +1254,16 @@ void Sm8750Bluetooth::wakePeerForTx(Port &p)
     else
       IOSleep(1);
   }
+  const uint32_t ios = detail::seRd(p, kGeniIos);
   const bool gotAck = !fIbs.waitingAck || !fIbs.peerAsleep;
   if (fIbsLogs < 8 || (!gotAck && fIbsLogs < 16)) {
     ++fIbsLogs;
     note("bt-ibs: tx WAKE_IND wait=%llums gotAck=%u ios=%08x (sleep=%llu wake=%llu ackRx=%llu txW=%llu)",
-         (unsigned long long)((nowUs() - t0) / 1000), gotAck ? 1u : 0u, detail::seRd(p, kGeniIos),
+         (unsigned long long)((nowUs() - t0) / 1000), gotAck ? 1u : 0u, ios,
          fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent);
   }
   fIbs.waitingAck = false;
-  if (gotAck) fIbs.peerAsleep = false;
+  if (gotAck || (ios & kIosCts) == 0) fIbs.peerAsleep = false;
 }
 
 void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
@@ -1260,6 +1283,9 @@ void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
   setProperty("sm8750-bt-lemask", (unsigned long long)qbt_bt_lemask, 32);
   setProperty("sm8750-bt-vsc-count", fShim->vscCount, 64);
   setProperty("sm8750-bt-h4-le-pb-fixed", fShim->leAclPbFixed, 64);
+  setProperty("sm8750-bt-h4-sco-dropped", fShim->scoTxDropped, 64);
+  setProperty("sm8750-bt-h4-tx-oversized", fShim->txOversizedDropped, 64);
+  setProperty("sm8750-bt-h4-le-evictions", fShim->leHandleEvictions, 64);
   fUartIrq.publish(this);
   setProperty("sm8750-bt-h4-backpressure", p.backpressurePolls, 64);
   const auto &framing = fRxDecoder.stats();
@@ -1268,11 +1294,11 @@ void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
   setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
   note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu "
        "retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu "
-       "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu",
+       "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu(drop=%llu)",
        p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports,
        (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts, framing.resyncs, framing.oversized,
        framing.ibs, fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent, fIbs.wakeAcksSent,
-       fScoTxPackets, fScoRxPackets);
+       fScoTxPackets, fScoRxPackets, fShim->scoTxDropped);
 }
 
 void Sm8750Bluetooth::pump()
@@ -1292,6 +1318,8 @@ void Sm8750Bluetooth::pump()
   };
   const bool lemask = qbt_bt_lemask == 1;
   fShim->enableLeReadyEvents = lemask;
+  fShim->synthesizeLeReadyEvents = (gArgs.synthLeReady != 0);
+  fShim->hwMsbcOverHci = (gArgs.scoMode != 0);
   flushRx(p);
   (void)portPoll(p);
   traceRx();
@@ -1302,6 +1330,7 @@ void Sm8750Bluetooth::pump()
     size_t budget = QBT_TTY_FIFO_BYTES;
     while (budget > 0) {
       drainShimRx();
+      const uint64_t scoDropsBefore = fShim->scoTxDropped;
       const int action = fShim->pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
         const uint32_t cap = max < budget ? max : uint32_t(budget);
         if (!cap) return 0;
@@ -1309,6 +1338,10 @@ void Sm8750Bluetooth::pump()
         budget -= got;
         return got;
       });
+      if (fShim->scoTxDropped != scoDropsBefore && ++fScoLogs <= 32) {
+        note("bt-sco: dropped %llu TX SCO frame(s) (scoMtu=%u totalDrops=%llu)",
+             fShim->scoTxDropped - scoDropsBefore, fShim->scoMtu, fShim->scoTxDropped);
+      }
       if (!action) break;
       if (action == 2) {
         drainShimRx();
@@ -1347,6 +1380,7 @@ void Sm8750Bluetooth::pump()
       // Bounded 1000 ms per-frame GENI UART TX deadline (BtBringup.h portSend).
       const int rc = portSend(p, fShim->txBuf, n, 1000);
       fShim->consumeForwarded();
+      if (!rc) fIbs.peerAsleep = false;
       if (qbt_bt_trace_enabled && !fFirstTx && !rc) {
         fFirstTx = true;
         note("bt-reset-phase: runtime UART first TX bytes=%u", n);
@@ -1367,10 +1401,7 @@ void Sm8750Bluetooth::pump()
              fScoTxPackets, fScoRxPackets);
         if (p.rawHave > 0) {
           char hex[64];
-          size_t pos = 0;
-          const size_t dumpN = p.rawHave < 16 ? p.rawHave : 16;
-          for (size_t i = 0; i < dumpN && pos + 3 < sizeof(hex); ++i)
-            pos += size_t(snprintf(hex + pos, sizeof(hex) - pos, "%s%02x", i ? " " : "", gStream[i]));
+          formatHex(gStream, p.rawHave, 16, hex, sizeof(hex));
           note("bt-path1: H4 TX failed rxHead(%lu): %s", (unsigned long)p.rawHave, hex);
         }
         fUartIrq.mask(true);
@@ -1600,7 +1631,8 @@ void Sm8750Bluetooth::run()
   IOLockLock(fLock);
   fWant = !fSuspended && !fStopping;
   for (;;) {
-    while (!fStopping && (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError)))) {
+    while (!fStopping &&
+           (fSuspended || (!fWant && !fPowerRequest && !fPowerOffRequest && (!fTransport || fBootError)))) {
       if (fTransport && !qbt_transport_active()) {
         if (fSessionActive) {
           fShim->resetSession();
@@ -1611,6 +1643,11 @@ void Sm8750Bluetooth::run()
       IOLockSleep(fLock, &fWant, THREAD_UNINT);
     }
     if (fStopping) break;
+    if (fPowerOffRequest) {
+      fPowerOffRequest = false;
+      tearDownRadio(ENETDOWN, 0);
+      continue;
+    }
     if (fWant) {
       fWant = false;
       fPowerRequest = false;
@@ -1631,14 +1668,14 @@ void Sm8750Bluetooth::run()
       pump();
       const bool rxPending = !fBootError && gB.uart.clocked && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
-      const bool idle = !fStopping && !fWant && !fPowerRequest && !fSuspended && !fBootError &&
+      const bool idle = !fStopping && !fWant && !fPowerRequest && !fPowerOffRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
                         !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
                          (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore || gB.port.txBytes != txBytesBefore ||
-                             fStopping || fWant || fPowerRequest || fSuspended ||
+                             fStopping || fWant || fPowerRequest || fPowerOffRequest || fSuspended ||
                              fUartIrq.wake.load() != obs ||
                              (rxNow && gB.port.rawHave < gB.port.rawCap));
     }
@@ -1654,7 +1691,7 @@ void Sm8750Bluetooth::run()
   IOLockUnlock(fLock);
 }
 
-void Sm8750Bluetooth::tearDownRadio(int err)
+void Sm8750Bluetooth::tearDownRadio(int err, int powerResult)
 {
   fUartIrq.mask(true);
   safeOff(gB, gHw, bringupOptions(gArgs.level, false));
@@ -1669,7 +1706,7 @@ void Sm8750Bluetooth::tearDownRadio(int err)
   if (fTransport) {
     fShim->resetController();
     fSessionActive = false;
-    qbt_transport_power_result(false, err, nullptr, kOperBaud);
+    qbt_transport_power_result(false, powerResult >= 0 ? powerResult : err, nullptr, kOperBaud);
     qbt_transport_finish_close();
   }
 }
@@ -1725,7 +1762,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
       fUartSuspended = false;
       const int rc = uartResume(gB, gHw, bringupOptions(4, false));
       if (rc == kBtOk) {
-        fIbs.peerAsleep = true;
+        fIbs.peerAsleep = (gArgs.ibs != 0);
         fIbs.waitingAck = false;
         uint32_t rb = 0;
         (void)fUartIrq.bindAndAttach(gWin[kWinSe].va, rb);

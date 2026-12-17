@@ -27,13 +27,16 @@
 
 1. **`gpio156` eGPIO bit 12 配置**：正确设置 TLMM 输出使能，上电后 `SW_CTRL in 1` 就绪，完成固件与 NVM 下载。
 2. **TTY 主设备号与延迟发布**：[QbtTty.c](QbtTty.c) 使用 `cdevsw_add(-24)` 立即注册 `/dev/cu.BLTH`，[Sm8750Bluetooth.cpp](Sm8750Bluetooth.cpp) 将 `startTransport()` 从 `start()` 推迟至 `run()` 在 `sm8750-bt-delay` 之后发布 `Sm8750BluetoothStack`，避开早期锁竞态。
-3. **Qualcomm IBS 运行时握手与剥离**：`hmtnv20.bin` 在运行时仍会发送 `0xFE` (`SLEEP_IND`) / `0xFD` (`WAKE_IND`)；[HciH4.h](HciH4.h) 的 `QcaIbsState` + `h4ObserveStripIbs()` 与 [Sm8750Bluetooth.cpp](Sm8750Bluetooth.cpp) 负责回发 `0xFC` (`WAKE_ACK`)、TX 前 `0xFD` 唤醒等待，并在转发给 `/dev/cu.BLTH` 前剥离帧间 IBS 字节（保留 HCI 载荷内同值字节）。
+3. **WCN7850 Tag 27 SIBS 位禁用与运行期唤醒/诊断加固**：[QcaCodec.h](QcaCodec.h) 的 `patchNvm()` 按 WCN7850 新 NVM 格式在 `kTagDeepSleep` (Tag 27) `data[1]` bit 0 同步清除 SIBS 使能位（`sibs 01 -> 00`），避免控制器在 `sm8750-bt-ibs=0` 下仍发送 `0xFE` (`SLEEP_IND`) 并拉高 CTS 阻塞 TX；[Sm8750Bluetooth.cpp](Sm8750Bluetooth.cpp) 同时保留 [HciH4.h](HciH4.h) `QcaIbsState` + `h4ObserveStripIbs()` 握手防御，强化 `wakePeerForTx()` 先轮询 RX 再判定休眠状态，并在 `H4 TX failed` 时输出寄存器 `kGeniIos`/`GENI_STATUS`/FIFO 与 `rxHead` 状态（以及 `SCO=tx/rx`、`0x10`/`0x0f`/`0xff` 错误事件）。
+4. **蓝牙耳机 HFP/eSCO 宽带麦克风修复（`0x0428`/`0x0429` -> `0x043d`/`0x043e` 片上 mSBC ↔ Linear PCM over HCI）**：[ErhaiBtHciShim.h](ErhaiBtHciShim.h) 将 macOS 发出的传统 `Setup/Accept_Synchronous_Connection`（`0x0428`/`0x0429`）翻译为 `Enhanced_Setup/Accept_Synchronous_Connection`（`0x043d`/`0x043e`）以强制走 UART HCI 数据路径（`Input/Output_Data_Path = 0x00`）替代默认音频 offload；针对 macOS `voice=0x0063`（主机 16-bit 2 补码 Linear PCM + 空中 WBS/mSBC）默认开启 WCN7850 片上硬件 `mSBC (0x05)` ↔ `Linear PCM (0x04, 32000 B/s)` 转换（同时保留 `forceHciScoPath` 的 Linear PCM 格式字段），并将控制器返回的 `Command Status` 精确还原为 `0x0428`/`0x0429`。
+5. **审查与 Code Style 收尾**：在 [ErhaiBtHciShim.h](ErhaiBtHciShim.h) 中新增 `Command Status` 1 字节前瞻匹配（防止并发返回 `0x203d`/`0x203e` 被误改写，并已在 [tests/hci_shim.cpp](tests/hci_shim.cpp) 加入跨包拆包单测）、收紧 `hwMsbcOverHci` 的 `voice` 位域掩码并保留 `inMsbPos` 与 `txBw`/`rxBw` 防溢出；在 [Sm8750Bluetooth.cpp](Sm8750Bluetooth.cpp) 中修正休眠唤醒 `uartResume` 路径在 `sm8750-bt-ibs=0` 下误置 `fIbs.peerAsleep=true` 的隐患并归一化 `sm8750-bt-sco-mode`；全部 9 项主机单测与持久化 KC（`9b3f2399...`，0 警告）均已验证通过。
 
 ## 启动参数
 
 - `sm8750-bt=N`：`0` 禁用、`1` 只读勘测、`2` 上电与电源轨、`3` UART 环回、`4` 固件下载自检、`5` 完整发布到 macOS `IOBluetoothFamily`（需完整功能时设为 `5`）。
 - `sm8750-bt-delay=S`：进入 `run()` 后等待 `S` 秒再初始化硬件并发布蓝牙栈（实机验证使用 `10`）。
 - `sm8750-bt-lemask=0|1`：是否在 HCI LE Set Event Mask 中并入 Data Length Change 与 PHY Update Complete（默认 `1`，也可通过 `sysctl machdep.sm8750_bt_lemask` 动态切换）。
+- `sm8750-bt-sco-mode=1|0`：对 `voice=0x0063` 是否启用片上硬件 `mSBC (0x05)` ↔ `16-bit Linear PCM (0x04)` over HCI 转换（默认 `1`；设为 `0` 退回透明透传 `0x03`）。
 
 ## 测试与构建
 
