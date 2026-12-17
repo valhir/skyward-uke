@@ -1,0 +1,1356 @@
+From ac818f6e22b18d7d4374dce08f7c58958791a8a9 Mon Sep 17 00:00:00 2001
+From: dawalishi821 <2909634071@qq.com>
+Date: Thu, 17 Dec 2026 15:06:26 +0800
+Subject: [PATCH] wave53-heap-layout-fast-r3d-and-p3-dedup baseline
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 290 +++++++----
+ rust/metal-plan/src/batch_builder.rs          | 340 ++++++++++++-
+ rust/metal-plan/src/resource.rs               |  56 ++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 474 +++++++++++++-----
+ 4 files changed, 929 insertions(+), 231 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 654dabe..8fa5a5b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10118,6 +10118,23 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
+ }
+ 
++struct NMV2HeapLayoutCacheEntry {
++    uint64_t width;
++    uint64_t height;
++    uint64_t totalBytes;
++    uint64_t align;
++    uint32_t chipId;
++    uint32_t mtlPixelFormat;
++    uint32_t usage;
++    uint32_t pitch;
++    uint32_t layerSizeBytes;
++    uint16_t nmFmt;
++    uint16_t layout;
++    uint16_t texType;
++    uint16_t storageMode;
++    uint8_t valid;
++};
++
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+ @public
+     NMV2Lock _lock;
+@@ -10132,6 +10149,9 @@ @interface NMV2Heap : NMV2Object <MTLHeap> {
+     uint64_t _purgedAllocBytes;
+     std::atomic<uint64_t> _purgeGen;
+     BOOL _backingPurged;
++    os_unfair_lock _layoutCacheLock;
++    NMV2HeapLayoutCacheEntry _layoutCache[8];
++    uint8_t _layoutCacheNext;
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_allocateOffset:(uint64_t *)outOffset
+@@ -16322,109 +16342,184 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         return nil;
+     };
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+-    if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return failNil();
+-    const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
++    if (!dev || !desc || _res.token_id == 0) return failNil();
++    const NSUInteger descW = desc.width;
++    const NSUInteger descH = desc.height;
++    if (descW == 0 || descH == 0) return failNil();
++    const NSUInteger rawSampleCount = desc.sampleCount;
++    const NSUInteger reqSampleCount = rawSampleCount ? rawSampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return failNil();
++    const MTLPixelFormat descMtlFmt = desc.pixelFormat;
++    const MTLTextureType descTexType = desc.textureType;
++    const NSUInteger rawMips = desc.mipmapLevelCount;
++    const NSUInteger mips = rawMips ? rawMips : 1;
++    const BOOL is3D = (descTexType == MTLTextureType3D);
++    const NSUInteger rawArr = desc.arrayLength;
++    const NSUInteger arr = rawArr ? rawArr : 1;
++    const NSUInteger slices = is3D
++        ? (desc.depth ? desc.depth : 1)
++        : (arr * ((descTexType == MTLTextureTypeCube || descTexType == MTLTextureTypeCubeArray) ? 6u : 1u));
++    const MTLTextureUsage descUsage = desc.usage;
++    const MTLStorageMode descStorageMode = desc.storageMode;
++
+     const uint32_t chipId = nm_v2_device_chip_id(_device, _backendBox);
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, chipId);
+-    const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return failNil();
+-    const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+-    const BOOL is3D = (desc.textureType == MTLTextureType3D);
+-    const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+-    const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+-
++    uint16_t fmt = NM_FMT_NONE;
++    BOOL isDepthStencil = NO;
+     uint16_t layout = NM_LAYOUT_LINEAR;
+     uint32_t pitch = 0;
+     uint32_t layerSizeBytes = 0;
+     uint64_t totalBytes = 0;
+     uint64_t align = 256ULL;
+-    NmV2LinearMipLayout mipLayout{};
++    NmV2LinearMipLayout mipLayout;
+     BOOL hasMip = NO;
+ 
++    const BOOL layoutCacheEligible =
++        (sampleCount == 1 && !is3D && mips == 1 && slices == 1 &&
++         descW <= UINT32_MAX && descH <= UINT32_MAX &&
++         (uint64_t)descMtlFmt <= UINT32_MAX && (uint64_t)descUsage <= UINT32_MAX);
++
+     const uint64_t tLay0 = wsT ? mach_absolute_time() : 0ULL;
+-    const BOOL layoutOk = ([&]() -> BOOL {
+-        NmA740Ubwc4Layout preUbwc{};
+-        NmA740Tiled63Layout preTiled{};
+-        const uint16_t heapColorLayout = isDepthStencil
+-            ? NM_LAYOUT_LINEAR
+-            : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId,
+-                                               &preUbwc, &preTiled);
+-
+-        if (is3D && mips > 1) {
+-            if (isDepthStencil || sampleCount > 1 ||
+-                !nm_v2_compute_3d_linear_mip_layout(desc, fmt, mips, &mipLayout)) {
+-                if (nm_v2_diag_sky_enabled()) {
+-                    nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (3d_mips) fmt=%u %lux%lux%lu mips=%lu",
+-                                    (unsigned)fmt, (unsigned long)desc.width, (unsigned long)desc.height,
+-                                    (unsigned long)desc.depth, (unsigned long)mips);
+-                }
+-                return NO;
+-            }
+-            pitch = mipLayout.level_pitch[0];
+-            layerSizeBytes = mipLayout.layer_size_bytes;
+-            totalBytes = mipLayout.total_bo_bytes;
+-            align = 4096ULL;
+-            hasMip = YES;
+-        } else if (isDepthStencil) {
+-            if (mips > 1 || is3D) return NO;
+-            NmA740Tiled63Layout tiled{};
+-            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-                return NO;
+-            }
+-            layout = NM_LAYOUT_TILED_6_3;
+-            pitch = tiled.pixel_pitch;
+-            layerSizeBytes = tiled.layer_size;
+-            totalBytes = tiled.total_bo_bytes;
+-            align = 4096ULL;
+-        } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+-            layout = NM_LAYOUT_UBWC_4;
+-            pitch = preUbwc.pixel_pitch;
+-            layerSizeBytes = (uint32_t)preUbwc.total_bo_bytes;
+-            totalBytes = preUbwc.total_bo_bytes;
+-            align = 4096ULL;
+-        } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+-            layout = NM_LAYOUT_TILED_6_3;
+-            pitch = preTiled.pixel_pitch;
+-            layerSizeBytes = preTiled.layer_size;
+-            totalBytes = preTiled.total_bo_bytes;
+-            align = 4096ULL;
+-        } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
+-            if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                                (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
+-                return NO;
++    BOOL cacheHit = NO;
++    if (layoutCacheEligible) {
++        os_unfair_lock_lock(&_layoutCacheLock);
++        for (uint32_t ci = 0; ci < 8u; ++ci) {
++            const NMV2HeapLayoutCacheEntry &ce = _layoutCache[ci];
++            if (ce.valid &&
++                ce.chipId == chipId &&
++                ce.width == (uint64_t)descW &&
++                ce.height == (uint64_t)descH &&
++                ce.mtlPixelFormat == (uint32_t)descMtlFmt &&
++                ce.usage == (uint32_t)descUsage &&
++                ce.texType == (uint16_t)descTexType &&
++                ce.storageMode == (uint16_t)descStorageMode) {
++                fmt = ce.nmFmt;
++                layout = ce.layout;
++                pitch = ce.pitch;
++                layerSizeBytes = ce.layerSizeBytes;
++                totalBytes = ce.totalBytes;
++                align = ce.align;
++                cacheHit = YES;
++                break;
+             }
+-            pitch = mipLayout.level_pitch[0];
+-            layerSizeBytes = mipLayout.layer_size_bytes;
+-            totalBytes = mipLayout.total_bo_bytes;
+-            align = 4096ULL;
+-            hasMip = YES;
+-        } else {
+-            if (sampleCount > 1 && mips > 1) return NO;
+-            const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
+-            const uint32_t alignedW = isBc ? (uint32_t)desc.width : (((uint32_t)desc.width + 15u) & ~15u);
+-            const uint32_t bh = nm_v2_block_height(fmt);
+-            const uint32_t rawRows = ((uint32_t)desc.height + bh - 1u) / bh;
+-            const uint32_t alignedRows = isBc ? ((rawRows + 3u) & ~3u) : (uint32_t)nm_v2_linear_alloc_height(desc, sampleCount);
+-            pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
+-            if (pitch == 0 || alignedRows == 0 || (uint64_t)alignedRows > (UINT64_MAX / (uint64_t)pitch)) return NO;
+-            const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedRows;
+-            if (slices > 1) {
+-                const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
+-                if (sliceStride == 0 || sliceStride > UINT32_MAX || slices > (NSUInteger)(UINT64_MAX / sliceStride)) {
++        }
++        os_unfair_lock_unlock(&_layoutCacheLock);
++    }
++
++    BOOL layoutOk = cacheHit;
++    if (!cacheHit) {
++        fmt = nm_v2_map_mtl_pixel_format((uint64_t)descMtlFmt);
++        if (fmt == NM_FMT_NONE) {
++            if (tLay0 != 0ULL) nm_v2_ws_note_htex_lay(tLay0, mach_absolute_time());
++            return failNil();
++        }
++        isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
++        layoutOk = ([&]() -> BOOL {
++            NmA740Ubwc4Layout preUbwc{};
++            NmA740Tiled63Layout preTiled{};
++            const uint16_t heapColorLayout = isDepthStencil
++                ? NM_LAYOUT_LINEAR
++                : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices, chipId,
++                                                   &preUbwc, &preTiled);
++
++            if (is3D && mips > 1) {
++                memset(&mipLayout, 0, sizeof(mipLayout));
++                if (isDepthStencil || sampleCount > 1 ||
++                    !nm_v2_compute_3d_linear_mip_layout(desc, fmt, mips, &mipLayout)) {
++                    if (nm_v2_diag_sky_enabled()) {
++                        nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (3d_mips) fmt=%u %lux%lux%lu mips=%lu",
++                                        (unsigned)fmt, (unsigned long)descW, (unsigned long)descH,
++                                        (unsigned long)desc.depth, (unsigned long)mips);
++                    }
++                    return NO;
++                }
++                pitch = mipLayout.level_pitch[0];
++                layerSizeBytes = mipLayout.layer_size_bytes;
++                totalBytes = mipLayout.total_bo_bytes;
++                align = 4096ULL;
++                hasMip = YES;
++            } else if (isDepthStencil) {
++                if (mips > 1 || is3D) return NO;
++                NmA740Tiled63Layout tiled{};
++                if (nm_a740_compute_tiled63_layout((uint32_t)descW, (uint32_t)descH, fmt,
++                                                   (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++                    return NO;
++                }
++                layout = NM_LAYOUT_TILED_6_3;
++                pitch = tiled.pixel_pitch;
++                layerSizeBytes = tiled.layer_size;
++                totalBytes = tiled.total_bo_bytes;
++                align = 4096ULL;
++            } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
++                layout = NM_LAYOUT_UBWC_4;
++                pitch = preUbwc.pixel_pitch;
++                layerSizeBytes = (uint32_t)preUbwc.total_bo_bytes;
++                totalBytes = preUbwc.total_bo_bytes;
++                align = 4096ULL;
++            } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
++                layout = NM_LAYOUT_TILED_6_3;
++                pitch = preTiled.pixel_pitch;
++                layerSizeBytes = preTiled.layer_size;
++                totalBytes = preTiled.total_bo_bytes;
++                align = 4096ULL;
++            } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
++                memset(&mipLayout, 0, sizeof(mipLayout));
++                if (nm_v2_compute_linear_mip_layout((uint32_t)descW, (uint32_t)descH, fmt,
++                                                    (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
+                     return NO;
+                 }
+-                layerSizeBytes = (uint32_t)sliceStride;
+-                totalBytes = sliceStride * (uint64_t)slices;
++                pitch = mipLayout.level_pitch[0];
++                layerSizeBytes = mipLayout.layer_size_bytes;
++                totalBytes = mipLayout.total_bo_bytes;
+                 align = 4096ULL;
++                hasMip = YES;
+             } else {
+-                totalBytes = (rawSlice + 255ULL) & ~255ULL;
+-                align = 256ULL;
++                if (sampleCount > 1 && mips > 1) return NO;
++                const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
++                const uint32_t alignedW = isBc ? (uint32_t)descW : (((uint32_t)descW + 15u) & ~15u);
++                const uint32_t bh = nm_v2_block_height(fmt);
++                const uint32_t rawRows = ((uint32_t)descH + bh - 1u) / bh;
++                const uint32_t alignedRows = isBc ? ((rawRows + 3u) & ~3u) : (uint32_t)nm_v2_linear_alloc_height(desc, sampleCount);
++                pitch = nm_v2_required_linear_bytes_per_row_msaa(fmt, alignedW, (uint32_t)sampleCount);
++                if (pitch == 0 || alignedRows == 0 || (uint64_t)alignedRows > (UINT64_MAX / (uint64_t)pitch)) return NO;
++                const uint64_t rawSlice = (uint64_t)pitch * (uint64_t)alignedRows;
++                if (slices > 1) {
++                    const uint64_t sliceStride = (rawSlice + 4095ULL) & ~4095ULL;
++                    if (sliceStride == 0 || sliceStride > UINT32_MAX || slices > (NSUInteger)(UINT64_MAX / sliceStride)) {
++                        return NO;
++                    }
++                    layerSizeBytes = (uint32_t)sliceStride;
++                    totalBytes = sliceStride * (uint64_t)slices;
++                    align = 4096ULL;
++                } else {
++                    totalBytes = (rawSlice + 255ULL) & ~255ULL;
++                    align = 256ULL;
++                }
+             }
++            return YES;
++        })();
++        if (layoutCacheEligible && layoutOk && !hasMip && !isDepthStencil) {
++            os_unfair_lock_lock(&_layoutCacheLock);
++            const uint8_t slot = (uint8_t)(_layoutCacheNext & 7u);
++            _layoutCacheNext = (uint8_t)((_layoutCacheNext + 1u) & 7u);
++            NMV2HeapLayoutCacheEntry &ce = _layoutCache[slot];
++            ce.width = (uint64_t)descW;
++            ce.height = (uint64_t)descH;
++            ce.totalBytes = totalBytes;
++            ce.align = align;
++            ce.chipId = chipId;
++            ce.mtlPixelFormat = (uint32_t)descMtlFmt;
++            ce.usage = (uint32_t)descUsage;
++            ce.pitch = pitch;
++            ce.layerSizeBytes = layerSizeBytes;
++            ce.nmFmt = fmt;
++            ce.layout = layout;
++            ce.texType = (uint16_t)descTexType;
++            ce.storageMode = (uint16_t)descStorageMode;
++            ce.valid = 1u;
++            os_unfair_lock_unlock(&_layoutCacheLock);
+         }
+-        return YES;
+-    })();
++    }
+     if (tLay0 != 0ULL) nm_v2_ws_note_htex_lay(tLay0, mach_absolute_time());
+     if (!layoutOk) return failNil();
+ 
+@@ -16436,8 +16531,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (!gotOff) {
+         if (nm_v2_diag_sky_enabled()) {
+             nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (allocOffset) type=%lu fmt=%u %lux%lux%lu mips=%lu sz=%llu heapSz=%llu",
+-                            (unsigned long)desc.textureType, (unsigned)fmt,
+-                            (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
++                            (unsigned long)descTexType, (unsigned)fmt,
++                            (unsigned long)descW, (unsigned long)descH, (unsigned long)desc.depth,
+                             (unsigned long)mips, (unsigned long long)totalBytes, (unsigned long long)_res.size_bytes);
+         }
+         return failNil();
+@@ -16447,14 +16542,14 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     const int32_t ffiRc = nm_v2_resource_alloc_in_heap(
+         dev, _res.token_id, _res.token_generation, _res.token_kind, _res.token_flags,
+         NM_RES_TEXTURE_2D, off, totalBytes, (uint32_t)align, fmt, layout,
+-        (uint32_t)desc.width, (uint32_t)desc.height, pitch, &info);
++        (uint32_t)descW, (uint32_t)descH, pitch, &info);
+     if (tFfi0 != 0ULL) nm_v2_ws_note_htex_ffi(tFfi0, mach_absolute_time());
+     if (ffiRc != NM_V2_OK) {
+         [self _reclaimAliasableRangeOffset:off size:totalBytes];
+         if (nm_v2_diag_sky_enabled()) {
+             nm_v2_diag_logf("SKY-DIAG heap.newTex NIL (ffi_alloc_in_heap) type=%lu fmt=%u %lux%lux%lu mips=%lu off=%llu sz=%llu",
+-                            (unsigned long)desc.textureType, (unsigned)fmt,
+-                            (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth,
++                            (unsigned long)descTexType, (unsigned)fmt,
++                            (unsigned long)descW, (unsigned long)descH, (unsigned long)desc.depth,
+                             (unsigned long)mips, (unsigned long long)off, (unsigned long long)totalBytes);
+         }
+         return failNil();
+@@ -16475,11 +16570,19 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     tex->_bytesPerRow = pitch;
+     tex->_bytesPerImage = layerSizeBytes ? (NSUInteger)layerSizeBytes : (NSUInteger)totalBytes;
+     tex->_layerSizeBytes = layerSizeBytes;
+-    tex->_mipLayout = mipLayout;
++    if (hasMip) {
++        tex->_mipLayout = mipLayout;
++    }
+     tex->_hasMipLayout = hasMip;
+     tex->_nmPixelFormat = fmt;
+     tex->_layout = layout;
+     tex->_hwSampleCount = (uint32_t)sampleCount;
++    tex->_cachedWidth = (uint32_t)descW;
++    tex->_cachedHeight = (uint32_t)descH;
++    tex->_cachedSampleCount = (uint16_t)reqSampleCount;
++    tex->_cachedTexType = (uint16_t)descTexType;
++    tex->_cachedStorageMode = (uint16_t)descStorageMode;
++    tex->_descPodValid = 1u;
+     nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+     if (tObj0 != 0ULL) nm_v2_ws_note_htex_obj(tObj0, mach_absolute_time());
+     if (wsT) nm_v2_ws_note_htex_ok();
+@@ -16502,8 +16605,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                 fprintf(stderr, "[NM-V2] HeapLayout: ubwc=%llu tiled=%llu last=%s %lux%lu fmt=%u usage=0x%lx\n",
+                         (unsigned long long)u, (unsigned long long)t,
+                         (layout == NM_LAYOUT_UBWC_4) ? "UBWC4" : "TILE63",
+-                        (unsigned long)desc.width, (unsigned long)desc.height,
+-                        (unsigned)fmt, (unsigned long)desc.usage);
++                        (unsigned long)descW, (unsigned long)descH,
++                        (unsigned)fmt, (unsigned long)descUsage);
+             }
+         }
+     }
+@@ -37160,6 +37263,7 @@ - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *
+         }
+     }
+     NMV2Heap *heap = [[NMV2Heap alloc] init];
++    heap->_layoutCacheLock = OS_UNFAIR_LOCK_INIT;
+     heap->_device = (id<MTLDevice>)self;
+     heap->_backendBox = st->_backendBox;
+     heap->_res = info;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 789c255..a2f8105 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3807,6 +3807,186 @@ impl CommandPlan {
+                     let mut vis_flag_bit = 0u64;
+                     let mut vis_reloc: Option<(u32, u64, u32)> = None;
+                     if let Some(rp) = desc.map(|i| &arenas.pass_descs[i as usize]) {
++                        let samples = rp.sample_count.max(1);
++                        if !matches!(samples, 1 | 2 | 4) {
++                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                        }
++                        let pass_draws =
++                            pass_draw_counts.get(pass_id as usize).copied().unwrap_or(0);
++                        let pass_hoist_empty = hoist_scan_valid
++                            && pass_hoist_spans
++                                .get(pass_id as usize)
++                                .copied()
++                                .unwrap_or((0, 0))
++                                .1
++                                == 0
++                            && self
++                                .pass_use_resources
++                                .get(&pass_id)
++                                .map_or(true, |v| v.is_empty());
++                        let fast_zero_draw_clear = pass_draws == 0
++                            && samples == 1
++                            && array_len <= 1
++                            && rp.color_attachments.len() == 1
++                            && rp.depth_stencil_attachment.is_none()
++                            && sep_stencil_entry.is_none()
++                            && vis_entry.is_none()
++                            && pass_hoist_empty
++                            && (pass_flags.get(pass_id as usize).copied().unwrap_or(0)
++                                & (PASS_FLAG_SELF_FEEDBACK
++                                    | PASS_FLAG_COLOR_FEEDBACK
++                                    | PASS_FLAG_FB_FETCH_BARRIER
++                                    | PASS_FLAG_MIDPASS_BARRIER
++                                    | PASS_FLAG_UAV_WRITES
++                                    | PASS_FLAG_INDIRECT_DRAW))
++                                == 0
++                            && {
++                                let att = &rp.color_attachments[0];
++                                att.texture.id != 0
++                                    && att.resolve_texture.is_none()
++                                    && att.load_action == LoadAction::Clear
++                                    && att.store_action == StoreAction::Store
++                            };
++                        let mut handled_fast_zero_draw = false;
++                        if fast_zero_draw_clear {
++                            let att = &rp.color_attachments[0];
++                            let ridx = ensure_res(att.texture, &mut resources, res_index_by_id)?;
++                            let rdesc = resources[ridx as usize];
++                            let color_ubwc_layer_size = validate_ubwc_usage(&rdesc, 1)?;
++                            static FAST_R3D_A732_EARLY: std::sync::OnceLock<bool> =
++                                std::sync::OnceLock::new();
++                            let a732_early_ok = *FAST_R3D_A732_EARLY.get_or_init(|| {
++                                let prefer_gmem = matches!(
++                                    std::env::var("NATIVE_METAL_PREFER_GMEM_1X").as_deref(),
++                                    Ok(v) if !v.is_empty() && v != "0"
++                                );
++                                let disable_sysmem = matches!(
++                                    std::env::var("NATIVE_METAL_PREFER_SYSMEM_1X").as_deref(),
++                                    Ok("0")
++                                );
++                                let gmem_clear_ubwc = matches!(
++                                    std::env::var("NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC").as_deref(),
++                                    Ok(v) if !v.is_empty() && v != "0"
++                                );
++                                let disable_r3d_clear = matches!(
++                                    std::env::var("NATIVE_METAL_DISABLE_SYSMEM_R3D_CLEAR").as_deref(),
++                                    Ok(v) if !v.is_empty() && v != "0"
++                                );
++                                !prefer_gmem && !disable_sysmem && !gmem_clear_ubwc && !disable_r3d_clear
++                            });
++                            let sysmem_ok = rp.render_mode == RenderMode::Sysmem
++                                || (self.chip_id == native_metal_schema::ADRENO732_CHIP_ID
++                                    && skip_non_gmem_relocs
++                                    && a732_early_ok
++                                    && allow_gmem_batch
++                                    && rdesc.gpu_addr.va != 0
++                                    && rdesc.pixel_format != PixelFormat::None as u16
++                                    && a732_zero_draw_clear_surface_ok(
++                                        &rdesc,
++                                        rp.render_width,
++                                        rp.render_height,
++                                    ));
++                            if sysmem_ok {
++                                if rdesc.pixel_format != PixelFormat::None as u16
++                                    && rdesc.layout == ImageLayout::Linear as u16
++                                {
++                                    let bpp = bytes_per_pixel(rdesc.pixel_format);
++                                    if bpp == 0 {
++                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                                    }
++                                    if rdesc.gpu_addr.va == 0
++                                        || (rdesc.gpu_addr.va & 63) != 0
++                                        || rdesc.width == 0
++                                        || rdesc.height == 0
++                                        || rdesc.stride_bytes == 0
++                                        || (rdesc.stride_bytes & 63) != 0
++                                    {
++                                        return Err(PlanError::Emit(EmitStatus::InvalidAlignment));
++                                    }
++                                    let min_row = u64::from(rdesc.width).saturating_mul(u64::from(bpp));
++                                    if u64::from(rdesc.stride_bytes) < min_row {
++                                        return Err(PlanError::Emit(EmitStatus::InvalidAlignment));
++                                    }
++                                    let req = u64::from(rdesc.height - 1)
++                                        .saturating_mul(u64::from(rdesc.stride_bytes))
++                                        .saturating_add(min_row);
++                                    if rdesc.gpu_addr.size_bytes < req {
++                                        return Err(PlanError::Emit(EmitStatus::BoundsOverflow));
++                                    }
++                                }
++                                let color_array_pitch = if rdesc.layout
++                                    == native_metal_schema::ImageLayout::Tiled6_3 as u16
++                                {
++                                    validate_tiled63_surface(&rdesc, 1)
++                                        .map(|t| t.layer_size)
++                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
++                                } else if rdesc.layout
++                                    == native_metal_schema::ImageLayout::Ubwc4 as u16
++                                {
++                                    color_ubwc_layer_size
++                                } else {
++                                    rdesc.stride_bytes.saturating_mul(rdesc.height)
++                                };
++                                emit_barrier_if_needed_uche(
++                                    registry,
++                                    res_index_by_id,
++                                    uche_cached_domains,
++                                    hazards,
++                                    &mut commands,
++                                    0,
++                                    false,
++                                    att.texture,
++                                    stage_mask::COLOR_OUTPUT,
++                                    ACCESS_WRITE,
++                                );
++                                let mut pl = NmRenderPassBeginPayload {
++                                    color_count: 1,
++                                    has_depth_stencil: 0,
++                                    render_width: rp.render_width,
++                                    render_height: rp.render_height,
++                                    sample_count: 1,
++                                    render_mode: RenderMode::Sysmem as u32,
++                                    stencil_clear_value: rp.stencil_clear_value,
++                                    reserved: array_len,
++                                    ..NmRenderPassBeginPayload::default()
++                                };
++                                pl.colors[0] = NmRenderPassAttachmentDesc {
++                                    va: rdesc.gpu_addr.va,
++                                    size_bytes: rdesc.gpu_addr.size_bytes,
++                                    width: rdesc.width,
++                                    height: rdesc.height,
++                                    stride_bytes: rdesc.stride_bytes,
++                                    array_pitch_bytes: color_array_pitch,
++                                    pixel_format: rdesc.pixel_format,
++                                    layout: rdesc.layout,
++                                    load_action: LoadAction::Clear as u16,
++                                    store_action: StoreAction::Store as u16,
++                                    clear_value: att.clear_value,
++                                    sample_count: 1,
++                                    flags: 0,
++                                };
++                                att_relocs.push((ridx, rdesc.gpu_addr.va));
++                                telemetry.sysmem_pass_count += 1;
++                                if rdesc.layout == ImageLayout::Ubwc4 as u16 {
++                                    telemetry.ubwc_pass_count += 1;
++                                }
++                                while payload.len() % 8 != 0 {
++                                    payload.push(0);
++                                }
++                                pay_off = payload.len() as u32;
++                                let raw = unsafe {
++                                    core::slice::from_raw_parts(
++                                        (&pl as *const NmRenderPassBeginPayload).cast::<u8>(),
++                                        core::mem::size_of::<NmRenderPassBeginPayload>(),
++                                    )
++                                };
++                                payload.extend_from_slice(raw);
++                                pay_len = raw.len() as u32;
++                                cur_pass_is_gmem = false;
++                                handled_fast_zero_draw = true;
++                            }
++                        }
++                        if !handled_fast_zero_draw {
+                         let mut pl = NmRenderPassBeginPayload {
+                             color_count: rp.color_attachments.len() as u32,
+                             has_depth_stencil: u32::from(rp.depth_stencil_attachment.is_some()),
+@@ -3821,10 +4001,6 @@ impl CommandPlan {
+                         gmem_checks.clear();
+                         resolve_descs.clear();
+                         resolve_atts.clear();
+-                        let samples = rp.sample_count.max(1);
+-                        if !matches!(samples, 1 | 2 | 4) {
+-                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+-                        }
+                         // Determine whether depth/separate-stencil attachments are strictly read-only
+                         // in this pass (never cleared, never depth/stencil-written, never stored back
+                         // to memory, never shader-written). When strictly read-only, record ACCESS_READ
+@@ -5146,6 +5322,7 @@ impl CommandPlan {
+                             pay_len += st_raw.len() as u32;
+                         }
+                         cur_pass_is_gmem = pl.render_mode == RenderMode::Gmem as u32;
++                        }
+                     }
+                     let emit_reloc = !skip_non_gmem_relocs || cur_pass_is_gmem;
+                     let cmd_idx = commands.len() as u32;
+@@ -14733,4 +14910,159 @@ mod occlusion_query_tests {
+         bad_desc.stride_bytes = 1200; // not 64-byte aligned
+         assert!(!a732_zero_draw_clear_surface_ok(&bad_desc, 300, 150));
+     }
++
++    #[test]
++    fn wave53_zero_draw_clear_fastpath_matches_general_payload_and_relocs() {
++        use native_metal_schema::{batch_flags, ADRENO732_CHIP_ID, LoadAction, RenderMode, StoreAction};
++
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let ubwc = crate::layout::compute_ubwc4_layout(
++            512,
++            512,
++            PixelFormat::Bgra8Unorm as u16,
++            1,
++            1,
++            1,
++        )
++        .unwrap();
++        let rt = NmResourceToken {
++            id: 8201,
++            generation: 1,
++            kind: ResourceKind::Texture2D as u16,
++            flags: 0,
++        };
++        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
++        vis.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND;
++        let rt_desc = NmResourceDescriptor {
++            token: rt,
++            gpu_addr: NmGpuAddress {
++                va: ADRENO740_VA_START + 0x9100_0000,
++                address_space_generation: 1,
++                size_bytes: ubwc.total_bo_bytes,
++                align_bytes: 4096,
++                flags: 0,
++            },
++            visibility: vis,
++            layout: ImageLayout::Ubwc4 as u16,
++            pixel_format: PixelFormat::Bgra8Unorm as u16,
++            width: 512,
++            height: 512,
++            stride_bytes: ubwc.pixel_pitch,
++        };
++        reg.register_resource(rt_desc, None, None).unwrap();
++
++        let make_plan = |id: u64, mode: RenderMode| {
++            let mut plan = CommandPlan::new(
++                id,
++                BackendKind::XnuAdreno,
++                0,
++                batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC,
++            );
++            plan.chip_id = ADRENO732_CHIP_ID;
++            plan.begin_render_pass_from_parts(
++                &[RenderPassAttachment {
++                    texture: rt,
++                    resolve_texture: None,
++                    load_action: LoadAction::Clear,
++                    store_action: StoreAction::Store,
++                    clear_value: [0x3f80_0000, 0, 0, 0x3f80_0000],
++                }],
++                None,
++                512,
++                512,
++                1,
++                mode,
++                0,
++                0x2A,
++                true,
++                0,
++            )
++            .unwrap();
++            plan.end_render_pass().unwrap();
++            plan
++        };
++
++        let mut plan_fast = make_plan(121, RenderMode::Gmem);
++        // Force `plan_general` onto the general Pass 5 path via an unused `use_resource` lease
++        // so `!pass_hoist_empty` holds while emitting bit-identical A732 0-draw SYSMEM clear output.
++        let dummy_buf = NmResourceToken {
++            id: 8202,
++            generation: 1,
++            kind: ResourceKind::Buffer as u16,
++            flags: 0,
++        };
++        reg.register_resource(
++            NmResourceDescriptor {
++                token: dummy_buf,
++                gpu_addr: NmGpuAddress {
++                    va: ADRENO740_VA_START + 0x9200_0000,
++                    address_space_generation: 1,
++                    size_bytes: 4096,
++                    align_bytes: 256,
++                    flags: 0,
++                },
++                visibility: ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false),
++                layout: ImageLayout::Linear as u16,
++                pixel_format: PixelFormat::None as u16,
++                width: 4096,
++                height: 1,
++                stride_bytes: 4096,
++            },
++            None,
++            None,
++        )
++        .unwrap();
++        let mut plan_general = CommandPlan::new(
++            122,
++            BackendKind::XnuAdreno,
++            0,
++            batch_flags::ALLOW_GMEM_BINNING | batch_flags::ALLOW_UBWC,
++        );
++        plan_general.chip_id = ADRENO732_CHIP_ID;
++        plan_general
++            .begin_render_pass_from_parts(
++                &[RenderPassAttachment {
++                    texture: rt,
++                    resolve_texture: None,
++                    load_action: LoadAction::Clear,
++                    store_action: StoreAction::Store,
++                    clear_value: [0x3f80_0000, 0, 0, 0x3f80_0000],
++                }],
++                None,
++                512,
++                512,
++                1,
++                RenderMode::Gmem,
++                0,
++                0x2A,
++                true,
++                0,
++            )
++            .unwrap();
++        plan_general.use_resource(dummy_buf, ACCESS_READ);
++        plan_general.end_render_pass().unwrap();
++
++        let mut s_fast = PrepareScratch::default();
++        s_fast.skip_non_gmem_relocs = true;
++        let mut s_gen = PrepareScratch::default();
++        s_gen.skip_non_gmem_relocs = true;
++        let mut c_fast = CacheOwnershipTracker::default();
++        let mut c_gen = CacheOwnershipTracker::default();
++
++        let f_fast = plan_fast
++            .prepare_inprocess_in_place_with_scratch(&reg, &mut c_fast, 1, &mut s_fast, PreparedVecs::default())
++            .unwrap();
++        let f_gen = plan_general
++            .prepare_inprocess_in_place_with_scratch(&reg, &mut c_gen, 1, &mut s_gen, PreparedVecs::default())
++            .unwrap();
++
++        assert_eq!(f_fast.payload, f_gen.payload);
++        assert_eq!(f_fast.commands.len(), f_gen.commands.len());
++        assert_eq!(f_fast.commands[0].opcode, f_gen.commands[0].opcode);
++        assert_eq!(f_fast.commands[0].flags, f_gen.commands[0].flags);
++        assert_eq!(f_fast.commands[0].inline_args, f_gen.commands[0].inline_args);
++        assert_eq!(f_fast.relocs.len(), f_gen.relocs.len());
++        assert_eq!(f_fast.telemetry.sysmem_pass_count, f_gen.telemetry.sysmem_pass_count);
++        assert_eq!(f_fast.telemetry.ubwc_pass_count, f_gen.telemetry.ubwc_pass_count);
++    }
+ }
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index b8ff1a5..b4f7615 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -765,7 +765,15 @@ impl ResourceRegistry {
+         stride_bytes: u32,
+         prevalidated_ubwc: Option<&crate::layout::Ubwc4Layout>,
+     ) -> Result<NmResourceToken, ResourceError> {
+-        let (heap_desc_token, heap_state, heap_gpu_addr, heap_visibility) = {
++        let (
++            heap_desc_token,
++            heap_state,
++            heap_gpu_addr,
++            heap_visibility,
++            heap_root_token,
++            heap_root_is_heap,
++            heap_effective_heap_range,
++        ) = {
+             let heap = self
+                 .resources
+                 .get(&heap_token.id)
+@@ -775,6 +783,9 @@ impl ResourceRegistry {
+                 heap.state,
+                 heap.descriptor.gpu_addr,
+                 heap.descriptor.visibility,
++                heap.root_token,
++                heap.root_is_heap,
++                heap.effective_heap_range,
+             )
+         };
+         if heap_desc_token != heap_token || heap_state != ResourceLifecycleState::Live {
+@@ -844,6 +855,49 @@ impl ResourceRegistry {
+             offset,
+             size: size_bytes,
+         };
++        if heap_effective_heap_range.is_none() && heap_root_token == heap_token {
++            if sub_token.id == 0 {
++                return Err(ResourceError::InvalidToken);
++            }
++            if self.resources.contains_key(&sub_token.id) {
++                return Err(ResourceError::DuplicateToken(sub_token));
++            }
++            if va % u64::from(align_bytes) != 0 {
++                return Err(ResourceError::AlignmentInvalid { align: align_bytes });
++            }
++            if va.checked_add(size_bytes).is_none() {
++                return Err(ResourceError::RangeOutOfBounds);
++            }
++            let needs_cpu_clean = (vis.capability_flags
++                & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
++                != 0
++                || vis.coherency_mode
++                    == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
++            self.domain_epoch = self.domain_epoch.wrapping_add(1);
++            self.heap_children
++                .entry(heap_token.id)
++                .or_default()
++                .push((sub_token.id, heap_token.generation, offset, size_bytes));
++            self.resources.insert(
++                sub_token.id,
++                ManagedResource {
++                    descriptor: desc,
++                    state: ResourceLifecycleState::Live,
++                    active_leases: 0,
++                    last_use_fences: LastUseFences::default(),
++                    parent_token: Some(heap_token),
++                    heap_range: Some(range),
++                    root_token: heap_token,
++                    root_is_heap: heap_root_is_heap,
++                    effective_heap_range: Some(range),
++                    alias_domain: AliasDomain::HeapRange(range),
++                    aliasable: false,
++                    is_imported: false,
++                    needs_cpu_clean,
++                },
++            );
++            return Ok(sub_token);
++        }
+         self.register_resource(desc, Some(heap_token), Some(range))
+     }
+ 
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index fec4e71..d8d6e59 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3158,147 +3158,139 @@ pub extern "C" fn nm_v2_resource_alloc_in_heap(
+             ))
+         };
+ 
++        const PENDING_HEAP_SUBALLOCS_HIGH_WATER: usize = 256;
++        enum LeafOutcome {
++            Done((NmResourceToken, u64, *mut c_void, u32, Option<(usize, usize)>)),
++            Fallback,
++        }
+         let t_lock0 = if timing { Some(std::time::Instant::now()) } else { None };
+-        let (sub_tok, sub_va, sub_cpu_ptr, coherency_mode, ubwc_init_work) =
+-            match d.inner.try_lock() {
+-                Ok(g) => match finish_with_inner(g, t_lock0) {
+-                    Ok(v) => v,
+-                    Err(rc) => return rc,
+-                },
+-                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
+-                Err(std::sync::TryLockError::WouldBlock) => {
+-                    // Contended fast path: `d.inner` is busy (e.g. background `batch_commit_impl`);
+-                    // allocate against the leaf-locked `heap_suballoc` cache & queue into
+-                    // `pending_suballocs` without blocking on `d.inner`!
+-                    enum ContendedOutcome {
+-                        Done((NmResourceToken, u64, *mut c_void, u32, Option<(usize, usize)>)),
+-                        Fallback,
++        let leaf_outcome = {
++            let mut in_lock_timer = InLockTimer(None);
++            let Ok(mut hs) = d.heap_suballoc.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            if hs.pending_suballocs.len() < PENDING_HEAP_SUBALLOCS_HIGH_WATER {
++                if let Some(hm) = hs.heaps.get_mut(&heap_id).filter(|m| m.token == heap_tok) {
++                    if let Some(t0) = t_lock0 {
++                        let t_in0 = std::time::Instant::now();
++                        let wait_ns = t_in0.saturating_duration_since(t0).as_nanos() as u64;
++                        HEAP_TEX_TIMING_LOCK_WAIT_NS.fetch_add(wait_ns, Ordering::Relaxed);
++                        HEAP_TEX_TIMING_CALLS.fetch_add(1, Ordering::Relaxed);
++                        in_lock_timer.0 = Some(t_in0);
+                     }
+-                    let outcome = {
+-                        let mut in_lock_timer = InLockTimer(None);
+-                        let Ok(mut hs) = d.heap_suballoc.lock() else {
+-                            return NM_V2_ERR_FAULT;
++                    let Some(sub_va) = hm.gpu_va.checked_add(byte_offset) else {
++                        return NM_V2_ERR_INVALID_ARG;
++                    };
++                    let Some(end_off) = byte_offset.checked_add(size_bytes) else {
++                        return NM_V2_ERR_INVALID_ARG;
++                    };
++                    if end_off > hm.size_bytes {
++                        return NM_V2_ERR_INVALID_ARG;
++                    }
++                    if img_layout == ImageLayout::Ubwc4 {
++                        if (hm.visibility.capability_flags
++                            & native_metal_schema::visibility_flags::EXTERNAL_SHARED)
++                            != 0
++                        {
++                            return NM_V2_ERR_PLAN;
++                        }
++                        let Some(ref u) = pre_ubwc else {
++                            return NM_V2_ERR_PLAN;
+                         };
+-                        if let Some(hm) = hs.heaps.get_mut(&heap_id).filter(|m| m.token == heap_tok) {
+-                            if let Some(t0) = t_lock0 {
+-                                let t_in0 = std::time::Instant::now();
+-                                let wait_ns = t_in0.saturating_duration_since(t0).as_nanos() as u64;
+-                                HEAP_TEX_TIMING_LOCK_WAIT_NS.fetch_add(wait_ns, Ordering::Relaxed);
+-                                HEAP_TEX_TIMING_CALLS.fetch_add(1, Ordering::Relaxed);
+-                                in_lock_timer.0 = Some(t_in0);
+-                            }
+-                            let Some(sub_va) = hm.gpu_va.checked_add(byte_offset) else {
+-                                return NM_V2_ERR_INVALID_ARG;
+-                            };
+-                            let Some(end_off) = byte_offset.checked_add(size_bytes) else {
+-                                return NM_V2_ERR_INVALID_ARG;
+-                            };
+-                            if end_off > hm.size_bytes {
+-                                return NM_V2_ERR_INVALID_ARG;
+-                            }
+-                            if img_layout == ImageLayout::Ubwc4 {
+-                                if (hm.visibility.capability_flags
+-                                    & native_metal_schema::visibility_flags::EXTERNAL_SHARED)
+-                                    != 0
+-                                {
+-                                    return NM_V2_ERR_PLAN;
+-                                }
+-                                let Some(ref u) = pre_ubwc else {
+-                                    return NM_V2_ERR_PLAN;
+-                                };
+-                                if u.pixel_pitch != stride_bytes || size_bytes < u.total_bo_bytes {
+-                                    return NM_V2_ERR_PLAN;
+-                                }
+-                            }
+-                            let has_heap_overlap = img_layout == ImageLayout::Ubwc4
+-                                && hm.live_ranges.iter().any(|&(_, off, sz)| {
+-                                    let Some(a_end) = off.checked_add(sz) else {
+-                                        return true;
+-                                    };
+-                                    off < end_off && byte_offset < a_end
+-                                });
+-                            let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
+-                            let sub_tok = NmResourceToken {
+-                                id: VIEW_TOKEN_TAG | seq,
+-                                generation: hm.token.generation,
+-                                kind: sub_kind,
+-                                flags: 0,
++                        if u.pixel_pitch != stride_bytes || size_bytes < u.total_bo_bytes {
++                            return NM_V2_ERR_PLAN;
++                        }
++                    }
++                    let has_heap_overlap = img_layout == ImageLayout::Ubwc4
++                        && hm.live_ranges.iter().any(|&(_, off, sz)| {
++                            let Some(a_end) = off.checked_add(sz) else {
++                                return true;
+                             };
+-                            let off_usize = byte_offset as usize;
+-                            let in_cpu_bounds = hm.cpu_ptr.and_then(|(base, sz)| {
+-                                if off_usize.saturating_add(size_bytes as usize) <= sz {
+-                                    Some((base, sz))
++                            off < end_off && byte_offset < a_end
++                        });
++                    let seq = d.next_view_seq.fetch_add(1, Ordering::Relaxed);
++                    let sub_tok = NmResourceToken {
++                        id: VIEW_TOKEN_TAG | seq,
++                        generation: hm.token.generation,
++                        kind: sub_kind,
++                        flags: 0,
++                    };
++                    let off_usize = byte_offset as usize;
++                    let in_cpu_bounds = hm.cpu_ptr.and_then(|(base, sz)| {
++                        if off_usize.saturating_add(size_bytes as usize) <= sz {
++                            Some((base, sz))
++                        } else {
++                            None
++                        }
++                    });
++                    let sub_cpu_ptr = in_cpu_bounds
++                        .map(|(base, _)| unsafe {
++                            (base as *mut u8).add(off_usize).cast::<c_void>()
++                        })
++                        .unwrap_or(core::ptr::null_mut());
++                    let ubwc_init_work = if img_layout == ImageLayout::Ubwc4
++                        && !has_heap_overlap
++                        && !hm.is_imported
++                    {
++                        pre_ubwc.as_ref().and_then(|u| {
++                            in_cpu_bounds.and_then(|(base, _)| {
++                                let flag_len =
++                                    (u.flag_total_bytes as usize).min(size_bytes as usize);
++                                let ptr = base + off_usize;
++                                if ptr != 0 && flag_len > 0 {
++                                    Some((ptr, flag_len))
+                                 } else {
+                                     None
+                                 }
+-                            });
+-                            let sub_cpu_ptr = in_cpu_bounds
+-                                .map(|(base, _)| unsafe {
+-                                    (base as *mut u8).add(off_usize).cast::<c_void>()
+-                                })
+-                                .unwrap_or(core::ptr::null_mut());
+-                            let ubwc_init_work = if img_layout == ImageLayout::Ubwc4
+-                                && !has_heap_overlap
+-                                && !hm.is_imported
+-                            {
+-                                pre_ubwc.as_ref().and_then(|u| {
+-                                    in_cpu_bounds.and_then(|(base, _)| {
+-                                        let flag_len =
+-                                            (u.flag_total_bytes as usize).min(size_bytes as usize);
+-                                        let ptr = base + off_usize;
+-                                        if ptr != 0 && flag_len > 0 {
+-                                            Some((ptr, flag_len))
+-                                        } else {
+-                                            None
+-                                        }
+-                                    })
+-                                })
+-                            } else {
+-                                None
+-                            };
+-                            let coherency_mode = hm.visibility.coherency_mode;
+-                            hm.live_ranges.push((sub_tok.id, byte_offset, size_bytes));
+-                            hs.pending_suballocs.push(PendingHeapSuballoc {
+-                                heap_tok,
+-                                root_tok: heap_tok,
+-                                sub_tok,
+-                                byte_offset,
+-                                size_bytes,
+-                                eff_align,
+-                                img_layout,
+-                                pixel_format,
+-                                width,
+-                                height,
+-                                stride_bytes,
+-                                ubwc: pre_ubwc,
+-                            });
+-                            d.pending_heap_suballocs_nonempty
+-                                .store(true, Ordering::Release);
+-                            ContendedOutcome::Done((
+-                                sub_tok,
+-                                sub_va,
+-                                sub_cpu_ptr,
+-                                coherency_mode,
+-                                ubwc_init_work,
+-                            ))
+-                        } else {
+-                            ContendedOutcome::Fallback
+-                        }
++                            })
++                        })
++                    } else {
++                        None
+                     };
+-                    match outcome {
+-                        ContendedOutcome::Done(v) => v,
+-                        ContendedOutcome::Fallback => {
+-                            let Ok(g) = d.inner.lock() else {
+-                                return NM_V2_ERR_FAULT;
+-                            };
+-                            match finish_with_inner(g, t_lock0) {
+-                                Ok(v) => v,
+-                                Err(rc) => return rc,
+-                            }
+-                        }
+-                    }
++                    let coherency_mode = hm.visibility.coherency_mode;
++                    hm.live_ranges.push((sub_tok.id, byte_offset, size_bytes));
++                    hs.pending_suballocs.push(PendingHeapSuballoc {
++                        heap_tok,
++                        root_tok: heap_tok,
++                        sub_tok,
++                        byte_offset,
++                        size_bytes,
++                        eff_align,
++                        img_layout,
++                        pixel_format,
++                        width,
++                        height,
++                        stride_bytes,
++                        ubwc: pre_ubwc,
++                    });
++                    d.pending_heap_suballocs_nonempty
++                        .store(true, Ordering::Release);
++                    LeafOutcome::Done((
++                        sub_tok,
++                        sub_va,
++                        sub_cpu_ptr,
++                        coherency_mode,
++                        ubwc_init_work,
++                    ))
++                } else {
++                    LeafOutcome::Fallback
+                 }
+-            };
++            } else {
++                LeafOutcome::Fallback
++            }
++        };
++        let (sub_tok, sub_va, sub_cpu_ptr, coherency_mode, ubwc_init_work) = match leaf_outcome {
++            LeafOutcome::Done(v) => v,
++            LeafOutcome::Fallback => {
++                let Ok(g) = d.inner.lock() else {
++                    return NM_V2_ERR_FAULT;
++                };
++                match finish_with_inner(g, t_lock0) {
++                    Ok(v) => v,
++                    Err(rc) => return rc,
++                }
++            }
++        };
+         if let Some((ptr_addr, flag_len)) = ubwc_init_work {
+             let t_ub0 = if timing { Some(std::time::Instant::now()) } else { None };
+             unsafe {
+@@ -3358,6 +3350,16 @@ pub extern "C" fn nm_v2_resource_make_aliasable(
+         }
+         let d = unsafe { &*dev };
+         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
++        if (token_id & VIEW_TOKEN_TAG) != 0
++            && d.pending_heap_suballocs_nonempty.load(Ordering::Acquire)
++        {
++            let Ok(mut pa) = d.pending_aliasables.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            pa.push(tok);
++            d.pending_aliasables_nonempty.store(true, Ordering::Release);
++            return NM_V2_OK;
++        }
+         match d.inner.try_lock() {
+             Ok(mut g) => {
+                 d.drain_pending_aliasables(&mut g);
+@@ -12169,7 +12171,16 @@ fn batch_commit_impl(
+                             managed_written_scratch.push((tok, root_tok));
+                         }
+                     } else if root_tok != tok {
+-                        view_cache_scratch.push((tok, root_tok, access, *root_desc));
++                        if let Some(existing) = view_cache_scratch
++                            .iter_mut()
++                            .rev()
++                            .take(16)
++                            .find(|&&mut (_, rtok, _, _)| rtok.id == root_tok.id)
++                        {
++                            existing.2 |= access;
++                        } else {
++                            view_cache_scratch.push((tok, root_tok, access, *root_desc));
++                        }
+                     }
+                 },
+             );
+@@ -22653,4 +22664,201 @@ mod tests {
+         );
+         nm_v2_device_destroy(dev);
+     }
++
++    #[test]
++    fn wave53_uncontended_heap_alloc_leaf_lock_ubwc_and_causal_drain() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        let u = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
++            .unwrap();
++        let heap_bytes = 262_144u64.max(u.total_bo_bytes * 4);
++        let mut heap = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Heap as u16,
++                heap_bytes,
++                4096,
++                PixelFormat::None as u16,
++                heap_bytes as u32,
++                1,
++                heap_bytes as u32,
++                0,
++                &mut heap,
++            ),
++            NM_V2_OK
++        );
++
++        let mut tex1 = NmV2ResourceInfo::default();
++        let mut tex2 = NmV2ResourceInfo::default();
++        // Uncontended suballoc now uses leaf-locked `d.heap_suballoc` directly!
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, 4096, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex1,
++            ),
++            NM_V2_OK
++        );
++        {
++            let d = unsafe { &*dev };
++            assert!(d.pending_heap_suballocs_nonempty.load(Ordering::Acquire));
++        }
++        unsafe {
++            let p = tex1.cpu_ptr.cast::<u8>();
++            assert_eq!(*p, metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE);
++            *p = 0x3C;
++        }
++        // Overlapping alloc preserves initialized UBWC flag plane; queued `make_aliasable` stays lock-free.
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, 4096, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex2,
++            ),
++            NM_V2_OK
++        );
++        unsafe {
++            assert_eq!(*tex2.cpu_ptr.cast::<u8>(), 0x3C);
++        }
++        assert_eq!(
++            nm_v2_resource_make_aliasable(
++                dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags,
++            ),
++            NM_V2_OK
++        );
++        {
++            let d = unsafe { &*dev };
++            assert!(d.pending_aliasables_nonempty.load(Ordering::Acquire));
++        }
++        let mut aliasable = 0u32;
++        assert_eq!(
++            nm_v2_resource_is_aliasable(
++                dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags,
++                &mut aliasable,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(aliasable, 1);
++
++        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++        let mut stream: Vec<u8> = Vec::new();
++        let ur = NmV2RStreamUseResource {
++            op: NM_V2_RSTREAM_USE_RESOURCE,
++            is_write: 1,
++            token_id: tex2.token_id,
++            token_gen: tex2.token_generation,
++            token_kind: tex2.token_kind,
++            token_flags: tex2.token_flags,
++        };
++        unsafe {
++            let bytes = core::slice::from_raw_parts(
++                (&ur as *const NmV2RStreamUseResource).cast::<u8>(),
++                core::mem::size_of::<NmV2RStreamUseResource>(),
++            );
++            stream.extend_from_slice(bytes);
++        }
++        unsafe {
++            assert_eq!(
++                nm_v2_batch_replay_render_stream(b, stream.as_ptr(), stream.len()),
++                NM_V2_OK
++            );
++        }
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(b);
++        assert_eq!(nm_v2_resource_destroy(dev, tex1.token_id, tex1.token_generation, tex1.token_kind, tex1.token_flags), NM_V2_OK);
++        assert_eq!(nm_v2_resource_destroy(dev, tex2.token_id, tex2.token_generation, tex2.token_kind, tex2.token_flags), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn wave53_p3_view_cache_scratch_dedups_heap_root_bo() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++
++        let u = metal_plan::compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 1, 1)
++            .unwrap();
++        let stride = (u.total_bo_bytes + 4095) & !4095;
++        let heap_bytes = stride * 4;
++        let mut heap = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Heap as u16,
++                heap_bytes,
++                4096,
++                PixelFormat::None as u16,
++                heap_bytes as u32,
++                1,
++                heap_bytes as u32,
++                0,
++                &mut heap,
++            ),
++            NM_V2_OK
++        );
++        let mut tex_r = NmV2ResourceInfo::default();
++        let mut tex_w = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, 0, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex_r,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_alloc_in_heap(
++                dev, heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags,
++                ResourceKind::Texture2D as u16, stride, u.total_bo_bytes, 4096,
++                PixelFormat::Bgra8Unorm as u16, ImageLayout::Ubwc4 as u16,
++                128, 128, u.pixel_pitch, &mut tex_w,
++            ),
++            NM_V2_OK
++        );
++
++        let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++        let mut stream: Vec<u8> = Vec::new();
++        for (tok, is_write) in [(tex_r, 0u32), (tex_w, 1u32)] {
++            let ur = NmV2RStreamUseResource {
++                op: NM_V2_RSTREAM_USE_RESOURCE,
++                is_write,
++                token_id: tok.token_id,
++                token_gen: tok.token_generation,
++                token_kind: tok.token_kind,
++                token_flags: tok.token_flags,
++            };
++            unsafe {
++                let bytes = core::slice::from_raw_parts(
++                    (&ur as *const NmV2RStreamUseResource).cast::<u8>(),
++                    core::mem::size_of::<NmV2RStreamUseResource>(),
++                );
++                stream.extend_from_slice(bytes);
++            }
++        }
++        unsafe {
++            assert_eq!(
++                nm_v2_batch_replay_render_stream(b, stream.as_ptr(), stream.len()),
++                NM_V2_OK
++            );
++        }
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        {
++            let d = unsafe { &*dev };
++            let g = d.inner.lock().unwrap();
++            let heap_tok = token_from_raw(heap.token_id, heap.token_generation, heap.token_kind, heap.token_flags);
++            assert_eq!(g.cache.owner(heap_tok), metal_plan::CacheOwner::GpuDirty);
++        }
++        nm_v2_batch_destroy(b);
++        nm_v2_device_destroy(dev);
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+
