@@ -106,6 +106,21 @@ static AdrenoHfiStartupStatus clock_check(const AdrenoHfiStartupServices *s,
     if(now-begin>=s->total_timeout_us || now-command>=s->command_timeout_us)return AdrenoHfiStartupTimeout;
     return AdrenoHfiStartupSuccess;
 }
+static void snapshot_hfi_rw(const AdrenoHfi *h,uint32_t out[4])
+{
+    if(!h || !h->shared || ((uintptr_t)h->shared&4095u)) {
+        out[0]=out[1]=out[2]=out[3]=UINT32_MAX;
+        return;
+    }
+#if defined(__aarch64__)
+    __asm__ volatile("dmb oshld":::"memory");
+#else
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+    const volatile uint32_t *q0=h->shared+6;
+    const volatile uint32_t *q1=h->shared+6+12;
+    out[0]=q0[10];out[1]=q0[11];out[2]=q1[10];out[3]=q1[11];
+}
 AdrenoHfiStartupStatus AdrenoHfiStartupRun(AdrenoHfiStartup *state,AdrenoHfi *h,
     const AdrenoHfiStartupConfig *c,const AdrenoHfiStartupServices *s,AdrenoHfiStartupResult *r)
 {
@@ -115,7 +130,7 @@ AdrenoHfiStartupStatus AdrenoHfiStartupRun(AdrenoHfiStartup *state,AdrenoHfi *h,
         AdrenoHfiStartupValidate(c)!=AdrenoHfiStartupSuccess)return AdrenoHfiStartupInvalid;
     if(state->poisoned || h->poisoned)return AdrenoHfiStartupPoisoned;
     if(state->attempted || state->completed || h->pending_header)return AdrenoHfiStartupBusy;
-    uint64_t begin,last,command;
+    uint64_t begin=0,last=0,command=0;
     if(s->now_us(s->cookie,&begin))return AdrenoHfiStartupClockError;
     last=begin;
     if(s->check_health(s->cookie))return AdrenoHfiStartupPlatformFault;
@@ -130,21 +145,29 @@ AdrenoHfiStartupStatus AdrenoHfiStartupRun(AdrenoHfiStartup *state,AdrenoHfi *h,
         if(s->check_health(s->cookie)) {status=AdrenoHfiStartupPlatformFault;goto failed;}
         status=AdrenoHfiStartupEncode(c,r->stage,&id,payload,159,&words);if(status)goto failed;
         r->wire_header=0;
+        if(step==AdrenoHfiStagePerformance)snapshot_hfi_rw(h,r->first_cmd_before_rw);
         r->transport_status=AdrenoHfiSend(h,id,payload,words,&r->wire_header);
         if(r->wire_header)++r->published_commands;
         if(r->transport_status!=AdrenoHfiSuccess) {status=AdrenoHfiStartupTransportError;goto failed;}
         unsigned acknowledged=0;
         for(unsigned i=0;i<s->polls_per_command;++i) {
-            status=clock_check(s,begin,command,&last,r);if(status)goto failed;
             if(s->check_health(s->cookie)) {status=AdrenoHfiStartupPlatformFault;goto failed;}
             ++r->poll_reads;
             r->transport_status=AdrenoHfiPoll(h,output,16,&returned,&r->firmware_error);
             if(r->transport_status==AdrenoHfiSuccess) {
-                status=clock_check(s,begin,command,&last,r);if(status)goto failed;
+                uint64_t now=0;
+                if(s->now_us(s->cookie,&now) || now<last) {status=AdrenoHfiStartupClockError;goto failed;}
+                last=now;r->elapsed_us=now-begin;
                 if(s->check_health(s->cookie)) {status=AdrenoHfiStartupPlatformFault;goto failed;}
+                if(step==AdrenoHfiStagePerformance) {
+                    snapshot_hfi_rw(h,r->first_cmd_after_rw);
+                    r->first_cmd_poll_reads=r->poll_reads;
+                    r->first_cmd_elapsed_us=last-command;
+                }
                 r->acknowledged_stages|=1u<<step;acknowledged=1;break;
             }
             if(r->transport_status!=AdrenoHfiEmpty) {status=AdrenoHfiStartupTransportError;goto failed;}
+            status=clock_check(s,begin,command,&last,r);if(status)goto failed;
             if(i+1<s->polls_per_command && s->wait_us(s->cookie,s->wait_interval_us)) {
                 status=AdrenoHfiStartupWaitError;goto failed;
             }
@@ -153,5 +176,10 @@ AdrenoHfiStartupStatus AdrenoHfiStartupRun(AdrenoHfiStartup *state,AdrenoHfi *h,
     }
     state->completed=1;r->stage=AdrenoHfiStageComplete;return AdrenoHfiStartupSuccess;
 failed:
+    if(r->stage==AdrenoHfiStagePerformance) {
+        snapshot_hfi_rw(h,r->first_cmd_after_rw);
+        r->first_cmd_poll_reads=r->poll_reads;
+        r->first_cmd_elapsed_us=last-command;
+    }
     state->poisoned=1;h->poisoned=1;return status;
 }

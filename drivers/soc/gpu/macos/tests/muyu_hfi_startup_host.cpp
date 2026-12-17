@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests (ASan + UBSan) for AdrenoHfiStartup read-only stage-1 diagnostics and poison lock.
+#include "AdrenoHfi.h"
+#include "AdrenoHfiStartup.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+static int gFails = 0;
+#define CHECK(expr)                                                           \
+  do {                                                                        \
+    if (!(expr)) {                                                            \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);    \
+      ++gFails;                                                               \
+    }                                                                         \
+  } while (0)
+
+namespace {
+
+struct AlignedShared {
+  std::vector<uint8_t> backing;
+  volatile uint32_t *ptr = nullptr;
+  AlignedShared() : backing(16384 + 4096, 0) {
+    uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+    uintptr_t aligned = (raw + 4095u) & ~uintptr_t(4095u);
+    ptr = reinterpret_cast<volatile uint32_t *>(aligned);
+  }
+};
+
+struct MockHfiEnv {
+  AlignedShared mem;
+  uint64_t clock_us = 1000;
+  uint64_t stall_jump_us = 0;  // if nonzero, wait_once advances clock by this amount
+  bool auto_ack = false;
+  bool deferred_ack = false;  // write ACK during first wait_once to simulate preempt after GMU replied
+  uint32_t pending_hdr = 0;
+  unsigned notifies = 0;
+
+  static void writeAck(MockHfiEnv *env) {
+    volatile uint32_t *q0 = env->mem.ptr + 6;
+    volatile uint32_t *q1 = env->mem.ptr + 6 + 12;
+    volatile uint32_t *data0 = env->mem.ptr + 1024;
+    volatile uint32_t *data1 = env->mem.ptr + 2048;
+
+    const uint32_t r0 = q0[10];
+    const uint32_t w0 = q0[11];
+    if (r0 != w0) {
+      const uint32_t cmd_hdr = data0[r0];
+      q0[10] = w0;  // consume request
+      const uint32_t w1 = q1[11];
+      const uint32_t seq = (cmd_hdr >> 20) & 0xfffu;
+      data1[(w1 + 0) & 1023u] = (seq << 20) | (3u << 8) | 101u;  // reply packet
+      data1[(w1 + 1) & 1023u] = cmd_hdr;
+      data1[(w1 + 2) & 1023u] = 0u;  // firmware_error = 0
+      data1[(w1 + 3) & 1023u] = 0xfafafafau;
+      q1[11] = (w1 + 4u) & 1023u;
+    }
+  }
+
+  static int onNotify(void *cookie) {
+    auto *env = static_cast<MockHfiEnv *>(cookie);
+    ++env->notifies;
+    if (env->auto_ack)
+      writeAck(env);
+    return 0;
+  }
+
+  static int nowUs(void *cookie, uint64_t *out) {
+    auto *env = static_cast<MockHfiEnv *>(cookie);
+    *out = env->clock_us;
+    return 0;
+  }
+
+  static int waitUs(void *cookie, unsigned us) {
+    auto *env = static_cast<MockHfiEnv *>(cookie);
+    env->clock_us += env->stall_jump_us ? env->stall_jump_us : us;
+    if (env->deferred_ack) {
+      writeAck(env);
+      env->auto_ack = true;
+      env->deferred_ack = false;
+    }
+    return 0;
+  }
+
+  static int checkHealth(void *) { return 0; }
+};
+
+AdrenoHfiStartupConfig makeMinimalConfig() {
+  AdrenoHfiStartupConfig cfg{};
+  cfg.gpu_count = 2;
+  cfg.gpu[0] = {0, 0};
+  cfg.gpu[1] = {255000000ull, 1};
+  cfg.gmu_count = 2;
+  cfg.gmu[0] = {0, 0};
+  cfg.gmu[1] = {200000000ull, 1};
+  cfg.bandwidth_count = 1;
+  cfg.cnoc_count = 1;
+  cfg.ddr_count = 1;
+  cfg.cnoc_addresses[0] = 0x50030u;
+  cfg.cnoc_data[0][0] = 1u;
+  cfg.ddr_addresses[0] = 0x50000u;
+  cfg.ddr_data[0][0] = 1u;
+  cfg.acd_enable_mask = 0u;
+  cfg.enable_ifpc = 0u;
+  return cfg;
+}
+
+}  // namespace
+
+int main() {
+  const AdrenoHfiStartupConfig cfg = makeMinimalConfig();
+
+  // 1. Stage-1 clock-budget timeout (simulates 167ms preemption stall > 50ms budget).
+  {
+    MockHfiEnv env;
+    env.stall_jump_us = 167000;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    AdrenoHfiStartup startup{};
+    AdrenoHfiStartupResult res{};
+    const AdrenoHfiStartupServices svc{&env, MockHfiEnv::nowUs, MockHfiEnv::waitUs, MockHfiEnv::checkHealth,
+                                       1000, 100, 50000, 2000000};
+    const AdrenoHfiStartupStatus st = AdrenoHfiStartupRun(&startup, &hfi, &cfg, &svc, &res);
+    CHECK(st == AdrenoHfiStartupTimeout);
+    CHECK(res.stage == AdrenoHfiStagePerformance);
+    CHECK(res.transport_status == AdrenoHfiEmpty);
+    CHECK(res.published_commands == 1u);
+    CHECK(res.acknowledged_stages == 0u);
+    CHECK(res.first_cmd_before_rw[0] == 0u && res.first_cmd_before_rw[1] == 0u);
+    CHECK(res.first_cmd_before_rw[2] == 0u && res.first_cmd_before_rw[3] == 0u);
+    // Stage 1 (id=4, 58 payload words + 1 hdr = 59 -> padded to 60 words), GMU read=0, MSGQ=0/0.
+    CHECK(res.first_cmd_after_rw[0] == 0u && res.first_cmd_after_rw[1] == 60u);
+    CHECK(res.first_cmd_after_rw[2] == 0u && res.first_cmd_after_rw[3] == 0u);
+    CHECK(res.first_cmd_poll_reads == 2u);
+    CHECK(res.first_cmd_elapsed_us == 167000ull);
+    CHECK(startup.poisoned == 1u && hfi.poisoned == 1u);
+
+    // No blind resend allowed once poisoned.
+    const unsigned prev_notifies = env.notifies;
+    AdrenoHfiStartupResult retry_res{};
+    CHECK(AdrenoHfiStartupRun(&startup, &hfi, &cfg, &svc, &retry_res) == AdrenoHfiStartupPoisoned);
+    CHECK(env.notifies == prev_notifies);
+  }
+
+  // 2. Stage-1 poll-count exhaustion timeout.
+  {
+    MockHfiEnv env;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    AdrenoHfiStartup startup{};
+    AdrenoHfiStartupResult res{};
+    const AdrenoHfiStartupServices svc{&env, MockHfiEnv::nowUs, MockHfiEnv::waitUs, MockHfiEnv::checkHealth,
+                                       5, 100, 50000, 2000000};
+    CHECK(AdrenoHfiStartupRun(&startup, &hfi, &cfg, &svc, &res) == AdrenoHfiStartupTimeout);
+    CHECK(res.stage == AdrenoHfiStagePerformance);
+    CHECK(res.first_cmd_poll_reads == 5u);
+    CHECK(res.first_cmd_elapsed_us == 400ull);
+    CHECK(res.first_cmd_after_rw[1] == 60u && res.first_cmd_after_rw[3] == 0u);
+    CHECK(startup.poisoned == 1u && hfi.poisoned == 1u);
+  }
+
+  // 3. Clean completion records consumed CMDQ + advanced MSGQ on stage 1 without poisoning.
+  {
+    MockHfiEnv env;
+    env.auto_ack = true;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    AdrenoHfiStartup startup{};
+    AdrenoHfiStartupResult res{};
+    const AdrenoHfiStartupServices svc{&env, MockHfiEnv::nowUs, MockHfiEnv::waitUs, MockHfiEnv::checkHealth,
+                                       100, 100, 50000, 2000000};
+    CHECK(AdrenoHfiStartupRun(&startup, &hfi, &cfg, &svc, &res) == AdrenoHfiStartupSuccess);
+    CHECK(res.stage == AdrenoHfiStageComplete);
+    CHECK(res.first_cmd_poll_reads == 1u);
+    CHECK(res.first_cmd_before_rw[0] == 0u && res.first_cmd_before_rw[1] == 0u);
+    CHECK(res.first_cmd_after_rw[0] == 60u && res.first_cmd_after_rw[1] == 60u);
+    CHECK(res.first_cmd_after_rw[2] == 4u && res.first_cmd_after_rw[3] == 4u);
+    CHECK(startup.poisoned == 0u && hfi.poisoned == 0u);
+  }
+
+  // 4. CPU preempted >50ms AFTER GMU wrote valid ACK: next poll drains ACK instead of false timeout.
+  {
+    MockHfiEnv env;
+    env.stall_jump_us = 167000;
+    env.deferred_ack = true;
+    AdrenoHfi hfi{};
+    CHECK(AdrenoHfiInitializeStopped(&hfi, env.mem.ptr, 16384, 0x60800000ull, &env, MockHfiEnv::onNotify) ==
+          AdrenoHfiSuccess);
+    AdrenoHfiStartup startup{};
+    AdrenoHfiStartupResult res{};
+    const AdrenoHfiStartupServices svc{&env, MockHfiEnv::nowUs, MockHfiEnv::waitUs, MockHfiEnv::checkHealth,
+                                       100, 100, 50000, 2000000};
+    CHECK(AdrenoHfiStartupRun(&startup, &hfi, &cfg, &svc, &res) == AdrenoHfiStartupSuccess);
+    CHECK(res.stage == AdrenoHfiStageComplete);
+    CHECK(res.first_cmd_poll_reads == 2u);
+    CHECK(res.first_cmd_elapsed_us == 167000ull);
+    CHECK(res.first_cmd_after_rw[0] == 60u && res.first_cmd_after_rw[1] == 60u);
+    CHECK(res.first_cmd_after_rw[2] == 4u && res.first_cmd_after_rw[3] == 4u);
+    CHECK(startup.poisoned == 0u && hfi.poisoned == 0u);
+  }
+
+  if (gFails)
+    return 1;
+  std::puts("muyu_hfi_startup_host: ALL PASSED");
+  return 0;
+}

@@ -53,3 +53,17 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/AdrenoPM4.o" \
   -o "$TMP/muyu_submit_manifest_host"
 "$TMP/muyu_submit_manifest_host"
+
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/AdrenoFirmware" \
+  -c "$GPU_DIR/kits/AdrenoFirmware/AdrenoHfi.c" -o "$TMP/AdrenoHfi.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/AdrenoFirmware" \
+  -c "$GPU_DIR/kits/AdrenoFirmware/AdrenoHfiStartup.c" -o "$TMP/AdrenoHfiStartup.o"
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/AdrenoFirmware" \
+  "$TESTS_DIR/muyu_hfi_startup_host.cpp" \
+  "$TMP/AdrenoHfi.o" \
+  "$TMP/AdrenoHfiStartup.o" \
+  -o "$TMP/muyu_hfi_startup_host"
+"$TMP/muyu_hfi_startup_host"

@@ -42,6 +42,10 @@ typedef struct {
     uint32_t firmware_error,wire_header,acknowledged_stages;
     unsigned published_commands,poll_reads,resources_must_retain;
     uint64_t elapsed_us;
+    uint32_t first_cmd_before_rw[4]; /* q0 r/w, q1 r/w right before stage 1 send */
+    uint32_t first_cmd_after_rw[4];  /* q0 r/w, q1 r/w right after stage 1 ack or fail */
+    uint32_t first_cmd_poll_reads;   /* poll_reads during stage 1 */
+    uint64_t first_cmd_elapsed_us;   /* elapsed_us during stage 1 */
 } AdrenoHfiStartupResult;
 /* Validate every input before any queue publication. Frequencies include the
  * zero/off entry, are strictly ascending, exactly representable in wire kHz.

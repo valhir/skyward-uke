@@ -1721,6 +1721,7 @@ void registerExecObserver() {
 // one SGI from this core to each other core with the same ICC_SGI1R_EL1 encoding signalCPU uses and counts what arrives. Row 2:
 // IPI k<sent by the kernel> t<self-test sent> r<received in total> m<cores that answered, bit = core index>
 extern "C" unsigned int processor_avail_count;
+extern "C" volatile uint32_t armcpu_smp_running;
 volatile unsigned gIpiRuns;
 // Self-SGI probe (system registers only): row 2 ends with s<cores that ran a probe> p<INTIDs 0..15 that became pending as Group 1>/<as Group 0>,
 // accumulated over every IPI test run. Row 3 is the boot core's GIC readback after enabling: g<IGROUPR0> e<ISENABLER0> c<GICD_CTLR> t<GICD_TYPER>
@@ -2808,6 +2809,15 @@ void gmuColdStart(const gpb_result &r) {
              l.firmware_init_result, l.hfi_status, l.firmware_ready_observed, l.hfi_ready_observed, l.ao_fault_status,
              l.cm3_fault_status, l.reset_verified);
     setRow(7, row);
+    IOLog("MuyuGpu: HFI cold-start status=%u proto=%u stage=%u polls=%u cmd1_polls=%u elapsed=%lluus cmd1=%lluus "
+          "budget=(polls=%u wait=%uus cmd=%lluus tot=%lluus) cmd1_q0=%u/%u->%u/%u cmd1_q1=%u/%u->%u/%u\n",
+          unsigned(status), unsigned(gColdResult.protocol_status), unsigned(p.stage), p.poll_reads,
+          p.first_cmd_poll_reads, static_cast<unsigned long long>(p.elapsed_us),
+          static_cast<unsigned long long>(p.first_cmd_elapsed_us), limits.polls_per_command, limits.wait_interval_us,
+          static_cast<unsigned long long>(limits.command_timeout_us),
+          static_cast<unsigned long long>(limits.total_timeout_us), p.first_cmd_before_rw[0],
+          p.first_cmd_before_rw[1], p.first_cmd_after_rw[0], p.first_cmd_after_rw[1], p.first_cmd_before_rw[2],
+          p.first_cmd_before_rw[3], p.first_cmd_after_rw[2], p.first_cmd_after_rw[3]);
     if (mode() >= 8 && status == ShengGmuSuccess) gpuOn();
     (void)r;
 }
@@ -2931,6 +2941,11 @@ void probeThread(void *, wait_result_t) {
     unsigned delay = 1;
     PE_parse_boot_argn("sheng-gpu-delay", &delay, sizeof delay);
     if (delay) IOSleep(delay * 1000);
+    // Do not race single-core early bsd_init against HFI startup even with sheng-gpu-delay=0.
+    for (unsigned waited = 0; waited < 1500 && !__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE) &&
+         processor_avail_count <= 1u; waited += 50) {
+        IOSleep(50);
+    }
     native_gpu_power_stage = 1;
     unsigned have = 0;
     for (unsigned w = 0; w < 5; ++w) {
