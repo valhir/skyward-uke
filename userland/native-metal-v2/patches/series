@@ -1,3 +1,4 @@
 0001-adreno735-gen71100-support.patch
 0002-a735-adaptive-constlen-and-air-cache-fsync.patch
 0003-a735-ws-telemetry-and-build-parity.patch
+0004-muyu-ubwc4-scanout-support.patch

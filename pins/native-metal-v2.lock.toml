@@ -9,6 +9,7 @@ patches = [
     "userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch",
     "userland/native-metal-v2/patches/0002-a735-adaptive-constlen-and-air-cache-fsync.patch",
     "userland/native-metal-v2/patches/0003-a735-ws-telemetry-and-build-parity.patch",
+    "userland/native-metal-v2/patches/0004-muyu-ubwc4-scanout-support.patch",
 ]
 
 [nativemetal_reference]
