@@ -18,6 +18,33 @@
 - 日用 WPA2 构建归档：`../muyu-build/boot87-daily-wifi/`（离线构建，未因此授权刷机）。
 - 最新 WPA3 构建归档：`../muyu-build/boot88-wpa3-sae/`（离线构建，待实机验证）。
 
+## RAM 打包与 `piano-wifi-supplicant` 常见踩坑
+
+若实机能扫描到热点但点选密码后连不上，且 NVRAM 日志出现：
+`PianoWifi: level 7: waiting for the 802.1X client (a WPA2 profile, no client on the port, 0 connect(s) so far)` 后 `PianoWifiAssociateWaitV1: timeout after 8000 ms`，说明**用户态 `piano-wifi-supplicant` 没有成功拉起并连上内核端口 `com.unixnu.driver.PianoWifi.8021x`**。打包 RAM 启动镜像时注意以下 4 点：
+
+1. **不要直接无 `sudo` 把 `.plist` 塞进 `Library/LaunchDaemons/`**：
+   [`tools/stage-metal-seed.py`](../../tools/stage-metal-seed.py) 在无 `sudo` 环境下写入的文件属主是当前宿主用户（如 `uid=501`），macOS `launchd` 会**静默拒绝加载非 `root:wheel` 拥有的 LaunchDaemon**。
+   - **正确做法**：保留基础 `scratch-data.img` 中原本由 `root:wheel` 拥有的 `Library/LaunchDaemons/org.muyu.offline-services.plist` 不动，把 `piano-wifi-supplicant` 和 `com.unixnu.piano-wifi-supplicant.plist` 放进 `private/var/piano/wifi/`，由 `Library/Scripts/muyu-offline-services.sh` 在开机时以 `root` 身份 `install -o root -g wheel` 安装并用 `launchctl bootstrap system` 拉起（正常日志应出现 `PIANO-WIFI-SUPPLICANT-STAGE bootstrap_rc=0` 与 `piano-wifi-supplicant: connected to the 802.1X port`）。
+   - 建议在 `com.unixnu.piano-wifi-supplicant.plist` 保留 `<key>StandardErrorPath</key><string>/dev/console</string>`，便于在 NVRAM 日志直接看到握手与错误输出。
+2. **纯 RAM 验证新 seed 时使用 `data-persist=0`**：
+   若设备 UFS `macos_data` 分区已存在历史持久卷，使用 `data-persist=2`（且未带 `data-store-replace=1`）时，`NativeRamBlock` 会打印 `the store belongs to seed <old> (this seed <new>): kept` 并继续沿用旧盘，导致新打包进 `scratch-data` 的 `piano-wifi-supplicant` 或 `NativeAdrenoMetalV2` 均不生效。纯 RAM 调试请改用 `data-persist=0`（不触碰 UFS `macos_data`）。
+3. **每次更新 `piano-wifi-supplicant` 同步刷新 `TrustCache`**：
+   重编二进制或重打 `NativeAdrenoMetalV2.bundle` 后，必须通过 `--extra-bin` 一并重新生成 `trustcache`，确认二进制 `CDHash` 已写入对应 `.trustcache`，且为 `arm64` adhoc 签名（`16 KiB` 页对齐）并通过 `piano-wifi-supplicant --self-test`。
+4. **打包示例（`stage-metal-seed.py`）**：
+   ```sh
+   python3 tools/stage-metal-seed.py \
+     --seed ../muyu-build/volumes/scratch-data.img \
+     --trust ../muyu-build/volumes/apple.trustcache \
+     --bundle ../muyu-build/native-metal-v2/graphics/NativeAdrenoMetalV2.bundle \
+     --publish-marker NativeAdrenoMetalV2.publish \
+     --extra-bin ../muyu-build/native-metal-v2/wifi/piano-wifi-supplicant:private/var/piano/wifi/piano-wifi-supplicant \
+     --extra-bin ../muyu-build/native-metal-v2/wifi/com.unixnu.piano-wifi-supplicant.plist:private/var/piano/wifi/com.unixnu.piano-wifi-supplicant.plist \
+     --extra-bin ../muyu-build/native-metal-v2/wifi/muyu-offline-services.sh:Library/Scripts/muyu-offline-services.sh \
+     --out-seed ../muyu-build/native-metal-v2/scratch-data-nmv2-ram.img \
+     --out-trust ../muyu-build/native-metal-v2/apple-gpu-nmv2.trustcache
+   ```
+
 ## 实机操作边界
 
 默认只进行离线工作。更新设备分区或启动镜像前，必须在当前任务中取得明确授权；如获授权，先备份并校验 `macos_esp`，限定变更范围，并准备恢复步骤。不得刷写 Android 启动分区、切换启动槽或擦除 `macos_data`。私有日志、固件和设备身份材料留在仓库外。
