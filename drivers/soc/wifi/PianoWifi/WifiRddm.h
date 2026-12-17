@@ -377,7 +377,7 @@ inline void rddmDecode(const Rddm &r, uint8_t *scratch, Copy copy, uint32_t seri
   for (unsigned i = 0; i < weakCount && out.strings < kRddmMaxStrings; ++i) out.string[out.strings++] = weak[i];
 }
 
-// ---- the firmware's receive ring tables inside Q6-SRAM.bin (amss20.bin, Hexagon; tools/wifi-q6-layout.py checks every address)
+// ---- the firmware's receive ring tables inside Q6-SRAM.bin (amss20.bin, Hexagon; tools/wifi/firmware/wifi-q6-layout.py checks every address)
 // wal_rx_ring_setup (0x0189be7c): rx_ctxt = [pdev + 0xa4] (0x189be84); ring i = rx_ctxt + 0x2c8 + 0x78 * i (0x189be8c, 0x189be90);
 // [ring + 0x0] = rx_ctxt (0x189bf18); [ring + 0x60] = 0x01853748 and [ring + 0x64] = ring (0x189bf2c, 0x189bf30). The ring is
 // found in a dump by that pair. wal_rx_refill_ring_setup (0x01936a94): entry id (0..4) = [[[0x015423b0] + 0xfc] + 4] + 0xc0 * id
