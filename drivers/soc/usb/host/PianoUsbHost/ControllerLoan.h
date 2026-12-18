@@ -2,9 +2,21 @@
 // Copyright (c) 2026 Leo Zhang. A loan's budget starts BEFORE changing roles.
 #pragma once
 #include <stdint.h>
+#include "UsbHostHw.h"
 namespace pianousbhost {
 enum class LoanPhase:uint8_t { idle, starting, host, returning, device, held };
-enum class LoanEnd:uint8_t { none, timeout, unplug, role, relay, failure };
+enum class LoanEnd:uint8_t { none, timeout, unplug, role, relay, failure, overcurrent, smmuFault, suspend, release, retrain };
+inline LoanEnd loanFault(uint32_t status, uint32_t ports, bool readable, uint32_t faults)
+{
+  if (!readable || faults) return LoanEnd::smmuFault;
+  if (ports & (kPortOcc | kPortOca)) return LoanEnd::overcurrent;
+  return status & (kUsbStsHse | kUsbStsHce | kUsbStsHalted | kUsbStsCnr) ? LoanEnd::failure : LoanEnd::none;
+}
+inline bool loanMustDefer(LoanEnd reason, bool media)
+{
+  return media && (reason == LoanEnd::timeout || reason == LoanEnd::release ||
+                   reason == LoanEnd::suspend || reason == LoanEnd::retrain);
+}
 struct ControllerLoan {
   LoanPhase phase=LoanPhase::idle;
   uint64_t deadline=0;
@@ -33,7 +45,13 @@ struct ControllerLoan {
   void disconnected() {if(phase==LoanPhase::device || phase==LoanPhase::idle)latched=false;}
 };
 inline const char *loanEndName(LoanEnd e) {
-  switch(e) {case LoanEnd::timeout:return "deadline";case LoanEnd::unplug:return "unplug";
+  switch(e) {
+    case LoanEnd::overcurrent:return "overcurrent";
+    case LoanEnd::smmuFault:return "smmu";
+    case LoanEnd::release:return "release";
+    case LoanEnd::suspend:return "suspend";
+    case LoanEnd::retrain:return "retrain";
+    case LoanEnd::timeout:return "deadline";case LoanEnd::unplug:return "unplug";
     case LoanEnd::role:return "role";case LoanEnd::relay:return "relay";case LoanEnd::failure:return "failure";default:return "none";}
 }
 } // namespace pianousbhost

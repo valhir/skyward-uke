@@ -1,5 +1,12 @@
 # PianoUsbHost
 
+> **`muyu` (SM8635) 当前实现与默认值说明**：本目录继承自上游 `UniXNU-xiaomipad8pro`（见 `UPSTREAM`），但在本仓库中已针对 Xiaomi Pad 7 Pro（`muyu`）完成拆分与默认转正；完整现行说明请优先查阅上级 [`../README.md`](../README.md)：
+> - **默认开启**：在当前独立构建下，`piano-usbhost=6` **默认启用**（`adsp=2`、`a2=1`、`probe=0`、`smmu=2`、`delay=3`、`utmi=0`、`repeater=1`、`drp=0`、`qmp-mux=1`、`back=0`、`diag=0`）；传 `piano-usbhost=0` 关闭。
+> - **硬件差异**：`muyu` 使用 PM7550BA (`@7`) + `eusb2-repeater@fd00` + `wcd939x_i2c@e` + `gpio122`（无上游 `DIO4485` / `PMIH010x` / `gpio61`），ADSP/GLINK 与 UCSI 头文件位于 [`../../../adsp/`](../../../adsp/)（`MuyuAdspCore`），电源位于 [`../../../power/`](../../../power/)（`MuyuPower`），设备模式位于 [`../PianoDwc3/`](../PianoDwc3/)（`PianoDwc3`）。
+> - **构建与测试入口**：通过 `tools/build`（描述符为 `drivers/soc/usb/host/PianoUsbHost.json`、`drivers/soc/usb/host/PianoXhciHost.json`、`drivers/soc/usb/host/tooling/k27/kext/PianoUsbHostStackA2.json`）编译编入 KC，主机单测入口为 `drivers/soc/usb/host/tests/run-host-tests.sh`（下文中上游路径 `package/`、`tooling/k27/build-native-*`、`configs/k27-native-kexts.txt` 与 `docs/drivers/usb-host.md` 在本仓库分别对应 `drivers/soc/usb/host/`、`tools/build` 及 `drivers/soc/usb/host/README.md`）。
+
+---
+
 USB host mode and the Type-C port of piano for native macOS 27: the DWC3 at `usb@a600000` as an xHCI (its first 32 KiB), the
 QMP USB3/DP combo PHY's Type-C mux, the DIO4485 SBU switch, the PMIH010x Type-C block, and the DSP's UCSI client and port
 notifications (levels 3 and 4, over PianoPower's USB-C relay). Separate from PianoDwc3 (the device-mode debug console keeps the
@@ -32,8 +39,8 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | File | What |
 |---|---|
 | `PianoUsbHost.cpp` | the IOService on IOPlatformExpertDevice; the survey thread, its log lines, the watch, the `piano-usbhost-survey` property; levels 3 and 4 (the relay client, the port manager's loop, the properties, the live host session and PianoDwc3's hand-off); levels 5 and 6 (KernelHal, DMA region, SMMU route, `PianoUsbHostNub` and its interrupt, the Apple-stack watch, `piano-usbhost-host`) |
-| `Ucsi.h` | portable: UCSI's framing on GLINK, the mailbox, CCI, the commands, GET_CAPABILITY / CONNECTOR_CAPABILITY / CONNECTOR_STATUS / ERROR_STATUS, the supported-notifications rule, the port notification |
-| `UcsiClient.h` | portable: the UCSI client (init, commands with their acknowledgements, connector changes, the poll fallback, failures and retries, SET_UOR as a test switch) |
+| [`../../../adsp/Ucsi.h`](../../../adsp/Ucsi.h) | portable（已迁至 `drivers/soc/adsp/`）: UCSI's framing on GLINK, the mailbox, CCI, the commands, GET_CAPABILITY / CONNECTOR_CAPABILITY / CONNECTOR_STATUS / ERROR_STATUS, the supported-notifications rule, the port notification |
+| [`../../../adsp/UcsiClient.h`](../../../adsp/UcsiClient.h) | portable（已迁至 `drivers/soc/adsp/`）: the UCSI client (init, commands with their acknowledgements, connector changes, the poll fallback, failures and retries, SET_UOR as a test switch) |
 | `PortRole.h` | portable: the port's witnesses together (role, power direction, orientation) and the role switch (debounce, device at once, no retry after a failure) |
 | `UsbHostSurvey.h` | portable: what level 1 loads and under which gate (no store in the file), the decoders (DWC3, xHCI, QMP, PMIC Type-C), the orientation witnesses, the role policy |
 | `XhciHost.h` | portable: the host switch and back, the xHCI probe (reset, rings, run, No-Op, ports, stop), every store through a Hal |

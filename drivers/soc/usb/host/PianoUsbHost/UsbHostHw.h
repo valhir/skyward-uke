@@ -4,7 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include "PianoUsbHw.h"
-#include "ErhaiUsbHostBoard.h"
+#include "MuyuUsbHostBoard.h"
 
 namespace pianousbhost {
 

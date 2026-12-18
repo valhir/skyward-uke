@@ -48,15 +48,17 @@ int main()
   assert(s.enable(&n) && s.deliver() && calls[2] == 1 && calls[1] == 1);
   assert(s.registers == 2 && s.unregisters == 1 && s.refused == 2);
 
-  s.inFlight = 1;                                       // a delivery still running: reported, the handler goes anyway
+  s.inFlight = 1;                                       // a delivery still running: reported, keep handler pinned
   slept = 0;
-  assert(!s.remove(&n, nap, 5) && !s.registered() && slept == 5);
+  assert(!s.remove(&n, nap, 5) && s.registered() && !s.enable(&n) && slept == 5);
   s.inFlight = 0;
+  assert(s.remove(&n, nap, 5));
   assert(s.install(&t, first, nullptr, &n) && s.enable(&n) && s.deliver() && calls[1] == 2);
 
   assert(s.close(nap, 1000));                           // the session ends; Apple's driver unregisters later
   assert(!s.deliver() && !s.enable(&n) && s.registered());
 
+  assert(!s.install(&t, first, nullptr, &n));
   s.open();                                             // the next loan, a new nub; the old registration is dropped
   assert(!s.registered() && s.install(&t, second, nullptr, &later) && s.enable(&later));
   const unsigned long long stale = s.stale;

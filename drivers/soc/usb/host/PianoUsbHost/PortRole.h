@@ -2,7 +2,7 @@
 // PianoUsbHost levels 3 and 4 (docs/drivers/usb-host.md H3/H4): what the port's witnesses say together, and the role switch between
 // PianoDwc3's device mode and our host mode. Portable, no I/O (host tests in tests/ucsi_host.cpp).
 //   witnesses  UCSI's GET_CONNECTOR_STATUS (UcsiClient.h: connected, partner type, power direction, the 2.x orientation bit), the
-//              DSP's port notification (owner 0x800c: orientation and mux state), gpio61 (pmic-glink's orientation line, read at each
+//              DSP's port notification (owner 0x800c: orientation and mux state), optional GPIO (unused on muyu, read at each
 //              status as ucsi_glink reads it: high = reverse, meaningful only with a cable in), the PMIC's Type-C block when SPMI is
 //              ours (not with PianoPower running: one observer channel serves one reader). The role is decideRole()'s
 //              (UsbHostSurvey.h): UCSI's partner type first, a UFP (or a powered cable + UFP) -> host, a DFP -> device, nothing ->
@@ -17,6 +17,42 @@
 #include <PianoUsbcContract.h>
 
 namespace pianousbhost {
+
+// Only -3 is transient. Bound the number of attempts even on a stalled clock.
+constexpr int kPortTimedOut = -4, kPortStopped = -5;
+template<class Register, class Stop, class Wait>
+int registerPort(Register attempt, Stop stopping, Wait wait)
+{
+  constexpr unsigned retryMs = 50, budgetMs = 10000;
+  for (unsigned elapsed = 0; elapsed < budgetMs; elapsed += retryMs) {
+    if (stopping()) return kPortStopped;
+    const int slot = attempt();
+    if (slot != -3) return slot;
+    wait(retryMs);
+  }
+  return stopping() ? kPortStopped : kPortTimedOut;
+}
+
+inline bool usbMux(bool seen, unsigned mux)
+{
+  return !seen || mux == pianoucsi::kMuxUsb3 || mux == pianoucsi::kMuxUsb3Dp;
+}
+
+inline bool panAllowsLoan(bool seen, unsigned mux, unsigned orientation, unsigned cc)
+{
+  return (cc == 1 || cc == 2) && (!seen || (usbMux(true, mux) && orientation == cc));
+}
+
+// A conflicting PAN may lead UCSI by one poll. Only an existing loan
+// can wait for confirmation. A new loan always needs full agreement.
+struct PanSettle {
+  uint64_t deadline = 0;
+  bool waiting(bool conflict, uint64_t now) {
+    if (!conflict) { deadline = 0; return false; }
+    if (!deadline) deadline = now + 250;
+    return now < deadline;
+  }
+};
 
 struct PortWitnesses {
   bool ucsiReady = false;            // the UCSI client is ready and its status valid
@@ -46,7 +82,7 @@ struct PortView {
   bool connected = false;
   int vbus = -1;                     // 1 we source VBUS (UCSI: provider; PMIC: source mode), 0 we sink, -1 unknown
   unsigned ucsiO = 0, panO = 0, gpioO = 0, pmicO = 0;   // each witness: 0 unknown, 1 normal, 2 reverse
-  unsigned orientation = 0;          // the first known of UCSI (2.x), the port notification, gpio61, the PMIC
+  unsigned orientation = 0;          // the first known of UCSI (2.x), the port notification, optional GPIO, the PMIC
   bool orientationKnown = false, agree = true;
 };
 
@@ -91,10 +127,11 @@ inline PortView portView(const PortWitnesses &w)
 
 // The host witness: a fresh view, a cable in and the decision host (the partner is a UFP, or a powered cable + UFP). The data role
 // is not the power direction: a dock or hub with its own supply powers the tablet and is still a USB peripheral (Linux's Type-C
-// class keeps the two roles apart; ucsi_glink reports them as separate fields), so either direction qualifies once it is known.
-inline bool hostGate(bool fresh, const PortView &v)
+// class keeps the two roles apart; ucsi_glink reports them as separate fields), sink mode requires explicit opt-in.
+inline bool hostGate(bool fresh, const PortView &v, bool sinkHost = false)
 {
-  return fresh && v.known && v.connected && v.role.role == Role::host && v.vbus >= 0;
+  return fresh && v.known && v.connected && v.role.role == Role::host && v.agree &&
+         (v.vbus == 1 || (sinkHost && v.vbus == 0));
 }
 
 // ------------------------------------------------------------------------------------------------------------ the switch

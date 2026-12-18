@@ -46,7 +46,7 @@ struct Clocks {
   uint32_t phyGdsc = 0, aux = 0, comAux = 0, pipe = 0, clkrefUsb2 = 0, clkrefUsb3 = 0;
   bool coreOn = false, phyOn = false;
 };
-inline bool gdscOn(uint32_t v) { return (v & pianohw::kGdscPwrOn) != 0; }
+inline bool gdscOn(uint32_t v) { return v != ~0u && (v & pianohw::kGdscPwrOn) != 0; }
 inline bool branchOn(uint32_t v) { return (v & pianohw::kCbcrClkOff) == 0; }
 template <class Load> Clocks surveyClocks(Load &&load)
 {

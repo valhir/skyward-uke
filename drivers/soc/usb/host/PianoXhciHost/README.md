@@ -1,5 +1,9 @@
 # PianoXhciHost
 
+> **`muyu` (SM8635) 当前实现说明**：本目录继承自上游 `UniXNU-xiaomipad8pro`（见 `UPSTREAM`）。在 `muyu` 仓库中，`PianoXhciHost` 与 `PianoUsbHostStackA2` 已作为默认 A2 路径编入 `tools/build-support/collection.py`（配合 `piano-usbhost=6`、`piano-usbhost-a2=1` 默认开启）；构建由 `tools/build` 调用 `drivers/soc/usb/host/tooling/k27/xhci-abi.py`、`drivers/soc/usb/host/PianoXhciHost.json` 与 `drivers/soc/usb/host/tooling/k27/kext/PianoUsbHostStackA2.json` 完成，主机测试见 `drivers/soc/usb/host/tests/run-host-tests.sh`（下文中上游路径 `package/PianoUsbHost`、`tooling/k27/*`、`data/usb-xhci/*` 与 `docs/drivers/usb-host.md` 在本仓库对应 [`../PianoUsbHost/`](../PianoUsbHost/)、`drivers/soc/usb/host/tooling/k27/*`、`drivers/soc/usb/host/data/usb-xhci/*` 与 [`../README.md`](../README.md)）。总览见上级 [`../README.md`](../README.md)。
+
+---
+
 Path **A2** of `docs/drivers/usb-host.md` §5: the smallest subclass of the kernel collection's generic Apple xHCI driver that
 piano's Qualcomm DWC3 controller needs. No instance field, and exactly three of the class's 427 virtual slots:
 

@@ -479,6 +479,29 @@ static void testChanges()
   CHECK((r.take() & kEvBogus) && r.ppm.commands.size() == before);
 }
 
+static void testReadOnlyStatusRefresh()
+{
+  Rig r;
+  r.c.start(1, r.now);
+  r.run(20000);
+  r.take();
+  r.ppm.plug(kPartnerDfp, false);
+  r.run(5000);
+  r.take();
+  const size_t base = r.ppm.commands.size();
+  CHECK(r.c.requestStatus());
+  CHECK(!r.c.requestStatus());
+  r.run(5000);
+  CHECK(r.ppm.commands.size() == base + 2);
+  CHECK(r.ppm.commands[base] == kGetConnectorStatus && r.ppm.commands[base + 1] == kAckCcCi);
+  CHECK((r.take() & kEvStatus) != 0);
+  CHECK(r.c.status.valid && r.c.status.connected && r.c.status.partnerType == kPartnerDfp);
+  CHECK(!r.c.busy());
+  CHECK(r.c.requestStatus());
+  r.run(5000);
+  CHECK(r.c.status.valid && !r.c.busy());
+}
+
 // No notification from the PPM at all: the completions are found by reads (250 ms, then every 500 ms), and with nothing to read
 // the client stays idle (a plug is then not seen: the log's counters show it).
 static void testNoNotifications()
@@ -733,6 +756,7 @@ int main()
   testCodec();
   testInit();
   testChanges();
+  testReadOnlyStatusRefresh();
   testNoNotifications();
   testFailures();
   testUserCommands();

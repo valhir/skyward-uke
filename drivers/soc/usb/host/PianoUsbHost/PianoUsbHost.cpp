@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoUsbHost: USB host mode and the Type-C port of piano (SM8750: the DWC3 at usb@a600000 as an xHCI, the QMP USB3/DP combo PHY,
-// the WCD9395 SBU switch, the PMIH010x Type-C block, the DSP's UCSI and port notifications) for macOS 27, native at EL1.
-// Design, the macOS-side verdict, the ladder and the test plan: docs/drivers/usb-host.md. Facts and their sources: UsbHostHw.h.
-// This is level 1 only, separate from PianoDwc3 (the device-mode debug console, which keeps the controller):
+// Xiaomi Pad 7 Pro (muyu), SM8635. MuyuPower owns GLINK and UCSI.
+// See ../MUYU-USB-VALIDATION.md for the hardware sources and boot matrix.
 //   piano-usbhost=1  a read-only survey, logged as "PianoUsbHost: ..." lines: the Type-C state (PMIC Type-C block and the eUSB2
 //                    repeater over the SPMI observer channel), the USB power
 //                    domains and clocks, the DWC3 role (GCTL.PRTCAPDIR), PHY and glue words, the xHCI capability words (only with
@@ -12,9 +10,7 @@
 //   piano-usbhost=2  the same, then a watch: the Type-C state, the core's role and the PHY's mux re-read every
 //                    piano-usbhost-period ms for piano-usbhost-watch s; a line for every change (plug, unplug, orientation)
 // Levels 1 and 2 write nothing: every MMIO access is a load (UsbHostSurvey.h has no store); the only store is the SPMI observer
-// channel's read command (package/PianoPower/SpmiObserver.h), as PianoPower's level 1. Not read: the WCD9395 (an I2C transaction
-// needs the pins and the QUP engine set up), the DSP (UCSI and port notifications need PianoPower's level 2), the M31 PHY
-// (PianoDwc3's probe reads it). Without piano-usbhost the driver declines in probe() and maps nothing.
+// channel's read command.
 //   piano-usbhost=5  (H5) the survey, then host mode with our own minimal xHCI probe (XhciHost.h, host-tested): the SMMU stream
 //                    0x40 through a bypass bank (PianoDwc3's SmmuStream.h; in start(), on the matching thread), the DWC3 switched
 //                    to host (the device controller stopped, the VBUS/session override cleared and the UTMI clock selected as the
@@ -31,10 +27,9 @@
 //                    PianoXhciHost instead (path A2: package/PianoXhciHost, three overrides of the collection's AppleUSBXHCI -
 //                    always-on power, and the 64-bit register read/write pair a DWC3 needs; linked with PIANO_USBHOST_A2=1,
 //                    whose collection has no A1 personality, so only one client can ever match the nub).
-// Levels 5 and 6 refuse while PianoDwc3 owns the controller (piano-usb >= 2), except level 5 with piano-usbhost-back=S and a
-// piano-usb-delay that starts PianoDwc3's takeover at least 30 s after the host session ends (a hand-off by time, no PianoDwc3 code).
+// With piano-usb >= 2, standalone levels 5 and 6 become a read-only survey.
 // Other arguments: piano-usbhost-delay=S (wait first, default 0), piano-usbhost-xhci=0|1|2 (default 1; 2 walks the xHCI registers
-// in device mode too), piano-usbhost-qmp=0 (skip the PHY), piano-usbhost-spmi=0|1 (default 1, 0 when piano-power is set: PianoPower
+// in device mode too), piano-usbhost-qmp=0 (skip the PHY), piano-usbhost-spmi=0|1 (default 1, 0 when piano-power is set: MuyuPower
 // reads the same Type-C block on its own schedule and one observer channel serves one reader at a time), piano-usbhost-watch=S
 // (default 300; at levels 5/6 the host session's port watch), piano-usbhost-period=MS (default 1000, at least 100); levels 5/6:
 // piano-usbhost-back=S (0: stay in host mode), -csr=0|1|2 (GCTL soft reset: never, always, Linux's rule; default 2), -utmi=0|1
@@ -62,6 +57,9 @@
 #include <stdarg.h>
 #include <sys/sysctl.h>
 #include "ControllerLoan.h"
+#include "QmpPhy.h"
+#include <PianoPowerContract.h>
+#include <IOKit/IOMessage.h>
 #include "UsbDomain.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
@@ -77,12 +75,10 @@
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
 #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
-#include <PianoUsbcContract.h>   // PianoPower's USB-C relay (UCSI)
-#include <PianoAdspContract.h>   // PianoPower's USB-C port events (the port notifications, read only)
-#if defined(MUYU_USBHOST_STANDALONE)
+#include <PianoUsbcContract.h>   // MuyuPower's USB-C relay (UCSI)
+#include <PianoAdspContract.h>   // MuyuPower's USB-C port events (the port notifications, read only)
 #include "MuyuAdspGlink.h"
-#include "SpeakerMix.h"
-#endif
+#include "MuyuPowerClient.h"
 
 SYSCTL_DECL(_kern);
 
@@ -97,30 +93,19 @@ int piano_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
 int piano_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 // The same write for the panic flow: it gives up when the SPMI lock stays taken for 2 ms (a CPU the panic stopped holds it).
 int piano_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
-#if defined(MUYU_USBHOST_STANDALONE)
 IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 boolean_t pmap_valid_address(uint64_t addr);
-#endif
 }
 
 namespace {
 
-#if defined(MUYU_USBHOST_STANDALONE)
-constexpr bool kStandaloneBuild = true;
-#else
-constexpr bool kStandaloneBuild = false;
-#endif
 
 struct Args {
+  bool train, sinkHost;
   uint32_t level, delay, xhci, qmp, spmi, watch, period;
-  uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2, drp, repeater, qmpMux;   // levels 5 and 6
+  uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2, repeater, qmpMux;   // levels 5 and 6
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
-#if defined(MUYU_USBHOST_STANDALONE)
-  uint32_t adsp, adspStop, adspQmp, adspRpmh, adspMap, diag;
-  char adspFw[80];
-  uint32_t power, powerDelay, chargeLimit, chargeCapMa, powerCurrentSign;
-  bool powerEmergency, powerSelftest;
-#endif
+  uint32_t adsp, diag, power;
 };
 Args gArgs;
 uint64_t gHostDeadline;
@@ -132,63 +117,18 @@ uint32_t bootArg(const char *name, uint32_t fallback)
   return v;
 }
 
-#if defined(MUYU_USBHOST_STANDALONE)
-uint32_t muyuAudioMode() { return bootArg("muyu-audio", 192u); }
-bool muyuAudioMicTest() { return bootArg("muyu-audio-mic-test", 0) != 0; }
-bool muyuAudioCore() { return !muyuAudioMicTest() && (muyuAudioMode() & 0x40u) != 0; }
-bool muyuAudioCoreMic() { return !muyuAudioMicTest() && (muyuAudioMode() & 0x80u) != 0; }
-bool muyuAudioStandalone() { return muyuAudioCore() || muyuAudioCoreMic() || muyuAudioMicTest(); }
-
-muyuadsp::MuyuAdspConfig buildAdspConfig(void *owner)
-{
-  muyuadsp::MuyuAdspConfig cfg;
-  const unsigned mode = muyuAudioMode();
-  cfg.coreAudio = muyuAudioCore();
-  cfg.micTest = muyuAudioMicTest();
-  cfg.coreAudioMic = muyuAudioCoreMic();
-  cfg.audio = ((mode & 2u) != 0) || cfg.coreAudio || cfg.coreAudioMic || cfg.micTest;
-  cfg.slotTest = !cfg.coreAudio && !cfg.micTest && mode == 62;
-  cfg.play = !cfg.coreAudio && !cfg.micTest && (mode == 14 || mode == 30 || cfg.slotTest);
-  cfg.tone = !cfg.coreAudio && !cfg.micTest && (mode == 30 || cfg.slotTest);
-  cfg.audioAtten = muyuaudio::muyu_clamp_atten(bootArg("muyu-audio-atten", muyuaudio::kDefaultCoreAudioAtten));
-  cfg.audioSwapLR = bootArg("muyu-audio-swap-lr", 0) != 0;
-  const uint32_t adcGain = bootArg("muyu-mic-adc-gain", 0xffffffffu);
-  const uint32_t decGain = bootArg("muyu-mic-dec-gain", 0xffffffffu);
-  if (adcGain != 0xffffffffu) cfg.micAdcGain = int32_t(adcGain > 31u ? 31u : adcGain);
-  if (decGain != 0xffffffffu) cfg.micDecGain = int32_t(decGain > 84u ? 84u : decGain);
-  cfg.stopStep = gArgs.adspStop;
-  cfg.qmp = gArgs.adspQmp;
-  cfg.rpmh = gArgs.adspRpmh;
-  cfg.mapMode = gArgs.adspMap;
-  strlcpy(cfg.fwDir, gArgs.adspFw, sizeof cfg.fwDir);
-  cfg.power = gArgs.power;
-  cfg.chargeLimit = gArgs.chargeLimit;
-  cfg.chargeCapMa = gArgs.chargeCapMa;
-  cfg.currentSignMode = gArgs.powerCurrentSign;
-  cfg.emergencySleep = gArgs.powerEmergency;
-  cfg.powerOwner = owner;
-  return cfg;
-}
-#endif
 
 void readArgs()
 {
-#if defined(MUYU_USBHOST_STANDALONE)
   gArgs.level = bootArg("piano-usbhost", standalone::defaultHostLevel(true));
   gArgs.delay = bootArg("piano-usbhost-delay", standalone::defaultHostDelay(true, gArgs.level >= 1 && gArgs.level <= 6 ? gArgs.level : 2));
-#else
-  gArgs.level = bootArg("piano-usbhost", 0);
-  gArgs.delay = bootArg("piano-usbhost-delay", 0);
-#endif
   if (gArgs.delay > 600) gArgs.delay = 600;
   gArgs.xhci = bootArg("piano-usbhost-xhci", 1);
   if (gArgs.xhci > 2) gArgs.xhci = 2;
   gArgs.qmp = bootArg("piano-usbhost-qmp", 1);
-#if defined(MUYU_USBHOST_STANDALONE)
+  gArgs.train = gArgs.qmp && bootArg("piano-usbhost-qmp-init", 0) == 1;
+  gArgs.sinkHost = bootArg("piano-usbhost-sinkhost", 0) == 1;
   gArgs.spmi = bootArg("piano-usbhost-spmi", 1);
-#else
-  gArgs.spmi = bootArg("piano-usbhost-spmi", 0);
-#endif
   gArgs.watch = bootArg("piano-usbhost-watch", 300);
   if (gArgs.watch > 3600) gArgs.watch = 3600;
   gArgs.period = bootArg("piano-usbhost-period", 1000);
@@ -199,11 +139,7 @@ void readArgs()
   if (gArgs.back > 3600) gArgs.back = 3600;
   gArgs.csr = bootArg("piano-usbhost-csr", 2);
   if (gArgs.csr > 2) gArgs.csr = 2;
-#if defined(MUYU_USBHOST_STANDALONE)
   gArgs.utmi = bootArg("piano-usbhost-utmi", standalone::defaultUtmiAsPipe(true) ? 1u : 0u) != 0;
-#else
-  gArgs.utmi = bootArg("piano-usbhost-utmi", 1) != 0;
-#endif
   gArgs.reset = bootArg("piano-usbhost-reset", 0) != 0;
   gArgs.smmu = bootArg("piano-usbhost-smmu", gArgs.level == 6 ? 2 : 1);
   if (gArgs.smmu > 2) gArgs.smmu = 2;
@@ -215,47 +151,22 @@ void readArgs()
   gArgs.irq = bootArg("piano-usbhost-irq", 1) != 0;
   // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: three overrides of the collection's
   // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
-#if defined(MUYU_USBHOST_STANDALONE)
   const uint32_t effectiveLevel = (gArgs.level >= 1 && gArgs.level <= 6) ? gArgs.level : 2;
   gArgs.probe = bootArg("piano-usbhost-probe", standalone::defaultHostProbe(true, effectiveLevel) ? 1u : 0u) != 0;
   gArgs.a2 = bootArg("piano-usbhost-a2", standalone::defaultUseA2(true) ? 1u : 0u) != 0;
-  gArgs.drp = bootArg("piano-usbhost-drp", standalone::defaultHostDrp(true) ? 1u : 0u) != 0;
   gArgs.repeater = bootArg("piano-usbhost-repeater", 1) != 0;
   gArgs.qmpMux = bootArg("piano-usbhost-qmp-mux", standalone::defaultQmpMux(true) ? 1u : 0u) != 0;
   gArgs.adsp = bootArg("piano-usbhost-adsp", standalone::defaultAdspMode(true, effectiveLevel));
   if (gArgs.adsp > 2) gArgs.adsp = 2;
-  gArgs.adspStop = bootArg("piano-usbhost-adsp-stop", 0);
-  gArgs.adspQmp = bootArg("piano-usbhost-adsp-qmp", 1) != 0;
-  gArgs.adspRpmh = bootArg("piano-usbhost-adsp-rpmh", 1) != 0;
-  gArgs.adspMap = bootArg("piano-usbhost-adsp-map", 0);
-  if (gArgs.adspMap > 2) gArgs.adspMap = 0;
   gArgs.diag = bootArg("piano-usbhost-diag", 0) != 0;
-  if (!PE_parse_boot_argn("piano-usbhost-adsp-fw", gArgs.adspFw, sizeof gArgs.adspFw)) gArgs.adspFw[0] = 0;
   gArgs.power = bootArg("muyu-power", 2);
   if (gArgs.power > 2) gArgs.power = 2;
-  gArgs.powerDelay = bootArg("muyu-power-delay", 10);
-  if (gArgs.powerDelay > 600) gArgs.powerDelay = 600;
-  gArgs.chargeLimit = bootArg("muyu-charge-limit", 0);
-  if (!muyupower::MuyuChargePolicy::validLimitPct(gArgs.chargeLimit)) gArgs.chargeLimit = 0;
-  gArgs.chargeCapMa = bootArg("muyu-charge-ma", 0);
-  if (!muyupower::MuyuChargePolicy::validChargeCapMa(gArgs.chargeCapMa)) gArgs.chargeCapMa = 0;
-  gArgs.powerCurrentSign = bootArg("muyu-power-current-sign", 0);
-  if (gArgs.powerCurrentSign > 2) gArgs.powerCurrentSign = 0;
-  gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
-  gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
-#else
-  gArgs.probe = bootArg("piano-usbhost-probe", 1) != 0;
-  gArgs.a2 = bootArg("piano-usbhost-a2", 0) != 0;
-  gArgs.drp = 0;
-  gArgs.repeater = 0;
-  gArgs.qmpMux = 0;
-#endif
   gArgs.handoff = bootArg("piano-usbhost-handoff", 0);   // levels 3/4: 0 the decision only, 5 host with our probe, 6 with Apple's xHCI
   if (gArgs.handoff != 5 && gArgs.handoff != 6) gArgs.handoff = 0;
   gArgs.debounce = bootArg("piano-usbhost-debounce", 1000);
   if (gArgs.debounce > 10000) gArgs.debounce = 10000;
-  gArgs.uor = bootArg("piano-usbhost-uor", 0);           // level 4: SET_UOR once per generation (1 DFP, 2 UFP); a test switch
-  if (gArgs.uor > 2) gArgs.uor = 0;
+  gArgs.uor = bootArg("piano-usbhost-uor", 0);           // 1 requests DFP once per eligible PD epoch
+  if (gArgs.uor != 1) gArgs.uor = 0;
   if (gArgs.handoff && (gArgs.level == 3 || gArgs.level == 4)) {
     gArgs.smmu = bootArg("piano-usbhost-smmu", 2);
     if (gArgs.smmu > 2) gArgs.smmu = 2;
@@ -281,80 +192,7 @@ void stage(int32_t value, const char *what)
   note("%s %d: %s", value < 0 ? "FAILED at stage" : "stage", value < 0 ? -value : value, what);
 }
 
-uint64_t nowMs()
-{
-  uint64_t ns = 0;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  return ns / 1000000;
-}
-
-// Explicit ldr/str, as the other piano kexts (a store's value always in a register, never the zero register: Qualcomm's trapped
-// MMIO). At levels 1 and 2 the only str is the SPMI observer command (ioWr below); levels 5 and 6 store through store().
-inline uint32_t rd32(uintptr_t a)
-{
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
-  return v;
-}
-inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
-inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
-
-// ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
-// The survey decides which addresses it loads (UsbHostSurvey.h, host-tested); a page is mapped the first time one of its words is
-// loaded (PianoAudio's scheme).
-struct Page {
-  uint64_t pa;
-  IOMemoryMap *map;
-  uintptr_t va;
-};
-constexpr unsigned kMaxPages = 128;
-Page gPages[kMaxPages];
-unsigned gPageCount, gMapFailures;
-uint64_t gLoads, gStores;
-
-uintptr_t pageVa(uint64_t pa)
-{
-  const uint64_t base = pa & ~0xfffull;
-  for (unsigned i = 0; i < gPageCount; ++i)
-    if (gPages[i].pa == base) return gPages[i].va;
-  if (gPageCount == kMaxPages) {
-    static bool fullLogged = false;
-    if (!fullLogged) {
-      fullLogged = true;
-      note("mmio: page table full (%u pages) at %#llx", kMaxPages, (unsigned long long)base);
-    }
-    return 0;
-  }
-  IODeviceMemory *m = IODeviceMemory::withRange(base, 0x1000);
-  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  if (!map) return 0;
-  gPages[gPageCount] = {base, map, uintptr_t(map->getVirtualAddress())};
-  return gPages[gPageCount++].va;
-}
-
-uint32_t load(uint64_t pa)
-{
-  const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return 0xffffffffu;
-  }
-  ++gLoads;
-  return rd32(va + uintptr_t(pa & 0xfff));
-}
-// Levels 5 and 6 only (XhciHost.h decides what and when), each store followed by a dsb.
-void store(uint64_t pa, uint32_t v)
-{
-  const uintptr_t va = pageVa(pa);
-  if (!va) {
-    ++gMapFailures;
-    return;
-  }
-  ++gStores;
-  wr32(va + uintptr_t(pa & 0xfff), v);
-  dsb();
-}
+#include "UsbMmio.inc"
 
 void unmapAll()
 {
@@ -363,22 +201,8 @@ void unmapAll()
 }
 
 // ------------------------------------------------------------------------------------------------------------ SPMI (read only)
-struct Region {
-  IOMemoryMap *map;
-  uintptr_t va;
-};
-Region gCore, gCnfg, gObsv, gRepChnl, gTypecChnl;
+Region gCore, gCnfg, gObsv, gRepChnl;
 
-bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
-{
-  if (r.va) return true;
-  const uint64_t base = pa & ~0xfffull, length = ((pa + bytes + 0xfff) & ~0xfffull) - base;
-  IODeviceMemory *m = IODeviceMemory::withRange(base, length);
-  r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  r.va = r.map ? uintptr_t(r.map->getVirtualAddress()) + uintptr_t(pa - base) : 0;
-  return r.va != 0;
-}
 void unmapRegion(Region &r)
 {
   if (r.map) r.map->release();
@@ -409,7 +233,6 @@ bool spmiByte(int apid, uint8_t reg, uint8_t &value)
   return pianopower::spmiRead(gIo, apid, reg, &value, 1) == pianopower::ReadResult::ok;
 }
 
-#if defined(MUYU_USBHOST_STANDALONE)
 struct RepeaterSaved {
   bool valid = false;
   uint8_t tuning[sizeof erhaiusb::repeater / sizeof erhaiusb::repeater[0]] = {};
@@ -430,22 +253,28 @@ bool spmiWriteByte(const Region &chnl, uint8_t reg, uint8_t val, uint32_t &statu
   return r == pianospmi::Result::ok;
 }
 
-void repeaterSetHost(bool host, bool allowMap = true)
+bool repeaterSetHost(bool host, bool allowMap = true)
 {
   if (!gArgs.repeater) {
     note("repeater: %s mode skipped (piano-usbhost-repeater=0)", host ? "host" : "device");
-    return;
+    return true;
   }
   if (!gSpmi.up || gSpmi.repeaterApid < 0 || gSpmi.repeaterOwner != 0) {
     note("repeater: %s mode skipped (up=%u apid=%d owner=%u)", host ? "host" : "device", gSpmi.up, gSpmi.repeaterApid,
          gSpmi.repeaterOwner);
-    return;
+    return false;
+  }
+  if ((!gCore.va && !mapRegion(gCore, pianopower::kSpmiCore, pianopower::kSpmiCoreBytes)) ||
+      (!gCnfg.va && !mapRegion(gCnfg, pianopower::kSpmiCnfg, pianopower::kSpmiCnfgBytes)) ||
+      (!gObsv.va && !mapRegion(gObsv, pianopower::kSpmiObsv, pianopower::kSpmiObsvBytes))) {
+    note("repeater: SPMI observer windows do not map");
+    return false;
   }
   const uint64_t chnlPa = pianohw::kSpmiChnl + uint64_t(gSpmi.repeaterApid) * pianohw::kSpmiChnlStride;
   note("repeater: %s mode: apid %d chnl %#llx", host ? "host" : "device", gSpmi.repeaterApid, (unsigned long long)chnlPa);
   if (!gRepChnl.va && (!allowMap || !mapRegion(gRepChnl, chnlPa, 0x1000))) {
     note("repeater: SPMI write channel %#llx %s", (unsigned long long)chnlPa, allowMap ? "does not map" : "not mapped");
-    return;
+    return false;
   }
   const size_t n = sizeof erhaiusb::repeater / sizeof erhaiusb::repeater[0];
   bool ok = true;
@@ -459,14 +288,17 @@ void repeaterSetHost(bool host, bool allowMap = true)
     }
   };
   uint8_t feCur = 0, fvCur = 0;
-  (void)spmiByte(gSpmi.repeaterApid, kRepForceEn5, feCur);
-  (void)spmiByte(gSpmi.repeaterApid, kRepForceVal5, fvCur);
+  if (!spmiByte(gSpmi.repeaterApid, kRepForceEn5, feCur) || !spmiByte(gSpmi.repeaterApid, kRepForceVal5, fvCur)) {
+    note("repeater: %s mode refused (force registers unreadable)", host ? "host" : "device");
+    return false;
+  }
   if (host) {
     if (!gRepSaved.valid) {
       bool savedOk = true;
       for (size_t i = 0; i < n; ++i)
         if (!spmiByte(gSpmi.repeaterApid, erhaiusb::repeater[i].reg, gRepSaved.tuning[i])) savedOk = false;
-      gRepSaved.valid = savedOk;
+      if (!savedOk) { note("repeater: host mode refused (cannot save board tuning)"); return false; }
+      gRepSaved.valid = true;
     }
     for (size_t i = 0; i < n; ++i) wrRep(erhaiusb::repeater[i].reg, erhaiusb::repeater[i].value);
     wrRep(kRepForceEn5, standalone::repeaterForceByte(feCur, true));
@@ -476,18 +308,29 @@ void repeaterSetHost(bool host, bool allowMap = true)
     wrRep(kRepForceVal5, standalone::repeaterForceByte(fvCur, false));
     if (gRepSaved.valid) {
       for (size_t i = 0; i < n; ++i) wrRep(erhaiusb::repeater[i].reg, gRepSaved.tuning[i]);
-      gRepSaved.valid = false;
     }
   }
   uint8_t st = 0xff, en = 0xff, fe = 0xff, fv = 0xff;
   const bool rb = spmiByte(gSpmi.repeaterApid, kRepStatus, st) && spmiByte(gSpmi.repeaterApid, kRepEnable, en) &&
                   spmiByte(gSpmi.repeaterApid, kRepForceEn5, fe) && spmiByte(gSpmi.repeaterApid, kRepForceVal5, fv);
+  bool verified = rb && ok && (((fe & kRepForce19p2) != 0) == host) && (((fv & kRepForce19p2) != 0) == host);
+  for (size_t i = 0; i < n && verified && (host || gRepSaved.valid); ++i) {
+    uint8_t actual = 0;
+    const uint8_t expected = host ? erhaiusb::repeater[i].value : gRepSaved.tuning[i];
+    verified = spmiByte(gSpmi.repeaterApid, erhaiusb::repeater[i].reg, actual) && actual == expected;
+  }
+  if (verified && !host) gRepSaved.valid = false;
   note("repeater: %s mode %s (err reg %#x st %#x) -> status %02x enable %02x force_en_5 %02x force_val_5 %02x%s",
-       host ? "host" : "device", ok ? "written" : "FAILED", errReg, errSt, st, en, fe, fv, rb ? "" : " (readback failed)");
+       host ? "host" : "device", verified ? "verified" : "FAILED", errReg, errSt, st, en, fe, fv, rb ? "" : " (readback failed)");
+  if (host && !verified) {
+    note("repeater: host configuration did not verify; restoring device settings");
+    (void)repeaterSetHost(false, allowMap);
+  }
+  return verified;
 }
 
 constexpr uint8_t kDcdcOtgStatus = 0x09, kDcdcCmdOtg = 0x40, kDcdcOtgCfg = 0x53;
-standalone::ModeRestore gTypecModeRestore;
+
 
 void logDcdcOtg(const char *when)
 {
@@ -499,47 +342,9 @@ void logDcdcOtg(const char *when)
        gSpmi.charger.dcdc.address, a, gSpmi.charger.dcdc.owner, st, cmd, cfg, ok ? "" : " (partial read)");
 }
 
-void typecSetHostDrp(bool enable, bool allowMap = true)
-{
-  logDcdcOtg(enable ? "host-enter" : "host-exit");
-  if (!gArgs.drp) {
-    note("Type-C DRP (%s): skipped (piano-usbhost-drp=0)", enable ? "enter" : "exit");
-    return;
-  }
-  if (!gSpmi.up || !gSpmi.charger.found || gSpmi.charger.typec.apid < 0 || gSpmi.charger.typec.owner != 0) {
-    note("Type-C DRP (%s): skipped (up=%u found=%u apid=%d owner=%u)", enable ? "enter" : "exit", gSpmi.up,
-         gSpmi.charger.found, gSpmi.charger.typec.apid, gSpmi.charger.typec.owner);
-    return;
-  }
-  const int a = gSpmi.charger.typec.apid;
-  const uint64_t chnlPa = pianohw::kSpmiChnl + uint64_t(a) * pianohw::kSpmiChnlStride;
-  note("Type-C DRP (%s): apid %d chnl %#llx", enable ? "enter" : "exit", a, (unsigned long long)chnlPa);
-  if (!gTypecChnl.va && (!allowMap || !mapRegion(gTypecChnl, chnlPa, 0x1000))) {
-    note("Type-C DRP: SPMI write channel %#llx %s", (unsigned long long)chnlPa, allowMap ? "does not map" : "not mapped");
-    return;
-  }
-  bool ok = true;
-  uint32_t spmiSt = 0;
-  if (enable) {
-    uint8_t cur = kModeSinkOnly;
-    standalone::beginSave(gTypecModeRestore, spmiByte(a, kTcModeCfg, cur), cur);
-    // dual-role (DRP): stay sink on Rp, source VBUS only on Rd
-    ok = spmiWriteByte(gTypecChnl, kTcModeCfg, standalone::kHostDrpMode, spmiSt);
-  } else {
-    uint8_t restore = 0;
-    if (standalone::takeRestore(gTypecModeRestore, restore)) ok = spmiWriteByte(gTypecChnl, kTcModeCfg, restore, spmiSt);
-  }
-  uint8_t mode = 0xff, snk = 0xff, src = 0xff, misc = 0xff, sm = 0xff;
-  const bool rb = spmiByte(a, kTcModeCfg, mode) && spmiByte(a, kTcSnkStatus, snk) && spmiByte(a, kTcSrcStatus, src) &&
-                  spmiByte(a, kTcMisc, misc) && spmiByte(a, kTcSmStatus, sm);
-  note("Type-C DRP (%s): %s (st %#x) -> mode %02x (%s) saved %02x snk %02x src %02x misc %02x sm %02x%s",
-       enable ? "enter" : "exit", ok ? "written" : "FAILED", spmiSt, mode, portModeName(mode), gTypecModeRestore.value,
-       snk, src, misc, sm, rb ? "" : " (readback failed)");
-}
-
 IOService *gStandaloneService = nullptr;
 volatile uint32_t gStandaloneStop = 0;       // 0 running, 1 halt/restart, 2 panic
-volatile uint32_t gStandaloneHwArmed = 0;    // 1 while host DRP / repeater overrides are armed
+volatile uint32_t gStandaloneHwArmed = 0;    // 1 while repeater overrides are armed
 volatile uint32_t gStandaloneRestored = 0;   // 1 once restore executed for current session
 pianoirq::Waiter gStandaloneWake;
 
@@ -553,20 +358,17 @@ void standaloneSleep(uint32_t ms)
 
 void standaloneRestoreHardware(const char *why, bool allowMap)
 {
-  muyuadsp::muyu_adsp_request_stop();
+  // A host switch failure must not tear down the battery transport.
+  if (!gArgs.power) muyuadsp::muyu_adsp_request_stop();
   if (!__atomic_load_n(&gStandaloneHwArmed, __ATOMIC_ACQUIRE)) return;
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gStandaloneRestored, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
     return;
-  typecSetHostDrp(false, allowMap);
+  logDcdcOtg("host-exit");
   repeaterSetHost(false, allowMap);
   __atomic_store_n(&gStandaloneHwArmed, 0u, __ATOMIC_RELEASE);
   note("standalone: hardware restored (%s)", why);
 }
-#else
-inline bool standaloneStopRequested() { return false; }
-inline void standaloneSleep(uint32_t ms) { IOSleep(ms); }
-#endif
 
 bool spmiUp()
 {
@@ -766,266 +568,39 @@ void summary(const TypecView &v, bool typecOk, const Clocks &c, const Core &k, c
 }
 
 // ---------------------------------------------------------------------------------------------- levels 5 and 6: the hardware
-// The DMA region of our own xHCI probe: physically contiguous, 64 KiB aligned, below 4 GiB when possible (then every high half is
-// 0 and the 64-bit write order cannot matter), else below 2^36. The core reaches it without cache coherence (a bypass bank): the
-// CPU uses a second, write-combined (Normal non-cacheable) mapping only, after the cacheable alias is cleaned out of the caches
-// (PianoDwc3's and PianoWifi's pattern). Kept for the life of the kernel once the controller has seen it.
-struct Dma {
-  IOBufferMemoryDescriptor *buffer;
-  IOMemoryMap *map;
-  uint8_t *va;
-  uint64_t bus;
-  uint32_t bytes;
-  bool below4g;
-};
-Dma gDma;
-smmudram::Map gDram;   // what PianoDwc3's stage-1 table for stream 0x40 maps (DramStage1.h): the memory XNU manages
-
-void cleanToPoc(const void *start, size_t length)
-{
-  uint64_t ctr = 0;
-  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-  const uintptr_t line = uintptr_t(4) << ((ctr >> 16) & 15);
-  for (uintptr_t a = uintptr_t(start) & ~(line - 1); a < uintptr_t(start) + length; a += line) {
-    __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
-  }
-  dsb();
-}
-
-bool dmaAlloc(uint32_t bytes)
-{
-  if (gDma.va) return gDma.bytes >= bytes && (gArgs.smmu != 2 || gDram.covers(gDma.bus, gDma.bytes));
-  const uint64_t masks[2] = {0x00000000ffff0000ull, 0x0000000fffff0000ull};
-  for (unsigned i = 0; i < 2 && !gDma.va; ++i) {
-    IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, masks[i]);
-    if (!b) continue;
-    if (b->prepare() != kIOReturnSuccess) {
-      b->release();
-      continue;
-    }
-    IOByteCount contiguous = 0;
-    const uint64_t pa = b->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-    uint8_t *cached = static_cast<uint8_t *>(b->getBytesNoCopy());
-    if (!pa || (pa & (kRegionAlign - 1)) || contiguous < bytes || !cached || (gArgs.smmu == 2 && !gDram.covers(pa, bytes))) {
-      b->complete();
-      b->release();
-      continue;
-    }
-    bzero(cached, bytes);
-    if (standalone::useCoherentDma(gArgs.smmu)) {
-      dsb();
-      gDma = {b, nullptr, cached, pa, bytes, i == 0};
-      continue;
-    }
-    cleanToPoc(cached, bytes);
-    IOMemoryMap *m = b->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-    if (!m) {
-      b->complete();
-      b->release();
-      continue;
-    }
-    gDma = {b, m, reinterpret_cast<uint8_t *>(m->getVirtualAddress()), pa, bytes, i == 0};
-  }
-  return gDma.va != nullptr;
-}
-
-// XhciHost.h's Hal: MMIO through the on-demand pages (load/store), the DMA region through its write-combined mapping.
-struct KernelHal {
-  uint32_t rd(uint64_t pa) { return load(pa); }
-  void wr(uint64_t pa, uint32_t v) { store(pa, v); }
-  void delayUs(uint32_t us) { IODelay(us); }
-  void sleepMs(uint32_t ms) { IOSleep(ms); }
-  // The USB30 GDSC and the four branch clocks of the core and its glue, re-read now (the QSCRATCH store gate, K:7dffd78b342d).
-  bool glueClocked()
-  {
-    using namespace pianohw;
-    return gdscOn(load(kGcc + kGccUsb30Gdsc)) && branchOn(load(kGcc + kGccUsb30Master)) && branchOn(load(kGcc + kGccUsb30Sleep)) &&
-           branchOn(load(kGcc + kGccCfgNocUsb3Axi)) && branchOn(load(kGcc + kGccAggreUsb3Axi));
-  }
-  uint32_t memRd(uint32_t off) { return off + 4 <= gDma.bytes ? rd32(uintptr_t(gDma.va) + off) : 0; }
-  void memWr(uint32_t off, uint32_t v)
-  {
-    if (off + 4 <= gDma.bytes) wr32(uintptr_t(gDma.va) + off, v);
-  }
-  void memBarrier() { dsb(); }
-  uint64_t dmaBus() const { return gDma.bus; }
-};
-KernelHal gHal;
-
-// The SMMU stream 0x40: 1 a bypass bank (PianoDwc3's SmmuStream.h: fine for our non-cacheable rings), 2 the identity-mapped stage 1
-// bank, write-back (SmmuIdentity.h: coherent, for Apple's xHCI): in shared builds PianoDwc3 sets it up (here it is borrowed); under
-// MUYU_USBHOST_STANDALONE=1 PianoUsbHost owns and initializes the boot-lifetime WB stage-1 domain for stream 0x40 itself.
-// In start(), on the matching thread, as PianoDwc3 does (the stream-match registers are not touched later from another thread).
-Region gSmmu;
-#if defined(MUYU_USBHOST_STANDALONE)
-IOBufferMemoryDescriptor *gIdentityTable;
-uint64_t gIdentityPa;
-pianousbhost::IdentityPlan gIdentity;
-pianousbhost::IdentityTxn gIdentityTx;
-bool gIdentityReady;
-#endif
-uint32_t smmuRd(uint32_t off) { return rd32(gSmmu.va + off); }
-void smmuWr(uint32_t off, uint32_t v)
-{
-  wr32(gSmmu.va + off, v);
-  dsb();
-}
-bool smmuSetup(uint32_t mode)
-{
-  using namespace pianohw;
-  if (!mapRegion(gSmmu, kSmmu, kSmmuBytes)) {
-    note("smmu: the apps SMMU does not map: stream %#x left alone", kUsbStream);
-    return false;
-  }
-  if (mode == 1) {
-    Sm8750AppsSmmuGuard guard(0x55484231u);
-    if (!guard.held) return false;
-    const uint64_t deadline = nowMs() + 100;
-    const auto expired = [deadline] { return nowMs() >= deadline; };
-    const pianousb::SmmuPlan p = pianousb::planSmmuStream(kUsbStream, kSmmuBytes, smmuRd);
-    const char *failure = pianousb::applySmmuStream(p, kUsbStream, smmuRd, smmuWr, expired);
-    note("smmu: stream %#x: %s (groups %u banks %u; slot %u bank %u%s; smr %08x s2cr %08x)", kUsbStream,
-         failure ? failure : p.keep ? "kept: it already bypasses" : "through a bypass bank (non-coherent: our rings are non-cacheable)",
-         p.groups, p.banks, p.slot, p.bank, p.reuse ? ", the existing entry" : "", p.slot < 128 ? smmuRd(0x800 + 4 * p.slot) : 0,
-         p.slot < 128 ? smmuRd(0xc00 + 4 * p.slot) : 0);
-    return failure == nullptr;
-  }
-#if defined(MUYU_USBHOST_STANDALONE)
-  if (mode != 2) return false;
-  if (gIdentityReady) return true;
-  if (gIdentityTx.held) {
-    note("smmu: prior unwind held DMA/table; stream %#x left alone", kUsbStream);
-    return false;
-  }
-  if (!gHal.glueClocked()) {
-    note("smmu: core/glue not clocked: stream %#x left alone", kUsbStream);
-    return false;
-  }
-  const char *haltErr = nullptr;
-  if (!standalone::quiesceDwc3ForSmmu(
-          [](uint64_t pa) { return load(pa); },
-          [](uint64_t pa, uint32_t v) { store(pa, v); },
-          [](uint32_t us) { IODelay(us); }, &haltErr)) {
-    note("smmu: %s; no SMMU writes", haltErr ? haltErr : "controller halt failed");
-    return false;
-  }
-  smmudram::collectXnu(gDram);
-  const unsigned pages = smmudram::buildTables(gDram, nullptr, 0, ~0u);
-  if (!pages) {
-    note("smmu: no stage-1 tables for memory map (%u runs, overflow %u)", gDram.count, gDram.overflow);
-    return false;
-  }
-  const uint32_t bytes = pages * 4096;
-  IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-      kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0x0000000ffffff000ull);
-  if (!tbl || tbl->prepare() != kIOReturnSuccess) {
-    if (tbl) tbl->release();
-    note("smmu: stage-1 table allocation failed (%u pages)", pages);
-    return false;
-  }
-  IOByteCount contiguous = 0;
-  const uint64_t pa = tbl->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-  auto *table = static_cast<uint64_t *>(tbl->getBytesNoCopy());
-  if (!table || contiguous < bytes || (pa & 4095) || smmudram::buildTables(gDram, table, pa, pages) != pages) {
-    tbl->complete();
-    tbl->release();
-    note("smmu: stage-1 table build failed (pa %#llx contiguous %llu/%u)", (unsigned long long)pa, (unsigned long long)contiguous, bytes);
-    return false;
-  }
-  cleanToPoc(table, bytes);
-  bool lockTimedOut = false, verified = false, safe = false;
-  const char *failure = nullptr;
-  uint64_t elapsedMs = 0;
-  uint32_t fsr = 0;
-  {
-    Sm8750AppsSmmuGuard guard(0x55484231u);
-    if (!guard.held) {
-      lockTimedOut = true;
-    } else {
-      gIdentity = planSmmuIdentity(kUsbStream, kSmmuBytes, smmuRd);
-      if (!gIdentity.error) {
-        const uint64_t startMs = nowMs(), deadline = startMs + 100;
-        failure = applySmmuIdentity(gIdentity, kUsbStream, pa, smmuRd, smmuWr,
-                                    [deadline] { return nowMs() >= deadline; }, gIdentityTx,
-                                    [](uint32_t, uint32_t, uint32_t, uint32_t) {});
-        elapsedMs = nowMs() - startMs;
-        if (failure) {
-          const uint64_t uEnd = nowMs() + 100;
-          safe = unwindSmmuIdentity(gIdentity, smmuRd, smmuWr, [uEnd] { return nowMs() >= uEnd; }, gIdentityTx);
-        } else {
-          fsr = smmuRd(gIdentity.cb() + kCbFsr);
-          uint64_t stamp = 0;
-          verified = verifySmmuIdentity(gIdentity, pa, smmuRd, [](uint32_t, uint32_t, uint32_t, uint32_t) {}) &&
-                     smmuRd(0x800 + 4 * gIdentity.slot) == (0x80000000u | kUsbStream) &&
-                     (smmuRd(0xc00 + 4 * gIdentity.slot) & kS2crFields) == gIdentity.bank &&
-                     !identityOwners(gIdentity, smmuRd, stamp) && !(fsr & kFsrFaults);
-          if (!verified) {
-            const uint64_t uEnd = nowMs() + 100;
-            safe = unwindSmmuIdentity(gIdentity, smmuRd, smmuWr, [uEnd] { return nowMs() >= uEnd; }, gIdentityTx);
-          }
-        }
-      }
-    }
-  }
-  auto releaseTableIfUnpinned = [&]() {
-    if (gIdentityTx.held) {
-      gIdentityTable = tbl;
-      gIdentityPa = pa;
-    } else {
-      tbl->complete();
-      tbl->release();
-    }
-  };
-  if (lockTimedOut) {
-    releaseTableIfUnpinned();
-    note("smmu: apps SMMU lock timeout for stream %#x", kUsbStream);
-    return false;
-  }
-  note("smmu: stream %#x idr %08x/%08x/%08x scr0 %08x slot %u bank %u ASID %u old %08x/%08x", kUsbStream, gIdentity.idr0,
-       gIdentity.idr1, gIdentity.idr2, gIdentity.scr0, gIdentity.slot, gIdentity.bank, gIdentity.asid, gIdentity.smr,
-       gIdentity.s2cr);
-  if (gIdentity.error) {
-    releaseTableIfUnpinned();
-    note("smmu: plan failed: %s", gIdentity.error);
-    return false;
-  }
-  if (failure) {
-    releaseTableIfUnpinned();
-    note("smmu: apply failed: %s (unwind %u, DMA pinned %u)", failure, safe, gIdentityTx.held);
-    return false;
-  }
-  if (!verified) {
-    releaseTableIfUnpinned();
-    note("smmu: post-commit validation failed (unwind %u, fsr %08x)", safe, fsr);
-    return false;
-  }
-  gIdentityTable = tbl;   // retained for boot lifetime once committed to SMMU
-  gIdentityPa = pa;
-  gIdentityReady = true;
-  note("smmu: stream %#x READY WB S1 table %#llx pages %u mapped-mib %llu runs %u slot %u bank %u ASID %u sync-ms %llu fsr %08x",
-       kUsbStream, (unsigned long long)gIdentityPa, pages, (unsigned long long)(gDram.bytes() >> 20), gDram.count, gIdentity.slot,
-       gIdentity.bank, gIdentity.asid, (unsigned long long)elapsedMs, fsr);
-  return true;
-#else
-  (void)mode;
-  note("smmu: stream %#x: the stage-1 domain is PianoDwc3's (piano-usb=2): left alone", kUsbStream);
-  return false;
-#endif
-}
+#include "UsbDma.inc"
 
 // ------------------------------------------------------------------------------------------------- levels 5 and 6: the steps
+bool ssActive, standaloneHeld;
+SsTrial trial;
+unsigned trainedCC;
+bool panReservesPhy()
+{
+  muyuadsp::PmicGlinkSnapshot s;
+  muyu_power_port_snapshot(&s);
+  return s.panSeen && s.panMux != pianoucsi::kMuxUsb3;
+}
+
+bool trainStopped(unsigned cc, bool forceUsb2 = false)
+{
+  if (!gArgs.train) return true;
+  const Training result = qmpUp(gHal, forceUsb2 ? 0 : cc, panReservesPhy());
+  ssActive = result == Training::usb3;
+  trainedCC = cc;
+  note("cliffs QMP cc%u: %s", cc, ssActive ? "PIPE" : result == Training::usb2 ? "UTMI" : "unsafe");
+  return result != Training::unsafe;
+}
 HostPolicy policy()
 {
   HostPolicy p;
   p.coreSoftReset = gArgs.csr;
-  p.utmiAsPipe = gArgs.utmi != 0;
+  p.utmiAsPipe = gArgs.train || gArgs.utmi != 0;
   return p;
 }
 
 bool hostSwitchLogged(SwitchResult &sw)
 {
-  const bool continuous = standalone::isContinuousStandalone(kStandaloneBuild, gArgs.level, gArgs.back);
+  const bool continuous = standalone::isContinuousStandalone(true, gArgs.level, gArgs.back);
   if (!standalone::hostSwitchAllowed(continuous, gHostDeadline, nowMs())) {
     stage(-10, "host switch refused without a live deadline");
     return false;
@@ -1230,6 +805,8 @@ bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
     note("host mode kept (piano-usbhost-back=0): the core stays in the host role until the next boot");
     return true;
   }
+  if (ssActive && !qmpDown(gHal, panReservesPhy())) { stage(-20, "QMP teardown unconfirmed"); return false; }
+  ssActive = false;
   stage(20, "back to device mode (piano-usbhost-back)");
   const BackResult b = backToDevice(gHal, sw, policy());
   note("back: GCTL %08x (PRTCAPDIR %u) GUSB2PHYCFG %08x GUSB3PIPECTL %08x GUCTL %08x QSCRATCH hs %08x ss %08x; GCTL soft reset %u, "
@@ -1239,9 +816,8 @@ bool hostEnd(Probe *pr, const SwitchResult &sw, bool back)
   note("back: GUCTL1 %08x (found %08x), GCTL clock gating %s (found %s)", b.now.guctl1, sw.found.guctl1,
        (b.now.gctl & kGctlDsblClkGtng) ? "off" : "on", (sw.found.gctl & kGctlDsblClkGtng) ? "off" : "on");
   if (!b.ok) stage(-20, b.why);
-#if defined(MUYU_USBHOST_STANDALONE)
+  if (gArgs.level <= 4) return b.ok && repeaterSetHost(false, true);
   standaloneRestoreHardware("host-exit", true);
-#endif
   return b.ok;
 }
 
@@ -1279,78 +855,70 @@ struct NubIrq {
   pianoirq::Waiter pollWake;
   volatile uint64_t entries, strays, polls;
   unsigned logged;   // registrations logged (the first few of a boot)
-#if defined(MUYU_USBHOST_STANDALONE)
   pianousbhost::NubSource<IOInterruptAction, OSObject, IOService> extra[2];
   pianoirq::Waiter extraWake;
   volatile bool extraThread;
-  Region rtRegion;
+  uintptr_t clockPage;
+  uint32_t readers;
+  bool teardown;
   volatile uintptr_t rtVa;
   volatile uint32_t portActive;
   volatile uint32_t hotBoost;
   volatile uint64_t extraPolls[2];
-#endif
 };
 NubIrq gNubIrq;
+
+bool irqClocked(NubIrq &q)
+{
+  using namespace pianohw;
+  const auto page = __atomic_load_n(&q.clockPage, __ATOMIC_ACQUIRE);
+  if (!page || __atomic_load_n(&q.teardown, __ATOMIC_SEQ_CST)) return false;
+  auto rd = [page](unsigned offset) { return rd32(page + (offset & 4095)); };
+  return gdscOn(rd(kGccUsb30Gdsc)) && branchOn(rd(kGccUsb30Master)) && branchOn(rd(kGccUsb30Sleep)) &&
+         branchOn(rd(kGccCfgNocUsb3Axi)) && branchOn(rd(kGccAggreUsb3Axi));
+}
 
 void lineMask()
 {
   NubIrq &q = gNubIrq;
   if (!q.line.up) return;
-#if defined(MUYU_USBHOST_STANDALONE)
   (void)armcpu_spi_set_enabled(q.line.id, false);
   dsb();
-#else
-  if (q.line.gicd) {
-    wr32(q.line.gicd + pianoirq::gicdIcenabler(q.line.id), pianoirq::gicdBit(q.line.id));
-    dsb();
-  }
-#endif
 }
 void lineUnmask()
 {
   NubIrq &q = gNubIrq;
-  if (!q.line.up || q.line.tripped) return;
-#if defined(MUYU_USBHOST_STANDALONE)
+  if (!q.line.up || q.line.tripped || !q.src.live() || !irqClocked(q)) return;
   (void)armcpu_spi_set_enabled(q.line.id, true);
   dsb();
-#else
-  if (q.line.gicd) {
-    wr32(q.line.gicd + 0x100 + 4 * (q.line.id / 32), pianoirq::gicdBit(q.line.id));   // GICD_ISENABLER
-    dsb();
-  }
-#endif
+  if (!q.src.live() || !irqClocked(q)) lineMask();
 }
 void nubSleep(unsigned ms) { IOSleep(ms); }
-#if defined(MUYU_USBHOST_STANDALONE)
 void nubDelay(unsigned ms) { IODelay(ms * 1000u); }
-#endif
 // Delivery off, the line masked, nothing in flight; endSession closes the session as well (enables are refused until appleUp opens
 // the next one). Apple's own unregisterInterrupt never closes it: its work loop registers source 0 again within the same session.
 bool nubQuiesce(bool endSession, bool allowSleep = true)
 {
   NubIrq &q = gNubIrq;
+  if (endSession) __atomic_store_n(&q.teardown, true, __ATOMIC_SEQ_CST);
   lineMask();
-#if defined(MUYU_USBHOST_STANDALONE)
   void (*waitFn)(unsigned) = allowSleep ? nubSleep : nubDelay;
   const unsigned budgetMs = allowSleep ? 1000u : 50u;
-#else
-  (void)allowSleep;
-  void (*waitFn)(unsigned) = nubSleep;
-  const unsigned budgetMs = 1000u;
-#endif
   bool ok = endSession ? q.src.close(waitFn, budgetMs) : q.src.quiesce(waitFn, budgetMs);
-#if defined(MUYU_USBHOST_STANDALONE)
   for (unsigned i = 0; i < 2u; ++i) {
     const bool eok = endSession ? q.extra[i].close(waitFn, budgetMs) : q.extra[i].quiesce(waitFn, budgetMs);
     ok = ok && eok;
   }
   q.extraWake.kick();
-  if (endSession) __atomic_store_n(&q.rtVa, uintptr_t(0), __ATOMIC_RELEASE);
-#endif
+  if (endSession) {
+    lineMask();
+    __atomic_store_n(&q.rtVa, uintptr_t(0), __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < budgetMs && __atomic_load_n(&q.readers, __ATOMIC_SEQ_CST); ++i) waitFn(1);
+    if (__atomic_load_n(&q.readers, __ATOMIC_SEQ_CST)) ok = false;
+  }
   return ok;
 }
 
-#if defined(MUYU_USBHOST_STANDALONE)
 volatile uint32_t gStandaloneXhciLive = 0;
 volatile uint32_t gStandaloneXhciStopped = 0;
 Xhci gStandaloneXhci{};
@@ -1368,7 +936,6 @@ void standaloneQuiesceXhci(const char *why, bool allowSleep)
   }
   __atomic_store_n(&gStandaloneXhciLive, 0u, __ATOMIC_RELEASE);
 }
-#endif
 
 // Primary interrupt context (ArmCpu's handler, before the EOI): Apple's filter runs here and disables the source until its work
 // loop has run (IOFilterInterruptEventSource's disableInterruptOccurred calls disableInterrupt below).
@@ -1387,16 +954,14 @@ void nubPrimary(void *)
     }
     return;
   }
-  if (!q.src.deliver()) {
+  if (!irqClocked(q) || !q.src.deliver()) {
     pianoirq::bump(q.strays);
     lineMask();
   }
-#if defined(MUYU_USBHOST_STANDALONE)
   else if (__atomic_load_n(&q.portActive, __ATOMIC_ACQUIRE) == 0u) {
     __atomic_store_n(&q.hotBoost, 1u, __ATOMIC_RELEASE);
     q.extraWake.kick();
   }
-#endif
 }
 void nubPoll(void *, wait_result_t)
 {
@@ -1410,7 +975,7 @@ void nubPoll(void *, wait_result_t)
     }
     IOSleep(1);
     const boolean_t was = ml_set_interrupts_enabled(FALSE);
-    const bool ran = q.src.deliver();
+    const bool ran = irqClocked(q) && q.src.deliver();
     ml_set_interrupts_enabled(was);
     if (ran) pianoirq::bump(q.polls);
   }
@@ -1427,7 +992,6 @@ void startPollThread()
     note("nub: no poll thread: a polled source would never be delivered");
   }
 }
-#if defined(MUYU_USBHOST_STANDALONE)
 void nubIr12Poll(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-usbhost-ir12");
@@ -1437,14 +1001,16 @@ void nubIr12Poll(void *, wait_result_t)
   uint64_t plugHotUntilMs = 0;
   for (;;) {
     const uint32_t seen = q.extraWake.now();
+    __atomic_add_fetch(&q.readers, 1u, __ATOMIC_SEQ_CST);
     const uintptr_t rt = __atomic_load_n(&q.rtVa, __ATOMIC_ACQUIRE);
     const bool live1 = q.extra[0].live();
     const bool live2 = q.extra[1].live();
-    if (!rt || (!live1 && !live2)) {
+    if (!rt || (!live1 && !live2) || !irqClocked(q)) {
+      __atomic_sub_fetch(&q.readers, 1u, __ATOMIC_SEQ_CST);
       burst = 0;
       ioHotUntilMs = 0;
       plugHotUntilMs = 0;
-      q.extraWake.wait(seen, 60000);
+      q.extraWake.wait(seen, rt && (live1 || live2) ? 20 : 60000);
       continue;
     }
     bool delivered = false;
@@ -1461,7 +1027,7 @@ void nubIr12Poll(void *, wait_result_t)
         }
       }
     }
-    if (live2) {
+    if (live2 && irqClocked(q)) {
       const uint32_t iman2 = rd32(rt + kRtIr0 + 0x40u + kIrIman);
       const uint32_t erdp2Lo = rd32(rt + kRtIr0 + 0x40u + kIrErdp);
       if ((iman2 & kImanIp) != 0 || (erdp2Lo & kErdpEhb) != 0) {
@@ -1474,6 +1040,7 @@ void nubIr12Poll(void *, wait_result_t)
         }
       }
     }
+    __atomic_sub_fetch(&q.readers, 1u, __ATOMIC_SEQ_CST);
     if (delivered) ++burst;
     const bool boosted = __atomic_exchange_n(&q.hotBoost, 0u, __ATOMIC_ACQ_REL) != 0u;
     const uint64_t now = nowMs();
@@ -1503,7 +1070,6 @@ void startExtraPollThread()
     note("nub: no ir1/ir2 poll thread: secondary interrupters would never be delivered");
   }
 }
-#endif
 const char *nubPath()
 {
   const NubIrq &q = gNubIrq;
@@ -1517,11 +1083,7 @@ const char *nubPath()
 
 IOReturn PianoUsbHostNub::getInterruptType(int source, int *interruptType)
 {
-#if defined(MUYU_USBHOST_STANDALONE)
   if (source < 0 || source > 2 || !interruptType) return kIOReturnNoInterrupt;
-#else
-  if (source != 0 || !interruptType) return kIOReturnNoInterrupt;
-#endif
   *interruptType = kIOInterruptTypeLevel;
   return kIOReturnSuccess;
 }
@@ -1531,7 +1093,6 @@ IOReturn PianoUsbHostNub::getInterruptType(int source, int *interruptType)
 IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refCon)
 {
   NubIrq &q = gNubIrq;
-#if defined(MUYU_USBHOST_STANDALONE)
   if (source == 1 || source == 2) {
     if (!handler) return kIOReturnNoInterrupt;
     auto &s = q.extra[source - 1];
@@ -1546,7 +1107,6 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
     }
     return kIOReturnSuccess;
   }
-#endif
   if (source != 0 || !handler) return kIOReturnNoInterrupt;
   if (q.src.registered()) return kIOReturnNoResources;
   if (gArgs.irq && !q.lineTried) {
@@ -1578,13 +1138,11 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
 IOReturn PianoUsbHostNub::unregisterInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-#if defined(MUYU_USBHOST_STANDALONE)
   if (source == 1 || source == 2) {
     auto &s = q.extra[source - 1];
     if (s.foreign(this)) return kIOReturnSuccess;
     return s.remove(this, nubSleep, 1000) ? kIOReturnSuccess : kIOReturnBusy;
   }
-#endif
   if (source != 0) return kIOReturnNoInterrupt;
   if (q.src.foreign(this)) return kIOReturnSuccess;   // an earlier session's event source, freed late
   lineMask();
@@ -1594,14 +1152,12 @@ IOReturn PianoUsbHostNub::unregisterInterrupt(int source)
 IOReturn PianoUsbHostNub::enableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-#if defined(MUYU_USBHOST_STANDALONE)
   if (source == 1 || source == 2) {
     auto &s = q.extra[source - 1];
     if (!s.enable(this)) return s.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
     q.extraWake.kick();
     return kIOReturnSuccess;
   }
-#endif
   if (source != 0) return kIOReturnNoInterrupt;
   if (!q.src.enable(this)) return q.src.registered() ? kIOReturnNotReady : kIOReturnNoInterrupt;
   if (q.polled) q.pollWake.kick();
@@ -1612,14 +1168,12 @@ IOReturn PianoUsbHostNub::enableInterrupt(int source)
 IOReturn PianoUsbHostNub::disableInterrupt(int source)
 {
   NubIrq &q = gNubIrq;
-#if defined(MUYU_USBHOST_STANDALONE)
   if (source == 1 || source == 2) {
     auto &s = q.extra[source - 1];
     if (s.foreign(this)) return kIOReturnSuccess;
     s.disable(this);
     return kIOReturnSuccess;
   }
-#endif
   if (source != 0) return kIOReturnNoInterrupt;
   if (q.src.foreign(this)) return kIOReturnSuccess;
   q.src.disable(this);
@@ -1630,6 +1184,44 @@ IOReturn PianoUsbHostNub::disableInterrupt(int source)
 namespace {
 
 PianoUsbHostNub *gNub;
+pianoirq::Waiter gPortWake;
+bool sleepRequested, hostBusy, sleepBlocked;
+IONotifier *hostNotifier;
+bool sleeping() { return __atomic_load_n(&sleepRequested, __ATOMIC_SEQ_CST); }
+
+bool loanMediaPresent()
+{
+  if (!gNub) return false;
+  auto *it = IORegistryIterator::iterateOver(gNub, gIOServicePlane, kIORegistryIterateRecursively);
+  if (!it) return true;
+  bool busy = false;
+  while (auto *entry = it->getNextObject()) {
+    IOService *disk = OSDynamicCast(IOService, entry);
+    if (disk && disk->metaCast("IOMedia") && (!disk->isInactive() || disk->isOpen())) {
+      busy = true;
+      break;
+    }
+  }
+  busy |= !it->isValid();
+  it->release();
+  return busy;
+}
+
+void sleepRequest(bool off)
+{
+  __atomic_store_n(&sleepRequested, off, __ATOMIC_SEQ_CST);
+  if (!off) __atomic_store_n(&sleepBlocked, false, __ATOMIC_RELEASE);
+  gPortWake.kick();
+  gStandaloneWake.kick();
+}
+
+IOReturn hostNotice(void *, void *, natural_t msg, IOService *, void *, vm_size_t)
+{
+  if (msg == kIOMessageSystemWillSleep) sleepRequest(true);
+  if (msg == kIOMessageSystemWillNotSleep || msg == kIOMessageSystemHasPoweredOn) sleepRequest(false);
+  return kIOReturnSuccess;
+}
+
 IOService *gAppleXhci;   // retained once seen
 
 // The nub, attached to the platform expert as QcomDwc3 does (the provider chain Apple's family sees above a PCI controller ends
@@ -1910,7 +1502,6 @@ void appleLine(const char *when, const AppleState &s)
   note("Apple xHCI %s: USBCMD %08x USBSTS %08x IMAN %08x MFINDEX %04x PORTSC %08x %08x ERDP %#llx; power state %d; "
        "USB devices %u (last %04x:%04x)", when, s.usbcmd, s.usbsts, s.iman, s.mfindex, s.portsc[0], s.portsc[1],
        (unsigned long long)s.erdp, int(s.power), s.devices, s.vidPid >> 16, s.vidPid & 0xffff);
-#if defined(MUYU_USBHOST_STANDALONE)
   note("Apple xHCI %s: DCBAAP %#llx ERSTBA %#llx (%s); interrupt %s: %llu entries %llu strays %llu polls %llu delivered, %llu enables "
        "(%llu refused) %llu disables, %llu registered %llu unregistered (ir1 %llu ir2 %llu)",
        when, (unsigned long long)s.dcbaap, (unsigned long long)s.erstba,
@@ -1919,16 +1510,6 @@ void appleLine(const char *when, const AppleState &s)
        (unsigned long long)q.polls, (unsigned long long)q.src.delivered, (unsigned long long)q.src.enables,
        (unsigned long long)q.src.refused, (unsigned long long)q.src.disables, (unsigned long long)q.src.registers,
        (unsigned long long)q.src.unregisters, (unsigned long long)q.extraPolls[0], (unsigned long long)q.extraPolls[1]);
-#else
-  note("Apple xHCI %s: DCBAAP %#llx ERSTBA %#llx (%s); interrupt %s: %llu entries %llu strays %llu polls %llu delivered, %llu enables "
-       "(%llu refused) %llu disables, %llu registered %llu unregistered",
-       when, (unsigned long long)s.dcbaap, (unsigned long long)s.erstba,
-       ((s.dcbaap | s.erstba | s.erdp) >> 32) ? "64-bit addresses: the write order matters" : "below 4 GiB",
-       q.src.registers ? nubPath() : "not registered", (unsigned long long)q.entries, (unsigned long long)q.strays,
-       (unsigned long long)q.polls, (unsigned long long)q.src.delivered, (unsigned long long)q.src.enables,
-       (unsigned long long)q.src.refused, (unsigned long long)q.src.disables, (unsigned long long)q.src.registers,
-       (unsigned long long)q.src.unregisters);
-#endif
   note("Apple xHCI %s: PORTPMSC %08x %08x (hardware LPM %u %u, L1S %u %u) PORTHLPMC %08x %08x", when, s.pmsc[0], s.pmsc[1],
        (s.pmsc[0] & kPmscHle) != 0, (s.pmsc[1] & kPmscHle) != 0, s.pmsc[0] & kPmscL1sMask, s.pmsc[1] & kPmscL1sMask, s.hlpmc[0],
        s.hlpmc[1]);
@@ -1949,18 +1530,18 @@ void applePmLine(const char *when)
 // Level 6 after the switch: the gate, the nub, Apple's xHCI on it (stages 30..32); appleTick is one sample of the watch (stage 33).
 bool appleUp(uint64_t rtPa)
 {
+  if (rtPa < kXhci || rtPa > kXhci + kXhciBytes - 0x80 || (rtPa & 4095) > 0xf80) return false;
+  const auto clock = pageVa(pianohw::kGcc + pianohw::kGccUsb30Gdsc);
+  const auto rt = pageVa(rtPa);
+  if (!clock || !rt || !gHal.glueClocked()) return false;
+  __atomic_store_n(&gNubIrq.clockPage, clock, __ATOMIC_RELEASE);
+  __atomic_store_n(&gNubIrq.teardown, false, __ATOMIC_SEQ_CST);
   gNubIrq.src.open();
-#if defined(MUYU_USBHOST_STANDALONE)
   gNubIrq.extra[0].open();
   gNubIrq.extra[1].open();
-  (void)mapRegion(gNubIrq.rtRegion, rtPa & ~0xfffull, 0x1000);
-  const uintptr_t rtVa = gNubIrq.rtRegion.va ? gNubIrq.rtRegion.va + uintptr_t(rtPa & 0xfffull) : 0;
-  if (!rtVa) note("nub: xHCI runtime page %#llx failed to map; ir1/ir2 polling disabled", (unsigned long long)rtPa);
+  const uintptr_t rtVa = rt + (rtPa & 4095);
   __atomic_store_n(&gNubIrq.portActive, 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&gNubIrq.rtVa, rtVa, __ATOMIC_RELEASE);
-#else
-  (void)rtPa;
-#endif
   stage(30, "the host stack's gate resource PianoUsbHostStack (IOUSBHostFamily's and IOUSBMassStorageDriver's resource personalities)");
   IOService::publishResource(kStackGate);
   // AppleUSBHostResources and AppleUSBHostResourcesTypeC share one match category on IOResources: one of them starts.
@@ -2054,17 +1635,13 @@ int appleUpBounded(uint64_t deadline, const Xhci &x)
 struct AppleWatch {
   AppleState last;
   uint64_t start, lastLine;
-#if defined(MUYU_USBHOST_STANDALONE)
   standalone::PortTracker portTracker;
   muyuadsp::MuyuAdspStatus lastAdsp;
   muyuadsp::PmicGlinkSnapshot lastGlink;
   bool adspSnapValid = false;
-  uint32_t lastBatteryGen = 0;
   uint64_t lastDiagErdp = 0;
   unsigned diagDumps = 0;
-#endif
 };
-#if defined(MUYU_USBHOST_STANDALONE)
 unsigned gLastQmpOrient = 0;
 
 uint8_t gDiagPage[4096];
@@ -2297,9 +1874,9 @@ void logXhciTree(const char *when)
 
 void syncQmpOrientation(bool attached, unsigned cc, const char *when)
 {
-  if (!gArgs.qmpMux || !gArgs.qmp || !attached || (cc != 1u && cc != 2u)) return;
+  if (gArgs.train || gArgs.level <= 4 || !gArgs.qmpMux || !gArgs.qmp || !attached || (cc != 1u && cc != 2u)) return;
   const Clocks clks = surveyClocks(load);
-  if (!clks.phyOn) return;
+  if (!clks.phyOn || panReservesPhy() || (load(kQmp + kDpComPhyMode) & kPhyModeDp)) return;
   const uint32_t cur = load(kQmp + kDpComTypec);
   gLastQmpOrient = qmpOrientation(cur);
   const auto plan = standalone::planQmpOrientationMux(gArgs.qmpMux != 0, clks.phyOn, cur, attached, cc);
@@ -2308,42 +1885,6 @@ void syncQmpOrientation(bool attached, unsigned cc, const char *when)
   const uint32_t after = load(kQmp + kDpComTypec);
   gLastQmpOrient = qmpOrientation(after);
   note("QMP typec mux %s: %08x -> %08x (CC%u %s)", when, cur, after, cc, orientationName(plan.targetOrientation));
-}
-
-void publishPowerStatus(const muyuadsp::MuyuAdspStatus &adspSt, const muyupower::MuyuBatterySnapshot &bs)
-{
-  if (!gStandaloneService || !gArgs.power) return;
-  static bool lastValid = false;
-  static bool lastOnline = false;
-  static bool lastCharging = false;
-  static int64_t lastPercent = -1;
-  char line[256];
-  if (!bs.valid) {
-    snprintf(line, sizeof line,
-             "power mode=%u adsp=%d ch=%u layout=%u(%s) cycles=%u resp=%u err=%u to=%u",
-             gArgs.power, adspSt.stage, bs.channelUp ? 1u : 0u, bs.layout,
-             bs.layoutAssumed ? "assumed" : "verified", bs.cyclesDone, bs.responses, bs.errors, bs.timeouts);
-  } else {
-    snprintf(line, sizeof line,
-             "power mode=%u soc=%lld%% v=%lldmV i=%dmA %s adap=%s(%umV/%umA) lim=%u hold=%u cap=%umA susp=%u",
-             gArgs.power, static_cast<long long>(bs.power.percent), static_cast<long long>(bs.power.voltageMv),
-             bs.power.amperageMa, bs.power.charging ? "chg" : bs.power.online ? "ac" : "bat",
-             bs.power.description ? bs.power.description : "-", bs.power.mv, bs.power.ma,
-             bs.policy.chargeLimitPct, bs.policy.holdActive ? 1u : 0u, bs.policy.chargeCapMa,
-             bs.policy.inputSuspended ? 1u : 0u);
-  }
-  gStandaloneService->setProperty("muyu-power-status", line);
-  const bool changed =
-      bs.valid != lastValid ||
-      (bs.valid && (bs.power.online != lastOnline || bs.power.charging != lastCharging ||
-                    bs.power.percent != lastPercent));
-  if (changed) {
-    lastValid = bs.valid;
-    lastOnline = bs.valid && bs.power.online;
-    lastCharging = bs.valid && bs.power.charging;
-    lastPercent = bs.valid ? bs.power.percent : -1;
-    note("%s", line);
-  }
 }
 
 void publishStandaloneStatus(const AppleState &st, const standalone::PortSnapshot &ps,
@@ -2379,7 +1920,8 @@ void appleTypecTick(AppleWatch &w, const char *when, bool force, const AppleStat
   muyuadsp::MuyuAdspStatus adspSt;
   muyuadsp::PmicGlinkSnapshot glink;
   if (gArgs.adsp >= 1) {
-    muyuadsp::muyu_adsp_snapshot(&adspSt, &glink);
+    muyuadsp::muyu_adsp_snapshot(&adspSt);
+    muyu_power_port_snapshot(&glink);
     adspChanged = !w.adspSnapValid || adspSt.stage != w.lastAdsp.stage || adspSt.error != w.lastAdsp.error ||
                   glink.channelUp != w.lastGlink.channelUp || glink.panEnabled != w.lastGlink.panEnabled ||
                   glink.panOrientation != w.lastGlink.panOrientation || glink.ucsiReady != w.lastGlink.ucsiReady ||
@@ -2396,14 +1938,6 @@ void appleTypecTick(AppleWatch &w, const char *when, bool force, const AppleStat
       w.lastAdsp = adspSt;
       w.lastGlink = glink;
       w.adspSnapValid = true;
-    }
-    if (gArgs.power > 0) {
-      muyupower::MuyuBatterySnapshot bs;
-      muyuadsp::muyu_adsp_battery_snapshot(&bs);
-      if (bs.generation != w.lastBatteryGen || force) {
-        w.lastBatteryGen = bs.generation;
-        publishPowerStatus(adspSt, bs);
-      }
     }
   }
 
@@ -2435,21 +1969,18 @@ void appleTypecTick(AppleWatch &w, const char *when, bool force, const AppleStat
     publishStandaloneStatus(st, w.portTracker.last, gArgs.adsp >= 1 ? &adspSt : nullptr, gArgs.adsp >= 1 ? &glink : nullptr);
   }
 }
-#endif
 void appleWatchBegin(const Xhci &x, AppleWatch &w)
 {
   stage(33, "watch of Apple's xHCI (registers from our side, interrupt counts, IOUSBHostDevice services)");
   w.last = appleState(x);
   appleLine("+0 s", w.last);
   applePmLine("+0 s");
-#if defined(MUYU_USBHOST_STANDALONE)
   {
     const uint32_t active = ((w.last.portsc[0] | w.last.portsc[1]) & kPortCcs) != 0 ? 1u : 0u;
     const uint32_t prev = __atomic_exchange_n(&gNubIrq.portActive, active, __ATOMIC_ACQ_REL);
     if (active && !prev) gNubIrq.extraWake.kick();
   }
   appleTypecTick(w, "+0 s", true, w.last);
-#endif
   w.start = w.lastLine = nowMs();
 }
 // One sample: a line when something changed, or every 30 s.
@@ -2469,7 +2000,6 @@ void appleTick(const Xhci &x, AppleWatch &w)
     if (s.power != last.power) applePmLine(when);
     w.lastLine = nowMs();
   }
-#if defined(MUYU_USBHOST_STANDALONE)
   const bool devChanged = s.devices != last.devices || s.vidPid != last.vidPid;
   appleTypecTick(w, when, false, s);
   const bool attached = ((s.portsc[0] | s.portsc[1]) & kPortCcs) != 0;
@@ -2497,13 +2027,13 @@ void appleTick(const Xhci &x, AppleWatch &w)
     if (gArgs.adsp >= 1) {
       muyuadsp::MuyuAdspStatus adspSt;
       muyuadsp::PmicGlinkSnapshot glink;
-      muyuadsp::muyu_adsp_snapshot(&adspSt, &glink);
+      muyuadsp::muyu_adsp_snapshot(&adspSt);
+      muyu_power_port_snapshot(&glink);
       publishStandaloneStatus(s, w.portTracker.last, &adspSt, &glink);
     } else {
       publishStandaloneStatus(s, w.portTracker.last, nullptr, nullptr);
     }
   }
-#endif
   w.last = s;
 }
 // The end of Apple's session: the nub terminated (Apple's family stops its devices and the controller), then halted and reset.
@@ -2548,20 +2078,74 @@ bool appleDown(const Xhci &x)
   return st.ok;
 }
 
+unsigned standaloneCC()
+{
+  const auto tc = decodeTypec(readTypec());
+  unsigned cc = tc.attached ? tc.cc : 0;
+  if (!gArgs.adsp) return cc;
+  muyuadsp::PmicGlinkSnapshot s;
+  muyu_power_port_snapshot(&s);
+  if (!s.ucsiReady || !s.ucsiConnected || !s.ucsiStatusAtMs || nowMs() > s.ucsiStatusAtMs + 3000) return cc;
+  if (!usbMux(s.panSeen, s.panMux)) return 0;
+  const unsigned witnesses[] = {s.ucsiOrientation, s.panOrientation};
+  for (unsigned w : witnesses) {
+    if (cc && w && cc != w) return 0;
+    if (w) cc = w;
+  }
+  return cc;
+}
+
 bool appleStack(const Xhci &x, uint32_t seconds)
 {
   const bool up = appleUp(xhciAt(x).rt);
-  const bool continuous = standalone::isContinuousStandalone(kStandaloneBuild, gArgs.level, gArgs.back);
+  const bool continuous = standalone::isContinuousStandalone(true, gArgs.level, gArgs.back);
   if (continuous && gArgs.attach != 0 && !up) {
     note("appleStack: controller did not attach; aborting continuous host session");
     return false;
   }
   AppleWatch w;
   appleWatchBegin(x, w);
+  trial.start(nowMs(), ssActive);
   const uint64_t end = continuous ? 0 : (gHostDeadline ? gHostDeadline : w.start + uint64_t(seconds) * 1000);
-  while (standalone::sessionContinue(continuous, standaloneStopRequested(), end, nowMs())) {
-    standaloneSleep(gArgs.period);
+  while (standalone::sessionContinue(continuous, standaloneStopRequested(), end, nowMs()) ||
+         (!standaloneStopRequested() && loanMediaPresent())) {
+    standaloneSleep(trial.until && gArgs.period > 100 ? 100 : gArgs.period);
     if (standaloneStopRequested()) break;
+    const bool suspend = sleeping();
+    if (suspend || gArgs.train) {
+      const unsigned cc = suspend ? trainedCC : standaloneCC();
+      if (!gHal.glueClocked()) { standaloneHeld = true; return false; }
+      bool connected = false;
+      if (trial.until)
+        for (unsigned i = 1; i <= x.maxPorts; ++i) connected |= (gHal.rd(portscAt(x, i)) & kPortCcs) != 0;
+      const bool fallback = !suspend && cc == trainedCC && trial.expired(nowMs(), connected);
+      if (suspend || fallback || cc != trainedCC) {
+        if (loanMediaPresent()) {
+          if (suspend) __atomic_store_n(&sleepBlocked, true, __ATOMIC_RELEASE);
+          continue;
+        }
+        if (!appleDown(x) || (ssActive && !qmpDown(gHal, panReservesPhy()))) {
+          __atomic_store_n(&sleepBlocked, true, __ATOMIC_RELEASE);
+          standaloneHeld = true;
+          return false;
+        }
+        ssActive = false;
+        __atomic_store_n(&hostBusy, false, __ATOMIC_SEQ_CST);
+        while (sleeping() && !standaloneStopRequested()) standaloneSleep(100);
+        if (standaloneStopRequested()) break;
+        __atomic_store_n(&hostBusy, true, __ATOMIC_SEQ_CST);
+        if (sleeping() || !replayHostGlue(gHal) ||
+            (!gArgs.train && gArgs.utmi && !pipeSelect(gHal, false)) ||
+            !trainStopped(suspend ? standaloneCC() : cc, fallback)) {
+          standaloneHeld = true;
+          return false;
+        }
+        if (!appleUp(xhciAt(x).rt)) return false;
+        trial.start(nowMs(), ssActive);
+        w = AppleWatch{};
+        appleWatchBegin(x, w);
+      }
+    }
     appleTick(x, w);
   }
   return true;
@@ -2571,33 +2155,31 @@ bool appleStack(const Xhci &x, uint32_t seconds)
 void hostSession(char *line, size_t size)
 {
   const uint32_t session = gArgs.back;
-  const bool continuous = standalone::isContinuousStandalone(kStandaloneBuild, gArgs.level, session);
+  const bool continuous = standalone::isContinuousStandalone(true, gArgs.level, session);
   gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
-#if defined(MUYU_USBHOST_STANDALONE)
   __atomic_store_n(&gStandaloneRestored, 0u, __ATOMIC_RELEASE);
-  if (standalone::shouldRunAdspSurvey(kStandaloneBuild, gArgs.adsp)) {
+  if (standalone::shouldRunAdspSurvey(true, gArgs.adsp)) {
     muyuadsp::MuyuAdspSurvey sv;
     (void)muyuadsp::muyu_adsp_survey(&sv);
     note("adsp survey: mapped %d part %d items %#x slave %d aoss %#x rsc %#x crash \"%s\"",
          sv.mapped, sv.partition, sv.items, sv.slave, sv.aoss, sv.rscId, sv.crash);
-  } else if (standalone::shouldStartAdspGlink(kStandaloneBuild, gArgs.adsp) ||
-             ((gArgs.power > 0 || muyuAudioStandalone()) && gArgs.adsp != 1)) {
-    const muyuadsp::MuyuAdspConfig cfg = buildAdspConfig(gStandaloneService);
-    note("adsp: starting ADSP + PMIC GLINK (stop=%u qmp=%u rpmh=%u map=%u power=%u fw=%s)",
-         cfg.stopStep, cfg.qmp, cfg.rpmh, cfg.mapMode, cfg.power, cfg.fwDir[0] ? cfg.fwDir : "modem:");
-    muyuadsp::muyu_adsp_start(&cfg);
   }
-  repeaterSetHost(true, true);
-  typecSetHostDrp(true, true);
+  if (gArgs.power > 0 || (gArgs.adsp != 1 &&
+      (standalone::shouldStartAdspGlink(true, gArgs.adsp) || muyuadsp::adspClientRequested())))
+    muyu_power_host_ready();
+  if (!repeaterSetHost(true, true)) { snprintf(line, size, "repeater FAILED"); return; }
+  logDcdcOtg("host-enter");
   __atomic_store_n(&gStandaloneHwArmed, 1u, __ATOMIC_RELEASE);
-#endif
   SwitchResult sw;
   if (!hostSwitchLogged(sw)) {
     snprintf(line, size, "switch FAILED (%s)", sw.why);
     if (gArgs.back && sw.stores) hostEnd(nullptr, sw, true);
-#if defined(MUYU_USBHOST_STANDALONE)
     else standaloneRestoreHardware("switch-failed", true);
-#endif
+    return;
+  }
+  if (gArgs.train && !trainStopped(standaloneCC())) {
+    standaloneHeld = true;
+    snprintf(line, size, "QMP unconfirmed, controller held");
     return;
   }
   if (gArgs.level == 5) {
@@ -2619,9 +2201,7 @@ void hostSession(char *line, size_t size)
     stage(-11, "the capability words are not an xHCI's");
     snprintf(line, size, "switch ok | xHCI capability words not sane");
     if (gArgs.back) hostEnd(nullptr, sw, true);
-#if defined(MUYU_USBHOST_STANDALONE)
     else standaloneRestoreHardware("caps-failed", true);
-#endif
     return;
   }
   const char *probe = "skipped";
@@ -2634,12 +2214,11 @@ void hostSession(char *line, size_t size)
            st.usbsts, st.ok ? "ok" : st.why);
     }
   }
-#if defined(MUYU_USBHOST_STANDALONE)
   gStandaloneXhci = x;
   __atomic_store_n(&gStandaloneXhciStopped, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&gStandaloneXhciLive, 1u, __ATOMIC_RELEASE);
-#endif
   const bool ran = appleStack(x, session);
+  if (standaloneHeld) { snprintf(line, size, "controller held after park or replay failure"); return; }
   uint32_t vidPid = 0;
   const unsigned devices = usbDevices(&vidPid);
   const char *modeEnd = gArgs.back                  ? "back to device"
@@ -2651,23 +2230,15 @@ void hostSession(char *line, size_t size)
            gNub ? "up" : "none", controllerClass(), gAppleXhci ? "attached" : "not attached", devices, vidPid >> 16,
            vidPid & 0xffff, gNubIrq.src.registers ? nubPath() : "-", modeEnd);
   if (gArgs.back) {
-#if defined(MUYU_USBHOST_STANDALONE)
     __atomic_store_n(&gStandaloneXhciLive, 0u, __ATOMIC_RELEASE);
-#endif
-    appleDown(x);
-    hostEnd(nullptr, sw, true);
+    standaloneHeld = !appleDown(x) || !hostEnd(nullptr, sw, true);
   } else if (continuous) {
     if (!ran) {
-#if defined(MUYU_USBHOST_STANDALONE)
       __atomic_store_n(&gStandaloneXhciLive, 0u, __ATOMIC_RELEASE);
-#endif
-      appleDown(x);
-      hostEnd(nullptr, sw, true);
+      standaloneHeld = !appleDown(x) || !hostEnd(nullptr, sw, true);
     } else if (standaloneStopRequested()) {
-#if defined(MUYU_USBHOST_STANDALONE)
       standaloneQuiesceXhci("shutdown", true);
       standaloneRestoreHardware("shutdown", false);
-#endif
     }
   }
 }
@@ -2687,7 +2258,7 @@ struct RelayRx {
   volatile uint32_t ready, generation, stateMoves;
 };
 RelayRx gRx;
-pianoirq::Waiter gPortWake;
+
 
 void rxPush(uint8_t kind, const uint8_t *data, uint32_t length)
 {
@@ -2717,21 +2288,31 @@ bool rxPop(RelayMessage &out)
   IOSimpleLockUnlock(gRx.lock);
   return any;
 }
-#if defined(MUYU_USBHOST_STANDALONE)
-extern "C" {
-bool piano_usbc_wake_attach(void (*)(void *), void *) { return false; }
-int piano_port_events(const PianoPortClient *, void *) { return -1; }
-uint32_t piano_port_seen(void) { return 0; }
-void piano_usbc_observation(PianoUsbcObservation *out)
+void observation(PianoUsbcObservation *out, const muyuadsp::PmicGlinkSnapshot &snapshot)
 {
-  if (out) *out = {};
+  *out = {};
+  out->version = PIANO_USBC_OBSERVATION_VERSION;
+  out->owned = 1;
+  out->ready = snapshot.channelUp && snapshot.ucsiReady;
+  out->valid = snapshot.ucsiStatusBytes >= 9;
+  out->generation = snapshot.generation;
+  out->seq = snapshot.ucsiStatusSeq;
+  out->updated_ms = snapshot.ucsiStatusAtMs;
+  out->expires_ms = snapshot.ucsiStatusAtMs + 3000;
+  out->ucsi_version = snapshot.ucsiVersion;
+  out->connector = 1;
+  out->status_bytes = snapshot.ucsiStatusBytes;
+  memcpy(out->status, snapshot.ucsiStatusRaw, sizeof out->status);
 }
+extern "C" void piano_usbc_observation(PianoUsbcObservation *out)
+{
+  if (!out) return;
+  muyuadsp::PmicGlinkSnapshot state;
+  muyu_power_port_snapshot(&state);
+  observation(out, state);
 }
-#else
-extern "C" bool piano_usbc_wake_attach(void (*wake)(void *), void *ctx);
-#endif
 void usbcWake(void *) { gPortWake.kick(); }
-// PianoPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
+// MuyuPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
 void portEvent(void *, const PianoPortEvent *e)
 {
   rxPush(1, e->data, e->length < PIANO_PORT_EVENT_MAX ? e->length : PIANO_PORT_EVENT_MAX);
@@ -2768,7 +2349,7 @@ uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs)
   if (!gDwc3) return pianousb::kHoOff;
   uint32_t state = pianousb::kHoOff;
   const IOReturn r = gDwc3->callPlatformFunction(pianousb::kHandoffFunction, false, reinterpret_cast<void *>(uintptr_t(ask)), &state,
-                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), nullptr);
+                                                 reinterpret_cast<void *>(uintptr_t(waitMs)), gStandaloneService);
   return r == kIOReturnSuccess ? state : uint32_t(pianousb::kHoOff);
 }
 
@@ -2831,7 +2412,9 @@ struct LiveHost {
   Probe pr;
   Xhci x;
   AppleWatch apple;
-  uint64_t nextPoll = 0, start = 0;
+  uint64_t epoch = 0, nextPoll = 0, start = 0;
+  unsigned cc = 0;
+  uint64_t usb2Epoch = 0;
   uint32_t last[16] = {};
   unsigned changes = 0, sessions = 0;
 };
@@ -2852,9 +2435,21 @@ bool liveUp(LiveHost &h)
   // Bound setup only; a normal connected session has no expiry.
   gHostDeadline = gLoan.deadline ? gLoan.deadline : nowMs() + 25000;
   traceStep(trace::kSwitch);
+  if (!repeaterSetHost(true, true)) {
+    loanFailure("eusb2-repeater-host");
+    gReturnSafe = !gRepSaved.valid;
+    return false;
+  }
+  h.sw = {};
   if (!hostSwitchLogged(h.sw)) {
     loanFailure("dwc3-role-switch");
     if (h.sw.stores) gReturnSafe = hostEnd(nullptr, h.sw, true);
+    else gReturnSafe = repeaterSetHost(false, true);
+    return false;
+  }
+  if (!trainStopped(h.cc, h.usb2Epoch == h.epoch)) {
+    loanFailure("qmp-unsafe");
+    gReturnSafe = false;
     return false;
   }
   if (gArgs.handoff == 6) {
@@ -2941,6 +2536,7 @@ bool liveUp(LiveHost &h)
   gLoan.started();
   note("usb-a2b loan HOST deadline-ms %llu root-port-up", (unsigned long long)gLoan.deadline);
   h.start = nowMs();
+  trial.start(h.start, ssActive);
   h.nextPoll = h.start + gArgs.period;
   h.changes = 0;
   return true;
@@ -3006,7 +2602,7 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
   using namespace pianoucsi;
   char ucsi[200];
   if (!ucsiOn) snprintf(ucsi, sizeof ucsi, "off (level 3: port notifications only)");
-  else snprintf(ucsi, sizeof ucsi, "ErhaiPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
+  else snprintf(ucsi, sizeof ucsi, "MuyuPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
   self->setProperty("piano-usbhost-ucsi", ucsi);
   char port[220];
   if (!v.known) snprintf(port, sizeof port, "unknown (no witness yet)");
@@ -3044,24 +2640,27 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
 // Levels 3 and 4: runs for the rest of the boot.
 void portManager(IOService *self)
 {
-#if defined(MUYU_USBHOST_STANDALONE)
-  if (gArgs.level) {
+  if (gArgs.level != 3 && gArgs.level != 4) {
     (void)self;
-    note("port manager: unavailable without ErhaiPower (use piano-usbhost=1/2/5/6)");
+    note("port manager: unavailable without MuyuPower (use piano-usbhost=1/2/5/6)");
     return;
   }
-#endif
   using namespace pianoucsi;
-  const bool ucsiOn = gArgs.level == 4;
-  stage(40, "port manager: ErhaiPower port events and shared connector status");
+  const bool ucsiOn = gArgs.level == 4 || gArgs.handoff;
+  stage(40, "port manager: MuyuPower port events and shared connector status");
   gRx.lock = IOSimpleLockAlloc();
   if (!gRx.lock) return;
   static const PianoPortClient portClient = {portEvent};
-  const int portSlot = piano_port_events(&portClient, nullptr);
+  const auto stopping = [self] { return standaloneStopRequested() || self->isInactive(); };
+  const int portSlot = registerPort([] { return piano_port_events(&portClient, nullptr); }, stopping, standaloneSleep);
+  if (portSlot == kPortStopped || stopping()) return;
+  if (portSlot == kPortTimedOut) { stage(-40, "MuyuPower PAN registration timed out after 10 s"); return; }
+  if (portSlot < 0) { stage(-40, "PAN registration refused"); return; }
   note("port events: slot %d, %u seen", portSlot, piano_port_seen());
   const uint32_t usbLevel = bootArg("piano-usb", 0);
   const bool dwc3Owns = usbLevel >= 2;
   RoleSwitch rs;
+  PanSettle settle;
   rs.enabled = gArgs.handoff != 0;
   rs.debounceMs = gArgs.debounce;
   PortWitnesses w;
@@ -3075,25 +2674,39 @@ void portManager(IOService *self)
     // must never consume a controller loan or erase its own failure evidence.
     if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
   }
-  if (ucsiOn) piano_usbc_wake_attach(usbcWake, nullptr);
+  if (ucsiOn) {
+    if (!piano_usbc_wake_attach(usbcWake, nullptr)) note("UCSI wake unavailable, polling");
+    muyu_power_set_usb_role_monitor(true);
+  }
   if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
   PianoUsbcObservation previous = {};
-  if (gArgs.uor) note("ucsi: SET_UOR disabled: PianoPower owns the mailbox");
+  uint64_t epoch = 0;
   stage(41, "port manager: running (event-driven)");
-  bool first = true;   // the properties from the start ("waiting for PianoPower's DSP channel")
+  bool first = true;   // the properties from the start ("waiting for MuyuPower's DSP channel")
   for (;;) {
     const uint32_t seen = gPortWake.now();
+    if (stopping()) return;
     const uint64_t now = nowMs();
+    if (sleeping() && !gLive.active) {
+      __atomic_store_n(&hostBusy, gLoan.phase == LoanPhase::held, __ATOMIC_SEQ_CST);
+      portWait(seen, now + 100);
+      first = true;
+      continue;
+    }
     bool viewDirty = first;
     first = false;
     // Messages from the relay.
     RelayMessage msg;
     while (rxPop(msg)) {
       const PortNotification p = decodePort(msg.data, msg.length);
-      if (!p.ok || p.port != 0) continue;
-      w.panSeen = true;
-      w.pan = p;
-      viewDirty = true;
+      if (msg.length != 32 || !p.ok || p.port != 0) continue;
+      // With UCSI enabled the ring is only a wakeup/log. It may contain
+      // an older PAN than the owner's atomic snapshot (or a prior cable).
+      if (!ucsiOn) {
+        w.panSeen = true;
+        w.pan = p;
+        viewDirty = true;
+      }
       if ((p.orientation != lastPan[0] || p.mux != lastPan[1] || uint8_t(p.svid) != lastPan[2]) || panLogged < 4) {
         panLogged++;
         note("port: notification: port %u, orientation %u (%s), mux %u (%s), SVID %#06x%s, %u bytes", p.port, p.orientation,
@@ -3106,10 +2719,28 @@ void portManager(IOService *self)
     }
     if (ucsiOn) {
       PianoUsbcObservation observed = {};
-      piano_usbc_observation(&observed);
+      muyuadsp::PmicGlinkSnapshot snap;
+      muyu_power_port_snapshot(&snap);
+      observation(&observed, snap);
+      // The queue wakes the worker. Only the owner's atomic commit authorizes a loan.
+      if (epoch != snap.epoch) {
+        if (!gLive.active && gLoan.phase == LoanPhase::device) {
+          gLoan.disconnected();
+          rs.failedThisConnection = false;
+        }
+        epoch = snap.epoch;
+        viewDirty = true;
+        rs.wantedSince = now;
+      }
+      if (w.panSeen != snap.panSeen || w.pan.mux != snap.panMux ||
+          w.pan.orientation != (snap.panOrientation ? snap.panOrientation - 1 : 0xff)) viewDirty = true;
+      w.panSeen = snap.panSeen;
+      w.pan.mux = snap.panMux;
+      w.pan.orientation = snap.panOrientation ? snap.panOrientation - 1 : 0xff;
+      w.pan.svid = snap.panSvid;
       const bool fresh = observePort(w, observed, now);
       if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
-        if (observed.generation != previous.generation) w.panSeen = false;
+
         ready = fresh;
         viewDirty = true;
         note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u "
@@ -3134,28 +2765,63 @@ void portManager(IOService *self)
     // A diagnostic request is allowed once only after CDC + ssh baseline;
     // it does not claim to have negotiated VBUS or a Type-C host partner.
     bool diagnostic = __atomic_load_n(&gLoanRequest, __ATOMIC_ACQUIRE) == 1;
-    const bool hostWitness = hostGate(ready, v);
-    SwitchAction a = rs.step(hostWitness ? Role::host : Role::device, v.connected, now);
+    if (ready && rs.enabled && dwc3Owns && gArgs.sinkHost && gArgs.uor == 1 && !gLive.active && !sleeping() &&
+        v.agree && usbMux(w.panSeen, w.pan.mux) && v.vbus == 0 && w.ucsi.partnerType == kPartnerDfp && w.ucsi.powerMode == kModePd)
+      (void)muyu_power_request_dock_host(epoch);
+    const bool hostWitness = hostGate(ready, v, gArgs.sinkHost) && v.orientationKnown &&
+        panAllowsLoan(w.panSeen, w.pan.mux, v.panO, v.orientation);
+    const bool settling = settle.waiting(gLive.active && !gLoan.diagnostic && ready && v.connected &&
+        v.role.role == Role::host && (v.vbus == 1 || gArgs.sinkHost) && epoch == gLive.epoch &&
+        w.panSeen && usbMux(true, w.pan.mux) && v.ucsiO == gLive.cc && !v.agree, now);
+    SwitchAction a = rs.step((hostWitness || settling) ? Role::host : Role::device, v.connected, now);
     if (!v.connected && !diagnostic) gLoan.disconnected();
     if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle &&
         nowMs() >= __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE)) {
       a = SwitchAction::toHost;
     }
-    bool present = false;
+    bool deferred = false;
+    LoanEnd reason = LoanEnd::none;
     if (gLive.active) {
-      for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) present |= (gHal.rd(portscAt(gLive.x, i)) & kPortCcs) != 0;
-      const LoanEnd reason = gLoan.end(nowMs(), ready, v.connected, hostWitness, present);
+      if (!gHal.glueClocked()) {
+        __atomic_store_n(&sleepBlocked, true, __ATOMIC_RELEASE);
+        portWait(seen, now + 100);
+        continue;
+      }
+      uint32_t ports = 0, fsr = 0;
+      for (unsigned i = 1; i <= gLive.x.maxPorts; ++i) ports |= gHal.rd(portscAt(gLive.x, i));
+      const bool readable = gDwc3 && gDwc3->callPlatformFunction(pianousb::kDomainFsrFunction, false,
+          &fsr, nullptr, nullptr, gStandaloneService) == kIOReturnSuccess;
+      const bool present = ports & kPortCcs;
+      reason = loanFault(gHal.rd(xhciAt(gLive.x).op + kOpUsbSts), ports, readable, fsr & kFsrFaults);
+      if (reason == LoanEnd::none && sleeping()) reason = LoanEnd::suspend;
+      if (reason == LoanEnd::none && !gLoan.diagnostic && !settling && ready && v.connected && v.role.role == Role::host &&
+          (!v.agree || epoch != gLive.epoch || v.orientation != gLive.cc)) reason = LoanEnd::retrain;
+      if (reason == LoanEnd::none) reason = gLoan.end(nowMs(), ready, v.connected, hostWitness || settling, present);
+      if (reason == LoanEnd::none && !gLoan.diagnostic && trial.expired(nowMs(), present)) {
+        gLive.usb2Epoch = epoch;
+        reason = LoanEnd::retrain;
+      }
+      if (reason == LoanEnd::none && a == SwitchAction::toDevice && !gLoan.diagnostic) reason = LoanEnd::release;
+      if (loanMustDefer(reason, true) && loanMediaPresent()) {
+        deferred = true;
+        if (sleeping()) __atomic_store_n(&sleepBlocked, true, __ATOMIC_RELEASE);
+        reason = LoanEnd::none;
+        a = SwitchAction::none;
+      }
       if (reason != LoanEnd::none) {
         gLoanEndReason = loanEndName(reason);
         note("usb-a2b loan END reason %s present %u", gLoanEndReason, present);
         a = SwitchAction::toDevice;
       } else if (gLoan.diagnostic) a = SwitchAction::none;
     }
-    if (a == SwitchAction::toHost) {
+    if (a == SwitchAction::toHost && !sleeping()) {
       if (!dwc3Owns || !sharedDomain(diagnostic)) {
         rs.defer(nowMs() + 2000);
       } else if (gLoan.begin(nowMs(), gArgs.diagnosticSeconds <= 3600 ? gArgs.diagnosticSeconds * 1000 : 0, diagnostic)) {
+        __atomic_store_n(&hostBusy, true, __ATOMIC_SEQ_CST);
+        gLive.epoch = epoch;
+        gLive.cc = v.orientation;
         note("usb-a2b loan BEGIN budget-s %u diagnostic %u VBUS-witness %d", diagnostic ? gArgs.diagnosticSeconds : 0, diagnostic, v.vbus);
         __atomic_store_n(&gLoanRequest, 2u, __ATOMIC_RELEASE);
         traceBegin(v.vbus, diagnostic);
@@ -3169,7 +2835,15 @@ void portManager(IOService *self)
         gLoanFailure = "none";
         if (!free) loanFailure("gadget-release");
         else traceStep(trace::kReleased);
-        const bool ok = free && liveUp(gLive);
+        muyuadsp::PmicGlinkSnapshot check;
+        muyu_power_port_snapshot(&check);
+        PianoUsbcObservation finalStatus = {};
+        observation(&finalStatus, check);
+        const bool eligible = !stopping() && !sleeping() && check.epoch == epoch && (diagnostic ||
+            (piano_usbc_observation_fresh(&finalStatus, nowMs()) && check.ucsiConnected &&
+             (!check.ucsiOrientation || check.ucsiOrientation == gLive.cc) &&
+             panAllowsLoan(check.panSeen, check.panMux, check.panOrientation, gLive.cc)));
+        const bool ok = free && eligible && liveUp(gLive);
         if (!ok) {
           gLoan.returning();
           bool reclaimed = st == pianousb::kHoDevice;
@@ -3181,6 +2855,12 @@ void portManager(IOService *self)
           publishLoan(self, gLoan.phase == LoanPhase::device ? "device after a failed start" : "held for the boot guard");
         }
         rs.done(a, ok);
+        if (!eligible && gLoan.phase == LoanPhase::device && !diagnostic) {
+          // A PAN or UCSI change during release invalidates just this attempt.
+          gLoan.disconnected();
+          rs.failedThisConnection = false;
+          rs.defer(nowMs() + 250);
+        }
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool stopped = liveDown(gLive);
@@ -3188,10 +2868,13 @@ void portManager(IOService *self)
       gLoan.returned(stopped, stopped, reclaimed);
       if (reclaimed) gTrace.end();
       rs.done(a, reclaimed);
-      rs.failedThisConnection = true; // no re-entry on the same cable after expiry
+      const bool retry = reclaimed && (reason == LoanEnd::retrain || reason == LoanEnd::suspend);
+      if (retry) { gLoan.disconnected(); rs.wantedSince = nowMs(); }
+      rs.failedThisConnection = !retry;
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
     }
+    if (!gLive.active && gLoan.phase != LoanPhase::held) __atomic_store_n(&hostBusy, false, __ATOMIC_SEQ_CST);
     if (gLive.active && nowMs() >= gLive.nextPoll) {
       livePoll(gLive);
       gLive.nextPoll = nowMs() + gArgs.period;
@@ -3202,7 +2885,13 @@ void portManager(IOService *self)
     uint64_t deadline = 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     earliest(rs.deadline());
-    if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
+    if (settling) earliest(settle.deadline);
+    if (ucsiOn) earliest(nowMs() + 250);
+    if (gLive.active) {
+      earliest(gLive.nextPoll);
+      if (!deferred && !gLoan.diagnostic) earliest(trial.until);
+      if (!deferred) earliest(gLoan.deadline);
+    }
     if (fast) earliest(nowMs() + 20);
     if (diagnostic && gLoan.phase == LoanPhase::idle) {
       const uint64_t at = __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE);
@@ -3224,6 +2913,16 @@ class PianoUsbHost : public IOService {
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   IOReturn setProperties(OSObject *properties) override;
+  IOReturn setPowerState(unsigned long state, IOService *) override
+  {
+    if (state == pianopower::kOn) { sleepRequest(false); return pianopower::kAckNow; }
+    sleepRequest(true);
+    for (unsigned i = 0; i < 80 && __atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) &&
+         !__atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
+    if (__atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) || __atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE))
+      (void)pianopower::cancelSystemSleep("PianoUsbHost", "media or controller still active");
+    return pianopower::kAckNow;
+  }
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
 };
@@ -3239,20 +2938,17 @@ IOReturn PianoUsbHost::callPlatformFunction(const OSSymbol *functionName, bool w
                                             void *param3, void *param4)
 {
   if (functionName && functionName->isEqualTo(kPanicAction)) {
-#if defined(MUYU_USBHOST_STANDALONE)
     __atomic_store_n(&gStandaloneStop, 2u, __ATOMIC_RELEASE);
-#endif
     __atomic_store_n(&gTrace.write.panicking, true, __ATOMIC_RELEASE);
     gTrace.mark(trace::kPanicked);
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo(kHaltRestartAction)) {
-#if defined(MUYU_USBHOST_STANDALONE)
     __atomic_store_n(&gStandaloneStop, 1u, __ATOMIC_RELEASE);
     gStandaloneWake.kick();
+    gPortWake.kick();
     standaloneQuiesceXhci("halt-restart", false);
     standaloneRestoreHardware("halt-restart", false);
-#endif
     gTrace.mark(trace::kHalted);
     return kIOReturnSuccess;
   }
@@ -3262,176 +2958,28 @@ IOReturn PianoUsbHost::callPlatformFunction(const OSSymbol *functionName, bool w
 IOService *PianoUsbHost::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-#if defined(MUYU_USBHOST_STANDALONE)
-  if ((!gArgs.level && !gArgs.power && !muyuAudioStandalone()) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
-#else
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
-#endif
+  if ((!gArgs.level && !gArgs.power) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
 IOReturn PianoUsbHost::setProperties(OSObject *properties)
 {
-#if defined(MUYU_USBHOST_STANDALONE)
-  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
-  if (!dict) return kIOReturnBadArgument;
-  OSObject *limitObj = dict->getObject("muyu-charge-limit");
-  OSObject *capObj = dict->getObject("muyu-charge-ma");
-  OSObject *suspendObj = dict->getObject("muyu-input-suspend");
-  OSObject *refreshObj = dict->getObject("muyu-power-refresh");
-  OSObject *attenObj = dict->getObject("muyu-audio-atten");
-  OSObject *swapObj = dict->getObject("muyu-audio-swap-lr");
-  OSObject *micAdcObj = dict->getObject("muyu-mic-adc-gain");
-  OSObject *micDecObj = dict->getObject("muyu-mic-dec-gain");
-  if (!limitObj && !capObj && !suspendObj && !refreshObj && !attenObj && !swapObj && !micAdcObj && !micDecObj) {
-    return kIOReturnBadArgument;
-  }
-
-  if ((limitObj || capObj || suspendObj) && gArgs.power < 2) return kIOReturnNotPermitted;
-  if (refreshObj && gArgs.power == 0) return kIOReturnNotPermitted;
-  if ((attenObj || swapObj) && !muyuAudioCore()) return kIOReturnNotPermitted;
-  if ((micAdcObj || micDecObj) && !muyuAudioCoreMic()) return kIOReturnNotPermitted;
-
-  uint32_t newLimit = 0;
-  bool setLimit = false;
-  if (limitObj) {
-    OSNumber *n = OSDynamicCast(OSNumber, limitObj);
-    if (!n || n->unsigned64BitValue() > muyupower::kMaxChargeLimitPct ||
-        !muyupower::MuyuChargePolicy::validLimitPct(n->unsigned32BitValue())) {
-      return kIOReturnBadArgument;
-    }
-    newLimit = n->unsigned32BitValue();
-    setLimit = true;
-  }
-
-  uint32_t newCap = 0;
-  bool setCap = false;
-  if (capObj) {
-    OSNumber *n = OSDynamicCast(OSNumber, capObj);
-    if (!n || n->unsigned64BitValue() > muyupower::kMaxChargeCapMa ||
-        !muyupower::MuyuChargePolicy::validChargeCapMa(n->unsigned32BitValue())) {
-      return kIOReturnBadArgument;
-    }
-    newCap = n->unsigned32BitValue();
-    setCap = true;
-  }
-
-  bool newSuspend = false;
-  bool setSuspend = false;
-  if (suspendObj) {
-    if (OSBoolean *b = OSDynamicCast(OSBoolean, suspendObj)) {
-      newSuspend = b->getValue();
-      setSuspend = true;
-    } else if (OSNumber *n = OSDynamicCast(OSNumber, suspendObj)) {
-      if (n->unsigned64BitValue() > 1) return kIOReturnBadArgument;
-      newSuspend = n->unsigned32BitValue() != 0;
-      setSuspend = true;
-    } else {
-      return kIOReturnBadArgument;
-    }
-  }
-
-  bool doRefresh = false;
-  if (refreshObj) {
-    if (OSBoolean *b = OSDynamicCast(OSBoolean, refreshObj)) {
-      doRefresh = b->getValue();
-    } else if (OSNumber *n = OSDynamicCast(OSNumber, refreshObj)) {
-      doRefresh = n->unsigned64BitValue() != 0;
-    } else {
-      return kIOReturnBadArgument;
-    }
-  }
-
-  uint16_t newAtten = 0;
-  bool setAtten = false;
-  if (attenObj) {
-    OSNumber *n = OSDynamicCast(OSNumber, attenObj);
-    if (!n || n->unsigned64BitValue() > 0x3ffu) return kIOReturnBadArgument;
-    newAtten = muyuaudio::muyu_clamp_atten(n->unsigned32BitValue());
-    setAtten = true;
-  }
-
-  bool newSwap = false;
-  bool setSwap = false;
-  if (swapObj) {
-    if (OSBoolean *b = OSDynamicCast(OSBoolean, swapObj)) {
-      newSwap = b->getValue();
-      setSwap = true;
-    } else if (OSNumber *n = OSDynamicCast(OSNumber, swapObj)) {
-      if (n->unsigned64BitValue() > 1) return kIOReturnBadArgument;
-      newSwap = n->unsigned32BitValue() != 0;
-      setSwap = true;
-    } else {
-      return kIOReturnBadArgument;
-    }
-  }
-
-  int micAdcGain = -1;
-  if (micAdcObj) {
-    OSNumber *n = OSDynamicCast(OSNumber, micAdcObj);
-    if (!n || n->unsigned64BitValue() > 31u) return kIOReturnBadArgument;
-    micAdcGain = int(n->unsigned32BitValue());
-  }
-
-  int micDecGain = -1;
-  if (micDecObj) {
-    OSNumber *n = OSDynamicCast(OSNumber, micDecObj);
-    if (!n || n->unsigned64BitValue() > 84u) return kIOReturnBadArgument;
-    micDecGain = int(n->unsigned32BitValue());
-  }
-
-  if (setLimit) {
-    gArgs.chargeLimit = newLimit;
-    muyuadsp::muyu_adsp_set_charge_limit(newLimit);
-  }
-  if (setCap) {
-    gArgs.chargeCapMa = newCap;
-    muyuadsp::muyu_adsp_set_charge_cap_ma(newCap);
-  }
-  if (setSuspend) {
-    muyuadsp::muyu_adsp_set_input_suspend(newSuspend);
-  }
-  if (doRefresh) {
-    muyuadsp::muyu_adsp_force_battery_refresh();
-  }
-  if (setAtten) {
-    muyuadsp::muyu_adsp_set_audio_atten(newAtten);
-  }
-  if (setSwap) {
-    muyuadsp::muyu_adsp_set_audio_swap_lr(newSwap);
-  }
-  if (micAdcGain >= 0 || micDecGain >= 0) {
-    muyuadsp::muyu_adsp_set_mic_gain(micAdcGain, micDecGain);
-  }
-  return kIOReturnSuccess;
-#else
-  return IOService::setProperties(properties);
-#endif
+  return muyu_power_properties(OSDynamicCast(OSDictionary, properties));
 }
 
 bool PianoUsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-#if defined(MUYU_USBHOST_STANDALONE)
-  if (!gArgs.level && (gArgs.power > 0 || muyuAudioStandalone())) {
-    note("start: standalone ADSP mode muyu-power=%u muyu-audio=%u delay=%u limit=%u cap=%umA sign=%u emergency=%u",
-         gArgs.power, muyuAudioMode(), gArgs.powerDelay, gArgs.chargeLimit, gArgs.chargeCapMa,
-         gArgs.powerCurrentSign, gArgs.powerEmergency ? 1u : 0u);
+  if (!gArgs.level && gArgs.power > 0) {
+    // Keep the legacy power properties without starting a USB worker.
     gStandaloneService = this;
+    muyu_power_bind_host(this);
     if (gArgs.power > 0) setProperty("muyu-power", gArgs.power, 32);
-    if (muyuAudioMode()) setProperty("muyu-audio", muyuAudioMode(), 32);
     setProperty(kPanicAction, 1000, 32);
     setProperty(kHaltRestartAction, 1000, 32);
     registerService();
-    thread_t t = nullptr;
-    if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
-      stage(-1, "no thread");
-      return true;
-    }
-    thread_deallocate(t);
     return true;
   }
-#endif
   note("start: piano-usbhost=%u delay=%u xhci=%u qmp=%u spmi=%u watch=%u period=%u (DWC3 %#llx, QMP %#llx)",
        gArgs.level, gArgs.delay, gArgs.xhci, gArgs.qmp, gArgs.spmi, gArgs.watch, gArgs.period, (unsigned long long)kXhci,
        (unsigned long long)kQmp);
@@ -3440,29 +2988,26 @@ bool PianoUsbHost::start(IOService *provider)
   if (gArgs.level != asked)
     note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/usb-host.md section 8); running 2", asked);
   const uint32_t usb = bootArg("piano-usb", 0);
+  const bool powerWaitsForHost = asked >= 5 && asked <= 6 && usb < 2;
   if (gArgs.level >= 5 && usb >= 2) {
     note("Standalone host mode refused while PianoDwc3 owns the controller");
     gArgs.level = 1;
   }
-  // Levels 3/4: the port manager. The switch needs the controller: free (piano-usb < 2) or PianoDwc3's hand-off (piano-usb-handoff=1).
+  // Levels 3/4: the port manager. Only PianoDwc3 can loan its pinned S1.
   if ((gArgs.level == 3 || gArgs.level == 4) && gArgs.handoff && usb >= 2 && !bootArg("piano-usb-handoff", 0)) {
     note("piano-usbhost-handoff=%u refused: PianoDwc3 owns the controller (piano-usb=%u) without piano-usb-handoff=1: the decision only",
          gArgs.handoff, usb);
     gArgs.handoff = 0;
   }
   if (gArgs.level == 3 || gArgs.level == 4) {
-    note("level %u: ErhaiPower owns UCSI; handoff %u", gArgs.level, gArgs.handoff);
+    note("level %u: MuyuPower owns UCSI; handoff %u", gArgs.level, gArgs.handoff);
     if (gArgs.handoff && usb >= 2) {
       note("usb-a2b shared domain: PianoDwc3 is the sole initializer; borrower waits for ready");
       if (gArgs.smmu != 2) { note("usb-a2b loan refused: requires shared S1"); gArgs.handoff = 0; }
       // SPI 133: the nub takes it at Apple's first registration unless PianoDwc3 has it (piano-usb-irq=1), then it polls.
-    } else if (gArgs.handoff && gArgs.smmu) {
-      stage(9, gArgs.smmu == 2 ? "SMMU: stream 0x40 through an identity-mapped write-back context bank"
-                               : "SMMU: stream 0x40 through a bypass bank");
-      if (!smmuSetup(gArgs.smmu)) {
-        stage(-9, "SMMU: no route for stream 0x40: the role switch is off");
-        gArgs.handoff = 0;
-      }
+    } else if (gArgs.handoff) {
+      note("role handoff requires PianoDwc3 and its shared domain");
+      gArgs.handoff = 0;
     }
   } else if (gArgs.level <= 2) {
     note("level %u: loads only, nothing written (the SPMI observer's read command is the only store)", gArgs.level);
@@ -3474,17 +3019,10 @@ bool PianoUsbHost::start(IOService *provider)
                                      : "host mode with Apple's AppleUSBXHCI on PianoUsbHostNub (path A1: no subclass)",
          gArgs.back, gArgs.csr, gArgs.utmi, gArgs.reset, gArgs.smmu, gArgs.slots, gArgs.level == 6 ? "" : "");
     if (gArgs.level == 6) {
-#if defined(MUYU_USBHOST_STANDALONE)
-      note("level 6: attach=%u irq=%u probe=%u a2=%u repeater=%u drp=%u qmp_mux=%u adsp=%u diag=%u (%s)", gArgs.attach, gArgs.irq,
-           gArgs.probe, gArgs.a2, gArgs.repeater, gArgs.drp, gArgs.qmpMux, gArgs.adsp, gArgs.diag,
+      note("level 6: attach=%u irq=%u probe=%u a2=%u repeater=%u qmp_mux=%u adsp=%u diag=%u (%s)", gArgs.attach, gArgs.irq,
+           gArgs.probe, gArgs.a2, gArgs.repeater, gArgs.qmpMux, gArgs.adsp, gArgs.diag,
            gArgs.a2 ? "our own subclass: slot 292 power on, slot 419 read64 low-high, slot 421 write64 high-low"
                     : "Apple's class itself, whose 64-bit write reaches a 4-byte helper in this collection");
-#else
-      note("level 6: attach=%u irq=%u probe=%u a2=%u repeater=%u drp=%u qmp_mux=%u (%s)", gArgs.attach, gArgs.irq, gArgs.probe,
-           gArgs.a2, gArgs.repeater, gArgs.drp, gArgs.qmpMux,
-           gArgs.a2 ? "our own subclass: slot 292 power on, slot 419 read64 low-high, slot 421 write64 high-low"
-                    : "Apple's class itself, whose 64-bit write reaches a 4-byte helper in this collection");
-#endif
     }
     if (gArgs.smmu) {
       stage(9, gArgs.smmu == 2 ? "SMMU: stream 0x40 through an identity-mapped write-back context bank"
@@ -3497,14 +3035,18 @@ bool PianoUsbHost::start(IOService *provider)
       note("smmu: stream %#x left as the firmware left it (piano-usbhost-smmu=0)", pianohw::kUsbStream);
     }
   }
-#if defined(MUYU_USBHOST_STANDALONE)
   gStandaloneService = this;
+  muyu_power_bind_host(this);
+  if (powerWaitsForHost && gArgs.level < 5) muyu_power_host_ready();
   if (gArgs.power > 0) setProperty("muyu-power", gArgs.power, 32);
-  if (muyuAudioMode()) setProperty("muyu-audio", muyuAudioMode(), 32);
-#endif
   if (gArgs.smmu == 2 && !gDram.count) smmudram::collectXnu(gDram);
   setProperty("piano-usbhost", gArgs.level, 32);
-  if (gArgs.level == 3 || gArgs.level == 4 || (kStandaloneBuild && (gArgs.level >= 5 || muyuAudioStandalone()))) {
+  if (gArgs.level >= 3) {
+    if (pianopower::join(this) != kIOReturnSuccess) {
+      if (powerWaitsForHost) muyu_power_host_ready();
+      return false;
+    }
+    hostNotifier = registerPrioritySleepWakeInterest(hostNotice, this, nullptr);
     setProperty(kPanicAction, 1000, 32);
     setProperty(kHaltRestartAction, 1000, 32);
     registerService();   // installs the two actions; the status item finds the published trace by matching
@@ -3512,6 +3054,7 @@ bool PianoUsbHost::start(IOService *provider)
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
     stage(-1, "no thread");
+    if (powerWaitsForHost) muyu_power_host_ready();
     return true;
   }
   thread_deallocate(t);
@@ -3526,88 +3069,11 @@ void PianoUsbHost::thread(void *self, wait_result_t)
 
 void PianoUsbHost::run()
 {
-#if defined(MUYU_USBHOST_STANDALONE)
-  if (!gArgs.level && (gArgs.power > 0 || muyuAudioStandalone())) {
-    if (gArgs.power > 0 && gArgs.powerDelay) {
-      note("power: waiting %u s", gArgs.powerDelay);
-      for (uint32_t s = 0; s < gArgs.powerDelay && !standaloneStopRequested(); ++s) standaloneSleep(1000u);
-    }
-    if (!standaloneStopRequested()) {
-      const muyuadsp::MuyuAdspConfig cfg = buildAdspConfig(this);
-      note("power: starting ADSP + PMIC GLINK (power=%u limit=%u cap=%umA fw=%s)",
-           cfg.power, cfg.chargeLimit, cfg.chargeCapMa, cfg.fwDir[0] ? cfg.fwDir : "modem:");
-      muyuadsp::muyu_adsp_start(&cfg);
-      uint32_t lastGen = 0;
-      int32_t lastStage = 0;
-      uint64_t selftestBaseMs = 0;
-      uint32_t selftestStep = 0;
-      while (!standaloneStopRequested()) {
-        standaloneSleep(1000u);
-        if (standaloneStopRequested()) break;
-        muyuadsp::MuyuAdspStatus adspSt;
-        muyuadsp::PmicGlinkSnapshot glink;
-        muyuadsp::muyu_adsp_snapshot(&adspSt, &glink);
-        muyupower::MuyuBatterySnapshot bs;
-        muyuadsp::muyu_adsp_battery_snapshot(&bs);
-        if (bs.generation != lastGen || adspSt.stage != lastStage) {
-          lastGen = bs.generation;
-          lastStage = adspSt.stage;
-          publishPowerStatus(adspSt, bs);
-        }
-        if (gArgs.power >= 2 && gArgs.powerSelftest && bs.valid && bs.cyclesDone >= 1u) {
-          const uint64_t t = nowMs();
-          if (!selftestBaseMs) selftestBaseMs = t;
-          const uint64_t elapsed = t - selftestBaseMs;
-          if (selftestStep == 0 && elapsed >= 5000ULL) {
-            note("power-selftest: step 1 initial boot-arg check clim=%u icl=%u ok=%u ref=%u",
-                 bs.rawChargeLimitUa, bs.rawInputLimitUa, bs.policy.writesSucceeded, bs.policy.writesRefused);
-            selftestStep = 1;
-          } else if (selftestStep == 1 && elapsed >= 7000ULL) {
-            note("power-selftest: step 2 set_charge_cap_ma(5000)");
-            muyuadsp::muyu_adsp_set_charge_cap_ma(5000u);
-            selftestStep = 2;
-          } else if (selftestStep == 2 && elapsed >= 14000ULL) {
-            note("power-selftest: step 3 set_input_suspend(true)");
-            muyuadsp::muyu_adsp_set_input_suspend(true);
-            selftestStep = 3;
-          } else if (selftestStep == 3 && elapsed >= 21000ULL) {
-            note("power-selftest: step 4 set_input_suspend(false)");
-            muyuadsp::muyu_adsp_set_input_suspend(false);
-            selftestStep = 4;
-          } else if (selftestStep == 4 && elapsed >= 28000ULL) {
-            note("power-selftest: step 5 set_charge_cap_ma(0) clear");
-            muyuadsp::muyu_adsp_set_charge_cap_ma(0u);
-            selftestStep = 5;
-          } else if (selftestStep == 5 && elapsed >= 35000ULL) {
-            note("power-selftest: step 6 set_charge_cap_ma(1500) before stop-restore");
-            muyuadsp::muyu_adsp_set_charge_cap_ma(1500u);
-            selftestStep = 6;
-          } else if (selftestStep == 6 && elapsed >= 42000ULL) {
-            note("power-selftest: step 7 requesting stop (expect beginStop restore)");
-            selftestStep = 7;
-            break;
-          }
-        }
-      }
-      muyuadsp::muyu_adsp_request_stop();
-      if (selftestStep == 7) {
-        while (!standaloneStopRequested()) standaloneSleep(1000u);
-      }
-    }
-    return;
-  }
-#endif
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
     for (uint32_t s = 0; s < gArgs.delay && !standaloneStopRequested(); ++s) standaloneSleep(1000u);
     if (standaloneStopRequested()) return;
   }
-#if defined(MUYU_USBHOST_STANDALONE)
-  const unsigned audio = muyuAudioMode();
-  if (audio & 1u) muyuadsp::muyu_audio_probe_amps((audio & 4u) != 0);
-  if ((audio & 2u) && (gArgs.adsp != 2 || gArgs.level < 5))
-    note("audio GPR requires standalone ADSP mode 2 and USB host level 5/6");
-#endif
   if (gArgs.level == 3 || gArgs.level == 4) traceBoot(this);
   stage(1, "Type-C: the PMIC's Type-C block and the eUSB2 repeater over SPMI (read only)");
   if (gArgs.spmi) gSpmi.up = spmiUp();
@@ -3654,14 +3120,21 @@ void PianoUsbHost::run()
 
   if (gArgs.level == 5 || gArgs.level == 6) {
     char host[200];
+    __atomic_store_n(&hostBusy, true, __ATOMIC_SEQ_CST);
     hostSession(host, sizeof host);
+    __atomic_store_n(&hostBusy, standaloneHeld, __ATOMIC_SEQ_CST);
     setProperty("piano-usbhost-host", host);
     note("host summary: %s", host);
   }
   if (gArgs.level == 3 || gArgs.level == 4) {
-    unmapRegion(gCore);   // the SPMI windows: the port manager reads no PMIC register
-    unmapRegion(gCnfg);
-    unmapRegion(gObsv);
+    // liveUp/liveDown and Apple polling still need the SPMI observer.
+    if (!gArgs.handoff) {
+      gSpmi.up = false;
+      unmapRegion(gCore);
+      unmapRegion(gCnfg);
+      unmapRegion(gObsv);
+    }
+
     portManager(this);    // the rest of the boot (returns only when the relay refused us)
   }
 
@@ -3695,9 +3168,8 @@ void PianoUsbHost::run()
   stage(7, "done");
   note("done: %llu MMIO loads, %llu MMIO stores; %u pages mapped, %u map failures", (unsigned long long)gLoads, (unsigned long long)gStores,
        gPageCount, gMapFailures);
-  if (!standaloneStopRequested()) {
+  if (!standaloneStopRequested() && !standaloneHeld) {
     unmapAll();
-    unmapRegion(gTypecChnl);
     unmapRegion(gRepChnl);
     unmapRegion(gCore);
     unmapRegion(gCnfg);

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <map>
+#include "QmpPhy.h"
+#include "UsbCold.h"
+#include "ControllerLoan.h"
+#include "PianoUsbcArbiter.h"
+#include "DeviceLease.h"
+using namespace pianohw;
+using namespace pianousbhost;
+struct Mock {
+  std::map<uint64_t,uint32_t> regs;
+  unsigned writes = 0, elapsed = 0;
+  bool stuck = false;
+  Mock() {
+    regs[kGcc+kGccUsb3PhyGdsc] = kGdscPwrOn;
+    regs[kGcc+kGccUsb30Gdsc] = kGdscPwrOn;
+    regs[kGcc+kGccGpll0Mode] = kPllLockDet;
+    regs[kGcc+kGccUsb30Master] = 1;
+    regs[kDwc3+kGctl] = kPrtcapDevice << kGctlPrtcapShift;
+    regs[kDwc3+kDsts] = kDstsDevCtrlHlt;
+  }
+  bool glueClocked() { return regs[kGcc+kGccUsb30Master] == 1; }
+  uint32_t rd(uint64_t a) { return regs[a]; }
+  void wr(uint64_t a, uint32_t v) {
+    if (a == kGcc+kUsbReset) assert(rd(kGcc+kComboReset) & 1);
+    if (a == kGcc+kComboReset && !(v&1)) assert(!(rd(kGcc+kUsbReset)&1));
+    if (a >= kQscratch && a < kQscratch+0x400) assert(glueClocked());
+    if (a >= kQmp && a < kQmp+0x3000) assert(a < kQmp+0x2a00);
+    if (!stuck && (a == kGcc+kGccUsb30MasterRcg || a == kGcc+kGccUsb30MockUtmiRcg)) v &= ~1u;
+    regs[a] = v;
+    ++writes;
+  }
+  void delayUs(unsigned n) { elapsed += n; }
+};
+int main() {
+  static_assert(sizeof muyuQmpInit / sizeof *muyuQmpInit == 165);
+  SsTrial trial;
+  trial.start(10,true);
+  assert(!trial.expired(3009,false) && trial.expired(3010,false) && !trial.expired(3011,false));
+  trial.start(20,true);
+  assert(!trial.expired(25,true) && !trial.expired(3500,false));
+  Mock wake;
+  assert(!replayHostGlue(wake) && !wake.writes);
+  wake.regs[kDwc3+kGctl] = kPrtcapHost << kGctlPrtcapShift;
+  wake.regs[kDwc3+kGsts] = 1;
+  wake.regs[kQscratch+kQsHsPhyCtrl] = kQsUtmiOtgVbusValid | kQsSwSessvldSel | 2;
+  wake.regs[kQscratch+kQsSsPhyCtrl] = kQsLane0PwrPresent;
+  assert(replayHostGlue(wake) && wake.rd(kQscratch+kQsHsPhyCtrl)==2 && !wake.rd(kQscratch+kQsSsPhyCtrl));
+  Mock m;
+  m.regs[kQmp+kDpComTypec] = kTypecInvertCc;
+  for (unsigned cc : {1u,2u}) {
+    assert(qmpUp(m,cc) == Training::usb3);
+    assert(m.rd(kQmp+kDpComTypec) == cc+1);
+    assert(!(m.rd(kQscratch+kExtraInput)&kSsDisable));
+    for (auto w : muyuQmpInit) assert(m.rd(kQmp+w.offset) == w.value);
+    assert(qmpDown(m));
+    assert(m.rd(kQscratch+kExtraInput)&kSsDisable);
+  }
+  m.regs[kQmp+kPcs+kPcsStatus1] = kPcsPhyStatus;
+  assert(qmpUp(m,1) == Training::usb2 && m.elapsed < 60000);
+  assert(m.rd(kQscratch+kQsGeneralCfg) & kQsPipeUtmiClkSel);
+  assert(m.rd(kQscratch+kExtraInput)&kSsDisable);
+  Mock dp;
+  dp.regs[kQmp+kDpComPhyMode] = kPhyModeDp;
+  assert(qmpUp(dp,2) == Training::usb2 && !dp.regs.count(kGcc+kComboReset));
+  const auto writes = dp.writes;
+  assert(qmpDown(dp) && dp.writes == writes + 4);
+  assert(!dp.regs.count(kQmp+kPcs+kPcsSwReset) && !dp.regs.count(kGcc+kPipeMux));
+  Mock combo;
+  // PAN can announce a shared route before DP_COM switches modes.
+  assert(qmpUp(combo,1,true) == Training::usb2 && qmpDown(combo,true));
+  assert(!combo.regs.count(kGcc+kComboReset) && !combo.regs.count(kQmp+kDpComTypec));
+  assert(!combo.regs.count(kTcsrUsb3ClkRef) && !combo.regs.count(kGcc+kPipeMux));
+  Mock cold;
+  assert(!coldDevice(cold) && !cold.writes);
+  cold.regs[kGcc+kGccUsb30Master] = 0;
+  assert(qmpUp(cold,2) == Training::unsafe && !cold.writes);
+  Mock blocked = cold;
+  blocked.stuck = true;
+  assert(!coldDevice(blocked) && blocked.elapsed == 2000 && !blocked.regs.count(kEusb+0x94));
+  blocked = cold;
+  blocked.regs[kEudEnable] = 1;
+  assert(!coldDevice(blocked) && !blocked.writes);
+  blocked = cold;
+  blocked.regs[kDwc3+kGctl] = kPrtcapHost << kGctlPrtcapShift;
+  assert(!coldDevice(blocked) && !blocked.regs.count(kGcc+kGccQusb2PhyBcr));
+  assert(coldDevice(cold) && cold.rd(kEusb+0x5c)==0xc8 && cold.rd(kEusb+0x58)==0);
+  assert(!(cold.rd(kEusb+0x50)&2) && (cold.rd(kEusb+0x64)&12)==4);
+  using namespace pianoucsi;
+  muyuadsp::ConnectorEpoch e;
+  ConnectorStatus s{};
+  s.valid = s.connected = true;
+  s.partnerType = kPartnerDfp;
+  s.orientation = 0;
+  assert(!e.commit(s) && e.maySwap(1,5,10,kModePd));
+  assert(!e.maySwap(1,5,3006,kModePd));
+  e.swapped = 1;
+  assert(!e.maySwap(1,5,10,kModePd));
+  s.orientation = 1;
+  assert(e.commit(s) && !e.maySwap(1,5,10,kModePd));
+  s.connected = false;
+  assert(e.commit(s) && !e.maySwap(e.id,5,10,kModePd));
+  for (auto f : {kUsbStsHse,kUsbStsHce,kUsbStsHalted,kUsbStsCnr})
+    assert(loanFault(f,0,true,0)==LoanEnd::failure);
+  assert(loanFault(0,kPortOcc,true,0)==LoanEnd::overcurrent);
+  assert(loanFault(0,0,false,0)==LoanEnd::smmuFault && loanFault(0,0,true,1)==LoanEnd::smmuFault);
+  for (auto r : {LoanEnd::timeout,LoanEnd::suspend,LoanEnd::retrain,LoanEnd::release})
+    assert(loanMustDefer(r,true) && !loanMustDefer(r,false));
+  assert(!loanMustDefer(LoanEnd::overcurrent,true));
+  using namespace pianousb;
+  struct Park {
+    bool clocks = true;
+    uint32_t size = 0;
+    bool clocked() { return clocks; }
+    bool deviceRole() { return true; }
+    void wr(uint32_t off, uint32_t v) { assert(off==dwc3::GEVNTSIZ); size=v; }
+    uint32_t rd(uint32_t off) { return off==dwc3::GEVNTSIZ ? size : off==dwc3::DSTS ? dwc3::DSTS_DEVCTRLHLT : 0; }
+    bool halt(unsigned ms) { return ms == 100; }
+    void barrier() {}
+  } park;
+  assert(parkDevice(park,park));
+  park.clocks = false;
+  assert(!parkDevice(park,park));
+  DeviceLease l;
+  l.state = kHoDevice;
+  auto ok = [] { return true; };
+  assert(l.request(kAskRelease,&m,ok,ok) && l.canInspect(&m) && !l.canInspect(&dp));
+  assert(!l.request(kAskReclaim,&dp,ok,ok) && l.request(kAskReclaim,&m,ok,ok));
+  l.awake = false;
+  assert(!l.canPoll() && !l.request(kAskRelease,&m,ok,ok));
+}
