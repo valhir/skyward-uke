@@ -5,8 +5,8 @@
  *   - /hypervisor (Gunyah capability, watchdog IRQ and resource-manager RPC,
  *     read by Linux drivers/virt/gunyah/rsc_mgr.c), stripping phandle and
  *     linux,phandle so vendor phandles cannot collide with the Linux DTB;
- *   - /ddr-regions and /memory (read from /sys/firmware/fdt by
- *     tools/erhai-memory.py), optional when absent in the source FDT.
+ *   - /ddr-regions and /memory describe the memory layout.
+ *     Both nodes are optional when absent in the source FDT.
  */
 #pragma once
 
@@ -102,19 +102,44 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
     if (!abl_fdt || !linux_fdt || lfdt_check_header(abl_fdt) != 0 || lfdt_check_header(linux_fdt) != 0) {
         return -1;
     }
-    for (unsigned i = 0; i < 3u; ++i) {
+    for (unsigned i = 0; i < 2u; ++i) {
         lfdt_i32 src = lfdt_subnode_offset(abl_fdt, 0, root_nodes[i]);
         if (src < 0) continue;
         lfdt_i32 nlen = 0;
         const char *actual = lfdt_get_name(abl_fdt, src, &nlen);
         if (!actual || nlen <= 0) return -1;
-        for (lfdt_i32 old = lfdt_subnode_offset(linux_fdt, 0, root_nodes[i]);
-             old >= 0;
-             old = lfdt_subnode_offset(linux_fdt, 0, root_nodes[i])) {
+        lfdt_i32 old = lfdt_subnode_offset(linux_fdt, 0, root_nodes[i]);
+        if (old >= 0) {
             int rc = lfdt_del_node(linux_fdt, old);
             if (rc < 0) return rc;
         }
         int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, actual, 0u);
+        if (rc < 0) return rc;
+    }
+    /* Replace every memory bank, including memory@<address> nodes. */
+    for (;;) {
+        lfdt_i32 old = lfdt_first_subnode(linux_fdt, 0);
+        int removed = 0;
+        while (old >= 0) {
+            lfdt_i32 nlen = 0;
+            const char *name = lfdt_get_name(linux_fdt, old, &nlen);
+            const bool memory = name && nlen >= 6 && name[0] == 'm' && name[1] == 'e' && name[2] == 'm' && name[3] == 'o' && name[4] == 'r' && name[5] == 'y' &&
+                                (nlen == 6 || name[6] == '@');
+            if (memory) {
+                int rc = lfdt_del_node(linux_fdt, old);
+                if (rc < 0) return rc;
+                removed = 1;
+                break;
+            }
+            old = lfdt_next_subnode(linux_fdt, old);
+        }
+        if (!removed) break;
+    }
+    for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
+        lfdt_i32 nlen = 0;
+        const char *name = lfdt_get_name(abl_fdt, src, &nlen);
+        if (!name || nlen < 6 || memcmp(name, "memory", 6) != 0 || (nlen != 6 && name[6] != '@')) continue;
+        int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, name, 0u);
         if (rc < 0) return rc;
     }
     return 0;

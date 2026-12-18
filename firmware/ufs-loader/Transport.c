@@ -131,9 +131,27 @@ static BOOLEAN ClockOn(UINT32 Offset)
     UINT32 value = MmioRead32(GCC_BASE + Offset);
     return (value & 3) && (!(value & BIT31) || (value & BIT1));
 }
+
+static EFI_STATUS UfsStartCleanup(struct mailbox *Box, EFI_STATUS Status, UINT64 *Tables, UINTN Pages,
+                                 BOOLEAN ContextAttached, BOOLEAN QueueMayRun)
+{
+    if (QueueMayRun) {
+        WriteReg(0x60, 0);
+        if (!WaitReg(0x60, 1, 0, 100)) return Status; // keep DMA backing until the queue is known idle
+    }
+    if (ContextAttached && UfsReleaseContext() != NULL) return Status;
+    if (Tables != NULL) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)Tables, 4);
+    if (mTrl != NULL) gBS->FreePages((EFI_PHYSICAL_ADDRESS)(UINTN)mTrl, Pages);
+    mTrl = mCommand = mData = NULL;
+    mClaimed = FALSE;
+    return Status;
+}
+
 EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
 {
     UINTN pages = 2 + EFI_SIZE_TO_PAGES(UFS_DATA_BYTES);
+    UINT64 *tables = NULL;
+    BOOLEAN contextAttached = FALSE, queueMayRun = FALSE;
     Stage(Box, "UFS clocks");
     if (!(MmioRead32(GCC_BASE + GCC_UFS_PHY_GDSCR) & BIT31) ||
         !ClockOn(GCC_UFS_PHY_AXI_ENABLE) || !ClockOn(GCC_UFS_PHY_AHB_ENABLE) ||
@@ -145,34 +163,38 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
     mClaimed = TRUE;
     WriteReg(0x24, 0);
     WriteReg(0x60, 0);
-    if (!WaitReg(0x60, 1, 0, 100)) return EFI_TIMEOUT;
+    if (!WaitReg(0x60, 1, 0, 100)) { mClaimed = FALSE; return EFI_TIMEOUT; }
     // HCI and the SMMU may retain these addresses past ExitBootServices.
-    UINT64 *tables = AllocateReservedPages(4);
+    tables = AllocateReservedPages(4);
     mTrl = AllocateReservedPages(pages);
-    if (!tables || !mTrl) return EFI_OUT_OF_RESOURCES;
+    if (!tables || !mTrl) return UfsStartCleanup(Box, EFI_OUT_OF_RESOURCES, tables, pages, FALSE, FALSE);
     ZeroMem(tables, 4 * EFI_PAGE_SIZE);
     ZeroMem(mTrl, pages * EFI_PAGE_SIZE);
     mCommand = mTrl + EFI_PAGE_SIZE;
     mData = mCommand + EFI_PAGE_SIZE;
     Stage(Box, "UFS SMMU");
     const CHAR8 *error = UfsAttachStream(tables, (UINTN)mTrl, (unsigned)pages);
-    if (error) { Stage(Box, error); return EFI_DEVICE_ERROR; }
+    if (error) { Stage(Box, error); return UfsStartCleanup(Box, EFI_DEVICE_ERROR, tables, pages, TRUE, FALSE); }
+    contextAttached = TRUE;
     Stage(Box, "UFS link");
     EFI_STATUS status = StartLink();
-    if (EFI_ERROR(status)) return status;
+    if (EFI_ERROR(status)) return UfsStartCleanup(Box, status, tables, pages, contextAttached, queueMayRun);
     WriteReg(0x4c, 0);
     WriteReg(0x50, UFS_IOVA_BASE);
     WriteReg(0x54, 0);
     WriteReg(0x20, ReadReg(0x20));
     WriteReg(0x60, 1);
-    if (!WaitReg(0x60, 1, 1, 100) || !WaitReg(0x30, 3, 3, 100)) return EFI_NOT_READY;
+    queueMayRun = TRUE;
+    if (!WaitReg(0x60, 1, 1, 100) || !WaitReg(0x30, 3, 3, 100))
+        return UfsStartCleanup(Box, EFI_NOT_READY, tables, pages, contextAttached, queueMayRun);
     Stage(Box, "UFS power");
     status = WakeDevice();
-    if (EFI_ERROR(status)) return status;
+    if (EFI_ERROR(status)) return UfsStartCleanup(Box, status, tables, pages, contextAttached, queueMayRun);
     Stage(Box, "UFS LUN0 capacity");
     status = Scsi(UfsReadCapacity16, 0, 0, 32);
     if (!EFI_ERROR(status)) status = UfsParseCapacity(mData, 32, Last, BlockBytes);
     if (!EFI_ERROR(status)) mBlockBytes = *BlockBytes;
+    else return UfsStartCleanup(Box, status, tables, pages, contextAttached, queueMayRun);
     return status;
 }
 EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
@@ -189,7 +211,7 @@ EFI_STATUS UfsStop(struct mailbox *box)
     if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
     checkpoint(box, "UFS queue stopping\n");
     WriteReg(0x60, 0);
-    if (!WaitReg(0x60, 1, 0, 100)) return EFI_TIMEOUT;
+    if (!WaitReg(0x60, 1, 0, 100)) { mClaimed = FALSE; return EFI_TIMEOUT; }
     checkpoint(box, "UFS queue stopped\n");
     if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
     checkpoint(box, "UFS SMMU context disabling\n");

@@ -69,6 +69,8 @@ STATIC EFI_INPUT_KEY                     mQueue[KEY_QUEUE_CAP];
 STATIC UINTN                             mHead;
 STATIC UINTN                             mTail;
 STATIC volatile BOOLEAN                  mStopped;
+STATIC UINT8                             mSampleFailures;
+#define SAMPLE_FAILURE_LIMIT             5U
 
 STATIC struct {
     EFI_KEY_DATA            Key;
@@ -167,10 +169,13 @@ STATIC VOID EFIAPI PollButtons(EFI_EVENT Event, VOID *Context)
     }
     UINT8 Keys = 0;
     if (EFI_ERROR(SampleHardwareKeys(&Keys))) {
-        mStopped = TRUE;
-        gBS->SetTimer(mPollEvent, TimerCancel, 0);
+        if (++mSampleFailures >= SAMPLE_FAILURE_LIMIT) {
+            mStopped = TRUE;
+            gBS->SetTimer(mPollEvent, TimerCancel, 0);
+        }
         return;
     }
+    mSampleFailures = 0;
     enum erhai_btn_event Ev = erhai_buttons_step(&mBtnState, Keys);
     switch (Ev) {
         case ERHAI_BTN_EVENT_UP:
@@ -356,12 +361,15 @@ EFI_STATUS EFIAPI ErhaiButtonsEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     }
 
     Status = gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, PollButtons, NULL, &mPollEvent);
-    if (!EFI_ERROR(Status)) {
+    if (EFI_ERROR(Status)) {
+        mPollEvent = NULL;
+    } else {
         Status = gBS->SetTimer(mPollEvent, TimerPeriodic, BUTTON_POLL_100NS);
     }
     if (EFI_ERROR(Status)) {
         if (mPollEvent != NULL) {
             gBS->CloseEvent(mPollEvent);
+            mPollEvent = NULL;
         }
         gBS->UninstallMultipleProtocolInterfaces(
             mHandle,

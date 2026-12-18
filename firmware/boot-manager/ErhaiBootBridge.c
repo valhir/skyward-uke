@@ -207,8 +207,9 @@ VOID ErhaiAfterEntryReturned(CONST CHAR8 *EntryId)
     struct stage0_guard   Guard;
     UINT16                Apid = 0;
     if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        (VOID)boot_record_entry_failure(&Sdam, EntryId, mCountedCurrentEntry ? 1 : 0);
-        if (stage0_sdam_guard_read(&Sdam, &Guard) != 0 || mHaveHandoffRecord) {
+        const int recordStatus = boot_record_entry_failure(&Sdam, EntryId, mCountedCurrentEntry ? 1 : 0);
+        const int guardStatus = stage0_sdam_guard_read(&Sdam, &Guard);
+        if (recordStatus == 0 && guardStatus == 0) {
             mHandoffRecord.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
             mHandoffRecord.attempts[STAGE0_ID_MACOS]         = Guard.macos;
             mHandoffRecord.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
@@ -233,7 +234,7 @@ VOID ErhaiHandleEntryFailed(
 
     ErhaiAfterEntryReturned(EntryId);
 
-    if (Config != NULL &&
+    if (Config != NULL && mHaveHandoffRecord &&
         boot_decide_after_failure(EntryId, (unsigned)FailedIndex, (unsigned)Config->DefaultIndex,
                                   IsAction ? 1 : 0, WasPaused ? 1 : 0) == BOOT_FAIL_COLD_RESET) {
         MenuCheckpoint("Menu default entry failed; cold reset\n");

@@ -20,9 +20,10 @@ static inline void clean(const volatile void *p)
 static inline void checkpoint(struct mailbox *box, const char *message)
 {
     // Linux persistent_ram_buffer: DBGC, next byte, valid length, data.
+    if (!box || box->size <= 12u || box->written >= box->size - 12u) return;
     volatile diag_u32 *header = (volatile diag_u32 *)box->base;
     volatile diag_u8 *data = (volatile diag_u8 *)(header + 3);
-    for (; *message; ++message) {
+    for (; *message && box->written < box->size - 12u; ++message) {
         data[box->written] = *message;
         clean(data + box->written++);
     }
@@ -31,6 +32,8 @@ static inline void checkpoint(struct mailbox *box, const char *message)
     header[1] = box->written;
     header[2] = box->written;
     clean(header);
+    clean(header + 1);
+    clean(header + 2);
     __asm__ volatile("dsb sy" ::: "memory");
 }
 

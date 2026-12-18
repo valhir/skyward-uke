@@ -206,23 +206,27 @@ EFI_STATUS UfsCloseEsp(struct mailbox *box, ESP_VOLUME *volume)
 
 VOID UfsRecord(struct mailbox *Box, CONST CHAR8 *Text)
 {
-    // Repeat both polarities in independent slots; each corresponding bit is a vote.
-    // The console ring includes the replicas so Linux can archive them after reset.
+    if (Box == NULL || Box->base == 0 || Text == NULL) return;
+    // The replicated ring occupies data bytes [4096, 12544). Preserve the
+    // existing append log when it has already advanced into that region.
     UINT8 record[128] = {0};
     UINT32 crc;
     AsciiSPrint((CHAR8 *)record, sizeof(record)-4, "%a", Text);
     crc = UfsGptCrc32(record, sizeof(record)-4);
     CopyMem(record+sizeof(record)-4, &crc, 4);
-    volatile UINT8 *data = (volatile UINT8 *)(UINTN)(Box->base + 12);
-    for (UINTN i = 0; i < 17; ++i) {
-        UINTN pos = 4096 + 512*i;
-        for (UINTN j = 0; j < sizeof(record); ++j) {
-            data[pos+j] = record[j];
-            data[pos+sizeof(record)+j] = ~record[j];
+    if (Box->size >= 12u + 4096u + 16u * 512u + 2u * sizeof(record) && Box->written < 4096u) {
+        volatile UINT8 *data = (volatile UINT8 *)(UINTN)(Box->base + 12);
+        for (UINTN i = 0; i < 17; ++i) {
+            UINTN pos = 4096 + 512*i;
+            for (UINTN j = 0; j < sizeof(record); ++j) {
+                data[pos+j] = record[j];
+                data[pos+sizeof(record)+j] = ~record[j];
+            }
+            for (UINTN j=0; j<2*sizeof(record); j+=32) clean(data+pos+j);
         }
-        for (UINTN j=0; j<2*sizeof(record); j+=32) clean(data+pos+j);
+        __asm__ volatile("dsb sy" ::: "memory");
+        const UINT32 end = 4096u + 16u * 512u + 2u * sizeof(record);
+        if (Box->written < end) Box->written = end;
     }
-    __asm__ volatile("dsb sy" ::: "memory");
-    Box->written = 4096 + 16*512 + 2*sizeof(record);
     checkpoint(Box, Text);
 }

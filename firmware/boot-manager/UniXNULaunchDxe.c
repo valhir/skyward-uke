@@ -241,8 +241,14 @@ STATIC VOID Stop(BOOLEAN EnterTerminal)
     FeedWatchdog();
 
     EFI_EVENT Events[2];
-    if (EFI_ERROR(gBS->CreateEvent(EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Events[0])) ||
-        EFI_ERROR(gBS->SetTimer(Events[0], TimerPeriodic, FEED_WAIT_100NS))) {
+    EFI_STATUS TimerStatus = gBS->CreateEvent(EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Events[0]);
+    if (!EFI_ERROR(TimerStatus)) {
+        TimerStatus = gBS->SetTimer(Events[0], TimerPeriodic, FEED_WAIT_100NS);
+        if (EFI_ERROR(TimerStatus)) {
+            gBS->CloseEvent(Events[0]);
+        }
+    }
+    if (EFI_ERROR(TimerStatus)) {
         if (EnterTerminal) {
             ErhaiEnterTerminalState(mBox, "Launch");
         }
