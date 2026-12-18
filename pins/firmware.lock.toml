@@ -68,3 +68,13 @@ commit = "370b5944c046bab043dd8b133727b2135af7747a"
 path = "Mu_Basecore/MdePkg/Library/BaseFdtLib/libfdt"
 url = "https://github.com/devicetree-org/pylibfdt.git"
 commit = "cfff805481bdea27f900c32698171286542b8d3c"
+
+# Local vendor inputs extracted from the official Xiaomi/Qualcomm base package.
+# There is no independent open-source upstream release page for these blobs, so
+# this lock deliberately records names only.  Do not invent a commit or SHA-256
+# here.  The files remain external, read-only build inputs and are never copied
+# into the repository or CI artifacts.  Local content hashes used by tools/build
+# are cache keys, not provenance or release attestations.
+[unverified_vendor]
+files = ["novatek_nt36532_o81_fw_csot.bin", "gen71100_gmu.bin", "gen71100_sqe.fw",
+         "gen71100_zap.mbn", "aw882xx_acf.bin"]
