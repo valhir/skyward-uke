@@ -36,6 +36,7 @@ jobs:
         run: |
           python3 tools/check-page-assumptions.py --self-test
           python3 tools/check-persist-plan.py --self-test
+          python3 tools/repro.py --self-test
           python3 tools/check-commit-groups.py --self-test
           python3 tools/muyu-audio-acf.py --self-test
           python3 -m unittest discover -s tools/offline_models -v
