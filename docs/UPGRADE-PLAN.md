@@ -16,26 +16,28 @@
 
 ## 1. 当前已实现驱动与工程基线盘点
 
-按 [collection.py](../tools/build-support/collection.py) 当前编入内核集合 `MODULES` 的 25 个驱动模块及用户态图形栈统计，当前工程已完成核心能力与 Phase B 驱动代码拆分，正处于**P0 收口阶段（纯 RAM 联合收官验证与 12 GB 预算收紧）**。为避免将主机单测误读为硬件验收，下表严格区分五层状态：**已写代码**、**主机单测通过（ASan/UBSan）**、**纯 RAM 实机验证**、**已装盘验证**、**待验证**。
+当前处于 P0 收口阶段。以 [移植台账](../porting.toml) 的五级状态为准。25 项中，原厂硬件资料与诊断为 `planned`（2 项），主机环境、音频和 DPU 切片为 `host-verified`（3 项），其余 20 项为 `code-written`。`ram-verified` 与 `installed-verified` 均为 0 项。纯 RAM 验收须符合 [纯 RAM 报告规范](RAM-REPORTS.md)。
 
-| 层次 | 模块 / 子系统 | 本地位置 | 主机单测 | 纯 RAM 实机 / 装盘状态 | 关键已知短板与待验证项 |
+下表按 [内核集合](../tools/build-support/collection.py) 与用户态组件归类。未单列的模块不推定为已验证。所有未证实的 SM8635 硬件缺口均待对照 muyu 实时 FDT/厂商模块核实。
+
+| 层次 | 模块 / 子系统 | 本地位置 | 当前台账等级 | 历史临时启动观察（不计入当前验收） | 关键已知短板与待验证项 |
 | --- | --- | --- | --- | --- | --- |
-| 基础平台 | `ARMPlatformStandIn` | [drivers/common/platform/](../drivers/common/platform/) | `通过` | `纯 RAM 实机验证`（未装盘） | 核心源已收归本仓，见 [来源记录](../drivers/common/platform/ORIGIN.toml) |
-| 存储与内存 | `NativeUfs` / `NativeRamBlock` | [drivers/soc/ufs/](../drivers/soc/ufs/) / [ramblock/](../drivers/common/ramblock/) | `通过` | `纯 RAM 实机验证`（未装盘） | 已切至 `NATIVE_UFS_SM8635=1`；`vm_compression_limit=655360`（2.5 GiB @ 4K）+ `kern.maxvnodes=32768` 已落地并通过 `boot_args_test.py`，待实机 `vm_stat` 验证 |
-| 密码与占位网 | `SoftwareAES` / `PianoNullEthernet` | [crypto/](../drivers/common/crypto/) / [network/](../drivers/common/network/) | `通过` | `纯 RAM 实机验证`（未装盘） | 基础稳定 |
-| 显示与 DPU | `NativeGopDisplay` / `PianoDpu` | [drivers/soc/display/](../drivers/soc/display/) | `通过` | B1b `纯 RAM 实机验证`；`DpuSlices` 仅 `已写代码 + 主机单测`（未装盘） | `piano-dpu=2`、`ubwc=2`、`cursor=1` 默认开启（`NativeGopDisplay` 默认 `dpuLevel=2`，`tools/build` seeded 默认附 `flip=4`）；`DpuSlices`（刷新率/PCC 夜览/面板轻休眠）已在源码实现但默认关闭，且静态核查发现 `DpuSlices.h:169` / `DpuPanel.h:395` 仍读 DPU 12.0 `kCtlLayerActive`（SM8635 DPU 10.x 读为 `0` 导致 PCC/NightShift 被拒）、`kDsiResetClocks`/`kDsiDmaCtrl1`/`kDsiShadow` 需对平 SM8635 后再开启 |
-| 触控/背光/按键 | `MuyuTouch` / `MuyuBacklight` / `PianoInput` / `PianoPolicy` | [drivers/board/muyu/](../drivers/board/muyu/) / [policy/](../drivers/common/policy/) | `通过` | `纯 RAM 实机验证`（未装盘） | `PianoPolicy` 仅实现背光+触控“假息屏”，尚未接真系统睡眠；背光仍沿用 `ErhaiBacklight` 类名 |
-| 温控与 CPUFreq | `MuyuThermal` | [drivers/soc/thermal/](../drivers/soc/thermal/) | `通过` | 部分 `纯 RAM 实机验证`（未装盘） | 已拆出独立 kext（`muyu-thermal-off=0` 默认采温）；2026-12-18 模式 0/9 短测通过，但 `muyu-cpufreq` / `muyu-bus-dcvs` / `muyu-rpmh-unproxy` / `muyu-thermal-shutdown` 默认仍为 `0`，待同条件 `thermal-0`/`thermal-9`、Park 与 AC 往返验证 |
-| GPU 与 Metal | `MuyuGpu` + `NativeMetal V2` | [drivers/soc/gpu/](../drivers/soc/gpu/) / [userland/native-metal-v2/](../userland/native-metal-v2/) | `通过` | `纯 RAM 实机验证`（240 s 冒烟，未装盘） | 已移除旧 `m2v + Turnip` 栈并完成 `0001`–`0007` 默认转正 240 s RAM 冒烟（`3,163/3,163` UBWC4）；`desktop.img` WebGL2/WebGPU/VS Code 矩阵与 15 分钟长稳待测 |
-| 视频硬解 | `PianoVideo` | [drivers/soc/video/PianoVideo/](../drivers/soc/video/PianoVideo/) | `通过`（12 项） | L1–L6 / 4K60 / VT-RAM `纯 RAM 实机验证`（未装盘） | `piano-video=6` / `vt=1` 默认开启；多会话 V3 调度、AV1 Main10 `P010`、VP9 Profile 0/2（`piano-video-vp9=0` 默认关）与 IOSurface 零泄漏为 `主机单测通过`，待 `video-vt-live` / `video-vt-vp9` 实机验证 |
-| ADSP 核心 | `MuyuAdspCore` | [drivers/soc/adsp/](../drivers/soc/adsp/) | `编译/链接` | `已写代码`（**拆分后待纯 RAM 实机验证**） | 已从原 USB/音频/电源拆分出独立 ADSP/GLINK/固件加载 kext，待 `split-nousb` 等实机联合回归 |
-| USB Host | `PianoUsbHost` / `PianoXhciHost` / `PianoUsbHostStackA2` | [drivers/soc/usb/host/](../drivers/soc/usb/host/) | `通过` | 拆分前 `纯 RAM 实机验证`；拆分后 `主机单测通过`（未装盘） | `piano-usbhost=6` 默认开启；Stage 2 已拆出 `MuyuAdspCore` 与 `MuyuPower`，拆分后待实机回归 |
-| USB Gadget | `PianoDwc3` | [drivers/soc/usb/host/PianoDwc3/](../drivers/soc/usb/host/PianoDwc3/) | `通过` | CDC ACM `纯 RAM 实机验证`（未装盘） | CDC ACM 480 Mbit/s 64 次回显已实机验证；`piano-usb=0` 默认关闭，`piano-usb-handoff=1` 角色切换仅 `主机单测通过`；CDC-NCM 未实机验证 |
-| 内建音频 | `MuyuAudioOutput` + `MuyuAudioBackend` | [drivers/board/muyu/audio/](../drivers/board/muyu/audio/) | `通过` | 拆分前 `纯 RAM 实机验证`；Stage 3 拆分后仅 `主机单测通过` | `muyu-audio=192` 默认开启；待 `split-nousb.img`（`piano-usbhost=0`）实机复测双麦/扬声器；AW88261 IV 保护与 ACF `6/10` 未做 |
-| 电池与充电 | `MuyuPower` (`MuyuPowerSource` / `BatteryBattmgr`) | [drivers/soc/power/](../drivers/soc/power/) | `通过` | 拆分前 `纯 RAM 实机验证`；拆分后 UCSI 刷新 `主机单测通过` | `muyu-power=2` 默认开启；待 `split-nousb.img` 验证独立供电与重启恢复；`muyu-charge-limit=80` 滞回待测 |
-| Wi-Fi | `PianoWifi` / `PianoWifiEthernet` | [drivers/soc/wifi/](../drivers/soc/wifi/) | `通过`（14 组） | Boot 86g `纯 RAM 实机验证`；Boot 87/88 仅 `主机单测通过` | `piano-wifi=8` / `en0=1` / `iovaEnabled` (level ≥ 5) 默认开启；Boot 87 PMF/IGTK 加固与 Boot 88 WPA3-SAE 待 `wifi-boot87-88.img` 实机验证；无 `awdl0` 与睡眠静默 |
-| 蓝牙 | `Sm8750Bluetooth` | [drivers/soc/bluetooth/](../drivers/soc/bluetooth/) | `通过`（9 项） | `纯 RAM 实机验证`（未装盘） | `sm8750-bt=5` 默认开启；沿用 `Sm8750` 命名；睡眠重连与 Wi-Fi 共存待完善 |
-| 缺失子系统 | 真睡眠、键盘套、OSK、传感器、DP、摄像头 | — | — | `待验证` / `未实现` | [boards/muyu/board.toml](../boards/muyu/board.toml) 仍为 `sleep-disabled = 1`；[PianoDp](../drivers/soc/display/PianoDp/DpFake.h) 仅占位头 |
+| 基础平台 | `ARMPlatformStandIn` | [drivers/common/platform/](../drivers/common/platform/) | — | — | 核心源已收归本仓，见 [来源记录](../drivers/common/platform/ORIGIN.toml) |
+| 存储与内存 | `NativeUfs` / `NativeRamBlock` | [drivers/soc/ufs/](../drivers/soc/ufs/) / [ramblock/](../drivers/common/ramblock/) | `code-written` | 旧版存储与内存记录 | 已切至 `NATIVE_UFS_SM8635=1`；`vm_compression_limit=655360`（2.5 GiB @ 4K）+ `kern.maxvnodes=32768` 已落地并通过 `boot_args_test.py`，待实机 `vm_stat` 验证 |
+| 密码与占位网 | `SoftwareAES` / `PianoNullEthernet` | [crypto/](../drivers/common/crypto/) / [network/](../drivers/common/network/) | — | — | 核对缺失身份时的占位地址分类 |
+| 显示与 DPU | `NativeGopDisplay` / `PianoDpu` | [drivers/soc/display/](../drivers/soc/display/) | 显示 `code-written`，切片 `host-verified` | B1b 显示记录 | `piano-dpu=2`、`ubwc=2`、`cursor=1` 默认开启（`NativeGopDisplay` 默认 `dpuLevel=2`，`tools/build` seeded 默认附 `flip=4`）；`DpuSlices`（刷新率/PCC 夜览/面板轻休眠）已在源码实现但默认关闭。当前 `DpuSlices.h` 通过 `activeMixers()` 从 DPU 10.x `CTL_LAYER*` 推导活跃 mixer，`DpuPanel.h` 复用同一逻辑。`kDsiResetClocks`、`kDsiDmaCtrl1` 与 `kDsiShadow` 待对照 muyu 实时 FDT/厂商模块核实，确认后再开启 |
+| 触控/背光/按键 | `MuyuTouch` / `MuyuBacklight` / `PianoInput` / `PianoPolicy` | [drivers/board/muyu/](../drivers/board/muyu/) / [policy/](../drivers/common/policy/) | `code-written` | 旧版输入与背光记录 | `PianoPolicy` 仅实现背光+触控“假息屏”，尚未接真系统睡眠；背光仍沿用 `ErhaiBacklight` 类名 |
+| 温控与 CPUFreq | `MuyuThermal` | [drivers/soc/thermal/](../drivers/soc/thermal/) | `code-written` | 2026-12-18 模式 0/9 短测 | 已拆出独立 kext（`muyu-thermal-off=0` 默认采温）；`muyu-cpufreq` / `muyu-bus-dcvs` / `muyu-rpmh-unproxy` / `muyu-thermal-shutdown` 默认仍为 `0`，待同条件 `thermal-0`/`thermal-9`、Park 与 AC 往返验证 |
+| GPU 与 Metal | `MuyuGpu` + `NativeMetal V2` | [drivers/soc/gpu/](../drivers/soc/gpu/) / [userland/native-metal-v2/](../userland/native-metal-v2/) | `code-written` | Wave 53 与 `0001`–`0007` 默认配置 240 s 冒烟（UBWC4 3,163/3,163） | 已移除旧 `m2v + Turnip` 栈；`desktop.img` WebGL2/WebGPU/VS Code 矩阵与 15 分钟长稳待测 |
+| 视频硬解 | `PianoVideo` | [drivers/soc/video/PianoVideo/](../drivers/soc/video/PianoVideo/) | `code-written` | L1–L6、4K60、VT-RAM。L1 及 4K60/VT 记录含 `data-persist=2`，不符合纯 RAM 的 `data-persist=0` 要求 | `piano-video=6` / `vt=1` 默认开启；多会话 V3 调度、AV1 Main10 `P010`、VP9 Profile 0/2（`piano-video-vp9=0` 默认关）与 IOSurface 零泄漏仅有主机侧记录，待 `video-vt-live` / `video-vt-vp9` 实机验证 |
+| ADSP 核心 | `MuyuAdspCore` | [drivers/soc/adsp/](../drivers/soc/adsp/) | `code-written` | — | 已从原 USB/音频/电源拆分出独立 ADSP/GLINK/固件加载 kext，待 `split-nousb` 等实机联合回归 |
+| USB Host | `PianoUsbHost` / `PianoXhciHost` / `PianoUsbHostStackA2` | [drivers/soc/usb/host/](../drivers/soc/usb/host/) | `code-written` | 拆分前 USB Host 记录 | `piano-usbhost=6` 默认开启；Stage 2 已拆出 `MuyuAdspCore` 与 `MuyuPower`，拆分后待实机回归 |
+| USB Gadget | `PianoDwc3` | [drivers/soc/usb/host/PianoDwc3/](../drivers/soc/usb/host/PianoDwc3/) | USB 主机 `code-written`，设备模式未单列 | CDC ACM 480 Mbit/s、64 次回显 | `piano-usb=0` 默认关闭，`piano-usb-handoff=1` 角色切换仅有主机侧记录；CDC-NCM 未实机验证 |
+| 内建音频 | `MuyuAudioOutput` + `MuyuAudioBackend` | [drivers/board/muyu/audio/](../drivers/board/muyu/audio/) | `host-verified` | 拆分前音频记录 | `muyu-audio=192` 默认开启；待 `split-nousb.img`（`piano-usbhost=0`）实机复测双麦/扬声器；AW88261 IV 保护与 ACF `6/10` 未做 |
+| 电池与充电 | `MuyuPower` (`MuyuPowerSource` / `BatteryBattmgr`) | [drivers/soc/power/](../drivers/soc/power/) | `code-written` | 拆分前供电记录 | `muyu-power=2` 默认开启；待 `split-nousb.img` 验证独立供电与重启恢复；`muyu-charge-limit=80` 滞回待测 |
+| Wi-Fi | `PianoWifi` / `PianoWifiEthernet` | [drivers/soc/wifi/](../drivers/soc/wifi/) | `code-written` | Boot 86g WPA2 观察 | `piano-wifi=8` / `en0=1` / `iovaEnabled` (level ≥ 5) 默认开启；Boot 87 PMF/IGTK 加固与 Boot 88 WPA3-SAE 仅完成离线准备，待 `wifi-boot87-88.img` 实机验证；无 `awdl0` 与睡眠静默 |
+| 蓝牙 | `Sm8750Bluetooth` | [drivers/soc/bluetooth/](../drivers/soc/bluetooth/) | `code-written` | 旧版蓝牙记录 | `sm8750-bt=5` 默认开启；沿用 `Sm8750` 命名；睡眠重连与 Wi-Fi 共存待完善 |
+| 缺失子系统 | 真睡眠、键盘套、OSK、传感器、DP、摄像头 | — | — | — | [boards/muyu/board.toml](../boards/muyu/board.toml) 仍为 `sleep-disabled = 1`；[PianoDp](../drivers/soc/display/PianoDp/DpFake.h) 仅占位头 |
 
 ---
 
@@ -56,16 +58,16 @@ flowchart LR
 
 **目标**：先把仓库里“已写完代码但未提交/未实机验证/未接入测试”的资产全部闭环，为后续大重构建立安全护栏。
 
-#### A1. 工作区清理与分支收口（已完成）
-- 已清理旧双跳图形栈（`userland/metal`、`userland/turnip`）并收敛为单一 `main` 分支，同步持续维护 [README.md](../README.md) 与 [porting.toml](../porting.toml)。
+#### A1. 工作区清理与分支收口（待收口）
+- 旧双跳图形栈（`userland/metal`、`userland/turnip`）已有清理记录。当前 `main` 工作区仍有未提交改动，保留本地 `codex/` 分支，按 [14 组清单](RAM-COMMIT-GROUPS.md) 逐组复核。
 
 #### A2. 纯 RAM 联合收官验证（见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md)）
 1. **NativeMetal V2 + `MuyuThermal`**：
-   - Wave 53 与 `0001`–`0007` 默认转正 240 s 冒烟已实机通过；现按 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 补齐 `thermal-0` / `thermal-9` 对照、**Chrome / Safari WebGPU/WebGL2、VS Code（Electron）、着色器缓存二次启动**及 15 分钟连续长稳回归。
+   - 以历史 240 s 冒烟为对照，按 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 补齐 `thermal-0` / `thermal-9` 对照、**Chrome / Safari WebGPU/WebGL2、VS Code（Electron）、着色器缓存二次启动**及 15 分钟连续长稳回归。
 2. **Wi-Fi Boot 87 & Boot 88（WPA3-SAE）**：
    - 按 [wifi/README.md](wifi/README.md) 与 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
 3. **Video 硬解（`PianoVideo`）与拆分模块复测**：
-   - L1–L6/V6 及 4K60/VT-RAM 已实机验证；现需在 `117cdd7a` 实机复测多会话调度、AV1 Main10 `P010` 4K60、VP9 Profile 0/2（`piano-video-vp9=1`）以及 `MuyuAdspCore`/`MuyuPower`/`MuyuAudioBackend`/`PianoDwc3` 拆分后的联合/角色切换行为。
+   - 旧视频测试镜像使用了持久化配置，不能用于纯 RAM 验收。需在目标 muyu 上以当前版本复测多会话调度、AV1 Main10 `P010` 4K60、VP9 Profile 0/2（`piano-video-vp9=1`）以及 `MuyuAdspCore`/`MuyuPower`/`MuyuAudioBackend`/`PianoDwc3` 拆分后的联合/角色切换行为。
 
 #### A3. 统一主机测试、隐私扫描与 CI 门禁（已落地）
 - **[tools/test-host.sh](../tools/test-host.sh)**（调用 [tools/host-tests.py](../tools/host-tests.py)）：已支持 `--list` / `--all` / `--run FILTER...`，统一发现并运行 `NativeGopDisplay/tests`、`PianoDpu/tests`、`NativeUfs/tests`、`PianoWifi/tests`、`NativeRamBlock/tests`、`common/smmu/tests`、`common/log/tests`、`common/platform/tests`、`MuyuGpu`、`MuyuThermal`、`PianoVideo`、`PianoDwc3` 等全套主机测试。
@@ -81,7 +83,7 @@ flowchart LR
 **目标**：消除早期的 `PianoUsbHost` 大杂烩耦合、移除对外部旧提交 `2438556c` 的隐式构建依赖，并理顺 SM8635（`cliffs`）专属命名与内核补丁。
 
 #### B1. 拆解 `PianoUsbHost` 三合一单体结构（代码拆解已完成，待 `split-nousb` 实机对照）
-- **Stage 2 & 3（`已写代码` + `主机单测通过`，待纯 RAM 实机对照）**：[MuyuAdspCore](../drivers/soc/adsp/) 统一管理 ADSP、GLINK 与固件加载；[MuyuPower](../drivers/soc/power/) 独立发布电池并处理 BATTMGR、UCSI 和 PAN；[MuyuAudioBackend](../drivers/board/muyu/audio/backend/) 与 [MuyuAudioOutput](../drivers/board/muyu/audio/output/) 已从 USB 与 ADSP 核心拆出为独立音频前后端 kext；`PianoUsbHost` 聚焦 USB Host 与 Type-C（另有独立设备模式 kext `PianoDwc3`）。
+- **Stage 2 & 3（音频 `host-verified`，ADSP、USB Host 和电源 `code-written`，待纯 RAM 实机对照）**：[MuyuAdspCore](../drivers/soc/adsp/) 统一管理 ADSP、GLINK 与固件加载；[MuyuPower](../drivers/soc/power/) 独立发布电池并处理 BATTMGR、UCSI 和 PAN；[MuyuAudioBackend](../drivers/board/muyu/audio/backend/) 与 [MuyuAudioOutput](../drivers/board/muyu/audio/output/) 已从 USB 与 ADSP 核心拆出为独立音频前后端 kext；`PianoUsbHost` 聚焦 USB Host 与 Type-C（另有独立设备模式 kext `PianoDwc3`）。
 - **待验证**：通过 `split-nousb.img`（`piano-usbhost=0 muyu-power=2 muyu-audio=192`）对比 `piano-usbhost=6` 与 `piano-usbhost=0` 下 `MuyuPower` 的电池/充电/UCSI、`MuyuAudioBackend` + `MuyuAudioOutput` 的扬声器/双麦全双工以及重启恢复行为（既有设备验证记录来自拆分前）。
 
 #### B2. 拆分独立温控与 CPUFreq 子系统（`MuyuThermal`，已完成拆解，待长稳评估）
@@ -104,9 +106,9 @@ flowchart LR
 #### C1. 核平并验证 `PianoDpu` 切片与显示高级特性（源码已落地但默认关闭）
 - **现状**：[DpuSlices.cpp](../drivers/soc/display/PianoDpu/DpuSlices.cpp)、[DpuRefresh.h](../drivers/soc/display/PianoDpu/DpuRefresh.h)、[DpuPcc.h](../drivers/soc/display/PianoDpu/DpuPcc.h)、[DpuPanel.h](../drivers/soc/display/PianoDpu/DpuPanel.h)、[DpuModes.h](../drivers/soc/display/PianoDpu/DpuModes.h)、[DpuModeSwitch.h](../drivers/soc/display/PianoDpu/DpuModeSwitch.h) 与 [DpuNightShift.h](../drivers/soc/display/PianoDpu/DpuNightShift.h) **已在源码中实现并接入主机测试，但所有写切片默认保持关闭**（`piano-dpu-refresh`、`native-gop-display-night-shift`、`piano-dpu-pcc`、`piano-dpu-panel` 均未默认开启）。
 - **静态核查已知缺口（转正前必修）**：
-  1. **DPU 10.x `kCtlLayerActive` 差异**：[DpuSlices.h](../drivers/soc/display/PianoDpu/DpuSlices.h) `readPath()` 与 [DpuPanel.h](../drivers/soc/display/PianoDpu/DpuPanel.h) `resetPanelCtl()` 仍读取 DPU 12.0 的 `kCtlLayerActive (0x130)`；SM8635 DPU 10.x 该寄存器读为 `0`，导致 `p.dspps == 0` 进而使 `DpuPcc` / Night Shift 直接拒绝启用。需改为基于 DPU 10.x `CTL_LAYER*` 推导活跃 LM/DSPP 掩码。
-  2. **SM8635 DSI 复位与影子寄存器核对**：[DpuSlices.h](../drivers/soc/display/PianoDpu/DpuSlices.h) 的 `kDsiResetClocks`、`kDsiDmaCtrl1 (0x390)`、[DpuPanel.h](../drivers/soc/display/PianoDpu/DpuPanel.h) 的 `kIntEnables` 仍沿用 SM8750/Ubuntu 常量，[DpuSlices.cpp](../drivers/soc/display/PianoDpu/DpuSlices.cpp) `voteModeBandwidth()` 仍为桩实现（影响 `144 Hz`），且 `piano-dpu-refresh-db=1|2` 影子寄存器顺序（`+0x1ec/+0x1e8` vs `+0x1e8/+0x1e4`）需在纯 RAM 实机先跑 `piano-dpu-refresh=plan` 再单变量验证。
-  3. **硬件光标与 UBWC4 零拷贝**：`piano-dpu-cursor=1` 与 `piano-dpu-ubwc=2` 已在 `NativeGopDisplay` + `PianoDpu` 链路默认打通并完成 240 s 纯 RAM 实机验证（见 [GPU-NATIVEMETAL-V2.md](../docs/GPU-NATIVEMETAL-V2.md)），后续需纳入 15 分钟桌面长稳回归。
+  1. **DPU 10.x 活跃 mixer 读取**：`DpuSlices.h` 的 `activeMixers()` 和 `DpuPanel.h` 的 `resetPanelCtl()` 已基于 DPU 10.x `CTL_LAYER*` 推导活跃 LM/DSPP 掩码。该逻辑仍只有主机证据，真实寄存器语义待对照 muyu 实时 FDT/厂商模块核实。
+  2. **SM8635 DSI 复位与影子寄存器核对**：`kDsiResetClocks`、`kDsiDmaCtrl1 (0x390)`、`kDsiShadow` 与 `kIntEnables` 待对照 muyu 实时 FDT/厂商模块核实。`DpuSlices.cpp` 的 `voteModeBandwidth()` 已包含门控与预算检查，但尚未取得 SM8635 真机长稳帧时基证据。`piano-dpu-refresh-db=1|2` 的影子寄存器顺序需在纯 RAM 实机先跑 `piano-dpu-refresh=plan` 再单变量验证。
+  3. **硬件光标与 UBWC4 零拷贝**：`piano-dpu-cursor=1` 与 `piano-dpu-ubwc=2` 在 `NativeGopDisplay` + `PianoDpu` 链路有 240 s 历史冒烟记录（见 [GPU-NATIVEMETAL-V2.md](../docs/GPU-NATIVEMETAL-V2.md)），后续需纳入 15 分钟桌面长稳回归。
 
 #### C2. 实现 SM8635 (`cliffs`) 系统级真睡眠与唤醒（`s2idle` / `MuyuSleep`）
 - **参考**：`UniXNU-sheng` `ShengSleep.cpp` + `ShengDisplayStandby.cpp`，以及 `UniXNU-xiaomipad8pro` `PianoSleep` / `local/arm64-*-s2idle-*` 经验。
@@ -141,7 +143,7 @@ flowchart LR
 3. **传感器、自动旋转与自动亮度（`MuyuSensors` + `MuyuAuto`）**：
    - 参考 `piano` 的 `PianoSensors`（读 `persist` 校准 + ADSP SSC）与 `PianoAuto`，实现重力传感器横竖屏自动旋转与环境光自动亮度调节。
 4. **扩展硬件按需支持**：
-   - **USB Gadget/调试（`PianoDwc3`）**：[drivers/soc/usb/host/PianoDwc3/](../drivers/soc/usb/host/PianoDwc3/) 已拆出独立 kext 并实机验证 CDC ACM 480 Mbit/s 通信，后续补齐 CDC-NCM 网卡回调并在实机验证与 `PianoUsbHost` 的动态角色切换（Device ↔ Host OTG）。
+   - **USB Gadget/调试（`PianoDwc3`）**：[drivers/soc/usb/host/PianoDwc3/](../drivers/soc/usb/host/PianoDwc3/) 已拆出独立 kext，CDC ACM 480 Mbit/s 为历史观察，后续补齐 CDC-NCM 网卡回调并在实机验证与 `PianoUsbHost` 的动态角色切换（Device ↔ Host OTG）。
    - **外接显示（`PianoDp`）**：替换占位头 [DpFake.h](../drivers/soc/display/PianoDp/DpFake.h)，参考 `piano` `PianoDp` 补齐 QMP ComboPHY DP 模式、AUX/EDID 读取与链路训练。
    - **摄像头（`PianoCamera`）**：参考 `piano` `PianoCamera`，实现前摄 1080p30 硬件管线以支持 Photo Booth / 会议视频。
 
