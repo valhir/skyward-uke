@@ -277,7 +277,7 @@ python3 tools/wifi/firmware/wifi-fwlog-decode.py --check \
 
 ### 69.3 `whalStopPcuReceive: RX flush failure status: 0x8` 与 `status: 16` 反汇编闭环（已证实）
 
-- `amss20.bin` `seg7` `whalStopPcuReceive`（`0x013687c0..0x01368e40`）于 `0x01368b64` 调用 `0x01364dc8`（跳至 Q6 ROM [`w_1c20200.bin`](../../muyu-private-dump/android-q6rom-f1-20261213/w_1c20200.bin) `0x01c20a08 → 0x01c20798`）。
+- `amss20.bin` `seg7` `whalStopPcuReceive`（`0x013687c0..0x01368e40`）于 `0x01368b64` 调用 `0x01364dc8`（跳至 Q6 ROM `../muyu-private-dump/android-q6rom-f1-20261213/w_1c20200.bin` `0x01c20a08 → 0x01c20798`）。
 - ROM `0x01c20798..0x01c209c4` 将 `r17` 初始化为 4 位掩码 **`0xf`（`0b1111`）**，逐项等待清零：
   - **bit 0（`0x1`）**：`mac_base + 0xc4ec` bit 17（`RXPCU` 冲刷）→ `and(r17,#0x1e)` 已清；
   - **bit 1（`0x2`）**：`0xe090e01f - 0x7feb = 0xe0906034` bit 0 → `and(r17,#0x1d)` 已清；
@@ -323,12 +323,12 @@ python3 tools/wifi/boot/wifi-boot83-fwlog-xref.py --selftest --check \
 
 - **Android 实机**：`0xe0b51030`（`GLOTIM_US_TIMER_L/H`）= **`0x25d9fb7c / 0x0`**（`635.04 s`），`0xe0b9001c = 0x00000100`（bit 8 = 1），**`0xe0b900a8`（`SLP_TMR_VAL_LO/HI`）= `0x013e24aa / 0x0`**（约 `20.85M` 计数 ≈ **`32.83 kHz` 外部睡眠时钟正常走时**）；同时 `s_tp_area`（`0x0147f300`）全部活跃（`rx0=0x1c, rx1=0x22, rx3=0x34, dst0_hp=0xd0`）。
 - **macOS Boot 83 对照**：`boot83-fwlog-decoded.json` `seq=15` 与 `seq=24` 共 **`8/8` 次** `aon_pmm_sync_success 0` 期间 `GLOTIM_US_TIMER_L` 正常递增（`0x52ab78 → 0x58f572`），而 **`SLP_TMR_VAL_LO/HI` 全程停死于 `0 / 0`**。
-- **DT 时钟/电源契约核查**：[`os4040/live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `pmk8550`（`pinctrl@b800`）配置了 `alt_sleep_clk_default`（`pins = "gpio3"`, `function = "func1"`, `output-enable`），且 `qcom,cnss-kiwi@b0000000` 带有 `qcom,pdc_init_table`（`PianoWifi` 当前均未编程或核对）。
+- **DT 时钟/电源契约核查**：`../muyu-private-dump/os4040/live-fdt.dts` 中 `pmk8550`（`pinctrl@b800`）配置了 `alt_sleep_clk_default`（`pins = "gpio3"`, `function = "func1"`, `output-enable`），且 `qcom,cnss-kiwi@b0000000` 带有 `qcom,pdc_init_table`（`PianoWifi` 当前均未编程或核对）。
 
 ### 70.3 Q6 ROM `caller 0x1c45f90` 与 `rx_suspend`（`0x01c49c68`）反汇编闭环（已证实）
 
-- [`w_1c45800.bin`](../../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c45800.bin) `0x01c45f84..8c` 三指令包调用 `0x01c49c68`，返回 `LR = 0x01c45f90`（精确对应 Boot 83 日志 `caller: 1c45f90`）；邻接 `0x01c4638c` 使用 `immext(#0xf200e940)` 记录 `ROM #20116`（`WAL_DBGID_CHANNEL_CHANGE_FORCE_RESET`）。
-- [`w_1c49800.bin`](../../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c49800.bin) **`0x01c49c68`**（`ROM #20761 wal_rx_control.c:2292 rx_suspend`）：`0x01c49de0` 调 `0x01c4a08c → 0x01368784`（`whalStopPcuReceive` 返回 `status=16`）、`0x01c49dfc` 记 `ROM #20761`、**`0x01c49e60..64`（`cmp.eq(r22,#0x10)` → `mux(p0,#0x9,#0x3)`）映射 `status=16` 为 `0x9`**，并仍于 `0x01c49f50` 调 `0x1c965fc` 向 `s=15` 投递 `rx_suspend_resume_msg` 排空滞留帧。
+- `../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c45800.bin` `0x01c45f84..8c` 三指令包调用 `0x01c49c68`，返回 `LR = 0x01c45f90`（精确对应 Boot 83 日志 `caller: 1c45f90`）；邻接 `0x01c4638c` 使用 `immext(#0xf200e940)` 记录 `ROM #20116`（`WAL_DBGID_CHANNEL_CHANGE_FORCE_RESET`）。
+- `../muyu-private-dump/android-dmac-irq-slp-r2-20261214/w_1c49800.bin` **`0x01c49c68`**（`ROM #20761 wal_rx_control.c:2292 rx_suspend`）：`0x01c49de0` 调 `0x01c4a08c → 0x01368784`（`whalStopPcuReceive` 返回 `status=16`）、`0x01c49dfc` 记 `ROM #20761`、**`0x01c49e60..64`（`cmp.eq(r22,#0x10)` → `mux(p0,#0x9,#0x3)`）映射 `status=16` 为 `0x9`**，并仍于 `0x01c49f50` 调 `0x1c965fc` 向 `s=15` 投递 `rx_suspend_resume_msg` 排空滞留帧。
 - **推断 / 仍未知**：(1) 目前尚无证据证明 `SLP_TMR = 0` 直接导致 `dst0` 驻留期无 RX 中断或 `rx1_tp=rx3_tp=0`（需离线核查 `SLP_TMR` 对 `WMAC`/`DMAC` 的实际依赖，并在 `PMK8550` GPIO 3 `0xba00` 上核实 macOS 实际配置）；(2) `0xe0903070`（Android `0x0dbf`）的来源与 macOS 实测值（含 `0xe0906040..7f` 与 `0xe0b9001c/a8`）尚待确认。
 
 ```sh
@@ -343,7 +343,7 @@ python3 tools/wifi/rxdma/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
 
 ### 71.1 `0xe0903030` / `0xe0903070` 硬件身份与 `whalDisableInterrupts`（已证实）
 
-- 反汇编 Q6 ROM [`w_1c1eb00.bin`](../../muyu-private-dump/android-q6rom-f1-20261213/w_1c1eb00.bin) **`0x01c1ef04..0x01c1efcc`**（`whalDisableInterrupts`）：
+- 反汇编 Q6 ROM `../muyu-private-dump/android-q6rom-f1-20261213/w_1c1eb00.bin` **`0x01c1ef04..0x01c1efcc`**（`whalDisableInterrupts`）：
   - 以 `r5 = 0xe090b02f` 计算 `0xe0903030`（`#-0x7fff`）、`0xe0903070`（`#-0x7fbf`）、`0xe0906074`（`#-0x4fbb`）、`0xe0906078`（`#-0x4fb7`）。
   - MAC0 关断使用 `combine(#0x1,#-0x2)`（`0xe0903030 |= 1` W1C 状态、`0xe0903070 &= ~1` 总使能）、MAC1 使用 `combine(#0x8,#-0x9)`（bit 3），并向 `0xe0906074` 写 `0x54`、清零 `0xe0906078`。
   - 对照 Android R2 `0xe0903030 = 0x0`、**`0xe0903070 = 0x00000dbf`**（含 **bit 0 = 1** 与 **bit 3 = 1**），而 `whalEnableInterrupts`（`0x01363b90`）在 `0xe0903070` 仅或入 `0x54`（不含 bit 0/3）——使 `0xe0903070` 成为 macOS 尚未采测的重点目标。
@@ -355,7 +355,7 @@ python3 tools/wifi/rxdma/wifi-dmac-irq-slp-r2-xref.py --selftest --check \
 
 ### 71.3 `cnss2.ko` 与 `PMK8550` 32.768 kHz 时钟 / PDC 契约（已证实 + 仍未知）
 
-- 反汇编 [`cnss2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko)：`cnss_set_xo_clk_gpio_state` 仅针对 `0x1103`（WCN7850 `0x1107` 跳过）；`cnss_get_sleep_clk_supported` 查找 `qcom,sleep-clk-support`，而 [`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,cnss-kiwi@b0000000` 不含该属性；`cnss_aop_pdc_reconfig` 通过 `qcom,qmp = <0x23>`（`aoss_qmp@c300000`）下发 11 项 `qcom,pdc_init_table`；32.768 kHz 外部时钟由 `pmk8550`（`SID 0`）`pinctrl@b800` 默认 `alt_sleep_clk_default`（`gpio3`, `func1`, `output-enable`，`PPID 0xba`）直接提供。
+- 反汇编 `../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko`：`cnss_set_xo_clk_gpio_state` 仅针对 `0x1103`（WCN7850 `0x1107` 跳过）；`cnss_get_sleep_clk_supported` 查找 `qcom,sleep-clk-support`，而 `../muyu-private-dump/os4040/live-fdt.dts` 中 `qcom,cnss-kiwi@b0000000` 不含该属性；`cnss_aop_pdc_reconfig` 通过 `qcom,qmp = <0x23>`（`aoss_qmp@c300000`）下发 11 项 `qcom,pdc_init_table`；32.768 kHz 外部时钟由 `pmk8550`（`SID 0`）`pinctrl@b800` 默认 `alt_sleep_clk_default`（`gpio3`, `func1`, `output-enable`，`PPID 0xba`）直接提供。
 - **仍未知**：macOS 上 `0xe0903070`（是否缺 bit 0 / 偏离 `0x0dbf`）、`0xe0906040..7f`、`0xe0b9001c/a8` 与 `PMK8550` GPIO 3（`0xba40..46`）的真实状态尚待单次只读采集确认。
 
 ```sh
@@ -470,7 +470,7 @@ python3 tools/wifi/boot/wifi-boot84-0db6-offline-xref.py --selftest --check \
 | `PMK8550` DTS 默认 hog 契约 | `alt_sleep_clk_default`: `pins="gpio3"`, `function="func1"`, `output-enable`, `bias-disable` | UEFI 未执行该 hog，`pinctrl-spmi-gpio` 在 macOS 侧尚无驱动 | **解释为何停留在 `src=00 out=01`** |
 | WCN7850 `0xe0b900a8` (`SLP_TMR_VAL`) | `0x013e24aa`（约 `32.83 kHz` 递增，候选 R2） | `0x00000000`（Boot 83/84 全程为 `0`，`GLOTIM` 正常递增） | **直接吻合 `32.768 kHz` 输入缺失** |
 
-- 新增 [`tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py`](../../tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`）自动对平上述 `12` 份归档文件、[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts)、`boot84-dmac3070-compare.json` 与 `android-dmac-irq-slp-r2-20261214/h_b900a8.bin`。
+- 新增 [`tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py`](../../tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`）自动对平上述 `12` 份归档文件、`../muyu-private-dump/os4040/live-fdt.dts`、`boot84-dmac3070-compare.json` 与 `android-dmac-irq-slp-r2-20261214/h_b900a8.bin`。
 - **已证实**：(1) HyperOS 仅通过 `pmk8550@0:pinctrl@b800` `(HOG)` 将 `gpio3` 切到 **`function func1`**，其余 `gpio1/2/4/5/6` 均为未认领；(2) macOS 上 `gpio3`（`PPID 0x0ba`）归属 **`owner EE 0`**，因 UEFI 未接管该 hog 而停在 `mode=00 src=00 out=01 en=80` 静态高电平态，致使芯片 `SLP_TMR_VAL = 0`。
 - **仍未知（待判断）**：`PMK8550` GPIO 3 `32.768 kHz` 缺失究竟仅导致 `aon_pmm_sync_success 0` 还是同时影响扫描期内 `dst0` 中断 / `DMAC_M0` 排水，须通过纯离线追踪 `0xe0906030/34/3c` 硬件握手或受控对比验证。
 
@@ -482,7 +482,7 @@ python3 tools/wifi/rxdma/wifi-pmk8550-gpio3-r3-xref.py --selftest --check \
 <a id="76-纯离线闭环-dmac_m0-0xe0906020-6030-6034-603c-6074-与-slp_tmr-耦合审计host-verified2026-12-14"></a>
 ## 76. 纯离线闭环 `DMAC_M0` `0xe0906020 / 6030 / 6034 / 603c / 6074` 与 `SLP_TMR` 耦合审计（host-verified，2026-12-14）
 
-在 `100%` 纯离线条件下（零 `adb`、零 `fastboot`、零 C++/KC/ESP 改动），新增 [`tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py`](../../tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`），基于 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、Q6 ROM 窗口（`w_1c92c00.bin`/`w_1c20200.bin`/`w_1c1eb00.bin`/`w_1e52600.bin`/`w_1e53800.bin`）、Android 候选 R2 与 `Boot 80/84` 实机日志完成 `DMAC_M0` 与 `SLP_TMR` 全链路审计：
+在 `100%` 纯离线条件下（零 `adb`、零 `fastboot`、零 C++/KC/ESP 改动），新增 [`tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py`](../../tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py)（`--selftest --check` PASS、`--out` 拒写仓内 `rc=2`），基于 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin`、Q6 ROM 窗口（`w_1c92c00.bin`/`w_1c20200.bin`/`w_1c1eb00.bin`/`w_1e52600.bin`/`w_1e53800.bin`）、Android 候选 R2 与 `Boot 80/84` 实机日志完成 `DMAC_M0` 与 `SLP_TMR` 全链路审计：
 
 1. **`0xe0906024..603c` 实为 7 通道 `DMAC_M0` 错误/Panic + 状态 W1C ISR，且与 IMR 交集全为 `0`**：
    - `amss20.bin` `0x014c9e40..a8` 索引 `0x01528cc8` `24` 项 `8 B` 子模块名表；ROM `w_1c92c00.bin`（`[0x0141a7a0]` `whalGetPendingDmcmnInterrupts`）读取总 ISR/IMR `0xe090606c`/`6070`，按 bit 0..6 分别以 `0x01..0x15` 调 `0x01e51db8`：
@@ -533,7 +533,7 @@ python3 tools/wifi/rxdma/wifi-dmac-m0-6030-offline-xref.py --selftest --check \
 | `rx0/1/3 R0_RING_MISC` | `0x000080c0` | `0x000080c0` | **`0x00008040`** | **`0x00008040`** |
 
 1. **`HAL_SRNG` 软件只读闭环与 `R0_RING_MISC`（bit 6/7/15/`LOOP_CNT`）**：
-   - 核实 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) `HAL_SRNG` 虚表 `0x0141d000..dc` 与 `w_e54800.bin`：`hal_srng_access_start`（`0x01e553b8`）仅读 `*(srng->tp_addr)`，`hal_srng_access_end`（`0x01e55200`）仅写 `R2_HP`；**仅** `hal_srng_advance_tp`（`0x01e5582c`, `[0x0141d078]`）与 `hal_srng_rewind_tp`（`0x01e55908`, `[0x0141d07c]`）写回 `*(srng->tp_addr)` 与 `R2_TP`，而全部 `8` 个 `WAL RX` ROM 窗对其调用数为 **`0`**（同时 `w_c00c00.bin` 在 `line#845` 前仅调用 `0x1e553ac/5d70/5408/5564`）。
+   - 核实 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin` `HAL_SRNG` 虚表 `0x0141d000..dc` 与 `w_e54800.bin`：`hal_srng_access_start`（`0x01e553b8`）仅读 `*(srng->tp_addr)`，`hal_srng_access_end`（`0x01e55200`）仅写 `R2_HP`；**仅** `hal_srng_advance_tp`（`0x01e5582c`, `[0x0141d078]`）与 `hal_srng_rewind_tp`（`0x01e55908`, `[0x0141d07c]`）写回 `*(srng->tp_addr)` 与 `R2_TP`，而全部 `8` 个 `WAL RX` ROM 窗对其调用数为 **`0`**（同时 `w_c00c00.bin` 在 `line#845` 前仅调用 `0x1e553ac/5d70/5408/5564`）。
    - `amss20.bin` `0x014c602c..0x014c6174`（`[0x0141d0a0]/[0x0141d080]`）置 bit 15、开关 bit 6（`SRNG_ENABLE`）并轮询 bit 7（`SRNG_IS_IDLE`, `#0x28` 次）；`dst0 R0_RING_MISC` `LOOP_CNT`（`bits[25:22]`）在 Boot 84 从 `0x000080c0`（`0`）进至 `0x004080c0`（`1`），Android `h_r0_dst0m0`/`m1` 分别为 `0x028080c0`（`10`）与 `0x01c080c0`（`7`）。
 2. **`rx_suspend_resume_msg` 延迟排水路径闭环（`w_1c4b000.bin` + `w_c4c000.bin`）**：
    - `0x01c4be44` 检查 `rx_ctxt->+0x614/+0x34c/+0x2d4`（`0x1e550f4`/`0x1e5504c`）；`0x01c4bf70..bfbc` 读 `rx0 R2_HP/TP` 并打 `0xf2012cb0`（`rx_suspend_resume_msg`）；`w_c4c000.bin` 于 `0x01c4c040` 调 `0x1e535a8` W1C 清 `0xe0906074`，依次执行 `0x1c4be44` -> `0x1c4cdc4/cf2c/e7bc`（排空）与 `0x1c017cc/1d2c`（复环补填）。
@@ -580,7 +580,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-r4-xref.py --selftest --check \
 
 1. **默认关闭代码与单元测试（`cf00fbf`，`0` 默认行为变化）**：
    - [`WifiDp.h`](../../drivers/soc/wifi/PianoWifi/WifiDp.h) 与 [`PianoWifi.cpp`](../../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增受 `piano-wifi-q6peek` bit 3（`0x8`）控制的 `kQ6PeekR4Specs[4]`（`480 B`/阶段，纯 `QMI 0x0030 mem_type=0x0c` 只读：`r0_wbm2rxdma_link` `0xe0942438`、`r0_rxdma2reo_cmd` `0xe09425a0`、`r0_rxdma_err_dst` `0xe0942618` 与 `r0_dst0_m0` `0xe0942690`，输出 `r4_summary`）；默认仍为 `0`。
-   - [`WifiSurvey.h`](../../drivers/soc/wifi/PianoWifi/WifiSurvey.h) 与 [`PianoWifi.cpp`](../../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增严格门控于 `piano-wifi-pmk-sleep-clk=1`（默认 `0`）的 `configurePmk8550SleepClk` 与 `kPmk8550SleepClkWrites[5]`（`{0x41:0x00, 0x42:0x05, 0x40:0x01, 0x44:0x02, 0x46:0x80}`，精确对齐主线 `pinctrl-spmi-gpio.c` `GPIO_LV_VIN2` 寄存器语义与 [`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) `alt_sleep_clk_default`），写入前锁定检查 `arbiter.v7`、`owner == EE 0` 与 `type=0x10 / subtype=0x12`，仅临时映射目标 `APID` 写通道（`0x0c500000 + 0x1000 * apid`），写毕读回校验并打印 `pmk8550_sleep_clk` 行（保持 `spmiWr()` 观察窗口只读不变）。
+   - [`WifiSurvey.h`](../../drivers/soc/wifi/PianoWifi/WifiSurvey.h) 与 [`PianoWifi.cpp`](../../drivers/soc/wifi/PianoWifi/PianoWifi.cpp)：新增严格门控于 `piano-wifi-pmk-sleep-clk=1`（默认 `0`）的 `configurePmk8550SleepClk` 与 `kPmk8550SleepClkWrites[5]`（`{0x41:0x00, 0x42:0x05, 0x40:0x01, 0x44:0x02, 0x46:0x80}`，精确对齐主线 `pinctrl-spmi-gpio.c` `GPIO_LV_VIN2` 寄存器语义与 `../muyu-private-dump/os4040/live-fdt.dts` `alt_sleep_clk_default`），写入前锁定检查 `arbiter.v7`、`owner == EE 0` 与 `type=0x10 / subtype=0x12`，仅临时映射目标 `APID` 写通道（`0x0c500000 + 0x1000 * apid`），写毕读回校验并打印 `pmk8550_sleep_clk` 行（保持 `spmiWr()` 观察窗口只读不变）。
    - [`dp_host.cpp`](../../drivers/soc/wifi/PianoWifi/tests/dp_host.cpp) 与 [`wifi_host.cpp`](../../drivers/soc/wifi/PianoWifi/tests/wifi_host.cpp)：补齐 `kQ6PeekR4Specs` 与 `testPmk8550SleepClk`（含正确路径、`owner != 0` 拒绝、`subtype != 0x12` 拒绝与写错早停）；实跑 **`14/14` 全部 C++ 主机测试 + `6/6` ASan/UBSan（`wifi`/`wmi`/`sta`/`dp`/`ba`/`qmi`，`UBSAN_OPTIONS=halt_on_error=1`）+ Python 审计全 PASS**。
 2. **干净独立 worktree `.wt-boot85` 持久化 KC 与双单变量隔离离线镜像（构后已清理 `.wt-boot85`）**：
 
@@ -603,7 +603,7 @@ python3 tools/wifi/boot/wifi-boot85-prep-compare.py --selftest --check \
 <a id="80-boot-85b-单变量实机突破恢复-pmk8550-gpio-3-func132768-khz-alt_sleep_clk一并修通-slp_tmrrx1rx3-tp_addr-回写dmac_m0-空闲与实时收帧device-verified-host-verified2026-12-14"></a>
 ## 80. Boot 85B 单变量实机突破：恢复 `PMK8550` GPIO 3 `func1`（`32.768 kHz` `alt_sleep_clk`）一并修通 `SLP_TMR`、`rx1`/`rx3` `tp_addr` 回写、`DMAC_M0` 空闲与实时收帧（device-verified + host-verified，2026-12-14）
 
-在用户显式授权下对严格单变量对照包 **`boot85b-pmk-clk`**（`esp.img` SHA-256 `4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10`，仅较 `boot84`/`boot85a` 多出 **`piano-wifi-pmk-sleep-clk=1`**，带只读 `q6peek=13`）执行单次实机启动，随后立即执行 `restore` 退回 HyperOS `_a`（`macos_esp` 核验恢复 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）。离线日志 [`boot85b-wifi.log`](../../muyu-private-dump/boot85b-wifi.log) 与 [`boot85b-fwlog-decoded.json`](../../muyu-private-dump/boot85b-fwlog-decoded.json)（[`tools/wifi/firmware/wifi-fwlog-decode.py`](../../tools/wifi/firmware/wifi-fwlog-decode.py) `msgs=1583, matched=1583/1583, exact_argc=1573/1583`）证实 **`PMK8550` GPIO 3 `alt_sleep_clk` 缺失即导致 `rx1`/`rx3` 停滞在首访信道末才被动刷新与 `DMAC_M0` 假忙的总硬件根因**：
+在用户显式授权下对严格单变量对照包 **`boot85b-pmk-clk`**（`esp.img` SHA-256 `4b54f10066f789a040c2502574294d54d1f55f9406254df1389d12789009af10`，仅较 `boot84`/`boot85a` 多出 **`piano-wifi-pmk-sleep-clk=1`**，带只读 `q6peek=13`）执行单次实机启动，随后立即执行 `restore` 退回 HyperOS `_a`（`macos_esp` 核验恢复 `f5cb9e74416b4d135eec522af346eb37df640c0205a0099e1024ddb7273ecf6a`）。离线日志 `../muyu-private-dump/boot85b-wifi.log` 与 `../muyu-private-dump/boot85b-fwlog-decoded.json`（[`tools/wifi/firmware/wifi-fwlog-decode.py`](../../tools/wifi/firmware/wifi-fwlog-decode.py) `msgs=1583, matched=1583/1583, exact_argc=1573/1583`）证实 **`PMK8550` GPIO 3 `alt_sleep_clk` 缺失即导致 `rx1`/`rx3` 停滞在首访信道末才被动刷新与 `DMAC_M0` 假忙的总硬件根因**：
 
 1. **`PMK8550` GPIO 3 `func1` 在 UEFI/macOS 接管期可无阻塞直配并恢复 32.768 kHz `SLP_TMR`**：
    - 探测到 `ppid 0x0ba`, `apid 494`, `owner EE 0`, `type=0x10/subtype=0x12`，`writes=5` 零失败：`before(mode=00 vin=00 pull=04 src=00 out=01 en=80)` -> **`after(mode=01 vin=00 pull=05 src=02 out=01 en=80)`**（与 Android R3 `func1` 一致）。

@@ -9,7 +9,7 @@
 
 ### 39.1 `live-fdt.dts` 与 SMMU / DMA 缓存一致性核查
 
-- **PHY 与流映射逐项对平**：[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,pcie@1c00000` 声明 `dma-coherent;`、`qcom,smmu-sid-base = <0x1400>`、`iommu-map`/`msi-map`（`0x00 -> 0x1400`, `0x100 -> 0x1401`）、`qcom,aux-clk-freq = <0x14>`、`qcom,pcie-phy-ver = <0x6b>`、`qcom,drv-supported;`；`qcom,phy-sequence` 共 `115` 组写操作且全 `115` 项延时均为 `0`，与 [`WifiPhySeq.h`](../../drivers/soc/wifi/PianoWifi/WifiPhySeq.h#L14-L39) `115/115` 逐字一致（`0` 差异）。
+- **PHY 与流映射逐项对平**：`../muyu-private-dump/os4040/live-fdt.dts` 中 `qcom,pcie@1c00000` 声明 `dma-coherent;`、`qcom,smmu-sid-base = <0x1400>`、`iommu-map`/`msi-map`（`0x00 -> 0x1400`, `0x100 -> 0x1401`）、`qcom,aux-clk-freq = <0x14>`、`qcom,pcie-phy-ver = <0x6b>`、`qcom,drv-supported;`；`qcom,phy-sequence` 共 `115` 组写操作且全 `115` 项延时均为 `0`，与 [`WifiPhySeq.h`](../../drivers/soc/wifi/PianoWifi/WifiPhySeq.h#L14-L39) `115/115` 逐字一致（`0` 差异）。
 - **SMMU/CPU DMA 缓存属性一致（并澄清旧注释）**：`cnss_pci_iommu_group0` 声明 `"stall-disable", "HUPCF", "non-fatal"`、`qcom,iommu-pagetable = "coherent"`、`qcom,iommu-dma = "fastmap"`、`qcom,iommu-dma-addr-pool = <0x98000000 0x18000000>`（`qcom,wlan-ramdump-dynamic = <0x780000>`）。[`WifiSmmuWindow.h`](../../drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h#L54-L66) 与 [`PianoWifi.cpp`](../../drivers/soc/wifi/PianoWifi/PianoWifi.cpp#L1575-L1589) 实际均按一致性 Normal WB-Cacheable 配置（Bank 69：`sctlr=0x0a5f0127` `WACFG/RACFG=2, SHCFG=1, MEMATTR=0xf`、`tcr=0x00803520`、`mair0=0x000000ff`、`0x98000000 + 128 MiB`；CPU 侧直接沿用 `cached` 地址，零 `NC/WC` 混用），仅 [`WifiSmmuWindow.h:L11-L12`](../../drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h#L11-L12) 与 [`WifiMhi.h:L71`](../../drivers/soc/wifi/PianoWifi/WifiMhi.h#L71) 旧注释仍残留 "write-combined mapping" 表述；`boot76` 全程 `sGFSR=0`、`CB69 FSR=0x400`（无任何故障位）。
 
 ### 39.2 `pci-msm-drv.ko` / `cnss2.ko::cnss_pci_enable_bus` 与 [`WifiBringup.h`](../../drivers/soc/wifi/PianoWifi/WifiBringup.h) 对照
@@ -83,11 +83,11 @@ python3 tools/wifi/boot/wifi-boot78-h4-compare.py --selftest --check --log ../mu
 <a id="42-boot-78-全部-30-处硬件差集纯离线反汇编闭环host-verified2026-12-14"></a>
 ## 42. Boot 78 全部 30 处硬件差集纯离线反汇编闭环（`host-verified`，2026-12-14）
 
-> 边界：`100%` 纯离线静态反汇编与表结构核对（零 `adb`、零重启、零 C++/KC/ESP 改动），围绕 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、`26` 个已归档 Q6 ROM 窗口、[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 与 [`boot78-wifi.log`](../../muyu-private-dump/boot78-wifi.log)，由 [`tools/wifi/boot/wifi-boot78-30diffs-xref.py`](../../tools/wifi/boot/wifi-boot78-30diffs-xref.py) 自动验证。
+> 边界：`100%` 纯离线静态反汇编与表结构核对（零 `adb`、零重启、零 C++/KC/ESP 改动），围绕 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin`、`26` 个已归档 Q6 ROM 窗口、`../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt` 与 `../muyu-private-dump/boot78-wifi.log`，由 [`tools/wifi/boot/wifi-boot78-30diffs-xref.py`](../../tools/wifi/boot/wifi-boot78-30diffs-xref.py) 自动验证。
 
 ### 42.1 全 30 处差集的 6 类精确分区与固件/硬件机理（0 项可行动宿主缺陷）
 
-[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 对这 **`30`** 个 BAR0 地址的宿主写次数为 **`0`**；全部分为 `6` 类（`2 + 3 + 2 + 5 + 5 + 13 = 30`）：
+`../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt` 对这 **`30`** 个 BAR0 地址的宿主写次数为 **`0`**；全部分为 `6` 类（`2 + 3 + 2 + 5 + 5 + 13 = 30`）：
 
 | 类别 | 数量 | 实测差集（macOS vs Android） | `amss20.bin` / Q6 ROM / `seg13` 关键锚点与定性 |
 | --- | --- | --- | --- |
@@ -111,7 +111,7 @@ python3 tools/wifi/boot/wifi-boot78-30diffs-xref.py --selftest --check \
 <a id="43-q6-tp_addr-写回通路0x0147f300-池与-r0_st-预取状态机纯离线闭环host-verified2026-12-14"></a>
 ## 43. Q6 `tp_addr` 写回通路、`0x0147f300` 池与 `R0_ST` 预取状态机纯离线闭环（`host-verified`，2026-12-14）
 
-> 边界：`100%` 纯离线静态反汇编与跨启动定量分析（零 `adb`、零重启、零 C++/KC/ESP 改动），由 [`tools/wifi/firmware/wifi-q6-tp-r0st-xref.py`](../../tools/wifi/firmware/wifi-q6-tp-r0st-xref.py) 自动核验，覆盖 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、Q6 ROM 窗口（`w_c94400`/`w_e54800`/`w_f2c000`/`w_1c20200`）、Android `s_rxhw.bin`/`h_r0_*.bin`/`probe_hram_tp`/`tp_t0`/`s_tp_*` 与 Boots `73/74b-r1/75/76/78` 日志。
+> 边界：`100%` 纯离线静态反汇编与跨启动定量分析（零 `adb`、零重启、零 C++/KC/ESP 改动），由 [`tools/wifi/firmware/wifi-q6-tp-r0st-xref.py`](../../tools/wifi/firmware/wifi-q6-tp-r0st-xref.py) 自动核验，覆盖 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin`、Q6 ROM 窗口（`w_c94400`/`w_e54800`/`w_f2c000`/`w_1c20200`）、Android `s_rxhw.bin`/`h_r0_*.bin`/`probe_hram_tp`/`tp_t0`/`s_tp_*` 与 Boots `73/74b-r1/75/76/78` 日志。
 
 ### 43.1 `R0_ST`（`R0 + 0x0c`）硬件预取 FIFO 状态机定量闭环
 
@@ -151,7 +151,7 @@ python3 tools/wifi/firmware/wifi-q6-tp-r0st-xref.py --selftest --check \
 
 ### 44.1 默认关闭 `piano-wifi-q6peek=1`（`QMI 0x0030` Q6 侧实时快照）
 
-- **动机与 `amss20` 依据**：§43 揭示 `0x014c5ca4 → 0x01564ec0` 仅由 PMM 休眠/唤醒触发，冷启 macOS RDDM 必全 0，且 PCIe BAR0 读 `R2_TP` 恒为 0；核验 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) `0x018c6e68` 与 [`manifest.json`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json) 证实 `mem_type=0x0c` 需传 `offset=0x00943000`（Q6 `0xe0943000..7f`, `128 B`）而 `mem_type=0x25` 透传全 32 位 VA（`0x0147f300..3f`, `64 B`）。
+- **动机与 `amss20` 依据**：§43 揭示 `0x014c5ca4 → 0x01564ec0` 仅由 PMM 休眠/唤醒触发，冷启 macOS RDDM 必全 0，且 PCIe BAR0 读 `R2_TP` 恒为 0；核验 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin` `0x018c6e68` 与 `../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json` 证实 `mem_type=0x0c` 需传 `offset=0x00943000`（Q6 `0xe0943000..7f`, `128 B`）而 `mem_type=0x25` 透传全 32 位 VA（`0x0147f300..3f`, `64 B`）。
 - **状态机与采样点**：[`WifiWlfw.h`](../../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 新增 `wlfwStartAthdiagRead` / `wlfwCancelAthdiagRead`，并在 `wlfwReceive` 的 `kWlfwStepDone` 分支仅在 `athdiagActive` 时匹配同 `transaction` 的 `kWlfwAthdiagRead` 响应（不扰动 `step`/`error`）；[`PianoWifi.cpp`](../../drivers/soc/wifi/PianoWifi/PianoWifi.cpp) 新增 `q6PeekRead` / `dumpQ6Peek`，在 `before-scan`、`after-scan` 与 `fail-state` 同步采样并输出 `summary`，可直接二分支裁定：`R2.tp != 0 && tp_area == 0`（纯 `TP_ADDR` DMA 写回阻塞） vs `R2.tp == 0 && tp_area == 0`（仅预取未退休），且在 `step 701` 无 RDDM 退出时仍可直接拿回实时 `tp_area`。
 
 ### 44.2 默认关闭 `piano-wifi-dp-full23=1`（`23` 环冷启 + `CE4_SRC=256`）与主机回归
@@ -198,13 +198,13 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 <a id="46-boot-79-纯离线深度闭环src-r24-语义0x0147f300-全-16-槽与扫后-8-帧滞后-boot-79b-dp-full231-离线打包host-verified2026-12-14"></a>
 ## 46. Boot 79 纯离线深度闭环：SRC `R2+4` 语义、`0x0147f300` 全 16 槽与扫后 8 帧滞后 + Boot 79b (`dp-full23=1`) 离线打包（`host-verified`，2026-12-14）
 
-> 边界：`100%` 纯离线收口（**零 `adb`、零刷机、零重启平板、`macos_esp` 未改动**），基于 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、[`android-rxdma-hwio-20261213`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json)、21 份 Android `tp` 抓包与 Boot 73–79 全部实机日志；所有结论严格区分**已证实**与**推断/未证实**。
+> 边界：`100%` 纯离线收口（**零 `adb`、零刷机、零重启平板、`macos_esp` 未改动**），基于 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin`、`../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json`、21 份 Android `tp` 抓包与 Boot 73–79 全部实机日志；所有结论严格区分**已证实**与**推断/未证实**。
 
 ### 46.1 SRC `R2+4`（`TP`）冷启 vs Android PMM WoW 机理闭环（已证实）
 
 - **推翻“Q6 HWIO 侧 `R2+4` 实时反映源环消费”假设**：Boot 79 `after-scan` 中，连已正常向 SRAM `0x0147f30c` 写出 `0x20`（`16` 帧）的 `rx0`，在 `QMI 0x0030` 直读 `0xe094302c` 仍返回 `0x00000000`；而同轮 Android 基线 `h_r2.bin` vs `h_r2_b.bin` 经同通路却读得 `rx1=(0x14,0x3c)`、`rx3=(0x2c,0x14)`、`rx0=(0x2e,0x1e)->(0x04,0x34)`。
 - **双重实证证明原因为 PMM 休眠保存/唤醒恢复（非硬件实时更新）**：
-  1. **Android `h_r2` vs `h_r2_b` 与 `s_tp_a/b` 解耦**：[`manifest.json`](../../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json) 与 [`dmesg-post.txt`](../../muyu-private-dump/android-rxdma-hwio-20261213/dmesg-post.txt) 证实 `11:53:xx` 内共发生 `17` 次 PMO WoW/唤醒事件；在 `h_r2`（`11:53:35.214`）与 `h_r2_b`（`11:53:45.148`）之间恰有 **`5` 轮休眠（`drv wow`）+ `5` 次唤醒（`Host wakeup`，末次距 `h_r2_b` 仅 `41.27 ms`）**。其间 `rx1`/`rx3` SRAM `s_tp_a -> s_tp_b` 已从 `0x3a/0x12` 推进至 `0x30/0x08`，而 HWIO `h_r2 -> h_r2_b` 上 `rx1`/`rx3` 恰好停在完全一致的 `(0x14,0x3c)` / `(0x2c,0x14)`，同时 `rx0` 推进 `38` 项并仍严守 `(hp - tp) mod 0x40 == 0x10`（`0x2e-0x1e` → `0x04-0x34`），`rx2` 推进至 `(0xbbc, 0xbbe)`（与 `s_tp_b +0x38=0xbbe` 对平）。
+  1. **Android `h_r2` vs `h_r2_b` 与 `s_tp_a/b` 解耦**：`../muyu-private-dump/android-rxdma-hwio-20261213/manifest.json` 与 `../muyu-private-dump/android-rxdma-hwio-20261213/dmesg-post.txt` 证实 `11:53:xx` 内共发生 `17` 次 PMO WoW/唤醒事件；在 `h_r2`（`11:53:35.214`）与 `h_r2_b`（`11:53:45.148`）之间恰有 **`5` 轮休眠（`drv wow`）+ `5` 次唤醒（`Host wakeup`，末次距 `h_r2_b` 仅 `41.27 ms`）**。其间 `rx1`/`rx3` SRAM `s_tp_a -> s_tp_b` 已从 `0x3a/0x12` 推进至 `0x30/0x08`，而 HWIO `h_r2 -> h_r2_b` 上 `rx1`/`rx3` 恰好停在完全一致的 `(0x14,0x3c)` / `(0x2c,0x14)`，同时 `rx0` 推进 `38` 项并仍严守 `(hp - tp) mod 0x40 == 0x10`（`0x2e-0x1e` → `0x04-0x34`），`rx2` 推进至 `(0xbbc, 0xbbe)`（与 `s_tp_b +0x38=0xbbe` 对平）。
   2. **`amss20.bin` PMM 寄存器恢复表与反汇编证实**：描述符 `@0x01517068` 指向表 **`0x0152d3b8`**（共 `0x117 = 279` 项），完整囊括全 **32** 个 RXDMA `R2` 寄存器（`0x00943000..0x00943084`，不含 `0x10/14`）；`0x014c5dc8`（PMM 休眠前）调用快照器 `0x014c5ca4` 并尾跳 `0x014c5e74 -> 0x01e27618`，`0x014c5e7c`（PMM 唤醒后，校验 `0xe0b50230` bit8 与 `0xe09425a0==0`）调用 `0x014c5c9c -> 0x01e2769c` 写回 `R2` 并跳 `0x014c5ca4`。
 - **结论边界**：WCN7850 SRNG 源环的硬件 `R2+4`（`TP`）寄存器在正常运行期不随单帧消费更新，仅由建环初值（`=0`）与 PMM 唤醒恢复（`HAL_SRNG`/Q6 固件）软件回填；macOS 处于无 WoW 休眠/唤醒的首次冷启动，故工作环 `rx0` 与停滞环 `rx1`/`rx3` 在 Q6 HWIO 侧 `R2+4 == 0` 均属正常基线。
 
@@ -267,7 +267,7 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 <a id="48-boot-79b-后纯离线全量收口4-处剩余-rxdma-r2-环665-项非影子-bar0-写差集qmihram-簇与下一步最小收窄host-verified2026-12-14"></a>
 ## 48. Boot 79b 后纯离线全量收口：4 处剩余 RXDMA R2 环、665 项非影子 BAR0 写差集、QMI/HRAM 簇与下一步最小收窄（`host-verified`，2026-12-14）
 
-> 边界：`100%` 纯离线收口（**零 `adb`、零刷机、零重启平板、`macos_esp` 保持 `1ace86fd...` 不变**，零 C++/KC 改动），基于 [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin)、[`w_1e53800.bin`](../../muyu-private-dump/android-q6rom-rxdma-20261213/w_1e53800.bin)、[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt)、[`ipc_logs_pre.txt`](../../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt)、`boot76/79b-wifi.log` 与 `android-rxdma-hwio-20261213` / `android-athdiag-scan-20261213`，全部结论由 [`tools/wifi/boot/wifi-boot79b-offline-closure-xref.py`](../../tools/wifi/boot/wifi-boot79b-offline-closure-xref.py) 固化验证，严格区分**已证实**与**推断 / 仍未知**。
+> 边界：`100%` 纯离线收口（**零 `adb`、零刷机、零重启平板、`macos_esp` 保持 `1ace86fd...` 不变**，零 C++/KC 改动），基于 `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin`、`../muyu-private-dump/android-q6rom-rxdma-20261213/w_1e53800.bin`、`../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt`、`../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt`、`boot76/79b-wifi.log` 与 `android-rxdma-hwio-20261213` / `android-athdiag-scan-20261213`，全部结论由 [`tools/wifi/boot/wifi-boot79b-offline-closure-xref.py`](../../tools/wifi/boot/wifi-boot79b-offline-closure-xref.py) 固化验证，严格区分**已证实**与**推断 / 仍未知**。
 
 ### 48.1 `q6peek r2` 其余 `4` 处未映环完整定位（已证实）
 
@@ -282,7 +282,7 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 
 ### 48.2 `kprobe_mmio_init.txt` 全量 `665` 项非影子 BAR0 写 vs Boot 79b (`dp-full23=1`) 逐项对平（已证实）
 
-- **全量分布（已证实）**：Android [`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 共 **`687`** 个唯一偏移 = **`22`** 项页 0 影子偏移（`< 0x1000`） + **`665`** 项非影子偏移（`224` CMEM PPT `0x113000..dfc` + `123` CE `0x1b80000..f40c` + `167` REO `0xa38000..b0ac` + `94` WBM `0xa34040..70f4` + `57` TCL `0xa44020..601c`）。
+- **全量分布（已证实）**：Android `../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt` 共 **`687`** 个唯一偏移 = **`22`** 项页 0 影子偏移（`< 0x1000`） + **`665`** 项非影子偏移（`224` CMEM PPT `0x113000..dfc` + `123` CE `0x1b80000..f40c` + `167` REO `0xa38000..b0ac` + `94` WBM `0xa34040..70f4` + `57` TCL `0xa44020..601c`）。
 - **逐项切分（`0` 项未解释缺漏）**：[`PianoWifi`](../../drivers/soc/wifi/PianoWifi/WifiDp.h) Boot 79b（`dp-full23=1`）已直接覆盖 **`561 / 665`**；剩余 **`104`** 项完全收敛为以下 `3` 组：
   1. **`54` 项 SRNG MSI1/MSI2 地址高低字**：均写 `0x98000040` / `0x100`（Android MSI 门铃地址，`PianoWifi` 为纯轮询设 `0`）；
   2. **`48` 项 SRNG MSI 数据 / MSI2 使能 / 中断阈值（`INT_SETUP`）**：WBM2SW `12` 项（含 `0xa34e58/5c/68` 等、`0x2000c000`）、REO2SW/REO_ST `21` 项（含 `0xa38534/38/44` 等、`0x40009000`）与 CE `15` 项（`0x1b80050`, `0x1b83040/50/a8/ac`, `0x1b85040/50/a8/ac`, `0x1b86050`, `0x1b88050`, `0x1b8f040/50/a8/ac`）；
@@ -290,8 +290,8 @@ python3 tools/wifi/boot/wifi-boot79-q6peek-compare.py --selftest --check \
 
 ### 48.3 `rx0` vs `rx1`/`rx3`、`dst0`/`rx3buf`、QMI 其余项与 Boot 76 HRAM `55` 簇收口（已证实 / 推断）
 
-- **`s_rxhw`、`R0` 与 `ctl88` 全项对照（已证实）**：Android [`s_rxhw.bin`](../../muyu-private-dump/android-rxdma-hwio-20261213/s_rxhw.bin) 中 `rx0.m0`/`rx1.m0`/`rx3.m0` 全 `38` 字有 **`29/38` 逐位一致**，仅 `9` 处为正常环身份与运行时计数（`+0x00/08/20/28/3c/40/68/74/94`，其中 `+0x74` 为 `0x40000` vs `0x80000` 批量水线）；`30` 字 `R0` 仅 `base_lo`、`tp_addr`、`cint[1]`（`4` vs `8`）与 `st` 差分；Boot 79b 扫后 `ctl88` 与 Android **`86/88` 一致**，仅差 `0x00944090`（`0x60a3f` vs `0x70a3f`，已于 §21/Boot 74a 排除）与 `0x00944078`（`0x1` vs `0x21`，§46.3 已证为扫后 `8` 帧瞬时状态）。
-- **QMI 其余步骤与 `55` 簇 HRAM 归类（已证实 + 推断）**：[`ipc_logs_pre.txt`](../../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt) 中与 `Boot 79b` 不同的额外 QMI/PCI 步骤——`TME-L` 跳过、`qdss_trace_config_v2.cfg` (`4939 B`)、SSSR 恢复状态 (`req 55`)、`fw_log_mode=1`（QMI `0x002f`）与 `cnss_mhi_bw_scale (1,1)`——连同 4 条未发冷启 WMI（`0x04031`/`0x03007`/`0x3e001`/`0x0e003`）均无 `0xe094xxxx` 写点；Boot 76 HRAM 对平 `s_hram`/`c1_hram` 共有 `784` 个非 IOVA 稳定差字，聚为 **`55` 簇**（代表性如 `0x0147f508` 帧/能力计数、`0x014825d4..26d4` `33w` 宿主环元数据、`0x0148273c` `0x100000` vs `0x70000` DDR 块大小、`0x01484078` 校验卸载与 `C43..C48` `rx1`/`rx3` 环描述符）；另在 `amss20.bin` `0x01a6b600..b7d0` 确认 38 项 UMAC/WBM/REO/TCL/WMAC 表之外的 **`10` 组外设 MMIO 基址**（`0xe0348000..0xe0440000`）。
+- **`s_rxhw`、`R0` 与 `ctl88` 全项对照（已证实）**：Android `../muyu-private-dump/android-rxdma-hwio-20261213/s_rxhw.bin` 中 `rx0.m0`/`rx1.m0`/`rx3.m0` 全 `38` 字有 **`29/38` 逐位一致**，仅 `9` 处为正常环身份与运行时计数（`+0x00/08/20/28/3c/40/68/74/94`，其中 `+0x74` 为 `0x40000` vs `0x80000` 批量水线）；`30` 字 `R0` 仅 `base_lo`、`tp_addr`、`cint[1]`（`4` vs `8`）与 `st` 差分；Boot 79b 扫后 `ctl88` 与 Android **`86/88` 一致**，仅差 `0x00944090`（`0x60a3f` vs `0x70a3f`，已于 §21/Boot 74a 排除）与 `0x00944078`（`0x1` vs `0x21`，§46.3 已证为扫后 `8` 帧瞬时状态）。
+- **QMI 其余步骤与 `55` 簇 HRAM 归类（已证实 + 推断）**：`../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt` 中与 `Boot 79b` 不同的额外 QMI/PCI 步骤——`TME-L` 跳过、`qdss_trace_config_v2.cfg` (`4939 B`)、SSSR 恢复状态 (`req 55`)、`fw_log_mode=1`（QMI `0x002f`）与 `cnss_mhi_bw_scale (1,1)`——连同 4 条未发冷启 WMI（`0x04031`/`0x03007`/`0x3e001`/`0x0e003`）均无 `0xe094xxxx` 写点；Boot 76 HRAM 对平 `s_hram`/`c1_hram` 共有 `784` 个非 IOVA 稳定差字，聚为 **`55` 簇**（代表性如 `0x0147f508` 帧/能力计数、`0x014825d4..26d4` `33w` 宿主环元数据、`0x0148273c` `0x100000` vs `0x70000` DDR 块大小、`0x01484078` 校验卸载与 `C43..C48` `rx1`/`rx3` 环描述符）；另在 `amss20.bin` `0x01a6b600..b7d0` 确认 38 项 UMAC/WBM/REO/TCL/WMAC 表之外的 **`10` 组外设 MMIO 基址**（`0xe0348000..0xe0440000`）。
 
 ### 48.4 剩余未证实边界与下一步最小区分项（待用户后续决定）
 
@@ -314,7 +314,7 @@ python3 tools/wifi/boot/wifi-boot79b-offline-closure-xref.py --selftest --check 
 
 ### 49.2 Android `H5` 实时基准实测与 `amss20.bin` / 宿主写审计（已证实）
 
-| 采得域 / 快照 | 实测关键值（Android `H5`, `connected=False`） | `amss20.bin` 与 [`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 归因 |
+| 采得域 / 快照 | 实测关键值（Android `H5`, `connected=False`） | `amss20.bin` 与 `../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt` 归因 |
 | --- | --- | --- |
 | `UMAC_REG` (`0xe0140000..4084`) | `0000/0200/0600+0x4 == 0xbc66d227`、`0008=3`、`0240=0xfdff` (`bit0=1`)、`4020=0x0140083f` | `0x01819fc0` 无条件初始化 `0xe0140008=3` 与 `0xe0140240\|=1`；宿主 `0` 写 |
 | `WCSS_REG` (`0xe0b4/b5/b6/ba`) | `0xe0b50230=0x00100000` (`bit8=0`)、`b4_0028..4c` 仲裁矩阵、`b6_0044/60=0x100103/07` | PMM 唤醒检查 `0xe0b50230` `bit8==0` 与常开 PMM/CXC 基态；宿主 `0` 写 |
@@ -550,7 +550,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-r2tp-srng-xref.py --selftest --check \
 
 ### 56.1 Run 2 全部 17 种共享/ROM WMI 子处理器全量审计（`36/36` 收口，已证实）
 
-与 §54 已审 `19` 种独立 WMI 命令严格互补（`19 + 17 = 36`，无重叠、覆盖 [`kprobe_wmi_init_full.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt) Run 2 全部 `195` 条命令），由 `qca_cld3_kiwi_v2.ko` 符号表与 `amss20.bin` 机器码实证：
+与 §54 已审 `19` 种独立 WMI 命令严格互补（`19 + 17 = 36`，无重叠、覆盖 `../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt` Run 2 全部 `195` 条命令），由 `qca_cld3_kiwi_v2.ko` 符号表与 `amss20.bin` 机器码实证：
 
 | WMI ID | Run 2 次数 / `cld3` 发送符号名 | `amss20` 顶层注册入口 | 分支解析 / 3 跳 `0xe0..0xe1` MMIO 行为 |
 | --- | --- | --- | --- |
@@ -609,13 +609,13 @@ python3 tools/wifi/rxdma/wifi-wmi-l2l5-offline-xref.py --selftest --check \
    - `rx1_rx3_dst0_setup` (`0x0189cb50`, 由 `wal_rx_ring_setup_msg_handler` `0x0189c8a4` 与 `0x018b6d70` 调用) → `0x0189cb74 call 0x0189be7c`（配 `rx1`）、`0x0189cbc0 call 0x0189c6f4`（`rx3_setup`）、`0x0189cbcc call 0x0189cbe4`（`dst0_setup`）；`rx3_setup` (`0x0189c6f4`, 亦由 `0x0191ad8c` 调用) 经 `0x0189c734 call 0x0189be7c` 配 `buf_size = 0x80`、`32` 项、初填 `12` 项（`hp = 0x18`）；`0x0189c800` 另于 `0x0189c904` 调用 `0x0189cbe4`。
 2. **统一描述符格式器 `0x01e54b40`（`w_e54800.bin` `0x01e54b4c..0x01e54be4`）**：固定置位 `dword1` bit 10（`0x400`）并拼装 `(rbm << 28) | (ring_id << 23) | (cookie << 12)`。该格式器在 `amss20.bin` `rx0_setup` (`0x0189bdb0`)、`rx3_setup` (`0x0189c77c`) 与 Q6 ROM `w_c00c00.bin` 运行时 `rx1` 补环 (`0x01c01a34`) 中**完全共享**。
 3. **Boot 80 RDDM vs Android 环描述符逐项对照**：
-   - `rx0` (`0x01482910`) 在 Boot 80 RDDM 与 Android [`s_rx0ring.bin`](../../muyu-private-dump/android-rxdma-hwio-20261213/s_rx0ring.bin) 上 **`32/32` 项 64 位描述符逐字全等**（`8` 个 `0x400` B 槽 `0x014a2340..0x014a3f40` 严格按 `4×` 轮转）。
+   - `rx0` (`0x01482910`) 在 Boot 80 RDDM 与 Android `../muyu-private-dump/android-rxdma-hwio-20261213/s_rx0ring.bin` 上 **`32/32` 项 64 位描述符逐字全等**（`8` 个 `0x400` B 槽 `0x014a2340..0x014a3f40` 严格按 `4×` 轮转）。
    - `rx1` (`0x01484aa8`, `0x3c0` B 步长) 与 `rx3` (`0x01484bb0`, `0x80` B 步长) 在 Boot 80 RDDM 中均有 **`31/32` (`[0..30]`) 已填充**（`12` 初填 + `19` 补环 → `hp = 0x3e`），仅保留硬件自由槽 `[31] == 0/0`。
 
 ### 57.2 `qca_cld3_kiwi_v2.ko` `HTT 0x0b/0x0c` 1:1 核验、`s_rxhw` 与 `ctl88` 对平（已证实）
 
-1. **Android 驱动符号与包长核验**：[`qca_cld3_kiwi_v2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko) 含全部 `15` 枚已审 HTT/RXDMA/REO/MON 符号；反汇编证实 `htt_srng_setup` 通过 `mov w1, #0x38` + `skb_put` 严格构造 `56 B` 消息（类型 `0xb`），`htt_h2t_rx_ring_cfg` 通过 `mov w1, #0x70` + `skb_put` 严格构造 `112 B` 消息（类型 `0xc`），与 [`WifiHtt.h`](../../drivers/soc/wifi/PianoWifi/WifiHtt.h) / [`WifiDp.h`](../../drivers/soc/wifi/PianoWifi/WifiDp.h) 一致，**`rx0/1/2/3/4/dst0` 硬件配置未发现剩余主机端 `HTT` 线协议缺陷**。
-2. **`s_rxhw` 与 `ctl88` 全量比对**：[`s_rxhw.bin`](../../muyu-private-dump/android-rxdma-hwio-20261213/s_rxhw.bin) 与 Boot 80 `q6dump rxhw` 的全部 `12` 个活跃槽（SRC `slot[0..9]` 查 `+0x10/+0x14/+0x18/+0x1c/+0x68/+0x70/+0x74/+0x88/+0x90`，DST `slot[14..15]` 查 `+0x18/+0x1c/+0x20/+0x40/+0x48/+0x4c/+0x60`）呈 **`0` 处静态配置差**；`fail-state` `88` 字控制块 (`h_ctl4000/4040/5500/6700`) 呈 **`87/88` 逐位全等**，唯一差异为已由 Boot 74a 排除单因的 `0x944090` bit 16（Android `0x00070a3f` vs Boot 80 `0x00060a3f`）。
+1. **Android 驱动符号与包长核验**：`../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko` 含全部 `15` 枚已审 HTT/RXDMA/REO/MON 符号；反汇编证实 `htt_srng_setup` 通过 `mov w1, #0x38` + `skb_put` 严格构造 `56 B` 消息（类型 `0xb`），`htt_h2t_rx_ring_cfg` 通过 `mov w1, #0x70` + `skb_put` 严格构造 `112 B` 消息（类型 `0xc`），与 [`WifiHtt.h`](../../drivers/soc/wifi/PianoWifi/WifiHtt.h) / [`WifiDp.h`](../../drivers/soc/wifi/PianoWifi/WifiDp.h) 一致，**`rx0/1/2/3/4/dst0` 硬件配置未发现剩余主机端 `HTT` 线协议缺陷**。
+2. **`s_rxhw` 与 `ctl88` 全量比对**：`../muyu-private-dump/android-rxdma-hwio-20261213/s_rxhw.bin` 与 Boot 80 `q6dump rxhw` 的全部 `12` 个活跃槽（SRC `slot[0..9]` 查 `+0x10/+0x14/+0x18/+0x1c/+0x68/+0x70/+0x74/+0x88/+0x90`，DST `slot[14..15]` 查 `+0x18/+0x1c/+0x20/+0x40/+0x48/+0x4c/+0x60`）呈 **`0` 处静态配置差**；`fail-state` `88` 字控制块 (`h_ctl4000/4040/5500/6700`) 呈 **`87/88` 逐位全等**，唯一差异为已由 Boot 74a 排除单因的 `0x944090` bit 16（Android `0x00070a3f` vs Boot 80 `0x00060a3f`）。
 
 ### 57.3 `hal_srng_advance_tp` 与 `11` 次实机 `rx0_tp` vs `rx1/rx3_tp` 定量解耦（已证实）
 
@@ -647,7 +647,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
 ### 58.1 Q6 QMI WLFW 全量分发树与 `cnss2.ko` / `ipc_logs_pre` 1:1 闭环（已证实）
 
 1. **`amss20.bin` `seg[16]` QMI WLFW 请求分发器（`0x01822c0c..0x018236f8` & `0x01823a48..0x01823ab0`）**：Hexagon 分组反汇编证实共分发 **`35`** 个 `cmp.eq(r17,#<id>)` QMI 请求号（`0x20, 0x22..0x27, 0x29, 0x2f..0x31, 0x33..0x34, 0x36, 0x3c, 0x40, 0x42..0x45, 0x49..0x4a, 0x4c, 0x4e..0x50, 0x53, 0x55..0x57, 0x59..0x5b, 0x5d..0x5e`），`cmp.gt(r17,#59)` 直接二分 `<=59`（`#52/#54`）与 `>59`（`#60+`），**`QMI 0x003b`（`DYNAMIC_FEATURE_MASK`）在固件分发器中彻底缺席（`0` 命中）**。
-2. **Android Pass 2 冷启实发 QMI 全序（[`ipc_logs_pre.txt`](../../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt) `16.171s..16.513s`）与 `cnss2.ko` 逐项审计**：Android Pass 2 实际在线路发送 **`11`** 种 QMI 请求，[`WifiWlfw.h`](../../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 已实现其中 **`10/11`**（含常被误认为缺失的 `kWlfwQdssDownload` `0x0044` 与 `kWlfwWlanIni` `0x002f`），唯一未发送的 `0x0055` 经完整反汇编证实为纯 PCSS 崩溃恢复开关：
+2. **Android Pass 2 冷启实发 QMI 全序（`../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt` `16.171s..16.513s`）与 `cnss2.ko` 逐项审计**：Android Pass 2 实际在线路发送 **`11`** 种 QMI 请求，[`WifiWlfw.h`](../../drivers/soc/wifi/PianoWifi/WifiWlfw.h) 已实现其中 **`10/11`**（含常被误认为缺失的 `kWlfwQdssDownload` `0x0044` 与 `kWlfwWlanIni` `0x002f`），唯一未发送的 `0x0055` 经完整反汇编证实为纯 PCSS 崩溃恢复开关：
 
 | QMI 消息 ID | 名称 | Android Pass 2 实发 | `cnss2.ko` 行为 | `amss20.bin` `seg[16]` 处理器行为 | `WifiWlfw.h` 状态 |
 | --- | --- | --- | --- | --- | --- |
@@ -663,7 +663,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
 
 ### 58.2 Run 2 ROM 独占 `14` 条 WMI 命令（`0x05008`/`0x1c005`/`0x29002`）全解码（已证实）
 
-1. **[`kprobe_wmi_init_full.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt)（Run 2 `lines[997:]`）全部 `14` 条 ROM 独占命令逐条解码**，并于 [`qca_cld3_kiwi_v2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko) 反汇编中逐一定位发送函数，证实**无一涉及 RXDMA/HWIO/SRNG 配置**：
+1. **`../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt`（Run 2 `lines[997:]`）全部 `14` 条 ROM 独占命令逐条解码**，并于 `../muyu-private-dump/os4040/modules/wifi-ref/qca_cld3_kiwi_v2.ko` 反汇编中逐一定位发送函数，证实**无一涉及 RXDMA/HWIO/SRNG 配置**：
 
 | WMI 命令 ID | 次数 | 解析载荷（`vdev` / 字段） | `qca_cld3_kiwi_v2.ko` 精确调用点与语义 |
 | --- | --- | --- | --- |
@@ -676,7 +676,7 @@ python3 tools/wifi/rxdma/wifi-rxdma-htt-srng-setup-xref.py --selftest --check \
 
 ### 58.3 `HAL_SRNG` vtable (`0x0141d000`) `+0xa4` / `+0xa0` (`0x014c602c`) 闭环（已证实）
 
-1. **`whal_rxdma_ring_setup` (`0x0189be7c`) 收尾分发链闭合**：[`w_f2c000.bin`](../../muyu-private-dump/android-q6rom-20261213/w_f2c000.bin) `0x01f2c444` 从表基址 `0x0141d000`（`+0x78=0x01e5582c`）加载 `+0xa4` (`0x0141d0a4 -> 0x01f2c450`) 校验环参数（`+0x30` / `+0x60`），随后经 `+0xa0` (`0x0141d0a0 -> 0x014c602c`) 进入 `amss20.bin` `0x014c602c..0x014c6048`：`call 0x014c6044 (jump 0x01f2c348)` 并执行 `r2 = memw(r16+#8); memw(r2+#16) = setbit(#15); dealloc_return`（置位结构 `+0x10` bit 15）。
+1. **`whal_rxdma_ring_setup` (`0x0189be7c`) 收尾分发链闭合**：`../muyu-private-dump/android-q6rom-20261213/w_f2c000.bin` `0x01f2c444` 从表基址 `0x0141d000`（`+0x78=0x01e5582c`）加载 `+0xa4` (`0x0141d0a4 -> 0x01f2c450`) 校验环参数（`+0x30` / `+0x60`），随后经 `+0xa0` (`0x0141d0a0 -> 0x014c602c`) 进入 `amss20.bin` `0x014c602c..0x014c6048`：`call 0x014c6044 (jump 0x01f2c348)` 并执行 `r2 = memw(r16+#8); memw(r2+#16) = setbit(#15); dealloc_return`（置位结构 `+0x10` bit 15）。
 
 - **已证实**：(1) `amss20.bin` `seg[16]` QMI 分发器全 `35` ID、`0x003b` 缺席、`0x0057` 只读、`0x0034` `568 B`/`feature_list` 仅测 bit `{0,2,3,4}`、`0x0055`（Android Pass 2 实发 `req 55` `pcss=1`）仅写 `0x015423b4`（`amss20` `4` 处/`28` ROM 窗 `0` 处、`0` MMIO）且 `cnss2.ko` 对 `0x0053`/`0x005b` 均早退、`WifiWlfw.h` 已覆 `10/11` Pass 2 QMI；(2) Run 2 ROM 独占 `14` 条 WMI（`0x05008 ×10` `4` 类 param、`0x1c005 ×2`、`0x29002 ×2`）全解码至 `qca_cld3_kiwi_v2.ko` 语义调用点；(3) `HAL_SRNG` vtable `+0xa4`/`+0xa0` (`0x014c602c`) 闭环。全部核验固化于 [`tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py`](../../tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py)。
 - **推断/仍未知**：主线主机协议（PCIe L2–L5 QMI 已知消息及 `stockQmi` 外差异、WMI Run 2 全 `36` 种、HTT `0x0b`/`0x0c` 与已知 DP MMIO）现已 **100% 离线核查闭环**；`rx1_tp == rx3_tp == 0` 剩余待验证项已精准收敛至两类：**已编码未实机测的 `c19c4c0` MLO 修正（`stockQmi=1`）或 `0x01c00000..0x01f80000` 未进窗 Q6 ROM（可于授权后通过 `fwlog=1` 或针对性 `q6peek` / 单变量实机确认）**。
@@ -691,7 +691,7 @@ python3 tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
 <a id="59-纯离线闭环l2l5-剩余-5-项传输层实差pcie-gen-mhi-wake-10ch4er-smmu-msiwake_msi与-whal_rxdma_ring_setup-全分支对照host-verified2026-12-14"></a>
 ## 59. 纯离线闭环：L2–L5 剩余 5 项传输层实差（PCIe Gen / MHI Wake / 10ch+4er / SMMU / MSI+`wake_msi`）与 `whal_rxdma_ring_setup` 全分支对照（`host-verified`，2026-12-14）
 
-> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变、`0` 项 C++ 源码修改）。全部结论严格区分**已证实**（来自 [`cnss2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko)、[`mhi.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko)、[`pci-msm-drv.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko)、[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts)、[`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) 与实采日志）与**推断/仍未知**。
+> **边界声明**：本轮为 `100%` 纯离线二进制与日志对照审计（零 `adb`、零刷机、`macos_esp` 保持在 Android `_a` 不变、`0` 项 C++ 源码修改）。全部结论严格区分**已证实**（来自 `../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko`、`../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko`、`../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko`、`../muyu-private-dump/os4040/live-fdt.dts`、`../muyu-private-dump/os4040/firmware/kiwi/amss20.bin` 与实采日志）与**推断/仍未知**。
 
 ### 59.1 L2–L5 剩余 `5` 项传输层实差逐项关闭（已证实）
 
@@ -699,11 +699,11 @@ python3 tools/wifi/rxdma/wifi-qmi-wmi-rom-closure-xref.py --selftest --check \
 | --- | --- | --- | --- |
 | PCIe 链路速率 | 冷启 `cnss_mhi_bw_scale: Setting link speed:0x1, width:0x1` + `Gen1 speed` | `status 30220008 (Gen2 x2)`（大于或高于基线速率） | Android 冷启与建环扫描本身跑在 `Gen1 x1`，macOS `Gen2 x2` 不欠带宽 |
 | MHI Wake / 电源态 | 首条 `SUSPEND(6)` 发生在 `1015.841s`（QMI/WMI/扫描全程未入 `M3`） | Mission 后拉高 `dev_wake`（chan `127`）阻止芯片进 `M1/M3` | 冷启扫描期 Android 同样保持常醒，与空闲 `M3` 休眠无关 |
-| MHI `10ch/4er` vs `2ch/2er` | [`cnss2.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko) `cnss_mhi_channels` (`560 B`)：`LOOPBACK(0/1)`、`DIAG(4/5)`、`IPCR(20/21)`、`ADSP_0..3(50/51/70/71)`；`cnss_mhi_events` (`4×32 B`, elems `[32,256,32,256]`, `irq [0,1,2,1]`, `irq_mod [1,2,1,2]`) | [`WifiMhi.h`](../../drivers/soc/wifi/PianoWifi/WifiMhi.h) 启用 `IPCR(20/21)` + `2` 个事件环 | [`amss20.bin`](../../muyu-private-dump/os4040/firmware/kiwi/amss20.bin) 全串无 `"LOOPBACK"`，仅含 `ADSP crash`；多出 8 通道为 BT/音频离线通道与诊断/回环，零 RXDMA 依赖 |
-| SMMU / DMA 一致性 / `ddr_range` | [`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) `dma-coherent;`、`smmu_iova_ipa = <0xb0000000 0x10000>`；`cnss2` IOVA 窗口 `0x98000000+0x18010000` | `iova: window 0x98000000 + 128 MiB`, `sctlr 0a5f0127`, `tcr 00803520` (`kTcrSh0Ish`), `mair0 000000ff` (`kMair0Wb`), `HOST_CAP` 上报 `0x18010000` | 同域全等一致属性，且与 `rx1/rx3` 相邻同池的 `rx0` 及 `dst0` 均正常 DMA 读写无故障 |
+| MHI `10ch/4er` vs `2ch/2er` | `../muyu-private-dump/os4040/modules/wifi-ref/cnss2.ko` `cnss_mhi_channels` (`560 B`)：`LOOPBACK(0/1)`、`DIAG(4/5)`、`IPCR(20/21)`、`ADSP_0..3(50/51/70/71)`；`cnss_mhi_events` (`4×32 B`, elems `[32,256,32,256]`, `irq [0,1,2,1]`, `irq_mod [1,2,1,2]`) | [`WifiMhi.h`](../../drivers/soc/wifi/PianoWifi/WifiMhi.h) 启用 `IPCR(20/21)` + `2` 个事件环 | `../muyu-private-dump/os4040/firmware/kiwi/amss20.bin` 全串无 `"LOOPBACK"`，仅含 `ADSP crash`；多出 8 通道为 BT/音频离线通道与诊断/回环，零 RXDMA 依赖 |
+| SMMU / DMA 一致性 / `ddr_range` | `../muyu-private-dump/os4040/live-fdt.dts` `dma-coherent;`、`smmu_iova_ipa = <0xb0000000 0x10000>`；`cnss2` IOVA 窗口 `0x98000000+0x18010000` | `iova: window 0x98000000 + 128 MiB`, `sctlr 0a5f0127`, `tcr 00803520` (`kTcrSh0Ish`), `mair0 000000ff` (`kMair0Wb`), `HOST_CAP` 上报 `0x18010000` | 同域全等一致属性，且与 `rx1/rx3` 相邻同池的 `rx0` 及 `dst0` 均正常 DMA 读写无故障 |
 | MSI 与 QMI `wake_msi` | `msi_users[4]`：`MHI(3@0)`/`CE(10@3)`/`WAKE(1@13)`/`DP(18@14)` 共 `32` 向量写 `0x98000040` | `cap 0x50 010a->015b`, `32` 向量入 `0x98f01000`（实测写回 `+0=00004d41`），未写 `WAKE MSI=13` | 全量扫 `amss20` `PF_X` 证 `HOST_CAP` copy 基址 `0x01532f30+200=0x01532ff8` 中 **`wake_msi_valid (0x01533000)`/`wake_msi (0x01533004)` 仅 `seg[16]:0x018186a8 -> jump 0x0122f000` 唯一读点**（纯 WoW 唤醒中断，零 RXDMA） |
 
-- **补充核验**：[`mhi.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko) `mhi_init_mmio` 初始化标准寄存器组 (`0x58..0x6c, 0x80..0x8c, 0x98..0xa4, 0x10`) 后调 `mhi_misc_init_mmio` 查询可选扩展能力 `2/3/6`；[`pci-msm-drv.ko`](../../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko) 含 `msm_pcie_cesta_map_apply` 与 `msm_pcie_config_l1ss`。
+- **补充核验**：`../muyu-private-dump/os4040/modules/wifi-ref/mhi.ko` `mhi_init_mmio` 初始化标准寄存器组 (`0x58..0x6c, 0x80..0x8c, 0x98..0xa4, 0x10`) 后调 `mhi_misc_init_mmio` 查询可选扩展能力 `2/3/6`；`../muyu-private-dump/os4040/modules/wifi-ref/pci-msm-drv.ko` 含 `msm_pcie_cesta_map_apply` 与 `msm_pcie_config_l1ss`。
 
 ### 59.2 `whal_rxdma_ring_setup` (`0x0189be7c..0x0189c628`) `rx0`/`rx1`/`rx3` 全分支对照（已证实）
 

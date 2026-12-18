@@ -387,7 +387,7 @@ python3 tools/wifi/boot/wifi-boot77-umac-compare.py --selftest --check \
 
 ### 31.1 全部 9 处寄存器差异的固件与主机闭环表
 
-经 [`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt) 全量检索确认，Android 主机对以下 **9 个 BAR0 偏移写入数为 `0`**，全部均由 `amss20.bin` Q6 固件写入：
+经 `../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt` 全量检索确认，Android 主机对以下 **9 个 BAR0 偏移写入数为 `0`**，全部均由 `amss20.bin` Q6 固件写入：
 
 | BAR0 / VA | Android | macOS B77 | `amss20.bin` 写点 / 虚表槽 | 因果来源与 SRAM / `kprobe` 实证 | 对 `rx1_tp`/`rx3_tp` 影响 |
 | --- | --- | --- | --- | --- | --- |
@@ -535,7 +535,7 @@ python3 tools/wifi/rxdma/wifi-wmac-rxpcu-indirect-xref.py --selftest --check \
 <a id="36-android-mission-建-vdev-前全-4-层冷启动-11-差集闭环host-verified2026-12-14"></a>
 ## 36. Android Mission 建 VDEV 前全 4 层冷启动 1:1 差集闭环（`host-verified`，2026-12-14）
 
-> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 改动），通过 [`tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py`](../../tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py)（`--selftest --check`）对 Android Mission 态（`con_mode=0`）`VDEV_CREATE` 之前全部 4 层线序（`QMI`、`BAR0 DP/CE MMIO`、`HTT H2T`、`WMI`）及 `amss20.bin` 分发函数进行 1:1 差集闭环，核验 [`ipc_logs_pre.txt`](../../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt)、[`kprobe_mmio_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt)、[`kprobe_cold_init.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_cold_init.txt)、[`kprobe_wmi_init_full.txt`](../../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt)、[`boot76-wifi.log`](../../muyu-private-dump/boot76-wifi.log)、`amss20.bin` 与 [`PianoWifi`](../../drivers/soc/wifi/PianoWifi/) 源码。
+> 边界：**100% 纯离线**（零 `adb`、零平板重启、零 `macos_esp` / KC / C++ 改动），通过 [`tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py`](../../tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py)（`--selftest --check`）对 Android Mission 态（`con_mode=0`）`VDEV_CREATE` 之前全部 4 层线序（`QMI`、`BAR0 DP/CE MMIO`、`HTT H2T`、`WMI`）及 `amss20.bin` 分发函数进行 1:1 差集闭环，核验 `../muyu-private-dump/android-baseline-20261213/ipc_logs_pre.txt`、`../muyu-private-dump/android-baseline-20261213/kprobe_mmio_init.txt`、`../muyu-private-dump/android-baseline-20261213/kprobe_cold_init.txt`、`../muyu-private-dump/android-baseline-20261213/kprobe_wmi_init_full.txt`、`../muyu-private-dump/boot76-wifi.log`、`amss20.bin` 与 [`PianoWifi`](../../drivers/soc/wifi/PianoWifi/) 源码。
 
 ### 36.1 建 `VDEV_CREATE` 前全 4 层 1:1 差集总览
 
@@ -594,7 +594,7 @@ python3 tools/wifi/rxdma/wifi-pre-vdev-cold-init-diff.py --selftest --check \
 ### 37.3 主机平台层（`cnss2.ko` / `xiaomi_wifi_gpio.ko` / `live-fdt.dts`）纯离线闭环
 
 - **`xiaomi_wifi_gpio.ko` 仅含 SAR 功能**：ELF64 `.text` 全部 6 个函数（`sar_status_set`/`sar_send_status`/`xiaomi_wifi_gpio_probe`/`remove`/`gpio_debounce_work`/`gpio_testing_threaded_irq_handler`）仅负责 SAR GPIO，不触碰 WCN7850 PCIe/QMI/数据路径。
-- **`cnss2.ko` 对 `0x1107` 零隐藏 BAR0 数据路径初始化**：ARM64 反汇编确认 `cnss_pci_config_regs` 仅匹配 `#0x1103` 与 `#0x1101`（对 `0x1107` 直接跳过）；[`live-fdt.dts`](../../muyu-private-dump/os4040/live-fdt.dts) 中 `qcom,cnss-kiwi@b0000000` 虽启用 `qcom,wlan-cbc-enabled` 与 `qcom,pdc_init_table`，但**不含 `qcom,set-wlaon-pwr-ctrl`**，因此 `cnss_pci_set_wlaon_pwr_ctrl`（`0x01f8031c`）在 `muyu` 实为无操作；结合 `ipc_logs_pre.txt`，`cnss2.ko` 在 `muyu` 运行期的唯一 BAR0 写入即 `cnss_pci_time_sync_reg_update: Updated time sync regs [0x98c]`（QTIMER 同步）。
+- **`cnss2.ko` 对 `0x1107` 零隐藏 BAR0 数据路径初始化**：ARM64 反汇编确认 `cnss_pci_config_regs` 仅匹配 `#0x1103` 与 `#0x1101`（对 `0x1107` 直接跳过）；`../muyu-private-dump/os4040/live-fdt.dts` 中 `qcom,cnss-kiwi@b0000000` 虽启用 `qcom,wlan-cbc-enabled` 与 `qcom,pdc_init_table`，但**不含 `qcom,set-wlaon-pwr-ctrl`**，因此 `cnss_pci_set_wlaon_pwr_ctrl`（`0x01f8031c`）在 `muyu` 实为无操作；结合 `ipc_logs_pre.txt`，`cnss2.ko` 在 `muyu` 运行期的唯一 BAR0 写入即 `cnss_pci_time_sync_reg_update: Updated time sync regs [0x98c]`（QTIMER 同步）。
 
 ### 37.4 全现有离线物料审计收口
 
