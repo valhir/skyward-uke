@@ -86,8 +86,9 @@ findings = [
   "CRITICAL: high RAM 0x0880000000..0x0B00000000 contains 3 non-granted ABL/Gunyah holes: 0x08AF900000..0x08B0000000 (7 MiB), 0x08B7F00000..0x08B8100000 (2 MiB), 0x08B9F00000..0x08C0000000 (97 MiB); 0x08C0000000..0x0B00000000 is 9.000 GiB contiguous.",
   "Device-verified ramoops_region=0xA7000000 (4 MiB), gunyah_hyp=0x80000000 (14 MiB), llcc_lpi=0xFF800000 (3.5 MiB), splash_region=0xE3940000 (43 MiB).",
   "Host-verified 12 GiB PianoVideo 4K session memory guard: VideoHw.h::isXnuDramPage() rejects all 3 non-granted high-RAM holes and VideoGeometry.h caps per-session wired memory to <=288 MiB Direct Output / <=320 MiB CPU-copy fallback (omitting/reclaiming unneeded Scratch0 and arena RAW tiers).",
+  "Host-verified P0-2 12 GB memory budget tightening (boot/darwin/tests/boot_args_test.py): tightened vm_compression_limit from 1572864 (6 GiB @ 4 KiB) to 655360 (2.5 GiB @ 4 KiB, matching UniXNU-sheng 163840@16K) in tools/build and tools/boot-build-kc.py, and added kern.maxvnodes = 32768 to boards/muyu/board.toml [adt.defaults.u32]. Pending pure-RAM vm_stat verification on 117cdd7a.",
 ]
-next_action = ["Feed ~/muyu-private-dump/os4040/muyu-memory.json into UEFI MemoryMapLib and DarwinBoot/ADT builder."]
+next_action = ["Verify vm_stat and kern.maxvnodes=32768 during P0 pure-RAM closeout boots on 117cdd7a."]
 
 [[area]]
 id = "storage_ufs"
@@ -2931,3 +2932,41 @@ next_action = [
   "Boot ../muyu-build/video-bringup/boot-video-4k60-vt-live.img (174,841,856 B, SHA-256 6e3e1da4c954b2b55b26a85f6a6ed21cc952ff36a30e162d19fd3607ce46411c, data-persist=2 data-store-flatten=0) via volatile fastboot boot to verify multi-session concurrency (1x4K + 1080p, dual-4K -12910 SW fallback, >=500 ms LRU eviction), AV1 Main10 P010 4K60, HEVC Main10 sync dfrm, and zero IOSurface/ZC refcount leaks during rapid seek/open-close.",
   "Boot ../muyu-build/video-bringup/boot-video-4k60-vt-vp9.img (174,841,856 B, SHA-256 195d312db6c17552a97997e1a376e3f4669d05747cf2f4780fe1d9cb89946903, piano-video-vp9=1, data-persist=2 data-store-flatten=0) to verify VP9 Profile 0 (8-bit) & Profile 2 (10-bit HDR) WebM/YouTube & MP4 playback with 0 SMMU faults / 0 frame drops before flipping Vp9Mode default to EnabledBringup.",
 ]
+
+[[area]]
+id = "dpu_slices_sm8635"
+name = "PianoDpu Writing Slices (B1c Refresh / B1d PCC Night Light / B1e Panel Sleep) for SM8635"
+status = "host-verified"
+verification_level = "host-verified"
+sources = [
+  "drivers/soc/display/PianoDpu/DpuSlices.h",
+  "drivers/soc/display/PianoDpu/DpuSliceArgs.h",
+  "drivers/soc/display/PianoDpu/DpuRefresh.h",
+  "drivers/soc/display/PianoDpu/DpuPcc.h",
+  "drivers/soc/display/PianoDpu/DpuPanel.h",
+  "drivers/soc/display/PianoDpu/DpuModes.h",
+  "drivers/soc/display/PianoDpu/DpuSlices.cpp",
+]
+findings = [
+  "Code is implemented and default-off (piano-dpu-refresh=0, native-gop-display-night-shift=0, piano-dpu-pcc=0, piano-dpu-panel=0); NativeGopDisplay.cpp aligned default dpuLevel=2 with PianoDpu.cpp while tools/build seeded boots append piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1.",
+  "P0-3 static audit: DpuHw.h/ErhaiDpuBoard.h timings (htotal=572, vtotal=2310/4620, kVActiveEnd=2284, TOP0 underrun bits 24/26/28/30, DSPP PCC +0x1700) are SM8635-verified, whereas DpuSlices.h:169 and DpuPanel.h:395 still read DPU 12.0 kCtlLayerActive (0x130, reads 0 on SM8635 DPU 10.x so PCC/NightShift refuses active LMs), kDsiResetClocks / kDsiDmaCtrl1 / kIntEnables remain SM8750-origin constants, and voteModeBandwidth() in DpuSlices.cpp is stubbed.",
+  "Host tests (muyu_dpu_host, gop_host, gop_shot_host) pass under ASan/UBSan; host passes do not constitute SM8635 hardware acceptance.",
+]
+next_action = ["Fix DPU 10.x active-LM detection and verify SM8635 DSI reset/shadow constants against live hardware/msm_drm.ko in isolated pure-RAM boots before promoting any writing slice."]
+
+[[area]]
+id = "wifi_wcn7850_boot87_88_offline"
+name = "Wi-Fi Boot 87 PMF/IGTK Hardening & Boot 88 Pure WPA3-SAE Readiness"
+status = "host-verified"
+verification_level = "host-verified"
+sources = [
+  "drivers/soc/wifi/PianoWifi/PianoWifi.cpp",
+  "drivers/soc/wifi/PianoWifi/WifiSmmuWindow.h",
+  "drivers/soc/wifi/PianoWifi/tests/qmi_host.cpp",
+  "docs/wifi/README.md",
+]
+findings = [
+  "Promoted 32-bit SMMU IOVA window to default-on at level >= 5 via pianowifi::iovaEnabled() (explicit piano-wifi-iova=0 bypass retained, covered by qmi_host.cpp) and auto-appended piano-wifi-iova=1 in tools/build seeded boots.",
+  "14 PianoWifi ASan/UBSan host suites and arm64 piano-wifi-supplicant --self-test (WPA2 4-way, WPA3-SAE Group 19 H&P/H2E, status 126, GCMP-256 + BIP-GMAC-256) pass offline; Boot 87/88 hardware run on 117cdd7a remains pending.",
+]
+next_action = ["Boot P0 wifi-boot87-88.img (data-persist=0 piano-nvram-log=0) on 117cdd7a against WPA2+PMF and WPA3-only APs to collect live handshake and ping evidence."]

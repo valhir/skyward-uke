@@ -2,7 +2,7 @@
 
 ## 主机准备
 
-在仓库根目录用 Bash 执行。要求已有匹配的只读系统卷、普通只读 UFS 构建、V2 种子和信任缓存。预装待测应用和已核验编码的短片到易失种子，或从局域网读取。仅用临时启动，不挂载 ESP，不启用持久 Data、诊断写窗或 NVRAM 日志。旧视频包使用过 data-persist=2，本轮不能复用。`tools/build boot` 在同时提供 `--data-seed` 与 `--trust-cache` 时自动附加 `piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`，显式 `--boot-arg` 可以覆盖这些值。
+在仓库根目录用 Bash 执行。要求已有匹配的只读系统卷、普通只读 UFS 构建、V2 种子和信任缓存（当前 `scratch-data-nmv2-ram.img` 已内含 `NativeAdrenoMetalV2.bundle` 与 `piano-wifi-supplicant`）。预装待测应用和已核验编码的短片到易失种子，或从局域网读取。仅用临时启动，不挂载 ESP，不启用持久 Data、诊断写窗或 NVRAM 日志。旧视频包使用过 data-persist=2，本轮不能复用。`tools/build boot` 默认设置 `vm_compression_limit=655360`（4 KiB 页下 2.5 GiB，`boards/muyu/board.toml` 另在 `/defaults` 设 `kern.maxvnodes=32768`），并在同时提供 `--data-seed` 与 `--trust-cache` 时自动附加 `piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1`，显式 `--boot-arg` 可以覆盖这些值。
 
 ```bash
 set -eu
@@ -14,19 +14,32 @@ git rev-parse HEAD
 test -s "$metal/scratch-data-nmv2-ram.img"
 test -s "$metal/apple-gpu-nmv2.trustcache"
 tools/build collection --output "$out" --inputs "$inputs"
-for run in thermal-0 thermal-9 desktop video split-nousb; do
+for run in thermal-0 thermal-9 desktop video-vt-live video-vt-vp9 split-nousb wifi-boot87-88; do
   gpu=9
   vt=0
+  vp9=0
   timeout=600
   case "$run" in
     thermal-0) gpu=0 ;;
     desktop) timeout=1500 ;;
-    video) timeout=1200; vt=6 ;;
+    video-vt-live) timeout=1200; vt=6 ;;
+    video-vt-vp9) timeout=1200; vt=6; vp9=1 ;;
     split-nousb) timeout=600 ;;
+    wifi-boot87-88) timeout=900 ;;
   esac
   extra=()
   if [ "$run" = split-nousb ]; then
     extra=(--boot-arg piano-usbhost=0 --boot-arg muyu-power=2 --boot-arg muyu-audio=192)
+  elif [ "$run" = wifi-boot87-88 ]; then
+    extra=(
+      --boot-arg piano-wifi=8 --boot-arg piano-wifi-country=CN --boot-arg piano-wifi-cal=1
+      --boot-arg piano-wifi-qmi-stock=1 --boot-arg piano-wifi-wmiinit-ext=16
+      --boot-arg piano-wifi-l6pre=9892799 --boot-arg piano-wifi-l6rxsel=2
+      --boot-arg piano-wifi-rxhash=2 --boot-arg piano-wifi-rxhash-postvdev=1
+      --boot-arg piano-wifi-l7=7999 --boot-arg piano-wifi-defer=3
+      --boot-arg piano-wifi-apple80211=1 --boot-arg piano-wifi-sheng=511
+      --boot-arg piano-wifi-native-boot=1 --boot-arg piano-wifi-phy=3
+    )
   fi
   tools/build boot --output "$out" --inputs "$inputs" --reset-after "$timeout" \
     --data-seed "$metal/scratch-data-nmv2-ram.img" \
@@ -38,7 +51,7 @@ for run in thermal-0 thermal-9 desktop video split-nousb; do
     --boot-arg muyu-thermal-off=0 --boot-arg muyu-thermal-shutdown=0 \
     --boot-arg muyu-bus-dcvs=1 --boot-arg muyu-rpmh-unproxy=2 \
     --boot-arg "piano-video=$vt" --boot-arg "piano-video-vt=$((vt / 6))" \
-    --boot-arg piano-video-vp9=0 "${extra[@]}"
+    --boot-arg "piano-video-vp9=$vp9" "${extra[@]}"
   cp "$out/boot.img" "$out/$run.img"
   shasum -a 256 "$out/$run.img"
 done
@@ -51,13 +64,15 @@ fastboot devices
 fastboot -s "$MUYU_SERIAL" boot "$out/thermal-0.img"
 fastboot -s "$MUYU_SERIAL" boot "$out/thermal-9.img"
 fastboot -s "$MUYU_SERIAL" boot "$out/desktop.img"
-fastboot -s "$MUYU_SERIAL" boot "$out/video.img"
+fastboot -s "$MUYU_SERIAL" boot "$out/video-vt-live.img"
+fastboot -s "$MUYU_SERIAL" boot "$out/video-vt-vp9.img"
 fastboot -s "$MUYU_SERIAL" boot "$out/split-nousb.img"
+fastboot -s "$MUYU_SERIAL" boot "$out/wifi-boot87-88.img"
 ```
 
 ## 目标端只读采集
 
-先执行 `sysctl -n kern.bootargs`，确认模式、复位秒数、data-persist=0、piano-nvram-log=0、piano-dpu=2、piano-dpu-flip=4、piano-dpu-ubwc=2、piano-dpu-cursor=1、piano-wifi-iova=1 和其余参数。任何不符即停止。通过已有远程终端在主机留存输出，或拍照。下列循环在第二终端执行，Ctrl-C 停止。
+先执行 `sysctl -n kern.bootargs` 与 `sysctl -n kern.maxvnodes`，确认模式、复位秒数、data-persist=0、piano-nvram-log=0、vm_compression_limit=655360、kern.maxvnodes=32768、piano-dpu=2、piano-dpu-flip=4、piano-dpu-ubwc=2、piano-dpu-cursor=1、piano-wifi-iova=1 和其余参数。任何不符即停止。通过已有远程终端在主机留存输出，或拍照。下列循环在第二终端执行，Ctrl-C 停止。
 
 ```bash
 while true; do
