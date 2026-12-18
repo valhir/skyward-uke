@@ -51,7 +51,12 @@ for run in thermal-0 thermal-9 desktop video-vt-live video-vt-vp9 split-nousb wi
     --boot-arg muyu-thermal-off=0 --boot-arg muyu-thermal-shutdown=0 \
     --boot-arg muyu-bus-dcvs=1 --boot-arg muyu-rpmh-unproxy=2 \
     --boot-arg "piano-video=$vt" --boot-arg "piano-video-vt=$((vt / 6))" \
-    --boot-arg "piano-video-vp9=$vp9" "${extra[@]}"
+    --boot-arg "piano-video-vp9=$vp9" \
+    --boot-arg 'k27-deny-exec2=WallpaperAerials*,WallpaperVideo*,WallpaperSonoma*,WallpaperSequoia*,WallpaperDynamic*' \
+    --boot-arg piano-cpuidle=3 --boot-arg muyu-touch-irq=1 \
+    --boot-arg piano-dpu-smmu=3 --boot-arg piano-dpu-clean-skip=1 \
+    --boot-arg piano-dpu-clean-threads=2 --boot-arg native-gop-display-flip-lossless=1 \
+    "${extra[@]}"
   cp "$out/boot.img" "$out/$run.img"
   shasum -a 256 "$out/$run.img"
 done
@@ -72,7 +77,7 @@ fastboot -s "$MUYU_SERIAL" boot "$out/wifi-boot87-88.img"
 
 ## 目标端只读采集
 
-先执行 `sysctl -n kern.bootargs` 与 `sysctl -n kern.maxvnodes`，确认模式、复位秒数、data-persist=0、piano-nvram-log=0、vm_compression_limit=655360、kern.maxvnodes=32768、piano-dpu=2、piano-dpu-flip=4、piano-dpu-ubwc=2、piano-dpu-cursor=1、piano-wifi-iova=1 和其余参数。任何不符即停止。通过已有远程终端在主机留存输出，或拍照。下列循环在第二终端执行，Ctrl-C 停止。
+先执行 `sysctl -n kern.piano_bootargs`、`sysctl -n kern.bootargs` 与 `sysctl -n kern.maxvnodes`（当参数长度触发 `COMMAND_LINE_HEAD_CAP=896` 拆分时，`kern.bootargs` 会截断到 1024 字节以内，`kern.piano_bootargs` 才返回完整合并行），确认模式、复位秒数、`data-persist=0`、`piano-nvram-log=0`、`vm_compression_limit=655360`、`kern.maxvnodes=32768`、`piano-dpu=2`、`piano-dpu-flip=4`、`piano-dpu-ubwc=2`、`piano-dpu-cursor=1`、`piano-dpu-smmu=3`、`piano-dpu-clean-skip=1`、`piano-dpu-clean-threads=2`、`native-gop-display-flip-lossless=1`、`piano-cpuidle=3`、`muyu-touch-irq=1`、`k27-deny-exec2=...`、`piano-wifi-iova=1` 和其余参数。任何不符即停止。通过已有远程终端在主机留存输出，或拍照。下列循环在第二终端执行，Ctrl-C 停止。
 
 ```bash
 while true; do
