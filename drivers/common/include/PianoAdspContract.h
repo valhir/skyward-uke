@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* Muyu uses PianoAdspClient and the dedicated PMIC worker contract below.
+ * The remaining upstream PianoPower APIs describe other platforms. */
 /* The piano audio DSP (ADSP) client contract: what PianoPower offers the other native kexts that talk to the running DSP (PianoAudio's
  * adsp_apps, PianoSensors' fastrpcglink-apps-dsp and its sensor QMI client, PianoDp's USB-C port events), and the rules they keep. Include it as
  * <PianoAdspContract.h> (tooling/k27/build-native-kext.py puts package/include on every kext's include path); name
@@ -36,6 +38,28 @@ typedef struct {
     void (*state)(void *context, int up);
     void (*receive)(void *context, const uint8_t *data, uint32_t length);
 } PianoAdspClient;
+
+/* MuyuAdspCore owns GLINK and registers one boot-lifetime PMIC endpoint before
+ * starting the DSP. MuyuPower multiplexes PAN, UCSI and BATTMGR on this endpoint.
+ * Callbacks run serially on the ADSP thread without the transport lock. Only
+ * service() may use send, synchronously during that call. Zero means sent,
+ * otherwise the client retains its request for retry. No extra TX queue.
+ * deadline is absolute uptime in ms (zero means idle). Stop is bounded by
+ * the transport and continues pumping responses until pending returns zero. */
+typedef int (*PianoAdspTrySend)(void *link, const void *data, uint32_t length);
+typedef struct {
+    PianoAdspClient client;
+    void *context;
+    void (*service)(void *context, uint64_t now, PianoAdspTrySend send, void *link);
+    uint64_t (*deadline)(void *context, uint64_t now);
+    void (*fatal)(void *context);
+    int (*begin_stop)(void *context);
+    int (*pending)(void *context);
+    void (*end_stop)(void *context);
+} MuyuPmicClient;
+
+int muyu_adsp_register_pmic(const MuyuPmicClient *client);
+void muyu_adsp_wake_pmic(void);
 
 /* Registers the channel; intent_size/intent_count are the receive buffers offered to the DSP (at most 24). initiator: we open it
  * (otherwise we answer the DSP's open). Returns null when the name is taken, the slots are full or memory is short. */
@@ -121,7 +145,7 @@ typedef struct {
     void (*event)(void *context, const PianoPortEvent *event);
 } PianoPortClient;
 /* Registers a client for the rest of the boot (any time, before or after the DSP is up): its slot (>= 0), -1 all taken, -2 bad
- * arguments. Notifications that came before are not replayed; piano_port_seen tells whether any did. */
+ * arguments, -3 service not ready (retry), -5 stopping. Notifications that came before are not replayed; piano_port_seen tells whether any did. */
 int piano_port_events(const PianoPortClient *client, void *context);
 /* The port notifications PianoPower received this boot so far (0 while the DSP is not up, below level 2, or nothing was plugged). */
 uint32_t piano_port_seen(void);

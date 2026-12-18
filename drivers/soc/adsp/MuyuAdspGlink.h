@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
-#include "PmicGlinkUcsi.h"
-#include "../../../power/MuyuBattmgrClient.h"
+#include <PianoAdspContract.h>
+
+class IOService;
 
 namespace muyuadsp {
 
@@ -31,22 +32,12 @@ enum MuyuAdspStage : int32_t {
 };
 
 struct MuyuAdspConfig {
-  bool audio = false, play = false, tone = false, slotTest = false, coreAudio = false, audioSwapLR = false;
-  bool coreAudioMic = false, micTest = false;
-  uint16_t audioAtten = 0x60;
-  int32_t micAdcGain = -1, micDecGain = -1;
   uint32_t stopStep = 0;
   uint32_t qmp = 1;
   uint32_t rpmh = 1;
   uint32_t mapMode = 0;   // 0 write-combined, 1 Device-nGnRE, 2 Device-nGnRnE
   uint32_t trace = 0;
   char fwDir[80] = {};
-  uint32_t power = 0;     // 0=off, 1=read-only telemetry, 2=active charging management
-  uint32_t chargeLimit = 0;
-  uint32_t chargeCapMa = 0;
-  uint32_t currentSignMode = 0;
-  bool emergencySleep = false;
-  void *powerOwner = nullptr;
 };
 
 struct MuyuAdspSurvey {
@@ -81,17 +72,11 @@ struct MuyuAdspStatus {
 
 const char *muyu_adsp_stage_name(int stage);
 int muyu_adsp_survey(MuyuAdspSurvey *out);
-void muyu_audio_probe_amps(bool pulse);
-void muyu_adsp_start(const MuyuAdspConfig *cfg);
+// Source compatibility for the Stage 2 power client. USB no longer owns audio.
+inline void muyu_adsp_bind_audio_owner(IOService *) {}
+bool adspClientRequested();
+void muyu_adsp_start();
 void muyu_adsp_request_stop(void);
-void muyu_adsp_snapshot(MuyuAdspStatus *st, PmicGlinkSnapshot *glink);
-void muyu_adsp_battery_snapshot(muyupower::MuyuBatterySnapshot *out);
-void muyu_adsp_set_charge_limit(uint32_t pct);
-void muyu_adsp_set_charge_cap_ma(uint32_t ma);
-void muyu_adsp_set_input_suspend(bool suspend);
-void muyu_adsp_force_battery_refresh(void);
-void muyu_adsp_set_audio_atten(uint16_t atten);
-void muyu_adsp_set_audio_swap_lr(bool swapLR);
-void muyu_adsp_set_mic_gain(int adcGain, int decGain);
+void muyu_adsp_snapshot(MuyuAdspStatus *st);
 
 }  // namespace muyuadsp

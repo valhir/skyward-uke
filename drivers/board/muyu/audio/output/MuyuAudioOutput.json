@@ -14,13 +14,13 @@
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
     "com.apple.iokit.IOAudio2Family": "1.0.0",
-    "com.unixnu.driver.PianoUsbHost": "1.0.0"
+    "com.unixnu.driver.MuyuAudioBackend": "1.0.0"
   },
   "personalities": {
     "MuyuAudioOutput": {
       "CFBundleIdentifier": "com.unixnu.driver.MuyuAudioOutput",
       "IOClass": "MuyuAudioOutput",
-      "IOProviderClass": "PianoUsbHost",
+      "IOProviderClass": "MuyuAudioBackend",
       "IOMatchCategory": "MuyuAudioOutput",
       "IOProbeScore": 100
     }

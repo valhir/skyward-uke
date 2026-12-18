@@ -267,7 +267,7 @@ inline const char *errorName(uint16_t e)
 // ------------------------------------------------------------------------------------------------- the port notification
 // Owner 0x800c, opcode 0x16 in the low byte, the SVID in bits 31:16; then the port, the orientation (0 normal, 1 reverse, else none),
 // the mux state, a reserved byte, the VID and SVID (16 bits each), 8 bytes of DP (pin assignment 5:0, HPD state 6, HPD IRQ 7) or TBT
-// data, and a reserved word: 32 bytes (Linux checks that length; the first three bytes are read from any notification of 15 or more).
+// data, and a reserved word: exactly 32 bytes. Transport ACKs are handled separately.
 enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
 constexpr uint16_t kSvidDp = 0xff01, kSvidTbt = 0x8087;
 struct PortNotification {
@@ -278,17 +278,15 @@ struct PortNotification {
 inline PortNotification decodePort(const uint8_t *d, uint32_t length)
 {
   PortNotification p;
-  if (!d || length < 15 || get32(d) != kOwnerPort || (get32(d + 8) & 0xffu) != kOpPortNotify) return p;
+  if (!d || length != 32 || get32(d) != kOwnerPort || (get32(d + 8) & 0xffu) != kOpPortNotify) return p;
   p.ok = true;
   p.svid = uint16_t(get32(d + 8) >> 16);
   p.port = d[12];
   p.orientation = d[13];
   p.mux = d[14];
-  if (length >= 32) {
-    p.full = true;
-    p.vid = get16(d + 16);
-    p.dp = d[20];
-  }
+  p.full = true;
+  p.vid = get16(d + 16);
+  p.dp = d[20];
   return p;
 }
 inline const char *muxName(uint8_t m)

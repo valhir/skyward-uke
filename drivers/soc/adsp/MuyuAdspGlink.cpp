@@ -4,18 +4,10 @@
 // brings up SMEM, SMP2P, AOSS QMP load_state "adsp", RPMh lcx.lvl/lmx.lvl proxy votes, IPCC SPI 229
 // (with polling fallback), and GLINK PMIC_RTR_ADSP_APPS driven by PmicGlinkUcsi.
 #include "MuyuAdspGlink.h"
-#include "../../../../board/muyu/audio/PlaybackAmps.h"
-#include "../../../../board/muyu/audio/reach/Hardware.h"
-#include "../../../../board/muyu/audio/reach/AudioSequence.h"
-#include "../../../../board/muyu/audio/AmpBus.h"
-#include "../../../../board/muyu/audio/AudioGpr.h"
-#include "../../../../board/muyu/audio/SpeakerMix.h"
-#include "../../../../board/muyu/audio/output/AudioCapture.h"
-#include "../../../../board/muyu/audio/output/AudioPcm.h"
-#include "../../../../board/muyu/audio/output/OutputVolume.h"
-#include "../../../../board/muyu/audio/capture/CaptureHardware.h"
-#include "../../../../board/muyu/audio/capture/HardwareJobs.h"
-#include "../../../power/MuyuPowerSource.h"
+#include "MuyuAdspBoot.h"
+#include "AudioChannel.h"
+#include "PmicChannel.h"
+#include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -71,8 +63,19 @@ constexpr uint32_t kEvStop = 1u << 5;
 constexpr uint32_t kPmicIntentSize = 1024u;
 constexpr uint32_t kPmicIntentCount = 8u;
 
-MuyuAdspConfig gCfg;
+MuyuAdspConfig buildAdspConfig()
+{
+  MuyuAdspConfig cfg;
+  cfg.stopStep = adspBootArg("piano-usbhost-adsp-stop", 0);
+  cfg.qmp = adspBootArg("piano-usbhost-adsp-qmp", 1) != 0;
+  cfg.rpmh = adspBootArg("piano-usbhost-adsp-rpmh", 1) != 0;
+  cfg.mapMode = adspBootArg("piano-usbhost-adsp-map", 0);
+  if (cfg.mapMode > 2) cfg.mapMode = 0;
+  if (!PE_parse_boot_argn("piano-usbhost-adsp-fw", cfg.fwDir, sizeof cfg.fwDir)) cfg.fwDir[0] = 0;
+  return cfg;
+}
 
+MuyuAdspConfig gCfg;
 struct Window {
   IOMemoryMap *map = nullptr;
   volatile uint8_t *va = nullptr;
@@ -111,7 +114,7 @@ void say(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("PianoUsbHost: adsp: ", fmt, ap);
+  erhai_log::vlogf("MuyuAdspCore: ", fmt, ap);
   va_end(ap);
 }
 
@@ -139,7 +142,7 @@ void sleepUs(void *, uint32_t us)
 IOLock *gStateLock = nullptr;
 IOLock *gScmLock = nullptr;
 MuyuAdspStatus gStatus;
-PmicGlinkUcsi gPmic;
+PmicChannel gPmic;
 
 Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
 QcomSmem gSmem;
@@ -696,7 +699,7 @@ void serviceSmp2p()
     if (gStateLock) IOLockUnlock(gStateLock);
     say("DSP reports FATAL error");
     noteCrash();
-    if (gCfg.power > 0) muyupower::invalidatePowerSource();
+    gPmic.fatal();
   }
   if ((value & MUYU_ADSP_SMP2P_HANDOVER) && !gHandedOver) {
     gHandedOver = true;
@@ -706,310 +709,20 @@ void serviceSmp2p()
   }
 }
 
-void publishBatteryOutsideLock()
-{
-  if (!gCfg.power) return;
-  static uint32_t lastLoggedCycles = 0;
-  static bool lastValid = false;
-  static uint8_t lastLayout = 0;
-  static int64_t lastPct = -1;
-  static bool lastOnline = false;
-  static bool lastCharging = false;
-  static uint32_t lastSetDone = 0;
-  static uint32_t lastClim = 0;
-  static uint32_t lastIcl = 0;
-  static bool lastHold = false;
-  static bool lastSuspend = false;
-
-  muyupower::MuyuBatterySnapshot snap;
-  IOLockLock(gStateLock);
-  snap = gPmic.battmgr.latest;
-  IOLockUnlock(gStateLock);
-
-  if (snap.lastSetDone != lastSetDone) {
-    lastSetDone = snap.lastSetDone;
-    say("battmgr: set #%u tag=%u val=%#x res=%d ok=%u ref=%u th=%u hold=%u susp=%u "
-        "appliedClim=%u appliedIcl=%#x rawClim=%u rawIcl=%u",
-        snap.lastSetDone, snap.lastSetTag, snap.lastSetValue, snap.lastSetResult,
-        snap.policy.writesSucceeded, snap.policy.writesRefused,
-        snap.policy.thermalIndexMode ? 1u : 0u, snap.policy.holdActive ? 1u : 0u,
-        snap.policy.inputSuspended ? 1u : 0u, snap.policy.appliedChargeLimitUa,
-        snap.policy.appliedInputLimitUa, snap.rawChargeLimitUa, snap.rawInputLimitUa);
-  }
-
-  const bool milestone =
-      ((snap.cyclesDone == 1u || snap.cyclesDone == 2u) && snap.cyclesDone != lastLoggedCycles) ||
-      snap.valid != lastValid || snap.layout != lastLayout ||
-      (snap.valid && (snap.power.percent != lastPct || snap.power.online != lastOnline ||
-                      snap.power.charging != lastCharging ||
-                      snap.rawChargeLimitUa != lastClim ||
-                      snap.rawInputLimitUa != lastIcl ||
-                      snap.policy.holdActive != lastHold ||
-                      snap.policy.inputSuspended != lastSuspend));
-  if (milestone) {
-    lastLoggedCycles = snap.cyclesDone;
-    lastValid = snap.valid;
-    lastLayout = snap.layout;
-    lastPct = snap.valid ? snap.power.percent : -1;
-    lastOnline = snap.valid && snap.power.online;
-    lastCharging = snap.valid && snap.power.charging;
-    lastClim = snap.valid ? snap.rawChargeLimitUa : 0u;
-    lastIcl = snap.valid ? snap.rawInputLimitUa : 0u;
-    lastHold = snap.valid && snap.policy.holdActive;
-    lastSuspend = snap.valid && snap.policy.inputSuspended;
-    say("battmgr: cyc=%u layout=%u(assumed=%u) mask=%#llx resp=%u err=%u to=%u st=%d cap=%d "
-        "vbat=%d ibat=%d temp=%d cc=%d des=%d full=%d bcyc=%d clim=%u clmax=%d uon=%d vbus=%d "
-        "ibus=%d imax=%d icl=%u uadap=%u sign=%u/%u pv=%u",
-        snap.cyclesDone, snap.layout, snap.layoutAssumed ? 1u : 0u,
-        static_cast<unsigned long long>(snap.validMask), snap.responses, snap.errors, snap.timeouts,
-        snap.rawStatus, snap.rawCap, snap.rawVoltUv, snap.rawCurrentUa, snap.rawTemp,
-        snap.rawChargeCounter, snap.rawDesign, snap.rawFull, snap.rawCycles,
-        snap.rawChargeLimitUa, snap.rawChargeLimitMax, snap.rawUsbOnline, snap.rawUsbVoltUv,
-        snap.rawUsbCurrUa, snap.rawUsbMaxUa, snap.rawInputLimitUa, snap.rawAdapterType,
-        snap.signLocked ? 1u : 0u, snap.signChargePositive ? 1u : 0u, snap.valid ? 1u : 0u);
-  }
-  muyupower::publishPowerSource(static_cast<IOService *>(gCfg.powerOwner), snap, {gCfg.emergencySleep});
-}
-
-void logPmicEvents(uint32_t events)
-{
-  const PmicGlinkSnapshot snap = gPmic.snapshot();
-  if (events & pianoucsi::kEvReady) {
-    say("UCSI ready (v%x.%02x, %u connector(s), connected=%u provider=%u partner=%s orient=%u)",
-        snap.ucsiVersion >> 8, snap.ucsiVersion & 0xffu, gPmic.ucsi.cap.connectors, snap.ucsiConnected, snap.ucsiProvider,
-        pianoucsi::partnerTypeName(snap.ucsiPartnerType), snap.effectiveOrientation);
-  }
-  if (events & pianoucsi::kEvStatus) {
-    say("UCSI status: connected=%u provider=%u power=%s partner=%s ucsiOrient=%u panOrient=%u effective=%u",
-        snap.ucsiConnected, snap.ucsiProvider, pianoucsi::powerModeName(snap.ucsiPowerMode),
-        pianoucsi::partnerTypeName(snap.ucsiPartnerType), snap.ucsiOrientation, snap.panOrientation,
-        snap.effectiveOrientation);
-  }
-  if (events & (pianoucsi::kEvFailed | pianoucsi::kEvError)) {
-    say("UCSI notice: step=\"%s\" err=\"%s\" (lastErr %#x)", pianoucsi::stepName(gPmic.ucsi.failedStep),
-        gPmic.ucsi.failure ? gPmic.ucsi.failure : "-", gPmic.ucsi.lastError);
-  }
-}
-
-void pmicChannelState(void *, QcomGlinkChannel *, int up)
-{
-  const uint64_t now = nowMs();
-  say("channel PMIC_RTR_ADSP_APPS %s", up ? "up" : "down");
-  IOLockLock(gStateLock);
-  gPmic.onChannelState(up != 0, now);
-  gStatus.glinkIn = gGlink.rx_messages;
-  gStatus.glinkOut = gGlink.tx_messages;
-  gStatus.versionAgreed = gGlink.version_agreed;
-  gStatus.broken = gGlink.broken;
-  gStatus.unknownOpens = gGlink.unknown_opens;
-  if (up && gStatus.stage >= MuyuAdspGlink && gStatus.stage < MuyuAdspChannelUp) {
-    gStatus.stage = MuyuAdspChannelUp;
-  }
-  IOLockUnlock(gStateLock);
-  if (!up && gCfg.power > 0) muyupower::invalidatePowerSource();
-}
-
-void pmicChannelReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
-{
-  const uint64_t now = nowMs();
-  IOLockLock(gStateLock);
-  const uint32_t events = gPmic.receive(data, length, now);
-  IOLockUnlock(gStateLock);
-  if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError)) {
-    logPmicEvents(events);
-  }
-  if (events & kEvBattery) publishBatteryOutsideLock();
-}
-
-void pumpPmicSends()
-{
-  if (!gPmicChannel || !gPmicChannel->up) return;
-  for (unsigned n = 0; n < 16u; ++n) {
-    TxRequest req;
-    const uint64_t now = nowMs();
-    IOLockLock(gStateLock);
-    const bool have = gPmic.takeRequest(req, now);
-    IOLockUnlock(gStateLock);
-    if (!have) break;
-    const int rc = qcom_glink_send(&gGlink, gPmicChannel, req.data, req.length);
-    IOLockLock(gStateLock);
-    gPmic.requestSent(rc == QcomGlinkOk, now);
-    IOLockUnlock(gStateLock);
-    if (rc != QcomGlinkOk) break;
-  }
-}
-
 QcomGlinkChannel *gAudioChannel = nullptr;
 uint8_t gAudioStorage[20 * 512];
-muyuaudio::AudioGpr gAudio;
-IOLock *gAudioLock = nullptr;
-#include "MuyuPlayback.inc"
-#include "MuyuCapture.inc"
 
-void muyuAudioRunning(void *, int out, int in)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  const bool wasOut = playback.requested;
-  playback.requested = out != 0;
-  if (out && !wasOut) ++playback.playbackEpoch;
-  if (gCfg.coreAudioMic) capture.requestLocked(in != 0);
-  IOLockUnlock(gAudioLock);
-  wake(kEvSend);
-}
-
-unsigned muyuAudioPlay(void *, const int16_t *, unsigned) { return 0; }
-
-unsigned muyuAudioCapture(void *, int16_t *dst, unsigned frames)
-{
-  if (!gCfg.coreAudioMic || !gAudioLock || !dst || !frames) return 0;
-  IOLockLock(gAudioLock);
-  const unsigned n = capture.popLocked(dst, frames);
-  IOLockUnlock(gAudioLock);
-  return n;
-}
-
-void muyuAudioControl(void *, int level, int muted)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  if (level >= 0) playback.volume = level > 100 ? 100u : uint32_t(level);
-  if (muted >= 0) playback.mute = muted != 0;
-  const uint32_t gainQ15 = playback.mute ? 0u : uint32_t(erhai_output_volume_q15(int(playback.volume)));
-  const uint32_t gainLeftQ15 =
-      uint32_t(muyuaudio::muyu_channel_gain_q15(int(playback.volume), int(playback.volumeLeft), playback.mute));
-  const uint32_t gainRightQ15 =
-      uint32_t(muyuaudio::muyu_channel_gain_q15(int(playback.volume), int(playback.volumeRight), playback.mute));
-  IOLockUnlock(gAudioLock);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    owner->setProperty("PlaybackGainQ15", gainQ15, 32);
-    owner->setProperty("PlaybackGainLeftQ15", gainLeftQ15, 32);
-    owner->setProperty("PlaybackGainRightQ15", gainRightQ15, 32);
-  }
-}
-
-void muyuAudioChannelControl(void *, int left, int right)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  if (left >= 0) playback.volumeLeft = left > 100 ? 100u : uint32_t(left);
-  if (right >= 0) playback.volumeRight = right > 100 ? 100u : uint32_t(right);
-  const uint32_t gainLeftQ15 =
-      uint32_t(muyuaudio::muyu_channel_gain_q15(int(playback.volume), int(playback.volumeLeft), playback.mute));
-  const uint32_t gainRightQ15 =
-      uint32_t(muyuaudio::muyu_channel_gain_q15(int(playback.volume), int(playback.volumeRight), playback.mute));
-  IOLockUnlock(gAudioLock);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    owner->setProperty("PlaybackGainLeftQ15", gainLeftQ15, 32);
-    owner->setProperty("PlaybackGainRightQ15", gainRightQ15, 32);
-  }
-}
-
-int muyuAudioPower(void *, int sleep)
-{
-  if (!gAudioLock || !__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) || stopRequested()) return 0;
-  IOLockLock(gAudioLock);
-  playback.sleeping = sleep != 0;
-  capture.sleeping = sleep != 0;
-  if (!sleep && capture.want) ++capture.epoch;
-  const uint32_t seq = ++playback.sleepReqSeq;
-  const uint32_t capSeq = ++capture.sleepReqSeq;
-  IOLockUnlock(gAudioLock);
-  wake(kEvSend);
-  const uint64_t limitMs = sleep ? 1500ULL : 500ULL;
-  const uint64_t deadline = nowMs() + limitMs;
-  while (nowMs() < deadline && !stopRequested()) {
-    IOLockLock(gAudioLock);
-    const bool done = playback.sleepAckSeq == seq && (!capture.enabled() || capture.sleepAckSeq == capSeq);
-    IOLockUnlock(gAudioLock);
-    if (done) return 0;
-    IOSleep(10);
-  }
-  return sleep ? -1 : 0;
-}
-
-void muyuAudioInputControl(void *, int level, int muted)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  capture.controlLocked(level, muted);
-  const uint32_t curLevel = capture.level;
-  const bool curMute = capture.mute;
-  IOLockUnlock(gAudioLock);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    owner->setProperty("CaptureInputLevel", curLevel, 32);
-    owner->setProperty("CaptureInputGainQ15",
-                       uint64_t(curMute ? 0 : piano_audio_input_q15(int(curLevel))), 32);
-    owner->setProperty("CaptureInputMute", curMute ? kOSBooleanTrue : kOSBooleanFalse);
-  }
-}
-
-void muyuAudioBindOutput(void *, const PianoOutputSink *sink)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  playback.outputSink = sink ? *sink : PianoOutputSink{};
-  IOLockUnlock(gAudioLock);
-}
-
-const PianoPcmTransport kMuyuPcmTransport = {
-    "Muyu AudioReach",
-    nullptr,
-    480u * 4u,
-    480u * 2u,
-    muyuAudioRunning,
-    muyuAudioPlay,
-    muyuAudioCapture,
-    muyuAudioControl,
-    muyuAudioInputControl,
-    muyuAudioBindOutput,
-    muyuAudioChannelControl,
-    muyuAudioPower,
-};
+AudioBinding gBinding;
+const AudioClient *gClient = nullptr;  // worker only
 
 void audioState(void *, QcomGlinkChannel *, int up)
 {
-  gAudio.state(up != 0, nowMs());
-  say("audio adsp_apps %s", up ? "up" : "down");
+  if (gClient) gClient->state(up);
 }
 
 void audioReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length)
 {
-  uint32_t status = 0;
-  const uint64_t rxTime = mach_absolute_time();
-  playback.receive(data, length, rxTime);
-  capture.receive(data, length);
-  if (gAudio.receive(data, length, nowMs(), status))
-    say("audio GPR reply token=%u op=%#x status=%#x ready=%u", gAudio.token,
-        muyuaudio::AudioGpr::word(data + 20), status, unsigned(gAudio.ready));
-}
-
-void pumpAudio()
-{
-  if (!gAudio.deadline) return;
-  const uint64_t now = nowMs();
-  if (gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL) || now >= gAudio.deadline ||
-      (now >= gAudio.next && gAudio.attempts >= 20)) {
-    say("audio GPR stopped attempts=%u waiting=%u broken=%u slave=%#x",
-        gAudio.attempts, unsigned(gAudio.waiting), unsigned(gGlink.broken), gSlave);
-    gAudio.state(false, now);
-    return;
-  }
-  if (!gAudioChannel || !gAudioChannel->up || now < gAudio.next) return;
-  const uint32_t packet[] = {0x1860, 0x302, 3, 1, gAudio.token + 1, 0x01001021};
-  const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, sizeof packet);
-  if (rc == QcomGlinkAgain) {
-    gAudio.next = now + 25;
-  } else if (rc != QcomGlinkOk) {
-    say("audio GPR send failed rc=%d", rc);
-    gAudio.state(false, now);
-  } else {
-    ++gAudio.token;
-    ++gAudio.attempts;
-    gAudio.waiting = true;
-    gAudio.next = now + 800;
-    say("audio GET_SPF_STATE token=%u", gAudio.token);
-  }
+  if (gClient) gClient->receive(data, length);
 }
 
 void serviceGlink()
@@ -1022,6 +735,7 @@ void serviceGlink()
       say("GLINK: DSP RX FIFO ready (%u bytes)", size);
     }
   }
+  if (gAudioChannel && !gClient) gClient = gBinding.attach(gAudioChannel->up);
   const bool wasAgreed = gGlink.version_agreed;
   qcom_glink_poll(&gGlink);
   if (gGlink.rx.head) gLastRxHead = *gGlink.rx.head;
@@ -1032,7 +746,6 @@ void serviceGlink()
 
   const uint64_t now = nowMs();
   IOLockLock(gStateLock);
-  const uint32_t events = gPmic.tick(now);
   gStatus.glinkIn = gGlink.rx_messages;
   gStatus.glinkOut = gGlink.tx_messages;
   gStatus.versionAgreed = gGlink.version_agreed;
@@ -1042,14 +755,8 @@ void serviceGlink()
     gStatus.stage = MuyuAdspChannelUp;
   }
   IOLockUnlock(gStateLock);
-  if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError)) {
-    logPmicEvents(events);
-  }
-  if (events & kEvBattery) publishBatteryOutsideLock();
-  pumpPmicSends();
-  pumpAudio();
-  playback.tick();
-  capture.tick(!(playback.running && playback.seq.state == ArSeqWaiting));
+  gPmic.service(now);
+  if (gClient) gClient->tick();
 }
 
 void service(uint32_t bits)
@@ -1157,19 +864,16 @@ bool startGlink()
   gGlink.dynamic_intents = 1u;
   gGlink.intent_alloc = allocIntent;
   gGlink.intent_free = freeIntent;
-  const QcomGlinkClient client = {pmicChannelState, pmicChannelReceive};
-  gPmicChannel = qcom_glink_channel(&gGlink, "PMIC_RTR_ADSP_APPS", kPmicIntentSize, kPmicIntentCount, gPmicStorage,
-                                    &client, nullptr, 1);
+  gPmicChannel = gPmic.open(gGlink, kPmicIntentSize, kPmicIntentCount, gPmicStorage);
   if (!gPmicChannel) {
     failStage(MuyuAdspGlink, -12);
     return false;
   }
-  if (gCfg.audio) {
+  if (muyuAudioStandalone() || (muyuAudioMode() & 2u)) {
     const QcomGlinkClient audioClient = {audioState, audioReceive};
     gAudioChannel = qcom_glink_channel(&gGlink, "adsp_apps", 512, 20, gAudioStorage,
                                        &audioClient, nullptr, 0);
     say("audio adsp_apps %s", gAudioChannel ? "registered" : "registration failed");
-    if (gAudioChannel) gAudio.deadline = nowMs() + 15000;
   }
   gGlinkStarted = true;
   serviceGlink();
@@ -1365,69 +1069,24 @@ void adspThread(void *, wait_result_t)
   uint64_t lastLoopMs = nowMs();
   while (!stopRequested()) {
     const uint64_t now = nowMs();
-    if (now > lastLoopMs + 1500ULL) {
-      playback.adjustAfterSleep(now - lastLoopMs);
-      capture.adjustAfterSleep(now - lastLoopMs);
-    }
-    lastLoopMs = now;
-    IOLockLock(gStateLock);
     uint64_t dl = gPmic.deadline(now);
-    IOLockUnlock(gStateLock);
-    const uint64_t audioDl = playback.nextDeadline(now);
-    if (audioDl && (!dl || audioDl < dl)) dl = audioDl;
-    const uint64_t capDl = capture.nextDeadline(now);
-    if (capDl && (!dl || capDl < dl)) dl = capDl;
-    if (gAudio.deadline) {
-      const uint64_t due = gAudio.next && gAudio.next < gAudio.deadline ? gAudio.next : gAudio.deadline;
-      if (!dl || due < dl) dl = due;
-    }
+    if (gClient) dl = gClient->deadline(now, dl, now > lastLoopMs + 1500ULL ? now - lastLoopMs : 0);
+    lastLoopMs = now;
     uint32_t waitMs = 0;
     if (dl) waitMs = dl <= now ? 1u : static_cast<uint32_t>(dl - now > 1000ULL ? 1000u : dl - now);
     const uint32_t bits = waitEvents(waitMs);
     if (bits & kEvStop || stopRequested()) break;
     service(bits | (dl ? kEvGlink : 0u));
   }
-  if (capture.active() && !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) capture.requestStopFromThread();
-  if ((playback.running && gCfg.coreAudio) || capture.active()) {
-    if (playback.running && gCfg.coreAudio) playback.amps.muteOnly();
-    const uint64_t audioStopDeadline = nowMs() + 1200ULL;
-    while (((playback.running && gCfg.coreAudio) || capture.active()) && !gGlink.broken &&
-           !(gSlave & MUYU_ADSP_SMP2P_FATAL) && nowMs() < audioStopDeadline) {
-      service(kEvGlink | kEvSend);
-      if (!(playback.running && gCfg.coreAudio) && !capture.active()) break;
-      IOSleep(5);
+  if (gClient) gClient->shutdown([] { service(kEvGlink | kEvSend); });
+  if (gPmicChannel && gPmicChannel->up && !gGlink.broken && gPmic.beginStop()) {
+    const uint64_t stopDeadline = nowMs() + 500ULL;
+    while (nowMs() < stopDeadline) {
+      serviceGlink();
+      if (!gPmic.pending() || gGlink.broken) break;
+      (void)waitEvents(20u);
     }
-  }
-  if (capture.active()) capture.abortOnShutdown();
-  if (playback.running) playback.finish();
-  if (gCfg.power >= 2 && gPmicChannel && gPmicChannel->up && !gGlink.broken) {
-    IOLockLock(gStateLock);
-    bool flush = gPmic.battmgr.beginStop(nowMs());
-    const bool modClim = gPmic.battmgr.policy.modifiedChargeLimit;
-    const bool modIcl = gPmic.battmgr.policy.modifiedInputLimit;
-    IOLockUnlock(gStateLock);
-    if (flush) {
-      say("battmgr: beginStop flushing restore writes (modClim=%u modIcl=%u)",
-          modClim ? 1u : 0u, modIcl ? 1u : 0u);
-      const uint64_t stopDeadline = nowMs() + 500ULL;
-      while (nowMs() < stopDeadline) {
-        serviceGlink();
-        IOLockLock(gStateLock);
-        flush = gPmic.battmgr.hasPendingStopWork();
-        IOLockUnlock(gStateLock);
-        if (!flush || gGlink.broken) break;
-        (void)waitEvents(20u);
-      }
-      IOLockLock(gStateLock);
-      const bool pending = gPmic.battmgr.hasPendingStopWork();
-      const uint32_t ok = gPmic.battmgr.policy.writesSucceeded;
-      const uint32_t ref = gPmic.battmgr.policy.writesRefused;
-      const uint32_t appClim = gPmic.battmgr.policy.appliedChargeLimitUa;
-      const uint32_t appIcl = gPmic.battmgr.policy.appliedInputLimitUa;
-      IOLockUnlock(gStateLock);
-      say("battmgr: beginStop done (pending=%u ok=%u ref=%u appliedClim=%u appliedIcl=%#x)",
-          pending ? 1u : 0u, ok, ref, appClim, appIcl);
-    }
+    gPmic.endStop();
   }
   if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
   say("adspThread exiting (stop requested)");
@@ -1473,90 +1132,41 @@ int muyu_adsp_survey(MuyuAdspSurvey *out)
     out->slave = -1;
     return -1;
   }
-  if (!gStateLock) gStateLock = IOLockAlloc();
+  if (!gStateLock) __atomic_store_n(&gStateLock, IOLockAlloc(), __ATOMIC_RELEASE);
   surveyImpl(out);
   return 0;
 }
 
-void muyu_audio_probe_amps(bool pulse)
+bool registerAudio(const AudioClient *client)
 {
-  Window pins;
-  // SM8635 TLMM GPIO0 starts at 0x0f100000, SDA44 / SCL45.
-  if (!mapWindow(pins, 0x0f12c000, 0x2000)) {
-    say("audio I2C GPIO map failed");
-    unmapWindow(pins);
-    return;
-  }
-  muyuaudio::AmpBus bus{};
-  bus.base = reinterpret_cast<volatile uint32_t *>(pins.va);
-  muyuaudio::Survey result{};
-  Window reset[4];
-  if (pulse) {
-    for (unsigned i = 0; i < 4; ++i) {
-      const unsigned gpio = muyuaudio::kAmps[i].resetGpio;
-      if (!mapWindow(reset[i], 0x0f100000ull + gpio * 4096ull, 4096)) {
-        say("audio reset GPIO%u map failed", gpio);
-        for (auto &w : reset) unmapWindow(w);
-        unmapWindow(pins);
-        return;
-      }
-      bus.reset[i] = reinterpret_cast<volatile uint32_t *>(reset[i].va);
-    }
-  }
-  const bool idle = bus.probe(result, sleepUs, pulse);
-  for (unsigned i = 0; i < (pulse ? 6u : 2u); ++i)
-    say("audio GPIO%u ctl=%#x io=%#x restored=%#x/%#x",
-        i < 2 ? 44u + i : unsigned(muyuaudio::kAmps[i-2].resetGpio),
-        bus.ctl[i], bus.initial[i], bus.pin(i)[0], bus.pin(i)[1]);
-  if (bus.acquired) {
-    say("audio released SDA/SCL=%#x/%#x", bus.released[0], bus.released[1]);
-    if (pulse) say("audio reset high IO=%#x/%#x/%#x/%#x", bus.resetHigh[0], bus.resetHigh[1],
-                   bus.resetHigh[2], bus.resetHigh[3]);
-  } else say("audio GPIO preflight refused");
-  for (auto &w : reset) unmapWindow(w);
-  unmapWindow(pins);
-  if (!idle) {
-    say("audio I2C unavailable GPIO44/45 ctl=%#x/%#x", bus.ctl[0], bus.ctl[1]);
-    return;
-  }
-  for (unsigned i = 0; i < 4; ++i)
-    say("audio I2C %s addr=%#x %s ID=%#x", muyuaudio::kAmps[i].position,
-        unsigned(muyuaudio::kAmps[i].address), pianoaudio::i2cName(bus.errors[i]), unsigned(result.id[i]));
-  say("audio I2C responded=%#x matched=%#x", unsigned(result.responded), unsigned(result.matched));
+  if (!gBinding.publish(client)) return false;
+  wakeAudio();
+  return true;
 }
 
-void muyu_adsp_start(const MuyuAdspConfig *cfg)
+bool adspClientRequested() { return muyuAudioStandalone(); }
+void wakeAudio() { wake(kEvSend); }
+bool audioStopping() { return stopRequested(); }
+bool audioStarted() { return __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 0; }
+bool linkBroken() { return gGlink.broken; }
+bool audioUp() { return gAudioChannel && gAudioChannel->up; }
+bool pmicUp() { return gPmicChannel && gPmicChannel->up; }
+uint32_t slaveBits() { return gSlave; }
+int sendAudio(const void *data, uint32_t size)
+{
+  return qcom_glink_send(&gGlink, gAudioChannel, data, size);
+}
+
+void muyu_adsp_start()
 {
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
-  if (cfg) gCfg = *cfg;
-  gStateLock = IOLockAlloc();
+  gCfg = buildAdspConfig();
+  __atomic_store_n(&gStateLock, IOLockAlloc(), __ATOMIC_RELEASE);
   gScmLock = IOLockAlloc();
-  gAudioLock = IOLockAlloc();
-  if (!gStateLock || !gScmLock || !gAudioLock) {
+  if (!gStateLock || !gScmLock) {
     failStage(MuyuAdspMapped, -12);
     return;
-  }
-  IOLockLock(gAudioLock);
-  playback.targetAtten = gCfg.audioAtten;
-  playback.swapLR = gCfg.audioSwapLR;
-  IOLockUnlock(gAudioLock);
-  if (gCfg.micAdcGain >= 0 || gCfg.micDecGain >= 0) {
-    muyucapture::setCaptureHardwareGain(gCfg.micAdcGain, gCfg.micDecGain);
-  }
-  if (gCfg.power > 0) {
-    muyupower::BattmgrConfig pcfg;
-    pcfg.enabled = true;
-    pcfg.activeMode = gCfg.power >= 2;
-    pcfg.xmFastChargeUnlock = gCfg.power >= 2;
-    pcfg.chargeLimitPct = gCfg.chargeLimit;
-    pcfg.chargeCapMa = gCfg.chargeCapMa;
-    pcfg.currentSignMode = gCfg.currentSignMode == 1   ? muyupower::CurrentSignMode::DischargePositive
-                           : gCfg.currentSignMode == 2 ? muyupower::CurrentSignMode::ChargePositive
-                                                       : muyupower::CurrentSignMode::Auto;
-    IOLockLock(gStateLock);
-    gPmic.setPowerConfig(pcfg);
-    IOLockUnlock(gStateLock);
   }
   Sm8750ScmInit(&gScm, &gScmOps);
   gScm.budget_us = 30u * 1000u * 1000u;
@@ -1574,107 +1184,27 @@ void muyu_adsp_request_stop(void)
   wake(kEvStop);
 }
 
-void muyu_adsp_snapshot(MuyuAdspStatus *st, PmicGlinkSnapshot *glink)
+extern "C" int muyu_adsp_register_pmic(const MuyuPmicClient *client)
 {
-  if (!gStateLock) {
-    if (st) *st = MuyuAdspStatus();
-    if (glink) *glink = PmicGlinkSnapshot();
+  if (__atomic_load_n(&gStarted, __ATOMIC_ACQUIRE)) return -1;
+  return gPmic.bind(client) ? 0 : -1;
+}
+
+extern "C" void muyu_adsp_wake_pmic(void) { wake(kEvSend); }
+
+void muyu_adsp_snapshot(MuyuAdspStatus *st)
+{
+  if (!st) return;
+  if (!__atomic_load_n(&gStateLock, __ATOMIC_ACQUIRE)) {
+    *st = MuyuAdspStatus();
     return;
   }
   IOLockLock(gStateLock);
-  if (st) *st = gStatus;
-  if (glink) *glink = gPmic.snapshot();
+  *st = gStatus;
   IOLockUnlock(gStateLock);
-}
-
-void muyu_adsp_battery_snapshot(muyupower::MuyuBatterySnapshot *out)
-{
-  if (!out) return;
-  if (!gStateLock) {
-    *out = muyupower::MuyuBatterySnapshot();
-    return;
-  }
-  IOLockLock(gStateLock);
-  *out = gPmic.battmgr.latest;
-  IOLockUnlock(gStateLock);
-}
-
-void muyu_adsp_set_charge_limit(uint32_t pct)
-{
-  if (!gStateLock) return;
-  IOLockLock(gStateLock);
-  gPmic.battmgr.setChargeLimit(pct, nowMs());
-  IOLockUnlock(gStateLock);
-  wake(kEvSend);
-}
-
-void muyu_adsp_set_charge_cap_ma(uint32_t ma)
-{
-  if (!gStateLock) return;
-  IOLockLock(gStateLock);
-  gPmic.battmgr.setChargeCapMa(ma, nowMs());
-  IOLockUnlock(gStateLock);
-  wake(kEvSend);
-}
-
-void muyu_adsp_set_input_suspend(bool suspend)
-{
-  if (!gStateLock) return;
-  IOLockLock(gStateLock);
-  gPmic.battmgr.setInputSuspend(suspend, nowMs());
-  IOLockUnlock(gStateLock);
-  wake(kEvSend);
-}
-
-void muyu_adsp_force_battery_refresh(void)
-{
-  if (!gStateLock) return;
-  IOLockLock(gStateLock);
-  gPmic.battmgr.forceRefresh(nowMs());
-  IOLockUnlock(gStateLock);
-  wake(kEvSend);
-}
-
-void muyu_adsp_set_audio_atten(uint16_t atten)
-{
-  const uint16_t clamped = muyuaudio::muyu_clamp_atten(atten);
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  playback.targetAtten = clamped;
-  playback.attenDirty = true;
-  IOLockUnlock(gAudioLock);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    owner->setProperty("PlaybackAudioAtten", uint64_t(clamped), 32);
-  }
-  wake(kEvSend);
-}
-
-void muyu_adsp_set_audio_swap_lr(bool swapLR)
-{
-  if (!gAudioLock) return;
-  IOLockLock(gAudioLock);
-  playback.swapLR = swapLR;
-  IOLockUnlock(gAudioLock);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    owner->setProperty("PlaybackSwapLR", swapLR ? kOSBooleanTrue : kOSBooleanFalse);
-  }
-}
-
-void muyu_adsp_set_mic_gain(int adcGain, int decGain)
-{
-  muyucapture::setCaptureHardwareGain(adcGain, decGain);
-  if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-    if (adcGain >= 0) owner->setProperty("CaptureAdcGain", uint64_t(adcGain > 31 ? 31 : adcGain), 32);
-    if (decGain >= 0) owner->setProperty("CaptureDecimatorGainDb", uint64_t(decGain > 84 ? 84 : decGain), 32);
-  }
 }
 
 }  // namespace muyuadsp
-
-extern "C" const PianoPcmTransport *muyu_audio_pcm_transport(void)
-{
-  return &muyuadsp::kMuyuPcmTransport;
-}
 
 extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts)
 {

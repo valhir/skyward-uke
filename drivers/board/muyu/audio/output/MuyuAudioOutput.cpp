@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Publish built-in Speaker and Mic IOAudio2Device instances when PianoUsbHost marks
+// Publish built-in Speaker and Mic IOAudio2Device instances when MuyuAudioBackend marks
 // PlaybackTransportReady / CaptureTransportReady, and handle sleep/wake via PianoPowerContract + AudioPower.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>

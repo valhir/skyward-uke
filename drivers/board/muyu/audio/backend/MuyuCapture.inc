@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Full-duplex AudioReach capture pipeline and WCD9395 mic self-test on upper PCM half.
 
-static void wakeCaptureJob() { wake(kEvSend); }
+static void wakeCaptureJob() { wakeAudio(); }
 
 struct Capture {
   static constexpr unsigned kChannels = 2u;
@@ -48,13 +48,13 @@ struct Capture {
   bool needsStartLocked() const { return want && (!attempted || openedEpoch != epoch); }
 
   void setPropStr(const char *k, const char *v) {
-    if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) owner->setProperty(k, v);
+    if (auto *owner = audioOwner()) owner->setProperty(k, v);
   }
   void setPropU32(const char *k, uint64_t v) {
-    if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) owner->setProperty(k, v, 32);
+    if (auto *owner = audioOwner()) owner->setProperty(k, v, 32);
   }
   void setPropU64(const char *k, uint64_t v) {
-    if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) owner->setProperty(k, v, 64);
+    if (auto *owner = audioOwner()) owner->setProperty(k, v, 64);
   }
 
   void setPhase(Phase p, const char *label) {
@@ -131,7 +131,7 @@ struct Capture {
     } else if (phase == HardwareOn || phase == HardwareOff) {
       const uint64_t poll = now + 20ULL;
       if (!dl || poll < dl) dl = poll;
-    } else if (phase == Idle && !stopRequested() && usable()) {
+    } else if (phase == Idle && !audioStopping() && usable()) {
       bool wantStart = false;
       if (gAudioLock) {
         IOLockLock(gAudioLock);
@@ -171,7 +171,7 @@ struct Capture {
     if (gAudioLock) {
       IOLockLock(gAudioLock);
       frames = rd = wr = 0;
-      if (wantRecovery && !disabled && !dspLost && want && epoch == openedEpoch && !sleeping && !stopRequested()) {
+      if (wantRecovery && !disabled && !dspLost && want && epoch == openedEpoch && !sleeping && !audioStopping()) {
         wantRecovery = false;
         ++midStreamRestarts;
         attempted = false;
@@ -189,14 +189,14 @@ struct Capture {
   bool stillWanted() {
     if (!gAudioLock) return false;
     IOLockLock(gAudioLock);
-    const bool keep = want && epoch == openedEpoch && !sleeping && !stopRequested();
+    const bool keep = want && epoch == openedEpoch && !sleeping && !audioStopping();
     IOLockUnlock(gAudioLock);
     return keep && !disabled;
   }
 
   bool sendPending(uint64_t now) {
     if (!bytes) return true;
-    const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+    const int rc = sendAudio(packet, bytes);
     if (rc == QcomGlinkOk) {
       const bool wasData = pendingIsData;
       bytes = 0;
@@ -221,7 +221,7 @@ struct Capture {
 
   void sendStep(ArSeq &s, uint64_t now, bool allow) {
     if (s.state == ArSeqWaiting && now >= deadline) ar_seq_timeout(&s);
-    if (!allow || bytes || !gAudioChannel || !gAudioChannel->up) return;
+    if (!allow || bytes || !audioUp()) return;
     const unsigned sz = ar_seq_next(&s, packet, sizeof(packet));
     if (sz) {
       pendingIsData = false;
@@ -425,7 +425,7 @@ struct Capture {
 
   void runMicTest(uint64_t now) {
     if (!gCfg.micTest || micTestDone) return;
-    if (!micTestArmed && gAudio.ready && !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (!micTestArmed && gAudio.ready && !linkBroken() && !(slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       micTestArmed = true;
       micTestStartAt = now + 5000ULL;
       say("muyu mic-test: SPF ready, starting capture in 5s");
@@ -469,13 +469,10 @@ struct Capture {
     if (gAudio.ready) wasReady = true;
     const uint64_t now = nowMs();
 
-    if (gCfg.coreAudioMic && !readyPublished && gAudio.ready && !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (gCfg.coreAudioMic && !readyPublished && gAudio.ready && !linkBroken() && !(slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       readyPublished = true;
       if (hardwareAvailable) {
-        if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
-          owner->setProperty("CaptureTransportReady", kOSBooleanTrue);
-          owner->messageClients(kIOMessageServicePropertyChange);
-        }
+        audioReady(2u);
         say("audio CoreAudio capture transport ready");
       }
     }
@@ -491,7 +488,7 @@ struct Capture {
       IOLockUnlock(gAudioLock);
     }
 
-    if ((wasReady && !gAudio.ready) || gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if ((wasReady && !gAudio.ready) || linkBroken() || (slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       if (phase != Idle && !dspLost) disconnect(true);
     }
 
@@ -501,7 +498,7 @@ struct Capture {
         sleepAckSeq = reqSleepSeq;
         IOLockUnlock(gAudioLock);
       }
-      if (!isSleeping && !stopRequested() && usable()) begin();
+      if (!isSleeping && !audioStopping() && usable()) begin();
       return;
     }
 
@@ -525,7 +522,7 @@ struct Capture {
         }
         return;
       case HardwareOn: {
-        void *const owner = gCfg.powerOwner;
+        void *const owner = audioOwner();
         if (!stillWanted() && !muyucapture::hasHardwareAction(muyucapture::captureHardwareOn)) {
           closeClocks();
           return;
@@ -546,7 +543,7 @@ struct Capture {
         runGraph(now, allowCommand);
         return;
       case HardwareOff: {
-        void *const owner = gCfg.powerOwner;
+        void *const owner = audioOwner();
         const int rc = muyucapture::runHardwareAction(muyucapture::captureHardwareOff, owner);
         if (rc != ArLocalPending) {
           setPropU32("CaptureHardwareOffResult", uint32_t(rc));
@@ -592,7 +589,7 @@ struct Capture {
     due = 0;
     if (phase == Graph) ar_seq_abort(&graph, ArSeqErrDspDown, 1);
     muyucapture::cancelHardwareJobs();
-    (void)muyucapture::captureHardwareOff(gCfg.powerOwner);
+    (void)muyucapture::captureHardwareOff(audioOwner());
     if (phase == ClockUp || phase == ClockDown || phase == HardwareOn || phase == HardwareOff) {
       ar_seq_abort(&clocks, ArSeqErrDspDown, 1);
     }

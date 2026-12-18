@@ -72,7 +72,7 @@ struct Playback {
     running = false;
     if (gCfg.coreAudio) {
       if (seq.state == ArSeqDown && !seq.error && !seq.undo_errors) ++stops;
-      if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
+      if (auto *owner = audioOwner()) {
         owner->setProperty("PlaybackGraphStops", stops, 32);
         owner->setProperty("PlaybackLastReturnedPeriods", pcm.returned, 32);
         owner->setProperty("PlaybackLastMaxReturnUs", maxReturnUs, 64);
@@ -101,7 +101,7 @@ struct Playback {
       isSleeping = sleeping;
       const uint32_t curEpoch = playbackEpoch;
       pendingStart = requested && coreReady && !isSleeping && !speakerFailed &&
-                     !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL) &&
+                     !linkBroken() && !(slaveBits() & MUYU_ADSP_SMP2P_FATAL) &&
                      failedEpoch != curEpoch;
       IOLockUnlock(gAudioLock);
     }
@@ -352,15 +352,14 @@ struct Playback {
     }
     say("audio CoreAudio transport ready matched=%#x atten=%#x swap=%u",
         unsigned(probed.matched), unsigned(attenProp), unsigned(swapProp));
-    if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
+    if (auto *owner = audioOwner()) {
       owner->setProperty("PlaybackGainQ15", gainQ15, 32);
       owner->setProperty("PlaybackGainLeftQ15", gainLeftQ15, 32);
       owner->setProperty("PlaybackGainRightQ15", gainRightQ15, 32);
       owner->setProperty("PlaybackAudioAtten", attenProp, 32);
       owner->setProperty("PlaybackSwapLR", swapProp ? kOSBooleanTrue : kOSBooleanFalse);
-      owner->setProperty("PlaybackTransportReady", kOSBooleanTrue);
-      owner->messageClients(kIOMessageServicePropertyChange);
     }
+    audioReady(1u);
   }
 
   bool beginCore(uint32_t epoch, const PianoOutputSink &sink, uint16_t atten) {
@@ -413,7 +412,7 @@ struct Playback {
 
   bool sendPending(uint64_t now) {
     if (!bytes) return true;
-    const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+    const int rc = sendAudio(packet, bytes);
     if (rc == QcomGlinkOk) {
       bytes = 0;
       return true;
@@ -444,11 +443,11 @@ struct Playback {
       IOLockUnlock(gAudioLock);
     }
     const uint64_t nowCheck = nowMs();
-    if (!coreReady && coreProbeAttempts < 30u && nowCheck >= coreProbeNextMs && !isSleeping && !stopRequested() &&
-        gAudio.ready && !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (!coreReady && coreProbeAttempts < 30u && nowCheck >= coreProbeNextMs && !isSleeping && !audioStopping() &&
+        gAudio.ready && !linkBroken() && !(slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       probeCoreReady();
     }
-    if (!coreReady || stopRequested()) {
+    if (!coreReady || audioStopping()) {
       if (running) {
         if (streaming ||
             (seq.state != ArSeqUnwinding && !(seq.state == ArSeqWaiting && seq.pending_undo) &&
@@ -456,7 +455,7 @@ struct Playback {
           abortGraph(ArSeqErrAbort, 0);
         }
       } else {
-        if (req && !stopRequested() && coreProbeAttempts >= 5u && failedEpoch != curEpoch) {
+        if (req && !audioStopping() && coreProbeAttempts >= 5u && failedEpoch != curEpoch) {
           failedEpoch = curEpoch;
           if (sink.stopped) sink.stopped(sink.context, 1);
         }
@@ -483,7 +482,7 @@ struct Playback {
         IOLockUnlock(gAudioLock);
       }
       if (!req || failedEpoch == curEpoch) return;
-      if (speakerFailed || gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+      if (speakerFailed || linkBroken() || (slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
         failedEpoch = curEpoch;
         if (sink.stopped) sink.stopped(sink.context, 1);
         return;
@@ -492,16 +491,16 @@ struct Playback {
     }
 
     const uint64_t now = nowMs();
-    const bool activeReq = req && openedEpoch == curEpoch && !isSleeping && !stopRequested();
+    const bool activeReq = req && openedEpoch == curEpoch && !isSleeping && !audioStopping();
     due = bytes ? now + 1 : now + 20;
     if (reqAttenDirty && amps.configured && reqAtten != appliedAtten && amps.setAtten(reqAtten)) {
       appliedAtten = reqAtten;
-      if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
+      if (auto *owner = audioOwner()) {
         owner->setProperty("PlaybackAudioAtten", uint64_t(appliedAtten), 32);
       }
       say("play CoreAudio atten updated %#x", unsigned(appliedAtten));
     }
-    if (!gAudio.ready || gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (!gAudio.ready || linkBroken() || (slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       abortGraph(ArSeqErrDspDown, 1);
     } else if (bad) {
       bad = false;
@@ -534,7 +533,7 @@ struct Playback {
           streaming = true;
           health = now + 1000;
           ++starts;
-          if (auto *owner = static_cast<IOService *>(gCfg.powerOwner)) {
+          if (auto *owner = audioOwner()) {
             owner->setProperty("PlaybackGraphStarts", starts, 32);
           }
           say("play CoreAudio graph running handle=%#x starts=%u", seq.handle, starts);
@@ -553,7 +552,7 @@ struct Playback {
             PianoOutputSink curSink = sink;
             if (gAudioLock) {
               IOLockLock(gAudioLock);
-              active = requested && !sleeping && !stopRequested() && openedEpoch == playbackEpoch;
+              active = requested && !sleeping && !audioStopping() && openedEpoch == playbackEpoch;
               curSink = outputSink;
               IOLockUnlock(gAudioLock);
             }
@@ -586,7 +585,7 @@ struct Playback {
           ar_seq_abort(&seq, ArSeqErrBuild, 0);
           break;
         }
-        const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+        const int rc = sendAudio(packet, bytes);
         if (rc == QcomGlinkOk) bytes = 0;
         else if (rc == QcomGlinkAgain) {
           due = now + 1;
@@ -629,7 +628,7 @@ struct Playback {
           failedEpoch = openedEpoch;
           if (sink.stopped) sink.stopped(sink.context, 1);
         }
-      } else if (req && openedEpoch == curEpoch && !isSleeping && !stopRequested()) {
+      } else if (req && openedEpoch == curEpoch && !isSleeping && !audioStopping()) {
         if (!speakerFailed && midStreamRestarts < 3u) {
           ++midStreamRestarts;
           say("play CoreAudio mid-stream recovery attempt=%u", midStreamRestarts);
@@ -648,9 +647,9 @@ struct Playback {
       tickCore();
       return;
     }
-    if (!gCfg.play || stopRequested()) return;
-    if (!started && gAudio.ready && gPmicChannel && gPmicChannel->up &&
-        !gGlink.broken && !(gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (!gCfg.play || audioStopping()) return;
+    if (!started && gAudio.ready && pmicUp() &&
+        !linkBroken() && !(slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       if (gCfg.slotTest) {
         const uint64_t now = nowMs();
         if (!slotTestStartAt) {
@@ -664,7 +663,7 @@ struct Playback {
     if (!running) return;
     const uint64_t now = nowMs();
     due = now + 3;
-    if (!gAudio.ready || gGlink.broken || (gSlave & MUYU_ADSP_SMP2P_FATAL)) {
+    if (!gAudio.ready || linkBroken() || (slaveBits() & MUYU_ADSP_SMP2P_FATAL)) {
       bad = true;
       finish();
       return;
@@ -742,7 +741,7 @@ struct Playback {
       if (gCfg.slotTest) {
         bool sendAgain = false;
         if (bytes) {
-          const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+          const int rc = sendAudio(packet, bytes);
           if (rc == QcomGlinkOk) {
             bytes = 0;
             due = now + 1;
@@ -764,7 +763,7 @@ struct Playback {
             off();
             break;
           }
-          const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+          const int rc = sendAudio(packet, bytes);
           if (rc == QcomGlinkOk) {
             bytes = 0;
             due = now + 1;
@@ -788,7 +787,7 @@ struct Playback {
       }
     }
     if (bytes) {
-      const int rc = qcom_glink_send(&gGlink, gAudioChannel, packet, bytes);
+      const int rc = sendAudio(packet, bytes);
       if (rc == QcomGlinkOk) {
         bytes = 0;
         due = now + 1;

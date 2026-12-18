@@ -254,6 +254,14 @@ class Client {
     return true;
   }
 
+  bool requestStatus()
+  {
+    if (phase != Phase::ready || busy() || userQueued) return false;
+    userControl = kGetConnectorStatus | connectorNumber(kConnector);
+    userQueued = true;
+    return true;
+  }
+
   bool busy() const { return kind != Kind::none || wire != Wire::idle || outboxFull; }
   Step currentStep() const { return step; }
 
@@ -619,6 +627,10 @@ class Client {
       case Step::user:
         step = Step::none;
         userResult = resultError ? 1 : resultNotSupported ? 2 : 0;
+        if (!userResult && userCommand == kGetConnectorStatus && messageBytes >= 9) {
+          status = decodeStatus(messageIn, messageBytes, version);
+          events |= kEvStatus;
+        }
         events |= kEvUserDone;
         pump(now);
         return;

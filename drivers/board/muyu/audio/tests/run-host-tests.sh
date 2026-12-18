@@ -55,3 +55,7 @@ fi
   -o "$TMP_DIR/audio_host"
 
 "$TMP_DIR/audio_host"
+
+"$CXX" "${CXXFLAGS[@]}" -I"$ROOT/drivers/soc/adsp" \
+  "$AUDIO_DIR/tests/audio_binding.cpp" -o "$TMP_DIR/audio_binding"
+"$TMP_DIR/audio_binding"

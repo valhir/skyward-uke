@@ -10,13 +10,13 @@ Quad-speaker (`4x AW88261`) + dual-mic (`WCD9395` SoundWire TX) AudioReach + Cor
     - `SpeakerMix.h`
     - `capture/board-header.py`, `capture/SoundWire.{h,cpp}`, `capture/Wcd9395.h`
     - `capture/CaptureHardware.{h,cpp}`, `capture/HardwareJobs.{h,cpp}`
-    - `drivers/soc/usb/host/adsp/MuyuCapture.inc`
+    - `backend/MuyuCapture.inc`, `backend/MuyuAudioBackend.cpp` (extracted from local MuyuAdspGlink.cpp and PianoUsbHost.cpp), `backend/MuyuAudioBackend.json`, `tests/audio_binding.cpp`
     - `output/MuyuAudioOutput.cpp`, `output/MuyuAudioOutput.json`
     - `tests/run-host-tests.sh`, `tests/audio_host.cpp` (reuses `Soc`/`CHECK` test style from `UniXNU-piano`)
   - `BSD-3-Clause`:
     - `MuyuAudio.h`, `AmpBus.h`, `PlaybackAmps.h`, `AudioGpr.h`
     - `reach/MuyuReachBoard.h`
-    - `drivers/soc/usb/host/adsp/MuyuPlayback.inc`
+    - `backend/MuyuPlayback.inc`
     - `tools/muyu-audio-acf.py`
   - `GPL-2.0-only`:
     - `capture/Wcd9395.cpp` (register sequence and programming order derived from Linux WCD9395 / SoundWire codec driver)
