@@ -118,6 +118,17 @@ def refresh_fakeroot_headers():
                 dst.chmod(0o444)
 
 
+def ensure_platform_patch(root, patch):
+    args = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(patch)]
+    if subprocess.run([*args, '--dry-run', '--reverse'], cwd=root, capture_output=True).returncode == 0:
+        return False
+    # Refuse partial edits to unrecognized sources. tools/build invalidates
+    # the staged checkout on any change to the platform patch set.
+    run(*args, '--dry-run', cwd=root)
+    run(*args, cwd=root)
+    return True
+
+
 def compile_platform_object(name, source, obj_name='native-obj'):
     tree = X / 'build/xnu' / obj_name / 'DEVELOPMENT_ARM64_BCM2837'
     record = json.JSONDecoder().raw_decode((tree / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text())[0]
@@ -125,7 +136,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     if name == 'ArmCpu':
         for patch_name in ('armcpu-spi-counts.patch', 'armcpu-cliffs-arch-irq.patch'):
             patch_path = PROJECT / 'kernel/patches/xnu-12377.121.6/platform' / patch_name
-            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', patch_path, cwd=source.parent)
+            ensure_platform_patch(source.parent, patch_path)
     out = X / 'native-kexts' / name
     out.mkdir(parents=True, exist_ok=True)
     destination = out / (source.stem + '.o')
@@ -162,10 +173,7 @@ def build_kernel(incremental=False):
         shutil.copytree(WORK / 'k27/iig', obj, copy_function=shutil.copy)
     platform = X / 'un/build/platform-12377-arm64e'
     options = PROJECT / 'kernel/patches/xnu-12377.121.6/platform/armdt-options.patch'
-    applied = subprocess.run(['patch', '--dry-run', '--reverse', '--force', '--batch', '--fuzz=0', '-p1', '-i', str(options)],
-                             cwd=X / 'un', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if applied.returncode:
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', options, cwd=X / 'un')
+    if ensure_platform_patch(X / 'un', options):
         for stale in (platform / 'ArmDTPlatform').rglob('*.a'):
             stale.unlink()
         for stale in (X / 'un').rglob('*.o'):

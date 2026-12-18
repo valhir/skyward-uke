@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline RXDMA hardware register snapshot, ring-map, pool-ownership, and TP-writeback analyzer.
 
 Usage:

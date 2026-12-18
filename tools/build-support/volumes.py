@@ -31,7 +31,8 @@ def _image_tools_digest(tools):
     files = ['image/apfs_vm.py', 'image/packed_ramdisk.py']
     if sys.platform == 'darwin':
         files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
-    files += ['image/' + p for name in ('apfsprogs', 'linux-apfs-rw') for p in tools[name].get('patches', [])]
+    else:
+        files += ['image/' + p for name in ('apfsprogs', 'linux-apfs-rw') for p in tools[name].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (REPO / rel).read_bytes() + b'\0')
     return state.hexdigest()
@@ -39,8 +40,7 @@ def _image_tools_digest(tools):
 
 def root_cache_key(root_identity, tools):
     state = hashlib.sha256(root_identity.encode() + b'\0' + _image_tools_digest(tools).encode() + b'\0')
-    if sys.platform == 'darwin':
-        state.update((IMAGE / 'assemble_root.py').read_bytes() + b'\0')
+    state.update((IMAGE / 'assemble_root.py').read_bytes() + b'\0')
     state.update((IMAGE / 'build_volumes.py').read_bytes() + b'\0')
     state.update((REPO / 'tools/build-support/volumes.py').read_bytes())
     return state.hexdigest()
@@ -58,6 +58,7 @@ def data_cache_key(data_digest, size_mib, os_sha256, tools):
         'tools': _image_tools_digest(tools),
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    state.update((IMAGE / 'build_volumes.py').read_bytes())
     state.update((IMAGE / 'bringup/offline-services.sh').read_bytes())
     return state.hexdigest()
 
@@ -204,61 +205,62 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None):
         command += list(extra_args)
         subprocess.run(command, check=True, env=env)
 
-    # 1. System root image (root.img + root.json)
-    if not all((work / name).is_file() for name in ('root.img', 'root.json')):
-        restored_root = False
-        if root_identity:
-            rkey = root_cache_key(root_identity, tools)
-            if pc['restore_tree'](cache_root, 'root', rkey,
-                                  [('root.img', work / 'root.img'), ('root.json', work / 'root.json')],
-                                  hardlink_items=('root.img',), sparse_items=('root.img',), private=True) is not None:
-                restored_root = True
-        if not restored_root:
-            ensure_apple({'OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS'})
-            if not (work / 'systemos.img').is_file():
-                run_volume('SystemOS')
-            subprocess.run([sys.executable, IMAGE / 'assemble_root.py', images['OS'], work / 'systemos.img', work],
-                           check=True, env=env)
-            if root_identity:
-                pc['store_tree'](cache_root, 'root', root_cache_key(root_identity, tools),
-                                 [('root.img', work / 'root.img'), ('root.json', work / 'root.json')],
-                                 hardlink_items=('root.img',), sparse_items=('root.img',), private=True)
+    # Include external overlay content as well as the recipe. Never rewrite
+    # hard-linked cache entries in place, even after an interrupted build.
+    settings = tomllib.loads(recipe.read_text()) if recipe else {}
+    inputs_hash = hashlib.sha256(recipe.read_bytes() if recipe else b'')
+    for item in settings.get('file', []):
+        if 'link' in item:
+            continue
+        with (recipe.parent / item['source']).open('rb') as stream:
+            inputs_hash.update(str(os.fstat(stream.fileno()).st_mode & 0o777).encode() + b'\0')
+            inputs_hash.update(hashlib.file_digest(stream, 'sha256').digest())
+    recipe_id = inputs_hash.hexdigest()
 
-    # 2. Data volume (data.img + scratch-data.img)
+    def identity(*parts):
+        return hashlib.sha256(json.dumps([recipe_id, *parts], sort_keys=True).encode()).hexdigest()
+
+    def materialize(kind, key, names, create):
+        stamp = work / f'{kind}.inputs.sha256'
+        files = [(name, work / name) for name in names]
+        if stamp.is_file() and stamp.read_text() == key and all(p.is_file() for _, p in files):
+            return
+        stamp.unlink(missing_ok=True)
+        for _, path in files:
+            path.unlink(missing_ok=True)
+        options = dict(hardlink_items=tuple(n for n in names if n.endswith('.img')),
+                       sparse_items=(names[0],), private=True)
+        if pc['restore_tree'](cache_root, kind, key, files, **options) is None:
+            create()
+            pc['store_tree'](cache_root, kind, key, files, **options)
+        stamp.write_text(key)
+
+    def create_root():
+        ensure_apple({'OS', 'Cryptex1,SystemOS', 'Cryptex1,AppOS'})
+        (work / 'systemos.img').unlink(missing_ok=True)
+        run_volume('SystemOS')
+        subprocess.run([sys.executable, IMAGE / 'assemble_root.py', images['OS'], work / 'systemos.img', work],
+                       check=True, env=env)
+
+    rkey = root_cache_key(identity(root_identity, version, apple_digests), tools)
+    materialize('root', rkey, ('root.img', 'root.json'), create_root)
     mib = size(work / 'root.img') if callable(size) else size
-    if (work / 'data.img').is_file() and (work / 'data.img').stat().st_size != mib << 20:
-        for stale in ('data.img', 'scratch-data.img'):
-            (work / stale).unlink(missing_ok=True)
-    if not all((work / name).is_file() for name in ('data.img', 'scratch-data.img')):
-        dkey = data_cache_key(digests['Data'], mib, os_sha256, tools) if digests and 'Data' in digests else None
-        restored_data = (dkey is not None and pc['restore_tree'](
-            cache_root, 'data', dkey,
-            [('data.img', work / 'data.img'), ('scratch-data.img', work / 'scratch-data.img')],
-            hardlink_items=('data.img', 'scratch-data.img'), sparse_items=('data.img',), private=True) is not None)
-        if not restored_data:
-            ensure_apple({'OS'})
-            run_volume('Data', ['--size-mib', str(mib)])
-            if dkey is not None:
-                pc['store_tree'](
-                    cache_root, 'data', dkey,
-                    [('data.img', work / 'data.img'), ('scratch-data.img', work / 'scratch-data.img')],
-                    hardlink_items=('data.img', 'scratch-data.img'), sparse_items=('data.img',), private=True)
 
-    # 3. Project volume (project.img + scratch-project.img)
-    has_project = bool(recipe and tomllib.loads(recipe.read_text()).get('project_mounts'))
-    if has_project and not all((work / name).is_file() for name in ('project.img', 'scratch-project.img')):
-        pkey = project_cache_key(digests['Project'], tools) if digests and 'Project' in digests else None
-        restored_project = (pkey is not None and pc['restore_tree'](
-            cache_root, 'project', pkey,
-            [('project.img', work / 'project.img'), ('scratch-project.img', work / 'scratch-project.img')],
-            hardlink_items=('project.img', 'scratch-project.img'), sparse_items=('project.img',), private=True) is not None)
-        if not restored_project:
-            run_volume('Project')
-            if pkey is not None:
-                pc['store_tree'](
-                    cache_root, 'project', pkey,
-                    [('project.img', work / 'project.img'), ('scratch-project.img', work / 'scratch-project.img')],
-                    hardlink_items=('project.img', 'scratch-project.img'), sparse_items=('project.img',), private=True)
+    def create_data():
+        ensure_apple({'OS'})
+        run_volume('Data', ['--size-mib', str(mib)])
+
+    if (work / 'data.img').is_file() and (work / 'data.img').stat().st_size != mib << 20:
+        (work / 'data.inputs.sha256').unlink(missing_ok=True)
+    dkey = data_cache_key(identity((digests or {}).get('Data')), mib, os_sha256, tools)
+    materialize('data', dkey, ('data.img', 'scratch-data.img'), create_data)
+    project_files = ('project.img', 'scratch-project.img')
+    if settings.get('project_mounts'):
+        pkey = project_cache_key(identity((digests or {}).get('Project')), tools)
+        materialize('project', pkey, project_files, lambda: run_volume('Project'))
+    else:
+        for stale in (*project_files, 'project.inputs.sha256'):
+            (work / stale).unlink(missing_ok=True)
 
     # The Apple trust cache is cut from the pinned members: a new pin or tool change makes it again.
     stamp = work / 'apple.trustcache.sha256'

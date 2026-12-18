@@ -26,7 +26,7 @@ import tomllib
 import zlib
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_BOARD = REPO / 'boards/erhai/board.toml'
+DEFAULT_BOARD = REPO / 'boards/muyu/board.toml'
 DEFAULT_AVBTOOL = REPO / 'tools/build-support/avbtool.py'
 
 PAGE = 4096
@@ -39,7 +39,7 @@ STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
 SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
-SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), *range(0x66, 0x70), *range(0x72, 0x76), 0x7C}
 
 # struct stage0_meta after the 16-byte magic (256 bytes total -> 272 with magic):
 #   Q   stage0_offset
@@ -159,10 +159,17 @@ def load_board_config(board_path, gop_path=None):
          f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reserved SDAM bytes')
     need(not (sdam_stage_offset < sdam_offset + 8 and sdam_offset < sdam_stage_offset + 2),
          f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
-    poll_off = raw.get('sleep', {}).get('sdam_poll_offset')
-    if poll_off is not None:
-        need(not (sdam_stage_offset < poll_off + 8 and poll_off < sdam_stage_offset + 2),
-             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps sleep forensics {poll_off:#x}..{poll_off + 7:#x}')
+    for label, offset, size in (
+        ('sleep forensics', raw.get('sleep', {}).get('sdam_poll_offset'), 8),
+        ('USB trace', raw.get('usb', {}).get('host', {}).get('trace_sdam_offset'), 4),
+    ):
+        if offset is None:
+            continue
+        need(type(offset) is int and 0x40 <= offset <= 0x80 - size,
+             f'{board_path}: invalid {label} SDAM2 offset')
+        for name, start, length in (('mailbox', sdam_offset, 8), ('stage', sdam_stage_offset, 2)):
+            need(offset + size <= start or start + length <= offset,
+                 f'{board_path}: boot {name} overlaps {label} at {offset:#x}')
     rtc_off = raw.get('rtc', {}).get('sdam_offset')
     if rtc_off is not None:
         need(not (sdam_stage_offset < rtc_off + 4 and rtc_off < sdam_stage_offset + 2),
@@ -171,6 +178,16 @@ def load_board_config(board_path, gop_path=None):
     if reboot_off is not None:
         need(not (sdam_stage_offset <= reboot_off < sdam_stage_offset + 2),
              f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reboot_reason {reboot_off:#x}')
+    intervals = [('mailbox', sdam_offset, 8), ('stage', sdam_stage_offset, 2)]
+    for label, offset, size in (('sleep forensics', raw.get('sleep', {}).get('sdam_poll_offset'), 8),
+                                ('USB trace', raw.get('usb', {}).get('host', {}).get('trace_sdam_offset'), 4),
+                                ('RTC', rtc_off, 4), ('reboot reason', reboot_off, 1)):
+        if offset is not None:
+            intervals.append((label, offset, size))
+    for i, (left_name, left, left_size) in enumerate(intervals):
+        for right_name, right, right_size in intervals[i + 1:]:
+            need(left + left_size <= right or right + right_size <= left,
+                 f'{board_path}: {left_name} SDAM range overlaps {right_name}')
     sdam_of_suffix = pick('sdam_of_suffix')
     need(isinstance(sdam_of_suffix, str) and sdam_of_suffix and not sdam_of_suffix.startswith('/')
          and not any(c.isspace() for c in sdam_of_suffix),

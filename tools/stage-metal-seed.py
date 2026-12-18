@@ -60,6 +60,16 @@ def trust_bundle(hashes, original: bytes) -> bytes:
     return struct.pack(f'<{len(modules) + 1}I', len(modules), *offsets) + b''.join(modules)
 
 
+def cleanup(*cmd):
+    pending = sys.exc_info()[1]
+    try:
+        run(*cmd, stdout=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError) as error:
+        if pending is None:
+            raise
+        pending.add_note(f'Cleanup failed: {error}')
+
+
 def run(*cmd, **kw):
     return subprocess.run([str(c) for c in cmd], check=True, **kw)
 
@@ -182,9 +192,9 @@ def main():
                     os.chmod(dest_file, 0o755 if os.access(src, os.X_OK) else 0o644)
                     subprocess.run(['xattr', '-c', str(dest_file)], check=False)
             finally:
-                run('diskutil', 'unmount', mount, stdout=subprocess.DEVNULL)
+                cleanup('diskutil', 'unmount', mount)
         finally:
-            run('hdiutil', 'detach', '/dev/' + whole, stdout=subprocess.DEVNULL)
+            cleanup('hdiutil', 'detach', '/dev/' + whole)
         args.out_seed.unlink(missing_ok=True)
         meta = packed_ramdisk.pack(raw, args.out_seed)
     print(f'{args.out_seed}: {meta["encoded_bytes"]} bytes packed (logical {meta["bytes"]}), id {meta["sha256"][:16]}')

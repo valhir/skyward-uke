@@ -74,9 +74,9 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     if parser.parse_args().self_test:
         return self_test()
-    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
+    files = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True)
     docs = [ROOT / f for f in files.split("\0") if f and
-            (f == "README.md" or (f.startswith("docs/") and f.endswith(".md")) or
+            (f in ("README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "PROVENANCE.md", "tools/README.md") or f.startswith("kernel/patches/") and f.endswith("/README.md") or (f.startswith("docs/") and f.endswith(".md")) or
              (f.startswith(("drivers/", "userland/")) and Path(f).name == "README.md"))]
     failures = count = 0
     for doc in docs:

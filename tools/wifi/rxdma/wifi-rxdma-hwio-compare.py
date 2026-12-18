@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline comparator for controlled read-only Android RXDMA HWIO/HCRAM captures vs macOS Boot 74b-r1/75 logs.
 
 Usage:

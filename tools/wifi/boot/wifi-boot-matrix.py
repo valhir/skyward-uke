@@ -88,10 +88,10 @@ def main():
               f"{'y' if r['rbm6'] else '-':>4} {'y' if r['rxsel'] else '-':>4} {r['w43']:>11} "
               f"{outcome(r):>10} {str(r['first_bad_ms'] or '-'):>8}")
     ok = [r for r in rows if r["hwcc"] is not None and not r["drained"] and r["asked"] is not None
-          and r["name"] >= "boot49"]
+          and key(Path(r["name"] + "-wifi.log")) >= key(Path("boot49-wifi.log"))]
     print()
-    for label, pick in (("older KC (before Boot 58A)", lambda r: r["name"] < "boot58a"),
-                        ("newer KC (Boot 58A on)", lambda r: r["name"] >= "boot58a")):
+    for label, pick in (("older KC (before Boot 58A)", lambda r: key(Path(r["name"] + "-wifi.log")) < key(Path("boot58a-wifi.log"))),
+                        ("newer KC (Boot 58A on)", lambda r: key(Path(r["name"] + "-wifi.log")) >= key(Path("boot58a-wifi.log")))):
         for h in (1, 0):
             group = [r for r in ok if pick(r) and r["hwcc"] == h]
             print(f"{label}, hwcc={h}: {len(group)} runs, {sum(1 for r in group if r['l6_assert'])} Level 6 assertions")

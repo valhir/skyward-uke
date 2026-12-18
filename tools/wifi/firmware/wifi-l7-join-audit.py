@@ -71,7 +71,7 @@ def verify_pmk_default_and_l1_safety() -> dict[str, Any]:
     rpm_m = re.search(r"void reportPmic\(\)\n\{(?P<body>.*?)\n\}\n\n// Configure PMK8550", cpp_txt, re.S)
     assert rpm_m, "reportPmic() boundary changed"
     assert "configurePmk8550SleepClk" not in rpm_m.group("body")
-    assert "static void ensurePmk8550SleepClk(const char *stageName)" in cpp_txt
+    assert "void ensurePmk8550SleepClk(const char *stageName)" in cpp_txt
 
     # Both runCalPass() and runPass() must call ensurePmk8550SleepClk before powerUp while locked.
     cal_m = re.search(r"bool PianoWifi::runCalPass\(.*?\n(?P<body>.*?)\n\}", cpp_txt, re.S)
@@ -250,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
         run_selftest()
 
     report: dict[str, Any] = {}
-    if args.check or args.out is not None or not args.selftest:
+    if args.check or not args.selftest:
         report["pmk_sleep_clk"] = verify_pmk_default_and_l1_safety()
         report["l7_join_path"] = verify_l7_join_path(args.dump)
 

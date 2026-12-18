@@ -64,25 +64,30 @@ def split_boot_args(text):
     tokens = text.split()
     if not tokens:
         raise ValueError("boot-args must not be empty")
+    if any(t.startswith("piano-boot-args=") for t in tokens):
+        raise ValueError("piano-boot-args is reserved for the generated ADT tail")
+    raw = " ".join(tokens).encode("ascii")
     if len(raw) < COMMAND_LINE_HEAD_CAP:
-        return " ".join(tokens).encode("ascii"), None
+        return raw, None
     if len(raw) >= 4096:
         raise ValueError(f"boot-args ({len(raw)} bytes) exceeds merged 4095-byte kernel buffer")
     priority = [t for t in tokens if t.startswith(USERLAND_BOOT_PREFIXES)]
     rest = [t for t in tokens if not t.startswith(USERLAND_BOOT_PREFIXES)]
     ordered = priority + rest
-    head_tokens = []
+    head_tokens, tail_tokens = [], []
+    deferred_keys = set()
     head_len = 0
     for tok in ordered:
         added = len(tok) if not head_tokens else 1 + len(tok)
-        if head_len + added < COMMAND_LINE_HEAD_CAP:
+        key = tok.partition('=')[0]
+        if key not in deferred_keys and head_len + added < COMMAND_LINE_HEAD_CAP:
             head_tokens.append(tok)
             head_len += added
         else:
-            break
-    if len(head_tokens) < len(priority):
-        raise ValueError("userland-visible boot-args exceed CommandLine head budget")
-    tail_tokens = ordered[len(head_tokens):]
+            if tok.startswith(USERLAND_BOOT_PREFIXES):
+                raise ValueError("userland-visible boot-args exceed CommandLine head budget")
+            deferred_keys.add(key)
+            tail_tokens.append(tok)
     head = " ".join(head_tokens).encode("ascii")
     tail = " ".join(tail_tokens)
     if not head or not tail or len(head) >= COMMAND_LINE_HEAD_CAP or len(head) + 1 + len(tail.encode("ascii")) >= 4096:
@@ -99,6 +104,8 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
         text = text.replace(section, section + "persistent_data = true\n", 1)
     values = runpy.run_path(str(ROOT / 'tools/project_identity.py'))['firmware']()
     if tail:
+        if 'piano-boot-args' in tomllib.loads(text)['adt']['chosen']['string']:
+            raise ValueError('duplicate piano-boot-args in board identity')
         values['piano-boot-args'] = tail
     needle = "[adt.chosen.string]\n"
     if needle not in text:
@@ -159,7 +166,8 @@ def main():
         except ValueError as err:
             parser.error(str(err))
         identity_path = work / "board-identity.toml"
-        persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
+        persistent = next((a != "data-persist=0" for a in reversed(args.boot_args.split())
+                           if a.startswith("data-persist=")), False)
         write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
         (device / "board.toml").symlink_to(identity_path)
         (device / "dts/piano.dts").write_text(dts)

@@ -36,8 +36,8 @@ def validate_toml(path, data):
             raise ValueError(f"{rel}: expected [payload] and [display] contracts")
         return
     if rel == "porting.toml":
-        if data.get("schema_version") != 1 or not isinstance(data.get("device"), dict):
-            raise ValueError(f"{rel}: expected schema_version=1 and [device]")
+        if data.get("schema_version") != 2 or not isinstance(data.get("device"), dict):
+            raise ValueError(f"{rel}: expected schema_version=2 and [device]")
         if not isinstance(data.get("area"), list) or not data["area"]:
             raise ValueError(f"{rel}: expected one or more [[area]] entries")
         for index, area in enumerate(data["area"]):
@@ -60,11 +60,11 @@ def main():
     parser.add_argument("--self-test", action="store_true")
     if parser.parse_args().self_test:
         return self_test()
-    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True).split("\0")
+    tracked = subprocess.check_output(["git", "ls-files", "-co", "--exclude-standard", "-z"], cwd=ROOT, text=True).split("\0")
     python_files = [ROOT / f for f in tracked if f.endswith(".py") and f]
     toml_files = [ROOT / f for f in tracked if
-                  (f.startswith("pins/") and f.endswith(".lock.toml")) or
-                  f in ("boards/muyu/board.toml", "porting.toml")]
+                  (f.startswith("pins/") and f.endswith(".lock.toml")) or f.endswith(("ORIGIN.toml", "CLASSIFICATION.toml")) or f in ("boards/muyu/gop.toml", "image/system-macos.toml") or
+                  f in ("boards/muyu/board.toml", "porting.toml", "docs/wifi/wifi-history.toml")]
     failures = 0
     for path in python_files:
         try:

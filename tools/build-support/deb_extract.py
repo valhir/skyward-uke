@@ -26,6 +26,8 @@ def _ar_data_member(path):
                 raise ValueError(f'{path}: truncated or invalid ar member header')
             name = header[:16].decode('ascii', errors='replace').strip().rstrip('/')
             size = int(header[48:58].decode('ascii').strip())
+            if size < 0:
+                raise ValueError(f'{path}: negative ar member size')
             offset = stream.tell()
             if name.startswith('data.tar'):
                 return offset, size, name
@@ -49,8 +51,14 @@ def extract(package, destination):
     if len(payload) != size:
         raise ValueError(f'{package}: truncated {name} member')
     if name == 'data.tar.zst':
-        # bsdtar supports zstd even on macOS versions whose Python tarfile does not.
-        subprocess.run(['tar', '--zstd', '-xf', '-', '-C', destination], input=payload, check=True)
+        # Inspect names before extraction because tar's path sanitization differs by host.
+        names = subprocess.run(['tar', '--zstd', '-tf', '-'], input=payload, check=True,
+                               stdout=subprocess.PIPE, text=True).stdout.splitlines()
+        for member in names:
+            path = Path(member)
+            if path.is_absolute() or '..' in path.parts:
+                raise ValueError(f'{package}: unsafe tar path {member!r}')
+        subprocess.run(['tar', '--zstd', '--no-same-owner', '--no-same-permissions', '-xf', '-', '-C', destination], input=payload, check=True)
     else:
         with tarfile.open(fileobj=io.BytesIO(payload), mode='r:*') as archive:
             archive.extractall(destination, filter='data')

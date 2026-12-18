@@ -284,7 +284,7 @@ def main():
         flags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if args.sanitize else []
         subprocess.run(['clang', '-std=c11', *flags, t/'ref.c', '-o', t/'ref'], check=True)
         subprocess.run(['clang++', '-std=c++20', '-Wall', '-Wextra', '-Werror', *flags, '-I', t, '-I', WIFI,
-                        '-I', WIFI.parent/'include', '-I', ROOT/'drivers/include',
+                        '-I', WIFI.parent/'include', '-I', ROOT/'drivers/common/include',
                         ROOT/'tools/wifi/qwz/qwz-rxdma-port.cpp', '-o', t/'port'], check=True)
 
         def probe(addr):

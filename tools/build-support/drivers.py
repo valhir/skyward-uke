@@ -146,6 +146,11 @@ def sdk_headers():
     priv = shim / 'IOHIDPrivateKeys.h'
     if not priv.is_file():
         priv.write_text('/* MacOSX26.5.sdk IOHIDDevice.h includes this omitted private header */\n#pragma once\n')
+    # IOHIDEventService.h conditionally includes this private header. The
+    # keyboard activity observer only uses the public opaque Action callback.
+    event = shim / 'IOHIDEvent.h'
+    if not (headers / 'IOKit/hid/IOHIDEvent.h').exists():
+        event.write_text('#pragma once\nclass IOHIDEvent;\n')
     return headers
 
 
@@ -264,13 +269,14 @@ def touch_driver():
     gen_dir.mkdir(parents=True, exist_ok=True)
     fw_c = gen_dir / 'TouchFirmware.c'
     data = fw_bin.read_bytes()
-    if not fw_c.is_file() or fw_c.stat().st_size < len(data):
+    marker = f'// input sha256: {hashlib.sha256(data).hexdigest()}\n'
+    if not fw_c.is_file() or not fw_c.read_text().endswith(marker):
         lines = ['#include <stdint.h>\n', 'const uint8_t native_touch_firmware[] = {\n']
         for i in range(0, len(data), 16):
             lines.append('  ' + ','.join(f'0x{b:02x}' for b in data[i:i + 16]) + ',\n')
         lines.append('};\n')
         lines.append(f'const uint32_t native_touch_firmware_size = {len(data)}u;\n')
-        fw_c.write_text(''.join(lines))
+        fw_c.write_text(''.join(lines) + marker)
     sources = [
         touch / 'MuyuTouch.cpp',
         touch / 'GeniSpi.c',
@@ -554,7 +560,9 @@ def audio_drivers():
     acf = INPUTS / 'vendor/aw882xx_acf.bin'
     bank = audio_gen / 'MuyuAudioBank.h'
     if acf.exists():
-        run(sys.executable, PROJECT / 'tools/muyu-audio-acf.py', acf, '--out-dir', audio_gen)
+        # tools/build hashes the staged ACF and generator (including its policy) into dver.
+        run(sys.executable, PROJECT / 'tools/muyu-audio-acf.py', acf,
+            '--strict-stock', '--profile', '0', '--out-dir', audio_gen)
     else:
         bank.unlink(missing_ok=True)
     backend = reach.parent / 'backend'
@@ -662,6 +670,8 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['--prepare-only']:
         sdk_headers()
         display_abi()
+    elif sys.argv[1:] == ['--t1']:
+        policy_driver()
     elif sys.argv[1:] == ['--mvp-ro']:
         sdk_headers()
         mvp_group(persistent=False)
@@ -669,4 +679,4 @@ if __name__ == '__main__':
         sdk_headers()
         mvp_group(persistent=True)
     else:
-        sys.exit('Usage: drivers.py --prepare-only | --mvp-ro | --mvp-rw')
+        sys.exit('Usage: drivers.py --prepare-only | --t1 | --mvp-ro | --mvp-rw')

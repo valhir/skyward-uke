@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Recheck the local muyu Wi-Fi evidence without contacting the device."""
 import argparse
 import hashlib

@@ -65,7 +65,10 @@ def copy_pkg(dmg, work):
         subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-mountpoint', mount, dmg], check=True,
                        stdout=subprocess.DEVNULL)
         try:
-            shutil.copyfile(next(mount.rglob('KernelDebugKit.pkg')), target)
+            matches = list(mount.rglob('KernelDebugKit.pkg'))
+            if not matches:
+                sys.exit(f'{dmg}: no KernelDebugKit.pkg')
+            shutil.copyfile(matches[0], target)
         finally:
             subprocess.run(['hdiutil', 'detach', mount], check=True, stdout=subprocess.DEVNULL)
     else:
@@ -143,6 +146,8 @@ def extract_cpio(stream, prefixes, output):
         if name == 'TRAILER!!!':
             return count
         name = name.removeprefix('./')
+        if Path(name).is_absolute() or '..' in Path(name).parts:
+            sys.exit(f'unsafe cpio path: {name}')
         if mode & 0o170000 == 0o100000 and name.startswith(prefixes):
             target = output / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -165,7 +170,7 @@ def main():
     if args.dmg and args.sha256 and sha256(dmg) != args.sha256:
         sys.exit(f'{dmg}: sha256 does not match {args.sha256}')
     stamp = args.output / '.kdk-headers'
-    identity = f'{dmg.name}\n'
+    identity = f'{dmg.name}\n{sha256(dmg)}\n'
     if stamp.is_file() and stamp.read_text() == identity:
         return
     if args.output.exists():

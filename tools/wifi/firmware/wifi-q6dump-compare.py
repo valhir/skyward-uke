@@ -133,7 +133,7 @@ def compare_and_report(
             if ok_b and ok_s:
                 status = f"MATCH ({ename})"
             else:
-                status = f"DIFF ({ename}: exp base={ebase:#x} size={esize if esize is None else hex(esize)})"
+                status = f"DIFF ({ename}: exp base={hex(ebase) if ebase is not None else 'any'} size={esize if esize is None else hex(esize)})"
                 region_mismatches.append(f"idx=0x{idx:02x} {status} got base={base:#x} size={size:#x}")
         region_rows.append((idx, base, size, name_ptr, status))
 

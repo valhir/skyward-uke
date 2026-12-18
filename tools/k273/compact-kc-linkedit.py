@@ -99,6 +99,7 @@ def main():
                 if nsyms == 0:
                     patches.append((off, 8, 'start'))
                     patches.append((off, 16, 'start'))
+                    patches.append((off, 20, 'start'))
                     continue
                 syms = symbols(data, symoff, nsyms, stroff)
                 before[name] = [(s[0], s[4]) for s in syms]

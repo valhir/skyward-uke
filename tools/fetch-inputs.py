@@ -106,6 +106,8 @@ class Ipsw:
         count, cd_size, cd_offset = struct.unpack_from('<HII', tail, at + 10)
         if 0xffff in (count,) or 0xffffffff in (cd_size, cd_offset):
             locator = tail.rfind(b'PK\x06\x07', 0, at)
+            if locator < 0:
+                raise Failed('ZIP64 locator is missing')
             (record_at,) = struct.unpack_from('<Q', tail, locator + 8)
             record = get_range(url, record_at, record_at + 55, self.size)
             if record[:4] != b'PK\x06\x06':

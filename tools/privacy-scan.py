@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tools/privacy-baseline.txt"
 PATTERNS = {
-    "home": re.compile(rb"(?:/(?:Users|home)/[\w.-]+(?:/|$)|[A-Z]:\\Users\\[\w.-]+\\)"),
+    "home": re.compile(rb"(?:/(?:Users|home)/[\w.-]+(?:/|$)|[A-Z]:\\Users\\[\w.-]+\\)", re.I),
     "mac": re.compile(rb"(?<![\da-f])(?:[\da-f]{2}[:-]){5}[\da-f]{2}(?![\da-f])", re.I),
     "serial": re.compile(r"""(?i)(?:\b(?:serial(?:no|number|_number)?|device_id|imei|androidboot\.serialno|s/n|序列号)\b["']?\s*[:=]\s*["']?[a-z0-9_-]{6,}|(?:adb|fastboot)\s+-s\s+[a-z0-9_-]{6,})""".encode()),
     "device-id": re.compile(rb"\b[0-9a-f]{8}(?=\s+(?:fastboot|device)\b)", re.I),
@@ -31,7 +31,8 @@ def inspect(path, data):
     if b"\0" in data:
         if not path.lower().endswith((b".png", b".jpg", b".mp4", b".webp", b".pdf", b".woff2")):
             yield "binary", 0, b"binary content"
-        return
+        if path != b"change": return
+        data = b"\n".join(line for line in data.splitlines() if b"\0" not in line)
     for n, line in enumerate([path, *data.splitlines()], 1):
         for kind, pattern in PATTERNS.items():
             if pattern.search(line):

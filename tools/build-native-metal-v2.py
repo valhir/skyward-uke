@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build NativeAdrenoMetalV2.bundle (arm64e, PAC-rewritten, zero-Vulkan, 4 KiB signed) for macOS."""
 from __future__ import annotations
 

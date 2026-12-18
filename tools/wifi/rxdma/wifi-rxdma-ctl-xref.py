@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline cross-reference and verifier for WCN7850 (kiwi_v2) RXDMA control blocks,
 RING_MISC bit 7 (SRNG_IS_IDLE), and the amss20.bin RXDMA HAL vtable (0x0141a1c0..0x0141a31c).
 

@@ -315,7 +315,7 @@ def main(argv: list[str] | None = None) -> int:
         run_selftest()
 
     report: dict[str, Any] = {}
-    if args.check or args.out is not None or not args.selftest:
+    if args.check or not args.selftest:
         report["headers"] = verify_header_contracts(args.dump)
         report["build"] = verify_build_artifacts(args.build)
         if args.log is not None:

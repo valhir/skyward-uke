@@ -299,14 +299,15 @@ def kernel_version():
 
 
 def kernel_toolchain_version():
-    meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'sdk')}
+    meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'sdk', 'kdk')}
+    meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
     meta['xnu'] = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     for path in (
         REPO / 'tools/build-support/kernel.py',
         REPO / 'tools/build-support/kdk-headers.py',
         REPO / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
-        REPO / 'kernel/patches/xnu-12377.121.6/platform/armdt-options.patch',
+        *sorted((REPO / 'kernel/patches/xnu-12377.121.6/platform').glob('*.patch')),
     ):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -363,6 +364,12 @@ def ensure_kernel(output, inputs):
     kernel = output / 'builder/out/k27/kernel.macho'
     stamp = output / 'builder/out/k27/kernel.inputs.sha256'
     kver = kernel_version()
+    tool_stamp = kernel.parent / 'kernel.toolchain.sha256'
+    if (output / 'builder').exists() and (
+            not tool_stamp.is_file() or tool_stamp.read_text().strip() != kernel_toolchain_version()):
+        # Platform patches modify staged sources. Start from the pinned checkouts.
+        build_kernel_fresh(output, inputs, replace=True)
+        return
     if kernel.is_file() and stamp.is_file() and stamp.read_text().strip() == kver:
         print(kernel)
         return
@@ -394,9 +401,16 @@ def ensure_kernel(output, inputs):
 
 # --- Collection ---------------------------------------------------------------
 
-def mvp_drivers_version(persistent=False):
+REQUIRED_VENDOR = ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn')
+
+
+def mvp_drivers_version(vendor, persistent=False):
     state = hashlib.sha256(json.dumps([persistent, PIN['container'], PIN['mac_sdk']], sort_keys=True).encode())
     state.update((REPO / 'tools/build-support/drivers.py').read_bytes())
+    state.update(kernel_version().encode())
+    state.update((REPO / 'tools/build-support/dpu_board.py').read_bytes())
+    for name in REQUIRED_VENDOR:
+        state.update(name.encode() + b'\0' + digest(vendor / name).encode())
     state.update(display_abi_version().encode())
     for folder in ('tools/k27', 'drivers/common', 'drivers/soc/ufs', 'drivers/soc/display', 'drivers/soc/frametrace',
                    'drivers/soc/thermal', 'drivers/soc/gpu', 'drivers/soc/video', 'drivers/soc/power', 'drivers/soc/adsp', 'drivers/soc/usb', 'drivers/soc/wifi', 'drivers/soc/bluetooth',
@@ -404,23 +418,21 @@ def mvp_drivers_version(persistent=False):
                    'drivers/board/muyu/audio', 'boards/muyu', 'userland/gop-shot'):
         root = REPO / folder
         if root.is_dir():
-            for path in sorted(p for p in root.rglob('*') if p.is_file() and 'tests' not in p.relative_to(root).parts):
+            for path in sorted(p for p in root.rglob('*') if p.is_file() and not {'tests', '__pycache__'}.intersection(p.relative_to(root).parts)):
                 state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
 
 def collection(output, inputs, persistent=False):
-    kernel = output / 'builder/out/k27/kernel.macho'
-    if not kernel.is_file():
-        build_kernel_fresh(output, inputs)
+    ensure_kernel(output, inputs)
     ensure_mac_sdk(output, inputs)
-    for fw_name in ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn'):
+    for fw_name in REQUIRED_VENDOR:
         fw_src = inputs / 'vendor' / fw_name
         if not fw_src.is_file():
             sys.exit(f'Missing vendor firmware: {fw_src}')
         fw_dst = output / 'driver-inputs/vendor' / fw_name
         fw_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not fw_dst.is_file() or fw_dst.stat().st_size != fw_src.stat().st_size:
+        if not fw_dst.is_file() or digest(fw_dst) != digest(fw_src):
             shutil.copyfile(fw_src, fw_dst)
     acf = inputs / 'vendor/aw882xx_acf.bin'
     staged = output / 'driver-inputs/vendor/aw882xx_acf.bin'
@@ -438,7 +450,7 @@ def collection(output, inputs, persistent=False):
         vfw_dst.unlink(missing_ok=True)
     ensure_display_abi(output, inputs, need_header=True)
     image = container_image()
-    dver = mvp_drivers_version(persistent)
+    dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent)
     if vfw_dst.is_file():
         dver = hashlib.sha256(dver.encode() + vfw_dst.read_bytes()).hexdigest()
     if staged.is_file():
@@ -471,7 +483,7 @@ def merge_boot_args(args, extra):
     return ' '.join(tokens)
 
 
-def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=()):
+def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup'):
     """Assemble default kernel boot-args with explicit --boot-arg overrides taking precedence."""
     if seeded:
         data_args = ('data-persist=2 data-store-flatten=1' if persistent
@@ -491,13 +503,18 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     # Wi-Fi endpoint's translated DMA window. Explicit boot args still win.
     if seeded:
         args += ' piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1'
+    if profile == 'daily':
+        omit = {'-v', 'rootauth=0', 'acm_fastsim=1', 'panic_on_crash_disabled=1'}
+        args = ' '.join(t for t in args.split() if t not in omit and not t.startswith('piano-reset-after='))
     if boot_args:
         args = merge_boot_args(args, boot_args)
     return args
 
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
-              data_seed=None, trust_cache=None, boot_args=(), esp=False):
+              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup'):
+    if (data_seed is None) != (trust_cache is None):
+        raise ValueError('--data-seed and --trust-cache must be supplied together')
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
@@ -540,7 +557,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         reset_after=reset_after,
         persistent=persistent,
         seeded=bool(data_seed and trust_cache),
-        boot_args=boot_args,
+        boot_args=boot_args, profile=profile,
     )
     command += ['--boot-args', args]
 
@@ -571,6 +588,9 @@ def native_metal_v2(output, inputs):
     if sys.platform != 'darwin':
         raise SystemExit('native-metal-v2 target currently requires a macOS host with Xcode/Clang')
     lock = tomllib.loads((REPO / 'pins/native-metal-v2.lock.toml').read_text())
+    pac = lock['pac_rewrite']
+    if digest(REPO / pac['local_copy']) != pac['sha256']:
+        sys.exit('NativeMetal PAC rewrite digest mismatch')
     nm_git = inputs / 'git/NativeMetal'
     mesa_git = inputs / 'git/mesa-nativemetal'
     sdk = inputs / 'MacOSX26.5.sdk'
@@ -632,19 +652,25 @@ def native_metal_v2(output, inputs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['image', 'firmware', 'kernel', 'collection', 'boot', 'native-metal-v2'])
+    parser.add_argument('target', choices=['image', 'firmware', 'kernel', 'collection', 'boot', 'native-metal-v2', 't1'])
     parser.add_argument('--output', type=Path, required=True, help='external build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and caches')
     parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
     parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
+    parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
+                        help='daily removes diagnostic defaults and automatic reset (unverified on device)')
     parser.add_argument('--reset-after', type=int, default=60, help='auto-reset timeout in seconds (default: 60)')
     parser.add_argument('--persistent-data', action='store_true')
     parser.add_argument('--esp', action='store_true', help='build UfsEspDxe UEFI + separate EFI/DARWIN/BOOT.BIN')
     parser.add_argument('--data-seed', type=Path)
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--boot-arg', action='append', default=[])
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
 
+    if (args.data_seed is None) != (args.trust_cache is None):
+        parser.error('--data-seed and --trust-cache must be supplied together')
     for token in args.boot_arg:
         if not BOOT_ARG.fullmatch(token):
             parser.error(f'Invalid --boot-arg {token!r}')
@@ -659,6 +685,12 @@ def main():
     if args.target == 'image':
         print(container_image())
         return
+    if args.dry_run or args.check_only:
+        preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile)
+        print(f'plan target={args.target} output={output}')
+        print(f'boot-args-bytes={len(preview.encode("ascii"))} budget=4095')
+        print(preview)
+        return
     if args.target in ('firmware', 'boot') and not memory_map.is_file():
         parser.error(f'Missing memory map: {memory_map}')
     if args.target == 'boot' and not dtb_path.is_file():
@@ -670,18 +702,18 @@ def main():
         native_metal_v2(output, inputs)
     elif args.target == 'kernel':
         ensure_kernel(output, inputs)
-    elif args.target == 'collection':
+    elif args.target == 't1':
         ensure_kernel(output, inputs)
+        ensure_mac_sdk(output, inputs)
+        in_container(output, inputs, container_image(), 'drivers.py', '--t1')
+    elif args.target == 'collection':
         collection(output, inputs, persistent=args.persistent_data)
     elif args.target == 'boot':
-        ensure_kernel(output, inputs)
-        suffix = '-persistent' if args.persistent_data else ''
-        if not (output / f'kernelcollection{suffix}.bin').is_file():
-            collection(output, inputs, persistent=args.persistent_data)
+        collection(output, inputs, persistent=args.persistent_data)
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
         pack_boot(output, inputs, memory_map, dtb_path, reset_after=args.reset_after,
                   persistent=args.persistent_data, data_seed=args.data_seed,
-                  trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp)
+                  trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp, profile=args.profile)
 
 
 if __name__ == '__main__':

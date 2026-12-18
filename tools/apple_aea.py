@@ -241,7 +241,28 @@ def decrypt(source, target, key, offset=0, progress=None, workers=None):
                 if compression != ord("e"):
                     raise Invalid("AEA segment compression mismatch")
                 plain = lzfse(plain, plain_size)
-            if checksum == 2 and hashlib.sha256(plain).digest() != expected_sum:
+            if checksum == 1:
+                multiplier = 0xc6a4a7935bd1e995
+                value = 0xE2236FDC26A5F6D2 ^ (len(plain) * multiplier & 0xffffffffffffffff)
+                pos = 0
+                while pos + 8 <= len(plain):
+                    word = int.from_bytes(plain[pos:pos + 8], "little")
+                    word = (word * multiplier) & 0xffffffffffffffff
+                    word ^= word >> 47
+                    word = (word * multiplier) & 0xffffffffffffffff
+                    value = ((value ^ word) * multiplier) & 0xffffffffffffffff
+                    pos += 8
+                tail = plain[pos:]
+                for j, byte in enumerate(tail):
+                    value ^= byte << (8 * j)
+                if tail:
+                    value = (value * multiplier) & 0xffffffffffffffff
+                value ^= value >> 47
+                value = (value * multiplier) & 0xffffffffffffffff
+                value ^= value >> 47
+                if value != int.from_bytes(expected_sum, "little"):
+                    raise Invalid(f"AEA segment {index} checksum mismatch")
+            elif checksum == 2 and hashlib.sha256(plain).digest() != expected_sum:
                 raise Invalid(f"AEA segment {index} checksum mismatch")
             return plain
 
@@ -309,8 +330,10 @@ def _drain(jobs, out, offset, done, digest):
         view = memoryview(plain)
         for at in range(0, len(plain), ZERO_BLOCK):
             end = min(at + ZERO_BLOCK, len(plain))
-            if plain.count(0, at, end) != end - at:
-                out.seek(offset + done + at)
+            out.seek(offset + done + at)
+            if plain.count(0, at, end) == end - at:
+                out.write(bytes(end - at))
+            else:
                 out.write(view[at:end])
         done += plain_size
     return done

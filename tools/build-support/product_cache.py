@@ -80,8 +80,7 @@ def _place_file(src, dst, *, hardlink=False, sparse=False, mode=None):
                 staged.chmod(mode)
             else:
                 staged.chmod(src.stat().st_mode & 0o777)
-        elif mode is not None:
-            staged.chmod(mode)
+        # A hard link aliases caller-owned bytes, including their inode mode.
         os.replace(staged, dst)
 
 
@@ -148,7 +147,7 @@ def _stage_dir(src_dir, dst_dir, manifest_files, rel_prefix, *, hardlink=False, 
                 st = src_file.stat()
                 exec_bit = 0o100 if (st.st_mode & 0o111) else 0
                 if hardlink:
-                    cache_mode = 0o400
+                    cache_mode = None
                 elif private:
                     cache_mode = 0o400 | exec_bit
                 else:
@@ -278,7 +277,7 @@ def store_tree(cache_root, category, key, mapping, *, metadata=None, hardlink_it
                 st = src.stat()
                 exec_bit = 0o100 if (st.st_mode & 0o111) else 0
                 if use_link:
-                    cache_mode = 0o400
+                    cache_mode = None
                 elif private:
                     cache_mode = 0o400 | exec_bit
                 else:

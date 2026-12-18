@@ -72,6 +72,8 @@ def load_elf_segments(fw: bytes) -> list[tuple[int, int, int]]:
     e_phentsize, e_phnum = struct.unpack_from("<HH", fw, 42)
     segs: list[tuple[int, int, int]] = []
     for i in range(e_phnum):
+        if i == 2:  # overlapping PBL segment is shadowed by SEG[16] in amss20.bin
+            continue
         pt, p_off, p_va, _p_pa, p_filesz, _msz, _fl, _al = struct.unpack_from(
             "<8I", fw, e_phoff + i * e_phentsize
         )

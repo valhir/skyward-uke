@@ -5,8 +5,11 @@ import argparse
 import hashlib
 from pathlib import Path
 import struct
+import unittest
 
 STOCK = "3a30a3037bdc0ee0121bd8b1dc2af7fa3233f0df797a871c72e5b16b7ea63aa1"
+# tools/build hashes this file and the staged ACF before checking the driver cache.
+POLICY = "aw88261-strict-stock-profile0-v1"
 
 
 def crc8(data):
@@ -52,41 +55,135 @@ def parse(data):
     return profiles, monitors
 
 
-def header(profiles, monitors):
-    lines = ['#pragma once', '#include "MuyuAudio.h"', 'namespace muyuaudio {',
+def generate(data, *, strict_stock, profile=0):
+    if strict_stock is not True:
+        raise ValueError("generation requires --strict-stock")
+    if profile != 0:
+        raise ValueError(f"unauthorized profile {profile}")
+    profiles, monitors = parse(data)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != STOCK:
+        raise ValueError("unapproved ACF SHA-256")
+    # PlaybackAmps selects profile 0 by channel. Omit all other register banks.
+    lines = [f'// {POLICY} sha256={digest}',
+             '#pragma once', '#include "MuyuAudio.h"', 'namespace muyuaudio {',
              'static constexpr Bank kStockBank = {{']
-    for (ch, pid), pairs in sorted(profiles.items()):
+    for ch in range(4):
+        pairs = profiles[ch, profile]
         regs = ",".join("{%#x,%#x}" % pair for pair in pairs)
-        lines.append("    {%d,%d,{%s}}," % (ch, pid, regs))
+        lines.append("    {%d,%d,{%s}}," % (ch, profile, regs))
     lines.append("}, {")
     for ch in range(4):
         lines.append("    {" + ",".join(map(hex, monitors[ch])) + "},")
     return "\n".join(lines + ["}};", "}", ""])
 
 
+def synthetic_bank():
+    """host-only fixture with distinct register markers per channel and profile."""
+    data = bytearray(1104)
+    data[:4] = bytes.fromhex("08f9150a")
+    struct.pack_into("<4I", data, 52, 1024, 16, 80, 1)
+    offset = 80
+    for ch in range(4):
+        for pid in (0, 6, 10, None):
+            if pid is None:
+                kind, block = 10, bytearray(180)
+                block[8:16] = b"AW88261\0"
+            else:
+                kind, block = 4, bytearray(292)
+                struct.pack_into("<8sII", block, 24, b"AW88261", 2, 2)
+                struct.pack_into("<IHH", block, 60, 57, ch, pid)
+            struct.pack_into("<I", block, 0, sum(block[4:]))
+            struct.pack_into("<I16s4H4I", data, offset, 2, b"aw88261", ch,
+                             65535, 65535, pid or 0, kind, len(block), len(data), crc8(block))
+            data.extend(block)
+            offset += 64
+    return bytes(data)
+
+
+class GateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = synthetic_bank()
+
+    def test_a08_truncation(self):
+        with self.assertRaisesRegex(ValueError, "expected muyu"):
+            parse(self.data[:-1])
+
+    def test_a08_overlap_duplicate_crc(self):
+        for field, value, error in ((36, 1104, "bad section"), (26, 0, "duplicate"),
+                                    (40, 256, "bad section")):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, error):
+                data = bytearray(self.data)
+                struct.pack_into("<H", data, 144 + field, value)
+                parse(data)
+
+    def test_a09_unapproved(self):
+        self.assertEqual(len(parse(self.data)[0]), 12)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            generate(self.data, strict_stock=True)
+
+    def test_a10_channel(self):
+        for ch in (1, 4):
+            with self.subTest(ch=ch), self.assertRaisesRegex(ValueError, "duplicate|device"):
+                data = bytearray(self.data)
+                struct.pack_into("<H", data, 80 + 20, ch)
+                generate(data, strict_stock=True)
+
+    def test_a10_r05_generation(self):
+        from unittest.mock import patch
+        with patch.dict(globals(), STOCK=hashlib.sha256(self.data).hexdigest()):
+            for pid in (6, 10):
+                with self.assertRaisesRegex(ValueError, "unauthorized"):
+                    generate(self.data, strict_stock=True, profile=pid)
+            with self.assertRaisesRegex(ValueError, "strict-stock"):
+                generate(self.data, strict_stock=False)
+            bank = generate(self.data, strict_stock=True)
+            self.assertIn(POLICY, bank)
+            for ch in range(4):
+                self.assertIn("    {%d,0,{{%#x,0x0}" % (ch, ch), bank)
+                for pid in (6, 10):
+                    self.assertNotIn("    {%d,%d,{" % (ch, pid), bank)
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("acf", type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("acf", type=Path, nargs="?")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--profile", type=int, help="profile to generate (only 0 is authorized)")
     parser.add_argument("--out-dir", type=Path, help="private build directory")
     parser.add_argument("--strict-stock", action="store_true",
                         help="require exact OS4.0.4.0 stock SHA-256")
     args = parser.parse_args()
+    if args.self_test:
+        if args.acf or args.out_dir or args.strict_stock or args.profile is not None:
+            parser.error("--self-test accepts no inputs")
+        print("host-only ACF gate A08-A10/R05", flush=True)
+        unittest.main(argv=[parser.prog])
+        return
+    if not args.acf:
+        parser.error("expected ACF path")
+    if args.out_dir and not args.strict_stock:
+        parser.error("--out-dir requires --strict-stock")
+    if args.profile is not None and not args.out_dir:
+        parser.error("--profile requires --out-dir")
     try:
         data = args.acf.read_bytes()
+        if args.out_dir:
+            bank = generate(data, strict_stock=args.strict_stock,
+                            profile=0 if args.profile is None else args.profile)
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            (args.out_dir / "MuyuAudioBank.h").write_text(bank)
+            print(f"AW88261 {POLICY} sha256={STOCK}")
+            return
         profiles, monitors = parse(data)
         digest = hashlib.sha256(data).hexdigest()
+        if args.strict_stock and digest != STOCK:
+            parser.error("unapproved ACF SHA-256")
         print(f"AW88261 sha256={digest}")
         for ch in range(4):
             ids = sorted(pid for c, pid in profiles if c == ch)
             print(f"channel {ch}: profiles {ids}, 57 pairs each, monitor {len(monitors[ch])} B")
-        if args.out_dir:
-            if digest != STOCK:
-                if args.strict_stock:
-                    parser.error("refusing to generate from an unrecognized firmware revision")
-                print("note: AW88261 ACF digest differs from OS4.0.4.0 baseline; "
-                      "structural and CRC checks passed")
-            args.out_dir.mkdir(parents=True, exist_ok=True)
-            (args.out_dir / "MuyuAudioBank.h").write_text(header(profiles, monitors))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 

@@ -84,7 +84,7 @@ def readback(path, expected, codeless):
 
 def load_copyrights(specs, driver_root):
     upstream = [origin.parent / path.removeprefix('package/') for origin in driver_root.rglob('ORIGIN.toml')
-                for path in tomllib.loads(origin.read_text())['paths']]
+                for path in tomllib.loads(origin.read_text()).get('paths', ())]
     metadata = {}
     for path in driver_root.rglob('*.json'):
         if any(path.is_relative_to(directory) for directory in upstream):
