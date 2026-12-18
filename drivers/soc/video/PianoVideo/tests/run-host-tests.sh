@@ -42,7 +42,7 @@ echo "=== PianoVideo host tests: vt_contract_host (V5a VT contract) ==="
 echo "=== PianoVideo host tests: bringup_host (V1-V3 + real firmware check) ==="
 "${CC:-cc}" "${cflags[@]}" -c "$ADSP/QcomMdt.c" -o "$T/QcomMdt.o"
 "${CXX:-c++}" "${flags[@]}" -I "$P" -I "$INC" -I "$ADSP" "$P/tests/bringup_host.cpp" "$T/QcomMdt.o" -o "$T/bringup_host"
-FW=${VIDEO_HOST_FW:-/Users/yujiale/muyu-inputs/vendor/vpu30_2v.mbn}
+FW=${VIDEO_HOST_FW:-${MUYU_INPUTS:-$HOME/muyu-inputs}/vendor/vpu30_2v.mbn}
 VIDEO_HOST_FW=$([ -f "$FW" ] && echo "$FW" || true) "$T/bringup_host"
 
 echo "=== PianoVideo host tests: encode_host (HFI encode + VT =fds/=sbf) ==="

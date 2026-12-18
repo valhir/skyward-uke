@@ -335,7 +335,8 @@ def main() -> int:
     ap.add_argument('--mesa-src', type=Path, required=True, help='Pinned Mesa source checkout (85fda3b3)')
     ap.add_argument('--out', type=Path, required=True, help='Output directory for NativeAdrenoMetalV2.bundle')
     ap.add_argument('--work-dir', type=Path, default=None, help='Build work directory (default: <out>/../nmv2-work)')
-    ap.add_argument('--sdk', type=Path, default=Path('/Users/yujiale/muyu-inputs/MacOSX26.5.sdk'))
+    inputs = Path(os.environ.get('MUYU_INPUTS') or Path.home() / 'muyu-inputs')
+    ap.add_argument('--sdk', type=Path, default=inputs / 'MacOSX26.5.sdk')
     ap.add_argument('--pac-rewrite', type=Path,
                     default=Path(__file__).resolve().parents[1] / 'userland/native-metal-v2/rust-pac-rewrite.py')
     ap.add_argument('--venv-bin', type=Path, default=None, help='Optional python venv bin dir for Meson Mako/PyYAML')

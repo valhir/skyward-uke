@@ -17,7 +17,7 @@ The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/g
   by default private/bluetooth-address when that file exists (never committed: .gitignore), --no-bt-address none. It goes into
   /arm-io/piano-bt as the six-byte property bt-address, which PianoBluetooth's level 4 writes to the controller
   (docs/drivers/bluetooth.md section 8.3). No driver matches that node; the value is never printed.
-Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research).
+Environment: UNIXNU_RESEARCH (default: parent of the staged device directory).
 """
 import argparse
 import contextlib
@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
-RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
+RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', DEVICE.parent))
 sys.path.insert(0, str(RESEARCH / 'UniXNU/scripts'))
 from unixnu.config import load_toml  # noqa: E402
 from unixnu import devicetree  # noqa: E402

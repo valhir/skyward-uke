@@ -5,7 +5,7 @@ license = "BSD-2-Clause-Patent"
 paths = [
     "tooling/adt/make-piano-adt.py",
 ]
-modifications = "Unmodified file contents. Local paths and license sidecars added."
+modifications = "Default UNIXNU_RESEARCH to the parent of the staged device directory. Local paths and license sidecars added."
 
 [files]
 "make-piano-adt.py" = "tooling/adt/make-piano-adt.py"

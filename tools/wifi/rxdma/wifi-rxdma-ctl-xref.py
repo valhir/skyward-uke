@@ -22,9 +22,7 @@ from typing import Sequence
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 DEFAULT_DIR = ROOT.parent / "muyu-private-dump/android-rxdma-hwio-20261213"
 DEFAULT_FW = ROOT.parent / "muyu-private-dump/os4040/firmware/kiwi/amss20.bin"
-DEFAULT_CACHE = pathlib.Path(
-    "/Users/yujiale/.gemini/antigravity/brain/1b559962-ad0a-4b6e-b9a7-b3513f109b3d/scratch"
-)
+DEFAULT_CACHE = ROOT.parent / "muyu-private-dump/rxdma-cache"
 
 # WLAN User-PD disassembly files only — explicitly excludes Root-PD seg2/seg3/seg5
 # which overlap seg16 VAs (e.g. 0x01795000..0x017a7504).
