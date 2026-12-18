@@ -29,7 +29,16 @@ Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures;
 uint64_t gLoads, gStores;
 
-uintptr_t pageVa(uint64_t pa)
+// Sleepable mappings only. Interrupt handlers use pre-mapped windows.
+IOLock *gPageLock;
+struct PageGuard {
+  bool held = true;
+  PageGuard() { IOLockLock(gPageLock); }
+  ~PageGuard() { if (held) IOLockUnlock(gPageLock); }
+  void release() { if (held) { IOLockUnlock(gPageLock); held = false; } }
+};
+
+uintptr_t pageVaLocked(uint64_t pa)
 {
   const uint64_t base = pa & ~0xfffull;
   for (unsigned i = 0; i < gPageCount; ++i)
@@ -47,28 +56,51 @@ uintptr_t pageVa(uint64_t pa)
   if (m) m->release();
   if (!map) return 0;
   gPages[gPageCount] = {base, map, uintptr_t(map->getVirtualAddress())};
-  return gPages[gPageCount++].va;
+  const uintptr_t va = gPages[gPageCount].va;
+  __atomic_add_fetch(&gPageCount, 1u, __ATOMIC_RELEASE);
+  return va;
 }
+
+// Cached reads, including halt/restart actions, must never sleep. Entries
+// are immutable until the host retires the entire list and drains readers.
+unsigned gPageReaders;
+struct PageAccess {
+  uintptr_t va = 0;
+  explicit PageAccess(uint64_t pa) {
+    __atomic_add_fetch(&gPageReaders, 1u, __ATOMIC_SEQ_CST);
+    const unsigned count = __atomic_load_n(&gPageCount, __ATOMIC_SEQ_CST);
+    for (unsigned i = 0; i < count; ++i)
+      if (gPages[i].pa == (pa & ~0xfffull)) { va = gPages[i].va; return; }
+    __atomic_sub_fetch(&gPageReaders, 1u, __ATOMIC_SEQ_CST);
+    PageGuard guard;
+    va = pageVaLocked(pa);
+    __atomic_add_fetch(&gPageReaders, 1u, __ATOMIC_SEQ_CST);
+    guard.release();
+  }
+  ~PageAccess() { __atomic_sub_fetch(&gPageReaders, 1u, __ATOMIC_SEQ_CST); }
+};
 
 uint32_t load(uint64_t pa)
 {
-  const uintptr_t va = pageVa(pa);
+  PageAccess page(pa);
+  const uintptr_t va = page.va;
   if (!va) {
-    ++gMapFailures;
+    __atomic_add_fetch(&gMapFailures, 1u, __ATOMIC_RELAXED);
     return 0xffffffffu;
   }
-  ++gLoads;
+  __atomic_add_fetch(&gLoads, 1ull, __ATOMIC_RELAXED);
   return rd32(va + uintptr_t(pa & 0xfff));
 }
 // Levels 5 and 6 only (XhciHost.h decides what and when), each store followed by a dsb.
 void store(uint64_t pa, uint32_t v)
 {
-  const uintptr_t va = pageVa(pa);
+  PageAccess page(pa);
+  const uintptr_t va = page.va;
   if (!va) {
-    ++gMapFailures;
+    __atomic_add_fetch(&gMapFailures, 1u, __ATOMIC_RELAXED);
     return;
   }
-  ++gStores;
+  __atomic_add_fetch(&gStores, 1ull, __ATOMIC_RELAXED);
   wr32(va + uintptr_t(pa & 0xfff), v);
   dsb();
 }

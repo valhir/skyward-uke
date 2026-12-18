@@ -54,7 +54,7 @@ DeviceLease lease;
 DomainOwner domain;
 bool claimed, network;
 pianoirq::Waiter activity;
-bool suspending;
+bool suspending, deviceStopping;
 IONotifier *sleepNotifier;
 
 IOReturn sleepNotice(void *, void *, natural_t msg, IOService *, void *, vm_size_t)
@@ -200,7 +200,9 @@ bool takeover()
 void worker(void *ctx, wait_result_t)
 {
   auto *service = static_cast<IOService *>(ctx);
-  IOSleep(gArgs.delay * 1000);
+  for (unsigned t = 0; t < gArgs.delay * 10 && !__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE); ++t)
+    IOSleep(100);
+  if (__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE)) { service->release(); return; }
   const bool net = arg("piano-usb-net") == 1 && pianonet::init(&gadget.netStats) && pianonet::startThread(service);
   IOLockLock(deviceGate);
   network = net;
@@ -212,6 +214,11 @@ void worker(void *ctx, wait_result_t)
     const uint32_t seen = activity.now();
     unsigned delay = 100;
     IOLockLock(deviceGate);
+    if (__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE)) {
+      IOLockUnlock(deviceGate);
+      service->release();
+      return;
+    }
     if (!suspending && lease.awake && lease.state == kHoStarting && device.clocked())
       lease.state = takeover() ? kHoDevice : kHoFailed;
     if (lease.canPoll()) {
@@ -255,25 +262,49 @@ class PianoDwc3 : public IOService {
   {
     if (!IOService::start(provider) || __atomic_exchange_n(&claimed, true, __ATOMIC_ACQ_REL)) return false;
     deviceGate = IOLockAlloc();
+    gPageLock = IOLockAlloc();
+    auto fail = [&]() {
+      if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+      if (deviceGate) { IOLockFree(deviceGate); deviceGate = nullptr; }
+      if (gPageLock) { IOLockFree(gPageLock); gPageLock = nullptr; }
+      return false;
+    };
     gArgs.handoff = arg("piano-usb-handoff") == 1;
     gArgs.pid = arg("piano-usb-pid", kProduct) & 0xffff;
     gArgs.utmi = arg("piano-usb-utmi", 1) != 0;
     gArgs.delay = arg("piano-usb-delay");
-    if (!deviceGate || gArgs.delay > 600 || arg("piano-usb-smmu", 2) != 2 ||
+    if (!deviceGate || !gPageLock || gArgs.delay > 600 || arg("piano-usb-smmu", 2) != 2 ||
         (!warmDevice() && !(arg("piano-usb-cold") == 1 && coldDevice(gHal) && warmDevice())) || !domain.begin()) {
       note("requires device role, clocks and identity S1");
-      return false;
+      return fail();
     }
     domain.finish(smmuSetup(2), gIdentityTx.held);
-    if (!domain.borrow() || !dmaAlloc(Layout::kBytes)) return false;
+    if (!domain.borrow() || !dmaAlloc(Layout::kBytes)) return fail();
     setProperty("piano-usb", arg("piano-usb"), 32);
-    if (pianopower::join(this) != kIOReturnSuccess) return false;
+    if (pianopower::join(this) != kIOReturnSuccess) { PMstop(); return fail(); }
     sleepNotifier = registerPrioritySleepWakeInterest(sleepNotice, this, nullptr);
     thread_t t = nullptr;
-    if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) { PMstop(); return false; }
+    retain();
+    if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) { release(); PMstop(); return fail(); }
     thread_deallocate(t);
     registerService();
     return true;
+  }
+
+  void stop(IOService *provider) override
+  {
+    if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+    PMstop();
+    IOLockLock(deviceGate);
+    __atomic_store_n(&deviceStopping, true, __ATOMIC_RELEASE);
+    // A borrower may still own the shared stream. Leave its DMA mappings
+    // pinned and never reset a controller that was handed off.
+    if (lease.canPoll() && device.clocked()) (void)parkDevice(device, gadget);
+    lease.awake = false;
+    if (network) pianonet::link(false, 0);
+    IOLockUnlock(deviceGate);
+    activity.kick();
+    IOService::stop(provider);
   }
 
   IOReturn setPowerState(unsigned long state, IOService *) override
@@ -303,6 +334,10 @@ class PianoDwc3 : public IOService {
       return IOService::callPlatformFunction(name, wait, a, b, c, token);
     if (!deviceGate || !gArgs.handoff) return kIOReturnUnsupported;
     IOLockLock(deviceGate);
+    if (__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE)) {
+      IOLockUnlock(deviceGate);
+      return kIOReturnOffline;
+    }
     bool ok = false;
     if (name->isEqualTo(kDomainFsrFunction)) {
       if (a && lease.canInspect(token) && domain.borrow() && gIdentityReady) {

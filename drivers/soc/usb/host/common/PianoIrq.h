@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoIrq.h: interrupts for piano's native kexts (SM8750, k27 XNU at EL1 under Gunyah), and the adaptive polling that stands in
+// PianoIrq.h: interrupts for piano's native kexts (SM8635 cliffs, k27 XNU at EL1 under Gunyah), and the adaptive polling that stands in
 // when there is none. Shared by PianoDwc3, PianoInput and PianoTouch; PianoKeyboard's change is described in docs/power-irq.md.
 // Facts and the reasoning behind them: docs/power-irq.md. Written for UniXNU-piano; Linux drivers (pinctrl-msm, qcom-pdc,
 // spmi-pmic-arb, dwc3) were read as the specification of the hardware only, nothing is taken from their code.
@@ -76,9 +76,9 @@ constexpr uint64_t kPdcSpiCfg = 0x164400f0;
 constexpr uint32_t kPdcSpiCfgBytes = 0x64;
 
 namespace tlmm {
-// pinctrl@f100000 (sm8750-tlmm, 216 GPIOs, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.
+// pinctrl@f100000 (SM8635 cliffs pinctrl-cliffs.ko, 178 GPIOs, 0x1000 per GPIO): CTL, IO, INTR_CFG, INTR_STATUS.
 constexpr uint64_t kBase = 0x0f100000;
-constexpr uint32_t kBytes = 0x102000, kStride = 0x1000, kGpios = 216;
+constexpr uint32_t kBytes = 0xb2000, kStride = 0x1000, kGpios = 178;
 constexpr uint32_t kCtl = 0x0, kIo = 0x4, kIntrCfg = 0x8, kIntrStatus = 0xc;
 // INTR_CFG: bit 0 enable (to the target's line), 1 polarity, 3:2 detection (0 level, 1 rising, 2 falling, 3 both; every edge
 // mode with the polarity bit set), 4 raw status (latch into INTR_STATUS even while not enabled), 6 wakeup present (read only),
@@ -399,6 +399,7 @@ struct Shared {
 struct Owner {
   uintptr_t va;   // the whole TLMM block
   SpiLine line;
+  OSData *resource = nullptr; // retained for the lifetime of every Shared pointer we hand out
 };
 inline Owner &owner()
 {
@@ -439,7 +440,22 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
     return nullptr;
   }
   for (unsigned attempt = 0;; ++attempt) {
-    if (OSData *d = OSDynamicCast(OSData, resources->getProperty(kResource))) {
+    OSObject *object = resources->copyProperty(kResource);
+    OSData *candidate = OSDynamicCast(OSData, object);
+    if (candidate) {
+      Owner &o = owner();
+      OSData *pinned = __atomic_load_n(&o.resource, __ATOMIC_ACQUIRE);
+      if (!pinned) {
+        candidate->retain();
+        OSData *held = candidate;
+        OSData *empty = nullptr;
+        if (!__atomic_compare_exchange_n(&o.resource, &empty, held, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+          held->release();
+          pinned = empty;
+        } else pinned = held;
+      }
+      candidate->release(); // copyProperty's retained reference; Owner keeps the lifetime reference
+      OSData *d = pinned;
       Shared *s = d->getLength() == sizeof(Shared) ? static_cast<Shared *>(const_cast<void *>(d->getBytesNoCopy())) : nullptr;
       if (!s || s->magic != kMagic || s->version != kVersion) {
         snprintf(why, whySize, "%s has another layout", kResource);
@@ -447,6 +463,7 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
       }
       return s;
     }
+    if (object) object->release();
     if (attempt) {   // another kext is attaching: its table appears within a few milliseconds
       if (attempt > 300) {
         snprintf(why, whySize, "INTID %u is taken but %s never appeared", intid(kSpiTlmmSummary), kResource);
@@ -492,6 +509,11 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
       s->state = r == kIOReturnSuccess ? kStateUp : kStateRefused;
       if (r != kIOReturnSuccess) snprintf(why, whySize, "armcpu_spi_attach(%u): %#x", s->intid, r);
     }
+    Owner &publishedOwner = owner();
+    d->retain();
+    OSData *held = d;
+    OSData *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&publishedOwner.resource, &empty, held, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) held->release();
     IOService::publishResource(kResource, d);
     d->release();
     return s;

@@ -194,10 +194,18 @@ void stage(int32_t value, const char *what)
 
 #include "UsbMmio.inc"
 
+uintptr_t pageVa(uint64_t pa)
+{
+  PageGuard guard;
+  return pageVaLocked(pa);
+}
+
 void unmapAll()
 {
-  for (unsigned i = 0; i < gPageCount; ++i) gPages[i].map->release();
-  gPageCount = 0;
+  PageGuard guard;
+  const unsigned count = __atomic_exchange_n(&gPageCount, 0u, __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&gPageReaders, __ATOMIC_SEQ_CST)) IOSleep(1);
+  for (unsigned i = 0; i < count; ++i) gPages[i].map->release();
 }
 
 // ------------------------------------------------------------------------------------------------------------ SPMI (read only)
@@ -2440,6 +2448,8 @@ bool liveUp(LiveHost &h)
     gReturnSafe = !gRepSaved.valid;
     return false;
   }
+  if (gArgs.level == 3 || gArgs.level == 4)
+    __atomic_store_n(&gStandaloneHwArmed, 1u, __ATOMIC_RELEASE);
   h.sw = {};
   if (!hostSwitchLogged(h.sw)) {
     loanFailure("dwc3-role-switch");
@@ -2486,6 +2496,11 @@ bool liveUp(LiveHost &h)
       else gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
       return false;
     }
+    if (gArgs.level == 3 || gArgs.level == 4) {
+      gStandaloneXhci = h.x;
+      __atomic_store_n(&gStandaloneXhciStopped, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gStandaloneXhciLive, 1u, __ATOMIC_RELEASE);
+    }
     const XhciAt at = xhciAt(h.x);
     const uint64_t readyEnd = nowMs() + 1000;
     while ((gHal.rd(at.op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd && nowMs() < gHostDeadline) IOSleep(10);
@@ -2529,6 +2544,11 @@ bool liveUp(LiveHost &h)
     portsReport(h.pr, ports, sizeof ports);
     note("hand-off: host ports %s", ports);
     h.x = h.pr.x;
+    if ((gArgs.level == 3 || gArgs.level == 4) && h.pr.running) {
+      gStandaloneXhci = h.x;
+      __atomic_store_n(&gStandaloneXhciStopped, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gStandaloneXhciLive, 1u, __ATOMIC_RELEASE);
+    }
     const unsigned count = h.x.maxPorts < 16 ? h.x.maxPorts : 16;
     for (unsigned i = 1; i <= count; ++i) h.last[i - 1] = gHal.rd(portscAt(h.x, i)) & ~kPortChangeBits;
   }
@@ -2913,6 +2933,16 @@ class PianoUsbHost : public IOService {
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   IOReturn setProperties(OSObject *properties) override;
+  void stop(IOService *provider) override
+  {
+    __atomic_store_n(&gStandaloneStop, 1u, __ATOMIC_RELEASE);
+    gStandaloneWake.kick();
+    gPortWake.kick();
+    if (hostNotifier) { hostNotifier->remove(); hostNotifier = nullptr; }
+    if (gArgs.level >= 3) PMstop();
+    muyu_power_bind_host(nullptr);
+    IOService::stop(provider);
+  }
   IOReturn setPowerState(unsigned long state, IOService *) override
   {
     if (state == pianopower::kOn) { sleepRequest(false); return pianopower::kAckNow; }
@@ -2970,6 +3000,7 @@ IOReturn PianoUsbHost::setProperties(OSObject *properties)
 bool PianoUsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  if (!gPageLock && !(gPageLock = IOLockAlloc())) return false;
   if (!gArgs.level && gArgs.power > 0) {
     // Keep the legacy power properties without starting a USB worker.
     gStandaloneService = this;
@@ -3043,7 +3074,11 @@ bool PianoUsbHost::start(IOService *provider)
   setProperty("piano-usbhost", gArgs.level, 32);
   if (gArgs.level >= 3) {
     if (pianopower::join(this) != kIOReturnSuccess) {
+      PMstop();
+      muyu_power_bind_host(nullptr);
+      gStandaloneService = nullptr;
       if (powerWaitsForHost) muyu_power_host_ready();
+      if (gPageLock) { IOLockFree(gPageLock); gPageLock = nullptr; }
       return false;
     }
     hostNotifier = registerPrioritySleepWakeInterest(hostNotice, this, nullptr);
@@ -3052,10 +3087,13 @@ bool PianoUsbHost::start(IOService *provider)
     registerService();   // installs the two actions; the status item finds the published trace by matching
   }
   thread_t t = nullptr;
+  retain();
   if (kernel_thread_start(&PianoUsbHost::thread, this, &t) != KERN_SUCCESS) {
+    release();
     stage(-1, "no thread");
     if (powerWaitsForHost) muyu_power_host_ready();
-    return true;
+    if (gPageLock) { IOLockFree(gPageLock); gPageLock = nullptr; }
+    return false;
   }
   thread_deallocate(t);
   return true;
@@ -3064,7 +3102,9 @@ bool PianoUsbHost::start(IOService *provider)
 void PianoUsbHost::thread(void *self, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-usbhost");
-  static_cast<PianoUsbHost *>(self)->run();
+  auto *host = static_cast<PianoUsbHost *>(self);
+  host->run();
+  host->release();
 }
 
 void PianoUsbHost::run()

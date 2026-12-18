@@ -44,6 +44,11 @@ static constexpr int32_t kEmergSocExit = 980;    // 98.0 C
 static constexpr int32_t kEmergGpuExit = 900;    // 90.0 C
 
 static constexpr uint32_t kInvalidStreakLimit = 5u;
+// A single TSENS channel is useful for emergency escalation, but is not
+// sufficient to clear a degraded-sensor fallback. This keeps one failed
+// sensor from freezing the whole policy while requiring a small quorum for
+// normal operation.
+static constexpr uint16_t kMinimumValidSensors = 2u;
 static constexpr uint32_t kWarmCpuCapPct = 75u;
 static constexpr uint32_t kHotCpuCapPct = 40u;
 static constexpr uint32_t kEmergCpuPct = 1u;     // sentinel: LUT index 0 (lowest OPP)
@@ -199,7 +204,10 @@ struct ThermalGuardState {
         const uint32_t prevStage = stage;
         const bool prevUnreadable = unreadableActive;
 
-        if (sample.validCount == 0u) {
+        const bool belowQuorum = sample.validCount < kMinimumValidSensors;
+        if (sample.validCount > 0u)
+            everValid = true;
+        if (belowQuorum) {
             ++invalidStreak;
             const uint32_t limit = everValid ? kInvalidStreakLimit : 3u;
             if (invalidStreak >= limit) {
@@ -208,9 +216,12 @@ struct ThermalGuardState {
                 if (gpuStage < 1u) gpuStage = 1u;
             }
         } else {
-            everValid = true;
             invalidStreak = 0u;
             unreadableActive = false;
+        }
+        if (sample.validCount > 0u) {
+            // Keep using every valid channel, including a lone hot channel,
+            // so a partial readout can still trigger stronger protection.
             if (sample.socMaxDeci > peakDeci) peakDeci = sample.socMaxDeci;
 
             cpuStage = stepDomain(cpuStage, sample.socMaxDeci, kWarmSocEnter, kWarmSocExit,

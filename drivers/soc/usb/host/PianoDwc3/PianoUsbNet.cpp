@@ -220,10 +220,10 @@ void netThread(void *arg, wait_result_t)
     if (IOService *bsd = IOService::waitForMatchingService(matching)) bsd->release();
     matching->release();
   }
-  gNet = publish(owner);
+  if (!owner->isInactive()) gNet = publish(owner);
   bool named = false, first = true;
   uint64_t reported = 0, last[3] = {};
-  for (;;) {
+  while (!owner->isInactive()) {
     IOLockLock(gNetLock);
     if (!gFromHost.used() && !gLinkChanged && !first) {
       uint64_t deadline = 0;
@@ -262,6 +262,8 @@ void netThread(void *arg, wait_result_t)
       IOLog("PianoDwc3: net: %s\n", line);
     }
   }
+  OSSafeReleaseNULL(gNet);
+  owner->release();
 }
 }  // namespace
 
@@ -281,7 +283,8 @@ bool init(const ncm::NetStats *gadget)
 bool startThread(IOService *owner)
 {
   thread_t thread = nullptr;
-  if (kernel_thread_start(netThread, owner, &thread) != KERN_SUCCESS) return false;
+  owner->retain();
+  if (kernel_thread_start(netThread, owner, &thread) != KERN_SUCCESS) { owner->release(); return false; }
   thread_deallocate(thread);
   return true;
 }

@@ -184,6 +184,30 @@ int main() {
         CHECK(d.stage == 0 && !d.unreadableFallback && d.changed && d.cpuPct == 85 && d.gpuCapLevel == 0);
     }
 
+    // 5b. Partial sensor quorum. One valid channel can still escalate a hot
+    // reading, but repeated lone-channel samples enter bounded fallback until
+    // at least two channels are valid again.
+    {
+        ThermalGuardState g{};
+        ThermalSample one{};
+        one.validCount = 1;
+        one.socMaxDeci = 1080;
+        one.cpuMaxDeci = 1080;
+        CHECK(g.update(one, 85).stage == 3);
+        ThermalSample coolOne{};
+        coolOne.validCount = 1;
+        coolOne.socMaxDeci = 450;
+        coolOne.cpuMaxDeci = 450;
+        CHECK(!g.update(coolOne, 85).unreadableFallback);
+        CHECK(!g.update(coolOne, 85).unreadableFallback);
+        CHECK(!g.update(coolOne, 85).unreadableFallback);
+        CHECK(g.update(coolOne, 85).unreadableFallback);
+        ThermalSample quorum = coolOne;
+        quorum.validCount = kMinimumValidSensors;
+        auto recovered = g.update(quorum, 85);
+        CHECK(!recovered.unreadableFallback && recovered.stage == 0);
+    }
+
     // 6. targetLutIndex boundary checks (including Emergency -> LUT[0])
     {
         CHECK(targetLutIndex(20, kEmergCpuPct) == 0u);

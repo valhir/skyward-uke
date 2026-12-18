@@ -563,6 +563,8 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     return SYSCTL_OUT(req, buf, size_t(len) + 1);
 }
 
+static uint32_t gLastInputSource;
+
 static void publish(IOService *svc, const Snapshot &s)
 {
     const auto &t = s.sample;
@@ -579,22 +581,28 @@ static void publish(IOService *svc, const Snapshot &s)
     svc->setProperty("PowerValid", s.power.valid);
     svc->setProperty("OnAC", s.power.ac);
     svc->setProperty("PmicTempValid", s.power.pmic != -2049);
-    number("BatteryPercent", s.power.percent);
+    number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
+    if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
+    else svc->removeProperty("BatteryPercent");
+    auto temperature = [svc](const char *key, int32_t value) {
+        if (value == -2049) svc->removeProperty(key);
+        else svc->setProperty(key, uint32_t(value), 32); // signed deci-C, including subzero readings
+    };
     number("SampleIntervalMs", s.interval);
     number("ThermalStage", s.stage);
     number("SmoothBand", s.band);
     number("ValidSensors", t.validCount);
     number("gpuCapLevel", s.cap);
-    number("SocMaxDeciC", t.socMaxDeci);
-    number("CpuMaxDeciC", t.cpuMaxDeci);
-    number("GpuMaxDeciC", t.gpuMaxDeci);
-    number("VideoDeciC", t.videoDeci);
-    number("DdrDeciC", t.ddrDeci);
-    number("CameraMaxDeciC", t.cameraDeci);
-    number("ModemMaxDeciC", t.modemDeci);
-    number("AossMaxDeciC", t.aossDeci);
-    number("BatteryDeciC", s.power.battery);
-    number("PmicDieDeciC", s.power.pmic);
+    temperature("SocMaxDeciC", t.socMaxDeci);
+    temperature("CpuMaxDeciC", t.cpuMaxDeci);
+    temperature("GpuMaxDeciC", t.gpuMaxDeci);
+    temperature("VideoDeciC", t.videoDeci);
+    temperature("DdrDeciC", t.ddrDeci);
+    temperature("CameraMaxDeciC", t.cameraDeci);
+    temperature("ModemMaxDeciC", t.modemDeci);
+    temperature("AossMaxDeciC", t.aossDeci);
+    temperature("BatteryDeciC", s.power.battery);
+    temperature("PmicDieDeciC", s.power.pmic);
     for (unsigned d = 0; d < 3; ++d) {
         char key[40];
         snprintf(key, sizeof(key), "Cpu%uLiveMHz", d);
@@ -612,13 +620,19 @@ static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_
     uint32_t requested = 0, live = 0;
     if (r && (r[kRegEnable / 4] & 1u)) {
         live = ((r[kRegDomainState / 4] & 255u) * 192u + 5u) / 10u;
-        unsigned idx = 0;
-        const unsigned slots = (r[kRegDcvsCtrl / 4] & 1u) ? kEpssCores[d] : 1u;
-        for (unsigned i = 0; i < slots; ++i) {
-            const unsigned vote = r[kRegPerfState / 4 + i] & 255u;
-            if (vote > idx) idx = vote;
+        unsigned count = 0, last = 0;
+        for (; count < kMaxLut; ++count) {
+            const unsigned value = r[kRegFreqLut / 4 + count] & 255u;
+            if (!value || value == last) break;
+            last = value;
         }
-        if (idx < kMaxLut) requested = ((r[kRegFreqLut / 4 + idx] & 255u) * 192u + 5u) / 10u;
+        // As in applyCpuEpssMapped, a valid nonzero sibling vote also indicates per-core slots.
+        unsigned idx = 0;
+        for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i) {
+            const unsigned vote = r[kRegPerfState / 4 + i] & 255u;
+            if (vote < count && vote > idx) idx = vote;
+        }
+        if (count) requested = ((r[kRegFreqLut / 4 + idx] & 255u) * 192u + 5u) / 10u;
     }
     m.observe(now, requested, live, busy);
 }
@@ -767,7 +781,7 @@ static void governorThread(void *context, wait_result_t)
     const bool performance = bootArg("muyu-thermal-performance", 0) == 1;
     Protection protection{};
     bool emergencyVoted = false;
-    bool halted = false, low = false, dark = false, seenDisplayOn = false;
+    bool halted = false, low = false, dark = false;
     uint64_t nextSample = 0, nextPower = 0, nextPublish = 0, nextLoad = 0;
     uint64_t selfTicks[8] = {};
     CoreActivityDelta actDelta{};
@@ -789,8 +803,7 @@ static void governorThread(void *context, wait_result_t)
         const uint64_t nowMs = uptimeMs();
         const uint64_t elapsedMs = nowMs - startMs;
         const bool wasDark = dark;
-        if (gDisplay.state() == pianodisplay::kOn) seenDisplayOn = true;
-        dark = (seenDisplayOn && gDisplay.dark()) || __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
+        dark = gDisplay.dark() || __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
         __atomic_store_n(&gParked, uint32_t(dark), __ATOMIC_RELEASE);
         if (dark != wasDark) {
             __atomic_store_n(&gLastFrameMs, 0ull, __ATOMIC_RELEASE);
@@ -823,9 +836,9 @@ static void governorThread(void *context, wait_result_t)
             status.fallback = decision.unreadableFallback;
             status.interval = protection.intervalMs(dark);
             nextSample = nowMs + status.interval;
-            if (!protection.missingHot) emergencyVoted = false;
-            if (protection.missingHot && !basePct && status.shutdown) {
-                // Explicit shutdown opt-in permits an emergency-only downvote in diagnostic mode.
+            if (!protection.missingHot && sample.socMaxDeci < kEmergSocExit) emergencyVoted = false;
+            if (!basePct && (protection.missingHot || sample.socMaxDeci >= kEmergSocEnter)) {
+                // Emergency downvote is independent of the shutdown opt-in.
                 // Do not raise the clocks afterwards without a configured CPU governor.
                 if (!emergencyVoted || trip) {
                     const uint32_t minimum[] = {1, 1, 1};
@@ -1086,6 +1099,9 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("piano-perf-input")) {
+        const uintptr_t source = reinterpret_cast<uintptr_t>(p1);
+        if (source < 1 || source > 4) return kIOReturnBadArgument;
+        __atomic_store_n(&gLastInputSource, uint32_t(source), __ATOMIC_RELAXED);
         __atomic_add_fetch(&gTouchEvents, 1u, __ATOMIC_RELEASE);
         if (!__atomic_load_n(&gParked, __ATOMIC_ACQUIRE)) signalChange();
         return kIOReturnSuccess;

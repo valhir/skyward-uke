@@ -55,6 +55,7 @@ struct UfsPowerStatus {
   uint32_t hceSaved = 0, utrlbaSaved = 0, utrlbauSaved = 0, utrlrsrSaved = 0;
 };
 static UfsPowerStatus gPower;
+static bool gPanicClockBlocked;
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
 static const char *gPowerVeto = nullptr;
 
@@ -291,8 +292,11 @@ static bool hostSuspend (void)
   gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
   step = "clock gate";
+  __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_RELEASE);
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
+    gPower.clocksGated = 0;
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_RELEASE);
     linkTouched = true;
     goto relink;
   }
@@ -366,6 +370,7 @@ static bool hostResume (void)
   }
   ++gPower.resumes;
   gPower.state = UfsPower::On;
+  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_RELEASE);
   hostCpuQosResume ();
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "

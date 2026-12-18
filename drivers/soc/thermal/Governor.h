@@ -60,7 +60,7 @@ struct Protection {
     bool sustained = false, fast = false;
     // Gaps, unverified values and changes of sensor cannot qualify for shutdown.
     bool update(uint64_t now, const ThermalSample &s, unsigned stage, unsigned band) {
-        if (now < last || now - last > 60) active = 0;
+        if (now < last || now - last > 250) active = 0;
         last = now;
         missingHot = (missingHot & ~s.verifiedMask) | s.criticalMask;
         bool qualified = false;

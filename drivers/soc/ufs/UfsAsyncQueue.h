@@ -166,7 +166,8 @@ class UfsAsyncEngine {
   void pushReadyLocked (const UfsAsyncCompletion &item)
   {
     const unsigned next = (readyTail + 1U) % kReadyCap;
-    if (next == readyHead) return;
+    // Admission below reserves a completion per outstanding transfer.
+    if (next == readyHead) __builtin_trap (); // violated queue invariant
     ready[readyTail] = item;
     readyTail = next;
   }
@@ -187,7 +188,9 @@ class UfsAsyncEngine {
     if (slot >= maxSlots || entry >= 32 || !deadline || (!directWait && !cb)) return false;
     const uint64_t nowTick = port.now ();
     port.lockIrq ();
-    if (poisoned || slots[slot].active || (outstanding & (1U << entry))) {
+    const unsigned queued = (readyTail + kReadyCap - readyHead) % kReadyCap;
+    if (queued + unsigned (__builtin_popcount (outstanding)) >= kReadyCap - 1U ||
+        poisoned || slots[slot].active || (outstanding & (1U << entry))) {
       port.unlockIrq ();
       return false;
     }

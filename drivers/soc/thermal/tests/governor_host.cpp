@@ -102,8 +102,9 @@ static void protection() {
     other.criticalMask = 1ull << 34;
     for (unsigned i = 0; i < 200; ++i) assert(!p.update(1700+i*15, i%2 ? other : hot, 3, 3));
     for (unsigned i = 0; i < 65; ++i) assert(!p.update(5000+i*15, hot, 3, 3));
-    assert(!p.update(6100, hot, 3, 3)); // lost coverage over a sleep or long stall
-    assert(!p.update(6115, cool, 0, 0));
+    assert(p.update(6100, hot, 3, 3)); // a 140 ms scheduling stall retains coverage
+    assert(!p.update(6400, hot, 3, 3)); // lost coverage over a sleep or long stall
+    assert(!p.update(6415, cool, 0, 0));
 }
 
 static void accounting() {

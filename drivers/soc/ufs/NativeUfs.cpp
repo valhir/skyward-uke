@@ -1210,7 +1210,16 @@ extern "C" int native_ufs_store_write_async (uint64_t rel, uint32_t blocks, cons
   return 1;
 }
 
-// Atomic all-or-nothing non-blocking zero-copy batch submission directly into client physical pages.
+// A lost watchdog or completion wake must not strand the RamBlock waiter.
+// Called from a worker without its wait lock, with a submitted batch pinned.
+extern "C" void native_ufs_store_recover_wait (void)
+{
+  gAsyncEngine.checkTimeouts (mach_absolute_time ());
+  gAsyncEngine.drainCompletions ();
+}
+
+// Non-blocking zero-copy batch. A positive short count is a failed batch
+// with exactly that many callbacks still owned by the transport.
 // Returns: -1 refused before any doorbell (fallback), 0 transport/bounds error, >0 sub-commands submitted.
 extern "C" int native_ufs_store_submit_pages_batch_async (int write, int fua, uint64_t rel, uint32_t blocks,
                                                           void *mdPtr, uint64_t baseOffset,
@@ -2517,6 +2526,7 @@ static bool nvramFlushToUfs (uintptr_t va, uint64_t pstoreBytes, uint8_t *bounce
 
 extern "C" int native_ufs_log_panic (void)
 {
+  if (__atomic_load_n (&gPanicClockBlocked, __ATOMIC_ACQUIRE) || gPower.state != UfsPower::On || gPower.clocksGated) return 0;
   if (__atomic_exchange_n (&gPanicFlushed, 1U, __ATOMIC_ACQ_REL)) return 0;
   const uintptr_t va = __atomic_load_n (&gLogPstoreVa, __ATOMIC_ACQUIRE);
   if (!va || !gLogPanicBounce || !gLogRegionBlocks || !gHost.ready || gHost.poisoned) return 0;

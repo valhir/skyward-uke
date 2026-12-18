@@ -957,7 +957,8 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
   return kIOReturnSuccess;
 }
 
-// Atomic all-or-nothing non-blocking zero-copy batch submission directly into client physical pages.
+// Reserve and validate the complete batch before issuing commands. A later
+// failure leaves a submitted prefix whose callbacks still own client pages.
 // Splits `totalBlocks` uniformly into commands of up to kXferMax (1 MiB, up to 256 PRDs each).
 // Returns:
 //   -1 : refused before any doorbell (slots busy, segments unaligned/unreachable, > kMaxBatchCmds); caller falls back cleanly
@@ -1050,7 +1051,12 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     }
     if (status != kIOReturnSuccess) {
       hostCpuQosEnd ();
+      req.cb = nullptr;
+      req.ctx = nullptr;
       for (unsigned j = c; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      // DirectAsyncBatch::finishMultiSubmit marks a short prefix failed and
+      // waits for every accepted command. Never fall back after a doorbell.
+      if (!submitted && status == kIOReturnUnsupported) return -1;
       return submitted;
     }
     ++submitted;

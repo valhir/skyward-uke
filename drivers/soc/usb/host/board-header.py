@@ -20,14 +20,31 @@ def main():
     taken = {
         "restart reason": (uefi["sdam_restart_offset"], 1),
         "sleep forensics": (board["sleep"]["sdam_poll_offset"], 8),
+        # tools/boot-hook.py SDAM_RESERVED (0x48 belongs to restart reason).
+        "stock restart": (0x49, 1),
+        "stock 0x4e": (0x4e, 1),
+        "stock 0x58": (0x58, 1),
+        "stock log": (0x5a, 8),
         "reset cause": (0x66, 1),
+        "stock 0x67": (0x67, 1),
+        "wake IRQ": (0x68, 8),
+        "XNU RTC": (0x72, 4),
         "stock alarm log": (0x76, 6),
+        "stock 0x7c": (0x7c, 1),
+        "trace_sdam_offset": (trace, 4),
     }
-    if not 0x45 <= trace <= 0x7f - 3:
-        raise SystemExit(f"trace_sdam_offset {trace:#x}: 4 bytes inside SDAM2 0x45..0x7f")
+    if type(trace) is not int or not 0x45 <= trace <= 0x78 - 3:
+        raise SystemExit("trace_sdam_offset: 4 bytes inside SDAM2 0x45..0x78")
+    if type(board["sleep"]["sdam_poll_offset"]) is not int or board["sleep"]["sdam_poll_offset"] > 0x78 - 7:
+        raise SystemExit("sdam_poll_offset: 8 bytes inside SDAM2 0x40..0x78")
+    occupied = {}
     for name, (first, count) in taken.items():
-        if first < trace + 4 and trace < first + count:
-            raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
+        if type(first) is not int or not 0x40 <= first <= 0x80 - count:
+            raise SystemExit(f"{name}: expected {count} bytes inside SDAM2")
+        for offset in range(first, first + count):
+            if offset in occupied:
+                raise SystemExit(f"{name} overlaps {occupied[offset]} at {offset:#x}")
+            occupied[offset] = name
     rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
     args.output.write_text("\n".join([
         "// SPDX-License-Identifier: BSD-2-Clause-Patent",

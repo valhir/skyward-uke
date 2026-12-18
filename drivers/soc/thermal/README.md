@@ -19,7 +19,7 @@
 
 | 参数 | 默认值 | 行为 |
 | --- | --- | --- |
-| `muyu-cpufreq` | 0 | 0 默认只读，非零按 LUT 百分比请求，最高 95 |
+| `muyu-cpufreq` | 0 | 0 仅在紧急高温时降频，非零按 LUT 百分比请求，最高 95 |
 | `muyu-cpufreq-mid` | 65 | 中档，受基础上限约束 |
 | `muyu-cpufreq-prime` | 基础值 | Prime 上限，0 沿用基础值 |
 | `muyu-cpufreq-idle` | 0 | 0 固定基础请求并接受温控，非零启用按负载调频 |
@@ -34,8 +34,8 @@
 正常亮屏每 500 ms 采样，灭屏每 1000 ms 采样。GPU ≥85°C 或 SoC ≥100°C、热保护阶段非零、平滑限频带非零、临界通道失读时，采样目标间隔为 15 ms。温度退出快采有 3°C 滞回，还需退出全部降频阶段。周期是线程调度目标，非硬实时保证。SM8635 尚未验证中断路由和阈值寄存器归属，保留只读轮询，不改中断掩码和固件阈值。
 
 - 平滑降频从 85°C 起。SoC ≥105°C 或 GPU ≥97°C 进入紧急档，已启用的三簇调频请求 LUT[0]，GPU 上限为 L1。紧急档退出阈值分别为 98°C 和 90°C，后续逐档解除。
-- 对 35 路分别计时。仅同一通道连续 ≥107°C 满 1000 ms，且每次均有硬件 VALID、相邻采样间隔 ≤60 ms，才确认临界。跨通道、休眠长间隙、降温和失读都会中断计时。重复但没有 VALID 的读数只用于限频。曾经临界的通道失读时保留最低上限，直到该路重新有效且低于 107°C。
-- 默认仅限频并记录。显式启用停机时，通过 XNU `reboot_kernel(RB_HALT, ...)` 走有序关闭流程，单次启动至多调用一次。若显式启用停机但 `muyu-cpufreq=0`，临界保护允许向最低档投票，之后不主动升频。普通只读模式不写 CPU。不要通过加热平板验证停机。
+- 对 35 路分别计时。仅同一通道连续 ≥107°C 满 1000 ms，且每次均有硬件 VALID、相邻采样间隔 ≤250 ms，才确认临界。跨通道、休眠长间隙、降温和失读都会中断计时。重复但没有 VALID 的读数只用于限频。曾经临界的通道失读时保留最低上限，直到该路重新有效且低于 107°C。
+- 默认仅限频并记录。显式启用停机时，通过 XNU `reboot_kernel(RB_HALT, ...)` 走有序关闭流程，单次启动至多调用一次。`muyu-cpufreq=0` 时，SoC 温度达到 105°C 也会向最低档投票，之后不主动升频。此保护与停机开关独立。不要通过加热平板验证停机。
 - GPU 上限变化时主动通知 MuyuGpu，唤醒 DCVS，优先级高于 Touch Boost、Frame Floor 和用户设置的最低档。模式 9 的固定频率路径在 GPU 启动完成后由 GPU 自身的桥接线程执行降档与恢复。MuyuThermal 不写 GMU 寄存器。
 
 ## 场景策略
@@ -52,7 +52,7 @@
 
 读取 MuyuPowerSource 发布的 AppleSmartBattery。TelemetryValid 有效时按 ExternalConnected、AtWarnLevel、AtCriticalLevel 和 CurrentCapacity 选择策略。电池 ≤15% 进入低电量，升至 >18% 解除。支持可选 LowPowerMode / HighPowerMode。当前电源驱动的 MuyuPowerActiveMode 表示主动充电控制，不能用来证明系统开启了高性能模式。
 
-电池 Temperature 从百分之一摄氏度转为十分之一摄氏度。PMIC 仅接收有明确单位的可选 PmicDieDeciC。当前电源驱动没有该数据源，故 PmicTempValid 为假，缺失温度统一为 -2049。没有使用未验证的 SPMI/ADC 访问，也不会用电池或充电器温度代替 PMIC。两个参考值均不参与 SoC 停机判定。
+电池 Temperature 从百分之一摄氏度转为十分之一摄氏度。PMIC 仅接收有明确单位的可选 PmicDieDeciC。当前电源驱动没有该数据源，故 PmicTempValid 为假，缺失温度在内部表示为 -2049，IORegistry 中移除对应属性。没有使用未验证的 SPMI/ADC 访问，也不会用电池或充电器温度代替 PMIC。两个参考值均不参与 SoC 停机判定。
 
 面板状态由 NativeGopDisplay 的 piano-display-power 通知提供，假息屏由 PianoPolicy 的 muyu-thermal-blank 通知提供。灭屏跳过核心负载扫描，抑制帧和按键升频，已启用的总线切到 Idle，保留本地保护定时器。亮屏、MuyuTouch 触控及 PianoInput 按键可直接唤醒调频线程，触摸保持 600 ms，持续拖动保持 1200 ms。GOP 首帧会唤醒线程，连续帧合并唤醒，交互窗口保持 2 s。模式 0 不依赖 GPU 工作线程。
 
@@ -77,7 +77,7 @@ sysctl 为只读、定长检查的字符串快照。读取只复制缓存，不�
 - CPU 最先评估 80/70/72/15（基础、中档、Prime、空闲）。单改基础值会留下 idle=0 的固定请求。先补 GOP、Park 唤醒、AC 往返和长稳下的请求、回读、钳位及能耗对照。
 - 总线候选 1。现有 H/M 成功样本有限，需见 Idle 和恢复，并排除视频并发时 DRV-2 超时。
 - unproxy 单独对照 0、1、2。解除代理与动态调轨分开验收，先确认冷启动可重复、GMU 失败不随配置复现，再考虑 1。仅 kr=0 不足以默认开启 2。
-- shutdown 保持 0。需验证失读、瞬态误触发、持续阈值与单次停机路径，使用合成样本和受控模拟，禁止加热。完整回退用 `muyu-cpufreq=0 muyu-bus-dcvs=0 muyu-rpmh-unproxy=0 muyu-thermal-shutdown=0`，保留 TSENS。
+- shutdown 保持 0。需验证失读、瞬态误触发、持续阈值与单次停机路径，使用合成样本和受控模拟，禁止加热。关闭常规调频用 `muyu-cpufreq=0 muyu-bus-dcvs=0 muyu-rpmh-unproxy=0 muyu-thermal-shutdown=0`，保留 TSENS。
 
 ## 门禁和纯 RAM 对照
 
