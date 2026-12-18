@@ -100,9 +100,9 @@ static void testDecoderAndShimOversizedRecovery()
   assert(decoded[3].first == 0x04u && decoded[3].second.size() == 70u);
   assert(decoded[4].first == 0x04u && decoded[4].second.size() == 13u);
 
-  // Shim forwarded every byte intact, patched 0x1002 byte 25, and learned scoMtu = 60.
-  assert(shimOut.size() == stream.size() && shim.scoMtu == 60u);
-  const size_t ev1002Off = stream.size() - ev1005.size() - ev1002.size();
+  // Shim drained both oversized packets, patched 0x1002 byte 25, and learned scoMtu = 60.
+  assert(shimOut.size() == stream.size() - overAcl1.size() - overAclBig.size() && shim.scoMtu == 60u);
+  const size_t ev1002Off = shimOut.size() - ev1005.size() - ev1002.size();
   assert(shimOut[ev1002Off + 25u] == 0x0du);
 }
 

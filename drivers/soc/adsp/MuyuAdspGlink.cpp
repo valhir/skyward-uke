@@ -157,6 +157,9 @@ uint8_t gPmicStorage[kPmicIntentSize * kPmicIntentCount];
 bool gGlinkStarted = false;
 bool gDoorbellsOn = false;
 bool gIrqAttached = false;
+uint32_t gIrqActive, gIrqBlocked = 1;
+bool gOwnDtb, gOwnDsp;
+uint32_t gSurveyBusy;
 uint32_t gLastRxHead = 0;
 volatile uint32_t gPending = 0;
 volatile uint32_t gStopRequested = 0;
@@ -213,7 +216,11 @@ void wake(uint32_t bits)
 // Primary interrupt handler for IPCC SPI 229 (INTID 261): no locks, no allocation, no logs.
 void ipccIrq(void *)
 {
-  if (!gIpcc.va) return;
+  __atomic_add_fetch(&gIrqActive, 1u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&gIrqBlocked, __ATOMIC_SEQ_CST)) {
+    __atomic_sub_fetch(&gIrqActive, 1u, __ATOMIC_SEQ_CST);
+    return;
+  }
   uint32_t bits = 0;
   for (unsigned n = 0; n < 32u; ++n) {
     const uint32_t id = rd(gIpcc, kIpccRecvId);
@@ -228,6 +235,7 @@ void ipccIrq(void *)
     __atomic_fetch_add(&gStatus.doorbells, 1u, __ATOMIC_RELAXED);
     wake(bits);
   }
+  __atomic_sub_fetch(&gIrqActive, 1u, __ATOMIC_SEQ_CST);
 }
 
 bool glinkRxPending()
@@ -504,8 +512,8 @@ void shutdownPas(uint32_t pas)
 
 void shutdownDsp(bool dtb, bool adsp)
 {
-  if (adsp) shutdownPas(MUYU_ADSP_PAS_ADSP);
-  if (dtb) shutdownPas(MUYU_ADSP_PAS_DTB);
+  if (adsp && gOwnDsp) { shutdownPas(MUYU_ADSP_PAS_ADSP); gOwnDsp = false; }
+  if (dtb && gOwnDtb) { shutdownPas(MUYU_ADSP_PAS_DTB); gOwnDtb = false; }
 }
 
 void cleanToPoc(const void *start, size_t length)
@@ -525,6 +533,7 @@ struct Image {
   uint64_t size = 0;
   QcomMdtImage mdt = {};
   IOBufferMemoryDescriptor *meta = nullptr;
+  bool prepared = false;
 };
 Image gDtbImage, gAdspImage;
 
@@ -533,6 +542,8 @@ int fileRead(void *context, uint64_t offset, void *to, size_t length) { return m
 void releaseImage(Image &img)
 {
   if (img.file) muyu_adsp_fw_close(img.file);
+  if (img.prepared) img.meta->complete();
+  img.prepared = false;
   if (img.meta) img.meta->release();
   img.file = nullptr;
   img.meta = nullptr;
@@ -546,6 +557,7 @@ int openImage(Image &img, const char *path)
     return rc;
   }
   rc = qcom_mdt_parse(&img.mdt, img.size, fileRead, img.file);
+  if (rc) releaseImage(img);
   return rc ? (1000 - rc) : 0;
 }
 
@@ -555,6 +567,7 @@ int prepareMetadata(Image &img, uint64_t *phys)
   img.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), bytes, 0xfffffffffffff000ull);
   if (!img.meta || img.meta->prepare() != kIOReturnSuccess) return -12;
+  img.prepared = true;
   uint8_t *va = static_cast<uint8_t *>(img.meta->getBytesNoCopy());
   if (!va || qcom_mdt_metadata(&img.mdt, fileRead, img.file, va, bytes)) return -5;
   cleanToPoc(va, bytes);
@@ -650,6 +663,8 @@ int startImage(Image &img, const char *name, uint32_t pas, uint64_t base, uint64
   if (!beginStep(firstStep + 1, name)) return 1;
   snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
   if (!secureCall(what, [&](Sm8750SmcResult *r) { return Sm8750ScmPasInitImage(&gScm, pas, phys, r); })) return -1;
+  if (pas == MUYU_ADSP_PAS_DTB) gOwnDtb = true;
+  else gOwnDsp = true;
   setStage(firstStep + 1);
 
   if (img.mdt.relocatable) {
@@ -727,7 +742,9 @@ void audioReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t leng
 
 void serviceGlink()
 {
-  if (!gGlinkStarted) return;
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  if (!gGlinkStarted) { IOLockUnlock(gStateLock); return; }
   if (!gGlink.rx.data) {
     uint32_t size = 0;
     if (volatile uint8_t *rx = item(MUYU_ADSP_ITEM_GLINK_RX, &size)) {
@@ -740,23 +757,20 @@ void serviceGlink()
   qcom_glink_poll(&gGlink);
   if (gGlink.rx.head) gLastRxHead = *gGlink.rx.head;
   if (!wasAgreed && gGlink.version_agreed) say("GLINK: version agreed (features %#x)", gGlink.features);
-  if (gGlink.version_agreed && gStatus.stage >= MuyuAdspReady && gStatus.stage < MuyuAdspGlink) {
-    setStage(MuyuAdspGlink);
-  }
-
+  const bool agreedNow = gGlink.version_agreed && gStatus.stage >= MuyuAdspReady && gStatus.stage < MuyuAdspGlink;
   const uint64_t now = nowMs();
-  IOLockLock(gStateLock);
   gStatus.glinkIn = gGlink.rx_messages;
   gStatus.glinkOut = gGlink.tx_messages;
   gStatus.versionAgreed = gGlink.version_agreed;
   gStatus.broken = gGlink.broken;
   gStatus.unknownOpens = gGlink.unknown_opens;
-  if (gPmicChannel && gPmicChannel->up && gStatus.stage >= MuyuAdspGlink && gStatus.stage < MuyuAdspChannelUp) {
+  if (gPmicChannel && gPmicChannel->up && gStatus.stage >= MuyuAdspGlink && gStatus.stage < MuyuAdspChannelUp)
     gStatus.stage = MuyuAdspChannelUp;
-  }
+  const AudioClient *client = gClient;
   IOLockUnlock(gStateLock);
+  if (agreedNow) setStage(MuyuAdspGlink);
   gPmic.service(now);
-  if (gClient) gClient->tick();
+  if (client) client->tick();
 }
 
 void service(uint32_t bits)
@@ -799,6 +813,7 @@ bool enableDoorbells()
   }
   uint32_t readback = 0;
   uint64_t router = 0;
+  __atomic_store_n(&gIrqBlocked, 0u, __ATOMIC_SEQ_CST);
   const IOReturn rc = armcpu_spi_attach(MUYU_ADSP_IPCC_INTID, false, ipccIrq, nullptr, &readback, &router);
   if (rc == kIOReturnSuccess && (readback & 0x7u) == 0x3u) {
     gIrqAttached = true;
@@ -1051,20 +1066,82 @@ bool coldStart(const MuyuAdspSurvey &surveyed)
   return true;
 }
 
+void unmapAll()
+{
+  gHavePart = false;
+  gSmem = {};
+  gPart = {};
+  gP2p = {};
+  gQmp = {};
+  unmapWindow(gRsc);
+  unmapWindow(gAoss);
+  unmapWindow(gIpcc);
+  unmapWindow(gMutex);
+  unmapWindow(gSmemW);
+}
+
+void stopTransport()
+{
+  __atomic_store_n(&gIrqBlocked, 1u, __ATOMIC_SEQ_CST);
+  if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
+  while (__atomic_load_n(&gIrqActive, __ATOMIC_SEQ_CST)) IOSleep(1);
+  if (gStateLock) IOLockLock(gStateLock);
+  gIrqAttached = gDoorbellsOn = gGlinkStarted = false;
+  // Do not shut down an ADSP that was already running on entry.
+  shutdownDsp(gOwnDtb, gOwnDsp);
+  dropVotes();
+  qcom_glink_deinit(&gGlink);
+  gAudioChannel = gPmicChannel = nullptr;
+  if (gStateLock) IOLockUnlock(gStateLock);
+  IOLockLock(gStateLock);
+  gStatus.irqAttached = 0;
+  IOLockUnlock(gStateLock);
+  unmapAll();
+}
+
+bool startTransport()
+{
+  bool ready = false;
+  for (unsigned attempt = 0; attempt < 4 && !stopRequested(); ++attempt) {
+    if (attempt) {
+      const unsigned delayMs = 250u << (attempt - 1u);
+      say("startup retry %u in %u ms", attempt, delayMs);
+      for (unsigned ms = 0; ms < delayMs && !stopRequested(); ms += 50) IOSleep(50);
+      if (stopRequested()) break;
+      IOLockLock(gStateLock);
+      gStatus.error = 0;
+      IOLockUnlock(gStateLock);
+    }
+    if (!ready) {
+      int which = 0;
+      if (!mapAll(&which)) {
+        failStage(MuyuAdspMapped, which);
+        unmapAll();
+        continue;
+      }
+      setStage(MuyuAdspMapped);
+      MuyuAdspSurvey sv;
+      surveyImpl(&sv);
+      setStage(MuyuAdspSurveyed);
+      if (!coldStart(sv)) {
+        // Never replay PAS commands or defeat a diagnostic stop.
+        if (gCfg.stopStep || gDoorbellsOn || gCurrentStep == MuyuAdspFirmware) break;
+        continue;
+      }
+      ready = true;
+    }
+    if (!stopRequested() && startGlink()) return true;
+  }
+  return false;
+}
+
 void adspThread(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "muyu-adsp-glink");
-  int which = 0;
-  if (!mapAll(&which)) {
-    failStage(MuyuAdspMapped, which);
+  if (!startTransport()) {
+    stopTransport();
     return;
   }
-  setStage(MuyuAdspMapped);
-  MuyuAdspSurvey sv;
-  surveyImpl(&sv);
-  setStage(MuyuAdspSurveyed);
-
-  if (!coldStart(sv) || !startGlink()) return;
 
   uint64_t lastLoopMs = nowMs();
   while (!stopRequested()) {
@@ -1088,7 +1165,7 @@ void adspThread(void *, wait_result_t)
     }
     gPmic.endStop();
   }
-  if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
+  stopTransport();
   say("adspThread exiting (stop requested)");
 }
 
@@ -1125,16 +1202,19 @@ const char *muyu_adsp_stage_name(int s)
 int muyu_adsp_survey(MuyuAdspSurvey *out)
 {
   if (!out) return -22;
-  int which = 0;
-  if (!mapAll(&which)) {
-    *out = {};
-    out->mapped = which;
-    out->slave = -1;
-    return -1;
+  *out = {};
+  out->slave = -1;
+  if (__atomic_exchange_n(&gSurveyBusy, 1u, __ATOMIC_SEQ_CST)) return -16;
+  if (__atomic_load_n(&gStarted, __ATOMIC_SEQ_CST)) {
+    __atomic_store_n(&gSurveyBusy, 0u, __ATOMIC_SEQ_CST);
+    return -16;
   }
-  if (!gStateLock) __atomic_store_n(&gStateLock, IOLockAlloc(), __ATOMIC_RELEASE);
-  surveyImpl(out);
-  return 0;
+  int which = 0;
+  if (mapAll(&which)) surveyImpl(out);
+  else out->mapped = which;
+  unmapAll();
+  __atomic_store_n(&gSurveyBusy, 0u, __ATOMIC_SEQ_CST);
+  return which ? -1 : 0;
 }
 
 bool registerAudio(const AudioClient *client)
@@ -1148,30 +1228,54 @@ bool adspClientRequested() { return muyuAudioStandalone(); }
 void wakeAudio() { wake(kEvSend); }
 bool audioStopping() { return stopRequested(); }
 bool audioStarted() { return __atomic_load_n(&gStarted, __ATOMIC_ACQUIRE) != 0; }
-bool linkBroken() { return gGlink.broken; }
-bool audioUp() { return gAudioChannel && gAudioChannel->up; }
-bool pmicUp() { return gPmicChannel && gPmicChannel->up; }
+bool linkBroken() {
+  if (!gStateLock) return true;
+  IOLockLock(gStateLock); const bool broken = gGlink.broken; IOLockUnlock(gStateLock); return broken;
+}
+bool audioUp() {
+  if (!gStateLock) return false;
+  IOLockLock(gStateLock); const bool up = gGlinkStarted && gAudioChannel && gAudioChannel->up; IOLockUnlock(gStateLock); return up;
+}
+bool pmicUp() {
+  if (!gStateLock) return false;
+  IOLockLock(gStateLock); const bool up = gGlinkStarted && gPmicChannel && gPmicChannel->up; IOLockUnlock(gStateLock); return up;
+}
 uint32_t slaveBits() { return gSlave; }
 int sendAudio(const void *data, uint32_t size)
 {
-  return qcom_glink_send(&gGlink, gAudioChannel, data, size);
+  if (!data || !size || !gStateLock) return QcomGlinkNotOpen;
+  IOLockLock(gStateLock);
+  if (!gGlinkStarted || !gAudioChannel || !gAudioChannel->up) {
+    IOLockUnlock(gStateLock);
+    return QcomGlinkNotOpen;
+  }
+  const int rc = qcom_glink_send(&gGlink, gAudioChannel, data, size);
+  IOLockUnlock(gStateLock);
+  return rc;
 }
 
 void muyu_adsp_start()
 {
   uint32_t expected = 0;
-  if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+  if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
+  while (__atomic_load_n(&gSurveyBusy, __ATOMIC_SEQ_CST)) IOSleep(1);
   gCfg = buildAdspConfig();
-  __atomic_store_n(&gStateLock, IOLockAlloc(), __ATOMIC_RELEASE);
-  gScmLock = IOLockAlloc();
-  if (!gStateLock || !gScmLock) {
+  IOLock *stateLock = IOLockAlloc();
+  IOLock *scmLock = IOLockAlloc();
+  if (!stateLock || !scmLock) {
+    if (stateLock) IOLockFree(stateLock);
+    if (scmLock) IOLockFree(scmLock);
     failStage(MuyuAdspMapped, -12);
     return;
   }
+  gScmLock = scmLock;
+  __atomic_store_n(&gStateLock, stateLock, __ATOMIC_RELEASE);
   Sm8750ScmInit(&gScm, &gScmOps);
   gScm.budget_us = 30u * 1000u * 1000u;
   thread_t t = nullptr;
   if (kernel_thread_start(adspThread, nullptr, &t) != KERN_SUCCESS) {
+    IOLockFree(gScmLock); gScmLock = nullptr;
+    IOLockFree(gStateLock); gStateLock = nullptr;
     failStage(MuyuAdspMapped, -7);
     return;
   }

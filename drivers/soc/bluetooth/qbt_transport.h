@@ -23,6 +23,7 @@ extern volatile uint32_t qbt_bt_lemask;
 extern volatile uint32_t qbt_transport_drain_waiters;
 uint64_t qbt_bt_uptime_ms(void);
 void qbt_transport_wait_for_baseline(void);
+void qbt_transport_cancel_baseline(void);
 int qbt_transport_init(const struct qbt_transport_ops *);
 void qbt_transport_unregister_sysctls(void);
 void qbt_transport_boot_pending(void);

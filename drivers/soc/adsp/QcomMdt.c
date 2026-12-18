@@ -41,6 +41,7 @@ int qcom_mdt_parse(QcomMdtImage *image, uint64_t file_size, QcomMdtRead read, vo
             s->memory_size = le32(p + 20); s->flags = le32(p + 24);
         }
         if ((s->flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH) {
+            if (!fits(s->file_offset, s->file_size, file_size) && s->file_size != 0) return QcomMdtBadHeaders;
             if (image->hash < 0) image->hash = (int)i;
             continue;
         }
@@ -65,13 +66,18 @@ int qcom_mdt_parse(QcomMdtImage *image, uint64_t file_size, QcomMdtRead read, vo
 
 uint64_t qcom_mdt_metadata_size(const QcomMdtImage *image)
 {
+    if (!image || image->hash < 0 || (uint32_t)image->hash >= image->count ||
+        (uint64_t)image->header_size > UINT64_MAX - image->segment[image->hash].file_size) return 0;
     return image->header_size + image->segment[image->hash].file_size;
 }
 
 int qcom_mdt_metadata(const QcomMdtImage *image, QcomMdtRead read, void *context, uint8_t *to, uint64_t capacity)
 {
+    if (!image || image->hash < 0 || (uint32_t)image->hash >= image->count || !read || !to) return QcomMdtBadHeaders;
+    const uint64_t meta = qcom_mdt_metadata_size(image);
+    if (!meta) return QcomMdtBadHeaders;
+    if (capacity < meta) return QcomMdtTooSmall;
     const QcomMdtSegment *hash = &image->segment[image->hash];
-    if (capacity < qcom_mdt_metadata_size(image)) return QcomMdtTooSmall;
     uint64_t hash_offset;
     /* A hash packed right behind the headers (the split .mdt form) or a hash segment inside the file. */
     if (image->header_size + hash->file_size == image->file_size) hash_offset = image->header_size;
@@ -83,7 +89,12 @@ int qcom_mdt_metadata(const QcomMdtImage *image, QcomMdtRead read, void *context
 }
 
 /* The secure world takes the span with its end rounded up to a 4 KiB page and refuses an unaligned one. */
-uint64_t qcom_mdt_span(const QcomMdtImage *image) {return ((image->max_address + 0xfff) & ~0xfffull) - image->min_address;}
+uint64_t qcom_mdt_span(const QcomMdtImage *image)
+{
+    if (!image || image->max_address < image->min_address || image->max_address > UINT64_MAX - 0xfff) return 0;
+    const uint64_t end = (image->max_address + 0xfff) & ~0xfffull;
+    return end < image->min_address ? 0 : end - image->min_address;
+}
 
 int qcom_mdt_place(const QcomMdtImage *image, unsigned index, uint64_t region_base, uint64_t region_size, uint64_t *offset)
 {

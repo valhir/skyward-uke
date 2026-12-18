@@ -60,10 +60,25 @@ _Static_assert(sizeof(struct bt_termios64) == 72, "27.3 termios64 ABI");
 static struct qbt_transport_ops bt_ops;
 /* Kernel STARTUP records are not run for this kext. Initialize before any
  * sysctl or cdev can expose the transport, and retain the lock while its
- * worker and device callbacks exist (stop only unregisters the sysctls). */
+ * worker and device callbacks exist. */
 static lck_grp_t *bt_tty_grp;
 static lck_mtx_t bt_tty_lock;
 static unsigned bt_tty_init_claimed;
+static unsigned bt_stopping, bt_callbacks;
+
+/* The admission gate lives longer than the mutex. Late cdev calls cannot
+ * enter after shutdown, even from an already-open descriptor. */
+static void bt_callback_leave(unsigned *active)
+{
+    if (*active) __atomic_sub_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
+}
+static bool bt_callback_enter(void)
+{
+    __atomic_add_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&bt_stopping,__ATOMIC_SEQ_CST)) return true;
+    __atomic_sub_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
+    return false;
+}
 static struct {
     int major;
     void *node;
@@ -206,7 +221,7 @@ static int bt_tty_power_on(void)
     lck_mtx_lock(&bt_tty_lock);
     /* Wait for any in-flight bring-up (30 s bound as btopen/btboot) before starting power_pending. */
     while(bt_tty.boot<0 && !error)error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btopen",&timeout);
-    if(error || bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return error?error:EBUSY;}
+    if(error || __atomic_load_n(&bt_stopping,__ATOMIC_ACQUIRE) || bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return error?error:EBUSY;}
     bt_tty.power_pending=true;bt_tty.power_result=EINPROGRESS;
     lck_mtx_unlock(&bt_tty_lock);
     error=bt_ops.power(bt_ops.context,true);
@@ -226,18 +241,20 @@ static int bt_tty_power_on(void)
 /* The serial device. One client at a time, as the daemon asks with TIOCEXCL. */
 static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return ENXIO;
     if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open begin pid=%d",proc_pid(p));
     lck_mtx_lock(&bt_tty_lock);
     /* Wait up to the same 30 s bring-up bound as btopen/btboot while the worker drains a closing client (qbt_tty.patch 53670d214535). */
     struct timespec handoff={30,0};
-    while(bt_tty.closing) {
+    while(bt_tty.closing && !__atomic_load_n(&bt_stopping,__ATOMIC_ACQUIRE)) {
         int werr=msleep(&bt_tty.closing,&bt_tty_lock,PZERO|PCATCH,"bthandoff",&handoff);
         if(werr) {
             lck_mtx_unlock(&bt_tty_lock);
             return werr==EWOULDBLOCK?EBUSY:werr;
         }
     }
-    if(bt_tty.open){
+    if(bt_tty.open || __atomic_load_n(&bt_stopping,__ATOMIC_ACQUIRE)){
         lck_mtx_unlock(&bt_tty_lock);
         if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open end error=%d",EBUSY);
         return EBUSY;
@@ -267,6 +284,8 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
 }
 static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p __unused)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return ENXIO;
     lck_mtx_lock(&bt_tty_lock);
     bt_tty.closing=(bt_tty.boot==0);
     bt_tty.open=false;
@@ -285,6 +304,8 @@ static int bt_tty_io_status(void)
 }
 static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return ENXIO;
     uint8_t chunk[512];
     int error=0;
     lck_mtx_lock(&bt_tty_lock);
@@ -310,6 +331,8 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
 }
 static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return ENXIO;
     uint8_t chunk[512];
     int error=0;
     while(uio_resid(uio)>0 && !error) {
@@ -344,6 +367,8 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
 }
 static int bt_tty_select(dev_t dev __unused,int which,void *wql,struct proc *p)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return 0;
     int ready=0;
     lck_mtx_lock(&bt_tty_lock);
     if(which==FREAD || which==FWRITE) {
@@ -392,6 +417,8 @@ static void bt_tty_flush_output_locked(void)
 }
 static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __unused,struct proc *p __unused)
 {
+    unsigned active __attribute__((cleanup(bt_callback_leave)))=bt_callback_enter();
+    if(!active)return ENXIO;
     int error=0;
     lck_mtx_lock(&bt_tty_lock);
     switch((uint32_t)cmd) {
@@ -442,6 +469,7 @@ static const struct cdevsw bt_tty_cdevsw={
 static bool bt_tty_make_node(void)
 {
     lck_mtx_lock(&bt_tty_lock);
+    if (__atomic_load_n(&bt_stopping,__ATOMIC_ACQUIRE)) { lck_mtx_unlock(&bt_tty_lock); return false; }
     if(bt_tty.major<0) {
         bt_tty.major=cdevsw_add(-24,&bt_tty_cdevsw);
         if(bt_tty.major>=0)(void)cdevsw_setkqueueok(bt_tty.major,&bt_tty_cdevsw,0);
@@ -455,11 +483,12 @@ static bool bt_tty_make_node(void)
 static void bt_tty_node_thread(void *context __unused,wait_result_t result __unused)
 {
     unsigned tries=0;
-    while(!bt_tty_make_node() && ++tries<600) {
+    while(!__atomic_load_n(&bt_stopping,__ATOMIC_ACQUIRE) && !bt_tty_make_node() && ++tries<600) {
         struct timespec pause={0,100*1000*1000};
         (void)msleep(&bt_tty.node_thread,NULL,PZERO,"btnode",&pause);
     }
     BT_LOG("[bluetooth tty] /dev/" BT_TTY_NAME " %s after %u waits",bt_tty.node?"made":"not made",tries);
+    __atomic_sub_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
     thread_terminate(current_thread());
 }
 
@@ -498,6 +527,14 @@ static int bt_uptime_sysctl SYSCTL_HANDLER_ARGS
 }
 
 static int bt_baseline_released;
+
+void qbt_transport_cancel_baseline(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_baseline_released=1;
+    wakeup(&bt_baseline_released);
+    lck_mtx_unlock(&bt_tty_lock);
+}
 
 void qbt_transport_wait_for_baseline(void)
 {
@@ -571,6 +608,18 @@ static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,int type
 void qbt_transport_unregister_sysctls(void)
 {
     if(!bt_sysctls_registered)return;
+    __atomic_store_n(&bt_stopping,1u,__ATOMIC_SEQ_CST);
+    wakeup(&bt_tty.node_thread);
+    lck_mtx_lock(&bt_tty_lock);
+    bt_tty.boot=bt_tty.power_result=ENXIO;
+    bt_tty.power_pending=bt_tty.open=bt_tty.closing=false;
+    bt_tty_cancel_drain();
+    wakeup(&bt_tty.boot);
+    wakeup(&bt_tty.closing);
+    wakeup(&bt_tty.power_pending);
+    bt_tty_wake_readers();
+    bt_tty_wake_writers();
+    lck_mtx_unlock(&bt_tty_lock);
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
     sysctl_unregister_oid(&bt_lemask_oid);
     sysctl_unregister_oid(&bt_power_on_oid);
@@ -579,6 +628,20 @@ void qbt_transport_unregister_sysctls(void)
     if(qbt_bt_trace_enabled)sysctl_unregister_oid(&bt_uptime_oid);
     if(qbt_bt_wait_baseline)sysctl_unregister_oid(&bt_baseline_oid);
     bt_sysctls_registered=false;
+    while (__atomic_load_n(&bt_callbacks,__ATOMIC_SEQ_CST)) {
+        struct timespec pause={0,10000000};
+        (void)msleep(&bt_callbacks,NULL,PZERO,"btclose",&pause);
+    }
+    if (bt_tty.node) { devfs_remove(bt_tty.node); bt_tty.node=NULL; }
+    if (bt_tty.major>=0) {
+        if (cdevsw_remove(bt_tty.major,&bt_tty_cdevsw)<0)
+            BT_LOG("[bluetooth tty] cannot remove major %d",bt_tty.major);
+        bt_tty.major=-1;
+    }
+    bzero(&bt_ops,sizeof(bt_ops));
+    lck_mtx_destroy(&bt_tty_lock,bt_tty_grp);
+    lck_grp_free(bt_tty_grp);
+    bt_tty_grp=NULL;
 }
 
 int qbt_transport_init(const struct qbt_transport_ops *ops)
@@ -615,7 +678,9 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
             BT_LOG("[bluetooth tty] /dev/" BT_TTY_NAME " made immediately (major %d)",bt_tty.major);
         } else {
             thread_t thread=THREAD_NULL;
+            __atomic_add_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
             if(kernel_thread_start(bt_tty_node_thread,NULL,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+            else __atomic_sub_fetch(&bt_callbacks,1u,__ATOMIC_SEQ_CST);
         }
     }
     return 0;

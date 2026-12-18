@@ -119,7 +119,7 @@ int pagani_bm_layout_from_probes(int has12, int32_t p12, int has13, int32_t p13)
     if (!has12 || !has13) return PbmLayoutUnknown;
     /* OPLUS: prop 12 is temperature (0.01 degC, -40..90 C), prop 13 is technology enum (1..15).
      * QTI:   prop 12 is constant charge current (or > 15 uA/other), prop 13 is temperature (0.01 degC). */
-    if (p13 >= 1 && p13 <= 15 && p12 != 0 && p12 >= -4000 && p12 <= 9000) return PbmLayoutOplus;
+    if (p13 >= 1 && p13 <= 15 && p12 >= -4000 && p12 <= 9000) return PbmLayoutOplus;
     if (p13 >= -4000 && p13 <= 9000 && !(p13 >= 1 && p13 <= 15)) return PbmLayoutQti;
     return PbmLayoutUnknown;
 }

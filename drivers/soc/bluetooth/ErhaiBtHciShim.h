@@ -53,6 +53,8 @@ struct ErhaiBtHciShim {
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
+    size_t headerSent = 0;
+    size_t discard = 0;
     bool patchCmdMask = false;
     bool watchBufSize = false;
     bool watchLeFeat = false;
@@ -401,8 +403,7 @@ struct ErhaiBtHciShim {
 
   // Tracks active LE handles, local LE features (0x2003), SCO MTU (0x1005), and LE link-ready events
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
-  // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
-  // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
+  // forwardRealRx validates ACL/ISO lengths before publishing any part of the header.
   static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr, int nextByte = -1)
   {
     if (f.pos == 0) {
@@ -429,20 +430,8 @@ struct ErhaiBtHciShim {
       f.total = 4u + size_t(b);
     } else if (f.hdr[0] == 0x02u && f.pos == 4) {
       f.total = 5u + (size_t(f.hdr[3]) | (size_t(b) << 8));
-      if (f.total > kMaxRxFrameBytes) {
-        if (self) ++self->rxOversizedResets;
-        f.pos = 0;
-        f.total = 0;
-        return b;
-      }
     } else if (f.hdr[0] == 0x05u && f.pos == 4) {
       f.total = 5u + ((size_t(f.hdr[3]) | (size_t(b) << 8)) & 0x3fffu);
-      if (f.total > kMaxRxFrameBytes) {
-        if (self) ++self->rxOversizedResets;
-        f.pos = 0;
-        f.total = 0;
-        return b;
-      }
     } else if (f.hdr[0] == 0x04u && f.pos == 5 && self && f.total >= 6u && f.hdr[3] == 0x00u) {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
@@ -533,6 +522,32 @@ struct ErhaiBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (rxLen != 0 && rxFramer.pos == 0) break;
+      if (rxFramer.discard) {
+        const size_t left = n - totalAccepted;
+        const size_t drop = left < rxFramer.discard ? left : rxFramer.discard;
+        rxFramer.discard -= drop;
+        totalAccepted += drop;
+        continue;
+      }
+      const uint8_t type = rxFramer.pos ? rxFramer.hdr[0] : p[totalAccepted];
+      if ((type == 2 || type == 5) && rxFramer.pos < 5) {
+        // Hold the first four bytes across fragmented reads. Leave the fifth
+        // in the input until the tty accepts the prefix, including short writes.
+        if (!rxFramer.pos) rxFramer.headerSent = 0;
+        while (rxFramer.pos < 4 && totalAccepted < n)
+          (void)filterRxByte(rxFramer, p[totalAccepted++], this);
+        if (totalAccepted == n) break;
+        const size_t payload = (rxFramer.hdr[3] | size_t(p[totalAccepted]) << 8) & (type == 5 ? 0x3fffu : 0xffffu);
+        if (payload + 5 > kMaxRxFrameBytes) {
+          ++rxOversizedResets;
+          rxFramer.discard = payload + 1;
+          rxFramer.pos = rxFramer.total = 0;
+          continue;
+        }
+        if (rxFramer.headerSent < 4)
+          rxFramer.headerSent += deliver(rxFramer.hdr + rxFramer.headerSent, 4 - rxFramer.headerSent);
+        if (rxFramer.headerSent < 4) break;
+      }
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -541,6 +556,10 @@ struct ErhaiBtHciShim {
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
         const uint8_t cur = p[totalAccepted + i];
+        if (!trial.pos && (cur == 2 || cur == 5)) {
+          chunk = i;
+          break;
+        }
         if (trial.hdr[0] == 0x04u && trial.hdr[1] == 0x0fu && trial.hdr[2] == 0x04u && trial.pos == 5u &&
             (trial.mapScoSetupStatus > 0u || trial.mapScoAcceptStatus > 0u) && (cur == 0x3du || cur == 0x3eu) &&
             i + 1u >= limit) {

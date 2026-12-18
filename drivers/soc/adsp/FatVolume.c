@@ -115,6 +115,7 @@ static uint8_t short_sum(const uint8_t *d)
 static void long_part(LongName *l, const uint8_t *d)
 {
     const unsigned seq = d[0] & 0x1f;
+    if (seq < 1 || seq > LFN_ENTRIES) { l->valid = 0; return; }
     if (d[0] & 0x40) {  /* the last part comes first */
         l->valid = seq >= 1 && seq <= LFN_ENTRIES;
         l->count = (uint8_t)seq;

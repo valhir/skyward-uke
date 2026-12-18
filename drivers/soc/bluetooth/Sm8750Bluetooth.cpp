@@ -172,11 +172,12 @@ uint64_t nowUs()
   return ns / 1000;
 }
 
+bool hwCancelled(void *);
 void watchdogTrace(void *, wait_result_t)
 {
   // Same fixed read-only SMCCC STATUS as the kernel's watchdog setup.
   // Firmware returns elapsed milliseconds since its last pet in a2 on success.
-  for (unsigned seq = 1; seq <= 900; ++seq) {
+  for (unsigned seq = 1; seq <= 900 && !hwCancelled(nullptr); ++seq) {
     const uint64_t start = qbt_bt_uptime_ms();
     register uint64_t a0 __asm__("x0") = 0x86000006;
     register uint64_t a1 __asm__("x1") = 0;
@@ -692,7 +693,7 @@ int fwRead(void *, const char *name, uint32_t offset, uint8_t *to, uint32_t n)
 }
 const FwIo gFwIo = {nullptr, fwSize, fwRead};
 
-// ---- the unit's address: /arm-io/sm8750-bt bt-address in the locally built ADT (private; never logged).
+// ---- Optional private bt-address. Check /arm-io/sm8750-bt, then /arm-io/piano-bt. Never log it.
 uint8_t gAddress[6];
 bool readAddress()
 {
@@ -865,6 +866,7 @@ class Sm8750Bluetooth : public IOService {
   static int transportPower(void *, bool);
   static void thread(void *self, wait_result_t);
   IOLock *fLock = nullptr;
+  bool fHardwareBusy = false;  // worker owns radio state outside fLock
   bool fWant = false, fSuspended = false, fUartSuspended = false, fJoined = false, fStopping = false, fThreadRunning = false;
   unsigned fRuns = 0;
   bool fTransport = false, fPowerRequest = false, fPowerOffRequest = false;
@@ -958,12 +960,14 @@ void Sm8750Bluetooth::stop(IOService *provider)
   if (fLock) {
     IOLockLock(fLock);
     fStopping = true;
+    if (fTransport) qbt_transport_cancel_baseline();
     fUartIrq.kick();
     while (fThreadRunning) IOLockSleep(fLock, &fThreadRunning, THREAD_UNINT);
     IOLockUnlock(fLock);
   }
-  fUartIrq.destroy();
+  if (fJoined) PMstop();
   if (fTransport) qbt_transport_unregister_sysctls();
+  fUartIrq.destroy();
   if (fShim) {
     IOFreeData(fShim, sizeof(ErhaiBtHciShim));
     fShim = nullptr;
@@ -1038,6 +1042,7 @@ bool Sm8750Bluetooth::startTransport()
   }
   IOLockLock(fLock);
   fTransport = true;
+  if (fStopping) qbt_transport_cancel_baseline();
   IOLockUnlock(fLock);
   publishResource("Sm8750BluetoothStack", this);
   note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
@@ -1053,7 +1058,7 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
 {
   Sm8750Bluetooth *self = static_cast<Sm8750Bluetooth *>(context);
   IOLockLock(self->fLock);
-  if (self->fSuspended) { IOLockUnlock(self->fLock); return ENETDOWN; }
+  if (self->fSuspended || self->fStopping) { IOLockUnlock(self->fLock); return ENETDOWN; }
   if (!enabled) {
     self->fWant = false;
     self->fPowerRequest = false;
@@ -1064,7 +1069,7 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
   }
   self->fPowerOffRequest = false;
   // Re-run hardware bring-up when a previous bring-up or runtime TX failure left the controller down.
-  if ((!gB.up || self->fBootError) && self->fBootError != EAGAIN) {
+  if (!self->fHardwareBusy && (!gB.up || self->fBootError) && self->fBootError != EAGAIN) {
     self->fWant = true;
     self->fBootError = EAGAIN;
     if (self->fTransport) qbt_transport_boot_pending();
@@ -1106,7 +1111,8 @@ void Sm8750Bluetooth::transportResult()
   setProperty("sm8750-bt-irq-active", fUartIrq.attached);
   qbt_transport_boot_result(fBootError, gB.setup.build, kOperBaud);
   setProperty("sm8750-bt-host-ready", fBootError == 0);
-  note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS runtime enabled)", fBootError ? "unavailable" : "ready", fBootError);
+  note("bt-path1: H4 controller %s error=%d (fixed 3200000, IBS runtime %s)",
+       fBootError ? "unavailable" : "ready", fBootError, gArgs.ibs ? "enabled" : "disabled");
 }
 
 // LE Meta 0x3e: [0x3e][len][subevent][status][handle lo][handle hi]...; Disconnection Complete 0x05: [05][04][status][handle][reason].
@@ -1505,7 +1511,7 @@ void Sm8750Bluetooth::survey()
   unmapAll();
 }
 
-// One climb of the ladder (at start, and after every wake), under fLock; a pending sleep ends it at once (gAbort).
+// One climb of the ladder (at start, and after every wake), with exclusive hardware ownership; a pending sleep ends it at once (gAbort).
 void Sm8750Bluetooth::levels()
 {
   unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
@@ -1527,7 +1533,8 @@ void Sm8750Bluetooth::levels()
     int rc = Sm8750BtFwNotReady;
     for (unsigned i = 0; i < 30 && rc == Sm8750BtFwNotReady && !hwCancelled(nullptr); ++i) {
       rc = sm8750_bt_firmware_open(&partition);
-      if (rc == Sm8750BtFwNotReady) IOSleep(1000);
+      if (rc == Sm8750BtFwNotReady)
+        for (unsigned t = 0; t < 20 && !hwCancelled(nullptr); ++t) IOSleep(50);
     }
     if (rc) {
       note("level 4 not run: no firmware partition (%d: %s); %s", rc, sm8750_bt_firmware_error(rc),
@@ -1652,7 +1659,13 @@ void Sm8750Bluetooth::run()
       fWant = false;
       fPowerRequest = false;
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
+      fHardwareBusy = true;
+      IOLockUnlock(fLock);
       levels();
+      IOLockLock(fLock);
+      fHardwareBusy = false;
+      IOLockWakeup(fLock, &fHardwareBusy, false);
+      if (fStopping || hwCancelled(nullptr)) continue;
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up end error=%d", fBootError);
     }
     // A BlueTool request on an initialized controller only acknowledges the
@@ -1665,7 +1678,13 @@ void Sm8750Bluetooth::run()
     if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
       const uint32_t obs = fUartIrq.wake.load();
       const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, txBytesBefore = gB.port.txBytes;
+      fHardwareBusy = true;
+      IOLockUnlock(fLock);
       pump();
+      IOLockLock(fLock);
+      fHardwareBusy = false;
+      IOLockWakeup(fLock, &fHardwareBusy, false);
+      if (fStopping || hwCancelled(nullptr)) continue;
       const bool rxPending = !fBootError && gB.uart.clocked && (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool idle = !fStopping && !fWant && !fPowerRequest && !fPowerOffRequest && !fSuspended && !fBootError &&
@@ -1717,6 +1736,7 @@ void Sm8750Bluetooth::quiesce(const char *why)
 {
   __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
   IOLockLock(fLock);
+  while (fHardwareBusy) IOLockSleep(fLock, &fHardwareBusy, THREAD_UNINT);
   const bool wasUp = gB.up;
   tearDownRadio(ENETDOWN);
   fSuspended = true;
@@ -1732,6 +1752,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
   if (state == pianopower::kOff) {
     __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
     IOLockLock(fLock);
+    while (fHardwareBusy) IOLockSleep(fLock, &fHardwareBusy, THREAD_UNINT);
     if (fSuspended) {
       __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
       IOLockUnlock(fLock);

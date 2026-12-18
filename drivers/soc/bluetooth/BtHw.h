@@ -127,8 +127,8 @@ constexpr uint8_t kStockRom = 0x20;
 constexpr uint32_t kFirmwareMaxBytes = 512 * 1024, kNvmMaxBytes = 16 * 1024;
 
 // ---- the unit's Bluetooth address (private: never in this repository, never logged) ----
-// A locally built ADT supplies the six-byte property via /arm-io/sm8750-bt bt-address when
-// provided (most significant byte first). No driver matches that node; level 4 reads the
+// Check /arm-io/sm8750-bt then /arm-io/piano-bt for the optional six-byte bt-address
+// (most significant byte first). Level 4 reads the
 // property at run time, writes it with the vendor command and checks it by Read BD_ADDR.
 // Without it the controller keeps its NVM's default address (reported as such).
 constexpr const char *kAddressNode = "/arm-io/sm8750-bt";

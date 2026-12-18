@@ -218,6 +218,13 @@ static void reset_channel(QcomGlink *g, QcomGlinkChannel *c)
     for (unsigned i = 0; i < QCOM_GLINK_MAX_REMOTE_INTENTS; ++i) c->remote[i].valid = 0;
 }
 
+void qcom_glink_deinit(QcomGlink *g)
+{
+    for (unsigned i = 0; i < QCOM_GLINK_MAX_CHANNELS; ++i)
+        if (g->channel[i].used) reset_channel(g, &g->channel[i]);
+    g->broken = 1;
+}
+
 static int return_intent(QcomGlink *g, QcomGlinkChannel *c, unsigned index)
 {
     const int reuse = (g->features & QCOM_GLINK_FEATURE_INTENT_REUSE) != 0;

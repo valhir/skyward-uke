@@ -651,7 +651,7 @@ static void testLeAclPacketBoundarySanitization()
   assert(toCtrl[3][2] == 0x20u);
 
   // 3. Full 2064-byte ACL RX frame (2069 wire bytes == kMaxRxFrameBytes) stays framed, while an oversized
-  //    RX 0x02 glitch resets rxFramer instead of swallowing subsequent LE Connection Complete (0x3e/0x29).
+  //    RX 0x02 payload must drain before the next LE Connection Complete (0x3e/0x29).
   std::vector<uint8_t> maxAcl(5u + ErhaiBtHciShim::kTxBufBytes, 0x77u);
   maxAcl[0] = 0x02u;
   maxAcl[1] = 0x40u;
@@ -667,6 +667,10 @@ static void testLeAclPacketBoundarySanitization()
       0x00, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x00, 0x00, 0x00, 0xc8, 0x00, 0x00,
   };
   feedRx(badAcl, sizeof(badAcl));
+  feedRx(leEnhV2Ev, sizeof(leEnhV2Ev));
+  assert(!shim.isLeHandle(0x0055u));
+  std::vector<uint8_t> rest(65535u - sizeof(leEnhV2Ev), 0x04);
+  feedRx(rest.data(), rest.size());
   feedRx(leEnhV2Ev, sizeof(leEnhV2Ev));
   assert(shim.isLeHandle(0x0055u) && shim.rxOversizedResets == 1u);
 

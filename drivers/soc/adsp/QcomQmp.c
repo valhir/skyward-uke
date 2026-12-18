@@ -33,6 +33,7 @@ void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void 
 
 int qcom_qmp_step(QcomQmp *q)
 {
+    if (!q || !q->ram || q->ram_bytes < 0x3c) return q ? (q->state = QcomQmpBadDescriptor) : QcomQmpBadDescriptor;
     volatile uint32_t *r = q->ram;
     switch (q->state) {
     case QcomQmpIdle: {

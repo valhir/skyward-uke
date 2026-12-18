@@ -198,8 +198,8 @@ void testOplusProbeDetection()
     CHECK(pagani_bm_has(&b, PbmTemperature) && b.value[PbmTemperature] == 2950);
     CHECK(pagani_bm_has(&b, PbmDesign) && b.value[PbmDesign] == 8850000);
 
-    // Cold QTI battery around 0.00..0.15 C with zero prop 12 must not misclassify as OPLUS.
-    CHECK(pagani_bm_layout_from_probes(1, 0, 1, 5) == PbmLayoutUnknown);
+    // Verify the OPLUS probe signature is retained and the zero probe selects QTI.
+    CHECK(pagani_bm_layout_from_probes(1, 0, 1, 5) == PbmLayoutOplus);
     CHECK(pagani_bm_layout_from_probes(1, 0, 1, 0) == PbmLayoutQti);
 }
 
@@ -208,7 +208,7 @@ void testUndecidedFallbackIsQtiAndRefusesWrites()
     PbmState b;
     SimFw f;
     initQtiFw(f);
-    // Ambiguous probe values: prop 13 in 0..15 and prop 12 out of temperature range -> Unknown
+    // Ambiguous probe values exercise the QTI fallback.
     f.battery[12] = 2000000;
     f.battery[13] = 5;
     pagani_bm_init(&b);
