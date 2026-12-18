@@ -173,8 +173,11 @@ static inline IOLock *piano_scm_kernel_mutex(PianoScmKernelLock *k)
     return expected;
 }
 static inline void piano_scm_kernel_sleep(void *, uint32_t ms) { IOSleep(ms); }
-static inline void piano_scm_kernel_mutex_lock(void *c) { IOLockLock(piano_scm_kernel_mutex(static_cast<PianoScmKernelLock *>(c))); }
-static inline void piano_scm_kernel_mutex_unlock(void *c) { IOLockUnlock(static_cast<PianoScmKernelLock *>(c)->mutex); }
+static inline void piano_scm_kernel_mutex_lock(void *c) { if (IOLock *m = piano_scm_kernel_mutex(static_cast<PianoScmKernelLock *>(c))) IOLockLock(m); }
+static inline void piano_scm_kernel_mutex_unlock(void *c) {
+    if (!c) return;
+    if (IOLock *m = __atomic_load_n(&static_cast<PianoScmKernelLock *>(c)->mutex, __ATOMIC_ACQUIRE)) IOLockUnlock(m);
+}
 static inline void piano_scm_kernel_report(void *c, uint32_t event, uint32_t other, uint32_t waited)
 {
     const PianoScmKernelLock *k = static_cast<const PianoScmKernelLock *>(c);

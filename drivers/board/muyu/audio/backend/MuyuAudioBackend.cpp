@@ -152,7 +152,18 @@ void muyuAudioRunning(void *, int out, int in)
   wakeAudio();
 }
 
-unsigned muyuAudioPlay(void *, const int16_t *, unsigned) { return 0; }
+// Paced playback pulls from the bound sink. Never acknowledge a legacy push.
+unsigned muyuAudioPlay(void *, const int16_t *src, unsigned frames)
+{
+  if (!src || !frames || !gAudioLock) return 0;
+  IOLockLock(gAudioLock);
+  const bool bound = playback.outputSink.pull != nullptr;
+  IOLockUnlock(gAudioLock);
+  static uint32_t warned;
+  if (!bound && !__atomic_exchange_n(&warned, 1u, __ATOMIC_RELAXED))
+    say("legacy playback rejected: no output sink bound");
+  return 0;
+}
 
 unsigned muyuAudioCapture(void *, int16_t *dst, unsigned frames)
 {

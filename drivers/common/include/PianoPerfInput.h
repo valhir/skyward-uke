@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // MuyuThermal input boost. Called on the HID reporting thread with no spin lock held.
-// Cache one retained service for this boot and rate-limit late discovery.
+// Service lookup and callbacks run on a preallocated thread call, never on the IRQ thread.
 #ifndef PIANO_PERF_INPUT_H
 #define PIANO_PERF_INPUT_H
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 
 namespace pianoperf {
@@ -17,31 +18,58 @@ class InputNotifier {
   static constexpr uint64_t kMinGapNs = 8000000ull;    // 8 ms: one event per frame at 120 Hz is plenty
   static constexpr uint64_t kRetryNs = 1000000000ull;  // a missing MuyuThermal is looked up again after 1 s
 
+  // Prepare before enabling producers. Quiesce all producers before finish().
+  bool prepare()
+  {
+    if (!call_) call_ = thread_call_allocate_with_options(dispatch, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                          THREAD_CALL_OPTIONS_ONCE);
+    return call_ != nullptr;
+  }
+  void finish()
+  {
+    if (call_) {
+      thread_call_cancel_wait(call_);
+      thread_call_free(call_);
+      call_ = nullptr;
+    }
+    OSSafeReleaseNULL(svc_);
+    OSSafeReleaseNULL(sym_);
+  }
   void notify(uint32_t source)
   {
+    if (!call_ || source < kTouch || source > kButtons) return;
     const uint64_t now = nowNs();
-    if (lastNs_ && now - lastNs_ < kMinGapNs) return;
-    lastNs_ = now;
-    IOService *svc = __atomic_load_n(&svc_, __ATOMIC_ACQUIRE);
-    if (!svc) {
-      if (lookupNs_ && now - lookupNs_ < kRetryNs) return;
-      lookupNs_ = now;
-      svc = lookup();
-      if (!svc) return;
-      IOService *expected = nullptr;
-      if (!__atomic_compare_exchange_n(&svc_, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        svc->release();   // another thread cached it first
-        svc = expected;
-      }
-    }
-    if (svc->isInactive()) return;
-    if (!sym_) sym_ = OSSymbol::withCStringNoCopy("piano-perf-input");
-    if (sym_) svc->callPlatformFunction(sym_, false, reinterpret_cast<void *>(uintptr_t(source)), nullptr, nullptr, nullptr);
-    ++sent_;
+    uint64_t last = __atomic_load_n(&lastNs_, __ATOMIC_RELAXED);
+    if (last && (now <= last || now - last < kMinGapNs)) return;
+    if (!__atomic_compare_exchange_n(&lastNs_, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    __atomic_store_n(&pending_, source, __ATOMIC_RELEASE);
+    thread_call_enter(call_);
   }
-  uint32_t sent() const { return sent_; }
+  uint32_t sent() const { return __atomic_load_n(&sent_, __ATOMIC_RELAXED); }
 
  private:
+  static void dispatch(thread_call_param_t arg, thread_call_param_t)
+  {
+    auto *self = static_cast<InputNotifier *>(arg);
+    self->deliver(__atomic_load_n(&self->pending_, __ATOMIC_ACQUIRE));
+  }
+  void deliver(uint32_t source)
+  {
+    const uint64_t now = nowNs();
+    if (!svc_ || svc_->isInactive()) {
+      if (lookupNs_ && now - lookupNs_ < kRetryNs) return;
+      lookupNs_ = now;
+      OSSafeReleaseNULL(svc_);
+      svc_ = lookup();
+      if (!svc_) return;
+    }
+    if (!sym_) sym_ = OSSymbol::withCStringNoCopy("piano-perf-input");
+    if (sym_ && svc_->callPlatformFunction(sym_, false, reinterpret_cast<void *>(uintptr_t(source)),
+                                          nullptr, nullptr, nullptr) == kIOReturnSuccess)
+      __atomic_add_fetch(&sent_, 1u, __ATOMIC_RELAXED);
+  }
+  thread_call_t call_ = nullptr;
+  uint32_t pending_ = 0;
   static uint64_t nowNs()
   {
     uint64_t ns;
@@ -53,7 +81,7 @@ class InputNotifier {
     OSDictionary *match = IOService::serviceMatching("MuyuThermal");
     IOService *s = match ? IOService::copyMatchingService(match) : nullptr;
     OSSafeReleaseNULL(match);
-    return s;   // retained, kept for the boot
+    return s;   // retained until inactive or finish()
   }
   IOService *svc_ = nullptr;
   const OSSymbol *sym_ = nullptr;

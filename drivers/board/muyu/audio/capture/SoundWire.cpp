@@ -33,10 +33,12 @@ unsigned nextCommand(unsigned &last)
 
 bool waitBits(const Mmio &io, unsigned off, unsigned mask, unsigned value, unsigned timeoutMs)
 {
+    unsigned spins = 0;
     const uint64_t until = nowMs() + timeoutMs;
     do {
         if ((io.read(off) & mask) == value) return true;
-        IODelay(20);
+        if (++spins <= 8) IODelay(20);
+        else IOSleep(1);
     } while (nowMs() < until);
     return false;
 }
@@ -92,12 +94,14 @@ bool SoundWire::start(unsigned expectedUid)
 
 bool SoundWire::fifoRoom()
 {
+    unsigned spins = 0;
     const uint64_t until = nowMs() + 100u;
     do {
         lastIrq = master.read(kIrqStatus);
         if (lastIrq & kTransactionErrors) return false;
         if (((master.read(kFifoStatus) >> 8) & 31u) < writeDepth) return true;
-        IODelay(20);
+        if (++spins <= 8) IODelay(20);
+        else IOSleep(1);
     } while (nowMs() < until);
     return false;
 }
@@ -120,6 +124,7 @@ bool SoundWire::read(unsigned reg, uint8_t &value)
 {
     const unsigned id = nextCommand(readId);
     if (!command(slave, id, reg, 1u, true)) return false;
+    unsigned spins = 0;
     const uint64_t until = nowMs() + 100u;
     do {
         lastIrq = master.read(kIrqStatus);
@@ -130,7 +135,8 @@ bool SoundWire::read(unsigned reg, uint8_t &value)
             lastResponse = value = uint8_t(answer);
             return true;
         }
-        IODelay(20);
+        if (++spins <= 8) IODelay(20);
+        else IOSleep(1);
     } while (nowMs() < until);
     return false;
 }

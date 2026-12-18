@@ -483,7 +483,10 @@ private:
     IOService *displaySvc = nullptr;
     uint32_t displayMarked = 0;
     int displayPower = static_cast<int>(DisplayPowerState::Unknown);
-    uint32_t policyBlank = 0;
+    uint32_t policyBlank = 0, panelBlank = 0;
+    bool parked = false; // powerLock
+    uint64_t lastContactMs = 0;
+    IOBufferMemoryDescriptor *nativeReport = nullptr;
     uint32_t needWakeCheck = 0;
 
     pianoperf::InputNotifier thermalPerf;
@@ -516,6 +519,7 @@ void MuyuTouchHID::noteStatus(const char *fmt, ...)
 bool MuyuTouchHID::isDisplayOff() const
 {
     return __atomic_load_n(&displayPower, __ATOMIC_ACQUIRE) == static_cast<int>(DisplayPowerState::Off) ||
+           __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE) != 0u ||
            __atomic_load_n(&policyBlank, __ATOMIC_ACQUIRE) != 0u;
 }
 
@@ -536,6 +540,28 @@ void MuyuTouchHID::updateDisplayPower(int next)
 IOReturn MuyuTouchHID::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                             void *param3, void *param4)
 {
+    if (functionName && functionName->isEqualTo("PianoTouchContact")) {
+        if (!param1) return kIOReturnBadArgument;
+        *static_cast<uint64_t *>(param1) = __atomic_load_n(&lastContactMs, __ATOMIC_ACQUIRE);
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo("PianoTouchPanel")) {
+        if (!__atomic_load_n(&running, __ATOMIC_ACQUIRE)) return kIOReturnSuccess;
+        if (!powerLock) return kIOReturnNotReady;
+        IOLockLock(powerLock);
+        __atomic_store_n(&panelBlank, param1 ? 0u : 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(powerLock, &displayPower, false);
+        uint64_t deadline;
+        clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+        while (!param1 && !parked && __atomic_load_n(&running, __ATOMIC_ACQUIRE) &&
+               __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE)) {
+            if (IOLockSleepDeadline(powerLock, &displayPower, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+        }
+        const bool ok = param1 || (parked && __atomic_load_n(&panelBlank, __ATOMIC_ACQUIRE));
+        if (!ok) __atomic_store_n(&panelBlank, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(powerLock);
+        return ok ? kIOReturnSuccess : kIOReturnTimeout;
+    }
     if (functionName && functionName->isEqualTo("MuyuTouchBlank")) {
         const uint32_t blank = param1 != nullptr ? 1u : 0u;
         const uint32_t prev = __atomic_exchange_n(&policyBlank, blank, __ATOMIC_ACQ_REL);
@@ -747,7 +773,9 @@ void MuyuTouchHID::deliverNative(const NativeOut &o)
 {
     bool delivered = false;
     for (unsigned i = 0; i < o.count; ++i) {
-        auto *report = IOBufferMemoryDescriptor::withBytes(o.report[i], kScreenReportBytes, kIODirectionNone);
+        // Only the pump submits these synchronous HID reports.
+        auto *report = nativeReport;
+        memcpy(report->getBytesNoCopy(), o.report[i], kScreenReportBytes);
         MuyuTouchScreenHID *target = nullptr;
         if (screenLock) {
             IOLockLock(screenLock);
@@ -757,11 +785,10 @@ void MuyuTouchHID::deliverNative(const NativeOut &o)
             }
             IOLockUnlock(screenLock);
         }
-        const IOReturn rc = !report ? kIOReturnNoMemory : target ? target->handleReport(report) : kIOReturnOffline;
+        const IOReturn rc = target ? target->handleReport(report) : kIOReturnOffline;
         if (target) {
             target->release();
         }
-        OSSafeReleaseNULL(report);
         if (rc == kIOReturnOffline) {
             continue;
         }
@@ -1112,7 +1139,7 @@ bool MuyuTouchHID::bringUp()
 
 bool MuyuTouchHID::reinitHardware()
 {
-    if (!clockOn() || !setPads()) {
+    if (!clockOn() || !setPads() || !armDma()) {
         return false;
     }
     int rc = geni_spi_init(&spi);
@@ -1200,9 +1227,12 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
     IOLog("MuyuTouch: panel off, parking touch pump\n");
     if (powerLock) {
         IOLockLock(powerLock);
+        parked = true;
+        IOLockWakeup(powerLock, &displayPower, false);
         while (!__atomic_load_n(&quit, __ATOMIC_ACQUIRE) && isDisplayOff()) {
             IOLockSleep(powerLock, &displayPower, THREAD_UNINT);
         }
+        parked = false;
         IOLockUnlock(powerLock);
     } else {
         IOSleep(kWakeRetryMs);
@@ -1288,6 +1318,7 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
         nc[outCount++] = NativeContact{id, palm, x, y};
     }
     if (firstFinger >= 0) {
+        __atomic_store_n(&lastContactMs, nowMs(), __ATOMIC_RELEASE);
         st.lastX = nc[firstFinger].x;
         st.lastY = nc[firstFinger].y;
     }
@@ -1339,6 +1370,7 @@ void MuyuTouchHID::pump()
     }
     pianoirq::MissGuard missGuard = pianoirq::missGuard(3);
     pianoirq::WakeStats wakeStats = pianoirq::wakeStats(pianoirq::wakeLogMs());
+    uint64_t retryIrqMs = 0;
     bool checkedAfterTimeout = false;
 #endif
     IOLog("MuyuTouch: pumping at %u kHz (rot=%u)\n", TM_SPI_HZ / 1000, rotMode);
@@ -1405,12 +1437,16 @@ void MuyuTouchHID::pump()
             const bool active = !nativeIdle(nativeRouter) ||
                                 (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
 #ifdef KERNEL
-            if (!active && irqPin.live() && !missGuard.dead) {
+            if (missGuard.dead && now >= retryIrqMs) {
+                missGuard.dead = false;
+                missGuard.delivered();
+            }
+            if (irqPin.live() && !missGuard.dead) {
                 const uint32_t seen = irqPin.gen();
                 irqPin.arm();
                 bool wokeByIrq = true;
                 if (!irqPin.latched()) {
-                    wokeByIrq = irqPin.wait(seen, kIrqWaitMs);
+                    wokeByIrq = irqPin.wait(seen, active ? kActivePollMs : kIrqWaitMs);
                 }
                 irqPin.mask();
                 irqPin.clear();
@@ -1419,7 +1455,7 @@ void MuyuTouchHID::pump()
                     checkedAfterTimeout = false;
                     wakeStats.count(pianoirq::Woke::irq);
                 } else {
-                    checkedAfterTimeout = true;
+                    checkedAfterTimeout = !active;
                     wakeStats.count(pianoirq::Woke::timeout);
                 }
                 continue;
@@ -1473,6 +1509,7 @@ void MuyuTouchHID::pump()
             if (hadTouch || hasActiveCoreSlot(core)) {
                 const bool becameDead = missGuard.miss();
                 if (becameDead) {
+                    retryIrqMs = now + 1000u;
                     IOLog("MuyuTouch: irq missed %u touches, falling back to adaptive poll\n", missGuard.limit);
                 }
             }
@@ -1590,6 +1627,10 @@ bool MuyuTouchHID::start(IOService *provider)
     if (!IOService::start(provider)) {
         return false;
     }
+    nativeReport = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone);
+    if (!nativeReport) { IOService::stop(provider); return false; }
+    nativeReport->setLength(kScreenReportBytes);
+    thermalPerf.prepare();
     rotMode = bootArgU32("muyu-touch-rot", 0);
     setProperty("Built-In", true);
     screenLock = IOLockAlloc();
@@ -1689,6 +1730,8 @@ void MuyuTouchHID::stop(IOService *provider)
 
 void MuyuTouchHID::free()
 {
+    thermalPerf.finish();
+    OSSafeReleaseNULL(nativeReport);
     if (core) {
         IOFree(core, sizeof *core);
         core = nullptr;

@@ -10,6 +10,9 @@
 #ifndef PIANO_AUDIO_BIT_I2C_H
 #define PIANO_AUDIO_BIT_I2C_H
 #include <stdint.h>
+#ifdef KERNEL
+#include <PianoSharedI2cLock.h>
+#endif
 
 namespace pianoaudio {
 
@@ -48,6 +51,15 @@ class BitI2c {
   // Frees a bus a device holds (SDA low): up to nine clocks until SDA is released, then a STOP.
   bool recover()
   {
+#ifdef KERNEL
+    SharedI2cLock guard;
+    if (!guard) return false;
+#endif
+    return recoverLocked();
+  }
+ private:
+  bool recoverLocked()
+  {
     io_.sda(io_.ctx, true);
     for (unsigned i = 0; i < 9 && !io_.readSda(io_.ctx); ++i) {
       io_.scl(io_.ctx, false);
@@ -58,6 +70,7 @@ class BitI2c {
     stop();
     return io_.readSda(io_.ctx) && io_.readScl(io_.ctx);
   }
+ public:
   // START, address+W, bytes, STOP.
   I2c write(uint8_t address, const uint8_t *bytes, unsigned n) { return run(address, bytes, n, nullptr, 0); }
   // START, address+W, the register bytes, repeated START, address+R, n bytes (ACK all but the last), STOP.
@@ -66,7 +79,11 @@ class BitI2c {
  private:
   I2c run(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn)
   {
-    if ((!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) && !recover()) return I2c::busBusy;
+#ifdef KERNEL
+    SharedI2cLock guard;
+    if (!guard) return I2c::busBusy;
+#endif
+    if ((!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) && !recoverLocked()) return I2c::busBusy;
     const I2c result = transfer(address, w, wn, r, rn);
     stop();
     io_.delayUs(io_.ctx, 2 * half_ + 4);   // bus free time

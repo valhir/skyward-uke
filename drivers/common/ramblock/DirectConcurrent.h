@@ -164,6 +164,8 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
           ++submitted;
         }
         env.lockWait();
+        // Timed waits service expired commands and drain callbacks. Never
+        // unwind the stack or recycle stages until the last DMA callback.
         while (wait.pending) env.sleepWait(&wait);
         const bool asyncFailed = wait.failed;
         env.unlockWait();

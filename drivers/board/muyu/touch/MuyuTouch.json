@@ -7,6 +7,7 @@
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
     "com.apple.iokit.IOHIDFamily": "2.0.0",
     "com.apple.kpi.bsd": "18.0.0",
     "com.apple.kpi.iokit": "18.0.0",

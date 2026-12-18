@@ -452,7 +452,11 @@ IOReturn ErhaiBacklight::setPowerState(unsigned long powerStateOrdinal, IOServic
 IOReturn ErhaiBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   if (level >= 2u && name) {
-    if (name->isEqualTo("ErhaiBacklightNits")) return requestNits(int32_t(uintptr_t(p1)));
+    if (name->isEqualTo("ErhaiBacklightNits")) {
+      const intptr_t value = reinterpret_cast<intptr_t>(p1);
+      if (value < INT32_MIN || value > INT32_MAX) return kIOReturnBadArgument;
+      return requestNits(int32_t(value));
+    }
     if (name->isEqualTo("ErhaiBacklightDisplay")) return requestDisplay(uintptr_t(p1) != 0u, p4 != nullptr);
     if (name->isEqualTo("ErhaiBacklightBlank")) return requestBlank(uintptr_t(p1) != 0u, p4 != nullptr);
     if (name->isEqualTo("ErhaiBacklightStep")) return requestStep(intptr_t(p1));

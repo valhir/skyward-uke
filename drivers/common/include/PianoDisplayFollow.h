@@ -75,11 +75,42 @@ public:
 		}
 		OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
 		if (match == nullptr) {
+			stop();
 			return false;
 		}
 		notifier_ = IOService::addMatchingNotification(gIOPublishNotification, match, &Follow::published, this, nullptr);
 		match->release();
-		return notifier_ != nullptr;
+		if (!notifier_) {
+			stop();
+			return false;
+		}
+		return true;
+	}
+
+	// Owner thread after start(), never from a callback. IONotifier::remove()
+	// drains in-flight calls. Drain publishers first so adopt() cannot replace
+	// interest_ during teardown. Never hold lock_ while waiting for a notifier.
+	void stop()
+	{
+		if (notifier_) {
+			notifier_->remove();
+			notifier_ = nullptr;
+		}
+		if (interest_) {
+			interest_->remove();
+			interest_ = nullptr;
+		}
+		callback_ = nullptr;
+		context_ = nullptr;
+		OSSafeReleaseNULL(display_);
+		if (lock_) {
+			IOLockFree(lock_);
+			lock_ = nullptr;
+		}
+		__atomic_store_n(&found_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&marked_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&messages_, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&state_, kUnknown, __ATOMIC_RELEASE);
 	}
 
 	int state() const { return __atomic_load_n(&state_, __ATOMIC_ACQUIRE); }
@@ -127,7 +158,7 @@ private:
 	{
 		const bool m = marked(service);
 		IOLockLock(lock_);
-		if (service == display_ || (display_ != nullptr && (marked_ || !m))) {
+		if (service == display_ || (display_ != nullptr && (__atomic_load_n(&marked_, __ATOMIC_ACQUIRE) || !m))) {
 			IOLockUnlock(lock_);
 			return;
 		}

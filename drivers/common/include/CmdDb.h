@@ -17,6 +17,9 @@ constexpr uint32_t kCmdDbMagic = 0x0c0330db;
 // address, u16 aux length, u16 aux offset. Returns 0 with the address, -1 not a cmd-db, -2 no such resource, -3 corrupt.
 inline int cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *address)
 {
+  if (!db || !name || !address) return -3;
+  size_t nameLength = 0;
+  while (name[nameLength]) if (++nameLength > 8) return -3;
   auto u16 = [db](size_t at) { return uint32_t(db[at] | db[at + 1] << 8); };
   auto u32 = [&u16](size_t at) { return u16(at) | u16(at + 2) << 16; };
   if (bytes < 144 || u32(4) != kCmdDbMagic) return -1;

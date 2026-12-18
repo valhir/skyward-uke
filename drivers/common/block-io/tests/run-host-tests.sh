@@ -19,7 +19,7 @@ trap 'rm -rf "$out"' EXIT HUP INT TERM
   "$tests/block_barrier.cpp" -o "$out/block_barrier"
 run=1
 while [ "$run" -le "$runs" ]; do
-  ASAN_OPTIONS=detect_leaks=0 "$out/block_io_queue_host"
-  ASAN_OPTIONS=detect_leaks=0 "$out/block_barrier"
+  "$out/block_io_queue_host"
+  "$out/block_barrier"
   run=$((run + 1))
 done

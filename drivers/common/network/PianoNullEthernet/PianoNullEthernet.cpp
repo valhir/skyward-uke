@@ -77,7 +77,7 @@ static bool chosenAddress(IOEthernetAddress *address)
 
 bool PianoNullEthernet::start(IOService *provider)
 {
-    if (sStoodDown) {
+    if (__atomic_load_n(&sStoodDown, __ATOMIC_ACQUIRE)) {
         IOLog("PianoNullEthernet: not started again: en0 is Wi-Fi's for this boot (piano-wifi-en0=1)\n");
         return false;
     }
@@ -122,7 +122,7 @@ IOReturn PianoNullEthernet::callPlatformFunction(const OSSymbol *functionName, b
     if (functionName && functionName->isEqualTo("PianoNullEthernetStandDown")) {
         if (!fInterface)
             return kIOReturnSuccess;
-        sStoodDown = true;
+        __atomic_store_n(&sStoodDown, true, __ATOMIC_RELEASE);
         IOLog("PianoNullEthernet: en0 stands down for Wi-Fi (piano-wifi-en0=1): the interface is detached (synchronously)\n");
         detachInterface(fInterface, true);
         OSSafeReleaseNULL(fInterface);

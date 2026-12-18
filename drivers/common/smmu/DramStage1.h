@@ -13,7 +13,8 @@
 
 namespace smmudram {
 constexpr uint64_t kPage = 1ull << 12, kL2Block = 1ull << 21, kL1Block = 1ull << 30, kInputLimit = 1ull << 36;
-constexpr uint64_t kTableDesc = 0x3, kBlockDesc = 0x741, kPageDesc = 0x743;   // AF | SH inner | AP[1] | AttrIndx 0 | type
+constexpr uint64_t kDataXN = (1ull << 54) | (1ull << 53); // XN | PXN
+constexpr uint64_t kTableDesc = 0x3, kBlockDesc = kDataXN | 0x741, kPageDesc = kDataXN | 0x743;   // AF | SH inner | AP[1] | AttrIndx 0 | type
 
 // Sorted, disjoint, page-aligned runs [base, end) below kInputLimit.
 struct Map {
@@ -47,6 +48,8 @@ struct Map {
   // Every page the hole touches.
   void subtract(uint64_t base, uint64_t end)
   {
+    if (base >= end || base >= kInputLimit) return;
+    if (end > kInputLimit) end = kInputLimit;
     base &= ~(kPage - 1);
     end = (end + kPage - 1) & ~(kPage - 1);
     for (unsigned i = 0; i < count; ++i) {

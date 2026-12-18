@@ -414,11 +414,15 @@ public:
         IOLockLock(fLock);
         if (h == kStagingHandle) {
             if (fStaging.active) {
-                fStaging.unlocked = unlocked;
                 if (fStaging.uid >= kMinUserUid) {
-                    if (Node *n = ensureLocked(fStaging.uid, unlocked))
-                        n->unlocked = unlocked;
+                    Node *n = ensureLocked(fStaging.uid, unlocked);
+                    if (!n) {
+                        IOLockUnlock(fLock);
+                        return kIOReturnNoMemory;
+                    }
+                    n->unlocked = unlocked;
                 }
+                fStaging.unlocked = unlocked;
                 rc = kIOReturnSuccess;
             }
         } else if (h < -3) {
@@ -464,7 +468,7 @@ public:
                 ok = true;
             }
         } else {
-            unlockedOut = n ? n->unlocked : true;
+            unlockedOut = n && n->unlocked;
             ok = true;
         }
         IOLockUnlock(fLock);

@@ -20,6 +20,10 @@
 #include <PianoPerfInput.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <IOKit/hidevent/IOHIDEventService.h>
+#pragma clang diagnostic pop
 #include <LogLine.h>
 #include <PianoDisplayFollow.h>
 #include <PianoPowerContract.h>
@@ -77,8 +81,8 @@ inline uint32_t rd32(uintptr_t a)
 inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
 
 struct Region {
-  IOMemoryMap *map;
-  uintptr_t va;
+  IOMemoryMap *map = nullptr;
+  uintptr_t va = 0;
 };
 
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
@@ -152,6 +156,47 @@ IOReturn PianoHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) co
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
+// The USB nub delivers controller interrupts, including storage traffic.
+// Observe only Generic Desktop / Keyboard event services in a separate
+// matching category. No report bytes, usage codes or key values are read.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+class MuyuKeyboardActivity : public IOService {
+  OSDeclareDefaultStructors(MuyuKeyboardActivity)
+  pianoperf::InputNotifier fInput;
+  IOHIDEventService *fKeyboard = nullptr;
+
+  static void activity(OSObject *, OSObject *, void *context, OSObject *, IOOptionBits)
+  {
+    static_cast<MuyuKeyboardActivity *>(context)->fInput.notify(pianoperf::kKeyboard);
+  }
+
+ public:
+  bool start(IOService *provider) override
+  {
+    auto *keyboard = OSDynamicCast(IOHIDEventService, provider);
+    if (!keyboard || !IOService::start(provider)) return false;
+    if (!fInput.prepare() || !keyboard->open(this, 0, this, activity)) {
+      fInput.finish();
+      IOService::stop(provider);
+      return false;
+    }
+    fKeyboard = keyboard;
+    return true;
+  }
+
+  void stop(IOService *provider) override
+  {
+    if (fKeyboard) fKeyboard->close(this);
+    fKeyboard = nullptr;
+    fInput.finish();
+    IOService::stop(provider);
+  }
+};
+#pragma clang diagnostic pop
+
+OSDefineMetaClassAndStructors(MuyuKeyboardActivity, IOService)
+
 class PianoInput : public IOService {
   OSDeclareDefaultStructors(PianoInput)
 
@@ -168,7 +213,7 @@ class PianoInput : public IOService {
   bool fPolicyActive = false;
   uint32_t fPolicyTaken = 0, fPolicyPassed = 0;
   IOLock *fLock = nullptr;
-  bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
+  bool fRunning = false, fStopping = false, fSleepWanted = false, fParked = false;
   uint32_t fSleeps = 0;
 
   bool probeKeys();
@@ -185,6 +230,7 @@ class PianoInput : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
   void free() override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
@@ -198,6 +244,14 @@ IOService *PianoInput::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
+static void unmapKeys()
+{
+  gCore.va = gCnfg.va = gObsv.va = 0;
+  OSSafeReleaseNULL(gObsv.map);
+  OSSafeReleaseNULL(gCnfg.map);
+  OSSafeReleaseNULL(gCore.map);
+}
+
 bool PianoInput::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
@@ -206,21 +260,33 @@ bool PianoInput::start(IOService *provider)
        gArgs.level, gArgs.mask, kPollMs, gArgs.idle, gArgs.idle > kPollMs ? "" : ": not adaptive", kDebounceMs);
   setProperty("piano-input", gArgs.level, 32);
   if (!probeKeys() || !publishButtons()) {
+    unmapKeys();
     setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
     return true;
   }
   if (gArgs.dark > gArgs.idle && gDisplay.start(nullptr, nullptr))
     note("piano-input-dark=%u: every %u ms while idle with the display off (NativeGopDisplay's messages)", gArgs.dark, gArgs.dark);
   stage(5, "poll thread");
+  fPerf.prepare();
   fStartMs = nowMs();
   fLock = IOLockAlloc();
   thread_t thread = nullptr;
+  if (fLock) fRunning = true;
   if (!fLock || kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS) {
+    fRunning = false;
+    fPerf.finish();
+    gDisplay.stop();
+    unmapKeys();
+    if (fPublished) {
+      fPublished->remove();
+      fPublished = nullptr;
+    }
+    fButtons->terminate();
+    OSSafeReleaseNULL(fButtons);
     stage(-5, "poll thread: kernel_thread_start");
     return true;
   }
   thread_deallocate(thread);
-  fRunning = true;
   registerService();
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
   setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
@@ -391,7 +457,14 @@ void PianoInput::pollThread(void *self, wait_result_t)
   pianoirq::WakeStats wakes = pianoirq::wakeStats(pianoirq::wakeLogMs());
   uint32_t fastWakes = 0;
   for (;;) {
-    if (input->park()) {
+    const bool parked = input->park();
+    IOLockLock(input->fLock);
+    if (input->fStopping) {
+      IOLockUnlock(input->fLock);
+      break;
+    }
+    IOLockUnlock(input->fLock);
+    if (parked) {
       input->fFilter = Debounce();
       input->fPower.reset();
       plan = PollPlan(gArgs.idle);
@@ -412,9 +485,18 @@ void PianoInput::pollThread(void *self, wait_result_t)
       fastWakes = 0;
     }
     if (period == kPollMs) ++fastWakes;
-    IOSleep(period);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(period, kMillisecondScale, &deadline);
+    IOLockLock(input->fLock);
+    if (!input->fStopping && !input->fSleepWanted)
+      IOLockSleepDeadline(input->fLock, &input->fStopping, deadline, THREAD_UNINT);
+    IOLockUnlock(input->fLock);
     wakes.count(pianoirq::Woke::timeout);
   }
+  IOLockLock(input->fLock);
+  input->fRunning = false;
+  IOLockWakeup(input->fLock, &input->fRunning, false);
+  IOLockUnlock(input->fLock);
 }
 
 void PianoInput::poll()
@@ -473,6 +555,10 @@ void PianoInput::poll()
 
 IOService *PianoInput::policy()
 {
+  if (fPolicy && fPolicy->isInactive()) {
+    OSSafeReleaseNULL(fPolicy);
+    fPolicyActive = false;
+  }
   if (!fPolicy) {
     OSDictionary *match = IOService::serviceMatching("PianoPolicy");
     fPolicy = match ? IOService::copyMatchingService(match) : nullptr;
@@ -480,8 +566,8 @@ IOService *PianoInput::policy()
     if (fPolicy) {
       OSObject *lvlObj = fPolicy->copyProperty("piano-policy");
       OSObject *pkObj = fPolicy->copyProperty("piano-policy-powerkey");
-      const uint32_t lvl = OSDynamicCast(OSNumber, lvlObj) ? static_cast<OSNumber *>(lvlObj)->unsigned32BitValue() : 2u;
-      const uint32_t pk = OSDynamicCast(OSNumber, pkObj) ? static_cast<OSNumber *>(pkObj)->unsigned32BitValue() : 1u;
+      const uint32_t lvl = OSDynamicCast(OSNumber, lvlObj) ? static_cast<OSNumber *>(lvlObj)->unsigned32BitValue() : 0u;
+      const uint32_t pk = OSDynamicCast(OSNumber, pkObj) ? static_cast<OSNumber *>(pkObj)->unsigned32BitValue() : 0u;
       OSSafeReleaseNULL(lvlObj);
       OSSafeReleaseNULL(pkObj);
       fPolicyActive = (lvl >= 2u && pk != 0u);
@@ -527,26 +613,27 @@ bool PianoInput::park()
 
 IOReturn PianoInput::setPowerState(unsigned long state, IOService *)
 {
-  if (!fRunning) return pianopower::kAckNow;
+  if (!fLock) return pianopower::kAckNow;
+  IOLockLock(fLock);
+  if (!fRunning || fStopping) {
+    IOLockUnlock(fLock);
+    return pianopower::kAckNow;
+  }
   if (state == pianopower::kOff) {
-    IOLockLock(fLock);
+    IOLockWakeup(fLock, &fStopping, false);
     __atomic_store_n(&fSleepWanted, true, __ATOMIC_RELEASE);
     uint64_t deadline = 0;
     clock_interval_to_deadline(500, kMillisecondScale, &deadline);
-    while (!fParked && IOLockSleepDeadline(fLock, &fParked, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+    while (!fStopping && !fParked && IOLockSleepDeadline(fLock, &fParked, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
     }
     const bool parked = fParked;
     IOLockUnlock(fLock);
-    fWentOff = true;
     note("sleep %u: %s; power key presses %u short (PianoPolicy took %u, macOS %u), %u long", ++fSleeps,
          parked ? "the poll thread is parked (the kernel reads the power key while suspended)"
                 : "the poll thread did not park within 500 ms (it parks at its next sample)",
          fPower.shortPresses(), fPolicyTaken, fPolicyPassed, fPower.longPresses());
     return pianopower::kAckNow;
   }
-  if (!fWentOff) return pianopower::kAckNow;
-  fWentOff = false;
-  IOLockLock(fLock);
   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
   IOLockWakeup(fLock, &fSleepWanted, false);
   IOLockUnlock(fLock);
@@ -600,15 +687,35 @@ void PianoInput::describe(uint64_t seconds)
   OSSafeReleaseNULL(interfaces);
 }
 
-void PianoInput::free()
+void PianoInput::stop(IOService *provider)
 {
+  if (fLock) {
+    IOLockLock(fLock);
+    const bool joined = fRunning;
+    fStopping = true;
+    __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
+    IOLockWakeup(fLock, &fSleepWanted, false);
+    IOLockWakeup(fLock, &fParked, false);
+    IOLockWakeup(fLock, &fStopping, false);
+    while (fRunning) IOLockSleep(fLock, &fRunning, THREAD_UNINT);
+    IOLockUnlock(fLock);
+    if (joined) PMstop();
+  }
+  gDisplay.stop();
+  unmapKeys();
   if (fPublished) {
     fPublished->remove();
     fPublished = nullptr;
   }
+  fPerf.finish();
   OSSafeReleaseNULL(fPolicy);
   OSSafeReleaseNULL(fButtons);
-  if (!fRunning && fLock) {
+  IOService::stop(provider);
+}
+
+void PianoInput::free()
+{
+  if (fLock) {
     IOLockFree(fLock);
     fLock = nullptr;
   }

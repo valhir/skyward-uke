@@ -121,7 +121,7 @@ public:
     if (!(lock = IOLockAlloc())) return 0;
     pool = static_cast<Request *>(IOMallocZero(Reserve * sizeof(Request)));
     delivery = thread_call_allocate_with_priority(deliver, this, THREAD_CALL_PRIORITY_KERNEL);
-    if (!pool || !delivery) return 0;
+    if (!pool || !delivery) { destroy(); return 0; }
     for (unsigned i = 0; i < Reserve; ++i) {
       pool[i].reserved = true;
       pool[i].next = unused;
@@ -136,6 +136,7 @@ public:
       ++running;
     }
     IOLockUnlock(lock);
+    if (!count) destroy();
     return count;
   }
 
@@ -260,6 +261,11 @@ public:
     if (delivery) thread_call_free(delivery);
     if (pool) IOFree(pool, Reserve * sizeof(Request));
     if (lock) IOLockFree(lock);
+    pool = unused = nullptr;
+    delivery = nullptr;
+    lock = nullptr;
+    count = 0;
+    closed = false;
   }
 };
 }

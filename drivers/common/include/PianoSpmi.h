@@ -210,8 +210,13 @@ static inline void piano_spmi_give(PianoSpmiLock *l, PianoSpmiToken t)
         if (us > w->hold_max_us) w->hold_max_us = us;
     }
     if (w->depth != 1) l->unbalanced++;
+    uint64_t holder = self;
+    if (!__atomic_compare_exchange_n(&w->holder, &holder, 0ull, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        l->lost++;
+        o->unmask(o->context, t.was);
+        return;
+    }
     w->depth = 0;
-    __atomic_store_n(&w->holder, 0, __ATOMIC_RELAXED);
     uint32_t expected = l->tag;
     if (!__atomic_compare_exchange_n(&w->owner, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) l->lost++;
     o->unmask(o->context, t.was);

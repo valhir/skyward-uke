@@ -19,15 +19,18 @@ static const std::vector<Range> reserved = {{0xfc800000, 0xff300000}, {0xafff000
 
 static uint64_t walk(const std::vector<uint64_t> &pages, uint64_t pa0, uint64_t iova)
 {
+  constexpr uint64_t outputAddress = 0x0000fffffffff000ull;
+  static_assert((kBlockDesc & kDataXN) == kDataXN && (kPageDesc & kDataXN) == kDataXN);
+  static_assert((kTableDesc & kDataXN) == 0);
   auto entry = [&](uint64_t table, uint64_t index) { return pages[(table - pa0) / 8 + index]; };
   uint64_t d = entry(pa0, iova >> 30);
-  if ((d & 3) == 1) return (d & ~0xfffull) | (iova & (kL1Block - 1));
+  if ((d & 3) == 1) return (d & outputAddress) | (iova & (kL1Block - 1));
   if ((d & 3) != 3) return ~0ull;
-  d = entry(d & ~0xfffull, (iova >> 21) & 511);
-  if ((d & 3) == 1) return (d & ~0xfffull) | (iova & (kL2Block - 1));
+  d = entry(d & outputAddress, (iova >> 21) & 511);
+  if ((d & 3) == 1) return (d & outputAddress) | (iova & (kL2Block - 1));
   if ((d & 3) != 3) return ~0ull;
-  d = entry(d & ~0xfffull, (iova >> 12) & 511);
-  return (d & 3) == 3 ? (d & ~0xfffull) | (iova & (kPage - 1)) : ~0ull;
+  d = entry(d & outputAddress, (iova >> 12) & 511);
+  return (d & 3) == 3 ? (d & outputAddress) | (iova & (kPage - 1)) : ~0ull;
 }
 
 int main()
@@ -74,6 +77,11 @@ int main()
   assert(s.count == 2 && s.covers(0x80000000, 0x100000) && !s.covers(0x80100000, kPage) && s.covers(0x80200000, 0x200000));
   s.subtract(0x80000000, 0x80100000);
   assert(s.count == 1 && s.runs[0].base == 0x80200000);
+  Map full;
+  for (unsigned i = 0; i < Map::kMaxRuns; ++i)
+    full.add(uint64_t(i) * 4 * kPage, (uint64_t(i) * 4 + 3) * kPage);
+  full.subtract(kPage, 2 * kPage);
+  assert(full.overflow && full.count == Map::kMaxRuns && !full.covers(kPage, kPage));
   Map o;
   for (unsigned i = 0; i <= Map::kMaxRuns; ++i) o.add(uint64_t(i) * 2 * kPage, uint64_t(i) * 2 * kPage + kPage);
   assert(o.overflow && !o.covers(0, kPage) && buildTables(o, nullptr, 0, ~0u) == 0);

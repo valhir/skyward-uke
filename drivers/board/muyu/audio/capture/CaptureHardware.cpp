@@ -303,9 +303,10 @@ int captureHardwareOn(void *owner)
     enableClocks();
     const bool txAttached = txBus.start(muyu::micboard::tx_uid);
     reportBus(s, txBus, true);
+    // RX enumeration may sleep for two seconds and cannot rescue absent TX.
+    if (!txAttached) return fail(s, "TX slave enumeration failed");
     const bool rxAttached = rxBus.start(muyu::micboard::rx_uid);
     reportBus(s, rxBus, false);
-    if (!txAttached) return fail(s, "TX slave enumeration failed");
     uint8_t chip = 0, status = 0, efuse = 0;
     if (!txBus.read(0x3402u, chip) || !txBus.read(0x30efu, status) || !txBus.read(0x34b0u, efuse))
         return fail(s, "WCD chip identification failed");

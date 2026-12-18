@@ -53,25 +53,26 @@ volatile uint32_t native_ram_block_sparse = 0;
 uint8_t native_ram_block_seed_sha256[32];
 // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
 // without the provider keeps the volatile disk.
-unsigned native_ufs_store_mode(void);
-int native_ufs_store_open(uint64_t, uint64_t *, const char **);
-int native_ufs_store_read(uint64_t, uint32_t, void *);
-int native_ufs_store_write(uint64_t, uint32_t, const void *);
-int native_ufs_store_write_cached(uint64_t, uint32_t, const void *);
-int native_ufs_store_read_async(uint64_t, uint32_t, void *, void (*)(void *, int, bool), void *);
-int native_ufs_store_write_async(uint64_t, uint32_t, const void *, int, void (*)(void *, int, bool), void *);
+unsigned native_ufs_store_mode(void) __attribute__((weak));
+int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak));
+int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak));
+int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak));
+int native_ufs_store_write_cached(uint64_t, uint32_t, const void *) __attribute__((weak));
+void native_ufs_store_recover_wait(void) __attribute__((weak));
+int native_ufs_store_read_async(uint64_t, uint32_t, void *, void (*)(void *, int, bool), void *) __attribute__((weak));
+int native_ufs_store_write_async(uint64_t, uint32_t, const void *, int, void (*)(void *, int, bool), void *) __attribute__((weak));
 int native_ufs_store_submit_pages_batch_async(int, int, uint64_t, uint32_t, void *, uint64_t,
-                                              void (*)(void *, int, bool), void *);
-void native_ufs_perf_snapshot(uint64_t out[6]);
-int native_ufs_store_sync(void);
-unsigned native_ufs_store_gpt_check(void);
+                                              void (*)(void *, int, bool), void *) __attribute__((weak));
+void native_ufs_perf_snapshot(uint64_t out[6]) __attribute__((weak));
+int native_ufs_store_sync(void) __attribute__((weak));
+unsigned native_ufs_store_gpt_check(void) __attribute__((weak));
 // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
-int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **);
-int native_ufs_store_unmap(uint64_t, uint64_t);
+int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **) __attribute__((weak));
+int native_ufs_store_unmap(uint64_t, uint64_t) __attribute__((weak));
 // UniXNU-piano (NativeUfs, native-ufs-suspend=1): the Data disk's power parent (nullptr: no part in a system sleep), and the veto a
 // failed store sync sends it (its suspend then leaves the link up).
-IOService *native_ufs_power_parent(void);
-void native_ufs_power_veto(const char *who);
+IOService *native_ufs_power_parent(void) __attribute__((weak));
+void native_ufs_power_veto(const char *who) __attribute__((weak));
 // Diagnostics. state: 0 off, 1 blank (read-only probe), 2 resumed, 3 fresh, 4 refused/failed, 5 degraded after an I/O error,
 // 6 resumed read-only (probe), 7 kept (another seed's store, untouched; Data volatile). header: persist::checkHeader result.
 // flags: the header's extension flags (1 self-contained); store_tag: the first 4 bytes of the store's seed digest;
@@ -537,9 +538,9 @@ class NativeRamBlock : public IOBlockStorageDevice {
     req->nextDeferred = nullptr;
     req->batch.init(expectedCmds);
 
+    if (!native_ufs_store_submit_pages_batch_async) return -1;
     this->retain();
     buffer->retain();
-
     const int rc = native_ufs_store_submit_pages_batch_async(
       write ? 1 : 0, 0, persist::pageBlock(overlay.pages, firstPage), totalPages,
       buffer, 0, onDirectAsyncSubDone, req);
@@ -603,10 +604,11 @@ class NativeRamBlock : public IOBlockStorageDevice {
 
   // Persist write-back data and dirty bitmap blocks in order: SYNCHRONIZE CACHE -> dirty bitmap -> SYNCHRONIZE CACHE.
   bool flushDirectStore() {
+    if (!native_ufs_store_sync) return false;
     if (!directConcurrent || !bitmapLock) return native_ufs_store_sync() != 0;
     struct SyncOps {
-      bool write(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write_cached(b, n, s) != 0; }
-      bool sync() { return native_ufs_store_sync() != 0; }
+      bool write(uint64_t b, uint32_t n, const void *s) { return native_ufs_store_write_cached && native_ufs_store_write_cached(b, n, s) != 0; }
+      bool sync() { return native_ufs_store_sync && native_ufs_store_sync() != 0; }
     } sops;
     IOLockLock(bitmapLock);
     const bool ok = overlay.syncDeferred(sops);
@@ -627,19 +629,27 @@ class NativeRamBlock : public IOBlockStorageDevice {
       void returnExtraStage(unsigned idx) { self->returnExtraStage(idx); }
       uint64_t readBuf(uint64_t off, void *dst, uint64_t len) { return buffer->readBytes(off, dst, len); }
       uint64_t writeBuf(uint64_t off, const void *src, uint64_t len) { return buffer->writeBytes(off, src, len); }
-      bool readSync(uint64_t blk, uint32_t pages, void *dst) { return native_ufs_store_read(blk, pages, dst) != 0; }
-      bool writeSync(uint64_t blk, uint32_t pages, const void *src) { return native_ufs_store_write_cached(blk, pages, src) != 0; }
+      bool readSync(uint64_t blk, uint32_t pages, void *dst) { return native_ufs_store_read && native_ufs_store_read(blk, pages, dst) != 0; }
+      bool writeSync(uint64_t blk, uint32_t pages, const void *src) { return native_ufs_store_write_cached && native_ufs_store_write_cached(blk, pages, src) != 0; }
       bool markPresent(uint64_t pageIndex, uint32_t pages) { return self->directMarkPresent(pageIndex, pages); }
       void accountLoaded(uint32_t pages) { __atomic_fetch_add(&native_data_persist_loaded, pages, __ATOMIC_RELAXED); }
       bool canAsyncBatch() { return self->asyncWaitLock != nullptr; }
       void lockWait() { IOLockLock(self->asyncWaitLock); }
       void unlockWait() { IOLockUnlock(self->asyncWaitLock); }
-      void sleepWait(void *event) { IOLockSleep(self->asyncWaitLock, event, THREAD_UNINT); }
+      void sleepWait(void *event) {
+        uint64_t deadline;
+        clock_interval_to_deadline(10, kSecondScale, &deadline);
+        if (IOLockSleepDeadline(self->asyncWaitLock, event, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+          unlockWait();
+          if (native_ufs_store_recover_wait) native_ufs_store_recover_wait();
+          lockWait();
+        }
+      }
       void wakeWait(void *event) { IOLockWakeup(self->asyncWaitLock, event, true); }
       int submitAsync(bool isWrite, uint64_t blk, uint32_t pages, void *buf,
                       void (*cb)(void *, int, bool), void *ctx) {
-        return isWrite ? native_ufs_store_write_async(blk, pages, buf, 0, cb, ctx)
-                       : native_ufs_store_read_async(blk, pages, buf, cb, ctx);
+        if (isWrite) return native_ufs_store_write_async ? native_ufs_store_write_async(blk, pages, buf, 0, cb, ctx) : -1;
+        return native_ufs_store_read_async ? native_ufs_store_read_async(blk, pages, buf, cb, ctx) : -1;
       }
     } env = { this, buffer };
     return directDiskIOConcurrent(seed, overlay, env, primaryStage, write, offset, length, storeError);
@@ -652,6 +662,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     uint64_t traceBitmap = 0;
     bool read(uint64_t b, uint32_t n, void *d) {
       __atomic_fetch_add(&native_data_persist_loaded, n, __ATOMIC_RELAXED);
+      if (!native_ufs_store_read) return false;
       if (!traceBitmap) return native_ufs_store_read(b, n, d);
       storeTraceIo('r', b, n, traceBitmap, false, false, nullptr);
       const bool ok = native_ufs_store_read(b, n, d);
@@ -659,6 +670,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
       return ok;
     }
     bool write(uint64_t b, uint32_t n, const void *s) {
+      if (!native_ufs_store_write) return false;
       if (!traceBitmap) return native_ufs_store_write(b, n, s);
       storeTraceIo('w', b, n, traceBitmap, false, false, nullptr);
       const bool ok = native_ufs_store_write(b, n, s);
@@ -666,6 +678,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
       return ok;
     }
     bool sync() {
+      if (!native_ufs_store_sync) return false;
       if (!traceBitmap) return native_ufs_store_sync();
       storeTrace("cache sync");
       const bool ok = native_ufs_store_sync();
@@ -1060,7 +1073,7 @@ static IOService *prepareProjectDisk(IOService *provider, const uint8_t *image, 
 }
 
 #include <kern/thread.h>
-extern "C" int native_ufs_store_ready(void);   // NativeUfs
+extern "C" int native_ufs_store_ready(void) __attribute__((weak));   // NativeUfs
 // UniXNU-piano (UPSTREAM): publish once IOResources has matched IOBSD
 static void publishWhenBSDMatched(void *argument, wait_result_t)
 {
@@ -1076,7 +1089,7 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
   ram->publishProject();   // before the wait for the Data store: the image does not depend on it
   // UniXNU-piano: the store is part of NativeUfs's root layout: wait for it (60 s at most), open the store, then publish the disk,
   // so APFS never reads Data before its changed pages are attached.
-  if (native_ufs_store_mode()) {
+  if (native_ufs_store_mode && native_ufs_store_mode() && native_ufs_store_ready) {
     storeTrace("IOBSD matched; waiting for NativeUfs's root layout (data-persist=%u)", native_ufs_store_mode());
     unsigned waited = 0;
     for (; waited < 600 && !native_ufs_store_ready(); ++waited) IOSleep(100);
@@ -1127,14 +1140,14 @@ bool NativeRamBlock::start(IOService *provider)
   uint64_t logical=bytes;
   if(packedInput){
     if(!ramPackedLayout(memory,bytes,&logical))return false;
-    struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZeroData(4096));}} ops;
+    struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZeroData(4096));} void free(uint8_t *p){if(p)IOFreeData(p,4096);}} ops;
     if(logical>=0x80000000ULL){
       uint64_t nonzero=0;
       if(!seedCountNonzero(memory,bytes,&nonzero))return false;
       big.bytes=logical;big.capacity=nonzero;
       big.index=static_cast<uint64_t *>(IOMallocZero((nonzero?nonzero:1)*sizeof(uint64_t)));
       big.page=static_cast<uint8_t **>(IOMallocZero((nonzero?nonzero:1)*sizeof(uint8_t *)));
-      if(!big.index||!big.page||!seedImportSparse(big,memory,bytes,ops))return false;
+      if(!big.index||!big.page||!seedImportSparse(big,memory,bytes,ops)){ for(uint64_t k=0;k<big.count;++k) ops.free(big.page[k]); if (big.index) IOFree(big.index, (nonzero?nonzero:1)*sizeof(uint64_t)); if (big.page) IOFree(big.page, (big.capacity?big.capacity:1)*sizeof(uint8_t *)); big = {}; return false; }
       isBig=true;sparse.bytes=logical;
     }else{
       sparse.bytes=logical;
@@ -1497,9 +1510,9 @@ void NativeRamBlock::storeUnmapOpen()
     return;
   }
   uint32_t perCommand = 0;
-  const char *why = "";
+  const char *why = "missing UFS unmap provider";
   const uint64_t floor = persist::pageBlock(overlay.pages, 0);
-  if (!native_ufs_store_unmap_open(floor, &perCommand, &why)) {
+  if (!native_ufs_store_unmap || !native_ufs_store_unmap_open || !native_ufs_store_unmap_open(floor, &perCommand, &why)) {
     IOLog("NativeRamBlock: Data unmap off: %s; the disk does not advertise unmap\n", why);
     return;
   }
@@ -1526,7 +1539,7 @@ void NativeRamBlock::storeUnmapStatus()
   absolutetime_to_nanoseconds(__atomic_load_n(&unmapTicks, __ATOMIC_RELAXED), &ms);
   const uint64_t pages = native_data_persist_unmap_pages;
   uint64_t ufsNow[6] = {};
-  native_ufs_perf_snapshot(ufsNow);
+  if (native_ufs_perf_snapshot) native_ufs_perf_snapshot(ufsNow);
   const uint64_t fastNow = __atomic_load_n(&perfFastCount, __ATOMIC_RELAXED);
   const uint64_t fbNow = __atomic_load_n(&perfFbCount, __ATOMIC_RELAXED);
   const uint64_t subNow = __atomic_load_n(&perfSubTicks, __ATOMIC_RELAXED);
@@ -1594,7 +1607,8 @@ IOReturn NativeRamBlock::unmap(IOBlockStorageDeviceExtent *extents, UInt32 exten
         __atomic_fetch_add(&native_data_persist_unmap_skipped, 1, __ATOMIC_RELAXED);
         continue;
       }
-      if (native_ufs_store_unmap(run.block, run.count)) __atomic_fetch_add(&native_data_persist_unmap_pages, run.count, __ATOMIC_RELAXED);
+      if (native_ufs_store_unmap && native_ufs_store_unmap(run.block, run.count))
+        __atomic_fetch_add(&native_data_persist_unmap_pages, run.count, __ATOMIC_RELAXED);
       else __atomic_fetch_add(&native_data_persist_unmap_failures, 1, __ATOMIC_RELAXED);
     }
     __atomic_fetch_add(&unmapTicks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
@@ -1620,7 +1634,7 @@ IOReturn NativeRamBlock::unmap(IOBlockStorageDeviceExtent *extents, UInt32 exten
 void NativeRamBlock::joinPower()
 {
   if (!gate || pmInitialized || !overlay.active || overlay.readOnly) return;
-  IOService *parent = native_ufs_power_parent();
+  IOService *parent = native_ufs_power_parent ? native_ufs_power_parent() : nullptr;
   PMinit();
   pmInitialized = true;
   if (!parent) {
@@ -1663,7 +1677,7 @@ IOReturn NativeRamBlock::setPowerState(unsigned long state, IOService *)
   struct Store {
     NativeRamBlock *self;
     bool sync() { return self->flushDirectStore(); }
-    void veto(const char *who) { native_ufs_power_veto(who); }
+    void veto(const char *who) { if (native_ufs_power_veto) native_ufs_power_veto(who); }
   } store = { this };
   IOLockLock(gate);
   // IOPM serializes transitions on this device. Order the first real suspend

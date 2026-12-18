@@ -200,7 +200,7 @@ template <class Env> void volatileRefill(VolatilePool &p, Env &env)
         // Only this thread changes the records, so chunkCount is what it was before the unlock.
         VolatileChunk *old = p.chunks;
         const uint64_t oldCap = p.chunkCapacity;
-        memcpy(grown, old, p.chunkCount * sizeof *old);
+        if (p.chunkCount) memcpy(grown, old, p.chunkCount * sizeof *old);
         p.chunks = grown;
         p.chunkCapacity = cap;
         ++p.recordGrowths;

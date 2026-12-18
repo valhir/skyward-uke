@@ -287,6 +287,33 @@ int main()
     const uint64_t h502 = static_cast<uint64_t>(static_cast<int64_t>(-502));
     uint8_t uuid501a[16]{}, uuid501b[16]{}, uuid502[16]{}, wrapped501[64]{}, wrapped501c6[64]{};
     {
+        IOUserClient *aksdUsers = openAs(service, applekeystored, 0);
+        uint64_t unregisteredWrap[2] = {h501, 7};
+        IOExternalMethodArguments preWrap{unregisteredWrap, 2, &wrapOut, 1, wrapped501, sizeof(wrapped501), nullptr, 0, plain40, 40};
+        assert(secd501->externalMethod(10, &preWrap) == kAksError);
+
+        // Register both user bags through the keybag management client.  A
+        // registered bag starts locked, so the session handle must still be
+        // rejected for crypto until the explicit unlock handshake completes.
+        uint64_t staging = 0;
+        IOExternalMethodArguments create501{nullptr, 0, &staging, 1};
+        assert(aksdUsers->externalMethod(2, &create501) == kIOReturnSuccess && staging == 1);
+        IOExternalMethodArguments lockStaging{&staging, 1, nullptr, 0};
+        assert(aksdUsers->externalMethod(13, &lockStaging) == kIOReturnSuccess);
+        uint64_t set501[2] = {staging, 501};
+        IOExternalMethodArguments bind501{set501, 2, nullptr, 0};
+        assert(aksdUsers->externalMethod(5, &bind501) == kIOReturnSuccess);
+        uint64_t lockedIn[2] = {hSession, 7};
+        IOExternalMethodArguments lockedWrap{lockedIn, 2, &wrapOut, 1, wrapped501, sizeof(wrapped501), nullptr, 0, plain40, 40};
+        assert(secd501->externalMethod(10, &lockedWrap) == kAksError);
+        IOExternalMethodArguments unlock501{&h501, 1, nullptr, 0};
+        assert(aksdUsers->externalMethod(12, &unlock501) == kIOReturnSuccess);
+
+        assert(aksdUsers->externalMethod(2, &create501) == kIOReturnSuccess && staging == 1);
+        uint64_t set502[2] = {staging, 502};
+        IOExternalMethodArguments bind502{set502, 2, nullptr, 0};
+        assert(aksdUsers->externalMethod(5, &bind502) == kIOReturnSuccess);
+
         IOExternalMethodArguments a{&hSession, 1, nullptr, 0, uuid501a, sizeof(uuid501a)};
         IOExternalMethodArguments b{&h501, 1, nullptr, 0, uuid501b, sizeof(uuid501b)};
         IOExternalMethodArguments c{&h502, 1, nullptr, 0, uuid502, sizeof(uuid502)};
@@ -334,6 +361,14 @@ int main()
         assert(secd501->externalMethod(14, &gs2) == kIOReturnSuccess && static_cast<int64_t>(outH) == -501);
         IOExternalMethodArguments gs3{&reqOther, 1, &outH, 1};
         assert(secd501->externalMethod(14, &gs3) == kIOReturnNotFound);
+
+        // Leave the stand-in clean for the subsequent first-boot lifecycle
+        // tests.  Unloading removes the registrations created for this
+        // session-isolation exercise.
+        IOExternalMethodArguments unload501{&h501, 1};
+        IOExternalMethodArguments unload502{&h502, 1};
+        assert(aksdUsers->externalMethod(4, &unload501) == kIOReturnSuccess);
+        assert(aksdUsers->externalMethod(4, &unload502) == kIOReturnSuccess);
     }
 
     // 5. applekeystored (root UID 0 + domain.select + config.set.user_uuid -> kCapState | kCapBags):

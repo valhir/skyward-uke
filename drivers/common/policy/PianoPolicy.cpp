@@ -207,16 +207,20 @@ void PianoPolicy::refreshCall(thread_call_param_t self, thread_call_param_t)
 bool PianoPolicy::powerPublished(void *target, void *, IOService *service, IONotifier *)
 {
   auto *self = static_cast<PianoPolicy *>(target);
-  if (!service || __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return true;
-  service->retain();
-  IOService *expected = nullptr;
-  if (!__atomic_compare_exchange_n(&self->fPowerSource, &expected, service, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    service->release();
-  } else {
-    self->fPowerInterest = service->registerInterest(gIOGeneralInterest, &PianoPolicy::powerInterest, self, nullptr);
-    note("watching %s (power source)", service->getMetaClass()->getClassName());
+  if (!service || !gStatusLock) return true;
+  IOLockLock(gStatusLock);
+  if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u ||
+      __atomic_load_n(&self->fPowerSource, __ATOMIC_ACQUIRE) != nullptr) {
+    IOLockUnlock(gStatusLock);
+    return true;
   }
-  if (self->fRefreshCall && __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) == 0u) thread_call_enter(self->fRefreshCall);
+  service->retain();
+  __atomic_store_n(&self->fPowerSource, service, __ATOMIC_RELEASE);
+  self->fPowerInterest = service->registerInterest(gIOGeneralInterest, &PianoPolicy::powerInterest, self, nullptr);
+  IOLockUnlock(gStatusLock);
+  note("watching %s (power source)", service->getMetaClass()->getClassName());
+  if (self->fRefreshCall && __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) == 0u)
+    thread_call_enter(self->fRefreshCall);
   return true;
 }
 
@@ -248,8 +252,12 @@ Inputs PianoPolicy::gather() const
   Inputs in;
   const int disp = fDisplay.state();
   in.screen = disp < 0 ? Screen::unknown : disp ? Screen::on : Screen::off;
+  IOLockLock(gStatusLock);
   IOService *ps = __atomic_load_n(&fPowerSource, __ATOMIC_ACQUIRE);
+  if (ps) ps->retain();
+  IOLockUnlock(gStatusLock);
   const int ext = numberProperty(ps, "ExternalConnected");
+  OSSafeReleaseNULL(ps);
   in.power = ext < 0 ? Power::unknown : ext ? Power::external : Power::battery;
   in.sleepOn = fSleepOn;
   in.wakeMask = fWakeMask;
@@ -402,6 +410,7 @@ IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool wa
 void PianoPolicy::stop(IOService *provider)
 {
   __atomic_store_n(&fStopped, 1u, __ATOMIC_RELEASE);
+  fDisplay.stop();
   if (fSysctlRegistered) {
     sysctl_unregister_oid(&gOidStatus);
     fSysctlRegistered = false;
@@ -421,7 +430,9 @@ void PianoPolicy::stop(IOService *provider)
   if (fRefreshCall) {
     thread_call_cancel_wait(fRefreshCall);
   }
+  if (gStatusLock) IOLockLock(gStatusLock);
   IOService *ps = __atomic_exchange_n(&fPowerSource, nullptr, __ATOMIC_ACQ_REL);
+  if (gStatusLock) IOLockUnlock(gStatusLock);
   OSSafeReleaseNULL(ps);
   IOService::stop(provider);
 }

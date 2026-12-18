@@ -162,6 +162,17 @@ public:
     IOLock *lock;
     thread_t engine;
     bool running, stopping, powerParked, reanchor;
+    bool transportBusy = false;
+    // Serialize start/stop while allowing synchronous outputReady/outputStopped
+    // callbacks to take the device lock inside the transport.
+    void changeTransport(bool on) {
+        transportBusy = true;
+        IOLockUnlock(lock);
+        transportSet(!isInput, on);
+        IOLockLock(lock);
+        transportBusy = false;
+        IOLockWakeup(lock, &transportBusy, false);
+    }
     bool pacedOutput = false, starting = false, startCancel = false;
     int startResult = 0;
     uint64_t startTime;
@@ -565,9 +576,10 @@ IOMemoryDescriptor *PianoAudioDevice::memory(uint32_t type) {
 
 IOReturn PianoAudioDevice::startIO() {
     IOLockLock(lock);
+    while (transportBusy) IOLockSleep(lock, &transportBusy, THREAD_UNINT);
     if (pacedOutput) {
-        while (starting || stopping) {
-            void *ev = starting ? static_cast<void *>(&starting) : static_cast<void *>(&stopping);
+        while (starting || stopping || transportBusy) {
+            void *ev = starting ? &starting : stopping ? &stopping : &transportBusy;
             IOLockSleep(lock, ev, THREAD_UNINT);
         }
         if (running) { IOLockUnlock(lock); return kIOReturnSuccess; }
@@ -578,7 +590,7 @@ IOReturn PianoAudioDevice::startIO() {
         bzero(ring->getBytesNoCopy(), tp.ringFrames * 2u * channels());
         pacedDone = pacedPeriods = pacedSoundPeriods = 0;
         wrapHasSample = false; wrapMinOffset = 0;
-        transportSet(true, true);
+        changeTransport(true);
         uint64_t deadline;
         clock_interval_to_deadline(2000, kMillisecondScale, &deadline);
         while (startResult == 0 && !startCancel && !__atomic_load_n(&gDeviceSleep, __ATOMIC_ACQUIRE)) {
@@ -592,16 +604,20 @@ IOReturn PianoAudioDevice::startIO() {
                   tp.ringFrames, tp.ioBufferFrames, tp.zeroTimePeriod, tp.safetyOffset, seed);
         } else {
             running = false;
-            transportSet(true, false);
+            changeTransport(false);
             IOLog("PianoAudio: output paced StartIO failed result %d cancel %d\n", startResult, startCancel ? 1 : 0);
         }
         starting = false;
         IOLockWakeup(lock, &starting, false);
+        const bool cancelled = startCancel;
         IOLockUnlock(lock);
-        return ok ? kIOReturnSuccess : (startCancel ? kIOReturnAborted : kIOReturnNotReady);
+        return ok ? kIOReturnSuccess : (cancelled ? kIOReturnAborted : kIOReturnNotReady);
+    }
+    while (stopping || transportBusy) {
+        if (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
+        else IOLockSleep(lock, &transportBusy, THREAD_UNINT);
     }
     if (!running) {
-        while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);
         reanchor=false; powerParked=false;
         /* Only kernel batching changes at StartIO. HAL has already cached the
          * fixed ring/safety/latency tuple before calling this selector. */
@@ -617,16 +633,22 @@ IOReturn PianoAudioDevice::startIO() {
         __asm__ volatile("dmb ish" ::: "memory");
         running = true;
         setProperty("is running", kOSBooleanTrue);
-        transportSet(!isInput, true);
+        changeTransport(true);
         if (kernel_thread_start(engineMain, this, &engine) == KERN_SUCCESS) thread_deallocate(engine);
-        else {running = false; transportSet(!isInput, false);}
+        else {
+            running = false;
+            setProperty("is running", kOSBooleanFalse);
+            changeTransport(false);
+        }
     }
+    const bool started = running;
     IOLockUnlock(lock);
-    return running ? kIOReturnSuccess : kIOReturnNoResources;
+    return started ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
 IOReturn PianoAudioDevice::stopIO() {
     IOLockLock(lock);
+    while (transportBusy) IOLockSleep(lock, &transportBusy, THREAD_UNINT);
     if (pacedOutput) {
         if (starting) {
             startCancel = true;
@@ -638,7 +660,7 @@ IOReturn PianoAudioDevice::stopIO() {
             setProperty("is running", kOSBooleanFalse);
             const uint64_t periodsSnap = pacedPeriods, soundSnap = pacedSoundPeriods, doneSnap = pacedDone;
             const uint64_t writeEndSnap = status()->writeEnd;
-            transportSet(true, false);
+            changeTransport(false);
             IOLockUnlock(lock);
             IOLog("PianoAudio: HAL ring read: output paced periods %llu with sound %llu frames %llu write-end %llu\n",
                   (unsigned long long)periodsSnap, (unsigned long long)soundSnap,
@@ -649,11 +671,12 @@ IOReturn PianoAudioDevice::stopIO() {
         return kIOReturnSuccess;
     }
     if (running) {
+        transportBusy = true;
         running = false; stopping = true;
         IOLockWakeup(lock,&gDeviceSleep,false);
         while (stopping) IOLockSleep(lock, &stopping, THREAD_UNINT);   // the engine thread clears it as it leaves
         setProperty("is running", kOSBooleanFalse);
-        transportSet(!isInput, false);
+        changeTransport(false);
     }
     IOLockUnlock(lock);
     return kIOReturnSuccess;

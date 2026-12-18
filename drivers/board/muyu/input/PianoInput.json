@@ -24,6 +24,13 @@
       "IOProbeScore": 100,
       "IOMatchCategory": "PianoInput"
     },
+    "MuyuKeyboardActivity": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoInput",
+      "IOClass": "MuyuKeyboardActivity",
+      "IOProviderClass": "IOHIDEventService",
+      "IOMatchCategory": "MuyuKeyboardActivity",
+      "IOPropertyMatch": {"PrimaryUsagePage": 1, "PrimaryUsage": 6}
+    },
     "PianoInputButtonsEventDriver": {
       "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
       "IOClass": "IOHIDEventDriver",
