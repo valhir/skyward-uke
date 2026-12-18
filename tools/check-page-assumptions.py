@@ -70,8 +70,6 @@ def findings(path, source):
 
 
 def patch_findings(source):
-    # Preserve patch line numbers. Context can open/close block comments, but
-    # only lines added inside a unified diff hunk may produce findings.
     target = None
     in_hunk = False
     lines = []
@@ -98,6 +96,14 @@ def patch_findings(source):
             lines.append(line[1:] if line.startswith((" ", "+")) else "")
             if line.startswith("+"):
                 added.add(len(lines))
+
+
+def reject_device_page_substitution(path, source):
+    """Reject PAGE_SIZE in device-page code where the contract is fixed 4 KiB."""
+    code = NONCODE.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+    for number, line in enumerate(code.splitlines(), 1):
+        if re.search(r"\b(?:PAGE_SIZE|PAGE_SHIFT)\b", line) and IOMMU.search(line):
+            raise ValueError(f"{path}:{number}: device granule must remain explicit 4K")
 
 
 def check_budget(build, packer, pages16=163840):
@@ -162,6 +168,7 @@ def audit(details):
         for file in files:
             path = file.relative_to(ROOT)
             source = file.read_text(encoding="utf-8")
+            reject_device_page_substitution(path, source)
             entries = (patch_findings(source) if tree == METAL else
                        ((path, *hit) for hit in findings(path, source)))
             for target, row, col, token, category in entries:
@@ -222,6 +229,13 @@ class Tests(unittest.TestCase):
                      (build, base + "\nBASE_ARGS += ' vm_compression_limit=1'")):
             with self.assertRaises(ValueError):
                 check_budget(*args)
+
+    def test_device_page_substitution(self):
+        reject_device_page_substitution(Path("drivers/soc/video/x.cpp"),
+                                        "size = PAGE_SIZE; // cpu mapping")
+        with self.assertRaises(ValueError):
+            reject_device_page_substitution(Path("drivers/soc/video/x.cpp"),
+                                             "iova_size = PAGE_SIZE;")
 
 
 if __name__ == "__main__":

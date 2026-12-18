@@ -57,7 +57,16 @@ def validate(series, disk, index, count):
             raise ValueError(f"expected {before} before {after}")
 
 
-def check():
+def risk_summary(series, patches):
+    groups = {name: [] for name in ("sm8750_erhai_legacy", "early_debug_wave", "s2idle_rpmh_llcc")}
+    for number, path in enumerate(series, 1):
+        category = patches[path]["classification"]
+        if category in groups:
+            groups[category].append(str(number))
+    return [f"{name} ({len(rows)}) series: {', '.join(rows)}" for name, rows in groups.items()]
+
+
+def check(legacy_risk=False):
     version = tomllib.loads((ROOT / "pins/kernel.lock.toml").read_text())["xnu"]["version"]
     xnu = ROOT / "kernel/patches" / version
     series, disk = inventory(xnu)
@@ -80,6 +89,9 @@ def check():
             [(folder / p).relative_to(ROOT).as_posix() for p in metal] != pinned):
         raise ValueError("NativeMetal series, disk and pins must agree in order")
     print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)} patches checked")
+    if legacy_risk:
+        print(*risk_summary(series, index["patches"]), sep="\n")
+        print("分类仅用于风险筛查，依赖见 docs/PATCH-CLEANUP-PLAN.md。待对照 muyu 实时 FDT/厂商模块核实")
 
 
 def self_test():
@@ -112,10 +124,17 @@ def self_test():
         reject(rows=rows)
     reject(files=disk | {"platform/orphan.patch"},
            table=index | {"counts": counts | {"platform": len(PLATFORM) + 1}})
+    sample = dict(zip("abcd", ({"classification": c} for c in (
+        "early_debug_wave", "generic_k27", "sm8750_erhai_legacy", "early_debug_wave"))))
+    assert risk_summary("cbda", sample) == [
+        "sm8750_erhai_legacy (1) series: 1", "early_debug_wave (2) series: 3, 4",
+        "s2idle_rpmh_llcc (0) series: "]
     print("patch inventory tests passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    self_test() if parser.parse_args().self_test else check()
+    parser.add_argument("--legacy-risk", action="store_true", help="list risk categories by 1-based series position")
+    args = parser.parse_args()
+    self_test() if args.self_test else check(args.legacy_risk)
