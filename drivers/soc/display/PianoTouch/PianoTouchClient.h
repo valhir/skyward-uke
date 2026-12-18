@@ -45,15 +45,25 @@ inline uint64_t uptimeMs()
 }
 // The service, looked up until found once (then kept: it never terminates). Not for a gated or interrupt context (the lookup takes
 // the registry's locks).
-inline IOService *service()
+inline IOService *copyService()
 {
-  static IOService *volatile found = nullptr;
-  if (IOService *s = found) return s;
   OSDictionary *matching = IOService::serviceMatching(kServiceClass);
   IOService *s = matching ? IOService::copyMatchingService(matching) : nullptr;
   OSSafeReleaseNULL(matching);
+  if (!s) {
+    matching = IOService::serviceMatching("MuyuTouchHID");
+    s = matching ? IOService::copyMatchingService(matching) : nullptr;
+    OSSafeReleaseNULL(matching);
+  }
+  return s;
+}
+inline IOService *service()
+{
+  static IOService *found = nullptr;
+  if (IOService *s = __atomic_load_n(&found, __ATOMIC_ACQUIRE)) return s;
+  IOService *s = copyService();
   if (s && !__sync_bool_compare_and_swap(&found, nullptr, s)) s->release();
-  return found;
+  return __atomic_load_n(&found, __ATOMIC_ACQUIRE);
 }
 // The screen's last contact (uptime ms), 0 when none or without a PianoTouch service.
 inline uint64_t lastContactMs()

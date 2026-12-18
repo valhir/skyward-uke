@@ -976,6 +976,13 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     publish("failed: no mapping");
     return;
   }
+  IOMemoryMap *p0 = nullptr, *pb = nullptr;
+  auto discardMaps = [&]() {
+    gHw.mdss = gHw.smmu0 = gHw.bank = 0;
+    OSSafeReleaseNULL(p0);
+    OSSafeReleaseNULL(pb);
+    OSSafeReleaseNULL(mdss);
+  };
   gHw.mdss = uintptr_t(mdss->getVirtualAddress());
   // The SMMU pages: page 0, and the bank the survey found for stream 0x800 (its page is the only one ever stored to).
   bool identity = false;
@@ -983,10 +990,11 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   for (unsigned i = 0; i < m.count && !e; ++i)
     if (smrCovers(m.found[i].smr, kStreamDpu)) e = &m.found[i];
   if (cfg.level >= 3 && e && !m.error && ((e->s2cr >> 16) & 3u) == 0 && (e->s2cr & 0xffu) < m.banks) {
-    IOMemoryMap *p0 = mapIo(kSmmu, 0x1000);
+    p0 = mapIo(kSmmu, 0x1000);
     gHw.bankOff = (m.pages + (e->s2cr & 0xffu)) * 4096;
-    IOMemoryMap *pb = gHw.bankOff + 0x1000 <= kSmmuBytes ? mapIo(kSmmu + gHw.bankOff, 0x1000) : nullptr;
+    pb = gHw.bankOff + 0x1000 <= kSmmuBytes ? mapIo(kSmmu + gHw.bankOff, 0x1000) : nullptr;
     if (!p0 || !pb) {
+      discardMaps();
       stage(-6, "B1b: the SMMU's page 0 or the DPU bank's page does not map");
       publish("failed: SMMU pages");
       return;
@@ -998,6 +1006,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
         unsigned walks = 0;
         uint64_t bad = 0;
         identity = flip::splashIdentity(e->bank, tableLoad64, &walks, &bad);
+        // The walk is the only consumer of these temporary page mappings.
+        while (gTablePageCount) {
+          auto &page = gTablePages[--gTablePageCount];
+          OSSafeReleaseNULL(page.map);
+          page.pa = 0;
+        }
         if (identity) note("B1b: the boot loader's tables map the boot framebuffer to itself (%u walks)", walks);
         else note("B1b: the boot loader's tables do NOT map the boot framebuffer to itself (first at iova %#llx, %u walks)", (unsigned long long)bad, walks);
       } else {
@@ -1009,6 +1023,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kPianoDpuFlipFunction);
   const OSSymbol *vsyncSym = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
   if (!lock || !ensureIntrLock() || !symbol || !vsyncSym) {
+    OSSafeReleaseNULL(symbol);
+    OSSafeReleaseNULL(vsyncSym);
+    discardMaps();
     stage(-6, "B1b: no lock");
     publish("failed: no lock");
     return;

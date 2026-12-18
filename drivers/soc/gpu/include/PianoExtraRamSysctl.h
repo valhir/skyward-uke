@@ -16,8 +16,14 @@ inline int sysctlRead(KernelPool &pool, struct sysctl_req *req)
 {
   if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
   if (req->newptr) return EPERM;
+  if (!pool.lock) return ENXIO;
   pool.refresh();
-  return SYSCTL_OUT(req, pool.text, strnlen(pool.text, sizeof pool.text) + 1);
+  char snapshot[sizeof pool.text];
+  IOLockLock(pool.lock);
+  memcpy(snapshot, pool.text, sizeof snapshot);
+  IOLockUnlock(pool.lock);
+  snapshot[sizeof snapshot - 1] = 0;
+  return SYSCTL_OUT(req, snapshot, strlen(snapshot) + 1);
 }
 // oid must be static storage; name e.g. "piano_extra_ram_video".
 inline void registerSysctl(struct sysctl_oid &oid, const char *name, int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *))

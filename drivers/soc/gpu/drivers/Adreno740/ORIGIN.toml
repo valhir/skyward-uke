@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+license = "MIT"
+scope = "Adreno740 kernel driver sources with local SM8635 / Adreno 735 adaptations"
+evidence = "docs/GPU-NATIVEMETAL-V2.md"
+comparison = "TODO: verify the upstream KMD repository, revisions and per-file differences online"
+ported = [
+    "PR 36 physical page index and alias preflight",
+    "PR 37 coherent imports and two-stage retirement",
+    "PR 38 bounded SMMU observation retry",
+]
+excluded = ["PR 39 gpu_render_sched", "GL broker"]
+modifications = "Muyu board cells, dual-ring progress and recovery, diagnostics and import handling"
+
+[related_userland]
+pins = "pins/native-metal-v2.lock.toml"
+note = "NativeMetal, the A735 silicon reference and Mesa are separate userland inputs. Their commits do not identify the KMD."

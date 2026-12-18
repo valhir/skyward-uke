@@ -9,11 +9,14 @@ set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 flags=(-I "$P/../../../common/include" -I "$P/tests" -Wall -Wextra -Werror)
+if [[ ${1:-} == --sanitize ]]; then
+  flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
+fi
 ROOT=$(cd "$P/../../../.." && pwd)
-"${CC:-cc}" -std=c11 -c "$P/../kits/AdrenoPM4/AdrenoPM4.c" -o "$T/pm4.o"
+"${CC:-cc}" -std=c11 "${flags[@]}" -c "$P/../kits/AdrenoPM4/AdrenoPM4.c" -o "$T/pm4.o"
 adreno="$P/../drivers/Adreno740"
 display="$ROOT/drivers/soc/display"
-"${CXX:-c++}" -std=c++20 -pthread -O1 -I "$P" -I "$P/../kits/AdrenoPM4" -I "$P/tests/stubs" -I "$adreno" -I "$display" -I "$display/NativeGopDisplay" \
+"${CXX:-c++}" -std=c++20 -pthread -O1 "${flags[@]}" -I "$P" -I "$P/../kits/AdrenoPM4" -I "$P/tests/stubs" -I "$adreno" -I "$display" -I "$display/NativeGopDisplay" \
   "$P/tests/gpu_display_adversarial_host.cpp" "$adreno/NativeAdrenoRing.cpp" "$adreno/NativeAdrenoPreempt.cpp" "$T/pm4.o" -o "$T/gpu_display"
 "$T/gpu_display"
 if [[ -n ${SPMI_REFERENCE:-} ]]; then
@@ -21,9 +24,6 @@ if [[ -n ${SPMI_REFERENCE:-} ]]; then
     [[ -f "$SPMI_REFERENCE/package/$h" ]] || { echo "Missing $SPMI_REFERENCE/package/$h" >&2; exit 1; }
   done
   flags+=(-I "$SPMI_REFERENCE/package")
-fi
-if [[ ${1:-} == --sanitize ]]; then
-  flags+=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
 fi
 for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host extra_ram_host; do
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" "$P/tests/$t.cpp" -o "$T/$t"

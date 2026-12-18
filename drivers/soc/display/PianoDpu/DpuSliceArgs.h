@@ -22,7 +22,7 @@ struct SliceArgs {
   bool panelTrace = false, panelVideoOnly = false;
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
 
-  bool modesEnabled() const { return modeHz && !refresh && refreshDb; }
+  bool modesEnabled() const { return modeHz && refreshDb; }
   bool wanted() const { return refresh || modesEnabled() || pcc || panel || nightShift; }
 };
 
@@ -54,14 +54,14 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   uint32_t nightShift = 0;
   readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
   args.nightShift = nightShift == 1;
-  if (args.nightShift) args.pcc = 0;   // the two experiments share one PCC
+  if (args.nightShift && !args.pcc) args.pcc = 2;   // same gamma contract as NativeGopDisplay
   const unsigned panelArg = argNumber("piano-dpu-panel", 0, 0, UINT32_MAX);
   args.panel = panelArg != 0;
   args.panelTrace = panelArg == 1;
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;
   args.ahbVote = argNumber("piano-dpu-ahb-vote", (args.nightShift || args.modesEnabled() || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   args.pccEncode = argNumber("piano-dpu-pcc-encode", 1, 0, 1);
-  args.pccNegative = argNumber("piano-dpu-pcc-negative", 0, 0, 1);
+  args.pccNegative = argNumber("piano-dpu-pcc-negative", args.nightShift ? 1 : 0, 0, 1);
   memset(s, 0, sizeof s);
   if (readString("piano-dpu-pcc-test", s, sizeof s)) {
     unsigned k = 0, v = 0;

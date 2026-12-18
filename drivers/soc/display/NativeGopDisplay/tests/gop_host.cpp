@@ -2282,6 +2282,10 @@ static void testHwCursorAndUbwcLayout()
   const CursorLayout clBad = cursorLayout(kFormatBGRALossless, 2, 0, 64, 4096, 256, 4);
   CHECK(!clBad.ok);
 
+  CHECK(taggedPitchMatches(kFormatBGRALossless, 3200, 3200, 12800));
+  CHECK(taggedPitchMatches(kFormatBGRALossless, 3200, 12800, 12800));
+  CHECK(!taggedPitchMatches(kFormatBGRA, 3200, 3200, 12800));
+  CHECK(!taggedPitchMatches(kFormatBGRALossless, 3200, 3200, 3200));
   // ubwcPackedFlipLayout requires explicit producerTag=true and exact flag+pixel size (0x22000 + 0x1a2c000 for 3200x2136).
   const FlipLayout pkUntagged = ubwcPackedFlipLayout(kFormatBGRALossless, 3200, 2136, 30000000ull, true, false);
   CHECK(!pkUntagged.ubwc);

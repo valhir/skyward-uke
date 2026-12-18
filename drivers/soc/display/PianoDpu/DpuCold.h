@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8750 legacy / unused on SM8635. Do not reuse its register offsets or pipe counts.
 // PianoDpu's cold path: the bonded DSI display powered off the way Linux powers it off, and rebuilt from power-off, so that system
 // sleep can let MMCX (and with it CX) collapse. Portable (host tests in tests/cold-path.cpp): the hardware is reached through an
 // Io; the caller stops both timing engines before the power-off and starts them after the power-on (dpu/SleepScanout.h).
@@ -187,7 +188,7 @@ constexpr uint32_t kIntfWords[] = {kIntfConfig, kIntfHsyncCtl, kIntfVsyncPeriod,
 constexpr uint32_t kLmWords[] = {kLmOpMode, kLmOutSize, kLmBgSrcSel}, kLmStageWords[] = {kLmBlendOp, kLmFgSrcSel, kLmConstAlpha};
 constexpr uint32_t kDscCtlWords[] = {0x00, 0x04, 0x10, 0x14};   // DSC_CTL, DSC_CFG, DSC_4HS_MERGE_EN / _CFG
 constexpr uint32_t kCtlWords[] = {kCtlTop, kCtlMerge3dActive, kCtlDscActive, kCtlWbActive, kCtlCwbActive, kCtlIntfActive,
-                                  kCtlCdmActive, kCtlFetchActive, kCtlPipeActive, kCtlLayerActive, kCtlIntfMaster};
+                                  kCtlCdmActive, kCtlFetchActive, kCtlPipeActive, kCtlIntfMaster};
 
 struct DpuList {
   uint32_t off[1024] = {};
@@ -294,6 +295,7 @@ struct Snapshot {
   int ccRefused = -1;                           // the PLL in use the gate refused
   uint32_t gdscr = 0, aon[kCcAonCount] = {}, gccAxi = 0, mdp = 0, vsync = 0, mdpLut = 0;
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
+  uint32_t mixerMask[kCtlCount] = {};   // derived, never written to CTL_LAYER_ACTIVE on DPU 10.x
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
   uint32_t dsiWord(unsigned l, uint32_t off) const { return dsi[l][dsiIndex(off)]; }
 };
@@ -375,6 +377,7 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
     s.vbifClkOn = io.rd(kVbif + kVbifClkOn);
     for (unsigned k = 0; k < kVbifWords; ++k) s.vbif[k] = io.rd(kVbif + vbifWord(k));
     for (unsigned k = 0; k < kDpu.n; ++k) s.dpu[k] = io.rd(kMdss + kDpu.off[k]);
+    for (unsigned c = 0; c < kCtlCount; ++c) s.mixerMask[c] = slices::activeMixers(io, c);
     s.intrEn = io.rd(kMdp + kTopIntrEn);
     s.intr2En = io.rd(kMdp + kTopIntr2En);
   }
@@ -867,7 +870,7 @@ struct Run {
       const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
       const uint32_t intf = dpuWord(b + kCtlIntfActive);
       if (!intf) continue;
-      const uint32_t pipes = dpuWord(b + kCtlPipeActive) | dpuWord(b + kCtlFetchActive), lms = dpuWord(b + kCtlLayerActive);
+      const uint32_t pipes = dpuWord(b + kCtlPipeActive) | dpuWord(b + kCtlFetchActive), lms = s.mixerMask[c];
       uint32_t flush = slices::kFlushIntf | 1u << 17;
       for (const Pipe &p : kPipes)
         if (pipes & (1u << p.activeBit)) flush |= 1u << p.flushBit;

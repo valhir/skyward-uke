@@ -701,13 +701,14 @@ class Flipper {
       }
     }
     uint32_t flushMask = path.flushMask;
-    if (path.cursorCapable && (!programmedCursorValid ? ct.active : !(programmedCursor == ct))) {
+    if (path.cursorCapable && (!programmedCursorValid ? (ct.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct))) {
       const uint64_t ctlBase = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
       bool fetchDirty = false;
       for (unsigned idx = 0; idx < 2; ++idx) {
         const CursorPipe &cp = path.cursor[idx];
         const Pipe &pipe = kPipes[cp.pipe];
-        const bool wasActive = programmedCursorValid && programmedCursorSlice[idx];
+        // A stale register cache does not detach a pipe from its SMMU slot.
+        const bool wasActive = programmedCursorSlice[idx];
         const bool nowActive = ct.active && ct.srcW > 0 && ct.srcH > 0 &&
                                ct.dstX < cp.panelX1 && (ct.dstX + ct.srcW) > cp.panelX0;
         const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;

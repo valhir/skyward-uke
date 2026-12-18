@@ -180,6 +180,9 @@ bool MuyuGpu::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+    // The compatibility stubs above do not measure either diagnostic on this XNU.
+    setProperty("MuyuBootLatencyAvailable", false);
+    setProperty("MuyuPmapMappingProbeAvailable", false);
     const unsigned mode = bootArg("sheng-gpu-power", 9);
     registerService();
     if (!mode) {
@@ -259,8 +262,7 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
         auto *q = static_cast<MuyuGpuUbwcQuery *>(param1);
         if (!q)
             return kIOReturnBadArgument;
-        (void)native_adreno_ubwc_lookup(q->anchorPa, q);
-        return kIOReturnSuccess;
+        return native_adreno_ubwc_lookup(q->anchorPa, q) ? kIOReturnSuccess : kIOReturnNotFound;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }

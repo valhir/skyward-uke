@@ -50,9 +50,9 @@ bool NativeAdrenoSmmuService::start(IOService *provider)
     OSData *size=OSDynamicCast(OSData,provider->getProperty("#size-cells"));
     uint32_t address_cells=2,size_cells=2;
     if(address && address->getLength()>=4)
-        address_cells=*static_cast<const uint32_t *>(address->getBytesNoCopy());
+        address_cells=NativeAdrenoBoard::be32(static_cast<const uint8_t *>(address->getBytesNoCopy()));
     if(size && size->getLength()>=4)
-        size_cells=*static_cast<const uint32_t *>(size->getBytesNoCopy());
+        size_cells=NativeAdrenoBoard::be32(static_cast<const uint8_t *>(size->getBytesNoCopy()));
     if(!reg || NativeAdrenoBoard::parseReg(
         static_cast<const uint8_t *>(reg->getBytesNoCopy()),reg->getLength(),
         address_cells,size_cells,windows_,NativeAdrenoMaxWindows,&count_)!=kIOReturnSuccess) {

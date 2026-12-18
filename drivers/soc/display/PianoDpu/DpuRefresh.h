@@ -142,10 +142,10 @@ inline Plan plan(const LivePath &p, unsigned vtotal, Db d)
 
 // Steps 1-3 for one total, no verification. Returns the anomaly or nullptr.
 template <class Io>
-const char *stage(Io &io, const LivePath &p, unsigned vtotal, const Options &o, Switch &s)
+const char *stage(Io &io, const LivePath &p, unsigned vtotal, const Options &o, Switch &s, unsigned windowTotal = 0)
 {
   const Plan pl = plan(p, vtotal, o.db);
-  const unsigned from = p.link[0].vtotal ? p.link[0].vtotal : kVtotal120;
+  const unsigned from = windowTotal ? windowTotal : (p.link[0].vtotal ? p.link[0].vtotal : kVtotal120);
   auto wr = [&](const Store &st) {
     ++s.stores;
     if (!io.wr(st.pa, st.v)) ++s.refused;
@@ -232,10 +232,9 @@ Switch switchTo(Io &io, const LivePath &p, unsigned vtotal, const Options &o)
   s.why = why;
   s.reverted = true;
   Switch back;
-  LivePath q = p;   // the path with its stores done: revert from the new total
-  q.link[0].vtotal = q.link[1].vtotal = vtotal;
+  // Plan from the original fetch/total pair, but wait against the attempted total.
   if (io.rd(kMdp + kTopIntrStatus) & kUnderrunBits) io.wr(kMdp + kTopIntrClear, kUnderrunBits);
-  const char *backWhy = stage(io, q, s.from, o, back);
+  const char *backWhy = stage(io, p, s.from, o, back, vtotal);
   if (!backWhy) backWhy = verify(io, s.from, p, o, back);
   s.revertOk = !backWhy;
   s.stores += back.stores;

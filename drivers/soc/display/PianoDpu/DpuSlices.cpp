@@ -19,6 +19,7 @@
 #include "DpuModeSwitch.h"
 #include "DpuPanel.h"
 #include "DpuPcc.h"
+#include "DpuNightShift.h"
 #include "DpuRefresh.h"
 #include "DpuSliceArgs.h"
 
@@ -157,7 +158,16 @@ struct KernelIo {
     if (rd(kMdp + kTopIntrStatus) & kUnderrunBits) return wr(kMdp + kTopIntrClear, kUnderrunBits);
     return true;
   }
-  bool voteModeBandwidth(const Mode &) { return true; }   // SM8635 boot keeps MDP/MMCX clocks capable of 144 Hz HFP mode
+  bool voteModeBandwidth(const Mode &mode)
+  {
+    // No MM0 provider here. Check the live MDP gate and inherited scanout
+    // budget, capped at the highest board timing, without fabricating a vote.
+    const uint64_t frameBytes = uint64_t(kPanelWidth) * kPanelHeight * 4;
+    uint32_t capMBps = uint32_t((frameBytes * modes::kHighModeHz + 999999) / 1000000);
+    readBootNumber("piano-dpu-bandwidth-mbps", &capMBps, sizeof capMBps);
+    return mode.hz <= modes::kHighModeHz && frameBytes * mode.hz <= uint64_t(capMBps) * 1000000 &&
+           branchOn(rd(kDispCc + kCcMdp));
+  }
 };
 KernelIo gIo;
 
@@ -185,6 +195,8 @@ struct Shared {
   bool started = false;
   refresh::Policy policy;
   pcc::State color;
+  pcc::NightShift night;
+  bool replayColor = false;
   bool colorDirty = false;
   uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, panelCalls = 0;
   uint64_t lastRaw[9] = {};
@@ -196,7 +208,9 @@ struct Shared {
   bool gammaLog = false;
   int panelWant = -1;
   unsigned modeWant = 0;
-  bool modeDone = false;
+  uint64_t modeSeq = 0, modeDone = 0;
+  bool modeWaiting = false, panelWaiting = false, panelDone = false;
+  IOReturn panelResult = kIOReturnNotReady;
   IOReturn modeResult = kIOReturnSuccess;
   unsigned modeVerifiedHz = 0;
 } gS;
@@ -381,7 +395,8 @@ bool pccApply(const pcc::Matrix &m, const char *why)
 pcc::Matrix pccWanted(bool *approximate)
 {
   IOLockLock(gLock);
-  const pcc::Matrix user = gS.color.pcc(gA.pccEncode != 0, approximate);
+  pcc::Matrix user = gS.color.pcc(gA.pccEncode != 0, approximate);
+  if (gA.nightShift) user = gS.night.corrected(user);
   gS.colorDirty = false;
   IOLockUnlock(gLock);
   return pcc::multiply(gPccBase, user);
@@ -395,10 +410,15 @@ void pccStart()
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((gPath.dspps >> d) & 1u)) continue;
     enabled[d] = gIo.rd(pccReg(d, 0)) & 1u;
+    if (gA.nightShift && !enabled[d] &&
+        (gIo.rd(pccReg(d, 4)) || gIo.rd(pccReg(d, 8)) || gIo.rd(pccReg(d, 12)))) {
+      gPccBroken = true;
+      note("pcc: refusing to enable DSPP %u with stale offsets", d);
+      return;
+    }
     for (unsigned o = 0; o < 3; ++o)
       for (unsigned i = 0; i < 3; ++i) {
-        int32_t v = int32_t(gIo.rd(pccReg(d, kPccCoef[o][i])) & 0x3ffffu);
-        if (v & 0x20000) v -= 0x40000;
+        const int32_t v = pccSignedQ15(gIo.rd(pccReg(d, kPccCoef[o][i])));
         found[d].m[o][i] = enabled[d] ? v * 2 : (o == i ? pcc::kOne : 0);
       }
     if (first < 0) first = int(d);
@@ -442,7 +462,8 @@ IOReturn doModeSwitch(unsigned hz, unsigned &verifiedHz)
         []() { flipInvalidateCleanEpochs(); },
         []() {});
   }
-  reread("mode switch");
+  if (!reread("mode switch")) return kIOReturnOffline;
+  if ((gA.pcc || gA.nightShift) && (!r.why || r.reverted)) pccUpdate(true, "mode switch");
   verifiedHz = gHz;
   if (!r.why) {
     unsigned w, f;
@@ -521,8 +542,8 @@ void serve()
     IOLockLock(gLock);
     uint64_t due = nextAlive;
     const refresh::Policy::Decision d0 = gS.policy.decide(nowMs());
-    if (gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
-    if (!gS.wake && !(gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.hz != gHz) && !gS.modeWant) {
+    if (gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
+    if (!gS.wake && !(gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.hz != gHz) && !gS.modeWant) {
       const uint64_t now = nowMs();
       if (due > now) {
         uint64_t deadline = 0;
@@ -534,25 +555,36 @@ void serve()
     const int want = gS.panelWant;
     gS.panelWant = -1;
     const unsigned modeWant = gS.modeWant;
+    const uint64_t modeSeq = gS.modeSeq;
+    const bool replay = gS.replayColor;
+    gS.replayColor = false;
     gS.modeWant = 0;
     const bool colorDirty = gS.colorDirty;
     const refresh::Policy::Decision d = gS.policy.decide(nowMs());
     IOLockUnlock(gLock);
 
-    if (want == 0 && gA.panel) panelSleep();
-    if (want == 1 && gA.panel) panelWake();
+    if (want >= 0) {
+      const bool ok = want ? panelWake() : panelSleep();
+      IOLockLock(gLock);
+      gS.panelResult = ok ? kIOReturnSuccess : kIOReturnIOError;
+      gS.panelDone = true;
+      IOLockWakeup(gLock, &gS.panelDone, true);
+      IOLockUnlock(gLock);
+    }
     if (modeWant) {
       unsigned verifiedHz = gHz;
-      const IOReturn mr = doModeSwitch(modeWant, verifiedHz);
+      const IOReturn mr = gAsleep ? kIOReturnOffline : doModeSwitch(modeWant, verifiedHz);
       IOLockLock(gLock);
       gS.modeResult = mr;
       gS.modeVerifiedHz = verifiedHz;
-      gS.modeDone = true;
+      gS.modeDone = modeSeq;
+      // Auto refresh uses VFP only. Never apply its 120 Hz porch to 144 Hz.
+      if (!mr && gHz != modes::kHighModeHz) gS.policy.applied(gHz, nowMs());
       IOLockWakeup(gLock, &gS.modeDone, true);
       IOLockUnlock(gLock);
     }
-    if (colorDirty && (gA.pcc || gA.nightShift)) pccUpdate(false, "macOS matrices");
-    if (gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d.hz != gHz) {
+    if ((replay || colorDirty) && (gA.pcc || gA.nightShift)) pccUpdate(replay, "macOS matrices");
+    if (!modeWant && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d.hz != gHz) {
       const bool ok = doSwitch(d.hz, d.hz == 60 ? "idle" : "swaps");
       IOLockLock(gLock);
       if (ok) gS.policy.applied(gHz, nowMs());
@@ -573,7 +605,7 @@ void serve()
 void worker(void *, wait_result_t)
 {
   thread_set_thread_name(current_thread(), "piano-dpu-slices");
-  piano_dpu_slices_stage = 1;
+  __atomic_store_n(&piano_dpu_slices_stage, 1, __ATOMIC_RELEASE);
   const int32_t targetStage = (gA.level >= 2) ? 8 : 5;
   for (unsigned i = 0; i < 1200; ++i) {
     const int32_t st = __atomic_load_n(&piano_dpu_stage, __ATOMIC_ACQUIRE);
@@ -586,7 +618,7 @@ void worker(void *, wait_result_t)
     note("slices: off: survey failed at stage %d", -stNow);
     return;
   }
-  piano_dpu_slices_stage = 2;
+  __atomic_store_n(&piano_dpu_slices_stage, 2, __ATOMIC_RELEASE);
   if (!premap()) {
     __atomic_store_n(&piano_dpu_slices_stage, -2, __ATOMIC_RELEASE);
     note("slices: off: register premap failed (%u mapped)", gPageCount);
@@ -609,17 +641,17 @@ void worker(void *, wait_result_t)
     gRefreshBroken = gPanelBroken = true;
   }
   if (gA.pcc || gA.nightShift) {
-    piano_dpu_slices_stage = 3;
+    __atomic_store_n(&piano_dpu_slices_stage, 3, __ATOMIC_RELEASE);
     pccStart();
   }
   if (gA.refresh) {
-    piano_dpu_slices_stage = 4;
+    __atomic_store_n(&piano_dpu_slices_stage, 4, __ATOMIC_RELEASE);
     refreshStart();
   } else {
     gRefreshBroken = true;
   }
   if (gA.panel) {
-    piano_dpu_slices_stage = 5;
+    __atomic_store_n(&piano_dpu_slices_stage, 5, __ATOMIC_RELEASE);
     panelStart();
   }
   __atomic_store_n(&piano_dpu_slices_stage, 6, __ATOMIC_RELEASE);
@@ -653,6 +685,8 @@ void dpuSlicesStart(IOService *dpu)
        gA.modeHz, gA.pcc, unsigned(gA.nightShift), gA.panel);
   if (!gA.level) return;
   gLock = IOLockAlloc();
+  if (gLock) gS.policy = refresh::Policy(gA.policy);
+  gService = dpu;
   thread_t t = nullptr;
   if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
     __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
@@ -661,10 +695,8 @@ void dpuSlicesStart(IOService *dpu)
   }
   thread_deallocate(t);
   IOLockLock(gLock);
-  gS.policy = refresh::Policy(gA.policy);
   gS.started = true;
   IOLockUnlock(gLock);
-  gService = dpu;
   dpu->registerService();
 }
 
@@ -695,22 +727,55 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
       return true;
     }
     IOLockLock(gLock);
-    gS.modeDone = false;
+    if (!gA.modesEnabled() || !modes::modeByHz(reqHz) || gS.modeWaiting) {
+      *result = gS.modeWaiting ? kIOReturnBusy : kIOReturnUnsupported;
+      IOLockUnlock(gLock);
+      return true;
+    }
+    gS.modeWaiting = true;
+    const uint64_t seq = ++gS.modeSeq;
     gS.modeWant = reqHz;
     gS.wake = true;
     IOLockWakeup(gLock, &gS, false);
     uint64_t deadline = 0;
     clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
-    while (!gS.modeDone) {
-      if (IOLockSleepDeadline(gLock, &gS.modeDone, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED && !gS.modeDone) {
+    while (gS.modeDone != seq) {
+      if (IOLockSleepDeadline(gLock, &gS.modeDone, deadline, THREAD_ABORTSAFE) != THREAD_AWAKENED && gS.modeDone != seq) {
+        if (!gS.modeWant) {
+          // The worker owns this request until it publishes the verified result.
+          while (gS.modeDone != seq) IOLockSleep(gLock, &gS.modeDone, THREAD_UNINT);
+          break;
+        }
         gS.modeWant = 0;
+        gS.modeWaiting = false;
         IOLockUnlock(gLock);
         *result = kIOReturnTimeout;
         return true;
       }
     }
+    gS.modeWaiting = false;
     if (verifiedOut) *verifiedOut = gS.modeVerifiedHz;
     *result = gS.modeResult;
+    IOLockUnlock(gLock);
+    return true;
+  }
+  if (gA.nightShift && (name->isEqualTo("PianoDpuNightShiftMatrix") ||
+                        name->isEqualTo("PianoDpuNightShiftCorrection") ||
+                        name->isEqualTo("PianoDpuNightShiftModeSet"))) {
+    IOLockLock(gLock);
+    *result = kIOReturnSuccess;
+    if (name->isEqualTo("PianoDpuNightShiftMatrix")) {
+      if (!p1 || gS.night.setMatrix(static_cast<const uint64_t *>(p1)) == pcc::NightShift::Input::invalid)
+        *result = kIOReturnBadArgument;
+    } else if (name->isEqualTo("PianoDpuNightShiftCorrection")) {
+      gS.night.setCorrection(uint32_t(uintptr_t(p1)));
+    } else {
+      gS.replayColor = true;
+    }
+    if (*result == kIOReturnSuccess) {
+      gS.colorDirty = gS.wake = true;
+      IOLockWakeup(gLock, &gS, false);
+    }
     IOLockUnlock(gLock);
     return true;
   }
@@ -729,12 +794,13 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     gS.lastFunction = function;
     gS.lastArg = uint32_t(uintptr_t(p3));
     gS.lastMatrixOk = d.ok && gS.color.setMatrix(function, d.m);
-    if (gS.lastMatrixOk) gS.colorDirty = true;
+    const bool accepted = gS.lastMatrixOk;
+    if (accepted) gS.colorDirty = true;
     else ++gS.matrixRefused;
     gS.wake = true;
     IOLockWakeup(gLock, &gS, false);
     IOLockUnlock(gLock);
-    *result = d.ok ? kIOReturnSuccess : kIOReturnBadArgument;
+    *result = accepted ? kIOReturnSuccess : kIOReturnBadArgument;
     return true;
   }
   if (name->isEqualTo("PianoDpuGammaTable")) {
@@ -755,12 +821,34 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
   }
   if (name->isEqualTo("PianoDpuPanel")) {
     IOLockLock(gLock);
+    if (!gA.panel || gS.panelWaiting || __atomic_load_n(&piano_dpu_slices_stage, __ATOMIC_ACQUIRE) != 6) {
+      *result = !gA.panel ? kIOReturnUnsupported : gS.panelWaiting ? kIOReturnBusy : kIOReturnNotReady;
+      IOLockUnlock(gLock);
+      return true;
+    }
+    gS.panelWaiting = true;
+    gS.panelDone = false;
     ++gS.panelCalls;
     gS.panelWant = p1 ? 1 : 0;
     gS.wake = true;
     IOLockWakeup(gLock, &gS, false);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+    while (!gS.panelDone) {
+      // Only a queued request can be cancelled. Once DCS begins, the copy
+      // worker must not unblank or resume touch until the transaction finishes.
+      if (gS.panelWant < 0) {
+        IOLockSleep(gLock, &gS.panelDone, THREAD_UNINT);
+      } else if (IOLockSleepDeadline(gLock, &gS.panelDone, deadline, THREAD_UNINT) != THREAD_AWAKENED &&
+                 gS.panelWant >= 0) {
+        gS.panelWant = -1;
+        gS.panelResult = kIOReturnTimeout;
+        break;
+      }
+    }
+    *result = gS.panelResult;
+    gS.panelWaiting = false;
     IOLockUnlock(gLock);
-    *result = gA.panel ? kIOReturnSuccess : kIOReturnUnsupported;
     return true;
   }
   return false;

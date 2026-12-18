@@ -376,11 +376,15 @@ static void testLocklessMultiRingFences()
     stress.hw_done[0] = 1; stress.hw_done[1] = 1;
     stress.publish(true, false, 0, 0, 2, 1, initLast, {});
 
+    std::atomic<unsigned> ready{0};
     std::thread writer([&]() {
+        while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
         uint32_t next = 2;
         uint32_t last[2] = {1, 1};
         std::vector<LocklessFenceModel::JobRec> q;
         for (unsigned step = 0; step < 50000; ++step) {
+            if (step == 25000)
+                while (reads.load() <= 1000 && !violations.load()) std::this_thread::yield();
             unsigned r = (step % 5 == 0) ? 1u : 0u;
             uint32_t f = next++;
             last[r] = f;
@@ -397,6 +401,7 @@ static void testLocklessMultiRingFences()
     });
 
     auto readerFn = [&]() {
+        ready.fetch_add(1, std::memory_order_release);
         uint32_t prevRet = 1;
         while (!stop.load(std::memory_order_acquire)) {
             uint32_t s = 0, r = 0;

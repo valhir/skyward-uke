@@ -67,13 +67,15 @@
 #include "GopShotDiagnostics.h"
 #include "CopyRows.h"
 #include <PianoGpuQualificationDisplay.h>
+#include <PianoPerfInput.h>
 #include "DisplayHold.h"
 #include "MuyuGpuUbwc.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
 static void qualificationDisplay(const PianoGpuQualificationDisplay *evidence) {
     uint32_t enabled=0;
     if(!PE_parse_boot_argn("piano-gpu-r3b",&enabled,sizeof enabled) || enabled!=1)return;
-    IOService *gpu=IOService::copyMatchingService(IOService::serviceMatching("PianoA830"));
+    // MuyuGpu has no qualification-display handler yet. Unsupported calls are harmless.
+    IOService *gpu=IOService::copyMatchingService(IOService::serviceMatching("MuyuGpu"));
     if(!gpu)return;
     gpu->callPlatformFunction("piano-gpu-qualification-display",false,const_cast<PianoGpuQualificationDisplay *>(evidence),nullptr,nullptr,nullptr);
     gpu->release();
@@ -275,6 +277,13 @@ static constexpr size_t kNotifyLastTime = 128;        // the time of the previou
 static constexpr size_t kElementID = 16;
 static constexpr size_t kElementScore = 24;
 #endif
+
+static_assert(NATIVE_GOP_IOMFB_ABI == 1 || NATIVE_GOP_IOMFB_ABI == 2, "unknown framebuffer ABI");
+static constexpr size_t kFamilyBytes = NATIVE_GOP_IOMFB_ABI == 2 ? 9120 : 7640;
+static constexpr size_t kRequestBytes = NATIVE_GOP_IOMFB_ABI == 2 ? 4056 : 3400;
+static_assert(kHardwarePowered + sizeof(uint32_t) <= kFamilyBytes, "power field outside framebuffer");
+static_assert(kSwapMainSurface + kSwapLayerCount * sizeof(void *) <= kRequestBytes &&
+              kSwapPrev + sizeof(void *) <= kRequestBytes, "swap fields outside request");
 
 template <typename T> static T &at(void *base, size_t offset) {return *reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);}
 
@@ -565,6 +574,7 @@ private:
     gopcompose::PanelState fPanel;    // the copy thread's: what the panel shows
     uint32_t fDefer;                  // gopcompose::DeferMode
     uint32_t fRefreshPolicy;          // gopcompose::RefreshPolicy (native-gop-display-refresh)
+    pianoperf::InputNotifier fPointerInput;
     uint32_t fCursorMode;             // native-gop-display-cursor: 0 layer 1 not drawn, 1 its glyph rectangle, 2 the whole surface
     IOInterruptEventSource *fJobDone; // the copy thread -> the work loop: the job a swap waits for is done
     IOMFBSwapIORequest *fWaitingSwap; // the current swap while it waits
@@ -613,6 +623,7 @@ private:
     // The backlight callout (boot-arg piano-backlight=2 only; without it nothing more runs): each call is then also handed to
     // PianoBacklight (package/PianoBacklight/PianoBacklightClient.h), found by class like the GPU.
     bool fBacklightCallout;
+    IOService *backlightService();
     IOService *fBacklight;            // retained once found
     bool fPowerPublished, fPowerPublishedOn;   // what "piano-display-power" was last messaged as
     gopcompose::PanelPower fPanelPower;        // under fCopyLock
@@ -1191,7 +1202,7 @@ bool NativeGopDisplay::start(IOService *provider)
     fDpuNightShift = gopcolor::nightShiftEnabled(nightShift, fExternal);
     fColorLog = (colorLog == 1 && !fExternal) || fDpuNightShift;
     if (fDpuNightShift) {
-        fDpuPcc = 0;
+        if (!fDpuPcc) fDpuPcc = 2;   // compose gamma and location-9 in the same PCC
         GOPLOG("night shift: set_matrix (slot 309, location 9) and setBrightnessCorrection (slot 314) routed to PianoDpu\n");
     } else if (fColorLog)
         GOPLOG("color log: set_matrix (slot 309) and setBrightnessCorrection (slot 314) logged, then answered unsupported as the "
@@ -1200,8 +1211,10 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("piano-dpu-panel", &dpuPanel, sizeof(dpuPanel));
     fDpuPanel = dpuPanel == 1 && !fExternal;
     if (fDpuPanel) {
-        unsigned touch = 0;
-        PE_parse_boot_argn("piano-touch", &touch, sizeof(touch));
+        unsigned touch = 1;
+        if (!PE_parse_boot_argn("muyu-touch", &touch, sizeof(touch)))
+            PE_parse_boot_argn("piano-touch", &touch, sizeof(touch));
+        // MuyuTouch acknowledges a park immediately if its hardware thread has exited.
         fPanelWantsTouch = touch != 0;
     }
     char dpuRefresh[16] = {};
@@ -1391,10 +1404,13 @@ bool NativeGopDisplay::start(IOService *provider)
     thread_deallocate(copier);
     GOPLOG("copy thread started\n");
     // IOMobileFramebufferLegacy::start waits for IOSurfaceRoot, calls start_hardware, creates the default surface and registers.
+    fPointerInput.prepare();
     if (!IOMobileFramebufferLegacy::start(provider)) {
         GOPLOG("IOMobileFramebufferLegacy::start failed\n");
         stopCopies();
         stopSwapWaiters();
+        fPointerInput.finish();
+        OSSafeReleaseNULL(fBacklight);
         OSSafeReleaseNULL(fScanoutMap);
         OSSafeReleaseNULL(fRamSurface);
         fScanout = nullptr;
@@ -1451,6 +1467,7 @@ void NativeGopDisplay::stop(IOService *provider)
     IOMobileFramebufferLegacy::stop(provider);
     stopCopies();
     stopSwapWaiters();
+    fPointerInput.finish();
     releaseSurfaceMaps();
     if (fTables)
         IOFree(fTables, sizeof(gopcompose::Tables));
@@ -1490,6 +1507,7 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+    OSSafeReleaseNULL(fBacklight);   // family gate and copy worker drained above
     OSSafeReleaseNULL(fDpuSwapSymbol);
 }
 
@@ -1943,10 +1961,13 @@ IOReturn NativeGopDisplay::swap_begin_gated()
 bool NativeGopDisplay::vsyncClientsWanted() const
 {
 #if NATIVE_GOP_IOMFB_ABI == 2
+    static_assert(kVsyncClients % alignof(void *) == 0 && kVsyncClients + sizeof(void *) <= kFamilyBytes,
+                  "vsync list outside ABI 2");
     void *head = nullptr;
     memcpy(&head, reinterpret_cast<const uint8_t *>(this) + kVsyncClients, sizeof(head));
     return head != nullptr;
 #else
+    // ABI 1 has no verified client-list offset. Keep timer-driven delivery.
     return false;
 #endif
 }
@@ -2489,16 +2510,9 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
     const int32_t fixed = !zero && !decoded ? 1 : decoded;
     if (fixed == fSwapNitsLast)
         return;
-    if (!fBacklight) {
-        OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
-        IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
-        if (match)
-            match->release();
-        if (!backlight)
-            return;
-        fBacklight = backlight;
-    }
-    const IOReturn r = fBacklight->callPlatformFunction("ErhaiBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
+    IOService *backlight = backlightService();
+    if (!backlight) return;
+    const IOReturn r = backlight->callPlatformFunction("ErhaiBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
                                                         nullptr, nullptr, nullptr);
     if (r == kIOReturnSuccess) {
         fSwapNitsLast = fixed;
@@ -2511,22 +2525,25 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
 
 // piano-backlight=2: every call, with both power states as they are (PianoBacklight logs their raw values, so an intermediate state
 // WindowServer might use for dimming shows up), only records a request there: nothing waits for the backlight's I2C.
+IOService *NativeGopDisplay::backlightService()
+{
+    if (auto *service = __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE)) return service;
+    OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
+    IOService *service = match ? IOService::copyMatchingService(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    if (service && !__sync_bool_compare_and_swap(&fBacklight, nullptr, service)) service->release();
+    return __atomic_load_n(&fBacklight, __ATOMIC_ACQUIRE);
+}
+
 void NativeGopDisplay::backlightCallout(bool on)
 {
-    if (!fBacklight) {
-        OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
-        IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
-        if (match)
-            match->release();
-        if (!backlight) {
-            GOPLOG("display %s: no PianoBacklight service yet (it reads piano-display-power when it starts)\n",
-                  on ? "on" : "off");
-            return;
-        }
-        fBacklight = backlight;
+    IOService *backlight = backlightService();
+    if (!backlight) {
+        GOPLOG("display %s: no PianoBacklight service yet (it reads piano-display-power when it starts)\n", on ? "on" : "off");
+        return;
     }
     const uintptr_t system = at<uint32_t>(this, kSystemPowerState), api = at<uint32_t>(this, kAPIPowerState);
-    fBacklight->callPlatformFunction("ErhaiBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
+    backlight->callPlatformFunction("ErhaiBacklightDisplay", false, reinterpret_cast<void *>(uintptr_t(on)),
                                      reinterpret_cast<void *>(system), reinterpret_cast<void *>(api), nullptr);
 }
 
@@ -2566,11 +2583,7 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
         return;
     }
     if (fPanelWantsTouch) {
-        if (!fPanelTouch) {
-            OSDictionary *match = IOService::serviceMatching(pianotouch::kServiceClass);
-            fPanelTouch = match ? IOService::copyMatchingService(match) : nullptr;
-            OSSafeReleaseNULL(match);
-        }
+        if (!fPanelTouch) fPanelTouch = pianotouch::copyService();
         if (!fPanelTouch || fPanelTouch->callPlatformFunction(pianotouch::kFunctionPanel, false, nullptr, nullptr, nullptr,
                                                             nullptr) != kIOReturnSuccess) {
             GOPLOG("panel sleep refused: touch SPI did not park\n");
@@ -2691,6 +2704,7 @@ void NativeGopDisplay::program_hardware_gated()
     const bool fenced = gpuFence(&fence, &retired);
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
+    if (job.kind == Job::kCursor) fPointerInput.notify(pianoperf::kPointer);
     if (holdWatermark)
         job.holdWatermark = holdWatermark;
     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
@@ -2929,7 +2943,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
                                              q.flagPitch >= 64u && (q.flagPitch % 64u) == 0 && q.flagPitch <= 0xffffu &&
                                              q.totalBytes > q.pixelOffset &&
                                              expectedDataBytes <= uint64_t(q.totalBytes) - q.pixelOffset &&
-                                             (request->rowBytes == 0 || q.pixelPitch == request->rowBytes);
+                                             gopcompose::taggedPitchMatches(format, request->width, request->rowBytes, q.pixelPitch);
                         IOMemoryDescriptor *compMd = q.companion
                             ? OSDynamicCast(IOMemoryDescriptor, static_cast<OSObject *>(q.companion))
                             : nullptr;
@@ -4994,18 +5008,19 @@ IOReturn NativeGopDisplay::set_gamma_table(IOMFBGammaTable *table)
     for (unsigned i = 0; i < words; i++)
         hash = (hash ^ w[i]) * 16777619u;
     fGammaCalls++;
-    if (fGammaChanges && hash == fGammaHash)
+    if (!fDpuNightShift && fGammaChanges && hash == fGammaHash)
         return kIOReturnSuccess;
-    fGammaHash = hash;
-    if (++fGammaChanges <= 8 || fGammaChanges % 100 == 0)
-        GOPLOG("set_gamma_table #%u (call %u): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x%s\n",
-              fGammaChanges, fGammaCalls, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
-              w[15], fDpuPcc >= 2 ? " (771 words handed over)" : "");
     IOService *dpu = dpuService(true);
-    if (dpu)
-        dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w), reinterpret_cast<void *>(uintptr_t(fDpuPcc >= 2 ? kGammaWords : 0)),
-                                  nullptr, nullptr);
-    return kIOReturnSuccess;
+    const IOReturn status = dpu ? dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w), reinterpret_cast<void *>(uintptr_t(fDpuPcc >= 2 ? kGammaWords : 0)),
+                                  nullptr, nullptr) : kIOReturnNotReady;
+    if (status == kIOReturnSuccess) {
+        fGammaHash = hash;
+        if (++fGammaChanges <= 8 || fGammaChanges % 100 == 0)
+            GOPLOG("set_gamma_table #%u (call %u): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x%s\n",
+                  fGammaChanges, fGammaCalls, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
+                  w[15], fDpuPcc >= 2 ? " (771 words handed over)" : "");
+    }
+    return fDpuNightShift ? status : kIOReturnSuccess;
 }
 IOReturn NativeGopDisplay::set_color_remap_mode(DisplayColorRemapMode mode)
 {
@@ -5050,10 +5065,10 @@ IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, 
               "%016llx %016llx %016llx\n", fColorChanges, fColorCalls, f, arg, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
               raw[8]);
     IOService *dpu = dpuService(true);
-    if (dpu)
-        dpu->callPlatformFunction("PianoDpuColorMatrix", false, raw, reinterpret_cast<void *>(uintptr_t(f)), reinterpret_cast<void *>(uintptr_t(arg)),
-                                  nullptr);
-    return kIOReturnSuccess;
+    const IOReturn status = dpu ? dpu->callPlatformFunction("PianoDpuColorMatrix", false, raw, reinterpret_cast<void *>(uintptr_t(f)), reinterpret_cast<void *>(uintptr_t(arg)),
+                                  nullptr) : kIOReturnNotReady;
+    if (status) fColorSeen &= ~(1u << slot);
+    return fDpuNightShift ? status : kIOReturnSuccess;
 }
 
 IOReturn NativeGopDisplay::nightShiftCall(const char *name, void *value)

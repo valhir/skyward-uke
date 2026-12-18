@@ -59,6 +59,7 @@ struct ErhaiTraceRing {
   uint32_t capacity;  // a power of two
   volatile uint64_t next;
   ErhaiTraceEntry *volatile entries;
+  uint32_t writers = 0, snapshot = 0;
 };
 
 #include <IOKit/IOLib.h>
@@ -73,8 +74,13 @@ static inline __attribute__((always_inline)) bool erhaiTraceOn(const ErhaiTraceR
 
 static __attribute__((noinline, cold)) void erhaiTraceSlow(ErhaiTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b, uint32_t c)
 {
+  __atomic_fetch_add(&ring->writers, 1u, __ATOMIC_SEQ_CST);
+  // Recheck after admission. A preempted writer may resume after stop.
+  if (!__atomic_load_n(&ring->on, __ATOMIC_SEQ_CST)) {
+    __atomic_fetch_sub(&ring->writers, 1u, __ATOMIC_SEQ_CST);
+    return;
+  }
   ErhaiTraceEntry *entries = __atomic_load_n(&ring->entries, __ATOMIC_ACQUIRE);
-  if (!entries) return;
   const uint64_t index = __atomic_fetch_add(&ring->next, 1, __ATOMIC_RELAXED);
   ErhaiTraceEntry &e = entries[index & (ring->capacity - 1)];
   e.t = mach_absolute_time();
@@ -82,6 +88,7 @@ static __attribute__((noinline, cold)) void erhaiTraceSlow(ErhaiTraceRing *ring,
   e.a = a;
   e.b = b;
   e.c = c;
+  __atomic_fetch_sub(&ring->writers, 1u, __ATOMIC_SEQ_CST);
 }
 
 static inline __attribute__((always_inline)) void erhaiTrace(ErhaiTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b = 0, uint32_t c = 0)
@@ -97,6 +104,14 @@ static inline __attribute__((always_inline)) void erhaiTrace(ErhaiTraceRing *rin
     if (erhaiTraceOn(_erhai_r)) erhaiTraceSlow(_erhai_r, (kind), (a), (b), (c)); \
   } while (0)
 
+// Serialize snapshot readers and control writes, never interrupt writers.
+struct ErhaiSnapshotGuard {
+  ErhaiTraceRing *ring;
+  explicit ErhaiSnapshotGuard(ErhaiTraceRing *r)
+      : ring(__atomic_exchange_n(&r->snapshot, 1u, __ATOMIC_ACQUIRE) ? nullptr : r) {}
+  ~ErhaiSnapshotGuard() { if (ring) __atomic_store_n(&ring->snapshot, 0u, __ATOMIC_RELEASE); }
+};
+
 // machdep.erhai_trace_<name>_on: read 0/1; write 1 clears and starts, 0 stops. Root only (the sysctl layer checks writes).
 static inline int erhaiTraceControl(ErhaiTraceRing *ring, struct sysctl_oid *oid, struct sysctl_req *req)
 {
@@ -104,10 +119,11 @@ static inline int erhaiTraceControl(ErhaiTraceRing *ring, struct sysctl_oid *oid
   const int error = sysctl_handle_int(oid, &value, 0, req);
   if (error || !req->newptr) return error;
   if (value != 0 && value != 1) return EINVAL;
-  __atomic_store_n(&ring->on, 0u, __ATOMIC_RELEASE);
-  // Bounded drain for in-flight writers that loaded on==1 before clearing (a slot write is one atomic add + 5 stores, <1 us;
-  // 100 us is a conservative upper bound covering IRQ preemption on the writer CPU; mirrors the non-blocking ring protocol).
-  IODelay(100);
+  ErhaiSnapshotGuard guard(ring);
+  if (!guard.ring) return EBUSY;
+  __atomic_store_n(&ring->on, 0u, __ATOMIC_SEQ_CST);
+  for (unsigned i = 0; i < 100 && __atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST); ++i) IODelay(1);
+  if (__atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST)) return EBUSY;
   if (!value) return 0;
   ErhaiTraceEntry *entries = __atomic_load_n(&ring->entries, __ATOMIC_ACQUIRE);
   if (!entries) {
@@ -131,6 +147,9 @@ static inline int erhaiTraceControl(ErhaiTraceRing *ring, struct sysctl_oid *oid
 static inline int erhaiTraceRead(ErhaiTraceRing *ring, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
+  ErhaiSnapshotGuard guard(ring);
+  if (!guard.ring || __atomic_load_n(&ring->on, __ATOMIC_SEQ_CST) ||
+      __atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST)) return EBUSY;
   ErhaiTraceHeader h{};
   mach_timebase_info_data_t tb{};
   clock_timebase_info(&tb);

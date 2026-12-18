@@ -452,8 +452,14 @@ IOReturn NativeAdrenoVm::mapInternal(NativeAdrenoMemory *memory,unsigned upper,u
         }
         if(record || !growMappings())break;
     }
-    if(!record) {if(!shared)memory->quarantine();return fail(ArmSmmu4KStateMismatch,"map:slot");}
-    *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper,shared};++objects_;
+    if(!record) {
+        if(shared)memory->retireAfterQuiescence();
+        else memory->quarantine();
+        return fail(ArmSmmu4KStateMismatch,"map:slot");
+    }
+    *record={memory,0,iova,memory->spanCount(),0,permissions,writeback,shareability,0,upper};
+    record->shared=shared;
+    ++objects_;
     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
     else {
         checked=memory->publishForDevice(0,memory->bytes(),permissions&ArmSmmu4KWrite,distrust_write_combined_);
@@ -764,6 +770,8 @@ IOReturn NativeAdrenoVm::publishRange(uint64_t iova,size_t bytes) const
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
         if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        const size_t offset=(size_t)(iova-m.iova);
+        if(bytes>SIZE_MAX-offset || offset+bytes>SIZE_MAX-4095)return kIOReturnBadArgument;
         if(coherentMapping(m.writeback))return kIOReturnSuccess;
         const size_t first=(size_t)(iova-m.iova)&~(size_t)4095;
         size_t end=((size_t)(iova-m.iova)+bytes+4095)&~(size_t)4095;
@@ -1152,6 +1160,7 @@ IOReturn NativeAdrenoVm::peekWordsUncached(uint64_t iova,uint32_t *out,size_t co
 }
 uint64_t NativeAdrenoVm::walkDiag(uint64_t iova,uint64_t *descriptor,unsigned *level) const
 {
+    if(!descriptor || !level)return 0;
     *descriptor=0;*level=0xff;
     const NativeAdrenoVmRegion &r=regions_[0];
     if(!attached_ || !r.state || !r.tables)return 0;

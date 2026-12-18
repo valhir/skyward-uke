@@ -392,7 +392,7 @@ bool resetPanelCtl(Io &io, const LivePath &p, Engines &e, Trace &trace)
   do {
     if (!(io.rd(reset) & 1u)) {
       trace.sample(io);
-      return io.rd(ctlReg(ctl, kCtlTop)) == p.ctlTop && (io.rd(ctlReg(ctl, kCtlLayerActive)) & 0xffu) == p.lms;
+      return io.rd(ctlReg(ctl, kCtlTop)) == p.ctlTop && activeMixers(io, ctl) == p.lms;
     }
     trace.pause(io, 50, false);
   } while (io.nowUs() - start < 2000);  // the reference CTL soft reset bound

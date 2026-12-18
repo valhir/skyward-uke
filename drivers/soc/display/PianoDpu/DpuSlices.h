@@ -45,6 +45,21 @@ constexpr unsigned kVActiveEnd = pianodpu::kBoardVActiveEnd;   // CSOT O81 SM863
 // Absolute addresses.
 constexpr uint64_t intfReg(unsigned i, uint32_t off) { return kMdp + kIntfBase + uint64_t(kIntfStride) * i + off; }
 constexpr uint64_t ctlReg(unsigned c, uint32_t off) { return kMdp + kCtlBase + uint64_t(kCtlStride) * c + off; }
+// SM8635 DPU 10.x has no CTL_LAYER_ACTIVE. Decode staged pipes using
+// the same CTL_LAYER and extension fields as the register survey.
+template <class Io>
+unsigned activeMixers(Io &io, unsigned ctl)
+{
+  CtlRegs regs{};
+  for (unsigned lm = 0; lm < kLmCount; ++lm) {
+    regs.layer[lm] = io.rd(ctlReg(ctl, kCtlLayerBase + 4 * lm));
+    regs.layerExt[lm] = io.rd(ctlReg(ctl, kCtlLayerExtBase + 4 * lm));
+    regs.layerExt2[lm] = io.rd(ctlReg(ctl, kCtlLayerExt2Base + 4 * lm));
+    regs.layerExt3[lm] = io.rd(ctlReg(ctl, kCtlLayerExt3Base + 4 * lm));
+    regs.layerExt4[lm] = io.rd(ctlReg(ctl, kCtlLayerExt4Base + 4 * lm));
+  }
+  return viewCtl(regs).lms;
+}
 constexpr uint64_t pccReg(unsigned d, uint32_t off) { return kMdp + kDsppBase + uint64_t(kDsppStride) * d + kPcc + off; }
 constexpr uint64_t dsiReg(unsigned l, uint32_t off) { return kDsi[l] + off; }
 
@@ -166,7 +181,7 @@ LivePath readPath(Io &io, bool hwGatedAhb = false, bool allowSlaveRoute = false)
     p.ctlTop = top;
     p.intfActive = active;
     p.intfMaster = master;
-    p.lms = io.rd(ctlReg(c, kCtlLayerActive)) & 0xffu;
+    p.lms = activeMixers(io, c);
     if (bonded) break;
   }
   if (p.ctl < 0) {

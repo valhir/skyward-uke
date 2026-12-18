@@ -46,9 +46,10 @@ bool ownedOutsideFailed;
 bool ownedOtherSeen;
 uint64_t *ownedMap()
 {
-    static bool tried;
-    if(!ownedBits && !tried) {
-        tried=true;
+    static unsigned state;
+    if(__atomic_load_n(&state,__ATOMIC_ACQUIRE)==2)return ownedBits;
+    unsigned idle=0;
+    if(__atomic_compare_exchange_n(&state,&idle,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
         if(gPhysSize)ownedBits=static_cast<uint64_t *>(IOMallocZero((size_t)((gPhysSize/4096+63)/64*8)));
         if(&vm_outside_first_phys && &vm_outside_last_phys && vm_outside_last_phys>vm_outside_first_phys) {
             ownedOutsideBase=vm_outside_first_phys;
@@ -56,6 +57,10 @@ uint64_t *ownedMap()
             ownedOutsideBits=static_cast<uint64_t *>(IOMallocZero((size_t)((ownedOutsideSize/4096+63)/64*8)));
             if(!ownedOutsideBits)ownedOutsideFailed=true;
         }
+        __atomic_store_n(&state,2u,__ATOMIC_RELEASE);
+    } else {
+        // The initializer allocates memory and can sleep.
+        while(__atomic_load_n(&state,__ATOMIC_ACQUIRE)!=2)IOSleep(1);
     }
     return ownedBits;
 }

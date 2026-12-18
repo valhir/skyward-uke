@@ -87,8 +87,8 @@ private:
         It end() const {return {items+count};}
     } jobs_;
     /* msm hangcheck state: the fence seen at the last check, the progress retries spent on it and the CP state then (a6xx_progress). */
-    uint32_t hang_fence_=0,progress_retries_=0,last_cp_[6]{};
-    bool madeProgress();
+    uint32_t hang_fence_=0,progress_retries_=0,last_cp_[2][6]{};
+    bool madeProgress(NativeAdrenoRing *);
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
      * 2 the CP switches in the ring (CP_SMMU_TABLE_UPDATE). table_vm_ is the VM whose table the GPU runs after the queued work. */

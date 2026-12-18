@@ -59,7 +59,7 @@ public:
     /* Room for `keys` keys at most half the cells: false (nothing changed) without memory. */
     bool reserve(size_t keys)
     {
-        if(!cells_)return false;
+        if(!cells_ || keys>SIZE_MAX/2)return false;
         while(keys*2>size_)if(!grow())return false;
         return true;
     }

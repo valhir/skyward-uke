@@ -68,6 +68,7 @@ class NativeAdrenoGpuService : public IOService {
     NativeAdrenoGmuContext gmu_ctx_;
     NativeAdrenoGmuPlatform gmu_platform_;
     ShengGmuIo gmu_io_{};
+    uint32_t gmu_delta_=0;
     ShengGmuDevice gmu_device_{};
     ShengGmuStartupResult gmu_startup_{};
     NativeAdrenoFirmwareView firmware_{};
@@ -206,10 +207,13 @@ int NativeAdrenoGpuService::gpu_write32(void *cookie,uint32_t reg,uint32_t value
  * offset times 4 minus SHENG_GMU_CORE_GPU_DELTA (0x68000 on SM8635). */
 int NativeAdrenoGpuService::gmu_fence_status(void *cookie,int clear,uint32_t *status)
 {
-    const ShengGmuIo *io=static_cast<const ShengGmuIo *>(cookie);
-    if(!io || !io->read32 || !status)return 1;
-    if(clear)return io->write32(io->cookie,ShengGmuCore,0x23b14u*4u-0x68000u,0x7u);
-    return io->read32(io->cookie,ShengGmuCore,0x23b13u*4u-0x68000u,status);
+    const auto *service=static_cast<const NativeAdrenoGpuService *>(cookie);
+    if(!service || !status)return 1;
+    const ShengGmuIo *io=&service->gmu_io_;
+    const uint32_t delta=service->gmu_delta_;
+    if(!io->read32 || (clear && !io->write32) || !delta || delta>0x23b13u*4u || (delta&3u))return 1;
+    if(clear)return io->write32(io->cookie,ShengGmuCore,0x23b14u*4u-delta,0x7u);
+    return io->read32(io->cookie,ShengGmuCore,0x23b13u*4u-delta,status);
 }
 int NativeAdrenoGpuService::gpu_barrier(void *cookie)
 {
@@ -252,9 +256,9 @@ bool NativeAdrenoGpuService::start(IOService *provider)
     size_t count=0;
     uint32_t address_cells=2,size_cells=2;
     if(address && address->getLength()>=4)
-        address_cells=*static_cast<const uint32_t *>(address->getBytesNoCopy());
+        address_cells=NativeAdrenoBoard::be32(static_cast<const uint8_t *>(address->getBytesNoCopy()));
     if(size && size->getLength()>=4)
-        size_cells=*static_cast<const uint32_t *>(size->getBytesNoCopy());
+        size_cells=NativeAdrenoBoard::be32(static_cast<const uint8_t *>(size->getBytesNoCopy()));
     if(!reg || NativeAdrenoBoard::parseReg(
         static_cast<const uint8_t *>(reg->getBytesNoCopy()),reg->getLength(),
         address_cells,size_cells,windows,NativeAdrenoMaxWindows,&count)!=kIOReturnSuccess) {
@@ -365,6 +369,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
                     const uint64_t gpu_base=windows[gpu_index].base;
                     const uint32_t delta=gmu_base>gpu_base && gmu_base-gpu_base<=UINT32_MAX?
                         static_cast<uint32_t>(gmu_base-gpu_base):profile_->gmu_gpu_delta;
+                    gmu_delta_=delta;
                     NativeAdrenoTimer::setGmuBaseDelta(delta);
                     IOLog("NativeAdreno: GMU five-window I/O adapter bound, delta=0x%x counter=0x%x\n",
                         delta,NativeAdrenoTimer::gmuLowOffset());
@@ -548,7 +553,7 @@ bool NativeAdrenoGpuService::start(IOService *provider)
                                                 reinterpret_cast<volatile uint8_t *>(maps_[0]->getVirtualAddress()),
                                                 static_cast<size_t>(windows[0].bytes)};
                                             NativeAdrenoRingIo ring_io{&ring_window_,gpu_write32,gpu_read32,gpu_barrier,
-                                                gmu_io_bound_?&gmu_io_:nullptr,gmu_io_bound_?gmu_fence_status:nullptr};
+                                                gmu_io_bound_?this:nullptr,gmu_io_bound_?gmu_fence_status:nullptr};
                                             ring_cache_={&ring_mem_,&fence_mem_};
                                             NativeAdrenoRingCache cache{&ring_cache_,ring_publish,fence_acquire};
                                             ring_status=ring_.attach(&ring_io,&cache,ring_mem_.mapping(),

@@ -97,7 +97,7 @@ extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t n
  * 4 snapshot, 0 the stall ended) | timed-out waits << 8, [3] time the fence had been pending (us), [4] read and write pointer before | after << 32 for
  * events 1 and 3, [5] client queue, [6] the job's first buffer handle | its buffer count << 48, [7] the sequence number. */
 extern "C" {volatile uint64_t native_adreno_stall_log[32][8];volatile uint32_t native_adreno_stall_log_count;}
-extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern "C" volatile uint32_t native_gpu_dcvs[18] __attribute__((weak_import));
 IOReturn NativeAdrenoSubmit::poison()
 {
     poisoned_=true;
@@ -1196,14 +1196,15 @@ IOReturn NativeAdrenoSubmit::finishRetireCompleted(const RetireBatch &batch)
     if(!poisoned_)driveSwitch(nullptr);
     return result;
 }
-bool NativeAdrenoSubmit::madeProgress()
+bool NativeAdrenoSubmit::madeProgress(NativeAdrenoRing *target)
 {
     if(progress_retries_>=3)return false;
     uint32_t state[6]={};
-    if(ring(0)->progressState(state))return false;
+    uint32_t *previous=last_cp_[target==ring(0)?0:1];
+    if(target->progressState(state))return false;
     bool progress=false;
-    for(unsigned i=0;i<6;++i)if(state[i]!=last_cp_[i])progress=true;
-    for(unsigned i=0;i<6;++i)last_cp_[i]=state[i];
+    for(unsigned i=0;i<6;++i)if(state[i]!=previous[i])progress=true;
+    for(unsigned i=0;i<6;++i)previous[i]=state[i];
     if(!progress)return false;
     ++progress_retries_;
     return true;
@@ -1247,9 +1248,8 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     uint32_t fence=0;
     if(r->observeFence(targetFence,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
     if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
-    if(!haveUnretired && fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
-    if(haveUnretired && fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
-    if(madeProgress())return kIOReturnSuccess;
+    if(fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
+    if(madeProgress(r))return kIOReturnSuccess;
     progress_retries_=0;++stats_.hangs;*hung=true;
     return kIOReturnSuccess;
 }
@@ -1363,8 +1363,16 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
         if(status) {native_adreno_recover_trace[0]=5;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
         ring(0)->useContext(job?job->context:0);
         uint32_t value=0;
-        status=preemption()?ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,next,&value):
-            ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,&value);
+        // A rescued secondary ring can fill the primary. Drain a submitted
+        // prefix once before retrying. Never replay onto a dead secondary.
+        auto replay=[&]() {return preemption()?ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,next,&value):
+            ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,&value);};
+        status=replay();
+        if(status==kIOReturnNoResources && out->replayed && clock && clock->now_us) {
+            uint32_t observed=0;
+            if(ring(0)->observeFence(ring(0)->lastSubmitted(),clock,100000,&observed)==NativeAdrenoRingFenceComplete)
+                status=replay();
+        }
         if(status || value!=next) {native_adreno_recover_trace[0]=6;native_adreno_recover_trace[1]=status?uint32_t(status):value;return poison();}
         if(job) {
             if(job->replays<255)++job->replays;

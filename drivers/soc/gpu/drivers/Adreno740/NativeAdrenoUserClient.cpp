@@ -727,6 +727,9 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         break;
     }
     case NativeAdrenoMethodBoImport:
+        // Only the IOKit wrapper owns a caller task. Never return a stale handle
+        // to a mailbox client attempting this task-bound selector.
+        memset(output,0,sizeof(NativeAdrenoAbiBoAllocReply));
         status=kIOReturnUnsupported;
         break;
     case NativeAdrenoMethodBoMap: {

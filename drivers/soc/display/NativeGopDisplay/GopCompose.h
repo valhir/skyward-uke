@@ -71,6 +71,15 @@ inline FlipLayout flipLayout(uint32_t format, uint32_t planes, uint64_t baseOffs
     return {baseOffset, baseRowBytes, format, false, 0, 0};
 }
 
+// Producer-tagged &BGA can expose a pixel count as its base stride. Never
+// reinterpret a linear surface or use this fallback without a GPU tag.
+inline bool taggedPitchMatches(uint32_t format, uint64_t width, uint64_t baseRowBytes, uint64_t pixelPitch)
+{
+    if (!width || width > 8192 || pixelPitch < width * 4) return false;
+    return !baseRowBytes || baseRowBytes == pixelPitch ||
+           (format == kFormatBGRALossless && baseRowBytes == width && pixelPitch == ((width * 4 + 255) & ~255ull));
+}
+
 struct CursorLayout {
     uint64_t offset = 0, rowBytes = 0;
     uint32_t format = 0;

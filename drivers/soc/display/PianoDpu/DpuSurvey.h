@@ -234,7 +234,7 @@ void surveyDpu(Survey &s, Load load)
     c.intfFlush = rd(b + kCtlIntfFlush);
     c.periphFlush = rd(b + kCtlPeriphFlush);
     c.pipeActive = rd(b + kCtlPipeActive);
-    c.layerActive = rd(b + kCtlLayerActive);
+    c.layerActive = 0;   // DPU 10.x: viewCtl derives this from staged pipes below
     c.intfMaster = rd(b + kCtlIntfMaster);
     for (unsigned k = 0; k < 4; ++k) c.dsppFlush[k] = rd(b + kCtlDspp0Flush + 4 * k);
     for (unsigned l = 0; l < kLmCount; ++l) {

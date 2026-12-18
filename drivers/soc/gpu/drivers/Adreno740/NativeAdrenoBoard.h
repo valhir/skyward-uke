@@ -20,6 +20,7 @@ enum { NativeAdrenoMaxWindows = 8 };
 class NativeAdrenoBoard final {
     NativeAdrenoBoard()=delete;
 public:
+    static uint32_t be32(const uint8_t *p);
     /* Parse a device's `iommus` property. Each entry is one phandle cell
      * followed by #iommu-cells specifier cells; the first specifier cell is the
      * stream ID on this platform. Output keeps property order and never writes
