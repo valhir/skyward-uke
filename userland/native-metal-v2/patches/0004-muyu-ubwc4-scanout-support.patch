@@ -36,7 +36,8 @@ index fc0518d..f95e61e 100644
 +                            ubwcScanoutLayout.flag_pitch,
 +                            (uint32_t)ubwcScanoutLayout.total_bo_bytes);
 +                    }
-                     wantUbwc4 = YES;
+-                    wantUbwc4 = YES;
++                    wantUbwc4 = wantRo || !nativeSize || dbgLinkRc == NM_V2_OK;
                  } else if (alreadyTaggedInPlace && !wantRo) {
                      IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
 @@ -38276,16 +38285,25 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip

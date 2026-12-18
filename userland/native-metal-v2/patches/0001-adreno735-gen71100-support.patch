@@ -427,7 +427,7 @@ index 08da7f7..c13ae98 100644
              .concurrent_unresolve_mode = CONCURRENT_UNRESOLVE_MODE_FULL,
          ),
 -        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : 0x00040004u),
-+        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : (a732 ? 0x00000000u : 0x00040004u)),
++        UCHE_CACHE_WAYS(A7XX, .dword = a750 ? sA750UcheWays : (a732 ? 0x00800000u : 0x00040004u)),
          A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
          // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
          // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.

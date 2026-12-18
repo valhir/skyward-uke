@@ -49,7 +49,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 index b8870da..fc0518d 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -89,6 +89,102 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
+@@ -89,6 +89,100 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
  #define NMV2_LOCK(ptr) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){(ptr) ? &(ptr)->_lock : nullptr}; true)
  #define NMV2_LOCK_RAW(lockRef) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){&(lockRef)}; true)
  
@@ -65,9 +65,13 @@ index b8870da..fc0518d 100644
 +    dispatch_once(&once, ^{
 +        const char *prog = getprogname();
 +        if (!prog || strcmp(prog, "WindowServer") != 0) return;
-+        char args[1024] = {};
++        char args[4096] = {};
 +        size_t size = sizeof(args) - 1;
-+        if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return;
++        if (sysctlbyname("kern.piano_bootargs", args, &size, nullptr, 0) != 0) {
++            size = sizeof(args) - 1;
++            memset(args, 0, sizeof(args));
++            if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return;
++        }
 +        args[sizeof(args) - 1] = '\0';
 +        enabled = (strstr(args, "ca-metal-stats=1") != nullptr);
 +    });
@@ -118,8 +122,7 @@ index b8870da..fc0518d 100644
 +};
 +static void nm_v2_ws_send_telemetry(io_service_t accelPort, const char *msg) {
 +    if (!accelPort || !msg || !nm_v2_ws_telemetry_enabled()) return;
-+    static os_unfair_lock sLock = OS_UNFAIR_LOCK_INIT;
-+    static io_connect_t sConn = 0;
++    io_connect_t conn = 0;
 +    struct { uint64_t handle; uint32_t bytes; uint32_t reserved; char text[64]; } meta{};
 +    size_t len = strlen(msg);
 +    if (len > 62u) len = 62u;
@@ -127,14 +130,9 @@ index b8870da..fc0518d 100644
 +    meta.text[0] = 'P';
 +    meta.text[1] = ' ';
 +    memcpy(meta.text + 2, msg, len);
-+    os_unfair_lock_lock(&sLock);
-+    if (!sConn) {
-+        (void)IOServiceOpen(accelPort, mach_task_self(), 0x4148u, &sConn);
-+    }
-+    const io_connect_t conn = sConn;
-+    os_unfair_lock_unlock(&sLock);
-+    if (conn) {
++    if (IOServiceOpen(accelPort, mach_task_self(), 0x4148u, &conn) == KERN_SUCCESS) {
 +        (void)IOConnectCallStructMethod(conn, 9u, &meta, sizeof(meta), nullptr, nullptr);
++        (void)IOServiceClose(conn);
 +    }
 +}
 +#else
@@ -152,7 +150,7 @@ index b8870da..fc0518d 100644
  // ============================================================================
  // Real-time executors for WindowServer submit and completion work
  // ============================================================================
-@@ -2491,12 +2587,19 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+@@ -2491,12 +2585,19 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
                  method_getImplementation(finishM));
              method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
                  const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
@@ -176,7 +174,7 @@ index b8870da..fc0518d 100644
                  }
                  return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
              }));
-@@ -7718,6 +7821,7 @@ - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)e
+@@ -7718,6 +7819,7 @@ - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)e
  - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                              outFence:(uint64_t *)outFence {
      if (!_dev || !batch) return NM_V2_ERR_BACKEND;
@@ -184,7 +182,7 @@ index b8870da..fc0518d 100644
      _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
      static dispatch_once_t cpuTagOnce;
      static BOOL cpuTagDisabled = NO;
-@@ -7782,10 +7886,39 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+@@ -7782,10 +7884,39 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                     (unsigned long long)transH,
                     (unsigned long long)transM,
                     (unsigned long long)slabA);
@@ -224,7 +222,7 @@ index b8870da..fc0518d 100644
          if (crc == NM_V2_OK) {
              logPassEmitPeriodic();
              const uint64_t nowNs = nm_v2_uptime_ns();
-@@ -7864,6 +7997,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+@@ -7864,6 +7995,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
          gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
      }
      const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
@@ -232,7 +230,7 @@ index b8870da..fc0518d 100644
      if (profCommitSub) {
          gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
      }
-@@ -16160,6 +16294,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -16160,6 +16292,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                   explicitOffset:(NSUInteger)explicitOff
                                hasExplicitOffset:(BOOL)hasExplicit {
      NM_CPUPROF_SCOPE(kNmProfHeapTex);
@@ -241,7 +239,7 @@ index b8870da..fc0518d 100644
      NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
      if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
      const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
-@@ -24490,6 +24626,8 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+@@ -24490,6 +24624,8 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
      }
      const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
      const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
@@ -250,7 +248,7 @@ index b8870da..fc0518d 100644
  
      // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
      // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
-@@ -25288,6 +25426,10 @@ - (void)commit {
+@@ -25288,6 +25424,10 @@ - (void)commit {
               (!isWs && ((isGlQueue && sGlAsyncCommit) ||
                          (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps))));
          const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
@@ -261,7 +259,7 @@ index b8870da..fc0518d 100644
          if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
              if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
              else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
-@@ -25334,6 +25476,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -25334,6 +25474,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
                  (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
      }();
      const BOOL isWs = nm_v2_is_window_server_proc();
@@ -269,7 +267,7 @@ index b8870da..fc0518d 100644
      if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
          gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
      }
-@@ -25360,6 +25503,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -25360,6 +25501,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
                              _error == nil);
              }
              if (canAsync) {
@@ -277,7 +275,7 @@ index b8870da..fc0518d 100644
                  if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                      gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                  }
-@@ -25370,6 +25514,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -25370,6 +25512,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
          }
      }
      if (_queue) {
@@ -285,7 +283,7 @@ index b8870da..fc0518d 100644
          if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
              gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
          }
-@@ -28308,10 +28453,15 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -28308,10 +28451,15 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
              const BOOL a2dOk =
                  ((sVa & 63ULL) == 0ULL) && ((dTexVa & 63ULL) == 0ULL) &&
                  ((srcPitch & 63u) == 0u) && ((dstPitch & 63u) == 0u);
@@ -301,7 +299,7 @@ index b8870da..fc0518d 100644
              if (!a2dOk && !m2mOk) {
                  canGpuLinearBlit = NO;
                  break;
-@@ -28900,6 +29050,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+@@ -28900,6 +29048,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
          return;
      }
  
@@ -309,7 +307,7 @@ index b8870da..fc0518d 100644
      // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
      // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
      if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
-@@ -28951,6 +29102,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+@@ -28951,6 +29100,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
              return;
          }
      }
@@ -317,7 +315,7 @@ index b8870da..fc0518d 100644
  
      if (!s->_res.cpu_ptr) {
          NMV2_LOCK(_cmdBuf) {
-@@ -29676,6 +29828,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -29676,6 +29826,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
          return;
      }
  
@@ -325,7 +323,7 @@ index b8870da..fc0518d 100644
      // v229: Pure GPU unaligned copyFromTexture:toBuffer: (both LINEAR and UBWC_4/TILED_6_3!).
      // Eliminates per-frame kNMV2SegCpuBlit synchronous GPU drains on the serial submit thread
      // (e.g., Cyberpunk 2077's ping-pong luminance/exposure texture readbacks!).
-@@ -29728,6 +29881,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -29728,6 +29879,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
              return;
          }
      }

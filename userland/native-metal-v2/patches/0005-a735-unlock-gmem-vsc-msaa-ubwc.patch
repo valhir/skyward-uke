@@ -278,16 +278,7 @@ diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdreno
 index f95e61e..82608f2 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -101,7 +101,7 @@ static bool nm_v2_ws_telemetry_enabled(void) {
-     dispatch_once(&once, ^{
-         const char *prog = getprogname();
-         if (!prog || strcmp(prog, "WindowServer") != 0) return;
--        char args[1024] = {};
-+        char args[4096] = {};
-         size_t size = sizeof(args) - 1;
-         if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) != 0) return;
-         args[sizeof(args) - 1] = '\0';
-@@ -1077,7 +1077,7 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
+@@ -1075,7 +1075,7 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
      if (env != nullptr && env[0] != '\0') {
          return (strcmp(env, "0") != 0) ? YES : NO;
      }
@@ -296,16 +287,21 @@ index f95e61e..82608f2 100644
  }
  static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
      const NSUInteger s = requested ? requested : 1;
-@@ -2463,7 +2463,7 @@ static void nm_v2_cpuprof_on_commit(void) {
+@@ -2461,7 +2461,11 @@ static void nm_v2_cpuprof_on_commit(void) {
  }
  
  static bool nm_v2_bootarg_set(const char *token) {
 -    char args[2048] = {};
 +    char args[4096] = {};
      size_t sz = sizeof(args) - 1;
-     if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return false;
+-    if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return false;
++    if (sysctlbyname("kern.piano_bootargs", args, &sz, nullptr, 0) != 0) {
++        sz = sizeof(args) - 1;
++        memset(args, 0, sizeof(args));
++        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return false;
++    }
      return nm_v2_bootarg_token(args, token) != nullptr;
-@@ -2545,7 +2545,7 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+@@ -2543,10 +2547,16 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
  
      // 2. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime / beginExternalUpdate hook
      if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
@@ -313,8 +309,18 @@ index f95e61e..82608f2 100644
 +        char args[4096] = {};
          size_t sz = sizeof(args) - 1;
          unsigned hz = 120u;
-         if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
-@@ -16041,7 +16041,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+-        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0) {
++        int rc = sysctlbyname("kern.piano_bootargs", args, &sz, nullptr, 0);
++        if (rc != 0) {
++            sz = sizeof(args) - 1;
++            memset(args, 0, sizeof(args));
++            rc = sysctlbyname("kern.bootargs", args, &sz, nullptr, 0);
++        }
++        if (rc == 0) {
+             if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
+                 const int val = atoi(at + 6);
+                 if (val >= 30 && val <= 240) hz = (unsigned)val;
+@@ -16039,7 +16049,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
          return -1;
      }();
@@ -324,7 +330,7 @@ index f95e61e..82608f2 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -16086,7 +16087,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
+@@ -16084,7 +16095,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") != 0) ? 1 : 0;
          return -1;
      }();
@@ -334,7 +340,7 @@ index f95e61e..82608f2 100644
  }
  
  static inline uint32_t nm_v2_compute_use_res_flag(void) {
-@@ -20165,6 +20167,10 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+@@ -20163,6 +20175,10 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
          fn->_stitchReturnType = src->_stitchReturnType;
          fn->_airReflectionArguments = src->_airReflectionArguments;
          fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
@@ -345,7 +351,7 @@ index f95e61e..82608f2 100644
      }
      fn->_ir3Bytecode = src->_ir3Bytecode;
      fn->_immWordsData = src->_immWordsData;
-@@ -25891,7 +25897,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+@@ -25889,7 +25905,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
          const uint32_t bpr = (uint32_t)baseTex->_bytesPerRow;
          NmA740Ubwc4Layout ubwcLayout{};
          if (nm_a740_compute_ubwc4_layout(w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK ||
@@ -354,7 +360,7 @@ index f95e61e..82608f2 100644
              baseTex->_wsUbwcCandidate = NO;
              tex->_wsUbwcCandidate = NO;
              return;
-@@ -36312,8 +36318,8 @@ - (uint64_t)recommendedMaxWorkingSetSize {
+@@ -36310,8 +36326,8 @@ - (uint64_t)recommendedMaxWorkingSetSize {
              if (defCap > wsCap) defCap = wsCap;
              if (defCap < 128ULL * 1024ULL * 1024ULL) defCap = 128ULL * 1024ULL * 1024ULL;
          } else if (phys <= 9ULL * 1024ULL * 1024ULL * 1024ULL) {
@@ -365,7 +371,7 @@ index f95e61e..82608f2 100644
              if (defCap > appCap) defCap = appCap;
          } else {
              // OPD2404 / 16 GB tablet: match verified 5.5 GiB safe wired VRAM ceiling so AAA titles
-@@ -38063,8 +38069,13 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -38061,8 +38077,13 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
          //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
          //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
@@ -381,7 +387,7 @@ index f95e61e..82608f2 100644
          const BOOL geomUbwcScanoutEligible =
              (planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
               (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
-@@ -38084,9 +38095,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -38082,9 +38103,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
              nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
                                           fmt, 1u, 1u, 1u, &ubwcScanoutLayout) == NM_EMIT_OK &&
              ubwcScanoutLayout.pixel_pitch == (uint32_t)bpr &&
@@ -392,7 +398,7 @@ index f95e61e..82608f2 100644
              const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                         surfFourCC == 0x42475241u /* 'BGRA' */);
              const BOOL producerEligible =
-@@ -43829,11 +43839,28 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -43827,11 +43847,28 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
          [keptShells addObject:self];
      }
  
