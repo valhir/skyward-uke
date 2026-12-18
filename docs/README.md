@@ -5,6 +5,7 @@
 
 - [项目首页与当前概览](../README.md)
 - [移植证据台账](../porting.toml)：按子系统记录硬件事实、来源和验证等级。
+- [XNU 遗留补丁清理计划](PATCH-CLEANUP-PLAN.md) 列出归档候选、后续依赖和硬件核实项。
 - [升级与演进计划](UPGRADE-PLAN.md)：对照 `UniXNU-sheng` 与 `UniXNU-xiaomipad8pro` 的分阶段改进路线（Phase A–D）。
 - [收官纯 RAM 验证清单](RAM-CLOSEOUT.md)：无持久写入、无调试日志的纯 RAM 验收矩阵（温控、图形、视频与 Wi-Fi）。
 - [早期调研与路线规划（归档）](archive/RESEARCH-PHASE0.md)：背景资料；阶段计划已落后于当前实现。
@@ -23,6 +24,8 @@
 - [QWZ RXDMA 主索引](wifi/WIFI-QWZ-RXDMA.md)：保留原章节锚点，正文拆为 [第 1–20 节](wifi/WIFI-QWZ-RXDMA-01-20.md)、[第 21–38 节](wifi/WIFI-QWZ-RXDMA-21-38.md)、[第 39–60 节](wifi/WIFI-QWZ-RXDMA-39-60.md)、[第 61–83 节](wifi/WIFI-QWZ-RXDMA-61-83.md)。
 
 ## 子系统驱动文档
+
+[驱动重构计划](DRIVER-REFACTOR-PLAN.md) 记录六个驱动的拆分顺序、内部命名迁移、测试与回滚方案。
 
 [驱动目录布局说明](../drivers/README.md) 介绍板级实现、SoC 服务和公共组件的职责边界。驱动实现、启动参数和测试说明放在各组件目录的 README 中：
 

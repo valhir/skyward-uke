@@ -52,7 +52,7 @@
 
 本报告是静态命名与引用审计，不判定硬件地址、IRQ、时钟、PMIC、固件布局或寄存器值在 muyu 上是否成立。此类 SM8635 硬件事实缺口统一为“待对照 muyu 实时 FDT/厂商模块核实”。
 
-## 需独立评审的两处差异
+## 默认路径修复与待评审的按键样例
 
-- `tools/boot-hook.py:29` 的默认路径 `boards/erhai/board.toml` 已不存在。评审 CLI 与两个 API 的板级配置传递、相邻 GOP 文件及覆盖顺序后再决定默认路径。
+- `tools/boot-hook.py:29` 的默认路径已在提交 `ac906a1` 中修复为 `boards/muyu/board.toml`。
 - `firmware/boot-manager/tests/test_boot_manager.c:417` 的历史样例将音量上分配给 PON、音量下分配给 GPIO，与 `boards/muyu/board.toml:175–179` 相反。保留历史样例，另行评审 muyu 解码用例。实际接线待对照 muyu 实时 FDT/厂商模块核实。

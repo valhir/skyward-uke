@@ -56,10 +56,10 @@ flowchart LR
 
 ### Phase A：已有成果收口与工程门禁（优先级：P0）
 
-**目标**：先把仓库里“已写完代码但未提交/未实机验证/未接入测试”的资产全部闭环，为后续大重构建立安全护栏。
+**目标**：补齐已有代码的实机验证和测试覆盖，为后续重构建立安全护栏。
 
-#### A1. 工作区清理与分支收口（待收口）
-- 旧双跳图形栈（`userland/metal`、`userland/turnip`）已有清理记录。当前 `main` 工作区仍有未提交改动，保留本地 `codex/` 分支，按 [14 组清单](RAM-COMMIT-GROUPS.md) 逐组复核。
+#### A1. 工作区清理（已完成）
+- 旧双跳图形栈（`userland/metal`、`userland/turnip`）已清理。`main` 在提交 `c267790` 后复核时工作区干净。[14 组清单](RAM-COMMIT-GROUPS.md) 留作历史复核参考。
 
 #### A2. 纯 RAM 联合收官验证（见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md)）
 1. **NativeMetal V2 + `MuyuThermal`**：
@@ -68,6 +68,12 @@ flowchart LR
    - 按 [wifi/README.md](wifi/README.md) 与 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 完成 Boot 87 加固镜像在 WPA2 下的稳态复测，以及 Boot 88 在 WPA3-only AP 下的 SAE Group 19 / PMF 入网实机验证。
 3. **Video 硬解（`PianoVideo`）与拆分模块复测**：
    - 旧视频测试镜像使用了持久化配置，不能用于纯 RAM 验收。需在目标 muyu 上以当前版本复测多会话调度、AV1 Main10 `P010` 4K60、VP9 Profile 0/2（`piano-video-vp9=1`）以及 `MuyuAdspCore`/`MuyuPower`/`MuyuAudioBackend`/`PianoDwc3` 拆分后的联合/角色切换行为。
+
+**VIDEO_CC 偏移冲突**（按 MVS0、MVS0C 顺序）：[board.toml](../boards/muyu/board.toml) 的 `videocc_mvs0_shift`、`videocc_mvs0c_shift` 为 `0x8128`、`0x812c`，[VideoHw.h](../drivers/soc/video/PianoVideo/VideoHw.h) 的 `kCcMvs0Shift`、`kCcMvs0cShift` 为 `0x8144`、`0x8148`。[VideoSurvey.h](../drivers/soc/video/PianoVideo/VideoSurvey.h) 按驱动常量读取，[PianoVideo.cpp](../drivers/soc/video/PianoVideo/PianoVideo.cpp) 将读取结果写入日志。未发现构建脚本从这两个板级字段生成常量，也未找到能独立确认偏移的测试或台账记录。两组值均保留，待对照 muyu 实时 FDT/厂商模块核实。
+
+- [ ] 从实时 FDT 核对 VIDEO_CC 节点的 `compatible`、基址和映射范围。
+- [ ] 对照同版本厂商时钟模块，逐项确认两个 SHIFT 时钟的名称、相对偏移及位定义，记录模块版本和出处。
+- [ ] 将核实结果与板级字段、驱动常量和读取路径逐项比对，再决定是否修正。
 
 #### A3. 统一主机测试、隐私扫描与 CI 门禁（已落地）
 - **[tools/test-host.sh](../tools/test-host.sh)**（调用 [tools/host-tests.py](../tools/host-tests.py)）：已支持 `--list` / `--all` / `--run FILTER...`，统一发现并运行 `NativeGopDisplay/tests`、`PianoDpu/tests`、`NativeUfs/tests`、`PianoWifi/tests`、`NativeRamBlock/tests`、`common/smmu/tests`、`common/log/tests`、`common/platform/tests`、`MuyuGpu`、`MuyuThermal`、`PianoVideo`、`PianoDwc3` 等全套主机测试。
