@@ -14,6 +14,7 @@ ASM_FUNC(DarwinEnter)
   cbz x4, 2f
   lsr x9, x5, #4
   bic x9, x9, #7
+  cbz x9, 2f
   mov w10, #0xFF00
   movk w10, #0xFF00, lsl #16
   mov x11, x4
@@ -21,6 +22,18 @@ ASM_FUNC(DarwinEnter)
   stp w10, w10, [x11], #8
   subs x9, x9, #8
   b.hi 3b
+  mrs x12, ctr_el0
+  ubfx x12, x12, #16, #4
+  mov x13, #4
+  lsl x13, x13, x12
+  sub x14, x13, #1
+  bic x12, x4, x14
+  mov x14, x11
+4:
+  dc cvac, x12
+  add x12, x12, x13
+  cmp x12, x14
+  b.lo 4b
   dsb sy
 2:
   add x5, x2, x3
@@ -29,13 +42,8 @@ ASM_FUNC(DarwinEnter)
   mov x7, #4
   lsl x6, x7, x6
   sub x7, x6, #1
-  bic x4, x2, x7
-  dsb sy
-1:
-  dc civac, x4
-  add x4, x4, x6
-  cmp x4, x5
-  b.lo 1b
+  bic x12, x2, x7
+  mov x13, x5
   dsb sy
   ic iallu
   dsb sy
@@ -46,6 +54,12 @@ ASM_FUNC(DarwinEnter)
   bic x4, x4, #0x1000
   msr sctlr_el1, x4
   isb
+1:
+  dc civac, x12
+  add x12, x12, x6
+  cmp x12, x13
+  b.lo 1b
+  dsb sy
   tlbi vmalle1
   dsb sy
   isb

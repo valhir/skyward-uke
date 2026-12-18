@@ -815,6 +815,14 @@ Boot (
   for (Attempt = 0; Attempt < 3; Attempt++) {
     MapSize = Capacity;
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+    if (Status == EFI_BUFFER_TOO_SMALL) {
+      if (Map != NULL) FreePool(Map);
+      Capacity = MapSize + 32 * sizeof(EFI_MEMORY_DESCRIPTOR);
+      Map = AllocatePool(Capacity);
+      if (Map == NULL) goto Fail;
+      if (Attempt > 0) { Attempt--; }
+      continue;
+    }
     if (EFI_ERROR (Status)) {
       if (Attempt == 0) { goto Fail; }
       CpuDeadLoop ();

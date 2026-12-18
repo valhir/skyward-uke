@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Board contract for Xiaomi Pad 7 Pro (muyu, 24091RPADC, SM8635 cliffs, 12 GB + 256 GB).
-# Every hardware constant below is verified from the target unit's live /sys/firmware/fdt,
-# /dev/block/sda GPT, and stock OS4.0.4.0.XOYCNXM ROM.
+# Hardware facts must be checked against muyu's live FDT and vendor modules.
+# Keep this six-byte placeholder aligned with PianoNullEthernet and PianoWifi.
+# DarwinLoader overwrites /chosen/mac-address-wifi0 in place for a valid identity.
+# Missing or invalid identities leave the placeholder intact.
+# Never use the placeholder as device evidence.
+# Runtime identity source and format 待对照 muyu 实时 FDT/厂商模块核实.
 
 [payload.adt]
 chip_id = "6050"
@@ -29,7 +33,7 @@ display-scale = 2
 [adt.chosen.bytes]
 boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
-mac-address-wifi0 = "024d55595501"
+mac-address-wifi0 = "025049414e01"
 
 [adt.chosen.asmb.u64]
 # CSR_ALLOW_UNRESTRICTED_FS (0x2) | CSR_ALLOW_KERNEL_DEBUGGER (0x8) so debug=0x4 freezes panics on screen.
@@ -175,8 +179,8 @@ gpio_vol_down_bit = 0x00
 gpio_vol_up_bit = 0x01
 
 [sleep]
-# Unused in Phase 1A (piano-sleep not enabled); free byte in pmk8550@0 sdam@7100 nvmem window (0x40..0x78).
-sdam_poll_offset = 0x60
+# Unused in Phase 1A (piano-sleep not enabled); PMK8550 SDAM2 0x50..0x57, between 0x4e and stock 0x58.
+sdam_poll_offset = 0x50
 
 [boot.uefi]
 # Stock OS4.0.4.0 uefi.elf PT_LOAD = 0xa7000000 (0x2ad000); Mu-Silicium muyuPkg FD = 0xa7100000 (0x300000).
@@ -185,7 +189,7 @@ stock_fd_size = 0x2ad000
 silicium_fd_base = 0xa7100000
 silicium_fd_size = 0x300000
 boot_bytes = 0x6000000
-# Live FDT pmk8550@0 sdam@7100 (matches erhai SDAM2 layout).
+# pmk8550@0 sdam@7100 layout compared with erhai SDAM2. 待对照 muyu 实时 FDT/厂商模块核实。
 sdam_ppid = 0x071
 sdam_restart_offset = 0x48
 sdam_restart_shift = 1
@@ -424,6 +428,7 @@ type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 # Qualcomm WCN7850 (kiwi_v2, PCI 17cb:1107) on SM8635 PCIe0 (qcom,pcie@1c00000 / qcom,cnss-kiwi@b0000000).
 # GPIOs verified from stock live-fdt.dts and pinctrl-cliffs.ko (all on TLMM 0x0f100000).
 wlan_en = 35
+# GPIO80 belongs to WLAN. Hall GPIO97 is inherited from piano_pdc.h (TODO/待实机FDT复核).
 sw_ctrl = 80
 perst = 33
 clkreq = 118
@@ -558,9 +563,9 @@ sbu_mux = "qcom,wcd939x-usbss"
 sbu_i2c_bus = 2
 sbu_i2c_address = 0x0e
 orientation_gpio = 122
-# PMK8550 SDAM2 ([boot.uefi] sdam_ppid = 0x071): 4-byte host hand-off trace at 0x72..0x75
-# (free window between reset cause 0x66 and stock alarm_log 0x76).
-trace_sdam_offset = 0x72
+# PMK8550 SDAM2 ([boot.uefi] sdam_ppid = 0x071): 4-byte host hand-off trace at 0x62..0x65
+# Reserve reset cause 0x66, wake IRQ 0x68..0x6f, RTC 0x72..0x75 and alarm_log 0x76..0x7b.
+trace_sdam_offset = 0x62
 pon_log_ppids = [0x074, 0x075]
 
 [power]
@@ -667,8 +672,8 @@ videocc_mvs0_rcg = 0x8000
 videocc_ahb_clk = 0x80f4
 videocc_xo_clk = 0x8124
 videocc_sleep_clk = 0x8140
-videocc_mvs0_shift = 0x8128
-videocc_mvs0c_shift = 0x812c
+videocc_mvs0_shift = 0x8128 # TODO verify against VideoHw.h (0x8144) before hardware use
+videocc_mvs0c_shift = 0x812c # TODO verify against VideoHw.h (0x8148) before hardware use
 pll0_l = 0x1e
 pll0_cal_l = 0x44
 pll0_alpha = 0x0

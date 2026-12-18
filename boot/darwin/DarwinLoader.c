@@ -99,12 +99,20 @@ static void refresh_seed(struct mailbox *box, UINT8 *tree)
                     fresh ? "DarwinBoot random-seed partly from RNDR\n" : "DarwinBoot random-seed without RNDR\n");
 }
 
-static void append_boot_args(CHAR8 *dst, UINTN cap, CONST CHAR16 *extra)
+static void append_boot_args(struct mailbox *box, CHAR8 *dst, UINTN cap, CONST CHAR16 *extra)
 {
+    if (!cap) return;
+    if (AsciiStrnLenS(dst, cap) == cap) {
+        dst[cap - 1] = '\0';
+        checkpoint(box, "DarwinBoot unterminated CommandLine truncated\n");
+    }
     if (!extra || !extra[0]) return;
     UINTN cur = AsciiStrLen(dst);
     UINTN add = StrLen(extra);
-    if (cur + 1 + add >= cap) return;
+    if (add >= cap - cur - (cur != 0)) {
+        checkpoint(box, "DarwinBoot CommandLine full, extra arguments skipped\n");
+        return;
+    }
     if (cur > 0) {
         dst[cur++] = ' ';
     }
@@ -272,9 +280,8 @@ TryBundle:
         if (slot && ibytes == sizeof(installed)) {
             WriteUnaligned32((UINT32 *)slot, installed);
             checkpoint(box, "DarwinBoot installed-os applied\n");
-        } else {
-            checkpoint(box, slot ? "DarwinBoot installed-os kept: length differs\n"
-                                 : "DarwinBoot installed-os kept: missing\n");
+        } else if (slot) {
+            checkpoint(box, "DarwinBoot installed-os kept: length differs\n");
         }
     }
     const UINT8 *seed_data = adt + input->tree_bytes;
@@ -308,7 +315,7 @@ TryBundle:
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
     args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
-    append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
     args->Video[0] = display.Address;
     args->Video[1] = 1;
     args->Video[3] = FixedPcdGet32(PcdFrameBufferWidth);

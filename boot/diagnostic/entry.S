@@ -45,6 +45,9 @@ enter_fd:
     ldr x2, =FD_BASE
     mov x5, x2
     ldr x3, =FD_BYTES
+    cbz x3, 4f
+    ands x4, x3, #15
+    b.ne arm_failed
 2:  ldp x6, x7, [x1], #16
     stp x6, x7, [x2], #16
     subs x3, x3, #16
@@ -63,3 +66,4 @@ enter_fd:
     dsb sy
     isb
     br x5
+4:  b arm_failed
