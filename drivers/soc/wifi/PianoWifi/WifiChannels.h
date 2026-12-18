@@ -195,8 +195,8 @@ inline bool ipcrOpen(Ipcr &p, const MhiIo &io, uint32_t reglen)
   p.reglen = reglen;
   p.chdb = io.read(io.ctx, kMhiChdbOff);
   p.erdb = io.read(io.ctx, kMhiErdbOff);
-  const bool good = p.chdb >= 0x100 && !(p.chdb & 3) && p.chdb + 8 * (kChanIpcrIn + 1) <= reglen && p.erdb >= 0x100 &&
-                    !(p.erdb & 3) && p.erdb + 8 * kMhiEventRings <= reglen;
+  const bool good = p.chdb >= 0x100 && !(p.chdb & 3) && p.chdb <= reglen && 8 * (kChanIpcrIn + 1) <= reglen - p.chdb && p.erdb >= 0x100 &&
+                    !(p.erdb & 3) && p.erdb <= reglen && 8 * kMhiEventRings <= reglen - p.erdb;
   if (!good) {
     p.error = "the channel or event doorbells are outside the register space";
     return false;

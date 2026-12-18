@@ -474,7 +474,7 @@ void worker(void *arg,wait_result_t){
       didWork=true;
       if(stage==cc("Dbuf")&&s->pendingPrefetch){
         s->pendingPrefetch=false;
-        contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+        contract::Surface v{};bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
         CachedSurface *slot=s->activeSlot;
         const unsigned slotIdx=slot?unsigned(slot-s->mapCache):kSurfaceCacheSize;
         uint32_t rawNeed=0;
@@ -505,15 +505,16 @@ void worker(void *arg,wait_result_t){
         IOLockLock(s->lock);s->guest.clear();IOLockUnlock(s->lock);
         if(!zcOk){
           s->directMode.onReject(rejectReason);
-          IOLog("PianoVideoVT ZC: fallback to arena copy (why=%s replyErr=%d has=%u elig=%u p0.off=%llu p0.str=%llu p1.off=%llu)\n",
+          IOLog("PianoVideoVT ZC: surface rejected (why=%s replyErr=%d has=%u elig=%u p0.off=%llu p0.str=%llu p1.off=%llu)\n",
                 pianovideo::direct::rejectName(rejectReason),replyError,unsigned(hasSurface),unsigned(elig),
                 v.plane[0].offset,v.plane[0].stride,v.plane[1].offset);
+          if(s->directMode.allowsDirect())continue; // request another surface before committing to copy
           s->zcState=Session::ZcDisabled;
           if(s->native)(void)piano_video_native_zc_fallback(s->native);
         }
       }else if(stage==cc("Dbuf")){
         const uint64_t lookupStart=nowMs();
-        contract::Surface v;bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
+        contract::Surface v{};bool ok=!replyError&&hasSurface&&lookupSurface(s,surfaceID,v);
         const uint64_t lookupEnd=nowMs();
         IOLockLock(s->lock);const bool cancelled=s->stopping;IOLockUnlock(s->lock);
         ok=ok&&!cancelled&&copyFrame(s,s->frame,v);
@@ -1218,9 +1219,21 @@ void encWorker(void *arg, wait_result_t) {
             if (adm && send(s->client, w, msg)) {
               s->sentFormatDesc = true;
               s->waitingFormatReply = true;
+            } else if (adm) {
+              IOLockLock(s->lock);
+              s->guest.clear();
+              IOLockUnlock(s->lock);
             }
             IOFree(msg, 192u + fdsLen);
           }
+        }
+        if (!s->sentFormatDesc) {
+          // Emitting this packet without its format would corrupt the stream.
+          // The common teardown releases the outstanding loan.
+          IOLockLock(s->lock);
+          s->firstError = kDecodeError;
+          IOLockUnlock(s->lock);
+          break;
         }
       }
       if (!s->waitingFormatReply) {
@@ -1243,6 +1256,11 @@ void encWorker(void *arg, wait_result_t) {
             if (adm && send(s->client, w, msg)) {
               s->waitingEmitReply = true;
             } else {
+              if (adm) {
+                IOLockLock(s->lock);
+                s->guest.clear();
+                IOLockUnlock(s->lock);
+              }
               (void)piano_video_native_enc_release(s->native, s->pkt.index);
               s->pkt = {};
             }

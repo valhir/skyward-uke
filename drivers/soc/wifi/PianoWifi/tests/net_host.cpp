@@ -292,6 +292,23 @@ int main()
     CHECK(!netQueuePeek(q)->eapol && q.sent == 1);
     netQueueClear(q);
     CHECK(!netQueuePeek(q) && q.dropped == kNetQueueSlots - 2 && netQueueCount(q) == 0);
+
+    // A full data ring asks the producer to retry once, then resumes only after
+    // the low-water mark. This prevents a caller from spinning on every full
+    // poll while still preserving one control/EAPOL slot.
+    q = NetQueue{};
+    q.slot = slots;
+    q.slots = kNetQueueSlots;
+    while (netQueuePut(q, frame, sizeof frame, false)) {}
+    CHECK(netQueueCount(q) == netDataCapacity(q));
+    const NetOffer retry = netOffer(q, true, false, true, sizeof frame, [&](NetFrame &out) {
+      std::memcpy(out.bytes, frame, sizeof frame);
+      return true;
+    });
+    CHECK(retry == NetOffer::retry && q.stalled && q.full == 2);
+    CHECK(!netQueueResume(q));
+    while (netQueueCount(q) > netDataCapacity(q) / 2) netQueuePop(q, true);
+    CHECK(netQueueResume(q) && !q.stalled);
   }
   // ---- the keys' order
   {

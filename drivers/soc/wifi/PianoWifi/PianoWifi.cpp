@@ -449,7 +449,7 @@ unsigned gDeferPrinted;                // lines printed (claimed one at a time, 
 uint64_t gDeferSince;
 thread_t gDeferThread;
 uint32_t gDeferPhase;                  // bumped at every phase change: the helper prints what is held
-uint32_t gPrinterRun, gPrinterExited;  // the helper runs / has returned (atomics)
+uint32_t gPrinterRun, gPrinterExited;  // exited: 0 running, 1 returned, 2 helper owns final free
 // The current level's hard deadline (ms since boot; 0 none), for the ladder's own checks and the helper's watch.
 uint64_t gLevelDeadline;
 uint32_t gLevelNow;
@@ -513,7 +513,7 @@ unsigned deferPrintHeld(const char *buffer)
 // The helper: held lines out at every phase change and when one has waited kDeferAgeMs; the level's hard deadline watched.
 void deferPrinter(void *arg, wait_result_t)
 {
-  const char *buffer = static_cast<const char *>(arg);
+  char *buffer = static_cast<char *>(arg);
   uint32_t phase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
   uint64_t pendingSince = 0, lastWatch = 0;
   unsigned watches = 0;
@@ -541,12 +541,13 @@ void deferPrinter(void *arg, wait_result_t)
             __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE));
     }
   }
-  __atomic_store_n(&gPrinterExited, 1u, __ATOMIC_RELEASE);
+  if (__atomic_exchange_n(&gPrinterExited, 1u, __ATOMIC_ACQ_REL) == 2u)
+    IOFreeData(buffer, kDeferLines * kDeferBytes);
 }
 
 void deferStart()
 {
-  if (!gArgs.defer || gDeferBuf) return;
+  if (!gArgs.defer || gDeferBuf || __atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE) == 2u) return;
   char *buffer = static_cast<char *>(IOMallocData(kDeferLines * kDeferBytes));
   if (!buffer) {
     note("log: no buffer to hold the lines while the firmware starts: they are printed as they come");
@@ -588,7 +589,9 @@ void deferFlush()
   if (gDeferDropped)
     IOLog("PianoWifi: log: %u line(s) came while %u held ones were not printed yet and were not kept\n", gDeferDropped,
           kDeferLines);
-  if (__atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE)) IOFreeData(buffer, kDeferLines * kDeferBytes);
+  uint32_t running = 0;
+  if (!__atomic_compare_exchange_n(&gPrinterExited, &running, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    IOFreeData(buffer, kDeferLines * kDeferBytes);
 }
 
 // A phase change: the helper prints what is held (a stage, a level 4 phase, a level 5 or 6 step).
@@ -691,13 +694,18 @@ void unmapAll()
 
 // ------------------------------------------------------------------------------------------------------------- SPMI (observer)
 // The arbiter's windows (SpmiObserver.h): the core and owner tables read through load(); EE 0's observer channels through one
-// mapping of the whole window, made before the first command (spmiObserverMapped) and kept for the kext's life: every observer
+// mapping of the whole window, made before the first command (spmiObserverMapped) and retained through the ladder: every observer
 // command is a PianoSpmi.h transaction under the SPMI lock every kext shares, with interrupts masked, where nothing may map a page
 // (load()'s pages are mapped on first use). The one kind of store, the observer channel's read command, is refused for any other
 // window or offset. The counts change inside the lock's hold.
 unsigned gSpmiStores, gSpmiRefused;
 IOMemoryMap *gObsvMap;
 uintptr_t gObsvVa;
+unsigned gObsvUsers;
+struct ObserverAccess {
+  ObserverAccess() { __atomic_add_fetch(&gObsvUsers, 1u, __ATOMIC_SEQ_CST); }
+  ~ObserverAccess() { __atomic_sub_fetch(&gObsvUsers, 1u, __ATOMIC_SEQ_CST); }
+};
 bool spmiObserverMapped()
 {
   if (__atomic_load_n(&gObsvVa, __ATOMIC_ACQUIRE)) return true;
@@ -720,7 +728,8 @@ bool spmiObserverMapped()
 uint32_t spmiRd(void *, Window w, uint32_t off)
 {
   if (w == Window::obsv) {
-    const uintptr_t va = __atomic_load_n(&gObsvVa, __ATOMIC_ACQUIRE);
+    ObserverAccess access;
+    const uintptr_t va = __atomic_load_n(&gObsvVa, __ATOMIC_SEQ_CST);
     if (!va || off >= kSpmiObsvBytes || (off & 3)) return 0xffffffffu;   // a status of "done, failed": the read ends at once
     ++gLoads;
     return rd32(va + off);
@@ -733,7 +742,8 @@ void spmiWr(void *, Window w, uint32_t off, uint32_t value)
     ++gSpmiRefused;
     return;
   }
-  const uintptr_t va = __atomic_load_n(&gObsvVa, __ATOMIC_ACQUIRE);
+  ObserverAccess access;
+  const uintptr_t va = __atomic_load_n(&gObsvVa, __ATOMIC_SEQ_CST);
   if (!va) {
     ++gSpmiRefused;
     return;
@@ -3027,7 +3037,11 @@ int qrtrSend(void *, const uint8_t *packet, uint32_t length)
   for (unsigned i = 0; i < kIpcrOutBuffers; ++i)
     if (gIpcr.tx[i].va == packet) return ipcrSubmitTx(gIpcr, gMhiIo, i, length) ? 0 : -1;
   const int index = ipcrClaimTx(gIpcr);
-  if (index < 0 || length > gIpcr.tx[index].bytes) return -1;
+  if (index < 0) return -1;
+  if (!length || length > gIpcr.tx[index].bytes) {
+    ipcrReleaseTx(gIpcr, index);
+    return -1;
+  }
   memcpy(gIpcr.tx[index].va, packet, length);
   return ipcrSubmitTx(gIpcr, gMhiIo, unsigned(index), length) ? 0 : -1;
 }
@@ -3047,16 +3061,27 @@ uint8_t *wlfwClaim(void *, uint32_t *capacity)
   *capacity = gIpcr.tx[index].bytes - QCOM_QRTR_HEADER;
   return gIpcr.tx[index].va + QCOM_QRTR_HEADER;
 }
+void wlfwRelease(void *, uint8_t *buffer)
+{
+  if (!buffer) return;
+  for (unsigned i = 0; i < kIpcrOutBuffers; ++i)
+    if (gIpcr.tx[i].va + QCOM_QRTR_HEADER == buffer) { ipcrReleaseTx(gIpcr, i); return; }
+}
 uint64_t gWlfwSentAt;   // when the request outstanding went out (its answer's line says how long it took)
 int wlfwSendMessage(void *, uint8_t *buffer, uint32_t length)
 {
   uint8_t *base = buffer - QCOM_QRTR_HEADER;
   uint32_t node = 0, port = 0;
-  if (!wlfwFind(&node, &port)) return -1;
-  gWlfwSentAt = nowMs();
-  for (unsigned i = 0; i < kIpcrOutBuffers; ++i)
-    if (gIpcr.tx[i].va == base)
-      return qcom_qrtr_send_buffer(&gRouter, base, gIpcr.tx[i].bytes, kQrtrClientPort, node, port, length);
+  for (unsigned i = 0; i < kIpcrOutBuffers; ++i) {
+    if (gIpcr.tx[i].va != base) continue;
+    int rc = -1;
+    if (wlfwFind(&node, &port)) {
+      gWlfwSentAt = nowMs();
+      rc = qcom_qrtr_send_buffer(&gRouter, base, gIpcr.tx[i].bytes, kQrtrClientPort, node, port, length);
+    }
+    if (rc && !gIpcr.tx[i].length) ipcrReleaseTx(gIpcr, i);
+    return rc;
+  }
   return -1;
 }
 uint32_t wlfwFileSize(void *, const char *name)
@@ -3464,6 +3489,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   WlfwIo io;
   io.ctx = nullptr;
   io.claim = wlfwClaim;
+  io.release = wlfwRelease;
   io.send = wlfwSendMessage;
   io.file_size = wlfwFileSize;
   io.file_read = wlfwFileRead;
@@ -3860,11 +3886,11 @@ void level8Program(const char *where)
 }
 
 // The teardown: the scan stopped and the virtual device deleted, waited for (bounded), then the rings disabled.
-bool gLinkTornDown;   // linkTeardown ran since level 6's linkBegin (stopRadio's does not run it twice)
+volatile uint32_t gLinkTornDown;   // 0 until one caller owns link teardown
 void linkTeardown()
 {
-  if (gLinkTornDown) return;
-  gLinkTornDown = true;
+  uint32_t expected = 0;
+  if (!__atomic_compare_exchange_n(&gLinkTornDown, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   const uint64_t deadline = nowMs() + 1000;
   bool idle = false;
   while (!idle && nowMs() < deadline) {
@@ -3919,7 +3945,7 @@ void publishRegDomain(IOService *owner, unsigned level)
 
 // The station's address in en0 mode: /chosen/mac-address-wifi0, six bytes of a unicast address, which the loader writes
 // per tablet; PianoNullEthernet's built-in address when the property is missing or not one. The build's own placeholder is that
-// same built-in address (boards/erhai/board.toml), told apart so that a log says whether the tablet's own address arrived.
+// same built-in address (boards/muyu/board.toml), told apart so that a log says whether the tablet's own address arrived.
 enum BoardMac { kBoardMacOwn, kBoardMacPlaceholder, kBoardMacBuiltIn };
 constexpr uint8_t kEn0BuiltInMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x01};
 BoardMac boardMac(uint8_t *mac)
@@ -4448,7 +4474,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   gLink.onInitBuiltCtx = nullptr;
   const uint64_t started = nowMs();
   linkBegin(gLink, gCe, gChipIo, options, started);
-  gLinkTornDown = false;
+  __atomic_store_n(&gLinkTornDown, 0u, __ATOMIC_RELEASE);
   gLinkRunning = true;
   // Six message steps, the four of the radio's set-up (P22) and the scan — or the hold instead of it.
   // P23 adds the data interface's connection, two statistics waits, its version, the rings and a second scan.
@@ -4797,22 +4823,25 @@ PowerState gPowerStorage;       // the rails and pins as level 2 left them: what
 volatile uint32_t gSleeps, gWakes;   // system sleeps and wakes seen with the radio kept on (level 8)
 PowerState *gPowerState;
 Options gPowerOptions;
-bool gRadioStopped;
+volatile uint32_t gRadioStopped;
+volatile uint32_t gLadderActive;
 bool gStopLeftToLadder;   // stopRadio found the ladder's thread still at work and left the power-down to it (review F4)
 
 void profileClear();
 
 void stopRadio(const char *why)
 {
-  if (gRadioStopped || gArgs.level < 2) return;
-  gRadioStopped = true;
+  if (gArgs.level < 2) return;
+  uint32_t expected = 0;
+  if (!__atomic_compare_exchange_n(&gRadioStopped, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   profileClear();   // the join profile does not outlive the radio
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
-  while (gLinkRunning && nowMs() < deadline) IOSleep(10);
-  note("%s: stopping the radio (the ladder's thread %s)", why, gLinkRunning ? "did not finish in 2.5 s" : "is done");
-  if (gLinkRunning) {
+  while (__atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) && nowMs() < deadline) IOSleep(10);
+  const bool ladderActive = __atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) != 0;
+  note("%s: stopping the radio (the ladder's thread %s)", why, ladderActive ? "did not finish in 2.5 s" : "is done");
+  if (ladderActive) {
     // review F4: the ladder's thread still owns the hardware (a teardown that does not end): powering it down from here would
     // put WLAN_EN low and PERST# under its register writes. It powers the radio down itself once it is out (chipDown).
     note("%s: the radio is left to the ladder's thread, which powers it down when its teardown ends", why);
@@ -4940,7 +4969,9 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   IOLockUnlock(gProfileLock);
   // (review of ee9980a, #2) a file already read would otherwise not be looked at again until its stamp changes, and this
   // profile would stand against the supplicant's key from the file: the next look reads the file whatever its stamp
+  IOLockLock(gProfileLock);
   gProfileStampValid = false;
+  IOLockUnlock(gProfileLock);
   if (gArgs.l7file)
     note("join profile set through the sysctl: when the root-only file exists, it is read at the next look and, if it "
          "differs, replaces this one (the file is the profile's source: the supplicant derives the key from it)");
@@ -5357,11 +5388,16 @@ __attribute__((noinline)) bool profileFileCheck(const char *when)
       dropped = true;
     }
     IOLockUnlock(gProfileLock);
+    IOLockLock(gProfileLock);
     gProfileStampValid = false;
+    IOLockUnlock(gProfileLock);
     if (dropped) note("level 7: the join profile's file is gone (%s): the profile it gave is dropped; the join waits for one", when);
     return dropped;
   }
-  if (rc == 0 && gProfileStampValid && piano_wifi_profile_stamp_same(&stamp, &gProfileStamp)) return false;
+  IOLockLock(gProfileLock);
+  const bool unchanged = rc == 0 && gProfileStampValid && piano_wifi_profile_stamp_same(&stamp, &gProfileStamp);
+  IOLockUnlock(gProfileLock);
+  if (unchanged) return false;
   piano_wifi_profile fromFile;
   const char *problem = nullptr;
   piano_wifi_profile_stamp read = {};
@@ -5369,8 +5405,10 @@ __attribute__((noinline)) bool profileFileCheck(const char *when)
   // a version whose text was refused or not read whole is not read again until it changes; a refusal for its owner or mode
   // (or its directory's) is tried again at each check
   if (r == 0 || r == EINVAL || r == EIO) {
+    IOLockLock(gProfileLock);
     gProfileStamp = read;
     gProfileStampValid = true;
+    IOLockUnlock(gProfileLock);
   }
   if (r) {
     piano_wifi_profile_wipe(&fromFile);
@@ -5941,13 +5979,10 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   uint32_t user;
   WifiJoinRequest request;
   uint32_t stationGeneration = 0;
-  if (gProfileLock) {
-    IOLockLock(gProfileLock);
-    user = gUserControl.read();
-    request = gJoinRequest;
-    stationGeneration = gStaProfileGeneration;
-    IOLockUnlock(gProfileLock);
-  } else user = gUserControl.read();
+  if (gProfileLock) IOLockLock(gProfileLock);
+  user = gUserControl.read();
+  request = gJoinRequest;
+  stationGeneration = gStaProfileGeneration;
   // Keep GET19 and the power event at ON until the worker confirms physical OFF.
   out->power = (gArgs.level >= 2 && (WifiUserControl::power(user) || (user & WifiUserControl::kCycle))) ? 1 : 0;
   const bool nativeStation = request.consumed && request.generation == stationGeneration;
@@ -5959,16 +5994,22 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   out->noise_dbm = -95;
   const bool canceled = !WifiUserControl::power(user) || !(user & WifiUserControl::kJoin);
   out->associate_result = canceled ? 2u : request.nativeOwner ? nativeResult : staAppleAssociateResult(gSta);
-  if (out->user_stop || (request.nativeOwner && (!nativeStation || nativeResult > 1))) return 0;
+  if (out->user_stop || (request.nativeOwner && (!nativeStation || nativeResult > 1))) {
+    if (gProfileLock) IOLockUnlock(gProfileLock);
+    return 0;
+  }
   // ASSOCIATE_RESULT is a public progress/result code: 0 while the station or
   // its WPA2 port is still running, 1 only after authorization, 9 for a
   // timeout/no-answer, and 2 for every other completed failure.
-  const bool live = gUserControl.allowed(gUserControl.read()) && stationLinkLive();
+  const bool live = gUserControl.allowed(user) && stationLinkLive();
   out->associated = live && gSta.vdevUp;
   out->authorized = out->associated && gSta.authorized && (!request.nativeOwner || nativeResult == 1);
   if (out->associate_result == 1 && !out->authorized) out->associate_result = 2;
   out->state = out->associated ? (out->authorized ? 4 : 3) : 0;
-  if (!out->associated) return 0;
+  if (!out->associated) {
+    if (gProfileLock) IOLockUnlock(gProfileLock);
+    return 0;
+  }
   out->ssid_length = gSta.choice.net.ssidLength <= PIANO_WIFI_ASSOC_SSID_MAX ? gSta.choice.net.ssidLength : PIANO_WIFI_ASSOC_SSID_MAX;
   for (uint32_t i = 0; i < out->ssid_length; ++i) out->ssid[i] = gSta.choice.net.ssidRaw[i];
   for (unsigned i = 0; i < 6; ++i) out->bssid[i] = gSta.bssid[i];
@@ -5985,6 +6026,7 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   out->guard_interval_ns = metrics.guardIntervalNs;
   out->auth_type = !gSta.rsn ? 1 : gSta.akm == kRsnAkmSae ? 4 : gSta.akm == kRsnAkmPskSha256 ? 3 : 2;
   out->cipher = gSta.rsn ? (gSta.pairwise ? uint8_t(gSta.pairwise) : 4) : 0;
+  if (gProfileLock) IOLockUnlock(gProfileLock);
   return 0;
 }
 // The country of the domain the firmware set, and the generation of that country (it moves with every change of it).
@@ -7616,7 +7658,9 @@ __attribute__((noinline)) void ladderReset()
   gDpPlanned = false;
   linkReset(gLink);
   gLinkRunning = false;
+  if (gProfileLock) IOLockLock(gProfileLock);
   renew(gSta);
+  if (gProfileLock) IOLockUnlock(gProfileLock);
   for (StaDma &f : gStaFrames) renew(f);
   renew(gStaReoq);
   renew(gStaReoq2);
@@ -8450,8 +8494,10 @@ bool PianoWifi::start(IOService *provider)
   // Firmware lives on stock modem_a FAT (::/image/kiwi/), read directly via NativeUfs; start the ladder worker immediately.
   thread_t worker = nullptr;
   retain();
+  __atomic_store_n(&gLadderActive, 1u, __ATOMIC_RELEASE);
   __atomic_store_n(&hardwareWorkerStarted, true, __ATOMIC_RELEASE);
   if (kernel_thread_start(&PianoWifi::thread, this, &worker) != KERN_SUCCESS) {
+    __atomic_store_n(&gLadderActive, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&hardwareWorkerStarted, false, __ATOMIC_RELEASE);
     release();
     note("start: kernel_thread_start failed");
@@ -8469,6 +8515,15 @@ void PianoWifi::thread(void *self, wait_result_t)
   gStackLeast = gStackStart;
   auto *service = static_cast<PianoWifi *>(self);
   service->run();
+  // Only the ladder maps this window. Retire it after every exit, including
+  // failed calibration and a stop deferred to the worker by stopRadio().
+  deferFlush();
+  __atomic_store_n(&gObsvVa, uintptr_t(0), __ATOMIC_SEQ_CST);
+  while (__atomic_load_n(&gObsvUsers, __ATOMIC_SEQ_CST)) IOSleep(1);
+  IOMemoryMap *map = __atomic_exchange_n(&gObsvMap, nullptr, __ATOMIC_ACQ_REL);
+  if (map) map->release();
+  __atomic_store_n(&gLadderActive, 0u, __ATOMIC_RELEASE);
+  gLadderThread = nullptr;
   service->release();
 }
 
@@ -8483,7 +8538,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
   // piano-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
   // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
   // association as the firmware kept it, or ended (then the rejoin takes it up again).
-  if (gArgs.level >= 8 && !gArgs.sleepOff && !gRadioStopped) {
+  if (gArgs.level >= 8 && !gArgs.sleepOff && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
     if (state == pianopower::kOff) {
       __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
       IOLog("PianoWifi: power: a system sleep (%u): the radio stays on (piano-wifi-sleepoff=0)\n", gSleeps);
@@ -8496,7 +8551,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
   // Level 8's default (piano-wifi-sleepoff=2, after boot 10k): at a system sleep the ladder's thread stops the join, powers the
   // radio down and parks it (a thread of this driver's waits for that, the acknowledgement late); at the wake the ladder runs
   // again from level 2 (the restart).
-  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !gRadioStopped) {
+  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
     if (state == pianopower::kOff) {
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_SEQ_CST);
       IOLog("PianoWifi: power: a system sleep (%u): the radio is stopped and powered down; the wake brings it up again "
@@ -8516,7 +8571,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
     }
     return pianopower::kAckNow;
   }
-  if (state != pianopower::kOff || gArgs.level < 2 || gRadioStopped) return pianopower::kAckNow;
+  if (state != pianopower::kOff || gArgs.level < 2 || __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return pianopower::kAckNow;
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoWifi::stopThread, this, &t) != KERN_SUCCESS) {
     stopRadio("suspend");   // no thread to be had: do it here, late acknowledgement and all
@@ -8632,7 +8687,9 @@ __attribute__((noinline)) bool PianoWifi::runSurvey()
 
 void PianoWifi::run()
 {
+  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) return;
   if (!runSurvey()) return;
+  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) return;
   // ---- level 2 and up: the first writes of this driver -----------------------------------------------------------------
   const Options opt = options();
   PowerState &power = gPowerStorage;   // a file-scope state, so that the power hook's safeOff has it on its own thread
@@ -8666,7 +8723,7 @@ void PianoWifi::run()
     const int end = runPass(pass, power, opt);
     if (!restarts) {
       // a stop that found the ladder still at work left the power-down to it (review F4)
-      if (gRadioStopped && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
+      if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       if (end == kPassUnmap) unmapWindows();
       break;
     }
@@ -9103,7 +9160,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
   const uint64_t until = ended + waitMs;
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
-    if (gRadioStopped) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
+    if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
       if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       return false;
     }
@@ -9173,7 +9230,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
     }
     IOSleep(50);
   }
-  if (gRadioStopped) {   // a shutdown that came with the wake: no pass begins (review F6)
+  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown that came with the wake: no pass begins (review F6)
     if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
     return false;
   }

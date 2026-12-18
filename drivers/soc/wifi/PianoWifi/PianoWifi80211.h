@@ -99,6 +99,8 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fUcMode = 0;            // kUc*: the user-client switches (docs/drivers/wifi-menu.md section 7)
   uint64_t fUcOpens = 0, fUcRefused = 0, fUcSelectors = 0;   // newUserClient calls answered / refused, selectors served
   uint32_t fUcClients = 0;         // clients alive now
+  uint32_t fUcActive = 0;          // requests that may still use fWifi
+  void clientGone() { if (!fLock) return; IOLockLock(fLock); if (fUcClients) --fUcClients; IOLockUnlock(fLock); }
   uint32_t fUcScanRecords = 0;     // records in the current selector-0 scan
   bool fUcScanActive = false;
   uint32_t fUcFailureLogs = 0;     // rate limit for raw user-client failure diagnostics
@@ -146,17 +148,20 @@ class PianoWifi80211 : public IO80211Controller {
   // Armed only while the driver runs, and counted: stop() waits for every call to be out of its callback (review F4).
   void arm(thread_call_t call, unsigned ms)
   {
-    if (fStopping) return;
+    if (!fLock) return;
+    IOLockLock(fLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) { IOLockUnlock(fLock); return; }
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
     __atomic_fetch_add(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
-    thread_call_enter_delayed(call, deadline);
+    if (thread_call_enter_delayed(call, deadline)) __atomic_fetch_sub(&fCallsArmed, 1u, __ATOMIC_ACQ_REL);
+    IOLockUnlock(fLock);
   }
   // A callback's own frame: it holds the count while it runs, so stop() cannot free under it.
   struct Tick {
     PianoWifi80211 *self;
     bool run;
-    explicit Tick(PianoWifi80211 *s) : self(s), run(!s->fStopping)
+    explicit Tick(PianoWifi80211 *s) : self(s), run(!__atomic_load_n(&s->fStopping, __ATOMIC_ACQUIRE))
     {
       __atomic_fetch_add(&self->fCallsInside, 1u, __ATOMIC_ACQ_REL);
       __atomic_fetch_sub(&self->fCallsArmed, 1u, __ATOMIC_ACQ_REL);
@@ -458,7 +463,7 @@ bool PianoWifi80211::start(IOService *provider)
 // the first events and the controller's registration.
 void PianoWifi80211::attachStep()
 {
-  if (fStopping) return;
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
   ifnet_t ifp = fNetif ? fNetif->getIfnet() : nullptr;
   if (!ifp) {
     if (++fAttachTries < kAttachTicks) arm(fAttachCall, kAttachTickMs);
@@ -627,6 +632,7 @@ int PianoWifi80211::ucOut(void *ctx, const void *from, uint64_t to, uint32_t len
 errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const pianowifi::a80211::UserIo *ioOverride)
 {
   using namespace pianowifi::a80211;
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return ENXIO;
   syncAssociation(false);
   const int32_t type = rq.type, value = rq.value;
   const uint32_t length = rq.length;
@@ -781,6 +787,7 @@ void PianoWifi80211::refreshScanLocked()
   using namespace pianowifi::a80211;
   ScanSnapshot &snap = fState->scan;
   snap.count = 0;
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
   OSObject *property = fWifi ? fWifi->copyProperty("piano-wifi-scan") : nullptr;
   OSArray *list = OSDynamicCast(OSArray, property);
   for (unsigned i = 0; list && i < list->getCount() && snap.count < pianowifi::kScanEntriesMax; ++i) {
@@ -1220,7 +1227,7 @@ errno_t PianoWifi80211::mediaIoctl(struct ifmediareq *m)
   if (!m) return EINVAL;
   m->ifm_current = IFM_IEEE80211 | IFM_AUTO;
   m->ifm_mask = 0;
-  m->ifm_status = IFM_AVALID | (fLinkUp ? IFM_ACTIVE : 0);
+  m->ifm_status = IFM_AVALID | (__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ? IFM_ACTIVE : 0);
   m->ifm_active = IFM_IEEE80211 | IFM_AUTO;
   m->ifm_count = 1;
   return 0;
@@ -1233,10 +1240,10 @@ void PianoWifi80211::applyMedium()
 {
   const bool on11 = (shengMode() & pianowifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr;
   IONetworkMedium *chosen = on11 ? fMedium11 : fMedium;
-  if (!chosen || !fMedium11 || on11 == fMedium11On) return;
-  fMedium11On = on11;
+  if (!chosen || !fMedium11 || on11 == __atomic_load_n(&fMedium11On, __ATOMIC_ACQUIRE)) return;
+  __atomic_store_n(&fMedium11On, on11, __ATOMIC_RELEASE);
   setSelectedMedium(chosen);
-  setLinkStatus(fLinkUp ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, currentLinkSpeed());
+  setLinkStatus(__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, chosen, currentLinkSpeed());
   note80211("%s: the selected medium is %s (the family's SIOCGIFMEDIA answer follows it)", fIfName,
             on11 ? "IEEE 802.11 auto" : "Ethernet auto full duplex");
 }
@@ -1388,6 +1395,7 @@ IOReturn PianoWifi80211::newUserClient(task_t owningTask, void *security, UInt32
   IOLockLock(fLock);
   ++fUcOpens;
   ++fUcClients;
+  client->fCounted = true;
   IOLockUnlock(fLock);
   noteUserClient("accepted", owningTask, uint32_t(type), 0);
   *handler = client;
@@ -1400,6 +1408,18 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
 {
   using namespace pianowifi::a80211;
   requestType = ~0u;
+  IOLockLock(fLock);
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) { IOLockUnlock(fLock); return kIOReturnNotReady; }
+  ++fUcActive;
+  IOLockUnlock(fLock);
+  struct ActiveRequest {
+    PianoWifi80211 *self;
+    ~ActiveRequest() {
+      IOLockLock(self->fLock);
+      if (self->fUcActive) --self->fUcActive;
+      IOLockUnlock(self->fLock);
+    }
+  } active{this};
   uint32_t cmd = ~0u, length = ~0u, type = ~0u;
   int32_t val = 0;
   uint64_t data = 0;
@@ -1822,12 +1842,15 @@ void PianoWifi80211::quiesceCalls()
   if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
   if (fReportCall) thread_call_cancel_wait(fReportCall);
   if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
+  // cancel_wait either drained the callback or removed its queued invocation.
+  __atomic_store_n(&fCallsArmed, 0u, __ATOMIC_RELEASE);
   for (unsigned waited = 0; waited < 500; ++waited) {
     if (!__atomic_load_n(&fCallsArmed, __ATOMIC_ACQUIRE) && !__atomic_load_n(&fCallsInside, __ATOMIC_ACQUIRE)) return;
     if (fAttachCall) thread_call_cancel_wait(fAttachCall);
     if (fScanDoneCall) thread_call_cancel_wait(fScanDoneCall);
     if (fReportCall) thread_call_cancel_wait(fReportCall);
     if (fAssociationCall) thread_call_cancel_wait(fAssociationCall);
+    __atomic_store_n(&fCallsArmed, 0u, __ATOMIC_RELEASE);
     IOSleep(10);
   }
   note80211("a thread call was still armed or running after 5 s at the stop");
@@ -1835,7 +1858,9 @@ void PianoWifi80211::quiesceCalls()
 
 void PianoWifi80211::stop(IOService *provider)
 {
-  fStopping = true;
+  IOLockLock(fLock);
+  __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  IOLockUnlock(fLock);
   if (fSysctl) unregisterAcceptSysctl();
   fSysctl = false;
   quiesceCalls();
@@ -1849,6 +1874,13 @@ void PianoWifi80211::stop(IOService *provider)
     if (!fFilterGone) note80211("the interface filter did not report its detach within 2 s");
   }
   if (fRegistered) report("at the stop");
+  for (;;) {
+    IOLockLock(fLock);
+    const bool idle = fUcActive == 0;
+    IOLockUnlock(fLock);
+    if (idle) break;
+    IOSleep(1);
+  }
   OSSafeReleaseNULL(fWifi);
   IO80211Controller::stop(provider);
 }

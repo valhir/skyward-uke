@@ -227,6 +227,7 @@ template <class Copy>
 inline void hashSpans(const Span *spans, unsigned count, uint8_t *bounce, uint32_t bounceBytes, Copy copy, uint8_t digest[32])
 {
   Sha256 s;
+  if (!bounce || !bounceBytes || (!spans && count)) { sha256Final(s, digest); return; }
   for (unsigned i = 0; i < count; ++i)
     for (uint32_t done = 0; done < spans[i].bytes;) {
       const uint32_t n = spans[i].bytes - done < bounceBytes ? spans[i].bytes - done : bounceBytes;

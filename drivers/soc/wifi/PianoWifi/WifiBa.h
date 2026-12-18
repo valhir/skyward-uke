@@ -22,12 +22,12 @@
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
+#include "WifiDot11.h"
 #include "WifiAssoc.h"
 
 namespace pianowifi {
 
 constexpr uint8_t kDot11Action = 0xd0;              // the management subtype "action"
-constexpr uint8_t kDot11FcProtected = 0x40;         // Frame Control Protected Frame bit
 constexpr uint8_t kBaCategory = 3;                  // block ack
 constexpr uint8_t kBaAddbaRequest = 0, kBaAddbaResponse = 1, kBaDelba = 2;
 constexpr uint8_t kBaNone = 0xff;                   // baParse: not a block-ack frame of ours

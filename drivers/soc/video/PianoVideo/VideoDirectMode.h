@@ -53,7 +53,7 @@ struct ModeController {
   uint32_t maps = 0;
   uint32_t unmaps = 0;
   uint32_t cacheMaintOps = 0;
-  uint32_t rejectCount = 0;
+  uint32_t rejectCount = 0, consecutiveRejects = 0;
   RejectReason lastReject = RejectReason::None;
 
   void init(Policy p)
@@ -67,6 +67,7 @@ struct ModeController {
 
   void onDirectQueued()
   {
+    consecutiveRejects = 0;
     if (policy != Policy::Off) mode = Mode::Direct;
   }
 
@@ -78,7 +79,7 @@ struct ModeController {
   {
     lastReject = reason;
     ++rejectCount;
-    if (policy != Policy::Off) mode = Mode::FallbackCopy;
+    if (policy != Policy::Off && ++consecutiveRejects >= 3u) mode = Mode::FallbackCopy;
   }
 };
 

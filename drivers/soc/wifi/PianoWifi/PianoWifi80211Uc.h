@@ -71,8 +71,8 @@ class PianoWifi80211Uc : public IOUserClient {
   uint64_t fCalls = 0;
   uint32_t fSeen = 0;   // bit per selector below kUcSelMax, for one line each
   bool fOwnerRetained = false;
-
  public:
+  bool fCounted = false;
   bool initWithTask(task_t owningTask, void *security, UInt32 type) override;
   bool start(IOService *provider) override;
   bool initWithOwner(PianoWifi80211 *owner, task_t task, uint32_t type);
@@ -124,12 +124,14 @@ bool PianoWifi80211Uc::start(IOService *provider)
 IOReturn PianoWifi80211Uc::clientClose()
 {
   if (fOwner) fOwner->noteUserClient("closed", fTask, fType, fCalls);
+  if (fOwner && fCounted) { fOwner->clientGone(); fCounted = false; }
   terminate();
   return kIOReturnSuccess;
 }
 
 void PianoWifi80211Uc::free()
 {
+  if (fOwner && fCounted) { fOwner->clientGone(); fCounted = false; }
   if (fOwnerRetained) OSSafeReleaseNULL(fOwner);
   else fOwner = nullptr;
   IOUserClient::free();

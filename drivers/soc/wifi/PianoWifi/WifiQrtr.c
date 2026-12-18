@@ -153,14 +153,21 @@ static int resume_tx(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t our_por
     put32(pkt + 8, our_port);
     if (!emit(q, QCOM_QRTR_RESUME_TX, our_port, node, port, pkt, sizeof pkt)) {
         q->resumes_sent++;
-        q->resume_owed = 0;
         return 0;
     }
-    q->resume_owed = 1;
-    q->resume_node = node;
-    q->resume_port = port;
-    q->resume_from = our_port;
     return -1;
+}
+
+static void owe_resume(QcomQrtr *q, uint32_t node, uint32_t port, uint32_t from)
+{
+    for (uint32_t i = 0; i < q->resume_owed; ++i)
+        if (q->resume[i].node == node && q->resume[i].port == port && q->resume[i].from == from) return;
+    if (q->resume_owed < QCOM_QRTR_MAX_RESUME_OWED) {
+        const uint32_t i = q->resume_owed++;
+        q->resume[i].node = node;
+        q->resume[i].port = port;
+        q->resume[i].from = from;
+    }
 }
 
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
@@ -179,7 +186,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         else q->rx_unrouted++;
         if (confirm) {  /* the sender waits for this before it sends more to the port (PianoWifi change: resume_tx) */
             q->rx_confirms++;
-            resume_tx(q, src_node, src_port, dst_port);
+            if (resume_tx(q, src_node, src_port, dst_port)) owe_resume(q, src_node, src_port, dst_port);
         }
         return 0;
     }
@@ -216,7 +223,11 @@ int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t
 int qcom_qrtr_poll(QcomQrtr *q)
 {
     if (!q || !q->resume_owed) return 0;
-    return resume_tx(q, q->resume_node, q->resume_port, q->resume_from) ? -1 : 1;
+    const uint32_t node = q->resume[0].node, port = q->resume[0].port, from = q->resume[0].from;
+    if (resume_tx(q, node, port, from)) return -1;
+    for (uint32_t i = 1; i < q->resume_owed; ++i) q->resume[i - 1] = q->resume[i];
+    --q->resume_owed;
+    return 1;
 }
 
 int qcom_qrtr_send_buffer(QcomQrtr *q, uint8_t *buffer, uint32_t capacity, uint32_t from_port, uint32_t node, uint32_t port,

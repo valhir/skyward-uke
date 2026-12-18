@@ -105,7 +105,7 @@ inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa,
   if (!blocks || arenaBytes % kIovaBlockBytes) return false;
   const uint32_t gig = base >> 30;
   const uint32_t first = (base >> 21) & (kL2Entries - 1u);
-  if (gig >= kL1Entries || first + blocks > kL2Entries) return false;
+  if (gig >= kL1Entries || blocks > kL2Entries - first) return false;
   for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
   for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
   l1[gig] = tableDesc(tablePa + 4096);
@@ -129,7 +129,7 @@ inline bool buildWindowBlocks(Window &w, uint64_t *l1, uint64_t *l2, uint64_t ta
   if (!l1 || !l2 || !blockPas || (tablePa & 0xfffu) || (base & (kIovaBlockBytes - 1)) || !blocks) return false;
   const uint32_t gig = base >> 30;
   const uint32_t first = (base >> 21) & (kL2Entries - 1u);
-  if (gig >= kL1Entries || first + blocks > kL2Entries) return false;
+  if (gig >= kL1Entries || blocks > kL2Entries - first) return false;
   for (uint32_t i = 0; i < blocks; ++i) {
     if (!blockPas[i] || (blockPas[i] & (kIovaBlockBytes - 1)) || (blockPas[i] & ~kOutMask)) return false;
   }

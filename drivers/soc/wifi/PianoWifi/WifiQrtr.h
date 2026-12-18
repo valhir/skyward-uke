@@ -21,7 +21,8 @@ extern "C" {
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
 #define QCOM_QRTR_MAX_LOCAL 12u    /* UniXNU-piano: PianoPower's two ports and the eight client ports (PianoAdspContract.h) */
 #define QCOM_QRTR_MAX_REMOTE 64u
-#define QCOM_QRTR_MAX_DATA 1024u   /* one data packet's payload we send */
+#define QCOM_QRTR_MAX_DATA 1024u
+#define QCOM_QRTR_MAX_RESUME_OWED 16u   /* one data packet's payload we send */
 
 enum {
     QCOM_QRTR_DATA = 1, QCOM_QRTR_HELLO = 2, QCOM_QRTR_BYE = 3, QCOM_QRTR_NEW_SERVER = 4, QCOM_QRTR_DEL_SERVER = 5,
@@ -49,7 +50,8 @@ struct QcomQrtr {
     uint32_t rx_packets, rx_data, rx_bad, rx_unrouted, tx_packets, tx_refused, resumes_sent;
     /* PianoWifi change (P21): data packets that asked for a flow-control answer, and an answer the link refused, kept for
      * qcom_qrtr_poll (the sender's node and port, and our port the answer names) */
-    uint32_t rx_confirms, resume_owed, resume_node, resume_port, resume_from;
+    uint32_t rx_confirms, resume_owed;
+    struct {uint32_t node, port, from;} resume[QCOM_QRTR_MAX_RESUME_OWED];
 };
 
 void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *send_context);

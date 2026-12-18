@@ -98,7 +98,7 @@ class PianoWifiEthernet : public IOEthernetController {
   void syncRunning(bool authorized, bool force = false);
   UInt64 currentLinkSpeed() const
   {
-    if (!fLinkUp) return 0;
+    if (!__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE)) return 0;
     struct piano_wifi_assoc_snapshot snap = {};
     if (piano_wifi_assoc_snapshot(&snap) == 0 && snap.rate_mbps) return UInt64(snap.rate_mbps) * 1000000ULL;
     return kLinkSpeed;
@@ -110,7 +110,7 @@ class PianoWifiEthernet : public IOEthernetController {
   // runs, and which of the two is the selected medium is a run-time switch (machdep.piano_wifi_sheng re-selects).
   IONetworkMedium *fMedium = nullptr;
   IONetworkMedium *fMedium11 = nullptr;
-  bool fMedium11On = false, fLinkUp = false;
+  volatile bool fMedium11On = false, fLinkUp = false;
 
  protected:   // PianoWifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
   IOOutputQueue *createOutputQueue() override
@@ -144,7 +144,7 @@ class PianoWifiEthernet : public IOEthernetController {
   {
     runQueueOp(QueueOp::enable, true);
     ++fEnables;
-    note("the interface is brought up (enable %llu): the stack may send now%s", fEnables, fLinkUp ? "" : " (the link is down)");
+    note("the interface is brought up (enable %llu): the stack may send now%s", fEnables, __atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) ? "" : " (the link is down)");
     return kIOReturnSuccess;
   }
   IOReturn disable(IONetworkInterface *) override
@@ -242,10 +242,10 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
                     "keeps its own; docs §13.7)");
   }
   self->runQueueOp(QueueOp::link, now);
-  if (now == self->fLinkUp) { self->syncRunning(now); return; }
-  self->fLinkUp = now;
+  if (now == __atomic_load_n(&self->fLinkUp, __ATOMIC_ACQUIRE)) { self->syncRunning(now); return; }
+  __atomic_store_n(&self->fLinkUp, now, __ATOMIC_RELEASE);
   ++self->fLinkChanges;
-  IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
+  IONetworkMedium *medium = (__atomic_load_n(&self->fMedium11On, __ATOMIC_ACQUIRE) && self->fMedium11) ? self->fMedium11 : self->fMedium;
   self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
                       self->currentLinkSpeed());
   self->syncRunning(now, true);
@@ -514,15 +514,15 @@ bool PianoWifiEthernet::start(IOService *provider)
   }
   media->release();
   fMedium = medium;   // kept for the link's changes (released in stop)
-  fMedium11On = apple80211On != 0 && (sheng & pianowifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr;
-  IONetworkMedium *selected = fMedium11On ? fMedium11 : medium;
+  __atomic_store_n(&fMedium11On, apple80211On != 0 && (sheng & pianowifi::a80211::kShengMedium) != 0 && fMedium11 != nullptr, __ATOMIC_RELEASE);
+  IONetworkMedium *selected = __atomic_load_n(&fMedium11On, __ATOMIC_ACQUIRE) ? fMedium11 : medium;
   setSelectedMedium(selected);
   // The interface exists and is valid, but there is no link until PianoWifi's port is authorized.
   setLinkStatus(kIONetworkLinkValid, selected, 0);
   if (fMedium11)
     note("the medium dictionary carries an IEEE 802.11 auto medium beside the Ethernet one (piano-wifi-apple80211): %s is "
          "selected (piano-wifi-sheng bit 0x1, machdep.piano_wifi_sheng re-selects at run time)",
-         fMedium11On ? "the 802.11 one" : "the Ethernet one");
+         __atomic_load_n(&fMedium11On, __ATOMIC_ACQUIRE) ? "the 802.11 one" : "the Ethernet one");
   if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&fInterface), false)) {
     OSSafeReleaseNULL(fMedium);
     OSSafeReleaseNULL(fMedium11);

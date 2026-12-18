@@ -357,7 +357,11 @@ inline bool ceSend(Ce &ce, const ChipIo &io, unsigned index, unsigned buffer, ui
   if (index >= kCeHostPipeCount || buffer >= kCeSendBuffers) return false;
   CePipe &pipe = ce.pipes[index];
   CeBuffer &out = ce.tx[buffer];
-  if (!pipe.hasSrc || !out.busy || !out.va || !length || length > out.bytes || length > kCeDescLenMask) return false;
+  if (!pipe.hasSrc || !out.busy) return false;
+  if (!out.va || !length || length > out.bytes || length > kCeDescLenMask) {
+    ceRelease(ce, buffer);
+    return false;
+  }
   if (!freeEntries(pipe.src)) {
     ceRelease(ce, buffer);
     return false;

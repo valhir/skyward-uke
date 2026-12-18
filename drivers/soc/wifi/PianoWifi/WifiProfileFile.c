@@ -76,34 +76,42 @@ int piano_wifi_profile_read_file(struct piano_wifi_profile *out, struct piano_wi
 {
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t dir = NULLVP, vp = NULLVP;
-    static uint8_t text[PROFILE_MAX];
+    uint8_t *text = NULL;
     uint64_t size = 0;
     int error;
     *problem = 0;
     error = vnode_lookup(PROFILE_DIR, VNODE_LOOKUP_NOFOLLOW, &dir, ctx);
-    if (error) return ENOENT;
+    if (error) return error == ENOENT ? ENOENT : error;
     *problem = checkOwner(dir, ctx, 1, 0, 0);
     vnode_put(dir);
     if (*problem) return EPERM;
     error = vnode_open(PIANO_WIFI_PROFILE_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
-    if (error) return ENOENT;
+    if (error) return error == ENOENT ? ENOENT : error;
     *problem = checkOwner(vp, ctx, 0, &size, stamp);
     if (!*problem && (!size || size > PROFILE_MAX)) *problem = "the file is empty or larger than 4 KiB";
     if (*problem) {
         vnode_close(vp, FREAD, ctx);
         return EPERM;
     }
+    text = IOMallocData(PROFILE_MAX);
+    if (!text) {
+        vnode_close(vp, FREAD, ctx);
+        *problem = "no memory to read the profile";
+        return ENOMEM;
+    }
     int resid = (int)size;
     error = vn_rdwr(UIO_READ, vp, (caddr_t)text, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
                     vfs_context_proc(ctx));
     vnode_close(vp, FREAD, ctx);
     if (error || resid) {
-        wipe(text, sizeof text);
+        wipe(text, PROFILE_MAX);
+        IOFreeData(text, PROFILE_MAX);
         *problem = "the file could not be read whole";
         return EIO;
     }
     *problem = piano_wifi_profile_parse(text, (uint32_t)size, out);
-    wipe(text, sizeof text);
+    wipe(text, PROFILE_MAX);
+    IOFreeData(text, PROFILE_MAX);
     if (*problem) {
         piano_wifi_profile_wipe(out);
         return EINVAL;

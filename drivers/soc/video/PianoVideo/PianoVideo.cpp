@@ -30,6 +30,7 @@
 // everything down after that step), piano-video-mmcx-floor=VLVL (default 0x140: MMCX is never voted or lowered below the boot
 // display's NOM_L1). Without piano-video the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
+#include <PianoPowerContract.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -178,7 +179,14 @@ Page gPages[kMaxPages];
 unsigned gPageCount, gMapFailures;
 uint64_t gLoads, gStores;
 
-uintptr_t pageVa(uint64_t pa)
+// Sleepable mappings only. Interrupt handlers use pre-mapped windows.
+IOLock *gPageLock;
+struct PageGuard {
+  PageGuard() { IOLockLock(gPageLock); }
+  ~PageGuard() { IOLockUnlock(gPageLock); }
+};
+
+uintptr_t pageVaLocked(uint64_t pa)
 {
   const uint64_t base = pa & ~0xfffull;
   for (unsigned i = 0; i < gPageCount; ++i)
@@ -194,7 +202,8 @@ uintptr_t pageVa(uint64_t pa)
 
 uint32_t load(uint64_t pa)
 {
-  const uintptr_t va = pageVa(pa);
+  PageGuard guard;
+  const uintptr_t va = pageVaLocked(pa);
   if (!va) {
     ++gMapFailures;
     return 0xffffffffu;
@@ -205,7 +214,8 @@ uint32_t load(uint64_t pa)
 
 void store(uint64_t pa, uint32_t v)
 {
-  const uintptr_t va = pageVa(pa);
+  PageGuard guard;
+  const uintptr_t va = pageVaLocked(pa);
   if (!va) {
     ++gMapFailures;
     return;
@@ -217,6 +227,7 @@ void store(uint64_t pa, uint32_t v)
 
 void unmapAll()
 {
+  PageGuard guard;
   for (unsigned i = 0; i < gPageCount; ++i) gPages[i].map->release();
   gPageCount = 0;
 }
@@ -1161,6 +1172,7 @@ struct NativeSession {
 };
 
 IOLock *gNativeLock, *gNativeOpLock;
+bool gVideoSleeping;
 stream::SessionScheduler gScheduler;
 NativeSession *gDecoders[stream::kMaxDecoderSlots] = {};
 struct NativeOp {
@@ -1394,7 +1406,7 @@ void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
 
 extern "C" bool piano_video_native_ready(void)
 {
-  return gArgs.level == 6 && gNativeLock && gNativeOpLock && !gCoreQuarantineReason;
+  return !__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) && gArgs.level == 6 && gNativeLock && gNativeOpLock && !gCoreQuarantineReason;
 }
 
 extern "C" bool piano_video_native_zc_enabled(void)
@@ -1746,6 +1758,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
 {
   if (!piano_video_native_ready() || !format) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   return prepareDecoderLocked(sid, format);
 }
 
@@ -1754,6 +1767,7 @@ extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDe
   if (!piano_video_native_ready() || slot >= vsmmu::kZcSlots || !mem || !bytes || (byteOffset & 4095ull) != 0)
     return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   NativeSession &o = *sp;
@@ -1817,6 +1831,7 @@ extern "C" int piano_video_native_zc_queue(uint32_t sid, uint32_t slot, uint32_t
 {
   if (!piano_video_native_ready()) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   return sp->tx.queueZcRaw(slot, bytes);
@@ -1874,6 +1889,7 @@ extern "C" int piano_video_native_zc_fallback(uint32_t sid)
 {
   if (!piano_video_native_ready()) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   return zcFallbackLocked(*sp);
@@ -1886,6 +1902,7 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   bool isKey = false;
   if (!piano_video_native_ready() || !format || !format->normalized(bytes,size,&isKey)) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *owner = findDecoderLocked(sid);
   if (!owner) {
     if (!isKey) return -22;
@@ -1936,6 +1953,7 @@ extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
 {
   if (!frame || !gNativeOpLock) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   NativeSession &o = *sp;
@@ -2020,6 +2038,7 @@ extern "C" int piano_video_native_drain(uint32_t sid)
 {
   if (!gNativeOpLock) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   return sp->attempted ? sp->tx.beginDrain() : 0;
@@ -2029,6 +2048,7 @@ extern "C" int piano_video_native_drain_status(uint32_t sid, uint64_t *noOutputT
 {
   if (!gNativeOpLock) return -22;
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   NativeSession *sp = findDecoderLocked(sid);
   if (!sp) return -22;
   if (!sp->attempted) return 1;
@@ -2051,8 +2071,12 @@ extern "C" int piano_video_native_close(uint32_t sid)
   return closeDecoderLocked(sid);
 }
 
+static int closeEncoderLocked(uint32_t sid);
+
 extern "C" int piano_video_native_enc_open(uint32_t *sessionId)
 {
+  NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   if (!piano_video_native_ready() || !piano_video_native_enc_enabled()) return -12910;
   IOLockLock(gNativeLock);
   const int rc = gScheduler.acquireEncoder(sessionId);
@@ -2066,6 +2090,8 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
                                              uint32_t width, uint32_t height, uint64_t token,
                                              const native::EncConfig *cfg, bool forceKey)
 {
+  NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   if (!piano_video_native_ready() || !piano_video_native_enc_enabled() || !cfg || !yPlane || !uvPlane) return -22;
   IOLockLock(gNativeLock);
   const bool ours = gScheduler.encoder.owns(sid);
@@ -2073,7 +2099,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
   if (!ours) return -22;
   if (!gNativeEncOwner) {
     NativeEncOwner *o = new NativeEncOwner;
-    if (!o) return kErrNoMemory;
+    if (!o) { (void)closeEncoderLocked(sid); return kErrNoMemory; }
     encode::Config ec;
     ec.codec = (cfg->codec == 3u) ? encode::Codec::Hevc : encode::Codec::Avc;
     ec.width = cfg->width;
@@ -2082,7 +2108,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     ec.fps = cfg->fps;
     ec.gop = cfg->gop;
     ec.realTime = cfg->realTime;
-    if (!encode::initEncLayout(o->core.layout, ec)) { delete o; return -22; }
+    if (!encode::initEncLayout(o->core.layout, ec)) { delete o; (void)closeEncoderLocked(sid); return -22; }
     gNativeEncOwner = o;
     o->cfg = *cfg;
     Options opt;
@@ -2094,9 +2120,9 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     int rc = o->core.run(opt);
     o->prepared = (rc == 0);
     if (!rc) {
+      o->attempted = true;
       rc = o->enc.openAndStart(sid, ec);
       if (!rc) {
-        o->attempted = true;
         o->core.quietTrace = true;
         IOLockLock(gNativeLock);
         gScheduler.startEncoder(sid);
@@ -2104,13 +2130,18 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
         note("VEnc open ok session %08x codec %u %ux%u bitrate %u fps %u", sid, unsigned(ec.codec), ec.width, ec.height, ec.bitrate, ec.fps);
       }
     }
-    if (rc) return rc;
+    if (rc) {
+      (void)closeEncoderLocked(sid);
+      return rc;
+    }
   }
   return gNativeEncOwner->enc.submit(yPlane, yStride, uvPlane, uvStride, width, height, token, forceKey);
 }
 
 extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 {
+  NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   if (!pkt || !gNativeEncOwner || !gScheduler.encoder.owns(sid)) return -22;
   NativeEncOwner &o = *gNativeEncOwner;
   const int rc = o.enc.pump();
@@ -2131,6 +2162,7 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 
 extern "C" int piano_video_native_enc_release(uint32_t sid, uint32_t index)
 {
+  NativeOp op;
   if (!gNativeEncOwner || !gScheduler.encoder.owns(sid) || index >= encode::kEncSlots) return -22;
   NativeEncOwner &o = *gNativeEncOwner;
   if (!o.bsLoans[index]) return -22;
@@ -2140,12 +2172,16 @@ extern "C" int piano_video_native_enc_release(uint32_t sid, uint32_t index)
 
 extern "C" int piano_video_native_enc_drain(uint32_t sid)
 {
+  NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   if (!gScheduler.encoder.owns(sid)) return -22;
   return gNativeEncOwner ? gNativeEncOwner->enc.beginDrain() : 0;
 }
 
 extern "C" int piano_video_native_enc_drain_status(uint32_t sid)
 {
+  NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
   if (!gScheduler.encoder.owns(sid)) return -22;
   if (!gNativeEncOwner) return 1;
   if (gNativeEncOwner->enc.error) return gNativeEncOwner->enc.error;
@@ -2153,6 +2189,12 @@ extern "C" int piano_video_native_enc_drain_status(uint32_t sid)
 }
 
 extern "C" int piano_video_native_enc_close(uint32_t sid)
+{
+  NativeOp op;
+  return closeEncoderLocked(sid);
+}
+
+static int closeEncoderLocked(uint32_t sid)
 {
   if (!gNativeLock) return -45;
   IOLockLock(gNativeLock);
@@ -2173,7 +2215,7 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
     held = o->core.dmaHeld;
     if (held) gCoreQuarantineReason = rc ? rc : kErrSmmu;
     note("VEnc close session %08x rc %d sub %u enc %u dma-held %u", sid, rc, o->enc.submitted, o->enc.encoded, unsigned(held));
-    if (!held) { delete o; gNativeEncOwner = nullptr; unmapAll(); }
+    if (!held) { delete o; gNativeEncOwner = nullptr; }
   }
   IOLockLock(gNativeLock);
   gScheduler.closedEncoder(held);
@@ -2191,6 +2233,35 @@ class PianoVideo : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn setPowerState(unsigned long state, IOService *) override {
+    const bool off = state == pianopower::kOff;
+    __atomic_store_n(&gVideoSleeping, off, __ATOMIC_RELEASE);
+    if (!off || !gNativeOpLock) return pianopower::kAckNow;
+    if (IOLockTryLock(gNativeOpLock)) {
+      IOLockUnlock(gNativeOpLock);
+      return pianopower::kAckNow;
+    }
+    // Firmware startup can take several seconds. Drain outside the PM thread.
+    thread_t pmThread = nullptr;
+    retain();
+    if (kernel_thread_start([](void *ctx, wait_result_t) {
+          auto *driver = static_cast<PianoVideo *>(ctx);
+          IOLockLock(gNativeOpLock);
+          IOLockUnlock(gNativeOpLock);
+          driver->acknowledgeSetPowerState();
+          driver->release();
+        }, this, &pmThread) == KERN_SUCCESS) {
+      thread_deallocate(pmThread);
+      return 15000000;
+    }
+    release();
+    NativeOp drain;
+    return pianopower::kAckNow;
+  }
+  void stop(IOService *provider) override {
+    if (gArgs.level == 6) PMstop();
+    IOService::stop(provider);
+  }
 };
 
 OSDefineMetaClassAndStructors(PianoVideo, IOService)
@@ -2206,10 +2277,18 @@ IOService *PianoVideo::probe(IOService *provider, SInt32 *score)
 bool PianoVideo::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  if (!gPageLock && !(gPageLock = IOLockAlloc())) return false;
   if (gArgs.level == 6) {
     gNativeLock = IOLockAlloc();
     gNativeOpLock = IOLockAlloc();
-    if (!gNativeLock || !gNativeOpLock) return false;
+    if (!gNativeLock || !gNativeOpLock || pianopower::join(this) != kIOReturnSuccess) {
+      if (gNativeLock && gNativeOpLock) PMstop();
+      if (gNativeLock) IOLockFree(gNativeLock);
+      if (gNativeOpLock) IOLockFree(gNativeOpLock);
+      gNativeLock = gNativeOpLock = nullptr;
+      if (gPageLock) { IOLockFree(gPageLock); gPageLock = nullptr; }
+      return false;
+    }
     gVideoService=this;
     note("V6 multi-session streaming ready level 6 slots=%u arena=%uMiB wired<=%uMiB px<=%llu credits8 inputs2 RAW-reuse descriptor-WC 1",
          stream::kMaxDecoderSlots, session::kMaxArenaBytes >> 20, geometry::kMultiSessionWiredBudgetBytes >> 20,

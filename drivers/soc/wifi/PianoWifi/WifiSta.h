@@ -406,7 +406,7 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
 {
   total = radar = hidden = 0;
   uint32_t outside = 0;
-  if (!s.env.scan || !out || !capacity) return 0;
+  if (!s.env.scan || !out || !capacity || capacity > kStaCandidatesMax) return 0;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
   int32_t keys[kStaCandidatesMax + 1] = {};
@@ -1160,7 +1160,8 @@ inline StaSyncResult staJoinFrameResult(const Sta &s, const WmiMgmtRx &rx)
   if (security.truncated) return kSyncMalformed;
   if (security.rsn != s.rsn || (s.rsn && (security.groupCipher != s.groupCipher || !(security.pairwise & (1u << s.pairwise)) ||
       !(security.akm & (1u << s.akm)) || ((security.rsnCaps & kRsnCapMfpRequired) && !s.pmf) ||
-      (s.pmf && security.groupMgmtCipher && security.groupMgmtCipher != kRsnCipherBip)))) return kSyncSecurity;
+      (s.pmf && security.groupMgmtCipher && security.groupMgmtCipher != kRsnCipherBip &&
+       security.groupMgmtCipher != kRsnCipherBipGmac128 && security.groupMgmtCipher != kRsnCipherBipGmac256)))) return kSyncSecurity;
   return kSyncMatched;
 }
 
@@ -1304,6 +1305,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
+      if (s.pmf && s.authorized && !(rx.frame[1] & kDot11FcProtected)) return false;
       ++s.mgmtOurs;
       if (!s.sae && (s.step == kStaAuth || s.step == kStaAssoc) && s.tries < s.options.frameTries) {
         s.frameOut = false;

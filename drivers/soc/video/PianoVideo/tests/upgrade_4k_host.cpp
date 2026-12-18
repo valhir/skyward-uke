@@ -290,7 +290,12 @@ void testDirectOutputAndL3Rewrite()
   mc.onDirectDelivered();
   CHECK(mc.mode == direct::Mode::Direct && mc.directFrames == 1u);
   mc.onReject(direct::RejectReason::BadAddrFormat);
-  CHECK(mc.mode == direct::Mode::FallbackCopy && !mc.allowsDirect() && mc.rejectCount == 1u);
+  CHECK(mc.allowsDirect() && mc.rejectCount == 1u);
+  mc.onReject(direct::RejectReason::SlotBusy);
+  mc.onDirectQueued();
+  CHECK(mc.allowsDirect() && !mc.consecutiveRejects);
+  for (unsigned i = 0; i < 3; ++i) mc.onReject(direct::RejectReason::BadAddrFormat);
+  CHECK(mc.mode == direct::Mode::FallbackCopy && !mc.allowsDirect() && mc.rejectCount == 5u);
 
   // Dynamic L3 leaf rewrite + guard isolation + hole rejection + restore.
   const unsigned totalTables = vsmmu::kTablePages + vsmmu::kZcTablePages;

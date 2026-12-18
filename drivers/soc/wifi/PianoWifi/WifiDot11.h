@@ -15,6 +15,8 @@
 
 namespace pianowifi {
 
+constexpr uint8_t kDot11FcProtected = 0x40u;
+
 namespace dot11detail {
 
 inline void put16(uint8_t *at, uint32_t v)
@@ -333,6 +335,11 @@ inline Dot11Answer dot11Classify(const uint8_t *f, uint32_t length, const uint8_
   case kDot11Deauth:
   case kDot11Disassoc:
     a.kind = subtype == kDot11Deauth ? kDot11AnsDeauth : kDot11AnsDisassoc;
+    if (f[1] & kDot11FcProtected) {
+      if (bodyBytes < 8 || !(f[kDot11HeaderBytes + 3] & 0x20u) || bodyBytes < 10) return Dot11Answer{};
+      body += 8;
+    }
+    if (bodyBytes < 2) return Dot11Answer{};
     a.reason = uint16_t(get16(body));
     return a;
   default:

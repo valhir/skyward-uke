@@ -218,6 +218,7 @@ struct WlfwIo {
   void *ctx = nullptr;
   // A transport buffer to build the next message in, and its capacity; null when none is free.
   uint8_t *(*claim)(void *ctx, uint32_t *capacity) = nullptr;
+  void (*release)(void *ctx, uint8_t *buffer) = nullptr;
   // The message in that buffer, `length` bytes: the owner puts the router header in front and gives it to the chip. 0 when queued.
   int (*send)(void *ctx, uint8_t *buffer, uint32_t length) = nullptr;
   // The size of a firmware file on the stock partition (0: it is not there), and `bytes` of it at `offset` into `to`.
@@ -314,10 +315,12 @@ inline bool request(WlfwClient &c, uint16_t message, Build build)
   build(w);
   const uint32_t length = qmiEnd(w);
   if (!length) {
+    if (c.io.release) c.io.release(c.io.ctx, buffer);
     fail(c, kWlfwErrBuild);
     return false;
   }
   if (c.io.send(c.io.ctx, buffer, length)) {
+    if (c.io.release) c.io.release(c.io.ctx, buffer);
     fail(c, kWlfwErrSend);
     return false;
   }
@@ -537,9 +540,10 @@ inline bool wlfwStartAthdiagRead(WlfwClient &c, uint32_t offset, uint32_t memTyp
   if (!++c.transaction) c.transaction = 1;
   QmiWriter w;
   qmiBegin(w, buf, cap, kQmiRequest, c.transaction, kWlfwAthdiagRead);
-  if (!wlfwBuildAthdiagRead(w, offset, memType, length)) return false;
+  if (!wlfwBuildAthdiagRead(w, offset, memType, length)) { if (c.io.release) c.io.release(c.io.ctx, buf); return false; }
   const uint32_t len = qmiEnd(w);
-  if (!len || c.io.send(c.io.ctx, buf, len)) return false;
+  if (!len) { if (c.io.release) c.io.release(c.io.ctx, buf); return false; }
+  if (c.io.send(c.io.ctx, buf, len)) { if (c.io.release) c.io.release(c.io.ctx, buf); return false; }
   c.athdiagActive = true;
   c.athdiagDone = false;
   c.athdiagTxn = c.transaction;

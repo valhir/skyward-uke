@@ -525,13 +525,17 @@ constexpr uint32_t kCmdDbMagic = 0x0c0330db;
 // get where and how long (0 when it has none or it would lie outside the copy).
 inline int cmdDbEntry(const uint8_t *db, uint64_t bytes, const char *name, uint32_t *address, uint64_t *aux, uint32_t *auxBytes)
 {
+  if (!db || !name || !address) return -3;
   auto u16 = [db](uint64_t at) { return uint32_t(db[at] | db[at + 1] << 8); };
   auto u32 = [&u16](uint64_t at) { return u16(at) | u16(at + 2) << 16; };
   if (aux) *aux = 0;
   if (auxBytes) *auxBytes = 0;
   if (bytes < 144 || u32(4) != kCmdDbMagic) return -1;
   char id[8] = {0};
-  for (unsigned i = 0; i < 8 && name[i]; ++i) id[i] = name[i];
+  unsigned nameBytes = 0;
+  while (nameBytes < 9 && name[nameBytes]) ++nameBytes;
+  if (nameBytes > 8) return -3;
+  for (unsigned i = 0; i < nameBytes; ++i) id[i] = name[i];
   for (unsigned sl = 0; sl < 8; ++sl) {
     const uint64_t slave = 8 + 16 * sl;
     if (!u16(slave)) break;
