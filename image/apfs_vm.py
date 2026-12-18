@@ -156,9 +156,12 @@ def initramfs(tools, script, path):
     for directory in ('bin', 'dev', 'proc', 'sys', 'tmp', 'm', 'usr/bin'):
         (root / directory).mkdir(parents=True, exist_ok=True)
     busybox = shutil.which('busybox')
-    if not busybox or 'statically linked' not in subprocess.check_output(['file', '-L', busybox], text=True):
+    if not busybox or not any(marker in subprocess.check_output(['file', '-L', busybox], text=True) for marker in ('statically linked', 'static-pie linked')):
         raise Failed('a static busybox is needed (Debian/Ubuntu: busybox-static)')
     shutil.copy2(busybox, root / 'bin/busybox')
+    tar = shutil.which('tar')
+    if not tar: raise Failed('GNU tar is required')
+    shutil.copy2(tar, root / 'usr/bin/tar')
     for binary in _binaries():
         target = root / str(binary).lstrip('/')
         target.parent.mkdir(parents=True, exist_ok=True)

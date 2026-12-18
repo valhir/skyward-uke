@@ -13,7 +13,8 @@ MIB = 1 << 20
 
 def assemble(os_image, systemos, outdir):
     lock = Path(__file__).resolve().parents[1] / 'pins/apple.lock.toml'
-    pin, = (m for m in tomllib.loads(lock.read_text())['member'] if m['component'] == 'OS')
+    version = tomllib.loads((lock.parent / 'kernel-build.lock.toml').read_text())['desktop_collection']['build']
+    pin, = (m for m in tomllib.loads(lock.read_text())['member'] if m['component'] == 'OS' and m['source'] == version)
     entries = []
     cursor = MIB
     header = bytearray(4096)
