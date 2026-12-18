@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="/Users/yujiale/xiaomipad7pro-macos"
+REPO="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 INPUTS="${MUYU_INPUTS:-$HOME/muyu-inputs}"
 OUTPUT="${MUYU_BUILD:-$HOME/muyu-build}"
 RECIPE="${MUYU_RECIPE:-$INPUTS/muyu-desktop-recipe.toml}"
