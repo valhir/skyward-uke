@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 namespace pianousb {
+constexpr const char *kDomainFsrFunction = "piano-usb-domain-fsr";
 constexpr const char *kDomainFunction="piano-usb-domain";
 enum class DomainState:uint32_t { cold, preparing, ready, failed, held };
 struct DomainOwner {
