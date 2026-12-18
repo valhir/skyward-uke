@@ -96,7 +96,7 @@ for mode in 0 9; do
     --data-seed "$metal/scratch-data-nmv2-ram.img" \
     --trust-cache "$metal/apple-gpu-nmv2.trustcache" \
     --boot-arg data-persist=0 --boot-arg "sheng-gpu-power=$mode" \
-    --boot-arg sheng-gpu-dcvs=1 --boot-arg muyu-gpu-metal=2 \
+    --boot-arg sheng-gpu-dcvs=1 \
     --boot-arg muyu-cpufreq=80 --boot-arg muyu-cpufreq-mid=70 \
     --boot-arg muyu-cpufreq-prime=72 --boot-arg muyu-cpufreq-idle=15 \
     --boot-arg muyu-thermal-off=0 --boot-arg muyu-bus-dcvs=1 \

@@ -3,7 +3,8 @@
 
 ## 常用构建与镜像入口
 
-- `build`：项目构建入口。
+- `build`：项目构建入口。设置 `MUYU_COMPILE_CACHE_ROOT` 可将容器的编译缓存放到该目录下的 `compile-cache/`，默认使用 `--inputs` 目录。此选项只影响编译缓存，缺失的构建输入仍需提前备齐。
+- `k27/`、`k273/`：驱动胶水、默认 kext 描述符、显示 ABI 检查、KC 链接补丁及 ADT 生成器。各目录的 `ORIGIN.toml` 记录上游路径；`k27/patches/k273-kc/` 中的补丁在 builder 临时副本中生成 `kc-build273-piano.py`。
 - `build-native-metal-v2.py`：构建 Native Metal v2 用户态组件。
 - `build-muyu-volumes.sh`：板级系统卷构建。
 - `boot-build-kc.py`、`boot-stage-darwin.py`：内核集合构建与启动阶段辅助。

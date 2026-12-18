@@ -27,7 +27,7 @@ for run in thermal-0 thermal-9 desktop video; do
     --data-seed "$metal/scratch-data-nmv2-ram.img" \
     --trust-cache "$metal/apple-gpu-nmv2.trustcache" \
     --boot-arg data-persist=0 --boot-arg piano-nvram-log=0 \
-    --boot-arg "sheng-gpu-power=$gpu" --boot-arg muyu-gpu-metal=2 \
+    --boot-arg "sheng-gpu-power=$gpu" \
     --boot-arg muyu-cpufreq=80 --boot-arg muyu-cpufreq-mid=70 \
     --boot-arg muyu-cpufreq-prime=72 --boot-arg muyu-cpufreq-idle=15 \
     --boot-arg muyu-thermal-off=0 --boot-arg muyu-thermal-shutdown=0 \

@@ -6,6 +6,7 @@
 - [项目首页与当前概览](../README.md)
 - [移植证据台账](../porting.toml)：按子系统记录硬件事实、来源和验证等级。
 - [升级与演进计划](UPGRADE-PLAN.md)：对照 `UniXNU-sheng` 与 `UniXNU-xiaomipad8pro` 的分阶段改进路线（Phase A–D）。
+- [收官纯 RAM 验证清单](RAM-CLOSEOUT.md)：无持久写入、无调试日志的纯 RAM 验收矩阵（温控、图形、视频与 Wi-Fi）。
 - [早期调研与路线规划（归档）](archive/RESEARCH-PHASE0.md)：背景资料；阶段计划已落后于当前实现。
 
 ## GPU / 图形
@@ -28,6 +29,13 @@
 - [Wi-Fi](../drivers/soc/wifi/PianoWifi/README.md)
 - [蓝牙](../drivers/soc/bluetooth/README.md)
 - [电源](../drivers/soc/power/README.md)
+- [温控（MuyuThermal）](../drivers/soc/thermal/README.md)
+- [显示与 DPU](../drivers/soc/display/README.md)
+- [视频硬解（PianoVideo）](../drivers/soc/video/PianoVideo/README.md)
+- [USB Host / DWC3](../drivers/soc/usb/host/README.md)
+- [ADSP（MuyuAdspCore）](../drivers/soc/adsp/README.md)
+- [UFS（NativeUfs）](../drivers/soc/ufs/README.md)
+- [电源策略（PianoPolicy）](../drivers/common/policy/README.md)
 - [音频](../drivers/board/muyu/audio/README.md)
 - [触控](../drivers/board/muyu/touch/README.md)
 - [背光](../drivers/board/muyu/backlight/README.md)

@@ -2614,14 +2614,19 @@ sources = [
   "boards/muyu/board.toml",
   "drivers/soc/usb/host/README.md",
   "drivers/soc/usb/host/PianoDwc3/PianoUsbHw.h",
+  "drivers/soc/usb/host/PianoDwc3/PianoDwc3.cpp",
+  "drivers/soc/usb/host/PianoDwc3/DeviceLease.h",
+  "drivers/soc/usb/host/PianoDwc3/UsbHandoff.h",
+  "drivers/soc/usb/host/PianoDwc3/UsbDomain.h",
+  "drivers/soc/usb/host/PianoDwc3/tests/run-host-tests.sh",
   "drivers/soc/usb/host/PianoUsbHost/UsbHostHw.h",
   "drivers/soc/usb/host/PianoUsbHost/StandalonePolicy.h",
   "drivers/soc/usb/host/PianoUsbHost/SmmuIdentity.h",
   "drivers/soc/usb/host/PianoUsbHost/NubInterrupt.h",
   "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
   "drivers/soc/usb/host/PianoXhciHost/PianoXhciHost.cpp",
-  "drivers/soc/usb/host/adsp/PmicGlinkUcsi.h",
-  "drivers/soc/usb/host/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/power/PmicGlinkUcsi.h",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
   "drivers/soc/usb/host/common/PianoIrq.h",
   "drivers/soc/usb/host/tests/run-host-tests.sh",
 ]
@@ -2636,9 +2641,12 @@ findings = [
   "Stage 3-5b standalone SMMU & ADSP PMIC GLINK / UCSI resolution: implemented standalone smmuSetup(2) under MUYU_USBHOST_STANDALONE=1 using Sm8750AppsSmmuGuard to take over SID 0x40 (slot 3 / bank 69 / ASID 69, 36-bit S1 WB identity map covering 11508 MiB / 26 runs / 30 pages, fsr=00000400, 0 faults). Stage 4 bisect proved direct EE0 SPMI writes to SCHG_TYPE_C@2b00 (MODE_CFG) trigger a hard reset because ADSP pmic_glink owns PM7550BA Type-C policy; kept piano-usbhost-drp=0 and brought up standalone ADSP + PMIC_RTR_ADSP_APPS GLINK + UCSI v1.10 / PAN (247 ms ready, automatically sourcing Type-C 1.5 A VBUS on UFP attach and syncing QMP DP_COM_TYPEC_CTRL CC1/CC2 lane polarity).",
   "2026-12-14 Stage 5d2-6 device-verified multi-interrupter fix & enumeration on 117cdd7a (usb-stage6-ir12-fix, archived ~/muyu-private-dump/usb-stage6-{nvram,usb}.log): Stage 5d2 NVRAM logs proved AppleUSBXHCI submits normal Control/Bulk/Interrupt transfers on interrupter 1 (ir1 / ioInterrupt) while PianoUsbHostNub previously only exposed ir0 (SPI 133); extended PianoUsbHostNub and NubInterrupt.h to expose sources 0/1/2 with piano-usbhost-ir12 polling (IMAN.IP / ERDP.EHB). Stage 6 verified 0 panics, 0 DriverKit crashes, 0 SMMU bank 69 faults, and 9029+ ir1 completions across 4 consecutive hot-plug cycles: SanDisk 3.2Gen1 USB 3.0 U-disk (0781:55a9, enumerated and mounted as disk6s1 via IOUSBMassStorageDriver + FSKit with reads/writes on both CC2 reverse and CC1 normal) and Rapoo USB 2.0 mouse (24ae:1462, bound by kernel IOUSBHostHIDDevice and DriverKit AppleUserUSBHostHIDDevice -> IOHIDEventDriver).",
   "Post-Stage-6 wrap-up, code review & restriction removal: defaulted piano-usbhost=6 (opt-out via piano-usbhost=0), piano-usbhost-delay=3, piano-usbhost-probe=0, and piano-usbhost-adsp=2 on standalone builds, while gating verbose xHCI ring/tree dumps behind piano-usbhost-diag=1; hardened smmuSetup(2) with host+device pre-SMMU quiesce (quiesceDwc3ForSmmu), safe failure page-table release, parameterized IdentityPlan.stream, fault deduplication, and kMaxPages=128 with overflow warning; hardened nubIr12Poll with dedicated persistent rtRegion, 3-tier microsecond polling (200 us active I/O via waitForUs / 1 ms connected idle / 20 ms unplugged idle + 500 ms plug hot-window + 64-delivery burst cap), expanded PianoUsbHostStackA2 IOHIDEventDriver fallback usages (Joystick/Gamepad/Multi-Axis/Digitizer/Pen/Touch), deterministic kHaltRestartAction shutdown (xhciStop before repeater/ADSP restore), interruptible startup delay, trapped-MMIO ldr/str in MuyuAdspGlink.cpp, IOMallocType NULL checks in MuyuAdspFirmware.c, and .clang-format cleanup. Passed drivers/soc/usb/host/tests/run-host-tests.sh (11 C++ ASan/UBSan tests + xhci-abi.py self-test) and persistent KC rebuild.",
+  "2026-12-18 Stage 4 host-side work: added an independently linked PianoDwc3 descriptor and warm device-mode CDC gadget using the pinned SID 0x40 identity S1 mapping; the shared handoff contract permits PianoUsbHost access only after a confirmed parked state and requires the original service to reclaim device mode. Added ASan/UBSan gadget and handoff tests. Renamed NATIVE_UFS_SM8750 to NATIVE_UFS_SM8635 and generated ErhaiUsbHostBoard.h to MuyuUsbHostBoard.h. No Stage 4 real-device role transition has been run; host coverage does not establish electrical/device enumeration behavior.",
+  "2026-12-18 USB follow-up: MuyuPower remains the sole PMIC GLINK/UCSI owner; added an opt-in, read-only connector-status refresh for the level-4 role manager with a sequence/timestamped snapshot. Added offline tests for status refresh and monitor enable/disable. `bash tools/test-host.sh --all`, USB Host and PianoDwc3 suites, `python3 tools/check-porting.py`, `python3 tools/privacy-scan.py --staged`, full collection build, and local boot/RAM image packaging passed. Collection reports 100 entries, 409 private segments, and 76 symbol tables checked. `boot.img` SHA-256 `a5c212c73a491433cab7a7940f00e8ca846f3a6e407511b4ac1a4583ebe5f5a5`; RAM image SHA-256 `2b20c10b1b83e5092e28b85fdeaa50db7bc3eca768ff75eafb2cc57c0b473fdf`. No images were booted on hardware in this pass. The DWC3 service currently enables ACM only. Real-device handoff/CDC enumeration, Type-C Hub PD concurrency, and USB isochronous ir2 remain unverified; default Host behavior remains unchanged and handoff remains opt-in.",
+  "2026-12-18 Device-mode baseline on 117cdd7a. RAM image SHA-256 9bacd32ffb8b5c16dc2085f8fdfb627842e92257e95f7079a588758e908db98b booted twice via fastboot boot. On each boot the Mac enumerated CDC ACM 1209:0001 at 480 Mbit/s. All 64 binary echo checks passed (22272 bytes each way). A cable reconnect during the second boot produced a new USB registry entry and another 64 successful echoes. This does not verify role switching or Bank 69 fault status.",
 ]
 next_action = [
-  "Optional post-wrap-up peripheral coverage: verify Type-C Hub / PD dock simultaneous power-sink + multi-device enumeration and USB Isochronous (ir2, e.g. USB audio/camera) on real hardware when peripherals are available.",
+  "On device 117cdd7a, verify a single controlled `piano-usbhost=4 piano-usbhost-handoff=6 piano-usb=2 piano-usb-handoff=1 piano-usb-smmu=2` host/device transition with SMMU fault and panic logs monitored. Keep the normal `piano-usbhost=6` configuration until this passes. Then test a PD hub with multiple devices and USB audio/camera isochronous ir2 traffic when those peripherals are available. NCM is opt-in with piano-usb-net=1 and still requires device validation.",
 ]
 
 [[area]]
@@ -2682,9 +2690,12 @@ sources = [
   "drivers/soc/power/MuyuPowerValues.h",
   "drivers/soc/power/MuyuChargePolicy.h",
   "drivers/soc/power/MuyuBattmgrClient.h",
+  "drivers/soc/power/MuyuPower.cpp",
+  "drivers/soc/power/MuyuPower.json",
+  "drivers/soc/adsp/MuyuAdspCore.json",
   "drivers/soc/power/MuyuPowerSource.cpp",
-  "drivers/soc/usb/host/adsp/PmicGlinkUcsi.h",
-  "drivers/soc/usb/host/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/power/PmicGlinkUcsi.h",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
   "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
   "drivers/soc/power/tests/run-host-tests.sh",
 ]
@@ -2706,7 +2717,7 @@ next_action = [
 [[area]]
 id = "audio_speakers_sm8635"
 name = "Built-in Quad Speakers & Dual Microphones (4x AW88261 + WCD9395 + SoundWire v2 + AudioReach Core Audio Full-Duplex) for SM8635"
-status = "device-verified"
+status = "host-verified"
 sources = [
   "~/muyu-private-dump/os4040/live-fdt.dts",
   "~/muyu-private-dump/os4040/firmware/aw882xx_acf.bin",
@@ -2731,12 +2742,16 @@ sources = [
   "drivers/board/muyu/audio/reach/PianoAudioReach.c",
   "drivers/board/muyu/audio/reach/PcmDma.cpp",
   "drivers/board/muyu/audio/tests/run-host-tests.sh",
-  "drivers/soc/usb/host/adsp/MuyuPlayback.inc",
-  "drivers/soc/usb/host/adsp/MuyuCapture.inc",
-  "drivers/soc/usb/host/adsp/MuyuAdspGlink.cpp",
-  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp",
+  "drivers/board/muyu/audio/backend/MuyuPlayback.inc",
+  "drivers/board/muyu/audio/backend/MuyuCapture.inc",
+  "drivers/soc/adsp/MuyuAdspGlink.cpp",
+  "drivers/soc/adsp/AudioChannel.h",
+  "drivers/board/muyu/audio/backend/MuyuAudioBackend.cpp",
+  "drivers/board/muyu/audio/backend/MuyuAudioBackend.json",
+  "drivers/board/muyu/audio/tests/audio_binding.cpp",
 ]
 findings = [
+  "Stage 3 splits MuyuAudioBackend from USB and ADSP core. Device observations below predate this split. Host comparison matched 40,804 combinations of volume, balance, mute and L/R swap against Stage 2.",
   "Verified SM8635 (muyu) quad-speaker hardware contract from live-fdt.dts, stock OS4.0.4.0 aw882xx_acf.bin (SHA-256 3a30a303...), and gpr_send_pkt ftrace: 4x AW88261 amps (DEVID 0x2113) on bit-banged TLMM GPIO44/45 (0x34..0x37, resets GPIO30/149/123/124 with GPIO149 eGPIO bit 12), LPI6..9 pinmux (0x06e86000), apps-smmu SIDs {0x1001, 0x1081, 0x1061} (bank 67 -> IOVA 0x10000000), adsp_apps GLINK GPR, and LPAIF_VA DAI (lpaif_type=3, intf_idx=0, sync_mode=0, data_delay=1, 48 kHz 4-slot 32-bit TDM).",
   "Implemented standalone audio pipeline across PianoUsbHost (MuyuAdspGlink.cpp / MuyuPlayback.inc / MuyuCapture.inc / PcmDma.cpp / PlaybackAmps.h / capture/) and independent frontend kext com.unixnu.driver.MuyuAudioOutput (MuyuAudioOutput.cpp + PianoAudioDevice.cpp publishing IOAudio2Device UID 'Speaker' and 'Mic').",
   "Device-verified silent2, tone1, coreaudio1/2, interactive1 (21,534 continuous periods / 0 errors), and slottest2 (correct landscape L={0,2}, R={1,3} slot routing).",
@@ -2746,6 +2761,7 @@ findings = [
   "Host tests (drivers/board/muyu/audio/tests/run-host-tests.sh, C11 + C++20 ASan/UBSan) and XNU 27.3 persistent KC build (0 audio warnings) all passed.",
 ]
 next_action = [
+  "Verify MuyuAudioBackend with USB host off, including stereo routing, volume and simultaneous dual-mic recording.",
   "Optional post-wrap-up polish: verify stereo balance slider and sleep/wake resume in desktop UI, and add runtime AW88261 IV monitor/profile 6/10 support if desired.",
 ]
 
@@ -2857,6 +2873,7 @@ sources = [
   "drivers/soc/video/PianoVideo/VideoRpmh.h",
   "drivers/soc/video/PianoVideo/VideoSmmu.h",
   "drivers/soc/video/PianoVideo/VideoHfi.h",
+  "drivers/soc/video/PianoVideo/VideoStreamState.h",
   "drivers/soc/video/PianoVideo/VideoBuffers.h",
   "drivers/soc/video/PianoVideo/VideoGeometry.h",
   "drivers/soc/video/PianoVideo/VideoArena.h",
@@ -2872,11 +2889,13 @@ sources = [
   "drivers/soc/video/PianoVideo/PianoVideo.cpp",
   "drivers/soc/video/PianoVideo/vt/PianoVideoCodec.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoAVC.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoAV1.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoHEVC.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoHevcRandomAccess.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoCadence.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoVP9.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoVTContract.h",
+  "drivers/soc/video/PianoVideo/vt/PianoVideoVTSurface.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoNative.h",
   "drivers/soc/video/PianoVideo/vt/PianoVideoVTParavirt.cpp",
   "drivers/soc/video/PianoVideo/vt/PianoVideoVTHost.cpp",
@@ -2885,6 +2904,7 @@ sources = [
   "drivers/soc/video/PianoVideo/tests/upgrade_4k_host.cpp",
   "drivers/soc/video/PianoVideo/tests/vt_contract_host.cpp",
   "drivers/soc/video/PianoVideo/tests/vt_4k60_host.cpp",
+  "drivers/soc/video/PianoVideo/tests/multisession_host.cpp",
   "tools/build-support/drivers.py",
   "tools/build-support/collection.py",
 ]
@@ -2903,7 +2923,11 @@ findings = [
   "2026-12-17 4K60/VT-upgrade L4+L5+VT-RAM device-verified on 117cdd7a (volatile fastboot boot only, data-persist=2 data-store-flatten=0, KC 7e3e0fc3...): L4 (boot-video-4k60-l4.img 030c93bd..., nvram-4k60-l4.log 402,082 B SHA-256 602545e9..., 0 panics) attached SPI 174 (INTID 206, attach=ok rc=0 readback=0000a003 router=0, no storm fallback), V3 first-HFI PASS (handshake 1,166,502 us), collapse/resume 2/2 (3 collapses), teardown 0 dma-held 0 watchdog 0 fsr 00000000; L5 (boot-video-4k60-l5.img 0ae91085..., nvram-4k60-l5.log 438,568 B SHA-256 5475f7c3..., 0 panics) ran IRQ-driven HFI (cmd-consumed 113 doorbells 3, SPI 174 attach=ok), mapped 58 MiB / 14,432 arena pages, decoded all 4 golden NV12 fixtures (avc-baseline-320x240 N=9, avc-high-640x360 N=18, hevc-main-320x240 N=5, av1-main-320x240 N=11), V4 outcome first-error 0 stage 0 decoded 4 checksum PASS close 0 teardown 0 dma-held 0 watchdog 0 fault-bits 00000000; VT-RAM (boot-video-4k60-vt-ram.img a12946c5..., nvram-4k60-vt.log 305,243 B SHA-256 b5f50998..., 0 panics) published AppleVideoToolboxParavirtualizationDriver/UserClient cleanly (vt attach: piano-video-vt=1 result=0, V6 bounded AVC streaming ready level 6) with piano-video-irq=1 piano-video-direct=1 piano-video-hevc10=1 piano-video-vp9=0.",
   "2026-12-17 Live VT diagnostic & full codec adversarial audit fixes: first live desktop session (macos_nvram SHA-256 36d5c70d..., DBGC 1,048,564 B, 0 panics) confirmed SPI 174 IRQ, 533 MHz OPP5 on 4K, Scratch0 reclaim, and ZC Direct on 480x852, while exposing (1) NV12_UBWC DPB UV 16- vs 32-row alignment causing fsr 0x402 @0x823f8400/0x8239d400 on 852x480 & 480x852, (2) 4K frame-0 DoNotOutputFrame fallback hitting 288 MiB cap (-15), and (3) macOS 852x480 allocSize (651,008 B) < page-rounded memLen (651,264 B) false ZC rejection. Fixed all 3 plus portrait/DCI 4K pixel-area bounds (<=4096 edge, <=4096*2176 area), 448/512 MiB budget with >=2x RAW headroom, rate-limited -16 busy logs, 6 MiB MaxAu, multi-SPS/PPS avcC + Filler Data, HEVC 2/4-byte lengthSize / SPS-authoritative level / Dolby Vision NAL 62, RealTime dset, commit-on-success hevcRa, and encoder 420f / 160 Mbps / real hvcC PTL level / SPI 174 IRQ wait / 250 ms encTeardown. All 11 ASan/UBSan host suites (run-host-tests.sh) and persistent KC build (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 3ffe61c48ab9e972fb077278c8d5b7693ba9040f95dee6d5e8e7dce686e49eb2, PianoVideo 10 objects, com.unixnu.driver.PianoVideo linked 1107 pointers, 0 problem slots) passed; repacked volatile RAM boot images (l4 73ff9ced..., l5 76ab6f31..., vt-ram 54f1d623..., vt-live 5148fb07...).",
   "2026-12-17 Live 117cdd7a hardware capability audit & AVC/HEVC 8K30 decode unlock: verified via adb (dumpsys media.player + /vendor/etc/media_codecs_muyu.xml on SM8635 OS4.0.4.0) that stock muyu exposes c2.qti.avc.decoder (Level 6) & c2.qti.hevc.decoder (Main/Main10 High 6) up to 7680x4320@30 (size 96x96..7680x7680, block-count <=138240, 160 Mbps), while c2.qti.av1.decoder (Main8/Main10 L5.1), c2.qti.vp9.decoder (2HDR L5.1), and avc/hevc encoders remain 4K (<=4096). Unlocked AVC/HEVC 8K30 decode across VideoBuffers.h (maxArenaBytes=1280 MiB, 8K binBytesFor ~98.9 MiB, 12 MiB bitstream input, activeRows<=7680), VideoGeometry.h & VideoDecodeControls.h (1088 MiB 8K Direct / 1280 MiB 8K Hard cap with >=2x RAW headroom, AVC/HEVC 7680x4320 / 138240*256 area while keeping AV1/VP9/encode at 4K), VideoSmmu.h & VideoArena.h & VideoMixedArena.h (non-overlapping dual-window 8K ZC IOVA 0x28000000..0x7f800000 + 0xd2000000..0xde800000 at 100 MiB/slot, L1[2]->L1[3] arena crossing 0xc0000000 up to 0xd0400000, CP/UC overlap rejection in rewriteL3Leaves/restoreL3Leaves), vt/* (12 MiB MaxAu, 16 MiB kMaxMessageBytes, 128 MiB kMaxSurfaceBytes, codec-aware vtcontract::format, 8K30 FrameClock 33333 us default), and PianoVideo.cpp (8K ZC stride/table routing + 64K uniquePages spare headroom). All 11 ASan/UBSan host suites (run-host-tests.sh), persistent KC rebuild (../muyu-build/video-bringup/kernelcollection-persistent.bin SHA-256 982e7b079c0cec63c37a1689496207969d42493e5ece2fa35a0a9016aaa3c94d, 112,820,224 B, PianoVideo 10 objects, 95 entries / 389 private segments), and volatile RAM boot images (l4 c458da6a..., l5 f6ea1470..., vt-ram 2a71074e..., vt-live 7eecd5cd...) passed.",
+  "2026-12-18 P0 VT compatibility, ZC prefetch & diagnostic fixes (from live nvram-eval-ordered.log SHA-256 31218f68..., where 4K AV1 decoded 1441+ frames @14.48ms while HEVC Main10 hit 4,604 consecutive -12909 dfrm rejects and DBGC wrapped): implemented deferred synchronous dfrm FlagReply on Demt ACK (8 s deadline + cancel/teardown sweep in VideoStreamState.h & vt/PianoVideoVTHost.cpp) and completionInfo() helper in vt/PianoVideoVTContract.h; relaxed ,dfl high bits / ,fop frame options / optional ssiz & stia in inputRequest(); added structured rate-limited (<=16 + powers of 2) dfrm/send-event reject logging in VTHost/VTParavirt; extended frame-0 ZcAuto prefetch wait to 20 ms with !zcMode releaseOutput() guard in VideoSession.h; added adaptive FrameClock interval seeding without explicit fps/duration (vt/PianoVideoCadence.h) and clamped overflow p95BucketUpperUs() in VideoTiming.h; updated tests/run-host-tests.sh QcomMdt path to drivers/soc/adsp. All 11 ASan/UBSan -Werror host suites (including sync dfrm/fop/missing-atoms/4K30 cadence/p95 overflow coverage), persistent KC (../muyu-build/video-bringup/kernelcollection-persistent.bin 112,820,224 B SHA-256 2628af229ee4e664ec7e4c8798edfba2e9fcc0932a9bf38560bd5b5e6792e57e, PianoVideo 10 objects, 98 entries / 401 private segments), and isolated data-persist=2 volatile RAM boot images (l4 b1052ff6c4a5f39e4046eebb9bd177e24f19b2d9771cb8e9494cb5919c7ad580, l5 6e64132509e6ed7c51836b3f271bd5fb4ca21f0f82b001d5d92eba45144d5131, vt-ram f3bb0ed940aa0d602f923dfbe28eaa9bf9975fe5598dabb06866b2f1af64e163, vt-live 8441a5cda6bd6298bfb830a88b3bc29eb80fe40c293a6525831bf6b05b439443) passed.",
+  "2026-12-18 Multi-session V3 budget scheduler + AV1 Main10 P010 + VP9 Profile 0/2 + IOSurface zero-leak upgrade (informed by UniXNU/QcomIris & UniXNU-xiaomipad8pro 874365c1/aa16d12a/755ac7c9/2fa5c854/d09c35cb/d55b1859/08af603e/4c5915eb): upgraded single-session VTHost/PianoVideo owner to shared V3 PAS 9 / SMMU / HFI core (up to 4 decoders with independent sessionId via ResponseDispatcher, non-overlapping Arena slices in 1280 MiB pool and low ZC windows [0x28000000, 0x7f800000), 13.5 Mpx pixel & 896 MiB wired caps admitting 1x4K+2x1080p or 4x1080p while rejecting dual-4K & over-budget sessions immediately at dsta with -12910 for SW fallback, >=500 ms idle-drained LRU victim eviction, 8K/encode mutual exclusion); unlocked AV1 Main10 (high_bitdepth=1 with seqHdr bitDepth cross-check, irisTp10Width/irisTp10WidestWidth DPB/Partial sizing for dynamic width, PersistBytes=1865728, exact COMV, 0x03000190 HFI_PROP_UBWC_STRIDE_SCANLINE, 0x03000101 P010=3, 0x03000104 pixel stride, 0x0300010a decoderStage 1/2, 0x0300010b=2, piano-video-av110=1 default); aligned VP9 Profile 0/2 (kInputBytesVp9=14155776, PersistBytes=9268992, 2 scratch Bin+Line, no 0x03000155, WebKit L1.0->L5.1 UHD, superframe & 1-byte show_existing_frame, piano-video-vp9=0 default until live verification); hardened IOSurface/ZC teardown ordering (piano_video_native_close before closeSurface, stale duplicate-ID eviction, busy ZC skip, encWorker cleanup ordering, vtsurface::LruCache<16> zero-balance accounting). Preserved SM8635 cliffs constants and muyu 3 high-RAM holes. All 12 ASan/UBSan -Werror host suites (including expanded vt_4k60_host & multisession_host), persistent KC rebuild (../muyu-build/video-bringup/kernelcollection-persistent.bin 112,771,072 B SHA-256 304ddced9a3a84c687549dae37a7babdd0eaea257bf909eba89cb12b980ce03f, com.unixnu.driver.PianoVideo linked 1107 pointers, 100 entries / 409 private segments), and 5 data-persist=2 volatile RAM boot images (l4 3f408e257c68b0c6b70c3534f0a48dcfc1954e802144a4941a76386bbdb48602, l5 08a49ea351bfeb78637e7936fe8ca9e73451b9b78c53a98cd49a66fac05c2624, vt-ram 87a76373c6631f2b879deda172fa9283951096712c666c4fc0aea6ba39d59957, vt-live 6e3e1da4c954b2b55b26a85f6a6ed21cc952ff36a30e162d19fd3607ce46411c, vt-vp9 195d312db6c17552a97997e1a376e3f4669d05747cf2f4780fe1d9cb89946903) passed.",
+  "2026-12-18 host regression fix: VT idle-drain polling previously reset lastActivityUs every ~10 ms, preventing the 500 ms LRU threshold from ever being reached. SessionScheduler::touch now preserves the beginning of a drained idle interval, resets its age on activity, and has exact threshold/repeated-poll/wake regression coverage; PianoVideo ASan/UBSan host tests pass. The 117cdd7a live confirmation remains pending. ",
 ]
 next_action = [
-  "Use docs/RAM-CLOSEOUT.md with fresh data-persist=0 and piano-nvram-log=0 for interactive AVC/HEVC Main10 4K60, Seek/Cancel and VP9 fallback. Keep 852x480/480x852 ZC (fsr 0x402), 8K30 and hardware encode as separate follow-ups.",
+  "Boot ../muyu-build/video-bringup/boot-video-4k60-vt-live.img (174,841,856 B, SHA-256 6e3e1da4c954b2b55b26a85f6a6ed21cc952ff36a30e162d19fd3607ce46411c, data-persist=2 data-store-flatten=0) via volatile fastboot boot to verify multi-session concurrency (1x4K + 1080p, dual-4K -12910 SW fallback, >=500 ms LRU eviction), AV1 Main10 P010 4K60, HEVC Main10 sync dfrm, and zero IOSurface/ZC refcount leaks during rapid seek/open-close.",
+  "Boot ../muyu-build/video-bringup/boot-video-4k60-vt-vp9.img (174,841,856 B, SHA-256 195d312db6c17552a97997e1a376e3f4669d05747cf2f4780fe1d9cb89946903, piano-video-vp9=1, data-persist=2 data-store-flatten=0) to verify VP9 Profile 0 (8-bit) & Profile 2 (10-bit HDR) WebM/YouTube & MP4 playback with 0 SMMU faults / 0 frame drops before flipping Vp9Mode default to EnabledBringup.",
 ]

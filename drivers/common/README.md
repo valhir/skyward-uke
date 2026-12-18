@@ -5,7 +5,7 @@
 
 | 目录 | 内容与使用边界 |
 |---|---|
-| [`block-io/`](block-io/) | `BlockIOQueue.h` 提供带并发和完成派发策略的块 I/O 队列，`BlockBarrier.h` 定义有序屏障，`DiskIdentity.h` 提供磁盘身份辅助。NativeRamBlock 与 NativeUfs 共用队列/身份代码；设备具体策略仍留在各自驱动中。主机并发测试入口为 `tests/run-host-tests.sh`。 |
+| [`block-io/`](block-io/) | `BlockIOQueue.h` 提供带并发和完成派发策略的块 I/O 队列，`BlockBarrier.h` 定义有序屏障，`DiskIdentity.h` 提供磁盘身份辅助。NativeRamBlock 与 NativeUfs 共用队列/身份代码；设备具体策略仍留在各自驱动中。主机并发测试入口为 [block-io/tests/run-host-tests.sh](block-io/tests/run-host-tests.sh)。 |
 | [`crypto/`](crypto/) | SoftwareAES 的实现、ABI 和上游来源记录；来源及许可证见 `ORIGIN.toml`、`LICENSE` 与相邻许可文件。 |
 | [`include/`](include/) | 跨驱动共享稳定契约与通信协议头文件（`PianoSpmi.h`、`PianoFirmware.h`、`PianoScmLock.h`、`PianoMmVotes.h`、`PianoPowerContract.h`、`PianoAdspContract.h`、`PianoUsbcContract.h`、`PianoDiskIdentity.h`、`PianoPerfInput.h`、`PianoDisplayFollow.h`、`PianoGpuQualificationDisplay.h`、`MuyuGpuUbwc.h`）。 |
 | [`log/`](log/) | `LogLine.h` 的轻量日志行格式化基础代码；当前测试源码在 `tests/`，未设独立运行器。 |

@@ -12,7 +12,7 @@
 
 ## 操作入口
 
-- 主机测试入口与覆盖说明：[`tools/README.md`](../../tools/README.md)；`tools/test-host.sh` 只列出统一运行器，不执行测试。
+- 主机测试入口与覆盖说明：[`tools/README.md`](../../tools/README.md)；`tools/test-host.sh --list` 列出全部测试项，`--all` 执行全套主机测试（含 `PianoWifi/tests/*_host.cpp`）。
 - 驱动流程和验证依据：[Wi-Fi 流程历史](WIFI-MUYU-FLOW-HISTORY.md)。
 - RXDMA 研究章节：[RXDMA 索引](WIFI-QWZ-RXDMA.md)。
 - 日用 WPA2 构建归档：`../muyu-build/boot87-daily-wifi/`（离线构建，未因此授权刷机）。
