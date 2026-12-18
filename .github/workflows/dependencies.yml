@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: dependency health
+on:
+  schedule:
+    - cron: '17 5 1 * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tools/check-pins.py
+      - name: Check public commit availability and report HEAD drift
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tomllib
+          from pathlib import Path
+          pins = [('kernel','xnu'), ('kernel-build','builder'), ('native-metal-v2','nativemetal')]
+          failures = []
+          for lock, key in pins:
+              pin = tomllib.loads(Path(f'pins/{lock}.lock.toml').read_text())[key]
+              repo = pin['url'].removesuffix('.git').removeprefix('https://github.com/')
+              if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+                  raise ValueError(key)
+              for ref in (pin['commit'], 'HEAD'):
+                  response = subprocess.run(['curl', '-fsS', '--retry', '2', '--max-time', '20',
+                      '-H', 'Accept: application/vnd.github.sha',
+                      f'https://api.github.com/repos/{repo}/commits/{ref}'], capture_output=True, text=True)
+                  sha = response.stdout.strip()
+                  if response.returncode or not re.fullmatch('[a-f0-9]{40}', sha) or (ref != 'HEAD' and sha != ref):
+                      failures.append((key, ref))
+                  elif ref == 'HEAD':
+                      print(key, 'pinned', pin['commit'], 'current HEAD', sha, 'drift', sha != pin['commit'])
+          if failures:
+              raise SystemExit(f'public commit checks failed: {failures}')
+          PY

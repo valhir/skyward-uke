@@ -1,0 +1,60 @@
+Component license and origin index
+
+Existing file headers, license texts and attribution notices remain applicable.
+Consult each listed directory's LICENSE for the full text and exceptions.
+
+BSD-2-Clause-Patent
+  drivers/board/muyu/audio/reach
+  drivers/board/muyu/backlight
+  drivers/board/muyu/input
+  drivers/common/crypto
+  drivers/common/policy
+  drivers/common/ramblock
+  drivers/soc/bluetooth
+  drivers/soc/display/NativeGopDisplay
+  drivers/soc/usb/host/PianoDwc3
+  drivers/soc/usb/host/PianoUsbHost
+  drivers/soc/usb/host/PianoXhciHost
+  drivers/soc/video/PianoVideo/vt
+  drivers/soc/wifi/PianoWifi
+
+BSD-2-Clause-Patent with MIT exceptions identified by the component LICENSE
+  drivers/soc/adsp
+  drivers/soc/usb/host/spmi
+  drivers/soc/video/PianoVideo
+
+Apache License 2.0
+  BSD 2-Clause License
+  drivers/soc/ufs
+
+Sources recorded by component ORIGIN.toml files (BSD-2-Clause-Patent)
+  https://github.com/UniXNU/SoftwareAES
+    drivers/common/crypto
+  https://github.com/lenzhang/UniXNU-xiaomipad8pro
+    drivers/common/include, drivers/common/network, drivers/common/platform
+    drivers/soc/usb/host/PianoDwc3 and its tests
+    tools/k27, tools/k27/adt, tools/k27/kext, tools/k273
+    tools/k27/patches/k27-kc, tools/k27/patches/k273-kc
+
+MIT
+  drivers/soc/gpu/drivers/Adreno740
+  drivers/soc/gpu/kits/ArmSmmu4K
+  drivers/soc/gpu/kits/AdrenoPM4
+  drivers/soc/gpu/package (MIT files)
+  drivers/soc/gpu/macos/tests (MIT files)
+  drivers/common/include/PianoGpuQualificationDisplay.h
+
+GPL-2.0-only
+  drivers/board/muyu/audio/capture/Wcd9395.cpp
+
+BSD-3-Clause
+  drivers/board/muyu/audio/AudioGpr.h, AmpBus.h, MuyuAudio.h
+  drivers/board/muyu/audio/backend/MuyuPlayback.inc
+  drivers/board/muyu/audio/reach/MuyuReachBoard.h
+  drivers/board/muyu/audio/PlaybackAmps.h
+
+APSL-1.1
+  drivers/common/network/include (see per-file .license notices)
+
+Apache-2.0, MIT, and BSD-2-Clause-Patent components
+  drivers/board/muyu/touch (see per-file SPDX headers)

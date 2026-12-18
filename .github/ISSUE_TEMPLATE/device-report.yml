@@ -1,0 +1,16 @@
+name: Device report
+description: Report a hardware observation
+labels: [device]
+body:
+  - type: markdown
+    attributes:
+      value: Remove serial numbers, MAC addresses, IMEI, calibration data, keys, raw partitions, firmware, and full device tree dumps.
+  - type: input
+    id: model
+    attributes: {label: Model and storage variant}
+    validations: {required: true}
+  - type: textarea
+    id: observation
+    attributes: {label: Sanitized observation}
+    validations: {required: true}
+

@@ -1,0 +1,16 @@
+name: Boot report
+description: Report a boot observation
+labels: [boot]
+body:
+  - type: markdown
+    attributes:
+      value: Remove serial numbers, MAC addresses, keys, calibration data, private paths, firmware, and raw dumps.
+  - type: input
+    id: revision
+    attributes: {label: Revision or release tag}
+    validations: {required: true}
+  - type: textarea
+    id: result
+    attributes: {label: Last observed point}
+    validations: {required: true}
+
