@@ -3,9 +3,11 @@
 import argparse
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -26,16 +28,37 @@ def discover():
                 yield p
 
 
-def run(path, tmp):
+def run(path, tmp, sanitize, timeout):
+    deadline = time.monotonic() + timeout
+
+    def execute(cmd, **kwargs):
+        # A suite can spawn compilers and test binaries. Stop the entire group
+        # on timeout so no descendants keep running after the next entry starts.
+        with subprocess.Popen(cmd, start_new_session=True, **kwargs) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=deadline - time.monotonic())
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+            return stdout
+
     if path.suffix == ".py":
-        subprocess.run([sys.executable, str(path)], check=True)
+        execute([sys.executable, str(path)])
         return
     if path.suffix == ".sh":
-        subprocess.run(["bash", str(path)], check=True)
+        execute(["bash", str(path)])
         return
     src = path.parent.parent
     cmd = ([os.getenv("CC", "clang"), "-std=c11"] if path.suffix == ".c"
            else [os.getenv("CXX", "clang++"), "-std=c++20"])
+    flags = (["-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+              "-fno-sanitize-recover=all", "-g"] if sanitize else [])
+    cmd += flags
     cmd += ["-O1", "-pthread", "-I", str(src), "-I", str(ROOT / "drivers/common/include"), str(path)]
     cmd += ["-I", str(tmp)]
     if src.name == "PianoDpu":
@@ -44,22 +67,23 @@ def run(path, tmp):
         dpu_board.write_header(ROOT, tmp)
     if src.name == "PianoWifi":
         if not (tmp / "MuyuWifiBoard.h").exists():
-            subprocess.run([sys.executable, src.parent / "board-header.py",
-                            "boards/muyu/board.toml", tmp / "MuyuWifiBoard.h"], check=True)
+            execute([sys.executable, src.parent / "board-header.py",
+                     "boards/muyu/board.toml", tmp / "MuyuWifiBoard.h"])
         cmd += ["-I", str(src.parent / "include")]
         if path.name == "qmi_host.cpp":
             obj = tmp / "WifiQrtr.o"
-            subprocess.run([os.getenv("CC", "clang"), "-std=c11", "-c",
-                            src / "WifiQrtr.c", "-o", obj], check=True)
+            execute([os.getenv("CC", "clang"), "-std=c11", *flags, "-c",
+                     src / "WifiQrtr.c", "-o", obj])
             cmd.append(str(obj))
     if path.name == "keystore.cpp":
         cmd += ["-DMUYU_KEYSTORE_HOST_TEST"]
-        cmd += subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcrypto"], text=True).split()
+        cmd += execute(["pkg-config", "--cflags", "--libs", "libcrypto"],
+                       stdout=subprocess.PIPE, text=True).split()
     if src.name == "darwin":
         cmd += ["-DDARWIN_IDENTITY_HOST_TEST", str(src / "DarwinBundle.c")]
     exe = tmp / path.stem
-    subprocess.run([*cmd, "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+    execute([*cmd, "-o", str(exe)])
+    execute([str(exe)])
 
 
 def main():
@@ -68,7 +92,13 @@ def main():
     group.add_argument("--list", action="store_true")
     group.add_argument("--all", action="store_true")
     group.add_argument("--run", nargs="*", metavar="FILTER")
+    parser.add_argument("--no-sanitize", action="store_true",
+                        help="disable ASan and UBSan for standalone C/C++ tests only")
+    parser.add_argument("--timeout", type=int, default=300, metavar="SECONDS",
+                        help="time limit per entry including compilation (default: %(default)s)")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     tests = list(discover())
     if args.run == []:
         args.run = [""]
@@ -87,7 +117,10 @@ def main():
         for p in tests:
             print(f"RUN {p}", flush=True)
             try:
-                run(p, Path(tmp))
+                run(p, Path(tmp), not args.no_sanitize, args.timeout)
+            except subprocess.TimeoutExpired:
+                print(f"{p} timed out after {args.timeout}s", file=sys.stderr)
+                failures.append(p)
             except (subprocess.CalledProcessError, OSError) as error:
                 print(error, file=sys.stderr)
                 failures.append(p)
