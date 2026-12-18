@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Single PMIC channel owner. Protocol state is serialized by gStateLock.
+// The ADSP worker invokes callbacks without holding its transport lock.
+#include "MuyuPowerClient.h"
+#include <PianoAdspContract.h>
+#include <PianoUsbcContract.h>
+#include "MuyuAdspGlink.h"
+#include "MuyuPowerSource.h"
+#include "PmicGlinkUcsi.h"
+#include "MuyuAdspBoot.h"
+#include "PowerStartup.h"
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOLib.h>
+#include <LogLine.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
+#include <stdarg.h>
+
+namespace {
+using namespace muyuadsp;
+constexpr const char *kPanicAction = "IOPlatformPanicAction", *kHaltRestartAction = "IOPlatformHaltRestartAction";
+struct Args {
+  bool standalone;
+  uint32_t hostLevel, usbLevel;
+  uint32_t power, powerDelay, chargeLimit, chargeCapMa, powerCurrentSign;
+  bool powerEmergency, powerSelftest;
+};
+Args gArgs;
+IOLock *gStateLock = nullptr;
+PmicGlinkUcsi gPmic;
+IOService *gService = nullptr;
+IOService *gHost = nullptr;
+uint32_t gStop = 0;
+muyupower::PowerStartup gStartup;
+struct PortListener { PianoPortClient client; void *context; };
+PortListener gPortListeners[PIANO_PORT_CLIENTS] = {};
+uint32_t gPortSequence = 0;
+uint32_t gPortSeen = 0;
+struct WakeListener { void (*wake)(void *); void *context; };
+WakeListener gWakeListeners[4] = {};
+
+bool stopping() { return __atomic_load_n(&gStop, __ATOMIC_ACQUIRE) != 0; }
+IOService *host() { return __atomic_load_n(&gHost, __ATOMIC_ACQUIRE); }
+
+void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void say(const char *fmt, ...)
+{
+  va_list ap;
+  va_start(ap, fmt);
+  erhai_log::vlogf("MuyuPower: ", fmt, ap);
+  va_end(ap);
+}
+
+uint64_t nowMs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns / 1000000ULL;
+}
+
+uint32_t bootArg(const char *name, uint32_t fallback)
+{
+  uint32_t v = fallback;
+  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
+  return v;
+}
+
+void readArgs()
+{
+  gArgs.hostLevel = bootArg("piano-usbhost", 6);
+  gArgs.usbLevel = bootArg("piano-usb", 0);
+  gArgs.standalone = gArgs.hostLevel == 0;
+  gArgs.power = bootArg("muyu-power", 2);
+  if (gArgs.power > 2) gArgs.power = 2;
+  gArgs.powerDelay = bootArg("muyu-power-delay", 10);
+  if (gArgs.powerDelay > 600) gArgs.powerDelay = 600;
+  gArgs.chargeLimit = bootArg("muyu-charge-limit", 0);
+  if (!muyupower::MuyuChargePolicy::validLimitPct(gArgs.chargeLimit)) gArgs.chargeLimit = 0;
+  gArgs.chargeCapMa = bootArg("muyu-charge-ma", 0);
+  if (!muyupower::MuyuChargePolicy::validChargeCapMa(gArgs.chargeCapMa)) gArgs.chargeCapMa = 0;
+  gArgs.powerCurrentSign = bootArg("muyu-power-current-sign", 0);
+  if (gArgs.powerCurrentSign > 2) gArgs.powerCurrentSign = 0;
+  gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
+  gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
+}
+
+void publishPowerStatus(const muyuadsp::MuyuAdspStatus &adspSt, const muyupower::MuyuBatterySnapshot &bs)
+{
+  if (!gService || !gArgs.power) return;
+  static bool lastValid = false;
+  static bool lastOnline = false;
+  static bool lastCharging = false;
+  static int64_t lastPercent = -1;
+  char line[256];
+  if (!bs.valid) {
+    snprintf(line, sizeof line,
+             "power mode=%u adsp=%d ch=%u layout=%u(%s) cycles=%u resp=%u err=%u to=%u",
+             gArgs.power, adspSt.stage, bs.channelUp ? 1u : 0u, bs.layout,
+             bs.layoutAssumed ? "assumed" : "verified", bs.cyclesDone, bs.responses, bs.errors, bs.timeouts);
+  } else {
+    snprintf(line, sizeof line,
+             "power mode=%u soc=%lld%% v=%lldmV i=%dmA %s adap=%s(%umV/%umA) lim=%u hold=%u cap=%umA susp=%u",
+             gArgs.power, static_cast<long long>(bs.power.percent), static_cast<long long>(bs.power.voltageMv),
+             bs.power.amperageMa, bs.power.charging ? "chg" : bs.power.online ? "ac" : "bat",
+             bs.power.description ? bs.power.description : "-", bs.power.mv, bs.power.ma,
+             bs.policy.chargeLimitPct, bs.policy.holdActive ? 1u : 0u, bs.policy.chargeCapMa,
+             bs.policy.inputSuspended ? 1u : 0u);
+  }
+  gService->setProperty("muyu-power-status", line);
+  if (auto *legacy = host()) legacy->setProperty("muyu-power-status", line);
+  const bool changed =
+      bs.valid != lastValid ||
+      (bs.valid && (bs.power.online != lastOnline || bs.power.charging != lastCharging ||
+                    bs.power.percent != lastPercent));
+  if (changed) {
+    lastValid = bs.valid;
+    lastOnline = bs.valid && bs.power.online;
+    lastCharging = bs.valid && bs.power.charging;
+    lastPercent = bs.valid ? bs.power.percent : -1;
+    say("%s", line);
+  }
+}
+
+void publishBatteryOutsideLock()
+{
+  if (!gArgs.power) return;
+  static uint32_t lastLoggedCycles = 0;
+  static bool lastValid = false;
+  static uint8_t lastLayout = 0;
+  static int64_t lastPct = -1;
+  static bool lastOnline = false;
+  static bool lastCharging = false;
+  static uint32_t lastSetDone = 0;
+  static uint32_t lastClim = 0;
+  static uint32_t lastIcl = 0;
+  static bool lastHold = false;
+  static bool lastSuspend = false;
+
+  muyupower::MuyuBatterySnapshot snap;
+  IOLockLock(gStateLock);
+  snap = gPmic.battmgr.latest;
+  IOLockUnlock(gStateLock);
+
+  if (snap.lastSetDone != lastSetDone) {
+    lastSetDone = snap.lastSetDone;
+    say("battmgr: set #%u tag=%u val=%#x res=%d ok=%u ref=%u th=%u hold=%u susp=%u "
+        "appliedClim=%u appliedIcl=%#x rawClim=%u rawIcl=%u",
+        snap.lastSetDone, snap.lastSetTag, snap.lastSetValue, snap.lastSetResult,
+        snap.policy.writesSucceeded, snap.policy.writesRefused,
+        snap.policy.thermalIndexMode ? 1u : 0u, snap.policy.holdActive ? 1u : 0u,
+        snap.policy.inputSuspended ? 1u : 0u, snap.policy.appliedChargeLimitUa,
+        snap.policy.appliedInputLimitUa, snap.rawChargeLimitUa, snap.rawInputLimitUa);
+  }
+
+  const bool milestone =
+      ((snap.cyclesDone == 1u || snap.cyclesDone == 2u) && snap.cyclesDone != lastLoggedCycles) ||
+      snap.valid != lastValid || snap.layout != lastLayout ||
+      (snap.valid && (snap.power.percent != lastPct || snap.power.online != lastOnline ||
+                      snap.power.charging != lastCharging ||
+                      snap.rawChargeLimitUa != lastClim ||
+                      snap.rawInputLimitUa != lastIcl ||
+                      snap.policy.holdActive != lastHold ||
+                      snap.policy.inputSuspended != lastSuspend));
+  if (milestone) {
+    lastLoggedCycles = snap.cyclesDone;
+    lastValid = snap.valid;
+    lastLayout = snap.layout;
+    lastPct = snap.valid ? snap.power.percent : -1;
+    lastOnline = snap.valid && snap.power.online;
+    lastCharging = snap.valid && snap.power.charging;
+    lastClim = snap.valid ? snap.rawChargeLimitUa : 0u;
+    lastIcl = snap.valid ? snap.rawInputLimitUa : 0u;
+    lastHold = snap.valid && snap.policy.holdActive;
+    lastSuspend = snap.valid && snap.policy.inputSuspended;
+    say("battmgr: cyc=%u layout=%u(assumed=%u) mask=%#llx resp=%u err=%u to=%u st=%d cap=%d "
+        "vbat=%d ibat=%d temp=%d cc=%d des=%d full=%d bcyc=%d clim=%u clmax=%d uon=%d vbus=%d "
+        "ibus=%d imax=%d icl=%u uadap=%u sign=%u/%u pv=%u",
+        snap.cyclesDone, snap.layout, snap.layoutAssumed ? 1u : 0u,
+        static_cast<unsigned long long>(snap.validMask), snap.responses, snap.errors, snap.timeouts,
+        snap.rawStatus, snap.rawCap, snap.rawVoltUv, snap.rawCurrentUa, snap.rawTemp,
+        snap.rawChargeCounter, snap.rawDesign, snap.rawFull, snap.rawCycles,
+        snap.rawChargeLimitUa, snap.rawChargeLimitMax, snap.rawUsbOnline, snap.rawUsbVoltUv,
+        snap.rawUsbCurrUa, snap.rawUsbMaxUa, snap.rawInputLimitUa, snap.rawAdapterType,
+        snap.signLocked ? 1u : 0u, snap.signChargePositive ? 1u : 0u, snap.valid ? 1u : 0u);
+  }
+  muyupower::publishPowerSource(gService, snap, {gArgs.powerEmergency});
+}
+
+void logPmicEvents(uint32_t events)
+{
+  const PmicGlinkSnapshot snap = gPmic.snapshot();
+  if (events & pianoucsi::kEvReady) {
+    say("UCSI ready (v%x.%02x, %u connector(s), connected=%u provider=%u partner=%s orient=%u)",
+        snap.ucsiVersion >> 8, snap.ucsiVersion & 0xffu, gPmic.ucsi.cap.connectors, snap.ucsiConnected, snap.ucsiProvider,
+        pianoucsi::partnerTypeName(snap.ucsiPartnerType), snap.effectiveOrientation);
+  }
+  if (events & pianoucsi::kEvStatus) {
+    say("UCSI status: connected=%u provider=%u power=%s partner=%s ucsiOrient=%u panOrient=%u effective=%u",
+        snap.ucsiConnected, snap.ucsiProvider, pianoucsi::powerModeName(snap.ucsiPowerMode),
+        pianoucsi::partnerTypeName(snap.ucsiPartnerType), snap.ucsiOrientation, snap.panOrientation,
+        snap.effectiveOrientation);
+  }
+  if (events & (pianoucsi::kEvFailed | pianoucsi::kEvError)) {
+    say("UCSI notice: step=\"%s\" err=\"%s\" (lastErr %#x)", pianoucsi::stepName(gPmic.ucsi.failedStep),
+        gPmic.ucsi.failure ? gPmic.ucsi.failure : "-", gPmic.ucsi.lastError);
+  }
+}
+
+void pmicChannelState(void *, int up)
+{
+  const uint64_t now = nowMs();
+  say("channel PMIC_RTR_ADSP_APPS %s", up ? "up" : "down");
+  IOLockLock(gStateLock);
+  gPmic.onChannelState(up != 0, now);
+  IOLockUnlock(gStateLock);
+  if (!up && gArgs.power > 0) muyupower::invalidatePowerSource();
+}
+
+void pmicChannelReceive(void *, const uint8_t *data, uint32_t length)
+{
+  const uint64_t now = nowMs();
+  IOLockLock(gStateLock);
+  const uint32_t events = gPmic.receive(data, length, now);
+  PianoPortEvent portEvent = {};
+  const bool deliverPort = gPmic.channelUp && data && length == PIANO_PORT_EVENT_MAX && data[12] < kPanMaxPorts && pianoucsi::get32(data) == muyuadsp::kOwnerPan &&
+                     (pianoucsi::get32(data + 8) & 0xffu) == muyuadsp::kPanOpNotify;
+  PortListener listeners[PIANO_PORT_CLIENTS] = {};
+  WakeListener wakes[4] = {};
+  if (deliverPort) {
+    portEvent.sequence = ++gPortSequence;
+    portEvent.length = length;
+    for (uint32_t i = 0; i < length && i < PIANO_PORT_EVENT_MAX; ++i) portEvent.data[i] = data[i];
+    __atomic_store_n(&gPortSeen, portEvent.sequence, __ATOMIC_RELEASE);
+    memcpy(listeners, gPortListeners, sizeof listeners);
+    memcpy(wakes, gWakeListeners, sizeof wakes);
+  }
+  if (!deliverPort && (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError))) {
+    memcpy(wakes, gWakeListeners, sizeof wakes);
+  }
+  IOLockUnlock(gStateLock);
+  if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError)) {
+    logPmicEvents(events);
+  }
+  if (deliverPort) {
+    for (auto &listener : listeners) if (listener.client.event) listener.client.event(listener.context, &portEvent);
+  }
+  if (deliverPort || (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError)))
+    for (auto &listener : wakes) if (listener.wake) listener.wake(listener.context);
+  if (events & kEvBattery) publishBatteryOutsideLock();
+}
+
+void servicePmic(void *, uint64_t time, PianoAdspTrySend send, void *link)
+{
+  IOLockLock(gStateLock);
+  const uint32_t events = gPmic.tick(time);
+  IOLockUnlock(gStateLock);
+  if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus | pianoucsi::kEvFailed | pianoucsi::kEvError))
+    logPmicEvents(events);
+  if (events & kEvBattery) publishBatteryOutsideLock();
+  if (!send) return;
+  for (unsigned n = 0; n < 16u; ++n) {
+    TxRequest req;
+    const uint64_t now = nowMs();
+    IOLockLock(gStateLock);
+    const bool have = gPmic.takeRequest(req, now);
+    IOLockUnlock(gStateLock);
+    if (!have) break;
+    const int rc = send(link, req.data, req.length);
+    IOLockLock(gStateLock);
+    gPmic.requestSent(rc == 0, now);
+    IOLockUnlock(gStateLock);
+    if (rc != 0) break;
+  }
+}
+
+uint64_t deadline(void *, uint64_t now)
+{
+  IOLockLock(gStateLock);
+  const uint64_t due = gPmic.deadline(now);
+  IOLockUnlock(gStateLock);
+  return due;
+}
+
+void fatal(void *) { if (gArgs.power) muyupower::invalidatePowerSource(); }
+
+int beginStop(void *)
+{
+  if (gArgs.power < 2) return 0;
+  IOLockLock(gStateLock);
+  const bool flush = gPmic.battmgr.beginStop(nowMs());
+  IOLockUnlock(gStateLock);
+  if (flush) say("battmgr: beginStop flushing restore writes");
+  return flush;
+}
+
+int pendingStop(void *)
+{
+  IOLockLock(gStateLock);
+  const bool pending = gPmic.battmgr.hasPendingStopWork();
+  IOLockUnlock(gStateLock);
+  return pending;
+}
+
+void endStop(void *)
+{
+  IOLockLock(gStateLock);
+  const bool pending = gPmic.battmgr.hasPendingStopWork();
+  const uint32_t ok = gPmic.battmgr.policy.writesSucceeded;
+  const uint32_t ref = gPmic.battmgr.policy.writesRefused;
+  const uint32_t appClim = gPmic.battmgr.policy.appliedChargeLimitUa;
+  const uint32_t appIcl = gPmic.battmgr.policy.appliedInputLimitUa;
+  IOLockUnlock(gStateLock);
+  say("battmgr: beginStop done (pending=%u ok=%u ref=%u appliedClim=%u appliedIcl=%#x)",
+      pending ? 1u : 0u, ok, ref, appClim, appIcl);
+}
+
+const MuyuPmicClient kPmicClient = {
+  {pmicChannelState, pmicChannelReceive}, nullptr, servicePmic, deadline, fatal, beginStop, pendingStop, endStop
+};
+
+void muyu_adsp_battery_snapshot(muyupower::MuyuBatterySnapshot *out)
+{
+  if (!out) return;
+  if (!gStateLock) {
+    *out = muyupower::MuyuBatterySnapshot();
+    return;
+  }
+  IOLockLock(gStateLock);
+  *out = gPmic.battmgr.latest;
+  IOLockUnlock(gStateLock);
+}
+
+void muyu_adsp_set_charge_limit(uint32_t pct)
+{
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  gPmic.battmgr.setChargeLimit(pct, nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
+void muyu_adsp_set_charge_cap_ma(uint32_t ma)
+{
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  gPmic.battmgr.setChargeCapMa(ma, nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
+void muyu_adsp_set_input_suspend(bool suspend)
+{
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  gPmic.battmgr.setInputSuspend(suspend, nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
+void muyu_adsp_force_battery_refresh(void)
+{
+  if (!gStateLock) return;
+  IOLockLock(gStateLock);
+  gPmic.battmgr.forceRefresh(nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
+// Host levels 5/6 signal their original safe start point after the USB delay.
+// With USB disabled this is called solely by the MuyuPower thread.
+void startTransport()
+{
+  if (stopping()) return;
+  say("starting ADSP + PMIC GLINK (power=%u)", gArgs.power);
+  muyu_adsp_start();
+}
+
+void powerThread(void *, wait_result_t)
+{
+  thread_set_thread_name(current_thread(), "muyu-power");
+  const bool standalone = gArgs.standalone;
+  const bool coordinated = muyupower::PowerStartup::hostCoordinated(gArgs.hostLevel, gArgs.usbLevel);
+  if (standalone) {
+    if (gArgs.power) {
+      for (uint32_t s = 0; s < gArgs.powerDelay && !stopping(); ++s) IOSleep(1000);
+    }
+    startTransport();
+  }
+  if (!gArgs.power) return;
+  uint32_t lastGen = 0;
+  int32_t lastStage = 0;
+  uint64_t selftestBaseMs = 0;
+  uint32_t selftestStep = 0;
+  IOService *lastHost = nullptr;
+  while (!stopping()) {
+    IOSleep(1000u);
+    if (stopping()) break;
+    muyuadsp::MuyuAdspStatus adspSt;
+    muyu_adsp_snapshot(&adspSt);
+    muyupower::MuyuBatterySnapshot bs;
+    muyu_adsp_battery_snapshot(&bs);
+    if (bs.generation != lastGen || adspSt.stage != lastStage || host() != lastHost) {
+      lastHost = host();
+      lastGen = bs.generation;
+      lastStage = adspSt.stage;
+      publishPowerStatus(adspSt, bs);
+    }
+    if (!coordinated && gArgs.power >= 2 && gArgs.powerSelftest && bs.valid && bs.cyclesDone >= 1u) {
+      const uint64_t t = nowMs();
+      if (!selftestBaseMs) selftestBaseMs = t;
+      const uint64_t elapsed = t - selftestBaseMs;
+      if (selftestStep == 0 && elapsed >= 5000ULL) {
+        say("power-selftest: step 1 initial boot-arg check clim=%u icl=%u ok=%u ref=%u",
+             bs.rawChargeLimitUa, bs.rawInputLimitUa, bs.policy.writesSucceeded, bs.policy.writesRefused);
+        selftestStep = 1;
+      } else if (selftestStep == 1 && elapsed >= 7000ULL) {
+        say("power-selftest: step 2 set_charge_cap_ma(5000)");
+        muyu_adsp_set_charge_cap_ma(5000u);
+        selftestStep = 2;
+      } else if (selftestStep == 2 && elapsed >= 14000ULL) {
+        say("power-selftest: step 3 set_input_suspend(true)");
+        muyu_adsp_set_input_suspend(true);
+        selftestStep = 3;
+      } else if (selftestStep == 3 && elapsed >= 21000ULL) {
+        say("power-selftest: step 4 set_input_suspend(false)");
+        muyu_adsp_set_input_suspend(false);
+        selftestStep = 4;
+      } else if (selftestStep == 4 && elapsed >= 28000ULL) {
+        say("power-selftest: step 5 set_charge_cap_ma(0) clear");
+        muyu_adsp_set_charge_cap_ma(0u);
+        selftestStep = 5;
+      } else if (selftestStep == 5 && elapsed >= 35000ULL) {
+        say("power-selftest: step 6 set_charge_cap_ma(1500) before stop-restore");
+        muyu_adsp_set_charge_cap_ma(1500u);
+        selftestStep = 6;
+      } else if (selftestStep == 6 && elapsed >= 42000ULL) {
+        say("power-selftest: step 7 requesting stop (expect beginStop restore)");
+        selftestStep = 7;
+        break;
+      }
+    }
+  }
+  if (selftestStep == 7) muyu_adsp_request_stop();
+}
+
+}  // namespace
+
+void muyu_power_bind_host(IOService *service)
+{
+  __atomic_store_n(&gHost, service, __ATOMIC_RELEASE);
+  muyuadsp::muyu_adsp_bind_audio_owner(service);
+}
+
+
+int piano_port_events(const PianoPortClient *client, void *context)
+{
+  if (!client || !client->event) return -2;
+  if (stopping()) return -5;
+  if (!gStartup.registered()) return -3;
+  IOLockLock(gStateLock);
+  for (unsigned i = 0; i < PIANO_PORT_CLIENTS; ++i) {
+    if (!gPortListeners[i].client.event) {
+      gPortListeners[i] = {*client, context};
+      IOLockUnlock(gStateLock);
+      muyu_adsp_wake_pmic();
+      return static_cast<int>(i);
+    }
+  }
+  IOLockUnlock(gStateLock);
+  return -1;
+}
+uint32_t piano_port_seen(void) { return __atomic_load_n(&gPortSeen, __ATOMIC_ACQUIRE); }
+int piano_usbc_wake_attach(void (*wake)(void *), void *context)
+{
+  if (!wake) return 0;
+  if (!gStateLock || !gStartup.registered()) return 0;
+  IOLockLock(gStateLock);
+  for (auto &listener : gWakeListeners) {
+    if (!listener.wake) {
+      listener = {wake, context};
+      IOLockUnlock(gStateLock);
+      muyu_adsp_wake_pmic();
+      return 1;
+    }
+  }
+  IOLockUnlock(gStateLock);
+  return 0;
+}
+
+void muyu_power_host_ready() { if (gStartup.hostReady()) startTransport(); }
+
+void muyu_power_port_snapshot(muyuadsp::PmicGlinkSnapshot *out)
+{
+  if (!gStartup.registered()) {
+    *out = {};
+    return;
+  }
+  IOLockLock(gStateLock);
+  *out = gPmic.snapshot();
+  IOLockUnlock(gStateLock);
+}
+
+bool muyu_power_request_dock_host(uint64_t epoch)
+{
+  if (!gStartup.registered()) return false;
+  IOLockLock(gStateLock);
+  const bool accepted = gPmic.requestDockHost(epoch, nowMs());
+  IOLockUnlock(gStateLock);
+  if (accepted) muyu_adsp_wake_pmic();
+  return accepted;
+}
+
+void muyu_power_set_usb_role_monitor(bool enabled)
+{
+  if (!gStateLock || !gStartup.registered()) return;
+  IOLockLock(gStateLock);
+  gPmic.setUsbRoleMonitor(enabled, nowMs());
+  IOLockUnlock(gStateLock);
+  muyu_adsp_wake_pmic();
+}
+
+IOReturn muyu_power_properties(OSDictionary *dict)
+{
+  if (!dict) return kIOReturnBadArgument;
+  if (!gStartup.registered()) return kIOReturnNotReady;
+  OSObject *limitObj = dict->getObject("muyu-charge-limit");
+  OSObject *capObj = dict->getObject("muyu-charge-ma");
+  OSObject *suspendObj = dict->getObject("muyu-input-suspend");
+  OSObject *refreshObj = dict->getObject("muyu-power-refresh");
+  if (!limitObj && !capObj && !suspendObj && !refreshObj) return kIOReturnBadArgument;
+  if ((limitObj || capObj || suspendObj) && gArgs.power < 2) return kIOReturnNotPermitted;
+  if (refreshObj && gArgs.power == 0) return kIOReturnNotPermitted;
+  uint32_t newLimit = 0;
+  bool setLimit = false;
+  if (limitObj) {
+    OSNumber *n = OSDynamicCast(OSNumber, limitObj);
+    if (!n || n->unsigned64BitValue() > muyupower::kMaxChargeLimitPct ||
+        !muyupower::MuyuChargePolicy::validLimitPct(n->unsigned32BitValue())) {
+      return kIOReturnBadArgument;
+    }
+    newLimit = n->unsigned32BitValue();
+    setLimit = true;
+  }
+
+  uint32_t newCap = 0;
+  bool setCap = false;
+  if (capObj) {
+    OSNumber *n = OSDynamicCast(OSNumber, capObj);
+    if (!n || n->unsigned64BitValue() > muyupower::kMaxChargeCapMa ||
+        !muyupower::MuyuChargePolicy::validChargeCapMa(n->unsigned32BitValue())) {
+      return kIOReturnBadArgument;
+    }
+    newCap = n->unsigned32BitValue();
+    setCap = true;
+  }
+
+  bool newSuspend = false;
+  bool setSuspend = false;
+  if (suspendObj) {
+    if (OSBoolean *b = OSDynamicCast(OSBoolean, suspendObj)) {
+      newSuspend = b->getValue();
+      setSuspend = true;
+    } else if (OSNumber *n = OSDynamicCast(OSNumber, suspendObj)) {
+      if (n->unsigned64BitValue() > 1) return kIOReturnBadArgument;
+      newSuspend = n->unsigned32BitValue() != 0;
+      setSuspend = true;
+    } else {
+      return kIOReturnBadArgument;
+    }
+  }
+
+  bool doRefresh = false;
+  if (refreshObj) {
+    if (OSBoolean *b = OSDynamicCast(OSBoolean, refreshObj)) {
+      doRefresh = b->getValue();
+    } else if (OSNumber *n = OSDynamicCast(OSNumber, refreshObj)) {
+      doRefresh = n->unsigned64BitValue() != 0;
+    } else {
+      return kIOReturnBadArgument;
+    }
+  }
+
+  if (setLimit) {
+    muyu_adsp_set_charge_limit(newLimit);
+  }
+  if (setCap) {
+    muyu_adsp_set_charge_cap_ma(newCap);
+  }
+  if (setSuspend) {
+    muyu_adsp_set_input_suspend(newSuspend);
+  }
+  if (doRefresh) {
+    muyu_adsp_force_battery_refresh();
+  }
+  return kIOReturnSuccess;
+}
+
+class MuyuPower : public IOService {
+  OSDeclareDefaultStructors(MuyuPower)
+ public:
+  bool start(IOService *provider) override;
+  IOReturn setProperties(OSObject *properties) override {
+    return muyu_power_properties(OSDynamicCast(OSDictionary, properties));
+  }
+  IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override {
+    if (name && (name->isEqualTo(kPanicAction) || name->isEqualTo(kHaltRestartAction))) {
+      __atomic_store_n(&gStop, 1u, __ATOMIC_RELEASE);
+      if (name->isEqualTo(kHaltRestartAction)) muyuadsp::muyu_adsp_request_stop();
+      return kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(name, wait, a, b, c, d);
+  }
+};
+OSDefineMetaClassAndStructors(MuyuPower, IOService)
+
+bool MuyuPower::start(IOService *provider)
+{
+  if (!IOService::start(provider)) return false;
+  readArgs();
+  gService = this;
+  gStateLock = IOLockAlloc();
+  if (!gStateLock) return false;
+  if (gArgs.power > 0) {
+    muyupower::BattmgrConfig pcfg;
+    pcfg.enabled = true;
+    pcfg.activeMode = gArgs.power >= 2;
+    pcfg.xmFastChargeUnlock = gArgs.power >= 2;
+    pcfg.chargeLimitPct = gArgs.chargeLimit;
+    pcfg.chargeCapMa = gArgs.chargeCapMa;
+    pcfg.currentSignMode = gArgs.powerCurrentSign == 1   ? muyupower::CurrentSignMode::DischargePositive
+                           : gArgs.powerCurrentSign == 2 ? muyupower::CurrentSignMode::ChargePositive
+                                                       : muyupower::CurrentSignMode::Auto;
+    IOLockLock(gStateLock);
+    gPmic.setPowerConfig(pcfg);
+    IOLockUnlock(gStateLock);
+  }
+  if (muyu_adsp_register_pmic(&kPmicClient)) {
+    IOLockFree(gStateLock);
+    gStateLock = nullptr;
+    return false;
+  }
+  setProperty("muyu-power", gArgs.power, 32);
+  setProperty(kPanicAction, 1000, 32);
+  setProperty(kHaltRestartAction, 1000, 32);
+  const bool readyPair = gStartup.serviceReady();
+  if (muyupower::PowerStartup::startOnServiceReady(
+          gArgs.standalone, muyupower::PowerStartup::hostCoordinated(gArgs.hostLevel, gArgs.usbLevel), readyPair))
+    startTransport();
+  registerService();
+  if (muyupower::PowerStartup::needsWorker(gArgs.standalone, gArgs.power, muyuAudioStandalone())) {
+    thread_t t = nullptr;
+    if (kernel_thread_start(powerThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+    else say("failed to start power thread");
+  }
+  return true;
+}

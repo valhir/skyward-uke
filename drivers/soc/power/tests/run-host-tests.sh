@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
 POWER_DIR="$ROOT/drivers/soc/power"
-USB_HOST_DIR="$ROOT/drivers/soc/usb/host"
+ADSP="$ROOT/drivers/soc/adsp"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/muyu-power-tests.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -21,7 +21,7 @@ BATTMGR_OBJ="$TMP_DIR/BatteryBattmgr.o"
 "$CC" "${CFLAGS[@]}" -I"$POWER_DIR/protocol" -c "$POWER_DIR/protocol/BatteryBattmgr.c" -o "$BATTMGR_OBJ"
 
 GLINK_OBJ="$TMP_DIR/QcomGlink.o"
-"$CC" "${CFLAGS[@]}" -I"$USB_HOST_DIR/adsp" -c "$USB_HOST_DIR/adsp/QcomGlink.c" -o "$GLINK_OBJ"
+"$CC" "${CFLAGS[@]}" -I"$ADSP" -c "$ADSP/QcomGlink.c" -o "$GLINK_OBJ"
 
 "$CXX" "${CXXFLAGS[@]}" -I"$POWER_DIR" "$POWER_DIR/tests/battmgr_host.cpp" "$BATTMGR_OBJ" -o "$TMP_DIR/battmgr_host"
 "$TMP_DIR/battmgr_host"
@@ -33,7 +33,7 @@ GLINK_OBJ="$TMP_DIR/QcomGlink.o"
 "$TMP_DIR/charge_policy_host"
 
 "$CXX" "${CXXFLAGS[@]}" -DMUYU_POWER_GLINK=1 \
-  -I"$USB_HOST_DIR/adsp" -I"$USB_HOST_DIR/PianoUsbHost" -I"$POWER_DIR" \
+  -I"$ADSP" -I"$ROOT/drivers/common/include" -I"$POWER_DIR" \
   "$POWER_DIR/tests/glink_power_host.cpp" "$BATTMGR_OBJ" "$GLINK_OBJ" -o "$TMP_DIR/glink_power_host"
 "$TMP_DIR/glink_power_host"
 

@@ -54,6 +54,8 @@ typedef struct {
 int piano_usbc_attach(const PianoUsbcClient *client, void *context);
 /* Stops the client's callbacks and drops its queued requests. */
 void piano_usbc_detach(void);
+/* Registers a nonblocking wake callback for UCSI state changes and port notifications. */
+int piano_usbc_wake_attach(void (*wake)(void *context), void *context);
 /* Queues one UCSI request: 0 queued, -1 queue full, -2 not a UCSI read (12 bytes) or write (12 + 48 + 4 or 12 + 528 + 4 bytes)
  * request of owner 0x800b, -3 not ready, -4 not attached. */
 int piano_usbc_send(const void *data, uint32_t length);

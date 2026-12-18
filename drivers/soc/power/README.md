@@ -4,6 +4,11 @@ Native macOS 27 battery telemetry and charging management for Xiaomi Pad 7 Pro (
 
 ## Architecture
 
+`MuyuPower` matches `IOPlatformExpertDevice` independently of USB. It owns the PMIC multiplexer, battery policy and `AppleSmartBattery`. [MuyuAdspCore](../adsp/) owns the DSP, GLINK and the audio transport. Both the new service and the legacy `PianoUsbHost` provider expose `muyu-power-status` when power is enabled.
+
+For a RAM-only comparison keep the same KC, seed, trust cache and `muyu-power=2`. Change only `piano-usbhost=6` to `piano-usbhost=0`. The compatibility provider may still exist for audio and legacy properties. Check that no USB host worker or xHCI controller starts. After the power delay check for `AppleSmartBattery` under `MuyuPower`, changing adapter status on cable insertion/removal, and valid capacity/current samples. Use `muyu-power=1` for read-only telemetry and `0` to disable BATTMGR. Earlier device results below predate this split.
+
+
 | Component | Path | Responsibility |
 |---|---|---|
 | BATTMGR GLINK codec | `protocol/BatteryBattmgr.c`, `BatteryBattmgr.h`, `BatteryText.h` | Owner `0x800a` (`32778`) codec, `PbmLayoutQti` / `PbmLayoutOplus` probe detection, safe QTI-only write gating |
@@ -43,7 +48,7 @@ Native macOS 27 battery telemetry and charging management for Xiaomi Pad 7 Pro (
 - `muyu-power-emergency=0|1` (default `0`): Opt-in `kIOPMPowerEmergency` notification at critical level (`<=2%`).
 - `muyu-power-selftest=0|1` (default `0`): Opt-in Stage 2 active charging write/readback/restore verification sequence (requires `muyu-power=2`).
 
-## Runtime Properties (`PianoUsbHost::setProperties`)
+## Runtime Properties (`MuyuPower` and legacy `PianoUsbHost::setProperties`)
 
 - `muyu-charge-limit` (`0` or `20..99`, requires `muyu-power=2`)
 - `muyu-charge-ma` (`0` or `500..12300`, requires `muyu-power=2`)

@@ -245,7 +245,11 @@ class AppleSmartBattery : public IOPMPowerSource {
     }
 };
 
+// XNU's typed allocator emits an unused __zalloc__AppleSmartBattery_ktv__type_name.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-variable"
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
+#pragma clang diagnostic pop
 
 AppleSmartBattery *gBattery = nullptr;
 

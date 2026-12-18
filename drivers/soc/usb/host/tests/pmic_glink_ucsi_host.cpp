@@ -483,16 +483,45 @@ void testGlinkAndPmicUcsiLoopback()
     put32(&pn[0], kOwnerPort);
     put32(&pn[4], kTypeRequest);
     put32(&pn[8], kOpPortNotify | (0xff01u << 16));
+    for (unsigned n : {31u, 33u}) {
+      auto malformed = pn;
+      malformed.resize(n);
+      sim.out.push_back(std::move(malformed));
+      stepBoth(20);
+      CHECK(!pmic.snapshot().panSeen);
+    }
+    const auto acked = sim.panAcks;
     pn[12] = 0;   // port 0
     pn[13] = 1;   // reverse (CC2)
     pn[14] = kMuxUsb3;
     sim.out.push_back(std::move(pn));
     stepBoth(20);
     s = pmic.snapshot();
-    CHECK(s.panSeen && s.panNotifies == 1u && sim.panAcks == 1u && s.panAcks == 1u);
+    CHECK(s.panSeen && s.panNotifies == 3u && sim.panAcks == acked + 1 && s.panAcks == acked + 1);
     CHECK(s.panOrientation == 2u);
     CHECK(s.effectiveOrientation == 2u);
   }
+
+  auto refresh = [&] {
+    sim.connPending = true;
+    sim.change = kChangeConnect | kChangePartner;
+    pushUcsiNotify(&sim);
+    stepBoth(30);
+  };
+  auto comboPan = [&](uint8_t cc) {
+    std::vector<uint8_t> pn(32, 0);
+    put32(&pn[0], kOwnerPort);
+    put32(&pn[4], kTypeRequest);
+    put32(&pn[8], kOpPortNotify | (0xff01u << 16));
+    pn[13] = cc;
+    pn[14] = kMuxUsb3Dp;
+    sim.out.push_back(std::move(pn));
+    stepBoth(20);
+  };
+  // A delayed detached poll between early PAN and attach must not erase it.
+  comboPan(0);
+  refresh();
+  CHECK(!pmic.snapshot().ucsiConnected && pmic.snapshot().panSeen);
 
   // Passive USB flash drive attach on CC1 (UFP, provider=true, 5V OTG)
   sim.connected = true;
@@ -511,6 +540,27 @@ void testGlinkAndPmicUcsiLoopback()
   CHECK(s.ucsiOrientation == 1u);
   CHECK(s.effectiveOrientation == 1u);
 
+  CHECK(s.panSeen && s.panMux == kMuxUsb3Dp && s.panOrientation == 1u);
+  const auto firstEpoch = s.epoch;
+  comboPan(0);
+  refresh();
+  CHECK(pmic.snapshot().epoch == firstEpoch && pmic.snapshot().panSeen);
+  // A change of data role does not remove the shared DP route.
+  sim.partner = kPartnerDfp;
+  refresh();
+  CHECK(pmic.snapshot().panSeen && pmic.snapshot().panMux == kMuxUsb3Dp);
+  // The new orientation may be delivered first by either source.
+  comboPan(1);
+  sim.orientation = 1;
+  refresh();
+  CHECK(pmic.snapshot().panSeen && pmic.snapshot().panOrientation == 2u);
+  sim.orientation = 0;
+  refresh();
+  CHECK(!pmic.snapshot().panSeen);
+  const auto flipEpoch = pmic.snapshot().epoch;
+  comboPan(0);
+  CHECK(pmic.snapshot().epoch == flipEpoch && pmic.snapshot().panOrientation == 1u);
+
   // Unplug
   sim.connected = false;
   sim.provider = false;
@@ -520,7 +570,11 @@ void testGlinkAndPmicUcsiLoopback()
   pushUcsiNotify(&sim);
   stepBoth(30);
   s = pmic.snapshot();
-  CHECK(!s.ucsiConnected && !s.ucsiProvider);
+  CHECK(!s.ucsiConnected && !s.ucsiProvider && !s.panSeen);
+  comboPan(1);
+  sim.nowMs += 3001;
+  refresh();
+  CHECK(!pmic.snapshot().panSeen);
 
   // MCA 0x800a message ignored cleanly
   {

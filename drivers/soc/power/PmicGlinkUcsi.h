@@ -6,10 +6,12 @@
 // No I/O, no locks, no allocation; driven synchronously by MuyuAdspGlink or offline tests.
 #pragma once
 #include <stdint.h>
-#include "../PianoUsbHost/Ucsi.h"
-#include "../PianoUsbHost/UcsiClient.h"
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
-#include "../../../power/MuyuBattmgrClient.h"
+#include "PmicSnapshot.h"
+#include "PianoUsbcArbiter.h"
+#include "Ucsi.h"
+#include "UcsiClient.h"
+#if defined(MUYU_POWER_GLINK)
+#include "MuyuBattmgrClient.h"
 #endif
 
 namespace muyuadsp {
@@ -29,34 +31,6 @@ constexpr unsigned kPanMaxPorts = 3u;
 constexpr uint32_t kPanReplyTimeoutMs = 2000u;
 constexpr uint32_t kPanSendRetryMs = 20u;
 
-struct PmicGlinkSnapshot {
-  uint32_t generation = 0;
-  bool channelUp = false;
-  bool panEnabled = false;
-  bool panSilent = false;
-  bool panSeen = false;
-  uint8_t panOrientation = 0;   // 0 unknown, 1 CC1/normal, 2 CC2/reverse
-  uint8_t panMux = 0;
-  uint16_t panSvid = 0;
-  bool ucsiReady = false;
-  bool ucsiFailed = false;
-  uint16_t ucsiVersion = 0;
-  bool ucsiConnected = false;
-  bool ucsiProvider = false;
-  uint8_t ucsiPartnerType = 0;
-  uint8_t ucsiPowerMode = 0;
-  uint8_t ucsiOrientation = 0;       // 0 unknown, 1 CC1/normal, 2 CC2/reverse
-  uint8_t effectiveOrientation = 0;  // ucsiOrientation (when 2.x/valid) else panOrientation
-  uint32_t panNotifies = 0;
-  uint32_t panAcks = 0;
-  uint32_t ucsiNotifies = 0;
-  uint32_t ucsiCommands = 0;
-  uint32_t ucsiErrors = 0;
-  uint32_t mcaMessages = 0;
-  uint32_t txCount = 0;
-  uint32_t rxCount = 0;
-};
-
 struct TxRequest {
   uint32_t length = 0;
   uint8_t data[pianoucsi::kMaxRequest] = {};
@@ -64,15 +38,17 @@ struct TxRequest {
 
 class PmicGlinkUcsi {
  public:
+  ConnectorEpoch connector;
   uint32_t generation = 0;
   bool channelUp = false;
   bool panEnabled = false;
   bool panSilent = false;
   bool panSeen = false;
+  uint64_t panAtMs = 0;
   pianoucsi::PortNotification pan;
   uint8_t panOrientation = 0;
   pianoucsi::Client ucsi;
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
   muyupower::MuyuBattmgrClient battmgr;
 
   void setPowerConfig(const muyupower::BattmgrConfig &cfg)
@@ -86,12 +62,18 @@ class PmicGlinkUcsi {
   uint32_t mcaMessages = 0;
   uint32_t txCount = 0;
   uint32_t rxCount = 0;
+  bool usbRoleMonitor = false;
+  uint64_t nextRoleRefreshMs = 0;
+  uint32_t ucsiStatusSeq = 0;
+  uint64_t ucsiStatusAtMs = 0;
 
   void onChannelState(bool up, uint64_t nowMs)
   {
     resetSession();
+    ++connector.id;
+    connector.connected = false;
     channelUp = up;
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     battmgr.onChannelState(up, nowMs);
 #endif
     if (!up) return;
@@ -116,6 +98,7 @@ class PmicGlinkUcsi {
       if (ucsiStarted_) {
         ucsi.receive(data, length, nowMs);
         events |= ucsi.takeEvents();
+        noteUCSIStatus(events, nowMs);
         syncBattmgrPortHint(events, nowMs);
         maybeStartBattmgrDrSwap();
       }
@@ -123,7 +106,7 @@ class PmicGlinkUcsi {
     }
     if (owner == kOwnerMca) {
       ++mcaMessages;
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
       if (battmgr.config.enabled && battmgr.receive(data, length, nowMs)) {
         maybeStartBattmgrDrSwap();
         return kEvBattery;
@@ -150,9 +133,12 @@ class PmicGlinkUcsi {
     if (ucsiStarted_) {
       ucsi.tick(nowMs);
       events |= ucsi.takeEvents();
+      noteUCSIStatus(events, nowMs);
+      if (usbRoleMonitor && nowMs >= nextRoleRefreshMs)
+        nextRoleRefreshMs = nowMs + (ucsi.requestStatus() ? 1000 : 100);
       syncBattmgrPortHint(events, nowMs);
     }
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     if (battmgr.config.enabled && battmgr.tick(nowMs)) {
       events |= kEvBattery;
     }
@@ -171,7 +157,7 @@ class PmicGlinkUcsi {
       lastTaken_ = LastTaken::pan;
       return true;
     }
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     auto tryUcsi = [&]() {
       if (!ucsiStarted_) return false;
       pianoucsi::Request ureq;
@@ -240,7 +226,7 @@ class PmicGlinkUcsi {
     } else if (which == LastTaken::ucsi && ucsiStarted_) {
       ucsi.sent(ok, nowMs);
     }
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     else if (which == LastTaken::battmgr && battmgr.config.enabled) {
       battmgr.requestSent(ok, nowMs);
     }
@@ -248,9 +234,24 @@ class PmicGlinkUcsi {
     pumpPan(nowMs);
   }
 
+  bool requestDockHost(uint64_t epoch, uint64_t now)
+  {
+    if (!connector.maySwap(epoch, ucsiStatusAtMs, now, ucsi.status.powerMode) ||
+        ucsi.phase != pianoucsi::Phase::ready || ucsi.busy() ||
+        !requestRole(pianoucsi::setUor(pianoucsi::kConnector, true, true))) return false;
+    connector.swapped = epoch;
+    return true;
+  }
+
   bool requestRole(uint64_t ucsiControl)
   {
     return channelUp && ucsiStarted_ && ucsi.request(ucsiControl);
+  }
+
+  void setUsbRoleMonitor(bool enabled, uint64_t nowMs)
+  {
+    usbRoleMonitor = enabled;
+    nextRoleRefreshMs = enabled ? nowMs : 0;
   }
 
   uint64_t deadline(uint64_t nowMs) const
@@ -263,7 +264,8 @@ class PmicGlinkUcsi {
     if (panOutboxFull_) earliest(panHoldUntil_ ? panHoldUntil_ : (nowMs ? nowMs : 1));
     else if (panInFlight_ && panDue_) earliest(panDue_);
     if (ucsiStarted_) earliest(ucsi.deadline());
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+    if (usbRoleMonitor && ucsiStarted_) earliest(nextRoleRefreshMs ? nextRoleRefreshMs : nowMs);
+#if defined(MUYU_POWER_GLINK)
     if (battmgr.config.enabled) earliest(battmgr.deadline(nowMs));
 #endif
     return d;
@@ -272,7 +274,10 @@ class PmicGlinkUcsi {
   PmicGlinkSnapshot snapshot() const
   {
     PmicGlinkSnapshot s;
+    s.epoch = connector.id;
     s.generation = generation;
+    s.ucsiStatusSeq = ucsiStatusSeq;
+    s.ucsiStatusAtMs = ucsiStatusAtMs;
     s.channelUp = channelUp;
     s.panEnabled = panEnabled;
     s.panSilent = panSilent;
@@ -290,6 +295,10 @@ class PmicGlinkUcsi {
     if (s.ucsiConnected && ucsi.status.orientation >= 0) {
       s.ucsiOrientation = ucsi.status.orientation == 0 ? 1u : 2u;
     }
+    if (ucsi.status.valid) {
+      s.ucsiStatusBytes = 16;
+      for (unsigned i = 0; i < 16; ++i) s.ucsiStatusRaw[i] = ucsi.status.raw[i];
+    }
     s.effectiveOrientation = s.ucsiOrientation ? s.ucsiOrientation : s.panOrientation;
     s.panNotifies = panNotifies;
     s.panAcks = panAcks;
@@ -305,9 +314,29 @@ class PmicGlinkUcsi {
  private:
   enum class LastTaken : uint8_t { none, pan, ucsi, battmgr };
 
+  void noteUCSIStatus(uint32_t events, uint64_t nowMs)
+  {
+    if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus)) {
+      // A new PAN may precede GET_CONNECTOR_STATUS, including an intervening
+      // disconnected poll. Never carry one across a confirmed detach or reset.
+      const bool attached = connector.connected;
+      const int oldCC = connector.orientation;
+      connector.commit(ucsi.status);
+      const bool pendingExpired = !attached && (nowMs < panAtMs || nowMs - panAtMs > 3000);
+      const bool flipped = oldCC >= 0 && connector.orientation >= 0 && oldCC != connector.orientation;
+      if ((attached && !connector.connected) || pendingExpired ||
+          (attached && flipped && panOrientation != connector.orientation + 1)) {
+        panSeen = false;
+        panOrientation = 0;
+      }
+      ++ucsiStatusSeq;
+      ucsiStatusAtMs = nowMs;
+    }
+  }
+
   void syncBattmgrPortHint(uint32_t events, uint64_t nowMs)
   {
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     if (!battmgr.config.enabled) return;
     if (events & (pianoucsi::kEvReady | pianoucsi::kEvStatus)) {
       muyupower::PortHint hint;
@@ -328,16 +357,17 @@ class PmicGlinkUcsi {
 
   void maybeStartBattmgrDrSwap()
   {
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
     if (battmgr.config.enabled && ucsiStarted_ && ucsi.phase == pianoucsi::Phase::ready &&
         !ucsi.busy() && battmgr.takeDrSwapToHost()) {
-      (void)ucsi.request(pianoucsi::setUor(pianoucsi::kConnector, true, true));
+      if (connector.swapped != connector.id && ucsi.request(pianoucsi::setUor(pianoucsi::kConnector, true, true)))
+        connector.swapped = connector.id;
     }
 #endif
   }
 
   bool panEnableQueued_ = false;
-#if defined(MUYU_USBHOST_STANDALONE) || defined(MUYU_POWER_GLINK)
+#if defined(MUYU_POWER_GLINK)
   bool preferBattmgr_ = false;
 #endif
   uint8_t panAckMask_ = 0;
@@ -368,6 +398,9 @@ class PmicGlinkUcsi {
     panCmd_ = 0;
     panDue_ = 0;
     ucsiStarted_ = false;
+    ucsiStatusAtMs = 0;
+    ucsiStatusSeq = 0;
+    nextRoleRefreshMs = usbRoleMonitor ? 1 : 0;
     lastTaken_ = LastTaken::none;
     ucsi.stop();
   }
@@ -430,8 +463,9 @@ class PmicGlinkUcsi {
       ++panNotifies;
       panAckMask_ |= static_cast<uint8_t>(1u << data[12]);
       const pianoucsi::PortNotification p = pianoucsi::decodePort(data, length);
-      if (p.ok && p.port == 0) {
+      if (length == 32 && p.ok && p.port == 0) {
         panSeen = true;
+        panAtMs = nowMs;
         pan = p;
         panOrientation = p.mux == pianoucsi::kMuxNone ? 0u : orientTo12(pianoucsi::portOrientation(p.orientation));
       }

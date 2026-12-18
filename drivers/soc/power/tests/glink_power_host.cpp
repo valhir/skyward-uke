@@ -2,6 +2,8 @@
 // End-to-end offline ASan/UBSan test of PmicGlinkUcsi multiplexing PAN (0x800c),
 // UCSI (0x800b), and BATTMGR (0x800a) over simulated QcomGlink SMEM FIFOs.
 #include "PmicGlinkUcsi.h"
+#include "PmicChannel.h"
+#include "PowerStartup.h"
 extern "C" {
 #include "QcomGlink.h"
 }
@@ -231,7 +233,36 @@ void onAdspRx(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t lengt
     }
 }
 
-void testMultiplexedPowerAndUcsi()
+void testStartup()
+{
+    PowerStartup powerFirst;
+    CHECK(!powerFirst.registered());
+    CHECK(!powerFirst.serviceReady());
+    CHECK(powerFirst.registered());
+    CHECK(powerFirst.hostReady());
+    CHECK(!powerFirst.hostReady() && !powerFirst.serviceReady());
+    PowerStartup hostFirst;
+    CHECK(!hostFirst.hostReady());
+    CHECK(!hostFirst.registered());
+    CHECK(hostFirst.serviceReady());
+    CHECK(!hostFirst.hostReady() && !hostFirst.serviceReady());
+    CHECK(!PowerStartup::needsWorker(true, 0, false));
+    CHECK(PowerStartup::needsWorker(true, 0, true));
+    CHECK(PowerStartup::needsWorker(true, 1, false));
+    CHECK(PowerStartup::needsWorker(true, 2, false));
+    for (uint32_t level = 0; level <= 4; ++level) CHECK(!PowerStartup::hostCoordinated(level, 0));
+    CHECK(PowerStartup::hostCoordinated(5, 0));
+    CHECK(PowerStartup::hostCoordinated(6, 1));
+    CHECK(!PowerStartup::hostCoordinated(5, 2));
+    CHECK(!PowerStartup::hostCoordinated(6, 2));
+    CHECK(PowerStartup::startOnServiceReady(false, false, false));
+    CHECK(PowerStartup::startOnServiceReady(false, true, true));
+    CHECK(!PowerStartup::startOnServiceReady(false, true, false));
+    CHECK(!PowerStartup::startOnServiceReady(true, false, false));
+    CHECK(PowerStartup::startOnServiceReady(true, true, true));
+}
+
+void testMultiplexedPowerAndUcsi(unsigned mode)
 {
     GlinkBus bus;
     SimAdsp sim;
@@ -239,8 +270,8 @@ void testMultiplexedPowerAndUcsi()
     PmicGlinkUcsi pmic;
 
     BattmgrConfig pcfg;
-    pcfg.enabled = true;
-    pcfg.activeMode = true;
+    pcfg.enabled = mode != 0;
+    pcfg.activeMode = mode == 2;
     pcfg.chargeLimitPct = 80u;
     pmic.setPowerConfig(pcfg);
 
@@ -261,19 +292,39 @@ void testMultiplexedPowerAndUcsi()
                     [](void *) {}, nullptr);
     sim.glink.dynamic_intents = 1u;
 
-    const QcomGlinkClient appsClient = {
-        [](void *c, QcomGlinkChannel *, int up) {
+    PmicChannel port;
+    const MuyuPmicClient appsClient = {{
+        [](void *c, int up) {
             auto *a = static_cast<Ctx *>(c);
             a->pmic->onChannelState(up != 0, a->sim->nowMs);
         },
-        [](void *c, QcomGlinkChannel *, const uint8_t *d, uint32_t l) {
+        [](void *c, const uint8_t *d, uint32_t l) {
             auto *a = static_cast<Ctx *>(c);
-            const uint32_t ev = a->pmic->receive(d, l, a->sim->nowMs);
-            if (ev & kEvBattery) ++a->batteryEvents;
-        }};
+            if (a->pmic->receive(d, l, a->sim->nowMs) & kEvBattery) ++a->batteryEvents;
+        }}, &ctx,
+        [](void *c, uint64_t now, PianoAdspTrySend send, void *link) {
+            auto &a = *static_cast<Ctx *>(c);
+            if (a.pmic->tick(now) & kEvBattery) ++a.batteryEvents;
+            TxRequest req;
+            if (send && a.pmic->takeRequest(req, now))
+                a.pmic->requestSent(send(link, req.data, req.length) == QcomGlinkOk, now);
+        },
+        [](void *c, uint64_t now) { return static_cast<Ctx *>(c)->pmic->deadline(now); },
+        [](void *) {},
+        [](void *c) -> int {
+            auto &a = *static_cast<Ctx *>(c);
+            return a.pmic->battmgr.beginStop(a.sim->nowMs);
+        },
+        [](void *c) -> int { return static_cast<Ctx *>(c)->pmic->battmgr.hasPendingStopWork(); },
+        [](void *) {}
+    };
+    CHECK(!port.bind(nullptr));
+    CHECK(port.bind(&appsClient));
+    CHECK(!port.bind(&appsClient));
     const QcomGlinkClient adspClient = {[](void *, QcomGlinkChannel *, int) {}, onAdspRx};
 
-    QcomGlinkChannel *appsCh = qcom_glink_channel(&apps, "PMIC_RTR_ADSP_APPS", 1024u, 8u, appsStorage, &appsClient, &ctx, 1);
+    QcomGlinkChannel *appsCh = port.open(apps, 1024u, 8u, appsStorage);
+    CHECK(!port.open(apps, 1024u, 8u, appsStorage));
     sim.ch = qcom_glink_channel(&sim.glink, "PMIC_RTR_ADSP_APPS", 1024u, 8u, sim.storage, &adspClient, &sim, 0);
     CHECK(appsCh != nullptr && sim.ch != nullptr);
 
@@ -281,12 +332,8 @@ void testMultiplexedPowerAndUcsi()
         for (int i = 0; i < rounds; ++i) {
             qcom_glink_poll(&apps);
             qcom_glink_poll(&sim.glink);
-            if (pmic.tick(sim.nowMs) & kEvBattery) ++ctx.batteryEvents;
-            TxRequest req;
-            if (pmic.takeRequest(req, sim.nowMs)) {
-                const int rc = qcom_glink_send(&apps, appsCh, req.data, req.length);
-                pmic.requestSent(rc == QcomGlinkOk, sim.nowMs);
-            }
+            port.service(sim.nowMs);
+            CHECK(port.deadline(sim.nowMs) == pmic.deadline(sim.nowMs));
             while (!sim.out.empty() && sim.ch->up) {
                 const auto &m = sim.out.front();
                 if (qcom_glink_send(&sim.glink, sim.ch, m.data(), uint32_t(m.size())) == QcomGlinkOk) {
@@ -303,12 +350,32 @@ void testMultiplexedPowerAndUcsi()
     const PmicGlinkSnapshot gs = pmic.snapshot();
     CHECK(gs.channelUp && gs.panEnabled && gs.ucsiReady);
     CHECK(gs.ucsiConnected && !gs.ucsiProvider && gs.ucsiPowerMode == kModePd);
+    const uint32_t statusSeq = gs.ucsiStatusSeq;
+    const unsigned ucsiCommandsBeforeMonitor = sim.ucsiCmds;
+    pmic.setUsbRoleMonitor(true, sim.nowMs);
+    step(180, 10ULL);
+    const PmicGlinkSnapshot monitored = pmic.snapshot();
+    CHECK(monitored.ucsiStatusSeq > statusSeq);
+    CHECK(monitored.ucsiStatusAtMs != 0 && monitored.ucsiStatusBytes == 16);
+    CHECK(sim.ucsiCmds > ucsiCommandsBeforeMonitor);
+    const unsigned ucsiCommandsAfterMonitor = sim.ucsiCmds;
+    pmic.setUsbRoleMonitor(false, sim.nowMs);
+    step(180, 10ULL);
+    CHECK(sim.ucsiCmds == ucsiCommandsAfterMonitor);
+    if (mode == 0) {
+        CHECK(!sim.batteryGets && !sim.batterySets && !ctx.batteryEvents);
+        return;
+    }
     CHECK(ctx.batteryEvents >= 1u);
 
     const MuyuBatterySnapshot &bs = pmic.battmgr.latest;
     CHECK(bs.valid && bs.layout == PbmLayoutQti && !bs.layoutAssumed);
     CHECK(bs.power.percent == 82 && bs.power.voltageMv == 4310 && bs.power.online);
     CHECK(bs.power.adapterKind == AdapterKind::UsbPd);
+    if (mode == 1) {
+        CHECK(sim.batteryGets && !sim.batterySets && !sim.ucsiSetUors);
+        return;
+    }
     // 82% >= 80% limit -> active charge hold writes thermal index 15 to battery[10],
     // and Lever 2 lifts inherited usb[5]=3000000 to kInputLimitUnrestricted (0xffffffff).
     CHECK(bs.policy.thermalIndexMode && bs.policy.holdActive && sim.battery[10] == 15 && sim.batterySets >= 2u);
@@ -320,9 +387,10 @@ void testMultiplexedPowerAndUcsi()
     CHECK(pmic.battmgr.latest.rawChargeLimitUa == 15u);
 
     // Graceful stop must restore baseline index 0
-    CHECK(pmic.battmgr.beginStop(sim.nowMs));
+    CHECK(port.beginStop());
     step(30, 10ULL);
-    CHECK(!pmic.battmgr.hasPendingStopWork());
+    CHECK(!port.pending());
+    port.endStop();
     CHECK(sim.battery[10] == 0);
     CHECK(pmic.battmgr.latest.lastSetValue == 0u && pmic.battmgr.latest.lastSetResult == 0);
 
@@ -562,7 +630,8 @@ void testDisabledByDefault()
 
 int main()
 {
-    testMultiplexedPowerAndUcsi();
+    testStartup();
+    for (unsigned mode : {0u, 1u, 2u}) testMultiplexedPowerAndUcsi(mode);
     testXiaomiVdmHandshakeEndToEnd();
     testReconnectResetsSetSequenceAndPortHint();
     testEventRefreshRunsSingleCycle();
