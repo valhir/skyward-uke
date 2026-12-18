@@ -27,6 +27,7 @@ def product_cache_tools():
 
 
 def compile_cache_args(inputs):
+    inputs = Path(os.environ.get('MUYU_COMPILE_CACHE_ROOT', inputs))
     return runpy.run_path(str(REPO / 'tools/build-support/compile_cache.py'))['docker_args'](inputs)
 
 
@@ -111,15 +112,6 @@ def in_container(output, inputs, image, script, *args):
         '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', image, 'python3', str(Path('/project/tools/build-support') / script), *args)
 
 
-def ensure_native_checkout(output, inputs):
-    target = output / 'driver-inputs/native'
-    target.parent.mkdir(parents=True, exist_ok=True)
-    kernel_lock = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())
-    native = next(o for o in kernel_lock['origin'] if o['name'] == 'native')
-    checkout('native', native, inputs, target)
-    return target
-
-
 def ensure_mac_sdk(output, inputs):
     pin = PIN['mac_sdk']
     target = output / 'driver-inputs' / pin['directory']
@@ -142,15 +134,16 @@ def ensure_mac_sdk(output, inputs):
 
 
 def display_abi_version():
-    kernel_lock = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())
-    native = next(o for o in kernel_lock['origin'] if o['name'] == 'native')
     apple = tomllib.loads((REPO / 'pins/apple.lock.toml').read_text())
     members = []
     for key in ('display_reference', 'desktop_collection'):
         pin = PIN[key]
         member = next(m for m in apple['member'] if m['file'] == pin['member'] and m['source'] == pin['build'])
         members.append((key, pin['build'], pin['member'], pin['sha256'], member['sha256']))
-    meta = {'container': PIN['container'], 'builder': PIN['builder'], 'native': native, 'members': members}
+    meta = {'container': PIN['container'], 'builder': PIN['builder'], 'members': members,
+            'tools': {name: digest(REPO / 'tools' / name) for name in (
+                'build-support/drivers.py', 'k27/k27_tree.py', 'k273/check-family-abi.py',
+                'k273/decompress-kernelcache.py')}}
     return hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
 
 
@@ -166,7 +159,6 @@ def ensure_display_abi(output, inputs, *, need_header=True):
             and ref_bin.is_file() and (not need_header or header.is_file())):
         return
     ensure_mac_sdk(output, inputs)
-    ensure_native_checkout(output, inputs)
     checkout('builder', PIN['builder'], inputs, output / 'builder')
     sources = json.loads((output / 'builder/configs/sources.lock.json').read_text())
     checkout('lzfse', sources['sources']['lzfse'], inputs, directory / 'lzfse')
@@ -405,8 +397,9 @@ def ensure_kernel(output, inputs):
 def mvp_drivers_version(persistent=False):
     state = hashlib.sha256(json.dumps([persistent, PIN['container'], PIN['mac_sdk']], sort_keys=True).encode())
     state.update((REPO / 'tools/build-support/drivers.py').read_bytes())
-    for folder in ('drivers/common', 'drivers/soc/ufs', 'drivers/soc/display', 'drivers/soc/frametrace',
-                   'drivers/soc/thermal', 'drivers/soc/gpu', 'drivers/soc/video', 'drivers/soc/power', 'drivers/soc/usb', 'drivers/soc/wifi', 'drivers/soc/bluetooth',
+    state.update(display_abi_version().encode())
+    for folder in ('tools/k27', 'drivers/common', 'drivers/soc/ufs', 'drivers/soc/display', 'drivers/soc/frametrace',
+                   'drivers/soc/thermal', 'drivers/soc/gpu', 'drivers/soc/video', 'drivers/soc/power', 'drivers/soc/adsp', 'drivers/soc/usb', 'drivers/soc/wifi', 'drivers/soc/bluetooth',
                    'drivers/board/muyu/touch', 'drivers/board/muyu/input', 'drivers/board/muyu/backlight',
                    'drivers/board/muyu/audio', 'boards/muyu', 'userland/gop-shot'):
         root = REPO / folder
@@ -421,7 +414,6 @@ def collection(output, inputs, persistent=False):
     if not kernel.is_file():
         build_kernel_fresh(output, inputs)
     ensure_mac_sdk(output, inputs)
-    ensure_native_checkout(output, inputs)
     for fw_name in ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn'):
         fw_src = inputs / 'vendor' / fw_name
         if not fw_src.is_file():
@@ -480,7 +472,6 @@ def merge_boot_args(args, extra):
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False):
-    ensure_native_checkout(output, inputs)
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
@@ -506,7 +497,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
                '--kc', f'/build/kernelcollection{suffix}.bin',
                '--fd', f'/build/muyu{variant}.fd',
                '--dtb', '/build/boot-inputs/muyu-abl.dtb',
-               '--adt-tools', '/build/driver-inputs/native/tooling/adt',
+               '--adt-tools', '/project/tools/k27/adt',
                '--abl-splash-region',
                '--memory-map', '/target-memory.json',
                '--output', f'/boot-output/{filename}']
