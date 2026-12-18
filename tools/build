@@ -521,6 +521,10 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
                 'vm_compression_limit=1572864 native-ufs-root=1')
     if reset_after:
         args += f' piano-reset-after={reset_after}'
+    # Seeded RAM boots use the NativeMetal/DPU zero-copy display path and the
+    # Wi-Fi endpoint's translated DMA window. Explicit boot args still win.
+    if data_seed and trust_cache:
+        args += ' piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1'
     if boot_args:
         args = merge_boot_args(args, boot_args)
     command += ['--boot-args', args]
