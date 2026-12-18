@@ -25,6 +25,13 @@
 #include "WifiHw.h"
 
 namespace pianowifi {
+// Level 5+ hands firmware DMA addresses to a 32-bit endpoint, so translating IOVA is the safe default.
+// Keep an explicit boot-arg override for focused bypass diagnostics.
+constexpr bool iovaEnabled(unsigned level, bool hasOverride, uint32_t overrideValue)
+{
+  return hasOverride ? overrideValue != 0 : level >= 5;
+}
+
 namespace iova {
 
 // ---- the apps SMMU's registers (ARM IHI 0062: global space, then a page per context bank) ----

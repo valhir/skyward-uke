@@ -182,7 +182,9 @@ void readArgs()
   gArgs.blind = 0;   // Shared rail changes require a valid PMIC reading.
   gArgs.release = 0; // The platform shares DRV votes with consumers outside the WCN PMU.
   gArgs.stop = bootArg("piano-wifi-stop", 0);
-  gArgs.iova = bootArg("piano-wifi-iova", 0);
+  uint32_t iovaOverride = 0;
+  const bool hasIovaOverride = PE_parse_boot_argn("piano-wifi-iova", &iovaOverride, sizeof(iovaOverride));
+  gArgs.iova = iovaEnabled(gArgs.level, hasIovaOverride, iovaOverride) ? 1u : 0u;
   // Level 5 needs the firmware's regions, the two microcodes and the router's buffers in the same window as level 4's image.
   const uint32_t dmaDefault = (gArgs.level >= 5 ? (gArgs.iova ? kDmaWindowBytesL5 : (64u << 20)) : kDmaWindowBytes) >> 20;
   gArgs.dmaMib = bootArg("piano-wifi-dma", dmaDefault);

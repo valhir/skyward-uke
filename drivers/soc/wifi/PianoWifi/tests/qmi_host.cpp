@@ -2700,6 +2700,11 @@ static void testRddmSramRows()
 
 int main()
 {
+  CHECK(iovaEnabled(8, false, 0));
+  CHECK(iovaEnabled(5, false, 0));
+  CHECK(!iovaEnabled(4, false, 0));
+  CHECK(!iovaEnabled(8, true, 0));   // explicit bypass remains available
+  CHECK(iovaEnabled(4, true, 1));    // explicit opt-in remains available
   testCodec();
   testTransport();
   testRings();
