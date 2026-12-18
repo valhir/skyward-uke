@@ -79,7 +79,7 @@ namespace {
 struct Args {
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
-  uint32_t irq, directMode, oppMin, oppMax, vp9, hevc10;
+  uint32_t irq, directMode, oppMin, oppMax, vp9, hevc10, av110;
 };
 Args gArgs;
 extern "C" int piano_video_vt_attach(void);
@@ -122,6 +122,7 @@ void readArgs()
   if (gArgs.oppMax < gArgs.oppMin) gArgs.oppMax = gArgs.oppMin;
   gArgs.vp9 = bootArg("piano-video-vp9", 0u) ? 1u : 0u;
   gArgs.hevc10 = bootArg("piano-video-hevc10", 1u) ? 1u : 0u;
+  gArgs.av110 = bootArg("piano-video-av110", 1u) ? 1u : 0u;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -946,13 +947,188 @@ struct KernelHw {
 
 KernelHw gHw;
 Bringup<KernelHw> gBringup(gHw);
+bool gSharedCoreBooted = false;
+int gCoreQuarantineReason = 0;
+session::ResponseDispatcher<Bringup<KernelHw>> gNativeDispatcher;
 
-// V5 has one serialized consumer worker, disjoint from the autonomous V4 mode.
-// Keep the owner object alive permanently if PAS/domain/TLB cleanup cannot be
-// confirmed. No destructor is permitted to free an arena still owned by DMA.
-struct NativeOwner {
-  KernelHw hw;
-  Bringup<KernelHw> core;
+struct SessionBacking {
+  IOBufferMemoryDescriptor *arenaMem = nullptr, *scratch0Mem = nullptr, *rawMem = nullptr;
+  bool arenaPrepared = false, scratch0Prepared = false, rawPrepared = false;
+  uint64_t *arenaPages = nullptr;
+  unsigned arenaPageCount = 0;
+  uint64_t *uniquePages = nullptr;
+  unsigned uniqueCapacity = 0;
+  volatile uint8_t *arenaCpu = nullptr, *rawCpu = nullptr;
+  uint32_t rawBaseOff = 0, rawBytes = 0;
+
+  bool rememberPage(uint64_t pa)
+  {
+    if (!isXnuDramPage(pa) || !uniquePages || !uniqueCapacity) return false;
+    const uint64_t n = pa >> 12;
+    const unsigned mask = uniqueCapacity - 1u;
+    unsigned slot = unsigned(n ^ (n >> 15)) & mask;
+    for (unsigned i = 0; i < uniqueCapacity; ++i) {
+      if (uniquePages[slot] == pa) return false;
+      if (!uniquePages[slot]) { uniquePages[slot] = pa; return true; }
+      slot = (slot + 1u) & mask;
+    }
+    return false;
+  }
+
+  bool allocMainAndScratch0(const session::Layout &layout)
+  {
+    freeAll();
+    const uint32_t mainBytes = layout.mixedOrder ? layout.mainBytes : layout.arenaBytes;
+    const uint32_t s0Bytes = (layout.mixedOrder && layout.s0End > layout.s0Start) ? (layout.s0End - layout.s0Start) : 0u;
+    arenaPageCount = layout.arenaBytes / 4096u;
+    const unsigned mainPages = mainBytes / 4096u;
+    const unsigned s0Pages = s0Bytes / 4096u;
+    if (!arenaPageCount || !mainBytes) return false;
+
+    uniqueCapacity = 2048u;
+    const unsigned needSlots = (arenaPageCount + 8192u) * 2u;
+    while (uniqueCapacity < needSlots) uniqueCapacity *= 2u;
+    uniquePages = static_cast<uint64_t *>(IOMallocData(uint64_t(uniqueCapacity) * sizeof(uint64_t)));
+    arenaPages = static_cast<uint64_t *>(IOMallocData(uint64_t(arenaPageCount) * sizeof(uint64_t)));
+    arenaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), mainBytes,
+                                                                0x0000000ffffff000ull);
+    if (s0Bytes)
+      scratch0Mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), s0Bytes,
+                                                                     0x0000000ffffff000ull);
+    if (!uniquePages || !arenaPages || !arenaMem || (s0Bytes && !scratch0Mem)) {
+      freeAll();
+      return false;
+    }
+    bzero(uniquePages, uint64_t(uniqueCapacity) * sizeof(uint64_t));
+    bzero(arenaPages, uint64_t(arenaPageCount) * sizeof(uint64_t));
+
+    arenaPrepared = arenaMem->prepare() == kIOReturnSuccess;
+    if (scratch0Mem) scratch0Prepared = scratch0Mem->prepare() == kIOReturnSuccess;
+    if (!arenaPrepared || (scratch0Mem && !scratch0Prepared)) {
+      freeAll();
+      return false;
+    }
+    uint8_t *arenaCached = static_cast<uint8_t *>(arenaMem->getBytesNoCopy());
+    if (!arenaCached) {
+      freeAll();
+      return false;
+    }
+    bzero(arenaCached, mainBytes);
+    ::cleanToPoc(arenaCached, mainBytes);
+    for (unsigned i = 0; i < mainPages; ++i) {
+      IOByteCount seg = 0;
+      const uint64_t pa = arenaMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
+      if (seg < 4096 || !rememberPage(pa)) {
+        ::note("dma: slice page reject kind=arena idx=%u pa=%#llx seg=%llu", i, (unsigned long long)pa,
+               (unsigned long long)seg);
+        freeAll();
+        return false;
+      }
+      arenaPages[i] = pa;
+    }
+    if (scratch0Mem && s0Pages) {
+      uint8_t *s0Cached = static_cast<uint8_t *>(scratch0Mem->getBytesNoCopy());
+      if (!s0Cached) {
+        freeAll();
+        return false;
+      }
+      bzero(s0Cached, s0Bytes);
+      ::cleanToPoc(s0Cached, s0Bytes);
+      const unsigned s0Base = layout.s0Start / 4096u;
+      for (unsigned i = 0; i < s0Pages && (s0Base + i) < arenaPageCount; ++i) {
+        IOByteCount seg = 0;
+        const uint64_t pa = scratch0Mem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
+        if (seg < 4096 || !rememberPage(pa)) {
+          ::note("dma: slice page reject kind=scratch0 idx=%u pa=%#llx seg=%llu", i, (unsigned long long)pa,
+                 (unsigned long long)seg);
+          freeAll();
+          return false;
+        }
+        arenaPages[s0Base + i] = pa;
+      }
+    }
+    arenaCpu = reinterpret_cast<volatile uint8_t *>(arenaCached);
+    return true;
+  }
+
+  bool reclaimScratch0(const session::Layout &layout, vsmmu::Tables &tables, const vsmmu::Plan &plan, Ops<KernelHw> &ops)
+  {
+    if (!scratch0Mem || layout.s0End <= layout.s0Start) return false;
+    const unsigned s0Pages = (layout.s0End - layout.s0Start) / 4096u;
+    const uint32_t s0Iova = layout.baseIova + layout.s0Start;
+    (void)arena::unmapTierPages(tables, s0Iova, s0Pages);
+    direct::cleanL3Range(tables, s0Iova, s0Pages, ::cleanToPoc);
+    if (plan.bank != ~0u) (void)vsmmu::tlbSync(ops, plan.cb());
+    if (scratch0Prepared) {
+      scratch0Mem->complete();
+      scratch0Prepared = false;
+    }
+    scratch0Mem->release();
+    scratch0Mem = nullptr;
+    if (arenaPages) {
+      const unsigned base = layout.s0Start / 4096u;
+      for (unsigned i = 0; i < s0Pages && (base + i) < arenaPageCount; ++i) arenaPages[base + i] = 0;
+    }
+    return true;
+  }
+
+  bool allocFallbackRaw(uint32_t offStart, uint32_t bytes, uint64_t *pagePas, unsigned pageCount)
+  {
+    if (rawMem || !bytes || !pagePas || !pageCount || (bytes & 4095u) != 0) return false;
+    rawMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), bytes,
+                                                              0x0000000ffffff000ull);
+    if (!rawMem || rawMem->prepare() != kIOReturnSuccess) {
+      if (rawMem) { rawMem->release(); rawMem = nullptr; }
+      return false;
+    }
+    rawPrepared = true;
+    uint8_t *cached = static_cast<uint8_t *>(rawMem->getBytesNoCopy());
+    if (!cached) {
+      rawMem->complete(); rawMem->release(); rawMem = nullptr; rawPrepared = false;
+      return false;
+    }
+    bzero(cached, bytes);
+    ::cleanToPoc(cached, bytes);
+    for (unsigned i = 0; i < pageCount; ++i) {
+      IOByteCount seg = 0;
+      const uint64_t pa = rawMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
+      if (seg < 4096 || !rememberPage(pa)) {
+        rawMem->complete(); rawMem->release(); rawMem = nullptr; rawPrepared = false;
+        return false;
+      }
+      pagePas[i] = pa;
+    }
+    rawCpu = reinterpret_cast<volatile uint8_t *>(cached);
+    rawBaseOff = offStart;
+    rawBytes = bytes;
+    return true;
+  }
+
+  void freeAll()
+  {
+    if (rawMem) { if (rawPrepared) rawMem->complete(); rawMem->release(); rawMem = nullptr; }
+    if (scratch0Mem) { if (scratch0Prepared) scratch0Mem->complete(); scratch0Mem->release(); scratch0Mem = nullptr; }
+    if (arenaMem) { if (arenaPrepared) arenaMem->complete(); arenaMem->release(); arenaMem = nullptr; }
+    rawPrepared = scratch0Prepared = arenaPrepared = false;
+    arenaCpu = rawCpu = nullptr;
+    rawBaseOff = rawBytes = 0;
+    if (arenaPages) { IOFreeData(arenaPages, uint64_t(arenaPageCount) * sizeof(uint64_t)); arenaPages = nullptr; arenaPageCount = 0; }
+    if (uniquePages) { IOFreeData(uniquePages, uint64_t(uniqueCapacity) * sizeof(uint64_t)); uniquePages = nullptr; uniqueCapacity = 0; }
+  }
+  ~SessionBacking() { freeAll(); }
+};
+
+// Shared V3 core + per-session isolated Arena slice and ZC window.
+struct NativeSession {
+  Bringup<KernelHw> &core;
+  unsigned slot = 0;
+  uint32_t sid = 0;
+  uint32_t arenaBase = session::kArenaBase;
+  uint32_t arenaAperture = session::kMaxArenaBytes;
+  uint32_t zcWindowBase = vsmmu::kZcMultiLowBase;
+  uint32_t zcSlotStride = vsmmu::kZcSlotStride4K;
+  session::Layout layout;
+  SessionBacking backing;
   session::SelfTest<Bringup<KernelHw>> tx;
   IOMemoryDescriptor *loans[stream::Raws] = {};
   IOMemoryDescriptor *rawSubMems[stream::Raws] = {};
@@ -967,22 +1143,38 @@ struct NativeOwner {
   uint64_t lastSubmitUs = 0;
   uint64_t recentFrameUs = 0;
   bool prepared = false, attempted = false;
-  NativeOwner() : core(hw), tx(core, core.layout) {}
-  void maybeScaleOpp(bool idle)
+
+  explicit NativeSession(unsigned s, uint32_t id, uint32_t aBase, uint32_t aBytes, uint32_t zBase, uint32_t zStride)
+      : core(gBringup), slot(s), sid(id), arenaBase(aBase), arenaAperture(aBytes),
+        zcWindowBase(zBase), zcSlotStride(zStride), tx(core, layout) {}
+
+  uint32_t zcIovaForSlot(unsigned s) const
   {
-    if (!prepared || !core.power.st.on) return;
-    const unsigned next = gov.evaluate(::nowUs(), tx.ledger.pending, recentFrameUs, idle);
-    if (next != core.power.st.currentOpp) (void)core.power.setOpp(next);
+    return geomPlan.is8K() ? vsmmu::zcSlotIova8K(s) : vsmmu::zcWindowSlotIova(zcWindowBase, zcSlotStride, s);
   }
-  void releaseSubMems() {
+  void releaseSubMems()
+  {
     for (auto *&m : rawSubMems) if (m) { m->release(); m = nullptr; }
     if (zcPageScratch) { IOFreeData(zcPageScratch, uint64_t(zcPageCap) * sizeof(uint64_t)); zcPageScratch = nullptr; zcPageCap = 0; }
   }
-  ~NativeOwner() { releaseSubMems(); }
+  ~NativeSession() { releaseSubMems(); }
 };
-IOLock *gNativeLock;
-stream::Owner gNativeState;
-NativeOwner *gNativeOwner;
+
+IOLock *gNativeLock, *gNativeOpLock;
+stream::SessionScheduler gScheduler;
+NativeSession *gDecoders[stream::kMaxDecoderSlots] = {};
+struct NativeOp {
+  bool locked;
+  NativeOp() : locked(gNativeOpLock != nullptr) { if (locked) IOLockLock(gNativeOpLock); }
+  ~NativeOp() { if (locked) IOLockUnlock(gNativeOpLock); }
+};
+NativeSession *findDecoderLocked(uint32_t sid, unsigned *outSlot = nullptr)
+{
+  const int idx = gScheduler.findSlot(sid);
+  if (idx < 0 || !gDecoders[idx] || gDecoders[idx]->sid != sid) return nullptr;
+  if (outSlot) *outSlot = unsigned(idx);
+  return gDecoders[idx];
+}
 struct NativeEncOwner {
   KernelHw hw;
   Bringup<KernelHw> core;
@@ -996,7 +1188,7 @@ NativeEncOwner *gNativeEncOwner;
 IOService *gVideoService;
 session::Observation gPreviousNative;
 bool gTimeoutCaptured=false;
-// Independent of NativeOwner lifetime: PAS teardown and owner deletion cannot
+// Independent of NativeSession lifetime: PAS teardown and owner deletion cannot
 // erase this evidence. IOLog is also collected by the existing event-window export.
 struct SnapshotText {
   char text[32768]={};
@@ -1017,16 +1209,178 @@ void nativeTimeoutSnapshot(void *context,const session::SelfTest<Bringup<KernelH
 {
   if(gTimeoutCaptured)return;
   gTimeoutCaptured=true;
-  auto &owner=*static_cast<NativeOwner *>(context);
+  auto &owner=*static_cast<NativeSession *>(context);
   // All sampling precedes formatting/logging and any worker error cleanup.
   gTimeoutCurrent=tx.observation();
   gTimeoutHardware.capture(owner.core);
   auto &s=gTimeoutText;
-  s.note("V6f native owner prepared %u attempted %u phase %u serial %u previous-valid %u",
-    unsigned(owner.prepared),unsigned(owner.attempted),unsigned(gNativeState.phase),gNativeState.serial,unsigned(gPreviousNative.sid!=0));
+  s.note("V6f native owner slot %u sid %08x prepared %u attempted %u active %u previous-valid %u",
+    owner.slot,owner.sid,unsigned(owner.prepared),unsigned(owner.attempted),
+    gScheduler.activeDecoderCount(),unsigned(gPreviousNative.sid!=0));
   session::printTimeoutObservation(s,gTimeoutHardware,gPreviousNative,gTimeoutCurrent,owner.history);
   const bool exported=gVideoService&&gVideoService->setProperty("piano-video-first-error",s.text);
   ::note("V6f snapshot exported IORegistry %u bytes %u truncated %u",unsigned(exported),s.used,unsigned(s.truncated));
+}
+
+void kickIrqFromDispatcher(void *) { gIrisIrq.kick(); }
+
+bool reclaimSessionScratch0(void *ctx)
+{
+  auto *s = static_cast<NativeSession *>(ctx);
+  if (!s || !gSharedCoreBooted) return false;
+  if (!s->backing.reclaimScratch0(s->layout, gBringup.tables, gBringup.plan, gBringup.ops)) return false;
+  (void)s->mixedArena.releaseTier(arena::Tier::Scratch0);
+  if (gNativeLock) {
+    IOLockLock(gNativeLock);
+    gScheduler.updateWired(s->sid, uint32_t(s->mixedArena.wiredBytes));
+    IOLockUnlock(gNativeLock);
+  }
+  return true;
+}
+
+int ensureSharedCoreLocked(unsigned initialOpp)
+{
+  if (gCoreQuarantineReason) return kErrSmmu;
+  if (gSharedCoreBooted) return 0;
+  Options options;
+  options.level = 6;
+  options.sharedCore = true;
+  options.mmcxFloor = gArgs.mmcxFloor;
+  options.targetOpp = initialOpp;
+  const int rc = gBringup.run(options);
+  if (rc) {
+    if (gBringup.dmaHeld) {
+      gCoreQuarantineReason = rc;
+      if (gNativeLock) { IOLockLock(gNativeLock); gScheduler.quarantine(); IOLockUnlock(gNativeLock); }
+    }
+    return rc;
+  }
+  gSharedCoreBooted = true;
+  gNativeDispatcher.wakeFn = kickIrqFromDispatcher;
+  gNativeDispatcher.wakeCtx = nullptr;
+  return 0;
+}
+
+void updateSharedOppLocked(bool idleFallback)
+{
+  if (!gSharedCoreBooted || !gBringup.power.st.on) return;
+  const uint64_t now = ::nowUs();
+  unsigned maxOpp = gArgs.oppMin;
+  bool anyActive = false;
+  for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
+    NativeSession *s = gDecoders[i];
+    if (!s || !s->prepared) continue;
+    anyActive = true;
+    const unsigned next = s->gov.evaluate(now, s->tx.ledger.pending, s->recentFrameUs,
+                                          idleFallback && s->tx.ledger.pending == 0);
+    if (next > maxOpp) maxOpp = next;
+  }
+  if (!anyActive) maxOpp = gArgs.oppMin;
+  if (maxOpp != gBringup.power.st.currentOpp) (void)gBringup.power.setOpp(maxOpp);
+}
+
+int closeDecoderLocked(uint32_t sid, bool *outBusy = nullptr)
+{
+  if (outBusy) *outBusy = false;
+  unsigned slot = 0;
+  NativeSession *s = nullptr;
+  bool loans = false;
+  {
+    IOLockLock(gNativeLock);
+    s = findDecoderLocked(sid, &slot);
+    if (s) {
+      for (auto *p : s->loans) loans |= (p != nullptr);
+      for (const auto &z : s->tx.zcSlots) loans |= z.held;
+    }
+    const int start = gScheduler.closing(sid, loans, &slot);
+    IOLockUnlock(gNativeLock);
+    if (start) {
+      if (start == -16 && outBusy) *outBusy = true;
+      return start;
+    }
+  }
+  int rc = 0;
+  bool held = false;
+  if (s) {
+    if (s->attempted) {
+      s->tx.ledger.cancel();
+      rc = s->tx.shutdown();
+      note("V6 ownership session %08x slot %u input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",
+           sid, slot, s->tx.ledger.inputReuse, s->tx.ledger.rawReuse, s->tx.ledger.highWater,
+           s->tx.ledger.cancelled, unsigned(loans));
+    }
+    gNativeDispatcher.detach(s->tx);
+
+    // Unmap all ZC L3 leaves for this session before releasing its backing/slot.
+    if (gSharedCoreBooted) {
+      bool anyZc = false;
+      for (unsigned i = 0; i < stream::ZcSlots; ++i) {
+        if (s->zcPageCounts[i]) {
+          const uint32_t iova = s->zcIovaForSlot(i);
+          (void)vsmmu::restoreL3Leaves(gBringup.tables, iova, s->zcPageCounts[i], nullptr, 0ull);
+          direct::cleanL3Range(gBringup.tables, iova, s->zcPageCounts[i], ::cleanToPoc);
+          s->zcPageCounts[i] = 0;
+          s->tx.zcSlots[i] = {};
+          anyZc = true;
+        }
+      }
+      if (anyZc && gBringup.routed.bank) (void)vsmmu::tlbSync(gBringup.ops, gBringup.plan.cb());
+    }
+
+    const bool cleanClose = !s->attempted || s->tx.r.closed;
+    if (s->prepared && !cleanClose) {
+      held = true;
+      gCoreQuarantineReason = rc ? rc : kErrHfi;
+    } else {
+      if (s->prepared && gSharedCoreBooted) {
+        (void)session::unmapArenaSlice(gBringup.tables, s->layout);
+        direct::cleanL3Range(gBringup.tables, s->layout.baseIova, s->layout.arenaPages, ::cleanToPoc);
+        if (gBringup.routed.bank) (void)vsmmu::tlbSync(gBringup.ops, gBringup.plan.cb());
+      }
+      s->releaseSubMems();
+      s->backing.freeAll();
+    }
+
+    gPreviousNative = s->tx.observation();
+    gPreviousNative.closeRc = rc;
+    gPreviousNative.teardownRc = gBringup.teardownRc;
+    gPreviousNative.dmaHeld = held;
+    note("V6 native close session %08x slot %u result %d ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u STOP %u/%u CLOSE %u "
+         "held %u watchdog %u fault-bits %08x", sid, slot, rc, s->tx.r.etb, s->tx.r.ebd, s->tx.r.psc,
+         s->tx.r.decoded, unsigned(s->tx.r.drainAck), unsigned(s->tx.r.last), unsigned(s->tx.r.stopRaw),
+         unsigned(s->tx.r.stopInput), unsigned(s->tx.r.closed), unsigned(held),
+         unsigned(gBringup.watchdogSeen != 0), gBringup.rep.fsr);
+    if (!held) {
+      delete s;
+      gDecoders[slot] = nullptr;
+    }
+  }
+  unsigned activeLeft = 0;
+  bool encIdle = true;
+  {
+    IOLockLock(gNativeLock);
+    gScheduler.closed(slot, held);
+    if (held) gScheduler.quarantine();
+    activeLeft = gScheduler.activeDecoderCount();
+    encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
+    IOLockUnlock(gNativeLock);
+  }
+  if (!gCoreQuarantineReason && activeLeft == 0 && encIdle && gSharedCoreBooted) {
+    const int un = gBringup.teardown();
+    if (!rc) rc = un;
+    gSharedCoreBooted = false;
+    if (gBringup.dmaHeld) {
+      gCoreQuarantineReason = un ? un : kErrSmmu;
+      IOLockLock(gNativeLock);
+      gScheduler.quarantine();
+      IOLockUnlock(gNativeLock);
+    } else {
+      unmapAll();
+    }
+  } else if (gSharedCoreBooted) {
+    updateSharedOppLocked(true);
+  }
+  return rc;
 }
 
 void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
@@ -1040,7 +1394,7 @@ void hashBytes(const uint8_t *bytes, uint32_t size, char text[65])
 
 extern "C" bool piano_video_native_ready(void)
 {
-  return gArgs.level == 6 && gNativeLock;
+  return gArgs.level == 6 && gNativeLock && gNativeOpLock && !gCoreQuarantineReason;
 }
 
 extern "C" bool piano_video_native_zc_enabled(void)
@@ -1083,50 +1437,215 @@ extern "C" bool piano_video_native_hevc10_enabled(void)
   return gArgs.hevc10 != 0;
 }
 
+extern "C" bool piano_video_native_av1_10bit_enabled(void)
+{
+  return gArgs.av110 != 0;
+}
+
+extern "C" unsigned piano_video_native_active_sessions(void)
+{
+  if (!gNativeLock) return 0u;
+  IOLockLock(gNativeLock);
+  const unsigned n = gScheduler.activeDecoderCount();
+  IOLockUnlock(gNativeLock);
+  return n;
+}
+
+extern "C" uint64_t piano_video_native_active_pixels(void)
+{
+  if (!gNativeLock) return 0ull;
+  IOLockLock(gNativeLock);
+  const uint64_t px = gScheduler.activePixels();
+  IOLockUnlock(gNativeLock);
+  return px;
+}
+
+extern "C" uint64_t piano_video_native_active_wired_bytes(void)
+{
+  if (!gNativeLock) return 0ull;
+  IOLockLock(gNativeLock);
+  const uint64_t w = gScheduler.activeWiredBytes();
+  IOLockUnlock(gNativeLock);
+  return w;
+}
+
+extern "C" bool piano_video_native_zc_slot_busy(uint32_t sid, uint32_t slot)
+{
+  if (!piano_video_native_ready() || slot >= stream::ZcSlots) return false;
+  NativeOp op;
+  NativeSession *s = findDecoderLocked(sid);
+  if (!s) return false;
+  return s->tx.zcSlots[slot].queued || s->tx.zcSlots[slot].held;
+}
+
+extern "C" void piano_video_native_mark_idle(uint32_t sid, bool idleDrained)
+{
+  if (!gNativeLock || !sid) return;
+  const uint64_t now = ::nowUs();
+  IOLockLock(gNativeLock);
+  gScheduler.touch(sid, now, idleDrained);
+  IOLockUnlock(gNativeLock);
+}
+
 extern "C" bool piano_video_native_last_ebd(uint32_t sid, uint64_t *token, uint64_t *us)
 {
-  if (!gNativeOwner || !gNativeState.owns(sid) || !token || !us) return false;
-  if (!gNativeOwner->tx.lastEbdUs) return false;
-  *token = gNativeOwner->tx.lastEbdToken;
-  *us = gNativeOwner->tx.lastEbdUs;
+  if (!token || !us || !gNativeOpLock) return false;
+  NativeOp op;
+  NativeSession *s = findDecoderLocked(sid);
+  if (!s || !s->tx.lastEbdUs) return false;
+  *token = s->tx.lastEbdToken;
+  *us = s->tx.lastEbdUs;
   return true;
 }
 
-static void cleanZcRangeTables(NativeOwner &o, uint32_t iovaBase, unsigned pageCount)
+static void cleanZcRangeTables(NativeSession &s, uint32_t iovaBase, unsigned pageCount)
 {
-  direct::cleanL3Range(o.core.tables, iovaBase, pageCount, ::cleanToPoc);
+  direct::cleanL3Range(s.core.tables, iovaBase, pageCount, ::cleanToPoc);
 }
 
 static uint32_t gBusyLogCount = 0;
 
-extern "C" int piano_video_native_open(uint32_t *sessionId)
+extern "C" int piano_video_native_open_budget(uint32_t *sessionId, const codec::Config *format, bool directOutput)
 {
-  if (!piano_video_native_ready()) return -45;
+  if (!piano_video_native_ready()) return -12910;
+  if (!sessionId) return -22;
+  *sessionId = 0;
+
+  geometry::Spec gspec;
+  if (format && format->valid()) {
+    gspec.codec = format->kind;
+    gspec.width = format->codedWidth ? format->codedWidth : format->width;
+    gspec.height = format->codedHeight ? format->codedHeight : format->height;
+    gspec.bitDepth = format->bitDepth ? format->bitDepth : 8u;
+  } else {
+    gspec.codec = session::Codec::Avc;
+    gspec.width = 1920u;
+    gspec.height = 1080u;
+    gspec.bitDepth = 8u;
+  }
+  const bool is8K = uint64_t(gspec.width) * uint64_t(gspec.height) > geometry::kMaxCodedArea;
+  const bool is4K = !is8K && (uint64_t(gspec.width) * uint64_t(gspec.height) > 1920ull * 1088ull);
+  gspec.requestedN = is8K ? 8u
+                   : (gspec.codec == session::Codec::Av1) ? 11u
+                   : (gspec.codec == session::Codec::Vp9) ? 9u
+                   : (is4K ? (gspec.bitDepth == 10u ? 12u : 16u) : 16u);
+  gspec.directOutput = directOutput;
+  gspec.budgetBytes = 0u;
+  const geometry::Plan plan = geometry::compute(gspec);
+  if (!plan.valid) {
+    note("V6 budget reject: %ux%u %ubit %s -> -12910", gspec.width, gspec.height, gspec.bitDepth,
+         plan.rejectReason ? plan.rejectReason : "invalid-geometry");
+    return -12910;
+  }
+
+  stream::SessionBudgetReq req;
+  req.width = format && format->width ? format->width : gspec.width;
+  req.height = format && format->height ? format->height : gspec.height;
+  req.codedW = plan.codedW;
+  req.codedH = plan.codedH;
+  req.wiredBytes = plan.peakWiredBytes;
+  req.arenaBytes = plan.arenaSliceBytes;
+  req.zcSlotStride = is8K ? vsmmu::kZcSlotStride8K : (is4K ? vsmmu::kZcSlotStride4K : vsmmu::kZcSlotStride1080p);
+  req.tenBit = plan.tenBit;
+  req.is4K = is4K;
+  req.is8K = is8K;
+  req.directOutput = directOutput;
+
+  const uint64_t now = ::nowUs();
+  unsigned slot = 0;
+  uint32_t victimSid = 0;
+  unsigned victimSlot = 0;
+  bool tryEvict = false;
+
   IOLockLock(gNativeLock);
-  const int rc = gNativeState.acquire(sessionId);
+  stream::AdmitError err = gScheduler.admit(req, now, sessionId, &slot);
+  if (err == stream::AdmitError::OverBudget)
+    tryEvict = gScheduler.findEvictVictim(req, now, &victimSid, &victimSlot);
+  const unsigned activeN = gScheduler.activeDecoderCount();
+  const uint64_t activePx = gScheduler.activePixels();
+  const uint64_t activeWired = gScheduler.activeWiredBytes();
   IOLockUnlock(gNativeLock);
-  if (rc == 0) gBusyLogCount = 0;
-  if (rc != -16 || (gBusyLogCount++ & 255u) == 0u)
-    note("V5 native reserve result %d session %08x firmware-open 0", rc, rc ? 0 : *sessionId);
-  return rc;
+
+  if (tryEvict) {
+    NativeOp op;
+    bool victimStillIdle = false;
+    IOLockLock(gNativeLock);
+    const auto &vs = gScheduler.slots[victimSlot];
+    if (vs.phase == stream::Owner::Running && vs.sid == victimSid && vs.idleDrained &&
+        now >= vs.lastActivityUs && (now - vs.lastActivityUs) >= stream::kEvictIdleUs) {
+      NativeSession *v = gDecoders[victimSlot];
+      bool busy = false;
+      if (v) {
+        for (auto *p : v->loans) busy |= (p != nullptr);
+        for (const auto &z : v->tx.zcSlots) busy |= (z.queued || z.held);
+      }
+      victimStillIdle = !busy;
+    }
+    IOLockUnlock(gNativeLock);
+
+    if (victimStillIdle) {
+      note("V6 budget evicting idle LRU session %08x (slot %u) for %ux%u", victimSid, victimSlot, req.width, req.height);
+      (void)closeDecoderLocked(victimSid);
+      IOLockLock(gNativeLock);
+      err = gScheduler.admit(req, ::nowUs(), sessionId, &slot);
+      IOLockUnlock(gNativeLock);
+    }
+  }
+
+  if (err != stream::AdmitError::Ok) {
+    if ((gBusyLogCount++ & 63u) == 0u)
+      note("V6 budget decline %ux%u %ubit wired=%u MiB slice=%u MiB (active=%u px=%llu wired=%llu MiB) -> -12910",
+           req.width, req.height, gspec.bitDepth, req.wiredBytes >> 20, req.arenaBytes >> 20,
+           activeN, (unsigned long long)activePx, (unsigned long long)(activeWired >> 20));
+    return -12910;
+  }
+
+  gBusyLogCount = 0;
+  IOLockLock(gNativeLock);
+  const auto &sl = gScheduler.slots[slot];
+  note("V6 multi-session admit slot=%u sid=%08x %ux%u %ubit arena=[%08x,+%uMiB) zc=%08x/%uMiB active=%u",
+       slot, *sessionId, req.width, req.height, gspec.bitDepth, sl.arenaBase, sl.arenaBytes >> 20,
+       sl.zcBase, sl.zcStride >> 20, gScheduler.activeDecoderCount());
+  IOLockUnlock(gNativeLock);
+  return 0;
 }
 
-extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format)
+extern "C" int piano_video_native_open(uint32_t *sessionId)
+{
+  return piano_video_native_open_budget(sessionId, nullptr, gArgs.directMode != 0);
+}
+
+static int prepareDecoderLocked(uint32_t sid, const codec::Config *format)
 {
   if (!piano_video_native_ready() || !format) return -22;
-  IOLockLock(gNativeLock);
-  const bool ours = gNativeState.owns(sid);
-  IOLockUnlock(gNativeLock);
-  if (!ours) return -22;
-  NativeOwner *owner = gNativeOwner;
-  if (owner) return owner->config.same(*format) && owner->prepared ? 0 : -22;
-  owner = new NativeOwner;
-  if (!owner) return kErrNoMemory;
-  gNativeOwner = owner;
-  owner->config = *format;
-  owner->tx.timeoutObserver = nativeTimeoutSnapshot;
-  owner->tx.observerContext = owner;
-  owner->tx.history = &owner->history;
+  unsigned slot = 0;
+  uint32_t aBase = 0, aBytes = 0, zBase = 0, zStride = 0;
+  {
+    IOLockLock(gNativeLock);
+    const int idx = gScheduler.findSlot(sid);
+    if (idx < 0) {
+      IOLockUnlock(gNativeLock);
+      return -22;
+    }
+    slot = unsigned(idx);
+    aBase = gScheduler.slots[slot].arenaBase;
+    aBytes = gScheduler.slots[slot].arenaBytes;
+    zBase = gScheduler.slots[slot].zcBase;
+    zStride = gScheduler.slots[slot].zcStride;
+    IOLockUnlock(gNativeLock);
+  }
+  NativeSession *s = gDecoders[slot];
+  if (s) return (s->sid == sid && s->config.same(*format) && s->prepared) ? 0 : -22;
+
+  s = new NativeSession(slot, sid, aBase, aBytes, zBase, zStride);
+  if (!s) return kErrNoMemory;
+  s->config = *format;
+  s->tx.timeoutObserver = nativeTimeoutSnapshot;
+  s->tx.observerContext = s;
+  s->tx.history = &s->history;
+  s->tx.scratch0ReclaimFn = reclaimSessionScratch0;
+  s->tx.scratch0ReclaimCtx = s;
+
   const bool wantDirect = (gArgs.directMode != 0);
   geometry::Spec gspec;
   gspec.codec = format->kind;
@@ -1134,80 +1653,113 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
   gspec.height = format->codedHeight;
   gspec.bitDepth = format->bitDepth ? format->bitDepth : 8u;
   const bool is8K = uint64_t(format->codedWidth) * uint64_t(format->codedHeight) > geometry::kMaxCodedArea;
-  const bool is4K = uint64_t(format->codedWidth) * uint64_t(format->codedHeight) > 1920ull * 1088ull;
-  gspec.requestedN = is8K ? 8u : (is4K ? (gspec.bitDepth == 10u ? 12u : 16u) : 24u);
+  const bool is4K = !is8K && (uint64_t(format->codedWidth) * uint64_t(format->codedHeight) > 1920ull * 1088ull);
+  gspec.requestedN = is8K ? 8u
+                   : (gspec.codec == session::Codec::Av1) ? 11u
+                   : (gspec.codec == session::Codec::Vp9) ? 9u
+                   : (is4K ? (gspec.bitDepth == 10u ? 12u : 16u) : 16u);
   gspec.directOutput = wantDirect;
-  gspec.budgetBytes = 0;
-  owner->geomPlan = geometry::compute(gspec);
-  if (!owner->geomPlan.valid || !owner->mixedArena.init(owner->geomPlan)) {
-    note("V6 geometry reject: %s", owner->geomPlan.rejectReason ? owner->geomPlan.rejectReason : "mixed-arena");
-    delete owner;
-    gNativeOwner = nullptr;
+  gspec.budgetBytes = 0u;
+  s->geomPlan = geometry::compute(gspec);
+  if (!s->geomPlan.valid || !s->mixedArena.init(s->geomPlan, aBase)) {
+    note("V6 geometry reject slot=%u: %s", slot, s->geomPlan.rejectReason ? s->geomPlan.rejectReason : "mixed-arena");
+    delete s;
+    return -12910;
+  }
+  if (!s->layout.init(format->kind, s->geomPlan.codedW, s->geomPlan.codedH, s->geomPlan.dpbCount, 0u, 0u,
+                      s->geomPlan.tenBit, wantDirect, true) ||
+      !s->layout.setBase(aBase, aBytes)) {
+    note("V6 layout reject slot=%u base=%08x aperture=%u", slot, aBase, aBytes);
+    delete s;
+    return -12910;
+  }
+  if (!s->backing.allocMainAndScratch0(s->layout)) {
+    note("V6 backing alloc failed slot=%u", slot);
+    delete s;
     return kErrNoMemory;
   }
-  const unsigned baseOpp = opp::selectBase(owner->geomPlan.codedW, owner->geomPlan.codedH, is8K ? 30u : 60u,
-                                           owner->geomPlan.bitDepth, false);
+  s->tx.dmaArena = s->backing.arenaCpu;
+
+  const unsigned baseOpp = opp::selectBase(s->geomPlan.codedW, s->geomPlan.codedH, is8K ? 30u : 60u,
+                                           s->geomPlan.bitDepth, false);
   const unsigned targetOpp = opp::clampOpp(baseOpp, gArgs.oppMin, gArgs.oppMax);
-  owner->gov.init(targetOpp, gArgs.oppMin, gArgs.oppMax, ::nowUs());
-  Options options;
-  options.level = 6;
-  options.mmcxFloor = gArgs.mmcxFloor;
-  options.codec = format->kind;
-  options.maxWidth = owner->geomPlan.codedW;
-  options.maxHeight = owner->geomPlan.codedH;
-  options.tenBit = owner->geomPlan.tenBit;
-  options.targetOpp = targetOpp;
-  options.maxN = owner->geomPlan.dpbCount;
-  options.omitArenaRaw = wantDirect;
-  options.mixedArena = true;
-  const unsigned zcTables = owner->geomPlan.is8K() ? vsmmu::kZcTablePages8K : vsmmu::kZcTablePages;
-  const unsigned fallbackTablePages =
-      wantDirect ? (((owner->geomPlan.fallbackRawCount * owner->geomPlan.rawCap + (2u << 20) - 1u) / (2u << 20)) + 2u) : 0u;
-  options.extraTablePages = zcTables + fallbackTablePages;
-  const int rc = owner->core.run(options);
-  owner->prepared = rc == 0;
-  if (!rc) {
-    (void)owner->mixedArena.reserveTier(arena::Tier::Fixed, owner->geomPlan.fixedBytes);
-    (void)owner->mixedArena.reserveTier(arena::Tier::Scratch1, owner->geomPlan.scratch1Bytes);
-    (void)owner->mixedArena.reserveTier(arena::Tier::Dpb, owner->geomPlan.dpbBytes);
-    (void)owner->mixedArena.reserveTier(arena::Tier::Scratch0, owner->geomPlan.scratch0Bytes);
-    if (!wantDirect) (void)owner->mixedArena.reserveTier(arena::Tier::Raw, owner->geomPlan.rawBytes);
-    owner->tx.streaming = true;
-    owner->tx.codec = format->kind;
-    owner->tx.expectedWidth = format->width;
-    owner->tx.expectedHeight = format->height;
-    owner->tx.expectedCodedW = format->codedWidth;
-    owner->tx.expectedCodedH = format->codedHeight;
-    owner->tx.expectedPoc = format->pocType();
-    owner->tx.expectedProfile = format->hfiProfile();
-    owner->tx.expectedLevel = format->hfiLevel();
-    owner->tx.expectedTier = format->hfiTier();
-    owner->tx.expectedBitDepth = format->bitDepth ? format->bitDepth : 8u;
-    owner->tx.psc.resolution = (format->codedWidth << 16) | format->codedHeight;
-    owner->tx.psc.crop[0] = (format->cropLeft << 16) | format->cropTop;
-    owner->tx.psc.crop[1] = (format->cropRight << 16) | format->cropBottom;
-    owner->tx.psc.depth = options.tenBit ? 0x000a000au : 0x00080008u;
-    owner->tx.psc.poc = owner->tx.expectedPoc;
-    owner->tx.psc.profile = owner->tx.expectedProfile;
-    owner->tx.psc.level = owner->tx.expectedLevel;
-    owner->tx.psc.tier = owner->tx.expectedTier;
-    note("V6 mixed-arena %ux%u %ubit N=%u direct=%u wired=%u MiB peak<=%u MiB OPP=%u (%u MHz) irq=%u",
-         owner->geomPlan.codedW, owner->geomPlan.codedH, owner->geomPlan.bitDepth, owner->geomPlan.dpbCount,
-         unsigned(wantDirect), unsigned(owner->mixedArena.wiredBytes >> 20), unsigned(owner->mixedArena.hardCapBytes >> 20),
-         targetOpp, kOppTable[targetOpp].mhz, unsigned(gIrisIrq.ctrl.isArmed()));
+  s->gov.init(targetOpp, gArgs.oppMin, gArgs.oppMax, ::nowUs());
+
+  const int coreRc = ensureSharedCoreLocked(targetOpp);
+  if (coreRc) {
+    delete s;
+    return coreRc;
   }
-  return rc;
+  if (!session::mapArenaSlice(gBringup.tables, gBringup.nextTablePage, s->layout, s->backing.arenaPages)) {
+    note("V6 SMMU slice map failed slot=%u base=%08x", slot, aBase);
+    delete s;
+    return kErrSmmu;
+  }
+  direct::cleanL3Range(gBringup.tables, s->layout.baseIova, s->layout.arenaPages, ::cleanToPoc);
+  if (gBringup.routed.bank && !vsmmu::tlbSync(gBringup.ops, gBringup.plan.cb())) {
+    (void)session::unmapArenaSlice(gBringup.tables, s->layout);
+    delete s;
+    return kErrSmmu;
+  }
+  if (!gNativeDispatcher.attach(slot, s->tx)) {
+    (void)session::unmapArenaSlice(gBringup.tables, s->layout);
+    delete s;
+    return kErrNoMemory;
+  }
+
+  gDecoders[slot] = s;
+  s->prepared = true;
+  (void)s->mixedArena.reserveTier(arena::Tier::Fixed, s->geomPlan.fixedBytes);
+  (void)s->mixedArena.reserveTier(arena::Tier::Scratch1, s->geomPlan.scratch1Bytes);
+  (void)s->mixedArena.reserveTier(arena::Tier::Dpb, s->geomPlan.dpbBytes);
+  (void)s->mixedArena.reserveTier(arena::Tier::Scratch0, s->geomPlan.scratch0Bytes);
+  if (!wantDirect) (void)s->mixedArena.reserveTier(arena::Tier::Raw, s->geomPlan.rawBytes);
+  s->tx.streaming = true;
+  s->tx.codec = format->kind;
+  s->tx.expectedWidth = format->width;
+  s->tx.expectedHeight = format->height;
+  s->tx.expectedCodedW = format->codedWidth;
+  s->tx.expectedCodedH = format->codedHeight;
+  s->tx.expectedPoc = format->pocType();
+  s->tx.expectedProfile = format->hfiProfile();
+  s->tx.expectedLevel = format->hfiLevel();
+  s->tx.expectedTier = format->hfiTier();
+  s->tx.expectedBitDepth = format->bitDepth ? format->bitDepth : 8u;
+  s->tx.psc.resolution = (format->codedWidth << 16) | format->codedHeight;
+  s->tx.psc.crop[0] = (format->cropLeft << 16) | format->cropTop;
+  s->tx.psc.crop[1] = (format->cropRight << 16) | format->cropBottom;
+  s->tx.psc.depth = s->geomPlan.tenBit ? 0x000a000au : 0x00080008u;
+  s->tx.psc.poc = s->tx.expectedPoc;
+  s->tx.psc.profile = s->tx.expectedProfile;
+  s->tx.psc.level = s->tx.expectedLevel;
+  s->tx.psc.tier = s->tx.expectedTier;
+  updateSharedOppLocked(false);
+  note("V6 mixed-arena slot=%u sid=%08x %ux%u %ubit N=%u direct=%u wired=%u MiB slice=[%08x,+%uMiB) OPP=%u (%u MHz) irq=%u",
+       slot, sid, s->geomPlan.codedW, s->geomPlan.codedH, s->geomPlan.bitDepth, s->geomPlan.dpbCount,
+       unsigned(wantDirect), unsigned(s->mixedArena.wiredBytes >> 20), aBase, aBytes >> 20,
+       gBringup.power.st.currentOpp, kOppTable[gBringup.power.st.currentOpp < 6u ? gBringup.power.st.currentOpp : 0u].mhz,
+       unsigned(gIrisIrq.ctrl.isArmed()));
+  return 0;
+}
+
+extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *format)
+{
+  if (!piano_video_native_ready() || !format) return -22;
+  NativeOp op;
+  return prepareDecoderLocked(sid, format);
 }
 
 extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDescriptor *mem, uint64_t byteOffset, uint32_t bytes)
 {
-  if (!piano_video_native_ready() || !gNativeOwner || !gNativeState.owns(sid) ||
-      slot >= vsmmu::kZcSlots || !mem || !bytes || (byteOffset & 4095ull) != 0)
+  if (!piano_video_native_ready() || slot >= vsmmu::kZcSlots || !mem || !bytes || (byteOffset & 4095ull) != 0)
     return -22;
-  NativeOwner &o = *gNativeOwner;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  NativeSession &o = *sp;
   if (!o.prepared || o.tx.zcSlots[slot].queued || o.tx.zcSlots[slot].held) return -16;
   const bool use8K = o.geomPlan.is8K();
-  const uint32_t slotStride = use8K ? vsmmu::kZcSlotStride8K : vsmmu::kZcSlotStride;
+  const uint32_t slotStride = use8K ? vsmmu::kZcSlotStride8K : o.zcSlotStride;
   const uint32_t alignedBytes = session::alignUp(bytes, 4096u);
   const unsigned pageCount = alignedBytes / 4096u;
   if (!pageCount || alignedBytes > slotStride || byteOffset + alignedBytes > mem->getLength())
@@ -1225,9 +1777,9 @@ extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDe
     if (seg < 4096 || !isXnuDramPage(pa)) return -22;
     o.zcPageScratch[i] = pa;
   }
-  const uint32_t iova = vsmmu::zcSlotIovaFor(slot, use8K);
+  const uint32_t iova = o.zcIovaForSlot(slot);
   if (o.tx.zcSlots[slot].mapped && o.zcPageCounts[slot] > pageCount) {
-    (void)vsmmu::restoreL3Leaves(o.core.tables, iova, o.zcPageCounts[slot], nullptr, o.core.dma.scratch);
+    (void)vsmmu::restoreL3Leaves(o.core.tables, iova, o.zcPageCounts[slot], nullptr, 0ull);
     cleanZcRangeTables(o, iova, o.zcPageCounts[slot]);
   }
   if (!vsmmu::rewriteL3Leaves(o.core.tables, o.core.nextTablePage, iova, o.zcPageScratch, pageCount))
@@ -1241,15 +1793,18 @@ extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDe
 
 extern "C" int piano_video_native_zc_unmap(uint32_t sid, uint32_t slot)
 {
-  if (!gNativeOwner || !gNativeState.owns(sid) || slot >= vsmmu::kZcSlots) return -22;
-  NativeOwner &o = *gNativeOwner;
+  if (!gNativeOpLock || slot >= vsmmu::kZcSlots) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  NativeSession &o = *sp;
   auto &z = o.tx.zcSlots[slot];
   if (!z.mapped) return 0;
   if (z.queued || z.held) return -16;
   const unsigned pages = o.zcPageCounts[slot];
-  const uint32_t iova = vsmmu::zcSlotIovaFor(slot, o.geomPlan.is8K());
-  if (pages) {
-    (void)vsmmu::restoreL3Leaves(o.core.tables, iova, pages, nullptr, o.core.dma.scratch);
+  const uint32_t iova = o.zcIovaForSlot(slot);
+  if (pages && gSharedCoreBooted) {
+    (void)vsmmu::restoreL3Leaves(o.core.tables, iova, pages, nullptr, 0ull);
     cleanZcRangeTables(o, iova, pages);
     if (o.core.routed.bank) (void)vsmmu::tlbSync(o.core.ops, o.core.plan.cb());
   }
@@ -1260,37 +1815,38 @@ extern "C" int piano_video_native_zc_unmap(uint32_t sid, uint32_t slot)
 
 extern "C" int piano_video_native_zc_queue(uint32_t sid, uint32_t slot, uint32_t bytes)
 {
-  if (!piano_video_native_ready() || !gNativeOwner || !gNativeState.owns(sid)) return -22;
-  return gNativeOwner->tx.queueZcRaw(slot, bytes);
+  if (!piano_video_native_ready()) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  return sp->tx.queueZcRaw(slot, bytes);
 }
 
-extern "C" int piano_video_native_zc_fallback(uint32_t sid)
+static int zcFallbackLocked(NativeSession &o)
 {
-  if (!piano_video_native_ready() || !gNativeOwner || !gNativeState.owns(sid)) return -22;
-  NativeOwner &o = *gNativeOwner;
-  if (o.core.layout.rawOmitted) {
+  if (o.layout.rawOmitted) {
     const uint64_t hardCap = o.geomPlan.is8K() ? geometry::kMuyu8KSessionHardCapBytes : geometry::kMuyuSessionHardCapBytes;
     if (o.mixedArena.hardCapBytes < hardCap)
       o.mixedArena.hardCapBytes = hardCap;
     unsigned fbCount = o.geomPlan.fallbackRawCount ? o.geomPlan.fallbackRawCount : 4u;
-    const uint32_t perRaw = geometry::alignedBytes16K(o.core.layout.rawCap);
+    const uint32_t perRaw = geometry::alignedBytes16K(o.layout.rawCap);
     uint32_t fbBytes = session::alignUp(fbCount * perRaw, 4096u);
     while (fbCount > 2u && !o.mixedArena.canFallbackRaw(fbBytes)) {
       --fbCount;
       fbBytes = session::alignUp(fbCount * perRaw, 4096u);
     }
-    if (!o.mixedArena.canFallbackRaw(fbBytes) || !o.core.layout.appendFallbackRaw(fbCount))
+    if (!o.mixedArena.canFallbackRaw(fbBytes) || !o.layout.appendFallbackRaw(fbCount))
       return kErrNoMemory;
-    const uint32_t rawOffStart = o.core.layout.rawStart;
+    const uint32_t rawOffStart = o.layout.rawStart;
     const unsigned totalRawPages = fbBytes / 4096u;
     uint64_t *tmpPas = static_cast<uint64_t *>(IOMallocData(uint64_t(totalRawPages) * sizeof(uint64_t)));
     if (!tmpPas) return kErrNoMemory;
-    if (!o.hw.allocFallbackRaw(rawOffStart, fbBytes, tmpPas, totalRawPages)) {
+    if (!o.backing.allocFallbackRaw(rawOffStart, fbBytes, tmpPas, totalRawPages)) {
       IOFreeData(tmpPas, uint64_t(totalRawPages) * sizeof(uint64_t));
       return kErrNoMemory;
     }
     for (unsigned i = 0; i < fbCount; ++i) {
-      const auto *rb = o.core.layout.find(session::Raw, i);
+      const auto *rb = o.layout.find(session::Raw, i);
       if (!rb) { IOFreeData(tmpPas, uint64_t(totalRawPages) * sizeof(uint64_t)); return kErrHfi; }
       const unsigned pageOff = (rb->off - rawOffStart) / 4096u;
       const unsigned pages = session::alignUp(rb->capacity, 4096u) / 4096u;
@@ -1306,9 +1862,21 @@ extern "C" int piano_video_native_zc_fallback(uint32_t sid)
     }
     IOFreeData(tmpPas, uint64_t(totalRawPages) * sizeof(uint64_t));
     (void)o.mixedArena.reserveTier(arena::Tier::Raw, fbBytes);
-    note("V6 mixed-arena lazy fallback RAW allocated count=%u (%u MiB)", fbCount, fbBytes >> 20);
+    IOLockLock(gNativeLock);
+    gScheduler.updateWired(o.sid, uint32_t(o.mixedArena.wiredBytes));
+    IOLockUnlock(gNativeLock);
+    note("V6 mixed-arena slot=%u lazy fallback RAW allocated count=%u (%u MiB)", o.slot, fbCount, fbBytes >> 20);
   }
   return o.tx.fallbackToArenaRaw();
+}
+
+extern "C" int piano_video_native_zc_fallback(uint32_t sid)
+{
+  if (!piano_video_native_ready()) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  return zcFallbackLocked(*sp);
 }
 
 extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uint32_t size, uint64_t token,
@@ -1317,101 +1885,116 @@ extern "C" int piano_video_native_submit(uint32_t sid, const uint8_t *bytes, uin
   // Validate again at the internal boundary before powering or using DMA.
   bool isKey = false;
   if (!piano_video_native_ready() || !format || !format->normalized(bytes,size,&isKey)) return -22;
-  IOLockLock(gNativeLock);
-  const bool ours=gNativeState.owns(sid);
-  IOLockUnlock(gNativeLock);
-  if(!ours)return -22;
-  if (!gNativeOwner) {
+  NativeOp op;
+  NativeSession *owner = findDecoderLocked(sid);
+  if (!owner) {
     if (!isKey) return -22;
-    const int prc = piano_video_native_prepare(sid, format);
+    const int prc = prepareDecoderLocked(sid, format);
     if (prc) return prc;
+    owner = findDecoderLocked(sid);
   }
-  NativeOwner *owner=gNativeOwner;
-  if(!owner || !owner->prepared || !owner->config.same(*format))return -22;
-  int rc=0;
-  if(!owner->attempted){
-    if(!isKey)return -22;
-    if (owner->core.layout.rawOmitted && !owner->tx.zcMode) {
-      const int fbRc = piano_video_native_zc_fallback(sid);
+  if (!owner || !owner->prepared || !owner->config.same(*format)) return -22;
+  int rc = 0;
+  if (!owner->attempted) {
+    if (!isKey) return -22;
+    if (owner->layout.rawOmitted && !owner->tx.zcMode) {
+      const int fbRc = zcFallbackLocked(*owner);
       if (fbRc) return fbRc;
     }
-    if(!owner->tx.nativeInput(sid,bytes,size,token))rc=kErrArgument;
-    else{owner->attempted=true;rc=owner->tx.transaction();}
-    if(!rc){
+    if (!owner->tx.nativeInput(sid, bytes, size, token)) rc = kErrArgument;
+    else { owner->attempted = true; rc = owner->tx.transaction(); }
+    if (!rc) {
       const unsigned opp = owner->core.power.st.currentOpp;
-      owner->core.quietTrace=true;
-      owner->tx.quietTrace=true;
-      IOLockLock(gNativeLock);gNativeState.start(sid);IOLockUnlock(gNativeLock);
-      note("V6 native open ok session %08x codec %u %ux%u %ubit OPP %u (%u MHz) zc %u",sid,unsigned(format->kind),
-           format->width,format->height,owner->tx.expectedBitDepth,opp,
-           kOppTable[opp<6?opp:0].mhz,unsigned(owner->tx.zcMode));
+      owner->core.quietTrace = true;
+      owner->tx.quietTrace = true;
+      IOLockLock(gNativeLock);
+      gScheduler.start(sid);
+      gScheduler.touch(sid, ::nowUs(), false);
+      IOLockUnlock(gNativeLock);
+      note("V6 native open ok slot=%u session %08x codec %u %ux%u %ubit OPP %u (%u MHz) zc %u",
+           owner->slot, sid, unsigned(format->kind), format->width, format->height,
+           owner->tx.expectedBitDepth, opp, kOppTable[opp < 6 ? opp : 0].mhz, unsigned(owner->tx.zcMode));
     }
-  }else rc=owner->tx.streamSubmit(bytes,size,token);
+  } else {
+    rc = owner->tx.streamSubmit(bytes, size, token);
+  }
   if (!rc) {
     owner->lastSubmitUs = ::nowUs();
-    owner->maybeScaleOpp(false);
+    IOLockLock(gNativeLock);
+    gScheduler.touch(sid, owner->lastSubmitUs, false);
+    IOLockUnlock(gNativeLock);
+    updateSharedOppLocked(false);
   }
-  if(!rc && owner->tx.r.etb<=1){
-    char digest[65];hashBytes(bytes,size,digest);
-    note("V6 native submit session %08x token %llu bytes %u SHA256 %s persistent 1",sid,(unsigned long long)token,size,digest);
+  if (!rc && owner->tx.r.etb <= 1) {
+    char digest[65]; hashBytes(bytes, size, digest);
+    note("V6 native submit session %08x token %llu bytes %u SHA256 %s persistent 1", sid, (unsigned long long)token, size, digest);
   }
   return rc;
 }
-extern "C" int piano_video_native_poll(uint32_t sid,native::Frame *frame)
+
+extern "C" int piano_video_native_poll(uint32_t sid, native::Frame *frame)
 {
-  if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
-  NativeOwner &o=*gNativeOwner;
-  // Caller may already hold one output loan during a guest request. Pumping
-  // continues without replacing it; other RAW completions remain in the ledger.
-  const int rc=o.tx.pump();if(rc)return rc;
-  if (o.tx.scratch0Reclaimed) (void)o.mixedArena.releaseTier(arena::Tier::Scratch0);
-  if(frame->memory||frame->zcSlot>=0)return 1;
+  if (!frame || !gNativeOpLock) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  NativeSession &o = *sp;
+  const int rc = o.tx.pump();
+  if (rc) return rc;
+  if (frame->memory || frame->zcSlot >= 0) return 1;
   session::SelfTest<Bringup<KernelHw>>::OutputFrame f;
-  if(!o.tx.popOutput(f)) {
-    o.maybeScaleOpp(o.tx.ledger.pending == 0);
+  if (!o.tx.popOutput(f)) {
+    updateSharedOppLocked(o.tx.ledger.pending == 0);
     return 1;
   }
   const uint64_t now = ::nowUs();
   if (o.lastSubmitUs && now > o.lastSubmitUs) o.recentFrameUs = now - o.lastSubmitUs;
-  o.maybeScaleOpp(false);
+  IOLockLock(gNativeLock);
+  gScheduler.touch(sid, now, false);
+  IOLockUnlock(gNativeLock);
+  updateSharedOppLocked(false);
   if (f.zc) {
-    frame->memory=nullptr;frame->cpu=nullptr;frame->zcSlot=int32_t(f.index);
-    frame->length=f.bytes;frame->iova=o.tx.zcSlots[f.index].iova;frame->token=f.token;
-    frame->index=session::SelfTest<Bringup<KernelHw>>::kZcIndexBase+f.index;
+    frame->memory = nullptr; frame->cpu = nullptr; frame->zcSlot = int32_t(f.index);
+    frame->length = f.bytes; frame->iova = o.tx.zcSlots[f.index].iova; frame->token = f.token;
+    frame->index = session::SelfTest<Bringup<KernelHw>>::kZcIndexBase + f.index;
   } else {
-    auto *b=o.core.layout.find(session::Raw,f.index);
-    if(!b||b->queued||b->pendingRelease||b->readonly||o.loans[f.index])return kErrHfi;
-    IOBufferMemoryDescriptor *srcMem = o.hw.rawMem ? o.hw.rawMem : o.hw.arenaMem;
-    const uint32_t subOff = o.hw.rawMem ? (b->off - o.hw.rawBaseOff) : b->off;
-    volatile uint8_t *srcCpu = o.hw.rawMem ? o.hw.rawCpu : o.core.dma.arena;
+    auto *b = o.layout.find(session::Raw, f.index);
+    if (!b || b->queued || b->pendingRelease || b->readonly || o.loans[f.index]) return kErrHfi;
+    IOBufferMemoryDescriptor *srcMem = o.backing.rawMem ? o.backing.rawMem : o.backing.arenaMem;
+    const uint32_t subOff = o.backing.rawMem ? (b->off - o.backing.rawBaseOff) : b->off;
+    volatile uint8_t *srcCpu = o.backing.rawMem ? o.backing.rawCpu : o.backing.arenaCpu;
     if (!srcMem || !srcCpu) return kErrHfi;
-    IOMemoryDescriptor *loan=o.rawSubMems[f.index];
-    if(!loan){
-      loan=IOSubMemoryDescriptor::withSubRange(srcMem,subOff,b->size,kIODirectionInOut);
-      if(!loan)return kErrNoMemory;
-      o.rawSubMems[f.index]=loan;
+    IOMemoryDescriptor *loan = o.rawSubMems[f.index];
+    if (!loan) {
+      loan = IOSubMemoryDescriptor::withSubRange(srcMem, subOff, b->size, kIODirectionInOut);
+      if (!loan) return kErrNoMemory;
+      o.rawSubMems[f.index] = loan;
     }
-    o.loans[f.index]=loan;
-    frame->memory=loan;frame->cpu=srcCpu+subOff;frame->length=b->size;
-    frame->iova=b->iova();frame->token=f.token;frame->index=f.index;frame->zcSlot=-1;
+    o.loans[f.index] = loan;
+    frame->memory = loan; frame->cpu = srcCpu + subOff; frame->length = b->size;
+    frame->iova = b->iova(); frame->token = f.token; frame->index = f.index; frame->zcSlot = -1;
   }
-  const session::Psc &psc=o.tx.psc;
-  const uint32_t cw=psc.codedW(), ch=psc.codedH();
-  const bool tenBit=(psc.depth==0x000a000au)||(o.tx.expectedBitDepth==10u);
-  frame->layout.width=psc.dispW(); frame->layout.height=psc.dispH();
-  frame->layout.cropX=psc.cropLeft(); frame->layout.cropY=psc.cropTop();
-  frame->layout.stride=tenBit?session::p010Stride(cw):session::nv12Stride(cw);
-  frame->layout.scanlines=tenBit?session::p010Scanlines(ch):session::nv12Scanlines(ch);
-  frame->layout.yOffset=0;
-  frame->layout.uvOffset=tenBit?session::p010UvOffset(cw,ch):session::nv12UvOffset(cw,ch);
-  frame->layout.bytes=tenBit?session::p010Bytes(cw,ch):session::nv12Bytes(cw,ch);
-  frame->layout.format=tenBit?0x78343230u:0x34323076u; frame->layout.bitdepth=tenBit?10u:8u;
+  const session::Psc &psc = o.tx.psc;
+  const uint32_t cw = psc.codedW(), ch = psc.codedH();
+  const bool tenBit = (psc.depth == 0x000a000au) || (o.tx.expectedBitDepth == 10u);
+  frame->layout.width = psc.dispW(); frame->layout.height = psc.dispH();
+  frame->layout.cropX = psc.cropLeft(); frame->layout.cropY = psc.cropTop();
+  frame->layout.stride = tenBit ? session::p010Stride(cw) : session::nv12Stride(cw);
+  frame->layout.scanlines = tenBit ? session::p010Scanlines(ch) : session::nv12Scanlines(ch);
+  frame->layout.yOffset = 0;
+  frame->layout.uvOffset = tenBit ? session::p010UvOffset(cw, ch) : session::nv12UvOffset(cw, ch);
+  frame->layout.bytes = tenBit ? session::p010Bytes(cw, ch) : session::nv12Bytes(cw, ch);
+  frame->layout.format = tenBit ? 0x78343230u : 0x34323076u; frame->layout.bitdepth = tenBit ? 10u : 8u;
   return 0;
 }
-extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *frame)
+
+extern "C" int piano_video_native_frame_release(uint32_t sid, native::Frame *frame)
 {
-  if(!frame||!gNativeOwner||!gNativeState.owns(sid))return -22;
-  NativeOwner &o=*gNativeOwner;
+  if (!frame || !gNativeOpLock) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  NativeSession &o = *sp;
   if (frame->zcSlot >= 0) {
     const uint32_t slot = uint32_t(frame->zcSlot);
     if (slot >= stream::ZcSlots) return -22;
@@ -1419,88 +2002,60 @@ extern "C" int piano_video_native_frame_release(uint32_t sid,native::Frame *fram
     *frame = native::Frame{};
     return o.tx.releaseOutput(slot, token, true);
   }
-  if(!frame->memory||frame->index>=stream::Raws)return -22;
-  if(o.loans[frame->index]!=frame->memory)return -22;
-  const auto index=frame->index;const auto token=frame->token;
-  o.loans[index]=nullptr;*frame=native::Frame{};
-  return o.tx.releaseOutput(index,token,false);
+  if (!frame->memory || frame->index >= stream::Raws) return -22;
+  if (o.loans[frame->index] != frame->memory) return -22;
+  const auto index = frame->index; const auto token = frame->token;
+  o.loans[index] = nullptr; *frame = native::Frame{};
+  return o.tx.releaseOutput(index, token, false);
 }
+
 extern "C" void piano_video_native_cancel(uint32_t sid)
 {
-  if(gNativeOwner&&gNativeState.owns(sid))gNativeOwner->tx.cleanup=true;
+  if (!gNativeOpLock) return;
+  NativeOp op;
+  if (NativeSession *sp = findDecoderLocked(sid)) sp->tx.cleanup = true;
 }
+
 extern "C" int piano_video_native_drain(uint32_t sid)
 {
-  if(!gNativeState.owns(sid))return -22;
-  return gNativeOwner?gNativeOwner->tx.beginDrain():0;
+  if (!gNativeOpLock) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  return sp->attempted ? sp->tx.beginDrain() : 0;
 }
-extern "C" int piano_video_native_drain_status(uint32_t sid,uint64_t *noOutputToken)
+
+extern "C" int piano_video_native_drain_status(uint32_t sid, uint64_t *noOutputToken)
 {
-  if(!gNativeState.owns(sid))return -22;
-  if(!gNativeOwner)return 1;
-  auto &tx=gNativeOwner->tx;
-  const int status=tx.drainStatus();
-  if(status!=2)return status;
-  // All FBDs preceding LAST must be copied/released first; no-output does not
-  // consume a CVPixelBuffer. Never infer it merely from EBD.
-  if(tx.outputCount||!tx.ledger.loansEmpty())return 0;
-  for(auto &f:tx.ledger.frames)if(f.phase==stream::Phase::Submitted){
-    if(!noOutputToken)return -22;
-    *noOutputToken=f.token;
-    return tx.retireNoOutput(f.token)?kErrHfi:2;
+  if (!gNativeOpLock) return -22;
+  NativeOp op;
+  NativeSession *sp = findDecoderLocked(sid);
+  if (!sp) return -22;
+  if (!sp->attempted) return 1;
+  auto &tx = sp->tx;
+  const int status = tx.drainStatus();
+  if (status != 2) return status;
+  if (tx.outputCount || !tx.ledger.loansEmpty()) return 0;
+  for (auto &f : tx.ledger.frames) if (f.phase == stream::Phase::Submitted) {
+    if (!noOutputToken) return -22;
+    *noOutputToken = f.token;
+    return tx.retireNoOutput(f.token) ? kErrHfi : 2;
   }
   return 0;
 }
 
 extern "C" int piano_video_native_close(uint32_t sid)
 {
-  if (!gNativeLock) return -45;
-  IOLockLock(gNativeLock);
-  bool loans=false;
-  if(gNativeOwner){
-    for(auto *p:gNativeOwner->loans)loans|=p!=nullptr;
-    for(const auto &z:gNativeOwner->tx.zcSlots)loans|=z.held;
-  }
-  const int start = gNativeState.closing(sid,loans);
-  IOLockUnlock(gNativeLock);
-  if (start) return start; // never free while worker or descriptor consumer owns it
-  NativeOwner *owner = gNativeOwner;
-  int rc = 0;
-  bool held = false;
-  if (owner) {
-    if (owner->attempted) {
-      owner->tx.ledger.cancel();
-      rc = owner->tx.shutdown();
-      note("V6 ownership session %08x input-reuse %u raw-reuse %u high-water %u cancelled %u loans %u",sid,
-           owner->tx.ledger.inputReuse,owner->tx.ledger.rawReuse,owner->tx.ledger.highWater,owner->tx.ledger.cancelled,unsigned(loans));
-    }
-    owner->releaseSubMems();
-    // run() already performs fail-safe teardown on failed initialization.
-    if (owner->prepared) {
-      const int un = owner->core.teardown();
-      if (!rc) rc = un;
-    }
-    held = owner->core.dmaHeld;
-    gPreviousNative=owner->tx.observation();gPreviousNative.closeRc=rc;
-    gPreviousNative.teardownRc=owner->core.teardownRc;gPreviousNative.dmaHeld=held;
-    note("V6 native close session %08x result %d ETB %u EBD %u PSC %u decoded %u drain-ack %u LAST %u STOP %u/%u CLOSE %u "
-         "teardown %d dma-held %u watchdog %u fault-bits %08x", sid, rc, owner->tx.r.etb, owner->tx.r.ebd, owner->tx.r.psc,
-         owner->tx.r.decoded, unsigned(owner->tx.r.drainAck), unsigned(owner->tx.r.last), unsigned(owner->tx.r.stopRaw),
-         unsigned(owner->tx.r.stopInput), unsigned(owner->tx.r.closed), owner->core.teardownRc, unsigned(held),
-         unsigned(owner->core.watchdogSeen != 0), owner->core.rep.fsr);
-    if (!held) { delete owner; gNativeOwner = nullptr; unmapAll(); }
-  } else note("V5 native close session %08x result 0 no-input 1 firmware-open 0 DMA 0", sid);
-  IOLockLock(gNativeLock);
-  gNativeState.closed(held);
-  IOLockUnlock(gNativeLock);
-  return rc;
+  if (!gNativeLock || !gNativeOpLock) return -45;
+  NativeOp op;
+  return closeDecoderLocked(sid);
 }
 
 extern "C" int piano_video_native_enc_open(uint32_t *sessionId)
 {
-  if (!piano_video_native_ready() || !piano_video_native_enc_enabled()) return -45;
+  if (!piano_video_native_ready() || !piano_video_native_enc_enabled()) return -12910;
   IOLockLock(gNativeLock);
-  const int rc = gNativeState.acquire(sessionId);
+  const int rc = gScheduler.acquireEncoder(sessionId);
   IOLockUnlock(gNativeLock);
   note("VEnc reserve result %d session %08x", rc, rc ? 0 : *sessionId);
   return rc;
@@ -1513,7 +2068,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
 {
   if (!piano_video_native_ready() || !piano_video_native_enc_enabled() || !cfg || !yPlane || !uvPlane) return -22;
   IOLockLock(gNativeLock);
-  const bool ours = gNativeState.owns(sid);
+  const bool ours = gScheduler.encoder.owns(sid);
   IOLockUnlock(gNativeLock);
   if (!ours) return -22;
   if (!gNativeEncOwner) {
@@ -1544,7 +2099,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
         o->attempted = true;
         o->core.quietTrace = true;
         IOLockLock(gNativeLock);
-        gNativeState.start(sid);
+        gScheduler.startEncoder(sid);
         IOLockUnlock(gNativeLock);
         note("VEnc open ok session %08x codec %u %ux%u bitrate %u fps %u", sid, unsigned(ec.codec), ec.width, ec.height, ec.bitrate, ec.fps);
       }
@@ -1556,7 +2111,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
 
 extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 {
-  if (!pkt || !gNativeEncOwner || !gNativeState.owns(sid)) return -22;
+  if (!pkt || !gNativeEncOwner || !gScheduler.encoder.owns(sid)) return -22;
   NativeEncOwner &o = *gNativeEncOwner;
   const int rc = o.enc.pump();
   if (rc) return rc;
@@ -1576,7 +2131,7 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 
 extern "C" int piano_video_native_enc_release(uint32_t sid, uint32_t index)
 {
-  if (!gNativeEncOwner || !gNativeState.owns(sid) || index >= encode::kEncSlots) return -22;
+  if (!gNativeEncOwner || !gScheduler.encoder.owns(sid) || index >= encode::kEncSlots) return -22;
   NativeEncOwner &o = *gNativeEncOwner;
   if (!o.bsLoans[index]) return -22;
   o.bsLoans[index] = false;
@@ -1585,13 +2140,13 @@ extern "C" int piano_video_native_enc_release(uint32_t sid, uint32_t index)
 
 extern "C" int piano_video_native_enc_drain(uint32_t sid)
 {
-  if (!gNativeState.owns(sid)) return -22;
+  if (!gScheduler.encoder.owns(sid)) return -22;
   return gNativeEncOwner ? gNativeEncOwner->enc.beginDrain() : 0;
 }
 
 extern "C" int piano_video_native_enc_drain_status(uint32_t sid)
 {
-  if (!gNativeState.owns(sid)) return -22;
+  if (!gScheduler.encoder.owns(sid)) return -22;
   if (!gNativeEncOwner) return 1;
   if (gNativeEncOwner->enc.error) return gNativeEncOwner->enc.error;
   return gNativeEncOwner->enc.drainDone() ? 1 : 0;
@@ -1603,7 +2158,7 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
   IOLockLock(gNativeLock);
   bool loans = false;
   if (gNativeEncOwner) for (bool b : gNativeEncOwner->bsLoans) loans |= b;
-  const int start = gNativeState.closing(sid, loans);
+  const int start = gScheduler.closingEncoder(sid, loans);
   IOLockUnlock(gNativeLock);
   if (start) return start;
   NativeEncOwner *o = gNativeEncOwner;
@@ -1616,11 +2171,12 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
       if (!rc) rc = un;
     }
     held = o->core.dmaHeld;
+    if (held) gCoreQuarantineReason = rc ? rc : kErrSmmu;
     note("VEnc close session %08x rc %d sub %u enc %u dma-held %u", sid, rc, o->enc.submitted, o->enc.encoded, unsigned(held));
     if (!held) { delete o; gNativeEncOwner = nullptr; unmapAll(); }
   }
   IOLockLock(gNativeLock);
-  gNativeState.closed(held);
+  gScheduler.closedEncoder(held);
   IOLockUnlock(gNativeLock);
   return rc;
 }
@@ -1652,9 +2208,12 @@ bool PianoVideo::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   if (gArgs.level == 6) {
     gNativeLock = IOLockAlloc();
-    if (!gNativeLock) return false;
+    gNativeOpLock = IOLockAlloc();
+    if (!gNativeLock || !gNativeOpLock) return false;
     gVideoService=this;
-    note("V6 bounded AVC streaming ready level 6 exclusive credits8 inputs2 RAW-reuse descriptor-WC 1");
+    note("V6 multi-session streaming ready level 6 slots=%u arena=%uMiB wired<=%uMiB px<=%llu credits8 inputs2 RAW-reuse descriptor-WC 1",
+         stream::kMaxDecoderSlots, session::kMaxArenaBytes >> 20, geometry::kMultiSessionWiredBudgetBytes >> 20,
+         (unsigned long long)geometry::kMultiSessionPixelBudget);
     note("V6c completion disposition AVC-known NOSHOW40 ancillary-ignored finish-sticky");
     note("V6f first-timeout snapshot armed passive console IORegistry before-cleanup");
   }

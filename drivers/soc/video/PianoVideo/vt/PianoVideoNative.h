@@ -39,13 +39,20 @@ bool piano_video_native_zc_enabled(void);
 bool piano_video_native_enc_enabled(void);
 bool piano_video_native_vp9_enabled(void);
 bool piano_video_native_hevc10_enabled(void);
+bool piano_video_native_av1_10bit_enabled(void);
+unsigned piano_video_native_active_sessions(void);
+uint64_t piano_video_native_active_pixels(void);
+uint64_t piano_video_native_active_wired_bytes(void);
+bool piano_video_native_zc_slot_busy(uint32_t session, uint32_t slot);
 uint32_t piano_video_native_direct_mode(void);
 uint64_t piano_video_native_irq_gen(void);
 bool piano_video_native_irq_wait(uint64_t seenGen, uint32_t timeoutMs);
 void piano_video_native_irq_kick(void);
 bool piano_video_native_last_ebd(uint32_t session, uint64_t *token, uint64_t *us);
-// Reserve the exclusive core without powering it. Native session IDs are fresh.
+// Reserve a multi-session decoder slot (shared V3 core) or return -12910 when over budget.
 int piano_video_native_open(uint32_t *session);
+int piano_video_native_open_budget(uint32_t *session, const pianovideo::codec::Config *format, bool directOutput);
+void piano_video_native_mark_idle(uint32_t session, bool idleDrained);
 // Prepare V3 firmware and SMMU bank for a decode format before submitting frames or mapping ZC surfaces.
 int piano_video_native_prepare(uint32_t session, const pianovideo::codec::Config *format);
 int piano_video_native_zc_map(uint32_t session, uint32_t slot, IOMemoryDescriptor *mem, uint64_t byteOffset, uint32_t bytes);

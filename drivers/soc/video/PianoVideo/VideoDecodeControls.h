@@ -21,6 +21,7 @@ enum class Verdict : uint8_t {
   UnsupportedBitDepth,
   ProtectedContent,
   Exceeds12GbBudget,
+  OverMultiSessionBudget,
 };
 
 inline const char *verdictName(Verdict v)
@@ -34,6 +35,7 @@ inline const char *verdictName(Verdict v)
   case Verdict::UnsupportedBitDepth: return "unsupported-bitdepth";
   case Verdict::ProtectedContent: return "protected-content";
   case Verdict::Exceeds12GbBudget: return "exceeds-12gb-budget";
+  case Verdict::OverMultiSessionBudget: return "over-multisession-budget";
   }
   return "unknown";
 }
@@ -43,6 +45,7 @@ struct DecodeControls {
   bool allowHevc = true;
   bool allowHevc10Bit = true;
   bool allowAv1 = true;
+  bool allowAv110Bit = true;
   bool allowEncode = true;
   Vp9Mode vp9Mode = Vp9Mode::DisabledFallbackSw;
   bool allowDirectOutput = true;
@@ -118,6 +121,11 @@ inline AdmissionResult evaluate(const DecodeControls &ctl, const AdmissionQuery 
     return r;
   }
   if (q.codec == session::Codec::Hevc && bd == 10u && !ctl.allowHevc10Bit) {
+    r.verdict = Verdict::UnsupportedBitDepth;
+    r.vtStatus = -12910;
+    return r;
+  }
+  if (q.codec == session::Codec::Av1 && bd == 10u && !ctl.allowAv110Bit) {
     r.verdict = Verdict::UnsupportedBitDepth;
     r.vtStatus = -12910;
     return r;

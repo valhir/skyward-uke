@@ -50,12 +50,13 @@ struct Histogram {
   {
     if (!count) return 0u;
     const uint32_t target = (count * 95u + 99u) / 100u;
+    const uint32_t clampedMax = (maxUs > UINT32_MAX) ? UINT32_MAX : uint32_t(maxUs);
     uint32_t acc = 0;
     for (unsigned i = 0; i < kBucketCount; ++i) {
       acc += buckets[i];
-      if (acc >= target) return kBucketUpperUs[i];
+      if (acc >= target) return (i + 1u == kBucketCount) ? clampedMax : kBucketUpperUs[i];
     }
-    return kBucketUpperUs[kBucketCount - 1u];
+    return clampedMax;
   }
 };
 

@@ -17,7 +17,7 @@ constexpr uint64_t maxAreaFor(Codec c) { return codecSupports8K(c) ? (138240ull 
 
 constexpr uint32_t kArenaBase = kIovaBase + 0x400000u, kArenaBytes = 64 * 1024 * 1024, kMaxArenaBytes = 1280u * 1024u * 1024u;
 constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxArenaPages = kMaxArenaBytes / 4096, kMaxN = 64, kSlots = 141;
-constexpr uint32_t kInputBytes = 7077888, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
+constexpr uint32_t kInputBytes = 7077888, kInputBytesVp9 = 14155776u, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
 enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
 constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
 
@@ -46,24 +46,26 @@ constexpr uint32_t p010Bytes(uint32_t w, uint32_t h)
 {
   return alignUp(p010UvOffset(w, h) + p010Stride(w) * p010UvScanlines(h), 4096u);
 }
-constexpr uint32_t dpbTp10UbwcBytes(uint32_t w, uint32_t h)
+constexpr uint32_t irisTp10Width(uint32_t w) { return (w + 191u) & ~191u; }
+constexpr uint32_t irisTp10WidestWidth(uint32_t w)
 {
-  const uint32_t yStride = alignUp(alignUp(w, 192u) * 4u / 3u, 256u);
+  const uint32_t b = w + 191u;
+  return (b & ~255u) + ((b & 255u) >= 64u ? 64u : 0u);
+}
+constexpr uint32_t dpbTp10UbwcBytes(uint32_t w, uint32_t h, bool forCapacity = false)
+{
+  const uint32_t tp10W = forCapacity ? irisTp10WidestWidth(w) : irisTp10Width(w);
+  const uint32_t yStride = alignUp(tp10W * 4u / 3u, 256u);
   const uint32_t yPlane = alignUp(yStride * alignUp(h, 16u), 4096u);
   const uint32_t yMeta = alignUp(alignUp((w + 47u) / 48u, 64u) * alignUp((h + 3u) / 4u, 16u), 4096u);
   const uint32_t uvPlane = alignUp(yStride * alignUp((h + 1u) / 2u, 16u), 4096u);
   const uint32_t uvMeta = alignUp(alignUp(((w + 1u) / 2u + 23u) / 24u, 64u) * alignUp(((h + 1u) / 2u + 3u) / 4u, 16u), 4096u);
   return yPlane + yMeta + uvPlane + uvMeta;
 }
-constexpr uint32_t persistBytes(Codec c, uint32_t w = 320, uint32_t h = 240)
+constexpr uint32_t persistBytes(Codec c, uint32_t = 320, uint32_t = 240)
 {
   if (c == Codec::Vp9) return 9268992u;
-  if (c == Codec::Av1) {
-    const uint32_t sb64 = ((w + 63u) >> 6) * ((h + 63u) >> 6) * 512u;
-    const uint32_t sb128 = ((w + 127u) >> 7) * ((h + 127u) >> 7) * 2816u;
-    const uint32_t sb = sb64 > sb128 ? sb64 : sb128;
-    return alignUp(0x1c7800u + (sb << 5), 4096);
-  }
+  if (c == Codec::Av1) return 1865728u;
   return 498176u;
 }
 constexpr uint32_t comvBytesFor(Codec c, uint32_t w, uint32_t h, unsigned n)
@@ -76,9 +78,9 @@ constexpr uint32_t comvBytesFor(Codec c, uint32_t w, uint32_t h, unsigned n)
   }
   if (c == Codec::Av1) {
     const uint32_t sb128 = ((w + 127u) / 128u) * ((h + 127u) / 128u) * 2816u;
-    const uint32_t sb64 = alignUp(((w + 7u) ? ((w << 3) + 0x1f8u) : 0x1f8u) & ~0x1ffu, 512) * ((h + 63u) / 64u);
-    const uint32_t per = sb128 > sb64 ? sb128 : sb64;
-    return per * (n + 7u) * 2u;
+    const uint32_t sb64 = ((w + 63u) / 64u) * ((h + 63u) / 64u) * 512u;
+    const uint32_t per = alignUp(sb128 > sb64 ? sb128 : sb64, 256u);
+    return per * n * 2u;
   }
   const uint32_t mbW = (w + 15u) / 16u, mbH = (h + 15u) / 16u;
   const uint32_t a = alignUp(mbW * ((mbH + 1u) / 2u) * 256u, 512);
@@ -171,36 +173,45 @@ constexpr uint32_t lineBytesFor(Codec c, uint32_t w, uint32_t h)
   const uint32_t v = lineAvcBytes(w, h);
   return v > 685824u ? v : 685824u;
 }
-constexpr uint32_t partialBytesFor(Codec c, uint32_t w, uint32_t h)
+constexpr uint32_t partialBytesFor(Codec c, uint32_t w, uint32_t h, bool forCapacity = false)
 {
+  if (c == Codec::Vp9) return 0u;
   if (c != Codec::Av1) return 196608u;
-  const uint32_t dyn = dpbUbwcBytes(w, h) + nv12Bytes(w, h);
+  const uint32_t nv12 = dpbUbwcBytes(w, h);
+  const uint32_t tp10 = dpbTp10UbwcBytes(w, h, forCapacity);
+  const uint32_t dyn = alignUp(nv12 > tp10 ? nv12 : tp10, 256u);
   return dyn > 196608u ? dyn : 196608u;
+}
+constexpr uint32_t decoderStage(uint32_t w, uint32_t h)
+{
+  const uint32_t mbs = ((w + 15u) / 16u) * ((h + 15u) / 16u);
+  return (mbs < 80u * 45u && w < 1280u && h < 1280u) ? 1u : 2u;
 }
 constexpr uint32_t comvBytes(unsigned n) { return 43008 * n + 512; }
 constexpr uint32_t scratchBytes(unsigned i, unsigned n)
 {
   return i == 0 ? 5652480 : i == 1 ? comvBytes(n) : i == 2 ? 557056 : i == 3 ? 685824 : i == 4 ? 196608 : 0;
 }
-constexpr uint32_t scratchBytesFor(Codec c, unsigned i, uint32_t w, uint32_t h, unsigned n)
+constexpr uint32_t scratchBytesFor(Codec c, unsigned i, uint32_t w, uint32_t h, unsigned n, bool forCapacity = false)
 {
   return i == 0 ? binBytesFor(w, h)
        : i == 1 ? comvBytesFor(c, w, h, n)
        : i == 2 ? nonComvBytesFor(c, w, h)
        : i == 3 ? lineBytesFor(c, w, h)
-       : i == 4 ? partialBytesFor(c, w, h)
+       : i == 4 ? partialBytesFor(c, w, h, forCapacity)
                 : 0;
 }
 struct Buffer {
-  uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
+  uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0, baseIova = kArenaBase;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
-  uint32_t iova() const { return kArenaBase + off; }
+  uint32_t iova() const { return baseIova + off; }
 };
 struct Layout {
   Buffer buf[kSlots] = {};
   unsigned used = 0;
   uint32_t bytes = 0;
   Codec codec = Codec::Avc;
+  uint32_t baseIova = kArenaBase, apertureBytes = kMaxArenaBytes;
   uint32_t maxWidth = 320, maxHeight = 240, arenaBytes = kArenaBytes, persistCap = 498176, dpbCap = kDpbBytes, rawCap = kRawBytes;
   uint32_t mainBytes = kArenaBytes, s0Start = 0, s0End = 0, rawStart = 0;
   unsigned maxN = kMaxN, rawCount = kMaxN, arenaPages = kArenaPages, tablePages = 36;
@@ -211,7 +222,8 @@ struct Layout {
   {
     const uint64_t off = (uint64_t(bytes) + 16383) & ~16383ull;
     const uint64_t end = off + ((uint64_t(capacity) + 16383) & ~16383ull) + 16384; // invalid guard, including XNU page boundary
-    if (!capacity || used == kSlots || end > kMaxArenaBytes)
+    if (!capacity || used == kSlots || end > apertureBytes ||
+        uint64_t(baseIova) + end > uint64_t(kArenaBase) + kMaxArenaBytes)
       return false;
     Buffer &b = buf[used++];
     b.type = type;
@@ -220,13 +232,26 @@ struct Layout {
     b.capacity = capacity;
     b.size = capacity;
     b.port = port;
+    b.baseIova = baseIova;
     bytes = uint32_t(end);
+    return true;
+  }
+  bool setBase(uint32_t base, uint32_t aperture = kMaxArenaBytes)
+  {
+    if ((base & 0x1fffffu) != 0 || base < kArenaBase || (aperture & 0x1fffffu) != 0 || aperture < arenaBytes ||
+        uint64_t(base) + uint64_t(aperture) > uint64_t(kArenaBase) + uint64_t(kMaxArenaBytes))
+      return false;
+    baseIova = base;
+    apertureBytes = aperture;
+    for (unsigned i = 0; i < used; ++i) buf[i].baseIova = base;
     return true;
   }
   bool init()
   {
     used = bytes = 0;
     codec = Codec::Avc;
+    baseIova = kArenaBase;
+    apertureBytes = kMaxArenaBytes;
     tenBit = false;
     maxWidth = 320;
     maxHeight = 240;
@@ -262,6 +287,8 @@ struct Layout {
       return false;
     used = bytes = 0;
     codec = c;
+    baseIova = kArenaBase;
+    apertureBytes = kMaxArenaBytes;
     tenBit = isTenBit;
     rawOmitted = omitRaw;
     mixedOrder = useMixedOrder;
@@ -274,22 +301,24 @@ struct Layout {
     const uint32_t inputCap = (area > 4096ull * 2176ull)
         ? (12u << 20)
         : (area > 1920ull * 1088ull)
-            ? (tenBit ? (8u << 20) : kInputBytes)
+            ? (c == Codec::Vp9 ? kInputBytesVp9 : (tenBit ? (8u << 20) : kInputBytes))
             : ((maxWidth <= 640u && maxHeight <= 384u) ? (4u << 20) : kInputBytes);
     const uint32_t pBase = persistBytes(c, maxWidth, maxHeight);
     persistCap = pBase > persistMin ? pBase : persistMin;
-    dpbCap = tenBit ? dpbTp10UbwcBytes(maxWidth, maxHeight) : dpbUbwcBytes(maxWidth, maxHeight);
+    dpbCap = tenBit ? dpbTp10UbwcBytes(maxWidth, maxHeight, true) : dpbUbwcBytes(maxWidth, maxHeight);
     rawCap = tenBit ? p010Bytes(maxWidth, maxHeight) : nv12Bytes(maxWidth, maxHeight);
     if (!add(Bitstream, 0, inputCap, 1) || !add(Bitstream, 1, inputCap, 1) || !add(Persist, 0, persistCap, 0))
       return false;
     auto addScratchSet = [&](unsigned set) -> bool {
       for (unsigned i = 0; i < 5; ++i) {
-        const unsigned scN = (set == 0 && maxN > 4u && !nonComvMin) ? 4u : maxN;
-        uint32_t sc = scratchBytesFor(c, i, maxWidth, maxHeight, scN);
+        const unsigned scN = (set == 0 && maxN > 4u && !nonComvMin)
+            ? (c == Codec::Av1 ? (maxN < 11u ? maxN : 11u) : 4u)
+            : maxN;
+        uint32_t sc = scratchBytesFor(c, i, maxWidth, maxHeight, scN, true);
         if (nonComvMin) {
           const Codec alts[3] = {Codec::Avc, Codec::Hevc, Codec::Av1};
           for (unsigned a = 0; a < 3; ++a) {
-            const uint32_t v = scratchBytesFor(alts[a], i, maxWidth, maxHeight, scN);
+            const uint32_t v = scratchBytesFor(alts[a], i, maxWidth, maxHeight, scN, true);
             if (v > sc) sc = v;
           }
           if (i == 2 && nonComvMin > sc) sc = nonComvMin;
@@ -321,7 +350,7 @@ struct Layout {
         return false;
     arenaBytes = alignUp(bytes, 2u * 1024u * 1024u);
     if (!mixedOrder) mainBytes = arenaBytes;
-    if (arenaBytes > kMaxArenaBytes) return false;
+    if (arenaBytes > apertureBytes) return false;
     arenaPages = arenaBytes / 4096u;
     const unsigned l3Count = arenaBytes / (2u * 1024u * 1024u);
     tablePages = 4u + l3Count + (l3Count > 510u ? 1u : 0u);
@@ -336,7 +365,7 @@ struct Layout {
       if (!add(Raw, i, rawCap, 2)) return false;
     rawCount = count;
     const uint32_t needArena = alignUp(bytes, 2u * 1024u * 1024u);
-    if (needArena > kMaxArenaBytes) return false;
+    if (needArena > apertureBytes) return false;
     if (needArena > arenaBytes) {
       arenaBytes = needArena;
       arenaPages = arenaBytes / 4096u;

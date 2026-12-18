@@ -213,6 +213,7 @@ struct InputReport {
   int64_t durVal = 0;
   int32_t durScale = 0;
   bool hasToken = false, transportReject = false, isKey = false, isHevc = false;
+  bool hasFop = false, sizesPresent = false, timingPresent = false;
   uint32_t flags = 0;
   avc::Picture picture;
   hevc::Picture hevcPicture;
@@ -220,6 +221,10 @@ struct InputReport {
   const uint8_t *data = nullptr;
   const char *decision = "frame-parameter";
 };
+inline uint32_t completionInfo(uint32_t flags, bool hasImage, int error) {
+  const bool sync = !(flags & 1u);
+  return (sync ? 0u : 1u) | ((!hasImage || error) ? 2u : 0u);
+}
 inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr, codec::Config *scratch = nullptr) {
   r = InputReport{};
   if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
@@ -229,10 +234,7 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     r.decision = "decode-flags";
     if (!vtwire::param(m,n,vtwire::cc(",dfl"),p) || p.type != vtwire::cc("=u32") || p.size != 4) { r.transportReject = true; return false; }
     r.flags = vtwire::be32(p.value);
-    // A synchronous callback cannot wait for a guest reply through selector3.
-    if (!(r.flags & 1) || (r.flags & ~15u)) { r.transportReject = true; return false; }
-    r.decision = "unsupported-frame-options";
-    if (vtwire::param(m,n,vtwire::cc(",fop"),p)) { r.transportReject = true; return false; }
+    r.hasFop = vtwire::param(m,n,vtwire::cc(",fop"),p);
   }
   r.decision = "sample-parameter";
   if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
@@ -249,16 +251,18 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     auto le32 = [](const uint8_t *q) { uint32_t v; memcpy(&v,q,4); return v; };
     // Payloads here are memory blocks in the target serializer, unlike BE atoms
     // and PV scalar parameters (decoded 27.3 AppendNumSamples/SizeArray).
-    if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
-        !unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes ||
-        !unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72) return false;
+    if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1) return false;
+    r.sizesPresent = unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes);
+    if (r.sizesPresent && (sizes.size != 4 || le32(sizes.body) != r.bytes)) return false;
     auto finiteTime = [&](const uint8_t *q, bool required) {
       const uint32_t scale = le32(q+8), flags = le32(q+12);
       if (!required && flags == 0) return true; // explicitly invalid DTS is legal
       return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
     };
-    if (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false)) return false;
-    {
+    r.timingPresent = unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing);
+    if (r.timingPresent) {
+      if (timing.size != 72) return false;
+      if (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false)) return false;
       const uint32_t dflags = le32(timing.body + 12);
       if (dflags & 1u) {
         int64_t dv = 0;
@@ -497,21 +501,28 @@ struct RejectedFrames {
   }
 };
 // Undecodable random-access skipped pictures (e.g. post-seek HEVC RASL) retire with err=0, inf=3 and no IOSurface.
+struct DroppedFrame { int64_t token = 0; uint64_t syncRequest = 0; bool sync = false; };
 struct DroppedFrames {
   static constexpr unsigned Capacity = 8;
-  int64_t tokens[Capacity] = {};
+  DroppedFrame frames[Capacity] = {};
   unsigned head = 0, count = 0;
-  bool push(int64_t token) {
+  bool push(int64_t token, uint64_t syncRequest = 0, bool sync = false) {
     if (count == Capacity) return false;
-    tokens[(head + count) % Capacity] = token;
+    frames[(head + count) % Capacity] = {token, syncRequest, sync};
     ++count;
     return true;
   }
-  bool pop(int64_t &token) {
+  bool pop(DroppedFrame &frame) {
     if (!count) return false;
-    token = tokens[head];
+    frame = frames[head];
     head = (head + 1) % Capacity;
     --count;
+    return true;
+  }
+  bool pop(int64_t &token) {
+    DroppedFrame frame;
+    if (!pop(frame)) return false;
+    token = frame.token;
     return true;
   }
 };

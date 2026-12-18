@@ -15,6 +15,9 @@ constexpr uint32_t kMuyuSessionHardCapBytes = 512u * 1024u * 1024u;
 constexpr uint32_t kMuyuDirectSessionCapBytes = 448u * 1024u * 1024u;
 constexpr uint32_t kMuyu8KDirectSessionCapBytes = 1088u * 1024u * 1024u;
 constexpr uint32_t kMuyu8KSessionHardCapBytes = 1280u * 1024u * 1024u;
+constexpr unsigned kMaxConcurrentDecoders = 4u;
+constexpr uint64_t kMultiSessionPixelBudget = 13500000ull; // 1x4K + 2x1080p (~12.44 Mpx) or 4x1080p (~8.29 Mpx); rejects dual 4K (~16.59 Mpx)
+constexpr uint32_t kMultiSessionWiredBudgetBytes = 896u * 1024u * 1024u;
 constexpr uint32_t kMaxCodedWidth = 4096u;
 constexpr uint32_t kMaxCodedHeight = 4096u;
 constexpr uint64_t kMaxCodedArea = 4096ull * 2176ull;
@@ -65,6 +68,7 @@ struct Plan {
   uint32_t rawBytes = 0;
   uint32_t peakWiredBytes = 0;
   uint32_t steadyWiredBytes = 0;
+  uint32_t arenaSliceBytes = 0;
   uint32_t budgetBytes = 0;
 
   bool valid = false;
@@ -87,19 +91,23 @@ constexpr uint32_t codedHeight(session::Codec c, uint32_t h)
   return (c == session::Codec::Av1) ? session::alignUp(h, 64u) : session::alignUp(h, 16u);
 }
 
-constexpr uint32_t inputBytesFor(uint32_t w, uint32_t h, bool tenBit)
+constexpr uint32_t inputBytesFor(session::Codec c, uint32_t w, uint32_t h, bool tenBit)
 {
   const uint64_t area = uint64_t(w) * uint64_t(h);
   if (area > kMaxCodedArea) return 12u << 20;
-  if (area > 1920ull * 1088ull) return tenBit ? (8u << 20) : session::kInputBytes;
+  if (area > 1920ull * 1088ull) return (c == session::Codec::Vp9) ? session::kInputBytesVp9 : (tenBit ? (8u << 20) : session::kInputBytes);
   return (w <= 640u && h <= 384u) ? (4u << 20) : session::kInputBytes;
 }
+constexpr uint32_t inputBytesFor(uint32_t w, uint32_t h, bool tenBit)
+{
+  return inputBytesFor(session::Codec::Avc, w, h, tenBit);
+}
 
-inline uint32_t calcScratchSum(session::Codec c, uint32_t w, uint32_t h, unsigned n, uint32_t out[5])
+inline uint32_t calcScratchSum(session::Codec c, uint32_t w, uint32_t h, unsigned n, uint32_t out[5], bool forCapacity = true)
 {
   uint64_t total = 0;
   for (unsigned i = 0; i < 5; ++i) {
-    out[i] = session::scratchBytesFor(c, i, w, h, n);
+    out[i] = session::scratchBytesFor(c, i, w, h, n, forCapacity);
     total += alignedBytes16K(out[i]);
   }
   return total > 0xffffffffull ? 0xffffffffu : uint32_t(total);
@@ -141,14 +149,16 @@ inline Plan compute(const Spec &spec)
   const uint32_t directCap = is8K ? kMuyu8KDirectSessionCapBytes : kMuyuDirectSessionCapBytes;
   p.budgetBytes = spec.budgetBytes ? spec.budgetBytes : (spec.directOutput ? directCap : hardCap);
 
-  p.inputCap = inputBytesFor(p.codedW, p.codedH, p.tenBit);
+  p.inputCap = inputBytesFor(spec.codec, p.codedW, p.codedH, p.tenBit);
   p.persistCap = session::persistBytes(spec.codec, p.codedW, p.codedH);
-  p.dpbCap = p.tenBit ? session::dpbTp10UbwcBytes(p.codedW, p.codedH) : session::dpbUbwcBytes(p.codedW, p.codedH);
+  p.dpbCap = p.tenBit ? session::dpbTp10UbwcBytes(p.codedW, p.codedH, spec.codec == session::Codec::Av1) : session::dpbUbwcBytes(p.codedW, p.codedH);
   p.rawCap = p.tenBit ? session::p010Bytes(p.codedW, p.codedH) : session::nv12Bytes(p.codedW, p.codedH);
 
   const uint64_t fixed64 = uint64_t(alignedBytes16K(p.inputCap)) * 2ull + uint64_t(alignedBytes16K(p.persistCap));
-  const unsigned s0N = spec.requestedN < 4u ? spec.requestedN : 4u;
-  const uint32_t s0 = calcScratchSum(spec.codec, p.codedW, p.codedH, s0N, p.scratch0);
+  const unsigned s0N = (spec.codec == session::Codec::Av1)
+      ? (spec.requestedN < 11u ? spec.requestedN : 11u)
+      : (spec.requestedN < 4u ? spec.requestedN : 4u);
+  const uint32_t s0 = calcScratchSum(spec.codec, p.codedW, p.codedH, s0N, p.scratch0, true);
   if (fixed64 > p.budgetBytes || fixed64 + s0 > p.budgetBytes) {
     p.rejectReason = "fixed+scratch0 exceeds 12GB muyu wired budget";
     return p;
@@ -184,6 +194,9 @@ inline Plan compute(const Spec &spec)
       p.rawBytes = uint32_t(rawTotal);
       p.peakWiredBytes = uint32_t(peak);
       p.steadyWiredBytes = uint32_t(peak - uint64_t(s0));
+      const uint64_t fbReserve = spec.directOutput ? uint64_t(p.fallbackRawCount) * rawAligned : 0ull;
+      const uint64_t sliceAligned = session::alignUp(uint32_t((peak + fbReserve) > hardCap ? hardCap : (peak + fbReserve)), 2u * 1024u * 1024u);
+      p.arenaSliceBytes = is8K ? kMuyu8KSessionHardCapBytes : uint32_t(sliceAligned > hardCap ? hardCap : sliceAligned);
       p.valid = true;
       return p;
     }

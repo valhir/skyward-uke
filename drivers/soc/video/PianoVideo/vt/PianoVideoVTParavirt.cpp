@@ -121,6 +121,7 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     void *host;
     uint8_t uuids[32][16];
     unsigned uuidCount;
+    unsigned rejectLogCount;
     static bool sendToGuest(void *transport, const uint8_t *bytes, uint32_t size);
 
     IOReturn buffers(uint64_t size, uint64_t *out);
@@ -141,6 +142,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
     owner = task;
     snapshotBuf = nullptr;
     snapshotCap = 0;
+    rejectLogCount = 0;
     lock = IOLockAlloc();
     sendLock = IOLockAlloc();
     return lock && sendLock;
@@ -272,7 +274,12 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     uint32_t ids[MaxSurfaces];
     for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
     const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, r.surface_count) : -1;
-    if (!hotFrame || rc)
+    bool logSend = !hotFrame;
+    if (!logSend && rc) {
+        const unsigned nRej = ++rejectLogCount;
+        logSend = (nRej <= 16u) || ((nRej & (nRej - 1u)) == 0u);
+    }
+    if (logSend)
         IOLog("PianoVideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?(rc?"host-transport-rejected":"host-dispatched"):"host-closed",rc);
     *status = uint64_t(int64_t(rc));
     if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;

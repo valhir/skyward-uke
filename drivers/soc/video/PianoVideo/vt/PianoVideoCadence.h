@@ -19,12 +19,14 @@ struct FrameClock {
   uint32_t delivered = 0;
   uint32_t lateFrames = 0;
   bool highRate = false;
+  bool hasExplicitInterval = false;
 
   void init(uint32_t width, uint32_t height, uint32_t fps = 0)
   {
     *this = FrameClock{};
     const uint64_t area = uint64_t(width) * uint64_t(height);
     const bool is8K = area > 4096ull * 2176ull;
+    hasExplicitInterval = (fps != 0u);
     highRate = is8K || width > 1920u || height > 1088u || fps >= 48u;
     targetIntervalUs = fps ? ((1000000ull + (fps / 2u)) / fps) : (is8K ? kDefault30Us : (highRate ? kDefault4KUs : kDefault30Us));
     if (targetIntervalUs < kMinIntervalUs) targetIntervalUs = kMinIntervalUs;
@@ -37,8 +39,9 @@ struct FrameClock {
     if (durVal <= 0 || durScale <= 0) return;
     const uint64_t us = (uint64_t(durVal) * 1000000ull) / uint64_t(durScale);
     if (us < kMinIntervalUs || us > kMaxIntervalUs) return;
-    targetIntervalUs = (targetIntervalUs * 3ull + us) / 4ull;
-    highRate = highRate || (targetIntervalUs <= 20000ull);
+    targetIntervalUs = hasExplicitInterval ? ((targetIntervalUs * 3ull + us) / 4ull) : us;
+    hasExplicitInterval = true;
+    highRate = (targetIntervalUs <= 20000ull);
   }
 
   unsigned targetPrefetchDepth(bool directActive, bool is4K) const
@@ -62,10 +65,21 @@ struct FrameClock {
       ewmaDecodeUs = ewmaDecodeUs ? ((ewmaDecodeUs * 7ull + decodeUs) / 8ull) : decodeUs;
     ++delivered;
     bool late = false;
-    const uint64_t deadline = targetIntervalUs + (targetIntervalUs >> 1);
-    if (lastDeliverUs && nowUs > lastDeliverUs && (nowUs - lastDeliverUs) > deadline) {
-      ++lateFrames;
-      late = true;
+    if (lastDeliverUs && nowUs > lastDeliverUs) {
+      const uint64_t interUs = nowUs - lastDeliverUs;
+      if (!hasExplicitInterval && delivered <= 4u && interUs >= kMinIntervalUs && interUs <= kMaxIntervalUs) {
+        targetIntervalUs = (delivered == 2u) ? interUs : ((targetIntervalUs * 3ull + interUs) / 4ull);
+        highRate = (targetIntervalUs <= 20000ull);
+      } else {
+        const uint64_t deadline = targetIntervalUs + (targetIntervalUs >> 1);
+        if (interUs > deadline) {
+          ++lateFrames;
+          late = true;
+        } else if (!hasExplicitInterval && interUs >= kMinIntervalUs && interUs <= kMaxIntervalUs) {
+          targetIntervalUs = (targetIntervalUs * 7ull + interUs) / 8ull;
+          highRate = (targetIntervalUs <= 20000ull);
+        }
+      }
     }
     lastDeliverUs = nowUs;
     return late;

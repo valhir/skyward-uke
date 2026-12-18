@@ -27,4 +27,140 @@ struct Lease {
   }
   void closed() { id = 0; handle = buffer = false; }
 };
+
+struct Accounting {
+  uint32_t rootOpens = 0, rootCloses = 0;
+  uint32_t surfRetains = 0, surfReleases = 0;
+  uint32_t memPrepares = 0, memCompletes = 0;
+  uint32_t mapsCreated = 0, mapsReleased = 0;
+  uint32_t zcMaps = 0, zcUnmaps = 0;
+  uint32_t staleEvicts = 0, lruEvicts = 0, busySkips = 0;
+  uint32_t cacheHits = 0, cacheMisses = 0;
+
+  bool balanced() const {
+    return rootOpens == rootCloses &&
+           surfRetains == surfReleases &&
+           memPrepares == memCompletes &&
+           mapsCreated == mapsReleased &&
+           zcMaps == zcUnmaps;
+  }
+};
+
+template <unsigned Capacity = 16u>
+struct LruCache {
+  struct Slot {
+    uint32_t id = 0;
+    uint64_t handleKey = 0, memKey = 0, memLen = 0, lastUsed = 0;
+    bool occupied = false, prepared = false, mapped = false, zcMapped = false, zcInFlight = false;
+  };
+
+  Slot slots[Capacity] = {};
+  Accounting acct;
+  uint64_t clock = 0;
+  bool rootOpen = false;
+
+  void ensureRootOpen() {
+    if (!rootOpen) {
+      rootOpen = true;
+      ++acct.rootOpens;
+    }
+  }
+  void closeRoot() {
+    if (rootOpen) {
+      rootOpen = false;
+      ++acct.rootCloses;
+    }
+  }
+  int findHit(uint32_t id, uint64_t handleKey, uint64_t memKey, uint64_t memLen) {
+    for (unsigned i = 0; i < Capacity; ++i) {
+      Slot &s = slots[i];
+      if (s.occupied && s.id == id && s.handleKey == handleKey && s.memKey == memKey && s.memLen == memLen) {
+        s.lastUsed = ++clock;
+        ++acct.cacheHits;
+        return int(i);
+      }
+    }
+    ++acct.cacheMisses;
+    return -1;
+  }
+  template <class UnmapFn>
+  bool evictSlot(unsigned idx, bool nativeAlreadyClosed, UnmapFn unmapFn) {
+    if (idx >= Capacity) return false;
+    Slot &s = slots[idx];
+    if (!s.occupied) return true;
+    if (s.zcMapped) {
+      if (!nativeAlreadyClosed && !unmapFn(idx)) return false;
+      s.zcMapped = false;
+      s.zcInFlight = false;
+      ++acct.zcUnmaps;
+    }
+    if (s.mapped) { s.mapped = false; ++acct.mapsReleased; }
+    if (s.prepared) { s.prepared = false; ++acct.memCompletes; }
+    s.occupied = false;
+    ++acct.surfReleases;
+    s = Slot{};
+    return true;
+  }
+  template <class UnmapFn>
+  void evictStaleId(uint32_t id, int activeIdx, UnmapFn unmapFn) {
+    for (unsigned i = 0; i < Capacity; ++i) {
+      if (int(i) == activeIdx) continue;
+      Slot &s = slots[i];
+      if (s.occupied && s.id == id && !s.zcInFlight) {
+        if (evictSlot(i, false, unmapFn)) ++acct.staleEvicts;
+      }
+    }
+  }
+  template <class BusyFn>
+  int selectVictim(int activeIdx, BusyFn isBusy) {
+    int victim = -1;
+    for (unsigned i = 0; i < Capacity; ++i) {
+      const Slot &s = slots[i];
+      if (s.zcInFlight || int(i) == activeIdx || (s.zcMapped && isBusy(i))) {
+        ++acct.busySkips;
+        continue;
+      }
+      if (!s.occupied) return int(i);
+      if (victim < 0 || s.lastUsed < slots[victim].lastUsed) victim = int(i);
+    }
+    return victim;
+  }
+  template <class UnmapFn, class BusyFn>
+  int insert(uint32_t id, uint64_t handleKey, uint64_t memKey, uint64_t memLen, int activeIdx,
+             UnmapFn unmapFn, BusyFn isBusy) {
+    evictStaleId(id, activeIdx, unmapFn);
+    const int victim = selectVictim(activeIdx, isBusy);
+    if (victim < 0) return -1;
+    const bool wasOccupied = slots[victim].occupied;
+    if (!evictSlot(unsigned(victim), false, unmapFn)) return -1;
+    if (wasOccupied) ++acct.lruEvicts;
+    Slot &s = slots[victim];
+    s.id = id;
+    s.handleKey = handleKey;
+    s.memKey = memKey;
+    s.memLen = memLen;
+    s.lastUsed = ++clock;
+    s.occupied = true;
+    s.prepared = true;
+    s.mapped = true;
+    ++acct.surfRetains;
+    ++acct.memPrepares;
+    ++acct.mapsCreated;
+    return victim;
+  }
+  void markZcMapped(unsigned idx) {
+    if (idx < Capacity && slots[idx].occupied && !slots[idx].zcMapped) {
+      slots[idx].zcMapped = true;
+      ++acct.zcMaps;
+    }
+  }
+  template <class UnmapFn>
+  void closeAll(bool nativeAlreadyClosed, UnmapFn unmapFn) {
+    for (unsigned i = 0; i < Capacity; ++i) {
+      slots[i].zcInFlight = false;
+      (void)evictSlot(i, nativeAlreadyClosed, unmapFn);
+    }
+    closeRoot();
+  }
+};
 } }

@@ -351,6 +351,22 @@ void testTimingAndCadence()
   CHECK(hFbd.p95BucketUpperUs() == 8000u);
   CHECK(pt.stages[unsigned(timing::Stage::FbdDirect)].avgUs() == 80u);
   CHECK(clk.delivered == 200u);
+
+  // 4K 30fps without explicit fps/duration adapts without counting every frame as late.
+  cadence::FrameClock clk4k30;
+  clk4k30.init(3840u, 2160u);
+  uint64_t t30 = 1000000ull;
+  for (unsigned i = 0; i < 10u; ++i) {
+    (void)clk4k30.onDelivered(t30, 8000u);
+    t30 += 33333ull;
+  }
+  CHECK(clk4k30.lateFrames == 0u && clk4k30.targetIntervalUs >= 30000ull && clk4k30.targetIntervalUs <= 36000ull);
+  CHECK(clk4k30.onDelivered(t30 + 50000ull, 8000u) && clk4k30.lateFrames == 1u);
+
+  // Histogram overflow p95 reports clamped maxUs instead of UINT32_MAX.
+  timing::Histogram hOv;
+  for (unsigned i = 0; i < 10u; ++i) hOv.record(42000u, 16667ull);
+  CHECK(hOv.p95BucketUpperUs() == 42000u);
 }
 
 void testDecodeControlsAndVp9Fallback()
@@ -513,6 +529,119 @@ void test8KDecodeContracts()
   CHECK(clk8k.targetIntervalUs == cadence::kDefault30Us && clk8k.highRate);
 }
 
+std::vector<uint8_t> makeAv1ReducedSeqObu(uint32_t w, uint32_t h, uint32_t level, bool highBd)
+{
+  std::vector<uint8_t> payload(7, 0);
+  unsigned bitPos = 0;
+  auto pushBits = [&](uint32_t val, unsigned bits) {
+    for (unsigned i = 0; i < bits; ++i) {
+      const unsigned b = (val >> (bits - 1u - i)) & 1u;
+      if (b) payload[bitPos >> 3] |= uint8_t(1u << (7u - (bitPos & 7u)));
+      ++bitPos;
+    }
+  };
+  pushBits(0u, 3);      // seq_profile = 0 (Main / Main10)
+  pushBits(0u, 1);      // still_picture = 0
+  pushBits(1u, 1);      // reduced_still_picture_header = 1
+  pushBits(level, 5);   // seq_level_idx[0]
+  pushBits(11u, 4);     // frame_width_bits_minus_1 = 11 -> 12 bits
+  pushBits(11u, 4);     // frame_height_bits_minus_1 = 11 -> 12 bits
+  pushBits(w - 1u, 12); // max_frame_width_minus_1
+  pushBits(h - 1u, 12); // max_frame_height_minus_1
+  pushBits(1u, 1);      // use_128x128_superblock = 1
+  pushBits(0u, 1);      // enable_filter_intra
+  pushBits(0u, 1);      // enable_intra_edge_filter
+  pushBits(0u, 1);      // enable_superres
+  pushBits(1u, 1);      // enable_cdef
+  pushBits(0u, 1);      // enable_restoration
+  pushBits(highBd ? 1u : 0u, 1); // high_bitdepth
+  pushBits(0u, 1);      // mono_chrome = 0
+  std::vector<uint8_t> obu{0x0au, uint8_t(payload.size())}; // OBU_SEQUENCE_HEADER + size
+  obu.insert(obu.end(), payload.begin(), payload.end());
+  return obu;
+}
+
+void testAv1Main10AndVp9Profiles()
+{
+  using namespace pianovideo;
+
+  // 1. AV1 Main 8-bit & Main10 10-bit av1C + sequence header bitDepth cross-check.
+  const auto seq8 = makeAv1ReducedSeqObu(3840u, 2160u, 13u, false);
+  const auto seq10 = makeAv1ReducedSeqObu(3840u, 2160u, 13u, true);
+  std::vector<uint8_t> av1c8{0x81u, 13u, 0x0cu, 0x00u};
+  av1c8.insert(av1c8.end(), seq8.begin(), seq8.end());
+  std::vector<uint8_t> av1c10{0x81u, 13u, 0x4cu, 0x00u}; // high_bitdepth=1, twelve_bit=0
+  av1c10.insert(av1c10.end(), seq10.begin(), seq10.end());
+
+  av1::Config ac8, ac10;
+  CHECK(av1::config(av1c8.data(), uint32_t(av1c8.size()), 3840u, 2160u, ac8));
+  CHECK(ac8.valid() && ac8.bitDepth == 8u && ac8.hfiProfile() == 0u && ac8.hfiLevel() == 13u);
+  CHECK(av1::config(av1c10.data(), uint32_t(av1c10.size()), 3840u, 2160u, ac10));
+  CHECK(ac10.valid() && ac10.bitDepth == 10u && ac10.hfiProfile() == 0u && ac10.hfiLevel() == 13u);
+  CHECK(!ac8.same(ac10));
+
+  // Mismatched av1C high_bitdepth vs embedded sequence header bitDepth must fail.
+  std::vector<uint8_t> badMismatch{0x81u, 13u, 0x4cu, 0x00u};
+  badMismatch.insert(badMismatch.end(), seq8.begin(), seq8.end());
+  av1::Config acBad;
+  CHECK(!av1::config(badMismatch.data(), uint32_t(badMismatch.size()), 3840u, 2160u, acBad));
+  const std::vector<uint8_t> av1c12{0x81u, 13u, 0x6cu, 0x00u}; // twelve_bit=1 rejected
+  CHECK(!av1::config(av1c12.data(), uint32_t(av1c12.size()), 1920u, 1080u, acBad));
+
+  // AV1 level=31 maps cleanly to HFI level 13 (L5.1) for Iris firmware.
+  std::vector<uint8_t> av1cLvl31{0x81u, 31u, 0x4cu, 0x00u};
+  av1cLvl31.insert(av1cLvl31.end(), seq10.begin(), seq10.end());
+  CHECK(av1::config(av1cLvl31.data(), uint32_t(av1cLvl31.size()), 3840u, 2160u, acBad) && acBad.hfiLevel() == 13u);
+
+  // AV1 accessUnit accepts matching 10-bit keyframe and rejects inline sequence header bitDepth mismatch.
+  const std::vector<uint8_t> keyFrameObu{0x32u, 0x04u, 0x10u, 0x00u, 0x00u, 0x00u}; // OBU_FRAME, KEY_FRAME=0
+  std::vector<uint8_t> au10 = seq10;
+  au10.insert(au10.end(), keyFrameObu.begin(), keyFrameObu.end());
+  av1::Picture apic{};
+  CHECK(av1::accessUnit(au10.data(), uint32_t(au10.size()), ac10, &apic) && apic.keyframe && apic.hasSeqHdr);
+  std::vector<uint8_t> auBad = seq8;
+  auBad.insert(auBad.end(), keyFrameObu.begin(), keyFrameObu.end());
+  CHECK(!av1::accessUnit(auBad.data(), uint32_t(auBad.size()), ac10, &apic));
+
+  // DecodeControls allowAv110Bit gating + 4K AV1 Main10 N=11 within 448 MiB budget.
+  controls::DecodeControls ctl;
+  CHECK(ctl.allowAv110Bit);
+  auto rAv1_10 = controls::evaluate(ctl, {session::Codec::Av1, 3840u, 2160u, 10u, 11u, false, true});
+  CHECK(rAv1_10.verdict == controls::Verdict::Admit && rAv1_10.vtStatus == 0);
+  CHECK(rAv1_10.geom.dpbCount == 11u && rAv1_10.geom.peakWiredBytes <= geometry::kMuyuDirectSessionCapBytes);
+  ctl.allowAv110Bit = false;
+  auto rAv1No10 = controls::evaluate(ctl, {session::Codec::Av1, 3840u, 2160u, 10u, 11u, false, true});
+  CHECK(rAv1No10.verdict == controls::Verdict::UnsupportedBitDepth && rAv1No10.vtStatus == -12910);
+
+  // 2. VP9 Profile 0 (8-bit) & Profile 2 (10-bit) across all 3 vpcC formats, WebKit L1.0->L5.1 quirk & superframes.
+  const uint8_t fullBox8[12] = {1, 0, 0, 0, 0, 51, 0x80, 1, 1, 1, 0, 0};
+  const uint8_t raw8[8]      = {0, 51, 0x80, 1, 1, 1, 0, 0};
+  const uint8_t unpacked20[20] = {1, 2, 10, 10, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0}; // WebKit L1.0 (10), prof 2, 10-bit
+  const uint8_t unpacked12[12] = {0, 0, 51, 8, 0, 1, 1, 1, 0, 0, 0, 0};
+
+  vp9::Config vc{};
+  CHECK(vp9::config(fullBox8, sizeof fullBox8, 1920u, 1080u, vc) && vc.profile == 0u && vc.bitDepth == 8u && vc.hfiLevel() == 9u);
+  CHECK(vp9::config(raw8, sizeof raw8, 1920u, 1080u, vc) && vc.profile == 0u && vc.bitDepth == 8u && vc.hfiLevel() == 9u);
+  CHECK(vp9::config(unpacked12, sizeof unpacked12, 1920u, 1080u, vc) && vc.profile == 0u && vc.bitDepth == 8u && vc.hfiLevel() == 9u);
+  CHECK(vp9::config(unpacked20, sizeof unpacked20, 3840u, 2160u, vc));
+  CHECK(vc.profile == 2u && vc.bitDepth == 10u && vc.hfiLevel() == 9u); // WebKit L1.0 UHD promoted to L5.1 (9)
+
+  // 1-byte show_existing_frame (b0 = 10_0_1_1_000 = 0x98 for profile 2, show_existing=1).
+  const uint8_t showExistingP2[1] = {0x98u};
+  vp9::Picture vpic{};
+  CHECK(vp9::accessUnit(showExistingP2, sizeof showExistingP2, vc, &vpic) && vpic.showExisting && !vpic.keyframe && vpic.decodeFrames == 0u);
+
+  // 2-frame Profile 2 superframe (inter frame 2B + key frame 2B, index marker 0xc1 = 2 frames, 1-byte sizes).
+  const uint8_t p2Sf[] = {0x94u, 0x00u, 0x90u, 0x00u, 0xc1u, 2u, 2u, 0xc1u};
+  CHECK(vp9::accessUnit(p2Sf, sizeof p2Sf, vc, &vpic) && vpic.keyframe && vpic.decodeFrames == 2u);
+
+  // Malformed superframe (mismatched trailing marker / truncated frame) rejected cleanly.
+  const uint8_t badSfMarker[] = {0x90u, 0x00u, 0x94u, 0x00u, 0xc2u, 2u, 2u, 0xc1u};
+  const uint8_t badSfLen[]    = {0x90u, 0x00u, 0x94u, 0x00u, 0xc1u, 3u, 2u, 0xc1u};
+  CHECK(!vp9::accessUnit(badSfMarker, sizeof badSfMarker, vc, &vpic));
+  CHECK(!vp9::accessUnit(badSfLen, sizeof badSfLen, vc, &vpic));
+}
+
 }  // namespace
 
 int main()
@@ -523,6 +652,7 @@ int main()
   testTimingAndCadence();
   testDecodeControlsAndVp9Fallback();
   test8KDecodeContracts();
+  testAv1Main10AndVp9Profiles();
   if (gFailures) {
     std::printf("PianoVideo VT 4K60 host tests: %d failed\n", gFailures);
     return 1;

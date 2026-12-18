@@ -52,6 +52,7 @@ struct Options {
   bool customLayout = false;
   bool omitArenaRaw = false;
   bool mixedArena = false;
+  bool sharedCore = false;
 };
 
 // V3's memory, the owner's: the UC region (kUcBytes) as 4 KiB physical pages and a write-combined CPU view; one zeroed scratch page;
@@ -581,9 +582,15 @@ class Bringup {
     if (plan.error) return smmuFail(kStepSmmuPlan, kErrSmmu);
     bankTrace("planned");
     hw.stage(kStepSmmuTables, "the UC region's memory and our table");
-    dma.session = opt.level >= 5;
-    dma.mixedArena = opt.mixedArena;
-    if (dma.session) {
+    dma.session = opt.level >= 5 && !opt.sharedCore;
+    dma.mixedArena = opt.mixedArena && !opt.sharedCore;
+    if (opt.level == 6 && opt.sharedCore) {
+      dma.arenaBytes = 0;
+      dma.mainBytes = 0;
+      dma.s0Start = dma.s0End = 0;
+      dma.tablePages = vsmmu::kMaxSessionTablePages;
+      nextTablePage = vsmmu::kTablePages;
+    } else if (dma.session) {
       if (!opt.customLayout) {
         const bool ok = opt.maxN ? layout.init(opt.codec, opt.maxWidth, opt.maxHeight, opt.maxN, opt.persistMin,
                                                opt.multiCodec ? session::nonComvBytesFor(session::Codec::Hevc, opt.maxWidth, opt.maxHeight) : 0u,

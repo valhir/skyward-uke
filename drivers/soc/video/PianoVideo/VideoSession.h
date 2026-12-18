@@ -132,11 +132,17 @@ template <class T> struct ReclaimDispatch<T, true> {
   static bool run(T &o) { return o.reclaimScratch0(); }
 };
 } // namespace detail
+template <class Owner> class ResponseDispatcher;
 template <class Owner> class SelfTest
 {
 public:
   Owner &o;
   Layout &layout;
+  ResponseDispatcher<Owner> *dispatcher = nullptr;
+  volatile uint8_t *dmaArena = nullptr;
+  bool (*scratch0ReclaimFn)(void *) = nullptr;
+  void *scratch0ReclaimCtx = nullptr;
+  volatile uint8_t *arenaCpu() const { return dmaArena ? dmaArena : o.dma.arena; }
   Result r;
   Psc psc;
   bool openSent = false, inputStarted = false, rawStarted = false, drainSent = false, closeSent = false, cleanup = false;
@@ -267,6 +273,11 @@ public:
     const uint32_t v[2] = {a, b};
     o.hw.note("V4 property %08x port %u payload 13 values %08x/%08x", id, port, a, b);
     return tx(id, 0, port, 13, v, 2);
+  }
+  int quad(uint32_t id, const uint32_t v[4], uint32_t port)
+  {
+    o.hw.note("V4 property %08x port %u payload 11 values %08x/%08x/%08x/%08x", id, port, v[0], v[1], v[2], v[3]);
+    return tx(id, 0, port, 11, v, 4);
   }
   int subscribe(unsigned port, bool properties)
   {
@@ -650,7 +661,10 @@ public:
       o.hw.note("V4 RELEASE_DONE type %u index %u iova %08x matched-pending 1", b->type, b->index, b->iova());
       if (streaming && !scratch0Reclaimed && b->index == 0 && r.releases == expectedScratchReleases) {
         scratch0Reclaimed = true;
-        if (detail::ReclaimDispatch<Owner>::run(o))
+        const bool reclaimed = scratch0ReclaimFn
+            ? scratch0ReclaimFn(scratch0ReclaimCtx)
+            : detail::ReclaimDispatch<Owner>::run(o);
+        if (reclaimed)
           o.hw.note("V6 mixed-arena reclaimed Scratch0 tier after First-PSC RELEASE_DONE");
       }
       return;
@@ -765,7 +779,7 @@ public:
     }
     o.hw.barrier();
     char hash[65];
-    o.hw.hashActive(o.dma.arena + b->off, psc.codedW(), psc.codedH(), psc.cropLeft(), psc.cropTop(), psc.dispW(), psc.dispH(), hash);
+    o.hw.hashActive(arenaCpu() + b->off, psc.codedW(), psc.codedH(), psc.cropLeft(), psc.cropTop(), psc.dispW(), psc.dispH(), hash);
     o.hw.note("V4 active SHA256 %s", hash);
     r.checksum = sameText(hash, goldenSha);
     o.hw.note("V4 RAW FBD decoded %u active %u checksum %s readonly %u", r.decoded,
@@ -778,47 +792,7 @@ public:
     if (checkGolden && !r.checksum)
       fail(kErrHfi, Buffers);
   }
-  int pump()
-  {
-    int rc = 0;
-    bool progressed = false;
-    for (unsigned n = 0; n < 64; ++n) {
-      uint32_t bytes = 0;
-      const int read = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [this] { o.hw.barrier(); });
-      if (read == 1)
-        break;
-      if (read) {
-        fail(kErrHfi);
-        rc = kErrHfi;
-        break;
-      }
-      o.packetTrace("RX", ++o.rxEvents, o.rx, bytes);
-      const int got = receive(o.rx, bytes);
-      if (got)
-        rc = got;
-      else
-        progressed = true;
-    }
-    o.drainDebug();
-    const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
-    ++o.watchdogSamples;
-    o.watchdogSeen |= (irq & kIntrWdBit) | virq::hwWatchdog(o.hw);
-    if (o.watchdogSeen)
-      rc = fail(kErrWatchdog);
-    const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
-    o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
-    if (fault.fsr & vsmmu::kFsrFaults)
-      rc = fail(kErrFault);
-    if (progressed && !cleanup && deadline != UINT64_MAX)
-      deadline = o.hw.nowUs() + 5000000;
-    if (streaming) {
-      ledger.ack = r.drainAck; ledger.last = r.last;
-      if (!ledger.pending && !ledger.draining && ledger.inputsEmpty()) deadline = UINT64_MAX;
-    }
-    if (o.hw.nowUs() >= deadline && !cleanup)
-      rc = fail(kErrHfiTimeout);
-    return rc;
-  }
+  int pump();
   template <class Done> int wait(Done done, unsigned ms = 1000)
   {
     virq::DeadlineWatchdog wdog;
@@ -845,14 +819,13 @@ public:
   }
   int scratch(unsigned set, unsigned n)
   {
-    const unsigned comvN = (codec == Codec::Av1) ? (n + 7u) : n;
-    if (!n || n > layout.maxN || property(0x03000193, comvN, 1))
+    if (!n || n > layout.maxN || property(0x03000193, n, 1))
       return r.error ? r.error : fail(kErrHfi);
     unsigned queued = 0;
     const uint32_t cw = psc.codedW(), ch = psc.codedH();
     const uint32_t comv = comvBytesFor(codec, cw, ch, n);
     for (unsigned i = 0; i < 5; ++i) {
-      const uint32_t sc = scratchBytesFor(codec, i, cw, ch, n);
+      const uint32_t sc = scratchBytesFor(codec, i, cw, ch, n, false);
       if (!sc) continue;
       Buffer *bp = layout.find(scratchType[i], set);
       if (!bp || sc > bp->capacity) return fail(kErrHfi);
@@ -884,6 +857,9 @@ public:
       psc = Psc{};
       psc.resolution = (expectedCodedW << 16) | expectedCodedH;
       psc.depth = (expectedBitDepth == 10u) ? 0x000a000au : 0x00080008u;
+      psc.n = (codec == Codec::Av1) ? (layout.maxN < 11u ? layout.maxN : 11u)
+            : (codec == Codec::Vp9) ? (layout.maxN < 9u ? layout.maxN : 9u)
+                                    : 4u;
       psc.profile = expectedProfile;
       psc.level = expectedLevel;
       psc.tier = expectedTier;
@@ -919,20 +895,20 @@ public:
     if (codec == Codec::Av1 &&
         (property(0x03000180, psc.filmGrain, 1, 9) || property(0x03000181, psc.superBlock, 1, 9) || pair(0x03000189, 0, 0, 1)))
       return r.error;
-    if (property(0x03000155, psc.color, 1, 10))
+    if (codec != Codec::Vp9 && property(0x03000155, psc.color, 1, 10))
       return r.error;
     Buffer *persist = layout.find(Persist, 0);
     const uint32_t pNeed = persistBytes(codec, expectedCodedW, expectedCodedH);
     if (!persist || pNeed > persist->capacity)
       return fail(kErrHfi);
     persist->size = pNeed;
-    const bool tenBit = (expectedBitDepth == 10u);
-    const uint32_t colorFmt = tenBit ? (codec == Codec::Av1 ? 4u : 3u) : (codec == Codec::Av1 ? 2u : 1u);
+    const uint32_t initStage = decoderStage(expectedCodedW, expectedCodedH);
+    const unsigned initialScratchN = (codec == Codec::Av1) ? psc.n : 4u;
     if (property(0x03000107, (streaming || codec != Codec::Avc || expectedWidth != 320) ? expectedProfile : 4, 2, 9) ||
         property(0x03000108, (streaming || codec != Codec::Avc || expectedWidth != 320) ? expectedLevel : 18, 2, 9) ||
         ((codec == Codec::Hevc || codec == Codec::Av1) && property(0x03000109, expectedTier, 2, 9)) ||
         property(0x03000169, 1, 1) || property(0x03000123, 64, 1) ||
-        property(0x0300010a, colorFmt, 0) || property(0x0300010b, 2, 0) || buffer(*persist) || scratch(0, 4) ||
+        property(0x0300010a, initStage, 0) || property(0x0300010b, kVppPipes, 0) || buffer(*persist) || scratch(0, initialScratchN) ||
         subscribe(1, false) || subscribe(1, true))
       return r.error;
     deadline = o.hw.nowUs() + 5000000;
@@ -943,7 +919,7 @@ public:
     Buffer &input = *layout.find(Bitstream, 0);
     if (accessUnitBytes > input.capacity)
       return fail(kErrHfi);
-    __builtin_memcpy(const_cast<uint8_t *>(o.dma.arena) + input.off, accessUnit, accessUnitBytes);
+    __builtin_memcpy(const_cast<uint8_t *>(arenaCpu()) + input.off, accessUnit, accessUnitBytes);
     o.hw.barrier();
     if (streaming && (!ledger.accept(token) || !ledger.submit(token,0))) return fail(kErrHfi);
     ++r.etb;
@@ -956,43 +932,75 @@ public:
     stage(Reconfigure);
     const uint32_t cw = psc.codedW(), ch = psc.codedH();
     const bool tenBitPsc = (psc.depth == 0x000a000au) || (expectedBitDepth == 10u);
-    const uint32_t reconfigColor = tenBitPsc ? (codec == Codec::Av1 ? 4u : 3u) : (codec == Codec::Av1 ? 2u : 1u);
-    const uint32_t yStride = tenBitPsc ? p010Stride(cw) : nv12Stride(cw);
+    const uint32_t reconfigColor = tenBitPsc ? 3u : 1u; // HFI_COLOR_FMT_P010=3, HFI_COLOR_FMT_NV12=1
+    const uint32_t yStrideBytes = tenBitPsc ? p010Stride(cw) : nv12Stride(cw);
+    const uint32_t pixelStride = tenBitPsc ? (yStrideBytes / 2u) : yStrideBytes;
     const uint32_t yScan = tenBitPsc ? p010Scanlines(ch) : nv12Scanlines(ch);
     const uint32_t uvScan = tenBitPsc ? p010UvScanlines(ch) : nv12UvScanlines(ch);
     const uint32_t dpbSz = tenBitPsc ? dpbTp10UbwcBytes(cw, ch) : dpbUbwcBytes(cw, ch);
     const uint32_t rawSz = tenBitPsc ? p010Bytes(cw, ch) : nv12Bytes(cw, ch);
-    if (property(0x03000184, 1, 2) || property(0x03000101, 1, 2, 9) ||
-        pair(0x03000104, (yStride << 16) | yScan, (yStride << 16) | uvScan, 2))
+    if (property(0x03000184, 1, 2) || property(0x03000101, reconfigColor, 2, 9) ||
+        pair(0x03000104, (pixelStride << 16) | yScan, (pixelStride << 16) | uvScan, 2))
       return r.error;
+    if (codec == Codec::Av1) {
+      uint32_t ubwc[4] = {};
+      if (tenBitPsc) {
+        const uint32_t tp10W = irisTp10Width(cw);
+        const uint32_t uStride = alignUp(tp10W * 4u / 3u, 256u);
+        const uint32_t uYScan = alignUp(ch, 16u);
+        const uint32_t uUvScan = alignUp((ch + 1u) / 2u, 16u);
+        const uint32_t mYW = alignUp((cw + 47u) / 48u, 64u);
+        const uint32_t mYH = alignUp((ch + 3u) / 4u, 16u);
+        const uint32_t mUvW = alignUp(((cw + 1u) / 2u + 23u) / 24u, 64u);
+        const uint32_t mUvH = alignUp(((ch + 1u) / 2u + 3u) / 4u, 16u);
+        ubwc[0] = (uStride << 16) | uYScan;
+        ubwc[1] = (uStride << 16) | uUvScan;
+        ubwc[2] = (mYW << 16) | mYH;
+        ubwc[3] = (mUvW << 16) | mUvH;
+      } else {
+        const uint32_t uStride = nv12Stride(cw);
+        const uint32_t uYScan = nv12Scanlines(ch);
+        const uint32_t uUvScan = alignUp((ch + 1u) / 2u, 32u);
+        const uint32_t mYW = alignUp((cw + 31u) / 32u, 64u);
+        const uint32_t mYH = alignUp((ch + 7u) / 8u, 16u);
+        const uint32_t mUvW = alignUp(((cw + 1u) / 2u + 15u) / 16u, 64u);
+        const uint32_t mUvH = alignUp(((ch + 1u) / 2u + 7u) / 8u, 16u);
+        ubwc[0] = (uStride << 16) | uYScan;
+        ubwc[1] = (uStride << 16) | uUvScan;
+        ubwc[2] = (mYW << 16) | mYH;
+        ubwc[3] = (mUvW << 16) | mUvH;
+      }
+      if (quad(0x03000190, ubwc, 2))
+        return r.error;
+    }
     for (unsigned i = 0; i < 5; ++i) {
       Buffer *sb = layout.find(scratchType[i], 0);
       if (sb && sb->queued && buffer(*sb, true))
         return r.error;
     }
-    if (scratch(1, psc.n) || property(0x0300010a, reconfigColor, 0) || property(0x0300010b, 2, 0))
+    if (scratch(1, psc.n) || property(0x0300010a, decoderStage(cw, ch), 0) || property(0x0300010b, kVppPipes, 0))
       return r.error;
     const uint32_t cause = Settings;
     if (tx(Resume, 3, 1, 1, &cause, 1) || subscribe(2, false))
       return r.error;
-    if (property(0x03000103, psc.resolution, 2) || pair(0x03000105, psc.crop[0], psc.crop[1], 2) ||
-        property(0x0300010f, psc.depth, 2))
-      return r.error;
-    if (codec == Codec::Avc && property(0x03000120, psc.coded, 2))
-      return r.error;
-    if (property(0x03000124, psc.n, 2))
-      return r.error;
-    if (codec == Codec::Avc && property(0x03000128, psc.poc, 2))
-      return r.error;
-    if (property(0x03000107, psc.profile, 2, 9) || property(0x03000108, psc.level, 2, 9))
-      return r.error;
-    if ((codec == Codec::Hevc || codec == Codec::Av1) && property(0x03000109, psc.tier, 2, 9))
-      return r.error;
+    for (unsigned i = 1; i <= (codec == Codec::Av1 ? 10u : 9u); ++i) {
+      if (i == 4 || i == 6) { if (codec != Codec::Avc) continue; }
+      if (i == 9 && codec == Codec::Vp9) continue;
+      if (i == 10 && codec != Codec::Hevc && codec != Codec::Av1) continue;
+      if (i == 2) { if (pair(0x03000105, psc.crop[0], psc.crop[1], 2)) return r.error; continue; }
+      if (i == 1) { if (property(0x03000103, psc.resolution, 2)) return r.error; continue; }
+      if (i == 3) { if (property(0x0300010f, psc.depth, 2)) return r.error; continue; }
+      if (i == 4) { if (property(0x03000120, psc.coded, 2)) return r.error; continue; }
+      if (i == 5) { if (property(0x03000124, psc.n, 2)) return r.error; continue; }
+      if (i == 6) { if (property(0x03000128, psc.poc, 2)) return r.error; continue; }
+      if (i == 7) { if (property(0x03000107, psc.profile, 2, 9)) return r.error; continue; }
+      if (i == 8) { if (property(0x03000108, psc.level, 2, 9)) return r.error; continue; }
+      if (i == 9) { if (property(0x03000155, psc.color, 2, 10)) return r.error; continue; }
+      if (i == 10) { if (property(0x03000109, psc.tier, 2, 9)) return r.error; continue; }
+    }
     if (codec == Codec::Hevc && property(0x03000127, psc.maxReorder, 2))
       return r.error;
     if (codec == Codec::Av1 && (property(0x03000180, psc.filmGrain, 2, 9) || property(0x03000181, psc.superBlock, 2, 9)))
-      return r.error;
-    if (property(0x03000155, psc.color, 2, 10))
       return r.error;
     if (subscribe(2, true))
       return r.error;
@@ -1029,9 +1037,9 @@ public:
         rb->size = rawSz;
         if (!streaming) {
           for (unsigned j = 0; j < rawSz; ++j)
-            o.dma.arena[rb->off + j] = 0xa5;
+            arenaCpu()[rb->off + j] = 0xa5;
           char hash[65];
-          o.hw.hashActive(o.dma.arena + rb->off, cw, ch, psc.cropLeft(), psc.cropTop(), psc.dispW(), psc.dispH(), hash);
+          o.hw.hashActive(arenaCpu() + rb->off, cw, ch, psc.cropLeft(), psc.cropTop(), psc.dispW(), psc.dispH(), hash);
           if (sameText(hash, goldenSha))
             return fail(kErrHfi);
           o.hw.note("V4 sentinel RAW index %u active SHA256 %s differs-golden 1", i, hash);
@@ -1083,7 +1091,7 @@ public:
     if(!ledger.accept(t)||!ledger.submit(t,unsigned(index)))return fail(kErrHfi);
     Buffer &b=*layout.find(Bitstream,unsigned(index));
     if(b.queued||b.readonly||b.pendingRelease)return fail(kErrHfi);
-    __builtin_memcpy(const_cast<uint8_t *>(o.dma.arena) + b.off, bytes, size);
+    __builtin_memcpy(const_cast<uint8_t *>(arenaCpu()) + b.off, bytes, size);
     o.hw.barrier();token=t;++r.etb;deadline=o.hw.nowUs()+5000000;
     if (!quietTrace)
       o.hw.note("V6 ETB session %08x token %llu index %u bytes %u count %u input-reuse %u",sessionId,
@@ -1105,7 +1113,7 @@ public:
     if(!b||b->queued||b->readonly||b->pendingRelease)return fail(kErrHfi);
     if (!quietTrace)
       o.hw.note("V6 RAW recycle session %08x token %llu index %u raw-reuse %u",sessionId,(unsigned long long)t,index,ledger.rawReuse);
-    if(!cleanup && !(r.drainAck&&r.last))return buffer(*b);
+    if(!cleanup && !zcMode && !(r.drainAck&&r.last))return buffer(*b);
     return 0;
   }
   int beginDrain() {
@@ -1190,5 +1198,89 @@ public:
     return rc ? rc : r.error ? r.error : r.close;
   }
 };
+
+template <class Owner> class ResponseDispatcher {
+public:
+  SelfTest<Owner> *slots[stream::kMaxDecoderSlots] = {};
+  void (*wakeFn)(void *) = nullptr;
+  void *wakeCtx = nullptr;
+
+  bool attach(unsigned slot, SelfTest<Owner> &tx) {
+    if (slot >= stream::kMaxDecoderSlots || slots[slot]) return false;
+    slots[slot] = &tx;
+    tx.dispatcher = this;
+    return true;
+  }
+  void detach(SelfTest<Owner> &tx) {
+    for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i)
+      if (slots[i] == &tx) slots[i] = nullptr;
+    if (tx.dispatcher == this) tx.dispatcher = nullptr;
+  }
+  int dispatch(SelfTest<Owner> &from, const uint32_t *b, uint32_t bytes) {
+    if (!from.validate(b, bytes)) return from.receive(b, bytes);
+    if (!b[1]) return from.receive(b, bytes);
+    for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
+      SelfTest<Owner> *tx = slots[i];
+      if (tx && tx->sessionId == b[1] && !tx->r.closed) {
+        if (tx != &from && tx->streaming && tx->history)
+          tx->history->messages.add(b, bytes, tx->o.hw.nowUs());
+        const int rc = tx->receive(b, bytes);
+        if (tx != &from && wakeFn) wakeFn(wakeCtx);
+        // Session-local errors stay with the target session; only core-global system errors propagate.
+        return rc == kErrSysError ? rc : 0;
+      }
+    }
+    // Stale packet for a closed/evicted session: check for core-global system errors, else drop silently.
+    for (unsigned at = 32; at < bytes; at += b[at / 4]) {
+      const uint32_t *p = b + at / 4;
+      if ((p[2] & 8u) || (p[1] > 0x05000000u && p[1] < 0x05ffffffu))
+        return from.fail(kErrSysError, p[1], p[2], p[4], p[5], b[2]);
+    }
+    return 0;
+  }
+};
+
+template <class Owner> inline int SelfTest<Owner>::pump()
+{
+  int rc = 0;
+  bool progressed = false;
+  for (unsigned n = 0; n < 64; ++n) {
+    uint32_t bytes = 0;
+    const int read = hfi::read(o.mem, hfi::kMsgq, o.rx, sizeof o.rx, &bytes, [this] { o.hw.barrier(); });
+    if (read == 1)
+      break;
+    if (read) {
+      fail(kErrHfi);
+      rc = kErrHfi;
+      break;
+    }
+    o.packetTrace("RX", ++o.rxEvents, o.rx, bytes);
+    const int got = dispatcher ? dispatcher->dispatch(*this, o.rx, bytes) : receive(o.rx, bytes);
+    if (got)
+      rc = got;
+    else
+      progressed = true;
+  }
+  if (!rc && r.error && !cleanup) rc = r.error;
+  o.drainDebug();
+  const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
+  ++o.watchdogSamples;
+  o.watchdogSeen |= (irq & kIntrWdBit) | virq::hwWatchdog(o.hw);
+  if (o.watchdogSeen)
+    rc = fail(kErrWatchdog);
+  const vsmmu::Fault fault = vsmmu::fault(o.plan, o.ops);
+  o.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
+  if (fault.fsr & vsmmu::kFsrFaults)
+    rc = fail(kErrFault);
+  if (progressed && !cleanup && deadline != UINT64_MAX)
+    deadline = o.hw.nowUs() + 5000000;
+  if (streaming) {
+    ledger.ack = r.drainAck; ledger.last = r.last;
+    if (!ledger.pending && !ledger.draining && ledger.inputsEmpty()) deadline = UINT64_MAX;
+  }
+  if (o.hw.nowUs() >= deadline && !cleanup)
+    rc = fail(kErrHfiTimeout);
+  return rc;
+}
 } // namespace session
 } // namespace pianovideo

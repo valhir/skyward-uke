@@ -48,12 +48,16 @@ static void appendNal(std::vector<uint8_t> &out,const std::vector<uint8_t> &nal)
 static void appendAtom(std::vector<uint8_t> &out,uint32_t kind,const void *p,uint32_t n) {
   const auto at=out.size();out.resize(at+8+n);vtwire::put32(out.data()+at,8+n);vtwire::put32(out.data()+at+4,kind);if(n)memcpy(out.data()+at+8,p,n);
 }
-static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72) {
+static std::vector<uint8_t> frameRequest(const std::vector<uint8_t> &sample,uint32_t flags=1,unsigned count=1,unsigned sizeDelta=0,unsigned timingBytes=72,bool withSsiz=true,bool withStia=true,bool withFop=false) {
   using namespace vtwire;
   uint8_t uuid[16]={},head[256]={};Writer w(head,sizeof head);w.header(cc("dfrm"),FlagRequest,uuid,23);w.s64(cc(",frm"),124);w.u32(cc(",dfl"),flags);
+  if(withFop) w.u32(cc(",fop"),0);
   std::vector<uint8_t> body;uint32_t bytes=uint32_t(sample.size())+sizeDelta;uint8_t timing[80]={};
   uint32_t scale=90000,valid=1;memcpy(timing+24+8,&scale,4);memcpy(timing+24+12,&valid,4);
-  appendAtom(body,cc("nsmp"),&count,4);appendAtom(body,cc("ssiz"),&bytes,4);appendAtom(body,cc("stia"),timing,timingBytes);appendAtom(body,cc("sdat"),sample.data(),uint32_t(sample.size()));
+  appendAtom(body,cc("nsmp"),&count,4);
+  if(withSsiz) appendAtom(body,cc("ssiz"),&bytes,4);
+  if(withStia) appendAtom(body,cc("stia"),timing,timingBytes);
+  appendAtom(body,cc("sdat"),sample.data(),uint32_t(sample.size()));
   std::vector<uint8_t> sbuf;appendAtom(sbuf,cc("sbuf"),body.data(),uint32_t(body.size()));
   std::vector<uint8_t> request(head,head+w.size());const auto at=request.size();request.resize(at+16+sbuf.size());
   put32(request.data()+at,uint32_t(16+sbuf.size()));put32(request.data()+at+4,cc("para"));put32(request.data()+at+8,cc(",sbf"));put32(request.data()+at+12,cc("=sbf"));memcpy(request.data()+at+16,sbuf.data(),sbuf.size());return request;
@@ -109,8 +113,10 @@ static void streamTests() {
     CHECK(!vtcontract::normalize(sample.data(),uint32_t(sample.size()),normalized.data(),bytes-1,c,true));
     normalized[5]^=1;CHECK(!avc::normalized(normalized.data(),bytes,c));
     vtcontract::InputReport report;
-    for(unsigned flags:{1u,3u,5u,9u,11u,15u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&c)&&report.flags==flags&&report.hasToken&&report.token==124);}
-    for(unsigned flags:{0u,2u,8u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&c)&&report.transportReject);}
+    for(unsigned flags:{0u,1u,2u,3u,5u,8u,9u,11u,15u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&c)&&report.flags==flags&&report.hasToken&&report.token==124&&report.sizesPresent&&report.timingPresent&&!report.hasFop);}
+    {auto request=frameRequest(sample,0u,1,0,72,false,false,true);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&c)&&report.flags==0u&&report.hasFop&&!report.sizesPresent&&!report.timingPresent);}
+    CHECK(vtcontract::completionInfo(1u,true,0)==1u&&vtcontract::completionInfo(1u,false,0)==3u&&vtcontract::completionInfo(0u,true,0)==0u&&vtcontract::completionInfo(0u,false,0)==2u&&vtcontract::completionInfo(0u,true,-12909)==2u);
+    {vtcontract::DroppedFrames dq;vtcontract::DroppedFrame df;CHECK(dq.push(77,9001,true)&&dq.pop(df)&&df.token==77&&df.syncRequest==9001&&df.sync);}
     for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1),frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&c)&&!report.transportReject);
     for(unsigned i=0;i<sample.size();++i)CHECK(!avc::accessUnit(sample.data(),i,c));
   }

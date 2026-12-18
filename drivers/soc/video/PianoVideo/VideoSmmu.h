@@ -157,14 +157,18 @@ constexpr unsigned kZcSlots = 16u, kZcTablePages = 260u;
 constexpr uint32_t kZc8KLowBase = 0x28000000u, kZc8KHighBase = 0xd2000000u;
 constexpr uint32_t kZcSlotStride8K = 100u * 1024u * 1024u;
 constexpr unsigned kZc8KLowSlots = 14u, kZcTablePages8K = 816u;
+constexpr uint32_t kZcMultiLowBase = 0x28000000u, kZcMultiLowEnd = 0x7f800000u;
+constexpr uint32_t kZcSlotStride1080p = 16u * 1024u * 1024u, kZcSlotStride4K = 32u * 1024u * 1024u;
 constexpr unsigned kSessionTablePages = 36, kMaxSessionTablePages = 4u + 640u + 1u + kZcTablePages8K;
 constexpr uint32_t zcSlotIova(unsigned slot) { return kZcIovaBase + slot * kZcSlotStride; }
+constexpr uint32_t zcWindowSlotIova(uint32_t windowBase, uint32_t slotStride, unsigned slot) { return windowBase + slot * slotStride; }
 constexpr uint32_t zcSlotIova8K(unsigned slot) {
   return (slot < kZc8KLowSlots) ? (kZc8KLowBase + slot * kZcSlotStride8K)
                                 : (kZc8KHighBase + (slot - kZc8KLowSlots) * kZcSlotStride8K);
 }
 constexpr uint32_t zcSlotIovaFor(unsigned slot, bool use8K) { return use8K ? zcSlotIova8K(slot) : zcSlotIova(slot); }
 static_assert(kWindowPages <= 2 * 512, "fits in two level-3 tables");
+static_assert(kZcMultiLowBase >= kNonCpIovaBase && kZcMultiLowEnd <= kIovaBase, "multi-session ZC low window clears CP and UC");
 static_assert(kZc8KLowBase >= kCpStart + kCpSize && kZc8KLowBase >= kNonCpIovaBase, "8K ZC low window clears CP range");
 static_assert(uint64_t(kZc8KLowBase) + uint64_t(kZc8KLowSlots) * kZcSlotStride8K <= kIovaBase, "8K ZC low window clears UC region");
 static_assert(uint64_t(kZc8KHighBase) >= uint64_t(kIovaBase) + 0x400000ull + 1280ull * 1024ull * 1024ull, "8K ZC high window clears 1280 MiB arena");

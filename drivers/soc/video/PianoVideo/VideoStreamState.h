@@ -18,6 +18,8 @@ struct Record {
   uint64_t token = 0, serial = 0;
   uint32_t flags = 0;
   Phase phase = Phase::Free;
+  bool sync = false;
+  uint64_t syncRequest = 0, syncDeadline = 0;
 };
 struct Ledger {
   Record frames[Credits] = {};
@@ -28,9 +30,9 @@ struct Ledger {
   uint64_t accepted = 0, barrier = 0;
   bool draining = false, ack = false, last = false, paused = false, stopped = false;
   Record *find(uint64_t t) { for(auto &f:frames) if(f.phase!=Phase::Free && f.token==t)return &f; return nullptr; }
-  Record *accept(uint64_t t, uint32_t flags = 1, bool published = true) {
+  Record *accept(uint64_t t, uint32_t flags = 1, bool published = true, bool sync = false, uint64_t syncRequest = 0, uint64_t syncDeadline = 0) {
     if(stopped || draining || pending==Credits || find(t))return nullptr;
-    for(auto &f:frames)if(f.phase==Phase::Free){f={t,++accepted,flags,published?Phase::Queued:Phase::Admitting};++pending;if(pending>highWater)highWater=pending;return &f;}
+    for(auto &f:frames)if(f.phase==Phase::Free){f={t,++accepted,flags,published?Phase::Queued:Phase::Admitting,sync,syncRequest,syncDeadline};++pending;if(pending>highWater)highWater=pending;return &f;}
     return nullptr;
   }
   bool publish(uint64_t t) {auto *f=find(t);if(!f||f->phase!=Phase::Admitting||stopped)return false;f->phase=Phase::Queued;return true;}
@@ -96,5 +98,300 @@ struct Owner {
   bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;phase=Running;return true;}
   int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;phase=Closing;return 0;}
   void closed(bool held) {if(phase!=Closing)return;phase=held?Poisoned:Idle;id=0;}
+};
+
+// Multi-session budget scheduler (up to 4 concurrent decoders sharing one V3 core/SMMU bank,
+// mutually exclusive with hardware encode).
+constexpr unsigned kMaxDecoderSlots = 4u;
+constexpr uint64_t kEvictIdleUs = 500000ull; // 500 ms idle-drained threshold (matches QcomIris EvictIdleMs)
+
+struct SessionBudgetReq {
+  uint32_t width = 0, height = 0, codedW = 0, codedH = 0;
+  uint32_t wiredBytes = 0, arenaBytes = 0, zcSlotStride = 0;
+  bool tenBit = false, is4K = false, is8K = false, directOutput = true;
+};
+
+enum class AdmitError : int {
+  Ok = 0,
+  OverBudget = -12910,
+  Busy = -16,
+  Quarantined = -12910,
+  InvalidArg = -22,
+};
+
+struct SlotState {
+  Owner::Phase phase = Owner::Idle;
+  uint32_t sid = 0, width = 0, height = 0;
+  uint64_t pixels = 0;
+  uint32_t wiredBytes = 0, arenaBase = 0, arenaBytes = 0;
+  uint32_t zcBase = 0, zcStride = 0, zcBytes = 0;
+  bool tenBit = false, is4K = false, is8K = false, idleDrained = false;
+  uint64_t lastActivityUs = 0;
+};
+
+struct SessionScheduler {
+  SlotState slots[kMaxDecoderSlots] = {};
+  Owner encoder;
+  uint32_t sessionSerial = 0;
+  bool quarantined = false;
+
+  uint32_t arenaPoolBase = 0x80400000u;
+  uint32_t arenaPoolBytes = 1280u * 1024u * 1024u;
+  uint32_t zcLowBase = 0x28000000u;
+  uint32_t zcLowEnd = 0x7f800000u;
+  uint32_t maxWiredBytes = 896u * 1024u * 1024u;
+  uint64_t maxPixels = 13500000ull;
+
+  bool isQuarantined() const { return quarantined; }
+  void quarantine() { quarantined = true; }
+
+  unsigned activeDecoderCount() const {
+    unsigned n = 0;
+    for (const auto &s : slots)
+      if (s.phase != Owner::Idle) ++n;
+    return n;
+  }
+  unsigned active4KCount() const {
+    unsigned n = 0;
+    for (const auto &s : slots)
+      if (s.phase != Owner::Idle && s.is4K) ++n;
+    return n;
+  }
+  bool has8K() const {
+    for (const auto &s : slots)
+      if (s.phase != Owner::Idle && s.is8K) return true;
+    return false;
+  }
+  uint64_t activePixels() const {
+    uint64_t px = 0;
+    for (const auto &s : slots)
+      if (s.phase != Owner::Idle) px += s.pixels;
+    return px;
+  }
+  uint64_t activeWiredBytes() const {
+    uint64_t w = 0;
+    for (const auto &s : slots)
+      if (s.phase != Owner::Idle) w += s.wiredBytes;
+    return w;
+  }
+  int findSlot(uint32_t sid) const {
+    if (!sid) return -1;
+    for (unsigned i = 0; i < kMaxDecoderSlots; ++i)
+      if (slots[i].sid == sid && (slots[i].phase == Owner::Reserved || slots[i].phase == Owner::Running))
+        return int(i);
+    return -1;
+  }
+  bool owns(uint32_t sid) const { return findSlot(sid) >= 0; }
+
+  bool allocArenaSlice(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+    if (!bytes || (bytes & 0x1fffffu) != 0 || bytes > arenaPoolBytes) return false;
+    uint64_t cursor = arenaPoolBase;
+    const uint64_t poolEnd = uint64_t(arenaPoolBase) + uint64_t(arenaPoolBytes);
+    for (;;) {
+      if (cursor + bytes > poolEnd) return false;
+      bool overlap = false;
+      uint64_t nextCursor = cursor;
+      for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+        if (int(i) == ignoreSlot || slots[i].phase == Owner::Idle || !slots[i].arenaBytes) continue;
+        const uint64_t sStart = slots[i].arenaBase;
+        const uint64_t sEnd = sStart + slots[i].arenaBytes;
+        if (cursor < sEnd && cursor + bytes > sStart) {
+          overlap = true;
+          const uint64_t alignedEnd = (sEnd + 0x1fffffull) & ~0x1fffffull;
+          if (alignedEnd > nextCursor) nextCursor = alignedEnd;
+        }
+      }
+      if (!overlap) {
+        outBase = uint32_t(cursor);
+        return true;
+      }
+      if (nextCursor <= cursor) return false;
+      cursor = nextCursor;
+    }
+  }
+
+  bool allocZcWindow(uint32_t bytes, uint32_t &outBase, int ignoreSlot = -1) const {
+    if (!bytes) return false;
+    uint64_t cursor = zcLowBase;
+    const uint64_t poolEnd = zcLowEnd;
+    for (;;) {
+      if (cursor + bytes > poolEnd) return false;
+      bool overlap = false;
+      uint64_t nextCursor = cursor;
+      for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+        if (int(i) == ignoreSlot || slots[i].phase == Owner::Idle || !slots[i].zcBytes) continue;
+        const uint64_t sStart = slots[i].zcBase;
+        const uint64_t sEnd = sStart + slots[i].zcBytes;
+        if (cursor < sEnd && cursor + bytes > sStart) {
+          overlap = true;
+          const uint64_t alignedEnd = (sEnd + 0x1fffffull) & ~0x1fffffull;
+          if (alignedEnd > nextCursor) nextCursor = alignedEnd;
+        }
+      }
+      if (!overlap) {
+        outBase = uint32_t(cursor);
+        return true;
+      }
+      if (nextCursor <= cursor) return false;
+      cursor = nextCursor;
+    }
+  }
+
+  AdmitError canAdmitIgnoring(const SessionBudgetReq &req, int ignoreSlot,
+                              unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
+    if (quarantined) return AdmitError::Quarantined;
+    if (!req.width || !req.height || !req.arenaBytes || !req.wiredBytes) return AdmitError::InvalidArg;
+    if (encoder.phase != Owner::Idle) return AdmitError::OverBudget;
+
+    unsigned activeCount = 0, active4K = 0;
+    bool active8K = false;
+    uint64_t usedPixels = 0, usedWired = 0;
+    int freeIdx = (ignoreSlot >= 0 && ignoreSlot < int(kMaxDecoderSlots)) ? ignoreSlot : -1;
+    for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      if (int(i) == ignoreSlot) continue;
+      if (slots[i].phase == Owner::Idle) {
+        if (freeIdx < 0) freeIdx = int(i);
+        continue;
+      }
+      ++activeCount;
+      if (slots[i].is4K) ++active4K;
+      if (slots[i].is8K) active8K = true;
+      usedPixels += slots[i].pixels;
+      usedWired += slots[i].wiredBytes;
+    }
+    if (freeIdx < 0) return AdmitError::OverBudget;
+    if (active8K || (req.is8K && activeCount > 0u)) return AdmitError::OverBudget;
+    if (!req.is8K) {
+      if (req.is4K && active4K >= 1u) return AdmitError::OverBudget;
+      const uint64_t reqPixels = uint64_t(req.width) * uint64_t(req.height);
+      if (usedPixels + reqPixels > maxPixels) return AdmitError::OverBudget;
+      if (usedWired + req.wiredBytes > maxWiredBytes) return AdmitError::OverBudget;
+    } else {
+      if (req.wiredBytes > 1280u * 1024u * 1024u) return AdmitError::OverBudget;
+    }
+
+    uint32_t aBase = 0, zBase = 0;
+    if (!allocArenaSlice(req.arenaBytes, aBase, ignoreSlot)) return AdmitError::OverBudget;
+    if (req.directOutput) {
+      if (req.is8K) {
+        zBase = zcLowBase; // 8K uses exclusive dual-window [0x28000000, ...) + [0xd2000000, ...)
+      } else {
+        const uint32_t zBytes = ZcSlots * req.zcSlotStride;
+        if (!allocZcWindow(zBytes, zBase, ignoreSlot)) return AdmitError::OverBudget;
+      }
+    }
+    if (outSlot) *outSlot = unsigned(freeIdx);
+    if (outArenaBase) *outArenaBase = aBase;
+    if (outZcBase) *outZcBase = zBase;
+    return AdmitError::Ok;
+  }
+
+  AdmitError canAdmit(const SessionBudgetReq &req, unsigned *outSlot, uint32_t *outArenaBase, uint32_t *outZcBase) const {
+    return canAdmitIgnoring(req, -1, outSlot, outArenaBase, outZcBase);
+  }
+
+  AdmitError admit(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outSid, unsigned *outSlot = nullptr) {
+    if (!outSid) return AdmitError::InvalidArg;
+    unsigned slot = 0;
+    uint32_t aBase = 0, zBase = 0;
+    const AdmitError err = canAdmit(req, &slot, &aBase, &zBase);
+    if (err != AdmitError::Ok) return err;
+    uint32_t nextSerial = (sessionSerial + 1u) & 0xffffu;
+    if (!nextSerial) nextSerial = 1u;
+    sessionSerial = nextSerial;
+    const uint32_t sid = 0x56360000u | nextSerial;
+    SlotState &s = slots[slot];
+    s = SlotState{};
+    s.phase = Owner::Reserved;
+    s.sid = sid;
+    s.width = req.width;
+    s.height = req.height;
+    s.pixels = uint64_t(req.width) * uint64_t(req.height);
+    s.wiredBytes = req.wiredBytes;
+    s.arenaBase = aBase;
+    s.arenaBytes = req.arenaBytes;
+    s.zcBase = zBase;
+    s.zcStride = req.zcSlotStride;
+    s.zcBytes = (req.directOutput && !req.is8K) ? (ZcSlots * req.zcSlotStride) : 0u;
+    s.tenBit = req.tenBit;
+    s.is4K = req.is4K;
+    s.is8K = req.is8K;
+    s.idleDrained = false;
+    s.lastActivityUs = nowUs;
+    *outSid = sid;
+    if (outSlot) *outSlot = slot;
+    return AdmitError::Ok;
+  }
+
+  bool findEvictVictim(const SessionBudgetReq &req, uint64_t nowUs, uint32_t *outVictimSid, unsigned *outVictimSlot) const {
+    if (quarantined) return false;
+    int best = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (unsigned i = 0; i < kMaxDecoderSlots; ++i) {
+      const SlotState &s = slots[i];
+      if (s.phase != Owner::Running || !s.idleDrained) continue;
+      if (nowUs < s.lastActivityUs || (nowUs - s.lastActivityUs) < kEvictIdleUs) continue;
+      if (canAdmitIgnoring(req, int(i), nullptr, nullptr, nullptr) != AdmitError::Ok) continue;
+      if (s.lastActivityUs < oldest) {
+        oldest = s.lastActivityUs;
+        best = int(i);
+      }
+    }
+    if (best < 0) return false;
+    if (outVictimSid) *outVictimSid = slots[best].sid;
+    if (outVictimSlot) *outVictimSlot = unsigned(best);
+    return true;
+  }
+
+  bool start(uint32_t sid) {
+    const int idx = findSlot(sid);
+    if (idx < 0 || slots[idx].phase != Owner::Reserved) return false;
+    slots[idx].phase = Owner::Running;
+    return true;
+  }
+  void touch(uint32_t sid, uint64_t nowUs, bool idleDrained) {
+    const int idx = findSlot(sid);
+    if (idx < 0) return;
+    // The VT worker reports an idle-drained state on every polling pass. Keep
+    // the start of that idle interval so repeated probes do not starve LRU.
+    // Real activity resets the age, and the next idle transition starts a new one.
+    if (!idleDrained || !slots[idx].idleDrained) slots[idx].lastActivityUs = nowUs;
+    slots[idx].idleDrained = idleDrained;
+  }
+  void updateWired(uint32_t sid, uint32_t wiredBytes) {
+    const int idx = findSlot(sid);
+    if (idx < 0) return;
+    slots[idx].wiredBytes = wiredBytes;
+  }
+  int closing(uint32_t sid, bool loans, unsigned *outSlot = nullptr) {
+    const int idx = findSlot(sid);
+    if (idx < 0) return -22;
+    if (loans) return -16;
+    slots[idx].phase = Owner::Closing;
+    if (outSlot) *outSlot = unsigned(idx);
+    return 0;
+  }
+  void closed(unsigned slot, bool held) {
+    if (slot >= kMaxDecoderSlots || slots[slot].phase != Owner::Closing) return;
+    if (held) {
+      slots[slot].phase = Owner::Poisoned;
+      slots[slot].sid = 0;
+      quarantined = true;
+    } else {
+      slots[slot] = SlotState{};
+    }
+  }
+
+  int acquireEncoder(uint32_t *sid) {
+    if (!sid) return -22;
+    if (quarantined || activeDecoderCount() > 0u) return int(AdmitError::OverBudget);
+    return encoder.acquire(sid);
+  }
+  bool startEncoder(uint32_t sid) { return encoder.start(sid); }
+  int closingEncoder(uint32_t sid, bool loans) { return encoder.closing(sid, loans); }
+  void closedEncoder(bool held) {
+    encoder.closed(held);
+    if (held) quarantined = true;
+  }
 };
 } }

@@ -5,6 +5,7 @@ set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(cd "$P/../../../.." && pwd)
 INC="$ROOT/drivers/common/include"
+ADSP="$ROOT/drivers/soc/adsp"
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 
@@ -39,8 +40,8 @@ echo "=== PianoVideo host tests: vt_contract_host (V5a VT contract) ==="
 "$T/vt_contract_host"
 
 echo "=== PianoVideo host tests: bringup_host (V1-V3 + real firmware check) ==="
-"${CC:-cc}" "${cflags[@]}" -c "$P/QcomMdt.c" -o "$T/QcomMdt.o"
-"${CXX:-c++}" "${flags[@]}" -I "$P" -I "$INC" "$P/tests/bringup_host.cpp" "$T/QcomMdt.o" -o "$T/bringup_host"
+"${CC:-cc}" "${cflags[@]}" -c "$ADSP/QcomMdt.c" -o "$T/QcomMdt.o"
+"${CXX:-c++}" "${flags[@]}" -I "$P" -I "$INC" -I "$ADSP" "$P/tests/bringup_host.cpp" "$T/QcomMdt.o" -o "$T/bringup_host"
 FW=${VIDEO_HOST_FW:-/Users/yujiale/muyu-inputs/vendor/vpu30_2v.mbn}
 VIDEO_HOST_FW=$([ -f "$FW" ] && echo "$FW" || true) "$T/bringup_host"
 
@@ -55,3 +56,7 @@ echo "=== PianoVideo host tests: upgrade_4k_host (IRQ + 4K geometry/mixed arena 
 echo "=== PianoVideo host tests: vt_4k60_host (AVC 4K + HEVC Main10/RA/Seek + Timing/Cadence + VP9 fallback) ==="
 "${CXX:-c++}" "${flags[@]}" -I "$P" -I "$P/vt" "$P/tests/vt_4k60_host.cpp" -o "$T/vt_4k60_host"
 "$T/vt_4k60_host"
+
+echo "=== PianoVideo host tests: multisession_host (Multi-session scheduler + HFI dispatcher + AV1 10-bit/VP9 + IOSurface LRU) ==="
+"${CXX:-c++}" "${flags[@]}" -I "$P" -I "$P/vt" "$P/tests/multisession_host.cpp" -o "$T/multisession_host"
+"$T/multisession_host"

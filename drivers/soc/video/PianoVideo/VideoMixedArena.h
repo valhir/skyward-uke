@@ -28,13 +28,13 @@ struct MixedArenaState {
   uint32_t releaseCount = 0;
   bool active = false;
 
-  bool init(const geometry::Plan &plan)
+  bool init(const geometry::Plan &plan, uint32_t baseIova = session::kArenaBase)
   {
     *this = MixedArenaState{};
-    if (!plan.valid) return false;
+    if (!plan.valid || baseIova < session::kArenaBase) return false;
     hardCapBytes = plan.budgetBytes ? plan.budgetBytes : geometry::kMuyuSessionHardCapBytes;
     const uint32_t sizes[kTierCount] = {plan.fixedBytes, plan.scratch0Bytes, plan.scratch1Bytes, plan.dpbBytes, plan.rawBytes};
-    uint32_t cursor = session::kArenaBase;
+    uint32_t cursor = baseIova;
     const uint64_t arenaLimit = uint64_t(session::kArenaBase) + uint64_t(session::kMaxArenaBytes);
     for (unsigned t = 0; t < kTierCount; ++t) {
       const uint32_t aligned = session::alignUp(sizes[t], 4096u);

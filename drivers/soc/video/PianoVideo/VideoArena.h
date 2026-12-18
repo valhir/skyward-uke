@@ -37,5 +37,75 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
       return false;
   return vsmmu::walk(t, kArenaBase + layout.arenaBytes) == 0;
 }
+
+// Multi-session slice mapper: maps only layout.mapped(i) pages in [layout.baseIova, layout.baseIova + layout.arenaBytes).
+// Guard pages and neighboring sessions' slices remain untouched.
+inline bool mapArenaSlice(vsmmu::Tables &t, unsigned &nextPage, const Layout &layout, const uint64_t *pages)
+{
+  if (!t.cpu || !pages || !layout.arenaBytes || (layout.baseIova & 0x1fffffu) != 0 ||
+      layout.baseIova < kArenaBase ||
+      uint64_t(layout.baseIova) + uint64_t(layout.arenaBytes) > uint64_t(kArenaBase) + uint64_t(kMaxArenaBytes) ||
+      layout.arenaPages != layout.arenaBytes / 4096u)
+    return false;
+
+  for (unsigned i = 0; i < layout.arenaPages; ++i) {
+    if (!layout.mapped(i)) continue;
+    if (!isXnuDramPage(pages[i])) return false;
+    const uint32_t iova = layout.baseIova + i * 4096u;
+    const unsigned l1i = iova >> 30;
+    const unsigned l2i = (iova >> 21) & 511u;
+    const unsigned l3i = (iova >> 12) & 511u;
+    if (l1i < 2u || l1i > 3u) return false;
+    if ((t.cpu[l1i] & 3u) != vsmmu::kDescTable) {
+      if (nextPage >= t.pageCount) return false;
+      const unsigned l2Page = nextPage++;
+      for (unsigned k = 0; k < 512u; ++k) t.cpu[l2Page * 512u + k] = 0;
+      t.cpu[l1i] = vsmmu::tableDesc(t.pagePa(l2Page));
+    }
+    const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
+    if (l2Idx < 0) return false;
+    uint64_t *l2 = t.cpu + unsigned(l2Idx) * 512u;
+    if ((l2[l2i] & 3u) != vsmmu::kDescTable) {
+      if (nextPage >= t.pageCount) return false;
+      const unsigned l3Page = nextPage++;
+      for (unsigned k = 0; k < 512u; ++k) t.cpu[l3Page * 512u + k] = 0;
+      l2[l2i] = vsmmu::tableDesc(t.pagePa(l3Page));
+    }
+    const int l3Idx = vsmmu::findTablePage(t, l2[l2i]);
+    if (l3Idx < 0) return false;
+    uint64_t *l3 = t.cpu + unsigned(l3Idx) * 512u;
+    l3[l3i] = vsmmu::pageDesc(pages[i]);
+  }
+  for (unsigned i = 0; i < layout.arenaPages; ++i) {
+    const uint64_t want = layout.mapped(i) ? pages[i] : 0ull;
+    if (vsmmu::walk(t, layout.baseIova + 4096u * i) != want) return false;
+  }
+  return true;
+}
+
+inline bool unmapArenaSlice(vsmmu::Tables &t, const Layout &layout)
+{
+  if (!t.cpu || !layout.arenaBytes || (layout.baseIova & 0x1fffffu) != 0 ||
+      layout.baseIova < kArenaBase ||
+      uint64_t(layout.baseIova) + uint64_t(layout.arenaBytes) > uint64_t(kArenaBase) + uint64_t(kMaxArenaBytes) ||
+      layout.arenaPages != layout.arenaBytes / 4096u)
+    return false;
+  for (unsigned i = 0; i < layout.arenaPages; ++i) {
+    const uint32_t iova = layout.baseIova + i * 4096u;
+    const unsigned l1i = iova >> 30;
+    const unsigned l2i = (iova >> 21) & 511u;
+    const unsigned l3i = (iova >> 12) & 511u;
+    if (l1i < 2u || l1i > 3u || (t.cpu[l1i] & 3u) != vsmmu::kDescTable) continue;
+    const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
+    if (l2Idx < 0) return false;
+    const uint64_t *l2 = t.cpu + unsigned(l2Idx) * 512u;
+    if ((l2[l2i] & 3u) != vsmmu::kDescTable) continue;
+    const int l3Idx = vsmmu::findTablePage(t, l2[l2i]);
+    if (l3Idx < 0) return false;
+    uint64_t *l3 = t.cpu + unsigned(l3Idx) * 512u;
+    l3[l3i] = 0ull;
+  }
+  return true;
+}
 } // namespace session
 } // namespace pianovideo

@@ -11,6 +11,8 @@ constexpr uint32_t MaxAu = 6u << 20;
 
 struct Picture {
   bool keyframe = false;
+  bool showExisting = false;
+  unsigned decodeFrames = 0;
 };
 
 struct Config {
@@ -22,6 +24,8 @@ struct Config {
   }
   uint32_t hfiProfile() const { return profile; } // 0 = Profile 0 (8-bit), 2 = Profile 2 (10-bit)
   uint32_t hfiLevel() const {
+    // WebKit's WebM parser supplies L1.0 (10) even for UHD; promote unspecified/placeholder UHD to L5.1 (9).
+    if ((width > 1920u || height > 1080u) && (level == 0u || level == 10u)) return 9u;
     switch (level) {
       case 10: return 0; case 11: return 1; case 20: return 2; case 21: return 3;
       case 30: return 4; case 31: return 5; case 40: return 6; case 41: return 7;
@@ -32,29 +36,42 @@ struct Config {
   }
 };
 
-// Parses MP4 vpcC FullBox (version 1, 4-byte header + 8-byte body) or raw 8-byte VPCodecConfiguration.
+// Parses MP4 vpcC FullBox (12-byte v1/flags0 + 8-byte record), raw 8-byte VPCodecConfigurationRecord,
+// or unpacked CoreMedia VT transport records (20-byte / 12-byte).
 inline bool config(const uint8_t *p, uint32_t n, uint32_t w, uint32_t h, Config &c) {
   memset(&c, 0, sizeof c);
   if (!p || w < 64 || w > 4096 || h < 64 || h > 4096 || uint64_t(w) * uint64_t(h) > 4096ull * 2176ull || (w & 1) || (h & 1)) return false;
-  uint32_t off = 0;
-  if (n >= 12 && p[0] == 1 && !p[1] && !p[2] && !p[3]) off = 4;
-  else if (n < 8 || p[0] > 3) return false;
-  if (n - off < 8) return false;
-  const uint8_t *q = p + off;
-  c.profile = q[0];
-  c.level = q[1];
-  c.bitDepth = (q[2] >> 4) & 0x0fu;
-  const uint32_t chroma = (q[2] >> 1) & 0x07u;
+  if (n == 12 && p[0] == 1 && !p[1] && !p[2] && !p[3]) {
+    const uint8_t *q = p + 4;
+    c.profile = q[0];
+    c.level = q[1];
+    c.bitDepth = (q[2] >> 4) & 0x0fu;
+    const uint32_t chroma = (q[2] >> 1) & 0x07u;
+    if ((q[2] & 1u) || chroma > 1u) return false; // 4:2:0 full-range/limited flag and chroma_subsampling
+  } else if (n == 8 && p[0] <= 3u) {
+    c.profile = p[0];
+    c.level = p[1];
+    c.bitDepth = (p[2] >> 4) & 0x0fu;
+    const uint32_t chroma = (p[2] >> 1) & 0x07u;
+    if ((p[2] & 1u) || chroma > 1u) return false;
+  } else if ((n == 20 && p[0] == 1u && !p[8] && !p[9]) || (n == 12 && p[0] == 0u)) {
+    if (p[4]) return false;
+    c.profile = p[1];
+    c.level = p[2];
+    c.bitDepth = p[3];
+  } else {
+    return false;
+  }
   // Support Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0).
   if (!((c.profile == 0 && c.bitDepth == 8) || (c.profile == 2 && c.bitDepth == 10))) return false;
-  if (chroma > 1) return false; // 4:2:0 subsampling (0 = vertical, 1 = collocated)
+  if (c.level && (c.level < 10u || c.level > 62u || (c.level % 10u) > (c.level >= 50u ? 2u : 1u))) return false;
   c.width = w;
   c.height = h;
   return true;
 }
 
-inline bool frameHeader(const uint8_t *p, uint32_t n, uint32_t expectProfile, bool &isKey) {
-  if (!p || n < 2) return false;
+inline bool frameHeader(const uint8_t *p, uint32_t n, uint32_t expectProfile, Picture &out) {
+  if (!p || !n) return false;
   const uint8_t b0 = p[0];
   if ((b0 >> 6) != 2u) return false; // frame_marker == 2
   const uint32_t prof = ((b0 >> 4) & 1u) << 1 | ((b0 >> 5) & 1u);
@@ -62,42 +79,50 @@ inline bool frameHeader(const uint8_t *p, uint32_t n, uint32_t expectProfile, bo
   unsigned bitIdx = 4; // MSB-first bits remaining in p[0] / p[1]
   if (prof == 3u) bitIdx = 5;
   auto bitAt = [&](unsigned idx) -> unsigned { return (p[idx >> 3] >> (7u - (idx & 7u))) & 1u; };
-  const bool showExisting = bitAt(bitIdx++) != 0;
-  if (showExisting) { isKey = false; return true; }
+  out.showExisting = bitAt(bitIdx++) != 0;
+  if (out.showExisting) {
+    out.keyframe = false;
+    out.decodeFrames = 0;
+    return true;
+  }
+  if (n < 2) return false;
   const bool inter = bitAt(bitIdx) != 0;
-  isKey = !inter;
+  out.keyframe = !inter;
+  out.decodeFrames = 1;
   return true;
 }
 
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr) {
-  if (!p || !c.valid() || n < 2 || n > MaxAu) return false;
-  bool anyKey = false;
+  if (!p || !c.valid() || !n || n > MaxAu) return false;
+  Picture first;
   const uint8_t marker = p[n - 1];
   if ((marker & 0xe0u) == 0xc0u) {
     const unsigned frames = (marker & 7u) + 1u;
     const unsigned lenBytes = ((marker >> 3) & 3u) + 1u;
     const uint32_t indexBytes = 2u + frames * lenBytes;
-    if (frames <= 8 && indexBytes <= n && p[n - indexBytes] == marker) {
-      uint32_t at = 0;
-      const uint32_t dataEnd = n - indexBytes;
-      for (unsigned i = 0; i < frames; ++i) {
-        uint32_t sz = 0;
-        const uint8_t *szPtr = p + dataEnd + 1u + i * lenBytes;
-        for (unsigned k = 0; k < lenBytes; ++k) sz |= uint32_t(szPtr[k]) << (k * 8u);
-        if (!sz || sz > dataEnd - at) return false;
-        bool kframe = false;
-        if (!frameHeader(p + at, sz, c.profile, kframe)) return false;
-        if (kframe) anyKey = true;
-        at += sz;
+    if (indexBytes >= n || p[n - indexBytes] != marker) return false;
+    uint32_t at = 0;
+    const uint32_t dataEnd = n - indexBytes;
+    for (unsigned i = 0; i < frames; ++i) {
+      uint32_t sz = 0;
+      const uint8_t *szPtr = p + dataEnd + 1u + i * lenBytes;
+      for (unsigned k = 0; k < lenBytes; ++k) sz |= uint32_t(szPtr[k]) << (k * 8u);
+      if (!sz || sz > dataEnd - at) return false;
+      Picture pic;
+      if (!frameHeader(p + at, sz, c.profile, pic)) return false;
+      if (i == 0) first = pic;
+      else {
+        if (pic.keyframe) first.keyframe = true;
+        first.decodeFrames += pic.decodeFrames;
       }
-      if (at == dataEnd) {
-        if (picture) *picture = Picture{anyKey};
-        return true;
-      }
+      at += sz;
     }
+    if (at != dataEnd) return false;
+    if (picture) *picture = first;
+    return true;
   }
-  if (!frameHeader(p, n, c.profile, anyKey)) return false;
-  if (picture) *picture = Picture{anyKey};
+  if (!frameHeader(p, n, c.profile, first)) return false;
+  if (picture) *picture = first;
   return true;
 }
 
