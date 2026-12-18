@@ -1,14 +1,24 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` 是 `tools/xnu-tree` 派生树使用的主补丁顺序（当前 143 项）。应用顺序以文件为准；下表只按目录说明来源与职责。
+`series` is 主补丁顺序（series 当前 158 项；另有 3 个独立平台补丁，共 161 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 83 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
 
-| 目录 | 内容 | 应用方式 |
-| --- | --- | --- |
-| `droidvm/` | macOS 目标适配、启动诊断、VM 与系统调用兼容补丁 | 由 `series` 按序应用 |
-| `veil/` | VM 客体 TLB、电源关闭与地址空间补丁 | 由 `series` 按序应用 |
-| `sm8750/` | SM8750 平台补丁及 macOS 27.3 兼容补丁 | 由 `series` 按序应用；目录名保留来源历史，muyu 适配另见 `local/muyu-*` |
-| `local/` | 本项目内存映射、启动/诊断、休眠电源与 SM8635 专项修改 | 由 `series` 按序应用 |
-| `platform/` | XNU 基础平台差异：SPI 计数、Cliffs 架构 IRQ 与 ADT 选项 | **不在 `series` 中**；由 `tools/build-support/kernel.py` 构建阶段单独应用 |
+## 分类
 
-修改 `series` 时确认每个列出的文件存在。修改 `platform/` 时同步检查 `tools/build-support/kernel.py` 与 `tools/build` 的应用和缓存键逻辑，不能把这些补丁误判为未使用文件。版本及上游锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，XNU 树操作说明见 [kernel README](../../README.md)。
+分类按主要变更意图填写，风险栏独立注明来源平台假设。`generic_k27` 为通用 k27；`mixed_page` 为页大小、映射或 4K/16K 几何；`sm8635_cliffs` 为 muyu/SM8635 专项；`sm8750_erhai_legacy` 为带 piano/SM8750 假设的历史条目；`early_debug_wave` 为早期调试或 wave 调优；`s2idle_rpmh_llcc` 为休眠、电源状态、RPMh、LLCC 或唤醒链路。
+
+目录来源不等于硬件适配证明。SM8750 项目的 Affinity、Gunyah、PSCI、PMIC、LLCC 与板级布局假设不能直接推断适用于 SM8635。local 项目的 piano 命名及 SM8750 来源的 RPMh/PDC/LLCC、GPIO、SDAM 与寄存器地址也须逐项审查。所有 SM8635 硬件事实缺口统一标注“待对照 muyu 实时 FDT/厂商模块核实”。本索引是补丁文本静态审阅，不表示硬件验证或应用成功。
+
+## 重叠与顺序
+
+标题、变更路径和补丁文本审阅未发现可断定为完全重复的条目。调试 framebuffer、内存窗口与外部内存范围、PMIC RTC/SDAM、多轮 s2idle/RPMh/LLCC 有连续扩展和潜在交互，不能据此认定重复或可交换。`series` 是权威应用顺序，勿据分类重排。
+
+| 路径 | 数量 | 应用方式 |
+| --- | ---: | --- |
+| `droidvm/` | 49 | `series` 顺序 |
+| `veil/` | 3 | `series` 顺序 |
+| `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
+| `local/` | 83 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
+
+更改 `series` 后核对文件和同文件顺序。更改 `platform/` 后检查 `tools/build-support/kernel.py` 和 `tools/build` 的应用及缓存键。版本锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，操作说明见 [kernel README](../../README.md)。
