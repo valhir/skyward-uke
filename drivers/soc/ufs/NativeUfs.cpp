@@ -444,7 +444,7 @@ static void hostPerfSpan (unsigned kind, uint64_t start, uint64_t bytes);
 static void hostPerfDepth (int delta);
 #include "RootCommands.h"
 
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 // UniXNU-piano: the power contract's UFS side (RootPower.h: native-ufs-suspend=1, native-ufs-ahit=MS) and its port.
 static uint64_t hostPowerMicros (uint64_t ticks)
 {
@@ -901,7 +901,7 @@ static bool hostBringUp (const char **why)
     *why = "slot PRDT allocation";
     return false;
   }
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   // UniXNU-piano: never touch the controller with its power domain or bus clocks off (a stalled bus access hangs the CPU).
   {
     rootStage ("GCC power and clocks");
@@ -1038,7 +1038,7 @@ static bool hostBringUp (const char **why)
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
       hostEnableInterrupt ();
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
       // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
       uint32_t ahitMs = 0;
       if (PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs))) hostAutoHibernateStart (ahitMs);
@@ -2609,7 +2609,7 @@ static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
 static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
 static ufs_sleep_clocks::State gPowerClockState;
 
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 namespace {
 static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
 {
@@ -2668,7 +2668,7 @@ static void powerClockLine (const char *when)
 
 void NativeUfs::joinPower (void)
 {
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   gPowerGcc = mapPhys (GCC_BASE + GCC_UFS_PAGE_OFFSET, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
   if (gGdscSleepArg == 1 && TCSR_UFS_CLKREF_PAGE != 0) gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
@@ -2694,7 +2694,7 @@ void NativeUfs::joinPower (void)
 
 IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
 {
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   if (!fPowerJoined) return kIOPMAckImplied;
   if (state != pianopower::kOff) {
     fPowerSeenOn = true;   // IOKit's initial change is to on (the root domain supplies it): nothing to undo then
@@ -2721,7 +2721,7 @@ IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
   return kIOPMAckImplied;
 }
 
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 // The abort just made is one a sleep must not happen in (ufsCancelWanted): native-ufs-suspend-cancel=1 asks the kernel to cancel it.
 void NativeUfs::cancelSleep (void)
 {
@@ -2755,7 +2755,7 @@ extern "C" IOService *native_ufs_power_parent (void)
 // From a power child's off (NativeRamBlock: its store's cache sync failed): the next suspend leaves the link up and says who.
 extern "C" void native_ufs_power_veto (const char *who)
 {
-#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   __atomic_store_n (&gPowerVeto, who ? who : "a power child", __ATOMIC_RELEASE);
 #else
   (void) who;

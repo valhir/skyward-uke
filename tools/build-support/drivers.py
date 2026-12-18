@@ -11,17 +11,16 @@ import shutil
 import struct
 import subprocess
 import sys
-import tarfile
 import tomllib
 import zlib
 
 PROJECT = Path('/project')
 WORK = Path.cwd()
 INPUTS = Path('/build/driver-inputs')
-NATIVE = INPUTS / 'native'
-K27 = NATIVE / 'tooling/k27'
-PACKAGE = NATIVE / 'package'
+K27 = PROJECT / 'tools/k27'
+K273 = PROJECT / 'tools/k273'
 DRIVERS = PROJECT / 'drivers'
+ADSP = DRIVERS / 'soc/adsp'
 OUTPUT = Path('/build/native-kexts')
 INCLUDE = OUTPUT / 'include'
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
@@ -85,7 +84,7 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
         for include in includes:
             command += ['-I', str(include)]
         tag_name = re.sub(r'^(Sm8750|Sm8635|Adreno830|Erhai|Muyu)', '', name) or name
-        command += ['-I', str(DRIVERS / 'common/include'), '-I', str(PACKAGE / 'include'), f'-DPIANO_KEXT_NAME="{tag_name}"']
+        command += ['-I', str(DRIVERS / 'common/include'), f'-DPIANO_KEXT_NAME="{tag_name}"']
         for define in defines:
             command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
@@ -152,7 +151,7 @@ def sdk_headers():
 
 def display_abi():
     run('make', '-C', INPUTS / 'lzfse', '-j' + os.environ.get('JOBS', '8'))
-    decompress = NATIVE / 'tooling/k273/decompress-kernelcache.py'
+    decompress = K273 / 'decompress-kernelcache.py'
     linux_tool = INPUTS / 'decompress.py'
     source = replace_exact(decompress.read_text(), "'/usr/bin/compression_tool', '-decode', '-a', 'lzfse'",
                            "str(Path(__file__).parent / 'lzfse/build/bin/lzfse'), '-decode'", 'decompress')
@@ -167,7 +166,7 @@ def display_abi():
     base = INPUTS / 'desktop_collection.bin'
     family = 'com.apple.iokit.IOMobileGraphicsFamily'
     classes = ['IOMobileFramebuffer', 'IOMobileFramebufferLegacy', 'IOMFBSwapIORequest']
-    run('python3', NATIVE / 'tooling/k273/check-family-abi.py', '--vtables-only', ref, base,
+    run('python3', K273 / 'check-family-abi.py', '--vtables-only', ref, base,
         *(f'{cls}@{family}' for cls in classes))
     header = INCLUDE / 'IOMobileFramebufferABI.h'
     header.unlink(missing_ok=True)
@@ -186,9 +185,9 @@ def display_abi():
 
 
 def platform_standin():
-    compile_driver('ARMPlatformStandIn', [PACKAGE / 'ARMPlatformStandIn/ARMPlatformStandIn.cpp',
-                   PACKAGE / 'ARMPlatformStandIn/UsbCableKeys.cpp',
-                   PACKAGE / 'PianoUsbHostStandIn/PianoUsbHostStandIn.cpp',
+    compile_driver('ARMPlatformStandIn', [DRIVERS / 'common/platform/ARMPlatformStandIn.cpp',
+                   DRIVERS / 'common/platform/UsbCableKeys.cpp',
+                   DRIVERS / 'common/platform/PianoUsbHostStandIn.cpp',
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    DRIVERS / 'common/platform/SepManagerStandIn.cpp',
                    DRIVERS / 'common/platform/KeyStoreStandIn.cpp',
@@ -212,7 +211,7 @@ def platform_standin():
 
 def storage_driver(persistent=False):
     includes = [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk']
-    defines = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'NATIVE_UFS_SM8750=1',
+    defines = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'NATIVE_UFS_SM8635=1',
                'NATIVE_UFS_UNVERIFIED_ROOT=1']
     if persistent:
         defines.append('NATIVE_UFS_DATA_WRITES=1')
@@ -444,14 +443,14 @@ def video_driver(persistent):
         video / 'fw/PianoFirmware.cpp',
         video / 'fw/PianoFirmwareCore.c',
         video / 'fw/PianoFirmwareZlib.c',
-        video / 'FatVolume.c',
-        video / 'QcomMdt.c',
-        video / 'Sm8750Scm.c',
+        ADSP / 'FatVolume.c',
+        ADSP / 'QcomMdt.c',
+        ADSP / 'Sm8750Scm.c',
         GLUE,
     ]
     includes = [
         gen_dir,
-        video,
+        video, ADSP,
         video / 'fw',
         video / 'vt',
         DRIVERS / 'soc/display/common',
@@ -490,10 +489,10 @@ def wifi_drivers():
     gen_dir.mkdir(parents=True, exist_ok=True)
     run(sys.executable, wifi_root / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
         gen_dir / 'MuyuWifiBoard.h')
-    includes = [gen_dir, wifi, wifi_root / 'include', INCLUDE]
+    includes = [gen_dir, wifi, ADSP, wifi_root / 'include', INCLUDE]
     compile_driver(
         'PianoWifi',
-        [wifi / 'PianoWifi.cpp', wifi / 'WifiFirmware.c', wifi / 'FatVolume.c',
+        [wifi / 'PianoWifi.cpp', wifi / 'WifiFirmware.c', ADSP / 'FatVolume.c',
          wifi / 'WifiQrtr.c', wifi / 'WifiProfileFile.c'],
         includes,
         descriptor=wifi_root / 'PianoWifi.json',
@@ -508,33 +507,44 @@ def wifi_drivers():
 
 def bluetooth_driver():
     bt = DRIVERS / 'soc/bluetooth'
-    stage = Path('/build/bluetooth/kernel-source')
-    shutil.rmtree(stage, ignore_errors=True)
-    stage.mkdir(parents=True, exist_ok=True)
-    archive = stage / 'bt.tar'
-    run('git', '-C', str(NATIVE), 'archive', '--output', archive, 'HEAD',
-        'package/PianoPower/FatVolume.c', 'package/PianoPower/FatVolume.h',
-        'package/PianoPower/SpmiObserver.h', 'package/PianoKeyboard/CmdDb.h',
-        'package/include/PianoPowerContract.h')
-    with tarfile.open(archive) as files:
-        files.extractall(stage, filter='data')
-    archive.unlink()
-    shutil.copyfile(DRIVERS / 'common/include/PianoSpmi.h', stage / 'package/include/PianoSpmi.h')
+    host = DRIVERS / 'soc/usb/host'
     board_header = Path('/build/bluetooth/MuyuWifiBoard.h')
+    board_header.parent.mkdir(parents=True, exist_ok=True)
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/muyu/board.toml', board_header)
     wcn_inc = DRIVERS / 'soc/wifi/include'
-    includes = ['/build/bluetooth', bt, wcn_inc, stage / 'package/PianoPower',
-                stage / 'package/PianoKeyboard', stage / 'package/include', INCLUDE]
+    includes = [board_header.parent, bt, wcn_inc, ADSP, host / 'spmi', DRIVERS / 'common/include', INCLUDE]
     sources = [bt / 'Sm8750Bluetooth.cpp', bt / 'BtFirmware.c', bt / 'QbtTty.c',
-               stage / 'package/PianoPower/FatVolume.c']
+               ADSP / 'FatVolume.c']
     compile_driver('Sm8750Bluetooth', sources, includes, ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                    descriptor=bt / 'Sm8750Bluetooth.json')
 
 
-def usb_host_drivers():
+def adsp_driver():
+    adsp = ADSP
+    compile_driver(
+        'MuyuAdspCore',
+        [
+            adsp / 'MuyuAdspGlink.cpp',
+            adsp / 'MuyuAdspFirmware.c',
+            adsp / 'QcomSmem.c',
+            adsp / 'QcomSmp2p.c',
+            adsp / 'QcomQmp.c',
+            adsp / 'QcomRpmh.c',
+            adsp / 'QcomMdt.c',
+            adsp / 'QcomGlink.c',
+            adsp / 'Sm8750Scm.c',
+            adsp / 'FatVolume.c',
+        ],
+        [adsp, INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=adsp / 'MuyuAdspCore.json',
+        extra_flags=['-Wno-unused-variable'],
+    )
+
+
+def audio_drivers():
     board = PROJECT / 'boards/muyu/board.toml'
-    host = DRIVERS / 'soc/usb/host'
-    adsp = host / 'adsp'
+    adsp = ADSP
     reach = DRIVERS / 'board/muyu/audio/reach'
     capture = DRIVERS / 'board/muyu/audio/capture'
     audio_gen = OUTPUT / 'audio-include'
@@ -547,35 +557,18 @@ def usb_host_drivers():
         run(sys.executable, PROJECT / 'tools/muyu-audio-acf.py', acf, '--out-dir', audio_gen)
     else:
         bank.unlink(missing_ok=True)
-    power = DRIVERS / 'soc/power'
-    run(sys.executable, host / 'board-header.py', board, INCLUDE / 'ErhaiUsbHostBoard.h')
+    backend = reach.parent / 'backend'
     compile_driver(
-        'PianoUsbHost',
+        'MuyuAudioBackend',
         [
-            host / 'PianoUsbHost/PianoUsbHost.cpp',
-            adsp / 'MuyuAdspGlink.cpp',
+            backend / 'MuyuAudioBackend.cpp',
             reach / 'AudioSequence.c', reach / 'PianoGpr.c', reach / 'PianoAudioReach.c', reach / 'PcmDma.cpp',
             capture / 'SoundWire.cpp', capture / 'Wcd9395.cpp', capture / 'CaptureHardware.cpp',
             capture / 'HardwareJobs.cpp',
-            adsp / 'MuyuAdspFirmware.c',
-            adsp / 'QcomSmem.c',
-            adsp / 'QcomSmp2p.c',
-            adsp / 'QcomQmp.c',
-            adsp / 'QcomRpmh.c',
-            adsp / 'QcomMdt.c',
-            adsp / 'QcomGlink.c',
-            adsp / 'Sm8750Scm.c',
-            adsp / 'FatVolume.c',
-            power / 'protocol/BatteryBattmgr.c',
-            power / 'MuyuPowerSource.cpp',
         ],
-        [
-            host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', adsp,
-            power, power / 'protocol', INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output',
-        ],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_USBHOST_STANDALONE=1'],
-        descriptor=host / 'PianoUsbHost.json',
-        extra_flags=['-Wno-unused-variable'],
+        [adsp, INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=backend / 'MuyuAudioBackend.json',
     )
     audio_out = reach.parent / 'output'
     compile_driver(
@@ -584,6 +577,38 @@ def usb_host_drivers():
         [audio_out, INCLUDE],
         ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
         descriptor=audio_out / 'MuyuAudioOutput.json',
+    )
+
+
+def power_driver():
+    power = DRIVERS / 'soc/power'
+    compile_driver(
+        'MuyuPower',
+        [power / 'MuyuPower.cpp', power / 'protocol/BatteryBattmgr.c', power / 'MuyuPowerSource.cpp'],
+        [power, power / 'protocol', ADSP, INCLUDE, DRIVERS / 'board/muyu/audio'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'MUYU_POWER_GLINK=1'],
+        descriptor=power / 'MuyuPower.json',
+    )
+
+
+def usb_host_drivers():
+    board = PROJECT / 'boards/muyu/board.toml'
+    host = DRIVERS / 'soc/usb/host'
+    (INCLUDE / 'ErhaiUsbHostBoard.h').unlink(missing_ok=True)
+    run(sys.executable, host / 'board-header.py', board, INCLUDE / 'MuyuUsbHostBoard.h')
+    dwc = host / 'PianoDwc3'
+    compile_driver(
+        'PianoDwc3', [dwc / 'PianoDwc3.cpp', dwc / 'PianoUsbNet.cpp'],
+        [dwc, host / 'PianoUsbHost', host / 'spmi', ADSP, INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=dwc / 'PianoDwc3.json',
+    )
+    compile_driver(
+        'PianoUsbHost', [host / 'PianoUsbHost/PianoUsbHost.cpp'],
+        [host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', ADSP, INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=host / 'PianoUsbHost.json',
+        extra_flags=['-Wno-unused-variable'],
     )
     abi = host / 'tooling/k27/xhci-abi.py'
     base = INPUTS / 'desktop_collection.bin'
@@ -625,6 +650,9 @@ def mvp_group(persistent=False):
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'MuyuThermal.json')
     gpu_driver()
     video_driver(persistent)
+    adsp_driver()
+    audio_drivers()
+    power_driver()
     usb_host_drivers()
     wifi_drivers()
     bluetooth_driver()

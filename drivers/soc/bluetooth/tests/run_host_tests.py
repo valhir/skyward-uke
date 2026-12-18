@@ -34,29 +34,16 @@ SANITIZER_FLAGS = (
 )
 
 
-def resolve_cmd_db_dir(repo: Path, inputs: Path) -> Path:
-    candidates = (
-        inputs / "git/native/package/PianoKeyboard",
-        repo.parent / "muyu-build/bluetooth/kernel-source/package/PianoKeyboard",
-    )
-    for cand in candidates:
-        if (cand / "CmdDb.h").is_file():
-            return cand
-    searched = ", ".join(str(c) for c in candidates)
-    sys.exit(f"error: CmdDb.h not found (searched: {searched}); pass --inputs <path> or set MUYU_INPUTS")
-
-
 def run_cmd(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-def run_suite(out_dir: Path, inputs: Path) -> None:
+def run_suite(out_dir: Path) -> None:
     bt_dir = Path(__file__).resolve().parents[1]
     repo = bt_dir.parents[2]
     wifi_dir = repo / "drivers/soc/wifi"
     board_toml = repo / "boards/muyu/board.toml"
     board_header = out_dir / "MuyuWifiBoard.h"
-    cmd_db_dir = resolve_cmd_db_dir(repo, inputs)
 
     cxx = os.environ.get("CXX", "clang++")
     cc = os.environ.get("CC", "cc")
@@ -70,12 +57,10 @@ def run_suite(out_dir: Path, inputs: Path) -> None:
         str(bt_dir),
         "-I",
         str(out_dir),
-                "-I",
+        "-I",
         str(wifi_dir / "include"),
         "-I",
         str(repo / "drivers/common/include"),
-        "-I",
-        str(cmd_db_dir),
     ]
 
     passed = 0
@@ -111,10 +96,10 @@ def run_suite(out_dir: Path, inputs: Path) -> None:
             "-I",
             str(bt_dir),
             "-I",
-            str(wifi_dir / "PianoWifi"),
+            str(repo / "drivers/soc/adsp"),
             str(bt_dir / "tests/firmware_host.c"),
             str(bt_dir / "BtFirmware.c"),
-            str(wifi_dir / "PianoWifi/FatVolume.c"),
+            str(repo / "drivers/soc/adsp/FatVolume.c"),
             "-o",
             str(fw_bin),
         ])
@@ -128,20 +113,14 @@ def run_suite(out_dir: Path, inputs: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="Output directory for generated headers and test binaries")
-    parser.add_argument(
-        "--inputs",
-        type=Path,
-        default=Path(os.environ.get("MUYU_INPUTS", str(Path(__file__).resolve().parents[4].parent / "muyu-inputs"))),
-        help="Inputs directory containing git/native/package/PianoKeyboard/CmdDb.h",
-    )
     args = parser.parse_args()
 
     if args.out is not None:
         args.out.mkdir(parents=True, exist_ok=True)
-        run_suite(args.out, args.inputs)
+        run_suite(args.out)
     else:
         with tempfile.TemporaryDirectory(prefix="bt-host-tests-") as tmp:
-            run_suite(Path(tmp), args.inputs)
+            run_suite(Path(tmp))
     return 0
 
 

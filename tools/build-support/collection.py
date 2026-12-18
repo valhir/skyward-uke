@@ -18,7 +18,7 @@ KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
            'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
            'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
-           'PianoUsbHost', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi', 'PianoWifiEthernet',
+           'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost', 'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi', 'PianoWifiEthernet',
            'Sm8750Bluetooth')
 
 SANDBOX = 'com.apple.security.sandbox'
@@ -149,7 +149,7 @@ def verify_bluetooth_stack(path, bluetooth, standin):
 
 
 def main():
-    native = INPUTS / 'native'
+    tools = Path('/project/tools')
     persistent = sys.argv[1:] == ['--persistent-data']
     suffix = '-persistent' if persistent else ''
     target = Path('/build') / f'kernelcollection{suffix}.bin'
@@ -166,11 +166,11 @@ def main():
         subprocess.run(['git', 'clone', '-q', clone_mode, WORK, staging / 'builder'], check=True)
         builder = staging / 'builder'
         for group in ('k27-kc', 'k273-kc'):
-            for patch in sorted((native / 'patches' / group).glob('*.patch')):
+            for patch in sorted((tools / 'k27/patches' / group).glob('*.patch')):
                 subprocess.run(['git', '-C', builder, 'apply', patch], check=True)
         (builder / 'configs/kc-keep.txt').write_text(KEEP.read_text())
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run(['python3', native / 'tooling/k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
+        subprocess.run(['python3', tools / 'k27/normalize-bluetooth-codeless.py', base, normalized], check=True)
         index = MODULES.index('Sm8750Bluetooth')
         bluetooth = json.loads(specs[index].read_text())
         bluetooth['patch_personalities'].pop('com.apple.iokit.IOUSBHostFamily', None)
@@ -224,7 +224,7 @@ def main():
             if 'problem slots' in line and not line.endswith(': 0 problem slots'):
                 raise ValueError(line)
         compacted = staging / 'collection.compact.bin'
-        subprocess.run(['python3', native / 'tooling/k273/compact-kc-linkedit.py', candidate, compacted], check=True)
+        subprocess.run(['python3', tools / 'k273/compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
         verify_bluetooth_stack(candidate, bluetooth, json.loads(specs[MODULES.index('ARMPlatformStandIn')].read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
