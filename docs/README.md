@@ -8,12 +8,10 @@
 - [XNU 遗留补丁清理计划](PATCH-CLEANUP-PLAN.md) 列出归档候选、后续依赖和硬件核实项。
 - [升级与演进计划](UPGRADE-PLAN.md)：对照 `UniXNU-sheng` 与 `UniXNU-xiaomipad8pro` 的分阶段改进路线（Phase A–D）。
 - [收官纯 RAM 验证清单](RAM-CLOSEOUT.md)：无持久写入、无调试日志的纯 RAM 验收矩阵（温控、图形、视频与 Wi-Fi）。
-- [早期调研与路线规划（归档）](archive/RESEARCH-PHASE0.md)：背景资料；阶段计划已落后于当前实现。
 
 ## GPU / 图形
 
 - [Adreno 735 Native Metal v2](GPU-NATIVEMETAL-V2.md)
-- [GPU 拖动与性能记录（归档）](archive/GPU-MUYU-DRAG.md)
 
 ## Wi-Fi
 

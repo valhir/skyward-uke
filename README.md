@@ -130,7 +130,7 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 ## 关键文档与驱动
 
 - **入门与发布**：[构建](docs/BUILDING.md) · [纯 RAM 验证](docs/INSTALL.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md) · [变更记录](CHANGELOG.md)
-- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md) · [早期调研（归档）](docs/archive/RESEARCH-PHASE0.md)
+- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md)
 - **驱动**：[Wi-Fi](drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](drivers/soc/bluetooth/README.md) · [显示/DPU](drivers/soc/display/README.md) · [视频](drivers/soc/video/PianoVideo/README.md) · [音频](drivers/board/muyu/audio/README.md) · [触控](drivers/board/muyu/touch/README.md) · [按键](drivers/board/muyu/input/README.md) · [背光](drivers/board/muyu/backlight/README.md) · [USB](drivers/soc/usb/host/README.md) · [UFS](drivers/soc/ufs/README.md) · [ADSP](drivers/soc/adsp/README.md) · [电源/电池](drivers/soc/power/README.md) · [温控](drivers/soc/thermal/README.md) · [电源策略](drivers/common/policy/README.md)
 
 ## 参考与合规

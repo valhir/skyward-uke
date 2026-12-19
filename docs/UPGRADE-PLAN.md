@@ -7,7 +7,7 @@
   - `UniXNU/UniXNU-sheng`（小米平板 6S Pro / SM8550）：组件化目录契约、CI/台账校验、AWDL/AirDrop、`QcomIris`、`KeyboardCover`、Audio HAL、睡眠静默（`ShengSleep`）
   - `lenzhang/UniXNU-xiaomipad8pro`（小米平板 8 Pro / SM8750，`piano`）：36 模块清晰拆分、`PianoDpu` 完整切片、`PianoThermal`、`PianoSensors`/`PianoAuto`、桌面 UX/OSK、可复现构建与持久化安装/回滚体系
 
-> **安全红线（延续自 [Phase 0 调研报告](archive/RESEARCH-PHASE0.md#4-小米平板-7-pro-muyu-硬性安全红线前人实机血泪教训)）**：
+> **安全红线**：
 > 1. 绝不重新上锁 Bootloader，绝不刷写低版本底包或触碰 31 个受保护原厂分区；
 > 2. 所有内核/驱动/用户态改动先通过主机 ASan/UBSan 门禁，再经纯 RAM `fastboot boot`（`data-persist=0`、`piano-nvram-log=0`、无持久 Data/ESP 挂载）验证；待 P0-4 与实机收官全绿后再讨论 `macos_esp` 持久化更新；
 > 3. 绝不直接照搬 SM8550/SM8750 寄存器偏移、OPP 表或安全/硬件身份固件，所有 `cliffs`/SM8635 硬件常量必须以本机 `live-fdt`、厂商模块核对或实机只读探测为准。
