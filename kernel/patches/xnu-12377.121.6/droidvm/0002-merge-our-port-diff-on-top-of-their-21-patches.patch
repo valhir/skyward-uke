@@ -3985,10 +3985,14 @@ new file mode 100644
 index 0000000..ac5f23a
 --- /dev/null
 +++ b/gunyah-linux.mk
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,47 @@
 +# Generated Linux host/Apple target tool selection.
-+override XCRUN := /home/qiuqiu/crosvm/macos/toolchains/linux/bin26/xcrun
-+override SDKROOT_RESOLVED := /home/qiuqiu/crosvm/macos/toolchains/sdks/ios-sdks/iPhoneOS26.5.sdk
++BUILD_ROOT ?= /build
++TOOLCHAIN_ROOT ?= $(BUILD_ROOT)/toolchains/linux
++SDK_ROOT ?= $(BUILD_ROOT)/toolchains/sdks/ios-sdks
++COMPAT_ROOT ?= $(BUILD_ROOT)/compat/xnu-linux
++override XCRUN := $(TOOLCHAIN_ROOT)/bin26/xcrun
++override SDKROOT_RESOLVED := $(SDK_ROOT)/iPhoneOS26.5.sdk
 +override HOST_SDKROOT_RESOLVED := /
 +override SDKVERSION := 26.5
 +override PLATFORM := iPhoneOS
@@ -3998,17 +4002,17 @@ index 0000000..ac5f23a
 +override HOST_FLEX := /usr/bin/flex
 +override HOST_BISON := /usr/bin/bison
 +override HOST_GM4 := /usr/bin/m4
-+override CC := /home/qiuqiu/crosvm/macos/toolchains/linux/bin26/target-clang
-+override CXX := /home/qiuqiu/crosvm/macos/toolchains/linux/bin26/target-clang++
-+override PLUTIL := /home/qiuqiu/crosvm/macos/toolchains/linux/bin26/plutil
-+override PAX := /home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/bin/pax
-+override LINUX_HOST_CFLAGS := -I/home/qiuqiu/crosvm/macos/compat/xnu-linux/linux -I/home/qiuqiu/crosvm/macos/toolchains/linux/cctools-work/cctools/include -idirafter /home/qiuqiu/crosvm/macos/toolchains/linux/cctools-work/cctools/include/foreign -I/home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/include -I/home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/include/x86_64-linux-gnu -include bsd/stdlib.h -include bsd/unistd.h -D__private_extern__=extern
-+override LINUX_HOST_LIBS := /home/qiuqiu/crosvm/macos/toolchains/linux/cctools-work/cctools/libmacho/.libs/libmacho.a /home/qiuqiu/crosvm/macos/toolchains/linux/cctools-work/cctools/libstuff/.libs/libstuff.a /home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/lib/x86_64-linux-gnu/libbsd.a /home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/lib/x86_64-linux-gnu/libmd.a -luuid
++override CC := $(TOOLCHAIN_ROOT)/bin26/target-clang
++override CXX := $(TOOLCHAIN_ROOT)/bin26/target-clang++
++override PLUTIL := $(TOOLCHAIN_ROOT)/bin26/plutil
++override PAX := $(TOOLCHAIN_ROOT)/host-deps/usr/bin/pax
++override LINUX_HOST_CFLAGS := -I$(COMPAT_ROOT)/linux -I$(TOOLCHAIN_ROOT)/cctools-work/cctools/include -idirafter $(TOOLCHAIN_ROOT)/cctools-work/cctools/include/foreign -I$(TOOLCHAIN_ROOT)/host-deps/usr/include -I$(TOOLCHAIN_ROOT)/host-deps/usr/include/x86_64-linux-gnu -include bsd/stdlib.h -include bsd/unistd.h -D__private_extern__=extern
++override LINUX_HOST_LIBS := $(TOOLCHAIN_ROOT)/cctools-work/cctools/libmacho/.libs/libmacho.a $(TOOLCHAIN_ROOT)/cctools-work/cctools/libstuff/.libs/libstuff.a $(TOOLCHAIN_ROOT)/host-deps/usr/lib/x86_64-linux-gnu/libbsd.a $(TOOLCHAIN_ROOT)/host-deps/usr/lib/x86_64-linux-gnu/libmd.a -luuid
 +override MEMORY_SIZE := 7988842496
 +override SYSCTL_HW_PHYSICALCPU := 20
 +override SYSCTL_HW_LOGICALCPU := 20
 +override DO_CTFMERGE := 0
-+override IIG := /home/qiuqiu/crosvm/macos/toolchains/linux/bin26/target-iig
++override IIG := $(TOOLCHAIN_ROOT)/bin26/target-iig
 +override SCAN_BUILD := 
 +override CTFINSERT := 
 +override CTFCONVERT := 
@@ -4016,17 +4020,17 @@ index 0000000..ac5f23a
 +override CTFDUMP := 
 +override DOCC := 
 +override HOST_CODESIGN_ALLOCATE := 
-+override LD_KERNEL_LIBS := /home/qiuqiu/crosvm/macos/toolchains/linux/appleclang/apple-tools/Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a
-+override MIG := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/mig
-+override MIGCOM := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/migcom
-+override STRIP := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-strip
-+override LIPO := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-lipo
-+override LIBTOOL := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-libtool
-+override OTOOL := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-otool
-+override NM := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-nm
-+override UNIFDEF := /home/qiuqiu/crosvm/macos/toolchains/linux/host-deps/usr/bin/unifdef
++override LD_KERNEL_LIBS := $(TOOLCHAIN_ROOT)/appleclang/apple-tools/Library/Developer/CommandLineTools/usr/lib/clang/15.0.0/lib/darwin/libclang_rt.cc_kext_ios.a
++override MIG := $(TOOLCHAIN_ROOT)/toolchain/bin/mig
++override MIGCOM := $(TOOLCHAIN_ROOT)/toolchain/bin/migcom
++override STRIP := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-strip
++override LIPO := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-lipo
++override LIBTOOL := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-libtool
++override OTOOL := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-otool
++override NM := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-nm
++override UNIFDEF := $(TOOLCHAIN_ROOT)/host-deps/usr/bin/unifdef
 +override DSYMUTIL := /usr/lib/llvm-21/bin/dsymutil
-+override NMEDIT := /home/qiuqiu/crosvm/macos/toolchains/linux/toolchain/bin/aarch64-apple-darwin-nmedit
++override NMEDIT := $(TOOLCHAIN_ROOT)/toolchain/bin/aarch64-apple-darwin-nmedit
 +override GIT := /usr/bin/git
 +override PYTHON := /usr/bin/python3
 diff --git a/iokit/IOKit/IOLib.h b/iokit/IOKit/IOLib.h
