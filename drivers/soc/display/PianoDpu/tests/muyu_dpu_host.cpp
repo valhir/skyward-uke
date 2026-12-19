@@ -880,6 +880,23 @@ static void testSm8635RefreshAnd144HzModes() {
   // 120 -> 60 Hz VFP switch updates PROG_FETCH_START = 4595 * 572 + 1 = 0x281af5
   refresh::Options ro{};
   ro.measureMs = 60;
+  // Live FDT lists CTL offsets relative to MDSS. The driver uses MDP = MDSS + 0x1000.
+  static_assert(slices::ctlReg(0, 0) == kMdss + 0x16000 && slices::ctlReg(3, 0) == kMdss + 0x19000);
+  const auto pl = refresh::plan(lp, slices::kVtotal60, ro.db);
+  CHECK(pl.frameCount == 12 && pl.afterCount == 2);
+  unsigned lines = 0;
+  refresh::describePlan(pl, 60, [&](const char *fmt, auto... args) {
+    char line[128];
+    const int len = snprintf(line, sizeof line, fmt, args...);
+    CHECK(len > 0 && size_t(len) < sizeof line);
+    ++lines;
+    if (lines == 12) CHECK(strstr(line, "frame 11/12 0xae16110=00000006"));
+    if (lines == 13) CHECK(strstr(line, "frame 12/12 0xae16018=80000000"));
+    if (lines == 14) CHECK(strstr(line, "after 1/2 0xae941ec=00000000"));
+    if (lines == 15) CHECK(strstr(line, "after 2/2 0xae961ec=00000000"));
+    if (lines == 16) CHECK(strstr(line, "plan end 60 Hz, 14 stores (nothing written)"));
+  });
+  CHECK(lines == 16);
   refresh::Switch sw60 = refresh::switchTo(io, lp, slices::kVtotal60, ro);
   CHECK(sw60.ok && !sw60.reverted && sw60.refused == 0);
   CHECK(sw60.progFetch[0] == 4595u * 572u + 1u && sw60.progFetch[1] == 4595u * 572u + 1u);

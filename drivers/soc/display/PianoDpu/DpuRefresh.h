@@ -20,7 +20,7 @@
 // Where the DSI timing shadow lives is open (dpu.md §10.5): SunUEFI's patch writes msm-relative 0x1e8 (DB mode) and 0x1e4 (flush),
 // i.e. base + 0x1ec / + 0x1e8 (msm's DSI registers are 4 bytes in from the base); downstream Qualcomm's register list as other
 // UniXNU ports read it (PeripheralIO.h's TPG FIFO reset at base + 0x1ec) puts DB mode at + 0x1e8 and the flush at + 0x1e4. The
-// default is SunUEFI's, the one that switched this panel; piano-dpu-refresh-db=2 selects the other, 0 writes TOTAL directly.
+// default is SunUEFI's (SM8635 shadow semantics 待对照 muyu 实时 FDT/厂商模块核实); piano-dpu-refresh-db=2 selects the other, 0 writes TOTAL directly.
 //
 // The policy (piano-dpu-refresh=auto): 60 Hz once no burst of swaps came for idleMs, 120 Hz at the next burst (burstSwaps swaps within
 // burstWindowMs): a blinking cursor (two swaps a second) is no burst and runs at 60, scrolling or an animation is one. The asymmetry
@@ -138,6 +138,21 @@ inline Plan plan(const LivePath &p, unsigned vtotal, Db d)
   if (db.mode)   // after the latch (SunUEFI: at the commit's completion)
     for (unsigned l = 0; l < 2; ++l) r.after[r.afterCount++] = {dsiReg(l, db.mode), 0};
   return r;
+}
+
+// Number both phases so missing console lines can be distinguished from a shorter plan.
+// One store per line also keeps the CTL flush and post-latch restore visible on DBGC.
+template <class Line>
+void describePlan(const Plan &pl, unsigned hz, Line line)
+{
+  line("refresh: plan to %u Hz, inside INTF1 lines %u..%u, frame=%u after=%u", hz, kWindowLo, kWindowHi, pl.frameCount, pl.afterCount);
+  const auto phase = [&](const char *name, const Store *stores, unsigned count) {
+    for (unsigned k = 0; k < count; ++k)
+      line("refresh: plan %s %u/%u %#llx=%08x", name, k + 1, count, (unsigned long long)stores[k].pa, stores[k].v);
+  };
+  phase("frame", pl.frame, pl.frameCount);
+  phase("after", pl.after, pl.afterCount);
+  line("refresh: plan end %u Hz, %u stores (nothing written)", hz, pl.frameCount + pl.afterCount);
 }
 
 // Steps 1-3 for one total, no verification. Returns the anomaly or nullptr.

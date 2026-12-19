@@ -706,9 +706,9 @@ static void governorThread(void *context, wait_result_t)
     const uint64_t startMs = uptimeMs();
     uint64_t lastLoopMs = startMs;
     uint64_t lastPeriodicLogMs = 0;
-    uint64_t touchActiveUntilMs = startMs + 35000ull;
+    uint64_t touchActiveUntilMs = startMs + muyu_thermal::kBootWarmupMs;
     uint64_t sustainedDragUntilMs = 0;
-    uint64_t wsBusyUntilMs = startMs + 35000ull;
+    uint64_t wsBusyUntilMs = startMs + muyu_thermal::kBootWarmupMs;
     uint64_t touchWindowStartMs = 0;
     uint32_t touchBurstCount = 0;
     bool did6s = false, did30s = false;
@@ -717,8 +717,9 @@ static void governorThread(void *context, wait_result_t)
     busDcvs.lastMidMs = startMs;
     bool busDcvsArmed = false;
     uint32_t busTransitions = 0;
+    bool firstSuccess[3] = {};
 
-    auto applyBusTier = [service, &busTransitions](muyu_thermal::BusTier tier, bool forceLog) {
+    auto applyBusTier = [service, &busTransitions, &firstSuccess](muyu_thermal::BusTier tier, bool forceLog) {
         const auto p = muyu_thermal::busParamsForTier(tier);
         MuyuRpmhCmd cmds[5] = {
             {0x50000u, p.mc0Data, 1u},
@@ -740,7 +741,10 @@ static void governorThread(void *context, wait_result_t)
         if (!kr)
             service->setProperty("BusTier", p.tag);
         ++busTransitions;
-        if (forceLog || busTransitions <= 12u || kr != 0) {
+        const bool firstSuccessfulTier = kr == 0 && !firstSuccess[tierIdx];
+        if (kr == 0)
+            firstSuccess[tierIdx] = true;
+        if (forceLog || busTransitions <= 12u || kr != 0 || firstSuccessfulTier) {
             if (withRails) {
                 IOLog("MuyuBusDcvs: tier=%s mc0=%#x sh0=%#x cx=hlvl%u(%u) mx=hlvl%u(%u) kr=%d (n=%u)\n",
                       p.tag, p.mc0Data, p.sh0Data,
@@ -803,7 +807,8 @@ static void governorThread(void *context, wait_result_t)
         const uint64_t nowMs = uptimeMs();
         const uint64_t elapsedMs = nowMs - startMs;
         const bool wasDark = dark;
-        dark = gDisplay.dark() || __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
+        const bool manualBlanked = __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
+        dark = muyu_thermal::effectiveDark(gDisplay.dark(), manualBlanked, elapsedMs);
         __atomic_store_n(&gParked, uint32_t(dark), __ATOMIC_RELEASE);
         if (dark != wasDark) {
             __atomic_store_n(&gLastFrameMs, 0ull, __ATOMIC_RELEASE);
@@ -945,7 +950,7 @@ static void governorThread(void *context, wait_result_t)
             prevDispSwaps = dispSwaps;
         }
 
-        const bool bootWarmup = !dark && elapsedMs < 35000ull;
+        const bool bootWarmup = muyu_thermal::isBootWarmup(dark, elapsedMs);
         const bool touchActive = !dark && (bootWarmup || nowMs < touchActiveUntilMs);
         const bool sustainedDrag = !dark && nowMs < sustainedDragUntilMs;
         const bool compositorBusy = !dark && (bootWarmup || nowMs < wsBusyUntilMs);

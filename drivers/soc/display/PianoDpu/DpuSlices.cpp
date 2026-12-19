@@ -319,9 +319,10 @@ void refreshStart()
 {
   gRefreshOptions.db = refresh::Db(gA.refreshDb);
   const char *why = refresh::refuse(gPath);
-  note("refresh: %s; now %u lines (%u Hz, htotal %u, progFetch %08x); DSI timing shadow: %s (mode +%#x, flush +%#x); policy idle %u ms, burst %u in %u ms, dwell %u ms; %s",
+  note("refresh: %s; now %u lines (%u Hz, htotal %u, progFetch %08x)",
        gA.refresh == kRefreshPlan ? "plan only (nothing written)" : gA.refresh == kRefreshAuto ? "auto" : gA.refresh == 60 ? "60 Hz" : "120 Hz",
-       gPath.link[0].vtotal, gHz, gPath.link[0].htotal, gPath.link[0].progFetch,
+       gPath.link[0].vtotal, gHz, gPath.link[0].htotal, gPath.link[0].progFetch);
+  note("refresh: DSI timing shadow: %s (mode +%#x, flush +%#x); policy idle %u ms, burst %u in %u ms, dwell %u ms; %s",
        refresh::dbName(gRefreshOptions.db), refresh::dbWords(gRefreshOptions.db).mode,
        refresh::dbWords(gRefreshOptions.db).flush, gA.policy.idleMs, gA.policy.burstSwaps, gA.policy.burstWindowMs, gA.policy.dwellMs,
        why ? why : "the path takes a VFP switch");
@@ -331,11 +332,7 @@ void refreshStart()
   }
   if (gA.refresh == kRefreshPlan) {
     const refresh::Plan pl = refresh::plan(gPath, gHz == 60 ? kVtotal120 : kVtotal60, gRefreshOptions.db);
-    char s[480];
-    size_t n = 0;
-    for (unsigned k = 0; k < pl.frameCount && n < sizeof s; ++k)
-      n += size_t(snprintf(s + n, sizeof s - n, "%s%#llx=%08x", k ? " " : "", (unsigned long long)pl.frame[k].pa, pl.frame[k].v));
-    note("refresh: plan to %u Hz, inside INTF1 lines %u..%u: %s", gHz == 60 ? 120 : 60, refresh::kWindowLo, refresh::kWindowHi, s);
+    refresh::describePlan(pl, gHz == 60 ? 120 : 60, note);
     gRefreshBroken = true;
     return;
   }

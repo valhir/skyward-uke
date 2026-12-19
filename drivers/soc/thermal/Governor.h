@@ -11,6 +11,20 @@ struct Power {
     int64_t loadMw = 0, batteryMw = 0;
 };
 
+static constexpr uint64_t kBootWarmupMs = 35000ull;
+
+// During early boot warmup, ignore implicit display-dark reports so a transient
+// panel dark state cannot bypass warmup, clamp CPUs to idle, or force BusTier::Idle.
+// Explicit manual blanking always parks immediately.
+inline bool effectiveDark(bool displayDark, bool manualBlanked, uint64_t elapsedMs,
+                          uint64_t warmupMs = kBootWarmupMs) {
+    return manualBlanked || (displayDark && elapsedMs >= warmupMs);
+}
+
+inline bool isBootWarmup(bool dark, uint64_t elapsedMs, uint64_t warmupMs = kBootWarmupMs) {
+    return !dark && elapsedMs < warmupMs;
+}
+
 inline Profile profile(const Power &p, bool dark, bool wasLow) {
     if (dark) return Profile::Park;
     if (p.low) return Profile::Low;

@@ -1382,7 +1382,6 @@ class Flipper {
     r.latchSeq = l.latchSeq;
     const uint64_t work = p0 - t0;   // map + clean: the CPU's part (the latch is a wait)
     const uint64_t cleanUs = cDone - t0;
-    if (cfg.cadenceS) cadenceFlip(hw.nowUs(), t0, cleanUs, l.us, work);
     r.result = kPianoDpuFlipShown;
     r.workUs = uint32_t(work);
     ++st.flips;
@@ -1392,6 +1391,7 @@ class Flipper {
     if (l.us > st.latchMaxUs) st.latchMaxUs = l.us;
     st.workUs += work;
     st.copyUs += r.copyUs ? r.copyUs : 39000;
+    if (cfg.cadenceS) cadenceFlip(hw.nowUs(), t0, cleanUs, l.us, work);
     if (st.flips <= cfg.detailFlips)
       hw.note("flip %llu: %llux%llu row %llu%s -> window %d iova %#x%s, cursor=%s, ctl%d flush %08x latched in %u us (%u vsync "
               "interrupts)", (unsigned long long)st.flips, (unsigned long long)r.width, (unsigned long long)r.height,
@@ -1495,7 +1495,7 @@ class Flipper {
     uint64_t band[6];
     cad.interval.bands(band);
     const Hist &i = cad.interval;
-    // Two lines, each well under the console's 256-byte line (gpu-hz120-1: one 400-byte line lost its tail on the console).
+    // Keep each line well under the console's 256-byte line (gpu-hz120-1: one 400-byte line lost its tail on the console).
     ++cad.lines;
     hw.note("cadence %llu: %llu ms: %llu flips (%llu.%01llu/s), %llu again, %llu gaps; iv n %llu p50 %llu p95 %llu p99 %llu max %llu mean %llu us; "
             "bands %llu/%llu/%llu/%llu/%llu/%llu; thr %u",
@@ -1512,6 +1512,13 @@ class Flipper {
             (unsigned long long)cad.latch.pct(500), (unsigned long long)cad.latch.pct(950), (unsigned long long)cad.work.pct(500),
             (unsigned long long)cad.work.pct(950), (unsigned long long)cad.work.pct(990), (unsigned long long)cad.arrive.pct(500),
             (unsigned long long)cad.arrive.pct(950), (unsigned long long)cad.arrive.pct(990));
+    // Latch times cover this interval. Clean counters are cumulative and include cursor planes.
+    const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    hw.note("cadence %llu latch-us: mean %llu max %llu; clean-skip=%u cumulative passes %llu init %llu skip %llu full %llu",
+            n(cad.lines), n(cad.latch.sumUs / cad.flips), n(cad.latch.maxUs), unsigned(cfg.cleanSkip),
+            n(st.cleans), n(st.cleanInits), n(st.cleanSkips), n(st.cleanFull));
+    hw.note("cadence %llu cumulative: clean-us %llu failed %llu alias-failed %llu without %llu ubwc %llu cursor %llu",
+            n(cad.lines), n(st.cleanUs), n(st.cleanFailures), n(st.aliasFailures), n(st.uncleaned), n(st.ubwcFlips), n(st.cursorFlips));
     cad.reset(now);
   }
 

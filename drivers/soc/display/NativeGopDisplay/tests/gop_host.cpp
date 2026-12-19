@@ -38,6 +38,7 @@
 #include "GopCompose.h"
 #include "GopLayerRoles.h"
 #include "GopFence.h"
+#include "GopPanelPower.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
 #include "../SwapChainTimeline.h"
@@ -2469,6 +2470,70 @@ static void testUnfinishedBootBack()
   CHECK(ubwc.bootBack && !ubwc.preserve);
 }
 
+static void testDisplayPowerPublish()
+{
+  DisplayPowerPublishState s{};
+  std::vector<bool> published;
+  std::vector<bool> notified;
+  unsigned logs = 0;
+  auto step = [&](uint32_t system, uint32_t api) {
+    const bool on = system && api;
+    bool shouldLog = false;
+    if (s.allowPublish(on, system, api, &shouldLog)) {
+      published.push_back(on);
+      if (s.recordPublish(on))
+        notified.push_back(on);
+    } else if (shouldLog) {
+      ++logs;
+    }
+  };
+
+  // (a) Early off before first on: suppressed, no publish, logged once per distinct raw state.
+  CHECK(!s.published && !s.publishedOn && !s.seenOn && !s.isPublishedOff());
+  step(1, 0);
+  CHECK(published.empty() && notified.empty() && logs == 1 && !s.isPublishedOff());
+  step(1, 0);
+  CHECK(published.empty() && notified.empty() && logs == 1);
+  step(0, 0);
+  CHECK(published.empty() && notified.empty() && logs == 2 && !s.published && !s.isPublishedOff());
+
+  // (b) First on: publishes true and notifies clients; duplicate on does not re-notify.
+  step(1, 1);
+  CHECK(published.size() == 1 && published.back() == true);
+  CHECK(notified.size() == 1 && notified.back() == true);
+  CHECK(s.published && s.publishedOn && s.seenOn && !s.isPublishedOff());
+  step(1, 1);
+  CHECK(published.size() == 2 && notified.size() == 1);
+
+  // (c) Off after first on: publishes false and notifies clients.
+  step(1, 0);
+  CHECK(published.size() == 3 && published.back() == false);
+  CHECK(notified.size() == 2 && notified.back() == false);
+  CHECK(s.published && !s.publishedOn && s.isPublishedOff());
+  step(0, 0);
+  CHECK(published.size() == 4 && notified.size() == 2);
+
+  // (d) On again: publishes true and notifies clients.
+  step(1, 1);
+  CHECK(published.size() == 5 && published.back() == true);
+  CHECK(notified.size() == 3 && notified.back() == true);
+  CHECK(s.published && s.publishedOn && !s.isPublishedOff());
+
+  // fDpuPanel edge case: entering on while wake is pending marks seenOn so a later off publishes.
+  DisplayPowerPublishState pending{};
+  bool shouldLog = false;
+  CHECK(!pending.allowPublish(false, 1, 0, &shouldLog) && shouldLog);
+  pending.noteOn();
+  CHECK(pending.allowPublish(false, 1, 0, &shouldLog) && !shouldLog);
+  CHECK(pending.recordPublish(false) && pending.isPublishedOff());
+
+  // Direct publish(true) (as jobDoneAction does) also enables subsequent off publication.
+  DisplayPowerPublishState direct{};
+  CHECK(direct.recordPublish(true) && direct.publishedOn && !direct.isPublishedOff());
+  CHECK(direct.allowPublish(false, 1, 0, &shouldLog) && !shouldLog);
+  CHECK(direct.recordPublish(false) && direct.isPublishedOff());
+}
+
 int main()
 {
     testPresentationContent();
@@ -2498,6 +2563,7 @@ int main()
   testStartFill();
   testSharedPrepare();
   testUnfinishedBootBack();
+  testDisplayPowerPublish();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

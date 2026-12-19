@@ -19,3 +19,10 @@ echo "Running PianoPolicy ASan/UBSan host tests from $ROOT..."
   -o "$TMP_DIR/policy_host"
 
 "$TMP_DIR/policy_host"
+
+"$CXX" -std=c++20 -Wall -Wextra -Werror \
+  -fsanitize=address,undefined -fno-omit-frame-pointer -g \
+  -I"$POLICY_DIR" "$POLICY_DIR/tests/muyu_sleep_host.cpp" \
+  -o "$TMP_DIR/muyu_sleep_host"
+
+"$TMP_DIR/muyu_sleep_host"

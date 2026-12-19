@@ -262,7 +262,21 @@ void testSurveyAndLookup() {
     const Survey full = survey(&fb, reader);
     assert(full.responded == 0xf && full.matched == 0xf);
 
+    PlaybackAmps amps{};
+    amps.ivFaults = 1u << 2;
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(amps.safeControl(i, 0) == (i == 2 ? 0x4100u : 0u));
+        assert(amps.safeControl(i, 0x4103) == 0x4103u);
+    }
+    assert(!amps.isolateIv(4) && amps.ivFaults == 4);
     Bank bank{};
+    bank.summary[0] = 0xc97dd7adu;
+    assert(validCalibration(bank, 0) && !validCalibration(bank, 4));
+    bank.monitor[0][179] = 1;
+    assert(!validCalibration(bank, 0));
+    bank.monitor[0][179] = 0;
+    bank.profiles[0].registers[56].value = 1;
+    assert(!validCalibration(bank, 0));
     for (unsigned ch = 0; ch < 4; ++ch) {
         bank.profiles[ch].channel = uint8_t(ch);
         bank.profiles[ch].id = 0;

@@ -92,6 +92,9 @@ class PianoWifi80211 : public IO80211Controller {
   int fDriverAvailablePosted = -1;   // the last DRIVER_AVAILABLE value posted (-1: none yet); guarded by fLock
   // counters (under fLock)
   uint64_t fRequests = 0, fUnknown = 0, fEvents = 0, fEventErrors = 0, fListRefreshes = 0, fOtherIoctls = 0;
+  // Redacted join trace. Values only, never SSID, BSSID, credentials or caller data.
+  uint64_t fTraceConfig = 0, fTraceSet20 = 0, fTraceSet20Accepted = 0, fTraceSet20Rejected = 0;
+  uint64_t fTraceAssocChanges = 0, fTraceAuthorizedEdges = 0, fTraceWaitAuthorized = 0, fTraceWaitTimeout = 0, fTraceWaitUnassociated = 0;
   uint64_t fReported = ~0ull;
   uint32_t fEventCodesLogged = 0;
   uint32_t fPolledGeneration = 0, fPolledResult = 0;
@@ -100,6 +103,7 @@ class PianoWifi80211 : public IO80211Controller {
   uint64_t fUcOpens = 0, fUcRefused = 0, fUcSelectors = 0;   // newUserClient calls answered / refused, selectors served
   uint32_t fUcClients = 0;         // clients alive now
   uint32_t fUcActive = 0;          // requests that may still use fWifi
+  friend class PianoWifi80211Uc;
   void clientGone() { if (!fLock) return; IOLockLock(fLock); if (fUcClients) --fUcClients; IOLockUnlock(fLock); }
   uint32_t fUcScanRecords = 0;     // records in the current selector-0 scan
   bool fUcScanActive = false;
@@ -364,6 +368,9 @@ bool PianoWifi80211::configureInterface(IONetworkInterface *netif)
 {
   if (!IO80211Controller::configureInterface(netif)) return false;
   fNetif = netif;
+  IOLockLock(fLock);
+  ++fTraceConfig;
+  IOLockUnlock(fLock);
   // airportd uses the attachment's IFF_UP as its default power preference.
   // Publish administrative availability before that event can be queued; a
   // later configd enable or our first power event cannot repair its old flags.
@@ -636,6 +643,12 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   syncAssociation(false);
   const int32_t type = rq.type, value = rq.value;
   const uint32_t length = rq.length;
+  const bool set20 = set && type == kAssociate;
+  if (set20) {
+    IOLockLock(fLock);
+    ++fTraceSet20;
+    IOLockUnlock(fLock);
+  }
   if (type == kCountryCode) refreshRegulatoryCountry();
   const UserIo plain = {nullptr, &PianoWifi80211::userIn, &PianoWifi80211::userOut};
   const UserIo &io = ioOverride ? *ioOverride : plain;
@@ -676,14 +689,23 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
       piano_wifi_profile_wipe(&a.associationProfileData);
       if (e) {
         a.error = e;
+        IOLockLock(fLock);
+        ++fTraceSet20Rejected;
+        IOLockUnlock(fLock);
         note80211("%s: ASSOCIATE refused: the validated profile could not be handed to level 7 (errno %d)", fIfName, e);
       } else {
+        IOLockLock(fLock);
+        ++fTraceSet20Accepted;
+        IOLockUnlock(fLock);
         char caller[32] = {};
         proc_selfname(caller, sizeof caller);
         note80211("PianoWifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
         waitAssociationOutcome();
       }
     } else if (a.error) {
+      IOLockLock(fLock);
+      ++fTraceSet20Rejected;
+      IOLockUnlock(fLock);
       if (a.associationHeaderValid) {
         note80211("%s: ASSOCIATE refused: %s (layout %u; h00 %08x h04 %08x h08 %08x h0c %08x; credential length %u cipher %u; no profile kept)",
                   fIfName, associateProblemName(a.associationProblem), unsigned(a.associationLayout),
@@ -959,6 +981,12 @@ void PianoWifi80211::waitAssociationOutcome()
   }
   note80211("%s: PianoWifiAssociateWaitV1 generation %u: %s after %llu ms", fIfName, unsigned(generation), outcome,
             (unsigned long long)(elapsedNs / 1000000ull));
+  IOLockLock(fLock);
+  if (!strcmp(outcome, "authorized")) ++fTraceWaitAuthorized;
+  else if (!strcmp(outcome, "timeout") || !strcmp(outcome, "associated, not yet authorized") || !strcmp(outcome, "timed out"))
+    ++fTraceWaitTimeout;
+  if (!strcmp(outcome, "timeout")) ++fTraceWaitUnassociated;
+  IOLockUnlock(fLock);
 }
 
 // One completion per accepted scan: an earlier one still waiting is posted at once (thread_call_cancel is true only for a call
@@ -1189,6 +1217,8 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
             stateChanged || bssidChanged || ssidChanged ||
             old.channel != next.channel || old.rssi != next.rssi ||
             old.phyKind != next.phyKind || old.bandwidthMhz != next.bandwidthMhz || old.rate != next.rate;
+  if (old.generation != next.generation) ++fTraceAssocChanges;
+  if (!old.authorized && next.authorized) ++fTraceAuthorizedEdges;
   IOLockUnlock(fLock);
   if (!emit) { IOLockUnlock(fSyncLock); return; }
   // The initial idle state has no authorization edge. Reconcile after BSD
@@ -1799,6 +1829,9 @@ void PianoWifi80211::report(const char *why)
   const bool power = fState->power;
   const uint32_t accept = fState->accept, accepted = fState->acceptedUnknown, ucMode = fUcMode, ucClients = fUcClients;
   const uint64_t ucOpens = fUcOpens, ucRefused = fUcRefused, ucSelectors = fUcSelectors, serial = fScanSerial;
+  const uint64_t tc = fTraceConfig, t20 = fTraceSet20, t20a = fTraceSet20Accepted, t20r = fTraceSet20Rejected;
+  const uint64_t tac = fTraceAssocChanges, tae = fTraceAuthorizedEdges, twa = fTraceWaitAuthorized;
+  const uint64_t twt = fTraceWaitTimeout, twu = fTraceWaitUnassociated;
   const uint64_t stamp = requests + events + other;
   const bool changed = stamp != fReported;
   fReported = stamp;
@@ -1824,6 +1857,10 @@ void PianoWifi80211::report(const char *why)
             fIfName, why, requests, unsigned(kinds), overflow ? " (the kind table is full)" : "", unknown, unsigned(accepted),
             unsigned(scans), serial, unsigned(results), unsigned(ends), unsigned(networks), power ? "on" : "off",
             unsigned(powerSets), events, eventErrors, other);
+  note80211("%s (%s): join-trace config=%llu set20=%llu accepted=%llu rejected=%llu assoc-changes=%llu authorized-edges=%llu "
+            "wait-authorized=%llu wait-timeout=%llu wait-unassociated=%llu airportd=%s",
+            fIfName, why, tc, t20, t20a, t20r, tac, tae, twa, twt, twu,
+            __atomic_load_n(&fAirportdPid, __ATOMIC_ACQUIRE) ? "adopted" : "not-adopted");
 }
 
 void PianoWifi80211::reportTick(thread_call_param_t p, thread_call_param_t)

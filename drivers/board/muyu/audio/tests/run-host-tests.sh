@@ -37,7 +37,7 @@ if [[ -z "$ACF_PATH" ]]; then
 fi
 
 if [[ -n "$ACF_PATH" ]]; then
-  python3 "$ROOT/tools/muyu-audio-acf.py" "$ACF_PATH" --out-dir "$TMP_DIR/gen"
+  python3 "$ROOT/tools/muyu-audio-acf.py" "$ACF_PATH" --strict-stock --out-dir "$TMP_DIR/gen"
 else
   echo "Skipping aw882xx_acf.bin generation check (no vendor ACF binary found)."
 fi

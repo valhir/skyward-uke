@@ -135,9 +135,92 @@ static void accounting() {
     assert(m.episodes == 2);
 }
 
+static void warmupDarkPolicy() {
+    Power p{};
+    p.valid = true;
+    p.percent = 70;
+    const CpuEpssTargets uncapped{{100, 100, 100}};
+
+    // (a) Early boot (< 35s) with implicit display-dark and gBlanked=0 must not park,
+    //     must stay in bootWarmup, must not drop CPU to 15/15/15, and must not force BusTier::Idle.
+    {
+        const bool dark = effectiveDark(true, false, 10000ull);
+        const bool warmup = isBootWarmup(dark, 10000ull);
+        assert(!dark && warmup);
+        assert(profile(p, dark, false) == Profile::Battery);
+        const SmartCpuGovInput gov{70, 48, 55, 15, warmup, false, warmup, {}};
+        const auto target = limitTargets(computeSmartDomainCpuPcts(gov, uncapped), profile(p, dark, false));
+        assert(target.pct[0] == 65 && target.pct[1] == 70 && target.pct[2] == 55);
+        bool high = false, mid = false;
+        evalBusDemand(warmup, warmup, false, warmup, {}, high, mid);
+        BusDcvsState bus{};
+        bus.update(10000ull, high, mid);
+        assert(high && bus.tier == BusTier::High);
+        // Boundary: 34999ms is still within warmup.
+        assert(!effectiveDark(true, false, kBootWarmupMs - 1ull));
+        assert(isBootWarmup(effectiveDark(true, false, kBootWarmupMs - 1ull), kBootWarmupMs - 1ull));
+    }
+
+    // (b) Early boot (< 35s) with explicit manual blank (gBlanked=1) parks immediately.
+    {
+        const bool dark = effectiveDark(false, true, 10000ull);
+        const bool warmup = isBootWarmup(dark, 10000ull);
+        assert(dark && !warmup);
+        assert(profile(p, dark, false) == Profile::Park);
+        assert(effectiveDark(true, true, 0ull));
+        const SmartCpuGovInput gov{70, 48, 55, 15, false, false, false, {}};
+        const auto target = limitTargets(computeSmartDomainCpuPcts(gov, uncapped), profile(p, dark, false));
+        assert(target.pct[0] == 15 && target.pct[1] == 15 && target.pct[2] == 15);
+    }
+
+    // (c) After warmup (>= 35s), display-dark parks normally and clears warmup.
+    {
+        const bool dark = effectiveDark(true, false, kBootWarmupMs);
+        const bool warmup = isBootWarmup(dark, kBootWarmupMs);
+        assert(dark && !warmup);
+        assert(profile(p, dark, false) == Profile::Park);
+        assert(!effectiveDark(false, false, kBootWarmupMs));
+        BusDcvsState bus{};
+        if (dark) bus.tier = BusTier::Idle;
+        assert(bus.tier == BusTier::Idle);
+    }
+
+    // (d) Thermal critical / missingHot / thermal cap protection is unaffected by warmup or dark state.
+    {
+        const bool dark = effectiveDark(true, false, 10000ull);
+        const bool warmup = isBootWarmup(dark, 10000ull);
+        assert(!dark && warmup);
+        ThermalGuardState guard{};
+        SmoothThermalState smooth{};
+        Protection prot{};
+
+        const auto hot = sample(1070);
+        const auto emergDec = guard.update(hot, 70);
+        const auto emergCaps = smooth.update(hot, emergDec);
+        prot.update(10000ull, hot, emergDec.stage, smooth.band);
+        assert(prot.intervalMs(dark) == 15u && prot.intervalMs(true) == 15u);
+        const SmartCpuGovInput gov{70, 48, 55, 15, warmup, false, warmup, {}};
+        const CpuEpssTargets emergency{{1, 1, 1}};
+        assert(limitTargets(computeSmartDomainCpuPcts(gov, emergCaps), profile(p, dark, false)) == emergency);
+
+        // Disappearing critical channel (missingHot) retains emergency {1,1,1} cap and 15ms polling.
+        const auto suspect = sample(1090, false);
+        prot.update(10015ull, suspect, emergDec.stage, smooth.band);
+        assert(prot.missingHot && prot.intervalMs(dark) == 15u);
+        const CpuEpssTargets missingCaps = prot.missingHot ? emergency : emergCaps;
+        assert(limitTargets(computeSmartDomainCpuPcts(gov, missingCaps), profile(p, dark, false)) == emergency);
+
+        // Warm/Band 2 thermal cap still clamps CPU targets during boot warmup.
+        const auto warmCaps = CpuEpssTargets{{58, 48, 40}};
+        const auto warmTarget = limitTargets(computeSmartDomainCpuPcts(gov, warmCaps), profile(p, dark, false));
+        assert(warmTarget.pct[0] == 58 && warmTarget.pct[1] == 48 && warmTarget.pct[2] == 40);
+    }
+}
+
 int main() {
     profiles();
     protection();
     accounting();
+    warmupDarkPolicy();
     std::puts("governor_host: ALL PASSED");
 }

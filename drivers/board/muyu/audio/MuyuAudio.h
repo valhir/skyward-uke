@@ -29,7 +29,28 @@ struct Profile {
 struct Bank {
     Profile profiles[12];
     uint8_t monitor[4][180];
+    uint32_t summary[4];
 };
+
+// Generated profile integrity only. The stock SHA gate and per-chip trim
+// readback remain mandatory. Serialize explicitly to exclude ABI padding.
+inline bool validCalibration(const Bank &bank, unsigned ch) {
+    if (ch >= 4) return false;
+    const auto &p = bank.profiles[ch];
+    if (p.channel != ch || p.id != 0) return false;
+    uint32_t hash = 2166136261u;
+    auto add = [&](uint8_t b) { hash = (hash ^ b) * 16777619u; };
+    add(p.channel);
+    add(p.id);
+    for (auto r : p.registers) {
+        add(r.address);
+        add(r.address >> 8);
+        add(r.value);
+        add(r.value >> 8);
+    }
+    for (auto b : bank.monitor[ch]) add(b);
+    return hash == bank.summary[ch];
+}
 
 struct Survey {
     uint16_t id[4];

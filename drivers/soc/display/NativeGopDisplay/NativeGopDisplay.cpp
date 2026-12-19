@@ -625,7 +625,7 @@ private:
     bool fBacklightCallout;
     IOService *backlightService();
     IOService *fBacklight;            // retained once found
-    bool fPowerPublished, fPowerPublishedOn;   // what "piano-display-power" was last messaged as
+    gopcompose::DisplayPowerPublishState fPowerPublish;   // what "piano-display-power" was last messaged as
     gopcompose::PanelPower fPanelPower;        // under fCopyLock
     uint32_t fPanelSystem, fPanelAPI;          // under fCopyLock: raw states for the backlight
     bool fPanelWantsTouch, fPanelNeedsWake, fPanelBacklightOnly;
@@ -1715,7 +1715,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     if (!fVBL)
         return kIOReturnNotReady;
     fVBL->cancelTimeout();
-    if (fDpuPanel && fPowerPublished && !fPowerPublishedOn) {
+    if (fDpuPanel && fPowerPublish.isPublishedOff()) {
         fVblStopped = true;
         fVBLDue = 0;
         return kIOReturnSuccess;
@@ -1922,7 +1922,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             dpuVsyncActivity();
     }
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
-        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
+        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublish.isPublishedOff(),
         fExternal, fPlugged, fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
         __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), fWaitingSwap != nullptr,
         at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
@@ -1986,7 +1986,7 @@ void NativeGopDisplay::dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs)
 {
     if (fExternal || !edgeAbs || !periodAbs)
         return;
-    if (fPowerPublished && !fPowerPublishedOn)
+    if (fPowerPublish.isPublishedOff())
         return;
     if (!vsyncClientsWanted())
         return;
@@ -2388,28 +2388,39 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
 // transition around the jobs it presents, outside this gate.
 IOReturn NativeGopDisplay::do_power_state_change_gated()
 {
-    bool on = at<uint32_t>(this, kSystemPowerState) && at<uint32_t>(this, kAPIPowerState);
+    const uint32_t system = at<uint32_t>(this, kSystemPowerState);
+    const uint32_t api = at<uint32_t>(this, kAPIPowerState);
+    const bool on = system && api;
+    auto publish = [&](bool target) {
+        bool logSuppressed = false;
+        if (fPowerPublish.allowPublish(target, system, api, &logSuppressed))
+            publishDisplayPower(target);
+        else if (logSuppressed)
+            GOPLOG("suppressing early piano-display-power=false before first on (system=%u api=%u)\n", system, api);
+    };
     if (fDpuPanel) {
         if (!on) {
-            publishDisplayPower(false);
+            publish(false);
             if (fBacklightCallout)
                 backlightCallout(false);
         }
         IOLockLock(fCopyLock);
-        fPanelSystem = at<uint32_t>(this, kSystemPowerState);
-        fPanelAPI = at<uint32_t>(this, kAPIPowerState);
+        fPanelSystem = system;
+        fPanelAPI = api;
         if (fPanelPower.request(on))
             IOLockWakeup(fCopyLock, &fSlot, true);
         const bool publishOn = on && fPanelPower.canPresent();
         IOLockUnlock(fCopyLock);
+        if (on)
+            fPowerPublish.noteOn();
         if (publishOn) {
-            publishDisplayPower(true);
+            publish(true);
             if (fBacklightCallout)
                 backlightCallout(true);
         }
     } else {
         if (!fExternal)
-            publishDisplayPower(on);
+            publish(on);
         if (fBacklightCallout)
             backlightCallout(on);
     }
@@ -2474,10 +2485,8 @@ IOService *NativeGopDisplay::dpuService(bool now)
 void NativeGopDisplay::publishDisplayPower(bool on)
 {
     setProperty("piano-display-power", on);
-    if (fPowerPublished && on == fPowerPublishedOn)
+    if (!fPowerPublish.recordPublish(on))
         return;
-    fPowerPublished = true;
-    fPowerPublishedOn = on;
     messageClients(kIOMessageServicePropertyChange, const_cast<char *>("piano-display-power"));
 }
 

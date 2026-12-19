@@ -18,6 +18,19 @@ struct PlaybackAmps {
     unsigned failedChannel, failedRegister;
     uint16_t status[4], temp[4];
     bool configured, audible;
+    unsigned ivFaults;
+
+    unsigned safeControl(unsigned i, unsigned bits) const {
+        return (ivFaults & (1u << i)) ? bits | 0x4100u : bits;
+    }
+
+    // TODO: runtime IV validity/IRQ source 待对照 muyu 实时 FDT/厂商模块核实.
+    // Latch before I/O. A failed mute requires full shutdown by the caller.
+    bool isolateIv(unsigned i) {
+        if (i >= 4 || !bus.acquired) return false;
+        ivFaults |= 1u << i;
+        return control(i, configured ? 0x4100 : 0x4103);
+    }
 
     bool read(unsigned i, uint8_t reg, uint16_t &v) {
         uint8_t bytes[2];
@@ -42,13 +55,17 @@ struct PlaybackAmps {
 
     bool control(unsigned i, unsigned bits) {
         uint16_t v;
+        bits = safeControl(i, bits);
         return read(i, 4, v) && write(i, 4, (v & ~0x4103u) | bits) &&
                read(i, 4, v) && (v & 0x4103u) == bits;
     }
 
     bool preset(void (*delay)(void *, unsigned), uint16_t atten = 0x100) {
 #if __has_include(<MuyuAudioBank.h>)
-        if (ids.matched != 15) return false;
+        if (ids.matched != 15 || configured) return false;
+        for (unsigned i = 0; i < 4; ++i)
+            if (!validCalibration(kStockBank, i)) return false;
+        ivFaults = 0;
         const uint16_t clampedAtten = atten & 0x3ffu;
         for (unsigned i = 0; i < 4; ++i) {
             const auto *p = lookup(kStockBank, ids, i, 0);
@@ -65,7 +82,12 @@ struct PlaybackAmps {
             if (!read(i, 0x78, a) || !read(i, 0x7c, b) || !read(i, 0x79, c) || !read(i, 0x7d, d)) return false;
             const unsigned cal = 8192 * (1000 + signed10(a & b)) / (1000 + signed10(c & d));
             if (!write(i, 0x50, cal) || !read(i, 0x50, v) || v != cal || !control(i, 0x4103) ||
-                !read(i, 5, v) || (v & 1023u) != clampedAtten || !read(i, 8, v) || (v & 0x40)) {
+                !read(i, 5, v) || (v & 1023u) != clampedAtten) return false;
+            if (!read(i, 8, v) || (v & 0x40)) {
+                isolateIv(i);
+                failedChannel = i;
+                failedRegister = 8;
+                // An unconfirmed IV disable still aborts the entire preset.
                 return false;
             }
         }
@@ -126,7 +148,7 @@ struct PlaybackAmps {
     }
 
     bool unmute() {
-        if (!healthy()) return false;
+        if (!configured || ivFaults == 15 || !healthy()) return false;
         for (unsigned i = 0; i < 4; ++i) if (!control(i, 0)) return false;
         audible = true;
         return true;
