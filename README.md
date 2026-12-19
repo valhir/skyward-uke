@@ -17,6 +17,19 @@
 | 目标系统 | macOS 27.3 · XNU `12377.121.6`（默认 **4K** 页大小） |
 | 引导方式 | UEFI + DarwinBoot 纯 RAM 临时引导（[INSTALL.md](docs/INSTALL.md)） |
 
+### 8 GB 内存机型说明
+
+当前仓库默认按 **12 GB** 版 `muyu`（[board.toml](boards/muyu/board.toml)，`HLOS` 可用约 11.3 GiB）配置启动预算：`data-volatile-mib=3072`、`data-volatile-reserve-mib=512`、`vm_compression_limit=655360`（4K 页下 2.5 GiB）、`kern.maxvnodes=32768`。
+
+针对 **8 GB** 版 `muyu`（离线 FDT 样本经 [muyu-memory.py](tools/muyu-memory.py) 解析，暂无真机验收）：
+- **可用内存布局**：DDR 共 2 段 `8.000 GiB`（`0x80000000..0x100000000`、`0x880000000..0xa00000000`），HLOS 授权 17 段共 `7.554 GiB`；扣除保留重叠后可用约 `7.34 GiB`（高地址 `main` `5.930 GiB` + 低地址 `outside` `1440.61 MiB`）。
+- **与仓库硬编码对比**：`gunyah_hyp_region`、`video_region`、`splash_region`、`ramoops_region` 与 [muyu.dts](boards/muyu/muyu.dts) 一致或完全覆盖；高地址 3 段不可分配空洞（`0x8afb00000..0x8b0000000`、`0x8b9f00000..0x8ba100000`、`0x8bbf00000..0x8c0000000`）与 12 GB 不完全同位，但已被 [VideoHw.h](drivers/soc/video/PianoVideo/VideoHw.h) 的保守排除区间完整覆盖，不会误把空洞映进 Video SMMU。
+- **构建与调参建议**：必须用目标 8 GB 机自己的实时 FDT 生成专属内存图（切勿直接复用 12 GB 的 `muyu-memory.json`）：
+  ```bash
+  python3 tools/muyu-memory.py --fdt <8gb-live-fdt> --output "$MUYU_INPUTS/muyu-memory.json"
+  ```
+  构建时传入对应的 `--memory-map` 与 `--dtb`，并通过 `--boot-arg` 收紧纯 RAM 预算（不要改动仓库默认 4K 基线），例如 `data-volatile-mib=1536` 或 `2048`、`data-volatile-reserve-mib=256`、`vm_compression_limit=393216`（约 1.5 GiB）或 `262144`（约 1.0 GiB）；功能上建议先关闭视频硬解（`piano-video=0`）或限制为单路 ≤4K，避免 8K 与多会话导致 OOM。不同批次 8 GB 机型的具体保留区差异仍**待对照 muyu 实时 FDT/厂商模块核实**。
+
 ## 构建与启动（macOS / Linux / Windows）
 
 ### 平台支持范围

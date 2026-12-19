@@ -78,8 +78,22 @@ def build_tools():
     install_runtime()
 
 
-def build_headers():
+def gunyah_mk():
     ENV['gunyah_mk']()
+    path = X / 'gunyah-linux.mk'
+    text = path.read_text()
+    # Patch 0002 uses BUILD_ROOT/TOOLCHAIN_ROOT instead of upstream DEV_ROOT,
+    # so setup-env.py's literal DEV_ROOT replacements no longer point BUILD_ROOT
+    # at the mounted builder workspace or strip the private host-deps prefix.
+    text = text.replace('BUILD_ROOT ?= /build\n', f'BUILD_ROOT := {WORK}\n')
+    for include in ('/usr/include/x86_64-linux-gnu', '/usr/include'):
+        text = text.replace(f' -I$(TOOLCHAIN_ROOT)/host-deps{include}', '')
+    text = text.replace('$(TOOLCHAIN_ROOT)/host-deps', '')
+    path.write_text(text)
+
+
+def build_headers():
+    gunyah_mk()
     ENV['fakeroot'](X / 'fakeroot', int(JOBS))
     if (X / 'kdk').is_dir() and any((X / 'kdk').rglob('*.h')):
         return
@@ -90,7 +104,7 @@ def build_headers():
 
 
 def refresh_fakeroot_headers():
-    ENV['gunyah_mk']()
+    gunyah_mk()
     hdrs_obj = X / 'build/xnu/hdrs-obj'
     hdrs_dst = X / 'build/xnu/hdrs-dst'
     fakeroot = X / 'fakeroot'
