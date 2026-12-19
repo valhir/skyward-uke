@@ -24,3 +24,6 @@ dumps/
 __pycache__/
 *.pyc
 .venv/
+/native-kexts/
+/.cache/
+/builder/
