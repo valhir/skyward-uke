@@ -36,7 +36,7 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 
 [local_sha256]
 "tools/build-native-metal-v2.py" = "4f452181caeb5bcfa0d5a3e1e33f52f9168849423690bb9746d0268c1d9ea6fd"
-"userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch" = "ec7f33468efd63f81dbeb25eabe32b81777419995f0774bec9afc285402fca7e"
+"userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch" = "2003d2b296db2cfe768766a395d1db2212b44f2ef040660334c9baf080ee3bba"
 "userland/native-metal-v2/patches/0002-a735-adaptive-constlen-and-air-cache-fsync.patch" = "6e6059ce039e62a4f4f0c6c79890e6808764227fdec955ea8271bcf2caa28882"
 "userland/native-metal-v2/patches/0003-a735-ws-telemetry-and-build-parity.patch" = "dbfb0bb1e338946a9a265a935079891216b1bbe4d104014005b7d9358b5a74d2"
 "userland/native-metal-v2/patches/0004-muyu-ubwc4-scanout-support.patch" = "4b8ffd0894c7cb4bf1f849190bbd03b6b3ca2c5e4eac8f0ce4f83be2854bc37e"

@@ -778,9 +778,9 @@ index 449bfb6..4bdab38 100755
  
 -GOLDEN_CFFDUMP = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump")
 +GOLDEN_CFFDUMP = Path(os.environ.get(
-+    "NM_CFFDUMP", "/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/tools/cffdump"
++    "NM_CFFDUMP", "cffdump"
 +))
- GOLDEN_IR3_DIR = Path("/home/rinnrei/Project/23-Temp/sheng-gpu-golden-capture/04_turnip_pm4_ir3/ir3")
+ GOLDEN_IR3_DIR = Path(os.environ.get("NM_GOLDEN_IR3_DIR", "golden-ir3"))
  
  
 -- 
