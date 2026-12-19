@@ -55,6 +55,14 @@ def parse(data):
     return profiles, monitors
 
 
+def calibration_summary(ch, pairs, monitor):
+    """FNV-1a over channel, profile 0, LE register pairs and monitor bytes."""
+    value = 2166136261
+    for byte in bytes((ch, 0)) + b"".join(struct.pack("<HH", *r) for r in pairs) + monitor:
+        value = ((value ^ byte) * 16777619) & 0xffffffff
+    return value
+
+
 def generate(data, *, strict_stock, profile=0):
     if strict_stock is not True:
         raise ValueError("generation requires --strict-stock")
@@ -75,6 +83,10 @@ def generate(data, *, strict_stock, profile=0):
     lines.append("}, {")
     for ch in range(4):
         lines.append("    {" + ",".join(map(hex, monitors[ch])) + "},")
+    lines.append("}, {")
+    for ch in range(4):
+        summary = calibration_summary(ch, profiles[ch, profile], monitors[ch])
+        lines.append(f"    {summary:#010x}u,")
     return "\n".join(lines + ["}};", "}", ""])
 
 
@@ -130,6 +142,17 @@ class GateTests(unittest.TestCase):
                 struct.pack_into("<H", data, 80 + 20, ch)
                 generate(data, strict_stock=True)
 
+    def test_calibration_summary(self):
+        self.assertEqual(calibration_summary(0, [(0, 0)] * 57, bytes(180)), 0xc97dd7ad)
+        profiles, monitors = parse(self.data)
+        pairs = profiles[2, 0]
+        expected = 0x28ab275a
+        self.assertEqual(calibration_summary(2, pairs, monitors[2]), expected)
+        self.assertNotEqual(calibration_summary(1, pairs, monitors[2]), expected)
+        self.assertNotEqual(calibration_summary(2, pairs, bytes(180)), expected)
+        pairs[-1] = (0x50, 1)
+        self.assertNotEqual(calibration_summary(2, pairs, monitors[2]), expected)
+
     def test_a10_r05_generation(self):
         from unittest.mock import patch
         with patch.dict(globals(), STOCK=hashlib.sha256(self.data).hexdigest()):
@@ -140,6 +163,7 @@ class GateTests(unittest.TestCase):
                 generate(self.data, strict_stock=False)
             bank = generate(self.data, strict_stock=True)
             self.assertIn(POLICY, bank)
+            self.assertIn("0x28ab275au,", bank)
             for ch in range(4):
                 self.assertIn("    {%d,0,{{%#x,0x0}" % (ch, ch), bank)
                 for pid in (6, 10):

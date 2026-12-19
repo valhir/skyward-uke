@@ -53,7 +53,7 @@ def extract(package, destination):
     if name == 'data.tar.zst':
         # Inspect names before extraction because tar's path sanitization differs by host.
         names = subprocess.run(['tar', '--zstd', '-tf', '-'], input=payload, check=True,
-                               stdout=subprocess.PIPE, text=True).stdout.splitlines()
+                               stdout=subprocess.PIPE).stdout.decode('utf-8').splitlines()
         for member in names:
             path = Path(member)
             if path.is_absolute() or '..' in path.parts:
