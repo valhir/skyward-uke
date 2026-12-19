@@ -123,7 +123,7 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
         while (old >= 0) {
             lfdt_i32 nlen = 0;
             const char *name = lfdt_get_name(linux_fdt, old, &nlen);
-            const bool memory = name && nlen >= 6 && name[0] == 'm' && name[1] == 'e' && name[2] == 'm' && name[3] == 'o' && name[4] == 'r' && name[5] == 'y' &&
+            const int memory = name && nlen >= 6 && name[0] == 'm' && name[1] == 'e' && name[2] == 'm' && name[3] == 'o' && name[4] == 'r' && name[5] == 'y' &&
                                 (nlen == 6 || name[6] == '@');
             if (memory) {
                 int rc = lfdt_del_node(linux_fdt, old);
@@ -138,7 +138,9 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
     for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
         lfdt_i32 nlen = 0;
         const char *name = lfdt_get_name(abl_fdt, src, &nlen);
-        if (!name || nlen < 6 || memcmp(name, "memory", 6) != 0 || (nlen != 6 && name[6] != '@')) continue;
+        if (!name || nlen < 6 ||
+            name[0] != 'm' || name[1] != 'e' || name[2] != 'm' || name[3] != 'o' || name[4] != 'r' || name[5] != 'y' ||
+            (nlen != 6 && name[6] != '@')) continue;
         int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, name, 0u);
         if (rc < 0) return rc;
     }
