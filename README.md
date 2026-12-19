@@ -1,15 +1,86 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # xiaomipad7pro-macos
 
-在小米平板 7 Pro（`muyu`，Qualcomm SM8635 / Snapdragon 8s Gen 3，Adreno 735）上原生运行 macOS 的研究与移植项目。
+小米平板 7 Pro（`muyu` / SM8635）原生 macOS 移植与驱动开发仓库。
 
-仓库包含驱动源码、XNU 与用户态补丁、板级配置和验证文档。项目仍在开发中，功能状态按子系统分别记录；主机测试通过不代表已在设备上验证。
+> [!WARNING]
+> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 当前版本暂无真机验收（`ram-verified: 0` / `installed-verified: 0`），`daily` 不可用于日常系统；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
 
-> 仓库不包含或分发 Apple 系统文件、原厂固件、本机身份数据或校准数据。
+## 目标硬件与构建基线
+
+| 项目 | 规格 |
+| --- | --- |
+| 设备 | Xiaomi Pad 7 Pro（`muyu`，`24091RPADC`，CN） |
+| SoC / 代号 | Qualcomm SM8635（Snapdragon 8s Gen 3，`cliffs`） |
+| GPU | Adreno 735（`gen7_11_0`，目标 NativeMetal V2） |
+| 屏幕 | CSOT `mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid`（双 DSI DSC） |
+| 目标系统 | macOS 27.3 · XNU `12377.121.6`（默认 **4K** 页大小） |
+| 引导方式 | UEFI + DarwinBoot 纯 RAM 临时引导（[INSTALL.md](docs/INSTALL.md)） |
+
+## 构建与启动（macOS / Linux / Windows）
+
+### 平台支持范围
+
+| 平台 | 支持能力 | 关键依赖 |
+| --- | --- | --- |
+| **macOS**（推荐） | 完整构建、原生 Metal、macOS 卷制作、离线校验与主机测试 | Bash、Python 3.11+、Git、`patch`、Docker（`linux/amd64`，如 Colima）、Xcode SDK/KDK |
+| **Linux** | 离线校验、主机测试、容器内构建与 APFS 补丁 `dry-run`（不含原生 Metal 与 macOS 卷制作） | Bash、Python 3.11+、Git、`patch`、Docker（`linux/amd64`） |
+| **Windows** | 通过 **WSL2** 执行 Linux 同等流程，或用原生 `fastboot` 临时启动 | WSL2（Ubuntu）+ Docker Desktop（开启 WSL 集成）或 platform-tools（`fastboot`） |
+
+构建输入（SDK、CLTools、KDK、目标板内存图、原厂 DTB 与厂商输入）须自行合法取得并按 [kernel-build.lock.toml](pins/kernel-build.lock.toml) 核对。
+
+### 1. 离线校验与主机测试（全平台，Windows 在 WSL2 中运行）
+
+```bash
+python3 -B tools/repro.py verify          # 锁文件、补丁、台账与启动参数检查
+python3 -B tools/check-pins.py            # 校验锁文件摘要
+python3 -B tools/check-doc-links.py       # 校验本地文档链接
+python3 -B tools/gen-status.py --check    # 校验进度表与 porting.toml 一致
+
+tools/test-host.sh --list                 # 查看全部主机测试
+tools/test-host.sh --run audio            # 按子串筛选运行
+tools/test-host.sh --all --sanitize       # 运行全套主机测试
+```
+
+### 2. 构建纯 RAM 引导镜像（macOS / Linux / WSL2）
+
+```bash
+set -eu
+: "${MUYU_INPUTS:?指定独立的可写构建输入目录}"
+out=$(mktemp -d "${TMPDIR:-/tmp}/muyu.XXXXXXXX")
+
+tools/check-host.sh --inputs "$MUYU_INPUTS"
+tools/build boot --profile bringup --inputs "$MUYU_INPUTS" --output "$out" \
+  --data-seed "${MUYU_SEED:?易失 Data 种子路径}" \
+  --trust-cache "${MUYU_TRUST:?匹配信任缓存路径}" \
+  --boot-arg data-persist=0 --boot-arg piano-nvram-log=0
+```
+
+只编译 `PianoPolicy` 对象可运行 `tools/build t1 --inputs "$MUYU_INPUTS" --output "$out"`。细节见 [BUILDING.md](docs/BUILDING.md)、[boot-args.md](docs/boot-args.md) 与 [tools/README.md](tools/README.md)。
+
+### 3. 临时纯 RAM 启动（仅限已授权设备）
+
+确认设备确为 `muyu` 且已进入 Bootloader 模式、已备好原厂恢复路径后执行一次临时启动（**禁止** `flash` / `erase` / 改分区 / 切槽位）：
+
+```bash
+# macOS / Linux / WSL2
+shasum -a 256 "$out/boot.img"   # Linux 可用 sha256sum "$out/boot.img"
+fastboot -s "${MUYU_SERIAL:?唯一设备序列号}" boot "$out/boot.img"
+```
+
+```powershell
+# Windows (PowerShell, 需已安装 platform-tools)
+Get-FileHash .\boot.img -Algorithm SHA256
+fastboot -s $env:MUYU_SERIAL boot .\boot.img
+```
+
+失败时立即停止并按原厂流程恢复，完整检查项见 [INSTALL.md](docs/INSTALL.md) 与 [RAM-CLOSEOUT.md](docs/RAM-CLOSEOUT.md)。
 
 ## 当前进度
 
-[台账](porting.toml) 按五级记录证据。planned 表示待落实或待核实，code-written 表示已有代码，host-verified 表示已有主机侧记录，ram-verified 和 installed-verified 分别表示临时启动和持久安装验收。历史记录只适用于对应版本。星号表示旧设备观察或上游记录缺少完整的本机验收证据，详情保留在台账和 [Wi-Fi 历史](docs/wifi/wifi-history.toml)。
+汇总自 [porting.toml](porting.toml)：`host-verified: 3` · `code-written: 20` · `planned: 2` · `ram-verified: 0` · `installed-verified: 0`
+
+等级含义：`planned`（待核实/待实现）→ `code-written`（已有代码）→ `host-verified`（主机测试通过）→ `ram-verified`（临时纯 RAM 验收）→ `installed-verified`（持久安装验收）。标 `*` 表示旧观察或上游记录缺少本机完整证据。SM8635 未证实硬件缺口仍待对照 muyu 实时 FDT/厂商模块核实。
 
 <!-- status:start -->
 | 子系统 | 证据等级 | 下一步 |
@@ -41,39 +112,28 @@
 | MuyuAdspCore | code-written | 验证重试、退出与音频和电源并发 |
 <!-- status:end -->
 
-详细操作、验证条件和限制可能随开发变化，请优先查阅专项文档。[Wi-Fi 操作与交接](docs/wifi/README.md) 是 Wi-Fi 当前交接入口。
+## 目录结构
 
-## 文档导航
+| 目录 | 说明 |
+| --- | --- |
+| `boards/` | `muyu` 板级配置（[board.toml](boards/muyu/board.toml)）与启动参数 |
+| `boot/` | DarwinBoot 加载器与引导入口 |
+| `drivers/` | 原生驱动源码、离线模型与主机测试（[索引](drivers/README.md)） |
+| `firmware/` | 固件接口与引导阶段适配 |
+| `kernel/` | XNU `12377.121.6` 补丁系列与分类清单 |
+| `userland/` | 用户态组件与 NativeMetal V2 补丁 |
+| `image/` | 镜像布局与 APFS 卷工具补丁 |
+| `pins/` | 上游版本、补丁与 SDK 摘要锁文件 |
+| `tools/` | 离线门禁、复现检查与主机测试入口（[索引](tools/README.md)） |
+| `docs/` | 构建、引导、排查与重构文档（[索引](docs/README.md)） |
 
-- [构建](docs/BUILDING.md) · [仅限纯 RAM 验证](docs/INSTALL.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md)
-- [变更记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [许可证](LICENSE) · [组件来源](NOTICE)
+## 关键文档与驱动
 
-- [完整文档索引](docs/README.md) · [驱动目录说明](drivers/README.md) · [工具索引](tools/README.md)
+- **入门与发布**：[构建](docs/BUILDING.md) · [纯 RAM 验证](docs/INSTALL.md) · [启动参数](docs/boot-args.md) · [已知问题](docs/known-issues.md) · [变更记录](CHANGELOG.md)
+- **专项记录**：[Wi-Fi 交接](docs/wifi/README.md) · [Wi-Fi 流程](docs/wifi/WIFI-MUYU-FLOW.md) · [Wi-Fi 历史](docs/wifi/wifi-history.toml) · [NativeMetal V2](docs/GPU-NATIVEMETAL-V2.md) · [早期调研（归档）](docs/archive/RESEARCH-PHASE0.md)
+- **驱动**：[Wi-Fi](drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](drivers/soc/bluetooth/README.md) · [显示/DPU](drivers/soc/display/README.md) · [视频](drivers/soc/video/PianoVideo/README.md) · [音频](drivers/board/muyu/audio/README.md) · [触控](drivers/board/muyu/touch/README.md) · [按键](drivers/board/muyu/input/README.md) · [背光](drivers/board/muyu/backlight/README.md) · [USB](drivers/soc/usb/host/README.md) · [UFS](drivers/soc/ufs/README.md) · [ADSP](drivers/soc/adsp/README.md) · [电源/电池](drivers/soc/power/README.md) · [温控](drivers/soc/thermal/README.md) · [电源策略](drivers/common/policy/README.md)
 
-- [Wi-Fi 操作与交接](docs/wifi/README.md)：历史设备记录及待测项、离线验证、构建交付物和后续步骤。
-- [Wi-Fi 驱动流程核查](docs/wifi/WIFI-MUYU-FLOW.md)：驱动与固件流程分析及验证边界。
-- [Adreno 735 原生 Metal 路线](docs/GPU-NATIVEMETAL-V2.md)：GPU 驱动和用户态补丁开发记录。
-- [Phase 0 调研与早期路线图（归档）](docs/archive/RESEARCH-PHASE0.md)：硬件差异、上游参考与项目早期规划；部分阶段描述已过时。
-- [移植证据台账](porting.toml)：子系统硬件事实、来源与验证等级。
-- [板级配置](boards/muyu/board.toml)：`muyu` 板级参数来源。
+## 参考与合规
 
-## 驱动文档
-
-- [Wi-Fi](drivers/soc/wifi/PianoWifi/README.md) · [蓝牙](drivers/soc/bluetooth/README.md) · [电源与电池](drivers/soc/power/README.md) · [温控 (MuyuThermal)](drivers/soc/thermal/README.md)
-- [音频](drivers/board/muyu/audio/README.md) · [触控](drivers/board/muyu/touch/README.md) · [物理按键](drivers/board/muyu/input/README.md) · [背光](drivers/board/muyu/backlight/README.md)
-- [显示与 DPU](drivers/soc/display/README.md) · [USB Host / DWC3](drivers/soc/usb/host/README.md) · [ADSP (MuyuAdspCore)](drivers/soc/adsp/README.md) · [UFS (NativeUfs)](drivers/soc/ufs/README.md)
-- [视频硬解 (PianoVideo)](drivers/soc/video/PianoVideo/README.md) · [电源策略 (PianoPolicy)](drivers/common/policy/README.md)
-
-## 参考项目
-
-同样面向 muyu 的 [yehua123-oos/UniXNU-muyu](https://github.com/yehua123-oos/UniXNU-muyu) 是独立的参考项目。这里的构建目标是 macOS 27.3，镜像、源码版本和验证结论应分别核对。
-
-项目借鉴了 SM8750 平板的 macOS 移植工程、`muyu`/SM8635 硬件资料、SM7675 上游 macOS 桌面与 Adreno Metal 实现，以及 Project-Silicium 的板级 UEFI 工程。具体来源和使用范围请查阅 [调研报告](docs/archive/RESEARCH-PHASE0.md)。
-
-## 开发与验证
-
-仓库级测试入口 [`tools/test-host.sh`](tools/test-host.sh) 支持 `--list` 查看全部主机测试、`--all` 执行全套（覆盖子系统运行脚本与独立测试源）以及 `--run FILTER...` 按路径子串筛选；用法详见 [工具索引](tools/README.md#主机测试与自动化检查)。
-
-驱动目录中的 `tests/` 和 `run-host-tests.sh` 提供部分主机侧测试。请根据对应子系统 README 运行测试并查看设备验证要求；不要把主机侧测试结果视为硬件验收。
-
-构建前核对目标版本、补丁清单和本地修改。设备实验仅限已授权的纯 RAM 临时启动。
+- 参考项目：[yehua123-oos/UniXNU-muyu](https://github.com/yehua123-oos/UniXNU-muyu)（独立项目，镜像与验证结论需分别核对），以及 SM8750 / SM7675 / Project-Silicium 相关上游（详见 [NOTICE](NOTICE)）。
+- 仓库治理：[LICENSE](LICENSE) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)

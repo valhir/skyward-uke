@@ -8,7 +8,8 @@
 ```bash
 set -eu
 tools/build boot --inputs "$MUYU_INPUTS" --output "$out" --profile bringup \
-  --data-seed "${MUYU_SEED:?}" --trust-cache "${MUYU_TRUST:?}" --boot-arg data-persist=0
+  --data-seed "${MUYU_SEED:?}" --trust-cache "${MUYU_TRUST:?}" \
+  --boot-arg data-persist=0 --boot-arg piano-nvram-log=0
 git rev-parse HEAD
 git status --short
 shasum -a 256 "$out/boot.img"
