@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 159 项；另有 3 个独立平台补丁，共 162 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 84 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
+`series` is 主补丁顺序（series 当前 164 项；另有 3 个独立平台补丁，共 167 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 89 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
 
 ## 分类
 
@@ -18,7 +18,18 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 84 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 89 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
+
+## 近期移植注记（O3-B）
+
+`series` 第 160–164 项引入了 `O1-E` 推荐的 5 笔 P1 补丁（均与第 159 项 `local/arm64-bcm2837-16k-option.patch` 触及的文件零重叠，且在只读参考树拷贝上连同 `arm64-bcm2837-16k-option.patch` 顺序通过 `git apply --check --whitespace=error`）：
+
+- `local/config-adopt-macos-vm-options-and-encrypted-swap.patch` 与 `local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch`（`onepluspad-2pro-macos@129356f`、`25bd370+39b76e8`）：**必须成对保留与回归**（前者置 `CONFIG_JETSAM=0`/`CONFIG_FREEZE=0` 并启用 `ENCRYPTED_SWAP`，后者恢复 `VM_MAX_SWAP_FILE_NUM=100` 并通过 `vm_compressor_fit_kva()` 按运行时剩余 KVA 的 50% 动态裁剪）。
+- `local/vm-scale-compressor-free-reserved-limit-4k-parity.patch`（`onepluspad-2pro-macos@62ecd36`）：`((PAGE_SHIFT == 12) ? 512 : 128)`，4K 下恢复 2 MiB 对等阈值，16K 下保持 128 页。
+- `local/persona-serve-pidinfo-by-audit-token.patch`（`onepluspad-2pro-macos@7e14606`）：新增 `PERSONA_OP_PIDINFO_AUDIT_TOKEN` (`10`)，消除 `secinitd` `ENOSYS`。
+- `local/macos-swapin-io-priority.patch`（`UniXNU@ffab0a3`）：对 `native-apfs-root=1` / `native-ufs-root=1` 默认启用按需 swap-in 临时 `THROTTLE_LEVEL_TIER0` 提权（本仓 `vm_compressor=2` 默认不触发；`vm_compressor=4` 时可用 `vm-swapin-io=0` 关闭），并由 `osfmk/arm64/sleh.c` 在下次 user abort/SVC 入口清零 `iotier_override`；两个 sysctl 位于 `#if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1` 内且在 `#if DEVELOPMENT || DEBUG` 之外。
+
+以上 5 笔仅完成离线静态审查、补丁叠加检查与 `vm_compressor_kva_policy.h` 主机单测，**尚待 `colima` XNU 编译（4K 与 `mixed16k`）及实机回归验证**。
 
 更改 `series` 后核对文件和同文件顺序。更改 `platform/` 后检查 `tools/build-support/kernel.py` 和 `tools/build` 的应用及缓存键。版本锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，操作说明见 [kernel README](../../README.md)。

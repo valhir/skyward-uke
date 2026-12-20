@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 84
+local = 89
 platform = 3
 
 [categories]
@@ -922,4 +922,34 @@ classification = "mixed_page"
 summary = "[PATCH] arm64: add optional default-off 16 KiB page translation"
 risk = "默认关闭（XNU_ARM64_16K_PAGES 未定义时零影响）；开启 16K 编译与启动待 colima XNU 源码构建及实机验证"
 duplicate_check = "适配自上游 UniXNU patches/xnu-12377/arm64-bcm2837-16k-option.patch，未发现与本索引中其他条目重复"
+
+[patches."local/config-adopt-macos-vm-options-and-encrypted-swap.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config: adopt macOS VM options and encrypted swap in MASTER.arm64.bcm2837"
+risk = "必须与 vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch 成对启用；关闭 CONFIG_JETSAM/CONFIG_FREEZE 并开启 ENCRYPTED_SWAP（corecrypto AES-XTS），待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@129356f，未发现与本索引中其他条目重复"
+
+[patches."local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: restore macOS swap file budget and KVA-bounded compressor sizing"
+risk = "强依赖 config-adopt-macos-vm-options-and-encrypted-swap.patch；vm_compressor_fit_kva() 按 VM_MAP_PAGE_SIZE(kernel_map)/PAGE_SIZE 动态 50/50 裁剪 KVA，兼容 4K 与 16K；待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@25bd370 + 39b76e8，未发现与本索引中其他条目重复"
+
+[patches."local/vm-scale-compressor-free-reserved-limit-4k-parity.patch"]
+classification = "mixed_page"
+summary = "[PATCH] vm: scale COMPRESSOR_FREE_RESERVED_LIMIT to 16 KiB parity on 4 KiB arm64"
+risk = "((PAGE_SHIFT == 12) ? 512 : 128)，16K 自动保持 128 页；仅运行期表达式（无静态初始化或 #if 依赖）；待 colima 构建与实机回归"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@62ecd36，未发现与本索引中其他条目重复"
+
+[patches."local/persona-serve-pidinfo-by-audit-token.patch"]
+classification = "generic_k27"
+summary = "[PATCH] persona: serve persona info by audit token"
+risk = "复用 proc_find_audit_token() 实现 PERSONA_OP_PIDINFO_AUDIT_TOKEN (10)，无页大小假设，兼容 26C5035r 与 26C62；待 colima 构建与实机验证"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@7e14606，未发现与本索引中其他条目重复"
+
+[patches."local/macos-swapin-io-priority.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: boost demand swap-in I/O tier until next user boundary"
+risk = "本仓默认传 native-ufs-root=1 故默认开启（vm_compressor=2 下不触发；vm_compressor=4 下可用 vm-swapin-io=0 关闭）；sysctl 位于 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1 且在 #if DEVELOPMENT || DEBUG 之外；sleh.c 入口清零覆盖下次 user abort/SVC；待 colima 构建与实机 A/B 验证"
+duplicate_check = "导入自 UniXNU@ffab0a3（保留原 diff 并补全 SPDX/来源头），未发现与本索引中其他条目重复"
 
