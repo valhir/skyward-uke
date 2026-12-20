@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Sanitized upstream UniXNU device record DRAFT for Xiaomi Pad 7 Pro (muyu).
+#
+# NOTE:
+# - Draft schema synthesized from local repository ledgers (boards/muyu/board.toml,
+#   porting.toml, docs/known-issues.md, docs/MIXED-PAGES-AUDIT.md,
+#   docs/PROJECT-OVERLAY-PLAN.md, docs/HYBRID-16K-STAGE-M1.md,
+#   docs/S2IDLE-SM8635-PLAN.md, pins/*.lock.toml). Align field names with the
+#   target upstream UniXNU registry schema before opening any upstream PR.
+# - Contains NO IP addresses, serial numbers, passwords, MAC addresses, SSIDs,
+#   raw /chosen/unique-chip-id values, real DTBs, or proprietary binaries.
+# - Strictly separates device-verified observations from unverified/pending work.
+
+schema_status = "draft"
+privacy_sanitized = true
+
+[device]
+codename = "muyu"
+marketing_name = "Xiaomi Pad 7 Pro"
+model = "24091RPADC"
+region = "CN"
+hwversion = "10.9.0"
+soc = "SM8635"
+soc_codename = "cliffs"
+ram_gb = 12
+storage_gb = 256
+storage_type = "UFS 4.0"
+stock_os = "HyperOS OS4.0.4.0.XOYCNXM"
+stock_android_version = 17
+stock_kernel = "6.1.157"
+anti_version = 1
+active_slot = "_a"
+
+[hardware]
+cpu_topology = "3x Cortex-A520 (E) + 4x Cortex-A720 (P) + 1x Cortex-X4 (P)"
+cpu_timebase_hz = 19200000
+gic = "GICv3 (dist 0x17100000, redist 0x17180000, stride 0x40000)"
+cpu_page_bytes_default = 4096
+gunyah_el1_tgran4 = 0
+gunyah_el1_tgran16 = 1
+gunyah_el1_tgran64 = 0
+gpu_model = "Adreno 735"
+gpu_arch = "gen7_11_0"
+gpu_chip_id = "0x43030b00"
+gpu_gmu_chip_id = "0x070b0000"
+gpu_frequencies_mhz = [1100, 1000, 950, 900, 835, 736, 684, 633, 500, 353, 255]
+panel_model = "CSOT O81 (mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid)"
+panel_active = [3200, 2136]
+panel_physical_mm = [239, 163]
+backlight = "dual KTZ8866 (i2c-2@0x11, i2c-7@0x11)"
+touch = "Novatek NT36532E (60x40, SPI)"
+wifi_bt = "Qualcomm WCN7850 (kiwi_v2, PCIe 17cb:1107 + QUP1 SE2 UART)"
+audio_amps = "4x aw88261 (chip_id 0x2113, i2c 0x34..0x37)"
+audio_codec = "wcd939x"
+video = "qcom,cliffs-vidc (PROD_IRIS3_2P, vpu30_2v)"
+battery_nominal_mah = 8850
+
+[macos]
+product = "macOS 27.3"
+build = "26C5035r"
+model_identity = "Mac17,11"
+target_type = "K114c"
+target_sub_type = "K114cAP"
+board_id = 4
+chip_id = 24656
+xnu_base = "xnu-12377.121.6"
+kdk = "Kernel_Debug_Kit_26.5.2_build_25F84.dmg"
+page_profile_default = "4k"
+boot_mode = "ram-boot-and-esp-persistence-debug"
+boot_a_flashed = false
+stage0_integrated = false
+sleep_default_disabled = true
+
+[status]
+porting_toml_level = "code-written"
+ram_closeout_accepted = false
+daily_profile_verified = false
+summary = "Persistence debug reaches macOS 27.3 (26C5035r) desktop with 100% zero-copy UBWC flips at 78.2-86.3 fps, Adreno 735 NativeMetal V2 baseline, touch, storage, RTC, and manual Wi-Fi join; formal pure-RAM closeout, 16 KiB boot, Project Overlay, PR #84 0009..0016, Stage 0, and s2idle remain unverified."
+
+[verified_on_device.display_ubwc]
+status = "device-verified"
+scope = "12 GB muyu, data-persist=2 (Window A/B)"
+flags = [
+  "piano-dpu-cursor=0",
+  "piano-dpu-ubwc=2",
+  "piano-dpu-copy=6",
+  "piano-dpu-clean-threads=2",
+  "native-gop-display-flip-lossless=1",
+]
+clean_skip_baseline_flag = "piano-dpu-clean-skip=1"
+clean_skip_window_ab_observation = "Window A/B recorded 100% zero-copy UBWC flips (0 copied), drag 78.2-86.3 fps, and 6 s FrameTrace avg 79.8 fps (479 frames, 0 wraps), with clean-skip=0 accounting for 63 missed VSyncs (1.20 ms DC CVAC); dedicated A/B VSync delta confirmation for clean-skip=1 remains recommended."
+
+[verified_on_device.gpu_adreno735]
+status = "device-verified"
+scope = "12 GB muyu, data-persist=2 (Window A/B) and NVRAM DBGC baseline"
+plugin = "NativeAdrenoMetalV2 (patches 0001..0007 baseline)"
+power_mode = 9
+freq_mhz_observed = 950
+avg_busy_pct = 29.6
+render_p50_ms = 0.98
+dpu_work_p50_ms = 1.20
+tcap_pcap_ecap = 0
+s400_note = "CB_FSR FORMAT AArch64 (bits 9..10), not a fault"
+
+[verified_on_device.el1_page_granule_probe]
+status = "device-verified"
+scope = "ID_AA64MMFR0_EL1 read-only probe via MuyuGpu"
+MuyuTGran4 = 0
+MuyuTGran16 = 1
+MuyuTGran64 = 0
+note = "Confirms SM8635 Gunyah EL1 supports 16 KiB page tables; does NOT verify booting a 16 KiB XNU kernel."
+
+[verified_on_device.persistent_data]
+status = "device-verified"
+scope = "12 GB muyu persistence debug (does not replace pure-RAM closeout)"
+data_persist = 2
+esp_fat32_cluster_sectors = 2
+esp_sector_bytes = 4096
+data_seed_mib = 118528
+unique_chip_id_stable = true
+unique_chip_id_len = 8
+note = "Desktop test file survived reboot and /chosen/unique-chip-id stayed stable and non-zero (value omitted). apfs_keybag_init err=2 still occurs 2-6 times (ctkahp); causal link to Wi-Fi auto-join instability is unconfirmed."
+
+[verified_on_device.storage_ufs]
+status = "device-verified"
+scope = "12 GB muyu live FDT + XNU 27.3"
+hc_base = "0x01d84000"
+gcc_ufs_block = "0x77000"
+gcc_ufs_mem_phy_block = "0x9e000"
+smmu_stream = "0x60"
+gic_spi = 265
+
+[verified_on_device.touch_nt36532e]
+status = "device-verified"
+scope = "117cdd7a macOS 27.3 DBGC log"
+spi_khz = 19200
+nodes = [60, 40]
+sustained_frames = 426000
+errors = 0
+
+[verified_on_device.rtc_pmic]
+status = "device-verified"
+scope = "persistence debug"
+boot_arg = "piano-rtc=1"
+note = "Accurate wall clock when paired with per-device piano-rtc-offset (offset omitted)."
+
+[verified_on_device.thermal_monitoring]
+status = "device-verified"
+scope = "240 s desktop DBGC run + Window A/B"
+valid_channels = 35
+peak_soc_c_240s = 77.3
+note = "No premature Park before WindowServer kOn; long-soak throttling ceilings and hot-trip shutdown remain unverified."
+
+[verified_on_device.wifi_manual_join]
+status = "partial-device-verified"
+scope = "Window B"
+note = "Manual association succeeded (airportd runs=1, apple-set20); boot-time auto-join remained unstable and needs a <30 s read-only ctkahp/ctkd/airportd capture."
+
+[verified_on_device.fdt_ramoops_layout]
+status = "device-verified"
+scope = "8 GB and 12 GB live FDT read-only checks"
+ramoops_base = "0xa7000000"
+ramoops_size_mib = 4
+ramoops_layout = "1 MiB pstore-console + 3 MiB muyuPkg FD"
+splash_base = "0xe3940000"
+splash_size_mib = 43
+high_ram_12g_top_reserve = "0xafff00000..0xb00000000 (1 MiB)"
+
+[not_yet_verified_on_device.nativemetal_v2_0008]
+status = "pinned-not-reseeded"
+note = "Patch 0008-air-loop-iv-sr-dominance-fix is locked in pins/native-metal-v2.lock.toml but not yet re-seeded onto the tablet."
+
+[not_yet_verified_on_device.nativemetal_v2_pr84_0009_0016]
+status = "host-tested-unverified"
+patches = "0009..0016"
+note = "Backported from UniXNU/NativeMetal PR #84 (2c77683); 0014 NO_CPU_MAP stays disabled by default. Not yet re-seeded or tested on hardware."
+
+[not_yet_verified_on_device.project_overlay]
+status = "offline-prototype-unverified"
+doc = "docs/PROJECT-OVERLAY-PLAN.md"
+tool = "tools/project_overlay.py"
+note = "Read-only Project Overlay image and full Mach-O trustcache prototype; not wired into tools/build and not tested on device."
+
+[not_yet_verified_on_device.hybrid_16k_boot]
+status = "design-and-host-tested-only"
+doc = "docs/HYBRID-16K-STAGE-M1.md"
+note = "Stage M0 DpuFlip aperturePage() 4 KiB subpage fix is host-tested only; Stage M1 16 KiB XNU kernel build and M2..M5 hardware migration have not been executed."
+
+[not_yet_verified_on_device.s2idle_sleep]
+status = "disabled-unverified"
+doc = "docs/S2IDLE-SM8635-PLAN.md"
+note = "sleep-disabled=1 by default; 7 core erhai local/ s2idle/xo.lvl/BCM/SoCCP/sleep-cancel/cpuidle patches (+1 stuck-CPU diagnostic) are unsynced. SM8635 RPMh/PDC/SoCCP/RTC-alarm/Gunyah WDT values await live FDT/firmware verification."
+
+[not_yet_verified_on_device.stage0_and_avb]
+status = "offline-prototype-unverified"
+doc = "docs/PRODUCTIZATION-PLAN.md"
+avbtool_proposal = "docs/AVBTOOL-PIN-PROPOSAL.md"
+note = "boot/stage0/muyu_guard.{h,c} is a host-only C11 prototype. boot_a remains stock Android and must NOT be flashed; tools/build-support/avbtool.py is not yet imported."
+
+[not_yet_verified_on_device.dynamic_memory_map]
+status = "offline-prototype-unverified"
+doc = "docs/MUYU-DYNAMIC-MEMORY.md"
+note = "Dynamic FDT memory map parser for 8 GB / 12 GB SKUs is host-tested only; runtime UEFI/DarwinLoader switch is not yet verified on device."
+
+[not_yet_verified_on_device.bluetooth_sleep_resume]
+status = "host-tested-unverified"
+note = "BtBringup.h uartSuspend/uartResume and sleep_resume_host.cpp exist, but real s2idle BT wake on QUP1 SE2 has not been verified on muyu."
+
+[not_yet_verified_on_device.wifi_pcie0_ordered_suspend]
+status = "missing-upstream-commit"
+note = "Upstream erhai commit 46a19dd (PME_Turn_Off / L2 / ordered teardown) is not yet ported."
+
+[not_yet_verified_on_device.dpu_hw_cursor]
+status = "known-bug-disabled"
+default = 0
+note = "piano-dpu-cursor=1 triggers cross-LM underrun=0x14000000 / UBWC fault on mouse move; default remains 0."
+
+[not_yet_verified_on_device.wifi_boot_auto_join]
+status = "unstable-under-investigation"
+note = "Boot-time auto-join was flaky in Window B; root cause remains unconfirmed."
+
+[not_yet_verified_on_device.macos_26c62_upgrade]
+status = "planned-no-local-inputs"
+note = "Only 26C5035r is pinned locally; 26C62 IPSW/KDK and ABI re-exports are not yet staged."
+
+[not_yet_verified_on_device.pure_ram_closeout]
+status = "pending"
+doc = "docs/RAM-CLOSEOUT.md"
+note = "Pure RAM (data-persist=0, piano-nvram-log=0) acceptance has not been completed."
+
+[not_yet_verified_on_device.daily_profile]
+status = "unverified"
+note = "--profile daily has no device acceptance."
+
+[privacy]
+contains_ip = false
+contains_serial_number = false
+contains_password = false
+contains_mac_address = false
+contains_ssid = false
+contains_raw_unique_chip_id = false
+contains_real_dtb = false
+contains_proprietary_binaries = false
+
+[references]
+board_contract = "boards/muyu/board.toml"
+porting_ledger = "porting.toml"
+known_issues = "docs/known-issues.md"
+mixed_pages_audit = "docs/MIXED-PAGES-AUDIT.md"
+s2idle_plan = "docs/S2IDLE-SM8635-PLAN.md"
+avbtool_proposal = "docs/AVBTOOL-PIN-PROPOSAL.md"
+productization_plan = "docs/PRODUCTIZATION-PLAN.md"
+project_overlay_plan = "docs/PROJECT-OVERLAY-PLAN.md"
+hybrid_16k_stage_m1 = "docs/HYBRID-16K-STAGE-M1.md"
+dynamic_memory = "docs/MUYU-DYNAMIC-MEMORY.md"
