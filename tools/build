@@ -493,6 +493,142 @@ def ensure_kernel(output, inputs, page_profile='4k'):
 # --- Collection ---------------------------------------------------------------
 
 REQUIRED_VENDOR = ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn')
+KEXT_MODULES = (
+    'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
+    'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
+    'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
+    'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost', 'MuyuAudioBackend',
+    'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi',
+    'PianoWifiEthernet', 'Sm8750Bluetooth',
+)
+VPU_FW_SIZE = 2331336
+VPU_FW_SHA256 = '900bd7ff545789b8a0c4cac214a842dfa16071f51bcdc286c12a1d520a7540e9'
+DEFAULT_ESP_BLOCKS = 262144
+DEFAULT_ESP_FIRST_LBA = 18690048
+
+
+def _validate_kext_base(value):
+    if not value or value.startswith('-') or any(ch.isspace() for ch in value):
+        raise argparse.ArgumentTypeError('REV must be a non-empty Git revision not starting with "-"')
+    return value
+
+
+def parse_fast_kext_names(values):
+    """Parse repeatable/comma-separated kext names against KEXT_MODULES."""
+    names = []
+    known = set(KEXT_MODULES)
+    for item in values or ():
+        for part in item.split(','):
+            name = part.strip()
+            if not name:
+                continue
+            if name not in known:
+                raise ValueError(f'Unknown kext name {name!r}; known: {", ".join(KEXT_MODULES)}')
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def detect_kext_fast_targets(*, kext_base=None, kext_names=None):
+    """Return (ordered_kext_list, scope_desc) for --kext-fast."""
+    explicit = parse_fast_kext_names(kext_names)
+    if explicit:
+        return explicit, f'explicit kext(s): {", ".join(explicit)}'
+
+    checker = runpy.run_path(str(REPO / 'tools/check-kext-compile.py'))
+    changed_files, scope_desc = checker['collect_changed_paths'](REPO, kext_base=kext_base, kext_ref=None)
+    affected = set(checker['map_paths_to_kexts'](changed_files))
+
+    for raw in changed_files:
+        norm = raw.replace('\\', '/').lstrip('./')
+        if norm in ('boards/muyu/gop.toml', 'tools/build-support/dpu_board.py'):
+            affected.update(('PianoDpu', 'NativeGopDisplay'))
+        elif norm == 'boards/muyu/board.toml':
+            affected.update((
+                'PianoDpu', 'NativeGopDisplay', 'PianoInput', 'MuyuBacklight',
+                'MuyuAudioBackend', 'PianoDwc3', 'PianoUsbHost', 'PianoWifi',
+                'PianoWifiEthernet', 'Sm8750Bluetooth',
+            ))
+        elif norm == 'tools/k27/NativeKextGlue.cpp':
+            affected.update(m for m in KEXT_MODULES if m != 'PianoUsbHostStackA2')
+        elif norm.startswith('tools/k27/kext/') and norm.endswith('.json'):
+            candidate = Path(norm).stem
+            if candidate in KEXT_MODULES:
+                affected.add(candidate)
+
+    ordered = [name for name in KEXT_MODULES if name in affected]
+    return ordered, scope_desc
+
+
+def _container_to_host_build_path(output, raw_path):
+    text = str(raw_path)
+    if text == '/build':
+        return output
+    if text.startswith('/build/'):
+        return output / text[len('/build/'):]
+    return Path(text)
+
+
+def _verify_cached_kexts(output, *, page_profile='4k', persistent=False, rebuild_kexts=()):
+    """Verify kernel.macho, XNU compile recipes, and unmodified cached kext objects exist in output."""
+    suffix = profile_suffix(page_profile)
+    kernel = output / f'builder/out/k27{suffix}/kernel.macho'
+    if not kernel.is_file():
+        sys.exit(f'Missing cached kernel.macho for --kext-fast: {kernel} (run a full tools/build first)')
+    recipe_dir = output / f'builder/out/x12377/build/xnu/native{suffix}-obj/DEVELOPMENT_ARM64_BCM2837'
+    for rel in ('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json', 'bsd/DEVELOPMENT/bsd_init.o.json'):
+        if not (recipe_dir / rel).is_file():
+            sys.exit(f'Missing XNU compile recipe for --kext-fast: {recipe_dir / rel}')
+    if not ((output / 'builder/.git').exists() and (output / 'builder/scripts/fileset_kc.py').is_file()):
+        sys.exit(f'Missing staged builder tree in {output / "builder"} (run a full tools/build first)')
+
+    rebuild_set = set(rebuild_kexts)
+    for name in KEXT_MODULES:
+        if name in rebuild_set:
+            continue
+        kext_root = output / (f'persistent-kexts{suffix}' if persistent and name == 'NativeUfs' else f'native-kexts{suffix}')
+        desc_path = kext_root / f'{name}.json'
+        if not desc_path.is_file():
+            sys.exit(f'Missing cached kext descriptor for {name}: {desc_path} (run full build or pass --kext-name {name})')
+        desc = json.loads(desc_path.read_text())
+        if 'objects' in desc:
+            objects_json = _container_to_host_build_path(output, desc['objects'])
+            if not objects_json.is_file():
+                sys.exit(f'Missing cached objects.json for {name}: {objects_json}')
+            obj_paths = json.loads(objects_json.read_text())
+            if not obj_paths:
+                sys.exit(f'Empty objects.json for cached kext {name}: {objects_json}')
+            for item in obj_paths:
+                obj_file = _container_to_host_build_path(output, item)
+                if not obj_file.is_file():
+                    sys.exit(f'Missing cached object {obj_file} for {name} (pass --kext-name {name})')
+
+
+def stage_vendor_inputs(output, inputs):
+    """Stage required and optional vendor firmware blobs into <output>/driver-inputs/vendor."""
+    for fw_name in REQUIRED_VENDOR:
+        fw_src = inputs / 'vendor' / fw_name
+        if not fw_src.is_file():
+            sys.exit(f'Missing vendor firmware: {fw_src}')
+        fw_dst = output / 'driver-inputs/vendor' / fw_name
+        fw_dst.parent.mkdir(parents=True, exist_ok=True)
+        if not fw_dst.is_file() or digest(fw_dst) != digest(fw_src):
+            shutil.copyfile(fw_src, fw_dst)
+    acf = inputs / 'vendor/aw882xx_acf.bin'
+    staged = output / 'driver-inputs/vendor/aw882xx_acf.bin'
+    if acf.is_file():
+        shutil.copyfile(acf, staged)
+    else:
+        staged.unlink(missing_ok=True)
+    vfw = inputs / 'vendor/vpu30_2v.mbn'
+    vfw_dst = output / 'driver-inputs/vendor/vpu30_2v.mbn'
+    if vfw.is_file():
+        vfw_dst.parent.mkdir(parents=True, exist_ok=True)
+        if not vfw_dst.is_file() or vfw_dst.read_bytes() != vfw.read_bytes():
+            shutil.copyfile(vfw, vfw_dst)
+    else:
+        vfw_dst.unlink(missing_ok=True)
+    return vfw_dst, staged
 
 
 def mvp_drivers_version(vendor, persistent=False, page_profile='4k'):
@@ -520,28 +656,7 @@ def mvp_drivers_version(vendor, persistent=False, page_profile='4k'):
 def collection(output, inputs, persistent=False, page_profile='4k'):
     ensure_kernel(output, inputs, page_profile=page_profile)
     ensure_mac_sdk(output, inputs)
-    for fw_name in REQUIRED_VENDOR:
-        fw_src = inputs / 'vendor' / fw_name
-        if not fw_src.is_file():
-            sys.exit(f'Missing vendor firmware: {fw_src}')
-        fw_dst = output / 'driver-inputs/vendor' / fw_name
-        fw_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not fw_dst.is_file() or digest(fw_dst) != digest(fw_src):
-            shutil.copyfile(fw_src, fw_dst)
-    acf = inputs / 'vendor/aw882xx_acf.bin'
-    staged = output / 'driver-inputs/vendor/aw882xx_acf.bin'
-    if acf.is_file():
-        shutil.copyfile(acf, staged)
-    else:
-        staged.unlink(missing_ok=True)
-    vfw = inputs / 'vendor/vpu30_2v.mbn'
-    vfw_dst = output / 'driver-inputs/vendor/vpu30_2v.mbn'
-    if vfw.is_file():
-        vfw_dst.parent.mkdir(parents=True, exist_ok=True)
-        if not vfw_dst.is_file() or vfw_dst.read_bytes() != vfw.read_bytes():
-            shutil.copyfile(vfw, vfw_dst)
-    else:
-        vfw_dst.unlink(missing_ok=True)
+    vfw_dst, staged = stage_vendor_inputs(output, inputs)
     ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
     image = container_image()
     dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent, page_profile=page_profile)
@@ -560,6 +675,61 @@ def collection(output, inputs, persistent=False, page_profile='4k'):
         dstamp.write_text(dver)
     mode = ['--persistent-data'] if persistent else []
     in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+
+
+def collection_kext_fast(output, inputs, *, persistent=False, page_profile='4k', kext_base=None, kext_names=None):
+    """Recompile only affected kext(s) against cached kernel.macho and relink the kernel collection."""
+    selected, scope_desc = detect_kext_fast_targets(kext_base=kext_base, kext_names=kext_names)
+    _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=selected)
+    ensure_mac_sdk(output, inputs)
+    stage_vendor_inputs(output, inputs)
+    suffix = profile_suffix(page_profile)
+    base_bin = output / 'driver-inputs/desktop_collection.bin'
+    ref_bin = output / 'driver-inputs/display_reference.bin'
+    abi_header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    if not (base_bin.is_file() and ref_bin.is_file() and abi_header.is_file()):
+        ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
+
+    kdir = output / f'builder/out/k27{suffix}'
+    kstamp = kdir / 'kernel.inputs.sha256'
+    if not (kstamp.is_file() and kstamp.read_text().strip() == kernel_version(page_profile)):
+        print(
+            f'note: --kext-fast reusing cached {kdir / "kernel.macho"} '
+            '(kernel.inputs.sha256 differs from HEAD; kernel.macho is not rebuilt)',
+            file=sys.stderr,
+        )
+
+    image = container_image()
+    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    if selected:
+        print(f'kext-fast: rebuilding {len(selected)} kext(s) ({scope_desc}): {", ".join(selected)}')
+        kext_args = [f'--kext={name}' for name in selected]
+        in_container(output, inputs, image, 'drivers.py',
+                     '--mvp-rw' if persistent else '--mvp-ro', *profile_args, *kext_args)
+    else:
+        print(f'kext-fast: 0 kext(s) affected ({scope_desc}); reusing all cached kext objects')
+    mode = ['--persistent-data'] if persistent else []
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+    return selected, scope_desc
+
+
+def pack_esp_image(output, inputs, bundle_path, esp_out, *, blocks=DEFAULT_ESP_BLOCKS, first_lba=DEFAULT_ESP_FIRST_LBA):
+    """Build a 4 KiB-sector FAT32 -c 2 ESP image containing BOOT.BIN and optional vpu30_2v.mbn."""
+    vpu_args = []
+    vfw = output / 'driver-inputs/vendor/vpu30_2v.mbn'
+    if not vfw.is_file() and inputs is not None:
+        vfw = inputs / 'vendor/vpu30_2v.mbn'
+    if vfw.is_file():
+        if vfw.stat().st_size != VPU_FW_SIZE or digest(vfw) != VPU_FW_SHA256:
+            sys.exit(f'Unexpected video firmware pin for {vfw}')
+        vpu_args = ['--vpu-fw', str(vfw)]
+    else:
+        print(f'note: {vfw} absent; packing {esp_out.name} without EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn',
+              file=sys.stderr)
+    esp_out.parent.mkdir(parents=True, exist_ok=True)
+    run(sys.executable, '-B', REPO / 'tools/esp-image', bundle_path, esp_out,
+        '--blocks', str(blocks), '--first-lba', str(first_lba), *vpu_args)
+    return esp_out
 
 
 # --- Boot Image ---------------------------------------------------------------
@@ -779,7 +949,7 @@ def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
               project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
-              allow_live_fdt=False):
+              allow_live_fdt=False, write_manifest=True):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
     if project_image is not None and (data_seed is None or trust_cache is None):
@@ -890,15 +1060,17 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
             produced.append(fd_name)
         produced.append(filename)
     print(output / filename)
-    manifest_path = write_bundle_manifest(
-        output,
-        memory_map=memory_map,
-        dtb_path=dtb_path,
-        boot_recipe=boot_recipe,
-        retroactive=False,
-        artifacts=produced,
-    )
-    print(manifest_path)
+    if write_manifest:
+        manifest_path = write_bundle_manifest(
+            output,
+            memory_map=memory_map,
+            dtb_path=dtb_path,
+            boot_recipe=boot_recipe,
+            retroactive=False,
+            artifacts=produced,
+        )
+        print(manifest_path)
+    return produced
 
 
 # --- Native Metal V2 ----------------------------------------------------------
@@ -1007,13 +1179,33 @@ def main():
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--boot-recipe', help="boot-args recipe TOML path or 'golden' (boards/muyu/boot-args-golden.toml)")
     parser.add_argument('--boot-arg', action='append', default=[])
+    parser.add_argument('--kext-fast', action='store_true',
+                        help='incrementally recompile affected kext(s) against cached kernel.macho, relink KC, repack boot/ESP, and run pr-check --preflash')
+    parser.add_argument('--kext-base', metavar='REV', type=_validate_kext_base, default=None,
+                        help='with --kext-fast, diff REV..HEAD to detect affected kext(s)')
+    parser.add_argument('--kext-name', action='append', default=None,
+                        help='with --kext-fast, explicitly rebuild named kext(s) (repeatable or comma-separated)')
+    parser.add_argument('--esp-blocks', type=int, default=DEFAULT_ESP_BLOCKS,
+                        help=f'with --kext-fast --esp, FAT32 ESP block count (default: {DEFAULT_ESP_BLOCKS})')
+    parser.add_argument('--esp-first-lba', type=int, default=DEFAULT_ESP_FIRST_LBA,
+                        help=f'with --kext-fast --esp, FAT32 ESP first LBA (default: {DEFAULT_ESP_FIRST_LBA})')
+    parser.add_argument('--skip-preflash-check', action='store_true',
+                        help='with --kext-fast boot, skip trailing tools/pr-check --preflash')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
 
     manifest_only = args.write_manifest or args.target == 'manifest'
+    if args.kext_fast and args.target is None and not manifest_only:
+        args.target = 'boot'
     if not manifest_only and args.target is None:
         parser.error('target is required unless --write-manifest is specified')
+    if args.kext_fast and args.target not in ('boot', 'collection'):
+        parser.error('--kext-fast only supports targets boot and collection')
+    if (args.kext_base is not None or args.kext_name is not None) and not args.kext_fast:
+        parser.error('--kext-base and --kext-name require --kext-fast')
+    if args.kext_fast and args.esp and len(args.esp_image) > 1:
+        parser.error('--kext-fast --esp accepts at most one --esp-image path')
     if not manifest_only and args.inputs is None:
         parser.error('--inputs is required')
 
@@ -1095,6 +1287,15 @@ def main():
         kc_suffix = f'{page_suffix}-persistent' if args.persistent_data else page_suffix
         print(f'plan target={args.target} output={output}')
         print(f'page-profile={args.page_profile}')
+        if args.kext_fast:
+            try:
+                selected_kexts, scope_desc = detect_kext_fast_targets(
+                    kext_base=args.kext_base,
+                    kext_names=args.kext_name,
+                )
+            except (ValueError, subprocess.CalledProcessError) as err:
+                parser.error(str(err))
+            print(f'kext-fast=true scope={scope_desc} rebuild={",".join(selected_kexts) or "none"}')
         print(
             f'paths kernel=builder/out/k27{page_suffix}/kernel.macho '
             f'obj=builder/out/x12377/build/xnu/native{page_suffix}-obj '
@@ -1122,6 +1323,16 @@ def main():
     if args.project_trustcache is not None and not args.project_trustcache.is_file():
         parser.error(f'Missing project trustcache: {args.project_trustcache}')
 
+    esp_out = None
+    if args.kext_fast and args.esp and args.target == 'boot':
+        if args.esp_image:
+            raw_esp = Path(args.esp_image[0])
+            esp_out = (raw_esp if raw_esp.is_absolute() else (output / raw_esp)).resolve()
+            if not esp_out.is_relative_to(output):
+                parser.error(f'--esp-image must reside inside --output {output}: {esp_out}')
+        else:
+            esp_out = output / f'esp-c2{profile_suffix(args.page_profile)}-kext-fast.img'
+
     if args.target == 'firmware':
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
     elif args.target == 'native-metal-v2':
@@ -1134,17 +1345,60 @@ def main():
         profile_args = ['--page-profile', args.page_profile] if args.page_profile != '4k' else []
         in_container(output, inputs, container_image(), 'drivers.py', '--t1', *profile_args)
     elif args.target == 'collection':
-        collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
+        if args.kext_fast:
+            try:
+                collection_kext_fast(output, inputs, persistent=args.persistent_data,
+                                     page_profile=args.page_profile,
+                                     kext_base=args.kext_base, kext_names=args.kext_name)
+            except ValueError as err:
+                parser.error(str(err))
+        else:
+            collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
     elif args.target == 'boot':
-        collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
-        firmware(output, inputs, memory_map=memory_map, esp=args.esp)
-        pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
-                  persistent=args.persistent_data, data_seed=args.data_seed,
-                  trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
-                  profile=args.profile, page_profile=args.page_profile,
-                  project_image=args.project_image, project_trustcache=args.project_trustcache,
-                  root_image=args.root_image, trust_inventory=args.trust_inventory,
-                  boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt)
+        if args.kext_fast:
+            try:
+                collection_kext_fast(output, inputs, persistent=args.persistent_data,
+                                     page_profile=args.page_profile,
+                                     kext_base=args.kext_base, kext_names=args.kext_name)
+            except ValueError as err:
+                parser.error(str(err))
+            firmware(output, inputs, memory_map=memory_map, esp=args.esp)
+            produced = pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
+                                 persistent=args.persistent_data, data_seed=args.data_seed,
+                                 trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
+                                 profile=args.profile, page_profile=args.page_profile,
+                                 project_image=args.project_image, project_trustcache=args.project_trustcache,
+                                 root_image=args.root_image, trust_inventory=args.trust_inventory,
+                                 boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt,
+                                 write_manifest=False)
+            esp_images = []
+            if args.esp:
+                bundle_path = output / f'BOOT{profile_suffix(args.page_profile)}.BIN'
+                pack_esp_image(output, inputs, bundle_path, esp_out,
+                               blocks=args.esp_blocks, first_lba=args.esp_first_lba)
+                esp_images.append(esp_out)
+            manifest_path = write_bundle_manifest(
+                output,
+                memory_map=memory_map,
+                dtb_path=dtb_path,
+                boot_recipe=boot_recipe,
+                retroactive=False,
+                artifacts=produced,
+                esp_images=esp_images,
+            )
+            print(manifest_path)
+            if not args.skip_preflash_check:
+                run(sys.executable, '-B', REPO / 'tools/pr-check', '--preflash', '--preflash-dir', output)
+        else:
+            collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
+            firmware(output, inputs, memory_map=memory_map, esp=args.esp)
+            pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
+                      persistent=args.persistent_data, data_seed=args.data_seed,
+                      trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
+                      profile=args.profile, page_profile=args.page_profile,
+                      project_image=args.project_image, project_trustcache=args.project_trustcache,
+                      root_image=args.root_image, trust_inventory=args.trust_inventory,
+                      boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt)
 
 
 if __name__ == '__main__':

@@ -16,9 +16,13 @@ def main():
     parser.add_argument('output', type=Path, help='output filesystem image (regular file)')
     parser.add_argument('--blocks', type=int, required=True, help='ESP length in 4096-byte blocks')
     parser.add_argument('--first-lba', type=int, required=True, help='first ESP block from the target GPT')
+    parser.add_argument('--vpu-fw', type=Path, default=None,
+                        help='optional vpu30_2v.mbn staged at EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn')
     args = parser.parse_args()
     if not args.bundle.is_file() or not 0 < args.blocks <= 0xffffffff or not 0 <= args.first_lba <= 0xffffffff:
         parser.error('Supply a regular input file and FAT32-compatible block geometry')
+    if args.vpu_fw is not None and not args.vpu_fw.is_file():
+        parser.error(f'Missing VPU firmware file: {args.vpu_fw}')
     if args.output.is_symlink() or (args.output.exists() and
             (not stat.S_ISREG(args.output.stat().st_mode) or args.output.samefile(args.bundle))):
         parser.error('The destination must be a separate regular image file')
@@ -48,8 +52,24 @@ def main():
             actual = hashlib.file_digest(copy.stdout, 'sha256').digest()
             if copy.wait() or actual != expected or image.stat().st_size != args.blocks * 4096:
                 raise SystemExit('FAT image readback or volume size mismatch')
+        vpu_actual = None
+        if args.vpu_fw is not None:
+            # Preserve exact e5806fdf case / DIR_NTRes layout:
+            # UniXNU (LFN), firmware (DIR_NTRes=0x08), PianoVideo (LFN), vpu30_2v.mbn (DIR_NTRes=0x18).
+            for directory in ('::/EFI/UniXNU', '::/EFI/UniXNU/firmware', '::/EFI/UniXNU/firmware/PianoVideo'):
+                subprocess.run(['mmd', '-i', image, directory], check=True)
+            vpu_name = '::/EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn'
+            subprocess.run(['mcopy', '-i', image, args.vpu_fw, vpu_name], check=True)
+            with args.vpu_fw.open('rb') as vpu_orig:
+                vpu_expected = hashlib.file_digest(vpu_orig, 'sha256').digest()
+            with subprocess.Popen(['mcopy', '-i', image, vpu_name, '-'], stdout=subprocess.PIPE) as copy:
+                vpu_actual = hashlib.file_digest(copy.stdout, 'sha256').digest()
+                if copy.wait() or vpu_actual != vpu_expected:
+                    raise SystemExit('FAT image vpu30_2v.mbn readback mismatch')
         image.replace(args.output)
     print(f'{args.output}: EFI/DARWIN/BOOT.BIN SHA-256 {actual.hex()}')
+    if vpu_actual is not None:
+        print(f'{args.output}: EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn SHA-256 {vpu_actual.hex()}')
 
 
 if __name__ == '__main__':

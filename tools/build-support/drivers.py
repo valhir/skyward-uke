@@ -527,7 +527,7 @@ def video_driver(persistent):
     (OUTPUT / 'PianoVideo.json').write_text(json.dumps(spec, indent=2) + '\n')
 
 
-def wifi_drivers():
+def wifi_drivers(selected=None):
     wifi_root = DRIVERS / 'soc/wifi'
     wifi = wifi_root / 'PianoWifi'
     gen_dir = profile_paths(PAGE_PROFILE)['gen_wifi']
@@ -535,19 +535,21 @@ def wifi_drivers():
     run(sys.executable, wifi_root / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
         gen_dir / 'MuyuWifiBoard.h')
     includes = [gen_dir, wifi, ADSP, wifi_root / 'include', INCLUDE]
-    compile_driver(
-        'PianoWifi',
-        [wifi / 'PianoWifi.cpp', wifi / 'WifiFirmware.c', ADSP / 'FatVolume.c',
-         wifi / 'WifiQrtr.c', wifi / 'WifiProfileFile.c'],
-        includes,
-        descriptor=wifi_root / 'PianoWifi.json',
-    )
-    compile_driver(
-        'PianoWifiEthernet',
-        [wifi / 'PianoWifiEthernet.cpp'],
-        includes,
-        descriptor=wifi_root / 'PianoWifiEthernet.json',
-    )
+    if selected is None or 'PianoWifi' in selected:
+        compile_driver(
+            'PianoWifi',
+            [wifi / 'PianoWifi.cpp', wifi / 'WifiFirmware.c', ADSP / 'FatVolume.c',
+             wifi / 'WifiQrtr.c', wifi / 'WifiProfileFile.c'],
+            includes,
+            descriptor=wifi_root / 'PianoWifi.json',
+        )
+    if selected is None or 'PianoWifiEthernet' in selected:
+        compile_driver(
+            'PianoWifiEthernet',
+            [wifi / 'PianoWifiEthernet.cpp'],
+            includes,
+            descriptor=wifi_root / 'PianoWifiEthernet.json',
+        )
 
 
 def bluetooth_driver():
@@ -587,7 +589,7 @@ def adsp_driver():
     )
 
 
-def audio_drivers():
+def audio_drivers(selected=None):
     board = PROJECT / 'boards/muyu/board.toml'
     adsp = ADSP
     reach = DRIVERS / 'board/muyu/audio/reach'
@@ -605,26 +607,28 @@ def audio_drivers():
     else:
         bank.unlink(missing_ok=True)
     backend = reach.parent / 'backend'
-    compile_driver(
-        'MuyuAudioBackend',
-        [
-            backend / 'MuyuAudioBackend.cpp',
-            reach / 'AudioSequence.c', reach / 'PianoGpr.c', reach / 'PianoAudioReach.c', reach / 'PcmDma.cpp',
-            capture / 'SoundWire.cpp', capture / 'Wcd9395.cpp', capture / 'CaptureHardware.cpp',
-            capture / 'HardwareJobs.cpp',
-        ],
-        [adsp, INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output'],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=backend / 'MuyuAudioBackend.json',
-    )
+    if selected is None or 'MuyuAudioBackend' in selected:
+        compile_driver(
+            'MuyuAudioBackend',
+            [
+                backend / 'MuyuAudioBackend.cpp',
+                reach / 'AudioSequence.c', reach / 'PianoGpr.c', reach / 'PianoAudioReach.c', reach / 'PcmDma.cpp',
+                capture / 'SoundWire.cpp', capture / 'Wcd9395.cpp', capture / 'CaptureHardware.cpp',
+                capture / 'HardwareJobs.cpp',
+            ],
+            [adsp, INCLUDE, audio_gen, reach.parent, reach, capture, reach.parent / 'output'],
+            defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+            descriptor=backend / 'MuyuAudioBackend.json',
+        )
     audio_out = reach.parent / 'output'
-    compile_driver(
-        'MuyuAudioOutput',
-        [audio_out / 'MuyuAudioOutput.cpp', audio_out / 'PianoAudioDevice.cpp'],
-        [audio_out, INCLUDE],
-        ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=audio_out / 'MuyuAudioOutput.json',
-    )
+    if selected is None or 'MuyuAudioOutput' in selected:
+        compile_driver(
+            'MuyuAudioOutput',
+            [audio_out / 'MuyuAudioOutput.cpp', audio_out / 'PianoAudioDevice.cpp'],
+            [audio_out, INCLUDE],
+            ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+            descriptor=audio_out / 'MuyuAudioOutput.json',
+        )
 
 
 def power_driver():
@@ -638,71 +642,121 @@ def power_driver():
     )
 
 
-def usb_host_drivers():
+def usb_host_drivers(selected=None):
     board = PROJECT / 'boards/muyu/board.toml'
     host = DRIVERS / 'soc/usb/host'
     (INCLUDE / 'ErhaiUsbHostBoard.h').unlink(missing_ok=True)
     run(sys.executable, host / 'board-header.py', board, INCLUDE / 'MuyuUsbHostBoard.h')
     dwc = host / 'PianoDwc3'
-    compile_driver(
-        'PianoDwc3', [dwc / 'PianoDwc3.cpp', dwc / 'PianoUsbNet.cpp'],
-        [dwc, host / 'PianoUsbHost', host / 'spmi', ADSP, INCLUDE],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=dwc / 'PianoDwc3.json',
-    )
-    compile_driver(
-        'PianoUsbHost', [host / 'PianoUsbHost/PianoUsbHost.cpp'],
-        [host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', ADSP, INCLUDE],
-        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=host / 'PianoUsbHost.json',
-        extra_flags=['-Wno-unused-variable'],
-    )
-    abi = host / 'tooling/k27/xhci-abi.py'
-    base = INPUTS / 'desktop_collection.bin'
-    out = OUTPUT / 'PianoXhciHost'
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(exist_ok=True)
-    obj = out / 'PianoXhciHost.o'
-    thunks = out / 'xhci-thunks.o'
-    run(sys.executable, abi, 'check-kc', base)
-    run(sys.executable, abi, 'header', '--out', out)
-    _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out, INCLUDE])
-    run(sys.executable, abi, 'thunks', obj, '--out', out)
-    run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
-        out / 'xhci-thunks.S', '-o', thunks)
-    run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
-    run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
-    (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
-    spec = json.loads((host / 'PianoXhciHost.json').read_text())
-    spec['objects'] = str(out / 'objects.json')
-    (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
-    shutil.copyfile(host / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
+    if selected is None or 'PianoDwc3' in selected:
+        compile_driver(
+            'PianoDwc3', [dwc / 'PianoDwc3.cpp', dwc / 'PianoUsbNet.cpp'],
+            [dwc, host / 'PianoUsbHost', host / 'spmi', ADSP, INCLUDE],
+            defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+            descriptor=dwc / 'PianoDwc3.json',
+        )
+    if selected is None or 'PianoUsbHost' in selected:
+        compile_driver(
+            'PianoUsbHost', [host / 'PianoUsbHost/PianoUsbHost.cpp'],
+            [host / 'PianoUsbHost', host / 'PianoDwc3', host / 'spmi', ADSP, INCLUDE],
+            defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+            descriptor=host / 'PianoUsbHost.json',
+            extra_flags=['-Wno-unused-variable'],
+        )
+    if selected is None or 'PianoXhciHost' in selected:
+        abi = host / 'tooling/k27/xhci-abi.py'
+        base = INPUTS / 'desktop_collection.bin'
+        out = OUTPUT / 'PianoXhciHost'
+        shutil.rmtree(out, ignore_errors=True)
+        out.mkdir(exist_ok=True)
+        obj = out / 'PianoXhciHost.o'
+        thunks = out / 'xhci-thunks.o'
+        run(sys.executable, abi, 'check-kc', base)
+        run(sys.executable, abi, 'header', '--out', out)
+        _compile_objects('PianoXhciHost', [host / 'PianoXhciHost/PianoXhciHost.cpp'], out, includes=[out, INCLUDE])
+        run(sys.executable, abi, 'thunks', obj, '--out', out)
+        run('/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang', '-target', 'arm64e-apple-ios', '-c',
+            out / 'xhci-thunks.S', '-o', thunks)
+        run(sys.executable, abi, 'check-object', obj, '--thunks', thunks)
+        run(sys.executable, abi, 'check-imports', base, '--objects', obj, thunks, '--descriptor', host / 'PianoXhciHost.json')
+        (out / 'objects.json').write_text(json.dumps([str(obj), str(thunks)]))
+        spec = json.loads((host / 'PianoXhciHost.json').read_text())
+        spec['objects'] = str(out / 'objects.json')
+        (OUTPUT / 'PianoXhciHost.json').write_text(json.dumps(spec, indent=2))
+    if selected is None or 'PianoUsbHostStackA2' in selected:
+        shutil.copyfile(host / 'tooling/k27/kext/PianoUsbHostStackA2.json', OUTPUT / 'PianoUsbHostStackA2.json')
 
 
-def mvp_group(persistent=False):
-    platform_standin()
-    storage_driver(persistent=persistent)
+def ramblock_driver():
     compile_driver('NativeRamBlock', [DRIVERS / 'common/ramblock/NativeRamBlock.cpp'],
                    [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk'], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'])
-    dpu_driver()
-    display_gop()
-    null_ethernet()
-    software_aes()
-    touch_driver()
-    input_driver()
-    backlight_driver()
-    policy_driver()
+
+
+def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     compile_driver('MuyuThermal', [thermal / 'MuyuThermal.cpp'], [INCLUDE],
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=thermal / 'MuyuThermal.json')
-    gpu_driver()
-    video_driver(persistent)
-    adsp_driver()
-    audio_drivers()
-    power_driver()
-    usb_host_drivers()
-    wifi_drivers()
-    bluetooth_driver()
+
+
+MVP_KEXTS = (
+    'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
+    'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch',
+    'PianoInput', 'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu',
+    'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
+    'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
+    'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
+)
+
+
+def parse_kext_filter(values):
+    if not values:
+        return None
+    selected = []
+    known = set(MVP_KEXTS)
+    for item in values:
+        for part in item.split(','):
+            name = part.strip()
+            if not name:
+                continue
+            if name not in known:
+                raise SystemExit(f'Unknown kext {name!r}; known: {", ".join(MVP_KEXTS)}')
+            if name not in selected:
+                selected.append(name)
+    return selected or None
+
+
+def mvp_group(persistent=False, kexts=None):
+    selected = None if not kexts else set(kexts)
+    builders = (
+        ('ARMPlatformStandIn', platform_standin),
+        ('NativeUfs', lambda: storage_driver(persistent=persistent)),
+        ('NativeRamBlock', ramblock_driver),
+        ('PianoDpu', dpu_driver),
+        ('NativeGopDisplay', display_gop),
+        ('PianoNullEthernet', null_ethernet),
+        ('SoftwareAES', software_aes),
+        ('MuyuTouch', touch_driver),
+        ('PianoInput', input_driver),
+        ('MuyuBacklight', backlight_driver),
+        ('PianoPolicy', policy_driver),
+        ('MuyuThermal', thermal_driver),
+        ('MuyuGpu', gpu_driver),
+        ('PianoVideo', lambda: video_driver(persistent)),
+        ('MuyuAdspCore', adsp_driver),
+    )
+    for name, fn in builders:
+        if selected is None or name in selected:
+            fn()
+    if selected is None or 'MuyuAudioBackend' in selected or 'MuyuAudioOutput' in selected:
+        audio_drivers(selected)
+    if selected is None or 'MuyuPower' in selected:
+        power_driver()
+    if selected is None or any(k in selected for k in ('PianoDwc3', 'PianoUsbHost', 'PianoXhciHost', 'PianoUsbHostStackA2')):
+        usb_host_drivers(selected)
+    if selected is None or 'PianoWifi' in selected or 'PianoWifiEthernet' in selected:
+        wifi_drivers(selected)
+    if selected is None or 'Sm8750Bluetooth' in selected:
+        bluetooth_driver()
 
 
 def main(argv=None):
@@ -713,7 +767,12 @@ def main(argv=None):
     mode.add_argument('--mvp-ro', action='store_true')
     mode.add_argument('--mvp-rw', action='store_true')
     parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k')
+    parser.add_argument('--kext', action='append', default=[],
+                        help='Only compile named MVP kext(s) (repeatable or comma-separated)')
     args = parser.parse_args(argv)
+    if args.kext and not (args.mvp_ro or args.mvp_rw):
+        parser.error('--kext requires --mvp-ro or --mvp-rw')
+    selected_kexts = parse_kext_filter(args.kext) if args.kext else None
     configure_profile(args.page_profile)
     if args.prepare_only:
         sdk_headers()
@@ -722,10 +781,16 @@ def main(argv=None):
         policy_driver()
     elif args.mvp_ro:
         sdk_headers()
-        mvp_group(persistent=False)
+        if selected_kexts:
+            mvp_group(persistent=False, kexts=selected_kexts)
+        else:
+            mvp_group(persistent=False)
     elif args.mvp_rw:
         sdk_headers()
-        mvp_group(persistent=True)
+        if selected_kexts:
+            mvp_group(persistent=True, kexts=selected_kexts)
+        else:
+            mvp_group(persistent=True)
 
 
 if __name__ == '__main__':
