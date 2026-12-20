@@ -26,13 +26,16 @@
 //     deadlines (phase kept across mid-period re-arms, missed ticks skipped without a burst, a fresh grid after a long stall).
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. gop_host.cpp -o /tmp/gop_host && /tmp/gop_host
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <random>
+#include <thread>
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
@@ -2576,6 +2579,309 @@ static void testFlipResultFatalContract()
   }
 }
 
+static void testSwapSyncAndHoldFenceCover()
+{
+  // 1. Admission-time SwapSyncTable capture isolates Frame N from Frame N+1's newer DisplayHold ticket
+  //    when program_hardware_gated() runs after Frame N+1 has already opened a new hold.
+  {
+    SwapSyncTable table;
+    const uint64_t tN = 1001;
+    const uint64_t tN1 = 1002;
+    table.record(1304104, tN, false, 0);
+    table.record(1304106, tN1, false, 0);
+
+    SwapSync syncN{};
+    CHECK(table.take(1304104, &syncN));
+    CHECK(syncN.holdWatermark == tN && !syncN.fenced);
+
+    // Single-use consumption: a second take for the same swapID fails cleanly.
+    SwapSync again{};
+    CHECK(!table.take(1304104, &again));
+
+    // Frame N+1 still consumes its own ticket tN1 intact.
+    SwapSync syncN1{};
+    CHECK(table.take(1304106, &syncN1));
+    CHECK(syncN1.holdWatermark == tN1 && !syncN1.fenced);
+  }
+
+  // 2. Admission-time fence capture isolates a non-hold Frame N when Frame N+1 later opens a hold.
+  {
+    SwapSyncTable table;
+    table.record(200, 0, true, 100);
+    table.record(201, 55, false, 0);
+
+    SwapSync syncN{};
+    CHECK(table.take(200, &syncN));
+    CHECK(syncN.holdWatermark == 0 && syncN.fenced && syncN.fence == 100);
+  }
+
+  // 3. Failed swap_submit cancels its recorded entry without disturbing a colliding newer swapID.
+  {
+    SwapSyncTable table;
+    table.record(17, 50, false, 0);
+    table.cancel(17);
+    SwapSync out{};
+    CHECK(!table.take(17, &out));
+
+    // Slot collision: swap 17 + 16 overwrote slot (17 & 15); cancel(17) must leave swap 33 intact.
+    table.record(17, 50, false, 0);
+    table.record(33, 60, false, 0);
+    table.cancel(17);
+    CHECK(!table.take(17, &out));
+    CHECK(table.take(33, &out) && out.holdWatermark == 60);
+
+    // swapID == 0 is ignored and reset() clears all entries.
+    table.record(0, 99, true, 77);
+    CHECK(!table.take(0, &out));
+    table.record(40, 0, true, 12);
+    table.reset();
+    CHECK(!table.take(40, &out));
+  }
+
+  // 4. Empty sync record (holdWatermark == 0 && !fenced) is ignored and never clobbers a colliding slot.
+  {
+    SwapSyncTable table;
+    table.record(416, 77, false, 0);
+    table.record(400, 0, false, 0);   // collides on (400 & 15) == (416 & 15) == 0
+    SwapSync out{};
+    CHECK(!table.take(400, &out));
+    CHECK(table.take(416, &out) && out.holdWatermark == 77);
+  }
+
+  // 5. HoldFenceCover handles merged older-held + newer-fenced jobs, ring-0 coverage, non-ring-0 isolation,
+  //    and timeout suppression.
+  {
+    Job older{};
+    older.kind = Job::kFull;
+    older.holdWatermark = 10;
+    older.fenced = false;
+    older.content = 1;
+
+    Job newer{};
+    newer.kind = Job::kFull;
+    newer.holdWatermark = 0;
+    newer.fenced = true;
+    newer.fence = 505;
+    newer.content = 2;
+
+    Slot slot;
+    Job displaced;
+    CHECK(offer(slot, older, &displaced) == Offer::Taken);
+    CHECK(offer(slot, newer, &displaced) == Offer::Merged);
+    CHECK(slot.job.holdWatermark == 10 && slot.job.fenced && slot.job.fence == 505);
+
+    // Ring-0 fence 500 < 505 -> still needs job.fence 505 when hold retired cleanly.
+    HoldFenceCover cover{};
+    cover.noteWaited(0, 500);
+    CHECK(cover.needsFence(slot.job, true));
+    CHECK(!cover.needsFence(slot.job, false));  // hold timeout suppresses waiting on job.fence
+
+    // Non-ring-0 fence (ring 1) >= 505 must NOT mark ring-0 job.fence 505 as covered.
+    HoldFenceCover otherRing{};
+    otherRing.noteWaited(1, 600);
+    CHECK(otherRing.needsFence(slot.job, true));
+
+    // Ring-0 fence >= 505 (including wraparound) covers job.fence 505.
+    HoldFenceCover covered{};
+    covered.noteWaited(0, 505);
+    CHECK(!covered.needsFence(slot.job, true));
+
+    // Abandoned hold (0 fences collected) still needs newer.fence 505.
+    HoldFenceCover abandoned{};
+    CHECK(abandoned.needsFence(slot.job, true));
+
+    // Older fenced (500) + newer held (ring-0 505): ring-0 505 covers 500.
+    Job oldFenced{};
+    oldFenced.kind = Job::kFull;
+    oldFenced.fenced = true;
+    oldFenced.fence = 500;
+    Job newHeld{};
+    newHeld.kind = Job::kFull;
+    newHeld.holdWatermark = 11;
+    const Job mergedOldFenced = mergeJobs(oldFenced, newHeld);
+    CHECK(mergedOldFenced.holdWatermark == 11 && mergedOldFenced.fenced && mergedOldFenced.fence == 500);
+    HoldFenceCover coverOld{};
+    coverOld.noteWaited(0, 505);
+    CHECK(!coverOld.needsFence(mergedOldFenced, true));
+  }
+}
+
+static void testSwapChainTimeline()
+{
+  using namespace gopswap;
+  constexpr uint64_t kVblank120HzNs = 8333333ULL;
+  const uint32_t skyLightOptions[] = {
+      kSwapWaitBufferReleased,
+      kSwapWaitCompleted,
+      kSwapWaitAllCompleted,
+      kSwapWaitForVblank,
+      kSwapWaitCompleted | kSwapWaitForVblank,
+      kSwapWaitAllCompleted | kSwapWaitForVblank,
+      kSwapWaitNonBlocking | kSwapWaitBufferReleased,
+      kSwapWaitNonBlocking | kSwapWaitCompleted,
+      kSwapWaitNonBlocking | kSwapWaitAllCompleted,
+      kSwapWaitNonBlocking | kSwapWaitForVblank,
+      kSwapWaitNonBlocking | kSwapWaitCompleted | kSwapWaitForVblank,
+  };
+
+  // 1. Triple-buffered 120 Hz ring: completed and older drawables never report Busy; active drawable blocks or returns Busy.
+  {
+    SwapChainTimeline tl;
+    uint64_t nowNs = 1000000000ULL;
+    for (uint32_t frame = 1; frame <= 1200; ++frame) {
+      tl.noteSubmit(frame);
+      for (uint32_t opt : skyLightOptions) {
+        const auto d = tl.evaluate(frame, opt, 0, tl.vblankCount, /*queueActive=*/true);
+        if (opt & kSwapWaitNonBlocking)
+          CHECK(d.verdict == WaitVerdict::NonBlockingBusy);
+        else {
+          CHECK(d.verdict == WaitVerdict::BlockForRetirement);
+          CHECK(d.waitBudgetNs == kMaxInFlightWaitNs);
+        }
+      }
+      if (tl.hasCompleted) {
+        for (uint32_t opt : skyLightOptions) {
+          const auto latestDone = tl.evaluate(tl.completedSwapID, opt, 0, tl.vblankCount, /*queueActive=*/true);
+          CHECK(latestDone.verdict == WaitVerdict::CompleteNow);
+        }
+      }
+      nowNs += kVblank120HzNs;
+      tl.noteVblank(frame, nowNs);
+      if (frame >= 2) {
+        tl.noteComplete(frame - 1, nowNs);
+        CHECK(tl.lastVblankTimestampNs == nowNs);
+        CHECK(tl.vblankCount == frame);
+      }
+    }
+    nowNs += kVblank120HzNs;
+    tl.noteVblank(1201, nowNs);
+    tl.noteComplete(1200, nowNs);
+    for (uint32_t opt : skyLightOptions)
+      CHECK(tl.evaluate(1200, opt, 0, tl.vblankCount - 1, /*queueActive=*/false).verdict == WaitVerdict::CompleteNow);
+  }
+
+  // 2. Wraparound UINT32_MAX -> 1 and failed swap_submit rollback.
+  {
+    SwapChainTimeline tl;
+    const uint32_t seq[] = {0xfffffffdu, 0xfffffffeu, 0xffffffffu, 1u, 2u, 3u};
+    uint64_t ts = 1000ULL;
+    for (size_t i = 0; i < 6; ++i) {
+      const uint32_t prev = tl.submittedSwapID;
+      const bool prevHas = tl.hasSubmitted;
+      tl.noteSubmit(seq[i]);
+      if (seq[i] == 2u) {
+        tl.rollbackSubmit(2u, prev, prevHas);
+        CHECK(tl.submittedSwapID == 1u);
+        continue;
+      }
+      ts += kVblank120HzNs;
+      tl.noteComplete(seq[i], ts);
+      CHECK(tl.evaluate(seq[i], kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    }
+    CHECK(tl.evaluate(1u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(3u, kSwapWaitNonBlocking | kSwapWaitForVblank, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+  }
+
+  // 3. abort_swap_gated reconciliation (out-of-order interior, head, and drained queue).
+  {
+    SwapChainTimeline tl;
+    tl.noteSubmit(10u);
+    tl.noteComplete(10u, 10000ULL);
+    tl.noteSubmit(11u);
+    tl.noteSubmit(12u);
+    tl.noteSubmit(13u);
+
+    tl.onAbortSwap(12u, /*queueStillActive=*/true);
+    CHECK(tl.evaluate(12u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitCompleted, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+
+    tl.onAbortSwap(13u, /*queueStillActive=*/true);
+    CHECK(tl.evaluate(13u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+
+    tl.onAbortSwap(11u, /*queueStillActive=*/false);
+    CHECK(tl.hasCompleted && tl.completedSwapID == tl.submittedSwapID);
+    CHECK(tl.evaluate(11u, kSwapWaitNonBlocking | kSwapWaitBufferReleased, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+    CHECK(tl.evaluate(0u, kSwapWaitNonBlocking | kSwapWaitAllCompleted, 0, 0, false).verdict == WaitVerdict::CompleteNow);
+  }
+
+  // 4. Power-state delegation, budget bounds (including maxWaitNs), and VBlank queries.
+  {
+    SwapChainTimeline tl;
+    tl.noteSubmit(10u);
+    tl.noteComplete(9u, 50000ULL);
+
+    for (uint32_t opt : {kSwapWaitPowerOn, kSwapWaitPowerOff,
+                         kSwapWaitNonBlocking | kSwapWaitPowerOn,
+                         kSwapWaitNonBlocking | kSwapWaitPowerOff}) {
+      CHECK(tl.evaluate(0u, opt, 5000, 0, true).verdict == WaitVerdict::DelegatePowerState);
+    }
+
+    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 5000, 0, true).waitBudgetNs == kMaxInFlightWaitNs);
+    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 7, 0, true).waitBudgetNs == 7000000ULL);
+    CHECK(tl.evaluate(10u, kSwapWaitCompleted, 0, 0, true, 50000000ULL).waitBudgetNs == 50000000ULL);
+
+    const uint64_t entryVbl = tl.vblankCount;
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 0, entryVbl, true).verdict == WaitVerdict::BlockForRetirement);
+    tl.noteVblank(1, 58333333ULL);
+    CHECK(tl.evaluate(0u, kSwapWaitForVblank, 0, entryVbl, false).verdict == WaitVerdict::CompleteNow);
+  }
+
+  // 5. Concurrent in-flight wakeup across threads.
+  {
+    SwapChainTimeline tl;
+    std::mutex lock;
+    std::condition_variable cv;
+    bool queueActive = true;
+
+    tl.noteVblank(100, 800000000ULL);
+    tl.noteComplete(40u, 800000000ULL);
+    tl.noteSubmit(41u);
+    tl.noteSubmit(42u);
+
+    bool wait41Done = false;
+    bool waitAllDone = false;
+    std::thread waiter1([&]() {
+      std::unique_lock<std::mutex> lk(lock);
+      const uint64_t entryVbl = tl.vblankCount;
+      while (tl.evaluate(41u, kSwapWaitCompleted | kSwapWaitForVblank, 0, entryVbl, queueActive).verdict ==
+             WaitVerdict::BlockForRetirement) {
+        cv.wait(lk);
+      }
+      wait41Done = true;
+    });
+    std::thread waiter2([&]() {
+      std::unique_lock<std::mutex> lk(lock);
+      const uint64_t entryVbl = tl.vblankCount;
+      while (tl.evaluate(0u, kSwapWaitAllCompleted, 0, entryVbl, queueActive).verdict ==
+             WaitVerdict::BlockForRetirement) {
+        cv.wait(lk);
+      }
+      waitAllDone = true;
+    });
+
+    {
+      std::lock_guard<std::mutex> g(lock);
+      tl.noteVblank(101, 808333333ULL);
+      tl.noteComplete(41u, 808333333ULL);
+    }
+    cv.notify_all();
+    waiter1.join();
+    CHECK(wait41Done);
+
+    {
+      std::lock_guard<std::mutex> g(lock);
+      tl.noteVblank(102, 816666666ULL);
+      tl.noteComplete(42u, 816666666ULL);
+      queueActive = false;
+    }
+    cv.notify_all();
+    waiter2.join();
+    CHECK(waitAllDone);
+  }
+}
+
 int main()
 {
     testPresentationContent();
@@ -2594,6 +2900,8 @@ int main()
     testFlipLayout();
     testHwCursorAndUbwcLayout();
     testPresentFeedbackTracker();
+    testSwapSyncAndHoldFenceCover();
+    testSwapChainTimeline();
   testLayerRoles();
   testOverlay();
   testCompose();
