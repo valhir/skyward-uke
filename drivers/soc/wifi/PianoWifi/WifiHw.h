@@ -27,6 +27,13 @@ void *operator new(size_t, void *) noexcept;
 
 namespace pianowifi {
 
+// Fixed PCIe / Wi-Fi SMMU & DMA page granule (4 KiB), distinct from CPU VM page size
+// (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
+constexpr uint32_t kWifiIommuGranule = 4096u;
+constexpr uint32_t kWifiIommuGranuleMask = kWifiIommuGranule - 1u;
+static_assert(kWifiIommuGranule == 4096u && kWifiIommuGranuleMask == 4095u,
+              "PianoWifi SMMU/DMA granule must remain 4 KiB");
+
 // A value reset in place. `x = T{}` builds the fresh T on the stack first and copies it over: with Link (the scan list,
 // about 12 KiB) and HttRx (the buffers' address arrays) inlined into level 6, the ladder's 16 KiB kernel stack
 // overflowed as level 6 began (boots 10c, 10d and 10d-ctl, 2026-11-14: "Invalid kernel stack pointer (probable overflow)" in
@@ -1204,6 +1211,8 @@ constexpr uint32_t kDpWbmSwCookieCfg3Bit = 1u << 17;                            
 constexpr uint32_t kDpWbmCookieGlobalEn = 1u << 8,
                    kDpWbm2SwCcEnable = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 7);   // 0xba (+bit8 = 0x1ba)
 constexpr uint32_t kDpSptPageBytes = 4096u, kDpSptAlignShift = 12u, kDpSptPages = 128u;
+static_assert(kDpSptPageBytes == kWifiIommuGranule && (1u << kDpSptAlignShift) == kDpSptPageBytes,
+              "Wi-Fi DP SPT page geometry must match 4 KiB device granule");
 // This host's SPT slots do not hold addresses: slot i (page i / 512, slot i % 512) holds kDpSptVaTag << 32 | i, so a converted
 // entry names its cookie and nothing else. Stock's 0x3b9238 lsr x2,x11,#12 writes each page's address >> 12 into CMEM.
 constexpr uint32_t kDpSptEntriesPerPage = kDpSptPageBytes / 8, kDpSptVaTag = 0x50495746u;

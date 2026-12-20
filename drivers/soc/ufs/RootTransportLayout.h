@@ -10,7 +10,10 @@
 // another). A list page mapped write-combined (not cached, as Linux's coherent DMA memory on this stream) lets slot s use entry s, so
 // all 32 entries serve; region B then holds slots kRegionSlots..kSlots-1 with descriptors first and data after.
 enum : uint32_t {
-  kUcdOffset = 4096,
+  // Fixed UFS host DMA descriptor / region alignment granule (4 KiB), independent of CPU VM page size.
+  kDmaGranule = 4096,
+  kDmaGranuleMask = kDmaGranule - 1,
+  kUcdOffset = kDmaGranule,
   kRspOffset = 512,
   kPrdtOffset = 1024,
   kDataOffset = 12288,
@@ -19,13 +22,14 @@ enum : uint32_t {
   kRegionSlots = 16,
   kUcdStride = 5120,   // 1024-byte header/rsp + 256 x 16-byte PRDs (1 MiB of scattered 4 KiB pages per command)
   kExtraUcdOffset = kDataOffset + kDataMax,
-  kExtraDataOffset = (kExtraUcdOffset + (kRegionSlots - 1) * kUcdStride + 4095) & ~4095U,
+  kExtraDataOffset = (kExtraUcdOffset + (kRegionSlots - 1) * kUcdStride + kDmaGranuleMask) & ~kDmaGranuleMask,
   kDmaBytes = kExtraDataOffset + (kRegionSlots - 1) * kDataMax,
   kDmaBytesOneSlot = kDataOffset + kDataMax,
   kDmaBytesEightSlots = kExtraDataOffset + 7 * kDataMax,
-  kRegionBDataOffset = (kRegionSlots * kUcdStride + 4095) & ~4095U,
+  kRegionBDataOffset = (kRegionSlots * kUcdStride + kDmaGranuleMask) & ~kDmaGranuleMask,
   kRegionBBytes = kRegionBDataOffset + kRegionSlots * kDataMax,
 };
+static_assert (kDmaGranule == 4096 && kDmaGranuleMask == 4095, "UFS DMA granule must remain 4 KiB");
 // Region A offsets of slot s < kRegionSlots.
 static constexpr uint32_t ufsSlotUcdOffset (unsigned slot) { return slot ? kExtraUcdOffset + (slot - 1) * kUcdStride : kUcdOffset; }
 static constexpr uint32_t ufsSlotDataOffset (unsigned slot) { return slot ? kExtraDataOffset + (slot - 1) * kDataMax : kDataOffset; }
@@ -41,7 +45,7 @@ static_assert (!ufsRangeFitsRead10 (0, 0) && ufsRangeFitsRead10 (0xffffffffULL, 
                ufsRangeFitsRead10 (0, 0x100000000ULL) && !ufsRangeFitsRead10 (0, 0x100000001ULL),
                "READ(10) LBA/length bounds");
 static_assert (kUcdOffset + kUcdStride <= kDataOffset, "slot 0 descriptor overlaps slot 0 data");
-static_assert ((kUcdStride & 127) == 0 && (kDataOffset & 4095) == 0 && (kRegionBDataOffset & 4095) == 0,
-               "UCD and data region alignments");
+static_assert ((kUcdStride & 127) == 0 && (kDataOffset & kDmaGranuleMask) == 0 && (kRegionBDataOffset & kDmaGranuleMask) == 0,
+               "UFS UCD and data region alignments");
 static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kUcdStride <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");

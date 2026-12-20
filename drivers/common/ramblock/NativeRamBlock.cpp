@@ -94,6 +94,14 @@ volatile uint64_t native_data_persist_unmap_calls = 0, native_data_persist_unmap
 // that stops names the step it stopped in and how long the steps before it took. Without the argument nothing is printed and the
 // set-up is unchanged (the same I/O in the same order; the trace only observes it).
 namespace {
+// Fixed RAM block / direct DMA transfer page granule (4 KiB), distinct from CPU VM page size
+// (kept pinned at 4 KiB until TGran16 probing and dual-granule volatile accounting land).
+constexpr uint32_t kRamBlockGranule = 4096u;
+constexpr uint32_t kRamBlockGranuleMask = kRamBlockGranule - 1u;
+static_assert(kRamBlockGranule == 4096u && kRamBlockGranuleMask == 4095u,
+              "NativeRamBlock DMA/block granule must remain 4 KiB");
+static_assert(kRamBlockGranule == persist::kBlock,
+              "NativeRamBlock granule must match persist::kBlock");
 bool gStoreTrace;
 uint64_t gStoreTraceStart;
 __attribute__((format(printf, 1, 2))) void storeTrace(const char *format, ...)
@@ -295,12 +303,12 @@ class NativeRamBlock : public IOBlockStorageDevice {
         kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
         static_cast<IOOptionBits>(kIOMemoryMapperNone),
-        kDirectStageMaxPages * persist::kBlock, 4096);
+        kDirectStageMaxPages * persist::kBlock, kRamBlockGranule);
       if (md) {
         uint8_t *va = static_cast<uint8_t *>(md->getBytesNoCopy());
         IOByteCount contiguous = 0;
         const uint64_t pa = md->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
-        if (va && pa && !(pa & 4095) && !(reinterpret_cast<uintptr_t>(va) & 4095) &&
+        if (va && pa && !(pa & kRamBlockGranuleMask) && !(reinterpret_cast<uintptr_t>(va) & kRamBlockGranuleMask) &&
             contiguous >= kDirectStageMaxPages * persist::kBlock) {
           st.buf = va;
           st.pages = kDirectStageMaxPages;
@@ -312,7 +320,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
         }
         md->release();
       }
-      if (uint8_t *va = static_cast<uint8_t *>(IOMallocAligned(kDirectStageFallbackPages * persist::kBlock, 4096))) {
+      if (uint8_t *va = static_cast<uint8_t *>(IOMallocAligned(kDirectStageFallbackPages * persist::kBlock, kRamBlockGranule))) {
         st.buf = va;
         st.pages = kDirectStageFallbackPages;
         st.aligned = true;
@@ -487,9 +495,9 @@ class NativeRamBlock : public IOBlockStorageDevice {
     if (!direct || !directConcurrent || !gate) return kDirectTryFallback;
     const uint64_t offset = block * 512;
     const uint64_t bytes = count * 512;
-    if (((offset | bytes) & 4095ULL) != 0) return kDirectTryFallback;
-    const uint64_t firstPage = offset / 4096;
-    const uint64_t totalPages64 = bytes / 4096;
+    if (((offset | bytes) & uint64_t(kRamBlockGranuleMask)) != 0) return kDirectTryFallback;
+    const uint64_t firstPage = offset / kRamBlockGranule;
+    const uint64_t totalPages64 = bytes / kRamBlockGranule;
     if (!totalPages64 || totalPages64 > static_cast<uint64_t>(kDirectMaxBatchCmds) * kDirectStageMaxPages) {
       return kDirectTryFallback;
     }

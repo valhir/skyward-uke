@@ -602,16 +602,16 @@ static bool hostRetryable (IOReturn status, uint32_t scsi, unsigned attempt)
 // than kMaxPrds entries): the caller then uses the slot's data area.
 static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
 {
-  if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & 4095) || !bytes || (bytes & 4095) || bytes > kXferMax) return 0;
+  if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & kUfsDmaGranuleMask) || !bytes || (bytes & kUfsDmaGranuleMask) || bytes > kXferMax) return 0;
   unsigned count = 0;
-  for (uint64_t at = 0; at < bytes; at += 4096) {
+  for (uint64_t at = 0; at < bytes; at += kUfsDmaGranule) {
     const uint64_t address = hostDmaAddress (static_cast<const uint8_t *> (buffer) + at);
-    if (!address || (address & 4095)) return 0;
-    if (count && prd[count - 1].addr + prd[count - 1].bytes == address && prd[count - 1].bytes + 4096 <= kPrdMax) {
-      prd[count - 1].bytes += 4096;
+    if (!address || (address & kUfsDmaGranuleMask)) return 0;
+    if (count && prd[count - 1].addr + prd[count - 1].bytes == address && prd[count - 1].bytes + kUfsDmaGranule <= kPrdMax) {
+      prd[count - 1].bytes += kUfsDmaGranule;
     } else {
       if (count == kMaxPrds) return 0;
-      prd[count].addr = address; prd[count].bytes = 4096; ++count;
+      prd[count].addr = address; prd[count].bytes = kUfsDmaGranule; ++count;
     }
   }
   return count;
@@ -678,16 +678,16 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
 template <class Segments>
 static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint64_t bytes, UfsPrd *prd, uint64_t limit)
 {
-  if (!bytes || (bytes & 4095) || bytes > kXferMax) return 0;
+  if (!bytes || (bytes & kUfsDmaGranuleMask) || bytes > kXferMax) return 0;
   unsigned count = 0;
   uint64_t prevAddr = 0;
   uint32_t prevBytes = 0;
   for (uint64_t at = 0; at < bytes;) {
     uint64_t length = 0;
     const uint64_t address = segments (offset + at, &length);
-    if (!address || (address & 4095) || length < 4096) return 0;
+    if (!address || (address & kUfsDmaGranuleMask) || length < kUfsDmaGranule) return 0;
     if (length > bytes - at) length = bytes - at;
-    if ((length & 4095) || address >= limit || limit - address < length) return 0;
+    if ((length & kUfsDmaGranuleMask) || address >= limit || limit - address < length) return 0;
     for (uint64_t done = 0; done < length;) {
       const uint64_t piece = length - done;
       if (count && prevAddr + prevBytes == address + done && prevBytes < kPrdMax) {

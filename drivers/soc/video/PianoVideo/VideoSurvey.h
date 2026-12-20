@@ -274,7 +274,7 @@ SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
   if (r.groups > 128) r.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally
   r.banks = r.idr1 & 0xffu;
   r.pages = 1u << (((r.idr1 >> 28) & 7u) + 1);
-  if ((r.idr1 >> 31) || !r.groups || !r.banks || r.banks > 128 || r.pages > 128 || uint64_t(r.pages + r.banks) * 4096 > kSmmuBytes) {
+  if ((r.idr1 >> 31) || !r.groups || !r.banks || r.banks > 128 || r.pages > 128 || uint64_t(r.pages + r.banks) * kVideoIommuGranule > kSmmuBytes) {
     r.error = "unsupported SMMU geometry (64 KiB pages or out of the 1 MiB window)";
     return r;
   }
@@ -303,7 +303,7 @@ SmmuSurvey surveySmmu(unsigned level, Read rd)   // rd(offset from kSmmu)
     e.bank.cbar = ld(0x1000 + 4 * bank);
     e.bank.cba2r = ld(0x1800 + 4 * bank);
     if (level < 2) continue;
-    const uint32_t cb = (r.pages + bank) * 4096;
+    const uint32_t cb = (r.pages + bank) * kVideoIommuGranule;
     e.bank.sctlr = ld(cb + 0x00);
     e.bank.tcr2 = ld(cb + 0x10);
     e.bank.ttbr0lo = ld(cb + 0x20);

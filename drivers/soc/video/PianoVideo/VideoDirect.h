@@ -73,7 +73,7 @@ inline bool checkEligible(const Requirements &req, const SurfaceDesc &surf, Reje
     reason = RejectReason::BadAddrFormat;
     return false;
   }
-  if ((surf.plane[0].offset & 4095ull) != 0ull) {
+  if ((surf.plane[0].offset & kVideoIommuGranuleMask) != 0ull) {
     reason = RejectReason::OffsetNotAligned4K;
     return false;
   }
@@ -105,18 +105,18 @@ template <class CleanFn>
 inline void cleanL3Range(vsmmu::Tables &t, uint32_t iovaBase, unsigned pageCount, CleanFn clean)
 {
   if (!t.cpu || !pageCount) return;
-  clean(t.cpu, 4096u); // L1
+  clean(t.cpu, kVideoIommuGranule); // L1
   const uint64_t firstL2 = uint64_t(iovaBase) >> 21;
-  const uint64_t lastL2 = (uint64_t(iovaBase) + uint64_t(pageCount - 1u) * 4096ull) >> 21;
+  const uint64_t lastL2 = (uint64_t(iovaBase) + uint64_t(pageCount - 1u) * kVideoIommuGranule) >> 21;
   for (uint64_t idx = firstL2; idx <= lastL2; ++idx) {
     const unsigned l1i = unsigned(idx >> 9);
     const unsigned l2i = unsigned(idx & 511u);
     if (l1i > 3u || (t.cpu[l1i] & 3u) != vsmmu::kDescTable) continue;
     const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
     if (l2Idx < 0) continue;
-    clean(t.cpu + unsigned(l2Idx) * 512u, 4096u);
+    clean(t.cpu + unsigned(l2Idx) * 512u, kVideoIommuGranule);
     const int l3Idx = vsmmu::findTablePage(t, t.cpu[unsigned(l2Idx) * 512u + l2i]);
-    if (l3Idx >= 0) clean(t.cpu + unsigned(l3Idx) * 512u, 4096u);
+    if (l3Idx >= 0) clean(t.cpu + unsigned(l3Idx) * 512u, kVideoIommuGranule);
   }
 }
 

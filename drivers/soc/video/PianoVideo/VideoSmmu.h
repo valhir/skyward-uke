@@ -46,6 +46,7 @@ constexpr uint32_t ttbrHi(uint64_t pa, unsigned asid) { return uint32_t(pa >> 32
 constexpr uint32_t kCbarStage1 = 1u << 16 | 0xfu << 12 | 3u << 8;   // stage 1, stage 2 bypass; MemAttr WB, BPSHCFG NSH (Linux)
 constexpr uint32_t kCba2rVa64 = 1;
 constexpr uint32_t kTcrVideo = 32u | 1u << 23;                      // T0SZ 32, IRGN0/ORGN0/SH0 0 (non-cacheable walks), TG0 4 KiB, EPD1
+static_assert((kTcrVideo & (3u << 14)) == 0u, "PianoVideo SMMU TCR TG0 must select 4 KiB granule");
 constexpr uint32_t tcr2For(unsigned pasize) { return uint32_t(pasize) | 7u << 15; }
 constexpr uint32_t kMair0Video = 0x000000ffu;   // attribute 0: Normal, inner and outer WB-RWA (SM8635 dma-coherent)
 constexpr uint32_t kFsrFaults = 0xc00001feu, kFsrSs = 1u << 30;
@@ -63,7 +64,7 @@ struct Plan {
   uint32_t smrFound[2] = {}, s2crFound[2] = {}, sctlrFound = 0, cbarFound = 0, cba2rFound = 0;
   uint32_t bankFound[9] = {};
   const char *error = nullptr;
-  uint32_t cb() const { return (pages + bank) * 4096; }
+  uint32_t cb() const { return (pages + bank) * kVideoIommuGranule; }
 };
 
 inline bool covers(uint32_t smr, uint16_t sid)
@@ -92,7 +93,7 @@ Plan plan(Read rd)
   if (p.groups > 128) p.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally
   p.banks = p.idr1 & 0xffu;
   p.pages = 1u << (((p.idr1 >> 28) & 7u) + 1);
-  if ((p.idr1 >> 31) || p.groups < 2 || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * 4096 > kSmmuBytes) {
+  if ((p.idr1 >> 31) || p.groups < 2 || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * kVideoIommuGranule > kSmmuBytes) {
     p.error = "unsupported SMMU geometry (64 KiB pages or out of the 1 MiB window)";
     return p;
   }
@@ -128,7 +129,7 @@ Plan plan(Read rd)
   }
   for (unsigned b = p.banks - 1; b-- > 0;) {   // banks - 2 down to 0
     if ((used[b / 32] >> (b % 32)) & 1u) continue;
-    if (rd((p.pages + b) * 4096 + kSctlr) & kSctlrM) continue;   // translation on: someone's
+    if (rd((p.pages + b) * kVideoIommuGranule + kSctlr) & kSctlrM) continue;   // translation on: someone's
     p.bank = b;
     break;
   }
@@ -150,7 +151,7 @@ Plan plan(Read rd)
 
 // --------------------------------------------------------------------------------------------------------------- the table
 // Four 4 KiB pages, physically contiguous: L1, L2, then two L3 tables covering [kIovaBase, kIovaBase + 4 MiB).
-constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / 4096, kUcPages = kUcBytes / 4096;
+constexpr unsigned kTablePages = 4, kWindowPages = kUcRegionBytes / kVideoIommuGranule, kUcPages = kUcBytes / kVideoIommuGranule;
 constexpr uint32_t kNonCpIovaBase = 0x26000000u;
 constexpr uint32_t kZcIovaBase = 0xb2000000u, kZcSlotStride = 32u * 1024u * 1024u;
 constexpr unsigned kZcSlots = 16u, kZcTablePages = 260u;
@@ -182,7 +183,7 @@ struct Tables {
   uint64_t pa = 0;           // of page 0; 4 KiB aligned
   unsigned pageCount = kTablePages;
   const uint64_t *pagePas = nullptr; // optional per-page physical addresses when table pages are non-contiguous
-  uint64_t pagePa(unsigned i) const { return pagePas ? pagePas[i] : (pa + uint64_t(i) * 4096ull); }
+  uint64_t pagePa(unsigned i) const { return pagePas ? pagePas[i] : (pa + uint64_t(i) * kVideoIommuGranule); }
 };
 // pages: the UC region's kUcPages physical 4 KiB pages; scratch: a zeroed 4 KiB page for the rest of the window. False when a page
 // is not a 4 KiB-aligned page of XNU's RAM.
@@ -210,11 +211,11 @@ inline uint64_t walk(const Tables &t, uint32_t iova)
   auto at = [&](uint64_t pa) -> uint64_t {
     if (pa & 7) return 0;
     if (!t.pagePas) {
-      if (pa < t.pa || pa >= t.pa + uint64_t(t.pageCount) * 4096ull) return 0;
+      if (pa < t.pa || pa >= t.pa + uint64_t(t.pageCount) * kVideoIommuGranule) return 0;
       return t.cpu[(pa - t.pa) / 8];
     }
-    const uint64_t page = pa & ~4095ull;
-    const unsigned off = unsigned(pa & 4095u);
+    const uint64_t page = pa & ~uint64_t(kVideoIommuGranuleMask);
+    const unsigned off = unsigned(pa & kVideoIommuGranuleMask);
     for (unsigned i = 0; i < t.pageCount; ++i)
       if (t.pagePas[i] == page) return t.cpu[i * 512u + (off / 8u)];
     return 0;
@@ -223,17 +224,17 @@ inline uint64_t walk(const Tables &t, uint32_t iova)
   if ((d & 3) != kDescTable) return 0;
   d = at((d & kOutMask) + 8 * ((iova >> 21) & 511u));
   if ((d & 3) != kDescTable) return 0;
-  d = at((d & kOutMask) + 8 * ((iova >> 12) & 511u));
+  d = at((d & kOutMask) + 8 * ((iova >> kVideoIommuGranuleShift) & 511u));
   if ((d & 3) != kDescPage || !(d & kAf)) return 0;
-  return (d & kOutMask) | (iova & 0xfff);
+  return (d & kOutMask) | (iova & kVideoIommuGranuleMask);
 }
 
 inline int findTablePage(const Tables &t, uint64_t pa)
 {
   const uint64_t target = pa & kOutMask;
   if (!t.pagePas) {
-    if (target < t.pa || target >= t.pa + uint64_t(t.pageCount) * 4096ull || ((target - t.pa) & 4095ull)) return -1;
-    return int((target - t.pa) / 4096ull);
+    if (target < t.pa || target >= t.pa + uint64_t(t.pageCount) * kVideoIommuGranule || ((target - t.pa) & kVideoIommuGranuleMask)) return -1;
+    return int((target - t.pa) / kVideoIommuGranule);
   }
   for (unsigned i = 0; i < t.pageCount; ++i)
     if (t.pagePa(i) == target) return int(i);
@@ -243,7 +244,7 @@ inline int findTablePage(const Tables &t, uint64_t pa)
 inline bool mapRange(Tables &t, unsigned &nextPage, uint32_t iovaBase, const uint64_t *pages, unsigned pageCount, uint64_t scratch)
 {
   if (!t.cpu || !pages || !pageCount || (iovaBase & 0x1fffffu) != 0 || iovaBase < kZcIovaBase ||
-      uint64_t(iovaBase) + uint64_t(pageCount) * 4096ull > kIovaLimit || !isXnuDramPage(scratch))
+      uint64_t(iovaBase) + uint64_t(pageCount) * kVideoIommuGranule > kIovaLimit || !isXnuDramPage(scratch))
     return false;
   for (unsigned i = 0; i < pageCount; ++i)
     if (!isXnuDramPage(pages[i])) return false;
@@ -282,7 +283,7 @@ inline bool mapRange(Tables &t, unsigned &nextPage, uint32_t iovaBase, const uin
 inline bool unmapRange(Tables &t, uint32_t iovaBase, unsigned pageCount, uint64_t scratch)
 {
   if (!t.cpu || !pageCount || (iovaBase & 0x1fffffu) != 0 || iovaBase < kZcIovaBase ||
-      uint64_t(iovaBase) + uint64_t(pageCount) * 4096ull > kIovaLimit || !isXnuDramPage(scratch))
+      uint64_t(iovaBase) + uint64_t(pageCount) * kVideoIommuGranule > kIovaLimit || !isXnuDramPage(scratch))
     return false;
   const unsigned blocks = (pageCount + 511u) / 512u;
   for (unsigned blk = 0; blk < blocks; ++blk) {
@@ -306,18 +307,18 @@ inline bool unmapRange(Tables &t, uint32_t iovaBase, unsigned pageCount, uint64_
 // Touches strictly [iovaBase, iovaBase + pageCount * 4096) without disturbing neighboring guard pages.
 inline bool rewriteL3Leaves(Tables &t, unsigned &nextPage, uint32_t iovaBase, const uint64_t *pages, unsigned pageCount)
 {
-  const uint64_t end = uint64_t(iovaBase) + uint64_t(pageCount) * 4096ull;
+  const uint64_t end = uint64_t(iovaBase) + uint64_t(pageCount) * kVideoIommuGranule;
   const bool overlapsUc = (uint64_t(iovaBase) < uint64_t(kIovaBase) + 0x400000ull) && (end > uint64_t(kIovaBase));
-  if (!t.cpu || !pages || !pageCount || (iovaBase & 4095u) != 0 || iovaBase < kNonCpIovaBase || overlapsUc || end > kIovaLimit)
+  if (!t.cpu || !pages || !pageCount || (iovaBase & kVideoIommuGranuleMask) != 0 || iovaBase < kNonCpIovaBase || overlapsUc || end > kIovaLimit)
     return false;
   for (unsigned i = 0; i < pageCount; ++i)
     if (!isXnuDramPage(pages[i])) return false;
 
   for (unsigned i = 0; i < pageCount; ++i) {
-    const uint32_t iova = iovaBase + i * 4096u;
+    const uint32_t iova = iovaBase + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;
-    const unsigned l3i = (iova >> 12) & 511u;
+    const unsigned l3i = (iova >> kVideoIommuGranuleShift) & 511u;
     if (l1i > 3u) return false;
     if ((t.cpu[l1i] & 3u) != kDescTable) {
       if (nextPage >= t.pageCount) return false;
@@ -346,9 +347,9 @@ inline bool rewriteL3Leaves(Tables &t, unsigned &nextPage, uint32_t iovaBase, co
 inline bool restoreL3Leaves(Tables &t, uint32_t iovaBase, unsigned pageCount, const uint64_t *restorePages,
                             uint64_t fallbackPa = 0)
 {
-  const uint64_t end = uint64_t(iovaBase) + uint64_t(pageCount) * 4096ull;
+  const uint64_t end = uint64_t(iovaBase) + uint64_t(pageCount) * kVideoIommuGranule;
   const bool overlapsUc = (uint64_t(iovaBase) < uint64_t(kIovaBase) + 0x400000ull) && (end > uint64_t(kIovaBase));
-  if (!t.cpu || !pageCount || (iovaBase & 4095u) != 0 || iovaBase < kNonCpIovaBase || overlapsUc || end > kIovaLimit)
+  if (!t.cpu || !pageCount || (iovaBase & kVideoIommuGranuleMask) != 0 || iovaBase < kNonCpIovaBase || overlapsUc || end > kIovaLimit)
     return false;
   if (fallbackPa && !isXnuDramPage(fallbackPa)) return false;
   if (restorePages) {
@@ -356,10 +357,10 @@ inline bool restoreL3Leaves(Tables &t, uint32_t iovaBase, unsigned pageCount, co
       if (!isXnuDramPage(restorePages[i])) return false;
   }
   for (unsigned i = 0; i < pageCount; ++i) {
-    const uint32_t iova = iovaBase + i * 4096u;
+    const uint32_t iova = iovaBase + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;
-    const unsigned l3i = (iova >> 12) & 511u;
+    const unsigned l3i = (iova >> kVideoIommuGranuleShift) & 511u;
     if (l1i > 3u || (t.cpu[l1i] & 3u) != kDescTable) continue;
     const int l2Idx = findTablePage(t, t.cpu[l1i]);
     if (l2Idx < 0) return false;
@@ -441,7 +442,7 @@ const char *owners(const Plan &p, O &ops, uint64_t &stamp)
   }
   for (unsigned b = 0; b < p.banks; ++b) {
     if (b == p.bank) continue;
-    const uint64_t cb = kSmmu + (p.pages + b) * 4096;
+    const uint64_t cb = kSmmu + (p.pages + b) * kVideoIommuGranule;
     const uint32_t sctlr = ops.rd(cb + kSctlr);
     mix(sctlr);
     if (!(sctlr & kSctlrM)) continue;
@@ -471,7 +472,7 @@ template <class O>
 const char *apply(const Plan &p, uint64_t tablePa, O &ops, Routed &done)
 {
   if (p.error) return p.error;
-  if (!tablePa || (tablePa & 0xfff) || (tablePa + 4095) >> kPaBits[p.pasize])
+  if (!tablePa || (tablePa & kVideoIommuGranuleMask) || (tablePa + kVideoIommuGranuleMask) >> kPaBits[p.pasize])
     return "the table is not aligned or exceeds the output size";
   const char *conflict = available(p, ops);
   uint64_t before = 0, after = 0;

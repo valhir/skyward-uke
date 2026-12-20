@@ -174,7 +174,7 @@ class Firmware {
     uint64_t phys = 0;
     uint8_t *meta = hw.fwMetadata(st.metaBytes, &phys);
     MemFile f = {bytes, size};
-    if (!meta || !phys || (phys & 0xfff)) return fail(kStepFwMeta, kErrNoMemory);
+    if (!meta || !phys || (phys & kVideoIommuGranuleMask)) return fail(kStepFwMeta, kErrNoMemory);
     if (qcom_mdt_metadata(&st.mdt, pianoVideoMemRead, &f, meta, st.metaBytes)) return fail(kStepFwMeta, kErrFwImage);
     hw.cleanToPoc(meta, st.metaBytes);
     if (stopAt == kStepFwMeta) return fail(kStepFwMeta, kErrStopped);

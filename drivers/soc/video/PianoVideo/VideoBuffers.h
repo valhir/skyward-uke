@@ -16,7 +16,7 @@ constexpr uint32_t maxDimFor(Codec c) { return codecSupports8K(c) ? 7680u : 4096
 constexpr uint64_t maxAreaFor(Codec c) { return codecSupports8K(c) ? (138240ull * 256ull) : (4096ull * 2176ull); }
 
 constexpr uint32_t kArenaBase = kIovaBase + 0x400000u, kArenaBytes = 64 * 1024 * 1024, kMaxArenaBytes = 1280u * 1024u * 1024u;
-constexpr unsigned kArenaPages = kArenaBytes / 4096, kMaxArenaPages = kMaxArenaBytes / 4096, kMaxN = 64, kSlots = 141;
+constexpr unsigned kArenaPages = kArenaBytes / kVideoIommuGranule, kMaxArenaPages = kMaxArenaBytes / kVideoIommuGranule, kMaxN = 64, kSlots = 141;
 constexpr uint32_t kInputBytes = 7077888, kInputBytesVp9 = 14155776u, kRawBytes = 147456, kDpbBytes = 155648, kUvOffset = 98304;
 enum BufferType : uint32_t { Bitstream = 1, Raw = 2, Partial = 5, Dpb = 6, Bin = 7, Line = 8, Comv = 10, NonComv = 11, Persist = 12 };
 constexpr uint32_t scratchType[5] = {Bin, Comv, NonComv, Line, Partial};
@@ -351,7 +351,7 @@ struct Layout {
     arenaBytes = alignUp(bytes, 2u * 1024u * 1024u);
     if (!mixedOrder) mainBytes = arenaBytes;
     if (arenaBytes > apertureBytes) return false;
-    arenaPages = arenaBytes / 4096u;
+    arenaPages = arenaBytes / kVideoIommuGranule;
     const unsigned l3Count = arenaBytes / (2u * 1024u * 1024u);
     tablePages = 4u + l3Count + (l3Count > 510u ? 1u : 0u);
     return true;
@@ -368,7 +368,7 @@ struct Layout {
     if (needArena > apertureBytes) return false;
     if (needArena > arenaBytes) {
       arenaBytes = needArena;
-      arenaPages = arenaBytes / 4096u;
+      arenaPages = arenaBytes / kVideoIommuGranule;
       const unsigned l3Count = arenaBytes / (2u * 1024u * 1024u);
       tablePages = 4u + l3Count + (l3Count > 510u ? 1u : 0u);
     }
@@ -384,9 +384,9 @@ struct Layout {
   }
   bool mapped(unsigned page) const
   {
-    const uint32_t off = page * 4096;
+    const uint32_t off = page * kVideoIommuGranule;
     for (unsigned i = 0; i < used; ++i)
-      if (off >= buf[i].off && off - buf[i].off < ((buf[i].capacity + 4095) & ~4095u))
+      if (off >= buf[i].off && off - buf[i].off < ((buf[i].capacity + kVideoIommuGranuleMask) & ~kVideoIommuGranuleMask))
         return true;
     return false;
   }

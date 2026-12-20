@@ -12,7 +12,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
 {
   const unsigned l3Count = layout.arenaBytes / (2u * 1024u * 1024u);
   const unsigned needL2Hi = (l3Count > 510u) ? 1u : 0u;
-  if (!l3Count || t.pageCount < 4u + l3Count + needL2Hi || layout.arenaPages != layout.arenaBytes / 4096u)
+  if (!l3Count || t.pageCount < 4u + l3Count + needL2Hi || layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
     return false;
   uint64_t *l2 = t.cpu + 512;
   const unsigned loCount = needL2Hi ? 510u : l3Count;
@@ -33,7 +33,7 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
     t.cpu[4u * 512u + i] = vsmmu::pageDesc(pages[i]);
   }
   for (unsigned i = 0; i < layout.arenaPages; ++i)
-    if (vsmmu::walk(t, kArenaBase + 4096u * i) != (layout.mapped(i) ? pages[i] : 0))
+    if (vsmmu::walk(t, kArenaBase + kVideoIommuGranule * i) != (layout.mapped(i) ? pages[i] : 0))
       return false;
   return vsmmu::walk(t, kArenaBase + layout.arenaBytes) == 0;
 }
@@ -45,16 +45,16 @@ inline bool mapArenaSlice(vsmmu::Tables &t, unsigned &nextPage, const Layout &la
   if (!t.cpu || !pages || !layout.arenaBytes || (layout.baseIova & 0x1fffffu) != 0 ||
       layout.baseIova < kArenaBase ||
       uint64_t(layout.baseIova) + uint64_t(layout.arenaBytes) > uint64_t(kArenaBase) + uint64_t(kMaxArenaBytes) ||
-      layout.arenaPages != layout.arenaBytes / 4096u)
+      layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
     return false;
 
   for (unsigned i = 0; i < layout.arenaPages; ++i) {
     if (!layout.mapped(i)) continue;
     if (!isXnuDramPage(pages[i])) return false;
-    const uint32_t iova = layout.baseIova + i * 4096u;
+    const uint32_t iova = layout.baseIova + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;
-    const unsigned l3i = (iova >> 12) & 511u;
+    const unsigned l3i = (iova >> kVideoIommuGranuleShift) & 511u;
     if (l1i < 2u || l1i > 3u) return false;
     if ((t.cpu[l1i] & 3u) != vsmmu::kDescTable) {
       if (nextPage >= t.pageCount) return false;
@@ -78,7 +78,7 @@ inline bool mapArenaSlice(vsmmu::Tables &t, unsigned &nextPage, const Layout &la
   }
   for (unsigned i = 0; i < layout.arenaPages; ++i) {
     const uint64_t want = layout.mapped(i) ? pages[i] : 0ull;
-    if (vsmmu::walk(t, layout.baseIova + 4096u * i) != want) return false;
+    if (vsmmu::walk(t, layout.baseIova + kVideoIommuGranule * i) != want) return false;
   }
   return true;
 }
@@ -88,13 +88,13 @@ inline bool unmapArenaSlice(vsmmu::Tables &t, const Layout &layout)
   if (!t.cpu || !layout.arenaBytes || (layout.baseIova & 0x1fffffu) != 0 ||
       layout.baseIova < kArenaBase ||
       uint64_t(layout.baseIova) + uint64_t(layout.arenaBytes) > uint64_t(kArenaBase) + uint64_t(kMaxArenaBytes) ||
-      layout.arenaPages != layout.arenaBytes / 4096u)
+      layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
     return false;
   for (unsigned i = 0; i < layout.arenaPages; ++i) {
-    const uint32_t iova = layout.baseIova + i * 4096u;
+    const uint32_t iova = layout.baseIova + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;
-    const unsigned l3i = (iova >> 12) & 511u;
+    const unsigned l3i = (iova >> kVideoIommuGranuleShift) & 511u;
     if (l1i < 2u || l1i > 3u || (t.cpu[l1i] & 3u) != vsmmu::kDescTable) continue;
     const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
     if (l2Idx < 0) return false;

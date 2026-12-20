@@ -624,7 +624,7 @@ class Bringup {
     }
     if (dma.session && (!dma.arena || !session::buildArena(tables, layout, dma.arenaPages)))
       return smmuFail(kStepSmmuTables, kErrSmmu);
-    hw.cleanToPoc(tables.cpu, tables.pageCount * 4096);
+    hw.cleanToPoc(tables.cpu, tables.pageCount * kVideoIommuGranule);
     if (dma.session) {
       unsigned mapped = 0;
       for (unsigned i = 0; i < layout.arenaPages; ++i) mapped += layout.mapped(i);
@@ -635,14 +635,14 @@ class Bringup {
         const session::Buffer &b = layout.buf[i];
         hw.note("V4 mapping type %u index %u port %u capacity %u IOVA [%08x,%08x) PA-first %llx PA-last %llx",
                 b.type,b.index,b.port,b.capacity,b.iova(),b.iova()+b.capacity,
-                (unsigned long long)dma.arenaPages[b.off/4096],
-                (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/4096]);
+                (unsigned long long)dma.arenaPages[b.off/kVideoIommuGranule],
+                (unsigned long long)dma.arenaPages[(b.off+b.capacity-1)/kVideoIommuGranule]);
       }
     }
     for (unsigned i = 0; i < vsmmu::kWindowPages; ++i) {   // the self-check: every page of the window as the SMMU will walk it
       const uint64_t want = i < vsmmu::kUcPages ? dma.pages[i] : dma.scratch;
-      if (vsmmu::walk(tables, kIovaBase + 4096 * i + 0x10) != want + 0x10) {
-        hw.note("smmu: the table's walk of IOVA %#x does not give its page", kIovaBase + 4096 * i);
+      if (vsmmu::walk(tables, kIovaBase + kVideoIommuGranule * i + 0x10) != want + 0x10) {
+        hw.note("smmu: the table's walk of IOVA %#x does not give its page", kIovaBase + kVideoIommuGranule * i);
         return smmuFail(kStepSmmuTables, kErrSmmu);
       }
     }
@@ -651,7 +651,7 @@ class Bringup {
     hw.note("V3 memory: walk %u/%u ok UC physical first %#llx last %#llx table [%#llx,%#llx) scratch %#llx alias [%#x,%#x)",
             vsmmu::kWindowPages, vsmmu::kWindowPages, (unsigned long long)dma.pages[0],
             (unsigned long long)dma.pages[vsmmu::kUcPages - 1], (unsigned long long)tables.pa,
-            (unsigned long long)(tables.pa + vsmmu::kTablePages * 4096), (unsigned long long)dma.scratch,
+            (unsigned long long)(tables.pa + vsmmu::kTablePages * kVideoIommuGranule), (unsigned long long)dma.scratch,
             kIovaBase + kUcBytes, kIovaBase + kUcRegionBytes);
     if (opt.stop == kStepSmmuTables) return smmuFail(kStepSmmuTables, kErrStopped);
     hw.stage(kStepQueues, "the queue table, three queues and the SFR");

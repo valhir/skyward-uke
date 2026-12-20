@@ -540,7 +540,7 @@ inline bool mhiContextsPlan(MhiContexts &c, uint8_t *va, uint64_t bus, uint32_t 
     cursor = at[i] + c.eventBytes[i];
   }
   const uint32_t commandAt = alignedAt(bus, cursor, commandBytes);
-  if (!va || (bus & 4095u) || commandAt + commandBytes > bytes) return false;
+  if (!va || (bus & kWifiIommuGranuleMask) || commandAt + commandBytes > bytes) return false;
   for (unsigned i = 0; i < kMhiEventRings; ++i) {
     c.eventBus[i] = bus + at[i];
     c.eventVa[i] = va + at[i];

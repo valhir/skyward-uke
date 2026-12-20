@@ -13,6 +13,10 @@
 
 namespace pianowifi {
 
+// Standalone ARM SMMUv2 context-bank page granule (4 KiB), independent of CPU VM page size.
+constexpr uint32_t kWifiSmmuCbGranule = 4096u;
+static_assert(kWifiSmmuCbGranule == 4096u, "Wi-Fi SMMU context-bank granule must remain 4 KiB");
+
 struct SmmuPlan {
   unsigned groups = 0, banks = 0, pages = 0, slot = ~0u, bank = ~0u;
   bool reuse = false;      // the stream already has its own exact stream-match entry (slot)
@@ -31,7 +35,7 @@ SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd)
   if (p.groups > 128) p.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally
   p.banks = idr1 & 0xffu;
   p.pages = 1u << (((idr1 >> 28) & 7u) + 1);
-  if ((idr1 >> 31) || !p.groups || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * 4096 > windowBytes) {
+  if ((idr1 >> 31) || !p.groups || p.banks < 2 || p.banks > 128 || p.pages > 128 || uint64_t(p.pages + p.banks) * kWifiSmmuCbGranule > windowBytes) {
     p.error = "unsupported SMMU geometry";
     return p;
   }
@@ -61,7 +65,7 @@ SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd)
     if (type == 0) {
       const unsigned b = p.s2cr & 255u;
       if (b < p.banks) {
-        p.sctlr = rd((p.pages + b) * 4096);
+        p.sctlr = rd((p.pages + b) * kWifiSmmuCbGranule);
         p.cbar = rd(0x1000 + 4 * b);
         p.cba2r = rd(0x1800 + 4 * b);
         if (!(p.sctlr & 1u) && (p.cba2r & 1u)) { p.keep = true; p.bank = b; return p; }
@@ -73,7 +77,7 @@ SmmuPlan planSmmuStream(uint16_t stream, uint64_t windowBytes, Read rd)
   }
   for (unsigned b = p.banks - 1; b-- > 0;) {   // banks - 2 down to 0
     if ((used[b / 64] >> (b % 64)) & 1u) continue;
-    if (rd((p.pages + b) * 4096) & 1u) continue;   // translation enabled by someone
+    if (rd((p.pages + b) * kWifiSmmuCbGranule) & 1u) continue;   // translation enabled by someone
     p.bank = b;
     return p;
   }
@@ -87,7 +91,7 @@ const char *applySmmuStream(const SmmuPlan &p, uint16_t stream, Read rd, Write w
 {
   if (p.error) return p.error;
   if (p.keep) return nullptr;
-  const uint32_t cb = (p.pages + p.bank) * 4096;
+  const uint32_t cb = (p.pages + p.bank) * kWifiSmmuCbGranule;
   wr(cb, 0);                                // SCTLR: translation off
   wr(0x1800 + 4 * p.bank, 1);               // CBA2R: VA64
   wr(0x1000 + 4 * p.bank, 0x10000);         // CBAR: stage 1 context, stage 2 bypass

@@ -37,11 +37,11 @@ struct MixedArenaState {
     uint32_t cursor = baseIova;
     const uint64_t arenaLimit = uint64_t(session::kArenaBase) + uint64_t(session::kMaxArenaBytes);
     for (unsigned t = 0; t < kTierCount; ++t) {
-      const uint32_t aligned = session::alignUp(sizes[t], 4096u);
+      const uint32_t aligned = session::alignUp(sizes[t], kVideoIommuGranule);
       if (uint64_t(cursor) + aligned > arenaLimit) return false;
       tiers[t].iovaBase = cursor;
       tiers[t].bytes = aligned;
-      tiers[t].pageCount = aligned / 4096u;
+      tiers[t].pageCount = aligned / kVideoIommuGranule;
       cursor += aligned;
     }
     active = true;
@@ -56,7 +56,7 @@ struct MixedArenaState {
     const uint32_t need = bytes ? bytes : tiers[idx].bytes;
     if (wiredBytes + need > hardCapBytes) return false;
     tiers[idx].bytes = need;
-    tiers[idx].pageCount = session::alignUp(need, 4096u) / 4096u;
+    tiers[idx].pageCount = session::alignUp(need, kVideoIommuGranule) / kVideoIommuGranule;
     tiers[idx].wired = true;
     tiers[idx].released = false;
     wiredBytes += need;
@@ -90,14 +90,14 @@ struct MixedArenaState {
 inline bool unmapTierPages(vsmmu::Tables &t, uint32_t iovaBase, unsigned pageCount)
 {
   const uint64_t arenaLimit = uint64_t(session::kArenaBase) + uint64_t(session::kMaxArenaBytes);
-  if (!t.cpu || !pageCount || (iovaBase & 4095u) != 0 || iovaBase < session::kArenaBase ||
-      uint64_t(iovaBase) + uint64_t(pageCount) * 4096ull > arenaLimit)
+  if (!t.cpu || !pageCount || (iovaBase & kVideoIommuGranuleMask) != 0 || iovaBase < session::kArenaBase ||
+      uint64_t(iovaBase) + uint64_t(pageCount) * kVideoIommuGranule > arenaLimit)
     return false;
   for (unsigned i = 0; i < pageCount; ++i) {
-    const uint32_t iova = iovaBase + i * 4096u;
+    const uint32_t iova = iovaBase + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;
-    const unsigned l3i = (iova >> 12) & 511u;
+    const unsigned l3i = (iova >> kVideoIommuGranuleShift) & 511u;
     if ((t.cpu[l1i] & 3u) != vsmmu::kDescTable) continue;
     const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
     if (l2Idx < 0) return false;

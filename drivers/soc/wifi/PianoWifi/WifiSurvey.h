@@ -489,7 +489,7 @@ SmmuStreams surveySmmu(const uint16_t (&streams)[2], uint64_t windowBytes, Read 
   if (r.groups > 128) r.groups = 128;   // Qualcomm: groups above 128 do not behave architecturally (PianoDwc3 SmmuStream.h)
   r.banks = r.idr1 & 0xffu;
   r.pages = 1u << (((r.idr1 >> 28) & 7u) + 1);
-  if (!r.groups || !r.banks || r.banks > 128 || r.pages > 128 || uint64_t(r.pages + r.banks) * 4096 > windowBytes) {
+  if (!r.groups || !r.banks || r.banks > 128 || r.pages > 128 || uint64_t(r.pages + r.banks) * kWifiIommuGranule > windowBytes) {
     r.error = "unsupported SMMU geometry";
     return r;
   }
@@ -504,7 +504,7 @@ SmmuStreams surveySmmu(const uint16_t (&streams)[2], uint64_t windowBytes, Read 
       m.smr = smr;
       m.s2cr = rd(0xc00 + 4 * i);
       const unsigned type = (m.s2cr >> 16) & 3u, bank = m.s2cr & 0xffu;
-      if (type == 0 && bank < r.banks) m.sctlr = rd((r.pages + bank) * 4096);
+      if (type == 0 && bank < r.banks) m.sctlr = rd((r.pages + bank) * kWifiIommuGranule);
     }
   }
   return r;

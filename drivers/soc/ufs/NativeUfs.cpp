@@ -61,6 +61,13 @@ extern const uint8_t verified_root_key[];
 #include "SmmuTakeover.h"
 #include <Sm8750SmmuLock.h>
 
+// Fixed UFS DMA / SMMU device page granule (4 KiB), distinct from CPU VM page size
+// (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
+constexpr uint32_t kUfsDmaGranule = 4096u;
+constexpr uint32_t kUfsDmaGranuleMask = kUfsDmaGranule - 1u;
+static_assert (kUfsDmaGranule == 4096u && kUfsDmaGranuleMask == 4095u && kUfsDmaGranule == kUfsIommuGranule,
+               "UFS DMA/SMMU granule must remain 4 KiB");
+
 extern "C" {
 extern unsigned long gPhysBase, gPhysSize;
 int piano_cpuidle_latency_hold (uint32_t max_exit_us);
@@ -116,6 +123,7 @@ static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\t
 namespace {
 #include "RootTransportLayout.h"
 }
+static_assert (kUfsDmaGranule == kDmaGranule, "UFS transport DMA granule mismatch");
 class NativeUfsBlock;
 class NativeUfs : public IOService {
   OSDeclareDefaultStructors (NativeUfs)
@@ -231,12 +239,12 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
   if (!table) {
     table = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, kUfsIommuGranule);
   }
   uint64_t *entry = table ? static_cast<uint64_t *> (table->getBytesNoCopy ()) : nullptr;
   IOByteCount contiguous = 0;
   uint64_t tablePhys = table ? table->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone) : 0;
-  if (contiguous < 8192 || !entry || !tablePhys || (tablePhys & 4095)) {
+  if (contiguous < 8192 || !entry || !tablePhys || (tablePhys & kUfsDmaGranuleMask)) {
     panic ("NATIVE_UFS smmu: identity table allocation");
   }
   // Hardware 2026-10-23: a single level-1 page with T0SZ for the 36-bit IDR2.IAS faulted
@@ -246,7 +254,7 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
   // the 512 level-1 blocks. Block: AttrIndx 0 (write-back), AP=01, inner shareable, AF.
   constexpr uint64_t block = 0x741;
   for (unsigned index = 0; index < 512; index++) {
-    entry[index] = index ? ((uint64_t (index) << 30) | block) : ((tablePhys + 4096) | 3);
+    entry[index] = index ? ((uint64_t (index) << 30) | block) : ((tablePhys + kUfsIommuGranule) | 3);
     entry[512 + index] = (uint64_t (index) << 30) | block;
   }
   cacheClean (entry, 8192);
@@ -273,7 +281,7 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     }
     bank = plan.bank;
     index = plan.slot;
-    uintptr_t cb = smmu + (plan.pages + bank) * 4096;
+    uintptr_t cb = smmu + (plan.pages + bank) * kUfsIommuGranule;
     auto readGr = [smmu](unsigned offset) { return read32 (smmu, offset); };
     auto writeGr = [smmu](unsigned offset, uint32_t value) {
       write32 (smmu, offset, value);
@@ -307,7 +315,9 @@ static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &k
     put (0x24, static_cast<uint32_t> (tablePhys >> 32));
     put (0x28, 0);
     put (0x2c, 0);
-    uint32_t tcr = (64 - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);  // T0SZ, WB walks, IS, 4K, EPD1
+    constexpr uint32_t kUfsSmmuTcrFlags = (1U << 8) | (1U << 10) | (3U << 12) | (0U << 14) | (1U << 23);  // WB walks, IS, TG0=4K, EPD1
+    static_assert ((kUfsSmmuTcrFlags & (3U << 14)) == 0U, "UFS SMMU TCR TG0 must select 4 KiB granule");
+    uint32_t tcr = (64 - ias) | kUfsSmmuTcrFlags;  // T0SZ, WB walks, IS, 4K, EPD1
     put (0x30, tcr);
     put (0x34, 0);
     put (0x38, 0x0444ff);                                 // MAIR0: attr0 WB, attr1 NC, attr2 device
@@ -731,7 +741,7 @@ static void hostInterrupt (void *)
 static uint64_t hostDmaAddress (const void *va)
 {
   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
-  return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
+  return address && address < gDmaLimit && gDmaLimit - address >= kUfsDmaGranule ? address : 0;
 }
 // Direction-appropriate cache maintenance over physical PRD ranges: translates DRAM pages via the
 // kernel physical aperture (per 4 KiB page, never crossing a ptov_table boundary) with one final dsb sy,
@@ -749,9 +759,9 @@ static void hostDmaCachePhys (const UfsPrd *prd, unsigned prds, unsigned op)
     const uint32_t len = prd[i].bytes;
     bytes += len;
     if (physSize && basePa >= physBase && len <= physSize && basePa - physBase <= physSize - len) {
-      for (uint32_t off = 0; off < len; off += 4096) {
+      for (uint32_t off = 0; off < len; off += kUfsDmaGranule) {
         const vm_offset_t va = ml_static_ptovirt (static_cast<vm_offset_t> (basePa + off));
-        const uint32_t step = (len - off < 4096U) ? (len - off) : 4096U;
+        const uint32_t step = (len - off < kUfsDmaGranule) ? (len - off) : kUfsDmaGranule;
         uintptr_t addr = static_cast<uintptr_t> (va) & ~uintptr_t (63);
         const uintptr_t end = static_cast<uintptr_t> (va) + step;
         if (op == kDmaCacheClean) {
@@ -831,12 +841,12 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
 {
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, kUfsDmaGranule);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
   *phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-  if (!*virt || !*phys || (*phys & 4095) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
+  if (!*virt || !*phys || (*phys & kUfsDmaGranuleMask) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
     dma->release ();
     return nullptr;
   }
@@ -848,13 +858,13 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
   uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  IOBufferMemoryDescriptor *list = hostContiguous (kUfsDmaGranule, kIOMapWriteCombineCache, wide, &cached, &listPhys);
   if (!list) return;
   OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
   uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
   if (!listVirt) { list->release (); return; }
-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  cacheCivac (listVirt, 4096);
+  for (unsigned i = 0; i < kUfsDmaGranule; ++i) listVirt[i] = 0;
+  cacheCivac (listVirt, kUfsDmaGranule);
   const IOOptionBits listCache = map->getMapOptions () & kIOMapCacheMask;
   const bool listUncached = (listCache == kIOMapWriteCombineCache || listCache == kIOMapInhibitCache);
   gListDma = list; gListMap = map; gUtrlPhys = listPhys;
@@ -951,7 +961,7 @@ static bool hostBringUp (const char **why)
     IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone),
-      bytes, 4096);
+      bytes, kUfsDmaGranule);
     if (!dma) continue;
     uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
     IOByteCount contiguous = 0;
@@ -959,7 +969,7 @@ static bool hostBringUp (const char **why)
     IOLog ("NativeUfs: DMA virt=%p phys=%llx contiguous=%llx\n", virt, (unsigned long long) phys, (unsigned long long) contiguous);
     gRootDiagnostic.dma = phys;
     gRootDiagnostic.contiguous = contiguous;
-    if (!virt || !phys || (phys & 4095) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
+    if (!virt || !phys || (phys & kUfsDmaGranuleMask) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
       dma->release ();
       continue;
     }
@@ -985,7 +995,7 @@ static bool hostBringUp (const char **why)
   configureStorageStream (kUfsStream, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
-  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
+  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * kUfsIommuGranule;
   if (gRootDiagnosticEnabled) {
     gRootDiagnostic.gfsrBefore = read32 (gHost.smmu, 0x48);
     gRootDiagnostic.fsrBefore = read32 (gHost.cb, 0x58);
@@ -1820,13 +1830,13 @@ bool NativeUfsBlock::allocBounce (unsigned k)
   if (gBounceBytes > kDataMax) {
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), gBounceBytes, 4096);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), gBounceBytes, kUfsDmaGranule);
     if (md) {
       uint8_t *va = static_cast<uint8_t *> (md->getBytesNoCopy ());
       IOByteCount contiguous = 0;
       const uint64_t pa = md->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-      if (va && pa && !(pa & 4095) && !(reinterpret_cast<uintptr_t> (va) & 4095) && contiguous >= gBounceBytes &&
-          hostDmaAddress (va) == pa && hostDmaAddress (va + gBounceBytes - 4096) == pa + gBounceBytes - 4096) {
+      if (va && pa && !(pa & kUfsDmaGranuleMask) && !(reinterpret_cast<uintptr_t> (va) & kUfsDmaGranuleMask) && contiguous >= gBounceBytes &&
+          hostDmaAddress (va) == pa && hostDmaAddress (va + gBounceBytes - kUfsDmaGranule) == pa + gBounceBytes - kUfsDmaGranule) {
         bounces[k] = va;
         bounceBytes[k] = gBounceBytes;
         bounceMd[k] = md;
@@ -2561,12 +2571,12 @@ static void nvramLogThread (void *, wait_result_t)
     IOLog ("NativeUfs: nvram-log: mapPhys(0x%llx, 0x%llx) failed\n", pstoreBase, pstoreBytes);
     return;
   }
-  uint8_t *bounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, 4096));
+  uint8_t *bounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, kUfsDmaGranule));
   if (!bounce) {
     IOLog ("NativeUfs: nvram-log: bounce alloc failed\n");
     return;
   }
-  gLogPanicBounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, 4096));
+  gLogPanicBounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, kUfsDmaGranule));
   gLogRegionFirst = gAllowedLog.first;
   gLogRegionBlocks = totalBlocks;
   gLogPstoreBytes = pstoreBytes;
@@ -2788,7 +2798,7 @@ bool NativeUfs::start (IOService *provider)
     return false;
   }
   if (!gScratch) {
-    gScratch = static_cast<uint8_t *> (IOMallocAligned (kDataMax, 4096));
+    gScratch = static_cast<uint8_t *> (IOMallocAligned (kDataMax, kUfsDmaGranule));
     if (!gScratch) {
       gPowerJoin = -1;
       return false;

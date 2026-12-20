@@ -68,6 +68,7 @@ constexpr uint32_t kFsrFaults = 0xc00001feu;
 constexpr uint32_t kT0sz = 32;
 constexpr uint32_t kTcrIrgn0WbRwa = 1u << 8, kTcrOrgn0WbRwa = 1u << 10, kTcrSh0Ish = 3u << 12;
 constexpr uint32_t kTcrWindow = kT0sz | kTcrIrgn0WbRwa | kTcrOrgn0WbRwa | kTcrSh0Ish | (1u << 23);
+static_assert((kTcrWindow & (3u << 14)) == 0u, "Wi-Fi SMMU TCR TG0 must select 4 KiB granule");
 constexpr uint32_t kTcr2As16 = 1u << 4;
 constexpr uint32_t tcr2Window(unsigned pasize) { return uint32_t(pasize) | kTcr2As16 | (7u << 15); }   // output size, AS=1, SEP=7
 constexpr uint32_t kMair0Wb = 0x000000ffu;   // attribute 0: Normal, inner & outer WB-RWA (coherent PCIe0)
@@ -85,7 +86,7 @@ constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable;
 
 // ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space) and one level-2 page (512 blocks of 2 MiB) ----
 constexpr unsigned kTablePages = 2, kL1Entries = 4, kL2Entries = 512;
-constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096;
+constexpr uint64_t kTableBytes = uint64_t(kTablePages) * kWifiIommuGranule;
 
 struct Window {
   uint64_t tablePa = 0;        // the level-1 page (the level-2 page follows it)
@@ -99,7 +100,7 @@ struct Window {
 inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa, uint64_t arenaPa, uint32_t arenaBytes,
                         uint32_t base)
 {
-  if (!l1 || !l2 || (tablePa & 0xfffu) || (arenaPa & (kIovaBlockBytes - 1)) || (base & (kIovaBlockBytes - 1)) || !arenaBytes)
+  if (!l1 || !l2 || (tablePa & kWifiIommuGranuleMask) || (arenaPa & (kIovaBlockBytes - 1)) || (base & (kIovaBlockBytes - 1)) || !arenaBytes)
     return false;
   const uint32_t blocks = arenaBytes / kIovaBlockBytes;
   if (!blocks || arenaBytes % kIovaBlockBytes) return false;
@@ -108,7 +109,7 @@ inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa,
   if (gig >= kL1Entries || blocks > kL2Entries - first) return false;
   for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
   for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
-  l1[gig] = tableDesc(tablePa + 4096);
+  l1[gig] = tableDesc(tablePa + kWifiIommuGranule);
   for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(arenaPa + uint64_t(i) * kIovaBlockBytes);
   w.tablePa = tablePa;
   w.l1 = l1;
@@ -126,7 +127,7 @@ inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa,
 inline bool buildWindowBlocks(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa, const uint64_t *blockPas, uint32_t blocks,
                               uint32_t base)
 {
-  if (!l1 || !l2 || !blockPas || (tablePa & 0xfffu) || (base & (kIovaBlockBytes - 1)) || !blocks) return false;
+  if (!l1 || !l2 || !blockPas || (tablePa & kWifiIommuGranuleMask) || (base & (kIovaBlockBytes - 1)) || !blocks) return false;
   const uint32_t gig = base >> 30;
   const uint32_t first = (base >> 21) & (kL2Entries - 1u);
   if (gig >= kL1Entries || blocks > kL2Entries - first) return false;
@@ -135,7 +136,7 @@ inline bool buildWindowBlocks(Window &w, uint64_t *l1, uint64_t *l2, uint64_t ta
   }
   for (unsigned i = 0; i < kL1Entries; ++i) l1[i] = 0;
   for (unsigned i = 0; i < kL2Entries; ++i) l2[i] = 0;
-  l1[gig] = tableDesc(tablePa + 4096);
+  l1[gig] = tableDesc(tablePa + kWifiIommuGranule);
   for (uint32_t i = 0; i < blocks; ++i) l2[first + i] = blockDesc(blockPas[i]);
   w.tablePa = tablePa;
   w.l1 = l1;
@@ -189,7 +190,7 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
   p.banks = idr1 & 0xffu;
   p.pages = 1u << (((idr1 >> 28) & 7u) + 1);
   if ((idr1 >> 31) || !p.groups || p.banks < 2 || p.banks > 128 || p.pages > 128 ||
-      uint64_t(p.pages + p.banks) * 4096 > windowBytes) {
+      uint64_t(p.pages + p.banks) * kWifiIommuGranule > windowBytes) {
     p.error = "unsupported SMMU geometry";
     return p;
   }
@@ -237,9 +238,9 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
   const unsigned own = p.reuse && ((p.s2cr >> 16) & 3u) == 0 ? (p.s2cr & 255u) : ~0u;
   for (unsigned b = p.banks - 1; b-- > 0;) {
     if ((used[b / 64] >> (b % 64)) & 1u) continue;
-    if ((rd((p.pages + b) * 4096 + kCbSctlr) & kSctlrM) && b != own) continue;
+    if ((rd((p.pages + b) * kWifiIommuGranule + kCbSctlr) & kSctlrM) && b != own) continue;
     p.bank = b;
-    p.cb = (p.pages + b) * 4096;
+    p.cb = (p.pages + b) * kWifiIommuGranule;
     return p;
   }
   p.error = "no free context bank";
@@ -252,7 +253,7 @@ template <class Read, class Write, class Expired>
 inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired)
 {
   if (p.error) return p.error;
-  if (!tablePa || (tablePa & 0xfffu)) return "the table is not page aligned";
+  if (!tablePa || (tablePa & kWifiIommuGranuleMask)) return "the table is not page aligned";
   if ((tablePa + kTableBytes - 1) >> kPaBits[p.pasize]) return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed

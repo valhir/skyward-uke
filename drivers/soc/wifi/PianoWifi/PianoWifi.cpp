@@ -105,6 +105,8 @@
 #include "WifiProfile.h"
 #include "WifiRddm.h"
 #include "WifiSmmuWindow.h"
+static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
+              "Wi-Fi SMMU context-bank and IOVA granules must match");
 #include <Sm8750SmmuLock.h>
 #include "WifiSta.h"
 #include "WifiAssocSnapshot.h"
@@ -1944,12 +1946,12 @@ void dbiWr(uint32_t off, uint32_t v) { hwWrite(nullptr, kWinDbi, off, v, "root p
 void msiSink(const LinkState &link)
 {
   uint64_t bus = 0;
-  uint8_t *va = arenaAlloc(gArena, 4096, &bus);
+  uint8_t *va = arenaAlloc(gArena, kWifiIommuGranule, &bus);
   if (!va) {
     note("level 4: msi: no room for the sink page");
     return;
   }
-  for (uint32_t i = 0; i < 4096; i += 4) *reinterpret_cast<volatile uint32_t *>(va + i) = kMsiSinkFill;
+  for (uint32_t i = 0; i < kWifiIommuGranule; i += 4) *reinterpret_cast<volatile uint32_t *>(va + i) = kMsiSinkFill;
   dsb();
   gMsiSinkVa = va;
   gMsiSinkBus = bus;
@@ -1973,7 +1975,7 @@ void msiSinkReport(const char *when)
   if (!gMsiSinkVa) return;
   unsigned changed = 0, first = ~0u;
   uint32_t firstValue = 0;
-  for (uint32_t i = 0; i < 4096; i += 4) {
+  for (uint32_t i = 0; i < kWifiIommuGranule; i += 4) {
     const uint32_t v = *reinterpret_cast<volatile uint32_t *>(gMsiSinkVa + i);
     if (v == kMsiSinkFill) continue;
     if (!changed++) {
@@ -1997,11 +1999,11 @@ void msiSinkReport(const char *when)
            when, changed, first, firstValue);
   }
   // Only probe a separate cached alias when a distinct WC mapping was used and saw no MSI writes.
-  if (!changed && gDmaMap && gDmaBuffer && gMsiSinkBus >= gArena.bus && (gMsiSinkBus - gArena.bus) + 4096 <= gArena.bytes) {
+  if (!changed && gDmaMap && gDmaBuffer && gMsiSinkBus >= gArena.bus && (gMsiSinkBus - gArena.bus) + kWifiIommuGranule <= gArena.bytes) {
     const uint8_t *cached = static_cast<const uint8_t *>(gDmaBuffer->getBytesNoCopy()) + (gMsiSinkBus - gArena.bus);
     unsigned cChanged = 0, cFirst = ~0u;
     uint32_t cVal = 0;
-    for (uint32_t i = 0; i < 4096; i += 4) {
+    for (uint32_t i = 0; i < kWifiIommuGranule; i += 4) {
       const uint32_t v = *reinterpret_cast<const volatile uint32_t *>(cached + i);
       if (v == kMsiSinkFill) continue;
       if (!cChanged++) {
@@ -2145,7 +2147,7 @@ void dmaReport(const LinkState &link)
   const bool window = gArgs.iova && !gIovaPlan.error && gIovaPlan.cb;
   const unsigned bank = window ? gIovaPlan.bank : gEndpointBank;
   if (bank == ~0u) return;
-  const uint32_t cb = window ? gIovaPlan.cb : (gSmmuPages + bank) * 4096u;
+  const uint32_t cb = window ? gIovaPlan.cb : (gSmmuPages + bank) * kWifiIommuGranule;
   note("dma: SMMU bank %u (%s): sctlr %08x tcr %08x tcr2 %08x mair0 %08x cbar %08x cba2r %08x fsr %08x far %08x:%08x fsynr0 %08x",
        bank, window ? "the 32-bit window" : "bypass", smmuRead(cb + iova::kCbSctlr), smmuRead(cb + iova::kCbTcr),
        smmuRead(cb + iova::kCbTcr2), smmuRead(cb + iova::kCbMair0), smmuRead(iova::cbarOffset(bank)),
@@ -7801,7 +7803,7 @@ int level7(IOService *owner)
       ok = gStaReoq.va != nullptr;
     }
     if (ok && gArgs.reoPool && !gReoPoolMem.va) {
-      gReoPoolMem.va = arenaAllocAligned(gArena, kReoPoolBytes, 4096u, &gReoPoolMem.bus);
+      gReoPoolMem.va = arenaAllocAligned(gArena, kReoPoolBytes, kWifiIommuGranule, &gReoPoolMem.bus);
       gReoPoolMem.bytes = gReoPoolMem.va ? kReoPoolBytes : 0;
       if (gReoPoolMem.va) reoPoolInit(gReoPool, gReoPoolMem.va, gReoPoolMem.bus, gReoPoolMem.bytes);
       note("level 7: the reorder queues' pool: %s (%u KiB; each join's queues and each block-ack agreement's queue fresh "

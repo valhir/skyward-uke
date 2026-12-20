@@ -204,6 +204,14 @@ constexpr uint32_t kScmMpVideoVarArgs = 4;
 constexpr uint32_t kRemoteStateSuspend = 0, kRemoteStateResume = 1;
 
 // ------------------------------------------------------------------------------------------------------ the SMMU bank (V3)
+// Fixed Iris video SMMU / DMA page granule (4 KiB), distinct from CPU VM page size
+// (kept pinned at 4 KiB until TGran16 probing; 16 KiB host allocations stay explicit).
+constexpr uint32_t kVideoIommuGranule = 4096u;
+constexpr uint32_t kVideoIommuGranuleMask = kVideoIommuGranule - 1u;
+constexpr unsigned kVideoIommuGranuleShift = 12u;
+static_assert(kVideoIommuGranule == 4096u && kVideoIommuGranuleMask == 4095u &&
+              (1u << kVideoIommuGranuleShift) == kVideoIommuGranule,
+              "PianoVideo SMMU/DMA granule must remain 4 KiB");
 constexpr uint64_t kXnuLowDramBase = 0x81000000ull, kXnuLowDramEnd = 0x100000000ull; // muyu-memory.json granted low DDR (>= 0x816e0000, < 0x100000000; 0x80000000 is TZ/hyp reserved)
 constexpr uint64_t kXnuDramBase = 0x880000000ull, kXnuDramEnd = 0xb00000000ull;      // muyu-memory.json high DDR (0x880000000..0xb00000000)
 // Three non-granted ABL/Gunyah holes inside muyu high RAM (muyu-memory.json, porting.toml): never map into video SMMU.
@@ -215,12 +223,12 @@ constexpr bool isMuyuNonGrantedHole(uint64_t pa) {
          (pa >= kMuyuHole2Start && pa < kMuyuHole2End);
 }
 constexpr bool isXnuDramPage(uint64_t pa) {
-  return !(pa & 4095) && !isMuyuNonGrantedHole(pa) &&
+  return !(pa & kVideoIommuGranuleMask) && !isMuyuNonGrantedHole(pa) &&
          ((pa >= kXnuLowDramBase && pa < kXnuLowDramEnd) || (pa >= kXnuDramBase && pa < kXnuDramEnd));
 }
 constexpr uint32_t kIovaBase = 0x80000000u;
 constexpr uint32_t kQueueTableBytes = 456;                          // 288 + 3 x 56
-constexpr uint32_t kQueueAreaBytes = (kQueueTableBytes + 3 * kHfiQueueBytes + 4095) & ~4095u;   // 0x259000
+constexpr uint32_t kQueueAreaBytes = (kQueueTableBytes + 3 * kHfiQueueBytes + kVideoIommuGranuleMask) & ~kVideoIommuGranuleMask;   // 0x259000
 constexpr uint32_t kSfrOffset = kQueueAreaBytes;                    // the SFR right after the queues, inside the UC region
 constexpr uint32_t kUcBytes = kQueueAreaBytes + kSfrBytes;          // 0x25a000 bytes backed by memory
 constexpr uint32_t kUcRegionBytes = (kUcBytes + kUcRegionAlign - 1) & ~(kUcRegionAlign - 1);   // 0x300000 declared

@@ -93,7 +93,7 @@ inline bool initEncLayout(session::Layout &layout, const Config &cfg)
 
   layout.arenaBytes = alignUp(layout.bytes, 2u * 1024u * 1024u);
   if (layout.arenaBytes > kMaxArenaBytes) return false;
-  layout.arenaPages = layout.arenaBytes / 4096u;
+  layout.arenaPages = layout.arenaBytes / kVideoIommuGranule;
   layout.tablePages = 4u + layout.arenaBytes / (2u * 1024u * 1024u);
   return true;
 }

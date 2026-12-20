@@ -3,6 +3,10 @@
 // qian, 2026-10-23: NativeUfs: erhai UFS reads work (identity stage-1 SMMU context, Hibern8 exit)
 // Plan before any SMMU write. Interface register facts: ARM SMMUv2.
 #include "Muyu.h"
+// Fixed ARM SMMUv2 context-bank / device page granule (4 KiB), independent of CPU VM page size
+// (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
+constexpr unsigned kUfsIommuGranule = 4096u;
+static_assert(kUfsIommuGranule == 4096u, "UFS SMMU granule must remain 4 KiB");
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   uint32_t smr = 0, s2cr = 0;
@@ -40,7 +44,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   unsigned banks = idr1 & 255;
   p.pages = 1U << (((idr1 >> 28) & 7) + 1);
   if ((idr1 >> 31) || !count || p.pages > 128 || banks < 2 || banks > 128 ||
-      (p.pages + banks) * 4096 > UFS_SMMU_SIZE) {
+      (p.pages + banks) * kUfsIommuGranule > UFS_SMMU_SIZE) {
     p.error = "unsupported SMMU geometry"; return p;
   }
   if (count > 128) count = 128; // Firmware's reliably accessible groups only.
@@ -72,7 +76,7 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
       p.error = "reserved context bank already used"; return p;
     }
   }
-  uint32_t sctlr = read((p.pages + p.bank) * 4096);
+  uint32_t sctlr = read((p.pages + p.bank) * kUfsIommuGranule);
   if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
                                 (read(0x1800 + 4 * p.bank) & ~1U)))) {
     p.error = "reserved context bank not bypass"; return p;
@@ -112,7 +116,7 @@ template <class Read, class Write>
 static const char *prepareUfsContext(const UfsSmmuPlan &p, Read read, Write write)
 {
   if (p.error) return p.error;
-  unsigned cb = (p.pages + p.bank) * 4096;
+  unsigned cb = (p.pages + p.bank) * kUfsIommuGranule;
   if (!p.reuse) write(cb, 0);
   if (read(cb) != 0) return "SMMU bypass disable readback";
   // Set VA64 before exposing a newly allocated stream. Repair an exclusive

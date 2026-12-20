@@ -709,7 +709,7 @@ struct KernelHw {
   bool rememberPage(uint64_t pa)
   {
     if (!isXnuDramPage(pa)) return false;
-    const uint64_t n = pa >> 12;
+    const uint64_t n = pa >> kVideoIommuGranuleShift;
     const unsigned mask = uniqueCapacity - 1;
     unsigned slot = unsigned(n ^ (n >> 15)) & mask;
     for (unsigned i = 0; i < uniqueCapacity; ++i) {
@@ -721,16 +721,16 @@ struct KernelHw {
   }
   bool dmaAlloc(Dma &d)
   {
-    const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
+    const uint64_t bytes = (uint64_t(kUcBytes) + kVideoIommuGranule + 0x3fff) & ~0x3fffull;
     const unsigned tablePages = (d.tablePages >= vsmmu::kTablePages) ? d.tablePages : vsmmu::kTablePages;
     const uint32_t arenaBytes = d.session ? d.arenaBytes : 0;
     const uint32_t mainBytes = d.session ? (d.mixedArena ? d.mainBytes : d.arenaBytes) : 0;
     const uint32_t s0Bytes = (d.session && d.mixedArena && d.s0End > d.s0Start) ? (d.s0End - d.s0Start) : 0;
-    const unsigned arenaPages = arenaBytes / 4096u;
-    const unsigned mainPages = mainBytes / 4096u;
-    const unsigned s0Pages = s0Bytes / 4096u;
-    const uint64_t tableBytes = (uint64_t(tablePages) * 4096ull + 16383) & ~16383ull;
-    const unsigned tableAllocPages = unsigned(tableBytes / 4096ull);
+    const unsigned arenaPages = arenaBytes / kVideoIommuGranule;
+    const unsigned mainPages = mainBytes / kVideoIommuGranule;
+    const unsigned s0Pages = s0Bytes / kVideoIommuGranule;
+    const uint64_t tableBytes = (uint64_t(tablePages) * kVideoIommuGranule + 16383) & ~16383ull;
+    const unsigned tableAllocPages = unsigned(tableBytes / kVideoIommuGranule);
     // CPU-only metadata follows the same owner lifetime.
     uniqueCapacity = 2048;
     const unsigned needSlots =
@@ -782,8 +782,8 @@ struct KernelHw {
     uniquePages = ledger + tableAllocPages + (d.session ? arenaPages : 0);
     for (unsigned i = 0; ok && i < vsmmu::kUcPages; ++i) {
       IOByteCount segment = 0;
-      d.pages[i] = ucMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-      if (segment < 4096 || !rememberPage(d.pages[i])) {
+      d.pages[i] = ucMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &segment, kIOMemoryMapperNone);
+      if (segment < kVideoIommuGranule || !rememberPage(d.pages[i])) {
         ::note("dma: page reject kind=uc idx=%u pa=%#llx seg=%llu", i, (unsigned long long)d.pages[i],
                (unsigned long long)segment);
         ok = false;
@@ -792,7 +792,7 @@ struct KernelHw {
     if (ok) {
       IOByteCount scratchSeg = 0;
       d.scratch = ucMem->getPhysicalSegment(kUcBytes, &scratchSeg, kIOMemoryMapperNone);
-      if (scratchSeg < 4096 || !rememberPage(d.scratch)) {
+      if (scratchSeg < kVideoIommuGranule || !rememberPage(d.scratch)) {
         ::note("dma: page reject kind=scratch idx=0 pa=%#llx seg=%llu", (unsigned long long)d.scratch,
                (unsigned long long)scratchSeg);
         ok = false;
@@ -800,8 +800,8 @@ struct KernelHw {
     }
     for (unsigned i = 0; ok && i < tableAllocPages; ++i) {
       IOByteCount segment = 0;
-      d.tablePagePas[i] = tableMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-      if (segment < 4096 || !rememberPage(d.tablePagePas[i])) {
+      d.tablePagePas[i] = tableMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &segment, kIOMemoryMapperNone);
+      if (segment < kVideoIommuGranule || !rememberPage(d.tablePagePas[i])) {
         ::note("dma: page reject kind=table idx=%u pa=%#llx seg=%llu", i, (unsigned long long)d.tablePagePas[i],
                (unsigned long long)segment);
         ok = false;
@@ -817,8 +817,8 @@ struct KernelHw {
         bzero(arenaCached, mainBytes); ::cleanToPoc(arenaCached, mainBytes);
         for (unsigned i = 0; ok && i < mainPages; ++i) {
           IOByteCount segment = 0;
-          d.arenaPages[i] = arenaMem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-          if (segment < 4096 || !rememberPage(d.arenaPages[i])) {
+          d.arenaPages[i] = arenaMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &segment, kIOMemoryMapperNone);
+          if (segment < kVideoIommuGranule || !rememberPage(d.arenaPages[i])) {
             ::note("dma: page reject kind=arena idx=%u pa=%#llx seg=%llu", i, (unsigned long long)d.arenaPages[i],
                    (unsigned long long)segment);
             ok = false;
@@ -831,11 +831,11 @@ struct KernelHw {
           } else {
             bzero(s0Cached, s0Bytes);
             ::cleanToPoc(s0Cached, s0Bytes);
-            const unsigned s0PageBase = d.s0Start / 4096u;
+            const unsigned s0PageBase = d.s0Start / kVideoIommuGranule;
             for (unsigned i = 0; ok && i < s0Pages && (s0PageBase + i) < arenaPages; ++i) {
               IOByteCount segment = 0;
-              const uint64_t pa = scratch0Mem->getPhysicalSegment(4096ull * i, &segment, kIOMemoryMapperNone);
-              if (segment < 4096 || !rememberPage(pa)) {
+              const uint64_t pa = scratch0Mem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &segment, kIOMemoryMapperNone);
+              if (segment < kVideoIommuGranule || !rememberPage(pa)) {
                 ::note("dma: page reject kind=scratch0 idx=%u pa=%#llx seg=%llu", i, (unsigned long long)pa,
                        (unsigned long long)segment);
                 ok = false;
@@ -876,7 +876,7 @@ struct KernelHw {
                        Ops<KernelHw> &ops)
   {
     if (!scratch0Mem || s0End <= s0Start) return false;
-    const unsigned s0Pages = (s0End - s0Start) / 4096u;
+    const unsigned s0Pages = (s0End - s0Start) / kVideoIommuGranule;
     const uint32_t s0Iova = session::kArenaBase + s0Start;
     (void)arena::unmapTierPages(tables, s0Iova, s0Pages);
     direct::cleanL3Range(tables, s0Iova, s0Pages, ::cleanToPoc);
@@ -888,15 +888,15 @@ struct KernelHw {
     scratch0Mem->release();
     scratch0Mem = nullptr;
     if (d.arenaPages) {
-      const unsigned base = s0Start / 4096u;
-      const unsigned limit = d.arenaBytes / 4096u;
+      const unsigned base = s0Start / kVideoIommuGranule;
+      const unsigned limit = d.arenaBytes / kVideoIommuGranule;
       for (unsigned i = 0; i < s0Pages && (base + i) < limit; ++i) d.arenaPages[base + i] = 0;
     }
     return true;
   }
   bool allocFallbackRaw(uint32_t offStart, uint32_t bytes, uint64_t *pagePas, unsigned pageCount)
   {
-    if (rawMem || !bytes || !pagePas || !pageCount || (bytes & 4095u) != 0) return false;
+    if (rawMem || !bytes || !pagePas || !pageCount || (bytes & kVideoIommuGranuleMask) != 0) return false;
     rawMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), bytes,
                                                               0x0000000ffffff000ull);
     if (!rawMem || rawMem->prepare() != kIOReturnSuccess) {
@@ -919,8 +919,8 @@ struct KernelHw {
     ::cleanToPoc(cached, bytes);
     for (unsigned i = 0; i < pageCount; ++i) {
       IOByteCount seg = 0;
-      const uint64_t pa = rawMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
-      if (seg < 4096 || !rememberPage(pa)) {
+      const uint64_t pa = rawMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &seg, kIOMemoryMapperNone);
+      if (seg < kVideoIommuGranule || !rememberPage(pa)) {
         rawMem->complete();
         rawMem->release();
         rawMem = nullptr;
@@ -975,7 +975,7 @@ struct SessionBacking {
   bool rememberPage(uint64_t pa)
   {
     if (!isXnuDramPage(pa) || !uniquePages || !uniqueCapacity) return false;
-    const uint64_t n = pa >> 12;
+    const uint64_t n = pa >> kVideoIommuGranuleShift;
     const unsigned mask = uniqueCapacity - 1u;
     unsigned slot = unsigned(n ^ (n >> 15)) & mask;
     for (unsigned i = 0; i < uniqueCapacity; ++i) {
@@ -991,9 +991,9 @@ struct SessionBacking {
     freeAll();
     const uint32_t mainBytes = layout.mixedOrder ? layout.mainBytes : layout.arenaBytes;
     const uint32_t s0Bytes = (layout.mixedOrder && layout.s0End > layout.s0Start) ? (layout.s0End - layout.s0Start) : 0u;
-    arenaPageCount = layout.arenaBytes / 4096u;
-    const unsigned mainPages = mainBytes / 4096u;
-    const unsigned s0Pages = s0Bytes / 4096u;
+    arenaPageCount = layout.arenaBytes / kVideoIommuGranule;
+    const unsigned mainPages = mainBytes / kVideoIommuGranule;
+    const unsigned s0Pages = s0Bytes / kVideoIommuGranule;
     if (!arenaPageCount || !mainBytes) return false;
 
     uniqueCapacity = 2048u;
@@ -1028,8 +1028,8 @@ struct SessionBacking {
     ::cleanToPoc(arenaCached, mainBytes);
     for (unsigned i = 0; i < mainPages; ++i) {
       IOByteCount seg = 0;
-      const uint64_t pa = arenaMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
-      if (seg < 4096 || !rememberPage(pa)) {
+      const uint64_t pa = arenaMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &seg, kIOMemoryMapperNone);
+      if (seg < kVideoIommuGranule || !rememberPage(pa)) {
         ::note("dma: slice page reject kind=arena idx=%u pa=%#llx seg=%llu", i, (unsigned long long)pa,
                (unsigned long long)seg);
         freeAll();
@@ -1045,11 +1045,11 @@ struct SessionBacking {
       }
       bzero(s0Cached, s0Bytes);
       ::cleanToPoc(s0Cached, s0Bytes);
-      const unsigned s0Base = layout.s0Start / 4096u;
+      const unsigned s0Base = layout.s0Start / kVideoIommuGranule;
       for (unsigned i = 0; i < s0Pages && (s0Base + i) < arenaPageCount; ++i) {
         IOByteCount seg = 0;
-        const uint64_t pa = scratch0Mem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
-        if (seg < 4096 || !rememberPage(pa)) {
+        const uint64_t pa = scratch0Mem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &seg, kIOMemoryMapperNone);
+        if (seg < kVideoIommuGranule || !rememberPage(pa)) {
           ::note("dma: slice page reject kind=scratch0 idx=%u pa=%#llx seg=%llu", i, (unsigned long long)pa,
                  (unsigned long long)seg);
           freeAll();
@@ -1065,7 +1065,7 @@ struct SessionBacking {
   bool reclaimScratch0(const session::Layout &layout, vsmmu::Tables &tables, const vsmmu::Plan &plan, Ops<KernelHw> &ops)
   {
     if (!scratch0Mem || layout.s0End <= layout.s0Start) return false;
-    const unsigned s0Pages = (layout.s0End - layout.s0Start) / 4096u;
+    const unsigned s0Pages = (layout.s0End - layout.s0Start) / kVideoIommuGranule;
     const uint32_t s0Iova = layout.baseIova + layout.s0Start;
     (void)arena::unmapTierPages(tables, s0Iova, s0Pages);
     direct::cleanL3Range(tables, s0Iova, s0Pages, ::cleanToPoc);
@@ -1077,7 +1077,7 @@ struct SessionBacking {
     scratch0Mem->release();
     scratch0Mem = nullptr;
     if (arenaPages) {
-      const unsigned base = layout.s0Start / 4096u;
+      const unsigned base = layout.s0Start / kVideoIommuGranule;
       for (unsigned i = 0; i < s0Pages && (base + i) < arenaPageCount; ++i) arenaPages[base + i] = 0;
     }
     return true;
@@ -1085,7 +1085,7 @@ struct SessionBacking {
 
   bool allocFallbackRaw(uint32_t offStart, uint32_t bytes, uint64_t *pagePas, unsigned pageCount)
   {
-    if (rawMem || !bytes || !pagePas || !pageCount || (bytes & 4095u) != 0) return false;
+    if (rawMem || !bytes || !pagePas || !pageCount || (bytes & kVideoIommuGranuleMask) != 0) return false;
     rawMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut), bytes,
                                                               0x0000000ffffff000ull);
     if (!rawMem || rawMem->prepare() != kIOReturnSuccess) {
@@ -1102,8 +1102,8 @@ struct SessionBacking {
     ::cleanToPoc(cached, bytes);
     for (unsigned i = 0; i < pageCount; ++i) {
       IOByteCount seg = 0;
-      const uint64_t pa = rawMem->getPhysicalSegment(4096ull * i, &seg, kIOMemoryMapperNone);
-      if (seg < 4096 || !rememberPage(pa)) {
+      const uint64_t pa = rawMem->getPhysicalSegment(uint64_t(kVideoIommuGranule) * i, &seg, kIOMemoryMapperNone);
+      if (seg < kVideoIommuGranule || !rememberPage(pa)) {
         rawMem->complete(); rawMem->release(); rawMem = nullptr; rawPrepared = false;
         return false;
       }
@@ -1764,7 +1764,7 @@ extern "C" int piano_video_native_prepare(uint32_t sid, const codec::Config *for
 
 extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDescriptor *mem, uint64_t byteOffset, uint32_t bytes)
 {
-  if (!piano_video_native_ready() || slot >= vsmmu::kZcSlots || !mem || !bytes || (byteOffset & 4095ull) != 0)
+  if (!piano_video_native_ready() || slot >= vsmmu::kZcSlots || !mem || !bytes || (byteOffset & kVideoIommuGranuleMask) != 0)
     return -22;
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
@@ -1774,8 +1774,8 @@ extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDe
   if (!o.prepared || o.tx.zcSlots[slot].queued || o.tx.zcSlots[slot].held) return -16;
   const bool use8K = o.geomPlan.is8K();
   const uint32_t slotStride = use8K ? vsmmu::kZcSlotStride8K : o.zcSlotStride;
-  const uint32_t alignedBytes = session::alignUp(bytes, 4096u);
-  const unsigned pageCount = alignedBytes / 4096u;
+  const uint32_t alignedBytes = session::alignUp(bytes, kVideoIommuGranule);
+  const unsigned pageCount = alignedBytes / kVideoIommuGranule;
   if (!pageCount || alignedBytes > slotStride || byteOffset + alignedBytes > mem->getLength())
     return -22;
   if (pageCount > o.zcPageCap) {
@@ -1787,8 +1787,8 @@ extern "C" int piano_video_native_zc_map(uint32_t sid, uint32_t slot, IOMemoryDe
   }
   for (unsigned i = 0; i < pageCount; ++i) {
     IOByteCount seg = 0;
-    const uint64_t pa = mem->getPhysicalSegment(byteOffset + uint64_t(i) * 4096ull, &seg, kIOMemoryMapperNone);
-    if (seg < 4096 || !isXnuDramPage(pa)) return -22;
+    const uint64_t pa = mem->getPhysicalSegment(byteOffset + uint64_t(i) * kVideoIommuGranule, &seg, kIOMemoryMapperNone);
+    if (seg < kVideoIommuGranule || !isXnuDramPage(pa)) return -22;
     o.zcPageScratch[i] = pa;
   }
   const uint32_t iova = o.zcIovaForSlot(slot);
@@ -1845,15 +1845,15 @@ static int zcFallbackLocked(NativeSession &o)
       o.mixedArena.hardCapBytes = hardCap;
     unsigned fbCount = o.geomPlan.fallbackRawCount ? o.geomPlan.fallbackRawCount : 4u;
     const uint32_t perRaw = geometry::alignedBytes16K(o.layout.rawCap);
-    uint32_t fbBytes = session::alignUp(fbCount * perRaw, 4096u);
+    uint32_t fbBytes = session::alignUp(fbCount * perRaw, kVideoIommuGranule);
     while (fbCount > 2u && !o.mixedArena.canFallbackRaw(fbBytes)) {
       --fbCount;
-      fbBytes = session::alignUp(fbCount * perRaw, 4096u);
+      fbBytes = session::alignUp(fbCount * perRaw, kVideoIommuGranule);
     }
     if (!o.mixedArena.canFallbackRaw(fbBytes) || !o.layout.appendFallbackRaw(fbCount))
       return kErrNoMemory;
     const uint32_t rawOffStart = o.layout.rawStart;
-    const unsigned totalRawPages = fbBytes / 4096u;
+    const unsigned totalRawPages = fbBytes / kVideoIommuGranule;
     uint64_t *tmpPas = static_cast<uint64_t *>(IOMallocData(uint64_t(totalRawPages) * sizeof(uint64_t)));
     if (!tmpPas) return kErrNoMemory;
     if (!o.backing.allocFallbackRaw(rawOffStart, fbBytes, tmpPas, totalRawPages)) {
@@ -1863,8 +1863,8 @@ static int zcFallbackLocked(NativeSession &o)
     for (unsigned i = 0; i < fbCount; ++i) {
       const auto *rb = o.layout.find(session::Raw, i);
       if (!rb) { IOFreeData(tmpPas, uint64_t(totalRawPages) * sizeof(uint64_t)); return kErrHfi; }
-      const unsigned pageOff = (rb->off - rawOffStart) / 4096u;
-      const unsigned pages = session::alignUp(rb->capacity, 4096u) / 4096u;
+      const unsigned pageOff = (rb->off - rawOffStart) / kVideoIommuGranule;
+      const unsigned pages = session::alignUp(rb->capacity, kVideoIommuGranule) / kVideoIommuGranule;
       if (!vsmmu::rewriteL3Leaves(o.core.tables, o.core.nextTablePage, rb->iova(), tmpPas + pageOff, pages)) {
         IOFreeData(tmpPas, uint64_t(totalRawPages) * sizeof(uint64_t));
         return kErrNoMemory;
