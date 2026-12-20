@@ -1,4 +1,4 @@
-From 0b0c2982953320a3218cdcf56d79c8fa8931f804 Mon Sep 17 00:00:00 2001
+From aba0b5dbfe9119a97637fdd89e0cd040436f0cf7 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Thu, 17 Dec 2026 21:43:07 +0800
 Subject: [PATCH] feat(a735): unlock HW-VSC, GMEM, MSAA, tiled63, preamble
@@ -9,12 +9,12 @@ Subject: [PATCH] feat(a735): unlock HW-VSC, GMEM, MSAA, tiled63, preamble
  .../tests/compiler_shim_test.cpp              |   5 +
  cpp/pm4-a740/src/emitter.cpp                  |  23 +--
  cpp/pm4-a740/tests/pm4_a740_test.cpp          | 135 ++++++++++++++++++
- .../NativeAdrenoMetalV2.mm                    |  53 +++++--
+ .../NativeAdrenoMetalV2.mm                    |  65 +++++++--
  .../tests/nmv2_objc_runtime_test.mm           |  14 +-
- 6 files changed, 207 insertions(+), 27 deletions(-)
+ 6 files changed, 218 insertions(+), 28 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 15e80f4..8e00a1b 100644
+index 1b3c1d1..3c5378d 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -314,8 +314,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
@@ -45,10 +45,10 @@ index a8f46cf..77cb931 100644
  
  void test_real_golden_ir3_validation(const char *ir3_dir_path) {
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 4cc3ff4..602ef7e 100644
+index c26428d..2684f51 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -97,15 +97,15 @@ bool pre_vsc_fb_guard_disabled() {
+@@ -100,15 +100,15 @@ bool pre_vsc_fb_guard_disabled() {
  
  bool hw_vsc_disabled(uint32_t chip_id) {
      // Explicit override: NATIVE_METAL_DISABLE_HW_VSC=0 enables HW-VSC on any chip;
@@ -67,7 +67,7 @@ index 4cc3ff4..602ef7e 100644
  }
  
  std::atomic<int> g_a740_gmem_clear_ubwc_override{-1};
-@@ -146,7 +146,7 @@ bool a740_prefer_sysmem_1x_active(bool has_runtime_lrz) {
+@@ -154,7 +154,7 @@ bool a740_prefer_sysmem_1x_active(bool has_runtime_lrz) {
  }
  
  uint32_t vsc_max_draws_limit(uint32_t chip_id) {
@@ -76,7 +76,7 @@ index 4cc3ff4..602ef7e 100644
          return 4096u;
      }
      static const uint32_t lim = []() -> uint32_t {
-@@ -4064,6 +4064,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4113,6 +4113,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          // HDR float, and A750 / NATIVE_METAL_PREFER_SYSMEM_1X=1 passes directly to SYSMEM.
                          const bool a740_prefer_sysmem_1x =
                              is_a740_family(limits.chip_id) &&
@@ -84,7 +84,7 @@ index 4cc3ff4..602ef7e 100644
                              a740_prefer_sysmem_1x_active(limits.lrz_tracker != nullptr);
                          if (!preferGmem1x &&
                              (rp.sample_count ? rp.sample_count : 1u) == 1u &&
-@@ -4314,7 +4315,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4363,7 +4364,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                        early_draw_count <= vsc_max_draws_limit(limits.chip_id) &&
                                        ((plan.total_tiles >= 2u && has_transient_depth &&
                                          early_draw_count >= 4u && early_draw_count <= 512u) ||
@@ -94,7 +94,7 @@ index 4cc3ff4..602ef7e 100644
                                          !any_color_uses_cp_blit_store &&
                                          ((plan.total_tiles >= 3u && (early_draw_count >= 4u || keep_t3_3d_loaded) && (!any_load || keep_t3_3d_loaded)) ||
                                           (plan.total_tiles == 2u && early_draw_count >= 8u && (!any_load || keep_t2_loaded_mrt4)) ||
-@@ -4348,10 +4350,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4397,10 +4399,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                      (early_draw_count >= 1u) &&
                                      any_persistent_color && !has_transient_color &&
                                      !has_memoryless_ds;
@@ -105,7 +105,7 @@ index 4cc3ff4..602ef7e 100644
                                  const bool small_1tile_linear_2d =
                                      !has_tiled_or_ubwc && plan.total_tiles == 1u &&
                                      !rp.has_depth_stencil && rp.color_count <= 1u &&
-@@ -4388,7 +4386,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4437,7 +4435,6 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                              heavy_3d_transient_ds || a740_hdr_or_heavy_depth ||
                                              a740_high_tile_color_early ||
                                              a740_zero_draw_linear_multi_tile ||
@@ -113,7 +113,7 @@ index 4cc3ff4..602ef7e 100644
                                              a740_3d_sysmem_1x)) {
                                      if (a740_high_tile_color_early &&
                                          !(all_persistent_tiled63 || multi_tile_heavy ||
-@@ -6009,9 +6006,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6060,9 +6057,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              (post_linear_ls_mrts >= 2u) &&
                              (pass_draw_count < 32u);
                          const uint32_t post_color_tile_limit =
@@ -129,10 +129,10 @@ index 4cc3ff4..602ef7e 100644
                              !a740_vsc_promote_ok &&
                              !preferGmem1x &&
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index c5608e0..f02ee6c 100644
+index 2a79005..dbea881 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -18074,6 +18074,141 @@ int main(int argc, char **argv) {
+@@ -18904,6 +18904,141 @@ int main(int argc, char **argv) {
                 NM_EMIT_ERR_UNSUPPORTED_FEATURE);
          std::printf("PASS: muyu_a735_gmem_profile\n");
      }
@@ -275,10 +275,10 @@ index c5608e0..f02ee6c 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index f95e61e..82608f2 100644
+index 623ae4c..367249b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1075,7 +1075,7 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
+@@ -1228,7 +1228,7 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
      if (env != nullptr && env[0] != '\0') {
          return (strcmp(env, "0") != 0) ? YES : NO;
      }
@@ -287,7 +287,7 @@ index f95e61e..82608f2 100644
  }
  static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
      const NSUInteger s = requested ? requested : 1;
-@@ -2461,7 +2461,11 @@ static void nm_v2_cpuprof_on_commit(void) {
+@@ -2649,9 +2649,13 @@ static void nm_v2_cpuprof_on_commit(void) {
  }
  
  static bool nm_v2_bootarg_set(const char *token) {
@@ -301,9 +301,11 @@ index f95e61e..82608f2 100644
 +        if (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) != 0) return false;
 +    }
      return nm_v2_bootarg_token(args, token) != nullptr;
-@@ -2543,10 +2547,16 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+ }
  
-     // 2. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime / beginExternalUpdate hook
+@@ -2785,10 +2789,16 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+ 
+     // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
      if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
 -        char args[2048] = {};
 +        char args[4096] = {};
@@ -320,7 +322,7 @@ index f95e61e..82608f2 100644
              if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
                  const int val = atoi(at + 6);
                  if (val >= 30 && val <= 240) hz = (unsigned)val;
-@@ -16039,7 +16049,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
+@@ -17221,7 +17231,8 @@ static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") == 0) ? 1 : 0;
          return -1;
      }();
@@ -330,7 +332,7 @@ index f95e61e..82608f2 100644
  }
  
  static inline BOOL nm_v2_multimip_ubwc_enabled(void) {
-@@ -16084,7 +16095,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
+@@ -17266,7 +17277,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
          if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") != 0) ? 1 : 0;
          return -1;
      }();
@@ -340,7 +342,7 @@ index f95e61e..82608f2 100644
  }
  
  static inline uint32_t nm_v2_compute_use_res_flag(void) {
-@@ -20163,6 +20175,10 @@ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __
+@@ -21980,6 +21992,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
          fn->_stitchReturnType = src->_stitchReturnType;
          fn->_airReflectionArguments = src->_airReflectionArguments;
          fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
@@ -351,17 +353,17 @@ index f95e61e..82608f2 100644
      }
      fn->_ir3Bytecode = src->_ir3Bytecode;
      fn->_immWordsData = src->_immWordsData;
-@@ -25889,7 +25905,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+@@ -28143,7 +28159,7 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
          const uint32_t bpr = (uint32_t)baseTex->_bytesPerRow;
          NmA740Ubwc4Layout ubwcLayout{};
          if (nm_a740_compute_ubwc4_layout(w, h, baseFmt, 1u, 1u, 1u, &ubwcLayout) != NM_EMIT_OK ||
--            ubwcLayout.pixel_pitch != bpr || ubwcLayout.total_bo_bytes > (32ULL<<20)) {
-+            ubwcLayout.pixel_pitch != bpr || ubwcLayout.total_bo_bytes > (60ULL<<20)) {
+-            ubwcLayout.total_bo_bytes > (32ULL<<20) ||
++            ubwcLayout.total_bo_bytes > (60ULL<<20) ||
+             (bpr & 63u) != 0u || bpr < w * 4u || bpr > ubwcLayout.pixel_pitch) {
              baseTex->_wsUbwcCandidate = NO;
              tex->_wsUbwcCandidate = NO;
-             return;
-@@ -36310,8 +36326,8 @@ - (uint64_t)recommendedMaxWorkingSetSize {
-             if (defCap > wsCap) defCap = wsCap;
+@@ -39037,8 +39053,8 @@ - (uint64_t)recommendedMaxWorkingSetSize {
+ #endif
              if (defCap < 128ULL * 1024ULL * 1024ULL) defCap = 128ULL * 1024ULL * 1024ULL;
          } else if (phys <= 9ULL * 1024ULL * 1024ULL * 1024ULL) {
 -            defCap = phys / 4ULL;
@@ -370,8 +372,8 @@ index f95e61e..82608f2 100644
 +            const uint64_t appCap = 2560ULL * 1024ULL * 1024ULL;
              if (defCap > appCap) defCap = appCap;
          } else {
-             // OPD2404 / 16 GB tablet: match verified 5.5 GiB safe wired VRAM ceiling so AAA titles
-@@ -38061,8 +38077,13 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+ #if TARGET_OS_OSX
+@@ -41005,8 +41021,13 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
          //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
          //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
@@ -384,21 +386,23 @@ index f95e61e..82608f2 100644
 +            (isWs && desc.width >= 640u && desc.width <= 4352u &&
 +             desc.height >= 480u && desc.height <= 2944u &&
 +             bpr >= desc.width * 4u && (bpr % 256u) == 0u);
+         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
          const BOOL geomUbwcScanoutEligible =
-             (planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
-              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
-@@ -38082,9 +38103,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
-             nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+@@ -41028,11 +41049,10 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                                           fmt, 1u, 1u, 1u, &ubwcScanoutLayout) == NM_EMIT_OK &&
-             ubwcScanoutLayout.pixel_pitch == (uint32_t)bpr &&
+             bpr >= desc.width * 4u &&
+             bpr <= ubwcScanoutLayout.pixel_pitch &&
 -            ubwcScanoutLayout.total_bo_bytes <= (32ULL<<20)) {
 +            ubwcScanoutLayout.total_bo_bytes <= (60ULL<<20)) {
+             const uint32_t ubwcPitch = ubwcScanoutLayout.pixel_pitch;
+             const BOOL pitchMatchesInPlace = (ubwcPitch == (uint32_t)bpr);
              const int ubwcMode = nm_v2_dpu_ubwc_scanout_mode();
 -            const BOOL isWs = nm_v2_is_window_server_proc();
              const BOOL ubwcFourCCOk = (surfFourCC == 0x26424741u /* '&BGA' */ ||
                                         surfFourCC == 0x42475241u /* 'BGRA' */);
              const BOOL producerEligible =
-@@ -43827,11 +43847,28 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -47073,11 +47093,28 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
          [keptShells addObject:self];
      }
  
@@ -428,10 +432,10 @@ index f95e61e..82608f2 100644
      }
      Class cls = nm_v2_metal_device_class();
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index c0a2466..8542a7b 100644
+index 1389167..91a88a2 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-@@ -3379,7 +3379,19 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
+@@ -3527,7 +3527,19 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
      assert(nm_v2_host_test_air_compile_flags(dev, YES, 1u) == (kBaseFlags | NM_AIR_FLAG_FS_DESC_SET_1));
      unsetenv("NATIVE_METAL_TIER2_ARGBUF");
  

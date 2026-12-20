@@ -1,30 +1,19 @@
-From 388d4dd4b742ca2286d08ccae486722f9517d2f6 Mon Sep 17 00:00:00 2001
+From 193a57043fdd01c5ef2422566080242896448223 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Thu, 17 Dec 2026 19:44:25 +0800
 Subject: [PATCH] feat(a735): WS DBGC telemetry, host-mock v229 parity, and
  pinned Mesa build fix
 
 ---
- cpp/air-to-nir/src/ir3_pipeline.cpp           |  10 +-
- .../NativeAdrenoMetalV2.mm                    | 162 +++++++++++++++++-
- 2 files changed, 162 insertions(+), 10 deletions(-)
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |   7 +-
+ .../NativeAdrenoMetalV2.mm                    | 168 +++++++++++++++++-
+ 2 files changed, 166 insertions(+), 9 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index e5942c5..c74731b 100644
+index 628aa6d..e761198 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -15,8 +15,9 @@
- #ifdef NM_AIR_HAS_MESA
- extern "C" {
- #include "util/half_float.h"
--void ir3_sched_set_tight_sy_cap(int cap);
- }
-+// Pinned upstream Mesa 85fda3b36405 does not export ir3_sched_set_tight_sy_cap.
-+static inline void ir3_sched_set_tight_sy_cap(int) {}
- #endif
- 
- namespace nm::air {
-@@ -2937,7 +2938,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+@@ -5981,7 +5981,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
              nir_opt_copy_prop(nir);
              nir_opt_dce(nir);
          }
@@ -33,7 +22,7 @@ index e5942c5..c74731b 100644
          if (nir_opt_loop_unroll(nir)) {
              progress = true;
              nir_opt_constant_folding(nir);
-@@ -7789,10 +7790,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -11596,10 +11596,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          const int v = std::atoi(e);
          return (v < 0) ? 0 : v;
      }();
@@ -46,10 +35,10 @@ index e5942c5..c74731b 100644
          const char *e = std::getenv("NM_AIR_NO_W8_OCC_RETRY");
          return e && e[0] != '\0' && e[0] != '0';
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index b8870da..fc0518d 100644
+index cf49e73..87716aa 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -89,6 +89,100 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
+@@ -191,6 +191,100 @@ explicit NMV2UnfairGuard(NMV2Lock *l) noexcept : lk(l) {
  #define NMV2_LOCK(ptr) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){(ptr) ? &(ptr)->_lock : nullptr}; true)
  #define NMV2_LOCK_RAW(lockRef) if (NMV2UnfairGuard NMV2_CAT(_nmv2_lk_, __LINE__){&(lockRef)}; true)
  
@@ -150,31 +139,31 @@ index b8870da..fc0518d 100644
  // ============================================================================
  // Real-time executors for WindowServer submit and completion work
  // ============================================================================
-@@ -2491,12 +2585,19 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
-                 method_getImplementation(finishM));
-             method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
-                 const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
--                const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
-+                const bool wsTel = __builtin_expect(nm_v2_ws_telemetry_enabled(), 0);
-+                const uint64_t t0 = (prof || wsTel) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
-                 nm_v2_ws_drain_pending_submits();
-                 gNmWsInExternalUpdate.store(false, std::memory_order_release);
--                if (prof) {
--                    gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
--                    gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
-+                if (prof || wsTel) {
-+                    const uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
-+                    if (prof) {
-+                        gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
-+                        gNmCpuProf.wsFinishDrainNs.fetch_add(dt, std::memory_order_relaxed);
-+                    }
-+                    if (wsTel) {
-+                        nm_v2_ws_note_finish_ns(dt);
-+                    }
-                 }
-                 return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
-             }));
-@@ -7718,6 +7819,7 @@ - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)e
+@@ -2669,12 +2763,19 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+             method_getImplementation(finishM));
+         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
+             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
+-            const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
++            const bool wsTel = __builtin_expect(nm_v2_ws_telemetry_enabled(), 0);
++            const uint64_t t0 = (prof || wsTel) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+             nm_v2_ws_drain_pending_submits();
+             gNmWsInExternalUpdate.store(false, std::memory_order_release);
+-            if (prof) {
+-                gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+-                gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
++            if (prof || wsTel) {
++                const uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
++                if (prof) {
++                    gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
++                    gNmCpuProf.wsFinishDrainNs.fetch_add(dt, std::memory_order_relaxed);
++                }
++                if (wsTel) {
++                    nm_v2_ws_note_finish_ns(dt);
++                }
+             }
+             return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+         }));
+@@ -8299,6 +8400,7 @@ - (BOOL)_acquireShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)e
  - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                              outFence:(uint64_t *)outFence {
      if (!_dev || !batch) return NM_V2_ERR_BACKEND;
@@ -182,7 +171,7 @@ index b8870da..fc0518d 100644
      _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
      static dispatch_once_t cpuTagOnce;
      static BOOL cpuTagDisabled = NO;
-@@ -7782,10 +7884,39 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+@@ -8363,10 +8465,39 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                     (unsigned long long)transH,
                     (unsigned long long)transM,
                     (unsigned long long)slabA);
@@ -222,7 +211,7 @@ index b8870da..fc0518d 100644
          if (crc == NM_V2_OK) {
              logPassEmitPeriodic();
              const uint64_t nowNs = nm_v2_uptime_ns();
-@@ -7864,6 +7995,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+@@ -8445,6 +8576,7 @@ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
          gNmCpuProf.commitSeedsTotal.fetch_add(count, std::memory_order_relaxed);
      }
      const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
@@ -230,7 +219,7 @@ index b8870da..fc0518d 100644
      if (profCommitSub) {
          gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
      }
-@@ -16160,6 +16292,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
+@@ -17387,6 +17519,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
                                   explicitOffset:(NSUInteger)explicitOff
                                hasExplicitOffset:(BOOL)hasExplicit {
      NM_CPUPROF_SCOPE(kNmProfHeapTex);
@@ -239,7 +228,18 @@ index b8870da..fc0518d 100644
      NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
      if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
      const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
-@@ -24490,6 +24624,8 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
+@@ -21940,6 +22074,10 @@ - (void)setDepthStencilStates:(const id<MTLDepthStencilState> __nullable [__nonn
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+ #if NM_V2_HAS_AIR_COMPILER
+     if (src->_hasAirCompiled) {
+         fn->_airCompiled = src->_airCompiled;
+@@ -26601,6 +26739,8 @@ - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *
      }
      const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
      const BOOL needSyncRetire = tailReservationsHeld || hasShadowedPresent;
@@ -248,9 +248,9 @@ index b8870da..fc0518d 100644
  
      // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
      // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
-@@ -25288,6 +25424,10 @@ - (void)commit {
+@@ -27508,6 +27648,10 @@ - (void)commit {
               (!isWs && ((isGlQueue && sGlAsyncCommit) ||
-                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps))));
+                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
          const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
 +        if (isWs) {
 +            if (preferInline) nm_v2_ws_note_commit_inline();
@@ -259,7 +259,7 @@ index b8870da..fc0518d 100644
          if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
              if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
              else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
-@@ -25334,6 +25474,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -27555,6 +27699,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
                  (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
      }();
      const BOOL isWs = nm_v2_is_window_server_proc();
@@ -267,7 +267,7 @@ index b8870da..fc0518d 100644
      if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
          gNmCpuProf.wsCommitAndWait.fetch_add(1u, std::memory_order_relaxed);
      }
-@@ -25360,6 +25501,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -27581,6 +27726,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
                              _error == nil);
              }
              if (canAsync) {
@@ -275,7 +275,7 @@ index b8870da..fc0518d 100644
                  if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                      gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                  }
-@@ -25370,6 +25512,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -27591,6 +27737,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
          }
      }
      if (_queue) {
@@ -283,7 +283,7 @@ index b8870da..fc0518d 100644
          if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
              gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
          }
-@@ -28308,10 +28451,15 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -30600,10 +30747,15 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
              const BOOL a2dOk =
                  ((sVa & 63ULL) == 0ULL) && ((dTexVa & 63ULL) == 0ULL) &&
                  ((srcPitch & 63u) == 0u) && ((dstPitch & 63u) == 0u);
@@ -299,7 +299,7 @@ index b8870da..fc0518d 100644
              if (!a2dOk && !m2mOk) {
                  canGpuLinearBlit = NO;
                  break;
-@@ -28900,6 +29048,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+@@ -31192,6 +31344,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
          return;
      }
  
@@ -307,7 +307,7 @@ index b8870da..fc0518d 100644
      // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
      // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
      if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
-@@ -28951,6 +29100,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+@@ -31243,6 +31396,7 @@ - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
              return;
          }
      }
@@ -315,7 +315,7 @@ index b8870da..fc0518d 100644
  
      if (!s->_res.cpu_ptr) {
          NMV2_LOCK(_cmdBuf) {
-@@ -29676,6 +29826,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -31968,6 +32122,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
          return;
      }
  
@@ -323,7 +323,7 @@ index b8870da..fc0518d 100644
      // v229: Pure GPU unaligned copyFromTexture:toBuffer: (both LINEAR and UBWC_4/TILED_6_3!).
      // Eliminates per-frame kNMV2SegCpuBlit synchronous GPU drains on the serial submit thread
      // (e.g., Cyberpunk 2077's ping-pong luminance/exposure texture readbacks!).
-@@ -29728,6 +29879,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+@@ -32020,6 +32175,7 @@ - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
              return;
          }
      }
@@ -331,6 +331,17 @@ index b8870da..fc0518d 100644
      if (s->_layout != NM_LAYOUT_LINEAR &&
          (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == ((rowBytes + 63ULL) & ~63ULL) && rowBytes == ((rowBytes + 63ULL) & ~63ULL)))) {
          const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+@@ -44256,6 +44412,10 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+     fn->_idivUboCount = src->_idivUboCount;
+     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
+     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
++    fn->_uboSpecCount = src->_uboSpecCount;
++    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
++    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
++    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+     return fn;
+ }
+ #endif
 -- 
 2.50.1 (Apple Git-155)
 

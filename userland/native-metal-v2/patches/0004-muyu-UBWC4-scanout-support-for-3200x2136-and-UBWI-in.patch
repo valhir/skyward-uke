@@ -1,33 +1,34 @@
-From c55b93324b0c7863c8b88a702cde96a652adc797 Mon Sep 17 00:00:00 2001
+From 3ea9170b020710425e22d9edac398934dba292ab Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Thu, 17 Dec 2026 20:23:23 +0800
 Subject: [PATCH] muyu: UBWC4 scanout support for 3200x2136 and UBWI in-place
  link
 
 ---
- .../NativeAdrenoMetalV2.mm                    | 38 ++++++++++----
+ .../NativeAdrenoMetalV2.mm                    | 40 ++++++++++-----
  rust/backend-xnu-adreno/src/lib.rs            | 49 +++++++++++++++++++
  rust/backend-xnu-adreno/src/transport.rs      | 15 ++++--
- 3 files changed, 88 insertions(+), 14 deletions(-)
+ 3 files changed, 89 insertions(+), 15 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index fc0518d..f95e61e 100644
+index 87716aa..623ae4c 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -38063,7 +38063,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -41005,7 +41005,8 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
          //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
          //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
 -        const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
 +        const BOOL nativeSize=(desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u) ||
 +                              (desc.width==3200u && desc.height==2136u && bpr>=12800u && (bpr%256u)==0u);
+         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
          const BOOL geomUbwcScanoutEligible =
-             (planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
-              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
-@@ -38163,6 +38164,14 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
-                 alreadyTaggedInPlace = (taggedVal == kCFBooleanTrue);
-                 if (taggedVal) CFRelease(taggedVal);
+             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+@@ -41129,7 +41130,15 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                     if (taggedVal) CFRelease(taggedVal);
+                 }
                  if (alreadyTaggedInPlace && (wantRo || ubwcMode > 0)) {
+-                    wantUbwc4 = YES;
 +                    if (ubwcMode > 0 && nativeSize && !wantRo) {
 +                        dbgLinkRc = nm_v2_link_scanout_address(
 +                            st->_dev, pageAlignedBase, 0u, 0u, 0u, 0u,
@@ -36,18 +37,18 @@ index fc0518d..f95e61e 100644
 +                            ubwcScanoutLayout.flag_pitch,
 +                            (uint32_t)ubwcScanoutLayout.total_bo_bytes);
 +                    }
--                    wantUbwc4 = YES;
 +                    wantUbwc4 = wantRo || !nativeSize || dbgLinkRc == NM_V2_OK;
                  } else if (alreadyTaggedInPlace && !wantRo) {
                      IOSurfaceRemoveValue(iosurface, CFSTR("Opd2404Ubwc4"));
-@@ -38276,16 +38285,25 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+                     alreadyTaggedInPlace = NO;
+@@ -41241,16 +41250,25 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
  
              // 3. First-time in-place UBWC4 tagging when the caller's IOSurface already fits UBWC4 natively.
              if (!root && !wantUbwc4 && fitsInPlace && producerEligible && wsDpuConfirmed) {
 -                if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
 -                    void *initBase = IOSurfaceGetBaseAddress(iosurface);
 -                    if (initBase && ubwcScanoutLayout.flag_total_bytes <= (uint64_t)allocSize) {
--                        memset(initBase, 0xFF, (size_t)ubwcScanoutLayout.flag_total_bytes);
+-                        memset(initBase, 0x1F, (size_t)ubwcScanoutLayout.flag_total_bytes);
 +                const int32_t linkRc = nm_v2_link_scanout_address(
 +                    st->_dev, pageAlignedBase, 0u, 0u, 0u, 0u,
 +                    (uint32_t)ubwcScanoutLayout.pixel_offset,
@@ -59,7 +60,7 @@ index fc0518d..f95e61e 100644
 +                    if (IOSurfaceLock(iosurface, 0, nullptr) == kIOReturnSuccess) {
 +                        void *initBase = IOSurfaceGetBaseAddress(iosurface);
 +                        if (initBase && ubwcScanoutLayout.flag_total_bytes <= (uint64_t)allocSize) {
-+                            memset(initBase, 0xFF, (size_t)ubwcScanoutLayout.flag_total_bytes);
++                            memset(initBase, 0x1F, (size_t)ubwcScanoutLayout.flag_total_bytes);
 +                        }
 +                        IOSurfaceUnlock(iosurface, 0, nullptr);
                      }
@@ -74,7 +75,7 @@ index fc0518d..f95e61e 100644
              }
          }
          static const BOOL sLogUbwcIos = []() {
-@@ -38309,7 +38327,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
+@@ -41274,7 +41292,7 @@ - (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescrip
                          (unsigned long long)possible.total_bo_bytes);
              }
          }
@@ -84,10 +85,10 @@ index fc0518d..f95e61e 100644
              static std::atomic<uint32_t> sUbwcIosLog2120{0u};
              const uint32_t logIdx = (desc.height == 2120u)
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 8eea481..a6d360d 100644
+index 5af31c2..ed46cec 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -2350,6 +2350,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+@@ -2623,6 +2623,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                  word.copy_from_slice(&value.to_le_bytes());
              }
              28
@@ -100,7 +101,7 @@ index 8eea481..a6d360d 100644
          } else {
              text[..4].copy_from_slice(b"DPUQ");
              4
-@@ -6854,5 +6860,48 @@ mod tests {
+@@ -7479,5 +7485,48 @@ mod tests {
              Err(XnuAdrenoError::UnsupportedChip(0x4303_0B01))
          ));
      }
@@ -150,10 +151,10 @@ index 8eea481..a6d360d 100644
  }
  
 diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
-index 15fe93c..8de4b96 100644
+index 602d3a1..f990a5a 100644
 --- a/rust/backend-xnu-adreno/src/transport.rs
 +++ b/rust/backend-xnu-adreno/src/transport.rs
-@@ -913,13 +913,20 @@ impl XnuAdrenoTransport for MockXnuTransport {
+@@ -928,13 +928,20 @@ impl XnuAdrenoTransport for MockXnuTransport {
                      handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
                  };
                  crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
