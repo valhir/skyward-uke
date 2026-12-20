@@ -286,7 +286,7 @@ bool MuyuGpu::start(IOService *provider)
             return 0;
         };
         gMuyuGpuTurboBusyOid.oid_fmt = "I";
-        gMuyuGpuTurboBusyOid.oid_descr = "GPU DCVS busy% threshold to enter L10/L11 turbo (30..95, default 70)";
+        gMuyuGpuTurboBusyOid.oid_descr = "GPU DCVS busy% threshold to enter L10/L11 turbo (30..95, default 30)";
         gMuyuGpuTurboBusyOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurboBusyOid);
 

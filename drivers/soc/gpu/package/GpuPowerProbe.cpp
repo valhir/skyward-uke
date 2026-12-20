@@ -2390,7 +2390,7 @@ void armGmuBusyCounter() {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
 }
-static volatile uint32_t gGpuTurboBusyPct = muyu_gpu_dcvs::kTurboBusyPct;
+static volatile uint32_t gGpuTurboBusyPct = 30u; // runtime default; 30..95 via machdep.muyu_gpu_turbo_busy_pct (policy kTurboBusyPct=70 stays for unit tests)
 extern "C" uint32_t muyu_gpu_turbo_busy_pct(void) {
     return __atomic_load_n(&gGpuTurboBusyPct, __ATOMIC_RELAXED);
 }
