@@ -2,6 +2,8 @@
 # 下一轮 12 GB 集成候选构建与校验清单（NEXT-BUILD-CHECKLIST）
 
 > **状态声明**：本文基于 **2026-12-20** 对本机环境与工作区的只读探查生成。**未执行真实构建、未启动容器守护进程、未执行任何 `adb`/`fastboot`/`ssh` 或设备刷写操作。** 文中命令均为待执行模板；未完成实机验证的功能一律不得表述为“已实机通过”。
+>
+> **最新入口**：提交 `ae0ba2a`（含 `0009..0017`、`Project Overlay` 原型、`arm64-bcm2837-16k-option.patch`、`--page-profile` / `--codesign-pagesize`、`head` 下沉至 `512/480 B`、`ArmSmmu4K`/`DpuSmmu` P0+P1、`MuyuMemoryFdt` 接线等）后的可执行验板流程，请直接跳转到 **[第 10 节：下一次连平板三合一验收配方](#10-下一次连平板三合一验收配方基线-ae0ba2a)**。第 1–9 节保留为早期只读基线记录（其中磁盘余量、补丁序号与 `~/muyu-inputs-12g/` 现状以第 10 节最新核查为准）。
 
 ---
 
@@ -298,3 +300,296 @@ codesign -d --verbose=4 "$OUT/muyu-trace-arm64e" 2>&1 | grep "Page size=4096"
 ```
 
 如要放入 seed 并通过 AMFI，还需把该二进制 cdhash 纳入对应 trustcache（或按既有远程调试方式验证签名策略）。
+
+---
+
+## 10. 下一次连平板三合一验收配方（基线 `ae0ba2a`）
+
+> **事实边界声明（严格区分已实机 vs 未实机）**：
+> - 本节基于 **2026-12-20** 对仓库 `HEAD = ae0ba2a` 与主机的**全离线只读核查**编写；**未执行** `adb`/`fastboot`/`ssh`、**未修改**任何分区/镜像/`scratch-data-nmv2-115g.img`、**未启动** `colima`/容器构建。
+> - **已记录实机事实（历史窗口 C 早启动与基线，离线未重采）**：`sda33`（`macos_esp`）当前已刷入 `esp-c2-winC-cleanskip.img`（`1f15b4ed...`）；开机早日志已见 `skip 1490 / full 0`、`dpu_work p50 = 500 us`、`SubmitManifestFlex dispatch mean = 39 us`、`WS-Metal fin=173/157828`（均值约 `912 us`）；窗口 A/B 基线见 [known-issues.md](known-issues.md)。
+> - **尚未实机验证项（严禁写成已通过）**：窗口 C AB-1（`clean_skip=1` vs `=0`）与目视确认、`kErhaiTraceShown` 无 `-8356 us` 假象与 `gpu_hw_span_events > 0`、`retire_source_` 拆分、`EPSS 95/80/95` + `muyu-thermal-performance=1`、`015cc7e` 5 段 `submit-segs`、`b83e38a` `MuyuMemoryFdt`/`MuyuMemoryHandoff` 动态交接、`ba69bc5` `aperturePage()` 16 KiB 子页修复、`296328c` `ArmSmmu4K`/`DpuSmmu` P0+P1（含可选 bit 52 Contiguous 提示）、`0008..0017` 图形插件补丁、`Project Overlay`（`project-image=1`）、`091cb79` `mixed16k`（`out/k27-16k` + `--codesign-pagesize` 4K/16K 兼容性）。
+> - 所有设备命令均以占位符 `<device>`、`<tablet-ip>`、`<user>` 表示；禁止把 IP、序列号、密码、MAC、SSID、原始 `/chosen/unique-chip-id`、真实 DTB 或专有二进制写入仓库/文档。
+
+### `ae0ba2a` 增量代码与工具就绪快照
+
+| 提交 | 内容摘要 | 当前验证状态 | 关键参考 |
+| --- | --- | --- | --- |
+| `015cc7e` | `NativeAdrenoPublish` 5 段 `SubmitManifestFlex` `submit-segs` 10s 汇总（`ca-metal-stats=1` 或 `MUYU_GPU_TRACE_ON()` 门控） | 主机测试通过，**未上机** | `drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp` |
+| `b83e38a` | `MuyuMemoryFdt` + `MuyuMemoryHandoff` 接入 `boot/darwin/DarwinLoader.c`（保留静态回退） | 主机测试通过，**未接入 EDK2 staging/缓存键、未上机** | `boot/darwin/muyu/` |
+| `ba69bc5` | `DpuFlip.cpp::aperturePage()` 允许 16 KiB CPU 页下 `+0/+4K/+8K/+12K` 4 KiB SMMU 子页 | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
+| `296328c` | `ArmSmmu4K` / `DpuSmmu.h` P0+P1（脏范围 clean、原子 PTE、可选 bit 52 Contiguous、`TLBIASID`/`TLBIVAL` 批处理） | 主机测试通过，**未上机** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
+| `091cb79` | XNU `local/arm64-bcm2837-16k-option.patch`（默认关闭，仅 `-DXNU_ARM64_16K_PAGES=1` 启用） | 补丁入 `series`，**未实机首启** | [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) |
+| `b29cefa` | `TAIL_ONLY_BOOT_PREFIXES` 下沉使 `head` 降至 `512 B`（RAM）/ `480 B`（持久）；新增 `--page-profile 4k\|mixed16k` 与 `build-native-metal-v2.py --codesign-pagesize` | 主机单测通过，**未上机** | [tools/build](../tools/build)、[tools/boot-build-kc.py](../tools/boot-build-kc.py)、[tools/build-native-metal-v2.py](../tools/build-native-metal-v2.py) |
+| `93fd631` | NativeMetal V2 `0009..0016`（PR #84 热路径回移，含 `0014` `NO_CPU_MAP` 占位默认关闭）+ `0017`（`submitSeq` 水线排空） | 离线主机测试通过，**`0008..0017` 均未重种入平板** | [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md) |
+| `fb06676` | `tools/project_overlay.py` 离线原型（USTAR/签名/页粒度/全量 `trustcache` 校验） | 纯合成主机测试通过，**`tools/build` 尚未接入 `--project-image`、未上机** | [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) |
+| `ae0ba2a` | 文档：`HYBRID-16K-STAGE-M1.md`、`UPSTREAM-PATCH-GAP.md`、`S2IDLE-SM8635-PLAN.md`、`AVBTOOL-PIN-PROPOSAL.md`、设备记录草案 | 纯离线文档 | [UPSTREAM-PATCH-GAP.md](UPSTREAM-PATCH-GAP.md) |
+
+---
+
+### 10.1 前置检查（必做）
+
+- [ ] **磁盘余量检查（启动 `colima` 前必须 `>= 40 GiB`）**：主机只读实查 `/System/Volumes/Data` 当前剩余 **`87 GiB`**（已用 `91%`，较早先 `95 GiB` 下降）。若再建 `out/k27-16k` 等大输出目录，务必先 `df -h ~` 复核并清理无用临时产物，避免磁盘打满。
+- [ ] **隔离 12 GB 输入目录核对**：主机只读实查 `~/muyu-inputs-12g/` 已存在（含 `muyu-live-fdt.dtb` `980821` B、`muyu-memory-12g.json` `1271` B、`SHA256SUMS` `171` B）。每次构建**必须显式传入** `--memory-map "$HOME/muyu-inputs-12g/muyu-memory-12g.json"` 与对应 12 GB `--dtb`；**严禁回落到已被 8 GB 覆盖的 `~/muyu-inputs/muyu-memory.json` 与 `~/muyu-inputs/muyu-stock-dtb.dtb`**。
+- [ ] **三份已知回滚 ESP 镜像校验**（主机只读核实存在，每份 `1073741824` B）：
+
+| 回滚基线镜像（`~/muyu-build/persist-esp-12g/`） | 公开哈希前缀 | 主机只读核实 SHA-256 | 用途说明 |
+| --- | --- | --- | --- |
+| `esp-c2-winC-cleanskip.img` | `1f15b4ed...` | `1f15b4ed38664915d99ac05ace67701a59aea17ef1a48d05a8581a62c9e82a29` | 当前 `sda33` 所在镜像（台阶 ① 起点 / 窗口 C 默认回退） |
+| `esp-c2-winB-frametrace.img` | `89166fc2...` | `89166fc2d279a22ae33040c428a3059c0cb23722a16ff8342bb94ec1c3b16855` | 窗口 B `FrameTrace` 基线回退 |
+| `esp-c2-cursor-baseline-no-reset.img` | `db5d74f5...` | `db5d74f5dd2cf0a9626f1c5bdd707aab49985f4906b5cf56469d09411f78bc71` | 更早无自动复位光标基线回退 |
+
+  > 注：本机 `muyu-build/persist-esp-12g/` 下其余中间实验镜像不作为推荐回滚目标；本节仅引用上述三份公开基线。
+
+- [ ] **硬性安全红线（每次连板前逐项复诵）**：
+  - `boot_a` **必须保持原厂 Android**：**严禁**把纯 UEFI `boot-esp-persistent.img` 刷入 `boot_a`；临时测试一律仅用 `fastboot boot <boot.img>`。
+  - 持久更新**唯一允许写入 `/dev/block/sda33`（GPT `PARTLABEL=macos_esp`）**，写入前后必须核对 `readlink -f /dev/block/by-name/macos_esp == /dev/block/sda33`、记录 `OLD`/`NEW` SHA-256 并执行 `dd iflag=direct` 整盘（`262144 × 4096` B）直读校验。
+  - **严禁触碰**第 `1..31` 号分区、全部 `*_b` 槽位、`userdata`、`macos_root`、`macos_data`。离线契约背景见 [PERSIST-SAFETY-CONTRACT.md](PERSIST-SAFETY-CONTRACT.md)。
+- [ ] **EDK2 同步门禁（重编固件前必查）**：
+  - 提交 `b83e38a` 已把 `boot/darwin/muyu/` 下 5 个文件（`MuyuBoardReserved.h`、`MuyuMemoryFdt.c`、`MuyuMemoryFdt.h`、`MuyuMemoryHandoff.c`、`MuyuMemoryHandoff.h`）接入 `boot/darwin/DarwinLoader.c` 与 `DarwinLoader.inf`；
+  - 经核查 `ae0ba2a`，[tools/boot-stage-darwin.py](../tools/boot-stage-darwin.py#L114-L116) 尚未拷贝 `boot/darwin/muyu/*`，[tools/build](../tools/build#L208-L209) `firmware_version()` 亦未哈希 `boot/darwin/muyu/*`；
+  - **在重编任何固件前**，必须先确认 **O3-A** 已将 `boot/darwin/muyu/*` 纳入 `boot-stage-darwin.py` 与 `tools/build` 缓存键（并确认 `--project-image` 接线进度）。
+- [ ] **工具提醒**：`muyu-trace-arm64e` 不在默认 `BOOT.BIN` 内，需按第 9 节交叉编译并确认平板内可执行路径可用；另确认 `015cc7e`（5 段 `submit-segs`）、`296328c`（SMMU P0+P1）、`ba69bc5`（`aperturePage`）均位于窗口 C 之后，**当前 `sda33` 上尚不包含**这些新代码。
+
+---
+
+### 10.2 台阶 ①｜零破坏：当前窗口 C 的 AB-1（`clean_skip=1` vs `=0`）+ 目视确认
+
+> **无需重刷**：当前 `sda33` 已是 `esp-c2-winC-cleanskip.img`（`1f15b4ed...`），直接开机进入 macOS 验收。
+
+1. **开机基线核实**（SSH `<user>@<tablet-ip>`，只读检查）：
+   ```sh
+   sysctl kern.piano_bootargs
+   sysctl machdep.piano_dpu_clean_skip   # 预期为 1
+   ls -la ~/Desktop/persist-check.txt && cat ~/Desktop/persist-check.txt
+   ```
+   - 对照已记录的窗口 C 早启动观测值（历史日志，需本轮确认是否复现）：`skip 1490 / full 0`、`dpu_work p50 = 500 us`、`SubmitManifestFlex dispatch mean = 39 us`、`WS-Metal fin=173/157828`（均 `~912 us`）。
+2. **同窗 AB-1（单次 6 s `muyu-trace` + `WindowServer sample`）**：
+   - 在**相同负载**（如持续拖动同一窗口 6 s）下分别采集 `clean_skip=1` 与 `clean_skip=0`；**一旦目视出现花屏、残影或异常撕裂，立刻执行 `sudo sysctl -w machdep.piano_dpu_clean_skip=0` 止损**。
+   ```sh
+   # A 组：clean_skip=1（保持当前默认值）
+   sudo sysctl -w machdep.piano_dpu_clean_skip=1
+   sudo ./muyu-trace-arm64e capture 6 /tmp/winC-cs1 120 > /tmp/winC-cs1.json &
+   TRACE_PID=$!
+   sudo sample WindowServer 5 -file /tmp/winC-cs1-ws.sample
+   wait "$TRACE_PID"
+
+   # B 组：clean_skip=0（全 clean 对照）
+   sudo sysctl -w machdep.piano_dpu_clean_skip=0
+   sudo ./muyu-trace-arm64e capture 6 /tmp/winC-cs0 120 > /tmp/winC-cs0.json &
+   TRACE_PID=$!
+   sudo sample WindowServer 5 -file /tmp/winC-cs0-ws.sample
+   wait "$TRACE_PID"
+
+   # 记录 dmesg 尾部的 clean 统计行与 WS-Metal 汇总（若日志未滚出）
+   sudo dmesg | grep -E "clean:|WS-Metal|SubmitManifest|WindowServer submits|MuyuCpuFreq|MuyuThermal" | tail -n 60
+   ```
+3. **目视确认清单（`clean_skip=1` 与 `=0` 逐项勾选）**：
+   - [ ] **4K 硬解**播放（无绿屏、闪烁、掉帧卡死、花块）；
+   - [ ] **Safari WebGL2** 渲染（纹理完整、动画连贯、无闪烁/内容撕裂）；
+   - [ ] **残影 / 花屏 / 拖窗边角与光标区域**（无残留旧帧、无脏块；若 `clean_skip=1` 异常，秒改回 `sudo sysctl -w machdep.piano_dpu_clean_skip=0`）。
+4. **Trace 正确性核验（从 `/tmp/winC-cs{1,0}.json` 及 `.gpu.bin`/`.disp.bin` 解码）**：
+   - [ ] **`gpu_hw_span_events > 0`**：确认 JSON 输出中 `gpu_hw_span_events` 非零（依赖 `sheng-gpu-timeline=1`）并记录 `gpu_hw_exec_ms`。
+   - [ ] **`kErhaiTraceShown` 无 `-8356 us` 假象**：直接解析 `.disp.bin` 中 `kind == 21`（[FrameTrace.h](../drivers/soc/frametrace/FrameTrace.h#L39)）的 `c` 字段（有符号 `int32_t` 微秒差 `reportTimeAbs - latchAbs`，`0x80000000` 表示缺失），确认帧间符号与量级合理，排除“测量读早一帧”假象。
+   - [ ] **`retire_source_` 拆分 & `prev_SHOWN -> first_GPU_SUB`**：注意当前 `userland/frametrace-analyze/FrameTraceAnalyze.h` 仅汇总 `gpu_retire_irq` / `gpu_retire_polled`（`c & 1`），**不直接打印** `retire_source_` 或 `prev_SHOWN -> first_GPU_SUB`；需用离线脚本直接读取 `.gpu.bin` 中 `kind == 2`（`kErhaiTraceGpuRetire`）的 `(c >> 1) & 0x3`（`0` = IRQ worker / 其他 polled、`1` = `RetireSourceWait`、`2` = `RetireSourceSubmit`，见 [NativeAdrenoSubmit.h](../drivers/soc/gpu/drivers/Adreno740/NativeAdrenoSubmit.h#L208-L218)），并联立 `.disp.bin` `kind == 21` 与 `.gpu.bin` `kind == 1`（`kErhaiTraceGpuSubmit`）计算相邻帧 `prev_SHOWN -> first_GPU_SUB`（`p50`）。
+
+---
+
+### 10.3 台阶 ②｜单变量：`EPSS` `95/80/95` + `muyu-thermal-performance=1`（保留 `muyu-thermal-off=0` 保护）
+
+> **依据（`O1-E` 离线审计结论，详见 [UPSTREAM-PATCH-GAP.md](UPSTREAM-PATCH-GAP.md#L144-L207)）**：
+> - SM8635 正常桌面温度 `40–55 °C`（`band=0`），限频来自静态策略表 [Governor.h](../drivers/soc/thermal/Governor.h#L48-L60) `limitTargets()` 而非热节流。
+> - **重要陷阱**：**仅提高 `muyu-cpufreq` / `muyu-cpufreq-prime` 无效**——`Profile::AC` 下仍被 `{95,85,80}` 截断（`dom1=2362 MHz`、`dom2=2304 MHz`），`Profile::Battery`/`Unknown` 下更被 `{95,70,60}` 截断（`dom1=2074 MHz`、`dom2 req=1901 / live=2150 MHz`，因共享 APC1 `srb=0x1` 抬升）；且 `dom0` 另受 `kDom0InteractiveMaxPct=65` 限制（`1478 MHz`）。
+> - **必须在有效 AC 外接电源下同时传入 `muyu-thermal-performance=1`**，才会进入 `Profile::Performance` 解锁 `{95,95,95}`（`dom1` → `2803 MHz`、`dom2` → `3014 MHz`）。
+> - **风险提示（必读）**：
+>   - **电池态无效**：拔电或 `AppleSmartBattery` 遥测未就绪（`Unknown`）时仍回落 `{95,70,60}`，必须记录 `MuyuThermal:` 日志里的 `profile`/供电状态后再下结论；
+>   - **散热 / 降频 / 功耗风险**：持续高主频会抬升功耗与结温，**严禁关闭保护**——**必须保留 `muyu-thermal-off=0` 与 `muyu-thermal-shutdown=0`**（维持 `SmoothThermalState` 85/89/93 °C 平滑限频与 105/107 °C 硬件保护，仅记录临界事件不做无人值守停机）。
+>   - 若要避免把其他代码变量混入本台阶，请确认是仅改 `boot-args` 重打包（复用窗口 C 内核/驱动），还是基于 `ae0ba2a`（含 `015cc7e` `submit-segs` 等）重编后一并记录；后者须在对比表中注明代码差异。
+
+1. **精确 `--boot-arg` 增量（在窗口 C 持久参数基础上追加，`--page-profile 4k` 默认）**：
+   ```text
+   --boot-arg muyu-cpufreq=95 \
+   --boot-arg muyu-cpufreq-mid=80 \
+   --boot-arg muyu-cpufreq-prime=95 \
+   --boot-arg muyu-cpufreq-idle=15 \
+   --boot-arg muyu-thermal-performance=1 \
+   --boot-arg muyu-thermal-off=0 \
+   --boot-arg muyu-thermal-shutdown=0
+   ```
+2. **`head <= 780/895` 离线预算核验（`ae0ba2a` `split_boot_args()` 实测值）**：
+
+| 参数组合（`--page-profile`） | `head` / `895` B | `tail` B | 合并 / `4095` B | 重复键 | 结论 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 窗口 C 持久基线（`4k`, `reset_after=0`） | `480` | `570` | `1051` | 无 | ✅ `<= 780` |
+| 窗口 C 纯 RAM 基线（`4k`, `reset_after=600`） | `512` | `592` | `1105` | 无 | ✅ `<= 780` |
+| **台阶 ② EPSS `95/80/95` + `perf=1`（`4k`, 持久）** | **`629`** | `570` | `1200` | 无 | ✅ `<= 780` |
+| 台阶 ③a EPSS + `project-image=1`（`4k`, 持久） | `645` | `570` | `1216` | 无 | ✅ `<= 780` |
+| 台阶 ③b `mixed16k` 纯 RAM（不含 EPSS 变更，`piano-nvram-log=0`） | `530` | `592` | `1123` | 无 | ✅ `<= 780` |
+| 台阶 ③b `mixed16k` 纯 RAM（携带台阶 ② EPSS + `piano-nvram-log=0`） | `679` | `592` | `1272` | 无 | ✅ `<= 780` |
+
+   > 注意：`muyu-cpufreq*` 与 `muyu-thermal-*` 不在 `TAIL_ONLY_BOOT_PREFIXES` 内，会留在 `head` 段。正式构建前务必先跑 `--dry-run` 并把预览串喂给 [tools/check-boot-args.py](../tools/check-boot-args.py) 复核 `head <= 780`（硬件硬上限 `895`）且零重复键：
+   ```sh
+   OUT="$HOME/muyu-build/winD-epss-4k-$(date -u +%Y%m%dT%H%M%SZ)"
+   MEM12="$HOME/muyu-inputs-12g/muyu-memory-12g.json"
+   DTB12="$HOME/muyu-inputs-12g/muyu-live-fdt.dtb"   # 打包前核实 --dtb 所用 12 GB DTB，勿用 ~/muyu-inputs 默认 8 GB 文件
+   SEED="$HOME/muyu-build/persist-esp-12g/scratch-data-nmv2-115g.img"
+   TRUST="$HOME/muyu-build/persist-esp-12g/apple-gpu-nmv2-115g.trustcache"
+
+   python3 tools/build boot --esp --persistent-data --page-profile 4k --reset-after 0 --dry-run \
+     --output "$OUT" --inputs "$HOME/muyu-inputs" \
+     --memory-map "$MEM12" --dtb "$DTB12" \
+     --data-seed "$SEED" --trust-cache "$TRUST" \
+     --boot-arg piano-dpu-cursor-diagnostics=0 --boot-arg piano-dpu-smmu=3 \
+     --boot-arg piano-dpu-clean-skip=1 --boot-arg piano-dpu-clean-threads=2 \
+     --boot-arg native-gop-display-flip-lossless=1 \
+     --boot-arg piano-wifi=8 --boot-arg piano-wifi-country=CN --boot-arg piano-wifi-cal=1 \
+     --boot-arg piano-wifi-qmi-stock=1 --boot-arg piano-wifi-wmiinit-ext=16 \
+     --boot-arg piano-wifi-l6pre=9892799 --boot-arg piano-wifi-l6rxsel=2 \
+     --boot-arg piano-wifi-rxhash=2 --boot-arg piano-wifi-rxhash-postvdev=1 \
+     --boot-arg piano-wifi-l7=7999 --boot-arg piano-wifi-defer=3 \
+     --boot-arg piano-wifi-apple80211=1 --boot-arg piano-wifi-sheng=511 \
+     --boot-arg piano-wifi-native-boot=1 --boot-arg piano-wifi-phy=3 \
+     --boot-arg piano-wifi-boot-on=1 \
+     --boot-arg sheng-gpu-timeline=1 --boot-arg ca-metal-stats=1 \
+     --boot-arg muyu-cpufreq=95 --boot-arg muyu-cpufreq-mid=80 \
+     --boot-arg muyu-cpufreq-prime=95 --boot-arg muyu-cpufreq-idle=15 \
+     --boot-arg muyu-thermal-performance=1 \
+     --boot-arg muyu-thermal-off=0 --boot-arg muyu-thermal-shutdown=0 \
+     | tail -n 1 | xargs -0 -I{} python3 tools/check-boot-args.py --boot-args="{}"
+   ```
+   - 核查 `dmesg` / `IOLog`：确认 `MuyuThermal: guard armed (... baseCpuPct=95% midPct=80% primePct=95% idlePct=15% ...)`、`dom1/dom2` 的 `live=` 与 `req=`、`stage=` / `band=`、`clamp_episodes`，以及（若含 `015cc7e`）`MuyuGpu: WindowServer submit-segs 10s` 五段延迟汇总。
+   - **与台阶 ① 同口径采集**：使用完全相同的 6 s `muyu-trace capture` + `sample WindowServer` 流程，在 AC 态对比 `10.5` 表 5 项核心指标。
+
+---
+
+### 10.4 台阶 ③｜`Project Overlay` 上线 `0008..0017`（零动 `macos_data`） + 独立 `out/k27-16k` 16 KiB 纯 RAM 首启对照
+
+#### 3a：`Project Overlay` 上线 `0008..0017`（保持 `macos_data` 字节零改动）
+
+> **接线状态提醒（截至 `ae0ba2a`）**：[tools/build](../tools/build) 与 [tools/boot-build-kc.py](../tools/boot-build-kc.py) **尚未接入 `--project-image` 参数**；须等待 **O3-A** 完成 `--project-image` 接线（及真实 APFS `stage_project()` / `packed_ramdisk.py` / `trust_gate.gate()` 终验）后方可执行真机构建。设计与离线原型见 [PROJECT-OVERLAY-PLAN.md](PROJECT-OVERLAY-PLAN.md) 与 [tools/project_overlay.py](../tools/project_overlay.py)。
+
+1. **构建门禁（待 O3-A 接线完成后执行）**：
+   - 显式传 12 GB `--memory-map "$HOME/muyu-inputs-12g/muyu-memory-12g.json"` 与对应 12 GB `--dtb`（绝不省略）。
+   - **固定原 `data_seed` 字节不变**（`scratch-data-nmv2-115g.img` 绝不重打/修改），以保持 `SHNGSEED2` `seedIdentity` 完全一致；**严禁传 `data-store-replace=1`**，零写/零清 `macos_data`。
+   - **全量 Mach-O `trustcache` 校验**：对最终 `root + data_seed + scratch-project.img` 执行 `tools/project_overlay.py --verify`（及 `image/trust_gate.py` `gate()`），确认 `seed + project <= 256 MiB` 且全部可签名切片 100% 覆盖、`--pagesize 4096` 与 `4k` 内核匹配、`NativeAdrenoMetalV2.publish` 位于 `required_markers`。
+   - 透传 `--project-image <scratch-project.img>` 与 `--boot-arg project-image=1`，按 `10.3` 表复核 `head <= 780/895`（含台阶 ② EPSS 时实测 `645/895`）。
+   - **`0014` `NO_CPU_MAP` 必须保持关闭**：在 `nm_v2_resource_reset_ubwc_flags` 完成 GPU-timeline 延迟清零闭环前，**严禁**从 FFI/ObjC 传入 `0x20`（见 [userland/native-metal-v2/README.md](../userland/native-metal-v2/README.md#L23)）。
+   - **`0017` 可做 AB 对照**：默认启用 `submitSeq` 水线排空；若需与旧全排空行为对照或紧急止损，在 `WindowServer` 环境中设置 `NM_V2_WS_FULL_DRAIN=1` 强制回退全排空。
+2. **启动日志与功能验收**：
+   - [ ] 核查开机日志确认 **`project image: ..., stage 5, ..., 0 refused, status 0`**（`native_project_stage=5`、`refused=0`、`status=0`）。
+   - [ ] 核查 `NativeRamBlock` 日志确认 `macos_data` 正常恢复（`state 2 resumed`，未打印 seed 不匹配回退易失）。
+   - [ ] 对比 **`WS-Metal fin`（次/总 `us`/均值）与 `enc`** 相对窗口 C `173/157828`（约 `912 us`/次）的变化，并记录 `10.5` 表全部 5 项指标与护栏指标。
+   - [ ] 如使用选型 B（`Library/GPUBundles` 只读 `bindfs` 替换）或选型 A（`System/Library/Extensions` `MNT_UNION`），确认无 `EROFS` 写入失败与 AMFI 拒载。
+
+#### 3b：独立 `out/k27-16k` 16 KiB 纯 RAM / 临时测试首启对照
+
+> **隔离红线**：**绝不覆写持久 `macos_esp` 或 `macos_data`**；本阶段仅产出独立目录的纯 RAM 临时 `boot.img`，使用 `fastboot boot` 启动验证，通过后再讨论持久化迁移。
+
+1. **构建关键约束（依据 [HYBRID-16K-STAGE-M1.md](HYBRID-16K-STAGE-M1.md) 与 `ae0ba2a` 实查）**：
+   - **独立输出目录**：例如 `OUT16="$HOME/muyu-build/k27-16k-$(date -u +%Y%m%dT%H%M%SZ)"`（严禁复用 `4k` 构建目录）。
+   - **页表配置**：传 **`--page-profile mixed16k`**（开启 `-DXNU_ARM64_16K_PAGES=1`，默认值 **`vm_compression_limit=163840`** = `2.5 GiB` @ 16 KiB；若要 `6 GiB` 则显式传 `--boot-arg vm_compression_limit=393216`；**绝不可把 4K 页数 `655360`/`1572864` 原样带入**，否则分别膨胀成 `10 GiB`/`24 GiB`）。
+   - **保持 `-DXNU_NATIVE_CS_HASH_CACHE=1`**：`NativeUfs.cpp:2413-2422` 对 `cs_native4k_*` 有无条件链接依赖，不可直接改 `0`；`PAGE_SHIFT == 14` 下运行期会自动旁路 pre-hash。
+   - **Metal 插件签名页粒度实机待验**：`tools/build-native-metal-v2.py --codesign-pagesize` 已支持 `4096|16384`（注意当前 `tools/build native-metal-v2` 入口**尚未透传** `--codesign-pagesize`，若需测 `16384` 重签请直接调用 `tools/build-native-metal-v2.py --codesign-pagesize 16384` 并配对重算 `trustcache`）。macOS 27.3 AMFI/`dyld` 在 16 KiB 内核下对 `4096` vs `16384` 签名插件的兼容性**必须实机核验**。
+   - **纯 RAM 启动参数**：**不传** `--persistent-data`（默认生成 `data-persist=0 data-volatile-mib=3072 data-volatile-reserve-mib=512`），并显式加 `--boot-arg piano-nvram-log=0`；**确认不触碰 `macos_esp`/`macos_data`**。
+   - **SMMU/DPU 新改动协同验证**：本镜像将同时带入 `ba69bc5`（`aperturePage()` 16 KiB 子页）与 `296328c`（`ArmSmmu4K`/`DpuSmmu` P0+P1；注意 bit 52 Contiguous 提示为 `ArmSmmu4KBuildFlagContiguous` opt-in，SM8635 MMU-500 兼容性待实机验证）。
+2. **模板命令（先 `--dry-run` 验 `head <= 780/895`）**：
+   ```sh
+   OUT16="$HOME/muyu-build/k27-16k-$(date -u +%Y%m%dT%H%M%SZ)"
+   MEM12="$HOME/muyu-inputs-12g/muyu-memory-12g.json"
+   DTB12="$HOME/muyu-inputs-12g/muyu-live-fdt.dtb"
+   SEED="$HOME/muyu-build/persist-esp-12g/scratch-data-nmv2-115g.img"       # 若测试 16K 重签插件，改用独立临时 RAM seed/trustcache
+   TRUST="$HOME/muyu-build/persist-esp-12g/apple-gpu-nmv2-115g.trustcache"
+
+   python3 tools/build boot --page-profile mixed16k --reset-after 600 --dry-run \
+     --output "$OUT16" --inputs "$HOME/muyu-inputs" \
+     --memory-map "$MEM12" --dtb "$DTB12" \
+     --data-seed "$SEED" --trust-cache "$TRUST" \
+     --boot-arg piano-nvram-log=0 \
+     --boot-arg piano-dpu-cursor-diagnostics=0 --boot-arg piano-dpu-smmu=3 \
+     --boot-arg piano-dpu-clean-skip=1 --boot-arg piano-dpu-clean-threads=2 \
+     --boot-arg native-gop-display-flip-lossless=1 \
+     --boot-arg piano-wifi=8 --boot-arg piano-wifi-country=CN --boot-arg piano-wifi-cal=1 \
+     --boot-arg piano-wifi-qmi-stock=1 --boot-arg piano-wifi-wmiinit-ext=16 \
+     --boot-arg piano-wifi-l6pre=9892799 --boot-arg piano-wifi-l6rxsel=2 \
+     --boot-arg piano-wifi-rxhash=2 --boot-arg piano-wifi-rxhash-postvdev=1 \
+     --boot-arg piano-wifi-l7=7999 --boot-arg piano-wifi-defer=3 \
+     --boot-arg piano-wifi-apple80211=1 --boot-arg piano-wifi-sheng=511 \
+     --boot-arg piano-wifi-native-boot=1 --boot-arg piano-wifi-phy=3 \
+     --boot-arg piano-wifi-boot-on=1 \
+     --boot-arg sheng-gpu-timeline=1 --boot-arg ca-metal-stats=1 \
+     | tail -n 1 | xargs -0 -I{} python3 tools/check-boot-args.py --boot-args="{}"
+   # 单变量 4K->16K 对比时实测 head=530/895 tail=592 merged=1123/4095；
+   # 如需 6 GiB 压缩预算再追加 --boot-arg vm_compression_limit=393216（勿用 1572864）。
+   # 仅允许临时加载：fastboot -s <device> boot "$OUT16/boot.img"（切勿刷入 boot_a / macos_esp）。
+   ```
+   - 首启检查项：内核启动 `hw.pagesize == 16384`、无 L0 shim 异常 / `aperturePage` 拒页、AMFI 对 4K vs 16K 签名插件加载结果、`vm_compression_limit` 生效字节数、`NativeRamBlock` 与 `PianoVideo`/`PianoWifi` 4 KiB 设备粒度正常工作。
+
+---
+
+### 10.5 统一 `5` 项同口径 AB 指标表与护栏指标
+
+> 采集口径统一：**相同负载、连续 6 s `muyu-trace capture 6 <prefix> 120` + 同段 `sample WindowServer 5`**，并记录环境（AC/电池、亮度、环境温度、代码提交/镜像 SHA 前缀）。
+
+#### 核心 `5` 项 AB 指标
+
+| # | 指标 | 数据来源 | 窗口 C 已知参考 | ① `clean_skip=0` vs `1` | ② `EPSS 95/80/95 + perf=1` | ③a `Overlay 0008..0017` | ③b `k27-16k` 纯 RAM |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `avg_fps` / `long_frame_pct` | `muyu-trace` JSON | 窗口 A/B `79.8 fps`（窗口 C 待同口径采） | 待测 | 待测 | 待测 | 待测 |
+| 2 | `dpu_work_us`（`p50`） | `muyu-trace` JSON | 窗口 C 早日志 `500 us` | 待测 | 待测 | 待测 | 待测 |
+| 3 | `prev_SHOWN -> first_GPU_SUB`（`p50`） | `.disp.bin` `kErhaiTraceShown(21)` + `.gpu.bin` `kErhaiTraceGpuSubmit(1)` 离线计算 | 待采 | 待测 | 待测 | 待测 | 待测 |
+| 4 | `WS-Metal fin`（次 / 总 `us` / 均值）+ `enc` | `dmesg` `WS-Metal` 行（`ca-metal-stats=1`） | 窗口 C 早日志 `fin=173/157828`（约 `912 us`/次）；`enc` 待记 | 待测 | 待测 | 待测 | 待测 |
+| 5 | `CGXRunOneEventPass` 占比 | `sample WindowServer 5` 主线程栈 | 窗口 A/B `45.3%`（窗口 C 待同口径采） | 待测 | 待测 | 待测 | 待测 |
+
+#### 护栏指标（同步记录，用于排障与防退化）
+
+| 护栏指标 | 来源 / 说明 |
+| --- | --- |
+| `gpu_hw_exec_ms`（`p50`/`p95`/`max`） | `muyu-trace` JSON（须先确认 `gpu_hw_span_events > 0`，依赖 `sheng-gpu-timeline=1`） |
+| `submit-segs`（5 段：`wait_lock` / `retire_sync` / `publish` / `framed` / `tail`） | `dmesg` `MuyuGpu: WindowServer submit-segs 10s`（仅 `015cc7e` 及之后固件可见） |
+| `muyu_thermal`（温度 / `dom0,1,2` `live` vs `req` / `band` / `stage` / `clamp_episodes`） | `dmesg` `MuyuThermal:` 与 `MuyuCpuFreq(` 行（台阶 ② 必核 AC 态与热保护未触发） |
+| 辅检：`clean: skip/full/failed/underruns`、`kErhaiTraceShown` delta、`retire_source_` 拆分 | `dmesg` `clean:` 行 + `.disp.bin` `kind==21` + `.gpu.bin` `kind==2` `(c >> 1) & 3` |
+
+---
+
+### 10.6 一键回退命令（Android → `/dev/block/sda33` `macos_esp`）
+
+> **仅限回退 `macos_esp`（`sda33`）**；`boot_a` 保持原厂 Android，`1..31`/`*_b`/`userdata`/`macos_root`/`macos_data` 零触碰。以下脚本使用 `<device>` 占位符（不写序列号/IP），执行前在主机选定目标回滚镜像 `IMG` 与对应 `EXPECTED_SHA`。需在 Android 侧具备 root（`su -c`），并确认设备端 `dd` 支持 `iflag=direct`：
+
+```bash
+set -euo pipefail
+
+DEVICE="<device>"
+BASE="$HOME/muyu-build/persist-esp-12g"
+
+# 三选一（取消要回退的那一行注释）：
+IMG="$BASE/esp-c2-winC-cleanskip.img";            EXPECTED_SHA="1f15b4ed38664915d99ac05ace67701a59aea17ef1a48d05a8581a62c9e82a29"
+# IMG="$BASE/esp-c2-winB-frametrace.img";         EXPECTED_SHA="89166fc2d279a22ae33040c428a3059c0cb23722a16ff8342bb94ec1c3b16855"
+# IMG="$BASE/esp-c2-cursor-baseline-no-reset.img"; EXPECTED_SHA="db5d74f5dd2cf0a9626f1c5bdd707aab49985f4906b5cf56469d09411f78bc71"
+
+# 1) 主机侧校验源镜像完整 SHA-256 与长度（1 GiB = 262144 * 4096 B）
+HOST_SHA="$(shasum -a 256 "$IMG" | awk '{print $1}')"
+HOST_BYTES="$(wc -c < "$IMG" | tr -d ' ')"
+test "$HOST_SHA" = "$EXPECTED_SHA"
+test "$HOST_BYTES" -eq 1073741824
+echo "HOST_SHA=$HOST_SHA ($HOST_BYTES B)"
+
+# 2) 设备侧核验 macos_esp 解析路径 == /dev/block/sda33 并记录写入前 OLD SHA-256（整盘直读）
+REAL_DEV="$(adb -s "$DEVICE" shell "su -c 'readlink -f /dev/block/by-name/macos_esp'" | tr -d '\r')"
+test "$REAL_DEV" = "/dev/block/sda33"
+OLD_SHA="$(adb -s "$DEVICE" shell "su -c 'dd if=/dev/block/sda33 bs=4096 count=262144 iflag=direct status=none | sha256sum'" | awk '{print $1}' | tr -d '\r')"
+echo "OLD_SHA=$OLD_SHA ($REAL_DEV)"
+
+# 3) 推送至临时文件、设备侧校验后写入 /dev/block/sda33
+STAGE="/data/local/tmp/macos_esp_rollback.img"
+adb -s "$DEVICE" push "$IMG" "$STAGE"
+STAGE_SHA="$(adb -s "$DEVICE" shell "su -c 'sha256sum $STAGE'" | awk '{print $1}' | tr -d '\r')"
+test "$STAGE_SHA" = "$EXPECTED_SHA"
+adb -s "$DEVICE" shell "su -c 'dd if=$STAGE of=/dev/block/sda33 bs=4096 conv=fsync status=none && sync'"
+
+# 4) 整盘直读回读校验 NEW SHA-256，完成后清理临时文件
+NEW_SHA="$(adb -s "$DEVICE" shell "su -c 'dd if=/dev/block/sda33 bs=4096 count=262144 iflag=direct status=none | sha256sum'" | awk '{print $1}' | tr -d '\r')"
+echo "NEW_SHA=$NEW_SHA"
+test "$NEW_SHA" = "$EXPECTED_SHA"
+adb -s "$DEVICE" shell "su -c 'rm -f $STAGE && sync'"
+echo "ROLLBACK VERIFIED OK: $REAL_DEV == $EXPECTED_SHA"
+```
