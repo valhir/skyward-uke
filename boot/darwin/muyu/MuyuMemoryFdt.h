@@ -22,6 +22,13 @@ typedef unsigned long      mm_size;
 #define MM_LOW_LIMIT      0x100000000ULL
 #define MM_MAIN_ALIGN     0x200000ULL
 
+// Conservative SM8635 12 GiB top-of-DRAM guard matching tools/muyu_memory_dynamic.py.
+// Live 12 GiB FDT omits a named /reserved-memory node for this 1 MiB tail; 8 GiB and
+// non-SM8635 geometries must never receive it.
+#define MM_MUYU_12G_DRAM_SIZE         (12ULL * 1024ULL * 1024ULL * 1024ULL)
+#define MM_MUYU_12G_TOP_RESERVE_START 0xAFFF00000ULL
+#define MM_MUYU_12G_TOP_RESERVE_END   0xB00000000ULL
+
 #define MM_MAX_FDT_SIZE   (16U * 1024U * 1024U)
 #define MM_MAX_BANKS      16U
 #define MM_MAX_MAIN       64U
@@ -39,6 +46,10 @@ typedef unsigned long      mm_size;
 #define MM_FLAG_REJECT_RESERVED_OVERLAP   (1U << 0)
 #define MM_FLAG_REJECT_UNKNOWN_RESERVED   (1U << 1)
 #define MM_FLAG_REJECT_UNALIGNED_RESERVED (1U << 2)
+// Default (neither flag set) is "auto": reserve [0xafff00000, 0xb00000000) only for
+// SM8635 12 GiB DDR geometry. NONE disables it (raw FDT view); 12G requires it (fail-closed).
+#define MM_FLAG_SKU_TOP_RESERVE_NONE      (1U << 3)
+#define MM_FLAG_SKU_TOP_RESERVE_12G       (1U << 4)
 
 enum mm_status {
     MM_OK = 0,
@@ -93,6 +104,7 @@ enum mm_status {
     MM_ERR_DDR_ROW_OVERLAP,
     MM_ERR_NAME_TOO_LONG,
     MM_ERR_INVALID_REGION_KIND,
+    MM_ERR_SKU_TOP_RESERVE_MISMATCH,
 };
 
 struct mm_range {
@@ -115,6 +127,7 @@ struct mm_parse_info {
     mm_u32 zero_len_ddr;
     mm_u32 zero_len_memory;
     mm_u32 zero_len_reserved_static;
+    mm_u32 sku_top_reserved_count;
 };
 
 struct mm_memory_layout {

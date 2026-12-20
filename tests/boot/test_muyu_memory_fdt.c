@@ -276,7 +276,8 @@ static void print_info(const struct mm_parse_info *info)
         ",\"reserved_overlap_count\":%" PRIu32
         ",\"zero_len_entries\":{\"ddr_regions\":%" PRIu32
         ",\"memory\":%" PRIu32
-        ",\"reserved_static\":%" PRIu32 "}}",
+        ",\"reserved_static\":%" PRIu32 "}"
+        ",\"sku_top_reserved_count\":%" PRIu32 "}",
         info->fdt_totalsize,
         info->fdt_version,
         info->fdt_last_comp_version,
@@ -290,7 +291,8 @@ static void print_info(const struct mm_parse_info *info)
         info->reserved_overlap_count,
         info->zero_len_ddr,
         info->zero_len_memory,
-        info->zero_len_reserved_static);
+        info->zero_len_reserved_static,
+        info->sku_top_reserved_count);
 }
 
 static int run_self_test(void)
@@ -353,8 +355,24 @@ static int run_self_test(void)
         goto fail;
     }
     if (strcmp(mm_status_string(MM_OK), "ok") != 0 ||
-        strcmp(mm_status_string(MM_ERR_MISSING_DDR), "missing /ddr-regions node") != 0) {
+        strcmp(mm_status_string(MM_ERR_MISSING_DDR), "missing /ddr-regions node") != 0 ||
+        strcmp(mm_status_string(MM_ERR_SKU_TOP_RESERVE_MISMATCH), "sku top reserve 12g geometry mismatch") != 0) {
         fprintf(stderr, "self-test: mm_status_string mismatch\n");
+        goto fail;
+    }
+
+    // Mutually exclusive sku_top_reserve flags rejected.
+    if (mm_parse_fdt_ex(NULL, 0U, NULL, 0U,
+                        MM_FLAG_SKU_TOP_RESERVE_NONE | MM_FLAG_SKU_TOP_RESERVE_12G,
+                        layout, NULL, &err) != 0 ||
+        err != MM_ERR_INVALID_ARG) {
+        fprintf(stderr, "self-test: conflicting sku_top_reserve flags accepted\n");
+        goto fail;
+    }
+    if (MM_MUYU_12G_DRAM_SIZE != 12ULL * 1024ULL * 1024ULL * 1024ULL ||
+        MM_MUYU_12G_TOP_RESERVE_START != 0xAFFF00000ULL ||
+        MM_MUYU_12G_TOP_RESERVE_END != 0xB00000000ULL) {
+        fprintf(stderr, "self-test: 12g top reserve constants mismatch\n");
         goto fail;
     }
 
@@ -428,6 +446,18 @@ int main(int argc, char **argv)
             flags |= MM_FLAG_REJECT_UNKNOWN_RESERVED;
         } else if (strcmp(argv[i], "--reject-unaligned") == 0) {
             flags |= MM_FLAG_REJECT_UNALIGNED_RESERVED;
+        } else if (strcmp(argv[i], "--sku-top-reserve") == 0 && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (strcmp(mode, "auto") == 0) {
+                flags &= ~(MM_FLAG_SKU_TOP_RESERVE_NONE | MM_FLAG_SKU_TOP_RESERVE_12G);
+            } else if (strcmp(mode, "none") == 0) {
+                flags = (flags & ~MM_FLAG_SKU_TOP_RESERVE_12G) | MM_FLAG_SKU_TOP_RESERVE_NONE;
+            } else if (strcmp(mode, "12g") == 0) {
+                flags = (flags & ~MM_FLAG_SKU_TOP_RESERVE_NONE) | MM_FLAG_SKU_TOP_RESERVE_12G;
+            } else {
+                fprintf(stderr, "invalid --sku-top-reserve mode: %s\n", mode);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--summary") == 0) {
             summary_only = 1;
         } else if (strcmp(argv[i], "--unaligned-fdt") == 0) {

@@ -325,7 +325,8 @@ TryBundle:
     UINT64 main_span = mMemorySelection.main_span;
     UINT64 main_usable = mMemorySelection.main_usable;
 
-    UINT64 slide_in_block = kernel.Base & (SIZE_2MB - 1);
+    STATIC_ASSERT(SIZE_32MB == DARWINBOOT_BLOCK_SIZE, "SIZE_32MB must match WindowSize.h");
+    UINT64 slide_in_block = kernel.Base & (SIZE_32MB - 1);
     UINT64 address = ram.Address + slide_in_block;
     UINT64 kernel_span = kernel.End - kernel.Base;
     UINT64 args_pa = ALIGN_VALUE(address + kernel_span, SIZE_16KB);
@@ -335,7 +336,9 @@ TryBundle:
     UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
     UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
     UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
-    if (ram.Address != main_base || address < ram.Address || address + kernel_span < address ||
+    if (ram.Address != main_base || (ram.Address & (SIZE_32MB - 1)) != 0 ||
+        ram.Address + ram.Length < ram.Address ||
+        address < ram.Address || address + kernel_span < address ||
         args_pa < address + kernel_span || (UINTN)tree < args_pa || tree_cap < tree_bytes ||
         (UINTN)tree + tree_cap < (UINTN)tree || seed_pa < (UINTN)tree + tree_cap ||
         seed_pa + input->seed_bytes < seed_pa || trust_pa < seed_pa + input->seed_bytes ||

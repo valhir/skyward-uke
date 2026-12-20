@@ -96,9 +96,9 @@ static int mh_has_nul(const mm_u8 *p, mm_size n)
 }
 
 // Note: SM8635 12 GB live FDT has high DDR span ~0x27ff00000 (> 8 GiB and 1 MiB-aligned,
-// not 2 MiB-aligned due to the top 1 MiB reservation), so WindowSize.h's old 8 GiB/2 MiB bound
-// cannot be used here. Enforce >= 256 MiB, <= 64 GiB, and 4 KiB page alignment; callers still
-// verify exact equality against the selected layout's main_span.
+// not 2 MiB-aligned due to the top 1 MiB reservation). Mirrors DarwinWindowSizeValid() in
+// DarwinBoot/WindowSize.h: enforce >= 256 MiB, <= 64 GiB, and 4 KiB page alignment; callers
+// still verify exact equality against the selected layout's main_span.
 static int mh_window_size_valid(mm_u64 size)
 {
     return size >= 0x10000000ULL && size <= 0x1000000000ULL &&

@@ -584,6 +584,7 @@ static int mm_compute_layout(
     mm_u32 board_reserved_count,
     mm_u32 flags,
     struct mm_memory_layout *out,
+    struct mm_parse_info *info,
     enum mm_status *err_out)
 {
     if (board_reserved_count > 0U && board_reserved == NULL) {
@@ -642,6 +643,30 @@ static int mm_compute_layout(
         return mm_fail(MM_ERR_HLOS_OUTSIDE_BANKS, err_out);
     }
 
+    mm_u64 total_dram = 0ULL;
+    for (mm_u32 i = 0U; i < out->bank_count; ++i) {
+        mm_u64 span = out->banks[i].end - out->banks[i].start;
+        if (total_dram > MM_U64_MAX - span) {
+            return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
+        }
+        total_dram += span;
+    }
+
+    int apply_sku_top = 0;
+    if ((flags & MM_FLAG_SKU_TOP_RESERVE_NONE) == 0U) {
+        struct mm_range top_bank = out->banks[out->bank_count - 1U];
+        int is_muyu_12g =
+            total_dram == MM_MUYU_12G_DRAM_SIZE &&
+            top_bank.start <= MM_MUYU_12G_TOP_RESERVE_START &&
+            top_bank.end == MM_MUYU_12G_TOP_RESERVE_END;
+        if ((flags & MM_FLAG_SKU_TOP_RESERVE_12G) != 0U && !is_muyu_12g) {
+            return mm_fail(MM_ERR_SKU_TOP_RESERVE_MISMATCH, err_out);
+        }
+        if (is_muyu_12g) {
+            apply_sku_top = 1;
+        }
+    }
+
     // Collect and round outward all retained reservations (memreserve + static + board-fixed).
     mm_u32 fdt_retained = st->memreserve_count + st->flat_static_count;
     if (fdt_retained > MM_MAX_TEMP || board_reserved_count > MM_MAX_HELD - fdt_retained) {
@@ -680,6 +705,26 @@ static int mm_compute_layout(
         st->held_count += 1U;
     }
     st->held_count = mm_merge_in_place(st->held, st->held_count);
+    if (apply_sku_top) {
+        int covered = 0;
+        for (mm_u32 i = 0U; i < st->held_count; ++i) {
+            if (st->held[i].start <= MM_MUYU_12G_TOP_RESERVE_START &&
+                st->held[i].end >= MM_MUYU_12G_TOP_RESERVE_END) {
+                covered = 1;
+                break;
+            }
+        }
+        if (!covered) {
+            if (st->held_count >= MM_MAX_HELD) {
+                return mm_fail(MM_ERR_CAP_RETAINED, err_out);
+            }
+            st->held[st->held_count].start = MM_MUYU_12G_TOP_RESERVE_START;
+            st->held[st->held_count].end = MM_MUYU_12G_TOP_RESERVE_END;
+            st->held_count += 1U;
+            st->held_count = mm_merge_in_place(st->held, st->held_count);
+        }
+        info->sku_top_reserved_count = 1U;
+    }
 
     // Stream subtract(granted, held), shrink inward to 4 KiB pages, and split at 4 GiB.
     mm_u32 j = 0U;
@@ -777,7 +822,7 @@ static int mm_compute_layout(
         return mm_fail(MM_ERR_CAP_RESERVED, err_out);
     }
 
-    // Ensure no board-fixed reservation byte leaked into usable RAM.
+    // Ensure no board-fixed or SKU top reservation byte leaked into usable RAM.
     for (mm_u32 i = 0U; i < board_reserved_count; ++i) {
         mm_u64 ra = board_reserved[i].start;
         mm_u64 rb = board_reserved[i].end;
@@ -787,16 +832,17 @@ static int mm_compute_layout(
             }
         }
     }
+    if (apply_sku_top) {
+        for (mm_u32 k = 0U; k < free_count; ++k) {
+            if (free_all[k].start < MM_MUYU_12G_TOP_RESERVE_END &&
+                MM_MUYU_12G_TOP_RESERVE_START < free_all[k].end) {
+                return mm_fail(MM_ERR_BOARD_RSV_LEAK, err_out);
+            }
+        }
+    }
 
     out->dram_base = out->banks[0].start;
-    out->dram_size = 0U;
-    for (mm_u32 i = 0U; i < out->bank_count; ++i) {
-        mm_u64 span = out->banks[i].end - out->banks[i].start;
-        if (out->dram_size > MM_U64_MAX - span) {
-            return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
-        }
-        out->dram_size += span;
-    }
+    out->dram_size = total_dram;
 
     out->main_base = out->main[0].start;
     out->main_span = out->main[out->main_count - 1U].end - out->main_base;
@@ -833,6 +879,13 @@ int mm_parse_fdt_ex(
         return mm_fail(MM_ERR_INVALID_ARG, err_out);
     }
     mm_zero(out, sizeof(*out));
+    if ((flags & MM_FLAG_SKU_TOP_RESERVE_NONE) != 0U &&
+        (flags & MM_FLAG_SKU_TOP_RESERVE_12G) != 0U) {
+        if (info_out != NULL) {
+            *info_out = info;
+        }
+        return mm_fail(MM_ERR_INVALID_ARG, err_out);
+    }
     if (fdt == NULL || fdt_cap < MM_FDT_HEADER_SIZE) {
         if (info_out != NULL) {
             *info_out = info;
@@ -1096,7 +1149,7 @@ int mm_parse_fdt_ex(
         goto fail_cleanup;
     }
 
-    if (!mm_compute_layout(&st, board_reserved, board_reserved_count, flags, out, &status)) {
+    if (!mm_compute_layout(&st, board_reserved, board_reserved_count, flags, out, &info, &status)) {
         goto fail_cleanup;
     }
 
@@ -1523,6 +1576,7 @@ const char *mm_status_string(enum mm_status status)
     case MM_ERR_DDR_ROW_OVERLAP: return "DDR row overlap in FD plan";
     case MM_ERR_NAME_TOO_LONG: return "FD row name too long";
     case MM_ERR_INVALID_REGION_KIND: return "invalid base region kind";
+    case MM_ERR_SKU_TOP_RESERVE_MISMATCH: return "sku top reserve 12g geometry mismatch";
     default: return "unknown error";
     }
 }

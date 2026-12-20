@@ -167,6 +167,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         blob: bytes,
         *,
         board_reserved=(),
+        sku_top_reserve: str | None = None,
         reject_overlap: bool = False,
         reject_unknown: bool = False,
         reject_unaligned: bool = False,
@@ -177,6 +178,8 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         cmd = [str(self._bin), "--parse", str(fdt_file)]
         if board_reserved:
             cmd.extend(["--board-reserved", fmt_board_reserved(board_reserved)])
+        if sku_top_reserve is not None:
+            cmd.extend(["--sku-top-reserve", sku_top_reserve])
         if reject_overlap:
             cmd.append("--reject-overlap")
         if reject_unknown:
@@ -224,15 +227,18 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         blob: bytes,
         *,
         board_reserved=(),
+        sku_top_reserve: str | None = None,
         reject_overlap: bool = False,
         reject_unknown: bool = False,
         reject_unaligned: bool = False,
         unaligned_fdt: bool = False,
     ) -> tuple[dict, dict]:
+        py_mode = sku_top_reserve if sku_top_reserve is not None else "auto"
         _, py_layout, py_parsed = DYN["extract_from_fdt"](
             blob,
             board_dts=None,
             board_reserved=board_reserved,
+            sku_top_reserve=py_mode,
             reject_reserved_overlap=reject_overlap,
             reject_unknown_reserved=reject_unknown,
             reject_unaligned_reserved=reject_unaligned,
@@ -241,6 +247,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         rc, c_out = self._run_c_parse(
             blob,
             board_reserved=board_reserved,
+            sku_top_reserve=sku_top_reserve,
             reject_overlap=reject_overlap,
             reject_unknown=reject_unknown,
             reject_unaligned=reject_unaligned,
@@ -275,6 +282,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         ):
             self.assertEqual(c_out["info"][field], py_summary[field], f"mismatch in info.{field}")
         self.assertEqual(c_out["info"]["fdt_last_comp_version"], py_parsed["header"]["last_comp_version"])
+        self.assertEqual(c_out["info"]["sku_top_reserved_count"], len(py_layout["sku_top_reserved"]))
         return py_layout, c_out
 
     def _assert_rejected_by_both(
@@ -282,15 +290,18 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         blob: bytes,
         *,
         board_reserved=(),
+        sku_top_reserve: str | None = None,
         reject_overlap: bool = False,
         reject_unknown: bool = False,
         reject_unaligned: bool = False,
     ) -> dict:
+        py_mode = sku_top_reserve if sku_top_reserve is not None else "auto"
         with self.assertRaises(MemoryLayoutError):
             DYN["extract_from_fdt"](
                 blob,
                 board_dts=None,
                 board_reserved=board_reserved,
+                sku_top_reserve=py_mode,
                 reject_reserved_overlap=reject_overlap,
                 reject_unknown_reserved=reject_unknown,
                 reject_unaligned_reserved=reject_unaligned,
@@ -298,6 +309,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         rc, c_out = self._run_c_parse(
             blob,
             board_reserved=board_reserved,
+            sku_top_reserve=sku_top_reserve,
             reject_overlap=reject_overlap,
             reject_unknown=reject_unknown,
             reject_unaligned=reject_unaligned,
@@ -332,6 +344,127 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         self.assertEqual(DYN["subtract"](hole_12g, c12["main"]), hole_12g)
         self.assertEqual(py8["main"], c8["main"])
         self.assertEqual(py12["main"], c12["main"])
+
+    def test_12g_top_1mib_policy_parity(self) -> None:
+        top_guard = [0xAFFF00000, 0xB00000000]
+        raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
+        guarded12_blob = make_synthetic_12g_fdt(include_top_guard=True)
+        fdt8_blob = make_synthetic_8g_fdt()
+
+        # Default (flags=0 -> auto) on 12 GB without top_guard reserves 0xafff00000..0xb00000000.
+        _, c12_auto = self._assert_parse_parity(raw12_blob, board_reserved=SYN_BOARD_RESERVED)
+        self.assertEqual(c12_auto["info"]["sku_top_reserved_count"], 1)
+        self.assertEqual(c12_auto["main_base"] + c12_auto["main_span"], 0xAFFF00000)
+        self.assertEqual(c12_auto["main_span"], 0x27FF00000)
+        self.assertIn(top_guard, c12_auto["reserved"])
+        self.assertEqual(DYN["subtract"](c12_auto["main"], [top_guard]), c12_auto["main"])
+
+        # Explicit '12g' matches 'auto'; FDT already containing top_guard is idempotent.
+        _, c12_forced = self._assert_parse_parity(
+            raw12_blob, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="12g"
+        )
+        self.assertEqual(c12_forced["main"], c12_auto["main"])
+        self.assertEqual(c12_forced["reserved"], c12_auto["reserved"])
+        _, c12_idemp = self._assert_parse_parity(
+            guarded12_blob, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
+        self.assertEqual(c12_idemp["reserved"].count(top_guard), 1)
+        self.assertEqual(c12_idemp["main"], c12_auto["main"])
+        self.assertEqual(c12_idemp["info"]["sku_top_reserved_count"], 1)
+
+        # Split and partial top guards in FDT still yield exact single [0xafff00000, 0xb00000000).
+        for label, resv_extra in (
+            (
+                "split_top_guard",
+                [
+                    ("tg0@afff00000", [("reg", reg_pairs((0xAFFF00000, 0x80000))), ("no-map", b"")], []),
+                    ("tg1@afff80000", [("reg", reg_pairs((0xAFFF80000, 0x80000))), ("no-map", b"")], []),
+                ],
+            ),
+            (
+                "partial_top_guard",
+                [("tg@afff00000", [("reg", reg_pairs((0xAFFF00000, 0x80000))), ("no-map", b"")], [])],
+            ),
+        ):
+            with self.subTest(case=label):
+                blob = make_base_fdt_for_negative(
+                    ddr_props=[
+                        ("region0", reg_pairs((0x80000000, 0x80000000))),
+                        ("region1", reg_pairs((0x880000000, 0x100000000))),
+                        ("region2", reg_pairs((0x980000000, 0x180000000))),
+                    ],
+                    mem_nodes=[
+                        (
+                            "memory",
+                            [
+                                ("device_type", b"memory\0"),
+                                ("reg", reg_pairs((0x80000000, 0x80000000), (0x880000000, 0x280000000))),
+                            ],
+                            [],
+                        )
+                    ],
+                    resv_children=resv_extra,
+                )
+                _, c_res = self._assert_parse_parity(blob, sku_top_reserve="auto")
+                self.assertEqual(c_res["reserved"], [top_guard])
+                self.assertEqual(c_res["main_base"] + c_res["main_span"], 0xAFFF00000)
+
+        # Explicit 'none' exposes the raw FDT view ending at 0xb00000000.
+        _, c12_none = self._assert_parse_parity(
+            raw12_blob, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="none"
+        )
+        self.assertEqual(c12_none["info"]["sku_top_reserved_count"], 0)
+        self.assertEqual(c12_none["main_base"] + c12_none["main_span"], 0xB00000000)
+        self.assertNotIn(top_guard, c12_none["reserved"])
+
+        # 8 GB never adds top_guard under 'auto', and fails closed under '12g'.
+        _, c8_auto = self._assert_parse_parity(fdt8_blob, board_reserved=SYN_BOARD_RESERVED)
+        self.assertEqual(c8_auto["info"]["sku_top_reserved_count"], 0)
+        self.assertEqual(c8_auto["main_base"] + c8_auto["main_span"], 0xA00000000)
+        self.assertNotIn(top_guard, c8_auto["reserved"])
+        c8_bad = self._assert_rejected_by_both(
+            fdt8_blob, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="12g"
+        )
+        self.assertEqual(c8_bad["status"], "sku top reserve 12g geometry mismatch")
+
+        # Non-SM8635 12 GiB geometry (ending at 0xc00000000) never adds top_guard under 'auto', fails closed under '12g'.
+        other12 = make_base_fdt_for_negative(
+            ddr_props=[
+                ("region0", reg_pairs((0x80000000, 0x80000000))),
+                ("region1", reg_pairs((0x980000000, 0x280000000))),
+            ],
+            mem_nodes=[
+                (
+                    "memory",
+                    [("device_type", b"memory\0"), ("reg", reg_pairs((0x80000000, 0x80000000), (0x980000000, 0x280000000)))],
+                    [],
+                )
+            ],
+        )
+        _, c_other12 = self._assert_parse_parity(other12)
+        self.assertEqual(c_other12["info"]["sku_top_reserved_count"], 0)
+        c_other_bad = self._assert_rejected_by_both(other12, sku_top_reserve="12g")
+        self.assertEqual(c_other_bad["status"], "sku top reserve 12g geometry mismatch")
+
+        # 12 GiB geometry whose top bank starts above 0xafff00000 also does not match SM8635 12G rule.
+        split_tail12 = make_base_fdt_for_negative(
+            ddr_props=[
+                ("region0", reg_pairs((0x80000000, 0x80000000))),
+                ("region1", reg_pairs((0x880000000, 0x27FF80000))),
+                ("region2", reg_pairs((0xAFFF80000, 0x80000))),
+            ],
+            mem_nodes=[
+                (
+                    "memory",
+                    [("device_type", b"memory\0"), ("reg", reg_pairs((0x80000000, 0x80000000), (0x880000000, 0x280000000)))],
+                    [],
+                )
+            ],
+        )
+        _, c_tail12 = self._assert_parse_parity(split_tail12)
+        self.assertEqual(c_tail12["info"]["sku_top_reserved_count"], 0)
+        c_tail_bad = self._assert_rejected_by_both(split_tail12, sku_top_reserve="12g")
+        self.assertEqual(c_tail_bad["status"], "sku top reserve 12g geometry mismatch")
 
     def test_board_dts_regions_passed_dynamically_exclude_all(self) -> None:
         _, board_regions = DYN["load_board_reserved"](BOARD_DTS)
