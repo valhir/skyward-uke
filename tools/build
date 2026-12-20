@@ -651,6 +651,99 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     return merge_boot_args(args, extra)
 
 
+def repo_git_head():
+    try:
+        return subprocess.check_output(['git', '-C', str(REPO), 'rev-parse', 'HEAD'], text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return 'unknown'
+
+
+def _manifest_input_record(path, *, repo_relative=False):
+    resolved = path.resolve()
+    if repo_relative and resolved.is_relative_to(REPO):
+        recorded_path = resolved.relative_to(REPO).as_posix()
+    else:
+        recorded_path = str(resolved)
+    return {'path': recorded_path, 'sha256': digest(resolved)}
+
+
+def write_bundle_manifest(output, *, memory_map, dtb_path, boot_recipe=None, retroactive=False,
+                          artifacts=None, esp_images=()):
+    """Write <output>/bundle-manifest.json recording inputs, git HEAD, and output artifact digests."""
+    output = output.resolve()
+    golden_path = (
+        boot_recipe['path'] if isinstance(boot_recipe, dict) else
+        (Path(boot_recipe) if boot_recipe is not None and str(boot_recipe) != 'golden' else GOLDEN_BOOT_RECIPE)
+    )
+    if artifacts is None:
+        candidates = (
+            'BOOT.BIN',
+            'BOOT-16k.BIN',
+            'muyu-esp.fd',
+            'muyu.fd',
+            'boot-esp-persistent.img',
+            'boot-esp.img',
+            'boot-persistent.img',
+            'boot.img',
+            'boot-esp-16k-persistent.img',
+            'boot-16k-persistent.img',
+        )
+        artifact_names = [name for name in candidates if (output / name).is_file()]
+    else:
+        artifact_names = list(artifacts)
+
+    resolved_esp = []
+    if esp_images:
+        for item in esp_images:
+            p = Path(item)
+            candidate = (p if p.is_absolute() else (output / p)).resolve()
+            if not candidate.is_file():
+                sys.exit(f'Missing ESP image for manifest: {candidate}')
+            if not candidate.is_relative_to(output):
+                sys.exit(f'ESP image must reside inside output directory {output}: {candidate}')
+            rel = candidate.relative_to(output).as_posix()
+            if rel not in artifact_names and rel not in resolved_esp:
+                resolved_esp.append(rel)
+    elif retroactive:
+        found_esp = sorted(p.name for p in output.glob('esp-*.img') if p.is_file())
+        if len(found_esp) == 1:
+            resolved_esp.append(found_esp[0])
+        elif len(found_esp) > 1:
+            sys.exit(
+                f'Multiple esp-*.img files in {output} ({", ".join(found_esp)}); '
+                'specify --esp-image explicitly'
+            )
+
+    artifact_records = []
+    seen = set()
+    for name in [*artifact_names, *resolved_esp]:
+        if name in seen:
+            continue
+        seen.add(name)
+        target = output / name
+        if not target.is_file():
+            sys.exit(f'Missing artifact for manifest: {target}')
+        artifact_records.append({'filename': name, 'sha256': digest(target)})
+
+    manifest = {
+        'schema_version': 1,
+        'git_head': repo_git_head(),
+        'retroactive': bool(retroactive),
+        'memory_map': _manifest_input_record(memory_map),
+        'stock_dtb': _manifest_input_record(dtb_path),
+        'boot_args_golden': _manifest_input_record(golden_path, repo_relative=True),
+        'artifacts': artifact_records,
+    }
+    manifest_path = output / 'bundle-manifest.json'
+    with tempfile.NamedTemporaryFile('w', dir=output, prefix='.bundle-manifest-', suffix='.json',
+                                     encoding='utf-8', delete=False) as tmp:
+        json.dump(manifest, tmp, indent=2)
+        tmp.write('\n')
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(manifest_path)
+    return manifest_path
+
+
 def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
     """Offline check mirroring DarwinLoader.c: bundle /chosen window must match FDT/loader window."""
     dyn = runpy.run_path(str(REPO / 'tools/muyu_memory_dynamic.py'))
@@ -787,10 +880,25 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         verify_target = (stage / bundle_name) if esp else (stage / filename)
         verify_packed_boot_memory(verify_target, dtb_path, memory_map)
         (stage / filename).replace(output / filename)
+        produced = []
         if esp:
             (stage / bundle_name).replace(output / bundle_name)
             print(output / bundle_name)
+            produced.append(bundle_name)
+        fd_name = f'muyu{variant}.fd'
+        if (output / fd_name).is_file():
+            produced.append(fd_name)
+        produced.append(filename)
     print(output / filename)
+    manifest_path = write_bundle_manifest(
+        output,
+        memory_map=memory_map,
+        dtb_path=dtb_path,
+        boot_recipe=boot_recipe,
+        retroactive=False,
+        artifacts=produced,
+    )
+    print(manifest_path)
 
 
 # --- Native Metal V2 ----------------------------------------------------------
@@ -864,11 +972,20 @@ def native_metal_v2(output, inputs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['image', 'firmware', 'kernel', 'collection', 'boot', 'native-metal-v2', 't1'])
+    parser.add_argument('target', nargs='?',
+                        choices=['image', 'firmware', 'kernel', 'collection', 'boot', 'native-metal-v2', 't1', 'manifest'])
     parser.add_argument('--output', type=Path, required=True, help='external build directory')
-    parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and caches')
+    parser.add_argument('--inputs', type=Path, help='local Apple inputs and caches')
     parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
     parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
+    parser.add_argument('--write-manifest', action='store_true',
+                        help='write <output>/bundle-manifest.json for an existing build directory')
+    parser.add_argument('--retroactive', dest='retroactive', action='store_true', default=None,
+                        help='mark bundle-manifest.json as retroactive (default for manifest/--write-manifest)')
+    parser.add_argument('--no-retroactive', dest='retroactive', action='store_false',
+                        help='mark bundle-manifest.json as non-retroactive')
+    parser.add_argument('--esp-image', action='append', default=[],
+                        help='ESP image filename/path inside --output to record in bundle-manifest.json')
     parser.add_argument('--allow-live-fdt', action='store_true',
                         help='allow packing an ABL-injected live FDT as --dtb (emits a warning)')
     parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
@@ -893,6 +1010,12 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
+
+    manifest_only = args.write_manifest or args.target == 'manifest'
+    if not manifest_only and args.target is None:
+        parser.error('target is required unless --write-manifest is specified')
+    if not manifest_only and args.inputs is None:
+        parser.error('--inputs is required')
 
     boot_recipe = None
     if args.boot_recipe:
@@ -925,7 +1048,39 @@ def main():
     output = args.output.resolve()
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository')
-    inputs = args.inputs.resolve()
+    inputs = args.inputs.resolve() if args.inputs is not None else None
+    if manifest_only:
+        if not output.is_dir():
+            parser.error(f'Missing output directory: {output}')
+        if args.memory_map is not None:
+            memory_map = args.memory_map.resolve()
+        elif inputs is not None:
+            memory_map = (inputs / 'muyu-memory.json').resolve()
+        else:
+            parser.error('--memory-map or --inputs is required to write manifest')
+        if args.dtb is not None:
+            dtb_path = args.dtb.resolve()
+        elif (output / 'inputs/muyu-stock-abl.dtb').is_file():
+            dtb_path = (output / 'inputs/muyu-stock-abl.dtb').resolve()
+        elif inputs is not None:
+            dtb_path = (inputs / 'muyu-stock-dtb.dtb').resolve()
+        else:
+            parser.error('--dtb or --inputs is required to write manifest')
+        if not memory_map.is_file():
+            parser.error(f'Missing memory map: {memory_map}')
+        if not dtb_path.is_file():
+            parser.error(f'Missing stock ABL DTB: {dtb_path}')
+        retro = True if args.retroactive is None else args.retroactive
+        manifest_path = write_bundle_manifest(
+            output,
+            memory_map=memory_map,
+            dtb_path=dtb_path,
+            boot_recipe=boot_recipe,
+            retroactive=retro,
+            esp_images=args.esp_image,
+        )
+        print(manifest_path)
+        return
     memory_map = (args.memory_map or (inputs / 'muyu-memory.json')).resolve()
     dtb_path = (args.dtb or (inputs / 'muyu-stock-dtb.dtb')).resolve()
 

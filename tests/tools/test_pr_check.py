@@ -383,6 +383,121 @@ class PrCheckTests(unittest.TestCase):
             self.assertFalse(ok_nodtb, notes_nodtb)
             self.assertTrue(any("FAIL missing required preflash file(s)" in n for n in notes_nodtb), notes_nodtb)
 
+    def test_manifest_mode_pass_tamper_fail_and_missing_require_external(self):
+        import json
+        from unittest.mock import patch
+
+        bag_loader = SourceFileLoader("check_boot_args_golden_mod2", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_spec = spec_from_loader(bag_loader.name, bag_loader)
+        assert bag_spec is not None
+        bag = module_from_spec(bag_spec)
+        bag_loader.exec_module(bag)
+
+        cpb_loader = SourceFileLoader("check_preflash_bundles_mod2", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
+        assert cpb_spec is not None
+        cpb = module_from_spec(cpb_spec)
+        cpb_loader.exec_module(cpb)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle_dir = Path(tmp) / "manifest-bundle"
+            (bundle_dir / "inputs").mkdir(parents=True)
+            _, _, _, data = bag.load_golden_baseline()
+            bag.build_synthetic_boot_bin(" ".join(data["baseline"]["tokens"]), bundle_dir / "BOOT.BIN")
+            (bundle_dir / "muyu-esp.fd").write_bytes(b"fake-fd")
+            (bundle_dir / "boot-esp-persistent.img").write_bytes(b"fake-boot-img")
+            (bundle_dir / "esp-c2-test.img").write_bytes(b"fake-esp-img")
+            mem_json = bundle_dir / "inputs/muyu-memory.json"
+            mem_json.write_text('{"banks": [], "granted": [], "reserved": []}\n', encoding="utf-8")
+            stock_dtb = bundle_dir / "inputs/muyu-stock-abl.dtb"
+            stock_dtb.write_bytes(b"fake-stock-dtb")
+
+            gen = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/build"),
+                    "--write-manifest",
+                    "--no-retroactive",
+                    "--output",
+                    str(bundle_dir),
+                    "--memory-map",
+                    str(mem_json),
+                    "--dtb",
+                    str(stock_dtb),
+                    "--esp-image",
+                    "esp-c2-test.img",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stdout + gen.stderr)
+            manifest_path = bundle_dir / "bundle-manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertFalse(manifest_data["retroactive"])
+            self.assertEqual(
+                {item["filename"] for item in manifest_data["artifacts"]},
+                {"BOOT.BIN", "muyu-esp.fd", "boot-esp-persistent.img", "esp-c2-test.img"},
+            )
+
+            class _FakeErr(Exception):
+                pass
+
+            seen_sku_modes: list[str] = []
+
+            def fake_load_json_layout(path, **kw):
+                seen_sku_modes.append(kw.get("sku_top_reserve"))
+                return {}, {"fake": True}
+
+            def fake_run_path(path_str: str):
+                if path_str.endswith("muyu_memory_dynamic.py"):
+                    return {
+                        "MemoryLayoutError": _FakeErr,
+                        "LayoutMismatchError": _FakeErr,
+                        "extract_from_fdt": lambda *a, **kw: (_ for _ in ()).throw(
+                            AssertionError("manifest mode must not rely on extract_from_fdt")
+                        ),
+                        "load_json_layout": fake_load_json_layout,
+                        "verify_boot_bundle_memory": lambda *a, **kw: {
+                            "main_span": "0x27ff00000",
+                            "sku_top_reserved": [["0xafff00000", "0xb00000000"]],
+                        },
+                    }
+                if path_str.endswith("muyu-memory.py"):
+                    return {"board_reserved": lambda: []}
+                raise AssertionError(f"unexpected run_path: {path_str}")
+
+            with patch.object(cpb.runpy, "run_path", side_effect=fake_run_path):
+                ok_pass, notes_pass = cpb.check_preflash_bundles(bundle_dir, require_external=True)
+            self.assertTrue(ok_pass, notes_pass)
+            self.assertEqual(seen_sku_modes, ["auto"])
+            self.assertTrue(any("verified via bundle-manifest.json" in n for n in notes_pass), notes_pass)
+
+            # Tamper artifact SHA -> FAIL
+            orig_fd = (bundle_dir / "muyu-esp.fd").read_bytes()
+            (bundle_dir / "muyu-esp.fd").write_bytes(b"tampered-fd")
+            with patch.object(cpb.runpy, "run_path", side_effect=fake_run_path):
+                ok_tamper, notes_tamper = cpb.check_preflash_bundles(bundle_dir, require_external=True)
+            self.assertFalse(ok_tamper, notes_tamper)
+            self.assertTrue(any("SHA-256 mismatch" in n for n in notes_tamper), notes_tamper)
+            (bundle_dir / "muyu-esp.fd").write_bytes(orig_fd)
+
+            # Missing listed artifact with --require-external -> FAIL (never SKIP)
+            (bundle_dir / "esp-c2-test.img").unlink()
+            with patch.object(cpb.runpy, "run_path", side_effect=fake_run_path):
+                ok_missing, notes_missing = cpb.check_preflash_bundles(bundle_dir, require_external=True)
+            self.assertFalse(ok_missing, notes_missing)
+            self.assertTrue(any("FAIL missing required preflash file(s)" in n for n in notes_missing), notes_missing)
+            self.assertFalse(any("SKIP" in n for n in notes_missing), notes_missing)
+
+            # Missing critical key in manifest -> FAIL even without missing files
+            manifest_data.pop("memory_map")
+            manifest_path.write_text(json.dumps(manifest_data), encoding="utf-8")
+            ok_bad_manifest, notes_bad_manifest = cpb.check_preflash_bundles(bundle_dir, require_external=True)
+            self.assertFalse(ok_bad_manifest, notes_bad_manifest)
+            self.assertTrue(any("missing object 'memory_map'" in n for n in notes_bad_manifest), notes_bad_manifest)
+
 
 if __name__ == "__main__":
     unittest.main()

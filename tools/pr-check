@@ -174,7 +174,7 @@ def build_steps(
         steps.append(
             CheckStep(
                 name="verify-bundle",
-                description="Require external BOOT.BIN memory/DTB verification (single or dual mode)",
+                description="Require external BOOT.BIN verification via bundle-manifest.json or memory/DTB fallback",
                 cmd=tuple(verify_cmd),
                 required_path=tools / "check-preflash-bundles.py",
             )
