@@ -124,7 +124,7 @@ void cleanBandMain(void *arg, wait_result_t)
 }
 uint64_t gCleanSplits = 0, gCleanInline = 0;
 uint32_t *gCleanThreadsLive[2] = {};   // the Hw's and the flipper's copies (the summary prints the flipper's)
-uint32_t gWimgCacheEnabled = 0;        // default 0 = legacy per-flip full WIMG scan
+uint32_t gWimgCacheEnabled = 1;        // default 1 = per-surface WIMG cache + rotating spot check (machdep.piano_dpu_wimg_cache=0 to disable)
 uint32_t gWimgCacheSpotK = flip::WimgCache::kDefaultSpotK;
 flip::WimgCache gWimgCache;
 IOSimpleLock *volatile gWimgCacheLock = nullptr;
