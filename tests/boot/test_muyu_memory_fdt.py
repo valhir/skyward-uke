@@ -15,6 +15,7 @@ from pathlib import Path
 import runpy
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -24,6 +25,7 @@ TEST_C_SRC = REPO / "tests/boot/test_muyu_memory_fdt.c"
 BOARD_DTS = REPO / "boards/muyu/muyu.dts"
 
 DYN = runpy.run_path(str(REPO / "tools/muyu_memory_dynamic.py"))
+STATIC = runpy.run_path(str(REPO / "tools/muyu-memory.py"))
 ORACLE = runpy.run_path(str(REPO / "tests/boot/muyu_memory_oracle.py"))
 
 MemoryLayoutError = DYN["MemoryLayoutError"]
@@ -976,6 +978,189 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         padded_16m = bytearray(padded_16m)
         struct.pack_into(">I", padded_16m, 4, DYN["MAX_FDT_SIZE"])
         self._assert_parse_parity(bytes(padded_16m), board_reserved=SYN_BOARD_RESERVED)
+
+    def test_muyu_memory_py_12g_policy_and_c_oracle_parity(self) -> None:
+        top_guard = [0xAFFF00000, 0xB00000000]
+        board_regions = STATIC["board_reserved"]()
+        raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
+        guarded12_blob = make_synthetic_12g_fdt(include_top_guard=True)
+        fdt8_blob = make_synthetic_8g_fdt()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw12_dtb = root / "raw12.dtb"
+            guarded12_dtb = root / "guarded12.dtb"
+            fdt8_dtb = root / "fdt8.dtb"
+            raw12_dtb.write_bytes(raw12_blob)
+            guarded12_dtb.write_bytes(guarded12_blob)
+            fdt8_dtb.write_bytes(fdt8_blob)
+
+            # (a) 12G live FDT without top_guard -> main_span == 0x27ff00000.
+            raw12_json = root / "raw12.json"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(REPO / "tools/muyu-memory.py"),
+                 "--fdt", str(raw12_dtb), "--output", str(raw12_json)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(proc.returncode, 0)
+            l12_raw = STATIC["load"](raw12_json)
+            self.assertEqual(l12_raw["main_span"], 0x27FF00000)
+            self.assertEqual(l12_raw["main_base"] + l12_raw["main_span"], 0xAFFF00000)
+            self.assertIn(top_guard, l12_raw["reserved"])
+            self.assertEqual(l12_raw["reserved"].count(top_guard), 1)
+
+            # (b) 12G JSON already containing top_guard -> unchanged, no duplication.
+            guarded12_json = root / "guarded12.json"
+            guarded12_extracted = STATIC["extract"](guarded12_dtb)
+            self.assertIn(top_guard, guarded12_extracted["reserved"])
+            self.assertEqual(guarded12_extracted["reserved"].count(top_guard), 1)
+            guarded12_json.write_text(json.dumps(guarded12_extracted, indent=2) + "\n", encoding="utf-8")
+            l12_guarded = STATIC["load"](guarded12_json)
+            self.assertEqual(l12_guarded["reserved"].count(top_guard), 1)
+            for field in ("banks", "granted", "reserved", "main", "excluded", "outside", "main_base", "main_span"):
+                self.assertEqual(l12_guarded[field], l12_raw[field], f"idempotence mismatch in {field}")
+
+            # Legacy 12G JSON extracted with --sku-top-reserve none still gets top_guard on load(auto).
+            legacy12_json = root / "legacy12.json"
+            subprocess.run(
+                [sys.executable, "-B", str(REPO / "tools/muyu-memory.py"),
+                 "--fdt", str(raw12_dtb), "--sku-top-reserve", "none", "--output", str(legacy12_json)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertNotIn(top_guard, json.loads(legacy12_json.read_text())["reserved"])
+            l12_legacy_loaded = STATIC["load"](legacy12_json)
+            self.assertEqual(l12_legacy_loaded["main_span"], 0x27FF00000)
+            self.assertEqual(l12_legacy_loaded["reserved"], l12_raw["reserved"])
+
+            # (c) 8G FDT -> never adds top_guard.
+            json8_path = root / "fdt8.json"
+            subprocess.run(
+                [sys.executable, "-B", str(REPO / "tools/muyu-memory.py"),
+                 "--fdt", str(fdt8_dtb), "--output", str(json8_path)],
+                capture_output=True, text=True, check=True,
+            )
+            l8 = STATIC["load"](json8_path)
+            self.assertNotIn(top_guard, l8["reserved"])
+            self.assertEqual(l8["main_base"] + l8["main_span"], 0xA00000000)
+
+            # (d) 8G + explicit 12g -> fail closed (both API and CLI).
+            with self.assertRaises(ValueError):
+                STATIC["extract"](fdt8_dtb, sku_top_reserve="12g")
+            with self.assertRaises(ValueError):
+                STATIC["load"](json8_path, sku_top_reserve="12g")
+            bad_out = root / "should_not_exist.json"
+            bad_proc = subprocess.run(
+                [sys.executable, "-B", str(REPO / "tools/muyu-memory.py"),
+                 "--fdt", str(fdt8_dtb), "--sku-top-reserve", "12g", "--output", str(bad_out)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertFalse(bad_out.exists())
+
+            # (e) Python (tools/muyu-memory.py) and C oracle parity on identical FDT inputs.
+            for label, blob, py_layout in (
+                ("raw12", raw12_blob, l12_raw),
+                ("guarded12", guarded12_blob, l12_guarded),
+                ("8g", fdt8_blob, l8),
+            ):
+                with self.subTest(case=label):
+                    rc, c_out = self._run_c_parse(blob, board_reserved=board_regions)
+                    self.assertEqual(rc, 0, c_out)
+                    for field in ("main_base", "main_span", "excluded", "banks", "granted", "reserved", "main", "outside"):
+                        self.assertEqual(py_layout[field], c_out[field], f"{label} mismatch in {field}")
+
+    def test_verify_boot_bundle_memory_and_pack_guard(self) -> None:
+        make_adt_node = ORACLE["make_adt_node"]
+        board_regions = STATIC["board_reserved"]()
+        raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
+        _, layout12, _ = DYN["extract_from_fdt"](raw12_blob, board_dts=None, board_reserved=board_regions)
+        _, layout12_raw, _ = DYN["extract_from_fdt"](
+            raw12_blob, board_dts=None, board_reserved=board_regions, sku_top_reserve="none"
+        )
+
+        adt_template = make_adt_node(
+            [("name", b"device-tree\0")],
+            [
+                make_adt_node(
+                    [
+                        ("name", b"chosen\0"),
+                        ("dram-base", struct.pack("<Q", 0)),
+                        ("dram-size", struct.pack("<Q", 0)),
+                    ],
+                    [make_adt_node([("name", b"memory-map\0")])],
+                )
+            ],
+        )
+        kc_stub = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 12, 0, 0, 0, 0) + b"\x00" * 32
+
+        def build_bundle(layout: dict) -> bytes:
+            tree = STATIC["update_adt"](adt_template, layout)
+            fields = [kc_stub, tree, b"SEED", b"TRST"]
+            return struct.pack("<4I1024s", *map(len, fields), b"-v") + b"".join(fields)
+
+        good_bundle = build_bundle(layout12)
+        bad_size_bundle = build_bundle(layout12_raw)
+        bad_excl_layout = {**layout12, "excluded": []}
+        bad_excl_bundle = build_bundle(bad_excl_layout)
+        bad_out_layout = {**layout12, "outside": layout12["outside"][:-1]}
+        bad_out_bundle = build_bundle(bad_out_layout)
+
+        report = DYN["verify_boot_bundle_memory"](good_bundle, layout12)
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["main_span"], hex(0x27FF00000))
+
+        # Embedded ANDROID! boot.img form is also verified.
+        boot_img = bytearray(4096)
+        boot_img[:8] = b"ANDROID!"
+        boot_img.extend(good_bundle)
+        self.assertTrue(DYN["verify_boot_bundle_memory"](bytes(boot_img), layout12)["verified"])
+
+        for label, bad_blob, needle in (
+            ("main_span_280", bad_size_bundle, "darwinboot-memory-size mismatch"),
+            ("excluded", bad_excl_bundle, "darwinboot-memory-excluded mismatch"),
+            ("outside", bad_out_bundle, "darwinboot-memory-outside mismatch"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(MemoryLayoutError) as ctx:
+                    DYN["verify_boot_bundle_memory"](bad_blob, layout12)
+                self.assertIn(needle, str(ctx.exception))
+
+        build_mod = runpy.run_path(str(REPO / "tools/build"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb12 = root / "live12.dtb"
+            dtb12.write_bytes(raw12_blob)
+            mem12 = root / "mem12.json"
+            mem12.write_text(json.dumps({k: layout12[k] for k in ("banks", "granted", "reserved")}), encoding="utf-8")
+            good_path = root / "BOOT-good.BIN"
+            bad_path = root / "BOOT-bad.BIN"
+            good_path.write_bytes(good_bundle)
+            bad_path.write_bytes(bad_size_bundle)
+
+            self.assertTrue(build_mod["verify_packed_boot_memory"](good_path, dtb12, mem12)["verified"])
+            with self.assertRaises(SystemExit):
+                build_mod["verify_packed_boot_memory"](bad_path, dtb12, mem12)
+
+            # Pre-ABL static DTB (missing /ddr-regions) falls back to memory_map with auto 12G rule.
+            pre_abl_dtb = root / "pre_abl.dtb"
+            pre_abl_dtb.write_bytes(make_base_fdt_for_negative(include_ddr=False))
+            self.assertTrue(build_mod["verify_packed_boot_memory"](good_path, pre_abl_dtb, mem12)["verified"])
+            with self.assertRaises(SystemExit):
+                build_mod["verify_packed_boot_memory"](bad_path, pre_abl_dtb, mem12)
+
+            # CLI verification on both tools/muyu-memory.py and tools/muyu_memory_dynamic.py.
+            for tool in ("tools/muyu-memory.py", "tools/muyu_memory_dynamic.py"):
+                ok_res = subprocess.run(
+                    [sys.executable, "-B", str(REPO / tool), "--fdt", str(dtb12), "--verify-bundle", str(good_path)],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+                fail_res = subprocess.run(
+                    [sys.executable, "-B", str(REPO / tool), "--fdt", str(dtb12), "--verify-bundle", str(bad_path)],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(fail_res.returncode, 0)
+                self.assertIn("darwinboot-memory-size mismatch", fail_res.stderr)
 
 
 if __name__ == "__main__":

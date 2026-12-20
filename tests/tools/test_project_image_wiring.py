@@ -741,15 +741,22 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
             orig_run = build_mod["run"]
             orig_img = build_mod["container_image"]
             orig_jobs = build_mod["build_jobs"]
+            orig_verify = build_mod["verify_packed_boot_memory"]
+            verified_calls: list[tuple[str, Path, Path]] = []
             build_mod["pack_boot"].__globals__["run"] = fake_run
             build_mod["pack_boot"].__globals__["container_image"] = lambda: "fake-img"
             build_mod["pack_boot"].__globals__["build_jobs"] = lambda: "1"
+            build_mod["pack_boot"].__globals__["verify_packed_boot_memory"] = (
+                lambda bundle_p, dtb_p, mem_p: verified_calls.append((bundle_p.name, dtb_p, mem_p))
+            )
             try:
                 build_mod["pack_boot"](
                     output_dir, ext_in, fx["mem"], fx["dtb"],
                     data_seed=fx["seed_path"], trust_cache=fx["combined_tc"], esp=True,
                 )
                 self.assertEqual(len(captured), 1)
+                self.assertEqual(len(verified_calls), 1)
+                self.assertEqual(verified_calls[0][0], "BOOT.BIN")
                 self.assertNotIn("--project-image", captured[0])
                 self.assertNotIn("--trust-inventory", captured[0])
                 boot_arg_idx = captured[0].index("--boot-args") + 1
@@ -762,6 +769,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                     root_image=fx["root_img"], trust_inventory=fx["inv_path"],
                 )
                 self.assertEqual(len(captured), 2)
+                self.assertEqual(len(verified_calls), 2)
                 cmd = captured[1]
                 for flag, value in (
                     ("--project-image", "/project-image"),
@@ -777,6 +785,7 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                 build_mod["pack_boot"].__globals__["run"] = orig_run
                 build_mod["pack_boot"].__globals__["container_image"] = orig_img
                 build_mod["pack_boot"].__globals__["build_jobs"] = orig_jobs
+                build_mod["pack_boot"].__globals__["verify_packed_boot_memory"] = orig_verify
 
 
 if __name__ == "__main__":

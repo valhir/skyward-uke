@@ -5,10 +5,32 @@ import argparse
 import json
 from pathlib import Path
 import re
+import runpy
 import struct
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGE = 4096
+_DYN = runpy.run_path(str(Path(__file__).resolve().with_name("muyu_memory_dynamic.py")))
+
+# Single source of truth for memory constants and 12 GiB SKU top-reserve policy:
+#   boot/darwin/muyu/MuyuMemoryFdt.h:21-23   (MM_PAGE_SIZE, MM_LOW_LIMIT, MM_MAIN_ALIGN)
+#   boot/darwin/muyu/MuyuMemoryFdt.h:28-30   (MM_MUYU_12G_DRAM_SIZE, MM_MUYU_12G_TOP_RESERVE_START, MM_MUYU_12G_TOP_RESERVE_END)
+#   boot/darwin/muyu/MuyuMemoryFdt.h:33-36   (MM_MAX_BANKS, MM_MAX_MAIN, MM_MAX_EXCLUDED, MM_MAX_OUTSIDE)
+#   boot/darwin/muyu/MuyuMemoryFdt.h:49-52   (auto=0, none=MM_FLAG_SKU_TOP_RESERVE_NONE, 12g=MM_FLAG_SKU_TOP_RESERVE_12G)
+#   boot/darwin/muyu/MuyuMemoryFdt.c:655-668 (SM8635 12 GiB geometry check & fail-closed mismatch)
+#   boot/darwin/muyu/MuyuMemoryFdt.c:708-727 (deduplicated insertion of [0xafff00000, 0xb00000000))
+PAGE = _DYN["PAGE"]
+LOW_LIMIT = _DYN["LOW_LIMIT"]
+MAIN_ALIGN = _DYN["MAIN_ALIGN"]
+MUYU_12G_DRAM_SIZE = _DYN["MUYU_12G_DRAM_SIZE"]
+MUYU_12G_TOP_RESERVE_START = _DYN["MUYU_12G_TOP_RESERVE_START"]
+MUYU_12G_TOP_RESERVE_END = _DYN["MUYU_12G_TOP_RESERVE_END"]
+SKU_TOP_RESERVE_MODES = _DYN["SKU_TOP_RESERVE_MODES"]
+MAX_BANKS = _DYN["MAX_BANKS"]
+MAX_MAIN = _DYN["MAX_MAIN"]
+MAX_EXCLUDED = _DYN["MAX_EXCLUDED"]
+MAX_OUTSIDE = _DYN["MAX_OUTSIDE"]
+MemoryLayoutError = _DYN["MemoryLayoutError"]
 _COMMENT_RE = re.compile(r'//[^\n]*|/\*.*?\*/', re.DOTALL)
 
 
@@ -50,30 +72,11 @@ def board_reserved(dts_text=None):
     return regions
 
 
-def merge(intervals):
-    out = []
-    for start, end in sorted(intervals):
-        if start >= end:
-            continue
-        if out and start <= out[-1][1]:
-            out[-1][1] = max(end, out[-1][1])
-        else:
-            out.append([start, end])
-    return out
-
-
-def subtract(ranges, holes):
-    result = []
-    for a, b in merge(ranges):
-        for c, d in merge(holes):
-            if d <= a or c >= b:
-                continue
-            if a < c:
-                result.append([a, c])
-            a = max(a, d)
-        if a < b:
-            result.append([a, b])
-    return result
+merge = _DYN["merge"]
+subtract = _DYN["subtract"]
+intersection = _DYN["intersection"]
+sku_top_reservations = _DYN["sku_top_reservations"]
+verify_boot_bundle_memory = _DYN["verify_boot_bundle_memory"]
 
 
 def nodes(blob):
@@ -113,84 +116,36 @@ def pairs(data):
     return [[a, a+n] for a, n in struct.iter_unpack('>QQ', data) if n]
 
 
-def extract(path):
-    dt, retained = nodes(path.read_bytes())
-    for node in ('', '/reserved-memory'):
-        if node not in dt:
-            raise ValueError(f'Missing {node or "/"} node in FDT')
-        for key in ('#address-cells', '#size-cells'):
-            raw = dt[node].get(key)
-            if raw is None or len(raw) != 4 or int.from_bytes(raw, 'big') != 2:
-                raise ValueError('Expected two address and two size cells')
-    if '/ddr-regions' not in dt:
-        raise ValueError('Missing /ddr-regions node (pre-ABL static DTB?)')
-    banks = []
-    for k, v in dt['/ddr-regions'].items():
-        if re.fullmatch(r'region[0-9]+', k):
-            if len(v) < 16:
-                raise ValueError(f'/ddr-regions/{k} shorter than 16 bytes')
-            banks.extend(pairs(v[:16]))
-    if not banks:
-        raise ValueError('Empty /ddr-regions node: no non-zero DDR banks (pre-ABL static DTB?)')
-    banks.sort()
-    hlos = []
-    for node_path, prop in dt.items():
-        if prop.get('status', b'okay\0').rstrip(b'\0') not in (b'ok', b'okay'):
-            continue
-        if node_path.count('/') == 1 and prop.get('device_type') == b'memory\0':
-            if 'reg' not in prop:
-                raise ValueError(f'Enabled memory node {node_path} missing reg property')
-            if len(prop['reg']) % 16 != 0:
-                raise ValueError(f'Misaligned reg length in {node_path}')
-            hlos.extend(pairs(prop['reg']))
-        if node_path.startswith('/reserved-memory/') and node_path.count('/') == 2 and 'reg' in prop:
-            if len(prop['reg']) % 16 != 0:
-                raise ValueError(f'Misaligned reg length in {node_path}')
-            retained.extend(pairs(prop['reg']))
-    if not hlos:
-        raise ValueError('Empty or all-zero /memory reg (pre-ABL static DTB?)')
-    layout = physical_layout(banks, hlos, retained)
-    return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
+def extract(path, *, sku_top_reserve="auto"):
+    compat, _, _ = _DYN["extract_from_fdt"](
+        Path(path).read_bytes(),
+        board_dts=None,
+        board_reserved=board_reserved(),
+        sku_top_reserve=sku_top_reserve,
+    )
+    return compat
 
 
-def physical_layout(banks, hlos, reserved):
-    retained = list(reserved)
-    for rows in (banks, hlos, reserved):
-        if any(type(a) is not int or type(b) is not int or not 0 <= a < b < 1 << 64 for a,b in rows):
-            raise ValueError('A RAM interval has invalid endpoints')
-    banks = sorted(banks)
-    if any(b > c for (_,b),(c,_) in zip(banks,banks[1:])):
-        raise ValueError('DDR banks overlap')
-    # Include the board's firmware display, hypervisor and ramoops reservations
-    # even when ABL omits their named nodes in the live Linux FDT.
-    retained.extend(board_reserved())
-    hlos = merge(hlos)
-    if not banks or not hlos or subtract(hlos, banks):
-        raise ValueError('Missing or inconsistent DDR banks and ABL grants')
-    held = merge([[a & -PAGE, (b+PAGE-1) & -PAGE] for a,b in retained])
-    free = merge([[(a+PAGE-1) & -PAGE, b & -PAGE] for a,b in subtract(hlos, held)])
-    low = [row for row in free if row[1] <= 1 << 32]
-    high = [row for row in free if row[0] >= 1 << 32]
-    if len(low)+len(high) != len(free) or not high:
-        raise ValueError('Unexpected low/high DDR layout')
-    span = [high[0][0], high[-1][1]]
-    if len(banks) > 16 or len(low) > 128:
-        raise ValueError("Map exceeds the XNU DDR or outside range capacity")
-    if span[0] % (2 << 20):
-        raise ValueError('The first high grant is not 2 MiB aligned')
-    return dict(banks=banks, granted=hlos, reserved=subtract(hlos, free), main=high,
-                excluded=subtract([span], high), outside=low)
+def physical_layout(banks, hlos, reserved, *, sku_top_reserve="auto"):
+    return _DYN["physical_layout"](
+        banks,
+        hlos,
+        reserved,
+        board_reserved=board_reserved(),
+        sku_top_reserve=sku_top_reserve,
+    )
 
 
-def load(path):
+def load(path, *, sku_top_reserve="auto"):
     if not path or not Path(path).is_file():
         raise ValueError('Provide --memory-map from tools/muyu-memory.py --fdt TARGET.dtb --output muyu-memory.json')
-    record = json.loads(Path(path).read_text())
-    return physical_layout(record['banks'], record['granted'], record['reserved'])
-
-
-def intersection(rows, start, end):
-    return [[max(a,start),min(b,end)] for a,b in rows if a < end and start < b]
+    _, layout = _DYN["load_json_layout"](
+        Path(path),
+        board_dts=None,
+        board_reserved=board_reserved(),
+        sku_top_reserve=sku_top_reserve,
+    )
+    return layout
 
 
 def fd_map(info, text):
@@ -269,46 +224,52 @@ def c_header(info, eligible):
 
 def update_adt(blob, info):
     """Update only /chosen; preserve every unrelated byte and the board identity."""
-    q = lambda n: struct.pack('<Q',n)
-    packed = lambda ranges: b''.join(struct.pack('<QQ',a,b-a) for a,b in ranges)
-    main = info['main']
-    banks = info['banks']
-    patches = {'dram-base':q(banks[0][0]), 'dram-size':q(sum(b-a for a,b in banks)),
-               'darwinboot-dram-banks':packed(banks),'darwinboot-memory-size':q(main[-1][1]-main[0][0]),
-               'darwinboot-memory-excluded':packed(info['excluded']),
-               'darwinboot-memory-outside':packed(info['outside']).ljust(128*16,b'\0')}
-    if len(info['outside'])>128:
-        raise ValueError('Too many outside runs for the pinned kernel')
-    def visit(off, depth):
-        count,children = struct.unpack_from('<II',blob,off)
-        off += 8
-        props = []
-        for _ in range(count):
-            name,n = struct.unpack_from('<32sI',blob,off)
-            data = blob[off+36:off+36+n]
-            props.append((name.rstrip(b'\0'),data))
-            off += 36 + (n+3 & ~3)
-        if depth == 1 and dict(props).get(b'name',b'').rstrip(b'\0') == b'chosen':
-            props = [(k,v) for k,v in props if k.decode() not in patches]
-            props += [(k.encode(),v) for k,v in patches.items()]
-        result=[struct.pack('<II',len(props),children)]
-        for k,v in props:
-            result.extend([struct.pack('<32sI',k,len(v)),v,bytes(-len(v)%4)])
-        for _ in range(children):
-            child,off=visit(off,depth+1)
-            result.append(child)
-        return b''.join(result),off
-    result,end=visit(0,0)
-    if end!=len(blob): raise ValueError('Invalid ADT length')
-    return result
+    if "main_span" not in info or "dram_base" not in info or "dram_size" not in info:
+        banks = info["banks"]
+        main = info["main"]
+        info = {
+            **info,
+            "dram_base": banks[0][0],
+            "dram_size": sum(b - a for a, b in banks),
+            "main_span": main[-1][1] - main[0][0],
+        }
+    return _DYN["update_adt_chosen"](blob, info)
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--fdt', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument('--fdt', type=Path)
+    src.add_argument('--memory-map', type=Path, help='existing muyu-memory.json (for --verify-bundle)')
+    p.add_argument('--output', type=Path)
+    p.add_argument('--sku-top-reserve', choices=SKU_TOP_RESERVE_MODES, default='auto',
+                   help='12 GiB top 1 MiB (0xafff00000..0xb00000000) policy: auto, none, or 12g')
+    p.add_argument('--verify-bundle', type=Path,
+                   help='verify BOOT.BIN or boot.img /chosen memory map against FDT/memory-map window')
     args = p.parse_args()
-    info = extract(args.fdt)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(info, indent=2) + '\n')
-    print(args.output)
+    if args.verify_bundle is not None:
+        if args.output is not None:
+            p.error('--verify-bundle is read-only and cannot be combined with --output')
+    elif args.output is None or args.fdt is None:
+        p.error('--fdt and --output are required unless --verify-bundle is specified')
+    try:
+        if args.verify_bundle is not None:
+            if args.fdt is not None:
+                _, layout, _ = _DYN["extract_from_fdt"](
+                    args.fdt.read_bytes(),
+                    board_dts=None,
+                    board_reserved=board_reserved(),
+                    sku_top_reserve=args.sku_top_reserve,
+                )
+            else:
+                layout = load(args.memory_map, sku_top_reserve=args.sku_top_reserve)
+            report = verify_boot_bundle_memory(args.verify_bundle.read_bytes(), layout)
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            info = extract(args.fdt, sku_top_reserve=args.sku_top_reserve)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(json.dumps(info, indent=2) + '\n')
+            print(args.output)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        sys.exit(1)

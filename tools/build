@@ -204,7 +204,8 @@ def firmware_version(memory_map, board_config, esp=False):
     files = ['pins/firmware.lock.toml', 'boards/muyu/muyu.dts',
              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
-             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/muyu-memory.py']
+             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/muyu-memory.py',
+             'tools/muyu_memory_dynamic.py']
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/muyu').iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inc', '.inf', '.patch'))
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
@@ -634,6 +635,41 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     return merge_boot_args(args, extra)
 
 
+def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
+    """Offline check mirroring DarwinLoader.c: bundle /chosen window must match FDT/loader window."""
+    dyn = runpy.run_path(str(REPO / 'tools/muyu_memory_dynamic.py'))
+    mem = runpy.run_path(str(REPO / 'tools/muyu-memory.py'))
+    board_rsv = mem['board_reserved']()
+    try:
+        _, expected_layout, _ = dyn['extract_from_fdt'](
+            dtb_path.read_bytes(),
+            board_dts=None,
+            board_reserved=board_rsv,
+            sku_top_reserve='auto',
+        )
+    except dyn['MemoryLayoutError'] as exc:
+        msg = str(exc)
+        pre_injected = (
+            'Missing /ddr-regions node' in msg
+            or 'Missing /reserved-memory node' in msg
+            or 'Missing ABL HLOS memory grants' in msg
+            or 'Missing DDR banks' in msg
+        )
+        if not pre_injected:
+            raise SystemExit(f'DTB memory layout validation failed for {dtb_path}: {exc}') from exc
+        _, expected_layout = dyn['load_json_layout'](
+            memory_map,
+            board_dts=None,
+            board_reserved=board_rsv,
+            sku_top_reserve='auto',
+        )
+    try:
+        return dyn['verify_boot_bundle_memory'](bundle_path.read_bytes(), expected_layout)
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'{bundle_path}: {exc}') from exc
+
+
+
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
               project_image=None, project_trustcache=None, root_image=None, trust_inventory=None):
@@ -719,6 +755,8 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
             '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu',
             '-e', f'PROJECT_REVISION={revision}', '-e', 'PYTHONDONTWRITEBYTECODE=1',
             image, *command)
+        verify_target = (stage / bundle_name) if esp else (stage / filename)
+        verify_packed_boot_memory(verify_target, dtb_path, memory_map)
         (stage / filename).replace(output / filename)
         if esp:
             (stage / bundle_name).replace(output / bundle_name)

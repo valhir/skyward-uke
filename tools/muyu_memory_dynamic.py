@@ -18,18 +18,25 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BOARD_DTS = ROOT / "boards/muyu/muyu.dts"
 
+# Constants aligned 1-to-1 with C source of truth:
+#   boot/darwin/muyu/MuyuMemoryFdt.h:21-23 (MM_PAGE_SIZE, MM_LOW_LIMIT, MM_MAIN_ALIGN)
 PAGE = 4096
 LOW_LIMIT = 1 << 32
 MAIN_ALIGN = 2 << 20
 
-# Conservative SM8635 12 GiB top-of-DRAM guard carried over from historical 12 GiB
-# muyu bring-up memory maps; live 12 GiB FDT omits a named /reserved-memory node
-# for this 1 MiB tail, and 8 GiB units must never receive it.
+# Conservative SM8635 12 GiB top-of-DRAM guard matching C source of truth:
+#   boot/darwin/muyu/MuyuMemoryFdt.h:28-30 (MM_MUYU_12G_DRAM_SIZE, MM_MUYU_12G_TOP_RESERVE_START, MM_MUYU_12G_TOP_RESERVE_END)
+#   boot/darwin/muyu/MuyuMemoryFdt.h:49-52 (default 0 -> "auto", MM_FLAG_SKU_TOP_RESERVE_NONE -> "none", MM_FLAG_SKU_TOP_RESERVE_12G -> "12g")
+#   boot/darwin/muyu/MuyuMemoryFdt.c:655-668, 708-727 (12 GiB geometry check & dedup insertion)
+# Live 12 GiB FDT omits a named /reserved-memory node for this 1 MiB tail; 8 GiB units must never receive it.
 MUYU_12G_DRAM_SIZE = 12 * (1 << 30)
 MUYU_12G_TOP_RESERVE_START = 0xAFFF00000
 MUYU_12G_TOP_RESERVE_END = 0xB00000000
 SKU_TOP_RESERVE_MODES = ("auto", "none", "12g")
 
+# Window & table capacity limits matching:
+#   boot/darwin/muyu/MuyuMemoryFdt.h:32-42 (MM_MAX_*)
+#   boot/darwin/DarwinBoot/WindowSize.h:5-7 (DARWINBOOT_WINDOW_MIN/MAX/ALIGN)
 MAX_FDT_SIZE = 16 * 1024 * 1024
 MAX_BANKS = 16
 MAX_MAIN = 64
@@ -39,6 +46,8 @@ MAX_FD_ROWS = 128
 MAX_DEPTH_TRACK = 16
 MAX_WALK_DEPTH = 256
 MAX_TEMP = 256
+WINDOW_SIZE_MIN = 0x10000000
+WINDOW_SIZE_MAX = 0x1000000000
 
 FDT_MAGIC = 0xD00DFEED
 FDT_BEGIN_NODE = 1
@@ -857,6 +866,169 @@ def update_adt_chosen(blob: bytes, layout: dict) -> bytes:
     return result
 
 
+def extract_boot_bundle_tree(blob: bytes) -> bytes:
+    """Extract the Darwin ADT bytes from a BOOT.BIN bundle or an ANDROID! boot.img."""
+    data = memoryview(blob)
+    if len(data) >= 8 and bytes(data[:8]) == b"ANDROID!":
+        # Locate embedded <4I1024s> + MH_FILESET payload (mirrors image/trust_gate.py:payload).
+        raw = bytes(data)
+        start = 0
+        found_off = None
+        while True:
+            pos = raw.find(b"\xcf\xfa\xed\xfe", start)
+            if pos < 0:
+                break
+            if pos >= 1040 and pos + 16 <= len(raw) and struct.unpack_from("<I", raw, pos + 12)[0] == 12:
+                sizes = struct.unpack_from("<4I", raw, pos - 1040)
+                if all(sizes) and pos - 1040 + 1040 + sum(sizes) <= len(raw):
+                    found_off = pos - 1040
+                    break
+            start = pos + 4
+        if found_off is None:
+            raise MemoryLayoutError("Boot image contains no valid embedded Darwin boot bundle")
+        data = data[found_off:]
+
+    if len(data) < 1040:
+        raise MemoryLayoutError(f"Boot bundle truncated: {len(data)} < 1040 bytes")
+    kc_len, tree_len, seed_len, trust_len = struct.unpack_from("<4I", data, 0)
+    total = 1040 + kc_len + tree_len + seed_len + trust_len
+    if kc_len == 0 or tree_len == 0:
+        raise MemoryLayoutError(f"Boot bundle missing kernel or ADT: kc={kc_len} tree={tree_len}")
+    if bytes(data[:8]) != b"ANDROID!" and total != len(data):
+        if not blob.startswith(b"ANDROID!") and total != len(data):
+            raise MemoryLayoutError(f"Boot bundle length mismatch: header={total} file={len(data)}")
+    if total > len(data):
+        raise MemoryLayoutError(f"Boot bundle truncated: header={total} available={len(data)}")
+    tree_start = 1040 + kc_len
+    return bytes(data[tree_start : tree_start + tree_len])
+
+
+def read_adt_chosen(blob: bytes) -> dict[str, bytes]:
+    """Parse and validate a Darwin ADT blob and return /device-tree/chosen properties."""
+    chosen_props: dict[str, bytes] | None = None
+
+    def visit(off: int, depth: int, parent_is_root: bool) -> int:
+        nonlocal chosen_props
+        if depth > 64 or off + 8 > len(blob):
+            raise MemoryLayoutError("Invalid or truncated ADT node")
+        count, children = struct.unpack_from("<II", blob, off)
+        off += 8
+        if count > (len(blob) - off) // 36:
+            raise MemoryLayoutError("ADT property count exceeds remaining bytes")
+        props: dict[str, bytes] = {}
+        for _ in range(count):
+            if off + 36 > len(blob):
+                raise MemoryLayoutError("Truncated ADT property header")
+            raw_name, length = struct.unpack_from("<32sI", blob, off)
+            off += 36
+            nul = raw_name.find(b"\0")
+            if nul <= 0:
+                raise MemoryLayoutError("ADT property name missing NUL terminator or empty")
+            try:
+                key = raw_name[:nul].decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise MemoryLayoutError("Non-ASCII ADT property name") from exc
+            padded = (length + 3) & ~3
+            if length > len(blob) - off or padded > len(blob) - off:
+                raise MemoryLayoutError(f"Truncated ADT property {key!r}")
+            if key in props:
+                raise MemoryLayoutError(f"Duplicate ADT property {key!r}")
+            props[key] = blob[off : off + length]
+            off += padded
+        node_name = props.get("name", b"").rstrip(b"\0")
+        is_root = depth == 0
+        if depth == 1 and parent_is_root and node_name == b"chosen":
+            if chosen_props is not None:
+                raise MemoryLayoutError("Duplicate /chosen node in ADT")
+            chosen_props = props
+        if children > (len(blob) - off) // 8:
+            raise MemoryLayoutError("ADT child count exceeds remaining bytes")
+        for _ in range(children):
+            off = visit(off, depth + 1, is_root)
+        return off
+
+    end = visit(0, 0, False)
+    if end != len(blob):
+        raise MemoryLayoutError(f"Invalid ADT length: consumed {end} of {len(blob)} bytes")
+    if chosen_props is None:
+        raise MemoryLayoutError("ADT missing /chosen node")
+    return chosen_props
+
+
+def _fmt_u64_runs(raw: bytes) -> str:
+    if len(raw) % 16 != 0:
+        return f"<misaligned {len(raw)}B>"
+    runs = [(hex(a), hex(a + s)) for a, s in struct.iter_unpack("<QQ", raw) if s]
+    return repr(runs)
+
+
+def verify_boot_bundle_memory(bundle_bytes: bytes, expected_layout: dict) -> dict:
+    """Offline check mirroring DarwinLoader.c (421-429 / pre-dynamic 265-273) & MuyuMemoryHandoff.c.
+
+    Verifies that a packed BOOT.BIN (or ANDROID! boot.img) /chosen memory map
+    (darwinboot-memory-size, darwinboot-dram-banks, darwinboot-memory-excluded,
+    darwinboot-memory-outside, and optional dram-base/dram-size) matches the
+    loader's FDT-derived window layout bit-for-bit.
+    """
+    tree = extract_boot_bundle_tree(bundle_bytes)
+    chosen = read_adt_chosen(tree)
+    expected = chosen_memory_properties(expected_layout)
+    mismatches: list[str] = []
+
+    msize_raw = chosen.get("darwinboot-memory-size")
+    if msize_raw is None or len(msize_raw) != 8:
+        mismatches.append(f"darwinboot-memory-size missing or invalid length ({len(msize_raw) if msize_raw is not None else 'missing'})")
+    else:
+        msize = struct.unpack("<Q", msize_raw)[0]
+        if msize < WINDOW_SIZE_MIN or msize > WINDOW_SIZE_MAX or (msize & (PAGE - 1)):
+            mismatches.append(f"darwinboot-memory-size {msize:#x} violates WindowSize contract")
+        if msize != expected_layout["main_span"]:
+            mismatches.append(
+                f"darwinboot-memory-size mismatch: bundle={msize:#x} expected={expected_layout['main_span']:#x}"
+            )
+
+    for opt_key, expected_val in (
+        ("dram-base", expected_layout["dram_base"]),
+        ("dram-size", expected_layout["dram_size"]),
+    ):
+        raw = chosen.get(opt_key)
+        if raw is not None:
+            if len(raw) != 8:
+                mismatches.append(f"{opt_key} invalid length ({len(raw)} bytes)")
+            else:
+                got = struct.unpack("<Q", raw)[0]
+                if got != expected_val:
+                    mismatches.append(f"{opt_key} mismatch: bundle={got:#x} expected={expected_val:#x}")
+
+    for key in ("darwinboot-dram-banks", "darwinboot-memory-excluded", "darwinboot-memory-outside"):
+        got_raw = chosen.get(key)
+        exp_raw = expected[key]
+        if got_raw is None:
+            mismatches.append(f"{key} missing from /chosen")
+        elif got_raw != exp_raw:
+            if key == "darwinboot-memory-outside" and len(got_raw) != len(exp_raw):
+                mismatches.append(f"{key} length mismatch: bundle={len(got_raw)} expected={len(exp_raw)}")
+            else:
+                mismatches.append(
+                    f"{key} mismatch: bundle={_fmt_u64_runs(got_raw)} expected={_fmt_u64_runs(exp_raw)}"
+                )
+
+    if mismatches:
+        raise MemoryLayoutError("Boot bundle /chosen memory map mismatch: " + "; ".join(mismatches))
+
+    return {
+        "verified": True,
+        "dram_base": hex(expected_layout["dram_base"]),
+        "dram_size": hex(expected_layout["dram_size"]),
+        "main_base": hex(expected_layout["main_base"]),
+        "main_span": hex(expected_layout["main_span"]),
+        "bank_count": len(expected_layout["banks"]),
+        "excluded_count": len(expected_layout["excluded"]),
+        "outside_count": len(expected_layout["outside"]),
+        "sku_top_reserved": [[hex(a), hex(b)] for a, b in expected_layout.get("sku_top_reserved", ())],
+    }
+
+
 def summarize_layout(layout: dict, parsed: dict | None = None) -> dict:
     """Return a privacy-safe structural summary (no raw device IDs or vendor strings)."""
     summary = {
@@ -912,6 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--check", action="store_true", help="Read-only validation mode (never writes files)")
     parser.add_argument("--compare-json", type=Path, help="Read-only comparison against an existing JSON map")
+    parser.add_argument("--verify-bundle", type=Path, help="Verify BOOT.BIN or boot.img /chosen memory map against FDT/JSON layout")
     parser.add_argument("--output", type=Path, help="Write JSON-compatible map (ignored/disallowed with --check)")
     parser.add_argument("--format", choices=("json", "summary"), default="summary")
     parser.add_argument("--reject-reserved-overlap", action="store_true")
@@ -921,6 +1094,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check and args.output is not None:
         parser.error("--check is read-only and cannot be combined with --output")
+    if args.verify_bundle is not None and args.output is not None:
+        parser.error("--verify-bundle is read-only and cannot be combined with --output")
+    if args.verify_bundle is not None and args.render_board_header:
+        parser.error("--verify-bundle requires --fdt or --json")
 
     board_dts = None if args.no_board_reserved else args.board_dts
 
@@ -948,6 +1125,11 @@ def main(argv: list[str] | None = None) -> int:
                 sku_top_reserve=args.sku_top_reserve,
                 reject_unaligned_reserved=args.reject_unaligned_reserved,
             )
+
+        if args.verify_bundle is not None:
+            report = verify_boot_bundle_memory(args.verify_bundle.read_bytes(), layout)
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
 
         if args.compare_json is not None:
             # Always load the reference JSON verbatim (sku_top_reserve="none") so

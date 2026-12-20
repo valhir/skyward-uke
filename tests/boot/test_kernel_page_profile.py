@@ -697,6 +697,7 @@ class ToolsBuildIsolationTest(unittest.TestCase):
                     "run": fake_run,
                     "container_image": lambda: "fake-img",
                     "build_jobs": lambda: "1",
+                    "verify_packed_boot_memory": lambda *a, **kw: None,
                 }),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
