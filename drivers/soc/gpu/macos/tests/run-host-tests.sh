@@ -81,3 +81,9 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$GPU_DIR/drivers/Adreno740/NativeAdrenoMemory.cpp" \
   -o "$TMP/muyu_memory_reassert_host"
 "$TMP/muyu_memory_reassert_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/drivers/Adreno740" \
+  "$TESTS_DIR/muyu_mailbox_backoff_host.cpp" \
+  -o "$TMP/muyu_mailbox_backoff_host"
+"$TMP/muyu_mailbox_backoff_host"

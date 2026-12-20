@@ -30,6 +30,7 @@ extern "C" kern_return_t clear_wait(thread_t thread, wait_result_t result);
 static void refreshStatusPageLocked(void);
 static void nativeAdrenoRetireWorker(void *, wait_result_t);
 #include "DisplayHold.h"
+#include "NativeAdrenoMailbox.h"
 #include "../../MuyuGpuFrameTrace.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoGpuContext.h"
@@ -109,6 +110,22 @@ namespace {
 IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 volatile bool gPollerStarted=false;
+uint32_t gMailboxWait=0; /* IOLockSleep/Wakeup event under g.lock */
+volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kMinBackoffMs; /* default 1 ms = legacy polling */
+}
+extern "C" uint32_t native_adreno_mailbox_backoff_max_ms(void)
+{
+    return __atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
+}
+extern "C" void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs)
+{
+    const uint32_t clamped=native_adreno_mailbox::clampBackoffMaxMs(int(maxMs));
+    __atomic_store_n(&gMailboxBackoffMaxMs,clamped,__ATOMIC_RELEASE);
+    if(g.lock) {
+        IOLockLock(g.lock);
+        IOLockWakeup(g.lock,&gMailboxWait,false);
+        IOLockUnlock(g.lock);
+    }
 }
 class AGXDeviceUserClient;
 /* The render server's connection serves the mailbox; it is retained while set (under g.lock), so the poller never runs on a freed object. */
@@ -469,14 +486,46 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)
 void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"sheng-gpu-mailbox");
+    native_adreno_mailbox::Backoff backoff{};
     for(;;) {
-        IOSleep(1);
+        const uint32_t maxMs=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
+        if(!native_adreno_mailbox::adaptiveEnabled(maxMs)) {
+            backoff.reset();
+            IOSleep(1);
+            volatile uint32_t *words=__atomic_load_n(&gMailboxWords,__ATOMIC_ACQUIRE);
+            if(!__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE) || !words)continue;
+        } else {
+            IOLockLock(g.lock);
+            while(native_adreno_mailbox::adaptiveEnabled(__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE)) &&
+                  (!gMailboxOwner || !gMailboxWords)) {
+                backoff.reset();
+                IOLockSleep(g.lock,&gMailboxWait,THREAD_UNINT);
+            }
+            const uint32_t curMax=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
+            if(!native_adreno_mailbox::adaptiveEnabled(curMax)) {
+                IOLockUnlock(g.lock);
+                continue;
+            }
+            volatile uint32_t *words=gMailboxWords;
+            const uint32_t req=__atomic_load_n(&words[1],__ATOMIC_ACQUIRE);
+            const uint32_t resp=__atomic_load_n(&words[2],__ATOMIC_RELAXED);
+            if(req==resp) {
+                AbsoluteTime deadline=0;
+                clock_interval_to_deadline(backoff.nextSleepMs(curMax),kMillisecondScale,&deadline);
+                IOLockSleepDeadline(g.lock,&gMailboxWait,deadline,THREAD_UNINT);
+                backoff.onIdle(curMax);
+                IOLockUnlock(g.lock);
+                continue;
+            }
+            IOLockUnlock(g.lock);
+        }
         volatile uint32_t *words=__atomic_load_n(&gMailboxWords,__ATOMIC_ACQUIRE);
         if(!__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE) || !words)continue;
         /* Acquire load of request sequence orders payload reads after userland's store-release. */
         const uint32_t request=__atomic_load_n(&words[1],__ATOMIC_ACQUIRE);
         const uint32_t response=__atomic_load_n(&words[2],__ATOMIC_RELAXED);
         if(request==response)continue;
+        backoff.onRequest();
         const uint32_t method=words[3],in_size=words[5],out_size=words[6];
         IOReturn status=kIOReturnBadArgument;
         uint8_t output[0x700];
@@ -586,6 +635,7 @@ bool AGXDeviceUserClient::mount(bool kernel)
             __asm__ volatile("dmb ish" ::: "memory");
         }
         retain();__atomic_store_n(&gMailboxOwner,this,__ATOMIC_RELEASE);
+        IOLockWakeup(g.lock,&gMailboxWait,false);
     }
     IOLockUnlock(g.lock);
     if(oldMailbox)oldMailbox->release();
@@ -717,6 +767,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
                 thread_t thread=nullptr;
                 if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
             }
+            IOLockWakeup(g.lock,&gMailboxWait,false);
             gMailbox->retain();
             *memory=gMailbox;
             *options=kIOMapAnywhere;   /* ordinary cached memory: both sides are CPUs, so it is coherent */
