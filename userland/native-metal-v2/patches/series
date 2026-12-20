@@ -6,3 +6,4 @@
 0006-fix-muyu-query-machdep.opd2404_dpu_ubwc_scanout-sysc.patch
 0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch
 0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch
+0009-a735-bw-sysmem.patch
