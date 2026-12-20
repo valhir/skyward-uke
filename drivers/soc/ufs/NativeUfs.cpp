@@ -1726,12 +1726,13 @@ bool NativeUfsBlock::configureVerification ()
     manifestBytes += hashBytes;
   }
   rootStage ("policy storage");
+  const vm_size_t pageBytes = static_cast<vm_size_t> (PAGE_SIZE);
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
-  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
+  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - pageBytes) {
     rootStage ("policy size overflow");
     return false;
   }
-  verifiedStorageBytes = tableBytes + 4096;
+  verifiedStorageBytes = tableBytes + pageBytes;
   rootStage ("policy allocation");
   if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
