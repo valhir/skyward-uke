@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Link Xiaomi Pad 7 Pro (muyu) Phase 1A MVP native kexts into the 27.3 kernel collection."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,26 @@ import sys
 import tempfile
 import tomllib
 
+PAGE_PROFILES = ('4k', 'mixed16k')
 WORK = Path.cwd()
 INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
+
+
+def profile_paths(page_profile='4k'):
+    if page_profile == '4k':
+        suffix = ''
+    elif page_profile == 'mixed16k':
+        suffix = '-16k'
+    else:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    return {
+        'suffix': suffix,
+        'objects': Path(f'/build/native-kexts{suffix}'),
+        'persistent_objects': Path(f'/build/persistent-kexts{suffix}'),
+        'kernel': WORK / f'out/k27{suffix}/kernel.macho',
+    }
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
            'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
            'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
@@ -148,16 +165,25 @@ def verify_bluetooth_stack(path, bluetooth, standin):
     print('Bluetooth stack: real Family retained, singleton gated, imported hardware personalities inert')
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--persistent-data', action='store_true')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k')
+    args = parser.parse_args(argv)
     tools = Path('/project/tools')
-    persistent = sys.argv[1:] == ['--persistent-data']
+    persistent = args.persistent_data
+    paths = profile_paths(args.page_profile)
+    objects = paths['objects']
+    persistent_objects = paths['persistent_objects']
     suffix = '-persistent' if persistent else ''
-    target = Path('/build') / f'kernelcollection{suffix}.bin'
+    kc_suffix = f"{paths['suffix']}{suffix}"
+    target = Path('/build') / f'kernelcollection{kc_suffix}.bin'
+    log_path = Path('/build') / f'collection{kc_suffix}.log'
     keep = KEEP.read_text().split()
-    specs = [(Path('/build/persistent-kexts') if persistent and name == 'NativeUfs' else OBJECTS) /
+    specs = [(persistent_objects if persistent and name == 'NativeUfs' else objects) /
              (name + '.json') for name in MODULES]
     copyrights = load_copyrights(specs, Path('/project/drivers'))
-    kernel = WORK / 'out/k27/kernel.macho'
+    kernel = paths['kernel']
     base = INPUTS / 'desktop_collection.bin'
     with tempfile.TemporaryDirectory(dir='/build') as temp:
         staging = Path(temp)
@@ -211,16 +237,16 @@ def main():
         driver.write_text(driver_source)
         layout = staging / 'segments.json'
         subprocess.run(['python3', builder / 'k27/kc27-layout.py', normalized, kernel,
-                        '--natives', OBJECTS], check=True)
+                        '--natives', objects], check=True)
         segments = tomllib.loads(Path('/project/pins/kernel-build.lock.toml').read_text())['mac17j_segments']
         layout.write_text(json.dumps(dict(DATA_CONST_START=segments['__DATA_CONST'], DATA_START=segments['__KLDDATA'])))
         candidate = staging / 'collection.bin'
         env = dict(os.environ, KC_NATIVE_PLACEMENT='best-fit', KC_SEGADDRS_JSON=str(layout))
         command = ['python3', builder / 'k27/kc-build273-piano.py', normalized, kernel, candidate, '--keep', *keep,
                    '--native', *specs]
-        with (Path('/build') / f'collection{suffix}.log').open('w') as report:
+        with log_path.open('w') as report:
             subprocess.run(command, env=env, check=True, stdout=report, stderr=subprocess.STDOUT)
-        for line in (Path('/build') / f'collection{suffix}.log').read_text().splitlines():
+        for line in log_path.read_text().splitlines():
             if 'problem slots' in line and not line.endswith(': 0 problem slots'):
                 raise ValueError(line)
         compacted = staging / 'collection.compact.bin'

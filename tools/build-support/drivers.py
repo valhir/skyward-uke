@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile Xiaomi Pad 7 Pro (muyu) Phase 1A MVP native driver objects against XNU 27.3."""
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -21,11 +22,48 @@ K27 = PROJECT / 'tools/k27'
 K273 = PROJECT / 'tools/k273'
 DRIVERS = PROJECT / 'drivers'
 ADSP = DRIVERS / 'soc/adsp'
+PAGE_PROFILES = ('4k', 'mixed16k')
+PAGE_PROFILE = '4k'
 OUTPUT = Path('/build/native-kexts')
 INCLUDE = OUTPUT / 'include'
+PERSISTENT_OUTPUT = Path('/build/persistent-kexts')
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
 GLUE = K27 / 'NativeKextGlue.cpp'
 os.environ['PIANO_K27_TREE'] = str(WORK)
+
+
+def profile_paths(page_profile='4k'):
+    if page_profile == '4k':
+        suffix = ''
+    elif page_profile == 'mixed16k':
+        suffix = '-16k'
+    else:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    output = Path(f'/build/native-kexts{suffix}')
+    native_name = f'native{suffix}'
+    return {
+        'suffix': suffix,
+        'output': output,
+        'include': output / 'include',
+        'persistent_output': Path(f'/build/persistent-kexts{suffix}'),
+        'obj_name': f'{native_name}-obj',
+        'tree': WORK / f'out/x12377/build/xnu/{native_name}-obj/DEVELOPMENT_ARM64_BCM2837',
+        'gen_input': Path(f'/build/input{suffix}'),
+        'gen_backlight': Path(f'/build/backlight{suffix}'),
+        'gen_video': Path(f'/build/video{suffix}'),
+        'gen_wifi': Path(f'/build/wifi{suffix}'),
+        'gen_bluetooth': Path(f'/build/bluetooth{suffix}'),
+    }
+
+
+def configure_profile(page_profile='4k'):
+    global PAGE_PROFILE, OUTPUT, INCLUDE, PERSISTENT_OUTPUT
+    paths = profile_paths(page_profile)
+    PAGE_PROFILE = page_profile
+    OUTPUT = paths['output']
+    INCLUDE = paths['include']
+    PERSISTENT_OUTPUT = paths['persistent_output']
+    return paths
 
 
 def run(*args, **kwargs):
@@ -51,7 +89,7 @@ def replace_exact(text, old, new, label):
 
 def _compile_objects(name, sources, target, includes=(), defines=(),
                      c_recipe='bsd/DEVELOPMENT/bsd_init.o.json', extra_flags=()):
-    tree = WORK / 'out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
+    tree = profile_paths(PAGE_PROFILE)['tree']
     recipes = {
         suffix: json.JSONDecoder().raw_decode((tree / rel).read_text())[0]
         for suffix, rel in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', c_recipe))
@@ -105,7 +143,8 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
     print(f'{name}: {len(objects)} object(s) in {target}')
 
 
-def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT, extra_flags=()):
+def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=None, extra_flags=()):
+    destination = OUTPUT if destination is None else Path(destination)
     stage_common_headers()
     if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
         sdk_headers()
@@ -221,7 +260,7 @@ def storage_driver(persistent=False):
     if persistent:
         defines.append('NATIVE_UFS_DATA_WRITES=1')
     compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,
-                   destination=Path('/build/persistent-kexts') if persistent else OUTPUT)
+                   destination=PERSISTENT_OUTPUT if persistent else OUTPUT)
 
 
 def _write_muyu_dpu_board_header():
@@ -293,7 +332,7 @@ def touch_driver():
 
 def input_driver():
     inp = DRIVERS / 'board/muyu/input'
-    gen_dir = Path('/build/input')
+    gen_dir = profile_paths(PAGE_PROFILE)['gen_input']
     gen_dir.mkdir(parents=True, exist_ok=True)
     run(sys.executable, inp / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
         gen_dir / 'MuyuInputBoard.h')
@@ -309,7 +348,7 @@ def input_driver():
 
 def backlight_driver():
     bl = DRIVERS / 'board/muyu/backlight'
-    gen_dir = Path('/build/backlight')
+    gen_dir = profile_paths(PAGE_PROFILE)['gen_backlight']
     gen_dir.mkdir(parents=True, exist_ok=True)
     run(sys.executable, bl / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
         gen_dir / 'MuyuBacklightBoard.h')
@@ -415,7 +454,7 @@ def video_driver(persistent):
         fw_sha = hashlib.sha256(fw_bytes).hexdigest()
         if len(fw_bytes) != expected_size or fw_sha != expected_sha:
             sys.exit(f'Unexpected video firmware pin for {fw_path}: {len(fw_bytes)} B {fw_sha}')
-    gen_dir = Path('/build/video')
+    gen_dir = profile_paths(PAGE_PROFILE)['gen_video']
     gen_dir.mkdir(parents=True, exist_ok=True)
     # Volatile boots have no ESP dependency. Reuse the checked NGPUADD2
     # unpacker so the compressed payload fits the KC's read-only segment.
@@ -491,7 +530,7 @@ def video_driver(persistent):
 def wifi_drivers():
     wifi_root = DRIVERS / 'soc/wifi'
     wifi = wifi_root / 'PianoWifi'
-    gen_dir = Path('/build/wifi')
+    gen_dir = profile_paths(PAGE_PROFILE)['gen_wifi']
     gen_dir.mkdir(parents=True, exist_ok=True)
     run(sys.executable, wifi_root / 'board-header.py', PROJECT / 'boards/muyu/board.toml',
         gen_dir / 'MuyuWifiBoard.h')
@@ -514,7 +553,7 @@ def wifi_drivers():
 def bluetooth_driver():
     bt = DRIVERS / 'soc/bluetooth'
     host = DRIVERS / 'soc/usb/host'
-    board_header = Path('/build/bluetooth/MuyuWifiBoard.h')
+    board_header = profile_paths(PAGE_PROFILE)['gen_bluetooth'] / 'MuyuWifiBoard.h'
     board_header.parent.mkdir(parents=True, exist_ok=True)
     run(sys.executable, DRIVERS / 'soc/wifi/board-header.py', PROJECT / 'boards/muyu/board.toml', board_header)
     wcn_inc = DRIVERS / 'soc/wifi/include'
@@ -666,17 +705,28 @@ def mvp_group(persistent=False):
     bluetooth_driver()
 
 
-if __name__ == '__main__':
-    if sys.argv[1:] == ['--prepare-only']:
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--prepare-only', action='store_true')
+    mode.add_argument('--t1', action='store_true')
+    mode.add_argument('--mvp-ro', action='store_true')
+    mode.add_argument('--mvp-rw', action='store_true')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k')
+    args = parser.parse_args(argv)
+    configure_profile(args.page_profile)
+    if args.prepare_only:
         sdk_headers()
         display_abi()
-    elif sys.argv[1:] == ['--t1']:
+    elif args.t1:
         policy_driver()
-    elif sys.argv[1:] == ['--mvp-ro']:
+    elif args.mvp_ro:
         sdk_headers()
         mvp_group(persistent=False)
-    elif sys.argv[1:] == ['--mvp-rw']:
+    elif args.mvp_rw:
         sdk_headers()
         mvp_group(persistent=True)
-    else:
-        sys.exit('Usage: drivers.py --prepare-only | --t1 | --mvp-ro | --mvp-rw')
+
+
+if __name__ == '__main__':
+    main()

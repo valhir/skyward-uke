@@ -137,6 +137,54 @@ def platform_kexts_root(obj_name='native-obj'):
     return X / ('native-kexts-16k' if obj_name == 'native-16k-obj' else 'native-kexts')
 
 
+def prepare_kernel_command(page_profile='4k'):
+    paths = profile_paths(page_profile)
+    src_dir = WORK / 'k27/x12377'
+    if page_profile == '4k':
+        return ['bash', src_dir / 'build-kernel.sh']
+    env_src = src_dir / 'env.sh'
+    script_src = src_dir / 'build-kernel.sh'
+    old_line = 'export KERNEL_SDKROOT=$R/out/x12377/fakeroot'
+    new_sdk = f"$R/out/x12377/fakeroot{paths['suffix']}"
+    env_lines = env_src.read_text().splitlines(keepends=True)
+    sdk_indices = [i for i, line in enumerate(env_lines)
+                   if 'KERNEL_SDKROOT' in line and not line.lstrip().startswith('#')]
+    if len(sdk_indices) != 1 or env_lines[sdk_indices[0]].rstrip('\r\n') != old_line:
+        found = [env_lines[i].rstrip('\r\n') for i in sdk_indices]
+        raise ValueError(f'Unexpected KERNEL_SDKROOT assignment in {env_src}: {found!r}')
+    env_ending = '\r\n' if env_lines[sdk_indices[0]].endswith('\r\n') else '\n'
+    env_lines[sdk_indices[0]] = f'export KERNEL_SDKROOT="{new_sdk}"{env_ending}'
+    source_line = '. "$HERE/env.sh"'
+    script_lines = script_src.read_text().splitlines(keepends=True)
+    env_ref_indices = [i for i, line in enumerate(script_lines)
+                       if 'env.sh' in line and not line.lstrip().startswith('#')]
+    if len(env_ref_indices) != 1 or script_lines[env_ref_indices[0]].rstrip('\r\n') != source_line:
+        found = [script_lines[i].rstrip('\r\n') for i in env_ref_indices]
+        raise ValueError(f'Unexpected env.sh sourcing in {script_src}: {found!r}')
+    script_ending = '\r\n' if script_lines[env_ref_indices[0]].endswith('\r\n') else '\n'
+    guard = (
+        f'_muyu_caller_sdkroot=${{KERNEL_SDKROOT:-}}{script_ending}'
+        f'{source_line}{script_ending}'
+        f'if [ -n "$_muyu_caller_sdkroot" ] && [ "$_muyu_caller_sdkroot" != "{new_sdk}" ]; then{script_ending}'
+        f'  echo "error: {page_profile} caller KERNEL_SDKROOT mismatch: $_muyu_caller_sdkroot" >&2{script_ending}'
+        f'  exit 1{script_ending}'
+        f'fi{script_ending}'
+        f'if [ "${{KERNEL_SDKROOT:-}}" != "{new_sdk}" ]; then{script_ending}'
+        f'  echo "error: {page_profile} KERNEL_SDKROOT mismatch: ${{KERNEL_SDKROOT:-<unset>}}" >&2{script_ending}'
+        f'  exit 1{script_ending}'
+        f'fi{script_ending}'
+    )
+    script_lines[env_ref_indices[0]] = guard
+    wrapper_dir = WORK / f"k27/x12377{paths['suffix']}"
+    wrapper_dir.mkdir(parents=True, exist_ok=True)
+    # Keep pinned k27/x12377 untouched; same depth below WORK keeps env.sh's R=../../ resolving to WORK.
+    (wrapper_dir / 'env.sh').write_text(''.join(env_lines))
+    wrapper_script = wrapper_dir / 'build-kernel.sh'
+    wrapper_script.write_text(''.join(script_lines))
+    wrapper_script.chmod(0o755)
+    return ['bash', wrapper_script]
+
+
 def refresh_fakeroot_headers(page_profile='4k'):
     paths = profile_paths(page_profile)
     gunyah_mk()
@@ -159,7 +207,7 @@ def refresh_fakeroot_headers(page_profile='4k'):
     if page_profile == 'mixed16k':
         env['XNU_EXTRA_CFLAGS'] = '-DXNU_ARM64_16K_PAGES=1'
     with (logs / 'installhdrs.log').open('w') as log:
-        run('bash', WORK / 'k27/x12377/build-kernel.sh', env=env, stdout=log, stderr=subprocess.STDOUT)
+        run(*prepare_kernel_command(page_profile), env=env, stdout=log, stderr=subprocess.STDOUT)
     for src in hdrs_dst.rglob('*'):
         if src.is_file() and not src.is_symlink():
             dst = fakeroot / src.relative_to(hdrs_dst)
@@ -263,7 +311,7 @@ def build_kernel(incremental=False, page_profile='4k'):
                XNU_EXTRA_CFLAGS=cflags, XNU_LD_ARCHIVES=linker,
                XNU_KC_SEGADDRS=f'-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring {layout}')
     (obj / 'DEVELOPMENT_ARM64_BCM2837/version.c').unlink(missing_ok=True)
-    command = ['bash', WORK / 'k27/x12377/build-kernel.sh']
+    command = prepare_kernel_command(page_profile)
     if not incremental:
         log = output / 'bootstrap.log'
         with log.open('w') as stream:

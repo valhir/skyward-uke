@@ -147,13 +147,14 @@ def display_abi_version():
     return hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
 
 
-def ensure_display_abi(output, inputs, *, need_header=True):
+def ensure_display_abi(output, inputs, *, need_header=True, page_profile='4k'):
+    suffix = profile_suffix(page_profile)
     directory = output / 'driver-inputs'
     directory.mkdir(exist_ok=True)
     base_bin = directory / 'desktop_collection.bin'
     ref_bin = directory / 'display_reference.bin'
-    header = output / 'native-kexts/include/IOMobileFramebufferABI.h'
-    stamp = directory / '.display-abi.sha256'
+    header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    stamp = directory / f'.display-abi{suffix}.sha256'
     key = display_abi_version()
     if (stamp.is_file() and stamp.read_text() == key and base_bin.is_file()
             and ref_bin.is_file() and (not need_header or header.is_file())):
@@ -182,7 +183,8 @@ def ensure_display_abi(output, inputs, *, need_header=True):
         if digest(target) != member['sha256']:
             sys.exit(f'Wrong {member["file"]} digest. Supply the pinned input at {local}')
     image = container_image()
-    in_container(output, inputs, image, 'drivers.py', '--prepare-only')
+    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    in_container(output, inputs, image, 'drivers.py', '--prepare-only', *profile_args)
     stamp.write_text(key)
 
 
@@ -279,6 +281,61 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
 
 # --- Kernel -------------------------------------------------------------------
 
+def profile_suffix(page_profile='4k'):
+    if page_profile == '4k':
+        return ''
+    if page_profile == 'mixed16k':
+        return '-16k'
+    raise ValueError(f'Unknown page profile: {page_profile!r}')
+
+
+def has_profile_kernel_outputs(sources, page_profile):
+    suffix = profile_suffix(page_profile)
+    kdir = sources / f'out/k27{suffix}'
+    return any((
+        (kdir / 'kernel.macho').exists(),
+        (kdir / 'kernel.inputs.sha256').exists(),
+        (kdir / 'kernel.toolchain.sha256').exists(),
+        (sources / f'out/x12377/build/xnu/native{suffix}-obj').exists(),
+        (sources / f'out/x12377/build/xnu/hdrs{suffix}-obj').exists(),
+    ))
+
+
+def clean_profile_kernel_outputs(sources, page_profile):
+    suffix = profile_suffix(page_profile)
+    kdir = sources / f'out/k27{suffix}'
+    if suffix:
+        shutil.rmtree(kdir, ignore_errors=True)
+    elif kdir.is_dir():
+        for entry in kdir.iterdir():
+            if entry.name != 'xnu':
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+    for rel in (
+        f'out/x12377/build/xnu/hdrs{suffix}-obj',
+        f'out/x12377/build/xnu/hdrs{suffix}-sym',
+        f'out/x12377/build/xnu/hdrs{suffix}-dst',
+        f'out/x12377/build/xnu/native{suffix}-obj',
+        f'out/x12377/build/xnu/native{suffix}-sym',
+        f'out/x12377/build/xnu/native{suffix}-dst',
+        f'out/x12377/build/fakeroot-logs{suffix}',
+        f'out/x12377/fakeroot{suffix}',
+        f'out/x12377/un/build/platform-12377-arm64e{suffix}',
+        f'out/x12377/native-kexts{suffix}',
+        f'k27/build-native-rtc{suffix}.sh',
+        f'k27/build-native-cpu{suffix}.sh',
+    ):
+        target = sources / rel
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+    if suffix:
+        shutil.rmtree(sources / f'k27/x12377{suffix}', ignore_errors=True)
+
+
 def kernel_version(page_profile='4k'):
     if page_profile not in PAGE_PROFILES:
         raise ValueError(f'Unknown page profile: {page_profile!r}')
@@ -324,6 +381,8 @@ def kernel_toolchain_version(page_profile='4k'):
 
 
 def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
+    suffix = profile_suffix(page_profile)
+    other_profile = 'mixed16k' if page_profile == '4k' else '4k'
     kver = kernel_version(page_profile)
     sdk = inputs / PIN['sdk']['directory']
     if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['sdk']['settings_sha256']:
@@ -332,8 +391,19 @@ def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
     sources = output / 'builder'
     downloads = output / 'downloads'
     if replace:
-        for d in (sources, downloads):
-            shutil.rmtree(d, ignore_errors=True)
+        if has_profile_kernel_outputs(sources, other_profile):
+            other_suffix = profile_suffix(other_profile)
+            other_tool_stamp = sources / f'out/k27{other_suffix}/kernel.toolchain.sha256'
+            if not (other_tool_stamp.is_file()
+                    and other_tool_stamp.read_text().strip() == kernel_toolchain_version(other_profile)):
+                sys.exit(
+                    f'Cannot replace shared {sources} for {page_profile} while {other_profile} '
+                    f'outputs exist at {sources / f"out/k27{other_suffix}"}; use a separate --output directory'
+                )
+            clean_profile_kernel_outputs(sources, page_profile)
+        else:
+            for d in (sources, downloads):
+                shutil.rmtree(d, ignore_errors=True)
     checkout('builder', PIN['builder'], inputs, sources)
     lock = json.loads((sources / 'configs/env.lock.json').read_text())
     recipes = sources / 'compat/xnu-linux'
@@ -366,17 +436,22 @@ def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
     image = container_image()
     profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
     in_container(output, inputs, image, 'kernel.py', *profile_args)
-    (xnu.parent / 'kernel.inputs.sha256').write_text(kver)
-    (xnu.parent / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version(page_profile))
-    print(output / 'builder/out/k27/kernel.macho')
+    kdir = sources / f'out/k27{suffix}'
+    kdir.mkdir(parents=True, exist_ok=True)
+    (kdir / 'kernel.inputs.sha256').write_text(kver)
+    (kdir / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version(page_profile))
+    print(kdir / 'kernel.macho')
 
 
 def ensure_kernel(output, inputs, page_profile='4k'):
-    kernel = output / 'builder/out/k27/kernel.macho'
-    stamp = output / 'builder/out/k27/kernel.inputs.sha256'
+    suffix = profile_suffix(page_profile)
+    other_profile = 'mixed16k' if page_profile == '4k' else '4k'
+    kdir = output / f'builder/out/k27{suffix}'
+    kernel = kdir / 'kernel.macho'
+    stamp = kdir / 'kernel.inputs.sha256'
     kver = kernel_version(page_profile)
     tool_ver = kernel_toolchain_version(page_profile)
-    tool_stamp = kernel.parent / 'kernel.toolchain.sha256'
+    tool_stamp = kdir / 'kernel.toolchain.sha256'
     if (output / 'builder').exists() and (
             not tool_stamp.is_file() or tool_stamp.read_text().strip() != tool_ver):
         # Platform patches modify staged sources. Start from the pinned checkouts.
@@ -386,7 +461,7 @@ def ensure_kernel(output, inputs, page_profile='4k'):
         print(kernel)
         return
     tree = output / 'builder/out/k27/xnu'
-    obj = output / 'builder/out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
+    obj = output / f'builder/out/x12377/build/xnu/native{suffix}-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
     if not (kernel.is_file() and (tree / '.git').exists() and obj.is_file()):
         build_kernel_fresh(output, inputs, page_profile=page_profile)
         return
@@ -402,14 +477,15 @@ def ensure_kernel(output, inputs, page_profile='4k'):
         if changed:
             run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
     flags = ['--incremental']
-    if any(Path(p).suffix.lower() in ('.h', '.hpp') for p in changed):
+    if (any(Path(p).suffix.lower() in ('.h', '.hpp') for p in changed)
+            or (not changed and has_profile_kernel_outputs(output / 'builder', other_profile))):
         flags.append('--refresh-headers')
     if page_profile != '4k':
         flags += ['--page-profile', page_profile]
     image = container_image()
     in_container(output, inputs, image, 'kernel.py', *flags)
     stamp.write_text(kver)
-    (tree.parent / 'kernel.toolchain.sha256').write_text(tool_ver)
+    tool_stamp.write_text(tool_ver)
     print(kernel)
 
 
@@ -465,7 +541,7 @@ def collection(output, inputs, persistent=False, page_profile='4k'):
             shutil.copyfile(vfw, vfw_dst)
     else:
         vfw_dst.unlink(missing_ok=True)
-    ensure_display_abi(output, inputs, need_header=True)
+    ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
     image = container_image()
     dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent, page_profile=page_profile)
     if vfw_dst.is_file():
@@ -473,13 +549,16 @@ def collection(output, inputs, persistent=False, page_profile='4k'):
     if staged.is_file():
         dver = hashlib.sha256(dver.encode() + staged.read_bytes() +
                               (REPO / 'tools/muyu-audio-acf.py').read_bytes()).hexdigest()
-    dstamp = output / ('persistent-kexts/mvp.sha256' if persistent else 'native-kexts/mvp.sha256')
+    suffix = profile_suffix(page_profile)
+    kexts_dir = f'persistent-kexts{suffix}' if persistent else f'native-kexts{suffix}'
+    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    dstamp = output / kexts_dir / 'mvp.sha256'
     if not (dstamp.is_file() and dstamp.read_text() == dver):
-        in_container(output, inputs, image, 'drivers.py', '--mvp-rw' if persistent else '--mvp-ro')
+        in_container(output, inputs, image, 'drivers.py', '--mvp-rw' if persistent else '--mvp-ro', *profile_args)
         dstamp.parent.mkdir(parents=True, exist_ok=True)
         dstamp.write_text(dver)
     mode = ['--persistent-data'] if persistent else []
-    in_container(output, inputs, image, 'collection.py', *mode)
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
 
 
 # --- Boot Image ---------------------------------------------------------------
@@ -585,12 +664,14 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
     firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
     config = firmware_lock['muyu']
     console = config['ramoops_base'] + config['console_offset']
+    page_suffix = profile_suffix(page_profile)
     suffix = '-persistent' if persistent else ''
     variant = '-esp' if esp else ''
-    filename = f'boot{variant}{suffix}.img'
+    filename = f'boot{variant}{page_suffix}{suffix}.img'
+    bundle_name = f'BOOT{page_suffix}.BIN'
 
     command = ['python3', '/project/tools/boot-build-kc.py',
-               '--kc', f'/build/kernelcollection{suffix}.bin',
+               '--kc', f'/build/kernelcollection{page_suffix}{suffix}.bin',
                '--fd', f'/build/muyu{variant}.fd',
                '--dtb', '/build/boot-inputs/muyu-abl.dtb',
                '--adt-tools', '/project/tools/k27/adt',
@@ -598,7 +679,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
                '--memory-map', '/target-memory.json',
                '--output', f'/boot-output/{filename}']
     if esp:
-        command += ['--esp-bundle', '/boot-output/BOOT.BIN']
+        command += ['--esp-bundle', f'/boot-output/{bundle_name}']
     mounts = ['-v', f'{memory_map.resolve()}:/target-memory.json:ro']
     if data_seed and trust_cache:
         mounts += ['-v', f'{data_seed.resolve()}:/data-seed:ro',
@@ -640,8 +721,8 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
             image, *command)
         (stage / filename).replace(output / filename)
         if esp:
-            (stage / 'BOOT.BIN').replace(output / 'BOOT.BIN')
-            print(output / 'BOOT.BIN')
+            (stage / bundle_name).replace(output / bundle_name)
+            print(output / bundle_name)
     print(output / filename)
 
 
@@ -772,8 +853,17 @@ def main():
     warn_explicit_compression_limit(args.page_profile, args.boot_arg)
     if args.dry_run or args.check_only:
         preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile, project_image=args.project_image is not None)
+        page_suffix = profile_suffix(args.page_profile)
+        kexts_kind = 'persistent-kexts' if args.persistent_data else 'native-kexts'
+        kc_suffix = f'{page_suffix}-persistent' if args.persistent_data else page_suffix
         print(f'plan target={args.target} output={output}')
         print(f'page-profile={args.page_profile}')
+        print(
+            f'paths kernel=builder/out/k27{page_suffix}/kernel.macho '
+            f'obj=builder/out/x12377/build/xnu/native{page_suffix}-obj '
+            f'kexts={kexts_kind}{page_suffix} '
+            f'kc=kernelcollection{kc_suffix}.bin'
+        )
         if args.project_image is not None:
             print(f'project-image={args.project_image.resolve()}')
         print(f'boot-args-bytes={len(preview.encode("ascii"))} budget=4095')
@@ -804,7 +894,8 @@ def main():
     elif args.target == 't1':
         ensure_kernel(output, inputs, page_profile=args.page_profile)
         ensure_mac_sdk(output, inputs)
-        in_container(output, inputs, container_image(), 'drivers.py', '--t1')
+        profile_args = ['--page-profile', args.page_profile] if args.page_profile != '4k' else []
+        in_container(output, inputs, container_image(), 'drivers.py', '--t1', *profile_args)
     elif args.target == 'collection':
         collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
     elif args.target == 'boot':
