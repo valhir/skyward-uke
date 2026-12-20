@@ -86,9 +86,13 @@ static constexpr uint32_t kRegPerfState = 0x320u;
 static constexpr unsigned kMaxLut = 40u;
 
 static int gCpuGovernor = 0; // 0 = legacy polling governor (default), 1 = scheduler-driven PELT governor
+static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
+static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
 static struct sysctl_oid gGovOid;
+static struct sysctl_oid gCapPerfOid;
+static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
 static IOService *gThermalService = nullptr;
 static IOMemoryMap *gEpssMaps[3] = {};
@@ -1251,9 +1255,15 @@ static void governorThread(void *context, wait_result_t)
             }
         }
         muyu_thermal::CpuEpssTargets desired{};
+        const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
+        const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
+        const uint32_t runPerfPct = (capPerfOvr >= 15 && capPerfOvr <= 95) ? uint32_t(capPerfOvr) : perfPct;
+        const uint32_t runPrimePct = (capPrimeOvr >= 15 && capPrimeOvr <= 95) ? uint32_t(capPrimeOvr) : primePct;
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
-            const uint32_t effPerf = (perfPct > 0u) ? perfPct : effBasePct;
-            const uint32_t effPrime = (primePct > 0u && primePct < effBasePct) ? primePct : effBasePct;
+            const uint32_t effPerf = (runPerfPct > 0u) ? runPerfPct : effBasePct;
+            const uint32_t effPrime = (capPrimeOvr >= 15 && capPrimeOvr <= 95)
+                ? uint32_t(capPrimeOvr)
+                : ((runPrimePct > 0u && runPrimePct < effBasePct) ? runPrimePct : effBasePct);
             muyu_thermal::CpuEpssTargets ceilingTargets{{effBasePct, effPerf, effPrime}};
             for (unsigned d = 0; d < 3u; ++d) {
                 if (thermalDomainCaps.pct[d] != 0u && thermalDomainCaps.pct[d] < ceilingTargets.pct[d])
@@ -1292,10 +1302,22 @@ static void governorThread(void *context, wait_result_t)
             }
             appliedTargets = desired;
         } else {
-            SmartCpuGovInput govIn{basePct, midPct, primePct, idlePct,
+            SmartCpuGovInput govIn{basePct, midPct, runPrimePct, idlePct,
                                    touchActive, sustainedDrag, compositorBusy, actDelta};
-            govIn.perfPct = perfPct;
-            desired = limitTargets(computeSmartDomainCpuPcts(govIn, thermalDomainCaps), mode);
+            govIn.perfPct = runPerfPct;
+            desired = computeSmartDomainCpuPcts(govIn, thermalDomainCaps);
+            // Explicit runtime dom2 override may exceed basePct while staying strictly under thermal/profile caps.
+            if (capPrimeOvr >= 15 && capPrimeOvr <= 95 && !protection.missingHot &&
+                (touchActive || sustainedDrag || compositorBusy) &&
+                thermalDomainCaps.pct[0] != muyu_thermal::kEmergCpuPct &&
+                thermalDomainCaps.pct[1] != muyu_thermal::kEmergCpuPct &&
+                thermalDomainCaps.pct[2] != muyu_thermal::kEmergCpuPct) {
+                uint32_t p2 = uint32_t(capPrimeOvr);
+                if (thermalDomainCaps.pct[2] != 0u && thermalDomainCaps.pct[2] < p2)
+                    p2 = thermalDomainCaps.pct[2];
+                desired.pct[2] = p2;
+            }
+            desired = limitTargets(desired, mode);
             const bool forceReapply = __atomic_exchange_n(&gForceLegacyReapply, 0u, __ATOMIC_ACQ_REL) != 0;
             if (first || smp || at6 || at30 || desired != appliedTargets || trip || forceReapply) {
                 const bool verbose = !protection.fast && (first || smp || at6 || at30);
@@ -1430,6 +1452,43 @@ bool MuyuThermal::start(IOService *provider)
     gGovOid.oid_descr = "SM8635 CPU frequency governor (0=legacy polling, 1=scheduler-driven PELT)";
     gGovOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gGovOid);
+
+    auto capCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value != 0 && (value < 15 || value > 95))
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        __atomic_store_n(&gForceLegacyReapply, 1u, __ATOMIC_RELEASE);
+        signalChange();
+        return 0;
+    };
+    gCapPerfOid.oid_parent = &sysctl__machdep_children;
+    gCapPerfOid.oid_number = OID_AUTO;
+    gCapPerfOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gCapPerfOid.oid_name = "muyu_cpu_cap_perf";
+    gCapPerfOid.oid_arg1 = &gCpuCapPerf;
+    gCapPerfOid.oid_arg2 = 0;
+    gCapPerfOid.oid_handler = capCtl;
+    gCapPerfOid.oid_fmt = "I";
+    gCapPerfOid.oid_descr = "Runtime dom1 (P-A720) ceiling pct override (0=boot-arg, 15..95; thermal caps still apply)";
+    gCapPerfOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCapPerfOid);
+
+    gCapPrimeOid.oid_parent = &sysctl__machdep_children;
+    gCapPrimeOid.oid_number = OID_AUTO;
+    gCapPrimeOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gCapPrimeOid.oid_name = "muyu_cpu_cap_prime";
+    gCapPrimeOid.oid_arg1 = &gCpuCapPrime;
+    gCapPrimeOid.oid_arg2 = 0;
+    gCapPrimeOid.oid_handler = capCtl;
+    gCapPrimeOid.oid_fmt = "I";
+    gCapPrimeOid.oid_descr = "Runtime dom2 (Prime-X4) ceiling pct override (0=boot-arg, 15..95; thermal caps still apply)";
+    gCapPrimeOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCapPrimeOid);
 
     registerService();
     return true;
