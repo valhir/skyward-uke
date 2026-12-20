@@ -287,6 +287,11 @@ EFI_STATUS ErhaiBootActionAndroid(VOID)
     UINT16                Apid = 0;
     EFI_STATUS            Status = ErhaiSdamInit(&Sdam, &Apid);
     if (EFI_ERROR(Status)) {
+        if (!mHandoffSeen) {
+            MenuCheckpoint("Menu android: no Stage 0/SDAM2, cold resetting to Android\n");
+            gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+            return EFI_DEVICE_ERROR;
+        }
         MenuCheckpoint("Menu android unavailable: no SDAM2\n");
         return EFI_UNSUPPORTED;
     }
@@ -313,7 +318,7 @@ STATIC stage0_u32 ProbeInstalledOs(
 {
     struct boot_os_probe Probe;
     ZeroMem(&Probe, sizeof(Probe));
-    Probe.have_android  = HaveAndroid ? 1 : 0;
+    Probe.have_android  = (mHandoffSeen ? HaveAndroid : TRUE) ? 1 : 0;
     Probe.has_macos_ram = ErhaiHasEmbeddedDarwinBundle() ? 1 : 0;
 
     EFI_HANDLE MacosVol = Config->Volume;
