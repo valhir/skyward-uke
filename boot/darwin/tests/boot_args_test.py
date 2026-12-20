@@ -202,6 +202,37 @@ class BootArgsBudgetTest(unittest.TestCase):
         props = dict(self.typed_properties(defaults))
         self.assertEqual(props["kern.maxvnodes"], struct.pack("<I", 32768))
 
+    def test_golden_boot_recipe_preserves_defaults_and_thermal_performance(self):
+        recipe = self.build_mod["load_boot_recipe"]("golden")
+        assembled = self.build_mod["build_boot_args"](
+            0xA7000000,
+            0x100000,
+            reset_after=recipe["reset_after"],
+            persistent=True,
+            seeded=True,
+            project_image=True,
+            boot_recipe=recipe,
+        ).split()
+        self.assertIn("muyu-thermal-performance=1", assembled)
+        self.assertFalse(any(t.startswith("piano-dpu-smmu=") for t in assembled))
+        self.assertFalse(any(t.startswith("piano-dpu-cursor=") for t in assembled))
+        self.assertFalse(any(t.startswith("piano-dpu-ubwc=") for t in assembled))
+        self.assertFalse(any(t.startswith("piano-reset-after=") for t in assembled))
+        self.assertEqual(self.check_mod["duplicate_keys"](" ".join(assembled)), [])
+
+        overridden = self.build_mod["build_boot_args"](
+            0xA7000000,
+            0x100000,
+            reset_after=recipe["reset_after"],
+            persistent=True,
+            seeded=True,
+            project_image=True,
+            boot_recipe=recipe,
+            boot_args=["muyu-cpufreq=80"],
+        ).split()
+        self.assertIn("muyu-cpufreq=80", overridden)
+        self.assertNotIn("muyu-cpufreq=65", overridden)
+
 
 if __name__ == "__main__":
     unittest.main()

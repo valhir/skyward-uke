@@ -28,6 +28,7 @@ SCRIPT_NAMES = (
     "check-porting.py",
     "check-patch-series.py",
     "check-pins.py",
+    "check-boot-args-golden.py",
     "host-tests.py",
 )
 
@@ -125,11 +126,12 @@ class PrCheckTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("PASS    privacy-scan", proc.stdout)
             self.assertIn("PASS    pins", proc.stdout)
+            self.assertIn("PASS    boot-args", proc.stdout)
             self.assertIn("SKIP    host-tests", proc.stdout)
-            self.assertIn("Summary: 10 passed, 0 failed, 1 skipped", proc.stdout)
+            self.assertIn("Summary: 11 passed, 0 failed, 1 skipped", proc.stdout)
 
             calls = log.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(calls), 9)
+            self.assertEqual(len(calls), 10)
             self.assertFalse(any(line.startswith("host-tests.py") for line in calls))
             self.assertEqual(snapshot_tree(repo), before)
             self.assertFalse((repo / "__pycache__").exists())
@@ -143,7 +145,7 @@ class PrCheckTests(unittest.TestCase):
             proc = self._run_cli(repo, "--full")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("PASS    host-tests", proc.stdout)
-            self.assertIn("Summary: 11 passed, 0 failed, 0 skipped", proc.stdout)
+            self.assertIn("Summary: 12 passed, 0 failed, 0 skipped", proc.stdout)
 
             calls = log.read_text(encoding="utf-8").splitlines()
             self.assertIn("host-tests.py --all", calls)
@@ -160,7 +162,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("exit=2", proc.stdout)
             self.assertIn("PASS    pins", proc.stdout)
             self.assertIn("PASS    host-tests", proc.stdout)
-            self.assertIn("Summary: 10 passed, 1 failed, 0 skipped", proc.stdout)
+            self.assertIn("Summary: 11 passed, 1 failed, 0 skipped", proc.stdout)
 
             calls = log.read_text(encoding="utf-8").splitlines()
             self.assertIn("check-pins.py ", calls)
@@ -177,7 +179,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("missing script: tools/check-licenses.py", proc.stdout)
             self.assertIn("PASS    pins", proc.stdout)
             self.assertIn("SKIP    host-tests", proc.stdout)
-            self.assertIn("Summary: 9 passed, 1 failed, 1 skipped", proc.stdout)
+            self.assertIn("Summary: 10 passed, 1 failed, 1 skipped", proc.stdout)
 
     def test_diff_and_staged_passthrough_and_arg_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,7 +228,7 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("PASS    whitespace", output)
             self.assertIn("SKIP    privacy-scan", output)
             self.assertIn("interrupted", output)
-            self.assertIn("Summary: 1 passed, 0 failed, 10 skipped", output)
+            self.assertIn("Summary: 1 passed, 0 failed, 11 skipped", output)
 
 
 if __name__ == "__main__":
