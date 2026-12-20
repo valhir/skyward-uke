@@ -3,7 +3,7 @@
 
 基于上游 `UniXNU/NativeMetal` (`9ab2d5afa41a32601cbdb9a6d870a22409c403e9`，含 PR #74 + PR #75，已自带 `ca-triple-buffer=1` / `ca-free-wakeup=1` / `finishExternalUpdate:` WindowServer PRI 79R 异步 offload / `<32K px` `TILE6_3` 小纹理 / `heap_root_idle` 快速路径 / lazy UBWC4 / AIR v115)。
 
-`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致。当前两处均列出 17 个补丁（注：`0009`–`0016` 回移自 `PR #84` `2c77683`，`0017` 收窄 `WindowServer` `finishExternalUpdate` 排空水线；`0009`–`0017` 均**未重种入平板 / 未实机验证**）：
+`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致。当前两处均列出 18 个补丁（注：`0009`–`0016` 回移自 `PR #84` `2c77683`，`0017` 收窄 `WindowServer` `finishExternalUpdate` 排空水线，`0018` 回移自 `PR #87` `f00ab65`；`0009`–`0018` 均**未重种入平板 / 未实机验证**）：
 
 | 序号 | 文件 | 主题 | 状态 |
 | --- | --- | --- | --- |
@@ -24,6 +24,7 @@
 | 0015 | `0015-encoder-slim.patch` | 回移 PR #84 (`draft-C4a`)：将 `_scratchPhysAcc`、`_useMemo[32]`（epoch O(1) 复位）、`_pendingIndexedDraws[64]`、`_pendingIndexedOffsets[64]` 移入 CB 复用 `NMV2RenderSlotTable`，含 `endEncoding` 先 flush 再清 `_slots` 修复 | 已闭环启用（离线主机测试通过；未重种入平板/未实机验证） |
 | 0016 | `0016-vmobj-cache.patch` | 回移 PR #84 (`draft-C4b` 含 PR #78 前置)：IOSurface `vmObjectId` 延迟解析与 `vmObjQueried` 一次性缓存（复用 `NMV2PhysRange` 既有 4 B 尾填充，仍 48 B）+ `nm_v2_inherit_iosurface_root_vmobj` | 已闭环启用（离线主机测试通过；未重种入平板/未实机验证） |
 | 0017 | `0017-ws-drain-submitseq-watermark.patch` | 收窄 `WindowServer` `finishExternalUpdate` 排空：按 `begin..finish` epoch 记录 `_wsExtUpdateEpoch` / `_wsExtUpdateTargetSeq` / `_wsExtUpdateNeedsFullDrain`，仅等待本帧参与队列追平 `targetSeq`（滞留 `_enqueuedOrder` 且 `_submitSeq==0`、嵌套/未配对/超时 `>=150 ms` 或缓存开关 `NM_V2_WS_FULL_DRAIN=1` 时强制回退全排空），循环防挂起并补 `host-mock` 单测 | 已闭环启用（离线主机通过，未重种入平板/未实机验证） |
+| 0018 | `0018-preserve-open-pass-and-sync-active-encoders.patch` | 回移上游 `UniXNU/NativeMetal` `f00ab65`（PR #87）：在 `batch_commit_impl` 替换 `b.plan` 前检查 `CommandPlan::active_pass_id() != 0` 以保留开放 render pass（防 `PassAlreadyOpen` 丢失状态），在 `NMV2CommandBuffer` `_waitCond`（叶锁）下追踪活跃 render/parallel encoder 并在 `commit` / `commitAndWaitUntilSubmitted` 前最多等待 250 ms（同线程直连 render encoder 跳过防自死锁；parallel encoder `endEncoding` `@try/@finally` 覆盖完整 replay），更新 Rust 池化测试并补 `host-mock` ObjC++ 回归测试 | 已闭环启用（离线主机通过，未重种入平板/未实机验证） |
 
 > [!NOTE]
 > 已知差异（第 2 波发现，暂未修改以免破坏锁摘要）：`0001-adreno735-gen71100-support.patch` 在干净上游 `9ab2d5afa41a32601cbdb9a6d870a22409c403e9` 上存在 `tools/run_cpp_tests.py:12` 上下文差异，待后续专门波次重新核对基线后再决定是否更新补丁与锁摘要。

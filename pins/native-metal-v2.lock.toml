@@ -24,6 +24,7 @@ patches = [
     "userland/native-metal-v2/patches/0015-encoder-slim.patch",
     "userland/native-metal-v2/patches/0016-vmobj-cache.patch",
     "userland/native-metal-v2/patches/0017-ws-drain-submitseq-watermark.patch",
+    "userland/native-metal-v2/patches/0018-preserve-open-pass-and-sync-active-encoders.patch",
 ]
 
 [nativemetal_reference]
@@ -63,4 +64,5 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0015-encoder-slim.patch" = "eeba71316a0c6a5b19f8df7a2da55118cd6fac03439b1363e81eb1673c187c5c"
 "userland/native-metal-v2/patches/0016-vmobj-cache.patch" = "8cdfd0c954beea9c3d5fce75c2a4e83637b9c3e3d4c0f843e031010211b6661c"
 "userland/native-metal-v2/patches/0017-ws-drain-submitseq-watermark.patch" = "a54cd9bb37cb86e9efe37b4149c559388ab29eb67a0ef76a734881f036455d37"
-"userland/native-metal-v2/patches/series" = "5cd6ca218117265d32ad25a94293300c6b8c8e49e7223f17c882845d66f11ca6"
+"userland/native-metal-v2/patches/0018-preserve-open-pass-and-sync-active-encoders.patch" = "9b5aa673fd15a31391bea55d39637b9f57ee29479e28c584ba3594ab74d17505"
+"userland/native-metal-v2/patches/series" = "a547f1b9b76e6558d2c8b5dbe15d91edcf7a9fc0fad535237be8b911852fad52"

@@ -15,3 +15,4 @@
 0015-encoder-slim.patch
 0016-vmobj-cache.patch
 0017-ws-drain-submitseq-watermark.patch
+0018-preserve-open-pass-and-sync-active-encoders.patch
