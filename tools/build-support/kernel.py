@@ -290,7 +290,8 @@ def build_kernel(incremental=False, page_profile='4k'):
     if not (0x40 <= sdam_off <= 0x78):
         raise ValueError(f'sleep.sdam_poll_offset {sdam_off:#x} outside SDAM2 nvmem window 0x40..0x78')
     page_flag = '-DXNU_ARM64_16K_PAGES=1 ' if page_profile == 'mixed16k' else ''
-    cflags = ('-DXNU_NATIVE_CS_HASH_CACHE=1 -DXNU_VM_GUEST=0 -DXNU_OWNER_UNION_SYSTEMOS=1 '
+    cs_hash_cache = '0' if page_profile == 'mixed16k' else '1'
+    cflags = (f'-DXNU_NATIVE_CS_HASH_CACHE={cs_hash_cache} -DXNU_VM_GUEST=0 -DXNU_OWNER_UNION_SYSTEMOS=1 '
               '-DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_CACHE_MOUNT=1 '
               '-DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1 '
               f'{page_flag}-DPIANO_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')

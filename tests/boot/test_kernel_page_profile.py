@@ -239,6 +239,15 @@ class KernelPageProfileIsolationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected env.sh sourcing"):
                 prepare("mixed16k")
 
+    def test_cs_hash_cache_policy_by_page_profile(self) -> None:
+        source = KERNEL_PY.read_text(encoding="utf-8")
+        self.assertIn("cs_hash_cache = '0' if page_profile == 'mixed16k' else '1'", source)
+        self.assertIn("-DXNU_NATIVE_CS_HASH_CACHE={cs_hash_cache}", source)
+        # Ensure NativeUfs guards 4K-only counters as weak_import so mixed16k links cleanly.
+        native_ufs = (REPO / "drivers/soc/ufs/NativeUfs.cpp").read_text(encoding="utf-8")
+        for sym in ("cs_native4k_full_blocks", "cs_native4k_page_checks", "cs_native4k_ready_blobs"):
+            self.assertIn(f"extern unsigned long {sym} __attribute__ ((weak_import));", native_ufs)
+
 
 class DriversAndCollectionIsolationTest(unittest.TestCase):
     def test_drivers_paths_and_cli(self) -> None:

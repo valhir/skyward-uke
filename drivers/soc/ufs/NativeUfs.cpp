@@ -2412,14 +2412,21 @@ static uint64_t perfPerMiB (const UfsPerfSum &sum) { return sum.bytes ? perfMicr
 // table. full_blocks counts those 16 KiB blocks, ready_blobs the signatures done, page_checks the 4 KiB fault validations against the
 // table. Read only, for the third perf line: whether the root windows' bytes in a second are a signature's pre-hash.
 extern "C" {
-extern unsigned long cs_native4k_full_blocks, cs_native4k_page_checks, cs_native4k_ready_blobs, cs_validate_page_bad_hash;
+extern unsigned long cs_native4k_full_blocks __attribute__ ((weak_import));
+extern unsigned long cs_native4k_page_checks __attribute__ ((weak_import));
+extern unsigned long cs_native4k_ready_blobs __attribute__ ((weak_import));
+extern unsigned long cs_validate_page_bad_hash;
 }
 static unsigned long gCsSeen[4];
+static unsigned long perfCsLoad (const unsigned long *sym)
+{
+  return sym ? __atomic_load_n (sym, __ATOMIC_RELAXED) : 0ul;
+}
 static void perfCsTake (unsigned long out[4])
 {
-  const unsigned long now[4] = { __atomic_load_n (&cs_native4k_full_blocks, __ATOMIC_RELAXED),
-                                 __atomic_load_n (&cs_native4k_ready_blobs, __ATOMIC_RELAXED),
-                                 __atomic_load_n (&cs_native4k_page_checks, __ATOMIC_RELAXED),
+  const unsigned long now[4] = { perfCsLoad (&cs_native4k_full_blocks),
+                                 perfCsLoad (&cs_native4k_ready_blobs),
+                                 perfCsLoad (&cs_native4k_page_checks),
                                  __atomic_load_n (&cs_validate_page_bad_hash, __ATOMIC_RELAXED) };
   for (unsigned i = 0; i < 4; ++i) {
     out[i] = now[i] - gCsSeen[i];
