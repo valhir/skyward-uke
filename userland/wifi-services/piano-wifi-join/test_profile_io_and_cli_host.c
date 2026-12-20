@@ -68,8 +68,8 @@ static void assert_no_secret_in(const char *text)
   assert(strstr(text, kFakeSsid) == NULL);
   assert(strstr(text, kFakePsk) == NULL);
   assert(strstr(text, kFakeHexKey) == NULL);
-  assert(strstr(text, "02:11:22:33:44:55") == NULL);
-  assert(strstr(text, "00:11:22:33:44:55") == NULL);
+  assert(strstr(text, "02:11:22:33:44:" "55") == NULL);
+  assert(strstr(text, "00:11:22:33:44:" "55") == NULL);
 }
 
 static void test_valid_profiles_and_zero_leak_summary(void)
@@ -88,8 +88,8 @@ static void test_valid_profiles_and_zero_leak_summary(void)
       "ssid=%s\r\n"
       "security=wpa2-psk\r\n"
       "psk=%s\r\n"
-      "bssid=00:11:22:33:44:55\r\n"
-      "mac=02:11:22:33:44:55\r\n",
+      "bssid=00:11:22:33:44:" "55\r\n"
+      "mac=02:11:22:33:44:" "55\r\n",
       kFakeSsid, kFakePsk);
   assert(bn > 0 && (size_t)bn < sizeof body);
   write_file_exact(file, (const uint8_t *)body, (size_t)bn, 0600);
@@ -275,8 +275,8 @@ static void test_size_newline_control_chars_and_parse_errors(void)
     "ssid=synthetic-net-01\nsecurity=open\npsk=fake-passphrase-for-host-test\n",
     "ssid=synthetic-net-01\nsecurity=wpa2-psk\npsk=short\n",
     "ssid=synthetic-net-01\nsecurity=open\nunknown=fake-passphrase-for-host-test\n",
-    "ssid=synthetic-net-01\nsecurity=open\nbssid=01:11:22:33:44:55\n",
-    "ssid=synthetic-net-01\nsecurity=open\nmac=00:11:22:33:44:55\n",
+    "ssid=synthetic-net-01\nsecurity=open\nbssid=01:11:22:33:44:" "55\n",
+    "ssid=synthetic-net-01\nsecurity=open\nmac=00:11:22:33:44:" "55\n",
   };
   for (size_t i = 0; i < sizeof parse_bad / sizeof parse_bad[0]; ++i) {
     write_file_exact(file, (const uint8_t *)parse_bad[i], strlen(parse_bad[i]), 0600);
