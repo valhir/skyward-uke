@@ -125,10 +125,14 @@ void cleanBandMain(void *arg, wait_result_t)
 uint64_t gCleanSplits = 0, gCleanInline = 0;
 uint32_t *gCleanThreadsLive[2] = {};   // the Hw's and the flipper's copies (the summary prints the flipper's)
 uint32_t gWimgCacheEnabled = 0;        // default 0 = legacy per-flip full WIMG scan
+uint32_t gWimgCacheSpotK = flip::WimgCache::kDefaultSpotK;
 flip::WimgCache gWimgCache;
 IOSimpleLock *volatile gWimgCacheLock = nullptr;
 const void *lookupSlotCookie(const uint64_t *ptes);
+const void *lookupSlotCookieInfo(const uint64_t *ptes, unsigned count, uint64_t &pagesHashOut);
 void wimgCacheInvalidateCookie(const void *cookie);
+void wimgCacheOnTableClean(const void *p, size_t n);
+void wimgCacheOnSmmuBankWrite(bool contextChanged);
 IOSimpleLock *ensureWimgCacheLock()
 {
   IOSimpleLock *lock = __atomic_load_n(&gWimgCacheLock, __ATOMIC_ACQUIRE);
@@ -146,6 +150,14 @@ void wimgCacheInvalidateCookie(const void *cookie)
   if (!lock) return;
   IOSimpleLockLock(lock);
   gWimgCache.invalidateCookie(cookie);
+  IOSimpleLockUnlock(lock);
+}
+void wimgCacheOnSmmuBankWrite(bool contextChanged)
+{
+  IOSimpleLock *lock = ensureWimgCacheLock();
+  if (!lock) return;
+  IOSimpleLockLock(lock);
+  gWimgCache.bumpSmmuGeneration(nullptr, contextChanged);
   IOSimpleLockUnlock(lock);
 }
 int cleanThreadsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
@@ -348,6 +360,8 @@ struct Cookie {
   IOMemoryMap *alias;
   bool prepared;
   unsigned references = 1;   // window, plus any in-flight readouts
+  uint64_t pagesHash = 0;    // full physical page list hash computed once at import/map time
+  unsigned pageCount = 0;
 };
 
 constexpr uint64_t kDpuSmmuPageBytes = 4096;
@@ -479,11 +493,22 @@ class KernelHw {
       ++refusedStores;
       return;
     }
-    Sm8750AppsSmmuGuard guard(0x44505531u);
-    if (!guard.held) { ++refusedStores; return; }
-    wr32(bank + (off - bankOff), v);
-    dsb();
-    ++smmuStores;
+    bool wrote = false;
+    {
+      Sm8750AppsSmmuGuard guard(0x44505531u);
+      if (!guard.held) { ++refusedStores; return; }
+      wr32(bank + (off - bankOff), v);
+      dsb();
+      ++smmuStores;
+      wrote = true;
+    }
+    if (wrote) {
+      const uint32_t reg = off - bankOff;
+      if (reg == smmu::kTlbiAll || reg == smmu::kTlbiAsid || reg == smmu::kTlbiVal ||
+          reg == smmu::kSctlr || reg == smmu::kTtbr0Lo || reg == smmu::kTtbr0Hi) {
+        wimgCacheOnSmmuBankWrite(reg == smmu::kSctlr || reg == smmu::kTtbr0Lo || reg == smmu::kTtbr0Hi);
+      }
+    }
   }
   uint64_t nowUs() { return pianodpu::nowUs(); }
   void delayUs(uint32_t us) { IODelay(us); }
@@ -539,7 +564,11 @@ class KernelHw {
     return woke;
   }
 
-  void clean(const void *p, size_t n) { cleanRange(p, n); }
+  void clean(const void *p, size_t n)
+  {
+    cleanRange(p, n);
+    wimgCacheOnTableClean(p, n);
+  }
 
   // The tables: one physically contiguous, cacheable buffer (cleaned after every write), kept for the boot.
   IOBufferMemoryDescriptor *tableMemory = nullptr, *guardMemory = nullptr;
@@ -606,6 +635,8 @@ class KernelHw {
     c->memory = md;
     c->prepared = true;
     c->references = 1;
+    c->pagesHash = flip::WimgCache::hashPages(pages, *count);
+    c->pageCount = *count;
     if (cleanPolicy && !cleanSkip) {
       c->alias = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
       if (!c->alias) {
@@ -617,6 +648,7 @@ class KernelHw {
     }
     surface->retain();
     md->retain();
+    wimgCacheInvalidateCookie(c);
     *cookie = c;
     return true;
   }
@@ -649,8 +681,9 @@ class KernelHw {
     // The aperture and excluded ranges are fixed at boot. A wired slot keeps
     // the same PTEs until eviction. WIMG can change, so by default read every page
     // on every flip (machdep.piano_dpu_wimg_cache=0). When enabled (=1), cache
-    // uniformly-WC surfaces per slot/cookie, invalidate on release or remap, and
-    // spot-check 1 pseudo-random page on every flip (mismatch falls back to full scan).
+    // uniformly-WC verified backings keyed by (cookie, count, smmuGeneration, pagesHash),
+    // invalidate and bump generation on every SMMU map/unmap/remap, and check a deterministic
+    // rotating cursor of k pages per flip (fail-safe: any mismatch latches global cache off).
     const auto readPage = [&](unsigned i) { return pages[i] & smmu::kOutMask; };
     const auto readAttr = [verifiedBacking](uint64_t pa, unsigned &attr) {
       if (!verifiedBacking && !aperturePage(pa)) return false;
@@ -661,47 +694,60 @@ class KernelHw {
       attr = pmap_cache_attributes(ppnum_t(pn));
       return true;
     };
-    const bool enabled = __atomic_load_n(&gWimgCacheEnabled, __ATOMIC_ACQUIRE) != 0;
-    const void *cookie = enabled ? lookupSlotCookie(pages) : nullptr;
+    bool enabled = __atomic_load_n(&gWimgCacheEnabled, __ATOMIC_ACQUIRE) != 0;
+    const uint32_t spotK = __atomic_load_n(&gWimgCacheSpotK, __ATOMIC_ACQUIRE);
+    uint64_t pagesHash = 0;
+    const void *cookie = enabled ? lookupSlotCookieInfo(pages, count, pagesHash) : nullptr;
     IOSimpleLock *cacheLock = enabled ? ensureWimgCacheLock() : nullptr;
-    if (enabled && cacheLock && cookie && verifiedBacking && count) {
-      const uint64_t firstPa = readPage(0);
-      const uint64_t lastPa = readPage(count - 1);
+    if (enabled && cacheLock && cookie && verifiedBacking && count && pagesHash) {
       IOSimpleLockLock(cacheLock);
-      const auto cand = gWimgCache.find(cookie, pages, count, firstPa, lastPa);
+      gWimgCache.setSpotK(spotK);
+      const auto cand = gWimgCache.find(cookie, pages, count, pagesHash);
+      if (!cand.found) gWimgCache.recordMiss();
       IOSimpleLockUnlock(cacheLock);
       if (cand.found) {
-        unsigned attr = 0;
-        const uint64_t spotPa = readPage(cand.spotIndex);
-        const bool ok = readAttr(spotPa, attr) && (attr & VM_WIMG_MASK) == VM_WIMG_WCOMB;
-        if (ok) {
+        bool allOk = true;
+        unsigned checked = 0;
+        unsigned badIdx = 0;
+        uint64_t badPa = 0;
+        unsigned badAttr = 0;
+        for (unsigned j = 0; j < cand.spotCount; ++j) {
+          const unsigned idx = (cand.spotStart + j) % count;
+          unsigned attr = 0;
+          const uint64_t spotPa = readPage(idx);
+          ++checked;
+          if (!readAttr(spotPa, attr) || (attr & VM_WIMG_MASK) != VM_WIMG_WCOMB) {
+            allOk = false;
+            badIdx = idx;
+            badPa = spotPa;
+            badAttr = attr;
+            break;
+          }
+        }
+        if (allOk) {
           IOSimpleLockLock(cacheLock);
-          gWimgCache.recordHit();
+          gWimgCache.recordHit(checked);
           IOSimpleLockUnlock(cacheLock);
           return cand.result;
         }
+        enabled = false;
+        __atomic_store_n(&gWimgCacheEnabled, 0u, __ATOMIC_RELEASE);
         IOSimpleLockLock(cacheLock);
-        gWimgCache.recordMismatch(cand.slot, cand.generation);
+        gWimgCache.recordMismatch(checked);
         const auto stats = gWimgCache.stats();
         IOSimpleLockUnlock(cacheLock);
-        note("wimg-cache: spot-check mismatch page=%u/%u pa=%#llx attr=%#x mismatches=%llu; falling back to full scan",
-             cand.spotIndex, count, (unsigned long long)spotPa, attr, (unsigned long long)stats.spotMismatches);
-      } else {
-        IOSimpleLockLock(cacheLock);
-        gWimgCache.recordMiss();
-        IOSimpleLockUnlock(cacheLock);
+        note("wimg-cache: spot-check mismatch page=%u/%u pa=%#llx attr=%#x mismatches=%llu; globally disabled (latched fail-safe) and falling back to full scan",
+             badIdx, count, (unsigned long long)badPa, badAttr, (unsigned long long)stats.spotMismatches);
       }
     }
     const flip::CleanPages scanned = flip::cachePages(count, readPage, readAttr, VM_WIMG_MASK, VM_WIMG_WCOMB);
     if (cacheLock) {
-      const uint64_t firstPa = count ? readPage(0) : 0;
-      const uint64_t lastPa = count ? readPage(count - 1) : 0;
       IOSimpleLockLock(cacheLock);
       gWimgCache.recordFullScan();
-      if (cookie && count && scanned.allWriteCombined()) {
-        gWimgCache.store(cookie, pages, count, firstPa, lastPa, scanned);
-      } else if (cookie && !scanned.allWriteCombined()) {
-        gWimgCache.invalidateCookie(cookie);
+      if (enabled && verifiedBacking && cookie && count && pagesHash && scanned.allWriteCombined()) {
+        gWimgCache.store(cookie, pages, count, pagesHash, scanned);
+      } else if (pages && !scanned.allWriteCombined()) {
+        gWimgCache.invalidatePtes(pages);
       }
       IOSimpleLockUnlock(cacheLock);
     }
@@ -775,7 +821,8 @@ class KernelHw {
       return false;
     }
     b->retain();   // as surface and as memory: two references, as surfaceRelease drops them
-    *c = Cookie{b, b, nullptr, true};
+    *c = Cookie{b, b, nullptr, true, 1, flip::WimgCache::hashPages(pages, *count), *count};
+    wimgCacheInvalidateCookie(c);
     *cookie = c;
     return true;
   }
@@ -801,6 +848,51 @@ const void *lookupSlotCookie(const uint64_t *ptes)
     if (gFlipper.tables.cursorSlotL3(s) == ptes) return gFlipper.cursorSlots.slot[s].cookie;
   }
   return nullptr;
+}
+const void *lookupSlotCookieInfo(const uint64_t *ptes, unsigned count, uint64_t &pagesHashOut)
+{
+  pagesHashOut = 0;
+  const Cookie *c = static_cast<const Cookie *>(lookupSlotCookie(ptes));
+  if (!c || c->pageCount != count || !c->pagesHash) return nullptr;
+  pagesHashOut = c->pagesHash;
+  return c;
+}
+void wimgCacheOnTableClean(const void *p, size_t n)
+{
+  if (!gFlipper.tables.cpu || !p || !n) return;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(gFlipper.tables.cpu);
+  const uintptr_t end = base + size_t(smmu::kTableBytes);
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+  if (addr < base || addr >= end) return;
+  IOSimpleLock *lock = ensureWimgCacheLock();
+  if (!lock) return;
+  const uint64_t *targetPtes = nullptr;
+  bool clearAll = true;
+  if (n <= size_t(smmu::kL3PerSlot) * 4096u) {
+    for (unsigned s = 0; s < smmu::kSlots; ++s) {
+      const uintptr_t sb = reinterpret_cast<uintptr_t>(gFlipper.tables.slotL3(s));
+      const uintptr_t se = sb + size_t(smmu::kL3PerSlot) * 4096u;
+      if (addr >= sb && addr < se) {
+        targetPtes = gFlipper.tables.slotL3(s);
+        clearAll = false;
+        break;
+      }
+    }
+    if (!targetPtes) {
+      for (unsigned s = 0; s < smmu::kCursorSlots; ++s) {
+        const uintptr_t cb = reinterpret_cast<uintptr_t>(gFlipper.tables.cursorSlotL3(s));
+        const uintptr_t ce = cb + size_t(smmu::kCursorL3PerSlot) * 4096u;
+        if (addr >= cb && addr < ce) {
+          targetPtes = gFlipper.tables.cursorSlotL3(s);
+          clearAll = false;
+          break;
+        }
+      }
+    }
+  }
+  IOSimpleLockLock(lock);
+  gWimgCache.bumpSmmuGeneration(targetPtes, clearAll);
+  IOSimpleLockUnlock(lock);
 }
 IOLock *volatile gLock;
 const OSSymbol *volatile gSymbol;
@@ -1152,28 +1244,61 @@ int wimgCacheSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   const int err = sysctl_handle_int(oid, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
-  __atomic_store_n(&gWimgCacheEnabled, uint32_t(value), __ATOMIC_RELEASE);
   if (IOSimpleLock *lock = ensureWimgCacheLock()) {
     IOSimpleLockLock(lock);
+    const bool latched = gWimgCache.latchedDisabled();
+    if (value == 1 && latched) {
+      IOSimpleLockUnlock(lock);
+      __atomic_store_n(&gWimgCacheEnabled, 0u, __ATOMIC_RELEASE);
+      note("wimg-cache: latched disabled after spot-check mismatch; refusing re-enable");
+      return EBUSY;
+    }
+    __atomic_store_n(&gWimgCacheEnabled, uint32_t(value), __ATOMIC_RELEASE);
     gWimgCache.invalidateAll();
     IOSimpleLockUnlock(lock);
+  } else {
+    __atomic_store_n(&gWimgCacheEnabled, uint32_t(value), __ATOMIC_RELEASE);
   }
   note("wimg-cache: now %d (machdep.piano_dpu_wimg_cache)", value);
+  return 0;
+}
+
+int wimgCacheSpotKSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  int value = int(__atomic_load_n(&gWimgCacheSpotK, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 1 || value > int(flip::WimgCache::kMaxSpotK)) return EINVAL;
+  __atomic_store_n(&gWimgCacheSpotK, uint32_t(value), __ATOMIC_RELEASE);
+  if (IOSimpleLock *lock = ensureWimgCacheLock()) {
+    IOSimpleLockLock(lock);
+    gWimgCache.setSpotK(unsigned(value));
+    IOSimpleLockUnlock(lock);
+  }
+  note("wimg-cache: spot_k now %d (machdep.piano_dpu_wimg_cache_spot_k)", value);
   return 0;
 }
 
 int wimgCacheStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   flip::WimgCacheStats st{};
+  bool latched = false;
+  unsigned spotK = unsigned(__atomic_load_n(&gWimgCacheSpotK, __ATOMIC_ACQUIRE));
+  uint64_t smmuGen = 0;
   if (IOSimpleLock *lock = __atomic_load_n(&gWimgCacheLock, __ATOMIC_ACQUIRE)) {
     IOSimpleLockLock(lock);
     st = gWimgCache.stats();
+    latched = gWimgCache.latchedDisabled();
+    spotK = gWimgCache.spotK();
+    smmuGen = gWimgCache.smmuGeneration();
     IOSimpleLockUnlock(lock);
   }
-  char text[192];
+  char text[256];
   snprintf(text, sizeof text,
-           "enabled=%u hits=%llu misses=%llu full_scans=%llu spot_checks=%llu spot_mismatches=%llu invalidations=%llu",
+           "enabled=%u latched_disabled=%u spot_k=%u generation=%llu hits=%llu misses=%llu full_scans=%llu spot_checks=%llu spot_mismatches=%llu invalidations=%llu",
            unsigned(__atomic_load_n(&gWimgCacheEnabled, __ATOMIC_ACQUIRE)),
+           latched ? 1u : 0u, spotK, (unsigned long long)smmuGen,
            (unsigned long long)st.hits, (unsigned long long)st.misses, (unsigned long long)st.fullScans,
            (unsigned long long)st.spotChecks, (unsigned long long)st.spotMismatches,
            (unsigned long long)st.invalidations);
@@ -1191,9 +1316,19 @@ void registerWimgCacheSysctls()
   oid.oid_name = "piano_dpu_wimg_cache";
   oid.oid_handler = wimgCacheSysctl;
   oid.oid_fmt = "I";
-  oid.oid_descr = "PianoDpu per-surface WIMG cache (0=full scan, 1=cache+spot check)";
+  oid.oid_descr = "PianoDpu per-surface WIMG cache (0=full scan, 1=cache+rotating spot check)";
   oid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&oid);
+  static struct sysctl_oid spotKOid;
+  spotKOid.oid_parent = &sysctl__machdep_children;
+  spotKOid.oid_number = OID_AUTO;
+  spotKOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  spotKOid.oid_name = "piano_dpu_wimg_cache_spot_k";
+  spotKOid.oid_handler = wimgCacheSpotKSysctl;
+  spotKOid.oid_fmt = "I";
+  spotKOid.oid_descr = "PianoDpu WIMG cache rotating spot-check pages per flip (1..256, default 4)";
+  spotKOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&spotKOid);
   static struct sysctl_oid statsOid;
   statsOid.oid_parent = &sysctl__machdep_children;
   statsOid.oid_number = OID_AUTO;

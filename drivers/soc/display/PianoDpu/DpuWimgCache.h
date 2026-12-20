@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Per-surface WIMG cache with 1-page random spot-check safety net for PianoDpu.
+// Per-surface WIMG cache with deterministic rotating spot-check fail-safe for PianoDpu.
 // Pure C++ (no kernel headers) so host unit tests exercise the exact logic.
 #pragma once
 
@@ -16,20 +16,26 @@ struct WimgCacheStats {
   uint64_t spotChecks = 0;
   uint64_t spotMismatches = 0;
   uint64_t invalidations = 0;
+  uint64_t smmuGenerations = 0;
+  uint64_t latchedDisables = 0;
 };
 
 class WimgCache {
  public:
   static constexpr unsigned kMaxEntries = 8;
+  static constexpr unsigned kDefaultSpotK = 4;
+  static constexpr unsigned kMaxSpotK = 256;
+  static constexpr uint64_t kPageOutMask = 0x0000fffffffff000ull;
 
   struct Entry {
     bool valid = false;
     uint32_t generation = 0;
+    uint64_t smmuGeneration = 0;
+    uint64_t pagesHash = 0;
     const void *cookie = nullptr;
     const uint64_t *ptes = nullptr;
     unsigned count = 0;
-    uint64_t firstPa = 0;
-    uint64_t lastPa = 0;
+    unsigned spotCursor = 0;
     CleanPages result{};
   };
 
@@ -37,33 +43,73 @@ class WimgCache {
     bool found = false;
     unsigned slot = 0;
     uint32_t generation = 0;
-    unsigned spotIndex = 0;
+    unsigned spotStart = 0;
+    unsigned spotCount = 0;
     CleanPages result{};
   };
 
-  static unsigned pickSpotIndex(uint64_t seq, unsigned count)
+  // Hash the full physical page list once at import/map time (never per-flip).
+  static uint64_t hashPages(const uint64_t *pages, unsigned count)
   {
-    if (count <= 1) return 0;
-    // SplitMix64 finalizer gives good uniform spread across pages on every flip.
-    uint64_t x = seq + 0x9e3779b97f4a7c15ull;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
-    x = x ^ (x >> 31);
-    return unsigned(x % uint64_t(count));
+    if (!pages || !count) return 0;
+    uint64_t h = 14695981039346656037ull ^ uint64_t(count);
+    for (unsigned i = 0; i < count; ++i) {
+      uint64_t v = (pages[i] & kPageOutMask) + 0x9e3779b97f4a7c15ull;
+      v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+      v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+      v = v ^ (v >> 31);
+      h ^= v;
+      h *= 1099511628211ull;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ull;
+    h ^= h >> 33;
+    return h ? h : 1ull;
   }
 
-  Candidate find(const void *cookie, const uint64_t *ptes, unsigned count, uint64_t firstPa, uint64_t lastPa)
+  void setSpotK(unsigned k)
+  {
+    spotK_ = k < 1 ? 1 : (k > kMaxSpotK ? kMaxSpotK : k);
+  }
+
+  unsigned spotK() const { return spotK_; }
+
+  bool latchedDisabled() const { return latchedDisabled_; }
+
+  uint64_t smmuGeneration() const { return smmuGeneration_; }
+
+  // Must be called on every SMMU map / unmap / remap / bank context transition.
+  uint64_t bumpSmmuGeneration(const uint64_t *ptes = nullptr, bool clearAll = false)
+  {
+    ++smmuGeneration_;
+    stats_.smmuGenerations = smmuGeneration_;
+    if (clearAll) {
+      invalidateAll();
+    } else if (ptes) {
+      invalidatePtes(ptes);
+    }
+    return smmuGeneration_;
+  }
+
+  Candidate find(const void *cookie, const uint64_t *ptes, unsigned count, uint64_t pagesHash)
   {
     Candidate out{};
-    if (!cookie || !ptes || !count) return out;
+    if (latchedDisabled_ || !cookie || !ptes || !count || !pagesHash) return out;
     for (unsigned i = 0; i < kMaxEntries; ++i) {
-      const Entry &e = entries_[i];
-      if (e.valid && e.ptes == ptes && e.cookie == cookie && e.count == count && e.firstPa == firstPa &&
-          e.lastPa == lastPa && e.result.allWriteCombined()) {
+      Entry &e = entries_[i];
+      if (e.valid && e.ptes == ptes && e.cookie == cookie && e.count == count &&
+          e.pagesHash == pagesHash && e.smmuGeneration == smmuGeneration_ && e.result.allWriteCombined()) {
+        const unsigned k = spotK_ ? spotK_ : 1u;
+        const unsigned checks = k < count ? k : count;
+        const unsigned start = e.spotCursor % count;
+        e.spotCursor = (start + checks) % count;
         out.found = true;
         out.slot = i;
         out.generation = e.generation;
-        out.spotIndex = pickSpotIndex(++spotSeq_, count);
+        out.spotStart = start;
+        out.spotCount = checks;
         out.result = e.result;
         return out;
       }
@@ -71,30 +117,32 @@ class WimgCache {
     return out;
   }
 
-  void recordHit()
+  void recordHit(unsigned checkedPages = 1)
   {
-    ++stats_.spotChecks;
+    stats_.spotChecks += checkedPages;
     ++stats_.hits;
   }
 
-  void recordMismatch(unsigned slot, uint32_t generation)
+  // Fail-safe: any single spot-check mismatch globally latches the cache off and clears all entries.
+  void recordMismatch(unsigned checkedPages = 1)
   {
-    ++stats_.spotChecks;
+    stats_.spotChecks += checkedPages;
     ++stats_.spotMismatches;
-    if (slot < kMaxEntries && entries_[slot].valid && entries_[slot].generation == generation) {
-      entries_[slot] = {};
-      ++stats_.invalidations;
+    if (!latchedDisabled_) {
+      latchedDisabled_ = true;
+      ++stats_.latchedDisables;
     }
+    invalidateAll();
   }
 
   void recordMiss() { ++stats_.misses; }
 
   void recordFullScan() { ++stats_.fullScans; }
 
-  void store(const void *cookie, const uint64_t *ptes, unsigned count, uint64_t firstPa, uint64_t lastPa,
+  void store(const void *cookie, const uint64_t *ptes, unsigned count, uint64_t pagesHash,
              const CleanPages &result)
   {
-    if (!cookie || !ptes || !count) return;
+    if (latchedDisabled_ || !cookie || !ptes || !count || !pagesHash || !result.allWriteCombined()) return;
     unsigned target = kMaxEntries;
     unsigned freeSlot = kMaxEntries;
     for (unsigned i = 0; i < kMaxEntries; ++i) {
@@ -113,7 +161,7 @@ class WimgCache {
       }
     }
     const uint32_t nextGen = ++generation_;
-    entries_[target] = {true, nextGen, cookie, ptes, count, firstPa, lastPa, result};
+    entries_[target] = {true, nextGen, smmuGeneration_, pagesHash, cookie, ptes, count, 0u, result};
   }
 
   void invalidateCookie(const void *cookie)
@@ -121,6 +169,17 @@ class WimgCache {
     if (!cookie) return;
     for (unsigned i = 0; i < kMaxEntries; ++i) {
       if (entries_[i].valid && entries_[i].cookie == cookie) {
+        entries_[i] = {};
+        ++stats_.invalidations;
+      }
+    }
+  }
+
+  void invalidatePtes(const uint64_t *ptes)
+  {
+    if (!ptes) return;
+    for (unsigned i = 0; i < kMaxEntries; ++i) {
+      if (entries_[i].valid && entries_[i].ptes == ptes) {
         entries_[i] = {};
         ++stats_.invalidations;
       }
@@ -140,42 +199,49 @@ class WimgCache {
   WimgCacheStats stats() const { return stats_; }
 
   template <class Page, class Attribute>
-  CleanPages lookupOrScan(bool enabled, const void *cookie, const uint64_t *ptes, unsigned count, bool verifiedBacking,
-                          Page page, Attribute attribute, unsigned mask, unsigned writeCombined,
-                          bool *mismatchOut = nullptr, unsigned *spotIndexOut = nullptr)
+  CleanPages lookupOrScan(bool enabled, const void *cookie, const uint64_t *ptes, unsigned count,
+                          uint64_t pagesHash, bool verifiedBacking, Page page, Attribute attribute,
+                          unsigned mask, unsigned writeCombined, bool *mismatchOut = nullptr,
+                          unsigned *mismatchIndexOut = nullptr)
   {
     if (mismatchOut) *mismatchOut = false;
-    if (spotIndexOut) *spotIndexOut = 0;
-    const uint64_t firstPa = count ? page(0) : 0;
-    const uint64_t lastPa = count ? page(count - 1) : 0;
-    if (enabled && verifiedBacking && cookie && ptes && count) {
-      const Candidate c = find(cookie, ptes, count, firstPa, lastPa);
+    if (mismatchIndexOut) *mismatchIndexOut = 0;
+    if (enabled && !latchedDisabled_ && verifiedBacking && cookie && ptes && count && pagesHash) {
+      const Candidate c = find(cookie, ptes, count, pagesHash);
       if (c.found) {
-        unsigned attr = 0;
-        const bool ok = attribute(page(c.spotIndex), attr) && (attr & mask) == writeCombined;
-        if (spotIndexOut) *spotIndexOut = c.spotIndex;
-        if (ok) {
-          recordHit();
+        bool allOk = true;
+        unsigned checked = 0;
+        unsigned badIdx = 0;
+        for (unsigned j = 0; j < c.spotCount; ++j) {
+          const unsigned idx = (c.spotStart + j) % count;
+          unsigned attr = 0;
+          ++checked;
+          if (!attribute(page(idx), attr) || (attr & mask) != writeCombined) {
+            allOk = false;
+            badIdx = idx;
+            break;
+          }
+        }
+        if (allOk) {
+          recordHit(checked);
           return c.result;
         }
         if (mismatchOut) *mismatchOut = true;
-        recordMismatch(c.slot, c.generation);
+        if (mismatchIndexOut) *mismatchIndexOut = badIdx;
+        recordMismatch(checked);
       } else {
         recordMiss();
       }
     }
     recordFullScan();
     const CleanPages scanned = cachePages(count, page, attribute, mask, writeCombined);
-    if (enabled && cookie && ptes && count && scanned.allWriteCombined()) {
-      store(cookie, ptes, count, firstPa, lastPa, scanned);
-    } else if (enabled && ptes && !scanned.allWriteCombined()) {
+    // Only cache verified backings (verifiedBacking == true).
+    if (enabled && !latchedDisabled_ && verifiedBacking && cookie && ptes && count && pagesHash &&
+        scanned.allWriteCombined()) {
+      store(cookie, ptes, count, pagesHash, scanned);
+    } else if (ptes && !scanned.allWriteCombined()) {
       // Clear any stale entry for this slot if the surface is no longer uniformly WC.
-      for (unsigned i = 0; i < kMaxEntries; ++i) {
-        if (entries_[i].valid && entries_[i].ptes == ptes) {
-          entries_[i] = {};
-          ++stats_.invalidations;
-        }
-      }
+      invalidatePtes(ptes);
     }
     return scanned;
   }
@@ -183,9 +249,11 @@ class WimgCache {
  private:
   Entry entries_[kMaxEntries]{};
   WimgCacheStats stats_{};
-  uint64_t spotSeq_ = 0;
+  uint64_t smmuGeneration_ = 0;
   uint32_t generation_ = 0;
+  unsigned spotK_ = kDefaultSpotK;
   unsigned nextEvict_ = 0;
+  bool latchedDisabled_ = false;
 };
 
 }  // namespace flip
