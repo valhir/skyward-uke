@@ -48,6 +48,22 @@ DATA_TEMPLATE_PATHS = (
     'System/Library/Caches',
     'System/Volumes/Hardware',
 )
+LIBRARY_APPLE_MATERIALIZE_DEFAULT = False
+DBRDISK1_HEADER_BYTES = 32
+DBRDISK1_EXTENT_ENTRY_BYTES = 16
+DBRDISK1_MAX_EXTENTS = 65536
+MLA_MAX_ENTS = 4096
+MLA_NAMES_SZ = 393216
+UF_COMPRESSED = 0x20
+SF_RESTRICTED = 0x00080000
+LIBRARY_APPLE_SEED_IDENTITY_WARNING = (
+    'Enabling host-side Library/Apple materialization changes data.img contents '
+    'and therefore changes the SHNGSEED2 seedIdentity hash, causing existing '
+    'macos_data stores to fall back to volatile mode until separately replaced. '
+    'Default behavior remains symlinked (OFF); separate on-device capacity and '
+    'compatibility acceptance is required before enabling it.'
+)
+_SPECIAL_SAMPLE_LIMIT = 16
 
 
 def _run(command, **options):
@@ -569,6 +585,216 @@ def _scan_volume(image, section, label):
                 _run([scanner, './image/' + label], cwd=work, stdout=sys.stdout)
 
 
+def _load_packed_ramdisk_limits():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import packed_ramdisk
+    return packed_ramdisk.PAGE, packed_ramdisk.MAX_INPUT, DBRDISK1_MAX_EXTENTS
+
+
+def _special_kind(mode):
+    if stat.S_ISFIFO(mode):
+        return 'fifo'
+    if stat.S_ISSOCK(mode):
+        return 'socket'
+    if stat.S_ISCHR(mode):
+        return 'char'
+    if stat.S_ISBLK(mode):
+        return 'block'
+    return 'other'
+
+
+def measure_library_apple(
+    source,
+    *,
+    base_packed_bytes=0,
+    base_extents=0,
+    max_ents=MLA_MAX_ENTS,
+    max_names_bytes=MLA_NAMES_SZ,
+    max_packed_bytes=None,
+    max_extents=None,
+):
+    """Read-only evaluation helper for a template Library/Apple tree.
+
+    This helper is strictly off-path and never modifies default staging,
+    symlink creation, or SHNGSEED2 seedIdentity computation. It walks `source`
+    without following symlinks, counts entries and special files, estimates
+    uncompressed 4 KiB-aligned payload growth against DBRDISK1 limits, and
+    checks the MLA_MAX_ENTS / MLA_NAMES_SZ limits from UniXNU 6ee8c56.
+    """
+    page, default_max_packed, default_max_extents = _load_packed_ramdisk_limits()
+    if max_packed_bytes is None:
+        max_packed_bytes = default_max_packed
+    if max_extents is None:
+        max_extents = default_max_extents
+    for name, value in (
+        ('base_packed_bytes', base_packed_bytes),
+        ('base_extents', base_extents),
+        ('max_ents', max_ents),
+        ('max_names_bytes', max_names_bytes),
+        ('max_packed_bytes', max_packed_bytes),
+        ('max_extents', max_extents),
+    ):
+        if value < 0:
+            raise ValueError(f'{name} must be non-negative, got {value}')
+
+    root = Path(source)
+    root_st = root.lstat()
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise ValueError(f'{root}: expected a real directory (not a symlink or non-directory)')
+
+    archive_mask = ARCHIVE['flags_mask']
+    file_count = 0
+    nonempty_file_count = 0
+    dir_count = 0
+    symlink_count = 0
+    special_count = 0
+    special_types = {}
+    special_samples = []
+    regular_bytes = 0
+    unique_regular_bytes = 0
+    hardlink_extra_entries = 0
+    allocated_4k_bytes = 0
+    disk_bytes = 0
+    symlink_target_bytes = 0
+    compressed_file_count = 0
+    restricted_count = 0
+    archive_flagged_count = 0
+    max_path_bytes = 0
+    max_name_bytes = 0
+    total_name_bytes = 0
+    total_basename_bytes = 0
+    seen_inodes = set()
+
+    stack = [(root, '')]
+    while stack:
+        current, rel_prefix = stack.pop()
+        with os.scandir(current) as it:
+            entries = sorted(it, key=lambda e: os.fsencode(e.name))
+        for entry in entries:
+            entry_path = Path(entry.path)
+            st = entry.stat(follow_symlinks=False)
+            name_bytes = os.fsencode(entry.name)
+            rel = f'{rel_prefix}/{entry.name}' if rel_prefix else entry.name
+            rel_bytes = os.fsencode(rel)
+            if len(name_bytes) > max_name_bytes:
+                max_name_bytes = len(name_bytes)
+            if len(rel_bytes) > max_path_bytes:
+                max_path_bytes = len(rel_bytes)
+            total_name_bytes += len(rel_bytes) + 1
+            total_basename_bytes += len(name_bytes) + 1
+
+            flags = getattr(st, 'st_flags', 0)
+            if flags & SF_RESTRICTED:
+                restricted_count += 1
+            if flags & archive_mask:
+                archive_flagged_count += 1
+
+            if stat.S_ISDIR(st.st_mode):
+                dir_count += 1
+                stack.append((entry_path, rel))
+            elif stat.S_ISREG(st.st_mode):
+                file_count += 1
+                size = st.st_size
+                regular_bytes += size
+                inode_key = (st.st_dev, st.st_ino)
+                if inode_key in seen_inodes:
+                    hardlink_extra_entries += 1
+                else:
+                    seen_inodes.add(inode_key)
+                    unique_regular_bytes += size
+                if size > 0:
+                    nonempty_file_count += 1
+                    allocated_4k_bytes += ((size + page - 1) // page) * page
+                disk_bytes += getattr(st, 'st_blocks', 0) * 512
+                if flags & UF_COMPRESSED:
+                    compressed_file_count += 1
+            elif stat.S_ISLNK(st.st_mode):
+                symlink_count += 1
+                symlink_target_bytes += len(os.fsencode(os.readlink(entry_path)))
+            else:
+                special_count += 1
+                kind = _special_kind(st.st_mode)
+                special_types[kind] = special_types.get(kind, 0) + 1
+                if len(special_samples) < _SPECIAL_SAMPLE_LIMIT:
+                    special_samples.append(rel)
+
+    entry_count = file_count + dir_count + symlink_count + special_count
+    header_overhead = 0 if base_packed_bytes > 0 else DBRDISK1_HEADER_BYTES
+    estimated_added_extents = nonempty_file_count
+    estimated_packed_bytes_min = (
+        base_packed_bytes
+        + (header_overhead + DBRDISK1_EXTENT_ENTRY_BYTES + allocated_4k_bytes if allocated_4k_bytes > 0 else 0)
+    )
+    estimated_packed_bytes_upper = (
+        base_packed_bytes
+        + header_overhead
+        + DBRDISK1_EXTENT_ENTRY_BYTES * estimated_added_extents
+        + allocated_4k_bytes
+    )
+    projected_extents = base_extents + estimated_added_extents
+
+    exceeds_dbrd_bytes = regular_bytes > max_packed_bytes or estimated_packed_bytes_upper > max_packed_bytes
+    exceeds_dbrd_extents = projected_extents > max_extents
+    exceeds_mla_ents = entry_count > max_ents
+    exceeds_mla_names = total_name_bytes > max_names_bytes
+    fits_dbrd_budget = not (exceeds_dbrd_bytes or exceeds_dbrd_extents)
+    fits_mla_limits = not (exceeds_mla_ents or exceeds_mla_names)
+    has_special_files = special_count > 0
+
+    return {
+        'source': str(root),
+        'materialize_default': LIBRARY_APPLE_MATERIALIZE_DEFAULT,
+        'entry_count': entry_count,
+        'file_count': file_count,
+        'nonempty_file_count': nonempty_file_count,
+        'dir_count': dir_count,
+        'symlink_count': symlink_count,
+        'special_count': special_count,
+        'special_types': dict(sorted(special_types.items())),
+        'special_samples': special_samples,
+        'regular_bytes': regular_bytes,
+        'unique_regular_bytes': unique_regular_bytes,
+        'hardlink_extra_entries': hardlink_extra_entries,
+        'allocated_4k_bytes': allocated_4k_bytes,
+        'disk_bytes': disk_bytes,
+        'symlink_target_bytes': symlink_target_bytes,
+        'compressed_file_count': compressed_file_count,
+        'restricted_count': restricted_count,
+        'archive_flagged_count': archive_flagged_count,
+        'max_path_bytes': max_path_bytes,
+        'max_name_bytes': max_name_bytes,
+        'total_name_bytes': total_name_bytes,
+        'total_basename_bytes': total_basename_bytes,
+        'base_packed_bytes': base_packed_bytes,
+        'base_extents': base_extents,
+        'estimated_added_extents': estimated_added_extents,
+        'estimated_packed_bytes_min': estimated_packed_bytes_min,
+        'estimated_packed_bytes_upper': estimated_packed_bytes_upper,
+        'projected_extents': projected_extents,
+        'limits': {
+            'dbrd_page_bytes': page,
+            'dbrd_max_packed_bytes': max_packed_bytes,
+            'dbrd_max_extents': max_extents,
+            'mla_max_ents': max_ents,
+            'mla_names_sz': max_names_bytes,
+        },
+        'exceeds_dbrd_bytes': exceeds_dbrd_bytes,
+        'exceeds_dbrd_extents': exceeds_dbrd_extents,
+        'exceeds_mla_ents': exceeds_mla_ents,
+        'exceeds_mla_names': exceeds_mla_names,
+        'fits_dbrd_budget': fits_dbrd_budget,
+        'fits_mla_limits': fits_mla_limits,
+        'has_special_files': has_special_files,
+        'eligible_for_evaluation': fits_dbrd_budget and fits_mla_limits and not has_special_files,
+        'extent_estimate_note': (
+            'estimated_added_extents counts one extent per non-empty regular file '
+            'and excludes APFS metadata or fragmentation overhead.'
+        ),
+        'seed_identity_warning': LIBRARY_APPLE_SEED_IDENTITY_WARNING,
+    }
+
+
 def scan_images(targets, outputs, log_path):
     with Path(log_path).open('wb') as log, tempfile.TemporaryDirectory() as tmp:
         raw = Path(tmp) / 'inventory'
@@ -626,6 +852,15 @@ def main():
 
     p_prefs = sub.add_parser('prefs')
     p_prefs.add_argument('os_image', type=Path)
+
+    p_measure = sub.add_parser(
+        'measure-library-apple',
+        help='Read-only budget evaluation for a template Library/Apple directory (default staging stays symlinked).',
+    )
+    p_measure.add_argument('source', type=Path)
+    p_measure.add_argument('--base-packed-bytes', type=int, default=0)
+    p_measure.add_argument('--base-extents', type=int, default=0)
+    p_measure.add_argument('--fail-on-exceed', action='store_true')
     args = parser.parse_args()
     if args.cmd == 'cryptex':
         _stage_cryptex_root(args.disk, args.sys_cryptex, args.app_cryptex)
@@ -649,6 +884,15 @@ def main():
         raw = _read_original_settings(args.os_image)
         encoded = {k: base64.b64encode(v).decode('ascii') for k, v in raw.items()}
         print(json.dumps(encoded))
+    elif args.cmd == 'measure-library-apple':
+        report = measure_library_apple(
+            args.source,
+            base_packed_bytes=args.base_packed_bytes,
+            base_extents=args.base_extents,
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        if args.fail_on_exceed and not report['eligible_for_evaluation']:
+            sys.exit(2)
 
 
 if __name__ == '__main__':
