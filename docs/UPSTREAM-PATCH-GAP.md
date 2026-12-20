@@ -215,7 +215,7 @@
 - **窗口 C 实测信号（由任务输入提供，未在本离线会话重新采集）**：
   - `WS-Metal fin=173/157828` → 单次 `finishExternalUpdate` 排空耗时均 **`~912 us`**；
   - `SubmitManifestFlex dispatch mean=39 us` → **内核锁/提交通道并非主瓶颈**，真正瓶颈在于用户态 `fin` 排空等待与 `enc` 编码耗时。
-- **现行代码精确位置**（基准 `NativeAdrenoMetalV2.mm` + [0003-a735-ws-telemetry-and-build-parity.patch](../userland/native-metal-v2/patches/0003-a735-ws-telemetry-and-build-parity.patch#L155-L176)）：
+- **现行代码精确位置**（基准 `NativeAdrenoMetalV2.mm` + [0003-feat-a735-WS-DBGC-telemetry-host-mock-v229-parity-an.patch](../userland/native-metal-v2/patches/0003-feat-a735-WS-DBGC-telemetry-host-mock-v229-parity-an.patch#L155-L176)）：
   - `0003` 仅在 `finishExternalUpdate:withFlags:debugInfo:` 外包裹计时（`nm_v2_ws_note_finish_ns`），未改变 `nm_v2_ws_drain_pending_submits()` 语义。
   - `nm_v2_ws_drain_pending_submits()`（`L22036-L22046`）遍历 **`gNmWsQueues` 中全部弱引用队列**，逐个调用 `[q _waitForPendingSubmissions]`（`L22009-L22018`）：
     ```objc
