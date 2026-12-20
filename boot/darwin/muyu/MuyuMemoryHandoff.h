@@ -43,10 +43,12 @@ enum muyu_mem_decision {
     MUYU_MEM_DECISION_FALLBACK_NO_FDT,
     MUYU_MEM_DECISION_FALLBACK_PRE_INJECTED,
     MUYU_MEM_DECISION_FALLBACK_PARSE_FAILED,
+    MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH,
     MUYU_MEM_DECISION_FAIL_PARSE_CLOSED,
     MUYU_MEM_DECISION_FAIL_BOARD_RSV,
     MUYU_MEM_DECISION_FAIL_FD_PLAN,
     MUYU_MEM_DECISION_FAIL_RAM_MISMATCH,
+    MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH,
     MUYU_MEM_DECISION_FAIL_ADT_INVALID,
     MUYU_MEM_DECISION_FAIL_ADT_SPACE,
 };
@@ -61,6 +63,11 @@ struct muyu_mem_diag {
     mm_u32 fail_closed;
     mm_u32 ramoops_covered;
     mm_u32 ramoops_appended;
+    mm_u32 span_mismatch;
+    mm_u64 span_dyn;
+    mm_u64 span_static;
+    mm_u64 span_adt;
+    char reason[96];
 };
 
 struct muyu_mem_config {
@@ -81,6 +88,8 @@ struct muyu_mem_config {
     // Optional expected XNU_RAM base; when ram_region_size != 0, dynamic main_base must match.
     mm_u64 ram_region_base;
     mm_u64 ram_region_size;
+    // Optional ADT /chosen/darwinboot-memory-size used to arbitrate main_span mismatches (0 if absent).
+    mm_u64 adt_window_size;
     // Static build tables used for safe fallback and to exclude firmware-fixed low ranges.
     const struct muyu_mem_run *static_outside;
     mm_u32 static_outside_count;

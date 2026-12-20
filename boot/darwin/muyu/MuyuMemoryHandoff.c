@@ -255,6 +255,59 @@ static int mh_no_board_overlap(
     return 1;
 }
 
+static void mh_append_cstr(char *dst, mm_size cap, mm_size *pos, const char *src)
+{
+    mm_size i = 0U;
+    while (src[i] != '\0' && *pos + 1U < cap) {
+        dst[(*pos)++] = src[i++];
+    }
+    if (cap > 0U) {
+        dst[*pos] = '\0';
+    }
+}
+
+static void mh_append_hex_u64(char *dst, mm_size cap, mm_size *pos, mm_u64 val)
+{
+    static const char hex[] = "0123456789abcdef";
+    mh_append_cstr(dst, cap, pos, "0x");
+    if (val == 0ULL) {
+        mh_append_cstr(dst, cap, pos, "0");
+        return;
+    }
+    char rev[16];
+    mm_size n = 0U;
+    while (val != 0ULL && n < sizeof(rev)) {
+        rev[n++] = hex[val & 0xFULL];
+        val >>= 4;
+    }
+    while (n > 0U && *pos + 1U < cap) {
+        dst[(*pos)++] = rev[--n];
+    }
+    if (cap > 0U) {
+        dst[*pos] = '\0';
+    }
+}
+
+static void mh_format_span_mismatch(
+    struct muyu_mem_diag *diag,
+    mm_u64 dyn_span,
+    mm_u64 static_span,
+    mm_u64 adt_span)
+{
+    mm_size pos = 0U;
+    diag->span_mismatch = 1U;
+    diag->span_dyn = dyn_span;
+    diag->span_static = static_span;
+    diag->span_adt = adt_span;
+    diag->reason[0] = '\0';
+    mh_append_cstr(diag->reason, sizeof(diag->reason), &pos, "span-mismatch dyn=");
+    mh_append_hex_u64(diag->reason, sizeof(diag->reason), &pos, dyn_span);
+    mh_append_cstr(diag->reason, sizeof(diag->reason), &pos, " static=");
+    mh_append_hex_u64(diag->reason, sizeof(diag->reason), &pos, static_span);
+    mh_append_cstr(diag->reason, sizeof(diag->reason), &pos, " adt=");
+    mh_append_hex_u64(diag->reason, sizeof(diag->reason), &pos, adt_span);
+}
+
 const char *muyu_mem_decision_string(enum muyu_mem_decision decision)
 {
     switch (decision) {
@@ -263,10 +316,12 @@ const char *muyu_mem_decision_string(enum muyu_mem_decision decision)
     case MUYU_MEM_DECISION_FALLBACK_NO_FDT: return "fallback-static-no-fdt";
     case MUYU_MEM_DECISION_FALLBACK_PRE_INJECTED: return "fallback-static-pre-injected";
     case MUYU_MEM_DECISION_FALLBACK_PARSE_FAILED: return "fallback-static-parse-failed";
+    case MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH: return "fallback-static-span-mismatch";
     case MUYU_MEM_DECISION_FAIL_PARSE_CLOSED: return "fail-closed-parse";
     case MUYU_MEM_DECISION_FAIL_BOARD_RSV: return "fail-closed-board-reserved";
     case MUYU_MEM_DECISION_FAIL_FD_PLAN: return "fail-closed-fd-plan";
     case MUYU_MEM_DECISION_FAIL_RAM_MISMATCH: return "fail-closed-ram-mismatch";
+    case MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH: return "fail-closed-span-mismatch";
     case MUYU_MEM_DECISION_FAIL_ADT_INVALID: return "fail-closed-adt-invalid";
     case MUYU_MEM_DECISION_FAIL_ADT_SPACE: return "fail-closed-adt-space";
     default: return "fail-closed-unknown";
@@ -570,6 +625,30 @@ int muyu_mem_select(
         out->diag.decision = MUYU_MEM_DECISION_FAIL_RAM_MISMATCH;
         out->diag.fail_closed = 1U;
         return 0;
+    }
+
+    if (cfg->static_main_span != 0ULL && out->layout.main_span != cfg->static_main_span) {
+        // Never silently hand off the larger span when dynamic FDT and compile-time static
+        // MAIN_SPAN disagree: only accept the side corroborated by ADT /chosen/darwinboot-memory-size;
+        // if neither matches or ADT is unavailable, fail closed.
+        mh_format_span_mismatch(
+            &out->diag,
+            out->layout.main_span,
+            cfg->static_main_span,
+            cfg->adt_window_size);
+        if (cfg->adt_window_size != 0ULL && cfg->adt_window_size == out->layout.main_span) {
+            // ADT corroborates the dynamic FDT span; keep proceeding with dynamic layout.
+        } else if (cfg->adt_window_size != 0ULL &&
+                   cfg->adt_window_size == cfg->static_main_span &&
+                   cfg->fallback_policy != MUYU_MEM_FALLBACK_NONE) {
+            mh_zero(&out->layout, sizeof(out->layout));
+            return mh_apply_static_fallback(cfg, MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH, out);
+        } else {
+            mh_zero(&out->layout, sizeof(out->layout));
+            out->diag.decision = MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH;
+            out->diag.fail_closed = 1U;
+            return 0;
+        }
     }
 
     if (cfg->base_regions != NULL || cfg->base_count > 0U) {

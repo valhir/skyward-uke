@@ -84,6 +84,10 @@ static void checkpoint_mem_diag(struct mailbox *box, const struct muyu_mem_diag 
     checkpoint_u32(box, diag->fallback_static);
     checkpoint(box, " fc=");
     checkpoint_u32(box, diag->fail_closed);
+    if (diag->reason[0] != '\0') {
+        checkpoint(box, " ");
+        checkpoint(box, diag->reason);
+    }
     checkpoint(box, "\n");
 }
 
@@ -289,6 +293,13 @@ TryBundle:
         mStaticEligible[i].size = OutsideEligible[i].size;
     }
 
+    struct muyu_adt_scan preScan;
+    mm_u64 adtWindowSize = 0ULL;
+    if (input->tree_bytes != 0U &&
+        muyu_mem_rescan_adt(input->data + input->kernel_bytes, input->tree_bytes, &preScan)) {
+        adtWindowSize = preScan.window_size;
+    }
+
     BOOLEAN haveFdt = HANDOFF_HAS(mHandoff, fdt) && mHandoff->fdt != NULL;
     struct muyu_mem_config memCfg;
     ZeroMem(&memCfg, sizeof(memCfg));
@@ -305,6 +316,7 @@ TryBundle:
     memCfg.ramoops_end = MUYU_RAMOOPS_BASE + MUYU_RAMOOPS_SIZE;
     memCfg.ram_region_base = ram.Address;
     memCfg.ram_region_size = ram.Length;
+    memCfg.adt_window_size = adtWindowSize;
     memCfg.static_outside = mStaticOutside;
     memCfg.static_outside_count = (mm_u32)ARRAY_SIZE(OutsideInput);
     memCfg.static_eligible = mStaticEligible;

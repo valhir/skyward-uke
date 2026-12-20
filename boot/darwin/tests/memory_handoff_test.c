@@ -545,6 +545,7 @@ static void test_dynamic_success_and_ramoops_dedup(void)
         { "DXE_Heap",    0xc0000000ULL, 0xd3a00000ULL, MM_REGION_DXE_HEAP, 0U },
     };
     cfg = base_cfg(fdt12, len12, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    cfg.adt_window_size = 0x27FE00000ULL;
     cfg.base_regions = base_with_fd;
     cfg.base_count = ARRAY_SIZE(base_with_fd);
     assert(muyu_mem_select(&cfg, plan, sel) == 1);
@@ -795,6 +796,7 @@ static void test_fail_closed_oob_overflow_and_adt_space(void)
 
     // Obtain a valid layout for ADT failure tests.
     struct muyu_mem_config ok_cfg = base_cfg(fdt_ok, l_ok, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    ok_cfg.adt_window_size = 0x27FE00000ULL;
     assert(muyu_mem_select(&ok_cfg, NULL, sel) == 1);
 
     // Insufficient ADT space (short outside needs +2032 B, plus +16 B banks) -> fail closed, tree untouched.
@@ -890,12 +892,109 @@ static void test_parameterized_finalize_outside(void)
     assert(finalize_outside(out, &span_elig, 1U, many_map, sizeof(many_map), sizeof(many_map[0])) == FALSE);
 }
 
+static void test_main_span_consistency_checks(void)
+{
+    uint8_t fdt8[4096], fdt12[4096];
+    size_t len8 = build_syn_fdt(fdt8, sizeof(fdt8), 0, 1, 0, 1, 0, 0, 0, 0);   // main_span = 0x180000000
+    size_t len12 = build_syn_fdt(fdt12, sizeof(fdt12), 1, 1, 0, 1, 0, 0, 0, 0); // main_span = 0x27fe00000
+    const uint64_t span8 = 0x180000000ULL;
+    const uint64_t span12 = 0x27FE00000ULL;
+    const uint64_t span_other = 0x200000000ULL;
+    const struct muyu_mem_run st_out[] = { { 0x80e00000ULL, 0x26200000ULL } };
+    const struct muyu_mem_run st_elig[] = { { 0x80e00000ULL, 0x26200000ULL } };
+    struct muyu_mem_selection *sel = (struct muyu_mem_selection *)calloc(1U, sizeof(*sel));
+    assert(sel);
+
+    // (1) Dynamic main_span matches static MAIN_SPAN -> dynamic-ok with no mismatch reason.
+    struct muyu_mem_config eq = base_cfg(fdt8, len8, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    eq.static_main_span = span8;
+    assert(muyu_mem_select(&eq, NULL, sel) == 1);
+    assert(sel->use_dynamic == 1U && sel->main_span == span8);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_DYNAMIC_OK);
+    assert(sel->diag.span_mismatch == 0U && sel->diag.reason[0] == '\0');
+
+    // (2) Dynamic main_span > static MAIN_SPAN (dyn=0x27fe00000, static=0x180000000).
+    struct muyu_mem_config dyn_gt = base_cfg(fdt12, len12, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    dyn_gt.static_main_span = span8;
+
+    // (2a) ADT corroborates dynamic -> select dynamic and record reason.
+    dyn_gt.adt_window_size = span12;
+    assert(muyu_mem_select(&dyn_gt, NULL, sel) == 1);
+    assert(sel->use_dynamic == 1U && sel->main_span == span12);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_DYNAMIC_OK);
+    assert(sel->diag.span_mismatch == 1U);
+    assert(strcmp(sel->diag.reason, "span-mismatch dyn=0x27fe00000 static=0x180000000 adt=0x27fe00000") == 0);
+
+    // (2b) ADT corroborates static -> select static fallback and record reason.
+    dyn_gt.adt_window_size = span8;
+    assert(muyu_mem_select(&dyn_gt, NULL, sel) == 1);
+    assert(sel->use_dynamic == 0U && sel->main_span == span8);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH);
+    assert(sel->diag.fallback_static == 1U && sel->diag.span_mismatch == 1U);
+    assert(strcmp(sel->diag.reason, "span-mismatch dyn=0x27fe00000 static=0x180000000 adt=0x180000000") == 0);
+
+    // (2c) ADT corroborates static but strict FALLBACK_NONE -> fail closed.
+    dyn_gt.fallback_policy = MUYU_MEM_FALLBACK_NONE;
+    assert(muyu_mem_select(&dyn_gt, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH);
+    assert(sel->diag.fail_closed == 1U && sel->diag.span_mismatch == 1U);
+    dyn_gt.fallback_policy = MUYU_MEM_FALLBACK_PRE_INJECTED;
+
+    // (2d) ADT matches neither -> fail closed (never silently pick larger dynamic span).
+    dyn_gt.adt_window_size = span_other;
+    assert(muyu_mem_select(&dyn_gt, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH);
+    assert(sel->diag.fail_closed == 1U && sel->diag.fallback_static == 0U);
+    assert(strcmp(sel->diag.reason, "span-mismatch dyn=0x27fe00000 static=0x180000000 adt=0x200000000") == 0);
+
+    // (2e) ADT missing (0) -> fail closed.
+    dyn_gt.adt_window_size = 0ULL;
+    assert(muyu_mem_select(&dyn_gt, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH);
+    assert(sel->diag.fail_closed == 1U && sel->diag.span_mismatch == 1U);
+    assert(strcmp(sel->diag.reason, "span-mismatch dyn=0x27fe00000 static=0x180000000 adt=0x0") == 0);
+
+    // (3) Static MAIN_SPAN > dynamic main_span (dyn=0x180000000, static=0x27fe00000).
+    struct muyu_mem_config st_gt = base_cfg(fdt8, len8, st_out, ARRAY_SIZE(st_out), st_elig, ARRAY_SIZE(st_elig));
+    st_gt.static_main_span = span12;
+
+    // (3a) ADT corroborates dynamic -> select smaller dynamic span, never larger static span.
+    st_gt.adt_window_size = span8;
+    assert(muyu_mem_select(&st_gt, NULL, sel) == 1);
+    assert(sel->use_dynamic == 1U && sel->main_span == span8);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_DYNAMIC_OK);
+    assert(sel->diag.span_mismatch == 1U);
+    assert(strcmp(sel->diag.reason, "span-mismatch dyn=0x180000000 static=0x27fe00000 adt=0x180000000") == 0);
+
+    // (3b) ADT corroborates static -> select static fallback.
+    st_gt.adt_window_size = span12;
+    assert(muyu_mem_select(&st_gt, NULL, sel) == 1);
+    assert(sel->use_dynamic == 0U && sel->main_span == span12);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FALLBACK_SPAN_MISMATCH);
+    assert(sel->diag.fallback_static == 1U && sel->diag.span_mismatch == 1U);
+
+    // (3c) ADT matches neither -> fail closed (never silently pick larger static span).
+    st_gt.adt_window_size = span_other;
+    assert(muyu_mem_select(&st_gt, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH);
+    assert(sel->diag.fail_closed == 1U && sel->diag.fallback_static == 0U);
+
+    // (3d) ADT missing (0) -> fail closed.
+    st_gt.adt_window_size = 0ULL;
+    assert(muyu_mem_select(&st_gt, NULL, sel) == 0);
+    assert(sel->diag.decision == MUYU_MEM_DECISION_FAIL_SPAN_MISMATCH);
+    assert(sel->diag.fail_closed == 1U && sel->diag.span_mismatch == 1U);
+
+    free(sel);
+}
+
 int main(void)
 {
     test_board_reserved_split_1_plus_3_mib();
     test_dynamic_success_and_ramoops_dedup();
     test_pre_injected_fallback_and_policies();
     test_fail_closed_oob_overflow_and_adt_space();
+    test_main_span_consistency_checks();
     test_parameterized_finalize_outside();
     puts("memory_handoff_test: ok");
     return 0;
