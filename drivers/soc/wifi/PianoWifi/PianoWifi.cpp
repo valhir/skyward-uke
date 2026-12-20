@@ -6617,6 +6617,7 @@ __attribute__((noinline)) void psTurn()
     gPs.step = 0;
   }
   const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
+  if (!want) gPs.step = 0;
   if (want == gPs.applied && gPs.step == 0) return;
   WmiWriter w;
   uint32_t n = 0;
