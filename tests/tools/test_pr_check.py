@@ -253,7 +253,10 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("SKIP    host-tests", proc.stdout)
             self.assertIn("Summary: 12 passed, 0 failed, 1 skipped", proc.stdout)
             calls = log.read_text(encoding="utf-8").splitlines()
-            self.assertIn("check-boot-args-golden.py --require-external", calls)
+            self.assertIn(
+                f"check-boot-args-golden.py --require-external --external-dir {ext_dir}",
+                calls,
+            )
             self.assertIn(
                 f"check-preflash-bundles.py --require-external --external-dir {ext_dir}",
                 calls,
@@ -277,6 +280,22 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("FAIL missing required preflash file(s)", real_bundle_chk.stderr)
             self.assertNotIn("SKIP", real_bundle_chk.stdout + real_bundle_chk.stderr)
 
+            real_bootargs_chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/check-boot-args-golden.py"),
+                    "--require-external",
+                    "--external-dir",
+                    str(missing_dir),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(real_bootargs_chk.returncode, 0)
+            self.assertIn("FAIL missing external BOOT.BIN", real_bootargs_chk.stdout + real_bootargs_chk.stderr)
+            self.assertNotIn("SKIP", real_bootargs_chk.stdout + real_bootargs_chk.stderr)
+
             # In fake repo wired to exit 1 when external files are missing, --preflash fails loudly.
             log2 = Path(tmp) / "calls2.log"
             repo2_base = Path(tmp) / "r2"
@@ -294,6 +313,75 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("FAIL    verify-bundle", fail_run.stdout)
             self.assertNotIn("SKIP    boot-args", fail_run.stdout)
             self.assertNotIn("SKIP    verify-bundle", fail_run.stdout)
+
+    def test_single_bundle_mode_boot_args_and_preflash_bundles(self):
+        from unittest.mock import patch
+
+        bag_loader = SourceFileLoader("check_boot_args_golden_mod", str(REPO_ROOT / "tools/check-boot-args-golden.py"))
+        bag_spec = spec_from_loader(bag_loader.name, bag_loader)
+        assert bag_spec is not None
+        bag = module_from_spec(bag_spec)
+        bag_loader.exec_module(bag)
+
+        cpb_loader = SourceFileLoader("check_preflash_bundles_mod", str(REPO_ROOT / "tools/check-preflash-bundles.py"))
+        cpb_spec = spec_from_loader(cpb_loader.name, cpb_loader)
+        assert cpb_spec is not None
+        cpb = module_from_spec(cpb_spec)
+        cpb_loader.exec_module(cpb)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            single_dir = Path(tmp) / "single-bundle"
+            (single_dir / "inputs").mkdir(parents=True)
+            _, _, _, data = bag.load_golden_baseline()
+            bag.build_synthetic_boot_bin(" ".join(data["baseline"]["tokens"]), single_dir / "BOOT.BIN")
+            (single_dir / "inputs/muyu-stock-abl.dtb").write_bytes(b"fake-dtb")
+
+            # boot-args single-bundle mode: only BOOT.BIN present -> positive pass
+            ok, notes = bag.check_external_boot_args(
+                bag.DEFAULT_BASELINE,
+                external_dir=single_dir,
+                require_external=True,
+            )
+            self.assertTrue(ok, notes)
+            self.assertTrue(any("PASS external BOOT.BIN" in n for n in notes), notes)
+
+            # boot-args with no external_dir/boot_bin: SKIP by default, FAIL with --require-external
+            ok_skip, notes_skip = bag.check_external_boot_args(bag.DEFAULT_BASELINE, require_external=False)
+            self.assertTrue(ok_skip, notes_skip)
+            self.assertTrue(any("SKIP" in n for n in notes_skip), notes_skip)
+            ok_fail, notes_fail = bag.check_external_boot_args(bag.DEFAULT_BASELINE, require_external=True)
+            self.assertFalse(ok_fail, notes_fail)
+            self.assertTrue(any("FAIL" in n for n in notes_fail), notes_fail)
+
+            # check-preflash-bundles single-bundle mode with inputs/muyu-stock-abl.dtb fallback
+            class _FakeErr(Exception):
+                pass
+
+            def fake_run_path(path_str: str):
+                if path_str.endswith("muyu_memory_dynamic.py"):
+                    return {
+                        "MemoryLayoutError": _FakeErr,
+                        "LayoutMismatchError": _FakeErr,
+                        "extract_from_fdt": lambda *a, **kw: (None, {"fake": True}, None),
+                        "verify_boot_bundle_memory": lambda *a, **kw: {
+                            "main_span": "0x100000000..0x27ff00000",
+                            "sku_top_reserved": True,
+                        },
+                    }
+                if path_str.endswith("muyu-memory.py"):
+                    return {"board_reserved": lambda: []}
+                raise AssertionError(f"unexpected run_path: {path_str}")
+
+            with patch.object(cpb.runpy, "run_path", side_effect=fake_run_path):
+                ok_cpb, notes_cpb = cpb.check_preflash_bundles(single_dir, require_external=True)
+            self.assertTrue(ok_cpb, notes_cpb)
+            self.assertTrue(any("mode=single" in n and "PASS external BOOT.BIN" in n for n in notes_cpb), notes_cpb)
+
+            # Missing DTB with --require-external fails loudly
+            (single_dir / "inputs/muyu-stock-abl.dtb").unlink()
+            ok_nodtb, notes_nodtb = cpb.check_preflash_bundles(single_dir, require_external=True)
+            self.assertFalse(ok_nodtb, notes_nodtb)
+            self.assertTrue(any("FAIL missing required preflash file(s)" in n for n in notes_nodtb), notes_nodtb)
 
 
 if __name__ == "__main__":

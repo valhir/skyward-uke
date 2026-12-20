@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import runpy
 import struct
@@ -313,55 +314,118 @@ class GoldenBootArgsLintTest(unittest.TestCase):
                 extract_boot_args_from_boot_bin(bad)
 
 
-def check_external_winf_artifacts(baseline_path: Path, *, require_external: bool = False) -> tuple[bool, list[str]]:
-    """Optionally verify real ~/muyu-build/winF-phase1-12g BOOT-27ff.BIN (pass) and BOOT.BIN (fail)."""
-    winf_dir = Path.home() / "muyu-build/winF-phase1-12g"
-    golden_bin = winf_dir / "BOOT-27ff.BIN"
-    winf_bin = winf_dir / "BOOT.BIN"
+def resolve_external_dir(explicit: Path | None = None) -> Path | None:
+    if explicit is not None:
+        return explicit.expanduser()
+    env = os.environ.get("MUYU_PREFLASH_DIR")
+    if env:
+        return Path(env).expanduser()
+    return None
+
+
+def check_external_boot_args(
+    baseline_path: Path,
+    *,
+    external_dir: Path | None = None,
+    boot_bin: Path | None = None,
+    negative_boot_bin: Path | None = None,
+    require_external: bool = False,
+) -> tuple[bool, list[str]]:
+    """Verify external BOOT.BIN artifact(s) against the golden boot-args baseline.
+
+    Modes:
+      - Explicit --boot-bin (with optional --negative-boot-bin)
+      - --external-dir (or $MUYU_PREFLASH_DIR):
+        * Dual mode when both BOOT-27ff.BIN (positive) and BOOT.BIN (negative) exist.
+        * Single mode when only BOOT.BIN (or only BOOT-27ff.BIN) exists.
+      - No path specified: SKIP by default, or FAIL if require_external=True.
+    """
     notes: list[str] = []
     ok = True
+    pos_bin: Path | None = None
+    neg_bin: Path | None = negative_boot_bin.expanduser() if negative_boot_bin is not None else None
 
-    if golden_bin.is_file():
-        passed, _, errs = lint_boot_bin(golden_bin, baseline_path)
+    if boot_bin is not None:
+        pos_bin = boot_bin.expanduser()
+    elif external_dir is not None:
+        golden_bin = external_dir / "BOOT-27ff.BIN"
+        default_bin = external_dir / "BOOT.BIN"
+        if golden_bin.is_file() and default_bin.is_file():
+            pos_bin = golden_bin
+            if neg_bin is None:
+                neg_bin = default_bin
+        elif default_bin.is_file():
+            pos_bin = default_bin
+        elif golden_bin.is_file():
+            pos_bin = golden_bin
+        else:
+            if require_external:
+                return False, [f"FAIL missing external BOOT.BIN in {external_dir}"]
+            return True, [f"SKIP external BOOT.BIN (not present in {external_dir})"]
+    else:
+        if require_external:
+            return False, ["FAIL --require-external requires --external-dir or --boot-bin (or $MUYU_PREFLASH_DIR)"]
+        return True, ["SKIP external BOOT.BIN check (no --external-dir or --boot-bin specified)"]
+
+    if pos_bin.is_file():
+        passed, _, errs = lint_boot_bin(pos_bin, baseline_path)
         if passed:
-            notes.append("PASS external BOOT-27ff.BIN matches golden baseline")
+            notes.append(f"PASS external {pos_bin.name} matches golden baseline")
         else:
             ok = False
-            notes.append(f"FAIL external BOOT-27ff.BIN: {'; '.join(errs)}")
+            notes.append(f"FAIL external {pos_bin.name}: {'; '.join(errs)}")
     elif require_external:
         ok = False
-        notes.append("FAIL missing external BOOT-27ff.BIN")
+        notes.append(f"FAIL missing external {pos_bin}")
     else:
-        notes.append("SKIP external BOOT-27ff.BIN (not present)")
+        notes.append(f"SKIP external {pos_bin} (not present)")
 
-    if winf_bin.is_file():
-        passed, _, errs = lint_boot_bin(winf_bin, baseline_path)
-        if (
-            not passed
-            and "added: piano-dpu-smmu=3" in errs
-            and "missing: muyu-thermal-performance=1" in errs
-        ):
-            notes.append("PASS external winF BOOT.BIN rejected as expected (smmu=3, missing thermal-performance=1)")
-        else:
+    if neg_bin is not None:
+        if neg_bin.is_file():
+            passed, _, errs = lint_boot_bin(neg_bin, baseline_path)
+            if (
+                not passed
+                and "added: piano-dpu-smmu=3" in errs
+                and "missing: muyu-thermal-performance=1" in errs
+            ):
+                notes.append(
+                    f"PASS external negative {neg_bin.name} rejected as expected "
+                    "(smmu=3, missing thermal-performance=1)"
+                )
+            else:
+                ok = False
+                notes.append(
+                    f"FAIL external negative {neg_bin.name} unexpected result: passed={passed} errs={errs}"
+                )
+        elif require_external:
             ok = False
-            notes.append(f"FAIL external winF BOOT.BIN unexpected result: passed={passed} errs={errs}")
-    elif require_external:
-        ok = False
-        notes.append("FAIL missing external winF BOOT.BIN")
-    else:
-        notes.append("SKIP external winF BOOT.BIN (not present)")
+            notes.append(f"FAIL missing external negative {neg_bin}")
+        else:
+            notes.append(f"SKIP external negative {neg_bin} (not present)")
 
     return ok, notes
 
 
-def run_self_tests(baseline_path: Path, *, check_external: bool = True, require_external: bool = False) -> int:
+def run_self_tests(
+    baseline_path: Path,
+    *,
+    check_external: bool = True,
+    require_external: bool = False,
+    external_dir: Path | None = None,
+    negative_boot_bin: Path | None = None,
+) -> int:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(GoldenBootArgsLintTest)
     GoldenBootArgsLintTest.baseline_path = baseline_path
     result = unittest.TextTestRunner(stream=sys.stdout, verbosity=1).run(suite)
     if not result.wasSuccessful():
         return 1
     if check_external:
-        ext_ok, notes = check_external_winf_artifacts(baseline_path, require_external=require_external)
+        ext_ok, notes = check_external_boot_args(
+            baseline_path,
+            external_dir=external_dir,
+            negative_boot_bin=negative_boot_bin,
+            require_external=require_external,
+        )
         for line in notes:
             print(line)
         if not ext_ok:
@@ -376,10 +440,23 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--boot-bin", type=Path, help="verify boot-args extracted from a BOOT.BIN bundle")
     group.add_argument("--boot-args", help="verify an explicit merged boot-args string")
     group.add_argument("--self-test", action="store_true", help="run unit and negative tests (default when bare)")
+    parser.add_argument(
+        "--external-dir",
+        type=Path,
+        default=None,
+        help="directory holding BOOT.BIN (single mode) or BOOT-27ff.BIN + BOOT.BIN (dual mode); "
+             "defaults to $MUYU_PREFLASH_DIR if set",
+    )
+    parser.add_argument(
+        "--negative-boot-bin",
+        type=Path,
+        default=None,
+        help="optional negative-control BOOT.BIN expected to fail baseline lint (smmu=3, missing thermal-performance=1)",
+    )
     parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="golden baseline TOML path")
     parser.add_argument("--allow", action="append", default=[], metavar="KEY", help="explicitly allowlisted boot-arg key")
-    parser.add_argument("--no-external", action="store_true", help="skip optional ~/muyu-build external BOOT.BIN checks")
-    parser.add_argument("--require-external", action="store_true", help="fail if ~/muyu-build external BOOT.BIN files are missing")
+    parser.add_argument("--no-external", action="store_true", help="skip optional external BOOT.BIN checks")
+    parser.add_argument("--require-external", action="store_true", help="fail if external BOOT.BIN files are missing")
     args = parser.parse_args(argv)
 
     if args.boot_bin is not None:
@@ -397,6 +474,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {err}", file=sys.stderr)
             return 1
         print(f"PASS {args.boot_bin}: {len(merged.split())} tokens ({len(merged.encode('ascii'))}/4095 bytes) match golden baseline")
+        if args.negative_boot_bin is not None:
+            neg_ok, neg_notes = check_external_boot_args(
+                args.baseline,
+                boot_bin=args.boot_bin,
+                negative_boot_bin=args.negative_boot_bin,
+                require_external=args.require_external,
+            )
+            for line in neg_notes:
+                print(line, file=sys.stdout if neg_ok else sys.stderr)
+            if not neg_ok:
+                return 1
         return 0
 
     if args.boot_args is not None:
@@ -417,6 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         args.baseline,
         check_external=not args.no_external,
         require_external=args.require_external,
+        external_dir=resolve_external_dir(args.external_dir),
+        negative_boot_bin=args.negative_boot_bin,
     )
 
 

@@ -64,8 +64,23 @@ def build_steps(
         privacy_desc = "Full indexed tree privacy scan against baseline"
 
     tools = root / "tools"
+    target_preflash_dir: Path | None = None
+    if preflash:
+        if preflash_dir is not None:
+            target_preflash_dir = preflash_dir
+        else:
+            env_dir = os.environ.get("MUYU_PREFLASH_DIR")
+            target_preflash_dir = Path(env_dir).expanduser() if env_dir else Path.home() / "muyu-build/winF-phase1-12g"
+
     boot_args_cmd = (
-        (py, "-B", str(tools / "check-boot-args-golden.py"), "--require-external")
+        (
+            py,
+            "-B",
+            str(tools / "check-boot-args-golden.py"),
+            "--require-external",
+            "--external-dir",
+            str(target_preflash_dir),
+        )
         if preflash
         else (py, "-B", str(tools / "check-boot-args-golden.py"))
     )
@@ -148,13 +163,18 @@ def build_steps(
         ),
     ]
     if preflash:
-        verify_cmd = [py, "-B", str(tools / "check-preflash-bundles.py"), "--require-external"]
-        if preflash_dir is not None:
-            verify_cmd.extend(["--external-dir", str(preflash_dir)])
+        verify_cmd = [
+            py,
+            "-B",
+            str(tools / "check-preflash-bundles.py"),
+            "--require-external",
+            "--external-dir",
+            str(target_preflash_dir),
+        ]
         steps.append(
             CheckStep(
                 name="verify-bundle",
-                description="Require external BOOT-27ff.BIN match and winF BOOT.BIN rejection against muyu-abl.dtb",
+                description="Require external BOOT.BIN memory/DTB verification (single or dual mode)",
                 cmd=tuple(verify_cmd),
                 required_path=tools / "check-preflash-bundles.py",
             )
