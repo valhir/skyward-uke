@@ -24,7 +24,10 @@ static constexpr uint64_t kTouchStreakGapNs = 250000000ull;   // <=250 ms betwee
 static constexpr uint64_t kWakeHoldNs = 150000000ull;         // 150 ms on idle->active resume
 static constexpr uint64_t kIdleDropNs = 200000000ull;         // 200 ms idle before floor drop (prevents inter-frame IFPC thrashing)
 static constexpr uint64_t kFrameHoldNs = 250000000ull;        // 250 ms active display frame-stream hold
-static constexpr unsigned kFrameHoldLevel = 9u;               // 950 MHz (16.50 GB/s full DDR without L11 turbo over-volt)
+static constexpr unsigned kFrameHoldLevel = 6u;               // 736 MHz (rail=0x100, 12.45 GB/s, avoids ACV perfmode=8)
+static constexpr unsigned kTurboBusyPct = 70u;                // >=70% sustained busy to enter L10/L11 TURBO
+static constexpr unsigned kTurboSpikePct = 75u;               // >75% single-window spike enters L10/L11 TURBO
+static constexpr unsigned kTurboExitBusyPct = 40u;            // <=40% x4 windows steps L11/L10 back down to L9
 static constexpr uint64_t kDeepIdleWaitNs = 1000000000ull;    // 1.0 s at floor before 250 ms poll
 
 // Multi-slot ceiling arbitration (referenced from PianoGpuCeiling):
@@ -93,6 +96,7 @@ struct GpuDcvsSample {
     unsigned extCapLevel = 0u;     // 0 = uncapped (slot 2)
     unsigned displayWakeMode = kDisplayWakeDesktop;
     bool activeGpuRender = false;
+    unsigned frameHoldLevel = kFrameHoldLevel;
 };
 
 struct GpuDcvsDecision {
@@ -175,18 +179,18 @@ struct GpuDcvsState {
         unsigned reason = 0u;
         if (utilReady) {
             runNs = (evalBusy * 100ull >= evalDt * 95ull) ? (runNs + evalDt) : 0ull;
-            if (evalBusy * 100ull >= evalDt * 45ull) {
+            if (evalBusy * 100ull >= evalDt * kTurboBusyPct) {
                 if (turboHighStreak < 8u) ++turboHighStreak;
             } else {
                 turboHighStreak = 0u;
             }
-            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * 40ull) {
+            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * kTurboBusyPct) {
                 if (dragDeadlineStreak < 8u) ++dragDeadlineStreak;
             } else {
                 dragDeadlineStreak = 0u;
             }
-            if (evalBusy * 100ull > evalDt * 75ull || runNs >= 24000000ull ||
-                (in.deadlineBoost && evalBusy * 100ull >= evalDt * 45ull)) {
+            if (evalBusy * 100ull > evalDt * kTurboSpikePct || runNs >= 24000000ull ||
+                (in.deadlineBoost && evalBusy * 100ull >= evalDt * kTurboBusyPct)) {
                 want = top;
                 reason = 1u;
             } else {
@@ -199,8 +203,8 @@ struct GpuDcvsState {
                 } else if (utilActive) {
                     if (cur > nomTop) {
                         // In TURBO voltage tier (L10/L11, ACD 0xa02f5ffd): step directly back to nominal full-DDR
-                        // L9 (950 MHz) once busy <= 32% for 4 consecutive >=12ms windows, avoiding mid-scroll oscillation.
-                        if (evalBusy * 100ull <= evalDt * 32ull) {
+                        // L9 (950 MHz) once busy <= kTurboExitBusyPct for 4 consecutive >=12ms windows.
+                        if (evalBusy * 100ull <= evalDt * kTurboExitBusyPct) {
                             if (++down >= 4u) {
                                 want = nomTop;
                                 reason = 3u;
@@ -253,8 +257,8 @@ struct GpuDcvsState {
         }
 
         // Track active display cadence from swap deadlines: consecutive frames within kFrameHoldNs
-        // (or an active deadline boost) latch a 250 ms L9 (950 MHz) frame-stream hold so low-busy%
-        // bursts (e.g. 14% after r3d_clear) are not repeatedly downclocked mid-animation.
+        // (or an active deadline boost) latch a 250 ms frame-stream hold (default L6 = 736 MHz) so light
+        // bursts avoid ACV perfmode=8 and full 16.5 GB/s DDR voting while skipping repeated downclocks.
         // Under displayWakeMode == kDisplayWakeDesktop, suppress display-wake holds during sustained
         // heavy 3D rendering (>=60% busy for 6+ utilization windows without touch, or activeGpuRender).
         const bool inDrag = (in.dragHoldNs > 0ull) && (in.nowNs < dragEndNs);
@@ -293,10 +297,10 @@ struct GpuDcvsState {
         // Tiered touch boost:
         //   - Single tap (<3 events): L6 (736 MHz) avoids max DDR ACV perfmode=8.
         //   - Sustained drag (>=3 events): L9 (950 MHz, full 16.5 GB/s DDR) for dragHoldNs, or
-        //     L11 (1100 MHz) turbo latch (250 ms) once busy >= 45% (2 windows), deadline + >= 40%, or >75% spike.
+        //     L11 (1100 MHz) turbo latch (250 ms) once busy >= kTurboBusyPct (2 windows or deadline) or >75% spike.
         if (inDrag) {
             if (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
-                              evalBusy * 100ull > evalDt * 75ull)) {
+                              evalBusy * 100ull > evalDt * kTurboSpikePct)) {
                 const uint64_t turboHold = (in.dragHoldNs < kDragTurboHoldNs) ? in.dragHoldNs : kDragTurboHoldNs;
                 if (dragTurboEndNs < in.nowNs + turboHold) {
                     dragTurboEndNs = in.nowNs + turboHold;
@@ -318,7 +322,7 @@ struct GpuDcvsState {
 
         if (allowDisplayWake && in.deadlineBoost) {
             const unsigned dlLvl = (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
-                                                  evalBusy * 100ull > evalDt * 75ull))
+                                                  evalBusy * 100ull > evalDt * kTurboSpikePct))
                 ? top
                 : (kDeadlineBoostLevel < top ? kDeadlineBoostLevel : top);
             if (want < dlLvl) {
@@ -327,7 +331,10 @@ struct GpuDcvsState {
             }
         }
         if (inFrameHold) {
-            const unsigned frameLvl = (kFrameHoldLevel < top) ? kFrameHoldLevel : top;
+            const unsigned holdCfg = (in.frameHoldLevel >= 1u && in.frameHoldLevel <= 11u)
+                ? in.frameHoldLevel
+                : kFrameHoldLevel;
+            const unsigned frameLvl = (holdCfg < top) ? holdCfg : top;
             if (want < frameLvl) {
                 want = frameLvl;
                 reason = 9u;

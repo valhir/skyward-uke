@@ -2410,6 +2410,9 @@ void gpuDcvsThread(void *, wait_result_t) {
     if (floor > top) floor = top;
     unsigned dispWakeMode = bootArg("sheng-gpu-disp-wake", muyu_gpu_dcvs::kDisplayWakeDesktop);
     if (dispWakeMode > muyu_gpu_dcvs::kDisplayWakeAlways) dispWakeMode = muyu_gpu_dcvs::kDisplayWakeDesktop;
+    unsigned frameHoldLvl = bootArg("sheng-gpu-frame-hold", muyu_gpu_dcvs::kFrameHoldLevel);
+    if (frameHoldLvl < 1u) frameHoldLvl = 1u;
+    if (frameHoldLvl > top) frameHoldLvl = top;
     const unsigned initPowerCap = bootArg("sheng-gpu-power-cap", 0);
     if (initPowerCap) __atomic_store_n(&gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotPowerMode], initPowerCap, __ATOMIC_RELEASE);
     const unsigned nomTop = (muyu_gpu_dcvs::kNominalTop < top) ? muyu_gpu_dcvs::kNominalTop : top;
@@ -2435,8 +2438,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t winBusy = 0, winNs = 0, winIfpcNs = 0, atLevel[12] = {};
     const uint64_t dragHoldNs = (uint64_t)bootArg("sheng-gpu-dcvs-boost-ms", 600) * 1000000ull;
     const bool tracePerf = bootArg("sheng-gpu-perf", 0) == 1;
-    IOLog("MuyuGpu: DCVS armed (min=%u max=%u boost=%ums turbo=250ms nom=%u uwin=12ms fhold=250ms dwake=%u pcap=%u)\n",
-          floor, top, (unsigned)(dragHoldNs / 1000000ull), nomTop, dispWakeMode, initPowerCap);
+    IOLog("MuyuGpu: DCVS armed (min=%u max=%u boost=%ums turbo=250ms nom=%u fhl=%u uwin=12ms fhold=250ms dwake=%u pcap=%u)\n",
+          floor, top, (unsigned)(dragHoldNs / 1000000ull), nomTop, frameHoldLvl, dispWakeMode, initPowerCap);
     uint64_t tickAbs = 0, idleTickAbs = 0, deepTickAbs = 0, leadAbs = 0, minSleepAbs = 0, staleAbs = 0;
     nanoseconds_to_absolutetime(16000000ull, &tickAbs);
     nanoseconds_to_absolutetime(100000000ull, &idleTickAbs);
@@ -2551,7 +2554,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const unsigned ecap = __atomic_load_n(&gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotExternal], __ATOMIC_ACQUIRE);
         const auto dec = dcvs.step(muyu_gpu_dcvs::GpuDcvsSample{
             nowNs, ns, busyNs, ringBusy, curTouches, deadlineBoost, floor, top, tcap, dragHoldNs, frameActivity,
-            pcap, ecap, dispWakeMode, false});
+            pcap, ecap, dispWakeMode, false, frameHoldLvl});
         lastDeepIdle = dec.deepIdle;
         if (dec.tapBoostStarted) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
         if (dec.wakeBoostStarted) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;
