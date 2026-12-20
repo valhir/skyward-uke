@@ -5,6 +5,7 @@ import argparse
 import hashlib
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import tempfile
 
@@ -24,8 +25,19 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         image = Path(temporary) / 'esp.fat'
         subprocess.run(['mformat', '-i', image, '-C', '-F', '-S', '5', '-M', '4096',
-                        '-T', str(args.blocks), '-h', '1', '-s', '1', '-c', '1',
+                        '-T', str(args.blocks), '-h', '1', '-s', '1', '-c', '2',
                         '-H', str(args.first_lba), '-v', 'MACOS_ESP', '::'], check=True)
+        with image.open('rb') as volume:
+            boot = volume.read(4096)
+        bytes_per_sector = struct.unpack_from('<H', boot, 11)[0]
+        sectors_per_cluster = boot[13]
+        reserved_sectors = struct.unpack_from('<H', boot, 14)[0]
+        fat_count = boot[16]
+        total_sectors = struct.unpack_from('<I', boot, 32)[0]
+        fat_sectors = struct.unpack_from('<I', boot, 36)[0]
+        data_clusters = (total_sectors - reserved_sectors - fat_count * fat_sectors) // sectors_per_cluster
+        if bytes_per_sector != 4096 or sectors_per_cluster != 2 or data_clusters < 65525:
+            raise SystemExit(f'FAT32 geometry invalid: {bytes_per_sector=} {sectors_per_cluster=} {data_clusters=}')
         for directory in ('::/EFI', '::/EFI/DARWIN'):
             subprocess.run(['mmd', '-i', image, directory], check=True)
         name = '::/EFI/DARWIN/BOOT.BIN'
