@@ -4984,10 +4984,6 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (!setProperty("IOMFBYUVSupportKey", false) || !setProperty("IOMFBYUV420UnSupported", true) ||
             !setProperty("IOMFBYUVPackedUnSupported", true))
             break;
-        // QuartzCore (AppleDisplay::update_display_limits) defaults IOMFBSupportsICC to true when absent;
-        // neither NativeGopDisplay nor PianoDpu implements IOMFB per-layer ICC LUT/matrix hooks yet (upstream #292 / 01f0001).
-        if (!setProperty("IOMFBSupportsICC", false))
-            break;
         if (fMaxLayers == 2 && !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", true))
             break;
         setProperty("IOMFBUUID", fExternal ? pianodp::kFakeUuid : "4E474F50-4449-5350-0000-000000008750");
