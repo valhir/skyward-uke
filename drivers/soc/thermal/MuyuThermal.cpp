@@ -1102,7 +1102,18 @@ static void governorThread(void *context, wait_result_t)
             nextLoad = nextSample = nextPower = 0;
         }
         const int govMode = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
+        const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
+        const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
+        const uint32_t runPerfPct = (capPerfOvr >= 15 && capPerfOvr <= 95) ? uint32_t(capPerfOvr) : perfPct;
+        const uint32_t runPrimePct = (capPrimeOvr >= 15 && capPrimeOvr <= 95) ? uint32_t(capPrimeOvr) : primePct;
         const uint32_t effBasePct = (govMode == 1) ? (basePct ? basePct : 95u) : basePct;
+        // Pass max(effBasePct, runPerfPct, runPrimePct) to thermal.update() so SmoothThermalState's
+        // hardDec.cpuPct clamp does not silently pin dom1/dom2 at basePct (65%) when stage==0, band==0.
+        uint32_t thermalBasePct = effBasePct;
+        if (effBasePct) {
+            if (runPerfPct > thermalBasePct) thermalBasePct = runPerfPct;
+            if (runPrimePct > thermalBasePct) thermalBasePct = runPrimePct;
+        }
         if (__atomic_exchange_n(&gForceThermalSample, 0u, __ATOMIC_ACQ_REL) != 0)
             nextSample = 0;
         bool changed = first || dark != wasDark;
@@ -1113,7 +1124,7 @@ static void governorThread(void *context, wait_result_t)
                 tsens0 != nullptr, [tsens0](uint32_t off) { return tsens0[off / 4u]; },
                 tsens1 != nullptr, [tsens1](uint32_t off) { return tsens1[off / 4u]; },
                 tsens2 != nullptr, [tsens2](uint32_t off) { return tsens2[off / 4u]; });
-            const auto decision = thermal.update(sample, effBasePct);
+            const auto decision = thermal.update(sample, thermalBasePct);
             thermalDomainCaps = smoothThermal.update(sample, decision);
             trip = protection.update(nowMs, sample, decision.stage, smoothThermal.band);
             // A previously critical channel disappearing is not evidence of cooling.
@@ -1255,10 +1266,6 @@ static void governorThread(void *context, wait_result_t)
             }
         }
         muyu_thermal::CpuEpssTargets desired{};
-        const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
-        const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
-        const uint32_t runPerfPct = (capPerfOvr >= 15 && capPerfOvr <= 95) ? uint32_t(capPerfOvr) : perfPct;
-        const uint32_t runPrimePct = (capPrimeOvr >= 15 && capPrimeOvr <= 95) ? uint32_t(capPrimeOvr) : primePct;
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
             const uint32_t effPerf = (runPerfPct > 0u) ? runPerfPct : effBasePct;
             const uint32_t effPrime = (capPrimeOvr >= 15 && capPrimeOvr <= 95)
@@ -1462,6 +1469,7 @@ bool MuyuThermal::start(IOService *provider)
         if (value != 0 && (value < 15 || value > 95))
             return EINVAL;
         __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gForceLegacyReapply, 1u, __ATOMIC_RELEASE);
         signalChange();
         return 0;
