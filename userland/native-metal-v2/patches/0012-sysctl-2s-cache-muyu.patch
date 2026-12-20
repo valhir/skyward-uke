@@ -1,0 +1,58 @@
+From b566c50d9dbdb5f256818f51ff6e82dcf2cf141e Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Sun, 20 Dec 2026 14:49:31 +0800
+Subject: [PATCH 12/16] perf(objc): cache DPU UBWC scanout sysctl query for 2
+ seconds
+
+Ported from UniXNU/NativeMetal 2c77683 (PR #84, draft-C1), adapted for muyu patch 0006.
+Caches nm_v2_dpu_ubwc_scanout_mode() for 2s while preserving
+machdep.opd2404_dpu_ubwc_scanout priority and hw.opd2404_dpu_ubwc_scanout fallback.
+Does not use hw.unixnu_dpu_ubwc_scanout.
+---
+ .../NativeAdrenoMetalV2.mm                    | 23 +++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 23cfe99..e441bc3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2285,17 +2285,32 @@ static inline BOOL nm_v2_is_replayd_proc(void) {
+ }
+ 
+ static inline int nm_v2_dpu_ubwc_scanout_mode(void) {
+-    const char *dis = getenv("NM_DISABLE_UBWC_SCANOUT");
+-    if (dis && dis[0] != '\0' && dis[0] != '0') return 0;
++    static const BOOL sEnvDisabled = []() {
++        const char *dis = getenv("NM_DISABLE_UBWC_SCANOUT");
++        return (dis && dis[0] != '\0' && dis[0] != '0') ? YES : NO;
++    }();
++    if (sEnvDisabled) return 0;
++    // Cache sysctlbyname for 2s to avoid per-IOSurface-bind kernel traps while
++    // preserving patch 0006 machdep.opd2404_dpu_ubwc_scanout priority (fallback hw.).
++    static std::atomic<uint64_t> sLastCheckNs{0ULL};
++    static std::atomic<int> sCachedMode{0};
++    const uint64_t nowNs = nm_v2_uptime_ns();
++    const uint64_t prevNs = sLastCheckNs.load(std::memory_order_acquire);
++    if (prevNs != 0ULL && nowNs >= prevNs && (nowNs - prevNs) < 2000ULL * 1000ULL * 1000ULL) {
++        return sCachedMode.load(std::memory_order_relaxed);
++    }
+     int val = 0;
+     size_t len = sizeof(val);
+     if (sysctlbyname("machdep.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+         len = sizeof(val);
+         if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+-            return 0;
++            val = 0;
+         }
+     }
+-    return (val >= 0 && val <= 2) ? val : 0;
++    const int clamped = (val >= 0 && val <= 2) ? val : 0;
++    sCachedMode.store(clamped, std::memory_order_relaxed);
++    sLastCheckNs.store(nowNs ? nowNs : 1ULL, std::memory_order_release);
++    return clamped;
+ }
+ 
+ static bool nm_v2_trace_dpu_ios() {
+-- 
+2.50.1 (Apple Git-155)
+

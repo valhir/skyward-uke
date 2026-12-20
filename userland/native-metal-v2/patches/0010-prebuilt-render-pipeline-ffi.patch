@@ -1,0 +1,795 @@
+From d9bbb2dccda1817dd821a18242d3c8f8ae81219f Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Sun, 20 Dec 2026 14:49:31 +0800
+Subject: [PATCH 10/16] feat(metal-plan,ffi,objc): wire PrebuiltRenderPipeline
+ and _rustCachedPso
+
+Ported from UniXNU/NativeMetal 2c77683 (PR #84, draft-B1 + minimal FFI/ObjC wiring).
+Adds Arc<PrebuiltRenderPipeline>, compact PlannedRenderPipelineEntry::Cached(24 B)
+with inline_render_pipelines side arena, NmV2CachedRenderPipeline create/destroy FFI
+(wrapped in catch_unwind), 16 B zero-padding NmV2DrawBundle tail fields, and ObjC
+_rustCachedPso caching with _sdsEpoch/_binningSdsEpoch guards and slab retains.
+Excludes PR #85 0x1F UBWC sentinel, is_small_aliased_t63, and has_pending_ubwc_flag_inits.
+---
+ .../NativeAdrenoMetalV2.mm                    | 179 +++++++++++-----
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   9 +
+ rust/metal-plan/src/batch_builder.rs          | 191 ++++++++++++++++--
+ rust/native-metal-v2-ffi/src/lib.rs           | 143 ++++++++++++-
+ 4 files changed, 446 insertions(+), 76 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9c60ce2..23cfe99 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10681,6 +10681,8 @@ @interface NMV2RenderPipelineState : NMV2Object <MTLRenderPipelineState> {
+     BOOL _hasLinkageExt;
+     NmV2RenderPipelineExt2 _ext2;
+     BOOL _hasExt2;
++    NmV2CachedRenderPipeline *_rustCachedPso;
++    uint64_t _rustCachedPsoEpoch;
+     NmV2FsPrefetchDesc _fsPrefetch;
+     int32_t _vsConstsUboIdx;
+     uint32_t _vsConstantDataOffset;
+@@ -21269,6 +21271,10 @@ - (void)dealloc {
+     }
+     _vsShaderSlab = nil;
+     _fsShaderSlab = nil;
++    if (_rustCachedPso) {
++        nm_v2_cached_render_pipeline_destroy(_rustCachedPso);
++        _rustCachedPso = nullptr;
++    }
+     _binningVsShaderSlab = nil;
+     _binningSdsSlab = nil;
+ }
+@@ -33435,65 +33441,80 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+     BOOL needDepthBias = _depthBiasDirty;
+     if (_pipelineStateDirty) {
+-        pipeDesc = _pipeline->_descTemplate;
+-        pipeDesc.cull_mode = _cullMode;
+-        pipeDesc.front_facing_cw = _frontFacingCw;
+         if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
+         if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
+-        const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
+-        const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
++        NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
++        const uint64_t curSdsEpoch =
++            sdsDevSt != nil ? sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire) : 0ULL;
++        const BOOL cachedPsoValid =
++            (_pipeline->_rustCachedPso != nullptr) &&
++            (_pipeline->_sdsSlab == nil ||
++             (sdsDevSt != nil && _pipeline->_rustCachedPsoEpoch == curSdsEpoch)) &&
++            (_pipeline->_binningSdsSlab == nil ||
++             (sdsDevSt != nil && _pipeline->_binningSdsEpoch == curSdsEpoch));
+         bnd.flags |= NM_V2_DRAW_BUNDLE_BIND_PIPELINE;
+         bnd.fill_mode = _fillMode;
+-        bnd.pipe_desc = &pipeDesc;
+-        bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
+-        bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
+-        bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
+-        bnd.vs_pvt_id = vsPvt.token_id;
+-        bnd.vs_pvt_gen = vsPvt.token_generation;
+-        bnd.vs_pvt_kind = vsPvt.token_kind;
+-        bnd.vs_pvt_flags = vsPvt.token_flags;
+-        bnd.fs_pvt_id = fsPvt.token_id;
+-        bnd.fs_pvt_gen = fsPvt.token_generation;
+-        bnd.fs_pvt_kind = fsPvt.token_kind;
+-        bnd.fs_pvt_flags = fsPvt.token_flags;
+-        if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
+-            NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
+-            const uint64_t curSdsEpoch =
+-                sdsDevSt != nil ? sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire) : 0ULL;
+-            const BOOL hasBinningOverride =
+-                (sdsDevSt != nil &&
+-                 _pipeline->_binningSdsSlab && _pipeline->_binningSdsVa != 0ULL &&
+-                 _pipeline->_binningSdsDwords > 0u &&
+-                 _pipeline->_binningSdsEpoch == curSdsEpoch);
+-            if (sdsDevSt != nil && _pipeline->_sdsEpoch == curSdsEpoch) {
+-                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+-                bnd.sds_va = _pipeline->_sdsVa;
+-                bnd.sds_dwords = _pipeline->_sdsDwords;
+-                bnd.bin_sds_dwords = hasBinningOverride ? 0u : _pipeline->_binSdsDwords;
+-                bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+-                bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+-                bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+-                bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
+-            }
+-            if (hasBinningOverride) {
+-                nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
+-                if (_pipeline->_binningVsShaderSlab) {
+-                    nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
+-                }
+-                bnd.binning_sds_va = _pipeline->_binningSdsVa;
+-                bnd.binning_sds_dwords = _pipeline->_binningSdsDwords;
+-                bnd.binning_vs_dp_offset = _pipeline->_binningVsDpOffset;
+-                bnd.binning_vs_dp_dwords = _pipeline->_binningVsDpDwords;
+-                bnd.binning_vfd_attr_count = _pipeline->_binningVfdAttrCount;
+-                bnd.binning_vfd_dst_regid = _pipeline->_binningVfdDstRegid;
+-                bnd.binning_vs_id = _pipeline->_binningVsRes.token_id;
+-                bnd.binning_vs_gen = _pipeline->_binningVsRes.token_generation;
+-                bnd.binning_vs_kind = _pipeline->_binningVsRes.token_kind;
+-                bnd.binning_vs_flags = _pipeline->_binningVsRes.token_flags;
+-                bnd.binning_sds_bo_id = _pipeline->_binningSdsSlab->_res.token_id;
+-                bnd.binning_sds_bo_gen = _pipeline->_binningSdsSlab->_res.token_generation;
+-                bnd.binning_sds_bo_kind = _pipeline->_binningSdsSlab->_res.token_kind;
+-                bnd.binning_sds_bo_flags = _pipeline->_binningSdsSlab->_res.token_flags;
++        if (__builtin_expect(cachedPsoValid, 1)) {
++            if (_pipeline->_sdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
++            if (_pipeline->_binningSdsSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
++            if (_pipeline->_binningVsShaderSlab) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
++            bnd.cached_pso = _pipeline->_rustCachedPso;
++            bnd.cached_cull_mode = _cullMode;
++            bnd.cached_front_facing_cw = _frontFacingCw;
++        } else {
++            pipeDesc = _pipeline->_descTemplate;
++            pipeDesc.cull_mode = _cullMode;
++            pipeDesc.front_facing_cw = _frontFacingCw;
++            const NmV2ResourceInfo vsPvt = _pipeline->_vsPvtMemBO ? _pipeline->_vsPvtMemBO->_res : NmV2ResourceInfo{};
++            const NmV2ResourceInfo fsPvt = _pipeline->_fsPvtMemBO ? _pipeline->_fsPvtMemBO->_res : NmV2ResourceInfo{};
++            bnd.pipe_desc = &pipeDesc;
++            bnd.mrt_ext = _pipeline->_hasMrtExt ? &_pipeline->_mrtExt : nullptr;
++            bnd.linkage_ext = _pipeline->_hasLinkageExt ? &_pipeline->_linkageExt : nullptr;
++            bnd.ext2 = _pipeline->_hasExt2 ? &_pipeline->_ext2 : nullptr;
++            bnd.vs_pvt_id = vsPvt.token_id;
++            bnd.vs_pvt_gen = vsPvt.token_generation;
++            bnd.vs_pvt_kind = vsPvt.token_kind;
++            bnd.vs_pvt_flags = vsPvt.token_flags;
++            bnd.fs_pvt_id = fsPvt.token_id;
++            bnd.fs_pvt_gen = fsPvt.token_generation;
++            bnd.fs_pvt_kind = fsPvt.token_kind;
++            bnd.fs_pvt_flags = fsPvt.token_flags;
++            if (_pipeline->_sdsSlab && _pipeline->_sdsVa != 0ULL && _pipeline->_sdsDwords > 0u) {
++                const BOOL hasBinningOverride =
++                    (sdsDevSt != nil &&
++                     _pipeline->_binningSdsSlab && _pipeline->_binningSdsVa != 0ULL &&
++                     _pipeline->_binningSdsDwords > 0u &&
++                     _pipeline->_binningSdsEpoch == curSdsEpoch);
++                if (sdsDevSt != nil && _pipeline->_sdsEpoch == curSdsEpoch) {
++                    nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
++                    bnd.sds_va = _pipeline->_sdsVa;
++                    bnd.sds_dwords = _pipeline->_sdsDwords;
++                    bnd.bin_sds_dwords = hasBinningOverride ? 0u : _pipeline->_binSdsDwords;
++                    bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
++                    bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
++                    bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
++                    bnd.sds_bo_flags = _pipeline->_sdsSlab->_res.token_flags;
++                }
++                if (hasBinningOverride) {
++                    nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningSdsSlab);
++                    if (_pipeline->_binningVsShaderSlab) {
++                        nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_binningVsShaderSlab);
++                    }
++                    bnd.binning_sds_va = _pipeline->_binningSdsVa;
++                    bnd.binning_sds_dwords = _pipeline->_binningSdsDwords;
++                    bnd.binning_vs_dp_offset = _pipeline->_binningVsDpOffset;
++                    bnd.binning_vs_dp_dwords = _pipeline->_binningVsDpDwords;
++                    bnd.binning_vfd_attr_count = _pipeline->_binningVfdAttrCount;
++                    bnd.binning_vfd_dst_regid = _pipeline->_binningVfdDstRegid;
++                    bnd.binning_vs_id = _pipeline->_binningVsRes.token_id;
++                    bnd.binning_vs_gen = _pipeline->_binningVsRes.token_generation;
++                    bnd.binning_vs_kind = _pipeline->_binningVsRes.token_kind;
++                    bnd.binning_vs_flags = _pipeline->_binningVsRes.token_flags;
++                    bnd.binning_sds_bo_id = _pipeline->_binningSdsSlab->_res.token_id;
++                    bnd.binning_sds_bo_gen = _pipeline->_binningSdsSlab->_res.token_generation;
++                    bnd.binning_sds_bo_kind = _pipeline->_binningSdsSlab->_res.token_kind;
++                    bnd.binning_sds_bo_flags = _pipeline->_binningSdsSlab->_res.token_flags;
++                }
+             }
+         }
+         if (_pipeline->_fsPrefetch.count > 0 || _pipeline->_fsPrefetch.end_of_quad != 0) {
+@@ -43605,6 +43626,54 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+             pso->_sdsEpoch = sdsSlab->_epoch;
+         }
+     }
++    // Pre-build immutable Rust PSO handle once at creation so draws bind via 24B Arc clone.
++    if (pso->_vsRes.token_id != 0 && pso->_fsRes.token_id != 0) {
++        NmV2DrawBundle tplBnd{};
++        const NmV2ResourceInfo vsPvt = pso->_vsPvtMemBO ? pso->_vsPvtMemBO->_res : NmV2ResourceInfo{};
++        const NmV2ResourceInfo fsPvt = pso->_fsPvtMemBO ? pso->_fsPvtMemBO->_res : NmV2ResourceInfo{};
++        tplBnd.pipe_desc = &pso->_descTemplate;
++        tplBnd.mrt_ext = pso->_hasMrtExt ? &pso->_mrtExt : nullptr;
++        tplBnd.linkage_ext = pso->_hasLinkageExt ? &pso->_linkageExt : nullptr;
++        tplBnd.ext2 = pso->_hasExt2 ? &pso->_ext2 : nullptr;
++        tplBnd.vs_pvt_id = vsPvt.token_id;
++        tplBnd.vs_pvt_gen = vsPvt.token_generation;
++        tplBnd.vs_pvt_kind = vsPvt.token_kind;
++        tplBnd.vs_pvt_flags = vsPvt.token_flags;
++        tplBnd.fs_pvt_id = fsPvt.token_id;
++        tplBnd.fs_pvt_gen = fsPvt.token_generation;
++        tplBnd.fs_pvt_kind = fsPvt.token_kind;
++        tplBnd.fs_pvt_flags = fsPvt.token_flags;
++        const BOOL hasBinOverride =
++            (pso->_binningSdsSlab && pso->_binningSdsVa != 0ULL && pso->_binningSdsDwords > 0u &&
++             (!pso->_sdsSlab || pso->_binningSdsEpoch == pso->_sdsEpoch));
++        if (pso->_sdsSlab && pso->_sdsVa != 0ULL && pso->_sdsDwords > 0u) {
++            tplBnd.sds_va = pso->_sdsVa;
++            tplBnd.sds_dwords = pso->_sdsDwords;
++            tplBnd.bin_sds_dwords = hasBinOverride ? 0u : pso->_binSdsDwords;
++            tplBnd.sds_bo_id = pso->_sdsSlab->_res.token_id;
++            tplBnd.sds_bo_gen = pso->_sdsSlab->_res.token_generation;
++            tplBnd.sds_bo_kind = pso->_sdsSlab->_res.token_kind;
++            tplBnd.sds_bo_flags = pso->_sdsSlab->_res.token_flags;
++        }
++        if (hasBinOverride) {
++            tplBnd.binning_sds_va = pso->_binningSdsVa;
++            tplBnd.binning_sds_dwords = pso->_binningSdsDwords;
++            tplBnd.binning_vs_dp_offset = pso->_binningVsDpOffset;
++            tplBnd.binning_vs_dp_dwords = pso->_binningVsDpDwords;
++            tplBnd.binning_vfd_attr_count = pso->_binningVfdAttrCount;
++            tplBnd.binning_vfd_dst_regid = pso->_binningVfdDstRegid;
++            tplBnd.binning_vs_id = pso->_binningVsRes.token_id;
++            tplBnd.binning_vs_gen = pso->_binningVsRes.token_generation;
++            tplBnd.binning_vs_kind = pso->_binningVsRes.token_kind;
++            tplBnd.binning_vs_flags = pso->_binningVsRes.token_flags;
++            tplBnd.binning_sds_bo_id = pso->_binningSdsSlab->_res.token_id;
++            tplBnd.binning_sds_bo_gen = pso->_binningSdsSlab->_res.token_generation;
++            tplBnd.binning_sds_bo_kind = pso->_binningSdsSlab->_res.token_kind;
++            tplBnd.binning_sds_bo_flags = pso->_binningSdsSlab->_res.token_flags;
++        }
++        pso->_rustCachedPso = nm_v2_cached_render_pipeline_create(&tplBnd);
++        pso->_rustCachedPsoEpoch = pso->_sdsSlab ? pso->_sdsEpoch : (hasBinOverride ? pso->_binningSdsEpoch : 0ULL);
++    }
+     return nm_v2_publish_pipeline(st, cacheKey, pso);
+ }
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 1986572..a5cb12e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -859,6 +859,8 @@ typedef struct NmV2BindlessBundleSlot {
+     const uint8_t *ref_is_write;
+ } NmV2BindlessBundleSlot;
+ 
++typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;
++
+ typedef struct NmV2DrawBundle {
+     uint32_t flags;
+     uint32_t fill_mode;
+@@ -976,8 +978,15 @@ typedef struct NmV2DrawBundle {
+     const NmV2ShaderUboBinding *extra_ubos;
+     uint32_t extra_ubo_count;
+     uint32_t _pad_extra_ubos;
++    /* Optional pre-built immutable Rust PSO handle (16 B, zero implicit padding). */
++    const NmV2CachedRenderPipeline *cached_pso;
++    uint32_t cached_cull_mode;
++    uint32_t cached_front_facing_cw;
+ } NmV2DrawBundle;
+ 
++NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
++void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso);
++
+ int32_t nm_v2_batch_patch_shader_ubos(NmV2CommandBatch *batch,
+                                       const NmV2ShaderUboPatch *patches,
+                                       uint32_t patch_count);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 062a194..f88c7fb 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -3,7 +3,7 @@
+ //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
+ 
+ use std::collections::{BTreeMap, VecDeque};
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
+ #[inline]
+ fn disable_indirect_clean_only() -> bool {
+@@ -197,6 +197,22 @@ fn check_bindless_slice(slot: u32, offset: u64, slice_bytes: u64) -> Result<(),
+     Ok(())
+ }
+ 
++/// Immutable pre-built render pipeline shared via `Arc` across draws and command buffers.
++/// Eliminates per-draw pipeline descriptor validation and ~720-byte struct copies on PSO binds.
++#[derive(Debug)]
++pub struct PrebuiltRenderPipeline {
++    pub pso: RenderPipelineState,
++    pub mrt_ext: Option<RenderPipelineMrtExt>,
++    pub linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
++    pub ext2: Option<NmRenderPipelineExt2Payload>,
++    pub binning_ext: Option<NmRenderPipelineBinningExtPayload>,
++    pub ext2_bos: Vec<NmResourceToken>,
++    pub sds_va: u64,
++    pub sds_dwords: u32,
++    pub bin_sds_dwords: u32,
++    pub sds_bo: Option<NmResourceToken>,
++}
++
+ /// Render-pipeline bind payload, kept out of line so `PlannedOp` stays small and `Copy`.
+ #[derive(Debug, Clone, Copy)]
+ struct PlannedRenderPipeline {
+@@ -213,6 +229,19 @@ struct PlannedRenderPipeline {
+     sds_bo: Option<NmResourceToken>,
+ }
+ 
++/// Compact 24-byte arena entry: fast `Cached` path clones only an `Arc` + 3 dynamic scalars,
++/// and `Inline` indexes `PlanArenas::inline_render_pipelines` with zero heap allocations.
++#[derive(Debug)]
++enum PlannedRenderPipelineEntry {
++    Inline(u32),
++    Cached {
++        prebuilt: Arc<PrebuiltRenderPipeline>,
++        cull_mode: u32,
++        front_facing_cw: bool,
++        fill_mode: u32,
++    },
++}
++
+ /// Compute-pipeline bind payload, kept out of line for the same reason.
+ #[derive(Debug, Clone, Copy)]
+ struct PlannedComputePipeline {
+@@ -234,7 +263,8 @@ struct PlanArenas {
+     pass_descs: Vec<RenderPassDescriptor>,
+     /// Color-attachment vectors of reset pass descriptors, reused by `begin_render_pass_from_parts`.
+     spare_color_vecs: Vec<Vec<RenderPassAttachment>>,
+-    render_pipelines: Vec<PlannedRenderPipeline>,
++    render_pipelines: Vec<PlannedRenderPipelineEntry>,
++    inline_render_pipelines: Vec<PlannedRenderPipeline>,
+     compute_pipelines: Vec<PlannedComputePipeline>,
+     viewports: Vec<(ViewportRect, ScissorRect, u32, u32)>,
+     vb_bindings: Vec<VertexBufferBindingSpec>,
+@@ -253,6 +283,7 @@ struct PlanArenas {
+ struct ArenaMark {
+     pass_descs: usize,
+     render_pipelines: usize,
++    inline_render_pipelines: usize,
+     compute_pipelines: usize,
+     viewports: usize,
+     vb_bindings: usize,
+@@ -282,6 +313,7 @@ impl PlanArenas {
+         ArenaMark {
+             pass_descs: self.pass_descs.len(),
+             render_pipelines: self.render_pipelines.len(),
++            inline_render_pipelines: self.inline_render_pipelines.len(),
+             compute_pipelines: self.compute_pipelines.len(),
+             viewports: self.viewports.len(),
+             vb_bindings: self.vb_bindings.len(),
+@@ -296,6 +328,7 @@ impl PlanArenas {
+     fn truncate_to(&mut self, m: ArenaMark) {
+         self.pass_descs.truncate(m.pass_descs);
+         self.render_pipelines.truncate(m.render_pipelines);
++        self.inline_render_pipelines.truncate(m.inline_render_pipelines);
+         self.compute_pipelines.truncate(m.compute_pipelines);
+         self.viewports.truncate(m.viewports);
+         self.vb_bindings.truncate(m.vb_bindings);
+@@ -315,6 +348,7 @@ impl PlanArenas {
+         }
+         clear_and_cap(&mut self.pass_descs);
+         clear_and_cap(&mut self.render_pipelines);
++        clear_and_cap(&mut self.inline_render_pipelines);
+         clear_and_cap(&mut self.compute_pipelines);
+         clear_and_cap(&mut self.viewports);
+         clear_and_cap(&mut self.vb_bindings);
+@@ -958,6 +992,7 @@ impl CommandPlan {
+         };
+         check_u32(mark.pass_descs, other.arenas.pass_descs.len())?;
+         check_u32(mark.render_pipelines, other.arenas.render_pipelines.len())?;
++        check_u32(mark.inline_render_pipelines, other.arenas.inline_render_pipelines.len())?;
+         check_u32(mark.compute_pipelines, other.arenas.compute_pipelines.len())?;
+         check_u32(mark.viewports, other.arenas.viewports.len())?;
+         check_u32(mark.vb_bindings, other.arenas.vb_bindings.len())?;
+@@ -995,9 +1030,16 @@ impl CommandPlan {
+ 
+         // Merge side arenas using bulk slice copies (`memcpy`) for all `Copy` arenas.
+         self.arenas.pass_descs.extend(other.arenas.pass_descs.drain(..));
++        self.arenas.inline_render_pipelines.reserve(other.arenas.inline_render_pipelines.len());
++        for mut inner in other.arenas.inline_render_pipelines.drain(..) {
++            inner.ext2_bos = shift_range(inner.ext2_bos, mark.tokens);
++            self.arenas.inline_render_pipelines.push(inner);
++        }
+         self.arenas.render_pipelines.reserve(other.arenas.render_pipelines.len());
+         for mut rp in other.arenas.render_pipelines.drain(..) {
+-            rp.ext2_bos = shift_range(rp.ext2_bos, mark.tokens);
++            if let PlannedRenderPipelineEntry::Inline(ref mut idx) = rp {
++                *idx += mark.inline_render_pipelines as u32;
++            }
+             self.arenas.render_pipelines.push(rp);
+         }
+         self.arenas
+@@ -1824,8 +1866,8 @@ impl CommandPlan {
+             }
+         }
+         let ext2_bos = push_range(&mut self.arenas.tokens, ext2_bos);
+-        let pipeline = self.arenas.render_pipelines.len() as u32;
+-        self.arenas.render_pipelines.push(PlannedRenderPipeline {
++        let inline_idx = self.arenas.inline_render_pipelines.len() as u32;
++        self.arenas.inline_render_pipelines.push(PlannedRenderPipeline {
+             pso,
+             mrt_ext,
+             linkage_ext,
+@@ -1838,6 +1880,43 @@ impl CommandPlan {
+             bin_sds_dwords,
+             sds_bo,
+         });
++        let pipeline = self.arenas.render_pipelines.len() as u32;
++        self.arenas.render_pipelines.push(PlannedRenderPipelineEntry::Inline(inline_idx));
++        self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
++        Ok(())
++    }
++
++    /// Fast-path bind of a pre-validated immutable `PrebuiltRenderPipeline` (`Arc` clone, 24 B entry).
++    #[inline]
++    pub fn bind_cached_render_pipeline(
++        &mut self,
++        prebuilt: &Arc<PrebuiltRenderPipeline>,
++        cull_mode: u32,
++        front_facing_cw: bool,
++        fill_mode: u32,
++    ) -> Result<(), PlanError> {
++        if self.active_pass_id == 0 {
++            return Err(PlanError::PassNotOpen);
++        }
++        self.explicit_leases.add(prebuilt.pso.vs_shader, ACCESS_EXEC);
++        self.explicit_leases.add(prebuilt.pso.fs_shader, ACCESS_EXEC);
++        for &tok in &prebuilt.ext2_bos {
++            if tok.id != 0 {
++                self.explicit_leases.add(tok, ACCESS_READ | ACCESS_WRITE);
++            }
++        }
++        if let Some(tok) = prebuilt.sds_bo {
++            if tok.id != 0 {
++                self.explicit_leases.add(tok, ACCESS_READ);
++            }
++        }
++        let pipeline = self.arenas.render_pipelines.len() as u32;
++        self.arenas.render_pipelines.push(PlannedRenderPipelineEntry::Cached {
++            prebuilt: Arc::clone(prebuilt),
++            cull_mode,
++            front_facing_cw,
++            fill_mode,
++        });
+         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
+         Ok(())
+     }
+@@ -4297,8 +4376,13 @@ impl CommandPlan {
+                         }
+                     }
+                     PlannedOp::BindRenderPipeline { pipeline } if scan_pid != 0 => {
+-                        let pso = &arenas.render_pipelines[*pipeline as usize].pso;
+-                        if ((pso.fs_flags >> 8) & 0xFF) != 0 {
++                        let fs_flags = match &arenas.render_pipelines[*pipeline as usize] {
++                            PlannedRenderPipelineEntry::Inline(idx) => {
++                                arenas.inline_render_pipelines[*idx as usize].pso.fs_flags
++                            }
++                            PlannedRenderPipelineEntry::Cached { prebuilt, .. } => prebuilt.pso.fs_flags,
++                        };
++                        if ((fs_flags >> 8) & 0xFF) != 0 {
+                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_FB_FETCH_BARRIER);
+                         }
+                     }
+@@ -6285,7 +6369,7 @@ impl CommandPlan {
+                     }
+                 }
+                 PlannedOp::BindRenderPipeline { pipeline } => {
+-                    let PlannedRenderPipeline {
++                    let (
+                         pso,
+                         mrt_ext,
+                         linkage_ext,
+@@ -6293,12 +6377,49 @@ impl CommandPlan {
+                         binning_ext,
+                         ext2_bos,
+                         fill_mode,
++                        dyn_cull_override,
+                         sds_va,
+                         sds_dwords,
+                         bin_sds_dwords,
+                         sds_bo,
+-                    } = arenas.render_pipelines[pipeline as usize];
+-                    let ext2_bos = ext2_bos.of(&arenas.tokens);
++                    ) = match &arenas.render_pipelines[pipeline as usize] {
++                        PlannedRenderPipelineEntry::Inline(idx) => {
++                            let rp = &arenas.inline_render_pipelines[*idx as usize];
++                            (
++                                &rp.pso,
++                                rp.mrt_ext.as_ref(),
++                                rp.linkage_ext.as_ref(),
++                                rp.ext2.as_ref(),
++                                rp.binning_ext.as_ref(),
++                                rp.ext2_bos.of(&arenas.tokens),
++                                rp.fill_mode,
++                                None,
++                                rp.sds_va,
++                                rp.sds_dwords,
++                                rp.bin_sds_dwords,
++                                rp.sds_bo,
++                            )
++                        }
++                        PlannedRenderPipelineEntry::Cached {
++                            prebuilt,
++                            cull_mode,
++                            front_facing_cw,
++                            fill_mode,
++                        } => (
++                            &prebuilt.pso,
++                            prebuilt.mrt_ext.as_ref(),
++                            prebuilt.linkage_ext.as_ref(),
++                            prebuilt.ext2.as_ref(),
++                            prebuilt.binning_ext.as_ref(),
++                            prebuilt.ext2_bos.as_slice(),
++                            *fill_mode,
++                            Some((*cull_mode, *front_facing_cw)),
++                            prebuilt.sds_va,
++                            prebuilt.sds_dwords,
++                            prebuilt.bin_sds_dwords,
++                            prebuilt.sds_bo,
++                        ),
++                    };
+                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+                     let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
+                     let vs_desc = resources[vs_idx as usize];
+@@ -6337,6 +6458,10 @@ impl CommandPlan {
+                         }
+                     }
+                     let mut pl = pso.to_payload(vs_va, fs_va);
++                    if let Some((cm, ffcw)) = dyn_cull_override {
++                        pl.cull_mode = cm;
++                        pl.front_facing_cw = u32::from(ffcw);
++                    }
+                     pl.fill_mode = fill_mode;
+                     while payload.len() % 8 != 0 {
+                         payload.push(0);
+@@ -6391,10 +6516,17 @@ impl CommandPlan {
+                         pay_len += ext_raw.len() as u32;
+                     }
+                     if linkage_ext.is_some() || ext2.is_some() || binning_ext.is_some() {
+-                        let link_pl = linkage_ext.unwrap_or_default();
++                        let link_default;
++                        let link_ptr: *const NmRenderPipelineLinkageExtPayload = match linkage_ext {
++                            Some(lp) => lp as *const _,
++                            None => {
++                                link_default = NmRenderPipelineLinkageExtPayload::default();
++                                &link_default as *const _
++                            }
++                        };
+                         let link_raw = unsafe {
+                             core::slice::from_raw_parts(
+-                                (&link_pl as *const NmRenderPipelineLinkageExtPayload).cast::<u8>(),
++                                link_ptr.cast::<u8>(),
+                                 core::mem::size_of::<NmRenderPipelineLinkageExtPayload>(),
+                             )
+                         };
+@@ -6402,10 +6534,17 @@ impl CommandPlan {
+                         pay_len += link_raw.len() as u32;
+                     }
+                     if ext2.is_some() || binning_ext.is_some() {
+-                        let ext2_pl = ext2.unwrap_or_default();
++                        let ext2_default;
++                        let ext2_ptr: *const NmRenderPipelineExt2Payload = match ext2 {
++                            Some(ep) => ep as *const _,
++                            None => {
++                                ext2_default = NmRenderPipelineExt2Payload::default();
++                                &ext2_default as *const _
++                            }
++                        };
+                         let ext2_raw = unsafe {
+                             core::slice::from_raw_parts(
+-                                (&ext2_pl as *const NmRenderPipelineExt2Payload).cast::<u8>(),
++                                ext2_ptr.cast::<u8>(),
+                                 core::mem::size_of::<NmRenderPipelineExt2Payload>(),
+                             )
+                         };
+@@ -6415,7 +6554,7 @@ impl CommandPlan {
+                     if let Some(bin_pl) = binning_ext {
+                         let bin_raw = unsafe {
+                             core::slice::from_raw_parts(
+-                                (&bin_pl as *const NmRenderPipelineBinningExtPayload).cast::<u8>(),
++                                (bin_pl as *const NmRenderPipelineBinningExtPayload).cast::<u8>(),
+                                 core::mem::size_of::<NmRenderPipelineBinningExtPayload>(),
+                             )
+                         };
+@@ -10483,12 +10622,26 @@ fn estimate_fused_gmem_ib_budget(
+     let mut account_op = |op: &PlannedOp, in_first_span: bool| {
+         match op {
+             PlannedOp::BindRenderPipeline { pipeline } => {
+-                let rp = &arenas.render_pipelines[*pipeline as usize];
++                let (vs_id, fs_id, ext2_bos) = match &arenas.render_pipelines[*pipeline as usize] {
++                    PlannedRenderPipelineEntry::Inline(idx) => {
++                        let rp = &arenas.inline_render_pipelines[*idx as usize];
++                        (
++                            rp.pso.vs_shader.id,
++                            rp.pso.fs_shader.id,
++                            rp.ext2_bos.of(&arenas.tokens),
++                        )
++                    }
++                    PlannedRenderPipelineEntry::Cached { prebuilt, .. } => (
++                        prebuilt.pso.vs_shader.id,
++                        prebuilt.pso.fs_shader.id,
++                        prebuilt.ext2_bos.as_slice(),
++                    ),
++                };
+                 body_words = body_words.saturating_add(380);
+-                bos.insert(rp.pso.vs_shader.id);
+-                bos.insert(rp.pso.fs_shader.id);
++                bos.insert(vs_id);
++                bos.insert(fs_id);
+                 relocs = relocs.saturating_add(2);
+-                for tok in rp.ext2_bos.of(&arenas.tokens) {
++                for tok in ext2_bos {
+                     if tok.id != 0 {
+                         bos.insert(tok.id);
+                         relocs = relocs.saturating_add(1);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 8573a8a..a3d04e4 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -8510,6 +8510,11 @@ pub struct NmV2BindlessBundleSlot {
+     pub ref_is_write: *const u8,
+ }
+ 
++/// Opaque handle wrapping an immutable `Arc<PrebuiltRenderPipeline>`.
++pub struct NmV2CachedRenderPipeline {
++    inner: Arc<metal_plan::PrebuiltRenderPipeline>,
++}
++
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy)]
+ pub struct NmV2DrawBundle {
+@@ -8640,6 +8645,118 @@ pub struct NmV2DrawBundle {
+     pub extra_ubos: *const NmV2ShaderUboBinding,
+     pub extra_ubo_count: u32,
+     pub _pad_extra_ubos: u32,
++    // Optional pre-built immutable Rust PSO handle (eliminates per-draw build_render_pipeline_args).
++    pub cached_pso: *const NmV2CachedRenderPipeline,
++    pub cached_cull_mode: u32,
++    pub cached_front_facing_cw: u32,
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_cached_render_pipeline_create(
++    template_bnd: *const NmV2DrawBundle,
++) -> *mut NmV2CachedRenderPipeline {
++    catch_unwind(AssertUnwindSafe(|| {
++        if template_bnd.is_null() {
++            return core::ptr::null_mut();
++        }
++        let bnd = unsafe { &*template_bnd };
++        let Ok((pso, mrt_ext, linkage_ext, ext2, mut ext2_bos)) = build_render_pipeline_args(
++            bnd.pipe_desc,
++            bnd.mrt_ext,
++            bnd.linkage_ext,
++            bnd.ext2,
++            bnd.vs_pvt_id,
++            bnd.vs_pvt_gen,
++            bnd.vs_pvt_kind,
++            bnd.vs_pvt_flags,
++            bnd.fs_pvt_id,
++            bnd.fs_pvt_gen,
++            bnd.fs_pvt_kind,
++            bnd.fs_pvt_flags,
++        ) else {
++            return core::ptr::null_mut();
++        };
++        if (bnd.sds_va != 0 || bnd.sds_dwords != 0)
++            && (bnd.sds_va == 0
++                || (bnd.sds_va & 0xF) != 0
++                || bnd.sds_dwords == 0
++                || bnd.sds_dwords > 0xFFFF)
++        {
++            return core::ptr::null_mut();
++        }
++        if bnd.bin_sds_dwords > 0xFFFF || (bnd.bin_sds_dwords != 0 && bnd.sds_va == 0) {
++            return core::ptr::null_mut();
++        }
++        let sds_bo = if bnd.sds_bo_id != 0 {
++            Some(token_from_raw(
++                bnd.sds_bo_id,
++                bnd.sds_bo_gen,
++                bnd.sds_bo_kind,
++                bnd.sds_bo_flags,
++            ))
++        } else {
++            None
++        };
++        let binning_ext = if bnd.binning_sds_va != 0 && bnd.binning_sds_dwords > 0 {
++            if bnd.binning_vs_id != 0 {
++                ext2_bos.push(token_from_raw(
++                    bnd.binning_vs_id,
++                    bnd.binning_vs_gen,
++                    bnd.binning_vs_kind,
++                    bnd.binning_vs_flags,
++                ));
++            }
++            if bnd.binning_sds_bo_id != 0 && bnd.binning_sds_bo_id != bnd.sds_bo_id {
++                ext2_bos.push(token_from_raw(
++                    bnd.binning_sds_bo_id,
++                    bnd.binning_sds_bo_gen,
++                    bnd.binning_sds_bo_kind,
++                    bnd.binning_sds_bo_flags,
++                ));
++            }
++            let mut vfd_dst = [0x00FCu16; 16];
++            let cnt = (bnd.binning_vfd_attr_count as usize).min(16);
++            if cnt > 0 && !bnd.binning_vfd_dst_regid.is_null() {
++                let s = unsafe { core::slice::from_raw_parts(bnd.binning_vfd_dst_regid, cnt) };
++                vfd_dst[..cnt].copy_from_slice(s);
++            }
++            Some(native_metal_schema::NmRenderPipelineBinningExtPayload {
++                binning_sds_va: bnd.binning_sds_va,
++                binning_sds_dwords: bnd.binning_sds_dwords,
++                binning_vs_dp_offset: bnd.binning_vs_dp_offset,
++                binning_vs_dp_dwords: bnd.binning_vs_dp_dwords,
++                binning_vfd_attr_count: cnt as u32,
++                binning_vfd_dst_regid: vfd_dst,
++            })
++        } else {
++            None
++        };
++        let prebuilt = Arc::new(metal_plan::PrebuiltRenderPipeline {
++            pso,
++            mrt_ext,
++            linkage_ext,
++            ext2,
++            binning_ext,
++            ext2_bos: ext2_bos.as_slice().to_vec(),
++            sds_va: bnd.sds_va,
++            sds_dwords: bnd.sds_dwords,
++            bin_sds_dwords: bnd.bin_sds_dwords,
++            sds_bo,
++        });
++        Box::into_raw(Box::new(NmV2CachedRenderPipeline { inner: prebuilt }))
++    }))
++    .unwrap_or(core::ptr::null_mut())
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_cached_render_pipeline_destroy(pso: *mut NmV2CachedRenderPipeline) {
++    let _ = catch_unwind(AssertUnwindSafe(|| {
++        if !pso.is_null() {
++            unsafe {
++                drop(Box::from_raw(pso));
++            }
++        }
++    }));
+ }
+ 
+ /// Bindless table references passed across the FFI as parallel arrays (validated, borrowed for
+@@ -9170,7 +9287,15 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+         }
+ 
+         // Pre-validate & unpack all optional sections BEFORE acquiring `b.plan` lock.
+-        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 {
++        let cached_pso_ref = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && !bnd.cached_pso.is_null() {
++            if bnd.cached_cull_mode > 2 {
++                return NM_V2_ERR_INVALID_ARG;
++            }
++            Some(unsafe { &*bnd.cached_pso })
++        } else {
++            None
++        };
++        let pipe_args = if (f & NM_V2_DRAW_BUNDLE_BIND_PIPELINE) != 0 && cached_pso_ref.is_none() {
+             match build_render_pipeline_args(
+                 bnd.pipe_desc,
+                 bnd.mrt_ext,
+@@ -9378,7 +9503,18 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+         };
+ 
+         let tx_res: Result<(), i32> = p.run_transactional(|p| {
+-            if let Some((pso, ext, link, ext2_opt, mut ext2_bos)) = pipe_args {
++            if let Some(cached) = cached_pso_ref {
++                if p.bind_cached_render_pipeline(
++                    &cached.inner,
++                    bnd.cached_cull_mode,
++                    bnd.cached_front_facing_cw != 0,
++                    bnd.fill_mode,
++                )
++                .is_err()
++                {
++                    return Err(NM_V2_ERR_PLAN);
++                }
++            } else if let Some((pso, ext, link, ext2_opt, mut ext2_bos)) = pipe_args {
+                 let sds_bo = if bnd.sds_bo_id != 0 {
+                     Some(token_from_raw(
+                         bnd.sds_bo_id,
+@@ -17473,6 +17609,9 @@ mod tests {
+             extra_ubos: core::ptr::null(),
+             extra_ubo_count: 0,
+             _pad_extra_ubos: 0,
++            cached_pso: core::ptr::null(),
++            cached_cull_mode: 0,
++            cached_front_facing_cw: 0,
+             flags: NM_V2_DRAW_BUNDLE_BIND_PIPELINE
+                 | NM_V2_DRAW_BUNDLE_VIEWPORTS
+                 | NM_V2_DRAW_BUNDLE_BLEND_COLOR
+-- 
+2.50.1 (Apple Git-155)
+

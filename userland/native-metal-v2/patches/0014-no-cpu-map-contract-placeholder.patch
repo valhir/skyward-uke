@@ -1,0 +1,331 @@
+From fc8bee31701b70bbe22e0078e97d93ba8b5cbaf8 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Sun, 20 Dec 2026 14:49:31 +0800
+Subject: [PATCH 14/16] feat(schema,backend-xnu-adreno): add NO_CPU_MAP
+ visibility flag contract (default off)
+
+Ported from UniXNU/NativeMetal 2c77683 (PR #84, draft-C3) with full schema sync.
+Defines NO_CPU_MAP = 1 << 7 (128) across schema/resource_contract.schema,
+schema/include/native_metal/resource_contract.h, and schema/rust/src/resource.rs,
+and wires opt-in no_cpu_map handling in backend-xnu-adreno (including the
+opt_ptr/opt_tok return tuple moved from draft-C2).
+
+SAFETY / DEFAULT OFF: Neither native-metal-v2-ffi (gpu_access_mask & 0x20) nor
+NativeAdrenoMetalV2.mm enables NO_CPU_MAP. Do NOT pass 0x20 from ObjC until
+nm_v2_resource_reset_ubwc_flags defers CPU-unmapped UBWC flag resets to the GPU
+timeline.
+---
+ rust/backend-xnu-adreno/src/lib.rs            | 189 ++++++++++--------
+ .../include/native_metal/resource_contract.h  |   1 +
+ schema/resource_contract.schema               |   3 +-
+ schema/rust/src/resource.rs                   |   1 +
+ 4 files changed, 109 insertions(+), 85 deletions(-)
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 1b705f1..b266f91 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1907,6 +1907,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         });
+         let bo_coherent = self.owned_is_coherent()
+             && !(private_noncoh && req.visibility.cpu_access_mask == 0 && aligned_sz >= 65536);
++        let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
+         Ok(PreparedOwnedBoAlloc {
+             req: *req,
+             iova,
+@@ -1915,6 +1916,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             as_generation: self.address_space_generation,
+             owned_is_coherent: bo_coherent,
+             is_ubwc: req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16,
++            no_cpu_map,
+             ubwc_flag_bytes,
+         })
+     }
+@@ -1953,8 +1955,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             self.cleanup_or_quarantine_alloc_bo(
+                 prep.req.kind,
+                 mapped.handle,
+-                Some(mapped.cpu_token),
+-                Some(mapped.cpu_ptr),
++                if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
++                if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
+                 None,
+             );
+             return Err(XnuAdrenoError::InvalidArgument(
+@@ -2025,8 +2027,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 iova: mapped.mapped_iova,
+                 size_bytes: prep.aligned_sz,
+                 as_generation: self.address_space_generation,
+-                cpu_ptr: Some(mapped.cpu_ptr),
+-                cpu_token: Some(mapped.cpu_token),
++                cpu_ptr: if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
++                cpu_token: if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
+                 is_imported: false,
+                 descriptor,
+             },
+@@ -4205,6 +4207,7 @@ pub struct PreparedOwnedBoAlloc {
+     pub as_generation: u64,
+     pub owned_is_coherent: bool,
+     pub is_ubwc: bool,
++    pub no_cpu_map: bool,
+     pub ubwc_flag_bytes: usize,
+ }
+ 
+@@ -4301,52 +4304,58 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
+     }
+     let handle = alloc_rep.handle;
+ 
+-    let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
+-    let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+-    if let Err(e) = crate::transport::iokit::call_tunnel_raw(
+-        connect,
+-        selector,
+-        method::BO_CPU_MAP,
+-        as_bytes(&cmap_req),
+-        as_bytes_mut(&mut cmap_rep),
+-    ) {
+-        let failed_cleanup = cleanup_raw(handle, 0, core::ptr::null_mut());
+-        return PreparedOwnedBoAllocOutcome {
+-            result: Err(e),
+-            failed_cleanup,
+-        };
+-    }
+-    let cpu_token = cmap_rep.token;
+-
+-    let (cpu_ptr, mapped_len) = match crate::transport::iokit::map_cpu_view_raw(connect, cpu_token) {
+-        Ok(v) => v,
+-        Err(e) => {
+-            let failed_cleanup = cleanup_raw(handle, cpu_token, core::ptr::null_mut());
++    let (cpu_token, cpu_ptr) = if prep.no_cpu_map {
++        (0u32, core::ptr::null_mut())
++    } else {
++        let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
++        let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
++        if let Err(e) = crate::transport::iokit::call_tunnel_raw(
++            connect,
++            selector,
++            method::BO_CPU_MAP,
++            as_bytes(&cmap_req),
++            as_bytes_mut(&mut cmap_rep),
++        ) {
++            let failed_cleanup = cleanup_raw(handle, 0, core::ptr::null_mut());
+             return PreparedOwnedBoAllocOutcome {
+                 result: Err(e),
+                 failed_cleanup,
+             };
+         }
+-    };
+-    if cpu_ptr.is_null() || (mapped_len as u64) < prep.aligned_sz {
+-        let failed_cleanup = cleanup_raw(handle, cpu_token, cpu_ptr);
+-        return PreparedOwnedBoAllocOutcome {
+-            result: Err(XnuAdrenoError::InvalidArgument(
+-                "map_cpu_view returned mapping smaller than BO size",
+-            )),
+-            failed_cleanup,
+-        };
+-    }
++        let cpu_token = cmap_rep.token;
+ 
+-    if prep.ubwc_flag_bytes > 0 {
+-        unsafe {
+-            core::ptr::write_bytes(
+-                cpu_ptr,
+-                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+-                prep.ubwc_flag_bytes,
+-            );
++        let (cpu_ptr, mapped_len) =
++            match crate::transport::iokit::map_cpu_view_raw(connect, cpu_token) {
++                Ok(v) => v,
++                Err(e) => {
++                    let failed_cleanup = cleanup_raw(handle, cpu_token, core::ptr::null_mut());
++                    return PreparedOwnedBoAllocOutcome {
++                        result: Err(e),
++                        failed_cleanup,
++                    };
++                }
++            };
++        if cpu_ptr.is_null() || (mapped_len as u64) < prep.aligned_sz {
++            let failed_cleanup = cleanup_raw(handle, cpu_token, cpu_ptr);
++            return PreparedOwnedBoAllocOutcome {
++                result: Err(XnuAdrenoError::InvalidArgument(
++                    "map_cpu_view returned mapping smaller than BO size",
++                )),
++                failed_cleanup,
++            };
+         }
+-    }
++
++        if prep.ubwc_flag_bytes > 0 {
++            unsafe {
++                core::ptr::write_bytes(
++                    cpu_ptr,
++                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                    prep.ubwc_flag_bytes,
++                );
++            }
++        }
++        (cpu_token, cpu_ptr)
++    };
+ 
+     let writeback = u32::from(prep.owned_is_coherent);
+     let shareability = if writeback != 0 {
+@@ -5304,57 +5313,69 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     as_bytes(&alloc_req),
+                     as_bytes_mut(&mut alloc_rep),
+                 )?;
+-                let cmap_req = NativeAdrenoAbiBoCpuMap {
+-                    handle: alloc_rep.handle,
+-                };
+-                let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
+-                if let Err(e) = self.transport.call_tunnel(
+-                    method::BO_CPU_MAP,
+-                    as_bytes(&cmap_req),
+-                    as_bytes_mut(&mut cmap_rep),
+-                ) {
+-                    self.cleanup_or_quarantine_alloc_bo(req.kind, alloc_rep.handle, None, None, None);
+-                    return Err(e);
+-                }
+-                let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
+-                    Ok(v) => v,
+-                    Err(e) => {
++                let no_cpu_map = (req.visibility.capability_flags & visibility_flags::NO_CPU_MAP) != 0;
++                let (opt_ptr, opt_tok) = if no_cpu_map {
++                    (None, None)
++                } else {
++                    let cmap_req = NativeAdrenoAbiBoCpuMap {
++                        handle: alloc_rep.handle,
++                    };
++                    let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
++                    if let Err(e) = self.transport.call_tunnel(
++                        method::BO_CPU_MAP,
++                        as_bytes(&cmap_req),
++                        as_bytes_mut(&mut cmap_rep),
++                    ) {
+                         self.cleanup_or_quarantine_alloc_bo(
+                             req.kind,
+                             alloc_rep.handle,
+-                            Some(cmap_rep.token),
++                            None,
+                             None,
+                             None,
+                         );
+                         return Err(e);
+                     }
+-                };
+-                if ptr.is_null() || (mapped_len as u64) < aligned_sz {
+-                    self.cleanup_or_quarantine_alloc_bo(
+-                        req.kind,
+-                        alloc_rep.handle,
+-                        Some(cmap_rep.token),
+-                        if ptr.is_null() { None } else { Some(ptr) },
+-                        None,
+-                    );
+-                    return Err(XnuAdrenoError::InvalidArgument(
+-                        "map_cpu_view returned mapping smaller than BO size",
+-                    ));
+-                }
+-                if let Some(u) = ubwc_layout {
+-                    // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
+-                    // uncleared texture never decodes stale metadata garbage.
+-                    let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
+-                    if !ptr.is_null() && flag_len > 0 {
+-                        unsafe {
+-                            core::ptr::write_bytes(
+-                                ptr,
+-                                metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
+-                                flag_len,
++                    let (ptr, mapped_len) = match self.transport.map_cpu_view(cmap_rep.token) {
++                        Ok(v) => v,
++                        Err(e) => {
++                            self.cleanup_or_quarantine_alloc_bo(
++                                req.kind,
++                                alloc_rep.handle,
++                                Some(cmap_rep.token),
++                                None,
++                                None,
+                             );
++                            return Err(e);
++                        }
++                    };
++                    if ptr.is_null() || (mapped_len as u64) < aligned_sz {
++                        self.cleanup_or_quarantine_alloc_bo(
++                            req.kind,
++                            alloc_rep.handle,
++                            Some(cmap_rep.token),
++                            if ptr.is_null() { None } else { Some(ptr) },
++                            None,
++                        );
++                        return Err(XnuAdrenoError::InvalidArgument(
++                            "map_cpu_view returned mapping smaller than BO size",
++                        ));
++                    }
++                    if let Some(u) = ubwc_layout {
++                        // Initialize UBWC 4.0 flag plane to 0xFF (all uncompressed blocks) so even an
++                        // uncleared texture never decodes stale metadata garbage.
++                        let flag_len = (u.flag_total_bytes as usize).min(aligned_sz as usize);
++                        if !ptr.is_null() && flag_len > 0 {
++                            unsafe {
++                                core::ptr::write_bytes(
++                                    ptr,
++                                    metal_plan::ADRENO740_UBWC_UNCOMPRESSED_BYTE,
++                                    flag_len,
++                                );
++                            }
+                         }
+                     }
+-                }
++                    (Some(ptr), Some(cmap_rep.token))
++                };
+                 static PRIVATE_NONCOH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                 let private_noncoh = *PRIVATE_NONCOH.get_or_init(|| {
+                     matches!(
+@@ -5387,7 +5408,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     flags |= visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU
+                         | visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU;
+                 }
+-                (alloc_rep.handle, Some(ptr), Some(cmap_rep.token), false, mode, flags)
++                (alloc_rep.handle, opt_ptr, opt_tok, false, mode, flags)
+             };
+ 
+         let iova = match self.alloc_iova(aligned_sz, align) {
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index ddd5a03..5946a94 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -78,6 +78,7 @@ enum NmVisibilityFlags {
+     NM_VIS_SCANOUT_COMPATIBLE                 = 1u << 4,
+     NM_VIS_EXTERNAL_SHARED                    = 1u << 5,
+     NM_VIS_ALIASED_IN_HEAP                    = 1u << 6,
++    NM_VIS_NO_CPU_MAP                         = 1u << 7,
+ };
+ 
+ enum NmPixelFormat {
+diff --git a/schema/resource_contract.schema b/schema/resource_contract.schema
+index 7265aef..c14cb6d 100644
+--- a/schema/resource_contract.schema
++++ b/schema/resource_contract.schema
+@@ -87,7 +87,8 @@
+         "UBWC_APPROVED_BY_BACKEND": 8,
+         "SCANOUT_COMPATIBLE": 16,
+         "EXTERNAL_SHARED": 32,
+-        "ALIASED_IN_HEAP": 64
++        "ALIASED_IN_HEAP": 64,
++        "NO_CPU_MAP": 128
+       }
+     },
+     "NmPixelFormat": {
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index 4433edc..b937148 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -91,6 +91,7 @@ pub mod visibility_flags {
+     pub const SCANOUT_COMPATIBLE: u32 = 1 << 4;
+     pub const EXTERNAL_SHARED: u32 = 1 << 5;
+     pub const ALIASED_IN_HEAP: u32 = 1 << 6;
++    pub const NO_CPU_MAP: u32 = 1 << 7;
+ }
+ 
+ #[repr(u16)]
+-- 
+2.50.1 (Apple Git-155)
+

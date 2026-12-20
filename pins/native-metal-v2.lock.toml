@@ -15,6 +15,15 @@ patches = [
     "userland/native-metal-v2/patches/0006-muyu-ubwc-sysctl-machdep.patch",
     "userland/native-metal-v2/patches/0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch",
     "userland/native-metal-v2/patches/0008-air-loop-iv-sr-dominance-fix.patch",
+    "userland/native-metal-v2/patches/0009-ib-writer-hotpath-inline.patch",
+    "userland/native-metal-v2/patches/0010-prebuilt-render-pipeline-ffi.patch",
+    "userland/native-metal-v2/patches/0011-resource-leaseset-64-and-heap-idx.patch",
+    "userland/native-metal-v2/patches/0012-sysctl-2s-cache-muyu.patch",
+    "userland/native-metal-v2/patches/0013-unlocked-host-import-and-status-poll-ffi.patch",
+    "userland/native-metal-v2/patches/0014-no-cpu-map-contract-placeholder.patch",
+    "userland/native-metal-v2/patches/0015-encoder-slim.patch",
+    "userland/native-metal-v2/patches/0016-vmobj-cache.patch",
+    "userland/native-metal-v2/patches/0017-ws-drain-submitseq-watermark.patch",
 ]
 
 [nativemetal_reference]
@@ -36,7 +45,7 @@ flags = ["--retag-uuid"]
 sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 
 [local_sha256]
-"tools/build-native-metal-v2.py" = "4f452181caeb5bcfa0d5a3e1e33f52f9168849423690bb9746d0268c1d9ea6fd"
+"tools/build-native-metal-v2.py" = "904a308da179f8c292846f98c8e7c97e59490001b051882f8f8d61d41a82f058"
 "userland/native-metal-v2/patches/0001-adreno735-gen71100-support.patch" = "2003d2b296db2cfe768766a395d1db2212b44f2ef040660334c9baf080ee3bba"
 "userland/native-metal-v2/patches/0002-a735-adaptive-constlen-and-air-cache-fsync.patch" = "6e6059ce039e62a4f4f0c6c79890e6808764227fdec955ea8271bcf2caa28882"
 "userland/native-metal-v2/patches/0003-a735-ws-telemetry-and-build-parity.patch" = "dbfb0bb1e338946a9a265a935079891216b1bbe4d104014005b7d9358b5a74d2"
@@ -45,4 +54,13 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0006-muyu-ubwc-sysctl-machdep.patch" = "81094738dc9310445155f829394a79a6e28e716b6a57c9274cd9280083eea0ad"
 "userland/native-metal-v2/patches/0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch" = "f26a7392fb2fd0cf4c6640ef5e40607df3702b83fc197a993d51a93cb6834d5f"
 "userland/native-metal-v2/patches/0008-air-loop-iv-sr-dominance-fix.patch" = "38b9ca1fea6793b902e342f647f2aa15bba6e8d758e16679007aa4c85d63c5f4"
-"userland/native-metal-v2/patches/series" = "b0612d421ecd000eec406722c7c6f3b0589f9b107a46ccc5a78462e285330c73"
+"userland/native-metal-v2/patches/0009-ib-writer-hotpath-inline.patch" = "8bd0e43d6ff1dc861ce665a7ed9151dcd9b303f2fc18fb1497a32e9f04d6c1eb"
+"userland/native-metal-v2/patches/0010-prebuilt-render-pipeline-ffi.patch" = "6d0afc1674fa75aed1ff80acc94584bcaa0e3850d9ea1a1ca754b666ce572f37"
+"userland/native-metal-v2/patches/0011-resource-leaseset-64-and-heap-idx.patch" = "25e7cb8067f4db4a7ac02a4045957813b8f27df2858dca6aba140cdc89bd02e7"
+"userland/native-metal-v2/patches/0012-sysctl-2s-cache-muyu.patch" = "1536e0dde23a41a7f12d98ad8fff3568e27b7931a1b22e79ac75de31c67dacce"
+"userland/native-metal-v2/patches/0013-unlocked-host-import-and-status-poll-ffi.patch" = "4a2d4348ef7384843697a3c2433ae506d26baca16211398a92b3874830115dad"
+"userland/native-metal-v2/patches/0014-no-cpu-map-contract-placeholder.patch" = "83f5261de1a1e51dc00781adb56092864811fdd2058924ead876b5cada86052b"
+"userland/native-metal-v2/patches/0015-encoder-slim.patch" = "eeba71316a0c6a5b19f8df7a2da55118cd6fac03439b1363e81eb1673c187c5c"
+"userland/native-metal-v2/patches/0016-vmobj-cache.patch" = "8cdfd0c954beea9c3d5fce75c2a4e83637b9c3e3d4c0f843e031010211b6661c"
+"userland/native-metal-v2/patches/0017-ws-drain-submitseq-watermark.patch" = "a54cd9bb37cb86e9efe37b4149c559388ab29eb67a0ef76a734881f036455d37"
+"userland/native-metal-v2/patches/series" = "5cd6ca218117265d32ad25a94293300c6b8c8e49e7223f17c882845d66f11ca6"
