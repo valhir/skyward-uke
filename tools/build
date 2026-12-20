@@ -207,6 +207,8 @@ def firmware_version(memory_map, board_config, esp=False):
                     if p.is_file() and p.suffix in ('.c', '.h', '.inc', '.inf', '.patch'))
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
                                                  'DarwinBundle.c', 'DarwinBundle.h')]
+    files += ['boot/darwin/muyu/' + name for name in ('MuyuMemoryFdt.h', 'MuyuMemoryFdt.c', 'MuyuBoardReserved.h',
+                                                      'MuyuMemoryHandoff.h', 'MuyuMemoryHandoff.c')]
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/boot-manager').iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch'))
     files += ['firmware/boot-manager/generated/PickerAssets.h']
@@ -517,7 +519,7 @@ def merge_boot_args(args, extra):
     return ' '.join(tokens)
 
 
-def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='4k'):
+def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='4k', project_image=False):
     """Assemble default kernel boot-args with explicit --boot-arg overrides taking precedence."""
     if page_profile == '4k':
         vm_limit = VM_COMPRESSION_LIMIT_4K
@@ -549,13 +551,23 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     if profile == 'daily':
         omit = {'-v', 'rootauth=0', 'acm_fastsim=1', 'panic_on_crash_disabled=1'}
         args = ' '.join(t for t in args.split() if t not in omit and not t.startswith('piano-reset-after='))
-    return merge_boot_args(args, boot_args)
+    extra = (*boot_args, 'project-image=1') if project_image else boot_args
+    return merge_boot_args(args, extra)
 
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
-              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k'):
+              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
+              project_image=None, project_trustcache=None, root_image=None, trust_inventory=None):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
+    if project_image is not None and (data_seed is None or trust_cache is None):
+        raise ValueError('--project-image requires --data-seed and --trust-cache')
+    if project_trustcache is not None and project_image is None:
+        raise ValueError('--project-trustcache requires --project-image')
+    if (root_image is None) != (trust_inventory is None):
+        raise ValueError('--root-image and --trust-inventory must be supplied together')
+    if project_image is not None and (root_image is None or trust_inventory is None):
+        raise ValueError('--project-image requires --root-image and --trust-inventory')
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
@@ -592,6 +604,16 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         mounts += ['-v', f'{data_seed.resolve()}:/data-seed:ro',
                    '-v', f'{trust_cache.resolve()}:/trust-cache:ro']
         command += ['--data-seed', '/data-seed', '--trust-cache', '/trust-cache']
+    if project_image is not None:
+        mounts += ['-v', f'{project_image.resolve()}:/project-image:ro']
+        command += ['--project-image', '/project-image']
+    if project_trustcache is not None:
+        mounts += ['-v', f'{project_trustcache.resolve()}:/project-trustcache:ro']
+        command += ['--project-trustcache', '/project-trustcache']
+    if root_image is not None and trust_inventory is not None:
+        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
+                   '-v', f'{trust_inventory.resolve()}:/trust-inventory.json:ro']
+        command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory.json']
     args = build_boot_args(
         console,
         config['console_size'],
@@ -599,6 +621,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         persistent=persistent,
         seeded=bool(data_seed and trust_cache),
         boot_args=boot_args, profile=profile, page_profile=page_profile,
+        project_image=project_image is not None,
     )
     command += ['--boot-args', args]
 
@@ -706,6 +729,14 @@ def main():
     parser.add_argument('--persistent-data', action='store_true')
     parser.add_argument('--esp', action='store_true', help='build UfsEspDxe UEFI + separate EFI/DARWIN/BOOT.BIN')
     parser.add_argument('--data-seed', type=Path)
+    parser.add_argument('--project-image', type=Path,
+                        help='optional packed DBRDISK1 project image (requires --data-seed, --trust-cache, --root-image, --trust-inventory)')
+    parser.add_argument('--project-trustcache', type=Path,
+                        help='optional standalone v2 trustcache verified against /image/Project/ inventory slices')
+    parser.add_argument('--root-image', type=Path,
+                        help='assembled OS/SystemOS root image for image/trust_gate.py verification')
+    parser.add_argument('--trust-inventory', type=Path,
+                        help='trust_gate.py inventory JSON matching root, data seed, and optional project image')
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--boot-arg', action='append', default=[])
     parser.add_argument('--dry-run', action='store_true')
@@ -714,6 +745,16 @@ def main():
 
     if (args.data_seed is None) != (args.trust_cache is None):
         parser.error('--data-seed and --trust-cache must be supplied together')
+    if args.project_image is not None and args.target != 'boot':
+        parser.error('--project-image is only valid with target boot')
+    if args.project_image is not None and (args.data_seed is None or args.trust_cache is None):
+        parser.error('--project-image requires --data-seed and --trust-cache')
+    if args.project_trustcache is not None and args.project_image is None:
+        parser.error('--project-trustcache requires --project-image')
+    if (args.root_image is None) != (args.trust_inventory is None):
+        parser.error('--root-image and --trust-inventory must be supplied together')
+    if args.trust_inventory is not None and args.data_seed is None:
+        parser.error('--trust-inventory requires --data-seed')
     for token in args.boot_arg:
         if not BOOT_ARG.fullmatch(token):
             parser.error(f'Invalid --boot-arg {token!r}')
@@ -730,9 +771,11 @@ def main():
         return
     warn_explicit_compression_limit(args.page_profile, args.boot_arg)
     if args.dry_run or args.check_only:
-        preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile)
+        preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile, project_image=args.project_image is not None)
         print(f'plan target={args.target} output={output}')
         print(f'page-profile={args.page_profile}')
+        if args.project_image is not None:
+            print(f'project-image={args.project_image.resolve()}')
         print(f'boot-args-bytes={len(preview.encode("ascii"))} budget=4095')
         print(preview)
         return
@@ -740,6 +783,17 @@ def main():
         parser.error(f'Missing memory map: {memory_map}')
     if args.target == 'boot' and not dtb_path.is_file():
         parser.error(f'Missing stock ABL DTB: {dtb_path}')
+    if args.project_image is not None:
+        if not args.project_image.is_file():
+            parser.error(f'Missing project image: {args.project_image}')
+        if args.root_image is None or args.trust_inventory is None:
+            parser.error('--project-image requires --root-image and --trust-inventory for trust_gate.py verification')
+        if not args.root_image.is_file():
+            parser.error(f'Missing root image: {args.root_image}')
+        if not args.trust_inventory.is_file():
+            parser.error(f'Missing trust inventory: {args.trust_inventory}')
+    if args.project_trustcache is not None and not args.project_trustcache.is_file():
+        parser.error(f'Missing project trustcache: {args.project_trustcache}')
 
     if args.target == 'firmware':
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
@@ -759,7 +813,9 @@ def main():
         pack_boot(output, inputs, memory_map, dtb_path, reset_after=args.reset_after,
                   persistent=args.persistent_data, data_seed=args.data_seed,
                   trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
-                  profile=args.profile, page_profile=args.page_profile)
+                  profile=args.profile, page_profile=args.page_profile,
+                  project_image=args.project_image, project_trustcache=args.project_trustcache,
+                  root_image=args.root_image, trust_inventory=args.trust_inventory)
 
 
 if __name__ == '__main__':

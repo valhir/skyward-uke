@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Package a fileset KC and Xiaomi Pad 7 Pro (muyu) ADT for a temporary v2 RAM boot."""
 import argparse
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 from types import SimpleNamespace
@@ -49,6 +51,7 @@ USERLAND_BOOT_PREFIXES = (
     "offline-apfs-load",
     "native-ufs-root",
     "data-",
+    "project-image",
     "piano-rotate",
     "sm8750-bt",
     "ca-",
@@ -65,6 +68,121 @@ TAIL_ONLY_BOOT_PREFIXES = (
 )
 
 COMMAND_LINE_HEAD_CAP = 896
+PROJECT_IMAGE_HEAD_CAP = 780
+MAX_RAMDISK_FIELD_BYTES = 256 * 1024 * 1024
+
+
+def merge_boot_args(args, extra):
+    """Return boot-args with extra tokens replacing matching keys in place or appended."""
+    tokens = []
+    index = {}
+    for token in (*args.split(), *extra):
+        name = token.split("=", 1)[0]
+        at = index.get(name)
+        if at is None:
+            index[name] = len(tokens)
+            tokens.append(token)
+        else:
+            tokens[at] = token
+    return " ".join(tokens)
+
+
+def _image_module(name):
+    image_dir = str(ROOT / "image")
+    if image_dir not in sys.path:
+        sys.path.insert(0, image_dir)
+    return __import__(name)
+
+
+def classify_project_image(blob):
+    """Classify project image bytes as 'dbrdisk1', 'tar', 'raw-apfs', or 'unknown'."""
+    if len(blob) >= 8 and blob[:8] == b"DBRDISK1":
+        return "dbrdisk1"
+    if len(blob) >= 4096 and blob[32:36] == b"NXSB":
+        return "raw-apfs"
+    if len(blob) >= 512:
+        try:
+            with tarfile.open(fileobj=io.BytesIO(blob), mode="r:") as archive:
+                if archive.getmembers():
+                    return "tar"
+        except (tarfile.TarError, OSError, EOFError):
+            pass
+    return "unknown"
+
+
+def load_project_image_pair(data_seed_path, project_image_path):
+    """Read and validate a (DBRDISK1 seed, DBRDISK1 project) pair without altering the seed."""
+    seed_blob = data_seed_path.read_bytes()
+    project_blob = project_image_path.read_bytes()
+    kind = classify_project_image(project_blob)
+    if kind == "tar":
+        raise ValueError(
+            f"{project_image_path}: tools/project_overlay.py tar archive cannot be packed into "
+            "a DBRDISK1 boot bundle; verify the archive with tools/project_overlay.py --verify, "
+            "then build a read-only APFS volume via image/apfs_macos.py:stage_project() or "
+            "image/build_volumes.py:project() and pack it with image/packed_ramdisk.py:pack()"
+        )
+    if kind == "raw-apfs":
+        raise ValueError(
+            f"{project_image_path}: unpacked raw APFS container cannot be appended directly to "
+            "the DBRDISK1 RAM disk field; pack it with image/packed_ramdisk.py:pack() first"
+        )
+    if kind != "dbrdisk1":
+        raise ValueError(
+            f"{project_image_path}: unsupported project image format (expected a single DBRDISK1 "
+            "packed APFS image)"
+        )
+
+    packed_ramdisk = _image_module("packed_ramdisk")
+    try:
+        seed_parts = packed_ramdisk.split(seed_blob)
+    except ValueError as err:
+        raise ValueError(f"{data_seed_path}: invalid DBRDISK1 Data seed for --project-image: {err}") from err
+    if len(seed_parts) != 1:
+        raise ValueError(
+            f"{data_seed_path}: expected exactly 1 DBRDISK1 image in --data-seed, got {len(seed_parts)}"
+        )
+    try:
+        project_parts = packed_ramdisk.split(project_blob)
+    except ValueError as err:
+        raise ValueError(f"{project_image_path}: invalid DBRDISK1 project image: {err}") from err
+    if len(project_parts) != 1:
+        raise ValueError(
+            f"{project_image_path}: expected exactly 1 DBRDISK1 image in --project-image, got {len(project_parts)}"
+        )
+    combined_size = len(seed_blob) + len(project_blob)
+    if combined_size > MAX_RAMDISK_FIELD_BYTES:
+        raise ValueError(
+            f"Data seed and project image together ({combined_size} bytes) exceed the 256 MiB RAM disk field"
+        )
+    return seed_blob, project_blob
+
+
+def verify_boot_payload_trust(
+    trust_inventory_path,
+    root_image_path,
+    data_seed_path,
+    payload_path,
+    *,
+    project_image=None,
+    project_trustcache=None,
+):
+    """Run image/trust_gate.py coverage checks (and optional standalone project trustcache check)."""
+    trust_gate = _image_module("trust_gate")
+    inventory = json.loads(trust_inventory_path.read_text(encoding="utf-8"))
+    if project_trustcache is not None:
+        tc_bytes = project_trustcache.read_bytes()
+        try:
+            project_hashes = trust_gate.trusted(tc_bytes)
+        except (ValueError, struct.error) as err:
+            raise ValueError(f"{project_trustcache}: invalid v2 project trustcache: {err}") from err
+        project_records = [r for r in inventory["records"] if r["path"].startswith("/image/Project/")]
+        checked, _excluded = trust_gate.signable_records(project_records)
+        absent = [r for r in checked if not r["cdhash"] or (r["cdhash"], r["hash_type"]) not in project_hashes]
+        if absent:
+            detail = ", ".join(f"{r['path']} ({r['cdhash'] or 'UNSIGNED'})" for r in absent)
+            raise ValueError(f"{project_trustcache}: project trustcache missing Mach-O slice(s): {detail}")
+    return trust_gate.gate(inventory, root_image_path, data_seed_path, [payload_path], project_image)
 
 
 def split_boot_args(text):
@@ -142,10 +260,42 @@ def main():
                         help="write the payload separately for EFI/DARWIN/BOOT.BIN and package only shim + FD")
     parser.add_argument("--boot-args")
     parser.add_argument("--data-seed", type=Path)
+    parser.add_argument("--project-image", type=Path,
+                        help="packed DBRDISK1 project image appended after the Data seed (enables project-image=1)")
+    parser.add_argument("--project-trustcache", type=Path,
+                        help="optional standalone v2 trustcache verified against /image/Project/ inventory slices")
+    parser.add_argument("--root-image", type=Path,
+                        help="assembled OS/SystemOS root image for image/trust_gate.py verification")
+    parser.add_argument("--trust-inventory", type=Path,
+                        help="trust_gate.py inventory JSON matching root, data seed, and optional project image")
     parser.add_argument("--trust-cache", type=Path)
     parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX")
     args = parser.parse_args()
+
+    if args.project_image and not args.data_seed:
+        parser.error("--project-image follows the Data seed in the bundle; supply --data-seed")
+    if args.project_image and not args.trust_cache:
+        parser.error("--project-image requires --trust-cache for full Mach-O trust coverage")
+    if args.project_trustcache and not args.project_image:
+        parser.error("--project-trustcache requires --project-image")
+    if (args.root_image is None) != (args.trust_inventory is None):
+        parser.error("--root-image and --trust-inventory must be supplied together")
+    if args.trust_inventory and not args.data_seed:
+        parser.error("--trust-inventory requires --data-seed")
+
+    seed_blob = None
+    project_blob = None
+    if args.project_image:
+        try:
+            seed_blob, project_blob = load_project_image_pair(args.data_seed, args.project_image)
+        except (OSError, ValueError) as err:
+            parser.error(str(err))
+        if not (args.root_image and args.trust_inventory):
+            parser.error(
+                "--project-image (DBRDISK1 APFS) requires --root-image and --trust-inventory from "
+                "image/trust_gate.py to verify full Mach-O trustcache coverage; refusing to skip verification"
+            )
 
     config_path = args.board_config.resolve()
     board = tomllib.loads(config_path.read_text())
@@ -163,6 +313,8 @@ def main():
                               " offline-apfs-load=1 data-persist=0 rootauth=0 union-hide-lower=1")
         else:
             args.boot_args = BASE_ARGS + " sheng-smp=1 piano-reset-after=60"
+    if args.project_image:
+        args.boot_args = merge_boot_args(args.boot_args, ("project-image=1",))
 
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
     config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["muyu"]
@@ -179,6 +331,15 @@ def main():
             command, boot_args_tail = split_boot_args(args.boot_args)
         except ValueError as err:
             parser.error(str(err))
+        if args.project_image:
+            merged_len = len(command) + (1 + len(boot_args_tail.encode("ascii")) if boot_args_tail else 0)
+            if len(command) > PROJECT_IMAGE_HEAD_CAP:
+                parser.error(
+                    f"CommandLine head ({len(command)} bytes) exceeds {PROJECT_IMAGE_HEAD_CAP}-byte "
+                    "budget with project-image=1"
+                )
+            if merged_len > 4095:
+                parser.error(f"boot-args ({merged_len} bytes) exceeds merged 4095-byte kernel buffer")
         identity_path = work / "board-identity.toml"
         persistent = next((a != "data-persist=0" for a in reversed(args.boot_args.split())
                            if a.startswith("data-persist=")), False)
@@ -197,7 +358,12 @@ def main():
                         *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
                        check=True, env=dict(os.environ, UNIXNU_RESEARCH=str(work), PYTHONDONTWRITEBYTECODE="1"))
         tree.write_bytes(memory['update_adt'](tree.read_bytes(), layout))
-        fields = [path.read_bytes() if path else b"" for path in (args.kc, tree, args.data_seed, args.trust_cache)]
+        if args.project_image:
+            # Keep the Data seed bytes untouched; NativeProjectDisk reads the second DBRDISK1 image behind it.
+            fields = [args.kc.read_bytes(), tree.read_bytes(), seed_blob + project_blob,
+                      args.trust_cache.read_bytes()]
+        else:
+            fields = [path.read_bytes() if path else b"" for path in (args.kc, tree, args.data_seed, args.trust_cache)]
         bundle = struct.pack("<4I1024s", *map(len, fields), command) + b"".join(fields)
         fd = args.fd.read_bytes()
         dtb = abl_dtb(args.dtb, work, args.abl_splash_region)
@@ -212,13 +378,32 @@ def main():
             parser.error(f"{total} bytes exceeds 240 MiB (shim {len(prefix)}, FD {len(fd)}, KC/ADT/seed/trust {list(map(len, fields))}, DTB {len(dtb)})")
         candidate = work / "boot.img"
         tools["write_v2"](candidate, prefix, fd + embedded, dtb)
+        tmp_bundle = work / "BOOT.BIN"
+        if args.esp_bundle:
+            tmp_bundle.write_bytes(bundle)
+        if args.trust_inventory:
+            payload_path = tmp_bundle if args.esp_bundle else candidate
+            try:
+                trust_ok = verify_boot_payload_trust(
+                    args.trust_inventory,
+                    args.root_image,
+                    args.data_seed,
+                    payload_path,
+                    project_image=args.project_image,
+                    project_trustcache=args.project_trustcache,
+                )
+            except (OSError, ValueError, json.JSONDecodeError, KeyError, struct.error) as err:
+                parser.error(str(err))
+            if not trust_ok:
+                raise SystemExit("Final Mach-O trust coverage failed")
         if args.esp_bundle:
             dest_bundle = args.esp_bundle.resolve()
             dest_bundle.parent.mkdir(parents=True, exist_ok=True)
-            tmp_bundle = work / "BOOT.BIN"
-            tmp_bundle.write_bytes(bundle)
             tmp_bundle.replace(dest_bundle)
-            print(f"{dest_bundle}: {len(bundle)} bytes (KC={len(fields[0])}, ADT={len(fields[1])}, seed={len(fields[2])}, trust={len(fields[3])})")
+            if args.project_image:
+                print(f"{dest_bundle}: {len(bundle)} bytes (KC={len(fields[0])}, ADT={len(fields[1])}, seed={len(fields[2])} [data={len(seed_blob)}, project={len(project_blob)}], trust={len(fields[3])})")
+            else:
+                print(f"{dest_bundle}: {len(bundle)} bytes (KC={len(fields[0])}, ADT={len(fields[1])}, seed={len(fields[2])}, trust={len(fields[3])})")
         candidate.replace(output)
         print(f"{output}: {total} bytes (embedded={len(embedded)}, DTB={len(dtb)})")
 

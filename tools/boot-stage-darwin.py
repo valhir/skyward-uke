@@ -114,6 +114,11 @@ def main():
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
                  "DarwinBundle.h"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
+    muyu_dir = driver / "muyu"
+    muyu_dir.mkdir()
+    for name in ("MuyuMemoryFdt.h", "MuyuMemoryFdt.c", "MuyuBoardReserved.h",
+                 "MuyuMemoryHandoff.h", "MuyuMemoryHandoff.c"):
+        shutil.copyfile(repo / "boot/darwin/muyu" / name, muyu_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"
