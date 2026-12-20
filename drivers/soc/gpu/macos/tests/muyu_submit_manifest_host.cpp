@@ -1123,6 +1123,19 @@ void testUbwcScanoutMetadata() {
     gHostUbwcSlots.clear();
 }
 
+static void testGpuRetireTraceEncoding() {
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(true, NativeAdrenoSubmit::RetireSourceOther, 0) == 0x000u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(true, NativeAdrenoSubmit::RetireSourceOther, 1) == 0x100u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(false, NativeAdrenoSubmit::RetireSourceOther, 0) == 0x001u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(false, NativeAdrenoSubmit::RetireSourceWait, 0) == 0x003u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(false, NativeAdrenoSubmit::RetireSourceWait, 1) == 0x103u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(false, NativeAdrenoSubmit::RetireSourceSubmit, 0) == 0x005u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(false, NativeAdrenoSubmit::RetireSourceSubmit, 1) == 0x105u);
+    // Even if retire_from_irq_ remained set while g.retire_in_flight released g.lock, wait()/submit() keep polled source bits.
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(true, NativeAdrenoSubmit::RetireSourceWait, 0) == 0x003u);
+    CHECK(NativeAdrenoSubmit::encodeRetireTrace(true, NativeAdrenoSubmit::RetireSourceSubmit, 1) == 0x105u);
+}
+
 } // namespace
 
 int main() {
@@ -1133,6 +1146,7 @@ int main() {
     testImportRwCoherentFixA();
     testUnlockedTwoPhaseRetireFixB();
     testUbwcScanoutMetadata();
+    testGpuRetireTraceEncoding();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

@@ -174,7 +174,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;rings_[0]=ring;ring_count_=1;attached_=true;stats_={};table_vm_=vm;
-    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;
+    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;retire_source_=RetireSourceOther;
     if(!native_adreno_tl && native_adreno_diag) {   /* the jobs' timeline is a diagnostic (sheng-diag=1) */
         const uint32_t cap=16384;
         volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
@@ -519,7 +519,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
         if(job.fence && (prev_ret==0 || (int32_t)(job.fence-prev_ret)>0))
             last_retired_fence_[rg]=job.fence;
         MUYU_GPU_TRACE(kErhaiTraceGpuRetire,job.fence,prev_ret,
-                       (retire_from_irq_?0u:1u)|(uint32_t(rg)<<8));
+                       encodeRetireTrace(retire_from_irq_,retire_source_,rg));
         if((stamped&0x1fu)==0x1fu && start!=0 && end>=start) {
             MUYU_GPU_TRACE(kErhaiTraceGpuHwSpan,job.fence,erhaiXoTicksToUsSat(end-start),
                            uint32_t(rg)|(stamped<<8));
@@ -545,7 +545,7 @@ IOReturn NativeAdrenoSubmit::detach()
     if(poisoned_ || outstanding())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
     attached_=false;vm_=nullptr;ring_=nullptr;rings_[0]=rings_[1]=nullptr;ring_count_=0;
-    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;
+    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;retire_source_=RetireSourceOther;
     publishLocklessState();
     return kIOReturnSuccess;
 }
@@ -614,17 +614,28 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     /* Never run publishMapped/publishManifest (dc cvac) or enqueue GPU DMA while any unlocked dc civac is in flight
      * (excludes cross-VM owned<->imported physical aliases as well as same-VM pinned mappings). */
     if(hasAnyRetiring() || vm_->hasPinnedConflict(manifest,manifest_count,manifest_complete,handles,handle_count))return kIOReturnBusy;
-    IOReturn swept=retireCompleted(defer_submit_acquire_);
-    if(swept)return swept;
-    if(defer_submit_acquire_ && outstanding()>=64) {
-        swept=retireCompleted(false);
+    struct ScopedRetireSource {
+        uint8_t &slot;
+        uint8_t prev;
+        ScopedRetireSource(uint8_t &s,uint8_t next):slot(s),prev(s) {slot=next;}
+        ~ScopedRetireSource() {slot=prev;}
+    };
+    IOReturn swept=kIOReturnSuccess;
+    Job *job=nullptr;
+    {
+        ScopedRetireSource src(retire_source_,RetireSourceSubmit);
+        swept=retireCompleted(defer_submit_acquire_);
         if(swept)return swept;
-    }
-    Job *job=free();
-    if(!job && defer_submit_acquire_) {
-        swept=retireCompleted(false);
-        if(swept)return swept;
+        if(defer_submit_acquire_ && outstanding()>=64) {
+            swept=retireCompleted(false);
+            if(swept)return swept;
+        }
         job=free();
+        if(!job && defer_submit_acquire_) {
+            swept=retireCompleted(false);
+            if(swept)return swept;
+            job=free();
+        }
     }
     if(!job)return hasAnyRetiring()?kIOReturnBusy:kIOReturnNoMemory;
     for(size_t i=0;i<handle_count;++i) {
@@ -995,7 +1006,10 @@ IOReturn NativeAdrenoSubmit::wait(uint32_t fence,const NativeAdrenoRingClock *cl
         noteStall(observed,clock);
         return kIOReturnTimeout;
     }
+    const uint8_t prev_retire_source=retire_source_;
+    retire_source_=RetireSourceWait;
     IOReturn status=release(*job);
+    retire_source_=prev_retire_source;
     if(status)return status;
     ++stats_.completed;
     return kIOReturnSuccess;

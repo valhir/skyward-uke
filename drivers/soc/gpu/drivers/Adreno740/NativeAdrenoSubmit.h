@@ -121,6 +121,7 @@ private:
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
     bool retire_from_irq_=false;
+    uint8_t retire_source_=0;
     uint32_t last_retired_fence_[2]={0,0};
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0;
@@ -195,6 +196,17 @@ public:
     bool isFenceRetiring(uint32_t fence) const {return hasRetiringFenceAtOrBefore(fence);}
     bool hasAnyRetiring() const;
     void setDeferSubmitAcquire(bool on) {defer_submit_acquire_=on;}
+    enum RetireSource : uint8_t {
+        RetireSourceOther = 0,
+        RetireSourceWait = 1,
+        RetireSourceSubmit = 2,
+    };
+    static constexpr uint32_t encodeRetireTrace(bool from_irq,uint8_t source,uint8_t ring)
+    {
+        if(source!=RetireSourceOther)
+            return 1u|(uint32_t(source&0x3u)<<1)|(uint32_t(ring)<<8);
+        return (from_irq?0u:1u)|(uint32_t(ring)<<8);
+    }
     void setRetireFromIrq(bool from_irq) {retire_from_irq_=from_irq;}
     /* Lock-free global completed prefix using the seqlock snapshot + hardware memptrs reads (never blocks on g.lock). */
     bool fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;

@@ -16,7 +16,7 @@
 enum {
   // GPU ring (PianoA830)
   kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: queue
-  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one (per ring), c: bit0 polled | (ring << 8)
+  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one (per ring), c: bit0 polled | bits[2:1] source (0 IRQ worker if bit0=0 else other polled, 1 wait/WaitFence, 2 submit retireCompleted) | (ring << 8)
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
   kErhaiTraceGpuIrq = 4,          // a: RBBM_INT_0_STATUS, b: memptrs fence, c: bit0 IFPC, bit1 GX on, [31:16] keep-alive us (all 0: GX off)
   kErhaiTraceGpuRetireWork = 5,   // a: completed fence, b: interrupt-to-work us, c: work us

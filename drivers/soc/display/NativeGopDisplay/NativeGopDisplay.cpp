@@ -790,6 +790,7 @@ private:
     uint64_t fCalibratedPeriodAbs = 0;
     uint64_t fLastVsyncNotifyAbs = 0;
     uint64_t fPendingRelbufAbs = 0;
+    volatile uint64_t fPendingShownMeta = 0;  // (content32 << 2) | (latched << 1) | valid
     uint64_t fHwVsyncTicks = 0;
     bool vsyncClientsWanted() const;
     uint64_t effectivePeriodAbs() const;
@@ -3436,18 +3437,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         }
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
         if (erhaiTraceOn(fTrace)) {
-            uint32_t shownDeltaUs = 0x80000000u;
-            const uint64_t familyTime = __atomic_load_n(&at<uint64_t>(this, kSwapInfoTime), __ATOMIC_RELAXED);
-            if (familyTime && latchAbs) {
-                const bool neg = familyTime < latchAbs;
-                uint64_t diffNs = 0;
-                absolutetime_to_nanoseconds(neg ? (latchAbs - familyTime) : (familyTime - latchAbs), &diffNs);
-                const uint64_t diffUs = diffNs / 1000ull;
-                const uint64_t clamped = diffUs > 0x7fffffffull ? 0x7fffffffull : diffUs;
-                shownDeltaUs = neg ? static_cast<uint32_t>(-static_cast<int32_t>(clamped))
-                                   : static_cast<uint32_t>(clamped);
-            }
-            erhaiTraceSlow(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u, shownDeltaUs);
+            const uint64_t meta = (uint64_t(uint32_t(job.content)) << 2) | (latched ? 2ull : 0ull) | 1ull;
+            __atomic_store_n(&fPendingShownMeta, meta, __ATOMIC_RELEASE);
         }
         if (latched) ++fPresentedFlips; else ++fPresentedCopies;
         setProperty("frames-shown", fPresented, 64);
@@ -5213,6 +5204,7 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
     IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     if (at<uint32_t>(swap, kSwapDropReasons)) {
         fPendingRelbufAbs = 0;
+        __atomic_store_n(&fPendingShownMeta, 0ull, __ATOMIC_RELEASE);
         return kIOReturnUnsupported;
     }
     const uint64_t nowAbs = mach_absolute_time();
@@ -5225,6 +5217,22 @@ IOReturn NativeGopDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInf
             pendingLatch, __atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE), familyTime, nowAbs, effectivePeriodAbs(), fHwVsyncLive);
         reportTimeAbs = res.timestampAbs;
         at<uint64_t>(this, kSwapInfoTime) = reportTimeAbs;
+        if (pendingLatch) {
+            const uint64_t shownMeta = __atomic_exchange_n(&fPendingShownMeta, 0ull, __ATOMIC_ACQ_REL);
+            if (shownMeta && erhaiTraceOn(fTrace)) {
+                uint32_t shownDeltaUs = 0x80000000u;
+                if (reportTimeAbs) {
+                    const bool neg = reportTimeAbs < pendingLatch;
+                    uint64_t diffNs = 0;
+                    absolutetime_to_nanoseconds(neg ? (pendingLatch - reportTimeAbs) : (reportTimeAbs - pendingLatch), &diffNs);
+                    const uint64_t diffUs = diffNs / 1000ull;
+                    const uint64_t clamped = diffUs > 0x7fffffffull ? 0x7fffffffull : diffUs;
+                    shownDeltaUs = neg ? static_cast<uint32_t>(-static_cast<int32_t>(clamped))
+                                       : static_cast<uint32_t>(clamped);
+                }
+                erhaiTraceSlow(fTrace, kErhaiTraceShown, uint32_t(shownMeta >> 2), uint32_t((shownMeta >> 1) & 1u), shownDeltaUs);
+            }
+        }
 #if NATIVE_GOP_IOMFB_ABI == 2
         if (swapID)
             (void)iomfbRelbufInfoDispatch(this, swapID, reportTimeAbs, reportTimeAbs);
