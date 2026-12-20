@@ -102,7 +102,17 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
     const bool rising = target > curTarget;
-    if (target == curTarget || (quantum && !rising) || !ds.shouldUpdate(now, rising)) return;
+    if (target == curTarget) {
+        ds.clearLowHold();
+        return;
+    }
+    if (rising) {
+        ds.clearLowHold();
+    } else {
+        if (quantum) return;
+        if (!ds.allowDrop(now)) return;
+    }
+    if (!ds.shouldUpdate(now, rising)) return;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||

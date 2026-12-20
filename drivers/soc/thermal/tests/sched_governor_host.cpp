@@ -786,6 +786,45 @@ void testSm8635DiagnosticsAndDeferredSecondaryDomains()
     CHECK(hw.perfSlot(1, 0) == 13u && hw.perfSlot(2, 0) == 12u);
 }
 
+void testSm8635DebounceDownHoldAndCompositorFloor()
+{
+    Sm8635EpssHarness hw(true);
+    schedState.sched[1].downHoldAbs = governor::kMinDownHoldUs;
+    schedState.sched[1].lowSinceAbs = 0;
+
+    clockNow = 5000000;
+    governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_UI, &heavy};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+
+    // Rise immediately to max on heavy UI thread.
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    const unsigned peakSlot = hw.perfSlot(1, 0);
+    CHECK(peakSlot >= 13u);
+
+    // Switch to idle: must NOT drop before 8 ms sustained low demand.
+    clockNow += 6000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &heavyT, &idleT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) == peakSlot);
+    clockNow += 5000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &idleT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) == peakSlot);
+
+    // Active compositing floor suppresses drop below input knee even after 8 ms + idle.
+    tracker.noteCompositorActive(clockNow, 200000);
+    clockNow += 10000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &idleT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) >= 13u);
+
+    // Once compositing window expires and demand stays low >= 8 ms, drop proceeds.
+    clockNow += 250000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &idleT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) >= 13u); // latches lowSinceAbs
+    clockNow += 9000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &idleT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) < peakSlot);
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -806,6 +845,7 @@ int main()
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, false);
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, true);
     sm8635_callbacks::testSm8635DiagnosticsAndDeferredSecondaryDomains();
+    sm8635_callbacks::testSm8635DebounceDownHoldAndCompositorFloor();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;

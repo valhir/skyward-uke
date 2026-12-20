@@ -215,6 +215,7 @@ inline uint32_t rateLimitUs(const Domain &dom, uint32_t fcRateLimitUs = 0)
 // 5 ms ramp-down avoids inter-frame dips without holding idle background wakes above OPP0.
 constexpr uint32_t kMinUpRateLimitUs = 500;
 constexpr uint32_t kDownRateLimitUs = 5000;
+constexpr uint32_t kMinDownHoldUs = 8000;   // sustained low demand required before stepping down (gov1 debounce)
 
 inline uint32_t upRateLimitUs(const Domain &dom, uint32_t fcRateLimitUs = 0)
 {
@@ -265,6 +266,7 @@ class Tracker {
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
+  uint64_t compositorActiveUntilAbs = 0;
   CoreLoad cores[kCores]{};
   uint32_t interactiveFloorKhz[kMaxDomains] = {
       kInteractiveFloorKhz, kInteractiveFloorKhz, kInteractiveFloorKhz, kInteractiveFloorKhz};
@@ -291,6 +293,22 @@ class Tracker {
     while (until > prev &&
            !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+  }
+
+  void noteCompositorActive(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return;
+    const uint64_t until = now + durationAbs;
+    uint64_t prev = __atomic_load_n(&compositorActiveUntilAbs, __ATOMIC_RELAXED);
+    while (until > prev &&
+           !__atomic_compare_exchange_n(&compositorActiveUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  uint32_t compositorFloorKhz(unsigned domain, uint64_t now) const
+  {
+    const uint64_t until = __atomic_load_n(&compositorActiveUntilAbs, __ATOMIC_ACQUIRE);
+    return (until && now < until) ? inputBoostTarget(domain) : 0u;
   }
 
   uint32_t inputBoostTarget(unsigned domain) const
@@ -517,9 +535,11 @@ class Tracker {
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now, domain);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
-    const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
+    const uint32_t compFloor = compositorFloorKhz(domain, now);
+    uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
+    if (compFloor > floorKhz) floorKhz = compFloor;
     uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
-    if (!hasEligibleWork && !inputFloor && domain < kMaxDomains) {
+    if (!hasEligibleWork && !inputFloor && !compFloor && domain < kMaxDomains) {
       const uint32_t bgCap = __atomic_load_n(&bgSrbCapKhz[domain], __ATOMIC_ACQUIRE);
       if (bgCap && (!cap || bgCap < cap)) cap = bgCap;
     }
@@ -542,9 +562,30 @@ enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 struct SchedutilDomain {
   uint64_t upRateLimitAbs = 0;
   uint64_t downRateLimitAbs = 0;
+  uint64_t downHoldAbs = 0;
+  uint64_t lowSinceAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / power profile / cap)
+
+  void clearLowHold()
+  {
+    if (__atomic_load_n(&lowSinceAbs, __ATOMIC_RELAXED) != 0ull)
+      __atomic_store_n(&lowSinceAbs, 0ull, __ATOMIC_RELEASE);
+  }
+
+  bool allowDrop(uint64_t now)
+  {
+    if (!downHoldAbs) return true;
+    uint64_t since = __atomic_load_n(&lowSinceAbs, __ATOMIC_ACQUIRE);
+    if (!since) {
+      uint64_t expected = 0ull;
+      __atomic_compare_exchange_n(&lowSinceAbs, &expected, now ? now : 1ull, false,
+                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+      return false;
+    }
+    return now >= since && (now - since) >= downHoldAbs;
+  }
 
   bool shouldUpdate(uint64_t now, bool rising = true) const
   {
@@ -589,6 +630,7 @@ struct SchedutilDomain {
         !levelSet(ch, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
+    __atomic_store_n(&lowSinceAbs, 0ull, __ATOMIC_RELEASE);
     return int(target);
   }
 };

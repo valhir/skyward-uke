@@ -593,8 +593,10 @@ static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssM
             __atomic_store_n(&schedState.sched[d].nextLevel, initIdx, __ATOMIC_RELEASE);
             __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(count - 1u), __ATOMIC_RELEASE);
             __atomic_store_n(&schedState.sched[d].lastUpdate, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&schedState.sched[d].lowSinceAbs, 0ull, __ATOMIC_RELEASE);
             nanoseconds_to_absolutetime(uint64_t(upRlUs) * 1000ULL, &schedState.sched[d].upRateLimitAbs);
             nanoseconds_to_absolutetime(uint64_t(downRlUs) * 1000ULL, &schedState.sched[d].downRateLimitAbs);
+            nanoseconds_to_absolutetime(uint64_t(governor::kMinDownHoldUs) * 1000ULL, &schedState.sched[d].downHoldAbs);
             __atomic_store_n(&schedState.domains[d].count, uint8_t(count), __ATOMIC_RELEASE);
         }
 
@@ -653,6 +655,7 @@ static void resetSchedStateForEnable()
     probePendingEpssDomains(gThermalService, gEpssMaps);
     memset(tracker.cores, 0, sizeof(tracker.cores));
     __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
     tracker.base = mach_absolute_time();
     for (unsigned d = 0; d < SchedState::kMaxDomains; ++d) {
         if (!__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
@@ -1280,6 +1283,13 @@ static void governorThread(void *context, wait_result_t)
             desired = ceilingTargets;
             const bool critical = protection.missingHot || status.stage >= 3u;
             const uint64_t nowAbs = mach_absolute_time();
+            if (!critical && !dark && compositorBusy) {
+                uint64_t holdAbs = 0;
+                nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &holdAbs);
+                tracker.noteCompositorActive(nowAbs, holdAbs);
+            } else if (critical || dark) {
+                __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+            }
             for (unsigned d = 0; d < 3u; ++d) {
                 const auto &dom = schedState.domains[d];
                 if (!__atomic_load_n(&dom.count, __ATOMIC_ACQUIRE) || !schedState.ep[d].ready() || !schedState.fcLock[d])
