@@ -151,7 +151,7 @@ llcc_mode = 3
 preempt_mode = 1
 owned_coherent = true
 dpu_ubwc = 2
-dpu_hw_cursor = 1
+dpu_hw_cursor = 0
 
 [thermal]
 # Device-verified tsens-v2 controllers.

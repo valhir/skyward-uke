@@ -1271,7 +1271,7 @@ bool NativeGopDisplay::start(IOService *provider)
         PE_parse_boot_argn("piano-dpu-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         PE_parse_boot_argn("native-gop-display-flip-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         fFlipUbwcAdv = fFlipUbwc && (ubwcAdv != 0);
-        unsigned hwCursor = 1;
+        unsigned hwCursor = 0;
         PE_parse_boot_argn("piano-dpu-cursor", &hwCursor, sizeof(hwCursor));
         PE_parse_boot_argn("native-gop-display-hw-cursor", &hwCursor, sizeof(hwCursor));
         fHwCursorMode = fFlipMode && (hwCursor != 0) && (fCursorMode != 0);

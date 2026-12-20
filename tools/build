@@ -502,7 +502,7 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     # Seeded boots use the NativeMetal/DPU zero-copy display path and the
     # Wi-Fi endpoint's translated DMA window. Explicit boot args still win.
     if seeded:
-        args += ' piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1 piano-wifi-iova=1'
+        args += ' piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=0 piano-wifi-iova=1'
     if profile == 'daily':
         omit = {'-v', 'rootauth=0', 'acm_fastsim=1', 'panic_on_crash_disabled=1'}
         args = ' '.join(t for t in args.split() if t not in omit and not t.startswith('piano-reset-after='))

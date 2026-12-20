@@ -45,7 +45,7 @@ class BootArgsBudgetTest(unittest.TestCase):
             "piano-dpu=2",
             "piano-dpu-flip=4",
             "piano-dpu-ubwc=2",
-            "piano-dpu-cursor=1",
+            "piano-dpu-cursor=0",
             "piano-wifi-iova=1",
         ):
             self.assertIn(expected, seeded)
