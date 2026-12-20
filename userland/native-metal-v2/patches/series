@@ -5,3 +5,4 @@
 0005-a735-unlock-gmem-vsc-msaa-ubwc.patch
 0006-muyu-ubwc-sysctl-machdep.patch
 0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch
+0008-air-loop-iv-sr-dominance-fix.patch

@@ -14,6 +14,7 @@ patches = [
     "userland/native-metal-v2/patches/0005-a735-unlock-gmem-vsc-msaa-ubwc.patch",
     "userland/native-metal-v2/patches/0006-muyu-ubwc-sysctl-machdep.patch",
     "userland/native-metal-v2/patches/0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch",
+    "userland/native-metal-v2/patches/0008-air-loop-iv-sr-dominance-fix.patch",
 ]
 
 [nativemetal_reference]
@@ -43,4 +44,5 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0005-a735-unlock-gmem-vsc-msaa-ubwc.patch" = "172a186e608c9bf78dcb7ce4be2c9d655b132e054f78f2760573553633251b46"
 "userland/native-metal-v2/patches/0006-muyu-ubwc-sysctl-machdep.patch" = "81094738dc9310445155f829394a79a6e28e716b6a57c9274cd9280083eea0ad"
 "userland/native-metal-v2/patches/0007-muyu-sandbox-cache-bo-idle-trim-and-oom-reclaim.patch" = "f26a7392fb2fd0cf4c6640ef5e40607df3702b83fc197a993d51a93cb6834d5f"
-"userland/native-metal-v2/patches/series" = "ac350ddc7d31342a9a4eb4aefa703b4477598d2289c75223c2543d7f87565fad"
+"userland/native-metal-v2/patches/0008-air-loop-iv-sr-dominance-fix.patch" = "38b9ca1fea6793b902e342f647f2aa15bba6e8d758e16679007aa4c85d63c5f4"
+"userland/native-metal-v2/patches/series" = "b0612d421ecd000eec406722c7c6f3b0589f9b107a46ccc5a78462e285330c73"
