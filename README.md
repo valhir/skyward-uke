@@ -143,6 +143,15 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
   - **Safari 历史闪退复现**：扩容至 `115.75 GiB` 后旧 `ENOSPC` 已消除，本轮 WebGL2 场景未复现，待针对具体触发站点抓取退出原因。
   - **开机默认双系统（Stage 0）**：当前 `boot_a` 仍为原厂 Android，未刷写 `boot_a`；需在完整备份并验证 Stage 0 链式引导 Android 与回滚后再讨论。
 
+### 窗口 A/B 实测更新（2026-12-20，12 GB 持久化环境）
+
+> 仍属持久化测试配置（`data-persist=2`）实机观测，不替代纯 RAM 验收；`porting.toml` 等级不升级。
+
+- **显示与 GPU 基线**：`cursor=0, ubwc=2, copy=6, clean=2, flip-lossless=1` 下 100% 零拷贝 UBWC flip（`0` copied），拖窗 `78.2–86.3 fps`（6 s `FrameTrace` 双环 `avg 79.8 fps`、`479` 帧、`0` 回绕）；GPU 稳锁 `950 MHz`、`avg_busy 29.6%`、`gpu_render p50 0.98 ms`、`dpu_work p50 1.20 ms`、`tcap/pcap/ecap=0`；`s400 = CB_FSR FORMAT AArch64`（非 fault）；5 个假警报已排除，真实 `241` 丢失 VSync 主因为 `late_arrival_before_flpreq` `173`（`71.8%`）与 `dpu_work_clean` `63`（`26.1%`）。详见 [known-issues.md](docs/known-issues.md)。
+- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已定位 3 处新 16K 硬阻断，采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复及离线 PR #84 均尚未实机验证）。详见 [MIXED-PAGES-AUDIT.md](docs/MIXED-PAGES-AUDIT.md)。
+- **双真机 FDT 与动态内存前置项**：8 GB / 12 GB 实机 FDT 均确认 `ramoops_region` `0xa7000000`（`1+3 MiB`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`、高空洞按 SKU 位移、12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留；动态内存接入前置项含 `DARWIN_ADT_EXTRA_BYTES`（`256 -> 4096`）与 `finalize_outside()`。详见 [MUYU-DYNAMIC-MEMORY.md](docs/MUYU-DYNAMIC-MEMORY.md)。
+- **`ctkahp` 与 Wi-Fi 观察**：`~/Desktop/persist-check.txt` 跨重启存活，`/chosen/unique-chip-id` 跨重启稳定且非零（`len=8`）；`apfs_keybag_init err=2` 仍见 `2–6` 次（`ctkahp`，因果尚未证实）；`AppleKeyStore` 实连含 `ctkd` 无 `dasd`/`ProactiveSupport`/`LockScreen.appex`；窗口 B 开机 Wi-Fi 未自动关联（手动后 `airportd runs=1, apple-set20`）；`NativeMetal V2 0008` 暂未重种入平板。脱敏只读取证命令见 [known-issues.md](docs/known-issues.md)。
+
 ## 目录结构
 
 | 目录 | 说明 |

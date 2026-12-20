@@ -20,3 +20,76 @@
   - **PMIC RTC（`piano-rtc=1`）**：须搭配本机测得的 `piano-rtc-offset=<UTC - rtc0>` 使用（已验证开机时间准确）。
   - **视频硬解固件与页表**：`piano-video=6 && sharedCore` 下已修复 [PianoVideo.cpp](../drivers/soc/video/PianoVideo/PianoVideo.cpp#L725) 的 `tablePages` 分配（否则 Stage 41 `-17`）；ESP 启动模式须放置 `EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn`（否则 Stage 30 `-12`）。
   - **`boot_a` 默认双系统菜单**：当前 `ErhaiBootBridge.c` 在无 Stage 0 handoff 时可保留 `Android` 选项并通过冷重启回原厂 Android；但未集成/验证 Stage 0 前切勿把纯 UEFI 镜像直接刷入 `boot_a`，否则冷重启无法进入 Android。
+
+## 2026-12-20 窗口 A/B 实测更新
+
+> 以下为 `muyu`（12 GB，持久化测试配置 `data-persist=2`）窗口 A/B 的只读实测与排障记录；不替代 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级不升级。**Stage M0 修复与离线 PR #84 均尚未实机验证**；`NativeMetal V2 0008` 暂未重种入平板。
+
+### 显示与 GPU 性能基线及 5 个已排除假警报
+
+- **零拷贝 UBWC flip 基线**：在 `cursor=0, ubwc=2, copy=6, clean=2, flip-lossless=1` 下达成 **100% 零拷贝 UBWC flip（`0` copied）**，拖动窗口 **`78.2–86.3 fps`**（6 s `FrameTrace` 双环 **`avg 79.8 fps`、`479` 帧、`0` 回绕**）。
+- **GPU 与 DPU 耗时**：GPU 稳锁 **`950 MHz`**、`avg_busy 29.6%`、`gpu_render p50 0.98 ms`、`dpu_work p50 1.20 ms`、`tcap/pcap/ecap=0`。
+- **`s400` 判读修正**：`s400` 为 **`CB_FSR FORMAT AArch64`**（bits `9..10`，`kFsrFaultMask=0xc00001feU`，见 [GpuPowerProbe.cpp](../drivers/soc/gpu/package/GpuPowerProbe.cpp#L1392-L1394)），**非 fault**。
+- **5 个已排除假警报**：
+  1. `swap_wait 0x2d502d5`：`2232/2232` 非阻塞轮询，`0` 阻塞。
+  2. `reportTime-latch = -8356 us`：测量读早一帧。
+  3. `fDefer=2`：`SHOWN->SW_PRG 123 us`。
+  4. `gpu_retire_polled` `31.3%`：零丢 IRQ，系 `WaitFence` 抢锁。
+  5. `gpu_hw_span_events=0`：未传 `sheng-gpu-timeline=1`。
+- **真实 `241` 丢失 VSync 账本**：
+  - `late_arrival_before_flpreq`：**`173`（`71.8%`）** — `ws_main_thread` `45.3%` `CGXRunOneEventPass` + `30%` 帧串行双 GPU 提交 + `finish_external_update` `50/70` `__psynch_cvwait` 等 `rt-submit` offload。
+  - `dpu_work_clean`：**`63`（`26.1%`）** — `clean-skip=0` 下 `1.20 ms` `DC CVAC`。
+  - 其余 `5` 帧（约 `2.1%`）待后续细化采样。
+- **16 KiB 页表支持与策略**：实测 `MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`，SM8635 Gunyah EL1 原生支持 16 KiB 页表；已新发现 3 处 16K 硬阻断（见 [MIXED-PAGES-AUDIT.md](MIXED-PAGES-AUDIT.md)），采用“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”策略（Stage M0 修复尚未实机验证）。
+
+### 双真机 FDT 与 `ramoops` `1+3 MiB` 布局
+
+- 8 GB 与 12 GB 实机 FDT 均已确认：`ramoops_region` `0xa7000000`（`4 MiB` = `1 MiB pstore-console` + `3 MiB muyuPkg FD`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`。
+- 高地址不可分配空洞确认按 SKU 位移；12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留。动态内存设计及 `DARWIN_ADT_EXTRA_BYTES` / `finalize_outside()` 前置项见 [MUYU-DYNAMIC-MEMORY.md](MUYU-DYNAMIC-MEMORY.md)。
+
+### `ctkahp`、`apfs_keybag_init err=2` 与 Wi-Fi 观察
+
+- `~/Desktop/persist-check.txt` 跨重启存活；`/chosen/unique-chip-id` 跨重启稳定且非零（`len=8`）（不记录原值）。
+- 启动日志中 `apfs_keybag_init err=2` 仍见 `2–6` 次（`ctkahp`）；该错误与 Wi-Fi 开机自动关联异常之间的因果关系**尚未证实**。
+- `AppleKeyStore` 实连含 `ctkd`，无 `dasd` / `ProactiveSupport` / `LockScreen.appex`。
+- 窗口 B 开机 Wi-Fi 未自动关联；手动关联后 `airportd runs=1, apple-set20`，`dmesg` 滚动覆盖早期 `join-trace`。
+- `NativeMetal V2 0008` 暂未重种入平板。
+
+#### 开机 `<30s` 只读取证命令模板（脱敏）
+
+> [!NOTE]
+> 以下命令均为只读检查，不含 IP、密码、MAC、序列号或 `/chosen/unique-chip-id` 原值。排查期间**严禁**修改或清空 `System.keychain`。
+
+```sh
+# 1. 开机 <30s 执行：提取前 2 分钟 ctkahp / ctkd / airportd / keybag / AppleKeyStore 日志
+log show --last 2m --style compact --info \
+  --predicate '(process == "ctkahp" OR process == "ctkd" OR process == "airportd" OR eventMessage CONTAINS[c] "apfs_keybag_init" OR eventMessage CONTAINS[c] "AppleKeyStore")'
+
+# 2. 仅核对 /chosen/unique-chip-id 字节长度与是否非零（不打印原值）
+ioreg -p IODeviceTree -n chosen -r -l -a | python3 -c '
+import plistlib, sys
+data = plistlib.loads(sys.stdin.buffer.read())
+for it in (data if isinstance(data, list) else [data]):
+    v = it.get("unique-chip-id")
+    if isinstance(v, (bytes, bytearray)):
+        print(f"unique-chip-id: len={len(v)} nonzero={any(v)}")
+'
+
+# 3. 只读查看 ctkahp launchd 状态与 entitlements
+launchctl print "system/com.apple.ctkahp" 2>/dev/null | head -n 40 || true
+launchctl print "gui/$(id -u)/com.apple.ctkahp.agent" 2>/dev/null | head -n 40 || true
+for p in $(ps -axo comm | awk '/ctkahp$/{print}' | sort -u); do
+  echo "=== $p ==="
+  codesign -d --entitlements - "$p" 2>&1 || true
+done
+
+# 4. 若驻留进程未命中，检查常见 ctkahp 可执行路径的 entitlements
+for bin in \
+  /System/Library/Frameworks/CryptoTokenKit.framework/ctkahp.bundle/Contents/MacOS/ctkahp \
+  /System/Library/Frameworks/CryptoTokenKit.framework/PlugIns/ctkahp.appex/Contents/MacOS/ctkahp; do
+  if [ -f "$bin" ]; then
+    echo "=== $bin ==="
+    codesign -d --entitlements - "$bin" 2>&1 || true
+  fi
+done
+```

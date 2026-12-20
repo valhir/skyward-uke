@@ -91,10 +91,13 @@
 - `DarwinLoader.c` 启动流：
   1. 检查 `HANDOFF_HAS(mHandoff, fdt) && mHandoff->fdt != NULL`，缺失立即拒启。
   2. 调用 `mm_parse_fdt()` 解析实时 FDT，合并 `kMuyuBoardReserved`。
-  3. 仅当 ADT `/chosen` 占位属性存在时，原地/扩容写入 `dram-base`、`dram-size`、`darwinboot-dram-banks`、`darwinboot-memory-size`、`darwinboot-memory-excluded`、`darwinboot-memory-outside`（定长 `128 * 16` 字节），替代现有的编译期 `match_chosen()` 静态校验。
-  4. `ExitBootServices()` 后继续复用 [MemoryHandoff.inc](../boot/darwin/MemoryHandoff.inc) 的 `finalize_outside()`（将参数从全局 `OutsideEligible` 数组改为 `fdPlan.outside_eligible` 与 `fdPlan.eligible_count`）。
+  3. 仅当 ADT `/chosen` 占位属性存在时，原地/扩容写入 `dram-base`、`dram-size`、`darwinboot-dram-banks`、`darwinboot-memory-size`、`darwinboot-memory-excluded`、`darwinboot-memory-outside`（定长 `128 * 16` 字节），替代现有的编译期 `match_chosen()` 静态校验。**前置项**：[DarwinBundle.h](../boot/darwin/DarwinBundle.h#L15) 的 `DARWIN_ADT_EXTRA_BYTES`（用于 [DarwinLoader.c](../boot/darwin/DarwinLoader.c#L205) 计算 `tree_cap`）须从 **`256` 扩至 `4096`**（`256 -> 4096`），以容纳定长 `2048` 字节的 `darwinboot-memory-outside` 及其他动态 `/chosen` 属性扩容。
+  4. `ExitBootServices()` 后继续复用 [MemoryHandoff.inc](../boot/darwin/MemoryHandoff.inc#L82) 的 `finalize_outside()`（调用点 [DarwinLoader.c](../boot/darwin/DarwinLoader.c#L353)）。**接线前置项**：当前实现在 [MemoryHandoff.inc](../boot/darwin/MemoryHandoff.inc#L87-L88) 直接引用编译期全局 `OutsideEligible` 数组，须改为接收参数 `fdPlan.outside_eligible` 与 `fdPlan.eligible_count`。
+- **双真机实时 FDT 确认项（2026-12-20，仅结构核实；动态解析尚未实机验证）**：
+  - 8 GB 与 12 GB 实机 FDT 均确认：`ramoops_region` `0xa7000000`（`4 MiB` = `1 MiB pstore-console` + `3 MiB muyuPkg FD`）、`splash_region` `0xe3940000`（`43 MiB`）、`pmk8550@0/sdam@7100` 原厂子节点 `restart@48` / `wr_thermal-flag@58` / `alarm-log@76`。
+  - 高地址不可分配空洞确认按 SKU 位移（具体区间见第 1 节）；12 GB 顶部 `1 MiB` `0xafff00000..0xb00000000` 保守保留。
 - **已识别的后续审计项（暂未改动原文件）**：
-  - [boards/muyu/muyu.dts](../boards/muyu/muyu.dts) 当前只声明 `ramoops@a7000000` 为 `0x100000`（`1 MiB`），而 [pins/firmware.lock.toml](../pins/firmware.lock.toml) 使用 `0xA7000000..0xA7400000`（`4 MiB`，实时 FDT `ramoops_region` 亦为 `4 MiB`）。若未来遇到省略 `ramoops_region` 的精简 FDT，需核实是否应将板级 `ramoops` 声明扩至 `4 MiB`。
+  - [boards/muyu/muyu.dts](../boards/muyu/muyu.dts#L26) 当前只声明 `ramoops@a7000000` 为 `0x100000`（`1 MiB`），而 [pins/firmware.lock.toml](../pins/firmware.lock.toml) 与双真机实时 FDT 的 `ramoops_region` 均为 `0xA7000000..0xA7400000`（`4 MiB` = `1 MiB pstore-console` + `3 MiB muyuPkg FD`）。若未来遇到省略 `ramoops_region` 的精简 FDT，需核实是否应将板级 `ramoops` 声明扩至 `4 MiB`。
   - [VideoGeometry.h](../drivers/soc/video/PianoVideo/VideoGeometry.h) 仍硬编码 `kMuyuTotalRamMiB = 12288u` / `kMuyuHlosUsableMiB = 11574u` 用于会话预算策略；动态内存接入后建议改为读取 `hw.memsize` 或 `darwinboot-dram-banks` 总容量，为 8 GB 机型自动收紧并发预算。
   - [VideoHw.h](../drivers/soc/video/PianoVideo/VideoHw.h) 的保守 `kXnuDramEnd` 与 3 段高地址空洞目前覆盖了 8 GB 样本空洞，但 `kXnuDramEnd` 仍高于 8 GB 物理顶部 `4 GiB`；后续可考虑由 ADT 注入实际空洞列表以强化 Video SMMU 边界。
 

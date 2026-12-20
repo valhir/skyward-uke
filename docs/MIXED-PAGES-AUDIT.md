@@ -1,6 +1,6 @@
 # SM8635 混合页与默认参数审计
 
-> 审计日期 2026-12-18。本文是主机侧静态审计，未进行设备启动。所有未证实的 SM8635/Cliffs 硬件缺口均待对照 muyu 实时 FDT/厂商模块核实。没有把主机测试或代码检查升级为 `ram-verified` / `installed-verified`。
+> 审计日期 2026-12-18。本文主体是主机侧静态审计，未进行设备启动。2026-12-20 窗口 A/B 只读寄存器实测结果见文末 [2026-12-20 实测更新](#2026-12-20-实测更新tgran16-与迁移策略)。所有未证实的 SM8635/Cliffs 硬件缺口均待对照 muyu 实时 FDT/厂商模块核实。没有把主机测试或代码检查升级为 `ram-verified` / `installed-verified`。
 
 ## 结论摘要
 
@@ -43,7 +43,7 @@
 
 以下项目没有从本仓源码得到足够证据，必须标注“待对照 muyu 实时 FDT/厂商模块核实”。
 
-- CPU 页模式、内核 `CONFIG_XNU_ARM64_16K_PAGES` 是否在目标构建启用，以及 CPU 与设备 IOMMU 是否确实采用混合页。
+- CPU 页模式：SM8635 Gunyah EL1 已实测支持 16 KiB 页表（见下文 `MuyuTGran16=1`）；内核 `CONFIG_XNU_ARM64_16K_PAGES` 是否在目标构建启用，以及 CPU 与设备 IOMMU 混合页运行态仍待 Stage M0→M5 验证。
 - UFS、DPU、GPU、Video、Wi-Fi SMMU 的 granule、IAS/OAS、stream ID、context bank 和页表 walk 参数。
 - Adreno 735 的 GMU/SQE/ZAP 固件页布局、UBWC 4 scanout 约束和真实 OPP 表。
 - DPU panel stride、DSC buffer 对齐、cursor/overlay 的最小物理页要求。
@@ -60,3 +60,14 @@
 ### 现有 CPU 页抽象的补充
 
 `drivers/soc/gpu/drivers/Adreno740/NativeAdrenoMemory.h:26` 已明确区分内核页（macOS 可为 16 KiB）与 GPU 4 KiB 页，`NativeAdrenoCpu.cpp:26-68` 通过 `page_size`、`vm_map_page_size(kernel_map)` 和设备 granule 做运行时审计。这是可复用的正确边界。后续改动应沿用该接口，避免在 UFS/DPU/Video/Wi-Fi 中重新引入全局 `PAGE_SIZE` 替换。
+
+## 2026-12-20 实测更新：TGran16 与迁移策略
+
+> 本节为 12 GB `muyu` 窗口 A/B 持久化调试环境下的只读硬件属性读取与代码审计结论，不替代纯 RAM 验收，`porting.toml` 等级不升级。
+
+- **SM8635 Gunyah EL1 页表粒度实测**：[MuyuGpu.cpp](../drivers/soc/gpu/macos/MuyuGpu.cpp#L204-L215) 读取 `ID_AA64MMFR0_EL1` 后输出 **`MuyuTGran4=0`、`MuyuTGran64=0`、`MuyuTGran16=1`**，确认 SM8635 Gunyah EL1 原生支持 16 KiB 页表。
+- **新发现的 3 个 16K 硬阻断**（迁移 16 KiB CPU 页前必须解除；设备侧 SMMU 仍保持 4 KiB）：
+  1. [DpuFlip.cpp](../drivers/soc/display/PianoDpu/DpuFlip.cpp#L332-L333)：`aperturePage()` 硬性要求 `page_size == 4096`，并以 `ppnum_t(pa >> 12)` 调用 `pmap_valid_page()`；
+  2. [DpuFlip.cpp](../drivers/soc/display/PianoDpu/DpuFlip.cpp#L611)：`surfaceAttributes()` 以 `ppnum_t(pa >> 12)` 调用 `pmap_cache_attributes()`；
+  3. [DramStage1.h](../drivers/common/smmu/DramStage1.h#L160)：`collectXnu()` 以 `ppnum_t(pa / kPage)`（`kPage = 1ull << 12`，见 [DramStage1.h](../drivers/common/smmu/DramStage1.h#L15)）调用 `pmap_valid_page()`。
+- **迁移策略与当前状态**：采用 **“先冲 120 fps、后迁 16 KiB（Stage M0→M5）”** 路线。当前仍保持默认 4 KiB 构建及全部设备页 4 KiB；**Stage M0 修复尚未实机验证**。
