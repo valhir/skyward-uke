@@ -3,15 +3,32 @@
 #define PAGE_BYTES UINT64_C(4096)
 #define ADDRESS_MASK UINT64_C(0x0000fffffffff000)
 
+static int block_is_contiguous_64k(const uint64_t *ptes)
+{
+    uint64_t first = ptes[0] & ~ARM_SMMU_4K_PTE_CONTIGUOUS;
+    if ((first & 3u) != 3u) return 0;
+    uint64_t base_pa = first & ADDRESS_MASK;
+    if (base_pa & UINT64_C(0xffff)) return 0;
+    uint64_t base_attr = first & ~ADDRESS_MASK;
+    for (unsigned m = 1; m < ArmSmmu4KContiguousPages; ++m) {
+        uint64_t cur = ptes[m] & ~ARM_SMMU_4K_PTE_CONTIGUOUS;
+        if ((cur & 3u) != 3u) return 0;
+        if ((cur & ~ADDRESS_MASK) != base_attr) return 0;
+        if ((cur & ADDRESS_MASK) != base_pa + (uint64_t)m * PAGE_BYTES) return 0;
+    }
+    return 1;
+}
+
 static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
     const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
-    size_t capacity, ArmSmmu4KResult *result, unsigned upper)
+    size_t capacity, ArmSmmu4KResult *result, unsigned upper, unsigned flags)
 {
     if (!result) return ArmSmmu4KArgument;
     result->root_physical = result->mair = 0;
     result->table_pages = result->leaf_pages = result->start_level = 0;
     result->upper_region = 0;
     if (!config || !ranges || !range_count || !tables || !capacity ||
+        (flags & ~ArmSmmu4KBuildFlagContiguous) ||
         capacity > SIZE_MAX / PAGE_BYTES || range_count > SIZE_MAX / sizeof(*ranges) ||
         config->input_bits < 32 || config->input_bits > 48 ||
         !(config->output_bits == 32 || config->output_bits == 36 || config->output_bits == 40 ||
@@ -87,6 +104,42 @@ static ArmSmmu4KStatus build_region(const ArmSmmu4KConfig *config,
             tables[table * 512 + ((va >> 12) & 511)] = (r->physical + offset) | attributes;
         }
     }
+    if (flags & ArmSmmu4KBuildFlagContiguous) {
+        int have_prev = 0;
+        uint64_t prev_block = 0;
+        for (size_t i = 0; i < range_count; ++i) {
+            const ArmSmmu4KRange *r = &ranges[i];
+            uint64_t cur = r->iova;
+            uint64_t last = r->iova + (r->bytes - 1);
+            for (;;) {
+                uint64_t block = cur & ~UINT64_C(0xffff);
+                if (!have_prev || block != prev_block) {
+                    have_prev = 1;
+                    prev_block = block;
+                    size_t table = 0;
+                    int present = 1;
+                    for (unsigned level = start; level < 3; ++level) {
+                        unsigned shift = 39 - 9 * level;
+                        unsigned width = level == start ? config->input_bits - shift : 9;
+                        size_t slot = table * 512 + ((block >> shift) & ((1u << width) - 1));
+                        if (!tables[slot]) { present = 0; break; }
+                        table = (size_t)(((tables[slot] & ADDRESS_MASK) - pool) / PAGE_BYTES);
+                    }
+                    if (present) {
+                        size_t base_slot = table * 512 + ((block >> 12) & 0x1f0u);
+                        if (block_is_contiguous_64k(&tables[base_slot])) {
+                            for (unsigned m = 0; m < ArmSmmu4KContiguousPages; ++m)
+                                tables[base_slot + m] |= ARM_SMMU_4K_PTE_CONTIGUOUS;
+                        }
+                    }
+                }
+                uint64_t rem = last - cur;
+                uint64_t step = UINT64_C(0x10000) - (cur & UINT64_C(0xffff));
+                if (step - 1 >= rem) break;
+                cur += step;
+            }
+        }
+    }
     result->root_physical = pool;
     result->mair = 0xff44;
     result->table_pages = required;
@@ -100,12 +153,26 @@ ArmSmmu4KStatus ArmSmmu4KBuild(const ArmSmmu4KConfig *config,
     const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
     size_t capacity, ArmSmmu4KResult *result)
 {
-    return build_region(config,ranges,range_count,tables,capacity,result,0);
+    return build_region(config,ranges,range_count,tables,capacity,result,0,0);
 }
 
 ArmSmmu4KStatus ArmSmmu4KBuildUpper(const ArmSmmu4KConfig *config,
     const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
     size_t capacity, ArmSmmu4KResult *result)
 {
-    return build_region(config,ranges,range_count,tables,capacity,result,1);
+    return build_region(config,ranges,range_count,tables,capacity,result,1,0);
+}
+
+ArmSmmu4KStatus ArmSmmu4KBuildWithFlags(const ArmSmmu4KConfig *config,
+    const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
+    size_t capacity, unsigned flags, ArmSmmu4KResult *result)
+{
+    return build_region(config,ranges,range_count,tables,capacity,result,0,flags);
+}
+
+ArmSmmu4KStatus ArmSmmu4KBuildUpperWithFlags(const ArmSmmu4KConfig *config,
+    const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
+    size_t capacity, unsigned flags, ArmSmmu4KResult *result)
+{
+    return build_region(config,ranges,range_count,tables,capacity,result,1,flags);
 }

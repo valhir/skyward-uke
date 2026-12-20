@@ -3,6 +3,25 @@
 #define PAGE UINT64_C(4096)
 #define PA_MASK UINT64_C(0x0000fffffffff000)
 
+static uint64_t load_desc_acquire(const volatile uint64_t *p)
+{return __atomic_load_n(p,__ATOMIC_ACQUIRE);}
+static void store_desc_release(volatile uint64_t *p,uint64_t value)
+{__atomic_store_n(p,value,__ATOMIC_RELEASE);}
+static int block_is_contiguous_64k(const uint64_t *ptes)
+{
+    uint64_t first=ptes[0]&~ARM_SMMU_4K_PTE_CONTIGUOUS;
+    if((first&3u)!=3u)return 0;
+    uint64_t base_pa=first&PA_MASK;
+    if(base_pa&UINT64_C(0xffff))return 0;
+    uint64_t base_attr=first&~PA_MASK;
+    for(unsigned m=1;m<ArmSmmu4KContiguousPages;++m) {
+        uint64_t cur=ptes[m]&~ARM_SMMU_4K_PTE_CONTIGUOUS;
+        if((cur&3u)!=3u)return 0;
+        if((cur&~PA_MASK)!=base_attr)return 0;
+        if((cur&PA_MASK)!=base_pa+(uint64_t)m*PAGE)return 0;
+    }
+    return 1;
+}
 static int output_width(unsigned bits)
 {return bits==32 || bits==36 || bits==40 || bits==42 || bits==44 || bits==48;}
 static int pages_valid(const ArmSmmu4KTablePages *p)
@@ -205,10 +224,37 @@ static int any_in(const ArmSmmu4KRange *ranges,size_t count,const ArmSmmu4KRange
 /* The tables as they are, against the ranges (and the changes, with map telling what they leave): every table descriptor names a page
  * of the arena's own; an absent table covers nothing mapped; a leaf holds its range's descriptor, or zero. Entries outside the
  * aperture are zero. Tables are kept once made, so a present table may cover nothing. *seen counts the tables visited. */
+static int block_eligible_in_ranges(const ArmSmmu4KRange *ranges,size_t count,uint64_t block_va)
+{
+    uint64_t base_pa=0,base_attr=0;
+    for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+        uint64_t va=block_va+(uint64_t)m*PAGE;
+        const ArmSmmu4KRange *r=find(ranges,count,va);
+        if(!r)return 0;
+        uint64_t d=descriptor(r,va);
+        if(m==0) {
+            base_pa=d&PA_MASK;
+            if(base_pa&UINT64_C(0xffff))return 0;
+            base_attr=d&~PA_MASK;
+        } else {
+            if((d&~PA_MASK)!=base_attr || (d&PA_MASK)!=base_pa+(uint64_t)m*PAGE)return 0;
+        }
+    }
+    return 1;
+}
+static int block_has_survivor(const ArmSmmu4KRange *before,size_t before_count,
+    const ArmSmmu4KRange *changes,size_t change_count,uint64_t block_va)
+{
+    for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+        uint64_t va=block_va+(uint64_t)m*PAGE;
+        if(expected(before,before_count,va) && !find(changes,change_count,va))return 1;
+    }
+    return 0;
+}
 static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     unsigned level,const volatile uint64_t *table,uint64_t prefix,size_t *seen,
     const ArmSmmu4KRange *ranges,size_t count,const ArmSmmu4KRange *changes,size_t changed,
-    unsigned map,ArmSmmu4KLiveResult *r)
+    unsigned map,unsigned flags,ArmSmmu4KLiveResult *r)
 {
     uint64_t limit=UINT64_C(1)<<a->config.input_bits;
     uint64_t low=a->iova&(limit-1),high=low+a->bytes-1;
@@ -216,6 +262,8 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
     unsigned shift=39-9*level;
     unsigned width=level==shape->start_level?a->config.input_bits-shift:9;
     size_t range_cursor=0,change_cursor=0;
+    const unsigned check_contig=(level==3) && ((flags&ArmSmmu4KLiveFlagContiguous)!=0);
+    uint64_t grp_actual[16]={0},grp_want[16]={0};
     ++*seen;
     if(level==3) {
         uint64_t first=a->upper_region ? prefix|~(limit-1) : prefix;
@@ -224,7 +272,7 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
     for(unsigned slot=0;slot<512;++slot) {
         uint64_t begin=prefix+((uint64_t)slot<<shift),span=UINT64_C(1)<<shift;
         int inside=slot<(1u<<width) && begin<=high && low<begin+span;
-        uint64_t value=table[slot];++r->descriptor_reads;
+        uint64_t value=load_desc_acquire(&table[slot]);++r->descriptor_reads;
         uint64_t va=a->upper_region ? begin|~(limit-1) : begin;
         if(!inside) {if(value)return ArmSmmu4KStateMismatch;continue;}
         if(level<3) {
@@ -236,7 +284,7 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
             if(value!=(physical|3u) || physical>=physical_limit || physical==shape->root_physical)return ArmSmmu4KStateMismatch;
             const volatile uint64_t *child=a->pages->find(a->pages->cookie,physical);
             if(!child)return ArmSmmu4KStateMismatch;
-            ArmSmmu4KStatus status=walk(a,shape,level+1,child,begin,seen,ranges,count,changes,changed,map,r);
+            ArmSmmu4KStatus status=walk(a,shape,level+1,child,begin,seen,ranges,count,changes,changed,map,flags,r);
             if(status!=ArmSmmu4KSuccess)return status;
             continue;
         }
@@ -247,7 +295,21 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
             const ArmSmmu4KRange *r0=scan(ranges,count,&range_cursor,va);
             want=r0?descriptor(r0,va):0;
         }
-        if(value!=want)return ArmSmmu4KStateMismatch;
+        if(!check_contig) {
+            if(value!=want)return ArmSmmu4KStateMismatch;
+        } else {
+            unsigned m=slot&15u;
+            if((value&~ARM_SMMU_4K_PTE_CONTIGUOUS)!=want)return ArmSmmu4KStateMismatch;
+            grp_actual[m]=value;grp_want[m]=want;
+            if(m==15u) {
+                int eligible=block_is_contiguous_64k(grp_want);
+                uint64_t cbit=grp_actual[0]&ARM_SMMU_4K_PTE_CONTIGUOUS;
+                if(!eligible && cbit)return ArmSmmu4KStateMismatch;
+                for(unsigned k=1;k<ArmSmmu4KContiguousPages;++k) {
+                    if((grp_actual[k]&ARM_SMMU_4K_PTE_CONTIGUOUS)!=cbit)return ArmSmmu4KStateMismatch;
+                }
+            }
+        }
     }
     return ArmSmmu4KSuccess;
 }
@@ -265,18 +327,18 @@ static ArmSmmu4KStatus leaf_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState
     for(unsigned level=shape->start_level;level<3;++level) {
         unsigned shift=39-9*level,width=level==shape->start_level?a->config.input_bits-shift:9;
         size_t slot=(size_t)((va>>shift)&((UINT64_C(1)<<width)-1));
-        uint64_t value=table[slot];++r->descriptor_reads;
+        uint64_t value=load_desc_acquire(&table[slot]);++r->descriptor_reads;
         if(!value) {
             if(!create)return ArmSmmu4KSuccess;
             uint64_t physical=0;volatile uint64_t *page=0;
             if(a->pages->allocate(a->pages->cookie,&physical,&page))return ArmSmmu4KCapacity;
             if(!page || (physical&4095) || physical>=physical_limit || a->pages->find(a->pages->cookie,physical)!=page)
                 return ArmSmmu4KStateMismatch;
-            ++state->tables.table_pages;
-            for(size_t i=0;i<512;++i) {++r->descriptor_reads;if(page[i])return ArmSmmu4KStateMismatch;}
+            for(size_t i=0;i<512;++i) {++r->descriptor_reads;if(load_desc_acquire(&page[i]))return ArmSmmu4KStateMismatch;}
             if(visibility->publish_table_page(visibility->cookie,page,4096))return ArmSmmu4KIoError;
             ++r->published_pages;
-            value=physical|3u;table[slot]=value;++r->descriptor_writes;
+            ++state->tables.table_pages;
+            value=physical|3u;store_desc_release(&table[slot],value);++r->descriptor_writes;
             if(visibility->publish_table_page(visibility->cookie,table,4096))return ArmSmmu4KIoError;
             ++r->published_pages;
         }
@@ -305,26 +367,100 @@ static ArmSmmu4KStatus leaf_entry_cached(const ArmSmmu4KLiveArena *a,ArmSmmu4KLi
  * operation replaces (nothing for a map, its range's descriptor for an unmap; an absent table holds nothing), after it what the
  * operation wrote. */
 static ArmSmmu4KStatus verify_changed(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
-    const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,ArmSmmu4KLiveResult *r)
+    const ArmSmmu4KRange *changes,size_t changed,unsigned map,unsigned after,unsigned flags,ArmSmmu4KLiveResult *r)
 {
     struct leaf_cache cache={0,0};
+    const unsigned use_contig=(flags&ArmSmmu4KLiveFlagContiguous)!=0;
+    int have_block=0,block_contig=0;uint64_t last_block=0;
     for(size_t i=0;i<changed;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
         const uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
         ArmSmmu4KStatus status=leaf_entry_cached(a,state,visibility,va,&cache,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)return status;
-        const uint64_t want=(map==after)?descriptor(&changes[i],va):0;
+        uint64_t want=(map==after)?descriptor(&changes[i],va):0;
+        if(use_contig && map && after) {
+            uint64_t block=va&~UINT64_C(0xffff);
+            if(!have_block || block!=last_block) {
+                have_block=1;last_block=block;block_contig=block_eligible_in_ranges(changes,changed,block);
+            }
+            if(block_contig)want|=ARM_SMMU_4K_PTE_CONTIGUOUS;
+        }
         ++r->descriptor_reads;
-        if((entry?*entry:0)!=want)return ArmSmmu4KStateMismatch;
+        uint64_t actual=entry?load_desc_acquire(entry):0;
+        if(use_contig && !map && !after)actual&=~ARM_SMMU_4K_PTE_CONTIGUOUS;
+        if(actual!=want)return ArmSmmu4KStateMismatch;
+    }
+    return ArmSmmu4KSuccess;
+}
+static ArmSmmu4KStatus verify_unmap_blocks(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
+    const ArmSmmu4KRange *before,size_t before_count,const ArmSmmu4KRange *changes,size_t change_count,ArmSmmu4KLiveResult *r)
+{
+    struct leaf_cache cache={0,0};
+    int have_prev=0;uint64_t prev_block=0;
+    for(size_t i=0;i<change_count;++i) {
+        uint64_t cur=changes[i].iova,last=changes[i].iova+(changes[i].bytes-1);
+        for(;;) {
+            uint64_t block=cur&~UINT64_C(0xffff);
+            if(!have_prev || block!=prev_block) {
+                have_prev=1;prev_block=block;
+                volatile uint64_t *entry,*leaf;
+                ArmSmmu4KStatus status=leaf_entry_cached(a,state,visibility,block,&cache,&entry,&leaf,r);
+                if(status!=ArmSmmu4KSuccess)return status;
+                if(!leaf)return ArmSmmu4KStateMismatch;
+                size_t slot0=(size_t)((block>>12)&0x1f0u);
+                uint64_t want_base[16];
+                int any_c=0,all_c=1;
+                for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                    uint64_t actual=load_desc_acquire(&leaf[slot0+m]);++r->descriptor_reads;
+                    want_base[m]=expected(before,before_count,block+(uint64_t)m*PAGE);
+                    if((actual&~ARM_SMMU_4K_PTE_CONTIGUOUS)!=want_base[m])return ArmSmmu4KStateMismatch;
+                    if(actual&ARM_SMMU_4K_PTE_CONTIGUOUS)any_c=1;else all_c=0;
+                }
+                if(any_c && (!all_c || !block_is_contiguous_64k(want_base)))return ArmSmmu4KStateMismatch;
+            }
+            uint64_t rem=last-cur,step=UINT64_C(0x10000)-(cur&UINT64_C(0xffff));
+            if(step-1>=rem)break;
+            cur+=step;
+        }
+    }
+    return ArmSmmu4KSuccess;
+}
+static ArmSmmu4KStatus verify_unmap_blocks_after(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
+    const ArmSmmu4KRange *before,size_t before_count,const ArmSmmu4KRange *changes,size_t change_count,ArmSmmu4KLiveResult *r)
+{
+    struct leaf_cache cache={0,0};
+    int have_prev=0;uint64_t prev_block=0;
+    for(size_t i=0;i<change_count;++i) {
+        uint64_t cur=changes[i].iova,last=changes[i].iova+(changes[i].bytes-1);
+        for(;;) {
+            uint64_t block=cur&~UINT64_C(0xffff);
+            if(!have_prev || block!=prev_block) {
+                have_prev=1;prev_block=block;
+                volatile uint64_t *entry,*leaf;
+                ArmSmmu4KStatus status=leaf_entry_cached(a,state,visibility,block,&cache,&entry,&leaf,r);
+                if(status!=ArmSmmu4KSuccess)return status;
+                if(!leaf)return ArmSmmu4KStateMismatch;
+                size_t slot0=(size_t)((block>>12)&0x1f0u);
+                for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                    uint64_t va=block+(uint64_t)m*PAGE;
+                    uint64_t want=find(changes,change_count,va)?0:expected(before,before_count,va);
+                    uint64_t actual=load_desc_acquire(&leaf[slot0+m]);++r->descriptor_reads;
+                    if(actual!=want)return ArmSmmu4KStateMismatch;
+                }
+            }
+            uint64_t rem=last-cur,step=UINT64_C(0x10000)-(cur&UINT64_C(0xffff));
+            if(step-1>=rem)break;
+            cur+=step;
+        }
     }
     return ArmSmmu4KSuccess;
 }
 static ArmSmmu4KStatus verify(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *shape,
     const ArmSmmu4KRange *ranges,size_t count,const ArmSmmu4KRange *changes,size_t changed,
-    unsigned map,ArmSmmu4KLiveResult *r)
+    unsigned map,unsigned flags,ArmSmmu4KLiveResult *r)
 {
     const volatile uint64_t *root=a->pages->find(a->pages->cookie,shape->root_physical);
     if(!root)return ArmSmmu4KStateMismatch;
     size_t seen=0;
-    ArmSmmu4KStatus status=walk(a,shape,shape->start_level,root,0,&seen,ranges,count,changes,changed,map,r);
+    ArmSmmu4KStatus status=walk(a,shape,shape->start_level,root,0,&seen,ranges,count,changes,changed,map,flags,r);
     return status==ArmSmmu4KSuccess && seen!=shape->table_pages?ArmSmmu4KStateMismatch:status;
 }
 ArmSmmu4KStatus ArmSmmu4KLivePrepare(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state)
@@ -334,7 +470,7 @@ ArmSmmu4KStatus ArmSmmu4KLivePrepare(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveSt
     ArmSmmu4KStatus status=layout(a,&shape);
     if(status!=ArmSmmu4KSuccess)return status;
     const volatile uint64_t *root=a->pages->find(a->pages->cookie,shape.root_physical);
-    for(size_t i=0;i<512;++i)if(root[i])return ArmSmmu4KStateMismatch;
+    for(size_t i=0;i<512;++i)if(load_desc_acquire(&root[i]))return ArmSmmu4KStateMismatch;
     shape.table_pages=1;
     state->tables=shape;state->generation=0;state->prepared=1;state->context_offset=0;
     return ArmSmmu4KSuccess;
@@ -344,12 +480,12 @@ static int same_config(const ArmSmmu4KConfig *a,const ArmSmmu4KConfig *b)
     return a && b && a->input_bits==b->input_bits && a->output_bits==b->output_bits &&
         a->table_physical==b->table_physical && a->leaf_budget==b->leaf_budget;
 }
-ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLiveState *state,
-    const ArmSmmu4KRange *ranges,size_t count,ArmSmmu4KLiveResult *r)
+ArmSmmu4KStatus ArmSmmu4KLiveAuditFlags(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLiveState *state,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned flags,ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
-    if(!state || !state->prepared || state->poisoned)return ArmSmmu4KArgument;
+    if(!state || !state->prepared || state->poisoned || (flags&~(ArmSmmu4KLiveFlagContiguous|ArmSmmu4KLiveFlagGroup16K)))return ArmSmmu4KArgument;
     ArmSmmu4KResult shape;
     ArmSmmu4KStatus status=layout(a,&shape);
     if(status!=ArmSmmu4KSuccess)return status;
@@ -359,9 +495,12 @@ ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLi
     size_t leaves=0;
     status=validate_ranges(a,ranges,count,&leaves);if(status!=ArmSmmu4KSuccess)return status;
     if(leaves!=state->tables.leaf_pages)return ArmSmmu4KArgument;
-    status=verify(a,&state->tables,ranges,count,0,0,0,r);
+    status=verify(a,&state->tables,ranges,count,0,0,0,flags,r);
     r->complete=status==ArmSmmu4KSuccess;return status;
 }
+ArmSmmu4KStatus ArmSmmu4KLiveAudit(const ArmSmmu4KLiveArena *a,const ArmSmmu4KLiveState *state,
+    const ArmSmmu4KRange *ranges,size_t count,ArmSmmu4KLiveResult *r)
+{return ArmSmmu4KLiveAuditFlags(a,state,ranges,count,0,r);}
 static int touches_pool(const ArmSmmu4KRange *r,const ArmSmmu4KLiveArena *a)
 {return a->pages->overlaps(a->pages->cookie,r->physical,r->bytes)!=0;}
 /* aliases=0 (an update that is not its region's whole-verification one) trusts the existing ranges: each was checked as a change when it
@@ -408,30 +547,37 @@ static ArmSmmu4KStatus context_metadata(const ArmSmmu4KContextConfig *context,
     }
     return ArmSmmu4KSuccess;
 }
-ArmSmmu4KStatus ArmSmmu4KLiveAuditContext(const ArmSmmu4KContextConfig *context,
-    const ArmSmmu4KLiveRegion *lower,const ArmSmmu4KLiveRegion *upper,ArmSmmu4KLiveResult *r)
+ArmSmmu4KStatus ArmSmmu4KLiveAuditContextFlags(const ArmSmmu4KContextConfig *context,
+    const ArmSmmu4KLiveRegion *lower,const ArmSmmu4KLiveRegion *upper,unsigned flags,ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
+    if(flags&~(ArmSmmu4KLiveFlagContiguous|ArmSmmu4KLiveFlagGroup16K))return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=context_metadata(context,lower,upper,1);if(status)return status;
     const ArmSmmu4KLiveRegion *regions[]={lower,upper};
     for(unsigned i=0;i<2;++i)if(regions[i]) {
         const ArmSmmu4KLiveRegion *v=regions[i];
-        status=verify(v->arena,&v->state->tables,v->ranges,v->count,0,0,0,r);if(status)return status;
+        status=verify(v->arena,&v->state->tables,v->ranges,v->count,0,0,0,flags,r);if(status)return status;
     }
     r->complete=1;return ArmSmmu4KSuccess;
 }
+ArmSmmu4KStatus ArmSmmu4KLiveAuditContext(const ArmSmmu4KContextConfig *context,
+    const ArmSmmu4KLiveRegion *lower,const ArmSmmu4KLiveRegion *upper,ArmSmmu4KLiveResult *r)
+{return ArmSmmu4KLiveAuditContextFlags(context,lower,upper,0,r);}
 static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
     const ArmSmmu4KLiveRegion *peer,const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,
-    ArmSmmu4KLiveResult *r)
+    unsigned flags,ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
     if(!state || !state->prepared || state->poisoned || !context || (state->detached && (!state->context_offset || !context->ttbr0_switched)) ||
         !visibility || !visibility->publish_table_page || map>1 || exclusive>map || !change_count ||
-        !budget || budget>1048576 || state->generation==UINT64_MAX)return ArmSmmu4KArgument;
+        !budget || budget>1048576 || state->generation==UINT64_MAX ||
+        (flags&~(ArmSmmu4KLiveFlagContiguous|ArmSmmu4KLiveFlagGroup16K)))return ArmSmmu4KArgument;
+    const unsigned use_contig=(flags&ArmSmmu4KLiveFlagContiguous)!=0;
+    const unsigned group16k=(flags&ArmSmmu4KLiveFlagGroup16K)!=0;
     ArmSmmu4KResult layout_shape;
     ArmSmmu4KStatus status=layout(a,&layout_shape);
     if(status!=ArmSmmu4KSuccess)return status;
@@ -465,6 +611,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     if(change_count>a->config.leaf_budget)return ArmSmmu4KArgument;
     for(size_t i=0;i<change_count;++i) {
         status=validate_range(a,&changes[i]);if(status!=ArmSmmu4KSuccess)return status;
+        if(group16k && ((changes[i].iova|changes[i].physical|changes[i].bytes)&UINT64_C(0x3fff)))return ArmSmmu4KBadRange;
         if(i && changes[i].iova<=changes[i-1].iova+(changes[i-1].bytes-1))return ArmSmmu4KOverlap;
         size_t pages=(size_t)(changes[i].bytes/PAGE);
         if(pages>a->config.leaf_budget-changed)return ArmSmmu4KBudget;
@@ -493,13 +640,16 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(whole) {
-        status=verify(a,shape,before,count,0,0,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify(a,shape,before,count,0,0,0,flags,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         if(peer) {
-            status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,r);
+            status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,flags,r);
             if(status)goto poisoned;
         }
     } else {
-        status=verify_changed(a,state,visibility,changes,change_count,map,0,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify_changed(a,state,visibility,changes,change_count,map,0,flags,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+    }
+    if(use_contig && !map) {
+        status=verify_unmap_blocks(a,state,visibility,before,count,changes,change_count,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
         ArmSmmu4KProgramResult initial=r->synchronization;
@@ -524,13 +674,63 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         }
     }
     /* All validation precedes the first leaf store. Caller keeps every master
-     * quiesced and retains both old/new object references through this call. */
+     * quiesced and retains both old/new object references through this call.
+     * Descriptor stores use atomic release semantics so no concurrent observer sees a torn/unaligned PA. */
     struct leaf_cache stores={0,0},publishes={0,0};
-    for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
-        uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
-        status=leaf_entry_cached(a,state,visibility,va,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
-        if(!entry) {status=ArmSmmu4KStateMismatch;goto poisoned;}
-        *entry=map?descriptor(&changes[i],va):0;++r->descriptor_writes;
+    int has_split_block=0;
+    if(map) {
+        int have_block=0,block_contig=0;uint64_t last_block=0;
+        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+            uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
+            status=leaf_entry_cached(a,state,visibility,va,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+            if(!entry) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+            uint64_t want=descriptor(&changes[i],va);
+            if(use_contig) {
+                uint64_t block=va&~UINT64_C(0xffff);
+                if(!have_block || block!=last_block) {
+                    have_block=1;last_block=block;block_contig=block_eligible_in_ranges(changes,change_count,block);
+                }
+                if(block_contig)want|=ARM_SMMU_4K_PTE_CONTIGUOUS;
+            }
+            store_desc_release(entry,want);++r->descriptor_writes;
+        }
+    } else {
+        if(use_contig) {
+            /* Phase 1 (Break): any touched 64 KiB contiguous block that retains surviving entries has all 16
+             * entries zeroed before TLB invalidation so hardware never observes mixed bit-52 state. */
+            int have_prev=0;uint64_t prev_block=0;
+            for(size_t i=0;i<change_count;++i) {
+                uint64_t cur=changes[i].iova,last=changes[i].iova+(changes[i].bytes-1);
+                for(;;) {
+                    uint64_t block=cur&~UINT64_C(0xffff);
+                    if(!have_prev || block!=prev_block) {
+                        have_prev=1;prev_block=block;
+                        volatile uint64_t *entry,*leaf;
+                        status=leaf_entry_cached(a,state,visibility,block,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+                        if(!leaf) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+                        size_t slot0=(size_t)((block>>12)&0x1f0u);
+                        if((load_desc_acquire(&leaf[slot0])&ARM_SMMU_4K_PTE_CONTIGUOUS) &&
+                            block_has_survivor(before,count,changes,change_count,block)) {
+                            has_split_block=1;
+                            for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                                store_desc_release(&leaf[slot0+m],0);++r->descriptor_writes;
+                            }
+                        }
+                    }
+                    uint64_t rem=last-cur,step=UINT64_C(0x10000)-(cur&UINT64_C(0xffff));
+                    if(step-1>=rem)break;
+                    cur+=step;
+                }
+            }
+        }
+        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;offset+=PAGE) {
+            uint64_t va=changes[i].iova+offset;volatile uint64_t *entry,*leaf;
+            status=leaf_entry_cached(a,state,visibility,va,&stores,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+            if(!entry) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+            if(!has_split_block || load_desc_acquire(entry)!=0) {
+                store_desc_release(entry,0);++r->descriptor_writes;
+            }
+        }
     }
     /* Sorted changes reach leaf tables in order, so each changed table is published once. */
     const volatile uint64_t *last_leaf=0;
@@ -544,26 +744,109 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         }
     }
     /* A map of leaves that were invalid needs no TLB invalidation: the TLBs hold no translation of an invalid descriptor (as Linux's
-     * io-pgtable maps without one). The unmap invalidates the ASID before it reports the translation removed. */
+     * io-pgtable maps without one). The unmap invalidates the ASID (or affected VA pages) before it reports the translation removed. */
     if(observed) {
         status=ArmSmmu4KSynchronizeOwnedContext(io,bank,context,budget,&r->synchronization);
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     } else if(!map) {
-        /* Up to ArmSmmu4KTlbPageLimit pages are dropped one by one and the rest of the ASID's translations stay cached; a bigger
-         * unmap invalidates the ASID (i568: 3622 unmaps each emptied the GPU's TLB). */
-        status=changed<=ArmSmmu4KTlbPageLimit?
-            ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
-            ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
+        if(!has_split_block) {
+            /* Up to ArmSmmu4KTlbPageLimit pages are dropped one by one and the rest of the ASID's translations stay cached; a bigger
+             * unmap invalidates the ASID (i568: 3622 unmaps each emptied the GPU's TLB). */
+            status=changed<=ArmSmmu4KTlbPageLimit?
+                ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,changes,change_count,budget,&r->synchronization):
+                ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
+        } else {
+            /* Include surviving pages of every split 64 KiB block in the single TLB invalidation batch (strict 4 KiB stepping). */
+            ArmSmmu4KRange inv[64];size_t inv_count=0,inv_pages=0;int fallback_asid=0;
+            struct leaf_cache inv_cache={0,0};
+            int have_split_prev=0;uint64_t split_prev=0;
+            for(size_t i=0;i<change_count && !fallback_asid;++i) {
+                uint64_t cur=changes[i].iova,last=changes[i].iova+(changes[i].bytes-1);
+                for(;;) {
+                    uint64_t block=cur&~UINT64_C(0xffff);
+                    if(!have_split_prev || block!=split_prev) {
+                        uint64_t seg_lo=cur,seg_last=last;
+                        uint64_t block_last=block+UINT64_C(0xffff);
+                        if(seg_last>block_last)seg_last=block_last;
+                        uint64_t seg_bytes=(seg_last-seg_lo)+1;
+                        volatile uint64_t *entry,*leaf;
+                        status=leaf_entry_cached(a,state,visibility,block,&inv_cache,&entry,&leaf,r);
+                        if(status!=ArmSmmu4KSuccess)goto poisoned;
+                        if(!leaf) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+                        size_t slot0=(size_t)((block>>12)&0x1f0u);
+                        int all_zero=1;
+                        for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                            if(load_desc_acquire(&leaf[slot0+m])) {all_zero=0;break;}
+                        }
+                        if(all_zero && block_has_survivor(before,count,changes,change_count,block)) {
+                            seg_lo=block;seg_bytes=ArmSmmu4KContiguousBytes;
+                            have_split_prev=1;split_prev=block;
+                        }
+                        size_t pages=(size_t)(seg_bytes/PAGE);
+                        if(pages>ArmSmmu4KTlbPageLimit-inv_pages) {fallback_asid=1;break;}
+                        if(inv_count && seg_lo>inv[inv_count-1].iova && seg_lo-inv[inv_count-1].iova==inv[inv_count-1].bytes) {
+                            inv[inv_count-1].bytes+=seg_bytes;
+                        } else {
+                            if(inv_count==64) {fallback_asid=1;break;}
+                            inv[inv_count++]=(ArmSmmu4KRange){seg_lo,0,seg_bytes,0,0,0};
+                        }
+                        inv_pages+=pages;
+                    }
+                    uint64_t rem=last-cur,step=UINT64_C(0x10000)-(cur&UINT64_C(0xffff));
+                    if(step-1>=rem)break;
+                    cur+=step;
+                }
+            }
+            status=(!fallback_asid && inv_count)?
+                ArmSmmu4KSyncContextTlbPages(io,state->context_offset,context->asid,inv,inv_count,budget,&r->synchronization):
+                ArmSmmu4KSyncContextTlb(io,state->context_offset,context->asid,0,budget,&r->synchronization);
+        }
         if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
+    if(has_split_block) {
+        /* Phase 2 (Make): restore surviving entries of split 64 KiB blocks as plain 4 KiB PTEs (bit 52 = 0), then publish. */
+        struct leaf_cache make_cache={0,0};
+        const volatile uint64_t *last_make_leaf=0;
+        int have_prev=0;uint64_t prev_block=0;
+        for(size_t i=0;i<change_count;++i) {
+            uint64_t cur=changes[i].iova,last=changes[i].iova+(changes[i].bytes-1);
+            for(;;) {
+                uint64_t block=cur&~UINT64_C(0xffff);
+                if(!have_prev || block!=prev_block) {
+                    have_prev=1;prev_block=block;
+                    volatile uint64_t *entry,*leaf;
+                    status=leaf_entry_cached(a,state,visibility,block,&make_cache,&entry,&leaf,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+                    if(!leaf) {status=ArmSmmu4KStateMismatch;goto poisoned;}
+                    size_t slot0=(size_t)((block>>12)&0x1f0u);
+                    int dirty=0;
+                    for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                        uint64_t va=block+(uint64_t)m*PAGE;
+                        uint64_t want=expected(before,count,va);
+                        if(want && !find(changes,change_count,va) && !load_desc_acquire(&leaf[slot0+m])) {
+                            store_desc_release(&leaf[slot0+m],want);++r->descriptor_writes;dirty=1;
+                        }
+                    }
+                    if(dirty && leaf!=last_make_leaf) {
+                        if(visibility->publish_table_page(visibility->cookie,leaf,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
+                        ++r->published_pages;last_make_leaf=leaf;
+                    }
+                }
+                uint64_t rem=last-cur,step=UINT64_C(0x10000)-(cur&UINT64_C(0xffff));
+                if(step-1>=rem)break;
+                cur+=step;
+            }
+        }
+    }
     if(whole) {
-        status=verify(a,shape,before,count,changes,change_count,map,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify(a,shape,before,count,changes,change_count,map,flags,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
         if(peer) {
-            status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,r);
+            status=verify(peer->arena,&peer->state->tables,peer->ranges,peer->count,0,0,0,flags,r);
             if(status)goto poisoned;
         }
+    } else if(use_contig && !map) {
+        status=verify_unmap_blocks_after(a,state,visibility,before,count,changes,change_count,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     } else {
-        status=verify_changed(a,state,visibility,changes,change_count,map,1,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
+        status=verify_changed(a,state,visibility,changes,change_count,map,1,flags,r);if(status!=ArmSmmu4KSuccess)goto poisoned;
     }
     if(observed) {
         ArmSmmu4KProgramResult after;
@@ -583,31 +866,37 @@ ArmSmmu4KStatus ArmSmmu4KLiveUpdate(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveSta
     const ArmSmmu4KIo *io,unsigned bank,const ArmSmmu4KContextConfig *context,
     const ArmSmmu4KLiveVisibility *visibility,const ArmSmmu4KRange *before,size_t count,
     const ArmSmmu4KRange *change,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,r);}
+{return update(a,state,io,bank,context,visibility,before,count,0,change,1,map,0,budget,0,r);}
 static ArmSmmu4KStatus update_context(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
-    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,ArmSmmu4KLiveResult *r)
+    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned exclusive,unsigned budget,
+    unsigned flags,ArmSmmu4KLiveResult *r)
 {
     if(!r)return ArmSmmu4KArgument;
     *r=(ArmSmmu4KLiveResult){0};r->must_retain_resources=1;
-    if(change_upper>1)return ArmSmmu4KArgument;
+    if(change_upper>1 || (flags&~(ArmSmmu4KLiveFlagContiguous|ArmSmmu4KLiveFlagGroup16K)))return ArmSmmu4KArgument;
     const ArmSmmu4KLiveRegion *target=change_upper?upper:lower,*peer=change_upper?lower:upper;
     if(!target || !target->state)return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=context_metadata(context,lower,upper,target->state->generation==0);if(status)return status;
     return update(target->arena,target->state,io,bank,context,visibility,target->ranges,target->count,
-        peer,changes,change_count,map,exclusive,budget,r);
+        peer,changes,change_count,map,exclusive,budget,flags,r);
 }
+ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchFlags(const ArmSmmu4KIo *io,unsigned bank,
+    const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
+    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
+    const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned budget,unsigned flags,ArmSmmu4KLiveResult *r)
+{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,flags,r);}
 ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatch(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *changes,size_t change_count,unsigned map,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,r);}
+{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,map,0,budget,0,r);}
 ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,
     const ArmSmmu4KRange *changes,size_t change_count,unsigned budget,ArmSmmu4KLiveResult *r)
-{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,r);}
+{return update_context(io,bank,context,lower,upper,change_upper,visibility,changes,change_count,1,1,budget,0,r);}
 ArmSmmu4KStatus ArmSmmu4KLiveUpdateContext(const ArmSmmu4KIo *io,unsigned bank,
     const ArmSmmu4KContextConfig *context,const ArmSmmu4KLiveRegion *lower,
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,const ArmSmmu4KLiveVisibility *visibility,

@@ -58,12 +58,18 @@ ArmSmmu4KStatus ArmSmmu4KSynchronizeOwnedContext(const ArmSmmu4KIo *,unsigned ba
  * between its whole-verification updates). */
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlb(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,unsigned all,
     unsigned poll_budget,ArmSmmu4KProgramResult *);
-/* As ArmSmmu4KSyncContextTlb, but TLBIVAL of every page of the given ranges (4K aligned, at most ArmSmmu4KTlbPageLimit pages) for the ASID
- * instead of TLBIASID, then the bounded TLBSYNC: an unmap drops the translations it removed and keeps every other cached one, as
- * Linux's io-pgtable unmap does (TLBIASID on each unmap emptied the GPU's whole TLB). For leaf changes only. */
-enum {ArmSmmu4KTlbPageLimit=512};
+/* As ArmSmmu4KSyncContextTlb, but TLBIVAL of the given ranges (at most ArmSmmu4KTlbPageLimit entries) for the ASID
+ * instead of TLBIASID, then a single bounded TLBSYNC: an unmap drops the translations it removed and keeps every other cached one, as
+ * Linux's io-pgtable unmap does (TLBIASID on each unmap emptied the GPU's whole TLB). For leaf changes only.
+ * Raised from 512 (2 MiB) to 2048 (8 MiB) at 4 KiB stride; larger ranges fall back to TLBIASID.
+ * ArmSmmu4KSyncContextTlbPages always uses strict 4 KiB stepping (safe even if hardware ignores the Contiguous hint).
+ * ArmSmmu4KSyncContextTlbPagesWithStride additionally allows stride_bytes == 65536 ONLY for 64 KiB-aligned entries mapped with
+ * ARM_SMMU_4K_PTE_CONTIGUOUS on hardware verified to honor bit 52 in its TLB (16x fewer TLBIVAL writes; pending SM8635 verification). */
+enum {ArmSmmu4KTlbPageLimitLegacy=512, ArmSmmu4KTlbPageLimit=2048};
 ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPages(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
     const ArmSmmu4KRange *ranges,size_t count,unsigned poll_budget,ArmSmmu4KProgramResult *);
+ArmSmmu4KStatus ArmSmmu4KSyncContextTlbPagesWithStride(const ArmSmmu4KIo *,uint64_t context_offset,unsigned asid,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned stride_bytes,unsigned poll_budget,ArmSmmu4KProgramResult *);
 /* As ArmSmmu4KSynchronizeOwnedContext, but with TLBIALL for the bank instead of TLBIASID: every cached translation of the bank goes,
  * whatever ASID it was tagged with. */
 ArmSmmu4KStatus ArmSmmu4KInvalidateAllOwnedContext(const ArmSmmu4KIo *,unsigned bank,

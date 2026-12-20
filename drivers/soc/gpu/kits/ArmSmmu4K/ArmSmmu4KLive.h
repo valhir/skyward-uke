@@ -132,6 +132,29 @@ ArmSmmu4KStatus ArmSmmu4KLiveMapContextBatchExclusive(const ArmSmmu4KIo *,unsign
     const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
     const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t change_count,
     unsigned poll_budget,ArmSmmu4KLiveResult *);
+/* Optional flags for live audit and batch updates (default APIs pass 0 = strict 4 KiB, unchanged):
+ *   ArmSmmu4KLiveFlagContiguous: enable ARMv8 bit 52 (64 KiB Contiguous hint) when a full 64 KiB-aligned
+ *     16-page block is mapped together in changes[] with contiguous 64 KiB-aligned PA and identical attributes.
+ *     Partial unmap of a contiguous block executes Break-Before-Make (zero all 16 -> publish -> TLB sync ->
+ *     restore surviving entries with bit 52 cleared -> publish -> verify). Uses strict 4 KiB TLBIVAL stepping
+ *     by default (safe even if hardware ignores the Contiguous hint). Pending SM8635 MMU-500 verification.
+ *   ArmSmmu4KLiveFlagGroup16K: enforce 16 KiB (4x4K) IOVA/PA/size alignment on every change so no half-16K
+ *     subpage can be submitted. Combined with atomic release PTE stores and child-zero-publish-before-link,
+ *     concurrent observers never see a torn or unaligned PA; any table/publish/TLB failure sets poisoned=1,
+ *     complete=0, translation_removed=0, must_retain_resources=1 with no automatic rollback. */
+enum {
+    ArmSmmu4KLiveFlagContiguous = ArmSmmu4KBuildFlagContiguous,
+    ArmSmmu4KLiveFlagGroup16K   = 1u << 1
+};
+ArmSmmu4KStatus ArmSmmu4KLiveAuditFlags(const ArmSmmu4KLiveArena *,const ArmSmmu4KLiveState *,
+    const ArmSmmu4KRange *ranges,size_t count,unsigned flags,ArmSmmu4KLiveResult *);
+ArmSmmu4KStatus ArmSmmu4KLiveAuditContextFlags(const ArmSmmu4KContextConfig *,
+    const ArmSmmu4KLiveRegion *lower,const ArmSmmu4KLiveRegion *upper,unsigned flags,ArmSmmu4KLiveResult *);
+ArmSmmu4KStatus ArmSmmu4KLiveUpdateContextBatchFlags(const ArmSmmu4KIo *,unsigned bank,
+    const ArmSmmu4KContextConfig *,const ArmSmmu4KLiveRegion *lower,
+    const ArmSmmu4KLiveRegion *upper,unsigned change_upper,
+    const ArmSmmu4KLiveVisibility *,const ArmSmmu4KRange *changes,size_t change_count,
+    unsigned map,unsigned poll_budget,unsigned flags,ArmSmmu4KLiveResult *);
 #ifdef __cplusplus
 }
 #endif

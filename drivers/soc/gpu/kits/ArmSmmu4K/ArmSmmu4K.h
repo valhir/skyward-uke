@@ -20,6 +20,12 @@ typedef struct {
     size_t leaf_budget;            /* Explicit upper bound on mapping work. */
 } ArmSmmu4KConfig;
 enum {ArmSmmu4KRead=1,ArmSmmu4KWrite=2,ArmSmmu4KExecute=4,ArmSmmu4KPrivileged=8};
+#define ARM_SMMU_4K_PTE_CONTIGUOUS (UINT64_C(1) << 52)
+enum {
+    ArmSmmu4KContiguousPages = 16,               /* 16 x 4 KiB = 64 KiB (ARMv8 4 KiB granule) */
+    ArmSmmu4KContiguousBytes = 65536,
+    ArmSmmu4KBuildFlagContiguous = 1u << 0       /* opt-in ARMv8 bit 52 Contiguous hint */
+};
 typedef struct {
     uint64_t iova, physical, bytes;
     unsigned permissions;          /* Read required; optional Write/Execute/Privileged. */
@@ -57,6 +63,16 @@ ArmSmmu4KStatus ArmSmmu4KBuild(const ArmSmmu4KConfig *config,
 ArmSmmu4KStatus ArmSmmu4KBuildUpper(const ArmSmmu4KConfig *config,
     const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
     size_t table_capacity_pages, ArmSmmu4KResult *result);
+/* Flagged variants: flags may be 0 (strict 4K, identical to Build/BuildUpper)
+ * or ArmSmmu4KBuildFlagContiguous (sets ARMv8 bit 52 on every 64 KiB aligned
+ * 16-page L3 group with contiguous 64 KiB-aligned PA and identical attributes).
+ * Contiguous bit is an architectural hint pending SM8635 MMU-500 verification. */
+ArmSmmu4KStatus ArmSmmu4KBuildWithFlags(const ArmSmmu4KConfig *config,
+    const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
+    size_t table_capacity_pages, unsigned flags, ArmSmmu4KResult *result);
+ArmSmmu4KStatus ArmSmmu4KBuildUpperWithFlags(const ArmSmmu4KConfig *config,
+    const ArmSmmu4KRange *ranges, size_t range_count, uint64_t *tables,
+    size_t table_capacity_pages, unsigned flags, ArmSmmu4KResult *result);
 #ifdef __cplusplus
 }
 #endif

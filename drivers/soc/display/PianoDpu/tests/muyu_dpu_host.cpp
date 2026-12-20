@@ -1500,7 +1500,208 @@ static void testPageGranularity4kAnd16k() {
   CHECK(aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 4096ull, 16384, [](uint64_t) { return true; },
                        [&](uint32_t pn) { seenPn = pn; return true; }));
   CHECK(seenPn == 0x40000000u);
+  CHECK(aperturePageAt(uint64_t(UINT32_MAX) * 16384ull + 0x3000ull, 16384, [](uint64_t) { return true; },
+                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(seenPn == UINT32_MAX);
   CHECK(!aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 16384ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+}
+
+static void testDpuSmmuDirtyCleanAndTlb() {
+  struct CleanRec {
+    size_t offset;
+    size_t bytes;
+  };
+  struct TlbOp {
+    uint32_t off;
+    uint8_t width;
+    uint64_t val;
+  };
+  struct DpuSmmuIo {
+    std::vector<TlbOp> ops;
+    bool forceTimeout = false;
+    uint32_t rd(uint32_t off) {
+      if (off == 0x80000 + smmu::kTlbStatus) return forceTimeout ? 1u : 0u;
+      return 0u;
+    }
+    void wr(uint32_t off, uint32_t v) { ops.push_back({off, 32, v}); }
+    void wr64(uint32_t off, uint64_t v) { ops.push_back({off, 64, v}); }
+    void delayUs(uint32_t) {}
+  };
+
+  std::vector<uint64_t> backing(smmu::kTablePages * 512, 0xdeadbeefdeadbeefull);
+  smmu::Tables t{};
+  t.cpu = backing.data();
+  t.pa = 0x100000000ull;
+  t.stage = smmu::Stage::s1;
+  size_t initCleanBytes = 0;
+  smmu::buildTables(t, [&](const void *p, size_t n) {
+    CHECK(p == t.cpu && n == smmu::kTableBytes);
+    initCleanBytes += n;
+  });
+  CHECK(initCleanBytes == smmu::kTableBytes);
+  const Walk splash = smmu::lookup(t, uint32_t(kSplash));
+  CHECK(splash.ok && splash.pa == kSplash);
+
+  auto recordClean = [](uint64_t *slotBase, std::vector<CleanRec> &recs, size_t &total) {
+    return [slotBase, &recs, &total](const void *p, size_t n) {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(slotBase);
+      const uintptr_t ptr = reinterpret_cast<uintptr_t>(p);
+      CHECK(ptr >= base && ((ptr - base) % smmu::kDescCacheLineBytes) == 0);
+      CHECK(n > 0 && (n % smmu::kDescCacheLineBytes) == 0);
+      recs.push_back({size_t(ptr - base), n});
+      total += n;
+    };
+  };
+
+  std::vector<CleanRec> cleans;
+  size_t totalClean = 0;
+  const char *why = nullptr;
+  const uint64_t guardPa = 0x100200000ull;
+
+  // 1) 64x64 cursor (4 pages + 4 guard = 8 PTEs = 64 B vs old 4096 B).
+  std::vector<uint64_t> cursorPages(4);
+  for (unsigned i = 0; i < 4; ++i) cursorPages[i] = 0x110000000ull + i * 4096ull;
+  cleans.clear();
+  totalClean = 0;
+  CHECK(smmu::mapCursorSlot(t, 0, cursorPages.data(), 4, guardPa,
+                            recordClean(t.cursorSlotL3(0), cleans, totalClean), &why));
+  CHECK(cleans.size() == 1 && cleans[0].offset == 0 && totalClean == 64);
+  CHECK(smmu::lookup(t, smmu::cursorSlotIova(0)).pa == cursorPages[0]);
+  CHECK(smmu::lookup(t, smmu::cursorSlotIova(0) + 4 * 4096u).pa == guardPa);
+
+  cleans.clear();
+  totalClean = 0;
+  smmu::unmapCursorSlot(t, 0, recordClean(t.cursorSlotL3(0), cleans, totalClean));
+  CHECK(cleans.size() == 1 && totalClean == 64);
+  CHECK(!smmu::lookup(t, smmu::cursorSlotIova(0)).ok);
+
+  // 2) 1 MiB base surface (256 pages + 4 guard = 260 PTEs -> ceil(260/8)*64 = 2112 B vs old 131072 B).
+  std::vector<uint64_t> basePages(256);
+  for (unsigned i = 0; i < 256; ++i) basePages[i] = 0x111000000ull + i * 4096ull;
+  cleans.clear();
+  totalClean = 0;
+  CHECK(smmu::mapSlot(t, 0, basePages.data(), 256, guardPa,
+                      recordClean(t.slotL3(0), cleans, totalClean), &why));
+  CHECK(cleans.size() == 1 && cleans[0].offset == 0 && totalClean == 2112);
+
+  // Validation failure leaves existing PTEs untouched and cleans 0 bytes.
+  uint64_t badPage = 0x111000800ull;  // unaligned
+  cleans.clear();
+  totalClean = 0;
+  CHECK(!smmu::mapSlot(t, 0, &badPage, 1, guardPa, recordClean(t.slotL3(0), cleans, totalClean), &why));
+  CHECK(totalClean == 0 && cleans.empty());
+  CHECK(smmu::lookup(t, smmu::slotIova(0)).pa == basePages[0]);
+
+  // Identical remap cleans 0 bytes.
+  cleans.clear();
+  totalClean = 0;
+  CHECK(smmu::mapSlot(t, 0, basePages.data(), 256, guardPa,
+                      recordClean(t.slotL3(0), cleans, totalClean), &why));
+  CHECK(totalClean == 0 && cleans.empty());
+
+  // Shrinking 8000 pages -> 256 pages clears tail [260..8003] and cleans ceil(8004/8)*64 = 64064 B.
+  std::vector<uint64_t> bigPages(8000);
+  for (unsigned i = 0; i < 8000; ++i) bigPages[i] = 0x112000000ull + i * 4096ull;
+  CHECK(smmu::mapSlot(t, 0, bigPages.data(), 8000, guardPa, [](const void *, size_t) {}, &why));
+  cleans.clear();
+  totalClean = 0;
+  CHECK(smmu::mapSlot(t, 0, basePages.data(), 256, guardPa,
+                      recordClean(t.slotL3(0), cleans, totalClean), &why));
+  CHECK(totalClean == 64064 && totalClean < size_t(smmu::kSlotPages) * 8);
+  CHECK(smmu::lookup(t, smmu::slotIova(0)).pa == basePages[0]);
+  CHECK(!smmu::lookup(t, smmu::slotIova(0) + 260u * 4096u).ok);
+
+  // Sparse disjoint dirty PTEs (indices 0 and 16000) emit two 64 B cleans = 128 B total.
+  uint64_t *l3 = t.slotL3(0);
+  cleans.clear();
+  totalClean = 0;
+  smmu::writeAndCleanL3(l3, smmu::kSlotPages, [&](unsigned i) -> uint64_t {
+    if (i == 0 || i == 16000) return smmu::pageDesc(smmu::Stage::s1, 0x113000000ull, false);
+    return smmu::loadDesc(&l3[i]);
+  }, recordClean(l3, cleans, totalClean));
+  CHECK(cleans.size() == 2 && cleans[0].offset == 0 && cleans[0].bytes == 64 &&
+        cleans[1].offset == 16000 * 8 && cleans[1].bytes == 64 && totalClean == 128);
+
+  cleans.clear();
+  totalClean = 0;
+  smmu::unmapSlot(t, 0, recordClean(l3, cleans, totalClean));
+  CHECK(totalClean == 2112 + 64);  // [0..263] + [16000..16007]
+
+  // 3) Break-Before-Make replacement sequence & TLBSYNC timeout safety.
+  DpuSmmuIo dio;
+  const uint32_t cb = 0x80000;
+  CHECK(smmu::mapSlot(t, 0, basePages.data(), 256, guardPa, [](const void *, size_t) {}, &why));
+  std::vector<std::string> seq;
+  smmu::TlbOptions asidOpts{smmu::Stage::s1, 7, true, false, smmu::kTlbValPageLimit};
+  smmu::TlbStats stats{};
+  CHECK(smmu::mapL3RangeBbm(smmu::Stage::s1, l3, smmu::kSlotPages, bigPages.data(), 16, guardPa,
+                            [&](const void *, size_t n) {
+                              seq.push_back(std::to_string(n) + (smmu::loadDesc(&l3[0]) == 0 ? ":clr" : ":set"));
+                            },
+                            dio, cb, &why, asidOpts, &stats));
+  CHECK(seq.size() == 2 && seq[0] == "2112:clr" && seq[1] == "192:set");
+  CHECK(stats.tlbiAsid == 1 && stats.tlbiAll == 0 && stats.tlbSyncs == 1);
+
+  dio.ops.clear();
+  dio.forceTimeout = true;
+  stats = {};
+  CHECK(!smmu::mapL3RangeBbm(smmu::Stage::s1, l3, smmu::kSlotPages, basePages.data(), 16, guardPa,
+                             [](const void *, size_t) {}, dio, cb, &why, asidOpts, &stats));
+  CHECK(smmu::loadDesc(&l3[0]) == 0);  // left safely cleared on TLBSYNC timeout
+  dio.forceTimeout = false;
+
+  // 4) TLBIASID / TLBIVAL gating defaults and fallbacks.
+  auto wr64 = [&](uint32_t off, uint64_t v) { dio.wr64(off, v); };
+  // Default options -> TLBIALL (never TLBIASID/TLBIVAL).
+  dio.ops.clear();
+  stats = {};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), 64, smmu::TlbOptions{}, wr64, &stats));
+  CHECK(stats.tlbiAll == 1 && stats.tlbiAsid == 0 && stats.tlbiVal == 0 && stats.tlbSyncs == 1);
+  CHECK(dio.ops.size() == 2 && dio.ops[0].off == cb + smmu::kTlbiAll && dio.ops[0].val == 0xffffffffu);
+
+  // asid == 0 falls back to TLBIALL (never writes zero!).
+  dio.ops.clear();
+  stats = {};
+  smmu::TlbOptions zeroAsid{smmu::Stage::s1, 0, true, true, smmu::kTlbValPageLimit};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), 64, zeroAsid, wr64, &stats));
+  CHECK(stats.tlbiAll == 1 && stats.tlbiAsid == 0 && stats.tlbiVal == 0);
+
+  // Stage 2 always falls back to TLBIALL.
+  dio.ops.clear();
+  stats = {};
+  smmu::TlbOptions s2Opts{smmu::Stage::s2, 7, true, true, smmu::kTlbValPageLimit};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), 64, s2Opts, wr64, &stats));
+  CHECK(stats.tlbiAll == 1 && stats.tlbiAsid == 0 && stats.tlbiVal == 0);
+
+  // Stage 1 opt-in TLBIVAL within limit -> 64 TLBIVAL writes + 1 TLBSYNC.
+  dio.ops.clear();
+  stats = {};
+  smmu::TlbOptions valOpts{smmu::Stage::s1, 7, true, true, smmu::kTlbValPageLimit};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), 64, valOpts, wr64, &stats));
+  CHECK(stats.tlbiVal == 64 && stats.tlbiAsid == 0 && stats.tlbiAll == 0 && stats.tlbSyncs == 1);
+  CHECK(dio.ops.size() == 65 && dio.ops[0].off == cb + smmu::kTlbiVal && dio.ops[0].width == 64);
+  CHECK(dio.ops[0].val == ((uint64_t(smmu::slotIova(0)) >> 12) | (7ull << 48)));
+  CHECK(dio.ops[64].off == cb + smmu::kTlbSync && dio.ops[64].val == 0xffffffffu);
+
+  // Exceeding valPageLimit falls back to TLBIASID (when enabled), else TLBIALL.
+  dio.ops.clear();
+  stats = {};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), smmu::kTlbValPageLimit + 1, valOpts, wr64, &stats));
+  CHECK(stats.tlbiVal == 0 && stats.tlbiAsid == 1 && stats.tlbiAll == 0 && stats.tlbSyncs == 1);
+
+  dio.ops.clear();
+  stats = {};
+  smmu::TlbOptions valOnly{smmu::Stage::s1, 7, false, true, smmu::kTlbValPageLimit};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0), smmu::kTlbValPageLimit + 1, valOnly, wr64, &stats));
+  CHECK(stats.tlbiVal == 0 && stats.tlbiAsid == 0 && stats.tlbiAll == 1 && stats.tlbSyncs == 1);
+
+  // Unaligned IOVA falls back to TLBIASID.
+  dio.ops.clear();
+  stats = {};
+  CHECK(smmu::tlbSyncRange(dio, cb, smmu::slotIova(0) + 0x800u, 4, valOpts, wr64, &stats));
+  CHECK(stats.tlbiVal == 0 && stats.tlbiAsid == 1 && stats.tlbiAll == 0 && stats.tlbSyncs == 1);
+
+  printf("[DpuSmmu dirty clean summary] cursor 64x64: 64 B (vs 4096 B, 64.0x); base 1 MiB: 2112 B (vs 131072 B, 62.1x); same-remap: 0 B; sparse 2 PTEs: 128 B\n");
 }
 
 int main() {
@@ -1515,6 +1716,7 @@ int main() {
   testRevertFullRestoreAndReadbackMismatch();
   testSm8635RefreshAnd144HzModes();
   testPageGranularity4kAnd16k();
+  testDpuSmmuDirtyCleanAndTlb();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

@@ -10,7 +10,23 @@ typedef struct {
     ArmSmmu4KTableAuditResult *r;
     size_t range;
     uint64_t offset;
+    unsigned flags;
 } Walk;
+static int block_is_contiguous_64k(const uint64_t *ptes)
+{
+    uint64_t first=ptes[0]&~ARM_SMMU_4K_PTE_CONTIGUOUS;
+    if((first&3u)!=3u)return 0;
+    uint64_t base_pa=first&ADDRESS;
+    if(base_pa&UINT64_C(0xffff))return 0;
+    uint64_t base_attr=first&~ADDRESS;
+    for(unsigned m=1;m<ArmSmmu4KContiguousPages;++m) {
+        uint64_t cur=ptes[m]&~ARM_SMMU_4K_PTE_CONTIGUOUS;
+        if((cur&3u)!=3u)return 0;
+        if((cur&~ADDRESS)!=base_attr)return 0;
+        if((cur&ADDRESS)!=base_pa+(uint64_t)m*PAGE)return 0;
+    }
+    return 1;
+}
 static int intersects(uint64_t a,uint64_t an,uint64_t b,uint64_t bn)
 {return a<b+bn && b<a+an;}
 static int incompatible(const ArmSmmu4KRange *a,const ArmSmmu4KRange *b)
@@ -67,6 +83,8 @@ static ArmSmmu4KStatus walk(Walk *w,uint64_t table,unsigned level,uint64_t base)
     size_t initial_leaves=w->r->leaf_pages;
     unsigned shift=39-9*level;
     unsigned width=level==w->built->start_level?w->c->input_bits-shift:9;
+    const unsigned check_contig=(level==3) && ((w->flags&ArmSmmu4KBuildFlagContiguous)!=0);
+    uint64_t grp_expected[16]={0},grp_actual[16]={0},grp_pa[16]={0},grp_va[16]={0};
     for(unsigned i=0;i<512;++i) {
         w->r->descriptor_physical=table+8*i;w->r->descriptor=0;
         w->r->level=level;w->r->iova=base|((uint64_t)i<<shift);w->r->expected_descriptor=0;
@@ -75,44 +93,66 @@ static ArmSmmu4KStatus walk(Walk *w,uint64_t table,unsigned level,uint64_t base)
         uint64_t d;
         if(w->io->read_descriptor(w->io->cookie,table+8*i,&d))return ArmSmmu4KIoError;
         w->r->descriptor=d;
-        if(!d)continue;
-        if(i>=(1u<<width) || (d&3)!=3)return ArmSmmu4KStateMismatch;
-        if(level<3) {
-            if(d!=((d&ADDRESS)|3))return ArmSmmu4KStateMismatch;
-            ArmSmmu4KStatus status=walk(w,d&ADDRESS,level+1,base|((uint64_t)i<<shift));
-            if(status)return status;
-        } else {
-            if(w->range==w->a->range_count)return ArmSmmu4KStateMismatch;
-            const ArmSmmu4KRange *r=&w->a->ranges[w->range];
-            uint64_t expected=(r->physical+w->offset)|3|(1u<<11)|(1u<<10)|((uint64_t)r->shareability<<8);
-            if(!(r->permissions&ArmSmmu4KExecute))expected|=UINT64_C(3)<<53;
-            if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
-            if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
-            if(r->writeback)expected|=1u<<2;
-            w->r->expected_descriptor=expected;
-            if(w->r->iova!=r->iova+w->offset || d!=expected)return ArmSmmu4KStateMismatch;
-            ++w->r->leaf_pages;w->offset+=PAGE;
-            if(w->offset==r->bytes){++w->range;w->offset=0;}
+        if(check_contig) {
+            unsigned m=i&15u;
+            grp_pa[m]=table+8*i;grp_va[m]=w->r->iova;grp_actual[m]=d;grp_expected[m]=0;
+        }
+        if(d) {
+            if(i>=(1u<<width) || (d&3)!=3)return ArmSmmu4KStateMismatch;
+            if(level<3) {
+                if(d!=((d&ADDRESS)|3))return ArmSmmu4KStateMismatch;
+                ArmSmmu4KStatus status=walk(w,d&ADDRESS,level+1,base|((uint64_t)i<<shift));
+                if(status)return status;
+            } else {
+                if(w->range==w->a->range_count)return ArmSmmu4KStateMismatch;
+                const ArmSmmu4KRange *r=&w->a->ranges[w->range];
+                uint64_t expected=(r->physical+w->offset)|3|(1u<<11)|(1u<<10)|((uint64_t)r->shareability<<8);
+                if(!(r->permissions&ArmSmmu4KExecute))expected|=UINT64_C(3)<<53;
+                if(!(r->permissions&ArmSmmu4KPrivileged))expected|=1u<<6;
+                if(!(r->permissions&ArmSmmu4KWrite))expected|=1u<<7;
+                if(r->writeback)expected|=1u<<2;
+                w->r->expected_descriptor=expected;
+                uint64_t compare=check_contig?(d&~ARM_SMMU_4K_PTE_CONTIGUOUS):d;
+                if(w->r->iova!=r->iova+w->offset || compare!=expected)return ArmSmmu4KStateMismatch;
+                if(check_contig)grp_expected[i&15u]=expected;
+                ++w->r->leaf_pages;w->offset+=PAGE;
+                if(w->offset==r->bytes){++w->range;w->offset=0;}
+            }
+        }
+        if(check_contig && (i&15u)==15u) {
+            int want_contig=block_is_contiguous_64k(grp_expected);
+            for(unsigned m=0;m<ArmSmmu4KContiguousPages;++m) {
+                uint64_t full=want_contig?(grp_expected[m]|ARM_SMMU_4K_PTE_CONTIGUOUS):grp_expected[m];
+                if(grp_actual[m]!=full) {
+                    w->r->descriptor_physical=grp_pa[m];w->r->descriptor=grp_actual[m];
+                    w->r->iova=grp_va[m];w->r->expected_descriptor=full;
+                    return ArmSmmu4KStateMismatch;
+                }
+            }
         }
     }
     /* Empty intermediate tables are not part of the declared resource graph. */
     return w->r->leaf_pages>initial_leaves?ArmSmmu4KSuccess:ArmSmmu4KStateMismatch;
 }
-ArmSmmu4KStatus ArmSmmu4KAuditTables(const ArmSmmu4KTableIo *io,
+ArmSmmu4KStatus ArmSmmu4KAuditTablesWithFlags(const ArmSmmu4KTableIo *io,
     const ArmSmmu4KConfig *c,const ArmSmmu4KResult *b,const ArmSmmu4KAuditRegion *a,
-    uint64_t root,ArmSmmu4KTableAuditResult *r)
+    uint64_t root,unsigned flags,ArmSmmu4KTableAuditResult *r)
 {
     if(!r)return ArmSmmu4KArgument;*r=(ArmSmmu4KTableAuditResult){0};
-    if(!io || !io->read_descriptor)return ArmSmmu4KArgument;
+    if(!io || !io->read_descriptor || (flags&~ArmSmmu4KBuildFlagContiguous))return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=validate(c,b,a,root);if(status)return status;
     for(size_t i=0;i<a->capacity_pages;++i)a->visited[i]=0;
-    Walk w={io,c,b,a,r,0,0};
+    Walk w={io,c,b,a,r,0,0,flags};
     uint64_t base=b->upper_region?UINT64_MAX-(UINT64_C(1)<<c->input_bits)+1:0;
     status=walk(&w,root,b->start_level,base);if(status)return status;
     if(r->table_pages!=b->table_pages || r->leaf_pages!=b->leaf_pages || w.range!=a->range_count)
         return ArmSmmu4KStateMismatch;
     r->complete=1;return ArmSmmu4KSuccess;
 }
+ArmSmmu4KStatus ArmSmmu4KAuditTables(const ArmSmmu4KTableIo *io,
+    const ArmSmmu4KConfig *c,const ArmSmmu4KResult *b,const ArmSmmu4KAuditRegion *a,
+    uint64_t root,ArmSmmu4KTableAuditResult *r)
+{return ArmSmmu4KAuditTablesWithFlags(io,c,b,a,root,0,r);}
 static ArmSmmu4KStatus pair_validate(const ArmSmmu4KContextConfig *c,const ArmSmmu4KAuditConfig *a)
 {
     if(!c || !a || !a->io.read_descriptor || (!c->lower && !c->upper) ||
@@ -141,28 +181,33 @@ static ArmSmmu4KStatus pair_validate(const ArmSmmu4KContextConfig *c,const ArmSm
     return ArmSmmu4KSuccess;
 }
 static ArmSmmu4KStatus regions(const ArmSmmu4KContextConfig *c,const ArmSmmu4KAuditConfig *a,
-    uint64_t lower,uint64_t upper,ArmSmmu4KAuditResult *r)
+    uint64_t lower,uint64_t upper,unsigned flags,ArmSmmu4KAuditResult *r)
 {
     ArmSmmu4KStatus status;
-    if(c->lower){r->phase=2;status=ArmSmmu4KAuditTables(&a->io,c->lower,c->lower_tables,a->lower,lower,&r->lower);if(status)return status;}
-    if(c->upper){r->phase=3;status=ArmSmmu4KAuditTables(&a->io,c->upper,c->upper_tables,a->upper,upper,&r->upper);if(status)return status;}
+    if(c->lower){r->phase=2;status=ArmSmmu4KAuditTablesWithFlags(&a->io,c->lower,c->lower_tables,a->lower,lower,flags,&r->lower);if(status)return status;}
+    if(c->upper){r->phase=3;status=ArmSmmu4KAuditTablesWithFlags(&a->io,c->upper,c->upper_tables,a->upper,upper,flags,&r->upper);if(status)return status;}
     return ArmSmmu4KSuccess;
+}
+ArmSmmu4KStatus ArmSmmu4KAuditDeclaredContextWithFlags(const ArmSmmu4KContextConfig *c,
+    const ArmSmmu4KAuditConfig *a,unsigned flags,ArmSmmu4KAuditResult *r)
+{
+    if(!r)return ArmSmmu4KArgument;*r=(ArmSmmu4KAuditResult){0};
+    if(flags&~ArmSmmu4KBuildFlagContiguous)return ArmSmmu4KArgument;
+    ArmSmmu4KStatus status=pair_validate(c,a);if(status)return status;
+    status=regions(c,a,c->lower?c->lower_tables->root_physical:0,c->upper?c->upper_tables->root_physical:0,flags,r);
+    if(!status){r->phase=4;r->complete=1;}return status;
 }
 ArmSmmu4KStatus ArmSmmu4KAuditDeclaredContext(const ArmSmmu4KContextConfig *c,
     const ArmSmmu4KAuditConfig *a,ArmSmmu4KAuditResult *r)
+{return ArmSmmu4KAuditDeclaredContextWithFlags(c,a,0,r);}
+ArmSmmu4KStatus ArmSmmu4KObserveAuditedContextWithFlags(const ArmSmmu4KIo *io,unsigned bank,
+    const ArmSmmu4KContextConfig *c,const ArmSmmu4KAuditConfig *a,unsigned flags,ArmSmmu4KAuditResult *r)
 {
     if(!r)return ArmSmmu4KArgument;*r=(ArmSmmu4KAuditResult){0};
-    ArmSmmu4KStatus status=pair_validate(c,a);if(status)return status;
-    status=regions(c,a,c->lower?c->lower_tables->root_physical:0,c->upper?c->upper_tables->root_physical:0,r);
-    if(!status){r->phase=4;r->complete=1;}return status;
-}
-ArmSmmu4KStatus ArmSmmu4KObserveAuditedContext(const ArmSmmu4KIo *io,unsigned bank,
-    const ArmSmmu4KContextConfig *c,const ArmSmmu4KAuditConfig *a,ArmSmmu4KAuditResult *r)
-{
-    if(!r)return ArmSmmu4KArgument;*r=(ArmSmmu4KAuditResult){0};
+    if(flags&~ArmSmmu4KBuildFlagContiguous)return ArmSmmu4KArgument;
     ArmSmmu4KStatus status=pair_validate(c,a);if(status)return status;
     r->phase=1;status=ArmSmmu4KObserveOwnedContext(io,bank,c,&r->before);if(status)return status;
-    status=regions(c,a,r->before.readback.ttbr0&ADDRESS,r->before.readback.ttbr1&ADDRESS,r);if(status)return status;
+    status=regions(c,a,r->before.readback.ttbr0&ADDRESS,r->before.readback.ttbr1&ADDRESS,flags,r);if(status)return status;
     r->phase=5;status=ArmSmmu4KObserveOwnedContext(io,bank,c,&r->after);if(status)return status;
     /* Each complete image independently matched the same immutable expected
      * context, including capabilities, ASID, roots, MAIR and granules. */
@@ -170,3 +215,6 @@ ArmSmmu4KStatus ArmSmmu4KObserveAuditedContext(const ArmSmmu4KIo *io,unsigned ba
         return ArmSmmu4KStateMismatch;
     r->phase=6;r->complete=1;return ArmSmmu4KSuccess;
 }
+ArmSmmu4KStatus ArmSmmu4KObserveAuditedContext(const ArmSmmu4KIo *io,unsigned bank,
+    const ArmSmmu4KContextConfig *c,const ArmSmmu4KAuditConfig *a,ArmSmmu4KAuditResult *r)
+{return ArmSmmu4KObserveAuditedContextWithFlags(io,bank,c,a,0,r);}

@@ -40,9 +40,15 @@ constexpr uint32_t s2crOffset(unsigned n) { return 0xc00 + 4 * n; }
 constexpr uint32_t cbarOffset(unsigned n) { return 0x1000 + 4 * n; }
 constexpr uint32_t cba2rOffset(unsigned n) { return 0x1800 + 4 * n; }
 // Context bank registers (offsets in the bank's page).
+// ARM IHI 0062 (SMMUv2 AArch64 stage 1) defines CBn_TLBIASID (+0x610, 32-bit ASID) and CBn_TLBIVAL (+0x620, 64-bit VA[55:12]|ASID<<48).
+// Pending on-device verification for SM8635 apps_smmu: only TLBIALL (+0x618) + TLBSYNC (+0x7f0) is hardware-verified on the DPU bank
+// (and Qualcomm's trapped apps_smmu MMIO forbids zero/wzr stores; stage 2 banks must never use TLBIASID/TLBIVAL). Default helpers stay on TLBIALL.
 constexpr uint32_t kSctlr = 0x000, kResume = 0x008, kTcr2 = 0x010, kTtbr0Lo = 0x020, kTtbr0Hi = 0x024, kTcr = 0x030, kMair0 = 0x038,
-                   kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAll = 0x618,
-                   kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
+                   kMair1 = 0x03c, kFsr = 0x058, kFarLo = 0x060, kFarHi = 0x064, kFsynr0 = 0x068, kTlbiAsid = 0x610, kTlbiAll = 0x618,
+                   kTlbiVal = 0x620, kTlbSync = 0x7f0, kTlbStatus = 0x7f4;
+constexpr unsigned kTlbValPageLimit = 2048;                      // 8 MiB @ 4 KiB; larger ranges fall back to TLBIASID/TLBIALL
+constexpr unsigned kDescCacheLineBytes = 64;                     // coalesce dirty PTE cleans to cacheline-aligned runs
+constexpr unsigned kDescPerCacheLine = kDescCacheLineBytes / sizeof(uint64_t);
 // SCTLR: M translation, CFRE fault reporting (abort), CFIE fault interrupt, CFCFG 1 stall / 0 terminate.
 constexpr uint32_t kSctlrM = 1u << 0, kSctlrCfre = 1u << 5, kSctlrCfie = 1u << 6, kSctlrCfcfg = 1u << 7;
 // FSR: TF 1, AFF 2, PF 3, EF 4, TLBMCF 5, TLBLKF 6, ASF 7, UUT 8, SS 30 (a stalled transaction), MULTI 31; write one to clear.
@@ -108,25 +114,49 @@ struct Tables {
   uint64_t *cursorSlotL3(unsigned slot) const { return page(kCursorL3FirstPage + kCursorL3PerSlot * slot); }
 };
 
-// Everything zeroed, then the identity blocks and the window's tables; the whole buffer cleaned.
-template <class Clean>
-void buildTables(Tables &t, Clean clean)
+// Atomic descriptor accessors: prevent compiler reordering or torn 64-bit PTE writes/reads.
+inline uint64_t loadDesc(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+inline uint64_t loadDescAcquire(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+inline void storeDescRelease(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+
+// Write changed L3 PTEs using release stores and clean only coalesced dirty cacheline-aligned runs. Returns bytes cleaned.
+template <class Want, class Clean>
+size_t writeAndCleanL3(uint64_t *l3, unsigned slotPages, Want wantAt, Clean clean)
 {
-  for (size_t i = 0; i < size_t(kTablePages) * 512; ++i) t.cpu[i] = 0;
-  uint64_t *l1 = t.page(kL1Page), *l2 = t.page(kL2Page);
-  l1[0] = tableDesc(t.pagePa(kL2Page));
-  l1[2] = blockDesc(t.stage, kIdentityBase, true);
-  l1[3] = blockDesc(t.stage, kIdentityBase + 0x40000000ull, true);
-  for (unsigned k = 0; k < kSlots * kL3PerSlot; ++k) l2[(kWindowBase >> 21) + k] = tableDesc(t.pagePa(kL3FirstPage + k));
-  for (unsigned k = 0; k < kCursorSlots * kCursorL3PerSlot; ++k)
-    l2[(kCursorWindowBase >> 21) + k] = tableDesc(t.pagePa(kCursorL3FirstPage + k));
-  clean(t.cpu, size_t(kTableBytes));
+  unsigned runStart = slotPages, runEnd = 0;
+  size_t cleanedBytes = 0;
+  auto flushRun = [&]() {
+    if (runStart < runEnd) {
+      const size_t bytes = size_t(runEnd - runStart) * sizeof(uint64_t);
+      clean(l3 + runStart, bytes);
+      cleanedBytes += bytes;
+      runStart = slotPages;
+      runEnd = 0;
+    }
+  };
+  for (unsigned i = 0; i < slotPages; ++i) {
+    const uint64_t want = wantAt(i);
+    if (loadDesc(&l3[i]) == want) continue;
+    storeDescRelease(&l3[i], want);
+    const unsigned lineStart = i & ~(kDescPerCacheLine - 1u);
+    const unsigned lineEnd = lineStart + kDescPerCacheLine;
+    if (runStart == slotPages) {
+      runStart = lineStart;
+      runEnd = lineEnd;
+    } else if (lineStart <= runEnd) {
+      runEnd = lineEnd;
+    } else {
+      flushRun();
+      runStart = lineStart;
+      runEnd = lineEnd;
+    }
+  }
+  flushRun();
+  return cleanedBytes;
 }
 
-// Shared slot-page mapper for both base (64 MiB) and cursor (2 MiB) windows.
-template <class Clean>
-bool mapL3Range(Stage stage, uint64_t *l3, unsigned slotPages, const uint64_t *pages, unsigned count, uint64_t guardPa,
-                Clean clean, const char **why)
+// Validate slot mapping arguments before mutating any PTE.
+inline bool validateL3Range(unsigned slotPages, const uint64_t *pages, unsigned count, uint64_t guardPa, const char **why)
 {
   if (!count || count > slotPages - kGuardPages) {
     *why = "does not fit the SMMU window";
@@ -141,10 +171,35 @@ bool mapL3Range(Stage stage, uint64_t *l3, unsigned slotPages, const uint64_t *p
     *why = "the guard page";
     return false;
   }
-  for (unsigned i = 0; i < slotPages; ++i)
-    l3[i] = i < count ? pageDesc(stage, pages[i], false)
-                      : i < count + kGuardPages ? pageDesc(stage, guardPa + 4096ull * (i - count), false) : 0;
-  clean(l3, size_t(slotPages) * 8);
+  return true;
+}
+
+// Everything zeroed, then the identity blocks and the window's tables; the whole freshly allocated buffer is cleaned once.
+template <class Clean>
+void buildTables(Tables &t, Clean clean)
+{
+  for (size_t i = 0; i < size_t(kTablePages) * 512; ++i) storeDescRelease(&t.cpu[i], 0);
+  uint64_t *l1 = t.page(kL1Page), *l2 = t.page(kL2Page);
+  storeDescRelease(&l1[0], tableDesc(t.pagePa(kL2Page)));
+  storeDescRelease(&l1[2], blockDesc(t.stage, kIdentityBase, true));
+  storeDescRelease(&l1[3], blockDesc(t.stage, kIdentityBase + 0x40000000ull, true));
+  for (unsigned k = 0; k < kSlots * kL3PerSlot; ++k) storeDescRelease(&l2[(kWindowBase >> 21) + k], tableDesc(t.pagePa(kL3FirstPage + k)));
+  for (unsigned k = 0; k < kCursorSlots * kCursorL3PerSlot; ++k)
+    storeDescRelease(&l2[(kCursorWindowBase >> 21) + k], tableDesc(t.pagePa(kCursorL3FirstPage + k)));
+  clean(t.cpu, size_t(kTableBytes));
+}
+
+// Shared slot-page mapper for both base (64 MiB) and cursor (2 MiB) windows.
+// Callers must quiesce the slot (e.g. SlotBank::victim() excludes shown/pending) or use mapL3RangeBbm() when replacing active PTEs.
+template <class Clean>
+bool mapL3Range(Stage stage, uint64_t *l3, unsigned slotPages, const uint64_t *pages, unsigned count, uint64_t guardPa,
+                Clean clean, const char **why)
+{
+  if (!validateL3Range(slotPages, pages, count, guardPa, why)) return false;
+  writeAndCleanL3(l3, slotPages, [&](unsigned i) -> uint64_t {
+    return i < count ? pageDesc(stage, pages[i], false)
+                     : i < count + kGuardPages ? pageDesc(stage, guardPa + 4096ull * (i - count), false) : 0;
+  }, clean);
   return true;
 }
 
@@ -172,18 +227,14 @@ template <class Clean>
 void unmapSlot(Tables &t, unsigned slot, Clean clean)
 {
   if (slot >= kSlots) return;
-  uint64_t *l3 = t.slotL3(slot);
-  for (unsigned i = 0; i < kSlotPages; ++i) l3[i] = 0;
-  clean(l3, size_t(kSlotPages) * 8);
+  writeAndCleanL3(t.slotL3(slot), kSlotPages, [](unsigned) -> uint64_t { return 0; }, clean);
 }
 
 template <class Clean>
 void unmapCursorSlot(Tables &t, unsigned slot, Clean clean)
 {
   if (slot >= kCursorSlots) return;
-  uint64_t *l3 = t.cursorSlotL3(slot);
-  for (unsigned i = 0; i < kCursorSlotPages; ++i) l3[i] = 0;
-  clean(l3, size_t(kCursorSlotPages) * 8);
+  writeAndCleanL3(t.cursorSlotL3(slot), kCursorSlotPages, [](unsigned) -> uint64_t { return 0; }, clean);
 }
 
 // The translation our own tables give an IOVA (the survey's walk over the CPU's view): the self-check before a flip.
@@ -195,7 +246,7 @@ inline Walk lookup(const Tables &t, uint32_t iova)
   b.ttbr0hi = uint32_t(t.pa >> 32) & 0xffffu;
   return walk(b, iova, [&](uint64_t pa) -> uint64_t {
     if (pa < t.pa || pa >= t.pa + kTableBytes) return 0;
-    return t.cpu[(pa - t.pa) / 8];
+    return loadDescAcquire(&t.cpu[(pa - t.pa) / 8]);
   });
 }
 
@@ -305,18 +356,112 @@ inline BankRegs wantRegs(const BankPlan &p, const BankRegs &found, uint64_t tabl
 }
 
 // ---------------------------------------------------------------------------------------------------- TLB and the bank
+// Opt-in policy for local invalidation on stage 1 context banks. Defaults stay conservative (TLBIALL) until TLBIASID/TLBIVAL
+// are verified on SM8635 apps_smmu hardware (and Qualcomm trapped MMIO forbids zero/wzr stores).
+struct TlbOptions {
+  Stage stage = Stage::s1;
+  uint16_t asid = 0;            // stage 1 context ASID (TTBR0[63:48]); 0 falls back to TLBIALL to avoid zero stores
+  bool allowTlbiAsid = false;   // opt-in CBn_TLBIASID (+0x610) pending SM8635 apps_smmu verification
+  bool allowTlbiVal = false;    // opt-in CBn_TLBIVAL (+0x620) pending SM8635 apps_smmu 64-bit write verification
+  unsigned valPageLimit = kTlbValPageLimit;
+};
+
+struct TlbStats {
+  unsigned tlbiAll = 0;
+  unsigned tlbiAsid = 0;
+  unsigned tlbiVal = 0;
+  unsigned tlbSyncs = 0;
+};
+
+template <class Io>
+bool tlbSyncPoll(Io &io, uint32_t cb, TlbStats *stats = nullptr)
+{
+  io.wr(cb + kTlbSync, 0xffffffffu);
+  if (stats) ++stats->tlbSyncs;
+  for (unsigned i = 0; i < 100000; ++i) {
+    if (!(io.rd(cb + kTlbStatus) & 1u)) return true;
+    io.delayUs(1);
+  }
+  return false;
+}
+
 // TLBIALL then TLBSYNC on the bank's page, TLBSTATUS.SACTIVE polled (bounded); written values are ignored by the SMMU and never 0
 // (the trap path). True when the sync completed.
 template <class Io>
 bool tlbSync(Io &io, uint32_t cb)
 {
   io.wr(cb + kTlbiAll, 0xffffffffu);
-  io.wr(cb + kTlbSync, 0xffffffffu);
-  for (unsigned i = 0; i < 100000; ++i) {
-    if (!(io.rd(cb + kTlbStatus) & 1u)) return true;
-    io.delayUs(1);
+  return tlbSyncPoll(io, cb);
+}
+
+// Stage 1 ASID invalidation when opted in and asid != 0; otherwise safely falls back to TLBIALL.
+template <class Io>
+bool tlbInvalidateAsid(Io &io, uint32_t cb, const TlbOptions &opts, TlbStats *stats = nullptr)
+{
+  if (opts.stage == Stage::s1 && opts.allowTlbiAsid && opts.asid != 0) {
+    io.wr(cb + kTlbiAsid, uint32_t(opts.asid));
+    if (stats) ++stats->tlbiAsid;
+  } else {
+    io.wr(cb + kTlbiAll, 0xffffffffu);
+    if (stats) ++stats->tlbiAll;
   }
-  return false;
+  return tlbSyncPoll(io, cb, stats);
+}
+
+// Range invalidation without a 64-bit write callback: uses TLBIASID when opted in, otherwise TLBIALL.
+template <class Io>
+bool tlbSyncRange(Io &io, uint32_t cb, uint32_t /*iova*/, unsigned /*pageCount*/, const TlbOptions &opts, TlbStats *stats = nullptr)
+{
+  return tlbInvalidateAsid(io, cb, opts, stats);
+}
+
+// Range invalidation with an explicit 64-bit write callback for CBn_TLBIVAL (+0x620, AArch64 VA[55:12]|ASID<<48).
+// Uses TLBIVAL only when stage 1, allowTlbiVal is true, asid != 0, pageCount is in [1, valPageLimit], and iova is 4 KiB aligned;
+// otherwise falls back to TLBIASID (when allowed) or TLBIALL. Always finishes with a single TLBSYNC.
+template <class Io, class Wr64>
+bool tlbSyncRange(Io &io, uint32_t cb, uint32_t iova, unsigned pageCount, const TlbOptions &opts, Wr64 wr64, TlbStats *stats = nullptr)
+{
+  const bool canVal = opts.stage == Stage::s1 && opts.allowTlbiVal && opts.asid != 0 && pageCount > 0 &&
+                      pageCount <= opts.valPageLimit && !(iova & 0xfffu) &&
+                      uint64_t(iova) + uint64_t(pageCount) * 4096ull <= 0x100000000ull;
+  if (!canVal) return tlbInvalidateAsid(io, cb, opts, stats);
+  const uint64_t asidBits = uint64_t(opts.asid) << 48;
+  for (unsigned i = 0; i < pageCount; ++i) {
+    const uint64_t va = uint64_t(iova) + uint64_t(i) * 4096ull;
+    wr64(cb + kTlbiVal, ((va >> 12) & ((1ull << 44) - 1ull)) | asidBits);
+    if (stats) ++stats->tlbiVal;
+  }
+  return tlbSyncPoll(io, cb, stats);
+}
+
+// Break-before-make L3 replacement for slots that may still contain valid PTEs:
+// invalidate existing non-zero PTEs -> clean dirty runs -> TLB sync -> write new PTEs -> clean dirty runs.
+// Leaves the slot cleared (safe) if TLB sync times out.
+template <class Clean, class Io>
+bool mapL3RangeBbm(Stage stage, uint64_t *l3, unsigned slotPages, const uint64_t *pages, unsigned count, uint64_t guardPa,
+                   Clean clean, Io &io, uint32_t cb, const char **why, const TlbOptions &opts = TlbOptions{},
+                   TlbStats *stats = nullptr)
+{
+  if (!validateL3Range(slotPages, pages, count, guardPa, why)) return false;
+  bool anyValid = false;
+  for (unsigned i = 0; i < slotPages; ++i) {
+    if (loadDesc(&l3[i]) != 0) {
+      anyValid = true;
+      break;
+    }
+  }
+  if (anyValid) {
+    writeAndCleanL3(l3, slotPages, [](unsigned) -> uint64_t { return 0; }, clean);
+    if (!tlbInvalidateAsid(io, cb, opts, stats)) {
+      *why = "TLB sync timeout (break-before-make)";
+      return false;
+    }
+  }
+  writeAndCleanL3(l3, slotPages, [&](unsigned i) -> uint64_t {
+    return i < count ? pageDesc(stage, pages[i], false)
+                     : i < count + kGuardPages ? pageDesc(stage, guardPa + 4096ull * (i - count), false) : 0;
+  }, clean);
+  return true;
 }
 
 struct EnableResult {

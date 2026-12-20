@@ -58,6 +58,16 @@ ArmSmmu4KStatus ArmSmmu4KAuditDeclaredContext(const ArmSmmu4KContextConfig *,
  * two observations cannot detect an unowned writer changing and restoring state. */
 ArmSmmu4KStatus ArmSmmu4KObserveAuditedContext(const ArmSmmu4KIo *,unsigned bank,
     const ArmSmmu4KContextConfig *,const ArmSmmu4KAuditConfig *,ArmSmmu4KAuditResult *);
+/* Flagged audit variants: flags may be 0 (strict non-contiguous 4K, rejects bit 52)
+ * or ArmSmmu4KBuildFlagContiguous (validates exact ARMv8 bit 52 placement across
+ * every 64 KiB aligned 16-page L3 group). */
+ArmSmmu4KStatus ArmSmmu4KAuditTablesWithFlags(const ArmSmmu4KTableIo *,
+    const ArmSmmu4KConfig *,const ArmSmmu4KResult *,const ArmSmmu4KAuditRegion *,
+    uint64_t root_physical,unsigned flags,ArmSmmu4KTableAuditResult *);
+ArmSmmu4KStatus ArmSmmu4KAuditDeclaredContextWithFlags(const ArmSmmu4KContextConfig *,
+    const ArmSmmu4KAuditConfig *,unsigned flags,ArmSmmu4KAuditResult *);
+ArmSmmu4KStatus ArmSmmu4KObserveAuditedContextWithFlags(const ArmSmmu4KIo *,unsigned bank,
+    const ArmSmmu4KContextConfig *,const ArmSmmu4KAuditConfig *,unsigned flags,ArmSmmu4KAuditResult *);
 #ifdef __cplusplus
 }
 #endif
