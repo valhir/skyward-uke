@@ -32,4 +32,12 @@
 
 以上 5 笔仅完成离线静态审查、补丁叠加检查与 `vm_compressor_kva_policy.h` 主机单测，**尚待 `colima` XNU 编译（4K 与 `mixed16k`）及实机回归验证**。
 
+## 上游 `UniXNU` PR #398（`a722990`）冲突核查注记
+
+已离线核查 `UniXNU/UniXNU` PR #398（提交 `a722990f8239f7ce26d47bc04941f7ce69fa44e6`，`profiles/os/macos-27.3-26C5035r/patches/xnu-12377/cshash-timebase-fixup-revalidation.patch`，许可证 `BSD-2-Clause-Patent`），**当前未移植、不强塞入 `series`**：
+
+- **前置栈缺失**：本仓 `series`（164 项）与参考树均未引入上游 4 笔前置补丁（`patches/xnu-12377/native-text-fixup.patch`、`timebase-user-scaled-read.patch`、`cshash-signed-text-revalidation.patch`、`cshash-compressed-text-revalidation.patch`），不存在 `cs_text_fixup_hash()`、`cs_text_fixup_signed_copy()`、`ml_timebase_user_scaled()`、`ml_timebase_user_fixup()`。在参考树及 `/tmp` 叠加 `#159`–`#164` 后的树上执行 `git apply --check --whitespace=error` 均在 `bsd/kern/ubc_subr.c:6984` 失败（本地 `cs_validate_hash()` 位于第 6215 行，多级哈希 `cs_update` 位于第 6373 行）；上游 `tests/codesign/test_text_fixup.py` 亦直接抽取上述缺失函数，无法在当前 `ubc_subr.c` 上编译运行，故暂不落盘。
+- **当前不触发该 `EBADEXEC (85)` 缺陷**：本仓 `droidvm/0042`（`droidvm-timebase-hz=24000000` 在 19.2 MHz 计数器上确实生成 `ml_timebase_scale_num=5`、`ml_timebase_scale_den=4`）只在内核侧缩放计数器，`user_timebase_type()` 返回 `USER_TIMEBASE_NONE`（用户态走 trap，仅保留 `CNTKCTL_EL1` EL0 读取位），**不会原地改写 `/usr/lib/dyld` 或 `libsystem_kernel` 代码页**，因此 `load_dylinker()` → `cs_validate_range(vp, NULL, ...)` 仍哈希未修改原字节。
+- **后续准入条件**：仅当后续决定移植 `timebase-user-scaled-read.patch`（`timebase-user=1` 原地注入 `add x0, x0, x0, lsr #2` 消除 `mach_absolute_time` trap）时，**必须成套引入** `cshash-signed-text-revalidation.patch`、`cshash-compressed-text-revalidation.patch`、`cshash-timebase-fixup-revalidation.patch`（以及 `native-text-fixup.patch` 或无 `cs_text_fixups` 依赖的等价 `cs_timebase_fixup_*` 恢复逻辑）与 `tests/codesign/test_text_fixup.py` / `text_fixup_probe.h`，否则原生 16 KiB 页首启时 `/usr/lib/dyld` 初始 16 KiB 页（`0x120000 + 0x2574`）被 PID 1 改写后，PID 2 会在 `cs_validate_range()` 触发 `EBADEXEC (85)`。
+
 更改 `series` 后核对文件和同文件顺序。更改 `platform/` 后检查 `tools/build-support/kernel.py` 和 `tools/build` 的应用及缓存键。版本锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，操作说明见 [kernel README](../../README.md)。
