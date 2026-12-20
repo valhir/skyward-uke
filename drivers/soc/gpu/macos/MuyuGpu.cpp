@@ -31,7 +31,7 @@ static int muyuGpuTraceRead(struct sysctl_oid *, void *, int, struct sysctl_req 
 
 extern "C" {
 volatile uint32_t muyu_gpu_thermal_cap_level = 0;
-void proc_selfname(void *buf, int size);
+void proc_selfname(char *buf, int size);
 void sheng_gpu_power_probe(void);
 void muyu_gpu_llcc_probe_readonly(void) __attribute__((weak));
 extern volatile uint32_t native_gpu_power_stage;

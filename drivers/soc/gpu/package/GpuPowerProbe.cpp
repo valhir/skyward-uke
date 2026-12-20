@@ -1681,7 +1681,7 @@ int execObserver(void *, void *, unsigned action, uintptr_t vnode, uintptr_t, ui
 // e: execute authorizations of adrenoprobed (an exec attempt, before the code signature check), p: any access to our job plist / the shadowed bluetoothd /
 // iomfb_fdr_loader plists (did launchd read them), b: accesses to the plugin binary NativeAdrenoMetal / the original AGXMetalA10 binary, with the
 // name of the last process that touched the plugin binary.
-extern "C" int proc_selfname(char *buf, int size);
+extern "C" void proc_selfname(char *buf, int size);
 volatile uint32_t gVnE, gVnAny, gVnPlist[3], gVnPlugin, gVnOriginal, gVnBundle;
 char gVnPluginProc[17], gVnPlistProc[17];
 volatile void *gVnodeListener;
