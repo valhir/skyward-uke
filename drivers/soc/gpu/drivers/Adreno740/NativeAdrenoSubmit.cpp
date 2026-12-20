@@ -578,6 +578,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     bool has_manifest,bool manifest_complete,bool manifest_has_cpu_tags)
 {
     if(!fence)return kIOReturnBadArgument;*fence=0;
+    if(timing_on_)last_segs_={};
     if(!vm)vm=vm_;
     NativeAdrenoVm *const vm_=vm;   /* this submission's VM: every vm_ below is the job's own */
     if(!attached_ || poisoned_)return kIOReturnNotReady;
@@ -624,18 +625,22 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     Job *job=nullptr;
     {
         ScopedRetireSource src(retire_source_,RetireSourceSubmit);
+        const uint64_t t_r0=timing_on_?timing_now_():0;
         swept=retireCompleted(defer_submit_acquire_);
-        if(swept)return swept;
-        if(defer_submit_acquire_ && outstanding()>=64) {
+        if(!swept && defer_submit_acquire_ && outstanding()>=64) {
+            last_segs_.retire_acq_sync=1;
             swept=retireCompleted(false);
-            if(swept)return swept;
         }
-        job=free();
-        if(!job && defer_submit_acquire_) {
-            swept=retireCompleted(false);
-            if(swept)return swept;
+        if(!swept) {
             job=free();
+            if(!job && defer_submit_acquire_) {
+                last_segs_.retire_acq_sync=1;
+                swept=retireCompleted(false);
+                if(!swept)job=free();
+            }
         }
+        if(timing_on_)last_segs_.retire_sync=timing_now_()-t_r0;
+        if(swept)return swept;
     }
     if(!job)return hasAnyRetiring()?kIOReturnBusy:kIOReturnNoMemory;
     for(size_t i=0;i<handle_count;++i) {
@@ -703,7 +708,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     static uint32_t coherence_turn;
     const bool sample=!(coherence_turn++&63);
     if(sample)(void)vm_->sampleWord(buffers[0].iova,&cached,&before);
+    const uint64_t t_p0=timing_on_?timing_now_():0;
     IOReturn status=has_manifest?vm_->publishManifest(manifest,manifest_count,manifest_complete,manifest_has_cpu_tags):vm_->publishMapped();
+    if(timing_on_)last_segs_.publish_manifest=timing_now_()-t_p0;
     /* uke: every IB's own lines reach DRAM before the write pointer moves (Snapintosh cleans each packet to PoC before its doorbell). */
     for(size_t i=0;i<count && !status && ib_publish;++i) {
         const IOReturn published=vm_->publishRange(buffers[i].iova,(size_t)buffers[i].bytes);
@@ -788,7 +795,9 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     uint32_t base=fence_issued_;
     for(unsigned i=0;i<ring_count_;++i)if((int32_t)(ring(i)->lastSubmitted()-base)>0)base=ring(i)->lastSubmitted();
     const uint32_t number=((value=base)+1u)?(base+1u):1u;
+    const uint64_t t_f0=timing_on_?timing_now_():0;
     status=preemption()?target->submitFramed(words,word_count,number,&value):target->submitFramed(words,word_count,&value);
+    if(timing_on_)last_segs_.submit_framed=timing_now_()-t_f0;
     if(status) {
         if(!value)fence_issued_=base;
         /* A poisoned ring may already have consumed the WPTR write, so the

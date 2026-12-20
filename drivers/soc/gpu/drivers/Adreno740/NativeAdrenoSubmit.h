@@ -34,6 +34,12 @@ struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs,hangs,restarts;
     size_t references_held,references_retired,peak_jobs;
 };
+struct NativeAdrenoSubmitSegs {
+    uint64_t retire_sync=0;
+    uint64_t publish_manifest=0;
+    uint64_t submit_framed=0;
+    uint8_t retire_acq_sync=0;
+};
 /* Kernel-side execbuf: turns validated indirect buffers into one ring
  * submission and owns a device reference per distinct buffer until the
  * timestamp fence is actually observed. This is not a userspace ABI and not a
@@ -122,6 +128,9 @@ private:
     bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
     bool retire_from_irq_=false;
     uint8_t retire_source_=0;
+    bool timing_on_=false;
+    uint64_t (*timing_now_)()=nullptr;
+    NativeAdrenoSubmitSegs last_segs_{};
     uint32_t last_retired_fence_[2]={0,0};
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0;
@@ -208,6 +217,8 @@ public:
         return (from_irq?0u:1u)|(uint32_t(ring)<<8);
     }
     void setRetireFromIrq(bool from_irq) {retire_from_irq_=from_irq;}
+    void setTimingEnabled(bool on,uint64_t (*now)()) {timing_on_=on && now!=nullptr;timing_now_=timing_on_?now:nullptr;}
+    const NativeAdrenoSubmitSegs &lastSubmitSegs() const {return last_segs_;}
     /* Lock-free global completed prefix using the seqlock snapshot + hardware memptrs reads (never blocks on g.lock). */
     bool fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
     /* Software-retired prefix (every fence <= *retired has strictly finished release(*job)); caller holds g.lock. */

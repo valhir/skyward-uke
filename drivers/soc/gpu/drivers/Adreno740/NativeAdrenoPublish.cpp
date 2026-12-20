@@ -201,6 +201,14 @@ struct SubmitTiming {
     uint64_t lastSubmit=0,gapSum=0,gapMax=0;
     uint64_t boAlloc=0,boMap=0,boFree=0,getStatus=0;
 };
+struct SubmitSegTiming {
+    uint64_t start=0,count=0,acqSync=0;
+    uint64_t waitLock=0,maxWaitLock=0;
+    uint64_t retireSync=0,maxRetireSync=0;
+    uint64_t publish=0,maxPublish=0;
+    uint64_t framed=0,maxFramed=0;
+    uint64_t tail=0,maxTail=0;
+};
 static inline void atomicMaxU64(volatile uint64_t *slot, uint64_t val) {
     uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
     while (val > cur && !__atomic_compare_exchange_n(slot, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -235,7 +243,9 @@ struct Published {
     uint64_t displayHoldTicketed=0;
     uint64_t displayHoldSync=0;
     uint64_t reportInterval=0;
+    uint64_t segReportInterval=0;
     SubmitTiming compositor;   /* under g.lock, all WindowServer connections */
+    SubmitSegTiming submitSegs; /* under g.lock, gated by ca-metal-stats=1 or MUYU_GPU_TRACE_ON() */
     volatile uint64_t wsWaitCount=0,wsWaitUsSum=0,wsWaitUsMax=0,wsWaitFast=0;
     volatile uint64_t wsBoImport=0,wsMemCount=0,wsMemUsSum=0,wsMemUsMax=0;
     volatile uint64_t wsSubmitTotal=0;
@@ -982,8 +992,9 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         const bool freeing=method==NativeAdrenoMethodBoFree;
         const bool isWs=g.reportInterval && connection->isCompositor_;
         const bool measure=isWs && isSubmitMethod(method);
+        const bool segMeasure=(g.reportInterval || MUYU_GPU_TRACE_ON()) && connection->isCompositor_ && isSubmitMethod(method);
         const bool measureMem=isWs && !alloc && method==NativeAdrenoMethodBoMap;
-        const uint64_t beforeLock=(measure || measureMem)?mach_absolute_time():0;
+        const uint64_t beforeLock=(measure || segMeasure || measureMem)?mach_absolute_time():0;
         lockTimed(lockWait);
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
@@ -992,7 +1003,13 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             connection->core_->collectFreedPages(&freed);
             connection->core_->collectFreedImportedPages(&freedImp);
         }
+        if(segMeasure && g.submit)g.submit->setTimingEnabled(true,mach_absolute_time);
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+        NativeAdrenoSubmitSegs submitSeg{};
+        if(segMeasure && g.submit) {
+            submitSeg=g.submit->lastSubmitSegs();
+            g.submit->setTimingEnabled(false,nullptr);
+        }
         if(method==NativeAdrenoMethodWaitFence && status==kIOReturnBusy && g.retire_in_flight && connection->live_) {
             NativeAdrenoAbiWaitFence wf{};
             if(input && input_size==sizeof(wf))memcpy(&wf,input,sizeof(wf));
@@ -1042,9 +1059,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(NativeAdrenoClientRecord *record=clientRecord(connection->name_))
                 if(connection->core_->windowPeak()>>20>record->peak_mib)record->peak_mib=uint32_t(connection->core_->windowPeak()>>20);
         if(g.submit && g.submit->poisoned())IOLockWakeup(g.lock,&g.displayHoldWait,false);
+        const uint64_t beforeTail=segMeasure?mach_absolute_time():0;
         if(isSubmitMethod(method) || method==NativeAdrenoMethodWaitFence ||
            method==NativeAdrenoMethodBoFree || method==NativeAdrenoMethodGetStatus)
             refreshStatusPageLocked();
+        const uint64_t tailTicks=segMeasure?(mach_absolute_time()-beforeTail):0;
         spans=native_adreno_bo_memory[1]-spans;
         dispatched=mach_absolute_time();
         if(isWs) {
@@ -1055,10 +1074,27 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             else if(method==NativeAdrenoMethodGetStatus)++t.getStatus;
         }
         SubmitTiming report{};
+        SubmitSegTiming segReport{};
         uint64_t rWaitCount=0,rWaitUsSum=0,rWaitUsMax=0,rWaitFast=0;
         uint64_t rBoImp=0,rMemCount=0,rMemUsSum=0,rMemUsMax=0;
         if(isSubmitMethod(method) && connection->isCompositor_ && !status)
             __atomic_fetch_add(&g.wsSubmitTotal,1ull,__ATOMIC_RELAXED);
+        if(segMeasure && !status && g.segReportInterval) {
+            auto &s=g.submitSegs;
+            if(!s.start)s.start=locked;
+            const uint64_t wl=locked-beforeLock;
+            ++s.count;
+            if(submitSeg.retire_acq_sync)++s.acqSync;
+            s.waitLock+=wl;if(wl>s.maxWaitLock)s.maxWaitLock=wl;
+            s.retireSync+=submitSeg.retire_sync;if(submitSeg.retire_sync>s.maxRetireSync)s.maxRetireSync=submitSeg.retire_sync;
+            s.publish+=submitSeg.publish_manifest;if(submitSeg.publish_manifest>s.maxPublish)s.maxPublish=submitSeg.publish_manifest;
+            s.framed+=submitSeg.submit_framed;if(submitSeg.submit_framed>s.maxFramed)s.maxFramed=submitSeg.submit_framed;
+            s.tail+=tailTicks;if(tailTicks>s.maxTail)s.maxTail=tailTicks;
+            if(dispatched-s.start>=g.segReportInterval) {
+                segReport=s;
+                s={};
+            }
+        }
         if(measure && !status) {
             auto &t=g.compositor;
             if(!t.start)t.start=locked;
@@ -1111,6 +1147,15 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                   (unsigned long long)rWaitFast,(unsigned long long)report.boAlloc,(unsigned long long)rBoImp,
                   (unsigned long long)report.boMap,(unsigned long long)report.boFree,(unsigned long long)report.getStatus,
                   (unsigned long long)rMemCount,rMemCount?uint32_t(rMemUsSum/rMemCount):0u,uint32_t(rMemUsMax));
+        }
+        if(segReport.count) {
+            IOLog("MuyuGpu: WindowServer submit-segs 10s (n=%llu acq_sync=%llu): wait_lock mean %u max %u us, retire_sync mean %u max %u us, publish mean %u max %u us, framed mean %u max %u us, tail mean %u max %u us\n",
+                  (unsigned long long)segReport.count,(unsigned long long)segReport.acqSync,
+                  microseconds(0,segReport.waitLock/segReport.count),microseconds(0,segReport.maxWaitLock),
+                  microseconds(0,segReport.retireSync/segReport.count),microseconds(0,segReport.maxRetireSync),
+                  microseconds(0,segReport.publish/segReport.count),microseconds(0,segReport.maxPublish),
+                  microseconds(0,segReport.framed/segReport.count),microseconds(0,segReport.maxFramed),
+                  microseconds(0,segReport.tail/segReport.count),microseconds(0,segReport.maxTail));
         }
         const bool taken=offered && !pages.descriptor;
         NativeAdrenoMemory::discardSystem(&pages);
@@ -1849,9 +1894,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     gpuTraceInit();
     unsigned displayStatus=0;
     uint32_t metalStats=0;
+    nanoseconds_to_absolutetime(10000000000ull,&g.segReportInterval);
     if((PE_parse_boot_argn("piano-dpu-status",&displayStatus,sizeof displayStatus) && displayStatus) ||
        (PE_parse_boot_argn("ca-metal-stats",&metalStats,sizeof metalStats) && metalStats))
-        nanoseconds_to_absolutetime(10000000000ull,&g.reportInterval);
+        g.reportInterval=g.segReportInterval;
     g.lock=IOLockAlloc();
     g.marker_lock=IOLockAlloc();
     g.ubwc_lock=IOLockAlloc();

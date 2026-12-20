@@ -1136,6 +1136,45 @@ static void testGpuRetireTraceEncoding() {
     CHECK(NativeAdrenoSubmit::encodeRetireTrace(true, NativeAdrenoSubmit::RetireSourceSubmit, 1) == 0x105u);
 }
 
+static uint64_t gFakeSegTick = 0;
+static uint64_t fakeSegClock() {
+    gFakeSegTick += 100;
+    return gFakeSegTick;
+}
+
+static void testSubmitSegTiming() {
+    EnvFixture env;
+    CHECK(env.init(false));
+    NativeAdrenoMemory ib;
+    CHECK(ib.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+    uint64_t ib_h = 0;
+    CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+    NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+
+    // Disabled: no clock reads and zero segments.
+    gFakeSegTick = 0;
+    env.submit.setTimingEnabled(false, fakeSegClock);
+    uint32_t f0 = 0;
+    CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f0, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+    CHECK(gFakeSegTick == 0);
+    CHECK(env.submit.lastSubmitSegs().retire_sync == 0);
+    CHECK(env.submit.lastSubmitSegs().publish_manifest == 0);
+    CHECK(env.submit.lastSubmitSegs().submit_framed == 0);
+
+    // Enabled: all 3 inner segments measured cleanly.
+    env.submit.setTimingEnabled(true, fakeSegClock);
+    uint32_t f1 = 0;
+    CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f1, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+    const NativeAdrenoSubmitSegs &segs = env.submit.lastSubmitSegs();
+    CHECK(segs.retire_sync == 100);
+    CHECK(segs.publish_manifest == 100);
+    CHECK(segs.submit_framed == 100);
+    CHECK(segs.retire_acq_sync == 0);
+    env.submit.setTimingEnabled(false, nullptr);
+    env.hw.fence0[1] = f1;
+    CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+}
+
 } // namespace
 
 int main() {
@@ -1147,6 +1186,7 @@ int main() {
     testUnlockedTwoPhaseRetireFixB();
     testUbwcScanoutMetadata();
     testGpuRetireTraceEncoding();
+    testSubmitSegTiming();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;
