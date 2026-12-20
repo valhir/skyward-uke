@@ -30,6 +30,7 @@ SCRIPT_NAMES = (
     "check-pins.py",
     "check-boot-args-golden.py",
     "check-preflash-bundles.py",
+    "check-kext-compile.py",
     "host-tests.py",
 )
 
@@ -497,6 +498,109 @@ class PrCheckTests(unittest.TestCase):
             ok_bad_manifest, notes_bad_manifest = cpb.check_preflash_bundles(bundle_dir, require_external=True)
             self.assertFalse(ok_bad_manifest, notes_bad_manifest)
             self.assertTrue(any("missing object 'memory_map'" in n for n in notes_bad_manifest), notes_bad_manifest)
+
+    def test_kext_compile_mapping_and_cli_passthrough(self):
+        ckc_loader = SourceFileLoader("check_kext_compile_mod", str(REPO_ROOT / "tools/check-kext-compile.py"))
+        ckc_spec = spec_from_loader(ckc_loader.name, ckc_loader)
+        assert ckc_spec is not None
+        ckc = module_from_spec(ckc_spec)
+        sys.modules[ckc_loader.name] = ckc
+        ckc_loader.exec_module(ckc)
+
+        # Single .cpp maps to that file only; host test and docs are ignored.
+        m_cpp = ckc.map_paths_to_kexts([
+            "drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp",
+            "drivers/soc/gpu/macos/tests/muyu_mailbox_backoff_host.cpp",
+            "docs/BUILDING.md",
+            "tools/pr-check",
+        ])
+        self.assertEqual(m_cpp, {"MuyuGpu": {"drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp"}})
+
+        # Header change escalates to full kext compile (None).
+        self.assertEqual(
+            ckc.map_paths_to_kexts(["drivers/soc/gpu/drivers/Adreno740/NativeAdrenoMailbox.h"]),
+            {"MuyuGpu": None},
+        )
+        self.assertEqual(
+            ckc.map_paths_to_kexts(["drivers/soc/display/PianoDpu/DpuFlip.h"]),
+            {"PianoDpu": None},
+        )
+
+        # Longest prefix beats broader parent prefix.
+        self.assertEqual(
+            ckc.map_paths_to_kexts(["drivers/soc/wifi/PianoWifi/PianoWifiEthernet.cpp"]),
+            {"PianoWifiEthernet": {"drivers/soc/wifi/PianoWifi/PianoWifiEthernet.cpp"}},
+        )
+        self.assertEqual(
+            ckc.map_paths_to_kexts(["drivers/soc/wifi/PianoWifi/PianoWifi.cpp"]),
+            {"PianoWifi": {"drivers/soc/wifi/PianoWifi/PianoWifi.cpp"}},
+        )
+
+        # Shared source triggers all consumer kexts.
+        shared = ckc.map_paths_to_kexts(["drivers/soc/adsp/FatVolume.c"])
+        self.assertEqual(set(shared), {"MuyuAdspCore", "PianoVideo", "PianoWifi", "Sm8750Bluetooth"})
+        self.assertTrue(all(v is None for v in shared.values()))
+
+        # Non-driver paths return empty mapping.
+        self.assertEqual(ckc.map_paths_to_kexts(["README.md", "tools/check-pins.py"]), {})
+
+        # CLI name parsing deduplicates and rejects unknown kexts.
+        self.assertEqual(ckc.parse_kext_names(["MuyuGpu,PianoDpu", "MuyuGpu"]), ["MuyuGpu", "PianoDpu"])
+        with self.assertRaises(ValueError):
+            ckc.parse_kext_names(["NoSuchKext"])
+
+        # pr-check --kext-compile plan, passthrough, mutual exclusion, and real SKIP path.
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "calls.log"
+            repo = make_fake_repo(Path(tmp), log_file=log)
+
+            plan = self._run_cli(repo, "--kext-compile", "--list", "--kext-base", "HEAD~1", "--kext-name", "MuyuGpu")
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+            self.assertIn("pr-check plan (kext-compile mode, read-only):", plan.stdout)
+            self.assertIn("[RUN ] kext-compile", plan.stdout)
+            self.assertIn("--kext-base HEAD~1", plan.stdout)
+            self.assertIn("--kext-name MuyuGpu", plan.stdout)
+            self.assertFalse(log.exists())
+
+            ext_build = Path(tmp) / "fake-build"
+            proc = self._run_cli(
+                repo, "--kext-compile",
+                "--kext-ref", "HEAD",
+                "--kext-name", "MuyuGpu",
+                "--kext-build-dir", str(ext_build),
+                "--kext-full-sources",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PASS    kext-compile", proc.stdout)
+            self.assertIn("Summary: 1 passed, 0 failed, 0 skipped", proc.stdout)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("check-kext-compile.py --repo", calls[0])
+            self.assertIn("--kext-ref HEAD", calls[0])
+            self.assertIn("--kext-name MuyuGpu", calls[0])
+            self.assertIn(f"--build-dir {ext_build}", calls[0])
+            self.assertIn("--full-sources", calls[0])
+
+            # --diff acts as fallback base for --kext-compile.
+            log.unlink()
+            diff_proc = self._run_cli(repo, "--kext-compile", "--diff", "HEAD")
+            self.assertEqual(diff_proc.returncode, 0, diff_proc.stdout + diff_proc.stderr)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("--kext-base HEAD", calls[0])
+
+            # Mutual exclusion with other modes.
+            for bad in (("--kext-compile", "--quick"), ("--kext-compile", "--full"), ("--kext-compile", "--preflash")):
+                res = self._run_cli(repo, *bad)
+                self.assertEqual(res.returncode, 2, f"expected usage error for {bad}")
+
+            # Real script exits 0 with SKIP when repo has no driver source changes.
+            skip_proc = subprocess.run(
+                [sys.executable, "-B", str(REPO_ROOT / "tools/check-kext-compile.py"), "--repo", str(repo)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(skip_proc.returncode, 0, skip_proc.stdout + skip_proc.stderr)
+            self.assertIn("SKIP kext-compile: 0 kexts affected", skip_proc.stdout)
 
 
 if __name__ == "__main__":

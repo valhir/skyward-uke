@@ -44,9 +44,37 @@ def build_steps(
     staged: bool = False,
     preflash: bool = False,
     preflash_dir: Path | None = None,
+    kext_compile: bool = False,
+    kext_base: str | None = None,
+    kext_ref: str | None = None,
+    kext_names: Sequence[str] | None = None,
+    kext_build_dir: Path | None = None,
+    kext_full_sources: bool = False,
 ) -> list[CheckStep]:
     """Return ordered, read-only gate checks for the repository rooted at `root`."""
     py = sys.executable
+    tools = root / "tools"
+    if kext_compile:
+        kext_cmd: list[str] = [py, "-B", str(tools / "check-kext-compile.py"), "--repo", str(root)]
+        effective_base = kext_base if kext_base is not None else diff_base
+        if effective_base is not None:
+            kext_cmd += ["--kext-base", effective_base]
+        if kext_ref is not None:
+            kext_cmd += ["--kext-ref", kext_ref]
+        for name in kext_names or ():
+            kext_cmd += ["--kext-name", name]
+        if kext_build_dir is not None:
+            kext_cmd += ["--build-dir", str(kext_build_dir)]
+        if kext_full_sources:
+            kext_cmd.append("--full-sources")
+        return [
+            CheckStep(
+                name="kext-compile",
+                description="Compile-only (-c) arm64e smoke check for affected driver kexts in Docker",
+                cmd=tuple(kext_cmd),
+                required_path=tools / "check-kext-compile.py",
+            )
+        ]
     if diff_base is not None:
         ws_cmd = ("git", "diff", "--check", diff_base, "--")
         ws_desc = f"Whitespace check against {diff_base} (staged, unstaged, commits)"
@@ -63,7 +91,6 @@ def build_steps(
         privacy_args = ()
         privacy_desc = "Full indexed tree privacy scan against baseline"
 
-    tools = root / "tools"
     target_preflash_dir: Path | None = None
     if preflash:
         if preflash_dir is not None:
@@ -223,9 +250,19 @@ def _display_cmd(cmd: Sequence[str], root: Path) -> str:
     return " ".join(rendered)
 
 
-def print_plan(steps: Sequence[CheckStep], root: Path, *, full: bool, preflash: bool = False) -> None:
+def print_plan(
+    steps: Sequence[CheckStep],
+    root: Path,
+    *,
+    full: bool,
+    preflash: bool = False,
+    kext_compile: bool = False,
+) -> None:
     """Print selected check stages and commands without executing anything."""
-    mode = "full" if full else ("preflash" if preflash else "quick")
+    if kext_compile:
+        mode = "kext-compile"
+    else:
+        mode = "full" if full else ("preflash" if preflash else "quick")
     print(f"pr-check plan ({mode} mode, read-only):")
     for step in steps:
         tag = "SKIP" if (step.is_full_only and not full) else "RUN "
@@ -351,11 +388,47 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Like --quick, plus --require-external on boot-args lint and verify-bundle checks (no SKIP).",
     )
+    mode.add_argument(
+        "--kext-compile",
+        action="store_true",
+        help="Run compile-only (-c) arm64e smoke check for affected driver kexts via Docker.",
+    )
     parser.add_argument(
         "--preflash-dir",
         type=Path,
         default=None,
         help="Override external bundle directory for --preflash (default: $MUYU_PREFLASH_DIR or ~/muyu-build/winF-phase1-12g).",
+    )
+    parser.add_argument(
+        "--kext-base",
+        metavar="REV",
+        type=_validate_diff_base,
+        default=None,
+        help="With --kext-compile, diff REV..HEAD to detect affected kexts.",
+    )
+    parser.add_argument(
+        "--kext-ref",
+        metavar="REV",
+        type=_validate_diff_base,
+        default=None,
+        help="With --kext-compile, smoke-compile changes at git ref REV.",
+    )
+    parser.add_argument(
+        "--kext-name",
+        action="append",
+        default=None,
+        help="With --kext-compile, explicitly compile named kext(s) (repeatable or comma-separated).",
+    )
+    parser.add_argument(
+        "--kext-build-dir",
+        type=Path,
+        default=None,
+        help="With --kext-compile, override external build dir (default: $MUYU_KEXT_BUILD_DIR or newest under ~/muyu-build).",
+    )
+    parser.add_argument(
+        "--kext-full-sources",
+        action="store_true",
+        help="With --kext-compile, compile all sources of affected kexts.",
     )
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument(
@@ -381,6 +454,7 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT, runner: Runner
     args = parse_args(argv)
     full = bool(args.full)
     preflash = bool(args.preflash)
+    kext_compile = bool(args.kext_compile)
     if not root.is_dir():
         print(f"pr-check: repository root does not exist: {root}", file=sys.stderr)
         return 2
@@ -390,9 +464,15 @@ def main(argv: Sequence[str] | None = None, *, root: Path = ROOT, runner: Runner
         staged=args.staged,
         preflash=preflash,
         preflash_dir=args.preflash_dir,
+        kext_compile=kext_compile,
+        kext_base=args.kext_base,
+        kext_ref=args.kext_ref,
+        kext_names=args.kext_name,
+        kext_build_dir=args.kext_build_dir,
+        kext_full_sources=bool(args.kext_full_sources),
     )
     if args.list:
-        print_plan(steps, root, full=full, preflash=preflash)
+        print_plan(steps, root, full=full, preflash=preflash, kext_compile=kext_compile)
         return 0
     results, exit_code = run_checks(steps, root, full=full, runner=runner)
     print(format_summary(results), flush=True)
