@@ -168,11 +168,107 @@ static void testPolicyAndSync()
   assert(std::string_view(line).find("lamps off") != std::string_view::npos);
 }
 
+static void testRequestDeduplicationAndLastWriteWins()
+{
+  using Kind = PolicyState::RequestKind;
+  PolicyState st{};
+  st.ready = true;
+  st.displayPower = true;
+  st.systemAwake = true;
+  st.target = 1400u;
+  st.seq = 0u;
+  st.appliedSeq = 0u;
+  st.appliedOk = true;
+
+  // 1. Repeated same-code request when cleanly applied is coalesced.
+  assert(!st.updateRequest(Kind::Target, 1400u));
+  assert(st.seq == 0u);
+
+  // 2. Real change bumps seq; duplicate while in flight is coalesced.
+  assert(st.updateRequest(Kind::Target, 1405u));
+  assert(st.seq == 1u && st.wantCode() == 1405u);
+  assert(!st.updateRequest(Kind::Target, 1405u));
+  assert(st.seq == 1u);
+
+  // 3. Reversal while in flight bumps seq so the latest target wins.
+  assert(st.updateRequest(Kind::Target, 1400u));
+  assert(st.seq == 2u && st.wantCode() == 1400u);
+
+  // 4. Failed previous apply forces retry even for the same code.
+  st.appliedSeq = st.seq;
+  st.appliedOk = false;
+  assert(st.updateRequest(Kind::Target, 1400u));
+  assert(st.seq == 3u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+
+  // 5. While blanked, target updates are stored without waking I2C, and unblank restores the new target.
+  assert(st.updateRequest(Kind::Blank, 1u));
+  assert(st.seq == 4u && !st.wantOn() && st.wantCode() == 0u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+  assert(!st.updateRequest(Kind::Target, 1200u));
+  assert(st.seq == 4u && st.target == 1200u && !st.wantOn());
+  assert(st.updateRequest(Kind::Blank, 0u));
+  assert(st.seq == 5u && st.wantOn() && st.wantCode() == 1200u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+
+  // 6. Display off caches target; display on clears policyBlank and restores target.
+  assert(st.updateRequest(Kind::DisplayPower, 0u));
+  assert(st.seq == 6u && !st.wantOn());
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+  assert(!st.updateRequest(Kind::Target, 1550u));
+  assert(st.seq == 6u && st.target == 1550u);
+  assert(st.updateRequest(Kind::DisplayPower, 1u));
+  assert(st.seq == 7u && st.wantOn() && st.wantCode() == 1550u);
+  st.appliedSeq = st.seq;
+  st.appliedOk = true;
+
+  // 7. Forced synchronous request on unchanged state still bumps seq.
+  assert(st.updateRequest(Kind::DisplayPower, 1u, true));
+  assert(st.seq == 8u);
+
+  // 8. End-to-end with syncLamps(): burst of requests applies final target ("last write wins"),
+  //    then repeated same-code requests emit zero I2C writes.
+  MockLampIo io;
+  PolicyState e2e{};
+  e2e.ready = true;
+  e2e.displayPower = true;
+  e2e.systemAwake = true;
+  e2e.target = 1024u;
+  e2e.appliedOk = true;
+  assert(e2e.updateRequest(Kind::Target, 1100u));
+  assert(!e2e.updateRequest(Kind::Target, 1100u));
+  assert(e2e.updateRequest(Kind::Target, 1250u));
+  assert(e2e.updateRequest(Kind::Target, 1333u));
+  LampState rb[2]{};
+  bool ok = syncLamps(
+      io, kSinks,
+      [&](bool &r, unsigned &c, bool &o, uint64_t &s) {
+        r = e2e.ready;
+        c = e2e.wantCode();
+        o = e2e.wantOn();
+        s = e2e.seq;
+      },
+      [&](uint64_t seq, bool appliedOk, unsigned, bool, const LampState[2]) {
+        e2e.appliedSeq = seq;
+        e2e.appliedOk = appliedOk;
+      },
+      rb);
+  assert(ok && e2e.appliedOk && rb[0].code == 1333u && rb[1].code == 1333u);
+  io.writes.clear();
+  assert(!e2e.updateRequest(Kind::Target, 1333u));
+  assert(io.writes.empty());
+}
+
 int main()
 {
   testBoardConstantsAndCurve();
   testReadAndApplyContract();
   testPolicyAndSync();
+  testRequestDeduplicationAndLastWriteWins();
   std::printf("backlight_host: all passed\n");
   return 0;
 }

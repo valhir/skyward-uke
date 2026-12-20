@@ -34,6 +34,8 @@ struct LampState {
 };
 
 struct PolicyState {
+  enum class RequestKind { DisplayPower, Blank, Target, SystemAwake };
+
   bool ready = false;
   bool displayPower = false;
   bool systemAwake = true;
@@ -41,10 +43,42 @@ struct PolicyState {
   unsigned target = 0u;
   uint64_t seq = 0u;
   uint64_t appliedSeq = 0u;
+  bool appliedOk = true;
   uint32_t sleepSeq = 0u;
 
   bool wantOn() const { return ready && systemAwake && displayPower && !policyBlank && target != 0u; }
   unsigned wantCode() const { return wantOn() ? target : 0u; }
+
+  // Records a request and reports whether a new I2C sync is needed when coalescing is enabled.
+  // Unchanged effective hardware targets are coalesced if already cleanly applied or in flight,
+  // while failed applies (appliedOk == false) and forced synchronous calls still trigger a sync.
+  bool updateRequest(RequestKind kind, unsigned value, bool forceSync = false)
+  {
+    const bool prevOn = wantOn();
+    const unsigned prevCode = wantCode();
+    switch (kind) {
+      case RequestKind::DisplayPower:
+        displayPower = value != 0u;
+        if (displayPower) policyBlank = false;
+        break;
+      case RequestKind::Blank:
+        policyBlank = value != 0u;
+        break;
+      case RequestKind::Target:
+        target = value;
+        break;
+      case RequestKind::SystemAwake:
+        systemAwake = value != 0u;
+        break;
+    }
+    const bool nextOn = wantOn();
+    const unsigned nextCode = wantCode();
+    if (!forceSync && nextOn == prevOn && nextCode == prevCode && (seq != appliedSeq || appliedOk)) {
+      return false;
+    }
+    ++seq;
+    return true;
+  }
 };
 
 template <class Io>

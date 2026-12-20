@@ -16,6 +16,7 @@
 #include <IOKit/IOService.h>
 #include <LogLine.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -24,11 +25,54 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include <BitI2c.h>
 #include "BacklightLogic.h"
 #include "MuyuBacklightBoard.h"
 
+SYSCTL_DECL(_machdep);
+
 namespace {
+
+volatile uint32_t gBacklightCoalesce = 0u; // default 0 = legacy thread_call + unconditional ++seq
+struct sysctl_oid gCoalesceOid;
+bool gCoalesceRegistered = false;
+
+int coalesceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  int value = int(__atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(&gBacklightCoalesce, uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
+
+void registerCoalesceSysctl()
+{
+  if (gCoalesceRegistered) return;
+  bzero(&gCoalesceOid, sizeof gCoalesceOid);
+  gCoalesceOid.oid_parent = &sysctl__machdep_children;
+  gCoalesceOid.oid_number = OID_AUTO;
+  gCoalesceOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gCoalesceOid.oid_name = "muyu_backlight_coalesce";
+  gCoalesceOid.oid_handler = coalesceSysctl;
+  gCoalesceOid.oid_fmt = "I";
+  gCoalesceOid.oid_descr = "MuyuBacklight dedup + dedicated worker (0=legacy thread_call, 1=coalesce+worker)";
+  gCoalesceOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gCoalesceOid);
+  gCoalesceRegistered = true;
+}
+
+void unregisterCoalesceSysctl()
+{
+  if (!gCoalesceRegistered) return;
+  sysctl_unregister_oid(&gCoalesceOid);
+  gCoalesceRegistered = false;
+}
 
 using muyubacklight::kAddress;
 using muyubacklight::kDefaultCode;
@@ -242,15 +286,21 @@ class ErhaiBacklight : public IOService {
   IOLock *stateLock = nullptr;
   IOLock *hwLock = nullptr;
   thread_call_t work = nullptr;
+  bool workerRunning = false;
+  bool workerStop = false;
+  bool workerDone = false;
   bool pmJoined = false;
   uint32_t level = 0u;
   muyubacklight::PolicyState policy{};
   uint64_t failures = 0u;
 
   static void applyCall(thread_call_param_t self, thread_call_param_t);
+  static void workerEntry(void *self, wait_result_t);
+  void workerLoop();
+  void scheduleAsyncLocked();
   bool publish(unsigned code, bool calibration);
-  void recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
-  bool syncNow(Lamp::State readback[2], bool *okOut = nullptr);
+  bool recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq);
+  bool syncNow(Lamp::State readback[2], bool *okOut = nullptr, bool onlyIfPending = false);
   IOReturn requestDisplay(bool on, bool sync);
   IOReturn requestBlank(bool blank, bool sync);
   IOReturn requestNits(int64_t value);
@@ -304,7 +354,7 @@ bool ErhaiBacklight::publish(unsigned code, bool calibration)
          setProperty("backlight-control", true);
 }
 
-void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq)
+bool ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq)
 {
   for (unsigned i = 0u; i < 2u; ++i) {
     setProperty(i == 0u ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
@@ -319,11 +369,22 @@ void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsi
   }
   setProperty("erhai-backlight-applied", done);
   setProperty("erhai-backlight-request", seq, 64);
+  return done;
 }
 
-bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut)
+bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut, bool onlyIfPending)
 {
   IOLockLock(hwLock);
+  if (onlyIfPending) {
+    IOLockLock(stateLock);
+    const bool skip = workerStop || !policy.ready || policy.seq == policy.appliedSeq;
+    IOLockUnlock(stateLock);
+    if (skip) {
+      IOLockUnlock(hwLock);
+      if (okOut) *okOut = true;
+      return true;
+    }
+  }
   LampArrayIo io{lamps};
   const bool ok = muyubacklight::syncLamps(
       io, kSinks,
@@ -336,10 +397,11 @@ bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut)
         IOLockUnlock(stateLock);
       },
       [this](uint64_t seq, bool appliedOk, unsigned code, bool on, const Lamp::State rb[2]) {
+        const bool done = recordReadback(rb, appliedOk, code, on, seq);
         IOLockLock(stateLock);
         policy.appliedSeq = seq;
+        policy.appliedOk = done;
         IOLockUnlock(stateLock);
-        recordReadback(rb, appliedOk, code, on, seq);
       },
       readback);
   IOLockUnlock(hwLock);
@@ -354,6 +416,40 @@ void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t)
   (void)self->syncNow(readback);
 }
 
+void ErhaiBacklight::workerEntry(void *arg, wait_result_t)
+{
+  static_cast<ErhaiBacklight *>(arg)->workerLoop();
+}
+
+// Dedicated worker thread keeps bit-banged I2C busy-waits off the shared kernel thread-call pool.
+void ErhaiBacklight::workerLoop()
+{
+  for (;;) {
+    IOLockLock(stateLock);
+    while (!workerStop && (!policy.ready || policy.seq == policy.appliedSeq)) {
+      IOLockSleep(stateLock, &policy, THREAD_UNINT);
+    }
+    if (workerStop) {
+      workerDone = true;
+      IOLockWakeup(stateLock, &workerDone, false);
+      IOLockUnlock(stateLock);
+      return;
+    }
+    IOLockUnlock(stateLock);
+    Lamp::State readback[2]{};
+    (void)syncNow(readback, nullptr, true);
+  }
+}
+
+void ErhaiBacklight::scheduleAsyncLocked()
+{
+  if (__atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) && workerRunning) {
+    IOLockWakeup(stateLock, &policy, true);
+  } else if (work) {
+    thread_call_enter(work);
+  }
+}
+
 IOReturn ErhaiBacklight::requestDisplay(bool on, bool sync)
 {
   IOLockLock(stateLock);
@@ -361,12 +457,18 @@ IOReturn ErhaiBacklight::requestDisplay(bool on, bool sync)
     IOLockUnlock(stateLock);
     return kIOReturnNotReady;
   }
-  policy.displayPower = on;
-  if (on) policy.policyBlank = false;
-  ++policy.seq;
-  if (!sync) thread_call_enter(work);
+  const bool coalesce = __atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) != 0u;
+  bool needsSync = true;
+  if (coalesce) {
+    needsSync = policy.updateRequest(muyubacklight::PolicyState::RequestKind::DisplayPower, on ? 1u : 0u, sync);
+  } else {
+    policy.displayPower = on;
+    if (on) policy.policyBlank = false;
+    ++policy.seq;
+  }
+  if (needsSync && !sync) scheduleAsyncLocked();
   IOLockUnlock(stateLock);
-  if (!sync) return kIOReturnSuccess;
+  if (!sync || !needsSync) return kIOReturnSuccess;
   Lamp::State readback[2]{};
   return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -378,11 +480,17 @@ IOReturn ErhaiBacklight::requestBlank(bool blank, bool sync)
     IOLockUnlock(stateLock);
     return kIOReturnNotReady;
   }
-  policy.policyBlank = blank;
-  ++policy.seq;
-  if (!sync) thread_call_enter(work);
+  const bool coalesce = __atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) != 0u;
+  bool needsSync = true;
+  if (coalesce) {
+    needsSync = policy.updateRequest(muyubacklight::PolicyState::RequestKind::Blank, blank ? 1u : 0u, sync);
+  } else {
+    policy.policyBlank = blank;
+    ++policy.seq;
+  }
+  if (needsSync && !sync) scheduleAsyncLocked();
   IOLockUnlock(stateLock);
-  if (!sync) return kIOReturnSuccess;
+  if (!sync || !needsSync) return kIOReturnSuccess;
   Lamp::State readback[2]{};
   return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
 }
@@ -394,17 +502,25 @@ IOReturn ErhaiBacklight::requestNits(int64_t value)
     IOLockUnlock(stateLock);
     return kIOReturnNotReady;
   }
+  unsigned code = 0u;
   if (value > 0) {
     const uint32_t clamped = value > INT32_MAX ? uint32_t(INT32_MAX) : uint32_t(value);
-    policy.target = kPanel[muyubacklight::nearestIndex(kPanel, kLastLevel + 1u, clamped, false)].code;
+    code = kPanel[muyubacklight::nearestIndex(kPanel, kLastLevel + 1u, clamped, false)].code;
   } else if (value == 0) {
-    policy.target = 0u;
+    code = 0u;
   } else {
     IOLockUnlock(stateLock);
     return kIOReturnBadArgument;
   }
-  ++policy.seq;
-  thread_call_enter(work);
+  const bool coalesce = __atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) != 0u;
+  bool needsSync = true;
+  if (coalesce) {
+    needsSync = policy.updateRequest(muyubacklight::PolicyState::RequestKind::Target, code, false);
+  } else {
+    policy.target = code;
+    ++policy.seq;
+  }
+  if (needsSync) scheduleAsyncLocked();
   IOLockUnlock(stateLock);
   return kIOReturnSuccess;
 }
@@ -417,10 +533,19 @@ IOReturn ErhaiBacklight::requestStep(intptr_t delta)
     return kIOReturnNotReady;
   }
   const int d = delta > 16 ? 16 : delta < -16 ? -16 : int(delta);
-  policy.target = muyubacklight::stepTarget(kPanel, kLastLevel + 1u, policy.target, d);
-  policy.policyBlank = false;
-  ++policy.seq;
-  thread_call_enter(work);
+  const unsigned nextCode = muyubacklight::stepTarget(kPanel, kLastLevel + 1u, policy.target, d);
+  const bool coalesce = __atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) != 0u;
+  bool needsSync = true;
+  if (coalesce) {
+    const bool b = policy.updateRequest(muyubacklight::PolicyState::RequestKind::Blank, 0u, false);
+    const bool t = policy.updateRequest(muyubacklight::PolicyState::RequestKind::Target, nextCode, false);
+    needsSync = b || t;
+  } else {
+    policy.target = nextCode;
+    policy.policyBlank = false;
+    ++policy.seq;
+  }
+  if (needsSync) scheduleAsyncLocked();
   IOLockUnlock(stateLock);
   return kIOReturnSuccess;
 }
@@ -556,10 +681,28 @@ bool ErhaiBacklight::start(IOService *provider)
     shutdown();
     return false;
   }
-  recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+  const bool initialApplied = recordReadback(rb, true, policy.target, policy.displayPower, 0u);
+  IOLockLock(stateLock);
+  policy.appliedSeq = 0u;
+  policy.appliedOk = initialApplied;
+  workerStop = false;
+  workerDone = false;
+  workerRunning = true;
+  IOLockUnlock(stateLock);
+  thread_t worker = nullptr;
+  if (kernel_thread_start(workerEntry, this, &worker) == KERN_SUCCESS) {
+    thread_set_thread_name(worker, "MuyuBacklight");
+    thread_deallocate(worker);
+  } else {
+    note("warning: dedicated worker thread unavailable; falling back to thread_call");
+    IOLockLock(stateLock);
+    workerRunning = false;
+    IOLockUnlock(stateLock);
+  }
   IOLockLock(stateLock);
   policy.ready = true;
   IOLockUnlock(stateLock);
+  registerCoalesceSysctl();
 
   static IOPMPowerState states[2] = {
     {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -591,9 +734,16 @@ void ErhaiBacklight::shutdown()
     Lamp::State rb[2]{};
     (void)syncNow(rb);
   }
+  unregisterCoalesceSysctl();
   if (stateLock) {
     IOLockLock(stateLock);
     policy.ready = false;
+    workerStop = true;
+    IOLockWakeup(stateLock, &policy, false);
+    while (workerRunning && !workerDone) {
+      IOLockSleep(stateLock, &workerDone, THREAD_UNINT);
+    }
+    workerRunning = false;
     IOLockUnlock(stateLock);
   }
   if (work) {
