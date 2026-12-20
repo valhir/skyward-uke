@@ -125,6 +125,24 @@ fastboot -s $env:MUYU_SERIAL boot .\boot.img
 | MuyuAdspCore | code-written | 验证重试、退出与音频和电源并发 |
 <!-- status:end -->
 
+### 实机联合验证记录（2026-12-19，12 GB 持久化环境）
+
+> 以下为 `muyu`（12 GB + 256 GB）在持久化测试配置（`data-persist=2`、`macos_esp` + `EFI/UniXNU/unixnu.toml`）下的实机观测；不替代 [RAM-CLOSEOUT.md](docs/RAM-CLOSEOUT.md) 要求的纯 RAM（`data-persist=0`、`piano-nvram-log=0`）验收，`porting.toml` 等级暂不升级。
+
+- **已通过项**：
+  - **存储与内存（`NativeUfs` / `NativeRamBlock`）**：扩容后 `/System/Volumes/Data` 达 `116 GiB`（可用 `113 GiB`，`--data-mib 118528` 稀疏打包约 `56 MiB`），`data-persist=2` 重启后 `state 2 (resumed)` 正常，`kern.maxvnodes=32768`。
+  - **ESP 双系统菜单与 FAT32**：`macos_esp` 使用 **`-c 2`（8 KiB 簇，`free clusters > 65525`）** 解决 `-c 1` 在 `EnhancedFatDxe` 阶段卡住问题；`EFI/UniXNU/unixnu.toml`（`timeout = 5`）配合 `ErhaiBootBridge.c` 在无 Stage 0 时保留原生 `macOS` / `Android` 选项。
+  - **PMIC RTC 实时时钟（`piano-rtc=1`）**：实测 `pmk8550@0/rtc@6100`（`PPID 0x061`）配合 `piano-rtc-offset` 后，开机时间精确同步至真实北京时间。
+  - **视频硬解（`PianoVideo`）**：修复 [PianoVideo.cpp](drivers/soc/video/PianoVideo/PianoVideo.cpp#L725) 在 `piano-video=6 && sharedCore` 下 `dmaAlloc()` 仅分配 4 页导致 Stage 41 `-17` 的问题（`walk 768/768 ok`），并在 `macos_esp` 放置 `EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn` 后，4K 解码会话通过（`ETB 252 / EBD 252 / decoded 251 / result 0 / fault-bits 00000000`）。
+  - **GPU / Safari WebGL2**：`NativeAdrenoMetalV2` + `AppleMetalOpenGLRenderer` + `NativeSandboxGrant=Yes` 正常；Safari 打开 WebGL2 Aquarium 场景进程存活、无 GPU hang/reset。
+  - **温控与电源（`MuyuThermal` / `MuyuPower`）**：`TsensMapMask=7`、`EpssMapMask=7`、`ValidSensors=35`、`SensorFallback=No`、`TelemetryValid=Yes`、动态 CPUFreq 正常升频（`SoC 44–46°C`，`clamp_episodes=0/0/0`）。
+  - **音频 / Wi-Fi / 蓝牙 / 触控 / 长稳**：`Speaker` 与 `Mic` 均 48 kHz 2ch 正常枚举且 `afplay` 播放成功；Wi-Fi（含 `piano-wifi-apple80211=1`）累计收包 `125 MB`、`0%` 丢包、`REO mismatch 0`；蓝牙 `TX-timeouts=0`；触控 `mode=irq`（60 s `7200` 次中断 `misses 0`）；连续运行 `19+ 分钟` 零重启、空闲 GPU 正常 `gx-off`。
+- **仍待收尾项**：
+  - **USB 鼠标拖动窗口卡顿**：已用 `piano-dpu-cursor=0` 消除硬件光标移动花屏；实机 `machdep.native_gop_flip_lossless=0`、`piano_dpu_clean_threads=1`、`native_gop_display_copy_threads=4` 待调优并排查 `hw-cursor` 根因。
+  - **Wi-Fi 开机自动关联**：已知网络密码可跨重启，但开机自动关联不稳定；日志出现 `apfs_keybag_init: failed to initialize volume keybag, err = 2`（因果关系尚未证实，待排查启动时序与关联链路）。
+  - **Safari 历史闪退复现**：扩容至 `115.75 GiB` 后旧 `ENOSPC` 已消除，本轮 WebGL2 场景未复现，待针对具体触发站点抓取退出原因。
+  - **开机默认双系统（Stage 0）**：当前 `boot_a` 仍为原厂 Android，未刷写 `boot_a`；需在完整备份并验证 Stage 0 链式引导 Android 与回滚后再讨论。
+
 ## 目录结构
 
 | 目录 | 说明 |

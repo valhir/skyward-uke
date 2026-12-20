@@ -627,7 +627,7 @@ sources = [
   "drivers/soc/display/PianoDpu/DpuSlices.cpp",
 ]
 findings = [
-  "Code is implemented and default-off (piano-dpu-refresh=0, native-gop-display-night-shift=0, piano-dpu-pcc=0, piano-dpu-panel=0); NativeGopDisplay.cpp aligned default dpuLevel=2 with PianoDpu.cpp while tools/build seeded boots append piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=1.",
+  "Code is implemented and default-off (piano-dpu-refresh=0, native-gop-display-night-shift=0, piano-dpu-pcc=0, piano-dpu-panel=0); NativeGopDisplay.cpp aligned default dpuLevel=2 with PianoDpu.cpp while tools/build seeded boots append piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=0.",
   "P0-3 static audit: DpuHw.h/ErhaiDpuBoard.h timings (htotal=572, vtotal=2310/4620, kVActiveEnd=2284, TOP0 underrun bits 24/26/28/30, DSPP PCC +0x1700) are SM8635-verified, whereas DpuSlices.h:169 and DpuPanel.h:395 still read DPU 12.0 kCtlLayerActive (0x130, reads 0 on SM8635 DPU 10.x so PCC/NightShift refuses active LMs), kDsiResetClocks / kDsiDmaCtrl1 / kIntEnables remain SM8750-origin constants, and voteModeBandwidth() in DpuSlices.cpp is stubbed.",
   "Host tests (muyu_dpu_host, gop_host, gop_shot_host) pass under ASan/UBSan; host passes do not constitute SM8635 hardware acceptance.",
 ]
