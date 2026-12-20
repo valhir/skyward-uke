@@ -317,6 +317,10 @@ int main() {
         SmartCpuGovInput touchLowBusy{65, 48, 65, 15, true, false, true,
                                       CoreActivityDelta{0, 0, 0, 1000, true, 5, 5, 0}, 80};
         CHECK(eq(computeSmartDomainCpuPcts(touchLowBusy, uncapped), 65, 80, 65));
+        // Synthetic 120 Hz drag (no hardware touch IRQ, low E/X busy, high P busy) holds dom0/dom2 steady
+        SmartCpuGovInput dragNoTouch{65, 48, 72, 15, false, false, true,
+                                     CoreActivityDelta{0, 0, 0, 1000, true, 8, 43, 4}, 95};
+        CHECK(eq(computeSmartDomainCpuPcts(dragNoTouch, uncapped), 65, 95, 65));
     }
 
     // 10. SRB & voltage-cliff aware CPU burst policy: background clamped below 800 mV, interactive bursts open

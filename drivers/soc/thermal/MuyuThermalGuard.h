@@ -404,7 +404,8 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
         const uint32_t eMaxBg = (in.basePct < kDom0BackgroundMaxPct) ? in.basePct : kDom0BackgroundMaxPct;
         const bool eHeavy = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 65u) : (eRate >= 5200ull);
         const bool eMod = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 30u) : (eRate >= 2600ull);
-        if (in.sustainedDrag || (in.compositorBusy && (!compBusyOnlyGated || in.activity.eBusyPct >= 25u))) {
+        if (in.sustainedDrag ||
+            (in.compositorBusy && (!compBusyOnlyGated || in.activity.eBusyPct >= 25u || in.activity.pBusyPct >= 20u))) {
             out.pct[0] = eMaxInteractive;
         } else if (eHeavy) {
             out.pct[0] = interactive ? eMaxInteractive : eMaxBg;
@@ -433,12 +434,12 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
         }
 
         // dom2 (Prime-X4, cpu7): touch/drag boosts immediately to effPrime; compositor-only
-        // requires >=15% X4 busy (or >=45% P-core load) so 0%-busy X4 never sits pinned at peak rail.
+        // tracks P-core compositor load (>=20%) or >=15% X4 busy so 120 Hz drags do not thrash X4 down to idlePct.
         const uint32_t bgX = (effPrime < kDom2BackgroundMaxPct) ? effPrime : kDom2BackgroundMaxPct;
         const uint32_t effBgX = (effIdle > bgX) ? (effIdle < effPrime ? effIdle : effPrime) : bgX;
         const bool xHeavy = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 50u) : (xRate >= 320ull);
         const bool xMod = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 20u) : (xRate >= 80ull);
-        if (touchOrDrag || (compBusyOnlyGated && (in.activity.xBusyPct >= 15u || in.activity.pBusyPct >= 45u)) ||
+        if (touchOrDrag || (compBusyOnlyGated && (in.activity.xBusyPct >= 15u || in.activity.pBusyPct >= 20u)) ||
             (in.compositorBusy && !compBusyOnlyGated)) {
             out.pct[2] = effPrime;
         } else if (xHeavy || xMod || (compBusyOnlyGated && in.activity.xBusyPct >= 10u)) {
