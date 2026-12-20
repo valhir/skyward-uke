@@ -551,14 +551,15 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         "ms=%llu sample_ms=%u valid=%u soc=%d cpu=%d gpu=%d video=%d ddr=%d camera=%d modem=%d aoss=%d "
         "battery=%d pmic=%d unit=deciC stage=%u band=%u gpuCap=%u critical=%u shutdown=%u fallback=%u "
         "profile=%s ac=%d percent=%d load_mW=%lld battery_mW=%lld "
-        "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u",
+        "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u low_live=%u/%u/%u",
         (unsigned long long)s.timeMs, s.interval, unsigned(t.validCount), t.socMaxDeci, t.cpuMaxDeci,
         t.gpuMaxDeci, t.videoDeci, t.ddrDeci, t.cameraDeci, t.modemDeci, t.aossDeci,
         p.battery, p.pmic, s.stage, s.band, s.cap, unsigned(s.critical), unsigned(s.shutdown), unsigned(s.fallback),
         profileName(s.mode), p.valid ? int(p.ac) : -1, p.percent, (long long)p.loadMw, (long long)p.batteryMw,
         unsigned(s.activity.hasBusyPct), unsigned(s.activity.eBusyPct), unsigned(s.activity.pBusyPct),
         unsigned(s.activity.xBusyPct), s.dom[0].live, s.dom[1].live, s.dom[2].live, s.dom[0].requested, s.dom[1].requested, s.dom[2].requested,
-        s.dom[0].episodes, s.dom[1].episodes, s.dom[2].episodes);
+        s.dom[0].episodes, s.dom[1].episodes, s.dom[2].episodes,
+        s.dom[0].lowLiveSamples, s.dom[1].lowLiveSamples, s.dom[2].lowLiveSamples);
     if (len < 0 || size_t(len) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, size_t(len) + 1);
 }
@@ -611,6 +612,8 @@ static void publish(IOService *svc, const Snapshot &s)
         number(key, s.dom[d].requested);
         snprintf(key, sizeof(key), "Cpu%uClampEpisodes", d);
         number(key, s.dom[d].episodes);
+        snprintf(key, sizeof(key), "Cpu%uLowLiveSamples", d);
+        number(key, s.dom[d].lowLiveSamples);
     }
 }
 
@@ -669,12 +672,20 @@ static void governorThread(void *context, wait_result_t)
     unsigned midPct = bootArg("muyu-cpufreq-mid", 65);
     if (midPct > basePct)
         midPct = basePct;
+    unsigned perfPct = bootArg("muyu-cpufreq-perf", 0);
+    if (perfPct > 95u)
+        perfPct = 95u;
     unsigned primePct = bootArg("muyu-cpufreq-prime", basePct);
     if (primePct > 95u)
         primePct = 95u;
     unsigned idlePct = bootArg("muyu-cpufreq-idle", 0);
     if (idlePct > basePct)
         idlePct = basePct;
+    unsigned frameHoldMs = bootArg("muyu-cpufreq-hold-ms", 300);
+    if (frameHoldMs < 50u)
+        frameHoldMs = 50u;
+    if (frameHoldMs > 2000u)
+        frameHoldMs = 2000u;
     const bool thermalEnabled = bootArg("muyu-thermal-off", 0) == 0;
     const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 0) >= 1u;
 
@@ -774,8 +785,9 @@ static void governorThread(void *context, wait_result_t)
     bool pendingSmp = !__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE);
 
     if (thermalEnabled) {
-        IOLog("MuyuThermal: guard armed (tsens0=%s tsens1=%s tsens2=%s baseCpuPct=%u%% midPct=%u%% primePct=%u%% idlePct=%u%% busDcvs=%u srbGuard=1, smooth=85/89/93C warm=92C/86C hot=99C/92C emerg=105C/97C)\n",
-              tsens0 ? "ok" : "nomap", tsens1 ? "ok" : "nomap", tsens2 ? "ok" : "nomap", basePct, midPct, primePct, idlePct, busDcvsEnabled ? 1u : 0u);
+        IOLog("MuyuThermal: guard armed (tsens0=%s tsens1=%s tsens2=%s baseCpuPct=%u%% perfPct=%u%% midPct=%u%% primePct=%u%% idlePct=%u%% holdMs=%u busDcvs=%u srbGuard=1, smooth=77/83/90C warm=92C/86C hot=99C/92C emerg=105C/97C)\n",
+              tsens0 ? "ok" : "nomap", tsens1 ? "ok" : "nomap", tsens2 ? "ok" : "nomap",
+              basePct, perfPct, midPct, primePct, idlePct, frameHoldMs, busDcvsEnabled ? 1u : 0u);
     } else {
         IOLog("MuyuThermal: disabled via muyu-thermal-off=1\n");
     }
@@ -937,16 +949,16 @@ static void governorThread(void *context, wait_result_t)
         const uint64_t wsSub = __atomic_load_n(&gSubmits, __ATOMIC_ACQUIRE);
         const uint32_t frames = __atomic_load_n(&gFrameEvents, __ATOMIC_ACQUIRE);
         const uint64_t lastFrame = __atomic_load_n(&gLastFrameMs, __ATOMIC_ACQUIRE);
-        if (!dark && lastFrame && nowMs >= lastFrame && lastFrame + 2000 > wsBusyUntilMs)
-            wsBusyUntilMs = lastFrame + 2000;
+        if (!dark && lastFrame && nowMs >= lastFrame && lastFrame + frameHoldMs > wsBusyUntilMs)
+            wsBusyUntilMs = lastFrame + frameHoldMs;
         if (frames != prevFrames || muyu_thermal::frameDemand(prevWsSub, wsSub, frameDt, 6u))
-            wsBusyUntilMs = nowMs + 2000ull;
+            wsBusyUntilMs = nowMs + frameHoldMs;
         prevFrames = frames;
         prevWsSub = wsSub;
         if (&native_gop_display_swaps) {
             const uint64_t dispSwaps = native_gop_display_swaps();
             if (muyu_thermal::frameDemand(prevDispSwaps, dispSwaps, frameDt, 4u))
-                wsBusyUntilMs = nowMs + 2000ull;
+                wsBusyUntilMs = nowMs + frameHoldMs;
             prevDispSwaps = dispSwaps;
         }
 
@@ -954,8 +966,9 @@ static void governorThread(void *context, wait_result_t)
         const bool touchActive = !dark && (bootWarmup || nowMs < touchActiveUntilMs);
         const bool sustainedDrag = !dark && nowMs < sustainedDragUntilMs;
         const bool compositorBusy = !dark && (bootWarmup || nowMs < wsBusyUntilMs);
-        const SmartCpuGovInput govIn{basePct, midPct, primePct, idlePct,
-                                     touchActive, sustainedDrag, compositorBusy, actDelta};
+        SmartCpuGovInput govIn{basePct, midPct, primePct, idlePct,
+                               touchActive, sustainedDrag, compositorBusy, actDelta};
+        govIn.perfPct = perfPct;
         const auto desired = limitTargets(computeSmartDomainCpuPcts(govIn, thermalDomainCaps), mode);
         const bool smp = pendingSmp && !first && (elapsedMs >= 500 || __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
         const bool at6 = !did6s && elapsedMs >= 6000 && !protection.fast;

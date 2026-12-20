@@ -307,6 +307,7 @@ struct SmartCpuGovInput {
     bool sustainedDrag = false;
     bool compositorBusy = false;
     CoreActivityDelta activity{};
+    uint32_t perfPct = 0; // optional dom1 (P-A720) override; 0 inherits basePct
 };
 
 // SM8635 hardware VLUT cliffs (silicon-verified):
@@ -318,22 +319,22 @@ static constexpr uint32_t kDom0BackgroundMaxPct  = 58u; // dom0 idx 8 = 1344 MHz
 static constexpr uint32_t kDom1BackgroundMaxPct  = 48u; // dom1 idx 9 = 1594 MHz @ 704 mV (locks SRB dom2 <= 704 mV)
 static constexpr uint32_t kDom2BackgroundMaxPct  = 40u; // dom2 idx 6 = 1325 MHz @ 660 mV
 
-// Proportional pre-Warm thermal taper starting at 85.0 C (4.0 C hysteresis per band)
-// so transient ~80-82 C Prime-X4 spikes do not oscillate into throttling while keeping strong pre-Warm headroom.
-static constexpr int32_t kSmoothB1Enter = 850; // 85.0 C
-static constexpr int32_t kSmoothB1Exit  = 810; // 81.0 C
-static constexpr int32_t kSmoothB2Enter = 890; // 89.0 C
-static constexpr int32_t kSmoothB2Exit  = 850; // 85.0 C
-static constexpr int32_t kSmoothB3Enter = 930; // 93.0 C
-static constexpr int32_t kSmoothB3Exit  = 890; // 89.0 C
+// Proportional pre-LMh thermal taper starting at 77.0 C (4.0 C hysteresis per band)
+// so software steps cleanly onto the 800 mV VLUT plateau before SM8635's ~80.8 C LMh cliff.
+static constexpr int32_t kSmoothB1Enter = 770; // 77.0 C
+static constexpr int32_t kSmoothB1Exit  = 730; // 73.0 C
+static constexpr int32_t kSmoothB2Enter = 830; // 83.0 C
+static constexpr int32_t kSmoothB2Exit  = 790; // 79.0 C
+static constexpr int32_t kSmoothB3Enter = 900; // 90.0 C
+static constexpr int32_t kSmoothB3Exit  = 860; // 86.0 C
 
 struct SmoothThermalState {
     uint32_t band = 0;
 
     static inline CpuEpssTargets capsForBand(uint32_t b) {
         switch (b) {
-            case 1u:  return CpuEpssTargets{{58u, 65u, 64u}}; // dom0 <= 58% (676 mV), dom1 <= 65%, Prime-X4 interactive knee up to 64%
-            case 2u:  return CpuEpssTargets{{58u, 48u, 40u}}; // dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 (1594 MHz < 800 mV), dom2 -> idx 6 (1325 MHz)
+            case 1u:  return CpuEpssTargets{{58u, 70u, 72u}}; // dom0 1344@676mV, dom1 2074@800mV, dom2 2304@800mV
+            case 2u:  return CpuEpssTargets{{58u, 48u, 53u}}; // dom0 1344@676mV, dom1 1594@704mV, dom2 1766@724mV
             case 3u:  return CpuEpssTargets{{43u, 37u, 30u}}; // dom0 -> idx 6, dom1 -> idx 7 (1402 MHz), dom2 -> idx 5 (1210 MHz)
             default:  return CpuEpssTargets{{100u, 100u, 100u}};
         }
@@ -375,10 +376,11 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
         out.pct[0] = out.pct[1] = out.pct[2] = kEmergCpuPct;
         return out;
     }
+    const uint32_t effPerf = (in.perfPct > 0u) ? in.perfPct : in.basePct;
     const uint32_t effPrime = (in.primePct > 0u && in.primePct < in.basePct) ? in.primePct : in.basePct;
     if (in.idlePct == 0u) {
         out.pct[0] = in.basePct;
-        out.pct[1] = in.basePct;
+        out.pct[1] = effPerf;
         out.pct[2] = effPrime;
     } else {
         const uint32_t effIdle = (in.idlePct < in.basePct) ? in.idlePct : in.basePct;
@@ -391,49 +393,55 @@ static inline CpuEpssTargets computeSmartDomainCpuPcts(const SmartCpuGovInput &i
         const uint64_t pRate = (uint64_t(in.activity.pEvents) * 1000ull) / dt;
         const uint64_t xRate = (uint64_t(in.activity.xEvents) * 1000ull) / dt;
 
-        const bool interactive = in.touchActive || in.sustainedDrag || in.compositorBusy;
+        const bool touchOrDrag = in.touchActive || in.sustainedDrag;
+        const bool interactive = touchOrDrag || in.compositorBusy;
+        // When real cpuidle busy% is available and only compositorBusy holds (no touch/drag),
+        // gate per-cluster boost on actual demand so light screen ticks do not pin idle X4/A720 high.
+        const bool compBusyOnlyGated = !touchOrDrag && in.compositorBusy && in.activity.hasBusyPct;
 
         // dom0 (E-A520, cpu0..2): capped below 800 mV cliff (idx 9 = 1478 MHz @ 65% interactive, idx 8 = 1344 MHz @ 58% background).
         const uint32_t eMaxInteractive = (in.basePct < kDom0InteractiveMaxPct) ? in.basePct : kDom0InteractiveMaxPct;
         const uint32_t eMaxBg = (in.basePct < kDom0BackgroundMaxPct) ? in.basePct : kDom0BackgroundMaxPct;
         const bool eHeavy = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 65u) : (eRate >= 5200ull);
         const bool eMod = in.activity.hasBusyPct ? (in.activity.eBusyPct >= 30u) : (eRate >= 2600ull);
-        if (in.sustainedDrag || in.compositorBusy) {
+        if (in.sustainedDrag || (in.compositorBusy && (!compBusyOnlyGated || in.activity.eBusyPct >= 25u))) {
             out.pct[0] = eMaxInteractive;
         } else if (eHeavy) {
             out.pct[0] = interactive ? eMaxInteractive : eMaxBg;
         } else if (in.touchActive) {
             out.pct[0] = (effMid < eMaxInteractive) ? effMid : eMaxInteractive;
-        } else if (eMod) {
+        } else if (eMod || (compBusyOnlyGated && in.activity.eBusyPct >= 15u)) {
             out.pct[0] = (effMid < eMaxBg) ? effMid : eMaxBg;
         } else {
             out.pct[0] = effIdle;
         }
 
-        // dom1 (P-A720, cpu3..6): interactive touch/drag/compositor boosts immediately to in.basePct;
-        // SRB-aware background loads clamp <= 48% (704 mV) so Prime-X4 isn't pulled to 800/828 mV.
-        const uint32_t pMaxBg = (in.basePct < kDom1BackgroundMaxPct) ? in.basePct : kDom1BackgroundMaxPct;
+        // dom1 (P-A720, cpu3..6): touch/drag boosts immediately to effPerf; compositor-only
+        // waits for >=20% P-core busy (or >=60% E-core overflow); background clamps <= 48% (704 mV).
+        const uint32_t pMaxBg = (effPerf < kDom1BackgroundMaxPct) ? effPerf : kDom1BackgroundMaxPct;
         const bool pHeavy = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 55u) : (pRate >= 2600ull);
         const bool pMod = in.activity.hasBusyPct ? (in.activity.pBusyPct >= 25u) : (pRate >= 1000ull);
-        if (interactive) {
-            out.pct[1] = in.basePct;
+        if (touchOrDrag || (compBusyOnlyGated && (in.activity.pBusyPct >= 20u || in.activity.eBusyPct >= 60u)) ||
+            (in.compositorBusy && !compBusyOnlyGated)) {
+            out.pct[1] = effPerf;
         } else if (pHeavy) {
             out.pct[1] = pMaxBg;
-        } else if (pMod) {
+        } else if (pMod || (compBusyOnlyGated && in.activity.pBusyPct >= 10u)) {
             out.pct[1] = (effMid < pMaxBg) ? effMid : pMaxBg;
         } else {
             out.pct[1] = effIdle;
         }
 
-        // dom2 (Prime-X4, cpu7): interactive touch/drag/compositor boosts immediately to effPrime;
-        // background bursts stay <= kDom2BackgroundMaxPct (40%) and thermalDomainCaps still clamp all domains.
+        // dom2 (Prime-X4, cpu7): touch/drag boosts immediately to effPrime; compositor-only
+        // requires >=15% X4 busy (or >=45% P-core load) so 0%-busy X4 never sits pinned at peak rail.
         const uint32_t bgX = (effPrime < kDom2BackgroundMaxPct) ? effPrime : kDom2BackgroundMaxPct;
         const uint32_t effBgX = (effIdle > bgX) ? (effIdle < effPrime ? effIdle : effPrime) : bgX;
         const bool xHeavy = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 50u) : (xRate >= 320ull);
         const bool xMod = in.activity.hasBusyPct ? (in.activity.xBusyPct >= 20u) : (xRate >= 80ull);
-        if (interactive) {
+        if (touchOrDrag || (compBusyOnlyGated && (in.activity.xBusyPct >= 15u || in.activity.pBusyPct >= 45u)) ||
+            (in.compositorBusy && !compBusyOnlyGated)) {
             out.pct[2] = effPrime;
-        } else if (xHeavy || xMod) {
+        } else if (xHeavy || xMod || (compBusyOnlyGated && in.activity.xBusyPct >= 10u)) {
             out.pct[2] = effBgX;
         } else {
             out.pct[2] = (effIdle < 35u) ? effIdle : 35u;

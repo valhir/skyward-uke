@@ -298,11 +298,25 @@ int main() {
         in.compositorBusy = true;
         CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 65, 85, 65));
 
-        // Thermal caps still clamp interactive boost cleanly (Band 1 58/65/64, Band 2 58/48/40)
+        // Thermal caps still clamp interactive boost cleanly (Band 1 58/70/72, Band 2 58/48/53)
         SmartCpuGovInput ramBootIn{95, 85, 95, 15, true, false, true, {}};
         CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, uncapped), 65, 95, 95));
-        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 65, 64}}), 58, 65, 64));
-        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 48, 40}}), 58, 48, 40));
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 70, 72}}), 58, 70, 72));
+        CHECK(eq(computeSmartDomainCpuPcts(ramBootIn, CpuEpssTargets{{58, 48, 53}}), 58, 48, 53));
+
+        // Independent perfPct override (dom1 A720) + compositor-only busy% gating
+        SmartCpuGovInput idleComp{70, 48, 72, 15, false, false, true,
+                                  CoreActivityDelta{0, 0, 0, 1000, true, 10, 3, 0}, 70};
+        CHECK(eq(computeSmartDomainCpuPcts(idleComp, uncapped), 15, 15, 15));
+        SmartCpuGovInput idleCompE{65, 48, 72, 15, false, false, true,
+                                   CoreActivityDelta{0, 0, 0, 1000, true, 21, 3, 0}, 80};
+        CHECK(eq(computeSmartDomainCpuPcts(idleCompE, uncapped), 48, 15, 15));
+        SmartCpuGovInput activeComp{65, 48, 65, 15, false, false, true,
+                                    CoreActivityDelta{0, 0, 0, 1000, true, 40, 50, 20}, 80};
+        CHECK(eq(computeSmartDomainCpuPcts(activeComp, uncapped), 65, 80, 65));
+        SmartCpuGovInput touchLowBusy{65, 48, 65, 15, true, false, true,
+                                      CoreActivityDelta{0, 0, 0, 1000, true, 5, 5, 0}, 80};
+        CHECK(eq(computeSmartDomainCpuPcts(touchLowBusy, uncapped), 65, 80, 65));
     }
 
     // 10. SRB & voltage-cliff aware CPU burst policy: background clamped below 800 mV, interactive bursts open
@@ -361,7 +375,7 @@ int main() {
         CHECK(eq(computeSmartDomainCpuPcts(in, uncapped), 0, 0, 0));
     }
 
-    // 11. Smooth proportional thermal taper (85/89/93 C) + 4 C hysteresis + hard stage integration
+    // 11. Smooth proportional thermal taper (77/83/90 C) + 4 C hysteresis + hard stage integration
     {
         auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
             return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
@@ -383,42 +397,42 @@ int main() {
         CHECK(targetLutIndex(20, 15) == 2);
         CHECK(targetLutIndex(15, 15) == 2);
 
-        // 84.5 C -> Band 0 uncapped
-        auto caps = smooth.update(mk(845, 600), hard.update(mk(845, 600), 85));
+        // 76.5 C -> Band 0 uncapped
+        auto caps = smooth.update(mk(765, 600), hard.update(mk(765, 600), 85));
         CHECK(smooth.band == 0 && eq(caps, 85, 85, 85));
 
-        // 85.5 C -> Band 1 trims 58/65/64% (dom2 knee raised to 64%, dom0 <= 58%, dom1 <= 65%), GPU uncapped
-        auto hd = hard.update(mk(855, 620), 85);
-        caps = smooth.update(mk(855, 620), hd);
-        CHECK(smooth.band == 1 && hd.gpuCapLevel == 0 && eq(caps, 58, 65, 64));
+        // 77.5 C -> Band 1 lands on 800 mV plateau (58/70/72%), GPU uncapped
+        auto hd = hard.update(mk(775, 620), 85);
+        caps = smooth.update(mk(775, 620), hd);
+        CHECK(smooth.band == 1 && hd.gpuCapLevel == 0 && eq(caps, 58, 70, 72));
 
-        // 82.5 C jitter -> stays Band 1 (exit <= 81.0 C)
-        caps = smooth.update(mk(825, 620), hard.update(mk(825, 620), 85));
-        CHECK(smooth.band == 1 && eq(caps, 58, 65, 64));
+        // 74.5 C jitter -> stays Band 1 (exit <= 73.0 C)
+        caps = smooth.update(mk(745, 620), hard.update(mk(745, 620), 85));
+        CHECK(smooth.band == 1 && eq(caps, 58, 70, 72));
 
-        // Interactive WindowServer / touch in Band 1 gets dom2=64% while dom0<=58%, dom1<=65%
+        // Interactive WindowServer / touch in Band 1 holds 58/70/72%
         SmartCpuGovInput band1Interactive{80, 70, 72, 15, true, false, true, {}};
-        CHECK(eq(computeSmartDomainCpuPcts(band1Interactive, caps), 58, 65, 64));
+        CHECK(eq(computeSmartDomainCpuPcts(band1Interactive, caps), 58, 70, 72));
 
-        // 89.5 C -> Band 2 trims 58/48/40% (dom0 -> idx 8 @ 676 mV, dom1 -> idx 9 @ 704 mV)
-        hd = hard.update(mk(895, 650), 85);
-        caps = smooth.update(mk(895, 650), hd);
-        CHECK(smooth.band == 2 && hd.gpuCapLevel == 0 && eq(caps, 58, 48, 40));
+        // 83.5 C -> Band 2 trims 58/48/53% (dom0 1344@676mV, dom1 1594@704mV, dom2 1766@724mV)
+        hd = hard.update(mk(835, 650), 85);
+        caps = smooth.update(mk(835, 650), hd);
+        CHECK(smooth.band == 2 && hd.gpuCapLevel == 0 && eq(caps, 58, 48, 53));
 
-        // 93.5 C -> Band 3 tapers 43/37/30%, hard Warm caps cpuPct=75, GPU still 0!
-        hd = hard.update(mk(935, 700), 85);
-        caps = smooth.update(mk(935, 700), hd);
-        CHECK(smooth.band == 3 && hd.stage == 1 && hd.gpuCapLevel == 0 && eq(caps, 43, 37, 30));
+        // 90.5 C -> Band 3 tapers 43/37/30%, hard Warm stage starts at 92 C
+        hd = hard.update(mk(905, 700), 85);
+        caps = smooth.update(mk(905, 700), hd);
+        CHECK(smooth.band == 3 && hd.stage == 0 && hd.gpuCapLevel == 0 && eq(caps, 43, 37, 30));
 
-        // Single-step cooldown from Band 3 at 80.5 C (prevents sawtooth 3 -> 0 jump)
-        hd = hard.update(mk(805, 580), 85);
-        caps = smooth.update(mk(805, 580), hd);
-        CHECK(smooth.band == 2 && hd.stage == 0 && eq(caps, 58, 48, 40));
-        hd = hard.update(mk(805, 580), 85);
-        caps = smooth.update(mk(805, 580), hd);
-        CHECK(smooth.band == 1 && hd.stage == 0 && eq(caps, 58, 65, 64));
-        hd = hard.update(mk(805, 580), 85);
-        caps = smooth.update(mk(805, 580), hd);
+        // Single-step cooldown from Band 3 at 72.5 C (prevents sawtooth 3 -> 0 jump)
+        hd = hard.update(mk(725, 580), 85);
+        caps = smooth.update(mk(725, 580), hd);
+        CHECK(smooth.band == 2 && hd.stage == 0 && eq(caps, 58, 48, 53));
+        hd = hard.update(mk(725, 580), 85);
+        caps = smooth.update(mk(725, 580), hd);
+        CHECK(smooth.band == 1 && hd.stage == 0 && eq(caps, 58, 70, 72));
+        hd = hard.update(mk(725, 580), 85);
+        caps = smooth.update(mk(725, 580), hd);
         CHECK(smooth.band == 0 && hd.stage == 0 && eq(caps, 85, 85, 85));
 
         // 12. Emergency 105.5 C overrides even heavy load + sustained drag

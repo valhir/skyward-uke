@@ -95,11 +95,13 @@ struct Protection {
 };
 
 // Count episodes, not polling ticks. DOMAIN_STATE alone cannot identify the limiter.
+// lowLiveSamples also counts raw live < 80% request samples independent of busy%.
 struct ClampMonitor {
-    uint32_t requested = 0, live = 0, episodes = 0;
+    uint32_t requested = 0, live = 0, episodes = 0, lowLiveSamples = 0;
     bool pending = false, clamped = false;
     uint64_t firstLow = 0, last = 0;
     void observe(uint64_t now, uint32_t req, uint32_t actual, bool busy) {
+        if (req > 0 && actual > 0 && actual * 100u < req * 80u) ++lowLiveSamples;
         if (req != requested || now < last || now - last > 1500) pending = clamped = false;
         requested = req;
         live = actual;

@@ -133,6 +133,7 @@ static void accounting() {
     assert(m.episodes == 1);
     m.observe(3100, 1800, 1200, true);
     assert(m.episodes == 2);
+    assert(m.lowLiveSamples == 10);
 }
 
 static void warmupDarkPolicy() {
