@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 83
+local = 84
 platform = 3
 
 [categories]
@@ -916,4 +916,10 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] local: harden syscall, console, PMIC and diagnostics paths"
 risk = "review source context before enabling"
 duplicate_check = "未发现与本索引中其他条目重复；需结合上游 diff 复核"
+
+[patches."local/arm64-bcm2837-16k-option.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: add optional default-off 16 KiB page translation"
+risk = "默认关闭（XNU_ARM64_16K_PAGES 未定义时零影响）；开启 16K 编译与启动待 colima XNU 源码构建及实机验证"
+duplicate_check = "适配自上游 UniXNU patches/xnu-12377/arm64-bcm2837-16k-option.patch，未发现与本索引中其他条目重复"
 

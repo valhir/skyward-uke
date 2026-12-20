@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 158 项；另有 3 个独立平台补丁，共 161 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 83 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
+`series` is 主补丁顺序（series 当前 159 项；另有 3 个独立平台补丁，共 162 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 84 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 83 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 84 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 更改 `series` 后核对文件和同文件顺序。更改 `platform/` 后检查 `tools/build-support/kernel.py` 和 `tools/build` 的应用及缓存键。版本锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，操作说明见 [kernel README](../../README.md)。
