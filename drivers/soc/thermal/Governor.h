@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "MuyuThermalGuard.h"
+#include "SchedGovernor.h"
 
 namespace muyu_thermal {
 

@@ -1,0 +1,732 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: onepluspad-2pro-macos commit 9cf8c02 (tests/envelope_governor.cpp & tests/registered_callbacks.inc)
+//
+// Host unit tests (ASan + UBSan) for the ported erhai scheduler-driven governor
+// and SM8635 (cliffs / muyu) 3-domain EPSS + SRB=1 + sched_perfcontrol backend.
+#define MUYU_PERFCONTROL_HOST_TEST 1
+#include "../Governor.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <mutex>
+
+#define CHECK(cond)                                                                                    \
+    do {                                                                                               \
+        if (!(cond)) {                                                                                 \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                       \
+            std::abort();                                                                              \
+        }                                                                                              \
+    } while (0)
+
+namespace {
+
+using namespace muyu_thermal;
+namespace scmi = muyu_thermal::governor;
+
+// -----------------------------------------------------------------------------
+// Part 1: Verbatim erhai Governor host unit tests (onepluspad-2pro-macos@9cf8c02)
+// -----------------------------------------------------------------------------
+constexpr uint32_t kPerfOpps[16] = {
+    384000,  556800,  748800,  960000,  1152000, 1363200, 1555200, 1785600,
+    1996800, 2227200, 2400000, 2745600, 2918400, 3072000, 3321600, 3532800,
+};
+constexpr uint32_t kPrimeOpps[16] = {
+    1017600, 1209600, 1401600, 1689600, 1958400, 2246400, 2438400, 2649600,
+    2745600, 2841600, 3072000, 3321600, 3532800, 3801600, 4089600, 4320000,
+};
+
+governor::Domain makeDomain(const uint32_t (&table)[16])
+{
+    governor::Domain d{};
+    d.count = 16;
+    d.canSet = true;
+    for (unsigned i = 0; i < 16; ++i) {
+        d.levels[i].khz = table[i];
+        d.levels[i].key = i;
+        d.levels[i].latencyUs = 30;
+    }
+    return d;
+}
+
+void testMultiThreadContinuityAndSubordinateInteractiveFloor()
+{
+    const governor::Domain perf = makeDomain(kPerfOpps);
+    const uint32_t maxKhz = perf.levels[15].khz;
+    constexpr uint64_t kUs = 192ULL;
+
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    tr.base = 0;
+
+    // 4 short pipeline threads (WindowServer, Metal encoder, IPC worker, driver workloop) rotating on CPU 0
+    // every 400 us with zero idle time.
+    governor::ThreadLoad pipeline[4]{};
+    uint64_t now = 1000ULL * kUs;
+    uint32_t curKhz = perf.levels[4].khz;   // start low (1.15 GHz)
+    tr.contextSwitch(0, now, nullptr, &pipeline[0], curKhz, maxKhz);
+    for (unsigned step = 1; step <= 400; ++step) {
+        now += 400ULL * kUs;
+        governor::ThreadLoad *off = &pipeline[(step - 1) % 4];
+        governor::ThreadLoad *on = &pipeline[step % 4];
+        tr.contextSwitch(0, now, off, on, curKhz, maxKhz);
+        const uint32_t req = tr.domainDemandKhz(1ULL << 0, now, curKhz, maxKhz);
+        curKhz = perf.levels[governor::slowestAtLeast(perf, req)].khz;
+    }
+    CHECK(pipeline[0].util < (governor::kUtilOne * 40) / 100);
+    CHECK(curKhz == maxKhz);
+
+    // Interactive burst floor test on CPU 1
+    governor::ThreadLoad uiA{}, uiB{};
+    uiA.stamp = 100ULL * kUs;
+    uiA.util = governor::kUtilOne / 32;
+    uiA.fiUtil = governor::kUtilOne / 32;
+    uiB.stamp = 100ULL * kUs;
+    uiB.util = governor::kUtilOne / 32;
+    uiB.fiUtil = governor::kUtilOne / 32;
+
+    uint64_t t1 = 500000ULL * kUs;
+    const uint32_t lowCur = perf.levels[0].khz;   // 384 MHz
+    tr.contextSwitch(1, t1, nullptr, &uiA, lowCur, maxKhz);
+    t1 += 200ULL * kUs;
+    tr.contextSwitch(1, t1, &uiA, &uiB, lowCur, maxKhz);
+    t1 += 200ULL * kUs;
+    tr.contextSwitch(1, t1, &uiB, &uiA, lowCur, maxKhz);
+
+    CHECK(tr.coreInteractiveFloorKhz(1, t1) == governor::kInteractiveFloorKhz);
+    const uint32_t boostedReq = tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz);
+    CHECK(boostedReq >= governor::kInteractiveFloorKhz);
+
+    // Thermal ceiling strictly dominates interactive floor!
+    CHECK(tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz, 1152000u) == 1152000u);
+    CHECK(tr.domainDemandKhz(1ULL << 1, t1, lowCur, maxKhz, 384000u) == 384000u);
+    CHECK(governor::effectiveTargetKhz(960000u, 2400000u, governor::kInteractiveFloorKhz) == 960000u);
+    CHECK(governor::effectiveTargetKhz(2400000u, 748800u, governor::kInteractiveFloorKhz) ==
+          governor::kInteractiveFloorKhz);
+
+    // Enter idle and let 300 ms pass: interactive floor decays to 0 and Perf drops back to 384 MHz minimum OPP!
+    t1 += 100ULL * kUs;
+    tr.contextSwitch(1, t1, &uiA, nullptr, lowCur, maxKhz);
+    const uint64_t idleLater = t1 + 300000ULL * kUs;
+    CHECK(tr.coreInteractiveFloorKhz(1, idleLater) == 0u);
+    const uint32_t idleReq = tr.domainDemandKhz(1ULL << 1, idleLater, lowCur, maxKhz);
+    CHECK(governor::slowestAtLeast(perf, idleReq) == 0u);
+    CHECK(perf.levels[governor::slowestAtLeast(perf, idleReq)].khz == 384000u);
+}
+
+void testLowPowerCap()
+{
+    using governor::effectiveCapKhz;
+    using governor::kLowPowerCapKhz;
+    CHECK(effectiveCapKhz(0, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(3072000, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(1785600, true) == 1785600u);
+    CHECK(effectiveCapKhz(0, false) == 0u);
+    CHECK(effectiveCapKhz(3072000, false) == 3072000u);
+
+    const governor::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
+    const unsigned perfCap = governor::fastestAtMost(perf, effectiveCapKhz(0, true));
+    const unsigned primeCap = governor::fastestAtMost(prime, effectiveCapKhz(0, true));
+    CHECK(perf.levels[perfCap].khz == 2400000u && prime.levels[primeCap].khz == 2246400u);
+    CHECK(governor::fastestAtMost(prime, effectiveCapKhz(1785600, true)) == 3u);
+
+    constexpr uint64_t kUs = 192ULL;
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    governor::ThreadLoad busy{};
+    uint64_t now = 1000ULL * kUs;
+    tr.contextSwitch(6, now, nullptr, &busy, kPrimeOpps[0], kPrimeOpps[15]);
+    now += 200000ULL * kUs;
+    CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
+
+    tr.boostInput(now, 200000ULL * kUs);
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) == 2400000u);
+    governor::SchedutilDomain ds;
+    ds.maxLevel = primeCap;
+    CHECK(ds.clampLevel(governor::slowestAtLeast(prime, governor::inputBoostTargetKhz(1))) == primeCap);
+    ds.maxLevel = 15;
+    CHECK(prime.levels[ds.clampLevel(governor::slowestAtLeast(prime, governor::inputBoostTargetKhz(1)))].khz == 2438400u);
+}
+
+void testUninterruptedQuantumRise()
+{
+    const auto domain = makeDomain(kPerfOpps);
+    governor::Tracker tracker;
+    tracker.halfLife = 32000;
+    governor::SchedutilDomain policy;
+    policy.upRateLimitAbs = governor::rateLimitUs(domain);
+    policy.downRateLimitAbs = governor::downRateLimitUs(domain);
+    policy.maxLevel = domain.count - 1;
+    uint32_t reg = domain.levels[0].key;
+    governor::FastChannel channel{&reg};
+
+    constexpr uint64_t dispatch = 1000000;
+    governor::ThreadLoad worker{dispatch, governor::kUtilOne * 25 / 32, governor::kUtilOne / 16, 0, 0};
+    tracker.contextSwitch(0, dispatch, nullptr, &worker, kPerfOpps[0], kPerfOpps[15]);
+    const auto target = [&](uint64_t now) {
+        return governor::slowestAtLeast(domain, tracker.domainDemandKhz(1, now, kPerfOpps[0], kPerfOpps[15]));
+    };
+    CHECK(target(dispatch) == 0u);
+    CHECK(target(dispatch + 500) == 0u);
+
+    const uint64_t quantum = dispatch + 10000;
+    const unsigned requested = target(quantum);
+    uint64_t now = quantum;
+    const auto clock = [&] { return now; };
+    const auto rise = [&](unsigned level) {
+        return policy.commitFast(channel, domain, level, clock, governor::FastRequest::RiseOnly);
+    };
+    CHECK(requested == 1u);
+    CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
+    CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
+    now += policy.upRateLimitAbs - 1;
+    CHECK(rise(2) < 0);
+
+    ++now;
+    CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
+    now += policy.upRateLimitAbs;
+    CHECK(rise(requested) < 0);
+    policy.maxLevel = 2;
+    CHECK(rise(4) < 0);
+
+    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
+    now += policy.downRateLimitAbs - policy.upRateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
+    ++now;
+    CHECK(policy.commitFast(channel, domain, 2, clock) == 2 && reg == domain.levels[2].key);
+    policy.maxLevel = 1;
+    CHECK(policy.commitFast(channel, domain, 1, clock, governor::FastRequest::Clamp) == 1 && reg == domain.levels[1].key);
+}
+
+void testDelayedSecondDomainWrite()
+{
+    const auto dom = makeDomain(kPrimeOpps);
+    governor::SchedutilDomain policy[2]{};
+    for (auto &ds : policy) {
+        ds.upRateLimitAbs = 100;
+        ds.downRateLimitAbs = 100;
+        ds.maxLevel = dom.count - 1;
+    }
+    uint32_t reg[2]{};
+    const governor::FastChannel fc0{&reg[0]}, fc1{&reg[1]};
+    constexpr uint64_t pollSample = 1000;
+    CHECK(policy[0].commitFast(fc0, dom, 1, [] { return pollSample; }) == 1);
+
+    CHECK(policy[1].commitFast(fc1, dom, 2, [&] { return reg[1] == dom.levels[2].key ? 1310 : 1300; }) == 2);
+    CHECK(policy[1].lastUpdate == 1310);
+    uint64_t now = 1311;
+    const auto clock = [&] { return now; };
+    const auto rise = [&] { return policy[1].commitFast(fc1, dom, 3, clock, governor::FastRequest::RiseOnly); };
+    CHECK(rise() < 0 && reg[1] == dom.levels[2].key);
+    now = 1409;
+    CHECK(rise() < 0 && policy[1].lastUpdate == 1310);
+    ++now;
+    CHECK(rise() == 3 && reg[1] == dom.levels[3].key && policy[1].lastUpdate == 1410);
+
+    ++now;
+    CHECK(policy[1].commitFast(fc1, dom, 1, clock, governor::FastRequest::SetUnknown) < 0);
+    policy[1].maxLevel = 1;
+    CHECK(policy[1].commitFast(fc1, dom, 1, clock, governor::FastRequest::Clamp) == 1);
+    CHECK(reg[1] == dom.levels[1].key && policy[1].lastUpdate == now);
+    now += 100;
+    CHECK(policy[1].commitFast({}, dom, 0, clock) < 0 && policy[1].lastUpdate == 1411);
+}
+
+void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
+{
+    const governor::Domain perf = makeDomain(kPerfOpps);
+    const uint32_t maxKhz = perf.levels[15].khz;
+    const uint32_t minKhz = perf.levels[0].khz;
+    constexpr uint64_t kUs = 192ULL;
+
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    tr.base = 0;
+
+    governor::ThreadLoad uiA{}, uiB{};
+    uiA.stamp = 100ULL * kUs;
+    uiA.util = governor::kUtilOne / 32;
+    uiA.fiUtil = governor::kUtilOne / 32;
+    uiB.stamp = 100ULL * kUs;
+    uiB.util = governor::kUtilOne / 32;
+    uiB.fiUtil = governor::kUtilOne / 32;
+
+    uint64_t now = 100000ULL * kUs;
+    tr.contextSwitch(0, now, nullptr, &uiA, minKhz, maxKhz);
+    now += 200ULL * kUs;
+    tr.contextSwitch(0, now, &uiA, &uiB, minKhz, maxKhz);
+    now += 200ULL * kUs;
+    tr.contextSwitch(0, now, &uiB, &uiA, minKhz, maxKhz);
+    CHECK(tr.coreInteractiveFloorKhz(0, now) == governor::kInteractiveFloorKhz);
+
+    now += 50ULL * kUs;
+    tr.contextSwitch(0, now, &uiA, nullptr, governor::kInteractiveFloorKhz, maxKhz);
+    CHECK(tr.coreInteractiveFloorKhz(0, now) == 0u);
+    CHECK(governor::slowestAtLeast(perf, tr.domainDemandKhz(0x3FULL, now, governor::kInteractiveFloorKhz, maxKhz)) == 0u);
+
+    governor::ThreadLoad bgA{}, bgB{};
+    bgA.stamp = now;
+    bgA.util = governor::kUtilOne / 64;
+    bgA.fiUtil = governor::kUtilOne / 64;
+    bgB.stamp = now;
+    bgB.util = governor::kUtilOne / 64;
+    bgB.fiUtil = governor::kUtilOne / 64;
+
+    uint64_t t = now + 5000ULL * kUs;
+    for (unsigned round = 0; round < 12; ++round) {
+        const unsigned cpu = round % 6u;
+        tr.contextSwitch(cpu, t, nullptr, &bgA, minKhz, maxKhz);
+        t += 150ULL * kUs;
+        tr.contextSwitch(cpu, t, &bgA, &bgB, minKhz, maxKhz);
+        t += 150ULL * kUs;
+        tr.contextSwitch(cpu, t, &bgB, nullptr, minKhz, maxKhz);
+        CHECK(tr.domainInteractiveFloorKhz(0x3FULL, t) == 0u);
+        t += 3000ULL * kUs;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Part 2: SM8635 3-domain EPSS + SchedulerCallbacks.inc + SRB=1 host tests
+// -----------------------------------------------------------------------------
+namespace sm8635_callbacks {
+
+enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
+enum {
+    PERFCONTROL_CLASS_IDLE = 1,
+    PERFCONTROL_CLASS_KERNEL = 2,
+    PERFCONTROL_CLASS_REALTIME = 3,
+    PERFCONTROL_CLASS_BACKGROUND = 4,
+    PERFCONTROL_CLASS_UTILITY = 5,
+    PERFCONTROL_CLASS_NONUI = 6,
+    PERFCONTROL_CLASS_UI = 7,
+    PERFCONTROL_CLASS_ABOVEUI = 8,
+    SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
+};
+struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
+struct perfcontrol_cpu_counters {};
+struct sched_perfcontrol_callbacks {
+    unsigned version;
+    void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
+                perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
+    void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
+};
+sched_perfcontrol_callbacks installed{};
+[[maybe_unused]] void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *table, unsigned bytes)
+{
+    CHECK(bytes == (table ? sizeof(governor::ThreadLoad) : 0));
+    installed = table ? *table : sched_perfcontrol_callbacks{};
+}
+struct IOSimpleLock { bool held = false; unsigned misses = 0; };
+using IOInterruptState = bool;
+bool IOSimpleLockTryLock(IOSimpleLock *lock)
+{
+    if (lock->held) {
+        ++lock->misses;
+        return false;
+    }
+    lock->held = true;
+    return true;
+}
+IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
+{
+    CHECK(!lock->held);
+    lock->held = true;
+    return false;
+}
+void IOSimpleLockUnlock(IOSimpleLock *lock)
+{
+    CHECK(lock->held);
+    lock->held = false;
+}
+void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *lock, IOInterruptState) { IOSimpleLockUnlock(lock); }
+
+struct Dispatch {
+    std::mutex irq, callback;
+    bool skipIpi = false, slept = false;
+    std::promise<bool> first;
+    std::once_flag reported;
+    std::future<void> stop;
+    void report(bool waiting) {
+        std::call_once(reported, [&] { first.set_value(waiting); });
+    }
+    void startStop();
+};
+Dispatch *remoteCpu;
+bool stopOnClock;
+uint64_t clockNow;
+uint64_t mach_absolute_time()
+{
+    if (stopOnClock) {
+        stopOnClock = false;
+        remoteCpu->startStop();
+    }
+    return clockNow;
+}
+constexpr bool FALSE = false;
+void cpu_broadcast_xcall_simple(bool self, void (*call)(void *), void *arg)
+{
+    CHECK(!self);
+    if (remoteCpu && !remoteCpu->skipIpi) {
+        remoteCpu->report(true);
+        std::lock_guard<std::mutex> irq(remoteCpu->irq);
+        call(arg);
+    }
+}
+void IOSleep(unsigned)
+{
+    CHECK(remoteCpu && remoteCpu->skipIpi && !remoteCpu->slept);
+    remoteCpu->slept = true;
+    remoteCpu->report(true);
+    std::lock_guard<std::mutex> callback(remoteCpu->callback);
+}
+
+int gCpuGovernor = 1;
+
+#include "../SchedulerCallbacks.inc"
+
+void Dispatch::startStop()
+{
+    stop = std::async(std::launch::async, [&] {
+        unregisterPerfcontrol();
+        report(false);
+    });
+    CHECK(first.get_future().get());
+}
+
+// SM8635 L_VAL tables (kHz = lval * 19200):
+// dom0 (E-A520, 15 OPPs): idx 8 = 1344 MHz (70), idx 9 = 1478.4 MHz (77), idx 10 = 1593.6 MHz (83), idx 14 = 2016 MHz (105)
+constexpr uint32_t kDom0Lval[15] = {16, 22, 30, 38, 46, 54, 60, 65, 70, 77, 83, 89, 95, 100, 105};
+// dom1 (P-A720, 20 OPPs): idx 7 = 1401.6 MHz (73), idx 9 = 1593.6 MHz (83), idx 13 = 2073.6 MHz (108), idx 19 = 2803.2 MHz (146)
+constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 140, 146};
+// dom2 (Prime-X4, 18 OPPs): idx 5 = 1209.6 MHz (63), idx 6 = 1324.8 MHz (69), idx 8 = 1651.2 MHz (86), idx 9 = 1766.4 MHz (92), idx 12 = 2304 MHz (120), idx 17 = 3014.4 MHz (157)
+constexpr uint32_t kDom2Lval[18] = {32, 38, 44, 50, 56, 63, 69, 77, 86, 92, 101, 110, 120, 128, 136, 144, 151, 157};
+
+struct Sm8635EpssHarness {
+    static constexpr uint32_t kPerfOff = 0x320u;
+    static constexpr unsigned kCoresPerDom[3] = {3u, 4u, 1u};
+    IOSimpleLock locks[3]{};
+    uint32_t regs[3][0x100]{};
+
+    Sm8635EpssHarness(bool srbDom1 = true)
+    {
+        clockNow = 0;
+        gCpuGovernor = 1;
+        schedState = {};
+        tracker = {};
+        schedState.domainCount = 3u;
+        for (auto &cd : schedState.coreDomain) cd = -1;
+        for (unsigned cpu = 0; cpu < 8u; ++cpu) {
+            const int8_t d = governor::sm8635CoreDomain(cpu);
+            schedState.coreDomain[cpu] = d;
+            schedState.domainMask[d] |= uint64_t(1) << cpu;
+        }
+        auto setupDom = [&](unsigned d, const uint32_t *lvals, unsigned count, bool perCore, bool srb) {
+            auto &dom = schedState.domains[d];
+            dom.count = uint8_t(count);
+            dom.canSet = true;
+            for (unsigned i = 0; i < count; ++i) {
+                dom.levels[i].key = i;
+                dom.levels[i].value = lvals[i];
+                dom.levels[i].khz = lvals[i] * 19200u;
+                dom.levels[i].latencyUs = 30u;
+            }
+            std::memset(regs[d], 0xee, sizeof(regs[d]));
+            for (unsigned i = 0; i < kCoresPerDom[d]; ++i)
+                regs[d][(kPerfOff / 4u) + i] = 0u;
+            schedState.fcLock[d] = &locks[d];
+            schedState.ep[d].regs = regs[d];
+            schedState.ep[d].perfStateOffset = kPerfOff;
+            schedState.ep[d].slots = perCore ? kCoresPerDom[d] : 1u;
+            schedState.ep[d].srb = srb;
+            schedState.curKhz[d] = dom.levels[0].khz;
+            schedState.maxKhz[d] = dom.levels[count - 1u].khz;
+            schedState.sched[d].upRateLimitAbs = governor::upRateLimitUs(dom);
+            schedState.sched[d].downRateLimitAbs = governor::downRateLimitUs(dom);
+            schedState.sched[d].maxLevel = count - 1u;
+            schedState.sched[d].nextLevel = 0u;
+        };
+        setupDom(0, kDom0Lval, 15, true, false);
+        setupDom(1, kDom1Lval, 20, true, srbDom1);
+        setupDom(2, kDom2Lval, 18, false, srbDom1);
+
+        const bool srbFlags[3] = {false, srbDom1, srbDom1};
+        tracker.halfLife = 32000ULL; // 32 ms in us units
+        tracker.base = mach_absolute_time();
+        tracker.configureSm8635(srbFlags);
+        schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
+        schedState.fastSwitchReady = 1u;
+        registerPerfcontrol();
+        CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_5 && installed.csw && installed.state_update);
+    }
+    ~Sm8635EpssHarness()
+    {
+        unregisterPerfcontrol();
+    }
+    uint32_t perfSlot(unsigned d, unsigned coreSlot) const
+    {
+        return regs[d][(kPerfOff / 4u) + coreSlot];
+    }
+};
+
+void testSm8635ThreeDomainEpssAndFallbackSwitch()
+{
+    Sm8635EpssHarness hw;
+    CHECK(governor::sm8635CoreDomain(0) == 0 && governor::sm8635CoreDomain(2) == 0);
+    CHECK(governor::sm8635CoreDomain(3) == 1 && governor::sm8635CoreDomain(6) == 1);
+    CHECK(governor::sm8635CoreDomain(7) == 2 && governor::sm8635CoreDomain(8) == -1);
+    CHECK(schedState.domainMask[0] == 0x07ULL && schedState.domainMask[1] == 0x78ULL && schedState.domainMask[2] == 0x80ULL);
+
+    // Fallback mode (gCpuGovernor == 0) must never write EPSS perf_state from csw/quantum.
+    gCpuGovernor = 0;
+    clockNow = 100000;
+    governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_NONUI, &heavy};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    boostInputNow();
+    CHECK(hw.perfSlot(0, 0) == 0u && hw.perfSlot(1, 0) == 0u && hw.perfSlot(2, 0) == 0u);
+    CHECK(schedState.levelChanges[0] == 0 && schedState.levelChanges[1] == 0 && schedState.levelChanges[2] == 0);
+
+    // Switch back to scheduler-driven governor (gCpuGovernor == 1): each cluster drives its own EPSS domain
+    // and writes all active per-core slots (3 for dom0, 4 for dom1, 1 for dom2) without touching adjacent words.
+    gCpuGovernor = 1;
+    clockNow += 10000;
+    heavy.stamp = clockNow;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    CHECK(hw.perfSlot(0, 0) == 14u && hw.perfSlot(0, 1) == 14u && hw.perfSlot(0, 2) == 14u);
+    CHECK(hw.perfSlot(0, 3) == 0xeeeeeeeeu);
+
+    governor::ThreadLoad heavyP{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data heavyPT{PERFCONTROL_CLASS_NONUI, &heavyP};
+    installed.csw(CONTEXT_SWITCH, 5, clockNow, 0, &idleT, &heavyPT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) == 19u && hw.perfSlot(1, 1) == 19u && hw.perfSlot(1, 2) == 19u && hw.perfSlot(1, 3) == 19u);
+
+    governor::ThreadLoad heavyX{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data heavyXT{PERFCONTROL_CLASS_NONUI, &heavyX};
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &heavyXT, nullptr, nullptr);
+    CHECK(hw.perfSlot(2, 0) == 17u && hw.perfSlot(2, 1) == 0xeeeeeeeeu);
+
+    // Quantum expiry on dom1 uses try-lock and only rises.
+    hw.locks[1].held = true;
+    schedState.sched[1].nextLevel = 5;
+    schedState.curKhz[1] = schedState.domains[1].levels[5].khz;
+    clockNow += 10000;
+    installed.state_update(QUANTUM_EXPIRY, 5, clockNow, 0, &heavyPT, nullptr);
+    CHECK(hw.locks[1].misses == 1u);
+    hw.locks[1].held = false;
+    installed.state_update(QUANTUM_EXPIRY, 5, clockNow, 0, &heavyPT, nullptr);
+    CHECK(hw.perfSlot(1, 0) == 19u && hw.perfSlot(1, 3) == 19u);
+}
+
+void testSm8635InputBoostAndThermalCeiling()
+{
+    Sm8635EpssHarness hw;
+    const auto &dom0 = schedState.domains[0];
+    const auto &dom1 = schedState.domains[1];
+    const auto &dom2 = schedState.domains[2];
+
+    clockNow = 500000;
+    boostInputNow();
+
+    // Efficiency knees: dom0=1478.4 MHz (idx 9, <800mV cliff), dom1=2073.6 MHz (idx 13), dom2=2304 MHz (idx 12).
+    CHECK(hw.perfSlot(0, 0) == 9u && hw.perfSlot(0, 2) == 9u && dom0.levels[9].khz == 1478400u);
+    CHECK(hw.perfSlot(1, 0) == 13u && hw.perfSlot(1, 3) == 13u && dom1.levels[13].khz == 2073600u);
+    CHECK(hw.perfSlot(2, 0) == 12u && dom2.levels[12].khz == 2304000u);
+    CHECK(schedState.inputBoosts == 1u);
+
+    // Hold for 200 ms without redundant MMIO writes on repeated touch frames.
+    clockNow += 50000;
+    boostInputNow();
+    CHECK(schedState.levelChanges[0] == 1u && schedState.levelChanges[1] == 1u && schedState.levelChanges[2] == 1u);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == 1478400u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 199999) == 2073600u);
+    CHECK(tracker.inputBoostFloorKhz(2, clockNow + 199999) == 2304000u);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(2, clockNow + 200000) == 0u);
+
+    // MuyuThermal thermal/profile ceiling strictly caps input boost across all 3 domains.
+    clockNow += 250000;
+    for (unsigned d = 0; d < 3u; ++d) {
+        schedState.sched[d].nextLevel = 0;
+        schedState.curKhz[d] = schedState.domains[d].levels[0].khz;
+    }
+    schedState.sched[0].maxLevel = 6u;  // Band 3 / Park cap
+    schedState.sched[1].maxLevel = 9u;  // Band 2 / SRB 704 mV cap (1593.6 MHz)
+    schedState.sched[2].maxLevel = 5u;  // Band 3 cap (1209.6 MHz)
+    boostInputNow();
+    CHECK(hw.perfSlot(0, 0) == 6u && hw.perfSlot(1, 0) == 9u && hw.perfSlot(2, 0) == 5u);
+
+    // Emergency stage (LUT[0]) clamps even saturated demand.
+    schedState.sched[1].maxLevel = 0u;
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[1], clockNow, dom1.levels[0].khz,
+                                  schedState.maxKhz[1], dom1.levels[0].khz, 1) == dom1.levels[0].khz);
+}
+
+void testSm8635SrbBackgroundCapAndInteractiveFloor()
+{
+    Sm8635EpssHarness hw(true);
+    const auto &dom0 = schedState.domains[0];
+    const auto &dom1 = schedState.domains[1];
+    const auto &dom2 = schedState.domains[2];
+
+    clockNow = 1000000;
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+
+    // 1. Background-only load on dom1 (CPU 3) with SRB=1 must stay <= idx 9 (1593.6 MHz @ 704 mV),
+    //    preventing APC1 from raising dom2 above 704 mV. Similarly dom0 <= 1344 MHz (idx 8), dom2 <= 1324.8 MHz (idx 6).
+    governor::ThreadLoad bg0{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    governor::ThreadLoad bg1{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    governor::ThreadLoad bg2{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data bg0T{PERFCONTROL_CLASS_BACKGROUND, &bg0};
+    perfcontrol_thread_data bg1T{PERFCONTROL_CLASS_UTILITY, &bg1};
+    perfcontrol_thread_data bg2T{PERFCONTROL_CLASS_BACKGROUND, &bg2};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &bg0T, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &bg1T, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &bg2T, nullptr, nullptr);
+    CHECK(hw.perfSlot(0, 0) == 8u && dom0.levels[8].khz == 1344000u);
+    CHECK(hw.perfSlot(1, 0) == 9u && dom1.levels[9].khz == 1593600u);
+    CHECK(hw.perfSlot(2, 0) == 6u && dom2.levels[6].khz == 1324800u);
+
+    // 2. Switching a NONUI thread onto dom1 immediately lifts the SRB background cap to full demand.
+    clockNow += 5000;
+    governor::ThreadLoad nonui{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data nonuiT{PERFCONTROL_CLASS_NONUI, &nonui};
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &bg1T, &nonuiT, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) == 19u);
+
+    // 3. Brief preemption of NONUI by BACKGROUND retains demand during the 4 ms grace window,
+    //    then once > 4 ms passes with only BACKGROUND active, SRB cap re-engages (after 5 ms downRateLimit).
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &nonuiT, &bg1T, nullptr, nullptr);
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[1], clockNow, schedState.curKhz[1],
+                                  schedState.maxKhz[1], 0, 1) == schedState.maxKhz[1]);
+    clockNow += 6000;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &bg1T, &bg1T, nullptr, nullptr);
+    CHECK(hw.perfSlot(1, 0) == 9u && dom1.levels[9].khz == 1593600u);
+
+    // 4. Interactive handoff burst on dom0 / dom1 / dom2 uses each domain's 704 mV floor (1478.4 / 1593.6 / 1651.2 MHz).
+    clockNow += 50000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bg0T, &idleT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &bg1T, &idleT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &bg2T, &idleT, nullptr, nullptr);
+    clockNow += 50000;
+    auto handoffTest = [&](unsigned cpu, unsigned dom, unsigned expectedIdx, uint32_t expectedKhz) {
+        governor::ThreadLoad a{clockNow - 200, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+        governor::ThreadLoad b{clockNow - 200, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+        perfcontrol_thread_data aT{PERFCONTROL_CLASS_UI, &a}, bT{PERFCONTROL_CLASS_UI, &b};
+        installed.csw(CONTEXT_SWITCH, cpu, clockNow, 0, &idleT, &aT, nullptr, nullptr);
+        clockNow += 200;
+        installed.csw(CONTEXT_SWITCH, cpu, clockNow, 0, &aT, &bT, nullptr, nullptr);
+        clockNow += 200;
+        installed.csw(CONTEXT_SWITCH, cpu, clockNow, 0, &bT, &aT, nullptr, nullptr);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, dom) == expectedKhz);
+        // After the 500 us schedutil up_rate_limit_us elapses, the next handoff commits to EPSS MMIO.
+        clockNow += 200;
+        installed.csw(CONTEXT_SWITCH, cpu, clockNow, 0, &aT, &bT, nullptr, nullptr);
+        CHECK(hw.perfSlot(dom, 0) >= expectedIdx);
+        clockNow += 5000;
+        installed.csw(CONTEXT_SWITCH, cpu, clockNow, 0, &bT, &idleT, nullptr, nullptr);
+        CHECK(tracker.coreInteractiveFloorKhz(cpu, clockNow, dom) == 0u);
+    };
+    handoffTest(0, 0, 9u, 1478400u);
+    handoffTest(4, 1, 9u, 1593600u);
+    handoffTest(7, 2, 8u, 1651200u);
+
+    // 5. Rapid wake (< 1 ms idle) boosts interactive floor after two wakes, while >= 2 ms idle clears stale burst.
+    clockNow += 50000;
+    governor::ThreadLoad rw{clockNow - 200, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data rwT{PERFCONTROL_CLASS_UI, &rw};
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &idleT, &rwT, nullptr, nullptr);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &rwT, &idleT, nullptr, nullptr);
+    clockNow += 500; // < 1 ms (halfLife >> 5 = 1000 us)
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &idleT, &rwT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(4, clockNow, 1) == 0u); // 256 < 512
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &rwT, &idleT, nullptr, nullptr);
+    clockNow += 500;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &idleT, &rwT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(4, clockNow, 1) == 0u); // ~499 < 512
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &rwT, &idleT, nullptr, nullptr);
+    clockNow += 500;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &idleT, &rwT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(4, clockNow, 1) == 1593600u); // 3 rapid wakes cross threshold 512
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &rwT, &idleT, nullptr, nullptr);
+    clockNow += 2500; // >= 2 ms idle clears stale burst
+    installed.csw(CONTEXT_SWITCH, 4, clockNow, 0, &idleT, &rwT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(4, clockNow, 1) == 0u);
+    CHECK((tracker.cores[4].burstSlot & 2047u) == 0u);
+}
+
+void testSm8635UnregisterDrainAndRestart(bool alreadyInside, bool skipIpi)
+{
+    Sm8635EpssHarness hw;
+    Dispatch dispatch;
+    remoteCpu = &dispatch;
+    dispatch.skipIpi = skipIpi;
+    governor::ThreadLoad load{};
+    perfcontrol_thread_data worker{PERFCONTROL_CLASS_NONUI, &load};
+    clockNow = 2000000;
+    {
+        std::lock_guard<std::mutex> irq(dispatch.irq);
+        std::unique_lock<std::mutex> callback(dispatch.callback);
+        const auto oldCsw = installed.csw;
+        if (alreadyInside) stopOnClock = true;
+        else dispatch.startStop();
+        oldCsw(CONTEXT_SWITCH, 3, clockNow, 0, nullptr, &worker, nullptr, nullptr);
+        CHECK(!installed.csw && !installed.state_update);
+        CHECK(tracker.cores[3].rqRunning == alreadyInside);
+        CHECK(dispatch.stop.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+        callback.unlock();
+        if (skipIpi) dispatch.stop.wait();
+    }
+    dispatch.stop.get();
+    CHECK(dispatch.slept == skipIpi);
+    remoteCpu = nullptr;
+
+    // Re-registering resets tracker.base so stale pre-restart stamps cannot corrupt demand.
+    const uint64_t staleStamp = clockNow;
+    clockNow = 3000000;
+    tracker.base = clockNow;
+    registerPerfcontrol();
+    CHECK(installed.csw && installed.state_update);
+    governor::ThreadLoad stale{staleStamp, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    perfcontrol_thread_data staleT{PERFCONTROL_CLASS_NONUI, &stale};
+    installed.csw(CONTEXT_SWITCH, 3, staleStamp, 0, nullptr, &staleT, nullptr, nullptr);
+    CHECK(stale.stamp == staleStamp); // rejected by accepts(timestamp)
+    ++clockNow;
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &staleT, nullptr, nullptr, nullptr);
+    // Treated as fresh (util/fiUtil reset to 0.5) rather than growing over the mode-0 gap.
+    CHECK(stale.util == governor::kUtilOne / 2 && stale.stamp == clockNow);
+}
+
+}  // namespace sm8635_callbacks
+}  // namespace
+
+int main()
+{
+    // Part 1: erhai Governor host unit tests
+    testMultiThreadContinuityAndSubordinateInteractiveFloor();
+    testLowPowerCap();
+    testUninterruptedQuantumRise();
+    testDelayedSecondDomainWrite();
+    testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
+
+    // Part 2: SM8635 3-domain EPSS + SchedulerCallbacks + SRB=1 tests
+    sm8635_callbacks::testSm8635ThreeDomainEpssAndFallbackSwitch();
+    sm8635_callbacks::testSm8635InputBoostAndThermalCeiling();
+    sm8635_callbacks::testSm8635SrbBackgroundCapAndInteractiveFloor();
+    sm8635_callbacks::testSm8635UnregisterDrainAndRestart(false, false);
+    sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, false);
+    sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, true);
+
+    std::puts("sched_governor_host: ALL PASSED");
+    return 0;
+}
