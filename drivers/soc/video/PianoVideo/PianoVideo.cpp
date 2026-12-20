@@ -722,7 +722,7 @@ struct KernelHw {
   bool dmaAlloc(Dma &d)
   {
     const uint64_t bytes = (uint64_t(kUcBytes) + 4096 + 0x3fff) & ~0x3fffull;
-    const unsigned tablePages = d.session ? d.tablePages : vsmmu::kTablePages;
+    const unsigned tablePages = (d.tablePages >= vsmmu::kTablePages) ? d.tablePages : vsmmu::kTablePages;
     const uint32_t arenaBytes = d.session ? d.arenaBytes : 0;
     const uint32_t mainBytes = d.session ? (d.mixedArena ? d.mainBytes : d.arenaBytes) : 0;
     const uint32_t s0Bytes = (d.session && d.mixedArena && d.s0End > d.s0Start) ? (d.s0End - d.s0Start) : 0;
