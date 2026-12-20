@@ -201,6 +201,19 @@ bool MuyuGpu::start(IOService *provider)
     // The compatibility stubs above do not measure either diagnostic on this XNU.
     setProperty("MuyuBootLatencyAvailable", false);
     setProperty("MuyuPmapMappingProbeAvailable", false);
+#if defined(__aarch64__) && defined(KERNEL)
+    {
+        uint64_t mmfr0 = 0;
+        __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
+        const unsigned tgran4 = static_cast<unsigned>((mmfr0 >> 28) & 0xfu);
+        const unsigned tgran64 = static_cast<unsigned>((mmfr0 >> 24) & 0xfu);
+        const unsigned tgran16 = static_cast<unsigned>((mmfr0 >> 20) & 0xfu);
+        setProperty("MuyuTGran4", tgran4, 32);
+        setProperty("MuyuTGran16", tgran16, 32);
+        setProperty("MuyuTGran64", tgran64, 32);
+        IOLog("MuyuGpu: ID_AA64MMFR0_EL1 TGran4=%u TGran16=%u TGran64=%u\n", tgran4, tgran16, tgran64);
+    }
+#endif
     const unsigned mode = bootArg("sheng-gpu-power", 9);
     registerService();
     if (!mode) {
