@@ -212,8 +212,16 @@ def make_synthetic_8g_fdt() -> bytes:
     )
 
 
-def make_synthetic_12g_fdt() -> bytes:
-    """Synthetic 12 GiB layout: 3 DDR banks (2 + 4 + 6 GiB), shifted high hole + top carveout."""
+def make_synthetic_12g_fdt(*, include_top_guard: bool = True) -> bytes:
+    """Synthetic 12 GiB layout: 3 DDR banks (2 + 4 + 6 GiB), shifted high hole + optional top carveout."""
+    resv = [
+        ("unaligned_log@81600000", [("reg", reg_pairs((0x81600000, 0x800))), ("no-map", b"")], []),
+        ("cma_fixed@83000000", [("reg", reg_pairs((0x83000000, 0x1000000))), ("reusable", b"")], []),
+        ("ramoops_region", [("reg", reg_pairs((0xA7000000, 0x400000)))], []),
+        ("splash_region", [("reg", reg_pairs((0xE4000000, 0x2000000)))], []),
+    ]
+    if include_top_guard:
+        resv.append(("top_guard@afff00000", [("reg", reg_pairs((0xAFFF00000, 0x100000))), ("no-map", b"")], []))
     return build_fdt(
         (
             "",
@@ -252,13 +260,7 @@ def make_synthetic_12g_fdt() -> bytes:
                 (
                     "reserved-memory",
                     [("#address-cells", u32(2)), ("#size-cells", u32(2))],
-                    [
-                        ("unaligned_log@81600000", [("reg", reg_pairs((0x81600000, 0x800))), ("no-map", b"")], []),
-                        ("cma_fixed@83000000", [("reg", reg_pairs((0x83000000, 0x1000000))), ("reusable", b"")], []),
-                        ("ramoops_region", [("reg", reg_pairs((0xA7000000, 0x400000)))], []),
-                        ("splash_region", [("reg", reg_pairs((0xE4000000, 0x2000000)))], []),
-                        ("top_guard@afff00000", [("reg", reg_pairs((0xAFFF00000, 0x100000))), ("no-map", b"")], []),
-                    ],
+                    resv,
                 ),
             ],
         ),
@@ -677,6 +679,147 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(ow.returncode, 0)
+
+    def test_12g_top_1mib_policy_and_8g_exclusion(self) -> None:
+        top_guard = [0xAFFF00000, 0xB00000000]
+        raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
+        guarded12_blob = make_synthetic_12g_fdt(include_top_guard=True)
+        fdt8_blob = make_synthetic_8g_fdt()
+
+        # 12 GB without an FDT top node still reserves 0xafff00000..0xb00000000 under default 'auto'.
+        _, l12_auto, _ = DYN["extract_from_fdt"](raw12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED)
+        self.assertEqual(l12_auto["sku_top_reserved"], [top_guard])
+        self.assertEqual(l12_auto["main_base"] + l12_auto["main_span"], 0xAFFF00000)
+        self.assertEqual(l12_auto["main_span"], 0x27FF00000)
+        self.assertEqual(DYN["subtract"](l12_auto["main"], [top_guard]), l12_auto["main"])
+        self.assertIn(top_guard, l12_auto["reserved"])
+
+        # Explicit '12g' matches 'auto', and FDT already containing top_guard is idempotent.
+        _, l12_forced, _ = DYN["extract_from_fdt"](
+            raw12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="12g"
+        )
+        self.assertEqual(l12_forced["main"], l12_auto["main"])
+        self.assertEqual(l12_forced["reserved"], l12_auto["reserved"])
+        _, l12_idemp, _ = DYN["extract_from_fdt"](
+            guarded12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
+        self.assertEqual(l12_idemp["reserved"].count(top_guard), 1)
+        self.assertEqual(l12_idemp["main"], l12_auto["main"])
+
+        # Explicit 'none' exposes the raw FDT view ending at 0xb00000000.
+        _, l12_none, _ = DYN["extract_from_fdt"](
+            raw12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="none"
+        )
+        self.assertEqual(l12_none["sku_top_reserved"], [])
+        self.assertEqual(l12_none["main_base"] + l12_none["main_span"], 0xB00000000)
+        self.assertNotIn(top_guard, l12_none["reserved"])
+
+        # 8 GB MUST NEVER receive 0xafff00000..0xb00000000 under 'auto', and MUST fail closed under '12g'.
+        _, l8_auto, _ = DYN["extract_from_fdt"](fdt8_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED)
+        self.assertEqual(l8_auto["sku_top_reserved"], [])
+        self.assertEqual(l8_auto["main_base"] + l8_auto["main_span"], 0xA00000000)
+        self.assertNotIn(top_guard, l8_auto["reserved"])
+        with self.assertRaises(MemoryLayoutError):
+            DYN["extract_from_fdt"](fdt8_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="12g")
+
+        # Non-SM8635 12 GiB geometry (ending at 0xc00000000) does not trigger the SM8635 top reserve.
+        other12 = make_base_fdt_for_negative(
+            ddr_props=[
+                ("region0", reg_pairs((0x80000000, 0x80000000))),
+                ("region1", reg_pairs((0x980000000, 0x280000000))),
+            ],
+            mem_nodes=[
+                (
+                    "memory",
+                    [("device_type", b"memory\0"), ("reg", reg_pairs((0x80000000, 0x80000000), (0x980000000, 0x280000000)))],
+                    [],
+                )
+            ],
+        )
+        _, l_other12, _ = DYN["extract_from_fdt"](other12, board_dts=None)
+        self.assertEqual(l_other12["sku_top_reserved"], [])
+        with self.assertRaises(MemoryLayoutError):
+            DYN["extract_from_fdt"](other12, board_dts=None, sku_top_reserve="12g")
+
+        # Dual-reference CLI --compare-json contract with purely synthetic fixtures.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw12_path = root / "raw12.dtb"
+            raw12_json = root / "raw12.json"
+            hist12_json = root / "hist12.json"
+            fdt8_path = root / "fdt8.dtb"
+            json8_path = root / "fdt8.json"
+            raw12_path.write_bytes(raw12_blob)
+            fdt8_path.write_bytes(fdt8_blob)
+
+            subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(raw12_path), "--no-board-reserved", "--sku-top-reserve", "none", "--output", str(raw12_json)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(raw12_path), "--no-board-reserved", "--sku-top-reserve", "auto", "--output", str(hist12_json)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(fdt8_path), "--no-board-reserved", "--output", str(json8_path)],
+                check=True,
+                capture_output=True,
+            )
+
+            # Default 'auto' matches historical 12 GB JSON (with top 1 MiB reserved).
+            r_hist = subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(raw12_path), "--no-board-reserved", "--compare-json", str(hist12_json)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_hist.returncode, 0, r_hist.stdout + r_hist.stderr)
+            rep_hist = json.loads(r_hist.stdout)
+            self.assertTrue(rep_hist["match"])
+            self.assertEqual(rep_hist["diff_fields"], [])
+            self.assertEqual(rep_hist["sku_top_reserved"], [["0xafff00000", "0xb00000000"]])
+            self.assertFalse(rep_hist["explained_by_sku_top_reserve"])
+
+            # Default 'auto' vs raw FDT-extracted JSON fails loudly with exact 1 MiB delta explained.
+            r_raw = subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(raw12_path), "--no-board-reserved", "--compare-json", str(raw12_json)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_raw.returncode, 1)
+            rep_raw = json.loads(r_raw.stdout)
+            self.assertFalse(rep_raw["match"])
+            self.assertEqual(rep_raw["diff_fields"], ["reserved", "main"])
+            self.assertEqual(rep_raw["diff_only_in_layout_reserved"], [["0xafff00000", "0xb00000000"]])
+            self.assertEqual(rep_raw["diff_only_in_ref_reserved"], [])
+            self.assertTrue(rep_raw["explained_by_sku_top_reserve"])
+
+            # Explicit '--sku-top-reserve none' matches raw 12 GB JSON.
+            r_none = subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(raw12_path), "--no-board-reserved", "--sku-top-reserve", "none", "--compare-json", str(raw12_json)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_none.returncode, 0, r_none.stdout + r_none.stderr)
+            rep_none = json.loads(r_none.stdout)
+            self.assertTrue(rep_none["match"])
+            self.assertEqual(rep_none["sku_top_reserved"], [])
+
+            # 8 GB matches under default 'auto' with no top reserve, and fails closed under '12g'.
+            r_8g = subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(fdt8_path), "--no-board-reserved", "--compare-json", str(json8_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_8g.returncode, 0, r_8g.stdout + r_8g.stderr)
+            self.assertEqual(json.loads(r_8g.stdout)["sku_top_reserved"], [])
+            r_8g_bad = subprocess.run(
+                [sys.executable, "-B", str(DYNAMIC_PATH), "--fdt", str(fdt8_path), "--no-board-reserved", "--sku-top-reserve", "12g", "--compare-json", str(json8_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_8g_bad.returncode, 1)
 
 
 if __name__ == "__main__":

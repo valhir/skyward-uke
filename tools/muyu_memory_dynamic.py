@@ -22,6 +22,14 @@ PAGE = 4096
 LOW_LIMIT = 1 << 32
 MAIN_ALIGN = 2 << 20
 
+# Conservative SM8635 12 GiB top-of-DRAM guard carried over from historical 12 GiB
+# muyu bring-up memory maps; live 12 GiB FDT omits a named /reserved-memory node
+# for this 1 MiB tail, and 8 GiB units must never receive it.
+MUYU_12G_DRAM_SIZE = 12 * (1 << 30)
+MUYU_12G_TOP_RESERVE_START = 0xAFFF00000
+MUYU_12G_TOP_RESERVE_END = 0xB00000000
+SKU_TOP_RESERVE_MODES = ("auto", "none", "12g")
+
 MAX_FDT_SIZE = 16 * 1024 * 1024
 MAX_BANKS = 16
 MAX_MAIN = 64
@@ -480,12 +488,50 @@ def render_board_reserved_header(dts_path: Path = DEFAULT_BOARD_DTS) -> str:
     )
 
 
+def sku_top_reservations(banks, *, mode: str = "auto") -> list[list[int]]:
+    """Return explicit SKU-specific conservative top-of-RAM reservations.
+
+    - 'auto': apply [0xafff00000, 0xb00000000) only when physical DDR matches
+      SM8635 12 GiB geometry (total 12 GiB, top bank ending at 0xb00000000).
+      8 GiB and other geometries return [].
+    - '12g': require SM8635 12 GiB geometry and apply [0xafff00000, 0xb00000000);
+      fail closed on mismatch (e.g. 8 GiB).
+    - 'none': return [] (raw FDT / JSON view without the conservative top guard).
+    """
+    if mode not in SKU_TOP_RESERVE_MODES:
+        raise MemoryLayoutError(f"Unknown sku_top_reserve mode: {mode!r}")
+    if mode == "none":
+        return []
+    banks_sorted = sorted([list(r) for r in banks])
+    if not banks_sorted:
+        raise MemoryLayoutError("Missing DDR banks")
+    for pair in banks_sorted:
+        if len(pair) != 2:
+            raise MemoryLayoutError("Interval in banks must have length 2")
+        _check_u64_interval(pair[0], pair[1], "banks")
+    total_bytes = sum(b - a for a, b in banks_sorted)
+    is_muyu_12g = (
+        total_bytes == MUYU_12G_DRAM_SIZE
+        and banks_sorted[-1][0] <= MUYU_12G_TOP_RESERVE_START
+        and banks_sorted[-1][1] == MUYU_12G_TOP_RESERVE_END
+    )
+    if mode == "12g" and not is_muyu_12g:
+        raise MemoryLayoutError(
+            f"sku_top_reserve='12g' requires SM8635 12 GiB DDR ending at {MUYU_12G_TOP_RESERVE_END:#x}, "
+            f"got total={total_bytes:#x} top={banks_sorted[-1][1]:#x}"
+        )
+    if is_muyu_12g:
+        return [[MUYU_12G_TOP_RESERVE_START, MUYU_12G_TOP_RESERVE_END]]
+    return []
+
+
 def physical_layout(
     banks,
     hlos,
     reserved,
     *,
     board_reserved=(),
+    sku_top_reserve: str = "auto",
     reject_unaligned_reserved: bool = False,
     max_banks: int = MAX_BANKS,
     max_main: int = MAX_MAIN,
@@ -524,7 +570,8 @@ def physical_layout(
     if subtract(hlos_merged, banks_sorted):
         raise MemoryLayoutError("ABL HLOS grant extends outside physical DDR banks")
 
-    retained = [list(r) for r in reserved] + [list(r) for r in board_reserved]
+    sku_reserved = sku_top_reservations(banks_sorted, mode=sku_top_reserve)
+    retained = [list(r) for r in reserved] + [list(r) for r in board_reserved] + [list(r) for r in sku_reserved]
     if any(b > U64_LIMIT - (PAGE - 1) for _, b in retained):
         raise MemoryLayoutError("Reservation page rounding overflows uint64")
     held = merge([[a & ~(PAGE - 1), (b + PAGE - 1) & ~(PAGE - 1)] for a, b in retained])
@@ -564,10 +611,11 @@ def physical_layout(
     if len(excluded) > max_excluded:
         raise MemoryLayoutError(f"Excluded hole count {len(excluded)} exceeds cap {max_excluded}")
 
-    if board_reserved:
-        leaked = subtract(low + high, board_reserved)
+    protected = [list(r) for r in board_reserved] + [list(r) for r in sku_reserved]
+    if protected:
+        leaked = subtract(low + high, protected)
         if leaked != merge(low + high):
-            raise MemoryLayoutError("Board-fixed reservation leaked into usable RAM")
+            raise MemoryLayoutError("Board-fixed or SKU top reservation leaked into usable RAM")
 
     return {
         "banks": banks_sorted,
@@ -581,6 +629,8 @@ def physical_layout(
         "main_base": span[0],
         "main_span": span[1] - span[0],
         "main_usable": sum(b - a for a, b in high),
+        "sku_top_reserved": sku_reserved,
+        "sku_top_reserve_mode": sku_top_reserve,
     }
 
 
@@ -589,6 +639,7 @@ def extract_from_fdt(
     *,
     board_dts: Path | None = DEFAULT_BOARD_DTS,
     board_reserved=None,
+    sku_top_reserve: str = "auto",
     reject_reserved_overlap: bool = False,
     reject_unknown_reserved: bool = False,
     reject_unaligned_reserved: bool = False,
@@ -615,6 +666,7 @@ def extract_from_fdt(
         parsed["hlos"],
         parsed["retained"],
         board_reserved=board_reserved,
+        sku_top_reserve=sku_top_reserve,
         reject_unaligned_reserved=reject_unaligned_reserved,
     )
     compat = {k: layout[k] for k in ("banks", "granted", "reserved")}
@@ -626,9 +678,14 @@ def load_json_layout(
     *,
     board_dts: Path | None = DEFAULT_BOARD_DTS,
     board_reserved=None,
+    sku_top_reserve: str = "none",
     reject_unaligned_reserved: bool = False,
 ) -> tuple[dict, dict]:
-    """Load and validate an existing muyu-memory.json document."""
+    """Load and validate an existing muyu-memory.json document.
+
+    Defaults sku_top_reserve='none' so reference files are read verbatim without
+    silently injecting policy reservations that are absent on disk.
+    """
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     for key in ("banks", "granted", "reserved"):
         if key not in record:
@@ -643,6 +700,7 @@ def load_json_layout(
         record["granted"],
         record["reserved"],
         board_reserved=board_reserved,
+        sku_top_reserve=sku_top_reserve,
         reject_unaligned_reserved=reject_unaligned_reserved,
     )
     compat = {k: layout[k] for k in ("banks", "granted", "reserved")}
@@ -818,6 +876,8 @@ def summarize_layout(layout: dict, parsed: dict | None = None) -> dict:
         "excluded_bytes": sum(b - a for a, b in layout["excluded"]),
         "outside_count": len(layout["outside"]),
         "outside_bytes": sum(b - a for a, b in layout["outside"]),
+        "sku_top_reserve_mode": layout.get("sku_top_reserve_mode", "none"),
+        "sku_top_reserved": [[hex(a), hex(b)] for a, b in layout.get("sku_top_reserved", ())],
     }
     if parsed is not None:
         kind_counts = {"no-map": 0, "reusable": 0, "static-other": 0}
@@ -844,6 +904,12 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.add_argument("--board-dts", type=Path, default=DEFAULT_BOARD_DTS)
     parser.add_argument("--no-board-reserved", action="store_true", help="Do not merge boards/muyu/muyu.dts reservations")
+    parser.add_argument(
+        "--sku-top-reserve",
+        choices=SKU_TOP_RESERVE_MODES,
+        default="auto",
+        help="Conservative 12 GiB top 1 MiB (0xafff00000..0xb00000000) policy: auto (12 GiB only, default), none (raw FDT/JSON), or 12g (require 12 GiB)",
+    )
     parser.add_argument("--check", action="store_true", help="Read-only validation mode (never writes files)")
     parser.add_argument("--compare-json", type=Path, help="Read-only comparison against an existing JSON map")
     parser.add_argument("--output", type=Path, help="Write JSON-compatible map (ignored/disallowed with --check)")
@@ -870,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
             compat, layout, parsed = extract_from_fdt(
                 args.fdt.read_bytes(),
                 board_dts=board_dts,
+                sku_top_reserve=args.sku_top_reserve,
                 reject_reserved_overlap=args.reject_reserved_overlap,
                 reject_unknown_reserved=args.reject_unknown_reserved,
                 reject_unaligned_reserved=args.reject_unaligned_reserved,
@@ -878,19 +945,43 @@ def main(argv: list[str] | None = None) -> int:
             compat, layout = load_json_layout(
                 args.json_path,
                 board_dts=board_dts,
+                sku_top_reserve=args.sku_top_reserve,
                 reject_unaligned_reserved=args.reject_unaligned_reserved,
             )
 
         if args.compare_json is not None:
-            ref_compat, ref_layout = load_json_layout(args.compare_json, board_dts=board_dts)
+            # Always load the reference JSON verbatim (sku_top_reserve="none") so
+            # --compare-json never hides a missing 0xafff00000..0xb00000000 entry on disk.
+            ref_compat, ref_layout = load_json_layout(
+                args.compare_json,
+                board_dts=board_dts,
+                sku_top_reserve="none",
+            )
             diffs = [
                 key
                 for key in ("banks", "granted", "reserved", "main", "excluded", "outside")
                 if layout[key] != ref_layout[key]
             ]
+            only_in_layout = subtract(layout["reserved"], ref_layout["reserved"])
+            only_in_ref = subtract(ref_layout["reserved"], layout["reserved"])
+            sku_resv = merge(layout.get("sku_top_reserved", ()))
+            explained_by_sku_top = bool(
+                diffs
+                and sku_resv
+                and set(diffs).issubset({"reserved", "main"})
+                and only_in_layout == sku_resv
+                and not only_in_ref
+                and subtract(ref_layout["main"], layout["main"]) == sku_resv
+                and not subtract(layout["main"], ref_layout["main"])
+            )
             report = {
                 "match": not diffs and compat == ref_compat,
                 "diff_fields": diffs,
+                "sku_top_reserve_mode": layout.get("sku_top_reserve_mode", "none"),
+                "sku_top_reserved": [[hex(a), hex(b)] for a, b in sku_resv],
+                "diff_only_in_layout_reserved": [[hex(a), hex(b)] for a, b in only_in_layout],
+                "diff_only_in_ref_reserved": [[hex(a), hex(b)] for a, b in only_in_ref],
+                "explained_by_sku_top_reserve": explained_by_sku_top,
                 "summary": summarize_layout(layout, parsed),
             }
             print(json.dumps(report, indent=2, sort_keys=True))

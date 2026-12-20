@@ -104,26 +104,60 @@ def build_headers():
         X / 'kdk', env=dict(os.environ, TMPDIR=str(tmp)))
 
 
+def profile_paths(page_profile='4k'):
+    if page_profile == '4k':
+        suffix = ''
+    elif page_profile == 'mixed16k':
+        suffix = '-16k'
+    else:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
+    hdrs_name = f'hdrs{suffix}'
+    native_name = f'native{suffix}'
+    platform_rel = f'out/x12377/un/build/platform-12377-arm64e{suffix}'
+    native_kexts_rel = f'out/x12377/native-kexts{suffix}'
+    return {
+        'suffix': suffix,
+        'hdrs_name': hdrs_name,
+        'hdrs_obj': X / f'build/xnu/{hdrs_name}-obj',
+        'hdrs_dst': X / f'build/xnu/{hdrs_name}-dst',
+        'fakeroot': X / f'fakeroot{suffix}',
+        'fakeroot_logs': X / f'build/fakeroot-logs{suffix}',
+        'output': WORK / f'out/k27{suffix}',
+        'native_name': native_name,
+        'obj_name': f'{native_name}-obj',
+        'obj': X / f'build/xnu/{native_name}-obj',
+        'platform': WORK / platform_rel,
+        'platform_rel': platform_rel,
+        'native_kexts': WORK / native_kexts_rel,
+        'native_kexts_rel': native_kexts_rel,
+    }
+
+
+def platform_kexts_root(obj_name='native-obj'):
+    return X / ('native-kexts-16k' if obj_name == 'native-16k-obj' else 'native-kexts')
+
+
 def refresh_fakeroot_headers(page_profile='4k'):
+    paths = profile_paths(page_profile)
     gunyah_mk()
-    hdrs_obj = X / 'build/xnu/hdrs-obj'
-    hdrs_dst = X / 'build/xnu/hdrs-dst'
-    fakeroot = X / 'fakeroot'
+    hdrs_obj = paths['hdrs_obj']
+    hdrs_dst = paths['hdrs_dst']
+    fakeroot = paths['fakeroot']
+    if page_profile != '4k' and not fakeroot.exists() and (X / 'fakeroot').is_dir():
+        shutil.copytree(X / 'fakeroot', fakeroot, symlinks=True)
     for source in (WORK / 'k27/iig').rglob('*'):
         if source.is_file():
             target = hdrs_obj / source.relative_to(WORK / 'k27/iig')
             if not target.is_file():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(source, target)
-    logs = X / 'build/fakeroot-logs'
+    logs = paths['fakeroot_logs']
     logs.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, XNU_BUILD_TARGET='installhdrs', XNU_TREE='../k27/xnu', XNU_OBJ='hdrs',
-               XNU_ARCH='arm64e', JOBS=JOBS,
+    env = dict(os.environ, XNU_BUILD_TARGET='installhdrs', XNU_TREE='../k27/xnu', XNU_OBJ=paths['hdrs_name'],
+               XNU_ARCH='arm64e', JOBS=JOBS, KERNEL_SDKROOT=str(fakeroot),
                XNU_DEPLOYMENT_TARGET_FLAGS='-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX')
     if page_profile == 'mixed16k':
         env['XNU_EXTRA_CFLAGS'] = '-DXNU_ARM64_16K_PAGES=1'
-    elif page_profile != '4k':
-        raise ValueError(f'Unknown page profile: {page_profile!r}')
     with (logs / 'installhdrs.log').open('w') as log:
         run('bash', WORK / 'k27/x12377/build-kernel.sh', env=env, stdout=log, stderr=subprocess.STDOUT)
     for src in hdrs_dst.rglob('*'):
@@ -156,7 +190,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
         for patch_name in ('armcpu-spi-counts.patch', 'armcpu-cliffs-arch-irq.patch'):
             patch_path = PROJECT / 'kernel/patches/xnu-12377.121.6/platform' / patch_name
             ensure_platform_patch(source.parent, patch_path)
-    out = X / 'native-kexts' / name
+    out = platform_kexts_root(obj_name) / name
     out.mkdir(parents=True, exist_ok=True)
     destination = out / (source.stem + '.o')
     command, arguments, index = ['/usr/bin/ccache'], record['arguments'], 0
@@ -186,13 +220,13 @@ def compile_platform_object(name, source, obj_name='native-obj'):
 
 
 def build_kernel(incremental=False, page_profile='4k'):
-    if page_profile not in ('4k', 'mixed16k'):
-        raise ValueError(f'Unknown page profile: {page_profile!r}')
-    output = WORK / 'out/k27'
-    obj = X / 'build/xnu/native-obj'
+    paths = profile_paths(page_profile)
+    output = paths['output']
+    output.mkdir(parents=True, exist_ok=True)
+    obj = paths['obj']
     if not incremental:
         shutil.copytree(WORK / 'k27/iig', obj, copy_function=shutil.copy)
-    platform = X / 'un/build/platform-12377-arm64e'
+    platform = paths['platform']
     options = PROJECT / 'kernel/patches/xnu-12377.121.6/platform/armdt-options.patch'
     if ensure_platform_patch(X / 'un', options):
         for stale in (platform / 'ArmDTPlatform').rglob('*.a'):
@@ -212,13 +246,17 @@ def build_kernel(incremental=False, page_profile='4k'):
               '-DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_CACHE_MOUNT=1 '
               '-DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1 '
               f'{page_flag}-DPIANO_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')
-    firehose = X / 'fakeroot/usr/local/lib/kernel-arm64e'
+    firehose_root = (paths['fakeroot']
+                     if (paths['fakeroot'] / 'usr/local/lib/kernel-arm64e/libfirehose_kernel.a').is_file()
+                     else X / 'fakeroot')
+    firehose = firehose_root / 'usr/local/lib/kernel-arm64e'
     linker = f'-Wl,-no_fixup_chains -Wl,-threaded_starts_section -Wl,-oso_prefix,{WORK}/ -L{firehose} -lfirehose_kernel'
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))
     xnu_version = tomllib.loads((PROJECT / 'pins/kernel.lock.toml').read_text())['xnu']['version']
     env = dict(os.environ, KERNEL_BUILDER='muyu',
                KERNEL_BUILD_OBJROOT=f"xiaomipad7pro-macos-{identity['version']()}/{xnu_version}",
-               XNU_ARCH='arm64e', XNU_OBJ='native', XNU_ARM_DT_PLATFORM='1',
+               KERNEL_SDKROOT=str(paths['fakeroot']),
+               XNU_ARCH='arm64e', XNU_OBJ=paths['native_name'], XNU_ARM_DT_PLATFORM='1',
                XNU_ARMCPU='1', XNU_TREE='../k27/xnu', KDK='kdk', XNU_SOURCE_CORECRYPTO14='0',
                CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers',
                XNU_DEPLOYMENT_TARGET_FLAGS='-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
@@ -235,7 +273,9 @@ def build_kernel(incremental=False, page_profile='4k'):
     for name, script in [('ArmDTPlatform', 'rtc'), ('ArmCpu', 'cpu')]:
         (platform / name).mkdir(parents=True, exist_ok=True)
         recipe = (WORK / f'k27/build-platform-{script}.sh').read_text()
-        recipe = recipe.replace('--obj k27-obj', '--obj native-obj')
+        recipe = recipe.replace('--obj k27-obj', f"--obj {paths['obj_name']}")
+        recipe = recipe.replace('out/x12377/un/build/platform-12377-arm64e', paths['platform_rel'])
+        recipe = recipe.replace('out/x12377/native-kexts/', f"{paths['native_kexts_rel']}/")
         recipe = recipe.replace('python3 scripts/build-native-kext.py',
                                 'python3 /project/tools/build-support/kernel.py --platform-compile')
         if name == 'ArmDTPlatform':
@@ -243,7 +283,7 @@ def build_kernel(incremental=False, page_profile='4k'):
             adjusted = WORK / 'k27/ArmDTPlatform-power-hierarchy.patch'
             adjusted.write_text(power.read_text().replace('  return "()";', '  return "(\'options\')";'))
             recipe = recipe.replace('patches/drivers/ArmDTPlatform-power-hierarchy.patch', str(adjusted))
-        adapted = WORK / f'k27/build-native-{script}.sh'
+        adapted = WORK / f"k27/build-native-{script}{paths['suffix']}.sh"
         adapted.write_text(recipe)
         run('bash', adapted)
     env.update(XNU_LD_ARCHIVES=linker + ''.join(f' -Wl,-force_load,{a}' for a in archives),
@@ -269,6 +309,8 @@ if __name__ == '__main__':
         if not args.incremental:
             build_tools()
             build_headers()
+            if args.page_profile == 'mixed16k':
+                refresh_fakeroot_headers(args.page_profile)
         elif args.refresh_headers:
             refresh_fakeroot_headers(args.page_profile)
         build_kernel(args.incremental, args.page_profile)
