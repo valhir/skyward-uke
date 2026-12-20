@@ -2390,6 +2390,15 @@ void armGmuBusyCounter() {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
 }
+static volatile uint32_t gGpuTurboBusyPct = muyu_gpu_dcvs::kTurboBusyPct;
+extern "C" uint32_t muyu_gpu_turbo_busy_pct(void) {
+    return __atomic_load_n(&gGpuTurboBusyPct, __ATOMIC_RELAXED);
+}
+extern "C" void muyu_gpu_set_turbo_busy_pct(uint32_t pct) {
+    if (pct < 30u) pct = 30u;
+    if (pct > 95u) pct = 95u;
+    __atomic_store_n(&gGpuTurboBusyPct, pct, __ATOMIC_RELEASE);
+}
 static volatile uint32_t gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotCount] = {};
 extern "C" void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel) {
     if (slot >= muyu_gpu_dcvs::kCeilingSlotCount) return;
@@ -2554,7 +2563,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         const unsigned ecap = __atomic_load_n(&gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotExternal], __ATOMIC_ACQUIRE);
         const auto dec = dcvs.step(muyu_gpu_dcvs::GpuDcvsSample{
             nowNs, ns, busyNs, ringBusy, curTouches, deadlineBoost, floor, top, tcap, dragHoldNs, frameActivity,
-            pcap, ecap, dispWakeMode, false, frameHoldLvl});
+            pcap, ecap, dispWakeMode, false, frameHoldLvl,
+            __atomic_load_n(&gGpuTurboBusyPct, __ATOMIC_RELAXED)});
         lastDeepIdle = dec.deepIdle;
         if (dec.tapBoostStarted) native_gpu_dcvs[13] = native_gpu_dcvs[13] + 1;
         if (dec.wakeBoostStarted) native_gpu_dcvs[14] = native_gpu_dcvs[14] + 1;

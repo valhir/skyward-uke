@@ -97,6 +97,7 @@ struct GpuDcvsSample {
     unsigned displayWakeMode = kDisplayWakeDesktop;
     bool activeGpuRender = false;
     unsigned frameHoldLevel = kFrameHoldLevel;
+    unsigned turboBusyPct = kTurboBusyPct;
 };
 
 struct GpuDcvsDecision {
@@ -177,20 +178,22 @@ struct GpuDcvsState {
 
         unsigned want = cur;
         unsigned reason = 0u;
+        const unsigned turboPct = (in.turboBusyPct >= 30u && in.turboBusyPct <= 95u) ? in.turboBusyPct : kTurboBusyPct;
+        const unsigned turboSpikePct = (turboPct + 5u <= 95u) ? (turboPct + 5u) : turboPct;
         if (utilReady) {
             runNs = (evalBusy * 100ull >= evalDt * 95ull) ? (runNs + evalDt) : 0ull;
-            if (evalBusy * 100ull >= evalDt * kTurboBusyPct) {
+            if (evalBusy * 100ull >= evalDt * turboPct) {
                 if (turboHighStreak < 8u) ++turboHighStreak;
             } else {
                 turboHighStreak = 0u;
             }
-            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * kTurboBusyPct) {
+            if (in.deadlineBoost && evalBusy * 100ull >= evalDt * turboPct) {
                 if (dragDeadlineStreak < 8u) ++dragDeadlineStreak;
             } else {
                 dragDeadlineStreak = 0u;
             }
-            if (evalBusy * 100ull > evalDt * kTurboSpikePct || runNs >= 24000000ull ||
-                (in.deadlineBoost && evalBusy * 100ull >= evalDt * kTurboBusyPct)) {
+            if (evalBusy * 100ull > evalDt * turboSpikePct || runNs >= 24000000ull ||
+                (in.deadlineBoost && evalBusy * 100ull >= evalDt * turboPct)) {
                 want = top;
                 reason = 1u;
             } else {
@@ -300,7 +303,7 @@ struct GpuDcvsState {
         //     L11 (1100 MHz) turbo latch (250 ms) once busy >= kTurboBusyPct (2 windows or deadline) or >75% spike.
         if (inDrag) {
             if (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
-                              evalBusy * 100ull > evalDt * kTurboSpikePct)) {
+                              evalBusy * 100ull > evalDt * turboSpikePct)) {
                 const uint64_t turboHold = (in.dragHoldNs < kDragTurboHoldNs) ? in.dragHoldNs : kDragTurboHoldNs;
                 if (dragTurboEndNs < in.nowNs + turboHold) {
                     dragTurboEndNs = in.nowNs + turboHold;
@@ -322,7 +325,7 @@ struct GpuDcvsState {
 
         if (allowDisplayWake && in.deadlineBoost) {
             const unsigned dlLvl = (utilReady && (turboHighStreak >= 2u || dragDeadlineStreak >= 1u ||
-                                                  evalBusy * 100ull > evalDt * kTurboSpikePct))
+                                                  evalBusy * 100ull > evalDt * turboSpikePct))
                 ? top
                 : (kDeadlineBoostLevel < top ? kDeadlineBoostLevel : top);
             if (want < dlLvl) {

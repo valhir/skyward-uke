@@ -26,6 +26,7 @@ static bool gMuyuGpuTraceRegistered = false;
 static struct sysctl_oid gMuyuGpuMailboxOid;
 static struct sysctl_oid gMuyuGpuMailboxCallsOid;
 static struct sysctl_oid gMuyuGpuMailboxMaxLatOid;
+static struct sysctl_oid gMuyuGpuTurboBusyOid;
 static bool gMuyuGpuMailboxRegistered = false;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -48,6 +49,8 @@ uint32_t native_adreno_mailbox_backoff_max_ms(void);
 void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs);
 uint64_t native_adreno_mailbox_calls(void);
 uint64_t native_adreno_mailbox_max_lat_us(void);
+uint32_t muyu_gpu_turbo_busy_pct(void);
+void muyu_gpu_set_turbo_busy_pct(uint32_t pct);
 void muyu_gpu_limit_fixed_performance(unsigned cap);
 void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel);
 uint32_t muyu_gpu_frame_events(void);
@@ -264,6 +267,28 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuMailboxMaxLatOid.oid_descr = "Max observed in-kernel mailbox request handling latency in us (request observed to reply published)";
         gMuyuGpuMailboxMaxLatOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuMailboxMaxLatOid);
+
+        bzero(&gMuyuGpuTurboBusyOid, sizeof gMuyuGpuTurboBusyOid);
+        gMuyuGpuTurboBusyOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuTurboBusyOid.oid_number = OID_AUTO;
+        gMuyuGpuTurboBusyOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuTurboBusyOid.oid_name = "muyu_gpu_turbo_busy_pct";
+        gMuyuGpuTurboBusyOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(muyu_gpu_turbo_busy_pct());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 30 || value > 95)
+                return EINVAL;
+            muyu_gpu_set_turbo_busy_pct(uint32_t(value));
+            return 0;
+        };
+        gMuyuGpuTurboBusyOid.oid_fmt = "I";
+        gMuyuGpuTurboBusyOid.oid_descr = "GPU DCVS busy% threshold to enter L10/L11 turbo (30..95, default 70)";
+        gMuyuGpuTurboBusyOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuTurboBusyOid);
 
         gMuyuGpuMailboxRegistered = true;
     }
