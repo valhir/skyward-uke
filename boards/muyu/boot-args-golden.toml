@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Golden boot-args baseline and solidified Phase 1 persistent 12 GB recipe for Xiaomi Pad 7 Pro (muyu).
-# Extracted verbatim from ~/muyu-build/winF-phase1-12g/BOOT-27ff.BIN
-# (CommandLine head 750 B + ADT /chosen/piano-boot-args 892 B = 1643 B merged).
+# Solidified 120 fps persistent 12 GB recipe (winN-final-12g-27ff) for Xiaomi Pad 7 Pro (muyu).
+# Derived from winF-phase1-12g/BOOT-27ff.BIN baseline with sprint-verified wins:
+#   - muyu-cpufreq-perf=95 (with muyu-cpufreq-prime=72 and gpu_turbo=30: 117.837 fps, 1.193% long, 76.9 C peak, 0 band=1)
+#   - piano-dpu-clean-skip=1 (strict WC policy, ~17-18 us DPU flip work, 0 spot-check mismatches)
 # Driver defaults preserved by omission:
 #   - piano-dpu-smmu: default 2 (drivers/soc/display/PianoDpu/PianoDpu.cpp:78)
 #   - piano-dpu-cursor: default 0 (drivers/soc/display/PianoDpu/DpuFlip.cpp:1092,
@@ -10,7 +11,7 @@
 #       drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp:1265-1266, boards/muyu/board.toml:153)
 
 [recipe]
-name = "winF-phase1-12g-27ff"
+name = "winN-final-12g-27ff"
 page_profile = "4k"
 persistent_data = true
 project_image = true
@@ -53,7 +54,7 @@ tokens = [
   "piano-rtc-offset=1754727358",
   "piano-cpuidle=3",
   "muyu-cpufreq=65",
-  "muyu-cpufreq-perf=70",
+  "muyu-cpufreq-perf=95",
   "muyu-cpufreq-mid=48",
   "muyu-cpufreq-prime=72",
   "muyu-cpufreq-idle=15",
@@ -93,6 +94,7 @@ tokens = [
   "piano-wifi-phy=3",
   "native-gop-display-flip-lossless=1",
   "native-gop-display-copy-threads=6",
+  "piano-dpu-clean-skip=1",
   "piano-dpu-clean-threads=2",
   "native-gop-display-status=1",
   "piano-dpu-cadence=5",
