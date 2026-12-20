@@ -10,6 +10,7 @@ namespace {
 constexpr const char *kExpectedBlob =
     "deae15d1873f2b1701e41805bedb2770e9dabc838fde699ff49c8b5f74731fc54a32da1825f165deb081fc2b4ecaf1a0";
 constexpr const char *kExpectedUuid = "1ed1f7c957a7fdc4b189dcc76e3b706f";
+constexpr const char *kExpectedGuuid = "cfee8d6b9cd3956d0952702d873ca4fb";
 
 std::string hex(const uint8_t *p, size_t n)
 {
@@ -22,7 +23,9 @@ std::string hex(const uint8_t *p, size_t n)
     return out;
 }
 
-bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out)
+bool decodeDerDict(const uint8_t *p, size_t n, std::map<std::string, int64_t> &ints,
+                   std::map<std::string, std::string> *octets = nullptr,
+                   std::vector<std::string> *order = nullptr)
 {
     size_t i = 0;
     auto readLen = [&](size_t &l) {
@@ -39,7 +42,7 @@ bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &
     if (n < 2 || p[i++] != 0x31 || !readLen(total) || i + total != n)
         return false;
     while (i < n) {
-        size_t sl = 0, kl = 0, il = 0;
+        size_t sl = 0, kl = 0, vl = 0;
         if (p[i++] != 0x30 || !readLen(sl) || i + sl > n)
             return false;
         size_t end = i + sl;
@@ -47,15 +50,33 @@ bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &
             return false;
         std::string key(reinterpret_cast<const char *>(p + i), kl);
         i += kl;
-        if (p[i++] != 0x02 || !readLen(il) || i + il != end || il == 0 || il > 8)
+        if (i >= end)
             return false;
-        uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(p[i])));
-        for (size_t k = 1; k < il; ++k)
-            v = (v << 8) | p[i + k];
+        uint8_t tag = p[i++];
+        if (!readLen(vl) || i + vl != end)
+            return false;
+        if (tag == 0x02) {
+            if (vl == 0 || vl > 8)
+                return false;
+            uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(p[i])));
+            for (size_t k = 1; k < vl; ++k)
+                v = (v << 8) | p[i + k];
+            ints[key] = static_cast<int64_t>(v);
+        } else if (tag == 0x04 && octets) {
+            (*octets)[key] = hex(p + i, vl);
+        } else {
+            return false;
+        }
+        if (order)
+            order->push_back(key);
         i = end;
-        out[key] = static_cast<int64_t>(v);
     }
     return true;
+}
+
+bool decodeDerState(const uint8_t *p, size_t n, std::map<std::string, int64_t> &out)
+{
+    return decodeDerDict(p, n, out, nullptr, nullptr);
 }
 
 IOUserClient *openAs(AppleKeyStore *service, MockTask &task, uid_t uid)
@@ -201,13 +222,55 @@ int main()
         IOMemoryDescriptor desc;
         IOExternalMethodArguments d{&bag0, 1, nullptr, 0, nullptr, 0, &desc, 0};
         assert(secd->externalMethod(sel, &d) == kIOReturnSuccess && d.structureOutputDescriptorSize == s.structureOutputSize);
-        assert(desc.prepared == 1 && desc.completed == 1);
+        assert(desc.length == 0x8000 && desc.prepared == 1 && desc.completed == 1 && desc.wireCount == 0);
+
+        // AKSHandle.systemKeychain (-6, both 64-bit sign-extended and 32-bit zero-extended) returns unlocked state.
+        for (uint64_t skBag : {static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                               static_cast<uint64_t>(static_cast<uint32_t>(-6))}) {
+            IOExternalMethodArguments sk{&skBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(sel, &sk) == kIOReturnSuccess);
+            std::map<std::string, int64_t> skDecoded;
+            assert(decodeDerState(stateBuf, sk.structureOutputSize, skDecoded));
+            assert(skDecoded.size() == 10 && skDecoded["sls"] == 0 && skDecoded["ss"] == 4 && skDecoded["bh"] == 0);
+        }
+
+        // -4/-5/-7/-501 (sign-extended and 32-bit zero-extended) still return kIOReturnNotFound.
+        for (uint64_t missingBag : {static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                                    static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                                    static_cast<uint64_t>(static_cast<int64_t>(-7)),
+                                    static_cast<uint64_t>(static_cast<int64_t>(-501)),
+                                    static_cast<uint64_t>(static_cast<uint32_t>(-501))}) {
+            IOExternalMethodArguments nf{&missingBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(sel, &nf) == kIOReturnNotFound);
+        }
+
+        // Illegal upper 32 bits for -6 must be rejected by normHandle().
+        for (uint64_t badHigh : {0x00000001fffffffaULL, 0x12345678fffffffaULL, 0xffffffff00000000ULL}) {
+            IOExternalMethodArguments bh{&badHigh, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(sel, &bh) == kAksError);
+        }
 
         IOExternalMethodArguments uState{&userBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &uState) == kAksError);
     }
 
-    // Missing or all-zero unique-chip-id refuses key derivation with kAksError.
+    // Missing or all-zero unique-chip-id refuses key derivation with kAksError,
+    // while sel 31 gracefully degrades to the 7 integer entries (73 bytes).
+    gHasChosen = false;
+    {
+        uint64_t sysKeychain = static_cast<uint64_t>(static_cast<int64_t>(-6));
+        IOExternalMethodArguments cfg{&sysKeychain, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(31, &cfg) == kIOReturnSuccess && cfg.structureOutputSize == 73);
+        std::map<std::string, int64_t> ints;
+        std::map<std::string, std::string> octs;
+        std::vector<std::string> order;
+        assert(decodeDerDict(stateBuf, cfg.structureOutputSize, ints, &octs, &order));
+        assert(ints.size() == 7 && octs.empty());
+        assert(order == (std::vector<std::string>{"etp", "epp", "mua", "cf", "bd", "gp", "cpg"}));
+        assert(ints["etp"] == 172800 && ints["epp"] == 604800 && ints["mua"] == 10 &&
+               ints["cf"] == 1 && ints["bd"] == 5 && ints["gp"] == 0 && ints["cpg"] == 0);
+    }
+    gHasChosen = true;
     gChosenChipId.data.assign(8, 0);
     uint64_t wrapIn[2] = {0, 7}, wrapOut = 0;
     uint8_t plain40[40], blob[64]{}, back[64]{};
@@ -216,6 +279,12 @@ int main()
     {
         IOExternalMethodArguments w{wrapIn, 2, &wrapOut, 1, blob, sizeof(blob), nullptr, 0, plain40, sizeof(plain40)};
         assert(secd->externalMethod(10, &w) == kAksError);
+        IOExternalMethodArguments cfg{&devBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+        assert(secd->externalMethod(31, &cfg) == kIOReturnSuccess && cfg.structureOutputSize == 73);
+        std::map<std::string, int64_t> ints;
+        std::map<std::string, std::string> octs;
+        assert(decodeDerDict(stateBuf, cfg.structureOutputSize, ints, &octs));
+        assert(ints.size() == 7 && octs.empty() && ints["gp"] == 0 && ints["cpg"] == 0);
     }
 
     // Upstream 58e5461 system-bag compatibility + identity binding + tamper rejection.
@@ -250,6 +319,96 @@ int main()
         uint64_t genOut = 9;
         IOExternalMethodArguments genArgs{wrapIn, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kIOReturnSuccess && genOut == 0);
+
+        // sel 31 (aks_get_configuration): 0, -3, -6 (sign/zero-ext), and no-scalar all return exact 127-byte DER SET.
+        const std::vector<std::string> kConfigOrder{"etp", "epp", "guuid", "mua", "cf", "bd", "uuuid", "gp", "cpg"};
+        for (uint64_t cfgBag : {uint64_t(0),
+                                static_cast<uint64_t>(static_cast<int64_t>(-3)),
+                                static_cast<uint64_t>(static_cast<uint32_t>(-3)),
+                                static_cast<uint64_t>(static_cast<int64_t>(-6)),
+                                static_cast<uint64_t>(static_cast<uint32_t>(-6))}) {
+            IOExternalMethodArguments cfg{&cfgBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(31, &cfg) == kIOReturnSuccess && cfg.structureOutputSize == 127);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::string> octs;
+            std::vector<std::string> order;
+            assert(decodeDerDict(stateBuf, cfg.structureOutputSize, ints, &octs, &order));
+            assert(order == kConfigOrder && ints.size() == 7 && octs.size() == 2);
+            assert(ints["etp"] == 172800 && ints["epp"] == 604800 && ints["mua"] == 10 &&
+                   ints["cf"] == 1 && ints["bd"] == 5 && ints["gp"] == 0 && ints["cpg"] == 0);
+            assert(octs["guuid"] == kExpectedGuuid && octs["uuuid"] == hex(uuid, 16));
+        }
+        {
+            IOExternalMethodArguments cfgNone{nullptr, 0, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(31, &cfgNone) == kIOReturnSuccess && cfgNone.structureOutputSize == 127);
+            std::map<std::string, int64_t> ints;
+            std::map<std::string, std::string> octs;
+            assert(decodeDerDict(stateBuf, cfgNone.structureOutputSize, ints, &octs));
+            assert(ints.size() == 7 && octs.size() == 2 && octs["uuuid"] == hex(uuid, 16));
+
+            // 0x8000-byte OOL descriptor (spans 8 x 4 KiB pages on muyu): prepare/complete balanced and wireCount == 0.
+            IOMemoryDescriptor cfgDesc;
+            assert(cfgDesc.length == 0x8000);
+            IOExternalMethodArguments cfgD{&devBag, 1, nullptr, 0, nullptr, 0, &cfgDesc, 0};
+            assert(secd->externalMethod(31, &cfgD) == kIOReturnSuccess && cfgD.structureOutputDescriptorSize == 127);
+            assert(cfgDesc.prepared == 1 && cfgDesc.completed == 1 && cfgDesc.wireCount == 0);
+            std::map<std::string, int64_t> dInts;
+            std::map<std::string, std::string> dOcts;
+            assert(decodeDerDict(cfgDesc.bytes, cfgD.structureOutputDescriptorSize, dInts, &dOcts));
+            assert(dInts.size() == 7 && dOcts["guuid"] == kExpectedGuuid && dOcts["uuuid"] == hex(uuid, 16));
+
+            // prepare() failure and short writeBytes() return kIOReturnVMError without leaking a wire.
+            IOMemoryDescriptor prepFail;
+            prepFail.prepareResult = kIOReturnVMError;
+            IOExternalMethodArguments cfgPF{&devBag, 1, nullptr, 0, nullptr, 0, &prepFail, 0};
+            assert(secd->externalMethod(31, &cfgPF) == kIOReturnVMError);
+            assert(prepFail.prepared == 0 && prepFail.completed == 0 && prepFail.wireCount == 0);
+            assert(cfgPF.structureOutputDescriptorSize == 0);
+
+            IOMemoryDescriptor shortWr;
+            shortWr.maxWrite = 16;
+            IOExternalMethodArguments cfgSW{&devBag, 1, nullptr, 0, nullptr, 0, &shortWr, 0};
+            assert(secd->externalMethod(31, &cfgSW) == kIOReturnVMError);
+            assert(shortWr.prepared == 1 && shortWr.completed == 1 && shortWr.wireCount == 0);
+            assert(cfgSW.structureOutputDescriptorSize == 0);
+
+            // Short descriptor returns kIOReturnNoSpace before prepare().
+            IOMemoryDescriptor tinyDesc;
+            tinyDesc.length = 32;
+            IOExternalMethodArguments cfgTiny{&devBag, 1, nullptr, 0, nullptr, 0, &tinyDesc, 0};
+            assert(secd->externalMethod(31, &cfgTiny) == kIOReturnNoSpace);
+            assert(tinyDesc.prepared == 0 && tinyDesc.completed == 0 && tinyDesc.wireCount == 0);
+
+            // Negative handle checks on sel 31.
+            for (uint64_t missingBag : {static_cast<uint64_t>(static_cast<int64_t>(-4)),
+                                        static_cast<uint64_t>(static_cast<int64_t>(-5)),
+                                        static_cast<uint64_t>(static_cast<int64_t>(-7)),
+                                        static_cast<uint64_t>(static_cast<int64_t>(-501)),
+                                        static_cast<uint64_t>(static_cast<uint32_t>(-501))}) {
+                IOExternalMethodArguments nf{&missingBag, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+                assert(secd->externalMethod(31, &nf) == kIOReturnNotFound);
+            }
+            for (uint64_t badHandle : {static_cast<uint64_t>(static_cast<int64_t>(-2)),
+                                       static_cast<uint64_t>(static_cast<int64_t>(-1)),
+                                       uint64_t(1),
+                                       0x00000001fffffffaULL,
+                                       0x12345678fffffffaULL,
+                                       0xffffffff00000000ULL}) {
+                IOExternalMethodArguments bh{&badHandle, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+                assert(secd->externalMethod(31, &bh) == kAksError);
+            }
+
+            // Parameter errors and small in-band output buffer on sel 31.
+            uint64_t twoIn[2] = {0, 0}, outScalar = 0;
+            IOExternalMethodArguments cfgTwo{twoIn, 2, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(31, &cfgTwo) == kIOReturnBadArgument);
+            IOExternalMethodArguments cfgNull{nullptr, 1, nullptr, 0, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(31, &cfgNull) == kIOReturnBadArgument);
+            IOExternalMethodArguments cfgOutSc{&devBag, 1, &outScalar, 1, stateBuf, sizeof(stateBuf)};
+            assert(secd->externalMethod(31, &cfgOutSc) == kIOReturnBadArgument);
+            IOExternalMethodArguments cfgSmall{&devBag, 1, nullptr, 0, stateBuf, 32};
+            assert(secd->externalMethod(31, &cfgSmall) == kIOReturnNoSpace);
+        }
     }
 
     // Round-trip boundary lengths (1, 33, 256) and reject user bags & unsupported selectors for root secd.
@@ -263,8 +422,8 @@ int main()
         assert(secd->externalMethod(11, &u) == kIOReturnSuccess && u.structureOutputSize == n);
         assert(std::memcmp(recovered, large, n) == 0);
     }
-    for (int64_t badBag : {int64_t(-2), int64_t(-501), int64_t(1)}) {
-        uint64_t userWrap[2] = {static_cast<uint64_t>(badBag), 7}, genOut = 0;
+    for (int64_t badBag : {int64_t(-2), int64_t(-6), int64_t(-501), int64_t(1)}) {
+        uint64_t userWrap[2] = {static_cast<uint64_t>(badBag), 7}, genOut = 0, sysOut2 = 0, lockOut2 = 0;
         IOExternalMethodArguments w{userWrap, 2, &wrapOut, 1, wrapped, sizeof(wrapped), nullptr, 0, plain40, sizeof(plain40)};
         assert(secd->externalMethod(10, &w) == kAksError);
         IOExternalMethodArguments u{userWrap, 2, nullptr, 0, back, sizeof(back), nullptr, 0, blob, 48};
@@ -273,8 +432,14 @@ int main()
         assert(secd->externalMethod(23, &idArgs) == kAksError);
         IOExternalMethodArguments genArgs{userWrap, 2, &genOut, 1};
         assert(secd->externalMethod(40, &genArgs) == kAksError);
+        IOExternalMethodArguments sysArgs{&userWrap[0], 1, &sysOut2, 1};
+        assert(secd->externalMethod(14, &sysArgs) == kAksError);
+        IOExternalMethodArguments cfArgs{&userWrap[0], 1};
+        assert(secd->externalMethod(160, &cfArgs) == kAksError);
+        IOExternalMethodArguments lkArgs{&userWrap[0], 1, &lockOut2, 1};
+        assert(secd->externalMethod(7, &lkArgs) == kAksError);
     }
-    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 31u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
+    for (uint32_t sel : {1u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 74u, 78u, 142u, 1000u}) {
         IOExternalMethodArguments x{wrapIn, 2, &wrapOut, 1, stateBuf, sizeof(stateBuf)};
         assert(secd->externalMethod(sel, &x) == kAksError);
     }
@@ -492,7 +657,7 @@ int main()
         uint64_t loadedH = 0;
         IOExternalMethodArguments loadArgs{nullptr, 0, &loadedH, 1, nullptr, 0, nullptr, 0, nullptr, 0, &inDesc, static_cast<uint32_t>(userKbLen)};
         assert(aksd2->externalMethod(6, &loadArgs) == kIOReturnSuccess && loadedH == 1);
-        assert(inDesc.prepared == 1 && inDesc.completed == 1);
+        assert(inDesc.prepared == 1 && inDesc.completed == 1 && inDesc.wireCount == 0);
 
         uint64_t setIn[4] = {loadedH, 501, 0, 0};
         IOExternalMethodArguments ss{setIn, 4};

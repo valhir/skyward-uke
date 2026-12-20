@@ -31,13 +31,13 @@
 namespace erhai_aks {
 constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;
 constexpr uint32_t kSelLockState = 7, kSelWrapKey = 10, kSelUnwrapKey = 11, kSelUnlockBag = 12, kSelLockBag = 13;
-constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelExtendedDeviceState = 35;
-constexpr uint32_t kSelGeneration = 40, kSelCacheFlow = 160;
+constexpr uint32_t kSelGetSystem = 14, kSelDeviceState = 17, kSelBagUuid = 23, kSelGetConfiguration = 31;
+constexpr uint32_t kSelExtendedDeviceState = 35, kSelGeneration = 40, kSelCacheFlow = 160;
 
 constexpr size_t kMinChipIdBytes = 8, kTagBytes = 8, kMaxKeyBytes = 256, kUserBlobBytes = 24;
 constexpr uint64_t kSystemHandle = 0, kLockedState = 1, kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4, kUnlockedState = 0, kMinUserUid = 500;
-constexpr int32_t kStagingHandle = 1, kSessionHandle = -2;
+constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kSystemKeychainHandle = -6;
 constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
 constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIOReturnNotFound -> MobileKeyBag -8
 
@@ -99,6 +99,13 @@ bool isSystemBag(uint64_t raw)
 {
     int32_t h = 0;
     return normHandle(raw, h) && (h == 0 || h == -3);
+}
+
+// AKSHandle.systemKeychain (-6): read-only state/config only (must not enter isSystemBag crypto/UUID/flow paths).
+bool isSystemKeychainBag(uint64_t raw)
+{
+    int32_t h = 0;
+    return normHandle(raw, h) && h == kSystemKeychainHandle;
 }
 
 size_t readUniqueChipId(uint8_t *out, size_t capacity)
@@ -594,33 +601,88 @@ size_t derIntegerContent(int64_t v, uint8_t out[9])
     return n;
 }
 
+size_t intEntrySize(const char *key, int64_t value)
+{
+    uint8_t c[9];
+    return 2 + (2 + strlen(key)) + (2 + derIntegerContent(value, c));
+}
+
+size_t octetEntrySize(const char *key, size_t valLen)
+{
+    return 2 + (2 + strlen(key)) + (2 + valLen);
+}
+
+void putIntEntry(DerWriter &w, const char *key, int64_t value)
+{
+    uint8_t c[9];
+    size_t kl = strlen(key), il = derIntegerContent(value, c);
+    w.put(0x30);
+    w.len((2 + kl) + (2 + il));
+    w.put(0x0c);
+    w.put(static_cast<uint8_t>(kl));
+    for (size_t i = 0; i < kl; ++i)
+        w.put(static_cast<uint8_t>(key[i]));
+    w.put(0x02);
+    w.put(static_cast<uint8_t>(il));
+    for (size_t i = 0; i < il; ++i)
+        w.put(c[i]);
+}
+
+void putOctetEntry(DerWriter &w, const char *key, const uint8_t *val, size_t valLen)
+{
+    size_t kl = strlen(key);
+    w.put(0x30);
+    w.len((2 + kl) + (2 + valLen));
+    w.put(0x0c);
+    w.put(static_cast<uint8_t>(kl));
+    for (size_t i = 0; i < kl; ++i)
+        w.put(static_cast<uint8_t>(key[i]));
+    w.put(0x04);
+    w.put(static_cast<uint8_t>(valLen));
+    for (size_t i = 0; i < valLen; ++i)
+        w.put(val[i]);
+}
+
 size_t encodeDeviceState(uint8_t *out, size_t capacity, int64_t sls, int64_t bh)
 {
     struct Entry { const char *key; int64_t value; };
     const Entry entries[] = {{"ss", kStateFlags}, {"sls", sls}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
                              {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", bh}};
     size_t total = 0;
-    for (const Entry &e : entries) {
-        uint8_t c[9];
-        total += 2 + (2 + strlen(e.key)) + (2 + derIntegerContent(e.value, c));
-    }
+    for (const Entry &e : entries)
+        total += intEntrySize(e.key, e.value);
     DerWriter w{out, capacity};
     w.put(0x31);
     w.len(total);
-    for (const Entry &e : entries) {
-        uint8_t c[9];
-        size_t kl = strlen(e.key), il = derIntegerContent(e.value, c);
-        w.put(0x30);
-        w.len((2 + kl) + (2 + il));
-        w.put(0x0c);
-        w.put(static_cast<uint8_t>(kl));
-        for (size_t i = 0; i < kl; ++i)
-            w.put(static_cast<uint8_t>(e.key[i]));
-        w.put(0x02);
-        w.put(static_cast<uint8_t>(il));
-        for (size_t i = 0; i < il; ++i)
-            w.put(c[i]);
-    }
+    for (const Entry &e : entries)
+        putIntEntry(w, e.key, e.value);
+    return w.ok ? w.n : 0;
+}
+
+// DER SET of SEQUENCE{UTF8String, INTEGER|OCTET STRING} for aks_get_configuration (selector 31).
+size_t encodeConfig(uint8_t *out, size_t capacity, const uint8_t *groupUuid, const uint8_t *userUuid)
+{
+    size_t total = intEntrySize("etp", 172800) + intEntrySize("epp", 604800) +
+                   intEntrySize("mua", 10) + intEntrySize("cf", 1) + intEntrySize("bd", 5) +
+                   intEntrySize("gp", 0) + intEntrySize("cpg", 0);
+    if (groupUuid)
+        total += octetEntrySize("guuid", 16);
+    if (userUuid)
+        total += octetEntrySize("uuuid", 16);
+    DerWriter w{out, capacity};
+    w.put(0x31);
+    w.len(total);
+    putIntEntry(w, "etp", 172800);
+    putIntEntry(w, "epp", 604800);
+    if (groupUuid)
+        putOctetEntry(w, "guuid", groupUuid, 16);
+    putIntEntry(w, "mua", 10);
+    putIntEntry(w, "cf", 1);
+    putIntEntry(w, "bd", 5);
+    if (userUuid)
+        putOctetEntry(w, "uuuid", userUuid, 16);
+    putIntEntry(w, "gp", 0);
+    putIntEntry(w, "cpg", 0);
     return w.ok ? w.n : 0;
 }
 
@@ -961,7 +1023,7 @@ public:
             if (args->scalarInputCount == 1) {
                 if (!args->scalarInput)
                     return kAksError;
-                if (!isSystemBag(args->scalarInput[0])) {
+                if (!isSystemBag(args->scalarInput[0]) && !isSystemKeychainBag(args->scalarInput[0])) {
                     uint32_t uid = 0;
                     int32_t canon = 0;
                     bool unlocked = false;
@@ -982,6 +1044,43 @@ public:
             return hasCap(kCapKeys) ? unwrapKey(args) : kIOReturnNotPermitted;
         case kSelBagUuid:
             return bagUuid(args);
+        case kSelGetConfiguration: {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0 ||
+                (args->scalarInputCount == 1 && !args->scalarInput))
+                return kIOReturnBadArgument;
+            if (args->scalarInputCount == 1 &&
+                !isSystemBag(args->scalarInput[0]) &&
+                !isSystemKeychainBag(args->scalarInput[0])) {
+                int32_t h = 0;
+                if (!normHandle(args->scalarInput[0], h))
+                    return kAksError;
+                return h < -3 ? kAksNotFound : kAksError;
+            }
+            uint8_t key[SHA256_DIGEST_LENGTH], guuid[SHA256_DIGEST_LENGTH]{}, uuuid[SHA256_DIGEST_LENGTH]{};
+            const uint8_t *gp = nullptr, *up = nullptr;
+            if (deviceKey(key)) {
+                const uint8_t gl = 'G', ul = 'U';
+                SHA256_CTX ctx;
+                SHA256_Init(&ctx);
+                SHA256_Update(&ctx, key, sizeof(key));
+                SHA256_Update(&ctx, &gl, 1);
+                SHA256_Final(guuid, &ctx);
+                SHA256_Init(&ctx);
+                SHA256_Update(&ctx, key, sizeof(key));
+                SHA256_Update(&ctx, &ul, 1);
+                SHA256_Final(uuuid, &ctx);
+                wipe(key, sizeof(key));
+                gp = guuid;
+                up = uuuid;
+            }
+            uint8_t der[192];
+            size_t n = encodeConfig(der, sizeof(der), gp, up);
+            if (gp) {
+                wipe(guuid, sizeof(guuid));
+                wipe(uuuid, sizeof(uuuid));
+            }
+            return n ? writeOutput(args, der, n) : kIOReturnNoSpace;
+        }
         case kSelGeneration: {
             if (args->scalarInputCount != 2 || !args->scalarInput || !args->scalarOutput || args->scalarOutputCount != 1)
                 return kIOReturnBadArgument;

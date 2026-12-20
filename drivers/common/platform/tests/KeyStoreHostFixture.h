@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -98,22 +99,42 @@ class OSDictionary : public OSObject {};
 
 class IOMemoryDescriptor : public OSObject {
 public:
-    uint8_t bytes[512]{};
+    uint8_t bytes[0x8000]{};
     size_t length = sizeof(bytes);
+    int wireCount = 0;
     unsigned prepared = 0, completed = 0;
     IOReturn prepareResult = kIOReturnSuccess;
+    size_t maxWrite = sizeof(bytes);
     size_t getLength() const { return length; }
-    IOReturn prepare() { ++prepared; return prepareResult; }
-    IOReturn complete() { ++completed; return kIOReturnSuccess; }
+    IOReturn prepare()
+    {
+        if (prepareResult != kIOReturnSuccess)
+            return prepareResult;
+        ++wireCount;
+        ++prepared;
+        return kIOReturnSuccess;
+    }
+    IOReturn complete()
+    {
+        assert(wireCount > 0);
+        --wireCount;
+        ++completed;
+        return kIOReturnSuccess;
+    }
     IOByteCount readBytes(size_t offset, void *dst, size_t n) const
     {
+        assert(wireCount > 0);
+        assert(offset <= length && n <= length - offset && offset + n <= sizeof(bytes));
         std::memcpy(dst, bytes + offset, n);
         return n;
     }
     IOByteCount writeBytes(size_t offset, const void *src, size_t n)
     {
-        std::memcpy(bytes + offset, src, n);
-        return n;
+        assert(wireCount > 0);
+        assert(offset <= length && n <= length - offset && offset + n <= sizeof(bytes));
+        size_t take = n < maxWrite ? n : maxWrite;
+        std::memcpy(bytes + offset, src, take);
+        return take;
     }
 };
 
