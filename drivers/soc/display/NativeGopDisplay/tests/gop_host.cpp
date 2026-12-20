@@ -160,6 +160,15 @@ static void testPixels()
 // native-gop-display-flip-lossless: which layout a flip offers PianoDpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
 static void testFlipLayout()
 {
+  CHECK(cpuReadableBaseLayout(kFormatBGRA, 1, false));
+  CHECK(cpuReadableBaseLayout(kFormatBGRALossless, 1, false));
+  CHECK(!cpuReadableBaseLayout(kFormatBGRALossless, 2, false));
+  CHECK(!cpuReadableBaseLayout(kFormatBGRA, 1, true));
+  CHECK(!cpuReadableBaseLayout(kFormatBGRALossless, 2, true));
+  CHECK(cpuComposeBaseSafe(false, true, true));
+  CHECK(!cpuComposeBaseSafe(true, true, false));
+  CHECK(!cpuComposeBaseSafe(true, false, true));
+  CHECK(cpuComposeBaseSafe(true, false, false));
   // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
   FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);

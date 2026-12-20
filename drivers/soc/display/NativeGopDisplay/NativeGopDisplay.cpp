@@ -3367,6 +3367,18 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     Job composeJob = job;
     if (!base && composeBase && flipScaled)
         composeJob.geometry = flipGeometry;
+    const bool requestUbwc = !*flipped && (request.flags & kPianoDpuFlipFlagUbwc4);
+    const bool flippedSurfaceUbwc = composeBase && composeBase == fFlippedSurface && fFlippedUbwc;
+    if (!*flipped && plan.count &&
+        !gopcompose::cpuComposeBaseSafe(composeBase != nullptr, requestUbwc, flippedSurfaceUbwc)) {
+        static unsigned unsafeComposeSkips;
+        if (unsafeComposeSkips++ < 8 || unsafeComposeSkips % 100 == 0)
+            GOPLOG("CPU composition skipped: base may be UBWC compressed (format %#x planes %u companion/reuse=%u flags=%#x); no CPU read or write was attempted\n",
+                   ioSurfacePixelFormat(composeBase), ioSurfacePlaneCount(composeBase),
+                   composeBase == fFlippedSurface && fFlippedUbwc, request.flags);
+        gopcompose::abortedJob(fPanel, plan, onPanel);
+        return;
+    }
     if (!*flipped && plan.count && compose(plan, composeJob, composeBase, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
         fRefreshAborts++;
         gopcompose::abortedJob(fPanel, plan, onPanel);
@@ -4177,8 +4189,12 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
     }
     // '&BGA' (gopcompose::kFormatBGRALossless) is read as BGRA from its one plane, for a frame and for the cursor.
     const bool lossless = format == gopcompose::kFormatBGRALossless;
+    const uint32_t planes = ioSurfacePlaneCount(surface);
+    const bool ubwcSuspect = base && ((lossless && planes != 1) ||
+                                     (surface == fFlippedSurface && fFlippedUbwc));
     const uint32_t readFormat = lossless ? gopcompose::kFormatBGRA : format;
-    bool usable = lossless || (base ? gopcompose::baseFormat(format) : format == gopcompose::kFormatBGRA);
+    bool usable = base ? gopcompose::cpuReadableBaseLayout(format, planes, ubwcSuspect)
+                       : (lossless || format == gopcompose::kFormatBGRA);
     const bool tenBitPlane = (format == gopcompose::kFormatB3A8 || format == gopcompose::kFormatW30R ||
                               format == gopcompose::kFormatL10R || format == gopcompose::kFormatR10K);
     if (usable && (tenBitPlane || lossless)) {
@@ -4199,8 +4215,9 @@ bool NativeGopDisplay::openSource(IOSurface *surface, gopcompose::RowSource *sou
         !gopcompose::surfaceRowsFit(memory->getLength(), offset, rowBytes, width * pixelBytes, height)) {
         static unsigned refused;
         if (refused++ < 8)
-            GOPLOG("%s surface %llux%llu format %#x row %llu offset %llu (memory %llu bytes) is not read\n", base ? "a frame" : "a cursor",
-                  width, height, format, rowBytes, offset, memory ? static_cast<uint64_t>(memory->getLength()) : 0ull);
+            GOPLOG("%s surface %llux%llu format %#x planes %u row %llu offset %llu (memory %llu bytes, layout=%s flip-ubwc=%u companion=%u) is not read\n", base ? "a frame" : "a cursor",
+                  width, height, format, planes, rowBytes, offset, memory ? static_cast<uint64_t>(memory->getLength()) : 0ull,
+                  ubwcSuspect ? "compressed-or-companion" : "unsupported", fFlipUbwc, ubwcSuspect);
         return false;
     }
     bool cached = false;

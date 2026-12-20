@@ -911,6 +911,19 @@ inline UnfinishedBootBack unfinishedBootBack(const PanelState &panel, bool refre
   return out;
 }
 
+// CPU composition may read only a known linear layout. An UBWC IOSurface or its companion-backed alias
+// contains compressed blocks and metadata, even when the exposed pixel format says BGRA.
+inline bool cpuReadableBaseLayout(uint32_t format, uint32_t planes, bool ubwcCompanion)
+{
+  if (ubwcCompanion) return false;
+  if (format == kFormatBGRALossless) return planes == 1;
+  return baseFormat(format);
+}
+inline bool cpuComposeBaseSafe(bool hasBase, bool requestUbwc, bool flippedSurfaceUbwc)
+{
+  return !hasBase || (!requestUbwc && !flippedSurfaceUbwc);
+}
+
 // ------------------------------------------------------------------------------------------------------- the work loop's side
 // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.
 struct Pipeline {
