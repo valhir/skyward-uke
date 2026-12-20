@@ -18,7 +18,10 @@
 #include "WindowSize.h"
 
 #define WINDOW_SIZE  SIZE_256MB
-#define BLOCK_SIZE   SIZE_2MB
+// Align the physical kernel load base to 32 MiB (ARM_TT_L2_SIZE for 16 KiB pages,
+// a multiple of 2 MiB for 4 KiB pages) so TTBR1 L2 block mappings match gVirtBase.
+#define BLOCK_SIZE   SIZE_32MB
+STATIC_ASSERT (BLOCK_SIZE == DARWINBOOT_BLOCK_SIZE, "BLOCK_SIZE must match WindowSize.h");
 // The largest kernel file read: the default window. A macOS kernel collection is about 137 MiB; the window check
 // below still bounds the kernel with everything placed after it.
 #define KERNEL_LIMIT SIZE_256MB
@@ -520,13 +523,16 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
   if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
   Status = EFI_OUT_OF_RESOURCES;
   for (Offset = 0; Offset + Stride <= Size; Offset += Stride) {
+    unsigned long long AlignedCandidate;
     Descriptor = (EFI_MEMORY_DESCRIPTOR *)((UINT8 *)Map + Offset);
-    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0)) { continue; }
+    if ((Descriptor->Type != EfiConventionalMemory) || (Descriptor->NumberOfPages == 0) ||
+        (Descriptor->NumberOfPages > (MAX_UINT64 - Descriptor->PhysicalStart) / EFI_PAGE_SIZE)) { continue; }
     End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
                   Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
     RunBytes = End - Descriptor->PhysicalStart;
     if (RunBytes > BestBytes) { BestBytes = RunBytes; BestStart = Descriptor->PhysicalStart; }
-    Candidate = ALIGN_VALUE (Descriptor->PhysicalStart, BLOCK_SIZE) + (Kernel->Base & (BLOCK_SIZE - 1));
+    if (!DarwinAlignLoadBase (Descriptor->PhysicalStart, Kernel->Base, BLOCK_SIZE, &AlignedCandidate)) { continue; }
+    Candidate = AlignedCandidate;
     if ((Candidate < Descriptor->PhysicalStart) || (End < Candidate) || (End - Candidate < WindowSize)) { continue; }
     Status = gBS->AllocatePages (AllocateAddress, EfiLoaderCode, EFI_SIZE_TO_PAGES (WindowSize), &Candidate);
     if (!EFI_ERROR (Status)) { *Address = Candidate; break; }
@@ -602,6 +608,7 @@ Boot (
   UINTN                           Attempt;
   CHAR8                           CommandLine[1024];
   UINT64                          Video[6];
+  DARWIN_WINDOW_LAYOUT            Layout;
 
   (VOID)This;
   if ((Request == NULL) || (Request->Volume == NULL) || (Request->KernelPath == NULL)) { return EFI_INVALID_PARAMETER; }
@@ -724,19 +731,33 @@ Boot (
   if (EFI_ERROR (Status)) { goto Fail; }
   Status = AllocateWindow (&Kernel, WindowSize, &Address);
   if (EFI_ERROR (Status)) { goto Fail; }
-  ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
-  TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
-  RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
-  TrustCacheAddress = RamdiskAddress + RamdiskBytes;
-  AddonAddress = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB);
-  PolicyAddress = ALIGN_VALUE (AddonAddress + AddonSize, SIZE_16KB);
-  Used = ALIGN_VALUE (PolicyAddress + PolicySize, SIZE_16KB) - Address;
-  if (Used > WindowSize - BLOCK_SIZE) {
-    Print (L"DARWINBOOT: used %lu window %lu kernel %lu ramdisk %lu\n", (UINT64)Used, (UINT64)WindowSize, (UINT64)(Kernel.End - Kernel.Base), (UINT64)RamdiskBytes);
+  if (!DarwinComputeWindowLayout (
+         Address,
+         Kernel.End - Kernel.Base,
+         TreeSize,
+         KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize,
+         TrustCacheSize,
+         AddonSize,
+         PolicySize,
+         WindowSize,
+         BLOCK_SIZE,
+         &Layout)) {
+    Print (L"DARWINBOOT: used %lu window %lu block %lu kernel %lu tree %lu ramdisk %lu trust %lu addon %lu policy %lu\n",
+           (UINT64)Layout.Used, (UINT64)WindowSize, (UINT64)BLOCK_SIZE,
+           (UINT64)(Kernel.End - Kernel.Base), (UINT64)TreeSize,
+           (UINT64)Layout.RamdiskBytes, (UINT64)TrustCacheSize,
+           (UINT64)AddonSize, (UINT64)PolicySize);
     Status = EFI_BAD_BUFFER_SIZE;
     goto Fail;
   }
+  ArgsAddress = Layout.ArgsAddress;
+  TreeAddress = Layout.TreeAddress;
+  RamdiskAddress = Layout.RamdiskAddress;
+  RamdiskBytes = (UINTN)Layout.RamdiskBytes;
+  TrustCacheAddress = Layout.TrustCacheAddress;
+  AddonAddress = Layout.AddonAddress;
+  PolicyAddress = Layout.PolicyAddress;
+  Used = Layout.Used;
   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
   for (Index = 0; Index < Kernel.Count; Index++) {
     CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
