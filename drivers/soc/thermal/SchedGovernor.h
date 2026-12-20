@@ -519,8 +519,9 @@ class Tracker {
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
-    if (!hasEligibleWork && !inputFloor && domain < kMaxDomains && bgSrbCapKhz[domain]) {
-      if (!cap || bgSrbCapKhz[domain] < cap) cap = bgSrbCapKhz[domain];
+    if (!hasEligibleWork && !inputFloor && domain < kMaxDomains) {
+      const uint32_t bgCap = __atomic_load_n(&bgSrbCapKhz[domain], __ATOMIC_ACQUIRE);
+      if (bgCap && (!cap || bgCap < cap)) cap = bgCap;
     }
     return effectiveTargetKhz(cap, peak, floorKhz);
   }

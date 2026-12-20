@@ -707,6 +707,85 @@ void testSm8635UnregisterDrainAndRestart(bool alreadyInside, bool skipIpi)
     CHECK(stale.util == governor::kUtilOne / 2 && stale.stamp == clockNow);
 }
 
+void testSm8635DiagnosticsAndDeferredSecondaryDomains()
+{
+    Sm8635EpssHarness hw(false);
+    // Simulate boot state where dom0 is enabled (en=0x3) while dom1/dom2 are disabled (en=0x2)
+    // prior to secondary CPU SMP bringup.
+    schedState.domains[1] = {};
+    schedState.ep[1] = {};
+    schedState.maxKhz[1] = 0;
+    schedState.sched[1].maxLevel = 0;
+    schedState.domains[2] = {};
+    schedState.ep[2] = {};
+    schedState.maxKhz[2] = 0;
+    schedState.sched[2].maxLevel = 0;
+    const bool bootSrb[3] = {false, false, false};
+    tracker.configureSm8635(bootSrb);
+
+    clockNow = 4000000;
+    governor::ThreadLoad worker{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data workerT{PERFCONTROL_CLASS_NONUI, &worker};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+
+    // Bad cpu id increments cswCpuIdBad; unready dom1/dom2 still increment cswSeen without committing.
+    installed.csw(CONTEXT_SWITCH, 99, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &workerT, nullptr, nullptr);
+    CHECK(schedState.cswCpuIdBad == 1u);
+    CHECK(schedState.cswSeen[1] == 1u && schedState.cswUpdates[1] == 0u);
+    CHECK(schedState.cswSeen[2] == 1u && schedState.cswUpdates[2] == 0u);
+
+    // Late SMP enable: dom1/dom2 populate with srb=1 and immediately accept csw + input boost + SRB bg cap.
+    auto enableDom = [&](unsigned d, const uint32_t *lvals, unsigned count) {
+        auto &dom = schedState.domains[d];
+        for (unsigned i = 0; i < count; ++i) {
+            dom.levels[i].key = i;
+            dom.levels[i].value = lvals[i];
+            dom.levels[i].khz = lvals[i] * 19200u;
+            dom.levels[i].latencyUs = 30u;
+        }
+        dom.canSet = true;
+        schedState.ep[d].regs = hw.regs[d];
+        schedState.ep[d].perfStateOffset = Sm8635EpssHarness::kPerfOff;
+        schedState.ep[d].slots = 1u;
+        schedState.ep[d].srb = true;
+        schedState.maxKhz[d] = dom.levels[count - 1u].khz;
+        schedState.curKhz[d] = dom.levels[0].khz;
+        schedState.sched[d].nextLevel = 0u;
+        schedState.sched[d].maxLevel = count - 1u;
+        schedState.sched[d].lastUpdate = 0u;
+        dom.count = uint8_t(count);
+        schedState.sched[d].upRateLimitAbs = governor::upRateLimitUs(dom);
+        schedState.sched[d].downRateLimitAbs = governor::downRateLimitUs(dom);
+        dom.count = 0;
+        __atomic_store_n(&dom.count, uint8_t(count), __ATOMIC_RELEASE);
+    };
+    enableDom(1, kDom1Lval, 20);
+    enableDom(2, kDom2Lval, 18);
+    __atomic_store_n(&tracker.bgSrbCapKhz[1], governor::kSm8635BgSrbCapKhz[1], __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.bgSrbCapKhz[2], governor::kSm8635BgSrbCapKhz[2], __ATOMIC_RELEASE);
+
+    clockNow += 10000;
+    // Clear the 4 ms grace window from the earlier NONUI run before testing background SRB cap.
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &workerT, &idleT, nullptr, nullptr);
+    clockNow += 5000;
+    governor::ThreadLoad bg1{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    governor::ThreadLoad bg2{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+    perfcontrol_thread_data bg1d{PERFCONTROL_CLASS_BACKGROUND, &bg1};
+    perfcontrol_thread_data bg2d{PERFCONTROL_CLASS_BACKGROUND, &bg2};
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &bg1d, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &bg2d, nullptr, nullptr);
+    CHECK(schedState.cswSeen[1] == 3u && schedState.cswUpdates[1] == 2u);
+    CHECK(schedState.cswSeen[2] == 3u && schedState.cswUpdates[2] == 2u);
+    CHECK(hw.perfSlot(1, 0) == 9u && hw.perfSlot(2, 0) == 6u);
+
+    clockNow += 1000;
+    boostInputNow();
+    CHECK(hw.perfSlot(1, 0) == 13u && hw.perfSlot(2, 0) == 12u);
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -726,6 +805,7 @@ int main()
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(false, false);
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, false);
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, true);
+    sm8635_callbacks::testSm8635DiagnosticsAndDeferredSecondaryDomains();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;

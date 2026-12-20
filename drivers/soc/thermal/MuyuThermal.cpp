@@ -90,6 +90,8 @@ static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
 static struct sysctl_oid gGovOid;
 static IOLock *gGovSwitchLock = nullptr;
+static IOService *gThermalService = nullptr;
+static IOMemoryMap *gEpssMaps[3] = {};
 
 using namespace muyu_thermal;
 #include "SchedulerCallbacks.inc"
@@ -493,11 +495,128 @@ static void snapshotCoreActivity(uint32_t out[8])
     }
 }
 
+static bool allEpssDomainsReady()
+{
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (!__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
+            !schedState.ep[d].ready())
+            return false;
+    }
+    return true;
+}
+
+static void refreshSm8635SrbCaps()
+{
+    const bool srb1 = schedState.ep[1].ready() && schedState.ep[1].srb;
+    const bool srb2 = schedState.ep[2].ready() && schedState.ep[2].srb;
+    __atomic_store_n(&tracker.bgSrbCapKhz[0], governor::kSm8635BgSrbCapKhz[0], __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.bgSrbCapKhz[1], srb1 ? governor::kSm8635BgSrbCapKhz[1] : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.bgSrbCapKhz[2], (srb1 || srb2) ? governor::kSm8635BgSrbCapKhz[2] : 0u, __ATOMIC_RELEASE);
+}
+
+static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssMaps[3])
+{
+    if (!epssMaps)
+        return;
+    bool newlyReady = false;
+    bool anyReady = false;
+    for (unsigned d = 0; d < 3u; ++d) {
+        if (__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) && schedState.ep[d].ready()) {
+            anyReady = true;
+            continue;
+        }
+        if (!epssMaps[d] || !schedState.fcLock[d])
+            continue;
+        auto *regs = reinterpret_cast<volatile uint32_t *>(epssMaps[d]->getVirtualAddress());
+        const uint32_t enable = regs[kRegEnable / 4];
+        if (!(enable & 1u))
+            continue;
+
+        governor::Domain parsed{};
+        unsigned count = 0;
+        uint32_t prevLval = 0;
+        for (unsigned i = 0; i < kMaxLut && i < governor::kMaxLevels; ++i) {
+            const uint32_t lval = regs[(kRegFreqLut / 4) + i] & 0xffu;
+            if (!lval || (count > 0 && lval == prevLval))
+                break;
+            prevLval = lval;
+            parsed.levels[count].key = count;
+            parsed.levels[count].value = lval;
+            parsed.levels[count].khz = lval * 19200u;
+            parsed.levels[count].latencyUs = 30u;
+            ++count;
+        }
+        if (count < 2u)
+            continue;
+
+        const uint32_t dcvsCtrl = regs[kRegDcvsCtrl / 4];
+        const uint32_t dbgSrb = regs[kRegDebugSrb / 4];
+        const bool perCore = (dcvsCtrl & 1u) != 0u;
+        const bool srb = (dbgSrb & 1u) != 0u;
+        uint32_t slotBefore[4] = {};
+        for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i)
+            slotBefore[i] = regs[(kRegPerfState / 4) + i] & 0xffu;
+        bool anyExtraVote = false;
+        for (unsigned i = 1u; i < kEpssCores[d] && i < 4u; ++i) {
+            if (slotBefore[i] > 0u && slotBefore[i] < count)
+                anyExtraVote = true;
+        }
+        const unsigned slots = (perCore || anyExtraVote) ? kEpssCores[d] : 1u;
+        parsed.canSet = true;
+        snprintf(parsed.name, sizeof(parsed.name), "%s", kEpssName[d]);
+
+        const unsigned initIdx = slotBefore[0] < count ? slotBefore[0] : 0u;
+        const uint32_t domLval = regs[kRegDomainState / 4] & 0xffu;
+        const uint32_t initKhz = domLval ? (domLval * 19200u) : parsed.levels[initIdx].khz;
+        parsed.count = uint8_t(count);
+        const uint32_t upRlUs = governor::upRateLimitUs(parsed);
+        const uint32_t downRlUs = governor::downRateLimitUs(parsed);
+        parsed.count = 0; // Publish count last with release ordering.
+
+        {
+            FcGuard guard(schedState.fcLock[d]);
+            if (__atomic_load_n(&schedState.domains[d].count, __ATOMIC_RELAXED) && schedState.ep[d].ready()) {
+                anyReady = true;
+                continue;
+            }
+            schedState.domains[d] = parsed;
+            schedState.ep[d].regs = regs;
+            schedState.ep[d].perfStateOffset = kRegPerfState;
+            schedState.ep[d].slots = slots;
+            schedState.ep[d].srb = srb;
+            schedState.maxKhz[d] = parsed.levels[count - 1u].khz;
+            __atomic_store_n(&schedState.curKhz[d], initKhz, __ATOMIC_RELEASE);
+            __atomic_store_n(&schedState.sched[d].nextLevel, initIdx, __ATOMIC_RELEASE);
+            __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(count - 1u), __ATOMIC_RELEASE);
+            __atomic_store_n(&schedState.sched[d].lastUpdate, 0ull, __ATOMIC_RELEASE);
+            nanoseconds_to_absolutetime(uint64_t(upRlUs) * 1000ULL, &schedState.sched[d].upRateLimitAbs);
+            nanoseconds_to_absolutetime(uint64_t(downRlUs) * 1000ULL, &schedState.sched[d].downRateLimitAbs);
+            __atomic_store_n(&schedState.domains[d].count, uint8_t(count), __ATOMIC_RELEASE);
+        }
+
+        anyReady = true;
+        newlyReady = true;
+        IOLog("MuyuThermal: EPSS dom%u (%s) lut=%u slots=%u srb=%u max=%ukHz up=%uus down=%uus\n",
+              d, kEpssName[d], count, slots, srb ? 1u : 0u,
+              schedState.maxKhz[d], upRlUs, downRlUs);
+    }
+    if (newlyReady) {
+        refreshSm8635SrbCaps();
+        __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
+        if (service)
+            service->setProperty("CpuFastSwitchReady", anyReady);
+    }
+}
+
 static void initEpssSchedState(IOService *service, IOMemoryMap *const epssMaps[3])
 {
     for (unsigned d = 0; d < 3u; ++d) {
         if (!schedState.fcLock[d])
             schedState.fcLock[d] = IOSimpleLockAlloc();
+        schedState.domains[d] = {};
+        schedState.ep[d] = {};
+        schedState.maxKhz[d] = 0;
+        schedState.sched[d] = {};
     }
     for (auto &cd : schedState.coreDomain)
         cd = -1;
@@ -511,93 +630,29 @@ static void initEpssSchedState(IOService *service, IOMemoryMap *const epssMaps[3
         }
     }
 
-    bool srbFlags[3] = {false, false, false};
-    bool anyReady = false;
-    for (unsigned d = 0; d < 3u; ++d) {
-        schedState.domains[d] = {};
-        schedState.ep[d] = {};
-        schedState.maxKhz[d] = 0;
-        if (!epssMaps[d] || !schedState.fcLock[d])
-            continue;
-        auto *regs = reinterpret_cast<volatile uint32_t *>(epssMaps[d]->getVirtualAddress());
-        const uint32_t enable = regs[kRegEnable / 4];
-        const uint32_t dcvsCtrl = regs[kRegDcvsCtrl / 4];
-        const uint32_t dbgSrb = regs[kRegDebugSrb / 4];
-        const bool perCore = (dcvsCtrl & 1u) != 0u;
-        srbFlags[d] = (dbgSrb & 1u) != 0u;
-
-        auto &dom = schedState.domains[d];
-        unsigned count = 0;
-        uint32_t prevLval = 0;
-        for (unsigned i = 0; i < kMaxLut && i < governor::kMaxLevels; ++i) {
-            const uint32_t lval = regs[(kRegFreqLut / 4) + i] & 0xffu;
-            if (!lval || (count > 0 && lval == prevLval))
-                break;
-            prevLval = lval;
-            dom.levels[count].key = count;
-            dom.levels[count].value = lval;
-            dom.levels[count].khz = lval * 19200u;
-            dom.levels[count].latencyUs = 30u;
-            ++count;
-        }
-        if (!(enable & 1u) || count < 2u)
-            continue;
-
-        uint32_t slotBefore[4] = {};
-        for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i)
-            slotBefore[i] = regs[(kRegPerfState / 4) + i] & 0xffu;
-        bool anyExtraVote = false;
-        for (unsigned i = 1u; i < kEpssCores[d] && i < 4u; ++i) {
-            if (slotBefore[i] > 0u && slotBefore[i] < count)
-                anyExtraVote = true;
-        }
-        const unsigned slots = (perCore || anyExtraVote) ? kEpssCores[d] : 1u;
-
-        dom.count = uint8_t(count);
-        dom.canSet = true;
-        snprintf(dom.name, sizeof(dom.name), "%s", kEpssName[d]);
-
-        schedState.ep[d].regs = regs;
-        schedState.ep[d].perfStateOffset = kRegPerfState;
-        schedState.ep[d].slots = slots;
-        schedState.ep[d].srb = srbFlags[d];
-        schedState.maxKhz[d] = dom.levels[count - 1u].khz;
-
-        const unsigned initIdx = slotBefore[0] < count ? slotBefore[0] : 0u;
-        const uint32_t domLval = regs[kRegDomainState / 4] & 0xffu;
-        const uint32_t initKhz = domLval ? (domLval * 19200u) : dom.levels[initIdx].khz;
-        __atomic_store_n(&schedState.curKhz[d], initKhz, __ATOMIC_RELEASE);
-        __atomic_store_n(&schedState.sched[d].nextLevel, initIdx, __ATOMIC_RELEASE);
-        __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(count - 1u), __ATOMIC_RELEASE);
-        const uint32_t upRlUs = governor::upRateLimitUs(dom);
-        const uint32_t downRlUs = governor::downRateLimitUs(dom);
-        nanoseconds_to_absolutetime(uint64_t(upRlUs) * 1000ULL, &schedState.sched[d].upRateLimitAbs);
-        nanoseconds_to_absolutetime(uint64_t(downRlUs) * 1000ULL, &schedState.sched[d].downRateLimitAbs);
-        anyReady = true;
-
-        IOLog("MuyuThermal: EPSS dom%u (%s) lut=%u slots=%u srb=%u max=%ukHz up=%uus down=%uus\n",
-              d, kEpssName[d], count, slots, srbFlags[d] ? 1u : 0u,
-              schedState.maxKhz[d], upRlUs, downRlUs);
-    }
-
     schedState.domainCount = 3u;
     tracker = {};
     nanoseconds_to_absolutetime(32ULL * NSEC_PER_MSEC, &tracker.halfLife);
     tracker.base = mach_absolute_time();
+    const bool srbFlags[3] = {false, false, false};
     tracker.configureSm8635(srbFlags);
     nanoseconds_to_absolutetime(uint64_t(governor::kInputBoostDurationMs) * NSEC_PER_MSEC,
                                 &schedState.inputBoostDurationAbs);
-    __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
-    service->setProperty("CpuFastSwitchReady", anyReady);
+    __atomic_store_n(&schedState.fastSwitchReady, 0u, __ATOMIC_RELEASE);
+    if (service)
+        service->setProperty("CpuFastSwitchReady", false);
+    probePendingEpssDomains(service, epssMaps);
 }
 
 static void resetSchedStateForEnable()
 {
+    probePendingEpssDomains(gThermalService, gEpssMaps);
     memset(tracker.cores, 0, sizeof(tracker.cores));
     __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
     tracker.base = mach_absolute_time();
     for (unsigned d = 0; d < SchedState::kMaxDomains; ++d) {
-        if (!schedState.domains[d].count || !schedState.ep[d].ready() || !schedState.fcLock[d])
+        if (!__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
+            !schedState.ep[d].ready() || !schedState.fcLock[d])
             continue;
         FcGuard guard(schedState.fcLock[d]);
         const volatile uint32_t *regs = schedState.ep[d].regs;
@@ -766,6 +821,7 @@ static void publish(IOService *svc, const Snapshot &s)
     number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
     number("CpuGovernor", uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
     svc->setProperty("CpuInputBoosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+    svc->setProperty("CpuCswCpuIdBad", __atomic_load_n(&schedState.cswCpuIdBad, __ATOMIC_RELAXED), 64);
     if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
     else svc->removeProperty("BatteryPercent");
     auto temperature = [svc](const char *key, int32_t value) {
@@ -801,6 +857,18 @@ static void publish(IOService *svc, const Snapshot &s)
         svc->setProperty(key, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
         snprintf(key, sizeof(key), "Cpu%uCswUpdates", d);
         svc->setProperty(key, __atomic_load_n(&schedState.cswUpdates[d], __ATOMIC_RELAXED), 64);
+        snprintf(key, sizeof(key), "Cpu%uCswSeen", d);
+        svc->setProperty(key, __atomic_load_n(&schedState.cswSeen[d], __ATOMIC_RELAXED), 64);
+        snprintf(key, sizeof(key), "Cpu%uDomCount", d);
+        number(key, uint32_t(__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE)));
+        snprintf(key, sizeof(key), "Cpu%uEpssReady", d);
+        svc->setProperty(key, schedState.ep[d].ready());
+        snprintf(key, sizeof(key), "Cpu%uNextLevel", d);
+        number(key, __atomic_load_n(&schedState.sched[d].nextLevel, __ATOMIC_RELAXED));
+        snprintf(key, sizeof(key), "Cpu%uMaxLevel", d);
+        number(key, __atomic_load_n(&schedState.sched[d].maxLevel, __ATOMIC_RELAXED));
+        snprintf(key, sizeof(key), "Cpu%uCommitFail", d);
+        svc->setProperty(key, __atomic_load_n(&schedState.commitFail[d], __ATOMIC_RELAXED), 64);
     }
 }
 
@@ -879,9 +947,18 @@ static void governorThread(void *context, wait_result_t)
     IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
 
     IOMemoryMap *epssMaps[3] = {};
-    for (unsigned d = 0; d < 3u; ++d)
+    for (unsigned d = 0; d < 3u; ++d) {
         epssMaps[d] = mapMmioWindow(kEpssBase[d], 0x1000u);
-    initEpssSchedState(service, epssMaps);
+        gEpssMaps[d] = epssMaps[d];
+    }
+    gThermalService = service;
+    if (IOLock *swLock = __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(swLock);
+        initEpssSchedState(service, epssMaps);
+        IOLockUnlock(swLock);
+    } else {
+        initEpssSchedState(service, epssMaps);
+    }
 
     IOMemoryMap *tsensMap0 = thermalEnabled ? mapMmioWindow(muyu_thermal::kTsens0Base, muyu_thermal::kTsensMapBytes) : nullptr;
     IOMemoryMap *tsensMap1 = thermalEnabled ? mapMmioWindow(muyu_thermal::kTsens1Base, muyu_thermal::kTsensMapBytes) : nullptr;
@@ -1164,6 +1241,15 @@ static void governorThread(void *context, wait_result_t)
         const bool at6 = !did6s && elapsedMs >= 6000 && !protection.fast;
         const bool at30 = !did30s && elapsedMs >= 30000 && !protection.fast;
         if (smp) pendingSmp = false;
+        if (!allEpssDomainsReady()) {
+            if (IOLock *swLock = __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE)) {
+                IOLockLock(swLock);
+                probePendingEpssDomains(service, epssMaps);
+                IOLockUnlock(swLock);
+            } else {
+                probePendingEpssDomains(service, epssMaps);
+            }
+        }
         muyu_thermal::CpuEpssTargets desired{};
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
             const uint32_t effPerf = (perfPct > 0u) ? perfPct : effBasePct;
@@ -1179,7 +1265,7 @@ static void governorThread(void *context, wait_result_t)
             const uint64_t nowAbs = mach_absolute_time();
             for (unsigned d = 0; d < 3u; ++d) {
                 const auto &dom = schedState.domains[d];
-                if (!dom.count || !schedState.ep[d].ready() || !schedState.fcLock[d])
+                if (!__atomic_load_n(&dom.count, __ATOMIC_ACQUIRE) || !schedState.ep[d].ready() || !schedState.fcLock[d])
                     continue;
                 const unsigned ceilingIdx = muyu_thermal::targetLutIndex(dom.count, ceilingTargets.pct[d]);
                 const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);

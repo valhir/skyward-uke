@@ -19,6 +19,9 @@ struct SchedState {
     IOSimpleLock *fcLock[kMaxDomains]{};
     uint64_t levelChanges[kMaxDomains]{};
     uint64_t cswUpdates[kMaxDomains]{};
+    uint64_t cswSeen[kMaxDomains]{};
+    uint64_t commitFail[kMaxDomains]{};
+    uint64_t cswCpuIdBad = 0;
     uint64_t inputBoostDurationAbs = 0;
     uint64_t inputBoosts = 0;
     uint32_t callbackState = 0;  // bit 0 admits callbacks, the upper bits count users
@@ -72,12 +75,19 @@ inline bool schedGovernorActive() {
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
-    const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
-    const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
+    const bool validDomain = d >= 0 && unsigned(d) < schedState.domainCount;
     const bool quantum = event == QUANTUM_EXPIRY;
+    if (!validDomain) {
+        __atomic_fetch_add(&schedState.cswCpuIdBad, 1u, __ATOMIC_RELAXED);
+    } else if (!quantum) {
+        __atomic_fetch_add(&schedState.cswSeen[d], 1u, __ATOMIC_RELAXED);
+    }
+    const uint32_t curKhz = validDomain ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
+    const uint32_t maxKhz = validDomain ? schedState.maxKhz[d] : 0;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
     if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible);
-    if (d < 0 || unsigned(d) >= schedState.domainCount || !schedState.domains[d].count ||
+    if (!validDomain || !__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
+        !schedState.fcLock[d] ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         !schedGovernorActive()) return;
     auto &ds = schedState.sched[d];
@@ -105,6 +115,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
         }
     };
     if (quantum) {
@@ -147,7 +159,7 @@ void boostInputNow() {
     __atomic_fetch_add(&schedState.inputBoosts, 1u, __ATOMIC_RELAXED);
     for (unsigned d = 0; d < schedState.domainCount && d < SchedState::kMaxDomains; ++d) {
         const auto &dom = schedState.domains[d];
-        if (!dom.count || !schedState.ep[d].ready() || !schedState.fcLock[d]) continue;
+        if (!__atomic_load_n(&dom.count, __ATOMIC_ACQUIRE) || !schedState.ep[d].ready() || !schedState.fcLock[d]) continue;
         auto &ds = schedState.sched[d];
         const unsigned target = ds.clampLevel(governor::slowestAtLeast(dom, tracker.inputBoostTarget(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
@@ -162,6 +174,8 @@ void boostInputNow() {
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
         }
     }
 }
