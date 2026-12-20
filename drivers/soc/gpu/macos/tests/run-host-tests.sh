@@ -67,3 +67,17 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   "$TMP/AdrenoHfiStartup.o" \
   -o "$TMP/muyu_hfi_startup_host"
 "$TMP/muyu_hfi_startup_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs_mem" -I "$GPU_DIR/drivers/Adreno740" \
+  "$TESTS_DIR/muyu_cache_mode_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoCpu.cpp" \
+  -o "$TMP/muyu_cache_mode_host"
+"$TMP/muyu_cache_mode_host"
+
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs_mem" -I "$GPU_DIR/drivers/Adreno740" \
+  "$TESTS_DIR/muyu_memory_reassert_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoMemory.cpp" \
+  -o "$TMP/muyu_memory_reassert_host"
+"$TMP/muyu_memory_reassert_host"

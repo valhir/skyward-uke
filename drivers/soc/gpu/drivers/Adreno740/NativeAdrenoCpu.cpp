@@ -337,7 +337,8 @@ IOReturn NativeAdrenoRestoreDefaultCacheMode(const NativeAdrenoPhysicalSpan *spa
             const ppnum_t pn=cpuPage(page);
             if(any && pn==last)continue;
             any=true;last=pn;
-            if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_USE_DEFAULT)
+            /* pmap_cache_attributes returns VM_WIMG_DEFAULT (0x2), never the VM_WIMG_USE_DEFAULT (0x80) setter flag. */
+            if((pmap_cache_attributes(pn)&VM_WIMG_MASK)!=VM_WIMG_DEFAULT)
                 pmap_set_cache_attributes(pn,VM_WIMG_USE_DEFAULT);
         }
     return kIOReturnSuccess;

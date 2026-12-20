@@ -154,6 +154,8 @@ failed:
 }
 /* uke: system write-combined BOs whose zero fill was written back and invalidated at allocation: [0] BOs, [1] 4 KiB pages. */
 extern "C" {volatile uint32_t native_uke_wc_zero_fill[2];}
+/* Failures of NativeAdrenoReassertWriteCombined in allocateSystem: [0] count, [1] last IOReturn status. */
+extern "C" {volatile uint32_t native_adreno_wc_reassert_fail[2];}
 /* No task: the memory is mapped nowhere until a client view maps it. The cache mode is the memory entry's, so every mapping of it (the
  * client views) and the pages themselves take it. */
 static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr)
@@ -270,10 +272,19 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t bu
             __atomic_add_fetch(&native_uke_wc_zero_fill[1],(uint32_t)(bytes>>12),__ATOMIC_RELAXED);
             if(!NativeAdrenoPagesUncached(spans_,span_count_)) {
                 uint32_t reset=0;
-                (void)NativeAdrenoReassertWriteCombined(spans_,span_count_,&reset);
+                const IOReturn reassertStatus=NativeAdrenoReassertWriteCombined(spans_,span_count_,&reset);
                 if(reset)wc_reasserted_=true;
                 static unsigned wcFixLogged=0;
-                if(reset && __atomic_fetch_add(&wcFixLogged,1u,__ATOMIC_RELAXED)<8) {
+                static unsigned wcFailLogged=0;
+                if(reassertStatus!=kIOReturnSuccess) {
+                    __atomic_add_fetch(&native_adreno_wc_reassert_fail[0],1u,__ATOMIC_RELAXED);
+                    __atomic_store_n(&native_adreno_wc_reassert_fail[1],(uint32_t)reassertStatus,__ATOMIC_RELAXED);
+                    if(__atomic_fetch_add(&wcFailLogged,1u,__ATOMIC_RELAXED)<8) {
+                        IOLog("NativeAdrenoMemory: allocateSystem failed to reassert WC (status=0x%x reset=%u bytes=%zu spans=%zu)\n",
+                              (unsigned)reassertStatus,reset,bytes,span_count_);
+                    }
+                    status=reassertStatus;
+                } else if(reset && __atomic_fetch_add(&wcFixLogged,1u,__ATOMIC_RELAXED)<8) {
                     IOLog("NativeAdrenoMemory: allocateSystem reasserted WC on %u pages (bytes=%zu spans=%zu)\n",
                           reset,bytes,span_count_);
                 }
