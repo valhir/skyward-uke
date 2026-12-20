@@ -186,14 +186,16 @@ class MuyuMemoryTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     MEM["board_reserved"](dts)
 
-    def test_repo_board_dts_retains_all_four_regions_even_when_fdt_omits_them(self) -> None:
+    def test_repo_board_dts_retains_all_five_regions_even_when_fdt_omits_them(self) -> None:
         regions = MEM["board_reserved"]()
-        self.assertEqual(len(regions), 4)
-        # Ensure all four named board nodes are represented (not truncated after gunyah-hyp).
+        self.assertEqual(len(regions), 5)
+        # Ensure all five named board nodes are represented (not truncated after gunyah-hyp).
         dts_text = BOARD_DTS.read_text()
-        for node_name in ("gunyah-hyp@", "framebuffer@", "llcc-lpi@", "ramoops@"):
+        for node_name in ("gunyah-hyp@", "framebuffer@", "llcc-lpi@", "ramoops@", "uefi-fd@"):
             self.assertIn(node_name, dts_text)
-        self.assertEqual(len({a for a, _ in regions}), 4)
+        self.assertEqual(len({a for a, _ in regions}), 5)
+        self.assertIn([0xA7000000, 0xA7100000], regions)
+        self.assertIn([0xA7100000, 0xA7400000], regions)
 
         with tempfile.TemporaryDirectory() as tmp:
             fdt_path = Path(tmp) / "stripped.dtb"

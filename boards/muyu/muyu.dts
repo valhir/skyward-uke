@@ -24,6 +24,7 @@
 		framebuffer@e3940000 { reg = <0 0xe3940000 0 0x02b00000>; no-map; };
 		llcc-lpi@ff800000    { reg = <0 0xff800000 0 0x00380000>; no-map; };
 		ramoops@a7000000     { compatible = "ramoops"; reg = <0 0xa7000000 0 0x00100000>; no-map; };
+		uefi-fd@a7100000     { reg = <0 0xa7100000 0 0x00300000>; no-map; };
 	};
 };
 

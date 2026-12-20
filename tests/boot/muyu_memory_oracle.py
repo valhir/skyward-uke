@@ -362,12 +362,14 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
         self.assertEqual(DYN["subtract"](hole_12g, l8["main"]), [], "8G map covers 12G hole")
         self.assertEqual(DYN["subtract"](hole_12g, l12["main"]), hole_12g, "12G dynamic map excludes 12G hole")
 
-    def test_board_dts_brace_matching_loads_all_four_regions(self) -> None:
+    def test_board_dts_brace_matching_loads_all_five_regions(self) -> None:
         ramoops, regions = DYN["load_board_reserved"](BOARD_DTS)
-        self.assertEqual(len(regions), 4)
+        self.assertEqual(len(regions), 5)
         self.assertEqual(ramoops, [0xA7000000, 0xA7100000])
+        self.assertIn([0xA7000000, 0xA7100000], regions)
+        self.assertIn([0xA7100000, 0xA7400000], regions)
         header = DYN["render_board_reserved_header"](BOARD_DTS)
-        self.assertIn("#define MUYU_BOARD_RESERVED_COUNT 4U", header)
+        self.assertIn("#define MUYU_BOARD_RESERVED_COUNT 5U", header)
         self.assertIn("#define MUYU_RAMOOPS_BASE 0xa7000000ULL", header)
         self.assertIn("#define MUYU_RAMOOPS_SIZE 0x100000ULL", header)
 
