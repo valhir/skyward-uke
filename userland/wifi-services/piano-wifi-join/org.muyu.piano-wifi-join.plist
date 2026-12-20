@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- STATUS: OFFLINE DRAFT — NO executable built yet; NOT wired into image/ or trustcache;
+     NOT verified on hardware.
+     Triggered by piano-airportd-kick via `launchctl kickstart system/org.muyu.piano-wifi-join`
+     (no RunAtLoad, no -k). Will verify/provision the saved network from the root-only profile
+     file (/private/var/db/piano-wifi/profile, mode 0600 in root:wheel 0700 directory) and fall
+     back to at most one CoreWLAN association guarded by BootJoin.h.
+     Never clears or overwrites /Library/Keychains/System.keychain. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.muyu.piano-wifi-join</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/piano-wifi-join</string>
+  </array>
+  <key>UserName</key>
+  <string>root</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardOutPath</key>
+  <string>/private/var/log/piano-wifi-join.log</string>
+  <key>StandardErrorPath</key>
+  <string>/private/var/log/piano-wifi-join.log</string>
+</dict>
+</plist>
