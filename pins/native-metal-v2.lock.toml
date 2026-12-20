@@ -17,6 +17,7 @@ patches = [
     "userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch",
     "userland/native-metal-v2/patches/0009-a735-bw-sysmem.patch",
     "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch",
+    "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch",
 ]
 
 [nativemetal_reference]
@@ -49,4 +50,5 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch" = "86e37fdd8489d200bb140c5dcc880cbfe8fb31f603cecba1fca24a3dbe5710f9"
 "userland/native-metal-v2/patches/0009-a735-bw-sysmem.patch" = "04f57924be13ab91109f92d8734870f9553ef8cdbf8c199179328bb4ccbaba5d"
 "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch" = "9cd0baf979f99b117449bb5795edd79d9451233451a737aa24096f937ba7a2e8"
-"userland/native-metal-v2/patches/series" = "8d3faeda5b8b55c51830a96f837a3a9190660f3897733518383fc03bd82c8f2e"
+"userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch" = "19370bf1145066d217515a66d6a3f833530cbf53a38c0457a262a6e6ff84e7e6"
+"userland/native-metal-v2/patches/series" = "5285716c24288c99da46dbedfad8e221cb68244fd0f85b5d79673cf1e133d452"

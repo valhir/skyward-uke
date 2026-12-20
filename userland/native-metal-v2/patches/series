@@ -8,3 +8,4 @@
 0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch
 0009-a735-bw-sysmem.patch
 0010-perf-objc-tune-ca-free-wakeup-lead.patch
+0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch
