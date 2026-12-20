@@ -42,6 +42,8 @@ def build_steps(
     *,
     diff_base: str | None = None,
     staged: bool = False,
+    preflash: bool = False,
+    preflash_dir: Path | None = None,
 ) -> list[CheckStep]:
     """Return ordered, read-only gate checks for the repository rooted at `root`."""
     py = sys.executable
@@ -62,7 +64,12 @@ def build_steps(
         privacy_desc = "Full indexed tree privacy scan against baseline"
 
     tools = root / "tools"
-    return [
+    boot_args_cmd = (
+        (py, "-B", str(tools / "check-boot-args-golden.py"), "--require-external")
+        if preflash
+        else (py, "-B", str(tools / "check-boot-args-golden.py"))
+    )
+    steps = [
         CheckStep(
             name="whitespace",
             description=ws_desc,
@@ -124,8 +131,12 @@ def build_steps(
         ),
         CheckStep(
             name="boot-args",
-            description="Verify golden boot-args recipe and BOOT.BIN baseline lint",
-            cmd=(py, "-B", str(tools / "check-boot-args-golden.py")),
+            description=(
+                "Verify golden boot-args recipe and require external BOOT.BIN baseline lint"
+                if preflash
+                else "Verify golden boot-args recipe and BOOT.BIN baseline lint"
+            ),
+            cmd=boot_args_cmd,
             required_path=tools / "check-boot-args-golden.py",
         ),
         CheckStep(
@@ -136,6 +147,19 @@ def build_steps(
             is_full_only=True,
         ),
     ]
+    if preflash:
+        verify_cmd = [py, "-B", str(tools / "check-preflash-bundles.py"), "--require-external"]
+        if preflash_dir is not None:
+            verify_cmd.extend(["--external-dir", str(preflash_dir)])
+        steps.append(
+            CheckStep(
+                name="verify-bundle",
+                description="Require external BOOT-27ff.BIN match and winF BOOT.BIN rejection against muyu-abl.dtb",
+                cmd=tuple(verify_cmd),
+                required_path=tools / "check-preflash-bundles.py",
+            )
+        )
+    return steps
 
 
 def _default_runner(cmd: Sequence[str], cwd: Path, env: dict[str, str]) -> int:
@@ -179,9 +203,9 @@ def _display_cmd(cmd: Sequence[str], root: Path) -> str:
     return " ".join(rendered)
 
 
-def print_plan(steps: Sequence[CheckStep], root: Path, *, full: bool) -> None:
+def print_plan(steps: Sequence[CheckStep], root: Path, *, full: bool, preflash: bool = False) -> None:
     """Print selected check stages and commands without executing anything."""
-    mode = "full" if full else "quick"
+    mode = "full" if full else ("preflash" if preflash else "quick")
     print(f"pr-check plan ({mode} mode, read-only):")
     for step in steps:
         tag = "SKIP" if (step.is_full_only and not full) else "RUN "
@@ -302,6 +326,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run all --quick checks plus host-tests.py --all.",
     )
+    mode.add_argument(
+        "--preflash",
+        action="store_true",
+        help="Like --quick, plus --require-external on boot-args lint and verify-bundle checks (no SKIP).",
+    )
+    parser.add_argument(
+        "--preflash-dir",
+        type=Path,
+        default=None,
+        help="Override external bundle directory for --preflash (default: $MUYU_PREFLASH_DIR or ~/muyu-build/winF-phase1-12g).",
+    )
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument(
         "--diff",
@@ -325,12 +360,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None, *, root: Path = ROOT, runner: RunnerFn | None = None) -> int:
     args = parse_args(argv)
     full = bool(args.full)
+    preflash = bool(args.preflash)
     if not root.is_dir():
         print(f"pr-check: repository root does not exist: {root}", file=sys.stderr)
         return 2
-    steps = build_steps(root, diff_base=args.diff, staged=args.staged)
+    steps = build_steps(
+        root,
+        diff_base=args.diff,
+        staged=args.staged,
+        preflash=preflash,
+        preflash_dir=args.preflash_dir,
+    )
     if args.list:
-        print_plan(steps, root, full=full)
+        print_plan(steps, root, full=full, preflash=preflash)
         return 0
     results, exit_code = run_checks(steps, root, full=full, runner=runner)
     print(format_summary(results), flush=True)

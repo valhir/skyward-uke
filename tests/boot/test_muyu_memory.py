@@ -200,8 +200,10 @@ class MuyuMemoryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fdt_path = Path(tmp) / "stripped.dtb"
             fdt_path.write_bytes(make_fdt(resv_children=[]))
-            extracted = MEM["extract"](fdt_path)
-            layout = MEM["physical_layout"](extracted["banks"], extracted["granted"], extracted["reserved"])
+            extracted = MEM["extract"](fdt_path, sku_top_reserve="auto")
+            layout = MEM["physical_layout"](
+                extracted["banks"], extracted["granted"], extracted["reserved"], sku_top_reserve="auto"
+            )
             usable = layout["outside"] + layout["main"]
             for start, end in regions:
                 with self.subTest(region=(hex(start), hex(end))):
@@ -245,7 +247,7 @@ class MuyuMemoryTest(unittest.TestCase):
                 fdt_path.write_bytes(blob)
                 with self.subTest(case=name):
                     with self.assertRaises(ValueError):
-                        MEM["extract"](fdt_path)
+                        MEM["extract"](fdt_path, sku_top_reserve="auto")
 
             # CLI must exit non-zero and avoid writing an output file.
             static_dtb = Path(tmp) / "missing_ddr_and_zero_memory.dtb"

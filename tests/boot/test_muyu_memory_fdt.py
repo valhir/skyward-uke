@@ -525,7 +525,9 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
 
     def test_fd_map_dedup_splitboot_and_conflicts_parity(self) -> None:
         blob = make_synthetic_8g_fdt()
-        _, layout, _ = DYN["extract_from_fdt"](blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED)
+        _, layout, _ = DYN["extract_from_fdt"](
+            blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
 
         base_with_fd_reserved = [
             {"name": "FD_Reserved", "start": 0xA7000000, "end": 0xA7100000, "kind": "Fixed", "uncached": True},
@@ -554,7 +556,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
 
         # SplitBoot partially overlapping outside splits into Held + Boot.
         _, l12, _ = DYN["extract_from_fdt"](
-            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED
+            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
         )
         split_regions = [
             {"name": "FD_Reserved", "start": 0xA7000000, "end": 0xA7100000, "kind": "Fixed", "uncached": True},
@@ -964,7 +966,10 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         # in normal parse; check malformed board_reserved start >= end rejected by both).
         with self.assertRaises(MemoryLayoutError):
             DYN["extract_from_fdt"](
-                make_base_fdt_for_negative(), board_dts=None, board_reserved=[[0x900000000, 0x900000000]]
+                make_base_fdt_for_negative(),
+                board_dts=None,
+                board_reserved=[[0x900000000, 0x900000000]],
+                sku_top_reserve="auto",
             )
         rc, c_bad_rsv = self._run_c_parse(
             make_base_fdt_for_negative(), board_reserved=[[0x900000000, 0x900000000]]
@@ -1011,7 +1016,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
 
             # (b) 12G JSON already containing top_guard -> unchanged, no duplication.
             guarded12_json = root / "guarded12.json"
-            guarded12_extracted = STATIC["extract"](guarded12_dtb)
+            guarded12_extracted = STATIC["extract"](guarded12_dtb, sku_top_reserve="auto")
             self.assertIn(top_guard, guarded12_extracted["reserved"])
             self.assertEqual(guarded12_extracted["reserved"].count(top_guard), 1)
             guarded12_json.write_text(json.dumps(guarded12_extracted, indent=2) + "\n", encoding="utf-8")
@@ -1073,7 +1078,9 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
         make_adt_node = ORACLE["make_adt_node"]
         board_regions = STATIC["board_reserved"]()
         raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
-        _, layout12, _ = DYN["extract_from_fdt"](raw12_blob, board_dts=None, board_reserved=board_regions)
+        _, layout12, _ = DYN["extract_from_fdt"](
+            raw12_blob, board_dts=None, board_reserved=board_regions, sku_top_reserve="auto"
+        )
         _, layout12_raw, _ = DYN["extract_from_fdt"](
             raw12_blob, board_dts=None, board_reserved=board_regions, sku_top_reserve="none"
         )
@@ -1121,7 +1128,7 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
             ("outside", bad_out_bundle, "darwinboot-memory-outside mismatch"),
         ):
             with self.subTest(case=label):
-                with self.assertRaises(MemoryLayoutError) as ctx:
+                with self.assertRaises(DYN["LayoutMismatchError"]) as ctx:
                     DYN["verify_boot_bundle_memory"](bad_blob, layout12)
                 self.assertIn(needle, str(ctx.exception))
 
@@ -1148,6 +1155,15 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 build_mod["verify_packed_boot_memory"](bad_path, pre_abl_dtb, mem12)
 
+            # Non-PreInjectedFdtError (bad magic) must NOT fall back to memory_map.
+            bad_magic_dtb = root / "bad_magic.dtb"
+            bad_magic_bytes = bytearray(raw12_blob)
+            bad_magic_bytes[:4] = b"\xde\xad\xbe\xef"
+            bad_magic_dtb.write_bytes(bytes(bad_magic_bytes))
+            with self.assertRaises(SystemExit) as ctx:
+                build_mod["verify_packed_boot_memory"](good_path, bad_magic_dtb, mem12)
+            self.assertIn("DTB memory layout validation failed", str(ctx.exception))
+
             # CLI verification on both tools/muyu-memory.py and tools/muyu_memory_dynamic.py.
             for tool in ("tools/muyu-memory.py", "tools/muyu_memory_dynamic.py"):
                 ok_res = subprocess.run(
@@ -1161,6 +1177,126 @@ class MuyuMemoryFdtCrossCheckTest(unittest.TestCase):
                 )
                 self.assertNotEqual(fail_res.returncode, 0)
                 self.assertIn("darwinboot-memory-size mismatch", fail_res.stderr)
+
+    def test_sku_top_reserve_required_and_typed_exceptions(self) -> None:
+        raw12_blob = make_synthetic_12g_fdt(include_top_guard=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dtb_p = root / "raw12.dtb"
+            dtb_p.write_bytes(raw12_blob)
+            json_p = root / "raw12.json"
+            json_p.write_text(
+                json.dumps({"banks": [[0x80000000, 0x100000000]], "granted": [[0x80000000, 0x100000000]], "reserved": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(TypeError):
+                DYN["sku_top_reservations"]([[0x80000000, 0x100000000]])
+            with self.assertRaises(TypeError):
+                DYN["physical_layout"]([], [], [])
+            with self.assertRaises(TypeError):
+                DYN["extract_from_fdt"](raw12_blob, board_dts=None)
+            with self.assertRaises(TypeError):
+                DYN["load_json_layout"](json_p, board_dts=None)
+            with self.assertRaises(TypeError):
+                STATIC["extract"](dtb_p)
+            with self.assertRaises(TypeError):
+                STATIC["physical_layout"]([], [], [])
+
+        # Pre-ABL / unpopulated FDT cases must raise PreInjectedFdtError (subclass of MemoryLayoutError).
+        self.assertTrue(issubclass(DYN["PreInjectedFdtError"], MemoryLayoutError))
+        self.assertTrue(issubclass(DYN["LayoutMismatchError"], MemoryLayoutError))
+        self.assertTrue(issubclass(DYN["LiveFdtError"], MemoryLayoutError))
+
+        pre_cases = {
+            "missing_ddr": make_base_fdt_for_negative(include_ddr=False),
+            "missing_resv": make_base_fdt_for_negative(include_resv=False),
+            "empty_ddr": make_base_fdt_for_negative(ddr_props=[]),
+            "zero_mem": make_base_fdt_for_negative(
+                mem_nodes=[("memory", [("device_type", b"memory\0"), ("reg", ORACLE["reg_pairs"]((0, 0)))], [])]
+            ),
+        }
+        for name, blob in pre_cases.items():
+            with self.subTest(pre_injected=name):
+                with self.assertRaises(DYN["PreInjectedFdtError"]):
+                    DYN["extract_from_fdt"](blob, board_dts=None, sku_top_reserve="auto")
+
+        # Non-pre-injected error (e.g. bad magic) must NOT be caught as PreInjectedFdtError.
+        bad_magic = bytearray(raw12_blob)
+        bad_magic[:4] = b"\xde\xad\xbe\xef"
+        with self.assertRaises(MemoryLayoutError) as ctx:
+            DYN["extract_from_fdt"](bytes(bad_magic), board_dts=None, sku_top_reserve="auto")
+        self.assertNotIsInstance(ctx.exception, DYN["PreInjectedFdtError"])
+
+    def test_validate_pack_dtb_rejects_live_fdt_and_accepts_stock(self) -> None:
+        build_fdt = ORACLE["build_fdt"]
+        reg_pairs = ORACLE["reg_pairs"]
+        u32 = ORACLE["u32"]
+
+        def make_stock(*, mem_name="memory", mem_reg=(0, 0), chosen_extra=(), bootargs=b"loglevel=6\0", pad_to=0):
+            chosen_props = [("stdout-path", b"/soc/uart\0"), ("bootargs", bootargs), *chosen_extra]
+            tree = (
+                "",
+                [("#address-cells", u32(2)), ("#size-cells", u32(2))],
+                [
+                    ("ddr-regions", [], []),
+                    (mem_name, [("device_type", b"memory\0"), ("reg", reg_pairs(mem_reg))], []),
+                    ("chosen", chosen_props, []),
+                ],
+            )
+            blob = build_fdt(tree)
+            if pad_to and len(blob) < pad_to:
+                buf = bytearray(blob) + bytes(pad_to - len(blob))
+                struct.pack_into(">I", buf, 4, pad_to)
+                return bytes(buf)
+            return blob
+
+        # Synthetic stock DTB passes.
+        stock_blob = make_stock()
+        report = DYN["validate_pack_dtb"](stock_blob)
+        self.assertTrue(report["is_stock"])
+        self.assertEqual(report["reasons"], [])
+
+        # Individual synthetic negative triggers.
+        negatives = {
+            "nonzero_memory": make_stock(mem_reg=(0x80000000, 0x100000)),
+            "nonzero_memory_at": make_stock(mem_name="memory@80000000", mem_reg=(0x80000000, 0x0)),
+            "initrd_start": make_stock(chosen_extra=[("linux,initrd-start", struct.pack(">Q", 0xB57BD000))]),
+            "initrd_end": make_stock(chosen_extra=[("linux,initrd-end", struct.pack(">Q", 0xB7FFF018))]),
+            "kaslr_seed": make_stock(chosen_extra=[("kaslr-seed", b"\x00" * 8)]),
+            "bootargs_marker": make_stock(bootargs=b"loglevel=6 bootconfig bootinfo.pureason=0x80001\0"),
+            "oversized": make_stock(pad_to=DYN["STOCK_DTB_MAX_SIZE"] + 4),
+        }
+        for label, blob in negatives.items():
+            with self.subTest(live_case=label):
+                with self.assertRaises(DYN["LiveFdtError"]):
+                    DYN["validate_pack_dtb"](blob)
+
+        # Real-image checks when ~/muyu-build artifacts are present locally (read-only).
+        def extract_android_dtb(path: Path) -> bytes:
+            data = path.read_bytes()
+            hdr_ver = struct.unpack_from("<I", data, 40)[0]
+            self.assertEqual(hdr_ver, 2)
+            k_sz, _, r_sz, _, s_sz, _, _, pg_sz = struct.unpack_from("<8I", data, 8)
+            dtbo_sz = struct.unpack_from("<I", data, 1632)[0]
+            dtb_sz = struct.unpack_from("<I", data, 1648)[0]
+            align = lambda n: (n + pg_sz - 1) // pg_sz * pg_sz
+            off = pg_sz + align(k_sz) + align(r_sz) + align(s_sz) + align(dtbo_sz)
+            return data[off : off + dtb_sz]
+
+        stock_img = Path.home() / "muyu-build/persist-esp-12g/boot-esp-persistent.img"
+        live_img = Path.home() / "muyu-build/winB-12g/boot-esp-persistent.img"
+        if stock_img.is_file():
+            real_stock = extract_android_dtb(stock_img)
+            self.assertTrue(DYN["validate_pack_dtb"](real_stock)["is_stock"])
+        if live_img.is_file():
+            real_live = extract_android_dtb(live_img)
+            with self.assertRaises(DYN["LiveFdtError"]) as ctx:
+                DYN["validate_pack_dtb"](real_live)
+            msg = str(ctx.exception)
+            self.assertIn("exceeds stock DTB cap", msg)
+            self.assertIn("non-zero ABL-injected", msg)
+            self.assertIn("linux,initrd-start", msg)
+            self.assertIn("kaslr-seed", msg)
 
 
 if __name__ == "__main__":

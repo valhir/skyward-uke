@@ -74,7 +74,8 @@ def main():
     board_cfg = tomllib.loads(args.board_config.read_text())
     board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
     mem = runpy.run_path(str(repo / "tools/muyu-memory.py"))
-    layout = mem["load"](args.memory_map)
+    # Apply the SM8635 12 GiB top-of-DRAM guard only on 12 GiB DDR geometry (8 GiB unaffected).
+    layout = mem["load"](args.memory_map, sku_top_reserve="auto")
     board_memory(board_cfg, layout)
 
     def replace_exact(text, old, new, label):

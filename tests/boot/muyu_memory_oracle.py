@@ -320,6 +320,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
             make_synthetic_8g_fdt(),
             board_dts=None,
             board_reserved=SYN_BOARD_RESERVED,
+            sku_top_reserve="auto",
             reject_reserved_overlap=True,
             reject_unknown_reserved=True,
         )
@@ -350,10 +351,10 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
 
     def test_synthetic_12g_layout_and_hole_shift_safety(self) -> None:
         _, l8, _ = DYN["extract_from_fdt"](
-            make_synthetic_8g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED
+            make_synthetic_8g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
         )
         _, l12, _ = DYN["extract_from_fdt"](
-            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED
+            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
         )
         self.assertEqual(len(l12["banks"]), 3)
         self.assertEqual(l12["dram_size"], 12 * (1 << 30))
@@ -377,14 +378,14 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
 
         # Even if a stripped FDT omits all board-fixed nodes, none of them leak into usable RAM.
         stripped = make_base_fdt_for_negative(resv_children=())
-        _, layout, _ = DYN["extract_from_fdt"](stripped, board_dts=BOARD_DTS)
+        _, layout, _ = DYN["extract_from_fdt"](stripped, board_dts=BOARD_DTS, sku_top_reserve="auto")
         usable = layout["outside"] + layout["main"]
         for r in regions:
             self.assertEqual(DYN["subtract"](usable, [r]), DYN["merge"](usable))
 
     def test_fd_map_dedup_and_conflict_checks(self) -> None:
         _, layout, _ = DYN["extract_from_fdt"](
-            make_synthetic_8g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED
+            make_synthetic_8g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
         )
         base_with_fd_reserved = [
             {"name": "FD_Reserved", "start": 0xA7000000, "end": 0xA7100000, "kind": "Fixed", "uncached": True},
@@ -423,7 +424,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
 
     def test_adt_chosen_patch_matches_existing_static_helper(self) -> None:
         _, layout, _ = DYN["extract_from_fdt"](
-            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED
+            make_synthetic_12g_fdt(), board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
         )
         adt_in = make_adt_node(
             [("name", b"device-tree\0"), ("model", b"SyntheticMuyu\0")],
@@ -456,7 +457,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
         for i in range(20):
             deep = (f"lvl-{i}", [("n", u32(i))], [deep])
         blob = make_base_fdt_for_negative(extra_children=[deep])
-        _, layout, _ = DYN["extract_from_fdt"](blob, board_dts=None)
+        _, layout, _ = DYN["extract_from_fdt"](blob, board_dts=None, sku_top_reserve="auto")
         self.assertEqual(layout["dram_size"], 8 * (1 << 30))
 
     def test_reusable_vs_nomap_and_unknown_and_overlap_policies(self) -> None:
@@ -465,16 +466,16 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
             resv_children=[("bad@900000000", [("reg", reg_pairs((0x900000000, 0x100000))), ("no-map", b""), ("reusable", b"")], [])]
         )
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](both_blob, board_dts=None)
+            DYN["extract_from_fdt"](both_blob, board_dts=None, sku_top_reserve="auto")
 
         # Unknown /reserved-memory child (neither reg nor size): tracked by default, rejected when strict.
         unk_blob = make_base_fdt_for_negative(
             resv_children=[("mystery_node", [("compatible", b"vendor,mystery\0")], [])]
         )
-        _, _, meta = DYN["extract_from_fdt"](unk_blob, board_dts=None)
+        _, _, meta = DYN["extract_from_fdt"](unk_blob, board_dts=None, sku_top_reserve="auto")
         self.assertEqual(meta["reserved_unknown"], ["mystery_node"])
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](unk_blob, board_dts=None, reject_unknown_reserved=True)
+            DYN["extract_from_fdt"](unk_blob, board_dts=None, sku_top_reserve="auto", reject_unknown_reserved=True)
 
         # Overlapping static /reserved-memory: union-merged by default, rejected when strict.
         ov_blob = make_base_fdt_for_negative(
@@ -483,11 +484,11 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
                 ("r2@900100000", [("reg", reg_pairs((0x900100000, 0x200000))), ("reusable", b"")], []),
             ]
         )
-        _, layout, meta = DYN["extract_from_fdt"](ov_blob, board_dts=None)
+        _, layout, meta = DYN["extract_from_fdt"](ov_blob, board_dts=None, sku_top_reserve="auto")
         self.assertEqual(len(meta["reserved_overlaps"]), 1)
         self.assertEqual(layout["excluded"], [[0x900000000, 0x900300000]])
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](ov_blob, board_dts=None, reject_reserved_overlap=True)
+            DYN["extract_from_fdt"](ov_blob, board_dts=None, sku_top_reserve="auto", reject_reserved_overlap=True)
 
     def test_negative_and_adversarial_cases_rejected(self) -> None:
         cases: dict[str, bytes] = {
@@ -580,14 +581,16 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
         for name, blob in cases.items():
             with self.subTest(case=name):
                 with self.assertRaises(MemoryLayoutError):
-                    DYN["extract_from_fdt"](blob, board_dts=None)
+                    DYN["extract_from_fdt"](blob, board_dts=None, sku_top_reserve="auto")
 
         # Unaligned reservation rejected only when strict flag is set.
         unaligned_rsv = make_base_fdt_for_negative(
             resv_children=[("half@81600000", [("reg", reg_pairs((0x81600000, 0x800))), ("no-map", b"")], [])]
         )
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](unaligned_rsv, board_dts=None, reject_unaligned_reserved=True)
+            DYN["extract_from_fdt"](
+                unaligned_rsv, board_dts=None, sku_top_reserve="auto", reject_unaligned_reserved=True
+            )
 
         # > 128 outside runs rejected.
         many_low = [(0x80000000 + i * 0x2000, 0x1000) for i in range(129)]
@@ -601,7 +604,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
             ]
         )
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](many_low_blob, board_dts=None)
+            DYN["extract_from_fdt"](many_low_blob, board_dts=None, sku_top_reserve="auto")
 
         # > 64 main runs rejected.
         many_high = [(0x880000000 + i * 0x200000, 0x100000) for i in range(65)]
@@ -611,7 +614,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
             ]
         )
         with self.assertRaises(MemoryLayoutError):
-            DYN["extract_from_fdt"](many_high_blob, board_dts=None)
+            DYN["extract_from_fdt"](many_high_blob, board_dts=None, sku_top_reserve="auto")
 
     def test_cli_check_and_compare_json_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,8 +689,10 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
         guarded12_blob = make_synthetic_12g_fdt(include_top_guard=True)
         fdt8_blob = make_synthetic_8g_fdt()
 
-        # 12 GB without an FDT top node still reserves 0xafff00000..0xb00000000 under default 'auto'.
-        _, l12_auto, _ = DYN["extract_from_fdt"](raw12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED)
+        # 12 GB without an FDT top node still reserves 0xafff00000..0xb00000000 under explicit 'auto'.
+        _, l12_auto, _ = DYN["extract_from_fdt"](
+            raw12_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
         self.assertEqual(l12_auto["sku_top_reserved"], [top_guard])
         self.assertEqual(l12_auto["main_base"] + l12_auto["main_span"], 0xAFFF00000)
         self.assertEqual(l12_auto["main_span"], 0x27FF00000)
@@ -715,7 +720,9 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
         self.assertNotIn(top_guard, l12_none["reserved"])
 
         # 8 GB MUST NEVER receive 0xafff00000..0xb00000000 under 'auto', and MUST fail closed under '12g'.
-        _, l8_auto, _ = DYN["extract_from_fdt"](fdt8_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED)
+        _, l8_auto, _ = DYN["extract_from_fdt"](
+            fdt8_blob, board_dts=None, board_reserved=SYN_BOARD_RESERVED, sku_top_reserve="auto"
+        )
         self.assertEqual(l8_auto["sku_top_reserved"], [])
         self.assertEqual(l8_auto["main_base"] + l8_auto["main_span"], 0xA00000000)
         self.assertNotIn(top_guard, l8_auto["reserved"])
@@ -736,7 +743,7 @@ class MuyuDynamicMemoryOracleTest(unittest.TestCase):
                 )
             ],
         )
-        _, l_other12, _ = DYN["extract_from_fdt"](other12, board_dts=None)
+        _, l_other12, _ = DYN["extract_from_fdt"](other12, board_dts=None, sku_top_reserve="auto")
         self.assertEqual(l_other12["sku_top_reserved"], [])
         with self.assertRaises(MemoryLayoutError):
             DYN["extract_from_fdt"](other12, board_dts=None, sku_top_reserve="12g")

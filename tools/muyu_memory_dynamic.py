@@ -58,6 +58,33 @@ FDT_END = 9
 FDT_HEADER_SIZE = 40
 U64_LIMIT = 1 << 64
 
+# Stock SM8635 (muyu) pre-ABL DTB (71caf6c1, persist-esp-12g/boot-esp-persistent.img)
+# is 468,054 B (~457 KiB); ABL-injected live FDT (c8f3046f, winB-12g/boot-esp-persistent.img
+# and winF-phase1-12g/boot-inputs/muyu-abl.dtb) is 980,821 B (~958 KiB).
+# 768 KiB (786,432 B) leaves ~318 KiB (~68%) headroom for normal DTBO/splash additions
+# while rejecting live FDTs with ~194 KiB margin.
+STOCK_DTB_MAX_SIZE = 768 * 1024
+
+# Exact ABL-injected /chosen properties and bootargs markers observed by diffing
+# stock DTB (71caf6c1) against live FDT (c8f3046f).
+ABL_CHOSEN_PROPS = (
+    "linux,initrd-start",
+    "linux,initrd-end",
+    "kaslr-seed",
+)
+ABL_BOOTARGS_MARKERS = (
+    "bootconfig",
+    "bootinfo.pureason=",
+    "bootinfo.pdreason=",
+    "debug_ext.initrd_size=",
+    "hwid.hwid_value=",
+    "hwid.project=",
+    "swinfo.fingerprint=",
+    "mtdoops.fingerprint=",
+    "mtdoops.boot_index=",
+    "video=vfb:",
+)
+
 _REGION_RE = re.compile(r"region[0-9]+")
 _CELLS_RE = re.compile(r"\breg\s*=\s*<([^>]+)>")
 _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
@@ -65,6 +92,18 @@ _COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
 class MemoryLayoutError(ValueError):
     """Raised when an FDT, board reservation table, or memory layout fails validation."""
+
+
+class PreInjectedFdtError(MemoryLayoutError):
+    """Raised when an FDT lacks ABL-injected memory topology (pre-ABL stock DTB)."""
+
+
+class LayoutMismatchError(MemoryLayoutError):
+    """Raised when a boot bundle /chosen memory map disagrees with the expected layout."""
+
+
+class LiveFdtError(MemoryLayoutError):
+    """Raised when an ABL-injected live FDT is supplied where a stock DTB is required."""
 
 
 def merge(intervals: list[list[int]] | tuple[tuple[int, int], ...]) -> list[list[int]]:
@@ -362,9 +401,9 @@ def parse_fdt(blob: bytes, *, max_fdt_size: int = MAX_FDT_SIZE) -> dict:
     if not seen_root:
         raise MemoryLayoutError("Missing FDT root node")
     if not seen_ddr:
-        raise MemoryLayoutError("Missing /ddr-regions node (pre-ABL static DTB?)")
+        raise PreInjectedFdtError("Missing /ddr-regions node (pre-ABL static DTB?)")
     if not seen_resv:
-        raise MemoryLayoutError("Missing /reserved-memory node")
+        raise PreInjectedFdtError("Missing /reserved-memory node")
 
     # Detect pairwise overlaps across enabled static /reserved-memory entries.
     flat_static: list[tuple[int, int, str, str]] = []
@@ -497,7 +536,188 @@ def render_board_reserved_header(dts_path: Path = DEFAULT_BOARD_DTS) -> str:
     )
 
 
-def sku_top_reservations(banks, *, mode: str = "auto") -> list[list[int]]:
+def inspect_pack_dtb(blob: bytes, *, max_size: int = STOCK_DTB_MAX_SIZE) -> dict:
+    """Inspect a candidate --dtb blob for ABL-injected live FDT signatures.
+
+    Checks (grounded in diffing stock 71caf6c1 vs live c8f3046f):
+      1. FDT totalsize exceeding ``max_size`` (default STOCK_DTB_MAX_SIZE = 768 KiB).
+      2. Any /memory or /memory@... (or device_type="memory") node with non-zero reg cells.
+      3. /chosen containing ABL-injected properties (linux,initrd-start/end, kaslr-seed).
+      4. /chosen/bootargs containing ABL-injected runtime tokens (bootconfig, hwid.*, etc.).
+    """
+    if not isinstance(blob, (bytes, bytearray, memoryview)):
+        raise MemoryLayoutError("DTB input must be bytes-like")
+    data = bytes(blob)
+    if len(data) < FDT_HEADER_SIZE:
+        raise MemoryLayoutError("Invalid flattened device tree: header truncated")
+
+    (
+        magic,
+        totalsize,
+        off_struct,
+        off_strings,
+        off_rsvmap,
+        version,
+        last_comp_version,
+        _boot_cpuid,
+        size_strings,
+        size_struct,
+    ) = struct.unpack_from(">10I", data, 0)
+
+    if magic != FDT_MAGIC:
+        raise MemoryLayoutError(f"Invalid FDT magic: {magic:#x}")
+    if totalsize < FDT_HEADER_SIZE or totalsize > len(data) or totalsize > MAX_FDT_SIZE:
+        raise MemoryLayoutError(f"Invalid FDT totalsize: {totalsize} (buf={len(data)}, cap={MAX_FDT_SIZE})")
+    if version < 16 or last_comp_version > 17:
+        raise MemoryLayoutError(f"Unsupported FDT version: {version} (last_comp={last_comp_version})")
+    if (off_struct & 3) != 0 or (off_rsvmap & 7) != 0:
+        raise MemoryLayoutError("Misaligned FDT header block offsets")
+    if off_struct > totalsize or size_struct > totalsize - off_struct:
+        raise MemoryLayoutError("FDT structure block out of bounds")
+    if off_strings > totalsize or size_strings > totalsize - off_strings:
+        raise MemoryLayoutError("FDT strings block out of bounds")
+    if off_rsvmap > totalsize:
+        raise MemoryLayoutError("FDT memreserve block out of bounds")
+
+    reasons: list[str] = []
+    if totalsize > max_size:
+        reasons.append(f"totalsize {totalsize} exceeds stock DTB cap {max_size}")
+
+    struct_end = off_struct + size_struct
+    strings_end = off_strings + size_strings
+    pos = off_struct
+    stack: list[dict | None] = []
+    nonzero_memory: list[dict] = []
+    abl_chosen_props: list[str] = []
+    abl_bootargs_hits: list[str] = []
+    saw_end = False
+
+    while pos < struct_end:
+        if struct_end - pos < 4:
+            raise MemoryLayoutError("Truncated FDT structure token")
+        (tag,) = struct.unpack_from(">I", data, pos)
+        pos += 4
+
+        if tag == FDT_BEGIN_NODE:
+            if len(stack) >= MAX_WALK_DEPTH:
+                raise MemoryLayoutError("FDT node nesting exceeds MAX_WALK_DEPTH")
+            name, str_end = _read_cstr(data, pos, struct_end, "node name")
+            padded = ((str_end - pos) + 3) & ~3
+            if pos + padded > struct_end:
+                raise MemoryLayoutError("Truncated FDT node name padding")
+            pos += padded
+
+            depth = len(stack)
+            if depth == 0:
+                if name != "":
+                    raise MemoryLayoutError("FDT root node name must be empty")
+                stack.append({"role": "root", "name": name, "props": {}})
+            elif depth == 1 and stack[-1] is not None and stack[-1]["role"] == "root":
+                if name == "chosen":
+                    role = "chosen"
+                elif name == "memory" or name.startswith("memory@"):
+                    role = "memory"
+                else:
+                    role = "top_child"
+                stack.append({"role": role, "name": name, "props": {}})
+            else:
+                stack.append(None)
+
+        elif tag == FDT_END_NODE:
+            if not stack:
+                raise MemoryLayoutError("Unbalanced FDT_END_NODE")
+            frame = stack.pop()
+            if frame is None:
+                continue
+            role = frame["role"]
+            name = frame["name"]
+            props = frame["props"]
+
+            if role == "memory" or (role == "top_child" and props.get("device_type") == b"memory\0"):
+                reg = props.get("reg")
+                if reg is not None:
+                    if len(reg) % 16 != 0:
+                        raise MemoryLayoutError(f"Misaligned reg length ({len(reg)} bytes) in /{name}")
+                    for a, n in struct.iter_unpack(">QQ", reg):
+                        if a != 0 or n != 0:
+                            nonzero_memory.append({"node": f"/{name}", "addr": a, "size": n})
+            elif role == "chosen":
+                for prop in ABL_CHOSEN_PROPS:
+                    if prop in props:
+                        abl_chosen_props.append(prop)
+                raw_args = props.get("bootargs")
+                if raw_args is not None:
+                    text = raw_args.rstrip(b"\0").decode("latin1")
+                    for marker in ABL_BOOTARGS_MARKERS:
+                        if marker in text:
+                            abl_bootargs_hits.append(marker)
+
+        elif tag == FDT_PROP:
+            if not stack or struct_end - pos < 8:
+                raise MemoryLayoutError("Malformed FDT_PROP header")
+            plen, nameoff = struct.unpack_from(">II", data, pos)
+            pos += 8
+            if nameoff >= size_strings:
+                raise MemoryLayoutError("FDT property name offset out of bounds")
+            key, _ = _read_cstr(data, off_strings + nameoff, strings_end, "property name")
+            if plen > struct_end - pos:
+                raise MemoryLayoutError(f"FDT property {key!r} value out of bounds")
+            padded = (plen + 3) & ~3
+            if padded < plen or pos + padded > struct_end:
+                raise MemoryLayoutError(f"FDT property {key!r} padding out of bounds")
+            val = data[pos : pos + plen]
+            pos += padded
+
+            frame = stack[-1]
+            if frame is not None and frame["role"] in ("chosen", "memory", "top_child"):
+                frame["props"][key] = val
+
+        elif tag == FDT_END:
+            if stack:
+                raise MemoryLayoutError("Unclosed FDT nodes at FDT_END")
+            saw_end = True
+            break
+        elif tag != FDT_NOP:
+            raise MemoryLayoutError(f"Invalid FDT structure token: {tag:#x}")
+
+    if not saw_end:
+        raise MemoryLayoutError("Missing FDT_END token")
+
+    if nonzero_memory:
+        first = nonzero_memory[0]
+        reasons.append(
+            f"{first['node']} reg contains {len(nonzero_memory)} non-zero ABL-injected "
+            f"entry/entries (first addr={first['addr']:#x}, size={first['size']:#x})"
+        )
+    for prop in abl_chosen_props:
+        reasons.append(f"/chosen contains ABL-injected property {prop!r}")
+    if abl_bootargs_hits:
+        reasons.append(
+            "/chosen/bootargs contains ABL-injected markers: " + ", ".join(abl_bootargs_hits)
+        )
+
+    return {
+        "is_stock": not reasons,
+        "totalsize": totalsize,
+        "max_size": max_size,
+        "nonzero_memory_count": len(nonzero_memory),
+        "abl_chosen_props": abl_chosen_props,
+        "abl_bootargs_markers": abl_bootargs_hits,
+        "reasons": reasons,
+    }
+
+
+def validate_pack_dtb(blob: bytes, *, max_size: int = STOCK_DTB_MAX_SIZE) -> dict:
+    """Validate that a --dtb input is a pre-ABL stock DTB, raising LiveFdtError otherwise."""
+    report = inspect_pack_dtb(blob, max_size=max_size)
+    if not report["is_stock"]:
+        raise LiveFdtError(
+            "Refusing ABL-injected live FDT as --dtb: " + "; ".join(report["reasons"])
+        )
+    return report
+
+
+def sku_top_reservations(banks, *, mode: str) -> list[list[int]]:
     """Return explicit SKU-specific conservative top-of-RAM reservations.
 
     - 'auto': apply [0xafff00000, 0xb00000000) only when physical DDR matches
@@ -513,7 +733,7 @@ def sku_top_reservations(banks, *, mode: str = "auto") -> list[list[int]]:
         return []
     banks_sorted = sorted([list(r) for r in banks])
     if not banks_sorted:
-        raise MemoryLayoutError("Missing DDR banks")
+        raise PreInjectedFdtError("Missing DDR banks")
     for pair in banks_sorted:
         if len(pair) != 2:
             raise MemoryLayoutError("Interval in banks must have length 2")
@@ -540,7 +760,7 @@ def physical_layout(
     reserved,
     *,
     board_reserved=(),
-    sku_top_reserve: str = "auto",
+    sku_top_reserve: str,
     reject_unaligned_reserved: bool = False,
     max_banks: int = MAX_BANKS,
     max_main: int = MAX_MAIN,
@@ -566,7 +786,7 @@ def physical_layout(
 
     banks_sorted = sorted([list(r) for r in banks])
     if not banks_sorted:
-        raise MemoryLayoutError("Missing DDR banks")
+        raise PreInjectedFdtError("Missing DDR banks")
     if len(banks_sorted) > max_banks:
         raise MemoryLayoutError(f"DDR bank count {len(banks_sorted)} exceeds cap {max_banks}")
     for (_, b), (c, _) in zip(banks_sorted, banks_sorted[1:]):
@@ -575,7 +795,7 @@ def physical_layout(
 
     hlos_merged = merge(hlos)
     if not hlos_merged:
-        raise MemoryLayoutError("Missing ABL HLOS memory grants")
+        raise PreInjectedFdtError("Missing ABL HLOS memory grants")
     if subtract(hlos_merged, banks_sorted):
         raise MemoryLayoutError("ABL HLOS grant extends outside physical DDR banks")
 
@@ -648,7 +868,7 @@ def extract_from_fdt(
     *,
     board_dts: Path | None = DEFAULT_BOARD_DTS,
     board_reserved=None,
-    sku_top_reserve: str = "auto",
+    sku_top_reserve: str,
     reject_reserved_overlap: bool = False,
     reject_unknown_reserved: bool = False,
     reject_unaligned_reserved: bool = False,
@@ -687,13 +907,14 @@ def load_json_layout(
     *,
     board_dts: Path | None = DEFAULT_BOARD_DTS,
     board_reserved=None,
-    sku_top_reserve: str = "none",
+    sku_top_reserve: str,
     reject_unaligned_reserved: bool = False,
 ) -> tuple[dict, dict]:
     """Load and validate an existing muyu-memory.json document.
 
-    Defaults sku_top_reserve='none' so reference files are read verbatim without
-    silently injecting policy reservations that are absent on disk.
+    Callers must specify ``sku_top_reserve`` explicitly: use ``'none'`` to read
+    reference files verbatim without injecting policy reservations, or ``'auto'`` /
+    ``'12g'`` to apply the conservative SM8635 12 GiB top-of-DRAM guard.
     """
     record = json.loads(Path(path).read_text(encoding="utf-8"))
     for key in ("banks", "granted", "reserved"):
@@ -1014,7 +1235,7 @@ def verify_boot_bundle_memory(bundle_bytes: bytes, expected_layout: dict) -> dic
                 )
 
     if mismatches:
-        raise MemoryLayoutError("Boot bundle /chosen memory map mismatch: " + "; ".join(mismatches))
+        raise LayoutMismatchError("Boot bundle /chosen memory map mismatch: " + "; ".join(mismatches))
 
     return {
         "verified": True,
@@ -1083,6 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Conservative 12 GiB top 1 MiB (0xafff00000..0xb00000000) policy: auto (12 GiB only, default), none (raw FDT/JSON), or 12g (require 12 GiB)",
     )
     parser.add_argument("--check", action="store_true", help="Read-only validation mode (never writes files)")
+    parser.add_argument("--check-stock-dtb", action="store_true", help="Reject ABL-injected live FDTs when checking --fdt as a pack --dtb input")
     parser.add_argument("--compare-json", type=Path, help="Read-only comparison against an existing JSON map")
     parser.add_argument("--verify-bundle", type=Path, help="Verify BOOT.BIN or boot.img /chosen memory map against FDT/JSON layout")
     parser.add_argument("--output", type=Path, help="Write JSON-compatible map (ignored/disallowed with --check)")
@@ -1098,6 +1320,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--verify-bundle is read-only and cannot be combined with --output")
     if args.verify_bundle is not None and args.render_board_header:
         parser.error("--verify-bundle requires --fdt or --json")
+    if args.check_stock_dtb and args.fdt is None:
+        parser.error("--check-stock-dtb requires --fdt")
 
     board_dts = None if args.no_board_reserved else args.board_dts
 
@@ -1108,8 +1332,14 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(render_board_reserved_header(args.board_dts))
             return 0
 
+        if args.check_stock_dtb:
+            report = validate_pack_dtb(args.fdt.read_bytes())
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
+
         parsed = None
         if args.fdt is not None:
+            # CLI owns the default --sku-top-reserve='auto' (12 GiB top guard on 12 GiB DDR only).
             compat, layout, parsed = extract_from_fdt(
                 args.fdt.read_bytes(),
                 board_dts=board_dts,
@@ -1119,6 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
                 reject_unaligned_reserved=args.reject_unaligned_reserved,
             )
         else:
+            # CLI owns the default --sku-top-reserve='auto' (override with 'none' for raw JSON view).
             compat, layout = load_json_layout(
                 args.json_path,
                 board_dts=board_dts,

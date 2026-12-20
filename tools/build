@@ -657,37 +657,36 @@ def verify_packed_boot_memory(bundle_path, dtb_path, memory_map):
     mem = runpy.run_path(str(REPO / 'tools/muyu-memory.py'))
     board_rsv = mem['board_reserved']()
     try:
+        # Match DarwinLoader.c / MuyuMemoryFdt.c default: apply 12 GiB top 1 MiB guard on 12 GiB DDR only.
         _, expected_layout, _ = dyn['extract_from_fdt'](
             dtb_path.read_bytes(),
             board_dts=None,
             board_reserved=board_rsv,
             sku_top_reserve='auto',
         )
-    except dyn['MemoryLayoutError'] as exc:
-        msg = str(exc)
-        pre_injected = (
-            'Missing /ddr-regions node' in msg
-            or 'Missing /reserved-memory node' in msg
-            or 'Missing ABL HLOS memory grants' in msg
-            or 'Missing DDR banks' in msg
-        )
-        if not pre_injected:
-            raise SystemExit(f'DTB memory layout validation failed for {dtb_path}: {exc}') from exc
+    except dyn['PreInjectedFdtError']:
+        # Pre-ABL stock DTB lacks injected DDR/HLOS topology; fall back to the verified memory map JSON
+        # with the same 'auto' 12 GiB guard policy used by the loader.
         _, expected_layout = dyn['load_json_layout'](
             memory_map,
             board_dts=None,
             board_reserved=board_rsv,
             sku_top_reserve='auto',
         )
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'DTB memory layout validation failed for {dtb_path}: {exc}') from exc
     try:
         return dyn['verify_boot_bundle_memory'](bundle_path.read_bytes(), expected_layout)
+    except dyn['LayoutMismatchError'] as exc:
+        raise SystemExit(f'{bundle_path}: {exc}') from exc
     except dyn['MemoryLayoutError'] as exc:
         raise SystemExit(f'{bundle_path}: {exc}') from exc
 
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
               data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k',
-              project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None):
+              project_image=None, project_trustcache=None, root_image=None, trust_inventory=None, boot_recipe=None,
+              allow_live_fdt=False):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
     if project_image is not None and (data_seed is None or trust_cache is None):
@@ -698,6 +697,20 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         raise ValueError('--root-image and --trust-inventory must be supplied together')
     if project_image is not None and (root_image is None or trust_inventory is None):
         raise ValueError('--project-image requires --root-image and --trust-inventory')
+    dyn = runpy.run_path(str(REPO / 'tools/muyu_memory_dynamic.py'))
+    try:
+        dyn['validate_pack_dtb'](dtb_path.read_bytes())
+    except dyn['LiveFdtError'] as exc:
+        if not allow_live_fdt:
+            raise SystemExit(
+                f'ERROR: {dtb_path}: {exc} (pass --allow-live-fdt to override)'
+            ) from exc
+        print(
+            f'WARNING: --allow-live-fdt enabled; packing live FDT {dtb_path}: {exc}',
+            file=sys.stderr,
+        )
+    except dyn['MemoryLayoutError'] as exc:
+        raise SystemExit(f'ERROR: Invalid --dtb {dtb_path}: {exc}') from exc
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
     deb_extract = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['extract']
@@ -856,6 +869,8 @@ def main():
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and caches')
     parser.add_argument('--memory-map', type=Path, help='target DDR/ABL map from tools/muyu-memory.py')
     parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
+    parser.add_argument('--allow-live-fdt', action='store_true',
+                        help='allow packing an ABL-injected live FDT as --dtb (emits a warning)')
     parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
                         help='daily removes diagnostic defaults and automatic reset (unverified on device)')
     parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k',
@@ -974,7 +989,7 @@ def main():
                   profile=args.profile, page_profile=args.page_profile,
                   project_image=args.project_image, project_trustcache=args.project_trustcache,
                   root_image=args.root_image, trust_inventory=args.trust_inventory,
-                  boot_recipe=boot_recipe)
+                  boot_recipe=boot_recipe, allow_live_fdt=args.allow_live_fdt)
 
 
 if __name__ == '__main__':

@@ -673,7 +673,20 @@ class ToolsBuildIsolationTest(unittest.TestCase):
             mem = root / "mem.json"
             dtb = root / "muyu.dtb"
             mem.write_text("{}", encoding="utf-8")
-            dtb.write_bytes(b"dtb")
+            oracle = runpy.run_path(str(REPO / "tests/boot/muyu_memory_oracle.py"))
+            dtb.write_bytes(
+                oracle["build_fdt"](
+                    (
+                        "",
+                        [("#address-cells", oracle["u32"](2)), ("#size-cells", oracle["u32"](2))],
+                        [
+                            ("ddr-regions", [], []),
+                            ("memory", [("device_type", b"memory\0"), ("reg", oracle["reg_pairs"]((0, 0)))], []),
+                            ("chosen", [("stdout-path", b"/soc/uart\0")], []),
+                        ],
+                    )
+                )
+            )
             (out_dir / "boot-inputs/tools/usr/bin").mkdir(parents=True)
             (out_dir / "boot-inputs/tools/usr/bin/dtc").write_bytes(b"")
             pin = self.build["PIN"]

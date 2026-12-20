@@ -176,7 +176,21 @@ class SyntheticBootBuildMixin:
         mem = make_memory_map(root / "muyu-memory.json")
         kc.write_bytes(make_minimal_fileset_kc())
         fd.write_bytes(b"FD" * 2048)
-        dtb.write_bytes(b"DTB" * 256)
+        # Minimal valid pre-ABL stock DTB so pack_boot's live-FDT guard accepts the fixture.
+        oracle = runpy.run_path(str(REPO_ROOT / "tests/boot/muyu_memory_oracle.py"))
+        dtb.write_bytes(
+            oracle["build_fdt"](
+                (
+                    "",
+                    [("#address-cells", oracle["u32"](2)), ("#size-cells", oracle["u32"](2))],
+                    [
+                        ("ddr-regions", [], []),
+                        ("memory", [("device_type", b"memory\0"), ("reg", oracle["reg_pairs"]((0, 0)))], []),
+                        ("chosen", [("stdout-path", b"/soc/uart\0")], []),
+                    ],
+                )
+            )
+        )
         return {
             "kc": kc,
             "fd": fd,
@@ -781,6 +795,38 @@ class ProjectImageWiringTest(SyntheticBootBuildMixin, unittest.TestCase):
                     self.assertEqual(cmd[cmd.index(flag) + 1], value)
                 boot_arg_idx = cmd.index("--boot-args") + 1
                 self.assertIn("project-image=1", cmd[boot_arg_idx].split())
+
+                # Live FDT must be rejected by pack_boot unless allow_live_fdt=True.
+                oracle = runpy.run_path(str(REPO_ROOT / "tests/boot/muyu_memory_oracle.py"))
+                live_dtb = root / "live.dtb"
+                live_dtb.write_bytes(
+                    oracle["build_fdt"](
+                        (
+                            "",
+                            [("#address-cells", oracle["u32"](2)), ("#size-cells", oracle["u32"](2))],
+                            [
+                                ("memory", [("device_type", b"memory\0"), ("reg", oracle["reg_pairs"]((0x80000000, 0x100000)))], []),
+                                ("chosen", [("kaslr-seed", b"\x00" * 8)], []),
+                            ],
+                        )
+                    )
+                )
+                with self.assertRaises(SystemExit) as ctx:
+                    build_mod["pack_boot"](
+                        output_dir, ext_in, fx["mem"], live_dtb,
+                        data_seed=fx["seed_path"], trust_cache=fx["combined_tc"], esp=True,
+                    )
+                self.assertIn("--allow-live-fdt", str(ctx.exception))
+                self.assertEqual(len(captured), 2)
+
+                with io.StringIO() as err_buf, mock.patch.object(sys, "stderr", err_buf):
+                    build_mod["pack_boot"](
+                        output_dir, ext_in, fx["mem"], live_dtb,
+                        data_seed=fx["seed_path"], trust_cache=fx["combined_tc"], esp=True,
+                        allow_live_fdt=True,
+                    )
+                    self.assertIn("WARNING: --allow-live-fdt enabled", err_buf.getvalue())
+                self.assertEqual(len(captured), 3)
             finally:
                 build_mod["pack_boot"].__globals__["run"] = orig_run
                 build_mod["pack_boot"].__globals__["container_image"] = orig_img

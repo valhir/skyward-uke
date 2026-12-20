@@ -31,6 +31,12 @@ MAX_MAIN = _DYN["MAX_MAIN"]
 MAX_EXCLUDED = _DYN["MAX_EXCLUDED"]
 MAX_OUTSIDE = _DYN["MAX_OUTSIDE"]
 MemoryLayoutError = _DYN["MemoryLayoutError"]
+PreInjectedFdtError = _DYN["PreInjectedFdtError"]
+LayoutMismatchError = _DYN["LayoutMismatchError"]
+LiveFdtError = _DYN["LiveFdtError"]
+STOCK_DTB_MAX_SIZE = _DYN["STOCK_DTB_MAX_SIZE"]
+validate_pack_dtb = _DYN["validate_pack_dtb"]
+inspect_pack_dtb = _DYN["inspect_pack_dtb"]
 _COMMENT_RE = re.compile(r'//[^\n]*|/\*.*?\*/', re.DOTALL)
 
 
@@ -116,7 +122,7 @@ def pairs(data):
     return [[a, a+n] for a, n in struct.iter_unpack('>QQ', data) if n]
 
 
-def extract(path, *, sku_top_reserve="auto"):
+def extract(path, *, sku_top_reserve):
     compat, _, _ = _DYN["extract_from_fdt"](
         Path(path).read_bytes(),
         board_dts=None,
@@ -126,7 +132,7 @@ def extract(path, *, sku_top_reserve="auto"):
     return compat
 
 
-def physical_layout(banks, hlos, reserved, *, sku_top_reserve="auto"):
+def physical_layout(banks, hlos, reserved, *, sku_top_reserve):
     return _DYN["physical_layout"](
         banks,
         hlos,
@@ -136,6 +142,8 @@ def physical_layout(banks, hlos, reserved, *, sku_top_reserve="auto"):
     )
 
 
+# TODO(unblock tools/boot-build-kc.py:313): keep default 'auto' temporarily because
+# tools/boot-build-kc.py has unrelated uncommitted edits and calls memory['load'](args.memory_map).
 def load(path, *, sku_top_reserve="auto"):
     if not path or not Path(path).is_file():
         raise ValueError('Provide --memory-map from tools/muyu-memory.py --fdt TARGET.dtb --output muyu-memory.json')
@@ -255,6 +263,7 @@ if __name__ == '__main__':
     try:
         if args.verify_bundle is not None:
             if args.fdt is not None:
+                # CLI argparse layer owns the default --sku-top-reserve='auto'.
                 _, layout, _ = _DYN["extract_from_fdt"](
                     args.fdt.read_bytes(),
                     board_dts=None,
@@ -262,10 +271,12 @@ if __name__ == '__main__':
                     sku_top_reserve=args.sku_top_reserve,
                 )
             else:
+                # CLI argparse layer owns the default --sku-top-reserve='auto'.
                 layout = load(args.memory_map, sku_top_reserve=args.sku_top_reserve)
             report = verify_boot_bundle_memory(args.verify_bundle.read_bytes(), layout)
             print(json.dumps(report, indent=2, sort_keys=True))
         else:
+            # CLI argparse layer owns the default --sku-top-reserve='auto'.
             info = extract(args.fdt, sku_top_reserve=args.sku_top_reserve)
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(info, indent=2) + '\n')

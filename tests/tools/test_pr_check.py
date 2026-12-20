@@ -29,6 +29,7 @@ SCRIPT_NAMES = (
     "check-patch-series.py",
     "check-pins.py",
     "check-boot-args-golden.py",
+    "check-preflash-bundles.py",
     "host-tests.py",
 )
 
@@ -229,6 +230,70 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn("SKIP    privacy-scan", output)
             self.assertIn("interrupted", output)
             self.assertIn("Summary: 1 passed, 0 failed, 11 skipped", output)
+
+    def test_preflash_plan_and_require_external_no_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "calls.log"
+            repo = make_fake_repo(Path(tmp), log_file=log)
+
+            plan = self._run_cli(repo, "--preflash", "--list")
+            self.assertEqual(plan.returncode, 0, plan.stderr)
+            self.assertIn("pr-check plan (preflash mode, read-only):", plan.stdout)
+            self.assertIn("[RUN ] boot-args", plan.stdout)
+            self.assertIn("--require-external", plan.stdout)
+            self.assertIn("[RUN ] verify-bundle", plan.stdout)
+            self.assertIn("[SKIP] host-tests", plan.stdout)
+            self.assertFalse(log.exists())
+
+            ext_dir = Path(tmp) / "custom-winf"
+            proc = self._run_cli(repo, "--preflash", "--preflash-dir", str(ext_dir))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PASS    boot-args", proc.stdout)
+            self.assertIn("PASS    verify-bundle", proc.stdout)
+            self.assertIn("SKIP    host-tests", proc.stdout)
+            self.assertIn("Summary: 12 passed, 0 failed, 1 skipped", proc.stdout)
+            calls = log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("check-boot-args-golden.py --require-external", calls)
+            self.assertIn(
+                f"check-preflash-bundles.py --require-external --external-dir {ext_dir}",
+                calls,
+            )
+
+            # Real script: missing external directory MUST fail (exit != 0), never SKIP.
+            missing_dir = Path(tmp) / "does-not-exist"
+            real_bundle_chk = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools/check-preflash-bundles.py"),
+                    "--require-external",
+                    "--external-dir",
+                    str(missing_dir),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(real_bundle_chk.returncode, 0)
+            self.assertIn("FAIL missing required preflash file(s)", real_bundle_chk.stderr)
+            self.assertNotIn("SKIP", real_bundle_chk.stdout + real_bundle_chk.stderr)
+
+            # In fake repo wired to exit 1 when external files are missing, --preflash fails loudly.
+            log2 = Path(tmp) / "calls2.log"
+            repo2_base = Path(tmp) / "r2"
+            repo2 = make_fake_repo(
+                repo2_base,
+                log_file=log2,
+                fail_map={
+                    "check-boot-args-golden.py": 1,
+                    "check-preflash-bundles.py": 1,
+                },
+            )
+            fail_run = self._run_cli(repo2, "--preflash")
+            self.assertEqual(fail_run.returncode, 1)
+            self.assertIn("FAIL    boot-args", fail_run.stdout)
+            self.assertIn("FAIL    verify-bundle", fail_run.stdout)
+            self.assertNotIn("SKIP    boot-args", fail_run.stdout)
+            self.assertNotIn("SKIP    verify-bundle", fail_run.stdout)
 
 
 if __name__ == "__main__":
