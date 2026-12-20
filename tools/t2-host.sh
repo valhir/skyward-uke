@@ -148,7 +148,7 @@ echo "Device-side staged image SHA-256 checks passed."
 # --- Push & launch device script detached ---
 adb_cmd push "$DEVICE_SCRIPT_LOCAL" "$DEVICE_SCRIPT_REMOTE"
 adb_cmd shell "chmod 700 $DEVICE_SCRIPT_REMOTE"
-adb_cmd shell "su -c 'rm -f $DEVICE_LOG && nohup sh $DEVICE_SCRIPT_REMOTE > $DEVICE_LOG 2>&1 &'"
+adb_cmd shell "su -c 'rm -f $DEVICE_LOG && T2_NEW_SHA=$NEW_SHA T2_OLD_SHA=$ROLLBACK_SHA nohup sh $DEVICE_SCRIPT_REMOTE > $DEVICE_LOG 2>&1 &'"
 
 echo "Launched $DEVICE_SCRIPT_REMOTE on device; polling $DEVICE_LOG..."
 
@@ -171,7 +171,7 @@ while true; do
         fi
     fi
 
-    result_line="$(printf '%s\n' "$log_snapshot" | grep -E '^RESULT=(OK|ROLLED_BACK|FAILED_MANUAL)$' | tail -n 1 || true)"
+    result_line="$(printf '%s\n' "$log_snapshot" | grep -oE '(^|[[:space:]])RESULT=(OK|ROLLED_BACK|FAILED_MANUAL)$' | tail -n 1 | sed 's/^[[:space:]]*//' || true)"
     case "$result_line" in
         RESULT=OK)
             exit 0

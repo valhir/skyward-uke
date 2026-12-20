@@ -33,6 +33,13 @@ T2_OLD_SHA="${T2_OLD_SHA:-e5806fdf18c87bc4b6284daf950aa19dd10f707aa778a0d83ab245
 T2_MOCK_MODE="${T2_MOCK_MODE:-0}"
 T2_FORCE_RECOVERY="${T2_FORCE_RECOVERY:-0}"
 T2_MAX_ROLLBACK_ATTEMPTS="${T2_MAX_ROLLBACK_ATTEMPTS:-3}" # 1 initial rollback + 2 retries
+if [ -z "${T2_DD:-}" ]; then
+    if [ -x /data/adb/ksu/bin/busybox ]; then
+        T2_DD="/data/adb/ksu/bin/busybox dd"
+    else
+        T2_DD="dd"
+    fi
+fi
 
 log() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"
@@ -75,13 +82,13 @@ dd_read_sha() {
     src_path="$1"
     if [ "$T2_MOCK_MODE" = "1" ]; then
         if [ -n "${T2_MOCK_NO_DIRECT:-}" ]; then
-            dd if="$src_path" bs="$T2_BS" count="$T2_COUNT" 2>/dev/null | calc_sha_stdin
+            $T2_DD if="$src_path" bs="$T2_BS" count="$T2_COUNT" 2>/dev/null | calc_sha_stdin
         else
-            dd if="$src_path" bs="$T2_BS" count="$T2_COUNT" iflag=direct 2>/dev/null | calc_sha_stdin
+            $T2_DD if="$src_path" bs="$T2_BS" count="$T2_COUNT" iflag=direct 2>/dev/null | calc_sha_stdin
         fi
     else
         # Device mode: iflag=direct is mandatory to bypass page cache.
-        dd if="$src_path" bs="$T2_BS" count="$T2_COUNT" iflag=direct 2>/dev/null | calc_sha_stdin
+        $T2_DD if="$src_path" bs="$T2_BS" count="$T2_COUNT" iflag=direct 2>/dev/null | calc_sha_stdin
     fi
 }
 
@@ -90,16 +97,16 @@ dd_write_image() {
     dst_path="$2"
     if [ "$T2_MOCK_MODE" = "1" ]; then
         if [ -n "${T2_MOCK_NO_FSYNC:-}" ]; then
-            dd if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=notrunc 2>&1
+            $T2_DD if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=notrunc 2>&1
             rc=$?
             sync
             return "$rc"
         fi
-        dd if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=fsync,notrunc 2>&1
+        $T2_DD if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=fsync,notrunc 2>&1
         return $?
     fi
     # Device mode: conv=fsync is mandatory to flush hardware buffers before readback.
-    dd if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=fsync 2>&1
+    $T2_DD if="$img_path" of="$dst_path" bs="$T2_BS" count="$T2_COUNT" conv=fsync 2>&1
 }
 
 log_manual_recovery() {
@@ -165,8 +172,8 @@ else
         log "RESULT=FAILED_MANUAL"
         exit 2
     fi
-    if ! dd if="$T2_TARGET_DEV" of=/dev/null bs="$T2_BS" count=1 iflag=direct >/dev/null 2>&1; then
-        log "ERROR dd iflag=direct unsupported or unreadable on $T2_TARGET_DEV"
+    if ! $T2_DD if="$T2_TARGET_DEV" of=/dev/null bs="$T2_BS" count=1 iflag=direct >/dev/null 2>&1; then
+        log "ERROR $T2_DD iflag=direct unsupported or unreadable on $T2_TARGET_DEV"
         log_manual_recovery
         log "RESULT=FAILED_MANUAL"
         exit 2
