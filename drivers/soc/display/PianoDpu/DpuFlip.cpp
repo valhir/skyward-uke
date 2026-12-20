@@ -325,12 +325,26 @@ struct Cookie {
   unsigned references = 1;   // window, plus any in-flight readouts
 };
 
+bool validCpuPageSize(uint64_t ps)
+{
+  return ps >= 4096 && (ps & (ps - 1)) == 0;
+}
+
+template <class ContainsPa, class ValidPage>
+bool aperturePageForSize(uint64_t pa, uint64_t ps, ContainsPa containsPa, ValidPage validPage)
+{
+  if (!validCpuPageSize(ps) || (pa & (ps - 1)) != 0) return false;
+  const uint64_t pn = pa / ps;
+  return pn <= UINT32_MAX && containsPa(pa) && validPage(ppnum_t(pn));
+}
+
 bool aperturePage(uint64_t pa)
 {
   // The allocator can supply pages outside the boot aperture after a server restart.
   // Use XNU's bank/hole map, also used by phystokv_range, rather than a contiguous envelope.
-  return page_size == 4096 && !(pa & 4095) && arm_aperture_contains_pa(pa) &&
-         pmap_valid_page(ppnum_t(pa >> 12));
+  return aperturePageForSize(pa, uint64_t(page_size),
+                             [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
+                             [](ppnum_t pn) { return pmap_valid_page(pn) != 0; });
 }
 
 // The 4 KiB pages of md (at most max); false with why when a segment is not 4 KiB aligned or there are too many.
@@ -608,7 +622,11 @@ class KernelHw {
     return flip::cachePages(count, [&](unsigned i) { return pages[i] & smmu::kOutMask; },
                             [verifiedBacking](uint64_t pa, unsigned &attr) {
                               if (!verifiedBacking && !aperturePage(pa)) return false;
-                              attr = pmap_cache_attributes(ppnum_t(pa >> 12));
+                              const uint64_t ps = uint64_t(page_size);
+                              if (!validCpuPageSize(ps)) return false;
+                              const uint64_t pn = pa / ps;
+                              if (pn > UINT32_MAX) return false;
+                              attr = pmap_cache_attributes(ppnum_t(pn));
                               return true;
                             }, VM_WIMG_MASK, VM_WIMG_WCOMB);
   }

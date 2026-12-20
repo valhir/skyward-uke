@@ -1460,6 +1460,38 @@ static void testSm8635RefreshAnd144HzModes() {
   CHECK(modes::classify(liveRestored).hz == 144u);
 }
 
+static void testPageGranularity4kAnd16k() {
+  auto validCpuPageSize = [](uint64_t ps) { return ps >= 4096 && (ps & (ps - 1)) == 0; };
+  auto aperturePageAt = [&](uint64_t pa, uint64_t ps, auto contains, auto valid) {
+    if (!validCpuPageSize(ps) || (pa & (ps - 1)) != 0) return false;
+    const uint64_t pn = pa / ps;
+    return pn <= UINT32_MAX && contains(pa) && valid(uint32_t(pn));
+  };
+  uint32_t seenPn = 0;
+  // 4 KiB equivalence with pa >> 12
+  CHECK(aperturePageAt(0x880001000ull, 4096, [](uint64_t) { return true; },
+                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(seenPn == uint32_t(0x880001000ull >> 12));
+  CHECK(!aperturePageAt(0x880001800ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  // 16 KiB CPU page: aligned address passes with pa / 16384; non-16K-aligned rejected; SMMU 4 KiB constants stay untouched
+  static_assert(smmu::kSlotBytes / 4096 == smmu::kSlotPages);
+  seenPn = 0;
+  CHECK(aperturePageAt(0x880004000ull, 16384, [](uint64_t) { return true; },
+                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(seenPn == uint32_t(0x880004000ull / 16384));
+  CHECK(!aperturePageAt(0x880001000ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  // Invalid page sizes and ppnum_t overflow rejected
+  for (uint64_t bad : {0ull, 512ull, 2048ull, 12288ull, 16385ull}) {
+    CHECK(!validCpuPageSize(bad));
+    CHECK(!aperturePageAt(0x880000000ull, bad, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  }
+  CHECK(!aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 4096ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 4096ull, 16384, [](uint64_t) { return true; },
+                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(seenPn == 0x40000000u);
+  CHECK(!aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 16384ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -1471,6 +1503,7 @@ int main() {
   testDpuCursorModuleAndFaultGrading();
   testRevertFullRestoreAndReadbackMismatch();
   testSm8635RefreshAnd144HzModes();
+  testPageGranularity4kAnd16k();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

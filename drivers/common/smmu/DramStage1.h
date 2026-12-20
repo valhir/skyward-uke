@@ -144,9 +144,19 @@ inline unsigned buildTables(const Map &m, uint64_t *pages, uint64_t pa, unsigned
   }
   return used <= max ? used : 0;
 }
+inline bool validCpuPage(uint64_t ps) { return ps >= kPage && (ps & (ps - 1)) == 0; }
+inline bool cpuPpnum(uint64_t pa, uint64_t ps, uint32_t *out)
+{
+  if (!validCpuPage(ps) || !out) return false;
+  const uint64_t pn = pa / ps;
+  if (pn > UINT32_MAX) return false;
+  *out = uint32_t(pn);
+  return true;
+}
 }  // namespace smmudram
 
 #ifdef KERNEL
+#include <mach/vm_param.h>
 extern "C" {
 extern uint64_t gPhysBase, gPhysSize;
 boolean_t pmap_valid_page(ppnum_t pn);
@@ -154,10 +164,18 @@ bool arm_vm_excluded_range(uint64_t pa, uint64_t *base, uint64_t *end);
 bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
 }
 namespace smmudram {
-inline void collectXnu(Map &m)
+inline void collectXnu(Map &m, uint64_t cpuPage = uint64_t(page_size))
 {
+  if (!validCpuPage(cpuPage)) {
+    m.count = 0;
+    m.overflow = false;
+    return;
+  }
   collect(m, gPhysBase, gPhysSize, arm_vm_excluded_range, arm_vm_outside_range,
-          [](uint64_t pa) { return pmap_valid_page(ppnum_t(pa / kPage)) != 0; });
+          [cpuPage](uint64_t pa) {
+            uint32_t pn = 0;
+            return cpuPpnum(pa, cpuPage, &pn) && pmap_valid_page(ppnum_t(pn)) != 0;
+          });
 }
 }  // namespace smmudram
 #endif

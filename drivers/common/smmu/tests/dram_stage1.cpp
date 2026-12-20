@@ -85,6 +85,51 @@ int main()
   Map o;
   for (unsigned i = 0; i <= Map::kMaxRuns; ++i) o.add(uint64_t(i) * 2 * kPage, uint64_t(i) * 2 * kPage + kPage);
   assert(o.overflow && !o.covers(0, kPage) && buildTables(o, nullptr, 0, ~0u) == 0);
-  std::printf("PASS: %llu MiB of XNU memory in %u table pages; carveouts, ramoops and MMIO unmapped\n",
+  // CPU page size contract: 4 KiB stays bit-for-bit equivalent to pa / kPage, while 16 KiB CPU pages divide by 16384
+  // without changing the 4 KiB SMMU device page table granularity.
+  assert(validCpuPage(4096) && validCpuPage(16384) && validCpuPage(65536));
+  assert(!validCpuPage(0) && !validCpuPage(2048) && !validCpuPage(12288) && !validCpuPage(4097));
+  uint32_t pn = 0;
+  for (uint64_t pa : {0x0ull, 0x81960000ull, 0x880000000ull, 0xafff00000ull, 0x3ffffff000ull}) {
+    assert(cpuPpnum(pa, 4096, &pn) && pn == uint32_t(pa / kPage) && pn == uint32_t(pa >> 12));
+  }
+  assert(cpuPpnum(0x880000000ull, 16384, &pn) && pn == uint32_t(0x880000000ull / 16384));
+  for (uint64_t off : {0x0ull, 0x1000ull, 0x2000ull, 0x3000ull}) {
+    uint32_t sub = 0;
+    assert(cpuPpnum(0x81960000ull + off, 16384, &sub) && sub == uint32_t(0x81960000ull / 16384));
+  }
+  assert(!cpuPpnum(0x880000000ull, 0, &pn) && !cpuPpnum(0x880000000ull, 12288, &pn) && !cpuPpnum(0x880000000ull, 2048, &pn));
+  assert(!cpuPpnum(0x880000000ull, 4096, nullptr));
+  assert(!cpuPpnum(uint64_t(UINT32_MAX + 1ull) * 4096ull, 4096, &pn));
+  assert(cpuPpnum(uint64_t(UINT32_MAX + 1ull) * 4096ull, 16384, &pn) && pn == 0x40000000u);
+  assert(!cpuPpnum(uint64_t(UINT32_MAX + 1ull) * 16384ull, 16384, &pn));
+  // On a 16 KiB XNU kernel, every granted physical frame in outside ranges is 16 KiB-aligned; check exact equality for whole
+  // 16 KiB pages (note the 4 KiB-only synthetic boundary 0xd4e23000 shares ppnum with 0xd4e20000).
+  Map m16;
+  auto valid16 = [&](uint64_t pa) {
+    uint32_t p16 = 0;
+    if (!cpuPpnum(pa, 16384, &p16)) return false;
+    const uint64_t base16 = uint64_t(p16) * 16384ull;
+    return valid(base16) && valid(base16 + 0x3000ull);
+  };
+  collect(m16, base, end - base, excluded, outside, valid16);
+  assert(!m16.overflow);
+  uint64_t want16 = m.bytes() - 0x3000ull;  // 0xd4e20000..0xd4e23000 is only 3 of 4 subpages in its 16 KiB frame
+  assert(m16.bytes() == want16);
+  assert(buildTables(m16, nullptr, 0, ~0u) > 0);
+  // And for a fully 16 KiB-aligned outside run, valid16 produces bit-for-bit identical 4 KiB SMMU tables.
+  Map m4a, m16a;
+  auto outside16 = [](unsigned i, uint64_t *b, uint64_t *e) { *b = 0x82000000; *e = 0x82020000; return i == 0; };
+  auto valid4a = [](uint64_t pa) { return pa >= 0x82004000 && pa < 0x82018000; };
+  auto valid16a = [&](uint64_t pa) {
+    uint32_t p16 = 0;
+    return cpuPpnum(pa, 16384, &p16) && valid4a(uint64_t(p16) * 16384ull);
+  };
+  collect(m4a, base, end - base, excluded, outside16, valid4a);
+  collect(m16a, base, end - base, excluded, outside16, valid16a);
+  assert(!m4a.overflow && !m16a.overflow && m16a.bytes() == m4a.bytes());
+  assert(buildTables(m16a, nullptr, 0, ~0u) == buildTables(m4a, nullptr, 0, ~0u));
+
+  std::printf("PASS: %llu MiB of XNU memory in %u table pages; carveouts, ramoops and MMIO unmapped (4K+16K CPU page contract ok)\n",
               (unsigned long long)(m.bytes() >> 20), n);
 }
