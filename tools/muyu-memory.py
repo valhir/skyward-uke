@@ -9,6 +9,45 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
+_COMMENT_RE = re.compile(r'//[^\n]*|/\*.*?\*/', re.DOTALL)
+
+
+def board_reserved(dts_text=None):
+    """Parse all /reserved-memory child regs from boards/muyu/muyu.dts using balanced braces."""
+    if dts_text is None:
+        dts_text = (ROOT / 'boards/muyu/muyu.dts').read_text()
+    raw = _COMMENT_RE.sub('', dts_text)
+    match = re.search(r'\breserved-memory\s*\{', raw)
+    if not match:
+        raise ValueError('Missing reserved-memory block in board DTS')
+    depth = 1
+    pos = match.end()
+    while pos < len(raw) and depth > 0:
+        ch = raw[pos]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        pos += 1
+    if depth != 0:
+        raise ValueError('Unbalanced braces in reserved-memory block')
+    block = raw[match.end():pos - 1]
+    for prop in ('#address-cells', '#size-cells'):
+        cell_match = re.search(rf'{prop}\s*=\s*<([^>]+)>', block)
+        if not cell_match or int(cell_match.group(1).strip(), 0) != 2:
+            raise ValueError(f'Board DTS reserved-memory requires {prop} = <2>')
+    regions = []
+    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', block):
+        nums = [int(x, 0) for x in cells.split()]
+        if not nums or len(nums) % 4 != 0:
+            raise ValueError(f'Board DTS reg cell count must be a positive multiple of 4: {cells!r}')
+        if any(not 0 <= n < (1 << 32) for n in nums):
+            raise ValueError(f'Board DTS reg cell out of uint32 range: {cells!r}')
+        for i in range(0, len(nums), 4):
+            regions.extend(pairs(struct.pack('>4I', *nums[i:i + 4])))
+    if not regions:
+        raise ValueError('Board DTS reserved-memory contains no reg intervals')
+    return regions
 
 
 def merge(intervals):
@@ -77,21 +116,39 @@ def pairs(data):
 def extract(path):
     dt, retained = nodes(path.read_bytes())
     for node in ('', '/reserved-memory'):
-        if any(int.from_bytes(dt[node][key], 'big') != 2 for key in ('#address-cells', '#size-cells')):
-            raise ValueError('Expected two address and two size cells')
+        if node not in dt:
+            raise ValueError(f'Missing {node or "/"} node in FDT')
+        for key in ('#address-cells', '#size-cells'):
+            raw = dt[node].get(key)
+            if raw is None or len(raw) != 4 or int.from_bytes(raw, 'big') != 2:
+                raise ValueError('Expected two address and two size cells')
+    if '/ddr-regions' not in dt:
+        raise ValueError('Missing /ddr-regions node (pre-ABL static DTB?)')
     banks = []
     for k, v in dt['/ddr-regions'].items():
         if re.fullmatch(r'region[0-9]+', k):
+            if len(v) < 16:
+                raise ValueError(f'/ddr-regions/{k} shorter than 16 bytes')
             banks.extend(pairs(v[:16]))
+    if not banks:
+        raise ValueError('Empty /ddr-regions node: no non-zero DDR banks (pre-ABL static DTB?)')
     banks.sort()
     hlos = []
-    for path, prop in dt.items():
+    for node_path, prop in dt.items():
         if prop.get('status', b'okay\0').rstrip(b'\0') not in (b'ok', b'okay'):
             continue
-        if path.count('/') == 1 and prop.get('device_type') == b'memory\0':
+        if node_path.count('/') == 1 and prop.get('device_type') == b'memory\0':
+            if 'reg' not in prop:
+                raise ValueError(f'Enabled memory node {node_path} missing reg property')
+            if len(prop['reg']) % 16 != 0:
+                raise ValueError(f'Misaligned reg length in {node_path}')
             hlos.extend(pairs(prop['reg']))
-        if path.startswith('/reserved-memory/') and path.count('/') == 2 and 'reg' in prop:
+        if node_path.startswith('/reserved-memory/') and node_path.count('/') == 2 and 'reg' in prop:
+            if len(prop['reg']) % 16 != 0:
+                raise ValueError(f'Misaligned reg length in {node_path}')
             retained.extend(pairs(prop['reg']))
+    if not hlos:
+        raise ValueError('Empty or all-zero /memory reg (pre-ABL static DTB?)')
     layout = physical_layout(banks, hlos, retained)
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 
@@ -106,9 +163,7 @@ def physical_layout(banks, hlos, reserved):
         raise ValueError('DDR banks overlap')
     # Include the board's firmware display, hypervisor and ramoops reservations
     # even when ABL omits their named nodes in the live Linux FDT.
-    board = (ROOT / 'boards/muyu/muyu.dts').read_text().split('reserved-memory {', 1)[1].split('};', 1)[0]
-    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
-        retained.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    retained.extend(board_reserved())
     hlos = merge(hlos)
     if not banks or not hlos or subtract(hlos, banks):
         raise ValueError('Missing or inconsistent DDR banks and ABL grants')
