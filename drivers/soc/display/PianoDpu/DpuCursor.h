@@ -1,0 +1,616 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Dual-LM DPU 10.x (SM8635 cliffs / muyu) hardware cursor plane helpers, state machine,
+// register snapshot/restore/readback verification, and fault grading.
+//
+// Module decomposition mirrors erhai's DpuCursor.h (capability check, split planning,
+// flush-mask calculation, pipe programming/restore), adapted to SM8635 DPU 10.x CTL_LAYER*
+// staging. NO SM8750 / DPU 12.0 hardware magic numbers are copied here.
+//
+// Unverified SM8635 DPU 10.x parameters (MUST be checked against stock SM8635 DPU 10.x
+// catalog / msm_drm.ko before enabling hardware cursor in production):
+//   - PE_OVERRIDE (SSPP_SRC_OP_MODE bit): unverified -> kept 0u (kOpModePeOverrideVerified=false)
+//   - SW_PIX_EXT (0x100/0x110/0x120 programming values): unverified (kSwPixExtVerified=false)
+//   - LM blending mode / const alpha (coverage vs premul, 8-bit vs 10-bit): existing repo
+//     placeholder values kept from DpuFlip.h (kBlendModeVerified=false)
+//   - QoS LUT values (danger/safe/creq0/creq1/cdp): unverified (kQosLutVerified=false);
+//     never hardcoded from SM8750 DPU 12.0 or sc7180 catalogs
+#pragma once
+#include <stdint.h>
+#include "DpuHw.h"
+#include "DpuSurvey.h"
+
+namespace pianodpu {
+namespace cursor {
+
+// ---------------------------------------------------------------------------------------------------- DPU 10.x constants
+constexpr uint32_t kMaxDim = 512u;
+constexpr uint32_t kCtlFlushSelfBit = 1u << 17;  // CTL_FLUSH bit for CTL staging/active registers (DpuHw.h)
+
+// Existing PianoDpu/DpuFlip.h linear BGRA8888 cursor format/unpack constants.
+// Verify against SM8635 DPU 10.x catalog during hardware bringup.
+constexpr uint32_t kFormatBgra = 0x000237ffu;
+constexpr uint32_t kUnpackBgra = 0x03020001u;
+
+// --- Unverified SM8635 DPU 10.x parameter gates (explicitly NOT copied from SM8750 / DPU 12.0) ---
+constexpr bool kOpModePeOverrideVerified = false;
+constexpr uint32_t kOpModePlaceholder = 0u;  // 待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 DPU 12.0 的 1u<<31）
+
+constexpr bool kSwPixExtVerified = false;
+// Register offsets already present in PianoDpu/DpuScale.h and PianoDpu/DpuCold.h;
+// DMA cursor programming values remain 待 SM8635 DPU 10.x 原厂目录核实.
+constexpr uint32_t kPixExtOffsets[3] = {0x100u, 0x110u, 0x120u};
+
+constexpr bool kBlendModeVerified = false;
+// Existing PianoDpu/DpuFlip.h placeholders (premul / 8-bit const alpha).
+// 预乘 vs 覆盖 alpha 及位宽布局待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 DPU 12.0 的 0x40000602u / 0x03ff0000u）.
+constexpr uint32_t kBlendOpPlaceholder = 0x00000600u;
+constexpr uint32_t kConstAlphaPlaceholder = 0x00ff00ffu;
+
+constexpr bool kQosLutVerified = false;
+// Offsets already present in PianoDpu/DpuFlip.h (danger, safe, creq0, creq1, cdp) and PianoDpu/DpuCold.h.
+// 具体 LUT 数值待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 SM8750 DPU 12.0 或 sc7180 数值）.
+constexpr uint32_t kQosOffsets[5] = {0x60u, 0x64u, 0x74u, 0x78u, 0x134u};
+
+// ---------------------------------------------------------------------------------------------------- CTL stage helper
+// Encode a DMA pipe's rect-0 stage in SM8635 DPU 10.x CTL_LAYER / CTL_LAYER_EXT..EXT4 registers
+// (matches DpuSurvey.h ctlPipeStage(), verified from stock msm_drm.ko).
+inline void setCtlDmaStage(uint32_t &l0, uint32_t &e1, uint32_t &e2, uint32_t &e4, unsigned dmaId, unsigned stage)
+{
+  const uint32_t s = stage & 0xfu;
+  if (dmaId == 0) {
+    l0 = (l0 & ~(7u << 18)) | ((s & 7u) << 18);
+    e1 = (e1 & ~0x10000u) | (((s >> 3) & 1u) << 16);
+  } else if (dmaId == 1) {
+    l0 = (l0 & ~(7u << 21)) | ((s & 7u) << 21);
+    e1 = (e1 & ~0x40000u) | (((s >> 3) & 1u) << 18);
+  } else if (dmaId == 2) {
+    e2 = (e2 & ~0xfu) | s;
+  } else if (dmaId == 3) {
+    e2 = (e2 & ~0xf0u) | (s << 4);
+  } else if (dmaId == 4) {
+    e4 = (e4 & ~0xfu) | s;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------- snapshots & plan
+struct QosValues {
+  uint32_t v[5] = {};
+};
+
+struct PixExtValues {
+  uint32_t v[3][3] = {};
+};
+
+struct SavedPipe {
+  bool captured = false;
+  uint32_t srcSize = 0, srcXy = 0, outSize = 0, outXy = 0;
+  uint32_t src0Addr = 0, ystride0 = 0, srcFormat = 0, unpack = 0;
+  uint32_t opMode = 0, ubwcStatic = 0, multirect = 0;
+  uint32_t fetchConfig = 0, qosCtrl = 0;
+  QosValues qos{};
+  PixExtValues pixExt{};
+};
+
+struct PipeSlot {
+  bool available = false;
+  unsigned pipe = 0;        // kPipes index (spare non-VIG DMA pipe)
+  unsigned lm = 0;          // LM index (left/right)
+  unsigned ctlStage = 2;    // CTL_LAYER stage (2..11 -> LM blend stage = ctlStage - 2)
+  int32_t panelX0 = 0;
+  int32_t panelX1 = 0;
+  uint32_t savedOp = 0, savedAlpha = 0;
+  SavedPipe savedPipe{};
+};
+
+struct Plan {
+  bool capable = false;
+  PipeSlot pipe[2]{};
+  uint32_t savedLayer[2] = {}, savedLayerExt[2] = {}, savedLayerExt2[2] = {}, savedLayerExt4[2] = {};
+  uint32_t savedFetchActive = 0;
+  uint32_t refFetchConfig = 0x87u;  // DPU_FETCH_CONFIG_RESET_VALUE (updated from primary pipe in flipPath)
+  uint32_t refQosCtrl = 0;
+};
+
+struct RequestTarget {
+  bool active = false;
+  uint32_t base = 0, stride = 0;
+  int32_t srcX = 0, srcY = 0, srcW = 0, srcH = 0, dstX = 0, dstY = 0;
+  bool operator==(const RequestTarget &o) const
+  {
+    if (!active && !o.active) return true;
+    return active == o.active && base == o.base && stride == o.stride &&
+           srcX == o.srcX && srcY == o.srcY && srcW == o.srcW && srcH == o.srcH &&
+           dstX == o.dstX && dstY == o.dstY;
+  }
+};
+
+struct SliceTarget {
+  bool active = false;
+  uint32_t addr = 0, stride = 0;
+  uint16_t srcX = 0, srcY = 0, outX = 0, outY = 0, w = 0, h = 0;
+  bool operator==(const SliceTarget &o) const
+  {
+    if (!active && !o.active) return true;
+    return active == o.active && addr == o.addr && stride == o.stride &&
+           srcX == o.srcX && srcY == o.srcY && outX == o.outX && outY == o.outY && w == o.w && h == o.h;
+  }
+  uint32_t srcSize() const { return (uint32_t(h) << 16) | w; }
+  uint32_t srcXy() const { return (uint32_t(srcY) << 16) | srcX; }
+  uint32_t outSize() const { return (uint32_t(h) << 16) | w; }
+  uint32_t outXy() const { return (uint32_t(outY) << 16) | outX; }
+};
+
+struct Target {
+  SliceTarget slice[2]{};
+  bool visible() const { return slice[0].active || slice[1].active; }
+  bool isSplit() const { return slice[0].active && slice[1].active; }
+  bool operator==(const Target &o) const { return slice[0] == o.slice[0] && slice[1] == o.slice[1]; }
+};
+
+// ---------------------------------------------------------------------------------------------------- register helpers
+template <class Hw>
+inline QosValues readQos(Hw &hw, uint64_t pipeBase)
+{
+  QosValues q{};
+  for (unsigned i = 0; i < 5; ++i) q.v[i] = hw.rd(pipeBase + kQosOffsets[i]);
+  return q;
+}
+
+template <class Hw>
+inline PixExtValues readPixExt(Hw &hw, uint64_t pipeBase)
+{
+  PixExtValues ext{};
+  for (unsigned c = 0; c < 3; ++c)
+    for (unsigned w = 0; w < 3; ++w)
+      ext.v[c][w] = hw.rd(pipeBase + kPixExtOffsets[c] + 4u * w);
+  return ext;
+}
+
+template <class Hw>
+inline void capturePipe(Hw &hw, uint64_t pipeBase, SavedPipe &sp)
+{
+  sp.srcSize = hw.rd(pipeBase + kSrcSize);
+  sp.srcXy = hw.rd(pipeBase + kSrcXy);
+  sp.outSize = hw.rd(pipeBase + kOutSize);
+  sp.outXy = hw.rd(pipeBase + kOutXy);
+  sp.src0Addr = hw.rd(pipeBase + kSrc0Addr);
+  sp.ystride0 = hw.rd(pipeBase + kYStride0);
+  sp.srcFormat = hw.rd(pipeBase + kSrcFormat);
+  sp.unpack = hw.rd(pipeBase + kUnpack);
+  sp.opMode = hw.rd(pipeBase + kOpMode);
+  sp.ubwcStatic = hw.rd(pipeBase + kUbwcStatic);
+  sp.multirect = hw.rd(pipeBase + kMultirect);
+  sp.fetchConfig = hw.rd(pipeBase + kFetchConfig);
+  sp.qosCtrl = hw.rd(pipeBase + kQosCtrl);
+  sp.qos = readQos(hw, pipeBase);
+  sp.pixExt = readPixExt(hw, pipeBase);
+  sp.captured = true;
+}
+
+template <class Hw>
+inline void restorePipeRegs(Hw &hw, uint64_t pipeBase, const SavedPipe &sp, bool restoreQos, bool restorePixExt)
+{
+  if (!sp.captured) return;
+  hw.wr(pipeBase + kSrcSize, sp.srcSize);
+  hw.wr(pipeBase + kSrcXy, sp.srcXy);
+  hw.wr(pipeBase + kOutSize, sp.outSize);
+  hw.wr(pipeBase + kOutXy, sp.outXy);
+  hw.wr(pipeBase + kSrc0Addr, sp.src0Addr);
+  hw.wr(pipeBase + kYStride0, sp.ystride0);
+  hw.wr(pipeBase + kSrcFormat, sp.srcFormat);
+  hw.wr(pipeBase + kUnpack, sp.unpack);
+  hw.wr(pipeBase + kOpMode, sp.opMode);
+  hw.wr(pipeBase + kUbwcStatic, sp.ubwcStatic);
+  hw.wr(pipeBase + kMultirect, sp.multirect);
+  hw.wr(pipeBase + kFetchConfig, sp.fetchConfig);
+  hw.wr(pipeBase + kQosCtrl, sp.qosCtrl);
+  if (restoreQos) {
+    for (unsigned i = 0; i < 5; ++i) hw.wr(pipeBase + kQosOffsets[i], sp.qos.v[i]);
+  }
+  if (restorePixExt) {
+    for (unsigned c = 0; c < 3; ++c)
+      for (unsigned w = 0; w < 3; ++w)
+        hw.wr(pipeBase + kPixExtOffsets[c] + 4u * w, sp.pixExt.v[c][w]);
+  }
+}
+
+template <class Hw, class Report>
+inline unsigned verifyPipeRegs(Hw &hw, uint64_t pipeBase, const char *name, const SavedPipe &sp,
+                               bool checkQos, bool checkPixExt, Report &&report)
+{
+  if (!sp.captured) return 0;
+  unsigned mismatches = 0;
+  auto chk = [&](const char *field, uint32_t off, uint32_t expected) {
+    const uint32_t actual = hw.rd(pipeBase + off);
+    if (actual != expected) {
+      ++mismatches;
+      report(name, field, off, expected, actual);
+    }
+  };
+  chk("src_size", kSrcSize, sp.srcSize);
+  chk("src_xy", kSrcXy, sp.srcXy);
+  chk("out_size", kOutSize, sp.outSize);
+  chk("out_xy", kOutXy, sp.outXy);
+  chk("src0_addr", kSrc0Addr, sp.src0Addr);
+  chk("ystride0", kYStride0, sp.ystride0);
+  chk("src_format", kSrcFormat, sp.srcFormat);
+  chk("unpack", kUnpack, sp.unpack);
+  chk("op_mode", kOpMode, sp.opMode);
+  chk("ubwc_static", kUbwcStatic, sp.ubwcStatic);
+  chk("multirect", kMultirect, sp.multirect);
+  chk("fetch_config", kFetchConfig, sp.fetchConfig);
+  chk("qos_ctrl", kQosCtrl, sp.qosCtrl);
+  if (checkQos) {
+    static const char *const kQosNames[5] = {"danger_lut", "safe_lut", "creq0", "creq1", "cdp_cntl"};
+    for (unsigned i = 0; i < 5; ++i) chk(kQosNames[i], kQosOffsets[i], sp.qos.v[i]);
+  }
+  if (checkPixExt) {
+    static const char *const kExtNames[3] = {"pixext_c0", "pixext_c1c2", "pixext_c3"};
+    for (unsigned c = 0; c < 3; ++c)
+      for (unsigned w = 0; w < 3; ++w)
+        chk(kExtNames[c], kPixExtOffsets[c] + 4u * w, sp.pixExt.v[c][w]);
+  }
+  return mismatches;
+}
+
+template <class Hw, class Report>
+inline unsigned verifyStageRegs(Hw &hw, uint64_t ctlBase, const Plan &p, Report &&report)
+{
+  if (!p.capable) return 0;
+  unsigned mismatches = 0;
+  auto chk = [&](const char *block, const char *field, uint64_t addr, uint32_t off, uint32_t expected) {
+    const uint32_t actual = hw.rd(addr);
+    if (actual != expected) {
+      ++mismatches;
+      report(block, field, off, expected, actual);
+    }
+  };
+  chk("CTL", "fetch_active", ctlBase + kCtlFetchActive, kCtlFetchActive, p.savedFetchActive);
+  for (unsigned i = 0; i < 2; ++i) {
+    const PipeSlot &cp = p.pipe[i];
+    const unsigned lm = cp.lm;
+    const char *name = kPipes[cp.pipe].name;
+    chk(name, "ctl_layer", ctlBase + kCtlLayerBase + 4u * lm, kCtlLayerBase + 4u * lm, p.savedLayer[i]);
+    chk(name, "ctl_layer_ext", ctlBase + kCtlLayerExtBase + 4u * lm, kCtlLayerExtBase + 4u * lm, p.savedLayerExt[i]);
+    chk(name, "ctl_layer_ext2", ctlBase + kCtlLayerExt2Base + 4u * lm, kCtlLayerExt2Base + 4u * lm, p.savedLayerExt2[i]);
+    chk(name, "ctl_layer_ext4", ctlBase + kCtlLayerExt4Base + 4u * lm, kCtlLayerExt4Base + 4u * lm, p.savedLayerExt4[i]);
+    const uint64_t lmBase = kMdp + kLmBase + kLmStride * lm;
+    const uint32_t stOff = lmStage(cp.ctlStage - 2u);
+    chk(name, "lm_blend_op", lmBase + stOff + kLmBlendOp, stOff + kLmBlendOp, cp.savedOp);
+    chk(name, "lm_const_alpha", lmBase + stOff + kLmConstAlpha, stOff + kLmConstAlpha, cp.savedAlpha);
+  }
+  return mismatches;
+}
+
+// ---------------------------------------------------------------------------------------------------- capability & plan
+// Allocate 2 spare non-VIG DMA pipes on dual-LM DPU 10.x paths for split HW cursor.
+inline bool capable(const Survey &s, int ctlIdx, unsigned lmMask, uint32_t splashPipes, Plan &out)
+{
+  out = Plan{};
+  if (ctlIdx < 0 || unsigned(ctlIdx) >= kCtlCount) return false;
+  const CtlRegs &ctl = s.ctls[ctlIdx];
+  unsigned lms[kLmCount] = {}, lmCount = 0;
+  for (unsigned l = 0; l < kLmCount; ++l)
+    if ((lmMask >> l) & 1u) lms[lmCount++] = l;
+  if (lmCount != 2 || ctl.layerActive != 0) return false;
+
+  unsigned lmLeft = lms[0], lmRight = lms[1];
+  if ((s.lms[lmLeft].opMode >> 31) != 0 && (s.lms[lmRight].opMode >> 31) == 0) {
+    lmLeft = lms[1];
+    lmRight = lms[0];
+  }
+  const LmView lv = viewLm(s.lms[lmLeft]), rv = viewLm(s.lms[lmRight]);
+  if (!lv.out.w || !rv.out.w || lv.out.w + rv.out.w != kPanelWidth ||
+      lv.out.h != kPanelHeight || rv.out.h != kPanelHeight)
+    return false;
+
+  unsigned spare[2] = {}, spareCount = 0;
+  for (unsigned i = 0; i < kPipeCount && spareCount < 2; ++i) {
+    if (kPipes[i].vig || ((splashPipes >> i) & 1u) || viewPipe(s.pipes[i]).configured) continue;
+    bool staged = false;
+    for (unsigned l = 0; l < kLmCount; ++l)
+      if (ctlPipeStage(ctl, l, i, 0) || ctlPipeStage(ctl, l, i, 1)) staged = true;
+    if (!staged) spare[spareCount++] = i;
+  }
+  if (spareCount != 2) return false;
+
+  const unsigned pairLm[2] = {lmLeft, lmRight};
+  for (unsigned idx = 0; idx < 2; ++idx) {
+    const unsigned lm = pairLm[idx];
+    unsigned maxSt = 0;
+    for (unsigned pi = 0; pi < kPipeCount; ++pi)
+      for (unsigned rec = 0; rec < 2; ++rec) {
+        const unsigned st = ctlPipeStage(ctl, lm, pi, rec);
+        if (st > maxSt) maxSt = st;
+      }
+    const unsigned cStage = maxSt >= 2u ? maxSt + 1u : 2u;
+    if (cStage < 2u || cStage - 2u >= kLmStages || cStage > 15u) {
+      out = Plan{};
+      return false;
+    }
+    out.savedLayer[idx] = ctl.layer[lm];
+    out.savedLayerExt[idx] = ctl.layerExt[lm];
+    out.savedLayerExt2[idx] = ctl.layerExt2[lm];
+    out.savedLayerExt4[idx] = ctl.layerExt4[lm];
+    PipeSlot &cp = out.pipe[idx];
+    cp.available = true;
+    cp.pipe = spare[idx];
+    cp.lm = lm;
+    cp.ctlStage = cStage;
+    cp.panelX0 = idx == 0 ? 0 : int32_t(lv.out.w);
+    cp.panelX1 = idx == 0 ? int32_t(lv.out.w) : int32_t(kPanelWidth);
+    cp.savedOp = s.lms[lm].op[cStage - 2u];
+    cp.savedAlpha = s.lms[lm].alpha[cStage - 2u];
+  }
+  out.savedFetchActive = ctl.fetchActive;
+  out.capable = true;
+  return true;
+}
+
+// Pure split geometry planner across the left/right LM boundary.
+inline Target plan(const Plan &p, const RequestTarget &ct)
+{
+  Target out{};
+  if (!p.capable || !ct.active || !ct.base || !ct.stride || ct.srcW <= 0 || ct.srcH <= 0 ||
+      ct.srcX < 0 || ct.srcY < 0 || ct.dstX < 0 || ct.dstY < 0 ||
+      uint64_t(ct.dstX) + uint64_t(ct.srcW) > kPanelWidth ||
+      uint64_t(ct.dstY) + uint64_t(ct.srcH) > kPanelHeight)
+    return out;
+  for (unsigned idx = 0; idx < 2; ++idx) {
+    const PipeSlot &cp = p.pipe[idx];
+    if (ct.dstX >= cp.panelX1 || (ct.dstX + ct.srcW) <= cp.panelX0) continue;
+    const int32_t sx0 = ct.dstX > cp.panelX0 ? ct.dstX : cp.panelX0;
+    const int32_t sx1 = (ct.dstX + ct.srcW) < cp.panelX1 ? (ct.dstX + ct.srcW) : cp.panelX1;
+    out.slice[idx] = SliceTarget{
+        true,
+        ct.base,
+        ct.stride,
+        uint16_t(ct.srcX + (sx0 - ct.dstX)),
+        uint16_t(ct.srcY),
+        uint16_t(sx0 - cp.panelX0),
+        uint16_t(ct.dstY),
+        uint16_t(sx1 - sx0),
+        uint16_t(ct.srcH),
+    };
+  }
+  return out;
+}
+
+inline uint32_t flushMask(const Plan &p, const bool (&wasActive)[2], const Target &next,
+                          bool rewriteCtl, bool copyQos, bool forceRestore)
+{
+  if (!p.capable) return 0u;
+  uint32_t mask = 0u;
+  bool fetchDirty = false;
+  for (unsigned idx = 0; idx < 2; ++idx) {
+    const PipeSlot &cp = p.pipe[idx];
+    const Pipe &pipe = kPipes[cp.pipe];
+    const bool prevOn = wasActive[idx];
+    const bool nowOn = next.slice[idx].active;
+    bool lmDirty = false;
+    bool ctlDirty = false;
+    if (forceRestore) {
+      mask |= 1u << pipe.flushBit;
+      lmDirty = true;
+      ctlDirty = true;
+      fetchDirty = true;
+    } else if (nowOn) {
+      mask |= 1u << pipe.flushBit;
+      lmDirty = true;
+      if (!prevOn || rewriteCtl) {
+        ctlDirty = true;
+        fetchDirty = true;
+      }
+      if (copyQos && !pipe.vig && pipe.id < 2 && !prevOn) mask |= 1u << pipe.flushBit;
+    } else if (prevOn || rewriteCtl) {
+      mask |= 1u << pipe.flushBit;
+      lmDirty = true;
+      ctlDirty = true;
+      fetchDirty = true;
+    }
+    if (lmDirty) mask |= 1u << kLmFlushBit[cp.lm];
+    if (ctlDirty) mask |= kCtlFlushSelfBit;
+  }
+  if (fetchDirty || rewriteCtl || forceRestore) mask |= kCtlFlushSelfBit;
+  return mask;
+}
+
+// Program or restore dual-LM cursor slices, LM blend/alpha, CTL_LAYER*, and CTL_FETCH_ACTIVE.
+// Adds every required pipe/LM/CTL bit into `flushMaskOut`.
+template <class Hw>
+inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
+                    uint32_t (&ctlLayer)[2], uint32_t (&ctlLayerExt)[2],
+                    uint32_t (&ctlLayerExt2)[2], uint32_t (&ctlLayerExt4)[2],
+                    uint32_t &ctlFetchActive, bool (&sliceActive)[2],
+                    const Target &next, bool rewriteCtl, bool copyQos, bool forceRestore,
+                    uint32_t &flushMaskOut)
+{
+  if (!p.capable) return;
+  bool fetchDirty = false;
+  for (unsigned idx = 0; idx < 2; ++idx) {
+    const PipeSlot &cp = p.pipe[idx];
+    const Pipe &pipe = kPipes[cp.pipe];
+    const bool wasActive = sliceActive[idx];
+    const SliceTarget &sl = next.slice[idx];
+    const bool nowActive = !forceRestore && sl.active;
+    const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
+    const uint32_t stOff = lmStage(cp.ctlStage - 2u);
+    const uint64_t pb = kMdp + pipe.base;
+    bool lmDirty = false;
+    bool ctlDirty = false;
+
+    if (forceRestore) {
+      restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/true, /*restorePixExt=*/true);
+      hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
+      hw.wr(lmBase + stOff + kLmBlendOp, cp.savedOp);
+      ctlLayer[idx] = p.savedLayer[idx];
+      ctlLayerExt[idx] = p.savedLayerExt[idx];
+      ctlLayerExt2[idx] = p.savedLayerExt2[idx];
+      ctlLayerExt4[idx] = p.savedLayerExt4[idx];
+      flushMaskOut |= 1u << pipe.flushBit;
+      lmDirty = true;
+      ctlDirty = true;
+      fetchDirty = true;
+    } else if (nowActive) {
+      if (copyQos && !pipe.vig && pipe.id < 2 && !wasActive) {
+        const QosValues q = readQos(hw, kMdp + kPipes[0].base);
+        for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], q.v[j]);
+        flushMaskOut |= 1u << pipe.flushBit;
+      }
+      hw.wr(pb + kSrcSize, sl.srcSize());
+      hw.wr(pb + kSrcXy, sl.srcXy());
+      hw.wr(pb + kOutSize, sl.outSize());
+      hw.wr(pb + kOutXy, sl.outXy());
+      hw.wr(pb + kSrc0Addr, sl.addr);
+      hw.wr(pb + kYStride0, sl.stride & 0xffffu);
+      hw.wr(pb + kSrcFormat, kFormatBgra);
+      hw.wr(pb + kUnpack, kUnpackBgra);
+      // PE_OVERRIDE and SW_PIX_EXT remain unverified on SM8635 DPU 10.x; keep opMode at 0u.
+      static_assert(!kOpModePeOverrideVerified && kOpModePlaceholder == 0u,
+                    "PE_OVERRIDE must be verified against SM8635 DPU 10.x catalog before enabling");
+      hw.wr(pb + kOpMode, kOpModePlaceholder);
+      hw.wr(pb + kUbwcStatic, 0u);
+      hw.wr(pb + kMultirect, 0u);
+      hw.wr(pb + kFetchConfig, p.refFetchConfig);
+      hw.wr(pb + kQosCtrl, p.refQosCtrl);
+      flushMaskOut |= 1u << pipe.flushBit;
+      lmDirty = true;
+      if (!wasActive || rewriteCtl) {
+        hw.wr(lmBase + stOff + kLmConstAlpha, kConstAlphaPlaceholder);
+        hw.wr(lmBase + stOff + kLmBlendOp, kBlendOpPlaceholder);
+        setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, cp.ctlStage);
+        ctlDirty = true;
+        ctlFetchActive |= 1u << pipe.activeBit;
+        fetchDirty = true;
+      }
+    } else if (wasActive || rewriteCtl) {
+      if (wasActive) {
+        restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/copyQos && !pipe.vig && pipe.id < 2,
+                        /*restorePixExt=*/false);
+        flushMaskOut |= 1u << pipe.flushBit;
+      }
+      hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
+      hw.wr(lmBase + stOff + kLmBlendOp, cp.savedOp);
+      lmDirty = true;
+      setCtlDmaStage(ctlLayer[idx], ctlLayerExt[idx], ctlLayerExt2[idx], ctlLayerExt4[idx], pipe.id, 0u);
+      ctlDirty = true;
+      ctlFetchActive &= ~(1u << pipe.activeBit);
+      fetchDirty = true;
+    }
+
+    if (lmDirty) flushMaskOut |= 1u << kLmFlushBit[cp.lm];
+    if (ctlDirty) {
+      hw.wr(ctlBase + kCtlLayerBase + 4u * cp.lm, ctlLayer[idx]);
+      hw.wr(ctlBase + kCtlLayerExtBase + 4u * cp.lm, ctlLayerExt[idx]);
+      hw.wr(ctlBase + kCtlLayerExt2Base + 4u * cp.lm, ctlLayerExt2[idx]);
+      hw.wr(ctlBase + kCtlLayerExt4Base + 4u * cp.lm, ctlLayerExt4[idx]);
+      flushMaskOut |= kCtlFlushSelfBit;
+    }
+    sliceActive[idx] = nowActive;
+  }
+  if (forceRestore) ctlFetchActive = p.savedFetchActive;
+  if (fetchDirty || rewriteCtl || forceRestore) {
+    hw.wr(ctlBase + kCtlFetchActive, ctlFetchActive);
+    flushMaskOut |= kCtlFlushSelfBit;
+  }
+}
+
+// ----------------------------------------------------------------------------------------- state machine & fault grading
+enum class State : uint8_t { disabled, idle, active, failed };
+
+inline State nextState(bool enabled, bool capable, bool cursorShown, bool failed)
+{
+  if (failed) return State::failed;
+  if (!enabled || !capable) return State::disabled;
+  return cursorShown ? State::active : State::idle;
+}
+
+inline const char *stateName(State s)
+{
+  return s == State::disabled ? "disabled"
+       : s == State::idle     ? "idle"
+       : s == State::active   ? "active"
+                              : "failed";
+}
+
+enum class FaultKind : uint8_t { none, missedLatch, underrun, ubwcError, smmuFault };
+enum class FaultAction : uint8_t { ignore, rejectFrame, revertAndStop };
+
+struct FaultPolicy {
+  uint32_t maxConsecutiveMissedLatch = 3;  // cursor-involved frames only; non-cursor stays strict (1)
+  uint32_t maxConsecutiveUnderrun = 3;     // cursor-involved frames only; non-cursor stays strict (1)
+  uint32_t maxConsecutiveErrors = 3;       // combined cap for alternating missedLatch/underrun (0 disables)
+};
+
+struct FaultStats {
+  uint64_t missedLatchFrames = 0;
+  uint64_t nonFatalUnderruns = 0;
+  uint64_t fatalEscalations = 0;
+  uint64_t smmuFaults = 0;
+  uint64_t ubwcErrors = 0;
+  uint32_t consecutiveMissedLatch = 0;
+  uint32_t consecutiveUnderruns = 0;
+  uint32_t consecutiveErrors = 0;
+};
+
+struct FaultTracker {
+  FaultPolicy policy{};
+  FaultStats stats{};
+
+  void resetConsecutive()
+  {
+    stats.consecutiveMissedLatch = 0;
+    stats.consecutiveUnderruns = 0;
+    stats.consecutiveErrors = 0;
+  }
+
+  void resetAll() { stats = FaultStats{}; }
+
+  FaultAction record(FaultKind kind, bool cursorInvolved)
+  {
+    switch (kind) {
+      case FaultKind::none:
+        return FaultAction::ignore;
+      case FaultKind::smmuFault:
+        ++stats.smmuFaults;
+        ++stats.fatalEscalations;
+        return FaultAction::revertAndStop;
+      case FaultKind::ubwcError:
+        ++stats.ubwcErrors;
+        ++stats.fatalEscalations;
+        return FaultAction::revertAndStop;
+      case FaultKind::missedLatch: {
+        ++stats.missedLatchFrames;
+        ++stats.consecutiveMissedLatch;
+        ++stats.consecutiveErrors;
+        const bool escalate = !cursorInvolved ||
+                              policy.maxConsecutiveMissedLatch <= 1 ||
+                              stats.consecutiveMissedLatch >= policy.maxConsecutiveMissedLatch ||
+                              (policy.maxConsecutiveErrors && stats.consecutiveErrors >= policy.maxConsecutiveErrors);
+        if (escalate) {
+          ++stats.fatalEscalations;
+          return FaultAction::revertAndStop;
+        }
+        return FaultAction::rejectFrame;
+      }
+      case FaultKind::underrun: {
+        ++stats.nonFatalUnderruns;
+        ++stats.consecutiveUnderruns;
+        ++stats.consecutiveErrors;
+        const bool escalate = !cursorInvolved ||
+                              policy.maxConsecutiveUnderrun <= 1 ||
+                              stats.consecutiveUnderruns >= policy.maxConsecutiveUnderrun ||
+                              (policy.maxConsecutiveErrors && stats.consecutiveErrors >= policy.maxConsecutiveErrors);
+        if (escalate) {
+          ++stats.fatalEscalations;
+          return FaultAction::revertAndStop;
+        }
+        return FaultAction::rejectFrame;
+      }
+    }
+    return FaultAction::revertAndStop;
+  }
+};
+
+}  // namespace cursor
+}  // namespace pianodpu

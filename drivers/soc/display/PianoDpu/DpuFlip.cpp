@@ -20,6 +20,10 @@
 //   piano-dpu-cadence=S   latched-flip intervals, clean and latch wait every S s (10 with piano-dpu-status, otherwise 0: off)
 //   piano-dpu-watch=S     the fault/underrun check while a surface is on the panel (default 10, 0 off; nothing wakes while the boot
 //                         framebuffer is)
+//   machdep.piano_dpu_cursor_enabled=0|1
+//                         registered only when level 4 and (piano-dpu-cursor=1 or piano-dpu-cursor-lab=1)
+//   machdep.piano_dpu_cursor_{rewrite_ctl,full_clean,copy_qos,pipe,rearm}
+//                         lab/experiment controls; registered only when level 4 and piano-dpu-cursor-lab=1
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -134,6 +138,109 @@ int cleanThreadsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
 }
 struct sysctl_oid gCleanThreadsOid;
 bool gCleanThreadsRegistered = false;
+
+// Cursor experiment controls.  Handlers only update uint32_t live words.  The flipper
+// consumes them at the beginning of a transaction, so no register programming occurs
+// in sysctl context and a control change cannot split a dual-LM update.
+int cursorControlSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  auto *live = static_cast<uint32_t *>(oidp->oid_arg1);
+  if (!live) return EINVAL;
+  int value = int(__atomic_load_n(live, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(live, uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
+int cursorPipeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  auto *live = static_cast<uint32_t *>(oidp->oid_arg1);
+  if (!live) return EINVAL;
+  int value = int(__atomic_load_n(live, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(live, uint32_t(value), __ATOMIC_RELEASE);
+  return 0;
+}
+int cursorRearmSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  auto *pending = static_cast<uint32_t *>(oidp->oid_arg1);
+  if (!pending) return EINVAL;
+  int value = 0;
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 1) return EINVAL;
+  __atomic_store_n(pending, 1u, __ATOMIC_RELEASE);
+  return 0;
+}
+struct sysctl_oid gCursorControlOids[4];
+struct sysctl_oid gCursorPipeOid, gCursorRearmOid;
+bool gCursorEnabledRegistered = false;
+bool gCursorLabControlsRegistered = false;
+void registerCursorControlSysctls(flip::Config *cfg)
+{
+  if (!cfg) return;
+  if ((cfg->cursorEnabled || cfg->cursorLab) && !gCursorEnabledRegistered) {
+    auto &oid = gCursorControlOids[3];
+    bzero(&oid, sizeof oid);
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "piano_dpu_cursor_enabled";
+    oid.oid_arg1 = &cfg->cursorEnabledLive;
+    oid.oid_handler = cursorControlSysctl;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "PianoDpu cursor enable control (0 or 1; applied at next flip)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+    gCursorEnabledRegistered = true;
+  }
+  if (!cfg->cursorLab || gCursorLabControlsRegistered) return;
+  const char *names[3] = {
+      "piano_dpu_cursor_rewrite_ctl", "piano_dpu_cursor_full_clean",
+      "piano_dpu_cursor_copy_qos"};
+  uint32_t *live[3] = {&cfg->cursorRewriteCtlLive, &cfg->cursorFullCleanLive,
+                       &cfg->cursorCopyQosLive};
+  for (unsigned i = 0; i < 3; ++i) {
+    auto &oid = gCursorControlOids[i];
+    bzero(&oid, sizeof oid);
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = names[i];
+    oid.oid_arg1 = live[i];
+    oid.oid_handler = cursorControlSysctl;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "PianoDpu cursor experiment control (0 or 1; applied at next flip)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+  }
+  bzero(&gCursorPipeOid, sizeof gCursorPipeOid);
+  gCursorPipeOid.oid_parent = &sysctl__machdep_children;
+  gCursorPipeOid.oid_number = OID_AUTO;
+  gCursorPipeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gCursorPipeOid.oid_name = "piano_dpu_cursor_pipe";
+  gCursorPipeOid.oid_arg1 = &cfg->cursorPipeLive;
+  gCursorPipeOid.oid_handler = cursorPipeSysctl;
+  gCursorPipeOid.oid_fmt = "I";
+  gCursorPipeOid.oid_descr = "PianoDpu cursor pipe experiment (0 DMA0/1, 1 DMA2/3; pending only)";
+  gCursorPipeOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gCursorPipeOid);
+  bzero(&gCursorRearmOid, sizeof gCursorRearmOid);
+  gCursorRearmOid.oid_parent = &sysctl__machdep_children;
+  gCursorRearmOid.oid_number = OID_AUTO;
+  gCursorRearmOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gCursorRearmOid.oid_name = "piano_dpu_cursor_rearm";
+  gCursorRearmOid.oid_arg1 = &cfg->cursorRearmPending;
+  gCursorRearmOid.oid_handler = cursorRearmSysctl;
+  gCursorRearmOid.oid_fmt = "I";
+  gCursorRearmOid.oid_descr = "PianoDpu cursor safe-boundary rearm request (write 1)";
+  gCursorRearmOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gCursorRearmOid);
+  gCursorLabControlsRegistered = true;
+}
 // Registered once at piano-dpu-flip=4 for the boot (a kext of the collection is never unloaded).
 void registerCleanThreadsSysctl(uint32_t *hw, uint32_t *cfg)
 {
@@ -960,16 +1067,29 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (!gCleanLock) cfg.cleanThreads = 1;
   cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
-  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 1) != 0;
+  cfg.cursorEnabled = bootArg("piano-dpu-cursor", 0) != 0;
   cfg.ubwcEnabled = bootArg("piano-dpu-ubwc", 2) != 0;
+  cfg.cursorDiagnostics = bootArg("piano-dpu-cursor-diagnostics", 0) != 0;
+  cfg.cursorRewriteCtl = bootArg("piano-dpu-cursor-rewrite-ctl", 0) != 0;
+  cfg.cursorCopyQos = bootArg("piano-dpu-cursor-copy-qos", 0) != 0;
+  cfg.cursorFullClean = bootArg("piano-dpu-cursor-full-clean", 0) != 0;
+  cfg.cursorLab = bootArg("piano-dpu-cursor-lab", 0) != 0;
+  cfg.cursorRewriteCtlLive = cfg.cursorRewriteCtl;
+  cfg.cursorCopyQosLive = cfg.cursorCopyQos;
+  cfg.cursorFullCleanLive = cfg.cursorFullClean;
+  cfg.cursorEnabledLive = cfg.cursorEnabled;
+  cfg.cursorPipeLive = 0;
+  cfg.cursorPipe = 0;
+  cfg.runtimeControlsInitialized = true;
   gHw.cleanPolicy = cfg.clean;
   gHw.cleanSkip = cfg.cleanSkip;
   gHw.cleanThreads = cfg.cleanThreads;
   if (cfg.level == 4) registerCleanThreadsSysctl(&gHw.cleanThreads, &cfg.cleanThreads);
+  if (cfg.level == 4 && (cfg.cursorEnabled || cfg.cursorLab)) registerCursorControlSysctls(&cfg);
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
-  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u",
+  note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u cursor-diag=%u cursor-rewrite-ctl=%u cursor-full-clean=%u cursor-lab=%u",
        cfg.level, cfg.irq, cfg.clean, cfg.flush, cfg.underrun, cfg.latchMs, cfg.watchS, smmuLevel, cfg.cleanThreads, cfg.cadenceS,
-       cfg.cursorEnabled, cfg.ubwcEnabled);
+       cfg.cursorEnabled, cfg.ubwcEnabled, cfg.cursorDiagnostics, cfg.cursorRewriteCtl, cfg.cursorFullClean, cfg.cursorLab);
   IOMemoryMap *mdss = mapIo(kMdss, kMdp + kMdpBytes - kMdss);
   if (!mdss) {
     stage(-6, "B1b: the MDSS/DPU block does not map");
@@ -1067,9 +1187,22 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (!paused) gFlipper.watch();
     const bool watching = !paused && gFlipper.watching();
     const bool failed = gFlipper.state == flip::State::failed;
-    if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+    bool labRearmed = false;
+    if (failed && gFlipper.cfg.cursorLab && gFlipper.revertComplete &&
+        __atomic_exchange_n(&gFlipper.cfg.cursorRearmPending, 0u, __ATOMIC_ACQ_REL)) {
+      gFlipper.state = flip::State::off;
+      gFlipper.failure = nullptr;
+      gFlipper.revertComplete = false;
+      gFlipper.rearmDeferredLogged = false;
+      gFlipper.cursorFaults.resetAll();
+      labRearmed = gFlipper.ladder(s, m, identity);
+      note("B1b: cursor lab rearm %s", labRearmed ? "ready" : "failed");
+    }
+    const bool failedAfterRearm = gFlipper.state == flip::State::failed;
+    if (labRearmed) __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
+    if (failedAfterRearm) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
     IOLockUnlock(lock);
-    if (failed) {
+    if (failedAfterRearm && !labRearmed) {
       IOLockLock(lock);
       gFlipper.summary(true);
       IOLockUnlock(lock);

@@ -722,7 +722,8 @@ private:
         Rect onPanel{};
     };
     bool dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete = false,
-                 const gopcompose::BaseGeometry *geometry = nullptr, const CursorFlipInfo *cursor = nullptr);
+                 const gopcompose::BaseGeometry *geometry = nullptr, const CursorFlipInfo *cursor = nullptr,
+                 bool cursorOnlyReuse = false);
     // The PianoDpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   piano-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to PianoDpu's
     //                           PCC (PianoDpuColorMatrix / PianoDpuGammaTable); 2 also lets PianoDpu read a whole 0xc0c-byte table
@@ -2861,7 +2862,8 @@ void NativeGopDisplay::clearAnchorCache()
 // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
 // hardware latched it. PianoDpu's service is looked up once a second until found (it registers only with piano-dpu=2).
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request, bool producerComplete,
-                               const gopcompose::BaseGeometry *geometry, const CursorFlipInfo *cursor)
+                               const gopcompose::BaseGeometry *geometry, const CursorFlipInfo *cursor,
+                               bool cursorOnlyReuse)
 {
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
@@ -2881,6 +2883,8 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
     *request = {};
     request->size = sizeof(*request);
     request->version = kPianoDpuFlipVersion;
+    if (cursorOnlyReuse)
+        request->flags |= kPianoDpuFlipFlagCursorOnlyReuse;
     bool normalized = false;
     bool ubwc = false;
     IOMemoryDescriptor *ubwcCompanion = nullptr;
@@ -3045,11 +3049,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
         return false;
     static unsigned refusals;
     if (surface && request->result != kPianoDpuFlipShown) {
-        const bool fatalDpu = request->result == kPianoDpuFlipUbwc ||
-                              request->result == kPianoDpuFlipFault ||
-                              request->result == kPianoDpuFlipUnderrun ||
-                              request->result == kPianoDpuFlipLatch ||
-                              (ubwc && request->result == kPianoDpuFlipOff);
+        const bool fatalDpu = pianoDpuFlipIsFatalForUbwc(request->result, ubwc);
         if (fatalDpu) {
             clearAnchorCache();
             if (__atomic_exchange_n(&gOpd2404DpuUbwcScanout, 0, __ATOMIC_ACQ_REL) != 0)
@@ -3342,7 +3342,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
         const bool flipOk = flipBase && dpuFlip(flipBase, &request, base ? frameCovered : true,
                                                 flipScaled ? &flipGeometry : nullptr,
-                                                fHwCursorMode ? &cursorInfo : nullptr);
+                                                fHwCursorMode ? &cursorInfo : nullptr,
+                                                !base && flipBase == fFlippedSurface);
         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
                    request.latchUs);
         if (flipOk) {

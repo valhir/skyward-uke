@@ -26,6 +26,7 @@
 
 constexpr uint32_t kPianoDpuFlipFlagUbwc4 = 1u << 0;         // scanout is 2-plane UBWC 4.0 'BGRA' (metaOffset/metaRowBytes valid)
 constexpr uint32_t kPianoDpuFlipFlagCursorPresent = 1u << 1; // stage HW cursor pipe alongside base frame (cursor* fields valid)
+constexpr uint32_t kPianoDpuFlipFlagCursorOnlyReuse = 1u << 2; // cursor-only update reuses the base currently held by NativeGopDisplay
 
 constexpr uint32_t kPianoDpuFlipOutCursorShown = 1u << 0;    // HW cursor pipe is staged and latched on panel
 
@@ -89,7 +90,7 @@ constexpr uintptr_t kPianoDpuFlipProducerComplete = 1;
 
 enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipShown = 0,     // latched: on the panel
-  kPianoDpuFlipOff,           // not serving: piano-dpu-flip below 4, not ready yet, or off for the boot after a failure
+  kPianoDpuFlipOff,              // service not serving: piano-dpu-flip below 4, not ready yet, or off for the boot after a failure
   kPianoDpuFlipFormat,        // not 'BGRA' (8-bit): 'RGhA' half float, 'b3a8' and the rest are copied
   kPianoDpuFlipPlanes,        // a planar surface
   kPianoDpuFlipSize,          // source ROI or backing does not fit the guarded SMMU window
@@ -103,7 +104,9 @@ enum PianoDpuFlipResult : uint32_t {
   kPianoDpuFlipUnderrun,      // an underrun: reverted, off for the boot
   kPianoDpuFlipVersionMismatch,
   kPianoDpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
-  kPianoDpuFlipUbwc,          // UBWC decode error reported by DPU: reverted, off for the boot
+  kPianoDpuFlipUbwc,             // UBWC decode error reported by DPU: reverted, off for the boot
+  kPianoDpuFlipCursorOff,        // HW cursor disabled or no spare cursor pipes (service stays ready; base UBWC unaffected)
+  kPianoDpuFlipCursorTransient,  // single-frame cursor missed latch or non-fatal underrun (frame rejected; service stays ready)
   kPianoDpuFlipResults
 };
 
@@ -154,8 +157,21 @@ inline bool pianoDpuFlipResultFits(uint32_t bytes)
 inline const char *pianoDpuFlipResultName(uint32_t r)
 {
   static const char *const names[kPianoDpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused", "ubwc"};
+                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused", "ubwc",
+                                                           "cursor-off", "cursor-transient"};
   return r < kPianoDpuFlipResults ? names[r] : "?";
+}
+
+// True only when a flip failure indicates a DPU/hardware revert or service-level shutdown
+// that must disable UBWC zero-copy scanout. Non-fatal cursor refusals (cursor-off,
+// cursor-transient) keep State::ready and never disable base UBWC scanout.
+inline bool pianoDpuFlipIsFatalForUbwc(uint32_t result, bool ubwc)
+{
+  return result == kPianoDpuFlipUbwc ||
+         result == kPianoDpuFlipFault ||
+         result == kPianoDpuFlipUnderrun ||
+         result == kPianoDpuFlipLatch ||
+         (ubwc && result == kPianoDpuFlipOff);
 }
 
 // How a surface's memory is prepared (wired) by a driver that is not its only holder: PianoDpu for a window, NativeGopDisplay's copy

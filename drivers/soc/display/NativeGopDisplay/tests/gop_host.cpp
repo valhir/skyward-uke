@@ -2543,9 +2543,43 @@ static void testDisplayPowerPublish()
   CHECK(direct.recordPublish(false) && direct.isPublishedOff());
 }
 
+static void testFlipResultFatalContract()
+{
+  CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipOff), "off") == 0);
+  CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipCursorOff), "cursor-off") == 0);
+  CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipCursorTransient), "cursor-transient") == 0);
+
+  // Non-fatal cursor refusals must never trigger fatalDpu or clear UBWC scanout.
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorOff, false));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorOff, true));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorTransient, false));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorTransient, true));
+
+  // Service-level off stays fatal for UBWC requests (and non-fatal for linear boot-time races).
+  CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipOff, true));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipOff, false));
+
+  // Hardware/DPU revert results remain fatal regardless of UBWC flag.
+  for (uint32_t fatal : {uint32_t(kPianoDpuFlipUbwc), uint32_t(kPianoDpuFlipFault),
+                         uint32_t(kPianoDpuFlipUnderrun), uint32_t(kPianoDpuFlipLatch)}) {
+    CHECK(pianoDpuFlipIsFatalForUbwc(fatal, false));
+    CHECK(pianoDpuFlipIsFatalForUbwc(fatal, true));
+  }
+
+  // Ordinary request validation refusals stay non-fatal.
+  for (uint32_t nonFatal : {uint32_t(kPianoDpuFlipFormat), uint32_t(kPianoDpuFlipPlanes),
+                            uint32_t(kPianoDpuFlipSize), uint32_t(kPianoDpuFlipStride),
+                            uint32_t(kPianoDpuFlipAlign), uint32_t(kPianoDpuFlipMemory),
+                            uint32_t(kPianoDpuFlipSlots), uint32_t(kPianoDpuFlipClean),
+                            uint32_t(kPianoDpuFlipPaused)}) {
+    CHECK(!pianoDpuFlipIsFatalForUbwc(nonFatal, true));
+  }
+}
+
 int main()
 {
     testPresentationContent();
+    testFlipResultFatalContract();
     testShotBusyDiagnostics();
     testRefreshContract();
     testVsyncPacing();
