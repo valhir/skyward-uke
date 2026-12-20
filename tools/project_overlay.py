@@ -7,10 +7,13 @@ CodeDirectory parsing, page-granularity enforcement, full trustcache coverage
 verification, and deterministic tar archive encapsulation described in
 docs/PROJECT-OVERLAY-PLAN.md.
 
-It uses only the Python standard library and never runs privileged commands
-(sudo, hdiutil attach, mount_apfs, adb, fastboot). Real read-only APFS/HFS+
-volume creation and DBRDISK1 packing remain wired to image/apfs_macos.py,
-image/build_volumes.py, and image/packed_ramdisk.py.
+It uses only the Python standard library plus lazy imports of existing
+repository image/* modules (image/apfs_macos.py, image/build_volumes.py,
+image/packed_ramdisk.py, image/trust_gate.py) and never adds third-party
+dependencies or runs adb/fastboot. Real read-only APFS volume creation via
+--backend dbrdisk requires macOS (hdiutil/newfs_apfs/mount_apfs/fsck_apfs/
+diskutil) or the Linux KVM APFS toolchain; missing prerequisites fail closed
+while --dry-run validates contracts offline.
 """
 from __future__ import annotations
 
@@ -37,9 +40,19 @@ PROJECT_VOLUME_UUID = "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3"
 PROJECT_MOUNTS_FILE = ".project-mounts"
 MAX_MOUNT_PATH_BYTES = 200
 MAX_PROJECT_MOUNTS_BYTES = 4000
+# kern_exec.c: #define NATIVE_PROJECT_LIST_BYTES 4096; vn_rdwr reads 4095 bytes and returns EFBIG if resid == 0.
+KERNEL_PROJECT_LIST_BYTES = 4096
+MAX_KERNEL_READABLE_MOUNTS_BYTES = KERNEL_PROJECT_LIST_BYTES - 2
+MAX_RAMDISK_FIELD_BYTES = 256 * 1024**2
+PROJECT_INVENTORY_PREFIX = "/image/Project/"
 TRUSTCACHE_NAMESPACE = "xiaomipad7pro-macos-project-overlay:"
 PROTOTYPE_ARCHIVE_FORMAT = "deterministic-ustar-v1"
+DBRDISK_BACKEND_FORMAT = "dbrdisk1-apfs-v1"
 PROTOTYPE_RUNTIME_STATUS = "host-prototype-unverified-on-device"
+SYNTHETIC_DBRDISK_RUNTIME_STATUS = "synthetic-builder-unverified-on-device"
+REAL_DBRDISK_RUNTIME_STATUS = "real-apfs-unverified-on-device"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+IMAGE_DIR = REPO_ROOT / "image"
 
 PAGESIZE_TO_SHIFT = {
     4096: 12,
@@ -178,12 +191,96 @@ class OverlayBuildResult:
     slices: tuple[MachOSliceRecord, ...]
 
 
+@dataclasses.dataclass(frozen=True)
+class ApfsBuildRequest:
+    """Inputs handed to a real or synthetic APFS volume builder callback."""
+
+    overlay_dir: Path
+    overlay_tar: Path
+    mounts_file: Path
+    output_disk: Path
+    volume_label: str
+    volume_uuid: str
+    size_mib: int
+    log_path: Path
+    mounts: tuple[str, ...]
+    recipe: dict[str, object]
+
+
+@dataclasses.dataclass(frozen=True)
+class ProjectDbdiskResult:
+    """In-memory result of validating and optionally packing a DBRDISK1(APFS) Project Overlay."""
+
+    manifest: dict[str, object]
+    manifest_bytes: bytes
+    manifest_sha256: str
+    archive_bytes: bytes
+    archive_sha256: str
+    trustcache_bytes: bytes
+    trustcache_sha256: str
+    dbdisk_bytes: bytes | None
+    dbdisk_sha256: str | None
+    budget: dict[str, object]
+    budget_bytes: bytes
+    slices: tuple[MachOSliceRecord, ...]
+    mounts: tuple[str, ...]
+    project_inventory_records: tuple[dict[str, object], ...]
+
+
 SignerCallback = Callable[[str, bytes, int], bytes]
+ApfsBuilderCallback = Callable[[ApfsBuildRequest], None]
+
+
+def _import_image_module(name: str):
+    """Lazily import a repository image/* module without third-party dependencies."""
+    image_dir = str(IMAGE_DIR)
+    if image_dir not in sys.path:
+        sys.path.insert(0, image_dir)
+    return __import__(name)
 
 
 def detect_host_tools() -> dict[str, str | None]:
     """Probe availability of APFS and signing tools without executing them."""
     return {name: shutil.which(name) for name in HOST_TOOLS}
+
+
+def detect_dbdisk_backend() -> dict[str, object]:
+    """Probe whether a real APFS volume builder backend is available on this host."""
+    if sys.platform == "darwin":
+        required = ("hdiutil", "newfs_apfs", "mount_apfs", "fsck_apfs", "diskutil")
+        missing = [tool for tool in required if shutil.which(tool) is None]
+        requires_sudo = os.geteuid() != 0
+        if requires_sudo and shutil.which("sudo") is None:
+            missing.append("sudo")
+        return {
+            "platform": "darwin",
+            "backend": "apfs_macos",
+            "available": not missing,
+            "missing_tools": missing,
+            "requires_sudo": requires_sudo,
+        }
+    if sys.platform == "linux":
+        missing = [
+            tool
+            for tool in ("qemu-system-x86_64", "busybox", "tar", "cpio")
+            if shutil.which(tool) is None
+        ]
+        if not Path("/dev/kvm").exists():
+            missing.append("/dev/kvm")
+        return {
+            "platform": "linux",
+            "backend": "build_volumes",
+            "available": not missing,
+            "missing_tools": missing,
+            "requires_sudo": False,
+        }
+    return {
+        "platform": sys.platform,
+        "backend": None,
+        "available": False,
+        "missing_tools": ["darwin-apfs-or-linux-kvm-apfs"],
+        "requires_sudo": False,
+    }
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -279,21 +376,43 @@ def _path_is_under(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
-def validate_mounts(mounts: Iterable[object], entry_paths: Iterable[str]) -> tuple[str, ...]:
-    """Validate project_mounts against kernel native_project_view() and shared-dir rules."""
+def _validate_mount_limit(max_bytes: int) -> int:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise OverlayError(f"invalid max_bytes limit for {PROJECT_MOUNTS_FILE}: {max_bytes!r}")
+    if max_bytes > MAX_KERNEL_READABLE_MOUNTS_BYTES:
+        raise OverlayError(
+            f"max_bytes ({max_bytes}) exceeds kernel readable {PROJECT_MOUNTS_FILE} cap "
+            f"{MAX_KERNEL_READABLE_MOUNTS_BYTES} (NATIVE_PROJECT_LIST_BYTES={KERNEL_PROJECT_LIST_BYTES})"
+        )
+    return max_bytes
+
+
+def _validate_mount_list(
+    mounts: Iterable[object],
+    *,
+    check_shared: bool = True,
+    preserve_order: bool = False,
+) -> tuple[str, ...]:
     validated: list[str] = []
     seen: set[str] = set()
     for raw in mounts:
+        if not isinstance(raw, str):
+            raise OverlayError(f"invalid mount: expected string, got {raw!r}")
+        if raw != raw.strip():
+            raise OverlayError(f"invalid mount: leading or trailing whitespace forbidden: {raw!r}")
         mount = normalize_rel_path(raw, label="mount")
+        if ".." in mount:
+            raise OverlayError(f"invalid mount: '..' substring forbidden by kernel: {mount!r}")
         if len(mount.encode("utf-8")) > MAX_MOUNT_PATH_BYTES:
             raise OverlayError(f"mount path exceeds {MAX_MOUNT_PATH_BYTES} bytes: {mount}")
         if mount in seen:
             raise OverlayError(f"duplicate mount path: {mount}")
-        for shared in DISALLOWED_SHARED_DIRS:
-            if _path_is_under(mount, shared) or _path_is_under(shared, mount):
-                raise OverlayError(
-                    f"mount overlaps writable shared directory {shared!r}: {mount}"
-                )
+        if check_shared:
+            for shared in DISALLOWED_SHARED_DIRS:
+                if _path_is_under(mount, shared) or _path_is_under(shared, mount):
+                    raise OverlayError(
+                        f"mount overlaps writable shared directory {shared!r}: {mount}"
+                    )
         seen.add(mount)
         validated.append(mount)
 
@@ -305,27 +424,122 @@ def validate_mounts(mounts: Iterable[object], entry_paths: Iterable[str]) -> tup
             if i != j and other.startswith(mount + "/"):
                 raise OverlayError(f"project mount contains another: {mount!r} contains {other!r}")
 
+    if preserve_order:
+        return tuple(validated)
+    return tuple(sorted(validated, key=lambda s: s.encode("utf-8")))
+
+
+def _check_entries_against_mounts(mounts: tuple[str, ...], entry_paths: Iterable[str]) -> None:
     entries = list(entry_paths)
-    for mount in validated:
+    for mount in mounts:
         if not any(path.startswith(mount + "/") for path in entries):
             raise OverlayError(f"project mount has no entries: {mount}")
-
     for path in entries:
-        if not any(path.startswith(mount + "/") for mount in validated):
+        if not any(path.startswith(mount + "/") for mount in mounts):
             raise OverlayError(f"entry lies outside declared project mounts: {path}")
 
-    listing = format_project_mounts(validated)
-    if len(listing) > MAX_PROJECT_MOUNTS_BYTES:
+
+def validate_mounts(mounts: Iterable[object], entry_paths: Iterable[str]) -> tuple[str, ...]:
+    """Validate project_mounts against kernel native_project_view() and shared-dir rules."""
+    ordered = _validate_mount_list(mounts, check_shared=True)
+    _check_entries_against_mounts(ordered, entry_paths)
+    listing = format_project_mounts(ordered)
+    if len(listing) > MAX_PROJECT_MOUNTS_BYTES or len(listing) > MAX_KERNEL_READABLE_MOUNTS_BYTES:
         raise OverlayError(
-            f"{PROJECT_MOUNTS_FILE} ({len(listing)} bytes) exceeds {MAX_PROJECT_MOUNTS_BYTES}-byte limit"
+            f"{PROJECT_MOUNTS_FILE} ({len(listing)} bytes) exceeds {MAX_PROJECT_MOUNTS_BYTES}-byte limit "
+            f"(kernel NATIVE_PROJECT_LIST_BYTES={KERNEL_PROJECT_LIST_BYTES}, "
+            f"max readable {MAX_KERNEL_READABLE_MOUNTS_BYTES})"
         )
-    return tuple(sorted(validated, key=lambda s: s.encode("utf-8")))
+    return ordered
 
 
 def format_project_mounts(mounts: Iterable[str]) -> bytes:
     """Serialize .project-mounts in the exact format read by kernel native_project_prepare()."""
     ordered = sorted(mounts, key=lambda s: s.encode("utf-8"))
     return "".join(f"{m}\n" for m in ordered).encode("utf-8")
+
+
+def render_project_mounts(
+    mounts: Iterable[object],
+    *,
+    entry_paths: Iterable[str] | None = None,
+    check_shared: bool = True,
+    max_bytes: int = MAX_PROJECT_MOUNTS_BYTES,
+) -> bytes:
+    """Validate mounts and render deterministic /.project-mounts bytes matching kernel/build_volumes rules."""
+    limit = _validate_mount_limit(max_bytes)
+    ordered = _validate_mount_list(mounts, check_shared=check_shared)
+    if entry_paths is not None:
+        _check_entries_against_mounts(ordered, entry_paths)
+    listing = format_project_mounts(ordered)
+    if len(listing) > limit:
+        raise OverlayError(
+            f"{PROJECT_MOUNTS_FILE} ({len(listing)} bytes) exceeds {limit}-byte limit "
+            f"(kernel NATIVE_PROJECT_LIST_BYTES={KERNEL_PROJECT_LIST_BYTES}, "
+            f"max readable {MAX_KERNEL_READABLE_MOUNTS_BYTES})"
+        )
+    return listing
+
+
+def validate_project_mounts_bytes(
+    data: bytes | bytearray,
+    *,
+    check_shared: bool = True,
+    max_bytes: int = MAX_PROJECT_MOUNTS_BYTES,
+) -> tuple[str, ...]:
+    """Strictly validate raw /.project-mounts file bytes against kernel and builder contracts."""
+    if not isinstance(data, (bytes, bytearray)):
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} payload must be bytes")
+    raw = bytes(data)
+    limit = _validate_mount_limit(max_bytes)
+    if not raw:
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} is empty")
+    if len(raw) > limit:
+        raise OverlayError(
+            f"{PROJECT_MOUNTS_FILE} ({len(raw)} bytes) exceeds {limit}-byte limit "
+            f"(kernel NATIVE_PROJECT_LIST_BYTES={KERNEL_PROJECT_LIST_BYTES}, "
+            f"max readable {MAX_KERNEL_READABLE_MOUNTS_BYTES})"
+        )
+    if b"\x00" in raw:
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} contains NUL byte")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} is not valid UTF-8: {exc}") from exc
+    if "\r" in text:
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} contains CR line ending")
+    if not text.endswith("\n"):
+        raise OverlayError(f"{PROJECT_MOUNTS_FILE} must end with a single LF newline")
+    lines = text[:-1].split("\n")
+    for idx, line in enumerate(lines, start=1):
+        if not line:
+            raise OverlayError(f"{PROJECT_MOUNTS_FILE} line {idx}: empty line forbidden")
+    return _validate_mount_list(lines, check_shared=check_shared, preserve_order=True)
+
+
+def validate_project_mounts_file(
+    path: Path | str,
+    *,
+    check_shared: bool = True,
+    max_bytes: int = MAX_PROJECT_MOUNTS_BYTES,
+) -> tuple[str, ...]:
+    """Validate an on-disk /.project-mounts regular file without following symlinks."""
+    limit = _validate_mount_limit(max_bytes)
+    mounts_path = Path(path)
+    st = mounts_path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OverlayError(f"{mounts_path}: {PROJECT_MOUNTS_FILE} must not be a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        raise OverlayError(f"{mounts_path}: {PROJECT_MOUNTS_FILE} must be a regular file")
+    if st.st_size > limit:
+        raise OverlayError(
+            f"{mounts_path}: {PROJECT_MOUNTS_FILE} ({st.st_size} bytes) exceeds {limit}-byte limit "
+            f"(kernel NATIVE_PROJECT_LIST_BYTES={KERNEL_PROJECT_LIST_BYTES}, "
+            f"max readable {MAX_KERNEL_READABLE_MOUNTS_BYTES})"
+        )
+    return validate_project_mounts_bytes(
+        mounts_path.read_bytes(), check_shared=check_shared, max_bytes=limit
+    )
 
 
 def _parse_load_commands(
@@ -1107,22 +1321,626 @@ def verify_overlay_archive(
     }
 
 
+def _project_inventory_records(slices: Iterable[MachOSliceRecord]) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "path": PROJECT_INVENTORY_PREFIX + rec.path,
+            "cpu": rec.cpu,
+            "subtype": rec.subtype,
+            "filetype": rec.filetype,
+            "hash_type": rec.hash_type,
+            "cdhash": rec.cdhash,
+        }
+        for rec in slices
+    )
+
+
+def _assert_image_constants_aligned(build_volumes: object, packed_ramdisk: object) -> None:
+    vol_uuid = build_volumes.UUID.get("Project")  # type: ignore[attr-defined]
+    if vol_uuid != PROJECT_VOLUME_UUID:
+        raise OverlayError(
+            f"image/build_volumes.py Project UUID {vol_uuid!r} != {PROJECT_VOLUME_UUID!r}"
+        )
+    if build_volumes.MOUNTS != PROJECT_MOUNTS_FILE:  # type: ignore[attr-defined]
+        raise OverlayError(
+            f"image/build_volumes.py MOUNTS {build_volumes.MOUNTS!r} != {PROJECT_MOUNTS_FILE!r}"  # type: ignore[attr-defined]
+        )
+    if packed_ramdisk.MAX_INPUT != MAX_RAMDISK_FIELD_BYTES:  # type: ignore[attr-defined]
+        raise OverlayError(
+            f"image/packed_ramdisk.py MAX_INPUT {packed_ramdisk.MAX_INPUT} != {MAX_RAMDISK_FIELD_BYTES}"  # type: ignore[attr-defined]
+        )
+
+
+def _default_apfs_builder(
+    request: ApfsBuildRequest,
+    *,
+    release: str | None = None,
+    kernel: Path | None = None,
+) -> None:
+    """Invoke the repository's real macOS (apfs_macos.py) or Linux KVM (build_volumes.py) APFS builder."""
+    probe = detect_dbdisk_backend()
+    if not probe["available"]:
+        missing = ", ".join(str(item) for item in probe["missing_tools"])  # type: ignore[union-attr]
+        raise OverlayError(
+            f"missing APFS build prerequisite(s) on {probe['platform']}: {missing}; "
+            "real DBRDISK1(APFS) creation requires macOS (hdiutil/newfs_apfs/mount_apfs/fsck_apfs/diskutil) "
+            "or Linux KVM APFS toolchain (image/build_volumes.py:project()); "
+            "pass --dry-run to validate contracts offline"
+        )
+    if request.volume_uuid != PROJECT_VOLUME_UUID:
+        raise OverlayError(
+            f"volume_uuid {request.volume_uuid!r} does not match kernel constant {PROJECT_VOLUME_UUID}"
+        )
+    build_volumes = _import_image_module("build_volumes")
+    build_volumes.project_mounts(request.recipe)
+    build_volumes.empty(request.output_disk, request.size_mib << 20)
+    if sys.platform == "darwin":
+        apfs_macos = _import_image_module("apfs_macos")
+        apfs_macos.format_volume(request.output_disk, request.volume_label, request.volume_uuid)
+        apfs_macos.stage_project(
+            request.output_disk, request.overlay_tar, PROJECT_MOUNTS_FILE, request.log_path
+        )
+        return
+    if sys.platform == "linux":
+        apfs_vm = _import_image_module("apfs_vm")
+        work = request.log_path.parent
+        tools = apfs_vm.Tools(work, release, kernel)
+        apfs_vm.run(
+            [tools.mkapfs(), "-L", request.volume_label, "-u", request.volume_uuid, request.output_disk]
+        )
+        with tempfile.TemporaryDirectory(dir=work) as tmpdir:
+            build_volumes.project(tools, request.output_disk, Path(tmpdir), request.recipe)
+        return
+    raise OverlayError(f"unsupported platform for real APFS volume creation: {sys.platform}")
+
+
+def _verify_raw_apfs_container(disk: Path, expected_uuid: str, packed_ramdisk: object) -> None:
+    """Confirm disk is a page-aligned raw APFS container (NXSB) whose APSB UUID matches expected_uuid."""
+    apfs_macos = _import_image_module("apfs_macos")
+    page = int(packed_ramdisk.PAGE)  # type: ignore[attr-defined]
+    logical = disk.stat().st_size
+    if logical < page * 2 or logical % page != 0:
+        raise OverlayError(
+            f"{disk}: raw APFS image size ({logical} bytes) must be at least {page * 2} and {page}-byte aligned"
+        )
+    expected_raw_uuid = uuid.UUID(expected_uuid).bytes
+    matched_apsb = 0
+    with disk.open("rb") as stream:
+        block0 = stream.read(page)
+        if len(block0) != page or block0[32:36] != b"NXSB":
+            raise OverlayError(f"{disk}: expected raw APFS container superblock (NXSB) at offset 32")
+        if apfs_macos.fletcher64(block0) != block0[:8]:
+            raise OverlayError(f"{disk}: APFS container superblock (NXSB) Fletcher-64 checksum mismatch")
+        fd = stream.fileno()
+        ranges = list(packed_ramdisk.data_ranges(stream, logical))  # type: ignore[attr-defined]
+        if not ranges:
+            ranges = [(0, logical)]
+        for start, end in ranges:
+            block_off = (start // page) * page
+            while block_off < end:
+                raw = os.pread(fd, page, block_off)
+                if len(raw) == page and raw[32:36] == b"APSB" and apfs_macos.fletcher64(raw) == raw[:8]:
+                    actual_raw_uuid = raw[0xF0:0x100]
+                    if actual_raw_uuid != expected_raw_uuid:
+                        actual_str = str(uuid.UUID(bytes=actual_raw_uuid)).upper()
+                        raise OverlayError(
+                            f"{disk}: APSB volume UUID {actual_str} does not match expected {expected_uuid}"
+                        )
+                    matched_apsb += 1
+                block_off += page
+    if matched_apsb < 1:
+        raise OverlayError(
+            f"{disk}: no valid APFS volume superblock (APSB) with UUID {expected_uuid} found"
+        )
+
+
+def _collect_overlay_dir_entries(
+    overlay_dir: Path,
+    *,
+    pagesize: int,
+    signer: SignerCallback | None = None,
+) -> tuple[list[OverlayEntry], tuple[str, ...] | None]:
+    """Walk a validated overlay directory without following symlinks and return (entries, existing_mounts)."""
+    root = Path(overlay_dir)
+    root_st = root.lstat()
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise OverlayError(f"{root}: overlay directory must be a real directory (not a symlink)")
+
+    entries_by_path: dict[str, OverlayEntry] = {}
+    existing_mounts: tuple[str, ...] | None = None
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        current, prefix = stack.pop()
+        with os.scandir(current) as it:
+            children = sorted(it, key=lambda e: os.fsencode(e.name))
+        for child in children:
+            rel = f"{prefix}/{child.name}" if prefix else child.name
+            child_path = Path(child.path)
+            st = child_path.lstat()
+            if rel == PROJECT_MOUNTS_FILE:
+                existing_mounts = validate_project_mounts_file(child_path)
+                continue
+            rel = normalize_rel_path(rel, label="overlay entry")
+            if rel in entries_by_path:
+                raise OverlayError(f"duplicate overlay target path: {rel}")
+            if stat.S_ISDIR(st.st_mode):
+                stack.append((child_path, rel))
+            elif stat.S_ISLNK(st.st_mode):
+                target = validate_symlink_target(os.readlink(child_path), rel)
+                entries_by_path[rel] = OverlayEntry(
+                    path=rel,
+                    kind="symlink",
+                    mode=stat.S_IMODE(st.st_mode),
+                    uid=st.st_uid,
+                    gid=st.st_gid,
+                    size=0,
+                    sha256=None,
+                    link_target=target,
+                    data=None,
+                )
+            elif stat.S_ISREG(st.st_mode):
+                data = child_path.read_bytes()
+                if signer is not None and parse_macho_looks_like_binary(data):
+                    data = signer(rel, data, pagesize)
+                entries_by_path[rel] = OverlayEntry(
+                    path=rel,
+                    kind="file",
+                    mode=stat.S_IMODE(st.st_mode),
+                    uid=st.st_uid,
+                    gid=st.st_gid,
+                    size=len(data),
+                    sha256=_sha256_hex(data),
+                    link_target=None,
+                    data=data,
+                )
+            else:
+                raise OverlayError(f"{rel}: unsupported special file in overlay directory")
+
+    if not entries_by_path:
+        raise OverlayError(f"{root}: overlay directory contains no files or symlinks")
+    ordered_entries = [entries_by_path[p] for p in sorted(entries_by_path, key=lambda s: s.encode("utf-8"))]
+    return ordered_entries, existing_mounts
+
+
+def _stage_entries_to_dir(
+    staged_dir: Path,
+    entries: Iterable[OverlayEntry],
+    mounts_bytes: bytes,
+) -> tuple[Path, list[dict[str, object]]]:
+    """Materialize validated entries and /.project-mounts inside staged_dir and build build_volumes recipe files."""
+    recipe_files: list[dict[str, object]] = []
+    mounts_path = staged_dir / PROJECT_MOUNTS_FILE
+    mounts_path.write_bytes(mounts_bytes)
+    os.chmod(mounts_path, 0o644)
+    for entry in sorted(entries, key=lambda e: e.path.encode("utf-8")):
+        dest = staged_dir / entry.path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if entry.kind == "symlink":
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            os.symlink(entry.link_target or "", dest)
+            recipe_files.append(
+                {
+                    "volume": "Project",
+                    "path": entry.path,
+                    "link": entry.link_target or "",
+                    "uid": entry.uid,
+                    "gid": entry.gid,
+                    "mode": entry.mode,
+                }
+            )
+        else:
+            payload = entry.data if entry.data is not None else b""
+            dest.write_bytes(payload)
+            os.chmod(dest, entry.mode)
+            recipe_files.append(
+                {
+                    "volume": "Project",
+                    "path": entry.path,
+                    "source": entry.path,
+                    "uid": entry.uid,
+                    "gid": entry.gid,
+                    "mode": entry.mode,
+                }
+            )
+    return mounts_path, recipe_files
+
+
+def _validate_data_seed(data_seed_path: Path, packed_ramdisk: object) -> tuple[int, str]:
+    """Read and verify data_seed is a single valid DBRDISK1 image without modifying it."""
+    if not data_seed_path.is_file():
+        raise OverlayError(f"data_seed not found or not a regular file: {data_seed_path}")
+    seed_bytes = data_seed_path.read_bytes()
+    seed_sha = _sha256_hex(seed_bytes)
+    try:
+        parts = packed_ramdisk.split(seed_bytes)  # type: ignore[attr-defined]
+    except ValueError as exc:
+        raise OverlayError(f"{data_seed_path}: invalid DBRDISK1 Data seed: {exc}") from exc
+    if len(parts) != 1:
+        raise OverlayError(
+            f"{data_seed_path}: expected exactly 1 DBRDISK1 image in --data-seed, got {len(parts)}"
+        )
+    if len(seed_bytes) > MAX_RAMDISK_FIELD_BYTES:
+        raise OverlayError(
+            f"{data_seed_path}: Data seed ({len(seed_bytes)} bytes) exceeds {MAX_RAMDISK_FIELD_BYTES}-byte bound"
+        )
+    return len(seed_bytes), seed_sha
+
+
+def _build_project_trustcache(
+    slices: list[MachOSliceRecord],
+    project_records: tuple[dict[str, object], ...],
+    *,
+    trustcache_blob: bytes | None,
+    base_trustcache_blob: bytes | None,
+    trust_gate: object,
+) -> bytes:
+    if trustcache_blob is not None and base_trustcache_blob is not None:
+        raise OverlayError("trustcache_blob and base_trustcache_blob are mutually exclusive")
+    if trustcache_blob is not None:
+        try:
+            trust_gate.trusted(trustcache_blob)  # type: ignore[attr-defined]
+        except (ValueError, struct.error) as exc:
+            raise OverlayError(f"invalid v2 trustcache: {exc}") from exc
+        verify_trustcache_coverage(slices, trustcache_blob)
+        return trustcache_blob
+    if base_trustcache_blob is not None:
+        try:
+            tc_bytes = trust_gate.make_trust(list(project_records), base_trustcache_blob)  # type: ignore[attr-defined]
+        except (ValueError, struct.error) as exc:
+            raise OverlayError(f"failed to build v2 trustcache via image/trust_gate.py: {exc}") from exc
+    else:
+        tc_bytes = build_trustcache(slices)
+    try:
+        trust_gate.trusted(tc_bytes)  # type: ignore[attr-defined]
+    except (ValueError, struct.error) as exc:
+        raise OverlayError(f"generated trustcache failed image/trust_gate.py parsing: {exc}") from exc
+    verify_trustcache_coverage(slices, tc_bytes)
+    return tc_bytes
+
+
+def _pack_entries_dbdisk(
+    entries: list[OverlayEntry],
+    mounts: Iterable[object],
+    markers: Iterable[object],
+    *,
+    pagesize: int = 4096,
+    build_id: str = "unversioned",
+    base_trustcache_blob: bytes | None = None,
+    trustcache_blob: bytes | None = None,
+    data_seed_path: Path | None = None,
+    size_mib: int | None = None,
+    apfs_builder: ApfsBuilderCallback | None = None,
+    dry_run: bool = False,
+    release: str | None = None,
+    kernel: Path | None = None,
+    log_path: Path | None = None,
+    source_dir_for_mounts_write: Path | None = None,
+) -> ProjectDbdiskResult:
+    page_shift = validate_pagesize(pagesize)
+    if not build_id or "\x00" in build_id:
+        raise OverlayError("invalid build_id")
+
+    build_volumes = _import_image_module("build_volumes")
+    packed_ramdisk = _import_image_module("packed_ramdisk")
+    trust_gate = _import_image_module("trust_gate")
+    _assert_image_constants_aligned(build_volumes, packed_ramdisk)
+
+    ordered_entries = sorted(entries, key=lambda e: e.path.encode("utf-8"))
+    all_paths = [e.path for e in ordered_entries]
+    entries_by_path = {e.path: e for e in ordered_entries}
+
+    validated_mounts = validate_mounts(mounts, all_paths)
+    mounts_bytes = render_project_mounts(validated_mounts, entry_paths=all_paths)
+    validate_project_mounts_bytes(mounts_bytes)
+
+    validated_markers: list[str] = []
+    seen_markers: set[str] = set()
+    for raw_marker in markers:
+        marker = normalize_rel_path(raw_marker, label="required_marker")
+        if marker in seen_markers:
+            raise OverlayError(f"duplicate required_marker: {marker}")
+        seen_markers.add(marker)
+        entry = entries_by_path.get(marker)
+        if entry is None or entry.kind != "file":
+            raise OverlayError(f"missing required marker regular file: {marker}")
+        validated_markers.append(marker)
+    ordered_markers = tuple(sorted(validated_markers, key=lambda s: s.encode("utf-8")))
+
+    slices: list[MachOSliceRecord] = []
+    for entry in ordered_entries:
+        if entry.kind == "file" and entry.data is not None:
+            slices.extend(
+                parse_macho_bytes(entry.data, path=entry.path, expected_pagesize=pagesize)
+            )
+    slices.sort(key=lambda r: (r.path.encode("utf-8"), r.slice_index))
+    project_records = _project_inventory_records(slices)
+
+    effective_trustcache = _build_project_trustcache(
+        slices,
+        project_records,
+        trustcache_blob=trustcache_blob,
+        base_trustcache_blob=base_trustcache_blob,
+        trust_gate=trust_gate,
+    )
+
+    seed_len: int | None = None
+    seed_sha_before: str | None = None
+    if data_seed_path is not None:
+        seed_len, seed_sha_before = _validate_data_seed(Path(data_seed_path), packed_ramdisk)
+
+    raw_content_bytes = sum(e.size for e in ordered_entries if e.kind == "file")
+    if size_mib is None:
+        effective_size_mib = max(64, (raw_content_bytes * 4 // 3 >> 20) + 32)
+    else:
+        effective_size_mib = _parse_int_field(size_mib, label="size_mib", minimum=1)
+
+    archive_bytes = write_deterministic_tar(ordered_entries, validated_mounts)
+    host_probe = detect_dbdisk_backend()
+
+    dbdisk_bytes: bytes | None = None
+    dbdisk_sha: str | None = None
+    packed_metadata: dict[str, object] | None = None
+    seed_unchanged: bool | None = None
+    combined_bytes: int | None = None
+    remaining_bytes: int | None = None
+
+    if dry_run:
+        runtime_status = PROTOTYPE_RUNTIME_STATUS
+        apfs_backend_name: str | None = (
+            "injected-callback" if apfs_builder is not None else host_probe["backend"]  # type: ignore[assignment]
+        )
+    else:
+        if apfs_builder is None and not host_probe["available"]:
+            missing = ", ".join(str(item) for item in host_probe["missing_tools"])  # type: ignore[union-attr]
+            raise OverlayError(
+                f"missing APFS build prerequisite(s) on {host_probe['platform']}: {missing}; "
+                "real DBRDISK1(APFS) creation requires macOS (hdiutil/newfs_apfs/mount_apfs/fsck_apfs/diskutil) "
+                "or Linux KVM APFS toolchain (image/build_volumes.py:project()); "
+                "pass --dry-run to validate contracts offline"
+            )
+        runtime_status = (
+            SYNTHETIC_DBRDISK_RUNTIME_STATUS if apfs_builder is not None else REAL_DBRDISK_RUNTIME_STATUS
+        )
+        apfs_backend_name = (
+            "injected-callback" if apfs_builder is not None else str(host_probe["backend"])
+        )
+        with tempfile.TemporaryDirectory(prefix="muyu-project-dbdisk-") as tmp:
+            work = Path(tmp)
+            staged_dir = work / "staged"
+            staged_dir.mkdir()
+            mounts_path, recipe_files = _stage_entries_to_dir(staged_dir, ordered_entries, mounts_bytes)
+            validate_project_mounts_file(mounts_path)
+            overlay_tar_path = work / "overlay.tar"
+            overlay_tar_path.write_bytes(archive_bytes)
+            recipe: dict[str, object] = {
+                "base": staged_dir,
+                "project_mounts": list(validated_mounts),
+                "file": recipe_files,
+            }
+            build_volumes.project_mounts(recipe)
+            raw_disk_path = work / "project.img"
+            effective_log = Path(log_path) if log_path is not None else (work / "Project.log")
+            request = ApfsBuildRequest(
+                overlay_dir=staged_dir,
+                overlay_tar=overlay_tar_path,
+                mounts_file=mounts_path,
+                output_disk=raw_disk_path,
+                volume_label="Project",
+                volume_uuid=PROJECT_VOLUME_UUID,
+                size_mib=effective_size_mib,
+                log_path=effective_log,
+                mounts=validated_mounts,
+                recipe=recipe,
+            )
+            if apfs_builder is not None:
+                apfs_builder(request)
+            else:
+                _default_apfs_builder(request, release=release, kernel=kernel)
+            if not raw_disk_path.is_file():
+                raise OverlayError(f"APFS builder did not produce raw disk image: {raw_disk_path}")
+            _verify_raw_apfs_container(raw_disk_path, PROJECT_VOLUME_UUID, packed_ramdisk)
+            packed_path = work / "scratch-project.img"
+            try:
+                packed_metadata = packed_ramdisk.pack(raw_disk_path, packed_path)
+            except ValueError as exc:
+                raise OverlayError(f"packed_ramdisk.pack() failed: {exc}") from exc
+            dbdisk_bytes = packed_path.read_bytes()
+            dbdisk_parts = packed_ramdisk.split(dbdisk_bytes)
+            if len(dbdisk_parts) != 1:
+                raise OverlayError(
+                    f"expected exactly 1 DBRDISK1 image from packed_ramdisk.pack(), got {len(dbdisk_parts)}"
+                )
+            dbdisk_sha = _sha256_hex(dbdisk_bytes)
+            if data_seed_path is not None and seed_len is not None and seed_sha_before is not None:
+                seed_sha_after = _sha256_hex(Path(data_seed_path).read_bytes())
+                if seed_sha_after != seed_sha_before:
+                    raise OverlayError(
+                        f"{data_seed_path}: Data seed SHA-256 changed during project packing"
+                    )
+                seed_unchanged = True
+                combined_bytes = seed_len + len(dbdisk_bytes)
+                if combined_bytes > MAX_RAMDISK_FIELD_BYTES:
+                    raise OverlayError(
+                        f"Data seed ({seed_len} bytes) + project DBRDISK1 ({len(dbdisk_bytes)} bytes) "
+                        f"= {combined_bytes} bytes exceeds 256 MiB ({MAX_RAMDISK_FIELD_BYTES} bytes) "
+                        "RAM disk field limit"
+                    )
+                remaining_bytes = MAX_RAMDISK_FIELD_BYTES - combined_bytes
+        if source_dir_for_mounts_write is not None:
+            target_mounts = source_dir_for_mounts_write / PROJECT_MOUNTS_FILE
+            with tempfile.NamedTemporaryFile(dir=source_dir_for_mounts_write, delete=False) as tf:
+                staged_mounts = Path(tf.name)
+                try:
+                    tf.write(mounts_bytes)
+                    tf.close()
+                    os.chmod(staged_mounts, 0o644)
+                    staged_mounts.replace(target_mounts)
+                finally:
+                    staged_mounts.unlink(missing_ok=True)
+            validate_project_mounts_file(target_mounts)
+
+    manifest_body: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "build_id": build_id,
+        "volume_uuid": PROJECT_VOLUME_UUID,
+        "pagesize": pagesize,
+        "page_shift": page_shift,
+        "mounts": list(validated_mounts),
+        "required_markers": list(ordered_markers),
+        "entries": [entry.to_dict() for entry in ordered_entries],
+        "macho_slices": [rec.to_dict() for rec in slices],
+        "project_mounts_sha256": _sha256_hex(mounts_bytes),
+        "trustcache_sha256": _sha256_hex(effective_trustcache),
+        "archive_format": DBRDISK_BACKEND_FORMAT if not dry_run else PROTOTYPE_ARCHIVE_FORMAT,
+        "archive_sha256": _sha256_hex(archive_bytes),
+        "dbdisk_bytes": len(dbdisk_bytes) if dbdisk_bytes is not None else None,
+        "dbdisk_logical_bytes": packed_metadata["bytes"] if packed_metadata else None,
+        "dbdisk_sha256": dbdisk_sha,
+        "runtime_status": runtime_status,
+    }
+    manifest_sha = _sha256_hex(_canonical_json(manifest_body))
+    full_manifest = dict(manifest_body, manifest_sha256=manifest_sha)
+    manifest_bytes = _canonical_json(full_manifest)
+
+    budget: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "DRY-RUN" if dry_run else "OK",
+        "runtime_status": runtime_status,
+        "volume_uuid": PROJECT_VOLUME_UUID,
+        "mounts_file": PROJECT_MOUNTS_FILE,
+        "mounts": list(validated_mounts),
+        "project_mounts_bytes": len(mounts_bytes),
+        "project_mounts_limit_bytes": MAX_PROJECT_MOUNTS_BYTES,
+        "kernel_project_list_bytes": KERNEL_PROJECT_LIST_BYTES,
+        "kernel_max_readable_mounts_bytes": MAX_KERNEL_READABLE_MOUNTS_BYTES,
+        "pagesize": pagesize,
+        "entries": len(ordered_entries),
+        "macho_slices": len(slices),
+        "raw_content_bytes": raw_content_bytes,
+        "apfs_volume_size_mib": effective_size_mib,
+        "apfs_backend": apfs_backend_name,
+        "host_apfs_available": bool(host_probe["available"]),
+        "host_missing_tools": list(host_probe["missing_tools"]),  # type: ignore[arg-type]
+        "dbdisk_bytes": len(dbdisk_bytes) if dbdisk_bytes is not None else None,
+        "dbdisk_logical_bytes": packed_metadata["bytes"] if packed_metadata else None,
+        "dbdisk_sha256": dbdisk_sha,
+        "data_seed_bytes": seed_len,
+        "data_seed_sha256": seed_sha_before,
+        "data_seed_unchanged": seed_unchanged,
+        "combined_ramdisk_bytes": combined_bytes,
+        "max_ramdisk_field_bytes": MAX_RAMDISK_FIELD_BYTES,
+        "remaining_ramdisk_bytes": remaining_bytes,
+        "archive_sha256": str(manifest_body["archive_sha256"]),
+        "trustcache_bytes": len(effective_trustcache),
+        "trustcache_sha256": str(manifest_body["trustcache_sha256"]),
+        "manifest_sha256": manifest_sha,
+        "project_inventory_records": list(project_records),
+    }
+    budget_bytes = _canonical_json(budget)
+
+    return ProjectDbdiskResult(
+        manifest=full_manifest,
+        manifest_bytes=manifest_bytes,
+        manifest_sha256=manifest_sha,
+        archive_bytes=archive_bytes,
+        archive_sha256=str(manifest_body["archive_sha256"]),
+        trustcache_bytes=effective_trustcache,
+        trustcache_sha256=str(manifest_body["trustcache_sha256"]),
+        dbdisk_bytes=dbdisk_bytes,
+        dbdisk_sha256=dbdisk_sha,
+        budget=budget,
+        budget_bytes=budget_bytes,
+        slices=tuple(slices),
+        mounts=validated_mounts,
+        project_inventory_records=project_records,
+    )
+
+
+def pack_project_dbdisk(
+    overlay_dir: Path,
+    *,
+    mounts: Iterable[object] | None = None,
+    required_markers: Iterable[object] = (),
+    pagesize: int = 4096,
+    build_id: str = "unversioned",
+    base_trustcache_blob: bytes | None = None,
+    trustcache_blob: bytes | None = None,
+    data_seed_path: Path | None = None,
+    size_mib: int | None = None,
+    apfs_builder: ApfsBuilderCallback | None = None,
+    dry_run: bool = False,
+    signer: SignerCallback | None = None,
+    release: str | None = None,
+    kernel: Path | None = None,
+    write_mounts_to_source: bool = False,
+    log_path: Path | None = None,
+) -> ProjectDbdiskResult:
+    """Validate an overlay directory, write/check /.project-mounts, pack APFS into DBRDISK1, and emit v2 trustcache."""
+    if signer is not None and dry_run:
+        raise OverlayError("signer must not be used with dry_run")
+    root = Path(overlay_dir)
+    entries, existing_mounts = _collect_overlay_dir_entries(
+        root, pagesize=pagesize, signer=signer
+    )
+    if mounts is None:
+        if existing_mounts is None:
+            raise OverlayError(
+                f"{root}: missing {PROJECT_MOUNTS_FILE}; supply mounts explicitly or include {PROJECT_MOUNTS_FILE}"
+            )
+        effective_mounts: Iterable[object] = existing_mounts
+    else:
+        effective_mounts = list(mounts)
+        if existing_mounts is not None:
+            if render_project_mounts(existing_mounts) != render_project_mounts(effective_mounts):
+                raise OverlayError(
+                    f"{root / PROJECT_MOUNTS_FILE} disagrees with explicitly requested mounts"
+                )
+    return _pack_entries_dbdisk(
+        entries,
+        effective_mounts,
+        required_markers,
+        pagesize=pagesize,
+        build_id=build_id,
+        base_trustcache_blob=base_trustcache_blob,
+        trustcache_blob=trustcache_blob,
+        data_seed_path=data_seed_path,
+        size_mib=size_mib,
+        apfs_builder=apfs_builder,
+        dry_run=dry_run,
+        release=release,
+        kernel=kernel,
+        log_path=log_path,
+        source_dir_for_mounts_write=(root if (write_mounts_to_source and not dry_run) else None),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--manifest", type=Path, help="Input overlay manifest (JSON or TOML)")
+    mode.add_argument("--source-dir", type=Path, help="Validated overlay directory for --backend dbrdisk")
     mode.add_argument("--verify", type=Path, help="Verify an existing deterministic overlay archive")
     mode.add_argument("--probe-tools", action="store_true", help="Report available host APFS/sign tools")
 
     parser.add_argument("--expected-manifest", type=Path, help="Canonical manifest JSON for --verify")
     parser.add_argument("--source-root", type=Path, help="Optional root directory bounding source paths")
+    parser.add_argument("--mounts", action="append", default=None, help="Project mount directory (repeatable for --source-dir)")
+    parser.add_argument("--required-marker", action="append", default=[], help="Required regular marker file (repeatable)")
+    parser.add_argument("--build-id", default="unversioned", help="Build identifier for --source-dir")
     parser.add_argument("--pagesize", type=int, choices=(4096, 16384), help="Enforced signing page size")
     parser.add_argument("--trustcache", type=Path, help="Existing v2 trustcache to verify coverage against")
     parser.add_argument("--base-trustcache", type=Path, help="Base v2 trustcache to stack generated layer onto")
+    parser.add_argument("--data-seed", type=Path, help="Existing DBRDISK1 Data seed to verify combined 256 MiB budget")
+    parser.add_argument("--size-mib", type=int, help="Explicit APFS container size in MiB for --backend dbrdisk")
+    parser.add_argument("--guest-release", help="Installed Linux guest kernel release for build_volumes.py")
+    parser.add_argument("--guest-kernel", type=Path, help="Readable Linux guest kernel image for build_volumes.py")
     parser.add_argument("--out-archive", type=Path, help="Write deterministic tar archive")
     parser.add_argument("--out-manifest", type=Path, help="Write canonical manifest JSON")
     parser.add_argument("--out-trustcache", type=Path, help="Write generated v2 trustcache")
-    parser.add_argument("--backend", choices=("tar", "apfs"), default="tar", help="Packaging backend")
+    parser.add_argument("--out-dbdisk", type=Path, help="Write packed DBRDISK1(APFS) project image (--backend dbrdisk)")
+    parser.add_argument("--out-budget", type=Path, help="Write DBRDISK1 budget and inventory summary JSON (--backend dbrdisk)")
+    parser.add_argument("--backend", choices=("tar", "apfs", "dbrdisk"), default="tar", help="Packaging backend")
     parser.add_argument("--signer-cmd", nargs="+", metavar="ARG", help="External signer command template stub")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print summary without writing files")
     args = parser.parse_args(argv)
@@ -1144,21 +1962,122 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, sort_keys=True, indent=2))
             return 0
 
-        if args.dry_run and (args.out_archive or args.out_manifest or args.out_trustcache):
+        if args.dry_run and (
+            args.out_archive
+            or args.out_manifest
+            or args.out_trustcache
+            or args.out_dbdisk
+            or args.out_budget
+        ):
             parser.error("--dry-run must not be combined with --out-* output paths")
         if args.trustcache and args.base_trustcache:
             parser.error("--trustcache and --base-trustcache are mutually exclusive")
         if args.signer_cmd and args.dry_run:
             parser.error("--signer-cmd must not be used with --dry-run")
+        if args.backend != "dbrdisk" and (args.out_dbdisk or args.out_budget or args.data_seed):
+            parser.error("--out-dbdisk, --out-budget, and --data-seed require --backend dbrdisk")
+        if args.source_dir is not None and args.backend != "dbrdisk":
+            parser.error("--source-dir requires --backend dbrdisk")
+
+        signer = make_subprocess_signer(args.signer_cmd) if args.signer_cmd else None
+        trustcache_blob = args.trustcache.read_bytes() if args.trustcache else None
+        base_trustcache_blob = args.base_trustcache.read_bytes() if args.base_trustcache else None
+
+        if args.backend == "dbrdisk":
+            if args.source_dir is not None:
+                result = pack_project_dbdisk(
+                    args.source_dir,
+                    mounts=args.mounts,
+                    required_markers=args.required_marker,
+                    pagesize=args.pagesize or 4096,
+                    build_id=args.build_id,
+                    base_trustcache_blob=base_trustcache_blob,
+                    trustcache_blob=trustcache_blob,
+                    data_seed_path=args.data_seed,
+                    size_mib=args.size_mib,
+                    dry_run=args.dry_run,
+                    signer=signer,
+                    release=args.guest_release,
+                    kernel=args.guest_kernel,
+                )
+            else:
+                manifest = load_manifest(args.manifest)
+                schema = manifest.get("schema_version", SCHEMA_VERSION)
+                if schema != SCHEMA_VERSION or isinstance(schema, bool):
+                    raise OverlayError(
+                        f"unsupported schema_version {schema!r}; expected {SCHEMA_VERSION}"
+                    )
+                manifest_pagesize = manifest.get("pagesize")
+                if (
+                    manifest_pagesize is not None
+                    and args.pagesize is not None
+                    and manifest_pagesize != args.pagesize
+                ):
+                    raise OverlayError(
+                        f"pagesize mismatch: CLI requested {args.pagesize}, "
+                        f"manifest specifies {manifest_pagesize}"
+                    )
+                effective_pagesize = (
+                    args.pagesize
+                    if args.pagesize is not None
+                    else (manifest_pagesize if manifest_pagesize is not None else 4096)
+                )
+                volume_uuid = manifest.get("volume_uuid", PROJECT_VOLUME_UUID)
+                if volume_uuid != PROJECT_VOLUME_UUID:
+                    raise OverlayError(
+                        f"volume_uuid {volume_uuid!r} does not match kernel constant {PROJECT_VOLUME_UUID}"
+                    )
+                build_id = str(manifest.get("build_id", args.build_id))
+                entries, mounts, markers = collect_entries(
+                    manifest,
+                    base_dir=args.manifest.resolve().parent,
+                    source_root=args.source_root,
+                    signer=signer,
+                    pagesize=int(effective_pagesize),  # type: ignore[arg-type]
+                )
+                result = _pack_entries_dbdisk(
+                    entries,
+                    mounts,
+                    markers,
+                    pagesize=int(effective_pagesize),  # type: ignore[arg-type]
+                    build_id=build_id,
+                    base_trustcache_blob=base_trustcache_blob,
+                    trustcache_blob=trustcache_blob,
+                    data_seed_path=args.data_seed,
+                    size_mib=args.size_mib,
+                    dry_run=args.dry_run,
+                    release=args.guest_release,
+                    kernel=args.guest_kernel,
+                )
+            if not args.dry_run:
+                if args.out_archive:
+                    args.out_archive.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_archive.write_bytes(result.archive_bytes)
+                if args.out_manifest:
+                    args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_manifest.write_bytes(result.manifest_bytes)
+                if args.out_trustcache:
+                    args.out_trustcache.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_trustcache.write_bytes(result.trustcache_bytes)
+                if args.out_dbdisk and result.dbdisk_bytes is not None:
+                    args.out_dbdisk.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_dbdisk.write_bytes(result.dbdisk_bytes)
+                    args.out_dbdisk.chmod(0o600)
+                if args.out_budget:
+                    args.out_budget.parent.mkdir(parents=True, exist_ok=True)
+                    args.out_budget.write_bytes(result.budget_bytes)
+            summary = dict(result.budget)
+            summary["backend"] = args.backend
+            print(json.dumps(summary, sort_keys=True, indent=2))
+            return 0
 
         manifest = load_manifest(args.manifest)
-        signer = make_subprocess_signer(args.signer_cmd) if args.signer_cmd else None
-        result = build_overlay(
+        result_tar = build_overlay(
             manifest,
             base_dir=args.manifest.resolve().parent,
             pagesize=args.pagesize,
-            trustcache_blob=args.trustcache.read_bytes() if args.trustcache else None,
-            base_trustcache_blob=args.base_trustcache.read_bytes() if args.base_trustcache else None,
+            trustcache_blob=trustcache_blob,
+            base_trustcache_blob=base_trustcache_blob,
             source_root=args.source_root,
             signer=signer,
             backend=args.backend,
@@ -1166,25 +2085,25 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             if args.out_archive:
                 args.out_archive.parent.mkdir(parents=True, exist_ok=True)
-                args.out_archive.write_bytes(result.archive_bytes)
+                args.out_archive.write_bytes(result_tar.archive_bytes)
             if args.out_manifest:
                 args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
-                args.out_manifest.write_bytes(result.manifest_bytes)
+                args.out_manifest.write_bytes(result_tar.manifest_bytes)
             if args.out_trustcache:
                 args.out_trustcache.parent.mkdir(parents=True, exist_ok=True)
-                args.out_trustcache.write_bytes(result.trustcache_bytes)
+                args.out_trustcache.write_bytes(result_tar.trustcache_bytes)
 
         summary = {
             "status": "DRY-RUN" if args.dry_run else "OK",
             "runtime_status": PROTOTYPE_RUNTIME_STATUS,
             "backend": args.backend,
-            "pagesize": result.manifest["pagesize"],
-            "mounts": result.manifest["mounts"],
-            "entries": len(result.manifest["entries"]),  # type: ignore[arg-type]
-            "macho_slices": len(result.slices),
-            "archive_sha256": result.archive_sha256,
-            "manifest_sha256": result.manifest_sha256,
-            "trustcache_sha256": result.trustcache_sha256,
+            "pagesize": result_tar.manifest["pagesize"],
+            "mounts": result_tar.manifest["mounts"],
+            "entries": len(result_tar.manifest["entries"]),  # type: ignore[arg-type]
+            "macho_slices": len(result_tar.slices),
+            "archive_sha256": result_tar.archive_sha256,
+            "manifest_sha256": result_tar.manifest_sha256,
+            "trustcache_sha256": result_tar.trustcache_sha256,
         }
         print(json.dumps(summary, sort_keys=True, indent=2))
         return 0

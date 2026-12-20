@@ -8,18 +8,24 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import runpy
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import uuid
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 sys.path.insert(0, str(REPO_ROOT / "image"))
 
+import apfs_macos  # noqa: E402
+import build_volumes  # noqa: E402
+import packed_ramdisk  # noqa: E402
 import project_overlay as overlay  # noqa: E402
 import trust_gate  # noqa: E402
 
@@ -624,6 +630,632 @@ class ProjectOverlayTests(unittest.TestCase):
             tools_map = json.loads(probe.stdout)
             self.assertIn("hdiutil", tools_map)
             self.assertIn("codesign", tools_map)
+
+
+def make_dbrdisk1(logical_bytes: int, extents: list[tuple[int, bytes]]) -> bytes:
+    """Build a valid DBRDISK1 packed image without writing a huge sparse raw file."""
+    header = struct.pack("<8sIIQQ", b"DBRDISK1", 1, packed_ramdisk.PAGE, logical_bytes, len(extents))
+    table = b"".join(struct.pack("<QQ", off, len(data)) for off, data in extents)
+    payload = b"".join(data for _, data in extents)
+    blob = header + table + payload
+    packed_ramdisk.regions(blob)
+    return blob
+
+
+def make_synthetic_apfs_container(
+    path: Path,
+    *,
+    vol_uuid: str = overlay.PROJECT_VOLUME_UUID,
+    total_pages: int = 8,
+    include_apsb: bool = True,
+    nxsb_magic: bytes = b"NXSB",
+) -> None:
+    """Write a minimal page-aligned synthetic APFS container with valid Fletcher-64 blocks."""
+    page = packed_ramdisk.PAGE
+    buf = bytearray(total_pages * page)
+    # Block 0: container superblock (NXSB) with valid Fletcher-64 header checksum.
+    nxsb = bytearray(page)
+    nxsb[32:36] = nxsb_magic
+    nxsb[:8] = apfs_macos.fletcher64(nxsb)
+    buf[0:page] = nxsb
+    if include_apsb:
+        # Block 1: volume superblock (APSB) stamped at offset 0xF0 with volume UUID.
+        apsb = bytearray(page)
+        apsb[32:36] = b"APSB"
+        apsb[0xF0:0x100] = uuid.UUID(vol_uuid).bytes
+        apsb[:8] = apfs_macos.fletcher64(apsb)
+        buf[page : 2 * page] = apsb
+    path.write_bytes(buf)
+
+
+def populate_overlay_dir(
+    root: Path,
+    *,
+    pagesize: int = 4096,
+    write_mounts: bool = True,
+    mounts: tuple[str, ...] = ("Library/GPUBundles",),
+) -> tuple[Path, bytes]:
+    """Create a synthetic overlay directory containing signed ARM64 Mach-O, GPU shader, plist, and symlink."""
+    overlay_dir = root / "overlay"
+    bundle_dir = overlay_dir / "Library/GPUBundles/NativeAdrenoMetalV2.bundle/Contents"
+    macos_dir = bundle_dir / "MacOS"
+    macos_dir.mkdir(parents=True)
+    binary = make_thin_macho64(pagesize=pagesize, body_bytes=b"DBRDISK" + b"\x42" * 128, ident="org.example.dbdisk")
+    bin_path = macos_dir / "NativeAdrenoMetalV2"
+    bin_path.write_bytes(binary)
+    os.chmod(bin_path, 0o755)
+    plist_path = bundle_dir / "Info.plist"
+    plist_path.write_bytes(b"<plist></plist>\n")
+    os.chmod(plist_path, 0o644)
+    shader = make_thin_macho64(
+        cpu=overlay.CPU_TYPE_APPLE_GPU,
+        subtype=0,
+        filetype=overlay.MH_GPU_EXECUTE,
+        signed=False,
+        body_bytes=b"GPU" * 16,
+    )
+    shader_path = overlay_dir / "Library/GPUBundles/shader.air"
+    shader_path.write_bytes(shader)
+    os.chmod(shader_path, 0o644)
+    marker = overlay_dir / "Library/GPUBundles/NativeAdrenoMetalV2.publish"
+    marker.write_bytes(b"")
+    os.chmod(marker, 0o644)
+    os.symlink("NativeAdrenoMetalV2.bundle", overlay_dir / "Library/GPUBundles/current")
+    if write_mounts:
+        (overlay_dir / overlay.PROJECT_MOUNTS_FILE).write_bytes(overlay.render_project_mounts(mounts))
+    return overlay_dir, binary
+
+
+class ProjectOverlayDbdiskTests(unittest.TestCase):
+    def test_project_uuid_and_mounts_constants_match_kernel_and_build_volumes(self):
+        patch_text = (
+            REPO_ROOT
+            / "kernel/patches/xnu-12377.121.6/local/exec-mount-the-boot-bundle-s-project-image-over-its-own-dire.patch"
+        ).read_text(encoding="utf-8")
+        uuid_match = re.search(r'#define NATIVE_PROJECT_VOLUME_UUID "([^"]+)"', patch_text)
+        list_match = re.search(r"#define NATIVE_PROJECT_LIST_BYTES (\d+)", patch_text)
+        self.assertIsNotNone(uuid_match)
+        self.assertIsNotNone(list_match)
+        self.assertEqual(overlay.PROJECT_VOLUME_UUID, "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3")
+        self.assertEqual(overlay.PROJECT_VOLUME_UUID, uuid_match.group(1))
+        self.assertEqual(overlay.PROJECT_VOLUME_UUID, build_volumes.UUID["Project"])
+        self.assertEqual(overlay.PROJECT_MOUNTS_FILE, ".project-mounts")
+        self.assertEqual(overlay.PROJECT_MOUNTS_FILE, build_volumes.MOUNTS)
+        self.assertEqual(overlay.KERNEL_PROJECT_LIST_BYTES, int(list_match.group(1)))
+        self.assertEqual(overlay.MAX_RAMDISK_FIELD_BYTES, packed_ramdisk.MAX_INPUT)
+
+    def test_render_and_validate_project_mounts_contract(self):
+        rendered = overlay.render_project_mounts(["opt/muyu", "Library/GPUBundles"])
+        self.assertEqual(rendered, b"Library/GPUBundles\nopt/muyu\n")
+        self.assertEqual(
+            overlay.validate_project_mounts_bytes(rendered),
+            ("Library/GPUBundles", "opt/muyu"),
+        )
+        # Single 1-byte and 200-byte lines are accepted.
+        one_char = overlay.render_project_mounts(["a"])
+        self.assertEqual(overlay.validate_project_mounts_bytes(one_char), ("a",))
+        max_line = "d" * 200
+        self.assertEqual(overlay.validate_project_mounts_bytes(overlay.render_project_mounts([max_line])), (max_line,))
+        # 201-byte line rejected.
+        with self.assertRaisesRegex(overlay.OverlayError, "200 bytes"):
+            overlay.render_project_mounts(["d" * 201])
+        with self.assertRaisesRegex(overlay.OverlayError, "200 bytes"):
+            overlay.validate_project_mounts_bytes(("d" * 201 + "\n").encode("ascii"))
+
+        # Total size boundary: exactly 4000 bytes passes; 4001 rejected; 4094 passes with explicit cap; 4095/4096 rejected.
+        entries_4000 = [f"m{i:03d}/" + ("x" * 194) for i in range(20)]  # 20 * (199 + 1) = 4000 bytes
+        blob_4000 = overlay.render_project_mounts(entries_4000)
+        self.assertEqual(len(blob_4000), 4000)
+        self.assertEqual(len(overlay.validate_project_mounts_bytes(blob_4000)), 20)
+        with self.assertRaisesRegex(overlay.OverlayError, "4000-byte limit"):
+            overlay.render_project_mounts([*entries_4000, "z"])
+        with self.assertRaisesRegex(overlay.OverlayError, "4000-byte limit"):
+            overlay.validate_project_mounts_bytes(blob_4000 + b"z\n")
+
+        entries_4094 = [*entries_4000, "k/" + ("y" * 91)]  # 4000 + 94 = 4094 bytes
+        blob_4094 = overlay.render_project_mounts(entries_4094, max_bytes=4094)
+        self.assertEqual(len(blob_4094), 4094)
+        self.assertEqual(len(overlay.validate_project_mounts_bytes(blob_4094, max_bytes=4094)), 21)
+        with self.assertRaisesRegex(overlay.OverlayError, "4094-byte limit"):
+            overlay.validate_project_mounts_bytes(blob_4094 + b"a\n", max_bytes=4094)
+        with self.assertRaisesRegex(overlay.OverlayError, "kernel readable"):
+            overlay.validate_project_mounts_bytes(blob_4094, max_bytes=4096)
+
+        bad_payloads = [
+            ("empty", b""),
+            ("single-newline", b"\n"),
+            ("leading-blank", b"\nLibrary/GPUBundles\n"),
+            ("interior-blank", b"Library/GPUBundles\n\nopt/muyu\n"),
+            ("trailing-blank", b"Library/GPUBundles\n\n"),
+            ("missing-lf", b"Library/GPUBundles"),
+            ("crlf", b"Library/GPUBundles\r\n"),
+            ("nul", b"Library/GPUBundles\x00\n"),
+            ("tab", b"Library/\tGPUBundles\n"),
+            ("backslash", b"Library\\GPUBundles\n"),
+            ("leading-space", b" Library/GPUBundles\n"),
+            ("trailing-space", b"Library/GPUBundles \n"),
+            ("leading-slash", b"/Library/GPUBundles\n"),
+            ("trailing-slash", b"Library/GPUBundles/\n"),
+            ("double-slash", b"Library//GPUBundles\n"),
+            ("dotdot-segment", b"Library/../GPUBundles\n"),
+            ("dotdot-substring", b"Library/gpu..bundles\n"),
+            ("dot-segment", b"Library/./GPUBundles\n"),
+            ("duplicate", b"Library/GPUBundles\nLibrary/GPUBundles\n"),
+            ("nested", b"Library/GPUBundles\nLibrary/GPUBundles/sub\n"),
+            ("shared-dir", b"usr/local/bin\n"),
+            ("invalid-utf8", b"Library/\xff\xfe\n"),
+        ]
+        for label, payload in bad_payloads:
+            with self.subTest(case=label):
+                with self.assertRaises(overlay.OverlayError):
+                    overlay.validate_project_mounts_bytes(payload)
+
+        # On-disk validate_project_mounts_file rejects symlinks and accepts valid regular files.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_file = root / overlay.PROJECT_MOUNTS_FILE
+            valid_file.write_bytes(rendered)
+            self.assertEqual(
+                overlay.validate_project_mounts_file(valid_file),
+                ("Library/GPUBundles", "opt/muyu"),
+            )
+            link = root / "mounts-link"
+            os.symlink(valid_file, link)
+            with self.assertRaisesRegex(overlay.OverlayError, "must not be a symlink"):
+                overlay.validate_project_mounts_file(link)
+
+    def test_end_to_end_dir_to_dbdisk_trustcache_and_boot_build_kc_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir, _binary = populate_overlay_dir(root, pagesize=4096, write_mounts=False)
+
+            seed_logical = 3 * 1024**3
+            seed_page = b"SEEDPAGE" + bytes(packed_ramdisk.PAGE - 8)
+            seed_blob = make_dbrdisk1(seed_logical, [(0, seed_page)])
+            seed_path = root / "seed.img"
+            seed_path.write_bytes(seed_blob)
+            seed_sha_before = hashlib.sha256(seed_blob).hexdigest()
+
+            root_img = root / "root.img"
+            root_img.write_bytes(b"SYNTHROOT" + b"\x00" * 4087)
+            root_hash = "11" * 20
+            data_hash = "22" * 20
+            base_tc = make_v2_trustcache([(root_hash, 2), (data_hash, 2)])
+
+            seen_requests: list[overlay.ApfsBuildRequest] = []
+
+            def synthetic_apfs_builder(req: overlay.ApfsBuildRequest) -> None:
+                seen_requests.append(req)
+                self.assertEqual(req.volume_uuid, overlay.PROJECT_VOLUME_UUID)
+                self.assertEqual(
+                    overlay.validate_project_mounts_file(req.mounts_file),
+                    ("Library/GPUBundles",),
+                )
+                with tarfile.open(req.overlay_tar, mode="r:") as tar:
+                    names = tar.getnames()
+                self.assertIn(overlay.PROJECT_MOUNTS_FILE, names)
+                self.assertIn("Library/GPUBundles/NativeAdrenoMetalV2.publish", names)
+                make_synthetic_apfs_container(req.output_disk, vol_uuid=req.volume_uuid, total_pages=8)
+
+            result = overlay.pack_project_dbdisk(
+                overlay_dir,
+                mounts=["Library/GPUBundles"],
+                required_markers=["Library/GPUBundles/NativeAdrenoMetalV2.publish"],
+                pagesize=4096,
+                build_id="synth-dbdisk-01",
+                base_trustcache_blob=base_tc,
+                data_seed_path=seed_path,
+                size_mib=1,
+                apfs_builder=synthetic_apfs_builder,
+            )
+
+            self.assertEqual(len(seen_requests), 1)
+            self.assertIsNotNone(result.dbdisk_bytes)
+            assert result.dbdisk_bytes is not None
+            self.assertEqual(result.budget["status"], "OK")
+            self.assertEqual(result.budget["runtime_status"], overlay.SYNTHETIC_DBRDISK_RUNTIME_STATUS)
+            self.assertEqual(result.budget["volume_uuid"], overlay.PROJECT_VOLUME_UUID)
+            self.assertEqual(result.budget["mounts_file"], overlay.PROJECT_MOUNTS_FILE)
+            self.assertTrue(result.budget["data_seed_unchanged"])
+            self.assertEqual(result.budget["data_seed_sha256"], seed_sha_before)
+            self.assertEqual(
+                result.budget["combined_ramdisk_bytes"],
+                len(seed_blob) + len(result.dbdisk_bytes),
+            )
+            self.assertEqual(hashlib.sha256(seed_path.read_bytes()).hexdigest(), seed_sha_before)
+            # Source overlay_dir was not mutated because write_mounts_to_source defaulted to False.
+            self.assertFalse((overlay_dir / overlay.PROJECT_MOUNTS_FILE).exists())
+
+            # Real packed_ramdisk.split() yields exactly one DBRDISK1 image.
+            self.assertEqual(len(packed_ramdisk.split(result.dbdisk_bytes)), 1)
+
+            # Verify trustcache covers all signable slices and includes base entries via trust_gate.make_trust().
+            tc_hashes = trust_gate.trusted(result.trustcache_bytes)
+            self.assertIn((root_hash, 2), tc_hashes)
+            self.assertIn((data_hash, 2), tc_hashes)
+            signed_proj = [s for s in result.slices if s.excluded_reason is None]
+            self.assertEqual(len(signed_proj), 1)
+            self.assertIn((signed_proj[0].cdhash, signed_proj[0].hash_type), tc_hashes)
+
+            # Feed outputs directly into tools/boot-build-kc.py contract helpers and full main() roundtrip.
+            proj_path = root / "project.dbrdisk"
+            proj_tc_path = root / "project.trustcache"
+            proj_path.write_bytes(result.dbdisk_bytes)
+            proj_tc_path.write_bytes(result.trustcache_bytes)
+
+            kc_mod = runpy.run_path(str(REPO_ROOT / "tools/boot-build-kc.py"))
+            self.assertEqual(kc_mod["classify_project_image"](result.dbdisk_bytes), "dbrdisk1")
+            s_out, p_out = kc_mod["load_project_image_pair"](seed_path, proj_path)
+            self.assertEqual(s_out, seed_blob)
+            self.assertEqual(p_out, result.dbdisk_bytes)
+
+            inventory = {
+                **trust_gate.root_binding(root_img),
+                "seed_sha256": seed_sha_before,
+                "project_sha256": result.dbdisk_sha256,
+                "records": [
+                    {"path": "/image/OS/sbin/launchd", "cpu": 0x100000C, "subtype": 0, "filetype": 2, "hash_type": 2, "cdhash": root_hash},
+                    {"path": "/image/Data/bin/helper", "cpu": 0x100000C, "subtype": 0, "filetype": 2, "hash_type": 2, "cdhash": data_hash},
+                    *result.project_inventory_records,
+                ],
+            }
+            inv_path = root / "inventory.json"
+            inv_path.write_text(json.dumps(inventory, indent=2), encoding="utf-8")
+
+            # Construct synthetic boot bundle payload matching boot-build-kc.py format.
+            kc_bytes = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 12, 0, 0, 0, 0) + b"\x00" * 32
+            adt_bytes = b"ADT" * 16
+            bundle_path = root / "BOOT.BIN"
+            fields = [kc_bytes, adt_bytes, seed_blob + result.dbdisk_bytes, result.trustcache_bytes]
+            bundle_path.write_bytes(
+                struct.pack("<4I1024s", *map(len, fields), b"-v project-image=1") + b"".join(fields)
+            )
+            self.assertTrue(
+                kc_mod["verify_boot_payload_trust"](
+                    inv_path,
+                    root_img,
+                    seed_path,
+                    bundle_path,
+                    project_image=proj_path,
+                    project_trustcache=proj_tc_path,
+                )
+            )
+            self.assertTrue(trust_gate.gate(inventory, root_img, seed_path, [bundle_path], proj_path))
+
+            # Full tools/boot-build-kc.py main() roundtrip with stubbed shim/write_v2.
+            kc_file = root / "kc.bin"
+            fd_file = root / "muyu.fd"
+            dtb_file = root / "muyu.dtb"
+            mem_file = root / "muyu-memory.json"
+            out_img = root / "boot-esp.img"
+            out_bin = root / "out-BOOT.BIN"
+            kc_file.write_bytes(kc_bytes)
+            fd_file.write_bytes(b"FD" * 2048)
+            dtb_file.write_bytes(b"DTB" * 256)
+            mem_file.write_text(
+                json.dumps(
+                    {
+                        "banks": [[0x80000000, 0x100000000], [0x100000000, 0x180000000]],
+                        "granted": [[0x80000000, 0xFF000000], [0x100000000, 0x180000000]],
+                        "reserved": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            orig_run_path = runpy.run_path
+            fake_diag = {
+                "shim": lambda work, fd_size, config, args, *, main=None, appended_bytes=0: bytearray(b"SHIM" + b"\x00" * 60),
+                "write_v2": lambda path, prefix, payload, dtb: Path(path).write_bytes(b"ANDROID!" + prefix + payload + dtb),
+            }
+
+            def patched_run_path(path_name, *args, **kwargs):
+                if Path(path_name).name == "boot-build-diagnostics.py":
+                    return fake_diag
+                return orig_run_path(path_name, *args, **kwargs)
+
+            argv = [
+                "boot-build-kc.py",
+                "--kc", str(kc_file),
+                "--fd", str(fd_file),
+                "--dtb", str(dtb_file),
+                "--adt-tools", str(REPO_ROOT / "tools/k27/adt"),
+                "--memory-map", str(mem_file),
+                "--data-seed", str(seed_path),
+                "--trust-cache", str(proj_tc_path),
+                "--project-image", str(proj_path),
+                "--project-trustcache", str(proj_tc_path),
+                "--root-image", str(root_img),
+                "--trust-inventory", str(inv_path),
+                "--esp-bundle", str(out_bin),
+                "--output", str(out_img),
+            ]
+            with (
+                mock.patch.object(runpy, "run_path", side_effect=patched_run_path),
+                mock.patch.object(sys, "argv", argv),
+            ):
+                kc_mod["main"]()
+            out_parts = trust_gate.payload(out_bin)
+            self.assertEqual(out_parts[2], seed_blob + result.dbdisk_bytes)
+            self.assertEqual(hashlib.sha256(seed_path.read_bytes()).hexdigest(), seed_sha_before)
+
+    def test_dbdisk_rejects_oversize_256mib_tampered_seed_and_bad_apfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir, _ = populate_overlay_dir(root, pagesize=4096, write_mounts=True)
+            seed_blob = make_dbrdisk1(3 * 1024**3, [(0, b"SEED" + bytes(packed_ramdisk.PAGE - 4))])
+            seed_path = root / "seed.img"
+            seed_path.write_bytes(seed_blob)
+            seed_sha = hashlib.sha256(seed_blob).hexdigest()
+
+            def ok_builder(req: overlay.ApfsBuildRequest) -> None:
+                make_synthetic_apfs_container(req.output_disk, vol_uuid=req.volume_uuid, total_pages=4)
+
+            ok_res = overlay.pack_project_dbdisk(
+                overlay_dir,
+                pagesize=4096,
+                data_seed_path=seed_path,
+                size_mib=1,
+                apfs_builder=ok_builder,
+            )
+            assert ok_res.dbdisk_bytes is not None
+            combined = len(seed_blob) + len(ok_res.dbdisk_bytes)
+
+            # Exact 256 MiB boundary: combined - 1 fails closed; combined passes.
+            with (
+                mock.patch.object(overlay, "MAX_RAMDISK_FIELD_BYTES", combined - 1),
+                mock.patch.object(packed_ramdisk, "MAX_INPUT", combined - 1),
+            ):
+                with self.assertRaisesRegex(overlay.OverlayError, "exceeds 256 MiB"):
+                    overlay.pack_project_dbdisk(
+                        overlay_dir,
+                        pagesize=4096,
+                        data_seed_path=seed_path,
+                        size_mib=1,
+                        apfs_builder=ok_builder,
+                    )
+            with (
+                mock.patch.object(overlay, "MAX_RAMDISK_FIELD_BYTES", combined),
+                mock.patch.object(packed_ramdisk, "MAX_INPUT", combined),
+            ):
+                exact_res = overlay.pack_project_dbdisk(
+                    overlay_dir,
+                    pagesize=4096,
+                    data_seed_path=seed_path,
+                    size_mib=1,
+                    apfs_builder=ok_builder,
+                )
+                self.assertEqual(exact_res.budget["remaining_ramdisk_bytes"], 0)
+            self.assertEqual(hashlib.sha256(seed_path.read_bytes()).hexdigest(), seed_sha)
+            # Standalone trustcache (base_trustcache_blob=None) is valid under trust_gate.trusted().
+            self.assertIn(
+                (ok_res.slices[0].cdhash, ok_res.slices[0].hash_type),
+                trust_gate.trusted(ok_res.trustcache_bytes),
+            )
+
+            # Seed mutated during callback fails closed.
+            def seed_mutating_builder(req: overlay.ApfsBuildRequest) -> None:
+                make_synthetic_apfs_container(req.output_disk, vol_uuid=req.volume_uuid, total_pages=4)
+                tampered = bytearray(seed_path.read_bytes())
+                tampered[-1] ^= 0xFF
+                seed_path.write_bytes(tampered)
+
+            with self.assertRaisesRegex(overlay.OverlayError, "SHA-256 changed"):
+                overlay.pack_project_dbdisk(
+                    overlay_dir,
+                    pagesize=4096,
+                    data_seed_path=seed_path,
+                    size_mib=1,
+                    apfs_builder=seed_mutating_builder,
+                )
+            seed_path.write_bytes(seed_blob)
+
+            # Wrong APSB UUID rejected fail-closed.
+            def wrong_uuid_builder(req: overlay.ApfsBuildRequest) -> None:
+                make_synthetic_apfs_container(
+                    req.output_disk, vol_uuid="00000000-0000-4000-8000-000000000000", total_pages=4
+                )
+
+            with self.assertRaisesRegex(overlay.OverlayError, "APSB volume UUID"):
+                overlay.pack_project_dbdisk(
+                    overlay_dir, pagesize=4096, size_mib=1, apfs_builder=wrong_uuid_builder
+                )
+
+            # Non-APFS garbage rejected fail-closed.
+            def non_apfs_builder(req: overlay.ApfsBuildRequest) -> None:
+                req.output_disk.write_bytes(b"NOTAPFS!" * 1024)
+
+            with self.assertRaisesRegex(overlay.OverlayError, "NXSB"):
+                overlay.pack_project_dbdisk(
+                    overlay_dir, pagesize=4096, size_mib=1, apfs_builder=non_apfs_builder
+                )
+
+            # Non-DBRDISK1 data seed rejected fail-closed.
+            bad_seed = root / "bad-seed.img"
+            bad_seed.write_bytes(b"RAW" + bytes(4093))
+            with self.assertRaisesRegex(overlay.OverlayError, "invalid DBRDISK1 Data seed"):
+                overlay.pack_project_dbdisk(
+                    overlay_dir, pagesize=4096, data_seed_path=bad_seed, dry_run=True
+                )
+
+    def test_missing_apfs_tools_dry_run_passes_and_real_pack_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir, _ = populate_overlay_dir(root, pagesize=4096, write_mounts=True)
+            out_dbdisk = root / "out/project.dbrdisk"
+            out_tc = root / "out/project.trustcache"
+            out_budget = root / "out/budget.json"
+            missing_probe = {
+                "platform": "linux",
+                "backend": "build_volumes",
+                "available": False,
+                "missing_tools": ["qemu-system-x86_64", "/dev/kvm"],
+                "requires_sudo": False,
+            }
+
+            with mock.patch.object(overlay, "detect_dbdisk_backend", return_value=missing_probe):
+                # Dry-run succeeds offline and reports missing tools without creating outputs.
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout):
+                    rc = overlay.main([
+                        "--source-dir", str(overlay_dir),
+                        "--backend", "dbrdisk",
+                        "--pagesize", "4096",
+                        "--dry-run",
+                    ])
+                self.assertEqual(rc, 0)
+                summary = json.loads(stdout.getvalue())
+                self.assertEqual(summary["status"], "DRY-RUN")
+                self.assertEqual(summary["volume_uuid"], overlay.PROJECT_VOLUME_UUID)
+                self.assertFalse(summary["host_apfs_available"])
+                self.assertEqual(summary["host_missing_tools"], ["qemu-system-x86_64", "/dev/kvm"])
+                self.assertIsNone(summary["dbdisk_bytes"])
+
+                # Real pack without builder fails closed and writes no fake APFS/DBRDISK1 output.
+                stderr = io.StringIO()
+                with mock.patch.object(sys, "stderr", stderr):
+                    rc = overlay.main([
+                        "--source-dir", str(overlay_dir),
+                        "--backend", "dbrdisk",
+                        "--pagesize", "4096",
+                        "--out-dbdisk", str(out_dbdisk),
+                        "--out-trustcache", str(out_tc),
+                        "--out-budget", str(out_budget),
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertIn("missing APFS build prerequisite", stderr.getvalue())
+                self.assertIn("--dry-run", stderr.getvalue())
+                self.assertFalse(out_dbdisk.exists())
+                self.assertFalse(out_tc.exists())
+                self.assertFalse(out_budget.exists())
+
+                # Programmatic pack_project_dbdisk() dry-run passes while real pack fails closed.
+                dry = overlay.pack_project_dbdisk(overlay_dir, pagesize=4096, dry_run=True)
+                self.assertIsNone(dry.dbdisk_bytes)
+                self.assertEqual(dry.budget["status"], "DRY-RUN")
+                with self.assertRaisesRegex(overlay.OverlayError, "missing APFS build prerequisite"):
+                    overlay.pack_project_dbdisk(overlay_dir, pagesize=4096)
+
+            # --manifest + --backend dbrdisk --dry-run also validates contracts offline.
+            manifest = write_synthetic_bundle(root / "m", pagesize=4096)
+            mpath = root / "m/manifest.json"
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+            with mock.patch.object(overlay, "detect_dbdisk_backend", return_value=missing_probe):
+                stdout = io.StringIO()
+                with mock.patch.object(sys, "stdout", stdout):
+                    rc = overlay.main([
+                        "--manifest", str(mpath),
+                        "--backend", "dbrdisk",
+                        "--pagesize", "4096",
+                        "--dry-run",
+                    ])
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(stdout.getvalue())["status"], "DRY-RUN")
+
+            # CLI flag guards reject invalid combinations.
+            for bad_args in (
+                ["--source-dir", str(overlay_dir), "--backend", "tar", "--dry-run"],
+                ["--source-dir", str(overlay_dir), "--backend", "dbrdisk", "--out-dbdisk", str(out_dbdisk), "--dry-run"],
+                ["--manifest", str(mpath), "--backend", "tar", "--out-dbdisk", str(out_dbdisk)],
+            ):
+                with self.subTest(bad_args=bad_args), self.assertRaises(SystemExit) as ctx:
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        overlay.main(bad_args)
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_default_apfs_builder_dispatches_to_apfs_macos_and_build_volumes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir, _ = populate_overlay_dir(root, pagesize=4096, write_mounts=True)
+            overlay_tar = root / "overlay.tar"
+            overlay_tar.write_bytes(b"tar")
+            output_disk = root / "project.img"
+            req = overlay.ApfsBuildRequest(
+                overlay_dir=overlay_dir,
+                overlay_tar=overlay_tar,
+                mounts_file=overlay_dir / overlay.PROJECT_MOUNTS_FILE,
+                output_disk=output_disk,
+                volume_label="Project",
+                volume_uuid=overlay.PROJECT_VOLUME_UUID,
+                size_mib=64,
+                log_path=root / "Project.log",
+                mounts=("Library/GPUBundles",),
+                recipe={
+                    "base": overlay_dir,
+                    "project_mounts": ["Library/GPUBundles"],
+                    "file": [
+                        {
+                            "volume": "Project",
+                            "path": "Library/GPUBundles/NativeAdrenoMetalV2.publish",
+                            "source": "Library/GPUBundles/NativeAdrenoMetalV2.publish",
+                            "uid": 0,
+                            "gid": 0,
+                            "mode": 0o644,
+                        }
+                    ],
+                },
+            )
+            calls = []
+            darwin_probe = {
+                "platform": "darwin",
+                "backend": "apfs_macos",
+                "available": True,
+                "missing_tools": [],
+                "requires_sudo": True,
+            }
+            fake_bv = mock.Mock()
+            fake_bv.project_mounts.return_value = b"Library/GPUBundles\n"
+            fake_mac = mock.Mock()
+            fake_mac.format_volume.side_effect = lambda *a: calls.append(("format_volume", a))
+            fake_mac.stage_project.side_effect = lambda *a: calls.append(("stage_project", a))
+            with (
+                mock.patch.object(overlay, "detect_dbdisk_backend", return_value=darwin_probe),
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(
+                    overlay,
+                    "_import_image_module",
+                    side_effect=lambda name: fake_bv if name == "build_volumes" else fake_mac,
+                ),
+            ):
+                overlay._default_apfs_builder(req)
+            self.assertEqual(calls[0][0], "format_volume")
+            self.assertEqual(calls[0][1], (output_disk, "Project", overlay.PROJECT_VOLUME_UUID))
+            self.assertEqual(calls[1][0], "stage_project")
+            self.assertEqual(calls[1][1], (output_disk, overlay_tar, overlay.PROJECT_MOUNTS_FILE, req.log_path))
+
+            linux_calls = []
+            linux_probe = {
+                "platform": "linux",
+                "backend": "build_volumes",
+                "available": True,
+                "missing_tools": [],
+                "requires_sudo": False,
+            }
+            fake_tools = mock.Mock()
+            fake_tools.mkapfs.return_value = Path("/fake/mkapfs")
+            fake_vm = mock.Mock()
+            fake_vm.Tools.return_value = fake_tools
+            fake_vm.run.side_effect = lambda cmd: linux_calls.append(("run", cmd))
+            fake_bv_linux = mock.Mock()
+            fake_bv_linux.project_mounts.return_value = b"Library/GPUBundles\n"
+            fake_bv_linux.project.side_effect = lambda tools, disk, tmpd, recipe: linux_calls.append(("project", disk, recipe))
+            with (
+                mock.patch.object(overlay, "detect_dbdisk_backend", return_value=linux_probe),
+                mock.patch.object(sys, "platform", "linux"),
+                mock.patch.object(
+                    overlay,
+                    "_import_image_module",
+                    side_effect=lambda name: fake_bv_linux if name == "build_volumes" else fake_vm,
+                ),
+            ):
+                overlay._default_apfs_builder(req, release="6.12.0")
+            self.assertEqual(linux_calls[0][0], "run")
+            self.assertEqual(
+                linux_calls[0][1],
+                [Path("/fake/mkapfs"), "-L", "Project", "-u", overlay.PROJECT_VOLUME_UUID, output_disk],
+            )
+            self.assertEqual(linux_calls[1][0], "project")
+            self.assertEqual(linux_calls[1][1], output_disk)
 
 
 if __name__ == "__main__":
