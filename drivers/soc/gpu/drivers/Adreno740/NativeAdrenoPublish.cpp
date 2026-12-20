@@ -124,16 +124,6 @@ extern "C" uint32_t native_adreno_mailbox_backoff_max_ms(void)
 {
     return __atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
 }
-extern "C" void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs)
-{
-    const uint32_t clamped=native_adreno_mailbox::clampBackoffMaxMs(int(maxMs));
-    __atomic_store_n(&gMailboxBackoffMaxMs,clamped,__ATOMIC_RELEASE);
-    if(g.lock) {
-        IOLockLock(g.lock);
-        IOLockWakeup(g.lock,&gMailboxWait,false);
-        IOLockUnlock(g.lock);
-    }
-}
 extern "C" uint64_t native_adreno_mailbox_calls(void)
 {
     return gMailboxStats.callCount();
@@ -287,6 +277,16 @@ struct Published {
     volatile bool retireWorkerArmed=false;
     bool retire_in_flight=false;
 } g;
+}
+extern "C" void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs)
+{
+    const uint32_t clamped=native_adreno_mailbox::clampBackoffMaxMs(int(maxMs));
+    __atomic_store_n(&gMailboxBackoffMaxMs,clamped,__ATOMIC_RELEASE);
+    if(g.lock) {
+        IOLockLock(g.lock);
+        IOLockWakeup(g.lock,&gMailboxWait,false);
+        IOLockUnlock(g.lock);
+    }
 }
 /* Two-phase unlocked completion cache maintenance counters: [0] unlocked batches, [1] acquired items,
  * [2] lock-sleeps waiting for in-flight retire, [3] inline zero-maint retires. */
