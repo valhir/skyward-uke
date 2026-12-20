@@ -86,7 +86,12 @@ def run(path, tmp, sanitize, timeout):
         cmd += execute(["pkg-config", "--cflags", "--libs", "libcrypto"],
                        stdout=subprocess.PIPE, text=True).split()
     if src.name == "darwin":
-        cmd += ["-DDARWIN_IDENTITY_HOST_TEST", str(src / "DarwinBundle.c")]
+        if path.name == "memory_handoff_test.c":
+            cmd += ["-I", str(src / "muyu"),
+                    str(src / "muyu/MuyuMemoryFdt.c"),
+                    str(src / "muyu/MuyuMemoryHandoff.c")]
+        else:
+            cmd += ["-DDARWIN_IDENTITY_HOST_TEST", str(src / "DarwinBundle.c")]
     exe = tmp / path.stem
     execute([*cmd, "-o", str(exe)])
     execute([str(exe)])

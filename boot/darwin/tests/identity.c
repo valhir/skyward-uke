@@ -475,7 +475,7 @@ static BOOLEAN walk_adt(const UINT8 *t, UINTN n, UINTN *pos, UINTN depth)
 
 static void test_adt_upsert(void)
 {
-    UINT8 tree[1024];
+    UINT8 tree[8192];
     memset(tree, 0, sizeof(tree));
     UINTN off = 0;
     put_le32(tree + off, 2); put_le32(tree + off + 4, 2); off += 8;
@@ -493,6 +493,7 @@ static void test_adt_upsert(void)
     off = append_prop(tree, off, "name", "tail", 5);
 
     UINTN tlen = off, cap = off + DARWIN_ADT_EXTRA_BYTES;
+    assert(DARWIN_ADT_EXTRA_BYTES == 4096);
     assert(cap <= sizeof(tree));
 
     assert(darwin_adt_set_root_property(tree, &tlen, cap, "serial-number", (const UINT8 *)"ABCDEFGH12", 11U));
@@ -523,7 +524,7 @@ static void test_adt_upsert(void)
     assert(walk_adt(tree, tlen, &walk, 0) && walk == tlen);
 
     // Reject capacity overflow (tree untouched), invalid keys, and truncated ADT.
-    UINT8 snap[1024];
+    UINT8 snap[sizeof(tree)];
     memcpy(snap, tree, sizeof(tree));
     UINTN saved_len = tlen;
     assert(!darwin_adt_set_root_property(tree, &tlen, tlen + 16U, "extra-key", (const UINT8 *)"x", 2U));

@@ -79,13 +79,22 @@ static BOOLEAN reclaimable(CONST EFI_MEMORY_DESCRIPTOR *entry)
 // Only pages which the board, ABL and final EFI map all grant can enter VM.
 // The XNU adoption startup runs after the last firmware instruction, stack
 // access and bundle copy. Live transport DMA is allocated as reserved memory.
-static BOOLEAN finalize_outside(UINT8 *out, EFI_MEMORY_DESCRIPTOR *map, UINTN bytes, UINTN stride)
+static BOOLEAN finalize_outside(
+    UINT8 *out,
+    CONST struct mm_range *eligible,
+    UINTN eligible_count,
+    EFI_MEMORY_DESCRIPTOR *map,
+    UINTN bytes,
+    UINTN stride)
 {
     struct memory_run runs[128];
     UINTN count = 0;
-    if (stride < sizeof(*map) || bytes % stride) return FALSE;
-    for (UINTN i = 0; i < ARRAY_SIZE(OutsideEligible); ++i) {
-        UINT64 cursor = OutsideEligible[i].base, limit = cursor + OutsideEligible[i].size;
+    if (!out || (!eligible && eligible_count) || (!map && bytes)) return FALSE;
+    if (eligible_count > ARRAY_SIZE(runs)) return FALSE;
+    if (stride < sizeof(*map) || (bytes % stride)) return FALSE;
+    for (UINTN i = 0; i < eligible_count; ++i) {
+        UINT64 cursor = eligible[i].start, limit = eligible[i].end;
+        if (cursor >= limit || limit > MM_LOW_LIMIT) return FALSE;
         while (cursor < limit) {
             BOOLEAN present = FALSE, held = FALSE;
             UINT64 next = limit;

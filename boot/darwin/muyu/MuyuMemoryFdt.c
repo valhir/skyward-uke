@@ -2,6 +2,11 @@
 // Freestanding SM8635 (muyu) dynamic FDT memory-map parser and FD layout planner.
 #include "MuyuMemoryFdt.h"
 
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+#define MM_U64_MAX (~(mm_u64)0ULL)
+
 #define MM_FDT_HEADER_SIZE 40U
 #define MM_FDT_MAGIC       0xD00DFEEDU
 #define MM_FDT_BEGIN_NODE  1U
@@ -356,7 +361,7 @@ static int mm_parse_reg_pairs(
     for (mm_u32 off = 0U; off < len; off += 16U) {
         mm_u64 a = mm_be64(data + off);
         mm_u64 n = mm_be64(data + off + 8U);
-        if (a > UINT64_MAX - n) {
+        if (a > MM_U64_MAX - n) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         if (n == 0U) {
@@ -647,7 +652,7 @@ static int mm_compute_layout(
     for (mm_u32 i = 0U; i < st->memreserve_count; ++i) {
         mm_u64 a = st->memreserve[i].start;
         mm_u64 b = st->memreserve[i].end;
-        if (b > UINT64_MAX - page_mask) {
+        if (b > MM_U64_MAX - page_mask) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         st->held[st->held_count].start = a & ~page_mask;
@@ -657,7 +662,7 @@ static int mm_compute_layout(
     for (mm_u32 i = 0U; i < st->flat_static_count; ++i) {
         mm_u64 a = st->flat_static[i].start;
         mm_u64 b = st->flat_static[i].end;
-        if (b > UINT64_MAX - page_mask) {
+        if (b > MM_U64_MAX - page_mask) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         st->held[st->held_count].start = a & ~page_mask;
@@ -667,7 +672,7 @@ static int mm_compute_layout(
     for (mm_u32 i = 0U; i < board_reserved_count; ++i) {
         mm_u64 a = board_reserved[i].start;
         mm_u64 b = board_reserved[i].end;
-        if (b > UINT64_MAX - page_mask) {
+        if (b > MM_U64_MAX - page_mask) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         st->held[st->held_count].start = a & ~page_mask;
@@ -704,7 +709,7 @@ static int mm_compute_layout(
                 a = st->held[k].end;
                 done = (a >= b);
             }
-            if (piece_start > UINT64_MAX - page_mask) {
+            if (piece_start > MM_U64_MAX - page_mask) {
                 return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
             }
             mm_u64 pa = (piece_start + page_mask) & ~page_mask;
@@ -787,7 +792,7 @@ static int mm_compute_layout(
     out->dram_size = 0U;
     for (mm_u32 i = 0U; i < out->bank_count; ++i) {
         mm_u64 span = out->banks[i].end - out->banks[i].start;
-        if (out->dram_size > UINT64_MAX - span) {
+        if (out->dram_size > MM_U64_MAX - span) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         out->dram_size += span;
@@ -798,7 +803,7 @@ static int mm_compute_layout(
     out->main_usable = 0U;
     for (mm_u32 i = 0U; i < out->main_count; ++i) {
         mm_u64 span = out->main[i].end - out->main[i].start;
-        if (out->main_usable > UINT64_MAX - span) {
+        if (out->main_usable > MM_U64_MAX - span) {
             return mm_fail(MM_ERR_U64_OVERFLOW, err_out);
         }
         out->main_usable += span;
@@ -900,7 +905,7 @@ int mm_parse_fdt_ex(
         if (a == 0U && n == 0U) {
             break;
         }
-        if (n == 0U || a > UINT64_MAX - n) {
+        if (n == 0U || a > MM_U64_MAX - n) {
             mm_zero(out, sizeof(*out));
             if (info_out != NULL) {
                 *info_out = info;

@@ -12,7 +12,7 @@ enum {
     DARWIN_SERIAL_LEN = 10,
     DARWIN_MLB_LEN = 17,
     DARWIN_ROM_LEN = 6,
-    DARWIN_ADT_EXTRA_BYTES = 256,
+    DARWIN_ADT_EXTRA_BYTES = 4096,
 };
 
 // This tablet's identity from EFI/DARWIN/IDENTITY.BIN (v2 layout in DarwinBundle.c). Present is FALSE when the file is

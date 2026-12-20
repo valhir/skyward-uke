@@ -13,6 +13,8 @@
 [Sources]
   DarwinLoader.c
   DarwinBundle.c
+  muyu/MuyuMemoryFdt.c
+  muyu/MuyuMemoryHandoff.c
   Entry.S
 
 [Packages]

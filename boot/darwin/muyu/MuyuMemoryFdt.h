@@ -6,13 +6,17 @@
 #ifndef MUYU_MEMORY_FDT_H
 #define MUYU_MEMORY_FDT_H
 
-#include <stddef.h>
-#include <stdint.h>
-
-typedef uint8_t mm_u8;
-typedef uint32_t mm_u32;
-typedef uint64_t mm_u64;
-typedef size_t mm_size;
+#ifdef __UINT8_TYPE__
+typedef __UINT8_TYPE__  mm_u8;
+typedef __UINT32_TYPE__ mm_u32;
+typedef __UINT64_TYPE__ mm_u64;
+typedef __SIZE_TYPE__   mm_size;
+#else
+typedef unsigned char      mm_u8;
+typedef unsigned int       mm_u32;
+typedef unsigned long long mm_u64;
+typedef unsigned long      mm_size;
+#endif
 
 #define MM_PAGE_SIZE      4096ULL
 #define MM_LOW_LIMIT      0x100000000ULL

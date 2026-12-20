@@ -23,6 +23,9 @@
 #include "BootArgs.h"
 #include "WindowSize.h"
 #include "ErhaiMemory.h"
+#include "muyu/MuyuMemoryFdt.h"
+#include "muyu/MuyuBoardReserved.h"
+#include "muyu/MuyuMemoryHandoff.h"
 #include "DarwinReaders.inc"
 #include "MemoryHandoff.inc"
 #include "Handoff.h"
@@ -36,9 +39,85 @@ extern EFI_GUID gSiliciumEntryArgHobGuid;
 extern UINT32 ErhaiGetInstalledOs(VOID);
 VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
 
-STATIC EFI_HANDLE       mLoaderImage;
-STATIC EFI_HANDLE       mLoaderHandle;
-STATIC struct handoff  *mHandoff;
+STATIC EFI_HANDLE                mLoaderImage;
+STATIC EFI_HANDLE                mLoaderHandle;
+STATIC struct handoff           *mHandoff;
+STATIC struct mm_fd_plan         mDynamicFdPlan;
+STATIC struct muyu_mem_selection mMemorySelection;
+STATIC struct muyu_mem_run       mStaticOutside[MM_MAX_OUTSIDE];
+STATIC struct muyu_mem_run       mStaticEligible[MM_MAX_OUTSIDE];
+
+static void checkpoint_u32(struct mailbox *box, UINT32 value)
+{
+    CHAR8 buf[11];
+    UINTN n = 0;
+    if (value == 0) {
+        buf[n++] = '0';
+    } else {
+        CHAR8 rev[10];
+        UINTN r = 0;
+        while (value > 0) {
+            rev[r++] = (CHAR8)('0' + (value % 10U));
+            value /= 10U;
+        }
+        while (r > 0) {
+            buf[n++] = rev[--r];
+        }
+    }
+    buf[n] = '\0';
+    checkpoint(box, buf);
+}
+
+static void checkpoint_mem_diag(struct mailbox *box, const struct muyu_mem_diag *diag)
+{
+    checkpoint(box, "DarwinBoot mem ");
+    checkpoint(box, muyu_mem_decision_string(diag->decision));
+    checkpoint(box, " fdt=");
+    checkpoint(box, mm_status_string(diag->parse_status));
+    checkpoint(box, " ok=");
+    checkpoint_u32(box, diag->dynamic_ok);
+    checkpoint(box, " pre=");
+    checkpoint_u32(box, diag->rejected_pre_injected);
+    checkpoint(box, " pf=");
+    checkpoint_u32(box, diag->parse_failed);
+    checkpoint(box, " fb=");
+    checkpoint_u32(box, diag->fallback_static);
+    checkpoint(box, " fc=");
+    checkpoint_u32(box, diag->fail_closed);
+    checkpoint(box, "\n");
+}
+
+static BOOLEAN parse_adt_for_mode(
+    const UINT8 *tree,
+    UINTN tree_bytes,
+    BOOLEAN use_dynamic,
+    UINTN *seed,
+    UINTN *trust,
+    UINTN *addon,
+    UINTN *policy,
+    UINT64 *owned,
+    BOOLEAN *packed)
+{
+    if (!use_dynamic) {
+        UINTN pos = 0;
+        *seed = *trust = *addon = *policy = MAX_UINTN;
+        *owned = 0;
+        *packed = FALSE;
+        return AdtNode(tree, tree_bytes, &pos, 0, 3, seed, trust, addon, policy, owned, packed) &&
+               pos == tree_bytes;
+    }
+    struct muyu_adt_scan scan;
+    if (!muyu_mem_rescan_adt(tree, tree_bytes, &scan)) {
+        return FALSE;
+    }
+    *seed = (scan.ramdisk_off == MUYU_SIZE_NONE) ? MAX_UINTN : (UINTN)scan.ramdisk_off;
+    *trust = (scan.trust_off == MUYU_SIZE_NONE) ? MAX_UINTN : (UINTN)scan.trust_off;
+    *addon = (scan.addon_off == MUYU_SIZE_NONE) ? MAX_UINTN : (UINTN)scan.addon_off;
+    *policy = (scan.policy_off == MUYU_SIZE_NONE) ? MAX_UINTN : (UINTN)scan.policy_off;
+    *owned = scan.window_size;
+    *packed = (scan.keep_packed != 0U) ? TRUE : FALSE;
+    return TRUE;
+}
 
 static void post_exit_failure(struct mailbox *box, const char *message)
 {
@@ -196,6 +275,56 @@ TryBundle:
         goto FailBeforeExit;
     }
 
+    if (ARRAY_SIZE(OutsideInput) > MM_MAX_OUTSIDE || ARRAY_SIZE(OutsideEligible) > MM_MAX_OUTSIDE) {
+        checkpoint(box, "static outside map exceeds capacity\n");
+        status = EFI_COMPROMISED_DATA;
+        goto FailBeforeExit;
+    }
+    for (UINTN i = 0; i < ARRAY_SIZE(OutsideInput); ++i) {
+        mStaticOutside[i].base = OutsideInput[i].base;
+        mStaticOutside[i].size = OutsideInput[i].size;
+    }
+    for (UINTN i = 0; i < ARRAY_SIZE(OutsideEligible); ++i) {
+        mStaticEligible[i].base = OutsideEligible[i].base;
+        mStaticEligible[i].size = OutsideEligible[i].size;
+    }
+
+    BOOLEAN haveFdt = HANDOFF_HAS(mHandoff, fdt) && mHandoff->fdt != NULL;
+    struct muyu_mem_config memCfg;
+    ZeroMem(&memCfg, sizeof(memCfg));
+    memCfg.dynamic_enabled = MUYU_DYNAMIC_MEMORY_ENABLED;
+    memCfg.fallback_policy = MUYU_DYNAMIC_MEMORY_ALLOW_STATIC_FALLBACK
+        ? MUYU_MEM_FALLBACK_PRE_INJECTED
+        : MUYU_MEM_FALLBACK_NONE;
+    memCfg.has_fdt = haveFdt ? 1 : 0;
+    memCfg.fdt = haveFdt ? mHandoff->fdt : NULL;
+    memCfg.fdt_cap = MM_MAX_FDT_SIZE;
+    memCfg.board_reserved = kMuyuBoardReserved;
+    memCfg.board_reserved_count = MUYU_BOARD_RESERVED_COUNT;
+    memCfg.ramoops_start = MUYU_RAMOOPS_BASE;
+    memCfg.ramoops_end = MUYU_RAMOOPS_BASE + MUYU_RAMOOPS_SIZE;
+    memCfg.ram_region_base = ram.Address;
+    memCfg.ram_region_size = ram.Length;
+    memCfg.static_outside = mStaticOutside;
+    memCfg.static_outside_count = (mm_u32)ARRAY_SIZE(OutsideInput);
+    memCfg.static_eligible = mStaticEligible;
+    memCfg.static_eligible_count = (mm_u32)ARRAY_SIZE(OutsideEligible);
+    memCfg.static_main_base = MAIN_BASE;
+    memCfg.static_main_span = MAIN_SPAN;
+    memCfg.static_main_usable = MAIN_USABLE;
+
+    if (!muyu_mem_select(&memCfg, &mDynamicFdPlan, &mMemorySelection)) {
+        checkpoint_mem_diag(box, &mMemorySelection.diag);
+        status = EFI_COMPROMISED_DATA;
+        goto FailBeforeExit;
+    }
+    checkpoint_mem_diag(box, &mMemorySelection.diag);
+
+    BOOLEAN use_dynamic = mMemorySelection.use_dynamic != 0U;
+    UINT64 main_base = mMemorySelection.main_base;
+    UINT64 main_span = mMemorySelection.main_span;
+    UINT64 main_usable = mMemorySelection.main_usable;
+
     UINT64 slide_in_block = kernel.Base & (SIZE_2MB - 1);
     UINT64 address = ram.Address + slide_in_block;
     UINT64 kernel_span = kernel.End - kernel.Base;
@@ -206,8 +335,13 @@ TryBundle:
     UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
     UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
     UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
-    if (ram.Address != MAIN_BASE || tree_cap < tree_bytes || top < address || top + MAIN_SPAN / 64 < top ||
-        top + MAIN_SPAN / 64 > ram.Address + ram.Length) {
+    if (ram.Address != main_base || address < ram.Address || address + kernel_span < address ||
+        args_pa < address + kernel_span || (UINTN)tree < args_pa || tree_cap < tree_bytes ||
+        (UINTN)tree + tree_cap < (UINTN)tree || seed_pa < (UINTN)tree + tree_cap ||
+        seed_pa + input->seed_bytes < seed_pa || trust_pa < seed_pa + input->seed_bytes ||
+        trust_pa + input->trust_bytes < trust_pa || top < trust_pa + input->trust_bytes ||
+        top < address || top + main_span / 64 < top ||
+        top + main_span / 64 > ram.Address + ram.Length) {
         checkpoint(box, "KC window full\n");
         status = EFI_OUT_OF_RESOURCES;
         goto FailBeforeExit;
@@ -223,11 +357,11 @@ TryBundle:
 
     const UINT8 *adt = input->data + input->kernel_bytes;
     CopyMem(tree, adt, input->tree_bytes);
-    UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
+    UINTN seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;
     BOOLEAN packed = FALSE;
-    if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
-                 &policy, &owned, &packed) || pos != tree_bytes) {
+    if (!parse_adt_for_mode(tree, tree_bytes, use_dynamic, &seed, &trust, &addon,
+                            &policy, &owned, &packed)) {
         checkpoint(box, "ADT parse failed\n");
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
@@ -250,26 +384,46 @@ TryBundle:
                                          (const UINT8 *)identity.Mlb, DARWIN_MLB_LEN + 1U))
             checkpoint(box, "DarwinBoot mlb-serial-number applied\n");
         if (tree_bytes != input->tree_bytes) {
-            pos = 0;
-            seed = trust = addon = policy = MAX_UINTN;
-            owned = 0;
-            packed = FALSE;
-            if (!AdtNode(tree, tree_bytes, &pos, 0, 3, &seed, &trust, &addon,
-                         &policy, &owned, &packed) || pos != tree_bytes) {
+            if (!parse_adt_for_mode(tree, tree_bytes, use_dynamic, &seed, &trust, &addon,
+                                    &policy, &owned, &packed)) {
                 checkpoint(box, "ADT identity update failed\n");
                 status = EFI_COMPROMISED_DATA;
                 goto FailBeforeExit;
             }
         }
     }
-    UINT8 *outside = match_chosen(tree, "darwinboot-memory-outside", OutsideInput, sizeof(OutsideInput),
-                                  128 * sizeof(struct memory_run));
-    if (owned != MAIN_SPAN || !outside ||
-        !match_chosen(tree, "darwinboot-dram-banks", DdrBanks, sizeof(DdrBanks), sizeof(DdrBanks)) ||
-        !match_chosen(tree, "darwinboot-memory-excluded", MainHoles, sizeof(MainHoles), sizeof(MainHoles))) {
-        checkpoint(box, "FD and ADT memory maps differ\n");
-        status = EFI_COMPROMISED_DATA;
-        goto FailBeforeExit;
+    UINT8 *outside = NULL;
+    if (use_dynamic) {
+        mm_size outside_off = MUYU_SIZE_NONE;
+        enum muyu_mem_decision patch_err = MUYU_MEM_DECISION_DYNAMIC_OK;
+        if (!muyu_mem_patch_adt_chosen(tree, &tree_bytes, tree_cap, &mMemorySelection.layout,
+                                       &outside_off, &patch_err)) {
+            checkpoint(box, "DarwinBoot dynamic ADT patch failed: ");
+            checkpoint(box, muyu_mem_decision_string(patch_err));
+            checkpoint(box, "\n");
+            status = (patch_err == MUYU_MEM_DECISION_FAIL_ADT_SPACE)
+                ? EFI_OUT_OF_RESOURCES
+                : EFI_COMPROMISED_DATA;
+            goto FailBeforeExit;
+        }
+        if (!parse_adt_for_mode(tree, tree_bytes, TRUE, &seed, &trust, &addon,
+                                &policy, &owned, &packed) || owned != main_span) {
+            checkpoint(box, "ADT dynamic memory update failed\n");
+            status = EFI_COMPROMISED_DATA;
+            goto FailBeforeExit;
+        }
+        outside = tree + outside_off;
+        checkpoint(box, "DarwinBoot dynamic FDT memory applied\n");
+    } else {
+        outside = match_chosen(tree, "darwinboot-memory-outside", OutsideInput, sizeof(OutsideInput),
+                               128 * sizeof(struct memory_run));
+        if (owned != MAIN_SPAN || !outside ||
+            !match_chosen(tree, "darwinboot-dram-banks", DdrBanks, sizeof(DdrBanks), sizeof(DdrBanks)) ||
+            !match_chosen(tree, "darwinboot-memory-excluded", MainHoles, sizeof(MainHoles), sizeof(MainHoles))) {
+            checkpoint(box, "FD and ADT memory maps differ\n");
+            status = EFI_COMPROMISED_DATA;
+            goto FailBeforeExit;
+        }
     }
 
     refresh_seed(box, tree);
@@ -309,8 +463,8 @@ TryBundle:
     args->Version = 2;
     args->PhysicalBase = ram.Address;
     args->VirtualBase = kernel.Base - slide_in_block;
-    args->MemorySize = MAIN_SPAN;
-    args->MemorySizeActual = MAIN_USABLE;
+    args->MemorySize = main_span;
+    args->MemorySizeActual = main_usable;
     args->TopOfKernelData = top;
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
     args->DeviceTreeLength = (UINT32)tree_bytes;
@@ -350,7 +504,9 @@ TryBundle:
         status = gBS->ExitBootServices(mLoaderImage, key);
     } while (status == EFI_INVALID_PARAMETER);
     if (EFI_ERROR(status)) post_exit_failure(box, "ExitBootServices failed\n");
-    if (!finalize_outside(outside, map, size, stride)) post_exit_failure(box, "outside memory map full or invalid\n");
+    if (!finalize_outside(outside, mMemorySelection.eligible, mMemorySelection.eligible_count,
+                          map, size, stride))
+        post_exit_failure(box, "outside memory map full or invalid\n");
     checkpoint(box, "DarwinBoot XNU entry\n");
     DarwinEnter(args_pa, address + kernel.Entry - kernel.Base, address, top - address,
                 args->Video[0], args->Video[2] * args->Video[4]);
