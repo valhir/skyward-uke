@@ -325,15 +325,19 @@ struct Cookie {
   unsigned references = 1;   // window, plus any in-flight readouts
 };
 
+constexpr uint64_t kDpuSmmuPageBytes = 4096;
+
 bool validCpuPageSize(uint64_t ps)
 {
-  return ps >= 4096 && (ps & (ps - 1)) == 0;
+  return ps >= kDpuSmmuPageBytes && (ps & (ps - 1)) == 0;
 }
 
 template <class ContainsPa, class ValidPage>
 bool aperturePageForSize(uint64_t pa, uint64_t ps, ContainsPa containsPa, ValidPage validPage)
 {
-  if (!validCpuPageSize(ps) || (pa & (ps - 1)) != 0) return false;
+  // DPU/SMMU hardware descriptors are 4 KiB pages; under 16 KiB CPU pages,
+  // +4K/+8K/+12K subpages belong to the same CPU ppnum_t (pa / ps).
+  if (!validCpuPageSize(ps) || (pa & (kDpuSmmuPageBytes - 1)) != 0) return false;
   const uint64_t pn = pa / ps;
   return pn <= UINT32_MAX && containsPa(pa) && validPage(ppnum_t(pn));
 }
