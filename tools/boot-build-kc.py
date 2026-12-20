@@ -54,6 +54,16 @@ USERLAND_BOOT_PREFIXES = (
     "ca-",
 )
 
+# Verified PE_parse_boot_argn() / kern.piano_bootargs consumers that are not
+# needed before PE_boot_args_extend() runs right after SecureDTInit().
+TAIL_ONLY_BOOT_PREFIXES = (
+    "piano-dpu-",
+    "piano-wifi-",
+    "sheng-gpu-",
+    "native-gop-display-",
+    "piano-reset-after=",
+)
+
 COMMAND_LINE_HEAD_CAP = 896
 
 
@@ -72,7 +82,8 @@ def split_boot_args(text):
     if len(raw) >= 4096:
         raise ValueError(f"boot-args ({len(raw)} bytes) exceeds merged 4095-byte kernel buffer")
     priority = [t for t in tokens if t.startswith(USERLAND_BOOT_PREFIXES)]
-    rest = [t for t in tokens if not t.startswith(USERLAND_BOOT_PREFIXES)]
+    tail_only = [t for t in tokens if not t.startswith(USERLAND_BOOT_PREFIXES) and t.startswith(TAIL_ONLY_BOOT_PREFIXES)]
+    rest = [t for t in tokens if not t.startswith(USERLAND_BOOT_PREFIXES) and not t.startswith(TAIL_ONLY_BOOT_PREFIXES)]
     ordered = priority + rest
     head_tokens, tail_tokens = [], []
     deferred_keys = set()
@@ -88,6 +99,9 @@ def split_boot_args(text):
                 raise ValueError("userland-visible boot-args exceed CommandLine head budget")
             deferred_keys.add(key)
             tail_tokens.append(tok)
+    for tok in tail_only:
+        deferred_keys.add(tok.partition('=')[0])
+        tail_tokens.append(tok)
     head = " ".join(head_tokens).encode("ascii")
     tail = " ".join(tail_tokens)
     if not head or not tail or len(head) >= COMMAND_LINE_HEAD_CAP or len(head) + 1 + len(tail.encode("ascii")) >= 4096:

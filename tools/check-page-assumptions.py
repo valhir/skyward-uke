@@ -106,7 +106,7 @@ def reject_device_page_substitution(path, source):
             raise ValueError(f"{path}:{number}: device granule must remain explicit 4K")
 
 
-def check_budget(build, packer, pages16=163840):
+def check_budget(build, packer):
     # Parse Python source only. Never import or execute the build tools.
     def literal(tree, key):
         values = [node.value for node in tree.body if isinstance(node, ast.Assign)
@@ -116,8 +116,10 @@ def check_budget(build, packer, pages16=163840):
         return values[0].value
 
     tree = ast.parse(build)
-    key = "VM_COMPRESSION_LIMIT_4K"
-    pages4 = literal(tree, key)
+    key4 = "VM_COMPRESSION_LIMIT_4K"
+    key16 = "VM_COMPRESSION_LIMIT_16K"
+    pages4 = literal(tree, key4)
+    pages16 = literal(tree, key16)
     packer_tree = ast.parse(packer)
     base = literal(packer_tree, "BASE_ARGS")
     budget = 5 * (1 << 29)  # 2.5 GiB
@@ -126,12 +128,24 @@ def check_budget(build, packer, pages16=163840):
     prefix = "vm_compression_limit="
     if not isinstance(base, str) or [s for s in base.split() if s.startswith(prefix)] != [prefix + str(pages4)]:
         raise ValueError("tools/boot-build-kc.py BASE_ARGS disagrees with tools/build")
-    # Check the live default assignments, not unrelated or dead f-strings.
+    # Check the live page-profile selector and default assignments, not dead f-strings.
     functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_boot_args"]
     if len(functions) != 1:
         raise ValueError("expected one build_boot_args function")
-    body = functions[0].body
-    branch = body[1] if ast.get_docstring(functions[0]) else body[0]
+    body = functions[0].body[1:] if ast.get_docstring(functions[0]) else functions[0].body
+    if len(body) < 2:
+        raise ValueError("expected page_profile selector and seeded branches")
+    selector, branch = body[0], body[1]
+    expected_selector = (
+        f"if page_profile == '4k':\n"
+        f"    vm_limit = {key4}\n"
+        f"elif page_profile == 'mixed16k':\n"
+        f"    vm_limit = {key16}\n"
+        f"else:\n"
+        f"    raise ValueError(f'Unknown page profile: {{page_profile!r}}')"
+    )
+    if ast.unparse(selector) != expected_selector:
+        raise ValueError("expected strict 4k/mixed16k vm_limit selector in build_boot_args")
     if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Name) or branch.test.id != "seeded":
         raise ValueError("expected seeded and unseeded boot argument defaults")
     for arm in (branch.body, branch.orelse):
@@ -140,14 +154,21 @@ def check_budget(build, packer, pages16=163840):
         if len(assignments) != 1 or not isinstance(assignments[0].value, ast.JoinedStr):
             raise ValueError("expected one args template per seeded branch")
         words = ast.unparse(assignments[0].value).strip("f'\"").split()
-        if [w for w in words if w.startswith(prefix)] != [prefix + "{" + key + "}"]:
+        if [w for w in words if w.startswith(prefix)] != [prefix + "{vm_limit}"]:
             raise ValueError("incorrect or duplicate vm_compression_limit in boot arguments")
-    for module, expected, name in ((tree, 2, key), (packer_tree, 1, "BASE_ARGS")):
+    vm_limit_stores = [n for n in ast.walk(functions[0])
+                       if isinstance(n, ast.Name) and n.id == "vm_limit" and isinstance(n.ctx, ast.Store)]
+    if len(vm_limit_stores) != 2:
+        raise ValueError("unexpected vm_limit reassignment")
+    for module, expected, names in ((tree, 2, (key4, key16)), (packer_tree, 1, ("BASE_ARGS",))):
         literals = [n.value for n in ast.walk(module) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-        stores = [n for n in ast.walk(module) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)]
-        if sum(v.count(prefix) for v in literals) != expected or len(stores) != 1:
+        if sum(v.count(prefix) for v in literals) != expected:
             raise ValueError("unexpected compression budget override")
-    return f"vm_compression_limit: {pages4} pages @ 4K = {pages16} pages @ 16K (reference) = 2.5 GiB"
+        for name in names:
+            stores = [n for n in ast.walk(module) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store)]
+            if len(stores) != 1:
+                raise ValueError(f"unexpected reassignment to {name}")
+    return f"vm_compression_limit: {pages4} pages @ 4K = {pages16} pages @ 16K = 2.5 GiB"
 
 
 def audit(details):
@@ -216,19 +237,36 @@ class Tests(unittest.TestCase):
             self.assertEqual(next(findings(Path("ramblock/x.h"), line))[3], label)
 
     def test_budget(self):
-        template = "        args = f'vm_compression_limit={VM_COMPRESSION_LIMIT_4K}'\n"
-        build = ("VM_COMPRESSION_LIMIT_4K = 655360\ndef build_boot_args(seeded):\n"
-                 "    if seeded:\n" + template + "    else:\n" + template)
+        template = "        args = f'vm_compression_limit={vm_limit}'\n"
+        build = (
+            "VM_COMPRESSION_LIMIT_4K = 655360\n"
+            "VM_COMPRESSION_LIMIT_16K = 163840\n"
+            "def build_boot_args(seeded, page_profile='4k'):\n"
+            "    if page_profile == '4k':\n"
+            "        vm_limit = VM_COMPRESSION_LIMIT_4K\n"
+            "    elif page_profile == 'mixed16k':\n"
+            "        vm_limit = VM_COMPRESSION_LIMIT_16K\n"
+            "    else:\n"
+            "        raise ValueError(f'Unknown page profile: {page_profile!r}')\n"
+            "    if seeded:\n" + template + "    else:\n" + template
+        )
         base = "BASE_ARGS = '-v vm_compression_limit=655360'"
         check_budget(build, base)
-        for args in ((build.replace("655360", "655361"), base), (build, base, 655360),
-                     (build, base.replace("655360", "1")), (build.replace("={", "=0{"), base),
-                     (build.replace("if seeded", "if False"), base),
-                     (build.replace("    else:\n", ""), base),
-                     (build + "    args += ' vm_compression_limit=1'", base),
-                     (build, base + "\nBASE_ARGS += ' vm_compression_limit=1'")):
+        for bad_build, bad_base in (
+            (build.replace("655360", "655361"), base),
+            (build.replace("163840", "655360"), base),
+            (build.replace("vm_limit = VM_COMPRESSION_LIMIT_4K", "vm_limit = VM_COMPRESSION_LIMIT_16K"), base),
+            (build.replace("    else:\n        raise ValueError(f'Unknown page profile: {page_profile!r}')\n", ""), base),
+            (build, base.replace("655360", "1")),
+            (build.replace("={", "=0{"), base),
+            (build.replace("if seeded", "if False"), base),
+            (build.replace("    if seeded:\n" + template + "    else:\n", "    if seeded:\n" + template), base),
+            (build + "    vm_limit = 1\n", base),
+            (build + "    args += ' vm_compression_limit=1'", base),
+            (build, base + "\nBASE_ARGS += ' vm_compression_limit=1'"),
+        ):
             with self.assertRaises(ValueError):
-                check_budget(*args)
+                check_budget(bad_build, bad_base)
 
     def test_device_page_substitution(self):
         reject_device_page_substitution(Path("drivers/soc/video/x.cpp"),

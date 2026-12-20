@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build NativeAdrenoMetalV2.bundle (arm64e, PAC-rewritten, zero-Vulkan, 4 KiB signed) for macOS."""
+"""Build NativeAdrenoMetalV2.bundle (arm64e, PAC-rewritten, zero-Vulkan, configurable pagesize) for macOS."""
 from __future__ import annotations
 
 import argparse
@@ -56,6 +56,7 @@ PAC_REDEFINE_SYMS = (
 
 TARGET_TRIPLE = 'arm64e-apple-macos14.0'
 MIN_MACOS = '14.0'
+CODESIGN_PAGESIZES = (4096, 16384)
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -193,7 +194,10 @@ def build_bundle(
     sdk: Path,
     pac_rewrite: Path,
     venv_bin: Path | None,
+    codesign_pagesize: int = 4096,
 ) -> Path:
+    if codesign_pagesize not in CODESIGN_PAGESIZES:
+        raise ValueError(f'Unsupported codesign pagesize: {codesign_pagesize}')
     src = src.resolve()
     mesa_src = mesa_src.resolve()
     out_dir = out_dir.resolve()
@@ -320,12 +324,13 @@ def build_bundle(
 
     write_info_plist(bundle_dir / 'Contents/Info.plist')
     subprocess.run(['xattr', '-cr', str(bundle_dir)], check=False)
-    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', str(final_bin)])
-    run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', str(bundle_dir)])
+    pagesize_arg = str(codesign_pagesize)
+    run(['codesign', '--force', '--sign', '-', '--pagesize', pagesize_arg, str(final_bin)])
+    run(['codesign', '--force', '--sign', '-', '--pagesize', pagesize_arg, str(bundle_dir)])
     sig_info = subprocess.run(['codesign', '-d', '--verbose=4', str(bundle_dir)],
                               capture_output=True, text=True, check=True).stderr
-    if 'Page size=4096' not in sig_info:
-        raise SystemExit(f'Expected 4 KiB page size signature on {bundle_dir}:\n{sig_info}')
+    if f'Page size={pagesize_arg}' not in sig_info:
+        raise SystemExit(f'Expected {pagesize_arg}-byte page size signature on {bundle_dir}:\n{sig_info}')
     print(sig_info.strip())
     return bundle_dir
 
@@ -341,9 +346,14 @@ def main() -> int:
     ap.add_argument('--pac-rewrite', type=Path,
                     default=Path(__file__).resolve().parents[1] / 'userland/native-metal-v2/rust-pac-rewrite.py')
     ap.add_argument('--venv-bin', type=Path, default=None, help='Optional python venv bin dir for Meson Mako/PyYAML')
+    ap.add_argument('--codesign-pagesize', type=int, choices=CODESIGN_PAGESIZES, default=4096,
+                    help='codesign --pagesize value (default: 4096)')
     args = ap.parse_args()
     work_dir = args.work_dir or (args.out.resolve().parent / 'nmv2-work')
-    build_bundle(args.src, args.mesa_src, args.out, work_dir, args.sdk, args.pac_rewrite, args.venv_bin)
+    build_bundle(
+        args.src, args.mesa_src, args.out, work_dir, args.sdk, args.pac_rewrite,
+        args.venv_bin, codesign_pagesize=args.codesign_pagesize,
+    )
     return 0
 
 

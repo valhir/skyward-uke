@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build the host tools, SDK overlay, platform archives and native XNU 27.3 kernel for muyu."""
+import argparse
 import hashlib
 import json
 import lzma
@@ -103,7 +104,7 @@ def build_headers():
         X / 'kdk', env=dict(os.environ, TMPDIR=str(tmp)))
 
 
-def refresh_fakeroot_headers():
+def refresh_fakeroot_headers(page_profile='4k'):
     gunyah_mk()
     hdrs_obj = X / 'build/xnu/hdrs-obj'
     hdrs_dst = X / 'build/xnu/hdrs-dst'
@@ -119,6 +120,10 @@ def refresh_fakeroot_headers():
     env = dict(os.environ, XNU_BUILD_TARGET='installhdrs', XNU_TREE='../k27/xnu', XNU_OBJ='hdrs',
                XNU_ARCH='arm64e', JOBS=JOBS,
                XNU_DEPLOYMENT_TARGET_FLAGS='-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX')
+    if page_profile == 'mixed16k':
+        env['XNU_EXTRA_CFLAGS'] = '-DXNU_ARM64_16K_PAGES=1'
+    elif page_profile != '4k':
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
     with (logs / 'installhdrs.log').open('w') as log:
         run('bash', WORK / 'k27/x12377/build-kernel.sh', env=env, stdout=log, stderr=subprocess.STDOUT)
     for src in hdrs_dst.rglob('*'):
@@ -180,7 +185,9 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     print(f'{name}: 1 object(s) in {out}')
 
 
-def build_kernel(incremental=False):
+def build_kernel(incremental=False, page_profile='4k'):
+    if page_profile not in ('4k', 'mixed16k'):
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
     output = WORK / 'out/k27'
     obj = X / 'build/xnu/native-obj'
     if not incremental:
@@ -200,10 +207,11 @@ def build_kernel(incremental=False):
     sdam_off = sleep_cfg['sdam_poll_offset']
     if not (0x40 <= sdam_off <= 0x78):
         raise ValueError(f'sleep.sdam_poll_offset {sdam_off:#x} outside SDAM2 nvmem window 0x40..0x78')
+    page_flag = '-DXNU_ARM64_16K_PAGES=1 ' if page_profile == 'mixed16k' else ''
     cflags = ('-DXNU_NATIVE_CS_HASH_CACHE=1 -DXNU_VM_GUEST=0 -DXNU_OWNER_UNION_SYSTEMOS=1 '
               '-DXNU_OWNER_DATA_MOUNT=1 -DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_CACHE_MOUNT=1 '
               '-DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1 '
-              f'-DPIANO_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')
+              f'{page_flag}-DPIANO_SLEEP_SDAM_OFFSET={sdam_off:#x} -ffile-prefix-map=/build/builder/=')
     firehose = X / 'fakeroot/usr/local/lib/kernel-arm64e'
     linker = f'-Wl,-no_fixup_chains -Wl,-threaded_starts_section -Wl,-oso_prefix,{WORK}/ -L{firehose} -lfirehose_kernel'
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))
@@ -253,12 +261,14 @@ if __name__ == '__main__':
         obj_name = sys.argv[5] if len(sys.argv) >= 6 and sys.argv[4] == '--obj' else 'native-obj'
         compile_platform_object(sys.argv[2], sys.argv[3], obj_name)
     else:
-        flags = set(sys.argv[1:])
-        incremental = '--incremental' in flags
-        refresh_headers = '--refresh-headers' in flags
-        if not incremental:
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument('--incremental', action='store_true')
+        parser.add_argument('--refresh-headers', action='store_true')
+        parser.add_argument('--page-profile', choices=('4k', 'mixed16k'), default='4k')
+        args = parser.parse_args()
+        if not args.incremental:
             build_tools()
             build_headers()
-        elif refresh_headers:
-            refresh_fakeroot_headers()
-        build_kernel(incremental)
+        elif args.refresh_headers:
+            refresh_fakeroot_headers(args.page_profile)
+        build_kernel(args.incremental, args.page_profile)

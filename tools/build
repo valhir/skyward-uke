@@ -277,10 +277,14 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
 
 # --- Kernel -------------------------------------------------------------------
 
-def kernel_version():
+def kernel_version(page_profile='4k'):
+    if page_profile not in PAGE_PROFILES:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
     root = REPO / 'kernel/patches/xnu-12377.121.6'
     meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac17j_segments')}
     meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
+    if page_profile != '4k':
+        meta['page_profile'] = page_profile
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     paths = [
         REPO / 'pins/kernel.lock.toml',
@@ -298,10 +302,14 @@ def kernel_version():
     return state.hexdigest()
 
 
-def kernel_toolchain_version():
+def kernel_toolchain_version(page_profile='4k'):
+    if page_profile not in PAGE_PROFILES:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
     meta = {k: PIN[k] for k in ('builder', 'container', 'cltools', 'sdk', 'kdk')}
     meta['sdam_poll_offset'] = tomllib.loads((REPO / 'boards/muyu/board.toml').read_text())['sleep']['sdam_poll_offset']
     meta['xnu'] = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']
+    if page_profile != '4k':
+        meta['page_profile'] = page_profile
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     for path in (
         REPO / 'tools/build-support/kernel.py',
@@ -313,8 +321,8 @@ def kernel_toolchain_version():
     return state.hexdigest()
 
 
-def build_kernel_fresh(output, inputs, *, replace=False):
-    kver = kernel_version()
+def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
+    kver = kernel_version(page_profile)
     sdk = inputs / PIN['sdk']['directory']
     if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['sdk']['settings_sha256']:
         sys.exit(f'Copy the iPhoneOS 26.5 SDK from Xcode to {sdk}')
@@ -354,21 +362,23 @@ def build_kernel_fresh(output, inputs, *, replace=False):
         stage_file(PIN[name], inputs, downloads / PIN[name]['filename'])
 
     image = container_image()
-    in_container(output, inputs, image, 'kernel.py')
+    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    in_container(output, inputs, image, 'kernel.py', *profile_args)
     (xnu.parent / 'kernel.inputs.sha256').write_text(kver)
-    (xnu.parent / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version())
+    (xnu.parent / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version(page_profile))
     print(output / 'builder/out/k27/kernel.macho')
 
 
-def ensure_kernel(output, inputs):
+def ensure_kernel(output, inputs, page_profile='4k'):
     kernel = output / 'builder/out/k27/kernel.macho'
     stamp = output / 'builder/out/k27/kernel.inputs.sha256'
-    kver = kernel_version()
+    kver = kernel_version(page_profile)
+    tool_ver = kernel_toolchain_version(page_profile)
     tool_stamp = kernel.parent / 'kernel.toolchain.sha256'
     if (output / 'builder').exists() and (
-            not tool_stamp.is_file() or tool_stamp.read_text().strip() != kernel_toolchain_version()):
+            not tool_stamp.is_file() or tool_stamp.read_text().strip() != tool_ver):
         # Platform patches modify staged sources. Start from the pinned checkouts.
-        build_kernel_fresh(output, inputs, replace=True)
+        build_kernel_fresh(output, inputs, replace=True, page_profile=page_profile)
         return
     if kernel.is_file() and stamp.is_file() and stamp.read_text().strip() == kver:
         print(kernel)
@@ -376,7 +386,7 @@ def ensure_kernel(output, inputs):
     tree = output / 'builder/out/k27/xnu'
     obj = output / 'builder/out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf'
     if not (kernel.is_file() and (tree / '.git').exists() and obj.is_file()):
-        build_kernel_fresh(output, inputs)
+        build_kernel_fresh(output, inputs, page_profile=page_profile)
         return
     git = ['git', '-C', str(tree)]
     reference = inputs / 'git/xnu'
@@ -392,10 +402,12 @@ def ensure_kernel(output, inputs):
     flags = ['--incremental']
     if any(Path(p).suffix.lower() in ('.h', '.hpp') for p in changed):
         flags.append('--refresh-headers')
+    if page_profile != '4k':
+        flags += ['--page-profile', page_profile]
     image = container_image()
     in_container(output, inputs, image, 'kernel.py', *flags)
     stamp.write_text(kver)
-    (tree.parent / 'kernel.toolchain.sha256').write_text(kernel_toolchain_version())
+    (tree.parent / 'kernel.toolchain.sha256').write_text(tool_ver)
     print(kernel)
 
 
@@ -404,10 +416,13 @@ def ensure_kernel(output, inputs):
 REQUIRED_VENDOR = ('novatek_nt36532_o81_fw_csot.bin', 'gen71100_gmu.bin', 'gen71100_sqe.fw', 'gen71100_zap.mbn')
 
 
-def mvp_drivers_version(vendor, persistent=False):
-    state = hashlib.sha256(json.dumps([persistent, PIN['container'], PIN['mac_sdk']], sort_keys=True).encode())
+def mvp_drivers_version(vendor, persistent=False, page_profile='4k'):
+    key_data = [persistent, PIN['container'], PIN['mac_sdk']]
+    if page_profile != '4k':
+        key_data.append(page_profile)
+    state = hashlib.sha256(json.dumps(key_data, sort_keys=True).encode())
     state.update((REPO / 'tools/build-support/drivers.py').read_bytes())
-    state.update(kernel_version().encode())
+    state.update(kernel_version(page_profile).encode())
     state.update((REPO / 'tools/build-support/dpu_board.py').read_bytes())
     for name in REQUIRED_VENDOR:
         state.update(name.encode() + b'\0' + digest(vendor / name).encode())
@@ -423,8 +438,8 @@ def mvp_drivers_version(vendor, persistent=False):
     return state.hexdigest()
 
 
-def collection(output, inputs, persistent=False):
-    ensure_kernel(output, inputs)
+def collection(output, inputs, persistent=False, page_profile='4k'):
+    ensure_kernel(output, inputs, page_profile=page_profile)
     ensure_mac_sdk(output, inputs)
     for fw_name in REQUIRED_VENDOR:
         fw_src = inputs / 'vendor' / fw_name
@@ -450,7 +465,7 @@ def collection(output, inputs, persistent=False):
         vfw_dst.unlink(missing_ok=True)
     ensure_display_abi(output, inputs, need_header=True)
     image = container_image()
-    dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent)
+    dver = mvp_drivers_version(output / 'driver-inputs/vendor', persistent, page_profile=page_profile)
     if vfw_dst.is_file():
         dver = hashlib.sha256(dver.encode() + vfw_dst.read_bytes()).hexdigest()
     if staged.is_file():
@@ -469,50 +484,76 @@ def collection(output, inputs, persistent=False):
 
 BOOT_ARG = re.compile(r'-?[A-Za-z0-9_.-]+(=[!#-&(-~]+)?')
 VM_COMPRESSION_LIMIT_4K = 655360  # 2.5 GiB at 4 KiB pages (matches UniXNU-sheng 163840@16K on 12 GB RAM)
+VM_COMPRESSION_LIMIT_16K = 163840  # 2.5 GiB at 16 KiB pages
+PAGE_PROFILES = ('4k', 'mixed16k')
+
+
+def warn_explicit_compression_limit(page_profile, boot_args):
+    if page_profile != 'mixed16k':
+        return
+    for token in boot_args:
+        name, sep, raw = token.partition('=')
+        if name == 'vm_compression_limit' and sep and raw.isdecimal():
+            pages = int(raw)
+            gib = pages * 16384 / (1024 ** 3)
+            print(
+                f'note: mixed16k keeps explicit {token} ({gib:.2f} GiB at 16 KiB pages; '
+                f'if converted from 4 KiB pages, divide by 4 -> {pages // 4})',
+                file=sys.stderr,
+            )
 
 
 def merge_boot_args(args, extra):
-    tokens = args.split()
-    for token in extra:
+    tokens = []
+    index = {}
+    for token in (*args.split(), *extra):
         name = token.split('=', 1)[0]
-        at = next((i for i, t in enumerate(tokens) if t.split('=', 1)[0] == name), None)
+        at = index.get(name)
         if at is None:
+            index[name] = len(tokens)
             tokens.append(token)
         else:
             tokens[at] = token
     return ' '.join(tokens)
 
 
-def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup'):
+def build_boot_args(console, console_size, *, reset_after=60, persistent=False, seeded=False, boot_args=(), profile='bringup', page_profile='4k'):
     """Assemble default kernel boot-args with explicit --boot-arg overrides taking precedence."""
+    if page_profile == '4k':
+        vm_limit = VM_COMPRESSION_LIMIT_4K
+    elif page_profile == 'mixed16k':
+        vm_limit = VM_COMPRESSION_LIMIT_16K
+    else:
+        raise ValueError(f'Unknown page profile: {page_profile!r}')
     if seeded:
         data_args = ('data-persist=2 data-store-flatten=1' if persistent
                      else 'data-persist=0 data-volatile-mib=3072 data-volatile-reserve-mib=512')
         args = (f'-v sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
-                f'vm_compression_limit={VM_COMPRESSION_LIMIT_4K} vm_compressor=2 droidvm-timebase-hz=24000000 '
+                f'vm_compression_limit={vm_limit} vm_compressor=2 droidvm-timebase-hz=24000000 '
                 f'native-ufs-root=1 offline-apfs-load=1 {data_args} rootauth=0 union-hide-lower=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'acm_fastsim=1 native-gop-display-builtin=1 panic_on_crash_disabled=1 '
                 'ca-triple-buffer=1 ca-free-wakeup=1 native-gop-display-120=1')
     else:
         args = (f'-v sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
-                f'vm_compression_limit={VM_COMPRESSION_LIMIT_4K} native-ufs-root=1')
+                f'vm_compression_limit={vm_limit} native-ufs-root=1')
     if reset_after:
         args += f' piano-reset-after={reset_after}'
     # Seeded boots use the NativeMetal/DPU zero-copy display path and the
-    # Wi-Fi endpoint's translated DMA window. Explicit boot args still win.
+    # Wi-Fi endpoint's translated DMA window. piano-dpu-ubwc=2 and
+    # piano-dpu-cursor=0 reuse the matching driver defaults (DpuFlip.cpp,
+    # NativeGopDisplay.cpp); piano-dpu=2 stays explicit for DpuSliceArgs.h, and
+    # piano-wifi-iova=1 stays explicit for low-level overrides. Explicit boot args still win.
     if seeded:
-        args += ' piano-dpu=2 piano-dpu-flip=4 piano-dpu-ubwc=2 piano-dpu-cursor=0 piano-wifi-iova=1'
+        args += ' piano-dpu=2 piano-dpu-flip=4 piano-wifi-iova=1'
     if profile == 'daily':
         omit = {'-v', 'rootauth=0', 'acm_fastsim=1', 'panic_on_crash_disabled=1'}
         args = ' '.join(t for t in args.split() if t not in omit and not t.startswith('piano-reset-after='))
-    if boot_args:
-        args = merge_boot_args(args, boot_args)
-    return args
+    return merge_boot_args(args, boot_args)
 
 
 def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=False,
-              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup'):
+              data_seed=None, trust_cache=None, boot_args=(), esp=False, profile='bringup', page_profile='4k'):
     if (data_seed is None) != (trust_cache is None):
         raise ValueError('--data-seed and --trust-cache must be supplied together')
     directory = output / 'boot-inputs'
@@ -557,7 +598,7 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
         reset_after=reset_after,
         persistent=persistent,
         seeded=bool(data_seed and trust_cache),
-        boot_args=boot_args, profile=profile,
+        boot_args=boot_args, profile=profile, page_profile=page_profile,
     )
     command += ['--boot-args', args]
 
@@ -659,6 +700,8 @@ def main():
     parser.add_argument('--dtb', type=Path, help='stock ABL DTB (default: <inputs>/muyu-stock-dtb.dtb)')
     parser.add_argument('--profile', choices=('bringup', 'daily'), default='bringup',
                         help='daily removes diagnostic defaults and automatic reset (unverified on device)')
+    parser.add_argument('--page-profile', choices=PAGE_PROFILES, default='4k',
+                        help='CPU page translation profile (default: 4k)')
     parser.add_argument('--reset-after', type=int, default=60, help='auto-reset timeout in seconds (default: 60)')
     parser.add_argument('--persistent-data', action='store_true')
     parser.add_argument('--esp', action='store_true', help='build UfsEspDxe UEFI + separate EFI/DARWIN/BOOT.BIN')
@@ -685,9 +728,11 @@ def main():
     if args.target == 'image':
         print(container_image())
         return
+    warn_explicit_compression_limit(args.page_profile, args.boot_arg)
     if args.dry_run or args.check_only:
-        preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile)
+        preview = build_boot_args(0xA7000000, 0x100000, reset_after=args.reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile)
         print(f'plan target={args.target} output={output}')
+        print(f'page-profile={args.page_profile}')
         print(f'boot-args-bytes={len(preview.encode("ascii"))} budget=4095')
         print(preview)
         return
@@ -701,19 +746,20 @@ def main():
     elif args.target == 'native-metal-v2':
         native_metal_v2(output, inputs)
     elif args.target == 'kernel':
-        ensure_kernel(output, inputs)
+        ensure_kernel(output, inputs, page_profile=args.page_profile)
     elif args.target == 't1':
-        ensure_kernel(output, inputs)
+        ensure_kernel(output, inputs, page_profile=args.page_profile)
         ensure_mac_sdk(output, inputs)
         in_container(output, inputs, container_image(), 'drivers.py', '--t1')
     elif args.target == 'collection':
-        collection(output, inputs, persistent=args.persistent_data)
+        collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
     elif args.target == 'boot':
-        collection(output, inputs, persistent=args.persistent_data)
+        collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
         pack_boot(output, inputs, memory_map, dtb_path, reset_after=args.reset_after,
                   persistent=args.persistent_data, data_seed=args.data_seed,
-                  trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp, profile=args.profile)
+                  trust_cache=args.trust_cache, boot_args=args.boot_arg, esp=args.esp,
+                  profile=args.profile, page_profile=args.page_profile)
 
 
 if __name__ == '__main__':
