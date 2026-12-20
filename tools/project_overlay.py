@@ -1,0 +1,1197 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline prototype for building and verifying read-only Project Overlay archives.
+
+This tool implements the host-side manifest validation, Mach-O / fat Mach-O
+CodeDirectory parsing, page-granularity enforcement, full trustcache coverage
+verification, and deterministic tar archive encapsulation described in
+docs/PROJECT-OVERLAY-PLAN.md.
+
+It uses only the Python standard library and never runs privileged commands
+(sudo, hdiutil attach, mount_apfs, adb, fastboot). Real read-only APFS/HFS+
+volume creation and DBRDISK1 packing remain wired to image/apfs_macos.py,
+image/build_volumes.py, and image/packed_ramdisk.py.
+"""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from typing import Callable, Iterable
+import uuid
+
+SCHEMA_VERSION = 1
+PROJECT_VOLUME_UUID = "5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3"
+PROJECT_MOUNTS_FILE = ".project-mounts"
+MAX_MOUNT_PATH_BYTES = 200
+MAX_PROJECT_MOUNTS_BYTES = 4000
+TRUSTCACHE_NAMESPACE = "xiaomipad7pro-macos-project-overlay:"
+PROTOTYPE_ARCHIVE_FORMAT = "deterministic-ustar-v1"
+PROTOTYPE_RUNTIME_STATUS = "host-prototype-unverified-on-device"
+
+PAGESIZE_TO_SHIFT = {
+    4096: 12,
+    16384: 14,
+}
+
+# Shared directories stay writable in Data; project overlays must not bindfs over them.
+DISALLOWED_SHARED_DIRS = (
+    "usr/local/bin",
+    "usr/local/libexec",
+    "Library/PrivilegedHelperTools",
+    "Applications",
+    "Library/LaunchDaemons",
+    "Library/LaunchAgents",
+    "Library/Displays",
+    "private/etc",
+    "private/var",
+)
+
+# Mach-O and code-signing constants.
+MH_MAGIC = 0xFEEDFACE
+MH_CIGAM = 0xCEFAEDFE
+MH_MAGIC_64 = 0xFEEDFACF
+MH_CIGAM_64 = 0xCFFAEDFE
+FAT_MAGIC = 0xCAFEBABE
+FAT_CIGAM = 0xBEBAFECA
+FAT_MAGIC_64 = 0xCAFEBABF
+FAT_CIGAM_64 = 0xBFBAFECA
+
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CS_ADHOC = 0x00000002
+
+CPU_TYPE_X86 = 7
+CPU_TYPE_X86_64 = 0x01000007
+CPU_TYPE_ARM64 = 0x0100000C
+CPU_TYPE_APPLE_GPU = 0x01000013
+MH_GPU_EXECUTE = 13
+
+# (hashlib algorithm name, expected hashSize in CodeDirectory, XNU preference rank)
+CD_HASH_SPECS = {
+    1: ("sha1", 20, 1),
+    2: ("sha256", 32, 3),
+    3: ("sha256", 20, 2),
+    4: ("sha384", 48, 4),
+}
+
+HOST_TOOLS = (
+    "hdiutil",
+    "newfs_apfs",
+    "mount_apfs",
+    "fsck_apfs",
+    "codesign",
+    "mkapfs",
+    "apfsck",
+)
+
+
+class OverlayError(ValueError):
+    """Fail-closed validation or packaging error for a Project Overlay."""
+
+
+@dataclasses.dataclass(frozen=True)
+class MachOSliceRecord:
+    """Parsed metadata and CodeDirectory identity for a single Mach-O slice."""
+
+    path: str
+    slice_index: int
+    cpu: int
+    subtype: int
+    filetype: int
+    is_adhoc: bool
+    cs_version: int
+    cs_flags: int
+    page_size: int | None
+    hash_type: int
+    cdhash: str | None
+    excluded_reason: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "slice_index": self.slice_index,
+            "cpu": self.cpu,
+            "subtype": self.subtype,
+            "filetype": self.filetype,
+            "is_adhoc": self.is_adhoc,
+            "cs_version": self.cs_version,
+            "cs_flags": self.cs_flags,
+            "page_size": self.page_size,
+            "hash_type": self.hash_type,
+            "cdhash": self.cdhash,
+            "excluded_reason": self.excluded_reason,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class OverlayEntry:
+    """Single regular file or symlink staged into a Project Overlay."""
+
+    path: str
+    kind: str  # "file" or "symlink"
+    mode: int
+    uid: int
+    gid: int
+    size: int
+    sha256: str | None
+    link_target: str | None
+    data: bytes | None = dataclasses.field(default=None, repr=False)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "mode": f"{self.mode:04o}",
+            "uid": self.uid,
+            "gid": self.gid,
+            "size": self.size,
+            "sha256": self.sha256,
+            "link_target": self.link_target,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class OverlayBuildResult:
+    """In-memory result of validating and optionally packing a Project Overlay."""
+
+    manifest: dict[str, object]
+    manifest_bytes: bytes
+    manifest_sha256: str
+    archive_bytes: bytes
+    archive_sha256: str
+    trustcache_bytes: bytes
+    trustcache_sha256: str
+    slices: tuple[MachOSliceRecord, ...]
+
+
+SignerCallback = Callable[[str, bytes, int], bytes]
+
+
+def detect_host_tools() -> dict[str, str | None]:
+    """Probe availability of APFS and signing tools without executing them."""
+    return {name: shutil.which(name) for name in HOST_TOOLS}
+
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical_json(obj: object) -> bytes:
+    return (json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+
+
+def validate_pagesize(pagesize: int) -> int:
+    """Validate that pagesize is 4096 or 16384 and return its log2 shift."""
+    if isinstance(pagesize, bool) or not isinstance(pagesize, int) or pagesize not in PAGESIZE_TO_SHIFT:
+        raise OverlayError(f"unsupported pagesize {pagesize!r}; expected 4096 or 16384")
+    return PAGESIZE_TO_SHIFT[pagesize]
+
+
+def normalize_rel_path(raw: object, *, label: str = "path") -> str:
+    """Strictly validate a volume-relative POSIX path without normalizing away traversal."""
+    if not isinstance(raw, str) or not raw:
+        raise OverlayError(f"invalid {label}: must be a non-empty string")
+    if "\x00" in raw or "\\" in raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise OverlayError(f"invalid {label}: contains control characters or backslash: {raw!r}")
+    if raw.startswith("/") or raw.endswith("/"):
+        raise OverlayError(f"invalid {label}: leading or trailing slash forbidden: {raw!r}")
+    if "//" in raw:
+        raise OverlayError(f"invalid {label}: empty path segment forbidden: {raw!r}")
+    parts = raw.split("/")
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise OverlayError(f"invalid {label}: traversal or dot segment forbidden: {raw!r}")
+    normalized = PurePosixPath(*parts).as_posix()
+    if normalized != raw:
+        raise OverlayError(f"invalid {label}: non-canonical path {raw!r}")
+    return normalized
+
+
+def validate_symlink_target(target: object, entry_path: str) -> str:
+    """Validate symlink target string and reject relative escapes past volume root."""
+    if not isinstance(target, str) or not target:
+        raise OverlayError(f"{entry_path}: symlink target must be a non-empty string")
+    if "\x00" in target or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target):
+        raise OverlayError(f"{entry_path}: symlink target contains control characters")
+    if not target.startswith("/"):
+        depth = len(entry_path.split("/")) - 1
+        for part in target.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                depth -= 1
+                if depth < 0:
+                    raise OverlayError(
+                        f"{entry_path}: relative symlink target escapes volume root: {target!r}"
+                    )
+            else:
+                depth += 1
+    return target
+
+
+def _parse_int_field(value: object, *, label: str, minimum: int = 0, maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise OverlayError(f"invalid {label}: expected integer, got {value!r}")
+    if value < minimum or (maximum is not None and value > maximum):
+        raise OverlayError(f"invalid {label}: {value} out of range")
+    return value
+
+
+def _parse_mode(value: object, *, default: int, label: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise OverlayError(f"invalid {label}: boolean not allowed")
+    if isinstance(value, int):
+        mode = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise OverlayError(f"invalid {label}: empty mode string")
+        if text.startswith(("0x", "0X")):
+            raise OverlayError(f"invalid {label}: hexadecimal mode not allowed: {value!r}")
+        try:
+            mode = int(text, 8)
+        except ValueError as exc:
+            raise OverlayError(f"invalid {label}: {value!r}") from exc
+    else:
+        raise OverlayError(f"invalid {label}: expected int or octal string, got {value!r}")
+    if not 0 <= mode <= 0o7777:
+        raise OverlayError(f"invalid {label}: mode {mode:#o} out of range")
+    return mode
+
+
+def _path_is_under(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def validate_mounts(mounts: Iterable[object], entry_paths: Iterable[str]) -> tuple[str, ...]:
+    """Validate project_mounts against kernel native_project_view() and shared-dir rules."""
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw in mounts:
+        mount = normalize_rel_path(raw, label="mount")
+        if len(mount.encode("utf-8")) > MAX_MOUNT_PATH_BYTES:
+            raise OverlayError(f"mount path exceeds {MAX_MOUNT_PATH_BYTES} bytes: {mount}")
+        if mount in seen:
+            raise OverlayError(f"duplicate mount path: {mount}")
+        for shared in DISALLOWED_SHARED_DIRS:
+            if _path_is_under(mount, shared) or _path_is_under(shared, mount):
+                raise OverlayError(
+                    f"mount overlaps writable shared directory {shared!r}: {mount}"
+                )
+        seen.add(mount)
+        validated.append(mount)
+
+    if not validated:
+        raise OverlayError("project overlay requires at least one mount directory")
+
+    for i, mount in enumerate(validated):
+        for j, other in enumerate(validated):
+            if i != j and other.startswith(mount + "/"):
+                raise OverlayError(f"project mount contains another: {mount!r} contains {other!r}")
+
+    entries = list(entry_paths)
+    for mount in validated:
+        if not any(path.startswith(mount + "/") for path in entries):
+            raise OverlayError(f"project mount has no entries: {mount}")
+
+    for path in entries:
+        if not any(path.startswith(mount + "/") for mount in validated):
+            raise OverlayError(f"entry lies outside declared project mounts: {path}")
+
+    listing = format_project_mounts(validated)
+    if len(listing) > MAX_PROJECT_MOUNTS_BYTES:
+        raise OverlayError(
+            f"{PROJECT_MOUNTS_FILE} ({len(listing)} bytes) exceeds {MAX_PROJECT_MOUNTS_BYTES}-byte limit"
+        )
+    return tuple(sorted(validated, key=lambda s: s.encode("utf-8")))
+
+
+def format_project_mounts(mounts: Iterable[str]) -> bytes:
+    """Serialize .project-mounts in the exact format read by kernel native_project_prepare()."""
+    ordered = sorted(mounts, key=lambda s: s.encode("utf-8"))
+    return "".join(f"{m}\n" for m in ordered).encode("utf-8")
+
+
+def _parse_load_commands(
+    blob: bytes,
+    off: int,
+    size: int,
+    *,
+    path: str,
+    slice_index: int,
+) -> tuple[int, int, int, int, int, int]:
+    """Return (cpu, subtype, filetype, hdr_end, sig_off, sig_size) for one thin Mach-O slice."""
+    if size < 28 or off + size > len(blob):
+        raise OverlayError(f"{path}[{slice_index}]: truncated Mach-O slice")
+    magic_le = struct.unpack_from("<I", blob, off)[0]
+    if magic_le in (MH_MAGIC, MH_MAGIC_64):
+        endian = "<"
+    elif magic_le in (MH_CIGAM, MH_CIGAM_64):
+        endian = ">"
+    else:
+        raise OverlayError(f"{path}[{slice_index}]: invalid Mach-O magic {magic_le:#x}")
+    # Match endian-aware magic check identically to image/macho_inventory.c.
+    is_64 = magic_le in (MH_MAGIC_64, MH_CIGAM_64)
+    hdr_size = 32 if is_64 else 28
+    if size < hdr_size:
+        raise OverlayError(f"{path}[{slice_index}]: truncated Mach-O header")
+    cpu, subtype, filetype, ncmds, sizeofcmds = struct.unpack_from(f"{endian}5I", blob, off + 4)
+    hdr_end = hdr_size + sizeofcmds
+    if hdr_end > size:
+        raise OverlayError(f"{path}[{slice_index}]: load commands exceed slice size")
+
+    cursor = hdr_size
+    sig_off = 0
+    sig_size = 0
+    seen_sig = False
+    for _ in range(ncmds):
+        if cursor + 8 > hdr_end:
+            raise OverlayError(f"{path}[{slice_index}]: load command header out of bounds")
+        cmd, cmdsize = struct.unpack_from(f"{endian}2I", blob, off + cursor)
+        if cmdsize < 8 or cursor + cmdsize > hdr_end:
+            raise OverlayError(f"{path}[{slice_index}]: load command size {cmdsize} out of bounds")
+        if cmd == LC_CODE_SIGNATURE:
+            if seen_sig:
+                raise OverlayError(f"{path}[{slice_index}]: duplicate LC_CODE_SIGNATURE")
+            if cmdsize != 16:
+                raise OverlayError(f"{path}[{slice_index}]: invalid LC_CODE_SIGNATURE size {cmdsize}")
+            sig_off, sig_size = struct.unpack_from(f"{endian}2I", blob, off + cursor + 8)
+            seen_sig = True
+        cursor += cmdsize
+    return cpu, subtype, filetype, hdr_end, sig_off, sig_size
+
+
+def _parse_embedded_signature(
+    blob: bytes,
+    slice_off: int,
+    slice_size: int,
+    hdr_end: int,
+    sig_off: int,
+    sig_size: int,
+    *,
+    path: str,
+    slice_index: int,
+    expected_pagesize: int,
+) -> tuple[int, str, int, int, int]:
+    """Validate LC_CODE_SIGNATURE SuperBlob and return best (hash_type, cdhash, page_size, version, flags)."""
+    expected_shift = validate_pagesize(expected_pagesize)
+    if sig_size == 0:
+        raise OverlayError(f"{path}[{slice_index}]: empty LC_CODE_SIGNATURE payload")
+    if sig_off < hdr_end or sig_off > slice_size or sig_size > slice_size - sig_off:
+        raise OverlayError(f"{path}[{slice_index}]: LC_CODE_SIGNATURE out of bounds")
+    sig = memoryview(blob)[slice_off + sig_off : slice_off + sig_off + sig_size]
+    if len(sig) < 12:
+        raise OverlayError(f"{path}[{slice_index}]: truncated signature SuperBlob")
+    sb_magic, sb_len, sb_count = struct.unpack_from(">3I", sig, 0)
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE:
+        raise OverlayError(f"{path}[{slice_index}]: invalid signature SuperBlob magic {sb_magic:#x}")
+    if sb_len < 12 or sb_len > len(sig) or 12 + sb_count * 8 > sb_len:
+        raise OverlayError(f"{path}[{slice_index}]: invalid signature SuperBlob bounds")
+
+    candidates: list[tuple[int, int, str, int, int, int]] = []
+    for i in range(sb_count):
+        _slot_type, slot_off = struct.unpack_from(">2I", sig, 12 + i * 8)
+        if slot_off < 12 + sb_count * 8 or slot_off + 8 > sb_len:
+            raise OverlayError(f"{path}[{slice_index}]: signature slot {i} out of bounds")
+        tag, length = struct.unpack_from(">2I", sig, slot_off)
+        if length < 8 or slot_off + length > sb_len:
+            raise OverlayError(f"{path}[{slice_index}]: signature blob {i} length out of bounds")
+        if tag != CSMAGIC_CODEDIRECTORY:
+            continue
+        if length < 44:
+            raise OverlayError(f"{path}[{slice_index}]: short CodeDirectory ({length} bytes)")
+        cd = bytes(sig[slot_off : slot_off + length])
+        version, flags, hash_off, ident_off, n_special, n_code, code_limit = struct.unpack_from(
+            ">7I", cd, 8
+        )
+        hash_size, hash_type, _platform, page_shift = struct.unpack_from(">4B", cd, 36)
+        if version < 0x20000:
+            raise OverlayError(f"{path}[{slice_index}]: unsupported CodeDirectory version {version:#x}")
+        if hash_type not in CD_HASH_SPECS:
+            raise OverlayError(f"{path}[{slice_index}]: unsupported CodeDirectory hash type {hash_type}")
+        algo, expected_hash_size, rank = CD_HASH_SPECS[hash_type]
+        if hash_size != expected_hash_size:
+            raise OverlayError(
+                f"{path}[{slice_index}]: CodeDirectory hashSize {hash_size} does not match "
+                f"{algo} ({expected_hash_size})"
+            )
+        if code_limit > sig_off or code_limit > slice_size:
+            raise OverlayError(
+                f"{path}[{slice_index}]: CodeDirectory codeLimit {code_limit} exceeds signed payload"
+            )
+        if ident_off < 44 or ident_off >= length or b"\x00" not in cd[ident_off:]:
+            raise OverlayError(f"{path}[{slice_index}]: invalid CodeDirectory identifier offset")
+        special_start = hash_off - n_special * hash_size
+        code_end = hash_off + n_code * hash_size
+        if special_start < 44 or hash_off < 44 or code_end > length:
+            raise OverlayError(f"{path}[{slice_index}]: CodeDirectory hash slots out of bounds")
+        if page_shift != expected_shift:
+            actual_ps = (1 << page_shift) if 0 < page_shift < 31 else 0
+            raise OverlayError(
+                f"{path}[{slice_index}]: signature page size mismatch: got {actual_ps} "
+                f"(shift={page_shift}), expected {expected_pagesize} (shift={expected_shift})"
+            )
+        expected_slots = (code_limit + expected_pagesize - 1) // expected_pagesize if code_limit else 0
+        if n_code != expected_slots:
+            raise OverlayError(
+                f"{path}[{slice_index}]: CodeDirectory nCodeSlots {n_code} != expected {expected_slots} "
+                f"for codeLimit={code_limit} and pagesize={expected_pagesize}"
+            )
+        digest = hashlib.new(algo, cd).digest()[:20].hex()
+        candidates.append((rank, hash_type, digest, expected_pagesize, version, flags))
+
+    if not candidates:
+        raise OverlayError(f"{path}[{slice_index}]: LC_CODE_SIGNATURE has no CodeDirectory")
+    _rank, hash_type, cdhash, page_size, version, flags = max(candidates, key=lambda c: c[0])
+    return hash_type, cdhash, page_size, version, flags
+
+
+def _apply_narrow_exclusions(records: list[MachOSliceRecord]) -> list[MachOSliceRecord]:
+    """Apply the same narrow non-user-executable exclusions as image/trust_gate.py."""
+    signed_arm64_paths = {
+        rec.path for rec in records if rec.cpu == CPU_TYPE_ARM64 and rec.cdhash is not None
+    }
+    updated: list[MachOSliceRecord] = []
+    for rec in records:
+        reason = None
+        if rec.cdhash is None:
+            if rec.cpu == CPU_TYPE_APPLE_GPU and rec.filetype == MH_GPU_EXECUTE:
+                reason = "MH_GPU_EXECUTE shader (GPU ISA)"
+            elif rec.cpu in (CPU_TYPE_X86, CPU_TYPE_X86_64) and rec.path in signed_arm64_paths:
+                reason = "unselected x86 FAT slice; signed ARM64 slice checked"
+        updated.append(dataclasses.replace(rec, excluded_reason=reason) if reason else rec)
+    return updated
+
+
+def parse_macho_bytes(
+    data: bytes,
+    *,
+    path: str,
+    expected_pagesize: int,
+) -> list[MachOSliceRecord]:
+    """Detect and strictly parse thin or fat Mach-O binaries from bytes.
+
+    Returns an empty list for non-Mach-O files. Fails closed on malformed Mach-O
+    headers, corrupt fat tables, invalid CodeDirectories, or page-size mismatch.
+    """
+    validate_pagesize(expected_pagesize)
+    if len(data) < 4:
+        return []
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+
+    slice_specs: list[tuple[int, int]] = []
+    if magic_be in (FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64):
+        is_be = magic_be in (FAT_MAGIC, FAT_MAGIC_64)
+        is_64 = magic_be in (FAT_MAGIC_64, FAT_CIGAM_64)
+        endian = ">" if is_be else "<"
+        step = 32 if is_64 else 20
+        if len(data) < 8:
+            if magic_be == FAT_MAGIC:
+                return []
+            raise OverlayError(f"{path}: truncated fat Mach-O header")
+        count = struct.unpack_from(f"{endian}I", data, 4)[0]
+        # CAFEBABE overlaps Java class files; treat as fat Mach-O only when count is plausible.
+        if magic_be == FAT_MAGIC and (count == 0 or count > 64 or 8 + count * step > len(data)):
+            return []
+        if count == 0 or count > 64 or 8 + count * step > len(data):
+            raise OverlayError(f"{path}: invalid fat Mach-O table (count={count})")
+        seen_ranges: list[tuple[int, int]] = []
+        for idx in range(count):
+            base = 8 + idx * step
+            if is_64:
+                _cpu, _sub, off, size = struct.unpack_from(f"{endian}IIQQ", data, base)
+            else:
+                _cpu, _sub, off, size = struct.unpack_from(f"{endian}IIII", data, base)
+            if size < 28 or off < 8 + count * step or off > len(data) or size > len(data) - off:
+                raise OverlayError(f"{path}[{idx}]: fat Mach-O slice out of bounds")
+            for prev_off, prev_end in seen_ranges:
+                if off < prev_end and prev_off < off + size:
+                    raise OverlayError(f"{path}[{idx}]: overlapping fat Mach-O slices")
+            seen_ranges.append((off, off + size))
+            slice_specs.append((off, size))
+    elif magic_le in (MH_MAGIC, MH_CIGAM, MH_MAGIC_64, MH_CIGAM_64):
+        slice_specs.append((0, len(data)))
+    else:
+        return []
+
+    records: list[MachOSliceRecord] = []
+    for idx, (off, size) in enumerate(slice_specs):
+        cpu, subtype, filetype, hdr_end, sig_off, sig_size = _parse_load_commands(
+            data, off, size, path=path, slice_index=idx
+        )
+        if sig_size or sig_off:
+            hash_type, cdhash, page_size, cs_version, cs_flags = _parse_embedded_signature(
+                data,
+                off,
+                size,
+                hdr_end,
+                sig_off,
+                sig_size,
+                path=path,
+                slice_index=idx,
+                expected_pagesize=expected_pagesize,
+            )
+            records.append(
+                MachOSliceRecord(
+                    path=path,
+                    slice_index=idx,
+                    cpu=cpu,
+                    subtype=subtype,
+                    filetype=filetype,
+                    is_adhoc=bool(cs_flags & CS_ADHOC),
+                    cs_version=cs_version,
+                    cs_flags=cs_flags,
+                    page_size=page_size,
+                    hash_type=hash_type,
+                    cdhash=cdhash,
+                )
+            )
+        else:
+            records.append(
+                MachOSliceRecord(
+                    path=path,
+                    slice_index=idx,
+                    cpu=cpu,
+                    subtype=subtype,
+                    filetype=filetype,
+                    is_adhoc=False,
+                    cs_version=0,
+                    cs_flags=0,
+                    page_size=None,
+                    hash_type=0,
+                    cdhash=None,
+                )
+            )
+    return _apply_narrow_exclusions(records)
+
+
+def parse_trustcache_modules(blob: bytes) -> list[bytes]:
+    """Parse trustcache module container matching image/trust_gate.py."""
+    if len(blob) < 4:
+        raise OverlayError("trustcache too short")
+    (count,) = struct.unpack_from("<I", blob, 0)
+    if count < 1 or 4 + 4 * count > len(blob):
+        raise OverlayError("invalid trustcache module table")
+    starts = struct.unpack_from(f"<{count}I", blob, 4)
+    if starts[0] != 4 + 4 * count or list(starts) != sorted(set(starts)):
+        raise OverlayError("invalid trustcache module offsets")
+    if starts[-1] >= len(blob):
+        raise OverlayError("truncated trustcache module offset")
+    return [blob[a:b] for a, b in zip(starts, (*starts[1:], len(blob)))]
+
+
+def parse_trusted_cdhashes(blob: bytes) -> set[tuple[str, int]]:
+    """Extract all (cdhash_hex, hash_type) entries from a version-2 trustcache."""
+    hashes: set[tuple[str, int]] = set()
+    for module in parse_trustcache_modules(blob):
+        if len(module) < 24:
+            raise OverlayError("truncated version-2 trustcache module header")
+        version, _uuid_bytes, count = struct.unpack_from("<I16sI", module, 0)
+        if version != 2 or len(module) != 24 + 24 * count:
+            raise OverlayError("expected version-2 trustcache module")
+        for idx in range(count):
+            at = 24 + 24 * idx
+            hashes.add((module[at : at + 20].hex(), module[at + 20]))
+    return hashes
+
+
+def build_trustcache(
+    slices: Iterable[MachOSliceRecord],
+    *,
+    base_trustcache: bytes | None = None,
+    namespace: str = TRUSTCACHE_NAMESPACE,
+) -> bytes:
+    """Build a deterministic version-2 trustcache covering all signable Mach-O slices."""
+    existing = parse_trusted_cdhashes(base_trustcache) if base_trustcache is not None else set()
+    base_layers = parse_trustcache_modules(base_trustcache) if base_trustcache is not None else []
+    needed: set[tuple[str, int]] = set()
+    unsigned: list[str] = []
+    for rec in slices:
+        if rec.excluded_reason is not None:
+            continue
+        if not rec.cdhash or not rec.hash_type:
+            unsigned.append(f"{rec.path}[{rec.slice_index}]")
+            continue
+        needed.add((rec.cdhash, rec.hash_type))
+    if unsigned:
+        raise OverlayError("unsigned signable Mach-O slice(s): " + ", ".join(unsigned))
+
+    entries = sorted(needed - existing)
+    raw = b"".join(bytes.fromhex(h) + bytes([t, 0, 0, 0]) for h, t in entries)
+    module_uuid = uuid.uuid5(uuid.NAMESPACE_URL, namespace + _sha256_hex(raw))
+    own = struct.pack("<I16sI", 2, module_uuid.bytes, len(entries)) + raw
+    layers = [own, *base_layers] if (entries or not base_layers) else base_layers
+    starts: list[int] = []
+    cursor = 4 + 4 * len(layers)
+    for layer in layers:
+        starts.append(cursor)
+        cursor += len(layer)
+    return struct.pack(f"<{len(layers) + 1}I", len(layers), *starts) + b"".join(layers)
+
+
+def verify_trustcache_coverage(slices: Iterable[MachOSliceRecord], trustcache_blob: bytes) -> None:
+    """Fail closed if any signable Mach-O slice is unsigned or absent from trustcache_blob."""
+    trusted = parse_trusted_cdhashes(trustcache_blob)
+    unsigned: list[str] = []
+    missing: list[str] = []
+    for rec in slices:
+        if rec.excluded_reason is not None:
+            continue
+        if not rec.cdhash or not rec.hash_type:
+            unsigned.append(f"{rec.path}[{rec.slice_index}]")
+            continue
+        if (rec.cdhash, rec.hash_type) not in trusted:
+            missing.append(f"{rec.path}[{rec.slice_index}] (type={rec.hash_type}, cdhash={rec.cdhash})")
+    if unsigned:
+        raise OverlayError("unsigned signable Mach-O slice(s): " + ", ".join(unsigned))
+    if missing:
+        raise OverlayError("Mach-O slice(s) missing from trustcache: " + ", ".join(missing))
+
+
+def make_subprocess_signer(command_template: list[str]) -> SignerCallback:
+    """Construct an external signer hook stub executing command_template on a temp copy.
+
+    Supported placeholders: {file}, {pagesize}, {target_path}. Never mutates original inputs.
+    """
+    if not command_template:
+        raise OverlayError("external signer command must not be empty")
+
+    def _sign(target_path: str, data: bytes, pagesize: int) -> bytes:
+        validate_pagesize(pagesize)
+        with tempfile.TemporaryDirectory(prefix="muyu-overlay-sign-") as tmp:
+            staged = Path(tmp) / Path(target_path).name
+            staged.write_bytes(data)
+            cmd = [
+                part.replace("{file}", str(staged))
+                .replace("{pagesize}", str(pagesize))
+                .replace("{target_path}", target_path)
+                for part in command_template
+            ]
+            subprocess.run(cmd, check=True)
+            return staged.read_bytes()
+
+    return _sign
+
+
+def load_manifest(path: Path) -> dict[str, object]:
+    """Load an overlay manifest from JSON or TOML."""
+    raw = path.read_bytes()
+    if path.suffix.lower() == ".toml":
+        data = tomllib.loads(raw.decode("utf-8"))
+    else:
+        data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise OverlayError(f"{path}: manifest root must be a mapping")
+    return data
+
+
+def _read_regular_source(src: Path, *, source_root: Path | None) -> tuple[bytes, int]:
+    st = src.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        raise OverlayError(f"source must not be a symlink: {src}")
+    if not stat.S_ISREG(st.st_mode):
+        raise OverlayError(f"source must be a regular file: {src}")
+    if source_root is not None:
+        resolved = src.resolve()
+        root_resolved = source_root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise OverlayError(f"source escapes source_root: {src}")
+    return src.read_bytes(), stat.S_IMODE(st.st_mode)
+
+
+def collect_entries(
+    manifest: dict[str, object],
+    *,
+    base_dir: Path,
+    source_root: Path | None = None,
+    signer: SignerCallback | None = None,
+    pagesize: int,
+) -> tuple[list[OverlayEntry], tuple[str, ...], tuple[str, ...]]:
+    """Collect and validate overlay entries, mounts, and required markers."""
+    raw_entries = manifest.get("entries")
+    if not isinstance(raw_entries, list) or not raw_entries:
+        raise OverlayError("manifest requires a non-empty 'entries' list")
+
+    entries_by_path: dict[str, OverlayEntry] = {}
+    for index, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            raise OverlayError(f"entries[{index}]: expected mapping")
+        target = normalize_rel_path(item.get("path"), label=f"entries[{index}].path")
+        if target in entries_by_path:
+            raise OverlayError(f"duplicate overlay target path: {target}")
+        uid = _parse_int_field(item.get("uid", 0), label=f"entries[{index}].uid", minimum=0)
+        gid = _parse_int_field(item.get("gid", 0), label=f"entries[{index}].gid", minimum=0)
+        has_source = "source" in item
+        has_symlink = "symlink" in item
+        if has_source == has_symlink:
+            raise OverlayError(f"entries[{index}]: specify exactly one of 'source' or 'symlink'")
+        if has_symlink:
+            link_target = validate_symlink_target(item["symlink"], target)
+            mode = _parse_mode(item.get("mode"), default=0o755, label=f"entries[{index}].mode")
+            entries_by_path[target] = OverlayEntry(
+                path=target,
+                kind="symlink",
+                mode=mode,
+                uid=uid,
+                gid=gid,
+                size=0,
+                sha256=None,
+                link_target=link_target,
+                data=None,
+            )
+            continue
+
+        raw_source = item["source"]
+        if not isinstance(raw_source, str) or not raw_source or "\x00" in raw_source:
+            raise OverlayError(f"entries[{index}].source: invalid path")
+        src_path = Path(raw_source)
+        if not src_path.is_absolute():
+            src_path = base_dir / src_path
+        data, src_mode = _read_regular_source(src_path, source_root=source_root)
+        if signer is not None and parse_macho_looks_like_binary(data):
+            data = signer(target, data, pagesize)
+        default_mode = 0o755 if (src_mode & 0o111) else 0o644
+        mode = _parse_mode(item.get("mode"), default=default_mode, label=f"entries[{index}].mode")
+        entries_by_path[target] = OverlayEntry(
+            path=target,
+            kind="file",
+            mode=mode,
+            uid=uid,
+            gid=gid,
+            size=len(data),
+            sha256=_sha256_hex(data),
+            link_target=None,
+            data=data,
+        )
+
+    # Reject file/symlink-vs-parent-directory prefix collisions.
+    all_paths = sorted(entries_by_path, key=lambda s: s.encode("utf-8"))
+    dir_prefixes: set[str] = set()
+    for p in all_paths:
+        parts = p.split("/")
+        for i in range(1, len(parts)):
+            dir_prefixes.add("/".join(parts[:i]))
+    collisions = [p for p in all_paths if p in dir_prefixes]
+    if collisions:
+        raise OverlayError(f"target path collides with directory prefix: {collisions[0]}")
+
+    raw_mounts = manifest.get("mounts")
+    if not isinstance(raw_mounts, list):
+        raise OverlayError("manifest requires a 'mounts' list")
+    mounts = validate_mounts(raw_mounts, all_paths)
+
+    raw_markers = manifest.get("required_markers", [])
+    if not isinstance(raw_markers, list):
+        raise OverlayError("manifest 'required_markers' must be a list")
+    markers: list[str] = []
+    seen_markers: set[str] = set()
+    for raw_marker in raw_markers:
+        marker = normalize_rel_path(raw_marker, label="required_marker")
+        if marker in seen_markers:
+            raise OverlayError(f"duplicate required_marker: {marker}")
+        seen_markers.add(marker)
+        entry = entries_by_path.get(marker)
+        if entry is None or entry.kind != "file":
+            raise OverlayError(f"missing required marker regular file: {marker}")
+        markers.append(marker)
+
+    ordered_entries = [entries_by_path[p] for p in all_paths]
+    return ordered_entries, mounts, tuple(sorted(markers, key=lambda s: s.encode("utf-8")))
+
+
+def parse_macho_looks_like_binary(data: bytes) -> bool:
+    """Cheap magic pre-check before passing a file to an external signer callback."""
+    if len(data) < 4:
+        return False
+    magic_be = struct.unpack_from(">I", data, 0)[0]
+    magic_le = struct.unpack_from("<I", data, 0)[0]
+    if magic_be == FAT_MAGIC:
+        if len(data) < 8:
+            return False
+        (count,) = struct.unpack_from(">I", data, 4)
+        return 0 < count <= 64 and 8 + count * 20 <= len(data)
+    return magic_be in (FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64) or magic_le in (
+        MH_MAGIC,
+        MH_CIGAM,
+        MH_MAGIC_64,
+        MH_CIGAM_64,
+    )
+
+
+def _tar_info_base(name: str, *, mode: int, uid: int, gid: int) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name=name)
+    info.mode = mode
+    info.uid = uid
+    info.gid = gid
+    info.mtime = 0
+    info.uname = "root"
+    info.gname = "wheel"
+    return info
+
+
+def write_deterministic_tar(entries: Iterable[OverlayEntry], mounts: Iterable[str]) -> bytes:
+    """Build a deterministic USTAR archive containing .project-mounts and sorted entries."""
+    mounts_bytes = format_project_mounts(mounts)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        mounts_info = _tar_info_base(PROJECT_MOUNTS_FILE, mode=0o644, uid=0, gid=0)
+        mounts_info.size = len(mounts_bytes)
+        tar.addfile(mounts_info, io.BytesIO(mounts_bytes))
+        for entry in sorted(entries, key=lambda e: e.path.encode("utf-8")):
+            info = _tar_info_base(entry.path, mode=entry.mode, uid=entry.uid, gid=entry.gid)
+            if entry.kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = entry.link_target or ""
+                info.size = 0
+                tar.addfile(info)
+            else:
+                payload = entry.data if entry.data is not None else b""
+                info.type = tarfile.REGTYPE
+                info.size = len(payload)
+                tar.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def build_overlay(
+    manifest: dict[str, object],
+    *,
+    base_dir: Path,
+    pagesize: int | None = None,
+    trustcache_blob: bytes | None = None,
+    base_trustcache_blob: bytes | None = None,
+    source_root: Path | None = None,
+    signer: SignerCallback | None = None,
+    backend: str = "tar",
+) -> OverlayBuildResult:
+    """Validate manifest, Mach-O signatures, trustcache coverage, and emit deterministic outputs."""
+    if backend != "tar":
+        raise OverlayError(
+            f"backend {backend!r} is not executed by this unprivileged prototype; "
+            "use macOS image/apfs_macos.py:stage_project() or Linux image/build_volumes.py:project() "
+            "with image/packed_ramdisk.py:pack() to produce a real DBRDISK1 APFS volume"
+        )
+    schema = manifest.get("schema_version", SCHEMA_VERSION)
+    if schema != SCHEMA_VERSION or isinstance(schema, bool):
+        raise OverlayError(f"unsupported schema_version {schema!r}; expected {SCHEMA_VERSION}")
+
+    manifest_pagesize = manifest.get("pagesize")
+    if manifest_pagesize is not None and pagesize is not None and manifest_pagesize != pagesize:
+        raise OverlayError(
+            f"pagesize mismatch: CLI requested {pagesize}, manifest specifies {manifest_pagesize}"
+        )
+    effective_pagesize = pagesize if pagesize is not None else (
+        manifest_pagesize if manifest_pagesize is not None else 4096
+    )
+    page_shift = validate_pagesize(effective_pagesize)
+
+    volume_uuid = manifest.get("volume_uuid", PROJECT_VOLUME_UUID)
+    if volume_uuid != PROJECT_VOLUME_UUID:
+        raise OverlayError(
+            f"volume_uuid {volume_uuid!r} does not match kernel constant {PROJECT_VOLUME_UUID}"
+        )
+    build_id = str(manifest.get("build_id", "unversioned"))
+    if not build_id or "\x00" in build_id:
+        raise OverlayError("invalid build_id")
+
+    entries, mounts, markers = collect_entries(
+        manifest,
+        base_dir=base_dir,
+        source_root=source_root,
+        signer=signer,
+        pagesize=effective_pagesize,
+    )
+
+    slices: list[MachOSliceRecord] = []
+    for entry in entries:
+        if entry.kind == "file" and entry.data is not None:
+            slices.extend(
+                parse_macho_bytes(entry.data, path=entry.path, expected_pagesize=effective_pagesize)
+            )
+    slices.sort(key=lambda r: (r.path.encode("utf-8"), r.slice_index))
+
+    if trustcache_blob is not None:
+        verify_trustcache_coverage(slices, trustcache_blob)
+        effective_trustcache = trustcache_blob
+    else:
+        effective_trustcache = build_trustcache(slices, base_trustcache=base_trustcache_blob)
+        verify_trustcache_coverage(slices, effective_trustcache)
+
+    archive_bytes = write_deterministic_tar(entries, mounts)
+    mounts_bytes = format_project_mounts(mounts)
+    manifest_body: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "build_id": build_id,
+        "volume_uuid": PROJECT_VOLUME_UUID,
+        "pagesize": effective_pagesize,
+        "page_shift": page_shift,
+        "mounts": list(mounts),
+        "required_markers": list(markers),
+        "entries": [entry.to_dict() for entry in entries],
+        "macho_slices": [rec.to_dict() for rec in slices],
+        "project_mounts_sha256": _sha256_hex(mounts_bytes),
+        "trustcache_sha256": _sha256_hex(effective_trustcache),
+        "archive_format": PROTOTYPE_ARCHIVE_FORMAT,
+        "archive_sha256": _sha256_hex(archive_bytes),
+        "runtime_status": PROTOTYPE_RUNTIME_STATUS,
+    }
+    body_bytes = _canonical_json(manifest_body)
+    manifest_sha = _sha256_hex(body_bytes)
+    full_manifest = dict(manifest_body, manifest_sha256=manifest_sha)
+    full_bytes = _canonical_json(full_manifest)
+
+    return OverlayBuildResult(
+        manifest=full_manifest,
+        manifest_bytes=full_bytes,
+        manifest_sha256=manifest_sha,
+        archive_bytes=archive_bytes,
+        archive_sha256=str(manifest_body["archive_sha256"]),
+        trustcache_bytes=effective_trustcache,
+        trustcache_sha256=str(manifest_body["trustcache_sha256"]),
+        slices=tuple(slices),
+    )
+
+
+def verify_overlay_archive(
+    archive_path: Path,
+    manifest_path: Path,
+    *,
+    trustcache_path: Path | None = None,
+    pagesize: int | None = None,
+) -> dict[str, object]:
+    """Verify a packed deterministic tar archive against its manifest, pagesize, and trustcache."""
+    archive_bytes = archive_path.read_bytes()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise OverlayError("manifest JSON must be an object")
+
+    if manifest.get("schema_version") != SCHEMA_VERSION:
+        raise OverlayError(f"unsupported manifest schema_version: {manifest.get('schema_version')!r}")
+    if manifest.get("volume_uuid") != PROJECT_VOLUME_UUID:
+        raise OverlayError(f"unexpected volume_uuid: {manifest.get('volume_uuid')!r}")
+
+    recorded_sha = manifest.get("manifest_sha256")
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    actual_manifest_sha = _sha256_hex(_canonical_json(body))
+    if recorded_sha != actual_manifest_sha:
+        raise OverlayError(
+            f"manifest_sha256 mismatch: recorded={recorded_sha} actual={actual_manifest_sha}"
+        )
+
+    manifest_pagesize = manifest.get("pagesize")
+    expected_shift = validate_pagesize(manifest_pagesize)  # type: ignore[arg-type]
+    if manifest.get("page_shift") != expected_shift:
+        raise OverlayError(
+            f"page_shift mismatch: recorded {manifest.get('page_shift')!r}, expected {expected_shift}"
+        )
+    if pagesize is not None and pagesize != manifest_pagesize:
+        raise OverlayError(
+            f"pagesize mismatch: requested {pagesize}, manifest specifies {manifest_pagesize}"
+        )
+    expected_pagesize = int(manifest_pagesize)  # type: ignore[arg-type]
+
+    actual_archive_sha = _sha256_hex(archive_bytes)
+    if manifest.get("archive_sha256") != actual_archive_sha:
+        raise OverlayError(
+            f"archive_sha256 mismatch: recorded={manifest.get('archive_sha256')} actual={actual_archive_sha}"
+        )
+
+    expected_entries = manifest.get("entries")
+    if not isinstance(expected_entries, list):
+        raise OverlayError("manifest 'entries' must be a list")
+    expected_by_path: dict[str, dict[str, object]] = {}
+    for item in expected_entries:
+        rel = normalize_rel_path(item.get("path"), label="manifest.entry.path")
+        if rel in expected_by_path:
+            raise OverlayError(f"duplicate manifest entry path: {rel}")
+        expected_by_path[rel] = item
+
+    mounts = validate_mounts(manifest.get("mounts", []), expected_by_path.keys())
+    expected_mounts_bytes = format_project_mounts(mounts)
+    if manifest.get("project_mounts_sha256") != _sha256_hex(expected_mounts_bytes):
+        raise OverlayError("project_mounts_sha256 mismatch")
+
+    seen_members: set[str] = set()
+    parsed_slices: list[MachOSliceRecord] = []
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tar:
+        for member in tar.getmembers():
+            name = member.name
+            if name in seen_members:
+                raise OverlayError(f"duplicate archive member: {name}")
+            seen_members.add(name)
+            if name == PROJECT_MOUNTS_FILE:
+                if not member.isfile():
+                    raise OverlayError(f"{PROJECT_MOUNTS_FILE} must be a regular file")
+                stream = tar.extractfile(member)
+                assert stream is not None
+                actual_mounts = stream.read()
+                if actual_mounts != expected_mounts_bytes:
+                    raise OverlayError(f"{PROJECT_MOUNTS_FILE} content mismatch")
+                continue
+
+            rel = normalize_rel_path(name, label="archive member")
+            spec = expected_by_path.get(rel)
+            if spec is None:
+                raise OverlayError(f"unlisted member in archive: {rel}")
+            if member.uid != spec["uid"] or member.gid != spec["gid"]:
+                raise OverlayError(f"owner mismatch for {rel}")
+            if f"{stat.S_IMODE(member.mode):04o}" != spec["mode"]:
+                raise OverlayError(f"mode mismatch for {rel}")
+            if spec["kind"] == "symlink":
+                if not member.issym():
+                    raise OverlayError(f"expected symlink at {rel}")
+                if validate_symlink_target(member.linkname, rel) != spec["link_target"]:
+                    raise OverlayError(f"symlink target mismatch at {rel}")
+            elif spec["kind"] == "file":
+                if not member.isfile():
+                    raise OverlayError(f"expected regular file at {rel}")
+                stream = tar.extractfile(member)
+                assert stream is not None
+                payload = stream.read()
+                if len(payload) != spec["size"] or _sha256_hex(payload) != spec["sha256"]:
+                    raise OverlayError(f"content mismatch at {rel}")
+                parsed_slices.extend(
+                    parse_macho_bytes(payload, path=rel, expected_pagesize=expected_pagesize)
+                )
+            else:
+                raise OverlayError(f"unsupported manifest entry kind {spec['kind']!r} at {rel}")
+
+    if PROJECT_MOUNTS_FILE not in seen_members:
+        raise OverlayError(f"archive missing {PROJECT_MOUNTS_FILE}")
+    missing_members = set(expected_by_path) - seen_members
+    if missing_members:
+        raise OverlayError("archive missing manifest entries: " + ", ".join(sorted(missing_members)))
+
+    for raw_marker in manifest.get("required_markers", []):
+        marker = normalize_rel_path(raw_marker, label="required_marker")
+        spec = expected_by_path.get(marker)
+        if spec is None or spec.get("kind") != "file":
+            raise OverlayError(f"missing required marker regular file: {marker}")
+
+    parsed_slices.sort(key=lambda r: (r.path.encode("utf-8"), r.slice_index))
+    expected_slices = manifest.get("macho_slices")
+    if [s.to_dict() for s in parsed_slices] != expected_slices:
+        raise OverlayError("archive Mach-O slice inventory differs from manifest")
+
+    if trustcache_path is not None:
+        tc_bytes = trustcache_path.read_bytes()
+        if _sha256_hex(tc_bytes) != manifest.get("trustcache_sha256"):
+            raise OverlayError("trustcache_sha256 mismatch")
+        verify_trustcache_coverage(parsed_slices, tc_bytes)
+
+    return {
+        "status": "PASS",
+        "runtime_status": PROTOTYPE_RUNTIME_STATUS,
+        "archive_sha256": actual_archive_sha,
+        "manifest_sha256": actual_manifest_sha,
+        "pagesize": expected_pagesize,
+        "entries": len(expected_by_path),
+        "macho_slices": len(parsed_slices),
+        "mounts": list(mounts),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--manifest", type=Path, help="Input overlay manifest (JSON or TOML)")
+    mode.add_argument("--verify", type=Path, help="Verify an existing deterministic overlay archive")
+    mode.add_argument("--probe-tools", action="store_true", help="Report available host APFS/sign tools")
+
+    parser.add_argument("--expected-manifest", type=Path, help="Canonical manifest JSON for --verify")
+    parser.add_argument("--source-root", type=Path, help="Optional root directory bounding source paths")
+    parser.add_argument("--pagesize", type=int, choices=(4096, 16384), help="Enforced signing page size")
+    parser.add_argument("--trustcache", type=Path, help="Existing v2 trustcache to verify coverage against")
+    parser.add_argument("--base-trustcache", type=Path, help="Base v2 trustcache to stack generated layer onto")
+    parser.add_argument("--out-archive", type=Path, help="Write deterministic tar archive")
+    parser.add_argument("--out-manifest", type=Path, help="Write canonical manifest JSON")
+    parser.add_argument("--out-trustcache", type=Path, help="Write generated v2 trustcache")
+    parser.add_argument("--backend", choices=("tar", "apfs"), default="tar", help="Packaging backend")
+    parser.add_argument("--signer-cmd", nargs="+", metavar="ARG", help="External signer command template stub")
+    parser.add_argument("--dry-run", action="store_true", help="Validate and print summary without writing files")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.probe_tools:
+            print(json.dumps(detect_host_tools(), sort_keys=True, indent=2))
+            return 0
+
+        if args.verify is not None:
+            if args.expected_manifest is None:
+                parser.error("--verify requires --expected-manifest")
+            report = verify_overlay_archive(
+                args.verify,
+                args.expected_manifest,
+                trustcache_path=args.trustcache,
+                pagesize=args.pagesize,
+            )
+            print(json.dumps(report, sort_keys=True, indent=2))
+            return 0
+
+        if args.dry_run and (args.out_archive or args.out_manifest or args.out_trustcache):
+            parser.error("--dry-run must not be combined with --out-* output paths")
+        if args.trustcache and args.base_trustcache:
+            parser.error("--trustcache and --base-trustcache are mutually exclusive")
+        if args.signer_cmd and args.dry_run:
+            parser.error("--signer-cmd must not be used with --dry-run")
+
+        manifest = load_manifest(args.manifest)
+        signer = make_subprocess_signer(args.signer_cmd) if args.signer_cmd else None
+        result = build_overlay(
+            manifest,
+            base_dir=args.manifest.resolve().parent,
+            pagesize=args.pagesize,
+            trustcache_blob=args.trustcache.read_bytes() if args.trustcache else None,
+            base_trustcache_blob=args.base_trustcache.read_bytes() if args.base_trustcache else None,
+            source_root=args.source_root,
+            signer=signer,
+            backend=args.backend,
+        )
+        if not args.dry_run:
+            if args.out_archive:
+                args.out_archive.parent.mkdir(parents=True, exist_ok=True)
+                args.out_archive.write_bytes(result.archive_bytes)
+            if args.out_manifest:
+                args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
+                args.out_manifest.write_bytes(result.manifest_bytes)
+            if args.out_trustcache:
+                args.out_trustcache.parent.mkdir(parents=True, exist_ok=True)
+                args.out_trustcache.write_bytes(result.trustcache_bytes)
+
+        summary = {
+            "status": "DRY-RUN" if args.dry_run else "OK",
+            "runtime_status": PROTOTYPE_RUNTIME_STATUS,
+            "backend": args.backend,
+            "pagesize": result.manifest["pagesize"],
+            "mounts": result.manifest["mounts"],
+            "entries": len(result.manifest["entries"]),  # type: ignore[arg-type]
+            "macho_slices": len(result.slices),
+            "archive_sha256": result.archive_sha256,
+            "manifest_sha256": result.manifest_sha256,
+            "trustcache_sha256": result.trustcache_sha256,
+        }
+        print(json.dumps(summary, sort_keys=True, indent=2))
+        return 0
+    except (OverlayError, OSError, json.JSONDecodeError, tomllib.TOMLDecodeError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
