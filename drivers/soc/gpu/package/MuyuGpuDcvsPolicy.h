@@ -179,6 +179,9 @@ struct GpuDcvsState {
         unsigned want = cur;
         unsigned reason = 0u;
         const unsigned turboPct = (in.turboBusyPct >= 30u && in.turboBusyPct <= 95u) ? in.turboBusyPct : kTurboBusyPct;
+        const unsigned turboExitPct = (turboPct < kTurboExitBusyPct)
+            ? (turboPct > 10u ? turboPct - 10u : turboPct)
+            : kTurboExitBusyPct;
         const unsigned turboSpikePct = (turboPct + 5u <= 95u) ? (turboPct + 5u) : turboPct;
         if (utilReady) {
             runNs = (evalBusy * 100ull >= evalDt * 95ull) ? (runNs + evalDt) : 0ull;
@@ -206,8 +209,8 @@ struct GpuDcvsState {
                 } else if (utilActive) {
                     if (cur > nomTop) {
                         // In TURBO voltage tier (L10/L11, ACD 0xa02f5ffd): step directly back to nominal full-DDR
-                        // L9 (950 MHz) once busy <= kTurboExitBusyPct for 4 consecutive >=12ms windows.
-                        if (evalBusy * 100ull <= evalDt * kTurboExitBusyPct) {
+                        // L9 (950 MHz) once busy <= turboExitPct for 4 consecutive >=12ms windows.
+                        if (evalBusy * 100ull <= evalDt * turboExitPct) {
                             if (++down >= 4u) {
                                 want = nomTop;
                                 reason = 3u;

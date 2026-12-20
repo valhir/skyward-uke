@@ -457,6 +457,42 @@ int main() {
         CHECK(pollIntervalMs(false, true, true, true) == 16u);
     }
 
+    // 12. Scaled turbo exit hysteresis: with turboBusyPct=30, exit threshold drops to 20%
+    //     so 35% busy never bounces L11 -> L9, while 4x 15% windows still step down cleanly.
+    {
+        GpuDcvsState s{};
+        uint64_t now = 100000 * MS;
+        s.resetTiming(now, 0);
+        auto makeSample = [&](uint64_t dt, uint64_t busy) {
+            GpuDcvsSample x{};
+            x.nowNs = now;
+            x.dtNs = dt;
+            x.busyNs = busy;
+            x.ringBusy = busy > 0;
+            x.top = 11;
+            x.turboBusyPct = 30u;
+            return x;
+        };
+        for (int i = 0; i < 2; ++i) {
+            now += 16 * MS;
+            auto d = s.step(makeSample(16 * MS, 6 * MS)); // 37.5% -> enters L11
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == 11u);
+        for (int i = 0; i < 8; ++i) {
+            now += 16 * MS;
+            auto d = s.step(makeSample(16 * MS, 5600000ull)); // 35%: stays at L11 (must not bounce)
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+            CHECK(s.cur == 11u);
+        }
+        for (int i = 0; i < 4; ++i) {
+            now += 16 * MS;
+            auto d = s.step(makeSample(16 * MS, 2400000ull)); // 15% <= 20% exit: steps down to L9
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == kNominalTop);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_gpu_dcvs_host: %d failure(s)\n", gFails);
         return 1;
