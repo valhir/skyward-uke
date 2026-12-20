@@ -17,12 +17,15 @@
 #include <sys/kauth.h>
 #include "DisplayHold.h"
 #include "MuyuGpuUbwc.h"
+#include "NativeAdrenoMailbox.h"
 #include "../MuyuGpuFrameTrace.h"
 
 ErhaiTraceRing gMuyuGpuTrace = {0, 32768u, 0, nullptr};  // 32768 * 24 B = 768 KiB; allocated lazily on first enable
 static struct sysctl_oid gMuyuGpuTraceOids[2];
 static bool gMuyuGpuTraceRegistered = false;
 static struct sysctl_oid gMuyuGpuMailboxOid;
+static struct sysctl_oid gMuyuGpuMailboxCallsOid;
+static struct sysctl_oid gMuyuGpuMailboxMaxLatOid;
 static bool gMuyuGpuMailboxRegistered = false;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -43,6 +46,8 @@ bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
 bool native_adreno_display_fences(uint32_t *submitted, uint32_t *retired);
 uint32_t native_adreno_mailbox_backoff_max_ms(void);
 void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs);
+uint64_t native_adreno_mailbox_calls(void);
+uint64_t native_adreno_mailbox_max_lat_us(void);
 void muyu_gpu_limit_fixed_performance(unsigned cap);
 void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel);
 uint32_t muyu_gpu_frame_events(void);
@@ -217,15 +222,49 @@ bool MuyuGpu::start(IOService *provider)
             const int err = sysctl_handle_int(oid, &value, 0, req);
             if (err || !req->newptr)
                 return err;
-            if (value < 1 || value > 1000)
+            if (value < 1)
                 return EINVAL;
-            native_adreno_set_mailbox_backoff_max_ms(uint32_t(value));
+            // Worst-case additional wake latency equals max_ms (clamped to 1..16 ms; A/B: 1, 4, 16 ms).
+            native_adreno_set_mailbox_backoff_max_ms(native_adreno_mailbox::clampBackoffMaxMs(value));
             return 0;
         };
         gMuyuGpuMailboxOid.oid_fmt = "I";
-        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy polling, 2..1000=adaptive+block unowned)";
+        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy, 2..16=adaptive; worst-case added latency=max_ms)";
         gMuyuGpuMailboxOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuMailboxOid);
+
+        bzero(&gMuyuGpuMailboxCallsOid, sizeof gMuyuGpuMailboxCallsOid);
+        gMuyuGpuMailboxCallsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuMailboxCallsOid.oid_number = OID_AUTO;
+        gMuyuGpuMailboxCallsOid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuMailboxCallsOid.oid_name = "muyu_gpu_mailbox_calls";
+        gMuyuGpuMailboxCallsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            uint64_t value = native_adreno_mailbox_calls();
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuMailboxCallsOid.oid_fmt = "Q";
+        gMuyuGpuMailboxCallsOid.oid_descr = "Total GPU mailbox requests handled (mb_calls)";
+        gMuyuGpuMailboxCallsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuMailboxCallsOid);
+
+        bzero(&gMuyuGpuMailboxMaxLatOid, sizeof gMuyuGpuMailboxMaxLatOid);
+        gMuyuGpuMailboxMaxLatOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuMailboxMaxLatOid.oid_number = OID_AUTO;
+        gMuyuGpuMailboxMaxLatOid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuMailboxMaxLatOid.oid_name = "muyu_gpu_mailbox_max_lat_us";
+        gMuyuGpuMailboxMaxLatOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            uint64_t value = native_adreno_mailbox_max_lat_us();
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuMailboxMaxLatOid.oid_fmt = "Q";
+        gMuyuGpuMailboxMaxLatOid.oid_descr = "Max observed in-kernel mailbox request handling latency in us (request observed to reply published)";
+        gMuyuGpuMailboxMaxLatOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuMailboxMaxLatOid);
+
         gMuyuGpuMailboxRegistered = true;
     }
     // The compatibility stubs above do not measure either diagnostic on this XNU.
@@ -272,6 +311,8 @@ void MuyuGpu::stop(IOService *provider)
             IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
     }
     if (gMuyuGpuMailboxRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuMailboxMaxLatOid);
+        sysctl_unregister_oid(&gMuyuGpuMailboxCallsOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxOid);
         gMuyuGpuMailboxRegistered = false;
     }

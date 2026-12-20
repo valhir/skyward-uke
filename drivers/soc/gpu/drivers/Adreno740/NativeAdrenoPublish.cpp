@@ -111,7 +111,14 @@ IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 volatile bool gPollerStarted=false;
 uint32_t gMailboxWait=0; /* IOLockSleep/Wakeup event under g.lock */
-volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kMinBackoffMs; /* default 1 ms = legacy polling */
+volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kMinBackoffMs; /* default 1 ms = legacy polling; worst-case added latency = max_ms (1..16 ms) */
+native_adreno_mailbox::Stats gMailboxStats{};
+static uint64_t mailboxNowUs(void)
+{
+    uint64_t ns=0;
+    absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+    return ns/1000ull;
+}
 }
 extern "C" uint32_t native_adreno_mailbox_backoff_max_ms(void)
 {
@@ -126,6 +133,14 @@ extern "C" void native_adreno_set_mailbox_backoff_max_ms(uint32_t maxMs)
         IOLockWakeup(g.lock,&gMailboxWait,false);
         IOLockUnlock(g.lock);
     }
+}
+extern "C" uint64_t native_adreno_mailbox_calls(void)
+{
+    return gMailboxStats.callCount();
+}
+extern "C" uint64_t native_adreno_mailbox_max_lat_us(void)
+{
+    return gMailboxStats.maxLatencyUs();
 }
 class AGXDeviceUserClient;
 /* The render server's connection serves the mailbox; it is retained while set (under g.lock), so the poller never runs on a freed object. */
@@ -487,33 +502,48 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"sheng-gpu-mailbox");
     native_adreno_mailbox::Backoff backoff{};
+    const AGXDeviceUserClient *lastOwner=nullptr;
     for(;;) {
         const uint32_t maxMs=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
         if(!native_adreno_mailbox::adaptiveEnabled(maxMs)) {
             backoff.reset();
             IOSleep(1);
             volatile uint32_t *words=__atomic_load_n(&gMailboxWords,__ATOMIC_ACQUIRE);
-            if(!__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE) || !words)continue;
+            const AGXDeviceUserClient *curOwner=__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE);
+            lastOwner=curOwner;
+            if(!curOwner || !words)continue;
         } else {
             IOLockLock(g.lock);
             while(native_adreno_mailbox::adaptiveEnabled(__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE)) &&
                   (!gMailboxOwner || !gMailboxWords)) {
                 backoff.reset();
+                lastOwner=nullptr;
                 IOLockSleep(g.lock,&gMailboxWait,THREAD_UNINT);
             }
             const uint32_t curMax=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
             if(!native_adreno_mailbox::adaptiveEnabled(curMax)) {
+                backoff.reset();
                 IOLockUnlock(g.lock);
                 continue;
             }
-            volatile uint32_t *words=gMailboxWords;
-            const uint32_t req=__atomic_load_n(&words[1],__ATOMIC_ACQUIRE);
-            const uint32_t resp=__atomic_load_n(&words[2],__ATOMIC_RELAXED);
+            if(gMailboxOwner!=lastOwner) {
+                backoff.reset();
+                lastOwner=gMailboxOwner;
+            }
+            volatile uint32_t *const waitWords=gMailboxWords;
+            const AGXDeviceUserClient *const waitOwner=gMailboxOwner;
+            const uint32_t req=__atomic_load_n(&waitWords[1],__ATOMIC_ACQUIRE);
+            const uint32_t resp=__atomic_load_n(&waitWords[2],__ATOMIC_RELAXED);
             if(req==resp) {
                 AbsoluteTime deadline=0;
                 clock_interval_to_deadline(backoff.nextSleepMs(curMax),kMillisecondScale,&deadline);
-                IOLockSleepDeadline(g.lock,&gMailboxWait,deadline,THREAD_UNINT);
-                backoff.onIdle(curMax);
+                const wait_result_t waitRes=IOLockSleepDeadline(g.lock,&gMailboxWait,deadline,THREAD_UNINT);
+                const bool timedOut=(waitRes==THREAD_TIMED_OUT);
+                const bool ownerChanged=(gMailboxOwner!=waitOwner || gMailboxWords!=waitWords);
+                const bool hasNewRequest=(!ownerChanged && gMailboxWords &&
+                    __atomic_load_n(&gMailboxWords[1],__ATOMIC_ACQUIRE)!=__atomic_load_n(&gMailboxWords[2],__ATOMIC_RELAXED));
+                backoff.onWaitDone(timedOut,hasNewRequest,ownerChanged,curMax);
+                if(ownerChanged)lastOwner=gMailboxOwner;
                 IOLockUnlock(g.lock);
                 continue;
             }
@@ -525,6 +555,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         const uint32_t request=__atomic_load_n(&words[1],__ATOMIC_ACQUIRE);
         const uint32_t response=__atomic_load_n(&words[2],__ATOMIC_RELAXED);
         if(request==response)continue;
+        const uint64_t reqStartUs=mailboxNowUs();
         backoff.onRequest();
         const uint32_t method=words[3],in_size=words[5],out_size=words[6];
         IOReturn status=kIOReturnBadArgument;
@@ -550,6 +581,8 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
             __asm__ volatile("dmb sy" ::: "memory");
             __atomic_store_n(&words[2],request,__ATOMIC_RELEASE);
             __asm__ volatile("dmb sy" ::: "memory");
+            const uint64_t nowUs=mailboxNowUs();
+            gMailboxStats.recordCall(nowUs>=reqStartUs?nowUs-reqStartUs:0ull);
         }
         IOLockUnlock(g.lock);
         owner->release();
@@ -706,7 +739,11 @@ IOReturn AGXDeviceUserClient::clientClose()
     if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
     IOReturn status=kIOReturnSuccess;
     AGXDeviceUserClient *mailbox=nullptr;
-    if(gMailboxOwner==this) {mailbox=gMailboxOwner;__atomic_store_n(&gMailboxOwner,(AGXDeviceUserClient *)nullptr,__ATOMIC_RELEASE);}
+    if(gMailboxOwner==this) {
+        mailbox=gMailboxOwner;
+        __atomic_store_n(&gMailboxOwner,(AGXDeviceUserClient *)nullptr,__ATOMIC_RELEASE);
+        IOLockWakeup(g.lock,&gMailboxWait,false);
+    }
     if(live_) {
         const uint64_t peak=core_->windowPeak();
         status=core_->releaseAll(&g.clock,2000000);
