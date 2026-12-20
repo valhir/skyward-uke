@@ -15,6 +15,19 @@
 #include <string.h>
 #include "DisplayHold.h"
 #include "MuyuGpuUbwc.h"
+#include "../MuyuGpuFrameTrace.h"
+
+ErhaiTraceRing gMuyuGpuTrace = {0, 32768u, 0, nullptr};  // 32768 * 24 B = 768 KiB; allocated lazily on first enable
+static struct sysctl_oid gMuyuGpuTraceOids[2];
+static bool gMuyuGpuTraceRegistered = false;
+static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    return erhaiTraceControl(&gMuyuGpuTrace, oid, req);
+}
+static int muyuGpuTraceRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    return erhaiTraceRead(&gMuyuGpuTrace, req);
+}
 
 extern "C" {
 volatile uint32_t muyu_gpu_thermal_cap_level = 0;
@@ -170,6 +183,7 @@ class MuyuGpu : public IOService {
     OSDeclareDefaultStructors(MuyuGpu)
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                   void *param3, void *param4) override;
 };
@@ -180,6 +194,10 @@ bool MuyuGpu::start(IOService *provider)
 {
     if (!IOService::start(provider))
         return false;
+    if (!gMuyuGpuTraceRegistered) {
+        erhaiTraceRegister(gMuyuGpuTraceOids, "erhai_trace_gpu_on", "erhai_trace_gpu", muyuGpuTraceControl, muyuGpuTraceRead);
+        gMuyuGpuTraceRegistered = true;
+    }
     // The compatibility stubs above do not measure either diagnostic on this XNU.
     setProperty("MuyuBootLatencyAvailable", false);
     setProperty("MuyuPmapMappingProbeAvailable", false);
@@ -199,6 +217,18 @@ bool MuyuGpu::start(IOService *provider)
     }
     sheng_gpu_power_probe();
     return true;
+}
+
+void MuyuGpu::stop(IOService *provider)
+{
+    if (gMuyuGpuTraceRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuTraceOids[1]);
+        sysctl_unregister_oid(&gMuyuGpuTraceOids[0]);
+        gMuyuGpuTraceRegistered = false;
+        if (!erhaiTraceDrain(&gMuyuGpuTrace, 1000u))
+            IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
+    }
+    IOService::stop(provider);
 }
 
 IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,

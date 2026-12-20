@@ -120,6 +120,8 @@ private:
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptAgingUs=24000,PreemptAgingSliceUs=4000};   /* switch watchdog 1 s; a ring-1 job unreached for 2 s */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
+    bool retire_from_irq_=false;
+    uint32_t last_retired_fence_[2]={0,0};
     uint64_t low_service_us_=0,low_slice_until_=0;
     uint32_t dead_reason_=0,rescues_=0;
     void markPreemptDead(uint32_t reason);
@@ -193,6 +195,7 @@ public:
     bool isFenceRetiring(uint32_t fence) const {return hasRetiringFenceAtOrBefore(fence);}
     bool hasAnyRetiring() const;
     void setDeferSubmitAcquire(bool on) {defer_submit_acquire_=on;}
+    void setRetireFromIrq(bool from_irq) {retire_from_irq_=from_irq;}
     /* Lock-free global completed prefix using the seqlock snapshot + hardware memptrs reads (never blocks on g.lock). */
     bool fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
     /* Software-retired prefix (every fence <= *retired has strictly finished release(*job)); caller holds g.lock. */

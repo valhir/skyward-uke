@@ -30,6 +30,7 @@ extern "C" kern_return_t clear_wait(thread_t thread, wait_result_t result);
 static void refreshStatusPageLocked(void);
 static void nativeAdrenoRetireWorker(void *, wait_result_t);
 #include "DisplayHold.h"
+#include "../../MuyuGpuFrameTrace.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoGpuContext.h"
 #include "NativeGpuTrace.inc"
@@ -240,6 +241,7 @@ struct Published {
     volatile uint64_t wsSubmitTotal=0;
     volatile uint32_t wsLastFence=0;
     volatile uint32_t retirePending=0,lastSwRetired=0;
+    volatile uint64_t retireKickAbs=0;
     volatile bool retireWorkerArmed=false;
     bool retire_in_flight=false;
 } g;
@@ -1188,6 +1190,7 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         const uint64_t ticket=g.displayHold.take(this,pid);
         IOLockUnlock(g.lock);
         if(ticket)__atomic_add_fetch(&g.displayHoldTicketed,1ull,__ATOMIC_RELAXED);
+        MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,ticket?1u:2u,ticket?uint32_t(ticket):uint32_t(pid),ticket?uint32_t(pid):0u);
         reply.ticket=ticket;
     } else if(req.op==kDisplayHoldOpTakeOrEnd) {
         uint64_t boundSeqno=0;
@@ -1196,7 +1199,7 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         if(ended)IOLockWakeup(g.lock,&g.displayHoldWait,false);
         IOLockUnlock(g.lock);
         if(!ended)return kIOReturnNotFound;
-        (void)boundSeqno;
+        MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,3u,uint32_t(req.ticket),uint32_t(boundSeqno));
         reply.ticket=req.ticket;
     } else if(req.op==kDisplayHoldOpAbandon) {
         IOLockLock(g.lock);
@@ -1204,9 +1207,11 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         if(abandoned)IOLockWakeup(g.lock,&g.displayHoldWait,false);
         IOLockUnlock(g.lock);
         if(!abandoned)return kIOReturnNotFound;
+        MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,4u,uint32_t(req.ticket),uint32_t(pid));
         reply.ticket=req.ticket;
     } else if(req.op==kDisplayHoldOpNoteSync) {
         __atomic_add_fetch(&g.displayHoldSync,1ull,__ATOMIC_RELAXED);
+        MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,5u,uint32_t(pid),0u);
         reply.ticket=0;
     } else {
         return kIOReturnBadArgument;
@@ -1958,9 +1963,16 @@ static void nativeAdrenoRetireWorker(void *,wait_result_t)
             continue;
         }
         if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.lock || !g.submit)continue;
+        const bool traceOn=MUYU_GPU_TRACE_ON();
+        uint64_t traceKick=0,traceBegin=0;
+        if(traceOn) {
+            traceKick=__atomic_exchange_n(&g.retireKickAbs,0ull,__ATOMIC_ACQ_REL);
+            traceBegin=mach_absolute_time();
+        }
         IOLockLock(g.lock);
         waitRetireIdleLocked();
         if(g.submit && !g.submit->poisoned()) {
+            g.submit->setRetireFromIrq(true);
             g.submit->setDeferSubmitAcquire(__atomic_load_n(&g.retireWorkerArmed,__ATOMIC_ACQUIRE) && g.irq_seq!=nullptr);
             for(;;) {
                 NativeAdrenoSubmit::RetireBatch batch{};
@@ -1983,10 +1995,21 @@ static void nativeAdrenoRetireWorker(void *,wait_result_t)
                 IOLockWakeup(g.lock,&g.retire_in_flight,false);
                 if(!batch.more)break;
             }
+            g.submit->setRetireFromIrq(false);
             refreshStatusPageLocked();
         }
         IOLockUnlock(g.lock);
         native_adreno_fence_page_refresh();
+        if(traceOn) {
+            const uint64_t endAbs=mach_absolute_time();
+            uint64_t irqToWorkNs=0,workNs=0;
+            if(traceKick && traceBegin>traceKick)absolutetime_to_nanoseconds(traceBegin-traceKick,&irqToWorkNs);
+            if(endAbs>traceBegin)absolutetime_to_nanoseconds(endAbs-traceBegin,&workNs);
+            const uint64_t i2wUs=irqToWorkNs/1000ull,wUs=workNs/1000ull;
+            MUYU_GPU_TRACE(kErhaiTraceGpuRetireWork,__atomic_load_n(&g.lastSwRetired,__ATOMIC_ACQUIRE),
+                           i2wUs>UINT32_MAX?UINT32_MAX:uint32_t(i2wUs),
+                           wUs>UINT32_MAX?UINT32_MAX:uint32_t(wUs));
+        }
     }
 }
 extern "C" void native_adreno_irq_retire_kick(void)
@@ -2000,8 +2023,11 @@ extern "C" void native_adreno_irq_retire_kick(void)
     const uint32_t swRet=__atomic_load_n(&g.lastSwRetired,__ATOMIC_ACQUIRE);
     if((int32_t)(hwRet-swRet)<=0)
         return;
-    if(!__atomic_exchange_n(&g.retirePending,1u,__ATOMIC_ACQ_REL))
+    if(!__atomic_exchange_n(&g.retirePending,1u,__ATOMIC_ACQ_REL)) {
+        if(MUYU_GPU_TRACE_ON())
+            __atomic_store_n(&g.retireKickAbs,mach_absolute_time(),__ATOMIC_RELEASE);
         thread_wakeup(event_t(&g.retirePending));
+    }
 }
 extern "C" uint64_t native_adreno_compositor_submits(void)
 {

@@ -1460,10 +1460,12 @@ void NativeGopDisplay::stop(IOService *provider)
         fCopyThreadsSysctl = false;
     }
     if (fTrace == &gDisplayTrace && gDisplayTraceRegistered) {
-        __atomic_store_n(&gDisplayTrace.on, 0u, __ATOMIC_RELEASE);
         sysctl_unregister_oid(&gDisplayTraceOids[1]);
         sysctl_unregister_oid(&gDisplayTraceOids[0]);
         gDisplayTraceRegistered = false;
+        __atomic_store_n(&fTrace, &gDisplayTraceIdle, __ATOMIC_SEQ_CST);
+        if (!erhaiTraceDrain(&gDisplayTrace, 1000u))
+            GOPLOG("trace stop: writers still active after 1 ms\n");
     }
     IOMobileFramebufferLegacy::stop(provider);
     stopCopies();
@@ -3346,6 +3348,10 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
                                                 !base && flipBase == fFlippedSurface);
         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
                    request.latchUs);
+        ERHAI_TRACE(fTrace, kErhaiTraceFlipWork, uint32_t(job.content), request.workUs,
+                    (request.result & 0xffffu) | (request.latched ? 1u << 16 : 0u) |
+                        ((request.flags & kPianoDpuFlipFlagUbwc4) ? 1u << 17 : 0u) |
+                        ((request.outFlags & kPianoDpuFlipOutCursorShown) ? 1u << 18 : 0u));
         if (flipOk) {
             *flipped = true;
             latched = request.latched != 0;
@@ -3429,8 +3435,20 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
         }
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-        erhaiTrace(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u,
-                   static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
+        if (erhaiTraceOn(fTrace)) {
+            uint32_t shownDeltaUs = 0x80000000u;
+            const uint64_t familyTime = __atomic_load_n(&at<uint64_t>(this, kSwapInfoTime), __ATOMIC_RELAXED);
+            if (familyTime && latchAbs) {
+                const bool neg = familyTime < latchAbs;
+                uint64_t diffNs = 0;
+                absolutetime_to_nanoseconds(neg ? (latchAbs - familyTime) : (familyTime - latchAbs), &diffNs);
+                const uint64_t diffUs = diffNs / 1000ull;
+                const uint64_t clamped = diffUs > 0x7fffffffull ? 0x7fffffffull : diffUs;
+                shownDeltaUs = neg ? static_cast<uint32_t>(-static_cast<int32_t>(clamped))
+                                   : static_cast<uint32_t>(clamped);
+            }
+            erhaiTraceSlow(fTrace, kErhaiTraceShown, uint32_t(job.content), latched ? 1u : 0u, shownDeltaUs);
+        }
         if (latched) ++fPresentedFlips; else ++fPresentedCopies;
         setProperty("frames-shown", fPresented, 64);
         setProperty("frames-flipped", fPresentedFlips, 64);
@@ -3637,8 +3655,14 @@ void NativeGopDisplay::copyLoop()
             continue;
         }
         uint64_t waited = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
+        const uint64_t wakeNow = mach_absolute_time();
+        if (wakeNow > fCopyRequestTime)
+            absolutetime_to_nanoseconds(wakeNow - fCopyRequestTime, &waited);
         IOLockUnlock(fCopyLock);
+        ERHAI_TRACE(fTrace, kErhaiTraceCopyWake, uint32_t(job.content),
+                    waited / 1000ull > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(waited / 1000ull),
+                    static_cast<uint32_t>(job.kind) | (job.refresh ? 1u << 8 : 0u) |
+                        (job.fenced ? 1u << 16 : 0u) | (job.holdWatermark ? 1u << 17 : 0u));
         if (waited > 20000000) {
             fWakeLate++;
             if (waited > fWakeMaxNs)
@@ -4527,11 +4551,15 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     }
     if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
         auditDamage(plan, baseRows, baseMap.cached, onPanel);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+    ERHAI_TRACE(fTrace, kErhaiTraceComposeDone, uint32_t(job.content),
+                ns / 1000ull > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(ns / 1000ull),
+                (full ? 1u : 0u) | (plan.damage ? 2u : 0u) | (refresh ? 4u : 0u) | (aborted ? 8u : 0u) |
+                    ((plan.count & 0xffu) << 8) | ((effectiveWorkers & 0xffu) << 16));
     if (aborted)   // no statistics, no thumbnail (it is taken again)
         return true;
     *copied = didBand;
-    uint64_t ns;
-    absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     if (plan.damage) {   // a frame (or its refresh) from its damage: the damage line's figures
         if (refresh) {
             fDamageRefreshes++;

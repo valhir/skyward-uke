@@ -16,7 +16,7 @@
 enum {
   // GPU ring (PianoA830)
   kErhaiTraceGpuSubmit = 1,   // a: fence handed out, b: submitting pid, c: queue
-  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one, c: 1 when the pass came from a poll
+  kErhaiTraceGpuRetire = 2,   // a: newest completed fence seen by this pass, b: previous one (per ring), c: bit0 polled | (ring << 8)
   kErhaiTraceGpuFreq = 3,     // a: MHz, b: busy permille (0 on a vote), c: GMU level | bus level << 8 | (1 << 16 on a vote)
   kErhaiTraceGpuIrq = 4,          // a: RBBM_INT_0_STATUS, b: memptrs fence, c: bit0 IFPC, bit1 GX on, [31:16] keep-alive us (all 0: GX off)
   kErhaiTraceGpuRetireWork = 5,   // a: completed fence, b: interrupt-to-work us, c: work us
@@ -24,22 +24,38 @@ enum {
                                   // c: acquire us [19:0] | wptr retries << 20
   kErhaiTraceGpuDeadline = 7,     // c[3:0] 0 armed (a: fence, b: us to the deadline, c: us to the trigger << 8),
                                   // 1 fired (a: fence, b: target MHz, c: old level << 8 | new level << 16 | bus << 24),
-                                  // 2 expired (b: MHz handed back to, c: boost level << 8 | next level << 16)
+                                  // 2 expired (a: fence, b: MHz handed back to, c: boost level << 8 | next level << 16)
   kErhaiTraceGpuIdleExit = 8,     // a: submit-to-vote us, b: idle window ms, c: old level | new level << 8 | bus << 16 | closed window << 24
   kErhaiTraceGpuDisplayHold = 9,  // a: op (1 take, 2 full, 3 end, 4 abandon, 5 sync), b: ticket or pid, c: count or seqno
-  // 10..15: free for GPU kinds
+  kErhaiTraceGpuHwSpan = 10,      // a: fence, b: HW exec duration us (19.2 MHz XO delta, UINT32_MAX sat), c: ring | (stamped << 8)
+  kErhaiTraceGpuCap = 11,         // a: tcap | (pcap << 8) | (ecap << 16) | (reason << 24), b: cur MHz, c: want | (cur << 8) | (voted << 16) | (ifpc << 17)
+  // 12..15: free for GPU kinds
   // Display ring (NativeGopDisplay, 16..31)
   kErhaiTraceSwapSubmit = 16,   // a: swap id (IOMobileFramebuffer swap_submit, before the family's fence gate)
   kErhaiTraceSwapProgram = 17,  // a: swap id, b: GPU fence the frame waits for (0: none), c: content generation (low 32 bits)
   kErhaiTraceFenceDone = 18,    // a: content, b: fence, c: bit0 retired, bit1 GPU answered, bit2 fenced, bit3 refresh job
   kErhaiTraceFlipRequest = 19,  // a: content (PianoDpu flip call starts)
   kErhaiTraceFlipDone = 20,     // a: content, b: PianoDpu result | latched << 16, c: flush-to-latch us (the call returned)
-  kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 cont time - latchAbs; 0x80000000 if 0)
+  kErhaiTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 reportTimeAbs - latchAbs, clamped +-INT32_MAX; 0x80000000 if either is 0)
   kErhaiTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kErhaiTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kErhaiTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 erhai_vsync_lock, bit1 hw active
   kErhaiTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | bit1 bootBack | bit2 preserved | (total << 8)
+  kErhaiTraceCopyWake = 26,     // a: content, b: copy thread wake latency us (UINT32_MAX sat), c: job.kind | (refresh << 8) | (fenced << 16) | (hold << 17)
+  kErhaiTraceComposeDone = 27,  // a: content, b: compose duration us (UINT32_MAX sat), c: bit0 full | bit1 damage | bit2 refresh | bit3 aborted | (rects << 8) | (workers << 16)
+  kErhaiTraceFlipWork = 28,     // a: content, b: PianoDpuFlipRequest::workUs, c: result | (latched << 16) | (ubwc << 17) | (cursorShown << 18)
 };
+
+// Overflow-free conversion of 19.2 MHz XO ticks (96 ticks per 5 us) to saturated microseconds.
+static inline uint32_t erhaiXoTicksToUsSat(uint64_t dt)
+{
+  const uint64_t q = dt / UINT64_C(96);
+  const uint64_t r = dt % UINT64_C(96);
+  const uint64_t rem_us = (r * UINT64_C(5)) / UINT64_C(96);
+  const uint64_t max_q = (UINT64_C(0xffffffff) - rem_us) / UINT64_C(5);
+  if (q > max_q) return UINT32_MAX;
+  return (uint32_t)(q * UINT64_C(5) + rem_us);
+}
 
 typedef struct ErhaiTraceEntry {
   uint64_t t;
@@ -81,6 +97,10 @@ static __attribute__((noinline, cold)) void erhaiTraceSlow(ErhaiTraceRing *ring,
     return;
   }
   ErhaiTraceEntry *entries = __atomic_load_n(&ring->entries, __ATOMIC_ACQUIRE);
+  if (!entries || !ring->capacity) {
+    __atomic_fetch_sub(&ring->writers, 1u, __ATOMIC_SEQ_CST);
+    return;
+  }
   const uint64_t index = __atomic_fetch_add(&ring->next, 1, __ATOMIC_RELAXED);
   ErhaiTraceEntry &e = entries[index & (ring->capacity - 1)];
   e.t = mach_absolute_time();
@@ -112,6 +132,15 @@ struct ErhaiSnapshotGuard {
   ~ErhaiSnapshotGuard() { if (ring) __atomic_store_n(&ring->snapshot, 0u, __ATOMIC_RELEASE); }
 };
 
+// Disable new admissions and wait up to maxUs microseconds for in-flight writers to finish.
+// Safe to call from thread/sysctl/stop context; never call from hardirq.
+static inline bool erhaiTraceDrain(ErhaiTraceRing *ring, unsigned maxUs = 1000u)
+{
+  __atomic_store_n(&ring->on, 0u, __ATOMIC_SEQ_CST);
+  for (unsigned i = 0; i < maxUs && __atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST); ++i) IODelay(1);
+  return __atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST) == 0u;
+}
+
 // machdep.erhai_trace_<name>_on: read 0/1; write 1 clears and starts, 0 stops. Root only (the sysctl layer checks writes).
 static inline int erhaiTraceControl(ErhaiTraceRing *ring, struct sysctl_oid *oid, struct sysctl_req *req)
 {
@@ -121,9 +150,7 @@ static inline int erhaiTraceControl(ErhaiTraceRing *ring, struct sysctl_oid *oid
   if (value != 0 && value != 1) return EINVAL;
   ErhaiSnapshotGuard guard(ring);
   if (!guard.ring) return EBUSY;
-  __atomic_store_n(&ring->on, 0u, __ATOMIC_SEQ_CST);
-  for (unsigned i = 0; i < 100 && __atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST); ++i) IODelay(1);
-  if (__atomic_load_n(&ring->writers, __ATOMIC_SEQ_CST)) return EBUSY;
+  if (!erhaiTraceDrain(ring, 1000u)) return EBUSY;
   if (!value) return 0;
   ErhaiTraceEntry *entries = __atomic_load_n(&ring->entries, __ATOMIC_ACQUIRE);
   if (!entries) {

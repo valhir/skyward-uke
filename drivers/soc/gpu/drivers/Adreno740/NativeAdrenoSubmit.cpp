@@ -3,6 +3,7 @@
 #include "NativeGpuTrace.h"
 #include "NativeAdrenoSubmit.h"
 #include "AdrenoPM4.h"
+#include "../../MuyuGpuFrameTrace.h"
 #include <IOKit/IOLib.h>
 
 /* CP_INDIRECT_BUFFER is opcode 0x3f with a 3-word payload: 64-bit GPU address
@@ -173,6 +174,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
     if(attached_ || poisoned_ || vm_ || ring_)return kIOReturnBusy;
     if(!vm || !ring || vm->poisoned() || ring->poisoned())return kIOReturnBadArgument;
     vm_=vm;ring_=ring;rings_[0]=ring;ring_count_=1;attached_=true;stats_={};table_vm_=vm;
+    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;
     if(!native_adreno_tl && native_adreno_diag) {   /* the jobs' timeline is a diagnostic (sheng-diag=1) */
         const uint32_t cap=16384;
         volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
@@ -512,6 +514,16 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
         uint64_t start=0,end=0;
         NativeAdrenoRing *r=ringOfFence(job.fence);
         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
+        const uint8_t rg=job.ring<2?job.ring:0;
+        const uint32_t prev_ret=last_retired_fence_[rg];
+        if(job.fence && (prev_ret==0 || (int32_t)(job.fence-prev_ret)>0))
+            last_retired_fence_[rg]=job.fence;
+        MUYU_GPU_TRACE(kErhaiTraceGpuRetire,job.fence,prev_ret,
+                       (retire_from_irq_?0u:1u)|(uint32_t(rg)<<8));
+        if((stamped&0x1fu)==0x1fu && start!=0 && end>=start) {
+            MUYU_GPU_TRACE(kErhaiTraceGpuHwSpan,job.fence,erhaiXoTicksToUsSat(end-start),
+                           uint32_t(rg)|(stamped<<8));
+        }
         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
         if(native_adreno_tl_cap) {
             const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
@@ -533,6 +545,7 @@ IOReturn NativeAdrenoSubmit::detach()
     if(poisoned_ || outstanding())return kIOReturnBusy;
     if(!attached_)return kIOReturnNotReady;
     attached_=false;vm_=nullptr;ring_=nullptr;rings_[0]=rings_[1]=nullptr;ring_count_=0;
+    last_retired_fence_[0]=last_retired_fence_[1]=0;retire_from_irq_=false;
     publishLocklessState();
     return kIOReturnSuccess;
 }
@@ -792,6 +805,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->level=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
     job->owner=next_owner_;next_owner_=0;
     gpuTraceEvent(GpuTraceSubmit,job->owner,value,queue,index,job->priority,job->role,job->loaded,job->flight,job->context,job->submit_us,handle_count);
+    MUYU_GPU_TRACE(kErhaiTraceGpuSubmit,value,static_cast<uint32_t>(job->owner),static_cast<uint32_t>(queue));
     for(size_t i=0;i<word_count;++i)job->words[i]=words[i];
     ++stats_.submissions;
     if(outstanding()>stats_.peak_jobs)stats_.peak_jobs=outstanding();

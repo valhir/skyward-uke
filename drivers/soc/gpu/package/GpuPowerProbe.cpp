@@ -73,6 +73,7 @@ extern "C" void NativeAdrenoGpuContextSetChip(uint32_t);
 #include <IOKit/IOMemoryDescriptor.h>
 #include "NativeAdrenoCpInit.h"
 #include "MuyuGpuDcvsPolicy.h"
+#include "../MuyuGpuFrameTrace.h"
 #include "MuyuGpuIfpc.h"
 #include "MuyuGpuLlcc.h"
 #include "NativeAdrenoPwrup.h"
@@ -892,6 +893,12 @@ void gpuIrq(void *) {
         if (gPreemptCall) thread_call_enter(gPreemptCall);
     }
     if (ifpc) (void)muyu_gpu_ifpc::irqExitIfpc(&kIfpcOps, nullptr);
+    if (MUYU_GPU_TRACE_ON()) {
+        const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+        const uint32_t memFence = m0 ? m0[1] : 0u;
+        const uint32_t irqFlags = (ifpc ? 1u : 0u) | ((!ifpc && status != 0u) ? 2u : 0u);
+        erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuIrq, status, memFence, irqFlags);
+    }
     if (&native_adreno_fence_page_refresh) native_adreno_fence_page_refresh();
     if (&native_adreno_irq_retire_kick) native_adreno_irq_retire_kick();
     __atomic_fetch_add(&gIrqCount, 1u, __ATOMIC_RELEASE);
@@ -2440,6 +2447,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned perfTick = 0;
     const bool metalStats = bootArg("ca-metal-stats", 0) != 0;
     uint32_t prevVotes = 0, prevOob = 0;
+    unsigned prevTcap = 0, prevPcap = 0, prevEcap = 0;
+    bool prevCapsInit = false, prevDlBoost = false;
     __atomic_store_n(&gDcvsRunning, true, __ATOMIC_RELEASE);
     for (;;) {
         uint32_t dlFence = 0;
@@ -2514,6 +2523,12 @@ void gpuDcvsThread(void *, wait_result_t) {
             const bool retired = known && static_cast<int32_t>(ret - dlFence) >= 0;
             const bool stale = t > dlAbs && (t - dlAbs) >= staleAbs;
             if (retired || stale) {
+                if (prevDlBoost) {
+                    MUYU_GPU_TRACE(kErhaiTraceGpuDeadline, dlFence,
+                                   dcvs.cur <= 11u ? muyu_gpu_dcvs::kGpuMHz[dcvs.cur] : 0u,
+                                   2u | (uint32_t(dcvs.cur) << 8) | (uint32_t(dcvs.cur) << 16));
+                    prevDlBoost = false;
+                }
                 if (dcvsLock) {
                     IOLockLock(dcvsLock);
                     if (gDeadlineFence == dlFence) { gDeadlineFence = 0; gDeadlineAbs = 0; }
@@ -2568,6 +2583,48 @@ void gpuDcvsThread(void *, wait_result_t) {
                 native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;
             }
             __atomic_store_n(&gDcvsAtTop, dcvs.cur >= top ? 1u : 0u, __ATOMIC_RELEASE);
+            if (MUYU_GPU_TRACE_ON()) {
+                const uint32_t curMhz = dcvs.cur <= 11u ? muyu_gpu_dcvs::kGpuMHz[dcvs.cur] : 0u;
+                const uint32_t wantMhz = dec.wantLevel <= 11u ? muyu_gpu_dcvs::kGpuMHz[dec.wantLevel] : 0u;
+                const uint32_t busLvl = native_gpu_perf_vote[1] & 0xffu;
+                if (voted)
+                    erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuFreq, curMhz, 0u,
+                                   (uint32_t(dcvs.cur) & 0xffu) | (busLvl << 8) | (1u << 16));
+                erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuCap,
+                               (uint32_t(tcap) & 0xffu) | ((uint32_t(pcap) & 0xffu) << 8) |
+                                   ((uint32_t(ecap) & 0xffu) << 16) | ((uint32_t(dec.reason) & 0xffu) << 24),
+                               curMhz,
+                               (uint32_t(dec.wantLevel) & 0xffu) | ((uint32_t(dcvs.cur) & 0xffu) << 8) |
+                                   (voted ? (1u << 16) : 0u) |
+                                   (__atomic_load_n(&gIfpcActive, __ATOMIC_RELAXED) ? (1u << 17) : 0u));
+                if (deadlineBoost && voted && dec.wantLevel > prevCur) {
+                    erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuDeadline, dlFence, wantMhz,
+                                   1u | ((uint32_t(prevCur) & 0xffu) << 8) |
+                                       ((uint32_t(dec.wantLevel) & 0xffu) << 16) | (busLvl << 24));
+                    prevDlBoost = true;
+                } else if (prevDlBoost && !deadlineBoost && voted) {
+                    erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuDeadline, dlFence, curMhz,
+                                   2u | ((uint32_t(prevCur) & 0xffu) << 8) |
+                                       ((uint32_t(dcvs.cur) & 0xffu) << 16));
+                    prevDlBoost = false;
+                }
+            }
+        } else if (MUYU_GPU_TRACE_ON() && (!prevCapsInit || tcap != prevTcap || pcap != prevPcap || ecap != prevEcap)) {
+            const uint32_t curMhz = dcvs.cur <= 11u ? muyu_gpu_dcvs::kGpuMHz[dcvs.cur] : 0u;
+            erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuCap,
+                           (uint32_t(tcap) & 0xffu) | ((uint32_t(pcap) & 0xffu) << 8) |
+                               ((uint32_t(ecap) & 0xffu) << 16) | ((uint32_t(dec.reason) & 0xffu) << 24),
+                           curMhz,
+                           (uint32_t(dec.wantLevel) & 0xffu) | ((uint32_t(dcvs.cur) & 0xffu) << 8) |
+                               (__atomic_load_n(&gIfpcActive, __ATOMIC_RELAXED) ? (1u << 17) : 0u));
+        }
+        if (MUYU_GPU_TRACE_ON()) {
+            const uint64_t permille = (busyNs * 1000ull) / ns;
+            const uint32_t curMhz = dcvs.cur <= 11u ? muyu_gpu_dcvs::kGpuMHz[dcvs.cur] : 0u;
+            erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuFreq, curMhz,
+                           permille > 1000ull ? 1000u : uint32_t(permille),
+                           (uint32_t(dcvs.cur) & 0xffu) | ((native_gpu_perf_vote[1] & 0xffu) << 8));
+            prevTcap = tcap; prevPcap = pcap; prevEcap = ecap; prevCapsInit = true;
         }
         if (winNs >= 10000000000ull) {
             const uint32_t busyPct = (uint32_t)(winBusy * 100 / winNs);
@@ -3007,6 +3064,12 @@ extern "C" uint32_t muyu_gpu_frame_events(void) {
 extern "C" void native_gpu_note_fence_deadline(uint32_t fence, uint64_t deadlineAbs, uint32_t flags) {
     const bool fenceOnly = (flags & kNativeGpuDeadlineFenceOnly) != 0u;
     if (!deadlineAbs || (fenceOnly && !fence)) return;
+    if (MUYU_GPU_TRACE_ON()) {
+        const uint64_t nowAbs = mach_absolute_time();
+        const uint64_t toDlUs = deadlineAbs > nowAbs ? gpuMachNs(deadlineAbs - nowAbs) / 1000ull : 0ull;
+        const uint32_t toDlSat = toDlUs > UINT32_MAX ? UINT32_MAX : uint32_t(toDlUs);
+        erhaiTraceSlow(&gMuyuGpuTrace, kErhaiTraceGpuDeadline, fence, toDlSat, 0u);
+    }
     if (!fenceOnly)
         __atomic_add_fetch(&gDeadlineEventCount, 1u, __ATOMIC_RELEASE);
     IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE);
