@@ -9,3 +9,4 @@
 0009-a735-bw-sysmem.patch
 0010-perf-objc-tune-ca-free-wakeup-lead.patch
 0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch
+0012-feat-air-cache-version-and-ro-first-lookup.patch
