@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline model only. No MMIO, PSCI calls, SDAM I/O or PianoPolicy hooks.
+// Offline model only. No MMIO, PSCI calls, SDAM I/O or Sm8750Policy hooks.
 #ifndef MUYU_SLEEP_H
 #define MUYU_SLEEP_H
 

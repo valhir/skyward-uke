@@ -2,11 +2,11 @@
 // Host unit tests for PianoInput on Xiaomi Pad 7 Pro (muyu, SM8635):
 //   - generated MuyuInputBoard.h constants & board mapping
 //   - SPMI Arbiter v7 mock (EE 0 selection, read-only guarantee, error/denied, timeout + 5 ms drain, non-v7 rejection)
-//   - host-side PianoSpmiLock acquisition, release, nesting, and multi-thread contention counting
+//   - host-side Sm8750SpmiLock acquisition, release, nesting, and multi-thread contention counting
 //   - decodeKeys (all 8 key combinations, active-high PON, active-low PMXR2230 GPIO6, unrelated bits ignored)
 //   - Debounce (20 ms per-key press/release, independent timers, held-at-start arming, per-PMIC fault release)
 //   - PollPlan & darkPeriod adaptive polling and display-off stretching
-//   - PowerKey state machine (pass-through, PianoPolicy taken/not-taken, 600 ms threshold, combo suppression, wake reset)
+//   - PowerKey state machine (pass-through, Sm8750Policy taken/not-taken, 600 ms threshold, combo suppression, wake reset)
 //   - HID 1.11 Consumer Control report descriptor parser (no Report ID, no Keyboard usage)
 #include "SpmiObserver.h"
 #include "Buttons.h"
@@ -77,7 +77,7 @@ struct Arb {
 };
 
 struct HostLockEnv {
-  PianoSpmiWords words = {};
+  Sm8750SpmiWords words = {};
   std::atomic<uint64_t> clockUs{100};
   std::atomic<unsigned> masks{0};
 
@@ -97,11 +97,11 @@ struct HostLockEnv {
   }
   static uint64_t nowUs(void *ctx) { return static_cast<HostLockEnv *>(ctx)->clockUs.fetch_add(1u, std::memory_order_relaxed); }
 
-  PianoSpmiLockOps ops = {this, mask, unmask, self, spin, nowUs};
+  Sm8750SpmiLockOps ops = {this, mask, unmask, self, spin, nowUs};
 
-  PianoSpmiLock makeLock(uint32_t tag)
+  Sm8750SpmiLock makeLock(uint32_t tag)
   {
-    PianoSpmiLock l = {};
+    Sm8750SpmiLock l = {};
     l.words = &words;
     l.tag = tag;
     l.bound_us = 20000u;
@@ -160,12 +160,12 @@ static void testSpmi()
 static void testSpmiLock()
 {
   HostLockEnv env;
-  PianoSpmiLock inputLock = env.makeLock(piano_spmi_tag_of("PianoInput"));
-  PianoSpmiLock peerLock = env.makeLock(piano_spmi_tag_of("PianoWifi"));
+  Sm8750SpmiLock inputLock = env.makeLock(sm8750_spmi_tag_of("PianoInput"));
+  Sm8750SpmiLock peerLock = env.makeLock(sm8750_spmi_tag_of("PianoWifi"));
   CHECK(inputLock.tag == 0x494e5055u);  // "INPU"
   CHECK(peerLock.tag == 0x57494649u);   // "WIFI"
 
-  piano_spmi_host_lock = &inputLock;
+  sm8750_spmi_host_lock = &inputLock;
 
   Arb m;
   m.regs[(0x013u << 8) | kRegRtStatus] = 0x80u;
@@ -180,10 +180,10 @@ static void testSpmiLock()
   m.failStatus = 0u;
 
   {
-    pianospmi::Hold outer(&inputLock);
+    sm8750spmi::Hold outer(&inputLock);
     CHECK(outer.held() && env.words.owner == inputLock.tag && env.words.depth == 1u);
     {
-      pianospmi::Hold inner(&inputLock);
+      sm8750spmi::Hold inner(&inputLock);
       CHECK(inner.held() && env.words.depth == 2u && inputLock.nested == 1u);
     }
     CHECK(env.words.depth == 1u && env.words.owner == inputLock.tag);
@@ -194,7 +194,7 @@ static void testSpmiLock()
   std::atomic<bool> peerHolding{false};
   std::atomic<bool> releasePeer{false};
   std::thread peer([&] {
-    pianospmi::Hold hold(&peerLock);
+    sm8750spmi::Hold hold(&peerLock);
     peerHolding.store(true, std::memory_order_release);
     while (!releasePeer.load(std::memory_order_acquire)) {
       std::this_thread::yield();
@@ -218,7 +218,7 @@ static void testSpmiLock()
   CHECK(env.words.last_waiter == inputLock.tag && env.words.last_holder == peerLock.tag);
   CHECK(env.words.owner == 0u && inputLock.lost == 0u && inputLock.unbalanced == 0u);
 
-  piano_spmi_host_lock = nullptr;
+  sm8750_spmi_host_lock = nullptr;
 }
 
 static void testDecode()
@@ -445,7 +445,7 @@ struct KeyRun {
 
 static void testPowerKey()
 {
-  {  // no PianoPolicy: immediate pass-through
+  {  // no Sm8750Policy: immediate pass-through
     KeyRun r;
     r.policyThere = false;
     r.press(1000u, 300u, 3000u);
@@ -454,7 +454,7 @@ static void testPowerKey()
     CHECK(r.reports[0].first >= 1000u + kDebounceMs && r.reports[0].first <= 1000u + kDebounceMs + kPollMs);
     CHECK(r.reports[1].first >= 1300u + kDebounceMs && r.reports[1].first <= 1300u + kDebounceMs + kPollMs);
   }
-  {  // PianoPolicy takes short press
+  {  // Sm8750Policy takes short press
     KeyRun r;
     r.press(1000u, 300u, 3000u);
     CHECK(r.reports.empty());
@@ -462,7 +462,7 @@ static void testPowerKey()
     CHECK(r.asks[0].at >= 1300u + kDebounceMs && r.asks[0].at <= 1300u + kDebounceMs + kPollMs);
     CHECK(r.k.shortPresses() == 1u && r.k.longPresses() == 0u && !r.k.reported());
   }
-  {  // PianoPolicy declines short press -> pulse to macOS
+  {  // Sm8750Policy declines short press -> pulse to macOS
     KeyRun r;
     r.policyTakes = false;
     r.press(1000u, 200u, 3000u);

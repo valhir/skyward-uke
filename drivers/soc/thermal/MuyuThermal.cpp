@@ -13,7 +13,7 @@
 #include <string.h>
 #include "MuyuRpmhCmdDb.h"
 #include "Governor.h"
-#include <PianoDisplayFollow.h>
+#include <Sm8750DisplayFollow.h>
 #include <kern/cpu_number.h>
 #include <sys/errno.h>
 #include <sys/reboot.h>
@@ -917,7 +917,7 @@ static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_
     m.observe(now, requested, live, busy);
 }
 
-static pianodisplay::Follow gDisplay;
+static sm8750display::Follow gDisplay;
 static uint32_t gBlanked = 2, gGeneration, gParked;
 static uint64_t gLastFrameMs;
 
@@ -1089,10 +1089,12 @@ static void governorThread(void *context, wait_result_t)
     uint64_t selfTicks[8] = {};
     CoreActivityDelta actDelta{};
     IOService *gpu = nullptr;
-    auto *policy = copyService("PianoPolicy");
+    auto *policy = copyService("Sm8750Policy");
     if (policy) {
         uint32_t unset = 2;
-        __atomic_compare_exchange_n(&gBlanked, &unset, uint32_t(property(policy, "piano-policy-blanked") == 1),
+        int blanked = property(policy, "sm8750-policy-blanked");
+        if (blanked < 0) blanked = property(policy, "piano-policy-blanked");
+        __atomic_compare_exchange_n(&gBlanked, &unset, uint32_t(blanked == 1),
                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         policy->release();
     }

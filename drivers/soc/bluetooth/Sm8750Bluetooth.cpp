@@ -21,7 +21,7 @@
 //               HCI_Reset again, Read Local Version. The controller then idles; no host stack yet.
 // Levels are cumulative; the first failure leaves everything safe (BtBringup.h safeOff: the engine stopped, the pins inputs with
 // pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put). Below sm8750-bt=2 the radio is never powered. From level
-// 2 the driver joins the power tree (package/include/PianoPowerContract.h): system sleep takes the radio down the same way and the
+// 2 the driver joins the power tree (package/include/Sm8750PowerContract.h): system sleep takes the radio down the same way and the
 // wake brings it back to the same level.
 // Other arguments: sm8750-bt-delay=S (default 5 s when piano-wifi>=2, 2 s otherwise at level>=2), sm8750-bt-se=0, sm8750-bt-smmu=0,
 // sm8750-bt-hwcg=1, sm8750-bt-spmi=0|1 (levels 2 and up read BT_EN regardless), sm8750-bt-baud=B (default 3200000),
@@ -41,7 +41,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #define PIANO_WCN_RAILS_KERNEL
 #include <PianoWcnRails.h>
 #include "BtBringup.h"
@@ -58,7 +58,7 @@
 #include "SpmiObserver.h"
 
 using namespace sm8750bt;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -277,12 +277,12 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   wr32(windowBase(w) + offset, value);
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
-pianopower::Arbiter gArbiter;
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+sm8750power::Arbiter gArbiter;
 
 bool mapSpmi()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
     return false;
@@ -604,7 +604,7 @@ int wcnVrm(void *, const char *resource, const PianoWcnVrmCmd *cmds, unsigned co
 
 int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -619,7 +619,7 @@ int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mo
 
 int wcnPmicType(void *, uint16_t ppid, uint8_t *type)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapSpmi()) return -19;
   const Apid found = spmiFindApid(gIo, gArbiter, ppid);
   if (found.apid < 0) return -19;
@@ -941,7 +941,7 @@ bool Sm8750Bluetooth::start(IOService *provider)
     stage(-1, "no lock");
     return true;
   }
-  if (gArgs.level >= 2) fJoined = pianopower::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
+  if (gArgs.level >= 2) fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
   fThreadRunning = true;
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Bluetooth::thread, this, &t) != KERN_SUCCESS) {
@@ -1503,9 +1503,9 @@ void Sm8750Bluetooth::survey()
   stage(6, "the survey is done");
   note("level 1: %llu MMIO loads, 0 MMIO stores; %u SPMI observer reads; %u pages mapped, %u map failures", (unsigned long long)gLoads,
        gSpmiReads, gPageCount, gMapFailures);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
+  {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
     char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
+    sm8750spmi::format(lockLine, sizeof lockLine);
     note("%s", lockLine);
   }
   unmapAll();
@@ -1748,15 +1748,15 @@ void Sm8750Bluetooth::quiesce(const char *why)
 
 IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
 {
-  if (!fLock || gArgs.level < 2) return pianopower::kAckNow;
-  if (state == pianopower::kOff) {
+  if (!fLock || gArgs.level < 2) return sm8750power::kAckNow;
+  if (state == sm8750power::kOff) {
     __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
     IOLockLock(fLock);
     while (fHardwareBusy) IOLockSleep(fLock, &fHardwareBusy, THREAD_UNINT);
     if (fSuspended) {
       __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
       IOLockUnlock(fLock);
-      return pianopower::kAckNow;
+      return sm8750power::kAckNow;
     }
     if (sleepMode(fTransport && !fBootError, gB.up, gB.power.high, gB.power.railsHeld, gB.port.baud) == SleepMode::kParkUart) {
       fUartIrq.mask(true);
@@ -1769,12 +1769,12 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
         IOLockUnlock(fLock);
         note("system sleep: UART parked at %u baud (BT_EN high, rails %#x kept, %zu RX bytes buffered)", gB.port.baud,
              piano_wcn_load(&piano_wcn_rails_state), buffered);
-        return pianopower::kAckNow;
+        return sm8750power::kAckNow;
       }
     }
     IOLockUnlock(fLock);
     quiesce("system sleep");
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
   IOLockLock(fLock);
   if (fSuspended) {
@@ -1793,12 +1793,12 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
         IOLockUnlock(fLock);
         note("system wake: UART restored at %u baud (IOS %08x, BT_EN high, rails %#x)", baud, ios,
              piano_wcn_load(&piano_wcn_rails_state));
-        return pianopower::kAckNow;
+        return sm8750power::kAckNow;
       }
       tearDownRadio(EIO);
       IOLockUnlock(fLock);
       note("system wake: UART resume FAILED (%d: %s); radio off", rc, bringupErrorName(rc));
-      return pianopower::kAckNow;
+      return sm8750power::kAckNow;
     }
     fWant = true;
     fBootError = EAGAIN;
@@ -1807,7 +1807,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
     note("wake: the ladder climbs again to level %u", gArgs.level > 4 ? 4 : gArgs.level);
   }
   IOLockUnlock(fLock);
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }
 
 void Sm8750Bluetooth::systemWillShutdown(IOOptionBits specifier)

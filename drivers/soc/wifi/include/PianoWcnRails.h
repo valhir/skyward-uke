@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The WCN7860 PMU's six rails, shared by the chip's two radios, and the lock that orders their power changes: one helper that both
+// The WCN7850 PMU's six rails, shared by the chip's two radios, and the lock that orders their power changes: one helper that both
 // PianoWifi (WLAN_EN, PCIe0) and PianoBluetooth (BT_EN, the UART) run, so that neither radio's driver withdraws a rail the other
 // still needs and a Bluetooth-only boot has rails at all. docs/drivers/bluetooth.md §7.1 is the reference (and §7.2 the change
 // PianoWifi makes to use it); this header is its code side. Include it as <PianoWcnRails.h> (tooling/k27/build-native-kext.py puts

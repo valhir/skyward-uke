@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The kernel side of <PianoFirmware.h>: the three sources (built in, the boot's addon, the ESP through NativeUfs) over the portable
+// The kernel side of <Sm8750Firmware.h>: the three sources (built in, the boot's addon, the ESP through NativeUfs) over the portable
 // PianoFirmwareCore.c / PianoFirmwareZlib.c. Compiled into each kext that uses it (with one FatVolume.c), so no kext depends on
 // another for it; the only imports are NativeUfs's partition reader (the kext links after NativeUfs, as every user of the ESP does)
 // and the kernel's (IOMallocData, libkern's SHA-256 and zlib, the device tree, ml_static_ptovirt).
@@ -14,7 +14,7 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoFirmware.h>
+#include <Sm8750Firmware.h>
 #include "PianoFirmwareCore.h"
 #ifdef MUYU_VIDEO_RAM_ADDON
 #include "PianoVideoRamAddon.h"
@@ -96,7 +96,7 @@ bool bootAddon(const uint8_t **data, uint64_t *bytes)
     memcpy(&length, static_cast<const uint8_t *>(range->getBytesNoCopy()) + 8, 8);
   }
   map->release();
-  if (!length || length > PIANO_FW_ADDON_MAX_BYTES || physical < gPhysBase || length > gPhysSize || physical - gPhysBase > gPhysSize - length)
+  if (!length || length > SM8750_FW_ADDON_MAX_BYTES || physical < gPhysBase || length > gPhysSize || physical - gPhysBase > gPhysSize - length)
     return false;
   *data = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(physical));
   *bytes = length;
@@ -104,7 +104,7 @@ bool bootAddon(const uint8_t **data, uint64_t *bytes)
 #endif
 }
 
-int fromEsp(const PianoFirmwarePin *pin, uint32_t waitS, const PianoFwOps *ops, uint8_t **data)
+int fromEsp(const Sm8750FirmwarePin *pin, uint32_t waitS, const Sm8750FwOps *ops, uint8_t **data)
 {
   uint32_t lun = 0;
   uint64_t first = 0, blocks = 0;
@@ -117,24 +117,24 @@ int fromEsp(const PianoFirmwarePin *pin, uint32_t waitS, const PianoFwOps *ops, 
       }
     }
     if (found) break;
-    if (waited >= waitS) return PIANO_FW_NO_ESP;
+    if (waited >= waitS) return SM8750_FW_NO_ESP;
     IOSleep(1000);
   }
   Partition *part = IOMallocType(Partition);
   FatVolume *volume = IOMallocType(FatVolume);
-  int rc = PIANO_FW_NO_MEMORY;
+  int rc = SM8750_FW_NO_MEMORY;
   if (part && volume) {
     part->lun = lun;
     part->first = first;
     part->cached = ~0ull;
-    rc = fat_mount(volume, blocks * 4096, partitionRead, part) ? PIANO_FW_NO_ESP : pfw_from_fat(volume, pin, ops, data);
+    rc = fat_mount(volume, blocks * 4096, partitionRead, part) ? SM8750_FW_NO_ESP : pfw_from_fat(volume, pin, ops, data);
   }
   if (part) IOFreeType(part, Partition);
   if (volume) IOFreeType(volume, FatVolume);
   return rc;
 }
 
-__attribute__((format(printf, 2, 3))) void trail(PianoFirmware *out, const char *format, ...)
+__attribute__((format(printf, 2, 3))) void trail(Sm8750Firmware *out, const char *format, ...)
 {
   const size_t used = strnlen(out->trail, sizeof out->trail);
   if (used + 1 >= sizeof out->trail) return;
@@ -146,25 +146,25 @@ __attribute__((format(printf, 2, 3))) void trail(PianoFirmware *out, const char 
 
 }   // namespace
 
-extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedded, uint64_t embeddedSize, uint32_t waitS, PianoFirmware *out)
+extern "C" int sm8750_fw_load(const Sm8750FirmwarePin *pin, const uint8_t *embedded, uint64_t embeddedSize, uint32_t waitS, Sm8750Firmware *out)
 {
   bzero(out, sizeof *out);
   if (!pfw_pin_ok(pin)) {
-    IOLog("PianoFirmware: a malformed pin\n");
-    return PIANO_FW_BAD_PIN;
+    IOLog("Sm8750Firmware: a malformed pin\n");
+    return SM8750_FW_BAD_PIN;
   }
   uint32_t sources = kFromEmbedded | kFromAddon | kFromEsp;
   PE_parse_boot_argn("piano-fw-sources", &sources, sizeof sources);
-  PianoFwOps ops = {nullptr, opAlloc, opRelease, opSha256, pfw_zlib_inflate};
+  Sm8750FwOps ops = {nullptr, opAlloc, opRelease, opSha256, pfw_zlib_inflate};
   ops.context = &ops;   // pfw_zlib_inflate allocates through the ops
-  int last = PIANO_FW_NOT_FOUND;
-  auto keep = [&last](int rc) {if (rc != PIANO_FW_NOT_FOUND || last == PIANO_FW_NOT_FOUND) last = rc;};
+  int last = SM8750_FW_NOT_FOUND;
+  auto keep = [&last](int rc) {if (rc != SM8750_FW_NOT_FOUND || last == SM8750_FW_NOT_FOUND) last = rc;};
   if (embeddedSize && (sources & kFromEmbedded)) {
     const int rc = pfw_check(pin, embedded, embeddedSize, &ops);
-    trail(out, "built in: %s", piano_fw_error(rc));
+    trail(out, "built in: %s", sm8750_fw_error(rc));
     if (!rc) {
       out->data = embedded;
-      out->source = PIANO_FW_FROM_EMBEDDED;
+      out->source = SM8750_FW_FROM_EMBEDDED;
     }
     keep(rc);
   }
@@ -172,36 +172,36 @@ extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedde
     const uint8_t *addon = nullptr;
     uint64_t bytes = 0;
     uint8_t *data = nullptr;
-    const int rc = bootAddon(&addon, &bytes) ? pfw_from_addon(addon, bytes, pin, &ops, &data) : PIANO_FW_NOT_FOUND;
-    trail(out, "%saddon: %s", out->trail[0] ? "; " : "", addon ? piano_fw_error(rc) : "none in this boot");
+    const int rc = bootAddon(&addon, &bytes) ? pfw_from_addon(addon, bytes, pin, &ops, &data) : SM8750_FW_NOT_FOUND;
+    trail(out, "%saddon: %s", out->trail[0] ? "; " : "", addon ? sm8750_fw_error(rc) : "none in this boot");
     if (!rc) {
       out->data = data;
       out->owned = 1;
-      out->source = PIANO_FW_FROM_ADDON;
+      out->source = SM8750_FW_FROM_ADDON;
     }
     keep(rc);
   }
   if (!out->data && (sources & kFromEsp)) {
     uint8_t *data = nullptr;
     const int rc = fromEsp(pin, waitS, &ops, &data);
-    trail(out, "%sesp: %s", out->trail[0] ? "; " : "", piano_fw_error(rc));
+    trail(out, "%sesp: %s", out->trail[0] ? "; " : "", sm8750_fw_error(rc));
     if (!rc) {
       out->data = data;
       out->owned = 1;
-      out->source = PIANO_FW_FROM_ESP;
+      out->source = SM8750_FW_FROM_ESP;
     }
     keep(rc);
   }
   if (out->data) {
     out->size = pin->size;
-    last = PIANO_FW_OK;
+    last = SM8750_FW_OK;
   }
-  IOLog("PianoFirmware: %s/%.*s: %s, %u bytes (%s)\n", PIANO_FW_DIR, int(PIANO_FW_PATH_BYTES), pin->path,
-        out->data ? piano_fw_source(out->source) : piano_fw_error(last), out->size, out->trail[0] ? out->trail : "no source tried");
+  IOLog("Sm8750Firmware: %s/%.*s: %s, %u bytes (%s)\n", SM8750_FW_DIR, int(SM8750_FW_PATH_BYTES), pin->path,
+        out->data ? sm8750_fw_source(out->source) : sm8750_fw_error(last), out->size, out->trail[0] ? out->trail : "no source tried");
   return last;
 }
 
-extern "C" void piano_fw_release(PianoFirmware *fw)
+extern "C" void sm8750_fw_release(Sm8750Firmware *fw)
 {
   if (!fw) return;
   if (fw->owned && fw->data) IOFreeData(const_cast<uint8_t *>(fw->data), fw->size);

@@ -19,7 +19,7 @@ extern "C" {
 #define QCOM_QRTR_HEADER 32u
 #define QCOM_QRTR_PORT_CTRL 0xfffffffeu
 #define QCOM_QRTR_NODE_BROADCAST 0xffffffffu
-#define QCOM_QRTR_MAX_LOCAL 12u    /* UniXNU-piano: PianoPower's two ports and the eight client ports (PianoAdspContract.h) */
+#define QCOM_QRTR_MAX_LOCAL 12u    /* UniXNU-piano: PianoPower's two ports and the eight client ports (Sm8750AdspContract.h) */
 #define QCOM_QRTR_MAX_REMOTE 64u
 #define QCOM_QRTR_MAX_DATA 1024u
 #define QCOM_QRTR_MAX_RESUME_OWED 16u   /* one data packet's payload we send */

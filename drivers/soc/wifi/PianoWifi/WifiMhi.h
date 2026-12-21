@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 4: the firmware into the WCN7860 over MHI, as a portable state machine the owner steps (host tests:
+// PianoWifi level 4: the firmware into the WCN7850 over MHI, as a portable state machine the owner steps (host tests:
 // tests/wifi_host.cpp). Design re-expressed from UniXNU-sheng `package/MhiBoot.c/h` and PaganiWifi `MhiBoot.c`, `WifiMhiLoad.c`
 // (both BSD-2-Clause-Patent; UPSTREAM records which), in this namespace and with piano's facts from WifiHw.h; the registers and
 // their bits are hardware facts (mainline's MHI host is read for behaviour only, never copied).

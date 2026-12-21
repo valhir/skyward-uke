@@ -297,7 +297,7 @@ inline bool gdscWaitOff(const Hw &hw, uint32_t gdsc)
   return false;
 }
 
-// Power down the SM8750 PCIe0 root complex and QMP PHY after WLAN_EN=0, PERST#=0, and SN4 withdrawal,
+// Power down the SM8635 PCIe0 root complex and QMP PHY after WLAN_EN=0, PERST#=0, and SN4 withdrawal,
 // following Linux drivers/pci/controller/dwc/pcie-qcom.c (qcom_pcie_deinit_2_7_0) and gcc-sm8750.c.
 // Only this driver's PCIe0 vote bits (kGccVote8/kGccVote0) and collapse bits (kGccCollapse) are modified;
 // GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (PCIE_RSCC) is never touched.

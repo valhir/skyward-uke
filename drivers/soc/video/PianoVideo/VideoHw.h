@@ -87,8 +87,8 @@ constexpr uint32_t kAonNocCoreSwReset = 0xe0018, kAonNocCoreClkCtl = 0xe0020, kA
 // entry (iris_platform_vpu3x.c, one for VPU 3.x) the SCM call MP_VIDEO_VAR (service 0x0c, command 0x08: SMC 0x42000c08, the SiP
 // owner and the SMC64 yielding convention of Sm8750Scm's other calls) with the content-protection ranges below; suspend/resume is
 // SET_REMOTE_STATE (service 1, command 0x0a) with (0|1, 0); unload is PAS shutdown(9).
-// Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/PianoScmLock.h,
-// docs/scm-lock.md, tag PianoScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
+// Every one of these calls (from level 3; level 1 makes none) holds the kernel-wide secure-call lock (package/include/Sm8750ScmLock.h,
+// docs/scm-lock.md, tag Sm8750ScmTagVideo): around each request through the Sm8750Scm ops, and once from init_image through
 // auth_and_reset and MP_VIDEO_VAR. PianoVideo.json names PianoA830 (the word's owner) as a library from then on.
 constexpr uint32_t kPasId = 9;
 // PAS 1/36 are PianoPower's ADSP images and PAS 13 is PianoA830's GPU ZAP.

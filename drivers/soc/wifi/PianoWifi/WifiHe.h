@@ -119,7 +119,7 @@ inline uint32_t wmiHeWideNss(uint32_t nssRatio, uint32_t chains)
   switch (ratio) {
   case 0: return chains >> 1;      // WMI_NSS_RATIO_1BY2_NSS
   case 2: return chains;           // WMI_NSS_RATIO_1_NSS
-  default: return 0;               // 3/4 and 2x are not supported on WCN7860 160 MHz
+  default: return 0;               // 3/4 and 2x are not supported on WCN7850 160 MHz
   }
 }
 

@@ -145,9 +145,9 @@ KEXT_SPECS: dict[str, KextSpec] = {
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
         match_prefixes=("drivers/board/muyu/backlight/",),
     ),
-    "PianoPolicy": KextSpec(
-        name="PianoPolicy",
-        sources=("drivers/common/policy/PianoPolicy.cpp",),
+    "Sm8750Policy": KextSpec(
+        name="Sm8750Policy",
+        sources=("drivers/common/policy/Sm8750Policy.cpp",),
         includes=("project:drivers/common/policy", "out:include"),
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
         match_prefixes=("drivers/common/policy/",),
@@ -857,7 +857,7 @@ def _container_worker(plan_arg: str) -> int:
                 command += ["-I", str(inc)]
             command += [
                 "-I", str(project / "drivers/common/include"),
-                f'-DPIANO_KEXT_NAME="{tag_name}"',
+                f'-DSM8750_KEXT_NAME="{tag_name}"',
             ]
             for define in spec.defines:
                 command += ["-U", define[2:]] if define.startswith("U:") else ["-D", define]

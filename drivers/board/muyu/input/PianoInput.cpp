@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoInput: native physical button HID driver for Xiaomi Pad 7 Pro (muyu, SM8635 cliffs) on macOS 27.3.
 // Reads PMK8550 PON (KPDPWR = power, RESIN = vol-) and PMXR2230@1 GPIO6 (vol+) via read-only SPMI observer
-// channels under the shared PianoSpmi bus lock, and publishes a pure 3-key Consumer Control IOHIDDevice
+// channels under the shared Sm8750Spmi bus lock, and publishes a pure 3-key Consumer Control IOHIDDevice
 // (Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA) matched by in-kernel IOHIDEventDriver.
 //
 // Boot arguments (default: piano-input=1 enabled; set piano-input=0 to disable):
@@ -25,8 +25,8 @@
 #include <IOKit/hidevent/IOHIDEventService.h>
 #pragma clang diagnostic pop
 #include <LogLine.h>
-#include <PianoDisplayFollow.h>
-#include <PianoPowerContract.h>
+#include <Sm8750DisplayFollow.h>
+#include <Sm8750PowerContract.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSIterator.h>
@@ -55,7 +55,7 @@ struct Args {
   uint32_t dark;
 };
 Args gArgs;
-pianodisplay::Follow gDisplay;
+sm8750display::Follow gDisplay;
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -291,9 +291,9 @@ bool PianoInput::start(IOService *provider)
   stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
   setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
   note("power key: %s; system sleep: the poll thread parks while suspended (power tree joined: %#x)",
-       gArgs.mask & kKeyPower ? "pass-through when acting PianoPolicy absent (else held up to 600 ms)"
-                              : "masked (piano-input-mask): neither macOS nor PianoPolicy gets it",
-       pianopower::join(this));
+       gArgs.mask & kKeyPower ? "pass-through when acting Sm8750Policy absent (else held up to 600 ms)"
+                              : "masked (piano-input-mask): neither macOS nor Sm8750Policy gets it",
+       sm8750power::join(this));
   return true;
 }
 
@@ -560,18 +560,20 @@ IOService *PianoInput::policy()
     fPolicyActive = false;
   }
   if (!fPolicy) {
-    OSDictionary *match = IOService::serviceMatching("PianoPolicy");
+    OSDictionary *match = IOService::serviceMatching("Sm8750Policy");
     fPolicy = match ? IOService::copyMatchingService(match) : nullptr;
     OSSafeReleaseNULL(match);
     if (fPolicy) {
-      OSObject *lvlObj = fPolicy->copyProperty("piano-policy");
-      OSObject *pkObj = fPolicy->copyProperty("piano-policy-powerkey");
+      OSObject *lvlObj = fPolicy->copyProperty("sm8750-policy");
+      if (!lvlObj) lvlObj = fPolicy->copyProperty("piano-policy");
+      OSObject *pkObj = fPolicy->copyProperty("sm8750-policy-powerkey");
+      if (!pkObj) pkObj = fPolicy->copyProperty("piano-policy-powerkey");
       const uint32_t lvl = OSDynamicCast(OSNumber, lvlObj) ? static_cast<OSNumber *>(lvlObj)->unsigned32BitValue() : 0u;
       const uint32_t pk = OSDynamicCast(OSNumber, pkObj) ? static_cast<OSNumber *>(pkObj)->unsigned32BitValue() : 0u;
       OSSafeReleaseNULL(lvlObj);
       OSSafeReleaseNULL(pkObj);
       fPolicyActive = (lvl >= 2u && pk != 0u);
-      note("power key: PianoPolicy found (%s): %s", fPolicyActive ? "acting" : "passive",
+      note("power key: Sm8750Policy found (%s): %s", fPolicyActive ? "acting" : "passive",
            fPolicyActive ? "presses under 600 ms are asked of it on release" : "power key passed directly to macOS");
     }
   }
@@ -581,12 +583,12 @@ IOService *PianoInput::policy()
 void PianoInput::askPolicy(uint32_t heldMs, uint8_t report)
 {
   const IOReturn r =
-      fPolicy ? fPolicy->callPlatformFunction("piano-policy-power-key", false, reinterpret_cast<void *>(uintptr_t(heldMs)),
+      fPolicy ? fPolicy->callPlatformFunction("sm8750-policy-power-key", false, reinterpret_cast<void *>(uintptr_t(heldMs)),
                                               nullptr, nullptr, nullptr)
               : kIOReturnUnsupported;
   if (r == kIOReturnSuccess) {
     ++fPolicyTaken;
-    note("power key: short press %u ms: PianoPolicy took it", heldMs);
+    note("power key: short press %u ms: Sm8750Policy took it", heldMs);
     return;
   }
   ++fPolicyPassed;
@@ -613,13 +615,13 @@ bool PianoInput::park()
 
 IOReturn PianoInput::setPowerState(unsigned long state, IOService *)
 {
-  if (!fLock) return pianopower::kAckNow;
+  if (!fLock) return sm8750power::kAckNow;
   IOLockLock(fLock);
   if (!fRunning || fStopping) {
     IOLockUnlock(fLock);
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
-  if (state == pianopower::kOff) {
+  if (state == sm8750power::kOff) {
     IOLockWakeup(fLock, &fStopping, false);
     __atomic_store_n(&fSleepWanted, true, __ATOMIC_RELEASE);
     uint64_t deadline = 0;
@@ -628,16 +630,16 @@ IOReturn PianoInput::setPowerState(unsigned long state, IOService *)
     }
     const bool parked = fParked;
     IOLockUnlock(fLock);
-    note("sleep %u: %s; power key presses %u short (PianoPolicy took %u, macOS %u), %u long", ++fSleeps,
+    note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
          parked ? "the poll thread is parked (the kernel reads the power key while suspended)"
                 : "the poll thread did not park within 500 ms (it parks at its next sample)",
          fPower.shortPresses(), fPolicyTaken, fPolicyPassed, fPower.longPresses());
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
   IOLockWakeup(fLock, &fSleepWanted, false);
   IOLockUnlock(fLock);
-  return pianopower::kAckNow;
+  return sm8750power::kAckNow;
 }
 
 void PianoInput::send(uint8_t keys)
@@ -659,9 +661,9 @@ void PianoInput::describe(uint64_t seconds)
        "keys %02x, PON [10] %02x, GPIO6 [10] %02x",
        seconds, fSamples, fReadErrors, fEdges, fReports, fDown, fPon, fGpio);
   char lockLine[300];
-  pianospmi::format(lockLine, sizeof(lockLine), PianoSpmiLineOurs);
+  sm8750spmi::format(lockLine, sizeof(lockLine), Sm8750SpmiLineOurs);
   note("%s", lockLine);
-  pianospmi::format(lockLine, sizeof(lockLine), PianoSpmiLineAll);
+  sm8750spmi::format(lockLine, sizeof(lockLine), Sm8750SpmiLineAll);
   note("%s", lockLine);
   OSIterator *interfaces = fButtons->getChildIterator(gIOServicePlane);
   while (OSObject *object = interfaces ? interfaces->getNextObject() : nullptr) {

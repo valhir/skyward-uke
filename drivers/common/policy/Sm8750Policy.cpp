@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoPolicy: short-press Power key coordinator for Xiaomi Pad 7 Pro (muyu) on macOS 27.3.
-// Connects PianoInput ("piano-policy-power-key"), NativeGopDisplay (piano-display-power via PianoDisplayFollow),
+// Sm8750Policy: short-press Power key coordinator for Xiaomi Pad 7 Pro (muyu) on macOS 27.3.
+// Connects PianoInput ("sm8750-policy-power-key" / alias "piano-policy-power-key"), NativeGopDisplay (piano-display-power via Sm8750DisplayFollow),
 // MuyuBacklight ("ErhaiBacklight" / "ErhaiBacklightBlank"), MuyuTouch ("MuyuTouchHID" / "MuyuTouchBlank"),
 // IOPMPowerSource, and IOPMrootDomain without link dependencies on any other kext.
 //
@@ -17,7 +17,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <LogLine.h>
-#include <PianoDisplayFollow.h>
+#include <Sm8750DisplayFollow.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
@@ -29,14 +29,14 @@
 #include <sys/sysctl.h>
 #include "Policy.h"
 
-using namespace pianopolicy;
+using namespace sm8750policy;
 
 static_assert(kErrPerm == EPERM && kErrNoEnt == ENOENT, "Policy.h errno values");
 static_assert(kSleepNow == kIOPMSleepNow, "Policy.h IOPM sleep message value");
 
 extern "C" {
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
-volatile int32_t piano_policy_stage = 0;
+volatile int32_t sm8750_policy_stage = 0;
 }
 
 namespace {
@@ -50,21 +50,22 @@ struct Args {
 };
 Args gArgs;
 
-uint32_t bootArg(const char *name, uint32_t fallback)
+uint32_t bootArg(const char *name, const char *alias, uint32_t fallback)
 {
   uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof(v))) v = fallback;
-  return v;
+  if (PE_parse_boot_argn(name, &v, sizeof(v))) return v;
+  if (alias && PE_parse_boot_argn(alias, &v, sizeof(v))) return v;
+  return fallback;
 }
 
 void readArgs()
 {
-  const uint32_t rawLevel = bootArg("piano-policy", 2u);
+  const uint32_t rawLevel = bootArg("sm8750-policy", "piano-policy", 2u);
   gArgs.level = rawLevel > 2u ? 2u : rawLevel;
-  gArgs.powerKey = bootArg("piano-policy-powerkey", 1u) != 0u ? 1u : 0u;
-  gArgs.blankOnNoSleep = bootArg("piano-policy-blank", 1u) != 0u ? 1u : 0u;
-  gArgs.sleep = bootArg("piano-sleep", 0u);
-  gArgs.sleepWake = bootArg("piano-sleep-wake", kWakePowerKey);
+  gArgs.powerKey = bootArg("sm8750-policy-powerkey", "piano-policy-powerkey", 1u) != 0u ? 1u : 0u;
+  gArgs.blankOnNoSleep = bootArg("sm8750-policy-blank", "piano-policy-blank", 1u) != 0u ? 1u : 0u;
+  gArgs.sleep = bootArg("sm8750-sleep", "piano-sleep", 0u);
+  gArgs.sleepWake = bootArg("sm8750-sleep-wake", "piano-sleep-wake", kWakePowerKey);
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -72,7 +73,7 @@ void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("PianoPolicy: ", fmt, ap);
+  erhai_log::vlogf("Sm8750Policy: ", fmt, ap);
   va_end(ap);
 }
 
@@ -101,6 +102,7 @@ int numberProperty(IOService *s, const char *key)
 IOLock *gStatusLock = nullptr;
 char gStatus[512] = "starting\n";
 struct sysctl_oid gOidStatus;
+struct sysctl_oid gOidStatusAlias;
 
 int sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -136,8 +138,8 @@ void fillOid(struct sysctl_oid &o, const char *name, int kind,
 
 }  // namespace
 
-class PianoPolicy : public IOService {
-  OSDeclareDefaultStructors(PianoPolicy)
+class Sm8750Policy : public IOService {
+  OSDeclareDefaultStructors(Sm8750Policy)
 
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
@@ -161,7 +163,7 @@ class PianoPolicy : public IOService {
 
   Config fConfig{};
   Engine fEngine{Config()};
-  pianodisplay::Follow fDisplay;
+  sm8750display::Follow fDisplay;
   thread_call_t fRefreshCall = nullptr;
   IONotifier *fPowerMatch = nullptr;
   IONotifier *fPowerInterest = nullptr;
@@ -179,34 +181,34 @@ class PianoPolicy : public IOService {
   uint32_t fDisplayChanges = 0u;
 };
 
-OSDefineMetaClassAndStructors(PianoPolicy, IOService)
+OSDefineMetaClassAndStructors(Sm8750Policy, IOService)
 
-IOService *PianoPolicy::probe(IOService *provider, SInt32 *score)
+IOService *Sm8750Policy::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
-void PianoPolicy::onDisplayChange(void *ctx, int)
+void Sm8750Policy::onDisplayChange(void *ctx, int)
 {
-  auto *self = static_cast<PianoPolicy *>(ctx);
+  auto *self = static_cast<Sm8750Policy *>(ctx);
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return;
   __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
   __atomic_add_fetch(&self->fDisplayChanges, 1u, __ATOMIC_ACQ_REL);
   if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
 }
 
-void PianoPolicy::refreshCall(thread_call_param_t self, thread_call_param_t)
+void Sm8750Policy::refreshCall(thread_call_param_t self, thread_call_param_t)
 {
-  auto *p = static_cast<PianoPolicy *>(self);
+  auto *p = static_cast<Sm8750Policy *>(self);
   if (__atomic_load_n(&p->fStopped, __ATOMIC_ACQUIRE) != 0u) return;
   p->refreshState();
 }
 
-bool PianoPolicy::powerPublished(void *target, void *, IOService *service, IONotifier *)
+bool Sm8750Policy::powerPublished(void *target, void *, IOService *service, IONotifier *)
 {
-  auto *self = static_cast<PianoPolicy *>(target);
+  auto *self = static_cast<Sm8750Policy *>(target);
   if (!service || !gStatusLock) return true;
   IOLockLock(gStatusLock);
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u ||
@@ -216,7 +218,7 @@ bool PianoPolicy::powerPublished(void *target, void *, IOService *service, IONot
   }
   service->retain();
   __atomic_store_n(&self->fPowerSource, service, __ATOMIC_RELEASE);
-  self->fPowerInterest = service->registerInterest(gIOGeneralInterest, &PianoPolicy::powerInterest, self, nullptr);
+  self->fPowerInterest = service->registerInterest(gIOGeneralInterest, &Sm8750Policy::powerInterest, self, nullptr);
   IOLockUnlock(gStatusLock);
   note("watching %s (power source)", service->getMetaClass()->getClassName());
   if (self->fRefreshCall && __atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) == 0u)
@@ -224,9 +226,9 @@ bool PianoPolicy::powerPublished(void *target, void *, IOService *service, IONot
   return true;
 }
 
-IOReturn PianoPolicy::powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+IOReturn Sm8750Policy::powerInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
-  auto *self = static_cast<PianoPolicy *>(target);
+  auto *self = static_cast<Sm8750Policy *>(target);
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
   if (type == kIOPMMessageBatteryStatusHasChanged) {
     if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
@@ -235,9 +237,9 @@ IOReturn PianoPolicy::powerInterest(void *target, void *, UInt32 type, IOService
   return kIOReturnUnsupported;
 }
 
-IOReturn PianoPolicy::rootInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
+IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
-  auto *self = static_cast<PianoPolicy *>(target);
+  auto *self = static_cast<Sm8750Policy *>(target);
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
   if (type == kIOMessageSystemHasPoweredOn) {
     __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
@@ -247,7 +249,7 @@ IOReturn PianoPolicy::rootInterest(void *target, void *, UInt32 type, IOService 
   return kIOReturnUnsupported;
 }
 
-Inputs PianoPolicy::gather() const
+Inputs Sm8750Policy::gather() const
 {
   Inputs in;
   const int disp = fDisplay.state();
@@ -265,7 +267,7 @@ Inputs PianoPolicy::gather() const
   return in;
 }
 
-IOReturn PianoPolicy::callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync)
+IOReturn Sm8750Policy::callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync)
 {
   IOService *s = copyByClass(serviceClass);
   if (!s) return kIOReturnNotFound;
@@ -275,12 +277,15 @@ IOReturn PianoPolicy::callDriver(const char *serviceClass, const char *fn, uint3
   return r;
 }
 
-void PianoPolicy::refreshState()
+void Sm8750Policy::refreshState()
 {
   const Inputs in = gather();
+  setProperty("sm8750-policy-blanked", in.blanked ? 1u : 0u, 32);
   setProperty("piano-policy-blanked", in.blanked ? 1u : 0u, 32);
   (void)callDriver("MuyuThermal", "muyu-thermal-blank", in.blanked ? 1u : 0u, false);
-  setProperty("piano-policy-keys", __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), 32);
+  const uint32_t keys = __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE);
+  setProperty("sm8750-policy-keys", keys, 32);
+  setProperty("piano-policy-keys", keys, 32);
   IOLockLock(gStatusLock);
   snprintf(gStatus, sizeof(gStatus),
            "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; "
@@ -293,7 +298,7 @@ void PianoPolicy::refreshState()
   IOLockUnlock(gStatusLock);
 }
 
-bool PianoPolicy::start(IOService *provider)
+bool Sm8750Policy::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
   gStatusLock = IOLockAlloc();
@@ -310,39 +315,49 @@ bool PianoPolicy::start(IOService *provider)
 
   char sleep[640] = {};
   size_t len = sizeof(sleep) - 1u;
-  const int err = kernel_sysctlbyname("machdep.piano_sleep", sleep, &len, nullptr, 0u);
+  int err = kernel_sysctlbyname("machdep.sm8750_sleep", sleep, &len, nullptr, 0u);
+  if (err != 0) {
+    len = sizeof(sleep) - 1u;
+    err = kernel_sysctlbyname("machdep.piano_sleep", sleep, &len, nullptr, 0u);
+  }
   const SleepSource src = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
 
-  (void)fDisplay.start(&PianoPolicy::onDisplayChange, this);
+  (void)fDisplay.start(&Sm8750Policy::onDisplayChange, this);
   if (OSDictionary *match = IOService::serviceMatching("IOPMPowerSource")) {
-    fPowerMatch = IOService::addMatchingNotification(gIOPublishNotification, match, &PianoPolicy::powerPublished, this, nullptr);
+    fPowerMatch = IOService::addMatchingNotification(gIOPublishNotification, match, &Sm8750Policy::powerPublished, this, nullptr);
     match->release();
   }
   if (IOPMrootDomain *root = getPMRootDomain()) {
-    fRootInterest = root->registerInterest(gIOGeneralInterest, &PianoPolicy::rootInterest, this, nullptr);
+    fRootInterest = root->registerInterest(gIOGeneralInterest, &Sm8750Policy::rootInterest, this, nullptr);
   }
 
-  fillOid(gOidStatus, "piano_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
-          "PianoPolicy: short-press power key, display blank, and sleep status");
+  fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
+          "Sm8750Policy: short-press power key, display blank, and sleep status");
+  fillOid(gOidStatusAlias, "piano_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
+          "Sm8750Policy (legacy alias): short-press power key, display blank, and sleep status");
   sysctl_register_oid(&gOidStatus);
+  sysctl_register_oid(&gOidStatusAlias);
   fSysctlRegistered = true;
 
+  setProperty("sm8750-policy", gArgs.level, 32);
   setProperty("piano-policy", gArgs.level, 32);
+  setProperty("sm8750-policy-powerkey", fConfig.powerKey ? 1u : 0u, 32);
   setProperty("piano-policy-powerkey", fConfig.powerKey ? 1u : 0u, 32);
   refreshState();
   registerService();
-  piano_policy_stage = 2;
+  sm8750_policy_stage = 2;
 
-  note("start: piano-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, sleep=%s (src=%u, err=%d, wake=%#x)",
+  note("start: sm8750-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, sleep=%s (src=%u, err=%d, wake=%#x)",
        gArgs.level, fConfig.act ? "acting" : "decisions only", unsigned(fConfig.powerKey),
        unsigned(fConfig.blankOnNoSleep), fSleepOn ? "on" : "off", unsigned(src), err, fWakeMask);
   return true;
 }
 
-IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                            void *param3, void *param4)
 {
-  if (functionName && functionName->isEqualTo("piano-policy-power-key")) {
+  if (functionName &&
+      (functionName->isEqualTo("sm8750-policy-power-key") || functionName->isEqualTo("piano-policy-power-key"))) {
     if (__atomic_load_n(&fStopped, __ATOMIC_ACQUIRE) != 0u) return kIOReturnUnsupported;
     const Inputs in = gather();
     Actions out;
@@ -380,7 +395,7 @@ IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool wa
       __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
       for (unsigned i = 0u; i < out.n; ++i) {
-        const pianopolicy::Action &x = out.a[i];
+        const sm8750policy::Action &x = out.a[i];
         if (x.kind == Kind::backlightBlank) (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
         else if (x.kind == Kind::touchBlank) (void)callDriver("MuyuTouchHID", "MuyuTouchBlank", x.value, false);
         else if (x.kind == Kind::userActive) {
@@ -407,11 +422,12 @@ IOReturn PianoPolicy::callPlatformFunction(const OSSymbol *functionName, bool wa
   return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
-void PianoPolicy::stop(IOService *provider)
+void Sm8750Policy::stop(IOService *provider)
 {
   __atomic_store_n(&fStopped, 1u, __ATOMIC_RELEASE);
   fDisplay.stop();
   if (fSysctlRegistered) {
+    sysctl_unregister_oid(&gOidStatusAlias);
     sysctl_unregister_oid(&gOidStatus);
     fSysctlRegistered = false;
   }
@@ -437,7 +453,7 @@ void PianoPolicy::stop(IOService *provider)
   IOService::stop(provider);
 }
 
-void PianoPolicy::free()
+void Sm8750Policy::free()
 {
   if (fRefreshCall) {
     thread_call_free(fRefreshCall);

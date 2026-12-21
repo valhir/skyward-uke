@@ -1983,7 +1983,8 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     unsigned displayStatus=0;
     uint32_t metalStats=0;
     nanoseconds_to_absolutetime(10000000000ull,&g.segReportInterval);
-    if((PE_parse_boot_argn("piano-dpu-status",&displayStatus,sizeof displayStatus) && displayStatus) ||
+    if(((PE_parse_boot_argn("sm8750-dpu-status",&displayStatus,sizeof displayStatus) ||
+         PE_parse_boot_argn("piano-dpu-status",&displayStatus,sizeof displayStatus)) && displayStatus) ||
        (PE_parse_boot_argn("ca-metal-stats",&metalStats,sizeof metalStats) && metalStats))
         g.reportInterval=g.segReportInterval;
     g.lock=IOLockAlloc();

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # MuyuBacklight（小米平板 7 Pro / `muyu` 双路 KTZ8866 背光驱动）
 
-针对小米平板 7 Pro（`muyu`、SM8635 `cliffs`）的原生 macOS 27.3 双路 KTZ8866 背光驱动（`com.unixnu.driver.MuyuBacklight`，发布 `IOClass "ErhaiBacklight"` 对接 `NativeGopDisplay` 与 `PianoPolicy`）。
+针对小米平板 7 Pro（`muyu`、SM8635 `cliffs`）的原生 macOS 27.3 双路 KTZ8866 背光驱动（`com.unixnu.driver.MuyuBacklight`，发布 `IOClass "ErhaiBacklight"` 对接 `NativeGopDisplay` 与 `Sm8750Policy`）。
 
 ## 硬件映射（来自 `boards/muyu/board.toml` `[display.backlight]`）
 
@@ -16,7 +16,7 @@
 
 - `erhai-backlight=0`：禁用（`probe()` 返回 `nullptr`，`NativeGopDisplay` 亦停止亮度下发）
 - `erhai-backlight=1`：只读探测两路 KTZ8866（读取 `0x01..0x0f` 并打印日志/IORegistry，零硬件写入）
-- `erhai-backlight=2`（默认）：启用主动背光控制（同步激活 `NativeGopDisplay` 亮度滑块、系统睡眠熄灯及 `PianoPolicy` 熄屏联动）
+- `erhai-backlight=2`（默认）：启用主动背光控制（同步激活 `NativeGopDisplay` 亮度滑块、系统睡眠熄灯及 `Sm8750Policy` 熄屏联动）
 
 ## 主机单元测试
 

@@ -3,14 +3,14 @@
 // and a secure-world model; tooling/k27/build-native-piano-video.sh also parses the owner's own file when it is on this Mac).
 //
 // Where the file comes from: vpu30_2v.mbn through the shared run-time firmware
-// loader (<PianoFirmware.h>) against the pin PianoVideo/vpu30_2v.mbn: from a
+// loader (<Sm8750Firmware.h>) against the pin PianoVideo/vpu30_2v.mbn: from a
 // RAM image's addon or macos_esp (EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn); never in this repository.
 //
 // The sequence (Linux iris_firmware.c iris_fw_load and drivers/soc/qcom/mdt_loader.c qcom_mdt_load as the specification):
 //   30 the file (the owner's fwRead)          31 the pin once more (the loader checked it): 2 331 336 bytes and its SHA-256
 //   32 the image: an ELF with a hash segment, every loadable segment inside the 8 MiB carveout (relocatable: the span; fixed: the
 //      addresses)                              33 the metadata (headers + hash segment) in contiguous memory, cleaned to the PoC
-//   then, holding the kernel-wide secure-call lock once (PianoScmLock.h, tag VIDE) across all of it:
+//   then, holding the kernel-wide secure-call lock once (Sm8750ScmLock.h, tag VIDE) across all of it:
 //   34 PAS init_image(9, metadata)  35 PAS mem_setup(9, 0x9899c000, span) (relocatable images)  36 the segments into the carveout
 //   (write-combined mapping, 8-byte stores, the memory-only tails zeroed)  37 PAS auth_and_reset(9)  38 MP_VIDEO_VAR (0x42000c08)
 //   with the content-protection ranges of iris_platform_vpu3x.c tz_cp_config_vpu3.

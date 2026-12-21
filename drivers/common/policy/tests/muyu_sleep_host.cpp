@@ -8,7 +8,7 @@
 using namespace muyusleep;
 
 static_assert(!Board::sleepEnabled && !Board::hallRouteVerified && !Board::hallWakeEnabled && !Board::sdamWritesAllowed);
-static_assert(power == pianopolicy::kWakePowerKey && known == 0x1fu);
+static_assert(power == sm8750policy::kWakePowerKey && known == 0x1fu);
 static_assert(Board::rpmhDrv2 + Board::tcsOffset == 0x17a20d00);
 
 static Model idle(bool byPower = true)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests of PianoUsbHost's UCSI client (UcsiClient.h), its codec (Ucsi.h), the port's witnesses and the role switch (PortRole.h)
-// against a simulated PPM: the DSP's UCSI owner 0x800b as the framing of package/include/PianoUsbcContract.h carries it (a read is
+// against a simulated PPM: the DSP's UCSI owner 0x800b as the framing of package/include/Sm8750UsbcContract.h carries it (a read is
 // the header alone and is answered with the 48-byte (1.x) or 528-byte (2.x) mailbox and a return code; a write carries a whole
 // mailbox image and is answered with a return code; a notification says "read the CCI"). The model follows the UCSI specification's
 // PPM: a reset clears the notification enable and latches RESET_COMPLETE, every command completes in CCI (with the MESSAGE_IN length),
@@ -710,8 +710,8 @@ static void testEndToEnd()
 }
 
 static void sharedConnector() {
-  PianoUsbcObservation s = {};
-  s.version=PIANO_USBC_OBSERVATION_VERSION; s.owned=s.ready=s.valid=1;
+  Sm8750UsbcObservation s = {};
+  s.version=SM8750_USBC_OBSERVATION_VERSION; s.owned=s.ready=s.valid=1;
   s.connector=1; s.seq=1; s.ucsi_version=0x110; s.status_bytes=9;
   s.updated_ms=100; s.expires_ms=15100;
   put32(s.status,0x202d5804); // a2b's confirmed non-PD DFP/sink status

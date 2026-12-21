@@ -302,7 +302,7 @@ void testMultiplexedPowerAndUcsi(unsigned mode)
             auto *a = static_cast<Ctx *>(c);
             if (a->pmic->receive(d, l, a->sim->nowMs) & kEvBattery) ++a->batteryEvents;
         }}, &ctx,
-        [](void *c, uint64_t now, PianoAdspTrySend send, void *link) {
+        [](void *c, uint64_t now, Sm8750AdspTrySend send, void *link) {
             auto &a = *static_cast<Ctx *>(c);
             if (a.pmic->tick(now) & kEvBattery) ++a.batteryEvents;
             TxRequest req;

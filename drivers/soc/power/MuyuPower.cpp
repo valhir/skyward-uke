@@ -2,8 +2,8 @@
 // Single PMIC channel owner. Protocol state is serialized by gStateLock.
 // The ADSP worker invokes callbacks without holding its transport lock.
 #include "MuyuPowerClient.h"
-#include <PianoAdspContract.h>
-#include <PianoUsbcContract.h>
+#include <Sm8750AdspContract.h>
+#include <Sm8750UsbcContract.h>
 #include "MuyuAdspGlink.h"
 #include "MuyuPowerSource.h"
 #include "PmicGlinkUcsi.h"
@@ -36,8 +36,8 @@ IOService *gService = nullptr;
 IOService *gHost = nullptr;
 uint32_t gStop = 0;
 muyupower::PowerStartup gStartup;
-struct PortListener { PianoPortClient client; void *context; };
-PortListener gPortListeners[PIANO_PORT_CLIENTS] = {};
+struct PortListener { Sm8750PortClient client; void *context; };
+PortListener gPortListeners[SM8750_PORT_CLIENTS] = {};
 uint32_t gPortSequence = 0;
 uint32_t gPortSeen = 0;
 struct WakeListener { void (*wake)(void *); void *context; };
@@ -225,15 +225,15 @@ void pmicChannelReceive(void *, const uint8_t *data, uint32_t length)
   const uint64_t now = nowMs();
   IOLockLock(gStateLock);
   const uint32_t events = gPmic.receive(data, length, now);
-  PianoPortEvent portEvent = {};
-  const bool deliverPort = gPmic.channelUp && data && length == PIANO_PORT_EVENT_MAX && data[12] < kPanMaxPorts && pianoucsi::get32(data) == muyuadsp::kOwnerPan &&
+  Sm8750PortEvent portEvent = {};
+  const bool deliverPort = gPmic.channelUp && data && length == SM8750_PORT_EVENT_MAX && data[12] < kPanMaxPorts && pianoucsi::get32(data) == muyuadsp::kOwnerPan &&
                      (pianoucsi::get32(data + 8) & 0xffu) == muyuadsp::kPanOpNotify;
-  PortListener listeners[PIANO_PORT_CLIENTS] = {};
+  PortListener listeners[SM8750_PORT_CLIENTS] = {};
   WakeListener wakes[4] = {};
   if (deliverPort) {
     portEvent.sequence = ++gPortSequence;
     portEvent.length = length;
-    for (uint32_t i = 0; i < length && i < PIANO_PORT_EVENT_MAX; ++i) portEvent.data[i] = data[i];
+    for (uint32_t i = 0; i < length && i < SM8750_PORT_EVENT_MAX; ++i) portEvent.data[i] = data[i];
     __atomic_store_n(&gPortSeen, portEvent.sequence, __ATOMIC_RELEASE);
     memcpy(listeners, gPortListeners, sizeof listeners);
     memcpy(wakes, gWakeListeners, sizeof wakes);
@@ -253,7 +253,7 @@ void pmicChannelReceive(void *, const uint8_t *data, uint32_t length)
   if (events & kEvBattery) publishBatteryOutsideLock();
 }
 
-void servicePmic(void *, uint64_t time, PianoAdspTrySend send, void *link)
+void servicePmic(void *, uint64_t time, Sm8750AdspTrySend send, void *link)
 {
   IOLockLock(gStateLock);
   const uint32_t events = gPmic.tick(time);
@@ -456,13 +456,13 @@ void muyu_power_bind_host(IOService *service)
 }
 
 
-int piano_port_events(const PianoPortClient *client, void *context)
+int sm8750_port_events(const Sm8750PortClient *client, void *context)
 {
   if (!client || !client->event) return -2;
   if (stopping()) return -5;
   if (!gStartup.registered()) return -3;
   IOLockLock(gStateLock);
-  for (unsigned i = 0; i < PIANO_PORT_CLIENTS; ++i) {
+  for (unsigned i = 0; i < SM8750_PORT_CLIENTS; ++i) {
     if (!gPortListeners[i].client.event) {
       gPortListeners[i] = {*client, context};
       IOLockUnlock(gStateLock);
@@ -473,8 +473,8 @@ int piano_port_events(const PianoPortClient *client, void *context)
   IOLockUnlock(gStateLock);
   return -1;
 }
-uint32_t piano_port_seen(void) { return __atomic_load_n(&gPortSeen, __ATOMIC_ACQUIRE); }
-int piano_usbc_wake_attach(void (*wake)(void *), void *context)
+uint32_t sm8750_port_seen(void) { return __atomic_load_n(&gPortSeen, __ATOMIC_ACQUIRE); }
+int sm8750_usbc_wake_attach(void (*wake)(void *), void *context)
 {
   if (!wake) return 0;
   if (!gStateLock || !gStartup.registered()) return 0;

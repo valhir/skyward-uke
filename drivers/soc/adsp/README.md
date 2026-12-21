@@ -9,7 +9,7 @@ This library kext owns one ADSP worker, the firmware loader, IPCC interrupts, SM
 
 ## PMIC channel
 
-MuyuPower registers a boot-lifetime `MuyuPmicClient` through [PianoAdspContract.h](../../common/include/PianoAdspContract.h). The core opens `PMIC_RTR_ADSP_APPS` once. MuyuPower multiplexes UCSI, PAN and BATTMGR on the channel and publishes a read-only port snapshot to USB. The core passes the synchronous send function only during its service callback. Every attempt reaches the original requestSent state machine, including retries for unavailable intents. Charging cleanup runs after audio shutdown with the original 500 ms bound.
+MuyuPower registers a boot-lifetime `MuyuPmicClient` through [Sm8750AdspContract.h](../../common/include/Sm8750AdspContract.h). The core opens `PMIC_RTR_ADSP_APPS` once. MuyuPower multiplexes UCSI, PAN and BATTMGR on the channel and publishes a read-only port snapshot to USB. The core passes the synchronous send function only during its service callback. Every attempt reaches the original requestSent state machine, including retries for unavailable intents. Charging cleanup runs after audio shutdown with the original 500 ms bound.
 
 At host levels 5 and 6 the two services synchronize at the existing USB startup point, in either matching order. The survey-only path stays separate. With `piano-usbhost=0`, MuyuPower starts the worker independently after the configured power delay. With `muyu-power=0`, UCSI and audio can still use the link without starting BATTMGR.
 

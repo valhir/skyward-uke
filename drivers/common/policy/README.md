@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# PianoPolicy（小米平板 7 Pro / `muyu` 电源策略联动驱动）
+# Sm8750Policy（小米平板 7 Pro / `muyu` 电源策略联动驱动）
 
-`com.unixnu.driver.PianoPolicy` 为纯机制协调器（无硬件寄存器访问），将 `PianoInput` 短按电源键（`< 600 ms`）、`NativeGopDisplay` 显示状态、`MuyuBacklight`（`ErhaiBacklight`）、`MuyuTouch`（`MuyuTouchHID`）与 `IOPMrootDomain` 衔接起来：
+`com.unixnu.driver.Sm8750Policy` 为纯机制协调器（无硬件寄存器访问），将 `PianoInput` 短按电源键（`< 600 ms`）、`NativeGopDisplay` 显示状态、`MuyuBacklight`（`ErhaiBacklight`）、`MuyuTouch`（`MuyuTouchHID`）与 `IOPMrootDomain` 衔接起来：
 
 - 当系统开启 `piano-sleep=1` 时：短按电源键在亮屏下发起 `kIOPMSleepNow`，灭屏下触发 `requestUserActive`。
 - 当 `sleep-disabled = 1`（`!sleepOn`）且开启 `piano-policy-blank=1` 时：短按电源键通过 `ErhaiBacklightBlank` 与 `MuyuTouchBlank` 切换实体背光熄屏与触控挂起，再按或触发表显唤醒时自动恢复。

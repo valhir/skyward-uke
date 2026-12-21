@@ -838,7 +838,7 @@ OSDefineMetaClassAndStructors(NativeGopDisplay, IOMobileFramebufferLegacy)
 
 // machdep.native_gop_flip_lossless: the '&BGA' plane-0 flip switch at run time (seeded from native-gop-display-flip-lossless,
 // registered once, in flip mode only; by hand: sudo sysctl machdep.native_gop_flip_lossless=0|1). Filled in at run time like
-// PianoPolicy's: an OID's parent and handler are signed pointers on arm64e.
+// Sm8750Policy's: an OID's parent and handler are signed pointers on arm64e.
 namespace {
 volatile uint32_t gFlipLossless;
 struct sysctl_oid gOidFlipLossless;
@@ -1167,12 +1167,12 @@ bool NativeGopDisplay::start(IOService *provider)
         GOPLOG("D6 (piano-dp-fake): a second display %ux%u@%u, %ux%u mm, primary %u, %s; RAM-backed, no hardware touched%s%s\n",
                fFake.width, fFake.height, fFake.hz, fFake.widthMm, fFake.heightMm, fFake.primary,
                fFake.atBoot ? "connected from its start" : "disconnected until its plug timer", *fFake.note ? "; " : "", fFake.note);
-        // Other drivers find the panel's display by class (PianoBacklight, PianoKeyboard, PianoPolicy, PianoSensors, PianoTouch);
+        // Other drivers find the panel's display by class (PianoBacklight, PianoKeyboard, Sm8750Policy, PianoSensors, PianoTouch);
         // with two instances that lookup may return this one. It publishes no display power, and D6's images run none of them.
         GOPLOG("D6: drivers that look NativeGopDisplay up by class may find this instance: test it without them\n");
     }
     // The display power's capability for its readers (docs/policy.md 5.6), before the service registers: each change of
-    // piano-display-power is messaged, so PianoPolicy (and any other reader) needs no polling. D6's instance publishes neither.
+    // piano-display-power is messaged, so Sm8750Policy (and any other reader) needs no polling. D6's instance publishes neither.
     if (!fExternal)
         setProperty("piano-display-power-messages", true);
     // Damage copies (2026-11-12, §5c): native-gop-display-damage=0 brings back every frame copied whole and, unless
@@ -2504,7 +2504,7 @@ IOService *NativeGopDisplay::dpuService(bool now)
     return dpu;
 }
 
-// Every call: "piano-display-power" (PianoPolicy, PianoBacklight, PianoKeyboard read it), and on a change of it a property-change
+// Every call: "piano-display-power" (Sm8750Policy, PianoBacklight, PianoKeyboard read it), and on a change of it a property-change
 // message to the interested clients. Their handlers run here, inside the framebuffer's gated power change: they only record it.
 void NativeGopDisplay::publishDisplayPower(bool on)
 {

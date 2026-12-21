@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host unit tests for PianoPolicy's portable Policy.h state machine.
+// Host unit tests for Sm8750Policy's portable Policy.h state machine.
 #include "Policy.h"
 #include <cassert>
 #include <cstdio>
 #include <string>
 
-using namespace pianopolicy;
+using namespace sm8750policy;
 
 static std::string str(const Actions &a)
 {

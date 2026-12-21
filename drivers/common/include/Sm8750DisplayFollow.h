@@ -2,7 +2,7 @@
 // Following the panel's display power without polling (docs/policy.md 5.6, docs/power.md "Idle wakeups by driver"):
 // NativeGopDisplay publishes "piano-display-power" (boolean) on every power change call and messages
 // kIOMessageServicePropertyChange (argument: the property's name) on each change; its "piano-display-power-messages" = true says so
-// before it registers. A driver that wants the display's state keeps one pianodisplay::Follow, calls start() once (thread context,
+// before it registers. A driver that wants the display's state keeps one sm8750display::Follow, calls start() once (thread context,
 // after its own setup), and reads state() whenever it needs it (lock-free, any context); an optional callback runs on each change.
 //
 // The callback runs in the sender's context: NativeGopDisplay's gated power change (its work loop). It may only record (atomics,
@@ -13,8 +13,8 @@
 // piano-dp-fake, shares the class and publishes no display power). Without the property (a NativeGopDisplay from before 2026-11-12)
 // the messages still arrive if it sends them (from 2026-11-11); state() is then what the property says, read at each message and at
 // start. Use it from one translation unit of a kext (its functions are inline).
-#ifndef PIANO_DISPLAY_FOLLOW_H
-#define PIANO_DISPLAY_FOLLOW_H
+#ifndef SM8750_DISPLAY_FOLLOW_H
+#define SM8750_DISPLAY_FOLLOW_H
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOLocks.h>
@@ -23,7 +23,7 @@
 #include <libkern/c++/OSNumber.h>
 #include <string.h>
 
-namespace pianodisplay {
+namespace sm8750display {
 
 enum : int { kUnknown = -1, kOff = 0, kOn = 1 };
 constexpr const char *kPowerKey = "piano-display-power";
@@ -186,6 +186,6 @@ private:
 	uint32_t marked_ = 0, found_ = 0, messages_ = 0;
 };
 
-} // namespace pianodisplay
+} // namespace sm8750display
 
 #endif

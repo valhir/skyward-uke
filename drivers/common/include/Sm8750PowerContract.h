@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The piano power contract: what a native piano driver does for system sleep and idle, and what the kernel offers it
 // (k27 0061 piano-cpuidle, 0062 piano-sleep = suspend-to-idle). docs/power.md §4 is the reference, with the list of what each
-// driver adds; this header is its code side. Include it as <PianoPowerContract.h> (tooling/k27/build-native-kext.py puts
+// driver adds; this header is its code side. Include it as <Sm8750PowerContract.h> (tooling/k27/build-native-kext.py puts
 // package/include on every kext's include path).
 //
 // The sequence a driver sees (docs/power.md §3):
@@ -23,8 +23,8 @@
 // down, so any active vote left in place keeps CX and DDR up for the whole sleep (Ubuntu's v0.8.0 list; docs/ubuntu-history/
 // kernel.md §2.1). Never touch a register block whose clocks the driver just gated (DWC3's QSCRATCH with the glue clocks off
 // resets the SoC). Interrupts a driver enabled at the GIC: disabled in kOff unless they are its wake line.
-#ifndef PIANO_POWER_CONTRACT_H
-#define PIANO_POWER_CONTRACT_H
+#ifndef SM8750_POWER_CONTRACT_H
+#define SM8750_POWER_CONTRACT_H
 
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -51,7 +51,7 @@ int piano_s2idle_last_reason(void);
 const char *piano_s2idle_reason_name(int reason);
 }
 
-namespace pianopower {
+namespace sm8750power {
 
 enum : unsigned long { kOff = 0, kOn = 1, kStateCount = 2 };
 
@@ -120,7 +120,8 @@ displayScanout(IOService *dpu)
 		return Scanout::running;
 	}
 	uint32_t engines = 1;
-	if (!PE_parse_boot_argn("piano-dpu-panel-engines", &engines, sizeof(engines))) {
+	if (!PE_parse_boot_argn("sm8750-dpu-panel-engines", &engines, sizeof(engines)) &&
+	    !PE_parse_boot_argn("piano-dpu-panel-engines", &engines, sizeof(engines))) {
 		engines = 1;
 	}
 	return engines != 0 ? Scanout::stopped : Scanout::running;
@@ -165,6 +166,6 @@ cancelSystemSleep(const char *who, const char *why)
 // INTR_STATUS; the kernel then wakes on the latch (piano-sleep-wake bit 16). Clear INTR_STATUS again in kOn. Never gpio97.
 constexpr uint32_t kKeyboardWakeGpio = 95;
 
-} // namespace pianopower
+} // namespace sm8750power
 
 #endif

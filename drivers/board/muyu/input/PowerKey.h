@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Power key policy hook (portable, no kernel headers):
-//   - No PianoPolicy (hold == false): pass-through (Power down/up reported directly to macOS).
-//   - Acting PianoPolicy present (hold == true): press is held up to kLongPressMs (600 ms);
-//     >= 600 ms reports long-press Power down/up to macOS; < 600 ms asks PianoPolicy on release
+//   - No Sm8750Policy (hold == false): pass-through (Power down/up reported directly to macOS).
+//   - Acting Sm8750Policy present (hold == true): press is held up to kLongPressMs (600 ms);
+//     >= 600 ms reports long-press Power down/up to macOS; < 600 ms asks Sm8750Policy on release
 //     (unless combined with another button such as Volume Up/Down), falling back to a macOS Power pulse if refused.
 #ifndef MUYU_INPUT_POWER_KEY_H
 #define MUYU_INPUT_POWER_KEY_H

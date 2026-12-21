@@ -834,7 +834,7 @@ inline bool sendPending(Link &link, uint64_t nowMs)
   case kLinkSendMacConfig:
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
-      // SET_MAC_CONFIG directly follows SET_HW_MODE in the WCN7860 command and tag tables.
+      // SET_MAC_CONFIG directly follows SET_HW_MODE in the WCN7850/QCA command and tag tables.
       wmiBegin(w, at, capacity, kWmiCmdPdevSetHwMode + 1);
       auto *cmd = wmiStruct(w, kWmiTagPdevSetHwModeCmd + 1, 3);
       if (cmd) {

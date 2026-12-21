@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi: the Qualcomm WCN7860 Wi-Fi of piano (SM8750, PCIe0) for macOS 27, native at EL1. Design, ladder and test plan:
+// PianoWifi: the Qualcomm WCN7850 (Hamilton 2.0, 17cb:1107) Wi-Fi of muyu (SM8635 cliffs, PCIe0) for macOS 27, native at EL1. Design, ladder and test plan:
 // docs/drivers/wifi.md. Facts and their sources: WifiHw.h. This is level 1 only:
 //   piano-wifi=1   a read-only survey of what the boot stages left of the Wi-Fi path, logged as "PianoWifi: ..." lines: the PCIe0 and
 //                  PHY power domains, block resets, branch clocks and their votes (GCC), the PHY's reference clock gate (TCSR), the
@@ -68,7 +68,7 @@
 // within a second), piano-wifi-wake=0 (no device wake doorbell at mission mode), and piano-wifi-deadline=MS (the hard deadline of
 // each of levels 4, 5 and 6, default 60000, docs §10.25). Without piano-wifi the driver declines in probe() and maps nothing.
 //
-// Power (package/include/PianoPowerContract.h): the radio is off unless piano-wifi>=2, since nothing below that level votes a
+// Power (package/include/Sm8750PowerContract.h): the radio is off unless piano-wifi>=2, since nothing below that level votes a
 // rail or releases PERST#. From level 2 on the driver joins the power tree, and its only power state change is to stop the
 // radio on a suspend: the scan is stopped, the virtual device deleted, the copy engine's rings disabled, WLAN_EN taken low and
 // PERST# asserted. The rails stay voted (Bluetooth shares them) and nothing is brought back on the wake: the Wi-Fi path is off
@@ -86,7 +86,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -697,7 +697,7 @@ void unmapAll()
 // ------------------------------------------------------------------------------------------------------------- SPMI (observer)
 // The arbiter's windows (SpmiObserver.h): the core and owner tables read through load(); EE 0's observer channels through one
 // mapping of the whole window, made before the first command (spmiObserverMapped) and retained through the ladder: every observer
-// command is a PianoSpmi.h transaction under the SPMI lock every kext shares, with interrupts masked, where nothing may map a page
+// command is a Sm8750Spmi.h transaction under the SPMI lock every kext shares, with interrupts masked, where nothing may map a page
 // (load()'s pages are mapped on first use). The one kind of store, the observer channel's read command, is refused for any other
 // window or offset. The counts change inside the lock's hold.
 unsigned gSpmiStores, gSpmiRefused;
@@ -753,11 +753,11 @@ void spmiWr(void *, Window w, uint32_t off, uint32_t value)
   ++gSpmiStores;
   __asm__ volatile("str %w0, [%1]" ::"r"(value), "r"(va + uintptr_t(off)) : "memory");
 }
-// The SPMI lock's counts (PianoSpmi.h), one line a report.
+// The SPMI lock's counts (Sm8750Spmi.h), one line a report.
 void reportSpmiLock(const char *when)
 {
   char line[512];
-  pianospmi::format(line, sizeof line);
+  sm8750spmi::format(line, sizeof line);
   note("%s: %s", when, line);
 }
 void spmiDelay(void *, unsigned us) { IODelay(us); }
@@ -1020,14 +1020,14 @@ void ensurePmk8550SleepClk(const char *stageName)
     if (m) m->release();
     if (!map) return false;
     const uintptr_t va = uintptr_t(map->getVirtualAddress());
-    const auto r = pianospmi::write(
+    const auto r = sm8750spmi::write(
         [va](uint32_t off) { return rd32(va + uintptr_t(off)); },
         [va](uint32_t off, uint32_t v) {
           __asm__ volatile("str %w0, [%1]\ndsb sy" ::"r"(v), "r"(va + uintptr_t(off)) : "memory");
         },
         [](unsigned us) { IODelay(us); }, reg, &val, 1, statusOut);
     map->release();
-    return r == pianospmi::Result::ok;
+    return r == sm8750spmi::Result::ok;
   };
   configurePmk8550SleepClk(gSpmi, arb, writeByte, res, &cmds, &unstable);
   note("pmk8550_sleep_clk (%s): ok=%u apid=%d owner=%u writes=%u before(mode=%02x vin=%02x pull=%02x src=%02x out=%02x en=%02x) "
@@ -4818,7 +4818,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   return 0;
 }
 
-// The power contract (package/include/PianoPowerContract.h): on a suspend the radio stops. The ladder's own thread owns the
+// The power contract (package/include/Sm8750PowerContract.h): on a suspend the radio stops. The ladder's own thread owns the
 // hardware, so the hook asks it to stop and waits for it (bounded); then the scan and the virtual device are gone, the rings
 // are disabled, and WLAN_EN goes low with PERST# asserted. Nothing is brought back on the wake.
 PowerState gPowerStorage;       // the rails and pins as level 2 left them: what safeOff needs, from any thread
@@ -4987,7 +4987,7 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 }
 
 // Filled in at run time rather than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e
-// (the same pattern as PianoPolicy's).
+// (the same pattern as Sm8750Policy's).
 struct sysctl_oid gOidJoin;
 struct sysctl_oid gOidCurrentJoin, gOidDatapath;
 int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *);
@@ -8486,9 +8486,9 @@ bool PianoWifi::start(IOService *provider)
   if (gArgs.level >= 8) registerPsSysctl();
   if (gArgs.level >= 6) registerPhySysctls();
   // From level 2 on something is powered, so the driver joins the power tree: its kOff stops the radio (the power contract,
-  // package/include/PianoPowerContract.h). Below level 2 nothing of the chip is on and there is nothing to do.
+  // package/include/Sm8750PowerContract.h). Below level 2 nothing of the chip is on and there is nothing to do.
   if (gArgs.level >= 2) {
-    const IOReturn rc = pianopower::join(this);
+    const IOReturn rc = sm8750power::join(this);
     if (rc != kIOReturnSuccess) note("the power tree refused this driver (%#x): a suspend will not stop the radio", rc);
   }
   // Registered so that a lookup by class finds it: PianoWifiEthernet copies the scan list and the virtual device's address from
@@ -8537,25 +8537,25 @@ void PianoWifi::thread(void *self, wait_result_t)
 // (docs/power.md §4), and the waiting happens on a thread of its own.
 IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
 {
-  if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return pianopower::kAckNow;
+  if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
   // piano-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
   // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
   // association as the firmware kept it, or ended (then the rejoin takes it up again).
   if (gArgs.level >= 8 && !gArgs.sleepOff && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
-    if (state == pianopower::kOff) {
+    if (state == sm8750power::kOff) {
       __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
       IOLog("PianoWifi: power: a system sleep (%u): the radio stays on (piano-wifi-sleepoff=0)\n", gSleeps);
-    } else if (state == pianopower::kOn && gSleeps) {
+    } else if (state == sm8750power::kOn && gSleeps) {
       __atomic_add_fetch(&gWakes, 1u, __ATOMIC_ACQ_REL);
       IOLog("PianoWifi: power: the wake (%u): the ladder looks at the association\n", gWakes);
     }
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
   // Level 8's default (piano-wifi-sleepoff=2, after boot 10k): at a system sleep the ladder's thread stops the join, powers the
   // radio down and parks it (a thread of this driver's waits for that, the acknowledgement late); at the wake the ladder runs
   // again from level 2 (the restart).
   if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
-    if (state == pianopower::kOff) {
+    if (state == sm8750power::kOff) {
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_SEQ_CST);
       IOLog("PianoWifi: power: a system sleep (%u): the radio is stopped and powered down; the wake brings it up again "
             "(piano-wifi-sleepoff=2)\n",
@@ -8563,22 +8563,22 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
       thread_t t = nullptr;
       if (kernel_thread_start(&PianoWifi::parkThread, this, &t) != KERN_SUCCESS) {
         parkRadio();
-        return pianopower::kAckNow;
+        return sm8750power::kAckNow;
       }
       thread_deallocate(t);
       return 4000000;
     }
-    if (state == pianopower::kOn && gSleeps != gWakes) {
+    if (state == sm8750power::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
       IOLog("PianoWifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
-  if (state != pianopower::kOff || gArgs.level < 2 || __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return pianopower::kAckNow;
+  if (state != sm8750power::kOff || gArgs.level < 2 || __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
   thread_t t = nullptr;
   if (kernel_thread_start(&PianoWifi::stopThread, this, &t) != KERN_SUCCESS) {
     stopRadio("suspend");   // no thread to be had: do it here, late acknowledgement and all
-    return pianopower::kAckNow;
+    return sm8750power::kAckNow;
   }
   thread_deallocate(t);
   return 4000000;

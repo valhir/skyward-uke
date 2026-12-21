@@ -15,7 +15,7 @@
 #include <stdint.h>
 #include "SpmiObserver.h"
 
-namespace pianopower {
+namespace sm8750power {
 
 constexpr uint8_t kChargerSid = 7;
 constexpr uint16_t kRevid = 0x100;
@@ -149,5 +149,5 @@ inline PortState readPort(const Io &io, const ChargerLayout &l)
   return s;
 }
 
-}  // namespace pianopower
+}  // namespace sm8750power
 #endif

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
-#include <PianoAdspContract.h>
+#include <Sm8750AdspContract.h>
 
 class IOService;
 

@@ -172,7 +172,7 @@ class KextFastBuildTests(unittest.TestCase):
             "touch_driver": lambda: calls.append("MuyuTouch"),
             "input_driver": lambda: calls.append("PianoInput"),
             "backlight_driver": lambda: calls.append("MuyuBacklight"),
-            "policy_driver": lambda: calls.append("PianoPolicy"),
+            "policy_driver": lambda: calls.append("Sm8750Policy"),
             "thermal_driver": lambda: calls.append("MuyuThermal"),
             "gpu_driver": lambda: calls.append("MuyuGpu"),
             "video_driver": lambda persistent: calls.append(f"PianoVideo:{persistent}"),

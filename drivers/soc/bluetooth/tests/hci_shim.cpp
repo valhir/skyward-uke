@@ -82,7 +82,7 @@ static void testVscAndRxFramerAcrossSessions()
   };
   assert(toHost == expectedVsc);
 
-  // Read_Local_Version_Information (0x1001) passes WCN7860's real 0x7fab LMP_Subversion unchanged.
+  // Read_Local_Version_Information (0x1001) passes the controller's real 0x7fab LMP_Subversion unchanged.
   const uint8_t wcnVersionReply[15] = {
       0x04, 0x0e, 0x0c, 0x01, 0x01, 0x10, 0x00,
       0x0e, 0x00, 0x00, 0x0e, 0x1d, 0x00, 0xab, 0x7f,
@@ -699,7 +699,7 @@ static void testLeEventMaskAndLinkReadySynthesis()
   ErhaiBtHciShim shim;
   shim.resetController();
 
-  // 1. WCN7860 0x2003 features: DLE (feat0 & 0x20), 2M PHY (feat1 & 0x01), leFeatures[5] = 0x65 (PAwR bits 43..44 = 0).
+  // 1. WCN7850 0x2003 features: DLE (feat0 & 0x20), 2M PHY (feat1 & 0x01), leFeatures[5] = 0x65 (PAwR bits 43..44 = 0).
   const uint8_t wcnLeFeatEv[15] = {
       0x04, 0x0e, 0x0c, 0x01, 0x03, 0x20, 0x00,
       0x3f, 0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00,
@@ -729,7 +729,7 @@ static void testLeEventMaskAndLinkReadySynthesis()
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 2u && (toCtrl[1][4 + 5] & 0x01u) == 0x01u);
 
-  // HCI_Reset clears learned local LE features; restore WCN7860 0x2003 features afterward.
+  // HCI_Reset clears learned local LE features; restore WCN7850 0x2003 features afterward.
   txIn.push({0x01, 0x03, 0x0c, 0x00});
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(!shim.hasLeFeatures);

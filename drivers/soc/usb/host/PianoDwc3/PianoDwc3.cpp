@@ -9,7 +9,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <LogLine.h>
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include <Sm8750SmmuLock.h>
 #include "XhciHost.h"
 #include "StandalonePolicy.h"
@@ -281,7 +281,7 @@ class PianoDwc3 : public IOService {
     domain.finish(smmuSetup(2), gIdentityTx.held);
     if (!domain.borrow() || !dmaAlloc(Layout::kBytes)) return fail();
     setProperty("piano-usb", arg("piano-usb"), 32);
-    if (pianopower::join(this) != kIOReturnSuccess) { PMstop(); return fail(); }
+    if (sm8750power::join(this) != kIOReturnSuccess) { PMstop(); return fail(); }
     sleepNotifier = registerPrioritySleepWakeInterest(sleepNotice, this, nullptr);
     thread_t t = nullptr;
     retain();
@@ -310,12 +310,12 @@ class PianoDwc3 : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *) override
   {
     IOLockLock(deviceGate);
-    const bool on = state == pianopower::kOn;
+    const bool on = state == sm8750power::kOn;
     if (!on && lease.state == kHoReleased) {
       suspending = true;
       IOLockUnlock(deviceGate);
-      (void)pianopower::cancelSystemSleep("PianoDwc3", "controller on loan");
-      return pianopower::kAckNow;
+      (void)sm8750power::cancelSystemSleep("PianoDwc3", "controller on loan");
+      return sm8750power::kAckNow;
     }
     if (on) suspending = false;
     if (!on && lease.canPoll()) lease.state = parkDevice(device, gadget) ? kHoStarting : kHoUnsafe;
@@ -324,8 +324,8 @@ class PianoDwc3 : public IOService {
     lease.awake = on;
     activity.kick();
     IOLockUnlock(deviceGate);
-    if (unsafe) (void)pianopower::cancelSystemSleep("PianoDwc3", "gadget halt unconfirmed");
-    return pianopower::kAckNow;
+    if (unsafe) (void)sm8750power::cancelSystemSleep("PianoDwc3", "gadget halt unconfirmed");
+    return sm8750power::kAckNow;
   }
 
   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *token) override

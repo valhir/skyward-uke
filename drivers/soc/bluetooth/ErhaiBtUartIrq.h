@@ -51,7 +51,7 @@ struct ErhaiBtWakeGate {
   }
 };
 
-// SM8750 GENI UART S_IRQ_EN narrowing and W1C clearing (Linux include/linux/soc/qcom/geni-se.h, qcom_geni_serial.c).
+// Qualcomm GENI UART S_IRQ_EN narrowing and W1C clearing (Linux include/linux/soc/qcom/geni-se.h, qcom_geni_serial.c).
 struct ErhaiBtGeniIrqOps {
   static constexpr uint32_t kRegSIrqStatus = 0x640u, kRegSIrqEn = 0x644u, kRegSIrqClear = 0x648u,
                             kRegSIrqEnSet = 0x64cu, kRegSIrqEnClear = 0x650u,
