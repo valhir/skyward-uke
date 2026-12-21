@@ -145,7 +145,7 @@ struct Args {
   uint32_t iova, mode, shadow, l6dp, hwcc, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
-  uint32_t noc, socreset, msi, irq, ctxearly, ras;
+  uint32_t noc, socreset, msi, irq, dpMsi, ctxearly, ras;
   uint32_t rddm, q6dump, rxdmaDiag, q6peek, dpFull23, pmkSleepClk, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
@@ -251,6 +251,9 @@ void readArgs()
   // piano-wifi-irq=1: opt-in DesignWare PCIe iMSI -> GIC SPI 141 (INTID 173, level-high) event-driven wakeup.
   // Default 0 keeps polled waitForTx() for safe A/B until verified live; inspect via machdep.piano_wifi_irq_stats.
   gArgs.irq = bootArg("piano-wifi-irq", 0) ? 1u : 0u;
+  // piano-wifi-dp-msi=1: opt-in WCN7850 SRNG MSI1 programming for REO2SW1..4(+5..8), WBM2SW0/2/3/4(+5),
+  // REO2SW0, REO_STATUS, and CE1/2/7_DST_ST. Default 0 keeps SRNGs polled and bit-identical for safe A/B.
+  gArgs.dpMsi = bootArg("piano-wifi-dp-msi", 0) ? 1u : 0u;
   // piano-wifi-ctxearly=1: the MHI context registers written before the doorbell as well (the 2026-11-12 boots did; the MHI host
   //   writes them only once the device reports READY, which level 4 does in any case);
   gArgs.ctxearly = bootArg("piano-wifi-ctxearly", 0);
@@ -2026,11 +2029,14 @@ void msiIrqDisarm(const char *why)
          __atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE));
 }
 
+void srngMsiDisarmOnStorm();
+
 void msiIrqCheckStormFallback()
 {
   if (!__atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE)) return;
   if (__atomic_exchange_n(&gMsiIrqStormLogged, 1u, __ATOMIC_ACQ_REL)) return;
   if (gMsiIrqSpiRegistered) (void)armcpu_spi_set_enabled(kDwMsiIntid, false);
+  srngMsiDisarmOnStorm();
   note("msi-irq: empty-IRQ storm detected (>%u empty); receiver disabled, SPI %u masked, falling back to polling",
        kDwMsiEmptyStormLimit, kDwMsiSpi);
 }
@@ -3969,6 +3975,9 @@ static __attribute__((noinline)) void level6DpPhase1()
   if (gDpPlanned) {
     gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
     gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
+    const bool dpMsiOn = dpMsiShouldEnable(gArgs.dpMsi != 0, gArgs.irq != 0,
+                                           __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0u, gMsiSinkBus);
+    dpConfigureMsi(gDp, dpMsiOn, gMsiSinkBus, kMsiSinkData);
     prepareDpConfig();
   }
   const uint32_t last = gArgs.l8blocks < uint32_t(kDpBlockReoSetup) ? gArgs.l8blocks : uint32_t(kDpBlockReoSetup);
@@ -3991,6 +4000,7 @@ static __attribute__((noinline)) void linkBeforeInit(void *)
   if (!gDpPlanned || (!gArgs.l6dp && !(gArgs.level >= 8 && (gArgs.l8 & kL8Rings)))) return;
   const uint32_t last = gArgs.l8blocks < uint32_t(kDpBlocks - 1) ? gArgs.l8blocks : uint32_t(kDpBlocks - 1);
   if (last >= kDpBlockCc) {
+    if (gDp.msiEnabled && !__atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE)) dpConfigureMsi(gDp, false, 0, 0);
     gSyncNotes = 1;
     dpProgramRange(gDp, gChipIo, kDpBlockCc, last, dpTraceBlock);
     note("level 6: DP phase 2 before WMI_INIT: blocks %u/%u programmed %u hwcc %u (reo0=%#x reo1=%#x wbm0=%#x wbm1=%#x "
@@ -4056,6 +4066,9 @@ void level8Program(const char *where)
   if (gDpPlanned) {
     gDp.stockMmio = (gArgs.l6pre & kPreStockDpMmio) != 0;
     gDp.stockSrngReset = (gArgs.l6pre & kPreStockSrngReset) != 0;
+    const bool dpMsiOn = dpMsiShouldEnable(gArgs.dpMsi != 0, gArgs.irq != 0,
+                                           __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0u, gMsiSinkBus);
+    dpConfigureMsi(gDp, dpMsiOn, gMsiSinkBus, kMsiSinkData);
     prepareDpConfig();
   }
   gSyncNotes = 1;
@@ -4558,6 +4571,9 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   } else if (wantRx) {
     note("level 6: the receive rings: not planned: host HttRx state allocation was refused");
   }
+  const bool dpMsiOn = dpMsiShouldEnable(gArgs.dpMsi != 0, gArgs.irq != 0,
+                                         __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0u, gMsiSinkBus);
+  ceConfigureMsi(gCe, dpMsiOn, gMsiSinkBus, kMsiSinkData);
   ceProgram(gCe, gChipIo);
   unsigned posted = 0;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) posted += cePostRx(gCe, gChipIo, i);
@@ -4587,8 +4603,10 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.htt = gHttPlanned ? &gHtt : nullptr;
   options.msiBus = gMsiSinkBus;
   options.msiDataBase = kMsiSinkData;
-  note("level 6: ring MSI targets: MHI ER[0/1] vectors 1/2 enabled; HTT 56-byte MSI=%s (ERR_DST/MON_STATUS/TX_MON_DST); CE and REO/WBM/TCL SRNGs polled (no MSI programmed)",
-       (gArgs.l6pre & kPreStockHtt56Msi) ? "on" : "off");
+  note("level 6: ring MSI targets: MHI ER[0/1] vectors 1/2 enabled; HTT 56-byte MSI=%s (ERR_DST/MON_STATUS/TX_MON_DST); "
+       "dp_msi=%u ce_msi_rings=%u dp_msi_rings=%u addr=%#llx data_base=%#x",
+       (gArgs.l6pre & kPreStockHtt56Msi) ? "on" : "off", dpMsiOn ? 1u : 0u, gCe.msiRings,
+       gDpPtr ? gDp.msiRings : 0u, (unsigned long long)gMsiSinkBus, uint32_t(kMsiSinkData));
   options.captureFwlog = (gArgs.fwlog & 2u) != 0;
   if (gArgs.fwlog & 4u) {
     if (!gFwlogFullBuf) gFwlogFullBuf = static_cast<uint8_t *>(IOMallocZero(kFwlogFullMaxBytes));
@@ -5299,11 +5317,23 @@ int sysctlIrqStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   const uint32_t stormFallback = __atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE);
   const uint32_t vectors = __atomic_load_n(&gMsiIrqVectors, __ATOMIC_ACQUIRE);
   const uint32_t stock56Msi = (gArgs.l6pre & kPreStockHtt56Msi) ? 1u : 0u;
-  char line[192];
+  const uint32_t dpMsi = ((gDpPtr && gDp.msiEnabled) || gCe.msiEnabled) ? 1u : 0u;
+  const uint32_t msiRings = (gDpPtr ? gDp.msiRings : 0u) + gCe.msiRings;
+  uint32_t htt56MsiRings = 0;
+  if (gHttPtr && stock56Msi && gMsiSinkBus) {
+    for (unsigned i = 0; i < kHttMaxRings; ++i) {
+      const HttRing &r = gHtt.ring[i];
+      if (r.announced && (r.htt == kHttRingRxdmaNonMonitorDest || r.htt == kHttRingTxMonDst ||
+                          r.htt == kHttRingRxdmaMonitorStatus))
+        ++htt56MsiRings;
+    }
+  }
+  char line[256];
   snprintf(line, sizeof line,
-           "enabled=%u attached=%u spi=%u intid=%u irqs=%llu empty=%llu storm_fallback=%u vectors=0x%08x htt56_msi=%u",
+           "enabled=%u attached=%u spi=%u intid=%u irqs=%llu empty=%llu storm_fallback=%u vectors=0x%08x "
+           "htt56_msi=%u dp_msi=%u msi_rings=%u htt_srng_sent=%u htt56_msi_rings=%u",
            enabled, attached, kDwMsiSpi, kDwMsiIntid, (unsigned long long)irqs, (unsigned long long)empty,
-           stormFallback, vectors, stock56Msi);
+           stormFallback, vectors, stock56Msi, dpMsi, msiRings, gLink.srngSent, htt56MsiRings);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -7571,6 +7601,13 @@ bool level8Transmit(uint64_t now)
   return slice == TxSlice::blocked;
 }
 
+void srngMsiDisarmOnStorm()
+{
+  if (gChipDead || !gBarVa) return;
+  if (gCe.msiEnabled) ceDisableMsi(gCe, gChipIo);
+  if (gDpPtr && gDp.msiEnabled) dpDisableMsi(gDp, gChipIo);
+}
+
 void waitForTx(bool blocked, bool controlBusy, uint64_t now)
 {
   msiIrqCheckStormFallback();
@@ -7579,6 +7616,7 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
     const bool bgScanInFlight = gBgScan == kBgScanSent;
     const bool bgScanDone = bgScanInFlight && __atomic_load_n(&gBgScanDone, __ATOMIC_ACQUIRE);
     const bool irqActive = __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0u;
+    const bool dpMsiActive = irqActive && ((gDpPtr && gDp.msiEnabled) || gCe.msiEnabled);
     if (dpTrafficPending(gDp) || bgScanDone || (irqActive && msiIrqConsumeWake(&gIrqWake))) {
       gTxIdleBackoff.reset();
       IOLockUnlock(gTxLock);
@@ -7588,7 +7626,9 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
     const bool allowBackoff = !blocked && !controlBusy && gL8.live && gSta.authorized &&
                               gSta.step == kStaAssociated && !gSta.disconnect;
     const uint32_t rawMaxIdleMs = __atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE);
-    const uint32_t maxIdleMs = bgScanEffectiveIdlePollMs(bgScanInFlight, rawMaxIdleMs);
+    const uint32_t irqIdleMs = msiIrqIdleWatchdogMs(dpMsiActive, bgScanInFlight, kTxIdlePollBgScanCapMs,
+                                                    rawMaxIdleMs, kTxIdlePollMaxMs);
+    const uint32_t maxIdleMs = bgScanEffectiveIdlePollMs(bgScanInFlight, irqIdleMs);
     const uint32_t backoffSleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
     const uint32_t rawSleepUs = msiIrqEffectiveSleepUs(irqActive, active, allowBackoff, maxIdleMs, backoffSleepUs);
     const uint64_t bgScanTimeoutAt = gBgScanAt + gArgs.scanWaitMs + 3000u;

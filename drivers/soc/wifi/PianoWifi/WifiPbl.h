@@ -327,4 +327,14 @@ inline uint32_t msiIrqEffectiveSleepUs(bool irqActive, bool active, bool allowBa
   return watchdogMs * 1000u;
 }
 
+// When data-path SRNG MSIs are live (dpMsiActive=true) and not scanning in background, allow the idle
+// safety watchdog to back off to dpMsiMaxMs (100 ms -> 10 Hz) instead of the polled 16 ms default.
+inline constexpr uint32_t msiIrqIdleWatchdogMs(bool dpMsiActive, bool bgScanInFlight, uint32_t bgScanCapMs,
+                                               uint32_t maxIdleMs, uint32_t dpMsiMaxMs)
+{
+  if (!dpMsiActive) return maxIdleMs;
+  const uint32_t target = bgScanInFlight ? bgScanCapMs : dpMsiMaxMs;
+  return target > maxIdleMs ? target : maxIdleMs;
+}
+
 }  // namespace pianowifi
