@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 89
+local = 90
 platform = 3
 
 [categories]
@@ -952,4 +952,10 @@ classification = "generic_k27"
 summary = "[PATCH] vm: boost demand swap-in I/O tier until next user boundary"
 risk = "本仓默认传 native-ufs-root=1 故默认开启（vm_compressor=2 下不触发；vm_compressor=4 下可用 vm-swapin-io=0 关闭）；sysctl 位于 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1 且在 #if DEVELOPMENT || DEBUG 之外；sleh.c 入口清零覆盖下次 user abort/SVC；待 colima 构建与实机 A/B 验证"
 duplicate_check = "导入自 UniXNU@ffab0a3（保留原 diff 并补全 SPDX/来源头），未发现与本索引中其他条目重复"
+
+[patches."local/muyu-cpuidle-raw-residency-sysctl.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: export raw per-core per-state cpuidle residency ns counters"
+risk = "只读 sysctl machdep.piano_cpuidle_raw，读取已有 piano_idle[cpu] 计数器并按 CNTFRQ_EL0 防溢出换算 ns；零轮询、零热路径开销，待内核构建与实机 CP1 验证"
+duplicate_check = "未发现与本索引中其他条目重复"
 

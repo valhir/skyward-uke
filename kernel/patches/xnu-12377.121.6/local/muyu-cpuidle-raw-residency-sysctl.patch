@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: xiaomipad7pro-macos <muyu@local>
+Date: Mon, 21 Dec 2026 11:45:00 +0800
+Subject: [PATCH] arm64: export raw per-core per-state cpuidle residency ns counters
+
+Add read-only sysctl machdep.piano_cpuidle_raw formatting the existing
+piano_idle[cpu] counters (entries, raw ticks, overflow-safe cumulative
+residency ns via CNTFRQ_EL0, rejected, denied, short_wfi, timer, ipi,
+reset_resumes, and active inflight_ns) on demand. Zero polling and zero
+hot-path overhead; existing machdep.piano_cpuidle output is unchanged.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index d9243f3..9d2fa58 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -115,6 +115,7 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
+ #if defined(XNU_VM_GUEST)
+ /* piano (k27 0061): the PSCI CPU idle counters (UniXNU-piano docs/power.md) */
+ extern size_t piano_cpuidle_format(char *buf, size_t len);
++extern size_t piano_cpuidle_format_raw(char *buf, size_t len);
+ extern int piano_cpuidle_level(void);
+ extern int piano_cpuidle_set_level(int level);
+ 
+@@ -138,6 +139,26 @@ SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle,
+     0, 0, sysctl_piano_cpuidle, "A",
+     "piano-cpuidle: entries and residency per CPU and state");
+ 
++static int
++sysctl_piano_cpuidle_raw SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t len = 4096;
++	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
++	if (buf == NULL) {
++		return ENOMEM;
++	}
++	size_t n = piano_cpuidle_format_raw(buf, len);
++	int error = SYSCTL_OUT(req, buf, n + 1);
++	kfree_data(buf, len);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_cpuidle_raw,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_cpuidle_raw, "A",
++    "piano-cpuidle: raw per-CPU per-state entry and cumulative residency ns counters");
++
+ static int
+ sysctl_piano_cpuidle_level SYSCTL_HANDLER_ARGS
+ {
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index aa4128b..a358750 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -1450,6 +1450,61 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+ 	thread_call_enter_delayed(piano_cpuidle_call, deadline);
+ }
+ 
++static inline uint64_t
++piano_ticks_to_ns(uint64_t ticks, uint64_t freq)
++{
++	if (freq == 0) {
++		return 0;
++	}
++	uint64_t sec = ticks / freq;
++	uint64_t rem = ticks % freq;
++	return sec * NSEC_PER_SEC + (rem * NSEC_PER_SEC) / freq;
++}
++
++size_t
++piano_cpuidle_format_raw(char *buf, size_t len)
++{
++	if (len == 0) {
++		return 0;
++	}
++	const uint64_t freq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	const uint64_t now = piano_counter();
++	const uint64_t now_ns = piano_ticks_to_ns(now, freq);
++	size_t n = (size_t)snprintf(buf, len,
++	    "freq_hz=%llu now_ticks=%llu now_ns=%llu level=%d max=%d mode=%s\n",
++	    (unsigned long long)freq, (unsigned long long)now, (unsigned long long)now_ns,
++	    os_atomic_load(&piano_cpuidle_cur, relaxed), piano_cpuidle_max,
++	    piano_osi ? "osi" : "pc");
++	unsigned max = (unsigned)ml_get_max_cpu_number();
++	for (unsigned cpu = 0; cpu <= max && cpu < MAX_CPUS && n + 1 < len; cpu++) {
++		const struct piano_idle_cpu *pc = &piano_idle[cpu];
++		if (!pc->ready || pc->table == NULL) {
++			n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "cpu=%u ready=0\n", cpu);
++			continue;
++		}
++		const uint64_t t0 = os_atomic_load(&pc->idle_enter_t0, acquire);
++		const uint64_t inflight_ns = (t0 != 0 && now > t0) ? piano_ticks_to_ns(now - t0, freq) : 0;
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "cpu=%u ready=1", cpu);
++		for (int l = 0; l < PIANO_IDLE_LEVELS && n + 1 < len; l++) {
++			const uint64_t ticks = pc->ticks[l];
++			n += (size_t)snprintf(buf + n, len > n ? len - n : 0,
++			    " state=%s entries=%llu ticks=%llu ns=%llu rejected=%llu denied=%llu",
++			    pc->table[l].name, (unsigned long long)pc->entries[l],
++			    (unsigned long long)ticks, (unsigned long long)piano_ticks_to_ns(ticks, freq),
++			    (unsigned long long)pc->rejected[l], (unsigned long long)pc->denied[l]);
++		}
++		const cpu_data_t *cdp = cpu_datap((int)cpu);
++		const uint64_t tc = cdp != NULL ? cdp->cpu_stat.timer_cnt : 0;
++		const uint64_t ic = cdp != NULL ? cdp->cpu_stat.ipi_cnt : 0;
++		n += (size_t)snprintf(buf + n, len > n ? len - n : 0,
++		    " short_wfi=%llu timer=%llu ipi=%llu reset_resumes=%llu inflight_ns=%llu\n",
++		    (unsigned long long)pc->short_wfi, (unsigned long long)tc,
++		    (unsigned long long)ic, (unsigned long long)pc->reset_resumes,
++		    (unsigned long long)inflight_ns);
++	}
++	return n < len ? n : len - 1;
++}
++
+ size_t
+ piano_cpuidle_format(char *buf, size_t len)
+ {
+@@ -3271,6 +3326,12 @@ piano_cpuidle_format(char *buf, size_t len)
+ 	return (size_t)snprintf(buf, len, "not built\n");
+ }
+ 
++size_t
++piano_cpuidle_format_raw(char *buf, size_t len)
++{
++	return (size_t)snprintf(buf, len, "not built\n");
++}
++
+ int
+ piano_cpuidle_level(void)
+ {
+diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
+index 6f3f017..a7e813d 100644
+--- a/osfmk/arm64/piano_pm.h
++++ b/osfmk/arm64/piano_pm.h
+@@ -26,6 +26,7 @@ void piano_cpuidle_reset_resume(cpu_data_t *cdp);
+ __BEGIN_DECLS
+ /* machdep.piano_cpuidle (string) and machdep.piano_cpuidle_level (int, read-write up to the boot argument's level) */
+ size_t piano_cpuidle_format(char *buf, size_t len);
++size_t piano_cpuidle_format_raw(char *buf, size_t len);
+ int piano_cpuidle_level(void);
+ int piano_cpuidle_set_level(int level);
+ /*
