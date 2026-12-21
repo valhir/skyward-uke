@@ -40,10 +40,13 @@
 #include <stdio.h>
 #endif
 #include "DpuClean.h"
+#include "DpuCompose.h"
 #include "DpuCursor.h"
+#include "DpuDirectScanout.h"
 #include "DpuSmmu.h"
 #include "DpuCadence.h"
 #include "DpuScale.h"
+#include "DpuYuvQseed.h"
 #include "PianoDpuFlipClient.h"
 
 namespace pianodpu {
@@ -349,6 +352,14 @@ struct Config {
   uint32_t cursorPipe = 0;
   bool cursorLab = false;
   bool runtimeControlsInitialized = false;
+  // Wave 3 V3 DPU default-OFF gates (DpuDirectScanout.h / DpuYuvQseed.h / DpuCompose.h).
+  direct_scanout::Config directScanout{};
+  yuv_qseed::Config yuvQseed{};
+  compose::Config compose{};
+  uint32_t v3DirectScanoutLive = 0;   // machdep.piano_dpu_direct_scanout (default 0 OFF)
+  uint32_t v3YuvLive = 0;             // machdep.piano_dpu_yuv (default 0 OFF)
+  uint32_t v3QseedExactLive = 0;      // machdep.piano_dpu_qseed_exact (default 0 OFF)
+  uint32_t v3MultiLayerLive = 0;      // machdep.piano_dpu_multilayer (default 0 OFF)
 };
 
 enum class State : uint8_t { off, ready, failed };

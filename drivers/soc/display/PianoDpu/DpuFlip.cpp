@@ -260,6 +260,48 @@ void registerCleanThreadsSysctl(uint32_t *hw, uint32_t *cfg)
   sysctl_register_oid(&gCleanThreadsOid);
   gCleanThreadsRegistered = true;
 }
+
+int v3GateSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
+{
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  uint32_t *target = static_cast<uint32_t *>(arg1);
+  if (!target) return EINVAL;
+  int value = int(__atomic_load_n(target, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  __atomic_store_n(target, uint32_t(value), __ATOMIC_RELEASE);
+  note("V3 gate %s=%d (default-OFF staged control; no active flip switch until CP3 wiring)", oid->oid_name, value);
+  return 0;
+}
+
+struct sysctl_oid gV3GateOids[4];
+bool gV3GatesRegistered = false;
+void registerV3GateSysctls(flip::Config *cfg)
+{
+  if (!cfg || gV3GatesRegistered) return;
+  const char *names[4] = {
+      "piano_dpu_direct_scanout", "piano_dpu_yuv",
+      "piano_dpu_qseed_exact", "piano_dpu_multilayer"};
+  uint32_t *live[4] = {
+      &cfg->v3DirectScanoutLive, &cfg->v3YuvLive,
+      &cfg->v3QseedExactLive, &cfg->v3MultiLayerLive};
+  for (unsigned i = 0; i < 4; ++i) {
+    auto &oid = gV3GateOids[i];
+    bzero(&oid, sizeof oid);
+    oid.oid_parent = &sysctl__machdep_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = names[i];
+    oid.oid_arg1 = live[i];
+    oid.oid_handler = v3GateSysctl;
+    oid.oid_fmt = "I";
+    oid.oid_descr = "PianoDpu V3 default-OFF stage gate (0 or 1)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+  }
+  gV3GatesRegistered = true;
+}
 void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
 {
   if (threads > kMaxCleanThreads) threads = kMaxCleanThreads;
@@ -1102,6 +1144,14 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.cursorCopyQos = bootArg("piano-dpu-cursor-copy-qos", 0) != 0;
   cfg.cursorFullClean = bootArg("piano-dpu-cursor-full-clean", 0) != 0;
   cfg.cursorLab = bootArg("piano-dpu-cursor-lab", 0) != 0;
+  cfg.directScanout.enabled = bootArg("piano-dpu-direct-scanout", 0) != 0;
+  cfg.yuvQseed.yuvEnabled = bootArg("piano-dpu-yuv", 0) != 0;
+  cfg.yuvQseed.qseedExactEnabled = bootArg("piano-dpu-qseed-exact", 0) != 0;
+  cfg.compose.multiLayerEnabled = bootArg("piano-dpu-multilayer", 0) != 0;
+  cfg.v3DirectScanoutLive = cfg.directScanout.enabled;
+  cfg.v3YuvLive = cfg.yuvQseed.yuvEnabled;
+  cfg.v3QseedExactLive = cfg.yuvQseed.qseedExactEnabled;
+  cfg.v3MultiLayerLive = cfg.compose.multiLayerEnabled;
   cfg.cursorRewriteCtlLive = cfg.cursorRewriteCtl;
   cfg.cursorCopyQosLive = cfg.cursorCopyQos;
   cfg.cursorFullCleanLive = cfg.cursorFullClean;
@@ -1113,6 +1163,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   gHw.cleanSkip = cfg.cleanSkip;
   gHw.cleanThreads = cfg.cleanThreads;
   if (cfg.level == 4) registerCleanThreadsSysctl(&gHw.cleanThreads, &cfg.cleanThreads);
+  if (cfg.level == 4) registerV3GateSysctls(&cfg);
   if (cfg.level == 4 && (cfg.cursorEnabled || cfg.cursorLab)) registerCursorControlSysctls(&cfg);
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
   note("B1b: piano-dpu-flip=%u irq=%u clean=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u clean-threads=%u cadence=%u s cursor=%u ubwc=%u cursor-diag=%u cursor-rewrite-ctl=%u cursor-full-clean=%u cursor-lab=%u",
