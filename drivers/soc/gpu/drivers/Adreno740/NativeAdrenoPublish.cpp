@@ -111,7 +111,7 @@ IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 volatile bool gPollerStarted=false;
 uint32_t gMailboxWait=0; /* IOLockSleep/Wakeup event under g.lock */
-volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kMinBackoffMs; /* default 1 ms = legacy polling; worst-case added latency = max_ms (1..16 ms) */
+volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kDefaultBackoffMs; /* default 16 ms adaptive (1=legacy A/B); worst-case added latency = max_ms (1..16 ms) */
 native_adreno_mailbox::Stats gMailboxStats{};
 static uint64_t mailboxNowUs(void)
 {
@@ -507,7 +507,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         const uint32_t maxMs=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
         if(!native_adreno_mailbox::adaptiveEnabled(maxMs)) {
             backoff.reset();
-            IOSleep(1);
+            IOSleep(1); // no-poll-exempt: explicit 1 ms A/B baseline mode when machdep.muyu_gpu_mailbox_backoff_max_ms=1
             volatile uint32_t *words=__atomic_load_n(&gMailboxWords,__ATOMIC_ACQUIRE);
             const AGXDeviceUserClient *curOwner=__atomic_load_n(&gMailboxOwner,__ATOMIC_ACQUIRE);
             lastOwner=curOwner;

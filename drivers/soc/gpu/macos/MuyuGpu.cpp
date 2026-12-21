@@ -185,7 +185,7 @@ void progressLoggerThread(void *, wait_result_t)
             if (current == __atomic_load_n(&muyu_gpu_thermal_cap_level, __ATOMIC_ACQUIRE))
                 IOLockSleepDeadline(lock, &gBridgeLock, mach_absolute_time() + ticksToSleep, THREAD_UNINT);
             IOLockUnlock(lock);
-        } else IOSleep(100);
+        } else IOSleep(100); // no-poll-exempt: fallback when IOLockAlloc failed
     }
 }
 
@@ -232,7 +232,7 @@ bool MuyuGpu::start(IOService *provider)
             return 0;
         };
         gMuyuGpuMailboxOid.oid_fmt = "I";
-        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy, 2..16=adaptive; worst-case added latency=max_ms)";
+        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy, 2..16=adaptive, default 16; worst-case added latency=max_ms)";
         gMuyuGpuMailboxOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuMailboxOid);
 

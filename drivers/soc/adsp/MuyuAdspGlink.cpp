@@ -213,6 +213,22 @@ void wake(uint32_t bits)
   thread_wakeup_prim((event_t)(uintptr_t)&gPending, FALSE, THREAD_AWAKENED);
 }
 
+// Sleep up to ms, waking immediately on muyu_adsp_request_stop() without polling MMIO.
+void sleepStoppableMs(uint32_t ms)
+{
+  if (!ms || stopRequested()) return;
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+  while (!stopRequested()) {
+    assert_wait_deadline((event_t)(uintptr_t)&gPending, THREAD_UNINT, deadline);
+    if (stopRequested()) {
+      clear_wait(current_thread(), THREAD_AWAKENED);
+      return;
+    }
+    if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) return;
+  }
+}
+
 // Primary interrupt handler for IPCC SPI 229 (INTID 261): no locks, no allocation, no logs.
 void ipccIrq(void *)
 {
@@ -853,7 +869,7 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
     if (rc != ENOENT && rc != ENXIO && rc != EIO) return rc;
     if (i == sizeof pauses / sizeof pauses[0]) return rc;
     if (!i) say("firmware not readable yet (%s: %d); retrying", path, rc);
-    for (uint32_t s = 0; s < pauses[i] * 10u && !stopRequested(); ++s) IOSleep(100);
+    sleepStoppableMs(pauses[i] * 1000u);
   }
 }
 
@@ -1084,7 +1100,7 @@ void stopTransport()
 {
   __atomic_store_n(&gIrqBlocked, 1u, __ATOMIC_SEQ_CST);
   if (gIrqAttached) (void)armcpu_spi_set_enabled(MUYU_ADSP_IPCC_INTID, false);
-  while (__atomic_load_n(&gIrqActive, __ATOMIC_SEQ_CST)) IOSleep(1);
+  while (__atomic_load_n(&gIrqActive, __ATOMIC_SEQ_CST)) IOSleep(1); // no-poll-exempt: one-time IRQ drain on transport stop
   if (gStateLock) IOLockLock(gStateLock);
   gIrqAttached = gDoorbellsOn = gGlinkStarted = false;
   // Do not shut down an ADSP that was already running on entry.
@@ -1106,7 +1122,7 @@ bool startTransport()
     if (attempt) {
       const unsigned delayMs = 250u << (attempt - 1u);
       say("startup retry %u in %u ms", attempt, delayMs);
-      for (unsigned ms = 0; ms < delayMs && !stopRequested(); ms += 50) IOSleep(50);
+      sleepStoppableMs(delayMs);
       if (stopRequested()) break;
       IOLockLock(gStateLock);
       gStatus.error = 0;
@@ -1258,7 +1274,7 @@ void muyu_adsp_start()
 {
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return;
-  while (__atomic_load_n(&gSurveyBusy, __ATOMIC_SEQ_CST)) IOSleep(1);
+  while (__atomic_load_n(&gSurveyBusy, __ATOMIC_SEQ_CST)) IOSleep(1); // no-poll-exempt: one-time startup wait for in-flight survey
   gCfg = buildAdspConfig();
   IOLock *stateLock = IOLockAlloc();
   IOLock *scmLock = IOLockAlloc();

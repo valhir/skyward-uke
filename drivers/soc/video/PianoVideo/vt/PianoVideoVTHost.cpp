@@ -664,7 +664,7 @@ void worker(void *arg,wait_result_t){
       if(!nativeStarted&&s->zcState==Session::ZcAuto&&s->pendingPrefetch){
         IOLockLock(s->lock);
         if(!s->stopping&&!s->firstError&&!s->workEvent&&!s->guest.replied){
-          uint64_t dl=0;clock_interval_to_deadline(20u,kMillisecondScale,&dl);
+          uint64_t dl=0;clock_interval_to_deadline(20u,kMillisecondScale,&dl); // no-poll-exempt: one-time frame-0 ZcAuto Dbuf reply wait
           IOLockSleepDeadline(s->lock,&s->workEvent,dl,THREAD_UNINT);
         }
         s->workEvent=false;
@@ -742,7 +742,7 @@ void worker(void *arg,wait_result_t){
         IOLockLock(s->lock);
         if(!s->stopping&&!s->firstError&&!s->workEvent){
           uint64_t dl=0;
-          clock_interval_to_deadline(10u,kMillisecondScale,&dl);
+          clock_interval_to_deadline(100u,kMillisecondScale,&dl); // idle worker wakes immediately on workEvent
           IOLockSleepDeadline(s->lock,&s->workEvent,dl,THREAD_UNINT);
         }
         s->workEvent=false;
@@ -1328,7 +1328,7 @@ void encWorker(void *arg, wait_result_t) {
     if (didWork) continue;
     IOLockLock(s->lock);
     if (!s->stopping && !s->firstError && !s->workEvent) {
-      uint64_t dl = 0; clock_interval_to_deadline((hasPending || finish) ? 1u : 10u, kMillisecondScale, &dl);
+      uint64_t dl = 0; clock_interval_to_deadline((hasPending || finish) ? 1u : 100u, kMillisecondScale, &dl); // no-poll-exempt: 1 ms active encode/drain completion wait; idle is 100 ms + workEvent
       IOLockSleepDeadline(s->lock, &s->workEvent, dl, THREAD_UNINT);
     }
     s->workEvent = false;

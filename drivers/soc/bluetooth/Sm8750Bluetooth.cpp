@@ -1258,7 +1258,7 @@ void Sm8750Bluetooth::wakePeerForTx(Port &p)
     if (now < t0 + 2000)
       gHw.udelay(gHw.ctx, 200);
     else
-      IOSleep(1);
+      IOSleep(1); // no-poll-exempt: bounded 50 ms IBS WAKE_IND handshake wait
   }
   const uint32_t ios = detail::seRd(p, kGeniIos);
   const bool gotAck = !fIbs.waitingAck || !fIbs.peerAsleep;
@@ -1534,7 +1534,7 @@ void Sm8750Bluetooth::levels()
     for (unsigned i = 0; i < 30 && rc == Sm8750BtFwNotReady && !hwCancelled(nullptr); ++i) {
       rc = sm8750_bt_firmware_open(&partition);
       if (rc == Sm8750BtFwNotReady)
-        for (unsigned t = 0; t < 20 && !hwCancelled(nullptr); ++t) IOSleep(50);
+        for (unsigned t = 0; t < 10 && !hwCancelled(nullptr); ++t) IOSleep(100); // no-poll-exempt: bounded 1 s retry wait for firmware partition readiness
     }
     if (rc) {
       note("level 4 not run: no firmware partition (%d: %s); %s", rc, sm8750_bt_firmware_error(rc),
@@ -1700,7 +1700,7 @@ void Sm8750Bluetooth::run()
     }
     if (!slept && !fStopping) {
       IOLockUnlock(fLock);
-      if (!fastYield) IOSleep(1);  // GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
+      if (!fastYield) IOSleep(1); // no-poll-exempt: GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
       IOLockLock(fLock);
     }
   }
