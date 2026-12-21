@@ -86,11 +86,13 @@ static constexpr uint32_t kRegPerfState = 0x320u;
 static constexpr unsigned kMaxLut = 40u;
 
 static int gCpuGovernor = 0; // 0 = legacy polling governor (default), 1 = scheduler-driven PELT governor
+static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-deadline DVFS floor in gov1
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
 static struct sysctl_oid gGovOid;
+static struct sysctl_oid gDeadlineDvfsOid;
 static struct sysctl_oid gCapPerfOid;
 static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
@@ -656,6 +658,7 @@ static void resetSchedStateForEnable()
     memset(tracker.cores, 0, sizeof(tracker.cores));
     __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+    tracker.resetDeadlineActive();
     tracker.base = mach_absolute_time();
     for (unsigned d = 0; d < SchedState::kMaxDomains; ++d) {
         if (!__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
@@ -827,8 +830,20 @@ static void publish(IOService *svc, const Snapshot &s)
     svc->setProperty("PmicTempValid", s.power.pmic != -2049);
     number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
     number("CpuGovernor", uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
+    number("CpuDeadlineDvfs", uint32_t(__atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED)));
     svc->setProperty("CpuInputBoosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     svc->setProperty("CpuCswCpuIdBad", __atomic_load_n(&schedState.cswCpuIdBad, __ATOMIC_RELAXED), 64);
+    uint64_t wiNotifyTotal = 0, wiLateTotal = 0, wiFloorHitsTotal = 0, wiOverrunTotal = 0;
+    for (unsigned d = 0; d < 3; ++d) {
+        wiNotifyTotal += __atomic_load_n(&tracker.deadline[d].notifyCount, __ATOMIC_RELAXED);
+        wiLateTotal += __atomic_load_n(&tracker.deadline[d].lateCount, __ATOMIC_RELAXED);
+        wiFloorHitsTotal += __atomic_load_n(&tracker.deadline[d].floorHits, __ATOMIC_RELAXED);
+        wiOverrunTotal += __atomic_load_n(&tracker.deadline[d].overrunCount, __ATOMIC_RELAXED);
+    }
+    svc->setProperty("WiNotifyTotal", wiNotifyTotal, 64);
+    svc->setProperty("WiLateTotal", wiLateTotal, 64);
+    svc->setProperty("WiFloorHitsTotal", wiFloorHitsTotal, 64);
+    svc->setProperty("WiOverrunTotal", wiOverrunTotal, 64);
     if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
     else svc->removeProperty("BatteryPercent");
     auto temperature = [svc](const char *key, int32_t value) {
@@ -1469,6 +1484,31 @@ bool MuyuThermal::start(IOService *provider)
     gGovOid.oid_descr = "SM8635 CPU frequency governor (0=legacy polling, 1=scheduler-driven PELT)";
     gGovOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gGovOid);
+
+    auto dlCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        if (!value)
+            tracker.resetDeadlineActive();
+        return 0;
+    };
+    gDeadlineDvfsOid.oid_parent = &sysctl__machdep_children;
+    gDeadlineDvfsOid.oid_number = OID_AUTO;
+    gDeadlineDvfsOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gDeadlineDvfsOid.oid_name = "muyu_cpu_deadline_dvfs";
+    gDeadlineDvfsOid.oid_arg1 = &gCpuDeadlineDvfs;
+    gDeadlineDvfsOid.oid_arg2 = 0;
+    gDeadlineDvfsOid.oid_handler = dlCtl;
+    gDeadlineDvfsOid.oid_fmt = "I";
+    gDeadlineDvfsOid.oid_descr = "SM8635 gov1 frame-deadline DVFS floor from work_interval_notify (0=off/telemetry-only, 1=on)";
+    gDeadlineDvfsOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDeadlineDvfsOid);
 
     auto capCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);
