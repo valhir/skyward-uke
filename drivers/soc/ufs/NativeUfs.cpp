@@ -2841,8 +2841,11 @@ static void nvramLogThread (void *, wait_result_t)
   const uint64_t pstoreBytes = MuyuConfig::get ("pstore-console-size", uint64_t(0x100000), opts);
   if ((pstoreBase & 4095ULL) || pstoreBytes < 0x10000ULL || pstoreBytes > 0x400000ULL || (pstoreBytes & 4095ULL)) return;
   const uint64_t totalBlocks = pstoreBytes / 4096ULL;
-  if (!gAllowedLog.fits (totalBlocks) || !ufsRangeFitsRead10 (gAllowedLog.first, totalBlocks)) {
-    IOLog ("NativeUfs: nvram-log: macos_nvram range invalid for %llu blocks\n", totalBlocks);
+  constexpr uint64_t guardBlocks = 2ULL; // Reserve LBAs 0..1 (8 KiB) for boot/guard/boot_guard.h dual-slot records.
+  if (!gAllowedLog.fits (guardBlocks + totalBlocks) ||
+      !ufsRangeFitsRead10 (gAllowedLog.first + guardBlocks, totalBlocks)) {
+    IOLog ("NativeUfs: nvram-log: macos_nvram range invalid for %llu blocks (+%llu guard blocks)\n",
+           totalBlocks, guardBlocks);
     return;
   }
   const uintptr_t va = mapPhys (pstoreBase, pstoreBytes, gLogPstoreMap);
@@ -2856,7 +2859,7 @@ static void nvramLogThread (void *, wait_result_t)
     return;
   }
   gLogPanicBounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, kUfsDmaGranule));
-  gLogRegionFirst = gAllowedLog.first;
+  gLogRegionFirst = gAllowedLog.first + guardBlocks;
   gLogRegionBlocks = totalBlocks;
   gLogPstoreBytes = pstoreBytes;
   __atomic_store_n (&gLogPstoreVa, va, __ATOMIC_RELEASE);
