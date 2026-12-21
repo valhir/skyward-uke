@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 92
+local = 93
 platform = 3
 
 [categories]
@@ -970,4 +970,11 @@ classification = "generic_k27"
 summary = "[PATCH] timebase: count slow-path user timebase traps via machdep.timebase_traps"
 risk = "仅在 sleh.c 慢路径按 CPU 128 字节对齐累加（locore.s 快路径零额外开销）；未启用 fast-trap 前统计全部用户态陷阱，启用后仅统计回退陷阱，用于 CP1 验证快路径命中率；待 colima 编译与 CP1 实机验证"
 duplicate_check = "从 UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454 重锚至本仓 sysctl.c/sleh.c，未发现与本索引中其他条目重复"
+
+[patches."local/muyu-cpuidle-raw-residency-sysctl.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: export raw per-core per-state cpuidle residency ns counters"
+risk = "只读 sysctl machdep.piano_cpuidle_raw，读取已有 piano_idle[cpu] 计数器并按 CNTFRQ_EL0 防溢出换算 ns；零轮询、零热路径开销，待内核构建与实机 CP1 验证"
+duplicate_check = "未发现与本索引中其他条目重复"
+
 
