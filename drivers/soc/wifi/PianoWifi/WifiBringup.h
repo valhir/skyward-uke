@@ -79,6 +79,7 @@ struct Options {
   unsigned pmuMs = kPmuPowerUpMs;
   unsigned linkMs = kLinkTrainMs;
   int stopAfter = 0;                   // piano-wifi-stop=N: return after step N (debugging)
+  unsigned l2Sleep = 0;                // piano-wifi-l2-sleep=1: opt-in ordered PCIe0 L2 suspend (default 0)
 };
 
 struct VrmCmd { uint32_t reg, value; };
@@ -98,6 +99,9 @@ struct Hw {
   // One regulator read over the SPMI observer channel (never a PMIC write). 0, or negative.
   int (*pmic)(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;   // one line as each step starts
+  // Optional PCIe NoC (SN4) bandwidth withdrawal hook, invoked by pciePowerDown() after clocks stop and before
+  // GDSC collapse (outside the GCC vote lock). Null preserves legacy behavior when piano-wifi-l2-sleep=0.
+  void (*bus_release)(void *ctx) = nullptr;
 };
 
 struct RailVote {
@@ -264,7 +268,26 @@ inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
   }
 }
 
-// POLL_CFG_GDSCR bits at GDSCR + 0x4 per Linux drivers/clk/qcom/gdsc.c and gcc-sm8750.c.
+// Ordered safe-off variant for opt-in PCIe0 L2 suspend (piano-wifi-l2-sleep=1):
+// assert PERST# first, hold 1 ms, then drive WLAN_EN low. Leaves legacy safeOff() unchanged.
+inline void safeOffOrdered(const Hw &hw, PowerState &p, const Options &opt)
+{
+  using namespace detail;
+  if (!detail::hwUsable(hw)) return;
+  setPin(hw, kPins[kPinPerst].gpio, pinConfig(-1, 0, 2, true), 0, "PERST# asserted (ordered suspend)");
+  hw.msleep(hw.ctx, kPerstAssertDelayMs);
+  setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (ordered suspend)");
+  if (!opt.release || !hw.vrm) return;
+  for (unsigned i = 0; i < kVotedRails; ++i) {
+    RailVote &r = p.rails[i];
+    if (!r.enabledByUs || !r.address) continue;
+    const VrmCmd off = {kVrmEnable, 0};
+    r.rc = hw.vrm(hw.ctx, kRails[i].cmdDb, &off, 1, &r.address);
+    r.enabledByUs = false;
+  }
+}
+
+// POLL_CFG_GDSCR bits at GDSCR + 0x4 (verified on SM8635 cliffs GCC and Video/UFS helpers).
 constexpr uint32_t kGdscCfgOff = 0x4, kGdscPowerDownComplete = 1u << 15, kGdscPowerUpComplete = 1u << 16;
 
 struct PcieSleepState {
@@ -273,6 +296,7 @@ struct PcieSleepState {
   bool clocksOff = false;
   bool gdscCollapsed = false;
   bool clkRefCleared = false;
+  bool busReleased = false;
   int voteLock = 0;
   uint32_t vote8After = 0, vote0After = 0;
   uint32_t collapseAfter = 0, gdscAfter = 0, phyGdscAfter = 0, gdscCfgAfter = 0, phyGdscCfgAfter = 0, clkrefAfter = 0;
@@ -306,10 +330,18 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   using namespace detail;
   PcieSleepState s;
   if (!hwUsable(hw)) return s;
+  auto releaseBus = [&]() {
+    if (s.busReleased || !hw.bus_release) return;
+    hw.bus_release(hw.ctx);
+    s.busReleased = true;
+  };
 
   // Acquire the shared GCC vote lock before mutating PARF/PIPE mux so a busy lock touches nothing.
   s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
-  if (s.voteLock) return s;
+  if (s.voteLock) {
+    releaseBus();
+    return s;
+  }
 
   const uint32_t prevVote8 = rd(hw, kWinGcc, kGccVote8) & kVote8Bits;
   const uint32_t prevVote0 = rd(hw, kWinGcc, kGccVote0) & kVote0Bits;
@@ -330,13 +362,17 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   s.vote8After = rd(hw, kWinGcc, kGccVote8);
   s.vote0After = rd(hw, kWinGcc, kGccVote0);
   s.votesCleared = (s.vote8After & kVote8Bits) == 0 && (s.vote0After & kVote0Bits) == 0;
-  if (!s.votesCleared) return s;
+  if (!s.votesCleared) {
+    releaseBus();
+    return s;
+  }
 
   // All PCIe0 branches in Linux drivers/clk/qcom/gcc-sm8750.c are BRANCH_HALT_VOTED (mstr_axi and pipe are
   // BRANCH_HALT_SKIP); per Linux drivers/clk/qcom/clk-branch.c (clk_branch_wait), disable waits 10 us
   // without polling CLK_OFF == 1 so HWCG/shared voters never abort PCIe0 GDSC collapse.
   if (prevVote8 || prevVote0) hw.udelay(hw.ctx, 10);
   s.clocksOff = true;
+  releaseBus();
 
   s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
   if (s.voteLock) return s;
@@ -360,6 +396,80 @@ inline PcieSleepState pciePowerDown(const Hw &hw)
   s.clkrefAfter = rd(hw, kWinTcsr, clkrefOff);
   s.clkRefCleared = (s.clkrefAfter & kTcsrClkRefEnable) == 0;
   return s;
+}
+
+// True only when PCIe0 GDSC reports power-up complete and cfg_ahb vote is active, so PARF/DBI reads cannot stall.
+inline bool pcieAccessible(const Hw &hw)
+{
+  using namespace detail;
+  return gdscCfgOn(hw, kGccPcie0Gdsc) && (rd(hw, kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit)) != 0;
+}
+
+struct PcieL2 {
+  bool accessible = false;
+  bool linkUp = false;
+  bool skippedUnverified = false;
+  bool sent = false;
+  bool reached = false;
+  uint32_t ltssmBefore = 0;
+  uint32_t ltssmAfter = 0;
+  unsigned polls = 0;
+};
+
+// Clean-room L2 handshake (mechanism: erhai-full commit 46a19dd, PCIe r6.0/r7.0 5.3.3.2.1).
+// When allowPmeWrite is false (SM8635 default via kPmeTurnOffVerifiedSm8635), performs read-only state capture
+// only and skips writing the unverified ELBI+0x04 PME_Turn_Off candidate offset (fail-safe).
+inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerifiedSm8635)
+{
+  using namespace detail;
+  PcieL2 st;
+  if (!hwUsable(hw)) return st;
+  st.accessible = pcieAccessible(hw);
+  if (!st.accessible) return st;
+  st.ltssmBefore = rd(hw, kWinParf, kParfLtssm);
+  st.ltssmAfter = st.ltssmBefore;
+  st.linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0;
+  if (!st.linkUp) return st;
+  if (!allowPmeWrite) {
+    st.skippedUnverified = true;
+    return st;
+  }
+  wr(hw, kWinDbi, kElbiSysCtrlOffCandidate, kElbiPmeTurnOffBitCandidate, "ELBI SYS_CTRL: PME_Turn_Off");
+  st.sent = true;
+  for (unsigned i = 0; i <= kPmeToL2Polls; ++i) {
+    st.ltssmAfter = rd(hw, kWinParf, kParfLtssm);
+    ++st.polls;
+    const uint32_t state = st.ltssmAfter & kLtssmMask;
+    if (state == kLtssmL2Idle || state <= kLtssmDetectWait) {
+      st.reached = true;
+      break;
+    }
+    if (i < kPmeToL2Polls) hw.udelay(hw.ctx, kPmeToL2PollUs);
+  }
+  hw.udelay(hw.ctx, kL2PostSettleUs);
+  return st;
+}
+
+struct PcieSuspend {
+  PcieL2 l2;
+  PcieSleepState down;
+};
+
+// Ordered PCIe0 suspend sequence (clean-room port of mechanism from erhai-full commit 46a19dd):
+//   1. pcieEnterL2 (read-only skip of unverified ELBI+0x04 write on SM8635)
+//   2. safeOffOrdered (PERST# low, 1 ms hold, WLAN_EN low)
+//   3. endpointOff() (withdraw rail owner bit while shared rails stay safe for BT)
+//   4. pciePowerDown (PARF power-down -> pipe mux TCXO -> GCC votes cleared -> SN4 withdrawn -> GDSC collapse -> TCSR clkref)
+template <class EndpointOff>
+inline PcieSuspend pcieSuspend(const Hw &hw, PowerState &p, const Options &opt, EndpointOff endpointOff,
+                               bool allowPmeWrite = kPmeTurnOffVerifiedSm8635)
+{
+  PcieSuspend res;
+  res.l2 = pcieEnterL2(hw, allowPmeWrite);
+  safeOffOrdered(hw, p, opt);
+  endpointOff();
+  res.down = pciePowerDown(hw);
+  return res;
 }
 
 inline bool wifiOffPins(const Hw &hw)

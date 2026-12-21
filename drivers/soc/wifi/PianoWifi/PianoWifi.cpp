@@ -153,7 +153,7 @@ struct Args {
   char l7Target[36];
   bool l7Probe;
   uint32_t l8, l8status, l8blocks, l8tracems;
-  uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
+  uint32_t sleepOff, rejoin, dropTest, clientWaitMs, l2Sleep;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, psTxExit, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, pollUs;
   uint32_t cal, fwlog, mlo, qmiStock, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev, rxHashPostVdev;
@@ -352,6 +352,10 @@ void readArgs()
   // up again from level 2 at the wake (the restart below); 1 stops it until the next boot; 0 keeps it on (10k).
   gArgs.sleepOff = bootArg("piano-wifi-sleepoff", gArgs.level >= 8 ? 2 : 1);
   if (gArgs.sleepOff > 2) gArgs.sleepOff = gArgs.level >= 8 ? 2 : 1;
+  // piano-wifi-l2-sleep=1: opt-in ordered PCIe0 L2 suspend (mechanism: erhai-full commit 46a19dd; clean-room).
+  // Default 0 preserves exact legacy teardown behavior. Note: ELBI+0x04 PME_Turn_Off write remains gated off
+  // on SM8635 (kPmeTurnOffVerifiedSm8635 == false) until verified on live hardware or stock pci-msm-drv.ko.
+  gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 0) == 1 ? 1u : 0u;
   gArgs.rejoin = bootArg("piano-wifi-rejoin", gArgs.level >= 8 ? 1 : 0);
   gArgs.dropTest = bootArg("piano-wifi-droptest", 0);
   if (gArgs.dropTest > 3600) gArgs.dropTest = 0;
@@ -1420,7 +1424,9 @@ void nocVote(bool on)
   }
 }
 
+void hwBusRelease(void *) { nocVote(false); }
 const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep};
+const Hw gHwL2 = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwVrm, hwPmic, hwStep, hwBusRelease};
 
 // The rails helper both radios run (PianoWcnRails.h; its words are PianoA830's): this driver's own VRM transaction (hwVrm, under
 // the DRV-2 lock) and regulator read (hwPmic, the observer channel); the PPIDs from level 1's survey. The PMU lock also keeps
@@ -1441,6 +1447,14 @@ PcieSleepState pcieDownNow()
 {
   if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) return {};
   return pciePowerDown(gHw);
+}
+PcieSleepState pcieDownNowL2()
+{
+  if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) {
+    nocVote(false);
+    return {};
+  }
+  return pciePowerDown(gHwL2);
 }
 // A level from 3 up gave the chip up: the PCIe NoC's vote goes (PCIe0 is Wi-Fi's alone), the rails' owner bit with it.
 bool gChipHeld;   // level 2 came up and nothing has given the chip up since (the restart powers it down only then)
@@ -1463,6 +1477,7 @@ Options options()
   o.blind = gArgs.blind;
   o.release = gArgs.release;
   o.stopAfter = int(gArgs.stop);
+  o.l2Sleep = gArgs.l2Sleep;
   return o;
 }
 
@@ -2586,6 +2601,54 @@ bool gIpcrPlanned;
 uint32_t gMhiRegLen;
 MhiBoot gBoot;                   // level 4's register layout (BHI, BHIe), for the crash report of any later level
 const LinkState *gLinkState;      // for dmaReport after a crash
+
+struct ChipQuiesce {
+  bool done = false;
+  bool msiOff = false;
+  ChipReset reset;
+};
+ChipQuiesce gQuiesce;
+
+void chipQuiesce()
+{
+  renew(gQuiesce);
+  if (!gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !gWin[kWinCfg].va ||
+      !pcieAccessible(gHwL2) || !(hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp))
+    return;
+  if (gMsi.enabled && gMsi.cap) {
+    msiWr(gMsi.cap, cfgRd(gMsi.cap) & ~(uint32_t(kMsiCtlEnable) << 16));
+    gQuiesce.msiOff = true;
+  }
+  chipSwReset(gChipIo, [](unsigned ms) { IOSleep(ms); }, gQuiesce.reset);
+  gQuiesce.done = true;
+}
+
+template <class EndpointOff>
+PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff endpointOff)
+{
+  chipQuiesce();
+  PcieSuspend st;
+  if (gWin[kWinGcc].va && gWin[kWinTcsr].va && gWin[kWinParf].va && gWin[kWinDbi].va) {
+    st = pcieSuspend(gHwL2, power, opt, endpointOff, kPmeTurnOffVerifiedSm8635);
+  } else {
+    safeOffOrdered(gHwL2, power, opt);
+    endpointOff();
+    st.down = pcieDownNowL2();
+  }
+  const char *pmeState = !st.l2.accessible ? "ctrl-down"
+                         : !st.l2.linkUp ? "link-down"
+                         : st.l2.skippedUnverified ? "skipped-unverified(ELBI+0x04)"
+                         : st.l2.sent ? (st.l2.reached ? "sent+l2" : "sent+timeout")
+                         : "skipped";
+  IOLog("PianoWifi: pcie0 suspend (l2-sleep=1): chip reset %u (msi off %u, global %08x -> %08x%s), "
+        "pme %s (LTSSM %#x -> %#x, %u polls); PERST# 1ms -> WLAN_EN low; SN4 withdrawn %u; "
+        "down %u gdsc %08x/%08x clkref %08x\n",
+        gQuiesce.done, gQuiesce.msiOff, gQuiesce.reset.globalBefore, gQuiesce.reset.globalAfter,
+        gQuiesce.reset.linkLost ? " linkLost" : "", pmeState,
+        st.l2.ltssmBefore & kLtssmMask, st.l2.ltssmAfter & kLtssmMask, st.l2.polls,
+        st.down.busReleased, st.down.ok(), st.down.gdscAfter, st.down.phyGdscAfter, st.down.clkrefAfter);
+  return st;
+}
 
 // ---- the crash dump (WifiRddm.h, docs §10.24) ----
 // Given to the chip before the boot loader's doorbell, right after the receive block's clear, as the MHI host gives its table in
@@ -5339,15 +5402,23 @@ void stopRadio(const char *why)
   msiIrqDisarm("stopRadio");
   if (gLink.ce) linkTeardown();
   if (gPowerState && gWin[kWinTlmm].va) {
-    safeOff(gHw, *gPowerState, gPowerOptions);
-    nocVote(false);   // PERST# is asserted: nothing crosses the PCIe NoC any more
-    const PcieSleepState pcieDown = pcieDownNow();
-    // The chip is given up for good, so the rails are given back: Bluetooth keeps them up if it is running, and with
-    // piano-wifi-release=1 the last owner withdraws the enables this driver added.
-    const unsigned left = wcnPutOwners();
-    note("%s: WLAN_EN is low and PERST# asserted; PCIe0 down %u (gdsc %08x/%08x clkref %08x); the rails are given back "
-         "(owners left %#x) and the Wi-Fi path stays off until the next boot",
-         why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
+    if (gArgs.l2Sleep) {
+      unsigned left = 0;
+      const PcieSleepState pcieDown = pcieSuspendNow(*gPowerState, gPowerOptions, [&left] { left = wcnPutOwners(); }).down;
+      note("%s: (l2-sleep=1) WLAN_EN is low and PERST# asserted; PCIe0 down %u (gdsc %08x/%08x clkref %08x); "
+           "the rails are given back (owners left %#x) and the Wi-Fi path stays off until the next boot",
+           why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
+    } else {
+      safeOff(gHw, *gPowerState, gPowerOptions);
+      nocVote(false);   // PERST# is asserted: nothing crosses the PCIe NoC any more
+      const PcieSleepState pcieDown = pcieDownNow();
+      // The chip is given up for good, so the rails are given back: Bluetooth keeps them up if it is running, and with
+      // piano-wifi-release=1 the last owner withdraws the enables this driver added.
+      const unsigned left = wcnPutOwners();
+      note("%s: WLAN_EN is low and PERST# asserted; PCIe0 down %u (gdsc %08x/%08x clkref %08x); the rails are given back "
+           "(owners left %#x) and the Wi-Fi path stays off until the next boot",
+           why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
+    }
   }
   unregisterIrqStatsSysctl();
 }
@@ -8407,9 +8478,15 @@ void chipDown(PowerState &power, const Options &opt)
 {
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
   msiIrqDisarm("chipDown");
-  if (gWin[kWinTlmm].va) safeOff(gHw, power, opt);
   const bool held = gChipHeld;
-  const PcieSleepState pcieDown = held ? chipRelease() : pcieDownNow();
+  PcieSleepState pcieDown;
+  if (gArgs.l2Sleep && gWin[kWinTlmm].va) {
+    pcieDown = pcieSuspendNow(power, opt, [held] { if (held) wcnPut(); }).down;
+    gChipHeld = false;
+  } else {
+    if (gWin[kWinTlmm].va) safeOff(gHw, power, opt);
+    pcieDown = held ? chipRelease() : (gArgs.l2Sleep ? pcieDownNowL2() : pcieDownNow());
+  }
   linkReset(gLink);
   gLinkRunning = false;
   IOLog("PianoWifi: pcie0 sleep: down %u gdsc %08x/%08x clkref %08x\n",
@@ -10035,7 +10112,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
           chipDown(power, opt);
           chipOn = false;
         } else {
-          const PcieSleepState pcieDown = pcieDownNow();
+          const PcieSleepState pcieDown = gArgs.l2Sleep ? pcieDownNowL2() : pcieDownNow();
           IOLog("PianoWifi: pcie0 sleep: down %u gdsc %08x/%08x clkref %08x\n",
                 pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter);
         }
