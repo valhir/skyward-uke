@@ -50,6 +50,10 @@ struct MockRig {
     uint32_t irqDisables = 0;
     uint32_t irqEnables = 0;
     uint32_t oobReleases = 0;
+    uint32_t oobRestores = 0;
+    bool gxOn = true;
+    uint32_t gxChecks = 0;
+    uint32_t gpuMmioWrites = 0;
     uint32_t hfiCalls = 0;
     uint32_t rsccCalls = 0;
     uint32_t gbifCalls = 0;
@@ -104,6 +108,17 @@ struct MockRig {
         ++r->oobReleases;
         r->log.push_back("oob_release");
     }
+    static void sRestoreOob(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->oobRestores;
+        r->log.push_back("oob_restore");
+    }
+    static bool sIsGxOn(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->gxChecks;
+        r->log.push_back("gx_check");
+        return r->gxOn;
+    }
     static int sReadReg(void *c, RegWin win, uint32_t byteOff, uint32_t *out) {
         auto *r = static_cast<MockRig *>(c);
         if (win == WinGpu && byteOff == kGpuRegRbbmInt0Mask * 4u) {
@@ -122,6 +137,7 @@ struct MockRig {
         auto *r = static_cast<MockRig *>(c);
         ++r->mmioWrites;
         if (win == WinGpu) {
+            ++r->gpuMmioWrites;
             if (byteOff == kGpuRegRbbmInt0Mask * 4u) {
                 r->rbbmMask = val;
                 r->log.push_back(val == 0u ? "rbbm_mask_0" : "rbbm_mask_restore");
@@ -207,8 +223,8 @@ struct MockRig {
     Ops ops() const {
         return Ops{
             sNow, sReady, sPoisoned, sPause, sDrain, sStopTimers, sStartTimers,
-            sSetIrq, sReleaseOob, sReadReg, sWriteReg, sBarrier, sHfi, sRscc,
-            sGbif, sGate, sRestore, sWake, sColdRestart
+            sSetIrq, sReleaseOob, sRestoreOob, sIsGxOn, sReadReg, sWriteReg, sBarrier,
+            sHfi, sRscc, sGbif, sGate, sRestore, sWake, sColdRestart
         };
     }
 };
@@ -267,6 +283,7 @@ static void testNormalOrderAndCxMiscMask() {
     Machine m;
     Config cfg{};
     cfg.enabled = true;
+    cfg.cxMiscIntMaskEnabled = true;
     cfg.hasRsccSleep = true;
     cfg.hasGbifHaltAck = true;
     m.configure(cfg);
@@ -343,6 +360,7 @@ static void testCxMiscFallbackBit31AndColdRestart() {
     Machine m;
     Config cfg{};
     cfg.enabled = true;
+    cfg.cxMiscIntMaskEnabled = true;
     m.configure(cfg);
 
     assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
@@ -371,23 +389,126 @@ static void testCxMiscFallbackBit31AndColdRestart() {
 }
 
 static void testHfiFailureRollback() {
+    // Case 1: HFI fails after publish (-1, poisoned) -> wakeGmu fails -> coldRestart -> OOB restore -> gxOn check -> RBBM restore.
+    {
+        MockRig rig;
+        rig.hfiRc = -1;
+        rig.wakeRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(m.stats().failures == 1u && m.stats().suspends == 0u);
+        assert(m.stats().cold_restarts == 1u);
+        assert(rig.wakes == 1u && rig.coldRestarts == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.gates == 0u);
+        assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        assert(rig.powerCounterEn == 1u);
+        assert(rig.irqEnables == 1u);
+        assert(rig.timerStarts == 1u);
+        assert(rig.unpauses == 1u);
+        const auto &l = rig.log;
+        assert(indexOf(l, "cold_restart") < indexOf(l, "oob_restore"));
+        assert(indexOf(l, "oob_restore") < indexOf(l, "gx_check"));
+        assert(indexOf(l, "gx_check") < indexOf(l, "rbbm_mask_restore"));
+    }
+    // Case 2: HFI refused before publish (-2, unpoisoned) -> no wake/cold-restart, still restores OOB & checks gxOn.
+    {
+        MockRig rig;
+        rig.hfiRc = -2;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.wakes == 0u && rig.coldRestarts == 0u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.unpauses == 1u);
+    }
+    // Case 3: GX stays off during rollback -> MUST NOT touch WinGpu registers (SError risk), enters Failed, submits stay paused.
+    {
+        MockRig rig;
+        rig.hfiRc = -2;
+        rig.gxOn = false;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.gxChecks == 1u);
+        // Only the initial mask+clear writes before HFI; zero WinGpu writes during rollback!
+        assert(rig.gpuMmioWrites == 2u);
+        assert(rig.unpauses == 0u && rig.timerStarts == 0u);
+    }
+    puts("PASS: HFI fail/refuse rollback restores OOB, cold-restarts when poisoned, and checks gxOn");
+}
+
+static void testPartialRcgParkRollback() {
+    // gateClocksAndCollapseCx fails (e.g. HUB RCG park failed after GMU RCG parked + HFI slumber succeeded)
+    // -> must restore clocks, wake GMU (or cold-restart), restore OOB, check gxOn before resuming timers/submits.
+    {
+        MockRig rig;
+        rig.gateRc = -1;
+        rig.wakeRc = -1;  // force cold restart fallback
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ClockGateFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.hfiCalls == 1u && rig.gates == 1u);
+        assert(rig.restores == 1u && rig.wakes == 1u && rig.coldRestarts == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.timerStarts == 1u && rig.unpauses == 1u);
+        const auto &l = rig.log;
+        assert(indexOf(l, "gate_cx_clocks") < indexOf(l, "restore_cx_clocks"));
+        assert(indexOf(l, "restore_cx_clocks") < indexOf(l, "wake_gmu"));
+        assert(indexOf(l, "wake_gmu") < indexOf(l, "cold_restart"));
+        assert(indexOf(l, "cold_restart") < indexOf(l, "oob_restore"));
+        assert(indexOf(l, "oob_restore") < indexOf(l, "resume_submits"));
+    }
+    // If clock restore fails during rollback -> enter Failed and leave submits paused.
+    {
+        MockRig rig;
+        rig.gateRc = -1;
+        rig.restoreRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.restores == 1u && rig.wakes == 0u && rig.unpauses == 0u);
+    }
+    puts("PASS: partial RCG park failure restores clocks and wakes/cold-restarts GMU before resuming");
+}
+
+static void testCxMiscDisabledByDefault() {
     MockRig rig;
-    rig.hfiRc = -1;
+    rig.cxMiscMask = 0x80000001u;
     Machine m;
     Config cfg{};
     cfg.enabled = true;
+    assert(!cfg.cxMiscIntMaskEnabled);  // default OFF (muyu-gpu-suspend-cxmisc=0)
     m.configure(cfg);
 
-    assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
-    assert(m.phase() == Phase::Active);
-    assert(m.stats().failures == 1u && m.stats().suspends == 0u);
-    assert(rig.gates == 0u);
-    assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
-    assert(rig.powerCounterEn == 1u);
-    assert(rig.irqEnables == 1u);
-    assert(rig.timerStarts == 1u);
-    assert(rig.unpauses == 1u);
-    puts("PASS: HFI prepare-slumber failure rolls back cleanly keeping clocks on");
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(m.resume(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(rig.cxMiscMaskReads == 0u);
+    assert(rig.cxMiscMaskWrites.empty());
+    assert(rig.cxMiscClears == 0u);
+    assert(rig.cxMiscMask == 0x80000001u);
+    puts("PASS: cxMiscIntMaskEnabled=false performs zero CX_MISC reads or writes");
 }
 
 struct MockCc {
@@ -475,6 +596,8 @@ int main() {
     testNormalOrderAndCxMiscMask();
     testCxMiscFallbackBit31AndColdRestart();
     testHfiFailureRollback();
+    testPartialRcgParkRollback();
+    testCxMiscDisabledByDefault();
     testRcgParkAndGdscHelpers();
     testTelemetryFormatting();
     puts("ALL MuyuGpuSuspend host tests passed");

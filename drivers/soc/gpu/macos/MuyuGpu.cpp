@@ -62,7 +62,7 @@ extern "C" {
 volatile uint32_t muyu_gpu_thermal_cap_level = 0;
 void proc_selfname(char *buf, int size);
 void sheng_gpu_power_probe(void);
-void muyu_gpu_pm_configure(bool enabled);
+void muyu_gpu_pm_configure(bool enabled, bool cxMiscEnabled);
 int muyu_gpu_pm_stats_string(char *buf, size_t size);
 int muyu_gpu_pm_suspend(char *logBuf, size_t logSize);
 int muyu_gpu_pm_resume(char *logBuf, size_t logSize);
@@ -616,7 +616,8 @@ bool MuyuGpu::start(IOService *provider)
 #endif
     const unsigned mode = bootArg("sheng-gpu-power", 9);
     const bool suspendEnabled = bootArg("muyu-gpu-suspend", 0) == 1u;
-    muyu_gpu_pm_configure(suspendEnabled);
+    const bool cxMiscEnabled = suspendEnabled && (bootArg("muyu-gpu-suspend-cxmisc", 0) == 1u);
+    muyu_gpu_pm_configure(suspendEnabled, cxMiscEnabled);
     registerService();
     if (!mode) {
         IOLog("MuyuGpu: off (sheng-gpu-power=0)\n");
@@ -629,7 +630,7 @@ bool MuyuGpu::start(IOService *provider)
         const IOReturn pmr = sm8750power::join(this);
         if (pmr == kIOReturnSuccess) {
             gMuyuGpuPmJoined = true;
-            IOLog("MuyuGpu: pm joined (muyu-gpu-suspend=1, kOff/kOn opt-in GMU slumber; cxmisc offset unverified)\n");
+            IOLog("MuyuGpu: pm joined (muyu-gpu-suspend=1, cxmisc=%u)\n", cxMiscEnabled ? 1u : 0u);
         } else {
             IOLog("MuyuGpu: pm join failed (%#x), suspend disabled\n", unsigned(pmr));
             PMstop();
@@ -638,7 +639,7 @@ bool MuyuGpu::start(IOService *provider)
                 gMuyuGpuPmCall = nullptr;
             }
             __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
-            muyu_gpu_pm_configure(false);
+            muyu_gpu_pm_configure(false, false);
         }
     }
     IOLog("MuyuGpu: starting Adreno 735 (SM8635 cliffs, gen7_11_0) bring-up mode=%u\n", mode);
@@ -657,13 +658,13 @@ void MuyuGpu::stop(IOService *provider)
 {
     if (gMuyuGpuPmJoined) {
         gMuyuGpuPmJoined = false;
-        __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
+        PMstop();
         if (gMuyuGpuPmCall) {
             (void)thread_call_cancel_wait(gMuyuGpuPmCall);
             thread_call_free(gMuyuGpuPmCall);
             gMuyuGpuPmCall = nullptr;
         }
-        PMstop();
+        __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
     }
     if (gMuyuGpuTraceRegistered) {
         sysctl_unregister_oid(&gMuyuGpuTraceOids[1]);

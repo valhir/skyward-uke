@@ -2088,9 +2088,15 @@ extern "C" void native_adreno_suspend_set_timers_paused(bool paused)
 extern "C" bool native_adreno_suspend_wait_timers_idle(uint32_t timeoutUs)
 {
     const uint64_t start=g.clock.now_us?g.clock.now_us(g.clock.cookie):0ull;
+    const uint32_t maxPolls=(timeoutUs/100u)+1u;
+    uint32_t polls=0u;
     while(__atomic_load_n(&gHangcheckInTick,__ATOMIC_ACQUIRE)!=0u ||
           __atomic_load_n(&gMailboxInTick,__ATOMIC_ACQUIRE)!=0u) {
-        if(g.clock.now_us && (g.clock.now_us(g.clock.cookie)-start)>=timeoutUs)return false;
+        if(g.clock.now_us) {
+            if((g.clock.now_us(g.clock.cookie)-start)>=timeoutUs)return false;
+        } else if(++polls>=maxPolls) {
+            return false;
+        }
         IODelay(100);
     }
     return true;
