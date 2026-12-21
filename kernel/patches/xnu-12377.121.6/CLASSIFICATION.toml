@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 89
+local = 92
 platform = 3
 
 [categories]
@@ -952,4 +952,22 @@ classification = "generic_k27"
 summary = "[PATCH] vm: boost demand swap-in I/O tier until next user boundary"
 risk = "本仓默认传 native-ufs-root=1 故默认开启（vm_compressor=2 下不触发；vm_compressor=4 下可用 vm-swapin-io=0 关闭）；sysctl 位于 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1 且在 #if DEVELOPMENT || DEBUG 之外；sleh.c 入口清零覆盖下次 user abort/SVC；待 colima 构建与实机 A/B 验证"
 duplicate_check = "导入自 UniXNU@ffab0a3（保留原 diff 并补全 SPDX/来源头），未发现与本索引中其他条目重复"
+
+[patches."local/arm64-el0-timebase-fasttrap.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: add EL0 fast-trap for mach_absolute_time and mach_continuous_time"
+risk = "保持 USER_TIMEBASE_NONE（零代码签名页改写，4K/16K 通用）；在 EL0_64_VECTOR 前直接以 isb sy + CNTVCT_EL0 和精确 5/4 移位加法响应 SVC #0x80 (-3/-4)，无 PAC 指令；检测 kdc_emit/kdbg_typefilter 以兼容 tailspind 并保留 CSC 0x0103 ktrace；待 colima 编译与 CP1 实机测量"
+duplicate_check = "原样引入自 onepluspad-2pro-macos@397ba248a5d08c67629e6df9cad98dafbc975bf2，未发现与本索引中其他条目重复"
+
+[patches."local/kperf-timebase-scale-no-division.patch"]
+classification = "generic_k27"
+summary = "[PATCH] timebase: scale counter and decrementer without runtime divisions"
+risk = "针对 droidvm/0042 预计算 ml_timebase_scale_den_shift 与 ceil(2^64 / num)，消除内核 timebase_from_counter() 与 ml_set_decrementer() 运行期除法，位级等价；待 colima 编译与 CP1 实机验证"
+duplicate_check = "从 UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454 重锚至 droidvm/0042，未发现与本索引中其他条目重复"
+
+[patches."local/xnuconfig-timebase-trap-count.patch"]
+classification = "generic_k27"
+summary = "[PATCH] timebase: count slow-path user timebase traps via machdep.timebase_traps"
+risk = "仅在 sleh.c 慢路径按 CPU 128 字节对齐累加（locore.s 快路径零额外开销）；未启用 fast-trap 前统计全部用户态陷阱，启用后仅统计回退陷阱，用于 CP1 验证快路径命中率；待 colima 编译与 CP1 实机验证"
+duplicate_check = "从 UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454 重锚至本仓 sysctl.c/sleh.c，未发现与本索引中其他条目重复"
 

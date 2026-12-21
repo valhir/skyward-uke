@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 164 项；另有 3 个独立平台补丁，共 167 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 89 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
+`series` is 主补丁顺序（series 当前 167 项；另有 3 个独立平台补丁，共 170 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 92 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml)。
 
 ## 分类
 
@@ -18,8 +18,18 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 89 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 92 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
+
+## 近期移植注记（UX1：19.2 MHz → 24 MHz 时基快路径）
+
+`series` 第 165–167 项引入了 UX1 时基优化三件套（均通过 `xnu-tree sync` 顺序应用校验与 `arm64-apple-darwin` 汇编检查）：
+
+- `local/arm64-el0-timebase-fasttrap.patch`（`onepluspad-2pro-macos@397ba248a5d08c67629e6df9cad98dafbc975bf2`）：选用 EL0 快路径陷阱而非 `UniXNU@8b3aae6` 的 `timebase-user-scaled-read.patch`（后者原地改写已签名 `dyld`/`libsystem_kernel` 代码页，依赖本仓缺失的 4 笔签名重校验前置补丁且绑定精确 10 字指令模式；详见下方 PR #398 注记）。本补丁保持 `USER_TIMEBASE_NONE`（零代码签名风险、4K/16K 通用），在 `EL0_64_VECTOR` 溢出 512 B NEON/30 GPR 与切换 PAC key 前以 `isb sy + CNTVCT_EL0` 和精确 `5/4` 移位加法直接返回 `mach_absolute_time`（`-3`）与 `mach_continuous_time`（`-4`），并读取 `kdc_emit`/`kdbg_typefilter` 以在 `tailspind` 常驻运行下保持命中。
+- `local/kperf-timebase-scale-no-division.patch`（重锚自 `UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454`）：在 `droidvm_virtual_timebase()` 预计算 `ml_timebase_scale_den_shift`（`log2(den)`）与 `ml_timebase_scale_num_inverse`（`ceil(2^64 / num)`），消除内核 `timebase_from_counter()` 与 `ml_set_decrementer()` 的运行期除法（位级等价）。
+- `local/xnuconfig-timebase-trap-count.patch`（重锚自 `UniXNU@8b3aae67a55853b8d060969c579f9af28c20c454`）：在 `sleh.c` 按 CPU 128 字节对齐统计慢路径陷阱并导出只读 `sysctl machdep.timebase_traps`，`locore.s` 快路径零额外开销。配合 `tools/bench/timebase-probe.{c,sh}` 可在 CP1 实机启动后验证快路径命中率、单次延迟、单调性、精度与 WindowServer CPU 占比。
+
+仅当 CP1 实测显示 EL0 fast-trap 自身仍占显著 WindowServer CPU 时，再评估成套移植 `timebase-user-scaled-read.patch` + 4 笔代码签名重校验补丁栈。
 
 ## 近期移植注记（O3-B）
 
