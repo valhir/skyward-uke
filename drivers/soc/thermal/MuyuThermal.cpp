@@ -624,18 +624,21 @@ static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssM
         __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
         if (service)
             service->setProperty("CpuFastSwitchReady", anyReady);
-        if (anyReady && __atomic_exchange_n(&gCpuGovernorBootPending, 0, __ATOMIC_ACQ_REL) != 0) {
+        if (anyReady && __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_ACQUIRE) != 0) {
             IOLock *swLock = __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE);
-            if (swLock) IOLockLock(swLock);
-            if (__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
-                __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
-                resetSchedStateForEnable();
-                __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
-                __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
-                registerPerfcontrol();
-                IOLog("MuyuThermal: enabled scheduler-driven CPU governor from boot-arg (muyu-cpu-governor=1)\n");
+            if (swLock) {
+                IOLockLock(swLock);
+                if (__atomic_exchange_n(&gCpuGovernorBootPending, 0, __ATOMIC_ACQ_REL) != 0 &&
+                    __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
+                    resetSchedStateForEnable();
+                    __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
+                    registerPerfcontrol();
+                    IOLog("MuyuThermal: enabled scheduler-driven CPU governor from boot-arg (muyu-cpu-governor=1)\n");
+                }
+                IOLockUnlock(swLock);
             }
-            if (swLock) IOLockUnlock(swLock);
         }
     }
 }
