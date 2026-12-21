@@ -1,0 +1,313 @@
+#!/bin/bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Host-side single-command iteration loop for xiaomipad7pro-macos:
+#   --kext-fast build -> deploy -> reboot -> loader (fastboot boot or USB-free normal reboot) -> health -> bench -> verdict
+#
+# Records wall-clock elapsed_ms for every step and total, emitting JSON report + pass/fail exit code.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+VERDICT_PY="${SCRIPT_DIR}/macos-lab/verdict.py"
+
+TAG="iter-$(date +%Y%m%dT%H%M%S)"
+HOST="${MUYU_HOST:-10.66.255.43}"
+USER_NAME="${MUYU_USER:-muyu}"
+OUTPUT_DIR="${MUYU_BUILD_DIR:-$HOME/muyu-build/latest}"
+BOOT_IMG=""
+BOOT_BIN=""
+BOOT_MODE="auto"
+CP1_READY=0
+ROUNDS="${MUYU_ROUNDS:-3}"
+MIN_FPS="55.0"
+MAX_LONG_PCT="15.0"
+MAX_SOC_C="80.0"
+WAIT_SSH_S=180
+WAIT_FASTBOOT_S=90
+KEXT_BASE=""
+KEXT_NAMES=()
+SKIP_BUILD=0
+SKIP_DEPLOY=0
+SKIP_REBOOT=0
+SKIP_BENCH=0
+DRY_RUN=0
+JSON_OUT=""
+ESP_MODE=0
+PROVENANCE=1
+
+if [ "${MUYU_CP1_READY:-0}" = "1" ]; then
+    CP1_READY=1
+fi
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --tag) TAG="$2"; shift 2 ;;
+        --host) HOST="$2"; shift 2 ;;
+        --user) USER_NAME="$2"; shift 2 ;;
+        --output) OUTPUT_DIR="$2"; shift 2 ;;
+        --boot-img) BOOT_IMG="$2"; shift 2 ;;
+        --boot-bin) BOOT_BIN="$2"; shift 2 ;;
+        --boot-mode) BOOT_MODE="$2"; shift 2 ;;
+        --cp1-ready) CP1_READY=1; shift ;;
+        --esp) ESP_MODE=1; shift ;;
+        --kext-base) KEXT_BASE="$2"; shift 2 ;;
+        --kext-name) KEXT_NAMES+=("$2"); shift 2 ;;
+        --rounds) ROUNDS="$2"; shift 2 ;;
+        --min-fps) MIN_FPS="$2"; shift 2 ;;
+        --max-long-pct) MAX_LONG_PCT="$2"; shift 2 ;;
+        --max-soc-c) MAX_SOC_C="$2"; shift 2 ;;
+        --wait-ssh) WAIT_SSH_S="$2"; shift 2 ;;
+        --wait-fastboot) WAIT_FASTBOOT_S="$2"; shift 2 ;;
+        --skip-build) SKIP_BUILD=1; shift ;;
+        --skip-deploy) SKIP_DEPLOY=1; shift ;;
+        --skip-reboot) SKIP_REBOOT=1; shift ;;
+        --skip-bench) SKIP_BENCH=1; shift ;;
+        --no-provenance) PROVENANCE=0; shift ;;
+        --json-out) JSON_OUT="$2"; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help)
+            sed -n '2,6p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+[ -n "$BOOT_IMG" ] || BOOT_IMG="${OUTPUT_DIR}/boot.img"
+[ -n "$BOOT_BIN" ] || BOOT_BIN="${OUTPUT_DIR}/BOOT.BIN"
+
+WORK_DIR="${OUTPUT_DIR}/iterate/${TAG}"
+mkdir -p "$WORK_DIR"
+[ -n "$JSON_OUT" ] || JSON_OUT="${WORK_DIR}/iterate-${TAG}.json"
+STEPS_JSON="${WORK_DIR}/steps.json"
+HEALTH_JSON="${WORK_DIR}/health.json"
+BENCH_JSON="${WORK_DIR}/bench.json"
+
+SSH_OPTS="-o StrictHostKeyChecking=no -o ConnectTimeout=15 -o ServerAliveInterval=10"
+REMOTE_LAB="${MUYU_REMOTE_LAB:-/usr/local/libexec/muyu-lab/muyu-lab}"
+
+now_ms() {
+    python3 -c 'import time; print(int(time.time() * 1000))'
+}
+
+record_step() {
+    local name="$1" status="$2" elapsed_ms="$3" detail="$4"
+    STEPS_JSON="$STEPS_JSON" STEP_NAME="$name" STEP_STATUS="$status" STEP_MS="$elapsed_ms" STEP_DETAIL="$detail" python3 - <<'PY'
+import json, os
+from pathlib import Path
+p = Path(os.environ["STEPS_JSON"])
+data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+data[os.environ["STEP_NAME"]] = {
+    "status": os.environ["STEP_STATUS"],
+    "elapsed_ms": int(os.environ["STEP_MS"]),
+    "detail": os.environ["STEP_DETAIL"],
+}
+p.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
+    printf '[iterate] %-10s %-4s %6dms  %s\n' "$name" "$status" "$elapsed_ms" "$detail" >&2
+}
+
+ssh_run() {
+    # shellcheck disable=SC2086
+    ssh $SSH_OPTS "${USER_NAME}@${HOST}" "$1"
+}
+
+scp_put() {
+    # shellcheck disable=SC2086
+    scp $SSH_OPTS "$1" "${USER_NAME}@${HOST}:$2"
+}
+
+# Initialize empty steps map
+printf '{}\n' > "$STEPS_JSON"
+ITER_START_MS="$(now_ms)"
+FAILED=0
+ESP_DEPLOYED=0
+
+# --- Step 1: --kext-fast build (+ optional provenance) ---
+s_ms="$(now_ms)"
+if [ "$SKIP_BUILD" = "1" ]; then
+    record_step "build" "skip" 0 "skipped via --skip-build"
+else
+    build_cmd=("${REPO_ROOT}/tools/build" "boot" "--kext-fast" "--output" "$OUTPUT_DIR")
+    [ "$ESP_MODE" = "1" ] && build_cmd+=("--esp")
+    [ -n "$KEXT_BASE" ] && build_cmd+=("--kext-base" "$KEXT_BASE")
+    for kn in "${KEXT_NAMES[@]+"${KEXT_NAMES[@]}"}"; do
+        build_cmd+=("--kext-name" "$kn")
+    done
+    if [ "$DRY_RUN" = "1" ]; then
+        record_step "build" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: ${build_cmd[*]}"
+    else
+        if "${build_cmd[@]}" >"${WORK_DIR}/build.log" 2>&1; then
+            if [ "$PROVENANCE" = "1" ] && [ -x "${REPO_ROOT}/tools/record-build-provenance.py" ]; then
+                python3 "${REPO_ROOT}/tools/record-build-provenance.py" "$TAG" \
+                    --output "$OUTPUT_DIR" --out-file "${WORK_DIR}/provenance.json" >/dev/null 2>&1 || true
+            fi
+            record_step "build" "pass" "$(( $(now_ms) - s_ms ))" "kext-fast build ok"
+        else
+            record_step "build" "fail" "$(( $(now_ms) - s_ms ))" "build failed (see ${WORK_DIR}/build.log)"
+            FAILED=1
+        fi
+    fi
+fi
+
+# --- Step 2: deploy BOOT.BIN to device ESP ---
+s_ms="$(now_ms)"
+if [ "$FAILED" = "1" ]; then
+    record_step "deploy" "skip" 0 "skipped after build failure"
+elif [ "$SKIP_DEPLOY" = "1" ]; then
+    record_step "deploy" "skip" 0 "skipped via --skip-deploy"
+else
+    if [ "$DRY_RUN" = "1" ]; then
+        record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: stage & atomic deploy ${BOOT_BIN}"
+        [ "$ESP_MODE" = "1" ] && ESP_DEPLOYED=1
+    else
+        if [ -f "$BOOT_BIN" ]; then
+            if command -v shasum >/dev/null 2>&1; then
+                HOST_BOOT_SHA="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
+            elif command -v sha256sum >/dev/null 2>&1; then
+                HOST_BOOT_SHA="$(sha256sum "$BOOT_BIN" | awk '{print $1}')"
+            else
+                HOST_BOOT_SHA=""
+            fi
+            if [ -n "$HOST_BOOT_SHA" ] && scp_put "$BOOT_BIN" "/tmp/BOOT.BIN.stage" >/dev/null 2>&1 \
+                && ssh_run "sudo ${REMOTE_LAB} deploy --boot-bin /tmp/BOOT.BIN.stage --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>"${WORK_DIR}/deploy.err"; then
+                ESP_DEPLOYED=1
+                record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "atomic ESP deploy verified (sha256=${HOST_BOOT_SHA:0:12})"
+            else
+                record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "deploy failed (see ${WORK_DIR}/deploy.err)"
+                FAILED=1
+            fi
+        else
+            record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "missing BOOT.BIN: ${BOOT_BIN}"
+            FAILED=1
+        fi
+    fi
+fi
+
+# --- Determine effective boot mode (fastboot vs USB-free normal reboot) ---
+bm_args=(boot-mode --requested "$BOOT_MODE")
+[ "$CP1_READY" = "1" ] && bm_args+=(--cp1-ready)
+[ "$ESP_DEPLOYED" = "1" ] && bm_args+=(--esp-deployed)
+[ -f "$HEALTH_JSON" ] && bm_args+=(--health-json "$HEALTH_JSON")
+EFFECTIVE_BOOT_MODE="$(python3 "$VERDICT_PY" "${bm_args[@]}")"
+printf '[iterate] effective_boot_mode=%s (requested=%s cp1_ready=%s esp_deployed=%s)\n' \
+    "$EFFECTIVE_BOOT_MODE" "$BOOT_MODE" "$CP1_READY" "$ESP_DEPLOYED" >&2
+
+# --- Step 3: reboot ---
+s_ms="$(now_ms)"
+if [ "$FAILED" = "1" ]; then
+    record_step "reboot" "skip" 0 "skipped after prior failure"
+elif [ "$SKIP_REBOOT" = "1" ]; then
+    record_step "reboot" "skip" 0 "skipped via --skip-reboot"
+elif [ "$DRY_RUN" = "1" ]; then
+    record_step "reboot" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: trigger reboot (mode=${EFFECTIVE_BOOT_MODE})"
+else
+    if ssh_run "sudo /sbin/reboot" >/dev/null 2>"${WORK_DIR}/reboot.err"; then
+        sleep 3
+        record_step "reboot" "pass" "$(( $(now_ms) - s_ms ))" "reboot triggered (mode=${EFFECTIVE_BOOT_MODE})"
+    else
+        record_step "reboot" "fail" "$(( $(now_ms) - s_ms ))" "reboot SSH failed (see ${WORK_DIR}/reboot.err)"
+        FAILED=1
+    fi
+fi
+
+# --- Step 4: loader (fastboot boot OR USB-free normal wait) ---
+s_ms="$(now_ms)"
+if [ "$FAILED" = "1" ]; then
+    record_step "loader" "skip" 0 "skipped after prior failure"
+elif [ "$SKIP_REBOOT" = "1" ]; then
+    record_step "loader" "skip" 0 "skipped via --skip-reboot"
+elif [ "$EFFECTIVE_BOOT_MODE" = "normal" ]; then
+    record_step "loader" "skip" 0 "USB-free normal reboot (CP1 ESP boot chain)"
+elif [ "$DRY_RUN" = "1" ]; then
+    record_step "loader" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: fastboot boot ${BOOT_IMG}"
+else
+    waited=0
+    fb_ok=0
+    while [ "$waited" -lt "$WAIT_FASTBOOT_S" ]; do
+        if fastboot devices 2>/dev/null | grep -q fastboot; then
+            if fastboot boot "$BOOT_IMG" >"${WORK_DIR}/fastboot.log" 2>&1; then
+                fb_ok=1
+            fi
+            break
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    if [ "$fb_ok" = "1" ]; then
+        record_step "loader" "pass" "$(( $(now_ms) - s_ms ))" "fastboot boot ok (${BOOT_IMG})"
+    else
+        record_step "loader" "fail" "$(( $(now_ms) - s_ms ))" "fastboot boot failed or timed out"
+        FAILED=1
+    fi
+fi
+
+# --- Step 5: health ---
+s_ms="$(now_ms)"
+if [ "$FAILED" = "1" ]; then
+    record_step "health" "skip" 0 "skipped after prior failure"
+elif [ "$DRY_RUN" = "1" ]; then
+    cat >"$HEALTH_JSON" <<'EOF'
+{"ok":true,"command":"health","dry_run":true,"windowserver":{"pid":100},"thermal":{"soc_c":40.0}}
+EOF
+    record_step "health" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: health ok"
+else
+    waited=0
+    h_ok=0
+    while [ "$waited" -lt "$WAIT_SSH_S" ]; do
+        if ssh_run "${REMOTE_LAB} health" >"$HEALTH_JSON" 2>"${WORK_DIR}/health.err" && [ -s "$HEALTH_JSON" ]; then
+            h_ok=1
+            break
+        fi
+        sleep 5
+        waited=$((waited + 5))
+    done
+    if [ "$h_ok" = "1" ]; then
+        record_step "health" "pass" "$(( $(now_ms) - s_ms ))" "health collected"
+    else
+        record_step "health" "fail" "$(( $(now_ms) - s_ms ))" "health timed out waiting for ${HOST}"
+        FAILED=1
+    fi
+fi
+
+# --- Step 6: bench ---
+s_ms="$(now_ms)"
+if [ "$FAILED" = "1" ]; then
+    record_step "bench" "skip" 0 "skipped after prior failure"
+elif [ "$SKIP_BENCH" = "1" ]; then
+    record_step "bench" "skip" 0 "skipped via --skip-bench"
+elif [ "$DRY_RUN" = "1" ]; then
+    cat >"$BENCH_JSON" <<'EOF'
+{"ok":true,"command":"bench","dry_run":true,"results":[{"avg_fps":120.0,"long_frame_pct":0.5,"dpu_work_p50_us":950.0,"peak_soc_c":46.0}]}
+EOF
+    record_step "bench" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: bench ok"
+else
+    if ssh_run "sudo ${REMOTE_LAB} bench --mode local --tag ${TAG} --rounds ${ROUNDS}" >"$BENCH_JSON" 2>"${WORK_DIR}/bench.err"; then
+        record_step "bench" "pass" "$(( $(now_ms) - s_ms ))" "bench ${ROUNDS} rounds ok"
+    else
+        record_step "bench" "fail" "$(( $(now_ms) - s_ms ))" "bench failed (see ${WORK_DIR}/bench.err)"
+        FAILED=1
+    fi
+fi
+
+# --- Step 7: verdict ---
+verdict_args=(
+    evaluate
+    --steps-json "$STEPS_JSON"
+    --min-fps "$MIN_FPS"
+    --max-long-pct "$MAX_LONG_PCT"
+    --max-soc-c "$MAX_SOC_C"
+    --out "$JSON_OUT"
+)
+[ -f "$HEALTH_JSON" ] && verdict_args+=(--health-json "$HEALTH_JSON")
+[ -f "$BENCH_JSON" ] && verdict_args+=(--bench-json "$BENCH_JSON")
+[ "$SKIP_BENCH" = "1" ] && verdict_args+=(--no-require-bench)
+
+VERDICT_RC=0
+python3 "$VERDICT_PY" "${verdict_args[@]}" || VERDICT_RC=$?
+TOTAL_MS="$(( $(now_ms) - ITER_START_MS ))"
+printf '[iterate] total_wall_ms=%d boot_mode=%s report=%s\n' "$TOTAL_MS" "$EFFECTIVE_BOOT_MODE" "$JSON_OUT" >&2
+exit "$VERDICT_RC"
