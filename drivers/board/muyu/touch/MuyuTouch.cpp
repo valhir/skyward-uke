@@ -28,6 +28,7 @@
 #include <string.h>
 #include <Sm8750SmmuLock.h>
 #ifdef KERNEL
+#include <MuyuConfig.h>
 #include "../../../soc/display/common/PianoIrq.h"
 #endif
 
@@ -1357,6 +1358,13 @@ void MuyuTouchHID::pump()
     uint64_t lastTouchMs = 0;
 #ifdef KERNEL
     const bool irqWanted = bootArgU32("muyu-touch-irq", 0) != 0;
+    unsigned irqWaitMs = kIrqWaitMs;
+    {
+        MuyuConfig::Options cfgOpts;
+        cfgOpts.adtPath = "/arm-io/touch";
+        const uint32_t rawWait = MuyuConfig::get("muyu-touch-irq-wait-ms", uint32_t(kIrqWaitMs), cfgOpts);
+        irqWaitMs = (rawWait < 10u) ? 10u : ((rawWait > 1000u) ? 1000u : rawWait);
+    }
     pianoirq::tlmm::Pin irqPin{};
     if (irqWanted) {
         wr32(tlmmMapped.va, tm_tlmm_ctl_reg(TM_GPIO_IRQ), TM_PIN_IRQ_CTL);
@@ -1446,7 +1454,7 @@ void MuyuTouchHID::pump()
                 irqPin.arm();
                 bool wokeByIrq = true;
                 if (!irqPin.latched()) {
-                    wokeByIrq = irqPin.wait(seen, active ? kActivePollMs : kIrqWaitMs);
+                    wokeByIrq = irqPin.wait(seen, active ? kActivePollMs : irqWaitMs);
                 }
                 irqPin.mask();
                 irqPin.clear();

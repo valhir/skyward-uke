@@ -153,6 +153,7 @@ private:
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
+    bool preempt_nudge_on_=true;          /* default ON (1): gated by gpu-preempt-nudge / machdep.muyu_gpu_preempt_nudge */
     bool ring_budget_on_=false;           /* default OFF: gated by machdep.muyu_gpu_ring_budget */
     uint32_t ring_min_slice_us_=PreemptMinSliceDefaultUs;
     RingBudgetStats ring_budget_stats_{};
@@ -230,6 +231,8 @@ public:
     IOReturn setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on);
     bool preemption() const {return preempt_on_ && ring_count_>1;}
     NativeAdrenoPreemptStats preemptStats() const {return preempt_.stats();}
+    void setPreemptNudge(bool enabled) {__atomic_store_n(&preempt_nudge_on_,enabled,__ATOMIC_RELEASE);}
+    bool preemptNudgeEnabled() const {return __atomic_load_n(&preempt_nudge_on_,__ATOMIC_ACQUIRE);}
     void setRingBudget(bool enabled,uint32_t min_slice_us=PreemptMinSliceDefaultUs)
     {
         if(min_slice_us>PreemptMinSliceMaxUs)min_slice_us=PreemptMinSliceMaxUs;

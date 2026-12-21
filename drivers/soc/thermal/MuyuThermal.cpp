@@ -9,6 +9,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <machine/machine_routines.h>
+#include <MuyuConfig.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "MuyuRpmhCmdDb.h"
@@ -87,6 +88,7 @@ static constexpr uint32_t kRegPerfState = 0x320u;
 static constexpr unsigned kMaxLut = 40u;
 
 static int gCpuGovernor = 0; // 0 = legacy polling governor (default), 1 = scheduler-driven PELT governor
+static int gCpuGovernorBootPending = 0; // set when muyu-cpu-governor=1 at boot; activated once EPSS fastSwitchReady
 static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-deadline DVFS floor in gov1
 static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-role floor & uclamp hint
 static int gEdgeThreePset = 0;   // 0 = off (default), 1 = 3-cluster capacity/energy placement + thermal feedback (merges PW2 Q3)
@@ -527,6 +529,8 @@ static void refreshSm8635SrbCaps()
     __atomic_store_n(&tracker.bgSrbCapKhz[2], (srb1 || srb2) ? governor::kSm8635BgSrbCapKhz[2] : 0u, __ATOMIC_RELEASE);
 }
 
+static void resetSchedStateForEnable();
+
 static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssMaps[3])
 {
     if (!epssMaps)
@@ -620,6 +624,22 @@ static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssM
         __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
         if (service)
             service->setProperty("CpuFastSwitchReady", anyReady);
+        if (anyReady && __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_ACQUIRE) != 0) {
+            IOLock *swLock = __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE);
+            if (swLock) {
+                IOLockLock(swLock);
+                if (__atomic_exchange_n(&gCpuGovernorBootPending, 0, __ATOMIC_ACQ_REL) != 0 &&
+                    __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
+                    resetSchedStateForEnable();
+                    __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
+                    registerPerfcontrol();
+                    IOLog("MuyuThermal: enabled scheduler-driven CPU governor from boot-arg (muyu-cpu-governor=1)\n");
+                }
+                IOLockUnlock(swLock);
+            }
+        }
     }
 }
 
@@ -699,6 +719,7 @@ static int cpuGovernorCtl(struct sysctl_oid *oidp, void *, int, struct sysctl_re
     if (!swLock)
         return ENODEV;
     IOLockLock(swLock);
+    __atomic_store_n(&gCpuGovernorBootPending, 0, __ATOMIC_RELEASE);
     const int prev = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
     if (value != prev) {
         if (value == 1) {
@@ -1469,6 +1490,17 @@ bool MuyuThermal::start(IOService *provider)
     }
     __atomic_store_n(&gCpuWakeLock, wake, __ATOMIC_RELEASE);
     __atomic_store_n(&gGovSwitchLock, swLock, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)) {
+        IOLog("MuyuThermal: boot toggles gov=%d deadline_dvfs=%d edge_three_pset=%d\n",
+              __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED),
+              __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED),
+              __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED));
+    }
     thread_t thread = nullptr;
     retain();
     if (kernel_thread_start(governorThread, this, &thread) != KERN_SUCCESS) {
