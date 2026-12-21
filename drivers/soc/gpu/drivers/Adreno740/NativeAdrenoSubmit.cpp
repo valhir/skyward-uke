@@ -290,7 +290,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
             }
             /* An MMIO STOP written just as the SQE finishes a ring and parks in waitin (RPTR == WPTR, RBBM_STATUS == 1) never
              * triggers a Level-1 switch until CP_RB_WPTR moves across a CP_CONTEXT_SWITCH_YIELD. Nudge at most twice before 1 s. */
-            if(!preempt_dead_ && preempt_nudges_<PreemptNudgeMax) {
+            if(preemptNudgeEnabled() && !preempt_dead_ && preempt_nudges_<PreemptNudgeMax) {
                 const uint32_t threshold=preempt_nudges_==0?PreemptNudgeFirstUs:PreemptNudgeSecondUs;
                 uint32_t hw_wptr=0;
                 if(preempt_.timedOut(threshold) && preempt_.idleStuck(&hw_wptr)) {
@@ -1331,7 +1331,7 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     if(!last)return kIOReturnSuccess;
     /* A job on either non-loaded ring that the CP cannot reach (preempt_dead_, or stranded while the loaded ring is idle). */
     if(preemption()) {
-        if(preempt_.inFlight() && !preempt_dead_) {
+        if(preemptNudgeEnabled() && preempt_.inFlight() && !preempt_dead_) {
             const uint32_t before_nudges=preempt_nudges_;
             driveSwitch(nullptr);
             if(preempt_nudges_!=before_nudges)return kIOReturnSuccess;

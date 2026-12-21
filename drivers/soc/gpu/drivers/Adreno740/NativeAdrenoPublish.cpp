@@ -1864,6 +1864,20 @@ extern "C" bool native_adreno_preempt_stats(uint32_t *out)
     out[6]=st.last_us;out[7]=loaded;out[8]=flight;out[9]=cntl;out[16]=dead;out[17]=rescues;
     return true;
 }
+/* Gap 1 bisection toggle: CP_CONTEXT_SWITCH_YIELD preempt nudge (default ON = 1). */
+static volatile uint32_t gPreemptNudgeEnabled=1u;
+extern "C" void native_adreno_set_preempt_nudge(bool enabled)
+{
+    __atomic_store_n(&gPreemptNudgeEnabled,enabled?1u:0u,__ATOMIC_RELEASE);
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return;
+    IOLockLock(g.lock);
+    g.submit->setPreemptNudge(__atomic_load_n(&gPreemptNudgeEnabled,__ATOMIC_ACQUIRE)!=0u);
+    IOLockUnlock(g.lock);
+}
+extern "C" uint32_t native_adreno_preempt_nudge_enabled(void)
+{
+    return __atomic_load_n(&gPreemptNudgeEnabled,__ATOMIC_ACQUIRE);
+}
 /* V1 gpu-ring-budget runtime control & telemetry (default OFF, slice clamped 0..4000 us). */
 static volatile uint32_t gRingBudgetEnabled=0u;
 static volatile uint32_t gRingBudgetSliceUs=NativeAdrenoSubmit::PreemptMinSliceDefaultUs;
@@ -2121,6 +2135,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     native_adreno_fence_page_refresh();
     IOLockLock(g.lock);
     /* Apply any pre-publish sysctl writes after publishing g.published (pairs with release stores in setters). */
+    g.submit->setPreemptNudge(__atomic_load_n(&gPreemptNudgeEnabled,__ATOMIC_ACQUIRE)!=0u);
     g.submit->setRingBudget(__atomic_load_n(&gRingBudgetEnabled,__ATOMIC_ACQUIRE)!=0u,
                             __atomic_load_n(&gRingBudgetSliceUs,__ATOMIC_ACQUIRE));
     g.submit->setSubmitPackEnabled(__atomic_load_n(&gSubmitPackEnabled,__ATOMIC_ACQUIRE)!=0u);

@@ -31,6 +31,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
@@ -393,6 +394,7 @@ private:
     // get_timing_attributes_gated at one fRefreshHz period (the family's answers 1/60 s whatever the mode), IOMFBDisplayRefresh published
     // from it before the service registers, and the VBL tick on absolute deadlines. Off: the family's slot and the relative tick, as before.
     bool fRefreshContract = false;
+    bool fFrameInfoEnabled = true;
     unsigned fDpuModeHz = 0;
     IOReturn setPianoDpuMode(unsigned hz, unsigned &verifiedHz);
     mutable uint32_t fTimingAttributeCalls = 0;
@@ -1141,6 +1143,7 @@ bool NativeGopDisplay::start(IOService *provider)
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
     fStatusLog = 0;
     PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
+    fFrameInfoEnabled = MuyuConfig::get("native-gop-frameinfo", uint32_t(1)) != 0u;
     IORegistryEntry *node = adtNode(provider);
     GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
     uint64_t number = 0;
@@ -5382,6 +5385,10 @@ IOReturn NativeGopDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type
 }
 IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*key)[64], unsigned int *mask)
 {
+    if (!fFrameInfoEnabled) {
+        if (count) *count = 0;
+        return kIOReturnUnsupported;
+    }
     if (!count || !key || !mask)
         return kIOReturnBadArgument;
     return gopframeinfo::supported(index, count, key, mask) ? kIOReturnSuccess : kIOReturnBadArgument;

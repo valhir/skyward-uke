@@ -766,6 +766,24 @@ bool ErhaiBacklight::start(IOService *provider)
   policy.ready = true;
   IOLockUnlock(stateLock);
   registerCoalesceSysctl();
+  {
+    MuyuConfig::Options cabcOpts;
+    cabcOpts.adtPath = "/arm-io/backlight";
+    const uint32_t cabcBoot = MuyuConfig::get("muyu-backlight-cabc", 0u, cabcOpts);
+    if (cabcBoot != 0u) {
+      muyubacklight::cabc::Mode bootMode = muyubacklight::cabc::Mode::Off;
+      if (muyubacklight::cabc::parseMode(int(cabcBoot), &bootMode)) {
+        IOLockLock(stateLock);
+        (void)gCabcState.request(bootMode);
+        IOLockUnlock(stateLock);
+        const auto cmd = muyubacklight::cabc::encodePowerSave(bootMode);
+        note("boot-arg muyu-backlight-cabc=%u (%s) dcs=[0x%02x 0x%02x] (CP2 live DCS dispatch pending)",
+             cabcBoot, muyubacklight::cabc::modeName(bootMode), cmd.bytes[0], cmd.bytes[1]);
+      } else {
+        note("warning: ignoring unsupported muyu-backlight-cabc=%u (valid: 0=off, 1=ui, 2=still)", cabcBoot);
+      }
+    }
+  }
   registerCabcSysctl(stateLock);
 
   static IOPMPowerState states[2] = {

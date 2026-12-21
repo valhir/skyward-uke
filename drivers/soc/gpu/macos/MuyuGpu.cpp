@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <MuyuConfig.h>
 #include "DisplayHold.h"
 #include "MuyuFrameDeadline.h"
 #include "MuyuGpuUbwc.h"
@@ -38,6 +39,7 @@ static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
 static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
 static struct sysctl_oid gMuyuGpuSubmitPackOid;
 static struct sysctl_oid gMuyuGpuSubmitPackPctOid;
+static struct sysctl_oid gMuyuGpuPreemptNudgeOid;
 static bool gMuyuGpuMailboxRegistered = false;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -71,6 +73,8 @@ uint32_t muyu_gpu_frame_dcvs(void);
 void muyu_gpu_set_frame_dcvs(uint32_t enabled);
 uint64_t muyu_gpu_frame_dcvs_hits(void);
 void muyu_gpu_set_deadline_hint(uint64_t remNs, uint64_t workEstNs, uint32_t valid);
+void native_adreno_set_preempt_nudge(bool enabled);
+uint32_t native_adreno_preempt_nudge_enabled(void);
 void native_adreno_set_ring_budget(bool enabled, uint32_t min_slice_us);
 bool native_adreno_ring_budget_stats(uint32_t out[7]);
 void native_adreno_set_submit_pack(bool enabled);
@@ -524,6 +528,29 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuSubmitPackPctOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuSubmitPackPctOid);
 
+        bzero(&gMuyuGpuPreemptNudgeOid, sizeof gMuyuGpuPreemptNudgeOid);
+        gMuyuGpuPreemptNudgeOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuPreemptNudgeOid.oid_number = OID_AUTO;
+        gMuyuGpuPreemptNudgeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuPreemptNudgeOid.oid_name = "muyu_gpu_preempt_nudge";
+        gMuyuGpuPreemptNudgeOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(native_adreno_preempt_nudge_enabled());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 1)
+                return EINVAL;
+            native_adreno_set_preempt_nudge(value != 0);
+            return 0;
+        };
+        gMuyuGpuPreemptNudgeOid.oid_fmt = "I";
+        gMuyuGpuPreemptNudgeOid.oid_descr = "Gap 1 bisection toggle for CP_CONTEXT_SWITCH_YIELD preempt nudge & hangCheck driveSwitch (0=off, 1=on default)";
+        gMuyuGpuPreemptNudgeOid.oid_version = SYSCTL_OID_VERSION;
+        native_adreno_set_preempt_nudge(MuyuConfig::get("gpu-preempt-nudge", uint32_t(1)) != 0u);
+        sysctl_register_oid(&gMuyuGpuPreemptNudgeOid);
+
         gMuyuGpuMailboxRegistered = true;
     }
     // The compatibility stubs above do not measure either diagnostic on this XNU.
@@ -570,6 +597,7 @@ void MuyuGpu::stop(IOService *provider)
             IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
     }
     if (gMuyuGpuMailboxRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuPreemptNudgeOid);
         sysctl_unregister_oid(&gMuyuGpuLlccModeOid);
         sysctl_unregister_oid(&gMuyuGpuIdleDdrOid);
         sysctl_unregister_oid(&gMuyuGpuIdleModeOid);
