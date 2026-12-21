@@ -904,7 +904,7 @@ inline const uint8_t *rxFrame(const Dp &dp, const uint8_t *va, uint32_t info5, u
   return length >= 14 && length <= kRxBufferBytes - offset ? va + offset : nullptr;
 }
 
-// RFC 1042 LLC/SNAP header (aa:aa:03:00:00:00) appearing as the first A-MSDU subframe's Ethernet DA indicates
+// RFC 1042 LLC/SNAP header (bytes AA AA 03 00 00 00) appearing as the first A-MSDU subframe's Ethernet DA indicates
 // a forged QoS A-MSDU Present bit on a non-A-MSDU frame (CVE-2020-24588; cited from erhai Sm8750Wifi/WifiDp.h).
 inline bool isRfc1042Da(const uint8_t *frame)
 {

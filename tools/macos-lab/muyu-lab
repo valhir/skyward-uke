@@ -62,12 +62,33 @@ stop_soak_workload() {
     fi
 }
 
+has_python3() {
+    if [ "${_HAS_PYTHON3_CHECKED:-0}" = "1" ]; then
+        return "$_HAS_PYTHON3_RC"
+    fi
+    _HAS_PYTHON3_CHECKED=1
+    _HAS_PYTHON3_RC=1
+    if command -v python3 >/dev/null 2>&1; then
+        # Avoid invoking Apple's /usr/bin/python3 stub when Command Line Tools are absent.
+        local p3
+        p3="$(command -v python3)"
+        if [ "$p3" = "/usr/bin/python3" ] && [ "$(uname -s)" = "Darwin" ]; then
+            if command -v xcode-select >/dev/null 2>&1 && xcode-select -p >/dev/null 2>&1; then
+                _HAS_PYTHON3_RC=0
+            fi
+        else
+            _HAS_PYTHON3_RC=0
+        fi
+    fi
+    return "$_HAS_PYTHON3_RC"
+}
+
 find_esp_device_by_label() {
     # Exact MediaName ("Native ESP Media") / VolumeName / PartitionName lookup via `diskutil list -plist` (never substring).
     local label="$1"
     local media_name="${2:-Native ESP Media}"
     local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
-    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! has_python3; then
         return 1
     fi
     "$diskutil_bin" list -plist 2>/dev/null | ESP_LABEL="$label" ESP_MEDIA="$media_name" python3 -c '
@@ -127,7 +148,7 @@ verify_esp_device() {
     # Fail closed unless `diskutil info -plist` confirms an EFI/FAT/MS-DOS volume.
     local dev="$1"
     local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
-    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! has_python3; then
         return 1
     fi
     "$diskutil_bin" info -plist "$dev" 2>/dev/null | python3 -c '
@@ -160,7 +181,7 @@ if not (is_efi_or_fat_content or is_fat_fs):
 }
 
 now_ms() {
-    if command -v python3 >/dev/null 2>&1; then
+    if has_python3; then
         python3 -c 'import time; print(int(time.time() * 1000))'
     elif command -v perl >/dev/null 2>&1; then
         perl -MTime::HiRes=time -e 'printf "%d\n", time()*1000'
@@ -238,7 +259,7 @@ lowercase_hex() {
 
 fsync_path() {
     local target="$1"
-    if command -v python3 >/dev/null 2>&1; then
+    if has_python3; then
         python3 - "$target" <<'PY'
 import os, sys
 p = sys.argv[1]
@@ -253,6 +274,7 @@ PY
     elif command -v perl >/dev/null 2>&1; then
         perl -e '
             use Fcntl;
+            use IO::Handle;
             sysopen(my $fh, $ARGV[0], O_RDONLY) or exit 1;
             $fh->sync() if $fh->can("sync");
             close($fh);
@@ -877,7 +899,7 @@ cmd_delta() {
         printf '{"ok":false,"command":"delta","error":"delta.py not found","path":%s}\n' "$(json_str "$helper")"
         return 1
     fi
-    if ! command -v python3 >/dev/null 2>&1; then
+    if ! has_python3; then
         printf '{"ok":false,"command":"delta","error":"python3 is required for host delta generation"}\n'
         return 1
     fi
@@ -955,7 +977,7 @@ cmd_deploy() {
     if [ -z "$_DEPLOY_MOUNTPOINT" ]; then
         if [ "$dry_run" = "1" ]; then
             _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
-        elif [ -z "$esp_dev" ] && ! command -v python3 >/dev/null 2>&1 && [ -d "/Volumes/${esp_label}/EFI/DARWIN" ]; then
+        elif [ -z "$esp_dev" ] && [ -d "/Volumes/${esp_label}/EFI/DARWIN" ]; then
             _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
             _DEPLOY_MOUNTED_BY_US=0
         else
@@ -1349,13 +1371,13 @@ cmd_bench() {
             r=$((r + 1))
             if [ "$r" -le "$rounds" ]; then sleep 6; fi
         done
-        if [ "$rc" -eq 0 ] && command -v python3 >/dev/null 2>&1 && [ -f "${bench_dir}/serialization.py" ]; then
+        if [ "$rc" -eq 0 ] && has_python3 && [ -f "${bench_dir}/serialization.py" ]; then
             # shellcheck disable=SC2086
             results_json="$(python3 "${bench_dir}/serialization.py" --json $rdirs 2>>"$log_file" || echo '[]')"
         fi
     fi
 
-    if [ "$mode" = "remote" ] && [ "$rc" -eq 0 ] && command -v python3 >/dev/null 2>&1 && [ -f "${bench_dir}/serialization.py" ]; then
+    if [ "$mode" = "remote" ] && [ "$rc" -eq 0 ] && has_python3 && [ -f "${bench_dir}/serialization.py" ]; then
         local r=1 rdirs=""
         while [ "$r" -le "$rounds" ]; do
             [ -d "${run_dir}/${tag}-r${r}" ] && rdirs="${rdirs} ${run_dir}/${tag}-r${r}"
@@ -1575,7 +1597,7 @@ cmd_ui_smoke() {
     fi
 
     local menu_bar="false" dock="false" desktop="false" line_count=0
-    if [ "$ocr_rc" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
+    if [ "$ocr_rc" -eq 0 ] && has_python3; then
         local checks
         checks="$(OCR_JSON="$ocr_json" python3 - <<'PY'
 import json, os, re
