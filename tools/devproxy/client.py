@@ -63,6 +63,7 @@ class SshTransport(Transport):
             self.ssh_bin,
             "-o", "BatchMode=yes",
             *self.ssh_args,
+            "--",
             self.host,
             self.remote_cmd,
         ]
@@ -91,17 +92,21 @@ class SshTransport(Transport):
         return decode_message(line)
 
     def close(self) -> None:
-        if self._proc is None:
+        proc = self._proc
+        if proc is None:
             return
+        self._proc = None
         try:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-            self._proc.wait(timeout=2.0)
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
+            proc.kill()
+            proc.wait()
         finally:
-            self._proc = None
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
 
 
 def default_mock_policy() -> PolicyConfig:

@@ -120,7 +120,7 @@ struct InfoOut {
   uint32_t rpmhCount = 0;
   uint32_t spmiCount = 0;
   uint32_t spmiReady = 0;
-  uint32_t reserved = 0;
+  uint32_t denyIncomplete = 0;
 };
 
 struct RangeOut {
@@ -251,7 +251,7 @@ inline bool isEnabled(uint32_t gateSources)
   return gateSources != kGateNone;
 }
 
-// Helper for case-insensitive ASCII check of boolean strings ("1", "true", "yes", "on").
+// Strict case-insensitive ASCII check for explicit boolean true strings ("1", "true").
 inline bool isTrueString(const char *s, size_t maxLen = 32u)
 {
   if (!s || maxLen == 0u) return false;
@@ -266,7 +266,7 @@ inline bool isTrueString(const char *s, size_t maxLen = 32u)
     }
     return lit[i] == '\0' && (i == maxLen || s[i] == '\0');
   };
-  return eq("1") || eq("true") || eq("yes") || eq("on");
+  return eq("1") || eq("true");
 }
 
 inline Status checkPrivilege(bool hasAdminPrivilege)
@@ -274,18 +274,80 @@ inline Status checkPrivilege(bool hasAdminPrivilege)
   return hasAdminPrivilege ? Status::Ok : Status::PermissionDenied;
 }
 
-// Parse big-endian DT `reg` cell tuples into (base, size).
-// Supports addrCells in {1, 2} and sizeCells in {1, 2}.
-// Returns number of decoded pairs written (capped at maxOut).
-inline size_t parseBigEndianRegCells(const uint8_t *bytes, size_t byteLen,
-                                     uint32_t addrCells, uint32_t sizeCells,
-                                     Range *out, size_t maxOut, const char *name)
+// Parse a NUL-separated DT `reg-names` property and return the unique index
+// matching `target`. Returns -1 if absent, -2 if ambiguous (duplicate entry).
+inline int findDtRegNameIndex(const uint8_t *regNames, size_t byteLen, const char *target)
 {
-  if (!bytes || !out || maxOut == 0u) return 0u;
-  if ((addrCells != 1u && addrCells != 2u) || (sizeCells != 1u && sizeCells != 2u)) return 0u;
-  const size_t tupleCells = size_t(addrCells) + size_t(sizeCells);
-  const size_t tupleBytes = tupleCells * 4u;
-  if (tupleBytes == 0u || byteLen < tupleBytes) return 0u;
+  if (!regNames || byteLen == 0u || !target || target[0] == '\0') return -1;
+  const size_t targetLen = strlen(target);
+  int found = -1;
+  int idx = 0;
+  size_t off = 0u;
+  while (off < byteLen) {
+    size_t end = off;
+    while (end < byteLen && regNames[end] != 0u) ++end;
+    const size_t len = end - off;
+    if (len == targetLen && memcmp(regNames + off, target, targetLen) == 0) {
+      if (found >= 0) return -2;  // ambiguous duplicate
+      found = idx;
+    }
+    if (end == byteLen) break;  // trailing entry without NUL
+    off = end + 1u;
+    ++idx;
+  }
+  return found;
+}
+
+struct SpmiWindowIndices {
+  int core = -1;
+  int cnfg = -1;
+  int obsv = -1;
+  bool ok = false;
+};
+
+// Resolve Qualcomm SPMI PMIC arbiter v7 `reg-names` ("core", "cnfg", "obsrvr").
+// Fails closed (ok=false) if any name is missing, duplicated, or shares an index.
+inline SpmiWindowIndices resolveSpmiRegNames(const uint8_t *regNames, size_t byteLen)
+{
+  SpmiWindowIndices res{};
+  res.core = findDtRegNameIndex(regNames, byteLen, "core");
+  res.cnfg = findDtRegNameIndex(regNames, byteLen, "cnfg");
+  res.obsv = findDtRegNameIndex(regNames, byteLen, "obsrvr");
+  res.ok = (res.core >= 0 && res.cnfg >= 0 && res.obsv >= 0 &&
+            res.core != res.cnfg && res.core != res.obsv && res.cnfg != res.obsv);
+  return res;
+}
+
+struct DtRangeMap {
+  uint64_t childBase = 0;
+  uint64_t parentBase = 0;
+  uint64_t length = 0;
+};
+
+enum class BusMapKind : uint8_t {
+  Missing = 0,     // no `ranges` property on non-root bus: fail-closed (skip)
+  Identity = 1,    // empty `ranges` property or root bus: 1:1 translation
+  Table = 2,       // non-empty `ranges` mapping table
+  Invalid = 3,     // malformed/truncated/overflowing `ranges`: fail-closed
+};
+
+inline BusMapKind parseBigEndianBusRanges(const uint8_t *bytes, size_t byteLen,
+                                          uint32_t childAddrCells, uint32_t parentAddrCells,
+                                          uint32_t sizeCells,
+                                          DtRangeMap *out, size_t maxOut, size_t *outCount)
+{
+  if (outCount) *outCount = 0u;
+  if (byteLen == 0u) return BusMapKind::Identity;
+  if (!bytes || !out || maxOut == 0u) return BusMapKind::Invalid;
+  if ((childAddrCells != 1u && childAddrCells != 2u) ||
+      (parentAddrCells != 1u && parentAddrCells != 2u) ||
+      (sizeCells != 1u && sizeCells != 2u)) {
+    return BusMapKind::Invalid;
+  }
+  const size_t tupleBytes = (size_t(childAddrCells) + size_t(parentAddrCells) + size_t(sizeCells)) * 4u;
+  if (tupleBytes == 0u || (byteLen % tupleBytes) != 0u) return BusMapKind::Invalid;
+  const size_t total = byteLen / tupleBytes;
+  if (total > maxOut) return BusMapKind::Invalid;
   auto readU32BE = [bytes](size_t off) -> uint32_t {
     return (uint32_t(bytes[off]) << 24) |
            (uint32_t(bytes[off + 1u]) << 16) |
@@ -293,7 +355,88 @@ inline size_t parseBigEndianRegCells(const uint8_t *bytes, size_t byteLen,
            uint32_t(bytes[off + 3u]);
   };
   size_t count = 0u;
-  for (size_t off = 0u; off + tupleBytes <= byteLen && count < maxOut; off += tupleBytes) {
+  for (size_t off = 0u; off < byteLen; off += tupleBytes) {
+    uint64_t cBase = 0u;
+    uint64_t pBase = 0u;
+    uint64_t len = 0u;
+    size_t pos = off;
+    for (uint32_t i = 0u; i < childAddrCells; ++i, pos += 4u) {
+      cBase = (cBase << 32) | uint64_t(readU32BE(pos));
+    }
+    for (uint32_t i = 0u; i < parentAddrCells; ++i, pos += 4u) {
+      pBase = (pBase << 32) | uint64_t(readU32BE(pos));
+    }
+    for (uint32_t i = 0u; i < sizeCells; ++i, pos += 4u) {
+      len = (len << 32) | uint64_t(readU32BE(pos));
+    }
+    if (len == 0u || !rangeFits64(cBase, len) || !rangeFits64(pBase, len)) {
+      return BusMapKind::Invalid;
+    }
+    out[count++] = DtRangeMap{cBase, pBase, len};
+  }
+  if (outCount) *outCount = count;
+  return BusMapKind::Table;
+}
+
+// Translate [addr, addr + size) through a single bus `ranges` mapping level.
+inline bool translateBusRangeOnce(uint64_t addr, uint64_t size,
+                                  BusMapKind kind, const DtRangeMap *maps, size_t mapCount,
+                                  uint64_t *outAddr)
+{
+  if (!outAddr || size == 0u || !rangeFits64(addr, size)) return false;
+  if (kind == BusMapKind::Identity) {
+    *outAddr = addr;
+    return true;
+  }
+  if (kind != BusMapKind::Table || !maps) return false;
+  for (size_t i = 0u; i < mapCount; ++i) {
+    const DtRangeMap &m = maps[i];
+    if (isRangeContained(addr, size, m.childBase, m.length)) {
+      const uint64_t offset = addr - m.childBase;
+      if (!rangeFits64(m.parentBase, offset)) return false;
+      const uint64_t translated = m.parentBase + offset;
+      if (!rangeFits64(translated, size)) return false;
+      *outAddr = translated;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Parse big-endian DT `reg` cell tuples into (base, size).
+// Supports addrCells in {1, 2} and sizeCells in {1, 2}.
+// Sets `*truncated = true` if the property contains more tuples than `maxOut`
+// or malformed trailing bytes. Returns number of decoded pairs written.
+inline size_t parseBigEndianRegCells(const uint8_t *bytes, size_t byteLen,
+                                     uint32_t addrCells, uint32_t sizeCells,
+                                     Range *out, size_t maxOut, const char *name,
+                                     bool *truncated = nullptr)
+{
+  if (truncated) *truncated = false;
+  if (!bytes || !out || maxOut == 0u) {
+    if (truncated && byteLen > 0u) *truncated = true;
+    return 0u;
+  }
+  if ((addrCells != 1u && addrCells != 2u) || (sizeCells != 1u && sizeCells != 2u)) {
+    if (truncated && byteLen > 0u) *truncated = true;
+    return 0u;
+  }
+  const size_t tupleCells = size_t(addrCells) + size_t(sizeCells);
+  const size_t tupleBytes = tupleCells * 4u;
+  if (tupleBytes == 0u || byteLen < tupleBytes) {
+    if (truncated && byteLen > 0u) *truncated = true;
+    return 0u;
+  }
+  if (truncated && (byteLen % tupleBytes) != 0u) *truncated = true;
+  auto readU32BE = [bytes](size_t off) -> uint32_t {
+    return (uint32_t(bytes[off]) << 24) |
+           (uint32_t(bytes[off + 1u]) << 16) |
+           (uint32_t(bytes[off + 2u]) << 8) |
+           uint32_t(bytes[off + 3u]);
+  };
+  size_t count = 0u;
+  size_t off = 0u;
+  for (; off + tupleBytes <= byteLen && count < maxOut; off += tupleBytes) {
     uint64_t base = 0u;
     uint64_t size = 0u;
     for (uint32_t i = 0u; i < addrCells; ++i) {
@@ -310,6 +453,7 @@ inline size_t parseBigEndianRegCells(const uint8_t *bytes, size_t byteLen,
     copyName(r.name, name);
     out[count++] = r;
   }
+  if (truncated && off < byteLen) *truncated = true;
   return count;
 }
 
@@ -325,6 +469,7 @@ class Policy {
   Range spmi[kMaxSpmiWindows] = {};
   uint32_t spmiCount = 0;
   bool spmiReady = false;
+  bool denyIncomplete = false;
 
   void reset()
   {
@@ -334,11 +479,20 @@ class Policy {
     rpmhCount = 0u;
     spmiCount = 0u;
     spmiReady = false;
+    denyIncomplete = false;
+  }
+
+  bool isDenyReady() const
+  {
+    return !denyIncomplete && denyCount > 0u;
   }
 
   bool addDeny(uint64_t base, uint64_t size, uint32_t flags, const char *name)
   {
-    if (size == 0u || !rangeFits64(base, size) || denyCount >= kMaxDenyRanges) return false;
+    if (size == 0u || !rangeFits64(base, size) || denyCount >= kMaxDenyRanges) {
+      denyIncomplete = true;
+      return false;
+    }
     Range &r = deny[denyCount++];
     r.base = base;
     r.size = size;
@@ -396,6 +550,7 @@ class Policy {
   {
     if (matched) *matched = nullptr;
     if (!isEnabled(gateSources)) return Status::Disabled;
+    if (!isDenyReady()) return Status::DramExcluded;
     if (!isValidWidth(width)) return Status::BadWidth;
     if ((addr & uint64_t(width - 1u)) != 0u) return Status::Unaligned;
     if (!rangeFits64(addr, uint64_t(width))) return Status::Overflow;
@@ -414,6 +569,7 @@ class Policy {
   Status validateSpmiRead(uint32_t slaveId, uint32_t periph, uint32_t reg, uint32_t byteCount) const
   {
     if (!isEnabled(gateSources)) return Status::Disabled;
+    if (!isDenyReady()) return Status::DramExcluded;
     if (!spmiReady || spmiCount == 0u) return Status::NotSupported;
     if (slaveId > kSpmiMaxSid || periph > kSpmiMaxPeriph) return Status::InvalidArg;
     if (byteCount == 0u || byteCount > kSpmiMaxBytes) return Status::InvalidArg;
@@ -429,6 +585,7 @@ class Policy {
   {
     if (matched) *matched = nullptr;
     if (!isEnabled(gateSources)) return Status::Disabled;
+    if (!isDenyReady()) return Status::DramExcluded;
     if (isWrite) return Status::ReadOnly;
     if (!isValidWidth(width)) return Status::BadWidth;
     if ((addr & uint64_t(width - 1u)) != 0u) return Status::Unaligned;

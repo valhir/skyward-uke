@@ -137,6 +137,10 @@ class PolicyConfig:
     spmi: list[RangeEntry] = field(default_factory=list)
     spmi_ready: bool = True
     enabled: bool = True
+    deny_incomplete: bool = False
+
+    def is_deny_ready(self) -> bool:
+        return (not self.deny_incomplete) and bool(self.deny)
 
     def overlaps_deny(self, addr: int, size: int) -> bool:
         return any(ranges_overlap(addr, size, r.base, r.size) for r in self.deny)
@@ -144,6 +148,8 @@ class PolicyConfig:
     def validate_mmio(self, addr: int, width: int, *, is_write: bool) -> Status:
         if not self.enabled:
             return Status.DISABLED
+        if not self.is_deny_ready():
+            return Status.DRAM_EXCLUDED
         if width not in VALID_WIDTHS:
             return Status.BAD_WIDTH
         if addr < 0 or addr > UINT64_MAX:
@@ -164,6 +170,8 @@ class PolicyConfig:
     def validate_spmi_read(self, sid: int, periph: int, reg: int, count: int) -> Status:
         if not self.enabled:
             return Status.DISABLED
+        if not self.is_deny_ready():
+            return Status.DRAM_EXCLUDED
         if not self.spmi_ready or not self.spmi:
             return Status.NOT_SUPPORTED
         if not (0 <= sid <= SPMI_MAX_SID) or not (0 <= periph <= SPMI_MAX_PERIPH):
@@ -180,6 +188,8 @@ class PolicyConfig:
     def validate_rpmh_read(self, addr: int, width: int, *, is_write: bool = False) -> Status:
         if not self.enabled:
             return Status.DISABLED
+        if not self.is_deny_ready():
+            return Status.DRAM_EXCLUDED
         if is_write:
             return Status.READ_ONLY
         if width not in VALID_WIDTHS:

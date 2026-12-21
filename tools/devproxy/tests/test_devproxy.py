@@ -79,6 +79,17 @@ class DevProxyClientTests(unittest.TestCase):
             disabled.info()
         self.assertEqual(ctx2.exception.status, Status.DISABLED)
 
+        # Empty deny or deny_incomplete must fail closed
+        empty_deny = default_mock_policy()
+        empty_deny.deny = []
+        self.assertEqual(empty_deny.validate_mmio(0x0C400000, 4, is_write=False), Status.DRAM_EXCLUDED)
+        self.assertEqual(empty_deny.validate_spmi_read(0, 0, 0, 1), Status.DRAM_EXCLUDED)
+        self.assertEqual(empty_deny.validate_rpmh_read(0x17A20000, 4), Status.DRAM_EXCLUDED)
+
+        inc_deny = default_mock_policy()
+        inc_deny.deny_incomplete = True
+        self.assertEqual(inc_deny.validate_mmio(0x0C400000, 4, is_write=False), Status.DRAM_EXCLUDED)
+
     def test_mmio_rw_alignment_boundaries_dram_and_audit(self) -> None:
         # 8/16/32/64-bit round-trips
         for width, val in ((1, 0xAB), (2, 0xBEEF), (4, 0xDEADBEEF), (8, 0x0102030405060708)):
@@ -171,7 +182,7 @@ class DevProxyClientTests(unittest.TestCase):
         ssh = SshTransport("root@pad.local", remote_cmd="/usr/local/sbin/devproxy-helper", ssh_args=("-p", "2222"))
         self.assertEqual(
             ssh.build_command(),
-            ["ssh", "-o", "BatchMode=yes", "-p", "2222", "root@pad.local", "/usr/local/sbin/devproxy-helper"],
+            ["ssh", "-o", "BatchMode=yes", "-p", "2222", "--", "root@pad.local", "/usr/local/sbin/devproxy-helper"],
         )
         fake_proc = mock.Mock()
         fake_proc.stdin = io.BytesIO()
@@ -182,6 +193,9 @@ class DevProxyClientTests(unittest.TestCase):
             client = DevProxyClient(ssh)
             self.assertEqual(client.mmio_read(0x0C400000, 4), 0x42)
             client.close()
+        self.assertTrue(fake_proc.stdin.closed)
+        self.assertTrue(fake_proc.stdout.closed)
+        self.assertTrue(fake_proc.stderr.closed)
 
     def test_cli_mock_and_dry_run(self) -> None:
         buf = io.StringIO()

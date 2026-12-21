@@ -4,16 +4,19 @@
 // Activation gate (ALL must be false for default production safety):
 //   - Misc.Debug.DevProxy=true (config hook placeholder until W6-2 wires MuyuConfig::get)
 //   - boot-arg alias: muyu-devproxy=1  (or boot-arg Misc.Debug.DevProxy=true)
-//   - ADT /chosen property: devproxy=1 (or devproxy=true / numeric non-zero)
+//   - ADT /chosen property: devproxy=1 (or devproxy=true / numeric 1)
 //
 // Security model:
 //   - Root-only IOUserClient: IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator).
-//   - MMIO read/write (8/16/32/64-bit): strictly inside DT-declared `reg` ranges,
-//     EXCLUDING all DRAM / system memory / reserved-memory ranges.
-//   - SPMI read: strictly read-only via observer channel and shared PianoSpmi lock.
+//   - MMIO read/write (8/16/32/64-bit): strictly inside DT-declared `reg` ranges
+//     (translated through ancestor `ranges`), EXCLUDING all DRAM / XNU phys window /
+//     /chosen/memory-map / reserved-memory ranges.
+//   - Fail-closed: if deny table is empty, truncated, or exceeds depth limit, ALL ops fail.
+//   - SPMI read: strictly read-only via observer channel matched by `reg-names`
+//     ("core", "cnfg", "obsrvr") from the same node, under the shared PianoSpmi lock.
 //   - RPMh read: strictly read-only inside DT-declared RPMh TCS (32-bit, DRAM-excluded)
-//     or dedicated AOP cmd-db region.
-//   - Every MMIO write is audit-logged with caller pid, uid, address, width, value, and status.
+//     or dedicated AOP cmd-db region (matched via `compatible`).
+//   - Every MMIO write is audit-logged before and after execution with pid, uid, addr, width, value, status.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -36,6 +39,8 @@
 #include <sys/proc.h>
 #include "DevProxyPolicy.h"
 
+extern "C" uint64_t gPhysBase, gPhysSize;
+
 namespace {
 
 using namespace muyu::devproxy;
@@ -44,6 +49,20 @@ constexpr uint32_t kSpmiCoreApidMapOff = 0x2000u;
 constexpr uint32_t kSpmiMaxApids = 1024u;
 constexpr uint32_t kSpmiObsvStride = 0x20u;
 constexpr uint32_t kMaxDtDepth = 8u;
+constexpr size_t kMaxDecodedRegs = 16u;
+constexpr size_t kMaxBusRanges = 16u;
+
+struct BusLevel {
+  BusMapKind kind = BusMapKind::Missing;
+  DtRangeMap maps[kMaxBusRanges] = {};
+  size_t count = 0u;
+};
+
+// Heap-allocated DT walker scratch to keep recursive frames tiny on the 16 KiB kernel stack.
+struct LoaderScratch {
+  Range decoded[kMaxDecodedRegs] = {};
+  BusLevel bus[kMaxDtDepth + 1u] = {};
+};
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
@@ -67,7 +86,7 @@ bool readAdtDevProxyFlag()
   bool enabled = false;
   OSObject *obj = chosen->copyProperty("devproxy");
   if (OSNumber *n = OSDynamicCast(OSNumber, obj)) {
-    enabled = n->unsigned32BitValue() != 0u;
+    enabled = n->unsigned32BitValue() == 1u;
   } else if (OSBoolean *b = OSDynamicCast(OSBoolean, obj)) {
     enabled = b->isTrue();
   } else if (OSString *s = OSDynamicCast(OSString, obj)) {
@@ -78,9 +97,9 @@ bool readAdtDevProxyFlag()
     if (bytes && len == 4u) {
       uint32_t v = 0u;
       memcpy(&v, bytes, sizeof(v));
-      enabled = v != 0u;
+      enabled = v == 1u;
     } else if (bytes && len == 1u) {
-      enabled = bytes[0] != 0u && bytes[0] != '0';
+      enabled = (bytes[0] == 1u || bytes[0] == '1');
     } else if (bytes && len > 0u) {
       char buf[16] = {};
       const size_t copy = len < sizeof(buf) - 1u ? len : sizeof(buf) - 1u;
@@ -97,10 +116,11 @@ uint32_t readGateSources()
 {
   uint32_t alias = 0u;
   if (!PE_parse_boot_argn("muyu-devproxy", &alias, sizeof(alias))) alias = 0u;
+  const uint32_t strictAlias = (alias == 1u) ? 1u : 0u;
   char cfgBuf[16] = {};
   const bool bootArgCfg =
       PE_parse_boot_argn("Misc.Debug.DevProxy", cfgBuf, sizeof(cfgBuf)) && isTrueString(cfgBuf, sizeof(cfgBuf));
-  return evaluateGateSources(readMuyuConfigEnabled(), alias, bootArgCfg, readAdtDevProxyFlag());
+  return evaluateGateSources(readMuyuConfigEnabled(), strictAlias, bootArgCfg, readAdtDevProxyFlag());
 }
 
 uint32_t readDtCells(IORegistryEntry *entry, const char *propName, uint32_t fallback)
@@ -109,8 +129,8 @@ uint32_t readDtCells(IORegistryEntry *entry, const char *propName, uint32_t fall
   OSObject *obj = entry->copyProperty(propName);
   uint32_t val = fallback;
   if (OSData *d = OSDynamicCast(OSData, obj)) {
-    if (d->getLength() == 4u) {
-      const auto *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+    const auto *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+    if (b && d->getLength() == 4u) {
       val = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
     }
   } else if (OSNumber *n = OSDynamicCast(OSNumber, obj)) {
@@ -157,20 +177,101 @@ bool propContainsToken(IORegistryEntry *entry, const char *propName, const char 
   return found;
 }
 
-size_t readEntryReg(IORegistryEntry *entry, uint32_t parentAddrCells, uint32_t parentSizeCells,
-                    Range *out, size_t maxOut)
+// Match an exact NUL-separated string entry in a DT `compatible` property.
+bool compatibleHasExact(IORegistryEntry *entry, const char *token)
 {
+  if (!entry || !token) return false;
+  OSObject *obj = entry->copyProperty("compatible");
+  bool found = false;
+  if (OSString *s = OSDynamicCast(OSString, obj)) {
+    const char *cs = s->getCStringNoCopy();
+    found = cs && strcmp(cs, token) == 0;
+  } else if (OSData *d = OSDynamicCast(OSData, obj)) {
+    const auto *b = static_cast<const uint8_t *>(d->getBytesNoCopy());
+    const uint32_t len = d->getLength();
+    if (b && len > 0u) {
+      found = findDtRegNameIndex(b, len, token) >= 0;
+    }
+  }
+  OSSafeReleaseNULL(obj);
+  return found;
+}
+
+// Read and decode `reg` into scratch->decoded. Sets *hasReg=true if `reg` exists,
+// and *truncated=true if malformed or exceeds maxOut.
+size_t readEntryReg(IORegistryEntry *entry, uint32_t parentAddrCells, uint32_t parentSizeCells,
+                    Range *out, size_t maxOut, bool *hasReg, bool *truncated)
+{
+  if (hasReg) *hasReg = false;
+  if (truncated) *truncated = false;
   if (!entry || !out || maxOut == 0u) return 0u;
   OSObject *obj = entry->copyProperty("reg");
+  if (!obj) return 0u;
+  if (hasReg) *hasReg = true;
   size_t n = 0u;
   if (OSData *d = OSDynamicCast(OSData, obj)) {
-    const char *name = entry->getName(gIODTPlane);
-    n = parseBigEndianRegCells(static_cast<const uint8_t *>(d->getBytesNoCopy()),
-                               d->getLength(), parentAddrCells, parentSizeCells,
-                               out, maxOut, name ? name : "unnamed");
+    const auto *bytes = static_cast<const uint8_t *>(d->getBytesNoCopy());
+    const uint32_t len = d->getLength();
+    if (!bytes && len > 0u) {
+      if (truncated) *truncated = true;
+    } else if (bytes && len > 0u) {
+      const char *name = entry->getName(gIODTPlane);
+      n = parseBigEndianRegCells(bytes, len, parentAddrCells, parentSizeCells,
+                                 out, maxOut, name ? name : "unnamed", truncated);
+    }
+  } else {
+    if (truncated) *truncated = true;
   }
   OSSafeReleaseNULL(obj);
   return n;
+}
+
+void loadBusLevel(IORegistryEntry *node, uint32_t childAddrCells, uint32_t parentAddrCells,
+                  uint32_t childSizeCells, uint32_t depth, BusLevel &level)
+{
+  level.count = 0u;
+  if (depth == 0u) {
+    level.kind = BusMapKind::Identity;
+    return;
+  }
+  OSObject *obj = node->copyProperty("ranges");
+  if (!obj) {
+    // Missing `ranges` on a non-root bus: fail-closed (do not assume 1:1 identity).
+    level.kind = BusMapKind::Missing;
+    return;
+  }
+  if (OSData *d = OSDynamicCast(OSData, obj)) {
+    const uint32_t len = d->getLength();
+    const auto *bytes = static_cast<const uint8_t *>(d->getBytesNoCopy());
+    if (len == 0u) {
+      level.kind = BusMapKind::Identity;
+    } else if (!bytes) {
+      level.kind = BusMapKind::Invalid;
+    } else {
+      level.kind = parseBigEndianBusRanges(bytes, len, childAddrCells, parentAddrCells,
+                                           childSizeCells, level.maps, kMaxBusRanges, &level.count);
+    }
+  } else {
+    level.kind = BusMapKind::Invalid;
+  }
+  OSSafeReleaseNULL(obj);
+}
+
+// Translate [addr, addr + size) from child bus at `parentDepth` up to root physical address.
+bool translateToRoot(uint64_t addr, uint64_t size, uint32_t parentDepth,
+                     const LoaderScratch &scratch, uint64_t *outPhys)
+{
+  uint64_t cur = addr;
+  for (int32_t d = static_cast<int32_t>(parentDepth); d >= 0; --d) {
+    const BusLevel &lvl = scratch.bus[d];
+    uint64_t next = 0u;
+    if (!translateBusRangeOnce(cur, size, lvl.kind, lvl.maps, lvl.count, &next)) {
+      return false;
+    }
+    cur = next;
+  }
+  if (outPhys) *outPhys = cur;
+  return true;
 }
 
 bool isMemoryNode(IORegistryEntry *entry)
@@ -188,90 +289,180 @@ bool isReservedMemoryRoot(IORegistryEntry *entry)
   return name && strcmp(name, "reserved-memory") == 0;
 }
 
+// Strictly match AOP cmd-db via `compatible` property (never substring of arbitrary node name).
 bool isCmdDbNode(IORegistryEntry *entry)
 {
-  if (!entry) return false;
-  const char *name = entry->getName(gIODTPlane);
-  if (containsSubstr(name, "cmd_db") || containsSubstr(name, "cmd-db")) return true;
-  return propContainsToken(entry, "compatible", "cmd-db");
+  return compatibleHasExact(entry, "qcom,cmd-db") || compatibleHasExact(entry, "cmd-db");
 }
 
 bool isRpmhRscNode(IORegistryEntry *entry)
 {
-  if (!entry) return false;
-  const char *name = entry->getName(gIODTPlane);
-  if (name && strncmp(name, "rsc", 3) == 0) return true;
-  return propContainsToken(entry, "compatible", "rpmh-rsc");
+  return compatibleHasExact(entry, "qcom,rpmh-rsc") || propContainsToken(entry, "compatible", "rpmh-rsc");
 }
 
 bool isSpmiNode(IORegistryEntry *entry)
 {
-  if (!entry) return false;
-  const char *name = entry->getName(gIODTPlane);
-  if (name && strncmp(name, "spmi", 4) == 0) return true;
-  return propContainsToken(entry, "compatible", "spmi-pmic-arb");
+  return compatibleHasExact(entry, "qcom,spmi-pmic-arb") || propContainsToken(entry, "compatible", "spmi-pmic-arb");
+}
+
+void collectChosenMemoryMapDenies(Policy &policy)
+{
+  IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
+  if (!map) return;
+  OSDictionary *dict = map->dictionaryWithProperties();
+  if (dict) {
+    OSCollectionIterator *it = OSCollectionIterator::withCollection(dict);
+    if (it) {
+      while (OSObject *keyObj = it->getNextObject()) {
+        const OSSymbol *key = OSDynamicCast(OSSymbol, keyObj);
+        OSData *data = key ? OSDynamicCast(OSData, dict->getObject(key)) : nullptr;
+        if (!data || data->getLength() != 16u) continue;
+        const auto *bytes = static_cast<const uint8_t *>(data->getBytesNoCopy());
+        if (!bytes) {
+          policy.denyIncomplete = true;
+          continue;
+        }
+        uint64_t phys = 0u;
+        uint64_t size = 0u;
+        memcpy(&phys, bytes, 8u);
+        memcpy(&size, bytes + 8u, 8u);
+        if (size == 0u) continue;
+        if (!policy.addDeny(phys, size, kFlagReservedMem, key->getCStringNoCopy())) {
+          policy.denyIncomplete = true;
+        }
+      }
+      it->release();
+    }
+    dict->release();
+  }
+  map->release();
 }
 
 void collectDenyRanges(IORegistryEntry *node, uint32_t parentAddrCells, uint32_t parentSizeCells,
-                       bool insideReserved, uint32_t depth, Policy &policy)
+                       bool insideReserved, uint32_t depth, LoaderScratch &scratch, Policy &policy)
 {
-  if (!node || depth > kMaxDtDepth) return;
+  if (!node) return;
+  if (depth > kMaxDtDepth) {
+    policy.denyIncomplete = true;
+    return;
+  }
   const bool memNode = isMemoryNode(node);
   const bool resRoot = isReservedMemoryRoot(node);
   if (memNode || insideReserved) {
-    Range decoded[8];
-    const size_t n = readEntryReg(node, parentAddrCells, parentSizeCells, decoded, 8u);
+    bool hasReg = false;
+    bool truncated = false;
+    const size_t n = readEntryReg(node, parentAddrCells, parentSizeCells,
+                                  scratch.decoded, kMaxDecodedRegs, &hasReg, &truncated);
+    if (truncated) policy.denyIncomplete = true;
     for (size_t i = 0u; i < n; ++i) {
+      uint64_t physBase = scratch.decoded[i].base;
+      if (depth > 0u && !translateToRoot(scratch.decoded[i].base, scratch.decoded[i].size,
+                                         depth - 1u, scratch, &physBase)) {
+        policy.denyIncomplete = true;
+        continue;
+      }
       const uint32_t flags = insideReserved ? kFlagReservedMem : kFlagSystemDram;
-      policy.addDeny(decoded[i].base, decoded[i].size, flags, decoded[i].name);
+      if (!policy.addDeny(physBase, scratch.decoded[i].size, flags, scratch.decoded[i].name)) {
+        policy.denyIncomplete = true;
+      }
       if (insideReserved && isCmdDbNode(node)) {
-        policy.addRpmh(decoded[i].base, decoded[i].size, kFlagRpmhCmdDb | kFlagReadOnly, decoded[i].name);
+        policy.addRpmh(physBase, scratch.decoded[i].size, kFlagRpmhCmdDb | kFlagReadOnly,
+                       scratch.decoded[i].name);
       }
     }
   }
   const uint32_t myAddr = readDtCells(node, "#address-cells", parentAddrCells);
   const uint32_t mySize = readDtCells(node, "#size-cells", parentSizeCells);
+  loadBusLevel(node, myAddr, parentAddrCells, mySize, depth, scratch.bus[depth]);
   OSIterator *it = node->getChildIterator(gIODTPlane);
   if (!it) return;
   while (OSObject *obj = it->getNextObject()) {
     if (IORegistryEntry *child = OSDynamicCast(IORegistryEntry, obj)) {
-      collectDenyRanges(child, myAddr, mySize, insideReserved || resRoot, depth + 1u, policy);
+      collectDenyRanges(child, myAddr, mySize, insideReserved || resRoot, depth + 1u, scratch, policy);
     }
   }
   it->release();
 }
 
+void tryRegisterSpmiNode(IORegistryEntry *node, const Range *decoded, size_t count,
+                         uint32_t parentDepth, const LoaderScratch &scratch, Policy &policy)
+{
+  if (policy.spmiReady) return;
+  OSObject *namesObj = node->copyProperty("reg-names");
+  OSData *namesData = OSDynamicCast(OSData, namesObj);
+  const uint8_t *namesBytes = namesData ? static_cast<const uint8_t *>(namesData->getBytesNoCopy()) : nullptr;
+  const uint32_t namesLen = namesData ? namesData->getLength() : 0u;
+  const SpmiWindowIndices idx = (namesBytes && namesLen > 0u)
+                                    ? resolveSpmiRegNames(namesBytes, namesLen)
+                                    : SpmiWindowIndices{};
+  OSSafeReleaseNULL(namesObj);
+  if (!idx.ok) return;
+  if (size_t(idx.core) >= count || size_t(idx.cnfg) >= count || size_t(idx.obsv) >= count) return;
+
+  const int picks[3] = {idx.core, idx.cnfg, idx.obsv};
+  const uint32_t flags[3] = {kFlagReadOnly | kFlagSpmiCore,
+                             kFlagReadOnly | kFlagSpmiCnfg,
+                             kFlagReadOnly | kFlagSpmiObsv};
+  Range resolved[3] = {};
+  for (int i = 0; i < 3; ++i) {
+    const Range &src = decoded[picks[i]];
+    uint64_t physBase = src.base;
+    if (!translateToRoot(src.base, src.size, parentDepth, scratch, &physBase)) return;
+    if (policy.overlapsDeny(physBase, src.size)) return;
+    resolved[i] = src;
+    resolved[i].base = physBase;
+    resolved[i].flags = flags[i];
+  }
+  // Install all three windows atomically from the same SPMI node only.
+  policy.spmiCount = 0u;
+  for (int i = 0; i < 3; ++i) {
+    if (!policy.addSpmiWindow(resolved[i].base, resolved[i].size, resolved[i].flags, resolved[i].name)) {
+      policy.spmiCount = 0u;
+      policy.spmiReady = false;
+      return;
+    }
+  }
+  policy.spmiReady = true;
+}
+
 void collectAllowRanges(IORegistryEntry *node, uint32_t parentAddrCells, uint32_t parentSizeCells,
-                        bool insideReserved, uint32_t depth, Policy &policy)
+                        bool insideReserved, uint32_t depth, LoaderScratch &scratch, Policy &policy)
 {
   if (!node || depth > kMaxDtDepth) return;
   const bool memNode = isMemoryNode(node);
   const bool resRoot = isReservedMemoryRoot(node);
   const bool skipSubtree = memNode || resRoot || insideReserved;
   if (!skipSubtree && depth > 0u) {
-    Range decoded[8];
-    const size_t n = readEntryReg(node, parentAddrCells, parentSizeCells, decoded, 8u);
-    if (isRpmhRscNode(node)) {
-      for (size_t i = 0u; i < n; ++i) {
-        if (!policy.overlapsDeny(decoded[i].base, decoded[i].size)) {
-          policy.addRpmh(decoded[i].base, decoded[i].size, kFlagRpmhTcs | kFlagReadOnly, decoded[i].name);
+    bool hasReg = false;
+    bool truncated = false;
+    const size_t n = readEntryReg(node, parentAddrCells, parentSizeCells,
+                                  scratch.decoded, kMaxDecodedRegs, &hasReg, &truncated);
+    if (!truncated && n > 0u) {
+      if (isRpmhRscNode(node)) {
+        for (size_t i = 0u; i < n; ++i) {
+          uint64_t physBase = scratch.decoded[i].base;
+          if (!translateToRoot(scratch.decoded[i].base, scratch.decoded[i].size,
+                               depth - 1u, scratch, &physBase)) {
+            continue;
+          }
+          if (!policy.overlapsDeny(physBase, scratch.decoded[i].size)) {
+            policy.addRpmh(physBase, scratch.decoded[i].size, kFlagRpmhTcs | kFlagReadOnly,
+                           scratch.decoded[i].name);
+          }
         }
-      }
-    } else if (isSpmiNode(node)) {
-      for (size_t i = 0u; i < n; ++i) {
-        if (policy.overlapsDeny(decoded[i].base, decoded[i].size)) continue;
-        uint32_t sflag = kFlagReadOnly;
-        if (i == 0u) sflag |= kFlagSpmiCore;
-        else if (i == 1u) sflag |= kFlagSpmiCnfg;
-        else if (i == 2u) sflag |= kFlagSpmiObsv;
-        policy.addSpmiWindow(decoded[i].base, decoded[i].size, sflag, decoded[i].name);
-      }
-      if (policy.spmiCount >= 3u) policy.spmiReady = true;
-    } else {
-      for (size_t i = 0u; i < n; ++i) {
-        // Never admit any DT reg range that overlaps DRAM or reserved-memory.
-        if (!policy.overlapsDeny(decoded[i].base, decoded[i].size)) {
-          policy.addAllow(decoded[i].base, decoded[i].size, kFlagNone, decoded[i].name);
+      } else if (isSpmiNode(node)) {
+        tryRegisterSpmiNode(node, scratch.decoded, n, depth - 1u, scratch, policy);
+      } else {
+        for (size_t i = 0u; i < n; ++i) {
+          uint64_t physBase = scratch.decoded[i].base;
+          if (!translateToRoot(scratch.decoded[i].base, scratch.decoded[i].size,
+                               depth - 1u, scratch, &physBase)) {
+            continue;
+          }
+          // Never admit any DT reg range that overlaps DRAM or reserved-memory.
+          if (!policy.overlapsDeny(physBase, scratch.decoded[i].size)) {
+            policy.addAllow(physBase, scratch.decoded[i].size, kFlagNone, scratch.decoded[i].name);
+          }
         }
       }
     }
@@ -279,11 +470,12 @@ void collectAllowRanges(IORegistryEntry *node, uint32_t parentAddrCells, uint32_
   if (skipSubtree) return;
   const uint32_t myAddr = readDtCells(node, "#address-cells", parentAddrCells);
   const uint32_t mySize = readDtCells(node, "#size-cells", parentSizeCells);
+  loadBusLevel(node, myAddr, parentAddrCells, mySize, depth, scratch.bus[depth]);
   OSIterator *it = node->getChildIterator(gIODTPlane);
   if (!it) return;
   while (OSObject *obj = it->getNextObject()) {
     if (IORegistryEntry *child = OSDynamicCast(IORegistryEntry, obj)) {
-      collectAllowRanges(child, myAddr, mySize, false, depth + 1u, policy);
+      collectAllowRanges(child, myAddr, mySize, false, depth + 1u, scratch, policy);
     }
   }
   it->release();
@@ -291,13 +483,32 @@ void collectAllowRanges(IORegistryEntry *node, uint32_t parentAddrCells, uint32_
 
 void loadPolicyFromDeviceTree(Policy &policy)
 {
+  // Always exclude the kernel's active DRAM window when known.
+  if (gPhysSize > 0u) {
+    if (!policy.addDeny(gPhysBase, gPhysSize, kFlagSystemDram, "xnu-phys-window")) {
+      policy.denyIncomplete = true;
+    }
+  }
+  collectChosenMemoryMapDenies(policy);
+
   IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
-  if (!root) return;
+  if (!root) {
+    policy.denyIncomplete = true;
+    return;
+  }
+  LoaderScratch *scratch = static_cast<LoaderScratch *>(IOMallocZero(sizeof(LoaderScratch)));
+  if (!scratch) {
+    policy.denyIncomplete = true;
+    return;
+  }
   const uint32_t rootAddr = readDtCells(root, "#address-cells", 2u);
   const uint32_t rootSize = readDtCells(root, "#size-cells", 2u);
   // Two-pass load: collect ALL DRAM / reserved-memory exclusions BEFORE admitting any allow range.
-  collectDenyRanges(root, rootAddr, rootSize, false, 0u, policy);
-  collectAllowRanges(root, rootAddr, rootSize, false, 0u, policy);
+  collectDenyRanges(root, rootAddr, rootSize, false, 0u, *scratch, policy);
+  if (policy.isDenyReady()) {
+    collectAllowRanges(root, rootAddr, rootSize, false, 0u, *scratch, policy);
+  }
+  IOFree(scratch, sizeof(LoaderScratch));
 }
 
 Status mmioReadPhys(uint64_t physAddr, uint32_t width, uint64_t *outVal)
@@ -311,7 +522,13 @@ Status mmioReadPhys(uint64_t physAddr, uint32_t width, uint64_t *outVal)
     desc->release();
     return Status::IoError;
   }
-  const volatile void *ptr = reinterpret_cast<const volatile void *>(map->getVirtualAddress());
+  const IOVirtualAddress va = map->getVirtualAddress();
+  if (!va) {
+    map->release();
+    desc->release();
+    return Status::IoError;
+  }
+  const volatile void *ptr = reinterpret_cast<const volatile void *>(static_cast<uintptr_t>(va));
   uint64_t v = 0u;
   switch (width) {
     case 1u: v = *reinterpret_cast<const volatile uint8_t *>(ptr); break;
@@ -337,7 +554,13 @@ Status mmioWritePhys(uint64_t physAddr, uint32_t width, uint64_t val)
     desc->release();
     return Status::IoError;
   }
-  volatile void *ptr = reinterpret_cast<volatile void *>(map->getVirtualAddress());
+  const IOVirtualAddress va = map->getVirtualAddress();
+  if (!va) {
+    map->release();
+    desc->release();
+    return Status::IoError;
+  }
+  volatile void *ptr = reinterpret_cast<volatile void *>(static_cast<uintptr_t>(va));
   switch (width) {
     case 1u: *reinterpret_cast<volatile uint8_t *>(ptr) = uint8_t(val); break;
     case 2u: *reinterpret_cast<volatile uint16_t *>(ptr) = uint16_t(val); break;
@@ -360,7 +583,7 @@ Status spmiObserverRead(const Policy &policy, const SpmiReadReq &req, SpmiReadRe
     if (policy.spmi[i].flags & kFlagSpmiCore) core = &policy.spmi[i];
     if (policy.spmi[i].flags & kFlagSpmiObsv) obsv = &policy.spmi[i];
   }
-  if (!core || !obsv) return Status::NotSupported;
+  if (!core || !obsv || core->size < 8u || obsv->size < 0x20u) return Status::NotSupported;
 
   IOMemoryDescriptor *coreDesc =
       IOMemoryDescriptor::withPhysicalAddress(IOPhysicalAddress(core->base), IOByteCount(core->size), kIODirectionIn);
@@ -381,8 +604,17 @@ Status spmiObserverRead(const Policy &policy, const SpmiReadReq &req, SpmiReadRe
     return Status::IoError;
   }
 
-  const uintptr_t coreVa = static_cast<uintptr_t>(coreMap->getVirtualAddress());
-  const uintptr_t obsvVa = static_cast<uintptr_t>(obsvMap->getVirtualAddress());
+  const IOVirtualAddress coreVaRaw = coreMap->getVirtualAddress();
+  const IOVirtualAddress obsvVaRaw = obsvMap->getVirtualAddress();
+  if (!coreVaRaw || !obsvVaRaw) {
+    obsvMap->release();
+    coreMap->release();
+    obsvDesc->release();
+    coreDesc->release();
+    return Status::IoError;
+  }
+  const uintptr_t coreVa = static_cast<uintptr_t>(coreVaRaw);
+  const uintptr_t obsvVa = static_cast<uintptr_t>(obsvVaRaw);
   auto rdCore = [coreVa](uint32_t off) -> uint32_t {
     return *reinterpret_cast<const volatile uint32_t *>(coreVa + off);
   };
@@ -455,11 +687,19 @@ class MuyuDevProxy : public IOService {
   IOLock *lock() const { return fLock; }
   AuditStats &stats() { return fStats; }
 
-  void recordAuditWrite(const AuditEntry &entry)
+  void recordAudit(const AuditEntry &entry)
   {
     char line[256] = {};
     formatAuditLog(entry, line, sizeof(line));
     note("%s", line);
+  }
+
+  void incrementDenied()
+  {
+    if (!fLock) return;
+    IOLockLock(fLock);
+    ++fStats.deniedCount;
+    IOLockUnlock(fLock);
   }
 
  private:
@@ -478,10 +718,15 @@ class MuyuDevProxyUserClient : public IOUserClient {
   bool initWithTask(task_t owningTask, void *security, UInt32 type, OSDictionary *properties) override;
   bool start(IOService *provider) override;
   IOReturn clientClose() override;
+  void stop(IOService *provider) override;
+  void free() override;
   IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                           IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) override;
 
  private:
+  MuyuDevProxy *retainOwner();
+  void releaseOwnerRef();
+
   static IOReturn sGetInfo(OSObject *target, void *ref, IOExternalMethodArguments *args);
   static IOReturn sGetRange(OSObject *target, void *ref, IOExternalMethodArguments *args);
   static IOReturn sMmioRead(OSObject *target, void *ref, IOExternalMethodArguments *args);
@@ -492,6 +737,7 @@ class MuyuDevProxyUserClient : public IOUserClient {
 
   static const IOExternalMethodDispatch sMethods[kSelCount];
 
+  IOLock *fOwnerLock = nullptr;
   MuyuDevProxy *fOwner = nullptr;
   void *fSecurity = nullptr;
   uint32_t fClientPid = 0u;
@@ -547,10 +793,12 @@ bool MuyuDevProxy::start(IOService *provider)
   setProperty("DevProxyGateSources", fPolicy->gateSources, 32);
   setProperty("DevProxyAllowRanges", fPolicy->allowCount, 32);
   setProperty("DevProxyDenyRanges", fPolicy->denyCount, 32);
+  setProperty("DevProxyDenyIncomplete", fPolicy->denyIncomplete);
   setProperty("DevProxyRpmhRanges", fPolicy->rpmhCount, 32);
   setProperty("DevProxySpmiReady", fPolicy->spmiReady);
-  note("enabled (gates=0x%x allow=%u deny=%u rpmh=%u spmi=%u ready=%u)",
+  note("enabled (gates=0x%x allow=%u deny=%u deny_incomplete=%u rpmh=%u spmi=%u ready=%u)",
        fPolicy->gateSources, fPolicy->allowCount, fPolicy->denyCount,
+       fPolicy->denyIncomplete ? 1u : 0u,
        fPolicy->rpmhCount, fPolicy->spmiCount, fPolicy->spmiReady ? 1u : 0u);
   registerService();
   return true;
@@ -582,11 +830,7 @@ IOReturn MuyuDevProxy::openClient(task_t owningTask, void *security, UInt32 type
   const bool isAdmin =
       IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
   if (checkPrivilege(isAdmin) != Status::Ok) {
-    if (fLock) {
-      IOLockLock(fLock);
-      ++fStats.deniedCount;
-      IOLockUnlock(fLock);
-    }
+    incrementDenied();
     note("AUDIT op=open pid=%d uid=%u status=permission-denied",
          proc_selfpid(), static_cast<unsigned>(kauth_getuid()));
     return kIOReturnNotPrivileged;
@@ -621,6 +865,8 @@ bool MuyuDevProxyUserClient::initWithTask(task_t owningTask, void *security, UIn
                                           OSDictionary *properties)
 {
   if (!IOUserClient::initWithTask(owningTask, security, type, properties)) return false;
+  fOwnerLock = IOLockAlloc();
+  if (!fOwnerLock) return false;
   fSecurity = security;
   fClientPid = static_cast<uint32_t>(proc_selfpid());
   fClientUid = static_cast<uint32_t>(kauth_getuid());
@@ -629,36 +875,85 @@ bool MuyuDevProxyUserClient::initWithTask(task_t owningTask, void *security, UIn
 
 bool MuyuDevProxyUserClient::start(IOService *provider)
 {
-  fOwner = OSDynamicCast(MuyuDevProxy, provider);
-  if (!fOwner || !IOUserClient::start(provider)) return false;
+  MuyuDevProxy *owner = OSDynamicCast(MuyuDevProxy, provider);
+  if (!owner || !fOwnerLock || !IOUserClient::start(provider)) return false;
+  owner->retain();
+  IOLockLock(fOwnerLock);
+  fOwner = owner;
+  IOLockUnlock(fOwnerLock);
   return true;
+}
+
+MuyuDevProxy *MuyuDevProxyUserClient::retainOwner()
+{
+  if (!fOwnerLock) return nullptr;
+  IOLockLock(fOwnerLock);
+  MuyuDevProxy *owner = fOwner;
+  if (owner) owner->retain();
+  IOLockUnlock(fOwnerLock);
+  return owner;
+}
+
+void MuyuDevProxyUserClient::releaseOwnerRef()
+{
+  if (!fOwnerLock) return;
+  IOLockLock(fOwnerLock);
+  MuyuDevProxy *owner = fOwner;
+  fOwner = nullptr;
+  IOLockUnlock(fOwnerLock);
+  if (owner) owner->release();
 }
 
 IOReturn MuyuDevProxyUserClient::clientClose()
 {
+  releaseOwnerRef();
   terminate();
   return kIOReturnSuccess;
+}
+
+void MuyuDevProxyUserClient::stop(IOService *provider)
+{
+  releaseOwnerRef();
+  IOUserClient::stop(provider);
+}
+
+void MuyuDevProxyUserClient::free()
+{
+  releaseOwnerRef();
+  if (fOwnerLock) {
+    IOLockFree(fOwnerLock);
+    fOwnerLock = nullptr;
+  }
+  IOUserClient::free();
 }
 
 IOReturn MuyuDevProxyUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
                                                 IOExternalMethodDispatch *dispatch, OSObject *target,
                                                 void *ref)
 {
-  if (!fOwner || selector >= kSelCount) return kIOReturnBadArgument;
+  if (selector >= kSelCount) return kIOReturnBadArgument;
+  MuyuDevProxy *owner = retainOwner();
+  if (!owner) return kIOReturnNotReady;
   const bool isAdmin =
       IOUserClient::clientHasPrivilege(fSecurity, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
-  if (checkPrivilege(isAdmin) != Status::Ok) return kIOReturnNotPrivileged;
-  return IOUserClient::externalMethod(
-      selector, args, const_cast<IOExternalMethodDispatch *>(&sMethods[selector]), this, nullptr);
+  if (checkPrivilege(isAdmin) != Status::Ok) {
+    owner->incrementDenied();
+    owner->release();
+    return kIOReturnNotPrivileged;
+  }
+  const IOReturn ret = IOUserClient::externalMethod(
+      selector, args, const_cast<IOExternalMethodDispatch *>(&sMethods[selector]), this, owner);
+  owner->release();
+  return ret;
 }
 
-IOReturn MuyuDevProxyUserClient::sGetInfo(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sGetInfo(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureOutput || args->structureOutputSize < sizeof(InfoOut)) {
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureOutput || args->structureOutputSize < sizeof(InfoOut)) {
     return kIOReturnBadArgument;
   }
-  const Policy &p = self->fOwner->policy();
+  const Policy &p = owner->policy();
   InfoOut info{};
   info.abiVersion = kAbiVersion;
   info.gateSources = p.gateSources;
@@ -667,69 +962,64 @@ IOReturn MuyuDevProxyUserClient::sGetInfo(OSObject *target, void *, IOExternalMe
   info.rpmhCount = p.rpmhCount;
   info.spmiCount = p.spmiCount;
   info.spmiReady = p.spmiReady ? 1u : 0u;
+  info.denyIncomplete = p.denyIncomplete ? 1u : 0u;
   memcpy(args->structureOutput, &info, sizeof(info));
   args->structureOutputSize = sizeof(info);
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sGetRange(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sGetRange(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->scalarInput || args->scalarInputCount < 2u ||
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->scalarInput || args->scalarInputCount < 2u ||
       !args->structureOutput || args->structureOutputSize < sizeof(RangeOut)) {
     return kIOReturnBadArgument;
   }
   RangeOut out{};
   const uint32_t kind = static_cast<uint32_t>(args->scalarInput[0]);
   const uint32_t idx = static_cast<uint32_t>(args->scalarInput[1]);
-  if (!self->fOwner->policy().getRange(kind, idx, &out)) return kIOReturnNotFound;
+  if (!owner->policy().getRange(kind, idx, &out)) return kIOReturnNotFound;
   memcpy(args->structureOutput, &out, sizeof(out));
   args->structureOutputSize = sizeof(out);
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sMmioRead(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sMmioRead(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureInput || args->structureInputSize < sizeof(MmioReq) ||
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureInput || args->structureInputSize < sizeof(MmioReq) ||
       !args->structureOutput || args->structureOutputSize < sizeof(MmioResp)) {
     return kIOReturnBadArgument;
   }
   MmioReq req{};
   MmioResp resp{};
   memcpy(&req, args->structureInput, sizeof(req));
-  Status st = self->fOwner->policy().validateMmio(req.addr, req.width, false);
+  Status st = owner->policy().validateMmio(req.addr, req.width, false);
   if (st == Status::Ok) {
     st = mmioReadPhys(req.addr, req.width, &resp.value);
   }
-  IOLockLock(self->fOwner->lock());
-  if (st == Status::Ok) ++self->fOwner->stats().mmioReads;
-  else ++self->fOwner->stats().deniedCount;
-  IOLockUnlock(self->fOwner->lock());
+  IOLockLock(owner->lock());
+  if (st == Status::Ok) ++owner->stats().mmioReads;
+  else ++owner->stats().deniedCount;
+  IOLockUnlock(owner->lock());
   resp.status = static_cast<int32_t>(st);
   memcpy(args->structureOutput, &resp, sizeof(resp));
   args->structureOutputSize = sizeof(resp);
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sMmioWrite(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sMmioWrite(OSObject *target, void *ref, IOExternalMethodArguments *args)
 {
   auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureInput || args->structureInputSize < sizeof(MmioReq) ||
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureInput || args->structureInputSize < sizeof(MmioReq) ||
       !args->structureOutput || args->structureOutputSize < sizeof(MmioResp)) {
     return kIOReturnBadArgument;
   }
   MmioReq req{};
   MmioResp resp{};
   memcpy(&req, args->structureInput, sizeof(req));
-  Status st = self->fOwner->policy().validateMmio(req.addr, req.width, true);
-  if (st == Status::Ok) {
-    st = mmioWritePhys(req.addr, req.width, req.value);
-  }
-  IOLockLock(self->fOwner->lock());
-  if (st == Status::Ok) ++self->fOwner->stats().mmioWrites;
-  else ++self->fOwner->stats().deniedCount;
-  IOLockUnlock(self->fOwner->lock());
+  Status st = owner->policy().validateMmio(req.addr, req.width, true);
 
   AuditEntry audit{};
   audit.addr = req.addr;
@@ -737,9 +1027,23 @@ IOReturn MuyuDevProxyUserClient::sMmioWrite(OSObject *target, void *, IOExternal
   audit.width = req.width;
   audit.pid = self->fClientPid;
   audit.uid = self->fClientUid;
-  audit.status = static_cast<int32_t>(st);
+
+  if (st == Status::Ok) {
+    // Log BEFORE performing the hardware store so faults/hangs leave an audit trail.
+    audit.op = "mmio-write-pre";
+    audit.status = static_cast<int32_t>(Status::Ok);
+    owner->recordAudit(audit);
+    st = mmioWritePhys(req.addr, req.width, req.value);
+  }
+
+  IOLockLock(owner->lock());
+  if (st == Status::Ok) ++owner->stats().mmioWrites;
+  else ++owner->stats().deniedCount;
+  IOLockUnlock(owner->lock());
+
   audit.op = "mmio-write";
-  self->fOwner->recordAuditWrite(audit);
+  audit.status = static_cast<int32_t>(st);
+  owner->recordAudit(audit);
 
   resp.status = static_cast<int32_t>(st);
   resp.value = req.value;
@@ -748,64 +1052,64 @@ IOReturn MuyuDevProxyUserClient::sMmioWrite(OSObject *target, void *, IOExternal
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sSpmiRead(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sSpmiRead(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureInput || args->structureInputSize < sizeof(SpmiReadReq) ||
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureInput || args->structureInputSize < sizeof(SpmiReadReq) ||
       !args->structureOutput || args->structureOutputSize < sizeof(SpmiReadResp)) {
     return kIOReturnBadArgument;
   }
   SpmiReadReq req{};
   SpmiReadResp resp{};
   memcpy(&req, args->structureInput, sizeof(req));
-  Status st = self->fOwner->policy().validateSpmiRead(req.slaveId, req.periph, req.reg, req.byteCount);
+  Status st = owner->policy().validateSpmiRead(req.slaveId, req.periph, req.reg, req.byteCount);
   if (st == Status::Ok) {
-    st = spmiObserverRead(self->fOwner->policy(), req, &resp);
+    st = spmiObserverRead(owner->policy(), req, &resp);
   }
-  IOLockLock(self->fOwner->lock());
-  if (st == Status::Ok) ++self->fOwner->stats().spmiReads;
-  else ++self->fOwner->stats().deniedCount;
-  IOLockUnlock(self->fOwner->lock());
+  IOLockLock(owner->lock());
+  if (st == Status::Ok) ++owner->stats().spmiReads;
+  else ++owner->stats().deniedCount;
+  IOLockUnlock(owner->lock());
   resp.status = static_cast<int32_t>(st);
   memcpy(args->structureOutput, &resp, sizeof(resp));
   args->structureOutputSize = sizeof(resp);
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sRpmhRead(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sRpmhRead(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureInput || args->structureInputSize < sizeof(RpmhReadReq) ||
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureInput || args->structureInputSize < sizeof(RpmhReadReq) ||
       !args->structureOutput || args->structureOutputSize < sizeof(RpmhReadResp)) {
     return kIOReturnBadArgument;
   }
   RpmhReadReq req{};
   RpmhReadResp resp{};
   memcpy(&req, args->structureInput, sizeof(req));
-  Status st = self->fOwner->policy().validateRpmhRead(req.addr, req.width, false);
+  Status st = owner->policy().validateRpmhRead(req.addr, req.width, false);
   if (st == Status::Ok) {
     st = mmioReadPhys(req.addr, req.width, &resp.value);
   }
-  IOLockLock(self->fOwner->lock());
-  if (st == Status::Ok) ++self->fOwner->stats().rpmhReads;
-  else ++self->fOwner->stats().deniedCount;
-  IOLockUnlock(self->fOwner->lock());
+  IOLockLock(owner->lock());
+  if (st == Status::Ok) ++owner->stats().rpmhReads;
+  else ++owner->stats().deniedCount;
+  IOLockUnlock(owner->lock());
   resp.status = static_cast<int32_t>(st);
   memcpy(args->structureOutput, &resp, sizeof(resp));
   args->structureOutputSize = sizeof(resp);
   return kIOReturnSuccess;
 }
 
-IOReturn MuyuDevProxyUserClient::sGetAuditStats(OSObject *target, void *, IOExternalMethodArguments *args)
+IOReturn MuyuDevProxyUserClient::sGetAuditStats(OSObject *, void *ref, IOExternalMethodArguments *args)
 {
-  auto *self = static_cast<MuyuDevProxyUserClient *>(target);
-  if (!self->fOwner || !args->structureOutput || args->structureOutputSize < sizeof(AuditStats)) {
+  auto *owner = static_cast<MuyuDevProxy *>(ref);
+  if (!owner || !args->structureOutput || args->structureOutputSize < sizeof(AuditStats)) {
     return kIOReturnBadArgument;
   }
   AuditStats snap{};
-  IOLockLock(self->fOwner->lock());
-  snap = self->fOwner->stats();
-  IOLockUnlock(self->fOwner->lock());
+  IOLockLock(owner->lock());
+  snap = owner->stats();
+  IOLockUnlock(owner->lock());
   memcpy(args->structureOutput, &snap, sizeof(snap));
   args->structureOutputSize = sizeof(snap);
   return kIOReturnSuccess;
