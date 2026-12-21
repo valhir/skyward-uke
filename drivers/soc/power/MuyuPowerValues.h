@@ -31,6 +31,16 @@ enum class CurrentSignMode : uint8_t {
     ChargePositive = 2,
 };
 
+inline const char *currentSignTag(CurrentSignMode mode, bool locked)
+{
+    switch (mode) {
+        case CurrentSignMode::ChargePositive: return "cp";
+        case CurrentSignMode::DischargePositive: return "dp";
+        case CurrentSignMode::Auto:
+        default: return locked ? "auto-l" : "auto-u";
+    }
+}
+
 struct PortHint {
     bool known = false;
     bool connected = false;
@@ -123,6 +133,11 @@ struct CurrentSignTracker {
     int64_t toMacOsMicroamps(int32_t rawCurrentUa) const
     {
         return chargePositive ? int64_t(rawCurrentUa) : -int64_t(rawCurrentUa);
+    }
+
+    const char *modeTag() const
+    {
+        return currentSignTag(mode, locked);
     }
 };
 

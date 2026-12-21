@@ -12,6 +12,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -62,11 +63,14 @@ uint64_t nowMs()
   return ns / 1000000ULL;
 }
 
+// Verified on muyu (SM8635 battmgr) live winZ4/winZ5 BL 0.85<->0.15 steps: rawCurrentUa is ChargePositive.
+constexpr uint32_t kDefaultCurrentSign = 2u;
+
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
+  MuyuConfig::Options opts;
+  opts.adtPath = "/chosen";
+  return MuyuConfig::get(name, fallback, opts);
 }
 
 void readArgs()
@@ -82,8 +86,8 @@ void readArgs()
   if (!muyupower::MuyuChargePolicy::validLimitPct(gArgs.chargeLimit)) gArgs.chargeLimit = 0;
   gArgs.chargeCapMa = bootArg("muyu-charge-ma", 0);
   if (!muyupower::MuyuChargePolicy::validChargeCapMa(gArgs.chargeCapMa)) gArgs.chargeCapMa = 0;
-  gArgs.powerCurrentSign = bootArg("muyu-power-current-sign", 0);
-  if (gArgs.powerCurrentSign > 2) gArgs.powerCurrentSign = 0;
+  gArgs.powerCurrentSign = bootArg("muyu-power-current-sign", kDefaultCurrentSign);
+  if (gArgs.powerCurrentSign > 2) gArgs.powerCurrentSign = kDefaultCurrentSign;
   gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
   gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
 }
@@ -95,29 +99,37 @@ void publishPowerStatus(const muyuadsp::MuyuAdspStatus &adspSt, const muyupower:
   static bool lastOnline = false;
   static bool lastCharging = false;
   static int64_t lastPercent = -1;
+  static muyupower::CurrentSignMode lastSignMode = muyupower::CurrentSignMode::Auto;
+  static bool lastSignLocked = false;
+  const char *signTag = muyupower::currentSignTag(bs.signMode, bs.signLocked);
   char line[256];
   if (!bs.valid) {
     snprintf(line, sizeof line,
-             "power mode=%u adsp=%d ch=%u layout=%u(%s) cycles=%u resp=%u err=%u to=%u",
+             "power mode=%u adsp=%d ch=%u layout=%u(%s) cycles=%u resp=%u err=%u to=%u sign=%s",
              gArgs.power, adspSt.stage, bs.channelUp ? 1u : 0u, bs.layout,
-             bs.layoutAssumed ? "assumed" : "verified", bs.cyclesDone, bs.responses, bs.errors, bs.timeouts);
+             bs.layoutAssumed ? "assumed" : "verified", bs.cyclesDone, bs.responses, bs.errors, bs.timeouts,
+             signTag);
   } else {
     snprintf(line, sizeof line,
-             "power mode=%u soc=%lld%% v=%lldmV i=%dmA %s adap=%s(%umV/%umA) lim=%u hold=%u cap=%umA susp=%u",
+             "power mode=%u soc=%lld%% v=%lldmV i=%dmA %s adap=%s(%umV/%umA) lim=%u hold=%u cap=%umA susp=%u sign=%s",
              gArgs.power, static_cast<long long>(bs.power.percent), static_cast<long long>(bs.power.voltageMv),
              bs.power.amperageMa, bs.power.charging ? "chg" : bs.power.online ? "ac" : "bat",
              bs.power.description ? bs.power.description : "-", bs.power.mv, bs.power.ma,
              bs.policy.chargeLimitPct, bs.policy.holdActive ? 1u : 0u, bs.policy.chargeCapMa,
-             bs.policy.inputSuspended ? 1u : 0u);
+             bs.policy.inputSuspended ? 1u : 0u, signTag);
   }
   gService->setProperty("muyu-power-status", line);
   if (auto *legacy = host()) legacy->setProperty("muyu-power-status", line);
   const bool changed =
       bs.valid != lastValid ||
+      bs.signMode != lastSignMode ||
+      bs.signLocked != lastSignLocked ||
       (bs.valid && (bs.power.online != lastOnline || bs.power.charging != lastCharging ||
                     bs.power.percent != lastPercent));
   if (changed) {
     lastValid = bs.valid;
+    lastSignMode = bs.signMode;
+    lastSignLocked = bs.signLocked;
     lastOnline = bs.valid && bs.power.online;
     lastCharging = bs.valid && bs.power.charging;
     lastPercent = bs.valid ? bs.power.percent : -1;
