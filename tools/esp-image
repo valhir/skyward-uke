@@ -5,7 +5,7 @@
 ESP layout:
   EFI/UniXNU/UniXNU.efi        (--boot-manager, optional)
   EFI/UniXNU/unixnu.toml       (--unixnu-config, optional)
-  EFI/UniXNU/config.plist      (--config-plist, optional)
+  EFI/DARWIN/config.plist      (--config-plist, optional)
   EFI/DARWIN/BOOT.BIN          (required positional bundle)
   EFI/DARWIN/BOOT.PREV.BIN     (--prev-bundle, optional fallback bundle)
   EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn  (--vpu-fw, optional)
@@ -21,7 +21,7 @@ import tempfile
 ESP_LAYOUT = {
     'boot_manager': 'EFI/UniXNU/UniXNU.efi',
     'unixnu_config': 'EFI/UniXNU/unixnu.toml',
-    'config_plist': 'EFI/UniXNU/config.plist',
+    'config_plist': 'EFI/DARWIN/config.plist',
     'bundle': 'EFI/DARWIN/BOOT.BIN',
     'prev_bundle': 'EFI/DARWIN/BOOT.PREV.BIN',
     'vpu_fw': 'EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn',
@@ -53,7 +53,7 @@ def main():
     parser.add_argument('--unixnu-config', type=Path, default=None,
                         help='optional unixnu.toml staged at EFI/UniXNU/unixnu.toml')
     parser.add_argument('--config-plist', type=Path, default=None,
-                        help='optional config.plist staged at EFI/UniXNU/config.plist')
+                        help='optional config.plist staged at EFI/DARWIN/config.plist')
     parser.add_argument('--vpu-fw', type=Path, default=None,
                         help='optional vpu30_2v.mbn staged at EFI/UniXNU/firmware/PianoVideo/vpu30_2v.mbn')
     args = parser.parse_args()
@@ -99,7 +99,7 @@ def main():
             staged.append((ESP_LAYOUT['prev_bundle'],
                            _copy_and_verify(image, args.prev_bundle, ESP_LAYOUT['prev_bundle'])))
         need_unixnu_dir = any(
-            x is not None for x in (args.boot_manager, args.unixnu_config, args.config_plist, args.vpu_fw)
+            x is not None for x in (args.boot_manager, args.unixnu_config, args.vpu_fw)
         )
         if need_unixnu_dir:
             subprocess.run(['mmd', '-i', image, '::/EFI/UniXNU'], check=True)

@@ -722,7 +722,7 @@ enum muyu_guard_err muyu_guard_nvram_boot_healthy(
 	struct muyu_guard_snapshot *snap,
 	const struct boot_guard_io *nvram)
 {
-	struct boot_guard check;
+	struct boot_guard_state st;
 
 	if (!snap || !nvram || !nvram->read || !nvram->write) {
 		return MUYU_ERR_ARG;
@@ -736,9 +736,10 @@ enum muyu_guard_err muyu_guard_nvram_boot_healthy(
 		muyu_guard_snapshot_seal(snap);
 		return MUYU_ERR_IO;
 	}
-	boot_guard_read(nvram, &check);
-	if (check.launcher != 0u || check.boot_bin != 0u ||
-	    check.macos != 0u || check.linux_os != 0u) {
+	boot_guard_load(nvram, &st);
+	if (st.slot < 0 ||
+	    st.g.launcher != 0u || st.g.boot_bin != 0u ||
+	    st.g.macos != 0u || st.g.linux_os != 0u) {
 		snap->flags |= MUYU_GF_CLEAR_ERR;
 		snap->flags &= ~MUYU_GF_HEALTHY_SEEN;
 		muyu_guard_snapshot_seal(snap);
