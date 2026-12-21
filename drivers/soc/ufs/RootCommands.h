@@ -127,10 +127,16 @@ static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
       lba >= gStoreRegionFirst && lba - gStoreRegionFirst < gStoreRegionBlocks &&
       blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst)) return true;
   if (gAllowedLog.contains (lba, blocks) && gLogRegionBlocks &&
+      gLogRegionBlocks <= NVRAM_LAYOUT_DBGC_LBA_COUNT &&
+      gLogRegionFirst >= gAllowedLog.first &&
+      gLogRegionFirst - gAllowedLog.first >= NVRAM_LAYOUT_DBGC_LBA_START &&
+      gLogRegionFirst - gAllowedLog.first <= NVRAM_LAYOUT_DBGC_LBA_END - gLogRegionBlocks &&
       lba >= gLogRegionFirst && lba - gLogRegionFirst < gLogRegionBlocks &&
       blocks <= gLogRegionBlocks - (lba - gLogRegionFirst)) return true;
-  if (gAllowedLog.fits (BOOT_GUARD_SLOTS) && blocks == 1 &&
-      lba >= gAllowedLog.first && lba - gAllowedLog.first < BOOT_GUARD_SLOTS) return true;
+  if (gAllowedLog.fits (NVRAM_LAYOUT_GUARD_LBA_END) && lba >= gAllowedLog.first &&
+      nvram_layout_is_guard_write (lba - gAllowedLog.first, blocks)) return true;
+  // trial_boot (LBAs 2..3) and reserved tail (LBAs 1028..2047) remain write-denied here
+  // until native_ufs_trial_write() is explicitly wired up (single-LBA FUA only).
   return false;
 }
 #endif

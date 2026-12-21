@@ -63,6 +63,7 @@ extern const uint8_t verified_root_key[];
 #include "SmmuTakeover.h"
 #include <Sm8750SmmuLock.h>
 #include "../../../boot/guard/boot_guard.h"
+#include "../../../boot/guard/nvram_layout.h"
 
 // Fixed UFS DMA / SMMU device page granule (4 KiB), distinct from CPU VM page size
 // (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
@@ -1732,13 +1733,16 @@ extern "C" int native_ufs_log_panic (void) { return 0; }
 
 // Origin: erhai @ 190aa67, drivers/soc/ufs/NativeUfs.cpp (adapted from gAllowedNvram to gAllowedLog).
 // The boot guard slots (boot/guard/boot_guard.h) in macos_nvram: 4096-byte LBAs on LUN 0, one per slot (LBAs 0..1,
-// before the DBGC log starting at gAllowedLog.first + 2). Each returns 1 on success, 0 without the partition or on a
-// transport error. A write stores the 64-byte record, then zeros, with forced unit access.
+// before trial_boot at LBAs 2..3 and the DBGC log starting at NVRAM_LAYOUT_DBGC_LBA_START = 4). Each returns 1 on
+// success, 0 without the partition or on a transport error. A write stores the 64-byte record, then zeros, with
+// forced unit access.
 static bool nvramSlot (uint32_t slot, uint64_t *lba)
 {
-  static_assert (BOOT_GUARD_SLOTS == 2u, "macos_nvram LBAs 0..1 reserved for boot_guard dual-slot");
-  if (!layoutReady () || !gHost.ready || slot >= BOOT_GUARD_SLOTS || !gAllowedLog.fits (BOOT_GUARD_SLOTS)) return false;
-  *lba = gAllowedLog.first + slot;
+  static_assert (BOOT_GUARD_SLOTS == NVRAM_LAYOUT_GUARD_LBA_COUNT,
+                 "macos_nvram LBAs 0..1 reserved for boot_guard dual-slot");
+  if (!layoutReady () || !gHost.ready || slot >= NVRAM_LAYOUT_GUARD_LBA_COUNT ||
+      !gAllowedLog.fits (NVRAM_LAYOUT_GUARD_LBA_END)) return false;
+  *lba = gAllowedLog.first + NVRAM_LAYOUT_GUARD_LBA_START + slot;
   return true;
 }
 
@@ -2878,8 +2882,9 @@ static void nvramLogThread (void *, wait_result_t)
   const uint64_t pstoreBytes = MuyuConfig::get ("pstore-console-size", uint64_t(0x100000), opts);
   if ((pstoreBase & 4095ULL) || pstoreBytes < 0x10000ULL || pstoreBytes > 0x400000ULL || (pstoreBytes & 4095ULL)) return;
   const uint64_t totalBlocks = pstoreBytes / 4096ULL;
-  constexpr uint64_t guardBlocks = 2ULL; // Reserve LBAs 0..1 (8 KiB) for boot/guard/boot_guard.h dual-slot records.
-  if (!gAllowedLog.fits (guardBlocks + totalBlocks) ||
+  constexpr uint64_t guardBlocks = NVRAM_LAYOUT_DBGC_LBA_START; // Reserve LBAs 0..1 (boot_guard) and 2..3 (trial_boot).
+  if (totalBlocks > NVRAM_LAYOUT_DBGC_LBA_COUNT ||
+      !gAllowedLog.fits (guardBlocks + totalBlocks) ||
       !ufsRangeFitsRead10 (gAllowedLog.first + guardBlocks, totalBlocks)) {
     IOLog ("NativeUfs: nvram-log: macos_nvram range invalid for %llu blocks (+%llu guard blocks)\n",
            totalBlocks, guardBlocks);
