@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 105
+local = 106
 platform = 3
 
 [categories]
@@ -1048,4 +1048,10 @@ duplicate_check = "第 1 部分（4x free-page 阈值缩放）已由 series #146
 classification = "generic_k27"
 summary = "[PATCH] arm64: add muyu-kfeat early-parsed feature registry and gate post-winW patches"
 risk = "新增 early-parsed muyu-kfeat=<hex> 位掩码注册表及只读 sysctl machdep.muyu_kfeat(_mask)；默认 0x01ff（保持 winZ2 现有行为不变），设 0x0 可一次性关闭 winW 之后新增的 9 项默认开启 XNU 行为/统计以供 config.plist 二分定位"
+duplicate_check = "muyu 本仓原创实现，无重复"
+
+[patches."local/muyu-sm8635-s2idle-pd.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in SM8635 s2idle PSCI power-down (piano-sleep-pd=1)"
+risk = "默认关闭（piano-sleep-pd=0，保持 level=0 WFI 钳位）；开启 piano-sleep-pd=1 时使用 AAPCS64 上下文保存/恢复经 piano_cpuidle_reset_resume() 放开 pc/rail-pc/l3-off（l3-off 仍需 LLCC ISLAND1 预留），自动将未设定的 piano-sleep-max 限制为 15 s 并在 PSCI_E_DENIED/错误时降级至 WFI；待 XNU 增量编译与实机验证"
 duplicate_check = "muyu 本仓原创实现，无重复"
