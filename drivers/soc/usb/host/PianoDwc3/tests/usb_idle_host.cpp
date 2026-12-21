@@ -58,6 +58,44 @@ int main()
   CHECK(dwc3IrqAction(4, 0x80001000u) == IrqAction::stray);   // masked and still entered: the mask did not drop the line
   CHECK(dwc3IrqAction(0, 0x1000) == IrqAction::stray);        // nothing pending
   CHECK(dwc3IrqAction(0x10000, 0x1000) == IrqAction::stray);  // only bits 15:0 count
+  // dwc3WaitMs(): pure CDC-NCM link (netUp && !portOpen) in polled and IRQ mode, plus runtime override.
+  {
+    UsbActivity netIdle = quiet;
+    netIdle.configured = true;
+    netIdle.netUp = true;
+    CHECK(usbTier(netIdle) == UsbTier::open);
+    // IRQ mode on pure NCM: 1000 ms (1 wake/s) instead of 20 ms (50 wakes/s); override tunable 1..1000.
+    CHECK(dwc3WaitMs(netIdle, true) == 1000);
+    CHECK(dwc3WaitMs(netIdle, true, 250) == 250);
+    CHECK(dwc3WaitMs(netIdle, true, 5000) == 1000);
+    // Polled mode on pure NCM: 50 ms (20 wakes/s) default; override tunable 1..1000 (e.g. 20 ms rollback).
+    CHECK(dwc3WaitMs(netIdle, false) == 50);
+    CHECK(dwc3WaitMs(netIdle, false, 20) == 20);
+    CHECK(dwc3WaitMs(netIdle, false, 5000) == 1000);
+    // Pure NCM busy burst: 4 ms polled (250/s vs 1000/s), 10 ms IRQ.
+    UsbActivity netBusy = netIdle;
+    netBusy.sinceActivityMs = 10;
+    CHECK(usbTier(netBusy) == UsbTier::busy);
+    CHECK(dwc3WaitMs(netBusy, false) == 4);
+    CHECK(dwc3WaitMs(netBusy, true) == 10);
+    // ACM port open keeps original kPolledPeriods / kIrqPeriods unchanged (override does not alter ACM pump).
+    UsbActivity acmOpen = netIdle;
+    acmOpen.portOpen = true;
+    CHECK(dwc3WaitMs(acmOpen, false, 100) == 20);
+    CHECK(dwc3WaitMs(acmOpen, true, 100) == 20);
+    UsbActivity acmBusy = acmOpen;
+    acmBusy.sinceActivityMs = 10;
+    CHECK(dwc3WaitMs(acmBusy, false) == 1);
+    CHECK(dwc3WaitMs(acmBusy, true) == 10);
+    // Suspended or unconfigured idle still hits idle period.
+    CHECK(dwc3WaitMs(quiet, false) == 250);
+    CHECK(dwc3WaitMs(quiet, true) == 1000);
+    UsbActivity netSuspended = netIdle;
+    netSuspended.linkState = 3;
+    CHECK(dwc3WaitMs(netSuspended, false) == 250);
+    CHECK(dwc3WaitMs(netSuspended, true) == 1000);
+  }
+  CHECK(clampIdleOverrideMs(0) == 0 && clampIdleOverrideMs(20) == 20 && clampIdleOverrideMs(1500) == 1000);
   if (failures) {
     std::printf("usb_idle_host: %d failure(s)\n", failures);
     return 1;
