@@ -9,9 +9,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERDICT_PY="${SCRIPT_DIR}/macos-lab/verdict.py"
+MUYU_LAB_LOCAL="${SCRIPT_DIR}/macos-lab/muyu-lab"
 
 TAG="iter-$(date +%Y%m%dT%H%M%S)"
-HOST="${MUYU_HOST:-10.66.255.43}"
+NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"
+WIFI_HOST="${MUYU_HOST:-10.66.255.43}"
+PROBE_TIMEOUT_S="${MUYU_PROBE_TIMEOUT_S:-1.0}"
+HOST=""
+HOST_EXPLICIT=0
+ENDPOINT_KIND="wifi"
 USER_NAME="${MUYU_USER:-muyu}"
 OUTPUT_DIR="${MUYU_BUILD_DIR:-$HOME/muyu-build/latest}"
 BOOT_IMG=""
@@ -42,7 +48,8 @@ fi
 while [ $# -gt 0 ]; do
     case "$1" in
         --tag) TAG="$2"; shift 2 ;;
-        --host) HOST="$2"; shift 2 ;;
+        --host) HOST="$2"; HOST_EXPLICIT=1; shift 2 ;;
+        --probe-timeout) PROBE_TIMEOUT_S="$2"; shift 2 ;;
         --user) USER_NAME="$2"; shift 2 ;;
         --output) OUTPUT_DIR="$2"; shift 2 ;;
         --boot-img) BOOT_IMG="$2"; shift 2 ;;
@@ -119,6 +126,29 @@ scp_put() {
     # shellcheck disable=SC2086
     scp $SSH_OPTS "$1" "${USER_NAME}@${HOST}:$2"
 }
+
+select_endpoint() {
+    if [ "$HOST_EXPLICIT" = "1" ]; then
+        ENDPOINT_KIND="explicit"
+        return 0
+    fi
+    if [ -x "$MUYU_LAB_LOCAL" ]; then
+        local sel_json
+        if sel_json="$("$MUYU_LAB_LOCAL" select-host --ncm-host "$NCM_HOST" --wifi-host "$WIFI_HOST" --timeout "$PROBE_TIMEOUT_S" --json 2>/dev/null)"; then
+            local parsed
+            parsed="$(SEL_JSON="$sel_json" python3 -c 'import json,os; d=json.loads(os.environ["SEL_JSON"]); print(d["host"], d["kind"])' 2>/dev/null || true)"
+            if [ -n "$parsed" ]; then
+                read -r HOST ENDPOINT_KIND <<< "$parsed"
+                return 0
+            fi
+        fi
+    fi
+    HOST="$WIFI_HOST"
+    ENDPOINT_KIND="wifi"
+}
+
+select_endpoint
+printf '[iterate] endpoint=%s (kind=%s ncm=%s wifi=%s)\n' "$HOST" "$ENDPOINT_KIND" "$NCM_HOST" "$WIFI_HOST" >&2
 
 # Initialize empty steps map
 printf '{}\n' > "$STEPS_JSON"
@@ -258,6 +288,9 @@ else
     waited=0
     h_ok=0
     while [ "$waited" -lt "$WAIT_SSH_S" ]; do
+        if [ "$HOST_EXPLICIT" != "1" ]; then
+            select_endpoint
+        fi
         if ssh_run "${REMOTE_LAB} health" >"$HEALTH_JSON" 2>"${WORK_DIR}/health.err" && [ -s "$HEALTH_JSON" ]; then
             h_ok=1
             break

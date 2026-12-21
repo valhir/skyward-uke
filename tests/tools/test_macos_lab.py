@@ -252,6 +252,8 @@ class MuyuLabTelemetryTests(unittest.TestCase):
         self.assertEqual(data["power"]["amperage_mA"], 750)
         self.assertEqual(data["muyucore_applied"], "cp1-v1")
         self.assertEqual(data["windowserver"]["pid"], 142)
+        self.assertIn("ncm", data)
+        self.assertEqual(data["ncm"]["mac"], "025049414e02")
 
     def test_power_sampling_json(self) -> None:
         proc = subprocess.run(
@@ -473,6 +475,165 @@ class IterateVerdictTests(unittest.TestCase):
             self.assertEqual(d2["verdict"], "PASS")
             self.assertEqual(d2["steps"]["loader"]["status"], "skip")
             self.assertIn("normal reboot", d2["steps"]["loader"]["detail"])
+
+
+class UsbNcmLabTests(unittest.TestCase):
+    def test_select_host_prefers_ncm_then_falls_back_to_wifi(self) -> None:
+        import socket
+
+        # 1. Reachable TCP listener -> selects NCM endpoint.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            p_ncm = subprocess.run(
+                [
+                    str(MUYU_LAB), "select-host",
+                    "--ncm-host", "127.0.0.1",
+                    "--wifi-host", "10.66.255.43",
+                    "--port", str(port),
+                    "--timeout", "1.0",
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ncm.returncode, 0, p_ncm.stderr + p_ncm.stdout)
+            d_ncm = json.loads(p_ncm.stdout)
+            self.assertTrue(d_ncm["ok"])
+            self.assertEqual(d_ncm["host"], "127.0.0.1")
+            self.assertEqual(d_ncm["kind"], "ncm")
+            self.assertTrue(d_ncm["ncm_reachable"])
+
+            # Explicit --host always wins without probing.
+            p_exp = subprocess.run(
+                [
+                    str(MUYU_LAB), "select-host",
+                    "--host", "10.0.0.99",
+                    "--ncm-host", "127.0.0.1",
+                    "--wifi-host", "10.66.255.43",
+                    "--port", str(port),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_exp.returncode, 0, p_exp.stderr + p_exp.stdout)
+            d_exp = json.loads(p_exp.stdout)
+            self.assertEqual(d_exp["host"], "10.0.0.99")
+            self.assertEqual(d_exp["kind"], "explicit")
+
+        # 2. Closed port -> falls back cleanly to Wi-Fi host.
+        p_wifi = subprocess.run(
+            [
+                str(MUYU_LAB), "select-host",
+                "--ncm-host", "127.0.0.1",
+                "--wifi-host", "10.66.255.43",
+                "--port", str(port),
+                "--timeout", "0.5",
+                "--json",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p_wifi.returncode, 0, p_wifi.stderr + p_wifi.stdout)
+        d_wifi = json.loads(p_wifi.stdout)
+        self.assertEqual(d_wifi["host"], "10.66.255.43")
+        self.assertEqual(d_wifi["kind"], "wifi")
+        self.assertFalse(d_wifi["ncm_reachable"])
+
+    def test_iterate_endpoint_selection_ncm_wifi_and_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_ncm = os.environ.copy()
+            env_ncm["MUYU_LAB_PROBE_CMD"] = "true"
+            env_ncm["MUYU_NCM_HOST"] = "169.254.77.2"
+            env_ncm["MUYU_HOST"] = "10.66.255.43"
+            p1 = subprocess.run(
+                [str(ITERATE_SH), "--dry-run", "--output", str(root), "--tag", "ep-ncm", "--json-out", str(root / "1.json")],
+                env=env_ncm, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr + p1.stdout)
+            self.assertIn("endpoint=169.254.77.2 (kind=ncm", p1.stderr)
+
+            env_wifi = os.environ.copy()
+            env_wifi["MUYU_LAB_PROBE_CMD"] = "false"
+            env_wifi["MUYU_NCM_HOST"] = "169.254.77.2"
+            env_wifi["MUYU_HOST"] = "10.66.255.43"
+            p2 = subprocess.run(
+                [str(ITERATE_SH), "--dry-run", "--output", str(root), "--tag", "ep-wifi", "--json-out", str(root / "2.json")],
+                env=env_wifi, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+            self.assertIn("endpoint=10.66.255.43 (kind=wifi", p2.stderr)
+
+            p3 = subprocess.run(
+                [
+                    str(ITERATE_SH), "--dry-run", "--host", "10.9.8.7",
+                    "--output", str(root), "--tag", "ep-exp", "--json-out", str(root / "3.json"),
+                ],
+                env=env_ncm, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+            self.assertIn("endpoint=10.9.8.7 (kind=explicit", p3.stderr)
+
+    def test_setup_ncm_host_and_tablet_dry_run_detection(self) -> None:
+        setup_host = REPO_ROOT / "tools" / "macos-lab" / "setup-ncm-host.sh"
+        setup_tablet = REPO_ROOT / "tools" / "macos-lab" / "setup-ncm-tablet.sh"
+
+        other_mac = ":".join(("aa", "bb", "cc", "dd", "ee", "ff"))
+        host_mac_short = ":".join(("2", "50", "49", "41", "4e", "3"))
+        dev_mac = ":".join(("02", "50", "49", "41", "4e", "02"))
+
+        env_host = os.environ.copy()
+        env_host["MUYU_NCM_IFCONFIG_CMD"] = (
+            f"printf 'en0: flags=8863<UP>\\n\\tether {other_mac}\\n"
+            f"en7: flags=8863<UP>\\n\\tether {host_mac_short}\\n'"
+        )
+        ph = subprocess.run(
+            [str(setup_host), "--dry-run", "--json"],
+            env=env_host, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(ph.returncode, 0, ph.stderr + ph.stdout)
+        dh = json.loads(ph.stdout)
+        self.assertTrue(dh["ok"])
+        self.assertEqual(dh["interface"], "en7")
+        self.assertEqual(dh["ip"], "169.254.77.1")
+        self.assertEqual(dh["netmask"], "255.255.255.0")
+
+        env_tab = os.environ.copy()
+        env_tab["MUYU_NCM_IFCONFIG_CMD"] = (
+            f"printf 'en0: flags=8863<UP>\\n\\tether {other_mac}\\n"
+            f"en3: flags=8863<UP>\\n\\tether {dev_mac}\\n'"
+        )
+        env_tab["MUYU_NCM_NETSTAT_CMD"] = "printf 'tcp4 0 0 *.22 *.* LISTEN\\n'"
+        pt = subprocess.run(
+            [str(setup_tablet), "--dry-run", "--json"],
+            env=env_tab, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(pt.returncode, 0, pt.stderr + pt.stdout)
+        dt = json.loads(pt.stdout)
+        self.assertTrue(dt["ok"])
+        self.assertEqual(dt["interface"], "en3")
+        self.assertEqual(dt["ip"], "169.254.77.2")
+        self.assertEqual(dt["sshd"], "listening")
+
+    def test_install_with_ncm_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proc = subprocess.run(
+                [
+                    str(INSTALL_SH),
+                    "--prefix", str(root / "libexec"),
+                    "--plist-dir", str(root / "daemons"),
+                    "--state-dir", str(root / "state"),
+                    "--log-dir", str(root / "log"),
+                    "--with-ncm",
+                    "--dry-run",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("setup-ncm-tablet.sh", proc.stdout)
+            self.assertIn("com.muyu.ncm", proc.stdout)
 
 
 if __name__ == "__main__":
