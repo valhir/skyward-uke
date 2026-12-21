@@ -12,3 +12,6 @@
 0012-feat-air-cache-version-and-ro-first-lookup.patch
 0013-fix-air-nospill-gfx-fallback.patch
 0014-feat-air-bump-cache-rev-for-mesa-ir3-opts.patch
+0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch
+0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch
+0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch

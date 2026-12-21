@@ -1,0 +1,756 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: local-port <noreply@local>
+Date: Mon, 21 Dec 2026 12:02:15 +0800
+Subject: [PATCH] perf(plan): trim dead cross-pass transient stores to DontCare
+
+Add trim_dead_transient_stores() after Phase 5A GMEM pass fusion in
+metal-plan. For private (non-EXTERNAL_SHARED, non-SCANOUT_COMPATIBLE),
+non-resolved, single-slice color/depth/stencil attachments stored by P1,
+if a subsequent full-surface Clear or unread DontCare render pass in the
+same batch overwrites the exact attachment with zero intervening reads,
+aliases, resolve targets, blits, computes, barriers, events, or presents,
+downgrade P1's store_action to StoreAction::DontCare to eliminate dead
+DRAM writebacks.
+
+Kill-switch: NATIVE_METAL_DISABLE_STORE_TRIM=1.
+Adds opt_nm3_trim_dead_transient_stores unit tests covering positive
+color/depth trims and negative external/load/blit guards.
+Does not alter air-to-nir compiler output (no shader cache bump needed).
+---
+ rust/metal-plan/src/batch_builder.rs | 708 +++++++++++++++++++++++++++
+ 1 file changed, 708 insertions(+)
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index d5a796c..bb734f1 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4432,6 +4432,18 @@ impl CommandPlan {
+                 self.max_ib_relocs,
+             );
+         }
++        // Phase 5A.2 (OPT-NM3): Cross-pass dead-store -> StoreAction::DontCare trimming.
++        // Any non-external, non-resolved color/depth/stencil attachment stored by P1 with zero
++        // intervening reads/aliases/blits/syncs/presents before a later full-surface Clear or
++        // unread DontCare in the same batch has its P1 store downgraded to DontCare to eliminate
++        // redundant DRAM writeback.
++        let _trimmed_stores = trim_dead_transient_stores(
++            &self.ops,
++            &mut self.arenas,
++            registry,
++            &self.pass_use_resources,
++            &self.pass_separate_stencil,
++        );
+         let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
+             if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                 if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
+@@ -10853,6 +10865,421 @@ fn pass_separate_stencil_for(
+         .map(|&(_, att)| att)
+ }
+ 
++#[allow(clippy::too_many_arguments)]
++fn trim_dead_transient_stores(
++    ops: &[PlannedOp],
++    arenas: &mut PlanArenas,
++    registry: RegistryView<'_>,
++    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
++    pass_separate_stencil: &[(u32, RenderPassAttachment)],
++) -> u64 {
++    static STORE_TRIM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let enabled = *STORE_TRIM_ENABLED.get_or_init(|| {
++        !matches!(
++            std::env::var("NATIVE_METAL_DISABLE_STORE_TRIM").as_deref(),
++            Ok(v) if !v.is_empty() && v != "0"
++        )
++    });
++    if !enabled {
++        return 0;
++    }
++
++    #[derive(Clone, Copy)]
++    enum StoreSlot {
++        Color(usize),
++        Depth,
++        Stencil,
++    }
++    struct StoreCand {
++        slot: StoreSlot,
++        tok_id: u64,
++        va: u64,
++        end: u64,
++        w: u32,
++        h: u32,
++        live: bool,
++    }
++
++    let desc_ok_for_trim = |tok: NmResourceToken| -> Option<(u64, u64, u32, u32)> {
++        if tok.id == 0 {
++            return None;
++        }
++        let d = registry.get_descriptor(tok).ok()?;
++        let vis = d.visibility.capability_flags;
++        if (vis & (native_metal_schema::visibility_flags::EXTERNAL_SHARED
++            | native_metal_schema::visibility_flags::SCANOUT_COMPATIBLE))
++            != 0
++        {
++            return None;
++        }
++        let va = d.gpu_addr.va;
++        let end = va.saturating_add(d.gpu_addr.size_bytes);
++        if va == 0 || end <= va || d.width == 0 || d.height == 0 {
++            return None;
++        }
++        Some((va, end, d.width, d.height))
++    };
++
++    let overlaps = |c: &StoreCand, tid: u64, va: u64, end: u64| -> bool {
++        c.tok_id == tid
++            || (va != 0 && end > va && c.va != 0 && c.end > c.va && va < c.end && c.va < end)
++    };
++
++    let tok_info = |tok: NmResourceToken| -> (u64, u64, u64) {
++        let (va, end) = registry
++            .get_descriptor(tok)
++            .map(|d| {
++                let v = d.gpu_addr.va;
++                (v, v.saturating_add(d.gpu_addr.size_bytes))
++            })
++            .unwrap_or((0, 0));
++        (tok.id, va, end)
++    };
++
++    let mut trimmed_total = 0u64;
++    let mut cands: Vec<StoreCand> = Vec::new();
++    let mut targets_buf: Vec<(u64, u64, u64)> = Vec::new();
++
++    // Index pass boundaries once so forward scanning jumps cleanly pass-by-pass.
++    let mut idx = 0usize;
++    while idx < ops.len() {
++        let PlannedOp::BeginPass {
++            pass_id: pid1,
++            desc: Some(d1_idx),
++            array_len: arr1,
++            ..
++        } = ops[idx]
++        else {
++            idx += 1;
++            continue;
++        };
++        let mut end1 = idx + 1;
++        while end1 < ops.len() && !matches!(ops[end1], PlannedOp::EndPass { .. }) {
++            end1 += 1;
++        }
++        if end1 >= ops.len() {
++            break;
++        }
++        if arr1 > 1 || pass_separate_stencil_for(pass_separate_stencil, pid1).is_some() {
++            idx = end1 + 1;
++            continue;
++        }
++
++        cands.clear();
++        {
++            let d1 = &arenas.pass_descs[d1_idx as usize];
++            for (ci, a) in d1.color_attachments.iter().enumerate() {
++                if a.resolve_texture.is_none() && a.store_action == StoreAction::Store {
++                    if let Some((va, end, w, h)) = desc_ok_for_trim(a.texture) {
++                        cands.push(StoreCand {
++                            slot: StoreSlot::Color(ci),
++                            tok_id: a.texture.id,
++                            va,
++                            end,
++                            w,
++                            h,
++                            live: false,
++                        });
++                    }
++                }
++            }
++            if let Some(ds) = d1.depth_stencil_attachment {
++                if ds.resolve_texture.is_none() {
++                    if let Some((va, end, w, h)) = desc_ok_for_trim(ds.texture) {
++                        use native_metal_schema::attachment_flags;
++                        let has_sep_st_acts =
++                            (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0;
++                        let ds_fmt = registry
++                            .get_descriptor(ds.texture)
++                            .map(|d| d.pixel_format)
++                            .unwrap_or(0);
++                        let is_combined_ds =
++                            ds_fmt == PixelFormat::Depth32FloatStencil8 as u16;
++                        if ds.store_action == StoreAction::Store
++                            && (has_sep_st_acts || !is_combined_ds)
++                        {
++                            cands.push(StoreCand {
++                                slot: StoreSlot::Depth,
++                                tok_id: ds.texture.id,
++                                va,
++                                end,
++                                w,
++                                h,
++                                live: false,
++                            });
++                        }
++                        if has_sep_st_acts {
++                            let s_store = (d1.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
++                                & attachment_flags::STENCIL_STORE_MASK;
++                            if s_store == StoreAction::Store as u32 {
++                                cands.push(StoreCand {
++                                    slot: StoreSlot::Stencil,
++                                    tok_id: ds.texture.id,
++                                    va,
++                                    end,
++                                    w,
++                                    h,
++                                    live: false,
++                                });
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        if cands.is_empty() {
++            idx = end1 + 1;
++            continue;
++        }
++
++        let mut scan = end1 + 1;
++        let mut passes_seen = 0u32;
++        while scan < ops.len() && passes_seen < 16 && cands.iter().any(|c| !c.live) {
++            match ops[scan] {
++                PlannedOp::BeginPass {
++                    pass_id: pid2,
++                    desc: Some(d2_idx),
++                    array_len: arr2,
++                    ..
++                } => {
++                    passes_seen += 1;
++                    let mut end2 = scan + 1;
++                    while end2 < ops.len() && !matches!(ops[end2], PlannedOp::EndPass { .. }) {
++                        end2 += 1;
++                    }
++                    if end2 >= ops.len() {
++                        break;
++                    }
++                    if arr2 > 1 || pass_separate_stencil_for(pass_separate_stencil, pid2).is_some() {
++                        break;
++                    }
++                    let p2_body = &ops[(scan + 1)..end2];
++                    if pass_has_sync_or_non_render_op(p2_body) {
++                        break;
++                    }
++                    let d2 = &arenas.pass_descs[d2_idx as usize];
++                    let full_cover = |c: &StoreCand| -> bool {
++                        d2.render_width >= c.w && d2.render_height >= c.h
++                    };
++                    // Check for any body/useResource reference to still-unresolved candidates.
++                    targets_buf.clear();
++                    for c in &cands {
++                        if !c.live {
++                            targets_buf.push((c.tok_id, c.va, c.end));
++                        }
++                    }
++                    let body_touches_any = pass_body_references_any_target(
++                        p2_body,
++                        arenas,
++                        &[pid2],
++                        pass_use_resources,
++                        &targets_buf,
++                        registry,
++                    );
++                    let mut resolved_now: Vec<StoreSlot> = Vec::new();
++                    for c in &mut cands {
++                        if c.live {
++                            continue;
++                        }
++                        let touches_this = body_touches_any
++                            && pass_body_references_any_target(
++                                p2_body,
++                                arenas,
++                                &[pid2],
++                                pass_use_resources,
++                                &[(c.tok_id, c.va, c.end)],
++                                registry,
++                            );
++                        // Also bail out if P2 aliases this candidate as a resolve target.
++                        let is_resolve = d2.color_attachments.iter().any(|a| {
++                            a.resolve_texture.is_some_and(|rt| {
++                                let (tid, va, end) = tok_info(rt);
++                                overlaps(c, tid, va, end)
++                            })
++                        }) || d2.depth_stencil_attachment.is_some_and(|ds| {
++                            ds.resolve_texture.is_some_and(|rt| {
++                                let (tid, va, end) = tok_info(rt);
++                                overlaps(c, tid, va, end)
++                            })
++                        });
++                        if is_resolve {
++                            c.live = true;
++                            continue;
++                        }
++                        match c.slot {
++                            StoreSlot::Color(_) => {
++                                let mut matched_role = false;
++                                let mut aliased_other = false;
++                                let mut can_drop_slot = true;
++                                for a2 in &d2.color_attachments {
++                                    if a2.texture.id == 0 {
++                                        continue;
++                                    }
++                                    let (tid, va, end) = tok_info(a2.texture);
++                                    if !overlaps(c, tid, va, end) {
++                                        continue;
++                                    }
++                                    if tid == c.tok_id && full_cover(c) {
++                                        matched_role = true;
++                                        let slot_drop = a2.load_action == LoadAction::Clear
++                                            || (a2.load_action == LoadAction::DontCare
++                                                && !touches_this);
++                                        if !slot_drop {
++                                            can_drop_slot = false;
++                                        }
++                                    } else {
++                                        aliased_other = true;
++                                    }
++                                }
++                                if let Some(ds2) = d2.depth_stencil_attachment {
++                                    let (tid, va, end) = tok_info(ds2.texture);
++                                    if overlaps(c, tid, va, end) {
++                                        aliased_other = true;
++                                    }
++                                }
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
++                                    c.live = true;
++                                }
++                            }
++                            StoreSlot::Depth => {
++                                let mut aliased_other = d2.color_attachments.iter().any(|a2| {
++                                    a2.texture.id != 0 && {
++                                        let (tid, va, end) = tok_info(a2.texture);
++                                        overlaps(c, tid, va, end)
++                                    }
++                                });
++                                let mut matched_role = false;
++                                let mut can_drop_slot = true;
++                                if let Some(ds2) = d2.depth_stencil_attachment {
++                                    let (tid, va, end) = tok_info(ds2.texture);
++                                    if overlaps(c, tid, va, end) {
++                                        if tid == c.tok_id && full_cover(c) {
++                                            matched_role = true;
++                                            let slot_drop = ds2.load_action == LoadAction::Clear
++                                                || (ds2.load_action == LoadAction::DontCare
++                                                    && !touches_this);
++                                            if !slot_drop {
++                                                can_drop_slot = false;
++                                            }
++                                        } else {
++                                            aliased_other = true;
++                                        }
++                                    }
++                                }
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
++                                    c.live = true;
++                                }
++                            }
++                            StoreSlot::Stencil => {
++                                let mut aliased_other = d2.color_attachments.iter().any(|a2| {
++                                    a2.texture.id != 0 && {
++                                        let (tid, va, end) = tok_info(a2.texture);
++                                        overlaps(c, tid, va, end)
++                                    }
++                                });
++                                let mut matched_role = false;
++                                let mut can_drop_slot = true;
++                                if let Some(ds2) = d2.depth_stencil_attachment {
++                                    let (tid, va, end) = tok_info(ds2.texture);
++                                    if overlaps(c, tid, va, end) {
++                                        use native_metal_schema::attachment_flags;
++                                        let s_load2 = if (d2.stencil_flags
++                                            & attachment_flags::HAS_STENCIL_ACTIONS)
++                                            != 0
++                                        {
++                                            (d2.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
++                                                & attachment_flags::STENCIL_LOAD_MASK
++                                        } else {
++                                            ds2.load_action as u32
++                                        };
++                                        if tid == c.tok_id && full_cover(c) {
++                                            matched_role = true;
++                                            let slot_drop = s_load2 == LoadAction::Clear as u32
++                                                || (s_load2 == LoadAction::DontCare as u32
++                                                    && !touches_this);
++                                            if !slot_drop {
++                                                can_drop_slot = false;
++                                            }
++                                        } else {
++                                            aliased_other = true;
++                                        }
++                                    }
++                                }
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
++                                    c.live = true;
++                                }
++                            }
++                        }
++                    }
++                    if !resolved_now.is_empty() {
++                        let d1 = &mut arenas.pass_descs[d1_idx as usize];
++                        for slot in resolved_now {
++                            match slot {
++                                StoreSlot::Color(ci) => {
++                                    if let Some(a) = d1.color_attachments.get_mut(ci) {
++                                        a.store_action = StoreAction::DontCare;
++                                        trimmed_total += 1;
++                                    }
++                                }
++                                StoreSlot::Depth => {
++                                    if let Some(ref mut ds) = d1.depth_stencil_attachment {
++                                        ds.store_action = StoreAction::DontCare;
++                                        trimmed_total += 1;
++                                    }
++                                }
++                                StoreSlot::Stencil => {
++                                    use native_metal_schema::attachment_flags;
++                                    let mask = attachment_flags::STENCIL_STORE_MASK
++                                        << attachment_flags::STENCIL_STORE_SHIFT;
++                                    d1.stencil_flags = (d1.stencil_flags & !mask)
++                                        | ((StoreAction::DontCare as u32
++                                            & attachment_flags::STENCIL_STORE_MASK)
++                                            << attachment_flags::STENCIL_STORE_SHIFT);
++                                    trimmed_total += 1;
++                                }
++                            }
++                        }
++                    }
++                    scan = end2 + 1;
++                }
++                // Conservative barriers: any sync, event, present, timestamp, blit, compute,
++                // or unknown pass structure ends the safe trimming window immediately.
++                PlannedOp::BeginPass { desc: None, .. }
++                | PlannedOp::SignalEvent { .. }
++                | PlannedOp::WaitEvent { .. }
++                | PlannedOp::FenceSync { .. }
++                | PlannedOp::FenceDep(_)
++                | PlannedOp::PresentScanout { .. }
++                | PlannedOp::PresentDrawable { .. }
++                | PlannedOp::WriteTimestamp { .. }
++                | PlannedOp::ExplicitBarrier { .. }
++                | PlannedOp::DispatchCompute { .. }
++                | PlannedOp::DispatchComputeIndirect { .. }
++                | PlannedOp::BlitFillBuffer { .. }
++                | PlannedOp::BlitCopyBuffer { .. }
++                | PlannedOp::BlitClearTexture { .. }
++                | PlannedOp::BlitCopyTexture { .. }
++                | PlannedOp::BlitCopyBufferToTexture { .. }
++                | PlannedOp::BlitCopyTextureToBuffer { .. }
++                | PlannedOp::BlitGenerateMipmaps { .. }
++                | PlannedOp::UseResource { .. } => break,
++                _ => scan += 1,
++            }
++        }
++        idx = end1 + 1;
++    }
++    trimmed_total
++}
++
+ #[allow(clippy::too_many_arguments)]
+ fn fuse_legal_intra_cb_gmem_passes(
+     ops: &mut Vec<PlannedOp>,
+@@ -13114,4 +13541,285 @@ mod occlusion_query_tests {
+             .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
+         assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
+     }
++
++    #[test]
++    fn opt_nm3_trim_dead_transient_stores() {
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut cache = CacheOwnershipTracker::default();
++        let mk_tex = |reg: &mut ResourceRegistry, id: u64, va: u64, fmt: PixelFormat, vis_flags: u32| {
++            let tok = NmResourceToken {
++                id,
++                generation: 1,
++                kind: ResourceKind::Texture2D as u16,
++                flags: 0,
++            };
++            let mut vis =
++                ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
++            vis.capability_flags |= vis_flags;
++            reg.register_resource(
++                NmResourceDescriptor {
++                    token: tok,
++                    gpu_addr: NmGpuAddress {
++                        va,
++                        address_space_generation: 1,
++                        size_bytes: 128 * 512,
++                        align_bytes: 4096,
++                        flags: 0,
++                    },
++                    visibility: vis,
++                    pixel_format: fmt as u16,
++                    layout: ImageLayout::Linear as u16,
++                    width: 128,
++                    height: 128,
++                    stride_bytes: 512,
++                },
++                None,
++                None,
++            )
++            .unwrap();
++            tok
++        };
++        let t_priv = mk_tex(&mut reg, 901, ADRENO740_VA_START + 0x100_0000, PixelFormat::Bgra8Unorm, 0);
++        let t_ext = mk_tex(
++            &mut reg,
++            902,
++            ADRENO740_VA_START + 0x110_0000,
++            PixelFormat::Bgra8Unorm,
++            visibility_flags::EXTERNAL_SHARED,
++        );
++        let d_t63 =
++            crate::layout::compute_tiled63_layout(128, 128, PixelFormat::Depth32Float as u16, 1, 1)
++                .unwrap();
++        let t_depth = {
++            let tok = NmResourceToken {
++                id: 903,
++                generation: 1,
++                kind: ResourceKind::Texture2D as u16,
++                flags: 0,
++            };
++            let vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
++            reg.register_resource(
++                NmResourceDescriptor {
++                    token: tok,
++                    gpu_addr: NmGpuAddress {
++                        va: ADRENO740_VA_START + 0x120_0000,
++                        address_space_generation: 1,
++                        size_bytes: d_t63.total_bo_bytes,
++                        align_bytes: 4096,
++                        flags: 0,
++                    },
++                    visibility: vis,
++                    pixel_format: PixelFormat::Depth32Float as u16,
++                    layout: ImageLayout::Tiled6_3 as u16,
++                    width: 128,
++                    height: 128,
++                    stride_bytes: d_t63.pixel_pitch,
++                },
++                None,
++                None,
++            )
++            .unwrap();
++            tok
++        };
++        let t_other = mk_tex(&mut reg, 904, ADRENO740_VA_START + 0x130_0000, PixelFormat::Bgra8Unorm, 0);
++
++        let mk_rp = |col: NmResourceToken,
++                     ds: Option<NmResourceToken>,
++                     load: LoadAction,
++                     store: StoreAction| RenderPassDescriptor {
++            color_attachments: vec![RenderPassAttachment {
++                texture: col,
++                resolve_texture: None,
++                load_action: load,
++                store_action: store,
++                clear_value: [0; 4],
++            }],
++            depth_stencil_attachment: ds.map(|t| RenderPassAttachment {
++                texture: t,
++                resolve_texture: None,
++                load_action: load,
++                store_action: store,
++                clear_value: [0; 4],
++            }),
++            render_width: 128,
++            render_height: 128,
++            sample_count: 1,
++            render_mode: RenderMode::Sysmem,
++            stencil_clear_value: 0,
++            stencil_flags: 0,
++        };
++
++        let begin_payloads = |bytes: &[u8]| -> Vec<NmRenderPassBeginPayload> {
++            let hdr = unsafe { &*(bytes.as_ptr().cast::<NmCommandBatchHeader>()) };
++            let (cmds, _) = decode_batch(bytes);
++            let pay = &bytes[hdr.payload_offset as usize..];
++            cmds.iter()
++                .filter(|c| c.opcode == CommandOpcode::BeginPass as u16)
++                .map(|c| {
++                    let s = c.payload_offset as usize;
++                    unsafe {
++                        core::ptr::read_unaligned(
++                            pay[s..s + core::mem::size_of::<NmRenderPassBeginPayload>()].as_ptr()
++                                as *const NmRenderPassBeginPayload,
++                        )
++                    }
++                })
++                .collect()
++        };
++
++        // 1. Private color + depth stored by P1, then immediately full-surface Cleared by P2 ->
++        //    both P1 store_actions are trimmed to DontCare!
++        {
++            let mut p = CommandPlan::new(910, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps.len(), 2);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::DontCare as u16);
++            assert_eq!(bps[0].depth_stencil.store_action, StoreAction::DontCare as u16);
++            assert_eq!(bps[1].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 2. External/scanout attachment MUST keep Store even if overwritten later in same batch.
++        {
++            let mut p = CommandPlan::new(911, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_ext, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_ext, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 3. Intervening Load keeps P1 Store intact.
++        {
++            let mut p = CommandPlan::new(912, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Load, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++            assert_eq!(bps[1].colors[0].store_action, StoreAction::DontCare as u16);
++        }
++
++        // 4. Intervening BlitCopyTexture blocks trimming.
++        {
++            let mut p = CommandPlan::new(913, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.blit_copy_texture(t_priv, t_other, 128, 128);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 5. Duplicate/conflicting d2 color attachments (slot 0 Clear, slot 1 Load of same token)
++        //    MUST keep P1 Store intact instead of eagerly trimming on slot 0.
++        {
++            let mut p = CommandPlan::new(914, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let rp_dup = RenderPassDescriptor {
++                color_attachments: vec![
++                    RenderPassAttachment {
++                        texture: t_priv,
++                        resolve_texture: None,
++                        load_action: LoadAction::Clear,
++                        store_action: StoreAction::Store,
++                        clear_value: [0; 4],
++                    },
++                    RenderPassAttachment {
++                        texture: t_priv,
++                        resolve_texture: None,
++                        load_action: LoadAction::Load,
++                        store_action: StoreAction::Store,
++                        clear_value: [0; 4],
++                    },
++                ],
++                depth_stencil_attachment: None,
++                render_width: 128,
++                render_height: 128,
++                sample_count: 1,
++                render_mode: RenderMode::Sysmem,
++                stencil_clear_value: 0,
++                stencil_flags: 0,
++            };
++            p.begin_render_pass_with_desc(rp_dup, true).unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 6. Sync / non-render op inside P2 body breaks trimming window so P1 keeps Store.
++        {
++            let mut p = CommandPlan::new(915, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.explicit_barrier(true, true);
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++    }
+ }
+-- 
+2.50.1 (Apple Git-155)
+
