@@ -611,6 +611,195 @@ static void testCookieConversion(Arena &arena, HttRx &rx)
   }
 }
 
+static void testAmsduRx()
+{
+  constexpr uint32_t kArenaBytes = 64u * 1024u * 1024u;
+  void *mem = std::aligned_alloc(4096, kArenaBytes);
+  CHECK(mem != nullptr);
+  if (!mem) return;
+  Arena arena{static_cast<uint8_t *>(mem), 0x10000000u, kArenaBytes, 0};
+  HttRx rx;
+  Dp dp;
+  Chip chip;
+  ChipIo io{&chip, chipRead, chipWrite};
+  CHECK(httPlan(rx, arena, true) && dpPlan(dp, arena, &rx));
+  if (!dp.planned) {
+    std::free(mem);
+    return;
+  }
+  httFill(rx);
+  dpProgram(dp, io);
+  auto &refill = rx.ring[kHttRefill];
+  *refill.tail = refill.ours * refill.entryWords;
+
+  struct Got {
+    uint32_t kind, length;
+    std::vector<uint8_t> bytes;
+  };
+  std::vector<Got> got;
+  auto deliver = [&](uint32_t kind, const uint8_t *frame, uint32_t length) {
+    got.push_back({kind, length, std::vector<uint8_t>(frame, frame + length)});
+  };
+
+  auto reoPush = [&](unsigned ringIdx, uint32_t &slot, uint32_t cookie, uint32_t length, uint32_t msdu,
+                     uint32_t info0 = kDpReoPushRoutingInstruction << kDpReoPushShift) {
+    CeRing &r = ringIdx ? dp.reoExtra[ringIdx - 1] : dp.reo;
+    uint8_t *e = r.va + slot * r.words * 4;
+    std::memset(e, 0, r.words * 4);
+    const uint64_t bus = rx.refillBus[cookie];
+    put32(e, uint32_t(bus));
+    put32(e + 4, (uint32_t(bus >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    put32(e + 16, msdu | (length & kDpMsduLenMask) << kDpMsduLenShift);
+    put32(e + 28, info0);
+    slot = (slot + 1) % r.entries;
+    *r.theirs = slot * r.words;
+  };
+
+  const auto single = ethFrame(0x0800, 60, 0x10);
+  const auto sub0 = ethFrame(0x0800, 120, 0x21);
+  const auto sub1 = ethFrame(0x0800, 140, 0x22);
+  const auto sub2 = ethFrame(0x0800, 160, 0x23);
+  const auto eapol = ethFrame(kEtherTypeEapol, 85, 0x33);
+  auto rfc1042 = ethFrame(0x0800, 80, 0x44);
+  rfc1042[0] = 0xaa;
+  rfc1042[1] = 0xaa;
+  rfc1042[2] = 0x03;
+  rfc1042[3] = 0x00;
+  rfc1042[4] = 0x00;
+  rfc1042[5] = 0x00;
+
+  uint32_t s0 = 0, s1 = 0;
+
+  // 1. Single MSDU (first=1, last=1, cont=0)
+  got.clear();
+  fillRx(rx, 0, single, 0);
+  reoPush(0, s0, 0, uint32_t(single.size()), kDpMsduFirst | kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 1);
+  CHECK(got.size() == 1 && got[0].bytes == single);
+  CHECK(dp.st.rxFrames == 1 && dp.st.rxAmsdu == 0 && dp.st.rxMulti == 0 && dp.st.rxMultiBuf == 0 && dp.st.rxAmsduDrop == 0);
+
+  // 2. 3-subframe A-MSDU (first=1,last=0; first=0,last=0; first=0,last=1)
+  got.clear();
+  fillRx(rx, 1, sub0, 0);
+  fillRx(rx, 2, sub1, 2);
+  fillRx(rx, 3, sub2, 0);
+  reoPush(0, s0, 1, uint32_t(sub0.size()), kDpMsduFirst);
+  reoPush(0, s0, 2, uint32_t(sub1.size()), 0);
+  reoPush(0, s0, 3, uint32_t(sub2.size()), kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 3);
+  CHECK(got.size() == 3 && got[0].bytes == sub0 && got[1].bytes == sub1 && got[2].bytes == sub2);
+  CHECK(dp.st.rxFrames == 4 && dp.st.rxAmsdu == 3 && dp.st.rxMulti == 0 && dp.st.rxMultiBuf == 0 && dp.st.rxAmsduDrop == 0);
+  CHECK(dp.st.rxBytes == single.size() + sub0.size() + sub1.size() + sub2.size());
+  CHECK(!dp.rxAmsduActive[0] && !dp.rxInContinuation[0]);
+
+  // 3. 2-subframe A-MSDU split across two dpPoll() turns
+  got.clear();
+  fillRx(rx, 4, sub0, 0);
+  reoPush(0, s0, 4, uint32_t(sub0.size()), kDpMsduFirst);
+  CHECK(dpPoll(dp, io, deliver) == 1 && got.size() == 1 && got[0].bytes == sub0 && dp.rxAmsduActive[0]);
+  fillRx(rx, 5, sub1, 0);
+  reoPush(0, s0, 5, uint32_t(sub1.size()), kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 1 && got.size() == 2 && got[1].bytes == sub1 && !dp.rxAmsduActive[0]);
+  CHECK(dp.st.rxAmsdu == 5 && dp.st.rxMulti == 0);
+
+  // 4. Genuine continuation=1 split across two polls + tainted tail + clean next MPDU
+  got.clear();
+  fillRx(rx, 6, sub0, 0);
+  reoPush(0, s0, 6, uint32_t(sub0.size()), kDpMsduFirst | kDpMsduContinuation);
+  CHECK(dpPoll(dp, io, deliver) == 1 && got.empty() && dp.rxInContinuation[0] && !dp.rxAmsduActive[0]);
+  CHECK(dp.st.rxMultiBuf == 1 && dp.st.rxAmsduDrop == 0 && dp.st.rxMulti == 1);
+  fillRx(rx, 7, sub1, 0);   // trailing buffer of sub0
+  fillRx(rx, 8, sub2, 0);   // tainted sub1 of same A-MSDU
+  fillRx(rx, 9, single, 0); // next clean MPDU
+  reoPush(0, s0, 7, uint32_t(sub1.size()), kDpMsduFirst);
+  reoPush(0, s0, 8, uint32_t(sub2.size()), kDpMsduLast);
+  reoPush(0, s0, 9, uint32_t(single.size()), kDpMsduFirst | kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 3 && got.size() == 1 && got[0].bytes == single);
+  CHECK(dp.st.rxMultiBuf == 2 && dp.st.rxAmsduDrop == 1 && dp.st.rxMulti == 3);
+  CHECK(!dp.rxInContinuation[0] && !dp.rxAmsduActive[0]);
+
+  // 5. Invalid length and non-Ethernet decap inside A-MSDU taint the trailing subframe
+  got.clear();
+  const uint32_t notEthBefore = dp.st.rxNotEthernet, tooLongBefore = dp.st.rxTooLong, dropBefore = dp.st.rxAmsduDrop;
+  // 5a: decap != kRxDecapEthernet on sub0
+  fillRx(rx, 10, sub0, 0, 0, true, kRxDecapNativeWifi);
+  fillRx(rx, 11, sub1, 0);
+  reoPush(0, s0, 10, uint32_t(sub0.size()), kDpMsduFirst);
+  reoPush(0, s0, 11, uint32_t(sub1.size()), kDpMsduLast);
+  // 5b: too-short length (< 14) on sub0
+  fillRx(rx, 12, sub0, 0);
+  put32(rx.refillVa[12] + kRxDescInfo10, 10u);
+  fillRx(rx, 13, sub1, 0);
+  reoPush(0, s0, 12, 10u, kDpMsduFirst);
+  reoPush(0, s0, 13, uint32_t(sub1.size()), kDpMsduLast);
+  // 5c: too-long length (> kRxBufferBytes - offset) on sub0
+  fillRx(rx, 14, sub0, 0);
+  put32(rx.refillVa[14] + kRxDescInfo10, kRxBufferBytes);
+  fillRx(rx, 15, sub1, 0);
+  reoPush(0, s0, 14, kRxBufferBytes, kDpMsduFirst);
+  reoPush(0, s0, 15, uint32_t(sub1.size()), kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 6 && got.empty());
+  CHECK(dp.st.rxNotEthernet == notEthBefore + 1 && dp.st.rxTooLong == tooLongBefore + 2 && dp.st.rxAmsduDrop == dropBefore + 3);
+
+  // 6. CVE-2020-24588 rejections: RFC 1042 DA, EAPOL, group-addressed, and orphan non-first subframe
+  got.clear();
+  const uint32_t cveDropBefore = dp.st.rxAmsduDrop;
+  fillRx(rx, 16, rfc1042, 0);
+  fillRx(rx, 17, sub1, 0);
+  reoPush(0, s0, 16, uint32_t(rfc1042.size()), kDpMsduFirst);
+  reoPush(0, s0, 17, uint32_t(sub1.size()), kDpMsduLast);
+  fillRx(rx, 18, eapol, 0);
+  fillRx(rx, 19, sub1, 0);
+  reoPush(0, s0, 18, uint32_t(eapol.size()), kDpMsduFirst);
+  reoPush(0, s0, 19, uint32_t(sub1.size()), kDpMsduLast);
+  fillRx(rx, 20, sub0, 0, kRxDescMcbc);
+  fillRx(rx, 21, sub1, 0);
+  reoPush(0, s0, 20, uint32_t(sub0.size()), kDpMsduFirst);
+  reoPush(0, s0, 21, uint32_t(sub1.size()), kDpMsduLast);
+  fillRx(rx, 22, sub2, 0);   // orphan last
+  reoPush(0, s0, 22, uint32_t(sub2.size()), kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 7 && got.empty());
+  CHECK(dp.st.rxAmsduDrop == cveDropBefore + 7);
+
+  // 7. WBM2SW3 release ring: allowAmsdu=false rejects A-MSDU fragment while single MSDU still delivers
+  got.clear();
+  const uint32_t relDropBefore = dp.st.rxAmsduDrop;
+  const uint32_t relDelBefore = dp.st.relDelivered;
+  auto pushRel = [&](uint32_t slot, uint32_t cookie) {
+    uint8_t *e = dp.rel3.va + slot * dp.rel3.words * 4;
+    std::memset(e, 0, dp.rel3.words * 4);
+    const uint64_t bus = rx.refillBus[cookie];
+    put32(e, uint32_t(bus));
+    put32(e + 4, (uint32_t(bus >> 32) & 0xffu) | kDpRbmSw1 << 8 | cookie << 12);
+    put32(e + 8, kDpRelSrcReo | (kDpWbmRelDescTypeRelMsdu << kDpWbmRelDescTypeShift));
+  };
+  fillRx(rx, 23, sub0, 0);
+  put32(rx.refillVa[23] + kRxDescInfo5, kRxDescFirstMsdu);   // last_msdu = 0 -> A-MSDU fragment
+  fillRx(rx, 24, single, 0);                                  // first=1, last=1 -> single MSDU
+  pushRel(0, 23);
+  pushRel(1, 24);
+  *dp.rel3.theirs = 2 * dp.rel3.words;
+  CHECK(dpPoll(dp, io, deliver) == 2 && got.size() == 1 && got[0].bytes == single);
+  CHECK(dp.st.rxAmsduDrop == relDropBefore + 1 && dp.st.relDelivered == relDelBefore + 1);
+
+  // 8. Per-ring isolation: continuation on ring 1 does not taint active A-MSDU on ring 0
+  got.clear();
+  const uint32_t multiBufBefore = dp.st.rxMultiBuf;
+  fillRx(rx, 25, sub0, 0);
+  fillRx(rx, 26, sub1, 0);
+  reoPush(0, s0, 25, uint32_t(sub0.size()), kDpMsduFirst);
+  reoPush(1, s1, 26, uint32_t(sub1.size()), kDpMsduFirst | kDpMsduContinuation);
+  CHECK(dpPoll(dp, io, deliver) == 2 && got.size() == 1 && got[0].bytes == sub0);
+  CHECK(dp.rxAmsduActive[0] && !dp.rxInContinuation[0]);
+  CHECK(!dp.rxAmsduActive[1] && dp.rxInContinuation[1] && dp.st.rxMultiBuf == multiBufBefore + 1);
+  fillRx(rx, 27, sub2, 0);
+  reoPush(0, s0, 27, uint32_t(sub2.size()), kDpMsduLast);
+  CHECK(dpPoll(dp, io, deliver) == 1 && got.size() == 2 && got[1].bytes == sub2);
+  CHECK(!dp.rxAmsduActive[0] && dp.rxInContinuation[1]);
+
+  std::free(mem);
+}
+
 int main()
 {
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
@@ -774,8 +963,15 @@ int main()
   CHECK(dpPoll(dp, io, deliver) == 7);
   CHECK(got.empty());
   CHECK(dp.st.rxNotDone == 1 && dp.st.rxErrors == 1 && dp.st.lastErrors == 1u << 31 && dp.st.rxNullData == 1);
-  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 1 && dp.st.rxLinkDesc == 1);
+  CHECK(dp.st.rxNotEthernet == 1 && dp.st.rxBadCookie == 1 && dp.st.rxMulti == 1 && dp.st.rxMultiBuf == 1 &&
+        dp.st.rxAmsdu == 0 && dp.st.rxAmsduDrop == 0 && dp.st.rxLinkDesc == 1 && dp.rxInContinuation[0]);
   CHECK(dp.st.rxRecycled == 2 + 5);
+  // trailing buffer completes the continuation chain before the ring-wrap test below
+  fillRx(rx, 13, ip, 0);
+  reoEntry(dp, 9, rx.refillBus[13], 13, 300, kDpMsduFirst);
+  *dp.reo.theirs = 10 * dp.reo.words;
+  CHECK(dpPoll(dp, io, deliver) == 1 && got.empty());
+  CHECK(dp.st.rxMulti == 2 && dp.st.rxMultiBuf == 2 && !dp.rxInContinuation[0] && dp.st.rxRecycled == 2 + 6);
   // the refill ring full: a buffer that comes back while there is no room is counted
   *refill.tail = refill.ours * refill.entryWords;       // the firmware has taken everything up to our head: all free
   CHECK(httRefillFree(rx) == refill.entries - 1);
@@ -1695,6 +1891,8 @@ int main()
     CHECK(kQ6PeekR4Specs[2].offset == 0x00942618u);
     CHECK(kQ6PeekR4Specs[3].offset == 0x00942690u);
   }
+
+  testAmsduRx();
 
   std::free(window);
   if (failures) {

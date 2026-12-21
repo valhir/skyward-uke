@@ -6799,9 +6799,10 @@ void level8Status(uint64_t now, const char *why)
        "no client %u), to en0 %u (%u dropped, link down)",
        why, (unsigned long long)(gL8.associatedAt ? now - gL8.associatedAt : 0), st.rxEntries, st.rxFrames, st.rxBytes,
        st.rxEapol, gL8.eapolToPort, gL8.eapolDropped, gL8.toEn0, gL8.en0Dropped);
-  note("level 8 %s: not delivered: not done %u, errors %u (last %#x), null data %u, multi-buffer %u, not Ethernet %u, "
-       "bad cookie %u, link descriptors %u",
-       why, st.rxNotDone, st.rxErrors, st.lastErrors, st.rxNullData, st.rxMulti, st.rxNotEthernet, st.rxBadCookie, st.rxLinkDesc);
+  note("level 8 %s: not delivered: not done %u, errors %u (last %#x), null data %u, multi-buffer %u (cont %u, amsdu-drop %u), "
+       "not Ethernet %u, bad cookie %u, link descriptors %u; amsdu delivered %u",
+       why, st.rxNotDone, st.rxErrors, st.lastErrors, st.rxNullData, st.rxMulti, st.rxMultiBuf, st.rxAmsduDrop,
+       st.rxNotEthernet, st.rxBadCookie, st.rxLinkDesc, st.rxAmsdu);
   note("level 8 %s: cookie conversion: REO converted value match/zero/mismatch %u/%u/%u, WBM receive converted %u (bad %u), "
        "transmit converted %u",
        why, st.ccReoMatch, st.ccReoZero, st.ccReoMismatch, st.relCcConverted, st.relCcBadVa, st.txCcConverted);
