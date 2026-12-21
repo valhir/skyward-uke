@@ -44,7 +44,7 @@ constexpr uint64_t kSm8635LlccBroadcastSize = 0x00022000ULL;
 // Excluded intentionally (documented in docs/S2IDLE-SM8635-AUDIT.md):
 //   - SMEM (0x81d00000, 0x200000): inside DRAM / reserved-memory carveout; never bypass deny[].
 //   - aop_cmd_db (0x81c60000, 0x20000): inside DRAM carveout; kSelRpmhRead only when declared in DT.
-//   - PDC (0x0b220000, spi_cfg conflict 0x174000f0 vs 0x164400f0) and RPMH_STATS (0x0c3f0000):
+//   - PDC (0x0b220000, spi_cfg conflict 0x174000f0 vs 0x164400f0):
 //     unverified on live SM8635 FDT; omitted to avoid faulting on provisional addresses.
 //   - PMK8550 PON/RTC/SDAM2: SPMI SID 0 peripherals (not MMIO); use kSelSpmiRead.
 constexpr uint64_t kSm8635AossQmpBase = 0x0c300000ULL;
@@ -63,6 +63,25 @@ constexpr uint64_t kSm8635TlmmWakeGpio100Base = kSm8635TlmmBase + 100ULL * kSm86
 // Exposed strictly as 32-bit read-only via kSelRpmhRead (kFlagRpmhTcs | kFlagReadOnly) and write-blocked in MMIO.
 constexpr uint64_t kSm8635AppsRscDrv2Base = 0x17a20000ULL;
 constexpr uint64_t kSm8635AppsRscDrv2Size = 0x00010000ULL;
+
+// SM8635 s2idle round-2 strictly read-only audit windows:
+//   - rpmh-stats-sram: qcom,rpmh-stats-v4 SRAM (0x0c3f0000, 0x400 bytes).
+//   - pcie0-elbi: 4 KiB DBI+ELBI page (WifiHw.h kDbi=0x60000000, kDbiBytes=0x1000;
+//     contains ELBI at 0x60000f20+0xa8, ELBI+0x04 at 0x60000f24, PORT_DEBUG0/1 at 0x60000728/0x6000072c).
+//     Safe to read ONLY while PCIe0 clocks are up (en0 enabled).
+//   - pcie0-parf: PCIe0 PARF window (board.toml qcom,pcie@1c00000, WifiHw.h kParf=0x01c00000,
+//     kParfBytes=0x3000; contains PARF+0x1b0 LTSSM [5:0], +0x24 PM_STTS, +0x230 STATUS).
+//     Safe to read ONLY while PCIe0 clocks are up (en0 enabled).
+//   - disp-rsc-drv0: DISP_RSC DRV-0 window (0x0af20000..0x0af23fff, incl. tcs-offset=0x1c00..).
+//     Safe to read ONLY while display is lit.
+constexpr uint64_t kSm8635RpmhStatsSramBase = 0x0c3f0000ULL;
+constexpr uint64_t kSm8635RpmhStatsSramSize = 0x00000400ULL;
+constexpr uint64_t kSm8635Pcie0ElbiBase = 0x60000000ULL;
+constexpr uint64_t kSm8635Pcie0ElbiSize = 0x00001000ULL;
+constexpr uint64_t kSm8635Pcie0ParfBase = 0x01c00000ULL;
+constexpr uint64_t kSm8635Pcie0ParfSize = 0x00003000ULL;
+constexpr uint64_t kSm8635DispRscDrv0Base = 0x0af20000ULL;
+constexpr uint64_t kSm8635DispRscDrv0Size = 0x00004000ULL;
 
 // SM8635 DPU 10.x read-only cursor / pipe audit windows.
 // Kept in lockstep with drivers/soc/display/PianoDpu/DpuHw.h (kMdss 0x0ae00000, kMdp 0x0ae01000)
@@ -108,6 +127,13 @@ constexpr StaticReadOnlyRange kSm8635RpmhReadOnlyRanges[] = {
     {kSm8635AppsRscDrv2Base, kSm8635AppsRscDrv2Size, "apps-rsc-drv2"},
 };
 
+constexpr StaticReadOnlyRange kSm8635S2idleReadOnlyRanges[] = {
+    {kSm8635RpmhStatsSramBase, kSm8635RpmhStatsSramSize, "rpmh-stats-sram"},
+    {kSm8635Pcie0ElbiBase, kSm8635Pcie0ElbiSize, "pcie0-elbi"},
+    {kSm8635Pcie0ParfBase, kSm8635Pcie0ParfSize, "pcie0-parf"},
+    {kSm8635DispRscDrv0Base, kSm8635DispRscDrv0Size, "disp-rsc-drv0"},
+};
+
 constexpr StaticReadOnlyRange kSm8635DpuReadOnlyRanges[] = {
     {kSm8635DpuMdssTopBase, kSm8635DpuMdssTopSize, "dpu-mdss-top"},
     {kSm8635DpuVig0Base, kSm8635DpuPipeSize, "dpu-vig0"},
@@ -140,7 +166,11 @@ inline bool isReadOnlyAuditName(const char *name)
          strncmp(name, "rsc@", 4) == 0 ||
          strncmp(name, "dpu-", 4) == 0 ||
          strncmp(name, "mdss_mdp", 8) == 0 ||
-         strncmp(name, "mdss-audit", 10) == 0;
+         strncmp(name, "mdss-audit", 10) == 0 ||
+         strncmp(name, "rpmh-stats", 10) == 0 ||
+         strncmp(name, "pcie0-elbi", 10) == 0 ||
+         strncmp(name, "pcie0-parf", 10) == 0 ||
+         strncmp(name, "disp-rsc", 8) == 0;
 }
 
 // External method selectors for MuyuDevProxyUserClient.
@@ -357,6 +387,9 @@ inline bool overlapsStaticReadOnly(uint64_t addr, uint64_t size)
     if (rangesOverlap(addr, size, r.base, r.size)) return true;
   }
   for (const auto &r : kSm8635DpuReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  for (const auto &r : kSm8635S2idleReadOnlyRanges) {
     if (rangesOverlap(addr, size, r.base, r.size)) return true;
   }
   return false;
@@ -702,6 +735,9 @@ class Policy {
     added += registerStaticAllowReadOnly(
         kSm8635DpuReadOnlyRanges,
         sizeof(kSm8635DpuReadOnlyRanges) / sizeof(kSm8635DpuReadOnlyRanges[0]));
+    added += registerStaticAllowReadOnly(
+        kSm8635S2idleReadOnlyRanges,
+        sizeof(kSm8635S2idleReadOnlyRanges) / sizeof(kSm8635S2idleReadOnlyRanges[0]));
     for (const auto &r : kSm8635RpmhReadOnlyRanges) {
       if (overlapsDeny(r.base, r.size)) continue;
       bool exists = false;
