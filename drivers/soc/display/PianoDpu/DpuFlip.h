@@ -67,8 +67,8 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 constexpr uint32_t kCursorFormatBgra = cursor::kFormatBgra;
 constexpr uint32_t kCursorUnpackBgra = cursor::kUnpackBgra;
 constexpr uint32_t kUbwcUnpackRgba = 0x03010002u;     // R=2, G=0, B=1, A=3 (Adreno TILE6_3 / UBWC4 WZYX order)
-constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // 待 SM8635 DPU 10.x 原厂目录核实
-constexpr uint32_t kLmConstAlphaFull = cursor::kConstAlphaPlaceholder;  // 待 SM8635 DPU 10.x 原厂目录核实
+constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // premul candidate; live opaque LM0/1=0x00000400u (kBlendModeVerified=false)
+constexpr uint32_t kLmConstAlphaFull = cursor::kConstAlphaPlaceholder;  // live SM8635 8-bit FG=0xff, BG=0x00 (0x00ff0000u)
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
 constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_MDP_OP_BWC_EN
 constexpr uint32_t kFetchConfigReset = 0x00000087u;   // DPU_FETCH_CONFIG_RESET_VALUE
@@ -190,8 +190,9 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     ps.originX = v.origin[0].valid ? v.origin[0].x : 0u;
     ps.originY = v.origin[0].valid ? v.origin[0].y : 0u;
     if (f.count == 1) {
-      f.cursorPlan.refFetchConfig = r.fetchConfig ? r.fetchConfig : 0x87u;
-      f.cursorPlan.refQosCtrl = r.qos;
+      // Strip UBWC4 HBB bits [20:18] so linear DMA cursor inherits 0x87 rather than VIG0's 0xc0087.
+      f.cursorPlan.refFetchConfig = r.fetchConfig ? (r.fetchConfig & ~(7u << 18)) : cursor::kDmaFetchConfig;
+      f.cursorPlan.refQosCtrl = r.qos ? r.qos : cursor::kDmaQosCtrl;
     }
     for (unsigned k = 0; k < (v.rect1 ? 2u : 1u); ++k) {
       ps.addr[k] = v.addr[k];
