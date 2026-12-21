@@ -123,8 +123,19 @@ inline unsigned computeGpuFrameDeadlineLevel(uint64_t remainingNs, uint64_t pred
     }
     const uint64_t baseMhz = curMhz ? uint64_t(curMhz) : uint64_t(kGpuMHz[floor]);
     const __uint128_t num = __uint128_t(predWorkNs) * __uint128_t(baseMhz);
-    const __uint128_t reqMhz = (num + remainingNs - 1u) / remainingNs;
-    const uint64_t clampedMhz = reqMhz >= uint64_t(kGpuMHz[top]) ? uint64_t(kGpuMHz[top]) : uint64_t(reqMhz);
+    const __uint128_t den = __uint128_t(remainingNs);
+    const uint64_t topMhz = uint64_t(kGpuMHz[top]);
+    uint64_t clampedMhz = topMhz;
+    if (num < __uint128_t(topMhz) * den) {
+        // Exact ceil(num / den) via binary search (avoids 128-bit division / ___udivti3 in kexts).
+        uint64_t lo = 0ull, hi = topMhz;
+        while (lo < hi) {
+            const uint64_t mid = lo + ((hi - lo) >> 1);
+            if (__uint128_t(mid) * den >= num) hi = mid;
+            else lo = mid + 1ull;
+        }
+        clampedMhz = lo;
+    }
     const unsigned needLvl = gpuLevelFor(clampedMhz, top);
     // Slack when required frequency is comfortably below the previous OPP step (<= 85% of current).
     if (isSlackOut && curLevel > floor && __uint128_t(predWorkNs) * 100u <= __uint128_t(remainingNs) * 85u) {

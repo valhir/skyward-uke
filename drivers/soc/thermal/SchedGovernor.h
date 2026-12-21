@@ -515,9 +515,16 @@ inline uint32_t computeDeadlineFloorKhz(uint64_t remainingWorkAbs, uint64_t rema
   if (!remainingTimeAbs) return cap;
   const uint64_t baseKhz = refKhz ? refKhz : maxKhz;
   const __uint128_t num = __uint128_t(remainingWorkAbs) * __uint128_t(baseKhz);
-  const __uint128_t rounded = (num + remainingTimeAbs - 1u) / remainingTimeAbs;
-  const uint32_t req = rounded >= maxKhz ? maxKhz : uint32_t(rounded);
-  return req > cap ? cap : req;
+  const __uint128_t den = __uint128_t(remainingTimeAbs);
+  if (num >= __uint128_t(cap) * den) return cap;
+  // Exact ceil(num / den) via binary search (avoids 128-bit division / ___udivti3 in kexts).
+  uint32_t lo = 0u, hi = cap;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1);
+    if (__uint128_t(mid) * den >= num) hi = mid;
+    else lo = mid + 1u;
+  }
+  return lo;
 }
 
 // Per-domain work-interval deadline state and lightweight CP1 telemetry counters.
