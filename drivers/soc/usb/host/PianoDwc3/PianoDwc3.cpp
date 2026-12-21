@@ -62,6 +62,8 @@ DomainOwner domain;
 bool claimed, network;
 pianoirq::Waiter activity;
 bool suspending, deviceStopping;
+uint32_t gTakeoverEpoch;
+bool gSleepCycle, gWakeForceSoftReset;
 IONotifier *sleepNotifier;
 IOService *gDeviceService;
 volatile uint32_t gNcmMode = uint32_t(pianousbhost::ncmlab::NcmMode::off);
@@ -440,33 +442,46 @@ bool takeover()
   }
   device.pending = 0;
   gadget.bind(&device, 1, uint16_t(gArgs.pid), 0, network);
-  if (!parkDevice(device, gadget)) {
-    setFail(TakeoverStep::park, "park:failed (clocked=%u gctl=%08x dctl=%08x dsts=%08x)",
-            device.clocked() ? 1u : 0u, device.clocked() ? device.rd(dwc3::GCTL) : 0u,
-            device.clocked() ? device.rd(dwc3::DCTL) : 0u, device.clocked() ? device.rd(dwc3::DSTS) : 0u);
-    return false;
-  }
-  const char *clkWhy = nullptr;
-  if (!ensureDeviceUtmiClocks(gHal, &clkWhy)) {
-    setFail(TakeoverStep::utmiClocks, "utmi-clocks:%s", clkWhy ? clkWhy : "failed");
-    return false;
-  }
-  if (gArgs.utmi) {
-    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkDis)) {
-      setFail(TakeoverStep::qsUtmi, "qs:utmi-dis (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
-      return false;
-    }
-    IODelay(100);
-    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw)) {
-      setFail(TakeoverStep::qsUtmi, "qs:utmi-sel (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
-      return false;
-    }
-    IODelay(100);
-    if (!sessionWord(kQsGeneralCfg, 0, kQsPipeUtmiClkDis)) {
-      setFail(TakeoverStep::qsUtmi, "qs:utmi-en (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+  bool parkOk = parkDevice(device, gadget);
+  bool forcedReset = false;
+  if (!parkOk) {
+    // Only during bounded wake recovery from kHoUnsafe (and never with EUD active or
+    // outside device role) allow DCTL.CSFTRST to recover a core whose DEVCTRLHLT stuck.
+    if (gWakeForceSoftReset && device.clocked() && gadget.deviceRole() && load(kEudEnable) == 0) {
+      forcedReset = true;
+      note("park unconfirmed during wake recovery; attempting bounded soft reset");
+    } else {
+      setFail(TakeoverStep::park, "park:failed (clocked=%u gctl=%08x dctl=%08x dsts=%08x)",
+              device.clocked() ? 1u : 0u, device.clocked() ? device.rd(dwc3::GCTL) : 0u,
+              device.clocked() ? device.rd(dwc3::DCTL) : 0u, device.clocked() ? device.rd(dwc3::DSTS) : 0u);
       return false;
     }
   }
+  auto setupUtmi = [&]() -> bool {
+    const char *clkWhy = nullptr;
+    if (!ensureDeviceUtmiClocks(gHal, &clkWhy)) {
+      setFail(TakeoverStep::utmiClocks, "utmi-clocks:%s", clkWhy ? clkWhy : "failed");
+      return false;
+    }
+    if (gArgs.utmi) {
+      if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkDis)) {
+        setFail(TakeoverStep::qsUtmi, "qs:utmi-dis (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+        return false;
+      }
+      IODelay(100);
+      if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw)) {
+        setFail(TakeoverStep::qsUtmi, "qs:utmi-sel (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+        return false;
+      }
+      IODelay(100);
+      if (!sessionWord(kQsGeneralCfg, 0, kQsPipeUtmiClkDis)) {
+        setFail(TakeoverStep::qsUtmi, "qs:utmi-en (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!forcedReset && !setupUtmi()) return false;
   uint32_t waited = 0;
   if (!gadget.softReset((device.rd(dwc3::GSNPSID) >> 16) != 0x5533, &waited)) {
     setFail(TakeoverStep::softReset, "softreset:failed (waited=%uus gctl=%08x dctl=%08x dsts=%08x)",
@@ -478,6 +493,7 @@ bool takeover()
     setFail(TakeoverStep::postResetWarm, "post-reset:%s", whyBuf);
     return false;
   }
+  if (forcedReset && !setupUtmi()) return false;
   if (network) {
     using namespace dwc3;
     const auto hw = device.rd(GHWPARAMS3);
@@ -556,6 +572,7 @@ void worker(void *ctx, wait_result_t)
   bool irqReportedActive = irqUsable();
   unsigned takeoverAttempts = 0;
   uint64_t nextTakeoverMs = 0;
+  uint32_t seenEpoch = 0;
   bool reportedWaitingClocks = false;
   service->setProperty("piano-usb-irq-active", irqReportedActive);
   for (;;) {
@@ -579,6 +596,12 @@ void worker(void *ctx, wait_result_t)
       service->release();
       return;
     }
+    if (seenEpoch != gTakeoverEpoch) {
+      seenEpoch = gTakeoverEpoch;
+      takeoverAttempts = 0;
+      nextTakeoverMs = 0;
+      reportedWaitingClocks = false;
+    }
     if (!suspending && lease.awake && lease.state == kHoStarting) {
       if (!device.clocked()) {
         if (!reportedWaitingClocks) {
@@ -593,7 +616,9 @@ void worker(void *ctx, wait_result_t)
           ++takeoverAttempts;
           attemptSnap = takeoverAttempts;
           if (takeover()) {
-            lease.state = kHoDevice;
+            lease.noteTakeoverOk();
+            gSleepCycle = false;
+            gWakeForceSoftReset = false;
             takeoverAttempts = 0;
             nextTakeoverMs = 0;
             reportedWaitingClocks = false;
@@ -618,7 +643,8 @@ void worker(void *ctx, wait_result_t)
               nextTakeoverMs = now + backoff;
               if (backoff < delay) delay = backoff;
             } else {
-              lease.state = kHoFailed;
+              lease.noteTakeoverFailed(gSleepCycle);
+              gWakeForceSoftReset = false;
             }
           }
         } else {
@@ -819,14 +845,42 @@ class PianoDwc3 : public IOService {
       (void)sm8750power::cancelSystemSleep("PianoDwc3", "controller on loan");
       return sm8750power::kAckNow;
     }
-    if (on) suspending = false;
+    WakeRecovery recovery = WakeRecovery::none;
+    uint32_t recoveryCount = 0;
+    uint32_t stateBefore = lease.state;
+    if (on) {
+      suspending = false;
+      recovery = lease.onWake();
+      recoveryCount = lease.wakeRecoveries;
+      if (recovery == WakeRecovery::recovered) {
+        ++gTakeoverEpoch;
+        gSleepCycle = true;
+        gWakeForceSoftReset = true;
+        gPhyFallbackTried = false;
+        strlcpy(gPhyFallbackState, "not-needed", sizeof gPhyFallbackState);
+      }
+    }
     if (!on) irqDisarm();
-    if (!on && lease.canPoll()) lease.state = parkDevice(device, gadget) ? kHoStarting : kHoUnsafe;
+    if (!on && lease.canPoll()) {
+      const bool halted = lease.onSleepPark(parkDevice(device, gadget));
+      gSleepCycle = true;
+      gWakeForceSoftReset = !halted;
+      ++gTakeoverEpoch;
+    } else if (!on && lease.state == kHoStarting) {
+      gSleepCycle = true;
+    }
     if (!on && network && lease.state != kHoReleased) pianonet::link(false, 0);
     const bool unsafe = !on && lease.state == kHoUnsafe;
     lease.awake = on;
     activity.kick();
     IOLockUnlock(deviceGate);
+    if (recovery == WakeRecovery::recovered) {
+      note("wake recovery %u/%u from %s: scheduling clean re-init",
+           recoveryCount, DeviceLease::kMaxWakeRecoveries, handoffStateName(stateBefore));
+    } else if (recovery == WakeRecovery::exhausted) {
+      note("wake recovery exhausted (%u/%u) in %s: staying idle",
+           recoveryCount, DeviceLease::kMaxWakeRecoveries, handoffStateName(stateBefore));
+    }
     if (unsafe) (void)sm8750power::cancelSystemSleep("PianoDwc3", "gadget halt unconfirmed");
     return sm8750power::kAckNow;
   }

@@ -5,15 +5,67 @@
 #include "Dwc3Regs.h"
 
 namespace pianousb {
+enum class WakeRecovery : uint8_t {
+  none,      // no recovery needed or not eligible (e.g. off, released, borrower present)
+  recovered, // moved back to kHoStarting; caller resets takeoverAttempts and runs takeover()
+  exhausted, // eligible fault state, but bounded wake recovery cap reached
+};
+
 // All transitions and polling are serialized by the device service lock.
 // The loan includes the entire controller, QSCRATCH, PHY and the pinned S1.
 struct DeviceLease {
+  static constexpr unsigned kMaxWakeRecoveries = 3;
+
   uint32_t state = kHoStarting;
   void *borrower = nullptr;
   bool awake = true;
+  bool sleepFailed = false;
+  uint32_t wakeRecoveries = 0;
 
   bool canInspect(void *token) const { return awake && token && token == borrower && state == kHoReleased; }
   bool canPoll() const { return awake && state == kHoDevice; }
+
+  // Sleep-entry transition from running device mode: clean halt -> kHoStarting,
+  // unconfirmed halt -> kHoUnsafe (eligible for bounded recovery on wake).
+  bool onSleepPark(bool halted)
+  {
+    if (!canPoll()) return false;
+    if (halted) {
+      state = kHoStarting;
+      sleepFailed = false;
+    } else {
+      state = kHoUnsafe;
+      sleepFailed = true;
+    }
+    return halted;
+  }
+
+  void noteTakeoverFailed(bool fromSleep)
+  {
+    state = kHoFailed;
+    if (fromSleep) sleepFailed = true;
+  }
+
+  void noteTakeoverOk()
+  {
+    state = kHoDevice;
+    sleepFailed = false;
+    wakeRecoveries = 0;
+  }
+
+  // Wake transition: allow bounded re-initialization back into kHoStarting -> takeover()
+  // after an unconfirmed halt (kHoUnsafe) or a sleep-transition failure (kHoFailed && sleepFailed).
+  // Never interferes with a borrower's loan or loops past kMaxWakeRecoveries.
+  WakeRecovery onWake()
+  {
+    if (borrower || state == kHoReleased || state == kHoOff) return WakeRecovery::none;
+    const bool recoverable = state == kHoUnsafe || (state == kHoFailed && sleepFailed);
+    if (!recoverable) return WakeRecovery::none;
+    if (wakeRecoveries >= kMaxWakeRecoveries) return WakeRecovery::exhausted;
+    ++wakeRecoveries;
+    state = kHoStarting;
+    return WakeRecovery::recovered;
+  }
 
   template<class Halt, class Start>
   bool request(uint32_t ask, void *token, Halt halt, Start start)
@@ -33,7 +85,8 @@ struct DeviceLease {
     if (ask != kAskReclaim || state != kHoReleased || token != borrower) return false;
     state = kHoReclaiming;
     borrower = nullptr;
-    state = start() ? kHoDevice : kHoFailed;
+    if (start()) noteTakeoverOk();
+    else state = kHoFailed;
     return true;
   }
 };
@@ -44,6 +97,7 @@ bool parkDevice(Hal &hal, Controller &controller)
   using namespace dwc3;
   if (!hal.clocked() || !controller.deviceRole()) return false;
   hal.wr(GEVNTSIZ, hal.rd(GEVNTSIZ) | GEVNTSIZ_INTMASK);
+  hal.barrier();
   if (!controller.halt(100) || !hal.clocked() || !controller.deviceRole()) return false;
   hal.barrier();
   return (hal.rd(GEVNTSIZ) & GEVNTSIZ_INTMASK) && !(hal.rd(DCTL) & DCTL_RUN_STOP) &&
