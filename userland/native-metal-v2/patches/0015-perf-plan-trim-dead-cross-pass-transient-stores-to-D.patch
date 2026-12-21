@@ -17,11 +17,11 @@ Adds opt_nm3_trim_dead_transient_stores unit tests covering positive
 color/depth trims and negative external/load/blit guards.
 Does not alter air-to-nir compiler output (no shader cache bump needed).
 ---
- rust/metal-plan/src/batch_builder.rs | 633 +++++++++++++++++++++++++++
- 1 file changed, 633 insertions(+)
+ rust/metal-plan/src/batch_builder.rs | 708 +++++++++++++++++++++++++++
+ 1 file changed, 708 insertions(+)
 
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index d5a796c..4c5ac03 100644
+index d5a796c..bb734f1 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
 @@ -4432,6 +4432,18 @@ impl CommandPlan {
@@ -43,7 +43,7 @@ index d5a796c..4c5ac03 100644
          let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
              if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                  if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
-@@ -10853,6 +10865,409 @@ fn pass_separate_stencil_for(
+@@ -10853,6 +10865,421 @@ fn pass_separate_stencil_for(
          .map(|&(_, att)| att)
  }
  
@@ -236,6 +236,9 @@ index d5a796c..4c5ac03 100644
 +                        break;
 +                    }
 +                    let p2_body = &ops[(scan + 1)..end2];
++                    if pass_has_sync_or_non_render_op(p2_body) {
++                        break;
++                    }
 +                    let d2 = &arenas.pass_descs[d2_idx as usize];
 +                    let full_cover = |c: &StoreCand| -> bool {
 +                        d2.render_width >= c.w && d2.render_height >= c.h
@@ -289,6 +292,7 @@ index d5a796c..4c5ac03 100644
 +                            StoreSlot::Color(_) => {
 +                                let mut matched_role = false;
 +                                let mut aliased_other = false;
++                                let mut can_drop_slot = true;
 +                                for a2 in &d2.color_attachments {
 +                                    if a2.texture.id == 0 {
 +                                        continue;
@@ -299,13 +303,12 @@ index d5a796c..4c5ac03 100644
 +                                    }
 +                                    if tid == c.tok_id && full_cover(c) {
 +                                        matched_role = true;
-+                                        let can_drop = a2.load_action == LoadAction::Clear
++                                        let slot_drop = a2.load_action == LoadAction::Clear
 +                                            || (a2.load_action == LoadAction::DontCare
 +                                                && !touches_this);
-+                                        if can_drop {
-+                                            resolved_now.push(c.slot);
++                                        if !slot_drop {
++                                            can_drop_slot = false;
 +                                        }
-+                                        c.live = true;
 +                                    } else {
 +                                        aliased_other = true;
 +                                    }
@@ -316,7 +319,10 @@ index d5a796c..4c5ac03 100644
 +                                        aliased_other = true;
 +                                    }
 +                                }
-+                                if (!matched_role && touches_this) || aliased_other {
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
 +                                    c.live = true;
 +                                }
 +                            }
@@ -328,24 +334,27 @@ index d5a796c..4c5ac03 100644
 +                                    }
 +                                });
 +                                let mut matched_role = false;
++                                let mut can_drop_slot = true;
 +                                if let Some(ds2) = d2.depth_stencil_attachment {
 +                                    let (tid, va, end) = tok_info(ds2.texture);
 +                                    if overlaps(c, tid, va, end) {
 +                                        if tid == c.tok_id && full_cover(c) {
 +                                            matched_role = true;
-+                                            let can_drop = ds2.load_action == LoadAction::Clear
++                                            let slot_drop = ds2.load_action == LoadAction::Clear
 +                                                || (ds2.load_action == LoadAction::DontCare
 +                                                    && !touches_this);
-+                                            if can_drop {
-+                                                resolved_now.push(c.slot);
++                                            if !slot_drop {
++                                                can_drop_slot = false;
 +                                            }
-+                                            c.live = true;
 +                                        } else {
 +                                            aliased_other = true;
 +                                        }
 +                                    }
 +                                }
-+                                if (!matched_role && touches_this) || aliased_other {
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
 +                                    c.live = true;
 +                                }
 +                            }
@@ -357,6 +366,7 @@ index d5a796c..4c5ac03 100644
 +                                    }
 +                                });
 +                                let mut matched_role = false;
++                                let mut can_drop_slot = true;
 +                                if let Some(ds2) = d2.depth_stencil_attachment {
 +                                    let (tid, va, end) = tok_info(ds2.texture);
 +                                    if overlaps(c, tid, va, end) {
@@ -372,19 +382,21 @@ index d5a796c..4c5ac03 100644
 +                                        };
 +                                        if tid == c.tok_id && full_cover(c) {
 +                                            matched_role = true;
-+                                            let can_drop = s_load2 == LoadAction::Clear as u32
++                                            let slot_drop = s_load2 == LoadAction::Clear as u32
 +                                                || (s_load2 == LoadAction::DontCare as u32
 +                                                    && !touches_this);
-+                                            if can_drop {
-+                                                resolved_now.push(c.slot);
++                                            if !slot_drop {
++                                                can_drop_slot = false;
 +                                            }
-+                                            c.live = true;
 +                                        } else {
 +                                            aliased_other = true;
 +                                        }
 +                                    }
 +                                }
-+                                if (!matched_role && touches_this) || aliased_other {
++                                if matched_role && !aliased_other && can_drop_slot {
++                                    resolved_now.push(c.slot);
++                                    c.live = true;
++                                } else if matched_role || aliased_other || touches_this {
 +                                    c.live = true;
 +                                }
 +                            }
@@ -453,7 +465,7 @@ index d5a796c..4c5ac03 100644
  #[allow(clippy::too_many_arguments)]
  fn fuse_legal_intra_cb_gmem_passes(
      ops: &mut Vec<PlannedOp>,
-@@ -13114,4 +13529,222 @@ mod occlusion_query_tests {
+@@ -13114,4 +13541,285 @@ mod occlusion_query_tests {
              .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
          assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
      }
@@ -669,6 +681,69 @@ index d5a796c..4c5ac03 100644
 +                true,
 +            )
 +            .unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 5. Duplicate/conflicting d2 color attachments (slot 0 Clear, slot 1 Load of same token)
++        //    MUST keep P1 Store intact instead of eagerly trimming on slot 0.
++        {
++            let mut p = CommandPlan::new(914, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            let rp_dup = RenderPassDescriptor {
++                color_attachments: vec![
++                    RenderPassAttachment {
++                        texture: t_priv,
++                        resolve_texture: None,
++                        load_action: LoadAction::Clear,
++                        store_action: StoreAction::Store,
++                        clear_value: [0; 4],
++                    },
++                    RenderPassAttachment {
++                        texture: t_priv,
++                        resolve_texture: None,
++                        load_action: LoadAction::Load,
++                        store_action: StoreAction::Store,
++                        clear_value: [0; 4],
++                    },
++                ],
++                depth_stencil_attachment: None,
++                render_width: 128,
++                render_height: 128,
++                sample_count: 1,
++                render_mode: RenderMode::Sysmem,
++                stencil_clear_value: 0,
++                stencil_flags: 0,
++            };
++            p.begin_render_pass_with_desc(rp_dup, true).unwrap();
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 6. Sync / non-render op inside P2 body breaks trimming window so P1 keeps Store.
++        {
++            let mut p = CommandPlan::new(915, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.explicit_barrier(true, true);
 +            p.end_render_pass().unwrap();
 +            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
 +            let bps = begin_payloads(&f.batch_bytes);

@@ -18,11 +18,11 @@ Reduce steady-state ObjC++ / C++ heap allocation in hot encoding paths:
 
 Does not alter air-to-nir compiler output (no shader cache bump needed).
 ---
- .../NativeAdrenoMetalV2.mm                    | 205 ++++++++++++++++--
- 1 file changed, 191 insertions(+), 14 deletions(-)
+ .../NativeAdrenoMetalV2.mm                    | 204 ++++++++++++++++--
+ 1 file changed, 191 insertions(+), 13 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d0cc82e..0942d3f 100644
+index d0cc82e..a5ec95f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 @@ -3394,6 +3394,9 @@ @implementation NMV2ShadowSyncEntry
@@ -62,24 +62,22 @@ index d0cc82e..0942d3f 100644
      [self _purgeTransientBoPool];
      [self _purgeSmallBufferSlabsForFault:NO];
      [self _purgeOwnedBoPoolForFault:NO];
-@@ -8886,7 +8902,16 @@ - (void)_maybeTrimOnKernelPressure {
+@@ -8886,6 +8902,15 @@ - (void)_maybeTrimOnKernelPressure {
      }
      uint32_t underPressure = 0u;
      if (nm_v2_device_trim_on_pressure(_dev, &underPressure) == NM_V2_OK && underPressure != 0u) {
--        [self _purgeTransientBoPool];
 +        // OPT-NM7: Free pooled NMV2RenderSlotTable structs and release pooled arrays on pressure/teardown.
-+    {
-+        std::vector<NMV2RenderSlotTable *> tables;
-+        os_unfair_lock_lock(&_cbObjPoolLock);
-+        tables.swap(_renderSlotTablePool);
-+        _retainedObjectsPool = nil;
-+        os_unfair_lock_unlock(&_cbObjPoolLock);
-+        nm_v2_free_render_slot_tables(tables);
-+    }
-+    [self _purgeTransientBoPool];
++        {
++            std::vector<NMV2RenderSlotTable *> tables;
++            os_unfair_lock_lock(&_cbObjPoolLock);
++            tables.swap(_renderSlotTablePool);
++            _retainedObjectsPool = nil;
++            os_unfair_lock_unlock(&_cbObjPoolLock);
++            nm_v2_free_render_slot_tables(tables);
++        }
+         [self _purgeTransientBoPool];
          [self _purgeSmallBufferSlabsForFault:NO];
          [self _purgeOwnedBoPoolForFault:NO];
-         if (_ioSurfaceMaintQueue) {
 @@ -9620,6 +9645,15 @@ - (void)dealloc {
          _wavePvtMemBOs[i] = nil;
          _fiberPvtMemBOs[i] = nil;
@@ -199,7 +197,7 @@ index d0cc82e..0942d3f 100644
      }
      if (_renderSlotTable) {
 -        delete _renderSlotTable;
-+        NMV2DeviceState *poolSt = nm_v2_state(_device);
++        NMV2DeviceState *poolSt = _deviceState ?: nm_v2_state(_device);
 +        static constexpr size_t kMaxRenderSlotTablePool = 8u;
 +        if (poolSt) {
 +            if (_renderSlotTable->scratchPhysAcc.capacity() > 256u) {
@@ -221,7 +219,7 @@ index d0cc82e..0942d3f 100644
          _renderSlotTable = nullptr;
      }
 +    if (_retainedObjects) {
-+        NMV2DeviceState *poolSt = nm_v2_state(_device);
++        NMV2DeviceState *poolSt = _deviceState ?: nm_v2_state(_device);
 +        static constexpr NSUInteger kMaxRetainedPool = 16u;
 +        static constexpr NSUInteger kMaxRetainedRecycleCount = 1024u;
 +        const BOOL canPool = (poolSt != nil && _retainedObjects.count <= kMaxRetainedRecycleCount);
@@ -347,7 +345,15 @@ index d0cc82e..0942d3f 100644
      } else if ([resource isKindOfClass:[NMV2Texture class]]) {
          NMV2Texture *t = (NMV2Texture *)resource;
          const int32_t rc = nm_v2_batch_use_resource(
-@@ -33709,9 +33870,25 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -33700,6 +33861,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+             NMV2_LOCK(_cmdBuf) {
+                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource texture failed");
+             }
++            return;
+         }
+         if (t->_plane1Res.token_id != 0) {
+             const int32_t p1rc = nm_v2_batch_use_resource(
+@@ -33709,9 +33871,25 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
                  NMV2_LOCK(_cmdBuf) {
                      if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute useResource YCbCr plane1 failed");
                  }
@@ -373,7 +379,7 @@ index d0cc82e..0942d3f 100644
  }
  - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources
                 count:(NSUInteger)count
-@@ -37871,7 +38048,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
+@@ -37871,7 +38049,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
      const uint32_t isWrite = (isWriteBool ? 1u : 0u) | stageFlags;
      const uintptr_t rPtr = (uintptr_t)(__bridge const void *)resource;
      const uint32_t reqBit = (isWriteBool ? 3u : 1u) | (hasVsStage ? 4u : 0u) | (hasFsStage ? 8u : 0u); // Write subsumes read
