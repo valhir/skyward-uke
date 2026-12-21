@@ -279,6 +279,8 @@ inline constexpr bool gicdTyperHasMbis(uint32_t typer) { return (typer & kGicdTy
 
 inline constexpr uint32_t mbiIntidForVector(uint32_t vec) { return kMsiMbiIntidBase + (vec & 0x1fu); }
 
+// Active data-phase MBI vector mask. Vector 0 (BHI) is intentionally excluded because mhiBegin()
+// uses vector 0 only during the synchronously polled level-4 boot phase, never for data-phase IRQs.
 inline constexpr uint32_t mbiActiveVecMask(bool dpFull23)
 {
   uint32_t mask = (1u << 1u) | (1u << 2u) |                                // MHI ER[0/1]
@@ -479,24 +481,49 @@ inline void msiIrqClearWake(volatile uint32_t *wakeFlag)
   if (wakeFlag) __atomic_store_n(wakeFlag, 0u, __ATOMIC_RELEASE);
 }
 
-// Computes waitForTx() sleep duration (us) when DesignWare iMSI is active:
+// Idle safety watchdog bounds when native GICv3 MBI (mode 2) and DP SRNG MSIs are live.
+constexpr uint32_t kMsiMbiWatchdogMinMs = 100u;
+constexpr uint32_t kMsiMbiWatchdogDefaultMs = 250u;
+constexpr uint32_t kMsiMbiWatchdogMaxMs = 1000u;
+
+inline constexpr uint32_t clampMsiMbiWatchdogMs(uint32_t raw)
+{
+  if (raw < kMsiMbiWatchdogMinMs) return kMsiMbiWatchdogMinMs;
+  if (raw > kMsiMbiWatchdogMaxMs) return kMsiMbiWatchdogMaxMs;
+  return raw;
+}
+
+// Relaxing the idle safety watchdog requires live IRQ delivery AND armed DP RX/TX SRNG MSIs;
+// CE-only MSI must not relax waitForTx()'s watchdog.
+inline constexpr bool dpMsiWatchdogActive(bool irqActive, bool dpMsiEnabled)
+{
+  return irqActive && dpMsiEnabled;
+}
+
+// Computes waitForTx() sleep duration (us) when MSI IRQ delivery is active:
 // when idle backoff is allowed and we are outside the active traffic window, sleeps up to idlePollMaxMs
-// as a safety watchdog (leaving caller to clamp to bgScan timeout); otherwise preserves fallbackSleepUs.
+// (capped at maxWatchdogMs: 100 ms legacy, up to 1000 ms for verified live GICv3 MBI) as a safety watchdog;
+// otherwise preserves fallbackSleepUs.
 inline uint32_t msiIrqEffectiveSleepUs(bool irqActive, bool active, bool allowBackoff, uint32_t idlePollMaxMs,
-                                       uint32_t fallbackSleepUs)
+                                       uint32_t fallbackSleepUs, uint32_t maxWatchdogMs = 100u)
 {
   if (!irqActive || active || !allowBackoff) return fallbackSleepUs;
-  const uint32_t watchdogMs = idlePollMaxMs < 2u ? 2u : (idlePollMaxMs > 100u ? 100u : idlePollMaxMs);
+  const uint32_t capMs = maxWatchdogMs < 2u ? 2u : (maxWatchdogMs > kMsiMbiWatchdogMaxMs ? kMsiMbiWatchdogMaxMs : maxWatchdogMs);
+  const uint32_t watchdogMs = idlePollMaxMs < 2u ? 2u : (idlePollMaxMs > capMs ? capMs : idlePollMaxMs);
   return watchdogMs * 1000u;
 }
 
 // When data-path SRNG MSIs are live (dpMsiActive=true) and not scanning in background, allow the idle
-// safety watchdog to back off to dpMsiMaxMs (100 ms -> 10 Hz) instead of the polled 16 ms default.
+// safety watchdog to back off to dpMsiMaxMs (100 ms -> 10 Hz for legacy SPI 140/141) or clamped mbiWatchdogMs
+// (default 250 ms -> 4 Hz, range [100, 1000] ms) when native GICv3 MBI (mode 2) is active.
 inline constexpr uint32_t msiIrqIdleWatchdogMs(bool dpMsiActive, bool bgScanInFlight, uint32_t bgScanCapMs,
-                                               uint32_t maxIdleMs, uint32_t dpMsiMaxMs)
+                                               uint32_t maxIdleMs, uint32_t dpMsiMaxMs,
+                                               bool mbiActive = false,
+                                               uint32_t mbiWatchdogMs = kMsiMbiWatchdogDefaultMs)
 {
   if (!dpMsiActive) return maxIdleMs;
-  const uint32_t target = bgScanInFlight ? bgScanCapMs : dpMsiMaxMs;
+  const uint32_t idleTarget = mbiActive ? clampMsiMbiWatchdogMs(mbiWatchdogMs) : dpMsiMaxMs;
+  const uint32_t target = bgScanInFlight ? bgScanCapMs : idleTarget;
   return target > maxIdleMs ? target : maxIdleMs;
 }
 
