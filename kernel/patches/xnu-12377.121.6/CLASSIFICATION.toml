@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 93
+local = 94
 platform = 3
 
 [categories]
@@ -976,5 +976,11 @@ classification = "sm8635_cliffs"
 summary = "[PATCH] arm64: export raw per-core per-state cpuidle residency ns counters"
 risk = "只读 sysctl machdep.piano_cpuidle_raw，读取已有 piano_idle[cpu] 计数器并按 CNTFRQ_EL0 防溢出换算 ns；零轮询、零热路径开销，待内核构建与实机 CP1 验证"
 duplicate_check = "未发现与本索引中其他条目重复"
+
+[patches."local/gpucache-system-shader-cache-view.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: mount runtime system shader cache view read-only at /Library/GPUBundles"
+risk = "适配自 UniXNU gpucache-system-shader-cache-view.patch；创建 /private/var/tmp/NativeAdrenoMetal.cache（VNODE_LOOKUP_NOFOLLOW 校验 VDIR，每启动重置 uid 88 / gid 0 / 0755）并以 bindfs MNT_RDONLY|MNT_NOEXEC|MNT_NOSUID|MNT_NODEV 挂载至 /Library/GPUBundles/NativeAdrenoMetal.cache（零 Sandbox MAC 钩子，不恢复 7bd1199 撤回的 exec mmap 放行）；Plan B 只读 /Library/GPUBundles 下若无空挂载点则记录 0x300+EROFS 不 panic；可用 gpu-prime-system=0 关闭；待内核构建与实机验证"
+duplicate_check = "改编自 UniXNU profiles/os/macos-27.3-26C5035r/patches/xnu-12377/gpucache-system-shader-cache-view.patch，未发现与本索引中其他条目重复"
 
 
