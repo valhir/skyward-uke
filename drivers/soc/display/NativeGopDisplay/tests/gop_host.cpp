@@ -2162,6 +2162,88 @@ static void testVsyncPacing()
     CHECK((b & 0xffffu) == 0x02d1u && (b >> 16) == 0u);
     const uint32_t c = packSwapWaitC(12345u, 0x80000003u);
     CHECK((c & 0x00ffffffu) == 12345u && ((c >> 24) & 0x7fu) == 3u && (c & 0x80000000u) != 0);
+
+    // vblSourceName formatting for telemetry sysctl.
+    CHECK(std::string(vblSourceName(VblSource::Stopped)) == "stopped");
+    CHECK(std::string(vblSourceName(VblSource::HardwareVsync)) == "hw");
+    CHECK(std::string(vblSourceName(VblSource::SoftwareTimer)) == "sw");
+
+    // resolveIdleStop preserves defaults when unset (-1) and honors explicit runtime overrides (0/1).
+    CHECK(resolveIdleStop(true, false, -1) == true);
+    CHECK(resolveIdleStop(false, true, -1) == true);
+    CHECK(resolveIdleStop(false, false, -1) == false);
+    CHECK(resolveIdleStop(true, true, 0) == false);
+    CHECK(resolveIdleStop(false, false, 1) == true);
+
+    // VblZeroClientGate disabled (default 0) passes rawVsyncClients straight through unchanged.
+    VblZeroClientGate gate;
+    for (int i = 0; i < 20; ++i) {
+        CHECK(gate.evaluate(false, true, false) == true);
+        CHECK(gate.graceLeft == 0);
+    }
+    CHECK(gate.evaluate(false, false, false) == false);
+
+    // vsyncClients == 0 stops immediately on idle without waiting for grace (both HW and SW paths).
+    gate.reset();
+    bool eff = gate.evaluate(true, false, false);
+    CHECK(!eff && gate.graceLeft == 0);
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, eff, eff, false);
+    CHECK(d.source == VblSource::Stopped && d.idleStopped && !d.armSoftTimer && !d.keepHwVsync);
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, eff, eff, false);
+    CHECK(d.source == VblSource::Stopped && d.idleStopped && !d.armSoftTimer);
+
+    // Persistent kVsyncClients with zeroClient=1 keeps running through grace frames, then stops cleanly.
+    gate.reset();
+    CHECK(gate.evaluate(true, true, true) == true);
+    CHECK(gate.graceLeft == kVblZeroClientGraceFrames);
+    for (uint32_t i = 0; i < kVblZeroClientGraceFrames; ++i) {
+        eff = gate.evaluate(true, true, false);
+        CHECK(eff == true);
+        d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, eff, eff, false);
+        CHECK(d.source == VblSource::HardwareVsync && d.keepHwVsync && !d.idleStopped);
+    }
+    eff = gate.evaluate(true, true, false);
+    CHECK(eff == false && gate.graceLeft == 0);
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, eff, eff, false);
+    CHECK(d.source == VblSource::Stopped && d.idleStopped && !d.armSoftTimer && !d.keepHwVsync);
+
+    // Wake-on-swap immediately restores VBL (no stale idle stop).
+    eff = gate.evaluate(true, true, true);
+    CHECK(eff == true && gate.graceLeft == kVblZeroClientGraceFrames);
+    d = chooseVblSource(true, false, false, true, true, true, 0, false, false, true, true, eff, false);
+    CHECK(d.source == VblSource::HardwareVsync && !d.idleStopped);
+
+    // Continuous 120/60/30/24 Hz streams (gaps of 1/2/4/5 ticks at 120 Hz) never hit idle stop.
+    for (const uint32_t gapTicks : {1u, 2u, 4u, 5u}) {
+        gate.reset();
+        for (int frame = 0; frame < 60; ++frame) {
+            CHECK(gate.evaluate(true, true, true) == true);
+            for (uint32_t idle = 1; idle < gapTicks; ++idle) {
+                eff = gate.evaluate(true, true, false);
+                CHECK(eff == true);
+                d = chooseVblSource(true, false, false, true, true, true, 0, false, false, false, eff, eff, false);
+                CHECK(d.source == VblSource::HardwareVsync && !d.idleStopped);
+            }
+        }
+    }
+
+    // HW vsync fallback: dropping hwIrqLive switches cleanly to SoftwareTimer while active, and stops when idle.
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, true, true, false);
+    CHECK(d.source == VblSource::SoftwareTimer && d.armSoftTimer && !d.idleStopped);
+    d = chooseVblSource(false, false, false, true, true, true, 0, false, false, false, false, false, false);
+    CHECK(d.source == VblSource::Stopped && !d.armSoftTimer && d.idleStopped);
+
+    // 120 Hz stream after idle: wake-on-swap + evaluatePresent never locks to 60 Hz (EscapeLatchup guard).
+    uint64_t due = 0;
+    const uint64_t grid = P;
+    for (uint64_t f = 0; f < 120; ++f) {
+        const uint64_t now = 10000000ull + f * grid + 2000ull;
+        due = nextDeadline(due, now, grid);
+        CHECK(due > now && due - now <= grid);
+    }
+    const PresentQuery pq{10000000ull, 10000000ull, 10000000ull - P / 2, P, 120 * P, 10000000ull - P, true};
+    const uint64_t latchedLate = 10000000ull + P / 2 + (P * 7) / 8;
+    CHECK(presentReady(evaluatePresent(latchedLate, pq)));
 }
 
 static void testPeriodTracker()

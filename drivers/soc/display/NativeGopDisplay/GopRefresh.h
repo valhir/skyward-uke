@@ -56,6 +56,60 @@ constexpr uint64_t nextDeadline(uint64_t due, uint64_t now, uint64_t period)
 
 enum class VblSource : uint8_t { Stopped = 0, HardwareVsync = 1, SoftwareTimer = 2 };
 
+constexpr const char *vblSourceName(VblSource s)
+{
+    switch (s) {
+    case VblSource::HardwareVsync:
+        return "hw";
+    case VblSource::SoftwareTimer:
+        return "sw";
+    case VblSource::Stopped:
+    default:
+        return "stopped";
+    }
+}
+
+// Runtime override resolution for idle-stop (machdep.native_gop_display_vbl_idle_stop):
+//   -1 (unset): preserve existing default (flipMode || bootVblIdleStop)
+//    0: forced off (always-on VBL while display is lit, for live A/B)
+//    1: forced on (idle-stop enabled, for live A/B)
+constexpr bool resolveIdleStop(bool flipMode, bool bootVblIdleStop, int32_t runtimeOverride)
+{
+    if (runtimeOverride == 0)
+        return false;
+    if (runtimeOverride == 1)
+        return true;
+    return flipMode || bootVblIdleStop;
+}
+
+// Grace window (in VBL ticks) before native-gop-display-vbl-zero-client=1 stops treating a
+// persistent kVsyncClients listener as active work. 8 ticks at 120 Hz (~66.7 ms) exceeds the
+// inter-frame gap of 120/60/30/24 fps streams (1/2/4/5 ticks), while stopping shortly after true idle.
+constexpr uint32_t kVblZeroClientGraceFrames = 8;
+
+struct VblZeroClientGate {
+    uint32_t graceLeft = 0;
+
+    constexpr void reset() { graceLeft = 0; }
+
+    constexpr bool evaluate(bool zeroClientEnabled, bool rawVsyncClients, bool hasSwapWork)
+    {
+        if (!zeroClientEnabled) {
+            graceLeft = 0;
+            return rawVsyncClients;
+        }
+        if (hasSwapWork) {
+            graceLeft = kVblZeroClientGraceFrames;
+            return rawVsyncClients;
+        }
+        if (graceLeft > 0) {
+            --graceLeft;
+            return rawVsyncClients;
+        }
+        return false;
+    }
+};
+
 struct VblDecision {
     VblSource source = VblSource::Stopped;
     bool armSoftTimer = false;
