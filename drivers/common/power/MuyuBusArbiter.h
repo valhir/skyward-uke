@@ -126,7 +126,14 @@ struct muyu_bus_arbiter {
 	struct muyu_bus_decision last_decision;
 };
 
-#define MUYU_BUS_ARBITER_INIT { 0u, 0u, { { 0u, 0u, false, false } }, { 0u } }
+#define MUYU_BUS_VOTE_INIT { 0u, 0u, false, false }
+#define MUYU_BUS_DECISION_INIT \
+	{ 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }
+#define MUYU_BUS_ARBITER_INIT \
+	{ 0u, 0u, \
+	  { MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT, \
+	    MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT, MUYU_BUS_VOTE_INIT }, \
+	  MUYU_BUS_DECISION_INIT }
 
 /* Internal lightweight spinlock (matching MuyuTimerRegistry.h). */
 static inline void
