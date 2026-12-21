@@ -43,6 +43,17 @@ BUILTIN_PROFILES = {"Performance", "Balanced", "Battery"}
 MAX_BOOT_ARGS_BYTES = 4095
 MAX_PLIST_BYTES = 256 * 1024
 MAX_PATTERN_BYTES = 64
+MAX_NVRAM_KEY_LEN = 128
+MAX_NVRAM_VAL_LEN = 512
+MAX_NVRAM_ADD = 48
+MAX_NVRAM_DELETE = 32
+MAX_BLOCKS = 32
+MAX_PATCHES = 32
+MAX_PROFILES = 8
+MAX_PROFILE_ARGS = 512
+MAX_PROFILE_DESC = 96
+UINT32_MAX = 0xFFFFFFFF
+UINT64_MAX = 0xFFFFFFFFFFFFFFFF
 
 
 def _is_int(v: object) -> bool:
@@ -110,6 +121,7 @@ def validate_data(data: object) -> list[str]:
                 if not isinstance(nv_add, dict):
                     errors.append("NVRAM.Add: expected dict")
                 else:
+                    nv_add_count = 0
                     for guid, entries in nv_add.items():
                         if not isinstance(guid, str) or not GUID_RE.fullmatch(guid):
                             errors.append(f"NVRAM.Add: invalid GUID key {guid!r}")
@@ -120,6 +132,8 @@ def validate_data(data: object) -> list[str]:
                         for k, v in entries.items():
                             if not isinstance(k, str) or not k or "=" in k:
                                 errors.append(f"NVRAM.Add.{guid}: invalid variable name {k!r}")
+                            elif len(f"{guid}:{k}") >= MAX_NVRAM_KEY_LEN:
+                                errors.append(f"NVRAM.Add.{guid}.{k}: full GUID:key exceeds {MAX_NVRAM_KEY_LEN - 1} bytes")
                             if not isinstance(v, (str, bytes, bool)) and not _is_int(v):
                                 errors.append(f"NVRAM.Add.{guid}.{k}: unsupported type {type(v).__name__}")
                             if k == "boot-args":
@@ -127,17 +141,35 @@ def validate_data(data: object) -> list[str]:
                                     errors.append(f"NVRAM.Add.{guid}.boot-args: expected string")
                                 else:
                                     _check_boot_args_str(f"NVRAM.Add.{guid}.boot-args", v, errors)
+                            else:
+                                nv_add_count += 1
+                                if isinstance(v, str) and len(v.encode("utf-8")) >= MAX_NVRAM_VAL_LEN:
+                                    errors.append(f"NVRAM.Add.{guid}.{k}: string exceeds {MAX_NVRAM_VAL_LEN - 1} bytes")
+                                elif isinstance(v, bytes) and len(v) > MAX_NVRAM_VAL_LEN:
+                                    errors.append(f"NVRAM.Add.{guid}.{k}: data exceeds {MAX_NVRAM_VAL_LEN} bytes")
+                                elif _is_int(v) and not (0 <= v <= UINT64_MAX):
+                                    errors.append(f"NVRAM.Add.{guid}.{k}: integer out of range (0..UINT64_MAX)")
+                    if nv_add_count > MAX_NVRAM_ADD:
+                        errors.append(f"NVRAM.Add: exceeds maximum {MAX_NVRAM_ADD} variables ({nv_add_count})")
             nv_del = nvram.get("Delete")
             if nv_del is not None:
                 if not isinstance(nv_del, dict):
                     errors.append("NVRAM.Delete: expected dict")
                 else:
+                    nv_del_count = 0
                     for guid, entries in nv_del.items():
                         if not isinstance(guid, str) or not GUID_RE.fullmatch(guid):
                             errors.append(f"NVRAM.Delete: invalid GUID key {guid!r}")
                             continue
                         if not isinstance(entries, list) or not all(isinstance(x, str) and x for x in entries):
                             errors.append(f"NVRAM.Delete.{guid}: expected array of non-empty strings")
+                        else:
+                            for x in entries:
+                                nv_del_count += 1
+                                if len(f"{guid}:{x}") >= MAX_NVRAM_KEY_LEN:
+                                    errors.append(f"NVRAM.Delete.{guid}.{x}: full GUID:key exceeds {MAX_NVRAM_KEY_LEN - 1} bytes")
+                    if nv_del_count > MAX_NVRAM_DELETE:
+                        errors.append(f"NVRAM.Delete: exceeds maximum {MAX_NVRAM_DELETE} entries ({nv_del_count})")
 
     # Kernel
     kernel = data.get("Kernel")
@@ -151,6 +183,8 @@ def validate_data(data: object) -> list[str]:
                 if not isinstance(blocks, list):
                     errors.append("Kernel.Block: expected array")
                 else:
+                    if len(blocks) > MAX_BLOCKS:
+                        errors.append(f"Kernel.Block: exceeds maximum {MAX_BLOCKS} entries ({len(blocks)})")
                     for idx, b in enumerate(blocks):
                         lbl = f"Kernel.Block[{idx}]"
                         if not isinstance(b, dict):
@@ -178,6 +212,8 @@ def validate_data(data: object) -> list[str]:
                 if not isinstance(patches, list):
                     errors.append("Kernel.Patch: expected array")
                 else:
+                    if len(patches) > MAX_PATCHES:
+                        errors.append(f"Kernel.Patch: exceeds maximum {MAX_PATCHES} entries ({len(patches)})")
                     for idx, p in enumerate(patches):
                         lbl = f"Kernel.Patch[{idx}]"
                         if not isinstance(p, dict):
@@ -198,8 +234,8 @@ def validate_data(data: object) -> list[str]:
                             if fld in p:
                                 _check_kernel_ver(f"{lbl}.{fld}", p[fld], errors)
                         for fld in ("Count", "Limit", "Skip"):
-                            if fld in p and (not _is_int(p[fld]) or p[fld] < 0):
-                                errors.append(f"{lbl}.{fld}: expected non-negative integer")
+                            if fld in p and (not _is_int(p[fld]) or not (0 <= p[fld] <= UINT32_MAX)):
+                                errors.append(f"{lbl}.{fld}: expected integer in 0..UINT32_MAX")
                         for fld in ("Find", "Replace", "Mask", "ReplaceMask"):
                             if fld in p and not isinstance(p[fld], bytes):
                                 errors.append(f"{lbl}.{fld}: expected data")
@@ -232,6 +268,8 @@ def validate_data(data: object) -> list[str]:
                 if not isinstance(profiles, dict):
                     errors.append("Misc.Profiles: expected dict")
                 else:
+                    if len(profiles) > MAX_PROFILES:
+                        errors.append(f"Misc.Profiles: exceeds maximum {MAX_PROFILES} profiles ({len(profiles)})")
                     for pname, pval in profiles.items():
                         plbl = f"Misc.Profiles.{pname}"
                         if not isinstance(pname, str) or not pname:
@@ -246,9 +284,14 @@ def validate_data(data: object) -> list[str]:
                             if not isinstance(pval["BootArgs"], str):
                                 errors.append(f"{plbl}.BootArgs: expected string")
                             else:
+                                if len(pval["BootArgs"].encode("ascii", "replace")) >= MAX_PROFILE_ARGS:
+                                    errors.append(f"{plbl}.BootArgs: exceeds {MAX_PROFILE_ARGS - 1} bytes")
                                 _check_boot_args_str(f"{plbl}.BootArgs", pval["BootArgs"], errors)
-                        if "Description" in pval and not isinstance(pval["Description"], str):
-                            errors.append(f"{plbl}.Description: expected string")
+                        if "Description" in pval:
+                            if not isinstance(pval["Description"], str):
+                                errors.append(f"{plbl}.Description: expected string")
+                            elif len(pval["Description"].encode("utf-8")) >= MAX_PROFILE_DESC:
+                                errors.append(f"{plbl}.Description: exceeds {MAX_PROFILE_DESC - 1} bytes")
 
             boot = misc.get("Boot")
             if boot is not None:
@@ -279,8 +322,8 @@ def validate_data(data: object) -> list[str]:
                         errors.append("Misc.Debug.DevProxy: expected bool")
                     if "DebugLevel" in debug and (not _is_int(debug["DebugLevel"]) or not (0 <= debug["DebugLevel"] <= 2)):
                         errors.append("Misc.Debug.DebugLevel: expected integer in 0..2")
-                    if "Target" in debug and (not _is_int(debug["Target"]) or debug["Target"] < 0):
-                        errors.append("Misc.Debug.Target: expected non-negative integer")
+                    if "Target" in debug and (not _is_int(debug["Target"]) or not (0 <= debug["Target"] <= UINT32_MAX)):
+                        errors.append("Misc.Debug.Target: expected integer in 0..UINT32_MAX")
 
     # PlatformInfo
     pi = data.get("PlatformInfo")
@@ -319,8 +362,8 @@ def validate_data(data: object) -> list[str]:
                             if len(e) != 0 and (len(e) != 8 or e == b"\x00" * 8):
                                 errors.append("PlatformInfo.Generic.ECID: must be empty or 8-byte non-zero data")
                         elif _is_int(e):
-                            if e < 0:
-                                errors.append("PlatformInfo.Generic.ECID: integer must be non-negative")
+                            if not (0 <= e <= UINT64_MAX):
+                                errors.append("PlatformInfo.Generic.ECID: integer must be in 0..UINT64_MAX")
                         else:
                             errors.append("PlatformInfo.Generic.ECID: expected data or integer")
 
@@ -421,7 +464,40 @@ def self_test() -> int:
     pie = validate_data(bad_pi)
     assert len(pie) == 4, pie
 
-    # 8. Valid custom config with PlatformInfo, DevProxy, Kernel.Block/Patch passes.
+    # 8. Strict bounds & table cap checks.
+    bad_caps = {
+        "NVRAM": {
+            "Add": {
+                APPLE_COMMON_GUID: {
+                    "a" * 100: "x",
+                    "neg": -1,
+                    "bigstr": "y" * MAX_NVRAM_VAL_LEN,
+                }
+            },
+            "Delete": {APPLE_COMMON_GUID: [f"d{i}" for i in range(MAX_NVRAM_DELETE + 1)]},
+        },
+        "Kernel": {
+            "Block": [{"Identifier": f"com.x.{i}"} for i in range(MAX_BLOCKS + 1)],
+            "Patch": [{"Identifier": "kernel", "Replace": b"\x01", "Count": UINT32_MAX + 1}],
+        },
+        "Misc": {
+            "Debug": {"Target": UINT32_MAX + 1},
+            "Profiles": {f"p{i}": {} for i in range(MAX_PROFILES + 1)},
+        },
+        "PlatformInfo": {"Generic": {"ECID": UINT64_MAX + 1}},
+    }
+    ce = validate_data(bad_caps)
+    assert any("GUID:key" in e for e in ce), ce
+    assert any("0..UINT64_MAX" in e for e in ce), ce
+    assert any("string exceeds" in e for e in ce), ce
+    assert any("NVRAM.Delete: exceeds maximum" in e for e in ce), ce
+    assert any("Kernel.Block: exceeds maximum" in e for e in ce), ce
+    assert any("0..UINT32_MAX" in e for e in ce), ce
+    assert any("Misc.Debug.Target" in e for e in ce), ce
+    assert any("Misc.Profiles: exceeds maximum" in e for e in ce), ce
+    assert any("ECID" in e for e in ce), ce
+
+    # 9. Valid custom config with PlatformInfo, DevProxy, Kernel.Block/Patch passes.
     good = {
         "NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "-v sheng-smp=1"}}, "Delete": {APPLE_COMMON_GUID: ["foo"]}},
         "Kernel": {

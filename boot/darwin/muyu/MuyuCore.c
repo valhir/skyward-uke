@@ -487,15 +487,22 @@ static int mc_decode_entity(struct mc_xml *x, char *out)
                 else if (c >= 'a' && c <= 'f') d = (mc_u32)(c - 'a' + 10);
                 else if (c >= 'A' && c <= 'F') d = (mc_u32)(c - 'A' + 10);
                 else { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
+                if (code > (0x10FFFFU >> 4)) { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
                 code = (code << 4) | d;
             }
         } else {
             for (; i < elen; ++i) {
                 if (e[i] < '0' || e[i] > '9') { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
-                code = code * 10U + (mc_u32)(e[i] - '0');
+                mc_u32 d = (mc_u32)(e[i] - '0');
+                if (code > (0x10FFFFU - d) / 10U) { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
+                code = code * 10U + d;
             }
         }
-        *out = (code > 0 && code <= 0x7F) ? (char)code : '?';
+        if (code == 0 || code > 0x10FFFFU) {
+            mc_xml_fail(x, MC_ERR_XML_SYNTAX);
+            return 0;
+        }
+        *out = (code <= 0x7FU) ? (char)code : '?';
         return 1;
     }
     mc_xml_fail(x, MC_ERR_XML_SYNTAX);
@@ -551,49 +558,13 @@ static int mc_b64_val(char c)
     return -1;
 }
 
-static int mc_b64_decode(const char *src, mc_size src_len, mc_u8 *out, mc_size cap, mc_u32 *out_len)
-{
-    mc_u32 n = 0;
-    int q[4];
-    mc_size qn = 0;
-    int pad = 0;
-    for (mc_size i = 0; i < src_len; ++i) {
-        char c = src[i];
-        if (mc_is_space(c)) continue;
-        if (c == '=') {
-            if (qn < 2) return 0;
-            q[qn++] = 0;
-            pad++;
-            if (pad > 2) return 0;
-        } else {
-            if (pad > 0) return 0;
-            int v = mc_b64_val(c);
-            if (v < 0) return 0;
-            q[qn++] = v;
-        }
-        if (qn == 4) {
-            mc_u32 emit = (pad == 0) ? 3U : (pad == 1 ? 2U : 1U);
-            if (n + emit > cap) return 0;
-            mc_u32 triple = ((mc_u32)q[0] << 18) | ((mc_u32)q[1] << 12) | ((mc_u32)q[2] << 6) | (mc_u32)q[3];
-            out[n++] = (mc_u8)((triple >> 16) & 0xFFU);
-            if (emit >= 2U) out[n++] = (mc_u8)((triple >> 8) & 0xFFU);
-            if (emit >= 3U) out[n++] = (mc_u8)(triple & 0xFFU);
-            qn = 0;
-        }
-    }
-    if (qn != 0) return 0;
-    if (out_len) *out_len = n;
-    return 1;
-}
-
-static int mc_parse_int_str(const char *s, mc_u64 *out)
+static int mc_parse_uint_str(const char *s, mc_u64 *out)
 {
     if (!s || !s[0]) return 0;
     const char *p = s;
     while (mc_is_space(*p)) p++;
-    int neg = 0;
-    if (*p == '-') { neg = 1; p++; }
-    else if (*p == '+') { p++; }
+    if (*p == '-') return 0;
+    if (*p == '+') p++;
     if (*p == '\0') return 0;
     mc_u64 val = 0;
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
@@ -619,7 +590,6 @@ static int mc_parse_int_str(const char *s, mc_u64 *out)
     }
     while (mc_is_space(*p)) p++;
     if (*p != '\0') return 0;
-    if (neg) val = 0ULL - val;
     *out = val;
     return 1;
 }
@@ -637,6 +607,7 @@ static int mc_xml_read_string_val(struct mc_xml *x, const struct mc_tag *t, char
     return mc_xml_read_text(x, "string", out, cap, NULL);
 }
 
+// Streaming base64 decoder directly from x->buf into out (zero stack staging buffer).
 static int mc_xml_read_data_val(struct mc_xml *x, const struct mc_tag *t, mc_u8 *out, mc_size cap, mc_u32 *out_len)
 {
     if (!mc_streq(t->name, "data")) {
@@ -647,15 +618,57 @@ static int mc_xml_read_data_val(struct mc_xml *x, const struct mc_tag *t, mc_u8 
         if (out_len) *out_len = 0;
         return 1;
     }
-    // Base64 expands 3 bytes -> 4 chars (+ whitespace). Stack buffer handles up to MUYU_CORE_MAX_VAL_LEN.
-    char b64[1024];
-    mc_size b64_len = 0;
-    if (!mc_xml_read_text(x, "data", b64, sizeof(b64), &b64_len)) return 0;
-    if (!mc_b64_decode(b64, b64_len, out, cap, out_len)) {
-        mc_xml_fail(x, MC_ERR_BAD_BASE64);
-        return 0;
+    mc_u32 n = 0;
+    int q[4];
+    mc_size qn = 0;
+    int pad = 0;
+    while (x->pos < x->len) {
+        if (x->buf[x->pos] == '<') {
+            if (mc_xml_match(x, "<!--")) {
+                mc_xml_skip_trivia(x);
+                if (x->err != MC_OK) return 0;
+                continue;
+            }
+            if (x->pos + 7U <= x->len && mc_memeq(x->buf + x->pos, "</data>", 7U)) {
+                x->pos += 7U;
+                if (qn != 0) {
+                    mc_xml_fail(x, MC_ERR_BAD_BASE64);
+                    return 0;
+                }
+                if (out_len) *out_len = n;
+                return 1;
+            }
+            mc_xml_fail(x, MC_ERR_XML_SYNTAX);
+            return 0;
+        }
+        char c = (char)x->buf[x->pos++];
+        if (mc_is_space(c)) continue;
+        if (c == '=') {
+            if (qn < 2) { mc_xml_fail(x, MC_ERR_BAD_BASE64); return 0; }
+            q[qn++] = 0;
+            pad++;
+            if (pad > 2) { mc_xml_fail(x, MC_ERR_BAD_BASE64); return 0; }
+        } else {
+            if (pad > 0) { mc_xml_fail(x, MC_ERR_BAD_BASE64); return 0; }
+            int v = mc_b64_val(c);
+            if (v < 0) { mc_xml_fail(x, MC_ERR_BAD_BASE64); return 0; }
+            q[qn++] = v;
+        }
+        if (qn == 4) {
+            mc_u32 emit = (pad == 0) ? 3U : (pad == 1 ? 2U : 1U);
+            if (emit > cap - n) {
+                mc_xml_fail(x, MC_ERR_OVERFLOW);
+                return 0;
+            }
+            mc_u32 triple = ((mc_u32)q[0] << 18) | ((mc_u32)q[1] << 12) | ((mc_u32)q[2] << 6) | (mc_u32)q[3];
+            out[n++] = (mc_u8)((triple >> 16) & 0xFFU);
+            if (emit >= 2U) out[n++] = (mc_u8)((triple >> 8) & 0xFFU);
+            if (emit >= 3U) out[n++] = (mc_u8)(triple & 0xFFU);
+            qn = 0;
+        }
     }
-    return 1;
+    mc_xml_fail(x, MC_ERR_XML_SYNTAX);
+    return 0;
 }
 
 static int mc_xml_read_bool_val(struct mc_xml *x, const struct mc_tag *t, mc_u8 *out)
@@ -674,10 +687,22 @@ static int mc_xml_read_u64_val(struct mc_xml *x, const struct mc_tag *t, mc_u64 
     }
     char num[40];
     if (!mc_xml_read_text(x, "integer", num, sizeof(num), NULL)) return 0;
-    if (!mc_parse_int_str(num, out)) {
+    if (!mc_parse_uint_str(num, out)) {
         mc_xml_fail(x, MC_ERR_BAD_INT);
         return 0;
     }
+    return 1;
+}
+
+static int mc_xml_read_u32_val(struct mc_xml *x, const struct mc_tag *t, mc_u32 *out)
+{
+    mc_u64 v = 0;
+    if (!mc_xml_read_u64_val(x, t, &v)) return 0;
+    if (v > 0xFFFFFFFFULL) {
+        mc_xml_fail(x, MC_ERR_BAD_INT);
+        return 0;
+    }
+    *out = (mc_u32)v;
     return 1;
 }
 
@@ -753,17 +778,24 @@ static int mc_xml_next_dict_key(struct mc_xml *x, char *key, mc_size cap, int *d
     return mc_xml_read_text(x, "key", key, cap, NULL);
 }
 
-static void mc_format_nvram_name(char *out, mc_size cap, const char *guid, const char *name)
+static int mc_format_nvram_name(char *out, mc_size cap, const char *guid, const char *name)
 {
+    mc_size nlen = mc_strlen(name);
     if (guid && guid[0]) {
-        char *p = out;
-        char *end = out + cap;
-        p = mc_append_str(p, end, guid);
-        p = mc_append_str(p, end, ":");
-        mc_append_str(p, end, name);
-    } else {
-        mc_strcopy(out, cap, name);
+        mc_size glen = mc_strlen(guid);
+        if (glen >= cap || nlen >= cap - glen || glen + 1U + nlen >= cap) {
+            return 0;
+        }
+        mc_copy(out, guid, glen);
+        out[glen] = ':';
+        mc_copy(out + glen + 1U, name, nlen);
+        out[glen + 1U + nlen] = '\0';
+        return 1;
     }
+    if (nlen >= cap) return 0;
+    mc_copy(out, name, nlen);
+    out[nlen] = '\0';
+    return 1;
 }
 
 static int mc_parse_nvram_add_guid(struct mc_xml *x, const char *guid, struct muyu_core_config *cfg)
@@ -788,18 +820,18 @@ static int mc_parse_nvram_add_guid(struct mc_xml *x, const char *guid, struct mu
             continue;
         }
         if (cfg->nvram_add_count >= MUYU_CORE_MAX_NVRAM_ADD) {
-            if (!mc_xml_skip_value(x, &vt, 4)) return 0;
-            continue;
+            mc_xml_fail(x, MC_ERR_OVERFLOW);
+            return 0;
         }
         struct muyu_core_nvram_var *var = &cfg->nvram_add[cfg->nvram_add_count];
         mc_zero(var, sizeof(*var));
-        mc_format_nvram_name(var->name, sizeof(var->name), guid, key);
+        if (!mc_format_nvram_name(var->name, sizeof(var->name), guid, key)) {
+            mc_xml_fail(x, MC_ERR_OVERFLOW);
+            return 0;
+        }
         if (mc_streq(vt.name, "string")) {
-            char tmp[MUYU_CORE_MAX_VAL_LEN];
-            if (!mc_xml_read_string_val(x, &vt, tmp, sizeof(tmp))) return 0;
-            mc_size slen = mc_strlen(tmp);
-            mc_copy(var->data, tmp, slen);
-            var->len = (mc_u32)slen;
+            if (!mc_xml_read_string_val(x, &vt, (char *)var->data, sizeof(var->data))) return 0;
+            var->len = (mc_u32)mc_strlen((const char *)var->data);
             cfg->nvram_add_count++;
         } else if (mc_streq(vt.name, "data")) {
             if (!mc_xml_read_data_val(x, &vt, var->data, sizeof(var->data), &var->len)) return 0;
@@ -807,8 +839,9 @@ static int mc_parse_nvram_add_guid(struct mc_xml *x, const char *guid, struct mu
         } else if (mc_streq(vt.name, "integer")) {
             mc_u64 v = 0;
             if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-            for (mc_size i = 0; i < 4; ++i) var->data[i] = (mc_u8)((v >> (i * 8)) & 0xFFU);
-            var->len = 4;
+            mc_size enc_len = (v > 0xFFFFFFFFULL) ? 8U : 4U;
+            for (mc_size i = 0; i < enc_len; ++i) var->data[i] = (mc_u8)((v >> (i * 8)) & 0xFFU);
+            var->len = (mc_u32)enc_len;
             cfg->nvram_add_count++;
         } else if (mc_streq(vt.name, "true") || mc_streq(vt.name, "false")) {
             mc_u8 b = 0;
@@ -840,9 +873,16 @@ static int mc_parse_nvram_del_guid(struct mc_xml *x, const char *guid, struct mu
         }
         char var_name[MUYU_CORE_MAX_KEY_LEN];
         if (!mc_xml_read_string_val(x, &et, var_name, sizeof(var_name))) return 0;
-        if (var_name[0] && cfg->nvram_del_count < MUYU_CORE_MAX_NVRAM_DELETE) {
-            mc_format_nvram_name(cfg->nvram_del[cfg->nvram_del_count].name,
-                                 sizeof(cfg->nvram_del[0].name), guid, var_name);
+        if (var_name[0]) {
+            if (cfg->nvram_del_count >= MUYU_CORE_MAX_NVRAM_DELETE) {
+                mc_xml_fail(x, MC_ERR_OVERFLOW);
+                return 0;
+            }
+            if (!mc_format_nvram_name(cfg->nvram_del[cfg->nvram_del_count].name,
+                                      sizeof(cfg->nvram_del[0].name), guid, var_name)) {
+                mc_xml_fail(x, MC_ERR_OVERFLOW);
+                return 0;
+            }
             cfg->nvram_del_count++;
         }
     }
@@ -959,17 +999,11 @@ static int mc_parse_kernel_patch_entry(struct mc_xml *x, struct muyu_core_kernel
         } else if (mc_streq(key, "ReplaceMask")) {
             if (!mc_xml_read_data_val(x, &vt, p->replace_mask, sizeof(p->replace_mask), &p->replace_mask_len)) return 0;
         } else if (mc_streq(key, "Count")) {
-            mc_u64 v = 0;
-            if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-            p->count = (mc_u32)v;
+            if (!mc_xml_read_u32_val(x, &vt, &p->count)) return 0;
         } else if (mc_streq(key, "Limit")) {
-            mc_u64 v = 0;
-            if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-            p->limit = (mc_u32)v;
+            if (!mc_xml_read_u32_val(x, &vt, &p->limit)) return 0;
         } else if (mc_streq(key, "Skip")) {
-            mc_u64 v = 0;
-            if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-            p->skip = (mc_u32)v;
+            if (!mc_xml_read_u32_val(x, &vt, &p->skip)) return 0;
         } else if (mc_streq(key, "Enabled")) {
             if (!mc_xml_read_bool_val(x, &vt, &p->enabled)) return 0;
         } else {
@@ -1062,9 +1096,12 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                 if (mc_streq(bk, "Profile")) {
                     if (!mc_xml_read_string_val(x, &vt, cfg->profile_name, sizeof(cfg->profile_name))) return 0;
                 } else if (mc_streq(bk, "Timeout")) {
-                    mc_u64 v = 0;
-                    if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-                    cfg->boot_timeout = (mc_u32)v;
+                    mc_u32 v = 0;
+                    if (!mc_xml_read_u32_val(x, &vt, &v) || v > 300U) {
+                        mc_xml_fail(x, MC_ERR_BAD_INT);
+                        return 0;
+                    }
+                    cfg->boot_timeout = v;
                 } else if (mc_streq(bk, "ShowPicker")) {
                     if (!mc_xml_read_bool_val(x, &vt, &cfg->show_picker)) return 0;
                 } else if (mc_streq(bk, "PickerMode")) {
@@ -1087,13 +1124,14 @@ static int mc_parse_misc(struct mc_xml *x, struct muyu_core_config *cfg)
                 if (mc_streq(dk, "DevProxy")) {
                     if (!mc_xml_read_bool_val(x, &vt, &cfg->dev_proxy)) return 0;
                 } else if (mc_streq(dk, "DebugLevel")) {
-                    mc_u64 v = 0;
-                    if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-                    cfg->debug_level = (mc_u32)v;
+                    mc_u32 v = 0;
+                    if (!mc_xml_read_u32_val(x, &vt, &v) || v > 2U) {
+                        mc_xml_fail(x, MC_ERR_BAD_INT);
+                        return 0;
+                    }
+                    cfg->debug_level = v;
                 } else if (mc_streq(dk, "Target")) {
-                    mc_u64 v = 0;
-                    if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
-                    cfg->debug_target = (mc_u32)v;
+                    if (!mc_xml_read_u32_val(x, &vt, &cfg->debug_target)) return 0;
                 } else {
                     if (!mc_xml_skip_value(x, &vt, 4)) return 0;
                 }
@@ -1342,30 +1380,53 @@ static int mc_is_reserved_tail_key(const char *tok, mc_size tok_len)
     return mc_key_match(tok, tok_len, "piano-boot-args", 15U);
 }
 
-struct mc_tok_span {
-    const char *ptr;
-    mc_size len;
-};
-
-#define MC_MAX_TOKENS 192U
-
-static mc_size mc_tokenize(const char *s, struct mc_tok_span *out, mc_size max_toks)
+static int mc_next_token(const char **cursor, const char **tok_ptr, mc_size *tok_len)
 {
-    mc_size count = 0;
-    if (!s) return 0;
-    const char *p = s;
-    while (*p) {
-        while (*p && mc_is_space(*p)) p++;
-        if (!*p) break;
-        const char *start = p;
-        while (*p && !mc_is_space(*p)) p++;
-        if (count < max_toks) {
-            out[count].ptr = start;
-            out[count].len = (mc_size)(p - start);
-            count++;
+    if (!cursor || !*cursor) return 0;
+    const char *p = *cursor;
+    while (*p && mc_is_space(*p)) p++;
+    if (!*p) {
+        *cursor = p;
+        return 0;
+    }
+    const char *start = p;
+    while (*p && !mc_is_space(*p)) p++;
+    *tok_ptr = start;
+    *tok_len = (mc_size)(p - start);
+    *cursor = p;
+    return 1;
+}
+
+static int mc_find_last_for_key(
+    const char *s,
+    const char *key,
+    mc_size key_len,
+    const char **out_ptr,
+    mc_size *out_len)
+{
+    int found = 0;
+    const char *cur = s;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (mc_key_match(tp, tl, key, key_len)) {
+            if (out_ptr) *out_ptr = tp;
+            if (out_len) *out_len = tl;
+            found = 1;
         }
     }
-    return count;
+    return found;
+}
+
+static int mc_has_later_for_key(const char *after, const char *key, mc_size key_len)
+{
+    const char *cur = after;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (mc_key_match(tp, tl, key, key_len)) return 1;
+    }
+    return 0;
 }
 
 int muyu_core_merge_boot_args(
@@ -1381,64 +1442,55 @@ int muyu_core_merge_boot_args(
     if (!out || out_cap == 0) return 0;
     out[0] = '\0';
 
-    struct mc_tok_span toks[MC_MAX_TOKENS];
-    mc_size n = 0;
-
-    // 1. Seed with base tokens (deduplicating in-place, last wins).
-    struct mc_tok_span base_toks[MC_MAX_TOKENS];
-    mc_size bn = mc_tokenize(base, base_toks, MC_MAX_TOKENS);
-    for (mc_size i = 0; i < bn; ++i) {
-        if (mc_is_reserved_tail_key(base_toks[i].ptr, base_toks[i].len)) continue;
-        mc_size klen = mc_token_key_len(base_toks[i].ptr, base_toks[i].len);
-        int found = 0;
-        for (mc_size j = 0; j < n; ++j) {
-            if (mc_key_match(toks[j].ptr, toks[j].len, base_toks[i].ptr, klen)) {
-                toks[j] = base_toks[i];
-                found = 1;
-                break;
-            }
-        }
-        if (!found && n < MC_MAX_TOKENS) {
-            toks[n++] = base_toks[i];
-        }
-    }
-
-    // 2. Apply override tokens (same key replaced in place; new key appended).
-    struct mc_tok_span ov_toks[MC_MAX_TOKENS];
-    mc_size on = mc_tokenize(override, ov_toks, MC_MAX_TOKENS);
-    for (mc_size i = 0; i < on; ++i) {
-        if (mc_is_reserved_tail_key(ov_toks[i].ptr, ov_toks[i].len)) continue;
-        mc_size klen = mc_token_key_len(ov_toks[i].ptr, ov_toks[i].len);
-        int found = 0;
-        for (mc_size j = 0; j < n; ++j) {
-            if (mc_key_match(toks[j].ptr, toks[j].len, ov_toks[i].ptr, klen)) {
-                if (toks[j].len != ov_toks[i].len || !mc_memeq(toks[j].ptr, ov_toks[i].ptr, toks[j].len)) {
-                    if (overridden_count) (*overridden_count)++;
-                }
-                toks[j] = ov_toks[i];
-                found = 1;
-                break;
-            }
-        }
-        if (!found) {
-            if (n >= MC_MAX_TOKENS) return 0;
-            toks[n++] = ov_toks[i];
-            if (added_count) (*added_count)++;
-        }
-    }
-
-    // 3. Serialize safely into out buffer.
     mc_size pos = 0;
-    for (mc_size i = 0; i < n; ++i) {
-        mc_size need = toks[i].len + (pos > 0 ? 1U : 0U);
+    const char *cur = base;
+    const char *tp = NULL;
+    mc_size tl = 0;
+
+    // Pass 1: emit unique base tokens (last wins within base), substituting last matching override in place.
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (mc_is_reserved_tail_key(tp, tl)) continue;
+        mc_size klen = mc_token_key_len(tp, tl);
+        if (mc_has_later_for_key(cur, tp, klen)) continue;
+        const char *emit_p = tp;
+        mc_size emit_l = tl;
+        const char *ov_p = NULL;
+        mc_size ov_l = 0;
+        if (mc_find_last_for_key(override, tp, klen, &ov_p, &ov_l)) {
+            if (ov_l != tl || !mc_memeq(ov_p, tp, tl)) {
+                if (overridden_count) (*overridden_count)++;
+            }
+            emit_p = ov_p;
+            emit_l = ov_l;
+        }
+        mc_size need = emit_l + (pos > 0 ? 1U : 0U);
         if (need >= out_cap - pos) {
             out[pos] = '\0';
             return 0;
         }
         if (pos > 0) out[pos++] = ' ';
-        mc_copy(out + pos, toks[i].ptr, toks[i].len);
-        pos += toks[i].len;
+        mc_copy(out + pos, emit_p, emit_l);
+        pos += emit_l;
     }
+
+    // Pass 2: append override tokens whose key was absent from base (last wins within override).
+    cur = override;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (mc_is_reserved_tail_key(tp, tl)) continue;
+        mc_size klen = mc_token_key_len(tp, tl);
+        if (mc_has_later_for_key(cur, tp, klen)) continue;
+        if (mc_find_last_for_key(base, tp, klen, NULL, NULL)) continue;
+        mc_size need = tl + (pos > 0 ? 1U : 0U);
+        if (need >= out_cap - pos) {
+            out[pos] = '\0';
+            return 0;
+        }
+        if (pos > 0) out[pos++] = ' ';
+        mc_copy(out + pos, tp, tl);
+        pos += tl;
+        if (added_count) (*added_count)++;
+    }
+
     out[pos] = '\0';
     return 1;
 }
@@ -1483,45 +1535,60 @@ int muyu_core_split_boot_args(
     head[0] = '\0';
     if (tail && tail_cap > 0) tail[0] = '\0';
 
-    struct mc_tok_span toks[MC_MAX_TOKENS];
-    mc_size n = mc_tokenize(merged, toks, MC_MAX_TOKENS);
+    // 64-byte bitset tracks up to 512 tokens with minimal stack usage.
+    enum { MAX_SPLIT_TOKENS = 512 };
+    mc_u8 placed[MAX_SPLIT_TOKENS / 8];
+    mc_zero(placed, sizeof(placed));
     mc_size hpos = 0, tpos = 0;
 
     // Pass 1: priority tokens go into head if they fit.
-    mc_u8 placed[MC_MAX_TOKENS];
-    mc_zero(placed, sizeof(placed));
-    for (mc_size i = 0; i < n; ++i) {
-        if (!mc_is_head_priority(toks[i].ptr, toks[i].len) || mc_is_tail_only(toks[i].ptr, toks[i].len)) continue;
-        mc_size need = toks[i].len + (hpos > 0 ? 1U : 0U);
-        if (need < head_cap - hpos) {
-            if (hpos > 0) head[hpos++] = ' ';
-            mc_copy(head + hpos, toks[i].ptr, toks[i].len);
-            hpos += toks[i].len;
-            placed[i] = 1;
-        }
-    }
-    // Pass 2: remaining non-tail-only tokens fill head, overflow goes to tail.
-    for (mc_size i = 0; i < n; ++i) {
-        if (placed[i]) continue;
-        if (!mc_is_tail_only(toks[i].ptr, toks[i].len)) {
-            mc_size need = toks[i].len + (hpos > 0 ? 1U : 0U);
+    const char *cur = merged;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    mc_size idx = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (idx >= MAX_SPLIT_TOKENS) return 0;
+        if (mc_is_head_priority(tp, tl) && !mc_is_tail_only(tp, tl)) {
+            mc_size need = tl + (hpos > 0 ? 1U : 0U);
             if (need < head_cap - hpos) {
                 if (hpos > 0) head[hpos++] = ' ';
-                mc_copy(head + hpos, toks[i].ptr, toks[i].len);
-                hpos += toks[i].len;
+                mc_copy(head + hpos, tp, tl);
+                hpos += tl;
+                placed[idx >> 3] |= (mc_u8)(1U << (idx & 7U));
+            }
+        }
+        idx++;
+    }
+
+    // Pass 2: remaining non-tail-only tokens fill head, overflow goes to tail.
+    cur = merged;
+    idx = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (placed[idx >> 3] & (mc_u8)(1U << (idx & 7U))) {
+            idx++;
+            continue;
+        }
+        if (!mc_is_tail_only(tp, tl)) {
+            mc_size need = tl + (hpos > 0 ? 1U : 0U);
+            if (need < head_cap - hpos) {
+                if (hpos > 0) head[hpos++] = ' ';
+                mc_copy(head + hpos, tp, tl);
+                hpos += tl;
+                idx++;
                 continue;
             }
         }
         if (!tail || tail_cap == 0) return 0;
-        mc_size need = toks[i].len + (tpos > 0 ? 1U : 0U);
+        mc_size need = tl + (tpos > 0 ? 1U : 0U);
         if (need >= tail_cap - tpos) {
             head[hpos] = '\0';
             tail[tpos] = '\0';
             return 0;
         }
         if (tpos > 0) tail[tpos++] = ' ';
-        mc_copy(tail + tpos, toks[i].ptr, toks[i].len);
-        tpos += toks[i].len;
+        mc_copy(tail + tpos, tp, tl);
+        tpos += tl;
+        idx++;
     }
     head[hpos] = '\0';
     if (tail && tail_cap > 0) tail[tpos] = '\0';
@@ -1625,6 +1692,11 @@ static int mc_macho_span(const struct muyu_core_kc_view *kc, mc_u64 hdr_va, mc_u
         mc_u32 cmdsize = mc_le32(hdr + off + 4U);
         if (cmdsize < 8U || cmdsize > end - off) break;
         if (cmd == 0x19U && cmdsize >= 72U) { // LC_SEGMENT_64
+            const char *segname = (const char *)(hdr + off + 8U);
+            if (mc_memeq(segname, "__LINKEDIT\0", 11U)) {
+                off += cmdsize;
+                continue;
+            }
             mc_u64 vmaddr = mc_le64(hdr + off + 24U);
             mc_u64 vmsize = mc_le64(hdr + off + 32U);
             if (vmsize > 0 && vmaddr >= kc->base_va && vmaddr - kc->base_va <= kc->mem_size &&
@@ -1788,7 +1860,10 @@ enum muyu_core_patch_status muyu_core_apply_patch_buffer(
     if (out_replacements) *out_replacements = 0;
     if (!buf || !patch) return MC_PATCH_INVALID_SPEC;
     if (!patch->enabled) return MC_PATCH_DISABLED;
-    if (patch->replace_len == 0) return MC_PATCH_INVALID_SPEC;
+    if (patch->replace_len == 0 || patch->replace_len > MUYU_CORE_MAX_PATTERN_LEN) return MC_PATCH_INVALID_SPEC;
+    if (patch->find_len > MUYU_CORE_MAX_PATTERN_LEN ||
+        patch->mask_len > MUYU_CORE_MAX_PATTERN_LEN ||
+        patch->replace_mask_len > MUYU_CORE_MAX_PATTERN_LEN) return MC_PATCH_INVALID_SPEC;
     if (patch->find_len > 0 && patch->find_len != patch->replace_len) return MC_PATCH_INVALID_SPEC;
     if (patch->mask_len > 0 && patch->mask_len != patch->find_len) return MC_PATCH_INVALID_SPEC;
     if (patch->replace_mask_len > 0 && patch->replace_mask_len != patch->replace_len) return MC_PATCH_INVALID_SPEC;
@@ -1896,10 +1971,14 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
             !mc_memeq(info + at + id_len, kStrClose, sizeof(kStrClose) - 1U)) continue;
 
         found_kext = 1;
-        // Walk backwards tracking nested <dict>/</dict> depth to find the true enclosing kext <dict>.
+        // Walk backwards tracking nested <dict>/<dict/>/</dict> depth to find the true enclosing kext <dict>.
         mc_size dict_start = at;
         int bdepth = 0;
         while (dict_start > 0) {
+            if (dict_start >= 7U && mc_memeq(info + dict_start - 7U, "<dict/>", 7U)) {
+                dict_start -= 7U;
+                continue;
+            }
             if (dict_start >= 7U && mc_memeq(info + dict_start - 7U, "</dict>", 7U)) {
                 bdepth++;
                 dict_start -= 7U;
@@ -1916,12 +1995,15 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
             }
             dict_start--;
         }
-        // Walk forwards tracking <dict>/<dict/>/</dict> depth to find enclosing </dict>.
+        // Walk forwards tracking <dict>/<dict/>/</dict> depth; neutralize only at depth == 1 (kext dict top level).
         mc_size p = dict_start + 6U;
         int depth = 1;
-        mc_size dict_end = info_len;
         while (p < info_len && depth > 0) {
             if (info[p] == '<') {
+                if (p + 7U <= info_len && mc_memeq(info + p, "<dict/>", 7U)) {
+                    p += 7U;
+                    continue;
+                }
                 if (p + 6U <= info_len && mc_memeq(info + p, "<dict>", 6U)) {
                     depth++;
                     p += 6U;
@@ -1929,32 +2011,27 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
                 }
                 if (p + 7U <= info_len && mc_memeq(info + p, "</dict>", 7U)) {
                     depth--;
-                    if (depth == 0) { dict_end = p + 7U; break; }
                     p += 7U;
                     continue;
                 }
+                if (depth == 1) {
+                    if (p + (sizeof(kPersKey) - 1U) <= info_len &&
+                        mc_memeq(info + p, kPersKey, sizeof(kPersKey) - 1U)) {
+                        mc_copy(info + p, kPersRep, sizeof(kPersRep) - 1U);
+                        neutralized++;
+                        p += sizeof(kPersKey) - 1U;
+                        continue;
+                    }
+                    if (p + (sizeof(kPersArm) - 1U) <= info_len &&
+                        mc_memeq(info + p, kPersArm, sizeof(kPersArm) - 1U)) {
+                        mc_copy(info + p, kPersArmRep, sizeof(kPersArmRep) - 1U);
+                        neutralized++;
+                        p += sizeof(kPersArm) - 1U;
+                        continue;
+                    }
+                }
             }
             p++;
-        }
-
-        // Neutralize top-level IOKitPersonalities keys inside this kext dict.
-        mc_size q = dict_start;
-        while (q < dict_end) {
-            if (q + (sizeof(kPersKey) - 1U) <= dict_end &&
-                mc_memeq(info + q, kPersKey, sizeof(kPersKey) - 1U)) {
-                mc_copy(info + q, kPersRep, sizeof(kPersRep) - 1U);
-                neutralized++;
-                q += sizeof(kPersKey) - 1U;
-                continue;
-            }
-            if (q + (sizeof(kPersArm) - 1U) <= dict_end &&
-                mc_memeq(info + q, kPersArm, sizeof(kPersArm) - 1U)) {
-                mc_copy(info + q, kPersArmRep, sizeof(kPersArmRep) - 1U);
-                neutralized++;
-                q += sizeof(kPersArm) - 1U;
-                continue;
-            }
-            q++;
         }
         break;
     }

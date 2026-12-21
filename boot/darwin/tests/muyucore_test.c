@@ -494,6 +494,199 @@ static void test_nvram_delete(void)
     assert(darwin_nvram_set_var(nv, sizeof(nv), "after", (const UINT8 *)"ok", 2));
 }
 
+static void test_review_edge_cases(void)
+{
+    static struct muyu_core_config cfg;
+
+    // 1. Negative / > UINT32_MAX integers rejected.
+    const char *bad_ints[] = {
+        "<plist><dict><key>Kernel</key><dict><key>Patch</key><array><dict>"
+            "<key>Identifier</key><string>kernel</string><key>Count</key><integer>-1</integer>"
+            "</dict></array></dict></dict></plist>",
+        "<plist><dict><key>Kernel</key><dict><key>Patch</key><array><dict>"
+            "<key>Identifier</key><string>kernel</string><key>Limit</key><integer>4294967296</integer>"
+            "</dict></array></dict></dict></plist>",
+        "<plist><dict><key>Kernel</key><dict><key>Patch</key><array><dict>"
+            "<key>Identifier</key><string>kernel</string><key>Skip</key><integer>9999999999</integer>"
+            "</dict></array></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+            "<key>Timeout</key><integer>301</integer></dict></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Debug</key><dict>"
+            "<key>DebugLevel</key><integer>3</integer></dict></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Debug</key><dict>"
+            "<key>Target</key><integer>4294967296</integer></dict></dict></dict></plist>",
+        "<plist><dict><key>NVRAM</key><dict><key>Add</key><dict>"
+            "<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>"
+            "<key>neg</key><integer>-5</integer></dict></dict></dict></dict></plist>",
+    };
+    for (size_t i = 0; i < sizeof(bad_ints) / sizeof(bad_ints[0]); ++i) {
+        assert(muyu_core_parse_plist((const mc_u8 *)bad_ints[i], strlen(bad_ints[i]), &cfg) == 0);
+        assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_BAD_INT);
+    }
+
+    // 2. 64-bit unsigned integer in NVRAM.Add encodes cleanly as 8 bytes LE.
+    static const char kInt64Xml[] =
+        "<plist><dict><key>NVRAM</key><dict><key>Add</key><dict>"
+        "<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>"
+        "<key>big</key><integer>0x0102030405060708</integer>"
+        "</dict></dict></dict></dict></plist>";
+    assert(muyu_core_parse_plist((const mc_u8 *)kInt64Xml, strlen(kInt64Xml), &cfg) == 1);
+    assert(cfg.nvram_add_count == 1 && cfg.nvram_add[0].len == 8);
+    assert(cfg.nvram_add[0].data[0] == 0x08 && cfg.nvram_add[0].data[7] == 0x01);
+
+    // 3. Entity wraparound / out-of-range rejected.
+    const char *bad_entities[] = {
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+            "<key>Profile</key><string>&#x110000;</string></dict></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+            "<key>Profile</key><string>&#4294967361;</string></dict></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+            "<key>Profile</key><string>&#0;</string></dict></dict></dict></plist>",
+    };
+    for (size_t i = 0; i < sizeof(bad_entities) / sizeof(bad_entities[0]); ++i) {
+        assert(muyu_core_parse_plist((const mc_u8 *)bad_entities[i], strlen(bad_entities[i]), &cfg) == 0);
+        assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_XML_SYNTAX);
+    }
+
+    // 4. GUID:Name >= 128 rejected with MC_ERR_OVERFLOW (never truncated).
+    char long_name[96];
+    memset(long_name, 'a', 92);
+    long_name[92] = '\0'; // 36 + 1 + 92 = 129 >= 128
+    char long_xml[512];
+    snprintf(long_xml, sizeof(long_xml),
+             "<plist><dict><key>NVRAM</key><dict><key>Add</key><dict>"
+             "<key>%s</key><dict><key>%s</key><string>v</string></dict>"
+             "</dict></dict></dict></plist>",
+             MUYU_CORE_APPLE_COMMON_GUID, long_name);
+    assert(muyu_core_parse_plist((const mc_u8 *)long_xml, strlen(long_xml), &cfg) == 0);
+    assert(cfg.fallback_used == 1 && cfg.parse_status == MC_ERR_OVERFLOW);
+
+    // 5. Partial PlatformInfo sets only the supplied field flag.
+    static const char kPartialPi[] =
+        "<plist><dict><key>PlatformInfo</key><dict><key>Generic</key><dict>"
+        "<key>SystemSerialNumber</key><string>ONLYSER123</string>"
+        "</dict></dict></dict></plist>";
+    assert(muyu_core_parse_plist((const mc_u8 *)kPartialPi, strlen(kPartialPi), &cfg) == 1);
+    assert(cfg.platform.present == 1);
+    assert(cfg.platform.has_serial == 1);
+    assert(cfg.platform.has_mlb == 0 && cfg.platform.has_rom == 0 && cfg.platform.has_ecid == 0);
+
+    // 6. Patch buffer defense-in-depth rejects lengths > MUYU_CORE_MAX_PATTERN_LEN.
+    uint8_t pbuf[16] = {0};
+    struct muyu_core_kernel_patch badp;
+    memset(&badp, 0, sizeof(badp));
+    badp.enabled = 1;
+    badp.replace_len = MUYU_CORE_MAX_PATTERN_LEN + 1U;
+    mc_u32 reps = 0;
+    assert(muyu_core_apply_patch_buffer(pbuf, sizeof(pbuf), &badp, &reps) == MC_PATCH_INVALID_SPEC);
+
+    // 7. Streaming merge handles > 200 tokens cleanly without dropping any.
+    static char many_base[2048];
+    size_t pos = 0;
+    for (int i = 0; i < 210; ++i) {
+        pos += (size_t)snprintf(many_base + pos, sizeof(many_base) - pos, "%sk%d=1", i ? " " : "", i);
+    }
+    static char many_out[2048];
+    mc_u32 ov = 0, add = 0;
+    assert(muyu_core_merge_boot_args(many_base, "k0=9 k210=2", many_out, sizeof(many_out), &ov, &add) == 1);
+    assert(ov == 1 && add == 1);
+    assert(strstr(many_out, "k0=9") != NULL && strstr(many_out, "k209=1") != NULL && strstr(many_out, "k210=2") != NULL);
+
+    // 8. Nested <dict/> and depth>1 decoy in Kernel.Block + __LINKEDIT excluded from mc_macho_span.
+    static uint8_t img[8192];
+    memset(img, 0, sizeof(img));
+    const uint64_t base_va = 0xFFFFFE0007000000ULL;
+    const char *prelink =
+        "<plist><dict><key>_PrelinkInfoDictionary</key><array>"
+        "<dict><key>Empty</key><dict/>"
+        "<key>Nested</key><dict><key>IOKitPersonalities</key><dict/></dict>"
+        "<key>CFBundleIdentifier</key><string>com.test.Nested</string>"
+        "<key>IOKitPersonalities</key><dict><key>Real</key><dict/></dict></dict>"
+        "</array></dict></plist>";
+    const size_t prelink_off = 0x1000;
+    const size_t prelink_len = strlen(prelink) + 1;
+    memcpy(img + prelink_off, prelink, prelink_len);
+    // __LINKEDIT decoy bytes outside __TEXT.
+    const size_t link_off = 0x1800;
+    put_le32(img + link_off, 0xCAFEBABEU);
+    put_le32(img + 0, 0xFEEDFACFU);
+    put_le32(img + 12, 2); // MH_EXECUTE
+    put_le32(img + 16, 2); // __PRELINK_INFO + __LINKEDIT
+    size_t lc = 32;
+    put_le32(img + lc + 0, 0x19);
+    put_le32(img + lc + 4, 72 + 80);
+    strcpy((char *)(img + lc + 8), "__PRELINK_INFO");
+    put_le64(img + lc + 24, base_va);
+    put_le64(img + lc + 32, 0x1600);
+    put_le64(img + lc + 40, 0);
+    put_le64(img + lc + 48, 0x1600);
+    put_le32(img + lc + 64, 1);
+    strcpy((char *)(img + lc + 72 + 0), "__info");
+    strcpy((char *)(img + lc + 72 + 16), "__PRELINK_INFO");
+    put_le64(img + lc + 72 + 32, base_va + prelink_off);
+    put_le64(img + lc + 72 + 40, prelink_len);
+    lc += 72 + 80;
+    put_le32(img + lc + 0, 0x19);
+    put_le32(img + lc + 4, 72);
+    strcpy((char *)(img + lc + 8), "__LINKEDIT");
+    put_le64(img + lc + 24, base_va + link_off);
+    put_le64(img + lc + 32, 0x200);
+    put_le64(img + lc + 40, link_off);
+    put_le64(img + lc + 48, 0x200);
+    lc += 72;
+    put_le32(img + 20, (uint32_t)(lc - 32));
+
+    struct muyu_core_kc_view kc;
+    memset(&kc, 0, sizeof(kc));
+    kc.mem = img;
+    kc.mem_size = sizeof(img);
+    kc.base_va = base_va;
+    kc.segment_count = 1;
+    kc.segments[0].address = base_va;
+    kc.segments[0].size = sizeof(img);
+    kc.segments[0].file_offset = 0;
+    kc.segments[0].file_size = sizeof(img);
+
+    muyu_core_init_defaults(&cfg);
+    cfg.block_count = 1;
+    strcpy(cfg.blocks[0].identifier, "com.test.Nested");
+    cfg.blocks[0].enabled = 1;
+    cfg.patch_count = 1;
+    strcpy(cfg.patches[0].identifier, "kernel");
+    cfg.patches[0].enabled = 1;
+    put_le32(cfg.patches[0].find, 0xCAFEBABEU);
+    cfg.patches[0].find_len = 4;
+    put_le32(cfg.patches[0].replace, 0x12345678U);
+    cfg.patches[0].replace_len = 4;
+
+    struct muyu_core_result res;
+    memset(&res, 0, sizeof(res));
+    muyu_core_apply_kernel_ops(&kc, &cfg, &res);
+    assert(res.blocks_applied == 1);
+    // __LINKEDIT decoy must NOT be patched!
+    assert(res.patches_failed == 1 && get_le32(img + link_off) == 0xCAFEBABEU);
+    // Nested decoy IOKitPersonalities stays intact; only top-level one neutralized!
+    const char *nested_pos = strstr((const char *)(img + prelink_off), "<key>Nested</key><dict><key>IOKitPersonalities</key>");
+    assert(nested_pos != NULL);
+    assert(strstr((const char *)(img + prelink_off), "<key>MuyuBlocked_IOKitP</key>") != NULL);
+    assert(strlen((const char *)(img + prelink_off)) + 1 == prelink_len);
+
+    // 9. darwin_nvram_delete_var rejects corrupt CRC-32.
+    uint8_t nv[256];
+    memset(nv, 0xFF, sizeof(nv));
+    memset(nv, 0, 24);
+    put_le32(nv + 0, 0x4E565633U);
+    put_le32(nv + 4, sizeof(nv));
+    put_le32(nv + 8, 1);
+    nv[14] = 1;
+    put_le32(nv + 16, 0);
+    put_le32(nv + 20, sizeof(nv));
+    assert(darwin_nvram_set_var(nv, sizeof(nv), "foo", (const UINT8 *)"bar", 3));
+    // Corrupt CRC-32 field (offset 24 + 32 = 56).
+    nv[56] ^= 0xFF;
+    assert(darwin_nvram_delete_var(nv, sizeof(nv), "foo") == FALSE);
+}
+
 static void test_parse_real_sample_plist(void)
 {
     FILE *fp = fopen("boards/muyu/Sample.plist", "rb");
@@ -524,6 +717,7 @@ int main(void)
     test_patch_semantics();
     test_fileset_block_and_patch();
     test_nvram_delete();
+    test_review_edge_cases();
     test_parse_real_sample_plist();
     printf("muyucore_test passed\n");
     return 0;

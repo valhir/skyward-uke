@@ -475,21 +475,29 @@ TryBundle:
         goto FailBeforeExit;
     }
     DEVICE_IDENTITY effectiveId = identity;
+    BOOLEAN hasEcid = identity.Present;
+    BOOLEAN hasMac = identity.Present;
+    BOOLEAN hasSerial = identity.Present;
+    BOOLEAN hasMlb = identity.Present;
     if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.platform.present) {
         if (!identity.Present) ZeroMem(&effectiveId, sizeof(effectiveId));
         if (mMuyuCoreCfg.platform.has_ecid) {
             CopyMem(effectiveId.Ecid, mMuyuCoreCfg.platform.ecid, sizeof(effectiveId.Ecid));
+            hasEcid = TRUE;
         }
         if (mMuyuCoreCfg.platform.has_rom) {
             CopyMem(effectiveId.WifiMac, mMuyuCoreCfg.platform.rom, sizeof(effectiveId.WifiMac));
+            hasMac = TRUE;
         }
         if (mMuyuCoreCfg.platform.has_serial) {
             CopyMem(effectiveId.Serial, mMuyuCoreCfg.platform.serial, DARWIN_SERIAL_LEN + 1U);
+            hasSerial = TRUE;
         }
         if (mMuyuCoreCfg.platform.has_mlb) {
             CopyMem(effectiveId.Mlb, mMuyuCoreCfg.platform.mlb, DARWIN_MLB_LEN + 1U);
+            hasMlb = TRUE;
         }
-        effectiveId.Present = TRUE;
+        effectiveId.Present = (hasEcid || hasMac || hasSerial || hasMlb);
         mMuyuCoreRes.identity_source = MC_IDENTITY_CONFIG_PLIST;
     } else if (identity.Present) {
         mMuyuCoreRes.identity_source = MC_IDENTITY_IDENTITY_BIN;
@@ -498,20 +506,32 @@ TryBundle:
     }
 
     if (effectiveId.Present) {
-        set_chosen(box, tree, "unique-chip-id", effectiveId.Ecid, sizeof(effectiveId.Ecid));
-        set_chosen(box, tree, "mac-address-wifi0", effectiveId.WifiMac, sizeof(effectiveId.WifiMac));
-        UINTN npos = 0, nlen = 0;
-        UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
-        BOOLEAN nv_ok = nvram &&
-            darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB",
-                                 (const UINT8 *)effectiveId.Mlb, DARWIN_MLB_LEN) &&
-            darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM",
-                                 effectiveId.WifiMac, DARWIN_ROM_LEN);
-        checkpoint(box, nv_ok ? "DarwinBoot NVRAM MLB/ROM applied\n" : "DarwinBoot NVRAM MLB/ROM skipped\n");
-        if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "serial-number",
+        if (hasEcid) {
+            set_chosen(box, tree, "unique-chip-id", effectiveId.Ecid, sizeof(effectiveId.Ecid));
+        }
+        if (hasMac) {
+            set_chosen(box, tree, "mac-address-wifi0", effectiveId.WifiMac, sizeof(effectiveId.WifiMac));
+        }
+        if (hasMlb || hasMac) {
+            UINTN npos = 0, nlen = 0;
+            UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
+            BOOLEAN nv_ok = nvram != NULL;
+            if (nv_ok && hasMlb) {
+                nv_ok = darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB",
+                                             (const UINT8 *)effectiveId.Mlb, DARWIN_MLB_LEN) && nv_ok;
+            }
+            if (nv_ok && hasMac) {
+                nv_ok = darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM",
+                                             effectiveId.WifiMac, DARWIN_ROM_LEN) && nv_ok;
+            }
+            checkpoint(box, nv_ok ? "DarwinBoot NVRAM MLB/ROM applied\n" : "DarwinBoot NVRAM MLB/ROM skipped\n");
+        }
+        if (hasSerial &&
+            darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "serial-number",
                                          (const UINT8 *)effectiveId.Serial, DARWIN_SERIAL_LEN + 1U))
             checkpoint(box, "DarwinBoot serial-number applied\n");
-        if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "mlb-serial-number",
+        if (hasMlb &&
+            darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "mlb-serial-number",
                                          (const UINT8 *)effectiveId.Mlb, DARWIN_MLB_LEN + 1U))
             checkpoint(box, "DarwinBoot mlb-serial-number applied\n");
         if (tree_bytes != input->tree_bytes) {
@@ -687,10 +707,23 @@ TryBundle:
         if (muyu_core_split_boot_args(cur, args->CommandLine, MUYU_CORE_HEAD_CAP,
                                       mMuyuTailBuf, sizeof(mMuyuTailBuf))) {
             UINTN tailBytes = AsciiStrLen(mMuyuTailBuf);
+            UINTN epos = 0, elen = 0;
+            BOOLEAN hadTail = chosen_property(tree, &epos, 0, "piano-boot-args", &elen) != NULL;
+            BOOLEAN tailOk = TRUE;
             if (tailBytes > 0) {
-                (VOID)muyu_adt_set_chosen_property(
+                tailOk = muyu_adt_set_chosen_property(
                     tree, &tree_bytes, tree_cap, "piano-boot-args",
-                    (const mm_u8 *)mMuyuTailBuf, tailBytes + 1U);
+                    (const mm_u8 *)mMuyuTailBuf, tailBytes + 1U) != 0;
+            } else if (hadTail) {
+                static const mm_u8 kEmptyTail[1] = { 0 };
+                tailOk = muyu_adt_set_chosen_property(
+                    tree, &tree_bytes, tree_cap, "piano-boot-args",
+                    kEmptyTail, sizeof(kEmptyTail)) != 0;
+            }
+            if (!tailOk) {
+                checkpoint(box, "DarwinBoot piano-boot-args update failed; keeping bundle args\n");
+                CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
+                append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
             }
         } else {
             checkpoint(box, "DarwinBoot boot-args split overflow; keeping bundle args\n");

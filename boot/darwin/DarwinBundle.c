@@ -392,9 +392,17 @@ BOOLEAN darwin_nvram_delete_var(UINT8 *nv, UINTN sz, const CHAR8 *name)
             entry_dlen > sz - off - V3_VAR_HDR_BYTES - entry_nlen)
             return FALSE;
         const UINT8 *entry_name = vh + V3_VAR_HDR_BYTES;
+        if (entry_name[entry_nlen - 1U] != '\0') return FALSE;
+        for (UINTN i = 0; i < entry_nlen - 1U; ++i) {
+            if (!entry_name[i] || entry_name[i] == '=') return FALSE;
+        }
+        const UINT8 *entry_data = entry_name + entry_nlen;
+        if (darwin_crc32(entry_data, entry_dlen) != darwin_le32(vh + 32U)) return FALSE;
+
         UINTN entry_len = V3_VAR_HDR_BYTES + entry_nlen + entry_dlen;
         if (!CompareMem(vh + 16U, dest_guid, 16U) && entry_nlen == var_nlen + 1U &&
             !CompareMem(entry_name, var_name, var_nlen)) {
+            if (found) return FALSE;
             found = TRUE;
             match_off = off;
             match_len = entry_len;
