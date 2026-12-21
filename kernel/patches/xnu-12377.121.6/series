@@ -163,4 +163,3 @@ local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch
 local/vm-scale-compressor-free-reserved-limit-4k-parity.patch
 local/persona-serve-pidinfo-by-audit-token.patch
 local/macos-swapin-io-priority.patch
-local/sandbox-allow-ro-gpubundles-exec-mmap.patch

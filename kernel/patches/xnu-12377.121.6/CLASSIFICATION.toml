@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 90
+local = 89
 platform = 3
 
 [categories]
@@ -953,8 +953,3 @@ summary = "[PATCH] vm: boost demand swap-in I/O tier until next user boundary"
 risk = "本仓默认传 native-ufs-root=1 故默认开启（vm_compressor=2 下不触发；vm_compressor=4 下可用 vm-swapin-io=0 关闭）；sysctl 位于 #if COMPRESSOR_PAGEOUT_CHEADS_MAX_COUNT > 1 且在 #if DEVELOPMENT || DEBUG 之外；sleh.c 入口清零覆盖下次 user abort/SVC；待 colima 构建与实机 A/B 验证"
 duplicate_check = "导入自 UniXNU@ffab0a3（保留原 diff 并补全 SPDX/来源头），未发现与本索引中其他条目重复"
 
-[patches."local/sandbox-allow-ro-gpubundles-exec-mmap.patch"]
-classification = "generic_k27"
-summary = "[PATCH] mac: allow Sandbox read-only exec mmap of /Library/GPUBundles"
-risk = "仅在 MNT_RDONLY 挂载的 /Library/GPUBundles/（及 project-image bindfs 源路径）上，放行 Sandbox 策略对只读 MAP_PRIVATE exec mmap 的拒绝；AMFI/trustcache 及其他 MAC 策略完全保持原样；可用 native-gpubundles-exec=0 关闭"
-duplicate_check = "本仓原创局部补丁，未发现与本索引中其他条目重复"
