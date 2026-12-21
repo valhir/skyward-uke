@@ -709,6 +709,197 @@ static void test_parse_real_sample_plist(void)
     assert(cfg.platform.present == 0); // Empty placeholders fall back to IDENTITY.BIN
 }
 
+static size_t align4_sz(size_t n) { return (n + 3U) & ~3U; }
+
+static size_t adt_append_prop_raw(uint8_t *buf, size_t off, const char *name, const void *val, uint32_t vlen)
+{
+    memset(buf + off, 0, 36U);
+    strncpy((char *)(buf + off), name, 31U);
+    put_le32(buf + off + 32U, vlen);
+    off += 36U;
+    if (vlen > 0 && val) memcpy(buf + off, val, vlen);
+    size_t pad = align4_sz(vlen);
+    if (pad > vlen) memset(buf + off + vlen, 0, pad - vlen);
+    return off + pad;
+}
+
+static size_t build_test_adt(uint8_t *buf)
+{
+    // Root "/" with prop "name"="device-tree\0", 2 children: "chosen", "arm-io".
+    size_t off = 0;
+    put_le32(buf + off, 1U);      // root props
+    put_le32(buf + off + 4U, 2U); // root children
+    off += 8U;
+    off = adt_append_prop_raw(buf, off, "name", "device-tree", 12U);
+
+    // Child 1: /chosen (2 props: name, existing-u32)
+    put_le32(buf + off, 2U);
+    put_le32(buf + off + 4U, 0U);
+    off += 8U;
+    off = adt_append_prop_raw(buf, off, "name", "chosen", 7U);
+    uint8_t old_val[4] = { 0x11, 0x22, 0x33, 0x44 };
+    off = adt_append_prop_raw(buf, off, "existing-u32", old_val, 4U);
+
+    // Child 2: /arm-io (1 prop: name, 0 children)
+    put_le32(buf + off, 1U);
+    put_le32(buf + off + 4U, 0U);
+    off += 8U;
+    off = adt_append_prop_raw(buf, off, "name", "arm-io", 7U);
+    return off;
+}
+
+static int find_adt_prop(const uint8_t *tree, size_t tlen, size_t *pos, const char *target_path,
+                         const char *cur_path, const char *prop_key, const uint8_t **out_val, uint32_t *out_len)
+{
+    if (*pos + 8U > tlen) return -1;
+    uint32_t nprops = get_le32(tree + *pos);
+    uint32_t nchild = get_le32(tree + *pos + 4U);
+    *pos += 8U;
+    char node_name[32] = {0};
+    const uint8_t *hit_val = NULL;
+    uint32_t hit_len = 0;
+    for (uint32_t i = 0; i < nprops; ++i) {
+        if (*pos + 36U > tlen) return -1;
+        const char *pn = (const char *)(tree + *pos);
+        uint32_t vl = get_le32(tree + *pos + 32U);
+        *pos += 36U;
+        size_t pad = align4_sz(vl);
+        if (*pos + pad > tlen) return -1;
+        if (strcmp(pn, "name") == 0 && vl > 0) {
+            size_t cl = vl < 31U ? vl : 31U;
+            memcpy(node_name, tree + *pos, cl);
+            node_name[cl] = '\0';
+        }
+        if (strcmp(pn, prop_key) == 0) {
+            hit_val = tree + *pos;
+            hit_len = vl;
+        }
+        *pos += pad;
+    }
+    char my_path[128];
+    if (cur_path[0] == '\0') {
+        strcpy(my_path, "/");
+    } else if (strcmp(cur_path, "/") == 0) {
+        snprintf(my_path, sizeof(my_path), "/%s", node_name);
+    } else {
+        snprintf(my_path, sizeof(my_path), "%s/%s", cur_path, node_name);
+    }
+    if (strcmp(my_path, target_path) == 0 && hit_val != NULL) {
+        *out_val = hit_val;
+        *out_len = hit_len;
+        return 1;
+    }
+    for (uint32_t i = 0; i < nchild; ++i) {
+        int r = find_adt_prop(tree, tlen, pos, target_path, my_path, prop_key, out_val, out_len);
+        if (r != 0) return r;
+    }
+    return 0;
+}
+
+static void test_device_properties_adt_injection(void)
+{
+    static const char kXml[] =
+        "<plist version=\"1.0\"><dict>"
+        "  <key>DeviceProperties</key><dict>"
+        "    <key>Add</key><dict>"
+        "      <key>/</key><dict>"
+        "        <key>root-tag</key><string>muyu</string>"
+        "      </dict>"
+        "      <key>/chosen</key><dict>"
+        "        <key>existing-u32</key><integer>42</integer>"
+        "        <key>flag-true</key><true/>"
+        "        <key>flag-false</key><false/>"
+        "        <key>big-u64</key><integer>0x0102030405060708</integer>"
+        "      </dict>"
+        "      <key>/arm-io/dpu</key><dict>"
+        "        <key>piano-dpu-flip</key><integer>4</integer>"
+        "        <key>raw-blob</key><data>qrvM3Q==</data>"
+        "      </dict>"
+        "      <key>/arm-io/sub/leaf</key><dict>"
+        "        <key>hello</key><string>world</string>"
+        "      </dict>"
+        "    </dict>"
+        "  </dict>"
+        "</dict></plist>";
+
+    static struct muyu_core_config cfg;
+    assert(muyu_core_parse_plist((const mc_u8 *)kXml, sizeof(kXml) - 1U, &cfg) == 1);
+    assert(cfg.devprop_count == 8U);
+
+    uint8_t adt[2048];
+    memset(adt, 0, sizeof(adt));
+    mc_size tlen = build_test_adt(adt);
+    struct muyu_core_result res;
+    memset(&res, 0, sizeof(res));
+
+    assert(muyu_core_apply_device_properties(adt, &tlen, sizeof(adt), &cfg, &res) == 1);
+    assert(res.devprops_applied == 8U);
+    assert(res.devprops_failed == 0U);
+    assert(res.devprops_nodes_created == 3U); // dpu, sub, leaf
+
+    // Verify every injected value.
+    size_t pos = 0;
+    const uint8_t *val = NULL;
+    uint32_t vlen = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/", "", "root-tag", &val, &vlen) == 1);
+    assert(vlen == 5U && memcmp(val, "muyu\0", 5U) == 0);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/chosen", "", "existing-u32", &val, &vlen) == 1);
+    assert(vlen == 4U && get_le32(val) == 42U);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/chosen", "", "flag-true", &val, &vlen) == 1);
+    assert(vlen == 4U && get_le32(val) == 1U);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/chosen", "", "flag-false", &val, &vlen) == 1);
+    assert(vlen == 4U && get_le32(val) == 0U);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/chosen", "", "big-u64", &val, &vlen) == 1);
+    assert(vlen == 8U && val[0] == 0x08 && val[7] == 0x01);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/arm-io/dpu", "", "piano-dpu-flip", &val, &vlen) == 1);
+    assert(vlen == 4U && get_le32(val) == 4U);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/arm-io/dpu", "", "raw-blob", &val, &vlen) == 1);
+    assert(vlen == 4U && val[0] == 0xAA && val[1] == 0xBB && val[2] == 0xCC && val[3] == 0xDD);
+
+    pos = 0;
+    assert(find_adt_prop(adt, tlen, &pos, "/arm-io/sub/leaf", "", "hello", &val, &vlen) == 1);
+    assert(vlen == 6U && memcmp(val, "world\0", 6U) == 0);
+
+    // Format applied summary contains dpr=8/8.
+    char summary[MUYU_CORE_MAX_APPLIED_LEN];
+    mc_size slen = muyu_core_format_applied(&cfg, &res, summary, sizeof(summary));
+    assert(slen > 0 && strstr(summary, "dpr=8/8") != NULL);
+
+    // Atomic failure checks: invalid path, reserved "name" key, out-of-space cap.
+    uint8_t snap[2048];
+    memcpy(snap, adt, tlen);
+    mc_size saved_len = tlen;
+    static struct muyu_core_config bad_cfg;
+    muyu_core_init_defaults(&bad_cfg);
+    bad_cfg.devprop_count = 3U;
+    strcpy(bad_cfg.devprops[0].path, "no-leading-slash");
+    strcpy(bad_cfg.devprops[0].key, "k");
+    strcpy(bad_cfg.devprops[1].path, "/chosen");
+    strcpy(bad_cfg.devprops[1].key, "name");
+    strcpy(bad_cfg.devprops[2].path, "/chosen/new-node");
+    strcpy(bad_cfg.devprops[2].key, "k");
+    bad_cfg.devprops[2].len = 4U;
+    memset(&res, 0, sizeof(res));
+    assert(muyu_core_apply_device_properties(adt, &tlen, tlen + 16U, &bad_cfg, &res) == 0);
+    assert(res.devprops_applied == 0U && res.devprops_failed == 3U);
+    assert(tlen == saved_len && memcmp(adt, snap, saved_len) == 0);
+    assert(res.diags[0].is_patch == 2U && res.diags[0].status == MC_DEVPROP_INVALID_PATH);
+    assert(res.diags[1].is_patch == 2U && res.diags[1].status == MC_DEVPROP_INVALID_KEY);
+    assert(res.diags[2].is_patch == 2U && res.diags[2].status == MC_DEVPROP_NO_SPACE);
+}
+
 int main(void)
 {
     test_plist_parse_full();
@@ -718,6 +909,7 @@ int main(void)
     test_fileset_block_and_patch();
     test_nvram_delete();
     test_review_edge_cases();
+    test_device_properties_adt_injection();
     test_parse_real_sample_plist();
     printf("muyucore_test passed\n");
     return 0;

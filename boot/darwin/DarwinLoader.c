@@ -59,18 +59,25 @@ STATIC CHAR8                     mMuyuReqBootArgs[1024];
 STATIC CHAR8                     mMuyuTailBuf[MUYU_CORE_MAX_BOOT_ARGS];
 STATIC CHAR8                     mMuyuAppliedBuf[MUYU_CORE_MAX_APPLIED_LEN];
 
-static void checkpoint_muyucore_diags(struct mailbox *box, const struct muyu_core_result *res)
+static void checkpoint_muyucore_diags_from(struct mailbox *box, const struct muyu_core_result *res, UINT32 start)
 {
-    for (UINT32 i = 0; i < res->diag_count && i < MUYU_CORE_MAX_DIAG_ENTRIES; ++i) {
+    for (UINT32 i = start; i < res->diag_count && i < MUYU_CORE_MAX_DIAG_ENTRIES; ++i) {
         const struct muyu_core_diag_entry *d = &res->diags[i];
-        checkpoint(box, d->is_patch ? "DarwinBoot kp[" : "DarwinBoot kb[");
+        const char *kind = (d->is_patch == 2U) ? "DarwinBoot dp[" : (d->is_patch ? "DarwinBoot kp[" : "DarwinBoot kb[");
+        const char *st = (d->is_patch == 2U)
+            ? muyu_core_devprop_status_str((enum muyu_core_devprop_status)d->status)
+            : (d->is_patch
+                ? muyu_core_patch_status_str((enum muyu_core_patch_status)d->status)
+                : muyu_core_block_status_str((enum muyu_core_block_status)d->status));
+        checkpoint(box, kind);
         checkpoint_u32(box, d->index);
         checkpoint(box, "]=");
-        checkpoint(box, d->is_patch
-            ? muyu_core_patch_status_str((enum muyu_core_patch_status)d->status)
-            : muyu_core_block_status_str((enum muyu_core_block_status)d->status));
-        if (d->is_patch && d->status == MC_PATCH_APPLIED) {
+        checkpoint(box, st);
+        if (d->is_patch == 1U && d->status == MC_PATCH_APPLIED) {
             checkpoint(box, " x");
+            checkpoint_u32(box, d->replacements);
+        } else if (d->is_patch == 2U && d->status == MC_DEVPROP_CREATED_NODE) {
+            checkpoint(box, " +");
             checkpoint_u32(box, d->replacements);
         }
         if (d->text[0] != '\0') {
@@ -79,6 +86,11 @@ static void checkpoint_muyucore_diags(struct mailbox *box, const struct muyu_cor
         }
         checkpoint(box, "\n");
     }
+}
+
+static void checkpoint_muyucore_diags(struct mailbox *box, const struct muyu_core_result *res)
+{
+    checkpoint_muyucore_diags_from(box, res, 0U);
 }
 
 static void copy_wide_to_ascii(CHAR8 *dst, UINTN cap, CONST CHAR16 *src)
@@ -737,6 +749,19 @@ TryBundle:
         }
     } else {
         append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    }
+
+    // Inject DeviceProperties.Add entries (and Misc.Debug.DevProxy when enabled).
+    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.devprop_count > 0) {
+        UINT32 diagStart = mMuyuCoreRes.diag_count;
+        (VOID)muyu_core_apply_device_properties(tree, &tree_bytes, tree_cap, &mMuyuCoreCfg, &mMuyuCoreRes);
+        checkpoint_muyucore_diags_from(box, &mMuyuCoreRes, diagStart);
+    }
+    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.dev_proxy) {
+        static const mm_u8 kDevProxyOn[4] = { 1, 0, 0, 0 };
+        (VOID)muyu_adt_set_chosen_property(
+            tree, &tree_bytes, tree_cap, "Misc.Debug.DevProxy",
+            kDevProxyOn, sizeof(kDevProxyOn));
     }
 
     // Publish /chosen/muyucore-applied and emit concise DBGC summary.

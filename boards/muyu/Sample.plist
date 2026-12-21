@@ -16,6 +16,22 @@
 -->
 <plist version="1.0">
 <dict>
+	<key>DeviceProperties</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+			<!--
+			  Inject properties directly into Apple Device Tree (ADT) nodes by path.
+			  Missing nodes are created automatically under existing ancestors.
+			  Example:
+			  <key>/arm-io/dpu</key>
+			  <dict>
+				<key>piano-dpu-flip</key>
+				<integer>4</integer>
+			  </dict>
+			-->
+		</dict>
+	</dict>
 	<key>Kernel</key>
 	<dict>
 		<key>Block</key>
