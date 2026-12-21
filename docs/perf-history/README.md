@@ -37,7 +37,8 @@ Every JSON record in this directory uses `schema_version: 1`:
 | `long_frame_pct` | `number` | `0..100` | Percentage of frames classified as long/jank |
 | `dpu_us` | `number` | `>= 0` | DPU flip work time p50 in microseconds |
 | `timebase_traps` | `int` | `>= 0` | Slow-path EL0 timebase trap count |
-| `idle_wakes_per_s` | `number` | `>= 0` | Total idle CPU wakeups per second (`timer + ipi`) |
+| `total_wakes_per_s` | `number` | `>= 0` | Total idle CPU wakeups per second (`timer + ipi`, including WindowServer fixed ~240/s at 120 Hz); legacy alias: `idle_wakes_per_s` |
+| `kernel_wakes_per_s` | `number` (optional) | `>= 0` | Kernel-only idle wakeups per second excluding WindowServer fixed cadence |
 | `soc_max_c` | `number` | finite `°C` | Maximum SoC TSENS temperature |
 
 Optional `metrics` fields include `idle_load_mw`, `idle_load_mw_min`, `idle_load_mw_max`, `idle_wakes_breakdown`, `cpuidle_l3_off_pct` (`{"E": float, "P": float, "X": float}`), `cpuidle_rail_pc_pct`, `drag_peak_soc_c`, and `cpu_live_mhz`.
@@ -50,10 +51,13 @@ Promotion fails (`gate_pass=false`, exit code `1`) if **any** of the following h
 2. **Long-frame rate**: `long_frame_pct` exceeds the baseline/threshold (`0.691%` by default; overridable with `--max-long-frame-pct`).
 3. **DPU p50 latency**: `dpu_us > 30.0 µs`.
 4. **Timebase traps**: `timebase_traps > 0`.
-5. **Idle wake budget** (`--phase 1|2|3`): `idle_wakes_per_s >= budget`:
-   - Phase 1: `< 3500 wakes/s`
-   - Phase 2: `< 300 wakes/s`
-   - Phase 3: `< 100 wakes/s`
+5. **Idle wake budgets** (`--phase 1|2|3`):
+   - Total wakeups (`total_wakes_per_s`, legacy alias `idle_wakes_per_s`) fail if `>= budget`:
+     - Phase 1: `< 3500 wakes/s`
+     - Phase 2: `< 300 wakes/s` (includes WindowServer's fixed ~240/s at 120 Hz)
+     - Phase 3: `< 100 wakes/s`
+   - Kernel-only wakeups (`kernel_wakes_per_s`, when present) fail if exceeding the phase target:
+     - Phase 2: `<= 200.0 wakes/s` (excludes WindowServer's fixed cadence so kernel improvements are not masked)
 6. **Thermal ceiling**: `soc_max_c >= 80.0 °C`.
 
 Phase 2 deep-idle residency targets (reported as warnings if below target when `cpuidle_l3_off_pct` is present):
@@ -68,9 +72,11 @@ Idle power targets (reference in `baseline.json`):
 
 Schema v1 remains backward-compatible: candidates that omit the optional top-level `subsystems` object emit a warning in legacy mode, or fail when `--require-subsystems` is passed. When `subsystems` is present, every populated metric is strictly type-validated and gated against `targets.subsystems` in `baseline.json` (unpopulated `null` targets warn non-blockingly until baselined on hardware):
 
-- `wifi`: `tcp_mbps` (`wifi_tcp_mbps_min: 20.0` MB/s), `udp_mbps` (optional), `rtt_p50_ms` (`wifi_rtt_p50_ms_max: 10.0` ms)
-- `storage`: `seq_read_mbps`, `seq_write_mbps`, `rand4k_read_iops`, `rand4k_write_iops` (targets `null` until measured)
-- `usb_ncm`: `throughput_mbps` (target `null` until measured)
+Throughput keys use `_MBps` (megabytes per second, `MB/s`); legacy `_mbps` keys are rejected by schema validation.
+
+- `wifi`: `tcp_MBps` (`wifi_tcp_MBps_min: 20.0` MB/s), `udp_MBps` (optional), `rtt_p50_ms` (`wifi_rtt_p50_ms_max: 10.0` ms)
+- `storage`: `seq_read_MBps`, `seq_write_MBps`, `rand4k_read_iops`, `rand4k_write_iops` (targets `null` until measured)
+- `usb_ncm`: `throughput_MBps` (target `null` until measured)
 - `bluetooth`: `disconnects`, `timeouts`, `error_count` (max `0`), `rssi_dbm` (optional, target `null` until measured)
 - `audio`: `audio_xruns`, `audio_underruns` (placeholder hook; non-blocking until baseline targets are populated)
 

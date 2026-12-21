@@ -26,6 +26,17 @@ DEFAULT_PHASE_WAKE_BUDGETS: dict[int, float] = {
     2: 300.0,
     3: 100.0,
 }
+DEFAULT_PHASE_KERNEL_WAKE_BUDGETS: dict[int, float] = {
+    2: 200.0,
+}
+TOTAL_WAKES_SEMANTICS = (
+    "Total idle CPU wakeups/s (timer + IPI, including WindowServer fixed ~240/s at 120 Hz). "
+    "Legacy alias: idle_wakes_per_s. Pass condition: strictly < phase_wake_budgets_per_s[phase]."
+)
+KERNEL_WAKES_SEMANTICS = (
+    "Kernel-only idle wakeups/s excluding WindowServer fixed display cadence (~240/s at 120 Hz). "
+    "Pass condition (Phase 2): <= phase_kernel_wake_budgets_per_s['2'] (200.0 wakes/s)."
+)
 DEFAULT_L3_OFF_MIN_PCT: dict[str, float] = {
     "E": 50.0,
     "P": 80.0,
@@ -34,14 +45,14 @@ DEFAULT_L3_OFF_MIN_PCT: dict[str, float] = {
 
 # (section, field, target_key, direction, value_kind, unit, audio_placeholder)
 SUBSYSTEM_METRIC_SPECS: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
-    ("wifi", "tcp_mbps", "wifi_tcp_mbps_min", "min", "number", "MB/s", False),
-    ("wifi", "udp_mbps", "wifi_udp_mbps_min", "min", "number", "MB/s", False),
+    ("wifi", "tcp_MBps", "wifi_tcp_MBps_min", "min", "number", "MB/s", False),
+    ("wifi", "udp_MBps", "wifi_udp_MBps_min", "min", "number", "MB/s", False),
     ("wifi", "rtt_p50_ms", "wifi_rtt_p50_ms_max", "max", "number", "ms", False),
-    ("storage", "seq_read_mbps", "storage_seq_read_mbps_min", "min", "number", "MB/s", False),
-    ("storage", "seq_write_mbps", "storage_seq_write_mbps_min", "min", "number", "MB/s", False),
+    ("storage", "seq_read_MBps", "storage_seq_read_MBps_min", "min", "number", "MB/s", False),
+    ("storage", "seq_write_MBps", "storage_seq_write_MBps_min", "min", "number", "MB/s", False),
     ("storage", "rand4k_read_iops", "storage_rand4k_read_iops_min", "min", "number", "IOPS", False),
     ("storage", "rand4k_write_iops", "storage_rand4k_write_iops_min", "min", "number", "IOPS", False),
-    ("usb_ncm", "throughput_mbps", "usb_ncm_mbps_min", "min", "number", "MB/s", False),
+    ("usb_ncm", "throughput_MBps", "usb_ncm_MBps_min", "min", "number", "MB/s", False),
     ("bluetooth", "disconnects", "bt_disconnects_max", "max", "int", "count", False),
     ("bluetooth", "timeouts", "bt_timeouts_max", "max", "int", "count", False),
     ("bluetooth", "error_count", "bt_error_count_max", "max", "int", "count", False),
@@ -49,6 +60,21 @@ SUBSYSTEM_METRIC_SPECS: tuple[tuple[str, str, str, str, str, str, bool], ...] = 
     ("audio", "audio_xruns", "audio_xruns_max", "max", "int", "count", True),
     ("audio", "audio_underruns", "audio_underruns_max", "max", "int", "count", True),
 )
+
+DEPRECATED_SUBSYSTEM_FIELD_RENAMES: dict[tuple[str, str], str] = {
+    ("wifi", "tcp_mbps"): "tcp_MBps",
+    ("wifi", "udp_mbps"): "udp_MBps",
+    ("storage", "seq_read_mbps"): "seq_read_MBps",
+    ("storage", "seq_write_mbps"): "seq_write_MBps",
+    ("usb_ncm", "throughput_mbps"): "throughput_MBps",
+}
+DEPRECATED_SUBSYSTEM_TARGET_RENAMES: dict[str, str] = {
+    "wifi_tcp_mbps_min": "wifi_tcp_MBps_min",
+    "wifi_udp_mbps_min": "wifi_udp_MBps_min",
+    "storage_seq_read_mbps_min": "storage_seq_read_MBps_min",
+    "storage_seq_write_mbps_min": "storage_seq_write_MBps_min",
+    "usb_ncm_mbps_min": "usb_ncm_MBps_min",
+}
 
 SUBSYSTEM_SECTIONS: tuple[str, ...] = ("wifi", "storage", "usb_ncm", "bluetooth", "audio")
 _SUBSYSTEM_SPEC_BY_SECTION: dict[str, dict[str, str]] = {}
@@ -91,6 +117,45 @@ def _validate_metric_value(val: Any, vkind: str, label: str) -> None:
         raise ValueError(f"unknown value kind: {vkind}")
 
 
+def _resolve_total_wakes(metrics: dict[str, Any], *, kind: str) -> tuple[float, str]:
+    """Return (value, source_field) for total_wakes_per_s or legacy alias idle_wakes_per_s."""
+    has_total = "total_wakes_per_s" in metrics and metrics["total_wakes_per_s"] is not None
+    has_idle = "idle_wakes_per_s" in metrics and metrics["idle_wakes_per_s"] is not None
+    if not has_total and not has_idle:
+        raise SchemaError(
+            f"{kind}: missing required metric 'metrics.total_wakes_per_s' "
+            "(or legacy alias 'metrics.idle_wakes_per_s')"
+        )
+    if has_total:
+        val = metrics["total_wakes_per_s"]
+        if not _is_number(val):
+            raise SchemaError(
+                f"{kind}: 'metrics.total_wakes_per_s' must be a finite number, got {val!r}"
+            )
+        if float(val) < 0.0:
+            raise SchemaError(f"{kind}: 'metrics.total_wakes_per_s' must be >= 0")
+    if has_idle:
+        val = metrics["idle_wakes_per_s"]
+        if not _is_number(val):
+            raise SchemaError(
+                f"{kind}: 'metrics.idle_wakes_per_s' must be a finite number, got {val!r}"
+            )
+        if float(val) < 0.0:
+            raise SchemaError(f"{kind}: 'metrics.idle_wakes_per_s' must be >= 0")
+    if has_total and has_idle:
+        t_val = float(metrics["total_wakes_per_s"])
+        i_val = float(metrics["idle_wakes_per_s"])
+        if not math.isclose(t_val, i_val, rel_tol=0.0, abs_tol=1e-9):
+            raise SchemaError(
+                f"{kind}: 'metrics.total_wakes_per_s' ({t_val!r}) conflicts with "
+                f"legacy alias 'metrics.idle_wakes_per_s' ({i_val!r})"
+            )
+        return t_val, "total_wakes_per_s"
+    if has_total:
+        return float(metrics["total_wakes_per_s"]), "total_wakes_per_s"
+    return float(metrics["idle_wakes_per_s"]), "idle_wakes_per_s"
+
+
 def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
     """Validate a perf-history v1 record (baseline or candidate)."""
     if not isinstance(data, dict):
@@ -108,7 +173,6 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
         "avg_fps",
         "long_frame_pct",
         "dpu_us",
-        "idle_wakes_per_s",
         "soc_max_c",
     )
     for key in required_numeric:
@@ -123,8 +187,17 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
         raise SchemaError(f"{kind}: 'metrics.long_frame_pct' must be in [0, 100]")
     if float(metrics["dpu_us"]) < 0.0:
         raise SchemaError(f"{kind}: 'metrics.dpu_us' must be >= 0")
-    if float(metrics["idle_wakes_per_s"]) < 0.0:
-        raise SchemaError(f"{kind}: 'metrics.idle_wakes_per_s' must be >= 0")
+
+    _resolve_total_wakes(metrics, kind=kind)
+
+    if "kernel_wakes_per_s" in metrics and metrics["kernel_wakes_per_s"] is not None:
+        kw = metrics["kernel_wakes_per_s"]
+        if not _is_number(kw):
+            raise SchemaError(
+                f"{kind}: 'metrics.kernel_wakes_per_s' must be a finite number, got {kw!r}"
+            )
+        if float(kw) < 0.0:
+            raise SchemaError(f"{kind}: 'metrics.kernel_wakes_per_s' must be >= 0")
 
     if "timebase_traps" not in metrics:
         raise SchemaError(f"{kind}: missing required metric 'metrics.timebase_traps'")
@@ -153,6 +226,14 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
             sec_obj = subsys[sec]
             if not isinstance(sec_obj, dict):
                 raise SchemaError(f"{kind}: 'subsystems.{sec}' must be an object")
+            for old_fld, new_fld in (
+                (old, new) for (s, old), new in DEPRECATED_SUBSYSTEM_FIELD_RENAMES.items() if s == sec
+            ):
+                if old_fld in sec_obj:
+                    raise SchemaError(
+                        f"{kind}: deprecated key 'subsystems.{sec}.{old_fld}' was renamed to "
+                        f"'subsystems.{sec}.{new_fld}' (unit is MB/s, not Mbps)"
+                    )
             for fld, vkind in fields.items():
                 if fld in sec_obj and sec_obj[fld] is not None:
                     _validate_metric_value(sec_obj[fld], vkind, f"{kind}: 'subsystems.{sec}.{fld}'")
@@ -161,19 +242,28 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
         targets = data["targets"]
         if not isinstance(targets, dict):
             raise SchemaError("baseline: 'targets' must be an object")
-        if "phase_wake_budgets_per_s" in targets:
-            budgets = targets["phase_wake_budgets_per_s"]
-            if not isinstance(budgets, dict):
-                raise SchemaError("baseline: 'targets.phase_wake_budgets_per_s' must be an object")
-            for p_key, p_val in budgets.items():
-                if not _is_number(p_val) or float(p_val) <= 0.0:
-                    raise SchemaError(
-                        f"baseline: 'targets.phase_wake_budgets_per_s.{p_key}' must be > 0, got {p_val!r}"
-                    )
+        for budget_key in ("phase_wake_budgets_per_s", "phase_kernel_wake_budgets_per_s"):
+            if budget_key in targets:
+                budgets = targets[budget_key]
+                if not isinstance(budgets, dict):
+                    raise SchemaError(f"baseline: 'targets.{budget_key}' must be an object")
+                for p_key, p_val in budgets.items():
+                    if p_val is None and budget_key == "phase_kernel_wake_budgets_per_s":
+                        continue
+                    if not _is_number(p_val) or float(p_val) <= 0.0:
+                        raise SchemaError(
+                            f"baseline: 'targets.{budget_key}.{p_key}' must be > 0, got {p_val!r}"
+                        )
         if "subsystems" in targets and targets["subsystems"] is not None:
             sub_targets = targets["subsystems"]
             if not isinstance(sub_targets, dict):
                 raise SchemaError("baseline: 'targets.subsystems' must be an object")
+            for old_tkey, new_tkey in DEPRECATED_SUBSYSTEM_TARGET_RENAMES.items():
+                if old_tkey in sub_targets:
+                    raise SchemaError(
+                        f"baseline: deprecated key 'targets.subsystems.{old_tkey}' was renamed to "
+                        f"'targets.subsystems.{new_tkey}' (unit is MB/s, not Mbps)"
+                    )
             for tkey, vkind in _SUBSYSTEM_TARGET_KINDS.items():
                 if tkey in sub_targets and sub_targets[tkey] is not None:
                     _validate_metric_value(
@@ -226,6 +316,14 @@ def evaluate(
     wake_budget = float(
         raw_budgets.get(str(phase), raw_budgets.get(phase, DEFAULT_PHASE_WAKE_BUDGETS[phase]))
     )
+    raw_kernel_budgets = targets.get("phase_kernel_wake_budgets_per_s", {})
+    if str(phase) in raw_kernel_budgets:
+        raw_kb = raw_kernel_budgets[str(phase)]
+    elif phase in raw_kernel_budgets:
+        raw_kb = raw_kernel_budgets[phase]
+    else:
+        raw_kb = DEFAULT_PHASE_KERNEL_WAKE_BUDGETS.get(phase)
+    kernel_wake_budget = float(raw_kb) if raw_kb is not None else None
 
     raw_l3_targets = targets.get("cpuidle_l3_off_min_pct", DEFAULT_L3_OFF_MIN_PCT)
     l3_targets = {k: float(v) for k, v in raw_l3_targets.items() if _is_number(v)}
@@ -329,28 +427,103 @@ def evaluate(
     if not traps_pass:
         failures.append(f"timebase_traps: {cand_traps} exceeds limit {traps_max}")
 
-    # 5. idle_wakes_per_s (>= phase wake budget fails; target is strictly < budget)
-    cand_wakes = float(cm["idle_wakes_per_s"])
-    wakes_pass = cand_wakes < wake_budget
+    # 5a. total_wakes_per_s (legacy alias: idle_wakes_per_s; strictly < phase budget)
+    cand_total_wakes, total_source_field = _resolve_total_wakes(cm, kind="candidate")
+    base_total_wakes, _ = _resolve_total_wakes(bm, kind="baseline")
+    wakes_pass = cand_total_wakes < wake_budget
     checks.append(
         {
-            "metric": "idle_wakes_per_s",
-            "value": cand_wakes,
-            "baseline": float(bm["idle_wakes_per_s"]),
+            "metric": "total_wakes_per_s",
+            "legacy_alias": "idle_wakes_per_s",
+            "source_field": total_source_field,
+            "value": cand_total_wakes,
+            "baseline": base_total_wakes,
             "threshold": wake_budget,
+            "operator": "<",
+            "unit": "wakes/s",
             "phase": phase,
+            "semantics": TOTAL_WAKES_SEMANTICS,
             "pass": wakes_pass,
         }
     )
     if not wakes_pass:
+        alias_note = (
+            " (from legacy alias idle_wakes_per_s)"
+            if total_source_field == "idle_wakes_per_s"
+            else ""
+        )
         failures.append(
-            f"idle_wakes_per_s: {cand_wakes:.1f} wakes/s exceeds Phase {phase} budget < {wake_budget:.1f} wakes/s"
+            f"total_wakes_per_s{alias_note}: {cand_total_wakes:.1f} wakes/s "
+            f"exceeds Phase {phase} budget < {wake_budget:.1f} wakes/s"
         )
         _add_hint(
             "tools/powertop/muyu-powertop",
             POWERTOP_HINT,
             "Rank top idle timer/IPI wake sources and cluster residency",
         )
+
+    # 5b. kernel_wakes_per_s (excludes WindowServer fixed ~240/s; Phase 2 target <= 200.0 wakes/s)
+    raw_cand_kernel = cm.get("kernel_wakes_per_s")
+    raw_base_kernel = bm.get("kernel_wakes_per_s")
+    base_kernel_wakes = float(raw_base_kernel) if raw_base_kernel is not None else None
+    if raw_cand_kernel is None:
+        if kernel_wake_budget is not None:
+            warnings.append(
+                f"kernel_wakes_per_s: omitted (Phase {phase} target <= {kernel_wake_budget:.1f} wakes/s "
+                "not evaluated; WindowServer fixed ~240/s is included in total_wakes_per_s)"
+            )
+    else:
+        cand_kernel_wakes = float(raw_cand_kernel)
+        if cand_kernel_wakes > cand_total_wakes:
+            warnings.append(
+                f"kernel_wakes_per_s: {cand_kernel_wakes:.1f} exceeds total_wakes_per_s "
+                f"({cand_total_wakes:.1f}); verify sampling windows match"
+            )
+        if kernel_wake_budget is None:
+            checks.append(
+                {
+                    "metric": "kernel_wakes_per_s",
+                    "value": cand_kernel_wakes,
+                    "baseline": base_kernel_wakes,
+                    "threshold": None,
+                    "operator": "<=",
+                    "unit": "wakes/s",
+                    "phase": phase,
+                    "gating": False,
+                    "semantics": KERNEL_WAKES_SEMANTICS,
+                    "pass": True,
+                }
+            )
+            warnings.append(
+                f"kernel_wakes_per_s: {cand_kernel_wakes:.1f} wakes/s "
+                f"(no Phase {phase} target set; skipped gating)"
+            )
+        else:
+            kernel_pass = cand_kernel_wakes <= kernel_wake_budget
+            checks.append(
+                {
+                    "metric": "kernel_wakes_per_s",
+                    "value": cand_kernel_wakes,
+                    "baseline": base_kernel_wakes,
+                    "threshold": kernel_wake_budget,
+                    "operator": "<=",
+                    "unit": "wakes/s",
+                    "phase": phase,
+                    "gating": True,
+                    "semantics": KERNEL_WAKES_SEMANTICS,
+                    "pass": kernel_pass,
+                }
+            )
+            if not kernel_pass:
+                failures.append(
+                    f"kernel_wakes_per_s: {cand_kernel_wakes:.1f} wakes/s "
+                    f"exceeds Phase {phase} target <= {kernel_wake_budget:.1f} wakes/s"
+                )
+                _add_hint(
+                    "tools/powertop/muyu-powertop",
+                    POWERTOP_HINT,
+                    "Isolate kernel timer/IPI wake sources separately from WindowServer cadence",
+                )
 
     # 6. soc_max_c (>= 80.0 fails)
     cand_soc = float(cm["soc_max_c"])
@@ -466,6 +639,10 @@ def evaluate(
         "baseline_id": baseline.get("record_id", "unknown"),
         "phase": phase,
         "gate_pass": gate_pass,
+        "wake_metrics_semantics": {
+            "total_wakes_per_s": TOTAL_WAKES_SEMANTICS,
+            "kernel_wakes_per_s": KERNEL_WAKES_SEMANTICS,
+        },
         "checks": checks,
         "failures": failures,
         "warnings": warnings,

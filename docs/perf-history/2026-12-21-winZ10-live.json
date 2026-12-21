@@ -42,14 +42,14 @@
   },
   "subsystems": {
     "wifi": {
-      "tcp_mbps": 28.74,
+      "tcp_MBps": 28.74,
       "rtt_p50_ms": 8.068
     },
     "storage": {
-      "seq_write_mbps": 993.98
+      "seq_write_MBps": 993.98
     },
     "usb_ncm": {
-      "throughput_mbps": 7.9
+      "throughput_MBps": 7.9
     },
     "bluetooth": {
       "disconnects": 0,

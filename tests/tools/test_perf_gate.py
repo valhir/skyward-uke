@@ -34,7 +34,8 @@ def _passing_candidate() -> dict:
             "long_frame_pct": 0.65,
             "dpu_us": 12.0,
             "timebase_traps": 0,
-            "idle_wakes_per_s": 180.0,
+            "total_wakes_per_s": 180.0,
+            "kernel_wakes_per_s": 120.0,
             "soc_max_c": 41.0,
             "cpuidle_l3_off_pct": {"E": 62.0, "P": 85.0, "X": 90.0},
         },
@@ -61,12 +62,17 @@ class TestPerfGate(unittest.TestCase):
         self.assertEqual(winz["metrics"]["cpuidle_l3_off_pct"], {"E": 0.0, "P": 0.0, "X": 0.0})
 
         failed_metrics = {c["metric"] for c in verdict["checks"] if not c["pass"]}
-        self.assertEqual(failed_metrics, {"avg_fps", "long_frame_pct", "idle_wakes_per_s"})
+        self.assertEqual(failed_metrics, {"avg_fps", "long_frame_pct", "total_wakes_per_s"})
         hint_tools = {h["tool"] for h in verdict["attribution_hints"]}
         self.assertIn("tools/trace/to_perfetto.py", hint_tools)
         self.assertIn("tools/powertop/muyu-powertop", hint_tools)
-        self.assertEqual(len(verdict["warnings"]), 4)
+        self.assertEqual(len(verdict["warnings"]), 5)
         self.assertTrue(any("subsystems: omitted" in w for w in verdict["warnings"]))
+        self.assertTrue(any("kernel_wakes_per_s: omitted" in w for w in verdict["warnings"]))
+        self.assertIn("wake_metrics_semantics", verdict)
+        total_check = next(c for c in verdict["checks"] if c["metric"] == "total_wakes_per_s")
+        self.assertEqual(total_check["legacy_alias"], "idle_wakes_per_s")
+        self.assertEqual(total_check["source_field"], "idle_wakes_per_s")
 
     def test_pass_candidate(self) -> None:
         verdict = perf_gate.evaluate(_passing_candidate(), self.baseline, phase=2)
@@ -106,23 +112,78 @@ class TestPerfGate(unittest.TestCase):
 
     def test_wake_budget_reject_per_phase(self) -> None:
         cand = _passing_candidate()
-        cand["metrics"]["idle_wakes_per_s"] = 300.0
+        cand["metrics"]["total_wakes_per_s"] = 300.0
         # Phase 2 requires strictly < 300
         v2 = perf_gate.evaluate(cand, self.baseline, phase=2)
         self.assertFalse(v2["gate_pass"])
-        self.assertTrue(any("idle_wakes_per_s:" in f for f in v2["failures"]))
+        self.assertTrue(any("total_wakes_per_s:" in f for f in v2["failures"]))
         self.assertTrue(
             any(h["tool"] == "tools/powertop/muyu-powertop" for h in v2["attribution_hints"])
         )
 
-        # Phase 1 budget (< 3500) allows 300
-        self.assertTrue(perf_gate.evaluate(cand, self.baseline, phase=1)["gate_pass"])
+        # Phase 1 budget (< 3500) allows 300; kernel_wakes_per_s is non-gating in Phase 1
+        v1 = perf_gate.evaluate(cand, self.baseline, phase=1)
+        self.assertTrue(v1["gate_pass"])
+        self.assertTrue(any("kernel_wakes_per_s:" in w for w in v1["warnings"]))
 
         # Phase 3 budget (< 100) rejects 100 and accepts 99
-        cand["metrics"]["idle_wakes_per_s"] = 100.0
+        cand["metrics"]["total_wakes_per_s"] = 100.0
+        cand["metrics"]["kernel_wakes_per_s"] = 50.0
         self.assertFalse(perf_gate.evaluate(cand, self.baseline, phase=3)["gate_pass"])
-        cand["metrics"]["idle_wakes_per_s"] = 99.0
+        cand["metrics"]["total_wakes_per_s"] = 99.0
         self.assertTrue(perf_gate.evaluate(cand, self.baseline, phase=3)["gate_pass"])
+
+    def test_wake_split_kernel_vs_total_phase2(self) -> None:
+        # Kernel <= 200 passes its own check even when WindowServer (~240/s) pushes total >= 300
+        cand = _passing_candidate()
+        cand["metrics"]["kernel_wakes_per_s"] = 150.0
+        cand["metrics"]["total_wakes_per_s"] = 390.0
+        v = perf_gate.evaluate(cand, self.baseline, phase=2)
+        self.assertFalse(v["gate_pass"])
+        by_metric = {c["metric"]: c for c in v["checks"]}
+        self.assertTrue(by_metric["kernel_wakes_per_s"]["pass"])
+        self.assertEqual(by_metric["kernel_wakes_per_s"]["threshold"], 200.0)
+        self.assertEqual(by_metric["kernel_wakes_per_s"]["operator"], "<=")
+        self.assertFalse(by_metric["total_wakes_per_s"]["pass"])
+        self.assertEqual(by_metric["total_wakes_per_s"]["threshold"], 300.0)
+        self.assertEqual(by_metric["total_wakes_per_s"]["operator"], "<")
+        self.assertIn("total_wakes_per_s", v["wake_metrics_semantics"])
+        self.assertIn("kernel_wakes_per_s", v["wake_metrics_semantics"])
+
+        # Boundary: kernel == 200.0 passes <= 200.0; kernel == 200.1 fails even when total < 300
+        cand["metrics"]["total_wakes_per_s"] = 299.0
+        cand["metrics"]["kernel_wakes_per_s"] = 200.0
+        self.assertTrue(perf_gate.evaluate(cand, self.baseline, phase=2)["gate_pass"])
+
+        cand["metrics"]["kernel_wakes_per_s"] = 200.1
+        v_kfail = perf_gate.evaluate(cand, self.baseline, phase=2)
+        self.assertFalse(v_kfail["gate_pass"])
+        self.assertTrue(any("kernel_wakes_per_s:" in f for f in v_kfail["failures"]))
+        by_metric_kfail = {c["metric"]: c for c in v_kfail["checks"]}
+        self.assertTrue(by_metric_kfail["total_wakes_per_s"]["pass"])
+        self.assertFalse(by_metric_kfail["kernel_wakes_per_s"]["pass"])
+
+        # Legacy idle_wakes_per_s alias accepted alone or matching total_wakes_per_s
+        cand_alias = _passing_candidate()
+        cand_alias["metrics"]["idle_wakes_per_s"] = cand_alias["metrics"].pop("total_wakes_per_s")
+        v_alias = perf_gate.evaluate(cand_alias, self.baseline, phase=2)
+        self.assertTrue(v_alias["gate_pass"])
+        alias_check = next(c for c in v_alias["checks"] if c["metric"] == "total_wakes_per_s")
+        self.assertEqual(alias_check["source_field"], "idle_wakes_per_s")
+
+        cand_both = _passing_candidate()
+        cand_both["metrics"]["idle_wakes_per_s"] = 180.0
+        self.assertTrue(perf_gate.evaluate(cand_both, self.baseline, phase=2)["gate_pass"])
+
+        cand_conflict = _passing_candidate()
+        cand_conflict["metrics"]["idle_wakes_per_s"] = 190.0
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(cand_conflict, kind="candidate")
+
+        cand_neg_kernel = _passing_candidate()
+        cand_neg_kernel["metrics"]["kernel_wakes_per_s"] = -1.0
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(cand_neg_kernel, kind="candidate")
 
     def test_thermal_reject(self) -> None:
         cand = _passing_candidate()
@@ -260,25 +321,25 @@ class TestPerfGate(unittest.TestCase):
         baseline = json.loads(json.dumps(self.baseline))
         baseline["targets"]["subsystems"].update(
             {
-                "wifi_udp_mbps_min": 15.0,
-                "storage_seq_read_mbps_min": 1000.0,
-                "storage_seq_write_mbps_min": 600.0,
+                "wifi_udp_MBps_min": 15.0,
+                "storage_seq_read_MBps_min": 1000.0,
+                "storage_seq_write_MBps_min": 600.0,
                 "storage_rand4k_read_iops_min": 40000,
                 "storage_rand4k_write_iops_min": 25000,
-                "usb_ncm_mbps_min": 25.0,
+                "usb_ncm_MBps_min": 25.0,
                 "bt_rssi_dbm_min": -70.0,
             }
         )
         cand = _passing_candidate()
         cand["subsystems"] = {
-            "wifi": {"tcp_mbps": 24.5, "udp_mbps": 18.0, "rtt_p50_ms": 4.2},
+            "wifi": {"tcp_MBps": 24.5, "udp_MBps": 18.0, "rtt_p50_ms": 4.2},
             "storage": {
-                "seq_read_mbps": 1200.0,
-                "seq_write_mbps": 750.0,
+                "seq_read_MBps": 1200.0,
+                "seq_write_MBps": 750.0,
                 "rand4k_read_iops": 52000,
                 "rand4k_write_iops": 31000,
             },
-            "usb_ncm": {"throughput_mbps": 34.0},
+            "usb_ncm": {"throughput_MBps": 34.0},
             "bluetooth": {"disconnects": 0, "timeouts": 0, "error_count": 0, "rssi_dbm": -58.0},
         }
         verdict = perf_gate.evaluate(cand, baseline, phase=2, require_subsystems=True)
@@ -289,34 +350,34 @@ class TestPerfGate(unittest.TestCase):
     def test_subsystems_wifi_throughput_and_rtt_fail(self) -> None:
         cand = _passing_candidate()
         cand["subsystems"] = {
-            "wifi": {"tcp_mbps": 19.9, "rtt_p50_ms": 10.5},
+            "wifi": {"tcp_MBps": 19.9, "rtt_p50_ms": 10.5},
         }
         verdict = perf_gate.evaluate(cand, self.baseline, phase=2)
         self.assertFalse(verdict["gate_pass"])
         failed = {c["metric"] for c in verdict["checks"] if not c["pass"]}
-        self.assertEqual(failed, {"subsystems.wifi.tcp_mbps", "subsystems.wifi.rtt_p50_ms"})
+        self.assertEqual(failed, {"subsystems.wifi.tcp_MBps", "subsystems.wifi.rtt_p50_ms"})
 
     def test_subsystems_storage_usb_ncm_bt_fail(self) -> None:
         baseline = json.loads(json.dumps(self.baseline))
         baseline["targets"]["subsystems"].update(
             {
-                "storage_seq_read_mbps_min": 1000.0,
-                "storage_seq_write_mbps_min": 600.0,
+                "storage_seq_read_MBps_min": 1000.0,
+                "storage_seq_write_MBps_min": 600.0,
                 "storage_rand4k_read_iops_min": 40000,
                 "storage_rand4k_write_iops_min": 25000,
-                "usb_ncm_mbps_min": 30.0,
+                "usb_ncm_MBps_min": 30.0,
                 "bt_rssi_dbm_min": -65.0,
             }
         )
         cand = _passing_candidate()
         cand["subsystems"] = {
             "storage": {
-                "seq_read_mbps": 900.0,
-                "seq_write_mbps": 500.0,
+                "seq_read_MBps": 900.0,
+                "seq_write_MBps": 500.0,
                 "rand4k_read_iops": 30000,
                 "rand4k_write_iops": 20000,
             },
-            "usb_ncm": {"throughput_mbps": 22.0},
+            "usb_ncm": {"throughput_MBps": 22.0},
             "bluetooth": {"disconnects": 1, "timeouts": 2, "error_count": 3, "rssi_dbm": -75.0},
         }
         verdict = perf_gate.evaluate(cand, baseline, phase=2)
@@ -325,11 +386,11 @@ class TestPerfGate(unittest.TestCase):
         self.assertEqual(
             failed,
             {
-                "subsystems.storage.seq_read_mbps",
-                "subsystems.storage.seq_write_mbps",
+                "subsystems.storage.seq_read_MBps",
+                "subsystems.storage.seq_write_MBps",
                 "subsystems.storage.rand4k_read_iops",
                 "subsystems.storage.rand4k_write_iops",
-                "subsystems.usb_ncm.throughput_mbps",
+                "subsystems.usb_ncm.throughput_MBps",
                 "subsystems.bluetooth.disconnects",
                 "subsystems.bluetooth.timeouts",
                 "subsystems.bluetooth.error_count",
@@ -368,9 +429,15 @@ class TestPerfGate(unittest.TestCase):
             perf_gate.validate_record(bad, kind="candidate")
 
         bad_wifi = _passing_candidate()
-        bad_wifi["subsystems"] = {"wifi": {"tcp_mbps": -1.0}}
+        bad_wifi["subsystems"] = {"wifi": {"tcp_MBps": -1.0}}
         with self.assertRaises(perf_gate.SchemaError):
             perf_gate.validate_record(bad_wifi, kind="candidate")
+
+        deprecated_wifi = _passing_candidate()
+        deprecated_wifi["subsystems"] = {"wifi": {"tcp_mbps": 25.0}}
+        with self.assertRaises(perf_gate.SchemaError) as ctx:
+            perf_gate.validate_record(deprecated_wifi, kind="candidate")
+        self.assertIn("tcp_MBps", str(ctx.exception))
 
         bad_bt = _passing_candidate()
         bad_bt["subsystems"] = {"bluetooth": {"disconnects": 1.5}}
@@ -383,9 +450,15 @@ class TestPerfGate(unittest.TestCase):
             perf_gate.validate_record(bad_audio, kind="candidate")
 
         bad_base = json.loads(json.dumps(self.baseline))
-        bad_base["targets"]["subsystems"]["wifi_tcp_mbps_min"] = -5.0
+        bad_base["targets"]["subsystems"]["wifi_tcp_MBps_min"] = -5.0
         with self.assertRaises(perf_gate.SchemaError):
             perf_gate.validate_record(bad_base, kind="baseline")
+
+        deprecated_base = json.loads(json.dumps(self.baseline))
+        deprecated_base["targets"]["subsystems"]["wifi_tcp_mbps_min"] = 20.0
+        with self.assertRaises(perf_gate.SchemaError) as bctx:
+            perf_gate.validate_record(deprecated_base, kind="baseline")
+        self.assertIn("wifi_tcp_MBps_min", str(bctx.exception))
 
 
 if __name__ == "__main__":
