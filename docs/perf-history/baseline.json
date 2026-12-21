@@ -26,7 +26,9 @@
     "idle_load_mw_bl_code": 1627,
     "idle_load_mw_claimed_nits": 139.4,
     "idle_load_mw_combo_safe": 4396,
+    "total_wakes_per_s": 1616,
     "idle_wakes_per_s": 1616,
+    "kernel_wakes_per_s": null,
     "cpuidle_l3_off_pct": {
       "E": 0.0,
       "P": 0.0,
@@ -45,6 +47,13 @@
       "1": 3500,
       "2": 300,
       "3": 100
+    },
+    "phase_kernel_wake_budgets_per_s": {
+      "2": 200
+    },
+    "wake_budget_semantics": {
+      "total_wakes_per_s": "Total idle CPU wakeups/s (timer + IPI, including WindowServer fixed ~240/s at 120 Hz). Legacy alias: idle_wakes_per_s. Pass condition: strictly < phase_wake_budgets_per_s[phase].",
+      "kernel_wakes_per_s": "Kernel-only idle wakeups/s excluding WindowServer fixed display cadence (~240/s at 120 Hz). Pass condition (Phase 2): <= phase_kernel_wake_budgets_per_s['2'] (200.0 wakes/s)."
     },
     "cpuidle_l3_off_min_pct": {
       "E": 50.0,
@@ -67,14 +76,14 @@
       "macos_winz8_park_combo_bat": 2462
     },
     "subsystems": {
-      "wifi_tcp_mbps_min": 20.0,
-      "wifi_udp_mbps_min": null,
+      "wifi_tcp_MBps_min": 20.0,
+      "wifi_udp_MBps_min": null,
       "wifi_rtt_p50_ms_max": 10.0,
-      "storage_seq_read_mbps_min": null,
-      "storage_seq_write_mbps_min": null,
+      "storage_seq_read_MBps_min": null,
+      "storage_seq_write_MBps_min": null,
       "storage_rand4k_read_iops_min": null,
       "storage_rand4k_write_iops_min": null,
-      "usb_ncm_mbps_min": null,
+      "usb_ncm_MBps_min": null,
       "bt_disconnects_max": 0,
       "bt_timeouts_max": 0,
       "bt_error_count_max": 0,
@@ -83,5 +92,5 @@
       "audio_underruns_max": null
     }
   },
-  "notes": "Updated 2026-12-21 with winZ7/winZ8 sign=dp matched-nits power baseline and subsystem targets (wifi_tcp_mbps_min=20.0, wifi_rtt_p50_ms_max=10.0, BT ceilings=0; unmeasured hardware targets remain null). Prior 5086 mW / 1470 mW entries invalidated. Drag fps baseline remains winW-final-12g (118.589 fps); edge_three_pset=1 hit 119.997 fps / 0% long frames on winZ6."
+  "notes": "Updated 2026-12-21 with winZ7/winZ8 sign=dp matched-nits power baseline and subsystem targets (wifi_tcp_MBps_min=20.0, wifi_rtt_p50_ms_max=10.0, BT ceilings=0; unmeasured hardware targets remain null). Throughput keys renamed from _mbps to _MBps to reflect MB/s units; Phase 2 wakeup gating split into kernel_wakes_per_s <= 200.0 and total_wakes_per_s < 300.0 (legacy alias idle_wakes_per_s). Prior 5086 mW / 1470 mW entries invalidated. Drag fps baseline remains winW-final-12g (118.589 fps); edge_three_pset=1 hit 119.997 fps / 0% long frames on winZ6."
 }

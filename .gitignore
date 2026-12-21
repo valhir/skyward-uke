@@ -27,3 +27,5 @@ __pycache__/
 /native-kexts/
 /.cache/
 /builder/
+tools/devproxy/muyu-devproxy-helper
+tools/devproxy/muyu-devproxy-helper-host-test
