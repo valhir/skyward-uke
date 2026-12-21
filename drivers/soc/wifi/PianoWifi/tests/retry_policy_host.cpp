@@ -105,6 +105,14 @@ static void testRearmDeadlineExtendsForBackoff()
   // Default 2-arg call keeps prior behavior unchanged.
   req.rearm(5000, 2);
   CHECK(req.deadline == 5000u + WifiJoinRequest::kAcceptTimeoutMs);
+  // Saturating add clamps to UINT64_MAX instead of wrapping on extreme timestamps/waits.
+  req.rearm(UINT64_MAX - 10u, 2, 100u);
+  CHECK(req.deadline == UINT64_MAX);
+  CHECK(req.result(UINT64_MAX - 1u) == 0u);
+  req.rearm(UINT64_MAX - WifiJoinRequest::kAcceptTimeoutMs + 1u, 2, 0u);
+  CHECK(req.deadline == UINT64_MAX);
+  req.rearm(1000u, 2, UINT64_MAX);
+  CHECK(req.deadline == UINT64_MAX);
 }
 
 int main()

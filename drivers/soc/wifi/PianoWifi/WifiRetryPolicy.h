@@ -87,12 +87,6 @@ inline bool retryShouldRescanBeforeJoin(bool notOurs, uint32_t disconnect, int s
   return staError == kStaErrNotFound || staError == kStaErrNoAnswer || staError == kStaErrTimeout;
 }
 
-// Compute rearm() deadline extension so backoff sleep does not consume the join timeout.
-inline uint64_t retryRearmExtraWaitMs(uint32_t effectiveStep)
-{
-  return uint64_t(retryBackoffMs(effectiveStep));
-}
-
 struct RetryDecision {
   bool shouldRetry = false;
   bool shouldRescan = false;

@@ -33,7 +33,9 @@ struct WifiJoinRequest {
   void rearm(uint64_t now, uint32_t restart, uint64_t extraWaitMs = 0) {
     if (!nativeOwner || !generation) return;
     radioRestart = restart;
-    deadline = now + extraWaitMs + kAcceptTimeoutMs;
+    const uint64_t maxU64 = ~uint64_t(0);
+    const uint64_t withExtra = extraWaitMs > maxU64 - now ? maxU64 : (now + extraWaitMs);
+    deadline = kAcceptTimeoutMs > maxU64 - withExtra ? maxU64 : (withExtra + kAcceptTimeoutMs);
     consumed = false;
     terminal = 0;
   }

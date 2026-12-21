@@ -7883,7 +7883,7 @@ int level7(IOService *owner)
   // (review F5: after 60 s the back-off grows to 2 and then 5 minutes rather than give up, so that a network switched off for
   // the night costs a join every 5 minutes and is joined again when it is back; table lives in WifiRetryPolicy.h)
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
-  uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
+  uint32_t joins = 0, rejoinStep = 0, lastNativeGeneration = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false, preTxAsserted = false;
   uint64_t firstOpenAt = 0;
   const char *why = nullptr;
@@ -7914,6 +7914,10 @@ int level7(IOService *owner)
     const uint64_t now = nowMs();
     const WifiJoinRequest request = joinRequest();
     if (gUserControl.allowed(user) && request.canStart(now)) {
+      if (request.nativeOwner && request.generation && request.generation != lastNativeGeneration) {
+        rejoinStep = 0;
+        lastNativeGeneration = request.generation;
+      }
       if (gBgScan == kBgScanSent) userStopScans();
       break;
     }
