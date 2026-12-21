@@ -59,12 +59,23 @@ READONLY_PROBES: Dict[str, str] = {
         "[ -r \"$f\" ] && echo \"$f=$(cat \"$f\" 2>/dev/null)\"; done"
     ),
     "ddr_freq": (
-        "for f in /sys/class/devfreq/*ddr*/cur_freq /sys/class/devfreq/*llcc*/cur_freq "
+        "for f in /sys/devices/system/cpu/bus_dcvs/DDR/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/DDR/*/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/DDR/hw_min_freq "
+        "/sys/devices/system/cpu/bus_dcvs/DDR/hw_max_freq "
+        "/sys/devices/system/cpu/bus_dcvs/DDRQOS/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/L3/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/L3/*/cur_freq "
+        "/sys/class/devfreq/*ddr*/cur_freq /sys/class/devfreq/*llcc*/cur_freq "
         "/sys/class/devfreq/*soc*ddr*/cur_freq /sys/kernel/debug/clk/measure_only_mccc_clk/clk_rate; do "
         "[ -r \"$f\" ] && echo \"$f=$(cat \"$f\" 2>/dev/null)\"; done"
     ),
     "llcc_slices": (
-        "for f in /sys/kernel/debug/llcc/* /sys/bus/platform/devices/*system-cache*/uevent; do "
+        "for f in /sys/devices/system/cpu/bus_dcvs/LLCC/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/LLCC/*/cur_freq "
+        "/sys/devices/system/cpu/bus_dcvs/LLCC/hw_min_freq "
+        "/sys/devices/system/cpu/bus_dcvs/LLCC/hw_max_freq "
+        "/sys/kernel/debug/llcc/* /sys/bus/platform/devices/*system-cache*/uevent; do "
         "[ -r \"$f\" ] && echo \"FILE:$f\" && head -n 40 \"$f\" 2>/dev/null; done"
     ),
     "icc_bcm_stats": (
@@ -198,13 +209,17 @@ def compute_android_idle_delta(
 
 
 def parse_android_battery(text: str) -> Dict[str, Optional[float]]:
-    """Parse Android power_supply sysfs values into mV, mA, mW, C, %."""
+    """Parse Android power_supply sysfs values (or dumpsys battery fallback) into mV, mA, mW, C, %."""
     kv: Dict[str, str] = {}
+    ds: Dict[str, str] = {}
     for raw in text.splitlines():
         line = raw.strip()
         if "=" in line:
             k, v = line.split("=", 1)
             kv[k.rsplit("/", 1)[-1].strip()] = v.strip()
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            ds[k.strip().lower()] = v.strip()
 
     def num(key: str) -> Optional[float]:
         try:
@@ -212,13 +227,26 @@ def parse_android_battery(text: str) -> Dict[str, Optional[float]]:
         except ValueError:
             return None
 
+    def ds_num(key: str) -> Optional[float]:
+        try:
+            return float(ds[key]) if key in ds else None
+        except ValueError:
+            return None
+
     v_uv = num("voltage_now")
     i_ua = num("current_now")
     p_uw = num("power_now")
     temp_deci = num("temp")
+    if temp_deci is None:
+        temp_deci = ds_num("temperature")
     cap = num("capacity")
+    if cap is None:
+        cap = ds_num("level")
 
-    voltage_mv = round(v_uv / 1000.0, 1) if v_uv is not None else None
+    if v_uv is not None:
+        voltage_mv: Optional[float] = round(v_uv / 1000.0, 1)
+    else:
+        voltage_mv = ds_num("voltage")
     current_ma = round(i_ua / 1000.0, 1) if i_ua is not None else None
     if p_uw is not None:
         power_mw: Optional[float] = round(abs(p_uw) / 1000.0, 1)

@@ -304,9 +304,13 @@ def parse_avb_footer(data):
                 val = body[kend + 1:vend].decode('utf-8')
             except UnicodeDecodeError as exc:
                 fail(f'invalid UTF-8 in AVB property descriptor: {exc}')
-            need(key not in props and '\0' not in key and '\0' not in val and ':' not in key,
-                 f'invalid or duplicate AVB property key {key!r}')
-            props[key] = val
+            need('\0' not in key and '\0' not in val and ':' not in key,
+                 f'invalid AVB property key {key!r}')
+            if key in props:
+                need(props[key] == val,
+                     f'conflicting duplicate AVB property key {key!r}: {props[key]!r} != {val!r}')
+            else:
+                props[key] = val
         elif tag == 2:  # AvbHashDescriptor
             need(num_bytes >= 116 and partition_name is None, 'invalid or duplicate AVB hash descriptor')
             img_len = struct.unpack_from('>Q', body, 0)[0]
