@@ -83,6 +83,7 @@
 #include <IOKit/IODeviceTreeSupport.h>   // gIODTPlane: /chosen/mac-address-wifi0
 #include <libkern/libkern.h>
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -130,6 +131,10 @@ int piano_wifi_profile_read_file(struct piano_wifi_profile *out, struct piano_wi
 int piano_wifi_profile_file_stamp(struct piano_wifi_profile_stamp *stamp);
 // XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
 vm_offset_t ml_stack_remaining(void);
+// ArmCpu (ARMPlatformStandIn): GICv3 SPI attach/enable for DesignWare iMSI (SPI 141, INTID 173, level-high).
+IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
+                           uint64_t *router);
+IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 }
 
 namespace {
@@ -140,7 +145,7 @@ struct Args {
   uint32_t iova, mode, shadow, l6dp, hwcc, qmiTimeoutMs;
   uint32_t wmiTimeoutMs, scanWaitMs, band, bssid, shortScan, batchScan;
   uint32_t l6pre, l6regwait, l6pace, l6hold;
-  uint32_t noc, socreset, msi, ctxearly, ras;
+  uint32_t noc, socreset, msi, irq, ctxearly, ras;
   uint32_t rddm, q6dump, rxdmaDiag, q6peek, dpFull23, pmkSleepClk, defer, wake;
   uint32_t deadlineMs;
   uint32_t l7, l7wait, l7hold, l7tries, l7scans, l7frame, l7step, l7file, l7cands;
@@ -243,6 +248,9 @@ void readArgs()
   gArgs.socreset = bootArg("piano-wifi-socreset", 1);
   // piano-wifi-msi=0: the endpoint's MSI left off (by default one vector into a sink page of the DMA window, as the host boots it);
   gArgs.msi = bootArg("piano-wifi-msi", 1);
+  // piano-wifi-irq=1: opt-in DesignWare PCIe iMSI -> GIC SPI 141 (INTID 173, level-high) event-driven wakeup.
+  // Default 0 keeps polled waitForTx() for safe A/B until verified live; inspect via machdep.piano_wifi_irq_stats.
+  gArgs.irq = bootArg("piano-wifi-irq", 0) ? 1u : 0u;
   // piano-wifi-ctxearly=1: the MHI context registers written before the doorbell as well (the 2026-11-12 boots did; the MHI host
   //   writes them only once the device reports READY, which level 4 does in any case);
   gArgs.ctxearly = bootArg("piano-wifi-ctxearly", 0);
@@ -1111,8 +1119,11 @@ bool mapWindows()
   return true;
 }
 
+void msiIrqDisarm(const char *why);
+
 void unmapWindows()
 {
+  msiIrqDisarm("unmapWindows");
   for (unsigned i = 0; i < kWinCount; ++i)
     if (gWin[i].map) {
       gWin[i].map->release();
@@ -1942,6 +1953,162 @@ uint64_t gMsiSinkBus;
 MsiSetup gMsi;
 RasDes gRasRoot, gRasEndpoint;
 
+// ---- DesignWare PCIe root-complex iMSI receiver (SPI 141 / INTID 173, level-high) ----
+// Pre-mapped uncached DBI page (covering 0x800..0xfff MSI regs) so the primary ISR never touches gWin/gHal locks.
+// Behavior reference: UniXNU-sheng WifiProbe.cpp (SPI 141, DBI 0x820/0x824/0x828/0x82c/0x830).
+static_assert(kDwMsiAddrLo >= 0x800u && kDwMsiStatus0 + 4u <= kDbiBytes, "DW iMSI regs must fit inside DBI 0x800..0xfff");
+IOMemoryMap *gMsiDbiMap;
+uintptr_t gMsiDbiVa;
+WifiMsiIrq gMsiIrqState;                // exclusively owned by primary ISR while SPI is enabled
+volatile uint32_t gIrqWake;             // set in primary ISR, consumed under gTxLock in waitForTx()
+volatile uint32_t gMsiIrqSpiRegistered; // 1 once armcpu_spi_attach() succeeded (ArmCpu has no detach)
+volatile uint32_t gMsiIrqHwArmed;       // 1 while DBI MSI receiver is unparked (PCIe clocks guaranteed on)
+volatile uint32_t gMsiIrqAttached;      // 1 while receiver is live and not in storm fallback
+volatile uint32_t gMsiIrqStormFallback; // 1 once empty-IRQ storm disabled receiver
+volatile uint32_t gMsiIrqStormLogged;
+volatile uint32_t gMsiIrqVectors;
+volatile uint64_t gMsiIrqCount;
+volatile uint64_t gMsiIrqEmpty;
+
+void msiIrqWakeWaiter();
+
+void msiPrimaryIrq(void *)
+{
+  const uintptr_t base = __atomic_load_n(&gMsiDbiVa, __ATOMIC_ACQUIRE);
+  if (!base) return;
+  const uint32_t status = rd32(base + kDwMsiStatus0);
+  const WifiMsiIrqAction act = msiIrqStatusClear(gMsiIrqState, status);
+  if (act.clearBits) {
+    wr32(base + kDwMsiStatus0, act.clearBits);   // W1C: drop level-high line before EOI
+    dsb();
+  }
+  __atomic_store_n(&gMsiIrqCount, gMsiIrqState.irqs, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqEmpty, gMsiIrqState.empty, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqVectors, gMsiIrqState.vectors, __ATOMIC_RELEASE);
+  if (act.disableReceiver) {
+    wr32(base + kDwMsiEnable0, 0u);
+    wr32(base + kDwMsiMask0, kDwMsiAllVectors);
+    dsb();
+    __atomic_store_n(&gMsiIrqStormFallback, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiIrqAttached, 0u, __ATOMIC_RELEASE);
+  }
+  if (act.wake) {
+    msiIrqSignalWake(&gIrqWake);
+    msiIrqWakeWaiter();
+  }
+}
+
+void msiIrqDisarm(const char *why)
+{
+  const bool wasAttached = __atomic_exchange_n(&gMsiIrqAttached, 0u, __ATOMIC_ACQ_REL) != 0u;
+  const bool wasHwArmed = __atomic_exchange_n(&gMsiIrqHwArmed, 0u, __ATOMIC_ACQ_REL) != 0u;
+  if (gMsiIrqSpiRegistered) (void)armcpu_spi_set_enabled(kDwMsiIntid, false);
+  const uintptr_t base = __atomic_load_n(&gMsiDbiVa, __ATOMIC_ACQUIRE);
+  if (wasHwArmed && base) {
+    wr32(base + kDwMsiEnable0, 0u);
+    wr32(base + kDwMsiMask0, kDwMsiAllVectors);
+    wr32(base + kDwMsiAddrLo, kDwMsiAddrLoParked);
+    wr32(base + kDwMsiAddrHi, kDwMsiAddrHiParked);
+    dsb();
+    const uint32_t stale = rd32(base + kDwMsiStatus0);
+    if (stale) {
+      wr32(base + kDwMsiStatus0, stale);
+      dsb();
+    }
+  }
+  msiIrqClearWake(&gIrqWake);
+  if (wasAttached || wasHwArmed)
+    note("msi-irq: disarmed SPI %u (INTID %u) before %s (irqs=%llu empty=%llu vectors=0x%08x storm=%u)",
+         kDwMsiSpi, kDwMsiIntid, why ? why : "teardown",
+         (unsigned long long)__atomic_load_n(&gMsiIrqCount, __ATOMIC_ACQUIRE),
+         (unsigned long long)__atomic_load_n(&gMsiIrqEmpty, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gMsiIrqVectors, __ATOMIC_ACQUIRE),
+         __atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE));
+}
+
+void msiIrqCheckStormFallback()
+{
+  if (!__atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE)) return;
+  if (__atomic_exchange_n(&gMsiIrqStormLogged, 1u, __ATOMIC_ACQ_REL)) return;
+  if (gMsiIrqSpiRegistered) (void)armcpu_spi_set_enabled(kDwMsiIntid, false);
+  note("msi-irq: empty-IRQ storm detected (>%u empty); receiver disabled, SPI %u masked, falling back to polling",
+       kDwMsiEmptyStormLimit, kDwMsiSpi);
+}
+
+void msiIrqArm(uint64_t msiBus)
+{
+  if (!gArgs.irq || !msiBus) return;
+  // Pre-map the full page-aligned uncached DBI window once before attaching so the ISR never acquires locks or maps memory.
+  if (!__atomic_load_n(&gMsiDbiVa, __ATOMIC_ACQUIRE)) {
+    IODeviceMemory *m = IODeviceMemory::withRange(kDbi, kDbiBytes);
+    IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    if (!map) {
+      note("level 4: msi-irq: cannot pre-map DBI MSI page (%#llx + %#x); staying polled",
+           (unsigned long long)kDbi, uint32_t(kDbiBytes));
+      return;
+    }
+    gMsiDbiMap = map;
+    __atomic_store_n(&gMsiDbiVa, uintptr_t(map->getVirtualAddress()), __ATOMIC_RELEASE);
+  }
+  const uintptr_t base = __atomic_load_n(&gMsiDbiVa, __ATOMIC_ACQUIRE);
+  if (gMsiIrqSpiRegistered) (void)armcpu_spi_set_enabled(kDwMsiIntid, false);
+  gMsiIrqState.reset();
+  __atomic_store_n(&gMsiIrqCount, 0ull, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqEmpty, 0ull, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqVectors, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqStormFallback, 0u, __ATOMIC_RELEASE);
+  __atomic_store_n(&gMsiIrqStormLogged, 0u, __ATOMIC_RELEASE);
+  msiIrqClearWake(&gIrqWake);
+
+  // Unpark DBI iMSI receiver onto gMsiSinkBus, unmask and enable all 32 vectors, and clear any stale latched status.
+  wr32(base + kDwMsiEnable0, 0u);
+  wr32(base + kDwMsiMask0, kDwMsiAllVectors);
+  dsb();
+  const uint32_t stale = rd32(base + kDwMsiStatus0);
+  if (stale) {
+    wr32(base + kDwMsiStatus0, stale);
+    dsb();
+  }
+  wr32(base + kDwMsiAddrLo, uint32_t(msiBus & 0xffffffffu));
+  wr32(base + kDwMsiAddrHi, uint32_t(msiBus >> 32));
+  wr32(base + kDwMsiMask0, 0u);
+  wr32(base + kDwMsiEnable0, kDwMsiAllVectors);
+  dsb();
+  __atomic_store_n(&gMsiIrqHwArmed, 1u, __ATOMIC_RELEASE);
+
+  if (!gMsiIrqSpiRegistered) {
+    uint32_t readback = 0;
+    uint64_t router = 0;
+    const IOReturn rc = armcpu_spi_attach(kDwMsiIntid, false, msiPrimaryIrq, nullptr, &readback, &router);
+    if (rc == kIOReturnSuccess && (readback & 0x7u) == 0x3u) {
+      __atomic_store_n(&gMsiIrqSpiRegistered, 1u, __ATOMIC_RELEASE);
+      __atomic_store_n(&gMsiIrqAttached, 1u, __ATOMIC_RELEASE);
+      note("level 4: msi-irq: attached SPI %u (INTID %u, level-high) readback %#x router %#llx addr %#llx",
+           kDwMsiSpi, kDwMsiIntid, readback, (unsigned long long)router, (unsigned long long)msiBus);
+      return;
+    }
+    if (rc == kIOReturnSuccess) {
+      __atomic_store_n(&gMsiIrqSpiRegistered, 1u, __ATOMIC_RELEASE);
+      (void)armcpu_spi_set_enabled(kDwMsiIntid, false);
+    }
+    msiIrqDisarm("attach failure");
+    note("level 4: msi-irq: SPI %u attach failed (rc=%#x readback=%#x); staying polled",
+         kDwMsiSpi, unsigned(rc), readback);
+    return;
+  }
+
+  const IOReturn rc = armcpu_spi_set_enabled(kDwMsiIntid, true);
+  if (rc == kIOReturnSuccess) {
+    __atomic_store_n(&gMsiIrqAttached, 1u, __ATOMIC_RELEASE);
+    note("level 4: msi-irq: re-enabled SPI %u (INTID %u) addr %#llx",
+         kDwMsiSpi, kDwMsiIntid, (unsigned long long)msiBus);
+  } else {
+    msiIrqDisarm("re-enable failure");
+    note("level 4: msi-irq: SPI %u re-enable failed (rc=%#x); staying polled", kDwMsiSpi, unsigned(rc));
+  }
+}
+
 uint32_t cfgRd(uint32_t off) { return hwRead(nullptr, kWinCfg, off); }
 void msiWr(uint32_t off, uint32_t v) { hwWrite(nullptr, kWinCfg, off, v, "endpoint MSI capability / command"); }
 void cfgWr(uint32_t off, uint32_t v) { hwWrite(nullptr, kWinCfg, off, v, "endpoint TLP counter control"); }
@@ -1960,8 +2127,10 @@ void msiSink(const LinkState &link)
   dsb();
   gMsiSinkVa = va;
   gMsiSinkBus = bus;
-  hwWrite(nullptr, kWinDbi, 0x820, 0xfffff000u, "DW MSI addr lo parked");
-  hwWrite(nullptr, kWinDbi, 0x824, 0xffffffffu, "DW MSI addr hi parked");
+  hwWrite(nullptr, kWinDbi, kDwMsiEnable0, 0u, "DW MSI enable0 off");
+  hwWrite(nullptr, kWinDbi, kDwMsiMask0, kDwMsiAllVectors, "DW MSI mask0 all");
+  hwWrite(nullptr, kWinDbi, kDwMsiAddrLo, kDwMsiAddrLoParked, "DW MSI addr lo parked");
+  hwWrite(nullptr, kWinDbi, kDwMsiAddrHi, kDwMsiAddrHiParked, "DW MSI addr hi parked");
   const bool on = msiEnable(gMsi, cfgRd, msiWr, link.endpointMsiCap, bus, kMsiSinkData);
   if (on)
     note("level 4: msi: cap %#x control %04x -> %04x (%s addresses), address %08x:%08x data %04x, command %08x: %u vector(s) into the sink page",
@@ -1972,6 +2141,8 @@ void msiSink(const LinkState &link)
          gMsi.cap, gMsi.ctlBefore, gMsi.ctl, gMsi.is64 ? "64-bit" : "32-bit", gMsi.addressHi, gMsi.addressLo, gMsi.data, gMsi.command,
          gMsi.why);
   if (on) note("level 4: msi: the sink page is at bus %#llx", (unsigned long long)bus);
+  if (on && gArgs.irq) msiIrqArm(bus);
+  else note("level 4: msi-irq: DBI iMSI parked (piano-wifi-irq=%u, msi_on=%u)", gArgs.irq, on ? 1u : 0u);
 }
 
 // What the chip wrote into the sink: the first changed words (an MSI write is one word, the data in its low half).
@@ -2988,6 +3159,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     imageHash("after the failure", false);
     noteIdentity("at the end", boot);
     if (boot.error == kMhiErrRddm || boot.error == kMhiErrSysErr) crashReport("level 4, before mission mode");
+    msiIrqDisarm("level 4 failure");
     safeOff(gHw, power, opt);
     return -1;
   }
@@ -3004,6 +3176,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   const MhiHealth health = mhiHealth(gMhiIo, boot.bhi);
   if (health.dead()) {
     crashReport("level 4, right after mission mode");
+    msiIrqDisarm("level 4 post-mission crash");
     safeOff(gHw, power, opt);
     return -1;
   }
@@ -3392,11 +3565,13 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   const uint64_t entered = nowMs();
   if (!gIpcrPlanned && !(gIpcrPlanned = ipcrPlan(gIpcr, gArena, gContexts))) {
     stage(-500, "level 5: the DMA window has no room for the channels' rings and buffers");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -1;
   }
   if (!ipcrOpen(gIpcr, gMhiIo, gMhiRegLen)) {
     stage(-500, "level 5: the chip's doorbell arrays are not where the register space says");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -2;
   }
@@ -3407,6 +3582,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   if (!startChannel(kChanIpcrOut) || !startChannel(kChanIpcrIn)) {
     if (gChipDead) crashReport("level 5, starting the IPC router's channels");
     stage(-501, "level 5: a channel did not start");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -3;
   }
@@ -3420,6 +3596,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   if (!ipcrRxPosted(gIpcr)) {
     ipcrReport("no receive buffer on channel 21");
     stage(-501, "level 5: channel 21 runs but has no receive buffer: the chip could not answer");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -3;
   }
@@ -3428,6 +3605,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
   qcom_qrtr_init(&gRouter, kQrtrLocalNode, qrtrSend, nullptr);
   if (qcom_qrtr_add_client(&gRouter, kQrtrClientPort, qrtrReceive, nullptr)) {
     stage(-502, "level 5: the router's client port could not be added");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -4;
   }
@@ -3486,6 +3664,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
            gRouter.remote[r].instance, gRouter.remote[r].node, gRouter.remote[r].port);
     if (gChipDead) crashReport("level 5, waiting for the firmware's QMI service");
     stage(-502, "level 5: the firmware's QMI service was not announced on the router");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -5;
   }
@@ -3515,6 +3694,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
                  (gArgs.fwlog & 1u) != 0, gArgs.mlo != 0, gArgs.qmiStock != 0)) {
     note("level 5: the first request was not sent: %s", wlfwErrorName(gClient.error));
     stage(-503, "level 5: the QMI exchange did not start");
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -6;
   }
@@ -3603,6 +3783,7 @@ int level5(PowerState &power, const Options &opt, bool calPass = false)
       msiSinkReport("where level 5 stopped");
       forceRddmAndReport("level 5, during the QMI exchange");
     }
+    msiIrqDisarm("level 5 failure");
     safeOff(gHw, power, opt);
     return -7;
   }
@@ -3898,6 +4079,7 @@ void linkTeardown()
 {
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gLinkTornDown, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  msiIrqDisarm("linkTeardown");
   const uint64_t deadline = nowMs() + 1000;
   bool idle = false;
   while (!idle && nowMs() < deadline) {
@@ -4355,6 +4537,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   const bool wantRx = (gArgs.l6pre & kPreRxRings) != 0;
   if (!cePlan(gCe, gArena, wantRx ? kCePipeMaskWithHtt : kCePipeMaskLevel6, gArgs.dpFull23 != 0)) {
     stage(-600, "level 6: the DMA window has no room for the copy engine's rings and buffers");
+    msiIrqDisarm("level 6 failure");
     safeOff(gHw, power, opt);
     return -1;
   }
@@ -4404,6 +4587,8 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
   options.htt = gHttPlanned ? &gHtt : nullptr;
   options.msiBus = gMsiSinkBus;
   options.msiDataBase = kMsiSinkData;
+  note("level 6: ring MSI targets: MHI ER[0/1] vectors 1/2 enabled; HTT 56-byte MSI=%s (ERR_DST/MON_STATUS/TX_MON_DST); CE and REO/WBM/TCL SRNGs polled (no MSI programmed)",
+       (gArgs.l6pre & kPreStockHtt56Msi) ? "on" : "off");
   options.captureFwlog = (gArgs.fwlog & 2u) != 0;
   if (gArgs.fwlog & 4u) {
     if (!gFwlogFullBuf) gFwlogFullBuf = static_cast<uint8_t *>(IOMallocZero(kFwlogFullMaxBytes));
@@ -4817,6 +5002,7 @@ int level6(IOService *owner, PowerState &power, const Options &opt)
       dumpL6FailureState();
       forceRddmAndReport("level 6");
     }
+    msiIrqDisarm("level 6 failure");
     safeOff(gHw, power, opt);
     return -2;
   }
@@ -4866,6 +5052,8 @@ void parkWait(uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs)
 
 void profileClear();
 
+void unregisterIrqStatsSysctl();
+
 void stopRadio(const char *why)
 {
   if (gArgs.level < 2) return;
@@ -4886,6 +5074,7 @@ void stopRadio(const char *why)
     __atomic_store_n(&gStopLeftToLadder, true, __ATOMIC_SEQ_CST);
     return;
   }
+  msiIrqDisarm("stopRadio");
   if (gLink.ce) linkTeardown();
   if (gPowerState && gWin[kWinTlmm].va) {
     safeOff(gHw, *gPowerState, gPowerOptions);
@@ -4898,6 +5087,7 @@ void stopRadio(const char *why)
          "(owners left %#x) and the Wi-Fi path stays off until the next boot",
          why, pcieDown.ok(), pcieDown.gdscAfter, pcieDown.phyGdscAfter, pcieDown.clkrefAfter, left);
   }
+  unregisterIrqStatsSysctl();
 }
 
 // A system sleep with piano-wifi-sleepoff=2: the ladder's thread is asked to stop (every level's waits end, level 7 tears its
@@ -5097,6 +5287,25 @@ int sysctlIdlePollMs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return 0;
 }
 struct sysctl_oid gOidPs, gOidPsIdleMs, gOidPsTxExit, gOidIdlePollMs;
+struct sysctl_oid gOidIrqStats;
+volatile uint32_t gIrqStatsRegistered;
+
+int sysctlIrqStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  const uint32_t enabled = gArgs.irq ? 1u : 0u;
+  const uint32_t attached = __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE);
+  const uint64_t irqs = __atomic_load_n(&gMsiIrqCount, __ATOMIC_ACQUIRE);
+  const uint64_t empty = __atomic_load_n(&gMsiIrqEmpty, __ATOMIC_ACQUIRE);
+  const uint32_t stormFallback = __atomic_load_n(&gMsiIrqStormFallback, __ATOMIC_ACQUIRE);
+  const uint32_t vectors = __atomic_load_n(&gMsiIrqVectors, __ATOMIC_ACQUIRE);
+  const uint32_t stock56Msi = (gArgs.l6pre & kPreStockHtt56Msi) ? 1u : 0u;
+  char line[192];
+  snprintf(line, sizeof line,
+           "enabled=%u attached=%u spi=%u intid=%u irqs=%llu empty=%llu storm_fallback=%u vectors=0x%08x htt56_msi=%u",
+           enabled, attached, kDwMsiSpi, kDwMsiIntid, (unsigned long long)irqs, (unsigned long long)empty,
+           stormFallback, vectors, stock56Msi);
+  return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
 
 // A raw Apple80211 power request does not identify user intent. Root can arm
 // physical OFF explicitly; this is one-way for the rest of this boot.
@@ -5399,6 +5608,30 @@ void registerPsSysctl()
   gOidIdlePollMs.oid_version = SYSCTL_OID_VERSION;
   gOidIdlePollMs.oid_refcnt = 0;
   sysctl_register_oid(&gOidIdlePollMs);
+}
+
+void registerIrqStatsSysctl()
+{
+  if (__atomic_load_n(&gIrqStatsRegistered, __ATOMIC_ACQUIRE)) return;
+  gOidIrqStats.oid_parent = &sysctl__machdep_children;
+  gOidIrqStats.oid_number = OID_AUTO;
+  gOidIrqStats.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidIrqStats.oid_arg1 = nullptr;
+  gOidIrqStats.oid_arg2 = 0;
+  gOidIrqStats.oid_name = "piano_wifi_irq_stats";
+  gOidIrqStats.oid_handler = sysctlIrqStats;
+  gOidIrqStats.oid_fmt = "A";
+  gOidIrqStats.oid_descr = "PianoWifi DesignWare iMSI IRQ stats (attached/irqs/empty/storm_fallback/vectors)";
+  gOidIrqStats.oid_version = SYSCTL_OID_VERSION;
+  gOidIrqStats.oid_refcnt = 0;
+  sysctl_register_oid(&gOidIrqStats);
+  __atomic_store_n(&gIrqStatsRegistered, 1u, __ATOMIC_RELEASE);
+}
+
+void unregisterIrqStatsSysctl()
+{
+  if (__atomic_exchange_n(&gIrqStatsRegistered, 0u, __ATOMIC_ACQ_REL))
+    sysctl_unregister_oid(&gOidIrqStats);
 }
 
 void registerJoinSysctl()
@@ -5974,6 +6207,12 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
            "stalls=%u resumes=%u family_drops=%u", depth, high, budget, buffers, ring,
            __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+// Lock-free wake called from the DesignWare iMSI primary ISR (zero locks, zero allocations).
+void msiIrqWakeWaiter()
+{
+  thread_wakeup_prim(reinterpret_cast<event_t>(&gTxQueue), FALSE, THREAD_AWAKENED);
 }
 
 // Called under gTxLock, after a successful enqueue.
@@ -7334,11 +7573,13 @@ bool level8Transmit(uint64_t now)
 
 void waitForTx(bool blocked, bool controlBusy, uint64_t now)
 {
+  msiIrqCheckStormFallback();
   IOLockLock(gTxLock);
   if (netShouldWait(gTxQueue, blocked)) {
     const bool bgScanInFlight = gBgScan == kBgScanSent;
     const bool bgScanDone = bgScanInFlight && __atomic_load_n(&gBgScanDone, __ATOMIC_ACQUIRE);
-    if (dpTrafficPending(gDp) || bgScanDone) {
+    const bool irqActive = __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0u;
+    if (dpTrafficPending(gDp) || bgScanDone || (irqActive && msiIrqConsumeWake(&gIrqWake))) {
       gTxIdleBackoff.reset();
       IOLockUnlock(gTxLock);
       return;
@@ -7348,7 +7589,8 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
                               gSta.step == kStaAssociated && !gSta.disconnect;
     const uint32_t rawMaxIdleMs = __atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE);
     const uint32_t maxIdleMs = bgScanEffectiveIdlePollMs(bgScanInFlight, rawMaxIdleMs);
-    const uint32_t rawSleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
+    const uint32_t backoffSleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
+    const uint32_t rawSleepUs = msiIrqEffectiveSleepUs(irqActive, active, allowBackoff, maxIdleMs, backoffSleepUs);
     const uint64_t bgScanTimeoutAt = gBgScanAt + gArgs.scanWaitMs + 3000u;
     const uint32_t sleepUs = boundBgScanSleepUs(rawSleepUs, bgScanInFlight, bgScanDone, now, bgScanTimeoutAt);
     if (sleepUs == 0u) {
@@ -7359,7 +7601,24 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
     uint64_t deadline;
     clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline);
     gTxWaiting = !blocked;
-    const wait_result_t waitRes = IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
+    wait_result_t waitRes;
+    if (irqActive) {
+      // Register on &gTxQueue before re-checking gIrqWake so an ISR arriving right before sleep cannot be lost.
+      assert_wait_deadline(reinterpret_cast<event_t>(&gTxQueue), THREAD_UNINT, deadline);
+      if (msiIrqConsumeWake(&gIrqWake)) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        gTxWaiting = false;
+        gTxIdleBackoff.reset();
+        IOLockUnlock(gTxLock);
+        return;
+      }
+      IOLockUnlock(gTxLock);
+      waitRes = thread_block(THREAD_CONTINUE_NULL);
+      msiIrqClearWake(&gIrqWake);
+      IOLockLock(gTxLock);
+    } else {
+      waitRes = IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
+    }
     gTxWaiting = false;
     gTxIdleBackoff.onWaitDone(waitRes == THREAD_TIMED_OUT, active, allowBackoff, maxIdleMs);
   } else {
@@ -7771,6 +8030,7 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
 void chipDown(PowerState &power, const Options &opt)
 {
   __atomic_store_n(&gRadioUsable, 0u, __ATOMIC_SEQ_CST);
+  msiIrqDisarm("chipDown");
   if (gWin[kWinTlmm].va) safeOff(gHw, power, opt);
   const bool held = gChipHeld;
   const PcieSleepState pcieDown = held ? chipRelease() : pcieDownNow();
@@ -7788,6 +8048,7 @@ void chipDown(PowerState &power, const Options &opt)
 // mappings, BAR0's, the join profile, the 802.1X port and en0's attachment are kept.
 __attribute__((noinline)) void ladderReset()
 {
+  msiIrqDisarm("ladderReset");
   gArena.used = 0;
   gArena.allocations = 0;
   gArena.failures = 0;
@@ -8644,9 +8905,9 @@ bool PianoWifi::start(IOService *provider)
   if (gArgs.level >= 3)
     note("options: noc %u (the PCIe NoC's bus clock manager voted before level 3's clocks)", gArgs.noc);
   if (gArgs.level >= 4)
-    note("options: socreset %u (the chip's power-on reset before BHI), msi %u (MSI into a sink page), ctxearly %u (MHI contexts "
-         "before the doorbell), ras %u (TLP counters)",
-         gArgs.socreset, gArgs.msi, gArgs.ctxearly, gArgs.ras);
+    note("options: socreset %u (the chip's power-on reset before BHI), msi %u (MSI into a sink page), irq %u (DW iMSI SPI %u), "
+         "ctxearly %u (MHI contexts before the doorbell), ras %u (TLP counters)",
+         gArgs.socreset, gArgs.msi, gArgs.irq, kDwMsiSpi, gArgs.ctxearly, gArgs.ras);
   if (gArgs.level >= 4)
     note("options: rddm %u (crash dump), defer %u (lines held from the doorbell, printed by a helper thread), wake %u (device "
          "wake), deadline %u ms (each level's hard deadline)",
@@ -8665,6 +8926,7 @@ bool PianoWifi::start(IOService *provider)
   // en0's way in (PianoWifiNet.h) exists whenever PianoWifiEthernet may attach; the 802.1X port only with level 8.
   if (gArgs.level >= 6) netRegister();
   if (gArgs.level >= 8) portRegister();
+  if (gArgs.level >= 4) registerIrqStatsSysctl();
   if (gArgs.level >= 8) registerPsSysctl();
   if (gArgs.level >= 6) registerPhySysctls();
   // From level 2 on something is powered, so the driver joins the power tree: its kOff stops the radio (the power contract,
@@ -8684,6 +8946,7 @@ bool PianoWifi::start(IOService *provider)
   if (kernel_thread_start(&PianoWifi::thread, this, &worker) != KERN_SUCCESS) {
     __atomic_store_n(&gLadderActive, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&hardwareWorkerStarted, false, __ATOMIC_RELEASE);
+    unregisterIrqStatsSysctl();
     release();
     note("start: kernel_thread_start failed");
     return false;
@@ -8702,6 +8965,8 @@ void PianoWifi::thread(void *self, wait_result_t)
   service->run();
   // Only the ladder maps this window. Retire it after every exit, including
   // failed calibration and a stop deferred to the worker by stopRadio().
+  msiIrqDisarm("ladder exit");
+  unregisterIrqStatsSysctl();
   deferFlush();
   __atomic_store_n(&gObsvVa, uintptr_t(0), __ATOMIC_SEQ_CST);
   while (__atomic_load_n(&gObsvUsers, __ATOMIC_SEQ_CST)) IOSleep(1);
@@ -9055,6 +9320,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
   auto stopAsked = [&]() {
     if (!__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST) && !gUserControl.radioStop()) return false;
     note("level %d: done, but a stop was asked for (%s): the next level does not begin", e.level, gStopWhy);
+    msiIrqDisarm("stopAsked");
     safeOff(gHw, power, opt);
     chipPut();
     e.failed = true;
@@ -9283,6 +9549,7 @@ int PianoWifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     if (rc) e.failed = true;
     if (gChipDead) {
       crashReport("level 7");
+      msiIrqDisarm("level 7 crash");
       safeOff(gHw, power, opt);
       chipPut();
     }

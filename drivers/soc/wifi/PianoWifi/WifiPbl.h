@@ -238,4 +238,93 @@ inline void hashSpans(const Span *spans, unsigned count, uint8_t *bounce, uint32
   sha256Final(s, digest);
 }
 
+// ----------------------------------------------------------------- DesignWare root-complex iMSI receiver (SPI 141)
+// The DesignWare PCIe root complex's integrated MSI controller 0 intercepts inbound writes matching DBI[0x820:0x824],
+// latches bit (data & 0x1f) into DBI[0x830] (write-one-to-clear), and raises PCIe0's level-high "msi0" SPI 141 (INTID 173).
+constexpr uint32_t kDwMsiAddrLo = 0x820u;
+constexpr uint32_t kDwMsiAddrHi = 0x824u;
+constexpr uint32_t kDwMsiEnable0 = 0x828u;
+constexpr uint32_t kDwMsiMask0 = 0x82cu;
+constexpr uint32_t kDwMsiStatus0 = 0x830u;
+constexpr uint32_t kDwMsiAddrLoParked = 0xfffff000u;
+constexpr uint32_t kDwMsiAddrHiParked = 0xffffffffu;
+constexpr uint32_t kDwMsiAllVectors = 0xffffffffu;
+constexpr uint32_t kDwMsiSpi = 141u;
+constexpr uint32_t kDwMsiIntid = 32u + kDwMsiSpi;
+constexpr uint32_t kDwMsiEmptyStormLimit = 100000u;
+
+struct WifiMsiIrq {
+  uint64_t irqs = 0;
+  uint64_t empty = 0;
+  uint32_t emptyRun = 0;
+  uint32_t vectors = 0;
+  bool stormFallback = false;
+
+  void reset()
+  {
+    irqs = 0;
+    empty = 0;
+    emptyRun = 0;
+    vectors = 0;
+    stormFallback = false;
+  }
+};
+
+struct WifiMsiIrqAction {
+  uint32_t clearBits = 0;       // write-one-to-clear value for DBI[0x830] (0 if nothing latched)
+  bool disableReceiver = false; // true once emptyRun > emptyLimit (write 0x828=0, 0x82c=0xffffffff)
+  bool wake = false;            // true when the waiting thread should be woken
+};
+
+// Pure primary-ISR decode: takes DBI[0x830] status, returns W1C mask and empty-IRQ storm fallback action.
+// Zero locks, zero allocations.
+inline WifiMsiIrqAction msiIrqStatusClear(WifiMsiIrq &state, uint32_t status, uint32_t emptyLimit = kDwMsiEmptyStormLimit)
+{
+  WifiMsiIrqAction action;
+  state.irqs += 1u;
+  if (status) {
+    action.clearBits = status;
+    state.vectors |= status;
+    state.emptyRun = 0;
+    action.wake = true;
+    return action;
+  }
+  state.empty += 1u;
+  if (state.emptyRun <= emptyLimit) state.emptyRun += 1u;
+  if (state.emptyRun > emptyLimit) {
+    state.stormFallback = true;
+    action.disableReceiver = true;
+    action.wake = true;   // wake waiter so it transitions promptly to polled fallback
+  }
+  return action;
+}
+
+// Lock-free wake flag helpers shared between primary ISR and waitForTx().
+inline void msiIrqSignalWake(volatile uint32_t *wakeFlag)
+{
+  if (wakeFlag) __atomic_store_n(wakeFlag, 1u, __ATOMIC_RELEASE);
+}
+
+inline bool msiIrqConsumeWake(volatile uint32_t *wakeFlag)
+{
+  if (!wakeFlag) return false;
+  return __atomic_exchange_n(wakeFlag, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
+
+inline void msiIrqClearWake(volatile uint32_t *wakeFlag)
+{
+  if (wakeFlag) __atomic_store_n(wakeFlag, 0u, __ATOMIC_RELEASE);
+}
+
+// Computes waitForTx() sleep duration (us) when DesignWare iMSI is active:
+// when idle backoff is allowed and we are outside the active traffic window, sleeps up to idlePollMaxMs
+// as a safety watchdog (leaving caller to clamp to bgScan timeout); otherwise preserves fallbackSleepUs.
+inline uint32_t msiIrqEffectiveSleepUs(bool irqActive, bool active, bool allowBackoff, uint32_t idlePollMaxMs,
+                                       uint32_t fallbackSleepUs)
+{
+  if (!irqActive || active || !allowBackoff) return fallbackSleepUs;
+  const uint32_t watchdogMs = idlePollMaxMs < 2u ? 2u : (idlePollMaxMs > 100u ? 100u : idlePollMaxMs);
+  return watchdogMs * 1000u;
+}
+
 }  // namespace pianowifi
