@@ -38,6 +38,23 @@ template <class NsToAbs> bool fixedAttributes(uint32_t hz, NsToAbs nsToAbs, uint
     return true;
 }
 
+// Opt-in VRR range (native-gop-display-vrr-min-hz): min = one maxHz period, max = one minHz period, step = one maxHz period.
+// Valid when maxHz is in 30..240 and minHz is in 24..<maxHz.
+template <class NsToAbs> bool vrrAttributes(uint32_t minHz, uint32_t maxHz, NsToAbs nsToAbs, uint64_t words[kWords])
+{
+    if (maxHz < 30 || maxHz > 240 || minHz < 24 || minHz >= maxHz)
+        return false;
+    const uint64_t minFixed = periodFixed(maxHz), minAbs = nsToAbs(periodNs(maxHz));
+    const uint64_t maxFixed = periodFixed(minHz), maxAbs = nsToAbs(periodNs(minHz));
+    words[kMinFixed] = minFixed;
+    words[kMinAbs] = minAbs;
+    words[kMaxFixed] = maxFixed;
+    words[kMaxAbs] = maxAbs;
+    words[kStepFixed] = minFixed;
+    words[kStepAbs] = minAbs;
+    return true;
+}
+
 // The VBL tick's next absolute deadline. due: the current one (0: none armed), now, period (all mach absolute time).
 //   - none armed: one period from now;
 //   - one still ahead (a swap submitted mid-period calls swap_begin_gated, which re-arms): kept, the phase does not move;

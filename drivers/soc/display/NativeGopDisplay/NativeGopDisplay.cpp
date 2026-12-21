@@ -394,6 +394,8 @@ private:
     // get_timing_attributes_gated at one fRefreshHz period (the family's answers 1/60 s whatever the mode), IOMFBDisplayRefresh published
     // from it before the service registers, and the VBL tick on absolute deadlines. Off: the family's slot and the relative tick, as before.
     bool fRefreshContract = false;
+    uint32_t fVrrMinHz = 0;         // native-gop-display-vrr-min-hz (0 = fixed rate)
+    bool fExplicitFalse = false;    // native-gop-display-explicit-false=1 (explicit false multi-plane/cursor keys when MaxNumLayers==1)
     bool fFrameInfoEnabled = true;
     unsigned fDpuModeHz = 0;
     IOReturn setPianoDpuMode(unsigned hz, unsigned &verifiedHz);
@@ -1156,6 +1158,11 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 60;
+    if (!fExternal)
+        PE_parse_boot_argn("native-gop-display-vrr-min-hz", &fVrrMinHz, sizeof(fVrrMinHz));
+    uint32_t explicitFalse = 0;
+    PE_parse_boot_argn("native-gop-display-explicit-false", &explicitFalse, sizeof(explicitFalse));
+    fExplicitFalse = explicitFalse == 1 && !fExternal;
     uint32_t modes = 0;
     PE_parse_boot_argn("piano-dpu-modes", &modes, sizeof(modes));
     fDpuModeHz = fExternal ? 0 : pianodpu::modes::bootModeHz(modes);
@@ -5017,12 +5024,27 @@ bool NativeGopDisplay::createDisplayAttributes()
     // in AppleDisplay::update_display_limits), so a refusal can still fall back to the old 60 Hz contract before any timing is published.
     if (fRefreshContract) {
         uint64_t words[goprefresh::kWords] = {};
+        const bool vrr = fVrrMinHz >= 24 && fVrrMinHz < fRefreshHz;
         get_timing_attributes_gated(reinterpret_cast<IOMFB::RefreshTimingAttributes *>(words), false);
         const bool published = iomfbSetDisplayRefreshProperties(this);
-        GOPLOG("refresh contract: %u Hz: timing element %u<<16, IOMFBDisplayRefresh %s (min = max interval %#llx 32.32 s = %llu ns, %llu "
-               "mach ticks; step 0), VBL tick on absolute deadlines\n", fRefreshHz, fRefreshHz, published ? "published" : "NOT published",
-               static_cast<unsigned long long>(words[goprefresh::kMinFixed]),
-               static_cast<unsigned long long>(goprefresh::periodNs(fRefreshHz)), static_cast<unsigned long long>(words[goprefresh::kMinAbs]));
+        if (vrr) {
+            GOPLOG("refresh contract: VRR %u..%u Hz: timing element %u<<16, IOMFBDisplayRefresh %s (min %#llx/%llu ns/%llu ticks, "
+                   "max %#llx/%llu ns/%llu ticks, step %#llx/%llu ticks), VBL tick on absolute deadlines\n",
+                   fVrrMinHz, fRefreshHz, fRefreshHz, published ? "published" : "NOT published",
+                   static_cast<unsigned long long>(words[goprefresh::kMinFixed]),
+                   static_cast<unsigned long long>(goprefresh::periodNs(fRefreshHz)),
+                   static_cast<unsigned long long>(words[goprefresh::kMinAbs]),
+                   static_cast<unsigned long long>(words[goprefresh::kMaxFixed]),
+                   static_cast<unsigned long long>(goprefresh::periodNs(fVrrMinHz)),
+                   static_cast<unsigned long long>(words[goprefresh::kMaxAbs]),
+                   static_cast<unsigned long long>(words[goprefresh::kStepFixed]),
+                   static_cast<unsigned long long>(words[goprefresh::kStepAbs]));
+        } else {
+            GOPLOG("refresh contract: %u Hz: timing element %u<<16, IOMFBDisplayRefresh %s (min = max interval %#llx 32.32 s = %llu ns, %llu "
+                   "mach ticks; step 0), VBL tick on absolute deadlines\n", fRefreshHz, fRefreshHz, published ? "published" : "NOT published",
+                   static_cast<unsigned long long>(words[goprefresh::kMinFixed]),
+                   static_cast<unsigned long long>(goprefresh::periodNs(fRefreshHz)), static_cast<unsigned long long>(words[goprefresh::kMinAbs]));
+        }
         if (!published) {   // never a half-told rate: the old contract whole (60 Hz timing, the family's slot, the relative tick)
             if (fDpuModeHz)
                 return false;
@@ -5134,6 +5156,10 @@ bool NativeGopDisplay::createDisplayAttributes()
             break;
         if (fMaxLayers == 2 && !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", true))
             break;
+        if (fExplicitFalse && fMaxLayers == 1 &&
+            (!setProperty("IOMFBRGBMultiPlaneSupportKey", false) ||
+             !setProperty("IOMFBRGBSupportsCursorOnSCLregionKey", false)))
+            break;
         setProperty("IOMFBUUID", fExternal ? pianodp::kFakeUuid : "4E474F50-4449-5350-0000-000000008750");
         // External, display index 0: the attributes macOS 27's WindowServer accepted on the VM-era display (UPSTREAM). D6's display:
         // external too, "primary" as piano-dp-fake-primary says (default 0, the panel's value; what WindowServer makes of it is D6's
@@ -5163,8 +5189,9 @@ bool NativeGopDisplay::createDisplayAttributes()
     }
     GOPLOG("HDR pipeline: enabled=%u SupportsPQEOTF=%u SupportsBT2020RGB=%u (native-gop-display-hdr=%u)\n",
            unsigned(fHdrEnabled), unsigned(fHdrEnabled), unsigned(fHdrEnabled), unsigned(fHdrEnabled));
-    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); scl-cursor=%u; yuv-detach=0; gpuoom-plane1\n",
-           unsigned(fMaxLayers), fMaxLayers == 2 ? 1u : 0u);
+    GOPLOG("layer policy: IOMFBNumLayers MaxNumLayers=%u (32-bit); scl-cursor=%u; yuv-detach=0; gpuoom-plane1%s\n",
+           unsigned(fMaxLayers), fMaxLayers == 2 ? 1u : 0u,
+           (fExplicitFalse && fMaxLayers == 1) ? "; explicit-false=1" : "");
     if (fBuiltin && fFlipMode && !setProperty("hardware-scale-api", uint64_t(kPianoDpuFlipVersion), 32))
         return false;
     return true;
@@ -5178,12 +5205,21 @@ IOReturn NativeGopDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttri
     if (!fRefreshContract)
         return IOMobileFramebufferLegacy::get_timing_attributes_gated(attributes, fixed);
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
-    if (!words || !goprefresh::fixedAttributes(fRefreshHz, [](uint64_t ns) {uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs;},
-                                               words))
+    auto toAbs = [](uint64_t ns) { uint64_t abs = 0; nanoseconds_to_absolutetime(ns, &abs); return abs; };
+    const bool vrr = fVrrMinHz >= 24 && fVrrMinHz < fRefreshHz;
+    if (!words || !(vrr ? goprefresh::vrrAttributes(fVrrMinHz, fRefreshHz, toAbs, words)
+                        : goprefresh::fixedAttributes(fRefreshHz, toAbs, words)))
         return 0;
-    if (++fTimingAttributeCalls <= 3)
-        GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, fRefreshHz,
-               static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
+    if (++fTimingAttributeCalls <= 3) {
+        if (vrr)
+            GOPLOG("get_timing_attributes_gated(fixed %d): VRR %u..%u Hz, min %#llx, max %#llx, step %#llx\n", fixed,
+                   fVrrMinHz, fRefreshHz, static_cast<unsigned long long>(words[goprefresh::kMinFixed]),
+                   static_cast<unsigned long long>(words[goprefresh::kMaxFixed]),
+                   static_cast<unsigned long long>(words[goprefresh::kStepFixed]));
+        else
+            GOPLOG("get_timing_attributes_gated(fixed %d): %u Hz, min = max %#llx\n", fixed, fRefreshHz,
+                   static_cast<unsigned long long>(words[goprefresh::kMinFixed]));
+    }
     return 1;
 }
 
