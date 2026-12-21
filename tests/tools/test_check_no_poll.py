@@ -98,6 +98,139 @@ void ex() {
         self.assertEqual(findings[1].exempt_reason, "fallback when IRQ is unavailable")
         self.assertEqual(findings[2].exempt_reason, "bounded handshake")
 
+    def test_flags_variable_clock_interval_and_helpers_in_loop(self):
+        src = """
+void direct_var(uint32_t sleepUs) {
+    uint64_t deadline = 0;
+    for (;;) {
+        clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline);
+        IOLockSleepDeadline(lock, &ev, deadline, THREAD_UNINT);
+    }
+}
+
+void waitForTx(uint32_t sleepUs) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline);
+    IOLockSleepDeadline(lock, &ev, deadline, THREAD_UNINT);
+}
+
+void worker() {
+    while (running) {
+        waitForTx(nextUs);
+    }
+}
+
+void abs_deadline(uint64_t ticks) {
+    uint64_t deadline = 0;
+    while (busy) {
+        clock_absolutetime_interval_to_deadline(ticks, &deadline);
+    }
+}
+"""
+        findings = self.mod.scan_text(src, "drivers/wifi.cpp")
+        unex = [f for f in findings if not f.exempt]
+        self.assertEqual([f.line for f in unex], [5, 6, 12, 13, 25])
+        self.assertTrue(all(f.rule == "sleep-in-loop" for f in unex))
+        self.assertTrue(all(f.severity == "high" for f in unex))
+        self.assertIn("variable interval", unex[0].message)
+        self.assertIn("waitForTx()", unex[2].message)
+        self.assertIn("while loop at line 18", unex[2].message)
+        self.assertIn("clock_absolutetime_interval_to_deadline", unex[4].message)
+
+    def test_flags_iodelay_assert_wait_and_thread_block_in_loop(self):
+        src = """
+void poll_helpers(uint32_t us, uint64_t dl) {
+    for (int i = 0; i < 10; ++i) {
+        IODelay(us);
+    }
+    while (waiting) {
+        assert_wait_timeout(&ev, THREAD_UNINT, 50, NSEC_PER_MSEC);
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+    do {
+        assert_wait_deadline(&ev, THREAD_ABORTSAFE, dl);
+        thread_block_parameter(cont, NULL);
+    } while (retry);
+    while (no_deadline) {
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+"""
+        findings = self.mod.scan_text(src, "drivers/wait.cpp")
+        unex = [f for f in findings if not f.exempt]
+        # Line 15 standalone thread_block without deadline/timeout must NOT be flagged.
+        self.assertEqual([f.line for f in unex], [4, 7, 8, 11, 12])
+        self.assertTrue(all(f.rule == "sleep-in-loop" for f in unex))
+        self.assertIn("IODelay(us)", unex[0].message)
+        self.assertIn("variable interval", unex[0].message)
+        self.assertIn("assert_wait_timeout", unex[1].message)
+        self.assertIn("thread_block", unex[2].message)
+        self.assertIn("assert_wait_deadline", unex[3].message)
+        self.assertIn("thread_block_parameter", unex[4].message)
+
+    def test_flags_rearming_variable_timers_in_callbacks_and_loops(self):
+        src = """
+void onTimer(uint32_t waitUs, uint32_t waitMs, uint64_t dl) {
+    t->setTimeoutUS(waitUs);
+    t->setTimeoutMS(waitMs);
+    t->setTimeout(waitUs);
+    thread_call_enter_delayed(call, dl);
+    t->setTimeoutMS(250); // literal >= 100 ms outside loop: allowed
+}
+
+void inLoop(uint32_t waitUs) {
+    for (;;) {
+        t->setTimeoutUS(waitUs);
+    }
+}
+"""
+        findings = self.mod.scan_text(src, "drivers/timer.cpp")
+        unex = [f for f in findings if not f.exempt]
+        by_line = {f.line: f.rule for f in unex}
+        self.assertEqual(
+            by_line,
+            {
+                3: "variable-timer",
+                4: "variable-timer",
+                5: "variable-timer",
+                6: "variable-timer",
+                12: "sleep-in-loop",
+            },
+        )
+
+    def test_loop_header_exemption_and_strict_mode(self):
+        src = """
+void exempted_loops(uint32_t us, uint64_t dl) {
+    // no-poll-exempt: bounded hardware handshake
+    for (int i = 0; i < 5; ++i) {
+        IODelay(us);
+        clock_interval_to_deadline(us, kMicrosecondScale, &dl);
+        IOLockSleepDeadline(lock, &ev, dl, THREAD_UNINT);
+    }
+    while (busy) { // no-poll-exempt: bounded retry
+        IOSleep(2);
+    }
+}
+"""
+        findings = self.mod.scan_text(src, "drivers/ex_loop.cpp")
+        self.assertEqual(len(findings), 4)
+        self.assertTrue(all(f.exempt for f in findings))
+        self.assertEqual(findings[0].exempt_reason, "bounded hardware handshake")
+        self.assertEqual(findings[3].exempt_reason, "bounded retry")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "drivers").mkdir()
+            (repo / "drivers" / "ok.cpp").write_text(src, encoding="utf-8")
+            r = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), "--root", str(repo), "--strict", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = json.loads(r.stdout)
+            self.assertEqual(data["counts"]["unexempted"], 0)
+            self.assertEqual(data["counts"]["exempted"], 4)
+
     def test_cli_info_strict_diff_and_test_exclusion(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

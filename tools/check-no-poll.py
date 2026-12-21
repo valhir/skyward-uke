@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Static lint for polling loops and sub-100 ms timer intervals in drivers/.
+"""Static lint for polling loops, variable-interval sleepers, and sub-100 ms timers in drivers/.
 
 Flags:
-  - iosleep-in-loop: IOSleep(...) calls inside for/while/do loops
+  - iosleep-in-loop: IOSleep(...) calls inside for/while/do loops (or helpers called from loops)
+  - sleep-in-loop:   Timeout/sleep/deadline calls inside for/while/do loops (or helpers called from loops):
+                     IODelay, assert_wait_timeout, assert_wait_deadline,
+                     clock_interval_to_deadline, clock_absolutetime_interval_to_deadline,
+                     IOLockSleepDeadline, thread_block / thread_block_parameter (when paired
+                     with a deadline/timeout in the same loop or helper),
+                     setTimeoutMS / setTimeoutUS / setTimeout, thread_call_enter_delayed
+                     (including variable-interval calls)
   - short-timer:     setTimeoutMS(<100), setTimeoutUS(<100000), or
                      clock_interval_to_deadline(<100, kMillisecondScale, ...) /
                      clock_interval_to_deadline(<100000, kMicrosecondScale, ...)
                      (including numeric ternary arms)
+  - variable-timer:  Non-literal interval/deadline passed to setTimeoutMS, setTimeoutUS,
+                     setTimeout, or thread_call_enter_delayed outside a loop (e.g. re-arming
+                     timer callbacks)
 
 Exemptions:
-  Annotate the line (or the immediately preceding line) with:
+  Annotate the call line, the immediately preceding comment-only line, or the
+  enclosing loop header line (or the comment-only line immediately preceding it) with:
       // no-poll-exempt: <reason>
   or:
       /* no-poll-exempt: <reason> */
@@ -37,7 +48,39 @@ TEST_DIR_NAMES = {"tests", "test", "stubs", "stubs_mem"}
 EXEMPT_RE = re.compile(r"\bno-poll-exempt\s*:\s*(\S[^\n*]*)")
 INT_LIT_RE = re.compile(r"^\s*(0[xX][0-9a-fA-F']+|\d[\d']*)\s*(?:[uUlL]{0,3})\s*$")
 TIMER_CALL_RE = re.compile(r"\b(setTimeoutMS|setTimeoutUS|clock_interval_to_deadline)\s*\(")
+REARM_TIMER_RE = re.compile(r"\b(setTimeoutMS|setTimeoutUS|setTimeout|thread_call_enter_delayed)\s*\(")
 IOSLEEP_RE = re.compile(r"\bIOSleep\s*\(")
+LOOP_SLEEP_RE = re.compile(
+    r"\b("
+    r"IODelay"
+    r"|assert_wait_timeout"
+    r"|assert_wait_deadline"
+    r"|clock_interval_to_deadline"
+    r"|clock_absolutetime_interval_to_deadline"
+    r"|IOLockSleepDeadline"
+    r"|thread_block_parameter"
+    r"|thread_block"
+    r"|setTimeoutMS"
+    r"|setTimeoutUS"
+    r"|setTimeout"
+    r"|thread_call_enter_delayed"
+    r")\s*\("
+)
+DEADLINE_HINT_RE = re.compile(
+    r"\b(?:"
+    r"assert_wait_timeout"
+    r"|assert_wait_deadline"
+    r"|clock_interval_to_deadline"
+    r"|clock_absolutetime_interval_to_deadline"
+    r"|nanoseconds_to_absolutetime"
+    r"|IOLockSleepDeadline"
+    r"|deadline|timeout|dl"
+    r")\b",
+    re.IGNORECASE,
+)
+CONTROL_KEYWORDS = {"if", "for", "while", "do", "switch", "catch", "else", "return", "sizeof", "alignof"}
+FUNC_NAME_BEFORE_PAREN_RE = re.compile(r"([A-Za-z_]\w*)\s*$")
+FUNC_QUAL_RE = re.compile(r"^(?:\s*(?:const|noexcept|override|final))*\s*\{")
 TOKEN_RE = re.compile(r"\b(for|while|do)\b|[{}();]")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
@@ -46,12 +89,20 @@ HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 class Finding:
     path: str
     line: int
-    rule: str          # iosleep-in-loop | short-timer
+    rule: str          # iosleep-in-loop | sleep-in-loop | short-timer | variable-timer
     severity: str      # high | medium
     message: str
     exempt: bool = False
     exempt_reason: str = ""
     snippet: str = ""
+
+
+@dataclass(frozen=True)
+class LoopSpan:
+    start: int
+    end: int
+    keyword: str
+    header_pos: int
 
 
 def strip_comments_and_strings(text: str) -> tuple[str, dict[int, str], set[int]]:
@@ -98,7 +149,6 @@ def strip_comments_and_strings(text: str) -> tuple[str, dict[int, str], set[int]
                     out.append(" ")
             m = EXEMPT_RE.search(comment)
             if m:
-                # Attach block exemption to the line where the comment closes (or starts if single-line).
                 exemptions[line] = m.group(1).strip()
                 exemptions.setdefault(start_line, m.group(1).strip())
             i = end
@@ -176,6 +226,20 @@ def _find_matching_paren(text: str, open_idx: int) -> int:
     return -1
 
 
+def _find_matching_brace(text: str, open_idx: int) -> int:
+    depth = 0
+    n = len(text)
+    for p in range(open_idx, n):
+        c = text[p]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return p
+    return n - 1
+
+
 def _split_top_level_args(arg_text: str) -> list[str]:
     args: list[str] = []
     start = 0
@@ -214,7 +278,6 @@ def _short_numeric_values(expr: str, limit: int) -> list[int]:
     if direct is not None:
         return [direct] if direct < limit else []
 
-    # Handle simple ternary: cond ? a : b (including nested ternaries).
     values: list[int] = []
     depth = 0
     q_idx = -1
@@ -256,9 +319,9 @@ def _short_numeric_values(expr: str, limit: int) -> list[int]:
     return values
 
 
-def _loop_spans(code: str) -> list[tuple[int, int, str]]:
-    """Return (start_pos, end_pos, keyword) spans for loop bodies in sanitized code."""
-    spans: list[tuple[int, int, str]] = []
+def _loop_spans(code: str) -> list[LoopSpan]:
+    """Return LoopSpan entries for loop bodies in sanitized code."""
+    spans: list[LoopSpan] = []
     n = len(code)
     i = 0
 
@@ -266,18 +329,6 @@ def _loop_spans(code: str) -> list[tuple[int, int, str]]:
         while pos < n and code[pos].isspace():
             pos += 1
         return pos
-
-    def find_matching_brace(open_idx: int) -> int:
-        depth = 0
-        for p in range(open_idx, n):
-            c = code[p]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-                if depth == 0:
-                    return p
-        return n - 1
 
     def find_stmt_end(start: int) -> int:
         paren = 0
@@ -304,7 +355,6 @@ def _loop_spans(code: str) -> list[tuple[int, int, str]]:
             break
         tok = m.group(0)
         if tok in ("for", "while"):
-            # Skip 'while (...)' closing clause of a do-while? We still record the loop span for the body below.
             p = skip_ws(m.end())
             if p >= n or code[p] != "(":
                 i = m.end()
@@ -318,37 +368,200 @@ def _loop_spans(code: str) -> list[tuple[int, int, str]]:
                 i = body_start + 1
                 continue
             if code[body_start] == "{":
-                body_end = find_matching_brace(body_start)
-                spans.append((body_start, body_end, tok))
-                # Continue scanning inside the body so nested loops are also captured.
+                body_end = _find_matching_brace(code, body_start)
+                spans.append(LoopSpan(body_start, body_end, tok, m.start()))
                 i = body_start + 1
             else:
                 body_end = find_stmt_end(body_start)
-                spans.append((body_start, body_end, tok))
+                spans.append(LoopSpan(body_start, body_end, tok, m.start()))
                 i = body_start
             continue
         if tok == "do":
             body_start = skip_ws(m.end())
             if body_start < n and code[body_start] == "{":
-                body_end = find_matching_brace(body_start)
-                spans.append((body_start, body_end, "do"))
+                body_end = _find_matching_brace(code, body_start)
+                spans.append(LoopSpan(body_start, body_end, "do", m.start()))
                 i = body_start + 1
                 continue
             if body_start < n and code[body_start] != ";":
                 body_end = find_stmt_end(body_start)
-                spans.append((body_start, body_end, "do"))
+                spans.append(LoopSpan(body_start, body_end, "do", m.start()))
                 i = body_start
                 continue
         i = m.end()
     return spans
 
 
-def _exemption_for(exemptions: dict[int, str], comment_only_lines: set[int], line: int) -> str | None:
+def _function_defs(code: str) -> list[tuple[str, int, int]]:
+    """Return (name, body_start, body_end) for C/C++ function definitions in sanitized code.
+
+    Linear-time scan (no backtracking regex): locates '{', checks for optional qualifiers
+    and a preceding balanced '(...)' parameter list with an identifier before '('.
+    """
+    defs: list[tuple[str, int, int]] = []
+    n = len(code)
+    # Track matching '(' positions with a simple stack so lookup is O(1).
+    paren_stack: list[int] = []
+    open_for_close: dict[int, int] = {}
+    for idx, ch in enumerate(code):
+        if ch == "(":
+            paren_stack.append(idx)
+        elif ch == ")" and paren_stack:
+            open_for_close[idx] = paren_stack.pop()
+
+    # Scan candidate '{' braces that follow a parameter list.
+    for open_brace in range(n):
+        if code[open_brace] != "{":
+            continue
+        p = open_brace - 1
+        while p >= 0 and code[p].isspace():
+            p -= 1
+        # Skip optional trailing qualifiers: const, noexcept, override, final
+        while p >= 0:
+            end_w = p
+            while p >= 0 and (code[p].isalnum() or code[p] == "_"):
+                p -= 1
+            word = code[p + 1 : end_w + 1]
+            if word in ("const", "noexcept", "override", "final"):
+                while p >= 0 and code[p].isspace():
+                    p -= 1
+                continue
+            p = end_w
+            break
+        if p < 0 or code[p] != ")":
+            continue
+        open_paren = open_for_close.get(p)
+        if open_paren is None:
+            continue
+        # Ensure parameter list has no ';' or '{' or '}'.
+        params = code[open_paren + 1 : p]
+        if ";" in params or "{" in params or "}" in params:
+            continue
+        # Look backwards at the identifier immediately before '('.
+        pre_start = max(0, open_paren - 128)
+        pre = code[pre_start:open_paren]
+        nm = FUNC_NAME_BEFORE_PAREN_RE.search(pre)
+        if not nm:
+            continue
+        name = nm.group(1)
+        if name in CONTROL_KEYWORDS:
+            continue
+        # Require the prefix before the name (up to previous ';', '{', '}', or start)
+        # to look like a declaration/definition header (not a call or control header).
+        name_abs = pre_start + nm.start(1)
+        hdr_start = name_abs
+        while hdr_start > 0 and code[hdr_start - 1] not in ";{}":
+            hdr_start -= 1
+        hdr = code[hdr_start:name_abs]
+        if re.search(r"\b(?:class|struct|namespace|enum|union|extern)\b", hdr):
+            continue
+        if "=" in hdr:
+            continue
+        # Skip method definitions with empty/no return type only when inside a class? Keep simple:
+        # check that body isn't empty.
+        close_brace = _find_matching_brace(code, open_brace)
+        if close_brace > open_brace:
+            defs.append((name, open_brace, close_brace))
+    return defs
+
+
+def _build_loop_called_helpers(
+    code: str,
+    spans: Sequence[LoopSpan],
+    defs: Sequence[tuple[str, int, int]],
+    offsets: Sequence[int],
+) -> dict[tuple[int, int], tuple[str, int, LoopSpan]]:
+    """Map helper (body_start, body_end) -> (name, call_line, enclosing_loop_span)
+    for same-file functions directly called from inside a for/while/do loop body.
+    """
+    if not spans or not defs:
+        return {}
+    by_name: dict[str, list[tuple[int, int]]] = {}
+    for name, bstart, bend in defs:
+        by_name.setdefault(name, []).append((bstart, bend))
+
+    called: dict[tuple[int, int], tuple[str, int, LoopSpan]] = {}
+    call_re = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
+    for span in spans:
+        body = code[span.start : span.end + 1]
+        for cm in call_re.finditer(body):
+            fname = cm.group(1)
+            if fname not in by_name or fname in CONTROL_KEYWORDS:
+                continue
+            # Avoid matching member calls on unrelated objects (obj.foo() / ptr->foo()).
+            abs_pos = span.start + cm.start()
+            prev = code[abs_pos - 1] if abs_pos > 0 else ""
+            if prev in (".", ">"):
+                continue
+            call_line = _pos_to_line(offsets, abs_pos)
+            for bstart, bend in by_name[fname]:
+                # Do not treat a recursive call inside the helper itself as a caller loop
+                # if it wasn't inside a real outer loop; still ok since span is a loop.
+                if bstart <= abs_pos <= bend:
+                    continue
+                if (bstart, bend) not in called:
+                    called[(bstart, bend)] = (fname, call_line, span)
+    return called
+
+
+def _exemption_for(
+    exemptions: dict[int, str],
+    comment_only_lines: set[int],
+    line: int,
+    extra_lines: Sequence[int] = (),
+) -> str | None:
     if line in exemptions:
         return exemptions[line]
     if (line - 1) in comment_only_lines:
         return exemptions[line - 1]
+    for el in extra_lines:
+        if el in exemptions:
+            return exemptions[el]
+        if (el - 1) in comment_only_lines:
+            return exemptions[el - 1]
     return None
+
+
+def _sleep_severity(fn: str, args: Sequence[str]) -> str:
+    if fn in ("IOSleep", "setTimeoutMS"):
+        if args:
+            val = _parse_int_literal(args[0])
+            if val is not None and val >= 100:
+                return "medium"
+        return "high"
+    if fn == "setTimeoutUS":
+        if args:
+            val = _parse_int_literal(args[0])
+            if val is not None and val >= 100_000:
+                return "medium"
+        return "high"
+    if fn == "clock_interval_to_deadline" and len(args) >= 2:
+        val = _parse_int_literal(args[0])
+        scale = args[1].strip()
+        if val is not None:
+            if scale == "kMillisecondScale" and val >= 100:
+                return "medium"
+            if scale == "kMicrosecondScale" and val >= 100_000:
+                return "medium"
+            if scale == "kSecondScale" and val >= 1:
+                return "medium"
+        return "high"
+    return "high"
+
+
+def _is_variable_timer_arg(fn: str, args: Sequence[str]) -> tuple[bool, str]:
+    """Return (is_variable, arg_expr) for re-arming timer/delayed-call APIs."""
+    if not args:
+        return False, ""
+    if fn == "thread_call_enter_delayed":
+        if len(args) >= 2:
+            expr = args[1]
+            return _parse_int_literal(expr) is None, expr
+        return False, ""
+    expr = args[0]
+    if _parse_int_literal(expr) is not None:
+        return False, expr
+    return True, expr
 
 
 def scan_text(text: str, rel_path: str) -> list[Finding]:
@@ -359,25 +572,50 @@ def scan_text(text: str, rel_path: str) -> list[Finding]:
     findings: list[Finding] = []
     seen: set[tuple[int, str]] = set()
 
-    # 1. IOSleep(...) inside for/while/do loop body.
     spans = _loop_spans(code)
+    defs = _function_defs(code)
+    loop_helpers = _build_loop_called_helpers(code, spans, defs, offsets)
+
+    def enclosing_context(pos: int) -> tuple[str, int, list[int], str] | None:
+        """Return (context_desc, context_start, exempt_extra_lines, body_slice_for_hints) or None."""
+        enclosing = [s for s in spans if s.start <= pos <= s.end]
+        if enclosing:
+            inner = min(enclosing, key=lambda s: s.end - s.start)
+            hdr_line = _pos_to_line(offsets, inner.header_pos)
+            return (
+                f"{inner.keyword} loop",
+                inner.start,
+                [hdr_line],
+                code[inner.start : inner.end + 1],
+            )
+        for (bstart, bend), (fname, call_line, loop_span) in loop_helpers.items():
+            if bstart <= pos <= bend:
+                hdr_line = _pos_to_line(offsets, loop_span.header_pos)
+                return (
+                    f"{fname}() called from {loop_span.keyword} loop at line {call_line}",
+                    bstart,
+                    [hdr_line, call_line],
+                    code[bstart : bend + 1],
+                )
+        return None
+
+    # 1. IOSleep(...) inside for/while/do loop body (or helper called from a loop).
     for m in IOSLEEP_RE.finditer(code):
         pos = m.start()
-        enclosing = [s for s in spans if s[0] <= pos <= s[1]]
-        if not enclosing:
+        ctx = enclosing_context(pos)
+        if ctx is None:
             continue
-        # Pick innermost enclosing loop for clearest message.
-        inner = min(enclosing, key=lambda s: s[1] - s[0])
+        ctx_desc, _, extra_lines, _ = ctx
         line = _pos_to_line(offsets, pos)
         if (line, "iosleep-in-loop") in seen:
             continue
         seen.add((line, "iosleep-in-loop"))
         open_paren = m.end() - 1
         close_paren = _find_matching_paren(code, open_paren)
-        arg = code[open_paren + 1 : close_paren].strip() if close_paren != -1 else "?"
-        ms_val = _parse_int_literal(arg)
-        severity = "medium" if (ms_val is not None and ms_val >= 100) else "high"
-        reason = _exemption_for(exemptions, comment_only_lines, line)
+        args = _split_top_level_args(code[open_paren + 1 : close_paren]) if close_paren != -1 else []
+        arg_str = args[0] if args else "?"
+        severity = _sleep_severity("IOSleep", args)
+        reason = _exemption_for(exemptions, comment_only_lines, line, extra_lines)
         snippet = raw_lines[line - 1].strip() if 1 <= line <= len(raw_lines) else ""
         findings.append(
             Finding(
@@ -385,14 +623,64 @@ def scan_text(text: str, rel_path: str) -> list[Finding]:
                 line=line,
                 rule="iosleep-in-loop",
                 severity=severity,
-                message=f"IOSleep({arg}) inside {inner[2]} loop",
+                message=f"IOSleep({arg_str}) inside {ctx_desc}",
                 exempt=reason is not None,
                 exempt_reason=reason or "",
                 snippet=snippet[:160],
             )
         )
 
-    # 2. Sub-100 ms timers.
+    # 2. Other sleep / delay / wait / deadline / timer calls inside loops (or helpers called from loops).
+    flagged_loop_timer_lines: set[int] = set()
+    for m in LOOP_SLEEP_RE.finditer(code):
+        fn = m.group(1)
+        pos = m.start()
+        ctx = enclosing_context(pos)
+        if ctx is None:
+            continue
+        ctx_desc, _, extra_lines, body_slice = ctx
+        open_paren = m.end() - 1
+        close_paren = _find_matching_paren(code, open_paren)
+        args = _split_top_level_args(code[open_paren + 1 : close_paren]) if close_paren != -1 else []
+
+        # thread_block / thread_block_parameter only flagged when paired with deadline/timeout.
+        if fn in ("thread_block", "thread_block_parameter"):
+            if not DEADLINE_HINT_RE.search(body_slice):
+                continue
+
+        line = _pos_to_line(offsets, pos)
+        if (line, "sleep-in-loop") in seen:
+            continue
+        seen.add((line, "sleep-in-loop"))
+        if fn in ("setTimeoutMS", "setTimeoutUS", "setTimeout", "thread_call_enter_delayed"):
+            flagged_loop_timer_lines.add(line)
+        arg_str = ", ".join(args) if args else ""
+        is_var = bool(args) and _parse_int_literal(args[0]) is None and fn not in (
+            "thread_block",
+            "thread_block_parameter",
+            "thread_call_enter_delayed",
+        )
+        if fn == "thread_call_enter_delayed" and len(args) >= 2:
+            is_var = _parse_int_literal(args[1]) is None
+        severity = _sleep_severity(fn, args)
+        suffix = " (variable interval)" if is_var else ""
+        reason = _exemption_for(exemptions, comment_only_lines, line, extra_lines)
+        snippet = raw_lines[line - 1].strip() if 1 <= line <= len(raw_lines) else ""
+        findings.append(
+            Finding(
+                path=rel_path,
+                line=line,
+                rule="sleep-in-loop",
+                severity=severity,
+                message=f"{fn}({arg_str}) inside {ctx_desc}{suffix}",
+                exempt=reason is not None,
+                exempt_reason=reason or "",
+                snippet=snippet[:160],
+            )
+        )
+
+    # 3. Sub-100 ms literal/ternary timers anywhere in file.
+    short_timer_lines: set[int] = set()
     for m in TIMER_CALL_RE.finditer(code):
         fn = m.group(1)
         open_paren = m.end() - 1
@@ -431,6 +719,7 @@ def scan_text(text: str, rel_path: str) -> list[Finding]:
         if (line, "short-timer") in seen:
             continue
         seen.add((line, "short-timer"))
+        short_timer_lines.add(line)
         reason = _exemption_for(exemptions, comment_only_lines, line)
         snippet = raw_lines[line - 1].strip() if 1 <= line <= len(raw_lines) else ""
         smallest = min(short_vals)
@@ -446,6 +735,38 @@ def scan_text(text: str, rel_path: str) -> list[Finding]:
                 rule="short-timer",
                 severity="high",
                 message=msg,
+                exempt=reason is not None,
+                exempt_reason=reason or "",
+                snippet=snippet[:160],
+            )
+        )
+
+    # 4. Variable-interval re-arming timers / delayed calls outside loops.
+    for m in REARM_TIMER_RE.finditer(code):
+        fn = m.group(1)
+        line = _pos_to_line(offsets, m.start())
+        if line in flagged_loop_timer_lines or line in short_timer_lines:
+            continue
+        open_paren = m.end() - 1
+        close_paren = _find_matching_paren(code, open_paren)
+        if close_paren == -1:
+            continue
+        args = _split_top_level_args(code[open_paren + 1 : close_paren])
+        is_var, expr = _is_variable_timer_arg(fn, args)
+        if not is_var:
+            continue
+        if (line, "variable-timer") in seen:
+            continue
+        seen.add((line, "variable-timer"))
+        reason = _exemption_for(exemptions, comment_only_lines, line)
+        snippet = raw_lines[line - 1].strip() if 1 <= line <= len(raw_lines) else ""
+        findings.append(
+            Finding(
+                path=rel_path,
+                line=line,
+                rule="variable-timer",
+                severity="high",
+                message=f"{fn}({expr}) uses variable interval/deadline",
                 exempt=reason is not None,
                 exempt_reason=reason or "",
                 snippet=snippet[:160],
@@ -560,7 +881,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     unexempted = [f for f in all_findings if not f.exempt]
     exempted = [f for f in all_findings if f.exempt]
     iosleep_count = sum(1 for f in unexempted if f.rule == "iosleep-in-loop")
+    sleep_count = sum(1 for f in unexempted if f.rule == "sleep-in-loop")
     timer_count = sum(1 for f in unexempted if f.rule == "short-timer")
+    var_timer_count = sum(1 for f in unexempted if f.rule == "variable-timer")
 
     if args.json:
         payload = {
@@ -570,7 +893,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "unexempted": len(unexempted),
                 "exempted": len(exempted),
                 "iosleep_in_loop": iosleep_count,
+                "sleep_in_loop": sleep_count,
                 "short_timer": timer_count,
+                "variable_timer": var_timer_count,
             },
             "findings": [asdict(f) for f in all_findings],
         }
@@ -578,7 +903,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         print(
             f"no-poll: scanned={scanned_files} unexempted={len(unexempted)} "
-            f"(iosleep_in_loop={iosleep_count}, short_timer={timer_count}) exempted={len(exempted)}"
+            f"(iosleep_in_loop={iosleep_count}, sleep_in_loop={sleep_count}, "
+            f"short_timer={timer_count}, variable_timer={var_timer_count}) "
+            f"exempted={len(exempted)}"
         )
         for f in unexempted:
             print(f"  [{f.severity:<6}] {f.path}:{f.line}: {f.rule}: {f.message}")
