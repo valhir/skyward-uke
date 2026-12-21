@@ -294,11 +294,13 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
 // The bank programmed completely, then the one store that points the stream at it (and, for a new group, the match that makes the
 // entry live). Returns nullptr on success, else what failed; nothing is left half-programmed with the stream pointing at it.
 template <class Read, class Write, class Expired>
-inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired)
+inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired,
+                         uint64_t tableBytes = kTableBytes)
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & kWifiIommuGranuleMask)) return "the table is not page aligned";
-  if ((tablePa + kTableBytes - 1) >> kPaBits[p.pasize]) return "the table lies outside the SMMU's output size";
+  if (tableBytes < kTableBytes || tablePa > UINT64_MAX - (tableBytes - 1)) return "the table size is invalid";
+  if ((tablePa + tableBytes - 1) >> kPaBits[p.pasize]) return "the table lies outside the SMMU's output size";
   const uint32_t cb = p.cb;
   wr(cb + kCbSctlr, 0);                      // translation off while the bank is programmed
   wr(cba2rOffset(p.bank), 1);                // 64-bit descriptors

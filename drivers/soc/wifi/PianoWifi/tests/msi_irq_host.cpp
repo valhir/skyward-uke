@@ -157,13 +157,53 @@ static void testWatchdogSleepUs()
   CHECK(msiIrqEffectiveSleepUs(true, false, true, 0u, 500u) == 2000u);
   CHECK(msiIrqEffectiveSleepUs(true, false, true, 500u, 2000u) == 100000u);
 
-  // dp_msi idle watchdog helper: preserves polled maxIdleMs when inactive, raises to 100 ms when live,
+  // dp_msi idle watchdog helper: preserves polled maxIdleMs when inactive, raises to 100 ms when live (mode 0/1),
+  // raises to clamped [100, 1000] ms (default 250 ms -> 4 Hz) when native GICv3 MBI (mode 2) is live,
   // and keeps bgScan cap (32 ms) when a background scan is in flight.
+  CHECK(kMsiMbiWatchdogMinMs == 100u && kMsiMbiWatchdogDefaultMs == 250u && kMsiMbiWatchdogMaxMs == 1000u);
+  CHECK(clampMsiMbiWatchdogMs(0u) == 100u);
+  CHECK(clampMsiMbiWatchdogMs(16u) == 100u);
+  CHECK(clampMsiMbiWatchdogMs(99u) == 100u);
+  CHECK(clampMsiMbiWatchdogMs(100u) == 100u);
+  CHECK(clampMsiMbiWatchdogMs(250u) == 250u);
+  CHECK(clampMsiMbiWatchdogMs(500u) == 500u);
+  CHECK(clampMsiMbiWatchdogMs(1000u) == 1000u);
+  CHECK(clampMsiMbiWatchdogMs(1001u) == 1000u);
+  CHECK(clampMsiMbiWatchdogMs(5000u) == 1000u);
+  CHECK(clampMsiMbiWatchdogMs(~0u) == 1000u);
+
+  // Relaxing the watchdog strictly requires irqActive AND gDp.msiEnabled (CE-only MSI must not relax it).
+  CHECK(!dpMsiWatchdogActive(false, false));
+  CHECK(!dpMsiWatchdogActive(true, false));
+  CHECK(!dpMsiWatchdogActive(false, true));
+  CHECK(dpMsiWatchdogActive(true, true));
+
   CHECK(msiIrqIdleWatchdogMs(false, false, 32u, 16u, 100u) == 16u);
   CHECK(msiIrqIdleWatchdogMs(false, true, 32u, 16u, 100u) == 16u);
   CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u) == 100u);
   CHECK(msiIrqIdleWatchdogMs(true, true, 32u, 16u, 100u) == 32u);
   CHECK(msiIrqIdleWatchdogMs(true, true, 32u, 64u, 100u) == 64u);
+
+  // Mode 2 (mbiActive=true): default 250 ms, clamped [100, 1000], gated by dpMsiActive, capped to 32 ms during bgScan.
+  CHECK(msiIrqIdleWatchdogMs(false, false, 32u, 16u, 100u, true, 250u) == 16u);
+  CHECK(msiIrqIdleWatchdogMs(dpMsiWatchdogActive(true, false), false, 32u, 16u, 100u, true, 250u) == 16u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, false, 250u) == 100u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, true) == 250u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, true, 50u) == 100u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, true, 500u) == 500u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, true, 1000u) == 1000u);
+  CHECK(msiIrqIdleWatchdogMs(true, false, 32u, 16u, 100u, true, 2500u) == 1000u);
+  CHECK(msiIrqIdleWatchdogMs(true, true, 32u, 16u, 100u, true, 250u) == 32u);
+  CHECK(msiIrqIdleWatchdogMs(true, true, 32u, 16u, 100u, true, 1000u) == 32u);
+
+  // Explicit maxWatchdogMs enables >100 ms idle sleep only when IRQ active, idle, and backoff allowed.
+  CHECK(msiIrqEffectiveSleepUs(true, false, true, 250u, 2000u, kMsiMbiWatchdogMaxMs) == 250000u);
+  CHECK(msiIrqEffectiveSleepUs(true, false, true, 500u, 2000u, kMsiMbiWatchdogMaxMs) == 500000u);
+  CHECK(msiIrqEffectiveSleepUs(true, false, true, 1000u, 2000u, kMsiMbiWatchdogMaxMs) == 1000000u);
+  CHECK(msiIrqEffectiveSleepUs(true, false, true, 2000u, 2000u, kMsiMbiWatchdogMaxMs) == 1000000u);
+  CHECK(msiIrqEffectiveSleepUs(true, true, true, 250u, 500u, kMsiMbiWatchdogMaxMs) == 500u);
+  CHECK(msiIrqEffectiveSleepUs(true, false, false, 250u, 2000u, kMsiMbiWatchdogMaxMs) == 2000u);
+  CHECK(msiIrqEffectiveSleepUs(false, false, true, 250u, 2000u, kMsiMbiWatchdogMaxMs) == 2000u);
 }
 
 struct MockIo {
@@ -572,6 +612,31 @@ static void testSmmuMbiDevicePageMapping()
   CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaWindowBase, kGicdSetSpiNsrPage));   // collides with DMA block 0
   CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, 0x20000000u, kGicdSetSpiNsrPage));       // wrong L1 slot
   CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaMsiDoorbellBase, 0ull));
+
+  // iova::apply() bounds check uses 12 KiB (kTableBytesWithMsi) when MBI L3 page is requested.
+  std::map<uint32_t, uint32_t> smmuRegs;
+  smmuRegs[iova::kIdr0] = iova::kIdr0S1ts | 4u;
+  smmuRegs[iova::kIdr1] = 4u;                                  // 2 global pages, 4 context banks
+  smmuRegs[iova::kIdr2] = iova::kIdr2Ptfs4k | (1u << 4);       // OAS = 1 -> 36-bit output size (64 GiB)
+  auto smmuRd = [&](uint32_t off) {
+    auto it = smmuRegs.find(off);
+    return it == smmuRegs.end() ? 0u : it->second;
+  };
+  auto smmuWr = [&](uint32_t off, uint32_t val) {
+    if (off == iova::kCbTlbStatus || off == iova::kTlbGStatus) return;
+    smmuRegs[off] = val;
+  };
+  auto never = [] { return false; };
+  const iova::Plan p36 = iova::plan(0x1401u, 0x100000ull, smmuRd);
+  CHECK(!p36.error && p36.pasize == 1u);
+  const uint64_t paLimit36 = 1ull << 36;
+  const uint64_t pa8kOnly = paLimit36 - iova::kTableBytes;
+  const uint64_t pa12kFit = paLimit36 - iova::kTableBytesWithMsi;
+  CHECK(iova::apply(p36, 0x1401u, pa8kOnly, smmuRd, smmuWr, never, iova::kTableBytes) == nullptr);
+  CHECK(iova::apply(p36, 0x1401u, pa8kOnly, smmuRd, smmuWr, never, iova::kTableBytesWithMsi) != nullptr);
+  CHECK(iova::apply(p36, 0x1401u, pa12kFit, smmuRd, smmuWr, never, iova::kTableBytesWithMsi) == nullptr);
+  CHECK(iova::apply(p36, 0x1401u, pa12kFit, smmuRd, smmuWr, never, kWifiIommuGranule) != nullptr);
+  CHECK(iova::apply(p36, 0x1401u, ~0xfffull, smmuRd, smmuWr, never, iova::kTableBytesWithMsi) != nullptr);
 }
 
 static void testIrqDiagFormatting()
