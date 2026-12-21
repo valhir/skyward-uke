@@ -27,6 +27,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "BtCoex.h"
 
 namespace sm8750bt {
 
@@ -51,10 +52,15 @@ struct ErhaiBtHciShim {
   struct RxFramer {
     uint8_t hdr[7] = {};
     uint8_t leMeta[16] = {};
+    uint8_t evBuf[7] = {};
     size_t pos = 0;
     size_t total = 0;
     size_t headerSent = 0;
     size_t discard = 0;
+    uint8_t evLen = 0;
+    uint8_t evPos = 0;
+    bool evHold = false;
+    bool evFlush = false;
     bool patchCmdMask = false;
     bool watchBufSize = false;
     bool watchLeFeat = false;
@@ -65,6 +71,8 @@ struct ErhaiBtHciShim {
     uint8_t mappedScoStatus = 0;
   } rxFramer;
 
+  BtCoexState coex;
+  bool forceLeScanDedup = false;
   bool enableLeReadyEvents = true;
   bool synthesizeLeReadyEvents = true;
   bool hwMsbcOverHci = true;
@@ -87,6 +95,8 @@ struct ErhaiBtHciShim {
   uint64_t txOversizedDropped = 0;
   uint64_t rxOversizedResets = 0;
   uint64_t leHandleEvictions = 0;
+  uint64_t leScanDedupForced = 0;
+  uint64_t coexSwallowed = 0;
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
@@ -111,6 +121,9 @@ struct ErhaiBtHciShim {
     rxFramer.mapScoSetupStatus = 0;
     rxFramer.mapScoAcceptStatus = 0;
     rxFramer.mappedScoStatus = 0;
+    const bool keepCoex = coex.wifiCoex;
+    coex.reset();
+    coex.wifiCoex = keepCoex;
   }
 
   void resetController()
@@ -314,6 +327,7 @@ struct ErhaiBtHciShim {
   //   0x2036 hci_cp_le_set_ext_adv_params.own_addr_type (10, len 25)
   //   0x203c hci_cp_le_remove_adv_set.handle (0, len 1)
   //   0x2041 hci_cp_le_set_ext_scan_params.own_addr_type (0, len >= 3)
+  //   0x2042 hci_cp_le_set_ext_scan_enable.{enable,filter_dup,duration,period} (0..5, len 6)
   //   0x2043 hci_cp_le_ext_create_conn.own_addr_type (1, len >= 10)
   void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen)
   {
@@ -359,6 +373,10 @@ struct ErhaiBtHciShim {
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
+      if (forceLeScanDedup && params[0] == 1u && params[1] != 1u) {
+        params[1] = 1u;
+        ++leScanDedupForced;
+      }
     } else if (opcode == 0x200du && plen == 25u) {
       stripRandomOwnAddr(params[12], hasRandomAddress);
     } else if (opcode == 0x2036u && plen == 25u) {
@@ -366,6 +384,11 @@ struct ErhaiBtHciShim {
       stripRandomOwnAddr(params[10], hasRandomAddress || setHasRand);
     } else if (opcode == 0x2041u && plen >= 3u) {
       stripRandomOwnAddr(params[0], hasRandomAddress);
+    } else if (opcode == 0x2042u && plen == 6u) {
+      if (forceLeScanDedup && params[0] == 1u && params[1] != 1u) {
+        params[1] = 1u;
+        ++leScanDedupForced;
+      }
     } else if (opcode == 0x2043u && plen >= 10u) {
       stripRandomOwnAddr(params[1], hasRandomAddress);
     }
@@ -520,13 +543,82 @@ struct ErhaiBtHciShim {
   size_t forwardRealRx(const uint8_t *p, size_t n, Deliver &&deliver)
   {
     size_t totalAccepted = 0;
-    while (totalAccepted < n) {
-      if (rxLen != 0 && rxFramer.pos == 0) break;
+    while (totalAccepted < n || rxFramer.evFlush) {
+      if (rxLen != 0 && rxFramer.pos == 0 && !rxFramer.evFlush) break;
       if (rxFramer.discard) {
         const size_t left = n - totalAccepted;
         const size_t drop = left < rxFramer.discard ? left : rxFramer.discard;
         rxFramer.discard -= drop;
         totalAccepted += drop;
+        continue;
+      }
+      if (rxFramer.evFlush) {
+        uint8_t tmp[7];
+        const size_t remEv = size_t(rxFramer.evLen - rxFramer.evPos);
+        RxFramer trial = rxFramer;
+        trial.evFlush = false;
+        trial.stopAfterFrame = false;
+        for (size_t i = 0; i < remEv; ++i) {
+          const int nextB = (rxFramer.evPos + i + 1u < rxFramer.evLen)
+                                ? int(rxFramer.evBuf[rxFramer.evPos + i + 1u])
+                                : (totalAccepted < n ? int(p[totalAccepted]) : -1);
+          tmp[i] = filterRxByte(trial, rxFramer.evBuf[rxFramer.evPos + i], nullptr, nextB);
+        }
+        const size_t took = deliver(tmp, remEv);
+        for (size_t i = 0; i < took; ++i) {
+          const int nextB = (rxFramer.evPos + i + 1u < rxFramer.evLen)
+                                ? int(rxFramer.evBuf[rxFramer.evPos + i + 1u])
+                                : (totalAccepted < n ? int(p[totalAccepted]) : -1);
+          (void)filterRxByte(rxFramer, rxFramer.evBuf[rxFramer.evPos + i], this, nextB);
+        }
+        rxFramer.evPos = uint8_t(rxFramer.evPos + took);
+        if (rxFramer.evPos >= rxFramer.evLen) {
+          rxFramer.evFlush = false;
+          rxFramer.evLen = 0;
+          rxFramer.evPos = 0;
+        }
+        if (took < remEv) break;
+        continue;
+      }
+      if (rxFramer.evHold || (!rxFramer.pos && coex.swallowOpcode != 0u && p[totalAccepted] == 0x04u)) {
+        rxFramer.evHold = true;
+        while (totalAccepted < n) {
+          rxFramer.evBuf[rxFramer.evLen++] = p[totalAccepted++];
+          if (rxFramer.evLen == 2u) {
+            if (rxFramer.evBuf[1] != 0x0eu && rxFramer.evBuf[1] != 0x0fu) {
+              rxFramer.evHold = false;
+              rxFramer.evFlush = true;
+              rxFramer.evPos = 0;
+              break;
+            }
+          } else if (rxFramer.evLen == 3u) {
+            const size_t evTotal = 3u + size_t(rxFramer.evBuf[2]);
+            const size_t minNeed = (rxFramer.evBuf[1] == 0x0eu) ? 6u : 7u;
+            if (evTotal < minNeed) {
+              rxFramer.evHold = false;
+              rxFramer.evFlush = true;
+              rxFramer.evPos = 0;
+              break;
+            }
+          } else if ((rxFramer.evBuf[1] == 0x0eu && rxFramer.evLen == 6u) ||
+                     (rxFramer.evBuf[1] == 0x0fu && rxFramer.evLen == 7u)) {
+            if (coex.shouldSwallowEvent(rxFramer.evBuf + 1, size_t(rxFramer.evLen - 1u))) {
+              const size_t evTotal = 3u + size_t(rxFramer.evBuf[2]);
+              rxFramer.discard = evTotal - size_t(rxFramer.evLen);
+              rxFramer.evHold = false;
+              rxFramer.evFlush = false;
+              rxFramer.evLen = 0;
+              rxFramer.evPos = 0;
+              ++coexSwallowed;
+              break;
+            }
+            rxFramer.evHold = false;
+            rxFramer.evFlush = true;
+            rxFramer.evPos = 0;
+            break;
+          }
+        }
+        if (rxFramer.evHold) break;
         continue;
       }
       const uint8_t type = rxFramer.pos ? rxFramer.hdr[0] : p[totalAccepted];
@@ -556,7 +648,7 @@ struct ErhaiBtHciShim {
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
         const uint8_t cur = p[totalAccepted + i];
-        if (!trial.pos && (cur == 2 || cur == 5)) {
+        if (!trial.pos && (cur == 2 || cur == 5 || (coex.swallowOpcode != 0u && cur == 0x04u))) {
           chunk = i;
           break;
         }
@@ -754,6 +846,7 @@ struct ErhaiBtHciShim {
           txNeed = txHave;
         } else {
           sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+          (void)coex.filterHostTx(txBuf, txHave);
         }
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link

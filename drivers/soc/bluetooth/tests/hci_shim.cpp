@@ -866,6 +866,195 @@ void testShimCountersAndLeEviction()
   assert(toCtrl.empty() && shim.txOversizedDropped == 1u && txIn.empty());
 }
 
+static void testLeScanDedupOverride()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  shim.forceLeScanDedup = false;
+
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+
+  // With override OFF (default):
+  // 0x200c enable, dup=0 stays 0; enable, dup=1 stays 1; disable, dup=0 stays 0; out-of-range clamped to 1.
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x01, 0x00});
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x01, 0x01});
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x00, 0x00});
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x02, 0x03});
+  // 0x2042 enable dup=0, enable dup=2, enable dup=1, disable dup=0, disable dup=2 all untouched when OFF.
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x10, 0x00, 0x20, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x34, 0x12, 0x78, 0x56});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00});
+
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 9u);
+  assert(shim.leScanDedupForced == 0u);
+  assert(toCtrl[0][4] == 0x01u && toCtrl[0][5] == 0x00u);
+  assert(toCtrl[1][4] == 0x01u && toCtrl[1][5] == 0x01u);
+  assert(toCtrl[2][4] == 0x00u && toCtrl[2][5] == 0x00u);
+  assert(toCtrl[3][4] == 0x01u && toCtrl[3][5] == 0x01u);
+  assert(toCtrl[4][4] == 0x01u && toCtrl[4][5] == 0x00u);
+  assert(toCtrl[5][4] == 0x01u && toCtrl[5][5] == 0x02u);
+  assert(toCtrl[6][4] == 0x01u && toCtrl[6][5] == 0x01u);
+  assert(toCtrl[7][4] == 0x00u && toCtrl[7][5] == 0x00u);
+  assert(toCtrl[8][4] == 0x00u && toCtrl[8][5] == 0x02u);
+
+  // With override ON:
+  shim.forceLeScanDedup = true;
+  toCtrl.clear();
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x01, 0x00});  // 0: forced 0 -> 1 (+1)
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x01, 0x01});  // 1: already 1 (+0)
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x00, 0x00});  // 2: disable untouched (+0)
+  txIn.push({0x01, 0x0c, 0x20, 0x02, 0x02, 0x00});  // 3: clamped to 1, forced 0 -> 1 (+1)
+  txIn.push({0x01, 0x0c, 0x20, 0x01, 0x01});        // 4: invalid plen=1 untouched (+0)
+  txIn.push({0x01, 0x0c, 0x20, 0x03, 0x01, 0x00, 0xaa});  // 5: invalid plen=3 untouched (+0)
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x00, 0x10, 0x00, 0x20, 0x00});  // 6: forced 0 -> 1 (+1)
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x34, 0x12, 0x78, 0x56});  // 7: forced 2 -> 1 (+1)
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x01, 0x02, 0x03, 0x04});  // 8: already 1 (+0)
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});  // 9: disable dup=0 untouched (+0)
+  txIn.push({0x01, 0x42, 0x20, 0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00});  // 10: disable dup=2 untouched (+0)
+  txIn.push({0x01, 0x42, 0x20, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00});        // 11: invalid plen=5 untouched (+0)
+  txIn.push({0x01, 0x42, 0x20, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbb});  // 12: invalid plen=7 untouched (+0)
+
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toHost.empty() && toCtrl.size() == 13u);
+  assert(shim.leScanDedupForced == 4u);
+  assert(toCtrl[0][4] == 0x01u && toCtrl[0][5] == 0x01u);
+  assert(toCtrl[1][4] == 0x01u && toCtrl[1][5] == 0x01u);
+  assert(toCtrl[2][4] == 0x00u && toCtrl[2][5] == 0x00u);
+  assert(toCtrl[3][4] == 0x01u && toCtrl[3][5] == 0x01u);
+  assert(toCtrl[4].size() == 5u && toCtrl[4][4] == 0x01u);
+  assert(toCtrl[5].size() == 7u && toCtrl[5][4] == 0x01u && toCtrl[5][5] == 0x00u && toCtrl[5][6] == 0xaau);
+  assert(toCtrl[6][4] == 0x01u && toCtrl[6][5] == 0x01u && toCtrl[6][6] == 0x10u && toCtrl[6][8] == 0x20u);
+  assert(toCtrl[7][4] == 0x01u && toCtrl[7][5] == 0x01u &&
+         toCtrl[7][6] == 0x34u && toCtrl[7][7] == 0x12u && toCtrl[7][8] == 0x78u && toCtrl[7][9] == 0x56u);
+  assert(toCtrl[8][4] == 0x01u && toCtrl[8][5] == 0x01u &&
+         toCtrl[8][6] == 0x01u && toCtrl[8][7] == 0x02u && toCtrl[8][8] == 0x03u && toCtrl[8][9] == 0x04u);
+  assert(toCtrl[9][4] == 0x00u && toCtrl[9][5] == 0x00u);
+  assert(toCtrl[10][4] == 0x00u && toCtrl[10][5] == 0x02u);
+  assert(toCtrl[11].size() == 9u && toCtrl[11][4] == 0x01u && toCtrl[11][5] == 0x00u);
+  assert(toCtrl[12].size() == 11u && toCtrl[12][4] == 0x01u && toCtrl[12][5] == 0x00u && toCtrl[12][10] == 0xbbu);
+}
+
+static void testCoexClampCacheAndEventSwallow()
+{
+  ErhaiBtHciShim shim;
+  shim.resetController();
+  shim.coex.setWifiCoex(false);
+
+  // 1. Send 0x200b with random own_address_type=1 while coex=false:
+  //    own_addr_type is stripped 1 -> 0 before caching, and interval/window stay unclamped (48, 48).
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x01, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u);
+  assert(toCtrl[0][4 + 5] == 0x00u);
+  assert(toCtrl[0][4 + 1] == 0x30u && toCtrl[0][4 + 3] == 0x30u);
+  assert(shim.coex.clamps == 0u && shim.coex.savedLen == 11u);
+
+  // 2. Toggle coex ON -> buildPendingUpdate emits clamped 0x200b (interval=80, window=16) with own_addr_type=0.
+  shim.coex.setWifiCoex(true);
+  uint8_t pending[sm8750bt::kCoexSavedCmdMax] = {};
+  const size_t pendingLen = shim.coex.buildPendingUpdate(pending, sizeof(pending));
+  assert(pendingLen == 11u);
+  assert(pending[4 + 1] == 80u && pending[4 + 3] == 16u && pending[4 + 5] == 0x00u);
+  assert(shim.coex.clamps == 1u && shim.coex.swallowOpcode == 0x200bu);
+
+  // 3. While swallowOpcode == 0x200b, non-matching 0x1002 Command Complete (with byte 25 patch)
+  //    must pass through intact under 1-byte fragmentation and 1-byte short-write backpressure.
+  std::vector<uint8_t> cmdMaskEv(3u + 0x44u, 0x00u);
+  cmdMaskEv[0] = 0x04u; cmdMaskEv[1] = 0x0eu; cmdMaskEv[2] = 0x44u;
+  cmdMaskEv[3] = 0x01u; cmdMaskEv[4] = 0x02u; cmdMaskEv[5] = 0x10u; cmdMaskEv[6] = 0x00u;
+  cmdMaskEv[25] = 0x02u;
+  std::vector<uint8_t> out;
+  for (size_t i = 0; i < cmdMaskEv.size(); ++i) {
+    assert(shim.forwardRealRx(&cmdMaskEv[i], 1u, [&](const uint8_t *d, size_t n) {
+      out.insert(out.end(), d, d + n);
+      return n;
+    }) == 1u);
+  }
+  assert(out.size() == cmdMaskEv.size() && out[25] == 0x0eu);
+  assert(shim.coex.swallowOpcode == 0x200bu && shim.coexSwallowed == 0u);
+
+  // 4. Non-matching 0x043d Command Status under short writes still remaps 0x3d -> 0x28.
+  shim.rxFramer.mapScoSetupStatus = 1u;
+  const uint8_t scoCs[7] = {0x04u, 0x0fu, 0x04u, 0x00u, 0x01u, 0x3du, 0x04u};
+  out.clear();
+  size_t off = 0;
+  while (off < sizeof(scoCs)) {
+    off += shim.forwardRealRx(scoCs + off, sizeof(scoCs) - off, [&](const uint8_t *d, size_t n) -> size_t {
+      if (n == 0u) return 0u;
+      out.push_back(d[0]);
+      return 1u;
+    });
+  }
+  while (shim.rxFramer.evFlush) {
+    (void)shim.forwardRealRx(nullptr, 0u, [&](const uint8_t *d, size_t) -> size_t {
+      out.push_back(d[0]);
+      return 1u;
+    });
+  }
+  assert(out.size() == sizeof(scoCs) && out[5] == 0x28u && out[6] == 0x04u);
+  assert(shim.rxFramer.mapScoSetupStatus == 0u && shim.coex.swallowOpcode == 0x200bu);
+
+  // 5. Non-0x0e/0x0f event (0x3e) and short malformed 0x0e pass through untouched.
+  const uint8_t metaAndShort[8] = {0x04u, 0x3eu, 0x01u, 0x02u, 0x04u, 0x0eu, 0x01u, 0xaau};
+  out.clear();
+  assert(shim.forwardRealRx(metaAndShort, sizeof(metaAndShort), [&](const uint8_t *d, size_t n) {
+    out.insert(out.end(), d, d + n);
+    return n;
+  }) == sizeof(metaAndShort));
+  assert(out.size() == sizeof(metaAndShort) && std::memcmp(out.data(), metaAndShort, sizeof(metaAndShort)) == 0);
+  assert(shim.coex.swallowOpcode == 0x200bu);
+
+  // 6. Matching 0x0e Command Complete (1-byte fragmented, with extra return param) is swallowed once;
+  //    the second 0x0e for 0x200b passes through.
+  const uint8_t ccMatch[8] = {0x04u, 0x0eu, 0x05u, 0x01u, 0x0bu, 0x20u, 0x00u, 0x99u};
+  out.clear();
+  for (size_t i = 0; i < sizeof(ccMatch); ++i) {
+    assert(shim.forwardRealRx(&ccMatch[i], 1u, [&](const uint8_t *d, size_t n) {
+      out.insert(out.end(), d, d + n);
+      return n;
+    }) == 1u);
+  }
+  assert(out.empty() && shim.coexSwallowed == 1u && shim.coex.swallowOpcode == 0u);
+  assert(shim.forwardRealRx(ccMatch, sizeof(ccMatch), [&](const uint8_t *d, size_t n) {
+    out.insert(out.end(), d, d + n);
+    return n;
+  }) == sizeof(ccMatch));
+  assert(out.size() == sizeof(ccMatch) && shim.coexSwallowed == 1u);
+
+  // 7. Toggle coex OFF -> restore exact sanitized unclamped command; swallow matching 0x0f Command Status
+  //    packed right after a 0x3e event in the same buffer.
+  shim.coex.setWifiCoex(false);
+  assert(shim.coex.buildPendingUpdate(pending, sizeof(pending)) == 11u);
+  assert(pending[4 + 1] == 0x30u && pending[4 + 3] == 0x30u && pending[4 + 5] == 0x00u);
+  assert(shim.coex.restores == 1u && shim.coex.swallowOpcode == 0x200bu);
+  const uint8_t packed[11] = {0x04u, 0x3eu, 0x01u, 0x02u, 0x04u, 0x0fu, 0x04u, 0x00u, 0x01u, 0x0bu, 0x20u};
+  out.clear();
+  assert(shim.forwardRealRx(packed, sizeof(packed), [&](const uint8_t *d, size_t n) {
+    out.insert(out.end(), d, d + n);
+    return n;
+  }) == sizeof(packed));
+  assert(out.size() == 4u && out[1] == 0x3eu && shim.coexSwallowed == 2u && shim.coex.swallowOpcode == 0u);
+
+  // 8. HCI_Reset (0x0c03) clears cached savedCmd/pending/swallow while preserving coex.wifiCoex policy,
+  //    so a following 0x200b in the same batch is still clamped.
+  shim.coex.setWifiCoex(true);
+  toCtrl.clear();
+  txIn.push({0x01, 0x03, 0x0c, 0x00});
+  txIn.push({0x01, 0x0b, 0x20, 0x07, 0x01, 0x30, 0x00, 0x30, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 2u);
+  assert(toCtrl[1][4 + 1] == 80u && toCtrl[1][4 + 3] == 16u);
+  assert(shim.coex.wifiCoex && !shim.coex.updatePending && shim.coex.swallowOpcode == 0u);
+}
+
 }  // namespace
 
 int main()
@@ -877,6 +1066,8 @@ int main()
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
   testShimCountersAndLeEviction();
-  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
+  testLeScanDedupOverride();
+  testCoexClampCacheAndEventSwallow();
+  std::puts("hci_shim: Broadcom VSCs, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, coex clamp/swallow, LE dedup, oversized drop and A2DP MTU PASS");
   return 0;
 }

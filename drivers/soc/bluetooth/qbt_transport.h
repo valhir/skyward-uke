@@ -20,6 +20,12 @@ extern bool qbt_bt_wait_baseline;
 /* sm8750-bt-lemask: OR LE Data Length Change and LE PHY Update Complete into the host LE event mask; 0 off, 1 on.
  * The boot argument sets it; root may change it through machdep.sm8750_bt_lemask (next LE Set Event Mask). */
 extern volatile uint32_t qbt_bt_lemask;
+/* sm8750-bt-coex-clamp: clamp LE scan duty cycle via BtCoex.h (0x200b/0x2041); 0 off, 1 on.
+ * The boot argument sets it; root may change it at run time through machdep.sm8750_bt_coex_clamp. */
+extern volatile uint32_t qbt_bt_coex_clamp;
+/* sm8750-bt-le-dedup: force filter_duplicates=1 on LE scan enable (0x200c/0x2042); 0 off, 1 on.
+ * The boot argument sets it; root may change it at run time through machdep.sm8750_bt_le_dedup. */
+extern volatile uint32_t qbt_bt_le_dedup;
 extern volatile uint32_t qbt_transport_drain_waiters;
 uint64_t qbt_bt_uptime_ms(void);
 void qbt_transport_wait_for_baseline(void);
