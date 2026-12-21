@@ -90,6 +90,8 @@ struct Sm8635Model {
   unsigned rearmIgnoredLines = 0;
   unsigned pipeDeferredLines = 0;
   unsigned revertMismatchLines = 0;
+  unsigned vigWrites = 0;
+  unsigned ubwcErrClears = 0;
   std::unordered_map<uint64_t, uint32_t> readOverrides;
   std::vector<std::string> ubwcFaultLines;
 
@@ -244,8 +246,14 @@ struct Sm8635Model {
     if (pa == kMdp + kCtlBase + kCtlFlush) { ctl0Flush |= v; return; }
     for (unsigned i = 0; i < kPipeCount; ++i) {
       if (pa == kMdp + kPipes[i].base + kUbwcError) {
-        if (v & flip::kUbwcErrorClear) mmio[pa] = 0u;
+        if (v & flip::kUbwcErrorClear) {
+          ++ubwcErrClears;
+          mmio[pa] = 0u;
+        }
         return;
+      }
+      if (kPipes[i].vig && pa >= kMdp + kPipes[i].base && pa < kMdp + kPipes[i].base + 0x344u) {
+        ++vigWrites;
       }
     }
     mmio[pa] = v;
@@ -682,6 +690,7 @@ static void testHwCursorAndUbwc4() {
   f.cfg.level = 4;
   f.cfg.cursorEnabled = true;
   f.cfg.ubwcEnabled = true;
+  f.cfg.cursorWarmupUbwcFlips = 0;  // isolate register/split/revert tests from warmup gate
   CHECK(!f.cfg.cursorCopyQos);
   f.cfg.cursorCopyQos = true;
   for (auto off : f.qosOffsets) m.mmio[kMdp + kPipes[0].base + off] = off;
@@ -1389,6 +1398,7 @@ static void testRevertFullRestoreAndReadbackMismatch() {
     f.cfg.level = 4;
     f.cfg.cursorEnabled = true;
     f.cfg.ubwcEnabled = true;
+    f.cfg.cursorWarmupUbwcFlips = 0;  // isolate revert readback test from warmup gate
     f.cfg.cursorCopyQos = true;
     CHECK(f.ladder(s, sm, false));
     int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
@@ -2011,6 +2021,277 @@ static void testConditionalCleanEpoch() {
   }
 }
 
+static void testCursorWarmupAndReuseSafety() {
+  const uint64_t vig0 = kMdp + kPipes[0].base;
+  const uint64_t vig1 = kMdp + kPipes[1].base;
+  const uint32_t vigFlushMask = (1u << kPipes[0].flushBit) | (1u << kPipes[1].flushBit);
+  const uint32_t dma0FlushBit = 1u << kPipes[2].flushBit;
+  const uint32_t dma1FlushBit = 1u << kPipes[3].flushBit;
+  const uint32_t lm0FlushBit = 1u << kLmFlushBit[0];
+  const uint32_t lm1FlushBit = 1u << kLmFlushBit[1];
+
+  // 1. Unit tests for cursor::WarmupGate and Config defaults.
+  {
+    CHECK(cursor::kDefaultUbwcWarmupFlips == 64u);
+    cursor::WarmupGate wg{};
+    CHECK(wg.required == 64u && !wg.ready());
+    CHECK(!wg.allowForBase(true, true));
+    CHECK(wg.allowForBase(false, true));   // UBWC disabled -> gate inactive
+    CHECK(wg.allowForBase(true, false));   // linear base -> gate inactive
+    for (uint32_t i = 0; i < 63u; ++i) wg.onCleanFlip(true, false);
+    CHECK(wg.cleanUbwcStreak == 63u && !wg.ready());
+    wg.onCleanFlip(true, true);            // cursor-only reuse must NOT advance warmup
+    CHECK(wg.cleanUbwcStreak == 63u && !wg.ready());
+    wg.onCleanFlip(true, false);
+    CHECK(wg.cleanUbwcStreak == 64u && wg.ready() && wg.allowForBase(true, true));
+    wg.onCleanFlip(false, false);          // non-UBWC primary flip resets warmup
+    CHECK(wg.cleanUbwcStreak == 0u && !wg.ready());
+    wg.required = 0u;
+    CHECK(wg.ready() && wg.allowForBase(true, true));
+  }
+
+  auto makeUbwcReq = [](void *surf, void *mem, uint64_t off, bool cursor, void *cs, void *cm,
+                        int dstX, int dstY, bool reuse) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = surf;
+    req.memory = mem;
+    req.format = flip::kFourccBgra;
+    req.planes = 2;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.offset = off;
+    req.rowBytes = 12800u;
+    req.metaOffset = 0u;
+    req.metaRowBytes = 256u;
+    req.flags = kPianoDpuFlipFlagUbwc4;
+    if (cursor) {
+      req.flags |= kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = cs;
+      req.cursorMemory = cm;
+      req.cursorOffset = 0;
+      req.cursorRowBytes = 256;
+      req.cursorWidth = req.cursorHeight = 64;
+      req.cursorSrcX = req.cursorSrcY = 0;
+      req.cursorSrcW = req.cursorSrcH = 64;
+      req.cursorDstX = dstX;
+      req.cursorDstY = dstY;
+    }
+    if (reuse) req.flags |= kPianoDpuFlipFlagCursorOnlyReuse;
+    return req;
+  };
+
+  auto makeLinearReq = [](void *surf, void *mem, bool cursor, void *cs, void *cm, int dstX, int dstY) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = surf;
+    req.memory = mem;
+    req.format = flip::kFourccBgra;
+    req.planes = 1;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.offset = 0u;
+    req.rowBytes = kSplashStride;
+    if (cursor) {
+      req.flags |= kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = cs;
+      req.cursorMemory = cm;
+      req.cursorOffset = 0;
+      req.cursorRowBytes = 256;
+      req.cursorWidth = req.cursorHeight = 64;
+      req.cursorSrcX = req.cursorSrcY = 0;
+      req.cursorSrcW = req.cursorSrcH = 64;
+      req.cursorDstX = dstX;
+      req.cursorDstY = dstY;
+    }
+    return req;
+  };
+
+  auto makeBootBackReq = []() {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    return req;
+  };
+
+  // 2. Early boot storm warmup, boot-back reset, cursor-only reuse CTL_FLUSH isolation,
+  //    stale-base fallback, and unmasked UBWC fault latch on cursor-only reuse.
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    m.framePeriodUs = 8333;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+    flip::Flipper<Sm8635Model> f(m);
+    CHECK(!f.cfg.cursorEnabled);  // default piano-dpu-cursor=0 intact
+    CHECK(f.cfg.cursorWarmupUbwcFlips == cursor::kDefaultUbwcWarmupFlips);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    f.cfg.ubwcEnabled = true;
+    CHECK(f.ladder(s, sm, false));
+
+    int base0 = 1, baseMem0 = 11, base1 = 2, baseMem1 = 12, lin0 = 3, linMem0 = 13;
+    int cur0 = 100, curMem0 = 110, cur1 = 101, curMem1 = 111;
+
+    // 10 clean UBWC primary flips with cursor requested -> deferred, DMA0/1 untouched.
+    for (int i = 0; i < 10; ++i) {
+      void *bs = (i & 1) ? &base1 : &base0;
+      void *bm = (i & 1) ? &baseMem1 : &baseMem0;
+      auto r = makeUbwcReq(bs, bm, 0x24000u, true, &cur0, &curMem0, 200 + i, 100, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) == 0u);
+      CHECK(f.cursorSlots.used() == 0);
+      CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0u);
+    }
+    CHECK(f.cursorWarmup.cleanUbwcStreak == 10u);
+    CHECK(f.st.cursorDeferredWarmup == 10u && f.st.cursorFlips == 0u);
+
+    // Cursor-only reuse during warmup does NOT advance cleanUbwcStreak.
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur0, &curMem0, 300, 100, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) == 0u);
+      CHECK(f.cursorWarmup.cleanUbwcStreak == 10u);
+    }
+
+    // Boot-back resets warmup streak to 0.
+    {
+      auto bb = makeBootBackReq();
+      CHECK(f.request(bb, true) == kPianoDpuFlipShown);
+      CHECK(f.cursorWarmup.cleanUbwcStreak == 0u);
+    }
+
+    // Complete 64 consecutive clean non-reuse UBWC primary flips.
+    for (uint32_t i = 0; i < 64u; ++i) {
+      void *bs = (i & 1) ? &base1 : &base0;
+      void *bm = (i & 1) ? &baseMem1 : &baseMem0;
+      auto r = makeUbwcReq(bs, bm, 0x24000u, true, &cur0, &curMem0, 200 + int(i), 100, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) == 0u);
+    }
+    CHECK(f.cursorWarmup.ready() && f.cursorWarmup.cleanUbwcStreak == 64u);
+
+    // Next cursor-only reuse flip on already-latched UBWC base stages DMA0 WITHOUT touching VIG0/VIG1!
+    m.vigWrites = 0;
+    m.ubwcErrClears = 0;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur0, &curMem0, 200, 100, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK(m.vigWrites == 0u && m.ubwcErrClears == 0u);
+      CHECK((f.lastFlushMask & vigFlushMask) == 0u);
+      CHECK((f.lastFlushMask & (dma0FlushBit | lm0FlushBit | cursor::kCtlFlushSelfBit)) ==
+            (dma0FlushBit | lm0FlushBit | cursor::kCtlFlushSelfBit));
+      CHECK((f.lastFlushMask & dma1FlushBit) == 0u);
+    }
+
+    // Steady cursor-only move staying on left LM0: only DMA0 | LM0 flushed, no VIG, no CTL_SELF.
+    m.vigWrites = 0;
+    m.ubwcErrClears = 0;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 240, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(m.vigWrites == 0u && m.ubwcErrClears == 0u);
+      CHECK(f.lastFlushMask == (dma0FlushBit | lm0FlushBit));
+    }
+
+    // Cursor-only move straddling LM0/LM1: DMA0 | DMA1 | LM0 | LM1 | CTL_SELF, still NO VIG0/VIG1.
+    m.vigWrites = 0;
+    m.ubwcErrClears = 0;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 1580, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(m.vigWrites == 0u && m.ubwcErrClears == 0u);
+      CHECK(f.lastFlushMask == (dma0FlushBit | dma1FlushBit | lm0FlushBit | lm1FlushBit | cursor::kCtlFlushSelfBit));
+    }
+
+    // If primary target does NOT match current (e.g. stale after prior miss), cursorOnlyReuse
+    // must NOT skip primary programming or VIG0/VIG1 flush bits.
+    m.vigWrites = 0;
+    {
+      f.current = flip::Target{};  // simulate unlatched primary mismatch
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 1584, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK(m.vigWrites > 0u);
+      CHECK((f.lastFlushMask & vigFlushMask) == vigFlushMask);
+    }
+
+    // Linear flip with cursor resets warmup; subsequent UBWC flip cleanly unstages cursor pipes.
+    {
+      auto r = makeLinearReq(&lin0, &linMem0, true, &cur0, &curMem0, 200, 100);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+      CHECK(f.cursorWarmup.cleanUbwcStreak == 0u);
+      auto u = makeUbwcReq(&base0, &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
+      CHECK(f.request(u, true) == kPianoDpuFlipShown);
+      CHECK((u.outFlags & kPianoDpuFlipOutCursorShown) == 0u);
+      CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0u);
+      CHECK(f.cursorWarmup.cleanUbwcStreak == 1u);
+    }
+
+    // Re-arm warmup with 63 more clean flips -> cursor activates -> inject UBWC error before
+    // a cursor-only reuse flip: program() must NOT clear kUbwcError, so flipSurface() latches
+    // "a UBWC decode error at a flip" and reverts cleanly.
+    for (uint32_t i = 0; i < 63u; ++i) {
+      void *bs = (i & 1) ? &base0 : &base1;
+      void *bm = (i & 1) ? &baseMem0 : &baseMem1;
+      auto r = makeUbwcReq(bs, bm, 0x24000u, false, nullptr, nullptr, 0, 0, false);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    }
+    CHECK(f.cursorWarmup.ready());
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur0, &curMem0, 220, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+      CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
+    }
+    m.ubwcErrClears = 0;
+    m.mmio[vig0 + kUbwcError] = 0x00000004u;
+    m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 260, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipUbwc);
+      CHECK(f.state == flip::State::failed && f.cursorState == cursor::State::failed && f.revertComplete);
+      CHECK(!f.smmuOn && f.slots.used() == 0 && f.cursorSlots.used() == 0);
+      CHECK(f.st.revertReadbackMismatches == 0);
+      CHECK(strstr(m.faultHeader, "cursor-only-fFlippedSurface=1") != nullptr);
+    }
+  }
+
+  // 3. During warmup, a deferred cursor request is NOT cursor-involved: an underrun stays strict
+  //    and reverts immediately on the first hit rather than absorbing transient cursor refusals.
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    m.framePeriodUs = 8333;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    f.cfg.ubwcEnabled = true;
+    CHECK(f.ladder(s, sm, false));
+
+    int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
+    m.topIntrStatus |= 1u << 26;
+    auto r = makeUbwcReq(&base0, &baseMem0, 0x24000u, true, &cur0, &curMem0, 200, 100, false);
+    CHECK(f.request(r, true) == kPianoDpuFlipUnderrun);
+    CHECK(f.state == flip::State::failed && f.revertComplete);
+    CHECK(f.st.cursorTransientRefusals == 0);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -2019,6 +2300,7 @@ int main() {
   testConditionalCleanEpoch();
   testUnderrunAndDeadIrqFallback();
   testHwCursorAndUbwc4();
+  testCursorWarmupAndReuseSafety();
   testDmaSplashSpareCursor();
   testDpuCursorModuleAndFaultGrading();
   testRevertFullRestoreAndReadbackMismatch();

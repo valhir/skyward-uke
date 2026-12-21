@@ -370,6 +370,7 @@ struct Config {
   bool cursorRewriteCtl = false; // piano-dpu-cursor-rewrite-ctl=1: rewrite both LM/CTL cursor state while visible
   bool cursorCopyQos = false; // piano-dpu-cursor-copy-qos=1: DMA0/1 only, while active
   bool cursorFullClean = false; // piano-dpu-cursor-full-clean=1: clean the whole cursor backing on each use
+  uint32_t cursorWarmupUbwcFlips = cursor::kDefaultUbwcWarmupFlips; // clean non-reuse UBWC primary flips required before HW cursor stages on UBWC
   cursor::FaultPolicy cursorFaultPolicy{}; // configurable missed-latch / underrun grading thresholds
   // Runtime controls are written by machdep sysctls and consumed at the start of a flip transaction.
   // They are separate uint32_t words so the sysctl side never races a bool store.
@@ -478,6 +479,7 @@ struct Stats {
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
   uint64_t cursorFlips = 0, cursorHides = 0, ubwcFlips = 0;
   uint64_t cursorFullCleans = 0;
+  uint64_t cursorDeferredWarmup = 0;
   uint64_t cursorTransientRefusals = 0;
   uint64_t revertReadbackMismatches = 0, revertMismatchEvents = 0;
 
@@ -562,6 +564,7 @@ class Flipper {
   bool rearmDeferredLogged = false;
   uint32_t lastDeferredPipe = UINT32_MAX;
   cursor::FaultTracker cursorFaults{};
+  cursor::WarmupGate cursorWarmup{};
   cursor::State cursorState = cursor::State::disabled;
   uint32_t lastUbwcPipeErrors[4] = {};
   bool bootUbwcCaptured = false;
@@ -619,6 +622,7 @@ class Flipper {
         cursorDiagnosticLines = 0;
         latchDiagnosticLines = 0;
         cursorFaults.resetAll();
+        cursorWarmup.reset();
         hw.note("cursor rearm accepted at a safe frame boundary; lab restart pending");
       }
     } else {
@@ -676,6 +680,7 @@ class Flipper {
     for (auto &epoch : cursorCleanEpochs) epoch = {};
     programmedValid = false;  // timing/power discontinuities also invalidate register assumptions
     programmedCursorValid = false;
+    cursorWarmup.reset();
   }
 
   // --------------------------------------------------------------------------------------------- the interrupt enables
@@ -747,55 +752,64 @@ class Flipper {
   // On Erhai (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
   // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
-  uint32_t program(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false)
+  uint32_t program(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false,
+                   bool cursorOnlyReuse = false)
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
     const bool restoreLinear = !t.ubwc && (forceRestore || !programmedValid || programmed.ubwc);
-    for (unsigned i = 0; i < path.count; ++i) {
-      const PipeState &ps = path.pipe[i];
-      const uint64_t b = kMdp + kPipes[ps.pipe].base;
-      if (scaleReady && (scaleChanged || forceRestore)) {
-        if (isScaled(t))
-          scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
-        else
-          scale::restore(hw, b, scaling[i]);
-      }
-      const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
-      if (t.ubwc) {
-        const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
-        hw.wr(b + kFetchConfig, fetchCfg);
-        hw.wr(b + kSrc0Addr, t.base);
-        hw.wr(b + kSrc2Addr, t.metaBase);
-        hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
-        hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
-        hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
-        hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
-        hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
-        hw.wr(b + kUnpack, kUbwcUnpackRgba);
-        hw.wr(b + kOpMode, ps.opMode | kOpModeBwcEn);
-        hw.wr(b + kUbwcError, kUbwcErrorClear);
-      } else {
-        if (restoreLinear) {
-          hw.wr(b + kFetchConfig, ps.fetchConfig);
-          hw.wr(b + kSrcXy, ps.srcXy);
-          hw.wr(b + kSrc2Addr, ps.src2Addr);
-          hw.wr(b + kYStride1, ps.ystride1);
-          hw.wr(b + kUbwcStatic, ps.ubwcStatic);
-          hw.wr(b + kUnpack, ps.unpack);
-          hw.wr(b + kOpMode, ps.opMode);
-        }
-        hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
-        if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
-        hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
-        hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
-        if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
-      }
-    }
-    uint32_t flushMask = path.flushMask;
     const bool rewriteCursorCtl = cfg.cursorRewriteCtl &&
         (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]);
-    if (path.cursorPlan.capable && (forceRestore || rewriteCursorCtl ||
-        (!programmedCursorValid ? (ct.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)))) {
+    const bool cursorNeedsProgram = path.cursorPlan.capable && (forceRestore || rewriteCursorCtl ||
+        (!programmedCursorValid ? (ct.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)));
+    // On a cursor-only reuse of an already-latched, unchanged primary target, leave primary SSPP
+    // registers (and kUbwcError) untouched and emit only the cursor DMA/LM/CTL flush bits.
+    const bool baseUnchanged = !forceRestore && !scaleChanged &&
+        programmedValid && sameTarget(programmed, t) && sameTarget(current, t);
+    const bool skipPrimary = cursorOnlyReuse && baseUnchanged && cursorNeedsProgram;
+    if (!skipPrimary) {
+      for (unsigned i = 0; i < path.count; ++i) {
+        const PipeState &ps = path.pipe[i];
+        const uint64_t b = kMdp + kPipes[ps.pipe].base;
+        if (scaleReady && (scaleChanged || forceRestore)) {
+          if (isScaled(t))
+            scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+          else
+            scale::restore(hw, b, scaling[i]);
+        }
+        const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
+        if (t.ubwc) {
+          const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
+          hw.wr(b + kFetchConfig, fetchCfg);
+          hw.wr(b + kSrc0Addr, t.base);
+          hw.wr(b + kSrc2Addr, t.metaBase);
+          hw.wr(b + kSrcXy, ((t.sourceY + ps.originY) << 16) | (t.sourceX + ps.originX));
+          hw.wr(b + kYStride0, (ps.ystride0 & 0xffff0000u) | (t.stride & 0xffffu));
+          hw.wr(b + kYStride1, (ps.ystride1 & 0xffff0000u) | (t.metaStride & 0xffffu));
+          hw.wr(b + kUbwcStatic, kUbwcStaticRgb4);
+          hw.wr(b + kSrcFormat, (ps.format[0] & ~(clear | (3u << 30))) | (2u << 30));
+          hw.wr(b + kUnpack, kUbwcUnpackRgba);
+          hw.wr(b + kOpMode, ps.opMode | kOpModeBwcEn);
+          hw.wr(b + kUbwcError, kUbwcErrorClear);
+        } else {
+          if (restoreLinear) {
+            hw.wr(b + kFetchConfig, ps.fetchConfig);
+            hw.wr(b + kSrcXy, ps.srcXy);
+            hw.wr(b + kSrc2Addr, ps.src2Addr);
+            hw.wr(b + kYStride1, ps.ystride1);
+            hw.wr(b + kUbwcStatic, ps.ubwcStatic);
+            hw.wr(b + kUnpack, ps.unpack);
+            hw.wr(b + kOpMode, ps.opMode);
+          }
+          hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+          if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
+          hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
+          hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
+          if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
+        }
+      }
+    }
+    uint32_t flushMask = skipPrimary ? 0u : path.flushMask;
+    if (cursorNeedsProgram) {
       const uint64_t ctlBase = kMdp + kCtlBase + kCtlStride * unsigned(path.ctl);
       const cursor::Target planned = forceRestore ? cursor::Target{} : cursor::plan(path.cursorPlan, ct);
       cursor::program(hw, ctlBase, path.cursorPlan, ctlLayer, ctlLayerExt, ctlLayerExt2, ctlLayerExt4,
@@ -804,6 +818,7 @@ class Flipper {
       programmedCursor = forceRestore ? CursorTarget{} : ct;
       programmedCursorValid = true;
     }
+    if (!flushMask) flushMask = path.flushMask;
     // Follow staged values, not current: rollback must restore a failed flush too.
     programmed = t;
     programmedValid = true;
@@ -856,11 +871,12 @@ class Flipper {
     }
   }
   // One flush to t + ct with the vsync interrupt on for it. current follows only a latch.
-  Latch flushTo(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false)
+  Latch flushTo(const Target &t, const CursorTarget &ct = CursorTarget{}, bool forceRestore = false,
+                bool cursorOnlyReuse = false)
   {
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     vsyncOn();
-    const uint32_t mask = program(t, ct, forceRestore);
+    const uint32_t mask = program(t, ct, forceRestore, cursorOnlyReuse);
     const Latch l = waitLatch(beforeSeq, mask);
     vsyncOff();
     if (!l.ok && cfg.cursorDiagnostics && !faultLogged) faultSnapshot("timeout", fsr(), underruns());
@@ -904,6 +920,8 @@ class Flipper {
     }
     cursorFaults.policy = cfg.cursorFaultPolicy;
     cursorFaults.resetAll();
+    cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
+    cursorWarmup.resetAll();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
     scaleReady = path.count == 4;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
@@ -1336,6 +1354,13 @@ class Flipper {
       return refuse(r, cursorErr);
     }
     const bool cursorPresent = (r.flags & kPianoDpuFlipFlagCursorPresent) != 0;
+    cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
+    const bool cursorWarmupAllowed = cursorWarmup.allowForBase(cfg.ubwcEnabled, need.ubwc);
+    const bool cursorStageWanted = cursorPresent && cursorWarmupAllowed;
+    if (cursorPresent && !cursorWarmupAllowed) {
+      cursorWarmup.noteDeferred();
+      ++st.cursorDeferredWarmup;
+    }
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : kPanelWidth, sh = r.sourceHeight ? r.sourceHeight : kPanelHeight;
     if (sw != kPanelWidth || sh != kPanelHeight || r.sourceX || r.sourceY) {
       if (need.ubwc || !scaleReady) return refuse(r, kPianoDpuFlipSize);
@@ -1359,7 +1384,7 @@ class Flipper {
     if (baseErr != kPianoDpuFlipShown) return refuse(r, baseErr);
     int cs = -1;
     CursorTarget ct{};
-    if (cursorPresent) {
+    if (cursorStageWanted) {
       bool cursorMapped = false;
       CleanEpoch::Action cursorAction = CleanEpoch::Action::refused;
       const PianoDpuFlipRequest cr = makeCursorReq(r);
@@ -1401,11 +1426,13 @@ class Flipper {
     cursorSlots.pending = cs;
     const uint64_t p0 = hw.nowUs();
     const bool wasCursorActive = currentCursor.active;
-    const bool cursorInvolved = cursorPresent || wasCursorActive;
+    const bool cursorInvolved = cursorStageWanted || wasCursorActive;
+    const bool cursorOnlyReuse = (r.flags & kPianoDpuFlipFlagCursorOnlyReuse) != 0;
     cursorFaults.policy = cfg.cursorFaultPolicy;
-    const Latch l = flushTo(t, ct);
+    const Latch l = flushTo(t, ct, false, cursorOnlyReuse);
     r.latchUs = l.us;
     if (!l.ok) {
+      cursorWarmup.reset();
       const auto act = cursorFaults.record(cursor::FaultKind::missedLatch, cursorInvolved);
       if (act == cursor::FaultAction::rejectFrame) {
         // Keep slots.pending and cursorSlots.pending pinned in case hardware latches late.
@@ -1419,7 +1446,6 @@ class Flipper {
       revert("a flip did not latch");
       return refuse(r, kPianoDpuFlipLatch);
     }
-    const bool cursorOnlyReuse = (r.flags & kPianoDpuFlipFlagCursorOnlyReuse) != 0;
     const uint32_t f = fsr(), u = underruns(), ue = t.ubwc ? ubwcErrors() : 0u;
     if ((f & smmu::kFsrFaults) || (cfg.underrun && u))
       faultSnapshot((f & smmu::kFsrFaults) ? "smmu" : "underrun", f, u);
@@ -1461,6 +1487,7 @@ class Flipper {
       ++cursorDiagnosticLines;
     }
     if (f & smmu::kFsrFaults) {
+      cursorWarmup.reset();
       cursorFaults.record(cursor::FaultKind::smmuFault, cursorInvolved);
       cursorState = cursor::State::failed;
       hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
@@ -1469,6 +1496,7 @@ class Flipper {
       return refuse(r, kPianoDpuFlipFault);
     }
     if (ue) {
+      cursorWarmup.reset();
       cursorFaults.record(cursor::FaultKind::ubwcError, cursorInvolved);
       cursorState = cursor::State::failed;
       hw.note("flip: UBWC error %08x at a flip", ue);
@@ -1477,6 +1505,7 @@ class Flipper {
       return refuse(r, kPianoDpuFlipUbwc);
     }
     if (cfg.underrun && u) {
+      cursorWarmup.reset();
       const auto act = cursorFaults.record(cursor::FaultKind::underrun, cursorInvolved);
       if (act == cursor::FaultAction::rejectFrame) {
         // Hardware already latched (l.ok == true): keep slot ownership aligned with live scanout.
@@ -1498,6 +1527,10 @@ class Flipper {
       return refuse(r, kPianoDpuFlipUnderrun);
     }
     cursorFaults.resetConsecutive();
+    const bool wasWarmupReady = cursorWarmup.ready();
+    cursorWarmup.onCleanFlip(t.ubwc, cursorOnlyReuse);
+    if (!wasWarmupReady && cursorWarmup.ready() && cfg.cursorEnabled && path.cursorPlan.capable && cfg.ubwcEnabled)
+      hw.note("cursor warmup complete: %u clean UBWC primary flips; HW cursor armed", cursorWarmup.required);
     slots.shown = s;
     slots.pending = -1;
     cursorSlots.shown = cs;
@@ -1555,6 +1588,7 @@ class Flipper {
     }
     slots.shown = -1;
     cursorSlots.shown = -1;
+    cursorWarmup.reset();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
     if (wasCursorActive) ++st.cursorHides;
     r.latched = 1;
@@ -1584,18 +1618,21 @@ class Flipper {
       if ((f & smmu::kFsrFaults) || (cfg.underrun && u))
         faultSnapshot("watch", f, u);
       if (f & smmu::kFsrFaults) {
+        cursorWarmup.reset();
         cursorFaults.record(cursor::FaultKind::smmuFault, cursorSlots.shown >= 0);
         cursorState = cursor::State::failed;
         hw.note("watch: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
                 hw.smmuRd(plan.cb + smmu::kFsynr0));
         revert("an SMMU fault while a surface was shown");
       } else if (ue) {
+        cursorWarmup.reset();
         cursorFaults.record(cursor::FaultKind::ubwcError, cursorSlots.shown >= 0);
         cursorState = cursor::State::failed;
         hw.note("watch: UBWC error %08x while a surface was shown", ue);
         faultSnapshot("ubwc", f, u, ue, ubwcCursorOnlyReuse);
         revert("a UBWC decode error while a surface was shown");
       } else if (cfg.underrun && u) {
+        cursorWarmup.reset();
         cursorFaults.policy = cfg.cursorFaultPolicy;
         const auto act = cursorFaults.record(cursor::FaultKind::underrun, cursorSlots.shown >= 0);
         if (act == cursor::FaultAction::rejectFrame) {
