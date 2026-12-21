@@ -261,12 +261,12 @@ bool MuyuGpu::start(IOService *provider)
                 return err;
             if (value < 1)
                 return EINVAL;
-            // Worst-case additional wake latency equals max_ms (clamped to 1..16 ms; A/B: 1, 4, 16 ms).
+            // Worst-case additional wake latency equals max_ms (clamped to 1..64 ms; A/B: 1, 4, 16, 64 ms).
             native_adreno_set_mailbox_backoff_max_ms(native_adreno_mailbox::clampBackoffMaxMs(value));
             return 0;
         };
         gMuyuGpuMailboxOid.oid_fmt = "I";
-        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy, 2..16=adaptive, default 16; worst-case added latency=max_ms)";
+        gMuyuGpuMailboxOid.oid_descr = "GPU mailbox idle backoff ceiling in ms (1=legacy, 2..64=adaptive, default 64; worst-case added latency=max_ms)";
         gMuyuGpuMailboxOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuMailboxOid);
 

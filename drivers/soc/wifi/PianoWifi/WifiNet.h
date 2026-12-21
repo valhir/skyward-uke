@@ -406,6 +406,57 @@ template <class Step> inline TxSlice netDrain(unsigned budget, Step step)
 
 inline bool netShouldWait(const NetQueue &q, bool blocked) { return blocked || q.head == q.tail; }
 
+// --------------------------------------------------------------------------------------------- idle poll backoff
+constexpr uint32_t kTxIdlePollMinMs = 2u;
+constexpr uint32_t kTxIdlePollDefaultMs = 16u;
+constexpr uint32_t kTxIdlePollMaxMs = 100u;
+
+inline uint32_t clampTxIdlePollMs(int raw)
+{
+  if (raw <= int(kTxIdlePollMinMs)) return kTxIdlePollMinMs;
+  if (raw >= int(kTxIdlePollMaxMs)) return kTxIdlePollMaxMs;
+  return uint32_t(raw);
+}
+
+// Adaptive idle sleep backoff for PianoWifi's polled ladder thread when associated and quiet.
+// Starts at 2 ms, doubles on each timeout up to idlePollMaxMs (default 16 ms; 2 ms = legacy A/B),
+// and resets immediately on TX enqueue wake, traffic, active 50 ms window, or pending control work.
+struct TxIdleBackoff {
+  uint32_t currentUs = kTxIdlePollMinMs * 1000u;
+
+  void reset() { currentUs = kTxIdlePollMinMs * 1000u; }
+
+  uint32_t nextSleepUs(bool active, uint32_t activePollUs, bool allowBackoff, uint32_t idlePollMaxMs) const
+  {
+    if (active) return activePollUs;
+    const uint32_t minUs = kTxIdlePollMinMs * 1000u;
+    if (!allowBackoff) return minUs;
+    const uint32_t capUs = clampTxIdlePollMs(int(idlePollMaxMs)) * 1000u;
+    if (capUs <= minUs) return minUs;
+    return currentUs > capUs ? capUs : currentUs;
+  }
+
+  void onWaitDone(bool timedOut, bool active, bool allowBackoff, uint32_t idlePollMaxMs)
+  {
+    if (!timedOut || active || !allowBackoff) {
+      reset();
+      return;
+    }
+    const uint32_t minUs = kTxIdlePollMinMs * 1000u;
+    const uint32_t capUs = clampTxIdlePollMs(int(idlePollMaxMs)) * 1000u;
+    if (capUs <= minUs) {
+      reset();
+      return;
+    }
+    if (currentUs < capUs) {
+      const uint32_t doubled = currentUs > capUs / 2u ? capUs : currentUs * 2u;
+      currentUs = doubled < minUs ? minUs : doubled;
+    } else {
+      currentUs = capUs;
+    }
+  }
+};
+
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
 // until the pairwise key's completion. One key is in flight at a time (its completion event names it).

@@ -21,18 +21,19 @@ int main()
 {
     using namespace native_adreno_mailbox;
 
-    // Clamping: 1..16 ms (upper limit clamped to 16 ms; default enabled at 16 ms).
-    CHECK(kMaxBackoffMsLimit == 16u);
-    CHECK(kDefaultBackoffMs == 16u);
+    // Clamping: 1..64 ms (upper limit clamped to 64 ms; default enabled at 64 ms).
+    CHECK(kMaxBackoffMsLimit == 64u);
+    CHECK(kDefaultBackoffMs == 64u);
     CHECK(adaptiveEnabled(kDefaultBackoffMs));
     CHECK(clampBackoffMaxMs(-5) == 1u);
     CHECK(clampBackoffMaxMs(0) == 1u);
     CHECK(clampBackoffMaxMs(1) == 1u);
     CHECK(clampBackoffMaxMs(4) == 4u);
     CHECK(clampBackoffMaxMs(16) == 16u);
-    CHECK(clampBackoffMaxMs(17) == 16u);
-    CHECK(clampBackoffMaxMs(1000) == 16u);
-    CHECK(clampBackoffMaxMs(5000) == 16u);
+    CHECK(clampBackoffMaxMs(64) == 64u);
+    CHECK(clampBackoffMaxMs(65) == 64u);
+    CHECK(clampBackoffMaxMs(1000) == 64u);
+    CHECK(clampBackoffMaxMs(5000) == 64u);
 
     CHECK(!adaptiveEnabled(0u));
     CHECK(!adaptiveEnabled(1u));
@@ -50,7 +51,7 @@ int main()
     CHECK(legacy.currentMs == 1u);
     CHECK(legacy.idleRounds == 0u);
 
-    // Adaptive backoff doubles from 1 ms to maxMs = 16 ms and saturates (even if caller passes >16).
+    // Adaptive backoff doubles from 1 ms to maxMs = 64 ms and saturates (even if caller passes >64).
     Backoff b{};
     CHECK(b.nextSleepMs(100u) == 1u);
     b.onWaitDone(true, false, false, 100u);
@@ -62,11 +63,16 @@ int main()
     b.onWaitDone(true, false, false, 100u);
     CHECK(b.nextSleepMs(100u) == 16u);
     b.onWaitDone(true, false, false, 100u);
-    CHECK(b.nextSleepMs(100u) == 16u);
-    CHECK(b.currentMs == 16u);
-    CHECK(b.idleRounds == 5u);
+    CHECK(b.nextSleepMs(100u) == 32u);
+    b.onWaitDone(true, false, false, 100u);
+    CHECK(b.nextSleepMs(100u) == 64u);
+    b.onWaitDone(true, false, false, 100u);
+    CHECK(b.nextSleepMs(100u) == 64u);
+    CHECK(b.currentMs == 64u);
+    CHECK(b.idleRounds == 7u);
 
-    // Lowering cap dynamically (e.g. 16 -> 4) clamps nextSleepMs immediately.
+    // Lowering cap dynamically (e.g. 64 -> 16 -> 4) clamps nextSleepMs immediately.
+    CHECK(b.nextSleepMs(16u) == 16u);
     CHECK(b.nextSleepMs(4u) == 4u);
     b.onIdle(4u);
     CHECK(b.currentMs == 4u);
@@ -99,13 +105,13 @@ int main()
     CHECK(b.activeRequests == 1u);
     CHECK(b.nextSleepMs(16u) == 1u);
 
-    // Overflow / cap safety at 16 ms limit.
+    // Overflow / cap safety at 64 ms limit.
     Backoff hi{};
-    hi.currentMs = 12u;
-    hi.onIdle(16u);
-    CHECK(hi.currentMs == 16u);
-    hi.onIdle(16u);
-    CHECK(hi.currentMs == 16u);
+    hi.currentMs = 48u;
+    hi.onIdle(64u);
+    CHECK(hi.currentMs == 64u);
+    hi.onIdle(64u);
+    CHECK(hi.currentMs == 64u);
 
     // Switching cap back to 1 resets state cleanly.
     hi.onIdle(1u);

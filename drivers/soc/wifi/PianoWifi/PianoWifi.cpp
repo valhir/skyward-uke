@@ -5034,6 +5034,7 @@ int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
 extern volatile uint32_t gPsWanted;   // (level 8's, below)
 extern volatile uint32_t gPsIdleMsWanted;
 extern volatile uint32_t gPsTxExitWanted;
+extern volatile uint32_t gIdlePollMsWanted;
 volatile uint32_t gPhyWanted, gPhyRejoinAsked;   // boot 10r: machdep.piano_wifi_phy (read at each join)
 volatile uint32_t gRxbaWanted, gRxbaRejoinAsked; // boot 10s: machdep.piano_wifi_rxba (read at each request)
 // machdep.piano_wifi_ps (boot 10q): the station's power save at run time, 0 off or 1 on; read by anyone, written by root. The
@@ -5081,7 +5082,21 @@ int sysctlPsTxExit(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   IOLog("PianoWifi: machdep.piano_wifi_ps_txexit=%d\n", incoming);
   return 0;
 }
-struct sysctl_oid gOidPs, gOidPsIdleMs, gOidPsTxExit;
+int sysctlIdlePollMs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming < int(kTxIdlePollMinMs) || incoming > int(kTxIdlePollMaxMs)) return EINVAL;
+  __atomic_store_n(&gIdlePollMsWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("PianoWifi: machdep.piano_wifi_idle_poll_ms=%d\n", incoming);
+  return 0;
+}
+struct sysctl_oid gOidPs, gOidPsIdleMs, gOidPsTxExit, gOidIdlePollMs;
 
 // A raw Apple80211 power request does not identify user intent. Root can arm
 // physical OFF explicitly; this is one-way for the rest of this boot.
@@ -5372,6 +5387,18 @@ void registerPsSysctl()
   gOidPsTxExit.oid_version = SYSCTL_OID_VERSION;
   gOidPsTxExit.oid_refcnt = 0;
   sysctl_register_oid(&gOidPsTxExit);
+  gOidIdlePollMs.oid_parent = &sysctl__machdep_children;
+  gOidIdlePollMs.oid_number = OID_AUTO;
+  gOidIdlePollMs.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidIdlePollMs.oid_arg1 = nullptr;
+  gOidIdlePollMs.oid_arg2 = 0;
+  gOidIdlePollMs.oid_name = "piano_wifi_idle_poll_ms";
+  gOidIdlePollMs.oid_handler = sysctlIdlePollMs;
+  gOidIdlePollMs.oid_fmt = "I";
+  gOidIdlePollMs.oid_descr = "PianoWifi idle poll backoff ceiling in ms (2..100, default 16; 2=legacy fixed; root writes)";
+  gOidIdlePollMs.oid_version = SYSCTL_OID_VERSION;
+  gOidIdlePollMs.oid_refcnt = 0;
+  sysctl_register_oid(&gOidIdlePollMs);
 }
 
 void registerJoinSysctl()
@@ -6171,6 +6198,8 @@ extern "C" int piano_wifi_set_country(const char *alpha2)
 volatile uint32_t gPsWanted;
 volatile uint32_t gPsIdleMsWanted = kStaPsIdleDefaultMs;
 volatile uint32_t gPsTxExitWanted;
+volatile uint32_t gIdlePollMsWanted = kTxIdlePollDefaultMs;
+TxIdleBackoff gTxIdleBackoff;
 StaPsState gPs;
 struct VdevCounters {
   bool seen = false;
@@ -7286,21 +7315,28 @@ bool level8Transmit(uint64_t now)
   return slice == TxSlice::blocked;
 }
 
-void waitForTx(bool blocked, uint64_t now)
+void waitForTx(bool blocked, bool controlBusy, uint64_t now)
 {
   IOLockLock(gTxLock);
   if (netShouldWait(gTxQueue, blocked)) {
     if (dpTrafficPending(gDp)) {
+      gTxIdleBackoff.reset();
       IOLockUnlock(gTxLock);
       return;
     }
-    const bool active = gL8.live && gL8.lastTrafficMs && now <= gL8.lastTrafficMs + 50;
-    const uint32_t sleepUs = active ? gArgs.pollUs : 2000u;
+    const bool active = gL8.live && gL8.lastTrafficMs && now >= gL8.lastTrafficMs && now <= gL8.lastTrafficMs + 50;
+    const bool allowBackoff = !blocked && !controlBusy && gL8.live && gSta.authorized &&
+                              gSta.step == kStaAssociated && !gSta.disconnect;
+    const uint32_t maxIdleMs = __atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE);
+    const uint32_t sleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
     uint64_t deadline;
     clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline);
     gTxWaiting = !blocked;
-    IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
+    const wait_result_t waitRes = IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT);
     gTxWaiting = false;
+    gTxIdleBackoff.onWaitDone(waitRes == THREAD_TIMED_OUT, active, allowBackoff, maxIdleMs);
+  } else {
+    gTxIdleBackoff.reset();
   }
   IOLockUnlock(gTxLock);
 }
@@ -8283,9 +8319,18 @@ int level7(IOService *owner)
       why = "the chip died";
       break;
     }
-    // Adaptive TX/RX poll: piano-wifi-poll-us during active traffic, 2 ms when idle.
-    if (gL8.on && gSta.step != kStaProfileWait) waitForTx(txBlocked, now);
-    else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
+    // Adaptive TX/RX poll: piano-wifi-poll-us during active traffic, 2 ms .. machdep.piano_wifi_idle_poll_ms when idle.
+    if (gL8.on && gSta.step != kStaProfileWait) {
+      bool portBusy = false;
+      if (gPortLock) {
+        IOLockLock(gPortLock);
+        portBusy = gKeys.inFlight || gKeys.pairwiseWaiting || gKeys.groupWaiting || gKeys.igtkWaiting ||
+                   gPortAuthorizeWanted || gPortLeaveWanted || gPortAuthTxPending || gPortAuthDonePending;
+        IOLockUnlock(gPortLock);
+      }
+      const bool controlBusy = portBusy || gSta.outLength != 0 || gBgScan == kBgScanSent || !gL8.selectionSent;
+      waitForTx(txBlocked, controlBusy, now);
+    } else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
   }
   const uint64_t finishedAt = nowMs();
   recordAppleJoin(generation, 2, finishedAt);

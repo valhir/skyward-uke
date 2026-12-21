@@ -111,7 +111,7 @@ IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 volatile bool gPollerStarted=false;
 uint32_t gMailboxWait=0; /* IOLockSleep/Wakeup event under g.lock */
-volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kDefaultBackoffMs; /* default 16 ms adaptive (1=legacy A/B); worst-case added latency = max_ms (1..16 ms) */
+volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kDefaultBackoffMs; /* default 64 ms adaptive (1=legacy A/B); worst-case added latency = max_ms (1..64 ms) */
 native_adreno_mailbox::Stats gMailboxStats{};
 static uint64_t mailboxNowUs(void)
 {

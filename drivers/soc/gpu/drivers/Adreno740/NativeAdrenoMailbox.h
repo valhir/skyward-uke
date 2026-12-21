@@ -2,7 +2,7 @@
 /* Pure adaptive backoff policy and telemetry helpers for the GPU mailbox poller (Scheme A).
  * Kept kernel-header-free for host unit testing.
  *
- * Worst-case additional wake latency equals max_ms (clamped to 1..16 ms; A/B levels: 1, 4, 16 ms).
+ * Worst-case additional wake latency equals max_ms (clamped to 1..64 ms; A/B levels: 1, 4, 16, 64 ms).
  * (最坏情况下的附加延迟等于 max_ms。) */
 #pragma once
 
@@ -11,8 +11,8 @@
 namespace native_adreno_mailbox {
 
 constexpr uint32_t kMinBackoffMs = 1u;
-constexpr uint32_t kMaxBackoffMsLimit = 16u;
-constexpr uint32_t kDefaultBackoffMs = kMaxBackoffMsLimit; // 1..16 ms adaptive backoff (62.5 wakes/s idle vs 1000 wakes/s)
+constexpr uint32_t kMaxBackoffMsLimit = 64u;
+constexpr uint32_t kDefaultBackoffMs = kMaxBackoffMsLimit; // 1..64 ms adaptive backoff (15.6 wakes/s idle vs 1000 wakes/s)
 
 inline uint32_t clampBackoffMaxMs(int raw)
 {
