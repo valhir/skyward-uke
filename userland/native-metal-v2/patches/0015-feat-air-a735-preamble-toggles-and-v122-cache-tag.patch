@@ -11,16 +11,17 @@ docs/A735-PARAMS-AUDIT.md Section 7:
 - NM_AIR_A735_EARLY_PREAMBLE (default inherits NM_AIR_A740_EARLY_PREAMBLE;
   allows A735 early-preamble benchmarking independently of A740)
 
-Bump nm_air_compiler_revision() to compact air-v122-ns2-tc...-r...m...i...
-(149 B default, 156 B worst-case across all 50 semantic states, strictly < 180 B)
-and encode effective preamble/early-preamble overrides in a single -p<hex>
-bitmask with zero semantic collisions.
+Bump nm_air_compiler_revision() to compact air-to-nir-v122-ns2-tc...-r...m...i...
+(keeps the air-to-nir-v prefix expected by test_air_v6_unit.cpp:1655; 156 B
+default, 163 B worst-case across all 50 semantic states, strictly < 180 B) and
+encode effective preamble/early-preamble overrides in a single -p<hex> bitmask
+with zero semantic collisions.
 ---
  cpp/air-to-nir/src/air_to_nir_cabi.cpp | 59 +++++++++++++++++++++-----
  1 file changed, 49 insertions(+), 10 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 51e7977..c76f02a 100644
+index 51e7977..1ba71e7 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -43,6 +43,12 @@ bool early_preamble_disabled() {
@@ -107,7 +108,7 @@ index 51e7977..c76f02a 100644
 -                          "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
 -                          "w4i" + std::to_string(w128_w4i);
 +        // Keep default and all override combinations strictly < 180 bytes.
-+        std::string tag = "air-v122-ns2-tc" + std::to_string(fstpcap) +
++        std::string tag = "air-to-nir-v122-ns2-tc" + std::to_string(fstpcap) +
 +                          "-r" + std::to_string(w128_cap) + "m" + std::to_string(w128_minw) +
 +                          "i" + std::to_string(w128_w4i);
          if (force_fine_deriv) tag += "-finederiv";
