@@ -2,6 +2,8 @@
 """Host unit tests for tools/powertop (parsers, ranking, residency, energy model, diff, android guard)."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -14,7 +16,13 @@ if str(TOOLS_DIR) not in sys.path:
 
 from powertop import android_baseline  # noqa: E402
 from powertop.cli import format_diff_table, format_report_table, main as cli_main  # noqa: E402
-from powertop.collectors import build_report, load_fixture_bundle  # noqa: E402
+from powertop.collectors import (  # noqa: E402
+    DEFAULT_TOGGLES,
+    RawBundle,
+    build_report,
+    load_fixture_bundle,
+    run_differential_toggle,
+)
 from powertop.models import (  # noqa: E402
     CpuCoreIdle,
     CpuIdleSnapshot,
@@ -346,10 +354,105 @@ class EndToEndFixtureTests(unittest.TestCase):
             self.assertIn("WindowServer", table)
 
             out_json = d / "report.json"
-            rc = cli_main(["sample", "--from-fixture", str(d), "--json", "--output", str(out_json)])
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli_main(["sample", "--from-fixture", str(d), "--json", "--output", str(out_json)])
             self.assertEqual(rc, 0)
             loaded = json.loads(out_json.read_text())
             self.assertEqual(loaded["schema_version"], 1)
+
+    def test_run_differential_toggle_dry_run_and_restore_on_exception(self) -> None:
+        class FakeCollector:
+            def __init__(self, fail_after: int = 0) -> None:
+                self.calls = 0
+                self.fail_after = fail_after
+
+            def snapshot(self) -> RawBundle:
+                self.calls += 1
+                if self.fail_after and self.calls > self.fail_after:
+                    raise RuntimeError("boom during toggled measurement")
+                load = 5100.0 if self.calls <= 2 else 4800.0
+                return RawBundle(
+                    timestamp_s=float(self.calls),
+                    power=PowerSample(float(self.calls), load_mw=load, battery_mw=-load),
+                    cpuidle=CpuIdleSnapshot(is_raw=False),
+                    wake_counts={},
+                    processes=[],
+                )
+
+        spec = DEFAULT_TOGGLES["gpu_min_freq"]
+        self.assertEqual(spec.apply_cmd, ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=95"))
+        self.assertEqual(spec.restore_cmd, ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=70"))
+
+        # 1. Dry-run default never executes toggle/restore commands
+        executed = []
+        res_dry = run_differential_toggle(
+            FakeCollector(),
+            spec,
+            settle_s=0.0,
+            measure_s=0.0,
+            interval_s=0.1,
+            apply_changes=False,
+            exec_fn=lambda cmd: (executed.append(tuple(cmd)), 0)[1],
+            read_fn=lambda _cmd: "42\n",
+        )
+        self.assertEqual(executed, [])
+        self.assertIn("dry-run", res_dry.notes)
+        self.assertIsNone(res_dry.toggled_load_mw)
+
+        # 2. Apply reads pre-toggle value (42), applies 95, restores exact pre-toggle value (42)
+        executed.clear()
+        run_differential_toggle(
+            FakeCollector(),
+            spec,
+            settle_s=0.0,
+            measure_s=0.0,
+            interval_s=0.1,
+            apply_changes=True,
+            exec_fn=lambda cmd: (executed.append(tuple(cmd)), 0)[1],
+            read_fn=lambda _cmd: "42\n",
+        )
+        self.assertEqual(
+            executed,
+            [
+                ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=95"),
+                ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=42"),
+            ],
+        )
+
+        # 3. Exception during toggled measurement STILL restores pre-toggle value in finally
+        executed.clear()
+        with self.assertRaises(RuntimeError):
+            run_differential_toggle(
+                FakeCollector(fail_after=1),
+                spec,
+                settle_s=0.0,
+                measure_s=0.0,
+                interval_s=0.1,
+                apply_changes=True,
+                exec_fn=lambda cmd: (executed.append(tuple(cmd)), 0)[1],
+                read_fn=lambda _cmd: "35\n",
+            )
+        self.assertEqual(
+            executed,
+            [
+                ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=95"),
+                ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=35"),
+            ],
+        )
+
+        # 4. Missing/invalid read_cmd falls back to default restore_cmd (70)
+        executed.clear()
+        run_differential_toggle(
+            FakeCollector(),
+            spec,
+            settle_s=0.0,
+            measure_s=0.0,
+            interval_s=0.1,
+            apply_changes=True,
+            exec_fn=lambda cmd: (executed.append(tuple(cmd)), 0)[1],
+            read_fn=lambda _cmd: None,
+        )
+        self.assertEqual(executed[-1], ("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=70"))
 
 
 class AndroidBaselineTests(unittest.TestCase):

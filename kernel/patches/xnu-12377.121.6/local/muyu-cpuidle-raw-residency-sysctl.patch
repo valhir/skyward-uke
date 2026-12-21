@@ -6,14 +6,17 @@ Subject: [PATCH] arm64: export raw per-core per-state cpuidle residency ns count
 Add read-only sysctl machdep.piano_cpuidle_raw formatting the existing
 piano_idle[cpu] counters (entries, raw ticks, overflow-safe cumulative
 residency ns via CNTFRQ_EL0, rejected, denied, short_wfi, timer, ipi,
-reset_resumes, and active inflight_ns) on demand. Zero polling and zero
-hot-path overhead; existing machdep.piano_cpuidle output is unchanged.
+reset_resumes, and active inflight_ns) on demand using a 3-attempt
+t0_a/snapshot/t0_b consistency loop (matching piano_cpuidle_snapshot_ticks)
+so inflight_ns cannot double-count a concurrent wake. Buffer size is 8192.
+Zero polling and zero hot-path overhead; existing machdep.piano_cpuidle
+output is unchanged.
 
 SPDX-License-Identifier: APSL-2.0
 
 ---
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index d9243f3..9d2fa58 100644
+index d9243f3..39750e6 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
 @@ -115,6 +115,7 @@ SYSCTL_PROC(_machdep, OID_AUTO, wake_conttime,
@@ -32,7 +35,7 @@ index d9243f3..9d2fa58 100644
 +sysctl_piano_cpuidle_raw SYSCTL_HANDLER_ARGS
 +{
 +#pragma unused(arg1, arg2, oidp)
-+	const size_t len = 4096;
++	const size_t len = 8192;
 +	char *buf = kalloc_data(len, Z_WAITOK | Z_ZERO);
 +	if (buf == NULL) {
 +		return ENOMEM;
@@ -52,10 +55,10 @@ index d9243f3..9d2fa58 100644
  sysctl_piano_cpuidle_level SYSCTL_HANDLER_ARGS
  {
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index aa4128b..a358750 100644
+index aa4128b..35230a4 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -1450,6 +1450,61 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
+@@ -1450,6 +1450,84 @@ piano_cpuidle_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unu
  	thread_call_enter_delayed(piano_cpuidle_call, deadline);
  }
  
@@ -91,24 +94,47 @@ index aa4128b..a358750 100644
 +			n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "cpu=%u ready=0\n", cpu);
 +			continue;
 +		}
-+		const uint64_t t0 = os_atomic_load(&pc->idle_enter_t0, acquire);
-+		const uint64_t inflight_ns = (t0 != 0 && now > t0) ? piano_ticks_to_ns(now - t0, freq) : 0;
++		uint64_t snap_entries[PIANO_IDLE_LEVELS];
++		uint64_t snap_ticks[PIANO_IDLE_LEVELS];
++		uint64_t snap_rejected[PIANO_IDLE_LEVELS];
++		uint64_t snap_denied[PIANO_IDLE_LEVELS];
++		uint64_t snap_short_wfi = 0;
++		uint64_t snap_reset_resumes = 0;
++		uint64_t snap_now = now;
++		uint64_t t0 = 0;
++		for (int attempt = 0; attempt < 3; attempt++) {
++			uint64_t t0_a = os_atomic_load(&pc->idle_enter_t0, acquire);
++			for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
++				snap_entries[l] = pc->entries[l];
++				snap_ticks[l] = pc->ticks[l];
++				snap_rejected[l] = pc->rejected[l];
++				snap_denied[l] = pc->denied[l];
++			}
++			snap_short_wfi = pc->short_wfi;
++			snap_reset_resumes = pc->reset_resumes;
++			snap_now = piano_counter();
++			uint64_t t0_b = os_atomic_load(&pc->idle_enter_t0, acquire);
++			t0 = t0_b;
++			if (t0_a == t0_b) {
++				break;
++			}
++		}
++		const uint64_t inflight_ns = (t0 != 0 && snap_now > t0) ? piano_ticks_to_ns(snap_now - t0, freq) : 0;
 +		n += (size_t)snprintf(buf + n, len > n ? len - n : 0, "cpu=%u ready=1", cpu);
 +		for (int l = 0; l < PIANO_IDLE_LEVELS && n + 1 < len; l++) {
-+			const uint64_t ticks = pc->ticks[l];
 +			n += (size_t)snprintf(buf + n, len > n ? len - n : 0,
 +			    " state=%s entries=%llu ticks=%llu ns=%llu rejected=%llu denied=%llu",
-+			    pc->table[l].name, (unsigned long long)pc->entries[l],
-+			    (unsigned long long)ticks, (unsigned long long)piano_ticks_to_ns(ticks, freq),
-+			    (unsigned long long)pc->rejected[l], (unsigned long long)pc->denied[l]);
++			    pc->table[l].name, (unsigned long long)snap_entries[l],
++			    (unsigned long long)snap_ticks[l], (unsigned long long)piano_ticks_to_ns(snap_ticks[l], freq),
++			    (unsigned long long)snap_rejected[l], (unsigned long long)snap_denied[l]);
 +		}
 +		const cpu_data_t *cdp = cpu_datap((int)cpu);
 +		const uint64_t tc = cdp != NULL ? cdp->cpu_stat.timer_cnt : 0;
 +		const uint64_t ic = cdp != NULL ? cdp->cpu_stat.ipi_cnt : 0;
 +		n += (size_t)snprintf(buf + n, len > n ? len - n : 0,
 +		    " short_wfi=%llu timer=%llu ipi=%llu reset_resumes=%llu inflight_ns=%llu\n",
-+		    (unsigned long long)pc->short_wfi, (unsigned long long)tc,
-+		    (unsigned long long)ic, (unsigned long long)pc->reset_resumes,
++		    (unsigned long long)snap_short_wfi, (unsigned long long)tc,
++		    (unsigned long long)ic, (unsigned long long)snap_reset_resumes,
 +		    (unsigned long long)inflight_ns);
 +	}
 +	return n < len ? n : len - 1;
@@ -117,7 +143,7 @@ index aa4128b..a358750 100644
  size_t
  piano_cpuidle_format(char *buf, size_t len)
  {
-@@ -3271,6 +3326,12 @@ piano_cpuidle_format(char *buf, size_t len)
+@@ -3271,6 +3349,12 @@ piano_cpuidle_format(char *buf, size_t len)
  	return (size_t)snprintf(buf, len, "not built\n");
  }
  

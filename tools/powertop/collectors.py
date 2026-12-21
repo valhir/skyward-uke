@@ -248,6 +248,8 @@ class ToggleSpec:
     apply_cmd: Tuple[str, ...]
     restore_cmd: Tuple[str, ...]
     description: str
+    read_cmd: Optional[Tuple[str, ...]] = None
+    restore_key_prefix: Optional[str] = None
 
 
 # Default differential toggle commands (only executed when --apply is explicitly passed)
@@ -276,9 +278,11 @@ DEFAULT_TOGGLES: Dict[str, ToggleSpec] = {
     "gpu_min_freq": ToggleSpec(
         subsystem="gpu_min_freq",
         action="min",
-        apply_cmd=("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=100"),
-        restore_cmd=("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=50"),
-        description="Raise GPU turbo busy threshold to pin lower idle OPP",
+        apply_cmd=("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=95"),
+        restore_cmd=("sysctl", "-w", "machdep.muyu_gpu_turbo_busy_pct=70"),
+        description="Raise GPU turbo busy threshold to 95 (range 30..95); restores pre-toggle value (fallback 70)",
+        read_cmd=("sysctl", "-n", "machdep.muyu_gpu_turbo_busy_pct"),
+        restore_key_prefix="machdep.muyu_gpu_turbo_busy_pct=",
     ),
 }
 
@@ -290,21 +294,33 @@ def run_differential_toggle(
     measure_s: float,
     interval_s: float,
     apply_changes: bool = False,
+    exec_fn: Optional[Callable[[Sequence[str]], int]] = None,
+    read_fn: Optional[CommandRunner] = None,
 ) -> DiffResult:
     """Measure power & wake delta across a single subsystem toggle with guaranteed restore."""
     def collect_window() -> Tuple[RawBundle, RawBundle, List[PowerSample]]:
         samples: List[PowerSample] = []
         before = collector.snapshot()
         samples.append(before.power)
+        after = before
         deadline = time.monotonic() + max(0.0, measure_s)
         while time.monotonic() < deadline:
             time.sleep(min(interval_s, max(0.05, deadline - time.monotonic())))
             snap = collector.snapshot()
             samples.append(snap.power)
             after = snap
-        if len(samples) == 1:
-            after = before
         return before, after, samples
+
+    def _default_exec(cmd: Sequence[str]) -> int:
+        try:
+            return subprocess.run(list(cmd), timeout=10.0, check=False).returncode
+        except subprocess.TimeoutExpired:
+            return -1
+        except (OSError, subprocess.SubprocessError):
+            return 127
+
+    run_cmd = exec_fn or _default_exec
+    run_read = read_fn or default_runner
 
     b_before, b_after, b_samples = collect_window()
     b_res: ResidencyDelta = compute_residency_delta(b_before.cpuidle, b_after.cpuidle)
@@ -324,14 +340,26 @@ def run_differential_toggle(
             notes=f"dry-run: would run `{' '.join(spec.apply_cmd)}` and restore with `{' '.join(spec.restore_cmd)}`",
         )
 
+    restore_cmd = spec.restore_cmd
+    if spec.read_cmd and spec.restore_key_prefix:
+        prev_raw = run_read(spec.read_cmd)
+        if prev_raw is not None:
+            prev_val = prev_raw.strip()
+            if prev_val.isdigit():
+                restore_cmd = ("sysctl", "-w", f"{spec.restore_key_prefix}{prev_val}")
+
     applied = False
+    t_samples: List[PowerSample] = []
+    t_wakes: List[WakeSource] = []
+    t_deep: Optional[float] = None
     try:
-        rc = subprocess.run(list(spec.apply_cmd), check=False).returncode
-        if rc != 0:
+        rc = run_cmd(spec.apply_cmd)
+        if rc == -1:
+            # Timed out during apply: best-effort restore in finally.
+            applied = True
+            notes = f"toggle command timed out: {' '.join(spec.apply_cmd)}"
+        elif rc != 0:
             notes = f"toggle command failed (exit={rc}): {' '.join(spec.apply_cmd)}"
-            t_samples: List[PowerSample] = []
-            t_wakes: List[WakeSource] = []
-            t_deep: Optional[float] = None
         else:
             applied = True
             if settle_s > 0:
@@ -342,9 +370,9 @@ def run_differential_toggle(
             t_deep = t_res.mean_deep_idle_pct
     finally:
         if applied:
-            rrc = subprocess.run(list(spec.restore_cmd), check=False).returncode
+            rrc = run_cmd(restore_cmd)
             if rrc != 0:
-                notes = (notes + "; " if notes else "") + f"restore failed (exit={rrc}): {' '.join(spec.restore_cmd)}"
+                notes = (notes + "; " if notes else "") + f"restore failed (exit={rrc}): {' '.join(restore_cmd)}"
             elif settle_s > 0:
                 time.sleep(min(settle_s, 1.0))
 

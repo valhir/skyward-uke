@@ -6,8 +6,9 @@ Collects: cpuidle residency (with optional delta window), CPU freqs, DDR/LLCC
 freqs and slices, ICC/BCM & RPMh sleep stats, GPU freq & IFPC, refresh rate,
 Wi-Fi power-save status, CABC, battery V/I/P/temp, thermal zones, brightness.
 
-SAFETY: Every remote shell command is validated against a read-only allowlist.
-No writes, no `echo >`, no `settings put`, no `setprop`, no `svc`, no `wm`.
+SAFETY: Every remote shell command is validated against a read-only denylist
+rejecting writes, output redirections (except /dev/null), settings/property
+mutations, service toggles, and mutating utilities.
 """
 from __future__ import annotations
 
@@ -21,15 +22,17 @@ import sys
 import time
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-# Explicit forbidden substrings to guarantee read-only execution.
+# Explicit denylist patterns rejecting mutations and unsafe shell primitives.
 _FORBIDDEN_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:^|\s)[12]?>>?\s*/(?!dev/null(?:\s|\"|'|;|\)|\||$))"),   # output redirection to paths (except /dev/null)
     re.compile(r"\bsettings\s+(?:put|delete|reset)\b"),
     re.compile(r"\bsetprop\b"),
+    re.compile(r"\bsetenforce\b"),
+    re.compile(r"\bsysctl\s+-w\b"),
     re.compile(r"\bsvc\s+\S+\s+(?:enable|disable)\b"),
     re.compile(r"\bwm\s+(?:size|density|set|reset)\b"),
     re.compile(r"\biw\s+dev\s+\S+\s+set\b"),
-    re.compile(r"\b(?:rm|mv|cp|chmod|chown|mount|umount|reboot|stop|start|am|pm)\b"),
+    re.compile(r"\b(?:rm|mv|cp|dd|chmod|chown|mount|umount|reboot|stop|start|am|pm|su)\b"),
     re.compile(r"\btee\b"),
 )
 
@@ -236,11 +239,11 @@ def parse_android_battery(text: str) -> Dict[str, Optional[float]]:
 AdbRunner = Callable[[str], str]
 
 
-def make_adb_runner(serial: Optional[str] = None, timeout_s: float = 15.0) -> AdbRunner:
+def make_adb_runner(device: Optional[str] = None, timeout_s: float = 15.0) -> AdbRunner:
     """Create a read-only `adb shell` runner."""
     base = ["adb"]
-    if serial:
-        base += ["-s", serial]
+    if device:
+        base += ["-s", device]
 
     def run(shell_cmd: str) -> str:
         assert_readonly_command(shell_cmd)
@@ -316,7 +319,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="android_baseline.py",
         description="Read-only Android M1 power baseline collector (adb shell).",
     )
-    parser.add_argument("-s", "--serial", help="adb device serial.")
+    parser.add_argument("-s", "--device", help="adb target device selector.")
     parser.add_argument("--window", type=float, default=10.0, help="cpuidle delta window in seconds (default: 10).")
     parser.add_argument("--output", help="Write full JSON output to file.")
     parser.add_argument("--markdown", action="store_true", help="Print Markdown summary table.")
@@ -329,7 +332,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"# [{name}]\nadb shell '{cmd}'\n")
         return 0
 
-    runner = make_adb_runner(serial=args.serial)
+    runner = make_adb_runner(device=args.device)
     data = collect_android_baseline(runner, window_s=args.window)
     if args.output:
         Path(args.output).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
