@@ -40,6 +40,7 @@ extern const uint8_t verified_root_key[];
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <IOKit/IOLib.h>
+#include <MuyuConfig.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -1050,8 +1051,12 @@ static bool hostBringUp (const char **why)
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
       // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
-      uint32_t ahitMs = 0;
-      if (PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs))) hostAutoHibernateStart (ahitMs);
+      MuyuConfig::Source ahitSrc = MuyuConfig::Source::Default;
+      MuyuConfig::Options ahitOpts;
+      ahitOpts.adtPath = "/arm-io/ufs";
+      ahitOpts.outSource = &ahitSrc;
+      const uint32_t ahitMs = MuyuConfig::get("native-ufs-ahit", uint32_t(0), ahitOpts);
+      if (ahitSrc != MuyuConfig::Source::Default) hostAutoHibernateStart (ahitMs);
 #endif
       return true;
     }
@@ -1087,8 +1092,10 @@ static unsigned storeMode (void)
 {
   static int cached = -1;
   if (cached < 0) {
-    uint32_t value = 0;
-    if (!PE_parse_boot_argn ("data-persist", &value, sizeof (value)) || value > 2) value = 0;
+    MuyuConfig::Options opts;
+    opts.adtPath = "/arm-io/ufs";
+    uint32_t value = MuyuConfig::get ("data-persist", uint32_t(0), opts);
+    if (value > 2) value = 0;
 #if !NATIVE_UFS_DATA_WRITES
     if (value == 2) value = 0;
 #endif
@@ -2565,9 +2572,11 @@ static int nvramPanicHaltRestart (unsigned int type)
 
 static void nvramLogThread (void *, wait_result_t)
 {
-  uint64_t pstoreBase = 0, pstoreBytes = 0x100000;
-  if (!PE_parse_boot_argn ("pstore-console", &pstoreBase, sizeof (pstoreBase)) || !pstoreBase) return;
-  (void) PE_parse_boot_argn ("pstore-console-size", &pstoreBytes, sizeof (pstoreBytes));
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/ufs";
+  const uint64_t pstoreBase = MuyuConfig::get ("pstore-console", uint64_t(0), opts);
+  if (!pstoreBase) return;
+  const uint64_t pstoreBytes = MuyuConfig::get ("pstore-console-size", uint64_t(0x100000), opts);
   if ((pstoreBase & 4095ULL) || pstoreBytes < 0x10000ULL || pstoreBytes > 0x400000ULL || (pstoreBytes & 4095ULL)) return;
   const uint64_t totalBlocks = pstoreBytes / 4096ULL;
   if (!gAllowedLog.fits (totalBlocks) || !ufsRangeFitsRead10 (gAllowedLog.first, totalBlocks)) {
@@ -2792,12 +2801,13 @@ extern "C" void native_ufs_power_veto (const char *who)
 
 bool NativeUfs::start (IOService *provider)
 {
-  unsigned rootMode = 0;
-  PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
-  if (!PE_parse_boot_argn ("native-ufs-suspend", &gPowerArg, sizeof (gPowerArg)) || gPowerArg != 1) gPowerArg = 0;
-  if (!PE_parse_boot_argn ("native-ufs-gdsc-sleep", &gGdscSleepArg, sizeof (gGdscSleepArg)) || gGdscSleepArg != 1) gGdscSleepArg = 0;
-  if (!PE_parse_boot_argn ("native-ufs-suspend-cancel", &gCancelArg, sizeof (gCancelArg)) || gCancelArg != 1) gCancelArg = 0;
-  if (!PE_parse_boot_argn ("native-ufs-suspend-abort-test", &gAbortTest, sizeof (gAbortTest))) gAbortTest = 0;
+  MuyuConfig::Options ufsOpts;
+  ufsOpts.adtPath = "/arm-io/ufs";
+  const unsigned rootMode = MuyuConfig::get ("native-ufs-root", uint32_t(0), ufsOpts);
+  gPowerArg = MuyuConfig::get ("native-ufs-suspend", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gGdscSleepArg = MuyuConfig::get ("native-ufs-gdsc-sleep", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gCancelArg = MuyuConfig::get ("native-ufs-suspend-cancel", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gAbortTest = MuyuConfig::get ("native-ufs-suspend-abort-test", uint32_t(0), ufsOpts);
   if (!gPowerArg) gPowerJoin = -1;
   IOLog ("NativeUfs: start on %s root=%u root-part=%s\n", provider ? provider->getName () : "?", rootMode, kRootName);
   // Default: match for observability only, never touch the controller. Hardware work runs once,
@@ -2822,15 +2832,14 @@ bool NativeUfs::start (IOService *provider)
   }
   // Select the worker count independently of the optional performance tuning.
   {
-    uint32_t fast = 0, perf = 0, workers = kSlots - 1, bounceKiB = 0, maxioKiB = 0, direct = 1;
-    PE_parse_boot_argn ("native-ufs-fast", &fast, sizeof (fast));
-    fast = fast == 1;
+    const uint32_t fast = MuyuConfig::get ("native-ufs-fast", uint32_t(0), ufsOpts) == 1 ? 1u : 0u;
+    uint32_t workers = kSlots - 1, bounceKiB = 0, maxioKiB = 0;
     if (fast) { workers = kSlots - 1; bounceKiB = 1024; maxioKiB = 1024; }
-    PE_parse_boot_argn ("native-ufs-perf", &perf, sizeof (perf));
-    PE_parse_boot_argn ("native-ufs-async", &workers, sizeof (workers));
-    PE_parse_boot_argn ("native-ufs-bounce", &bounceKiB, sizeof (bounceKiB));
-    PE_parse_boot_argn ("native-ufs-maxio", &maxioKiB, sizeof (maxioKiB));
-    PE_parse_boot_argn ("native-ufs-direct", &direct, sizeof (direct));
+    const uint32_t perf = MuyuConfig::get ("native-ufs-perf", uint32_t(0), ufsOpts);
+    workers = MuyuConfig::get ("native-ufs-async", workers, ufsOpts);
+    bounceKiB = MuyuConfig::get ("native-ufs-bounce", bounceKiB, ufsOpts);
+    maxioKiB = MuyuConfig::get ("native-ufs-maxio", maxioKiB, ufsOpts);
+    const uint32_t direct = MuyuConfig::get ("native-ufs-direct", uint32_t(1), ufsOpts);
 #if !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
     gDirect = direct == 1;
 #endif
@@ -2850,16 +2859,15 @@ bool NativeUfs::start (IOService *provider)
     IOLog ("NativeUfs: read path: async %u of %u workers, bounce %u KiB, maxio %u KiB, direct %u, perf %u\n",
            gReadWorkers, workers, gBounceBytes >> 10, gMaxIoBytes >> 10, gDirect ? 1 : 0, gPerf ? 1 : 0);
   }
-  unsigned iolog = 0;
-  if ((PE_parse_boot_argn ("native-ufs-iolog", &iolog, sizeof (iolog)) && iolog) || (gPerf && (iolog = 120))) {
+  unsigned iolog = MuyuConfig::get ("native-ufs-iolog", uint32_t(0), ufsOpts);
+  if (iolog || (gPerf && (iolog = 120))) {
     if (iolog > 600) iolog = 600;
     thread_t thread = nullptr;
     if (kernel_thread_start (ioLogThread, reinterpret_cast<void *> (static_cast<uintptr_t> (iolog)), &thread) == KERN_SUCCESS) {
       thread_deallocate (thread);
     }
   }
-  unsigned diagnostic = 0;
-  PE_parse_boot_argn ("native-ufs-diagnostics", &diagnostic, sizeof (diagnostic));
+  const unsigned diagnostic = MuyuConfig::get ("native-ufs-diagnostics", uint32_t(0), ufsOpts);
   gRootDiagnosticEnabled = diagnostic == 1;
   const bool started = startRoot (provider);
   if (gPowerJoin == 0) gPowerJoin = -1;
@@ -2989,8 +2997,9 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   if (gPowerArg) joinPower ();   // UniXNU-piano: native-ufs-suspend=1, once the windows are prepared
 #if NATIVE_UFS_DATA_WRITES
-  unsigned nvramLog = 0;
-  if (PE_parse_boot_argn ("piano-nvram-log", &nvramLog, sizeof (nvramLog)) && nvramLog == 1 &&
+  MuyuConfig::Options logOpts;
+  logOpts.adtPath = "/arm-io/ufs";
+  if (MuyuConfig::get ("piano-nvram-log", uint32_t(0), logOpts) == 1 &&
       gAllowedLog.first) {
     thread_t logThread = nullptr;
     if (kernel_thread_start (nvramLogThread, nullptr, &logThread) == KERN_SUCCESS) {
