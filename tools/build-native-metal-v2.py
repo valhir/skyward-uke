@@ -57,6 +57,100 @@ PAC_REDEFINE_SYMS = (
 TARGET_TRIPLE = 'arm64e-apple-macos14.0'
 MIN_MACOS = '14.0'
 CODESIGN_PAGESIZES = (4096, 16384)
+OPT_LEVELS = ('o2', 'o3')
+LTO_MODES = ('none', 'thin')
+ALLOCATORS = ('system', 'mimalloc')
+
+
+def validate_build_options(opt_level: str, lto: str, allocator: str) -> None:
+    if opt_level not in OPT_LEVELS:
+        raise ValueError(f'Unsupported opt level: {opt_level!r} (expected one of {OPT_LEVELS})')
+    if lto not in LTO_MODES:
+        raise ValueError(f'Unsupported LTO mode: {lto!r} (expected one of {LTO_MODES})')
+    if allocator not in ALLOCATORS:
+        raise ValueError(f'Unsupported allocator: {allocator!r} (expected one of {ALLOCATORS})')
+    if allocator == 'mimalloc':
+        raise SystemExit(
+            'Allocator "mimalloc" is not cached or pinned offline in this repository '
+            '(no unpinned network downloads allowed). '
+            'See docs/WAVE3-NATIVEMETAL-LTO.md for evaluation, pin requirements, '
+            'and WindowServer arm64e malloc-interposition caveats.'
+        )
+
+
+def build_compile_flags(
+    sdk: Path,
+    *,
+    opt_level: str = 'o2',
+    lto: str = 'none',
+) -> tuple[list[str], list[str]]:
+    """Return (common_cc, common_cxx) flags.
+
+    RustPacBoundary.c uses common_cc and intentionally stays at -O2 without -flto=thin
+    so its naked-asm _nmb_pac_call_xN trampolines and renamed nmb_pac_* symbols remain
+    in a plain Mach-O object file for rust-pac-rewrite.py.
+    """
+    if opt_level not in OPT_LEVELS:
+        raise ValueError(f'Unsupported opt level: {opt_level!r} (expected one of {OPT_LEVELS})')
+    if lto not in LTO_MODES:
+        raise ValueError(f'Unsupported LTO mode: {lto!r} (expected one of {LTO_MODES})')
+    opt_flag = '-O2' if opt_level == 'o2' else '-O3'
+    lto_flags = ['-flto=thin'] if lto == 'thin' else []
+    common_cc = [
+        'xcrun', 'clang', '-target', TARGET_TRIPLE, '-isysroot', str(sdk),
+        f'-mmacosx-version-min={MIN_MACOS}', '-O2', '-DNDEBUG', '-Wall', '-Wextra',
+    ]
+    common_cxx = [
+        'xcrun', 'clang++', '-std=c++20', '-target', TARGET_TRIPLE, '-isysroot', str(sdk),
+        f'-mmacosx-version-min={MIN_MACOS}', opt_flag, '-DNDEBUG', *lto_flags, '-Wall', '-Wextra',
+        '-Wno-missing-field-initializers',
+    ]
+    return common_cc, common_cxx
+
+
+def build_link_flags(
+    sdk: Path,
+    map_path: Path,
+    objs: list[str],
+    pac_a: Path,
+    mesa_lib_paths: list[str],
+    linked_bin: Path,
+    *,
+    opt_level: str = 'o2',
+    lto: str = 'none',
+    allocator: str = 'system',
+    lto_cache_dir: Path | None = None,
+) -> list[str]:
+    """Return clang++ -bundle linker invocation preserving PAC and dead-strip flags."""
+    validate_build_options(opt_level, lto, allocator)
+    opt_flag = '-O2' if opt_level == 'o2' else '-O3'
+    lto_link_flags: list[str] = []
+    if lto == 'thin':
+        lto_link_flags.extend([opt_flag, '-flto=thin'])
+        if lto_cache_dir is not None:
+            lto_link_flags.append(f'-Wl,-cache_path_lto,{lto_cache_dir}')
+    return [
+        'xcrun', 'clang++', '-bundle',
+        '-target', TARGET_TRIPLE,
+        '-isysroot', str(sdk),
+        f'-mmacosx-version-min={MIN_MACOS}',
+        *lto_link_flags,
+        f'-F{sdk / "System/Library/PrivateFrameworks"}',
+        '-Wl,-dead_strip',
+        '-Wl,-fixup_chains',
+        '-Wl,-map,' + str(map_path),
+        *objs,
+        str(pac_a),
+        *mesa_lib_paths,
+        '-lz',
+        '-framework', 'Foundation',
+        '-framework', 'Metal',
+        '-framework', 'IOSurface',
+        '-framework', 'IOKit',
+        '-framework', 'OSLog',
+        '-framework', 'IOGPU',
+        '-o', str(linked_bin),
+    ]
 
 
 def run(cmd: list[str], env: dict[str, str] | None = None, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -195,9 +289,13 @@ def build_bundle(
     pac_rewrite: Path,
     venv_bin: Path | None,
     codesign_pagesize: int = 4096,
+    opt_level: str = 'o2',
+    lto: str = 'none',
+    allocator: str = 'system',
 ) -> Path:
     if codesign_pagesize not in CODESIGN_PAGESIZES:
         raise ValueError(f'Unsupported codesign pagesize: {codesign_pagesize}')
+    validate_build_options(opt_level, lto, allocator)
     src = src.resolve()
     mesa_src = mesa_src.resolve()
     out_dir = out_dir.resolve()
@@ -210,6 +308,7 @@ def build_bundle(
     if not llvm_objcopy:
         raise SystemExit('Missing llvm-objcopy (expected at /opt/homebrew/opt/llvm/bin/llvm-objcopy)')
 
+    print(f'Build config: opt-level={opt_level}, lto={lto}, allocator={allocator}', flush=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     mesa_build = work_dir / 'mesa-arm64e'
     build_target_mesa(mesa_src, mesa_build, sdk, venv_bin)
@@ -218,15 +317,7 @@ def build_bundle(
     obj_dir = work_dir / 'objs'
     obj_dir.mkdir(parents=True, exist_ok=True)
 
-    common_cc = [
-        'xcrun', 'clang', '-target', TARGET_TRIPLE, '-isysroot', str(sdk),
-        f'-mmacosx-version-min={MIN_MACOS}', '-O2', '-DNDEBUG', '-Wall', '-Wextra',
-    ]
-    common_cxx = [
-        'xcrun', 'clang++', '-std=c++20', '-target', TARGET_TRIPLE, '-isysroot', str(sdk),
-        f'-mmacosx-version-min={MIN_MACOS}', '-O2', '-DNDEBUG', '-Wall', '-Wextra',
-        '-Wno-missing-field-initializers',
-    ]
+    common_cc, common_cxx = build_compile_flags(sdk, opt_level=opt_level, lto=lto)
 
     pm4_dir = src / 'cpp/pm4-a740'
     air_dir = src / 'cpp/air-to-nir'
@@ -288,28 +379,23 @@ def build_bundle(
     linked_bin = work_dir / 'NativeAdrenoMetalV2.unrewritten'
     map_path = work_dir / 'NativeAdrenoMetalV2.map'
     mesa_lib_paths = [str(mesa_build / lib) for lib in MESA_LIBS]
+    lto_cache_dir: Path | None = None
+    if lto == 'thin':
+        lto_cache_dir = work_dir / 'lto-cache'
+        lto_cache_dir.mkdir(parents=True, exist_ok=True)
     run(
-        [
-            'xcrun', 'clang++', '-bundle',
-            '-target', TARGET_TRIPLE,
-            '-isysroot', str(sdk),
-            f'-mmacosx-version-min={MIN_MACOS}',
-            f'-F{sdk / "System/Library/PrivateFrameworks"}',
-            '-Wl,-dead_strip',
-            '-Wl,-fixup_chains',
-            '-Wl,-map,' + str(map_path),
-            *objs,
-            str(pac_a),
-            *mesa_lib_paths,
-            '-lz',
-            '-framework', 'Foundation',
-            '-framework', 'Metal',
-            '-framework', 'IOSurface',
-            '-framework', 'IOKit',
-            '-framework', 'OSLog',
-            '-framework', 'IOGPU',
-            '-o', str(linked_bin),
-        ]
+        build_link_flags(
+            sdk,
+            map_path,
+            objs,
+            pac_a,
+            mesa_lib_paths,
+            linked_bin,
+            opt_level=opt_level,
+            lto=lto,
+            allocator=allocator,
+            lto_cache_dir=lto_cache_dir,
+        )
     )
 
     bundle_dir = out_dir / 'NativeAdrenoMetalV2.bundle'
@@ -348,11 +434,18 @@ def main() -> int:
     ap.add_argument('--venv-bin', type=Path, default=None, help='Optional python venv bin dir for Meson Mako/PyYAML')
     ap.add_argument('--codesign-pagesize', type=int, choices=CODESIGN_PAGESIZES, default=4096,
                     help='codesign --pagesize value (default: 4096)')
+    ap.add_argument('--opt-level', choices=OPT_LEVELS, default='o2',
+                    help='C++/ObjC++ optimization level (default: o2; o3 is opt-in pending CP3 A/B)')
+    ap.add_argument('--lto', choices=LTO_MODES, default='none',
+                    help='NativeMetal C++/ObjC++ LTO mode (default: none; thin is opt-in pending CP3 A/B)')
+    ap.add_argument('--allocator', choices=ALLOCATORS, default='system',
+                    help='Allocator selection (default: system; mimalloc is not cached offline, see docs/WAVE3-NATIVEMETAL-LTO.md)')
     args = ap.parse_args()
     work_dir = args.work_dir or (args.out.resolve().parent / 'nmv2-work')
     build_bundle(
         args.src, args.mesa_src, args.out, work_dir, args.sdk, args.pac_rewrite,
         args.venv_bin, codesign_pagesize=args.codesign_pagesize,
+        opt_level=args.opt_level, lto=args.lto, allocator=args.allocator,
     )
     return 0
 
