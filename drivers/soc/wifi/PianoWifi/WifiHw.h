@@ -492,6 +492,8 @@ constexpr uint32_t kDmaWindowBytesL5 = 128u << 20;
 // SM8635 cnss_pci_iommu_group0 (live-fdt.dts qcom,iommu-dma-addr-pool = <0x98000000 0x18000000>; 0x00000000..0x97ffffff reserved).
 constexpr uint32_t kIovaWindowBase = 0x98000000u;
 constexpr uint32_t kIovaDdrRangeBytes = 0x18010000u;   // DT qcom,iommu-geometry; end == 0xb0010000 (amss20 0x1857bfc check)
+// Single 4 KiB Device-nGnRnE doorbell page matching DT qcom,iommu-dma-addr-pool end + qcom,iommu-msi-size (0x1000).
+constexpr uint32_t kIovaMsiDoorbellBase = 0xb0000000u;
 constexpr uint32_t kIovaBlockBytes = 2u << 20;
 
 // ================================================== level 6: the copy engine, the host transport and the firmware's messages

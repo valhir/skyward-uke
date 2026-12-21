@@ -5,7 +5,9 @@
 #include "WifiDp.h"
 #include "WifiHtt.h"
 #include "WifiPbl.h"
+#include "WifiSmmuWindow.h"
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <utility>
@@ -431,6 +433,202 @@ static void testHttBuildSrngSetupMsiBytes()
   // Zero msiBus suppresses W8..W10 even when stock56Msi=true.
   CHECK(httBuildSrngSetup(msg, sizeof msg, err, true, true, 0ull, kDataBase) == kHttSrngSetupWords56 * 4u);
   CHECK(getLe32(msg + 32) == 0u && getLe32(msg + 36) == 0u && getLe32(msg + 40) == 0u);
+
+  // Mode 2 (MBI): dataBase = 800 (0x320) encodes exact GICD_SETSPI_NSR INTID 800 + vec.
+  const uint64_t kMbiBus = uint64_t(kIovaMsiDoorbellBase) + kGicdSetSpiNsrOffset;
+  CHECK(httBuildSrngSetup(msg, sizeof msg, err, true, true, kMbiBus, kMsiMbiIntidBase) == kHttSrngSetupWords56 * 4u);
+  CHECK(getLe32(msg + 32) == uint32_t(kMbiBus & 0xffffffffu));
+  CHECK(getLe32(msg + 36) == 0u);
+  CHECK(getLe32(msg + 40) == (kMsiMbiIntidBase + kHttMsiVecErrDst));
+  CHECK(httBuildSrngSetup(msg, sizeof msg, mon, true, true, kMbiBus, kMsiMbiIntidBase) == kHttSrngSetupWords56 * 4u);
+  CHECK(getLe32(msg + 40) == (kMsiMbiIntidBase + kHttMsiVecMonStatus));
+}
+
+static void testMsiModesAndMbis()
+{
+  // SM8635 DT constants: int_global_int = SPI 140 (INTID 172), pcie0_msi = 0x17110040 SPI 768..799 (INTID 800..831).
+  CHECK(kDwMsiSpi140 == 140u && kDwMsiIntid140 == 172u);
+  CHECK(kGicdBase == 0x17100000ull && kGicdTyperOffset == 0x04u && kGicdTyperMbis == (1u << 16));
+  CHECK(kGicdSetSpiNsrPage == 0x17110000ull && kGicdSetSpiNsrOffset == 0x40u && kGicdSetSpiNsr == 0x17110040ull);
+  CHECK(kMsiMbiSpiBase == 768u && kMsiMbiIntidBase == 800u && kMsiMbiVecCount == 32u);
+  CHECK(kIovaMsiDoorbellBase == 0xb0000000u);
+
+  // GICD_TYPER.MBIS bit 16 check.
+  CHECK(!gicdTyperHasMbis(0u));
+  CHECK(!gicdTyperHasMbis(0x0000ffffu));
+  CHECK(!gicdTyperHasMbis(0xfffeffffu));
+  CHECK(gicdTyperHasMbis(1u << 16));
+  CHECK(gicdTyperHasMbis(0x0379001fu));
+
+  // Mode 0: legacy SPI 141 / INTID 173, level-high, RAM sink page bus.
+  const WifiMsiModeConfig m0 = resolveMsiModeConfig(0u, 0x4d40u, false, true, false, kIovaMsiDoorbellBase);
+  CHECK(m0.mode == 0u && m0.spi == 141u && m0.intid == 173u && m0.dataBase == 0x4d40u);
+  CHECK(m0.targetBus == 0u && !m0.edge && !m0.useMbi && !m0.failClosed);
+
+  // Mode 1: SM8635 int_global_int SPI 140 / INTID 172, level-high, RAM sink page bus.
+  const WifiMsiModeConfig m1 = resolveMsiModeConfig(1u, 0x4d40u, false, true, false, kIovaMsiDoorbellBase);
+  CHECK(m1.mode == 1u && m1.spi == 140u && m1.intid == 172u && m1.dataBase == 0x4d40u);
+  CHECK(m1.targetBus == 0u && !m1.edge && !m1.useMbi && !m1.failClosed);
+
+  // Mode 2 with MBIS=0: must fail closed!
+  const WifiMsiModeConfig m2NoMbis = resolveMsiModeConfig(2u, 0x4d40u, false, true, true, kIovaMsiDoorbellBase);
+  CHECK(m2NoMbis.failClosed && !m2NoMbis.useMbi && m2NoMbis.reason != nullptr);
+  CHECK(m2NoMbis.mode == 0u && m2NoMbis.targetBus == 0u);
+
+  // Mode 2 with iova=1 and unmapped SMMU Device-nGnRnE page: must fail closed!
+  const WifiMsiModeConfig m2NoSmmu = resolveMsiModeConfig(2u, 0x4d40u, true, true, false, kIovaMsiDoorbellBase);
+  CHECK(m2NoSmmu.failClosed && !m2NoSmmu.useMbi && m2NoSmmu.reason != nullptr);
+
+  // Mode 2 with MBIS=1 and iova=1 + mapped page: uses IOVA doorbell 0xb0000040, edge-rising INTID 800..831.
+  const WifiMsiModeConfig m2Iova = resolveMsiModeConfig(2u, 0x4d40u, true, true, true, kIovaMsiDoorbellBase);
+  CHECK(!m2Iova.failClosed && m2Iova.useMbi && m2Iova.edge && m2Iova.mode == 2u);
+  CHECK(m2Iova.spi == 768u && m2Iova.intid == 800u && m2Iova.dataBase == 800u);
+  CHECK(m2Iova.targetBus == 0xb0000040ull);
+
+  // Mode 2 with MBIS=1 and iova=0 (bypass): uses physical GICD_SETSPI_NSR 0x17110040 directly.
+  const WifiMsiModeConfig m2Bypass = resolveMsiModeConfig(2u, 0x4d40u, true, false, false, kIovaMsiDoorbellBase);
+  CHECK(!m2Bypass.failClosed && m2Bypass.useMbi && m2Bypass.edge && m2Bypass.targetBus == 0x17110040ull);
+  CHECK(m2Bypass.dataBase == 800u);
+
+  // GICD_SETSPI_NSR INTID encoding matches msiEncodeData(800, vec) for all 32 vectors.
+  for (uint32_t vec = 0; vec < 32u; ++vec) {
+    CHECK(mbiIntidForVector(vec) == 800u + vec);
+    CHECK(msiEncodeData(kMsiMbiIntidBase, vec) == 800u + vec);
+  }
+  CHECK(mbiIntidForVector(32u) == 800u);
+
+  // Active vector mask contains MHI, CE1/2/7, TX_COMP, REO, REO_STATUS, REL3/REO_EXC; full23 adds TX_COMP5 + REO5..8.
+  const uint32_t baseMask = mbiActiveVecMask(false);
+  const uint32_t fullMask = mbiActiveVecMask(true);
+  CHECK((baseMask & (1u << 1u)) != 0u && (baseMask & (1u << 2u)) != 0u);
+  CHECK((baseMask & (1u << (kMsiVecCeBase + 1u))) != 0u);
+  CHECK((baseMask & (1u << (kMsiVecCeBase + 2u))) != 0u);
+  CHECK((baseMask & (1u << (kMsiVecCeBase + 7u))) != 0u);
+  CHECK((baseMask & (1u << kMsiVecTxComp0)) != 0u && (baseMask & (1u << kMsiVecTxComp2)) != 0u);
+  CHECK((baseMask & (1u << kMsiVecTxComp4)) != 0u && (baseMask & (1u << kMsiVecTxComp5)) == 0u);
+  CHECK((baseMask & (1u << kMsiVecReoStatus)) != 0u && (baseMask & (1u << kMsiVecRel3)) != 0u);
+  CHECK((fullMask & baseMask) == baseMask);
+  CHECK((fullMask & (1u << kMsiVecTxComp5)) != 0u);
+  for (uint32_t i = 0; i < 4u; ++i) {
+    CHECK((baseMask & (1u << (kMsiVecReoBase + i))) != 0u);
+    CHECK((baseMask & (1u << (kMsiVecReoBase + 4u + i))) == 0u);
+    CHECK((fullMask & (1u << (kMsiVecReoBase + 4u + i))) != 0u);
+  }
+
+  // Pure MBI ISR accounting and storm-fallback guard.
+  WifiMsiIrq st;
+  uint32_t run = 0;
+  CHECK(!mbiIrqRecord(st, 1u, run, 3u));
+  CHECK(!mbiIrqRecord(st, 0x13u, run, 3u));
+  CHECK(!mbiIrqRecord(st, 0x1cu, run, 3u));
+  CHECK(st.irqs == 3u && st.vectors == ((1u << 1u) | (1u << 0x13u) | (1u << 0x1cu)) && !st.stormFallback);
+  CHECK(mbiIrqRecord(st, 2u, run, 3u));
+  CHECK(st.stormFallback && st.irqs == 4u && (st.vectors & (1u << 2u)) != 0u);
+}
+
+static void testSmmuMbiDevicePageMapping()
+{
+  CHECK(iova::kTablePages == 2u && iova::kTablePagesWithMsi == 3u);
+  CHECK(iova::kTableBytes == 8192u && iova::kTableBytesWithMsi == 12288u);
+  // MAIR0 byte 1 must be 0x00 (Device-nGnRnE) while byte 0 remains 0xff (Normal WB-RWA).
+  CHECK(((iova::kMair0Wb >> 8) & 0xffu) == 0x00u && (iova::kMair0Wb & 0xffu) == 0xffu);
+
+  std::vector<uint64_t> table(iova::kTablePagesWithMsi * 512u, 0ull);
+  const uint64_t tablePa = 0x8c0100000ull;
+  const uint64_t l3Pa = tablePa + 2ull * kWifiIommuGranule;
+  const uint64_t arenaPa = 0x8c2000000ull;
+  iova::Window w;
+  CHECK(iova::buildWindow(w, table.data(), table.data() + 512, tablePa, arenaPa, 128u << 20, kIovaWindowBase));
+  CHECK(iova::mapDevicePage4k(w, table.data() + 1024, l3Pa, kIovaMsiDoorbellBase, kGicdSetSpiNsrPage));
+
+  // Verify L2 table descriptor at 0xb0000000 and L3 Device-nGnRnE page descriptor at offset 0.
+  const uint32_t l2Idx = (kIovaMsiDoorbellBase >> 21) & 511u;
+  const uint32_t l3Idx = (kIovaMsiDoorbellBase >> 12) & 511u;
+  CHECK(l2Idx == 384u && l3Idx == 0u);
+  CHECK(table[512 + l2Idx] == iova::tableDesc(l3Pa));
+  const uint64_t leaf = table[1024 + l3Idx];
+  CHECK(leaf == iova::devicePageDesc(kGicdSetSpiNsrPage));
+  CHECK((leaf & 3ull) == iova::kDescPage);
+  CHECK((leaf & iova::kOutMask) == kGicdSetSpiNsrPage);
+  CHECK(((leaf >> 2) & 7ull) == 1ull);       // MAIR0 AttrIndx = 1 (Device-nGnRnE)
+  CHECK((leaf & iova::kShOsh) == iova::kShOsh);
+  CHECK((leaf & iova::kAf) != 0ull && (leaf & iova::kXn) != 0ull && (leaf & iova::kPxn) != 0ull);
+
+  // Translation: MSI doorbell page maps to 0x17110000 (+0x40 -> 0x17110040), adjacent 4K page stays unmapped, DMA blocks intact.
+  CHECK(iova::translate(w, kIovaMsiDoorbellBase) == kGicdSetSpiNsrPage);
+  CHECK(iova::translate(w, kIovaMsiDoorbellBase + kGicdSetSpiNsrOffset) == kGicdSetSpiNsr);
+  CHECK(iova::translate(w, kIovaMsiDoorbellBase + 0x1000u) == 0u);
+  CHECK(iova::translate(w, kIovaWindowBase + 0x1234u) == arenaPa + 0x1234u);
+  CHECK(iova::translate(w, kIovaWindowBase + (128u << 20) - 0x1000u) == arenaPa + (128u << 20) - 0x1000u);
+
+  // Rejections: DMA window collision, wrong 1 GiB slot, unaligned IOVA/PA/L3PA, null L3.
+  iova::Window w2;
+  std::vector<uint64_t> table2(iova::kTablePagesWithMsi * 512u, 0ull);
+  CHECK(iova::buildWindow(w2, table2.data(), table2.data() + 512, tablePa, arenaPa, 128u << 20, kIovaWindowBase));
+  CHECK(!iova::mapDevicePage4k(w2, nullptr, l3Pa, kIovaMsiDoorbellBase, kGicdSetSpiNsrPage));
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa + 1, kIovaMsiDoorbellBase, kGicdSetSpiNsrPage));
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaMsiDoorbellBase + 0x40, kGicdSetSpiNsrPage));
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaMsiDoorbellBase, kGicdSetSpiNsr));
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaWindowBase, kGicdSetSpiNsrPage));   // collides with DMA block 0
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, 0x20000000u, kGicdSetSpiNsrPage));       // wrong L1 slot
+  CHECK(!iova::mapDevicePage4k(w2, table2.data() + 1024, l3Pa, kIovaMsiDoorbellBase, 0ull));
+}
+
+static void testIrqDiagFormatting()
+{
+  WifiMsiDiagSnapshot s;
+  s.msiMode = 1u;
+  s.requestedMode = 1u;
+  s.spi = 140u;
+  s.intid = 172u;
+  s.attached = 1u;
+  s.irqs = 42u;
+  s.vectors = 0x18080006u;
+  s.dbiValid = true;
+  s.dbiAddrLo = 0x98004000u;
+  s.dbiAddrHi = 0u;
+  s.dbiEnable0 = 0xffffffffu;
+  s.dbiMask0 = 0u;
+  s.dbiStatus0 = 0x00000002u;
+  s.sinkValid = true;
+  s.sinkWords[0] = 0xa5a5a5a5u;
+  s.sinkWords[1] = 0xa5a5a5a5u;
+  s.sinkWords[2] = 0xa5a5a5a5u;
+  s.sinkWords[3] = 0xa5a5a5a5u;
+  s.msiSinkBus = 0x98004000ull;
+  s.epValid = true;
+  s.epCommand = 0x00100406u;   // BM=1, INTx_DIS=1
+  s.msiCap = 0x50u;
+  s.msiCtl = 0x00b1u;
+  s.msiAddrHi = 0u;
+  s.msiAddrLo = 0x98004000u;
+  s.msiData = 0x4d40u;
+  s.gicdValid = true;
+  s.gicdTyper = 0x0379001fu;   // MBIS=1
+  s.mbiAttachedMask = 0u;
+
+  char buf[512];
+  const size_t n = formatMsiIrqDiag(buf, sizeof buf, s);
+  CHECK(n > 0 && n < sizeof buf && n == std::strlen(buf));
+  CHECK(std::strstr(buf, "msi_mode=1(req=1) attached=1 spi=140 intid=172 irqs=42 vectors=0x18080006") != nullptr);
+  CHECK(std::strstr(buf, "dbi_820_830=0x98004000/0x00000000/0xffffffff/0x00000000/0x00000002") != nullptr);
+  CHECK(std::strstr(buf, "sink16=[a5a5a5a5 a5a5a5a5 a5a5a5a5 a5a5a5a5]") != nullptr);
+  CHECK(std::strstr(buf, "msi_bus=0x98004000") != nullptr);
+  CHECK(std::strstr(buf, "ep_cmd=0x00100406(bm=1,intx_dis=1) msi_cap=0x50 ctl=0x00b1 addr=0x00000000:98004000 data=0x4d40") != nullptr);
+  CHECK(std::strstr(buf, "gicd_typer=0x0379001f(mbis=1) mbi_mask=0x00000000") != nullptr);
+
+  // Unavailable/cached fallback formatting + truncation safety.
+  WifiMsiDiagSnapshot empty;
+  const size_t n2 = formatMsiIrqDiag(buf, sizeof buf, empty);
+  CHECK(n2 > 0 && std::strstr(buf, "dbi_820_830=unavailable") != nullptr);
+  CHECK(std::strstr(buf, "sink16=[unavailable]") != nullptr);
+  CHECK(std::strstr(buf, "(cached)") != nullptr);
+  CHECK(std::strstr(buf, "gicd_typer=unavailable") != nullptr);
+  char tiny[16];
+  CHECK(formatMsiIrqDiag(tiny, sizeof tiny, s) == sizeof tiny - 1);
+  CHECK(tiny[sizeof tiny - 1] == '\0');
+  CHECK(formatMsiIrqDiag(nullptr, 16, s) == 0);
+  CHECK(formatMsiIrqDiag(tiny, 0, s) == 0);
 }
 
 int main()
@@ -445,6 +643,9 @@ int main()
   testDpSrngMsiProgramming(false);
   testDpSrngMsiProgramming(true);
   testHttBuildSrngSetupMsiBytes();
+  testMsiModesAndMbis();
+  testSmmuMbiDevicePageMapping();
+  testIrqDiagFormatting();
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;
