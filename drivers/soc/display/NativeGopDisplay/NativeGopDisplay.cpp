@@ -640,6 +640,22 @@ private:
     // native-gop-display-vbl=2 (the default with damage copies, 2026-11-12): the tick also stops while the display is on and nothing
     // moves (GopCompose.h vblIdleStops); a submitted swap, a deferred completion and the power-on call swap_begin_gated anyway.
     bool fVblIdleStop, fVblIdle;
+    unsigned fVblMode = 0;
+    int32_t fVblIdleStopOverride = -1;     // -1: unset (fFlipMode || fVblIdleStop), 0: forced off, 1: forced on
+    uint32_t fVblZeroClientMode = 0;       // native-gop-display-vbl-zero-client (default 0)
+    goprefresh::VblZeroClientGate fVblClientGate{};
+    uint32_t fVblSourceLast = 0;
+    uint32_t fVblVsyncClientsLast = 0;
+    uint32_t fVblHwLiveLast = 0;
+    uint32_t fVblGraceLeftLast = 0;
+    uint64_t fVblSwFiresTotal = 0;
+    uint64_t fVblHwFiresTotal = 0;
+    uint64_t fVblIdleStopsTotal = 0;
+    uint64_t fVblDarkStopsTotal = 0;
+    bool fVblSysctlsRegistered = false;
+    static int vblIdleStopSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    static int vblZeroClientSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
+    static int vblStatsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *);
     uint64_t fIdleStops, fTickRuns, fReportNext, fReportStart;
     uint32_t fStatusLog;
     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
@@ -940,6 +956,62 @@ static int gpuFenceDeadlineSysctl(struct sysctl_oid *oid, void *arg, int, struct
     return 0;
 }
 
+namespace {
+struct sysctl_oid gVblIdleStopOid;
+struct sysctl_oid gVblZeroClientOid;
+struct sysctl_oid gVblStatsOid;
+}  // namespace
+
+int NativeGopDisplay::vblIdleStopSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+    auto *self = static_cast<NativeGopDisplay *>(arg);
+    const int32_t cur = __atomic_load_n(&self->fVblIdleStopOverride, __ATOMIC_ACQUIRE);
+    int value = goprefresh::resolveIdleStop(self->fFlipMode, self->fVblIdleStop, cur) ? 1 : 0;
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (value != 0 && value != 1)
+        return EINVAL;
+    __atomic_store_n(&self->fVblIdleStopOverride, value, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int NativeGopDisplay::vblZeroClientSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+    auto *self = static_cast<NativeGopDisplay *>(arg);
+    int value = __atomic_load_n(&self->fVblZeroClientMode, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (value != 0 && value != 1)
+        return EINVAL;
+    __atomic_store_n(&self->fVblZeroClientMode, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int NativeGopDisplay::vblStatsSysctl(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+    auto *self = static_cast<NativeGopDisplay *>(arg);
+    const auto source = static_cast<goprefresh::VblSource>(__atomic_load_n(&self->fVblSourceLast, __ATOMIC_ACQUIRE));
+    const int32_t overrideVal = __atomic_load_n(&self->fVblIdleStopOverride, __ATOMIC_ACQUIRE);
+    const uint32_t idleStopEff = goprefresh::resolveIdleStop(self->fFlipMode, self->fVblIdleStop, overrideVal) ? 1u : 0u;
+    const uint32_t zeroClient = __atomic_load_n(&self->fVblZeroClientMode, __ATOMIC_ACQUIRE) != 0 ? 1u : 0u;
+    const uint32_t hwLive = __atomic_load_n(&self->fVblHwLiveLast, __ATOMIC_ACQUIRE);
+    const uint32_t vsyncClients = __atomic_load_n(&self->fVblVsyncClientsLast, __ATOMIC_ACQUIRE);
+    const uint32_t graceLeft = __atomic_load_n(&self->fVblGraceLeftLast, __ATOMIC_ACQUIRE);
+    const uint64_t hwFires = __atomic_load_n(&self->fVblHwFiresTotal, __ATOMIC_ACQUIRE);
+    const uint64_t swFires = __atomic_load_n(&self->fVblSwFiresTotal, __ATOMIC_ACQUIRE);
+    const uint64_t idleStops = __atomic_load_n(&self->fVblIdleStopsTotal, __ATOMIC_ACQUIRE);
+    const uint64_t darkStops = __atomic_load_n(&self->fVblDarkStopsTotal, __ATOMIC_ACQUIRE);
+    char buf[256];
+    snprintf(buf, sizeof(buf),
+             "vbl_source=%s vbl_mode=%u vbl_idle_stop=%u zero_client=%u hw_live=%u vsync_clients=%u "
+             "vbl_fires=%llu vbl_hw_fires=%llu vbl_sw_fires=%llu vbl_idle_stops=%llu vbl_dark_stops=%llu grace_left=%u",
+             goprefresh::vblSourceName(source), self->fVblMode, idleStopEff, zeroClient, hwLive, vsyncClients,
+             hwFires + swFires, hwFires, swFires, idleStops, darkStops, graceLeft);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
 static IOPMPowerState gPowerStates[2] = {   // AppleParavirtDisplay's gPowerState
     {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -1193,8 +1265,14 @@ bool NativeGopDisplay::start(IOService *provider)
     fAuditState = 0x9e3779b9u;
     unsigned vbl = fDamageMode ? 2 : 1;
     PE_parse_boot_argn("native-gop-display-vbl", &vbl, sizeof(vbl));
+    fVblMode = vbl;
     fVblDarkStop = vbl != 0 && !fExternal;
     fVblIdleStop = vbl >= 2 && !fExternal;
+    fVblIdleStopOverride = -1;
+    unsigned vblZeroClient = 0;
+    PE_parse_boot_argn("native-gop-display-vbl-zero-client", &vblZeroClient, sizeof(vblZeroClient));
+    fVblZeroClientMode = (vblZeroClient != 0 && !fExternal) ? 1u : 0u;
+    fVblClientGate.reset();
     unsigned backlight = 2;
     PE_parse_boot_argn("erhai-backlight", &backlight, sizeof(backlight));
     fBacklightCallout = backlight >= 2 && !fExternal;
@@ -1441,6 +1519,36 @@ bool NativeGopDisplay::start(IOService *provider)
         sysctl_register_oid(&oid);
         GOPLOG("120 Hz GPU fence poll: machdep.native_gop_fence_deadline=0 (root writes 0/1)\n");
     }
+    if (!fExternal) {
+        auto initOid = [this](struct sysctl_oid &oid, const char *name, int kind, int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *),
+                              const char *fmt, const char *descr) {
+            bzero(&oid, sizeof(oid));
+            oid.oid_parent = &sysctl__machdep_children;
+            oid.oid_number = OID_AUTO;
+            oid.oid_kind = kind;
+            oid.oid_arg1 = this;
+            oid.oid_name = name;
+            oid.oid_handler = handler;
+            oid.oid_fmt = fmt;
+            oid.oid_descr = descr;
+            oid.oid_version = SYSCTL_OID_VERSION;
+            sysctl_register_oid(&oid);
+        };
+        initOid(gVblIdleStopOid, "native_gop_display_vbl_idle_stop",
+                static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+                vblIdleStopSysctl, "I", "NativeGopDisplay VBL idle-stop override (0 always-on, 1 stop when idle)");
+        initOid(gVblZeroClientOid, "native_gop_display_vbl_zero_client",
+                static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2),
+                vblZeroClientSysctl, "I", "NativeGopDisplay stop VBL after idle grace even if kVsyncClients stays linked (0/1)");
+        initOid(gVblStatsOid, "native_gop_display_vbl_stats",
+                static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2),
+                vblStatsSysctl, "A", "NativeGopDisplay VBL source, mode, client, and lifetime fire/stop counters");
+        fVblSysctlsRegistered = true;
+        GOPLOG("VBL idle policy: mode=%u idle_stop=%u (flip=%u) zero_client=%u; "
+               "sysctls machdep.native_gop_display_vbl_{idle_stop,zero_client,stats}\n",
+               fVblMode, goprefresh::resolveIdleStop(fFlipMode, fVblIdleStop, fVblIdleStopOverride) ? 1u : 0u,
+               fFlipMode ? 1u : 0u, fVblZeroClientMode);
+    }
     GOPLOG("started, display %ux%u at %u Hz, %ux%u mm, %s copies, thumbnail %s%u s (at most %u, 0: no limit)\n",
           display_width(), display_height(), fRefreshHz, fWidthMM, fHeightMM, fRefreshPolicy ? "with refresh" : "no refresh",
           fThumbPeriod ? "every " : "off: ", fThumbPeriod, fThumbLimit);
@@ -1450,6 +1558,12 @@ bool NativeGopDisplay::start(IOService *provider)
 void NativeGopDisplay::stop(IOService *provider)
 {
     GOPLOG("stop\n");
+    if (fVblSysctlsRegistered) {
+        sysctl_unregister_oid(&gVblStatsOid);
+        sysctl_unregister_oid(&gVblZeroClientOid);
+        sysctl_unregister_oid(&gVblIdleStopOid);
+        fVblSysctlsRegistered = false;
+    }
     if (__atomic_load_n(&fGpuFencePollMode, __ATOMIC_ACQUIRE) != gopfence::Unavailable) {
         sysctl_unregister_oid(&fGpuFencePollOid);
         __atomic_store_n(&fGpuFencePollMode, gopfence::Unavailable, __ATOMIC_RELEASE);
@@ -1607,6 +1721,9 @@ IOReturn NativeGopDisplay::stop_hardware_gated()
     if (fVsyncEvent) {
         dpuVsyncDisable();
         fPeriodTracker.reset();
+        fVblClientGate.reset();
+        __atomic_store_n(&fVblGraceLeftLast, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(goprefresh::VblSource::Stopped), __ATOMIC_RELEASE);
         __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
         fLastVsyncNotifyAbs = 0;
         if (fDpuVsyncRegistered) {
@@ -1679,6 +1796,7 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
     display->fTickRuns++;
+    __atomic_fetch_add(&display->fVblSwFiresTotal, 1ull, __ATOMIC_RELAXED);
     uint64_t now = mach_absolute_time(), late = 0;
     if (display->fVBLDue && now > display->fVBLDue)
         absolutetime_to_nanoseconds(now - display->fVBLDue, &late);
@@ -1728,7 +1846,12 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         return kIOReturnNotReady;
     fVBL->cancelTimeout();
     if (fDpuPanel && fPowerPublish.isPublishedOff()) {
+        if (!fVblStopped)
+            __atomic_fetch_add(&fVblDarkStopsTotal, 1ull, __ATOMIC_RELAXED);
         fVblStopped = true;
+        fVblClientGate.reset();
+        __atomic_store_n(&fVblGraceLeftLast, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(goprefresh::VblSource::Stopped), __ATOMIC_RELEASE);
         fVBLDue = 0;
         return kIOReturnSuccess;
     }
@@ -1922,27 +2045,43 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
-    const bool vsyncClients = !fExternal && vsyncClientsWanted();
-    const bool hasActivity = fFrames != frames ||
-                             at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr ||
-                             fWaitingSwap != nullptr || fPipe.refreshLeft != 0 ||
-                             __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) ||
-                             vsyncClients || timedHeld;
+    const bool rawVsyncClients = !fExternal && vsyncClientsWanted();
+    const bool queuedSwap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
+    const bool waitingSwap = fWaitingSwap != nullptr;
+    const bool unfinishedJob = __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) != 0;
+    const bool hasSwapWork = fFrames != frames || queuedSwap || waitingSwap || fPipe.refreshLeft != 0 ||
+                             unfinishedJob || timedHeld;
+    const bool zeroClientGate = __atomic_load_n(&fVblZeroClientMode, __ATOMIC_ACQUIRE) != 0;
+    const bool vsyncClients = fVblClientGate.evaluate(zeroClientGate, rawVsyncClients, hasSwapWork);
+    const bool hasActivity = hasSwapWork || vsyncClients;
+    const int32_t idleStopOverride = __atomic_load_n(&fVblIdleStopOverride, __ATOMIC_ACQUIRE);
+    const bool idleStop = goprefresh::resolveIdleStop(fFlipMode, fVblIdleStop, idleStopOverride);
     if (!fExternal && fVsyncEvent) {
         ensureDpuVsync();
         if (hasActivity)
             dpuVsyncActivity();
     }
+    const bool hwLive = fHwVsyncLive && fVsyncEvent != nullptr;
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
-        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublish.isPublishedOff(),
-        fExternal, fPlugged, fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
-        __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), fWaitingSwap != nullptr,
-        at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
-    if (vbl.idleStopped && !fVblIdle)
+        hwLive, fPowerPublish.isPublishedOff(),
+        fExternal, fPlugged, idleStop, fVblDarkStop, fPipe.refreshLeft,
+        unfinishedJob, waitingSwap, queuedSwap, hasActivity, vsyncClients, timedHeld);
+    __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(vbl.source), __ATOMIC_RELEASE);
+    __atomic_store_n(&fVblVsyncClientsLast, rawVsyncClients ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&fVblHwLiveLast, hwLive ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&fVblGraceLeftLast, fVblClientGate.graceLeft, __ATOMIC_RELAXED);
+    if (vbl.idleStopped && !fVblIdle) {
         fIdleStops++;
+        __atomic_fetch_add(&fVblIdleStopsTotal, 1ull, __ATOMIC_RELAXED);
+        if (zeroClientGate && !fExternal && fVsyncEvent && !hasSwapWork)
+            dpuVsyncDisable();
+    }
     fVblIdle = vbl.idleStopped;
-    if (vbl.darkStopped && !fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
-        GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
+    if (vbl.darkStopped && !fVblStopped) {
+        __atomic_fetch_add(&fVblDarkStopsTotal, 1ull, __ATOMIC_RELAXED);
+        if (++fVblStops <= 4 || fVblStops % 64 == 0)
+            GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
+    }
     fVblStopped = vbl.darkStopped;
     if (!vbl.armSoftTimer) {
         fVBLDue = 0;
@@ -2143,6 +2282,7 @@ void NativeGopDisplay::vsyncAction(OSObject *owner, IOInterruptEventSource *, in
     display->recordVblankEdge(edgeAbs, edgeSeq);
     display->fTickRuns++;
     display->fHwVsyncTicks++;
+    __atomic_fetch_add(&display->fVblHwFiresTotal, 1ull, __ATOMIC_RELAXED);
     display->swap_begin_gated();
 }
 
@@ -2460,6 +2600,9 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     if (!on && !fExternal) {
         dpuVsyncDisable();
         fPeriodTracker.reset();
+        fVblClientGate.reset();
+        __atomic_store_n(&fVblGraceLeftLast, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(goprefresh::VblSource::Stopped), __ATOMIC_RELEASE);
         __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
         fLastVsyncNotifyAbs = 0;
     }
