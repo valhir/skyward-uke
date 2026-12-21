@@ -773,14 +773,15 @@ static void testHwCursorAndUbwc4() {
   CHECK(m.mmio[dma0 + kOutXy] == ((100u << 16) | 1580u));
   CHECK(m.mmio[dma0 + kSrc0Addr] == smmu::cursorSlotIova(0));
   CHECK(m.mmio[dma0 + kSrcFormat] == flip::kCursorFormatBgra);
-  CHECK(m.mmio[dma0 + kOpMode] == 0u);
+  CHECK(m.mmio[dma0 + kOpMode] == cursor::kOpModePeOverrideBit);
   CHECK(m.mmio[dma1 + kSrcSize] == ((64u << 16) | 44u));
   CHECK(m.mmio[dma1 + kSrcXy] == 20u);
   CHECK(m.mmio[dma1 + kOutXy] == ((100u << 16) | 0u));
   CHECK(m.mmio[dma1 + kSrc0Addr] == smmu::cursorSlotIova(0));
-  CHECK(m.mmio[dma1 + kOpMode] == 0u);
+  CHECK(m.mmio[dma1 + kOpMode] == cursor::kOpModePeOverrideBit);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] == flip::kLmBlendOpPremul);
   CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == flip::kLmConstAlphaFull);
+  CHECK(m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
   CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0x3u);
 
   // Move cursor entirely onto left half (cur1) + ping-pong slot 1; DMA1 must unstage cleanly,
@@ -1008,11 +1009,31 @@ static void testDmaSplashSpareCursor() {
 }
 
 static void testDpuCursorModuleAndFaultGrading() {
-  // 1. Unverified SM8635 DPU 10.x parameters remain gated off (no DPU 12.0 magic copied).
-  CHECK(!cursor::kOpModePeOverrideVerified && cursor::kOpModePlaceholder == 0u);
+  // 1. Live SM8635 DPU 10.0.1 (mdss=0xa0010000) hardware readback constants (winZ11).
+  CHECK(cursor::kOpModePeOverrideVerified && cursor::kOpModePeOverrideBit == (1u << 31));
+  CHECK(cursor::kOpModePlaceholder == 0x80000000u);
   CHECK(!cursor::kSwPixExtVerified);
+  CHECK(cursor::kSwPixExtUnscaledZero[0] == 0u && cursor::kSwPixExtUnscaledZero[1] == 0u &&
+        cursor::kSwPixExtUnscaledZero[2] == 0u);
   CHECK(!cursor::kBlendModeVerified);
-  CHECK(!cursor::kQosLutVerified);
+  CHECK(cursor::kBlendOpOpaque == 0x00000400u);
+  CHECK(cursor::kConstAlpha8BitFgFull == 0x00ff0000u);
+  CHECK(cursor::kConstAlphaPlaceholder == 0x00ff0000u);
+  CHECK(cursor::kQosLutVerified);
+  CHECK(cursor::kDmaDangerLut == 0x0055aaffu);
+  CHECK(cursor::kDmaSafeLut == 0x0000f000u);
+  CHECK(cursor::kDmaCreqLut0 == 0x44556677u);
+  CHECK(cursor::kDmaCreqLut1 == 0x00112233u);
+  CHECK(cursor::kDmaCdpCntl == 0x0u);
+  CHECK(cursor::kDmaQosCtrl == 0x1u);
+  CHECK(cursor::kDmaFetchConfig == 0x87u);
+  CHECK(cursor::kDmaQosLut[0] == 0x0055aaffu && cursor::kDmaQosLut[1] == 0x0000f000u &&
+        cursor::kDmaQosLut[2] == 0x44556677u && cursor::kDmaQosLut[3] == 0x00112233u &&
+        cursor::kDmaQosLut[4] == 0x0u);
+  CHECK(cursor::kVigDangerLut == 0x0000ffffu && cursor::kVigSafeLut == 0x0000ff00u &&
+        cursor::kVigCreqLut0 == 0x44556666u && cursor::kVigCreqLut1 == 0x00112233u &&
+        cursor::kVigFetchConfig == 0x000c0087u);
+  CHECK(cursor::kTopDangerVal == 0x0u && cursor::kTopSafeVal == 0x0u);
 
   // 2. Lifecycle state machine and split geometry planning.
   CHECK(cursor::nextState(false, true, false, false) == cursor::State::disabled);
@@ -1086,19 +1107,26 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(ft.record(cursor::FaultKind::missedLatch, true) == cursor::FaultAction::revertAndStop);
   }
 
-  // 4. Integration: cursor-off does NOT return kPianoDpuFlipOff and leaves State::ready + UBWC intact.
+  // 4. Default piano-dpu-cursor=0 (Config default false): does NOT touch DMA cursor pipes,
+  //    returns kPianoDpuFlipCursorOff (not kPianoDpuFlipOff), and leaves State::ready + UBWC intact.
   {
     Sm8635Model m;
     m.useVigSplash();
+    const uint64_t dma0 = kMdp + kPipes[2].base;
+    const uint64_t dma1 = kMdp + kPipes[3].base;
+    m.mmio[dma0 + kOpMode] = 0x12345678u;
+    m.mmio[dma1 + kOpMode] = 0x87654321u;
+    m.mmio[dma0 + kSrc0Addr] = 0xaaaabbbbu;
+    m.mmio[dma1 + kSrc0Addr] = 0xccccddddu;
     Survey s;
     s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
     surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
     SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
     flip::Flipper<Sm8635Model> f(m);
+    CHECK(!f.cfg.cursorEnabled);
     std::vector<uint64_t> pageBuf(smmu::kSlotPages);
     f.pages = pageBuf.data();
     f.cfg.level = 4;
-    f.cfg.cursorEnabled = false;
     f.cfg.ubwcEnabled = true;
     CHECK(f.ladder(s, sm, false));
     CHECK(f.cursorState == cursor::State::disabled);
@@ -1119,16 +1147,33 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(f.request(req, true) == kPianoDpuFlipCursorOff);
     CHECK(f.state == flip::State::ready && f.st.refused[kPianoDpuFlipCursorOff] == 1);
     CHECK(f.st.refused[kPianoDpuFlipOff] == 0);
-    // Subsequent UBWC4 request without cursor succeeds.
+    // Subsequent UBWC4 request without cursor succeeds and DMA0/DMA1 stay completely untouched.
     req.flags = kPianoDpuFlipFlagUbwc4;
     req.cursorSurface = nullptr; req.cursorMemory = nullptr;
     CHECK(f.request(req, true) == kPianoDpuFlipShown);
+    CHECK(m.mmio[dma0 + kOpMode] == 0x12345678u && m.mmio[dma1 + kOpMode] == 0x87654321u);
+    CHECK(m.mmio[dma0 + kSrc0Addr] == 0xaaaabbbbu && m.mmio[dma1 + kSrc0Addr] == 0xccccddddu);
+    CHECK((m.mmio[kMdp + kCtlBase + kCtlFetchActive] & 0x3u) == 0u);
   }
 
-  // 5. Integration: single cursor underrun / missed latch stay ready; 3 consecutive escalate; SMMU fault is immediate.
+  // 5. Integration: live SM8635 DMA QoS LUTs programmed by default (copyQos=false);
+  //    single cursor underrun / missed latch stay ready; 3 consecutive escalate and restore
+  //    CTL_LAYER*/blend/QoS/SW_PIX_EXT cleanly; SMMU fault is immediate.
   {
     Sm8635Model m;
     m.useVigSplash();
+    const uint64_t dma0 = kMdp + kPipes[2].base;
+    const uint64_t dma1 = kMdp + kPipes[3].base;
+    const uint64_t ctl0 = kMdp + kCtlBase;
+    for (uint64_t pb : {dma0, dma1}) {
+      m.mmio[pb + kFetchConfig] = 0x87u;
+      m.mmio[pb + kQosCtrl] = 0x5u;
+      for (unsigned j = 0; j < 5; ++j) m.mmio[pb + cursor::kQosOffsets[j]] = 0x3000u + j;
+    }
+    m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] = cursor::kBlendOpOpaque;
+    m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] = cursor::kConstAlpha8BitFgFull;
+    m.mmio[kMdp + kLmBase + kLmStride + lmStage(0) + kLmBlendOp] = cursor::kBlendOpOpaque;
+    m.mmio[kMdp + kLmBase + kLmStride + lmStage(0) + kLmConstAlpha] = cursor::kConstAlpha8BitFgFull;
     Survey s;
     s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
     surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
@@ -1138,8 +1183,11 @@ static void testDpuCursorModuleAndFaultGrading() {
     f.pages = pageBuf.data();
     f.cfg.level = 4;
     f.cfg.cursorEnabled = true;
+    CHECK(!f.cfg.cursorCopyQos);
     CHECK(f.ladder(s, sm, false));
     CHECK(f.cursorState == cursor::State::idle);
+    CHECK(f.path.cursorPlan.refFetchConfig == cursor::kDmaFetchConfig);
+    CHECK(f.path.cursorPlan.refQosCtrl == cursor::kDmaQosCtrl);
 
     int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
     auto makeReq = [&](int x) {
@@ -1157,11 +1205,19 @@ static void testDpuCursorModuleAndFaultGrading() {
     };
 
     // Single transient underrun -> cursor-transient, stays ready, slot ownership matches latched scanout.
+    // Also confirms default copyQos=false programs live SM8635 DMA QoS LUTs & PE_OVERRIDE=bit 31.
     m.topIntrStatus |= 1u << 26;
-    auto r = makeReq(100);
+    auto r = makeReq(1580);
     CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient);
     CHECK(f.state == flip::State::ready && f.cursorSlots.shown == 0 && f.cursorSlots.pending == -1);
     CHECK(f.cursorFaults.stats.nonFatalUnderruns == 1);
+    for (uint64_t pb : {dma0, dma1}) {
+      CHECK(m.mmio[pb + kOpMode] == cursor::kOpModePeOverrideBit);
+      CHECK(m.mmio[pb + kFetchConfig] == cursor::kDmaFetchConfig);
+      CHECK(m.mmio[pb + kQosCtrl] == cursor::kDmaQosCtrl);
+      for (unsigned j = 0; j < 5; ++j)
+        CHECK(m.mmio[pb + cursor::kQosOffsets[j]] == cursor::kDmaQosLut[j]);
+    }
 
     // Healthy flip resets consecutive error count.
     r = makeReq(120);
@@ -1177,7 +1233,7 @@ static void testDpuCursorModuleAndFaultGrading() {
     r = makeReq(160);
     CHECK(f.request(r, true) == kPianoDpuFlipShown && f.cursorSlots.pending == -1);
 
-    // 3 consecutive underruns -> 2 transient refusals, 3rd reverts to failed.
+    // 3 consecutive underruns -> 2 transient refusals, 3rd reverts to failed & restores CTL_LAYER*/blend/QoS.
     for (int i = 0; i < 2; ++i) {
       m.topIntrStatus |= 1u << 26;
       r = makeReq(180 + i * 10);
@@ -1185,7 +1241,92 @@ static void testDpuCursorModuleAndFaultGrading() {
     }
     m.topIntrStatus |= 1u << 28;
     r = makeReq(220);
-    CHECK(f.request(r, true) == kPianoDpuFlipUnderrun && f.state == flip::State::failed && f.revertComplete);
+    CHECK(f.request(r, true) == kPianoDpuFlipUnderrun && f.state == flip::State::failed &&
+          f.cursorState == cursor::State::failed && f.revertComplete);
+    CHECK(f.st.revertReadbackMismatches == 0 && !f.smmuOn && f.cursorSlots.used() == 0);
+    CHECK(m.mmio[ctl0 + kCtlFetchActive] == f.path.cursorPlan.savedFetchActive);
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto &cp = f.path.cursorPlan.pipe[i];
+      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * cp.lm] == f.path.cursorPlan.savedLayer[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExtBase + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExt2Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt2[i]);
+      CHECK(m.mmio[ctl0 + kCtlLayerExt4Base + 4u * cp.lm] == f.path.cursorPlan.savedLayerExt4[i]);
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
+      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
+      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+    }
+    for (uint64_t pb : {dma0, dma1}) {
+      CHECK(m.mmio[pb + kQosCtrl] == 0x5u);
+      for (unsigned j = 0; j < 5; ++j)
+        CHECK(m.mmio[pb + cursor::kQosOffsets[j]] == 0x3000u + j);
+    }
+  }
+
+  // 5b. Integration: 3 consecutive missedLatch faults trip auto-disable & restore CTL_LAYER*/blend/QoS.
+  {
+    Sm8635Model m;
+    m.useVigSplash();
+    const uint64_t dma0 = kMdp + kPipes[2].base;
+    const uint64_t dma1 = kMdp + kPipes[3].base;
+    const uint64_t ctl0 = kMdp + kCtlBase;
+    for (uint64_t pb : {dma0, dma1}) {
+      m.mmio[pb + kFetchConfig] = 0x87u;
+      m.mmio[pb + kQosCtrl] = 0x7u;
+      for (unsigned j = 0; j < 5; ++j) m.mmio[pb + cursor::kQosOffsets[j]] = 0x4000u + j;
+    }
+    m.mmio[kMdp + kLmBase + lmStage(0) + kLmBlendOp] = cursor::kBlendOpOpaque;
+    m.mmio[kMdp + kLmBase + lmStage(0) + kLmConstAlpha] = cursor::kConstAlpha8BitFgFull;
+    m.mmio[kMdp + kLmBase + kLmStride + lmStage(0) + kLmBlendOp] = cursor::kBlendOpOpaque;
+    m.mmio[kMdp + kLmBase + kLmStride + lmStage(0) + kLmConstAlpha] = cursor::kConstAlpha8BitFgFull;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    flip::Flipper<Sm8635Model> f(m);
+    std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.cursorEnabled = true;
+    CHECK(f.ladder(s, sm, false));
+    int base0 = 1, baseMem0 = 11, cur0 = 100, curMem0 = 110;
+    auto makeReq = [&](int x) {
+      PianoDpuFlipRequest req{};
+      req.size = sizeof(req);
+      req.version = kPianoDpuFlipVersion;
+      req.surface = &base0; req.memory = &baseMem0;
+      req.rowBytes = kSplashStride; req.width = kPanelWidth; req.height = kPanelHeight;
+      req.format = flip::kFourccBgra; req.planes = 1;
+      req.flags = kPianoDpuFlipFlagCursorPresent;
+      req.cursorSurface = &cur0; req.cursorMemory = &curMem0;
+      req.cursorRowBytes = 256; req.cursorWidth = req.cursorHeight = 64;
+      req.cursorSrcW = req.cursorSrcH = 64; req.cursorDstX = x; req.cursorDstY = 100;
+      return req;
+    };
+    m.stuckFlush = true;
+    for (int i = 0; i < 2; ++i) {
+      auto r = makeReq(1580 + i);
+      CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient && f.state == flip::State::ready);
+    }
+    auto r = makeReq(1582);
+    CHECK(f.request(r, true) == kPianoDpuFlipLatch && f.state == flip::State::failed &&
+          f.cursorState == cursor::State::failed);
+    // Once flush unsticks on revert, verify full restore of CTL_LAYER*/blend/QoS/SW_PIX_EXT.
+    m.stuckFlush = false;
+    f.revert("post-latch-timeout restore");
+    CHECK(f.revertComplete && f.st.revertReadbackMismatches == 0 && !f.smmuOn && f.cursorSlots.used() == 0);
+    CHECK(m.mmio[ctl0 + kCtlFetchActive] == f.path.cursorPlan.savedFetchActive);
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto &cp = f.path.cursorPlan.pipe[i];
+      CHECK(m.mmio[ctl0 + kCtlLayerBase + 4u * cp.lm] == f.path.cursorPlan.savedLayer[i]);
+      const uint64_t lmBase = kMdp + kLmBase + kLmStride * cp.lm;
+      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmBlendOp] == cursor::kBlendOpOpaque);
+      CHECK(m.mmio[lmBase + lmStage(cp.ctlStage - 2u) + kLmConstAlpha] == cursor::kConstAlpha8BitFgFull);
+    }
+    for (uint64_t pb : {dma0, dma1}) {
+      CHECK(m.mmio[pb + kQosCtrl] == 0x7u);
+      for (unsigned j = 0; j < 5; ++j)
+        CHECK(m.mmio[pb + cursor::kQosOffsets[j]] == 0x4000u + j);
+    }
   }
 
   {

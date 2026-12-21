@@ -6,14 +6,20 @@
 // flush-mask calculation, pipe programming/restore), adapted to SM8635 DPU 10.x CTL_LAYER*
 // staging. NO SM8750 / DPU 12.0 hardware magic numbers are copied here.
 //
-// Unverified SM8635 DPU 10.x parameters (MUST be checked against stock SM8635 DPU 10.x
-// catalog / msm_drm.ko before enabling hardware cursor in production):
-//   - PE_OVERRIDE (SSPP_SRC_OP_MODE bit): unverified -> kept 0u (kOpModePeOverrideVerified=false)
-//   - SW_PIX_EXT (0x100/0x110/0x120 programming values): unverified (kSwPixExtVerified=false)
-//   - LM blending mode / const alpha (coverage vs premul, 8-bit vs 10-bit): existing repo
-//     placeholder values kept from DpuFlip.h (kBlendModeVerified=false)
-//   - QoS LUT values (danger/safe/creq0/creq1/cdp): unverified (kQosLutVerified=false);
-//     never hardcoded from SM8750 DPU 12.0 or sc7180 catalogs
+// Live SM8635 DPU 10.0.1 (mdss=0xa0010000) hardware readbacks captured via MuyuDevProxy on winZ11:
+//   - PE_OVERRIDE (SSPP_SRC_OP_MODE bit 31): VERIFIED (VIG0=0x80000001, DMA0/1=0x80000000)
+//     -> kOpModePeOverrideVerified = true, kOpModePeOverrideBit = 1u << 31
+//   - QoS LUTs (DMA0/DMA1 danger/safe/creq0/creq1/cdp/qosCtrl/fetchCfg): VERIFIED
+//     -> kQosLutVerified = true (DMA0 danger=0x0055aaff, safe=0x0000f000, creq0=0x44556677,
+//        creq1=0x00112233, cdp=0x0, qosCtrl=0x1, fetchCfg=0x87; VIG0 danger=0x0000ffff,
+//        safe=0x0000ff00, creq0=0x44556666, creq1=0x00112233, fetchCfg=0x000c0087; TOP0 0/0)
+//   - SW_PIX_EXT (0x100/0x110/0x120): read as 0/0/0 on active VIG0 (PE_OVERRIDE=1) and idle DMA0/1
+//     (PE_OVERRIDE=1); encoded explicitly as 0/0/0 for unscaled 1:1 BGRA8888 cursor, but
+//     kSwPixExtVerified remains false until verified on an active DMA cursor fetch.
+//   - LM blending mode / const alpha: live LM0 stages 0..3 & LM1 stages 0..1 read
+//     BLEND_OP=0x00000400 (opaque replace) and CONST_ALPHA=0x00ff0000 (8-bit FG=0xff, BG=0x00).
+//     8-bit CONST_ALPHA layout is verified; kBlendModeVerified remains false until per-pixel
+//     premul vs coverage alpha blend bits are verified on a live alpha-blended cursor plane.
 #pragma once
 #include <stdint.h>
 #include "DpuHw.h"
@@ -31,25 +37,46 @@ constexpr uint32_t kCtlFlushSelfBit = 1u << 17;  // CTL_FLUSH bit for CTL stagin
 constexpr uint32_t kFormatBgra = 0x000237ffu;
 constexpr uint32_t kUnpackBgra = 0x03020001u;
 
-// --- Unverified SM8635 DPU 10.x parameter gates (explicitly NOT copied from SM8750 / DPU 12.0) ---
-constexpr bool kOpModePeOverrideVerified = false;
-constexpr uint32_t kOpModePlaceholder = 0u;  // 待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 DPU 12.0 的 1u<<31）
+// --- SM8635 DPU 10.0.1 parameter verification gates (live winZ11 readback, mdss=0xa0010000) ---
+constexpr bool kOpModePeOverrideVerified = true;
+constexpr uint32_t kOpModePeOverrideBit = 1u << 31;  // 0x80000000u; VIG0=0x80000001, DMA0/1=0x80000000
+constexpr uint32_t kOpModePlaceholder = kOpModePeOverrideBit;  // backwards-compatible alias
 
+// SW_PIX_EXT read 0/0/0 on active VIG0 (PE_OVERRIDE=1) and idle DMA0/1 (PE_OVERRIDE=1).
+// Keep kSwPixExtVerified=false until tested on an active DMA cursor fetch without underrun 0x14000000.
 constexpr bool kSwPixExtVerified = false;
-// Register offsets already present in PianoDpu/DpuScale.h and PianoDpu/DpuCold.h;
-// DMA cursor programming values remain 待 SM8635 DPU 10.x 原厂目录核实.
 constexpr uint32_t kPixExtOffsets[3] = {0x100u, 0x110u, 0x120u};
+constexpr uint32_t kSwPixExtUnscaledZero[3] = {0u, 0u, 0u};
 
+// Live LM0 stages 0..3 & LM1 stages 0..1 read BLEND_OP=0x00000400 (opaque replace) and
+// CONST_ALPHA=0x00ff0000 (8-bit FG=0xff at [23:16], BG=0x00 at [7:0]).
+// Keep kBlendModeVerified=false until premul vs coverage alpha bits are confirmed on an active cursor stage.
 constexpr bool kBlendModeVerified = false;
-// Existing PianoDpu/DpuFlip.h placeholders (premul / 8-bit const alpha).
-// 预乘 vs 覆盖 alpha 及位宽布局待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 DPU 12.0 的 0x40000602u / 0x03ff0000u）.
-constexpr uint32_t kBlendOpPlaceholder = 0x00000600u;
-constexpr uint32_t kConstAlphaPlaceholder = 0x00ff00ffu;
+constexpr uint32_t kBlendOpOpaque = 0x00000400u;
+constexpr uint32_t kConstAlpha8BitFgFull = 0x00ff0000u;
+constexpr uint32_t kBlendOpPlaceholder = 0x00000600u;       // premul source-over candidate (NOT opaque 0x400)
+constexpr uint32_t kConstAlphaPlaceholder = kConstAlpha8BitFgFull;
 
-constexpr bool kQosLutVerified = false;
+constexpr bool kQosLutVerified = true;
 // Offsets already present in PianoDpu/DpuFlip.h (danger, safe, creq0, creq1, cdp) and PianoDpu/DpuCold.h.
-// 具体 LUT 数值待 SM8635 DPU 10.x 原厂目录核实（严禁盲抄 SM8750 DPU 12.0 或 sc7180 数值）.
 constexpr uint32_t kQosOffsets[5] = {0x60u, 0x64u, 0x74u, 0x78u, 0x134u};
+// Live SM8635 DPU 10.0.1 DMA0/DMA1 QoS LUT and fetch constants (winZ11, mdss=0xa0010000).
+constexpr uint32_t kDmaDangerLut = 0x0055aaffu;
+constexpr uint32_t kDmaSafeLut = 0x0000f000u;
+constexpr uint32_t kDmaCreqLut0 = 0x44556677u;
+constexpr uint32_t kDmaCreqLut1 = 0x00112233u;
+constexpr uint32_t kDmaCdpCntl = 0x0u;
+constexpr uint32_t kDmaQosCtrl = 0x1u;
+constexpr uint32_t kDmaFetchConfig = 0x87u;
+constexpr uint32_t kDmaQosLut[5] = {kDmaDangerLut, kDmaSafeLut, kDmaCreqLut0, kDmaCreqLut1, kDmaCdpCntl};
+// Reference live SM8635 DPU 10.0.1 VIG0 & TOP0 QoS values (winZ11, mdss=0xa0010000).
+constexpr uint32_t kVigDangerLut = 0x0000ffffu;
+constexpr uint32_t kVigSafeLut = 0x0000ff00u;
+constexpr uint32_t kVigCreqLut0 = 0x44556666u;
+constexpr uint32_t kVigCreqLut1 = 0x00112233u;
+constexpr uint32_t kVigFetchConfig = 0x000c0087u;
+constexpr uint32_t kTopDangerVal = 0x0u;
+constexpr uint32_t kTopSafeVal = 0x0u;
 
 // ---------------------------------------------------------------------------------------------------- CTL stage helper
 // Encode a DMA pipe's rect-0 stage in SM8635 DPU 10.x CTL_LAYER / CTL_LAYER_EXT..EXT4 registers
@@ -107,8 +134,8 @@ struct Plan {
   PipeSlot pipe[2]{};
   uint32_t savedLayer[2] = {}, savedLayerExt[2] = {}, savedLayerExt2[2] = {}, savedLayerExt4[2] = {};
   uint32_t savedFetchActive = 0;
-  uint32_t refFetchConfig = 0x87u;  // DPU_FETCH_CONFIG_RESET_VALUE (updated from primary pipe in flipPath)
-  uint32_t refQosCtrl = 0;
+  uint32_t refFetchConfig = kDmaFetchConfig;  // live SM8635 DMA fetch config 0x87 (updated from primary pipe in flipPath)
+  uint32_t refQosCtrl = kDmaQosCtrl;          // live SM8635 DMA QoS control 0x1
 };
 
 struct RequestTarget {
@@ -452,9 +479,14 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       ctlDirty = true;
       fetchDirty = true;
     } else if (nowActive) {
-      if (copyQos && !pipe.vig && pipe.id < 2 && !wasActive) {
-        const QosValues q = readQos(hw, kMdp + kPipes[0].base);
-        for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], q.v[j]);
+      if (!pipe.vig && pipe.id < 2 && !wasActive) {
+        if (copyQos) {
+          const QosValues q = readQos(hw, kMdp + kPipes[0].base);
+          for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], q.v[j]);
+        } else {
+          static_assert(kQosLutVerified, "DMA QoS LUT must be verified against SM8635 DPU 10.0.1");
+          for (unsigned j = 0; j < 5; ++j) hw.wr(pb + kQosOffsets[j], kDmaQosLut[j]);
+        }
         flushMaskOut |= 1u << pipe.flushBit;
       }
       hw.wr(pb + kSrcSize, sl.srcSize());
@@ -465,10 +497,14 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       hw.wr(pb + kYStride0, sl.stride & 0xffffu);
       hw.wr(pb + kSrcFormat, kFormatBgra);
       hw.wr(pb + kUnpack, kUnpackBgra);
-      // PE_OVERRIDE and SW_PIX_EXT remain unverified on SM8635 DPU 10.x; keep opMode at 0u.
-      static_assert(!kOpModePeOverrideVerified && kOpModePlaceholder == 0u,
-                    "PE_OVERRIDE must be verified against SM8635 DPU 10.x catalog before enabling");
-      hw.wr(pb + kOpMode, kOpModePlaceholder);
+      // PE_OVERRIDE=bit 31 verified live on SM8635 DPU 10.0.1; write explicit 0/0/0 SW_PIX_EXT
+      // matching active VIG0 (PE_OVERRIDE=1) and idle DMA0/1 (PE_OVERRIDE=1) for unscaled 1:1 cursor.
+      static_assert(kOpModePeOverrideVerified && kOpModePeOverrideBit == (1u << 31),
+                    "PE_OVERRIDE must match verified SM8635 DPU 10.0.1 bit 31");
+      hw.wr(pb + kOpMode, kOpModePeOverrideBit);
+      for (unsigned c = 0; c < 3; ++c)
+        for (unsigned w = 0; w < 3; ++w)
+          hw.wr(pb + kPixExtOffsets[c] + 4u * w, kSwPixExtUnscaledZero[c]);
       hw.wr(pb + kUbwcStatic, 0u);
       hw.wr(pb + kMultirect, 0u);
       hw.wr(pb + kFetchConfig, p.refFetchConfig);
@@ -485,8 +521,8 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
       }
     } else if (wasActive || rewriteCtl) {
       if (wasActive) {
-        restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/copyQos && !pipe.vig && pipe.id < 2,
-                        /*restorePixExt=*/false);
+        restorePipeRegs(hw, pb, cp.savedPipe, /*restoreQos=*/!pipe.vig && pipe.id < 2,
+                        /*restorePixExt=*/true);
         flushMaskOut |= 1u << pipe.flushBit;
       }
       hw.wr(lmBase + stOff + kLmConstAlpha, cp.savedAlpha);
