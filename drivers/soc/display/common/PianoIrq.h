@@ -15,9 +15,11 @@
 // IOInterruptSpecifiers/IOInterruptControllers on a nub reaches nothing; the stock IOKit workloop shape is kept by a provider-less
 // IOInterruptEventSource that the SPI handler triggers (workLoopSource below).
 //
-// Parts: the facts (INTIDs, the PDC map, the TLMM interrupt registers and their INTR_CFG encoding); the pure state machines the host
-// tests run (Backoff, StormGuard, MissGuard, WakeStats); and with KERNEL: a wake-up word (Waiter), one SPI line with a storm guard
-// that disables it at the distributor (SpiLine), and TLMM GPIO interrupts through the summary SPI shared by every kext (tlmm::Pin).
+// Parts: the facts (INTIDs, the PDC map, the TLMM interrupt registers and their INTR_CFG encoding); per-device E-cluster IRQ
+// affinity routing (affinity::); the pure state machines the host tests run (Backoff, StormGuard, MissGuard, WakeStats); and
+// with KERNEL: a wake-up word (Waiter), one SPI line with a storm guard that disables it at the distributor (SpiLine) and optional
+// GICD_IROUTER E-cluster spread (piano-irq-spread=0/1, default 0), workloop affinity hint (affinity::hintWorkloopAffinity), and
+// TLMM GPIO interrupts through the summary SPI shared by every kext (tlmm::Pin).
 // Everything has internal linkage (an anonymous namespace): the KC's native linker does not coalesce weak definitions, and the
 // summary dispatcher's state must be the owning kext's own.
 #pragma once
@@ -36,6 +38,295 @@ constexpr uint64_t kGicd = 0x17100000;
 constexpr uint32_t kGicdBytes = 0x10000;
 constexpr uint32_t gicdIcenabler(uint32_t id) { return 0x180 + 4 * (id / 32); }
 constexpr uint32_t gicdBit(uint32_t id) { return 1u << (id % 32); }
+constexpr uint32_t gicdIrouter(uint32_t id) { return 0x6000u + 8u * id; }
+
+// --------------------------------------------------------------------------------------- E-cluster IRQ affinity (SM8635)
+// SM8635 ("cliffs") MPIDR topology verified from boards/muyu/sm8635.dtsi and boards/muyu/muyu.dts:
+//   E-cluster (die-cluster 0, Cortex-A520): CPU0=0x000, CPU1=0x100, CPU2=0x200 (Aff1 = 0..2, Aff0 = 0)
+//   P-cluster (die-cluster 1, Cortex-A720): CPU3=0x300 .. CPU6=0x600            (Aff1 = 3..6, Aff0 = 0)
+//   X-prime   (die-cluster 2, Cortex-X4):   CPU7=0x700                         (Aff1 = 7,    Aff0 = 0)
+// Legacy mode (piano-irq-spread=0, default) leaves every SPI on boot CPU0. When enabled (piano-irq-spread=1),
+// peripheral SPIs are spread strictly across E-cluster {CPU0, CPU1, CPU2} via directed GICD_IROUTER writes (IRM=0).
+// Clean-room design: affines peripheral interrupts to the little/E-core cluster to reduce cross-core IPIs.
+namespace affinity {
+constexpr uint32_t kCpuCount = 8u;
+constexpr uint32_t kEClusterFirst = 0u;
+constexpr uint32_t kEClusterCount = 3u;   // CPU0, CPU1, CPU2
+constexpr uint32_t kPClusterFirst = 3u;
+constexpr uint32_t kPClusterCount = 4u;   // CPU3..6
+constexpr uint32_t kXCoreCpu = 7u;
+constexpr uint32_t kMinSpiIntid = 32u;
+constexpr uint32_t kMaxSpiIntid = 1019u;
+
+constexpr uint64_t kInvalidRouter = ~0ull;
+constexpr uint64_t kGicdIrouterIrm = 1ull << 31;
+constexpr uint64_t kGicdIrouterAffMask = 0xff00ffffffull;
+constexpr uint64_t kGicdIrouterReservedMask = ~(kGicdIrouterAffMask | kGicdIrouterIrm);
+
+constexpr bool isValidIntid(uint32_t id) { return id >= kMinSpiIntid && id <= kMaxSpiIntid; }
+constexpr bool isValidCpu(uint32_t cpu) { return cpu < kCpuCount; }
+constexpr bool isEClusterCpu(uint32_t cpu)
+{
+  return cpu >= kEClusterFirst && cpu < (kEClusterFirst + kEClusterCount);
+}
+
+// GICv3 directed GICD_IROUTER encoding (IRM=0): Aff3[39:32], Aff2[23:16], Aff1[15:8], Aff0[7:0].
+constexpr uint64_t mpidrAffinity(uint8_t aff3, uint8_t aff2, uint8_t aff1, uint8_t aff0)
+{
+  return (uint64_t(aff3) << 32) | (uint64_t(aff2) << 16) | (uint64_t(aff1) << 8) | uint64_t(aff0);
+}
+
+constexpr uint64_t sm8635IrouterForCpu(uint32_t cpu)
+{
+  return isValidCpu(cpu) ? mpidrAffinity(0u, 0u, uint8_t(cpu), 0u) : kInvalidRouter;
+}
+
+constexpr uint64_t sm8635IrouterForECluster(uint32_t cpu)
+{
+  return isEClusterCpu(cpu) ? sm8635IrouterForCpu(cpu) : kInvalidRouter;
+}
+
+// Decode a directed SM8635 GICD_IROUTER value back to logical CPU 0..7. Rejects 1-of-N (IRM=1),
+// reserved bits, non-zero Aff0/Aff2/Aff3, and out-of-range Aff1.
+constexpr bool decodeIrouterCpu(uint64_t router, uint32_t *outCpu)
+{
+  if ((router & kGicdIrouterIrm) != 0ull) return false;
+  if ((router & kGicdIrouterReservedMask) != 0ull) return false;
+  const uint32_t aff0 = uint32_t(router & 0xffu);
+  const uint32_t aff1 = uint32_t((router >> 8) & 0xffu);
+  const uint32_t aff2 = uint32_t((router >> 16) & 0xffu);
+  const uint32_t aff3 = uint32_t((router >> 32) & 0xffu);
+  if (aff0 != 0u || aff2 != 0u || aff3 != 0u || !isValidCpu(aff1)) return false;
+  if (outCpu) *outCpu = aff1;
+  return true;
+}
+
+constexpr uint32_t roundRobinEClusterCpu(uint32_t seq)
+{
+  return kEClusterFirst + (seq % kEClusterCount);
+}
+
+constexpr bool validateOverrideCpu(uint32_t cpu, bool allowNonECluster = false)
+{
+  return allowNonECluster ? isValidCpu(cpu) : isEClusterCpu(cpu);
+}
+
+enum class DeviceClass : uint8_t {
+  Legacy = 0,
+  Display,
+  TouchTlmm,
+  Usb,
+  Video,
+  Ufs,
+  Gpu,
+  Bluetooth,
+  AdspIpcc,
+  Other,
+};
+
+struct RouteEntry {
+  uint32_t spi;
+  uint8_t targetCpu;     // strictly inside SM8635 E-cluster {0, 1, 2}
+  uint8_t affinityTag;   // non-zero tag for XNU THREAD_AFFINITY_POLICY workloop co-location
+  DeviceClass devClass;
+  const char *name;
+};
+
+// Verified SM8635 peripheral SPIs balanced 4/4/4 across E-cluster CPU0, CPU1, CPU2:
+//   CPU0: ufs (265), adsp-ipcc (229), dwc3-pwr (130), qup1-se6 (363)
+//   CPU1: mdss (83), dwc3 (133), dwc3-hsphy (131), bt-uart14 (584)
+//   CPU2: tlmm (208), qup1-se2 (355), iris (174), gpu (300)
+constexpr RouteEntry kRoutes[] = {
+  {83u,  1u, 2u, DeviceClass::Display,   "mdss"},
+  {130u, 0u, 1u, DeviceClass::Usb,       "dwc3-pwr"},
+  {131u, 1u, 2u, DeviceClass::Usb,       "dwc3-hsphy"},
+  {133u, 1u, 2u, DeviceClass::Usb,       "dwc3"},
+  {174u, 2u, 3u, DeviceClass::Video,     "iris"},
+  {208u, 2u, 3u, DeviceClass::TouchTlmm, "tlmm"},
+  {229u, 0u, 1u, DeviceClass::AdspIpcc,  "adsp-ipcc"},
+  {265u, 0u, 1u, DeviceClass::Ufs,       "ufs"},
+  {300u, 2u, 3u, DeviceClass::Gpu,       "gpu"},
+  {355u, 2u, 3u, DeviceClass::TouchTlmm, "qup1-se2"},
+  {363u, 0u, 1u, DeviceClass::Other,     "qup1-se6"},
+  {584u, 1u, 2u, DeviceClass::Bluetooth, "bt-uart14"},
+};
+constexpr size_t kRouteCount = sizeof(kRoutes) / sizeof(kRoutes[0]);
+
+constexpr const RouteEntry *lookupRouteBySpi(uint32_t spi)
+{
+  for (size_t i = 0; i < kRouteCount; ++i)
+    if (kRoutes[i].spi == spi) return &kRoutes[i];
+  return nullptr;
+}
+
+constexpr const RouteEntry *lookupRouteByIntid(uint32_t id)
+{
+  return isValidIntid(id) ? lookupRouteBySpi(id - kMinSpiIntid) : nullptr;
+}
+
+struct Decision {
+  uint32_t intid;
+  uint32_t spi;
+  uint32_t targetCpu;
+  uint64_t irouter;
+  uint32_t affinityTag;
+  const char *name;
+  bool spread;
+  bool fromTable;
+  bool valid;
+};
+
+constexpr uint32_t affinityTagForCpu(uint32_t cpu, bool spread)
+{
+  return (spread && isEClusterCpu(cpu)) ? (cpu + 1u) : 0u;
+}
+
+constexpr Decision selectTargetForSpi(uint32_t spi, bool spread)
+{
+  const uint32_t id = intid(spi);
+  if (!isValidIntid(id)) return Decision{id, spi, 0u, kInvalidRouter, 0u, "invalid", false, false, false};
+  const RouteEntry *e = lookupRouteBySpi(spi);
+  if (!spread) {
+    return Decision{id, spi, 0u, sm8635IrouterForCpu(0u), 0u, e ? e->name : "unknown", false, e != nullptr, true};
+  }
+  const uint32_t cpu = (e && isEClusterCpu(e->targetCpu)) ? uint32_t(e->targetCpu) : roundRobinEClusterCpu(spi);
+  const uint32_t tag = (e && e->affinityTag != 0u && isEClusterCpu(e->targetCpu)) ? uint32_t(e->affinityTag)
+                                                                                 : affinityTagForCpu(cpu, true);
+  return Decision{id, spi, cpu, sm8635IrouterForECluster(cpu), tag, e ? e->name : "unknown", true, e != nullptr, true};
+}
+
+constexpr Decision selectTargetForIntid(uint32_t id, bool spread)
+{
+  if (!isValidIntid(id)) return Decision{id, 0u, 0u, kInvalidRouter, 0u, "invalid", false, false, false};
+  return selectTargetForSpi(id - kMinSpiIntid, spread);
+}
+
+// Validate an optional explicit CPU override strictly inside SM8635 E-cluster {0, 1, 2}.
+// Invalid or non-E-cluster overrides are rejected (overrideAccepted = false) and fall back cleanly.
+constexpr Decision selectTargetWithOverride(uint32_t id, bool spread, uint32_t overrideCpu, bool *overrideAccepted)
+{
+  if (overrideAccepted) *overrideAccepted = false;
+  Decision base = selectTargetForIntid(id, spread);
+  if (!base.valid || !spread) return base;
+  if (!validateOverrideCpu(overrideCpu, false)) return base;
+  const uint64_t router = sm8635IrouterForECluster(overrideCpu);
+  if (router == kInvalidRouter) return base;
+  base.targetCpu = overrideCpu;
+  base.irouter = router;
+  base.affinityTag = affinityTagForCpu(overrideCpu, true);
+  if (overrideAccepted) *overrideAccepted = true;
+  return base;
+}
+
+// Pure workloop co-location hint matching the target SPI's E-cluster assignment.
+struct WorkloopHint {
+  uint32_t intid;
+  uint32_t targetCpu;
+  uint32_t tag;
+  bool enabled;
+};
+
+constexpr WorkloopHint makeWorkloopHint(uint32_t id, bool spread)
+{
+  const Decision d = selectTargetForIntid(id, spread);
+  if (!d.valid || !d.spread || d.affinityTag == 0u) return WorkloopHint{id, 0u, 0u, false};
+  return WorkloopHint{id, d.targetCpu, d.affinityTag, true};
+}
+
+// Fixed-size diagnostic tracker for attached SPI target CPUs, requested vs actual GICD_IROUTER, and counts.
+struct Record {
+  uint32_t intid;
+  uint32_t spi;
+  uint32_t targetCpu;
+  uint64_t requestedRouter;
+  uint64_t actualRouter;
+  uint64_t count;
+  bool spread;
+  bool active;
+  const char *name;
+};
+
+struct Tracker {
+  static constexpr size_t kMaxRecords = 16u;
+  Record entries[kMaxRecords];
+  size_t used;
+
+  void reset()
+  {
+    used = 0u;
+    for (size_t i = 0; i < kMaxRecords; ++i) entries[i] = Record{};
+  }
+
+  bool record(uint32_t id, uint32_t targetCpu, uint64_t reqRouter, uint64_t actRouter, bool spread, uint64_t count,
+              const char *name = nullptr)
+  {
+    if (!isValidIntid(id)) return false;
+    const RouteEntry *e = lookupRouteByIntid(id);
+    const char *label = name ? name : (e ? e->name : "unknown");
+    for (size_t i = 0; i < used; ++i) {
+      if (entries[i].intid == id) {
+        entries[i].targetCpu = targetCpu;
+        entries[i].requestedRouter = reqRouter;
+        entries[i].actualRouter = actRouter;
+        entries[i].count = count;
+        entries[i].spread = spread;
+        entries[i].active = true;
+        entries[i].name = label;
+        return true;
+      }
+    }
+    if (used >= kMaxRecords) return false;
+    entries[used++] = Record{id, id - kMinSpiIntid, targetCpu, reqRouter, actRouter, count, spread, true, label};
+    return true;
+  }
+
+  bool updateCount(uint32_t id, uint64_t count)
+  {
+    for (size_t i = 0; i < used; ++i) {
+      if (entries[i].intid == id) {
+        entries[i].count = count;
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+// Format helper (pure C snprintf-compatible) declared via template to avoid forcing <stdio.h> in pure C++ headers.
+template <typename FormatFn>
+inline size_t formatSummaryWith(const Tracker &t, char *buf, size_t size, bool spreadEnabled, FormatFn fmt)
+{
+  if (!buf || size == 0u) return 0u;
+  size_t off = 0u;
+  off += fmt(buf + off, size - off, "piano_irq_spread=%u attached=%u\n", spreadEnabled ? 1u : 0u, unsigned(t.used));
+  for (size_t i = 0; i < t.used && off < size; ++i) {
+    const Record &r = t.entries[i];
+    if (!r.active) continue;
+    uint32_t actualCpu = 0u;
+    const bool validAct = decodeIrouterCpu(r.actualRouter, &actualCpu);
+    off += fmt(buf + off, size - off,
+               "spi=%u intid=%u name=%s target_cpu=%u act_cpu=%d req=0x%llx act=0x%llx spread=%u count=%llu\n",
+               r.spi, r.intid, r.name ? r.name : "unknown", r.targetCpu, validAct ? int(actualCpu) : -1,
+               (unsigned long long)r.requestedRouter, (unsigned long long)r.actualRouter, r.spread ? 1u : 0u,
+               (unsigned long long)r.count);
+  }
+  return off < size ? off : (size - 1u);
+}
+
+template <typename FormatFn>
+inline size_t formatTableWith(char *buf, size_t size, FormatFn fmt)
+{
+  if (!buf || size == 0u) return 0u;
+  size_t off = 0u;
+  for (size_t i = 0; i < kRouteCount && off < size; ++i) {
+    const RouteEntry &e = kRoutes[i];
+    off += fmt(buf + off, size - off, "route spi=%u intid=%u name=%s e_cpu=%u tag=%u irouter=0x%llx\n", e.spi,
+               intid(e.spi), e.name, unsigned(e.targetCpu), unsigned(e.affinityTag),
+               (unsigned long long)sm8635IrouterForECluster(e.targetCpu));
+  }
+  return off < size ? off : (size - 1u);
+}
+}  // namespace affinity
 
 // SPIs from piano's DT (all level-high).
 constexpr uint32_t kSpiDwc3 = 133;          // usb@a600000 "dwc_usb3": the core's event-buffer interrupt
@@ -142,7 +433,7 @@ constexpr Backoff backoff(uint32_t fastMs, uint32_t midMs, uint32_t idleMs, uint
 }
 
 // Interrupt-context storm guard: more than `limit` entries that found nothing to do within `window` (clock ticks) trips it; the
-// caller then disables the line at the distributor and everyone polls. Single writer: the handler runs on the boot CPU only.
+// caller then disables the line at the distributor and everyone polls. Single writer: each SPI is directed (IRM=0) to a single CPU.
 struct StormGuard {
   uint64_t window;
   uint32_t limit;
@@ -229,11 +520,14 @@ constexpr WakeStats wakeStats(uint32_t windowMs) { return WakeStats{windowMs, 0,
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
+#include <mach/thread_policy.h>
 #include <pexpert/pexpert.h>
 
 extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
                                       uint64_t *router);
 extern "C" uint64_t armcpu_spi_count(uint32_t intid);
+extern "C" kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info,
+                                           mach_msg_type_number_t count);
 
 namespace pianoirq {
 namespace {
@@ -245,6 +539,13 @@ inline uint32_t rd32(uintptr_t a)
   return v;
 }
 inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
+inline uint64_t rd64(uintptr_t a)
+{
+  uint64_t v;
+  __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+inline void wr64(uintptr_t a, uint64_t v) { __asm__ volatile("str %0, [%1]" ::"r"(v), "r"(a) : "memory"); }
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 inline void bump(volatile uint64_t &counter) { __atomic_fetch_add(&counter, 1, __ATOMIC_RELAXED); }
 inline uint64_t nowMs()
@@ -261,6 +562,58 @@ inline uint32_t bootArg(const char *name, uint32_t fallback)
 }
 // piano-wake-log=S: the period of every converted driver's wake-up line, in seconds (default 60, 0 none).
 inline uint32_t wakeLogMs() { return bootArg("piano-wake-log", 60) * 1000; }
+// piano-irq-spread=0/1: 0 keeps legacy boot-CPU0 routing (default until live A/B); 1 spreads SPIs across E-cluster CPU0..2.
+inline bool irqSpreadEnabled() { return bootArg("piano-irq-spread", 0) != 0; }
+
+namespace affinity {
+inline Tracker &tracker()
+{
+  static Tracker t;
+  return t;
+}
+
+// Advisory XNU THREAD_AFFINITY_POLICY co-location hint for a driver workloop/worker thread.
+// On ARM64 kernels where ml_get_max_affinity_sets() == 0, thread_policy_set returns KERN_NOT_SUPPORTED;
+// callers must treat non-zero return as advisory only and never fail bring-up.
+inline kern_return_t hintWorkloopAffinity(thread_t thread, uint32_t intidValue, bool spread)
+{
+  if (!spread) return KERN_SUCCESS;
+  if (!thread) return KERN_INVALID_ARGUMENT;
+  const WorkloopHint hint = makeWorkloopHint(intidValue, true);
+  if (!hint.enabled) return KERN_INVALID_ARGUMENT;
+  thread_affinity_policy_data_t policy = {integer_t(hint.tag)};
+  return thread_policy_set(thread, THREAD_AFFINITY_POLICY, reinterpret_cast<thread_policy_t>(&policy),
+                           THREAD_AFFINITY_POLICY_COUNT);
+}
+
+inline kern_return_t hintCurrentWorkloopAffinity(uint32_t intidValue, bool spread)
+{
+  return hintWorkloopAffinity(current_thread(), intidValue, spread);
+}
+
+inline size_t formatSummary(char *buf, size_t size, bool spreadEnabled)
+{
+  return formatSummaryWith(tracker(), buf, size, spreadEnabled,
+                           [](char *dst, size_t cap, const char *fmt, ...) -> size_t {
+                             va_list ap;
+                             va_start(ap, fmt);
+                             const int n = vsnprintf(dst, cap, fmt, ap);
+                             va_end(ap);
+                             return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;
+                           });
+}
+
+inline size_t formatTable(char *buf, size_t size)
+{
+  return formatTableWith(buf, size, [](char *dst, size_t cap, const char *fmt, ...) -> size_t {
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    return n > 0 ? (size_t(n) < cap ? size_t(n) : cap - 1u) : 0u;
+  });
+}
+}  // namespace affinity
 
 // One mapping of device memory (uncached), kept for the life of the kext.
 inline uintptr_t mapDevice(uint64_t pa, uint64_t bytes)
@@ -312,13 +665,35 @@ struct SpiLine {
   IOReturn result;
   uint32_t readback;   // ArmCpu's readback: bit 0 Group 1, bit 1 enabled, bit 2 edge, bits 15:8 priority
   uint64_t router;
+  uint64_t requestedRouter;
+  uint32_t targetCpu;
+  bool spreadApplied;
+  const char *routeName;
   uintptr_t gicd;
   StormGuard guard;
   volatile uint64_t strays;
 
   bool live() const { return up && !tripped; }
   uint64_t count() const { return up ? armcpu_spi_count(id) : 0; }
-  IOReturn attach(uint32_t intidValue, bool edgeValue, void (*handler)(void *), void *context)
+  bool applyAffinity(bool spread)
+  {
+    const affinity::Decision d = affinity::selectTargetForIntid(id, spread);
+    targetCpu = d.valid ? d.targetCpu : 0u;
+    requestedRouter = d.valid ? d.irouter : affinity::kInvalidRouter;
+    routeName = d.name;
+    const bool wasSpread = spreadApplied;
+    spreadApplied = false;
+    if ((spread || wasSpread) && d.valid && gicd && affinity::isValidIntid(id) &&
+        d.irouter != affinity::kInvalidRouter) {
+      wr64(gicd + gicdIrouter(id), d.irouter);
+      dsb();
+      router = rd64(gicd + gicdIrouter(id));
+      spreadApplied = spread;
+    }
+    affinity::tracker().record(id, targetCpu, requestedRouter, router, spreadApplied, count(), routeName);
+    return spreadApplied;
+  }
+  IOReturn attachWithSpread(uint32_t intidValue, bool edgeValue, void (*handler)(void *), void *context, bool spread)
   {
     id = intidValue;
     edge = edgeValue;
@@ -329,7 +704,32 @@ struct SpiLine {
     if (!gicd) return result = kIOReturnNoMemory;   // no guard, no line
     result = armcpu_spi_attach(id, edge, handler, context, &readback, &router);
     up = result == kIOReturnSuccess;
+    if (up) {
+      (void)applyAffinity(spread);
+    } else {
+      const affinity::Decision d = affinity::selectTargetForIntid(id, spread);
+      targetCpu = d.valid ? d.targetCpu : 0u;
+      requestedRouter = d.valid ? d.irouter : affinity::kInvalidRouter;
+      routeName = d.name;
+      spreadApplied = false;
+    }
     return result;
+  }
+  IOReturn attach(uint32_t intidValue, bool edgeValue, void (*handler)(void *), void *context)
+  {
+    return attachWithSpread(intidValue, edgeValue, handler, context, irqSpreadEnabled());
+  }
+  int formatDiag(char *buf, size_t size) const
+  {
+    if (!buf || size == 0u) return 0;
+    const uint32_t spi = affinity::isValidIntid(id) ? (id - affinity::kMinSpiIntid) : 0u;
+    uint32_t actCpu = 0u;
+    const bool validAct = affinity::decodeIrouterCpu(router, &actCpu);
+    return snprintf(buf, size,
+                    "spi=%u intid=%u name=%s target_cpu=%u act_cpu=%d req=0x%llx router=0x%llx spread=%u count=%llu",
+                    spi, id, routeName ? routeName : "unknown", targetCpu, validAct ? int(actCpu) : -1,
+                    (unsigned long long)requestedRouter, (unsigned long long)router, spreadApplied ? 1u : 0u,
+                    (unsigned long long)count());
   }
   void disable()
   {

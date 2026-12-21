@@ -299,9 +299,10 @@ struct IrisIrqBridge {
     const IOReturn r = line.attach(pianoirq::intid(pianoirq::kSpiIris), false, &IrisIrqBridge::isr, this);
     ctrl.attached = (r == kIOReturnSuccess);
     ctrl.pollingFallback = !ctrl.attached;
-    note("irq: SPI %u (INTID %u) attach=%s rc=%#x readback=%08x router=%#llx", pianoirq::kSpiIris,
-         pianoirq::intid(pianoirq::kSpiIris), ctrl.attached ? "ok" : "fallback-poll", r, line.readback,
-         (unsigned long long)line.router);
+    note("irq: SPI %u (INTID %u) attach=%s rc=%#x readback=%08x router=%#llx target_cpu=%u req=%#llx spread=%u",
+         pianoirq::kSpiIris, pianoirq::intid(pianoirq::kSpiIris), ctrl.attached ? "ok" : "fallback-poll", r, line.readback,
+         (unsigned long long)line.router, line.targetCpu, (unsigned long long)line.requestedRouter,
+         line.spreadApplied ? 1u : 0u);
   }
 
   template <class Ops>

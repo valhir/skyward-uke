@@ -1126,8 +1126,9 @@ IOReturn PianoUsbHostNub::registerInterrupt(int source, OSObject *target, IOInte
     q.storm = pianoirq::stormGuard(window, 20000);
     const IOReturn r = q.line.attach(pianoirq::intid(pianohw::kDwc3Spi), false, nubPrimary, nullptr);
     if (r == kIOReturnSuccess)
-      note("nub: SPI %u (INTID %u, level) attached, readback %#x router %#llx; masked until enabled", pianohw::kDwc3Spi, q.line.id,
-           q.line.readback, (unsigned long long)q.line.router);
+      note("nub: SPI %u (INTID %u, level) attached, readback %#x router %#llx (target_cpu=%u req=%#llx spread=%u); masked until enabled",
+           pianohw::kDwc3Spi, q.line.id, q.line.readback, (unsigned long long)q.line.router, q.line.targetCpu,
+           (unsigned long long)q.line.requestedRouter, q.line.spreadApplied ? 1u : 0u);
     else
       note("nub: SPI %u not attached (%#x: taken by PianoDwc3's piano-usb-irq=1?): polled every 1 ms", pianohw::kDwc3Spi, r);
   }

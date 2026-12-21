@@ -137,6 +137,72 @@ int cleanThreadsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *
   note("clean threads now %d (machdep.piano_dpu_clean_threads)", value);
   return 0;
 }
+struct sysctl_oid gIrqSpreadOid, gIrqAffinityOid;
+bool gIrqAffinitySysctlsRegistered = false;
+uint32_t gIrqSpreadLive = 0;
+pianoirq::SpiLine *gIrqSpreadLine = nullptr;
+
+int irqSpreadSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gIrqSpreadLive, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  const bool enable = value != 0;
+  __atomic_store_n(&gIrqSpreadLive, uint32_t(enable ? 1u : 0u), __ATOMIC_RELEASE);
+  if (gIrqSpreadLine && gIrqSpreadLine->up) {
+    (void)gIrqSpreadLine->applyAffinity(enable);
+    note("irq-affinity: updated SPI %u target_cpu=%u req=%#llx router=%#llx spread=%u",
+         gIrqSpreadLine->id - pianoirq::affinity::kMinSpiIntid, gIrqSpreadLine->targetCpu,
+         (unsigned long long)gIrqSpreadLine->requestedRouter, (unsigned long long)gIrqSpreadLine->router,
+         gIrqSpreadLine->spreadApplied ? 1u : 0u);
+  }
+  return 0;
+}
+
+int irqAffinitySummarySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (gIrqSpreadLine && gIrqSpreadLine->up) {
+    pianoirq::affinity::tracker().updateCount(gIrqSpreadLine->id, gIrqSpreadLine->count());
+  }
+  char buf[2048];
+  const bool spread = __atomic_load_n(&gIrqSpreadLive, __ATOMIC_ACQUIRE) != 0;
+  size_t len = pianoirq::affinity::formatSummary(buf, sizeof buf, spread);
+  if (len + 1u < sizeof buf) len += pianoirq::affinity::formatTable(buf + len, sizeof buf - len);
+  if (len >= sizeof buf) len = sizeof buf - 1u;
+  buf[len] = '\0';
+  return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+void registerIrqAffinitySysctls(pianoirq::SpiLine *line)
+{
+  gIrqSpreadLine = line;
+  if (gIrqAffinitySysctlsRegistered) return;
+  __atomic_store_n(&gIrqSpreadLive, pianoirq::irqSpreadEnabled() ? 1u : 0u, __ATOMIC_RELEASE);
+  bzero(&gIrqSpreadOid, sizeof gIrqSpreadOid);
+  gIrqSpreadOid.oid_parent = &sysctl__machdep_children;
+  gIrqSpreadOid.oid_number = OID_AUTO;
+  gIrqSpreadOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gIrqSpreadOid.oid_name = "piano_irq_spread";
+  gIrqSpreadOid.oid_handler = irqSpreadSysctl;
+  gIrqSpreadOid.oid_fmt = "I";
+  gIrqSpreadOid.oid_descr = "Spread peripheral SPIs across E-cluster CPU0..2 via GICD_IROUTER (0=legacy CPU0, 1=spread)";
+  gIrqSpreadOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gIrqSpreadOid);
+
+  bzero(&gIrqAffinityOid, sizeof gIrqAffinityOid);
+  gIrqAffinityOid.oid_parent = &sysctl__machdep_children;
+  gIrqAffinityOid.oid_number = OID_AUTO;
+  gIrqAffinityOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gIrqAffinityOid.oid_name = "piano_irq_affinity";
+  gIrqAffinityOid.oid_handler = irqAffinitySummarySysctl;
+  gIrqAffinityOid.oid_fmt = "A";
+  gIrqAffinityOid.oid_descr = "Per-SPI E-cluster target CPU, GICD_IROUTER readback, and delivery counts";
+  gIrqAffinityOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gIrqAffinityOid);
+  gIrqAffinitySysctlsRegistered = true;
+}
+
 struct sysctl_oid gCleanThreadsOid;
 bool gCleanThreadsRegistered = false;
 
@@ -508,13 +574,16 @@ class KernelHw {
   void attachIrq()
   {
     const uint32_t id = pianoirq::intid(flip::kSpiMdss);
-    const IOReturn r = line.attach(id, false, &KernelHw::handler, this);
+    const bool spread = pianoirq::irqSpreadEnabled();
+    const IOReturn r = line.attachWithSpread(id, false, &KernelHw::handler, this, spread);
     const uint32_t rb = line.readback;
     attached = r == kIOReturnSuccess;
-    note("vsync: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
+    registerIrqAffinitySysctls(&line);
+    note("vsync: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx (target_cpu=%u req=%#llx spread=%u); %s",
          flip::kSpiMdss, id, attached ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1, (rb >> 8) & 0xff,
-         (unsigned long long)line.router, attached ? "INTF1's vsync wakes a latch wait, enabled only while a flush is pending"
-                                                   : "CTL_FLUSH polled instead");
+         (unsigned long long)line.router, line.targetCpu, (unsigned long long)line.requestedRouter, line.spreadApplied ? 1u : 0u,
+         attached ? "INTF1's vsync wakes a latch wait, enabled only while a flush is pending"
+                  : "CTL_FLUSH polled instead");
   }
   bool irqLive() const { return attached && line.live() && !miss.dead; }
   void irqMiss()
