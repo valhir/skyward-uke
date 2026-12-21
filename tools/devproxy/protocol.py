@@ -51,6 +51,17 @@ GATE_CONFIG = 1 << 0
 GATE_BOOT_ARG = 1 << 1
 GATE_ADT_PROP = 1 << 2
 
+# SM8635 (cliffs / muyu, qcom,llcc-v50) strictly read-only LLCC windows.
+# Mirrors kSm8635LlccReadOnlyRanges in DevProxyPolicy.h / MuyuGpuLlcc.h.
+SM8635_LLCC_BANK0_COMMON_BASE = 0x25034000
+SM8635_LLCC_BANK0_COMMON_SIZE = 0x00001000
+SM8635_LLCC_BROADCAST_BASE = 0x25800000
+SM8635_LLCC_BROADCAST_SIZE = 0x00022000
+SM8635_LLCC_READ_ONLY_RANGES = (
+    (SM8635_LLCC_BANK0_COMMON_BASE, SM8635_LLCC_BANK0_COMMON_SIZE, "llcc-bank0-common"),
+    (SM8635_LLCC_BROADCAST_BASE, SM8635_LLCC_BROADCAST_SIZE, "llcc-broadcast"),
+)
+
 
 class Status(IntEnum):
     OK = 0
@@ -127,6 +138,10 @@ def is_range_contained(addr: int, size: int, base: int, container_size: int) -> 
     return (addr - base) <= (container_size - size)
 
 
+def overlaps_llcc_read_only(addr: int, size: int) -> bool:
+    return any(ranges_overlap(addr, size, base, rsize) for base, rsize, _ in SM8635_LLCC_READ_ONLY_RANGES)
+
+
 @dataclass
 class PolicyConfig:
     """Client-side mirror of DevProxyPolicy for dry-run validation and mock transport."""
@@ -160,6 +175,8 @@ class PolicyConfig:
             return Status.OVERFLOW
         if self.overlaps_deny(addr, width):
             return Status.DRAM_EXCLUDED
+        if is_write and overlaps_llcc_read_only(addr, width):
+            return Status.READ_ONLY
         for r in self.allow:
             if is_range_contained(addr, width, r.base, r.size):
                 if is_write and (r.flags & FLAG_READ_ONLY):

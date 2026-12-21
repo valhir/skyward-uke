@@ -26,6 +26,16 @@
 		ramoops@a7000000     { compatible = "ramoops"; reg = <0 0xa7000000 0 0x00100000>; no-map; };
 		uefi-fd@a7100000     { reg = <0 0xa7100000 0 0x00300000>; no-map; };
 	};
+
+	// SM8635 LLCC v50 telemetry windows (read-only in MuyuDevProxy; matches MuyuGpuLlcc.h).
+	// Intentionally omits unixnu,adt-name so arm-io ranges remain unchanged.
+	cache-controller@25000000 {
+		compatible = "qcom,cliffs-llcc", "qcom,llcc-v50";
+		reg = <0x0 0x25034000 0x0 0x00001000>,
+		      <0x0 0x25800000 0x0 0x00022000>;
+		reg-names = "llcc0_common", "llcc_broadcast";
+		status = "okay";
+	};
 };
 
 // CPU 0..2: Cortex-A520 (E), CPU 3..6: Cortex-A720 (P), CPU 7: Cortex-X4 (P).
