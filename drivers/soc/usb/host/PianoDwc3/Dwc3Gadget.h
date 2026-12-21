@@ -212,17 +212,63 @@ public:
     return !(h->rd(DSTS) & DSTS_DEVCTRLHLT);
   }
 
-  // RUN_STOP off, then wait for the halt (true when halted). Outside the device role nothing is touched (false).
+  // Cleanly stop active non-EP0 transfers (ENDTRANSFER + FORCERM), disable non-EP0 endpoints,
+  // drain pending events (without dispatching handlers), clear RUN_STOP, and wait within waitMs
+  // for DSTS.DEVCTRLHLT. Outside the device role nothing is touched (false).
+  // Clean-room implementation from the Synopsys DWC3 device-mode halt programming model.
   bool halt(unsigned waitMs)
   {
     using namespace dwc3;
     if (!deviceRole()) return false;
-    h->wr(DCTL, h->rd(DCTL) & ~DCTL_RUN_STOP);
+    drainEvents();
+    const uint32_t dsts = h->rd(DSTS);
+    if (dsts == ~0u) return false;
+    if (!(dsts & DSTS_DEVCTRLHLT)) {
+      stopNonEp0();
+      if (!deviceRole()) return false;
+      drainEvents();
+    }
+    const uint32_t dctl = h->rd(DCTL);
+    if (dctl == ~0u) return false;
+    h->wr(DCTL, dctl & ~DCTL_RUN_STOP);
     for (unsigned i = 0; i < waitMs * 10; ++i) {
-      if (h->rd(DSTS) & DSTS_DEVCTRLHLT) return true;
+      if (!deviceRole()) return false;
+      const uint32_t s = h->rd(DSTS);
+      if (s != ~0u && (s & DSTS_DEVCTRLHLT)) {
+        drainEvents();
+        return true;
+      }
+      if ((i % 10) == 9) drainEvents();
       h->udelay(100);
     }
-    return (h->rd(DSTS) & DSTS_DEVCTRLHLT) != 0;
+    if (!deviceRole()) return false;
+    const uint32_t s = h->rd(DSTS);
+    const bool halted = s != ~0u && (s & DSTS_DEVCTRLHLT) != 0;
+    if (halted) drainEvents();
+    return halted;
+  }
+
+  // Acknowledge pending event-buffer entries without dispatching handle(), keeping
+  // ringPos aligned so event-ring backpressure cannot stall a device halt.
+  // Bounded to at most four ring-sized reads.
+  uint32_t drainEvents()
+  {
+    using namespace dwc3;
+    uint32_t total = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+      const uint32_t raw = h->rd(GEVNTCOUNT);
+      if (raw == ~0u) break;
+      const uint32_t count = raw & 0xffffu;
+      if (!count) break;
+      const uint32_t step = count > Layout::kEventBytes ? Layout::kEventBytes : (count & ~3u);
+      if (!step) break;
+      h->barrier();
+      ringPos = (ringPos + step) % Layout::kEventBytes;
+      h->wr(GEVNTCOUNT, step);
+      total += step;
+      if (count < Layout::kEventBytes) break;
+    }
+    return total;
   }
 
   // Process the pending events; returns how many.
@@ -479,6 +525,25 @@ private:
     return true;
   }
 
+  // Issue ENDTRANSFER + FORCERM on active non-EP0 endpoints and disable their DALEPENA bits
+  // before clearing DCTL.RUN_STOP. Stops immediately if the controller leaves the device role
+  // or a command times out so a wedged endpoint cannot stall shutdown indefinitely.
+  void stopNonEp0()
+  {
+    using namespace dwc3;
+    if (!deviceRole()) return;
+    for (unsigned phys = 2; phys < kPhys; ++phys) {
+      if (!ep[phys].busy) continue;
+      if (!deviceRole()) return;
+      const uint32_t timeoutsBefore = stats.cmdTimeouts;
+      endXfer(phys);
+      if (stats.cmdTimeouts != timeoutsBefore) break;
+    }
+    if (!deviceRole()) return;
+    const uint32_t enabled = h->rd(DALEPENA);
+    if (enabled != ~0u && (enabled & ~3u)) h->wr(DALEPENA, enabled & 3u);
+  }
+
   // END TRANSFER without the completion event: the 1 ms the programming model allows for it, then the TRB is ours again.
   void endXfer(unsigned phys)
   {
@@ -486,8 +551,9 @@ private:
     if (!ep[phys].busy) return;
     for (unsigned p = 0; p < kPorts; ++p)   // a port's bulk IN ended unfinished: its bytes may not have reached the host
       if (phys == physOf(bulkEp(p), true)) inEnded[p] += ep[phys].posted;
+    const uint32_t timeoutsBefore = stats.cmdTimeouts;
     cmd(phys, CMD_ENDTRANSFER | DEPCMD_FORCERM | depcmdParam(ep[phys].resource), 0, 0, 0, nullptr);
-    h->udelay(1000);
+    if (stats.cmdTimeouts == timeoutsBefore) h->udelay(1000);
     ep[phys].busy = false;
   }
 

@@ -7,6 +7,7 @@
 // notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. usb_gadget_host.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3Gadget.h"
+#include "DeviceLease.h"
 #include <cassert>
 #include <cstdarg>
 #include <cstdio>
@@ -37,8 +38,8 @@ struct FakeHal {
   bool quiet = true;
 
   FakeHal() { regs[GCTL] = 0x00102004; }   // the core's reset value on piano (C7, after USB30_PRIM_BCR): the device role
-  uint32_t rd(uint32_t off) { return regs[off]; }
-  void wr(uint32_t off, uint32_t v)
+  virtual uint32_t rd(uint32_t off) { return regs[off]; }
+  virtual void wr(uint32_t off, uint32_t v)
   {
     if (off >= 0xc800 && off < 0xca00 && (off & 0xf) == 0xc) { command((off - 0xc800) / 16, v); return; }
     if (off == GEVNTCOUNT) { assert(v <= regs[off]); regs[off] -= v; return; }
@@ -926,11 +927,141 @@ static void hostRoleRefused()
   }
 }
 
+// Repeated sleep/wake halt test (with NCM + ACM active transfers and unread events):
+// verifies ENDTRANSFER is issued on active non-EP0 endpoints and non-EP0 DALEPENA bits
+// are cleared before DCTL.RUN_STOP is cleared, GEVNTCOUNT is drained without dispatching
+// stale events, delayed DEVCTRLHLT with mid-halt events succeeds within the timeout, and
+// a command timeout on ENDTRANSFER bounds further endpoint iterations cleanly.
+static void repeatedSleepPark()
+{
+  struct ParkHal : FakeHal {
+    bool clockedOn = true;
+    int haltDelayPolls = 0;
+    int haltPollsRemaining = 0;
+    int injectMidHaltEvents = 0;
+    bool timeoutEndXfer = false;
+    bool runStopCleared = false;
+    bool endXferBeforeRunStop = false;
+    bool dalepenaClearedBeforeRunStop = false;
+    unsigned endXferCount = 0;
+    bool clocked() { return clockedOn; }
+    uint32_t rd(uint32_t off) override
+    {
+      if (off == DSTS && haltPollsRemaining > 0) {
+        --haltPollsRemaining;
+        if (injectMidHaltEvents > 0) {
+          --injectMidHaltEvents;
+          devEvent(DEVT_LINK_CHANGE);
+        }
+        if (haltPollsRemaining == 0) regs[DSTS] |= DSTS_DEVCTRLHLT;
+      }
+      return FakeHal::rd(off);
+    }
+    void wr(uint32_t off, uint32_t v) override
+    {
+      if (off == DALEPENA && !(v & ~3u) && !runStopCleared) dalepenaClearedBeforeRunStop = true;
+      if (off == DCTL && (v & DCTL_CSFTRST)) {
+        for (auto &ep : eps) ep = EpModel{};
+        evWrite = 0;
+        regs[GEVNTCOUNT] = 0;
+      }
+      if (off == DCTL && !(v & DCTL_RUN_STOP) && !(v & DCTL_CSFTRST)) {
+        runStopCleared = true;
+        if (haltDelayPolls > 0) {
+          regs[off] = v;
+          regs[DSTS] &= ~DSTS_DEVCTRLHLT;
+          haltPollsRemaining = haltDelayPolls;
+          return;
+        }
+      }
+      if (off >= 0xc800 && off < 0xca00 && (off & 0xf) == 0xc && (v & 0xf) == CMD_ENDTRANSFER) {
+        const unsigned phys = (off - 0xc800) / 16;
+        if (phys >= 2) {
+          ++endXferCount;
+          if (!runStopCleared) endXferBeforeRunStop = true;
+          if (timeoutEndXfer) {
+            regs[off] = v | DEPCMD_CMDACT;   // leave CMDACT stuck to trigger bounded timeout
+            return;
+          }
+        }
+      }
+      FakeHal::wr(off, v);
+    }
+  };
+
+  ParkHal h;
+  G g{};
+  g.bind(&h, 1, kProduct, 0, true);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  for (unsigned cycle = 0; cycle < 12; ++cycle) {
+    CHECK(g.init() && g.run(10));
+    h.devEvent(DEVT_RESET);
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+    controlNoData(h, g, setupBytes(0x00, 5, uint16_t(1 + cycle), 0, 0));
+    controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+    controlNoData(h, g, setupBytes(0x01, 0x0b, 1, 3, 0));   // NCM data alt 1
+    h.tx[0] = "hello";
+    h.netTx.push_back(std::string(64, 'a'));
+    g.pump();
+    // Queue unread events to simulate event ring traffic right as suspend starts.
+    h.devEvent(DEVT_LINK_CHANGE);
+    h.devEvent(DEVT_LINK_CHANGE);
+    CHECK(h.regs[GEVNTCOUNT] > 0);
+    CHECK(h.eps[kNetOutPhys].active && h.eps[kNetInPhys].active);
+
+    const unsigned eventsBefore = g.stats.events;
+    h.runStopCleared = false;
+    h.endXferBeforeRunStop = false;
+    h.dalepenaClearedBeforeRunStop = false;
+    h.endXferCount = 0;
+    h.haltDelayPolls = (cycle % 3 == 0) ? 25 : 0;   // delayed DEVCTRLHLT on every 3rd cycle
+    h.injectMidHaltEvents = (cycle % 3 == 0) ? 3 : 0;
+
+    CHECK(parkDevice(h, g));
+    CHECK(h.endXferCount >= 2 && h.endXferBeforeRunStop);
+    CHECK(h.dalepenaClearedBeforeRunStop);
+    CHECK((h.regs[DALEPENA] & ~3u) == 0);
+    CHECK((h.regs[GEVNTSIZ] & GEVNTSIZ_INTMASK) != 0);
+    CHECK(h.regs[GEVNTCOUNT] == 0);
+    CHECK(!(h.regs[DCTL] & DCTL_RUN_STOP) && (h.regs[DSTS] & DSTS_DEVCTRLHLT));
+    CHECK(g.stats.events == eventsBefore);   // drained raw without dispatching handlers
+    CHECK(h.haltPollsRemaining == 0);
+    uint32_t waited = 0;
+    CHECK(g.softReset(true, &waited));       // match takeover(): soft reset on wake before init()
+  }
+
+  // Timeout guard: a stuck ENDTRANSFER stops issuing further endpoint commands cleanly.
+  CHECK(g.init() && g.run(10));
+  h.devEvent(DEVT_RESET);
+  h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+  h.devEvent(DEVT_CONNECT_DONE);
+  step(g);
+  controlNoData(h, g, setupBytes(0x00, 5, 1, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  controlNoData(h, g, setupBytes(0x01, 0x0b, 1, 3, 0));
+  h.tx[0] = "stuck";
+  h.netTx.push_back(std::string(64, 'b'));
+  g.pump();
+  h.runStopCleared = false;
+  h.endXferCount = 0;
+  h.haltDelayPolls = 0;
+  h.injectMidHaltEvents = 0;
+  h.timeoutEndXfer = true;
+  const unsigned timeoutsBefore = g.stats.cmdTimeouts;
+  CHECK(parkDevice(h, g));
+  CHECK(h.endXferCount == 1 && g.stats.cmdTimeouts == timeoutsBefore + 1);
+  h.timeoutEndXfer = false;
+  std::printf("repeated sleep park: 12 cycles + timeout guard passed\n");
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
   hostRoleRefused();
   sleepCycle(argc < 2);
+  repeatedSleepPark();
   goldenDescriptors();
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);

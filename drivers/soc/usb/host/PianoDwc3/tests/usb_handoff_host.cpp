@@ -3,6 +3,7 @@
 // with an ask in each state, when the asking side has its answer, and when the core is free for host mode; then a model of one
 // round (PianoUsbHost asks for the release, the thread parks; host mode; the core back in device mode, the reclaim, the takeover).
 #include "UsbHandoff.h"
+#include "DeviceLease.h"
 #include <cstdio>
 
 using namespace pianousb;
@@ -79,6 +80,51 @@ int main()
   t.ask = kAskReclaim;
   t.pass();
   CHECK(t.state == kHoDevice && t.takeovers == 2);
+
+  // Bounded wake recovery from kHoUnsafe / sleep-transition kHoFailed.
+  {
+    DeviceLease l;
+    l.state = kHoDevice;
+    // Healthy sleep/wake cycles do not consume wake recovery budget.
+    for (unsigned i = 0; i < 8; ++i) {
+      CHECK(l.onSleepPark(true) && l.state == kHoStarting && !l.sleepFailed);
+      l.awake = false;
+      CHECK(l.onWake() == WakeRecovery::none && l.state == kHoStarting);
+      l.awake = true;
+      l.noteTakeoverOk();
+      CHECK(l.state == kHoDevice && l.wakeRecoveries == 0);
+    }
+    // Sleep 9 hits kHoUnsafe -> wake recovers back to kHoStarting -> takeover succeeds -> budget resets.
+    CHECK(!l.onSleepPark(false) && l.state == kHoUnsafe && l.sleepFailed);
+    l.awake = false;
+    CHECK(l.onWake() == WakeRecovery::recovered && l.state == kHoStarting && l.wakeRecoveries == 1);
+    l.awake = true;
+    l.noteTakeoverOk();
+    CHECK(l.state == kHoDevice && !l.sleepFailed && l.wakeRecoveries == 0);
+    // Genuinely dead controller: bounded at kMaxWakeRecoveries (3), then stays kHoFailed safely.
+    CHECK(!l.onSleepPark(false) && l.state == kHoUnsafe);
+    for (unsigned i = 1; i <= DeviceLease::kMaxWakeRecoveries; ++i) {
+      l.awake = false;
+      CHECK(l.onWake() == WakeRecovery::recovered && l.state == kHoStarting && l.wakeRecoveries == i);
+      l.awake = true;
+      l.noteTakeoverFailed(true);
+      CHECK(l.state == kHoFailed && l.sleepFailed);
+    }
+    l.awake = false;
+    CHECK(l.onWake() == WakeRecovery::exhausted && l.state == kHoFailed &&
+          l.wakeRecoveries == DeviceLease::kMaxWakeRecoveries);
+    // Boot-time kHoFailed (sleepFailed == false) is not auto-recovered on wake.
+    DeviceLease bootFail;
+    bootFail.noteTakeoverFailed(false);
+    CHECK(bootFail.state == kHoFailed && !bootFail.sleepFailed);
+    CHECK(bootFail.onWake() == WakeRecovery::none && bootFail.state == kHoFailed);
+    // Borrower loan is never stolen by wake recovery.
+    DeviceLease loaned;
+    int token = 1;
+    loaned.state = kHoReleased;
+    loaned.borrower = &token;
+    CHECK(loaned.onWake() == WakeRecovery::none && loaned.state == kHoReleased && loaned.borrower == &token);
+  }
   if (failures) {
     std::printf("usb_handoff_host: %d failure(s)\n", failures);
     return 1;
