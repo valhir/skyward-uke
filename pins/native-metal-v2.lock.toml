@@ -20,6 +20,9 @@ patches = [
     "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch",
     "userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch",
     "userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch",
+    "userland/native-metal-v2/patches/0014-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch",
+    "userland/native-metal-v2/patches/0015-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch",
+    "userland/native-metal-v2/patches/0016-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch",
 ]
 
 [nativemetal_reference]
@@ -55,4 +58,7 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch" = "19370bf1145066d217515a66d6a3f833530cbf53a38c0457a262a6e6ff84e7e6"
 "userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch" = "f433f6a251705e98a2724bcb7a682be23026eb96ba4441fc455f5839d56feb7d"
 "userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch" = "800218e00ef92762884e61d62d846c8d25313c2c7ba21d801653c66bbdf56a82"
-"userland/native-metal-v2/patches/series" = "776cca44354b05151bf46b07934016678b78ffd9dcc5bccc254aa3ff9587fb0f"
+"userland/native-metal-v2/patches/0014-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch" = "0b0dab1d47309898f4e23d9ad25c37c4dea3e5cb5076bc600a012de5c645cac6"
+"userland/native-metal-v2/patches/0015-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch" = "2fdaeda79745c7ed82c64778ee8fa4b015eb98528f184cbb486a16bef906529b"
+"userland/native-metal-v2/patches/0016-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch" = "08ccc869b348b85979ff19d0bca220057c6315b1a6665f621102d37d1f5ebba3"
+"userland/native-metal-v2/patches/series" = "da1f3cc9969237667aff15b72d8f283194128be08f7dfe314c9e37b618758737"

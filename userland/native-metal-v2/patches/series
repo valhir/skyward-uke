@@ -11,3 +11,6 @@
 0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch
 0012-feat-air-cache-version-and-ro-first-lookup.patch
 0013-fix-air-nospill-gfx-fallback.patch
+0014-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch
+0015-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch
+0016-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch
