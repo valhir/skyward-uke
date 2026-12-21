@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 183 项；另有 3 个独立平台补丁，共 186 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 108 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 184 项；另有 3 个独立平台补丁，共 187 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 109 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 107 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 109 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -71,3 +71,7 @@
 
 - `local/muyu-sm8635-s2idle-addrs.patch`（`APSL-2.0`）：基于 `muyu-stock-abl.dtb` 全量审计修正残留 SM8750 地址与偏移（`PDC spi_cfg 0x17400000+0xf0`、`qcom,pdc-ranges` 与 `SPMI INTID 513`、`DISP_RSC tcs-offset 0x1c00` 与 `size 0x10000`、`sram@c3f0000` 边界断言 `0x400`），无条件拒绝 `GPIO 97`（`winZ11` 实测 `INTR_CFG=0x702`、`WAKEUP_PRESENT=0`）PDC 唤醒配置，并新增默认 `0`（显式 opt-in）的 `piano-sleep-pdc=0/1`、`piano-sleep-disp-rsc=0/1`、`piano-sleep-rpmh-flush=0/1` 隔离门控（由 `machdep.piano_sleep` 输出 `pdc=/disp_rsc=/rpmh_flush=`）。
 - 注意：`drivers/soc/usb/host/common/PianoIrq.h:366` 与 `drivers/soc/display/common/PianoIrq.h:369` 仍留有 `kPdcSpiCfg = 0x164400f0`（待独立驱动清理任务处理）。
+
+## SM8635 启动链 BCM 撤回与 `xo.lvl` 唤醒投票注记（`series` #184）
+
+- `local/muyu-sm8635-s2idle-bcm-all.patch`（`APSL-2.0`）：洁净室移植 `erhai-full` 提交 `77e8098`（启动链 `ACTIVE` TCS + 未使用 HLOS BCM 睡眠撤回）与 `bfbe2088`（`xo.lvl` `wake_val=3, sleep_val=0`）机制（零 GPL 代码复制），严格置于默认关闭（`0`）的 `piano-sleep-bcm-all=1` 之下（默认 `0` 零行为变更）；全部候选 BCM（19 项）与 ARC（13 项）均在初始化时严格对照 SM8635 `cmd-db`（`0x81c60000`）解析，缺失项跳过并打印；保留 `mmcx.lvl` 与 `lcx.lvl`/`lmx.lvl` ADSP handover 语义，并在 `machdep.piano_sleep` 输出 `bcm_all=0/1 (withdrawn=N)`。
