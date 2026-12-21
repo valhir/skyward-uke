@@ -132,4 +132,68 @@ inline bool WifiBootPower::setPower(WifiUserControl &owner, bool on) const
   owner.setPower(on);
   return true;
 }
+
+// Race-free generation-counter wait gate for parked/disabled radio worker threads.
+// Sample epoch() before inspecting lifecycle state; wait() skips sleeping if a
+// concurrent writer signaled after that sample (zero lost wakeups, zero polling).
+struct WifiParkGate {
+  uint32_t gen = 0;
+
+  uint32_t epoch() const { return __atomic_load_n(&gen, __ATOMIC_ACQUIRE); }
+
+  template <class Ops>
+  void signal(Ops &ops) {
+    ops.lock();
+    __atomic_add_fetch(&gen, 1u, __ATOMIC_RELEASE);
+    ops.wakeAll();
+    ops.unlock();
+  }
+
+  template <class Ops>
+  bool wait(Ops &ops, uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs) {
+    ops.lock();
+    bool slept = false;
+    if (__atomic_load_n(&gen, __ATOMIC_ACQUIRE) == seenEpoch) {
+      slept = true;
+      if (hasDeadline) ops.sleepMs(waitMs);
+      else ops.sleepForever();
+    }
+    ops.unlock();
+    return slept;
+  }
+};
+
+// Bounded retry interval while WifiUserControl::kCycle remains pending (e.g.
+// transient wifiOffPins() readback failure before radioOff() confirms).
+constexpr uint32_t kOffPinRetryMs = 20;
+
+enum class ParkWaitMode : uint8_t {
+  Stop = 0,
+  ContinueNow,
+  IdleForever,
+  OffPinRetry,
+  BackoffTimed,
+};
+
+struct ParkWaitPlan {
+  ParkWaitMode mode = ParkWaitMode::IdleForever;
+  uint64_t waitMs = 0;
+};
+
+// Pure wait decision for restartWait(): zero periodic wakeups when Wi-Fi is
+// disabled or parked for system sleep/idle; bounded retry only while kCycle
+// awaits physical pin confirmation; single timed sleep for failure backoff.
+inline ParkWaitPlan planParkWait(bool radioStopped, bool userParked, bool kCyclePending,
+                                 bool sysSleepParked, bool untilWake,
+                                 uint64_t nowMs, uint64_t untilMs)
+{
+  if (radioStopped) return {ParkWaitMode::Stop, 0};
+  if (userParked) {
+    if (kCyclePending) return {ParkWaitMode::OffPinRetry, kOffPinRetryMs};
+    return {ParkWaitMode::IdleForever, 0};
+  }
+  if (sysSleepParked || untilWake) return {ParkWaitMode::IdleForever, 0};
+  if (nowMs >= untilMs) return {ParkWaitMode::ContinueNow, 0};
+  return {ParkWaitMode::BackoffTimed, untilMs - nowMs};
+}
 }

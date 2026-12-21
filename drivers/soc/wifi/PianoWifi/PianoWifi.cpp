@@ -110,6 +110,7 @@ static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
 #include <Sm8750SmmuLock.h>
 #include "WifiSta.h"
 #include "WifiAssocSnapshot.h"
+#include "WifiPs.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
@@ -147,7 +148,7 @@ struct Args {
   bool l7Probe;
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
-  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, l8stats, bgScanS, phy, apple80211;
+  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, psTxExit, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, pollUs;
   uint32_t cal, fwlog, mlo, qmiStock, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev, rxHashPostVdev;
   char country[3];   // piano-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
@@ -371,8 +372,10 @@ void readArgs()
   // turns it on (1) or off (0) at run time, each change logged. piano-wifi-l8stats=0: no firmware device counters with the
   // status lines (by default they are asked for at each one, and the rates over its interval are printed with them).
   gArgs.ps = bootArg("piano-wifi-ps", 0) ? 1 : 0;
-  gArgs.psIdleMs = bootArg("piano-wifi-psidle", 200);
-  if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
+  gArgs.psIdleMs = staPsSanitizeIdleMs(bootArg("piano-wifi-psidle", kStaPsIdleDefaultMs));
+  // Optional host-driven TX exit-PS (0 = firmware-managed via TX_WAKE_THRESHOLD=1 + INACTIVITY_TIME;
+  // 1 = also send WMI_STA_POWERSAVE_MODE(0) on TX activity and re-enter after psidle ms).
+  gArgs.psTxExit = bootArg("piano-wifi-ps-txexit", 0) ? 1 : 0;
   gArgs.l8stats = bootArg("piano-wifi-l8stats", 1);
   // piano-wifi-phy=N (boot 10r): the most wanted PHY of a join: 0 legacy (54 Mbit/s), 1 HT, 2 HT/VHT, 3 HE (default). The
   // root-only sysctl machdep.piano_wifi_phy changes it at run time and makes the station join again with it.
@@ -4828,6 +4831,36 @@ Options gPowerOptions;
 volatile uint32_t gRadioStopped;
 volatile uint32_t gLadderActive;
 bool gStopLeftToLadder;   // stopRadio found the ladder's thread still at work and left the power-down to it (review F4)
+IOLock *gParkLock;
+WifiParkGate gParkGate;
+
+struct XnuParkOps {
+  void lock() { IOLockLock(gParkLock); }
+  void unlock() { IOLockUnlock(gParkLock); }
+  void wakeAll() { IOLockWakeup(gParkLock, &gParkGate, false); }
+  void sleepForever() { IOLockSleep(gParkLock, &gParkGate, THREAD_UNINT); }
+  void sleepMs(uint64_t ms) {
+    if (!ms) return;
+    const uint32_t clamped = ms > UINT32_MAX ? UINT32_MAX : uint32_t(ms);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(clamped, kMillisecondScale, &deadline);
+    IOLockSleepDeadline(gParkLock, &gParkGate, deadline, THREAD_UNINT);
+  }
+};
+
+void parkSignal()
+{
+  if (!gParkLock) return;
+  XnuParkOps ops;
+  gParkGate.signal(ops);
+}
+
+void parkWait(uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs)
+{
+  if (!gParkLock) return;
+  XnuParkOps ops;
+  gParkGate.wait(ops, seenEpoch, hasDeadline, waitMs);
+}
 
 void profileClear();
 
@@ -4839,6 +4872,7 @@ void stopRadio(const char *why)
   profileClear();   // the join profile does not outlive the radio
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+  parkSignal();
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
   while (__atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) && nowMs() < deadline) IOSleep(10);
   const bool ladderActive = __atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) != 0;
@@ -4877,6 +4911,7 @@ void parkRadio()
   const uint32_t sleep = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
   gStopWhy = "suspend";
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
+  parkSignal();
   const uint64_t started = nowMs(), deadline = started + 3500;
   while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && nowMs() < deadline) IOSleep(10);
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
@@ -4927,6 +4962,7 @@ void profileClear()
   gProfileFromMenu = false;
   if (gJoinRequest.nativeOwner) gJoinRequest.cancel();
   IOLockUnlock(gProfileLock);
+  parkSignal();
 }
 
 int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -4994,6 +5030,8 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *);
 int sysctlCurrentJoin(struct sysctl_oid *, void *, int, struct sysctl_req *);
 
 extern volatile uint32_t gPsWanted;   // (level 8's, below)
+extern volatile uint32_t gPsIdleMsWanted;
+extern volatile uint32_t gPsTxExitWanted;
 volatile uint32_t gPhyWanted, gPhyRejoinAsked;   // boot 10r: machdep.piano_wifi_phy (read at each join)
 volatile uint32_t gRxbaWanted, gRxbaRejoinAsked; // boot 10s: machdep.piano_wifi_rxba (read at each request)
 // machdep.piano_wifi_ps (boot 10q): the station's power save at run time, 0 off or 1 on; read by anyone, written by root. The
@@ -5013,7 +5051,35 @@ int sysctlPs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         incoming ? "on" : "off");
   return 0;
 }
-struct sysctl_oid gOidPs;
+int sysctlPsIdleMs(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gPsIdleMsWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming < 1 || incoming > int(kStaPsIdleMaxMs)) return EINVAL;
+  __atomic_store_n(&gPsIdleMsWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("PianoWifi: machdep.piano_wifi_ps_idle_ms=%d\n", incoming);
+  return 0;
+}
+int sysctlPsTxExit(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gPsTxExitWanted, __ATOMIC_ACQUIRE));
+  int err = SYSCTL_OUT(req, &value, sizeof value);
+  if (err || !req->newptr) return err;
+  int incoming = 0;
+  if (req->newlen != sizeof incoming) return EINVAL;
+  err = SYSCTL_IN(req, &incoming, sizeof incoming);
+  if (err) return err;
+  if (incoming != 0 && incoming != 1) return EINVAL;
+  __atomic_store_n(&gPsTxExitWanted, uint32_t(incoming), __ATOMIC_RELEASE);
+  IOLog("PianoWifi: machdep.piano_wifi_ps_txexit=%d\n", incoming);
+  return 0;
+}
+struct sysctl_oid gOidPs, gOidPsIdleMs, gOidPsTxExit;
 
 // A raw Apple80211 power request does not identify user intent. Root can arm
 // physical OFF explicitly; this is one-way for the rest of this boot.
@@ -5142,6 +5208,7 @@ extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile 
   const uint32_t generation = ++gProfileGeneration;
   gJoinRequest.accept(generation, nowMs(), __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
   IOLockUnlock(gProfileLock);
+  parkSignal();
   note("PianoWifiBootJoinReceiptV1: SET20 accepted; PianoWifiSET20Generation=%u", generation);
   note("PianoWifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
        generation, unsigned(incoming->ssid_len), piano_wifi_security_name(incoming->security),
@@ -5169,6 +5236,7 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
     if (!alreadyNative || operation == PIANO_WIFI_USER_OFF) gJoinRequest.cancel();
   }
   IOLockUnlock(gProfileLock);
+  parkSignal();
   note("PianoWifiPowerLifecycleV1 request %s serial %u: power %u, join %u, cycle %u",
        operation == PIANO_WIFI_USER_LEAVE ? "leave" : operation == PIANO_WIFI_USER_ON ? "on" : "off",
        WifiUserControl::serial(w), WifiUserControl::power(w) ? 1u : 0u, (w & WifiUserControl::kJoin) ? 1u : 0u,
@@ -5256,6 +5324,8 @@ void registerPsSysctl()
   note("PianoWifiBootPowerGuardV1 piano-wifi-boot-on=%u: unarmed OFF %s; only explicit root arm enables physical OFF",
        gBootPower.enabled ? 1u : 0u, gBootPower.enabled ? "refused" : "unrestricted");
   __atomic_store_n(&gPsWanted, gArgs.ps, __ATOMIC_RELEASE);
+  __atomic_store_n(&gPsIdleMsWanted, gArgs.psIdleMs, __ATOMIC_RELEASE);
+  __atomic_store_n(&gPsTxExitWanted, gArgs.psTxExit, __ATOMIC_RELEASE);
   gOidDatapath.oid_parent = &sysctl__machdep_children;
   gOidDatapath.oid_number = OID_AUTO;
   gOidDatapath.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
@@ -5276,6 +5346,30 @@ void registerPsSysctl()
   gOidPs.oid_version = SYSCTL_OID_VERSION;
   gOidPs.oid_refcnt = 0;
   sysctl_register_oid(&gOidPs);
+  gOidPsIdleMs.oid_parent = &sysctl__machdep_children;
+  gOidPsIdleMs.oid_number = OID_AUTO;
+  gOidPsIdleMs.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidPsIdleMs.oid_arg1 = nullptr;
+  gOidPsIdleMs.oid_arg2 = 0;
+  gOidPsIdleMs.oid_name = "piano_wifi_ps_idle_ms";
+  gOidPsIdleMs.oid_handler = sysctlPsIdleMs;
+  gOidPsIdleMs.oid_fmt = "I";
+  gOidPsIdleMs.oid_descr = "PianoWifi's STA PS inactivity timeout in ms (1..10000; root writes)";
+  gOidPsIdleMs.oid_version = SYSCTL_OID_VERSION;
+  gOidPsIdleMs.oid_refcnt = 0;
+  sysctl_register_oid(&gOidPsIdleMs);
+  gOidPsTxExit.oid_parent = &sysctl__machdep_children;
+  gOidPsTxExit.oid_number = OID_AUTO;
+  gOidPsTxExit.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidPsTxExit.oid_arg1 = nullptr;
+  gOidPsTxExit.oid_arg2 = 0;
+  gOidPsTxExit.oid_name = "piano_wifi_ps_txexit";
+  gOidPsTxExit.oid_handler = sysctlPsTxExit;
+  gOidPsTxExit.oid_fmt = "I";
+  gOidPsTxExit.oid_descr = "PianoWifi's STA PS host TX exit-PS: 0 firmware-managed, 1 explicit WMI exit on TX (root writes)";
+  gOidPsTxExit.oid_version = SYSCTL_OID_VERSION;
+  gOidPsTxExit.oid_refcnt = 0;
+  sysctl_register_oid(&gOidPsTxExit);
 }
 
 void registerJoinSysctl()
@@ -6073,10 +6167,9 @@ extern "C" int piano_wifi_set_country(const char *alpha2)
 // Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
 // association of `generation`), the firmware's device counters (the last answer) and the rates over a status interval.
 volatile uint32_t gPsWanted;
-struct PsState {
-  uint32_t applied = 0, generation = 0, step = 0, changes = 0;
-};
-PsState gPs;
+volatile uint32_t gPsIdleMsWanted = kStaPsIdleDefaultMs;
+volatile uint32_t gPsTxExitWanted;
+StaPsState gPs;
 struct VdevCounters {
   bool seen = false;
   uint32_t recordBytes = 0, answers = 0, asked = 0;
@@ -6609,41 +6702,35 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
   return true;
 }
 
-// The station's power save (boot 10q): once the port is open, the firmware is told what is wanted (the boot argument, then the
-// sysctl), each change logged; level 7 turns it off at every join, so a new association starts from off. One command per turn.
-__attribute__((noinline)) void psTurn()
+// The station's power save (WifiPs.h): once the port is open, configure inactivity time, beacon/DTIM RX wake policy,
+// TX wake threshold, and mode via WMI (default off; toggled by piano-wifi-ps / machdep.piano_wifi_ps). When
+// machdep.piano_wifi_ps_txexit=1, TX bursts explicitly exit PS via WMI and re-enter after ps_idle_ms of quiet.
+__attribute__((noinline)) void psTurn(uint64_t now)
 {
-  if (gPs.generation != gNetLink.generation) {
-    gPs.generation = gNetLink.generation;
-    gPs.applied = 0;
-    gPs.step = 0;
-  }
-  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
-  if (!want) gPs.step = 0;
-  if (want == gPs.applied && gPs.step == 0) return;
+  StaPsConfig cfg;
+  cfg.wanted = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) != 0;
+  cfg.idleMs = staPsSanitizeIdleMs(__atomic_load_n(&gPsIdleMsWanted, __ATOMIC_ACQUIRE));
+  cfg.txExitPs = __atomic_load_n(&gPsTxExitWanted, __ATOMIC_ACQUIRE) != 0;
+  cfg.paused = false;
+  const StaPsAction action = gPs.nextAction(gNetLink.generation, cfg, now);
+  if (action == StaPsAction::None) return;
   WmiWriter w;
-  uint32_t n = 0;
-  if (want && gPs.step == 0)
-    n = assocBuildStaPsParam(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, kWmiStaPsParamInactivityTime, gArgs.psIdleMs);
-  else
-    n = assocBuildPowersaveMode(w, gL8Out, sizeof gL8Out, gLink.options.vdevId, want ? kWmiStaPsOn : kWmiStaPsOff);
+  const uint32_t n = staPsBuildAction(action, w, gL8Out, sizeof gL8Out, gLink.options.vdevId, cfg.idleMs);
   const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
-  if (rc == 0) return;   // the transport is busy: the next turn
+  if (rc == 0) return;   // transport busy: retry next turn
   if (rc < 0) {
-    note("level 8: power save %s: the command could not be sent (it stays %s)", want ? "on" : "off", gPs.applied ? "on" : "off");
-    gPs.step = 0;
-    gPs.applied = want;   // not tried again until the next change
+    gPs.completeAction(action, cfg, rc);
+    note("level 8: power save action %u failed (stays %s)", unsigned(action), gPs.applied ? "on" : "off");
     return;
   }
-  if (want && gPs.step == 0) {
-    gPs.step = 1;   // the inactivity time first, then the mode
-    return;
-  }
-  gPs.step = 0;
-  gPs.applied = want;
-  ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.piano_wifi_ps)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
+  const bool modeChanged = gPs.completeAction(action, cfg, rc);
+  if (!modeChanged) return;
+  const char *reason = (action == StaPsAction::SendModeOff && cfg.wanted && cfg.txExitPs) ? "TX exit-PS"
+                       : (action == StaPsAction::SendModeOn && gPs.txReentries)          ? "idle re-entry"
+                                                                                         : "machdep.piano_wifi_ps";
+  note("level 8: power save %s (mode %u, idle %u ms, txexit %u), assoc gen %u, change %u (exits %u, reentries %u, %s)",
+       gPs.applied ? "on" : "off", gPs.applied, gPs.appliedIdleMs, cfg.txExitPs ? 1u : 0u, gPs.generation, gPs.changes,
+       gPs.txExits, gPs.txReentries, reason);
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
@@ -7184,7 +7271,10 @@ bool level8Transmit(uint64_t now)
     IOLockUnlock(gTxLock);
     return step;
   });
-  if (sentAny) gL8.lastTrafficMs = now;
+  if (sentAny) {
+    gL8.lastTrafficMs = now;
+    if (gSta.authorized) gPs.noteTx(now);
+  }
   IOLockLock(gTxLock);
   if (slice == TxSlice::budget && netQueueCount(gTxQueue)) ++gTxBudget;
   const bool resume = netQueueResume(gTxQueue);
@@ -7229,7 +7319,7 @@ bool level8Turn(uint64_t now)
     gL8.nextPointers = now - gL8.associatedAt < 1000 ? now + 50 : now - gL8.associatedAt < 10000 ? now + 1000 : 0;
   }
   if (gL8.live && !gRelRecordsLogged && gDp.st.relRecorded >= kDpRelRecords) level8Releases("after 16 releases", true);
-  if (gL8.live && gSta.authorized) psTurn();
+  if (gL8.live && gSta.authorized) psTurn(now);
   if (gArgs.l8status && gL8.live && now >= gL8.lastStatus + gArgs.l8status) {
     gL8.lastStatus = now;
     level8Status(now, "while associated");
@@ -8443,6 +8533,13 @@ IOService *PianoWifi::probe(IOService *provider, SInt32 *score)
 bool PianoWifi::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  if (!gParkLock) {
+    gParkLock = IOLockAlloc();
+    if (!gParkLock) {
+      note("start: IOLockAlloc(gParkLock) failed");
+      return false;
+    }
+  }
   if (gArgs.level >= 6) allocateLists();
   note("start: piano-wifi=%u spmi=%u smmu=%u cmddb=%u hwcg=%u delay=%u repeat=%u samples=%u (WCN7850 %04x:%04x on PCIe0 %#llx)",
        gArgs.level, gArgs.spmi, gArgs.smmu, gArgs.cmddb, gArgs.hwcg, gArgs.delay, gArgs.repeat, gArgs.samples, kEndpointVendor,
@@ -8560,6 +8657,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
       IOLog("PianoWifi: power: a system sleep (%u): the radio is stopped and powered down; the wake brings it up again "
             "(piano-wifi-sleepoff=2)\n",
             n);
+      parkSignal();
       thread_t t = nullptr;
       if (kernel_thread_start(&PianoWifi::parkThread, this, &t) != KERN_SUCCESS) {
         parkRadio();
@@ -8570,6 +8668,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
     }
     if (state == sm8750power::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+      parkSignal();
       IOLog("PianoWifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
     return sm8750power::kAckNow;
@@ -9163,6 +9262,8 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
   const uint64_t until = ended + waitMs;
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
+    // Sample before reading any lifecycle state so no concurrent signal can be lost before parkWait().
+    const uint32_t parkEpoch = gParkGate.epoch();
     if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
       if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       return false;
@@ -9189,9 +9290,14 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       userRestart = true;
       break;
     }
-    if (userParked && !WifiUserControl::power(gUserControl.read()) &&
-        !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) { IOSleep(20); continue; }
-    if (__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
+    const uint32_t stopReq = __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST);
+    if (userParked && !WifiUserControl::power(gUserControl.read()) && !stopReq) {
+      const bool cyclePending = (gUserControl.read() & WifiUserControl::kCycle) != 0;
+      const ParkWaitPlan plan = planParkWait(false, true, cyclePending, false, true, nowMs(), until);
+      parkWait(parkEpoch, plan.mode != ParkWaitMode::IdleForever, plan.waitMs);
+      continue;
+    }
+    if (stopReq) {
       if (!parked) {
         if (chipOn) {
           chipDown(power, opt);
@@ -9219,7 +9325,8 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
           parked = false;
           continue;
         }
-        if (!WifiUserControl::power(gUserControl.read())) { IOSleep(20); continue; }
+        // Loop back to the top so any pending radioOff confirmation completes before sleeping indefinitely.
+        if (!WifiUserControl::power(gUserControl.read())) continue;
         woke = true;
         break;
       }
@@ -9231,7 +9338,17 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       }
       if (!untilWake && nowMs() >= until) break;
     }
-    IOSleep(50);
+    const bool sysSleepParked = stopReq != 0 && parked;
+    const bool cyclePending = userParked && (gUserControl.read() & WifiUserControl::kCycle) != 0;
+    const ParkWaitPlan plan = planParkWait(__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) != 0,
+                                           userParked && !WifiUserControl::power(gUserControl.read()),
+                                           cyclePending, sysSleepParked, untilWake, nowMs(), until);
+    if (plan.mode == ParkWaitMode::Stop) {
+      if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
+      return false;
+    }
+    if (plan.mode == ParkWaitMode::ContinueNow) continue;
+    parkWait(parkEpoch, plan.mode != ParkWaitMode::IdleForever, plan.waitMs);
   }
   if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown that came with the wake: no pass begins (review F6)
     if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
