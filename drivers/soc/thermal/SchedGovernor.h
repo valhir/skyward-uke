@@ -218,6 +218,290 @@ constexpr uint32_t kDownRateLimitUs = 5000;
 constexpr uint32_t kMinDownHoldUs = 8000;   // sustained low demand required before stepping down (gov1 debounce)
 constexpr unsigned kWorkIntervalTypes = 16;
 
+// XNU work_interval create_flags type nibble (EXPORT_HDRS/bsd/sys/work_interval.h).
+constexpr uint32_t kWiTypeMask = 0xF0000000u;
+constexpr uint32_t kWiTypeDefault = 0x0u << 28;
+constexpr uint32_t kWiTypeCoreAudio = 0x1u << 28;
+constexpr uint32_t kWiTypeCaRenderServer = 0x2u << 28;
+constexpr uint32_t kWiTypeCaClient = 0x3u << 28;
+constexpr uint32_t kWiTypeHidDelivery = 0x4u << 28;
+constexpr uint32_t kWiTypeCoreMedia = 0x5u << 28;
+constexpr uint32_t kWiTypeArKit = 0x6u << 28;
+constexpr uint32_t kWiTypeFrameCompositor = 0x7u << 28;
+
+// ---------------------------------------------------------------------------
+// edge-frame-role: clean-room thread-role utilization clamp & colocation hint
+// Reference mechanism: WALT pipeline/colocation + uclamp semantics (no GPL code copied).
+// ---------------------------------------------------------------------------
+enum class FrameRole : uint8_t {
+  None = 0,
+  Compositor = 1,   // WindowServer / CA_RENDER_SERVER / FRAME_COMPOSITOR
+  CaRender = 2,     // CoreAnimation client render thread (CA_CLIENT)
+  AppMain = 3,      // Foreground app main / interactive DEFAULT interval
+  Background = 4,   // Utility / background / idle work
+  Count = 5,
+};
+
+struct FrameRolePolicy {
+  uint32_t uclampMin;     // kUtilOne units (clean-room minimum util floor)
+  uint32_t uclampMax;     // kUtilOne units (clean-room maximum util cap)
+  uint8_t preferredDom;   // preferred SM8635 domain (0=E, 1=P, 2=X4)
+  uint32_t floorKhz[3];   // per-domain role frequency floor (0 = none)
+};
+
+// Default SM8635 role table (subordinate to thermalCapKhz and OPP ceiling).
+constexpr FrameRolePolicy kFrameRolePolicies[unsigned(FrameRole::Count)] = {
+  // None
+  {0u, kUtilOne, 1u, {0u, 0u, 0u}},
+  // Compositor (WindowServer / FRAME_COMPOSITOR): colocate P/X4, knee floor
+  {kUtilOne / 2u, kUtilOne, 1u, {1344000u, 1593600u, 1651200u}},
+  // CaRender (CA_CLIENT): moderate-high floor, prefer P
+  {(kUtilOne * 3u) / 8u, kUtilOne, 1u, {1344000u, 1593600u, 1324800u}},
+  // AppMain (foreground interactive): light floor, prefer P/X4
+  {kUtilOne / 4u, kUtilOne, 1u, {0u, 1593600u, 1324800u}},
+  // Background (utility/background/idle): cap at E-core knee, prefer E
+  {0u, (kUtilOne * 3u) / 4u, 0u, {0u, 0u, 0u}},
+};
+
+inline FrameRole classifyFrameRole(uint32_t createFlags, uint32_t qosClass, bool isBgOrUtilClass)
+{
+  if (isBgOrUtilClass) return FrameRole::Background;
+  const uint32_t type = createFlags & kWiTypeMask;
+  if (type == kWiTypeCaRenderServer || type == kWiTypeFrameCompositor) return FrameRole::Compositor;
+  if (type == kWiTypeCaClient || type == kWiTypeArKit) return FrameRole::CaRender;
+  if (type == kWiTypeHidDelivery) return FrameRole::Compositor;
+  if (type == kWiTypeCoreAudio || type == kWiTypeCoreMedia) return FrameRole::CaRender;
+  // DEFAULT interval: classify interactive/user-initiated QoS (thread_qos_t >= 5 or QOS_CLASS >= 0x19) as AppMain.
+  if (qosClass == 0x21u || qosClass == 0x19u || qosClass == 5u || qosClass == 6u) return FrameRole::AppMain;
+  if (qosClass == 0x11u || qosClass == 0x09u || qosClass == 1u || qosClass == 2u || qosClass == 3u)
+    return FrameRole::Background;
+  return FrameRole::None;
+}
+
+inline uint32_t clampUtilByRole(uint32_t util, FrameRole role)
+{
+  const unsigned idx = unsigned(role) < unsigned(FrameRole::Count) ? unsigned(role) : 0u;
+  const auto &pol = kFrameRolePolicies[idx];
+  if (util < pol.uclampMin) return pol.uclampMin;
+  if (util > pol.uclampMax) return pol.uclampMax;
+  return util;
+}
+
+// Per-domain short-lease frame-role tracker (zero permanent boosts; expires after ~2 frames idle).
+struct FrameRoleTracker {
+  static constexpr unsigned kMaxDomains = 4;
+  uint64_t leaseUntilAbs[kMaxDomains][unsigned(FrameRole::Count)]{};
+  uint64_t leaseGrants = 0u;
+  uint64_t leaseExpires = 0u;
+  uint64_t floorHits = 0u;
+  uint64_t roleNotify[unsigned(FrameRole::Count)]{};
+
+  void resetLeases()
+  {
+    for (unsigned d = 0; d < kMaxDomains; ++d) {
+      for (unsigned r = 0; r < unsigned(FrameRole::Count); ++r)
+        __atomic_store_n(&leaseUntilAbs[d][r], 0ull, __ATOMIC_RELEASE);
+    }
+  }
+
+  void noteRole(unsigned domain, FrameRole role, uint64_t now, uint64_t leaseDurationAbs, bool grantLease)
+  {
+    if (domain >= kMaxDomains) return;
+    const unsigned r = unsigned(role) < unsigned(FrameRole::Count) ? unsigned(role) : 0u;
+    __atomic_fetch_add(&roleNotify[r], 1ull, __ATOMIC_RELAXED);
+    if (!grantLease || role == FrameRole::None || !leaseDurationAbs) return;
+    if (role == FrameRole::Background) {
+      // Background never holds a frequency-floor lease.
+      return;
+    }
+    const uint64_t until = now + leaseDurationAbs;
+    uint64_t prev = __atomic_load_n(&leaseUntilAbs[domain][r], __ATOMIC_RELAXED);
+    if (!prev || now >= prev)
+      __atomic_fetch_add(&leaseGrants, 1ull, __ATOMIC_RELAXED);
+    while (until > prev &&
+           !__atomic_compare_exchange_n(&leaseUntilAbs[domain][r], &prev, until, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  void revokeRole(unsigned domain, FrameRole role)
+  {
+    if (domain >= kMaxDomains) return;
+    const unsigned r = unsigned(role) < unsigned(FrameRole::Count) ? unsigned(role) : 0u;
+    if (__atomic_exchange_n(&leaseUntilAbs[domain][r], 0ull, __ATOMIC_ACQ_REL) != 0ull)
+      __atomic_fetch_add(&leaseExpires, 1ull, __ATOMIC_RELAXED);
+  }
+
+  uint32_t activeFloorKhz(unsigned domain, uint64_t now, uint32_t maxKhz, uint32_t thermalCapKhz = 0u)
+  {
+    if (domain >= kMaxDomains || domain >= 3u || !maxKhz) return 0u;
+    uint32_t best = 0u;
+    for (unsigned r = 1u; r < unsigned(FrameRole::Background); ++r) {
+      const uint64_t until = __atomic_load_n(&leaseUntilAbs[domain][r], __ATOMIC_ACQUIRE);
+      if (!until) continue;
+      if (now >= until) {
+        if (__atomic_compare_exchange_n(&leaseUntilAbs[domain][r], const_cast<uint64_t *>(&until), 0ull,
+                                        false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+          __atomic_fetch_add(&leaseExpires, 1ull, __ATOMIC_RELAXED);
+        }
+        continue;
+      }
+      const uint32_t f = kFrameRolePolicies[r].floorKhz[domain];
+      if (f > best) best = f;
+    }
+    if (!best) return 0u;
+    const uint32_t cap = (thermalCapKhz && thermalCapKhz < maxKhz) ? thermalCapKhz : maxKhz;
+    const uint32_t clamped = best > cap ? cap : best;
+    __atomic_fetch_add(&floorHits, 1ull, __ATOMIC_RELAXED);
+    return clamped;
+  }
+
+  uint8_t activeMask(unsigned domain, uint64_t now) const
+  {
+    if (domain >= kMaxDomains) return 0u;
+    uint8_t mask = 0u;
+    for (unsigned r = 1u; r < unsigned(FrameRole::Count); ++r) {
+      const uint64_t until = __atomic_load_n(&leaseUntilAbs[domain][r], __ATOMIC_ACQUIRE);
+      if (until && now < until) mask = uint8_t(mask | (1u << r));
+    }
+    return mask;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// edge-three-pset (merged with PW2 Q3 background QoS pinned to E-cores):
+// Clean-room 3-cluster capacity/energy placement across SM8635 E(3xA520),
+// P(4xA720), and X4(1xX4) with single-counted thermal pressure feedback.
+// Reference mechanism: EAS 3-cluster capacity/energy model + thermal pressure (no GPL code copied).
+// ---------------------------------------------------------------------------
+struct Sm8635ClusterModel {
+  uint8_t clusterId;       // 0=E(3xA520), 1=P(4xA720), 2=X4(1xX4)
+  uint8_t coreCount;       // 3, 4, 1
+  uint32_t rawCapacity;    // IPC-normalized capacity at max non-turbo OPP (scale 0..1024)
+  uint32_t energyWeight;   // relative dynamic energy weight per unit work (lower is more efficient)
+};
+
+constexpr Sm8635ClusterModel kSm8635Clusters[3] = {
+  {0u, 3u, 360u, 1u},   // E-A520 (cpu 0..2)
+  {1u, 4u, 760u, 3u},   // P-A720 (cpu 3..6)
+  {2u, 1u, 1024u, 7u},  // Prime-X4 (cpu 7)
+};
+
+// Apply thermal/LMh clipping ONCE to avoid double-counting deliverable frequency loss.
+inline uint32_t effectiveClusterCapacity(uint32_t rawCapacity, uint32_t deliverableKhz, uint32_t maxKhz)
+{
+  if (!rawCapacity || !maxKhz) return 0u;
+  const uint32_t effKhz = (!deliverableKhz || deliverableKhz > maxKhz) ? maxKhz : deliverableKhz;
+  return uint32_t((uint64_t(rawCapacity) * uint64_t(effKhz)) / uint64_t(maxKhz));
+}
+
+struct ClusterPlacementInput {
+  uint32_t demandUtil = 0u;         // thread demand in kUtilOne units (0..kUtilOne)
+  FrameRole role = FrameRole::None;
+  bool bgOrUtilQos = false;         // true for PERFCONTROL_CLASS_IDLE / BACKGROUND / UTILITY
+  bool edgeThreePset = false;       // machdep.muyu_edge_three_pset (merges PW2 Q3 E-core pin)
+  bool pinBgToEcore = false;        // machdep.muyu_bg_qos_ecore_pin (standalone PW2 Q3)
+  uint32_t deliverableKhz[3]{};     // thermal/LMh-limited deliverable kHz per cluster (0 = maxKhz)
+  uint32_t maxKhz[3]{};             // max OPP kHz per cluster (0 = unthrottled full rawCapacity)
+  uint32_t loadPermille[3]{};       // current per-cluster load (0..1000 per core avg)
+};
+
+struct ClusterPlacementDecision {
+  uint8_t cluster = 1u;             // 0=E, 1=P, 2=X4
+  uint8_t reason = 0u;              // 0=default, 1=bg-ecore-pin, 2=energy-fit, 3=thermal-shed, 4=earliest-finish
+  bool bgPinnedToE = false;
+  uint32_t effCap[3]{};             // single-counted thermal-adjusted capacity per cluster
+};
+
+inline ClusterPlacementDecision selectCluster(const ClusterPlacementInput &in)
+{
+  ClusterPlacementDecision out{};
+  for (unsigned c = 0; c < 3u; ++c) {
+    out.effCap[c] = (in.maxKhz[c] > 0u)
+        ? effectiveClusterCapacity(kSm8635Clusters[c].rawCapacity, in.deliverableKhz[c], in.maxKhz[c])
+        : kSm8635Clusters[c].rawCapacity;
+  }
+
+  // PW2 Q3 (also merged into edge-three-pset): strictly pin utility/background/idle QoS to E-cores (cluster 0).
+  const bool pinBg = in.edgeThreePset || in.pinBgToEcore;
+  if (pinBg && (in.bgOrUtilQos || in.role == FrameRole::Background)) {
+    out.cluster = 0u;
+    out.reason = 1u;
+    out.bgPinnedToE = true;
+    return out;
+  }
+
+  if (!in.edgeThreePset) {
+    // Default legacy 2-class hint when edge-three-pset is OFF.
+    out.cluster = (in.demandUtil > (kUtilOne / 2u)) ? 2u : 1u;
+    out.reason = 0u;
+    return out;
+  }
+
+  // Normalize demand (0..1024 scale) with role clamp when applicable.
+  const uint32_t clamped = clampUtilByRole(in.demandUtil, in.role);
+  const uint32_t needCap = uint32_t((uint64_t(clamped) * 1024ull) / uint64_t(kUtilOne));
+  const bool x4Throttled = (out.effCap[2] < out.effCap[1]);
+
+  // Energy-aware placement: pick lowest-energy cluster with effective capacity >= demand and headroom (<85% busy).
+  // Reserve cluster 2 (X4) for heavy or deadline-critical work unless smaller clusters are saturated.
+  unsigned bestEnergy = 0xFFFFFFFFu;
+  int picked = -1;
+  for (unsigned c = 0; c < 3u; ++c) {
+    if (c == 0u && (in.role == FrameRole::Compositor || in.role == FrameRole::CaRender)) continue;
+    if (out.effCap[c] < needCap) continue;
+    if (in.loadPermille[c] >= 850u) continue;
+    if (c == 2u && x4Throttled && out.effCap[1] >= needCap && in.loadPermille[1] < 900u) {
+      // Thermal pressure feedback: avoid piling onto a thermally throttled single X4 core.
+      continue;
+    }
+    if (kSm8635Clusters[c].energyWeight < bestEnergy) {
+      bestEnergy = kSm8635Clusters[c].energyWeight;
+      picked = int(c);
+    }
+  }
+  if (picked >= 0) {
+    out.cluster = uint8_t(picked);
+    out.reason = (x4Throttled && picked == 1 && needCap > 360u) ? 3u : 2u;
+    return out;
+  }
+
+  // Overload / thermal-pressure fallback: pick cluster with earliest estimated completion time
+  // (proxy: lowest queue load scaled inversely by effective deliverable capacity).
+  uint64_t bestScore = ~0ull;
+  uint8_t bestCluster = x4Throttled ? 1u : 2u;
+  for (unsigned c = 0; c < 3u; ++c) {
+    if (!out.effCap[c]) continue;
+    if (c == 0u && (in.role == FrameRole::Compositor || in.role == FrameRole::CaRender)) continue;
+    const uint64_t queueFactor = uint64_t(in.loadPermille[c]) + 100ull;
+    const uint64_t score = (queueFactor * 1024ull) / uint64_t(out.effCap[c]);
+    if (score < bestScore) {
+      bestScore = score;
+      bestCluster = uint8_t(c);
+    }
+  }
+  out.cluster = bestCluster;
+  out.reason = (x4Throttled && bestCluster == 1u) ? 3u : 4u;
+  return out;
+}
+
+struct ClusterPlacementStats {
+  uint64_t bgEcorePins = 0u;
+  uint64_t thermalSheds = 0u;
+  uint64_t energyPicks = 0u;
+  uint64_t overloadPicks = 0u;
+  uint64_t clusterPicks[3]{};
+
+  void record(const ClusterPlacementDecision &d)
+  {
+    if (d.cluster < 3u) __atomic_fetch_add(&clusterPicks[d.cluster], 1ull, __ATOMIC_RELAXED);
+    if (d.bgPinnedToE) __atomic_fetch_add(&bgEcorePins, 1ull, __ATOMIC_RELAXED);
+    if (d.reason == 3u) __atomic_fetch_add(&thermalSheds, 1ull, __ATOMIC_RELAXED);
+    else if (d.reason == 2u) __atomic_fetch_add(&energyPicks, 1ull, __ATOMIC_RELAXED);
+    else if (d.reason == 4u) __atomic_fetch_add(&overloadPicks, 1ull, __ATOMIC_RELAXED);
+  }
+};
+
 // Frame-deadline DVFS helper (pure mechanism: required_freq = remaining_work / remaining_time_to_deadline).
 // Reference mechanism: EDF / deadline-driven DVFS floor (no GPL code copied).
 // Converts remaining work duration observed at refKhz into cycles, divides by remaining time to deadline
@@ -648,7 +932,7 @@ class Tracker {
   // while staying strictly subordinate to thermalCapKhz (and SM8635 SRB=1 background ceilings when idle).
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
                            uint32_t thermalCapKhz = 0, unsigned domain = 0,
-                           bool deadlineEnabled = false)
+                           bool deadlineEnabled = false, uint32_t roleFloorKhz = 0)
   {
     uint32_t peak = 0;
     bool hasEligibleWork = false;
@@ -672,6 +956,7 @@ class Tracker {
     const uint32_t compFloor = compositorFloorKhz(domain, now);
     uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     if (compFloor > floorKhz) floorKhz = compFloor;
+    if (roleFloorKhz > floorKhz) floorKhz = roleFloorKhz;
     uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     uint32_t dlFloor = 0u;
     if (deadlineEnabled) {
@@ -682,7 +967,7 @@ class Tracker {
           __atomic_fetch_add(&deadline[domain].floorHits, 1ull, __ATOMIC_RELAXED);
       }
     }
-    if (!hasEligibleWork && !inputFloor && !compFloor && !dlFloor && domain < kMaxDomains) {
+    if (!hasEligibleWork && !inputFloor && !compFloor && !dlFloor && !roleFloorKhz && domain < kMaxDomains) {
       const uint32_t bgCap = __atomic_load_n(&bgSrbCapKhz[domain], __ATOMIC_ACQUIRE);
       if (bgCap && (!cap || bgCap < cap)) cap = bgCap;
     }

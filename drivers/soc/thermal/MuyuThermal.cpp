@@ -13,6 +13,7 @@
 #include <string.h>
 #include "MuyuRpmhCmdDb.h"
 #include "Governor.h"
+#include "MuyuFrameDeadline.h"
 #include <Sm8750DisplayFollow.h>
 #include <kern/cpu_number.h>
 #include <sys/errno.h>
@@ -87,12 +88,18 @@ static constexpr unsigned kMaxLut = 40u;
 
 static int gCpuGovernor = 0; // 0 = legacy polling governor (default), 1 = scheduler-driven PELT governor
 static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-deadline DVFS floor in gov1
+static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-role floor & uclamp hint
+static int gEdgeThreePset = 0;   // 0 = off (default), 1 = 3-cluster capacity/energy placement + thermal feedback (merges PW2 Q3)
+static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = PW2 Q3 pin utility/background/idle QoS to E-cores (cpu 0..2)
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
 static struct sysctl_oid gGovOid;
 static struct sysctl_oid gDeadlineDvfsOid;
+static struct sysctl_oid gEdgeFrameRoleOid;
+static struct sysctl_oid gEdgeThreePsetOid;
+static struct sysctl_oid gBgQosEcorePinOid;
 static struct sysctl_oid gCapPerfOid;
 static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
@@ -844,6 +851,16 @@ static void publish(IOService *svc, const Snapshot &s)
     svc->setProperty("WiLateTotal", wiLateTotal, 64);
     svc->setProperty("WiFloorHitsTotal", wiFloorHitsTotal, 64);
     svc->setProperty("WiOverrunTotal", wiOverrunTotal, 64);
+    number("EdgeFrameRole", uint32_t(__atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED)));
+    number("EdgeThreePset", uint32_t(__atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)));
+    number("BgQosEcorePin", uint32_t(__atomic_load_n(&gBgQosEcorePin, __ATOMIC_RELAXED)));
+    svc->setProperty("FrameRoleLeases", __atomic_load_n(&frameRoleTracker.leaseGrants, __ATOMIC_RELAXED), 64);
+    svc->setProperty("FrameRoleFloorHits", __atomic_load_n(&frameRoleTracker.floorHits, __ATOMIC_RELAXED), 64);
+    svc->setProperty("ClusterBgEcorePins", __atomic_load_n(&clusterPlacementStats.bgEcorePins, __ATOMIC_RELAXED), 64);
+    svc->setProperty("ClusterThermalSheds", __atomic_load_n(&clusterPlacementStats.thermalSheds, __ATOMIC_RELAXED), 64);
+    svc->setProperty("ClusterPicks0", __atomic_load_n(&clusterPlacementStats.clusterPicks[0], __ATOMIC_RELAXED), 64);
+    svc->setProperty("ClusterPicks1", __atomic_load_n(&clusterPlacementStats.clusterPicks[1], __ATOMIC_RELAXED), 64);
+    svc->setProperty("ClusterPicks2", __atomic_load_n(&clusterPlacementStats.clusterPicks[2], __ATOMIC_RELAXED), 64);
     if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
     else svc->removeProperty("BatteryPercent");
     auto temperature = [svc](const char *key, int32_t value) {
@@ -1512,6 +1529,66 @@ bool MuyuThermal::start(IOService *provider)
     gDeadlineDvfsOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDeadlineDvfsOid);
 
+    auto roleCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        if (!value)
+            frameRoleTracker.resetLeases();
+        return 0;
+    };
+    gEdgeFrameRoleOid.oid_parent = &sysctl__machdep_children;
+    gEdgeFrameRoleOid.oid_number = OID_AUTO;
+    gEdgeFrameRoleOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gEdgeFrameRoleOid.oid_name = "muyu_edge_frame_role";
+    gEdgeFrameRoleOid.oid_arg1 = &gEdgeFrameRole;
+    gEdgeFrameRoleOid.oid_arg2 = 0;
+    gEdgeFrameRoleOid.oid_handler = roleCtl;
+    gEdgeFrameRoleOid.oid_fmt = "I";
+    gEdgeFrameRoleOid.oid_descr = "V1 edge-frame-role clean-room uclamp/colocation lease floor (0=off, 1=on)";
+    gEdgeFrameRoleOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gEdgeFrameRoleOid);
+
+    auto boolCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        return 0;
+    };
+    gEdgeThreePsetOid.oid_parent = &sysctl__machdep_children;
+    gEdgeThreePsetOid.oid_number = OID_AUTO;
+    gEdgeThreePsetOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gEdgeThreePsetOid.oid_name = "muyu_edge_three_pset";
+    gEdgeThreePsetOid.oid_arg1 = &gEdgeThreePset;
+    gEdgeThreePsetOid.oid_arg2 = 0;
+    gEdgeThreePsetOid.oid_handler = boolCtl;
+    gEdgeThreePsetOid.oid_fmt = "I";
+    gEdgeThreePsetOid.oid_descr = "V1 3-cluster E/P/X4 placement with thermal pressure + PW2 Q3 E-core BG pin (0=off, 1=on)";
+    gEdgeThreePsetOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gEdgeThreePsetOid);
+
+    gBgQosEcorePinOid.oid_parent = &sysctl__machdep_children;
+    gBgQosEcorePinOid.oid_number = OID_AUTO;
+    gBgQosEcorePinOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gBgQosEcorePinOid.oid_name = "muyu_bg_qos_ecore_pin";
+    gBgQosEcorePinOid.oid_arg1 = &gBgQosEcorePin;
+    gBgQosEcorePinOid.oid_arg2 = 0;
+    gBgQosEcorePinOid.oid_handler = boolCtl;
+    gBgQosEcorePinOid.oid_fmt = "I";
+    gBgQosEcorePinOid.oid_descr = "PW2 Q3 pin utility/background/idle QoS threads to E-cores cpu 0..2 (0=off, 1=on)";
+    gBgQosEcorePinOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gBgQosEcorePinOid);
+
     auto capCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);
         int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
@@ -1566,6 +1643,37 @@ IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void
         if (frameChanged || submits > old) noteFrame();
         if (p4) *static_cast<uint32_t *>(p4) = __atomic_load_n(&gParked, __ATOMIC_ACQUIRE);
         *static_cast<uint32_t *>(p2) = __atomic_load_n(&gGpuCapLevel, __ATOMIC_ACQUIRE);
+        return kIOReturnSuccess;
+    }
+    if (name && name->isEqualTo("muyu-thermal-deadline-snapshot")) {
+        if (!p1)
+            return kIOReturnBadArgument;
+        auto *snap = static_cast<MuyuFrameDeadlineSnapshot *>(p1);
+        *snap = MuyuFrameDeadlineSnapshot{};
+        snap->version = 1u;
+        const uint64_t now = mach_absolute_time();
+        uint64_t bestRemAbs = ~0ull;
+        for (unsigned d = 0; d < 3u; ++d) {
+            const auto &dd = tracker.deadline[d];
+            snap->notifyTotal += __atomic_load_n(&dd.notifyCount, __ATOMIC_RELAXED);
+            snap->lateTotal += __atomic_load_n(&dd.lateCount, __ATOMIC_RELAXED);
+            snap->overrunTotal += __atomic_load_n(&dd.overrunCount, __ATOMIC_RELAXED);
+            const uint64_t dl = __atomic_load_n(&dd.deadlineAbs, __ATOMIC_ACQUIRE);
+            const uint64_t est = __atomic_load_n(&dd.workEstAbs, __ATOMIC_ACQUIRE);
+            if (!dl || !est) continue;
+            const uint64_t remAbs = (dl > now) ? (dl - now) : 0ull;
+            if (!snap->valid || remAbs < bestRemAbs) {
+                bestRemAbs = remAbs;
+                snap->valid = 1u;
+                snap->activeDomain = d;
+                snap->wiRefKhz = __atomic_load_n(&dd.workRefKhz, __ATOMIC_ACQUIRE);
+                uint64_t remNs = 0ull, estNs = 0ull;
+                absolutetime_to_nanoseconds(remAbs, &remNs);
+                absolutetime_to_nanoseconds(est, &estNs);
+                snap->wiRemainingNs = remNs;
+                snap->wiWorkEstNs = estNs;
+            }
+        }
         return kIOReturnSuccess;
     }
     if (name && name->isEqualTo("muyu-thermal-frame")) {

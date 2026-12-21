@@ -4,6 +4,8 @@
 // XNU sched_perfcontrol csw / QUANTUM_EXPIRY callbacks and SM8635 3-domain EPSS fast-switch bridge.
 // The thread-load snapshots advance only on real context switches.
 governor::Tracker tracker;
+governor::FrameRoleTracker frameRoleTracker;
+governor::ClusterPlacementStats clusterPlacementStats;
 
 // Shared by scheduler callbacks, input boost, and the MuyuThermal control loop.
 struct SchedState {
@@ -76,6 +78,25 @@ inline bool deadlineDvfsActive() {
     return __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) == 1;
 }
 
+inline bool edgeFrameRoleActive() {
+    return __atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED) == 1;
+}
+
+inline bool edgeThreePsetActive() {
+    return __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED) == 1;
+}
+
+inline bool bgQosEcorePinActive() {
+    return __atomic_load_n(&gBgQosEcorePin, __ATOMIC_RELAXED) == 1;
+}
+
+inline bool isBgOrUtilClass(const struct perfcontrol_thread_data *thread) {
+    return thread &&
+           (thread->perfctl_class == PERFCONTROL_CLASS_IDLE ||
+            thread->perfctl_class == PERFCONTROL_CLASS_BACKGROUND ||
+            thread->perfctl_class == PERFCONTROL_CLASS_UTILITY);
+}
+
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
@@ -100,9 +121,12 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
+    const uint32_t roleFloor = edgeFrameRoleActive()
+        ? frameRoleTracker.activeFloorKhz(unsigned(d), timestamp, maxKhz, thermalCapKhz)
+        : 0u;
     const uint32_t reqKhz =
         tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d),
-                                deadlineDvfsActive());
+                                deadlineDvfsActive(), roleFloor);
     unsigned target = governor::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
@@ -150,6 +174,22 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
+    if (oncore && (edgeThreePsetActive() || bgQosEcorePinActive())) {
+        governor::ClusterPlacementInput in{};
+        const governor::ThreadLoad *tl = threadLoad(oncore);
+        in.demandUtil = tl ? tl->util : 0u;
+        in.bgOrUtilQos = isBgOrUtilClass(oncore);
+        in.role = in.bgOrUtilQos ? governor::FrameRole::Background : governor::FrameRole::None;
+        in.edgeThreePset = edgeThreePsetActive();
+        in.pinBgToEcore = bgQosEcorePinActive();
+        for (unsigned i = 0; i < schedState.domainCount && i < 3u; ++i) {
+            const uint32_t capIdx = __atomic_load_n(&schedState.sched[i].maxLevel, __ATOMIC_ACQUIRE);
+            const uint32_t dc = __atomic_load_n(&schedState.domains[i].count, __ATOMIC_ACQUIRE);
+            in.maxKhz[i] = schedState.maxKhz[i];
+            in.deliverableKhz[i] = (dc && capIdx < dc) ? schedState.domains[i].levels[capIdx].khz : in.maxKhz[i];
+        }
+        clusterPlacementStats.record(governor::selectCluster(in));
+    }
     updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
                     interactiveFloorEligible(oncore));
 }
@@ -178,7 +218,14 @@ void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     const uint32_t maxKhz = schedState.maxKhz[domIdx];
     tracker.recordWorkInterval(domIdx, now, wi->create_flags, wi->start, wi->finish, wi->deadline,
                                wi->next_start, curKhz, maxKhz);
-    if (!deadlineDvfsActive() || !schedGovernorActive() ||
+    const governor::FrameRole wiRole = governor::classifyFrameRole(wi->create_flags, wi->qos_class, false);
+    const uint64_t wiLeaseAbs = tracker.halfLife; // ~32 ms (~2 frames @ 60 Hz / ~4 @ 120 Hz)
+    frameRoleTracker.noteRole(domIdx, wiRole, now, wiLeaseAbs, edgeFrameRoleActive() && wi->finish == 0ull);
+    if (edgeFrameRoleActive() && wi->finish != 0ull && wi->next_start == 0ull)
+        frameRoleTracker.revokeRole(domIdx, wiRole);
+    const bool dlOn = deadlineDvfsActive();
+    const bool roleOn = edgeFrameRoleActive();
+    if ((!dlOn && !roleOn) || !schedGovernorActive() ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&schedState.domains[domIdx].count, __ATOMIC_ACQUIRE) ||
         !schedState.fcLock[domIdx]) return;
@@ -186,17 +233,20 @@ void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[domIdx].count ? schedState.domains[domIdx].levels[capIdx].khz : maxKhz;
-    const uint32_t dlFloor = tracker.deadlineFloorKhz(domIdx, now, curKhz, maxKhz, thermalCapKhz);
-    if (!dlFloor) return;
-    const unsigned target = ds.clampLevel(governor::slowestAtLeast(schedState.domains[domIdx], dlFloor));
+    const uint32_t dlFloor = dlOn ? tracker.deadlineFloorKhz(domIdx, now, curKhz, maxKhz, thermalCapKhz) : 0u;
+    const uint32_t roleFloor = roleOn ? frameRoleTracker.activeFloorKhz(domIdx, now, maxKhz, thermalCapKhz) : 0u;
+    const uint32_t floorReq = dlFloor > roleFloor ? dlFloor : roleFloor;
+    if (!floorReq) return;
+    const unsigned target = ds.clampLevel(governor::slowestAtLeast(schedState.domains[domIdx], floorReq));
     if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) return;
     if (!ds.shouldUpdate(now, true)) return;
-    __atomic_fetch_add(&tracker.deadline[domIdx].floorHits, 1ull, __ATOMIC_RELAXED);
+    if (dlFloor && dlFloor >= roleFloor)
+        __atomic_fetch_add(&tracker.deadline[domIdx].floorHits, 1ull, __ATOMIC_RELAXED);
     FcGuard guard(schedState.fcLock[domIdx]);
     if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         !schedGovernorActive() ||
-        !deadlineDvfsActive() ||
+        (!deadlineDvfsActive() && !edgeFrameRoleActive()) ||
         !schedState.ep[domIdx].ready()) return;
     const int appliedTarget = ds.commitEpss(schedState.ep[domIdx], schedState.domains[domIdx], target,
                                             mach_absolute_time, governor::FastRequest::RiseOnly);

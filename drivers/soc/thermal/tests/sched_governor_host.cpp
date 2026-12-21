@@ -334,6 +334,9 @@ struct sched_perfcontrol_callbacks {
 unsigned currentCpuNumber = 0;
 int cpu_number() { return int(currentCpuNumber); }
 int gCpuDeadlineDvfs = 0;
+int gEdgeFrameRole = 0;
+int gEdgeThreePset = 0;
+int gBgQosEcorePin = 0;
 sched_perfcontrol_callbacks installed{};
 [[maybe_unused]] void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *table, unsigned bytes)
 {
@@ -933,6 +936,157 @@ void testSm8635DeadlineDvfsFormulaAndGating()
     currentCpuNumber = 0;
 }
 
+void testSm8635EdgeFrameRole()
+{
+    // Role classification against real XNU work_interval create_flags nibbles.
+    CHECK(governor::classifyFrameRole(governor::kWiTypeCaRenderServer, 0, false) == governor::FrameRole::Compositor);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeFrameCompositor, 0, false) == governor::FrameRole::Compositor);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeCaClient, 0, false) == governor::FrameRole::CaRender);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeDefault, 0x21u, false) == governor::FrameRole::AppMain);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeDefault, 0x19u, false) == governor::FrameRole::AppMain);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeDefault, 0x11u, false) == governor::FrameRole::Background);
+    CHECK(governor::classifyFrameRole(governor::kWiTypeCaClient, 0x21u, true) == governor::FrameRole::Background);
+
+    // Clean-room uclamp bounds.
+    CHECK(governor::clampUtilByRole(0u, governor::FrameRole::Compositor) == governor::kUtilOne / 2u);
+    CHECK(governor::clampUtilByRole(governor::kUtilOne, governor::FrameRole::Background) ==
+          (governor::kUtilOne * 3u) / 4u);
+
+    // Integration: default OFF does not grant leases or raise EPSS.
+    gEdgeFrameRole = 0;
+    gCpuDeadlineDvfs = 0;
+    frameRoleTracker.resetLeases();
+    currentCpuNumber = 3; // dom1 (P-A720)
+    Sm8635EpssHarness hw;
+    clockNow = 300000;
+    perfcontrol_work_interval wi{};
+    wi.create_flags = governor::kWiTypeCaRenderServer;
+    wi.start = clockNow;
+    wi.finish = 0;
+    wi.deadline = clockNow + 8333;
+    installed.work_interval_notify(nullptr, &wi);
+    CHECK(frameRoleTracker.activeMask(1, clockNow + 100) == 0u);
+    CHECK(hw.perfSlot(1, 0) == 0u);
+
+    // Enable edge-frame-role: Compositor lease raises dom1 floor to P-knee (1593.6 MHz).
+    gEdgeFrameRole = 1;
+    clockNow += 1000;
+    wi.start = clockNow;
+    wi.deadline = clockNow + 8333;
+    installed.work_interval_notify(nullptr, &wi);
+    CHECK(frameRoleTracker.activeMask(1, clockNow + 100) != 0u);
+    CHECK(frameRoleTracker.leaseGrants >= 1u);
+    CHECK(hw.perfSlot(1, 0) >= 9u);
+    CHECK(schedState.domains[1].levels[hw.perfSlot(1, 0)].khz >= 1593600u);
+
+    // Thermal ceiling strictly overrides role floor.
+    schedState.sched[1].maxLevel = 5u;
+    schedState.sched[1].nextLevel = 0u;
+    schedState.sched[1].lastUpdate = 0u;
+    clockNow += 1000;
+    wi.start = clockNow;
+    wi.deadline = clockNow + 8333;
+    installed.work_interval_notify(nullptr, &wi);
+    CHECK(hw.perfSlot(1, 0) == 5u);
+
+    // Finish without next_start immediately revokes role lease.
+    clockNow += 1000;
+    wi.finish = clockNow;
+    wi.next_start = 0;
+    installed.work_interval_notify(nullptr, &wi);
+    CHECK(frameRoleTracker.activeMask(1, clockNow + 100) == 0u);
+
+    // Lease expires after ~halfLife (32 ms) without activity.
+    clockNow += 1000;
+    wi.finish = 0;
+    wi.start = clockNow;
+    installed.work_interval_notify(nullptr, &wi);
+    CHECK(frameRoleTracker.activeFloorKhz(1, clockNow + 100, 2803200u) == 1593600u);
+    CHECK(frameRoleTracker.activeFloorKhz(1, clockNow + tracker.halfLife + 1, 2803200u) == 0u);
+
+    gEdgeFrameRole = 0;
+    frameRoleTracker.resetLeases();
+    currentCpuNumber = 0;
+}
+
+void testSm8635EdgeThreePsetAndBgQosPin()
+{
+    // 1. Default OFF: legacy 2-class hint, no E-core pin.
+    {
+        governor::ClusterPlacementInput in{};
+        in.demandUtil = governor::kUtilOne / 4u;
+        in.bgOrUtilQos = true;
+        const auto d = governor::selectCluster(in);
+        CHECK(!d.bgPinnedToE && d.reason == 0u && d.cluster == 1u);
+    }
+
+    // 2. Standalone PW2 Q3 (bg-qos-ecore-pin=1): utility/background/idle pinned to E-cores (0).
+    {
+        governor::ClusterPlacementInput in{};
+        in.demandUtil = governor::kUtilOne; // even high util bg stays pinned to E-cores
+        in.bgOrUtilQos = true;
+        in.pinBgToEcore = true;
+        const auto d = governor::selectCluster(in);
+        CHECK(d.cluster == 0u && d.bgPinnedToE && d.reason == 1u);
+    }
+
+    // 3. edge-three-pset=1 merges PW2 Q3 E-core pin AND performs 3-cluster energy placement.
+    {
+        governor::ClusterPlacementInput bg{};
+        bg.bgOrUtilQos = true;
+        bg.edgeThreePset = true;
+        const auto dbg = governor::selectCluster(bg);
+        CHECK(dbg.cluster == 0u && dbg.bgPinnedToE && dbg.reason == 1u);
+
+        // Light foreground fits E-core energy-optimally.
+        governor::ClusterPlacementInput light{};
+        light.demandUtil = governor::kUtilOne / 5u; // ~205/1024 <= 360
+        light.edgeThreePset = true;
+        const auto dlight = governor::selectCluster(light);
+        CHECK(dlight.cluster == 0u && dlight.reason == 2u);
+
+        // Medium foreground (Compositor) skips E and fits P (cluster 1).
+        governor::ClusterPlacementInput mid{};
+        mid.demandUtil = governor::kUtilOne / 2u;
+        mid.role = governor::FrameRole::Compositor;
+        mid.edgeThreePset = true;
+        const auto dmid = governor::selectCluster(mid);
+        CHECK(dmid.cluster == 1u && dmid.reason == 2u);
+
+        // Heavy foreground goes to X4 (cluster 2) when unthrottled.
+        governor::ClusterPlacementInput heavy{};
+        heavy.demandUtil = (governor::kUtilOne * 9u) / 10u; // ~921/1024 > 760
+        heavy.edgeThreePset = true;
+        heavy.maxKhz[0] = 2000000u; heavy.deliverableKhz[0] = 2000000u;
+        heavy.maxKhz[1] = 2800000u; heavy.deliverableKhz[1] = 2800000u;
+        heavy.maxKhz[2] = 3000000u; heavy.deliverableKhz[2] = 3000000u;
+        const auto dheavy = governor::selectCluster(heavy);
+        CHECK(dheavy.cluster == 2u && dheavy.reason == 2u);
+
+        // Thermal pressure feedback: single-counted clipping throttles X4 below P -> sheds to P (reason=3).
+        heavy.deliverableKhz[2] = 1500000u; // effCap[2] = 512 < effCap[1] = 760
+        const auto dshed = governor::selectCluster(heavy);
+        CHECK(dshed.effCap[2] == 512u);
+        CHECK(dshed.effCap[1] == 760u);
+        CHECK(dshed.cluster == 1u && dshed.reason == 3u);
+    }
+
+    // 4. Integration via SchedulerCallbacks.inc csw hook.
+    clusterPlacementStats = {};
+    gEdgeThreePset = 1;
+    gBgQosEcorePin = 0;
+    Sm8635EpssHarness hw;
+    clockNow = 400000;
+    governor::ThreadLoad bgLoad{};
+    perfcontrol_thread_data bgT{PERFCONTROL_CLASS_BACKGROUND, &bgLoad};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+    installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &bgT, nullptr, nullptr);
+    CHECK(clusterPlacementStats.bgEcorePins == 1u);
+    CHECK(clusterPlacementStats.clusterPicks[0] == 1u);
+    gEdgeThreePset = 0;
+    gBgQosEcorePin = 0;
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -955,6 +1109,8 @@ int main()
     sm8635_callbacks::testSm8635DiagnosticsAndDeferredSecondaryDomains();
     sm8635_callbacks::testSm8635DebounceDownHoldAndCompositorFloor();
     sm8635_callbacks::testSm8635DeadlineDvfsFormulaAndGating();
+    sm8635_callbacks::testSm8635EdgeFrameRole();
+    sm8635_callbacks::testSm8635EdgeThreePsetAndBgQosPin();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;
