@@ -2,7 +2,7 @@
 // MuyuDevProxy: gated, root-only development register proxy kext (Asahi m1n1 proxy concept).
 //
 // Activation gate (ALL must be false for default production safety):
-//   - Misc.Debug.DevProxy=true (config hook placeholder until W6-2 wires MuyuConfig::get)
+//   - Misc.Debug.DevProxy=true (via MuyuConfig::get ADT injection from config.plist)
 //   - boot-arg alias: muyu-devproxy=1  (or boot-arg Misc.Debug.DevProxy=true)
 //   - ADT /chosen property: devproxy=1 (or devproxy=true / numeric 1)
 //
@@ -25,6 +25,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <Sm8750Spmi.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
@@ -73,10 +74,16 @@ void note(const char *fmt, ...)
   va_end(ap);
 }
 
-// Placeholder hook until W6-2 wires MuyuConfig::get("Misc.Debug.DevProxy").
 bool readMuyuConfigEnabled()
 {
-  return false;
+  MuyuConfig::Source src = MuyuConfig::Source::Default;
+  MuyuConfig::Options opts;
+  opts.adtPath = "/chosen";
+  opts.checkChosen = false;
+  opts.outSource = &src;
+  const bool enabled = MuyuConfig::get("Misc.Debug.DevProxy", false, opts);
+  // kGateConfig tracks config.plist-injected ADT property only; boot-args are reported via kGateBootArg.
+  return enabled && src == MuyuConfig::Source::Adt;
 }
 
 bool readAdtDevProxyFlag()
