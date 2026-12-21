@@ -1,0 +1,3 @@
+0001-ir3-dedup-preamble-slots.patch
+0002-ir3-fuse-subgroup-reduce-clusters.patch
+0003-ir3-opt-hoist-simplify-imul.patch

@@ -88,7 +88,13 @@ def check(legacy_risk=False):
     if (len(metal) != len(files) or set(metal) != files or
             [(folder / p).relative_to(ROOT).as_posix() for p in metal] != pinned):
         raise ValueError("NativeMetal series, disk and pins must agree in order")
-    print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)} patches checked")
+    mesa_folder = ROOT / "userland/native-metal-v2/mesa-patches"
+    mesa_series, mesa_files = inventory(mesa_folder)
+    mesa_pinned = lock["mesa"].get("patches", [])
+    if (len(mesa_series) != len(mesa_files) or set(mesa_series) != mesa_files or
+            [(mesa_folder / p).relative_to(ROOT).as_posix() for p in mesa_series] != mesa_pinned):
+        raise ValueError("Mesa ir3 series, disk and pins must agree in order")
+    print(f"XNU {len(series)}, platform {len(PLATFORM)}, NativeMetal {len(metal)}, Mesa ir3 {len(mesa_series)} patches checked")
     if legacy_risk:
         print(*risk_summary(series, index["patches"]), sep="\n")
         print("分类仅用于风险筛查，依赖见 docs/PATCH-CLEANUP-PLAN.md。待对照 muyu 实时 FDT/厂商模块核实")

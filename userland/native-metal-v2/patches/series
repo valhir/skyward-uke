@@ -11,3 +11,4 @@
 0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch
 0012-feat-air-cache-version-and-ro-first-lookup.patch
 0013-fix-air-nospill-gfx-fallback.patch
+0014-feat-air-bump-cache-rev-for-mesa-ir3-opts.patch

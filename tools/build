@@ -1106,13 +1106,23 @@ def native_metal_v2(output, inputs):
         if not req.exists():
             raise SystemExit(f'Missing required input for native-metal-v2: {req}')
 
+    mesa_patch_dir = REPO / 'userland/native-metal-v2/mesa-patches'
+    mesa_patches = lock['mesa'].get('patches', [])
     h = hashlib.sha256()
     for p in [REPO / 'pins/native-metal-v2.lock.toml', REPO / 'tools/build-native-metal-v2.py',
               REPO / 'userland/native-metal-v2/rust-pac-rewrite.py',
-              *sorted((REPO / 'userland/native-metal-v2/patches').glob('*'))]:
+              *sorted((REPO / 'userland/native-metal-v2/patches').glob('*')),
+              *(sorted(mesa_patch_dir.glob('*')) if mesa_patch_dir.is_dir() else [])]:
         if p.is_file():
             h.update(p.relative_to(REPO).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
     key = h.hexdigest()
+
+    mh = hashlib.sha256()
+    mh.update(lock['mesa']['commit'].encode() + b'\0')
+    for patch_rel in mesa_patches:
+        p = REPO / patch_rel
+        mh.update(patch_rel.encode() + b'\0' + p.read_bytes() + b'\0')
+    mesa_patch_key = mh.hexdigest()
 
     bundle_out = output / 'graphics/NativeAdrenoMetalV2.bundle'
     stamp = output / 'native-metal-v2.inputs.sha256'
@@ -1129,10 +1139,27 @@ def native_metal_v2(output, inputs):
         run('git', '-C', str(src_checkout), 'apply', str(REPO / patch_rel))
 
     mesa_checkout = nmv2_work / 'mesa-src'
+    mesa_stamp = nmv2_work / 'mesa-patches.sha256'
+    mesa_cloned = False
     if not (mesa_checkout / 'meson.build').is_file():
         shutil.rmtree(mesa_checkout, ignore_errors=True)
         run('git', 'clone', '--no-checkout', str(mesa_git), str(mesa_checkout))
         run('git', '-C', str(mesa_checkout), 'checkout', '-f', lock['mesa']['commit'])
+        mesa_cloned = True
+    if mesa_cloned or not mesa_stamp.is_file() or mesa_stamp.read_text() != mesa_patch_key:
+        if not mesa_cloned:
+            run('git', '-C', str(mesa_checkout), 'checkout', '-f', lock['mesa']['commit'])
+        for patch_rel in mesa_patches:
+            run('git', '-C', str(mesa_checkout), 'apply', str(REPO / patch_rel))
+        mesa_build = nmv2_work / 'mesa-arm64e'
+        if mesa_build.is_dir():
+            for lib_rel in ('src/freedreno/ir3/libfreedreno_ir3.a',
+                            'src/freedreno/common/libfreedreno_common.a',
+                            'src/compiler/nir/libnir.a'):
+                lib_path = mesa_build / lib_rel
+                if lib_path.is_file():
+                    lib_path.unlink()
+        mesa_stamp.write_text(mesa_patch_key)
 
     venv_dir = output / '.venv'
     if not (venv_dir / 'bin/python3').is_file():
