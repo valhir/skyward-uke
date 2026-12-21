@@ -19,7 +19,6 @@ GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]
 VER_RE = re.compile(r"^(?:[0-9]{1,3})(?:\.[0-9]{1,3}){0,2}$")
 BOOT_ARG_RE = re.compile(r"^-?[A-Za-z0-9_.-]+(?:=[!#-&(-~]+)?$")
 MUYU_KFEAT_VAL_RE = re.compile(r"^(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*)$")
-MUYU_KFEAT_KNOWN_MASK = 0x01FF
 UPPER_ALNUM_RE = re.compile(r"^[0-9A-Z]+$")
 
 TOP_KEYS = {"DeviceProperties", "NVRAM", "Kernel", "Misc", "PlatformInfo"}
@@ -107,7 +106,12 @@ def _check_boot_args_str(label: str, val: str, errors: list[str]) -> None:
                 if not MUYU_KFEAT_VAL_RE.fullmatch(raw_val):
                     errors.append(f"{label}: invalid muyu-kfeat value {raw_val!r} (expected hex 0x..., decimal, or octal)")
                 else:
-                    parsed = int(raw_val, 0)
+                    if raw_val.startswith(("0x", "0X")):
+                        parsed = int(raw_val, 16)
+                    elif raw_val.startswith("0") and len(raw_val) > 1:
+                        parsed = int(raw_val, 8)
+                    else:
+                        parsed = int(raw_val, 10)
                     if parsed > UINT32_MAX:
                         errors.append(f"{label}: muyu-kfeat value out of range (0..UINT32_MAX): {raw_val!r}")
         if key in seen:
@@ -523,6 +527,10 @@ def self_test() -> int:
     assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0x01ff"}}}}) == []
     assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0x0"}}}}) == []
     assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=511"}}}}) == []
+    assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0777"}}}}) == []
+    assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=00"}}}}) == []
+    ke_oct_bad = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=08"}}}})
+    assert any("invalid muyu-kfeat" in e for e in ke_oct_bad), ke_oct_bad
     ke_bad = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0xzzz"}}}})
     assert any("invalid muyu-kfeat" in e for e in ke_bad), ke_bad
     ke_missing = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat"}}}})
