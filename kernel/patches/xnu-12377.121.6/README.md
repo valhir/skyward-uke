@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 175 项；另有 3 个独立平台补丁，共 178 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 100 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 179 项；另有 3 个独立平台补丁，共 182 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 104 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,8 +18,19 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 100 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 104 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
+
+## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
+
+`series` 第 176–179 项新增 4 笔高收益补丁（除只读遥测外均**默认关闭**，待 CP3 A/B 与过夜浸泡验证）：
+
+- `local/cshash-native4k-stats.patch`：只读 `sysctl vm.cs_native4k_stats` 与 `csb_native4k_touched` 位图，零行为变更；同时统计单线程与 `cs-native4k-threads=N` 并行预哈希耗时。
+- `local/cshash-native4k-lazy.patch`（`cs-lazy=0` 默认关）：合并 UniXNU `cshash-native4k-lazy.patch` 与 `memwired-cs-lazy-page-chunks.patch`（31 块单页 chunk），按需验证 16 KiB 块；保留 `cs-native4k-skip=1` 优先权。
+- `local/memwired-kc-segment-release.patch`（`kc-segment-release=0` 默认关）：含 `vm_pages_radix_startup()`，开启 `kc-segment-release=1` 可回收约 40 MiB wired KC `__LINKEDIT`/`__BOOTDATA`/`__KLD`/`__KLDDATA`。
+- `local/xnuconfig-macos-idle-compressor.patch`（`vm-idle-compress=0` 默认关）：仅移植第 2 部分 `VM_idle_compress`（第 1 部分已在第 146 项），默认不启动线程。
+
+注：`switch-dyld-shared-region-lazy-cow.patch` 上游新文件标注 `GPL-2.0-only`（与 `APSL-2.0` 不兼容），未移植；完整清单与 CP3 计划见 [WAVE3-XNU-HIGH-PATCHES.md](../../../docs/WAVE3-XNU-HIGH-PATCHES.md)。
 
 ## 近期移植注记（UX3：混合共享着色器缓存视图）
 

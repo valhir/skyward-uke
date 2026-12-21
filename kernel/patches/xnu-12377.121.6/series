@@ -174,3 +174,7 @@ local/native-ktrace-bg-policy.patch
 local/xnuconfig-work-interval-counters.patch
 local/arm64-connectivity-tg-isolation.patch
 local/macos-locationd-state-deadlock.patch
+local/cshash-native4k-stats.patch
+local/cshash-native4k-lazy.patch
+local/memwired-kc-segment-release.patch
+local/xnuconfig-macos-idle-compressor.patch
