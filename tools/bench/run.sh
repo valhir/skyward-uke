@@ -5,7 +5,27 @@
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
-HOST="${MUYU_HOST:-10.66.255.43}"
+NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"
+WIFI_DEFAULT_HOST="10.66.255.43"
+if [ -n "${MUYU_HOST:-}" ]; then
+    HOST="$MUYU_HOST"
+elif [ -x "$DIR/../macos-lab/muyu-lab" ]; then
+    HOST="$("$DIR/../macos-lab/muyu-lab" select-host --ncm-host "$NCM_HOST" --wifi-host "$WIFI_DEFAULT_HOST" --timeout "${MUYU_PROBE_TIMEOUT_S:-1.0}" 2>/dev/null || echo "$WIFI_DEFAULT_HOST")"
+else
+    if python3 - "$NCM_HOST" 22 "${MUYU_PROBE_TIMEOUT_S:-1.0}" <<'PY' 2>/dev/null
+import socket, sys
+try:
+    with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=float(sys.argv[3])):
+        raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+PY
+    then
+        HOST="$NCM_HOST"
+    else
+        HOST="$WIFI_DEFAULT_HOST"
+    fi
+fi
 USER_NAME="${MUYU_USER:-muyu}"
 TAG="${1:-bench-$(date +%Y%m%dT%H%M%S)}"
 MAX_WAIT_S="${2:-180}"

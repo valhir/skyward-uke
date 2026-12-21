@@ -74,6 +74,7 @@
 #include "../common/PianoIrq.h"
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
+#include "NcmLab.h"           // D1 wired CDC-NCM lab mode policy
 #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
 #include <Sm8750UsbcContract.h>   // MuyuPower's USB-C relay (UCSI)
 #include <Sm8750AdspContract.h>   // MuyuPower's USB-C port events (the port notifications, read only)
@@ -106,6 +107,7 @@ struct Args {
   uint32_t diagnosticSeconds, back, csr, utmi, reset, smmu, slots, attach, irq, probe, a2, repeater, qmpMux;   // levels 5 and 6
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
   uint32_t adsp, diag, power;
+  ncmlab::NcmMode ncmMode;
 };
 Args gArgs;
 uint64_t gHostDeadline;
@@ -171,6 +173,11 @@ void readArgs()
     gArgs.smmu = bootArg("piano-usbhost-smmu", 2);
     if (gArgs.smmu > 2) gArgs.smmu = 2;
   }
+  char ncmBuf[16] = {};
+  const bool hasNcm = PE_parse_boot_argn("piano-usb-ncm", ncmBuf, sizeof ncmBuf);
+  uint32_t legacyNet = 0;
+  const bool hasLegacyNet = PE_parse_boot_argn("piano-usb-net", &legacyNet, sizeof legacyNet);
+  gArgs.ncmMode = ncmlab::parseNcmMode(hasNcm ? ncmBuf : nullptr, hasLegacyNet, legacyNet);
 }
 // The level that runs: 1 and 2 (read only), 3 (the port notifications), 4 (the UCSI client too), 5 (our xHCI probe), 6 (Apple's xHCI
 // on our nub); anything else runs as 2.
@@ -2649,6 +2656,13 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
     snprintf(hand, sizeof hand, "%s: controller %s, %u to host, %u to device, %u failed", gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
              roleName(rs.current), rs.toHost, rs.toDevice, rs.failures);
   self->setProperty("piano-usbhost-handoff", hand);
+  ncmlab::NcmMode activeNcmMode = gArgs.ncmMode;
+  if (gDwc3) {
+    if (OSString *ms = OSDynamicCast(OSString, gDwc3->getProperty("piano-usb-ncm"))) {
+      activeNcmMode = ncmlab::parseNcmMode(ms->getCStringNoCopy());
+    }
+  }
+  self->setProperty("piano-usbhost-ncm", ncmlab::ncmModeName(activeNcmMode));
   snprintf(line, size, "ucsi %s | port %s | orientation %s%s | vbus %s | role %s | hand-off %s",
            !ucsiOn ? "off" : w.ucsiReady ? "shared fresh" : "shared waiting/stale",
            !v.known ? "?" : !v.connected ? "empty" : w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "connected",
@@ -2793,7 +2807,15 @@ void portManager(IOService *self)
     const bool settling = settle.waiting(gLive.active && !gLoan.diagnostic && ready && v.connected &&
         v.role.role == Role::host && (v.vbus == 1 || gArgs.sinkHost) && epoch == gLive.epoch &&
         w.panSeen && usbMux(true, w.pan.mux) && v.ucsiO == gLive.cc && !v.agree, now);
-    SwitchAction a = rs.step((hostWitness || settling) ? Role::host : Role::device, v.connected, now);
+    ncmlab::NcmMode activeNcm = gArgs.ncmMode;
+    if (gDwc3) {
+      if (OSString *ms = OSDynamicCast(OSString, gDwc3->getProperty("piano-usb-ncm"))) {
+        activeNcm = ncmlab::parseNcmMode(ms->getCStringNoCopy());
+      }
+    }
+    // In piano-usb-ncm=1 (forceOn), keep device/NCM mode pinned and refuse/return from host mode.
+    const bool ncmForcesDevice = (activeNcm == ncmlab::NcmMode::forceOn);
+    SwitchAction a = rs.step((!ncmForcesDevice && (hostWitness || settling)) ? Role::host : Role::device, v.connected, now);
     if (!v.connected && !diagnostic) gLoan.disconnected();
     if (bootArg("piano-usbhost-test-loan", 0)) a = SwitchAction::none;
     if (diagnostic && ready && w.ucsiReady && gLoan.phase == LoanPhase::idle &&

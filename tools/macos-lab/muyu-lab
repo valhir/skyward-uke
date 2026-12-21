@@ -8,8 +8,10 @@
 #   bench    Run tools/bench/run.sh (remote) or run-auto-drag.sh (local) and emit JSON summary
 #   soak     Configurable soak loop with periodic health/dpu_us/PID/temp checks (aborts if SoC >= 80 C)
 #   power    Sample load_mW, battery V/I, SoC temp, and CPU residency/busy_pct
-#   ui-smoke Capture screen and run Vision OCR (ocr-frames.swift) to verify desktop, Dock, and menu bar
-#   daemon   Periodic heartbeat loop managed by launchd (com.muyu.lab.plist)
+#   ui-smoke    Capture screen and run Vision OCR (ocr-frames.swift) to verify desktop, Dock, and menu bar
+#   select-host Prefer USB-NCM wired endpoint (169.254.77.2:22) and fall back to Wi-Fi MUYU_HOST
+#   ncm-up      Configure tablet USB-NCM interface (169.254.77.2/24) via setup-ncm-tablet.sh
+#   daemon      Periodic heartbeat loop managed by launchd (com.muyu.lab.plist)
 #
 # Design references:
 #   - UniXNU-sheng scripts/macos-lab/{agent.sh,daemon.sh} (commit b33607a)
@@ -299,6 +301,121 @@ read_windowserver() {
     if command -v ps >/dev/null 2>&1; then
         ps -axo pid,etime,pcpu,rss,comm 2>/dev/null | awk '$5 ~ /(^|\/)WindowServer$/ {print $1, $2, $3, $4; exit}' || true
     fi
+}
+
+read_ncm_json() {
+    local target_mac="025049414e02"
+    if [ -n "${MUYU_LAB_NCM_CMD:-}" ]; then
+        local raw
+        raw="$(eval "$MUYU_LAB_NCM_CMD" 2>/dev/null || true)"
+        printf '{"interface":"en1","status":%s,"ip":null,"mac":"%s"}' "$(json_str "${raw:-unknown}")" "$target_mac"
+        return 0
+    fi
+    local iface="" state="missing" ip=""
+    if command -v ifconfig >/dev/null 2>&1; then
+        local info=""
+        info="$(ifconfig -a 2>/dev/null | NCM_MAC="$target_mac" python3 -c '
+import os, re, sys
+target = os.environ["NCM_MAC"].lower()
+cur = None
+blocks = {}
+for line in sys.stdin:
+    m = re.match(r"^([a-z0-9]+):\s+flags=", line)
+    if m:
+        cur = m.group(1)
+        blocks[cur] = [line]
+        continue
+    if cur:
+        blocks[cur].append(line)
+for name, lines in blocks.items():
+    text = "".join(lines)
+    e = re.search(r"\bether\s+([0-9a-fA-F:]{11,17})", text)
+    if not e:
+        continue
+    norm = "".join(p.zfill(2).lower() for p in e.group(1).split(":"))
+    if norm == target:
+        st = re.search(r"\bstatus:\s*(\S+)", text)
+        addr = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)", text)
+        print(f"{name}\t{st.group(1) if st else '\''up'\''}\t{addr.group(1) if addr else '\'''\''}")
+        raise SystemExit(0)
+' 2>/dev/null || true)"
+        if [ -n "$info" ]; then
+            IFS=$'\t' read -r iface state ip <<< "$info"
+        fi
+    fi
+    printf '{"interface":%s,"status":%s,"ip":%s,"mac":"%s"}' \
+        "$(json_str "${iface:-__NULL__}")" \
+        "$(json_str "${state:-missing}")" \
+        "$(json_str "${ip:-__NULL__}")" \
+        "$target_mac"
+}
+
+probe_tcp_port() {
+    local host="$1" port="$2" timeout_s="$3"
+    if [ -n "${MUYU_LAB_PROBE_CMD:-}" ]; then
+        eval "$MUYU_LAB_PROBE_CMD \"$host\" \"$port\" \"$timeout_s\"" >/dev/null 2>&1
+        return $?
+    fi
+    python3 - "$host" "$port" "$timeout_s" <<'PY'
+import socket, sys
+host, port, timeout_s = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+try:
+    with socket.create_connection((host, port), timeout=timeout_s):
+        raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+PY
+}
+
+cmd_select_host() {
+    local ncm_host="${MUYU_NCM_HOST:-169.254.77.2}"
+    local wifi_host="${MUYU_HOST:-10.66.255.43}"
+    local port="${MUYU_NCM_PORT:-22}"
+    local timeout_s="${MUYU_PROBE_TIMEOUT_S:-1.0}"
+    local json_out=0
+    local explicit_host=""
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --host) explicit_host="$2"; shift 2 ;;
+            --ncm-host) ncm_host="$2"; shift 2 ;;
+            --wifi-host) wifi_host="$2"; shift 2 ;;
+            --port) port="$2"; shift 2 ;;
+            --timeout) timeout_s="$2"; shift 2 ;;
+            --json) json_out=1; shift ;;
+            *)
+                printf '{"ok":false,"command":"select-host","error":"unknown argument: %s"}\n' "$(json_escape "$1")"
+                return 2
+                ;;
+        esac
+    done
+
+    local selected="$wifi_host" kind="wifi" ncm_ok="false"
+    if [ -n "$explicit_host" ]; then
+        selected="$explicit_host"
+        kind="explicit"
+    elif [ "${MUYU_LAB_DISABLE_NCM:-0}" != "1" ] && probe_tcp_port "$ncm_host" "$port" "$timeout_s"; then
+        selected="$ncm_host"
+        kind="ncm"
+        ncm_ok="true"
+    fi
+
+    if [ "$json_out" = "1" ]; then
+        printf '{"ok":true,"command":"select-host","host":%s,"kind":%s,"ncm_host":%s,"wifi_host":%s,"port":%s,"ncm_reachable":%s}\n' \
+            "$(json_str "$selected")" "$(json_str "$kind")" "$(json_str "$ncm_host")" \
+            "$(json_str "$wifi_host")" "$(json_num_or_null "$port")" "$ncm_ok"
+    else
+        printf '%s\n' "$selected"
+    fi
+}
+
+cmd_ncm_up() {
+    local helper="${SCRIPT_DIR}/setup-ncm-tablet.sh"
+    if [ ! -x "$helper" ]; then
+        printf '{"ok":false,"command":"ncm-up","error":"setup-ncm-tablet.sh not found","path":%s}\n' "$(json_str "$helper")"
+        return 1
+    fi
+    "$helper" "$@"
 }
 
 read_wifi_json() {
@@ -620,14 +737,15 @@ cmd_health() {
     muyucore_applied="$(read_muyucore_applied)"
     [ -n "$muyucore_applied" ] || muyucore_applied="__NULL__"
 
-    local wifi_json
+    local wifi_json ncm_json
     wifi_json="$(read_wifi_json)"
+    ncm_json="$(read_ncm_json)"
 
     local end_ms elapsed_ms
     end_ms="$(now_ms)"
     elapsed_ms=$((end_ms - start_ms))
 
-    printf '{"ok":true,"command":"health","timestamp":%s,"boot_session_uuid":%s,"uptime_s":%s,"loadavg":[%s,%s,%s],"kernel_version":%s,"osrelease":%s,"macos_version":%s,"macos_build":%s,"boot_args":%s,"hw_memsize":%s,"hw_ncpu":%s,"windowserver":{"pid":%s,"etime":%s,"pcpu":%s,"rss_kb":%s},"thermal":{"soc_c":%s,"cpu_c":%s,"gpu_c":%s,"ddr_c":%s,"battery_c":%s,"pmic_c":%s,"stage":%s,"band":%s,"gpu_cap":%s,"profile":%s,"gov":%s,"busy_pct":%s,"live_mhz":%s,"raw":%s},"power":{"ac":%s,"percent":%s,"load_mW":%s,"battery_mW":%s,"current_capacity":%s,"max_capacity":%s,"voltage_mV":%s,"amperage_mA":%s,"external_connected":%s,"is_charging":%s},"muyucore_applied":%s,"wifi":%s,"elapsed_ms":%s}\n' \
+    printf '{"ok":true,"command":"health","timestamp":%s,"boot_session_uuid":%s,"uptime_s":%s,"loadavg":[%s,%s,%s],"kernel_version":%s,"osrelease":%s,"macos_version":%s,"macos_build":%s,"boot_args":%s,"hw_memsize":%s,"hw_ncpu":%s,"windowserver":{"pid":%s,"etime":%s,"pcpu":%s,"rss_kb":%s},"thermal":{"soc_c":%s,"cpu_c":%s,"gpu_c":%s,"ddr_c":%s,"battery_c":%s,"pmic_c":%s,"stage":%s,"band":%s,"gpu_cap":%s,"profile":%s,"gov":%s,"busy_pct":%s,"live_mhz":%s,"raw":%s},"power":{"ac":%s,"percent":%s,"load_mW":%s,"battery_mW":%s,"current_capacity":%s,"max_capacity":%s,"voltage_mV":%s,"amperage_mA":%s,"external_connected":%s,"is_charging":%s},"muyucore_applied":%s,"wifi":%s,"ncm":%s,"elapsed_ms":%s}\n' \
         "$(json_str "$(iso_now)")" \
         "$(json_str "${boot_uuid:-__NULL__}")" \
         "$(json_num_or_null "$uptime_s")" \
@@ -664,6 +782,7 @@ cmd_health() {
         "$(json_str "${charging:-__NULL__}")" \
         "$(json_str "$muyucore_applied")" \
         "$wifi_json" \
+        "$ncm_json" \
         "$elapsed_ms"
 }
 
@@ -1092,8 +1211,10 @@ Commands:
   bench     Run window-drag benchmark and emit JSON
   soak      Run configurable soak loop with thermal abort (>= 80 C)
   power     Sample power, battery V/I, SoC temp, and CPU residency
-  ui-smoke  Capture screen and run OCR checks for desktop/Dock/menu bar
-  daemon    Run launchd-managed periodic health heartbeat loop
+  ui-smoke    Capture screen and run OCR checks for desktop/Dock/menu bar
+  select-host Print preferred tablet host (169.254.77.2 USB-NCM if TCP 22 open, else Wi-Fi)
+  ncm-up      Configure tablet USB-NCM interface (169.254.77.2/24)
+  daemon      Run launchd-managed periodic health heartbeat loop
 EOF
 }
 
@@ -1111,6 +1232,8 @@ case "$sub" in
     soak) cmd_soak "$@" ;;
     power) cmd_power "$@" ;;
     ui-smoke) cmd_ui_smoke "$@" ;;
+    select-host) cmd_select_host "$@" ;;
+    ncm-up) cmd_ncm_up "$@" ;;
     daemon) cmd_daemon "$@" ;;
     -h|--help|help) usage ;;
     *)

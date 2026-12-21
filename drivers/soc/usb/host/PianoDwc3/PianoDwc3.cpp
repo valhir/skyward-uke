@@ -20,8 +20,12 @@
 #include "UsbNet.h"
 #include "UsbIdle.h"
 #include "UsbCold.h"
+#include "NcmLab.h"
 #include "../common/PianoIrq.h"
 #include <IOKit/IOMessage.h>
+#include <sys/sysctl.h>
+
+SYSCTL_DECL(_kern);
 
 namespace {
 using namespace pianousbhost;
@@ -56,6 +60,48 @@ bool claimed, network;
 pianoirq::Waiter activity;
 bool suspending, deviceStopping;
 IONotifier *sleepNotifier;
+IOService *gDeviceService;
+volatile uint32_t gNcmMode = uint32_t(pianousbhost::ncmlab::NcmMode::off);
+struct sysctl_oid gNcmOid;
+
+pianousbhost::ncmlab::NcmMode readNcmModeArg()
+{
+  char buf[16] = {};
+  const bool hasNcm = PE_parse_boot_argn("piano-usb-ncm", buf, sizeof buf);
+  uint32_t legacy = 0;
+  const bool hasLegacy = PE_parse_boot_argn("piano-usb-net", &legacy, sizeof legacy);
+  return pianousbhost::ncmlab::parseNcmMode(hasNcm ? buf : nullptr, hasLegacy, legacy);
+}
+
+int ncmModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gNcmMode, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0 || value > 2) return EINVAL;
+  const auto mode = pianousbhost::ncmlab::ncmModeFromInt(uint32_t(value));
+  __atomic_store_n(&gNcmMode, uint32_t(mode), __ATOMIC_RELEASE);
+  if (gDeviceService) {
+    gDeviceService->setProperty("piano-usb-ncm", pianousbhost::ncmlab::ncmModeName(mode));
+  }
+  note("kern.piano_usb_ncm set to %s (%d); descriptor change applies on next takeover/reconnect",
+       pianousbhost::ncmlab::ncmModeName(mode), value);
+  activity.kick();
+  return 0;
+}
+
+void registerNcmSysctl()
+{
+  gNcmOid.oid_parent = &sysctl__kern_children;
+  gNcmOid.oid_number = OID_AUTO;
+  gNcmOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gNcmOid.oid_name = "piano_usb_ncm";
+  gNcmOid.oid_handler = ncmModeSysctl;
+  gNcmOid.oid_fmt = "I";
+  gNcmOid.oid_descr = "USB CDC-NCM lab mode (0=off, 1=force-on, 2=auto)";
+  gNcmOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gNcmOid);
+}
 
 IOReturn sleepNotice(void *, void *, natural_t msg, IOService *, void *, vm_size_t)
 {
@@ -203,11 +249,21 @@ void worker(void *ctx, wait_result_t)
   for (unsigned t = 0; t < gArgs.delay * 10 && !__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE); ++t)
     IOSleep(100);
   if (__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE)) { service->release(); return; }
-  const bool net = arg("piano-usb-net") == 1 && pianonet::init(&gadget.netStats) && pianonet::startThread(service);
+  const auto ncmMode = pianousbhost::ncmlab::ncmModeFromInt(__atomic_load_n(&gNcmMode, __ATOMIC_ACQUIRE));
+  const bool net = pianousbhost::ncmlab::ncmEnabledInGadget(ncmMode) && pianonet::init(&gadget.netStats) &&
+                   pianonet::startThread(service);
   IOLockLock(deviceGate);
   network = net;
   IOLockUnlock(deviceGate);
   service->setProperty("piano-usb-net", net);
+  service->setProperty("piano-usb-ncm", pianousbhost::ncmlab::ncmModeName(ncmMode));
+  if (net) {
+    service->setProperty("piano-usb-ncm-ip", pianousbhost::ncmlab::kLabTabletCidr);
+    service->setProperty("piano-usb-ncm-mac", pianousbhost::ncmlab::kLabDeviceMacStr);
+    note("CDC-NCM lab link enabled (mode=%s, tablet=%s, mac=%s)",
+         pianousbhost::ncmlab::ncmModeName(ncmMode), pianousbhost::ncmlab::kLabTabletCidr,
+         pianousbhost::ncmlab::kLabDeviceMacStr);
+  }
   uint32_t previous = ~0u;
   uint64_t last = nowMs();
   for (;;) {
@@ -265,6 +321,8 @@ class PianoDwc3 : public IOService {
     gPageLock = IOLockAlloc();
     auto fail = [&]() {
       if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+      if (gNcmOid.oid_parent) { sysctl_unregister_oid(&gNcmOid); gNcmOid.oid_parent = nullptr; }
+      gDeviceService = nullptr;
       if (deviceGate) { IOLockFree(deviceGate); deviceGate = nullptr; }
       if (gPageLock) { IOLockFree(gPageLock); gPageLock = nullptr; }
       return false;
@@ -273,6 +331,10 @@ class PianoDwc3 : public IOService {
     gArgs.pid = arg("piano-usb-pid", kProduct) & 0xffff;
     gArgs.utmi = arg("piano-usb-utmi", 1) != 0;
     gArgs.delay = arg("piano-usb-delay");
+    const auto initialNcmMode = readNcmModeArg();
+    __atomic_store_n(&gNcmMode, uint32_t(initialNcmMode), __ATOMIC_RELEASE);
+    gDeviceService = this;
+    registerNcmSysctl();
     if (!deviceGate || !gPageLock || gArgs.delay > 600 || arg("piano-usb-smmu", 2) != 2 ||
         (!warmDevice() && !(arg("piano-usb-cold") == 1 && coldDevice(gHal) && warmDevice())) || !domain.begin()) {
       note("requires device role, clocks and identity S1");
@@ -294,6 +356,8 @@ class PianoDwc3 : public IOService {
   void stop(IOService *provider) override
   {
     if (sleepNotifier) { sleepNotifier->remove(); sleepNotifier = nullptr; }
+    if (gNcmOid.oid_parent) { sysctl_unregister_oid(&gNcmOid); gNcmOid.oid_parent = nullptr; }
+    gDeviceService = nullptr;
     PMstop();
     IOLockLock(deviceGate);
     __atomic_store_n(&deviceStopping, true, __ATOMIC_RELEASE);

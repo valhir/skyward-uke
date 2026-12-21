@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Compile and run all 12 SM8635 (muyu) USB Host offline C++ tests (with ASan/UBSan)
+# Compile and run all 13 SM8635 (muyu) USB Host offline C++ tests (with ASan/UBSan)
 # and the xhci-abi self-test.
 set -euo pipefail
 
@@ -64,6 +64,8 @@ run_cxx_test standalone_policy_host "$HOST_DIR/PianoUsbHost/tests/standalone_pol
   "${COMMON_CXX_INCS[@]}"
 run_cxx_test ucsi_host "$HOST_DIR/PianoUsbHost/tests/ucsi_host.cpp" \
   "${COMMON_CXX_INCS[@]}"
+run_cxx_test ncm_lab_host "$HOST_DIR/PianoUsbHost/tests/ncm_lab_host.cpp" \
+  "${COMMON_CXX_INCS[@]}"
 run_cxx_test usbhost_host "$HOST_DIR/PianoUsbHost/tests/usbhost_host.cpp" \
   "${COMMON_CXX_INCS[@]}"
 run_cxx_test xhcihost_host "$HOST_DIR/PianoUsbHost/tests/xhcihost_host.cpp" \
@@ -84,4 +86,4 @@ run_cxx_test nub_interrupt "$HOST_DIR/tests/nub_interrupt.cpp" \
 
 python3 "$HOST_DIR/tooling/k27/xhci-abi.py" self-test
 
-echo "12 C++ host tests + xhci-abi self-test PASSED"
+echo "13 C++ host tests + xhci-abi self-test PASSED"
