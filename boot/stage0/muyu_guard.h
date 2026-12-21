@@ -94,6 +94,7 @@ typedef unsigned long      muyu_size;
 #define MUYU_REQ_MACOS            2u
 #define MUYU_REQ_LINUX            3u
 #define MUYU_REQ_MENU             4u
+#define MUYU_REQ_FASTBOOT         5u
 
 /* Protocol-level 2-byte boot-stage marker values (matching handoff.h). */
 #define MUYU_STAGE_NONE           0x00u
@@ -149,8 +150,9 @@ enum muyu_guard_event {
 	MUYU_EV_DARWIN_PRIMARY_FAIL,  /* BOOT.BIN failed before ExitBootServices */
 	MUYU_EV_DARWIN_PREV_FAIL,     /* BOOT.PREV.BIN failed before ExitBootServices */
 	MUYU_EV_BOOT_HEALTHY,         /* desktop ready: zero counters + read-back verify */
-	MUYU_EV_USER_REQUEST_ANDROID, /* write one-shot Android request and clear launcher */
-	MUYU_EV_SDAM_IO_ERROR         /* read/write/read-back failure reported */
+	MUYU_EV_USER_REQUEST_ANDROID,  /* write one-shot Android request and clear launcher */
+	MUYU_EV_SDAM_IO_ERROR,         /* read/write/read-back failure reported */
+	MUYU_EV_USER_REQUEST_FASTBOOT  /* write one-shot Fastboot request (STAGE0_ID_FASTBOOT = 5) */
 };
 
 enum muyu_guard_action {
@@ -264,6 +266,28 @@ void muyu_guard_step(
 	const struct muyu_guard_input *in,
 	const struct muyu_guard_io *io,
 	struct muyu_guard_step_out *out);
+
+/* ---- macos_nvram dual-slot boot_guard bridge (boot/guard/boot_guard.h) ---- */
+
+struct boot_guard_io;
+
+/* Load the four persistent attempt counters from macos_nvram into `snap`
+ * (clamping to MUYU_GUARD_ATTEMPT_CAP for snapshot integrity) and re-seal. */
+enum muyu_guard_err muyu_guard_nvram_load(
+	struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram);
+
+/* Persist `snap`'s four attempt counters into macos_nvram dual-slot storage. */
+enum muyu_guard_err muyu_guard_nvram_save(
+	const struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram);
+
+/* Handle boot-healthy against macos_nvram (zeroes the four counters in
+ * macos_nvram without touching the SDAM2 one-shot request cell) and updates
+ * `snap` with MUYU_GF_HEALTHY_SEEN on verified success. */
+enum muyu_guard_err muyu_guard_nvram_boot_healthy(
+	struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram);
 
 /* ---- AVB footer + AVB0 vbmeta + AvbHashDescriptor verifier ---- */
 

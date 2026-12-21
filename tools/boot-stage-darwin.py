@@ -127,8 +127,8 @@ def main():
     bm_dir.mkdir()
     board_header = render_boot_board_header(board_cfg)
     (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
-    for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
-                 "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
+    for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf",
+                 "ErhaiGuardStore.h", "ErhaiSdam.h", "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
     (bm_dir / "BoardPartition.h").write_text(
@@ -143,9 +143,11 @@ def main():
         raise ValueError("Expected staged package/UniXNUPkg/Library/UniXNULib (pass --unixnu to fw-prepare-diagnostic.py)")
     (unixnu_lib / "ErhaiBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
+    shutil.copyfile(repo / "boot/guard/boot_guard.h", unixnu_lib / "boot_guard.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
+    shutil.copyfile(bm_src / "ErhaiGuardStore.h", unixnu_lib / "ErhaiGuardStore.h")
     shutil.copyfile(bm_src / "ErhaiBootTerminal.h", unixnu_lib / "ErhaiBootTerminal.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
     shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")

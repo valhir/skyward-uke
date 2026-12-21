@@ -16,12 +16,14 @@
 #include <Library/ArmSmcLib.h>
 #include <Library/HobLib.h>
 #include <Library/IoLib.h>
+#include <Protocol/BlockIo.h>
 #include <Protocol/PartitionInfo.h>
 
 #include "BootHandoff.h"
 #include "Handoff.h"
 #include "ErhaiBootBoard.h"
 #include "ErhaiSdam.h"
+#include "ErhaiGuardStore.h"
 #include "ErhaiBootTerminal.h"
 #include "LinuxFdtTransplant.h"
 
@@ -33,8 +35,8 @@ extern EFI_GUID gSiliciumEntryArgHobGuid;
 STATIC BOOLEAN              mHandoffSeen;
 STATIC BOOLEAN              mHaveAndroid;
 STATIC stage0_u32           mInstalledOs;
-STATIC BOOLEAN              mHaveHandoffRecord;
-STATIC struct stage0_record mHandoffRecord;
+STATIC BOOLEAN              mHaveGuard;
+STATIC struct boot_guard    mGuard;
 STATIC BOOLEAN              mHasMacosPrev;
 STATIC INTN                 mConfiguredTimeout;
 STATIC UINT64               mFailedMask;
@@ -178,42 +180,35 @@ VOID ErhaiMenuWatchdogKick(VOID)
 
 VOID ErhaiMenuNoteHealthyExit(VOID)
 {
-    struct stage0_sdam_io Sdam;
-    UINT16                Apid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        (VOID)boot_guard_clear_launcher(&Guard);
     }
 }
 
 VOID ErhaiBeforeStartEntry(CONST CHAR8 *EntryId)
 {
-    struct stage0_sdam_io Sdam;
-    UINT16                Apid = 0;
-    if (EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+    struct boot_guard_io Guard;
+    if (EFI_ERROR(ErhaiGuardInit(&Guard))) {
         return;
     }
     if (EntryId != NULL && AsciiStrCmp(EntryId, "linux") == 0) {
-        if (!mCountedCurrentEntry && stage0_sdam_guard_note_linux(&Sdam) != 0U) {
+        if (!mCountedCurrentEntry && boot_guard_note_linux(&Guard) != 0U) {
             mCountedCurrentEntry = TRUE;
         }
     } else {
-        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
+        (VOID)boot_guard_clear_launcher(&Guard);
     }
 }
 
 VOID ErhaiAfterEntryReturned(CONST CHAR8 *EntryId)
 {
-    struct stage0_sdam_io Sdam;
-    struct stage0_guard   Guard;
-    UINT16                Apid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        const int recordStatus = boot_record_entry_failure(&Sdam, EntryId, mCountedCurrentEntry ? 1 : 0);
-        const int guardStatus = stage0_sdam_guard_read(&Sdam, &Guard);
-        if (recordStatus == 0 && guardStatus == 0) {
-            mHandoffRecord.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
-            mHandoffRecord.attempts[STAGE0_ID_MACOS]         = Guard.macos;
-            mHandoffRecord.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
-            mHaveHandoffRecord                               = TRUE;
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        const int recordStatus = boot_record_entry_failure(&Guard, EntryId, mCountedCurrentEntry ? 1 : 0);
+        if (recordStatus == 0) {
+            boot_guard_read(&Guard, &mGuard);
+            mHaveGuard = TRUE;
         }
     }
     mCountedCurrentEntry = FALSE;
@@ -229,12 +224,12 @@ VOID ErhaiHandleEntryFailed(
     }
     CONST CHAR8 *EntryId   = (Entry != NULL) ? Entry->Id : NULL;
     BOOLEAN      IsAction  = (Entry != NULL && Entry->Type == UniXNUEntryAction);
-    BOOLEAN      WasPaused = mHaveHandoffRecord &&
-                             boot_entry_should_pause(EntryId, &mHandoffRecord, mHasMacosPrev ? 1 : 0) != 0;
+    BOOLEAN      WasPaused = mHaveGuard &&
+                             boot_entry_should_pause(EntryId, &mGuard, mHasMacosPrev ? 1 : 0) != 0;
 
     ErhaiAfterEntryReturned(EntryId);
 
-    if (Config != NULL && mHaveHandoffRecord &&
+    if (Config != NULL && mHaveGuard &&
         boot_decide_after_failure(EntryId, (unsigned)FailedIndex, (unsigned)Config->DefaultIndex,
                                   IsAction ? 1 : 0, WasPaused ? 1 : 0) == BOOT_FAIL_COLD_RESET) {
         MenuCheckpoint("Menu default entry failed; cold reset\n");
@@ -256,7 +251,7 @@ BOOLEAN ErhaiSelectAutoTarget(CONST UNIXNU_CONFIG *Config, OUT UINTN *OutIndex)
     }
     struct boot_auto_target Target = boot_select_auto_target(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,
-        mFailedMask, mHaveHandoffRecord ? &mHandoffRecord : NULL, mHasMacosPrev ? 1 : 0, mInstalledOs);
+        mFailedMask, mHaveGuard ? &mGuard : NULL, mHasMacosPrev ? 1 : 0, mInstalledOs);
     FreePool(Ids);
 
     if (Target.kind == BOOT_AUTO_ENTRY) {
@@ -300,7 +295,10 @@ EFI_STATUS ErhaiBootActionAndroid(VOID)
         MenuCheckpoint("Menu android failed: SDAM2 read-back\n");
         return EFI_DEVICE_ERROR;
     }
-    (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        (VOID)boot_guard_clear_launcher(&Guard);
+    }
     MenuCheckpoint("Menu android request written\n");
     gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
     return EFI_DEVICE_ERROR;
@@ -384,52 +382,56 @@ STATIC VOID FilterUninstalledEntries(UNIXNU_CONFIG *Config, stage0_u32 Installed
 
 VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
 {
-    if (Config == NULL || Config->EntryCount == 0) {
-        return;
-    }
-
-    mConfiguredTimeout   = Config->Timeout;
+    mConfiguredTimeout   = (Config != NULL) ? Config->Timeout : 0;
     mFailedMask          = 0;
     mCountedCurrentEntry = FALSE;
-    mHaveHandoffRecord   = FALSE;
+    mHaveGuard           = FALSE;
     mHandoffSeen         = FALSE;
     mHaveAndroid         = FALSE;
     mInstalledOs         = 0U;
     mHasMacosPrev        = FALSE;
-    stage0_record_zero(&mHandoffRecord);
+    boot_guard_zero(&mGuard);
 
     struct stage0_record  Handoff;
     struct stage0_sdam_io Sdam;
-    struct stage0_guard   Guard;
     UINT16                SdamApid = 0;
-    BOOLEAN               HaveSdam = !EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid));
-    if (HaveSdam) {
+    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &SdamApid))) {
         (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
     }
 
-    BOOLEAN HavePolicyRecord = FALSE;
     volatile void *Mailbox = ERHAI_MAILBOX_BASE != 0 ? (volatile void *)(UINTN)ERHAI_MAILBOX_BASE : NULL;
     if (Mailbox != NULL && stage0_handoff_consume(Mailbox, &Handoff)) {
-        mHandoffSeen     = TRUE;
-        mHaveAndroid     = (Handoff.flags & STAGE0_HF_HAVE_ANDROID) != 0;
-        HavePolicyRecord = TRUE;
+        mHandoffSeen = TRUE;
+        mHaveAndroid = (Handoff.flags & STAGE0_HF_HAVE_ANDROID) != 0;
 
         CHAR8 Line[144];
         AsciiSPrint(Line, sizeof(Line),
-                    "Menu handoff target=%u request=%u keys=%02x flags=%02x mode=%u attempts=%u/%u/%u/%u\n",
-                    Handoff.target, Handoff.request_target, Handoff.keys, Handoff.flags, Handoff.boot_mode,
-                    Handoff.attempts[0], Handoff.attempts[1], Handoff.attempts[2], Handoff.attempts[3]);
+                    "Menu handoff target=%u request=%u keys=%02x flags=%02x mode=%u\n",
+                    Handoff.target, Handoff.request_target, Handoff.keys, Handoff.flags, Handoff.boot_mode);
         MenuCheckpoint(Line);
-    } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard)) {
-        // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
-        stage0_record_zero(&Handoff);
-        Handoff.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
-        Handoff.attempts[STAGE0_ID_MACOS]         = Guard.macos;
-        Handoff.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
-        HavePolicyRecord                          = TRUE;
-        MenuCheckpoint("Menu handoff absent; guard record active\n");
+        if (boot_handoff_wants_fastboot(&Handoff)) {
+            MenuCheckpoint("Menu one-shot fastboot\n");
+            (VOID)ErhaiEnterFastboot(GetEntryMailbox(), "OneShot");
+        }
     } else {
+        // Temporary RAM boots enter UEFI without Stage 0.
         MenuCheckpoint("Menu handoff absent\n");
+    }
+
+    if (Config == NULL || Config->EntryCount == 0) {
+        return;
+    }
+
+    struct boot_guard_io Guard;
+    if (!EFI_ERROR(ErhaiGuardInit(&Guard))) {
+        boot_guard_read(&Guard, &mGuard);
+        mHaveGuard = TRUE;
+        CHAR8 Line[96];
+        AsciiSPrint(Line, sizeof(Line), "Menu guard launcher=%u boot_bin=%u macos=%u linux=%u\n",
+                    mGuard.launcher, mGuard.boot_bin, mGuard.macos, mGuard.linux_os);
+        MenuCheckpoint(Line);
+    } else {
+        MenuCheckpoint("Menu guard unavailable: no macos_nvram\n");
     }
 
     mInstalledOs = ProbeInstalledOs(Config, mHaveAndroid, &mHasMacosPrev);
@@ -446,13 +448,6 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
 
     FilterUninstalledEntries(Config, mInstalledOs);
 
-    if (!HavePolicyRecord) {
-        return;
-    }
-
-    mHandoffRecord     = Handoff;
-    mHaveHandoffRecord = TRUE;
-
     CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
     if (Ids == NULL) {
         return;
@@ -462,7 +457,8 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
     }
     struct boot_menu_decision Decision = boot_apply_handoff_policy_ex(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,
-        (int)Config->Timeout, &Handoff, mHasMacosPrev ? 1 : 0);
+        (int)Config->Timeout, mHandoffSeen ? &Handoff : NULL, mHaveGuard ? &mGuard : NULL,
+        mHasMacosPrev ? 1 : 0);
     FreePool(Ids);
 
     Config->DefaultIndex = Decision.default_index;
