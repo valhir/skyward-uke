@@ -15,3 +15,5 @@
 0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch
 0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch
 0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch
+0018-feat-a735-ab-toggles-uche-ccu-8e09.patch
+0019-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch

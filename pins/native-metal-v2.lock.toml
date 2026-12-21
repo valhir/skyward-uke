@@ -24,6 +24,8 @@ patches = [
     "userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch",
     "userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch",
     "userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch",
+    "userland/native-metal-v2/patches/0018-feat-a735-ab-toggles-uche-ccu-8e09.patch",
+    "userland/native-metal-v2/patches/0019-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch",
 ]
 
 [nativemetal_reference]
@@ -72,4 +74,6 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch" = "0b0dab1d47309898f4e23d9ad25c37c4dea3e5cb5076bc600a012de5c645cac6"
 "userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch" = "179bece2f692abcb09a06783abc67be559ed61ddb1ab720879ff959e382b503a"
 "userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch" = "c1baef77754992b972eccd8ee543aee4625b9345c2e762b5678d218705ab607b"
-"userland/native-metal-v2/patches/series" = "93026caef0be03fd0e6f1356c9a6a50ab83a25bc114615cd128fc32fe7dea584"
+"userland/native-metal-v2/patches/0018-feat-a735-ab-toggles-uche-ccu-8e09.patch" = "47960ec6a300bf76eceff8fe48428c8035da1433b07199d315d817e21fa89fe9"
+"userland/native-metal-v2/patches/0019-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch" = "003a4c1eca119f6003fa6aad3dcbd67fa220071eaa1a711898f8cb6aa7b16e4f"
+"userland/native-metal-v2/patches/series" = "dc5a196275ce584e942486d16451ef3a863fc5a55b1c37259180765764e72fa9"
