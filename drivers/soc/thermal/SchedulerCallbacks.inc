@@ -72,6 +72,10 @@ inline bool schedGovernorActive() {
     return __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 1;
 }
 
+inline bool deadlineDvfsActive() {
+    return __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) == 1;
+}
+
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                      governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
@@ -97,7 +101,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
     const uint32_t reqKhz =
-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
+        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d),
+                                deadlineDvfsActive());
     unsigned target = governor::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
@@ -157,6 +162,53 @@ void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint
         updateFrequency(event, cpu, timestamp, nullptr, nullptr, false);
 }
 
+// XNU invokes work_interval_notify with no locks held whenever userspace notifies a work interval
+// (CoreAnimation / WindowServer / coreaudiod). Telemetry counters are always recorded while gov=1;
+// frequency-floor actuation is strictly gated by machdep.muyu_cpu_deadline_dvfs (default 0 / OFF).
+void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
+    CallbackScope scope;
+    if (!wi) return;
+    const uint64_t now = mach_absolute_time();
+    if (!scope.accepts(now)) return;
+    const unsigned cpu = unsigned(cpu_number());
+    const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
+    if (d < 0 || unsigned(d) >= schedState.domainCount) return;
+    const unsigned domIdx = unsigned(d);
+    const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[domIdx], __ATOMIC_RELAXED);
+    const uint32_t maxKhz = schedState.maxKhz[domIdx];
+    tracker.recordWorkInterval(domIdx, now, wi->create_flags, wi->start, wi->finish, wi->deadline,
+                               wi->next_start, curKhz, maxKhz);
+    if (!deadlineDvfsActive() || !schedGovernorActive() ||
+        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&schedState.domains[domIdx].count, __ATOMIC_ACQUIRE) ||
+        !schedState.fcLock[domIdx]) return;
+    auto &ds = schedState.sched[domIdx];
+    const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
+    const uint32_t thermalCapKhz =
+        capIdx < schedState.domains[domIdx].count ? schedState.domains[domIdx].levels[capIdx].khz : maxKhz;
+    const uint32_t dlFloor = tracker.deadlineFloorKhz(domIdx, now, curKhz, maxKhz, thermalCapKhz);
+    if (!dlFloor) return;
+    const unsigned target = ds.clampLevel(governor::slowestAtLeast(schedState.domains[domIdx], dlFloor));
+    if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) return;
+    if (!ds.shouldUpdate(now, true)) return;
+    __atomic_fetch_add(&tracker.deadline[domIdx].floorHits, 1ull, __ATOMIC_RELAXED);
+    FcGuard guard(schedState.fcLock[domIdx]);
+    if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
+        !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        !schedGovernorActive() ||
+        !deadlineDvfsActive() ||
+        !schedState.ep[domIdx].ready()) return;
+    const int appliedTarget = ds.commitEpss(schedState.ep[domIdx], schedState.domains[domIdx], target,
+                                            mach_absolute_time, governor::FastRequest::RiseOnly);
+    if (appliedTarget >= 0) {
+        __atomic_store_n(&schedState.curKhz[domIdx], schedState.domains[domIdx].levels[appliedTarget].khz,
+                         __ATOMIC_RELEASE);
+        __atomic_fetch_add(&schedState.levelChanges[domIdx], 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&schedState.commitFail[domIdx], 1u, __ATOMIC_RELAXED);
+    }
+}
+
 void boostInputNow() {
     CallbackScope scope;
     if (!scope.admitted ||
@@ -195,6 +247,7 @@ struct sched_perfcontrol_callbacks callbacks;
 void registerPerfcontrol() {
     callbacks = {};
     callbacks.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_5;
+    callbacks.work_interval_notify = workIntervalNotify;
     callbacks.csw = contextSwitch;
     callbacks.state_update = stateUpdate;
     __atomic_fetch_or(&schedState.callbackState, kOpen, __ATOMIC_RELEASE);

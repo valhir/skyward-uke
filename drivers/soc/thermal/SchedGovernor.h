@@ -216,6 +216,40 @@ inline uint32_t rateLimitUs(const Domain &dom, uint32_t fcRateLimitUs = 0)
 constexpr uint32_t kMinUpRateLimitUs = 500;
 constexpr uint32_t kDownRateLimitUs = 5000;
 constexpr uint32_t kMinDownHoldUs = 8000;   // sustained low demand required before stepping down (gov1 debounce)
+constexpr unsigned kWorkIntervalTypes = 16;
+
+// Frame-deadline DVFS helper (pure mechanism: required_freq = remaining_work / remaining_time_to_deadline).
+// Reference mechanism: EDF / deadline-driven DVFS floor (no GPL code copied).
+// Converts remaining work duration observed at refKhz into cycles, divides by remaining time to deadline
+// (rounded up conservatively), clamps to maxKhz, and strictly honors thermalCapKhz.
+inline uint32_t computeDeadlineFloorKhz(uint64_t remainingWorkAbs, uint64_t remainingTimeAbs,
+                                        uint32_t refKhz, uint32_t maxKhz, uint32_t thermalCapKhz = 0)
+{
+  if (!remainingWorkAbs || !maxKhz) return 0u;
+  const uint32_t cap = (thermalCapKhz && thermalCapKhz < maxKhz) ? thermalCapKhz : maxKhz;
+  if (!remainingTimeAbs) return cap;
+  const uint64_t baseKhz = refKhz ? refKhz : maxKhz;
+  const __uint128_t num = __uint128_t(remainingWorkAbs) * __uint128_t(baseKhz);
+  const __uint128_t rounded = (num + remainingTimeAbs - 1u) / remainingTimeAbs;
+  const uint32_t req = rounded >= maxKhz ? maxKhz : uint32_t(rounded);
+  return req > cap ? cap : req;
+}
+
+// Per-domain work-interval deadline state and lightweight CP1 telemetry counters.
+// All fields are accessed atomically so work_interval_notify (no locks) and csw fast-switch stay race-free.
+struct DomainDeadline {
+  uint64_t startAbs = 0;       // start timestamp of current/predicted interval
+  uint64_t deadlineAbs = 0;    // deadline timestamp of current/predicted interval
+  uint64_t workEstAbs = 0;     // EWMA of completed interval duration in abs time units
+  uint32_t workRefKhz = 0;     // domain frequency at which workEstAbs was sampled
+  uint32_t lastCreateFlags = 0;
+  uint64_t notifyCount = 0;
+  uint64_t lateCount = 0;
+  uint64_t overrunCount = 0;
+  uint64_t floorHits = 0;
+  uint64_t typeNotify[kWorkIntervalTypes]{};
+  uint64_t typeLate[kWorkIntervalTypes]{};
+};
 
 inline uint32_t upRateLimitUs(const Domain &dom, uint32_t fcRateLimitUs = 0)
 {
@@ -273,6 +307,105 @@ class Tracker {
   uint32_t inputBoostKhz[kMaxDomains] = {
       kInputBoostFloorPerfKhz, kInputBoostFloorPrimeKhz, kInputBoostFloorPrimeKhz, kInputBoostFloorPrimeKhz};
   uint32_t bgSrbCapKhz[kMaxDomains] = {0u, 0u, 0u, 0u};
+  DomainDeadline deadline[kMaxDomains]{};
+
+  void resetDeadlineActive()
+  {
+    for (unsigned d = 0; d < kMaxDomains; ++d) {
+      __atomic_store_n(&deadline[d].startAbs, 0ull, __ATOMIC_RELEASE);
+      __atomic_store_n(&deadline[d].deadlineAbs, 0ull, __ATOMIC_RELEASE);
+    }
+  }
+
+  // Record a work_interval_notify event (lock-free, safe from any thread context).
+  // Always updates CP1 telemetry counters (count, late, per-type breakdown).
+  // Also updates the domain's work estimate and active deadline window for optional deadline-floor DVFS.
+  void recordWorkInterval(unsigned domain, uint64_t now, uint32_t createFlags,
+                          uint64_t start, uint64_t finish, uint64_t dl, uint64_t nextStart,
+                          uint32_t curKhz, uint32_t maxKhz)
+  {
+    if (domain >= kMaxDomains) return;
+    DomainDeadline &dd = deadline[domain];
+    const unsigned type = (createFlags >> 28) & (kWorkIntervalTypes - 1u);
+    __atomic_store_n(&dd.lastCreateFlags, createFlags, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dd.notifyCount, 1ull, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&dd.typeNotify[type], 1ull, __ATOMIC_RELAXED);
+
+    const uint64_t maxWindow = halfLife ? (halfLife * 3ull) : 0ull; // ~96 ms cap for stale deadlines
+    const bool isFinish = (finish != 0ull);
+    const bool isLate = (isFinish && dl != 0ull && finish > dl);
+    if (isLate) {
+      __atomic_fetch_add(&dd.lateCount, 1ull, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&dd.typeLate[type], 1ull, __ATOMIC_RELAXED);
+      __atomic_fetch_add(&dd.overrunCount, 1ull, __ATOMIC_RELAXED);
+    }
+
+    const uint32_t sampleKhz = curKhz ? curKhz : maxKhz;
+    if (isFinish && start != 0ull && finish > start) {
+      const uint64_t dur = finish - start;
+      const uint64_t cappedDur = (maxWindow && dur > maxWindow) ? maxWindow : dur;
+      const uint64_t prevEst = __atomic_load_n(&dd.workEstAbs, __ATOMIC_RELAXED);
+      const uint64_t newEst = prevEst ? ((prevEst * 3ull + cappedDur) >> 2) : cappedDur;
+      __atomic_store_n(&dd.workEstAbs, newEst, __ATOMIC_RELEASE);
+      if (sampleKhz)
+        __atomic_store_n(&dd.workRefKhz, sampleKhz, __ATOMIC_RELEASE);
+    }
+
+    // Determine active upcoming deadline window.
+    if (!isFinish && dl > now && (!maxWindow || (dl - now) <= maxWindow)) {
+      // In-flight interval notification (start/update before finish).
+      const uint64_t activeStart = (start != 0ull && start <= now) ? start : now;
+      if (start != 0ull && dl > start && !__atomic_load_n(&dd.workEstAbs, __ATOMIC_RELAXED)) {
+        // Seed initial work estimate conservatively at half the interval budget.
+        __atomic_store_n(&dd.workEstAbs, (dl - start) >> 1, __ATOMIC_RELEASE);
+        if (sampleKhz)
+          __atomic_store_n(&dd.workRefKhz, sampleKhz, __ATOMIC_RELEASE);
+      }
+      __atomic_store_n(&dd.startAbs, activeStart, __ATOMIC_RELEASE);
+      __atomic_store_n(&dd.deadlineAbs, dl, __ATOMIC_RELEASE);
+    } else if (isFinish && nextStart != 0ull && dl > start && start != 0ull) {
+      // Completed frame reporting the next frame's start time; project next deadline using same period.
+      const uint64_t period = dl - start;
+      const uint64_t nextDl = nextStart + period;
+      if (nextDl > now && (!maxWindow || (nextDl - now) <= maxWindow)) {
+        __atomic_store_n(&dd.startAbs, nextStart, __ATOMIC_RELEASE);
+        __atomic_store_n(&dd.deadlineAbs, nextDl, __ATOMIC_RELEASE);
+      } else {
+        __atomic_store_n(&dd.deadlineAbs, 0ull, __ATOMIC_RELEASE);
+      }
+    } else if (isFinish) {
+      // Completed interval with no predicted nextStart releases the active deadline floor.
+      __atomic_store_n(&dd.deadlineAbs, 0ull, __ATOMIC_RELEASE);
+    }
+  }
+
+  // Compute the deadline-driven frequency floor for a domain at `now` (0 if inactive/expired).
+  // Strictly bounded by maxKhz and thermalCapKhz.
+  uint32_t deadlineFloorKhz(unsigned domain, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+                            uint32_t thermalCapKhz = 0) const
+  {
+    if (domain >= kMaxDomains || !maxKhz) return 0u;
+    const DomainDeadline &dd = deadline[domain];
+    const uint64_t dl = __atomic_load_n(&dd.deadlineAbs, __ATOMIC_ACQUIRE);
+    if (!dl) return 0u;
+    const uint64_t start = __atomic_load_n(&dd.startAbs, __ATOMIC_ACQUIRE);
+    const uint64_t est = __atomic_load_n(&dd.workEstAbs, __ATOMIC_ACQUIRE);
+    if (!est) return 0u;
+    const uint64_t graceAbs = halfLife ? (halfLife >> 3) : 0ull;     // ~4 ms overrun hold
+    const uint64_t maxWindow = halfLife ? (halfLife * 3ull) : 0ull;  // ~96 ms sanity cap
+
+    if (now >= dl) {
+      if (graceAbs && (now - dl) > graceAbs) return 0u;
+      return computeDeadlineFloorKhz(est, 0ull, curKhz, maxKhz, thermalCapKhz);
+    }
+    const uint64_t remainingTime = dl - now;
+    if (maxWindow && remainingTime > maxWindow) return 0u;
+    const uint64_t elapsed = (start && now > start) ? (now - start) : 0ull;
+    const uint64_t minTail = est >> 3;
+    const uint64_t remainingWork = (est > elapsed + minTail) ? (est - elapsed) : (minTail ? minTail : 1ull);
+    const uint32_t refKhz = __atomic_load_n(&dd.workRefKhz, __ATOMIC_ACQUIRE);
+    return computeDeadlineFloorKhz(remainingWork, remainingTime, refKhz ? refKhz : curKhz, maxKhz, thermalCapKhz);
+  }
 
   void configureSm8635(const bool srb[3])
   {
@@ -511,10 +644,11 @@ class Tracker {
   }
 
   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
-  // incorporating the interactive burst floor and input boost while staying strictly subordinate
-  // to thermalCapKhz (and SM8635 SRB=1 background ceilings when no foreground work is active).
+  // incorporating the interactive burst floor, input boost, and optional work-interval deadline floor
+  // while staying strictly subordinate to thermalCapKhz (and SM8635 SRB=1 background ceilings when idle).
   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
+                           uint32_t thermalCapKhz = 0, unsigned domain = 0,
+                           bool deadlineEnabled = false)
   {
     uint32_t peak = 0;
     bool hasEligibleWork = false;
@@ -539,7 +673,16 @@ class Tracker {
     uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     if (compFloor > floorKhz) floorKhz = compFloor;
     uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
-    if (!hasEligibleWork && !inputFloor && !compFloor && domain < kMaxDomains) {
+    uint32_t dlFloor = 0u;
+    if (deadlineEnabled) {
+      dlFloor = deadlineFloorKhz(domain, now, curKhz, maxKhz, cap);
+      if (dlFloor > floorKhz) {
+        floorKhz = dlFloor;
+        if (domain < kMaxDomains)
+          __atomic_fetch_add(&deadline[domain].floorHits, 1ull, __ATOMIC_RELAXED);
+      }
+    }
+    if (!hasEligibleWork && !inputFloor && !compFloor && !dlFloor && domain < kMaxDomains) {
       const uint32_t bgCap = __atomic_load_n(&bgSrbCapKhz[domain], __ATOMIC_ACQUIRE);
       if (bgCap && (!cap || bgCap < cap)) cap = bgCap;
     }

@@ -308,12 +308,32 @@ enum {
 };
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
 struct perfcontrol_cpu_counters {};
+struct perfcontrol_work_interval {
+    uint64_t thread_id;
+    uint16_t qos_class;
+    uint16_t urgency;
+    uint32_t flags;
+    uint64_t work_interval_id;
+    uint64_t start;
+    uint64_t finish;
+    uint64_t deadline;
+    uint64_t next_start;
+    uint64_t thread_group_id;
+    void *thread_group_data;
+    uint32_t create_flags;
+};
+using perfcontrol_state_t = void *;
+using perfcontrol_work_interval_t = perfcontrol_work_interval *;
 struct sched_perfcontrol_callbacks {
     unsigned version;
+    void (*work_interval_notify)(perfcontrol_state_t, perfcontrol_work_interval_t);
     void (*csw)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *,
                 perfcontrol_thread_data *, perfcontrol_cpu_counters *, uint64_t *);
     void (*state_update)(perfcontrol_event, uint32_t, uint64_t, uint32_t, perfcontrol_thread_data *, uint64_t *);
 };
+unsigned currentCpuNumber = 0;
+int cpu_number() { return int(currentCpuNumber); }
+int gCpuDeadlineDvfs = 0;
 sched_perfcontrol_callbacks installed{};
 [[maybe_unused]] void sched_perfcontrol_register_callbacks(sched_perfcontrol_callbacks *table, unsigned bytes)
 {
@@ -460,7 +480,8 @@ struct Sm8635EpssHarness {
         schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
         schedState.fastSwitchReady = 1u;
         registerPerfcontrol();
-        CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_5 && installed.csw && installed.state_update);
+        CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_5 &&
+              installed.work_interval_notify && installed.csw && installed.state_update);
     }
     ~Sm8635EpssHarness()
     {
@@ -825,6 +846,93 @@ void testSm8635DebounceDownHoldAndCompositorFloor()
     CHECK(hw.perfSlot(1, 0) < peakSlot);
 }
 
+void testSm8635DeadlineDvfsFormulaAndGating()
+{
+    // Pure formula checks (remaining_work / remaining_time, clamped to OPP & thermal ceiling).
+    CHECK(governor::computeDeadlineFloorKhz(0, 5000, 1000000, 2803200) == 0u);
+    CHECK(governor::computeDeadlineFloorKhz(4000, 4000, 1200000, 2803200) == 1200000u);
+    // 4 ms work at 1.2 GHz with only 2 ms remaining requires 2.4 GHz.
+    CHECK(governor::computeDeadlineFloorKhz(4000, 2000, 1200000, 2803200) == 2400000u);
+    // 4 ms work at 1.2 GHz with 1 ms remaining clamps to maxKhz (2.8032 GHz).
+    CHECK(governor::computeDeadlineFloorKhz(4000, 1000, 1200000, 2803200) == 2803200u);
+    // Overrun (remainingTime == 0) requests maxKhz unless thermalCapKhz is lower.
+    CHECK(governor::computeDeadlineFloorKhz(4000, 0, 1200000, 2803200) == 2803200u);
+    CHECK(governor::computeDeadlineFloorKhz(4000, 0, 1200000, 2803200, 1593600u) == 1593600u);
+    // Thermal cap strictly dominates normal formula output.
+    CHECK(governor::computeDeadlineFloorKhz(4000, 2000, 1200000, 2803200, 1800000u) == 1800000u);
+
+    // Integration checks with SchedulerCallbacks.inc + sysctl gating (default OFF).
+    gCpuDeadlineDvfs = 0;
+    currentCpuNumber = 3; // dom1 (P-A720)
+    Sm8635EpssHarness hw;
+    clockNow = 200000;
+    // Start at OPP0 (384 MHz). Seed completed frame (4 ms work at 1.5 GHz, type 3).
+    perfcontrol_work_interval wiFinish{};
+    wiFinish.create_flags = (3u << 28);
+    wiFinish.start = clockNow - 4000;
+    wiFinish.finish = clockNow;
+    wiFinish.deadline = clockNow - 500; // late finish (+500 us)
+    schedState.curKhz[1] = 1500000u;
+    installed.work_interval_notify(nullptr, &wiFinish);
+    CHECK(tracker.deadline[1].notifyCount == 1u);
+    CHECK(tracker.deadline[1].lateCount == 1u);
+    CHECK(tracker.deadline[1].overrunCount == 1u);
+    CHECK(tracker.deadline[1].typeNotify[3] == 1u);
+    CHECK(tracker.deadline[1].typeLate[3] == 1u);
+
+    // Default OFF: in-flight tight deadline counts telemetry but does NOT actuate EPSS.
+    perfcontrol_work_interval wiTight{};
+    wiTight.create_flags = (3u << 28);
+    wiTight.start = clockNow;
+    wiTight.finish = 0;
+    wiTight.deadline = clockNow + 2000; // 4 ms work @ 1.5 GHz into 2 ms -> would need 2.8 GHz
+    installed.work_interval_notify(nullptr, &wiTight);
+    CHECK(tracker.deadline[1].notifyCount == 2u);
+    CHECK(hw.perfSlot(1, 0) == 0u);
+    CHECK(tracker.deadline[1].floorHits == 0u);
+
+    // Enable sysctl: tight deadline raises dom1 EPSS floor, clamped to OPP table.
+    gCpuDeadlineDvfs = 1;
+    clockNow += 1000;
+    wiTight.start = clockNow;
+    wiTight.deadline = clockNow + 2500; // 4 ms * 1.5 GHz / 2.5 ms = 2.4 GHz
+    installed.work_interval_notify(nullptr, &wiTight);
+    CHECK(tracker.deadline[1].floorHits >= 1u);
+    const unsigned dlSlot = hw.perfSlot(1, 0);
+    CHECK(dlSlot >= 16u); // dom1 idx 16 = 2457.6 MHz >= 2400 MHz
+    CHECK(schedState.domains[1].levels[dlSlot].khz >= 2400000u);
+
+    // Thermal ceiling strictly overrides deadline floor even on overrun.
+    schedState.sched[1].maxLevel = 9u; // 1593.6 MHz ceiling
+    clockNow += 1000;
+    wiTight.start = clockNow;
+    wiTight.deadline = clockNow + 500;
+    schedState.sched[1].nextLevel = 0u;
+    schedState.sched[1].lastUpdate = 0u;
+    installed.work_interval_notify(nullptr, &wiTight);
+    CHECK(hw.perfSlot(1, 0) == 9u);
+
+    // Finish without nextStart releases the active deadline floor.
+    clockNow += 2000;
+    wiFinish.start = clockNow - 1000;
+    wiFinish.finish = clockNow;
+    wiFinish.deadline = clockNow + 5000;
+    wiFinish.next_start = 0;
+    installed.work_interval_notify(nullptr, &wiFinish);
+    CHECK(tracker.deadlineFloorKhz(1, clockNow + 100, 384000u, 2803200u) == 0u);
+
+    // Stale overrun past grace window expires cleanly.
+    wiTight.start = clockNow;
+    wiTight.finish = 0;
+    wiTight.deadline = clockNow + 2000;
+    installed.work_interval_notify(nullptr, &wiTight);
+    CHECK(tracker.deadlineFloorKhz(1, clockNow + 2500, 384000u, 2803200u) == 2803200u);
+    CHECK(tracker.deadlineFloorKhz(1, clockNow + 20000, 384000u, 2803200u) == 0u);
+
+    gCpuDeadlineDvfs = 0;
+    currentCpuNumber = 0;
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -846,6 +954,7 @@ int main()
     sm8635_callbacks::testSm8635UnregisterDrainAndRestart(true, true);
     sm8635_callbacks::testSm8635DiagnosticsAndDeferredSecondaryDomains();
     sm8635_callbacks::testSm8635DebounceDownHoldAndCompositorFloor();
+    sm8635_callbacks::testSm8635DeadlineDvfsFormulaAndGating();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;
