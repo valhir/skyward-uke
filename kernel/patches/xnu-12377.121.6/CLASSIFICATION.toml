@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 109
+local = 110
 platform = 3
 
 [categories]
@@ -1073,3 +1073,9 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: opt-in SM8635 boot-chain BCM withdrawal and xo.lvl wake vote"
 risk = "洁净室移植 erhai-full 77e8098 与 bfbe2088 机制（零 GPL 代码复制），严格门控于默认关闭的 piano-sleep-bcm-all=1（默认 0 零行为变更）；初始化时对照 SM8635 cmd-db（0x81c60000）过滤全部候选 BCM/ARC（缺失项跳过并打印），只读捕获启动链 ACTIVE TCS 命令字，开启时将存在的未使用 HLOS BCM 设为 sleep_val=0、保留 mmcx.lvl 不动并维持 lcx.lvl/lmx.lvl ADSP handover 语义、若 xo.lvl 存在则设为 wake_val=3/sleep_val=0，并在 machdep.piano_sleep 输出 bcm_all=0/1 与 withdrawn 计数"
 duplicate_check = "muyu 洁净室移植，严格 opt-in（默认 0），无重复"
+
+[patches."local/muyu-sm8635-rpmh-stats-v4.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: scan SM8635 rpmh-stats-v4 SRAM dynamically for aosd/cxsd/ddr"
+risk = "洁净室新增 osfmk/arm64/piano_rpmh_stats.h（APSL-2.0），在 sram@c3f0000（0x400）边界内按 4 字节对齐动态扫描 \"aosd\"/\"cxsd\"/\"ddr \"/\"ddr\\0\" 并原子缓存偏移，消除 SM8750 硬编码 PIANO_RPMH_RECORDS=0x48 假设；拒绝未上电 0xffffffff 与伪造标签，在 machdep.piano_sleep 末尾追加 [@0xXX/0xYY/0xZZ]（保留原字段可解析），并将 ml_io_map 长度收敛为 0x400"
+duplicate_check = "muyu 本仓原创修复，无重复"

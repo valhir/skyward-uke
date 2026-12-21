@@ -183,3 +183,4 @@ local/muyu-sm8635-s2idle-pd.patch
 local/muyu-sm8635-s2idle-pd-fix.patch
 local/muyu-sm8635-s2idle-addrs.patch
 local/muyu-sm8635-s2idle-bcm-all.patch
+local/muyu-sm8635-rpmh-stats-v4.patch
