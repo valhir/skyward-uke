@@ -227,6 +227,7 @@ globs = [
     "boards/**",
     "drivers/board/muyu/**",
     "drivers/common/MuyuDevProxy/**",
+    "drivers/common/config/**",
     "firmware/muyu/**",
     "drivers/README.md",
     "kernel/README.md",
