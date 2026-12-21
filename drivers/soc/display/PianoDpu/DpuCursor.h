@@ -551,6 +551,40 @@ inline void program(Hw &hw, uint64_t ctlBase, const Plan &p,
   }
 }
 
+// --------------------------------------------------------------------------------- UBWC primary warmup gate
+// Gate HW cursor staging on UBWC4 primary paths until N consecutive clean,
+// non-reuse UBWC4 primary flips have latched (resets on boot-back, non-UBWC,
+// transient fault, or power/timing discontinuity).
+constexpr uint32_t kDefaultUbwcWarmupFlips = 64u;
+
+struct WarmupGate {
+  uint32_t required = kDefaultUbwcWarmupFlips;  // 0 disables gating
+  uint32_t cleanUbwcStreak = 0;
+  uint64_t deferredFrames = 0;
+
+  void reset() { cleanUbwcStreak = 0; }
+  void resetAll()
+  {
+    cleanUbwcStreak = 0;
+    deferredFrames = 0;
+  }
+  bool ready() const { return required == 0u || cleanUbwcStreak >= required; }
+  bool allowForBase(bool ubwcEnabled, bool baseUbwc) const
+  {
+    if (!ubwcEnabled || !baseUbwc) return true;
+    return ready();
+  }
+  void onCleanFlip(bool baseUbwc, bool cursorOnlyReuse)
+  {
+    if (!baseUbwc) {
+      cleanUbwcStreak = 0;
+      return;
+    }
+    if (!cursorOnlyReuse && cleanUbwcStreak < required) ++cleanUbwcStreak;
+  }
+  void noteDeferred() { ++deferredFrames; }
+};
+
 // ----------------------------------------------------------------------------------------- state machine & fault grading
 enum class State : uint8_t { disabled, idle, active, failed };
 
