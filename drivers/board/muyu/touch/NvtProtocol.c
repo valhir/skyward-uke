@@ -69,6 +69,10 @@ static int bus_write(struct nvt_chip *c, size_t len)
     if (len > NVT_TRANSFER_LEN + 1) {
         return NVT_ERR_PARAM;
     }
+    const size_t track = len > (NVT_READ_MAX + 2) ? (NVT_READ_MAX + 2) : len;
+    if (track > c->scratch_dirty) {
+        c->scratch_dirty = track;
+    }
     c->scratch[0] |= 0x80;
     return c->bus->xfer(c->bus->ctx, c->scratch, NULL, len) ? NVT_ERR_BUS : 0;
 }
@@ -113,9 +117,22 @@ static int read_at(struct nvt_chip *c, uint32_t offset7, uint8_t *out, size_t le
     if (!len || len > NVT_READ_MAX) {
         return NVT_ERR_PARAM;
     }
-    memset(c->scratch, 0, len + 2);
+    const size_t total = len + 2;
+    if (!c->scratch_zeroed) {
+        memset(c->scratch, 0, NVT_READ_MAX + 2);
+        c->scratch_zeroed = 1;
+        c->scratch_dirty = 0;
+    } else if (c->scratch_dirty > 0) {
+        const size_t clear_n = c->scratch_dirty < total ? c->scratch_dirty : total;
+        if (clear_n > 1) {
+            memset(c->scratch + 1, 0, clear_n - 1);
+        }
+        if (clear_n >= c->scratch_dirty) {
+            c->scratch_dirty = 0;
+        }
+    }
     c->scratch[0] = (uint8_t)(offset7 & 0x7f);
-    if (c->bus->xfer(c->bus->ctx, c->scratch, c->rxbuf, len + 2)) {
+    if (c->bus->xfer(c->bus->ctx, c->scratch, c->rxbuf, total)) {
         return NVT_ERR_BUS;
     }
     memcpy(out, c->rxbuf + 2, len);

@@ -144,6 +144,84 @@ struct RecoveryPolicy {
     }
 };
 
+// Clean-room active-doze re-arm state machine and idle read-rate divider.
+// Mechanism reference: UniXNU-sheng/package/TouchDoze.h (commit b33607ab68f27a16f64ddf6562a2d2d1a8f6eb66).
+enum class DozeAction : uint8_t {
+    None = 0,
+    EnterDoze = 1,
+    ExitDoze = 2,
+};
+
+struct DozeRearmState {
+    static constexpr uint64_t kDefaultIdleMs = 3000ULL;
+
+    uint64_t lastActivityMs = 0;
+    uint64_t idleMs = kDefaultIdleMs;
+    uint64_t skipPhase = 0;
+    bool armed = false;
+
+    void reset(uint64_t nowMs)
+    {
+        lastActivityMs = nowMs;
+        skipPhase = 0;
+        armed = false;
+    }
+
+    void onActivity(uint64_t nowMs)
+    {
+        lastActivityMs = nowMs;
+        skipPhase = 0;
+    }
+
+    bool isIdleEnough(uint64_t nowMs) const
+    {
+        return lastActivityMs != 0 && nowMs >= lastActivityMs && (nowMs - lastActivityMs) >= idleMs;
+    }
+
+    DozeAction step(uint64_t nowMs, bool enabled, bool active)
+    {
+        if (active) {
+            onActivity(nowMs);
+            return armed ? DozeAction::ExitDoze : DozeAction::None;
+        }
+        if (!enabled) {
+            skipPhase = 0;
+            return armed ? DozeAction::ExitDoze : DozeAction::None;
+        }
+        if (armed) {
+            return DozeAction::None;
+        }
+        return isIdleEnough(nowMs) ? DozeAction::EnterDoze : DozeAction::None;
+    }
+
+    void onEnterResult(uint64_t nowMs, bool ok)
+    {
+        if (ok) {
+            armed = true;
+        } else {
+            // Back off one full idle window before retrying the mailbox command.
+            lastActivityMs = nowMs;
+        }
+    }
+
+    void onExitComplete()
+    {
+        armed = false;
+    }
+
+    // Returns true if this fresh frame header may be skipped without reading the 5 KiB matrix.
+    bool shouldSkipFrame(uint64_t nowMs, bool active, uint32_t idleDiv)
+    {
+        if (active || idleDiv <= 1u || !isIdleEnough(nowMs)) {
+            skipPhase = 0;
+            return false;
+        }
+        const bool skip = (skipPhase % idleDiv) != 0;
+        ++skipPhase;
+        return skip;
+    }
+};
+
 }  // namespace muyutouch
 
 #endif

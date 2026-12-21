@@ -552,7 +552,7 @@ static void initMockSpi(GeniMock &m, struct geni_spi &spi)
     spi.rx_canary = 0;
     spi.dma = {
         &m, mockClean, mockCleanInval, mockInval, m.txDmaBuf, m.rxDmaBuf, 0x900000000ULL,
-        0x900010000ULL, GeniMock::kDmaBufSize,
+        0x900010000ULL, GeniMock::kDmaBufSize, nullptr, nullptr,
     };
 }
 
@@ -655,6 +655,128 @@ static void testGeniSpiAdversarial()
     CHECK(nvt_peek_frame_header(&uninit, dummyBuf) == NVT_ERR_PARAM);
     CHECK(nvt_set_custom_cmd(&uninit, 0x19, 0) == NVT_ERR_PARAM);
     CHECK(nvt_read_frame(&uninit, dummyBuf) == NVT_ERR_PARAM);
+
+    // 1i. SE4 SPI DMA wait_irq callback: IRQ wake, TX tail drain, fallback (-1), and timeout (+1)
+    {
+        struct WaitIrqCtx {
+            GeniMock *mock;
+            unsigned calls = 0;
+            unsigned firstCalls = 0;
+            int forceRc = 0;
+        } wctx{&m};
+        auto waitCb = [](void *ctx, size_t len, int first) -> int {
+            auto *w = static_cast<WaitIrqCtx *>(ctx);
+            ++w->calls;
+            if (first) {
+                ++w->firstCalls;
+            }
+            if (w->forceRc != 0) {
+                return w->forceRc;
+            }
+            // Simulate sleeping until the next pending DMA completion event fires.
+            uint64_t next = UINT64_MAX;
+            if (w->mock->txPending && w->mock->txDmaDoneUs < next) {
+                next = w->mock->txDmaDoneUs;
+            }
+            if (w->mock->rxPending && w->mock->rxDmaDoneUs < next) {
+                next = w->mock->rxDmaDoneUs;
+            }
+            (void)len;
+            if (next != UINT64_MAX && next > w->mock->simUs) {
+                w->mock->simUs = next;
+            }
+            return 0;
+        };
+        CHECK(geni_spi_set_clock(&spi, TM_SPI_HZ, TM_SPI_HZ, 0) == 0);
+        spi.dma.wait_irq = waitCb;
+        spi.dma.wait_ctx = &wctx;
+
+        // Pure RX 5418-byte THP frame: completes via wait_irq with zero poll delay!
+        uint8_t rxFrame[NVT_THP_FRAME_LEN + 1]{};
+        const uint64_t rxStart = m.simUs;
+        CHECK(geni_spi_transfer(&spi, nullptr, rxFrame, sizeof(rxFrame), 0) == 0);
+        CHECK(wctx.calls == 1u && wctx.firstCalls == 1u);
+        CHECK(m.simUs - rxStart >= (sizeof(rxFrame) * 8ULL * 1000000ULL) / TM_SPI_HZ);
+
+        // TX-only 128-byte transfer: wait_irq handles DMA fill, then short tail drain waits M_ACTIVE==0.
+        wctx.calls = 0;
+        wctx.firstCalls = 0;
+        uint8_t txBuf[128];
+        std::memset(txBuf, 0x7a, sizeof(txBuf));
+        CHECK(mockCsXfer(&bus, txBuf, nullptr, sizeof(txBuf)) == 0);
+        CHECK(wctx.calls == 1u && wctx.firstCalls == 1u);
+        CHECK(m.overrunViolations == 0);
+
+        // Fallback (-1): transfer still succeeds by falling back to polled completion.
+        wctx.calls = 0;
+        wctx.forceRc = -1;
+        CHECK(geni_spi_transfer(&spi, nullptr, rxFrame, 64, 0) == 0);
+        CHECK(wctx.calls == 1u);
+
+        // Timeout (+1): fails promptly with GENI_ERR_TIMEOUT and resets FSMs.
+        wctx.calls = 0;
+        wctx.forceRc = 1;
+        m.injectHang = true;
+        CHECK(geni_spi_transfer(&spi, pg, nullptr, sizeof(pg), 1) == GENI_ERR_TIMEOUT);
+        CHECK(wctx.calls == 1u);
+        CHECK(m.txRstDoneUs == UINT64_MAX && m.rxRstDoneUs == UINT64_MAX);
+        m.injectHang = false;
+        wctx.forceRc = 0;
+
+        // Zero-copy transfer when caller passes dma.tx_virt / dma.rx_virt directly.
+        spi.dma.wait_irq = nullptr;
+        spi.dma.wait_ctx = nullptr;
+        std::memcpy(m.txDmaBuf, pat, sizeof(pat));
+        CHECK(geni_spi_setup(&spi, GENI_SPI_LOOP, 0) == 0);
+        CHECK(geni_spi_transfer(&spi, m.txDmaBuf, m.rxDmaBuf, sizeof(pat), 0) == 0);
+        CHECK(std::memcmp(m.rxDmaBuf, pat, sizeof(pat)) == 0);
+        CHECK(geni_spi_setup(&spi, 0, 0) == 0);
+    }
+
+    // 1j. NvtProtocol dirty-prefix scratch tracking: never leaks stale TX bytes on pure reads
+    {
+        struct CaptureBus {
+            std::vector<uint8_t> lastTx;
+            bool sawNonZeroTail = false;
+        } cap;
+        struct nvt_bus nbus{
+            &cap,
+            [](void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) -> int {
+                auto *c = static_cast<CaptureBus *>(ctx);
+                c->lastTx.assign(tx, tx + len);
+                if (rx) {
+                    for (size_t i = 1; i < len; ++i) {
+                        if (tx[i] != 0) {
+                            c->sawNonZeroTail = true;
+                        }
+                    }
+                    std::memset(rx, 0x42, len);
+                }
+                return 0;
+            },
+            nullptr,
+        };
+        std::vector<uint8_t> dirtyScratch(NVT_TRANSFER_LEN + 8, 0xee);
+        std::vector<uint8_t> rxbuf(NVT_READ_MAX + 2, 0);
+        struct nvt_chip chip{};
+        chip.bus = &nbus;
+        chip.scratch = dirtyScratch.data();
+        chip.rxbuf = rxbuf.data();
+        uint8_t out[NVT_THP_FRAME_LEN]{};
+        // First read on garbage-filled scratch[] must zero the entire read tail.
+        CHECK(nvt_read(&chip, 0x11C400u, out, 32) == 0);
+        CHECK(!cap.sawNonZeroTail);
+        CHECK(chip.scratch_zeroed == 1 && chip.scratch_dirty == 0);
+        // Write 100 non-zero bytes, then do staggered reads (32 B -> 64 B -> 5416 B).
+        std::vector<uint8_t> payload(100, 0xab);
+        CHECK(nvt_write(&chip, 0x11C400u, payload.data(), payload.size()) == 0);
+        CHECK(chip.scratch_dirty == 101u);
+        CHECK(nvt_read(&chip, 0x11C400u, out, 32) == 0);
+        CHECK(nvt_read(&chip, 0x11C400u, out, 64) == 0);
+        CHECK(nvt_read(&chip, 0x11C400u, out, NVT_THP_FRAME_LEN - 1) == 0);
+        CHECK(!cap.sawNonZeroTail);
+        CHECK(chip.scratch_dirty == 0);
+    }
 }
 
 // ============================================================================================
@@ -1437,6 +1559,40 @@ static void testEndToEndWithRealFirmware(const char *fwPath)
     CHECK(silicon.lastCustomCmd == NVT_CMD_SCAN_MODE && silicon.lastCustomVal == NVT_SCAN_MODE_ACTIVE_DOZE);
 
     // 5. Step to 19.2 MHz and run full THP -> NvtTouchCore -> TouchNative -> HID -> DriverModel loop!
+    // Also verify DozeRearmState and idle short-circuit behavior.
+    {
+        DozeRearmState ds;
+        ds.reset(1000);
+        CHECK(ds.step(3999, true, false) == DozeAction::None);
+        CHECK(ds.step(4000, true, false) == DozeAction::EnterDoze);
+        ds.onEnterResult(4000, false);   // failed mailbox -> backs off 3 s
+        CHECK(ds.step(6999, true, false) == DozeAction::None);
+        CHECK(ds.step(7000, true, false) == DozeAction::EnterDoze);
+        ds.onEnterResult(7000, true);
+        CHECK(ds.armed);
+        CHECK(ds.step(10000, true, false) == DozeAction::None);
+        // Idle divider 4 skips 3 out of 4 frames once idle >= 3 s
+        unsigned skipped = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (ds.shouldSkipFrame(10000, false, 4)) {
+                ++skipped;
+            }
+        }
+        CHECK(skipped == 6u);
+        // Activity exits doze and disables skipping immediately
+        CHECK(ds.step(10050, true, true) == DozeAction::ExitDoze);
+        ds.onExitComplete();
+        CHECK(!ds.armed);
+        CHECK(!ds.shouldSkipFrame(10050, false, 4));
+        // Disabling while armed also emits ExitDoze
+        ds.reset(1000);
+        CHECK(ds.step(4000, true, false) == DozeAction::EnterDoze);
+        ds.onEnterResult(4000, true);
+        CHECK(ds.step(5000, false, false) == DozeAction::ExitDoze);
+        ds.onExitComplete();
+        CHECK(!ds.armed);
+    }
+
     CHECK(geni_spi_set_clock(&spi, TM_SPI_HZ, TM_SPI_HZ, 0) == 0);
     std::vector<uint8_t> frame(NVT_THP_FRAME_LEN + 1, 0);
     int16_t raw[NVT_NODES];
@@ -1495,6 +1651,21 @@ static void testEndToEndWithRealFirmware(const char *fwPath)
     }
     CHECK(core->have_reference == 1);
     CHECK(dispatched.empty());
+
+    // Verify idle short-circuit preserves reference drift while skipping peak/merge work
+    for (int i = 0; i < NVT_NODES; ++i) {
+        raw[i] = 10010;   // quiet +10 offset (< NVT_NOISE_THRESHOLD=100)
+    }
+    const unsigned long refFramesBefore = core->reference_frames;
+    pumpOne(raw, 4);
+    CHECK(core->reference_frames == refFramesBefore + 1);
+    CHECK(core->last_max_delta == 10);
+    CHECK(core->peaks_max == 0 && core->merges == 0);
+    // Reset raw baseline for drag check
+    for (int i = 0; i < NVT_NODES; ++i) {
+        raw[i] = 10000;
+    }
+    std::memcpy(core->reference, raw, sizeof(core->reference));
 
     // Drag a finger horizontally across row 10 from col 15 to col 45 (also test type=3 mid-drag!)
     for (int step = 0; step < 30; ++step) {

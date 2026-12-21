@@ -18,6 +18,8 @@
 
 #define NVT_CMD_IDLE_BASELINE       0x19u
 #define NVT_CMD_SCAN_MODE           0x01u
+#define NVT_CMD_HIGH_RESPONSE       0x0fu
+#define NVT_SCAN_MODE_ACTIVE        0x0001u
 #define NVT_SCAN_MODE_ACTIVE_DOZE   0x0002u
 
 #define NVT_ERR_BUS                 (-5)
@@ -90,6 +92,9 @@ struct nvt_chip {
     uint32_t sram_bad[2];
     uint32_t sram_crc[2];
     unsigned reset_retries;           // reset-state polls before giving up (0 = vendor's 10); one poll every 10 ms
+    // Tracks dirty prefix of scratch[] so pure-read TX dummy tails do not re-zero 5+ KiB every frame.
+    int scratch_zeroed;
+    size_t scratch_dirty;
 };
 
 struct nvt_fw_partition {

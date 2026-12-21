@@ -724,10 +724,36 @@ int nvt_touch_process_dt(struct nvt_touch_core *core, const int16_t *matrix, uns
         return -1;
     }
     ++core->frames_by_type[frame_type != NVT_FRAME_TYPE_BASELINE];
+    int active_nodes = 0;
+    int max_delta = 0;
     for (int i = 0; i < NVT_NODES; ++i) {
-        core->delta[i] = delta_at(matrix, core->reference, i);
+        const int d = delta_at(matrix, core->reference, i);
+        core->delta[i] = d;
+        if (d >= NVT_NOISE_THRESHOLD) {
+            active_nodes = 1;
+        }
+        if (d > max_delta) {
+            max_delta = d;
+        }
     }
+    core->last_max_delta = max_delta;
     update_reference_drift(core);
+    if (!active_nodes) {
+        int any_slot = 0;
+        for (int s = 0; s < NVT_SLOTS; ++s) {
+            if (core->slots[s].active) {
+                any_slot = 1;
+                break;
+            }
+        }
+        if (!any_slot) {
+            return 0;
+        }
+        struct nvt_contact palm_events[NVT_SLOTS];
+        int npalm_events = 0;
+        update_slots(core, NULL, 0, NULL, 0, clamp_dt_us(dt_us), palm_events, &npalm_events);
+        return collect_output(core, NULL, 0, palm_events, npalm_events, out, max);
+    }
     struct peak peaks[MAX_PEAKS];
     int npeaks = 0;
     find_and_merge_peaks(core, peaks, &npeaks);

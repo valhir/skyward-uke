@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "GeniSpi.h"
+#include <string.h>
 
 static uint32_t rd(struct geni_spi *s, uint32_t reg)
 {
@@ -311,10 +312,8 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     }
     uint32_t cmd = 0;
     if (tx) {
-        // Volatile: the buffer may be an uncached device-type mapping, so prevent merged stores.
-        volatile uint8_t *tv = d->tx_virt;
-        for (size_t i = 0; i < len; i++) {
-            tv[i] = tx[i];
+        if (d->tx_virt != tx) {
+            memcpy(d->tx_virt, tx, len);
         }
         if (d->clean) {
             d->clean(d->ctx, d->tx_virt, len);
@@ -363,11 +362,15 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     uint32_t last_ts = 0;
     uint32_t last_rs = 0;
     uint32_t last_ms = 0;
+    int use_irq = (d->wait_irq != NULL);
+    int first_wait = 1;
     // Two-phase poll: 1 us steps for the first 1000 iterations (fast path for small register/THP reads),
     // then 10 us steps up to poll_limit (default 500,000 => ~5 s ceiling so even 64 KiB @ 400 kHz never times out).
     // Crucially, for TX-only DMA, GENI_DMA_DONE fires when the 64-byte TX FIFO is filled BEFORE the SPI
     // shift register finishes clocking bytes out on MOSI; wait until M_ACTIVE clears so a following
     // SPI_CS_DEASSERT cannot race with an active TX FIFO drain.
+    // When wait_irq is attached, block on SE4 DMA IRQ until tx_done && rx_done, then briefly poll
+    // any remaining <=64-byte TX FIFO shift-out tail so we never wait for a nonexistent post-DMA IRQ.
     for (unsigned n = 0; n < s->poll_limit; n++) {
         uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0;
         uint32_t rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
@@ -402,8 +405,25 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
             status = 0;
             break;
         }
+        if (use_irq && !(tx_done && rx_done)) {
+            int wrc = d->wait_irq(d->wait_ctx, len, first_wait);
+            first_wait = 0;
+            if (wrc == 0) {
+                continue;
+            }
+            if (wrc > 0) {
+                // Deadline expired: perform one final status check before returning timeout.
+                use_irq = 0;
+                if (n + 1u < s->poll_limit) {
+                    n = s->poll_limit - 2u;
+                }
+                continue;
+            }
+            // Waiter requested immediate fallback to polled mode for the remainder of this transfer.
+            use_irq = 0;
+        }
         if (s->se.delay_us) {
-            s->se.delay_us(s->se.ctx, n < 1000u ? 1u : 10u);
+            s->se.delay_us(s->se.ctx, (tx_done && rx_done) || n < 1000u ? 1u : 10u);
         }
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
@@ -413,9 +433,8 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
             if (d->inval) {
                 d->inval(d->ctx, d->rx_virt, len);
             }
-            volatile uint8_t *rv = d->rx_virt;
-            for (size_t i = 0; i < len; i++) {
-                rx[i] = rv[i];
+            if (rx != d->rx_virt) {
+                memcpy(rx, d->rx_virt, len);
             }
         }
         return 0;

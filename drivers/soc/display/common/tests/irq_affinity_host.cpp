@@ -83,7 +83,7 @@ void testIrouterOffsetsAndEncoding()
 void testRoutingTableBalanceAndMembership()
 {
   using namespace pianoirq::affinity;
-  assert(kRouteCount == 12u);
+  assert(kRouteCount == 13u);
   unsigned perCpu[kEClusterCount] = {};
 
   for (size_t i = 0u; i < kRouteCount; ++i) {
@@ -101,8 +101,8 @@ void testRoutingTableBalanceAndMembership()
     const RouteEntry *byId = lookupRouteByIntid(id);
     assert(bySpi == &e && byId == &e);
   }
-  // Balanced 4/4/4 across E-cluster CPU0, CPU1, CPU2.
-  assert(perCpu[0] == 4u && perCpu[1] == 4u && perCpu[2] == 4u);
+  // Balanced 4/4/5 across E-cluster CPU0, CPU1, CPU2 (CPU2 co-locates tlmm + qup0-se4).
+  assert(perCpu[0] == 4u && perCpu[1] == 4u && perCpu[2] == 5u);
 
   // Spot-check verified SM8635 SPIs.
   assert(lookupRouteBySpi(83u)->targetCpu == 1u);   // mdss
@@ -112,6 +112,7 @@ void testRoutingTableBalanceAndMembership()
   assert(lookupRouteBySpi(229u)->targetCpu == 0u);  // adsp-ipcc
   assert(lookupRouteBySpi(265u)->targetCpu == 0u);  // ufs
   assert(lookupRouteBySpi(300u)->targetCpu == 2u);  // gpu
+  assert(lookupRouteBySpi(357u)->targetCpu == 2u);  // qup0-se4
   assert(lookupRouteBySpi(584u)->targetCpu == 1u);  // bt-uart14
 
   assert(lookupRouteBySpi(9999u) == nullptr);

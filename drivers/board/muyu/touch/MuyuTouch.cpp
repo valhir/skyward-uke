@@ -29,7 +29,13 @@
 #include <Sm8750SmmuLock.h>
 #ifdef KERNEL
 #include <MuyuConfig.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include "../../../soc/display/common/PianoIrq.h"
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
+extern "C" void thread_set_thread_name(thread_t thread, const char *name);
+SYSCTL_DECL(_machdep);
 #endif
 
 extern "C" int vsnprintf(char *buf, size_t size, const char *fmt, va_list ap);
@@ -61,6 +67,11 @@ constexpr uint64_t kGpuPerfThrottleNs = 8000000ULL;
 constexpr uint64_t kGpuLookupRetryNs = 1000000000ULL;
 constexpr uint64_t kActiveHoldWindowMs = 1000ULL;
 constexpr uint64_t kLiveStatsIntervalMs = 1000ULL;
+constexpr uint32_t kSpiIrqMaxTimeouts = 3u;
+constexpr uint32_t kMaxIdleDiv = 8u;
+#ifdef KERNEL
+constexpr uint32_t kSpiEngineIntid = pianoirq::intid(TM_SE_GIC_SPI);   // 357 + 32 = 389
+#endif
 constexpr unsigned kActivePollMs = 2u;
 constexpr unsigned kIdlePollMs = 6u;
 constexpr unsigned kIrqWaitMs = 500u;
@@ -337,6 +348,10 @@ bool hasActiveCoreSlot(const struct nvt_touch_core *c)
     }
     return false;
 }
+
+volatile uint32_t gSpiIrqEnabled = 1u;     // default 1 with StormGuard + timeout fallback to poll
+volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
+volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
 #endif
 
 }  // namespace
@@ -421,6 +436,7 @@ private:
         int lastX = -1;
         int lastY = -1;
         uint64_t nextPropMs = 0;
+        uint64_t nextDiagMs = 0;
         char lastLive[192] = {};
     };
 
@@ -429,6 +445,19 @@ private:
     static IOReturn displayInterestHandler(void *target, void *refCon, UInt32 type,
                                            IOService *provider, void *arg, vm_size_t argSize);
     static void workerEntry(void *self, wait_result_t);
+#ifdef KERNEL
+    static void spiEngineIrq(void *ctx);
+    static int waitSpiIrq(void *ctx, size_t len, int first);
+    static int spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req);
+    static int dozeRearmSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int idleDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int statsSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req);
+    void registerSysctls();
+    void unregisterSysctls();
+    bool armSpiEngineIrq();
+    void disarmSpiEngineIrq();
+    void formatStats(char *buf, size_t size) const;
+#endif
 
     void adoptDisplay(IOService *service);
     void updateDisplayPower(int next);
@@ -451,7 +480,8 @@ private:
     void handlePumpFault(RecoveryPolicy &recovery, uint64_t now, unsigned frames, const char *reason,
                          unsigned &lastCounter, uint64_t &lastFrameNs);
     bool parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastCounter, uint64_t &lastFrameNs);
-    bool dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs, PumpStats &st);
+    bool dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs,
+                       bool computeDiag, PumpStats &st, bool *outDeltaWake = nullptr);
     void pump();
     void worker();
 
@@ -501,11 +531,304 @@ private:
     uint32_t running = 0;
     uint32_t nativeSent = 0;
     uint32_t nativeErrors = 0;
+#ifdef KERNEL
+    pianoirq::SpiLine spiIrqLine{};
+    volatile uint32_t spiIrqWaiting = 0;
+    volatile uint32_t spiIrqFallback = 0;
+    volatile uint32_t spiConsecTimeouts = 0;
+    volatile uint32_t spiIrqEvent = 0;
+    uint64_t spiDeadline = 0;
+    volatile uint64_t spiIrqs = 0;
+    volatile uint64_t spiTimeouts = 0;
+    volatile uint32_t spiFallbacks = 0;
+    volatile uint32_t dozeMode = 0;
+    volatile uint32_t dozeRearms = 0;
+    volatile uint64_t idleSkips = 0;
+    volatile uint32_t statFrames = 0;
+    volatile uint32_t statPeeks = 0;
+    volatile uint32_t tlmmIrqLive = 0;
+    struct sysctl_oid oidSpiIrq{};
+    struct sysctl_oid oidDozeRearm{};
+    struct sysctl_oid oidIdleDiv{};
+    struct sysctl_oid oidStats{};
+    bool sysctlsRegistered = false;
+#endif
     char statusText[160] = "init";
     void noteStatus(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
 
 OSDefineMetaClassAndStructors(MuyuTouchHID, IOService)
+
+#ifdef KERNEL
+// SE4 SPI DMA level-high IRQ completion waiter.
+// Mechanism reference: UniXNU-sheng/package/TouchProbe.cpp:727-772 (commit b33607ab68f27a16f64ddf6562a2d2d1a8f6eb66).
+// Clean-room implementation using armcpu_spi_set_enabled() and pianoirq::SpiLine StormGuard.
+void MuyuTouchHID::spiEngineIrq(void *ctx)
+{
+    auto *self = static_cast<MuyuTouchHID *>(ctx);
+    if (!self) {
+        return;
+    }
+    __atomic_fetch_add(&self->spiIrqs, 1u, __ATOMIC_RELAXED);
+    (void)armcpu_spi_set_enabled(kSpiEngineIntid, false);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!__atomic_load_n(&self->spiIrqWaiting, __ATOMIC_ACQUIRE)) {
+        if (self->spiIrqLine.stray()) {
+            __atomic_fetch_add(&self->spiFallbacks, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&self->spiIrqFallback, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&self->spiIrqEvent)));
+}
+
+int MuyuTouchHID::waitSpiIrq(void *ctx, size_t len, int first)
+{
+    auto *self = static_cast<MuyuTouchHID *>(ctx);
+    if (!self || !__atomic_load_n(&gSpiIrqEnabled, __ATOMIC_ACQUIRE) ||
+        !self->spiIrqLine.live() || __atomic_load_n(&self->spiIrqFallback, __ATOMIC_ACQUIRE)) {
+        return -1;
+    }
+    const uint64_t start = mach_absolute_time();
+    if (first) {
+        const uint32_t hz = self->spi.cur_speed_hz ? self->spi.cur_speed_hz : TM_SPI_ID_HZ;
+        const uint64_t wireNs = (static_cast<uint64_t>(len) * 8000000000ULL) / hz;
+        uint64_t ticks = 0;
+        nanoseconds_to_absolutetime(wireNs + 15000000ULL, &ticks);
+        self->spiDeadline = start + ticks;
+    }
+    if (start >= self->spiDeadline) {
+        return 1;
+    }
+    // Line stays masked between waits; arm the waiter before unmasking so any asserted level wakes us.
+    __atomic_store_n(&self->spiIrqWaiting, 1u, __ATOMIC_RELEASE);
+    wait_result_t result = assert_wait_deadline(
+        reinterpret_cast<event_t>(const_cast<uint32_t *>(&self->spiIrqEvent)), THREAD_UNINT, self->spiDeadline);
+    if (result == THREAD_WAITING) {
+        (void)armcpu_spi_set_enabled(kSpiEngineIntid, true);
+        __asm__ volatile("dsb sy" ::: "memory");
+        result = thread_block(THREAD_CONTINUE_NULL);
+    }
+    (void)armcpu_spi_set_enabled(kSpiEngineIntid, false);
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&self->spiIrqWaiting, 0u, __ATOMIC_RELEASE);
+    if (result == THREAD_AWAKENED) {
+        __atomic_store_n(&self->spiConsecTimeouts, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_fetch_add(&self->spiTimeouts, 1u, __ATOMIC_RELAXED);
+    const uint32_t consec = __atomic_add_fetch(&self->spiConsecTimeouts, 1u, __ATOMIC_ACQ_REL);
+    if (consec >= kSpiIrqMaxTimeouts) {
+        __atomic_fetch_add(&self->spiFallbacks, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&self->spiIrqFallback, 1u, __ATOMIC_RELEASE);
+        IOLog("MuyuTouch: SE4 SPI DMA IRQ timed out %u times, falling back to poll\n", consec);
+        return -1;
+    }
+    return 1;
+}
+
+bool MuyuTouchHID::armSpiEngineIrq()
+{
+    if (!se || !spi.use_dma) {
+        spi.dma.wait_irq = nullptr;
+        spi.dma.wait_ctx = nullptr;
+        return false;
+    }
+    // Clear any latched engine/DMA status before enabling the handler.
+    wr32(se, SE_GENI_M_IRQ_CLEAR, 0xffffffffu);
+    wr32(se, SE_GENI_S_IRQ_CLEAR, 0xffffffffu);
+    wr32(se, SE_DMA_TX_IRQ_CLR, 0xffffffffu);
+    wr32(se, SE_DMA_RX_IRQ_CLR, 0xffffffffu);
+    __atomic_store_n(&spiIrqWaiting, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&spiConsecTimeouts, 0u, __ATOMIC_RELEASE);
+    if (!spiIrqLine.up) {
+        const IOReturn rc = spiIrqLine.attach(kSpiEngineIntid, false, spiEngineIrq, this);
+        if (rc != kIOReturnSuccess) {
+            spi.dma.wait_irq = nullptr;
+            spi.dma.wait_ctx = nullptr;
+            IOLog("MuyuTouch: SE4 SPI DMA IRQ INTID %u unavailable (rc=%#x), using polled DMA\n",
+                  kSpiEngineIntid, static_cast<unsigned>(rc));
+            return false;
+        }
+    }
+    (void)armcpu_spi_set_enabled(kSpiEngineIntid, false);
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&spiIrqFallback, 0u, __ATOMIC_RELEASE);
+    spi.dma.wait_irq = waitSpiIrq;
+    spi.dma.wait_ctx = this;
+    IOLog("MuyuTouch: SE4 SPI DMA IRQ INTID %u attached (target_cpu=%u spread=%u en=%u)\n",
+          kSpiEngineIntid, spiIrqLine.targetCpu, spiIrqLine.spreadApplied ? 1u : 0u,
+          __atomic_load_n(&gSpiIrqEnabled, __ATOMIC_ACQUIRE));
+    return true;
+}
+
+void MuyuTouchHID::disarmSpiEngineIrq()
+{
+    spi.dma.wait_irq = nullptr;
+    spi.dma.wait_ctx = nullptr;
+    if (spiIrqLine.up) {
+        (void)armcpu_spi_set_enabled(kSpiEngineIntid, false);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    __atomic_store_n(&spiIrqWaiting, 0u, __ATOMIC_RELEASE);
+}
+
+void MuyuTouchHID::formatStats(char *buf, size_t size) const
+{
+    const bool spiOn = spiIrqLine.live() && __atomic_load_n(&gSpiIrqEnabled, __ATOMIC_ACQUIRE) &&
+                       !__atomic_load_n(&spiIrqFallback, __ATOMIC_ACQUIRE);
+    const bool tlmmOn = __atomic_load_n(&tlmmIrqLive, __ATOMIC_ACQUIRE) != 0u;
+    const char *mode = (spiOn && tlmmOn) ? "spi-irq+tlmm" : spiOn ? "spi-irq" : tlmmOn ? "tlmm-irq" : "poll";
+    snprintf(buf, size,
+             "spi_irq_on=%u spi_irqs=%llu spi_timeouts=%llu spi_fallbacks=%u "
+             "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u mode=%s",
+             spiOn ? 1u : 0u,
+             static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
+             __atomic_load_n(&spiFallbacks, __ATOMIC_RELAXED),
+             __atomic_load_n(&dozeMode, __ATOMIC_RELAXED),
+             __atomic_load_n(&dozeRearms, __ATOMIC_RELAXED),
+             static_cast<unsigned long long>(__atomic_load_n(&idleSkips, __ATOMIC_RELAXED)),
+             __atomic_load_n(&statFrames, __ATOMIC_RELAXED),
+             __atomic_load_n(&statPeeks, __ATOMIC_RELAXED),
+             mode);
+}
+
+int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gSpiIrqEnabled, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gSpiIrqEnabled, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    if (value == 1) {
+        if (auto *self = static_cast<MuyuTouchHID *>(arg1)) {
+            __atomic_store_n(&self->spiIrqFallback, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&self->spiConsecTimeouts, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    return 0;
+}
+
+int MuyuTouchHID::dozeRearmSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gDozeRearmEnabled, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gDozeRearmEnabled, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int MuyuTouchHID::idleDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gIdleDiv, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value < 1 || value > static_cast<int>(kMaxIdleDiv)) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gIdleDiv, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int MuyuTouchHID::statsSysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *req)
+{
+    const auto *self = static_cast<const MuyuTouchHID *>(arg1);
+    if (!self) {
+        return ENODEV;
+    }
+    char buf[256];
+    self->formatStats(buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+void MuyuTouchHID::registerSysctls()
+{
+    if (sysctlsRegistered) {
+        return;
+    }
+    bzero(&oidSpiIrq, sizeof(oidSpiIrq));
+    oidSpiIrq.oid_parent = &sysctl__machdep_children;
+    oidSpiIrq.oid_number = OID_AUTO;
+    oidSpiIrq.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidSpiIrq.oid_arg1 = this;
+    oidSpiIrq.oid_name = "muyu_touch_spi_irq";
+    oidSpiIrq.oid_handler = spiIrqSysctl;
+    oidSpiIrq.oid_fmt = "I";
+    oidSpiIrq.oid_descr = "MuyuTouch SE4 SPI DMA IRQ wait (0=poll, 1=IRQ with StormGuard fallback)";
+    oidSpiIrq.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidSpiIrq);
+
+    bzero(&oidDozeRearm, sizeof(oidDozeRearm));
+    oidDozeRearm.oid_parent = &sysctl__machdep_children;
+    oidDozeRearm.oid_number = OID_AUTO;
+    oidDozeRearm.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidDozeRearm.oid_name = "muyu_touch_doze_rearm";
+    oidDozeRearm.oid_handler = dozeRearmSysctl;
+    oidDozeRearm.oid_fmt = "I";
+    oidDozeRearm.oid_descr = "MuyuTouch NT36532E active-doze re-arm after 3s idle (0=off, 1=on)";
+    oidDozeRearm.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidDozeRearm);
+
+    bzero(&oidIdleDiv, sizeof(oidIdleDiv));
+    oidIdleDiv.oid_parent = &sysctl__machdep_children;
+    oidIdleDiv.oid_number = OID_AUTO;
+    oidIdleDiv.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidIdleDiv.oid_name = "muyu_touch_idle_div";
+    oidIdleDiv.oid_handler = idleDivSysctl;
+    oidIdleDiv.oid_fmt = "I";
+    oidIdleDiv.oid_descr = "MuyuTouch idle THP read-rate divider after 3s idle (1..8)";
+    oidIdleDiv.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidIdleDiv);
+
+    bzero(&oidStats, sizeof(oidStats));
+    oidStats.oid_parent = &sysctl__machdep_children;
+    oidStats.oid_number = OID_AUTO;
+    oidStats.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidStats.oid_arg1 = this;
+    oidStats.oid_name = "muyu_touch_stats";
+    oidStats.oid_handler = statsSysctl;
+    oidStats.oid_fmt = "A";
+    oidStats.oid_descr = "MuyuTouch SPI DMA IRQ, doze, and idle-power statistics";
+    oidStats.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidStats);
+
+    sysctlsRegistered = true;
+}
+
+void MuyuTouchHID::unregisterSysctls()
+{
+    if (!sysctlsRegistered) {
+        return;
+    }
+    sysctl_unregister_oid(&oidStats);
+    sysctl_unregister_oid(&oidIdleDiv);
+    sysctl_unregister_oid(&oidDozeRearm);
+    sysctl_unregister_oid(&oidSpiIrq);
+    oidStats.oid_arg1 = nullptr;
+    oidSpiIrq.oid_arg1 = nullptr;
+    sysctlsRegistered = false;
+}
+#endif
 
 void MuyuTouchHID::noteStatus(const char *fmt, ...)
 {
@@ -1031,6 +1354,9 @@ bool MuyuTouchHID::openBus()
         noteStatus("geni loopback failed: %s", lbBuf);
         return false;
     }
+#ifdef KERNEL
+    (void)armSpiEngineIrq();
+#endif
     return true;
 }
 
@@ -1140,6 +1466,9 @@ bool MuyuTouchHID::bringUp()
 
 bool MuyuTouchHID::reinitHardware()
 {
+#ifdef KERNEL
+    disarmSpiEngineIrq();
+#endif
     if (!clockOn() || !setPads() || !armDma()) {
         return false;
     }
@@ -1154,6 +1483,9 @@ bool MuyuTouchHID::reinitHardware()
         noteStatus("reinit geni rc=%d", rc);
         return false;
     }
+#ifdef KERNEL
+    (void)armSpiEngineIrq();
+#endif
     if (!initChip()) {
         return false;
     }
@@ -1265,41 +1597,47 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
     return true;
 }
 
-bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs, PumpStats &st)
+bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs,
+                                 bool computeDiag, PumpStats &st, bool *outDeltaWake)
 {
     nvt_frame_matrix(frame, matrix);
-    int mn = matrix[0];
-    int mx = matrix[0];
-    int dmin = 0;
-    int dmax = 0;
-    for (unsigned q = 0; q < NVT_NODES; ++q) {
-        if (matrix[q] < mn) {
-            mn = matrix[q];
-        }
-        if (matrix[q] > mx) {
-            mx = matrix[q];
-        }
-        if (core->have_reference) {
-            const int d = static_cast<int>(matrix[q]) - static_cast<int>(core->reference[q]);
-            if (d < dmin) {
-                dmin = d;
+    if (computeDiag) {
+        int mn = matrix[0];
+        int mx = matrix[0];
+        int dmin = 0;
+        int dmax = 0;
+        for (unsigned q = 0; q < NVT_NODES; ++q) {
+            if (matrix[q] < mn) {
+                mn = matrix[q];
             }
-            if (d > dmax) {
-                dmax = d;
+            if (matrix[q] > mx) {
+                mx = matrix[q];
+            }
+            if (core->have_reference) {
+                const int d = static_cast<int>(matrix[q]) - static_cast<int>(core->reference[q]);
+                if (d < dmin) {
+                    dmin = d;
+                }
+                if (d > dmax) {
+                    dmax = d;
+                }
             }
         }
-    }
-    st.lastMn = mn;
-    st.lastMx = mx;
-    if (dmin < st.peakDmin) {
-        st.peakDmin = dmin;
-    }
-    if (dmax > st.peakDmax) {
-        st.peakDmax = dmax;
+        st.lastMn = mn;
+        st.lastMx = mx;
+        if (dmin < st.peakDmin) {
+            st.peakDmin = dmin;
+        }
+        if (dmax > st.peakDmax) {
+            st.peakDmax = dmax;
+        }
     }
 
     struct nvt_contact contacts[NVT_SLOTS];
     const int n = nvt_touch_process_dt(core, matrix, type, dtUs, contacts, NVT_SLOTS);
+    if (outDeltaWake) {
+        *outDeltaWake = (core->have_reference && core->last_max_delta >= NVT_NOISE_THRESHOLD);
+    }
     if (n < 0) {
         return false;
     }
@@ -1353,9 +1691,11 @@ void MuyuTouchHID::pump()
     }
     PumpStats st;
     RecoveryPolicy recovery;
+    DozeRearmState dozeState;
     unsigned lastCounter = 0xffffffffu;
     uint64_t lastFrameNs = 0;
     uint64_t lastTouchMs = 0;
+    dozeState.reset(nowMs());
 #ifdef KERNEL
     const bool irqWanted = bootArgU32("muyu-touch-irq", 0) != 0;
     unsigned irqWaitMs = kIrqWaitMs;
@@ -1376,6 +1716,7 @@ void MuyuTouchHID::pump()
             IOLog("MuyuTouch: irq unavailable (%s), using adaptive poll\n", why[0] ? why : "unknown");
         }
     }
+    __atomic_store_n(&tlmmIrqLive, irqPin.live() ? 1u : 0u, __ATOMIC_RELEASE);
     pianoirq::MissGuard missGuard = pianoirq::missGuard(3);
     pianoirq::WakeStats wakeStats = pianoirq::wakeStats(pianoirq::wakeLogMs());
     uint64_t retryIrqMs = 0;
@@ -1390,10 +1731,12 @@ void MuyuTouchHID::pump()
                 irqPin.clear();
             }
             checkedAfterTimeout = false;
+            __atomic_store_n(&dozeMode, 0u, __ATOMIC_RELEASE);
 #endif
             if (!parkWhileDisplayOff(recovery, lastCounter, lastFrameNs)) {
                 break;
             }
+            dozeState.reset(nowMs());
             continue;
         }
         if (__atomic_exchange_n(&needWakeCheck, 0u, __ATOMIC_ACQ_REL)) {
@@ -1404,6 +1747,10 @@ void MuyuTouchHID::pump()
                     recovery.onValidFrame();
                     lastCounter = 0xffffffffu;
                     lastFrameNs = 0;
+                    dozeState.reset(nowMs());
+#ifdef KERNEL
+                    __atomic_store_n(&dozeMode, 0u, __ATOMIC_RELEASE);
+#endif
                 }
                 continue;
             }
@@ -1411,6 +1758,9 @@ void MuyuTouchHID::pump()
 
         uint8_t header[NVT_THP_PEEK_LEN];
         ++st.peeks;
+#ifdef KERNEL
+        __atomic_store_n(&statPeeks, st.peeks, __ATOMIC_RELAXED);
+#endif
         const uint64_t now = nowMs();
         publishLiveStats(st, now);
 #ifdef KERNEL
@@ -1478,6 +1828,23 @@ void MuyuTouchHID::pump()
             st.lastType = peekType;
             continue;
         }
+#ifdef KERNEL
+        const uint32_t idleDiv = __atomic_load_n(&gIdleDiv, __ATOMIC_ACQUIRE);
+        const bool dozeRearmOn = __atomic_load_n(&gDozeRearmEnabled, __ATOMIC_ACQUIRE) != 0u;
+#else
+        const uint32_t idleDiv = 1u;
+        const bool dozeRearmOn = false;
+#endif
+        const bool preActive = !nativeIdle(nativeRouter) ||
+                               (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
+        if (dozeState.shouldSkipFrame(now, preActive, idleDiv)) {
+            lastCounter = counter;
+            st.lastType = peekType;
+#ifdef KERNEL
+            __atomic_fetch_add(&idleSkips, 1u, __ATOMIC_RELAXED);
+#endif
+            continue;
+        }
         if (nvt_read_frame(&chip, frame) || !nvt_frame_header_valid(frame)) {
             ++st.errors;
             recovery.onPeekError();
@@ -1507,9 +1874,45 @@ void MuyuTouchHID::pump()
         lastFrameNs = frameNs;
 
         ++st.frames;
-        const bool hadTouch = dispatchFrame(frame, matrix, frameType, dtUs, st);
+#ifdef KERNEL
+        __atomic_store_n(&statFrames, st.frames, __ATOMIC_RELAXED);
+#endif
+        const bool computeDiag = (st.frames == 1u) || (now >= st.nextDiagMs);
+        if (computeDiag) {
+            st.nextDiagMs = now + kLiveStatsIntervalMs;
+        }
+        bool deltaWake = false;
+        const bool hadTouch = dispatchFrame(frame, matrix, frameType, dtUs, computeDiag, st, &deltaWake);
         if (hadTouch) {
             lastTouchMs = now;
+        }
+        if (hadTouch || deltaWake) {
+            dozeState.onActivity(now);
+        }
+        const DozeAction dozeAct = dozeState.step(now, dozeRearmOn, hadTouch || deltaWake || preActive);
+        if (dozeAct == DozeAction::EnterDoze) {
+            int drc = nvt_set_custom_cmd(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE_DOZE);
+            if (drc == 0) {
+                drc = nvt_set_custom_cmd(&chip, NVT_CMD_HIGH_RESPONSE, 0x0000);
+            }
+            dozeState.onEnterResult(now, drc == 0);
+#ifdef KERNEL
+            if (drc == 0) {
+                __atomic_store_n(&dozeMode, 1u, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&dozeRearms, 1u, __ATOMIC_RELAXED);
+            }
+#endif
+            IOLog("MuyuTouch: active doze re-arm rc=%d\n", drc);
+        } else if (dozeAct == DozeAction::ExitDoze) {
+            const int rc1 = nvt_set_custom_cmd(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE);
+            const int rc2 = nvt_set_custom_cmd(&chip, NVT_CMD_HIGH_RESPONSE, 0x0001);
+            dozeState.onExitComplete();
+#ifdef KERNEL
+            __atomic_store_n(&dozeMode, 0u, __ATOMIC_RELEASE);
+#endif
+            if (rc1 || rc2) {
+                IOLog("MuyuTouch: active doze exit rc=%d/%d\n", rc1, rc2);
+            }
         }
 #ifdef KERNEL
         if (checkedAfterTimeout) {
@@ -1538,6 +1941,8 @@ void MuyuTouchHID::pump()
         irqPin.mask();
         irqPin.clear();
     }
+    __atomic_store_n(&tlmmIrqLive, 0u, __ATOMIC_RELEASE);
+    disarmSpiEngineIrq();
 #endif
     cancelActiveTouches();
     IOFree(frame, NVT_THP_FRAME_LEN + 1);
@@ -1546,10 +1951,26 @@ void MuyuTouchHID::pump()
 
 void MuyuTouchHID::worker()
 {
+#ifdef KERNEL
+    thread_set_thread_name(current_thread(), "muyu-touch");
+#endif
     if (bootArgU32("muyu-touch", 1) == 0) {
         IOLog("MuyuTouch: disabled by muyu-touch=0\n");
         return;
     }
+#ifdef KERNEL
+    __atomic_store_n(&gSpiIrqEnabled, bootArgU32("muyu-touch-spi-irq", 1) ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDozeRearmEnabled, bootArgU32("muyu-touch-doze-rearm", 0) ? 1u : 0u, __ATOMIC_RELEASE);
+    {
+        uint32_t div = bootArgU32("muyu-touch-idle-div", 1);
+        if (div < 1u) {
+            div = 1u;
+        } else if (div > kMaxIdleDiv) {
+            div = kMaxIdleDiv;
+        }
+        __atomic_store_n(&gIdleDiv, div, __ATOMIC_RELEASE);
+    }
+#endif
 
     char uuid[40] = {};
     for (unsigned wait = 0; wait < 120 && !__atomic_load_n(&quit, __ATOMIC_ACQUIRE); ++wait) {
@@ -1700,6 +2121,9 @@ bool MuyuTouchHID::start(IOService *provider)
         return false;
     }
     thread_deallocate(thread);
+#ifdef KERNEL
+    registerSysctls();
+#endif
     registerService();
     IOLog("MuyuTouch: service started (rot=%u)\n", rotMode);
     return true;
@@ -1712,6 +2136,10 @@ void MuyuTouchHID::stop(IOService *provider)
     for (unsigned i = 0; i < 600 && __atomic_load_n(&running, __ATOMIC_ACQUIRE); ++i) {
         IOSleep(10);
     }
+#ifdef KERNEL
+    unregisterSysctls();
+    disarmSpiEngineIrq();
+#endif
     if (displayPublished) {
         displayPublished->remove();
         displayPublished = nullptr;
