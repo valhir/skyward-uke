@@ -21,6 +21,7 @@ def stage(tree, esp_name, linux_rootfs_name):
         shutil.copyfile(LOADER / name, dest / name)
     for name in ("SmmuTakeover.h", "Muyu.h"):
         shutil.copyfile(SOC / name, dest / name)
+    shutil.copyfile(ROOT / "drivers/common/smmu/SmmuAsid.h", dest / "SmmuAsid.h")
     shutil.copyfile(ROOT / "firmware/diagnostic/Checkpoint.h", dest / "Checkpoint.h")
     registers = (SOC / "Muyu.h").read_text().splitlines()
     (dest / "BoardRegisters.h").write_text(
