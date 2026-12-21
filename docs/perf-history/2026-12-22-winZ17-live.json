@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "record_id": "winZ17-live-2026-12-22",
+  "label": "winZ17 live (RO2 dump + rpmh-stats-v4 [@0x48/0x68/0x88] + PME_Turn_Off + USB sleep-clk 8/8 & 2/2 GDSC verified)",
+  "date": "2026-12-22",
+  "phase": 2,
+  "build": {
+    "winZ16_boot_bin_sha256": "7a8a8434d33be6f18413312b04b66b9f081b6a6d48ee7468d7018357eba479cb",
+    "winZ16_esp_sha256": "a49ccba21d0faaff74ed48436cd5ad318c6328549ebf55f5c0c9f0f2bd497329",
+    "winZ17_boot_bin_sha256": "deb49fb9404461cffdd99d00a397f5219d118d7b34adc9c3f3bb648b4173d713",
+    "winZ17_esp_sha256": "8079d3d3d3a92fd8c35a4801d06c22c0c89a19b512c1ae72d1c35e8d6d6c5cc2",
+    "delta_winZ16_to_winZ17_bytes": 376861,
+    "delta_deploy_ms": 6430,
+    "config_restored_sha256": "9ef7785d674fd015819ff59ac125ffb55cb0153f4b07b6233c68e194544ea651",
+    "commit": "eb3b162",
+    "merged_branches": [
+      "wt/bench-lock-guard@159186a (SIGN-OFF 28b4ff15, merged 27159b5)",
+      "wt/devproxy-s2idle-ro2@3743a72 (SIGN-OFF d68d8d30, merged f420ed7)",
+      "wt/s2idle-rpmh-stats-v4@e7be26d (SIGN-OFF 176992b9, merged b1de9fa)",
+      "wt/wifi-pme-enable@001240e (SIGN-OFF fddad467, merged 922b13e)",
+      "wt/usb-s2idle-clocks-gdsc@bd56096 (SIGN-OFF 098742f4, merged eb3b162)"
+    ]
+  },
+  "devproxy_ro2_dump_winZ16": {
+    "negative_tests": {"write_rpmh_stats": 9, "write_pcie0_elbi": 9, "write_disp_rsc": 9, "read_pdc": 8, "read_smem": 8},
+    "rpmh_stats_sram": {
+      "base": "0x0c3f0000",
+      "size": "0x400",
+      "offsets": {"aosd": "0x48", "cxsd": "0x68", "ddr": "0x88", "ddr_stats_magic": "0x0b8 (0xa1157a75, 19 records)"},
+      "values": {"aosd": 0, "cxsd": 0, "ddr": 0}
+    },
+    "pcie0_elbi_parf": {
+      "DBI_000": "0x011d17cb",
+      "DBI_004": "0x00100006",
+      "DBI_728": "0x0341e211",
+      "DBI_72c": "0x08000010",
+      "DBI_f20": "0x00001370",
+      "DBI_f24_ELBI_04": "0x00000000",
+      "DBI_f28": "0x00011401",
+      "PARF_000": "0x0000365e",
+      "PARF_024": "0xc0000400",
+      "PARF_1b0_LTSSM": "0x00000111",
+      "PARF_230": "0x00000b40"
+    },
+    "disp_rsc_drv0": {
+      "HDR_000_00c": ["0x00030200", "0x01040401", "0x01200214", "0x80000002"],
+      "TCS_1c1c": "0x0000ffff",
+      "TCS_1c28": "0x00000001",
+      "TCS_1ec8": "0x00000001",
+      "derived_tcs_stride": "0x150 (0x1ec8 - 0x1c28 = 0x2a0 = 2 * 0x150)"
+    },
+    "apps_drv2_post_sleep_tcs": {
+      "hdr": ["0x30200", "0x4010100", "0x4800414", "0x800c8104", "0x0"],
+      "sleep_tcs_zeroed": "cx/mx/ebi/mss/gfx, 0x30090/c0/d0, 11 BCMs (0x50000..0x50068)",
+      "active_tcs_remaining": "0x50020 (SN4) = 0x60000ebd (with l2=0)"
+    }
+  },
+  "s2idle_winZ17": {
+    "pme_only_ac0_15s": {
+      "config_sha256": "ef12b8c5c19cd25a8a5d7847b200f36723ea83cbce4844a7f0eaea499a209469",
+      "last_ms": 15002,
+      "rail_pc": 14,
+      "l3_off": 2,
+      "pd_resumes": 16,
+      "err": 0,
+      "denied": 0,
+      "flush": "s:19 w:13 busy:0 err:0",
+      "aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]",
+      "wifi_recovery": "10.23.60.43 OK (irqs=477, empty=0, storm_fallback=0)"
+    },
+    "pme_plus_usb_sleep_clk_4x15s": {
+      "config_sha256": "eb1a8471abf200bd9e80b5ac7349d602451a4154686c50cb402fefe76b5875e3",
+      "cycles_completed": 4,
+      "total_ms": 60007,
+      "rail_pc": 56,
+      "l3_off": 14,
+      "pd_resumes": 70,
+      "err": 0,
+      "denied": 0,
+      "flush": "4 (s:19 w:13 busy:0 err:0)",
+      "llcc_live": "8729/8728 (last 0x1fff/0)",
+      "aosd_cxsd_ddr": "0/0/0 [@0x48/0x68/0x88]",
+      "usb_sleep_clk_suspend_log": "ok=1 gated=8 gdsc=2/2 tcsr=1/0 rb=0(1) to=0 pre=gf822f800/04070000 pf8222800/04070000 enff/off08 t1/0 post=g0022f801/04088000 p00222801/04088000 en00/offff t0/0",
+      "usb_sleep_clk_wake_log": "ok=1 gdsc=1(was=1) clk=1(8) to=0, USB-NCM 480 Mb/s re-enumerated, 0 kHoUnsafe",
+      "note": "Cycle 1 ran on ac=0 (Wi-Fi OK irqs=483); cycles 2-4 ran on ac=1 (en10 USB-NCM online, soc=42.4C, load_mW=2908 mW)."
+    },
+    "ac0_300s_test": {
+      "status": "PENDING",
+      "reason": "Tablet reconnected to USB (ac=1, en10) and 10.23.60.43 routed via utun98 before z17-pme-usb-300s.plist could be triggered."
+    }
+  },
+  "lkg": {
+    "tag": "v-z15",
+    "boot_bin_sha256": "be7fe5b120e9f5d4180fdf99b8f85b7a15885e62113e5d989a513c19e58b82a2",
+    "note": "v-z15 retained as LKG (drag 119.009 fps / 0.336% long). winZ17 rests on ESP with safe-mbi config (9ef7785d...)."
+  }
+}

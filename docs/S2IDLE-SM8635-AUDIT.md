@@ -65,3 +65,22 @@ Why `aosd/cxsd/ddr` stay `0/0/0` (compared against `~/muyu-ref/erhai-full/` v0.8
 4. **SoCCP / USB-C D3 & PMIC RTC WDT**: `erhai` required SoCCP parked in D3 (releasing `aggre2->EBI1`) and PMIC RTC alarm feeding Gunyah WDT (10 s) so CX collapse does not bite. Verify SM8635 equivalent (`ac=1` / USB-C / DWC3) before enabling full CX withdrawal.
 5. **`DISP_RSC` (`0x0af20000`)**: `erhai` uses read-only dump only (`tcs-offset=0x520`, `tcs-stride=0x150`); SM8635 `muyu-stock-abl.dtb` specifies `tcs-offset=0x1c00` without explicit `tcs-stride`. Keep `piano-sleep-disp-rsc=0` until stride is read back safely on SM8635.
 6. **`mmcx.lvl`**: Intentionally preserved (keeps UEFI DPU/DSI/DISPCC state intact); `lcx.lvl`/`lmx.lvl` follow ADSP proxy handover.
+
+## 5. `winZ16` Live RO2 Dump & `winZ17` `PME_Turn_Off` + USB `sleep-clk` Results (2026-12-22)
+
+Live `MuyuDevProxy` read-only dump on `winZ16` (`7a8a8434...`, `allow_count=23`, negative tests `write=9/9/9`, `PDC=8`, `SMEM=8`):
+
+| Block | Phys Addr | Live Value (Hex) | Conclusion |
+|---|---|---|---|
+| `rpmh-stats-sram` | `0x0c3f0000` (`0x400 B`) | `0x048="aosd"`, `0x068="cxsd"`, `0x088="ddr "` (all `0`), `0x0b8=0xa1157a75` (`DDR_STATS`, `19` records) | **`PIANO_RPMH_RECORDS=0x48` confirmed accurate**; `aosd/cxsd/ddr` are genuinely `0/0/0`. |
+| `pcie0-elbi` / `DBI` | `0x60000000` / `+0x728` / `+0x72c` / `+0xf20` / **`+0xf24`** / `+0xf28` | `0x011d17cb` / `0x0341e211` / `0x08000010` / `0x00001370` / **`0x00000000`** / `0x00011401` | Clean SM8635 `ELBI+0x04` (bit 4 unlatched), link up L0; enabled `kPmeTurnOffVerifiedSm8635=true` (`001240e`). |
+| `pcie0-parf` | `0x01c00000` / `+0x024` / `+0x1b0` / `+0x230` | `0x0000365e` / `0xc0000400` / `0x00000111` / `0x00000b40` | LTSSM `0x11` (L0). |
+| `disp-rsc-drv0` | `0x0af20000` / `+0x04` / `+0x08` / `+0x0c` / `+0x1c1c` / **`+0x1c28`** / **`+0x1ec8`** | `0x00030200` / `0x01040401` / `0x01200214` / `0x80000002` / `0x0000ffff` / **`0x1`** / **`0x1`** | RSC v3.0.2; `0x1ec8 - 0x1c28 = 0x2a0 = 2 * 0x150`, **confirming `TCS_STRIDE=0x150`**. |
+| `apps-rsc-drv2` (post-sleep) | `0x17a20d00..` (`HDR`: `0x30200/0x4010100/0x4800414/0x800c8104`) | `SLEEP TCS` (`+0x1508`, `+0x17a8`) zeroes `cx/mx/ebi/mss/gfx`, `0x30090/c0/d0`, 11 BCMs; **`0x50020` (`SN4`) stayed `0x60000ebd` in `ACTIVE TCS 0` when `l2=0`** | `SN4` withdrawn only when `wifi-l2-sleep=1`. |
+
+Live `winZ17` (`deb49fb9...`, `PME_Turn_Off` + `piano-usb-sleep-clk=1`):
+- **`PianoDwc3` `sleep-clk=1` VERIFIED 100% on SM8635 hardware**:
+  - Suspend: `ok=1 gated=8 gdsc=2/2 tcsr=1/0 rb=0(1) to=0 pre=gf822f800/04070000 pf8222800/04070000 enff/off08 t1/0 post=g0022f801/04088000 p00222801/04088000 en00/offff t0/0`.
+  - Wake: `ok=1 gdsc=1(was=1) clk=1(8) to=0`, exact reverse restore, USB-NCM `480 Mb/s` re-enumerated with `0` errors / `0` `kHoUnsafe`.
+- **4/4 consecutive `15002 ms` `s2idle` cycles PASS** (`total 60007 ms`, `rail-pc=56 l3-off=14 pd_resumes=70 err=0 denied=0 flush 4 (s:19 w:13 busy:0 err:0)`), `LLCC 8729/8728`, `soc=42.4 °C`, `load_mW=2908 mW (ac=1)`.
+- **`aosd/cxsd/ddr` still `0/0/0`**: next candidates to audit (note SM8635 DTB has zero `soccp` nodes): `display`/`mmcx.lvl`/`DISP_RSC` active votes, `UFS`/`GPU GMU`/`Iris VPU`, `modem`/`cdsp`/`wpss`/`adsp_island` subsystem sleep stats, and verifying `0x50020` (`SN4`) withdrawal post-sleep with `PME=1`.
