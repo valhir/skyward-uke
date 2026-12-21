@@ -1951,6 +1951,20 @@ static void testRefreshContract()
         CHECK(nextDeadline(0, 1000, w[kMinAbs]) == 1000 + toAbs(periodNs(hz)));
     }
     CHECK(!fixedAttributes(29, toAbs, w) && !fixedAttributes(241, toAbs, w) && !fixedAttributes(0, toAbs, w));
+    // opt-in VRR range: min = period(maxHz), max = period(minHz), step = period(maxHz)
+    CHECK(vrrAttributes(60, 120, toAbs, w));
+    CHECK(w[kMinFixed] == 0x02222222ull && w[kMinAbs] == toAbs(periodNs(120)) &&
+          w[kMaxFixed] == 0x04444444ull && w[kMaxAbs] == toAbs(periodNs(60)) &&
+          w[kStepFixed] == w[kMinFixed] && w[kStepAbs] == w[kMinAbs]);
+    CHECK(vrrAttributes(24, 120, toAbs, w));
+    CHECK(w[kMinFixed] == 0x02222222ull && w[kMinAbs] == toAbs(periodNs(120)) &&
+          w[kMaxFixed] == 0x0aaaaaaaull && w[kMaxAbs] == toAbs(periodNs(24)) &&
+          w[kStepFixed] == w[kMinFixed] && w[kStepAbs] == w[kMinAbs]);
+    for (auto &x : w) x = 0xdeadbeef;
+    CHECK(!vrrAttributes(0, 120, toAbs, w) && !vrrAttributes(120, 120, toAbs, w) &&
+          !vrrAttributes(200, 120, toAbs, w) && !vrrAttributes(10, 120, toAbs, w) &&
+          !vrrAttributes(24, 29, toAbs, w) && !vrrAttributes(24, 241, toAbs, w));
+    CHECK(w[kMinFixed] == 0xdeadbeef && w[kMaxFixed] == 0xdeadbeef && w[kStepFixed] == 0xdeadbeef);
     // the VBL tick: P = 200000 ticks (120 Hz at 24 MHz)
     const uint64_t P = 200000;
     CHECK(nextDeadline(0, 1000, P) == 1000 + P);                       // none armed
