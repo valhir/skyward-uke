@@ -1110,7 +1110,7 @@ cmd_health() {
         boot_uuid="$(sysctl -n kern.bootsessionuuid 2>/dev/null || true)"
         osrelease="$(sysctl -n kern.osrelease 2>/dev/null || true)"
         kern_ver="$(sysctl -n kern.version 2>/dev/null | head -n 1 || true)"
-        boot_args="$(sysctl -n kern.bootargs 2>/dev/null || true)"
+        boot_args="$(sysctl -n kern.piano_bootargs 2>/dev/null || sysctl -n kern.bootargs 2>/dev/null || true)"
         memsize="$(sysctl -n hw.memsize 2>/dev/null || true)"
         ncpu="$(sysctl -n hw.ncpu 2>/dev/null || true)"
         local boottime_sec

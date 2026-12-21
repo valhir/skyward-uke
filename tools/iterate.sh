@@ -14,6 +14,7 @@ MUYU_LAB_LOCAL="${SCRIPT_DIR}/macos-lab/muyu-lab"
 
 TAG="iter-$(date +%Y%m%dT%H%M%S)"
 NCM_HOST="${MUYU_NCM_HOST:-169.254.77.2}"
+NCM_MAC="${MUYU_NCM_MAC:-2:50:49:41:4e:2}"
 WIFI_HOST="${MUYU_HOST:-10.66.255.43}"
 PROBE_TIMEOUT_S="${MUYU_PROBE_TIMEOUT_S:-1.0}"
 HOST=""
@@ -139,6 +140,16 @@ select_endpoint() {
     if [ "$HOST_EXPLICIT" = "1" ]; then
         ENDPOINT_KIND="explicit"
         return 0
+    fi
+    # Prefer live USB-NCM link-local peer discovered via ARP when MUYU_NCM_HOST is not explicitly overridden.
+    if [ -z "${MUYU_NCM_HOST:-}" ] && [ "$DRY_RUN" != "1" ] && command -v arp >/dev/null 2>&1; then
+        local ncm_dyn
+        ncm_dyn="$(arp -a 2>/dev/null | awk -v mac="$NCM_MAC" 'index($0, mac) {gsub(/[()]/, "", $2); print $2; exit}' || true)"
+        if [ -n "$ncm_dyn" ] && nc -z -w 1 "$ncm_dyn" 22 >/dev/null 2>&1; then
+            HOST="$ncm_dyn"
+            ENDPOINT_KIND="usb-ncm"
+            return 0
+        fi
     fi
     if [ -x "$MUYU_LAB_LOCAL" ]; then
         local sel_json
