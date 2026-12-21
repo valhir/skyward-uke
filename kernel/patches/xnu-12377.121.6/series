@@ -179,3 +179,4 @@ local/cshash-native4k-lazy.patch
 local/memwired-kc-segment-release.patch
 local/xnuconfig-macos-idle-compressor.patch
 local/muyu-kfeat-registry.patch
+local/muyu-sm8635-s2idle-pd.patch

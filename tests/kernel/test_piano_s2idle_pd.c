@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ * Host unit tests for SM8635 s2idle power-down opt-in policy
+ * (osfmk/arm64/piano_s2idle_policy.h from local/muyu-sm8635-s2idle-pd.patch).
+ *
+ * Tests directly against the patched piano_pm_policy.h + piano_s2idle_policy.h
+ * headers passed via -I<dir>.
+ *
+ * Build & run:
+ *   cc -std=c11 -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion \
+ *      -fsanitize=address,undefined -I<patched-arm64-dir> \
+ *      tests/kernel/test_piano_s2idle_pd.c -o /tmp/test_piano_s2idle_pd \
+ *      && /tmp/test_piano_s2idle_pd
+ */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "piano_s2idle_policy.h"
+
+/* Non-PD reference table (e.g., retention-only platform) to verify prefix logic. */
+static const struct piano_pm_state k_ret_states[PIANO_PM_LEVELS] = {
+	{ "wfi", 0x00000000u, 0,   0,    0 },
+	{ "ret", 0x00000004u, 93,  129,  560 },
+	{ "cl5", 0x01000054u, 2150, 1983, 9144 },
+	{ "ss3", 0x0200c354u, 2800, 4400, 10150 },
+};
+
+/* Mixed table: level 1 retention, level 2/3 power-down. */
+static const struct piano_pm_state k_mixed_states[PIANO_PM_LEVELS] = {
+	{ "wfi",     0x00000000u, 0,   0,    0 },
+	{ "ret",     0x00000004u, 100, 150,  600 },
+	{ "rail-pc", 0x40000004u, 550, 1200, 6700 },
+	{ "l3-off",  0x41000044u, 750, 2350, 9144 },
+};
+
+static void
+test_default_off_clamps_sm8635_to_wfi(void)
+{
+	/* SM8635: pc, rail-pc, l3-off all carry PIANO_PM_POWER_DOWN (bit 30). */
+	assert((piano_pm_states_e[1].param & PIANO_PM_POWER_DOWN) != 0u);
+	assert((piano_pm_states_e[2].param & PIANO_PM_POWER_DOWN) != 0u);
+	assert((piano_pm_states_e[3].param & PIANO_PM_POWER_DOWN) != 0u);
+	assert((piano_pm_states_p[1].param & PIANO_PM_POWER_DOWN) != 0u);
+	assert((piano_pm_states_p[2].param & PIANO_PM_POWER_DOWN) != 0u);
+	assert((piano_pm_states_p[3].param & PIANO_PM_POWER_DOWN) != 0u);
+
+	/* piano-sleep-pd=0 MUST stay clamped at level 0 for every requested state. */
+	for (uint32_t req = 0u; req <= 5u; req++) {
+		assert(piano_s2idle_resolve_level(req, false, true, true, true,
+		    piano_pm_states_e, piano_pm_states_p) == 0u);
+		assert(piano_s2idle_resolve_level(req, false, false, true, true,
+		    piano_pm_states_e, piano_pm_states_p) == 0u);
+	}
+
+	/* Non-PD retention platform still reaches full allowed depth with pd=0. */
+	assert(piano_s2idle_resolve_level(3u, false, true, true, true,
+	    k_ret_states, k_ret_states) == 3u);
+	assert(piano_s2idle_resolve_level(3u, false, false, true, true,
+	    k_ret_states, k_ret_states) == 2u);
+
+	/* Mixed platform with pd=0 stops at the shallow non-PD prefix (level 1). */
+	assert(piano_s2idle_resolve_level(3u, false, true, true, true,
+	    k_mixed_states, k_mixed_states) == 1u);
+}
+
+static void
+test_pd_enabled_allows_states_with_llcc_gate(void)
+{
+	/* pd=1 allows 0, 1 (pc), and 2 (rail-pc) regardless of LLCC reservation. */
+	assert(piano_s2idle_resolve_level(0u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 0u);
+	assert(piano_s2idle_resolve_level(1u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 1u);
+	assert(piano_s2idle_resolve_level(2u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+
+	/* Level 3 (l3-off) is gated on LLCC ISLAND1 reservation. */
+	assert(piano_s2idle_resolve_level(3u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+	assert(piano_s2idle_resolve_level(3u, true, true, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 3u);
+
+	/* Out-of-range request clamps to level 3 (or 2 without LLCC). */
+	assert(piano_s2idle_resolve_level(99u, true, true, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 3u);
+	assert(piano_s2idle_resolve_level(99u, true, false, true, true,
+	    piano_pm_states_e, piano_pm_states_p) == 2u);
+
+	/* Without PSCI CPU_SUSPEND support or resume PA, always clamp to WFI (0). */
+	assert(piano_s2idle_resolve_level(3u, true, true, false, true,
+	    piano_pm_states_e, piano_pm_states_p) == 0u);
+	assert(piano_s2idle_resolve_level(3u, true, true, true, false,
+	    piano_pm_states_e, piano_pm_states_p) == 0u);
+	assert(piano_s2idle_resolve_level(1u, true, false, false, true,
+	    piano_pm_states_e, piano_pm_states_p) == 0u);
+	assert(piano_s2idle_resolve_level(1u, true, false, true, false,
+	    piano_pm_states_e, piano_pm_states_p) == 0u);
+}
+
+static void
+test_sleep_max_wake_guard(void)
+{
+	/* Explicit non-zero piano-sleep-max always wins. */
+	assert(piano_s2idle_effective_max_s(12u, true, false, false) == 12u);
+	assert(piano_s2idle_effective_max_s(60u, true, true, true) == 60u);
+	assert(piano_s2idle_effective_max_s(5u, false, false, false) == 5u);
+
+	/* pd=1 with unset max (0) enforces bounded 15 s anti-brick default. */
+	assert(piano_s2idle_effective_max_s(0u, true, false, false) == PIANO_S2IDLE_PD_DEFAULT_MAX_S);
+	assert(PIANO_S2IDLE_PD_DEFAULT_MAX_S == 15u);
+	assert(piano_s2idle_effective_max_s(0u, true, true, true) == 15u);
+
+	/* pd=0 preserves existing behavior: 30 s on test/reset-after, 0 otherwise. */
+	assert(piano_s2idle_effective_max_s(0u, false, false, false) == 0u);
+	assert(piano_s2idle_effective_max_s(0u, false, true, false) == 30u);
+	assert(piano_s2idle_effective_max_s(0u, false, false, true) == 30u);
+}
+
+static void
+test_psci_error_and_denied_downgrade(void)
+{
+	const uint8_t none_off[PIANO_PM_LEVELS] = { 0, 0, 0, 0 };
+	const uint8_t rail_off[PIANO_PM_LEVELS] = { 0, 0, 1, 0 };
+	const uint8_t pc_off[PIANO_PM_LEVELS]   = { 0, 1, 0, 0 };
+	const uint8_t all_off[PIANO_PM_LEVELS]  = { 0, 1, 1, 1 };
+
+	/* PSCI_E_DENIED (-3): l3-off -> rail-pc -> pc -> wfi. */
+	assert(piano_s2idle_pd_fallback_level(3, -3, none_off, true) == 2);
+	assert(piano_s2idle_pd_fallback_level(2, -3, none_off, true) == 1);
+	assert(piano_s2idle_pd_fallback_level(1, -3, none_off, true) == 0);
+
+	/* Disabled levels are skipped cleanly. */
+	assert(piano_s2idle_pd_fallback_level(3, -3, rail_off, true) == 1);
+	assert(piano_s2idle_pd_fallback_level(3, -3, pc_off, true) == 2);
+	assert(piano_s2idle_pd_fallback_level(2, -3, pc_off, true) == 0);
+	assert(piano_s2idle_pd_fallback_level(3, -3, all_off, true) == 0);
+
+	/* Non-DENIED errors always abort straight to WFI (0). */
+	assert(piano_s2idle_pd_fallback_level(3, -2, none_off, true) == 0);
+	assert(piano_s2idle_pd_fallback_level(2, -1, none_off, true) == 0);
+	assert(piano_s2idle_pd_fallback_level(3, -7, none_off, true) == 0);
+
+	/* When power-down is disallowed, always abort to WFI (0). */
+	assert(piano_s2idle_pd_fallback_level(3, -3, none_off, false) == 0);
+	assert(piano_s2idle_pd_fallback_level(2, -3, none_off, false) == 0);
+}
+
+static void
+test_llcc_live_island_interaction(void)
+{
+	/* Verify SM8635 13-way LLCC ISLAND1 check matches piano_s2idle_policy.h. */
+	assert(piano_llcc_ss3_verdict(false, true, 0x1fffu, 0u));
+	assert(!piano_llcc_ss3_verdict(false, true, 0x1ffeu, 0u));
+	assert(!piano_llcc_ss3_verdict(false, true, 0x1fffu, 1u));
+	assert(!piano_llcc_ss3_verdict(false, false, 0x1fffu, 0u));
+	assert(piano_llcc_ss3_verdict(true, false, 0u, 0u));
+}
+
+int
+main(void)
+{
+	test_default_off_clamps_sm8635_to_wfi();
+	test_pd_enabled_allows_states_with_llcc_gate();
+	test_sleep_max_wake_guard();
+	test_psci_error_and_denied_downgrade();
+	test_llcc_live_island_interaction();
+	printf("test_piano_s2idle_pd: ALL PASSED\n");
+	return 0;
+}
