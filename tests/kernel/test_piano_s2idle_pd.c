@@ -171,6 +171,85 @@ test_llcc_live_island_interaction(void)
 	assert(piano_llcc_ss3_verdict(true, false, 0u, 0u));
 }
 
+static void
+test_stack_clean_bounds_clamping(void)
+{
+	uint64_t lo = 1u, hi = 1u;
+	const uint64_t base = 0xfffffe0000100000ULL;
+	const uint64_t top = base + 0x4000ULL;
+
+	/* Normal mid-stack pointer cleans [sp - 256, sp + 4096). */
+	assert(piano_s2idle_stack_clean_range(base + 0x2000ULL, base, top, &lo, &hi));
+	assert(lo == base + 0x2000ULL - PIANO_S2IDLE_STACK_CLEAN_BELOW);
+	assert(hi == base + 0x2000ULL + PIANO_S2IDLE_STACK_CLEAN_ABOVE);
+
+	/* Near stack bottom clamps lo to kstack_base. */
+	assert(piano_s2idle_stack_clean_range(base + 0x80ULL, base, top, &lo, &hi));
+	assert(lo == base);
+	assert(hi == base + 0x80ULL + PIANO_S2IDLE_STACK_CLEAN_ABOVE);
+
+	/* Near stack top clamps hi to kstack_top. */
+	assert(piano_s2idle_stack_clean_range(top - 0x40ULL, base, top, &lo, &hi));
+	assert(lo == top - 0x40ULL - PIANO_S2IDLE_STACK_CLEAN_BELOW);
+	assert(hi == top);
+
+	/* Low address near 0 never underflows uint64_t. */
+	assert(piano_s2idle_stack_clean_range(0x80ULL, 0x10ULL, 0x2000ULL, &lo, &hi));
+	assert(lo == 0x10ULL);
+	assert(hi == 0x80ULL + PIANO_S2IDLE_STACK_CLEAN_ABOVE);
+
+	/* High address near UINT64_MAX never overflows uint64_t. */
+	assert(piano_s2idle_stack_clean_range(UINT64_MAX - 0x40ULL, UINT64_MAX - 0x2000ULL, UINT64_MAX, &lo, &hi));
+	assert(lo == UINT64_MAX - 0x40ULL - PIANO_S2IDLE_STACK_CLEAN_BELOW);
+	assert(hi == UINT64_MAX);
+
+	/* Out-of-range SP, zero/inverted bounds, or NULL outputs fail closed. */
+	assert(!piano_s2idle_stack_clean_range(base - 8ULL, base, top, &lo, &hi));
+	assert(lo == 0u && hi == 0u);
+	assert(!piano_s2idle_stack_clean_range(top, base, top, &lo, &hi));
+	assert(!piano_s2idle_stack_clean_range(base + 0x100ULL, 0u, top, &lo, &hi));
+	assert(!piano_s2idle_stack_clean_range(base + 0x100ULL, top, base, &lo, &hi));
+	assert(!piano_s2idle_stack_clean_range(base + 0x100ULL, base, base, &lo, &hi));
+	assert(!piano_s2idle_stack_clean_range(base + 0x100ULL, base, top, NULL, &hi));
+	assert(!piano_s2idle_stack_clean_range(base + 0x100ULL, base, top, &lo, NULL));
+}
+
+static void
+test_pd_probe_guards_and_verdicts(void)
+{
+	/* Probe parameters match the single-step 100 ms per-CPU pc (0x40000003) spec. */
+	assert(PIANO_S2IDLE_PD_PROBE_MS == 100u);
+	assert(PIANO_S2IDLE_PD_PROBE_PC_PARAM == 0x40000003u);
+	assert(PIANO_S2IDLE_PD_PROBE_PC_PARAM == piano_pm_states_e[1].param);
+
+	/* Mandatory safety gate: wdt=1 and 0 < max_s <= 15. */
+	assert(piano_s2idle_pd_probe_allowed(true, true, true, 15u, 1u) == PIANO_PROBE_OK);
+	assert(piano_s2idle_pd_probe_allowed(true, true, true, 1u, 1u) == PIANO_PROBE_OK);
+	assert(piano_s2idle_pd_probe_allowed(false, true, true, 15u, 1u) == PIANO_PROBE_ERR_OFF);
+	assert(piano_s2idle_pd_probe_allowed(true, false, true, 15u, 1u) == PIANO_PROBE_ERR_PSCI);
+	assert(piano_s2idle_pd_probe_allowed(true, true, false, 15u, 1u) == PIANO_PROBE_ERR_RESUME);
+	assert(piano_s2idle_pd_probe_allowed(true, true, true, 15u, 0u) == PIANO_PROBE_ERR_WDT);
+	assert(piano_s2idle_pd_probe_allowed(true, true, true, 0u, 1u) == PIANO_PROBE_ERR_MAX);
+	assert(piano_s2idle_pd_probe_allowed(true, true, true, 16u, 1u) == PIANO_PROBE_ERR_MAX);
+
+	/* Probe verdict classification checks PSCI err, TPIDR_EL1, and SP identity. */
+	int64_t err = 99;
+	const char *v = piano_s2idle_pd_probe_verdict(1, 0, 0xaaaULL, 0xaaaULL, 0xbbbULL, 0xbbbULL, &err);
+	assert(v[0] == 'r' && v[2] == 's' && err == 0); /* "resumed" */
+
+	v = piano_s2idle_pd_probe_verdict(0, 0, 0xaaaULL, 0xaaaULL, 0xbbbULL, 0xbbbULL, &err);
+	assert(v[0] == 'r' && v[2] == 't' && err == 0); /* "returned" */
+
+	v = piano_s2idle_pd_probe_verdict(0, -3, 0xaaaULL, 0xaaaULL, 0xbbbULL, 0xbbbULL, &err);
+	assert(v[0] == 'p' && err == -3); /* "psci_err" */
+
+	v = piano_s2idle_pd_probe_verdict(1, 0, 0xaaaULL, 0xcccULL, 0xbbbULL, 0xbbbULL, &err);
+	assert(v[0] == 't' && err == PIANO_PROBE_ERR_TPIDR); /* "tpidr_mismatch" */
+
+	v = piano_s2idle_pd_probe_verdict(1, 0, 0xaaaULL, 0xaaaULL, 0xbbbULL, 0xdddULL, &err);
+	assert(v[0] == 's' && err == PIANO_PROBE_ERR_SP); /* "sp_mismatch" */
+}
+
 int
 main(void)
 {
@@ -179,6 +258,8 @@ main(void)
 	test_sleep_max_wake_guard();
 	test_psci_error_and_denied_downgrade();
 	test_llcc_live_island_interaction();
+	test_stack_clean_bounds_clamping();
+	test_pd_probe_guards_and_verdicts();
 	printf("test_piano_s2idle_pd: ALL PASSED\n");
 	return 0;
 }
