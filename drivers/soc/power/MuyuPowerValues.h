@@ -25,6 +25,9 @@ enum class AdapterKind : uint8_t {
     UsbPdPps,
 };
 
+// Describes raw GLINK PbmCurrent polarity (same as Linux power_supply sysfs on muyu: DischargePositive,
+// >0 discharging, <0 charging). Default on muyu is 1 (DischargePositive); toMacOsMicroamps() flips to
+// AppleSmartBattery convention (+ charging, - discharging) for telemetry and muyu-power-status.
 enum class CurrentSignMode : uint8_t {
     Auto = 0,
     DischargePositive = 1,

@@ -63,8 +63,10 @@ uint64_t nowMs()
   return ns / 1000000ULL;
 }
 
-// Verified on muyu (SM8635 battmgr) live winZ4/winZ5 BL 0.85<->0.15 steps: rawCurrentUa is ChargePositive.
-constexpr uint32_t kDefaultCurrentSign = 2u;
+// Verified on muyu (SM8635 battmgr): live winZ6 with sign=cp gave impossible 919 mW SystemLoad at 79.2 C
+// (99/100/100% CPU storm, +1050 mA @ 4416 mV, pin=5556 mW -> dp gives 10,193 mW), matching stock Android
+// power_supply current_now (-540 mA charging, +106 mA discharging): rawCurrentUa is DischargePositive.
+constexpr uint32_t kDefaultCurrentSign = 1u;
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {

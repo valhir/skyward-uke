@@ -257,37 +257,50 @@ void testStage1WeakHostPortReplay()
     CHECK(!rv.external && rv.warn);
 }
 
-void testBacklightStepChargePositiveRegression()
+void testMuyuDischargePositiveRegression()
 {
-    // Live winZ4/winZ5 BL 0.85 <-> 0.15 step regression:
-    // On muyu (SM8635 battmgr), rawCurrentUa is ChargePositive (>0 charging, <0 discharging).
-    // When running unlocked Auto (defaulting chargePositive=false), AC boots never hit status==2
-    // so dimming 0.85 -> 0.15 inverted battery current and raised SystemLoad by ~+3.8 W.
-    CurrentSignTracker cp;
-    cp.configure(CurrentSignMode::ChargePositive);
-    CHECK(cp.locked && cp.chargePositive && std::strcmp(cp.modeTag(), "cp") == 0);
-
+    // Live winZ6 (sign=cp) and stock Android power_supply current_now proof:
+    // On muyu (SM8635 battmgr), rawCurrentUa is DischargePositive (>0 discharging, <0 charging),
+    // matching Linux sysfs current_now (-540 mA charging, +106 mA discharging).
+    // toMacOsMicroamps() converts it to AppleSmartBattery convention (+ charging, - discharging).
     CurrentSignTracker dp;
     dp.configure(CurrentSignMode::DischargePositive);
     CHECK(dp.locked && !dp.chargePositive && std::strcmp(dp.modeTag(), "dp") == 0);
 
+    CurrentSignTracker cp;
+    cp.configure(CurrentSignMode::ChargePositive);
+    CHECK(cp.locked && cp.chargePositive && std::strcmp(cp.modeTag(), "cp") == 0);
+
     CurrentSignTracker autoSign;
     autoSign.configure(CurrentSignMode::Auto);
     CHECK(!autoSign.locked && std::strcmp(autoSign.modeTag(), "auto-u") == 0);
-    autoSign.observe(2, -505000);
-    CHECK(autoSign.locked && autoSign.chargePositive && std::strcmp(autoSign.modeTag(), "auto-l") == 0);
+    autoSign.observe(2, 505000);
+    CHECK(autoSign.locked && !autoSign.chargePositive && std::strcmp(autoSign.modeTag(), "auto-l") == 0);
 
     PortHint port;
-    // BL=0.85 (winZ4, high power): raw=-505 mA @ 4413 mV, SystemPowerIn=5556 mW -> SystemLoad=7785 mW.
-    PbmState bright = makeQtiState(1, 9900, 4413000, -505000, true, 5051000, 1100000, 6u);
-    PowerValues pBright = mapPower(bright, port, cp, false);
+    // winZ6 boot storm (99/100/100% CPU, soc=79.2 C): raw=+1050 mA @ 4416 mV, SystemPowerIn=5556 mW.
+    // DischargePositive gives SystemLoad=10,193 mW; wrong ChargePositive gave impossible 919 mW.
+    PbmState storm = makeQtiState(1, 9900, 4416000, 1050000, true, 5051000, 1100000, 6u);
+    PowerValues pStorm = mapPower(storm, port, dp, false);
+    CHECK(pStorm.valid && pStorm.online && !pStorm.charging);
+    CHECK(pStorm.amperageMa == -1050 && pStorm.batteryPowerMw == -4637);
+    CHECK(pStorm.systemPowerInMw == 5556 && pStorm.systemLoadMw == 10193);
+
+    PowerValues pStormWrong = mapPower(storm, port, cp, false);
+    CHECK(pStormWrong.amperageMa == 1050 && pStormWrong.batteryPowerMw == 4637);
+    CHECK(pStormWrong.systemLoadMw == 919);
+
+    // BL=0.85 -> BL=0.15 step (DischargePositive raw):
+    // BL=0.85: raw=+505 mA @ 4413 mV, SystemPowerIn=5556 mW -> SystemLoad=7785 mW.
+    PbmState bright = makeQtiState(1, 9900, 4413000, 505000, true, 5051000, 1100000, 6u);
+    PowerValues pBright = mapPower(bright, port, dp, false);
     CHECK(pBright.valid && pBright.online && !pBright.charging);
     CHECK(pBright.amperageMa == -505 && pBright.batteryPowerMw == -2229);
     CHECK(pBright.systemPowerInMw == 5556 && pBright.systemLoadMw == 7785);
 
-    // BL=0.15 (winZ5, low power): raw=+542 mA @ 4430 mV (+17 mV), SystemPowerIn=5559 mW -> SystemLoad=3158 mW.
-    PbmState dim = makeQtiState(1, 9900, 4430000, 542000, true, 5054000, 1100000, 6u);
-    PowerValues pDim = mapPower(dim, port, cp, false);
+    // BL=0.15: raw=-542 mA @ 4430 mV (+17 mV), SystemPowerIn=5559 mW -> SystemLoad=3158 mW.
+    PbmState dim = makeQtiState(1, 9900, 4430000, -542000, true, 5054000, 1100000, 6u);
+    PowerValues pDim = mapPower(dim, port, dp, false);
     CHECK(pDim.valid && pDim.online && pDim.charging);
     CHECK(pDim.amperageMa == 542 && pDim.batteryPowerMw == 2401);
     CHECK(pDim.systemPowerInMw == 5559 && pDim.systemLoadMw == 3158);
@@ -296,9 +309,9 @@ void testBacklightStepChargePositiveRegression()
     CHECK(pDim.systemLoadMw < pBright.systemLoadMw);
     CHECK(pDim.voltageMv > pBright.voltageMv);
 
-    // Confirm inverted DischargePositive reproduced the impossible sign-flip (3327 vs 7960 mW).
-    PowerValues pBrightInv = mapPower(bright, port, dp, false);
-    PowerValues pDimInv = mapPower(dim, port, dp, false);
+    // Confirm inverted ChargePositive reproduced the impossible sign-flip (3327 vs 7960 mW).
+    PowerValues pBrightInv = mapPower(bright, port, cp, false);
+    PowerValues pDimInv = mapPower(dim, port, cp, false);
     CHECK(pBrightInv.amperageMa == 505 && pBrightInv.systemLoadMw == 3327);
     CHECK(pDimInv.amperageMa == -542 && pDimInv.systemLoadMw == 7960);
     CHECK(pDimInv.systemLoadMw > pBrightInv.systemLoadMw);
@@ -313,7 +326,7 @@ int main()
     testAdapterClassificationAndHvc();
     testReserveWeakAdapterAndCritical();
     testStage1WeakHostPortReplay();
-    testBacklightStepChargePositiveRegression();
+    testMuyuDischargePositiveRegression();
     if (failures) {
         std::printf("power_values_host: %d FAILURE(S)\n", failures);
         return 1;
