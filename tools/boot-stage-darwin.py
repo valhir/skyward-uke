@@ -117,7 +117,7 @@ def main():
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
     muyu_dir = driver / "muyu"
     muyu_dir.mkdir()
-    for name in ("MuyuMemoryFdt.h", "MuyuMemoryFdt.c", "MuyuBoardReserved.h",
+    for name in ("MuyuCore.h", "MuyuCore.c", "MuyuMemoryFdt.h", "MuyuMemoryFdt.c", "MuyuBoardReserved.h",
                  "MuyuMemoryHandoff.h", "MuyuMemoryHandoff.c"):
         shutil.copyfile(repo / "boot/darwin/muyu" / name, muyu_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")

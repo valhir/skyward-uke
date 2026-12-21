@@ -178,6 +178,12 @@ def build_steps(
             required_path=tools / "check-layers.py",
         ),
         CheckStep(
+            name="muyu-validate",
+            description="Validate boards/muyu/Sample.plist and run muyu-validate self-tests",
+            cmd=(py, "-B", str(tools / "muyu-validate"), "--self-test"),
+            required_path=tools / "muyu-validate",
+        ),
+        CheckStep(
             name="boot-args",
             description=(
                 "Verify golden boot-args recipe and require external BOOT.BIN baseline lint"

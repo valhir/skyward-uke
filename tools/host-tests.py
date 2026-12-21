@@ -90,6 +90,10 @@ def run(path, tmp, sanitize, timeout):
             cmd += ["-I", str(src / "muyu"),
                     str(src / "muyu/MuyuMemoryFdt.c"),
                     str(src / "muyu/MuyuMemoryHandoff.c")]
+        elif path.name == "muyucore_test.c":
+            cmd += ["-DDARWIN_IDENTITY_HOST_TEST", "-I", str(src / "muyu"),
+                    str(src / "muyu/MuyuCore.c"),
+                    str(src / "DarwinBundle.c")]
         else:
             cmd += ["-DDARWIN_IDENTITY_HOST_TEST", str(src / "DarwinBundle.c")]
     exe = tmp / path.stem
