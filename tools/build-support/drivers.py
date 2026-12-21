@@ -76,7 +76,8 @@ def stage_common_headers():
                 DRIVERS / 'common/log/LogLine.h',
                 DRIVERS / 'soc/frametrace/FrameTrace.h', DRIVERS / 'soc/gpu/DisplayHold.h',
                 DRIVERS / 'common/include/MuyuGpuUbwc.h',
-                DRIVERS / 'common/include/MuyuConfig.h'):
+                DRIVERS / 'common/include/MuyuConfig.h',
+                DRIVERS / 'common/include/MuyuFrameDeadline.h'):
         dst = INCLUDE / src.name
         if not dst.is_file() or dst.read_bytes() != src.read_bytes():
             dst.write_bytes(src.read_bytes())

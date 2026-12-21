@@ -32,6 +32,7 @@ COMMON_STAGED_HEADERS = (
     "drivers/soc/gpu/DisplayHold.h",
     "drivers/common/include/MuyuGpuUbwc.h",
     "drivers/common/include/MuyuConfig.h",
+    "drivers/common/include/MuyuFrameDeadline.h",
 )
 
 RECIPE_CPP = "builder/out/x12377/build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json"
@@ -405,6 +406,7 @@ SHARED_PATH_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("drivers/common/include/MuyuConfig.h", (
         "MuyuDevProxy", "Sm8750Policy", "PianoInput", "MuyuBacklight", "PianoDpu", "NativeUfs",
     )),
+    ("drivers/common/include/MuyuFrameDeadline.h", ("MuyuThermal", "MuyuGpu")),
     ("drivers/soc/gpu/DisplayHold.h", ("MuyuGpu", "NativeGopDisplay")),
     ("drivers/common/smmu/Sm8750SmmuLock.h", (
         "ARMPlatformStandIn", "NativeUfs", "PianoDpu", "MuyuTouch", "PianoVideo",

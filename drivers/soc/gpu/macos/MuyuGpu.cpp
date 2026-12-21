@@ -16,6 +16,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include "DisplayHold.h"
+#include "MuyuFrameDeadline.h"
 #include "MuyuGpuUbwc.h"
 #include "NativeAdrenoMailbox.h"
 #include "../MuyuGpuFrameTrace.h"
@@ -30,6 +31,13 @@ static struct sysctl_oid gMuyuGpuTurboBusyOid;
 static struct sysctl_oid gMuyuGpuIdleModeOid;
 static struct sysctl_oid gMuyuGpuIdleDdrOid;
 static struct sysctl_oid gMuyuGpuLlccModeOid;
+static struct sysctl_oid gMuyuGpuFrameDcvsOid;
+static struct sysctl_oid gMuyuGpuFrameDcvsHitsOid;
+static struct sysctl_oid gMuyuGpuRingBudgetOid;
+static struct sysctl_oid gMuyuGpuRingBudgetSliceOid;
+static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
+static struct sysctl_oid gMuyuGpuSubmitPackOid;
+static struct sysctl_oid gMuyuGpuSubmitPackPctOid;
 static bool gMuyuGpuMailboxRegistered = false;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -59,6 +67,15 @@ void muyu_gpu_set_idle_mode(uint32_t mode);
 uint32_t muyu_gpu_idle_ddr_level(void);
 void muyu_gpu_set_idle_ddr_level(uint32_t level);
 uint32_t muyu_gpu_llcc_mode(void);
+uint32_t muyu_gpu_frame_dcvs(void);
+void muyu_gpu_set_frame_dcvs(uint32_t enabled);
+uint64_t muyu_gpu_frame_dcvs_hits(void);
+void muyu_gpu_set_deadline_hint(uint64_t remNs, uint64_t workEstNs, uint32_t valid);
+void native_adreno_set_ring_budget(bool enabled, uint32_t min_slice_us);
+bool native_adreno_ring_budget_stats(uint32_t out[7]);
+void native_adreno_set_submit_pack(bool enabled);
+uint32_t native_adreno_submit_pack_enabled(void);
+bool native_adreno_submit_pack_stats(uint32_t out[4]);
 void muyu_gpu_limit_fixed_performance(unsigned cap);
 void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel);
 uint32_t muyu_gpu_frame_events(void);
@@ -155,6 +172,15 @@ void progressLoggerThread(void *, wait_result_t)
         }
         const unsigned current = __atomic_load_n(&muyu_gpu_thermal_cap_level, __ATOMIC_ACQUIRE);
         muyu_gpu_limit_fixed_performance(current);
+        if (muyu_gpu_frame_dcvs()) {
+            if (auto *thermal = thermalService()) {
+                MuyuFrameDeadlineSnapshot dlSnap{};
+                if (thermal->callPlatformFunction("muyu-thermal-deadline-snapshot", false, &dlSnap, nullptr, nullptr, nullptr)
+                        == kIOReturnSuccess) {
+                    muyu_gpu_set_deadline_hint(dlSnap.wiRemainingNs, dlSnap.wiWorkEstNs, dlSnap.valid);
+                }
+            }
+        }
         if (!probed && elapsedMs >= 6000ull && muyu_gpu_llcc_probe_readonly) {
             probed = true;
             muyu_gpu_llcc_probe_readonly();
@@ -357,6 +383,146 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuLlccModeOid.oid_descr = "Active SM8635 LLCC v50 mode (0=disabled, 1=activate, 2=ro-probe, 3=v50-init)";
         gMuyuGpuLlccModeOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuLlccModeOid);
+        bzero(&gMuyuGpuFrameDcvsOid, sizeof gMuyuGpuFrameDcvsOid);
+        gMuyuGpuFrameDcvsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuFrameDcvsOid.oid_number = OID_AUTO;
+        gMuyuGpuFrameDcvsOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuFrameDcvsOid.oid_name = "muyu_gpu_frame_dcvs";
+        gMuyuGpuFrameDcvsOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(muyu_gpu_frame_dcvs());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 1)
+                return EINVAL;
+            muyu_gpu_set_frame_dcvs(uint32_t(value));
+            return 0;
+        };
+        gMuyuGpuFrameDcvsOid.oid_fmt = "I";
+        gMuyuGpuFrameDcvsOid.oid_descr = "V1 gpu-frame-dcvs deadline-aware GPU frequency floor sharing Idea #1 telemetry (0=off, 1=on)";
+        gMuyuGpuFrameDcvsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuFrameDcvsOid);
+
+        bzero(&gMuyuGpuFrameDcvsHitsOid, sizeof gMuyuGpuFrameDcvsHitsOid);
+        gMuyuGpuFrameDcvsHitsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuFrameDcvsHitsOid.oid_number = OID_AUTO;
+        gMuyuGpuFrameDcvsHitsOid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuFrameDcvsHitsOid.oid_name = "muyu_gpu_frame_dcvs_hits";
+        gMuyuGpuFrameDcvsHitsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr) return EPERM;
+            uint64_t value = muyu_gpu_frame_dcvs_hits();
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuFrameDcvsHitsOid.oid_fmt = "Q";
+        gMuyuGpuFrameDcvsHitsOid.oid_descr = "Total gpu-frame-dcvs floor activations";
+        gMuyuGpuFrameDcvsHitsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuFrameDcvsHitsOid);
+
+        bzero(&gMuyuGpuRingBudgetOid, sizeof gMuyuGpuRingBudgetOid);
+        gMuyuGpuRingBudgetOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuRingBudgetOid.oid_number = OID_AUTO;
+        gMuyuGpuRingBudgetOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuRingBudgetOid.oid_name = "muyu_gpu_ring_budget";
+        gMuyuGpuRingBudgetOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            uint32_t st[7] = {};
+            (void)native_adreno_ring_budget_stats(st);
+            int value = int(st[0]);
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 1)
+                return EINVAL;
+            native_adreno_set_ring_budget(value != 0, st[1]);
+            return 0;
+        };
+        gMuyuGpuRingBudgetOid.oid_fmt = "I";
+        gMuyuGpuRingBudgetOid.oid_descr = "V1 gpu-ring-budget preemption min slice & switch budget telemetry (0=off, 1=on)";
+        gMuyuGpuRingBudgetOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuRingBudgetOid);
+
+        bzero(&gMuyuGpuRingBudgetSliceOid, sizeof gMuyuGpuRingBudgetSliceOid);
+        gMuyuGpuRingBudgetSliceOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuRingBudgetSliceOid.oid_number = OID_AUTO;
+        gMuyuGpuRingBudgetSliceOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuRingBudgetSliceOid.oid_name = "muyu_gpu_ring_budget_slice_us";
+        gMuyuGpuRingBudgetSliceOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            uint32_t st[7] = {};
+            (void)native_adreno_ring_budget_stats(st);
+            int value = int(st[1]);
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 4000)
+                return EINVAL;
+            native_adreno_set_ring_budget(st[0] != 0u, uint32_t(value));
+            return 0;
+        };
+        gMuyuGpuRingBudgetSliceOid.oid_fmt = "I";
+        gMuyuGpuRingBudgetSliceOid.oid_descr = "Ring 1 minimum time slice in us when gpu-ring-budget=1 (0..4000, default 1200)";
+        gMuyuGpuRingBudgetSliceOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuRingBudgetSliceOid);
+
+        bzero(&gMuyuGpuRingBudgetDeferOid, sizeof gMuyuGpuRingBudgetDeferOid);
+        gMuyuGpuRingBudgetDeferOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuRingBudgetDeferOid.oid_number = OID_AUTO;
+        gMuyuGpuRingBudgetDeferOid.oid_kind = int(CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuRingBudgetDeferOid.oid_name = "muyu_gpu_ring_budget_deferrals";
+        gMuyuGpuRingBudgetDeferOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr) return EPERM;
+            uint32_t st[7] = {};
+            (void)native_adreno_ring_budget_stats(st);
+            uint64_t value = uint64_t(st[5]);
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuRingBudgetDeferOid.oid_fmt = "Q";
+        gMuyuGpuRingBudgetDeferOid.oid_descr = "Ring 1 preemption switches deferred by min time slice";
+        gMuyuGpuRingBudgetDeferOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuRingBudgetDeferOid);
+
+        bzero(&gMuyuGpuSubmitPackOid, sizeof gMuyuGpuSubmitPackOid);
+        gMuyuGpuSubmitPackOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuSubmitPackOid.oid_number = OID_AUTO;
+        gMuyuGpuSubmitPackOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuSubmitPackOid.oid_name = "muyu_gpu_submit_pack";
+        gMuyuGpuSubmitPackOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(native_adreno_submit_pack_enabled());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 1)
+                return EINVAL;
+            native_adreno_set_submit_pack(value != 0);
+            return 0;
+        };
+        gMuyuGpuSubmitPackOid.oid_fmt = "I";
+        gMuyuGpuSubmitPackOid.oid_descr = "V1 gpu-submit-pack shadow batching evaluation hook (0=off, 1=on; preserves logical CBs)";
+        gMuyuGpuSubmitPackOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuSubmitPackOid);
+
+        bzero(&gMuyuGpuSubmitPackPctOid, sizeof gMuyuGpuSubmitPackPctOid);
+        gMuyuGpuSubmitPackPctOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuSubmitPackPctOid.oid_number = OID_AUTO;
+        gMuyuGpuSubmitPackPctOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuSubmitPackPctOid.oid_name = "muyu_gpu_submit_pack_est_pct";
+        gMuyuGpuSubmitPackPctOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr) return EPERM;
+            uint32_t st[4] = {};
+            (void)native_adreno_submit_pack_stats(st);
+            int value = int(st[3] / 10u);
+            return SYSCTL_OUT(req, &value, sizeof value);
+        };
+        gMuyuGpuSubmitPackPctOid.oid_fmt = "I";
+        gMuyuGpuSubmitPackPctOid.oid_descr = "Estimated physical submit reduction % observed by gpu-submit-pack shadow hook";
+        gMuyuGpuSubmitPackPctOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuSubmitPackPctOid);
 
         gMuyuGpuMailboxRegistered = true;
     }
@@ -407,6 +573,14 @@ void MuyuGpu::stop(IOService *provider)
         sysctl_unregister_oid(&gMuyuGpuLlccModeOid);
         sysctl_unregister_oid(&gMuyuGpuIdleDdrOid);
         sysctl_unregister_oid(&gMuyuGpuIdleModeOid);
+        sysctl_unregister_oid(&gMuyuGpuSubmitPackPctOid);
+        sysctl_unregister_oid(&gMuyuGpuSubmitPackOid);
+        sysctl_unregister_oid(&gMuyuGpuRingBudgetDeferOid);
+        sysctl_unregister_oid(&gMuyuGpuRingBudgetSliceOid);
+        sysctl_unregister_oid(&gMuyuGpuRingBudgetOid);
+        sysctl_unregister_oid(&gMuyuGpuFrameDcvsHitsOid);
+        sysctl_unregister_oid(&gMuyuGpuFrameDcvsOid);
+        sysctl_unregister_oid(&gMuyuGpuTurboBusyOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxMaxLatOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxCallsOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxOid);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Adversarial host unit tests for SM8635 Adreno 735 tiered GPU DCVS policy (ASan + UBSan).
 #include "../../package/MuyuGpuDcvsPolicy.h"
+#include "../../package/MuyuGpuSubmitPack.h"
 #include <cstdio>
 
 using namespace muyu_gpu_dcvs;
@@ -491,6 +492,92 @@ int main() {
             if (d.voteChanged) s.commitVote(d.wantLevel, true);
         }
         CHECK(s.cur == kNominalTop);
+    }
+
+    // V1 gpu-frame-dcvs: deadline-aware GPU floor sharing Idea #1 telemetry + thermal dominance.
+    {
+        // Formula: 4 ms work at 684 MHz with 2.5 ms left -> ~1095 MHz -> L11 (1100 MHz).
+        CHECK(computeGpuFrameDeadlineLevel(2500000ull, 4000000ull, 684u, 0u, 5u, 1u, 11u, 11u) == 11u);
+        // Thermal cap strictly dominates formula output and backlog bumps.
+        CHECK(computeGpuFrameDeadlineLevel(2500000ull, 4000000ull, 684u, 0u, 5u, 1u, 11u, 7u) == 7u);
+        CHECK(computeGpuFrameDeadlineLevel(0ull, 4000000ull, 684u, 3u, 5u, 1u, 11u, 6u) == 6u);
+        // Queue backlog >= 2 bumps curLevel+1 immediately.
+        CHECK(computeGpuFrameDeadlineLevel(8000000ull, 1000000ull, 684u, 2u, 5u, 1u, 11u, 11u) == 6u);
+
+        // Default OFF parity: deadline hint is ignored when frameDcvsEnabled == false.
+        GpuDcvsState s{};
+        s.cur = 3u;
+        uint64_t now = 20000 * MS;
+        s.resetTiming(now, 0);
+        GpuDcvsSample off{};
+        off.nowNs = now + 16 * MS;
+        off.dtNs = 16 * MS;
+        off.busyNs = 1 * MS;
+        off.ringBusy = true;
+        off.floor = 1u;
+        off.top = 11u;
+        off.frameDcvsEnabled = false;
+        off.hasDeadlineHint = true;
+        off.wiRemainingNs = 1 * MS;
+        off.wiWorkEstNs = 6 * MS;
+        off.queueDepth = 3u;
+        auto dOff = s.step(off);
+        CHECK(!dOff.frameDcvsHit && dOff.frameDcvsFloorLevel == 0u);
+
+        // Enabled: tight deadline bumps immediately and thermal cap still dominates.
+        GpuDcvsSample on = off;
+        on.frameDcvsEnabled = true;
+        auto dOn = s.step(on);
+        CHECK(dOn.frameDcvsHit && dOn.wantLevel >= 4u);
+        on.thermalCapLevel = 2u;
+        auto dTherm = s.step(on);
+        CHECK(dTherm.wantLevel <= 2u);
+
+        // 4 consecutive slack frames step down 1 level.
+        GpuDcvsState sl{};
+        sl.cur = 8u;
+        sl.resetTiming(now, 0);
+        for (int i = 0; i < 4; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample x{};
+            x.nowNs = now;
+            x.dtNs = 16 * MS;
+            x.busyNs = 3 * MS;
+            x.ringBusy = true;
+            x.floor = 1u;
+            x.top = 11u;
+            x.frameDcvsEnabled = true;
+            x.hasDeadlineHint = true;
+            x.wiRemainingNs = 12 * MS;
+            x.wiWorkEstNs = 2 * MS; // 16.7% <= 85% slack
+            auto d = sl.step(x);
+            if (i < 3) CHECK(d.wantLevel == 8u);
+            else CHECK(d.wantLevel == 7u && d.reason == 3u);
+        }
+    }
+
+    // V1 gpu-submit-pack: logical CB coalescing & boundary classifier.
+    {
+        using namespace muyu_gpu_submit_pack;
+        SubmitPackTracker tr{};
+        CHECK(tr.observe(10u, 4u, 0u) == SubmitPackBoundary::QueueChange);          // physical #1
+        CHECK(tr.observe(10u, 6u, 0u) == SubmitPackBoundary::Packable);             // packed
+        CHECK(tr.observe(10u, 10u, 0u) == SubmitPackBoundary::Packable);            // packed
+        CHECK(tr.observe(11u, 2u, 0u) == SubmitPackBoundary::QueueChange);          // physical #2
+        CHECK(tr.observe(11u, 2u, 99u) == SubmitPackBoundary::WaitFence);           // physical #3
+        CHECK(tr.observe(11u, 2u, 0u, true) == SubmitPackBoundary::Readback);       // physical #4 (closes)
+        CHECK(tr.observe(11u, 2u, 0u) == SubmitPackBoundary::QueueChange);          // physical #5
+        CHECK(tr.observe(11u, 2u, 0u, false, true) == SubmitPackBoundary::Present); // physical #6 (closes)
+        CHECK(tr.observe(11u, 2u, 0u) == SubmitPackBoundary::QueueChange);          // physical #7
+        CHECK(tr.observe(11u, 127u, 0u) == SubmitPackBoundary::Capacity);           // physical #8 (2+127 > 128)
+        CHECK(tr.observe(11u, 1u, 0u, false, false, true) == SubmitPackBoundary::ExplicitFlush); // physical #9
+        CHECK(tr.observe(11u, 1u, 0u, false, false, false, true) == SubmitPackBoundary::Error);  // physical #10
+        CHECK(tr.logicalSubmits == 12u);
+        CHECK(tr.physicalSubmits == 10u);
+        CHECK(tr.packableCount == 2u);
+        CHECK(tr.reductionPermille() == 166u); // (12 - 10) * 1000 / 12 = 166
+        tr.reset();
+        CHECK(tr.logicalSubmits == 0u && tr.reductionPermille() == 0u);
     }
 
     if (gFails) {

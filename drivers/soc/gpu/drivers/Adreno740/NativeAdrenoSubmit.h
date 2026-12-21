@@ -4,6 +4,7 @@
 #include "NativeAdrenoPreempt.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoVm.h"
+#include "../../package/MuyuGpuSubmitPack.h"
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
@@ -66,6 +67,29 @@ public:
         void *clock=nullptr;
         unsigned mode=1;   /* 1: only the low and disabled queues (priority 2, 3) take the second ring; 2: the normal ones (1) too */
     };
+    enum : uint32_t {
+        PreemptSwitchTimeoutUs=1000000,   /* switch watchdog 1 s (never lengthened) */
+        PreemptStrandedUs=2000000,        /* a ring-1 job unreached for 2 s */
+        PreemptAgingUs=24000,
+        PreemptAgingDefaultUs=24000,
+        PreemptAgingMinUs=1000,
+        PreemptAgingMaxUs=1000000,
+        PreemptAgingSliceUs=4000,
+        PreemptNudgeFirstUs=10000,
+        PreemptNudgeSecondUs=50000,
+        PreemptNudgeMax=2,
+        PreemptMinSliceDefaultUs=1200,    /* V1 gpu-ring-budget: 1.2 ms Ring 1 minimum slice (ref: Adreno740 PR #37 / 1b48524) */
+        PreemptMinSliceMaxUs=4000,
+    };
+    struct RingBudgetStats {
+        uint32_t budget_enabled=0;
+        uint32_t min_slice_us=PreemptMinSliceDefaultUs;
+        uint32_t high_preempts=0;
+        uint32_t aging_grants=0;
+        uint32_t idle_drains=0;
+        uint32_t slice_deferrals=0;
+        uint32_t last_switch_us=0;
+    };
 private:
     struct Job {
         uint32_t fence=0;
@@ -127,11 +151,13 @@ private:
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
      * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
-    enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
-        PreemptAgingDefaultUs=24000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=4000,
-        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 24 ms (tunable via gpu-preempt-aging-us) */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
     uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
+    bool ring_budget_on_=false;           /* default OFF: gated by machdep.muyu_gpu_ring_budget */
+    uint32_t ring_min_slice_us_=PreemptMinSliceDefaultUs;
+    RingBudgetStats ring_budget_stats_{};
+    bool submit_pack_on_=false;           /* default OFF: gated by machdep.muyu_gpu_submit_pack (shadow eval) */
+    muyu_gpu_submit_pack::SubmitPackTracker submit_pack_tracker_{};
     bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
     bool retire_from_irq_=false;
     uint8_t retire_source_=0;
@@ -204,6 +230,38 @@ public:
     IOReturn setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on);
     bool preemption() const {return preempt_on_ && ring_count_>1;}
     NativeAdrenoPreemptStats preemptStats() const {return preempt_.stats();}
+    void setRingBudget(bool enabled,uint32_t min_slice_us=PreemptMinSliceDefaultUs)
+    {
+        if(min_slice_us>PreemptMinSliceMaxUs)min_slice_us=PreemptMinSliceMaxUs;
+        ring_budget_on_=enabled;
+        ring_min_slice_us_=min_slice_us;
+        ring_budget_stats_.budget_enabled=enabled?1u:0u;
+        ring_budget_stats_.min_slice_us=min_slice_us;
+    }
+    bool ringBudgetEnabled() const {return ring_budget_on_;}
+    uint32_t ringMinSliceUs() const {return ring_min_slice_us_;}
+    RingBudgetStats ringBudgetStats() const
+    {
+        RingBudgetStats st=ring_budget_stats_;
+        st.last_switch_us=preempt_.stats().last_us;
+        return st;
+    }
+    void setSubmitPackEnabled(bool enabled)
+    {
+        if(!enabled)submit_pack_tracker_.reset();
+        __atomic_store_n(&submit_pack_on_,enabled,__ATOMIC_RELEASE);
+    }
+    bool submitPackEnabled() const {return __atomic_load_n(&submit_pack_on_,__ATOMIC_ACQUIRE);}
+    void noteSubmitPackShadow(uint64_t queue,uint32_t buffer_count,uint32_t wait_fence,
+                              bool has_readback=false,bool is_present=false,
+                              bool explicit_flush=false,bool has_error=false)
+    {
+        if(!__atomic_load_n(&submit_pack_on_,__ATOMIC_ACQUIRE))return;
+        (void)submit_pack_tracker_.observe(queue,buffer_count,wait_fence,
+                                           has_readback,is_present,explicit_flush,has_error,
+                                           uint32_t(NativeAdrenoSubmitMaxBuffers));
+    }
+    const muyu_gpu_submit_pack::SubmitPackTracker &submitPackStats() const {return submit_pack_tracker_;}
     /* The interrupt's side of a switch: the ring the CP moved to is the one whose write pointer is given again. Returns whether a
      * switch completed. Called from the GPU interrupt (native_adreno_preempt_irq). */
     bool preemptIrq();

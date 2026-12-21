@@ -98,7 +98,41 @@ struct GpuDcvsSample {
     bool activeGpuRender = false;
     unsigned frameHoldLevel = kFrameHoldLevel;
     unsigned turboBusyPct = kTurboBusyPct;
+    bool frameDcvsEnabled = false;     // machdep.muyu_gpu_frame_dcvs (default OFF)
+    uint64_t wiRemainingNs = 0ull;     // remaining ns to frame/work-interval deadline
+    uint64_t wiWorkEstNs = 0ull;       // predicted GPU/frame work duration in ns
+    uint32_t queueDepth = 0u;          // in-flight submits (submitted - retired)
+    bool hasDeadlineHint = false;      // true when wiRemainingNs/wiWorkEstNs reflect an active deadline
 };
+
+// Pure deadline-aware GPU OPP floor (clean-room EDF/slack concept; no GPL code copied).
+// Strictly bounded to [floor, top] and capped by effectiveCap (thermal cap always wins).
+inline unsigned computeGpuFrameDeadlineLevel(uint64_t remainingNs, uint64_t predWorkNs,
+                                             uint32_t curMhz, uint32_t queueDepth,
+                                             unsigned curLevel, unsigned floor, unsigned top,
+                                             unsigned effectiveCap, bool *isSlackOut = nullptr)
+{
+    if (isSlackOut) *isSlackOut = false;
+    if (!predWorkNs && queueDepth < 2u) return 0u;
+    const unsigned cap = (effectiveCap && effectiveCap < top) ? effectiveCap : top;
+    // Queue backlog or missed deadline bumps up immediately.
+    if (queueDepth >= 2u || (predWorkNs > 0ull && remainingNs == 0ull)) {
+        const unsigned bumped = (curLevel < top) ? (curLevel + 1u) : top;
+        const unsigned target = (bumped < floor) ? floor : bumped;
+        return thermalLimit(target, cap);
+    }
+    const uint64_t baseMhz = curMhz ? uint64_t(curMhz) : uint64_t(kGpuMHz[floor]);
+    const __uint128_t num = __uint128_t(predWorkNs) * __uint128_t(baseMhz);
+    const __uint128_t reqMhz = (num + remainingNs - 1u) / remainingNs;
+    const uint64_t clampedMhz = reqMhz >= uint64_t(kGpuMHz[top]) ? uint64_t(kGpuMHz[top]) : uint64_t(reqMhz);
+    const unsigned needLvl = gpuLevelFor(clampedMhz, top);
+    // Slack when required frequency is comfortably below the previous OPP step (<= 85% of current).
+    if (isSlackOut && curLevel > floor && __uint128_t(predWorkNs) * 100u <= __uint128_t(remainingNs) * 85u) {
+        *isSlackOut = true;
+    }
+    const unsigned target = (needLvl < floor) ? floor : needLvl;
+    return thermalLimit(target, cap);
+}
 
 struct GpuDcvsDecision {
     unsigned wantLevel = 1u;
@@ -112,6 +146,8 @@ struct GpuDcvsDecision {
     bool wakeBoostStarted = false;
     unsigned effectiveCapLevel = 11u;
     bool displayWakeSuppressed = false;
+    unsigned frameDcvsFloorLevel = 0u;
+    bool frameDcvsHit = false;
 };
 
 struct GpuDcvsState {
@@ -136,6 +172,7 @@ struct GpuDcvsState {
     uint32_t heavyRenderStreak = 0u;
     uint64_t utilDtNs = 0u;
     uint64_t utilBusyNs = 0u;
+    uint32_t frameSlackStreak = 0u;
 
     void resetTiming(uint64_t nowNs, uint32_t curTouches) {
         runNs = 0u;
@@ -150,6 +187,7 @@ struct GpuDcvsState {
         heavyRenderStreak = 0u;
         utilDtNs = 0u;
         utilBusyNs = 0u;
+        frameSlackStreak = 0u;
     }
 
     GpuDcvsDecision step(const GpuDcvsSample &in) {
@@ -367,6 +405,38 @@ struct GpuDcvsState {
         // Thermal protection must outrank even an explicit performance floor.
         const unsigned policyCap = (effectiveCap < floor) ? floor : effectiveCap;
         const unsigned finalCap = thermalLimit(policyCap, in.thermalCapLevel);
+
+        // Optional frame-deadline GPU DCVS floor (machdep.muyu_gpu_frame_dcvs, default OFF).
+        // Shares Idea #1 work-interval / swap-deadline telemetry + ring queue depth;
+        // 4 consecutive slack frames allow stepping down 1 level; backlog/miss bumps immediately.
+        if (in.frameDcvsEnabled && (in.hasDeadlineHint || in.queueDepth >= 2u)) {
+            bool isSlack = false;
+            const unsigned fdLvl = computeGpuFrameDeadlineLevel(
+                in.hasDeadlineHint ? in.wiRemainingNs : 1ull,
+                in.hasDeadlineHint ? in.wiWorkEstNs : 0ull,
+                kGpuMHz[cur], in.queueDepth, cur, floor, top, finalCap, &isSlack);
+            out.frameDcvsFloorLevel = fdLvl;
+            if (isSlack) {
+                if (frameSlackStreak < 16u) ++frameSlackStreak;
+                if (frameSlackStreak >= 4u && want >= cur && want > floor && fdLvl < want) {
+                    const unsigned oneStep = (cur > floor) ? (cur - 1u) : floor;
+                    const unsigned stepDown = (oneStep < fdLvl) ? fdLvl : oneStep;
+                    want = (stepDown < floor) ? floor : stepDown;
+                    reason = 3u;
+                    frameSlackStreak = 0u;
+                }
+            } else {
+                frameSlackStreak = 0u;
+                if (fdLvl > want) {
+                    want = fdLvl;
+                    reason = 9u;
+                    out.frameDcvsHit = true;
+                }
+            }
+        } else {
+            frameSlackStreak = 0u;
+        }
+
         if (want > finalCap) {
             want = finalCap;
             reason = 3u;
