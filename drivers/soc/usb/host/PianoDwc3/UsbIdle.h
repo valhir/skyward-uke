@@ -61,4 +61,33 @@ constexpr IrqAction dwc3IrqAction(uint32_t gevntcount, uint32_t gevntsiz)
   return (gevntcount & 0xffffu) && !(gevntsiz & (1u << 31)) ? IrqAction::mask : IrqAction::stray;
 }
 
+// Conservative polled-mode periods for a pure CDC-NCM link (netUp && !portOpen): TX wakes instantly via usbKick(),
+// and active RX drops back to busy after the first polled event. Cuts idle wake-ups from ~86/s (20 ms open + 1 ms busy bursts)
+// to ~20/s while keeping interactive SSH responsive (tunable via piano-usb-idle-ms / kern.piano_usb_idle_ms).
+constexpr UsbPeriods kPolledNetPeriods{4, 50, 100, 250};
+
+constexpr uint32_t clampIdleOverrideMs(uint32_t ms)
+{
+  return ms == 0 ? 0 : (ms > 1000 ? 1000 : ms);
+}
+
+// Returns the wait period for PianoDwc3's worker loop. When irqActive is true on a pure NCM link (netUp && !portOpen), there is no
+// ACM console log pump requiring a 20 ms timer, so UsbTier::open uses kIrqPeriods.idle (1000 ms) and wakes immediately on SPI 133
+// or usbKick(). idleOverrideMs (0 = auto, 1..1000) overrides UsbTier::open for a pure NCM link in either mode.
+constexpr uint32_t dwc3WaitMs(const UsbActivity &a, bool irqActive, uint32_t idleOverrideMs = 0)
+{
+  const UsbTier tier = usbTier(a);
+  const bool pureNet = a.netUp && !a.portOpen;
+  const uint32_t ov = clampIdleOverrideMs(idleOverrideMs);
+  if (irqActive) {
+    if (tier == UsbTier::open && pureNet) return ov ? ov : kIrqPeriods.idle;
+    return periodMs(tier, kIrqPeriods);
+  }
+  if (pureNet) {
+    if (tier == UsbTier::open && ov) return ov;
+    return periodMs(tier, kPolledNetPeriods);
+  }
+  return periodMs(tier, kPolledPeriods);
+}
+
 }  // namespace pianousb
