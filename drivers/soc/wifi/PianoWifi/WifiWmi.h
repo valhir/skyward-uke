@@ -883,6 +883,28 @@ inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_
   return true;
 }
 
+// Classification of a WMI scan event against an in-flight background scan.
+struct BgScanEventOutcome {
+  bool matched = false;     // scanId is kBgScanId or kBgScanId + 1
+  bool refused = false;     // kWmiScanEvStartFailed for the active scan
+  bool done = false;        // completed, dequeued, or start-failed for the active scan
+  bool shouldWake = false;  // wake the ladder/waitForTx thread immediately
+};
+
+inline BgScanEventOutcome wmiClassifyBgScanEvent(const WmiScanEvent &ev, bool inFlight, uint32_t activeScanId)
+{
+  BgScanEventOutcome out;
+  if (ev.scanId != kBgScanId && ev.scanId != kBgScanId + 1u) return out;
+  out.matched = true;
+  if (!inFlight || ev.scanId != activeScanId) return out;
+  if (ev.type & kWmiScanEvStartFailed) out.refused = true;
+  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) {
+    out.done = true;
+    out.shouldWake = true;
+  }
+  return out;
+}
+
 inline const char *wmiScanReasonName(uint32_t reason)
 {
   switch (reason) {

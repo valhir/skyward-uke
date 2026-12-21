@@ -5621,15 +5621,20 @@ constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRound
 bool gBgScanIdle, gBgSuspectSet;
 uint8_t gBgSuspect[6];
 uint64_t gBgScanQuickUntil;
+void wakeBgScan();
 bool bgScanEvent(uint32_t id, const uint8_t *payload, uint32_t length)
 {
   if (id != uint32_t(kWmiEvtScan)) return false;
   WmiScanEvent ev;
   // both background ids are taken (a late event of a scan an earlier pass left behind ends nothing of this one: review #5)
-  if (!wmiParseScanEvent(ev, payload, length) || (ev.scanId != kBgScanId && ev.scanId != kBgScanId + 1)) return false;
-  if (gBgScan != kBgScanSent || ev.scanId != gBgScanIdNow) return true;
-  if (ev.type & kWmiScanEvStartFailed) gBgScanRefused = true;
-  if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) gBgScanDone = true;
+  if (!wmiParseScanEvent(ev, payload, length)) return false;
+  const BgScanEventOutcome outcome = wmiClassifyBgScanEvent(ev, gBgScan == kBgScanSent, gBgScanIdNow);
+  if (!outcome.matched) return false;
+  if (outcome.refused) __atomic_store_n(&gBgScanRefused, true, __ATOMIC_RELEASE);
+  if (outcome.done) {
+    __atomic_store_n(&gBgScanDone, true, __ATOMIC_RELEASE);
+    if (outcome.shouldWake) wakeBgScan();
+  }
   return true;
 }
 
@@ -5975,6 +5980,17 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 void wakeTx()
 {
   if (netQueueWake(gTxQueue, gTxWaiting)) IOLockWakeup(gTxLock, &gTxQueue, true);
+}
+
+// Called when a background scan completes, is dequeued, or fails to start.
+// Wakes waitForTx immediately if sleeping (e.g., if called from an async RX path).
+// Taking gTxLock also serializes with waitForTx's check of gBgScanDone before sleeping.
+void wakeBgScan()
+{
+  if (!gTxLock) return;
+  IOLockLock(gTxLock);
+  if (gTxWaiting) IOLockWakeup(gTxLock, &gTxQueue, true);
+  IOLockUnlock(gTxLock);
 }
 
 // The two large lists live in allocations of their own, made once at the start and kept for the kext's life: the scan list's
@@ -7319,7 +7335,9 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
 {
   IOLockLock(gTxLock);
   if (netShouldWait(gTxQueue, blocked)) {
-    if (dpTrafficPending(gDp)) {
+    const bool bgScanInFlight = gBgScan == kBgScanSent;
+    const bool bgScanDone = bgScanInFlight && __atomic_load_n(&gBgScanDone, __ATOMIC_ACQUIRE);
+    if (dpTrafficPending(gDp) || bgScanDone) {
       gTxIdleBackoff.reset();
       IOLockUnlock(gTxLock);
       return;
@@ -7327,8 +7345,16 @@ void waitForTx(bool blocked, bool controlBusy, uint64_t now)
     const bool active = gL8.live && gL8.lastTrafficMs && now >= gL8.lastTrafficMs && now <= gL8.lastTrafficMs + 50;
     const bool allowBackoff = !blocked && !controlBusy && gL8.live && gSta.authorized &&
                               gSta.step == kStaAssociated && !gSta.disconnect;
-    const uint32_t maxIdleMs = __atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE);
-    const uint32_t sleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
+    const uint32_t rawMaxIdleMs = __atomic_load_n(&gIdlePollMsWanted, __ATOMIC_ACQUIRE);
+    const uint32_t maxIdleMs = bgScanEffectiveIdlePollMs(bgScanInFlight, rawMaxIdleMs);
+    const uint32_t rawSleepUs = gTxIdleBackoff.nextSleepUs(active, gArgs.pollUs, allowBackoff, maxIdleMs);
+    const uint64_t bgScanTimeoutAt = gBgScanAt + gArgs.scanWaitMs + 3000u;
+    const uint32_t sleepUs = boundBgScanSleepUs(rawSleepUs, bgScanInFlight, bgScanDone, now, bgScanTimeoutAt);
+    if (sleepUs == 0u) {
+      gTxIdleBackoff.reset();
+      IOLockUnlock(gTxLock);
+      return;
+    }
     uint64_t deadline;
     clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline);
     gTxWaiting = !blocked;
@@ -7520,7 +7546,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
     const uint32_t n = wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request);
     const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
     if (rc == 0) return;   // the transport is busy: the next turn
-    gBgScanDone = gBgScanRefused = false;
+    __atomic_store_n(&gBgScanRefused, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&gBgScanDone, false, __ATOMIC_RELEASE);
     gBgScanAt = now;
     gBgScanSeed = gLink.scan.count;
     ++gBgScanCount;
@@ -8328,7 +8355,9 @@ int level7(IOService *owner)
                    gPortAuthorizeWanted || gPortLeaveWanted || gPortAuthTxPending || gPortAuthDonePending;
         IOLockUnlock(gPortLock);
       }
-      const bool controlBusy = portBusy || gSta.outLength != 0 || gBgScan == kBgScanSent || !gL8.selectionSent;
+      // An in-flight background scan does not lock backoff at 2 ms: bgScanEvent wakes waitForTx immediately on
+      // completion/refusal, and waitForTx caps idle sleep to kTxIdlePollBgScanCapMs and the scan timeout deadline.
+      const bool controlBusy = portBusy || gSta.outLength != 0 || !gL8.selectionSent;
       waitForTx(txBlocked, controlBusy, now);
     } else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
   }

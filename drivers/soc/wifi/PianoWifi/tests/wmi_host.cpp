@@ -4741,6 +4741,45 @@ static void testHe2gCaps()
   CHECK(dot11ChannelFreq(37, 6135) == 6135u);
 }
 
+static void testBgScanEventOutcome()
+{
+  // Non-background scan ID is not matched and never wakes.
+  {
+    WmiScanEvent ev;
+    ev.scanId = kBgScanId - 1u;
+    ev.type = kWmiScanEvCompleted;
+    const BgScanEventOutcome o = wmiClassifyBgScanEvent(ev, true, kBgScanId);
+    CHECK(!o.matched && !o.refused && !o.done && !o.shouldWake);
+  }
+  // Stale background scan ID or not-in-flight is consumed without ending or waking.
+  {
+    WmiScanEvent ev;
+    ev.scanId = kBgScanId + 1u;
+    ev.type = kWmiScanEvCompleted | kWmiScanEvStartFailed;
+    const BgScanEventOutcome stale = wmiClassifyBgScanEvent(ev, true, kBgScanId);
+    CHECK(stale.matched && !stale.refused && !stale.done && !stale.shouldWake);
+    const BgScanEventOutcome idle = wmiClassifyBgScanEvent(ev, false, kBgScanId + 1u);
+    CHECK(idle.matched && !idle.refused && !idle.done && !idle.shouldWake);
+  }
+  // Progress events (started, foreign channel, bss channel) do not finish or wake.
+  {
+    WmiScanEvent ev;
+    ev.scanId = kBgScanId;
+    ev.type = kWmiScanEvStarted | kWmiScanEvBssChannel | kWmiScanEvForeignChannel;
+    const BgScanEventOutcome o = wmiClassifyBgScanEvent(ev, true, kBgScanId);
+    CHECK(o.matched && !o.refused && !o.done && !o.shouldWake);
+  }
+  // Completed, dequeued, and start-failed events end the active scan and request immediate wake.
+  for (uint32_t evType : {uint32_t(kWmiScanEvCompleted), uint32_t(kWmiScanEvDequeued), uint32_t(kWmiScanEvStartFailed)}) {
+    WmiScanEvent ev;
+    ev.scanId = kBgScanId + 1u;
+    ev.type = evType;
+    const BgScanEventOutcome o = wmiClassifyBgScanEvent(ev, true, kBgScanId + 1u);
+    CHECK(o.matched && o.done && o.shouldWake);
+    CHECK(o.refused == (evType == kWmiScanEvStartFailed));
+  }
+}
+
 int main()
 {
   testCodec();
@@ -4785,6 +4824,7 @@ int main()
   testScanCapacity();
   testLongRsnScanEntry();
   testHe2gCaps();
+  testBgScanEventOutcome();
   std::printf(failures ? "wmi_host: %d check(s) failed\n" : "wmi_host: all passed\n", failures);
   return failures ? 1 : 0;
 }
