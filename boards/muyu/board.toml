@@ -199,6 +199,35 @@ sdam_ppid = 0x071
 sdam_restart_offset = 0x48
 sdam_restart_shift = 1
 
+[boot.stage0]
+# Live-verified on Xiaomi Pad 7 Pro (muyu, 117cdd7a) Android FDT/iomem/sde11:
+# First 4 KiB page of cvp_region@9919c000 (7 MiB, inside PIL_ReservedHeld0 UNCACHED_UNBUFFERED_XN).
+mailbox_base = 0x9919c000
+# PMK8550 SDAM2 (qcom,pmk8550@0/sdam@7100, SID 0, PPID 0x071):
+# 0x4a..0x4b avoids 0x48 (restart), 0x49/0x4e, 0x50..0x57 (sleep), 0x58 (wr_thermal-flag),
+# 0x62..0x65 (usb trace), 0x70..0x71 (stage), and 0x76..0x7b (alarm-log).
+sdam_ppid = 0x071
+sdam_offset = 0x4a
+sdam_stage_offset = 0x70
+sdam_of_suffix = "qcom,pmk8550@0/sdam@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+# Live /proc/iomem: a8010000-a9c6ffff : Kernel code; live chosen/linux,initrd-end: 0xb7fff018.
+kernel_load = 0xa8000000
+initrd_top = 0xb7fff000
+dtb_window = 0x201000
+# Live sde11 (boot_a) = 100663296 bytes (96 MiB).
+boot_bytes = 0x6000000
+charger_bootargs = ["androidboot.mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+
+[boot.menu]
+# Live FDT: qcom,pmk8550@0/sdam@7100/restart@48, bits = <0x01, 0x07>.
+reboot_reason_ppid = 0x071
+reboot_reason_offset = 0x48
+reboot_reason_shift = 1
+reboot_mode_bootloader = 0x02
+
 # Device-verified 256 GB UFS 4.0 LUN0 (/dev/block/sda) GPT geometry.
 # All 31 stock partitions (1..31, switch..super) are strictly protected.
 [installer]

@@ -175,10 +175,15 @@ class BootHookTests(unittest.TestCase):
     def setUpClass(cls):
         cls.hook = runpy.run_path(str(BOOT_HOOK))
 
-    def test_muyu_board_without_stage0_fails_cleanly(self):
-        # boards/muyu/board.toml intentionally omits [boot.stage0] until SDAM2/mailbox are verified live.
-        with self.assertRaisesRegex(ValueError, r"missing \[boot\.stage0\]"):
-            self.hook["load_board_config"](REPO / "boards/muyu/board.toml")
+    def test_muyu_board_stage0_loads_live_verified_values(self):
+        cfg = self.hook["load_board_config"](REPO / "boards/muyu/board.toml")
+        self.assertEqual(cfg["mailbox_base"], 0x9919c000)
+        self.assertEqual(cfg["sdam_ppid"], 0x071)
+        self.assertEqual(cfg["sdam_offset"], 0x4a)
+        self.assertEqual(cfg["sdam_stage_offset"], 0x70)
+        self.assertEqual(cfg["kernel_load"], 0xa8000000)
+        self.assertEqual(cfg["initrd_top"], 0xb7fff000)
+        self.assertEqual(cfg["boot_bytes"], 0x6000000)
 
     def test_board_toml_parameter_loading_and_no_hardcoded_addresses(self):
         with tempfile.TemporaryDirectory() as tmp:
