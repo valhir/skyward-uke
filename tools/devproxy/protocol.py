@@ -91,6 +91,23 @@ SM8635_RPMH_READ_ONLY_RANGES = (
     (SM8635_APPS_RSC_DRV2_BASE, SM8635_APPS_RSC_DRV2_SIZE, "apps-rsc-drv2"),
 )
 
+# SM8635 s2idle round-2 strictly read-only audit windows.
+# Mirrors kSm8635S2idleReadOnlyRanges in DevProxyPolicy.h.
+SM8635_RPMH_STATS_SRAM_BASE = 0x0C3F0000
+SM8635_RPMH_STATS_SRAM_SIZE = 0x00000400
+SM8635_PCIE0_ELBI_BASE = 0x60000000
+SM8635_PCIE0_ELBI_SIZE = 0x00001000
+SM8635_PCIE0_PARF_BASE = 0x01C00000
+SM8635_PCIE0_PARF_SIZE = 0x00003000
+SM8635_DISP_RSC_DRV0_BASE = 0x0AF20000
+SM8635_DISP_RSC_DRV0_SIZE = 0x00004000
+SM8635_S2IDLE_READ_ONLY_RANGES = (
+    (SM8635_RPMH_STATS_SRAM_BASE, SM8635_RPMH_STATS_SRAM_SIZE, "rpmh-stats-sram"),
+    (SM8635_PCIE0_ELBI_BASE, SM8635_PCIE0_ELBI_SIZE, "pcie0-elbi"),
+    (SM8635_PCIE0_PARF_BASE, SM8635_PCIE0_PARF_SIZE, "pcie0-parf"),
+    (SM8635_DISP_RSC_DRV0_BASE, SM8635_DISP_RSC_DRV0_SIZE, "disp-rsc-drv0"),
+)
+
 # SM8635 DPU 10.x strictly read-only cursor / pipe audit windows.
 # Mirrors kSm8635DpuReadOnlyRanges in DevProxyPolicy.h / DpuHw.h / DpuCursor.h.
 SM8635_DPU_MDSS_TOP_BASE = 0x0AE00000
@@ -210,6 +227,7 @@ def overlaps_static_read_only(addr: int, size: int) -> bool:
         + SM8635_PM_READ_ONLY_RANGES
         + SM8635_RPMH_READ_ONLY_RANGES
         + SM8635_DPU_READ_ONLY_RANGES
+        + SM8635_S2IDLE_READ_ONLY_RANGES
     )
     return any(ranges_overlap(addr, size, base, rsize) for base, rsize, _ in all_ro)
 

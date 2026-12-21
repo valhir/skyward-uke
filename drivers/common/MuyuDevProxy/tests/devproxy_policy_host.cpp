@@ -537,9 +537,9 @@ void testSm8635PmAndDpuReadOnlyAudit()
   assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
 
   assert(p.registerReadOnlyLlccRanges() == 2u);
-  assert(p.registerReadOnlyAuditRanges() == 18u);  // 7 PM + 10 DPU + 1 RPMh DRV-2
+  assert(p.registerReadOnlyAuditRanges() == 22u);  // 7 PM + 10 DPU + 4 s2idle RO2 + 1 RPMh DRV-2
   assert(p.registerReadOnlyAuditRanges() == 0u);   // idempotent
-  assert(p.allowCount == 19u);
+  assert(p.allowCount == 23u);
   assert(p.rpmhCount == 1u);
 
   // Every allow entry must carry kFlagReadOnly.
@@ -643,9 +643,112 @@ void testSm8635PmAndDpuReadOnlyAudit()
   assert(p.validateMmio(kCmdDbBase, 4u, false) == Status::DramExcluded);
   assert(p.validateMmio(kCmdDbBase, 4u, true) == Status::DramExcluded);
 
-  // Unverified provisional PDC / RPMH_STATS bases are NOT exposed.
+  // Unverified provisional PDC base is NOT exposed.
   assert(p.validateMmio(0x0b220000ULL, 4u, false) == Status::OutOfRange);
-  assert(p.validateMmio(0x0c3f0000ULL, 4u, false) == Status::OutOfRange);
+}
+
+void testSm8635S2idleRo2Audit()
+{
+  // Fail-closed: empty deny table refuses registration and denies every read/write.
+  Policy empty;
+  empty.gateSources = kGateBootArg;
+  assert(empty.registerReadOnlyAuditRanges() == 0u);
+  for (const auto &r : kSm8635S2idleReadOnlyRanges) {
+    assert(empty.validateMmio(r.base, 4u, false) == Status::DramExcluded);
+    assert(empty.validateMmio(r.base, 4u, true) == Status::DramExcluded);
+  }
+
+  Policy p;
+  p.gateSources = kGateBootArg;
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.addDeny(0x81d00000ULL, 0x00200000ULL, kFlagReservedMem, "smem"));
+  assert(p.addDeny(kCmdDbBase, kCmdDbSize, kFlagReservedMem, "aop-cmd-db"));
+  assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
+
+  assert(p.registerReadOnlyAuditRanges() == 22u);
+  assert(p.registerReadOnlyAuditRanges() == 0u);  // idempotent
+
+  // Every allow entry for the 3 new windows must exist and carry kFlagReadOnly.
+  for (const auto &r : kSm8635S2idleReadOnlyRanges) {
+    const Range *matched = nullptr;
+    assert(p.validateMmio(r.base, 4u, false, &matched) == Status::Ok);
+    assert(matched != nullptr && (matched->flags & kFlagReadOnly) != 0u);
+    assert(matched->base == r.base && matched->size == r.size);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, false) == Status::Ok);
+
+    // Out-of-bounds immediately before and after each window.
+    assert(p.validateMmio(r.base - 4u, 4u, false) == Status::OutOfRange);
+    assert(p.validateMmio(r.base + r.size, 4u, false) == Status::OutOfRange);
+    // Straddling upper boundary (8-byte read starting at last 4 bytes).
+    if (((r.base + r.size - 4u) & 7u) == 0u) {
+      assert(p.validateMmio(r.base + r.size - 4u, 8u, false) == Status::OutOfRange);
+    }
+
+    // Write rejection at start and end of each window.
+    assert(p.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, true) == Status::ReadOnly);
+  }
+
+  // Exact target audit addresses across all 3 windows.
+  const uint64_t ro2Targets[] = {
+      0x0c3f0000ULL,  // rpmh-stats-sram start
+      0x0c3f03fcULL,  // rpmh-stats-sram last u32
+      0x60000728ULL,  // PCIe0 DBI PORT_DEBUG0 (LTSSM)
+      0x6000072cULL,  // PCIe0 DBI PORT_DEBUG1 (link up bit 4)
+      0x60000f20ULL,  // PCIe0 ELBI+0x00
+      0x60000f24ULL,  // PCIe0 ELBI+0x04 candidate SYS_CTRL / PME_Turn_Off
+      0x60000fc4ULL,  // PCIe0 ELBI end (0xf20 + 0xa8 - 4)
+      0x01c00024ULL,  // PCIe0 PARF PM_STTS
+      0x01c001b0ULL,  // PCIe0 PARF LTSSM [5:0]
+      0x01c00230ULL,  // PCIe0 PARF STATUS
+      0x0af20000ULL,  // disp-rsc-drv0 base
+      0x0af21c00ULL,  // disp-rsc-drv0 tcs-offset 0x1c00
+      0x0af23ffcULL,  // disp-rsc-drv0 last u32
+  };
+  for (uint64_t addr : ro2Targets) {
+    assert(p.validateMmio(addr, 4u, false) == Status::Ok);
+    assert(p.validateMmio(addr, 4u, true) == Status::ReadOnly);
+  }
+
+  // Negative write rejection BEFORE allow-list lookup on a bare policy (empty allow[]).
+  Policy bare;
+  bare.gateSources = kGateBootArg;
+  assert(bare.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  for (uint64_t addr : ro2Targets) {
+    assert(bare.validateMmio(addr, 4u, true) == Status::ReadOnly);
+    assert(bare.validateMmio(addr, 4u, false) == Status::OutOfRange);
+  }
+  // Even if an overlapping RW allow entry is force-added, kFlagReadOnly and static check win.
+  assert(bare.addAllow(kSm8635RpmhStatsSramBase, kSm8635RpmhStatsSramSize, kFlagNone, "evil-rpmh-stats-rw"));
+  assert(bare.addAllow(kSm8635Pcie0ElbiBase, kSm8635Pcie0ElbiSize, kFlagNone, "evil-pcie0-elbi-rw"));
+  assert(bare.addAllow(kSm8635Pcie0ParfBase, kSm8635Pcie0ParfSize, kFlagNone, "evil-pcie0-parf-rw"));
+  assert(bare.addAllow(kSm8635DispRscDrv0Base, kSm8635DispRscDrv0Size, kFlagNone, "evil-disp-rsc-rw"));
+  for (const auto &r : kSm8635S2idleReadOnlyRanges) {
+    assert(bare.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+  }
+  assert(isReadOnlyAuditName("rpmh-stats-sram"));
+  assert(isReadOnlyAuditName("pcie0-elbi"));
+  assert(isReadOnlyAuditName("pcie0-parf"));
+  assert(isReadOnlyAuditName("disp-rsc-drv0"));
+
+  // Overflow-safe rangesOverlap check: wrapping intervals fail closed.
+  assert(rangesOverlap(UINT64_MAX - 3u, 8u, kSm8635Pcie0ElbiBase, kSm8635Pcie0ElbiSize));
+  assert(overlapsStaticReadOnly(UINT64_MAX - 3u, 8u));
+  assert(p.validateMmio(0xfffffffffffffff8ULL, 8u, false) == Status::Overflow);
+  assert(p.validateMmio(0xfffffffffffffff8ULL, 8u, true) == Status::Overflow);
+
+  // DRAM exclusion always wins even over the 3 new static RO windows.
+  Policy denyWins;
+  denyWins.gateSources = kGateBootArg;
+  assert(denyWins.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(denyWins.addDeny(kSm8635Pcie0ElbiBase, kSm8635Pcie0ElbiSize, kFlagReservedMem, "test-deny-elbi"));
+  assert(denyWins.registerReadOnlyAuditRanges() == 21u);  // pcie0-elbi skipped because denied
+  assert(denyWins.validateMmio(0x60000f24ULL, 4u, false) == Status::DramExcluded);
+  assert(denyWins.validateMmio(0x60000f24ULL, 4u, true) == Status::DramExcluded);
+  // Existing DRAM carveouts remain excluded.
+  assert(p.validateMmio(0x80000000ULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0x81d00000ULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0xff800000ULL, 4u, false) == Status::DramExcluded);
 }
 
 void testRangeEnumeration()
@@ -681,6 +784,7 @@ int main()
   testDtRegParsingAndAuditFormat();
   testSm8635LlccReadOnly();
   testSm8635PmAndDpuReadOnlyAudit();
+  testSm8635S2idleRo2Audit();
   testRangeEnumeration();
   printf("MuyuDevProxy host policy tests PASSED\n");
   return 0;

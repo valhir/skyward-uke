@@ -27,6 +27,7 @@ from .protocol import (
     SM8635_LLCC_BROADCAST_BASE,
     SM8635_LLCC_BROADCAST_SIZE,
     SM8635_PM_READ_ONLY_RANGES,
+    SM8635_S2IDLE_READ_ONLY_RANGES,
     SM8635_SMEM_CARVEOUT_BASE,
     SM8635_SMEM_CARVEOUT_SIZE,
     DevProxyError,
@@ -128,6 +129,7 @@ def default_mock_policy() -> PolicyConfig:
             RangeEntry(RANGE_ALLOW_MMIO, SM8635_LLCC_BROADCAST_BASE, SM8635_LLCC_BROADCAST_SIZE, FLAG_READ_ONLY, "llcc-broadcast"),
             *[RangeEntry(RANGE_ALLOW_MMIO, base, size, FLAG_READ_ONLY, name) for base, size, name in SM8635_PM_READ_ONLY_RANGES],
             *[RangeEntry(RANGE_ALLOW_MMIO, base, size, FLAG_READ_ONLY, name) for base, size, name in SM8635_DPU_READ_ONLY_RANGES],
+            *[RangeEntry(RANGE_ALLOW_MMIO, base, size, FLAG_READ_ONLY, name) for base, size, name in SM8635_S2IDLE_READ_ONLY_RANGES],
         ],
         deny=[
             RangeEntry(RANGE_DENY_DRAM, 0x80000000, 0x40000000, FLAG_SYSTEM_DRAM, "memory"),

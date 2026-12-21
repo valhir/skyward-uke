@@ -82,6 +82,13 @@ python3 -m tools.devproxy --ssh root@<device> mmio-read 0x2580c004 --width 4  # 
 python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821060 --width 4  # SCID 12 TRP_ATTR0
 python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821064 --width 4  # SCID 12 TRP_ATTR1
 python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821130 --width 4  # SCID 12 TRP_ATTR2
+# Read-only SM8635 s2idle round-2 audit helpers
+# rpmh-stats-sram (0x0c3f0000, 0x400 bytes; scans ASCII tags + DDR_STATS 0xA1157A75):
+python3 -m tools.devproxy --ssh root@<device> audit-s2idle --rpmh-stats
+# PCIe0 DBI/ELBI+0x04 (0x60000f24) + PARF LTSSM (0x01c001b0) — ONLY while en0 is enabled:
+python3 -m tools.devproxy --ssh root@<device> audit-s2idle --pcie0-elbi
+# DISP_RSC DRV-0 (0x0af20000..0x0af23fff) — ONLY while display is lit:
+python3 -m tools.devproxy --ssh root@<device> audit-s2idle --disp-rsc
 ```
 
 ## Tests

@@ -28,8 +28,13 @@ from tools.devproxy.client import default_mock_policy  # noqa: E402
 from tools.devproxy.protocol import (  # noqa: E402
     FLAG_SYSTEM_DRAM,
     SM8635_APPS_RSC_DRV2_BASE,
+    SM8635_DISP_RSC_DRV0_BASE,
     SM8635_DPU_READ_ONLY_RANGES,
+    SM8635_PCIE0_ELBI_BASE,
+    SM8635_PCIE0_PARF_BASE,
     SM8635_PM_READ_ONLY_RANGES,
+    SM8635_RPMH_STATS_SRAM_BASE,
+    SM8635_S2IDLE_READ_ONLY_RANGES,
     SM8635_SMEM_CARVEOUT_BASE,
     SM8635_TLMM_BASE,
     SM8635_TLMM_PIN_SIZE,
@@ -258,11 +263,110 @@ class DevProxyClientTests(unittest.TestCase):
                 self.client.mmio_write(addr, 1, 4)
             self.assertEqual(ctx2.exception.status, Status.DRAM_EXCLUDED)
 
-        # Provisional unverified PDC / RPMH_STATS remain unexposed.
-        for addr in (0x0B220000, 0x0C3F0000):
+        # Provisional unverified PDC base remains unexposed.
+        with self.assertRaises(DevProxyError) as ctx:
+            self.client.mmio_read(0x0B220000, 4)
+        self.assertEqual(ctx.exception.status, Status.OUT_OF_RANGE)
+
+    def test_sm8635_s2idle_ro2_and_audit_helpers(self) -> None:
+        import struct
+        from tools.devproxy.s2idle_audit import (
+            DDR_STATS_MAGIC,
+            DISP_RSC_DRV0_TCS_BASE,
+            PCIE0_ELBI_SYS_CTRL_PA,
+            PCIE0_PARF_LTSSM_PA,
+            PCIE0_PORT_DEBUG1_PA,
+            RPMH_STATS_SRAM_BASE,
+            RPMH_STATS_SRAM_SIZE,
+            XO_TICKS_PER_SEC,
+            decode_rpmh_stats_sram,
+            read_pcie0_elbi,
+            scan_disp_rsc_drv0,
+        )
+
+        # Allow-list matching, boundaries, OOB, and write rejection for all 4 s2idle RO2 windows.
+        for base, size, _ in SM8635_S2IDLE_READ_ONLY_RANGES:
+            self.assertEqual(self.client.mmio_read(base, 4), 0)
+            self.assertEqual(self.client.mmio_read(base + size - 4, 4), 0)
             with self.assertRaises(DevProxyError) as ctx:
-                self.client.mmio_read(addr, 4)
+                self.client.mmio_read(base - 4, 4)
             self.assertEqual(ctx.exception.status, Status.OUT_OF_RANGE)
+            with self.assertRaises(DevProxyError) as ctx2:
+                self.client.mmio_read(base + size, 4)
+            self.assertEqual(ctx2.exception.status, Status.OUT_OF_RANGE)
+            with self.assertRaises(DevProxyError) as ctx3:
+                self.client.mmio_write(base, 1, 4)
+            self.assertEqual(ctx3.exception.status, Status.READ_ONLY)
+            with self.assertRaises(DevProxyError) as ctx4:
+                self.client.mmio_write(base + size - 4, 1, 4)
+            self.assertEqual(ctx4.exception.status, Status.READ_ONLY)
+
+        # Write rejection before allow-list lookup on bare policy.
+        bare = PolicyConfig(
+            allow=[],
+            deny=[RangeEntry(RANGE_DENY_DRAM, 0x80000000, 0x40000000, FLAG_SYSTEM_DRAM, "memory")],
+            enabled=True,
+        )
+        for base, _, _ in SM8635_S2IDLE_READ_ONLY_RANGES:
+            self.assertEqual(bare.validate_mmio(base, 4, is_write=True), Status.READ_ONLY)
+            self.assertEqual(bare.validate_mmio(base, 4, is_write=False), Status.OUT_OF_RANGE)
+
+        # Verify decoder for rpmh-stats-sram ASCII magic tags and DDR_STATS magic 0xA1157A75.
+        buf = bytearray(RPMH_STATS_SRAM_SIZE)
+        buf[0x00:0x04] = b"aosd"
+        struct.pack_into("<I", buf, 0x04, 7)
+        struct.pack_into("<Q", buf, 0x08, 100)
+        struct.pack_into("<Q", buf, 0x10, 200)
+        struct.pack_into("<Q", buf, 0x18, 2 * XO_TICKS_PER_SEC)
+        buf[0x48:0x4C] = b"cxsd"
+        struct.pack_into("<I", buf, 0x4C, 3)
+        struct.pack_into("<I", buf, 0xB8, DDR_STATS_MAGIC)
+        decoded = decode_rpmh_stats_sram(bytes(buf))
+        tags = {e["tag"]: e for e in decoded["entries"]}
+        self.assertIn("aosd", tags)
+        self.assertEqual(tags["aosd"]["count"], 7)
+        self.assertEqual(tags["aosd"]["accumulated_s"], 2.0)
+        self.assertIn("cxsd", tags)
+        self.assertEqual(tags["cxsd"]["count"], 3)
+        self.assertEqual(decoded["ddr_stats_magic_hits"][0]["offset"], 0xB8)
+
+        # Verify read_pcie0_elbi helper.
+        self.transport._write_bytes(self.transport.mmio_mem, PCIE0_PORT_DEBUG1_PA, 4, 1 << 4)
+        self.transport._write_bytes(self.transport.mmio_mem, PCIE0_ELBI_SYS_CTRL_PA, 4, 1 << 4)
+        self.transport._write_bytes(self.transport.mmio_mem, PCIE0_PARF_LTSSM_PA, 4, (1 << 8) | 0x11)
+        pcie = read_pcie0_elbi(self.client)
+        self.assertTrue(pcie["dbi_port_debug1"]["link_up"])
+        self.assertTrue(pcie["elbi_plus_04"]["bit4_pme_turn_off"])
+        self.assertEqual(pcie["parf_ltssm"]["state"], "0x11")
+        self.assertTrue(pcie["parf_ltssm"]["enabled"])
+
+        # Verify scan_disp_rsc_drv0 detects repeating stride across 0x0af21c00..0x0af23fff.
+        for slot in range(3):
+            self.transport._write_bytes(self.transport.mmio_mem, DISP_RSC_DRV0_TCS_BASE + slot * 0x150, 4, 0x1)
+        disp = scan_disp_rsc_drv0(self.client, start=DISP_RSC_DRV0_TCS_BASE, end=DISP_RSC_DRV0_TCS_BASE + 0x500)
+        self.assertEqual(disp["nonzero_count"], 3)
+        self.assertEqual(disp["stride_candidates"][0]["stride"], "0x150")
+        self.assertEqual(disp["stride_candidates"][0]["estimated_slots"], 3)
+
+        # CLI smoke test for audit-s2idle --mock.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli_main(["--mock", "audit-s2idle", "--rpmh-stats", "--pcie0-elbi"])
+        self.assertEqual(rc, 0)
+        self.assertIn("rpmh_stats_sram", out.getvalue())
+        self.assertIn("pcie0_elbi", out.getvalue())
+
+        # Empty-flag invocation rejected with exit code 2.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = cli_main(["--mock", "audit-s2idle"])
+        self.assertEqual(rc, 2)
+
+        # Silence unused import lint if any constant is checked directly.
+        self.assertEqual(
+            (SM8635_RPMH_STATS_SRAM_BASE, SM8635_PCIE0_ELBI_BASE, SM8635_PCIE0_PARF_BASE, SM8635_DISP_RSC_DRV0_BASE),
+            (RPMH_STATS_SRAM_BASE, 0x60000000, 0x01C00000, 0x0AF20000),
+        )
 
     def test_cli_mock_and_dry_run(self) -> None:
         buf = io.StringIO()

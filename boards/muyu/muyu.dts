@@ -48,7 +48,7 @@
 
 	// SM8635 s2idle / PM read-only audit windows (matches MuyuAdspHw.h, board.toml, PianoIrq.h).
 	// Excludes reserved TLMM GPIOs 8..11 and 56..60, SMEM@0x81d00000 (DRAM carveout),
-	// unverified PDC/RPMH_STATS bases, and SPMI-only PMK8550 peripherals.
+	// unverified PDC base, and SPMI-only PMK8550 peripherals.
 	aoss-qmp@c300000 {
 		compatible = "muyu,audit-ro-aoss-qmp";
 		reg = <0x0 0x0c300000 0x0 0x00000400>;
@@ -70,6 +70,44 @@
 		      <0x0 0x0f164000 0x0 0x00001000>;  // GPIO100 (tableGpio candidate)
 		reg-names = "tlmm-wake-gpio80", "tlmm-wake-gpio95", "tlmm-wake-gpio97",
 		            "tlmm-wake-gpio99", "tlmm-wake-gpio100";
+		status = "okay";
+	};
+
+	// SM8635 s2idle round-2 read-only audit windows.
+	// Intentionally omits unixnu,adt-name so arm-io ranges remain unchanged.
+	rpmh-stats-sram@c3f0000 {
+		compatible = "qcom,rpmh-stats-v4";
+		reg = <0x0 0x0c3f0000 0x0 0x00000400>;
+		reg-names = "rpmh-stats-sram";
+		status = "okay";
+	};
+
+	// Read-only 4 KiB PCIe0 DBI+ELBI page (matches PianoWifi/WifiHw.h kDbi=0x60000000, kDbiBytes=0x1000).
+	// Contains ELBI at 0x60000f20+0xa8 (ELBI+0x04 candidate SYS_CTRL at 0x60000f24) and DBI
+	// PORT_DEBUG0/1 at 0x60000728/0x6000072c. Read ONLY while PCIe0 clocks are up (en0 enabled).
+	pcie0-elbi@60000000 {
+		compatible = "muyu,audit-ro-pcie0-elbi";
+		reg = <0x0 0x60000000 0x0 0x00001000>;
+		reg-names = "pcie0-elbi";
+		status = "okay";
+	};
+
+	// Read-only PCIe0 PARF window (matches board.toml qcom,pcie@1c00000 and WifiHw.h kParf=0x01c00000,
+	// kParfBytes=0x3000; contains PARF+0x1b0 LTSSM [5:0], +0x24 PM_STTS, +0x230 STATUS).
+	// Read ONLY while PCIe0 clocks are up (en0 enabled).
+	pcie0-parf@1c00000 {
+		compatible = "muyu,audit-ro-pcie0-parf";
+		reg = <0x0 0x01c00000 0x0 0x00003000>;
+		reg-names = "pcie0-parf";
+		status = "okay";
+	};
+
+	// Read-only DISP_RSC DRV-0 window covering 0x0af20000..0x0af23fff (incl. tcs-offset 0x1c00..).
+	// Read ONLY while display is lit (DISPCC clocks/power up).
+	disp-rsc-drv0@af20000 {
+		compatible = "muyu,audit-ro-disp-rsc";
+		reg = <0x0 0x0af20000 0x0 0x00004000>;
+		reg-names = "disp-rsc-drv0";
 		status = "okay";
 	};
 
