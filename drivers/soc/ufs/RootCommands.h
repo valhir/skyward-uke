@@ -129,6 +129,8 @@ static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
   if (gAllowedLog.contains (lba, blocks) && gLogRegionBlocks &&
       lba >= gLogRegionFirst && lba - gLogRegionFirst < gLogRegionBlocks &&
       blocks <= gLogRegionBlocks - (lba - gLogRegionFirst)) return true;
+  if (gAllowedLog.fits (BOOT_GUARD_SLOTS) && blocks == 1 &&
+      lba >= gAllowedLog.first && lba - gAllowedLog.first < BOOT_GUARD_SLOTS) return true;
   return false;
 }
 #endif

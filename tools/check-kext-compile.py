@@ -163,6 +163,13 @@ KEXT_SPECS: dict[str, KextSpec] = {
         match_prefixes=("drivers/common/MuyuDevProxy/",),
         spmi_tag="DevProxy",
     ),
+    "ErhaiBootMailbox": KextSpec(
+        name="ErhaiBootMailbox",
+        sources=("drivers/common/boot-mailbox/ErhaiBootMailbox.cpp",),
+        includes=("project:drivers/common/boot-mailbox", "out:include"),
+        defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
+        match_prefixes=("drivers/common/boot-mailbox/", "drivers/common/privilege/"),
+    ),
     "MuyuThermal": KextSpec(
         name="MuyuThermal",
         sources=("drivers/soc/thermal/MuyuThermal.cpp",),
@@ -612,7 +619,7 @@ def collect_changed_paths(
 def _build_source_tar(repo: Path, kext_ref: str | None, this_script: Path, plan_items: list[dict]) -> bytes:
     """Build an in-memory tar containing driver sources plus the runner script and plan."""
     buf = io.BytesIO()
-    wanted = ("drivers", "boards", "pins", "userland/gop-shot", "tools/build-support/dpu_board.py")
+    wanted = ("drivers", "boards", "pins", "boot/guard", "boot/stage0", "userland/gop-shot", "tools/build-support/dpu_board.py")
     with tarfile.open(fileobj=buf, mode="w:") as out_tf:
         if kext_ref:
             available = []

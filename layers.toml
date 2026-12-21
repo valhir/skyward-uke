@@ -176,6 +176,17 @@ upstream_commit = "821a644b2e47f6238feaaca9ad42b92ad37e1c00"
 notes = "Common driver infrastructure shared with erhai (pending W2 rename cleanup)."
 
 [[rules]]
+id = "l0-erhai-boot-mailbox"
+layer = "L0"
+globs = [
+    "drivers/common/boot-mailbox/**",
+    "drivers/common/privilege/**",
+]
+upstream = "erhai"
+upstream_commit = "190aa67ffd3069f0e4b33e0123f2e9b8c246e615"
+notes = "ErhaiBootMailbox and CallerPrivilege ported from erhai 190aa67 (BSD-2-Clause-Patent)."
+
+[[rules]]
 id = "l0-upstream-diff-and-pins"
 layer = "L0"
 globs = ["pins/**"]
