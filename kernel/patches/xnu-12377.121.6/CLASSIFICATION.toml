@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 108
+local = 109
 platform = 3
 
 [categories]
@@ -1067,3 +1067,9 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: fix SM8635 s2idle addresses and add isolation gates"
 risk = "修正对照 muyu-stock-abl.dtb 核实的 SM8750 残留物理地址/偏移（PDC spi_cfg 0x16440000→0x17400000、qcom,pdc-ranges 与 SPMI INTID 778→513、DISP_RSC tcs-offset 0x520→0x1c00 与 size 0x1000→0x10000、sram@c3f0000 0x400 静态边界断言）；无条件拒绝 GPIO 97（WAKEUP_PRESENT=0）PDC 唤醒写入；新增默认关闭（0）的 piano-sleep-pdc=0/1、piano-sleep-disp-rsc=0/1、piano-sleep-rpmh-flush=0/1 隔离门控并在 machdep.piano_sleep 报告状态"
 duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/muyu-sm8635-s2idle-bcm-all.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: opt-in SM8635 boot-chain BCM withdrawal and xo.lvl wake vote"
+risk = "洁净室移植 erhai-full 77e8098 与 bfbe2088 机制（零 GPL 代码复制），严格门控于默认关闭的 piano-sleep-bcm-all=1（默认 0 零行为变更）；初始化时对照 SM8635 cmd-db（0x81c60000）过滤全部候选 BCM/ARC（缺失项跳过并打印），只读捕获启动链 ACTIVE TCS 命令字，开启时将存在的未使用 HLOS BCM 设为 sleep_val=0、保留 mmcx.lvl 不动并维持 lcx.lvl/lmx.lvl ADSP handover 语义、若 xo.lvl 存在则设为 wake_val=3/sleep_val=0，并在 machdep.piano_sleep 输出 bcm_all=0/1 与 withdrawn 计数"
+duplicate_check = "muyu 洁净室移植，严格 opt-in（默认 0），无重复"
