@@ -1,7 +1,17 @@
 # SM8635 (`muyu`) `s2idle` / PM Hardware Base Audit
 
-Status: **Read-only audit windows implemented in `MuyuDevProxy` (`wt/devproxy-hw-audit-ro`); on-device readback pending.**  
+Status: **On-device read-only readback completed on `winZ11` (`adf160bc...`, `muyu-devproxy=1`, `DevProxyAllowRanges=19`, `DevProxyRpmhRanges=1`).**  
 Zero GPL source code was copied. All exposed windows enforce `kFlagReadOnly`, overflow-safe `rangesOverlap`, write rejection (`Status::ReadOnly`) before allow-list lookup, and fail-closed DRAM exclusion (`!isDenyReady()` denies everything).
+
+## 0. Live `winZ11` Readback Values
+
+| Block | Phys Addr | Live Value (Hex) | Result |
+|---|---|---:|---|
+| `apps-rsc-drv2` (`kSelRpmhRead`) | `0x17a20000` / `+4` / `+0xc` | `0x00030200` / `0x04010100` / `0x800c0004` | RSC v3.0.2 & TCS config verified |
+| `aoss-qmp` | `0x0c300000` | `0x4d41494c` (`"MAIL"`) | Live & verified |
+| `tlmm-wake-gpio80/95/97/99/100` | `0x0f150000..0x0f164000` | `1 / 0 / 0 / 0 / 1` | Readable (read `+0x08` `INTR_CFG` next) |
+| `SMEM` / `PDC` / `apps-rsc-drv2` MMIO | `0x81d00000` / `0x0b220000` / `0x17a20000` | `status=8` (`out-of-range`) | Fail-closed enforced |
+| DPU write self-test | `0x0ae00360` | `status=9` (`read-only`) | Fail-closed RO enforced |
 
 ## 1. Repo / DT Verified vs Pending Bases Table
 

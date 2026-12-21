@@ -1,7 +1,26 @@
 # SM8635 (`muyu`) DPU 10.x Hardware Cursor & Pipe Readback Audit
 
-Status: **Read-only audit windows implemented in `MuyuDevProxy` (`wt/devproxy-hw-audit-ro`); on-device readback pending.**  
-Zero GPL source code was copied. Keep all four `DpuCursor.h` verification flags `false` until every target register below is read back from live hardware (with MDSS GDSC + AHB/MDP clocks active — display lit) and verified against stock SM8635 DPU 10.x behavior.
+Status: **On-device read-only readback completed on `winZ11` (`adf160bc...`, `muyu-devproxy=1`, display lit, `27` reads, `0` writes, `4` denied).**  
+Zero GPL source code was copied. Keep all four `DpuCursor.h` verification flags `false` until a separate reviewed patch updates the constants and runs DMA cursor bring-up tests without underrun `0x14000000`.
+
+## 0. Live `winZ11` DPU 10.0.1 Readback Summary
+
+| Register | Phys Addr | Live Value (Hex) | Meaning / Next Action |
+|---|---|---:|---|
+| `MDSS HW_VERSION` | `0x0ae00000` | `0xa0010000` | SM8635 DPU 10.0.1 confirmed |
+| `TOP0 DANGER/SAFE` | `0x0ae00360` / `0x364` | `0x0` / `0x0` | Note: `kTopDanger`/`kTopSafe` sit at `kMdp + 0x360/0x364` (`0x0ae01360/0x364`) |
+| `VIG0 OP_MODE` | `0x0ae05038` | **`0x80000001`** | **Bit 31 (`PE_OVERRIDE`) SET on SM8635 DPU 10.0.1** |
+| `VIG0 FETCH_CONFIG` | `0x0ae05048` | `0x000c0087` | Active primary pipe fetch cfg |
+| `VIG0 DANGER/SAFE` | `0x0ae05060` / `0x64` | **`0x0000ffff` / `0x0000ff00`** | Reference QoS LUTs |
+| `VIG0 CREQ0/CREQ1` | `0x0ae05074` / `0x78` | **`0x44556666` / `0x00112233`** | Reference CREQ LUTs |
+| `VIG0 SW_PIX_EXT` | `0x0ae05100/10/20` | `0x0 / 0x0 / 0x0` | Zeroed on boot-active VIG0 |
+| `DMA0 OP_MODE` | `0x0ae25038` | **`0x80000000`** | **Bit 31 (`PE_OVERRIDE`) SET on DMA0** |
+| `DMA0 DANGER/SAFE` | `0x0ae25060` / `0x64` | **`0x0055aaff` / `0x0000f000`** | Active DMA0 QoS LUTs |
+| `DMA0 CDP_CNTL` | `0x0ae25134` | `0x00000000` | CDP disabled |
+| `DMA1 OP_MODE` | `0x0ae27038` | **`0x80000000`** | **Bit 31 (`PE_OVERRIDE`) SET on DMA1** |
+| `LM0 blend0..` | `0x0ae45020/2c/38` | `0x400 / 0x0 / 0x400` | Live stage blend cfg (read full `+0x0/+0x4` pairs before flipping `kBlendModeVerified`) |
+| Write self-test | `0x0ae00360` | `status=9` (`read-only`) | Fail-closed RO verified |
+| Deny self-test | `0x81d00000` / `0x0b220000` | `status=8` (`out-of-range`) | SMEM & PDC remain blocked |
 
 ## 1. Exposed Read-Only Windows (`boards/muyu/muyu.dts` / `DevProxyPolicy.h`)
 
