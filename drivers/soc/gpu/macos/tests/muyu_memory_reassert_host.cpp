@@ -328,6 +328,25 @@ int main() {
         assert(native_adreno_bo_memory[4] == liveMiBBefore);
     }
 
+    // 9. Hybrid 16 KiB CPU / 4 KiB GPU BO without prepared pages: allocateSystem fallback
+    //    cleans the full rounded 16 KiB backing page (not just the 4 KiB GPU-visible span).
+    {
+        resetHooks();
+        gHooks.pagesUncached = true;
+        const FakeDescState before = gDesc;
+        const uint32_t liveMiBBefore = native_adreno_bo_memory[4];
+        NativeAdrenoMemory mem;
+        assert(mem.allocateSystem(4096, 36, kBudget, true) == kIOReturnSuccess);
+        assert(gHooks.maintPhysCalls == 1);
+        assert(gHooks.maintPhysBytes == 16384);
+        assert(gHooks.maintPhysLastOp == NativeAdrenoCleanInvalidate);
+        assert(mem.release() == kIOReturnSuccess);
+        assert(gDesc.live == before.live);
+        assert(gDesc.completed - before.completed == gDesc.created - before.created);
+        assert(gDesc.released - before.released == gDesc.created - before.created);
+        assert(native_adreno_bo_memory[4] == liveMiBBefore);
+    }
+
     std::printf("muyu_memory_reassert_host: OK\n");
     return 0;
 }

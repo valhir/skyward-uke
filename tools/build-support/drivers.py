@@ -259,6 +259,8 @@ def storage_driver(persistent=False):
     includes = [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk']
     defines = ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', 'NATIVE_UFS_SM8635=1',
                'NATIVE_UFS_UNVERIFIED_ROOT=1']
+    if PAGE_PROFILE == 'mixed16k':
+        defines.append('XNU_NATIVE_CS_HASH_CACHE=0')
     if persistent:
         defines.append('NATIVE_UFS_DATA_WRITES=1')
     compile_driver('NativeUfs', [DRIVERS / 'soc/ufs/NativeUfs.cpp'], includes, defines,
