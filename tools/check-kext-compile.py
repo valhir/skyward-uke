@@ -48,6 +48,7 @@ class KextSpec:
     extra_flags: tuple[str, ...] = ()
     match_prefixes: tuple[str, ...] = ()
     exclude_sources: tuple[str, ...] = ()
+    spmi_tag: str = ""
 
 
 # Mirrors tools/build-support/drivers.py for compile-only (-c) smoke checks.
@@ -151,6 +152,14 @@ KEXT_SPECS: dict[str, KextSpec] = {
         includes=("project:drivers/common/policy", "out:include"),
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
         match_prefixes=("drivers/common/policy/",),
+    ),
+    "MuyuDevProxy": KextSpec(
+        name="MuyuDevProxy",
+        sources=("drivers/common/MuyuDevProxy/MuyuDevProxy.cpp",),
+        includes=("project:drivers/common/MuyuDevProxy", "out:include"),
+        defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
+        match_prefixes=("drivers/common/MuyuDevProxy/",),
+        spmi_tag="DevProxy",
     ),
     "MuyuThermal": KextSpec(
         name="MuyuThermal",
@@ -829,7 +838,7 @@ def _container_worker(plan_arg: str) -> int:
         obj_dir = out / "obj" / kext_name
         obj_dir.mkdir(parents=True, exist_ok=True)
         includes = [_resolve_include(tok, project, build, out) for tok in spec.includes]
-        tag_name = re.sub(r"^(Sm8750|Sm8635|Adreno830|Erhai|Muyu)", "", kext_name) or kext_name
+        tag_name = spec.spmi_tag or re.sub(r"^(Sm8750|Sm8635|Adreno830|Erhai|Muyu)", "", kext_name) or kext_name
 
         for rel_src in selected:
             source = (project / rel_src).resolve()

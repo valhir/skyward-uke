@@ -1,0 +1,62 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# `tools/devproxy` — MuyuDevProxy Client & Protocol
+
+Python client library and CLI for `MuyuDevProxy` (`drivers/common/MuyuDevProxy/`).
+
+## Transport & Security
+
+- **`SshTransport`** (recommended for device access): spawns `ssh -o BatchMode=yes <host> <remote_cmd>` and exchanges newline-delimited JSON frames over stdin/stdout. No listening TCP port is exposed.
+- The remote helper runs as `root`, opens the `MuyuDevProxyUserClient` (`kIOClientPrivilegeAdministrator` enforced in the kernel), and forwards validated requests.
+- **`MockTransport`**: offline in-memory backend mirroring the exact kernel validation policy (DT allow ranges, DRAM/reserved-memory exclusion, alignment, overflow, SPMI/RPMh read-only rules).
+- **`--dry-run`**: performs optional local policy validation and logs actions to `client.dry_run_log` without executing I/O.
+
+## Wire Protocol (ABI v1)
+
+One UTF-8 JSON object per line (`\n`-terminated). Every response includes integer `"status"` matching `muyu::devproxy::Status` in `DevProxyPolicy.h`.
+
+| `op` | Request fields | Response fields |
+|---|---|---|
+| `info` | `{}` | `abi_version`, `gate_sources`, `allow_count`, `deny_count`, `rpmh_count`, `spmi_count`, `spmi_ready` |
+| `ranges` | optional `kind` (`0..3`) | `ranges`: list of `{kind, base, size, flags, name}` |
+| `mmio_read` | `addr`, `width` (`1\|2\|4\|8`) | `value` |
+| `mmio_write` | `addr`, `width` (`1\|2\|4\|8`), `value` | `value` (audit-logged in kernel) |
+| `spmi_read` | `sid` (`0..15`), `periph` (`0..255`), `reg` (`0..255`), `count` (`1..8`) | `spmi_status`, `data` (list of byte ints) |
+| `rpmh_read` | `addr`, `width` (`1\|2\|4\|8`; TCS requires `4`) | `value` |
+| `audit_stats` | `{}` | `mmio_reads`, `mmio_writes`, `spmi_reads`, `rpmh_reads`, `denied_count` |
+
+### Status Codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| 0 | `OK` | Success |
+| 1 | `DISABLED` | DevProxy gate is off |
+| 2 | `PERMISSION_DENIED` | Caller lacks administrator privilege |
+| 3 | `INVALID_ARG` | Invalid argument |
+| 4 | `BAD_WIDTH` | Unsupported access width |
+| 5 | `UNALIGNED` | Address not aligned to access width |
+| 6 | `OVERFLOW` | `addr + len` wraps 64-bit unsigned integer space |
+| 7 | `DRAM_EXCLUDED` | Overlaps DRAM / system memory / reserved-memory |
+| 8 | `OUT_OF_RANGE` | Not strictly inside any allowed DT range |
+| 9 | `READ_ONLY` | Attempted write to read-only range/subsystem |
+| 10 | `NOT_SUPPORTED` | Subsystem unavailable |
+| 11 | `IO_ERROR` | Mapping/transport/bus error |
+| 12 | `TIMEOUT` | Bus transaction timeout |
+
+## Examples
+
+```bash
+# Offline mock check
+python3 -m tools.devproxy --mock info
+python3 -m tools.devproxy --mock --dry-run mmio-write 0x0c400000 0x1234 --width 4
+
+# Over SSH tunnel to a dev-enabled device (muyu-devproxy=1)
+python3 -m tools.devproxy --ssh root@<device> ranges
+python3 -m tools.devproxy --ssh root@<device> spmi-read 0 0x01 0x04 --count 2
+python3 -m tools.devproxy --ssh root@<device> rpmh-read 0x17a20000 --width 4
+```
+
+## Tests
+
+```bash
+python3 -B -m unittest discover -s tools/devproxy/tests -v
+```

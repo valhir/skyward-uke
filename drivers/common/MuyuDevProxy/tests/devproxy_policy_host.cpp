@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Thorough ASan + UBSan host unit tests for MuyuDevProxy policy, bounds,
+// DRAM exclusion, alignment, overflow, privilege, SPMI, RPMh, DT parsing, and audit log.
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "DevProxyPolicy.h"
+
+using namespace muyu::devproxy;
+
+namespace {
+
+constexpr uint64_t kMmioBase = 0x0c400000ULL;
+constexpr uint64_t kMmioSize = 0x00010000ULL;
+constexpr uint64_t kDramBase = 0x80000000ULL;
+constexpr uint64_t kDramSize = 0x40000000ULL;
+constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
+constexpr uint64_t kCmdDbSize = 0x00020000ULL;
+constexpr uint64_t kRscBase = 0x17a20000ULL;
+constexpr uint64_t kRscSize = 0x00010000ULL;
+constexpr uint64_t kSpmiCoreBase = 0x0c400000ULL;
+constexpr uint64_t kSpmiCnfgBase = 0x0c42d000ULL;
+constexpr uint64_t kSpmiObsvBase = 0x0c440000ULL;
+
+Policy makeBasePolicy()
+{
+  Policy p;
+  p.gateSources = kGateBootArg;
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.addDeny(kCmdDbBase, kCmdDbSize, kFlagReservedMem, "aop-cmd-db"));
+  assert(p.addAllow(kMmioBase, kMmioSize, kFlagNone, "test-mmio"));
+  assert(p.addAllow(0x01000000ULL, 0x1000ULL, kFlagReadOnly, "ro-mmio"));
+  assert(p.addRpmh(kRscBase, kRscSize, kFlagRpmhTcs, "apps-rsc"));
+  assert(p.addRpmh(kCmdDbBase, kCmdDbSize, kFlagRpmhCmdDb, "aop-cmd-db"));
+  assert(p.addSpmiWindow(kSpmiCoreBase, 0x3000ULL, kFlagSpmiCore, "spmi-core"));
+  assert(p.addSpmiWindow(kSpmiCnfgBase, 0x1000ULL, kFlagSpmiCnfg, "spmi-cnfg"));
+  assert(p.addSpmiWindow(kSpmiObsvBase, 0x8000ULL, kFlagSpmiObsv, "spmi-obsv"));
+  p.spmiReady = true;
+  return p;
+}
+
+void testGatingAndPrivilege()
+{
+  assert(!isEnabled(evaluateGateSources(false, 0u, false, false)));
+  assert(evaluateGateSources(true, 0u, false, false) == kGateConfig);
+  assert(evaluateGateSources(false, 1u, false, false) == kGateBootArg);
+  assert(evaluateGateSources(false, 0u, true, false) == kGateBootArg);
+  assert(evaluateGateSources(false, 0u, false, true) == kGateAdtProp);
+  assert(evaluateGateSources(true, 1u, false, true) == (kGateConfig | kGateBootArg | kGateAdtProp));
+
+  assert(isTrueString("1"));
+  assert(isTrueString("true"));
+  assert(isTrueString("TRUE"));
+  assert(!isTrueString("Yes"));
+  assert(!isTrueString("on"));
+  assert(!isTrueString("0"));
+  assert(!isTrueString("false"));
+  assert(!isTrueString(""));
+  assert(!isTrueString(nullptr));
+
+  assert(checkPrivilege(true) == Status::Ok);
+  assert(checkPrivilege(false) == Status::PermissionDenied);
+
+  Policy disabled;
+  assert(disabled.validateMmio(kMmioBase, 4u, false) == Status::Disabled);
+  assert(disabled.validateMmio(kMmioBase, 4u, true) == Status::Disabled);
+  assert(disabled.validateSpmiRead(0u, 0x10u, 0x04u, 1u) == Status::Disabled);
+  assert(disabled.validateRpmhRead(kRscBase, 4u, false) == Status::Disabled);
+}
+
+void testWidthAndAlignment()
+{
+  Policy p = makeBasePolicy();
+  // Valid widths: 1, 2, 4, 8
+  assert(p.validateMmio(kMmioBase, 1u, false) == Status::Ok);
+  assert(p.validateMmio(kMmioBase, 2u, false) == Status::Ok);
+  assert(p.validateMmio(kMmioBase, 4u, false) == Status::Ok);
+  assert(p.validateMmio(kMmioBase, 8u, false) == Status::Ok);
+  // Invalid widths
+  const uint32_t badWidths[] = {0u, 3u, 5u, 6u, 7u, 16u, 64u};
+  for (uint32_t bad : badWidths) {
+    assert(p.validateMmio(kMmioBase, bad, false) == Status::BadWidth);
+    assert(p.validateMmio(kMmioBase, bad, true) == Status::BadWidth);
+  }
+  // Unaligned accesses
+  assert(p.validateMmio(kMmioBase + 1u, 1u, false) == Status::Ok);
+  assert(p.validateMmio(kMmioBase + 1u, 2u, false) == Status::Unaligned);
+  assert(p.validateMmio(kMmioBase + 2u, 2u, false) == Status::Ok);
+  assert(p.validateMmio(kMmioBase + 2u, 4u, false) == Status::Unaligned);
+  assert(p.validateMmio(kMmioBase + 3u, 4u, true) == Status::Unaligned);
+  assert(p.validateMmio(kMmioBase + 4u, 8u, false) == Status::Unaligned);
+  assert(p.validateMmio(kMmioBase + 8u, 8u, true) == Status::Ok);
+}
+
+void testBoundariesAndOverflow()
+{
+  Policy p = makeBasePolicy();
+  const uint64_t end = kMmioBase + kMmioSize;
+
+  // Lower boundary: base-1, base
+  assert(p.validateMmio(kMmioBase - 1u, 1u, false) == Status::OutOfRange);
+  assert(p.validateMmio(kMmioBase - 4u, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(kMmioBase, 4u, false) == Status::Ok);
+
+  // Upper boundary: last valid, straddling end, exactly at end, past end
+  assert(p.validateMmio(end - 1u, 1u, false) == Status::Ok);
+  assert(p.validateMmio(end, 1u, false) == Status::OutOfRange);
+  assert(p.validateMmio(end - 4u, 4u, false) == Status::Ok);
+  assert(p.validateMmio(end - 4u, 8u, false) == Status::Unaligned);
+  assert(p.validateMmio(end - 8u, 8u, false) == Status::Ok);
+  assert(p.validateMmio(end, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(end + 4u, 4u, false) == Status::OutOfRange);
+
+  // Narrow boundary straddling for 2/4/8-byte aligned tail using small allow range
+  Policy small;
+  small.gateSources = kGateConfig;
+  assert(small.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(small.addAllow(0x2000ULL, 6ULL, kFlagNone, "odd-6b"));
+  assert(small.validateMmio(0x2000ULL, 4u, false) == Status::Ok);
+  assert(small.validateMmio(0x2004ULL, 4u, false) == Status::OutOfRange);  // [0x2004, 0x2008) straddles 0x2006
+  assert(small.validateMmio(0x2004ULL, 2u, false) == Status::Ok);
+  assert(small.validateMmio(0x2006ULL, 2u, false) == Status::OutOfRange);
+
+  // Integer overflow checks: addr + len wraps around UINT64_MAX
+  assert(!rangeFits64(UINT64_MAX, 1u));
+  assert(rangeFits64(UINT64_MAX - 1u, 1u));
+  assert(!rangeFits64(UINT64_MAX - 3u, 8u));
+  assert(!rangeFits64(UINT64_MAX - 7u, 8u));
+  assert(rangeFits64(UINT64_MAX - 8u, 8u));
+  assert(!rangeFits64(0x1000ULL, UINT64_MAX));
+  assert(rangesOverlap(UINT64_MAX - 3u, 8u, 0x1000ULL, 0x1000ULL));  // fail-closed on overflow
+
+  assert(p.validateMmio(UINT64_MAX, 1u, false) == Status::Overflow);
+  assert(p.validateMmio(UINT64_MAX - 1u, 2u, false) == Status::Overflow);
+  assert(p.validateMmio(UINT64_MAX - 3u, 4u, false) == Status::Overflow);
+  assert(p.validateMmio(UINT64_MAX - 7u, 8u, false) == Status::Overflow);
+  assert(p.validateMmio(UINT64_MAX - 7u, 8u, true) == Status::Overflow);
+  assert(p.validateMmio(UINT64_MAX - 2u, 4u, false) == Status::Unaligned);
+  assert(p.validateMmio(UINT64_MAX - 14u, 8u, false) == Status::Unaligned);
+  assert(p.validateMmio(UINT64_MAX - 14u, 4u, false) == Status::Unaligned);
+  assert(p.validateMmio(0xfffffffffffffff0ULL, 8u, false) == Status::OutOfRange);
+  assert(!p.addAllow(UINT64_MAX - 7u, 16u, kFlagNone, "wrap"));
+  assert(p.validateMmio(UINT64_MAX, 1u, true) == Status::Overflow);
+  // Aligned 8-byte address whose end wraps exactly to 0 (0xfffffffffffffff8 + 8 == 0):
+  assert(p.validateMmio(0xfffffffffffffff8ULL, 8u, false) == Status::Overflow);
+  assert(p.validateMmio(0xfffffffffffffffcULL, 4u, false) == Status::Overflow);
+  assert(p.validateMmio(0xfffffffffffffffeULL, 2u, false) == Status::Overflow);
+  // Wrapping addDeny poisons the policy (denyIncomplete -> fail-closed for all accesses).
+  assert(!p.addDeny(UINT64_MAX - 3u, 16u, kFlagSystemDram, "wrap-deny"));
+  assert(p.denyIncomplete);
+  assert(p.validateMmio(kMmioBase, 4u, false) == Status::DramExcluded);
+}
+
+void testExactOverflowAndUint64Max()
+{
+  Policy p;
+  p.gateSources = kGateBootArg;
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.validateMmio(UINT64_MAX, 1u, false) == Status::Overflow);
+  assert(p.validateMmio(0xfffffffffffffff8ULL, 8u, false) == Status::Overflow);
+  assert(p.validateMmio(0xfffffffffffffff0ULL, 8u, false) == Status::OutOfRange);
+  // RPMh overflow check
+  assert(p.validateRpmhRead(UINT64_MAX, 1u, false) == Status::Overflow);
+  assert(p.validateRpmhRead(0xfffffffffffffffcULL, 4u, false) == Status::Overflow);
+}
+
+void testDenyFailClosed()
+{
+  // Empty deny table MUST fail closed even if allow/rpmh/spmi are populated.
+  Policy emptyDeny;
+  emptyDeny.gateSources = kGateBootArg;
+  assert(emptyDeny.addAllow(kMmioBase, kMmioSize, kFlagNone, "test-mmio"));
+  assert(emptyDeny.addRpmh(kRscBase, kRscSize, kFlagRpmhTcs, "apps-rsc"));
+  assert(emptyDeny.addSpmiWindow(kSpmiObsvBase, 0x8000ULL, kFlagSpmiObsv, "spmi-obsv"));
+  emptyDeny.spmiReady = true;
+  assert(!emptyDeny.isDenyReady());
+  assert(emptyDeny.validateMmio(kMmioBase, 4u, false) == Status::DramExcluded);
+  assert(emptyDeny.validateMmio(kMmioBase, 4u, true) == Status::DramExcluded);
+  assert(emptyDeny.validateSpmiRead(0u, 0x10u, 0x04u, 1u) == Status::DramExcluded);
+  assert(emptyDeny.validateRpmhRead(kRscBase, 4u, false) == Status::DramExcluded);
+
+  // Truncated / incomplete deny table MUST fail closed.
+  Policy inc = makeBasePolicy();
+  assert(inc.isDenyReady());
+  inc.denyIncomplete = true;
+  assert(!inc.isDenyReady());
+  assert(inc.validateMmio(kMmioBase, 4u, false) == Status::DramExcluded);
+  assert(inc.validateSpmiRead(0u, 0x10u, 0x04u, 1u) == Status::DramExcluded);
+  assert(inc.validateRpmhRead(kRscBase, 4u, false) == Status::DramExcluded);
+
+  // Overflowing deny capacity automatically sets denyIncomplete.
+  Policy full;
+  full.gateSources = kGateBootArg;
+  assert(full.addAllow(kMmioBase, kMmioSize, kFlagNone, "test-mmio"));
+  for (uint32_t i = 0u; i < kMaxDenyRanges; ++i) {
+    assert(full.addDeny(0x80000000ULL + uint64_t(i) * 0x10000ULL, 0x1000ULL, kFlagSystemDram, "seg"));
+  }
+  assert(full.isDenyReady());
+  assert(!full.addDeny(0x90000000ULL, 0x1000ULL, kFlagSystemDram, "overflow-seg"));
+  assert(full.denyIncomplete);
+  assert(!full.isDenyReady());
+  assert(full.validateMmio(kMmioBase, 4u, false) == Status::DramExcluded);
+
+  // Invalid addDeny sets denyIncomplete immediately.
+  Policy badAdd = makeBasePolicy();
+  assert(!badAdd.addDeny(UINT64_MAX - 3u, 16u, kFlagSystemDram, "wrap"));
+  assert(badAdd.denyIncomplete);
+  assert(!badAdd.isDenyReady());
+}
+
+void testRegNamesLookup()
+{
+  // Real Qualcomm SPMI PMIC arbiter v7 ordering: core, chnls, obsrvr, intr, cnfg.
+  const uint8_t v7Names[] = "core\0chnls\0obsrvr\0intr\0cnfg";
+  const size_t v7Len = sizeof(v7Names);
+  assert(findDtRegNameIndex(v7Names, v7Len, "core") == 0);
+  assert(findDtRegNameIndex(v7Names, v7Len, "chnls") == 1);
+  assert(findDtRegNameIndex(v7Names, v7Len, "obsrvr") == 2);
+  assert(findDtRegNameIndex(v7Names, v7Len, "intr") == 3);
+  assert(findDtRegNameIndex(v7Names, v7Len, "cnfg") == 4);
+  assert(findDtRegNameIndex(v7Names, v7Len, "missing") == -1);
+
+  const SpmiWindowIndices ok = resolveSpmiRegNames(v7Names, v7Len);
+  assert(ok.ok && ok.core == 0 && ok.obsv == 2 && ok.cnfg == 4);
+
+  // Reordered: core, chnls, intr, cnfg, obsrvr (proves index 2 is NOT assumed to be obsrvr!).
+  const uint8_t reordered[] = "core\0chnls\0intr\0cnfg\0obsrvr";
+  const SpmiWindowIndices ro = resolveSpmiRegNames(reordered, sizeof(reordered));
+  assert(ro.ok && ro.core == 0 && ro.cnfg == 3 && ro.obsv == 4);
+
+  // Missing obsrvr
+  const uint8_t missingObs[] = "core\0chnls\0intr\0cnfg";
+  assert(!resolveSpmiRegNames(missingObs, sizeof(missingObs)).ok);
+
+  // Ambiguous duplicate name
+  const uint8_t dupNames[] = "core\0obsrvr\0obsrvr\0cnfg";
+  assert(findDtRegNameIndex(dupNames, sizeof(dupNames), "obsrvr") == -2);
+  assert(!resolveSpmiRegNames(dupNames, sizeof(dupNames)).ok);
+}
+
+void testBusRangesTranslation()
+{
+  DtRangeMap maps[4] = {};
+  size_t count = 0u;
+
+  // Empty `ranges` property -> identity mapping
+  assert(parseBigEndianBusRanges(nullptr, 0u, 2u, 2u, 2u, maps, 4u, &count) == BusMapKind::Identity);
+  uint64_t out = 0u;
+  assert(translateBusRangeOnce(0x0c400000ULL, 0x3000ULL, BusMapKind::Identity, nullptr, 0u, &out));
+  assert(out == 0x0c400000ULL);
+
+  // Missing `ranges` -> fail-closed
+  assert(!translateBusRangeOnce(0x0c400000ULL, 0x3000ULL, BusMapKind::Missing, nullptr, 0u, &out));
+
+  // Non-identity 1-cell child -> 2-cell parent, 1-cell size:
+  // child 0x00100000 -> parent 0x00000000_1c400000, len 0x00100000
+  const uint8_t table[] = {
+      0x00, 0x10, 0x00, 0x00,                         // child base (1 cell)
+      0x00, 0x00, 0x00, 0x00, 0x1c, 0x40, 0x00, 0x00, // parent base (2 cells)
+      0x00, 0x10, 0x00, 0x00,                         // length (1 cell)
+  };
+  assert(parseBigEndianBusRanges(table, sizeof(table), 1u, 2u, 1u, maps, 4u, &count) == BusMapKind::Table);
+  assert(count == 1u);
+  assert(translateBusRangeOnce(0x00102000ULL, 0x1000ULL, BusMapKind::Table, maps, count, &out));
+  assert(out == 0x1c402000ULL);
+  // Out of mapped window / straddling end -> rejected
+  assert(!translateBusRangeOnce(0x000ff000ULL, 0x1000ULL, BusMapKind::Table, maps, count, &out));
+  assert(!translateBusRangeOnce(0x001ff800ULL, 0x1000ULL, BusMapKind::Table, maps, count, &out));
+
+  // Malformed length (not multiple of tuple size) -> Invalid
+  assert(parseBigEndianBusRanges(table, sizeof(table) - 4u, 1u, 2u, 1u, maps, 4u, &count) == BusMapKind::Invalid);
+
+  // Overflowing parent translation -> Invalid
+  const uint8_t wrapTable[] = {
+      0x00, 0x00, 0x00, 0x00,
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0,
+      0x00, 0x00, 0x00, 0x20,
+  };
+  assert(parseBigEndianBusRanges(wrapTable, sizeof(wrapTable), 1u, 2u, 1u, maps, 4u, &count) == BusMapKind::Invalid);
+}
+
+void testDramExclusionAndReadOnly()
+{
+  Policy p = makeBasePolicy();
+  // Explicitly add an allow range that overlaps DRAM and reserved memory.
+  // Deny table MUST ALWAYS win (fail-closed).
+  assert(p.addAllow(kDramBase, 0x10000ULL, kFlagNone, "evil-dram-allow"));
+  assert(p.addAllow(kDramBase - 0x1000ULL, 0x2000ULL, kFlagNone, "straddle-dram"));
+  assert(p.addAllow(kCmdDbBase, kCmdDbSize, kFlagNone, "evil-cmddb-allow"));
+
+  // Inside DRAM
+  assert(p.validateMmio(kDramBase, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(kDramBase, 4u, true) == Status::DramExcluded);
+  assert(p.validateMmio(kDramBase + 0x1000ULL, 8u, true) == Status::DramExcluded);
+
+  // Just before DRAM (inside straddle range, outside DRAM)
+  assert(p.validateMmio(kDramBase - 4u, 4u, false) == Status::Ok);
+  // Straddling into DRAM: 8-byte read at kDramBase - 4 is unaligned; test 4-byte boundary via 2/4/8
+  assert(p.validateMmio(kDramBase - 1u, 1u, false) == Status::Ok);
+  assert(p.validateMmio(kDramBase, 1u, false) == Status::DramExcluded);
+
+  // Reserved-memory cmd-db MUST be excluded from general MMIO R/W
+  assert(p.validateMmio(kCmdDbBase, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(kCmdDbBase, 4u, true) == Status::DramExcluded);
+
+  // Read-only MMIO allow range
+  assert(p.validateMmio(0x01000000ULL, 4u, false) == Status::Ok);
+  assert(p.validateMmio(0x01000000ULL, 4u, true) == Status::ReadOnly);
+
+  // Partial overlap check
+  assert(rangesOverlap(0x1000ULL, 0x1000ULL, 0x1ff0ULL, 0x1000ULL));
+  assert(!rangesOverlap(0x1000ULL, 0x1000ULL, 0x2000ULL, 0x1000ULL));
+  assert(!rangesOverlap(0x1000ULL, 0x1000ULL, 0x0000ULL, 0x1000ULL));
+  assert(!rangesOverlap(0x1000ULL, 0u, 0x1000ULL, 0x1000ULL));
+}
+
+void testSpmiValidation()
+{
+  Policy p = makeBasePolicy();
+  // Valid observer reads
+  assert(p.validateSpmiRead(0u, 0x00u, 0x00u, 1u) == Status::Ok);
+  assert(p.validateSpmiRead(15u, 0xffu, 0xf8u, 8u) == Status::Ok);
+  assert(p.validateSpmiRead(3u, 0x1bu, 0xffu, 1u) == Status::Ok);
+
+  // Invalid SID / peripheral / byte count
+  assert(p.validateSpmiRead(16u, 0x00u, 0x00u, 1u) == Status::InvalidArg);
+  assert(p.validateSpmiRead(0u, 0x100u, 0x00u, 1u) == Status::InvalidArg);
+  assert(p.validateSpmiRead(0u, 0x00u, 0x00u, 0u) == Status::InvalidArg);
+  assert(p.validateSpmiRead(0u, 0x00u, 0x00u, 9u) == Status::InvalidArg);
+
+  // Register offset + byteCount overflow past 0x100
+  assert(p.validateSpmiRead(0u, 0x00u, 0xf9u, 8u) == Status::OutOfRange);
+  assert(p.validateSpmiRead(0u, 0x00u, 0x100u, 1u) == Status::OutOfRange);
+  assert(p.validateSpmiRead(0u, 0x00u, 0xffu, 2u) == Status::OutOfRange);
+
+  // Unavailable SPMI
+  Policy noSpmi = makeBasePolicy();
+  noSpmi.spmiReady = false;
+  assert(noSpmi.validateSpmiRead(0u, 0x00u, 0x00u, 1u) == Status::NotSupported);
+
+  // SPMI window overlapping DRAM must be rejected
+  Policy badSpmi = makeBasePolicy();
+  badSpmi.spmiCount = 0u;
+  assert(badSpmi.addSpmiWindow(kDramBase, 0x1000ULL, kFlagSpmiObsv, "bad-spmi"));
+  badSpmi.spmiReady = true;
+  assert(badSpmi.validateSpmiRead(0u, 0x00u, 0x00u, 1u) == Status::DramExcluded);
+}
+
+void testRpmhValidation()
+{
+  Policy p = makeBasePolicy();
+  // TCS read-only 32-bit aligned
+  assert(p.validateRpmhRead(kRscBase, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kRscBase + kRscSize - 4u, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kRscBase, 1u, false) == Status::BadWidth);
+  assert(p.validateRpmhRead(kRscBase, 2u, false) == Status::BadWidth);
+  assert(p.validateRpmhRead(kRscBase, 8u, false) == Status::BadWidth);
+  assert(p.validateRpmhRead(kRscBase + 2u, 4u, false) == Status::Unaligned);
+  assert(p.validateRpmhRead(kRscBase, 4u, true) == Status::ReadOnly);
+  assert(p.validateRpmhRead(kRscBase - 4u, 4u, false) == Status::OutOfRange);
+  assert(p.validateRpmhRead(kRscBase + kRscSize, 4u, false) == Status::OutOfRange);
+
+  // Dedicated AOP cmd-db region is readable via RPMh read only (1/2/4/8-byte aligned)
+  assert(p.validateRpmhRead(kCmdDbBase, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kCmdDbBase, 1u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kCmdDbBase, 8u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kCmdDbBase + kCmdDbSize - 4u, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kCmdDbBase + kCmdDbSize, 4u, false) == Status::DramExcluded);
+  assert(p.validateRpmhRead(kCmdDbBase, 4u, true) == Status::ReadOnly);
+
+  // General DRAM outside cmd-db is strictly rejected
+  assert(p.validateRpmhRead(kDramBase, 4u, false) == Status::DramExcluded);
+
+  // TCS range overlapping DRAM must fail closed
+  Policy badRpmh;
+  badRpmh.gateSources = kGateBootArg;
+  assert(badRpmh.addDeny(kRscBase, 0x100ULL, kFlagSystemDram, "conflict"));
+  assert(badRpmh.addRpmh(kRscBase, kRscSize, kFlagRpmhTcs, "apps-rsc"));
+  assert(badRpmh.validateRpmhRead(kRscBase, 4u, false) == Status::DramExcluded);
+  assert(badRpmh.validateRpmhRead(kRscBase + 0x100ULL, 4u, false) == Status::Ok);
+}
+
+void testDtRegParsingAndAuditFormat()
+{
+  // Big-endian 2-cell addr, 2-cell size: two entries
+  const uint8_t reg22[] = {
+      0x00, 0x00, 0x00, 0x00, 0x0c, 0x40, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x0c, 0x42, 0xd0, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+  };
+  Range out[4];
+  assert(parseBigEndianRegCells(reg22, sizeof(reg22), 2u, 2u, out, 4u, "spmi") == 2u);
+  assert(out[0].base == 0x0c400000ULL && out[0].size == 0x3000ULL);
+  assert(out[1].base == 0x0c42d000ULL && out[1].size == 0x1000ULL);
+  assert(strcmp(out[0].name, "spmi") == 0);
+
+  // Big-endian 1-cell addr, 1-cell size
+  const uint8_t reg11[] = {0x17, 0xa2, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
+  assert(parseBigEndianRegCells(reg11, sizeof(reg11), 1u, 1u, out, 4u, "rsc") == 1u);
+  assert(out[0].base == 0x17a20000ULL && out[0].size == 0x10000ULL);
+
+  // Zero-size and wrapping entries are skipped
+  const uint8_t badReg[] = {
+      0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+      0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  bool truncated = false;
+  assert(parseBigEndianRegCells(badReg, sizeof(badReg), 2u, 2u, out, 4u, "bad", &truncated) == 0u);
+  assert(!truncated);
+  // Buffer too small triggers truncated=true
+  assert(parseBigEndianRegCells(reg22, sizeof(reg22), 2u, 2u, out, 1u, "spmi", &truncated) == 1u);
+  assert(truncated);
+  // Malformed trailing bytes trigger truncated=true
+  assert(parseBigEndianRegCells(reg22, sizeof(reg22) - 4u, 2u, 2u, out, 4u, "spmi", &truncated) == 1u);
+  assert(truncated);
+
+  // Audit formatting
+  AuditEntry e{};
+  e.op = "mmio-write";
+  e.pid = 42u;
+  e.uid = 0u;
+  e.addr = kMmioBase + 0x10u;
+  e.width = 4u;
+  e.value = 0xdeadbeefULL;
+  e.status = static_cast<int32_t>(Status::Ok);
+  char buf[256] = {};
+  const int n = formatAuditLog(e, buf, sizeof(buf));
+  assert(n > 0 && size_t(n) < sizeof(buf));
+  assert(strstr(buf, "AUDIT op=mmio-write") != nullptr);
+  assert(strstr(buf, "pid=42") != nullptr);
+  assert(strstr(buf, "uid=0") != nullptr);
+  assert(strstr(buf, "addr=0x000000000c400010") != nullptr);
+  assert(strstr(buf, "width=4") != nullptr);
+  assert(strstr(buf, "value=0x00000000deadbeef") != nullptr);
+  assert(strstr(buf, "status=ok(0)") != nullptr);
+}
+
+void testRangeEnumeration()
+{
+  Policy p = makeBasePolicy();
+  RangeOut ro{};
+  assert(p.getRange(kRangeAllowMmio, 0u, &ro));
+  assert(ro.base == kMmioBase && ro.size == kMmioSize);
+  assert(p.getRange(kRangeDenyDram, 0u, &ro));
+  assert(ro.base == kDramBase && ro.size == kDramSize);
+  assert(p.getRange(kRangeRpmh, 0u, &ro));
+  assert(ro.base == kRscBase && (ro.flags & kFlagRpmhTcs));
+  assert(p.getRange(kRangeSpmi, 2u, &ro));
+  assert(ro.base == kSpmiObsvBase && (ro.flags & kFlagSpmiObsv));
+  assert(!p.getRange(kRangeSpmi, 3u, &ro));
+  assert(!p.getRange(99u, 0u, &ro));
+}
+
+}  // namespace
+
+int main()
+{
+  testGatingAndPrivilege();
+  testWidthAndAlignment();
+  testBoundariesAndOverflow();
+  testExactOverflowAndUint64Max();
+  testDenyFailClosed();
+  testDramExclusionAndReadOnly();
+  testSpmiValidation();
+  testRpmhValidation();
+  testRegNamesLookup();
+  testBusRangesTranslation();
+  testDtRegParsingAndAuditFormat();
+  testRangeEnumeration();
+  printf("MuyuDevProxy host policy tests PASSED\n");
+  return 0;
+}
