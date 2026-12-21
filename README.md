@@ -4,7 +4,7 @@
 小米平板 7 Pro（`muyu` / SM8635）原生 macOS 移植与驱动开发仓库。
 
 > [!WARNING]
-> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 当前版本暂无真机验收（`ram-verified: 0` / `installed-verified: 0`），`daily` 不可用于日常系统；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
+> **研究开发阶段，仅限已授权的临时纯 RAM 引导。** 持久化测试线已达成 **120 fps 里程碑**（`winW-final-12g` LKG，见 [120FPS-MILESTONE.md](docs/120FPS-MILESTONE.md)），但纯 RAM / `daily` 验收仍待收口（`ram-verified: 0` / `installed-verified: 0`）；切勿刷写或修改受保护原厂分区。仓库不含 Apple 系统文件、原厂固件、身份或校准数据。
 
 ## 目标硬件与构建基线
 

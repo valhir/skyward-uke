@@ -176,3 +176,8 @@ fastboot boot $BUILD_ROOT/native-metal-v2/boot-native-metal-v2-ram.img
   - 查找顺序（`0012`）：只读 `seedPack` → `sysCacheDir` → `seedDir` → 进程可写 `cacheDir`。
   - **为何设备生成的缓存目前可接受**：`nm_air_cache_compute_key()`（`air_cache.cpp:580`）和 `decode_cache_blob()`（`air_cache.cpp:1037-1040`）同时对 `nm_air_compiler_revision()` 做哈希与精确字符串比对，版本号（如 `-nospill2`）一变旧缓存即自动失效，不会错用过期 IR3。
 - **长期 TODO（本轮不做）**：在主机侧直接从 seed 中的系统 `metallib` 离线编译生成 `air-cache.nmpack`（参考 `UniXNU-sheng` 的 `stage-priming-ios-cache.py` 与 `stage-quartzcore-ios-cached-image.py`），消除首次设备预热依赖。
+- **`ir3_spill::compute_next_distance()` 内存调研结论（暂不打 `0014`）**：
+  - 根因：`mesa-nativemetal/src/freedreno/ir3/ir3_spill.c:287-322` 为每个基本块分配两个长度为 `definitions_count` 的稠密 `unsigned` 数组（`next_use_start` / `next_use_end`，共 `8 * block_count * definitions_count` 字节），且 `compute_block_next_distance()`（`ir3_spill.c:205,241,257-265`）每次迭代全量 `memcpy` + 线性扫描；实测 `fixed_frag_lph_cpf spec=Xghfc` 冷编译峰值 `2.20 GiB` / `>38 s`（`WebKit.GPU` 达 `1.98 GiB` / `~45 s`）。
+  - 好消息：除 `ir3_spill.c:70-71, 205, 241, 258-262, 275-276, 290-297` 外，外部仅在 `ir3_spill.c:1349` 读取一次 `next_use_start[def->name]`，**完全局限在 `ir3_spill.c` 单文件内**。
+  - 可行改造方向：改用按块 `live_in` / `live_out` 稀疏索引的 `(def, dist)` 数组或哈希表，将空间与单轮迭代复杂度从 `O(blocks * definitions_count)` 降至 `O(blocks * avg_live_defs)`（预期峰值可从 `2.2 GiB` 压至 `<50 MiB`）。
+  - **本轮未直接打 `0014` 的原因**：`ir3_spill.c` 位于锁定的上游 Mesa 仓库（`manifests/mesa_pin.json` `85fda3b36405bcaea8bffc64aa4f2651dc90770d`），不在 `NativeMetal` 补丁序列内；修改需维护独立 Mesa 补丁并重编双端 `libfreedreno_ir3.a`，存在引入回归风险，按“做不稳只交调研结论”策略留待下一波专项落地。

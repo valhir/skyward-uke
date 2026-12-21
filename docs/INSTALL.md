@@ -355,3 +355,13 @@ sudo dmesg | grep -Ei 'Muyu|GOP|GMU|HFI|Piano|WS-Metal|SMMU|fault|timeout|panic'
 | `HFI P6` 失败、传感失读、异常升温或总线错误 | 硬件交互或温控/总线异常 | **立即停止并退回原系统**，不要循环重试，也不要加热测试停机 |
 
 更多验收矩阵与回归步骤见 [RAM-CLOSEOUT.md](RAM-CLOSEOUT.md) 与 [BUILDING.md](BUILDING.md)。
+
+### 3. 从旧 `/Library/GPUBundles` 布局升级到方案 A（`/System/Library/Extensions`）
+
+持久化 `macos_data` 卷若遗留旧版 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle`，会抢先遮蔽方案 A 在 `/System/Library/Extensions/` 挂载的新 bundle（导致 `WebKit.GPU` 被沙盒拒绝 `file-map-executable` 或仍加载旧驱动）。升级至 `winW`（或任意方案 A 镜像）并确认 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 已就绪后，运行：
+
+```sh
+sudo sh tools/retire-legacy-gpubundles.sh --data-root / --sys-root /
+```
+
+脚本具备幂等与安全保护：仅当 `/System/Library/Extensions/NativeAdrenoMetalV2.bundle` 存在时才执行，拒绝符号链接，并将旧 bundle 与 `.publish` 可逆移至 `/Library/GPUBundles/.legacy-gpubundles-<UTC>/` 同时输出日志；无旧副本时直接返回 `OK`。
