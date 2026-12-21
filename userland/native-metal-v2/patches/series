@@ -11,3 +11,5 @@
 0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch
 0012-feat-air-cache-version-and-ro-first-lookup.patch
 0013-fix-air-nospill-gfx-fallback.patch
+0014-feat-a735-ab-toggles-uche-ccu-8e09.patch
+0015-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch
