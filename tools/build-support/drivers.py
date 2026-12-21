@@ -374,6 +374,17 @@ def policy_driver():
     )
 
 
+def devproxy_driver():
+    devproxy = DRIVERS / 'common/MuyuDevProxy'
+    compile_driver(
+        'MuyuDevProxy',
+        [devproxy / 'MuyuDevProxy.cpp'],
+        [devproxy, INCLUDE],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=devproxy / 'MuyuDevProxy.json',
+    )
+
+
 def gpu_driver():
     gpu = DRIVERS / 'soc/gpu'
     vendor = INPUTS / 'vendor'
@@ -703,7 +714,7 @@ def thermal_driver():
 MVP_KEXTS = (
     'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
     'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch',
-    'PianoInput', 'MuyuBacklight', 'Sm8750Policy', 'MuyuThermal', 'MuyuGpu',
+    'PianoInput', 'MuyuBacklight', 'Sm8750Policy', 'MuyuDevProxy', 'MuyuThermal', 'MuyuGpu',
     'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
     'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
     'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
@@ -741,6 +752,7 @@ def mvp_group(persistent=False, kexts=None):
         ('PianoInput', input_driver),
         ('MuyuBacklight', backlight_driver),
         ('Sm8750Policy', policy_driver),
+        ('MuyuDevProxy', devproxy_driver),
         ('MuyuThermal', thermal_driver),
         ('MuyuGpu', gpu_driver),
         ('PianoVideo', lambda: video_driver(persistent)),
