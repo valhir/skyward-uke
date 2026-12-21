@@ -32,12 +32,18 @@ typedef unsigned long      mc_size;
 #define MUYU_CORE_MAX_XML_DEPTH     16U
 #define MUYU_CORE_MAX_BOOT_ARGS     4096U
 #define MUYU_CORE_HEAD_CAP          895U
-#define MUYU_CORE_ADT_EXTRA_BYTES   4096U
+#define MUYU_CORE_ADT_EXTRA_BYTES   8192U
 
 #define MUYU_CORE_MAX_NVRAM_ADD     48U
 #define MUYU_CORE_MAX_NVRAM_DELETE  32U
 #define MUYU_CORE_MAX_KEY_LEN       128U
 #define MUYU_CORE_MAX_VAL_LEN       512U
+
+#define MUYU_CORE_MAX_DEVPROPS      64U
+#define MUYU_CORE_MAX_DEVPATH_LEN   96U
+#define MUYU_CORE_MAX_DEVPROP_KEY   32U
+#define MUYU_CORE_MAX_DEVPROP_VAL   128U
+#define MUYU_CORE_ADT_MAX_DEPTH     32U
 
 #define MUYU_CORE_MAX_BLOCKS        32U
 #define MUYU_CORE_MAX_PATCHES       32U
@@ -107,6 +113,31 @@ enum muyu_core_identity_source {
     MC_IDENTITY_NONE = 0,
     MC_IDENTITY_IDENTITY_BIN = 1,
     MC_IDENTITY_CONFIG_PLIST = 2,
+};
+
+enum muyu_core_devprop_type {
+    MC_DEVPROP_DATA = 0,
+    MC_DEVPROP_STRING = 1,
+    MC_DEVPROP_INTEGER = 2,
+    MC_DEVPROP_BOOL = 3,
+};
+
+enum muyu_core_devprop_status {
+    MC_DEVPROP_APPLIED = 0,
+    MC_DEVPROP_CREATED_NODE,
+    MC_DEVPROP_INVALID_PATH,
+    MC_DEVPROP_INVALID_KEY,
+    MC_DEVPROP_ADT_INVALID,
+    MC_DEVPROP_NO_SPACE,
+    MC_DEVPROP_DEPTH_LIMIT,
+};
+
+struct muyu_core_devprop {
+    char path[MUYU_CORE_MAX_DEVPATH_LEN];
+    char key[MUYU_CORE_MAX_DEVPROP_KEY];
+    mc_u8 data[MUYU_CORE_MAX_DEVPROP_VAL];
+    mc_u32 len;
+    mc_u8 type; // enum muyu_core_devprop_type
 };
 
 struct muyu_core_nvram_var {
@@ -204,6 +235,10 @@ struct muyu_core_config {
 
     // PlatformInfo.Generic
     struct muyu_core_platform_info platform;
+
+    // DeviceProperties.Add
+    struct muyu_core_devprop devprops[MUYU_CORE_MAX_DEVPROPS];
+    mc_u32 devprop_count;
 };
 
 struct muyu_core_kc_segment {
@@ -223,8 +258,8 @@ struct muyu_core_kc_view {
 };
 
 struct muyu_core_diag_entry {
-    mc_u8 is_patch; // 1 = patch, 0 = block
-    mc_u8 status;   // muyu_core_patch_status or muyu_core_block_status
+    mc_u8 is_patch; // 0 = block, 1 = patch, 2 = devprop
+    mc_u8 status;   // muyu_core_patch_status, block_status, or devprop_status
     mc_u32 index;
     mc_u32 replacements;
     char text[MUYU_CORE_MAX_DIAG_TEXT];
@@ -253,6 +288,10 @@ struct muyu_core_result {
     mc_u32 blocks_skipped;
     mc_u32 blocks_failed;
 
+    mc_u32 devprops_applied;
+    mc_u32 devprops_failed;
+    mc_u32 devprops_nodes_created;
+
     enum muyu_core_identity_source identity_source;
 
     struct muyu_core_diag_entry diags[MUYU_CORE_MAX_DIAG_ENTRIES];
@@ -268,10 +307,11 @@ void muyu_core_init_defaults(struct muyu_core_config *cfg);
 // Returns 1 if config.plist parsed cleanly, 0 if built-in defaults were used.
 int muyu_core_parse_plist(const mc_u8 *xml, mc_size xml_len, struct muyu_core_config *cfg);
 
-// Helper returning a static ASCII name for parse/patch/block status codes.
+// Helper returning a static ASCII name for parse/patch/block/devprop status codes.
 const char *muyu_core_parse_status_str(enum muyu_core_parse_status st);
 const char *muyu_core_patch_status_str(enum muyu_core_patch_status st);
 const char *muyu_core_block_status_str(enum muyu_core_block_status st);
+const char *muyu_core_devprop_status_str(enum muyu_core_devprop_status st);
 
 // Parses "XX.YY.ZZ" kernel version string into (major << 16)|(minor << 8)|patch.
 // Empty string writes 0 and returns 1. Invalid strings return 0.
@@ -321,6 +361,18 @@ enum muyu_core_patch_status muyu_core_apply_patch_buffer(
 // Failing or non-matching entries are skipped safely and logged into res.
 void muyu_core_apply_kernel_ops(
     struct muyu_core_kc_view *kc,
+    const struct muyu_core_config *cfg,
+    struct muyu_core_result *res);
+
+// Injects DeviceProperties.Add entries into an Apple Device Tree buffer by path
+// (e.g. "/", "/chosen", "/arm-io/dpu"). Missing intermediate/leaf nodes are
+// created under existing ancestors with a NUL-terminated "name" property.
+// Each entry is atomic: failure leaves tree and *tlen unchanged for that entry.
+// Returns 1 if all entries succeeded, 0 if one or more entries failed.
+int muyu_core_apply_device_properties(
+    mc_u8 *tree,
+    mc_size *tlen,
+    mc_size cap,
     const struct muyu_core_config *cfg,
     struct muyu_core_result *res);
 

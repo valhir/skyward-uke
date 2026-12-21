@@ -33,6 +33,7 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <MuyuConfig.h>
 #include <stdarg.h>
 #include "DpuSurvey.h"
 #include "DpuAhbVote.h"
@@ -67,9 +68,9 @@ Args gArgs;
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
-  return v;
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/dpu";
+  return MuyuConfig::get(name, fallback, opts);
 }
 
 void readArgs()

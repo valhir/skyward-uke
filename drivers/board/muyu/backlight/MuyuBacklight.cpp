@@ -15,6 +15,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
@@ -380,8 +381,10 @@ OSDefineMetaClassAndStructors(ErhaiBacklight, IOService)
 
 IOService *ErhaiBacklight::probe(IOService *provider, SInt32 *score)
 {
-  uint32_t mode = 2u;
-  PE_parse_boot_argn("erhai-backlight", &mode, sizeof(mode));
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/backlight";
+  opts.alias = "erhai-backlight";
+  const uint32_t mode = MuyuConfig::get("muyu-backlight", 2u, opts);
   if (mode == 0u || !OSDynamicCast(IOPlatformExpertDevice, provider)) {
     return nullptr;
   }
@@ -682,8 +685,10 @@ void ErhaiBacklight::runReadOnlySurvey()
 
 bool ErhaiBacklight::start(IOService *provider)
 {
-  level = 2u;
-  PE_parse_boot_argn("erhai-backlight", &level, sizeof(level));
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/backlight";
+  opts.alias = "erhai-backlight";
+  level = MuyuConfig::get("muyu-backlight", 2u, opts);
   if (level == 0u) return false;
   if (!IOService::start(provider)) return false;
 

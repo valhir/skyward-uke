@@ -17,6 +17,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <Sm8750DisplayFollow.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
@@ -52,10 +53,10 @@ Args gArgs;
 
 uint32_t bootArg(const char *name, const char *alias, uint32_t fallback)
 {
-  uint32_t v = fallback;
-  if (PE_parse_boot_argn(name, &v, sizeof(v))) return v;
-  if (alias && PE_parse_boot_argn(alias, &v, sizeof(v))) return v;
-  return fallback;
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/policy";
+  opts.alias = alias;
+  return MuyuConfig::get(name, fallback, opts);
 }
 
 void readArgs()

@@ -15,7 +15,7 @@ MuyuCore Step 1 gives Xiaomi Pad 7 Pro (`muyu`) an OpenCore-style XML `config.pl
 3. Applied summary is written to IORegistry at `/chosen/muyucore-applied` and emitted as a
    concise `DBGC` checkpoint line:
    ```text
-   DarwinBoot muyucore cfg=plist profile=Performance ba=+0/~0 nv=+0/-0 kp=0/0 kb=0/0 pi=idbin dp=0 kv=24.6.0
+   DarwinBoot muyucore cfg=plist profile=Performance ba=+0/~0 nv=+0/-0 kp=0/0 kb=0/0 dpr=0/0 pi=idbin dp=0 kv=24.6.0
    ```
    Identity values (`ECID`, `ROM`, `Serial`, `MLB`) are never printed.
 
@@ -51,6 +51,28 @@ After merging, tokens are split into `CommandLine` head (`<= 895` ASCII bytes) a
 
 All keys introduced by MuyuCore Step 1 start with `device_verified = false` until confirmed on
 real SM8635 hardware.
+
+### `DeviceProperties.Add`
+
+Injects typed properties directly into the Apple Device Tree (ADT) by node path before handing off
+to XNU. Missing intermediate or leaf nodes are created automatically under existing ancestors with
+a NUL-terminated `name` property. Each entry is atomic: invalid paths, reserved `name` keys, or
+ADT space exhaustion leave the tree untouched for that entry and record a diagnostic checkpoint.
+
+Value encoding in the ADT:
+
+- `string`: UTF-8/ASCII bytes including trailing NUL (`<= 127` bytes) — do **not** use `<string>` for numeric properties; use `<integer>` so ADT consumers decode canonical LE integers unambiguously
+- `integer`: 4-byte little-endian `uint32_t` (or 8-byte LE `uint64_t` if `> UINT32_MAX`)
+- `bool`: 4-byte little-endian `uint32_t` (`0` or `1`)
+- `data`: raw bytes (`<= 128` bytes)
+
+Reserved `/chosen` keys (`Misc.Debug.DevProxy`, `devproxy`, `muyucore-applied`) and `name` on any
+node are rejected (`invalid-key`) to prevent `DeviceProperties.Add` from bypassing `Misc.Debug`
+gates or spoofing loader metadata.
+
+| Key | Type | Default | Valid Range / Values | Target Consumer | Device Verified |
+| --- | --- | --- | --- | --- | --- |
+| `DeviceProperties.Add.<path>.<key>` | `string` / `data` / `integer` / `bool` | Empty (`{}`) | Path starts with `/`, segments `1..31` ASCII chars, depth `<= 32`; key `1..31` ASCII chars (`!= "name"`); max `64` entries total | `DarwinLoader` -> ADT -> `MuyuConfig::get` | `false` |
 
 ### `NVRAM`
 

@@ -20,7 +20,9 @@ VER_RE = re.compile(r"^(?:[0-9]{1,3})(?:\.[0-9]{1,3}){0,2}$")
 BOOT_ARG_RE = re.compile(r"^-?[A-Za-z0-9_.-]+(?:=[!#-&(-~]+)?$")
 UPPER_ALNUM_RE = re.compile(r"^[0-9A-Z]+$")
 
-TOP_KEYS = {"NVRAM", "Kernel", "Misc", "PlatformInfo"}
+TOP_KEYS = {"DeviceProperties", "NVRAM", "Kernel", "Misc", "PlatformInfo"}
+DEVPROP_KEYS = {"Add"}
+RESERVED_CHOSEN_KEYS = {"Misc.Debug.DevProxy", "devproxy", "muyucore-applied"}
 NVRAM_KEYS = {"Add", "Delete"}
 KERNEL_KEYS = {"Block", "Patch"}
 BLOCK_KEYS = {"Identifier", "Arch", "Comment", "Enabled", "MinKernel", "MaxKernel", "Strategy"}
@@ -47,6 +49,11 @@ MAX_NVRAM_KEY_LEN = 128
 MAX_NVRAM_VAL_LEN = 512
 MAX_NVRAM_ADD = 48
 MAX_NVRAM_DELETE = 32
+MAX_DEVPROPS = 64
+MAX_DEVPATH_LEN = 96
+MAX_DEVPROP_KEY_LEN = 32
+MAX_DEVPROP_VAL_LEN = 128
+MAX_ADT_DEPTH = 32
 MAX_BLOCKS = 32
 MAX_PATCHES = 32
 MAX_PROFILES = 8
@@ -101,6 +108,26 @@ def _check_unknown_keys(section: str, obj: dict, allowed: set[str], errors: list
             errors.append(f"{section}: unknown key {key!r}")
 
 
+def _check_adt_path(path: object) -> str | None:
+    if not isinstance(path, str) or not path.startswith("/"):
+        return "must be a string starting with '/'"
+    if len(path.encode("ascii", "replace")) >= MAX_DEVPATH_LEN:
+        return f"exceeds {MAX_DEVPATH_LEN - 1} bytes"
+    try:
+        path.encode("ascii")
+    except UnicodeEncodeError:
+        return "must be ASCII"
+    if path == "/":
+        return None
+    parts = path[1:].split("/")
+    if len(parts) > MAX_ADT_DEPTH:
+        return f"exceeds max ADT depth {MAX_ADT_DEPTH}"
+    for seg in parts:
+        if not seg or len(seg) >= MAX_DEVPROP_KEY_LEN:
+            return f"invalid path segment {seg!r} (expected 1..{MAX_DEVPROP_KEY_LEN - 1} chars)"
+    return None
+
+
 def validate_data(data: object) -> list[str]:
     """Validate parsed config.plist object and return a list of error strings."""
     errors: list[str] = []
@@ -108,6 +135,49 @@ def validate_data(data: object) -> list[str]:
         return [f"root: expected dict, got {type(data).__name__}"]
 
     _check_unknown_keys("root", data, TOP_KEYS, errors)
+
+    # DeviceProperties
+    devprops = data.get("DeviceProperties")
+    if devprops is not None:
+        if not isinstance(devprops, dict):
+            errors.append("DeviceProperties: expected dict")
+        else:
+            _check_unknown_keys("DeviceProperties", devprops, DEVPROP_KEYS, errors)
+            dp_add = devprops.get("Add")
+            if dp_add is not None:
+                if not isinstance(dp_add, dict):
+                    errors.append("DeviceProperties.Add: expected dict")
+                else:
+                    dp_count = 0
+                    for path, entries in dp_add.items():
+                        perr = _check_adt_path(path)
+                        if perr is not None:
+                            errors.append(f"DeviceProperties.Add.{path!r}: {perr}")
+                            continue
+                        if not isinstance(entries, dict):
+                            errors.append(f"DeviceProperties.Add.{path}: expected dict")
+                            continue
+                        for k, v in entries.items():
+                            dp_count += 1
+                            if not isinstance(k, str) or not k or len(k) >= MAX_DEVPROP_KEY_LEN or k == "name":
+                                errors.append(f"DeviceProperties.Add.{path}: invalid property key {k!r}")
+                            elif path == "/chosen" and k in RESERVED_CHOSEN_KEYS:
+                                errors.append(f"DeviceProperties.Add.{path}: reserved property key {k!r}")
+                            else:
+                                try:
+                                    k.encode("ascii")
+                                except UnicodeEncodeError:
+                                    errors.append(f"DeviceProperties.Add.{path}.{k}: key must be ASCII")
+                            if not isinstance(v, (str, bytes, bool)) and not _is_int(v):
+                                errors.append(f"DeviceProperties.Add.{path}.{k}: unsupported type {type(v).__name__}")
+                            elif isinstance(v, str) and len(v.encode("utf-8")) >= MAX_DEVPROP_VAL_LEN:
+                                errors.append(f"DeviceProperties.Add.{path}.{k}: string exceeds {MAX_DEVPROP_VAL_LEN - 1} bytes")
+                            elif isinstance(v, bytes) and len(v) > MAX_DEVPROP_VAL_LEN:
+                                errors.append(f"DeviceProperties.Add.{path}.{k}: data exceeds {MAX_DEVPROP_VAL_LEN} bytes")
+                            elif _is_int(v) and not (0 <= v <= UINT64_MAX):
+                                errors.append(f"DeviceProperties.Add.{path}.{k}: integer out of range (0..UINT64_MAX)")
+                    if dp_count > MAX_DEVPROPS:
+                        errors.append(f"DeviceProperties.Add: exceeds maximum {MAX_DEVPROPS} properties ({dp_count})")
 
     # NVRAM
     nvram = data.get("NVRAM")
@@ -497,8 +567,45 @@ def self_test() -> int:
     assert any("Misc.Profiles: exceeds maximum" in e for e in ce), ce
     assert any("ECID" in e for e in ce), ce
 
-    # 9. Valid custom config with PlatformInfo, DevProxy, Kernel.Block/Patch passes.
+    # 9. DeviceProperties validation.
+    bad_dp = {
+        "DeviceProperties": {
+            "Add": {
+                "arm-io/dpu": {"piano-dpu-flip": 4},
+                "/arm-io//dpu": {"x": 1},
+                "/arm-io/dpu": {
+                    "name": "forbidden",
+                    "k" * 32: 1,
+                    "big": b"\x00" * (MAX_DEVPROP_VAL_LEN + 1),
+                    "neg": -1,
+                },
+                "/chosen": {
+                    "Misc.Debug.DevProxy": True,
+                    "devproxy": 1,
+                    "muyucore-applied": "spoof",
+                },
+            }
+        }
+    }
+    dpe = validate_data(bad_dp)
+    assert any("starting with '/'" in e for e in dpe), dpe
+    assert any("invalid path segment" in e for e in dpe), dpe
+    assert any("invalid property key 'name'" in e for e in dpe), dpe
+    assert any("invalid property key 'kkk" in e for e in dpe), dpe
+    assert any("data exceeds" in e for e in dpe), dpe
+    assert any("0..UINT64_MAX" in e for e in dpe), dpe
+    assert any("reserved property key 'Misc.Debug.DevProxy'" in e for e in dpe), dpe
+    assert any("reserved property key 'devproxy'" in e for e in dpe), dpe
+    assert any("reserved property key 'muyucore-applied'" in e for e in dpe), dpe
+
+    # 10. Valid custom config with DeviceProperties, PlatformInfo, DevProxy, Kernel.Block/Patch passes.
     good = {
+        "DeviceProperties": {
+            "Add": {
+                "/arm-io/dpu": {"piano-dpu-flip": 4, "piano-dpu-ubwc": 2},
+                "/chosen": {"muyu-config-tag": "test"},
+            }
+        },
         "NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "-v sheng-smp=1"}}, "Delete": {APPLE_COMMON_GUID: ["foo"]}},
         "Kernel": {
             "Block": [{"Identifier": "com.example.Kext", "Enabled": True, "Strategy": "Disable", "Arch": "arm64e"}],

@@ -95,6 +95,29 @@ static mc_u64 mc_le64(const mc_u8 *p)
     return (mc_u64)mc_le32(p) | ((mc_u64)mc_le32(p + 4) << 32);
 }
 
+static void mc_put_le32(mc_u8 *p, mc_u32 v)
+{
+    p[0] = (mc_u8)(v & 0xFFU);
+    p[1] = (mc_u8)((v >> 8) & 0xFFU);
+    p[2] = (mc_u8)((v >> 16) & 0xFFU);
+    p[3] = (mc_u8)((v >> 24) & 0xFFU);
+}
+
+static int mc_align4(mc_size n, mc_size *out)
+{
+    if (n > ((~(mc_size)0) - 3U)) return 0;
+    *out = (n + 3U) & ~(mc_size)3U;
+    return 1;
+}
+
+static int mc_has_nul(const mc_u8 *buf, mc_size n)
+{
+    for (mc_size i = 0; i < n; ++i) {
+        if (buf[i] == 0) return 1;
+    }
+    return 0;
+}
+
 static int mc_is_space(char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -199,6 +222,20 @@ const char *muyu_core_block_status_str(enum muyu_core_block_status st)
     case MC_BLOCK_ID_NOT_FOUND:     return "id-not-found";
     case MC_BLOCK_NO_PERSONALITIES: return "no-personalities";
     default:                        return "unknown";
+    }
+}
+
+const char *muyu_core_devprop_status_str(enum muyu_core_devprop_status st)
+{
+    switch (st) {
+    case MC_DEVPROP_APPLIED:      return "applied";
+    case MC_DEVPROP_CREATED_NODE: return "created-node";
+    case MC_DEVPROP_INVALID_PATH: return "invalid-path";
+    case MC_DEVPROP_INVALID_KEY:  return "invalid-key";
+    case MC_DEVPROP_ADT_INVALID:  return "adt-invalid";
+    case MC_DEVPROP_NO_SPACE:     return "no-space";
+    case MC_DEVPROP_DEPTH_LIMIT:  return "depth-limit";
+    default:                      return "unknown";
     }
 }
 
@@ -888,6 +925,89 @@ static int mc_parse_nvram_del_guid(struct mc_xml *x, const char *guid, struct mu
     }
 }
 
+static int mc_parse_devprops_path(struct mc_xml *x, const char *path, struct muyu_core_config *cfg)
+{
+    struct mc_tag dt;
+    int empty = 0;
+    if (!mc_xml_read_tag(x, &dt) || dt.is_close || !mc_xml_expect_dict_open(&dt, x, &empty)) return 0;
+    if (empty) return 1;
+    for (;;) {
+        char key[MUYU_CORE_MAX_DEVPROP_KEY];
+        int done = 0;
+        if (!mc_xml_next_dict_key(x, key, sizeof(key), &done)) return 0;
+        if (done) return 1;
+        struct mc_tag vt;
+        if (!mc_xml_read_tag(x, &vt) || vt.is_close) { mc_xml_fail(x, MC_ERR_XML_SYNTAX); return 0; }
+        if (cfg->devprop_count >= MUYU_CORE_MAX_DEVPROPS) {
+            mc_xml_fail(x, MC_ERR_OVERFLOW);
+            return 0;
+        }
+        struct muyu_core_devprop *dp = &cfg->devprops[cfg->devprop_count];
+        mc_zero(dp, sizeof(*dp));
+        mc_strcopy(dp->path, sizeof(dp->path), path);
+        mc_strcopy(dp->key, sizeof(dp->key), key);
+        if (mc_streq(vt.name, "string")) {
+            if (!mc_xml_read_string_val(x, &vt, (char *)dp->data, sizeof(dp->data))) return 0;
+            dp->len = (mc_u32)mc_strlen((const char *)dp->data) + 1U;
+            dp->type = (mc_u8)MC_DEVPROP_STRING;
+            cfg->devprop_count++;
+        } else if (mc_streq(vt.name, "data")) {
+            if (!mc_xml_read_data_val(x, &vt, dp->data, sizeof(dp->data), &dp->len)) return 0;
+            dp->type = (mc_u8)MC_DEVPROP_DATA;
+            cfg->devprop_count++;
+        } else if (mc_streq(vt.name, "integer")) {
+            mc_u64 v = 0;
+            if (!mc_xml_read_u64_val(x, &vt, &v)) return 0;
+            mc_size enc_len = (v > 0xFFFFFFFFULL) ? 8U : 4U;
+            for (mc_size i = 0; i < enc_len; ++i) dp->data[i] = (mc_u8)((v >> (i * 8)) & 0xFFU);
+            dp->len = (mc_u32)enc_len;
+            dp->type = (mc_u8)MC_DEVPROP_INTEGER;
+            cfg->devprop_count++;
+        } else if (mc_streq(vt.name, "true") || mc_streq(vt.name, "false")) {
+            mc_u8 b = 0;
+            if (!mc_xml_read_bool_val(x, &vt, &b)) return 0;
+            mc_put_le32(dp->data, b ? 1U : 0U);
+            dp->len = 4U;
+            dp->type = (mc_u8)MC_DEVPROP_BOOL;
+            cfg->devprop_count++;
+        } else {
+            mc_xml_fail(x, MC_ERR_BAD_TYPE);
+            return 0;
+        }
+    }
+}
+
+static int mc_parse_device_properties(struct mc_xml *x, struct muyu_core_config *cfg)
+{
+    struct mc_tag dt;
+    int empty = 0;
+    if (!mc_xml_read_tag(x, &dt) || dt.is_close || !mc_xml_expect_dict_open(&dt, x, &empty)) return 0;
+    if (empty) return 1;
+    for (;;) {
+        char key[32];
+        int done = 0;
+        if (!mc_xml_next_dict_key(x, key, sizeof(key), &done)) return 0;
+        if (done) return 1;
+        if (mc_streq(key, "Add")) {
+            struct mc_tag adt;
+            int aempty = 0;
+            if (!mc_xml_read_tag(x, &adt) || adt.is_close || !mc_xml_expect_dict_open(&adt, x, &aempty)) return 0;
+            if (!aempty) {
+                for (;;) {
+                    char path[MUYU_CORE_MAX_DEVPATH_LEN];
+                    int pdone = 0;
+                    if (!mc_xml_next_dict_key(x, path, sizeof(path), &pdone)) return 0;
+                    if (pdone) break;
+                    if (!mc_parse_devprops_path(x, path, cfg)) return 0;
+                }
+            }
+        } else {
+            struct mc_tag vt;
+            if (!mc_xml_read_tag(x, &vt) || vt.is_close || !mc_xml_skip_value(x, &vt, 3)) return 0;
+        }
+    }
+}
+
 static int mc_parse_nvram(struct mc_xml *x, struct muyu_core_config *cfg)
 {
     struct mc_tag dt;
@@ -1316,6 +1436,8 @@ int muyu_core_parse_plist(const mc_u8 *xml, mc_size xml_len, struct muyu_core_co
             if (done) break;
             if (mc_streq(section, "NVRAM")) {
                 if (!mc_parse_nvram(&x, cfg)) goto fail;
+            } else if (mc_streq(section, "DeviceProperties")) {
+                if (!mc_parse_device_properties(&x, cfg)) goto fail;
             } else if (mc_streq(section, "Kernel")) {
                 if (!mc_parse_kernel(&x, cfg)) goto fail;
             } else if (mc_streq(section, "Misc")) {
@@ -2171,6 +2293,396 @@ void muyu_core_apply_kernel_ops(
     }
 }
 
+// ---- DeviceProperties.Add ADT injection ------------------------------------
+
+struct mc_adt_node {
+    mc_size node_off;
+    mc_size props_end;
+    mc_size subtree_end;
+    mc_u32 props_count;
+    mc_u32 child_count;
+};
+
+static int mc_adt_parse_node(
+    const mc_u8 *tree,
+    mc_size tlen,
+    mc_size node_off,
+    mc_u32 depth,
+    struct mc_adt_node *info_out,
+    const mc_u8 **name_out,
+    mc_u32 *name_len_out)
+{
+    if (depth > MUYU_CORE_ADT_MAX_DEPTH || node_off > tlen || tlen - node_off < 8U) {
+        return 0;
+    }
+    mc_u32 props = mc_le32(tree + node_off);
+    mc_u32 children = mc_le32(tree + node_off + 4U);
+    mc_size pos = node_off + 8U;
+    if (props > (tlen - pos) / 36U) return 0;
+    const mc_u8 *name = NULL;
+    mc_u32 name_len = 0;
+    for (mc_u32 i = 0; i < props; ++i) {
+        if (tlen - pos < 36U || !mc_has_nul(tree + pos, 32U)) return 0;
+        const char *pname = (const char *)(tree + pos);
+        mc_u32 vlen = mc_le32(tree + pos + 32U);
+        pos += 36U;
+        mc_size padded = 0;
+        if (vlen > tlen - pos || !mc_align4((mc_size)vlen, &padded) || padded > tlen - pos) {
+            return 0;
+        }
+        if (mc_streq(pname, "name")) {
+            if (name != NULL) return 0;
+            name = tree + pos;
+            name_len = vlen;
+        }
+        pos += padded;
+    }
+    if (info_out) {
+        info_out->node_off = node_off;
+        info_out->props_end = pos;
+        info_out->subtree_end = pos;
+        info_out->props_count = props;
+        info_out->child_count = children;
+    }
+    if (name_out) *name_out = name;
+    if (name_len_out) *name_len_out = name_len;
+    return 1;
+}
+
+static int mc_adt_skip_subtree(
+    const mc_u8 *tree,
+    mc_size tlen,
+    mc_size *pos,
+    mc_u32 depth)
+{
+    if (depth > MUYU_CORE_ADT_MAX_DEPTH) return 0;
+    struct mc_adt_node n;
+    if (!mc_adt_parse_node(tree, tlen, *pos, depth, &n, NULL, NULL)) return 0;
+    *pos = n.props_end;
+    if (n.child_count > (tlen - *pos) / 8U) return 0;
+    for (mc_u32 i = 0; i < n.child_count; ++i) {
+        if (!mc_adt_skip_subtree(tree, tlen, pos, depth + 1U)) return 0;
+    }
+    return 1;
+}
+
+static int mc_adt_name_eq(const mc_u8 *prop_val, mc_u32 prop_len, const char *seg, mc_size seg_len)
+{
+    if (!prop_val || prop_len == 0) return 0;
+    mc_u32 actual = prop_len;
+    while (actual > 0 && prop_val[actual - 1U] == 0) actual--;
+    return actual == seg_len && mc_memeq(prop_val, seg, seg_len);
+}
+
+static int mc_adt_find_direct_child(
+    const mc_u8 *tree,
+    mc_size tlen,
+    const struct mc_adt_node *parent,
+    mc_u32 parent_depth,
+    const char *seg,
+    mc_size seg_len,
+    struct mc_adt_node *child_out,
+    mc_size *parent_end_out)
+{
+    mc_size pos = parent->props_end;
+    if (parent->child_count > (tlen - pos) / 8U) return -1;
+    int found = 0;
+    for (mc_u32 i = 0; i < parent->child_count; ++i) {
+        mc_size c_off = pos;
+        struct mc_adt_node cn;
+        const mc_u8 *cname = NULL;
+        mc_u32 cname_len = 0;
+        if (!mc_adt_parse_node(tree, tlen, c_off, parent_depth + 1U, &cn, &cname, &cname_len)) {
+            return -1;
+        }
+        mc_size end_pos = c_off;
+        if (!mc_adt_skip_subtree(tree, tlen, &end_pos, parent_depth + 1U)) {
+            return -1;
+        }
+        cn.subtree_end = end_pos;
+        if (!found && mc_adt_name_eq(cname, cname_len, seg, seg_len)) {
+            if (child_out) *child_out = cn;
+            found = 1;
+        }
+        pos = end_pos;
+    }
+    if (parent_end_out) *parent_end_out = pos;
+    return found;
+}
+
+static int mc_adt_append_child(
+    mc_u8 *tree,
+    mc_size *tlen,
+    mc_size cap,
+    const struct mc_adt_node *parent,
+    mc_size parent_end,
+    const char *seg,
+    mc_size seg_len,
+    struct mc_adt_node *new_out)
+{
+    if (seg_len == 0 || seg_len >= MUYU_CORE_MAX_DEVPROP_KEY) return 0;
+    mc_size name_vlen = seg_len + 1U;
+    mc_size name_pad = 0;
+    if (!mc_align4(name_vlen, &name_pad)) return 0;
+    mc_size node_bytes = 8U + 36U + name_pad;
+    if (node_bytes > cap - *tlen) return 0;
+    mc_copy(tree + parent_end + node_bytes, tree + parent_end, *tlen - parent_end);
+    mc_zero(tree + parent_end, node_bytes);
+    mc_put_le32(tree + parent_end, 1U); // prop_count = 1 ("name")
+    mc_put_le32(tree + parent_end + 4U, 0U); // child_count = 0
+    tree[parent_end + 8U + 0] = 'n';
+    tree[parent_end + 8U + 1] = 'a';
+    tree[parent_end + 8U + 2] = 'm';
+    tree[parent_end + 8U + 3] = 'e';
+    mc_put_le32(tree + parent_end + 8U + 32U, (mc_u32)name_vlen);
+    mc_copy(tree + parent_end + 8U + 36U, seg, seg_len);
+    mc_put_le32(tree + parent->node_off + 4U, parent->child_count + 1U);
+    *tlen += node_bytes;
+    if (new_out) {
+        new_out->node_off = parent_end;
+        new_out->props_end = parent_end + node_bytes;
+        new_out->subtree_end = parent_end + node_bytes;
+        new_out->props_count = 1U;
+        new_out->child_count = 0U;
+    }
+    return 1;
+}
+
+static int mc_adt_validate_path(const char *path)
+{
+    if (!path || path[0] != '/') return 0;
+    if (path[1] == '\0') return 1; // root "/"
+    const char *p = path + 1;
+    mc_u32 depth = 0;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        mc_size slen = (mc_size)(p - seg);
+        if (slen == 0 || slen >= MUYU_CORE_MAX_DEVPROP_KEY) return 0;
+        depth++;
+        if (depth > MUYU_CORE_ADT_MAX_DEPTH) return 0;
+        if (*p == '/') {
+            p++;
+            if (*p == '\0') return 0; // disallow trailing slash
+        }
+    }
+    return 1;
+}
+
+static int mc_adt_set_node_prop(
+    mc_u8 *tree,
+    mc_size *tlen,
+    mc_size cap,
+    const struct mc_adt_node *node,
+    const char *key,
+    const mc_u8 *val,
+    mc_size vlen)
+{
+    mc_size klen = mc_strlen(key);
+    if (klen == 0 || klen >= MUYU_CORE_MAX_DEVPROP_KEY) return 0;
+    mc_size new_pad = 0;
+    if (vlen > 0xFFFFFFFFULL || !mc_align4(vlen, &new_pad) || cap < 36U || new_pad > cap - 36U) {
+        return 0;
+    }
+    mc_size new_span = 36U + new_pad;
+    mc_size pos = node->node_off + 8U;
+    int found = 0;
+    mc_size prop_off = 0, old_span = 0;
+    for (mc_u32 i = 0; i < node->props_count; ++i) {
+        const char *pname = (const char *)(tree + pos);
+        mc_u32 ovlen = mc_le32(tree + pos + 32U);
+        mc_size opad = 0;
+        if (!mc_align4((mc_size)ovlen, &opad)) return 0;
+        if (mc_streq(pname, key)) {
+            found = 1;
+            prop_off = pos;
+            old_span = 36U + opad;
+            break;
+        }
+        pos += 36U + opad;
+    }
+    mc_size insert_at = found ? prop_off : node->props_end;
+    if (new_span > old_span && (new_span - old_span) > (cap - *tlen)) {
+        return 0;
+    }
+    if (new_span != old_span) {
+        mc_copy(tree + insert_at + new_span, tree + insert_at + old_span, *tlen - (insert_at + old_span));
+    }
+    mc_zero(tree + insert_at, new_span);
+    mc_copy(tree + insert_at, key, klen);
+    mc_put_le32(tree + insert_at + 32U, (mc_u32)vlen);
+    if (vlen > 0 && val) mc_copy(tree + insert_at + 36U, val, vlen);
+    if (!found) {
+        mc_put_le32(tree + node->node_off, node->props_count + 1U);
+    }
+    *tlen = *tlen - old_span + new_span;
+    return 1;
+}
+
+static enum muyu_core_devprop_status mc_apply_single_devprop(
+    mc_u8 *tree,
+    mc_size *tlen,
+    mc_size cap,
+    const struct muyu_core_devprop *dp,
+    mc_u32 *created_nodes_out)
+{
+    if (created_nodes_out) *created_nodes_out = 0;
+    if (!mc_adt_validate_path(dp->path)) return MC_DEVPROP_INVALID_PATH;
+    mc_size klen = mc_strlen(dp->key);
+    if (klen == 0 || klen >= MUYU_CORE_MAX_DEVPROP_KEY || mc_streq(dp->key, "name")) {
+        return MC_DEVPROP_INVALID_KEY;
+    }
+    if (mc_streq(dp->path, "/chosen") &&
+        (mc_streq(dp->key, "Misc.Debug.DevProxy") ||
+         mc_streq(dp->key, "devproxy") ||
+         mc_streq(dp->key, "muyucore-applied"))) {
+        return MC_DEVPROP_INVALID_KEY;
+    }
+    if (dp->len > MUYU_CORE_MAX_DEVPROP_VAL) return MC_DEVPROP_ADT_INVALID;
+    if (*tlen < 8U || *tlen > cap) return MC_DEVPROP_ADT_INVALID;
+
+    // Validate full ADT before mutating anything so errors stay atomic.
+    mc_size check_pos = 0;
+    if (!mc_adt_skip_subtree(tree, *tlen, &check_pos, 0U) || check_pos != *tlen) {
+        return MC_DEVPROP_ADT_INVALID;
+    }
+
+    struct mc_adt_node cur;
+    if (!mc_adt_parse_node(tree, *tlen, 0U, 0U, &cur, NULL, NULL)) {
+        return MC_DEVPROP_ADT_INVALID;
+    }
+
+    // Walk segments, computing space needed for any missing nodes up front.
+    mc_u32 depth = 0;
+    mc_u32 missing_nodes = 0;
+    mc_size extra_node_bytes = 0;
+    const char *p = dp->path + 1;
+    int still_matching = 1;
+    struct mc_adt_node last_existing = cur;
+    mc_u32 last_existing_depth = 0;
+    const char *missing_tail = NULL;
+    while (*p) {
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        mc_size slen = (mc_size)(p - seg);
+        if (depth + 1U > MUYU_CORE_ADT_MAX_DEPTH) return MC_DEVPROP_DEPTH_LIMIT;
+        if (still_matching) {
+            struct mc_adt_node child;
+            mc_size pend = 0;
+            int found = mc_adt_find_direct_child(tree, *tlen, &cur, depth, seg, slen, &child, &pend);
+            if (found < 0) return MC_DEVPROP_ADT_INVALID;
+            if (found > 0) {
+                cur = child;
+                last_existing = child;
+                last_existing_depth = depth + 1U;
+            } else {
+                still_matching = 0;
+                missing_tail = seg;
+            }
+        }
+        if (!still_matching) {
+            mc_size npad = 0;
+            if (!mc_align4(slen + 1U, &npad)) return MC_DEVPROP_NO_SPACE;
+            mc_size need = 8U + 36U + npad;
+            if (need > cap - *tlen || extra_node_bytes > (cap - *tlen) - need) {
+                return MC_DEVPROP_NO_SPACE;
+            }
+            extra_node_bytes += need;
+            missing_nodes++;
+        }
+        depth++;
+        if (*p == '/') p++;
+    }
+
+    // Pre-check space for the property itself (if inserting or growing).
+    mc_size prop_pad = 0;
+    if (!mc_align4((mc_size)dp->len, &prop_pad)) return MC_DEVPROP_NO_SPACE;
+    mc_size prop_need = 36U + prop_pad;
+    if (missing_nodes > 0) {
+        if (prop_need > (cap - *tlen) - extra_node_bytes) return MC_DEVPROP_NO_SPACE;
+    } else {
+        mc_size pos = cur.node_off + 8U;
+        mc_size old_span = 0;
+        for (mc_u32 i = 0; i < cur.props_count; ++i) {
+            const char *pname = (const char *)(tree + pos);
+            mc_u32 ovlen = mc_le32(tree + pos + 32U);
+            mc_size opad = 0;
+            if (!mc_align4((mc_size)ovlen, &opad)) return MC_DEVPROP_ADT_INVALID;
+            if (mc_streq(pname, dp->key)) {
+                old_span = 36U + opad;
+                break;
+            }
+            pos += 36U + opad;
+        }
+        if (prop_need > old_span && (prop_need - old_span) > (cap - *tlen)) {
+            return MC_DEVPROP_NO_SPACE;
+        }
+    }
+
+    // Now mutations are guaranteed to fit within cap.
+    mc_u32 created = 0;
+    if (missing_nodes > 0 && missing_tail) {
+        cur = last_existing;
+        mc_u32 cdepth = last_existing_depth;
+        p = missing_tail;
+        while (*p) {
+            const char *seg = p;
+            while (*p && *p != '/') p++;
+            mc_size slen = (mc_size)(p - seg);
+            mc_size pend = 0;
+            if (mc_adt_find_direct_child(tree, *tlen, &cur, cdepth, seg, slen, NULL, &pend) < 0) {
+                return MC_DEVPROP_ADT_INVALID;
+            }
+            struct mc_adt_node next;
+            if (!mc_adt_append_child(tree, tlen, cap, &cur, pend, seg, slen, &next)) {
+                return MC_DEVPROP_NO_SPACE;
+            }
+            cur = next;
+            cdepth++;
+            created++;
+            if (*p == '/') p++;
+        }
+    }
+
+    if (!mc_adt_set_node_prop(tree, tlen, cap, &cur, dp->key, dp->data, dp->len)) {
+        return MC_DEVPROP_NO_SPACE;
+    }
+    if (created_nodes_out) *created_nodes_out = created;
+    return created > 0 ? MC_DEVPROP_CREATED_NODE : MC_DEVPROP_APPLIED;
+}
+
+int muyu_core_apply_device_properties(
+    mc_u8 *tree,
+    mc_size *tlen,
+    mc_size cap,
+    const struct muyu_core_config *cfg,
+    struct muyu_core_result *res)
+{
+    if (!tree || !tlen || !cfg) return 0;
+    int all_ok = 1;
+    for (mc_u32 i = 0; i < cfg->devprop_count && i < MUYU_CORE_MAX_DEVPROPS; ++i) {
+        const struct muyu_core_devprop *dp = &cfg->devprops[i];
+        mc_u32 created = 0;
+        enum muyu_core_devprop_status st = mc_apply_single_devprop(tree, tlen, cap, dp, &created);
+        if (st == MC_DEVPROP_APPLIED || st == MC_DEVPROP_CREATED_NODE) {
+            if (res) {
+                res->devprops_applied++;
+                res->devprops_nodes_created += created;
+                if (st == MC_DEVPROP_CREATED_NODE) {
+                    mc_add_diag(res, 2U, (mc_u8)st, i, created, dp->key);
+                }
+            }
+        } else {
+            all_ok = 0;
+            if (res) {
+                res->devprops_failed++;
+                mc_add_diag(res, 2U, (mc_u8)st, i, 0U, dp->key[0] ? dp->key : dp->path);
+            }
+        }
+    }
+    return all_ok;
+}
+
 // ---- Applied summary formatting (/chosen/muyucore-applied & DBGC) ----------
 
 static const char *mc_identity_src_str(enum muyu_core_identity_source s)
@@ -2218,6 +2730,10 @@ mc_size muyu_core_format_applied(
     p = mc_append_u32(p, end, res->blocks_applied);
     p = mc_append_str(p, end, "/");
     p = mc_append_u32(p, end, res->blocks_applied + res->blocks_failed);
+    p = mc_append_str(p, end, " dpr=");
+    p = mc_append_u32(p, end, res->devprops_applied);
+    p = mc_append_str(p, end, "/");
+    p = mc_append_u32(p, end, res->devprops_applied + res->devprops_failed);
     p = mc_append_str(p, end, " pi=");
     p = mc_append_str(p, end, mc_identity_src_str(res->identity_source));
     p = mc_append_str(p, end, " dp=");

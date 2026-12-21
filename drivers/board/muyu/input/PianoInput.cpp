@@ -25,6 +25,7 @@
 #include <IOKit/hidevent/IOHIDEventService.h>
 #pragma clang diagnostic pop
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <Sm8750DisplayFollow.h>
 #include <Sm8750PowerContract.h>
 #include <kern/clock.h>
@@ -59,9 +60,9 @@ sm8750display::Follow gDisplay;
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
-  uint32_t v = fallback;
-  if (!PE_parse_boot_argn(name, &v, sizeof(v))) v = fallback;
-  return v;
+  MuyuConfig::Options opts;
+  opts.adtPath = "/arm-io/input";
+  return MuyuConfig::get(name, fallback, opts);
 }
 
 void readArgs()
