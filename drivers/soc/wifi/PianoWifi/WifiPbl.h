@@ -38,6 +38,40 @@ struct ChipReset {
   bool linkLost = false;   // the global reset's last read was all ones: the link went down under it
 };
 
+// Software reset tail shared by power-up (chipPowerOnReset) and opt-in L2 suspend quiesce (chipQuiesce).
+// Mechanism reference: erhai-full commit 46a19dd (clean-room). Clears BHIe vector words, records Q6 cookie,
+// clears warm-boot entry, drains reset cause, pulses SoC global reset (10 ms each way), and asserts MHICTRL reset.
+template <class Delay>
+inline void chipSwReset(const ChipIo &io, Delay delayMs, ChipReset &r)
+{
+  auto rd = [&](uint32_t a) { return io.read(io.ctx, a); };
+  auto wr = [&](uint32_t a, uint32_t v) { io.write(io.ctx, a, v); };
+  wr(kChipTxVecDb, 0);
+  wr(kChipTxVecStatus, 0);
+  wr(kChipRxVecDb, 0);
+  wr(kChipRxVecStatus, 0);
+  r.cookie = rd(kChipQ6Cookie);
+  r.warm = rd(kChipWlaonWarmSwEntry);
+  delayMs(kChipSocResetMs);
+  wr(kChipWlaonWarmSwEntry, 0);   // keeps the Q6 off the warm-boot path
+  delayMs(kChipSocResetMs);
+  r.warmAfter = rd(kChipWlaonWarmSwEntry);
+  r.cause = rd(kChipWlaonResetCause);   // clears on read
+  r.globalBefore = rd(kChipSocGlobalReset);
+  wr(kChipSocGlobalReset, r.globalBefore | kChipSocGlobalResetBit);
+  (void)rd(kChipSocGlobalReset);
+  delayMs(kChipSocResetMs);
+  wr(kChipSocGlobalReset, r.globalBefore & ~kChipSocGlobalResetBit);
+  (void)rd(kChipSocGlobalReset);
+  delayMs(kChipSocResetMs);
+  r.globalAfter = rd(kChipSocGlobalReset);
+  r.linkLost = r.globalAfter == 0xffffffffu;
+  r.mhiStatusBefore = rd(kMhiStatus);
+  wr(kMhiCtrl, kMhiCtrlReset);   // clears a SYSERR the global reset may leave
+  delayMs(kChipSocResetMs);
+  r.mhiStatusAfter = rd(kMhiStatus);
+}
+
 // io reaches chip addresses (BAR0 directly below 0x80000, the rest through the window register); delayMs sleeps. bhiOff is the BHI
 // block's offset (for the execution environment read at the end).
 template <class Delay>
@@ -63,30 +97,7 @@ inline void chipPowerOnReset(const ChipIo &io, Delay delayMs, uint32_t bhiOff, C
   r.qfpromBefore = rd(kChipQfpromPwrCtrl);
   wr(kChipQfpromPwrCtrl, r.qfpromBefore & ~kChipQfpromVdd4Blow);
   r.qfprom = rd(kChipQfpromPwrCtrl);
-  wr(kChipTxVecDb, 0);
-  wr(kChipTxVecStatus, 0);
-  wr(kChipRxVecDb, 0);
-  wr(kChipRxVecStatus, 0);
-  r.cookie = rd(kChipQ6Cookie);
-  r.warm = rd(kChipWlaonWarmSwEntry);
-  delayMs(kChipSocResetMs);
-  wr(kChipWlaonWarmSwEntry, 0);   // keeps the Q6 off the warm-boot path
-  delayMs(kChipSocResetMs);
-  r.warmAfter = rd(kChipWlaonWarmSwEntry);
-  r.cause = rd(kChipWlaonResetCause);   // clears on read
-  r.globalBefore = rd(kChipSocGlobalReset);
-  wr(kChipSocGlobalReset, r.globalBefore | kChipSocGlobalResetBit);
-  (void)rd(kChipSocGlobalReset);
-  delayMs(kChipSocResetMs);
-  wr(kChipSocGlobalReset, r.globalBefore & ~kChipSocGlobalResetBit);
-  (void)rd(kChipSocGlobalReset);
-  delayMs(kChipSocResetMs);
-  r.globalAfter = rd(kChipSocGlobalReset);
-  r.linkLost = r.globalAfter == 0xffffffffu;
-  r.mhiStatusBefore = rd(kMhiStatus);
-  wr(kMhiCtrl, kMhiCtrlReset);   // clears a SYSERR the global reset may leave
-  delayMs(kChipSocResetMs);
-  r.mhiStatusAfter = rd(kMhiStatus);
+  chipSwReset(io, delayMs, r);
   r.ee = bhiOff ? rd(bhiOff + kBhiExecEnv) : 0;
 }
 

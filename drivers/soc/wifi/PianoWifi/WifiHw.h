@@ -200,6 +200,23 @@ constexpr uint32_t kAtuTypeMem = 0, kAtuTypeCfg0 = 4;
 // the divider field of 3, as mainline's and PAGANI's tables encode it); the pipe mux takes 0 = the PHY's pipe clock, 2 = TCXO.
 constexpr uint32_t kAuxCfgTcxo = 0, kRchngCfg100MHz = (6u << 8) | 5u, kRcgUpdate = 1u << 0;
 constexpr uint32_t kPipeMuxPhy = 0, kPipeMuxTcxo = 2, kTcsrClkRefEnable = 1u << 0;
+// PCIe0 L2 suspend / PME_Turn_Off constants (clean-room port of mechanism from erhai-full commit 46a19dd;
+// PCIe Base Spec r6.0/r7.0 5.3.3.2.1; opt-in behind piano-wifi-l2-sleep=1, default 0).
+// Verified against muyu-stock-abl.dtb:
+//   - pcie0 "elbi" window = 0x60000f20 + 0xa8 (inside kDbi 0x60000000 + 0x1000).
+//   - PARF LTSSM = +0x1b0 (qcom,parf-debug-reg[0]), DBI PORT_DEBUG1 = +0x72c (bit 4 link up).
+// UNVERIFIED on SM8635 (not in muyu-stock-abl.dtb or existing PianoWifi):
+//   - ELBI SYS_CTRL register offset (+0x04 from elbi base -> DBI +0xf24) and PME_Turn_Off bit (bit 4).
+// Keep kPmeTurnOffVerifiedSm8635 = false so the PME_Turn_Off write is fail-safe skipped (read-only) until
+// verified against live SM8635 hardware or stock pci-msm-drv.ko.
+constexpr uint32_t kElbiBaseOff = 0xf20u, kElbiSize = 0xa8u;
+constexpr uint32_t kElbiSysCtrlOffCandidate = kElbiBaseOff + 0x04u;
+constexpr uint32_t kElbiPmeTurnOffBitCandidate = 1u << 4;
+constexpr bool kPmeTurnOffVerifiedSm8635 = false;
+static_assert(kElbiBaseOff + kElbiSize <= kDbiBytes, "ELBI window must fit inside kWinDbi (4 KiB)");
+// Standard Synopsys DWC LTSSM state encodings (same PARF+0x1b0 bits 5:0 as verified kLtssmL0 = 0x11).
+constexpr uint32_t kLtssmDetectWait = 0x06u, kLtssmL2Idle = 0x15u;
+constexpr uint32_t kPmeToL2PollUs = 1000u, kPmeToL2Polls = 10u, kPerstAssertDelayMs = 1u, kL2PostSettleUs = 1u;
 // The GCC branch vote bits level 3 sets (the words are shared: PianoA830 votes GPLL0 in 0x52000, PianoTouch the QUP branches)
 constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = (1u << 11) | (1u << 12) | (1u << 19) | (1u << 20) | (1u << 22);
 // Link speeds: the PHY is gen3x2, but Gen3 needs cx/mx at NOM (DT opp-table: opp-level 0x100 for the two fastest OPPs), which
