@@ -32,6 +32,18 @@ constexpr bool iovaEnabled(unsigned level, bool hasOverride, uint32_t overrideVa
   return hasOverride ? overrideValue != 0 : level >= 5;
 }
 
+// Opt-in hardware-coherent DMA maintenance skip (piano-wifi-coherent=1, default 0):
+// only skip CPU dc civac cache clean/invalidate when explicitly opted in AND the
+// endpoint translates through the coherent stage-1 SMMU bank (never on bypass).
+constexpr bool coherentDmaActive(bool optIn, bool iovaActive)
+{
+  return optIn && iovaActive;
+}
+constexpr bool shouldCleanForDma(bool coherentActive)
+{
+  return !coherentActive;
+}
+
 namespace iova {
 
 // ---- the apps SMMU's registers (ARM IHI 0062: global space, then a page per context bank) ----
@@ -295,7 +307,7 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
 // entry live). Returns nullptr on success, else what failed; nothing is left half-programmed with the stream pointing at it.
 template <class Read, class Write, class Expired>
 inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read rd, Write wr, Expired expired,
-                         uint64_t tableBytes = kTableBytes)
+                         uint64_t tableBytes = kTableBytes, bool verifyMair0 = false)
 {
   if (p.error) return p.error;
   if (!tablePa || (tablePa & kWifiIommuGranuleMask)) return "the table is not page aligned";
@@ -325,6 +337,7 @@ inline const char *apply(const Plan &p, uint16_t stream, uint64_t tablePa, Read 
       rd(cbarOffset(p.bank)) != kCbarStage1 || rd(cb + kCbTtbr0Lo) != uint32_t(tablePa) ||
       rd(cb + kCbTtbr0Hi) != ttbr0Hi(tablePa, p.bank) || rd(cb + kCbTcr) != kTcrWindow)
     return "context bank readback";
+  if (verifyMair0 && rd(cb + kCbMair0) != kMair0Wb) return "context bank MAIR0 readback";
   wr(s2crOffset(p.slot), p.bank);            // translate through the bank
   if ((rd(s2crOffset(p.slot)) & 0x300ffu) != p.bank) return "stream context readback";
   if (!p.reuse) wr(smrOffset(p.slot), 0x80000000u | stream);

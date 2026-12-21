@@ -1988,6 +1988,19 @@ static void testWindow()
   CHECK(iova::kSctlrWindow == 0x0a5f1127u && iova::kSctlrRequired == 0x00000027u);
   CHECK(iova::kTcrWindow == 0x00803520u && iova::tcr2Window(1) == 0x00038011u);
   CHECK(iova::kMair0Wb == 0x000000ffu && (iova::kLeafRw & iova::kShIsh) == iova::kShIsh);
+  // Opt-in coherent DMA maintenance policy (piano-wifi-coherent=1, default 0):
+  // default 0 always keeps cache cleans; opt-in 1 skips them ONLY with translating IOVA active.
+  CHECK(!coherentDmaActive(false, false) && shouldCleanForDma(coherentDmaActive(false, false)));
+  CHECK(!coherentDmaActive(false, true) && shouldCleanForDma(coherentDmaActive(false, true)));
+  CHECK(!coherentDmaActive(true, false) && shouldCleanForDma(coherentDmaActive(true, false)));
+  CHECK(coherentDmaActive(true, true) && !shouldCleanForDma(coherentDmaActive(true, true)));
+  // 64-bit MHI context rp/wp load64/store64 round-trips full 36-bit physical addresses at 4-byte offsets (28, 36).
+  mhidetail::dmaMb();
+  alignas(64) uint8_t ctxBuf[64] = {};
+  mhidetail::store64(ctxBuf + 28, 0x00000008c2001234ull);
+  mhidetail::store64(ctxBuf + 36, 0x00000008c2005678ull);
+  CHECK(mhidetail::load64(ctxBuf + 28) == 0x00000008c2001234ull);
+  CHECK(mhidetail::load64(ctxBuf + 36) == 0x00000008c2005678ull);
   // Explicit single-1 GiB slot coverage at both 0x20000000 (slot 0) and 0x98000000 (slot 2).
   CHECK(iova::buildWindow(w, table.data(), table.data() + 512, tablePa, arenaPa, 24u << 20, 0x20000000));
   CHECK((table[0] & 3) == iova::kDescTable && table[2] == 0 && iova::translate(w, 0x20001000) == arenaPa + 0x1000);
@@ -2099,6 +2112,33 @@ static void testWindow()
     auto wrP = [&](uint32_t off, uint32_t value) { piano.wr(off, off == p2.cb + iova::kCbSctlr ? value & ~dropped : value); };
     const char *failure = iova::apply(p2, kStreamEndpoint, tablePa, rdP, wrP, never);
     CHECK(dropped == iova::kSctlrM ? failure != nullptr : failure == nullptr);   // M not sticking is refused
+  }
+  // Opt-in MAIR0 readback verification fails closed when hardware drops kMair0Wb;
+  // default verifyMair0=false preserves exact legacy behavior.
+  {
+    SmmuModel goodMair;
+    auto rdG = [&](uint32_t off) { return goodMair.rd(off); };
+    auto wrG = [&](uint32_t off, uint32_t value) { goodMair.wr(off, value); };
+    iova::Plan pg = iova::plan(kStreamEndpoint, kSmmuBytes, rdG);
+    CHECK(!pg.error);
+    CHECK(iova::apply(pg, kStreamEndpoint, tablePa, rdG, wrG, never, iova::kTableBytes, true) == nullptr);
+    SmmuModel badMair;
+    auto rdB = [&](uint32_t off) { return badMair.rd(off); };
+    iova::Plan pb = iova::plan(kStreamEndpoint, kSmmuBytes, rdB);
+    CHECK(!pb.error);
+    auto wrB = [&](uint32_t off, uint32_t value) {
+      badMair.wr(off, off == pb.cb + iova::kCbMair0 ? 0x00000044u : value);
+    };
+    const char *mairErr = iova::apply(pb, kStreamEndpoint, tablePa, rdB, wrB, never, iova::kTableBytes, true);
+    CHECK(mairErr && std::strstr(mairErr, "MAIR0") != nullptr);
+    SmmuModel legacyMair;
+    auto rdL = [&](uint32_t off) { return legacyMair.rd(off); };
+    iova::Plan pl = iova::plan(kStreamEndpoint, kSmmuBytes, rdL);
+    CHECK(!pl.error);
+    auto wrL = [&](uint32_t off, uint32_t value) {
+      legacyMair.wr(off, off == pl.cb + iova::kCbMair0 ? 0x00000044u : value);
+    };
+    CHECK(iova::apply(pl, kStreamEndpoint, tablePa, rdL, wrL, never, iova::kTableBytes, false) == nullptr);
   }
   // A context TLB that never finishes is a timeout, not a hang.
   SmmuModel stuck;

@@ -482,6 +482,34 @@ inline void dmaWmb()
   __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
 }
+inline void dmaMb()
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb osh" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+inline uint64_t load64(const uint8_t *at)
+{
+#if defined(__aarch64__)
+  uint64_t v = 0;
+  __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(at) : "memory");
+  return v;
+#else
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 8; ++i) v |= uint64_t(at[i]) << (8 * i);
+  return v;
+#endif
+}
+inline void store64(uint8_t *at, uint64_t v)
+{
+#if defined(__aarch64__)
+  __asm__ volatile("str %1, [%0]" :: "r"(at), "r"(v) : "memory");
+#else
+  for (unsigned i = 0; i < 8; ++i) at[i] = uint8_t(v >> (8 * i));
+#endif
+}
 inline void put32(uint8_t *at, uint32_t v)
 {
   volatile uint8_t *p = at;
