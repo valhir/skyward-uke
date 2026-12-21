@@ -228,6 +228,11 @@ struct geni_spi {
         uint64_t tx_phys;
         uint64_t rx_phys;
         size_t size;
+        // Optional IRQ completion waiter for SE DMA transfers. When non-NULL, transfer_dma()
+        // calls wait_irq(wait_ctx, len, first) instead of busy-delaying between status checks.
+        // Returns 0 on IRQ wakeup, >0 on deadline timeout, or <0 to fall back to polled mode.
+        int (*wait_irq)(void *ctx, size_t len, int first);
+        void *wait_ctx;
     } dma;
     // Try FIFO mode even when FIFO_IF_DISABLE is set (Linux fallback when no GPI channel exists).
     int allow_fifo_disabled;

@@ -122,6 +122,8 @@ struct nvt_touch_core {
     // (a stack probe in the function prologue faulted on hardware when these were locals).
     int delta[NVT_NODES];
     int label[NVT_NODES];
+    // Largest positive node delta observed on the most recent processed frame.
+    int last_max_delta;
 };
 
 #define NVT_FRAME_TYPE_BASELINE 2u
