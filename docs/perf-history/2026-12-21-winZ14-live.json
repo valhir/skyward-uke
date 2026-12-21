@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "record_id": "winZ14-live-2026-12-21",
+  "label": "winZ14 live (s2idle Gate1 rpmh_flush + Gate2 pdc PASS 2 polls/15s + DpuCursor 633 boot-storm flips 0 err)",
+  "date": "2026-12-21",
+  "phase": 2,
+  "build": {
+    "name": "winZ14",
+    "boot_bin_sha256": "96e120a08266c0fde51457cface29bb8601d02a0d04e159109722df0f298584c",
+    "prev_boot_bin_sha256": "77753004842315b7d34c8489376087ab53dc896ceb0e674e18c67e09b750d09c",
+    "esp_image_sha256": "893208dd94a57c7b74cebb7c79f90aea749af18a3ae8001ea83b0b688284b74b",
+    "config_plist_sha256": "9ef7785d674fd015819ff59ac125ffb55cb0153f4b07b6233c68e194544ea651",
+    "lkg_boot_bin_sha256": "35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526",
+    "commit": "b401365",
+    "merged_branches": [
+      "wt/dpu-cursor-boot-ubwc@e5593d9 (SIGN-OFF 6238cdbb)",
+      "wt/dwc3-sleep-recovery@bb7eb4b (SIGN-OFF 259925a8)"
+    ],
+    "delta_from_winZ13_bytes": 310446,
+    "delta_deploy_ms": 14676
+  },
+  "s2idle_gates": {
+    "gate1_rpmh_flush_on_winZ13": {
+      "flags": "state=3 pd=1 rpmh_flush=1 pdc=0 disp_rsc=0 max=15 wdt=1",
+      "result": "PASS",
+      "last_ms": 15001,
+      "wfi": 0,
+      "pc": 0,
+      "rail_pc": 14,
+      "l3_off": 150,
+      "pd_resumes": 164,
+      "err": 0,
+      "denied": 0,
+      "flush": "s:15 w:9 busy:0 err:0",
+      "llcc_live": "152 reads, 151 reserved, last 0x1fff/0",
+      "aosd_cxsd_ddr": "0/0/0",
+      "wifi_recovery_ms": 5045
+    },
+    "gate2_rpmh_flush_and_pdc_on_winZ14": {
+      "flags": "state=3 pd=1 rpmh_flush=1 pdc=1 disp_rsc=0 max=15 wdt=1",
+      "result": "PASS",
+      "last_ms": 15001,
+      "polls": 2,
+      "ipcc": 3,
+      "wfi": 0,
+      "pc": 0,
+      "rail_pc": 14,
+      "l3_off": 5,
+      "pd_resumes": 19,
+      "err": 0,
+      "denied": 0,
+      "flush": "s:15 w:9 busy:0 err:0",
+      "pdc": "v0x30200 (v3.2+, spi hall:0 spmi:1, irqs hall:0 pon:0 rtc:0 foreign:0)",
+      "llcc_live": "8 reads, 7 reserved, last 0x1fff/0",
+      "aosd_cxsd_ddr": "0/0/0",
+      "adsp_sleep_s_delta": 14.354,
+      "wifi_recovery_ms": 4910,
+      "usb_ncm_recovery": "en1 up, 0 NTB errors"
+    },
+    "gate3_disp_rsc": {
+      "status": "HELD (tcs-stride not explicit in muyu-stock-abl.dtb disp_rsc@af20000)"
+    }
+  },
+  "winZ13_drag_investigation": {
+    "lkg_promoted": false,
+    "kept_lkg": "v-z10 (35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526)",
+    "safe_mbi_mode2_fps": [93.377, 92.419, 91.473],
+    "safe_mbi_mode2_long_frame_pct": [2.193, 1.892, 2.407],
+    "mbi_off_mode0_fps": [92.738],
+    "mbi_off_mode0_long_frame_pct": [1.657],
+    "dpu_work_us_p50": 11.0,
+    "gpu_render_ms_p50": 0.125,
+    "finding": "Not a Wi-Fi MBI regression (mode=0 identical to mode=2). Exact 1.000s periodic 225-250ms stall at 1.033/2.033/3.042/4.033/5.042/6.042/7.042/8.042/9.042s between SwapWait and FenceDone while VSYNC fires every 8.33ms."
+  },
+  "dpu_cursor_boot_storm": {
+    "default": 0,
+    "test_flag": "piano-dpu-cursor=1",
+    "peak_soc_c": 86.0,
+    "ubwc_flips": 780,
+    "hw_cursor_flips": 633,
+    "req_refused": "608/608 (0 refused)",
+    "failed": 0,
+    "alias_failed": 0,
+    "cursor_full_clean": 0,
+    "ubwc_decode_errors": 0
+  },
+  "notes": "winZ14 ESP restored to safe-mbi config.plist (9ef7785d674fd015819ff59ac125ffb55cb0153f4b07b6233c68e194544ea651). Live tablet is finishing cool-down from DpuCursor boot-storm test; next reboot applies safe-mbi. 10x consecutive s2idle USB-NCM soak and 1.000s SwapWait->FenceDone stall root-cause pending."
+}
