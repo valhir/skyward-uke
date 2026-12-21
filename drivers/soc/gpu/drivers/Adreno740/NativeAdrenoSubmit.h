@@ -19,6 +19,10 @@ extern "C" volatile uint32_t native_adreno_coherence[8];
 /* The write-combine audit (int-100), see NativeAdrenoSubmit.cpp, and the submission (1-based) that ended the trust; 0 = never. */
 extern "C" volatile uint32_t native_adreno_wc_audit[6];
 extern "C" volatile uint32_t native_adreno_wc_distrusted;
+/* Count of bounded CP_CONTEXT_SWITCH_YIELD nudges issued to unstick an idle-parked preemption switch. */
+extern "C" volatile uint32_t native_adreno_preempt_nudges;
+/* Lock-free dual-ring (ring 0 and ring 1) submitted/hardware fence reader for GopFramebuffer. */
+extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw);
 /* A GPU restart after a hang (NativeAdrenoSubmit::recover): the board resets the GPU and brings the CP up again on the same ring (a6xx_recover
  * and hw_init), calling NativeAdrenoRing::restart(completed) between the reset and its CP init. Nonzero: the GPU could not be restarted. */
 typedef IOReturn (*NativeAdrenoRestart)(void *cookie,NativeAdrenoRing *ring,uint32_t completed);
@@ -123,8 +127,11 @@ private:
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
      * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
-    enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,PreemptAgingUs=24000,PreemptAgingSliceUs=4000};   /* switch watchdog 1 s; a ring-1 job unreached for 2 s */
+    enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
+        PreemptAgingDefaultUs=24000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=4000,
+        PreemptNudgeFirstUs=10000,PreemptNudgeSecondUs=50000,PreemptNudgeMax=2};   /* switch watchdog 1 s; ring-1 aging default 24 ms (tunable via gpu-preempt-aging-us) */
     bool preempt_dead_=false,stranded_=false,aging_grant_=false;
+    uint32_t preempt_aging_us_=PreemptAgingDefaultUs,preempt_nudges_=0;
     bool defer_submit_acquire_=false; /* When IRQ retire worker is active, submit() skips dc civac jobs */
     bool retire_from_irq_=false;
     uint8_t retire_source_=0;
@@ -190,6 +197,7 @@ public:
     bool lastRecoveryStranded() const {return last_stranded_;}
     uint32_t recoveryInfo(unsigned i) const {return i<4?recovery_info_[i]:0;}
     uint32_t deadReason() const {return preempt_dead_?dead_reason_:0;}
+    uint32_t preemptAgingUs() const {return preempt_aging_us_;}
     /* The second ring and the switch between them. Both rings must be attached, their records and SMMU info pages mapped; the
      * caller keeps those buffers alive. `on` false keeps the second ring out of use (the first ring alone, as before). The rings
      * must have been given their own preemption state (NativeAdrenoRing::setPreempt). */
@@ -223,6 +231,7 @@ public:
     bool fenceProgressLockless(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
     /* Software-retired prefix (every fence <= *retired has strictly finished release(*job)); caller holds g.lock. */
     bool softwareProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
+    bool bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const;
     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
     uint32_t recordWord(unsigned index,uint32_t byte_offset) const
