@@ -29,6 +29,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <MuyuConfig.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/c++/OSString.h>
@@ -1065,7 +1066,11 @@ void registerCleanSkipSysctl()
 
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel)
 {
-  using pianoirq::bootArg;
+  const auto bootArg = [](const char *name, uint32_t fallback) -> uint32_t {
+    MuyuConfig::Options opts;
+    opts.adtPath = "/arm-io/dpu";
+    return MuyuConfig::get(name, fallback, opts);
+  };
   gOwner = owner;
   flip::Config &cfg = gFlipper.cfg;
   cfg.level = bootArg("piano-dpu-flip", 1);
