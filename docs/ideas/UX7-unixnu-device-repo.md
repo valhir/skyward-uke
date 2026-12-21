@@ -11,7 +11,7 @@ The 3-layer `UniXNU` schema v2 metadata model works cleanly on paper (verified o
 
 1. **Closed component catalog (`components.py`)**: Every component in `[components] include` must exist in `UniXNU/components.toml`; SM8635/muyu components (`Adreno735`, DPU 10.x, EPSS 3-domain `MuyuThermal`, `MuyuUfs`, AW88261 audio, KTZ8866 backlight, NT36532E 60×40) are rejected with `unixnu: unknown component: <ID>`.
 2. **Non-offline, non-containerized build driver**: `unixnu build kernel` unconditionally runs `git submodule update` before compilation and expects host LLVM/LLD or `/opt/unixnu-linux`, clashing with `muyu`'s reproducible `--network none` Docker build (`gunyahvm-macos-kit-build:97028a05676ac1f6`, `SOURCE_DATE_EPOCH`, `ZERO_AR_DATE`).
-3. **Deep patch & ABI divergence**: `muyu` carries 164 active XNU patches (`49 droidvm`, `89 local`, `23 sm8750`, `3 platform`, `3 veil` — 167 `.patch` files on disk) on a 4 KiB CPU baseline (`vmm-present=0`, `erhai`-lineage boot/memory layout), whereas `UniXNU` (`733ec93`) layers `95 arch + 76 os` patches tuned for hybrid 16 KiB CPU + `vmm-present=1` + `SHENGESP`/`uefi-chunks`.
+3. **Deep patch & ABI divergence**: `muyu` carries 164 active XNU patches (`49 droidvm + 3 veil + 0 platform + 23 sm8750 + 89 local`; 3 extra `platform` `.patch` files sit on disk unused = 167 total) on a 4 KiB CPU baseline (`vmm-present=0`, `erhai`-lineage boot/memory layout), whereas `UniXNU` (`733ec93`) layers `95 arch + 76 os` patches tuned for hybrid 16 KiB CPU + `vmm-present=1` + `SHENGESP`/`uefi-chunks`.
 4. **Zero native support for `erhai` productization lineage**: UniXNU core provides no abstraction for `boot/stage0/muyu_guard.{h,c}` + AVB footer + PMIC `SDAM2` guard + `BOOT.PREV.BIN` + `boot-healthy`, `firmware/boot-manager/`, the `s2idle` / `xo.lvl` / BCM / RTC-alarm WDT sleep stack, or `Project Overlay` (`image/trust_gate.py`).
 
 **Estimated full migration effort**: **6–10 engineering weeks** (plus **2–3 weeks/quarter** ongoing rebase/dual-track overhead if out-of-tree components remain outside upstream `components.toml`), with high regression risk and no immediate user-facing payoff.
@@ -26,7 +26,7 @@ The 3-layer `UniXNU` schema v2 metadata model works cleanly on paper (verified o
 
 | Repository | Commit | Role | Key Files Inspected |
 | --- | --- | --- | --- |
-| `UniXNU` | `733ec93` | Core CLI, catalog, OS/arch profiles, shared XNU patches | `components.toml` (647 lines), `feeds.toml`, `unixnu`, `scripts/unixnu/{cli,components,feeds,kernel,pipeline}.py`, `profiles/os/macos-27.3-26C5035r/profile.toml`, `profiles/arch/arm64/profile.toml`, `examples/device/` |
+| `UniXNU` | `733ec93` | Core CLI, catalog, OS/arch profiles, shared XNU patches | `components.toml` (647 lines), `feeds.toml`, `unixnu`, `scripts/unixnu/{cli,components,feeds,kernel,pipeline}.py`, `profiles/os/macos-27.3-26C5035r/profile.toml`, `profiles/arch/{arm64,arm64e}/profile.toml`, `examples/device/` |
 | `UniXNU-sm8550-common` | `507be68` | SoC layer (Kalama) | `soc.toml`, `README.md`, `configs/sm8550.config`, `patches/xnu-12377/series`, `kits/Sm8550Platform/{dpu,ipc}/` |
 | `UniXNU-sheng` | `b33607a` | Thin device repo (Xiaomi Pad 6S Pro) | `board.toml` (416 lines), `feeds.toml`, `unixnu.lock`, `configs/sheng_macos_defconfig`, `patches/xnu-12377/` (27 patches) |
 | `xiaomipad7pro-macos` (`muyu`) | `bc380fa` | Self-contained monorepo (Xiaomi Pad 7 Pro, SM8635 `cliffs`) | `boards/muyu/{board.toml,sm8635.dtsi,muyu.dts}`, `drivers/{common,soc,board/muyu}/`, `kernel/patches/xnu-12377.121.6/`, `tools/build`, `pins/*.lock.toml`, `docs/unixnu-device-record-draft.toml` |
@@ -82,7 +82,7 @@ flowchart TB
 
 | Metric | `UniXNU-sheng` (`macos-27`) | `muyu` Synthetic 3-Layer Test | `muyu` Current Monorepo |
 | --- | ---: | ---: | ---: |
-| `arch` patches | 95 | 95 | (merged into flat series: 49 `droidvm`, 3 `veil`, 3 `platform`, 23 `sm8750`, 89 `local`) |
+| `arch` patches | 95 | 95 | (merged into flat series: 49 `droidvm`, 3 `veil`, 0 `platform` active / 3 on disk, 23 `sm8750`, 89 `local`) |
 | `soc` patches | 2 | 0 (placeholder) | — |
 | `os` patches | 76 | 76 | — |
 | `device` patches | 27 | 0 (placeholder) | — |
@@ -100,7 +100,7 @@ All CLI experiments ran against `~/muyu-ref/UniXNU/unixnu` (`733ec93`) with `--o
 | --- | --- | ---: | --- |
 | `unixnu status --json --os macos-27 --local-module soc:sm8550=...` | `UniXNU-sheng` | `0` | Resolved 4 layers (`arm64e`, `sm8550`, `macos-27.3-26C5035r`, `sheng`), 25 components, 41 modules, **200 patches** (`95/2/76/27`). |
 | `unixnu status --json --os 27 --local-module soc:sm8550=...` | `UniXNU-sheng` | `0` | Resolved **127 patches** (`95/2/3/27`). |
-| `unixnu status` | Raw `muyu` worktree | `1` | `unixnu: /Users/yujiale/muyu-wt/ux7-unixnu-eval has no board.toml`. |
+| `unixnu status` | Raw `muyu` worktree | `1` | `unixnu: <repo> has no board.toml`. |
 | `unixnu status --local-module soc:sm8635=...` | Synthetic `UniXNU-sm8635-common` + `UniXNU-muyu` | `0` | Resolved 3 layers + 9 core catalog components + 171 patches cleanly (no network needed). |
 | `unixnu defconfig muyu_macos_defconfig` | Synthetic 3-layer | `0` | Merged `arch:configs/common.config`, `soc:configs/sm8635.config`, `os:configs/macos.config`, and `muyu_macos_defconfig` into `.config`. |
 | `unixnu release --check --no-deps` | Synthetic 3-layer | `0` | Completed preflight + listed 171 patches (`check done: 171 patches, configuration muyu_macos_defconfig, OS macos-27.3-26C5035r`). |
@@ -137,7 +137,7 @@ Also verified in `~/muyu-ref/UniXNU`: 16+ driver submodules are only partially p
 | --- | --- | --- | --- |
 | **Component registry** | Closed `UniXNU/components.toml`; `official_alias()` restricted to `github.com/unixnu/*` | Self-contained `drivers/` tree (`board/muyu`, `soc`, `common`) | **Hard blocker**: requires upstream PRs per component or maintaining a forked `UniXNU` core. |
 | **Hermetic/offline build** | `prepare()` runs `git submodule update` unconditionally; host LLVM/LLD or `/opt/unixnu-linux` | Pinned `linux/amd64` Docker `--network none`, SHA-256 locks in `pins/*.lock.toml`, compile cache | **Hard blocker**: loses byte-reproducible offline CI and Docker hermeticity unless `cli.py` is bypassed/patched. |
-| **Kernel patch stack** | 4-layer `series` (`95 arch + 2 soc + 76 os + 27 device` on `sheng` macOS 27) | Flat 164-entry `series` (`49 droidvm + 3 veil + 3 platform + 23 sm8750 + 89 local`) | **Major effort**: de-duplicating & re-basing 164 patches onto `UniXNU`'s 171 `arch+os` patches without regressing 120 fps UBWC / A735 / VM behavior. |
+| **Kernel patch stack** | 4-layer `series` (`95 arch + 2 soc + 76 os + 27 device` on `sheng` macOS 27) | Flat 164-entry `series` (`49 droidvm + 3 veil + 0 platform [3 on disk] + 23 sm8750 + 89 local`) | **Major effort**: de-duplicating & re-basing 164 patches onto `UniXNU`'s 171 `arch+os` patches without regressing 120 fps UBWC / A735 / VM behavior. |
 | **Page-size default** | Hybrid `16 KiB` CPU + `4 KiB` GPU (`CONFIG_XNU_ARM64_16K_PAGES=y`) | `4 KiB` CPU (`16 KiB` only probed via `ID_AA64MMFR0_EL1` `TGran16=1`, Stage M0 host-tested) | Must keep `4k` defconfig default until Stage M1–M5 pass hardware verification. |
 | **`vmm-present` & ADT** | `vmm-present=1` + QuartzCore text fixups | `vmm-present=0`, `lp-sip0=10`, `mac-address-wifi0` runtime override | Semantic drift requires re-auditing QuartzCore / `WindowServer` / `fairplay` behavior. |
 | **Boot image & ESP** | `SHENGESP` / `header_version=4` / `embed_ramdisk_in_kernel=true` / `uefi-chunks` | `muyu.fd` (`0xa7100000`, 3 MiB) + `ramoops` (`0xa7000000`, 1 MiB) + `macos_esp`/`macos_root`/`macos_data` | Incompatible flash/boot contract with `erhai` lineage & `muyu` fastboot workflow. |
