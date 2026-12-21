@@ -18,6 +18,7 @@ MUYU_LAB = REPO_ROOT / "tools" / "macos-lab" / "muyu-lab"
 INSTALL_SH = REPO_ROOT / "tools" / "macos-lab" / "install.sh"
 ITERATE_SH = REPO_ROOT / "tools" / "iterate.sh"
 VERDICT_PY = REPO_ROOT / "tools" / "macos-lab" / "verdict.py"
+DELTA_PY = REPO_ROOT / "tools" / "macos-lab" / "delta.py"
 PROV_PY = REPO_ROOT / "tools" / "record-build-provenance.py"
 
 
@@ -31,6 +32,7 @@ def _load_module(name: str, path: Path):
 
 
 VERDICT = _load_module("muyu_lab_verdict", VERDICT_PY)
+DELTA = _load_module("muyu_lab_delta", DELTA_PY)
 PROV = _load_module("muyu_record_build_provenance", PROV_PY)
 
 
@@ -873,6 +875,500 @@ class MuyuConfigEspTests(unittest.TestCase):
             self.assertEqual(prev_path.read_bytes(), orig_bytes)
             updated = plistlib.loads(cfg_path.read_bytes())
             self.assertEqual(updated["Misc"]["Boot"]["Profile"], "Balanced")
+
+
+class MuyuLabDeltaTests(unittest.TestCase):
+    def _make_sample_pair(self, size: int = 4096 * 16 + 137) -> tuple[bytes, bytes]:
+        # Deterministic pseudo-random-ish base with two changed regions (one aligned, one tail).
+        base = bytearray((i * 73 + 19) & 0xFF for i in range(size))
+        target = bytearray(base)
+        for i in range(4096 * 3, 4096 * 3 + 512):
+            target[i] ^= 0x5A
+        for i in range(size - 50, size):
+            target[i] = (target[i] + 17) & 0xFF
+        return bytes(base), bytes(target)
+
+    def _build_no_python_bin(self, bin_dir: Path) -> None:
+        import shutil
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for tool in (
+            "bash", "sh", "gunzip", "perl", "shasum", "cp", "mv", "sync",
+            "awk", "tr", "wc", "sed", "rm", "mkdir", "mktemp", "date", "cat",
+        ):
+            src = shutil.which(tool)
+            if src:
+                dst = bin_dir / tool
+                if not dst.exists():
+                    dst.symlink_to(src)
+
+    def _make_raw_patch(
+        self,
+        *,
+        magic: bytes = b"MUYUDLT1",
+        version: int = 1,
+        block_size: int = 4096,
+        base_size: int,
+        target_size: int,
+        base_sha: bytes,
+        target_sha: bytes,
+        entries: list[tuple[int, int, bytes]],
+        entry_count: int | None = None,
+        include_sentinel: bool = True,
+        trailing: bytes = b"",
+    ) -> bytes:
+        import gzip
+        import struct
+        cnt = len(entries) if entry_count is None else entry_count
+        buf = bytearray()
+        buf += struct.pack(
+            "<8sIIQQ32s32sII",
+            magic, version, block_size, base_size, target_size,
+            base_sha, target_sha, 0, cnt,
+        )
+        for off, length, data in entries:
+            buf += struct.pack("<II", off, length)
+            buf += data
+        if include_sentinel:
+            buf += struct.pack("<I", 0xFFFFFFFF)
+        buf += trailing
+        return gzip.compress(bytes(buf), mtime=0)
+
+    def test_delta_generate_inspect_and_roundtrip_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bytes, target_bytes = self._make_sample_pair()
+            base_sha = hashlib.sha256(base_bytes).hexdigest()
+            target_sha = hashlib.sha256(target_bytes).hexdigest()
+
+            base = root / "base.BIN"
+            target = root / "target.BIN"
+            patch = root / "boot.delta.gz"
+            out = root / "out.BIN"
+            base.write_bytes(base_bytes)
+            target.write_bytes(target_bytes)
+
+            p_gen = subprocess.run(
+                [str(MUYU_LAB), "delta", "generate", str(base), str(target), str(patch)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_gen.returncode, 0, p_gen.stderr + p_gen.stdout)
+            d_gen = json.loads(p_gen.stdout)
+            self.assertTrue(d_gen["ok"])
+            self.assertEqual(d_gen["changed_blocks"], 2)
+            self.assertEqual(d_gen["base_sha256"], base_sha)
+            self.assertEqual(d_gen["target_sha256"], target_sha)
+            self.assertEqual(d_gen["target_size"], len(target_bytes))
+            self.assertLess(d_gen["patch_bytes"], len(target_bytes) // 4)
+
+            p_ins = subprocess.run(
+                [str(MUYU_LAB), "delta", "inspect", str(patch)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ins.returncode, 0, p_ins.stderr + p_ins.stdout)
+            d_ins = json.loads(p_ins.stdout)
+            self.assertEqual(d_ins["magic"], "MUYUDLT1")
+            self.assertEqual(d_ins["version"], 1)
+            self.assertEqual(d_ins["block_size"], 4096)
+            self.assertEqual(d_ins["entry_count"], 2)
+
+            res = DELTA.apply_delta(patch, base, out, expect_sha256=target_sha)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["verified"])
+            self.assertEqual(out.read_bytes(), target_bytes)
+
+    def test_delta_deploy_roundtrip_without_python3(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bytes, target_bytes = self._make_sample_pair()
+            base_sha = hashlib.sha256(base_bytes).hexdigest()
+            target_sha = hashlib.sha256(target_bytes).hexdigest()
+
+            base = root / "base.BIN"
+            target = root / "target.BIN"
+            patch = root / "boot.delta.gz"
+            base.write_bytes(base_bytes)
+            target.write_bytes(target_bytes)
+            DELTA.generate_delta(base, target, patch)
+
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(base_bytes)
+
+            no_py_bin = root / "no-python-bin"
+            self._build_no_python_bin(no_py_bin)
+            env = {"PATH": str(no_py_bin), "TMPDIR": str(root)}
+
+            proc = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--delta", str(patch),
+                    "--expect-sha256", target_sha.upper(),
+                    "--esp-mount", str(esp),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["method"], "delta")
+            self.assertFalse(data["fallback_used"])
+            self.assertTrue(data["boot_bin"]["verified"])
+            self.assertEqual(data["boot_bin"]["base_sha256"], base_sha)
+            self.assertEqual(data["boot_bin"]["readback_sha256"], target_sha)
+            self.assertEqual(data["boot_bin"]["changed_blocks"], 2)
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
+            self.assertEqual((darwin / "BOOT.PREV.BIN").read_bytes(), base_bytes)
+            self.assertFalse((darwin / "BOOT.BIN.new").exists())
+
+    def test_delta_deploy_zero_change_identical_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            payload = b"A" * (4096 * 2 + 11)
+            sha = hashlib.sha256(payload).hexdigest()
+            base = root / "base.BIN"
+            patch = root / "noop.delta.gz"
+            base.write_bytes(payload)
+            gen = DELTA.generate_delta(base, base, patch)
+            self.assertEqual(gen["changed_blocks"], 0)
+
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(payload)
+
+            proc = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--delta", str(patch),
+                    "--expect-sha256", sha,
+                    "--esp-mount", str(esp),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["boot_bin"]["changed_blocks"], 0)
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), payload)
+
+    def test_delta_rejects_corrupt_patches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bytes = b"\x11" * 8192
+            base_sha = hashlib.sha256(base_bytes).digest()
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            boot = darwin / "BOOT.BIN"
+            boot.write_bytes(base_bytes)
+
+            valid_patch = self._make_raw_patch(
+                base_size=8192, target_size=8192,
+                base_sha=base_sha, target_sha=base_sha, entries=[],
+            )
+            bad_crc = bytearray(valid_patch)
+            bad_crc[-5] ^= 0xFF
+
+            cases = {
+                "not_gzip": b"this is not gzip data",
+                "bad_gzip_crc": bytes(bad_crc),
+                "bad_magic": self._make_raw_patch(
+                    magic=b"BADMAGIC", base_size=8192, target_size=8192,
+                    base_sha=base_sha, target_sha=base_sha, entries=[],
+                ),
+                "truncated_entry": self._make_raw_patch(
+                    base_size=8192, target_size=8192,
+                    base_sha=base_sha, target_sha=base_sha,
+                    entries=[(0, 16, b"short")], include_sentinel=False,
+                ),
+                "oob_entry": self._make_raw_patch(
+                    base_size=8192, target_size=8192,
+                    base_sha=base_sha, target_sha=base_sha,
+                    entries=[(8180, 32, b"X" * 32)],
+                ),
+                "trailing_bytes": self._make_raw_patch(
+                    base_size=8192, target_size=8192,
+                    base_sha=base_sha, target_sha=base_sha,
+                    entries=[], trailing=b"\x99",
+                ),
+                "bad_target_sha": self._make_raw_patch(
+                    base_size=8192, target_size=8192,
+                    base_sha=base_sha, target_sha=b"\x00" * 32,
+                    entries=[],
+                ),
+            }
+            for name, content in cases.items():
+                patch = root / f"{name}.gz"
+                patch.write_bytes(content)
+                proc = subprocess.run(
+                    [
+                        str(MUYU_LAB), "deploy",
+                        "--delta", str(patch),
+                        "--esp-mount", str(esp),
+                    ],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected failure for {name}")
+                data = json.loads(proc.stdout)
+                self.assertFalse(data["ok"], f"expected ok=false for {name}")
+                self.assertEqual(boot.read_bytes(), base_bytes, f"BOOT.BIN mutated on {name}")
+                self.assertFalse((darwin / "BOOT.BIN.new").exists(), f".new leaked on {name}")
+
+    def test_delta_rejects_wrong_base_sha_and_falls_back_to_full(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bytes, target_bytes = self._make_sample_pair(4096 * 4)
+            wrong_bytes = b"\xEE" * len(base_bytes)
+            target_sha = hashlib.sha256(target_bytes).hexdigest()
+
+            base = root / "base.BIN"
+            target = root / "target.BIN"
+            patch = root / "boot.delta.gz"
+            base.write_bytes(base_bytes)
+            target.write_bytes(target_bytes)
+            DELTA.generate_delta(base, target, patch)
+
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(wrong_bytes)
+
+            # 1. Pure delta mode fails fast with base_sha256_mismatch.
+            p_fail = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--delta", str(patch),
+                    "--expect-sha256", target_sha,
+                    "--esp-mount", str(esp),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_fail.returncode, 0)
+            d_fail = json.loads(p_fail.stdout)
+            self.assertFalse(d_fail["ok"])
+            self.assertEqual(d_fail["boot_bin"]["error_code"], "base_sha256_mismatch")
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), wrong_bytes)
+
+            # 2. Providing --boot-bin enables automatic fallback to full atomic deploy.
+            p_fb = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--delta", str(patch),
+                    "--boot-bin", str(target),
+                    "--expect-sha256", target_sha,
+                    "--esp-mount", str(esp),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fb.returncode, 0, p_fb.stderr + p_fb.stdout)
+            d_fb = json.loads(p_fb.stdout)
+            self.assertTrue(d_fb["ok"])
+            self.assertEqual(d_fb["method"], "full")
+            self.assertTrue(d_fb["fallback_used"])
+            self.assertEqual(d_fb["delta_error"]["error_code"], "base_sha256_mismatch")
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
+            self.assertEqual((darwin / "BOOT.PREV.BIN").read_bytes(), wrong_bytes)
+
+    def test_delta_target_size_mismatch_and_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            small = root / "small.BIN"
+            large = root / "large.BIN"
+            small.write_bytes(b"\x01" * 4096)
+            large.write_bytes(b"\x01" * 8192)
+            patch = root / "size.delta.gz"
+
+            # 1. Host generator rejects mismatched sizes with exit 3 / size_mismatch.
+            p_gen = subprocess.run(
+                [str(MUYU_LAB), "delta", "generate", str(small), str(large), str(patch)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_gen.returncode, 3, p_gen.stderr + p_gen.stdout)
+            d_gen = json.loads(p_gen.stdout)
+            self.assertFalse(d_gen["ok"])
+            self.assertEqual(d_gen["error_code"], "size_mismatch")
+
+            # 2. Device deploy rejects tampered patch where target_size != base_size.
+            bad_patch = root / "tampered_size.delta.gz"
+            small_sha = hashlib.sha256(small.read_bytes()).digest()
+            bad_patch.write_bytes(self._make_raw_patch(
+                base_size=4096, target_size=8192,
+                base_sha=small_sha, target_sha=small_sha, entries=[],
+            ))
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(small.read_bytes())
+
+            p_dev = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--delta", str(bad_patch), "--esp-mount", str(esp)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_dev.returncode, 0)
+            d_dev = json.loads(p_dev.stdout)
+            self.assertEqual(d_dev["boot_bin"]["error_code"], "size_mismatch")
+
+            # 3. With --boot-bin present, target_size mismatch falls back to full stream.
+            large_sha = hashlib.sha256(large.read_bytes()).hexdigest()
+            p_fb = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--delta", str(bad_patch),
+                    "--boot-bin", str(large),
+                    "--expect-sha256", large_sha,
+                    "--esp-mount", str(esp),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_fb.returncode, 0, p_fb.stderr + p_fb.stdout)
+            d_fb = json.loads(p_fb.stdout)
+            self.assertTrue(d_fb["ok"])
+            self.assertTrue(d_fb["fallback_used"])
+            self.assertEqual(d_fb["method"], "full")
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), large.read_bytes())
+
+    def test_iterate_prefers_delta_and_falls_back_on_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_bytes, target_bytes = self._make_sample_pair(4096 * 4)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            (out_dir / "BOOT.BIN").write_bytes(target_bytes)
+            (out_dir / "BOOT.BIN.last-deployed").write_bytes(base_bytes)
+
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(base_bytes)
+
+            fake_bin = root / "fakebin"
+            fake_bin.mkdir()
+            cmd_log = root / "cmds.log"
+            # Mock ssh/scp: redirect /Volumes/MACOS_ESP to local test esp and /tmp/ to root/stage.
+            stage = root / "stage"
+            stage.mkdir()
+            (fake_bin / "scp").write_text(
+                "#!/bin/bash\n"
+                f'echo "scp $*" >> "{cmd_log}"\n'
+                'src="${@: -2:1}"\n'
+                'dst="${@: -1}"\n'
+                'dst="${dst#*:}"\n'
+                f'dst="${{dst/#\\/tmp\\//{stage}/}}"\n'
+                'cp "$src" "$dst"\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "scp").chmod(0o755)
+            (fake_bin / "ssh").write_text(
+                "#!/bin/bash\n"
+                'cmd="${@: -1}"\n'
+                f'echo "ssh $cmd" >> "{cmd_log}"\n'
+                f'cmd="${{cmd//\\/Volumes\\/MACOS_ESP/{esp}}}"\n'
+                f'cmd="${{cmd//\\/tmp\\//{stage}/}}"\n'
+                'cmd="${cmd#sudo }"\n'
+                'case "$cmd" in\n'
+                '  *" muyu-lab health"*|*"/muyu-lab health"*)\n'
+                '    printf \'{"ok":true,"command":"health","windowserver":{"pid":42},"thermal":{"soc_c":40.0}}\\n\'\n'
+                '    exit 0 ;;\n'
+                '  *"deploy "*)\n'
+                f'    eval "$cmd --esp-mount {esp}" ;;\n'
+                '  *)\n'
+                '    eval "$cmd" ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            (fake_bin / "ssh").chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["MUYU_REMOTE_LAB"] = str(MUYU_LAB)
+
+            # 1. Matching local base -> delta deploy by default.
+            rep1 = root / "r1.json"
+            p1 = subprocess.run(
+                [
+                    str(ITERATE_SH), "--host", "127.0.0.1",
+                    "--output", str(out_dir), "--tag", "delta-ok",
+                    "--skip-build", "--skip-reboot", "--skip-bench",
+                    "--json-out", str(rep1),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stderr + p1.stdout)
+            d1 = json.loads(rep1.read_text(encoding="utf-8"))
+            self.assertEqual(d1["verdict"], "PASS")
+            self.assertIn("delta ESP deploy verified", d1["steps"]["deploy"]["detail"])
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
+            log1 = cmd_log.read_text(encoding="utf-8")
+            self.assertIn("--delta", log1)
+
+            # 2. Tablet has unknown base SHA -> falls back cleanly to full stream.
+            cmd_log.write_text("", encoding="utf-8")
+            (darwin / "BOOT.BIN").write_bytes(b"\xCC" * len(base_bytes))
+            (out_dir / "BOOT.BIN.last-deployed").write_bytes(base_bytes)
+            rep2 = root / "r2.json"
+            p2 = subprocess.run(
+                [
+                    str(ITERATE_SH), "--host", "127.0.0.1",
+                    "--output", str(out_dir), "--tag", "delta-fb",
+                    "--skip-build", "--skip-reboot", "--skip-bench",
+                    "--json-out", str(rep2),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stderr + p2.stdout)
+            d2 = json.loads(rep2.read_text(encoding="utf-8"))
+            self.assertEqual(d2["verdict"], "PASS")
+            self.assertIn("full sha256=", d2["steps"]["deploy"]["detail"])
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
+            log2 = cmd_log.read_text(encoding="utf-8")
+            self.assertIn("--legacy-swap --boot-bin", log2)
+
+            # 3. Size mismatch between matching base and new target -> falls back to full stream.
+            cmd_log.write_text("", encoding="utf-8")
+            bigger_target = target_bytes + b"\x77" * 512
+            (out_dir / "BOOT.BIN").write_bytes(bigger_target)
+            (out_dir / "BOOT.BIN.last-deployed").write_bytes(base_bytes)
+            (darwin / "BOOT.BIN").write_bytes(base_bytes)
+            rep3 = root / "r3.json"
+            p3 = subprocess.run(
+                [
+                    str(ITERATE_SH), "--host", "127.0.0.1",
+                    "--output", str(out_dir), "--tag", "delta-szfb",
+                    "--skip-build", "--skip-reboot", "--skip-bench",
+                    "--json-out", str(rep3),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
+            d3 = json.loads(rep3.read_text(encoding="utf-8"))
+            self.assertEqual(d3["verdict"], "PASS")
+            self.assertIn("full sha256=", d3["steps"]["deploy"]["detail"])
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), bigger_target)
+
+            # 4. --no-delta skips delta probe/generation and uses full stream directly.
+            cmd_log.write_text("", encoding="utf-8")
+            (out_dir / "BOOT.BIN").write_bytes(target_bytes)
+            (out_dir / "BOOT.BIN.last-deployed").write_bytes(base_bytes)
+            (darwin / "BOOT.BIN").write_bytes(base_bytes)
+            rep4 = root / "r4.json"
+            p4 = subprocess.run(
+                [
+                    str(ITERATE_SH), "--host", "127.0.0.1", "--no-delta",
+                    "--output", str(out_dir), "--tag", "full-forced",
+                    "--skip-build", "--skip-reboot", "--skip-bench",
+                    "--json-out", str(rep4),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p4.returncode, 0, p4.stderr + p4.stdout)
+            d4 = json.loads(rep4.read_text(encoding="utf-8"))
+            self.assertEqual(d4["verdict"], "PASS")
+            self.assertIn("full sha256=", d4["steps"]["deploy"]["detail"])
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), target_bytes)
+            log4 = cmd_log.read_text(encoding="utf-8")
+            self.assertNotIn("--delta", log4)
+            self.assertIn("--legacy-swap --boot-bin", log4)
 
 
 if __name__ == "__main__":

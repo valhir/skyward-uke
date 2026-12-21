@@ -11,7 +11,8 @@ for `xiaomipad7pro-macos`.
 
 ## Files
 
-- `muyu-lab` — main JSON-returning CLI (`deploy`, `health`, `bench`, `soak`, `power`, `ui-smoke`, `daemon`)
+- `muyu-lab` — main JSON-returning CLI (`deploy`, `delta`, `health`, `bench`, `soak`, `power`, `ui-smoke`, `daemon`)
+- `delta.py` — host-side 4 KB chunk gzipped binary delta generator and verifier (device-side `--delta` apply uses only `/usr/bin/gunzip`, `/usr/bin/perl`, `/usr/bin/shasum`, `/bin/cp`, `/bin/mv`, no Python 3 required)
 - `ocr-frames.swift` — Vision OCR helper ported from UniXNU with `--json` output mode
 - `verdict.py` — host verdict & boot-mode resolution helper used by `tools/iterate.sh`
 - `com.muyu.lab.plist` — `LaunchDaemon` definition storing state under `/private/var/db/muyu-lab`
@@ -20,6 +21,8 @@ for `xiaomipad7pro-macos`.
 ## Commands
 
 ```sh
+muyu-lab delta generate base.BIN target.BIN patch.delta.gz [--block-size 4096]
+muyu-lab deploy --delta /path/to/patch.delta.gz --expect-sha256 <sha256> [--boot-bin /path/to/BOOT.BIN] [--esp-mount /Volumes/MACOS_ESP] [--dry-run]
 muyu-lab deploy --boot-bin /path/to/BOOT.BIN [--config-plist /path/to/config.plist] [--esp-dev /dev/diskXsY] [--dry-run]
 muyu-lab health
 muyu-lab bench --mode local|remote --tag iter-001 --rounds 3 [--dry-run]

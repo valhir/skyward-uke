@@ -3,7 +3,8 @@
 # muyu-lab: launchd-managed device agent for Xiaomipad7pro macOS lab workflows.
 #
 # Subcommands (all emit JSON on stdout):
-#   deploy   Atomically replace EFI/DARWIN/BOOT.BIN (and optional config.plist) on ESP
+#   deploy   Atomically replace EFI/DARWIN/BOOT.BIN (full or --delta 4 KB gzipped patch; optional config.plist) on ESP
+#   delta    Generate, inspect, or verify a 4 KB gzipped binary delta patch (host helper via delta.py)
 #   health   Collect uptime, loadavg, kernel/boot version, memsize, WindowServer, thermal, power, /chosen/muyucore-applied, Wi-Fi
 #   bench    Run tools/bench/run.sh (remote) or run-auto-drag.sh (local) and emit JSON summary
 #   soak     Configurable soak loop with periodic health/dpu_us/PID/temp checks (aborts if SoC >= 80 C)
@@ -218,6 +219,21 @@ sha256_file() {
 file_size_bytes() {
     local f="$1"
     wc -c < "$f" | tr -d ' \t\r\n'
+}
+
+resolve_bin() {
+    local name="$1" fallback="${2:-}"
+    if [ -n "$fallback" ] && [ -x "$fallback" ]; then
+        printf '%s\n' "$fallback"
+    elif command -v "$name" >/dev/null 2>&1; then
+        command -v "$name"
+    else
+        return 1
+    fi
+}
+
+lowercase_hex() {
+    printf '%s' "${1-}" | tr 'A-F' 'a-f'
 }
 
 fsync_path() {
@@ -571,18 +587,316 @@ atomic_replace_one() {
     return 0
 }
 
+apply_delta_one() {
+    # Usage: apply_delta_one <patch_gz> <base_path> <dst> <prev> <expect_sha> <dry_run>
+    # Works on tablet macOS without Python 3 using gunzip, perl, shasum, cp, mv, and sync.
+    # Emits JSON fragment for this file; returns 0 on success, 1 on failure.
+    local patch_gz="$1" base_path="$2" dst="$3" prev="$4" expect_sha="$5" dry_run="$6"
+    expect_sha="$(lowercase_hex "$expect_sha")"
+
+    if [ ! -f "$patch_gz" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"patch_missing","error":"delta patch file not found","patch":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$dst")"
+        return 1
+    fi
+    local patch_bytes
+    patch_bytes="$(file_size_bytes "$patch_gz")"
+    if [ "$patch_bytes" -le 0 ]; then
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":"delta patch file is empty","patch":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$dst")"
+        return 1
+    fi
+    if [ ! -f "$base_path" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"base_missing","error":"existing base BOOT.BIN not found","patch":%s,"base":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local gunzip_bin perl_bin cp_bin mv_bin sync_bin
+    gunzip_bin="$(resolve_bin gunzip /usr/bin/gunzip)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"gunzip not found"}'
+        return 1
+    }
+    perl_bin="$(resolve_bin perl /usr/bin/perl)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"perl not found"}'
+        return 1
+    }
+    cp_bin="$(resolve_bin cp /bin/cp)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"cp not found"}'
+        return 1
+    }
+    mv_bin="$(resolve_bin mv /bin/mv)" || {
+        printf '{"ok":false,"method":"delta","error_code":"tool_missing","error":"mv not found"}'
+        return 1
+    }
+    sync_bin="$(resolve_bin sync /bin/sync || true)"
+
+    # Pass 1: validate delta header and fail fast BEFORE copying base BOOT.BIN.
+    local hdr_out hdr_err=""
+    local hdr_err_file
+    hdr_err_file="$(mktemp "${TMPDIR:-/tmp}/muyu-dhdr.XXXXXX")"
+    if ! hdr_out="$("$perl_bin" -e '
+        use strict;
+        use warnings;
+        my ($gunzip, $patch) = @ARGV;
+        sub read_exact {
+            my ($fh, $n) = @_;
+            my $buf = "";
+            my $got = 0;
+            while ($got < $n) {
+                my $chunk = "";
+                my $r = read($fh, $chunk, $n - $got);
+                die "read error: $!\n" if !defined $r;
+                die "truncated header ($got != $n)\n" if $r == 0;
+                $buf .= $chunk;
+                $got += $r;
+            }
+            return $buf;
+        }
+        open(my $in, "-|", $gunzip, "-c", $patch) or die "cannot run gunzip: $!\n";
+        binmode($in);
+        my $hdr = read_exact($in, 104);
+        close($in);
+        my ($magic, $ver, $bs, $base_lo, $base_hi, $tgt_lo, $tgt_hi, $base_sha, $tgt_sha, $flags, $cnt) =
+            unpack("a8VVVVVVa32a32VV", $hdr);
+        die "bad magic\n" if $magic ne "MUYUDLT1";
+        die "unsupported version: $ver\n" if $ver != 1;
+        die "invalid block_size: $bs\n" if $bs == 0 || $bs > 16777216;
+        die "file size exceeds 32-bit offset limit\n" if $base_hi != 0 || $tgt_hi != 0;
+        printf "%s %s %u %u %u %u\n", unpack("H*", $base_sha), unpack("H*", $tgt_sha), $base_lo, $tgt_lo, $bs, $cnt;
+    ' "$gunzip_bin" "$patch_gz" 2>"$hdr_err_file")"; then
+        hdr_err="$(tr '\n' ' ' < "$hdr_err_file" | sed 's/[[:space:]]*$//')"
+        rm -f "$hdr_err_file"
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":%s,"patch":%s,"patch_bytes":%s,"dst":%s}' \
+            "$(json_str "${hdr_err:-invalid delta header}")" "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$dst")"
+        return 1
+    fi
+    rm -f "$hdr_err_file"
+
+    local hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count
+    read -r hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count <<< "$hdr_out"
+
+    if [ "$hdr_base_size" != "$hdr_target_size" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"patch base_size differs from target_size","patch":%s,"patch_bytes":%s,"base_size":%s,"target_size":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$patch_bytes" "$hdr_base_size" "$hdr_target_size" "$(json_str "$dst")"
+        return 1
+    fi
+
+    if [ -n "$expect_sha" ] && [ "$hdr_target_sha" != "$expect_sha" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"expect_sha256_mismatch","error":"patch target_sha256 does not match --expect-sha256","patch":%s,"patch_target_sha256":%s,"expected_sha256":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$hdr_target_sha")" "$(json_str "$expect_sha")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local actual_base_size
+    actual_base_size="$(file_size_bytes "$base_path")"
+    if [ "$actual_base_size" != "$hdr_base_size" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"base BOOT.BIN size differs from patch base_size","patch":%s,"base":%s,"actual_base_size":%s,"patch_base_size":%s,"target_size":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$actual_base_size" "$hdr_base_size" "$hdr_target_size" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local actual_base_sha
+    actual_base_sha="$(lowercase_hex "$(sha256_file "$base_path")")"
+    if [ "$actual_base_sha" != "$hdr_base_sha" ]; then
+        printf '{"ok":false,"method":"delta","error_code":"base_sha256_mismatch","error":"base BOOT.BIN sha256 mismatch","patch":%s,"base":%s,"actual_base_sha256":%s,"expected_base_sha256":%s,"dst":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$base_path")" "$(json_str "$actual_base_sha")" "$(json_str "$hdr_base_sha")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    if [ "$dry_run" = "1" ]; then
+        printf '{"ok":true,"dry_run":true,"method":"delta","patch":%s,"patch_bytes":%s,"base":%s,"dst":%s,"prev":%s,"bytes":%s,"base_sha256":%s,"src_sha256":%s,"changed_blocks":%s,"verified":false}' \
+            "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$base_path")" "$(json_str "$dst")" \
+            "$(json_str "$prev")" "$hdr_target_size" "$(json_str "$actual_base_sha")" \
+            "$(json_str "$hdr_target_sha")" "$hdr_entry_count"
+        return 0
+    fi
+
+    # Pass 2: copy base -> .new, apply delta patch with bounds/EOF/gzip checks, sync.
+    local dst_dir="${dst%/*}"
+    mkdir -p "$dst_dir"
+    local tmp_new="${dst}.new"
+    rm -f "$tmp_new"
+    if ! "$cp_bin" "$base_path" "$tmp_new"; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"copy_failed","error":"failed to copy base BOOT.BIN to .new","base":%s,"dst":%s}' \
+            "$(json_str "$base_path")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    local apply_out apply_err="" apply_err_file
+    apply_err_file="$(mktemp "${TMPDIR:-/tmp}/muyu-dapp.XXXXXX")"
+    if ! apply_out="$("$perl_bin" -e '
+        use strict;
+        use warnings;
+        my ($gunzip, $patch, $out_path, $exp_base_sha, $exp_tgt_sha, $exp_size, $exp_bs, $exp_cnt) = @ARGV;
+        sub read_exact {
+            my ($fh, $n) = @_;
+            my $buf = "";
+            my $got = 0;
+            while ($got < $n) {
+                my $chunk = "";
+                my $r = read($fh, $chunk, $n - $got);
+                die "read error: $!\n" if !defined $r;
+                die "unexpected EOF (needed $n bytes, got $got)\n" if $r == 0;
+                $buf .= $chunk;
+                $got += $r;
+            }
+            return $buf;
+        }
+        open(my $in, "-|", $gunzip, "-c", $patch) or die "cannot run gunzip: $!\n";
+        binmode($in);
+        my $hdr = read_exact($in, 104);
+        my ($magic, $ver, $bs, $base_lo, $base_hi, $tgt_lo, $tgt_hi, $base_sha, $tgt_sha, $flags, $cnt) =
+            unpack("a8VVVVVVa32a32VV", $hdr);
+        die "header mismatch in pass 2\n"
+            if $magic ne "MUYUDLT1" || $ver != 1 || $bs != $exp_bs
+            || $base_hi != 0 || $tgt_hi != 0 || $base_lo != $exp_size || $tgt_lo != $exp_size
+            || unpack("H*", $base_sha) ne $exp_base_sha || unpack("H*", $tgt_sha) ne $exp_tgt_sha
+            || $cnt != $exp_cnt;
+
+        open(my $out, "+<", $out_path) or die "cannot open output $out_path: $!\n";
+        binmode($out);
+        my $file_size = -s $out;
+        die "output file size mismatch ($file_size != $exp_size)\n" if !defined($file_size) || $file_size != $exp_size;
+
+        my $applied = 0;
+        my $changed_bytes = 0;
+        my $seen_sentinel = 0;
+        while (1) {
+            my $off_raw = read_exact($in, 4);
+            my $off = unpack("V", $off_raw);
+            if ($off == 0xffffffff) {
+                my $extra = "";
+                my $r = read($in, $extra, 1);
+                die "read error checking trailing bytes: $!\n" if !defined $r;
+                die "unexpected trailing bytes after sentinel\n" if $r != 0;
+                $seen_sentinel = 1;
+                last;
+            }
+            die "more entries than header entry_count ($exp_cnt)\n" if $applied >= $exp_cnt;
+            my $len_raw = read_exact($in, 4);
+            my $len = unpack("V", $len_raw);
+            die "invalid entry length $len at offset $off\n" if $len == 0 || $len > $exp_bs;
+            die "entry out of bounds: offset=$off len=$len size=$exp_size\n"
+                if $off > $exp_size || $len > ($exp_size - $off);
+            my $data = read_exact($in, $len);
+            sysseek($out, $off, 0) or die "seek failed at offset $off: $!\n";
+            my $written = 0;
+            while ($written < $len) {
+                my $w = syswrite($out, $data, $len - $written, $written);
+                die "write failed at offset $off: $!\n" if !defined $w;
+                $written += $w;
+            }
+            $applied++;
+            $changed_bytes += $len;
+        }
+        die "missing sentinel\n" if !$seen_sentinel;
+        die "entry count mismatch ($applied != $exp_cnt)\n" if $applied != $exp_cnt;
+        close($out) or die "close output failed: $!\n";
+        if (!close($in)) {
+            die($! ? "close gunzip pipe failed: $!\n" : "gunzip exited with status $?\n");
+        }
+        printf "%u %u\n", $applied, $changed_bytes;
+    ' "$gunzip_bin" "$patch_gz" "$tmp_new" "$hdr_base_sha" "$hdr_target_sha" "$hdr_target_size" "$hdr_block_size" "$hdr_entry_count" 2>"$apply_err_file")"; then
+        apply_err="$(tr '\n' ' ' < "$apply_err_file" | sed 's/[[:space:]]*$//')"
+        rm -f "$apply_err_file" "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":%s,"patch":%s,"patch_bytes":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "${apply_err:-delta patch apply failed}")" "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$dst")"
+        return 1
+    fi
+    rm -f "$apply_err_file"
+
+    local applied_blocks applied_bytes
+    read -r applied_blocks applied_bytes <<< "$apply_out"
+
+    fsync_path "$tmp_new" || true
+    [ -n "$sync_bin" ] && "$sync_bin" || true
+
+    local new_size
+    new_size="$(file_size_bytes "$tmp_new")"
+    if [ "$new_size" != "$hdr_target_size" ]; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"patched file size mismatch","patch":%s,"actual_size":%s,"target_size":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "$patch_gz")" "$new_size" "$hdr_target_size" "$(json_str "$dst")"
+        return 1
+    fi
+
+    # Step 3: read back SHA-256 of BOOT.BIN.new and verify exact match.
+    local new_sha
+    new_sha="$(lowercase_hex "$(sha256_file "$tmp_new")")"
+    if [ "$new_sha" != "$hdr_target_sha" ] || { [ -n "$expect_sha" ] && [ "$new_sha" != "$expect_sha" ]; }; then
+        rm -f "$tmp_new"
+        printf '{"ok":false,"method":"delta","error_code":"patched_sha256_mismatch","error":"patched BOOT.BIN.new sha256 mismatch","patch":%s,"actual_sha256":%s,"target_sha256":%s,"expected_sha256":%s,"dst":%s,"rolled_back":false}' \
+            "$(json_str "$patch_gz")" "$(json_str "$new_sha")" "$(json_str "$hdr_target_sha")" "$(json_str "${expect_sha:-$hdr_target_sha}")" "$(json_str "$dst")"
+        return 1
+    fi
+
+    # Step 4: atomic swap BOOT.BIN -> BOOT.PREV.BIN, BOOT.BIN.new -> BOOT.BIN, sync.
+    local had_prev=0 old_sha="__NULL__"
+    if [ -f "$dst" ]; then
+        old_sha="$(lowercase_hex "$(sha256_file "$dst")")"
+        if ! "$mv_bin" -f "$dst" "$prev"; then
+            rm -f "$tmp_new"
+            printf '{"ok":false,"method":"delta","error_code":"backup_failed","error":"failed to backup existing file","dst":%s,"prev":%s,"rolled_back":false}' \
+                "$(json_str "$dst")" "$(json_str "$prev")"
+            return 1
+        fi
+        had_prev=1
+    fi
+
+    if ! "$mv_bin" -f "$tmp_new" "$dst"; then
+        rm -f "$tmp_new"
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if "$mv_bin" -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                [ -n "$sync_bin" ] && "$sync_bin" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"method":"delta","error_code":"swap_failed","error":"failed to move .new into destination","dst":%s,"rolled_back":%s}' \
+            "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
+
+    fsync_path "$dst_dir" || true
+    [ -n "$sync_bin" ] && "$sync_bin" || true
+
+    printf '{"ok":true,"dry_run":false,"method":"delta","patch":%s,"patch_bytes":%s,"base":%s,"dst":%s,"prev":%s,"bytes":%s,"base_sha256":%s,"src_sha256":%s,"readback_sha256":%s,"prev_sha256":%s,"changed_blocks":%s,"changed_bytes":%s,"verified":true}' \
+        "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$base_path")" \
+        "$(json_str "$dst")" "$(json_str "$prev")" "$new_size" \
+        "$(json_str "$actual_base_sha")" "$(json_str "$new_sha")" "$(json_str "$new_sha")" \
+        "$(json_str "$old_sha")" "$applied_blocks" "$applied_bytes"
+    return 0
+}
+
+cmd_delta() {
+    local helper="${SCRIPT_DIR}/delta.py"
+    if [ ! -f "$helper" ]; then
+        printf '{"ok":false,"command":"delta","error":"delta.py not found","path":%s}\n' "$(json_str "$helper")"
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf '{"ok":false,"command":"delta","error":"python3 is required for host delta generation"}\n'
+        return 1
+    fi
+    python3 "$helper" "$@"
+}
+
 cmd_deploy() {
     local start_ms; start_ms="$(now_ms)"
-    local boot_bin="" expect_sha="" config_plist="" expect_cfg_sha=""
+    local boot_bin="" delta_patch="" expect_sha="" config_plist="" expect_cfg_sha=""
     local esp_dev="" esp_label="${MUYU_ESP_LABEL:-MACOS_ESP}" esp_media="${MUYU_ESP_MEDIA:-Native ESP Media}" esp_mount=""
-    local dest_rel="" prev_rel=""
+    local dest_rel="" prev_rel="" base_rel="EFI/DARWIN/BOOT.BIN"
     local cfg_dest_rel="EFI/DARWIN/config.plist" cfg_prev_rel="EFI/DARWIN/config.prev.plist"
     local dry_run=0 no_unmount=0 skip_plist_lint=0
-    local legacy_swap=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
+    local legacy_swap=0 trial_explicit=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
 
     while [ $# -gt 0 ]; do
         case "$1" in
             --boot-bin) boot_bin="$2"; shift 2 ;;
+            --delta) delta_patch="$2"; shift 2 ;;
             --expect-sha256) expect_sha="$2"; shift 2 ;;
             --config-plist) config_plist="$2"; shift 2 ;;
             --expect-config-sha256) expect_cfg_sha="$2"; shift 2 ;;
@@ -592,8 +906,9 @@ cmd_deploy() {
             --esp-mount) esp_mount="$2"; shift 2 ;;
             --dest-rel) dest_rel="$2"; shift 2 ;;
             --prev-rel) prev_rel="$2"; shift 2 ;;
+            --base-rel) base_rel="$2"; shift 2 ;;
             --config-dest-rel) cfg_dest_rel="$2"; shift 2 ;;
-            --trial-boot) legacy_swap=0; shift ;;
+            --trial-boot) legacy_swap=0; trial_explicit=1; shift ;;
             --legacy-swap) legacy_swap=1; shift ;;
             --trial-arm-cmd) trial_arm_cmd="$2"; shift 2 ;;
             --require-arm) require_arm=1; shift ;;
@@ -608,7 +923,7 @@ cmd_deploy() {
     done
 
     local deploy_mode="trial"
-    if [ "$legacy_swap" = "1" ]; then
+    if [ "$legacy_swap" = "1" ] || { [ -n "$delta_patch" ] && [ "$trial_explicit" = "0" ] && [ -z "$dest_rel" ]; }; then
         deploy_mode="legacy-swap"
         [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.BIN"
         [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.PREV.BIN"
@@ -617,8 +932,8 @@ cmd_deploy() {
         [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.NEXT.PREV.BIN"
     fi
 
-    if [ -z "$boot_bin" ] && [ -z "$config_plist" ]; then
-        printf '{"ok":false,"command":"deploy","error":"at least one of --boot-bin or --config-plist is required"}\n'
+    if [ -z "$boot_bin" ] && [ -z "$delta_patch" ] && [ -z "$config_plist" ]; then
+        printf '{"ok":false,"command":"deploy","error":"at least one of --boot-bin, --delta, or --config-plist is required"}\n'
         return 2
     fi
 
@@ -640,6 +955,9 @@ cmd_deploy() {
     if [ -z "$_DEPLOY_MOUNTPOINT" ]; then
         if [ "$dry_run" = "1" ]; then
             _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
+        elif [ -z "$esp_dev" ] && ! command -v python3 >/dev/null 2>&1 && [ -d "/Volumes/${esp_label}/EFI/DARWIN" ]; then
+            _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
+            _DEPLOY_MOUNTED_BY_US=0
         else
             if [ -z "$esp_dev" ]; then
                 if ! esp_dev="$(find_esp_device_by_label "$esp_label" "$esp_media" 2>/dev/null)"; then
@@ -677,8 +995,29 @@ cmd_deploy() {
 
     local effective_mount="$_DEPLOY_MOUNTPOINT"
     local overall_ok="true" rc=0
-    local boot_json="null" cfg_json="null" trial_json="null"
-    if [ -n "$boot_bin" ]; then
+    local boot_json="null" cfg_json="null" trial_json="null" delta_err_json="null"
+    local deploy_method="none" fallback_used="false"
+    if [ -n "$delta_patch" ]; then
+        local delta_base="${effective_mount}/${base_rel}"
+        if apply_json="$(apply_delta_one "$delta_patch" "$delta_base" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
+            boot_json="$apply_json"
+            deploy_method="delta"
+        elif [ -n "$boot_bin" ]; then
+            delta_err_json="$apply_json"
+            fallback_used="true"
+            deploy_method="full"
+            if ! boot_json="$(atomic_replace_one "$boot_bin" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
+                overall_ok="false"
+                rc=1
+            fi
+        else
+            boot_json="$apply_json"
+            deploy_method="delta"
+            overall_ok="false"
+            rc=1
+        fi
+    elif [ -n "$boot_bin" ]; then
+        deploy_method="full"
         if ! boot_json="$(atomic_replace_one "$boot_bin" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
             overall_ok="false"
             rc=1
@@ -690,10 +1029,22 @@ cmd_deploy() {
             rc=1
         fi
     fi
-    if [ "$deploy_mode" = "trial" ] && [ -n "$boot_bin" ] && [ "$overall_ok" = "true" ]; then
+    if [ "$deploy_mode" = "trial" ] && { [ -n "$boot_bin" ] || [ -n "$delta_patch" ]; } && [ "$overall_ok" = "true" ]; then
         local staged_sha staged_bytes sha_prefix armed="false" arm_method="unavailable"
-        staged_sha="$(sha256_file "$boot_bin")"
-        staged_bytes="$(file_size_bytes "$boot_bin")"
+        local staged_target="${effective_mount}/${dest_rel}"
+        if [ "$dry_run" = "1" ] && [ -n "$boot_bin" ] && [ -f "$boot_bin" ]; then
+            staged_sha="$(sha256_file "$boot_bin")"
+            staged_bytes="$(file_size_bytes "$boot_bin")"
+        elif [ -f "$staged_target" ]; then
+            staged_sha="$(sha256_file "$staged_target")"
+            staged_bytes="$(file_size_bytes "$staged_target")"
+        elif [ -n "$boot_bin" ] && [ -f "$boot_bin" ]; then
+            staged_sha="$(sha256_file "$boot_bin")"
+            staged_bytes="$(file_size_bytes "$boot_bin")"
+        else
+            staged_sha="$expect_sha"
+            staged_bytes=0
+        fi
         sha_prefix="${staged_sha:0:16}"
         if [ "$dry_run" = "1" ]; then
             arm_method="dry_run"
@@ -729,9 +1080,11 @@ cmd_deploy() {
     local end_ms elapsed_ms
     end_ms="$(now_ms)"
     elapsed_ms=$((end_ms - start_ms))
-    printf '{"ok":%s,"command":"deploy","mode":%s,"timestamp":%s,"dry_run":%s,"esp":{"device":%s,"label":%s,"media":%s,"mount_point":%s,"unmounted":%s},"boot_bin":%s,"trial_boot":%s,"config_plist":%s,"elapsed_ms":%s}\n' \
+    printf '{"ok":%s,"command":"deploy","mode":%s,"method":%s,"fallback_used":%s,"timestamp":%s,"dry_run":%s,"esp":{"device":%s,"label":%s,"media":%s,"mount_point":%s,"unmounted":%s},"boot_bin":%s,"delta_error":%s,"trial_boot":%s,"config_plist":%s,"elapsed_ms":%s}\n' \
         "$overall_ok" \
         "$(json_str "$deploy_mode")" \
+        "$(json_str "$deploy_method")" \
+        "$fallback_used" \
         "$(json_str "$(iso_now)")" \
         "$([ "$dry_run" = "1" ] && echo true || echo false)" \
         "$(json_str "${esp_dev:-__NULL__}")" \
@@ -740,6 +1093,7 @@ cmd_deploy() {
         "$(json_str "$effective_mount")" \
         "$unmounted" \
         "$boot_json" \
+        "$delta_err_json" \
         "$trial_json" \
         "$cfg_json" \
         "$elapsed_ms"
@@ -1283,7 +1637,8 @@ usage() {
     cat <<'EOF'
 Usage: muyu-lab <command> [options]
 Commands:
-  deploy    Atomically deploy BOOT.BIN (and optional config.plist) to ESP
+  deploy    Atomically deploy BOOT.BIN (full or --delta patch; optional config.plist) to ESP
+  delta     Generate, inspect, or apply a 4 KB gzipped binary delta patch
   health    Emit device health JSON
   bench     Run window-drag benchmark and emit JSON
   soak      Run configurable soak loop with thermal abort (>= 80 C)
@@ -1304,6 +1659,7 @@ sub="$1"
 shift
 case "$sub" in
     deploy) cmd_deploy "$@" ;;
+    delta) cmd_delta "$@" ;;
     health) cmd_health "$@" ;;
     bench) cmd_bench "$@" ;;
     soak) cmd_soak "$@" ;;
