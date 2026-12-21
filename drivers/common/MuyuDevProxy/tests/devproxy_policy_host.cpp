@@ -519,6 +519,135 @@ void testSm8635LlccReadOnly()
   assert(p.validateMmio(kDramBase, 4u, true) == Status::DramExcluded);
 }
 
+void testSm8635PmAndDpuReadOnlyAudit()
+{
+  // Empty deny table must fail closed and refuse to register audit windows.
+  Policy empty;
+  empty.gateSources = kGateBootArg;
+  assert(empty.registerReadOnlyAuditRanges() == 0u);
+  assert(empty.validateMmio(kSm8635AossQmpBase, 4u, false) == Status::DramExcluded);
+  assert(empty.validateMmio(kSm8635DpuVig0Base + 0x38u, 4u, true) == Status::DramExcluded);
+  assert(empty.validateRpmhRead(kSm8635AppsRscDrv2Base, 4u, false) == Status::DramExcluded);
+
+  Policy p;
+  p.gateSources = kGateBootArg;
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.addDeny(0x81d00000ULL, 0x00200000ULL, kFlagReservedMem, "smem"));
+  assert(p.addDeny(kCmdDbBase, kCmdDbSize, kFlagReservedMem, "aop-cmd-db"));
+  assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
+
+  assert(p.registerReadOnlyLlccRanges() == 2u);
+  assert(p.registerReadOnlyAuditRanges() == 18u);  // 7 PM + 10 DPU + 1 RPMh DRV-2
+  assert(p.registerReadOnlyAuditRanges() == 0u);   // idempotent
+  assert(p.allowCount == 19u);
+  assert(p.rpmhCount == 1u);
+
+  // Every allow entry must carry kFlagReadOnly.
+  for (uint32_t i = 0u; i < p.allowCount; ++i) {
+    RangeOut ro{};
+    assert(p.getRange(kRangeAllowMmio, i, &ro));
+    assert((ro.flags & kFlagReadOnly) != 0u);
+  }
+
+  // Every SM8635 PM MMIO audit window: read allowed, write ALWAYS ReadOnly.
+  for (const auto &r : kSm8635PmReadOnlyRanges) {
+    assert(p.validateMmio(r.base, 4u, false) == Status::Ok);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, false) == Status::Ok);
+    assert(p.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, true) == Status::ReadOnly);
+    if (r.base != kSm8635TlmmWakeGpio99Base) {  // GPIO99 is immediately adjacent to GPIO100.
+      assert(p.validateMmio(r.base + r.size, 4u, false) == Status::OutOfRange);
+    } else {
+      assert(p.validateMmio(r.base + r.size, 4u, false) == Status::Ok);
+      assert(p.validateMmio(r.base + r.size, 4u, true) == Status::ReadOnly);
+    }
+    // Reserved SM8635 TLMM GPIOs (8..11, 56..60) must never overlap PM windows.
+    assert(!rangesOverlap(r.base, r.size, kSm8635TlmmBase + 8ULL * kSm8635TlmmPinSize, 4ULL * kSm8635TlmmPinSize));
+    assert(!rangesOverlap(r.base, r.size, kSm8635TlmmBase + 56ULL * kSm8635TlmmPinSize, 5ULL * kSm8635TlmmPinSize));
+  }
+  // Explicitly verify reserved TLMM pins are rejected.
+  assert(p.validateMmio(kSm8635TlmmBase + 8ULL * kSm8635TlmmPinSize, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(kSm8635TlmmBase + 56ULL * kSm8635TlmmPinSize, 4u, false) == Status::OutOfRange);
+
+  // RPMh apps_rsc DRV-2: 32-bit read-only via kSelRpmhRead, write always ReadOnly in both paths.
+  assert(p.validateRpmhRead(kSm8635AppsRscDrv2Base, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kSm8635AppsRscDrv2Base + 0xd00u, 4u, false) == Status::Ok);
+  assert(p.validateRpmhRead(kSm8635AppsRscDrv2Base, 8u, false) == Status::BadWidth);
+  assert(p.validateRpmhRead(kSm8635AppsRscDrv2Base, 4u, true) == Status::ReadOnly);
+  assert(p.validateMmio(kSm8635AppsRscDrv2Base, 4u, true) == Status::ReadOnly);
+  assert(p.validateMmio(kSm8635AppsRscDrv2Base, 4u, false) == Status::OutOfRange);
+
+  // Every DPU 10.x cursor / pipe audit window: read allowed, write ALWAYS ReadOnly.
+  for (const auto &r : kSm8635DpuReadOnlyRanges) {
+    assert(p.validateMmio(r.base, 4u, false) == Status::Ok);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, false) == Status::Ok);
+    assert(p.validateMmio(r.base, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(r.base + r.size - 4u, 4u, true) == Status::ReadOnly);
+  }
+  // Exact DpuCursor.h / DpuHw.h target registers across VIG0, DMA0, LM0/1, CTL0.
+  const uint64_t dpuCursorAddrs[] = {
+      0x0ae00000ULL,  // MDSS HW_VERSION
+      0x0ae01360ULL,  // DPU TOP danger
+      0x0ae05038ULL,  // VIG0 OP_MODE / PE_OVERRIDE
+      0x0ae05060ULL,  // VIG0 danger_lut
+      0x0ae05064ULL,  // VIG0 safe_lut
+      0x0ae05074ULL,  // VIG0 creq0
+      0x0ae05078ULL,  // VIG0 creq1
+      0x0ae05134ULL,  // VIG0 cdp_cntl
+      0x0ae05100ULL,  // VIG0 SW_PIX_EXT c0
+      0x0ae05110ULL,  // VIG0 SW_PIX_EXT c1c2
+      0x0ae05120ULL,  // VIG0 SW_PIX_EXT c3
+      0x0ae25038ULL,  // DMA0 OP_MODE
+      0x0ae25060ULL,  // DMA0 QoS danger_lut
+      0x0ae25100ULL,  // DMA0 SW_PIX_EXT c0
+      0x0ae25110ULL,  // DMA0 SW_PIX_EXT c1c2
+      0x0ae25120ULL,  // DMA0 SW_PIX_EXT c3
+      0x0ae16000ULL,  // CTL0 LAYER0
+      0x0ae16040ULL,  // CTL0 LAYER_EXT
+      0x0ae16070ULL,  // CTL0 LAYER_EXT2
+      0x0ae160b8ULL,  // CTL0 LAYER_EXT4
+      0x0ae160fcULL,  // CTL0 FETCH_ACTIVE
+      0x0ae45020ULL,  // LM0 stage 0 BLEND_OP
+      0x0ae45024ULL,  // LM0 stage 0 CONST_ALPHA
+      0x0ae46110ULL,  // LM1 stage 10 BLEND_OP
+      0x0ae46114ULL,  // LM1 stage 10 CONST_ALPHA
+  };
+  for (uint64_t addr : dpuCursorAddrs) {
+    assert(p.validateMmio(addr, 4u, false) == Status::Ok);
+    assert(p.validateMmio(addr, 4u, true) == Status::ReadOnly);
+  }
+
+  // Defense-in-depth: writes rejected as ReadOnly BEFORE allow-list lookup on bare policy.
+  Policy bare;
+  bare.gateSources = kGateBootArg;
+  assert(bare.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(bare.validateMmio(kSm8635AossQmpBase, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635IpccBase, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635TlmmWakeGpio97Base, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635AppsRscDrv2Base, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635DpuVig0Base + 0x38u, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635DpuLmBase + 0x20u, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635DpuVig0Base + 0x38u, 4u, false) == Status::OutOfRange);
+
+  // Even adding an overlapping RW allow entry MUST remain read-only.
+  assert(bare.addAllow(kSm8635DpuVig0Base, 0x1000ULL, kFlagNone, "evil-dpu-rw"));
+  assert(bare.addAllow(kSm8635AossQmpBase, 0x400ULL, kFlagNone, "evil-aoss-rw"));
+  assert(bare.validateMmio(kSm8635DpuVig0Base, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(kSm8635AossQmpBase, 4u, true) == Status::ReadOnly);
+
+  // SMEM@0x81d00000 and cmd-db@0x81c60000 sit in DRAM carveout: ALWAYS DramExcluded via MMIO.
+  assert(p.addAllow(0x81d00000ULL, 0x00200000ULL, kFlagNone, "evil-smem-allow"));
+  assert(p.validateMmio(0x81d00000ULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0x81d00000ULL, 4u, true) == Status::DramExcluded);
+  assert(p.validateMmio(0x81effffcULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(kCmdDbBase, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(kCmdDbBase, 4u, true) == Status::DramExcluded);
+
+  // Unverified provisional PDC / RPMH_STATS bases are NOT exposed.
+  assert(p.validateMmio(0x0b220000ULL, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(0x0c3f0000ULL, 4u, false) == Status::OutOfRange);
+}
+
 void testRangeEnumeration()
 {
   Policy p = makeBasePolicy();
@@ -551,6 +680,7 @@ int main()
   testBusRangesTranslation();
   testDtRegParsingAndAuditFormat();
   testSm8635LlccReadOnly();
+  testSm8635PmAndDpuReadOnlyAudit();
   testRangeEnumeration();
   printf("MuyuDevProxy host policy tests PASSED\n");
   return 0;

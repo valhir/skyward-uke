@@ -26,7 +26,16 @@ from tools.devproxy import (  # noqa: E402
 from tools.devproxy.cli import main as cli_main  # noqa: E402
 from tools.devproxy.client import default_mock_policy  # noqa: E402
 from tools.devproxy.protocol import (  # noqa: E402
+    FLAG_SYSTEM_DRAM,
+    SM8635_APPS_RSC_DRV2_BASE,
+    SM8635_DPU_READ_ONLY_RANGES,
+    SM8635_PM_READ_ONLY_RANGES,
+    SM8635_SMEM_CARVEOUT_BASE,
+    SM8635_TLMM_BASE,
+    SM8635_TLMM_PIN_SIZE,
     UINT64_MAX,
+    PolicyConfig,
+    RangeEntry,
     decode_message,
     encode_message,
     range_fits_u64,
@@ -211,6 +220,49 @@ class DevProxyClientTests(unittest.TestCase):
             with self.assertRaises(DevProxyError) as ctx:
                 self.client.mmio_write(addr, 1, 4)
             self.assertEqual(ctx.exception.status, Status.DRAM_EXCLUDED)
+
+    def test_sm8635_pm_and_dpu_read_only_audit(self) -> None:
+        for base, size, _ in SM8635_PM_READ_ONLY_RANGES + SM8635_DPU_READ_ONLY_RANGES:
+            self.assertEqual(self.client.mmio_read(base, 4), 0)
+            self.assertEqual(self.client.mmio_read(base + size - 4, 4), 0)
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_write(base, 1, 4)
+            self.assertEqual(ctx.exception.status, Status.READ_ONLY)
+            with self.assertRaises(DevProxyError) as ctx2:
+                self.client.mmio_write(base + size - 4, 1, 4)
+            self.assertEqual(ctx2.exception.status, Status.READ_ONLY)
+
+        # Reserved TLMM GPIOs (8..11, 56..60) must never be readable.
+        for gpio in (8, 11, 56, 60):
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_read(SM8635_TLMM_BASE + gpio * SM8635_TLMM_PIN_SIZE, 4)
+            self.assertEqual(ctx.exception.status, Status.OUT_OF_RANGE)
+
+        # Writes rejected as READ_ONLY before allow-list lookup even on a bare policy.
+        bare = PolicyConfig(
+            allow=[],
+            deny=[RangeEntry(RANGE_DENY_DRAM, 0x80000000, 0x40000000, FLAG_SYSTEM_DRAM, "memory")],
+            enabled=True,
+        )
+        for base, _, _ in SM8635_PM_READ_ONLY_RANGES + SM8635_DPU_READ_ONLY_RANGES:
+            self.assertEqual(bare.validate_mmio(base, 4, is_write=True), Status.READ_ONLY)
+            self.assertEqual(bare.validate_mmio(base, 4, is_write=False), Status.OUT_OF_RANGE)
+        self.assertEqual(bare.validate_mmio(SM8635_APPS_RSC_DRV2_BASE, 4, is_write=True), Status.READ_ONLY)
+
+        # SMEM sits inside DRAM carveout: strictly DRAM_EXCLUDED on both read and write.
+        for addr in (SM8635_SMEM_CARVEOUT_BASE, 0x81EFFFFC, 0x81C60000, 0x80000000):
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_read(addr, 4)
+            self.assertEqual(ctx.exception.status, Status.DRAM_EXCLUDED)
+            with self.assertRaises(DevProxyError) as ctx2:
+                self.client.mmio_write(addr, 1, 4)
+            self.assertEqual(ctx2.exception.status, Status.DRAM_EXCLUDED)
+
+        # Provisional unverified PDC / RPMH_STATS remain unexposed.
+        for addr in (0x0B220000, 0x0C3F0000):
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_read(addr, 4)
+            self.assertEqual(ctx.exception.status, Status.OUT_OF_RANGE)
 
     def test_cli_mock_and_dry_run(self) -> None:
         buf = io.StringIO()

@@ -292,8 +292,10 @@ class DryRunBackend final : public Backend {
     policy_.reset();
     policy_.gateSources = kGateBootArg;
     policy_.addDeny(0x80000000ULL, 0x40000000ULL, kFlagSystemDram, "memory");
+    policy_.addDeny(0x81D00000ULL, 0x00200000ULL, kFlagReservedMem, "smem");
     policy_.addDeny(0xFF800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi");
     policy_.registerReadOnlyLlccRanges();
+    policy_.registerReadOnlyAuditRanges();
   }
 
   Status getInfo(InfoOut *out) override
