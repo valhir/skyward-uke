@@ -150,6 +150,9 @@ struct Dp {
   bool planned = false, programmed = false, txReady = false, stockMmio = false, stockSrngReset = false;
   uint32_t vdevId = 0, pdevId = 0, bank = 0, tclMetadata = 0, searchIndex = 0, cacheSet = 0, tid = 0;
   uint32_t writes = 0;
+  uint64_t msiBus = 0;
+  uint32_t msiDataBase = 0, msiRings = 0;
+  bool msiEnabled = false;
   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
   uint32_t reoCookieCfg0 = 0, wbmCookieCfg0 = 0, wbmCookieCfg1 = 0, wbmCookieCfg2 = 0, wbmCookieCfg3 = 0;
   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
@@ -203,12 +206,19 @@ inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint
 
 // One ring's registers: the copy engine's sequence (WifiCe.h programRing), with the idle link ring's two differences — no ring
 // identifier check (misc bit 0) and no tail pointer address (the WBM keeps its own).
-inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false)
+inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool idleLink = false, uint32_t msiVec = 0,
+                    uint32_t producerInt = 0)
 {
   const uint32_t sizeWords = r.entries * r.words;
   r.ours = r.taken = 0;
   if (r.theirs) *r.theirs = 0;
+  const bool msiOn = !hostProduces && dp.msiEnabled && dp.msiBus != 0u && producerInt != 0u;
   if (dp.stockSrngReset) write(dp, io, r.r0 + kRingMisc, kRingMiscReset);
+  if (msiOn) {
+    write(dp, io, r.r0 + kRingMsi1BaseLo, uint32_t(dp.msiBus & kRingAddrLowMask));
+    write(dp, io, r.r0 + kRingMsi1BaseHi, uint32_t((dp.msiBus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | kRingMsi1Enable);
+    write(dp, io, r.r0 + kRingMsi1Data, msiEncodeData(dp.msiDataBase, msiVec));
+  }
   write(dp, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
   write(dp, io, r.r0 + kRingBaseMsb,
         uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
@@ -221,7 +231,11 @@ inline void program(Dp &dp, const ChipIo &io, CeRing &r, bool hostProduces, bool
       write(dp, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
     }
   } else {
-    write(dp, io, r.r0 + kDstRingProducerInt, 0);
+    write(dp, io, r.r0 + kDstRingProducerInt, msiOn ? producerInt : 0u);
+    if (msiOn) {
+      write(dp, io, r.r0 + kDstRingProducerInt2, 0u);
+      ++dp.msiRings;
+    }
     write(dp, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     write(dp, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
   }
@@ -388,6 +402,45 @@ inline void dpConfigureCmem(Dp &dp, uint64_t start, uint64_t size, bool enableHw
   }
 }
 
+// Configure opt-in MSI delivery for DP completion/status rings (REO2SW1..4/5..8, WBM2SW0/2/3/4/5, REO2SW0, REO_STATUS).
+// Default off (msiEnabled=false) keeps dpProgramRange() bit-identical and polled.
+inline void dpConfigureMsi(Dp &dp, bool enabled, uint64_t msiBus, uint32_t msiDataBase)
+{
+  const bool on = enabled && msiBus != 0u;
+  dp.msiEnabled = on;
+  dp.msiBus = on ? msiBus : 0u;
+  dp.msiDataBase = on ? msiDataBase : 0u;
+  if (!on) dp.msiRings = 0;
+}
+
+// Disarm MSI1 registers and producer-interrupt thresholds on all DP destination rings (e.g. storm fallback).
+inline void dpDisableMsi(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  auto clearDst = [&](const CeRing &r) {
+    if (!r.r0) return;
+    write(dp, io, r.r0 + kDstRingProducerInt, 0u);
+    write(dp, io, r.r0 + kRingMsi1BaseHi, 0u);
+    write(dp, io, r.r0 + kRingMsi1BaseLo, 0u);
+    write(dp, io, r.r0 + kRingMsi1Data, 0u);
+  };
+  clearDst(dp.txComp);
+  for (const CeRing &r : dp.txCompExtra) clearDst(r);
+  clearDst(dp.rel3);
+  clearDst(dp.reoExc);
+  clearDst(dp.reoStatus);
+  clearDst(dp.reo);
+  for (const CeRing &r : dp.reoExtra) clearDst(r);
+  if (dp.full23) {
+    clearDst(dp.wbm2sw5);
+    for (const CeRing &r : dp.reoFullExtra) clearDst(r);
+  }
+  dp.msiEnabled = false;
+  dp.msiBus = 0;
+  dp.msiDataBase = 0;
+  dp.msiRings = 0;
+}
+
 inline void dpBindShadow(Dp &dp, const uint32_t *shadow, unsigned count)
 {
   auto bindSrc = [&](CeRing &r) { r.shadowReg = ceShadowSlot(shadow, count, r.r2); };
@@ -494,6 +547,7 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
 {
   using namespace dpdetail;
   if (!dp.planned) return;
+  if (firstBlock == 0u) dp.msiRings = 0;
   for (uint32_t block = firstBlock; block < kDpBlocks && block <= lastBlock; ++block) {
     trace(block);
     switch (block) {
@@ -521,13 +575,14 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
       if (dp.full23) program(dp, io, dp.tcl4, true);
       break;
     case kDpBlockTxComp:
-      program(dp, io, dp.txComp, false);
-      for (CeRing &r : dp.txCompExtra) program(dp, io, r, false);
-      if (dp.full23) program(dp, io, dp.wbm2sw5, false);
+      program(dp, io, dp.txComp, false, false, kMsiVecTxComp0, kDstIntWbmTx);
+      program(dp, io, dp.txCompExtra[0], false, false, kMsiVecTxComp2, kDstIntWbmTx);
+      program(dp, io, dp.txCompExtra[1], false, false, kMsiVecTxComp4, kDstIntWbmTx);
+      if (dp.full23) program(dp, io, dp.wbm2sw5, false, false, kMsiVecTxComp5, kDstIntWbmTx);
       break;
     case kDpBlockReoReinject: program(dp, io, dp.reoReinject, true); break;
-    case kDpBlockRel: program(dp, io, dp.rel3, false); break;
-    case kDpBlockReoExc: program(dp, io, dp.reoExc, false); break;
+    case kDpBlockRel: program(dp, io, dp.rel3, false, false, kMsiVecRel3, kDstIntRelOrExc); break;
+    case kDpBlockReoExc: program(dp, io, dp.reoExc, false, false, kMsiVecReoExc, kDstIntRelOrExc); break;
     case kDpBlockReoCmd: {
       program(dp, io, dp.reoCmd, true);
       for (uint32_t i = 0; i < dp.reoCmd.entries; ++i) {
@@ -537,7 +592,7 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
       dmaWmb();
       break;
     }
-    case kDpBlockReoStatus: program(dp, io, dp.reoStatus, false); break;
+    case kDpBlockReoStatus: program(dp, io, dp.reoStatus, false, false, kMsiVecReoStatus, kDstIntReoStatus); break;
     case kDpBlockReoSetup: {
       const uint32_t gen = io.read(io.ctx, kDpReoGenEnable);
       write(dp, io, kDpReoGenEnable, gen | kDpReoGenAgingList | kDpReoGenAgingFlush);
@@ -610,10 +665,12 @@ inline void dpProgramRange(Dp &dp, const ChipIo &io, uint32_t firstBlock, uint32
         dp.rxInContinuation[i] = false;
         dp.rxAmsduActive[i] = false;
       }
-      program(dp, io, dp.reo, false);
-      for (CeRing &r : dp.reoExtra) program(dp, io, r, false);
+      program(dp, io, dp.reo, false, false, kMsiVecReoBase, kDstIntReoRx);
+      for (uint32_t i = 0; i < kDpReoDstRings - 1; ++i)
+        program(dp, io, dp.reoExtra[i], false, false, kMsiVecReoBase + 1u + i, kDstIntReoRx);
       if (dp.full23)
-        for (CeRing &r : dp.reoFullExtra) program(dp, io, r, false);
+        for (uint32_t i = 0; i < kDpFullReoExtraRings; ++i)
+          program(dp, io, dp.reoFullExtra[i], false, false, kMsiVecReoBase + kDpReoDstRings + i, kDstIntReoRx);
       break;
     default: break;
     }

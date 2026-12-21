@@ -519,6 +519,40 @@ constexpr uint32_t kCeDstRingCtrlMaxLen = 0xffffu;
 constexpr uint32_t kRingBaseMsb = 0x04, kRingId = 0x08, kRingMisc = 0x10;
 constexpr uint32_t kSrcRingTpAddrLo = 0x1c, kSrcRingTpAddrHi = 0x20, kSrcRingConsumerInt0 = 0x30, kSrcRingConsumerInt1 = 0x34;
 constexpr uint32_t kDstRingHpAddrLo = 0x14, kDstRingHpAddrHi = 0x18, kDstRingProducerInt = 0x24;
+// WCN7850 SRNG MSI1/MSI2 registers in R0 (verified against live SM8635 qca_cld3_kiwi_v2 MMIO trace):
+//   +0x48 MSI1_BASE_LSB, +0x4c MSI1_BASE_MSB (bits 7:0 addr_hi, bit 8 MSI1_ENABLE), +0x50 MSI1_DATA,
+//   +0x54 PRODUCER_INT_SETUP_IX1 (MSI2 high-watermark; 0 disables MSI2).
+// kRingMisc (+0x10) carries no MSI enable bit on WCN7850 (stays 0x40 DST / 0x42 SRC).
+constexpr uint32_t kRingMsi1BaseLo = 0x48u, kRingMsi1BaseHi = 0x4cu, kRingMsi1Data = 0x50u;
+constexpr uint32_t kDstRingProducerInt2 = 0x54u;
+constexpr uint32_t kRingMsi1Enable = 1u << 8;
+constexpr uint32_t kRingMsiVecMask = 0x1fu;
+// DST PRODUCER_INT_SETUP (+0x24): bits 31:16 = timer threshold (8 us units), bits 15:0 = batch threshold (words).
+constexpr uint32_t kDstIntTimerShift = 16u, kDstIntBatchMask = 0xffffu;
+constexpr uint32_t kDstIntReoRx = (0x40u << kDstIntTimerShift) | 0u;      // 512 us timer, batch=0 (0x00400000)
+constexpr uint32_t kDstIntWbmTx = (0x20u << kDstIntTimerShift) | 0u;      // 256 us timer, batch=0 (0x00200000)
+constexpr uint32_t kDstIntRelOrExc = (0x01u << kDstIntTimerShift) | 8u;   // 8 us timer, 1 entry/8w (0x00010008)
+constexpr uint32_t kDstIntReoStatus = (0x01u << kDstIntTimerShift) | 28u; // 8 us timer, 1 entry/28w (0x0001001c)
+constexpr uint32_t kDstIntCeStatus = 4u;                                  // 0 us timer, 1 entry/4w (0x00000004)
+// MSI vector indices inside the 32-vector DesignWare iMSI bitmap (DBI[0x830], data & 0x1f),
+// matching SM8635 cnss2 user MSI partition: MHI=1..2, CE=3..12, WAKE=13, DP=14..31.
+constexpr uint32_t kMsiVecCeBase = 3u;     // CE pipe p -> 3 + p (CE1=4, CE2=5, CE7=10)
+constexpr uint32_t kMsiVecTxComp0 = 0x0eu; // WBM2SW0
+constexpr uint32_t kMsiVecTxComp4 = 0x0fu; // WBM2SW4
+constexpr uint32_t kMsiVecTxComp2 = 0x10u; // WBM2SW2
+constexpr uint32_t kMsiVecReoBase = 0x13u; // REO2SW1..4 -> 0x13..0x16, REO2SW5..8 -> 0x17..0x1a
+constexpr uint32_t kMsiVecReoStatus = 0x1bu;
+constexpr uint32_t kMsiVecRel3 = 0x1cu;    // WBM2SW3 (RX error release)
+constexpr uint32_t kMsiVecReoExc = 0x1cu;  // REO2SW0 (shared with rel3/MON_STATUS, matches Android)
+constexpr uint32_t kMsiVecTxComp5 = 0x1fu; // WBM2SW5 (when dp-full23=1)
+inline constexpr uint32_t msiEncodeData(uint32_t msiDataBase, uint32_t vec)
+{
+  return (msiDataBase & ~kRingMsiVecMask) | (vec & kRingMsiVecMask);
+}
+inline constexpr bool dpMsiShouldEnable(bool dpMsiArg, bool irqArg, bool irqAttached, uint64_t msiBus)
+{
+  return dpMsiArg && irqArg && irqAttached && msiBus != 0u;
+}
 // base_msb: the address's high bits (7:0) and the ring's size in 32-bit words (27:8). id: the ring's identifier (15:8) and the
 // descriptor's size in words (7:0). misc: bit 6 enables the ring, bit 1 switches the loop count off (source rings).
 constexpr uint32_t kRingBaseMsbAddrHi = 0xffu, kRingBaseMsbSizeShift = 8, kRingBaseMsbSizeMask = 0xfffffu;

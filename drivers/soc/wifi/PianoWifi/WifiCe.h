@@ -74,6 +74,9 @@ struct Ce {
   // counters and the last thing seen, for the log
   uint32_t sent = 0, received = 0, completions = 0, posted = 0, refused = 0, dropped = 0, bytesIn = 0, bytesOut = 0;
   uint32_t writes = 0;
+  uint64_t msiBus = 0;
+  uint32_t msiDataBase = 0, msiRings = 0;
+  bool msiEnabled = false;
   const char *error = nullptr;
 };
 
@@ -156,7 +159,8 @@ inline bool planRing(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, 
 
 // The registers of one ring. A ring the host produces into (the source and the destination rings) tells the chip where to write
 // its tail pointer; a ring the chip produces into (the destination-status ring) tells it where to write its head pointer.
-inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces)
+inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces, uint32_t msiVec = 0,
+                        uint32_t producerInt = 0)
 {
   const uint32_t sizeWords = r.entries * r.words;
   // The host's two indexes and the word the chip writes its own pointer into all start at zero, so that a ring programmed
@@ -164,19 +168,28 @@ inline void programRing(Ce &ce, const ChipIo &io, CeRing &r, bool hostProduces)
   r.ours = 0;
   r.taken = 0;
   if (r.theirs) *r.theirs = 0;
+  const bool msiOn = !hostProduces && ce.msiEnabled && ce.msiBus != 0u && producerInt != 0u;
+  if (msiOn) {
+    chipWrite(ce, io, r.r0 + kRingMsi1BaseLo, uint32_t(ce.msiBus & kRingAddrLowMask));
+    chipWrite(ce, io, r.r0 + kRingMsi1BaseHi, uint32_t((ce.msiBus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | kRingMsi1Enable);
+    chipWrite(ce, io, r.r0 + kRingMsi1Data, msiEncodeData(ce.msiDataBase, msiVec));
+  }
   chipWrite(ce, io, r.r0, uint32_t(r.bus & kRingAddrLowMask));
   chipWrite(ce, io, r.r0 + kRingBaseMsb,
             uint32_t((r.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) | (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift);
   chipWrite(ce, io, r.r0 + kRingId,
             (r.words & kRingIdEntrySizeMask) | (hostProduces ? 0u : (r.ringId & 0xffu) << kRingIdRingIdShift));
-  // No interrupt of any kind: no MSI address, no timer and no batch threshold (the owner polls).
   if (hostProduces) {
     chipWrite(ce, io, r.r0 + kSrcRingConsumerInt0, 0);
     chipWrite(ce, io, r.r0 + kSrcRingConsumerInt1, 0);
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     chipWrite(ce, io, r.r0 + kSrcRingTpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
   } else {
-    chipWrite(ce, io, r.r0 + kDstRingProducerInt, 0);
+    chipWrite(ce, io, r.r0 + kDstRingProducerInt, msiOn ? producerInt : 0u);
+    if (msiOn) {
+      chipWrite(ce, io, r.r0 + kDstRingProducerInt2, 0u);
+      ++ce.msiRings;
+    }
     chipWrite(ce, io, r.r0 + kDstRingHpAddrLo, uint32_t(r.theirsBus & kRingAddrLowMask));
     chipWrite(ce, io, r.r0 + kDstRingHpAddrHi, uint32_t(r.theirsBus >> kRingAddrHiShift));
   }
@@ -283,10 +296,40 @@ inline void ceBindShadow(Ce &ce, const uint32_t *shadow, unsigned count)
   }
 }
 
+// Configure opt-in MSI delivery for CE destination-status rings (CE1/2/7_DST_ST).
+// Default off (msiEnabled=false) keeps ceProgram() bit-identical and polled.
+inline void ceConfigureMsi(Ce &ce, bool enabled, uint64_t msiBus, uint32_t msiDataBase)
+{
+  const bool on = enabled && msiBus != 0u;
+  ce.msiEnabled = on;
+  ce.msiBus = on ? msiBus : 0u;
+  ce.msiDataBase = on ? msiDataBase : 0u;
+  ce.msiRings = 0;
+}
+
+// Disarm MSI1 registers and producer-interrupt thresholds on all CE destination-status rings (e.g. storm fallback).
+inline void ceDisableMsi(Ce &ce, const ChipIo &io)
+{
+  using namespace cedetail;
+  for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
+    CePipe &pipe = ce.pipes[i];
+    if (!pipe.hasDst || !pipe.status.r0) continue;
+    chipWrite(ce, io, pipe.status.r0 + kDstRingProducerInt, 0u);
+    chipWrite(ce, io, pipe.status.r0 + kRingMsi1BaseHi, 0u);
+    chipWrite(ce, io, pipe.status.r0 + kRingMsi1BaseLo, 0u);
+    chipWrite(ce, io, pipe.status.r0 + kRingMsi1Data, 0u);
+  }
+  ce.msiEnabled = false;
+  ce.msiBus = 0;
+  ce.msiDataBase = 0;
+  ce.msiRings = 0;
+}
+
 // The rings' registers, through the window. The destination ring also carries the largest buffer the chip may fill.
 inline void ceProgram(Ce &ce, const ChipIo &io)
 {
   using namespace cedetail;
+  ce.msiRings = 0;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
     CePipe &pipe = ce.pipes[i];
     if (pipe.hasSrc) programRing(ce, io, pipe.src, true);
@@ -296,7 +339,7 @@ inline void ceProgram(Ce &ce, const ChipIo &io)
     const uint32_t ctrl = (io.read(io.ctx, dstUnit + kCeDstRingCtrl) & ~kCeDstRingCtrlMaxLen) |
                           (kCeHostPipes[i].bufferBytes & kCeDstRingCtrlMaxLen);
     chipWrite(ce, io, dstUnit + kCeDstRingCtrl, ctrl);
-    programRing(ce, io, pipe.status, false);
+    programRing(ce, io, pipe.status, false, kMsiVecCeBase + pipe.pipe, kDstIntCeStatus);
   }
 }
 
