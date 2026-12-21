@@ -8,6 +8,10 @@ set -euo pipefail
 
 WINDOW_S="${WINDOW_S:-5}"
 ITERS="${ITERS:-1000000}"
+if ! [[ "${WINDOW_S}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: WINDOW_S must be a positive integer (got '${WINDOW_S}')" >&2
+  exit 2
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${TIMEBASE_PROBE_BIN:-${SCRIPT_DIR}/out/timebase-probe}"
 
@@ -35,15 +39,19 @@ echo "--- Microbenchmark (latency, monotonicity, scale ratio, hit rate) ---"
 echo "--- ${WINDOW_S}s system trap rate & WindowServer CPU window ---"
 t0="$(read_traps)"
 if [[ -n "${ws_pid}" ]]; then
-  ws0="$(ps -o cputime= -p "${ws_pid}" | tr -d ' ')"
-  ps0="$(ps -o %cpu= -p "${ws_pid}" | tr -d ' ')"
+  ws0="$(ps -o cputime= -p "${ws_pid}" 2>/dev/null | tr -d ' ' || true)"
+  ps0="$(ps -o %cpu= -p "${ws_pid}" 2>/dev/null | tr -d ' ' || true)"
 fi
 sleep "${WINDOW_S}"
 t1="$(read_traps)"
 if [[ -n "${ws_pid}" ]]; then
-  ws1="$(ps -o cputime= -p "${ws_pid}" | tr -d ' ')"
-  ps1="$(ps -o %cpu= -p "${ws_pid}" | tr -d ' ')"
-  echo "WindowServer: cputime ${ws0} -> ${ws1}, %cpu ${ps0}% -> ${ps1}%"
+  ws1="$(ps -o cputime= -p "${ws_pid}" 2>/dev/null | tr -d ' ' || true)"
+  ps1="$(ps -o %cpu= -p "${ws_pid}" 2>/dev/null | tr -d ' ' || true)"
+  if [[ -n "${ws0}" && -n "${ws1}" ]]; then
+    echo "WindowServer: cputime ${ws0} -> ${ws1}, %cpu ${ps0}% -> ${ps1}%"
+  else
+    echo "WindowServer: PID ${ws_pid} exited during sample window"
+  fi
 fi
 if [[ "${t0}" != "N/A" && "${t1}" != "N/A" ]]; then
   delta=$((t1 - t0))

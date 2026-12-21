@@ -88,7 +88,9 @@ main(int argc, char **argv)
 	}
 	clock_gettime(CLOCK_MONOTONIC_RAW, &cwall1);
 	uint64_t cont_end = cont_prev;
-	if (mach_continuous_time() < mach_absolute_time()) {
+	uint64_t a = mach_absolute_time();
+	uint64_t c = mach_continuous_time();
+	if (c < a) {
 		cont_lt_abs++;
 	}
 
