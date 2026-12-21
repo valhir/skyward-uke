@@ -877,13 +877,13 @@ static void test_device_properties_adt_injection(void)
     mc_size slen = muyu_core_format_applied(&cfg, &res, summary, sizeof(summary));
     assert(slen > 0 && strstr(summary, "dpr=8/8") != NULL);
 
-    // Atomic failure checks: invalid path, reserved "name" key, out-of-space cap.
+    // Atomic failure checks: invalid path, reserved "name"/chosen keys, out-of-range len, out-of-space cap.
     uint8_t snap[2048];
     memcpy(snap, adt, tlen);
     mc_size saved_len = tlen;
     static struct muyu_core_config bad_cfg;
     muyu_core_init_defaults(&bad_cfg);
-    bad_cfg.devprop_count = 3U;
+    bad_cfg.devprop_count = 7U;
     strcpy(bad_cfg.devprops[0].path, "no-leading-slash");
     strcpy(bad_cfg.devprops[0].key, "k");
     strcpy(bad_cfg.devprops[1].path, "/chosen");
@@ -891,13 +891,29 @@ static void test_device_properties_adt_injection(void)
     strcpy(bad_cfg.devprops[2].path, "/chosen/new-node");
     strcpy(bad_cfg.devprops[2].key, "k");
     bad_cfg.devprops[2].len = 4U;
+    strcpy(bad_cfg.devprops[3].path, "/chosen");
+    strcpy(bad_cfg.devprops[3].key, "Misc.Debug.DevProxy");
+    bad_cfg.devprops[3].len = 4U;
+    strcpy(bad_cfg.devprops[4].path, "/chosen");
+    strcpy(bad_cfg.devprops[4].key, "devproxy");
+    bad_cfg.devprops[4].len = 4U;
+    strcpy(bad_cfg.devprops[5].path, "/chosen");
+    strcpy(bad_cfg.devprops[5].key, "muyucore-applied");
+    bad_cfg.devprops[5].len = 4U;
+    strcpy(bad_cfg.devprops[6].path, "/chosen");
+    strcpy(bad_cfg.devprops[6].key, "oversized");
+    bad_cfg.devprops[6].len = MUYU_CORE_MAX_DEVPROP_VAL + 1U;
     memset(&res, 0, sizeof(res));
     assert(muyu_core_apply_device_properties(adt, &tlen, tlen + 16U, &bad_cfg, &res) == 0);
-    assert(res.devprops_applied == 0U && res.devprops_failed == 3U);
+    assert(res.devprops_applied == 0U && res.devprops_failed == 7U);
     assert(tlen == saved_len && memcmp(adt, snap, saved_len) == 0);
     assert(res.diags[0].is_patch == 2U && res.diags[0].status == MC_DEVPROP_INVALID_PATH);
     assert(res.diags[1].is_patch == 2U && res.diags[1].status == MC_DEVPROP_INVALID_KEY);
     assert(res.diags[2].is_patch == 2U && res.diags[2].status == MC_DEVPROP_NO_SPACE);
+    assert(res.diags[3].is_patch == 2U && res.diags[3].status == MC_DEVPROP_INVALID_KEY);
+    assert(res.diags[4].is_patch == 2U && res.diags[4].status == MC_DEVPROP_INVALID_KEY);
+    assert(res.diags[5].is_patch == 2U && res.diags[5].status == MC_DEVPROP_INVALID_KEY);
+    assert(res.diags[6].is_patch == 2U && res.diags[6].status == MC_DEVPROP_ADT_INVALID);
 }
 
 int main(void)

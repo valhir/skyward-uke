@@ -492,7 +492,7 @@ inline bool kernelReadBootArg(const char *key, RawValue *out)
 {
   if (!key || !out) return false;
   char buf[sizeof(out->text)] = {};
-  if (!PE_parse_boot_argn(key, buf, int(sizeof(buf)))) return false;
+  if (!PE_parse_boot_arg_str(key, buf, int(sizeof(buf)))) return false;
   buf[sizeof(buf) - 1] = '\0';
   out->kind = ValueKind::String;
   return mcCopyStr(out->text, sizeof(out->text), buf, mcStrLen(buf));

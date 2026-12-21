@@ -2532,6 +2532,13 @@ static enum muyu_core_devprop_status mc_apply_single_devprop(
     if (klen == 0 || klen >= MUYU_CORE_MAX_DEVPROP_KEY || mc_streq(dp->key, "name")) {
         return MC_DEVPROP_INVALID_KEY;
     }
+    if (mc_streq(dp->path, "/chosen") &&
+        (mc_streq(dp->key, "Misc.Debug.DevProxy") ||
+         mc_streq(dp->key, "devproxy") ||
+         mc_streq(dp->key, "muyucore-applied"))) {
+        return MC_DEVPROP_INVALID_KEY;
+    }
+    if (dp->len > MUYU_CORE_MAX_DEVPROP_VAL) return MC_DEVPROP_ADT_INVALID;
     if (*tlen < 8U || *tlen > cap) return MC_DEVPROP_ADT_INVALID;
 
     // Validate full ADT before mutating anything so errors stay atomic.

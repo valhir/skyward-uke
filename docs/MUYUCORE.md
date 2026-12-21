@@ -61,10 +61,14 @@ ADT space exhaustion leave the tree untouched for that entry and record a diagno
 
 Value encoding in the ADT:
 
-- `string`: UTF-8/ASCII bytes including trailing NUL (`<= 127` bytes)
+- `string`: UTF-8/ASCII bytes including trailing NUL (`<= 127` bytes) — do **not** use `<string>` for numeric properties; use `<integer>` so ADT consumers decode canonical LE integers unambiguously
 - `integer`: 4-byte little-endian `uint32_t` (or 8-byte LE `uint64_t` if `> UINT32_MAX`)
 - `bool`: 4-byte little-endian `uint32_t` (`0` or `1`)
 - `data`: raw bytes (`<= 128` bytes)
+
+Reserved `/chosen` keys (`Misc.Debug.DevProxy`, `devproxy`, `muyucore-applied`) and `name` on any
+node are rejected (`invalid-key`) to prevent `DeviceProperties.Add` from bypassing `Misc.Debug`
+gates or spoofing loader metadata.
 
 | Key | Type | Default | Valid Range / Values | Target Consumer | Device Verified |
 | --- | --- | --- | --- | --- | --- |

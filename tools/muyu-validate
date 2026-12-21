@@ -22,6 +22,7 @@ UPPER_ALNUM_RE = re.compile(r"^[0-9A-Z]+$")
 
 TOP_KEYS = {"DeviceProperties", "NVRAM", "Kernel", "Misc", "PlatformInfo"}
 DEVPROP_KEYS = {"Add"}
+RESERVED_CHOSEN_KEYS = {"Misc.Debug.DevProxy", "devproxy", "muyucore-applied"}
 NVRAM_KEYS = {"Add", "Delete"}
 KERNEL_KEYS = {"Block", "Patch"}
 BLOCK_KEYS = {"Identifier", "Arch", "Comment", "Enabled", "MinKernel", "MaxKernel", "Strategy"}
@@ -160,6 +161,8 @@ def validate_data(data: object) -> list[str]:
                             dp_count += 1
                             if not isinstance(k, str) or not k or len(k) >= MAX_DEVPROP_KEY_LEN or k == "name":
                                 errors.append(f"DeviceProperties.Add.{path}: invalid property key {k!r}")
+                            elif path == "/chosen" and k in RESERVED_CHOSEN_KEYS:
+                                errors.append(f"DeviceProperties.Add.{path}: reserved property key {k!r}")
                             else:
                                 try:
                                     k.encode("ascii")
@@ -576,6 +579,11 @@ def self_test() -> int:
                     "big": b"\x00" * (MAX_DEVPROP_VAL_LEN + 1),
                     "neg": -1,
                 },
+                "/chosen": {
+                    "Misc.Debug.DevProxy": True,
+                    "devproxy": 1,
+                    "muyucore-applied": "spoof",
+                },
             }
         }
     }
@@ -586,6 +594,9 @@ def self_test() -> int:
     assert any("invalid property key 'kkk" in e for e in dpe), dpe
     assert any("data exceeds" in e for e in dpe), dpe
     assert any("0..UINT64_MAX" in e for e in dpe), dpe
+    assert any("reserved property key 'Misc.Debug.DevProxy'" in e for e in dpe), dpe
+    assert any("reserved property key 'devproxy'" in e for e in dpe), dpe
+    assert any("reserved property key 'muyucore-applied'" in e for e in dpe), dpe
 
     # 10. Valid custom config with DeviceProperties, PlatformInfo, DevProxy, Kernel.Block/Patch passes.
     good = {
