@@ -4,6 +4,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <libkern/libkern.h>
 #include <libkern/c++/OSSymbol.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -258,11 +259,91 @@ void irqArm()
   if (!wasArmed) (void)armcpu_spi_set_enabled(gIrqLine.id, true);
 }
 
-bool domainInfo(DomainInfo &info)
+enum class TakeoverStep : uint8_t {
+  none,
+  warm,
+  domain,
+  park,
+  utmiClocks,
+  qsUtmi,
+  softReset,
+  postResetWarm,
+  netFifo,
+  gadgetInit,
+  qsSession,
+  gadgetRun,
+};
+
+constexpr unsigned kMaxTakeoverAttempts = 5;
+constexpr unsigned kRetryBackoffMs[kMaxTakeoverAttempts] = {500, 1000, 2000, 4000, 0};
+TakeoverStep gFailStep = TakeoverStep::none;
+char gFailReason[160] = "none";
+char gDiagLine[256] = "";
+char gPhyFallbackState[64] = "not-needed";
+bool gPhyFallbackTried = false;
+
+void setFail(TakeoverStep step, const char *fmt, ...)
 {
-  if (!domain.borrow() || !gIdentityReady) return false;
+  gFailStep = step;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(gFailReason, sizeof gFailReason, fmt, ap);
+  va_end(ap);
+}
+
+bool isPhyClockFailure(TakeoverStep step)
+{
+  return step == TakeoverStep::park || step == TakeoverStep::utmiClocks ||
+         step == TakeoverStep::softReset || step == TakeoverStep::postResetWarm ||
+         step == TakeoverStep::gadgetInit || step == TakeoverStep::gadgetRun;
+}
+
+void formatDiagLocked(char *out, size_t cap)
+{
+  const uint32_t gdsc = load(kGcc + kGccUsb30Gdsc);
+  const uint32_t mst = load(kGcc + kGccUsb30Master);
+  const uint32_t slp = load(kGcc + kGccUsb30Sleep);
+  const uint32_t utmi = load(kGcc + kGccUsb30MockUtmi);
+  const uint32_t noc = load(kGcc + kGccCfgNocUsb3Axi);
+  const uint32_t agg = load(kGcc + kGccAggreUsb3Axi);
+  const uint32_t tcsr2 = load(kTcsrUsb2ClkRef);
+  const uint32_t eud = load(kEudEnable);
+  uint32_t gctl = 0, gsts = 0, dctl = 0, dsts = 0, qsGen = 0, qsHs = 0, qsSs = 0;
+  const bool clocked = gHal.glueClocked() && !gMapFailures;
+  if (clocked) {
+    gctl = device.rd(dwc3::GCTL);
+    gsts = device.rd(dwc3::GSTS);
+    dctl = device.rd(dwc3::DCTL);
+    dsts = device.rd(dwc3::DSTS);
+    qsGen = load(kQscratch + kQsGeneralCfg);
+    qsHs = load(kQscratch + kQsHsPhyCtrl);
+    qsSs = load(kQscratch + kQsSsPhyCtrl);
+  }
+  uint32_t fsr = 0;
+  if (gIdentityReady && gSmmu.va) {
+    Sm8750AppsSmmuGuard guard(0x55484231u);
+    if (guard.held) fsr = smmuRd(gIdentity.cb() + kCbFsr);
+  }
+  snprintf(out, cap,
+           "clk=%u mapfail=%u gdsc=%08x mst=%08x slp=%08x utmi=%08x noc=%08x agg=%08x "
+           "tcsr2=%08x eud=%08x gctl=%08x gsts=%08x dctl=%08x dsts=%08x "
+           "qs=%08x/%08x/%08x cmd=%08x fsr=%08x",
+           clocked ? 1u : 0u, gMapFailures, gdsc, mst, slp, utmi, noc, agg,
+           tcsr2, eud, gctl, gsts, dctl, dsts,
+           qsGen, qsHs, qsSs, gadget.stats.lastCmdFailure, fsr);
+}
+
+bool domainInfo(DomainInfo &info, const char **why = nullptr)
+{
+  if (!domain.borrow() || !gIdentityReady) {
+    if (why) *why = "domain-not-ready";
+    return false;
+  }
   Sm8750AppsSmmuGuard guard(0x55484231u);
-  if (!guard.held) return false;
+  if (!guard.held) {
+    if (why) *why = "smmu-lock-timeout";
+    return false;
+  }
   info.state = uint32_t(domain.state);
   info.table = gIdentityPa;
   info.slot = gIdentity.slot;
@@ -271,73 +352,179 @@ bool domainInfo(DomainInfo &info)
   info.fsr = smmuRd(gIdentity.cb() + kCbFsr);
   info.net = network && lease.canPoll() && gadget.netLinkUp();
   info.configured = lease.state == kHoDevice && gadget.configured();
+  if (info.fsr & kFsrFaults) {
+    if (why) *why = "domain-fsr-fault";
+    return false;
+  }
+  if (!validDomain(info, kFsrFaults)) {
+    if (why) *why = "domain-invalid";
+    return false;
+  }
+  if (smmuRd(0x800 + 4 * info.slot) != (0x80000000u | kUsbStream)) {
+    if (why) *why = "smmu-smr-changed";
+    return false;
+  }
+  if ((smmuRd(0xc00 + 4 * info.slot) & kS2crFields) != info.bank) {
+    if (why) *why = "smmu-s2cr-changed";
+    return false;
+  }
   uint64_t stamp = 0;
-  return validDomain(info, kFsrFaults) &&
-         smmuRd(0x800 + 4 * info.slot) == (0x80000000u | kUsbStream) &&
-         (smmuRd(0xc00 + 4 * info.slot) & kS2crFields) == info.bank &&
-         !identityOwners(gIdentity, smmuRd, stamp) &&
-         verifySmmuIdentity(gIdentity, info.table, smmuRd, [](uint32_t, uint32_t, uint32_t, uint32_t) {});
+  if (identityOwners(gIdentity, smmuRd, stamp)) {
+    if (why) *why = "smmu-owner-conflict";
+    return false;
+  }
+  if (!verifySmmuIdentity(gIdentity, info.table, smmuRd, [](uint32_t, uint32_t, uint32_t, uint32_t) {})) {
+    if (why) *why = "smmu-verify-failed";
+    return false;
+  }
+  return true;
 }
 
 bool sessionWord(uint32_t off, uint32_t set, uint32_t clear = 0)
 {
   if (!device.clocked()) return false;
   const uint64_t pa = kQscratch + off;
-  const uint32_t value = (load(pa) | set) & ~clear;
-  if (!device.clocked()) return false;
+  const uint32_t before = load(pa);
+  if (before == ~0u || !device.clocked()) return false;
+  const uint32_t value = (before | set) & ~clear;
   store(pa, value);
-  return load(pa) == value;
+  if (!device.clocked()) return false;
+  const uint32_t after = load(pa);
+  const uint32_t mask = set | clear;
+  return after != ~0u && (after & mask) == (set & ~clear);
 }
 
-bool warmDevice()
+bool warmDeviceWhy(char *why, size_t cap)
 {
-  if (!device.clocked()) return false;
-  const uint32_t ip = device.rd(dwc3::GSNPSID) >> 16;
-  return (ip == 0x5533 || ip == 0x3331 || ip == 0x3332) &&
-         ((device.rd(dwc3::GHWPARAMS3) >> 18) & 31) >= 3 &&
-         dwc3::roleOf(device.rd(dwc3::GCTL)) == dwc3::ROLE_DEVICE &&
-         !(device.rd(dwc3::GSTS) & kGstsCurmodMask) && !gMapFailures;
+  auto bad = [&](const char *fmt, ...) {
+    if (why && cap) {
+      va_list ap;
+      va_start(ap, fmt);
+      vsnprintf(why, cap, fmt, ap);
+      va_end(ap);
+    }
+    return false;
+  };
+  if (gMapFailures) return bad("map-failures(%u)", gMapFailures);
+  if (!device.clocked()) return bad("glue-unclocked");
+  const uint32_t gsnpsid = device.rd(dwc3::GSNPSID);
+  const uint32_t ip = gsnpsid >> 16;
+  if (ip != 0x5533 && ip != 0x3331 && ip != 0x3332) return bad("bad-gsnpsid(%08x)", gsnpsid);
+  const uint32_t hw3 = device.rd(dwc3::GHWPARAMS3);
+  const unsigned in = (hw3 >> 18) & 31;
+  if (in < 3) return bad("too-few-in-eps(%u)", in);
+  const uint32_t gctl = device.rd(dwc3::GCTL);
+  if (dwc3::roleOf(gctl) != dwc3::ROLE_DEVICE) return bad("not-device-role(gctl=%08x)", gctl);
+  const uint32_t gsts = device.rd(dwc3::GSTS);
+  if (gsts & kGstsCurmodMask) return bad("curmod-not-device(gsts=%08x)", gsts);
+  return true;
 }
+
+bool warmDevice() { return warmDeviceWhy(nullptr, 0); }
 
 bool takeover()
 {
   irqDisarm();
+  gFailStep = TakeoverStep::none;
+  strlcpy(gFailReason, "none", sizeof gFailReason);
+  char whyBuf[96] = "";
+  if (!warmDeviceWhy(whyBuf, sizeof whyBuf)) {
+    setFail(TakeoverStep::warm, "warm:%s", whyBuf);
+    return false;
+  }
   DomainInfo info;
-  if (!warmDevice() || !domainInfo(info)) return false;
+  const char *domWhy = nullptr;
+  if (!domainInfo(info, &domWhy)) {
+    setFail(TakeoverStep::domain, "domain:%s (fsr=%08x)", domWhy ? domWhy : "unknown", info.fsr);
+    return false;
+  }
   device.pending = 0;
   gadget.bind(&device, 1, uint16_t(gArgs.pid), 0, network);
-  if (!parkDevice(device, gadget)) return false;
+  if (!parkDevice(device, gadget)) {
+    setFail(TakeoverStep::park, "park:failed (clocked=%u gctl=%08x dctl=%08x dsts=%08x)",
+            device.clocked() ? 1u : 0u, device.clocked() ? device.rd(dwc3::GCTL) : 0u,
+            device.clocked() ? device.rd(dwc3::DCTL) : 0u, device.clocked() ? device.rd(dwc3::DSTS) : 0u);
+    return false;
+  }
+  const char *clkWhy = nullptr;
+  if (!ensureDeviceUtmiClocks(gHal, &clkWhy)) {
+    setFail(TakeoverStep::utmiClocks, "utmi-clocks:%s", clkWhy ? clkWhy : "failed");
+    return false;
+  }
   if (gArgs.utmi) {
-    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkDis)) return false;
+    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkDis)) {
+      setFail(TakeoverStep::qsUtmi, "qs:utmi-dis (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+      return false;
+    }
     IODelay(100);
-    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw)) return false;
+    if (!sessionWord(kQsGeneralCfg, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw)) {
+      setFail(TakeoverStep::qsUtmi, "qs:utmi-sel (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+      return false;
+    }
     IODelay(100);
-    if (!sessionWord(kQsGeneralCfg, 0, kQsPipeUtmiClkDis)) return false;
+    if (!sessionWord(kQsGeneralCfg, 0, kQsPipeUtmiClkDis)) {
+      setFail(TakeoverStep::qsUtmi, "qs:utmi-en (gen=%08x)", device.clocked() ? load(kQscratch + kQsGeneralCfg) : 0u);
+      return false;
+    }
   }
   uint32_t waited = 0;
-  if (!gadget.softReset((device.rd(dwc3::GSNPSID) >> 16) != 0x5533, &waited) ||
-      !warmDevice()) return false;
+  if (!gadget.softReset((device.rd(dwc3::GSNPSID) >> 16) != 0x5533, &waited)) {
+    setFail(TakeoverStep::softReset, "softreset:failed (waited=%uus gctl=%08x dctl=%08x dsts=%08x)",
+            waited, device.clocked() ? device.rd(dwc3::GCTL) : 0u,
+            device.clocked() ? device.rd(dwc3::DCTL) : 0u, device.clocked() ? device.rd(dwc3::DSTS) : 0u);
+    return false;
+  }
+  if (!warmDeviceWhy(whyBuf, sizeof whyBuf)) {
+    setFail(TakeoverStep::postResetWarm, "post-reset:%s", whyBuf);
+    return false;
+  }
   if (network) {
     using namespace dwc3;
     const auto hw = device.rd(GHWPARAMS3);
     const unsigned in = (hw >> 18) & 31, total = (hw >> 12) & 63;
-    if (in < kNetInEndpoints || total < in + kNetInEndpoints) return false;
+    if (in < kNetInEndpoints || total < in + kNetInEndpoints) {
+      setFail(TakeoverStep::netFifo, "net:ep-count (in=%u total=%u)", in, total);
+      return false;
+    }
     uint8_t packets[TxFifoPlan::kMax] = {};
     packets[notifyEp(0)] = packets[kNetNotifyEp] = 1;
     packets[bulkEp(0)] = 4;
     packets[kNetBulkEp] = 12;
     const auto ip = device.rd(GSNPSID) >> 16;
-    const auto plan = planTxFifos(packets, kNetInEndpoints, device.rd(GTXFIFOSIZ0),
+    const auto fifo0 = device.rd(GTXFIFOSIZ0);
+    const auto plan = planTxFifos(packets, kNetInEndpoints, fifo0,
         txFifoRamWords(device.rd(GHWPARAMS1), device.rd(GHWPARAMS6), device.rd(GHWPARAMS7)),
         txFifoWordBytes(device.rd(GHWPARAMS0), device.rd(GHWPARAMS6), ip == 0x3332), ip != 0x5533);
-    if (plan.error) return false;
+    if (plan.error) {
+      setFail(TakeoverStep::netFifo, "net:txfifo:%s (fifo0=%08x)", plan.error, fifo0);
+      return false;
+    }
     gadget.setTxFifoPlan(plan);
   }
-  if (!gadget.init() || !sessionWord(kQsSsPhyCtrl, kQsLane0PwrPresent) ||
-      !sessionWord(kQsHsPhyCtrl, kQsUtmiOtgVbusValid | kQsSwSessvldSel) || !gadget.run(50)) {
+  if (!gadget.init()) {
+    setFail(TakeoverStep::gadgetInit, "gadget-init (cmdfail=%08x gctl=%08x)", gadget.stats.lastCmdFailure,
+            device.clocked() ? device.rd(dwc3::GCTL) : 0u);
     (void)parkDevice(device, gadget);
     return false;
   }
+  if (!sessionWord(kQsSsPhyCtrl, kQsLane0PwrPresent)) {
+    setFail(TakeoverStep::qsSession, "qs:ss-lane0 (ss=%08x)", device.clocked() ? load(kQscratch + kQsSsPhyCtrl) : 0u);
+    (void)parkDevice(device, gadget);
+    return false;
+  }
+  if (!sessionWord(kQsHsPhyCtrl, kQsUtmiOtgVbusValid | kQsSwSessvldSel)) {
+    setFail(TakeoverStep::qsSession, "qs:hs-vbus (hs=%08x)", device.clocked() ? load(kQscratch + kQsHsPhyCtrl) : 0u);
+    (void)parkDevice(device, gadget);
+    return false;
+  }
+  if (!gadget.run(50)) {
+    setFail(TakeoverStep::gadgetRun, "gadget-run (cmdfail=%08x dctl=%08x dsts=%08x)",
+            gadget.stats.lastCmdFailure, device.clocked() ? device.rd(dwc3::DCTL) : 0u,
+            device.clocked() ? device.rd(dwc3::DSTS) : 0u);
+    (void)parkDevice(device, gadget);
+    return false;
+  }
+  strlcpy(gFailReason, "ok", sizeof gFailReason);
   return true;
 }
 
@@ -367,12 +554,24 @@ void worker(void *ctx, wait_result_t)
   uint64_t lastIrqHits = __atomic_load_n(&gIrqHits, __ATOMIC_RELAXED);
   bool lastWoke = false;
   bool irqReportedActive = irqUsable();
+  unsigned takeoverAttempts = 0;
+  uint64_t nextTakeoverMs = 0;
+  bool reportedWaitingClocks = false;
   service->setProperty("piano-usb-irq-active", irqReportedActive);
   for (;;) {
     const uint32_t seen = activity.now();
     unsigned delay = 100;
     bool irqNow = false;
     bool irqFellBack = false;
+    bool publishFail = false;
+    bool publishOk = false;
+    bool publishWaitingClocks = false;
+    char failCopy[sizeof gFailReason] = "";
+    char diagCopy[sizeof gDiagLine] = "";
+    char phyCopy[sizeof gPhyFallbackState] = "";
+    unsigned attemptSnap = 0;
+    bool ranPhyFallback = false;
+    bool phyFallbackOk = false;
     IOLockLock(deviceGate);
     if (__atomic_load_n(&deviceStopping, __ATOMIC_ACQUIRE)) {
       irqDisarm();
@@ -380,8 +579,54 @@ void worker(void *ctx, wait_result_t)
       service->release();
       return;
     }
-    if (!suspending && lease.awake && lease.state == kHoStarting && device.clocked())
-      lease.state = takeover() ? kHoDevice : kHoFailed;
+    if (!suspending && lease.awake && lease.state == kHoStarting) {
+      if (!device.clocked()) {
+        if (!reportedWaitingClocks) {
+          reportedWaitingClocks = true;
+          publishWaitingClocks = true;
+          formatDiagLocked(gDiagLine, sizeof gDiagLine);
+          strlcpy(diagCopy, gDiagLine, sizeof diagCopy);
+        }
+      } else {
+        const uint64_t now = nowMs();
+        if (now >= nextTakeoverMs) {
+          ++takeoverAttempts;
+          attemptSnap = takeoverAttempts;
+          if (takeover()) {
+            lease.state = kHoDevice;
+            takeoverAttempts = 0;
+            nextTakeoverMs = 0;
+            reportedWaitingClocks = false;
+            publishOk = true;
+            strlcpy(phyCopy, gPhyFallbackState, sizeof phyCopy);
+          } else {
+            formatDiagLocked(gDiagLine, sizeof gDiagLine);
+            if (!gArgs.handoff && !gPhyFallbackTried && isPhyClockFailure(gFailStep)) {
+              gPhyFallbackTried = true;
+              ranPhyFallback = true;
+              const char *phyWhy = nullptr;
+              phyFallbackOk = coldEusb2Phy(gHal, &phyWhy);
+              snprintf(gPhyFallbackState, sizeof gPhyFallbackState, "%s",
+                       phyFallbackOk ? "ok" : (phyWhy ? phyWhy : "failed"));
+            }
+            strlcpy(failCopy, gFailReason, sizeof failCopy);
+            strlcpy(diagCopy, gDiagLine, sizeof diagCopy);
+            strlcpy(phyCopy, gPhyFallbackState, sizeof phyCopy);
+            publishFail = true;
+            if (!gArgs.handoff && takeoverAttempts < kMaxTakeoverAttempts) {
+              const unsigned backoff = kRetryBackoffMs[takeoverAttempts - 1];
+              nextTakeoverMs = now + backoff;
+              if (backoff < delay) delay = backoff;
+            } else {
+              lease.state = kHoFailed;
+            }
+          }
+        } else {
+          const uint64_t rem = nextTakeoverMs - now;
+          if (rem < delay) delay = unsigned(rem);
+        }
+      }
+    }
     if (lease.canPoll()) {
       if (!device.clocked() || !gadget.deviceRole()) {
         irqDisarm();
@@ -428,6 +673,25 @@ void worker(void *ctx, wait_result_t)
     if (irqReportedActive != irqNow) {
       irqReportedActive = irqNow;
       service->setProperty("piano-usb-irq-active", irqNow);
+    }
+    if (publishWaitingClocks) {
+      note("waiting for USB30 glue clocks [%s]", diagCopy);
+      service->setProperty("piano-usb-fail-reason", "waiting-clocks");
+      service->setProperty("piano-usb-diag", diagCopy);
+    } else if (publishOk) {
+      if (attemptSnap > 1 || strcmp(phyCopy, "not-needed") != 0)
+        note("takeover succeeded on attempt %u (phy-fallback=%s)", attemptSnap, phyCopy);
+      service->setProperty("piano-usb-fail-reason", "ok");
+      service->setProperty("piano-usb-attempts", uint32_t(attemptSnap), 32);
+      service->setProperty("piano-usb-phy-fallback", phyCopy);
+    } else if (publishFail) {
+      note("takeover attempt %u/%u failed: %s [%s]%s%s", attemptSnap,
+           gArgs.handoff ? 1u : kMaxTakeoverAttempts, failCopy, diagCopy,
+           ranPhyFallback ? "; phy-fallback=" : "", ranPhyFallback ? phyCopy : "");
+      service->setProperty("piano-usb-fail-reason", failCopy);
+      service->setProperty("piano-usb-diag", diagCopy);
+      service->setProperty("piano-usb-attempts", uint32_t(attemptSnap), 32);
+      service->setProperty("piano-usb-phy-fallback", phyCopy);
     }
     if (previous != status) {
       service->setProperty("piano-usb-state", handoffStateName(status & 255));

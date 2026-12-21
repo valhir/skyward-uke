@@ -87,6 +87,40 @@ int main() {
   assert(!coldDevice(blocked) && !blocked.regs.count(kGcc+kGccQusb2PhyBcr));
   assert(coldDevice(cold) && cold.rd(kEusb+0x5c)==0xc8 && cold.rd(kEusb+0x58)==0);
   assert(!(cold.rd(kEusb+0x50)&2) && (cold.rd(kEusb+0x64)&12)==4);
+  // Warm-glue / cold-UTMI+PHY fallback helpers (non-fastboot cold boot).
+  {
+    struct PartialMock : Mock {
+      void wr(uint64_t a, uint32_t v) {
+        if (a == kGcc+kGccUsb30MockUtmi && (v & 1)) v &= ~kCbcrClkOff;
+        Mock::wr(a, v);
+      }
+    } partial;
+    partial.regs[kGcc+kGccUsb30MockUtmi] = kCbcrClkOff;
+    partial.regs[kTcsrUsb2ClkRef] = 0;
+    const char *why = nullptr;
+    assert(ensureDeviceUtmiClocks(partial, &why) && why == nullptr);
+    assert(partial.rd(kGcc+kGccUsb30MockUtmi) == 1 && partial.rd(kTcsrUsb2ClkRef) == 1);
+    assert(partial.rd(kGcc+kGccUsb30MockUtmiRcg+4) == kRcgMockUtmiCfg);
+    // Already-running UTMI and TCSR USB2 ref clock are a zero-write no-op.
+    const auto wBefore = partial.writes;
+    assert(ensureDeviceUtmiClocks(partial, &why) && partial.writes == wBefore);
+    // Active EUD blocks both ensureDeviceUtmiClocks and coldEusb2Phy.
+    partial.regs[kEudEnable] = 1;
+    assert(!coldEusb2Phy(partial, &why) && partial.writes == wBefore);
+    // Host mode blocks coldEusb2Phy.
+    partial.regs[kEudEnable] = 0;
+    partial.regs[kDwc3+kGctl] = kPrtcapHost << kGctlPrtcapShift;
+    assert(!coldEusb2Phy(partial, &why) && partial.writes == wBefore);
+    // Running device controller blocks coldEusb2Phy.
+    partial.regs[kDwc3+kGctl] = kPrtcapDevice << kGctlPrtcapShift;
+    partial.regs[kDwc3+kDctl] = kDctlRunStop;
+    assert(!coldEusb2Phy(partial, &why) && partial.writes == wBefore);
+    // Halted device mode with glue on and EUD off runs the eUSB2 PHY sequence.
+    partial.regs[kDwc3+kDctl] = 0;
+    partial.regs[kDwc3+kDsts] = kDstsDevCtrlHlt;
+    assert(coldEusb2Phy(partial, &why) && partial.rd(kEusb+0x5c)==0xc8 && partial.rd(kEusb+0x58)==0);
+    assert(!(partial.rd(kEusb+0x50)&2) && (partial.rd(kEusb+0x64)&12)==4);
+  }
   using namespace pianoucsi;
   muyuadsp::ConnectorEpoch e;
   ConnectorStatus s{};
