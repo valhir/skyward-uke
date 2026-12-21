@@ -9,6 +9,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERDICT_PY="${SCRIPT_DIR}/macos-lab/verdict.py"
+DELTA_PY="${SCRIPT_DIR}/macos-lab/delta.py"
 MUYU_LAB_LOCAL="${SCRIPT_DIR}/macos-lab/muyu-lab"
 
 TAG="iter-$(date +%Y%m%dT%H%M%S)"
@@ -22,6 +23,9 @@ USER_NAME="${MUYU_USER:-muyu}"
 OUTPUT_DIR="${MUYU_BUILD_DIR:-$HOME/muyu-build/latest}"
 BOOT_IMG=""
 BOOT_BIN=""
+BASE_BOOT_BIN="${MUYU_BASE_BOOT_BIN:-}"
+USE_DELTA=1
+ESP_LABEL="${MUYU_ESP_LABEL:-MACOS_ESP}"
 BOOT_MODE="auto"
 CP1_READY=0
 ROUNDS="${MUYU_ROUNDS:-3}"
@@ -54,6 +58,10 @@ while [ $# -gt 0 ]; do
         --output) OUTPUT_DIR="$2"; shift 2 ;;
         --boot-img) BOOT_IMG="$2"; shift 2 ;;
         --boot-bin) BOOT_BIN="$2"; shift 2 ;;
+        --base-boot-bin) BASE_BOOT_BIN="$2"; shift 2 ;;
+        --delta) USE_DELTA=1; shift ;;
+        --no-delta|--full-deploy) USE_DELTA=0; shift ;;
+        --esp-label) ESP_LABEL="$2"; shift 2 ;;
         --boot-mode) BOOT_MODE="$2"; shift 2 ;;
         --cp1-ready) CP1_READY=1; shift ;;
         --esp) ESP_MODE=1; shift ;;
@@ -156,6 +164,23 @@ ITER_START_MS="$(now_ms)"
 FAILED=0
 ESP_DEPLOYED=0
 
+sha256_local() {
+    local f="$1"
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$f" | awk '{print $1}' | tr 'A-F' 'a-f'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$f" | awk '{print $1}' | tr 'A-F' 'a-f'
+    else
+        echo ""
+    fi
+}
+
+snapshot_boot_bin() {
+    local src="$1" dst="$2"
+    [ -f "$src" ] || return 0
+    cp -c -f "$src" "$dst" 2>/dev/null || cp -f "$src" "$dst" 2>/dev/null || true
+}
+
 # --- Step 1: --kext-fast build (+ optional provenance) ---
 s_ms="$(now_ms)"
 if [ "$SKIP_BUILD" = "1" ]; then
@@ -170,6 +195,9 @@ else
     if [ "$DRY_RUN" = "1" ]; then
         record_step "build" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: ${build_cmd[*]}"
     else
+        if [ -f "$BOOT_BIN" ]; then
+            snapshot_boot_bin "$BOOT_BIN" "${OUTPUT_DIR}/BOOT.BIN.prev"
+        fi
         if "${build_cmd[@]}" >"${WORK_DIR}/build.log" 2>&1; then
             if [ "$PROVENANCE" = "1" ] && [ -x "${REPO_ROOT}/tools/record-build-provenance.py" ]; then
                 python3 "${REPO_ROOT}/tools/record-build-provenance.py" "$TAG" \
@@ -183,7 +211,7 @@ else
     fi
 fi
 
-# --- Step 2: deploy BOOT.BIN to device ESP ---
+# --- Step 2: deploy BOOT.BIN to device ESP (4 KB gzipped delta by default, full fallback) ---
 s_ms="$(now_ms)"
 if [ "$FAILED" = "1" ]; then
     record_step "deploy" "skip" 0 "skipped after build failure"
@@ -191,21 +219,65 @@ elif [ "$SKIP_DEPLOY" = "1" ]; then
     record_step "deploy" "skip" 0 "skipped via --skip-deploy"
 else
     if [ "$DRY_RUN" = "1" ]; then
-        record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: stage & atomic deploy ${BOOT_BIN}"
+        if [ "$USE_DELTA" = "1" ]; then
+            record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: delta deploy (fallback full) ${BOOT_BIN}"
+        else
+            record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: stage & atomic deploy ${BOOT_BIN}"
+        fi
         [ "$ESP_MODE" = "1" ] && ESP_DEPLOYED=1
     else
         if [ -f "$BOOT_BIN" ]; then
-            if command -v shasum >/dev/null 2>&1; then
-                HOST_BOOT_SHA="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
-            elif command -v sha256sum >/dev/null 2>&1; then
-                HOST_BOOT_SHA="$(sha256sum "$BOOT_BIN" | awk '{print $1}')"
-            else
-                HOST_BOOT_SHA=""
+            HOST_BOOT_SHA="$(sha256_local "$BOOT_BIN")"
+            deploy_done=0
+            deploy_detail=""
+            if [ -n "$HOST_BOOT_SHA" ] && [ "$USE_DELTA" = "1" ] && [ -f "$DELTA_PY" ]; then
+                REMOTE_BOOT_PATH="/Volumes/${ESP_LABEL}/EFI/DARWIN/BOOT.BIN"
+                REMOTE_BASE_SHA="$(ssh_run "shasum -a 256 ${REMOTE_BOOT_PATH} 2>/dev/null | awk '{print \$1}'" 2>/dev/null | tr 'A-F' 'a-f' | tr -d ' \t\r\n' || true)"
+                if [[ "$REMOTE_BASE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+                    MATCHED_BASE=""
+                    for cand in "$BASE_BOOT_BIN" "${OUTPUT_DIR}/BOOT.BIN.last-deployed" "${OUTPUT_DIR}/BOOT.PREV.BIN" "${OUTPUT_DIR}/BOOT.BIN.prev"; do
+                        if [ -n "$cand" ] && [ -f "$cand" ]; then
+                            cand_sha="$(sha256_local "$cand")"
+                            if [ "$cand_sha" = "$REMOTE_BASE_SHA" ]; then
+                                MATCHED_BASE="$cand"
+                                break
+                            fi
+                        fi
+                    done
+                    if [ -n "$MATCHED_BASE" ]; then
+                        DELTA_PATCH="${WORK_DIR}/boot.delta.gz"
+                        if python3 "$DELTA_PY" generate "$MATCHED_BASE" "$BOOT_BIN" "$DELTA_PATCH" >"${WORK_DIR}/delta.json" 2>"${WORK_DIR}/delta.err"; then
+                            DELTA_BYTES="$(wc -c < "$DELTA_PATCH" | tr -d ' \t\r\n')"
+                            if scp_put "$DELTA_PATCH" "/tmp/BOOT.BIN.delta.gz" >/dev/null 2>"${WORK_DIR}/deploy.err" \
+                                && ssh_run "sudo ${REMOTE_LAB} deploy --delta /tmp/BOOT.BIN.delta.gz --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>>"${WORK_DIR}/deploy.err"; then
+                                deploy_done=1
+                                deploy_detail="delta ESP deploy verified (patch=${DELTA_BYTES}B sha256=${HOST_BOOT_SHA:0:12})"
+                            else
+                                printf '[iterate] delta deploy failed; falling back to full BOOT.BIN stream\n' >&2
+                            fi
+                        else
+                            printf '[iterate] delta generation failed (size mismatch or error); falling back to full BOOT.BIN stream\n' >&2
+                        fi
+                    else
+                        printf '[iterate] no local base BOOT.BIN matches tablet sha256=%s; falling back to full stream\n' "${REMOTE_BASE_SHA:0:12}" >&2
+                    fi
+                else
+                    printf '[iterate] could not read tablet BOOT.BIN sha256; falling back to full stream\n' >&2
+                fi
             fi
-            if [ -n "$HOST_BOOT_SHA" ] && scp_put "$BOOT_BIN" "/tmp/BOOT.BIN.stage" >/dev/null 2>&1 \
-                && ssh_run "sudo ${REMOTE_LAB} deploy --boot-bin /tmp/BOOT.BIN.stage --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>"${WORK_DIR}/deploy.err"; then
+
+            if [ "$deploy_done" = "0" ]; then
+                if [ -n "$HOST_BOOT_SHA" ] && scp_put "$BOOT_BIN" "/tmp/BOOT.BIN.stage" >/dev/null 2>&1 \
+                    && ssh_run "sudo ${REMOTE_LAB} deploy --legacy-swap --boot-bin /tmp/BOOT.BIN.stage --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>"${WORK_DIR}/deploy.err"; then
+                    deploy_done=1
+                    deploy_detail="atomic ESP deploy verified (full sha256=${HOST_BOOT_SHA:0:12})"
+                fi
+            fi
+
+            if [ "$deploy_done" = "1" ]; then
+                snapshot_boot_bin "$BOOT_BIN" "${OUTPUT_DIR}/BOOT.BIN.last-deployed"
                 ESP_DEPLOYED=1
-                record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "atomic ESP deploy verified (sha256=${HOST_BOOT_SHA:0:12})"
+                record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "$deploy_detail"
             else
                 record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "deploy failed (see ${WORK_DIR}/deploy.err)"
                 FAILED=1
