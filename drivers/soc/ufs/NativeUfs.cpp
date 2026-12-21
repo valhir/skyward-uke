@@ -879,7 +879,8 @@ static bool hostRecoverFault (const char *reason)
 {
   if (!hostRecoverEnabled ()) return false;
   if (gAsyncEngine.startRecovery ()) return hostRecoverRun (reason);
-  return !gHost.poisoned && !gAsyncEngine.isDown ();
+  // Never report success while another thread's recovery is still in progress.
+  return !gAsyncEngine.isRecovering () && !gHost.poisoned && !gAsyncEngine.isDown ();
 }
 #else
 static bool hostRecoverFault (const char *) { return false; }

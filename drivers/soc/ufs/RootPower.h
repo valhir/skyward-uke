@@ -154,27 +154,30 @@ static bool hostTxState (uint32_t *tx, const char **why)
   return true;
 }
 
-// The link back for the queue (one attempt, under gHost.lock): Hibern8 exit when lane 0 reads HIBERN8, lane 0 out of it, and a NOP
-// OUT through slot 0 (the transport end to end: the device answers).
+// The link back for the queue: UIC state/exit commands run under gHost.lock, then the lock is released
+// before NOP OUT so a fault inside hostNop() can enter hostRecoverRun() without self-deadlocking on gHost.lock.
 static bool hostLinkUp (const char **step, const char **why)
 {
   uint32_t tx = 0;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
+  IOLockLock (gHost.lock);
   *step = "link state";
-  if (!hostTxState (&tx, why)) return false;
+  if (!hostTxState (&tx, why)) { IOLockUnlock (gHost.lock); return false; }
   gPower.txBefore = tx;
   if (tx == kTxHibern8) {
     *step = "Hibern8 exit";
-    if (!hostLinkCommand (0x18, 0, why)) return false;
+    if (!hostLinkCommand (0x18, 0, why)) { IOLockUnlock (gHost.lock); return false; }
     *step = "link state after the exit";
-    if (!hostTxState (&tx, why)) return false;
+    if (!hostTxState (&tx, why)) { IOLockUnlock (gHost.lock); return false; }
     gPower.txAfter = tx;
-    if (tx == kTxHibern8) { *why = "TX lane 0 still in HIBERN8"; return false; }
+    if (tx == kTxHibern8) { *why = "TX lane 0 still in HIBERN8"; IOLockUnlock (gHost.lock); return false; }
   }
   gPower.txAfter = tx;
+  IOLockUnlock (gHost.lock);
   *step = "NOP OUT";
   if (hostNop () != kIOReturnSuccess) {
-    *why = (gHost.poisoned || hostAsyncPoisoned ()) ? "no answer (the transport is quarantined)" : "rejected";
+    *why = hostAsyncRecovering () ? "no answer (recovery in progress)" :
+           (gHost.poisoned || hostAsyncPoisoned ()) ? "no answer (the transport is quarantined)" : "rejected";
     return false;
   }
   return true;
@@ -204,9 +207,7 @@ static bool hostLinkRestore (unsigned number, const char *what)
       bool linkUp () {
         const char *step = "", *why = "";
         const uint64_t t0 = mach_absolute_time ();
-        IOLockLock (gHost.lock);
         const bool up = hostLinkUp (&step, &why);
-        IOLockUnlock (gHost.lock);
         if (up) { gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0); return true; }
         gPower.lastStep = step;
         gPower.lastWhy = why;
@@ -224,9 +225,7 @@ static bool hostLinkRestore (unsigned number, const char *what)
     if (kResumeBackoffMs[attempt]) IOSleep (kResumeBackoffMs[attempt]);
     const char *step = "", *why = "";
     const uint64_t t0 = mach_absolute_time ();
-    IOLockLock (gHost.lock);
     const bool up = hostLinkUp (&step, &why);
-    IOLockUnlock (gHost.lock);
     if (up) {
       gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0);
       gPower.retries += attempt;

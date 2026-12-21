@@ -190,6 +190,64 @@ void testRequeueCapAndFailedRecovery ()
   assert (port.wakes == 2 && port.lastWakeLive && port.lastWakeStatus == kUfsAsyncTimeout);
 }
 
+void testConcurrentRecoveryNeverReportsReady ()
+{
+  FakeMmio mmio;
+  FakeRecoveryPort port;
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakeRecoveryPort> engine (queue, port);
+  engine.setRecoveryEnabled (true);
+  bool poisoned = false;
+
+  // First caller owns recovery; second caller sees recovering==true and must NOT report success or poison.
+  assert (engine.startRecovery ());
+  assert (engine.isRecovering ());
+  auto recoverFault = [&] () {
+    if (engine.startRecovery ()) return engine.finishRecovery (true, true) >= 0;
+    return !engine.isRecovering () && !poisoned && !engine.isDown ();
+  };
+  assert (!engine.startRecovery ());
+  assert (!recoverFault ());
+  assert (engine.isRecovering () && !poisoned && !engine.isDown ());
+
+  // Mirror hostClearUcd(): refuses while recovering without setting poisoned.
+  auto clearAllowed = [&] () {
+    if (poisoned || engine.isPoisoned ()) return false;
+    if (engine.isRecovering ()) return false;
+    return true;
+  };
+  assert (!clearAllowed ());
+
+  // Once the owner finishes recovery successfully, clearAllowed() and recoverFault() succeed again.
+  engine.finishRecovery (true, true);
+  assert (!engine.isRecovering () && !engine.isDown () && !poisoned);
+  assert (clearAllowed ());
+}
+
+void testLinkUpReleasesLockBeforeNop ()
+{
+  // Regression model for hostLinkUp() lock ordering: gHost.lock must NOT be held when hostNop()
+  // enters hostRecoverFault() -> hostRecoverRun() -> lock().
+  bool hostLockHeld = false;
+  bool recoverRan = false;
+  auto lock = [&] () { assert (!hostLockHeld); hostLockHeld = true; };
+  auto unlock = [&] () { assert (hostLockHeld); hostLockHeld = false; };
+  auto recoverRun = [&] () {
+    lock ();
+    recoverRan = true;
+    unlock ();
+    return true;
+  };
+  auto fakeNop = [&] () { return recoverRun () ? false : true; };
+
+  lock ();
+  // UIC link state / Hibern8 exit commands run while locked.
+  unlock ();
+  // NOP runs after unlock so inline recovery cannot self-deadlock on gHost.lock.
+  assert (!fakeNop ());
+  assert (recoverRan && !hostLockHeld);
+}
+
 }  // namespace
 
 int main ()
@@ -199,5 +257,7 @@ int main ()
   testDefaultModeIsQuarantineOnly ();
   testAh8IeMaskAndManualSuppression ();
   testRequeueCapAndFailedRecovery ();
+  testConcurrentRecoveryNeverReportsReady ();
+  testLinkUpReleasesLockBeforeNop ();
   return 0;
 }

@@ -175,7 +175,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   if (!hostRecoverOwner () && hostAsyncRecovering ()) return kIOReturnNotReady;
   if (read32 (gHost.hc, 0x58) & slot.bit) {
     if (hostRecoverEnabled () && !hostRecoverOwner ()) {
-      if (hostRecoverFault ("slot doorbell already set before prepare")) return kIOReturnNotReady;
+      if (hostRecoverFault ("slot doorbell already set before prepare") || hostAsyncRecovering ()) return kIOReturnNotReady;
     }
     gHost.poisoned = true;
     gHost.ready = false;
@@ -183,7 +183,7 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
   }
   if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) {
     if (hostRecoverEnabled () && !hostRecoverOwner ()) {
-      if (hostRecoverFault ("fatal status before prepare")) return kIOReturnNotReady;
+      if (hostRecoverFault ("fatal status before prepare") || hostAsyncRecovering ()) return kIOReturnNotReady;
     }
     gHost.poisoned = true;
     gHost.ready = false;
@@ -354,10 +354,14 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
 static bool hostClearUcd (const UfsSlot &slot)
 {
   if (!hostRecoverOwner () && (gHost.poisoned || hostAsyncPoisoned ())) return false;
+  if (!hostRecoverOwner () && hostAsyncRecovering ()) return false;
   // Check before touching the command/response area, not just before ringing.
   if (read32 (gHost.hc, 0x58) & slot.bit) {
-    if (hostRecoverEnabled () && !hostRecoverOwner () && hostRecoverFault ("slot doorbell already set before clear")) {
-      return !gHost.poisoned && !hostAsyncPoisoned ();
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("slot doorbell already set before clear")) {
+        return !hostAsyncRecovering () && !gHost.poisoned && !hostAsyncPoisoned ();
+      }
+      if (hostAsyncRecovering ()) return false;
     }
     gHost.poisoned = true;
     gHost.ready = false;
@@ -365,8 +369,11 @@ static bool hostClearUcd (const UfsSlot &slot)
     return false;
   }
   if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) {
-    if (hostRecoverEnabled () && !hostRecoverOwner () && hostRecoverFault ("fatal status before clear")) {
-      return !gHost.poisoned && !hostAsyncPoisoned ();
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("fatal status before clear")) {
+        return !hostAsyncRecovering () && !gHost.poisoned && !hostAsyncPoisoned ();
+      }
+      if (hostAsyncRecovering ()) return false;
     }
     gHost.poisoned = true;
     gHost.ready = false;
