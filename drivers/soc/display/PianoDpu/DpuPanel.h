@@ -39,6 +39,9 @@ namespace panel {
 using namespace slices;
 
 constexpr uint8_t kDcsDisplayOff = 0x28, kDcsSleepIn = 0x10, kDcsSleepOut = 0x11, kDcsDisplayOn = 0x29;
+// CABC / display brightness awareness DCS commands (separate from sleep/wake dcsAllowed()).
+// Exact CSOT O81 panel support for 0x55/0x53/0x51 must be verified on live hardware at CP2.
+constexpr uint8_t kDcsSetDisplayBrightness = 0x51, kDcsWriteControlDisplay = 0x53, kDcsWritePowerSave = 0x55;
 constexpr uint32_t kCtrlEnable = 1u, kCtrlVideo = 1u << 1, kCtrlCommand = 1u << 2;
 constexpr uint32_t kStatusDmaBusy = 1u << 1, kStatusVideoBusy = 1u << 3;
 constexpr uint32_t kCtrlRun = kCtrlEnable | kCtrlVideo | kCtrlCommand;
@@ -81,6 +84,7 @@ struct RequestGate {
 };
 
 inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleepIn || c == kDcsSleepOut || c == kDcsDisplayOn; }
+inline bool dcsCabcAllowed(uint8_t c) { return c == kDcsWritePowerSave || c == kDcsWriteControlDisplay || c == kDcsSetDisplayBrightness; }
 // A packet in msm's command DMA layout (dsi_cmd_dma_add): word 0 = last-command flag (31) | long (30) | data type << 16 | header
 // byte 2 << 8 | header byte 1 (a short write: the command and its parameter; a long write: the word count), the long payload
 // after it with 0xff to the word, the DMA length that many bytes; an odd word count padded with a zero word for the FIFO.
@@ -126,6 +130,13 @@ inline bool dcsWrite(const uint8_t *bytes, unsigned n, Packet *out)
   if (p.count & 1u) p.words[p.count++] = 0;   // the FIFO takes words in pairs; the length stays the packet's
   *out = p;
   return true;
+}
+// Encodes a default-OFF CABC WRCABC (0x55) packet for modes 0 (off), 1 (ui), or 2 (still).
+inline bool dcsCabcPacket(uint8_t mode, Packet *out)
+{
+  if (!out || mode > 2u) return false;
+  const uint8_t bytes[2] = {kDcsWritePowerSave, mode};
+  return dcsWrite(bytes, 2u, out);
 }
 
 struct Options {

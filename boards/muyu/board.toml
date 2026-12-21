@@ -148,6 +148,10 @@ power_mode = 9
 dcvs = true
 ifpc = true
 llcc_mode = 3
+# Default-safe idle policy knobs (see docs/POWER-Q4-DDR-GPU-LLCC.md & erhai PR #81 / eb1b431e).
+# idle_mode=0 keeps existing IFPC-only behavior; CP2 A/B tests can opt into idle_mode=2 with idle_ddr_level=8.
+idle_mode = 0
+idle_ddr_level = 8
 preempt_mode = 1
 owned_coherent = true
 dpu_ubwc = 2

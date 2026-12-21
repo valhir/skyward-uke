@@ -10,7 +10,8 @@ import tomllib
 import uuid
 
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
-DISABLED = 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+DISABLED_DIR = 'private/var/db/com.apple.xpc.launchd'
+DISABLED = DISABLED_DIR + '/disabled.plist'
 USERS = 'private/var/db/dslocal/nodes/Default/users'
 STAFF = 'private/var/db/dslocal/nodes/Default/groups/staff.plist'
 ADMIN = 'private/var/db/dslocal/nodes/Default/groups/admin.plist'
@@ -36,14 +37,15 @@ SKIP_PANES = (
 # The static cryptex union does not use this service.
 OFFLINE_SERVICES = ('com.apple.security.cryptexd',)
 
-# System-domain jobs with no hardware or network behind them on this tablet. The same Data seed
-# becomes the installed system, so Spotlight indexing (mds.index, mds.scan) stays on.
-DESKTOP_DISABLED = (
-    'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.AppSSODaemon', *OFFLINE_SERVICES,
-    'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
-    'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
-)
+# Jobs that do harm when they run on this tablet (aligned with erhai 0.14.0 7e91e2a/e41017e):
+# system-domain labels, and labels after gui/ for each account's session.
+# gui/com.apple.campo intentionally stays enabled so Spotlight and Applications keep working.
+JOBS = [line.split('#', 1)[0].strip() for line in Path(__file__).with_name('disabled-jobs').read_text().splitlines()]
+DESKTOP_DISABLED = tuple(job for job in JOBS if job and not job.startswith('gui/'))
+USER_DISABLED = tuple(job.removeprefix('gui/') for job in JOBS if job.startswith('gui/'))
+# Mac Blue: a still picture (no light, dark or solar variants), avoiding WallpaperAerialsExtension (~164 MB, ~100 MB GPU).
+WALLPAPER = 'file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic'
+WALLPAPER_INDEX = 'Library/Application Support/com.apple.wallpaper/Store/Index.plist'
 
 
 # Setup Assistant asks for the language first. Skipping it, the seed applies the recipe's language
@@ -114,11 +116,11 @@ def keybag_grace():
     yield COMPUTERS + '/guest.plist', plistlib.dumps(guest, fmt=plistlib.FMT_BINARY), 0o600, 0, 0
 
 
-def launchd_overrides(settings, previous):
+def launchd_overrides(settings, previous, jobs=DESKTOP_DISABLED):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
     if settings.get('auto_login'):
-        disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
+        disabled.update(dict.fromkeys(jobs, True))
     # Older desktop seeds disabled the service that supplies Safari's default media route,
     # and disabled apsd before networking and /product/sub-product-type were in place.
     for job in ('com.apple.audiomxd', 'com.apple.apsd'):
@@ -134,6 +136,16 @@ def launchd_overrides(settings, previous):
     return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY)
 
 
+def wallpaper_index(now):
+    """WallpaperAgent's store with the still picture on every display and space; the screen saver stays macOS's."""
+    image = {'type': 'imageFile', 'url': {'relative': WALLPAPER}}
+    choice = {'Configuration': plistlib.dumps(image, fmt=plistlib.FMT_BINARY), 'Files': [{'relative': WALLPAPER}],
+              'Provider': 'com.apple.wallpaper.choice.image'}
+    desktop = {'Content': {'Choices': [choice], 'Shuffle': '$null'}, 'LastSet': now, 'LastUse': now}
+    index = {'AllSpacesAndDisplays': {'Desktop': desktop, 'Type': 'individual'}, 'Displays': {}, 'Spaces': {}}
+    return plistlib.dumps(index, fmt=plistlib.FMT_BINARY)
+
+
 def files(settings, originals):
     """Yield (path, bytes, mode, uid, gid) for an optional local desktop account."""
     def updated(path, additions, mode=0o644, uid=0, gid=0):
@@ -145,6 +157,9 @@ def files(settings, originals):
     disabled = launchd_overrides(settings, previous)
     if disabled != previous:
         yield DISABLED, disabled, 0o644, 0, 0
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+    # Accounts made later start from the Data volume's user template (/System/Library/User Template links to it).
+    yield f'{TEMPLATE}/Non_localized/{WALLPAPER_INDEX}', wallpaper_index(now), 0o644, 0, 0
     if settings.get('auto_login'):
         # launchd may already have registered a system job before reading disabled.plist.
         # Apply the same policy once from a regular system-domain job.
@@ -203,6 +218,11 @@ def files(settings, originals):
                   authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],
                   ShadowHashData=[shadow])
     yield updated(f'{USERS}/{name}.plist', record, 0o600)
+    # The account's own overrides, as `launchctl disable gui/501/...` records them.
+    if USER_DISABLED:
+        user_disabled = plistlib.dumps(dict.fromkeys(USER_DISABLED, True), fmt=plistlib.FMT_BINARY)
+        yield f'{DISABLED_DIR}/disabled.{uid}.plist', user_disabled, 0o644, 0, 0
+    yield f'{home}/{WALLPAPER_INDEX}', wallpaper_index(now), 0o600, uid, 20
     # The only account is an administrator, as the first account Setup Assistant creates on a Mac;
     # without it nobody can approve installs or locked System Settings panes.
     for group in (STAFF, ADMIN):
@@ -224,13 +244,12 @@ def files(settings, originals):
         sources = input_sources(settings.get('language', LANGUAGE))
         if sources:
             yield f'{home}/{HITOOLBOX}', plistlib.dumps(sources, fmt=plistlib.FMT_BINARY), 0o600, uid, 20
-    # Wallpaper, screen saver and lock delay stay macOS's defaults.
+    # Screen saver and lock delay stay macOS's defaults; wallpaper is seeded as the static picture Mac Blue above.
     yield from keybag_grace()
     login = {}
     if settings.get('auto_login'):
         login['autoLoginUser'] = name
-        built = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-        yield 'private/var/db/muyu-build-utc', built.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
+        yield 'private/var/db/muyu-build-utc', now.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')
         padded = password + b'\0'
         padded += bytes(-len(padded) % 12)

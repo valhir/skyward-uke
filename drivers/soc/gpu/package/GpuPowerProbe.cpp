@@ -2322,9 +2322,31 @@ uint64_t gpuBusyTicks() {
     if (hi2 != hi) io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
     return (uint64_t)hi2 << 32 | lo;
 }
+static volatile uint32_t gGpuIdleMode = 0u; // default 0 = legacy/IFPC-only; 1..2 = opt-in GMU idle/slumber policy knob (erhai PR #81)
+static volatile uint32_t gGpuIdleDdrLevel = 0u; // default 0 = unset/follow DCVS min; 1..11 = min BW/DDR floor when idle_mode >= 1
+extern "C" uint32_t muyu_gpu_idle_mode(void) {
+    return __atomic_load_n(&gGpuIdleMode, __ATOMIC_RELAXED);
+}
+extern "C" void muyu_gpu_set_idle_mode(uint32_t mode) {
+    if (mode > 2u) mode = 2u;
+    __atomic_store_n(&gGpuIdleMode, mode, __ATOMIC_RELEASE);
+}
+extern "C" uint32_t muyu_gpu_idle_ddr_level(void) {
+    return __atomic_load_n(&gGpuIdleDdrLevel, __ATOMIC_RELAXED);
+}
+extern "C" void muyu_gpu_set_idle_ddr_level(uint32_t level) {
+    if (level > kGpuTop) level = kGpuTop;
+    __atomic_store_n(&gGpuIdleDdrLevel, level, __ATOMIC_RELEASE);
+}
+extern "C" uint32_t muyu_gpu_llcc_mode(void) {
+    return __atomic_load_n(&native_gpu_llcc[0], __ATOMIC_ACQUIRE);
+}
 bool gpuVote(unsigned level) {
     unsigned bw = 1;
     level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;
+    const unsigned idleMode = __atomic_load_n(&gGpuIdleMode, __ATOMIC_RELAXED);
+    const unsigned idleDdr = __atomic_load_n(&gGpuIdleDdrLevel, __ATOMIC_RELAXED);
+    if (idleMode >= 1u && idleDdr >= 1u && bw < idleDdr) bw = idleDdr;
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;
@@ -3019,6 +3041,8 @@ void probeThread(void *, wait_result_t) {
     unsigned mode = 9;
     PE_parse_boot_argn("sheng-gpu-power", &mode, sizeof mode);
     {unsigned us = 0; if (PE_parse_boot_argn("sheng-gpu-pause-us", &us, sizeof us) && us >= 20 && us <= 100000) gPauseUs = us;}
+    {unsigned idle = 0; if (PE_parse_boot_argn("muyu-gpu-idle", &idle, sizeof idle)) muyu_gpu_set_idle_mode(idle);}
+    {unsigned iddr = 0; if (PE_parse_boot_argn("muyu-gpu-idle-ddr", &iddr, sizeof iddr)) muyu_gpu_set_idle_ddr_level(iddr);}
     if (mode > 9) mode = 9;
     unsigned delay = 1;
     PE_parse_boot_argn("sheng-gpu-delay", &delay, sizeof delay);

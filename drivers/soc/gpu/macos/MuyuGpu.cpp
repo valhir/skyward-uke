@@ -27,6 +27,9 @@ static struct sysctl_oid gMuyuGpuMailboxOid;
 static struct sysctl_oid gMuyuGpuMailboxCallsOid;
 static struct sysctl_oid gMuyuGpuMailboxMaxLatOid;
 static struct sysctl_oid gMuyuGpuTurboBusyOid;
+static struct sysctl_oid gMuyuGpuIdleModeOid;
+static struct sysctl_oid gMuyuGpuIdleDdrOid;
+static struct sysctl_oid gMuyuGpuLlccModeOid;
 static bool gMuyuGpuMailboxRegistered = false;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -51,6 +54,11 @@ uint64_t native_adreno_mailbox_calls(void);
 uint64_t native_adreno_mailbox_max_lat_us(void);
 uint32_t muyu_gpu_turbo_busy_pct(void);
 void muyu_gpu_set_turbo_busy_pct(uint32_t pct);
+uint32_t muyu_gpu_idle_mode(void);
+void muyu_gpu_set_idle_mode(uint32_t mode);
+uint32_t muyu_gpu_idle_ddr_level(void);
+void muyu_gpu_set_idle_ddr_level(uint32_t level);
+uint32_t muyu_gpu_llcc_mode(void);
 void muyu_gpu_limit_fixed_performance(unsigned cap);
 void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel);
 uint32_t muyu_gpu_frame_events(void);
@@ -289,6 +297,66 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuTurboBusyOid.oid_descr = "GPU DCVS busy% threshold to enter L10/L11 turbo (30..95, default 30)";
         gMuyuGpuTurboBusyOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuTurboBusyOid);
+
+        bzero(&gMuyuGpuIdleModeOid, sizeof gMuyuGpuIdleModeOid);
+        gMuyuGpuIdleModeOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuIdleModeOid.oid_number = OID_AUTO;
+        gMuyuGpuIdleModeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuIdleModeOid.oid_name = "muyu_gpu_idle_mode";
+        gMuyuGpuIdleModeOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(muyu_gpu_idle_mode());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 2)
+                return EINVAL;
+            muyu_gpu_set_idle_mode(uint32_t(value));
+            return 0;
+        };
+        gMuyuGpuIdleModeOid.oid_fmt = "I";
+        gMuyuGpuIdleModeOid.oid_descr = "GPU idle policy mode (0=default IFPC-only, 1..2=opt-in DDR floor / slumber prep)";
+        gMuyuGpuIdleModeOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuIdleModeOid);
+
+        bzero(&gMuyuGpuIdleDdrOid, sizeof gMuyuGpuIdleDdrOid);
+        gMuyuGpuIdleDdrOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuIdleDdrOid.oid_number = OID_AUTO;
+        gMuyuGpuIdleDdrOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuIdleDdrOid.oid_name = "muyu_gpu_idle_ddr_level";
+        gMuyuGpuIdleDdrOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+                return EPERM;
+            int value = int(muyu_gpu_idle_ddr_level());
+            const int err = sysctl_handle_int(oid, &value, 0, req);
+            if (err || !req->newptr)
+                return err;
+            if (value < 0 || value > 11)
+                return EINVAL;
+            muyu_gpu_set_idle_ddr_level(uint32_t(value));
+            return 0;
+        };
+        gMuyuGpuIdleDdrOid.oid_fmt = "I";
+        gMuyuGpuIdleDdrOid.oid_descr = "Minimum GPU BW/DDR vote level enforced when muyu_gpu_idle_mode >= 1 (0=off, 1..11)";
+        gMuyuGpuIdleDdrOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuIdleDdrOid);
+
+        bzero(&gMuyuGpuLlccModeOid, sizeof gMuyuGpuLlccModeOid);
+        gMuyuGpuLlccModeOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuLlccModeOid.oid_number = OID_AUTO;
+        gMuyuGpuLlccModeOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuLlccModeOid.oid_name = "muyu_gpu_llcc_mode";
+        gMuyuGpuLlccModeOid.oid_handler = [](struct sysctl_oid *oid, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            int value = int(muyu_gpu_llcc_mode());
+            return sysctl_handle_int(oid, &value, 0, req);
+        };
+        gMuyuGpuLlccModeOid.oid_fmt = "I";
+        gMuyuGpuLlccModeOid.oid_descr = "Active SM8635 LLCC v50 mode (0=disabled, 1=activate, 2=ro-probe, 3=v50-init)";
+        gMuyuGpuLlccModeOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuLlccModeOid);
 
         gMuyuGpuMailboxRegistered = true;
     }
