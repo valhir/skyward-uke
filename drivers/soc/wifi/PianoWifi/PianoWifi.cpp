@@ -109,6 +109,7 @@ static_assert(pianowifi::kWifiSmmuCbGranule == pianowifi::kWifiIommuGranule,
               "Wi-Fi SMMU context-bank and IOVA granules must match");
 #include <Sm8750SmmuLock.h>
 #include "WifiSta.h"
+#include "WifiRetryPolicy.h"
 #include "WifiAssocSnapshot.h"
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
@@ -411,6 +412,7 @@ uint64_t nowMs();
 // 2026-11-20 (WIFI-DEAF-REJOIN.md): how the last association ended when it was not ours (StaDisconnect; 0: ours or none). The
 // next join then scans before its choice.
 uint32_t gRejoinScanCause = 0;
+bool gRejoinNeedRescan = false;
 
 // ---- the ladder's stack (boots 10c, 10d and 10d-ctl, 2026-11-14) ----
 // The ladder's thread has XNU's 16 KiB kernel stack. Level 6 inlined two whole-object resets (Link and HttRx, about 12 KiB of
@@ -7879,8 +7881,7 @@ int level7(IOService *owner)
   // its back-off and joins again from the profile. The reorder queues alternate between two blocks of the window, so a new
   // peer's queues never reuse the memory of the one just deleted.
   // (review F5: after 60 s the back-off grows to 2 and then 5 minutes rather than give up, so that a network switched off for
-  // the night costs a join every 5 minutes and is joined again when it is back)
-  static const uint32_t kRejoinBackoffMs[] = {2000, 5000, 10000, 20000, 30000, 60000, 60000, 120000, 300000};
+  // the night costs a join every 5 minutes and is joined again when it is back; table lives in WifiRetryPolicy.h)
   // (a restart's pass begins after the wake that began it: that wake is not one this pass slept through)
   uint32_t joins = 0, rejoinStep = 0, wakesSeen = gWakes, sleepsSeen = gSleeps;
   bool stoppedOnRequest = false, preTxAsserted = false;
@@ -7957,10 +7958,10 @@ int level7(IOService *owner)
   profileBeforeJoin(joins == 1 ? "at the join's start" : "before the rejoin");
   o.phy = __atomic_load_n(&gPhyWanted, __ATOMIC_ACQUIRE);
   o.kickoutEnds = gArgs.kickoutEnds != 0;
-  o.scanFirst = gRejoinScanCause != 0;
+  o.scanFirst = gRejoinScanCause != 0 || gRejoinNeedRescan;
   if (o.scanFirst)
-    note("level 7: PianoWifiRejoinScanV1 join %u: the last association ended by %s (not ours): one scan of our own before the "
-         "choice", joins, staDisconnectName(gRejoinScanCause));
+    note("level 7: PianoWifiRejoinScanV1 join %u: %s: one scan of our own before the choice", joins,
+         gRejoinScanCause ? staDisconnectName(gRejoinScanCause) : "prior join failed before association");
   staBeginOnce(o, env, nowMs());
   uint32_t probeFrames = gLink.mgmtFrames;
   bool txWaiting = false;
@@ -8201,6 +8202,7 @@ int level7(IOService *owner)
   const bool notOurs = !userStopped && !dropThisJoin;
   const bool failedBeforeAssoc = notOurs && !gSta.disconnect && !gSta.associatedAt;
   gRejoinScanCause = notOurs && gSta.disconnect ? gSta.disconnect : failedBeforeAssoc ? gRejoinScanCause : 0;
+  gRejoinNeedRescan = retryShouldRescanBeforeJoin(notOurs, gSta.disconnect, gSta.error, gSta.associatedAt, gRejoinNeedRescan);
   // PianoWifiScanExpireV1: the access point of an association that ended by itself, or of a join it never answered, is looked
   // for by the next idle scan (soon: the idle scans come quicker for a while) and forgotten when that scan does not hear it
   if (notOurs && gSta.choice.found && (gSta.disconnect || (failedBeforeAssoc && !gSta.authAnswered))) {
@@ -8234,23 +8236,27 @@ int level7(IOService *owner)
   gLink.hook = nullptr;
   if (!why && !stoppedOnRequest && joinRequest().nativeOwner) {
     bool rearmed = false;
-    if (notOurs && gArgs.level >= 8 && gArgs.rejoin && rejoinStep < 3 && gProfileLock) {
+    const RetryDecision decision = retryEvaluate(
+        notOurs, true, gArgs.level >= 8 && gArgs.rejoin, gSta.authorized,
+        rejoinStep, gSta.error, gSta.disconnect, gSta.associatedAt, gRejoinNeedRescan);
+    if (decision.shouldRetry && gProfileLock) {
       IOLockLock(gProfileLock);
       const uint64_t at = nowMs();
       if (gProfileSet && gProfileFromMenu && gUserControl.allowed(gUserControl.read()) && !gJoinRequest.canStart(at)) {
-        gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
+        gJoinRequest.rearm(at, __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE), decision.waitMs);
         rearmed = true;
       }
       IOLockUnlock(gProfileLock);
     }
     if (!rearmed) {
-      note("PianoWifiAppleJoinV1 station idle: waiting for another SET20");
+      note("PianoWifiAppleJoinV1 station idle: waiting for another SET20 (retry=%s step=%u rescan=%u)",
+           retryClassName(decision.cls), unsigned(rejoinStep), decision.shouldRescan ? 1u : 0u);
       continue;
     }
   }
-  // ---- the rejoin's decision: only an association that ended or a join that failed, never a stop, a dead chip, a dead link
-  // or a missing profile
-  const bool joinEndedByItself = !why && !stoppedOnRequest && gSta.error != kStaErrNoProfile;
+  // ---- the rejoin's decision: only an association that ended or a join that failed with a transient error, never a stop,
+  // a dead chip, a dead link, or a permanent/credential error
+  const bool joinEndedByItself = !why && !stoppedOnRequest && retryIsTransient(gSta.error, gSta.disconnect);
   if (gArgs.level >= 8 && gPass.fast && !firstOpenAt && joinEndedByItself) {
     // a fast join that did not open the port: the pass ends, and the restart that follows scans (the network may have moved)
     note("level 7: the fast restart's join did not open the port (%s): the pass ends; the next restart scans as the boot does",
@@ -8260,8 +8266,8 @@ int level7(IOService *owner)
   } else if (gArgs.level >= 8 && gArgs.rejoin && joinEndedByItself) {
     const bool wasUp = gSta.vdevUp;
     if (gSta.authorized) rejoinStep = 0;   // a port that opened: the next one starts the back-off afresh
-    const uint32_t waitMs = kRejoinBackoffMs[rejoinStep < 9 ? rejoinStep : 8];
-    if (rejoinStep < 8) ++rejoinStep;
+    const uint32_t waitMs = retryBackoffMs(rejoinStep);
+    if (rejoinStep < (kRetryBackoffSteps - 1u)) ++rejoinStep;
     note("level 7: join %u ended (%s%s): joining again in %u s, from the profile", joins,
          wasUp ? "the association ended: " : "the join failed: ",
          dropThisJoin ? "the drop test's own leave" : gSta.disconnect ? staDisconnectName(gSta.disconnect)
