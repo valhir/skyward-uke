@@ -5,6 +5,7 @@
 //   - ON (0x7f) / OFF (0x3f + code 0) readback verification and PolicyState.policyBlank override
 //   - syncLamps retry & sequence preemption, stepTarget, and formatSleepLine
 #include "BacklightLogic.h"
+#include "CabcLogic.h"
 #include "MuyuBacklightBoard.h"
 #include <cassert>
 #include <cmath>
@@ -263,12 +264,67 @@ static void testRequestDeduplicationAndLastWriteWins()
   assert(io.writes.empty());
 }
 
+static void testCabcEncodingAndStateMachine()
+{
+  using namespace muyubacklight::cabc;
+
+  // Default state is strictly OFF and unverified until CP2 hardware check.
+  State st{};
+  assert(!st.enabled());
+  assert(st.requested == Mode::Off && st.applied == Mode::Off);
+  assert(!st.panelVerified && !st.dirty && st.transitions == 0u && st.failures == 0u);
+
+  // Mode parsing accepts only 0 (off), 1 (ui), 2 (still).
+  Mode m = Mode::Ui;
+  assert(parseMode(0, &m) && m == Mode::Off);
+  assert(parseMode(1, &m) && m == Mode::Ui);
+  assert(parseMode(2, &m) && m == Mode::Still);
+  assert(!parseMode(-1, &m) && !parseMode(3, &m) && !parseMode(99, &m));
+  assert(!parseMode(1, nullptr));
+
+  // DCS 0x55 (WRCABC) encoding for off / ui / still.
+  assert(encodePowerSave(Mode::Off).bytes[0] == 0x55u && encodePowerSave(Mode::Off).bytes[1] == 0x00u);
+  assert(encodePowerSave(Mode::Ui).bytes[0] == 0x55u && encodePowerSave(Mode::Ui).bytes[1] == 0x01u);
+  assert(encodePowerSave(Mode::Still).bytes[0] == 0x55u && encodePowerSave(Mode::Still).bytes[1] == 0x02u);
+
+  // DCS 0x53 (WRCTRLD) control display bitmask encoding.
+  assert(encodeControlDisplay(false, false, false).bytes[0] == 0x53u);
+  assert(encodeControlDisplay(false, false, false).bytes[1] == 0x00u);
+  assert(encodeControlDisplay(true, false, true).bytes[1] == 0x24u);
+  assert(encodeControlDisplay(true, true, true).bytes[1] == 0x2cu);
+
+  // DCS 0x51 (WRDISBV) 12-bit brightness awareness encoding + clamping.
+  const auto brBe = encodeBrightness12(0x0abcu, true);
+  assert(brBe.bytes[0] == 0x51u && brBe.bytes[1] == 0x0au && brBe.bytes[2] == 0xbcu);
+  const auto brLe = encodeBrightness12(0x0abcu, false);
+  assert(brLe.bytes[0] == 0x51u && brLe.bytes[1] == 0xbcu && brLe.bytes[2] == 0x0au);
+  const auto brClamp = encodeBrightness12(0xffffu, true);
+  assert(brClamp.bytes[0] == 0x51u && brClamp.bytes[1] == 0x0fu && brClamp.bytes[2] == 0xffu);
+
+  // State machine transitions, dedup, and error retry.
+  assert(!st.request(Mode::Off));
+  assert(st.request(Mode::Ui));
+  assert(st.enabled() && st.dirty);
+  st.markApplied(Mode::Ui, false);
+  assert(st.failures == 1u && st.applied == Mode::Off && st.dirty);
+  st.markApplied(Mode::Ui, true);
+  assert(st.transitions == 1u && st.applied == Mode::Ui && !st.dirty);
+  assert(!st.request(Mode::Ui)); // unchanged target deduplicated
+  assert(st.request(Mode::Still));
+  st.markApplied(Mode::Still, true);
+  assert(st.transitions == 2u && st.applied == Mode::Still && !st.dirty);
+  assert(st.request(Mode::Off));
+  st.markApplied(Mode::Off, true);
+  assert(!st.enabled() && st.transitions == 3u && st.applied == Mode::Off && !st.dirty);
+}
+
 int main()
 {
   testBoardConstantsAndCurve();
   testReadAndApplyContract();
   testPolicyAndSync();
   testRequestDeduplicationAndLastWriteWins();
+  testCabcEncodingAndStateMachine();
   std::printf("backlight_host: all passed\n");
   return 0;
 }

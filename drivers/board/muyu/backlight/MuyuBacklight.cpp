@@ -30,6 +30,7 @@
 #include <sys/sysctl.h>
 #include <BitI2c.h>
 #include "BacklightLogic.h"
+#include "CabcLogic.h"
 #include "MuyuBacklightBoard.h"
 
 SYSCTL_DECL(_machdep);
@@ -39,6 +40,63 @@ namespace {
 volatile uint32_t gBacklightCoalesce = 0u; // default 0 = legacy thread_call + unconditional ++seq
 struct sysctl_oid gCoalesceOid;
 bool gCoalesceRegistered = false;
+
+// Default-OFF CABC mode control (0=off, 1=ui, 2=still).
+// Live MIPI DCS 0x55/0x53/0x51 dispatch on CSOT O81 requires CP2 hardware verification via PianoDpu.
+muyubacklight::cabc::State gCabcState{};
+struct sysctl_oid gCabcOid;
+bool gCabcRegistered = false;
+
+int cabcSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  IOLock *lock = static_cast<IOLock *>(arg1);
+  if (lock) IOLockLock(lock);
+  int value = int(gCabcState.requested);
+  if (lock) IOLockUnlock(lock);
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  muyubacklight::cabc::Mode next = muyubacklight::cabc::Mode::Off;
+  if (!muyubacklight::cabc::parseMode(value, &next)) return EINVAL;
+  bool changed = false;
+  bool panelVerified = false;
+  if (lock) IOLockLock(lock);
+  changed = gCabcState.request(next);
+  panelVerified = gCabcState.panelVerified;
+  if (lock) IOLockUnlock(lock);
+  if (changed) {
+    const auto cmd = muyubacklight::cabc::encodePowerSave(next);
+    IOLog("MuyuBacklight: cabc mode=%s (%u) dcs=[0x%02x 0x%02x] panel_verified=%u (CP2 live DCS dispatch pending)\n",
+          muyubacklight::cabc::modeName(next), unsigned(next), cmd.bytes[0], cmd.bytes[1],
+          unsigned(panelVerified));
+  }
+  return 0;
+}
+
+void registerCabcSysctl(IOLock *lock)
+{
+  if (gCabcRegistered) return;
+  bzero(&gCabcOid, sizeof gCabcOid);
+  gCabcOid.oid_parent = &sysctl__machdep_children;
+  gCabcOid.oid_number = OID_AUTO;
+  gCabcOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gCabcOid.oid_arg1 = lock;
+  gCabcOid.oid_name = "muyu_backlight_cabc";
+  gCabcOid.oid_handler = cabcSysctl;
+  gCabcOid.oid_fmt = "I";
+  gCabcOid.oid_descr = "MuyuBacklight CABC DCS 0x55 mode (0=off default, 1=ui, 2=still; CP2 hardware verify required)";
+  gCabcOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gCabcOid);
+  gCabcRegistered = true;
+}
+
+void unregisterCabcSysctl()
+{
+  if (!gCabcRegistered) return;
+  sysctl_unregister_oid(&gCabcOid);
+  gCabcOid.oid_arg1 = nullptr;
+  gCabcRegistered = false;
+}
 
 int coalesceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
@@ -703,6 +761,7 @@ bool ErhaiBacklight::start(IOService *provider)
   policy.ready = true;
   IOLockUnlock(stateLock);
   registerCoalesceSysctl();
+  registerCabcSysctl(stateLock);
 
   static IOPMPowerState states[2] = {
     {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -734,6 +793,7 @@ void ErhaiBacklight::shutdown()
     Lamp::State rb[2]{};
     (void)syncNow(rb);
   }
+  unregisterCabcSysctl();
   unregisterCoalesceSysctl();
   if (stateLock) {
     IOLockLock(stateLock);
