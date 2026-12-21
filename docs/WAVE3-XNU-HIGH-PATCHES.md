@@ -53,7 +53,7 @@ All 5 patches were diffed byte-for-byte against `kernel/patches/xnu-12377.121.6/
 | Upstream Patch | Local Patch / Position | Status | Risk | Gate Flag | Notes |
 | :--- | :--- | :---: | :---: | :--- | :--- |
 | `memwired-booter-size-accounting.patch` | `local/perf-macos-return-the-kernel-collection-s-boot-segments-and-.patch` (`#86`) | `ALREADY_HAVE` | Low | Always-on | Exact `ml_get_booter_memory_size()` wrap guard is already verbatim inside `#86` (misnamed commit subject). |
-| `memwired-kc-segment-release.patch` (+ `payload-radix-root-at-startup.patch`) | `local/memwired-kc-segment-release.patch` (`#178`) | `PORTED_GATED` | Med | `kc-segment-release=0` (**default OFF**; enable with `kc-segment-release=1`) | Reclaims ~40 MiB wired KC `__LINKEDIT`/`__BOOTDATA`/`__KLD`/`__KLDDATA` segments (all already mapped granule `0` in `arm_vm_init.c`). Includes `vm_pages_radix_startup()` to avoid post-lockdown RO radix-root fault. |
+| `memwired-kc-segment-release.patch` (+ `payload-radix-root-at-startup.patch`) | `local/memwired-kc-segment-release.patch` (`#178`) | `PORTED_GATED` | Med | `kc-segment-release=0` (**default OFF**; enable with `kc-segment-release=1`) | Reclaims ~40 MiB wired KC `__LINKEDIT`/`__BOOTDATA`/`__KLD`/`__KLDDATA` segments (all already mapped granule `0` in `arm_vm_init.c`). Includes `vm_pages_radix_startup()`, which runs pre-lockdown unconditionally (safer than faulting on a read-only radix root; no segments are released when `kc-segment-release=0`). |
 | `macos-4k-zone-va-budget.patch` | `veil/0052` + `sm8750/k27/0053` | `EQUIVALENT` | Low | — | `kernel.py` passes `-DXNU_VM_GUEST=0`, so `defined(XNU_VM_GUEST)` selects `ZONE_MAP_VA_SIZE = 12 GiB`. Bumping `12 → 16 GiB` is **not** ported because it consumes 4 GiB of tight 48 GiB KVA headroom reserved for `vm_compressor_fit_kva()`. |
 | `macos-perf-strip-dev-overhead.patch` | `local/config-strip-DEVELOPMENT-sanitizer-and-debug-tracking-overhe.patch` (`#145`) | `ALREADY_HAVE` | Low | Always-on | Already strips `iokitstats`, `iotracking`, `lock_stats`, `config_iotrace`, `config_memory_microstackshot`, `ubsan_minimal`, and enables `config_skip_precise_user_kernel_time`. |
 | `host-vm-stats-count-ratelimit.patch` | `local/host-vm-stats-newer-revision.patch` (`#151`) | `EQUIVALENT` | Low | Always-on | Accepts macOS 27.3 `HOST_VM_INFO64` count `104` cleanly instead of merely rate-limiting warnings. |
@@ -70,7 +70,7 @@ All 5 patches were diffed byte-for-byte against `kernel/patches/xnu-12377.121.6/
 
 ## 3. Summary Counts
 
-- **Total evaluated:** 25 items (5 erhai + 5 UniXNU CS/sched/comp + 15 UniXNU memory/VM policy incl. 5 jetsam)
+- **Total evaluated:** 23 items (5 erhai + 5 UniXNU CS/sched/comp + 13 UniXNU memory/VM policy incl. 5 jetsam)
 - `ALREADY_HAVE`: **9** (5 erhai + 4 UniXNU)
 - `EQUIVALENT`: **4** (`cshash-native4k-parallel`, `arm64-ui-critical-tg-ageout`, `macos-4k-zone-va-budget`, `host-vm-stats-count-ratelimit`)
 - `PORTED_TELEMETRY`: **1** (`#176 cshash-native4k-stats.patch`)

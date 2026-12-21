@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
-Date: Mon, 21 Dec 2026 12:15:48 +0800
+Date: Mon, 21 Dec 2026 12:21:07 +0800
 Subject: [PATCH] cs: add default-OFF lazy 16 KiB block auth (cs-lazy=1) with
  1-page chunks
 
@@ -11,12 +11,12 @@ Gated strictly behind boot-arg cs-lazy=1 (default 0: zero behavior
 change). cs-native4k-skip=1 retains precedence when set.
 ---
  bsd/kern/mach_loader.c   |   9 +
- bsd/kern/ubc_subr.c      | 427 ++++++++++++++++++++++++++++++++++++++-
+ bsd/kern/ubc_subr.c      | 434 ++++++++++++++++++++++++++++++++++++++-
  bsd/sys/ubc_internal.h   |   3 +
- osfmk/vm/vm_fault.c      | 198 +++++++++++++++++-
+ osfmk/vm/vm_fault.c      | 199 +++++++++++++++++-
  osfmk/vm/vm_object_xnu.h |   3 +-
  osfmk/vm/vm_protos.h     |  25 +++
- 6 files changed, 651 insertions(+), 14 deletions(-)
+ 6 files changed, 659 insertions(+), 14 deletions(-)
 
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 index 243a3c8..50de9d3 100644
@@ -39,7 +39,7 @@ index 243a3c8..50de9d3 100644
  						tainted = CS_VALIDATE_TAINTED;
  
 diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
-index 4b5182d..d46aff4 100644
+index 4b5182d..c1a4d2a 100644
 --- a/bsd/kern/ubc_subr.c
 +++ b/bsd/kern/ubc_subr.c
 @@ -114,6 +114,8 @@ static kern_return_t ubc_cs_convert_to_multilevel_hash(struct cs_blob *blob);
@@ -91,7 +91,7 @@ index 4b5182d..d46aff4 100644
  	const unsigned long table_bytes =
  	    os_atomic_add(&cs_native4k_table_bytes, (unsigned long)blob->csb_native4k_hashes_size, relaxed);
  	if (table_bytes > os_atomic_load(&cs_native4k_table_bytes_peak, relaxed)) {
-@@ -6346,6 +6357,357 @@ cs_native4k_touch(const struct cs_blob *blob, vm_size_t index, bool uncached)
+@@ -6346,6 +6357,364 @@ cs_native4k_touch(const struct cs_blob *blob, vm_size_t index, bool uncached)
  	}
  }
  
@@ -405,7 +405,14 @@ index 4b5182d..d46aff4 100644
 +kern_return_t
 +cs_native4k_lazy_authenticate(struct vnode *vp, memory_object_offset_t offset, vm_size_t length, unsigned int site)
 +{
-+	const memory_object_offset_t end = offset + length;
++	memory_object_offset_t end;
++
++	if (__probable(!cs_native4k_lazy)) {
++		return KERN_SUCCESS;
++	}
++	if (os_add_overflow(offset, (memory_object_offset_t)length, &end)) {
++		return KERN_INVALID_ARGUMENT;
++	}
 +
 +	for (memory_object_offset_t page = offset & ~(memory_object_offset_t)PAGE_MASK; page < end; page += PAGE_SIZE) {
 +		uint32_t block = 0;
@@ -449,7 +456,7 @@ index 4b5182d..d46aff4 100644
  size_t cs_native4k_stats_text(char *text, size_t size);
  size_t
  cs_native4k_stats_text(char *text, size_t size)
-@@ -6364,7 +6726,7 @@ cs_native4k_stats_text(char *text, size_t size)
+@@ -6364,7 +6733,7 @@ cs_native4k_stats_text(char *text, size_t size)
  		strlcpy(longest_name, cs_native4k_longest_name, sizeof(longest_name));
  		lck_mtx_unlock(&cs_native4k_longest_lock);
  	}
@@ -458,7 +465,7 @@ index 4b5182d..d46aff4 100644
  	    "exec %llu/%lluK/%llums lib %llu/%lluK/%llums large %llu/%lluM/%llums read %llums hash %llums "
  	    "blocks %lu touched %lu large %lu checks %lu table %luK peak %luK released %lu refused %lu "
  	    "skipped %llu longest %llums %lluK %s",
-@@ -6384,19 +6746,57 @@ cs_native4k_stats_text(char *text, size_t size)
+@@ -6384,19 +6753,57 @@ cs_native4k_stats_text(char *text, size_t size)
  	    os_atomic_load(&cs_native4k_refused_blobs, relaxed),
  	    os_atomic_load(&cs_native4k_skipped_blobs, relaxed),
  	    longest_ns / NSEC_PER_MSEC, longest_bytes >> 10, longest_name);
@@ -517,7 +524,7 @@ index 4b5182d..d46aff4 100644
  #endif
  static boolean_t
  cs_validate_hash(
-@@ -6485,7 +6885,15 @@ cs_validate_hash(
+@@ -6485,7 +6892,15 @@ cs_validate_hash(
  					os_atomic_inc(&cs_native4k_skipped_pages, relaxed);
  					return TRUE;
  				}
@@ -534,7 +541,7 @@ index 4b5182d..d46aff4 100644
  				    blob->csb_native4k_hashes == NULL ||
  				    index >= blob->csb_native4k_hash_count ||
  				    hashtype->cs_size > blob->csb_native4k_hashes_size ||
-@@ -6493,8 +6901,9 @@ cs_validate_hash(
+@@ -6493,8 +6908,9 @@ cs_validate_hash(
  					*bytes_processed = PAGE_SIZE;
  					*tainted = CS_VALIDATE_TAINTED;
  					return FALSE;
@@ -545,7 +552,7 @@ index 4b5182d..d46aff4 100644
  				native4k_cached = TRUE;
  				os_atomic_inc(&cs_native4k_page_checks, relaxed);
  				cs_native4k_touch(blob, index, codeLimit > CS_NATIVE4K_UNCACHED);
-@@ -6661,6 +7070,12 @@ cs_validate_range(
+@@ -6661,6 +7077,12 @@ cs_validate_range(
  		    &bytes_processed,
  		    &subrange_tainted);
  
@@ -573,7 +580,7 @@ index c91f659..e1ea9a1 100644
  
  /*
 diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
-index 79f983b..cbdce71 100644
+index 79f983b..3e96556 100644
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -104,6 +104,7 @@
@@ -712,12 +719,13 @@ index 79f983b..cbdce71 100644
  #define ALIGNED(x) (((x) & (PAGE_SIZE_64 - 1)) == 0)
  
  
-@@ -1562,6 +1684,38 @@ vm_fault_page(
+@@ -1562,6 +1684,39 @@ vm_fault_page(
  					return VM_FAULT_RETRY;
  				}
  			}
-+			if (!must_be_resident && !fault_info->fi_cs_lazy_fetch &&
-+			    __improbable(vm_fault_cs_lazy_pending(object, m))) {
++			if (!must_be_resident && __improbable(cs_native4k_lazy) &&
++			    (fault_info == NULL || !fault_info->fi_cs_lazy_fetch) &&
++			    vm_fault_cs_lazy_pending(object, m)) {
 +				/*
 +				 * CODE SIGNING, cs-lazy=1: drop locks/page, keep object and pager alive,
 +				 * authenticate the 16 KiB block, and retry the fault.
@@ -751,7 +759,7 @@ index 79f983b..cbdce71 100644
  			if (type_of_fault == NULL && (m->vmp_q_state == VM_PAGE_ON_SPECULATIVE_Q) &&
  			    !(fault_info != NULL && fault_info->stealth)) {
  				/*
-@@ -2833,6 +2987,11 @@ vm_fault_cs_check_violation(
+@@ -2833,6 +2988,11 @@ vm_fault_cs_check_violation(
  #else /* CODE_SIGNING_MONITOR */
  		vm_page_validate_cs(m, fault_page_size, fault_phys_offset);
  #endif /* CODE_SIGNING_MONITOR */
@@ -763,7 +771,7 @@ index 79f983b..cbdce71 100644
  	}
  
  	/* If the map is switched, and is switch-protected, we must protect
-@@ -5416,6 +5575,11 @@ reclaimed_from_pageout:
+@@ -5416,6 +5576,11 @@ reclaimed_from_pageout:
  			}
  			assert(m_object == VM_PAGE_OBJECT(m));
  
@@ -775,7 +783,7 @@ index 79f983b..cbdce71 100644
  			if (vm_fault_cs_need_validation(map->pmap, m, m_object,
  			    PAGE_SIZE, 0) ||
  			    (physpage_p != NULL && (prot & VM_PROT_WRITE))) {
-@@ -7960,6 +8124,11 @@ vm_fault_wire_fast(
+@@ -7960,6 +8125,11 @@ vm_fault_wire_fast(
  		kr = KERN_SUCCESS;
  		goto done;
  	}
@@ -787,7 +795,7 @@ index 79f983b..cbdce71 100644
  
  	/*
  	 * The page must already be wired
-@@ -8901,10 +9070,11 @@ vm_page_validate_cs_fast(
+@@ -8901,10 +9071,11 @@ vm_page_validate_cs_fast(
  	return FALSE;
  }
  
@@ -802,7 +810,7 @@ index 79f983b..cbdce71 100644
  {
  	vm_object_t             object;
  	memory_object_offset_t  mo_offset;
-@@ -8949,6 +9119,11 @@ vm_page_validate_cs_mapped_slow(
+@@ -8949,6 +9120,11 @@ vm_page_validate_cs_mapped_slow(
  	page->vmp_cs_tainted |= tainted;
  	page->vmp_cs_nx |= nx;
  
@@ -814,7 +822,7 @@ index 79f983b..cbdce71 100644
  #if CHECK_CS_VALIDATION_BITMAP
  	if (page->vmp_cs_validated == VMP_CS_ALL_TRUE &&
  	    page->vmp_cs_tainted == VMP_CS_ALL_FALSE) {
-@@ -8959,6 +9134,14 @@ vm_page_validate_cs_mapped_slow(
+@@ -8959,6 +9135,14 @@ vm_page_validate_cs_mapped_slow(
  #endif /* CHECK_CS_VALIDATION_BITMAP */
  }
  
@@ -829,7 +837,7 @@ index 79f983b..cbdce71 100644
  void
  vm_page_validate_cs_mapped(
  	vm_page_t       page,
-@@ -8974,7 +9157,8 @@ vm_page_validate_cs_mapped(
+@@ -8974,7 +9158,8 @@ vm_page_validate_cs_mapped(
  static void
  vm_page_map_and_validate_cs(
  	vm_object_t     object,
@@ -839,7 +847,7 @@ index 79f983b..cbdce71 100644
  {
  	vm_object_offset_t      offset;
  	vm_map_offset_t         koffset;
-@@ -9020,7 +9204,7 @@ vm_page_map_and_validate_cs(
+@@ -9020,7 +9205,7 @@ vm_page_map_and_validate_cs(
  	kaddr = CAST_DOWN(vm_offset_t, koffset);
  
  	/* validate the mapped page */
@@ -848,7 +856,7 @@ index 79f983b..cbdce71 100644
  
  	assert(page->vmp_busy);
  	assert(object == VM_PAGE_OBJECT(page));
-@@ -9053,7 +9237,7 @@ vm_page_validate_cs(
+@@ -9053,7 +9238,7 @@ vm_page_validate_cs(
  	if (vm_page_validate_cs_fast(page, fault_page_size, fault_phys_offset)) {
  		return;
  	}
@@ -857,7 +865,7 @@ index 79f983b..cbdce71 100644
  }
  
  void
-@@ -9628,7 +9812,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
+@@ -9628,7 +9813,7 @@ revalidate_text_page(task_t task, vm_map_offset_t code_addr)
  	/*
  	 * Check the code signature of the page in question.
  	 */
