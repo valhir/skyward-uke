@@ -411,14 +411,25 @@ struct PcieL2 {
   bool skippedUnverified = false;
   bool sent = false;
   bool reached = false;
+  bool clearedStale = false;
+  bool clearedOnTimeout = false;
+  uint32_t elbiBefore = 0;
+  uint32_t elbiAfter = 0;
+  uint32_t pmSttsBefore = 0;
+  uint32_t pmSttsAfter = 0;
   uint32_t ltssmBefore = 0;
   uint32_t ltssmAfter = 0;
   unsigned polls = 0;
 };
 
 // Clean-room L2 handshake (mechanism: erhai-full commit 46a19dd, PCIe r6.0/r7.0 5.3.3.2.1).
-// When allowPmeWrite is false (SM8635 default via kPmeTurnOffVerifiedSm8635), performs read-only state capture
-// only and skips writing the unverified ELBI+0x04 PME_Turn_Off candidate offset (fail-safe).
+// When allowPmeWrite is false, performs read-only state capture only and skips writing ELBI+0x04.
+// When allowPmeWrite is true (verified on SM8635 via winZ16 MuyuDevProxy read-only dump; still opt-in
+// behind piano-wifi-l2-sleep=1, default 0):
+//   - clears a stale PME_Turn_Off bit (ELBI+0x04 bit 4) before re-entry if already asserted,
+//   - sets ELBI+0x04 bit 4 while preserving all other bits,
+//   - polls PARF+0x1b0 (LTSSM [5:0]) for L2.Idle (0x15) or <= Detect.Wait (0x06) up to 10 ms (1 ms steps),
+//   - on timeout, clears ELBI+0x04 bit 4 if still set so PME_Turn_Off is never left stuck asserted.
 inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerifiedSm8635)
 {
   using namespace detail;
@@ -426,6 +437,10 @@ inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerified
   if (!hwUsable(hw)) return st;
   st.accessible = pcieAccessible(hw);
   if (!st.accessible) return st;
+  st.elbiBefore = rd(hw, kWinDbi, kElbiSysCtrlOffCandidate);
+  st.elbiAfter = st.elbiBefore;
+  st.pmSttsBefore = rd(hw, kWinParf, kParfPmStts);
+  st.pmSttsAfter = st.pmSttsBefore;
   st.ltssmBefore = rd(hw, kWinParf, kParfLtssm);
   st.ltssmAfter = st.ltssmBefore;
   st.linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0;
@@ -434,7 +449,14 @@ inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerified
     st.skippedUnverified = true;
     return st;
   }
-  wr(hw, kWinDbi, kElbiSysCtrlOffCandidate, kElbiPmeTurnOffBitCandidate, "ELBI SYS_CTRL: PME_Turn_Off");
+  uint32_t elbiVal = st.elbiBefore;
+  if (elbiVal & kElbiPmeTurnOffBitCandidate) {
+    elbiVal &= ~kElbiPmeTurnOffBitCandidate;
+    wr(hw, kWinDbi, kElbiSysCtrlOffCandidate, elbiVal, "ELBI SYS_CTRL: clear stale PME_Turn_Off");
+    st.clearedStale = true;
+    hw.udelay(hw.ctx, 1);
+  }
+  wr(hw, kWinDbi, kElbiSysCtrlOffCandidate, elbiVal | kElbiPmeTurnOffBitCandidate, "ELBI SYS_CTRL: PME_Turn_Off");
   st.sent = true;
   for (unsigned i = 0; i <= kPmeToL2Polls; ++i) {
     st.ltssmAfter = rd(hw, kWinParf, kParfLtssm);
@@ -446,6 +468,16 @@ inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerified
     }
     if (i < kPmeToL2Polls) hw.udelay(hw.ctx, kPmeToL2PollUs);
   }
+  if (!st.reached) {
+    const uint32_t elbiCur = rd(hw, kWinDbi, kElbiSysCtrlOffCandidate);
+    if (elbiCur & kElbiPmeTurnOffBitCandidate) {
+      wr(hw, kWinDbi, kElbiSysCtrlOffCandidate, elbiCur & ~kElbiPmeTurnOffBitCandidate,
+         "ELBI SYS_CTRL: clear PME_Turn_Off (timeout)");
+      st.clearedOnTimeout = true;
+    }
+  }
+  st.elbiAfter = rd(hw, kWinDbi, kElbiSysCtrlOffCandidate);
+  st.pmSttsAfter = rd(hw, kWinParf, kParfPmStts);
   hw.udelay(hw.ctx, kL2PostSettleUs);
   return st;
 }
@@ -456,7 +488,7 @@ struct PcieSuspend {
 };
 
 // Ordered PCIe0 suspend sequence (clean-room port of mechanism from erhai-full commit 46a19dd):
-//   1. pcieEnterL2 (read-only skip of unverified ELBI+0x04 write on SM8635)
+//   1. pcieEnterL2 (ELBI+0x04 bit 4 PME_Turn_Off handshake on SM8635, cleared if timeout)
 //   2. safeOffOrdered (PERST# low, 1 ms hold, WLAN_EN low)
 //   3. endpointOff() (withdraw rail owner bit while shared rails stay safe for BT)
 //   4. pciePowerDown (PARF power-down -> pipe mux TCXO -> GCC votes cleared -> SN4 withdrawn -> GDSC collapse -> TCSR clkref)

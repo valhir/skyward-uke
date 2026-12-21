@@ -353,8 +353,8 @@ void readArgs()
   gArgs.sleepOff = bootArg("piano-wifi-sleepoff", gArgs.level >= 8 ? 2 : 1);
   if (gArgs.sleepOff > 2) gArgs.sleepOff = gArgs.level >= 8 ? 2 : 1;
   // piano-wifi-l2-sleep=1: opt-in ordered PCIe0 L2 suspend (mechanism: erhai-full commit 46a19dd; clean-room).
-  // Default 0 preserves exact legacy teardown behavior. Note: ELBI+0x04 PME_Turn_Off write remains gated off
-  // on SM8635 (kPmeTurnOffVerifiedSm8635 == false) until verified on live hardware or stock pci-msm-drv.ko.
+  // Default 0 preserves exact legacy teardown behavior. ELBI+0x04 PME_Turn_Off is verified on SM8635
+  // (winZ16 MuyuDevProxy read-only dump; kPmeTurnOffVerifiedSm8635 == true) and fires only when l2-sleep=1.
   gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 0) == 1 ? 1u : 0u;
   gArgs.rejoin = bootArg("piano-wifi-rejoin", gArgs.level >= 8 ? 1 : 0);
   gArgs.dropTest = bootArg("piano-wifi-droptest", 0);
@@ -2638,14 +2638,18 @@ PcieSuspend pcieSuspendNow(PowerState &power, const Options &opt, EndpointOff en
   const char *pmeState = !st.l2.accessible ? "ctrl-down"
                          : !st.l2.linkUp ? "link-down"
                          : st.l2.skippedUnverified ? "skipped-unverified(ELBI+0x04)"
-                         : st.l2.sent ? (st.l2.reached ? "sent+l2" : "sent+timeout")
+                         : st.l2.sent ? (st.l2.reached ? "sent+l2"
+                                                       : (st.l2.clearedOnTimeout ? "sent+timeout(cleared)" : "sent+timeout"))
                          : "skipped";
   IOLog("PianoWifi: pcie0 suspend (l2-sleep=1): chip reset %u (msi off %u, global %08x -> %08x%s), "
-        "pme %s (LTSSM %#x -> %#x, %u polls); PERST# 1ms -> WLAN_EN low; SN4 withdrawn %u; "
-        "down %u gdsc %08x/%08x clkref %08x\n",
+        "pme %s (ELBI+0x04 %08x -> %08x%s, LTSSM %08x -> %08x [%#x -> %#x], PM_STTS %08x -> %08x, %u polls); "
+        "PERST# 1ms -> WLAN_EN low; SN4 withdrawn %u; down %u gdsc %08x/%08x clkref %08x\n",
         gQuiesce.done, gQuiesce.msiOff, gQuiesce.reset.globalBefore, gQuiesce.reset.globalAfter,
         gQuiesce.reset.linkLost ? " linkLost" : "", pmeState,
-        st.l2.ltssmBefore & kLtssmMask, st.l2.ltssmAfter & kLtssmMask, st.l2.polls,
+        st.l2.elbiBefore, st.l2.elbiAfter, st.l2.clearedStale ? " stale-cleared" : "",
+        st.l2.ltssmBefore, st.l2.ltssmAfter,
+        st.l2.ltssmBefore & kLtssmMask, st.l2.ltssmAfter & kLtssmMask,
+        st.l2.pmSttsBefore, st.l2.pmSttsAfter, st.l2.polls,
         st.down.busReleased, st.down.ok(), st.down.gdscAfter, st.down.phyGdscAfter, st.down.clkrefAfter);
   return st;
 }

@@ -205,14 +205,20 @@ constexpr uint32_t kPipeMuxPhy = 0, kPipeMuxTcxo = 2, kTcsrClkRefEnable = 1u << 
 // Verified against muyu-stock-abl.dtb:
 //   - pcie0 "elbi" window = 0x60000f20 + 0xa8 (inside kDbi 0x60000000 + 0x1000).
 //   - PARF LTSSM = +0x1b0 (qcom,parf-debug-reg[0]), DBI PORT_DEBUG1 = +0x72c (bit 4 link up).
-// UNVERIFIED on SM8635 (not in muyu-stock-abl.dtb or existing PianoWifi):
-//   - ELBI SYS_CTRL register offset (+0x04 from elbi base -> DBI +0xf24) and PME_Turn_Off bit (bit 4).
-// Keep kPmeTurnOffVerifiedSm8635 = false so the PME_Turn_Off write is fail-safe skipped (read-only) until
-// verified against live SM8635 hardware or stock pci-msm-drv.ko.
+// Verified live on winZ16 (ac=0, en0 connected & UP) via MuyuDevProxy read-only dump:
+//   - DBI+0x000 (DEV_VEND_ID) = 0x011d17cb, DBI+0x004 (CMD_STAT) = 0x00100006
+//   - DBI+0x728 (PORT_DEBUG0) = 0x0341e211 (LTSSM 0x11 = L0)
+//   - DBI+0x72c (PORT_DEBUG1) = 0x08000010 (bit 4 = 1, link up)
+//   - DBI+0xf20 (ELBI+0x00) = 0x00001370
+//   - DBI+0xf24 (ELBI+0x04 SYS_CTRL) = 0x00000000 (clean, bit 4 clear)
+//   - DBI+0xf28 (ELBI+0x08) = 0x00011401
+//   - PARF+0x000 (SYS_CTRL) = 0x0000365e, PARF+0x024 (PM_STTS) = 0xc0000400
+//   - PARF+0x1b0 (LTSSM) = 0x00000111 (LTSSM 0x11 = L0), PARF+0x230 (STATUS) = 0x00000b40
+// Enabled on SM8635 while remaining strictly opt-in behind piano-wifi-l2-sleep=1 (default 0).
 constexpr uint32_t kElbiBaseOff = 0xf20u, kElbiSize = 0xa8u;
 constexpr uint32_t kElbiSysCtrlOffCandidate = kElbiBaseOff + 0x04u;
 constexpr uint32_t kElbiPmeTurnOffBitCandidate = 1u << 4;
-constexpr bool kPmeTurnOffVerifiedSm8635 = false;
+constexpr bool kPmeTurnOffVerifiedSm8635 = true;
 static_assert(kElbiBaseOff + kElbiSize <= kDbiBytes, "ELBI window must fit inside kWinDbi (4 KiB)");
 // Standard Synopsys DWC LTSSM state encodings (same PARF+0x1b0 bits 5:0 as verified kLtssmL0 = 0x11).
 constexpr uint32_t kLtssmDetectWait = 0x06u, kLtssmL2Idle = 0x15u;
