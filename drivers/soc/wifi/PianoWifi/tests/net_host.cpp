@@ -455,6 +455,37 @@ int main()
     CHECK(b.currentUs == 4000u);
     b.onWaitDone(true, false, false, 16u);
     CHECK(b.currentUs == 2000u);
+
+    // Background scan in flight no longer locks allowBackoff=false: respects idlePollMaxMs capped at 32 ms.
+    CHECK(kTxIdlePollBgScanCapMs == 32u);
+    CHECK(bgScanEffectiveIdlePollMs(false, 2u) == 2u);
+    CHECK(bgScanEffectiveIdlePollMs(true, 2u) == 2u);
+    CHECK(bgScanEffectiveIdlePollMs(true, 16u) == 16u);
+    CHECK(bgScanEffectiveIdlePollMs(true, 32u) == 32u);
+    CHECK(bgScanEffectiveIdlePollMs(true, 50u) == 32u);
+    CHECK(bgScanEffectiveIdlePollMs(true, 100u) == 32u);
+    CHECK(bgScanEffectiveIdlePollMs(false, 100u) == 100u);
+
+    // Backoff progresses normally while bgScanInFlight is true (capped at 32 ms).
+    TxIdleBackoff bg;
+    const uint32_t bgCap = bgScanEffectiveIdlePollMs(true, 100u);
+    const uint32_t bgSeq[] = {2000u, 4000u, 8000u, 16000u, 32000u, 32000u};
+    for (uint32_t want : bgSeq) {
+      CHECK(bg.nextSleepUs(false, 500u, true, bgCap) == want);
+      bg.onWaitDone(true, false, true, bgCap);
+    }
+
+    // boundBgScanSleepUs: unchanged when no bg scan is in flight.
+    CHECK(boundBgScanSleepUs(16000u, false, true, 5000u, 1000u) == 16000u);
+    // Immediate wakeup (0 us) when bg scan completed/failed or passed timeout (strict > matches bgScanTurn).
+    CHECK(boundBgScanSleepUs(16000u, true, true, 1000u, 15000u) == 0u);
+    CHECK(boundBgScanSleepUs(16000u, true, false, 15001u, 15000u) == 0u);
+    // Bounds sleep so timeout fires at timeoutAtMs + 1 without oversleeping or spinning at now == timeoutAtMs.
+    CHECK(boundBgScanSleepUs(16000u, true, false, 15000u, 15000u) == 1000u);
+    CHECK(boundBgScanSleepUs(16000u, true, false, 14995u, 15000u) == 6000u);
+    CHECK(boundBgScanSleepUs(16000u, true, false, 10000u, 15000u) == 16000u);
+    CHECK(boundBgScanSleepUs(16000u, true, false, 100u, UINT64_MAX) == 16000u);
+    CHECK(boundBgScanSleepUs(16000u, true, false, UINT64_MAX - 1u, UINT64_MAX) == 1000u);
   }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);

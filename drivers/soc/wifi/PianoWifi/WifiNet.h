@@ -457,6 +457,33 @@ struct TxIdleBackoff {
   }
 };
 
+// Safe idle poll cap while a background scan is in flight (gBgScan == kBgScanSent):
+// allows backoff above 2 ms so background scans no longer pin the thread at 500 Hz,
+// while leaving headroom on the 64-entry kCePipeMsgIn ring during dense-channel scans.
+constexpr uint32_t kTxIdlePollBgScanCapMs = 32u;
+
+inline uint32_t bgScanEffectiveIdlePollMs(bool bgScanInFlight, uint32_t idlePollMaxMs)
+{
+  const uint32_t clamped = clampTxIdlePollMs(int(idlePollMaxMs));
+  return bgScanInFlight && clamped > kTxIdlePollBgScanCapMs ? kTxIdlePollBgScanCapMs : clamped;
+}
+
+// Bounds the sleep duration while a background scan is in flight:
+// returns 0 when the scan has completed/failed or passed its timeout deadline so bgScanTurn
+// runs immediately; otherwise clamps sleepUs so the timeout fires promptly.
+inline uint32_t boundBgScanSleepUs(uint32_t sleepUs, bool bgScanInFlight, bool bgScanDone, uint64_t nowMs,
+                                   uint64_t timeoutAtMs)
+{
+  if (!bgScanInFlight) return sleepUs;
+  if (bgScanDone) return 0u;
+  if (nowMs > timeoutAtMs) return 0u;
+  const uint64_t wakeAtMs = timeoutAtMs == UINT64_MAX ? UINT64_MAX : timeoutAtMs + 1u;
+  const uint64_t remainMs = wakeAtMs - nowMs;
+  if (remainMs >= uint64_t(UINT32_MAX / 1000u)) return sleepUs;
+  const uint32_t remainUs = uint32_t(remainMs) * 1000u;
+  return remainUs < sleepUs ? remainUs : sleepUs;
+}
+
 // ----------------------------------------------------------------------------------------------------- the keys
 // The firmware of this chip family installs a group key only after the pairwise one: a group key that comes first waits here
 // until the pairwise key's completion. One key is in flight at a time (its completion event names it).
