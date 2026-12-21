@@ -54,7 +54,23 @@
       "android_m1_lit_120hz_min": 1470,
       "android_m1_lit_120hz_max": 1490,
       "macos_winw_known": 5086
+    },
+    "subsystems": {
+      "wifi_tcp_mbps_min": 20.0,
+      "wifi_udp_mbps_min": null,
+      "wifi_rtt_p50_ms_max": 10.0,
+      "storage_seq_read_mbps_min": null,
+      "storage_seq_write_mbps_min": null,
+      "storage_rand4k_read_iops_min": null,
+      "storage_rand4k_write_iops_min": null,
+      "usb_ncm_mbps_min": null,
+      "bt_disconnects_max": 0,
+      "bt_timeouts_max": 0,
+      "bt_error_count_max": 0,
+      "bt_rssi_dbm_min": null,
+      "audio_xruns_max": null,
+      "audio_underruns_max": null
     }
   },
-  "notes": "Authoritative hardware baseline from winW-final-12g (drag mean 118.589 fps, long_frame_pct mean 0.691%, timebase_traps=0, idle power ~5.1 W). dpu_us is anchored at 11.0 us (winZ W5 cleanForFlip p50; winW pre-cleanForFlip was 14 us)."
+  "notes": "Authoritative hardware baseline from winW-final-12g (drag mean 118.589 fps, long_frame_pct mean 0.691%, timebase_traps=0, idle power ~5.1 W). dpu_us is anchored at 11.0 us (winZ W5 cleanForFlip p50; winW pre-cleanForFlip was 14 us). Subsystem targets set wifi_tcp_mbps_min=20.0 MB/s, wifi_rtt_p50_ms_max=10.0 ms, and BT error ceilings=0; unmeasured hardware targets remain null until captured on device."
 }

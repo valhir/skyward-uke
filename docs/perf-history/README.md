@@ -64,11 +64,24 @@ Phase 2 deep-idle residency targets (reported as warnings if below target when `
 Idle power targets (reference in `baseline.json`):
 - Target range: `600–1200 mW` (Android M1 lit 120 Hz: `1470–1490 mW`; macOS `winW` known: `5086 mW`).
 
+## Subsystem Functional Performance Gates
+
+Schema v1 remains backward-compatible: candidates that omit the optional top-level `subsystems` object emit a warning in legacy mode, or fail when `--require-subsystems` is passed. When `subsystems` is present, every populated metric is strictly type-validated and gated against `targets.subsystems` in `baseline.json` (unpopulated `null` targets warn non-blockingly until baselined on hardware):
+
+- `wifi`: `tcp_mbps` (`wifi_tcp_mbps_min: 20.0` MB/s), `udp_mbps` (optional), `rtt_p50_ms` (`wifi_rtt_p50_ms_max: 10.0` ms)
+- `storage`: `seq_read_mbps`, `seq_write_mbps`, `rand4k_read_iops`, `rand4k_write_iops` (targets `null` until measured)
+- `usb_ncm`: `throughput_mbps` (target `null` until measured)
+- `bluetooth`: `disconnects`, `timeouts`, `error_count` (max `0`), `rssi_dbm` (optional, target `null` until measured)
+- `audio`: `audio_xruns`, `audio_underruns` (placeholder hook; non-blocking until baseline targets are populated)
+
 ## Usage
 
 ```sh
 # Evaluate a candidate against baseline.json for Phase 2 (default):
 python3 tools/perf-gate.py docs/perf-history/2026-12-21-winZ-cp1.json --phase 2
+
+# Require subsystem functional metrics to be present:
+python3 tools/perf-gate.py /tmp/candidate.json --phase 2 --require-subsystems
 
 # Record a timestamped JSON verdict into docs/perf-history/:
 python3 tools/perf-gate.py /tmp/candidate.json --phase 2 --record
