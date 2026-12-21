@@ -82,7 +82,7 @@ inline size_t cmdPlain(uint8_t *out, size_t cap, uint16_t opcode) { return h4Com
 inline size_t cmdWriteBdAddr(uint8_t *out, size_t cap, const uint8_t display[6]) { return h4Command(out, cap, kOpWriteBdAddr, display, 6); }
 
 // ---------------------------------------------------------------------------------------------------------------- replies
-// From WCN3991 on (and so on WCN7860) the EDL replies are Command Complete events of 0xfc00 whose return parameters start with
+// From WCN3991 on (and so on WCN7850) the EDL replies are Command Complete events of 0xfc00 whose return parameters start with
 // 00 (EDL_CMD_REQ_RES_EVT) and the sub-command.
 inline bool edlReply(const CommandComplete &cc, uint8_t sub) { return cc.opcode == kOpEdl && cc.retLen >= 2 && cc.ret[0] == 0 && cc.ret[1] == sub; }
 
@@ -193,7 +193,7 @@ inline bool nvmName(char *out, size_t cap, uint8_t rom, uint16_t bid, unsigned b
 }
 
 // ------------------------------------------------------------------------------------------------------- firmware files
-// The rampatch is an ELF (".mbn", WCN7860) or a TLV patch; the NVM is a TLV file of tags. Download modes (btqca.h): 0 every segment
+// The rampatch is an ELF (".mbn", WCN7850/WCN7860) or a TLV patch; the NVM is a TLV file of tags. Download modes (btqca.h): 0 every segment
 // is acknowledged, 1 no vendor event, 2 no Command Complete, 3 neither. An ELF is sent in mode 3 (only the last segment, or a short
 // one, is acknowledged), a TLV patch in the mode its header names, the NVM in mode 0.
 enum class FwKind : uint8_t { unknown, elf, tlvPatch, tlvNvm };
@@ -354,7 +354,7 @@ inline NvmInfo patchNvm(uint8_t *f, size_t n, uint8_t baud, int ibs, int deepSle
 }
 
 // ------------------------------------------------------------------------------------------------------ the set-up sequence
-// The order of btqca's qca_uart_setup with hci_qca's WCN7860 steps around it, then what the host's own initialisation does after
+// The order of btqca's qca_uart_setup with hci_qca's WCN7850/Hamilton steps around it (plus optional WCN7860 peri baud step), then what the host's own initialisation does after
 // a driver's set-up (the HCI core: the public address when one is configured, HCI_Reset, Read Local Version): an HCI_Reset at
 // 115200 first (ours: whether the ROM answers at all; no answer is noted, not fatal); the version at 115200; the peripheral baud
 // frame; flow control off (RFR deasserted), the vendor baud command, the line drained, 10 ms, the host to the new speed, flow

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Publish built-in Speaker and Mic IOAudio2Device instances when MuyuAudioBackend marks
-// PlaybackTransportReady / CaptureTransportReady, and handle sleep/wake via PianoPowerContract + AudioPower.
+// PlaybackTransportReady / CaptureTransportReady, and handle sleep/wake via Sm8750PowerContract + AudioPower.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOLib.h>
@@ -8,7 +8,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
-#include "../../../../common/include/PianoPowerContract.h"
+#include "../../../../common/include/Sm8750PowerContract.h"
 #include "AudioPcm.h"
 #include "AudioPower.h"
 
@@ -93,21 +93,21 @@ public:
             publishLock = nullptr;
             return false;
         }
-        pmJoined = (pianopower::join(this) == kIOReturnSuccess);
+        pmJoined = (sm8750power::join(this) == kIOReturnSuccess);
         publishReady();
         registerService();
         return true;
     }
 
     IOReturn setPowerState(unsigned long state, IOService *) override {
-        if (!pmJoined) return pianopower::kAckNow;
-        if (state == pianopower::kOn && !pmSeenOn) {
+        if (!pmJoined) return sm8750power::kAckNow;
+        if (state == sm8750power::kOn && !pmSeenOn) {
             pmSeenOn = true;
-            return pianopower::kAckNow;
+            return sm8750power::kAckNow;
         }
-        if (!pmSeenOn) return pianopower::kAckNow;
-        const bool wantSleep = (state == pianopower::kOff);
-        if (wantSleep == pmSleeping) return pianopower::kAckNow;
+        if (!pmSeenOn) return sm8750power::kAckNow;
+        const bool wantSleep = (state == sm8750power::kOff);
+        if (wantSleep == pmSleeping) return sm8750power::kAckNow;
         pmSleeping = wantSleep;
         __atomic_store_n(&pmRequestedSleep, wantSleep, __ATOMIC_RELEASE);
         retain();
@@ -118,7 +118,7 @@ public:
         }
         release();
         handlePower(wantSleep);
-        return pianopower::kAckNow;
+        return sm8750power::kAckNow;
     }
 
     void stop(IOService *provider) override {

@@ -11,7 +11,7 @@
 #ifndef PIANO_BOOTFLAG_SDAM_H
 #define PIANO_BOOTFLAG_SDAM_H
 #include <stdint.h>
-#include "PianoSpmi.h"
+#include "Sm8750Spmi.h"
 #include "../../firmware/selector/bootflag.h"
 
 namespace pianobootflag {
@@ -53,7 +53,7 @@ unsigned survey(ObsRd &&obsRd, ObsWr &&obsWr, Delay &&delayUs, uint8_t *out)
 {
   unsigned got = 0;
   for (unsigned off = 0; off < kSurveyBytes; off += 8) {
-    if (pianospmi::read(obsRd, obsWr, delayUs, uint8_t(kSurveyFirst + off), out + off, 8) != pianospmi::Result::ok) break;
+    if (sm8750spmi::read(obsRd, obsWr, delayUs, uint8_t(kSurveyFirst + off), out + off, 8) != sm8750spmi::Result::ok) break;
     got = off + 8;
   }
   return got;
@@ -73,16 +73,16 @@ Outcome request(ObsRd &&obsRd, ObsWr &&obsWr, ChnRd &&chnRd, ChnWr &&chnWr, Dela
   uint8_t v = 0;
   if (req < PIANO_REQ_ONCE_ANDROID || req > PIANO_REQ_RESET) { o.status = Status::badRequest; return o; }
   if (!allowWrite) { o.status = Status::writeDisabled; return o; }
-  if (pianospmi::readStable(obsRd, obsWr, delayUs, kFlagOffset, &v, 1) != pianospmi::Result::ok) return o;
+  if (sm8750spmi::readStable(obsRd, obsWr, delayUs, kFlagOffset, &v, 1) != sm8750spmi::Result::ok) return o;
   o.before = o.after = v;
   unsigned nv = 0;
   if (piano_bootflag_apply(v, req, &nv) != 0) { o.status = Status::notOurs; return o; }
   if (nv == v) { o.status = Status::unchanged; return o; }
   if (!ownerEe0) { o.status = Status::notOwner; return o; }
   const uint8_t w = uint8_t(nv);
-  if (pianospmi::write(chnRd, chnWr, delayUs, kFlagOffset, &w, 1) != pianospmi::Result::ok) { o.status = Status::writeFailed; return o; }
+  if (sm8750spmi::write(chnRd, chnWr, delayUs, kFlagOffset, &w, 1) != sm8750spmi::Result::ok) { o.status = Status::writeFailed; return o; }
   uint8_t back = 0;
-  if (pianospmi::read(obsRd, obsWr, delayUs, kFlagOffset, &back, 1) != pianospmi::Result::ok) { o.status = Status::readFailed; return o; }
+  if (sm8750spmi::read(obsRd, obsWr, delayUs, kFlagOffset, &back, 1) != sm8750spmi::Result::ok) { o.status = Status::readFailed; return o; }
   o.after = back;
   o.status = back == w ? Status::ok : Status::readBackMismatch;
   return o;

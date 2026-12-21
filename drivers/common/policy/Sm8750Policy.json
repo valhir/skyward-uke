@@ -1,9 +1,9 @@
 {
   "copyright": "Copyright © 2026 xiaomipad7pro-macos contributors; Leo Zhang",
-  "name": "PianoPolicy",
-  "bundle": "com.unixnu.driver.PianoPolicy",
+  "name": "Sm8750Policy",
+  "bundle": "com.unixnu.driver.Sm8750Policy",
   "version": "1.0.0",
-  "objects": "@OUT@/native-kexts/PianoPolicy/objects.json",
+  "objects": "@OUT@/native-kexts/Sm8750Policy/objects.json",
   "start": "_native_kext_start",
   "stop": "_native_kext_stop",
   "libraries": {
@@ -15,12 +15,12 @@
     "com.apple.kpi.unsupported": "18.0.0"
   },
   "personalities": {
-    "PianoPolicy": {
-      "CFBundleIdentifier": "com.unixnu.driver.PianoPolicy",
-      "IOClass": "PianoPolicy",
+    "Sm8750Policy": {
+      "CFBundleIdentifier": "com.unixnu.driver.Sm8750Policy",
+      "IOClass": "Sm8750Policy",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
-      "IOMatchCategory": "PianoPolicy"
+      "IOMatchCategory": "Sm8750Policy"
     }
   }
 }

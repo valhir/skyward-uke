@@ -120,7 +120,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate pinned container and compile PianoPolicy in isolation
+      - name: Validate pinned container and compile Sm8750Policy in isolation
         run: |
           set -eu
           python3 tools/check-pins.py
@@ -128,12 +128,12 @@ jobs:
           out=$(mktemp -d "$RUNNER_TEMP/muyu-t1.XXXXXXXX")
           export MUYU_COMPILE_CACHE_ROOT="$out/cache"
           tools/build t1 --inputs "$MUYU_INPUTS" --output "$out"
-          python3 - "$out/native-kexts/PianoPolicy" <<'PY'
+          python3 - "$out/native-kexts/Sm8750Policy" <<'PY'
           import struct
           from pathlib import Path
           import sys
           folder = Path(sys.argv[1])
-          names = {"PianoPolicy.o", "NativeKextGlue.o", "objects.json"}
+          names = {"Sm8750Policy.o", "NativeKextGlue.o", "objects.json"}
           if {p.name for p in folder.iterdir()} != names:
               sys.exit("unexpected T1 output")
           for p in folder.iterdir():

@@ -14,7 +14,7 @@
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
-#include <PianoUsbcContract.h>
+#include <Sm8750UsbcContract.h>
 
 namespace pianousbhost {
 
@@ -67,9 +67,9 @@ struct PortWitnesses {
 
 // Use only the owner's committed snapshot; expired/invalid data cannot leave
 // an old host-role witness armed. UCSI 1.x does not report orientation.
-inline bool observePort(PortWitnesses &w, const PianoUsbcObservation &s, uint64_t now)
+inline bool observePort(PortWitnesses &w, const Sm8750UsbcObservation &s, uint64_t now)
 {
-  w.ucsiReady = piano_usbc_observation_fresh(&s, now);
+  w.ucsiReady = sm8750_usbc_observation_fresh(&s, now);
   w.ucsiVersion = s.ucsi_version;
   w.ucsi = w.ucsiReady ? pianoucsi::decodeStatus(s.status, s.status_bytes, s.ucsi_version)
                        : pianoucsi::ConnectorStatus();

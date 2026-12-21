@@ -13,7 +13,7 @@
 //     /chosen/memory-map / reserved-memory ranges.
 //   - Fail-closed: if deny table is empty, truncated, or exceeds depth limit, ALL ops fail.
 //   - SPMI read: strictly read-only via observer channel matched by `reg-names`
-//     ("core", "cnfg", "obsrvr") from the same node, under the shared PianoSpmi lock.
+//     ("core", "cnfg", "obsrvr") from the same node, under the shared Sm8750Spmi lock.
 //   - RPMh read: strictly read-only inside DT-declared RPMh TCS (32-bit, DRAM-excluded)
 //     or dedicated AOP cmd-db region (matched via `compatible`).
 //   - Every MMIO write is audit-logged before and after execution with pid, uid, addr, width, value, status.
@@ -25,7 +25,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <LogLine.h>
-#include <PianoSpmi.h>
+#include <Sm8750Spmi.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <libkern/c++/OSData.h>
@@ -648,7 +648,7 @@ Status spmiObserverRead(const Policy &policy, const SpmiReadReq &req, SpmiReadRe
 
   const uintptr_t chVa = obsvVa + size_t(foundApid) * kSpmiObsvStride;
   uint32_t spmiStatus = 0u;
-  const pianospmi::Result r = pianospmi::read(
+  const sm8750spmi::Result r = sm8750spmi::read(
       [chVa](uint32_t off) -> uint32_t {
         return *reinterpret_cast<const volatile uint32_t *>(chVa + off);
       },
@@ -664,8 +664,8 @@ Status spmiObserverRead(const Policy &policy, const SpmiReadReq &req, SpmiReadRe
   obsvDesc->release();
   coreDesc->release();
 
-  if (r == pianospmi::Result::ok) return Status::Ok;
-  return r == pianospmi::Result::timeout ? Status::Timeout : Status::IoError;
+  if (r == sm8750spmi::Result::ok) return Status::Ok;
+  return r == sm8750spmi::Result::timeout ? Status::Timeout : Status::IoError;
 }
 
 }  // namespace

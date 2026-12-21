@@ -48,13 +48,13 @@
 | ac | 95 / 85 / 80 | 正常外接电源 |
 | battery / unknown | 95 / 70 / 60 | 电池或遥测不可用 |
 | low | 48 / 48 / 40 | 低电量、告警或低功耗模式 |
-| park | 25 / 20 / 15 | 面板关闭或 PianoPolicy 假息屏 |
+| park | 25 / 20 / 15 | 面板关闭或 Sm8750Policy 假息屏 |
 
 读取 MuyuPowerSource 发布的 AppleSmartBattery。TelemetryValid 有效时按 ExternalConnected、AtWarnLevel、AtCriticalLevel 和 CurrentCapacity 选择策略。电池 ≤15% 进入低电量，升至 >18% 解除。支持可选 LowPowerMode / HighPowerMode。当前电源驱动的 MuyuPowerActiveMode 表示主动充电控制，不能用来证明系统开启了高性能模式。
 
 电池 Temperature 从百分之一摄氏度转为十分之一摄氏度。PMIC 仅接收有明确单位的可选 PmicDieDeciC。当前电源驱动没有该数据源，故 PmicTempValid 为假，缺失温度在内部表示为 -2049，IORegistry 中移除对应属性。没有使用未验证的 SPMI/ADC 访问，也不会用电池或充电器温度代替 PMIC。两个参考值均不参与 SoC 停机判定。
 
-面板状态由 NativeGopDisplay 的 piano-display-power 通知提供，假息屏由 PianoPolicy 的 muyu-thermal-blank 通知提供。灭屏跳过核心负载扫描，抑制帧和按键升频，已启用的总线切到 Idle，保留本地保护定时器。亮屏、MuyuTouch 触控及 PianoInput 按键可直接唤醒调频线程，触摸保持 600 ms，持续拖动保持 1200 ms。GOP 首帧会唤醒线程，连续帧合并唤醒，交互窗口保持 2 s。模式 0 不依赖 GPU 工作线程。
+面板状态由 NativeGopDisplay 的 piano-display-power 通知提供，假息屏由 Sm8750Policy 的 muyu-thermal-blank 通知提供。灭屏跳过核心负载扫描，抑制帧和按键升频，已启用的总线切到 Idle，保留本地保护定时器。亮屏、MuyuTouch 触控及 PianoInput 按键可直接唤醒调频线程，触摸保持 600 ms，持续拖动保持 1200 ms。GOP 首帧会唤醒线程，连续帧合并唤醒，交互窗口保持 2 s。模式 0 不依赖 GPU 工作线程。
 
 MuyuGpu 通过 `muyu-thermal-gpu` 交换提交计数、上限、帧截止事件计数及 Park 状态。桥接线程正常每 100 ms 同步，无热限制且灭屏时降至每秒一次。推送和查询通过原子变量协调。线程自耗时来自 thread_get_runtime_self，按同一窗口内 Mach 时间占比从对应核心忙时占比中扣除，避免把 CNTVCT 与 Mach 时基直接相减。跨核迁移时不猜测归属。无 cpuidle 数据时退回事件增量，不把它作为固件钳位的证据。
 

@@ -4,7 +4,7 @@
 // each preset argument reads as the installed v13.1y12c line gives it (the R3b daily guard with Android's bin-2 curve, floor 222 MHz,
 // top 1100 MHz, ACD, the KGSL-style governor). One given argument switches the whole preset off, so a test image that names its own
 // GPU knobs (the 607 qualification, a sweep) gets exactly those, never a mix. Readers: PianoA830's board (its boot-argument getter, the
-// start() lines) and PianoPolicy (whether Power Saver's 342 MHz ceiling has a higher GPU maximum to act on). Portable; host test:
+// start() lines) and Sm8750Policy (whether Power Saver's 342 MHz ceiling has a higher GPU maximum to act on). Portable; host test:
 // include/tests/gpu_preset_host.cpp.
 #pragma once
 #include <stdint.h>

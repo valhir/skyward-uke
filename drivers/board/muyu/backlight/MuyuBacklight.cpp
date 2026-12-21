@@ -9,7 +9,7 @@
 // Boot arguments (default: erhai-backlight=2 active; set erhai-backlight=0 to disable, 1 for read-only survey):
 //   erhai-backlight=0  disabled (probe returns nullptr)
 //   erhai-backlight=1  read-only probe of both KTZ8866 devices (logs registers 0x01..0x0f, zero writes)
-//   erhai-backlight=2  active backlight control (default; also enables NativeGopDisplay callout & PianoPolicy blanking)
+//   erhai-backlight=2  active backlight control (default; also enables NativeGopDisplay callout & Sm8750Policy blanking)
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>

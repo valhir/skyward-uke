@@ -20,7 +20,7 @@ The kext descriptors stay beside the USB Host build entry points: `PianoDwc3/Pia
 - `PianoUsbHost/` contains the core host service and portable policy helpers.
 - `PianoXhciHost/` contains the A2 `AppleUSBXHCI` subclass.
 - `PianoDwc3/` contains the independent device-mode kext, DWC3 hardware definitions and handoff contracts. Host borrowing requires a confirmed parked state and the same pinned S1 domain.
-- [`../../adsp/`](../../adsp/) contains the DSP transport and UCSI headers. [MuyuPower](../../power/) owns the PMIC multiplexer; `spmi/` and `common/` hold USB-host shared helpers, while shared cross-subsystem contracts (`PianoUsbcContract.h`, `PianoIrq.h`, etc.) live in [`../../../common/include/`](../../../common/include/).
+- [`../../adsp/`](../../adsp/) contains the DSP transport and UCSI headers. [MuyuPower](../../power/) owns the PMIC multiplexer; `spmi/` and `common/` hold USB-host shared helpers, while shared cross-subsystem contracts (`Sm8750UsbcContract.h`, `PianoIrq.h`, etc.) live in [`../../../common/include/`](../../../common/include/).
 - `data/usb-xhci/` stores derived ABI facts; `tooling/k27/` validates the ABI and builds the kexts. Generated headers and objects go under `out/`.
 - `tests/` contains host tests for shared host lifecycle behavior. Component-specific tests remain beside `PianoUsbHost/`, `PianoXhciHost/` and the shared host test directory; the parent `tests/run-host-tests.sh` compiles and runs all of them.
 

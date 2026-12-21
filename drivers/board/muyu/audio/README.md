@@ -79,7 +79,7 @@ ESP b9eb26e8，muyu-audio=7。首次卡死后 NVRAM 与 Stage 2 完全一致，�
   - **独立左右声道平衡**：[`PianoAudioDevice.cpp`](output/PianoAudioDevice.cpp) 与 [`AudioControl.h`](output/AudioControl.h) 新增输出端 `element 1 / 2`（`UCID 3 / 4`，对应 `"piano-audio-volume-left"` / `"piano-audio-volume-right"`）并接入 `MuyuPlayback` 左右独立增益，使 macOS 系统设置可原生调节左右声道平衡；
   - **平滑音量/静音插值**：[`SpeakerMix.h`](SpeakerMix.h) `muyu_mix_stereo_to_tdm4_smooth` 在每个 96 帧（2 ms）窗口内做逐采样线性插值，消除音量拖动“拉链声”与按静音瞬态爆音；
   - **播放中途故障恢复与重锚**：[`PianoAudioDevice.cpp`](output/PianoAudioDevice.cpp) `outputReady` 支持运行期 mid-stream reanchor，[`MuyuPlayback.inc`](backend/MuyuPlayback.inc) 区分永久性映射错误与瞬时故障（`acquire` 失败不再永久锁死 `speakerFailed`，播放中途偶发错断允许最多 3 次自动重开图并重锚 HAL 时钟；`probeCoreReady` 支持最多 5 次、间隔 2 秒重试）；
-  - **休眠/唤醒与优雅退出**：[`MuyuAudioOutput.cpp`](output/MuyuAudioOutput.cpp) 接入 `PianoPowerContract`（`setPowerState`）联动 `piano_audio_devices_power` 与 `muyuAudioPower` 停图静音/唤醒重锚并清理生命周期（去除多余 `retain()`、实现 `stop()`/`free()`）；[`MuyuAdspGlink.cpp`](../../../soc/adsp/MuyuAdspGlink.cpp) 在 `adspThread` 退出前先做 500 ms 优雅停图回收，且空闲期修改 `muyu-audio-atten` 立即刷新 `PlaybackAudioAtten` 属性。
+  - **休眠/唤醒与优雅退出**：[`MuyuAudioOutput.cpp`](output/MuyuAudioOutput.cpp) 接入 `Sm8750PowerContract`（`setPowerState`）联动 `piano_audio_devices_power` 与 `muyuAudioPower` 停图静音/唤醒重锚并清理生命周期（去除多余 `retain()`、实现 `stop()`/`free()`）；[`MuyuAdspGlink.cpp`](../../../soc/adsp/MuyuAdspGlink.cpp) 在 `adspThread` 退出前先做 500 ms 优雅停图回收，且空闲期修改 `muyu-audio-atten` 立即刷新 `PlaybackAudioAtten` 属性。
 
 ## 收尾总结（`device-verified`）
 
@@ -91,7 +91,7 @@ ESP b9eb26e8，muyu-audio=7。首次卡死后 NVRAM 与 Stage 2 完全一致，�
 
 - **板级与硬件架构（[`boards/muyu/board.toml`](../../../../boards/muyu/board.toml) `[audio.capture]` 与 [`capture/`](capture/)）**：
   - **电源与复位**：通过 `adsp_apps` VRM 投票请求 `bobb1` 与 `ldob7`（`1800 mV`），配置 LPI `GPIO 12` 复位 WCD9395，启用 LPASS `va_macro`（`0x06d44000`）、`tx_macro`（`0x06ae0000`）、`rx_macro`（`0x06ac0000`）与 LPI pinmux（`0x06e80000`）。
-  - **SoundWire v2 与编解码链路**：[`SoundWire.cpp`](capture/SoundWire.cpp) 枚举 TX master（`0x06d30000`，UID `3`）与 RX master（`0x06ad0000`，UID `4`）上的 WCD9395（厂商 `0x0217`、器件 `0x010e`）；[`Wcd9395.cpp`](capture/Wcd9395.cpp) 在 `MICBIAS = 2750 mV`、`ADC = 12`、`Decimator = 24 dB` 下打通两路录音通路（`AMIC1 -> ADC1 -> TX_CH1 -> DEC0` 与 `AMIC5 -> ADC4 -> TX_CH4 -> DEC1`），并由 [`CaptureHardware.cpp`](capture/CaptureHardware.cpp) / [`HardwareJobs.cpp`](capture/HardwareJobs.cpp) 与 `MuyuAdspGlink.cpp` 的 `muyu_adsp_vrm_enable` / `PianoPowerContract` 休眠唤醒联动。
+  - **SoundWire v2 与编解码链路**：[`SoundWire.cpp`](capture/SoundWire.cpp) 枚举 TX master（`0x06d30000`，UID `3`）与 RX master（`0x06ad0000`，UID `4`）上的 WCD9395（厂商 `0x0217`、器件 `0x010e`）；[`Wcd9395.cpp`](capture/Wcd9395.cpp) 在 `MICBIAS = 2750 mV`、`ADC = 12`、`Decimator = 24 dB` 下打通两路录音通路（`AMIC1 -> ADC1 -> TX_CH1 -> DEC0` 与 `AMIC5 -> ADC4 -> TX_CH4 -> DEC1`），并由 [`CaptureHardware.cpp`](capture/CaptureHardware.cpp) / [`HardwareJobs.cpp`](capture/HardwareJobs.cpp) 与 `MuyuAdspGlink.cpp` 的 `muyu_adsp_vrm_enable` / `Sm8750PowerContract` 休眠唤醒联动。
   - **AudioReach 与 Core Audio 隔离**：[`MuyuCapture.inc`](backend/MuyuCapture.inc) 使用独立于播放端 `(3, 7, AR_PORT_DATA)` 的 GPR 端口 `(AR_PORT_APM=1, AR_PORT_PRM=2, AR_PORT_DATA+1)`、256 KiB 对齐池的上半段 `32 KiB`（`IOVA 0x10038000`）DMA 缓冲以及 `16,384` 帧双声道 16-bit 环形缓冲，打开 `CODEC_DMA-LPAIF_RXTX-TX-3`（48 kHz 双声道）；[`AudioCapture.h`](output/AudioCapture.h) 提供 `-36..0 dB` 输入音量增益曲线与静音门控，通过 [`MuyuAudioOutput.cpp`](output/MuyuAudioOutput.cpp) 按 `publishedMask` 发布 `UID "Mic"`（`piano-audio-in`）。
 - **启动参数（现默认 `muyu-audio=192`）**：
   - `muyu-audio=192`（默认，bit 6 + bit 7）：同时开启四扬声器播放与双麦克风录音（全双工模式；设为 `0` 完全关闭）。

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Compile and run ASan + UBSan host unit tests for PianoPolicy.
+# Compile and run ASan + UBSan host unit tests for Sm8750Policy.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
@@ -10,7 +10,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 CXX="${CXX:-clang++}"
 
-echo "Running PianoPolicy ASan/UBSan host tests from $ROOT..."
+echo "Running Sm8750Policy ASan/UBSan host tests from $ROOT..."
 
 "$CXX" -std=c++20 -Wall -Wextra -Werror \
   -fsanitize=address,undefined -fno-omit-frame-pointer -g \

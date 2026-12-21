@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of package/include/PianoSpmi.h, the SPMI transaction lock every native kext shares (docs/spmi-lock.md):
+// Host tests of package/include/Sm8750Spmi.h, the SPMI transaction lock every native kext shares (docs/spmi-lock.md):
 //   - the protocol alone: take/give, nesting, the counts, the interrupt mask balanced, the bound's take-over, a lost hold;
 //   - the primitives against one channel: the command word, the byte packing, the retries outside the hold, the drain after a
 //     timeout inside it, a denied read final, readStable;
@@ -18,7 +18,7 @@
 #include <thread>
 #include <vector>
 
-#include "PianoSpmi.h"
+#include "Sm8750Spmi.h"
 #include "../../../wifi/PianoWifi/SpmiObserver.h"
 #include "../../../usb/host/spmi/SpmiObserver.h"
 #include "../../../../board/muyu/input/SpmiObserver.h"
@@ -42,22 +42,22 @@ struct Bus {
   bool writes = false;
   Err readApid(int a, uint8_t reg, uint8_t *v, unsigned bytes) const {
     const uint32_t base = 0x20u * static_cast<uint32_t>(a);
-    const auto r = pianospmi::read(
+    const auto r = sm8750spmi::read(
         [&](uint32_t off) { return io.rd(io.ctx, Win::obsv, base + off); },
         [&](uint32_t off, uint32_t val) { io.wr(io.ctx, Win::obsv, base + off, val); },
         [&](unsigned us) { io.delay(io.ctx, us); },
         reg, v, bytes);
-    return r == pianospmi::Result::ok ? Err::none : Err::io;
+    return r == sm8750spmi::Result::ok ? Err::none : Err::io;
   }
   Err read(uint8_t reg, uint8_t *v, unsigned bytes) const { return readApid(apid, reg, v, bytes); }
   Err write(uint8_t reg, const uint8_t *v, unsigned bytes) const {
     if (!writes) return Err::io;
-    const auto r = pianospmi::write(
+    const auto r = sm8750spmi::write(
         [&](uint32_t off) { return io.rd(io.ctx, Win::chnl, off); },
         [&](uint32_t off, uint32_t val) { io.wr(io.ctx, Win::chnl, off, val); },
         [&](unsigned us) { io.delay(io.ctx, us); },
         reg, v, bytes);
-    return r == pianospmi::Result::ok ? Err::none : Err::io;
+    return r == sm8750spmi::Result::ok ? Err::none : Err::io;
   }
 };
 }  // namespace pianothermal::adc
@@ -74,12 +74,12 @@ struct ChnlIo {
   void (*delay)(void *, unsigned) = nullptr;
 };
 inline WriteResult spmiWriteByte(const ChnlIo &io, uint8_t reg, uint8_t val) {
-  const auto r = pianospmi::write(
+  const auto r = sm8750spmi::write(
       [&](uint32_t off) { return io.rd(io.ctx, off); },
       [&](uint32_t off, uint32_t v) { io.wr(io.ctx, off, v); },
       [&](unsigned us) { io.delay(io.ctx, us); },
       reg, &val, 1u);
-  return r == pianospmi::Result::ok ? WriteResult::ok : WriteResult::error;
+  return r == sm8750spmi::Result::ok ? WriteResult::ok : WriteResult::error;
 }
 }  // namespace pianotorch
 #endif
@@ -126,11 +126,11 @@ void hSpin(void *)
   std::this_thread::yield();
 }
 uint64_t hNow(void *) { return gClockUs.load(); }
-const PianoSpmiLockOps kHostOps = {nullptr, hMask, hUnmask, hSelf, hSpin, hNow};
+const Sm8750SpmiLockOps kHostOps = {nullptr, hMask, hUnmask, hSelf, hSpin, hNow};
 
-static PianoSpmiLock makeLock(PianoSpmiWords *w, uint32_t tag)
+static Sm8750SpmiLock makeLock(Sm8750SpmiWords *w, uint32_t tag)
 {
-  PianoSpmiLock l{};
+  Sm8750SpmiLock l{};
   l.words = w;
   l.tag = tag;
   l.ops = &kHostOps;
@@ -140,36 +140,36 @@ static PianoSpmiLock makeLock(PianoSpmiWords *w, uint32_t tag)
 // ------------------------------------------------------------------------------------------------- the protocol alone
 static void testProtocol()
 {
-  PianoSpmiWords w{};
-  PianoSpmiLock a = makeLock(&w, piano_spmi_tag_of("PianoWifi")), b = makeLock(&w, piano_spmi_tag_of("PianoThermal"));
+  Sm8750SpmiWords w{};
+  Sm8750SpmiLock a = makeLock(&w, sm8750_spmi_tag_of("PianoWifi")), b = makeLock(&w, sm8750_spmi_tag_of("PianoThermal"));
   CHECK(a.tag == 0x57494649u && b.tag == 0x54484552u);   // "WIFI", "THER"
-  CHECK(piano_spmi_tag_of("PianoDwc3") == 0x44574333u && piano_spmi_tag_of("NativeUfs") == 0x55465320u);   // "DWC3", "UFS "
-  CHECK(piano_spmi_tag_of("") == 0x20202020u);
+  CHECK(sm8750_spmi_tag_of("PianoDwc3") == 0x44574333u && sm8750_spmi_tag_of("NativeUfs") == 0x55465320u);   // "DWC3", "UFS "
+  CHECK(sm8750_spmi_tag_of("") == 0x20202020u);
 
   // take / give: the word, the holder, the mask
-  PianoSpmiToken t = piano_spmi_take(&a);
-  CHECK(t.kind == PianoSpmiTokenOuter && w.owner == a.tag && w.holder == hSelf(nullptr) && w.depth == 1 && tMaskDepth == 1);
+  Sm8750SpmiToken t = sm8750_spmi_take(&a);
+  CHECK(t.kind == Sm8750SpmiTokenOuter && w.owner == a.tag && w.holder == hSelf(nullptr) && w.depth == 1 && tMaskDepth == 1);
   // nested: only counts
-  PianoSpmiToken n = piano_spmi_take(&b);
-  CHECK(n.kind == PianoSpmiTokenNested && w.owner == a.tag && w.depth == 2 && b.nested == 1 && tMaskDepth == 2);
-  piano_spmi_give(&b, n);
+  Sm8750SpmiToken n = sm8750_spmi_take(&b);
+  CHECK(n.kind == Sm8750SpmiTokenNested && w.owner == a.tag && w.depth == 2 && b.nested == 1 && tMaskDepth == 2);
+  sm8750_spmi_give(&b, n);
   CHECK(w.owner == a.tag && w.depth == 1 && tMaskDepth == 1);
-  piano_spmi_give(&a, t);
+  sm8750_spmi_give(&a, t);
   CHECK(w.owner == 0 && w.holder == 0 && w.depth == 0 && tMaskDepth == 0 && a.takes == 1 && w.takes == 1 && a.lost == 0);
 
   // no lock: nothing happens
-  PianoSpmiToken none = piano_spmi_take(nullptr);
-  CHECK(none.kind == PianoSpmiTokenNone && tMaskDepth == 0);
-  piano_spmi_give(nullptr, none);
+  Sm8750SpmiToken none = sm8750_spmi_take(nullptr);
+  CHECK(none.kind == Sm8750SpmiTokenNone && tMaskDepth == 0);
+  sm8750_spmi_give(nullptr, none);
 
   // contention: another thread holds it for a while; we wait (unmasked), then get it and count the wait
   {
     std::atomic<bool> held{false}, release{false};
     std::thread other([&] {
-      PianoSpmiToken x = piano_spmi_take(&b);
+      Sm8750SpmiToken x = sm8750_spmi_take(&b);
       held = true;
       while (!release) std::this_thread::yield();
-      piano_spmi_give(&b, x);
+      sm8750_spmi_give(&b, x);
     });
     while (!held) std::this_thread::yield();
     std::thread releaser([&] {
@@ -177,11 +177,11 @@ static void testProtocol()
       release = true;
     });
     gMaskedSpins = 0;
-    PianoSpmiToken y = piano_spmi_take(&a);
-    CHECK(y.kind == PianoSpmiTokenOuter && w.owner == a.tag);
+    Sm8750SpmiToken y = sm8750_spmi_take(&a);
+    CHECK(y.kind == Sm8750SpmiTokenOuter && w.owner == a.tag);
     CHECK(a.contended == 1 && a.last_other == b.tag && w.contended == 1 && w.last_waiter == a.tag && w.last_holder == b.tag);
     CHECK(gMaskedSpins == 0);
-    piano_spmi_give(&a, y);
+    sm8750_spmi_give(&a, y);
     other.join();
     releaser.join();
     CHECK(w.owner == 0 && a.taken_over == 0 && b.lost == 0);
@@ -189,27 +189,27 @@ static void testProtocol()
 
   // the bound: a holder that never gives it back (a word left set) is taken over, counted; its late give is "lost"
   {
-    PianoSpmiWords v{};
-    PianoSpmiLock c = makeLock(&v, 0x43414d45u), d = makeLock(&v, 0x544f5243u);
+    Sm8750SpmiWords v{};
+    Sm8750SpmiLock c = makeLock(&v, 0x43414d45u), d = makeLock(&v, 0x544f5243u);
     c.bound_us = d.bound_us = 200;
-    PianoSpmiToken stuck{};
-    std::thread holder([&] { stuck = piano_spmi_take(&c); });
+    Sm8750SpmiToken stuck{};
+    std::thread holder([&] { stuck = sm8750_spmi_take(&c); });
     holder.join();   // its thread is gone with the word still set
     CHECK(v.owner == c.tag);
-    PianoSpmiToken e = piano_spmi_take(&d);
-    CHECK(e.kind == PianoSpmiTokenOuter && v.owner == d.tag && d.taken_over == 1 && v.taken_over == 1);
-    piano_spmi_give(&d, e);
+    Sm8750SpmiToken e = sm8750_spmi_take(&d);
+    CHECK(e.kind == Sm8750SpmiTokenOuter && v.owner == d.tag && d.taken_over == 1 && v.taken_over == 1);
+    sm8750_spmi_give(&d, e);
     CHECK(v.owner == 0);
     tMaskDepth = 1;                  // the stuck token's give, on its own (masked) state
-    piano_spmi_give(&c, stuck);      // not the holder any more: counted, nothing freed
+    sm8750_spmi_give(&c, stuck);      // not the holder any more: counted, nothing freed
     CHECK(c.lost == 1 && v.owner == 0 && tMaskDepth == 0);
   }
 
   // The bound counts the waiter's own spins while no new hold begins: holds that keep changing hands (other kexts' transactions)
   // never make it take over, however long it waits; nor does its own preemption (the clock jumping between two spins).
   {
-    PianoSpmiWords v{};
-    PianoSpmiLock e = makeLock(&v, 0x57494649u);
+    Sm8750SpmiWords v{};
+    Sm8750SpmiLock e = makeLock(&v, 0x57494649u);
     e.bound_us = 100;
     v.owner = 0x504f5745u;   // "POWE" holds it
     v.holder = 12345;
@@ -219,92 +219,92 @@ static void testProtocol()
       gClockUs += 1000000;                 // preempted for a second between two spins
       if (spins < 1000) v.takes = v.takes + 1;   // meanwhile others' transactions come and go (the word handed on each time)
     };
-    PianoSpmiToken x = piano_spmi_take(&e);
+    Sm8750SpmiToken x = sm8750_spmi_take(&e);
     gSpinHook = nullptr;
-    CHECK(x.kind == PianoSpmiTokenOuter && e.taken_over == 1 && spins >= 999 + 100 && spins <= 999 + 101);   // the last change at spin 999
-    piano_spmi_give(&e, x);
+    CHECK(x.kind == Sm8750SpmiTokenOuter && e.taken_over == 1 && spins >= 999 + 100 && spins <= 999 + 101);   // the last change at spin 999
+    sm8750_spmi_give(&e, x);
     CHECK(v.owner == 0 && tMaskDepth == 0);
   }
 
   // A late nested give must leave the replacement holder's nesting intact.
   {
-    PianoSpmiWords v{};
-    PianoSpmiLock c = makeLock(&v, a.tag);
-    const PianoSpmiToken outer = piano_spmi_take(&c), nested = piano_spmi_take(&c);
+    Sm8750SpmiWords v{};
+    Sm8750SpmiLock c = makeLock(&v, a.tag);
+    const Sm8750SpmiToken outer = sm8750_spmi_take(&c), nested = sm8750_spmi_take(&c);
     v.owner = b.tag;
     v.holder = hSelf(nullptr) + 1;
     v.depth = 2;
-    piano_spmi_give(&c, nested);
+    sm8750_spmi_give(&c, nested);
     CHECK(v.owner == b.tag && v.depth == 2 && c.lost == 1 && tMaskDepth == 1);
-    piano_spmi_give(&c, outer);
+    sm8750_spmi_give(&c, outer);
     CHECK(v.owner == b.tag && v.depth == 2 && c.lost == 2 && tMaskDepth == 0);
   }
 
   // The total keeps the full wait when the calling thread is preempted for more than 32 bits of microseconds.
   {
-    PianoSpmiWords v{};
-    PianoSpmiLock c = makeLock(&v, a.tag);
+    Sm8750SpmiWords v{};
+    Sm8750SpmiLock c = makeLock(&v, a.tag);
     v.owner = b.tag;
     const uint64_t pause = uint64_t(UINT32_MAX) + 99;
     gSpinHook = [&] {
       gClockUs += pause;
       v.owner = 0;
     };
-    const PianoSpmiToken token = piano_spmi_take(&c);
+    const Sm8750SpmiToken token = sm8750_spmi_take(&c);
     gSpinHook = nullptr;
-    piano_spmi_give(&c, token);
+    sm8750_spmi_give(&c, token);
     CHECK(c.wait_max_us == UINT32_MAX && v.wait_max_us == UINT32_MAX);
     CHECK(c.wait_total_us == pause + 1 && v.wait_total_us == pause + 1);
   }
 
   char line[512];
-  piano_spmi_format(&a, line, sizeof line);
+  sm8750_spmi_format(&a, line, sizeof line);
   CHECK(std::strstr(line, "SPMI lock: ours 2 tx (") && std::strstr(line, "), waited 1 (") && std::strstr(line, "last behind THER") &&
         std::strstr(line, "; all kexts ") && std::strlen(line) < 300);
-  piano_spmi_format_part(&a, line, sizeof line, PianoSpmiLineAll);
+  sm8750_spmi_format_part(&a, line, sizeof line, Sm8750SpmiLineAll);
   CHECK(std::strncmp(line, "SPMI lock: all kexts ", 21) == 0);
-  piano_spmi_format_part(&a, line, sizeof line, PianoSpmiLineOurs);
+  sm8750_spmi_format_part(&a, line, sizeof line, Sm8750SpmiLineOurs);
   CHECK(std::strstr(line, "(err 0, timeout 0, retry 0, unstable 0)") && !std::strstr(line, "all kexts"));
 }
 
 // ------------------------------------------------------------------------------------------------- one channel
 struct OneChannel {
-  uint32_t cmd = 0, status = pianospmi::kDone, wdata0 = 0, wdata1 = 0, rdata0 = 0, rdata1 = 0;
+  uint32_t cmd = 0, status = sm8750spmi::kDone, wdata0 = 0, wdata1 = 0, rdata0 = 0, rdata1 = 0;
   unsigned commands = 0, finishAfter = 0, polls = 0, failFirst = 0, denyAll = 0;
-  PianoSpmiWords *words = nullptr;
+  Sm8750SpmiWords *words = nullptr;
   bool heldAtGap = false, heldAtEveryPoll = true, doneAtGive = true;
   uint32_t rd(uint32_t off)
   {
     if (words && !words->owner) heldAtEveryPoll = false;
-    if (off == pianospmi::kStatus) {
-      if (!(status & pianospmi::kDone) && ++polls >= finishAfter) status = pianospmi::kDone;
+    if (off == sm8750spmi::kStatus) {
+      if (!(status & sm8750spmi::kDone) && ++polls >= finishAfter) status = sm8750spmi::kDone;
       return status;
     }
-    return off == pianospmi::kRdata0 ? rdata0 : off == pianospmi::kRdata1 ? rdata1 : 0;
+    return off == sm8750spmi::kRdata0 ? rdata0 : off == sm8750spmi::kRdata1 ? rdata1 : 0;
   }
   void wr(uint32_t off, uint32_t v)
   {
-    if (off == pianospmi::kWdata0) wdata0 = v;
-    if (off == pianospmi::kWdata1) wdata1 = v;
-    if (off != pianospmi::kCmd) return;
+    if (off == sm8750spmi::kWdata0) wdata0 = v;
+    if (off == sm8750spmi::kWdata1) wdata1 = v;
+    if (off != sm8750spmi::kCmd) return;
     cmd = v;
     ++commands;
     polls = 0;
-    if (denyAll) status = pianospmi::kDone | pianospmi::kDenied;
-    else if (commands <= failFirst) status = pianospmi::kDone | pianospmi::kDropped;
-    else status = finishAfter ? 0 : pianospmi::kDone;
+    if (denyAll) status = sm8750spmi::kDone | sm8750spmi::kDenied;
+    else if (commands <= failFirst) status = sm8750spmi::kDone | sm8750spmi::kDropped;
+    else status = finishAfter ? 0 : sm8750spmi::kDone;
   }
   void delay(unsigned us)
   {
-    if (us == pianospmi::kRetryGapUs && words && words->owner) heldAtGap = true;
+    if (us == sm8750spmi::kRetryGapUs && words && words->owner) heldAtGap = true;
   }
 };
 
 static void testPrimitives()
 {
-  using namespace pianospmi;
-  PianoSpmiWords w{};
-  PianoSpmiLock l = makeLock(&w, 0x54455354u);
+  using namespace sm8750spmi;
+  Sm8750SpmiWords w{};
+  Sm8750SpmiLock l = makeLock(&w, 0x54455354u);
   OneChannel ch;
   ch.words = &w;
   auto rd = [&](uint32_t off) { return ch.rd(off); };
@@ -383,7 +383,7 @@ struct ArbModel {
   {
     for (unsigned a = 0; a < kApids; ++a) {
       for (unsigned r = 0; r < 256; ++r) pmic[a][r] = uint8_t(a * 7 + r * 13 + 5);
-      obsStatus[a] = chnStatus[a] = pianospmi::kDone;
+      obsStatus[a] = chnStatus[a] = sm8750spmi::kDone;
       chnData0[a] = chnData1[a] = 0;
     }
   }
@@ -393,7 +393,7 @@ struct ArbModel {
     std::lock_guard<std::mutex> g(m);
     uint32_t &status = ch >= 1000 ? chnStatus[ch - 1000] : obsStatus[ch];
     if (busy >= 0) {
-      status = pianospmi::kDone | pianospmi::kDropped;
+      status = sm8750spmi::kDone | sm8750spmi::kDropped;
       ++drops;
       return;
     }
@@ -411,16 +411,16 @@ struct ArbModel {
   void finish()   // with m held
   {
     const unsigned apid = unsigned(busy % 1000), reg = (busyCmd >> 4) & 0xff, bytes = (busyCmd & 7) + 1, op = busyCmd >> 27;
-    if (op == pianospmi::kOpExtReadL) {
+    if (op == sm8750spmi::kOpExtReadL) {
       uint32_t lo = 0, hi = 0;
       for (unsigned b = 0; b < bytes && reg + b < 256; ++b) (b < 4 ? lo : hi) |= uint32_t(pmic[apid][reg + b]) << (8 * (b & 3));
       rdata0 = lo;
       rdata1 = hi;
-      obsStatus[apid] = pianospmi::kDone;
+      obsStatus[apid] = sm8750spmi::kDone;
     } else {
       for (unsigned b = 0; b < bytes && reg + b < 256; ++b)
         pmic[apid][reg + b] = uint8_t((b < 4 ? chnData0[apid] : chnData1[apid]) >> (8 * (b & 3)));
-      chnStatus[apid] = pianospmi::kDone;
+      chnStatus[apid] = sm8750spmi::kDone;
     }
     ++completed;
     busy = -1;
@@ -445,14 +445,14 @@ static uint32_t obsvRd(uint32_t off)
   const int apid = int(off / 0x20);
   const uint32_t r = off % 0x20;
   std::this_thread::yield();
-  if (r == pianospmi::kStatus) return gArb->status(apid);
-  if (r == pianospmi::kRdata0) return gArb->rdata(0);
-  if (r == pianospmi::kRdata1) return gArb->rdata(1);
+  if (r == sm8750spmi::kStatus) return gArb->status(apid);
+  if (r == sm8750spmi::kRdata0) return gArb->rdata(0);
+  if (r == sm8750spmi::kRdata1) return gArb->rdata(1);
   return 0;
 }
 static void obsvWr(uint32_t off, uint32_t v)
 {
-  if (off % 0x20 == pianospmi::kCmd) gArb->command(int(off / 0x20), v);
+  if (off % 0x20 == sm8750spmi::kCmd) gArb->command(int(off / 0x20), v);
 }
 static void hostDelay(unsigned us)
 {
@@ -479,7 +479,7 @@ void delay(void *, unsigned us) { hostDelay(us); }
 const Io io = {nullptr, rd, wr, delay};
 }  // namespace wifiio
 namespace powerio {
-using namespace pianopower;
+using namespace sm8750power;
 uint32_t rd(void *, Window w, uint32_t off) { return w == Window::obsv ? obsvRd(off) : w == Window::core ? coreRd(off) : 0; }
 void wr(void *, Window w, uint32_t off, uint32_t v)
 {
@@ -504,26 +504,26 @@ uint32_t rd(void *, Win w, uint32_t off)
 {
   if (w == Win::obsv) return obsvRd(off);
   if (w == Win::core) return coreRd(off);
-  if (w == Win::chnl && off == pianospmi::kStatus) return gArb->status(1000 + int(ArbModel::kAdcApid));
+  if (w == Win::chnl && off == sm8750spmi::kStatus) return gArb->status(1000 + int(ArbModel::kAdcApid));
   return 0;
 }
 void wr(void *, Win w, uint32_t off, uint32_t v)
 {
   if (w == Win::obsv) obsvWr(off, v);
   if (w != Win::chnl) return;
-  if (off == pianospmi::kWdata0 || off == pianospmi::kWdata1) gArb->wdata(ArbModel::kAdcApid, off == pianospmi::kWdata1, v);
-  if (off == pianospmi::kCmd) gArb->command(1000 + int(ArbModel::kAdcApid), v);
+  if (off == sm8750spmi::kWdata0 || off == sm8750spmi::kWdata1) gArb->wdata(ArbModel::kAdcApid, off == sm8750spmi::kWdata1, v);
+  if (off == sm8750spmi::kCmd) gArb->command(1000 + int(ArbModel::kAdcApid), v);
 }
 void delay(void *, uint32_t us) { hostDelay(us); }
 uint64_t now(void *) { return gClockUs.load(); }
 const Io io = {nullptr, rd, wr, delay, now};
 }  // namespace adcio
 namespace torchio {
-uint32_t rd(void *, uint32_t off) { return off == pianospmi::kStatus ? gArb->status(1000 + int(ArbModel::kTorchApid)) : 0; }
+uint32_t rd(void *, uint32_t off) { return off == sm8750spmi::kStatus ? gArb->status(1000 + int(ArbModel::kTorchApid)) : 0; }
 void wr(void *, uint32_t off, uint32_t v)
 {
-  if (off == pianospmi::kWdata0 || off == pianospmi::kWdata1) gArb->wdata(ArbModel::kTorchApid, off == pianospmi::kWdata1, v);
-  if (off == pianospmi::kCmd) gArb->command(1000 + int(ArbModel::kTorchApid), v);
+  if (off == sm8750spmi::kWdata0 || off == sm8750spmi::kWdata1) gArb->wdata(ArbModel::kTorchApid, off == sm8750spmi::kWdata1, v);
+  if (off == sm8750spmi::kCmd) gArb->command(1000 + int(ArbModel::kTorchApid), v);
 }
 void delay(void *, unsigned us) { hostDelay(us); }
 const pianotorch::ChnlIo io = {nullptr, rd, wr, delay};
@@ -547,7 +547,7 @@ static void reader(int kind, unsigned seed, unsigned count, Tally &t)
     bool ok = false;
     switch (kind) {
       case 0: ok = pianowifi::spmiRead(wifiio::io, apid, reg, v, bytes) == pianowifi::ReadResult::ok; break;
-      case 1: ok = pianopower::spmiRead(powerio::io, apid, reg, v, bytes) == pianopower::ReadResult::ok; break;
+      case 1: ok = sm8750power::spmiRead(powerio::io, apid, reg, v, bytes) == sm8750power::ReadResult::ok; break;
       case 2: ok = pianoinput::spmiRead8(inputio::io, apid, reg, v) == pianoinput::ReadResult::ok; break;
       default: ok = bus.readApid(apid, reg, v, bytes) == pianothermal::adc::Err::none; break;
     }
@@ -583,7 +583,7 @@ static void writer(int kind, unsigned seed, unsigned count, Tally &t)
       for (unsigned b = 0; ok && b < 7; ++b) same = same && back[b] == value[b];
     } else {
       ok = pianotorch::spmiWriteByte(torchio::io, 0x46, value[0]) == pianotorch::WriteResult::ok &&
-           pianopower::spmiRead(powerio::io, int(ArbModel::kTorchApid), 0x46, back, 1) == pianopower::ReadResult::ok;
+           sm8750power::spmiRead(powerio::io, int(ArbModel::kTorchApid), 0x46, back, 1) == sm8750power::ReadResult::ok;
       same = ok && back[0] == value[0];
     }
     ++t.writes;
@@ -606,7 +606,7 @@ static void testConcurrency()
   {
     ArbModel arb;
     gArb = &arb;
-    piano_spmi_host_lock = nullptr;
+    sm8750_spmi_host_lock = nullptr;
     Tally t;
     unsigned rounds = 0;
     while ((t.failed == 0 || t.wrong == 0) && rounds++ < 5) run(t, 1500);
@@ -620,15 +620,15 @@ static void testConcurrency()
   {
     ArbModel arb;
     gArb = &arb;
-    PianoSpmiWords w{};
-    PianoSpmiLock l = makeLock(&w, piano_spmi_tag_of("PianoHost"));
+    Sm8750SpmiWords w{};
+    Sm8750SpmiLock l = makeLock(&w, sm8750_spmi_tag_of("PianoHost"));
     l.bound_us = 0xffffffffu;   // no take-over here (the host scheduler may park a holder for long; the bound is tested above)
-    piano_spmi_host_lock = &l;
+    sm8750_spmi_host_lock = &l;
     gMaskedSpins = 0;
     Tally t;
     run(t, 1500);
     char line[512];
-    piano_spmi_format(&l, line, sizeof line);
+    sm8750_spmi_format(&l, line, sizeof line);
     std::printf("spmi_lock_host: with the lock: %u reads, %u failed, %u wrong; %u writes, %u failed, %u read back wrong; %u "
                 "commands dropped\n  %s\n",
                 t.reads.load(), t.failed.load(), t.wrong.load(), t.writes.load(), t.writeFailed.load(), t.writeWrong.load(),
@@ -636,7 +636,7 @@ static void testConcurrency()
     CHECK(t.failed == 0 && t.wrong == 0 && t.writeFailed == 0 && t.writeWrong == 0 && arb.drops == 0);
     CHECK(l.contended > 0 && w.owner == 0 && w.depth == 0 && l.errors == 0 && l.timeouts == 0 && gMaskedSpins == 0);
     CHECK(l.takes == w.takes && l.takes >= t.reads + 2 * t.writes);
-    piano_spmi_host_lock = nullptr;
+    sm8750_spmi_host_lock = nullptr;
   }
 }
 

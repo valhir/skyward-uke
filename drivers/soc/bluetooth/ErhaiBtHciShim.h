@@ -4,9 +4,9 @@
 // Copyright (c) 2026 breezeczz and yzddmr6.
 //
 // Kernel H4 compatibility shim between stock unmodified macOS 27.3 BlueTool / bluetoothd
-// (transport-encoding = 3, POSIX UART /dev/cu.BLTH) and the Qualcomm WCN7860 controller:
+// (transport-encoding = 3, POSIX UART /dev/cu.BLTH) and the Qualcomm WCN7850 controller:
 //   - Complete H4 TX frame reassembly up to 2064 bytes so partial client writes on close
-//     never reach WCN7860, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
+//     never reach WCN7850, full-MTU A2DP L2CAP/ACL frames stay intact, and unknown H4
 //     indicators or oversized frames are drained and dropped without losing frame sync.
 //   - Local Command Complete replies for Broadcom/Apple vendor commands (OGF 0x3f:
 //     0xfc79/0xfc5a identify BCM4355 0x85, 0xfc01 acknowledges BD_ADDR, 0xfc1c/0xfc1e/0xfc7e
@@ -336,7 +336,7 @@ struct ErhaiBtHciShim {
       for (size_t i = 0; i < 8u; ++i) from |= uint64_t(params[i]) << (8u * i);
       // Clear bit 40 (LE Enhanced Connection Complete [v2], BT 5.4 PAwR) unless 0x2003
       // reported PAwR advertiser/scanner support (leFeatures[5] bits 3..4 = 0x18).
-      // On WCN7860 BTFW.GANGES.2.0.0-00343 (leFeatures[5] = 0x65), setting bit 40 makes the
+      // On WCN7850/Hamilton BTFW.GANGES.2.0.0-00343 (leFeatures[5] = 0x65), setting bit 40 makes the
       // controller silently emit zero Controller->Host LE ACL RX frames over UART.
       if (!hasLeFeatures || (leFeatures[5] & 0x18u) == 0u) {
         params[5] = uint8_t(params[5] & ~0x01u);
@@ -624,7 +624,7 @@ struct ErhaiBtHciShim {
     switch (opcode) {
     case 0x0c5au:
       ev[2] = 5u;
-      ev[7] = 0x00u;  // Erroneous Data Reporting disabled on WCN7860
+      ev[7] = 0x00u;  // Erroneous Data Reporting disabled on WCN7850
       evLen = 8u;
       break;
     case 0x0c5bu:
@@ -694,7 +694,7 @@ struct ErhaiBtHciShim {
 
   // Pulls bytes from the host TX FIFO into one complete H4 frame:
   //   0 = FIFO empty or incomplete frame (or oversized payload still draining),
-  //   1 = forward txBuf[0..txHave) to WCN7860,
+  //   1 = forward txBuf[0..txHave) to WCN7850,
   //   2 = intercepted VSC / Erroneous Data Reporting command (reply queued in rxBuf).
   template <class Take>
   int pullFrame(Take &&take)
@@ -711,7 +711,7 @@ struct ErhaiBtHciShim {
         uint8_t type = 0;
         if (!take(&type, 1u)) return 0;
         const size_t hdr = headerSize(type);
-        if (!hdr) continue;  // Drop unknown H4 indicator instead of forwarding to WCN7860.
+        if (!hdr) continue;  // Drop unknown H4 indicator instead of forwarding to WCN7850.
         txBuf[0] = type;
         txHave = 1;
         txNeed = hdr;

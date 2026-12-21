@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests of the shared multimedia votes (package/include/PianoMmVotes.h): two simulated clients (PianoVideo, PianoCamera), each
-// its own PianoMmVotes with its own tag, over one set of words and one model of apps DRV-2 (the vote it holds per resource):
+// Host tests of the shared multimedia votes (package/include/Sm8750MmVotes.h): two simulated clients (PianoVideo, PianoCamera), each
+// its own Sm8750MmVotes with its own tag, over one set of words and one model of apps DRV-2 (the vote it holds per resource):
 //   - one user: the commands are exactly those PianoVideo's VideoRpmh.h sent before the helper (its railsUp/railsDown/bus rules,
 //     kept here as the reference), over every sequence of up to six of its operations, with and without a display floor;
 //   - two users: a release never drops the other's need (MXC back to the camera's level, not 0; MM1 stays on), the highest floor
@@ -11,7 +11,7 @@
 //     the lock free at the end;
 //   - the cmd-db reader: a synthetic database with ARCs (a dummy one among them) and a BCM: addresses, level tables, the errors.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. mm_votes_host.cpp -o /tmp/mm_votes_host && /tmp/mm_votes_host
-#include "PianoMmVotes.h"
+#include "Sm8750MmVotes.h"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +32,7 @@ static const uint16_t kMmcxTable[] = {0, 0x30, 0x38, 0x40, 0x60, 0x80, 0xc0, 0x1
 struct Drv2 {
   std::mutex m;
   std::map<uint32_t, uint32_t> held;   // the vote apps DRV-2 holds per address
-  std::vector<std::vector<PianoMmCmd>> log;
+  std::vector<std::vector<Sm8750MmCmd>> log;
   std::atomic<int> inside{0};
   std::atomic<int> overlaps{0};
   int failNext = 0;
@@ -41,8 +41,8 @@ struct Drv2 {
 struct Client {
   Drv2 *drv;
   bool noAddress[3] = {false, false, false};
-  PianoMmVotesOps ops{};
-  PianoMmVotes v{};
+  Sm8750MmVotesOps ops{};
+  Sm8750MmVotes v{};
   std::vector<std::pair<uint32_t, uint32_t>> reports;
 };
 
@@ -50,17 +50,17 @@ static uint32_t opAddress(void *c, unsigned r)
 {
   Client *k = static_cast<Client *>(c);
   if (k->noAddress[r]) return 0;
-  return r == PIANO_MM_MXC ? kMxcAddr : r == PIANO_MM_MMCX ? kMmcxAddr : kMm1Addr;
+  return r == SM8750_MM_MXC ? kMxcAddr : r == SM8750_MM_MMCX ? kMmcxAddr : kMm1Addr;
 }
 static int opLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl)
 {
-  PianoMmArc a{};
-  const uint16_t *t = r == PIANO_MM_MXC ? kMxcTable : kMmcxTable;
+  Sm8750MmArc a{};
+  const uint16_t *t = r == SM8750_MM_MXC ? kMxcTable : kMmcxTable;
   a.count = 10;
   for (unsigned i = 0; i < 10; ++i) a.vlvl[i] = t[i];
-  return piano_mm_arc_level(&a, vlvl, hlvl);
+  return sm8750_mm_arc_level(&a, vlvl, hlvl);
 }
-static int opSend(void *c, const PianoMmCmd *cmds, unsigned n)
+static int opSend(void *c, const Sm8750MmCmd *cmds, unsigned n)
 {
   Drv2 *d = static_cast<Client *>(c)->drv;
   if (d->inside.fetch_add(1)) d->overlaps++;
@@ -86,13 +86,13 @@ static void setup(Client &k, Drv2 &d, volatile uint32_t *words, volatile uint32_
 {
   k.drv = &d;
   k.ops = {&k, opAddress, opLevel, opSend, opSleep, opReport};
-  k.v = PianoMmVotes{};
+  k.v = Sm8750MmVotes{};
   k.v.words = words;
   k.v.lock = lock;
   k.v.tag = tag;
   k.v.client = client;
   k.v.ops = &k.ops;
-  k.v.floor[PIANO_MM_MMCX] = mmcxFloor;
+  k.v.floor[SM8750_MM_MMCX] = mmcxFloor;
   k.v.bound_ms = 50;
 }
 
@@ -109,10 +109,10 @@ static uint32_t lvl(unsigned r, uint32_t vlvl)
   opLevel(nullptr, r, vlvl, &h);
   return h;
 }
-static std::vector<PianoMmCmd> oldRailsUp(OldVotes &v)
+static std::vector<Sm8750MmCmd> oldRailsUp(OldVotes &v)
 {
-  const uint32_t mxc = lvl(PIANO_MM_MXC, kVlvlSvs), mmcx = lvl(PIANO_MM_MMCX, std::max(kVlvlLowSvs, v.floorVlvl));
-  std::vector<PianoMmCmd> c;
+  const uint32_t mxc = lvl(SM8750_MM_MXC, kVlvlSvs), mmcx = lvl(SM8750_MM_MMCX, std::max(kVlvlLowSvs, v.floorVlvl));
+  std::vector<Sm8750MmCmd> c;
   if (!v.mxcSent || v.mxcHlvl != mxc) c.push_back({kMxcAddr, mxc});
   if (!v.mmcxSent || v.mmcxHlvl != mmcx) c.push_back({kMmcxAddr, mmcx});
   if (c.empty()) return c;
@@ -121,10 +121,10 @@ static std::vector<PianoMmCmd> oldRailsUp(OldVotes &v)
   v.mmcxHlvl = mmcx;
   return c;
 }
-static std::vector<PianoMmCmd> oldRailsDown(OldVotes &v)
+static std::vector<Sm8750MmCmd> oldRailsDown(OldVotes &v)
 {
-  const uint32_t mmcx = v.floorVlvl ? lvl(PIANO_MM_MMCX, v.floorVlvl) : 0;
-  std::vector<PianoMmCmd> c;
+  const uint32_t mmcx = v.floorVlvl ? lvl(SM8750_MM_MMCX, v.floorVlvl) : 0;
+  std::vector<Sm8750MmCmd> c;
   if (v.mxcSent && v.mxcHlvl != 0) c.push_back({kMxcAddr, 0});
   if (v.mmcxSent && v.mmcxHlvl != mmcx) c.push_back({kMmcxAddr, mmcx});
   if (c.empty()) return c;
@@ -132,13 +132,13 @@ static std::vector<PianoMmCmd> oldRailsDown(OldVotes &v)
   if (v.mmcxSent) v.mmcxHlvl = mmcx;
   return c;
 }
-static std::vector<PianoMmCmd> oldBus(OldVotes &v, bool on)
+static std::vector<Sm8750MmCmd> oldBus(OldVotes &v, bool on)
 {
   if (v.mm1On == on) return {};
   v.mm1On = on;
-  return {{kMm1Addr, on ? PIANO_MM_BCM_ON : PIANO_MM_BCM_OFF}};
+  return {{kMm1Addr, on ? SM8750_MM_BCM_ON : SM8750_MM_BCM_OFF}};
 }
-static bool sameCmds(const std::vector<PianoMmCmd> &a, const std::vector<PianoMmCmd> &b)
+static bool sameCmds(const std::vector<Sm8750MmCmd> &a, const std::vector<Sm8750MmCmd> &b)
 {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i)
@@ -154,29 +154,29 @@ static void testOneUser()
   for (uint32_t floor : {kVlvlNomL1, 0u, 0x30u})
     for (unsigned len = 1; len <= 6; ++len)
       for (unsigned code = 0; code < (1u << (2 * len)); ++code) {
-        volatile uint32_t words[PIANO_MM_WORDS] = {};
+        volatile uint32_t words[SM8750_MM_WORDS] = {};
         volatile uint32_t lock = 0;
         Drv2 d;
         Client video;
-        setup(video, d, words, &lock, PianoMmTagVideo, PIANO_MM_VIDEO, floor);
+        setup(video, d, words, &lock, Sm8750MmTagVideo, SM8750_MM_VIDEO, floor);
         OldVotes old{floor};
         bool same = true;
         for (unsigned i = 0; i < len; ++i) {
           const unsigned op = (code >> (2 * i)) & 3u;
-          std::vector<PianoMmCmd> want;
+          std::vector<Sm8750MmCmd> want;
           const size_t before = d.log.size();
           int rc = 0;
           if (op == 0) {
             want = oldRailsUp(old);
-            rc = piano_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs);
+            rc = sm8750_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs);
           } else if (op == 1) {
             want = oldRailsDown(old);
-            rc = piano_mm_votes_rails(&video.v, 0, 0);
+            rc = sm8750_mm_votes_rails(&video.v, 0, 0);
           } else {
             want = oldBus(old, op == 2);
-            rc = piano_mm_votes_bus(&video.v, op == 2);
+            rc = sm8750_mm_votes_bus(&video.v, op == 2);
           }
-          const std::vector<PianoMmCmd> got = d.log.size() > before ? d.log.back() : std::vector<PianoMmCmd>{};
+          const std::vector<Sm8750MmCmd> got = d.log.size() > before ? d.log.back() : std::vector<Sm8750MmCmd>{};
           same = same && rc == 0 && d.log.size() <= before + 1 && sameCmds(got, want);
         }
         CHECK(same);
@@ -188,171 +188,171 @@ static void testOneUser()
 
 static void testTwoUsers()
 {
-  volatile uint32_t words[PIANO_MM_WORDS] = {};
+  volatile uint32_t words[SM8750_MM_WORDS] = {};
   volatile uint32_t lock = 0;
   Drv2 d;
   Client video, camera;
-  setup(video, d, words, &lock, PianoMmTagVideo, PIANO_MM_VIDEO, kVlvlNomL1);
-  setup(camera, d, words, &lock, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
+  setup(video, d, words, &lock, Sm8750MmTagVideo, SM8750_MM_VIDEO, kVlvlNomL1);
+  setup(camera, d, words, &lock, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
   // The camera first: MXC low_svs, MMCX at the floor, MM1 on.
-  CHECK(piano_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == 0);
-  CHECK(d.held[kMxcAddr] == lvl(PIANO_MM_MXC, kVlvlLowSvs) && d.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-  CHECK(piano_mm_votes_bus(&camera.v, 1) == 0 && d.held[kMm1Addr] == PIANO_MM_BCM_ON);
+  CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == 0);
+  CHECK(d.held[kMxcAddr] == lvl(SM8750_MM_MXC, kVlvlLowSvs) && d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+  CHECK(sm8750_mm_votes_bus(&camera.v, 1) == 0 && d.held[kMm1Addr] == SM8750_MM_BCM_ON);
   const size_t n0 = d.log.size();
   // The video core: MXC raised to svs; MMCX unchanged (one command); MM1 already on (nothing sent).
-  CHECK(piano_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs) == 0);
+  CHECK(sm8750_mm_votes_rails(&video.v, kVlvlSvs, kVlvlLowSvs) == 0);
   CHECK(d.log.size() == n0 + 1 && d.log.back().size() == 1 && d.log.back()[0].addr == kMxcAddr);
-  CHECK(d.held[kMxcAddr] == lvl(PIANO_MM_MXC, kVlvlSvs) && video.v.others[PIANO_MM_MXC] == kVlvlLowSvs);
-  CHECK(piano_mm_votes_bus(&video.v, 1) == 0 && d.log.size() == n0 + 1 && video.v.unchanged == 1);
+  CHECK(d.held[kMxcAddr] == lvl(SM8750_MM_MXC, kVlvlSvs) && video.v.others[SM8750_MM_MXC] == kVlvlLowSvs);
+  CHECK(sm8750_mm_votes_bus(&video.v, 1) == 0 && d.log.size() == n0 + 1 && video.v.unchanged == 1);
   // The video core powers off: MXC back to the camera's low_svs (not 0); MM1 stays on; MMCX stays at the floor.
-  CHECK(piano_mm_votes_bus(&video.v, 0) == 0 && d.held[kMm1Addr] == PIANO_MM_BCM_ON && d.log.size() == n0 + 1);
-  CHECK(piano_mm_votes_rails(&video.v, 0, 0) == 0 && d.held[kMxcAddr] == lvl(PIANO_MM_MXC, kVlvlLowSvs));
-  CHECK(d.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-  CHECK(piano_mm_holders(&camera.v, PIANO_MM_MXC) == 1u << PIANO_MM_CAMERA);
+  CHECK(sm8750_mm_votes_bus(&video.v, 0) == 0 && d.held[kMm1Addr] == SM8750_MM_BCM_ON && d.log.size() == n0 + 1);
+  CHECK(sm8750_mm_votes_rails(&video.v, 0, 0) == 0 && d.held[kMxcAddr] == lvl(SM8750_MM_MXC, kVlvlLowSvs));
+  CHECK(d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+  CHECK(sm8750_mm_holders(&camera.v, SM8750_MM_MXC) == 1u << SM8750_MM_CAMERA);
   // The camera's release: MXC 0, MM1 off, MMCX at the floor (unchanged: nothing sent for it).
   const size_t n1 = d.log.size();
-  CHECK(piano_mm_votes_bus(&camera.v, 0) == 0 && d.held[kMm1Addr] == PIANO_MM_BCM_OFF);
-  CHECK(piano_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0 && d.log.size() == n1 + 2 && d.log.back().size() == 1);
-  CHECK(d.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-  CHECK(piano_mm_holders(&camera.v, PIANO_MM_MXC) == 0 && piano_mm_holders(&camera.v, PIANO_MM_MM1) == 0);
-  CHECK(lock == 0 && words[PIANO_MM_TRANSACTIONS] == d.log.size());
+  CHECK(sm8750_mm_votes_bus(&camera.v, 0) == 0 && d.held[kMm1Addr] == SM8750_MM_BCM_OFF);
+  CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0 && d.log.size() == n1 + 2 && d.log.back().size() == 1);
+  CHECK(d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+  CHECK(sm8750_mm_holders(&camera.v, SM8750_MM_MXC) == 0 && sm8750_mm_holders(&camera.v, SM8750_MM_MM1) == 0);
+  CHECK(lock == 0 && words[SM8750_MM_TRANSACTIONS] == d.log.size());
 
   // The highest floor wins: the video core with piano-video-mmcx-floor=0 never takes MMCX below the camera's floor.
   {
-    volatile uint32_t w2[PIANO_MM_WORDS] = {};
+    volatile uint32_t w2[SM8750_MM_WORDS] = {};
     volatile uint32_t l2 = 0;
     Drv2 e;
     Client v2, c2;
-    setup(v2, e, w2, &l2, PianoMmTagVideo, PIANO_MM_VIDEO, 0);
-    setup(c2, e, w2, &l2, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
-    CHECK(piano_mm_votes_rails(&c2.v, kVlvlLowSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-    CHECK(piano_mm_votes_rails(&c2.v, 0, 0) == 0);
-    CHECK(piano_mm_votes_rails(&v2.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-    CHECK(piano_mm_votes_rails(&v2.v, 0, 0) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1) && e.held[kMxcAddr] == 0);
-    CHECK(w2[piano_mm_floor_index(PIANO_MM_MMCX)] == kVlvlNomL1);
+    setup(v2, e, w2, &l2, Sm8750MmTagVideo, SM8750_MM_VIDEO, 0);
+    setup(c2, e, w2, &l2, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
+    CHECK(sm8750_mm_votes_rails(&c2.v, kVlvlLowSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+    CHECK(sm8750_mm_votes_rails(&c2.v, 0, 0) == 0);
+    CHECK(sm8750_mm_votes_rails(&v2.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+    CHECK(sm8750_mm_votes_rails(&v2.v, 0, 0) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1) && e.held[kMxcAddr] == 0);
+    CHECK(w2[sm8750_mm_floor_index(SM8750_MM_MMCX)] == kVlvlNomL1);
   }
   // PianoCamera's actual needs (MXC low_svs, no MMCX need: the boot display's vote covers it): MMCX is never sent by the camera,
   // so the boot's DRV-2 MMCX vote stays exactly; the video core's later MMCX vote still honours the camera's declared floor.
   {
-    volatile uint32_t w4[PIANO_MM_WORDS] = {};
+    volatile uint32_t w4[SM8750_MM_WORDS] = {};
     volatile uint32_t l4 = 0;
     Drv2 e;
     Client v4, c4;
-    setup(v4, e, w4, &l4, PianoMmTagVideo, PIANO_MM_VIDEO, 0);
-    setup(c4, e, w4, &l4, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
-    CHECK(piano_mm_votes_rails(&c4.v, kVlvlLowSvs, 0) == 0 && e.log.size() == 1 && e.log[0].size() == 1 && e.log[0][0].addr == kMxcAddr);
-    CHECK(piano_mm_votes_rails(&c4.v, 0, 0) == 0 && e.log.size() == 2 && e.log[1].size() == 1 && e.held[kMxcAddr] == 0 && !e.held.count(kMmcxAddr));
-    CHECK(piano_mm_votes_rails(&v4.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
+    setup(v4, e, w4, &l4, Sm8750MmTagVideo, SM8750_MM_VIDEO, 0);
+    setup(c4, e, w4, &l4, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
+    CHECK(sm8750_mm_votes_rails(&c4.v, kVlvlLowSvs, 0) == 0 && e.log.size() == 1 && e.log[0].size() == 1 && e.log[0][0].addr == kMxcAddr);
+    CHECK(sm8750_mm_votes_rails(&c4.v, 0, 0) == 0 && e.log.size() == 2 && e.log[1].size() == 1 && e.held[kMxcAddr] == 0 && !e.held.count(kMmcxAddr));
+    CHECK(sm8750_mm_votes_rails(&v4.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
   }
   // A need above the floor: the maximum is voted, and the release goes back to the floor.
   {
-    volatile uint32_t w3[PIANO_MM_WORDS] = {};
+    volatile uint32_t w3[SM8750_MM_WORDS] = {};
     volatile uint32_t l3 = 0;
     Drv2 e;
     Client v3, c3;
-    setup(v3, e, w3, &l3, PianoMmTagVideo, PIANO_MM_VIDEO, kVlvlNomL1);
-    setup(c3, e, w3, &l3, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
-    CHECK(piano_mm_votes_rails(&c3.v, 0, 0x180) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, 0x180));
-    CHECK(piano_mm_votes_rails(&v3.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, 0x180));
-    CHECK(piano_mm_votes_rails(&c3.v, 0, 0) == 0 && e.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-    CHECK(e.held[kMxcAddr] == lvl(PIANO_MM_MXC, kVlvlSvs));
+    setup(v3, e, w3, &l3, Sm8750MmTagVideo, SM8750_MM_VIDEO, kVlvlNomL1);
+    setup(c3, e, w3, &l3, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
+    CHECK(sm8750_mm_votes_rails(&c3.v, 0, 0x180) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, 0x180));
+    CHECK(sm8750_mm_votes_rails(&v3.v, kVlvlSvs, kVlvlLowSvs) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, 0x180));
+    CHECK(sm8750_mm_votes_rails(&c3.v, 0, 0) == 0 && e.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+    CHECK(e.held[kMxcAddr] == lvl(SM8750_MM_MXC, kVlvlSvs));
     // MM1 with bandwidth needs: x summed, y the maximum.
-    const uint32_t a[PIANO_MM_RESOURCES] = {0, 0, PIANO_MM_BCM_COMMIT | PIANO_MM_BCM_VALID | 3u << 14 | 5u};
-    const uint32_t b[PIANO_MM_RESOURCES] = {0, 0, PIANO_MM_BCM_COMMIT | PIANO_MM_BCM_VALID | 4u << 14 | 2u};
-    CHECK(piano_mm_votes_update(&c3.v, 1u << PIANO_MM_MM1, a) == 0 && piano_mm_votes_update(&v3.v, 1u << PIANO_MM_MM1, b) == 0);
-    CHECK(e.held[kMm1Addr] == (PIANO_MM_BCM_COMMIT | PIANO_MM_BCM_VALID | 7u << 14 | 5u));
+    const uint32_t a[SM8750_MM_RESOURCES] = {0, 0, SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 3u << 14 | 5u};
+    const uint32_t b[SM8750_MM_RESOURCES] = {0, 0, SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 4u << 14 | 2u};
+    CHECK(sm8750_mm_votes_update(&c3.v, 1u << SM8750_MM_MM1, a) == 0 && sm8750_mm_votes_update(&v3.v, 1u << SM8750_MM_MM1, b) == 0);
+    CHECK(e.held[kMm1Addr] == (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 7u << 14 | 5u));
   }
 }
 
 static void testFailures()
 {
-  volatile uint32_t words[PIANO_MM_WORDS] = {};
+  volatile uint32_t words[SM8750_MM_WORDS] = {};
   volatile uint32_t lock = 0;
   Drv2 d;
   Client video, camera;
-  setup(video, d, words, &lock, PianoMmTagVideo, PIANO_MM_VIDEO, kVlvlNomL1);
-  setup(camera, d, words, &lock, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
+  setup(video, d, words, &lock, Sm8750MmTagVideo, SM8750_MM_VIDEO, kVlvlNomL1);
+  setup(camera, d, words, &lock, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
   // A refused transaction: the words as they were, nothing recorded as sent; the retry sends.
   d.failNext = 1;
-  CHECK(piano_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == PianoMmSend);
-  CHECK(words[piano_mm_need_index(PIANO_MM_MXC, PIANO_MM_CAMERA)] == 0 && words[PIANO_MM_SENT_VALID] == 0 && d.log.empty());
-  CHECK(words[PIANO_MM_LAST_ERROR] == uint32_t(PianoMmSend) && camera.v.failed == 1 && lock == 0);
+  CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == Sm8750MmSend);
+  CHECK(words[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_CAMERA)] == 0 && words[SM8750_MM_SENT_VALID] == 0 && d.log.empty());
+  CHECK(words[SM8750_MM_LAST_ERROR] == uint32_t(Sm8750MmSend) && camera.v.failed == 1 && lock == 0);
   // After a failure that never sent, a release sends nothing (nothing of ours is held).
-  CHECK(piano_mm_votes_rails(&camera.v, 0, 0) == 0 && d.log.empty());
-  CHECK(piano_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == 0 && d.log.size() == 1 && d.log[0].size() == 2);
+  CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.log.empty());
+  CHECK(sm8750_mm_votes_rails(&camera.v, kVlvlLowSvs, kVlvlLowSvs) == 0 && d.log.size() == 1 && d.log[0].size() == 2);
   // A failed release keeps the need (and the vote): the next release retries.
   d.failNext = 1;
-  CHECK(piano_mm_votes_rails(&camera.v, 0, 0) == PianoMmSend && words[piano_mm_need_index(PIANO_MM_MXC, PIANO_MM_CAMERA)] == kVlvlLowSvs);
-  CHECK(piano_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0);
+  CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == Sm8750MmSend && words[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_CAMERA)] == kVlvlLowSvs);
+  CHECK(sm8750_mm_votes_rails(&camera.v, 0, 0) == 0 && d.held[kMxcAddr] == 0);
   // No level reaches the need: nothing sent, the needs unchanged.
   const size_t n = d.log.size();
-  CHECK(piano_mm_votes_rails(&video.v, 0x400, kVlvlLowSvs) == PianoMmNoLevel && d.log.size() == n);
-  CHECK(words[piano_mm_need_index(PIANO_MM_MXC, PIANO_MM_VIDEO)] == 0);
+  CHECK(sm8750_mm_votes_rails(&video.v, 0x400, kVlvlLowSvs) == Sm8750MmNoLevel && d.log.size() == n);
+  CHECK(words[sm8750_mm_need_index(SM8750_MM_MXC, SM8750_MM_VIDEO)] == 0);
   // A resource without a cmd-db address.
-  video.noAddress[PIANO_MM_MM1] = true;
-  CHECK(piano_mm_votes_bus(&video.v, 1) == PianoMmNoResource && d.log.size() == n);
-  video.noAddress[PIANO_MM_MM1] = false;
+  video.noAddress[SM8750_MM_MM1] = true;
+  CHECK(sm8750_mm_votes_bus(&video.v, 1) == Sm8750MmNoResource && d.log.size() == n);
+  video.noAddress[SM8750_MM_MM1] = false;
   // The lock held by another kext past the bound: busy, nothing changed.
   lock = 0x12345678;
-  CHECK(piano_mm_votes_bus(&video.v, 1) == PianoMmBusy && video.v.busy == 1 && d.log.size() == n && lock == 0x12345678);
+  CHECK(sm8750_mm_votes_bus(&video.v, 1) == Sm8750MmBusy && video.v.busy == 1 && d.log.size() == n && lock == 0x12345678);
   bool waited = false;
-  for (auto &[e, a] : video.reports) waited = waited || (e == PianoMmLockWaiting && a == 0x12345678);
+  for (auto &[e, a] : video.reports) waited = waited || (e == Sm8750MmLockWaiting && a == 0x12345678);
   CHECK(waited);
   lock = 0;
   // A lock taken from under us (someone stored over our tag): reported as lost.
   {
-    PianoMmVotesOps ops = video.ops;
-    ops.send = [](void *c, const PianoMmCmd *cmds, unsigned k) {
+    Sm8750MmVotesOps ops = video.ops;
+    ops.send = [](void *c, const Sm8750MmCmd *cmds, unsigned k) {
       *static_cast<Client *>(c)->v.lock = 0x99;
       return opSend(c, cmds, k);
     };
     video.v.ops = &ops;
-    CHECK(piano_mm_votes_bus(&video.v, 1) == 0 && video.v.lost == 1 && lock == 0x99);
+    CHECK(sm8750_mm_votes_bus(&video.v, 1) == 0 && video.v.lost == 1 && lock == 0x99);
     video.v.ops = &video.ops;
     lock = 0;
   }
   // Bad arguments.
-  const uint32_t none[PIANO_MM_RESOURCES] = {0, 0, 0}, bad[PIANO_MM_RESOURCES] = {0, 0, 0x80000001u};
-  CHECK(piano_mm_votes_update(&video.v, 0, none) == PianoMmArgument);
-  CHECK(piano_mm_votes_update(&video.v, 8, none) == PianoMmArgument);
-  CHECK(piano_mm_votes_update(&video.v, 1u << PIANO_MM_MM1, bad) == PianoMmArgument);
-  CHECK(piano_mm_votes_update(nullptr, 1, none) == PianoMmArgument);
-  PianoMmVotes broken = video.v;
-  broken.client = PIANO_MM_CLIENTS;
-  CHECK(piano_mm_votes_update(&broken, 1, none) == PianoMmArgument);
+  const uint32_t none[SM8750_MM_RESOURCES] = {0, 0, 0}, bad[SM8750_MM_RESOURCES] = {0, 0, 0x80000001u};
+  CHECK(sm8750_mm_votes_update(&video.v, 0, none) == Sm8750MmArgument);
+  CHECK(sm8750_mm_votes_update(&video.v, 8, none) == Sm8750MmArgument);
+  CHECK(sm8750_mm_votes_update(&video.v, 1u << SM8750_MM_MM1, bad) == Sm8750MmArgument);
+  CHECK(sm8750_mm_votes_update(nullptr, 1, none) == Sm8750MmArgument);
+  Sm8750MmVotes broken = video.v;
+  broken.client = SM8750_MM_CLIENTS;
+  CHECK(sm8750_mm_votes_update(&broken, 1, none) == Sm8750MmArgument);
   broken = video.v;
   broken.tag = 0;
-  CHECK(piano_mm_votes_update(&broken, 1, none) == PianoMmArgument);
+  CHECK(sm8750_mm_votes_update(&broken, 1, none) == Sm8750MmArgument);
 }
 
 static void testThreads()
 {
-  volatile uint32_t words[PIANO_MM_WORDS] = {};
+  volatile uint32_t words[SM8750_MM_WORDS] = {};
   volatile uint32_t lock = 0;
   Drv2 d;
   Client video, camera;
-  setup(video, d, words, &lock, PianoMmTagVideo, PIANO_MM_VIDEO, kVlvlNomL1);
-  setup(camera, d, words, &lock, PianoMmTagCamera, PIANO_MM_CAMERA, kVlvlNomL1);
+  setup(video, d, words, &lock, Sm8750MmTagVideo, SM8750_MM_VIDEO, kVlvlNomL1);
+  setup(camera, d, words, &lock, Sm8750MmTagCamera, SM8750_MM_CAMERA, kVlvlNomL1);
   video.v.bound_ms = camera.v.bound_ms = 1000000;
   std::atomic<int> errors{0};
   auto loop = [&](Client *k, uint32_t mxc, unsigned seed) {
     for (unsigned i = 0; i < 3000; ++i) {
       const unsigned op = (i * 7 + seed) % 4;
-      int rc = op == 0 ? piano_mm_votes_rails(&k->v, mxc, kVlvlLowSvs) : op == 1 ? piano_mm_votes_rails(&k->v, 0, 0)
-                                                                      : piano_mm_votes_bus(&k->v, op == 2);
+      int rc = op == 0 ? sm8750_mm_votes_rails(&k->v, mxc, kVlvlLowSvs) : op == 1 ? sm8750_mm_votes_rails(&k->v, 0, 0)
+                                                                      : sm8750_mm_votes_bus(&k->v, op == 2);
       if (rc) errors++;
     }
-    piano_mm_votes_rails(&k->v, 0, 0);
-    piano_mm_votes_bus(&k->v, 0);
+    sm8750_mm_votes_rails(&k->v, 0, 0);
+    sm8750_mm_votes_bus(&k->v, 0);
   };
   std::thread a(loop, &video, kVlvlSvs, 1u), b(loop, &camera, kVlvlLowSvs, 2u);
   a.join();
   b.join();
   CHECK(errors == 0 && d.overlaps == 0 && lock == 0);
   // Both released: MXC 0, MM1 off, MMCX at the floor; and what DRV-2 holds is what the words say was sent.
-  CHECK(d.held[kMxcAddr] == 0 && d.held[kMm1Addr] == PIANO_MM_BCM_OFF && d.held[kMmcxAddr] == lvl(PIANO_MM_MMCX, kVlvlNomL1));
-  CHECK(words[piano_mm_sent_index(PIANO_MM_MXC)] == d.held[kMxcAddr] && words[piano_mm_sent_index(PIANO_MM_MM1)] == d.held[kMm1Addr]);
-  CHECK(words[PIANO_MM_UPDATES] == video.v.updates + camera.v.updates && words[PIANO_MM_TRANSACTIONS] == d.log.size());
+  CHECK(d.held[kMxcAddr] == 0 && d.held[kMm1Addr] == SM8750_MM_BCM_OFF && d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+  CHECK(words[sm8750_mm_sent_index(SM8750_MM_MXC)] == d.held[kMxcAddr] && words[sm8750_mm_sent_index(SM8750_MM_MM1)] == d.held[kMm1Addr]);
+  CHECK(words[SM8750_MM_UPDATES] == video.v.updates + camera.v.updates && words[SM8750_MM_TRANSACTIONS] == d.log.size());
 }
 
 // A synthetic cmd-db: slave 3 (ARC) with mxc.lvl, mmcx.lvl and a dummy ARC; slave 5 (BCM) with MM1.
@@ -387,27 +387,27 @@ static std::vector<uint8_t> cmdDb()
 static void testCmdDb()
 {
   const std::vector<uint8_t> db = cmdDb();
-  PianoMmArc mxc{}, mmcx{}, dummy{};
-  CHECK(piano_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mxc.lvl", &mxc) == 0 && mxc.addr == kMxcAddr && mxc.count == 10);
-  CHECK(piano_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mmcx.lvl", &mmcx) == 0 && mmcx.count == 10 && mmcx.vlvl[8] == 0x140);
-  CHECK(piano_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "dummy.lv", &dummy) == -3);
+  Sm8750MmArc mxc{}, mmcx{}, dummy{};
+  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mxc.lvl", &mxc) == 0 && mxc.addr == kMxcAddr && mxc.count == 10);
+  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "mmcx.lvl", &mmcx) == 0 && mmcx.count == 10 && mmcx.vlvl[8] == 0x140);
+  CHECK(sm8750_mm_cmd_db_arc(db.data(), uint32_t(db.size()), "dummy.lv", &dummy) == -3);
   uint32_t a = 0, h = 0;
-  CHECK(piano_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", PIANO_MM_SLAVE_BCM, &a, nullptr, nullptr) == 0 && a == kMm1Addr);
-  CHECK(piano_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", PIANO_MM_SLAVE_ARC, &a, nullptr, nullptr) == -3);
-  CHECK(piano_mm_cmd_db(db.data(), uint32_t(db.size()), "MM0", PIANO_MM_SLAVE_BCM, &a, nullptr, nullptr) == -2);
-  CHECK(piano_mm_cmd_db_arc(db.data(), 100, "mxc.lvl", &mxc) == -1);
-  CHECK(piano_mm_arc_level(&mmcx, 0x140, &h) == 0 && h == 8);
-  CHECK(piano_mm_arc_level(&mmcx, 0x41, &h) == 0 && h == 4);
-  CHECK(piano_mm_arc_level(&mmcx, 0, &h) == 0 && h == 0);
-  CHECK(piano_mm_arc_level(&mmcx, 0x181, &h) == -3);
+  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", SM8750_MM_SLAVE_BCM, &a, nullptr, nullptr) == 0 && a == kMm1Addr);
+  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM1", SM8750_MM_SLAVE_ARC, &a, nullptr, nullptr) == -3);
+  CHECK(sm8750_mm_cmd_db(db.data(), uint32_t(db.size()), "MM0", SM8750_MM_SLAVE_BCM, &a, nullptr, nullptr) == -2);
+  CHECK(sm8750_mm_cmd_db_arc(db.data(), 100, "mxc.lvl", &mxc) == -1);
+  CHECK(sm8750_mm_arc_level(&mmcx, 0x140, &h) == 0 && h == 8);
+  CHECK(sm8750_mm_arc_level(&mmcx, 0x41, &h) == 0 && h == 4);
+  CHECK(sm8750_mm_arc_level(&mmcx, 0, &h) == 0 && h == 0);
+  CHECK(sm8750_mm_arc_level(&mmcx, 0x181, &h) == -3);
 }
 
 int main()
 {
   // Saturation must hold even when the unsaturated sum would overflow uint32_t.
   const std::vector<uint32_t> needs(262161, 0x3fffu << 14 | 7u);
-  CHECK(piano_mm_bcm_vote(needs.data(), unsigned(needs.size())) ==
-        (PIANO_MM_BCM_COMMIT | PIANO_MM_BCM_VALID | 0x3fffu << 14 | 7u));
+  CHECK(sm8750_mm_bcm_vote(needs.data(), unsigned(needs.size())) ==
+        (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 0x3fffu << 14 | 7u));
   testOneUser();
   testTwoUsers();
   testFailures();

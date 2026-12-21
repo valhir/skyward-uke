@@ -58,7 +58,7 @@
 #include <sys/sysctl.h>
 #include "ControllerLoan.h"
 #include "QmpPhy.h"
-#include <PianoPowerContract.h>
+#include <Sm8750PowerContract.h>
 #include <IOKit/IOMessage.h>
 #include "UsbDomain.h"
 #include "UsbHostSurvey.h"
@@ -75,15 +75,15 @@
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
 #include "UsbHandoff.h"       // PianoDwc3's side of the hand-off (package/PianoDwc3)
-#include <PianoUsbcContract.h>   // MuyuPower's USB-C relay (UCSI)
-#include <PianoAdspContract.h>   // MuyuPower's USB-C port events (the port notifications, read only)
+#include <Sm8750UsbcContract.h>   // MuyuPower's USB-C relay (UCSI)
+#include <Sm8750AdspContract.h>   // MuyuPower's USB-C port events (the port notifications, read only)
 #include "MuyuAdspGlink.h"
 #include "MuyuPowerClient.h"
 
 SYSCTL_DECL(_kern);
 
 using namespace pianousbhost;
-using pianopower::Window;
+using sm8750power::Window;
 
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
@@ -225,12 +225,12 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value)
   __asm__ volatile("str %w0, [%1]" ::"r"(value), "r"(windowBase(w) + offset) : "memory");
 }
 void ioDelay(void *, unsigned us) { IODelay(us); }
-const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
+const sm8750power::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
 struct Spmi {
   bool up = false;
-  pianopower::Arbiter arbiter;
-  pianopower::ChargerLayout charger;
+  sm8750power::Arbiter arbiter;
+  sm8750power::ChargerLayout charger;
   int repeaterApid = -1;
   uint32_t repeaterOwner = 0xff;
 };
@@ -238,7 +238,7 @@ Spmi gSpmi;
 
 bool spmiByte(int apid, uint8_t reg, uint8_t &value)
 {
-  return pianopower::spmiRead(gIo, apid, reg, &value, 1) == pianopower::ReadResult::ok;
+  return sm8750power::spmiRead(gIo, apid, reg, &value, 1) == sm8750power::ReadResult::ok;
 }
 
 struct RepeaterSaved {
@@ -251,14 +251,14 @@ bool spmiWriteByte(const Region &chnl, uint8_t reg, uint8_t val, uint32_t &statu
 {
   if (!chnl.va) return false;
   statusOut = 0;
-  const auto r = pianospmi::write(
+  const auto r = sm8750spmi::write(
       [&](uint32_t off) { return rd32(chnl.va + off); },
       [&](uint32_t off, uint32_t v) {
         wr32(chnl.va + off, v);
         dsb();
       },
       [](unsigned us) { IODelay(us); }, reg, &val, 1, &statusOut);
-  return r == pianospmi::Result::ok;
+  return r == sm8750spmi::Result::ok;
 }
 
 bool repeaterSetHost(bool host, bool allowMap = true)
@@ -272,9 +272,9 @@ bool repeaterSetHost(bool host, bool allowMap = true)
          gSpmi.repeaterOwner);
     return false;
   }
-  if ((!gCore.va && !mapRegion(gCore, pianopower::kSpmiCore, pianopower::kSpmiCoreBytes)) ||
-      (!gCnfg.va && !mapRegion(gCnfg, pianopower::kSpmiCnfg, pianopower::kSpmiCnfgBytes)) ||
-      (!gObsv.va && !mapRegion(gObsv, pianopower::kSpmiObsv, pianopower::kSpmiObsvBytes))) {
+  if ((!gCore.va && !mapRegion(gCore, sm8750power::kSpmiCore, sm8750power::kSpmiCoreBytes)) ||
+      (!gCnfg.va && !mapRegion(gCnfg, sm8750power::kSpmiCnfg, sm8750power::kSpmiCnfgBytes)) ||
+      (!gObsv.va && !mapRegion(gObsv, sm8750power::kSpmiObsv, sm8750power::kSpmiObsvBytes))) {
     note("repeater: SPMI observer windows do not map");
     return false;
   }
@@ -380,7 +380,7 @@ void standaloneRestoreHardware(const char *why, bool allowMap)
 
 bool spmiUp()
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) {
     note("spmi: the arbiter windows do not map");
@@ -424,7 +424,7 @@ Typec readTypec()
   if (!gSpmi.up) return t;
   const int a = gSpmi.charger.typec.apid;
   uint8_t six[6] = {};
-  if (pianopower::spmiRead(gIo, a, kTcSnkStatus, six, 6) != pianopower::ReadResult::ok) return t;
+  if (sm8750power::spmiRead(gIo, a, kTcSnkStatus, six, 6) != sm8750power::ReadResult::ok) return t;
   t.snk = six[0];
   t.src = six[2];
   t.smState = six[3];
@@ -1356,7 +1356,7 @@ void traceSample(const Xhci &x)
 // ended it (read only, SPMI observer).
 void ponRead(trace::Previous &p, uint8_t *pushed, unsigned capacity)
 {
-  using namespace pianopower;
+  using namespace sm8750power;
   using namespace trace;
   if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
       !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes))
@@ -2256,7 +2256,7 @@ void hostSession(char *line, size_t size)
 struct RelayMessage {
   uint32_t length;
   uint8_t kind;   // 0 UCSI, 1 port notification
-  uint8_t data[PIANO_USBC_MAX_MESSAGE];
+  uint8_t data[SM8750_USBC_MAX_MESSAGE];
 };
 constexpr unsigned kRelayRing = 8;
 struct RelayRx {
@@ -2270,7 +2270,7 @@ RelayRx gRx;
 
 void rxPush(uint8_t kind, const uint8_t *data, uint32_t length)
 {
-  if (!gRx.lock || length > PIANO_USBC_MAX_MESSAGE) return;
+  if (!gRx.lock || length > SM8750_USBC_MAX_MESSAGE) return;
   IOSimpleLockLock(gRx.lock);
   if (gRx.count < kRelayRing) {
     RelayMessage &m = gRx.ring[(gRx.head + gRx.count) % kRelayRing];
@@ -2296,10 +2296,10 @@ bool rxPop(RelayMessage &out)
   IOSimpleLockUnlock(gRx.lock);
   return any;
 }
-void observation(PianoUsbcObservation *out, const muyuadsp::PmicGlinkSnapshot &snapshot)
+void observation(Sm8750UsbcObservation *out, const muyuadsp::PmicGlinkSnapshot &snapshot)
 {
   *out = {};
-  out->version = PIANO_USBC_OBSERVATION_VERSION;
+  out->version = SM8750_USBC_OBSERVATION_VERSION;
   out->owned = 1;
   out->ready = snapshot.channelUp && snapshot.ucsiReady;
   out->valid = snapshot.ucsiStatusBytes >= 9;
@@ -2312,7 +2312,7 @@ void observation(PianoUsbcObservation *out, const muyuadsp::PmicGlinkSnapshot &s
   out->status_bytes = snapshot.ucsiStatusBytes;
   memcpy(out->status, snapshot.ucsiStatusRaw, sizeof out->status);
 }
-extern "C" void piano_usbc_observation(PianoUsbcObservation *out)
+extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out)
 {
   if (!out) return;
   muyuadsp::PmicGlinkSnapshot state;
@@ -2320,10 +2320,10 @@ extern "C" void piano_usbc_observation(PianoUsbcObservation *out)
   observation(out, state);
 }
 void usbcWake(void *) { gPortWake.kick(); }
-// MuyuPower's port events (PianoAdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
-void portEvent(void *, const PianoPortEvent *e)
+// MuyuPower's port events (Sm8750AdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
+void portEvent(void *, const Sm8750PortEvent *e)
 {
-  rxPush(1, e->data, e->length < PIANO_PORT_EVENT_MAX ? e->length : PIANO_PORT_EVENT_MAX);
+  rxPush(1, e->data, e->length < SM8750_PORT_EVENT_MAX ? e->length : SM8750_PORT_EVENT_MAX);
 }
 
 // Sleeps until woken or the deadline (ms since boot; 0: no timeout at all).
@@ -2670,13 +2670,13 @@ void portManager(IOService *self)
   stage(40, "port manager: MuyuPower port events and shared connector status");
   gRx.lock = IOSimpleLockAlloc();
   if (!gRx.lock) return;
-  static const PianoPortClient portClient = {portEvent};
+  static const Sm8750PortClient portClient = {portEvent};
   const auto stopping = [self] { return standaloneStopRequested() || self->isInactive(); };
-  const int portSlot = registerPort([] { return piano_port_events(&portClient, nullptr); }, stopping, standaloneSleep);
+  const int portSlot = registerPort([] { return sm8750_port_events(&portClient, nullptr); }, stopping, standaloneSleep);
   if (portSlot == kPortStopped || stopping()) return;
   if (portSlot == kPortTimedOut) { stage(-40, "MuyuPower PAN registration timed out after 10 s"); return; }
   if (portSlot < 0) { stage(-40, "PAN registration refused"); return; }
-  note("port events: slot %d, %u seen", portSlot, piano_port_seen());
+  note("port events: slot %d, %u seen", portSlot, sm8750_port_seen());
   const uint32_t usbLevel = bootArg("piano-usb", 0);
   const bool dwc3Owns = usbLevel >= 2;
   RoleSwitch rs;
@@ -2695,11 +2695,11 @@ void portManager(IOService *self)
     if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
   }
   if (ucsiOn) {
-    if (!piano_usbc_wake_attach(usbcWake, nullptr)) note("UCSI wake unavailable, polling");
+    if (!sm8750_usbc_wake_attach(usbcWake, nullptr)) note("UCSI wake unavailable, polling");
     muyu_power_set_usb_role_monitor(true);
   }
   if (gArgs.handoff && bootArg("piano-usbhost-test-loan", 0)) registerLoanSysctl();
-  PianoUsbcObservation previous = {};
+  Sm8750UsbcObservation previous = {};
   uint64_t epoch = 0;
   stage(41, "port manager: running (event-driven)");
   bool first = true;   // the properties from the start ("waiting for MuyuPower's DSP channel")
@@ -2738,7 +2738,7 @@ void portManager(IOService *self)
       }
     }
     if (ucsiOn) {
-      PianoUsbcObservation observed = {};
+      Sm8750UsbcObservation observed = {};
       muyuadsp::PmicGlinkSnapshot snap;
       muyu_power_port_snapshot(&snap);
       observation(&observed, snap);
@@ -2857,10 +2857,10 @@ void portManager(IOService *self)
         else traceStep(trace::kReleased);
         muyuadsp::PmicGlinkSnapshot check;
         muyu_power_port_snapshot(&check);
-        PianoUsbcObservation finalStatus = {};
+        Sm8750UsbcObservation finalStatus = {};
         observation(&finalStatus, check);
         const bool eligible = !stopping() && !sleeping() && check.epoch == epoch && (diagnostic ||
-            (piano_usbc_observation_fresh(&finalStatus, nowMs()) && check.ucsiConnected &&
+            (sm8750_usbc_observation_fresh(&finalStatus, nowMs()) && check.ucsiConnected &&
              (!check.ucsiOrientation || check.ucsiOrientation == gLive.cc) &&
              panAllowsLoan(check.panSeen, check.panMux, check.panOrientation, gLive.cc)));
         const bool ok = free && eligible && liveUp(gLive);
@@ -2945,13 +2945,13 @@ class PianoUsbHost : public IOService {
   }
   IOReturn setPowerState(unsigned long state, IOService *) override
   {
-    if (state == pianopower::kOn) { sleepRequest(false); return pianopower::kAckNow; }
+    if (state == sm8750power::kOn) { sleepRequest(false); return sm8750power::kAckNow; }
     sleepRequest(true);
     for (unsigned i = 0; i < 80 && __atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) &&
          !__atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE); ++i) IOSleep(10);
     if (__atomic_load_n(&hostBusy, __ATOMIC_SEQ_CST) || __atomic_load_n(&sleepBlocked, __ATOMIC_ACQUIRE))
-      (void)pianopower::cancelSystemSleep("PianoUsbHost", "media or controller still active");
-    return pianopower::kAckNow;
+      (void)sm8750power::cancelSystemSleep("PianoUsbHost", "media or controller still active");
+    return sm8750power::kAckNow;
   }
   IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                 void *param4) override;
@@ -3073,7 +3073,7 @@ bool PianoUsbHost::start(IOService *provider)
   if (gArgs.smmu == 2 && !gDram.count) smmudram::collectXnu(gDram);
   setProperty("piano-usbhost", gArgs.level, 32);
   if (gArgs.level >= 3) {
-    if (pianopower::join(this) != kIOReturnSuccess) {
+    if (sm8750power::join(this) != kIOReturnSuccess) {
       PMstop();
       muyu_power_bind_host(nullptr);
       gStandaloneService = nullptr;
@@ -3152,9 +3152,9 @@ void PianoUsbHost::run()
   summary(v, t.ok, c, k, q, r, line, sizeof line);
   setProperty("piano-usbhost-survey", line);
   note("summary: %s", line);
-  {   // the SPMI lock every kext shares (PianoSpmi.h): this kext's transactions and waits, and every kext's
+  {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
     char lockLine[360];
-    pianospmi::format(lockLine, sizeof lockLine);
+    sm8750spmi::format(lockLine, sizeof lockLine);
     note("%s", lockLine);
   }
 

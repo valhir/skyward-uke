@@ -122,7 +122,7 @@ flowchart LR
   1. 从 `muyu` 原厂 `live-fdt.dts` 梳理 SM8635 PDC 映射、RPMh TCS（`drv-2 @0x17a20000`）与 AOD/AOSS 睡眠投票机制。
   2. 实现 `MuyuSleep` 唤醒仲裁（电源键 PMK8550 PON、合盖/霍尔 GPIO、RTC 定时，参考 `sheng` 保存/恢复 TLMM `INTR_CFG` 并屏蔽非唤醒中断）。
   3. 为 `PianoWifi`、`Sm8750Bluetooth`、`MuyuTouch`、`MuyuAudioBackend` / `MuyuAudioOutput`、`NativeUfs`、`PianoUsbHost` 统一接入 `kIOMessageSystemWillSleep` / `DidWake`（包括 Wi-Fi <50 ms 同步 quiesce，修复 BT 唤醒后异常）。
-  4. 打通 [PianoPolicy.cpp](../drivers/common/policy/PianoPolicy.cpp) 与 `piano-sleep=1` 的联动，在 [board.toml](../boards/muyu/board.toml) 实测通过后开启系统睡眠。
+  4. 打通 [Sm8750Policy.cpp](../drivers/common/policy/Sm8750Policy.cpp) 与 `sm8750-sleep=1`（兼容别名 `piano-sleep=1`）的联动，在 [board.toml](../boards/muyu/board.toml) 实测通过后开启系统睡眠。
 
 #### C3. 无线、音频与电源日用收尾
 - **Wi-Fi（参考 `sheng` `WifiAwdl` + `ShengEthernet`）**：

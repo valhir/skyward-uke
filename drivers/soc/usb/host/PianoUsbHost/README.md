@@ -19,7 +19,7 @@ controller unless a host level is asked for, or both sides' hand-off switches ar
   role the policy would choose. Every MMIO access is a load; the only store is the SPMI observer's read command.
 - `piano-usbhost=2`: the same, then a watch of the port (a line for each plug, unplug or orientation change).
 - `piano-usbhost=3` / `=4` (H3/H4; needs `piano-power=2`): the survey, then the port manager: the DSP's port notifications through
-  PianoPower's port events (3), and our UCSI client too on PianoPower's USB-C relay (4, `package/include/PianoUsbcContract.h`: PPM_RESET, the notification
+  PianoPower's port events (3), and our UCSI client too on PianoPower's USB-C relay (4, `package/include/Sm8750UsbcContract.h`: PPM_RESET, the notification
   enable, GET_CAPABILITY, GET_CONNECTOR_CAPABILITY, GET_CONNECTOR_STATUS at every change). The role (device with nothing attached,
   host for a UFP), whether we source VBUS, and the orientation with its witnesses (UCSI 2.x, the port notification, gpio61) are
   published as `piano-usbhost-*` properties; event-driven (no timer while nothing is in flight). `piano-usbhost-handoff=5|6`
@@ -56,7 +56,7 @@ check). PianoUsbHost is in `configs/k27-native-kexts.txt` after PianoPower (it l
 `piano_port_*` functions by name;
 its descriptor names `com.unixnu.driver.PianoPower`) and inert without `piano-usbhost`. It includes
 `package/PianoDwc3/{PianoUsbHw.h,SmmuStream.h,UsbHandoff.h}`, `package/PianoPower/{SpmiObserver.h,ChargerPmic.h}`,
-`package/include/PianoUsbcContract.h` and `package/common/PianoIrq.h` (not copied). Apple's host stack for level 6: `PIANO_USBHOST_STACK=1 tooling/k27/build-native-image.sh`
+`package/include/Sm8750UsbcContract.h` and `package/common/PianoIrq.h` (not copied). Apple's host stack for level 6: `PIANO_USBHOST_STACK=1 tooling/k27/build-native-image.sh`
 (`package/PianoUsbHostStandIn`, `tooling/k27/kext/PianoUsbHostStack.json`, `tooling/k27/check-usbhost-stack.py`). Sources and
 licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
 

@@ -50,7 +50,7 @@ extern const uint8_t verified_root_key[];
 #include <kern/debug.h>
 #include <stdarg.h>
 #include <LogLine.h>
-#include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
+#include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Muyu.h"
 #include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
@@ -2623,7 +2623,7 @@ static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
 // native-ufs-suspend-cancel=1 (2026-11-12, default 0; docs/power.md §3.7): a suspend NativeUfs had to abort for a state the system
 // must not sleep in (RootPower.h ufsCancelWanted: the Data store not synced, I/O in flight, the cache not synced, a link that cannot
-// enter Hibern8) asks the kernel to cancel the whole sleep (pianopower::cancelSystemSleep; honoured by k27 0064 with
+// enter Hibern8) asks the kernel to cancel the whole sleep (sm8750power::cancelSystemSleep; honoured by k27 0064 with
 // piano-sleep-cancel=1, else refused and the sleep goes on with UFS up, as before).
 static uint32_t gCancelArg = 0;
 static uint32_t gCancels = 0, gCancelRefusals = 0;
@@ -2700,7 +2700,7 @@ void NativeUfs::joinPower (void)
   gPowerGcc = mapPhys (GCC_BASE + GCC_UFS_PAGE_OFFSET, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
   if (gGdscSleepArg == 1 && TCSR_UFS_CLKREF_PAGE != 0) gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
-  const IOReturn r = pianopower::join (this);
+  const IOReturn r = sm8750power::join (this);
   if (r != kIOReturnSuccess) {
     IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);
     PMstop ();
@@ -2724,7 +2724,7 @@ IOReturn NativeUfs::setPowerState (unsigned long state, IOService *)
 {
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   if (!fPowerJoined) return kIOPMAckImplied;
-  if (state != pianopower::kOff) {
+  if (state != sm8750power::kOff) {
     fPowerSeenOn = true;   // IOKit's initial change is to on (the root domain supplies it): nothing to undo then
     hostResume ();
   } else if (!fPowerSeenOn) {
@@ -2759,7 +2759,7 @@ void NativeUfs::cancelSleep (void)
   } else {
     char why[96];
     snprintf (why, sizeof (why), "%s (%s: %s)", ufsAbortName (gPower.abortKind), gPower.lastStep, gPower.lastWhy);
-    const IOReturn r = pianopower::cancelSystemSleep ("NativeUfs", why);
+    const IOReturn r = sm8750power::cancelSystemSleep ("NativeUfs", why);
     if (r == kIOReturnSuccess) ++gCancels;
     else ++gCancelRefusals;
     erhai_log::logf ("NativeUfs: ",

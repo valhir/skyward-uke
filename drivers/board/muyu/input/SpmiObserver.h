@@ -4,11 +4,11 @@
 //   cnfg  +0x0000: owner table, 4 bytes per APID, owner EE in bits 2:0
 //   obsv  +0x0020 * APID: EE 0 observer (read) channel (+0x00 CMD, +0x08 STATUS, +0x18 RDATA0)
 // Nothing here ever writes a PMIC register: the only MMIO stores are observer EXT_READL commands,
-// serialized across all native kexts via PianoSpmi.h (piano_spmi_words in ARMPlatformStandIn).
+// serialized across all native kexts via Sm8750Spmi.h (sm8750_spmi_words in ARMPlatformStandIn).
 #ifndef MUYU_INPUT_SPMI_OBSERVER_H
 #define MUYU_INPUT_SPMI_OBSERVER_H
 #include <stdint.h>
-#include <PianoSpmi.h>
+#include <Sm8750Spmi.h>
 #ifdef MUYU_INPUT_BOARD
 #include <MuyuInputBoard.h>
 #endif
@@ -72,14 +72,14 @@ inline Apid spmiFindApid(const Io &io, const Arbiter &a, uint16_t ppid)
   return found;
 }
 
-enum class ReadResult : uint8_t { ok, error, timeout };  // matches pianospmi::Result
+enum class ReadResult : uint8_t { ok, error, timeout };  // matches sm8750spmi::Result
 
 // Read 1 byte at register `reg` of peripheral `apid` via the shared SPMI bus lock.
 inline ReadResult spmiRead8(const Io &io, int apid, uint8_t reg, uint8_t *value, uint32_t *status = nullptr)
 {
   if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return ReadResult::error;
   const uint32_t ch = kObsvStride * uint32_t(apid);
-  return ReadResult(uint8_t(pianospmi::readOnce(
+  return ReadResult(uint8_t(sm8750spmi::readOnce(
       [&](uint32_t off) { return io.rd(io.ctx, Window::obsv, ch + off); },
       [&](uint32_t off, uint32_t v) { io.wr(io.ctx, Window::obsv, ch + off, v); },
       [&](unsigned us) { io.delayUs(io.ctx, us); }, reg, value, 1u, status)));

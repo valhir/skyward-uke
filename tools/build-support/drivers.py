@@ -122,7 +122,7 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
         for include in includes:
             command += ['-I', str(include)]
         tag_name = re.sub(r'^(Sm8750|Sm8635|Adreno830|Erhai|Muyu)', '', name) or name
-        command += ['-I', str(DRIVERS / 'common/include'), f'-DPIANO_KEXT_NAME="{tag_name}"']
+        command += ['-I', str(DRIVERS / 'common/include'), f'-DSM8750_KEXT_NAME="{tag_name}"']
         for define in defines:
             command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
@@ -364,11 +364,11 @@ def backlight_driver():
 def policy_driver():
     pol = DRIVERS / 'common/policy'
     compile_driver(
-        'PianoPolicy',
-        [pol / 'PianoPolicy.cpp'],
+        'Sm8750Policy',
+        [pol / 'Sm8750Policy.cpp'],
         [pol, INCLUDE],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=pol / 'PianoPolicy.json',
+        descriptor=pol / 'Sm8750Policy.json',
     )
 
 
@@ -473,11 +473,11 @@ def video_driver(persistent):
     (gen_dir / 'PianoVideoFirmwarePins.h').write_text(
         '/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n'
         '#pragma once\n'
-        '#include <PianoFirmware.h>\n'
-        f'PIANO_FW_PIN(piano_fw_pianovideo_vpu30_2v_pin, "PianoVideo/vpu30_2v.mbn", {expected_size}ULL, 0U,\n'
+        '#include <Sm8750Firmware.h>\n'
+        f'SM8750_FW_PIN(sm8750_fw_pianovideo_vpu30_2v_pin, "PianoVideo/vpu30_2v.mbn", {expected_size}ULL, 0U,\n'
         f'    {digest_bytes});\n'
-        'static const uint8_t *const piano_fw_pianovideo_vpu30_2v = nullptr;\n'
-        'static const uint64_t piano_fw_pianovideo_vpu30_2v_size = 0ULL;\n'
+        'static const uint8_t *const sm8750_fw_pianovideo_vpu30_2v = nullptr;\n'
+        'static const uint64_t sm8750_fw_pianovideo_vpu30_2v_size = 0ULL;\n'
     )
     target = OUTPUT / 'PianoVideo'
     shutil.rmtree(target, ignore_errors=True)
@@ -701,7 +701,7 @@ def thermal_driver():
 MVP_KEXTS = (
     'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
     'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch',
-    'PianoInput', 'MuyuBacklight', 'PianoPolicy', 'MuyuThermal', 'MuyuGpu',
+    'PianoInput', 'MuyuBacklight', 'Sm8750Policy', 'MuyuThermal', 'MuyuGpu',
     'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
     'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
     'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
@@ -738,7 +738,7 @@ def mvp_group(persistent=False, kexts=None):
         ('MuyuTouch', touch_driver),
         ('PianoInput', input_driver),
         ('MuyuBacklight', backlight_driver),
-        ('PianoPolicy', policy_driver),
+        ('Sm8750Policy', policy_driver),
         ('MuyuThermal', thermal_driver),
         ('MuyuGpu', gpu_driver),
         ('PianoVideo', lambda: video_driver(persistent)),

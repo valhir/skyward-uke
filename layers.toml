@@ -200,6 +200,8 @@ globs = [
     "boot/adt/**",
     "boot/darwin/**",
     "boot/diagnostic/**",
+    "boot/guard/**",
+    "boot/menu/**",
     "boot/stage0/**",
 ]
 notes = "SM8635 ADT generation, Darwin handoff, stage0 and diagnostic boot."
@@ -224,6 +226,7 @@ layer = "L2"
 globs = [
     "boards/**",
     "drivers/board/muyu/**",
+    "drivers/common/MuyuDevProxy/**",
     "firmware/muyu/**",
     "drivers/README.md",
     "kernel/README.md",

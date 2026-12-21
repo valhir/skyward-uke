@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
-#include <PianoAdspContract.h>
+#include <Sm8750AdspContract.h>
 #include "QcomGlink.h"
 
 namespace muyuadsp {

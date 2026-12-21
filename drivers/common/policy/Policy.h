@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Portable policy state machine for Xiaomi Pad 7 Pro (muyu) power-key / display-blank / sleep coordination.
 // No kernel headers: unit-tested directly on host under ASan + UBSan.
-#ifndef PIANO_POLICY_POLICY_H
-#define PIANO_POLICY_POLICY_H
+#ifndef SM8750_POLICY_POLICY_H
+#define SM8750_POLICY_POLICY_H
 
 #include <stdint.h>
 
-namespace pianopolicy {
+namespace sm8750policy {
 
 enum class Screen : uint8_t { unknown, on, off };
 enum class Power : uint8_t { unknown, battery, external };
@@ -170,5 +170,5 @@ inline const char *keyName(Key k)
   return "?";
 }
 
-}  // namespace pianopolicy
+}  // namespace sm8750policy
 #endif

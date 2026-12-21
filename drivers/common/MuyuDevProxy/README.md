@@ -20,7 +20,7 @@ Gated, root-only development register proxy kext (conceptually modeled on Asahi 
   - Excludes ALL DRAM / system memory / reserved-memory ranges (fail-closed: deny always wins even if an allow range overlaps).
   - Every MMIO write attempt is audit-logged with `pid`, `uid`, `addr`, `width`, `value`, and `status`.
 - **SPMI read** (read-only):
-  - Uses the arbiter v7 observer channel (`0x20` stride) under the shared `PianoSpmi` lock.
+  - Uses the arbiter v7 observer channel (`0x20` stride) under the shared `Sm8750Spmi` lock.
   - Validates `slaveId` (`0..15`), `periph` (`0x00..0xFF`), `reg + byteCount <= 0x100`, `byteCount` (`1..8`), and rejects DRAM-overlapping arbiter windows.
 - **RPMh read** (read-only):
   - Writes are always rejected with `Status::ReadOnly`.

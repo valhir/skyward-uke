@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// A simulated WCN7860 Bluetooth controller for the host tests (bt_host.cpp drives it frame by frame, bt_bringup_host.cpp byte by
+// A simulated WCN7850/QCA Bluetooth controller for the host tests (bt_host.cpp drives it frame by frame, bt_bringup_host.cpp byte by
 // byte through a model of the GENI UART): the vendor commands of QcaCodec.h, the firmware download (an ELF rampatch acknowledged at
 // its end, an NVM acknowledged segment by segment), the speed change (its reply sent at the new speed), the address, and faults. It
 // answers what the Ubuntu piano kernel's btqca/hci_qca expect of the chip (behaviour only); it is not the chip.
