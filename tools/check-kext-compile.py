@@ -152,6 +152,13 @@ KEXT_SPECS: dict[str, KextSpec] = {
         defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
         match_prefixes=("drivers/common/policy/",),
     ),
+    "MuyuDevProxy": KextSpec(
+        name="MuyuDevProxy",
+        sources=("drivers/common/MuyuDevProxy/MuyuDevProxy.cpp",),
+        includes=("project:drivers/common/MuyuDevProxy", "out:include"),
+        defines=("U:TARGET_OS_OSX", "TARGET_OS_OSX=1"),
+        match_prefixes=("drivers/common/MuyuDevProxy/",),
+    ),
     "MuyuThermal": KextSpec(
         name="MuyuThermal",
         sources=("drivers/soc/thermal/MuyuThermal.cpp",),
