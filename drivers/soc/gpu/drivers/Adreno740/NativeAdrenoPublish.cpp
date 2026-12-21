@@ -113,6 +113,11 @@ volatile bool gPollerStarted=false;
 uint32_t gMailboxWait=0; /* IOLockSleep/Wakeup event under g.lock */
 volatile uint32_t gMailboxBackoffMaxMs=native_adreno_mailbox::kDefaultBackoffMs; /* default 64 ms adaptive (1=legacy A/B); worst-case added latency = max_ms (1..64 ms) */
 native_adreno_mailbox::Stats gMailboxStats{};
+static volatile uint32_t gSuspendPaused=0;
+static volatile uint32_t gHangcheckPaused=0;
+static volatile uint32_t gHangcheckInTick=0;
+static volatile uint32_t gMailboxPaused=0;
+static volatile uint32_t gMailboxInTick=0;
 static uint64_t mailboxNowUs(void)
 {
     uint64_t ns=0;
@@ -386,6 +391,12 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
     for(;;) {
         IOSleep(500);
+        if(__atomic_load_n(&gHangcheckPaused,__ATOMIC_ACQUIRE))continue;
+        __atomic_fetch_add(&gHangcheckInTick,1u,__ATOMIC_ACQ_REL);
+        if(__atomic_load_n(&gHangcheckPaused,__ATOMIC_ACQUIRE)) {
+            __atomic_fetch_sub(&gHangcheckInTick,1u,__ATOMIC_RELEASE);
+            continue;
+        }
         IOLockLock(g.lock);
         waitRetireIdleLocked();
         bool hung=false;
@@ -446,6 +457,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             refreshStatusPageLocked();
         }
         IOLockUnlock(g.lock);
+        __atomic_fetch_sub(&gHangcheckInTick,1u,__ATOMIC_RELEASE);
     }
 }
 
@@ -505,6 +517,14 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
     const AGXDeviceUserClient *lastOwner=nullptr;
     for(;;) {
         const uint32_t maxMs=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
+        if(__atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE)) {
+            IOLockLock(g.lock);
+            while(__atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE))
+                IOLockSleep(g.lock,&gMailboxWait,THREAD_UNINT);
+            IOLockUnlock(g.lock);
+            backoff.reset();
+            continue;
+        }
         if(!native_adreno_mailbox::adaptiveEnabled(maxMs)) {
             backoff.reset();
             IOSleep(1); // no-poll-exempt: explicit 1 ms A/B baseline mode when machdep.muyu_gpu_mailbox_backoff_max_ms=1
@@ -556,6 +576,21 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         const uint32_t response=__atomic_load_n(&words[2],__ATOMIC_RELAXED);
         if(request==response)continue;
         const uint64_t reqStartUs=mailboxNowUs();
+        struct MailboxTickGuard {
+            bool active=false;
+            MailboxTickGuard() {
+                __atomic_fetch_add(&gMailboxInTick,1u,__ATOMIC_ACQ_REL);
+                if(__atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE)) {
+                    __atomic_fetch_sub(&gMailboxInTick,1u,__ATOMIC_RELEASE);
+                    return;
+                }
+                active=true;
+            }
+            ~MailboxTickGuard() {
+                if(active)__atomic_fetch_sub(&gMailboxInTick,1u,__ATOMIC_RELEASE);
+            }
+        } tickGuard;
+        if(!tickGuard.active)continue;
         backoff.onRequest();
         const uint32_t method=words[3],in_size=words[5],out_size=words[6];
         IOReturn status=kIOReturnBadArgument;
@@ -1087,12 +1122,16 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
         if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
+        if(isSubmitMethod(method) && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+            status=kIOReturnNotReady;
+        } else {
         if(connection->live_ && freeing) {
             connection->core_->collectFreedPages(&freed);
             connection->core_->collectFreedImportedPages(&freedImp);
         }
         if(segMeasure && g.submit)g.submit->setTimingEnabled(true,mach_absolute_time);
         status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+        }
         NativeAdrenoSubmitSegs submitSeg{};
         if(segMeasure && g.submit) {
             submitSeg=g.submit->lastSubmitSegs();
@@ -2030,6 +2069,82 @@ extern "C" IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t 
     return ok?kIOReturnSuccess:(lost?kIOReturnNotReady:kIOReturnTimeout);
 }
 /* Called by NativeGopDisplay when a display fence wait times out: logs state and kicks the ring if free. */
+extern "C" void native_adreno_suspend_set_paused(bool paused)
+{
+    if(g.lock)IOLockLock(g.lock);
+    __atomic_store_n(&gSuspendPaused,paused?1u:0u,__ATOMIC_RELEASE);
+    if(g.lock)IOLockUnlock(g.lock);
+}
+extern "C" void native_adreno_suspend_set_timers_paused(bool paused)
+{
+    __atomic_store_n(&gHangcheckPaused,paused?1u:0u,__ATOMIC_RELEASE);
+    __atomic_store_n(&gMailboxPaused,paused?1u:0u,__ATOMIC_RELEASE);
+    if(!paused && g.lock) {
+        IOLockLock(g.lock);
+        IOLockWakeup(g.lock,&gMailboxWait,false);
+        IOLockUnlock(g.lock);
+    }
+}
+extern "C" bool native_adreno_suspend_wait_timers_idle(uint32_t timeoutUs)
+{
+    const uint64_t start=g.clock.now_us?g.clock.now_us(g.clock.cookie):0ull;
+    while(__atomic_load_n(&gHangcheckInTick,__ATOMIC_ACQUIRE)!=0u ||
+          __atomic_load_n(&gMailboxInTick,__ATOMIC_ACQUIRE)!=0u) {
+        if(g.clock.now_us && (g.clock.now_us(g.clock.cookie)-start)>=timeoutUs)return false;
+        IODelay(100);
+    }
+    return true;
+}
+extern "C" bool native_adreno_suspend_is_poisoned(void)
+{
+    return g.submit && g.submit->poisoned();
+}
+/* Returns 0 drained, -1 poisoned, -2 timeout. */
+extern "C" int native_adreno_suspend_drain(uint32_t timeoutUs,bool *poisonedOut)
+{
+    if(poisonedOut)*poisonedOut=false;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return 0;
+    if(g.submit->poisoned()) {
+        if(poisonedOut)*poisonedOut=true;
+        return -1;
+    }
+    AbsoluteTime deadline=0;
+    clock_interval_to_deadline(timeoutUs,kMicrosecondScale,&deadline);
+    for(;;) {
+        IOLockLock(g.lock);
+        if(g.submit->poisoned()) {
+            IOLockUnlock(g.lock);
+            if(poisonedOut)*poisonedOut=true;
+            return -1;
+        }
+        if(!g.retire_in_flight)(void)g.submit->retireCompleted();
+        const size_t pending=g.submit->outstanding();
+        const bool retiring=g.retire_in_flight;
+        if(pending==0 && !retiring) {
+            IOLockUnlock(g.lock);
+            native_adreno_fence_page_refresh();
+            return 0;
+        }
+        uint64_t now=mach_absolute_time();
+        if(now>=deadline) {
+            IOLockUnlock(g.lock);
+            return -2;
+        }
+        if(retiring) {
+            (void)waitRetireIdleLockedDeadline(deadline);
+            IOLockUnlock(g.lock);
+            continue;
+        }
+        IOLockUnlock(g.lock);
+        const uint32_t irqSeq=g.irq_seq?__atomic_load_n(g.irq_seq,__ATOMIC_ACQUIRE):0u;
+        if(g.irq_seq && assert_wait_timeout(event_t(const_cast<uint32_t *>(g.irq_seq)),THREAD_UNINT,1000,NSEC_PER_USEC)==THREAD_WAITING) {
+            if(__atomic_load_n(g.irq_seq,__ATOMIC_ACQUIRE)!=irqSeq)clear_wait(current_thread(),THREAD_AWAKENED);
+            else (void)thread_block(THREAD_CONTINUE_NULL);
+        } else {
+            IODelay(200);
+        }
+    }
+}
 extern "C" void native_adreno_fence_timeout(uint32_t fence,uint32_t waitMs)
 {
     if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit)return;

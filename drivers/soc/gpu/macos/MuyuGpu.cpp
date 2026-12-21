@@ -8,6 +8,7 @@
 #include <IOKit/graphics/IOAccelerator.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -16,6 +17,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <MuyuConfig.h>
+#include <Sm8750PowerContract.h>
 #include "DisplayHold.h"
 #include "MuyuFrameDeadline.h"
 #include "MuyuGpuUbwc.h"
@@ -40,7 +42,13 @@ static struct sysctl_oid gMuyuGpuRingBudgetDeferOid;
 static struct sysctl_oid gMuyuGpuSubmitPackOid;
 static struct sysctl_oid gMuyuGpuSubmitPackPctOid;
 static struct sysctl_oid gMuyuGpuPreemptNudgeOid;
+static struct sysctl_oid gMuyuGpuSuspendStatsOid;
 static bool gMuyuGpuMailboxRegistered = false;
+static IOService *gMuyuGpuPmService = nullptr;
+static thread_call_t gMuyuGpuPmCall = nullptr;
+static volatile unsigned long gMuyuGpuPmTarget = sm8750power::kOn;
+static bool gMuyuGpuPmJoined = false;
+static constexpr IOReturn kMuyuGpuPmBudgetUs = 5u * 1000u * 1000u;
 static int muyuGpuTraceControl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
 {
     return erhaiTraceControl(&gMuyuGpuTrace, oid, req);
@@ -54,6 +62,10 @@ extern "C" {
 volatile uint32_t muyu_gpu_thermal_cap_level = 0;
 void proc_selfname(char *buf, int size);
 void sheng_gpu_power_probe(void);
+void muyu_gpu_pm_configure(bool enabled);
+int muyu_gpu_pm_stats_string(char *buf, size_t size);
+int muyu_gpu_pm_suspend(char *logBuf, size_t logSize);
+int muyu_gpu_pm_resume(char *logBuf, size_t logSize);
 void muyu_gpu_llcc_probe_readonly(void) __attribute__((weak));
 extern volatile uint32_t native_gpu_power_stage;
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
@@ -227,6 +239,20 @@ void progressLoggerThread(void *, wait_result_t)
     }
 }
 
+static void muyuGpuPmWork(thread_call_param_t, thread_call_param_t)
+{
+    char line[220] = {};
+    const unsigned long target = __atomic_load_n(&gMuyuGpuPmTarget, __ATOMIC_ACQUIRE);
+    if (target == sm8750power::kOff)
+        (void)muyu_gpu_pm_suspend(line, sizeof line);
+    else
+        (void)muyu_gpu_pm_resume(line, sizeof line);
+    if (line[0])
+        IOLog("%s", line);
+    if (IOService *svc = __atomic_load_n(&gMuyuGpuPmService, __ATOMIC_ACQUIRE))
+        svc->acknowledgeSetPowerState();
+}
+
 } // namespace
 
 // ---- MuyuGpu starter & NativeGopDisplay fence bridge ----
@@ -236,6 +262,7 @@ class MuyuGpu : public IOService {
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long state, IOService *whatDevice) override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                   void *param3, void *param4) override;
 };
@@ -551,6 +578,24 @@ bool MuyuGpu::start(IOService *provider)
         native_adreno_set_preempt_nudge(MuyuConfig::get("gpu-preempt-nudge", uint32_t(1)) != 0u);
         sysctl_register_oid(&gMuyuGpuPreemptNudgeOid);
 
+        bzero(&gMuyuGpuSuspendStatsOid, sizeof gMuyuGpuSuspendStatsOid);
+        gMuyuGpuSuspendStatsOid.oid_parent = &sysctl__machdep_children;
+        gMuyuGpuSuspendStatsOid.oid_number = OID_AUTO;
+        gMuyuGpuSuspendStatsOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        gMuyuGpuSuspendStatsOid.oid_name = "muyu_gpu_suspend_stats";
+        gMuyuGpuSuspendStatsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+            if (req->newptr)
+                return EPERM;
+            char buf[160] = {};
+            const int n = muyu_gpu_pm_stats_string(buf, sizeof buf);
+            const size_t len = (n > 0 && static_cast<size_t>(n) < sizeof buf) ? static_cast<size_t>(n) + 1u : 1u;
+            return SYSCTL_OUT(req, buf, len);
+        };
+        gMuyuGpuSuspendStatsOid.oid_fmt = "A";
+        gMuyuGpuSuspendStatsOid.oid_descr = "MuyuGpu IOPM suspend/resume counters (opt-in muyu-gpu-suspend=1)";
+        gMuyuGpuSuspendStatsOid.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&gMuyuGpuSuspendStatsOid);
+
         gMuyuGpuMailboxRegistered = true;
     }
     // The compatibility stubs above do not measure either diagnostic on this XNU.
@@ -570,10 +615,31 @@ bool MuyuGpu::start(IOService *provider)
     }
 #endif
     const unsigned mode = bootArg("sheng-gpu-power", 9);
+    const bool suspendEnabled = bootArg("muyu-gpu-suspend", 0) == 1u;
+    muyu_gpu_pm_configure(suspendEnabled);
     registerService();
     if (!mode) {
         IOLog("MuyuGpu: off (sheng-gpu-power=0)\n");
         return true;
+    }
+    if (suspendEnabled && !gMuyuGpuPmJoined) {
+        __atomic_store_n(&gMuyuGpuPmService, this, __ATOMIC_RELEASE);
+        gMuyuGpuPmCall = thread_call_allocate_with_options(muyuGpuPmWork, nullptr,
+                                                           THREAD_CALL_PRIORITY_KERNEL_HIGH, 0);
+        const IOReturn pmr = sm8750power::join(this);
+        if (pmr == kIOReturnSuccess) {
+            gMuyuGpuPmJoined = true;
+            IOLog("MuyuGpu: pm joined (muyu-gpu-suspend=1, kOff/kOn opt-in GMU slumber; cxmisc offset unverified)\n");
+        } else {
+            IOLog("MuyuGpu: pm join failed (%#x), suspend disabled\n", unsigned(pmr));
+            PMstop();
+            if (gMuyuGpuPmCall) {
+                thread_call_free(gMuyuGpuPmCall);
+                gMuyuGpuPmCall = nullptr;
+            }
+            __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
+            muyu_gpu_pm_configure(false);
+        }
     }
     IOLog("MuyuGpu: starting Adreno 735 (SM8635 cliffs, gen7_11_0) bring-up mode=%u\n", mode);
     thread_t logThread = nullptr;
@@ -589,6 +655,16 @@ bool MuyuGpu::start(IOService *provider)
 
 void MuyuGpu::stop(IOService *provider)
 {
+    if (gMuyuGpuPmJoined) {
+        gMuyuGpuPmJoined = false;
+        __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
+        if (gMuyuGpuPmCall) {
+            (void)thread_call_cancel_wait(gMuyuGpuPmCall);
+            thread_call_free(gMuyuGpuPmCall);
+            gMuyuGpuPmCall = nullptr;
+        }
+        PMstop();
+    }
     if (gMuyuGpuTraceRegistered) {
         sysctl_unregister_oid(&gMuyuGpuTraceOids[1]);
         sysctl_unregister_oid(&gMuyuGpuTraceOids[0]);
@@ -597,6 +673,7 @@ void MuyuGpu::stop(IOService *provider)
             IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
     }
     if (gMuyuGpuMailboxRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuSuspendStatsOid);
         sysctl_unregister_oid(&gMuyuGpuPreemptNudgeOid);
         sysctl_unregister_oid(&gMuyuGpuLlccModeOid);
         sysctl_unregister_oid(&gMuyuGpuIdleDdrOid);
@@ -615,6 +692,25 @@ void MuyuGpu::stop(IOService *provider)
         gMuyuGpuMailboxRegistered = false;
     }
     IOService::stop(provider);
+}
+
+IOReturn MuyuGpu::setPowerState(unsigned long state, IOService *)
+{
+    if (!gMuyuGpuPmJoined)
+        return sm8750power::kAckNow;
+    __atomic_store_n(&gMuyuGpuPmTarget, state, __ATOMIC_RELEASE);
+    if (gMuyuGpuPmCall) {
+        thread_call_enter(gMuyuGpuPmCall);
+        return kMuyuGpuPmBudgetUs;
+    }
+    char line[220] = {};
+    if (state == sm8750power::kOff)
+        (void)muyu_gpu_pm_suspend(line, sizeof line);
+    else
+        (void)muyu_gpu_pm_resume(line, sizeof line);
+    if (line[0])
+        IOLog("%s", line);
+    return sm8750power::kAckNow;
 }
 
 IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
