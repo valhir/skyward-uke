@@ -68,15 +68,23 @@ void noteOwned(const NativeAdrenoPhysicalSpan *spans,size_t count,bool owned)
 {
     uint64_t *bits=ownedMap();
     if(!bits)return;
-    for(size_t i=0;i<count;++i)for(uint64_t page=spans[i].physical;page<spans[i].physical+spans[i].bytes;page+=4096) {
-        if(page>=gPhysBase && page-gPhysBase<gPhysSize) {
-            const uint64_t at=(page-gPhysBase)/4096,bit=UINT64_C(1)<<(at%64);
-            if(owned)__atomic_fetch_or(&bits[at/64],bit,__ATOMIC_RELAXED);else __atomic_fetch_and(&bits[at/64],~bit,__ATOMIC_RELAXED);
-        } else if(ownedOutsideBits && page>=ownedOutsideBase && page-ownedOutsideBase<ownedOutsideSize) {
-            const uint64_t at=(page-ownedOutsideBase)/4096,bit=UINT64_C(1)<<(at%64);
-            if(owned)__atomic_fetch_or(&ownedOutsideBits[at/64],bit,__ATOMIC_RELAXED);else __atomic_fetch_and(&ownedOutsideBits[at/64],~bit,__ATOMIC_RELAXED);
-        } else if(owned) {
-            __atomic_store_n(&ownedOtherSeen,true,__ATOMIC_RELEASE);
+    /* allocate() and allocateSystem() own complete CPU pages (NativeAdrenoRoundCpuPage(bytes)),
+     * so mark/clear the full CPU-page-aligned range even when the GPU-visible span is a 4 KiB multiple. */
+    const uint64_t cpu=NativeAdrenoCpuPageBytes();
+    const uint64_t mask=(cpu>=4096 && (cpu&(cpu-1))==0)?(cpu-1):4095;
+    for(size_t i=0;i<count;++i) {
+        const uint64_t spanEnd=spans[i].physical+spans[i].bytes;
+        const uint64_t end=spanEnd<=UINT64_MAX-mask?(spanEnd+mask)&~mask:spanEnd;
+        for(uint64_t page=spans[i].physical&~mask;page<end;page+=4096) {
+            if(page>=gPhysBase && page-gPhysBase<gPhysSize) {
+                const uint64_t at=(page-gPhysBase)/4096,bit=UINT64_C(1)<<(at%64);
+                if(owned)__atomic_fetch_or(&bits[at/64],bit,__ATOMIC_RELAXED);else __atomic_fetch_and(&bits[at/64],~bit,__ATOMIC_RELAXED);
+            } else if(ownedOutsideBits && page>=ownedOutsideBase && page-ownedOutsideBase<ownedOutsideSize) {
+                const uint64_t at=(page-ownedOutsideBase)/4096,bit=UINT64_C(1)<<(at%64);
+                if(owned)__atomic_fetch_or(&ownedOutsideBits[at/64],bit,__ATOMIC_RELAXED);else __atomic_fetch_and(&ownedOutsideBits[at/64],~bit,__ATOMIC_RELAXED);
+            } else if(owned) {
+                __atomic_store_n(&ownedOtherSeen,true,__ATOMIC_RELEASE);
+            }
         }
     }
 }
@@ -211,30 +219,33 @@ static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combin
 IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out)
 {
     if(!out || out->descriptor || !bytes || (bytes&4095))return kIOReturnBadArgument;
+    const size_t whole=NativeAdrenoRoundCpuPage(bytes);
+    if(!whole || whole<bytes)return kIOReturnBadArgument;
     uint64_t made=0,wired=0;
     IOBufferMemoryDescriptor *descriptor=systemDescriptor(bytes,write_combined,&made,&wired);
     if(!descriptor)return kIOReturnNoMemory;
     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
-    if(descriptor->getLength()!=NativeAdrenoRoundCpuPage(bytes)) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
+    if(descriptor->getLength()!=whole) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
     bool cleaned=false;
     /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would.
      * uke: write-combined pages too, cleaned and invalidated. On macOS the zero fill of a new pageable write-combined page can stay in a
      * CPU cache as dirty lines; the client then writes its commands straight to DRAM and the late eviction of those zeros lands on top
      * (log M31: the first IB of every process, 0x100034000 in a system write-combined BO, read as zero by the GPU before and after the
-     * submission's maintenance; M2y: its first words zero, its end intact). */
+     * submission's maintenance; M2y: its first words zero, its end intact). Clean the full rounded CPU backing page so 16 KiB tail
+     * subpages do not retain stale zero-fill cache lines. */
     {
         cleaned=true;
-        for(size_t offset=0;offset<bytes && cleaned;) {
+        for(size_t offset=0;offset<whole && cleaned;) {
             IOByteCount length=0;
             const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
             if(!physical || (physical&4095) || length<4096) {cleaned=false;break;}
-            if(length>bytes-offset)length=bytes-offset;
+            if(length>whole-offset)length=whole-offset;
             length&=~IOByteCount(4095);
             if(NativeAdrenoMaintainPhysicalPages(physical,length,write_combined?NativeAdrenoCleanInvalidate:NativeAdrenoClean)!=kIOReturnSuccess)
                 cleaned=false;
             offset+=length;
         }
-        if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+        if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
     }
     out->descriptor=descriptor;out->bytes=bytes;out->write_combined=write_combined;out->cleaned=cleaned;out->made=made;out->wired=wired;
     return kIOReturnSuccess;

@@ -77,6 +77,36 @@ constexpr uint32_t kCtlFlushSelfBit = cursor::kCtlFlushSelfBit;
 
 constexpr uint64_t alignUp64(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
+// Hybrid CPU-page / 4 KiB DPU SMMU aperture helpers (shared by DpuFlip.cpp and host unit tests).
+constexpr uint64_t kDpuSmmuPageBytes = 4096;
+constexpr bool validCpuPageSize(uint64_t ps)
+{
+  return ps >= kDpuSmmuPageBytes && (ps & (ps - 1)) == 0;
+}
+template <class ContainsPa, class ValidPage>
+inline bool aperturePageForSize(uint64_t pa, uint64_t ps, ContainsPa containsPa, ValidPage validPage)
+{
+  // DPU/SMMU hardware descriptors are 4 KiB pages; under 16 KiB CPU pages,
+  // +4K/+8K/+12K subpages belong to the same CPU ppnum_t (pa / ps).
+  if (!validCpuPageSize(ps) || (pa & (kDpuSmmuPageBytes - 1)) != 0) return false;
+  const uint64_t pn = pa / ps;
+  return pn <= UINT32_MAX && containsPa(pa) && validPage(uint32_t(pn));
+}
+template <class ContainsPa, class ValidPage>
+inline bool aperturePageCachedForSize(uint64_t pa, uint64_t ps, uint32_t &lastValidPn, bool &haveValidPn,
+                                      ContainsPa containsPa, ValidPage validPage)
+{
+  if (!validCpuPageSize(ps) || (pa & (kDpuSmmuPageBytes - 1)) != 0) return false;
+  const uint64_t pn = pa / ps;
+  if (pn > UINT32_MAX || !containsPa(pa)) return false;
+  const uint32_t pn32 = uint32_t(pn);
+  if (haveValidPn && pn32 == lastValidPn) return true;
+  if (!validPage(pn32)) return false;
+  lastValidPn = pn32;
+  haveValidPn = true;
+  return true;
+}
+
 using cursor::setCtlDmaStage;
 
 // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a

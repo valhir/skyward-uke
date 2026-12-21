@@ -93,6 +93,9 @@ struct FakeCacheHooks {
     IOReturn reassertStatus = kIOReturnSuccess;
     int restoreCalls = 0;
     IOReturn restoreStatus = kIOReturnSuccess;
+    size_t maintPhysBytes = 0;
+    int maintPhysCalls = 0;
+    NativeAdrenoCacheOperation maintPhysLastOp = NativeAdrenoClean;
 };
 static FakeCacheHooks gHooks;
 }
@@ -115,7 +118,12 @@ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMaintainOwnedPages(void *, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
+IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t, size_t bytes, NativeAdrenoCacheOperation op) {
+    ++gHooks.maintPhysCalls;
+    gHooks.maintPhysBytes += bytes;
+    gHooks.maintPhysLastOp = op;
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoMaintainPhysicalSpans(const NativeAdrenoPhysicalSpan *, size_t, size_t, size_t, NativeAdrenoCacheOperation) {
     return kIOReturnSuccess;
 }
@@ -284,6 +292,40 @@ int main() {
             assert(mem.allocateSystem(kSize, 36, kBudget, true) == kIOReturnBadArgument);
         }
         assert(gLogs.size() == 4);
+    }
+
+    // 8. Hybrid 16 KiB CPU / 4 KiB GPU BO: prepareSystem cleans the full 16 KiB backing page,
+    //    and noteOwned()/ownsAnyPage() track all four 4 KiB subpages until release().
+    {
+        resetHooks();
+        gHooks.pagesUncached = true;
+        const FakeDescState before = gDesc;
+        const uint32_t liveMiBBefore = native_adreno_bo_memory[4];
+        NativeAdrenoSystemPages prepared{};
+        assert(NativeAdrenoMemory::prepareSystem(4096, true, &prepared) == kIOReturnSuccess);
+        assert(gHooks.maintPhysCalls == 1);
+        assert(gHooks.maintPhysBytes == 16384);
+        assert(gHooks.maintPhysLastOp == NativeAdrenoCleanInvalidate);
+        NativeAdrenoMemory mem;
+        assert(mem.allocateSystem(4096, 36, kBudget, true, &prepared) == kIOReturnSuccess);
+        assert(mem.spanCount() == 1 && mem.spans()[0].bytes == 4096);
+        const uint64_t base16k = mem.spans()[0].physical;
+        assert((base16k & 16383) == 0);
+        for (uint64_t sub : {0x0000ull, 0x1000ull, 0x2000ull, 0x3000ull}) {
+            const NativeAdrenoPhysicalSpan probe{0, base16k + sub, 4096};
+            assert(NativeAdrenoMemory::ownsAnyPage(&probe, 1));
+        }
+        const NativeAdrenoPhysicalSpan nextPage{0, base16k + 0x4000ull, 4096};
+        assert(!NativeAdrenoMemory::ownsAnyPage(&nextPage, 1));
+        assert(mem.release() == kIOReturnSuccess);
+        for (uint64_t sub : {0x0000ull, 0x1000ull, 0x2000ull, 0x3000ull}) {
+            const NativeAdrenoPhysicalSpan probe{0, base16k + sub, 4096};
+            assert(!NativeAdrenoMemory::ownsAnyPage(&probe, 1));
+        }
+        assert(gDesc.live == before.live);
+        assert(gDesc.completed - before.completed == gDesc.created - before.created);
+        assert(gDesc.released - before.released == gDesc.created - before.created);
+        assert(native_adreno_bo_memory[4] == liveMiBBefore);
     }
 
     std::printf("muyu_memory_reassert_host: OK\n");
