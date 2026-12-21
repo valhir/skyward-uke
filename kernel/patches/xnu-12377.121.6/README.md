@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 179 项；另有 3 个独立平台补丁，共 182 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 104 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 180 项；另有 3 个独立平台补丁，共 183 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 105 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 

@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 104
+local = 105
 platform = 3
 
 [categories]
@@ -1043,3 +1043,9 @@ classification = "generic_k27"
 summary = "[PATCH] vm: add default-OFF bounded idle compressor thread (vm-idle-compress=1)"
 risk = "中收益中风险（默认关闭 vm-idle-compress=0，不启动线程）；本仓已启用 ENCRYPTED_SWAP=1，开启前需在 CP3 A/B 验证；源自 UniXNU xnuconfig-macos-idle-compressor.patch 第 2 部分"
 duplicate_check = "第 1 部分（4x free-page 阈值缩放）已由 series #146 提供，仅移植第 2 部分并默认关闭，无重复"
+
+[patches."local/muyu-kfeat-registry.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: add muyu-kfeat early-parsed feature registry and gate post-winW patches"
+risk = "新增 early-parsed muyu-kfeat=<hex> 位掩码注册表及只读 sysctl machdep.muyu_kfeat(_mask)；默认 0x01ff（保持 winZ2 现有行为不变），设 0x0 可一次性关闭 winW 之后新增的 9 项默认开启 XNU 行为/统计以供 config.plist 二分定位"
+duplicate_check = "muyu 本仓原创实现，无重复"

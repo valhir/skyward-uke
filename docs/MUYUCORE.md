@@ -161,6 +161,30 @@ Each profile dict supports:
 | `PlatformInfo.Generic.SystemSerialNumber` | `string` | `""` (fallback to `IDENTITY.BIN`) | Empty or 10 uppercase ASCII alphanumeric chars | ADT root `/serial-number` | `false` |
 | `PlatformInfo.Generic.MLB` | `string` | `""` (fallback to `IDENTITY.BIN`) | Empty or 17 uppercase ASCII alphanumeric chars | ADT root `/mlb-serial-number`, NVRAM `MLB` | `false` |
 
+## `muyu-kfeat` Kernel Feature Bisection Bitmask
+
+`kernel/patches/xnu-12377.121.6/local/muyu-kfeat-registry.patch` adds an early-parsed
+`muyu-kfeat=<hex>` boot-arg (hex `0x...`, decimal, or octal; unknown bits masked against
+`0x01ff`) so default-ON post-`winW` XNU changes can be toggled purely via
+`NVRAM.Add.7C436110-AB2A-4BBB-A880-FE41995C9F82.boot-args` in `config.plist` without rebuilding
+the kernel collection. Read the active mask and summary on macOS with `sysctl machdep.muyu_kfeat`
+(string) or `sysctl machdep.muyu_kfeat_mask` (`uint32`). Default is `0x01ff` (preserves `winZ2`).
+
+| Bit | Mask | Patch | Behavior when `1` (default) |
+| --- | --- | --- | --- |
+| 0 | `0x0001` | `#166 arm64-el0-timebase-fasttrap` | EL0 SVC #0x80 `-3`/`-4` fast-trap in `locore.s` |
+| 1 | `0x0002` | `#167 kperf-timebase-scale-no-division` | Shift/inverse timebase & decrementer scaling |
+| 2 | `0x0004` | `#173 native-ktrace-bg-policy` | Block background `tailspind` ktrace (`ktrace-bg=1` overrides) |
+| 3 | `0x0008` | `#175 arm64-connectivity-tg-isolation` | Isolate connectivity/audio daemons in `STRICT_TIMERS` TGs |
+| 4 | `0x0010` | `#176 macos-locationd-state-deadlock` | Inject `OS_ACTIVITY_MODE=off` for `locationd` (`locationd-state-fix=0` overrides) |
+| 5 | `0x0020` | `#170 gpucache-system-shader-cache-view` | RO bind-mount shader cache view (`gpu-prime-system=0` overrides) |
+| 6 | `0x0040` | `#177 cshash-native4k-stats` | Timing counters & touched-block bitmap (`vm.cs_native4k_stats`) |
+| 7 | `0x0080` | `#174 xnuconfig-work-interval-counters` | Atomic counters in `work_interval_ctl` (`kern.work_interval_stats`) |
+| 8 | `0x0100` | `#168 xnuconfig-timebase-trap-count` | Slow-path trap counter (`machdep.timebase_traps`) |
+
+See [`docs/C1-WINZ2-DIFF-REPORT.md`](C1-WINZ2-DIFF-REPORT.md) and `tools/effective-config-report.py`
+for the full `winW` vs `winZ2` diff and `config.plist` binary-search plan.
+
 ## Companion Tools
 
 ```bash
