@@ -128,5 +128,66 @@
     "previous_lkg_boot_bin_sha256": "35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526",
     "tablet_boot_prev_bin_sha256": "35d8ad03b593049d63376e97e8d1c39dc120bf9ec8c9a2131ff08d0466419526"
   },
-  "notes": "All 3 unlocked drag rounds beat winW baseline (119.009 vs 118.589 fps, 0.336% vs 0.691% long frames, 10.333 vs 11.0 us dpu_us, peak 73.7C, 0/10 thermal band hits). aosd/cxsd/ddr remain 0/0/0 with USB-C plugged in (ac=1) and ELBI+0x04 skipped; unplug USB for 90s pure-battery s2idle test next."
+  "notes": "All 3 unlocked drag rounds beat winW baseline (119.009 vs 118.589 fps, 0.336% vs 0.691% long frames, 10.333 vs 11.0 us dpu_us, peak 73.7C, 0/10 thermal band hits). Unplugged ac=0 sweep completed over Wi-Fi 10.23.60.43: lit-idle (104.6 nits) 3458-3664 mW, screen-off (piano-sleep=0) 2603-2691 mW with all 8 cores in l3-off (0.4-1.3%, LLCC 2091/2091), and both 90.002s s2idle tests (bcm-all=1 and bcm-all=1+wifi-l2-sleep=1) auto-woke cleanly with aosd/cxsd/ddr=0/0/0.",
+  "unplugged_ac0_sweep": {
+    "transport": "Wi-Fi 10.23.60.43 (en0, 8.9 ms RTT)",
+    "lit_idle_104_6_nits": {
+      "nits_16_16": 6856254,
+      "nits": 104.6,
+      "load_mw": [3476, 3664, 3664],
+      "system_load_mw": 3458,
+      "soc_c": [45.1, 44.4, 45.5],
+      "all_tasks_wakes_s": 539.25,
+      "kernel_task_wakes_s": 261.39,
+      "windowserver_wakes_s": 248.94,
+      "llcc_live": "1/1 (0x1fff/0)"
+    },
+    "screen_off_60s_sleep0": {
+      "load_mw": [2844, 2858, 3064, 2656, 2691],
+      "system_load_mw": 2603,
+      "soc_c": [44.8, 44.4, 44.8, 43.2, 42.4],
+      "all_tasks_wakes_s": 317.05,
+      "kernel_task_wakes_s": 280.57,
+      "windowserver_wakes_s": 0.70,
+      "l3_off_pct": {"cpu0": 1.3, "cpu1": 1.0, "cpu2": 0.8, "cpu3": 0.8, "cpu4": 0.6, "cpu5": 0.4, "cpu6": 0.5, "cpu7": 0.7},
+      "llcc_live": "2091/2091 (0x1fff/0)",
+      "wifi_mbi": "irqs=4154 empty=0 storm_fallback=0 vectors=0x10084036"
+    },
+    "s2idle_90s_bcm_all": {
+      "config_sha256": "effc349d94d3c0da1a489280c9ddf1b262e2259befc255bfc7f5ed13a4c6f1f4",
+      "last_ms": 90002,
+      "l3_off": 9,
+      "rail_pc": 14,
+      "pd_resumes": 23,
+      "err": 0,
+      "denied": 0,
+      "flush": "s:19 w:13 busy:0 err:0",
+      "bcm_all_withdrawn": 12,
+      "llcc_live": "12/11 (0x1fff/0)",
+      "soc_c_pre_post": [64.8, 54.0],
+      "batt_mv_pre_post": [4362, 4367],
+      "batt_mah_pre_post": [8180, 8180],
+      "adsp_s_pre_post": [70.012, 200.019],
+      "aosd_cxsd_ddr": "0/0/0",
+      "wifi_recovery": "10.23.60.43 OK (irqs=522, empty=0, storm_fallback=0)"
+    },
+    "s2idle_90s_bcm_all_and_l2": {
+      "config_sha256": "4645b8048bc6957ac6fb0c3474f87da73586efb1aae7717e5f646042eceaae44",
+      "last_ms": 90002,
+      "l3_off": 9,
+      "rail_pc": 14,
+      "pd_resumes": 23,
+      "err": 0,
+      "denied": 0,
+      "flush": "s:19 w:13 busy:0 err:0",
+      "bcm_all_withdrawn": 12,
+      "llcc_live": "19/18 (0x1fff/0)",
+      "soc_c_pre_post": [61.4, 56.4],
+      "batt_mv_post": 4360,
+      "batt_mah_post": 8101,
+      "adsp_s_pre_post": [80.241, 190.030],
+      "aosd_cxsd_ddr": "0/0/0",
+      "wifi_recovery": "10.23.60.43 OK in ~6s (irqs=528, empty=0, storm_fallback=0)"
+    }
+  }
 }
