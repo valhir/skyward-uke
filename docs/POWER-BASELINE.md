@@ -1,88 +1,89 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# Muyu (Xiaomi Pad 7 Pro, SM8635) 功耗基线对照表（M3）
+# Muyu (Xiaomi Pad 7 Pro, SM8635) 功耗基线对照表（M3 — 修正版）
 
-本文记录同一台 `muyu`（SM8635 / cliffs）在**相同亮度、相同 120 Hz 刷新率、相同环境温度、纯电池供电**条件下，原厂 Android（M1 基线）与 macOS（winW/winF 已知值 + 待测 CP1 实时采集）的逐项对照模板，以及每项对应的工程假设和验证手段。
+> [!CAUTION]
+> **旧数据作废声明（2026-12-21 架构审核）：**
+> 此前本文件中所有旧功耗数字（macOS `5.09–5.49 W`、Wave 2 A/B 扫描 `5318 → 4920 mW`、以及 Android 混合窗口 `1.47–1.49 W`）均为 **符号错误、亮度未对齐、作废**，**严禁再用于门禁判定或收益归因**：
+> - 旧 macOS `MuyuPower` 在 `winZ6` 中误设 `ChargePositive=2`，把真实 `DischargePositive=1` 的 `99/100/100% @ 79.2 °C`（实际 `10,193 mW`）反转算成 `919 mW`；已于 `winZ7`（`9fd1f7c2...`，`main@3c5ae00`）修正并实机验证 `sign=dp`。
+> - 旧 Android `1.47–1.49 W` 来自 42 s 亮屏 + 260 s 灭屏的混合窗口，实际纯亮屏 `132.2 nits @ 120 Hz` 稳态功耗为 **`3,165 mW`**。
+> - 此前对比未按物理亮度对齐，且排查发现 `board-header.py` 假定 `max_nits=500` 而原厂 Android `dumpsys display` 报告 `mNits=[2.0, 600.0, 800.0]`。
+
+## 1. 测量协议（`sign=dp` 修正口径）
+
+- **极性验证**：`winZ7` 默认 `kDefaultCurrentSign=1`（`DischargePositive`，`>0` 放电 / `<0` 充电），实机 `ioreg` 确认 `sign=dp`。
+  - 启动风暴（`99/100/100%`, `soc=80.8 °C`）：`pin=5558 mW`, `i=-1017 mA`, `bat=-4491 mW`, `load=10,049 mW`。
+  - 背光阶跃回归（`0.85 → 0.15`）：`7,395 mW (bat=-1836, i=-416mA)` → `3,616 mW (bat=+1944, i=+438mA)`，差值 `-3,779 mW`，极性与压降完全符合电池物理。
+- **电源校准**：满电 100% AC（PD `5012 mV / 1200 mA`，`SystemPowerIn ≈ 5560 mW`）下，`SystemLoad = SystemPowerIn - BatteryPower`（`BatteryPower` 正值为充电吸收功率）。
+- **亮度曲线**：
+  - Android `o81`（`dumpsys display`）：`mBacklight=[0.001709819, 0.49975574, 1.0]` ↔ `mNits=[2.0, 600.0, 800.0]`（`max_brightness=4095`）。
+  - macOS `MuyuBacklight`：KTZ8866 11-bit 指数表（`min_code=17`, `max_code=2047`）；表内名义 `max_nits=500`。
+
+## 2. 修正后等尼特稳态功耗对照（120 Hz 静止桌面，2026-12-21）
+
+### Android `o81` 基线（`DischargePositive`，`task-1680`）
+
+| 场景 / 档位 | `bl` / `4095` | 物理亮度 | 稳态整机功耗 | 备注 |
+| --- | --- | --- | --- | --- |
+| 灭屏 | `0` | `0 nits` | **`528 mW`** | 静止灭屏 |
+| 低亮 | `120` | `36.0 nits` | **`3,084 mW`** | 范围 `2912–3315 mW` |
+| 基准中亮 | `451` | **`132.2 nits`** | **`3,165 mW`** | 范围 `3092–3186 mW`（复测一致） |
+| 高亮 | `1100` | `323.0 nits` | **`4,520 mW`** | 范围 `4503–4553 mW` |
+
+### macOS `winZ7`（`sign=dp`，`9fd1f7c2...`，`soc=40.1–41.6 °C`）
+
+| 配置 / `BL` | 硬件 `code` | 名义 nits (`max=500`) | 若 `max=800` 推算 nits | `load_mW` | `pin` | `bat_mW` | `i_mA` | `busy_pct` | 备注 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `DEFAULT` `0.15` | `509` | `4.7` | `7.5` | `3,616` | `5561` | `+1944` | `+438` | `36–55%` | 阶跃测试，后台仍忙 |
+| **`DEFAULT` `0.35`** | `1150` | **`32.7`** | `52.3` | **`3,287`** | `5524` | `+2237` | `+503` | `2–3%` | 静止，vs Android `36 nits` 差 **`+203 mW`** |
+| **`DEFAULT` `0.50`** | `1627` | **`139.4`** | `223.1` | **`4,522`** | `5566` | `+968` | `+218` | `4–47%` | 轻抖动（`winZ6` 复测 `4596–4721 mW`） |
+| `DEFAULT` `0.70` | `1798` | `234.3` | `375.0` | `5,545` | `5560` | `+29` | `+3` | `1–3%` | 静止 |
+| `DEFAULT` `0.80` | `1876` | `297.4` | `475.8` | `6,517` | `5560` | `-957` | `-170` | `1–2%` | 静止，vs Android `323 nits` 名义差 `+2.00 W` |
+| `DEFAULT` `0.85` | `1919` | `338.6` | `541.8` | `7,395` | `5559` | `-1836` | `-416` | `34–74%` | 阶跃测试，后台忙 |
+| **`combo_safe` `0.50`** | `1627` | `139.4` | `223.1` | **`4,446`** | `5563` | `+1117` | `+248` | `2–8%` | `wifi_ps=1, poll=100, deadline+gov=1, doze=1` |
+| **`combo_safe + irq_spread` `0.50`** | `1627` | `139.4` | `223.1` | **`4,396`** | `5563` | `+1166` | `+263` | `4–6%` | `wakes=1615.9/s`（`-273/s`），`E=80.8%` |
+| `combo_safe + irq_spread + edge3p` `0.50` | `1627` | `139.4` | `223.1` | `4,488` | `5564` | `+1076` | `+243` | `2–8%` | `wakes=1664.2/s`，拖窗 3R `119.997 fps / 0%` 长帧 |
+| `combo_all` `0.49` | `1598` | `127.8` | `204.5` | `4,512` | `5559` | `+1047` | `+236` | `2–6%` | 静止 |
 
 > [!IMPORTANT]
-> **当前状态（2026-12-21）：**
-> - Android M1 实机采集已完成（[android_baseline.py](../tools/powertop/android_baseline.py)，304.3 s 窗口，原始 JSON 存 `~/muyu-backup/android-m1-lit-120hz-300s.json`；注：AC 供电满电 100%，前 42 s 亮屏 `bl=451/4095` 120 Hz，后 ~260 s 灭屏超时）。
-> - macOS 归因工具已就绪（[muyu-powertop](../tools/powertop/muyu-powertop)），原始驻留计数器内核补丁 [muyu-cpuidle-raw-residency-sysctl.patch](../kernel/patches/xnu-12377.121.6/local/muyu-cpuidle-raw-residency-sysctl.patch)（`machdep.piano_cpuidle_raw`）已合入 `winZ`，待 CP1 实机采集回填。
-> - 下表中 `TBD` 项不得凭估计填入实测栏；已知 macOS 数据均注明来源。
+> **新发现：背光斜率失配（待 Android 读 KTZ8866 `0x04/0x05` 实证）**
+> - 按名义 `max_nits=500` 计算，macOS `139.4 → 234.3 → 297.4 nits` 的功耗斜率为 **`~11.6–15.4 mW/nit`**，是 Android（`36 → 132 → 323 nits`，斜率 **`~7.1 mW/nit`**）的约 **2 倍**。
+> - 若按原厂 `o81` `max_nits=800` 重算（`code=1627 → 223 nits`、`1798 → 375 nits`），macOS 斜率恰好变为 **`6.7–7.2 mW/nit`**，与 Android 完全吻合！按 `223 nits` 内插 Android 约 `3,811 mW`，macOS `combo_safe+irq_spread`（`4,396 mW`）真实非背光差距约 **`+0.59 W`**（低亮 `33–52 nits` 处仅 **`+0.20 W`**）。
 
-## 1. 测量协议（保持可比性）
+## 3. 唤醒率与 `l3-off` 现状（`winZ7` @ `0.50` / `soc=40.1–41.1 °C`）
 
-| 条件 | 要求 |
-| --- | --- |
-| 硬件 | 同一台 Xiaomi Pad 7 Pro（`muyu`），拔掉 USB 充电器（纯电池放电，记录 `percent` 与电池温度） |
-| 屏幕 | 固定相同亮度（记录 nits 或原始背光值），固定 `120 Hz` 刷新率，静态桌面壁纸 |
-| 无线 | 分两轮记录：① Wi-Fi 已连接、BT 开启（日常静止）；② 飞行/关闭 Wi-Fi/BT（隔离射频） |
-| 预热与窗口 | 亮屏静止等待 `≥ 60 s` 后，连续采样 `30 s`（建议 `interval=1 s`），取均值并保存原始 JSON |
-| Android 命令 | `python3 tools/powertop/android_baseline.py --window 15 --output m1-android.json --markdown` |
-| macOS 命令 | `tools/powertop/muyu-powertop sample --duration 30 --interval 1 --json --output cp1-macos.json` |
-| 差分测试 | `tools/powertop/muyu-powertop diff --toggle wifi,bt,refresh_rate,gpu_min_freq --settle 5 --duration 10 --apply` |
-
-## 2. Android (M1) vs macOS (winW/winF + CP1) 对照总表
-
-| 维度 | 指标 | 参考 / 目标 | Android M1（实测） | macOS 已知值（winW / winF） | macOS CP1（实测） | 差距与工程假设 |
+| 配置 | 总唤醒 `/s` | `timer/s` | `ipi/s` | `rail-pc` `E / P / X` | `l3-off` `E / P / X` | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **总功耗** | 亮屏静止整机功耗 | 0.6–1.2 W（不含高背光，参考典型骁龙平板） | **1.47–1.49 W**（亮屏 `bl=451/4095` 120 Hz，AC 满电 100%，`V×I`）；灭屏 **0–0.03 W**（AC 浮充） | **~5.1 W**（`load_mW=5086`） | **5.15–5.49 W**（`load_mW=5153–5494`，AC 满电 100%，含 Activity Monitor `10.5%` + `sysmond` `10%`） | 多出 ~3–4 W。主假设：高频轮询阻止深度空闲（P2/P3）+ Wi-Fi 无省电（P6）+ 120 Hz 静止扫描（P7）+ DDR/GPU 空闲档位过高（P9）。参考：`erhai`（8 Elite, 13.2"）空载 4.68 W，同样尚未进入 CX 塌缩。 |
-| **电池遥测** | `Voltage` / `Current` / `battery_mW` | 与 `load_mW` 一致（误差 <5%） | 亮屏 `4391–4392 mV / 334–339 mA`（`power_now=10000 mW` 为充电输入上限）；灭屏 `4409–4411 mV / 0–7 mA` | `TBD`（`AppleSmartBattery` 已发布 `PowerTelemetryData`，见 [MuyuPowerSource.cpp](../drivers/soc/power/MuyuPowerSource.cpp)） | `4411 mV / 67 mA / battery_mW=84–402`, PD `5013 mV / 1109 mA / 5559 mW` | 验证电量计 `SystemLoad`、`BatteryPower` 与 `V×I` 符号和单位一致性；排查充电器/旁路功耗干扰。 |
-| **温度** | 静止 SoC 最高温（TSENS） | ~30–35 °C（原厂静止典型值） | **23.9–24.2 °C**（电池亮屏）/ `23.2 °C`（灭屏） | **45.5 °C**（winW/winF 静止）；2026-12-18 RAM 短测：GPU mode 0 为 39.2–47.5 °C，mode 9 为 45.6–48.7 °C（[MuyuThermal README](../drivers/soc/thermal/README.md)） | **39.2–42.0 °C**（静止，35/35 TSENS 有效；GPU `37.2–37.6 °C`；拖窗峰值 `65.4 °C`） | 温度高既是持续功耗的结果，也会推高静态漏电形成正反馈。需同时记录 `soc`/`cpu`/`gpu`/`ddr`/`video`/`battery`（35 路 TSENS 全有效 `valid=35`）。 |
-| **温度** | 电池 / PMIC 温度 | 环境 + 2–5 °C | `23.2–24.2 °C`（AC 满电静止） | 电池温度已发布；PMIC 暂无数据源（`pmic=-2049`，`PmicTempValid=false`） | `28.3–29.7 °C`（电池，`pmic=-2049`） | 仅作辅助热参考；`battery_deci_c` 过高需排查充电管理或 SoC 导热。 |
-| **cpuidle（E 核 0..2）** | `wfi` / `pc` / `rail-pc` / `l3-off` 驻留 % | 静止时深度空闲 >85% | `WFI=24.99%`, `silver-c3=0.29%`, `silver-cluster0=53.14%`（304 s 混合窗口） | 已有 PSCI 三级状态（`pc` `0x40000003`、`rail-pc` `0x40000004`、`l3-off` `0x41000044`），仅日志输出累积 %，无原始 ns | `wfi=33.2%`, `pc=2.8%`, `rail-pc=47.0%`, **`l3-off=0.0%`**（10 s 增量） | P2/P3：实测 E 簇 **`2,070 wakes/s`**（`timer=1,558/s, ipi=512/s`），完全阻止进入 `l3-off`！ |
-| **cpuidle（P 核 3..6）** | `wfi` / `pc` / `rail-pc` / `l3-off` 驻留 % | 静止时深度空闲 >90% | `WFI=8.83%`, `gold-c3=0.19%`, `gold-cluster1-c=86.07%` | `TBD`（`piano-cpuidle=3`） | `wfi=10.9%`, `pc=10.2%`, `rail-pc=75.1%`, **`l3-off=0.0%`**（`772 wakes/s`） | P4：若后台任务频繁落在 P 核，会显著抬高电压与漏电，且 SRB=1 会连带抬高 dom2。 |
-| **cpuidle（X 核 7）** | `wfi` / `pc` / `rail-pc` / `l3-off` 驻留 % | 静止时深度空闲 >95% | `WFI=0.52%`, `gold-plus-c3=0.0%`, `gold-plus-clust=98.85%` | `TBD`（30 s RAM 短测曾见请求 2304 MHz、回读 2458 MHz） | `wfi=6.0%`, `pc=5.5%`, `rail-pc=87.0%`, **`l3-off=0.0%`**（`87 wakes/s`） | P4：`erhai` 实测后台线程跑超大核多耗 25–70%。确认 X 核在静止时是否进入 `rail-pc` 且零后台驻留。 |
-| **CPU 调频** | 3 簇实测频率 `E/P/X MHz` 与 `gov` | 静止回落到最低 OPP（~307/384/614 MHz） | `TBD`（见原始 JSON `cpufreq`） | 2026-12-18 RAM 短测 30 s：`1478 / 2362 / 2458 MHz`（`muyu-cpufreq` 试验值，默认 0 固定） | `live=595/787/787 MHz`（`busy=23/3/0%`, `gov=0`） | P5：静止仍停留在中高电压档（704–800 mV 甚至以上，见 [MuyuThermalGuard.h](../drivers/soc/thermal/MuyuThermalGuard.h) VLUT 膝点）会白耗数百 mW。待切换到事件驱动/帧截止时间调频。 |
-| **唤醒源** | 每秒唤醒次数（Top kext / IRQ / timer / SIGP / `IDLEW`） | 静止 <50–100 wakes/s | `TBD`（debugfs 未挂载） | 历史邮箱曾 1000 wakes/s；目前仅 `dmesg` 60 s 打印 `t/i/sw` 与 `sigp`，无统一排名 | **`2,929 wakes/s`（总计：`E=2,070, P=772, X=87`；`timer=1,974, ipi=955`）** | **核心根因**！P2：优先排查 E 簇 `1,558 timer/s` 来源（Q1 Wi-Fi PS、Q2 轮询消除、`Activity Monitor`/`sysmond`）。 |
-| **DDR / 总线** | DDR 频率下限与 `MC0/SH1/SH0` BCM 投票 | 静止降到最低可维持 120 Hz 扫屏档位 | `hw_min=547 MHz`（`bwmon` & 大部分 `memlat` 投 `547 MHz`；末次汇总 `1555 MHz`） | `muyu-bus-dcvs=0`（默认关）；短测开启后仅见 H/M 档各 6 次（`kr=0`），缺少 Idle 档证据 | `TBD (pending CP1)` | P9：3.2K@120 Hz 扫屏带宽会抬高 DDR 下限。对齐 Android 的 idle DDR freq 与 ICC/BCM 投票，并确认 GPU 空闲 DDR 档位。 |
-| **LLCC** | `ISLAND1`（SCID 12）与 GPU/显示切片状态 | 与原厂一致激活并保留所需方式 | `hw_min=300 MHz`（末次 `466.5 MHz`，`bwmon`/`memlat` 均为 `300 MHz`） | `board.toml` 仅配置 `llcc_mode=3`；内核检查 SM8635 13 路 `0x1fff` / bonus `0` | `TBD (pending CP1)` | P10：确认 GPU/显示切片是否实际激活，未激活会增加 DRAM 流量与功耗。 |
-| **GPU** | 空闲频率、busy %、IFPC / rail-off | 静止进入 IFPC / 最低档 | **`255 MHz`**（`min/default_pwrlevel=10`）、`busy=0%`、`ifpc=1`、`idle_timer=80 ms`、`force_rail/clk_on=0` | 2026-12-18 mode 9 冷启动曾 GMU 失败；mode 0 GPU off 仍测得 39.2–47.5 °C | `TBD (pending CP1)` | 对比 mode 0（GPU off）与 mode 9（Adreno 开启）的 `load_mW` 差值，定位 GPU 自身静态/空闲开销与 DDR 联动。 |
-| **显示** | 刷新率 / 静止降频（VRR） | 静止降至 60 Hz（144 Hz LCD 面板） | `120 Hz`（`mActiveModeId=1`；支持 7 档 `144/120/90/60/50/48/30 Hz`） | 持续跑 `120 Hz`（无静止降刷新率） | `TBD (pending CP1)` | P7：预计降至 60 Hz 省 150–200 mW 并顺带降低 DDR 带宽下限。用 `diff --toggle refresh_rate` 验证。 |
-| **显示** | 亮度与 CABC（DCS `0x55`） | 与原厂一致开启 CABC | `bl=451/4095`（auto mode=1） | 未实现 CABC | `TBD (pending CP1)` | P8：LCD 平板开启 CABC 预计省背光功耗 5–15%。需先在 Android 抓出 CABC 节点与级别。 |
-| **Wi-Fi / BT** | 802.11 Power Save 与 BT 空闲状态 | 关联空闲时开启 PS（省 100–300 mW） | **`Power save: on`** | 无 power-save 代码（`drivers/soc/wifi`）；BT 仍有轮询 | `TBD (pending CP1)` | P6：用 `diff --toggle wifi,bt` 直接测出 Wi-Fi/BT 开关带来的 mW 与 wake/s 差值。 |
-| **用户态** | 后台进程 CPU 时间、`IDLEW/s` 与估算 mW | 静止后台接近 0% | `TBD (pending M1)` | `PerfPowerServices` 等后台服务历史曾空转占核 | `TBD (pending CP1)` | P11：用 `muyu-powertop` 的能量模型与 `IDLEW/s` 排名定位异常守护进程与动态壁纸开销。 |
-| **灭屏待机** | L1（灭屏）与 L2（s2idle）功耗 | 接近原厂待机（几十 mW 级） | `TBD (pending M1)` | 无系统睡眠（[S2IDLE-SM8635-PLAN.md](S2IDLE-SM8635-PLAN.md) 仅离线规划） | `TBD (pending CP1)` | P12：长期目标为 L1 灭屏关 DPU/背光/GPU + Wi-Fi PS，L2 启用 PDC/RPMh s2idle，L3 探索 CX 塌缩。 |
+| `winZ6` 基线（`wifi_ps=0, poll=16, irq_spread=0`） | `3,772.9` | `1,320.9` | `2,452.0` | `65.4 / 60.2 / 88.4%` | `0 / 0 / 0%` | `cpu5` `360 t/s` (`rpc=7.8%`) |
+| `winZ6` `wifi_ps=1, poll=100, irq_spread=1` | `1,741.9` | `974.0` | `767.9` | `80.4 / 72.6 / 99%+` | `0 / 0 / 0%` | `cpu5` `412 t/s` (`rpc=0.0%`) |
+| `winZ7` `combo_safe` | `1,889.3` | `687.5` | `1,201.9` | `75.5 / 75.1 / 98.7%` | `0 / 0 / 0%` | `cpu5` `307 t/s` (`rpc=20.9%`) |
+| **`winZ7` `combo_safe + irq_spread=1`** | **`1,615.9`** | `709.0` | `906.8` | **`80.8 / 72.0 / 98.9%`** | `0 / 0 / 0%` | `cpu5` **`393.5 t/s` (`rpc=0.0%`)**，其余 P 核 `94–98%` |
+| `winZ7` `combo_safe + irq_spread + edge3p` | `1,664.2` | `776.2` | `888.1` | `80.4 / 72.2 / 99%+` | `0 / 0 / 0%` | 定时器迁移至 `cpu3` **`413.4 t/s` (`rpc=0.4%`)** |
 
-## 3. 差分实验记录表（待 CP1 填充）
+- **已排除**：`MuyuTouch`（已降至 `<0.8 Hz`）、`bluetoothd` 进程（`killall -STOP` 后仍 `443.6 t/s`）、`en0` 开关（关 Wi-Fi 后仍 `434.3 t/s`）、`PianoUsbNet`（1000 ms 休眠）。
+- **`l3-off = 0%` 双重阻塞**：
+  1. `muyu-sm8635-cpuidle-psci-powerdown.patch` 默认置 `piano_llcc_early = 0`；虽然 `muyu-sm8635-pm-audit-fixes.patch` 已对齐 SM8635 v50 偏移（与 `MuyuGpuLlcc.h` 一致），但未传 `piano-llcc-early=1` 导致 `machdep.piano_cpuidle` 始终报告 `LLCC island not reserved` 并硬降级到 level 2。待进 Android 用 `toybox devmem 0x25821060 4` 只读核实后决定开启。
+  2. **`ktrace` + `powermetrics` + `spindump` 实证根因**（`winZ7`，`vbl_source=stopped`、`vbl_fires=5153→5153`、`frames-flipped=2025→2025`）：
+     - `WindowServer` `tid=0x40c`（`com.apple.coreanimation.display.primary`）与 `tid=0x410`（`com.apple.coreanimation.cursor.primary`）各以精确 **`8.33 ms`（120 Hz）** 相位差 **`4.17 ms`（180° 交错）** 自唤醒，合计 **`239.9 wakes/s`**；
+     - 对应内核 `TMR_TimerCallIntr` `0xfffffff00bad651c`（`arg=0xfffffff00c8b1500`）在单颗 P 核上触发 **`236.6/s`（`cpu3=459`, `cpu2=52` / `2.16s`）**；叠加 `thread call high #3`（`tid=0x519`，`~149/s`）与 `PianoDwc3 + 13196`（`tid=0x182`，`~86/s`），以及 `cpu4` 附近合计 `~389–413 TIMER/s`，将该核 `rail-pc` 钉死在 `0%`；
+     - `MuyuTouch` 空闲已降至 **`119 次/60s`（2.0/s）**，`PianoInput` **`593 次/60s`（9.9/s）**，`bluetoothd` 进程与 `en0` 开关均已排除。
 
-| 切换项 | 动作 | Baseline `load_mW` | Toggled `load_mW` | `Delta mW` | `Delta wake/s` | `Delta deep_idle %` | 备注 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `wifi` | `off` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | 预计省 100–300 mW（开启 802.11 PS 目标区间） |
-| `bt` | `off` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | 验证 BT 轮询消除收益 |
-| `refresh_rate` | `120 -> 60 Hz` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | 预计省 150–200 mW |
-| `gpu_min_freq` | `min` | `TBD` | `TBD` | `TBD` | `TBD` | `TBD` | 隔离 GPU 空闲 OPP 与联动 DDR 档位 |
+## 4. 历史旧数据（符号错误、亮度未对齐、作废 — 仅留档追溯）
 
-## 4. 后续数据回填步骤
+- ~~旧 Android M1 混合窗口：`1.47–1.49 W`（作废：含 ~260 s 灭屏）~~
+- ~~旧 macOS `winW` / `winZ`：`5.09–5.49 W`（作废：符号与亮度口径未校准）~~
+- ~~旧 Wave 2 A/B 扫描 `5318 → 4920 mW`（作废：亮度未对齐且 `sign` 未显式锁定）~~
+- ~~旧 `winZ6` `919 mW @ 79.2 °C`（作废：`sign=cp` 极性反转错误）~~
 
-1. 在原厂 Android 上运行 [android_baseline.py](../tools/powertop/android_baseline.py)，将 JSON 摘要填入上表 `Android M1` 列。
-2. 将 [muyu-cpuidle-raw-residency-sysctl.patch](../kernel/patches/xnu-12377.121.6/local/muyu-cpuidle-raw-residency-sysctl.patch) 合入内核并在 macOS 上运行 `muyu-powertop sample` 与 `muyu-powertop diff`，将结果填入 `macOS CP1` 列与差分表。
-3. 根据实际差值对第 2 波优化项（P2/P6/P7/P8/P9/P10/P11）重新排序并记录 A/B 复测结果。
+## 5. `winZ8` 纯电池（`ac=0`、无 USB）+ `o81` `max_nits=800` 实测（2026-12-21）
 
-## 5. Wave 2 实机隔离 A/B 功耗扫描（`winZ` CP1，`Balanced` profile，`10.66.255.43`）
+| 条件（`sign=dp`, `soc=38.4–40.8 °C`, Wi-Fi `10.23.60.43`） | 亮度 / `code` | 稳态功耗 | `wakes/s` (`cpuidle_raw`) | `ALL_TASKS` | `rail-pc E / P / X` |
+| --- | --- | --- | --- | --- | --- |
+| Android `o81`（120 Hz） | `132.2 nits` (`bl=451`) | **`3,165 mW`** | — | — | `53 / 86 / 99%` (`cluster`) |
+| Android `o81`（灭屏） | `0 nits` | **`528 mW`** | — | — | — |
+| `winZ8` 亮屏 `DEFAULT` | `125.0 nits` (`code=1436`) | **`4,249 mW`** (`4309/4271/4166`) | `1,879.5/s` | — | `79.9 / 71.4 / 99.2%` |
+| **`winZ8` 亮屏 `COMBO+IRQ+BT`** | `125.0 nits` (`code=1436`) | **`3,920 mW`** (`3868/4034/3857`, **`-329 mW`**) | **`1,689.6/s`** | — | **`86.9 / 72.8 / 99%+`** |
+| `winZ8` 息屏 `park` `DEFAULT` | `0 nits` | `2,789 mW` (`2769/2808`) | `706.7/s` | `252.8/s` | `90.3 / 93.2 / 98.2%` |
+| **`winZ8` 息屏 `park` `COMBO+IRQ+BT`** | `0 nits` | **`2,462 mW`** (`2453/2471`, **`-327 mW`**) | **`426.6/s`** | **`125.1/s`** | **`93.8 / 95.8 / 98.9%`** |
 
-### 第一轮（`uptime 4..7 min`，含 `wakes/s` 与 `rail-pc %`）
-
-| 开关项 | `load_mW` | `ΔmW` | `soc °C` | `wakes/s` | `timer/s` | `ipi/s` | `E rail-pc%` | 结论 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `baseline_balanced` | `5318` | `0` | `41.1` | `3464` | `2190` | `1273` | `38.7%` | 基线 |
-| `gpu_idle_mode=1` (Q4) | **`5095`** | **`-223`** | `40.6` | `3092` | `2105` | `988` | `54.4%` | **强正收益**（两轮复现） |
-| `gpu_idle_ddr_level=1` (Q4) | `5110` | `-208` | `40.6` | `3028` | `2020` | `1008` | `54.7%` | 待第二轮核对（见下表） |
-| `cpu_deadline_dvfs=1` (#1) | **`5138`** | **`-180`** | `40.5` | `3260` | `1918` | `1342` | `52.0%` | **强正收益** |
-| `edge_three_pset=1` (V1) | **`5145`** | **`-173`** | `40.9` | `4160` | `2400` | `1760` | `42.2%` | **正收益** |
-| `cpu_governor=1` (V1) | `5238` | `-80` | `41.0` | `3721` | `2133` | `1588` | `49.8%` | 小幅正收益 |
-| `cabc=1` (Q5) | `5247` | `-71` | `40.9` | `3314` | `2191` | `1123` | `53.1%` | 正收益 |
-| `wifi_ps=1` (Q1) | `5277` | `-41` | `41.2` | `3822` | `2262` | `1560` | `45.6%` | 小幅正收益（待补测 RTT） |
-| `bg_qos_ecore_pin=1` (Q3) | `5423` | **`+105`** | `41.6` | `4730` | `2049` | `2681` | `37.4%` | **退化（IPI 激增，保持关闭）** |
-| `combo(Q1+Q5+Q3+V1)` | **`4920`** | **`-398`** | **`40.4`** | **`2991`** | **`1821`** | **`1170`** | **`52.6%`** | **首次跌破 5.0 W** |
-
-### 第二轮（`uptime 7..9 min`，Q4 DDR 档位隔离扫描，后因 Mac `en0` 切换网段中断）
-
-| 开关项 | `load_mW` | `ΔmW` | `soc °C` | 结论 |
-| --- | --- | --- | --- | --- |
-| `base_0` | `5228` | `0` | `40.2` | 基线 |
-| `gpu_idle_ddr_level=1` | `5263` | `+35` | `41.2` | 较高档位单调增耗 |
-| `gpu_idle_ddr_level=3` | `5288` | `+60` | `40.0` | 较高档位单调增耗 |
-| `gpu_idle_ddr_level=6` | `5326` | `+98` | `40.4` | 较高档位单调增耗 |
-| `gpu_idle_mode=1` | **`5121`** | **`-107`** | `40.1` | **再次确认正收益** |
-| `gpu_idle_mode=1 + ddr=1` | `5206` | `-22` | `40.2` | 优于默认但逊于 `ddr=0` |
-| `gpu_idle_mode=1 + ddr=6` | `5226` | `-2` | `40.4` | 抵消收益 |
+- **`BT COEX + LE DEDUP`**（`sm8750_bt_coex_clamp=1`, `sm8750_bt_le_dedup=1`）：`LE-reports` **`29.0/s → 7.0/s`（`-76%`）**，`bluetoothd` CPU **`25.6 → 5.55 ms/s`（`-78%`）**，`Deadlines(<2ms)` **`32.75 → 0.00`**，`COEX=2/0/1`。
+- **`gap @ ~125–132 nits`**：**`+0.76 W`**（较校准前 `+1.36 W` 大幅收窄）；息屏仍差 `+1.93 W`，主要剩余来自无 `l3-off`/CX 塌缩（`piano_llcc_early=0`）。

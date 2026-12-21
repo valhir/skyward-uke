@@ -30,7 +30,7 @@ read_traps() {
 ws_pid="$(pgrep -x WindowServer || true)"
 
 echo "=== UX1 Timebase Probe ($(date -u '+%Y-%m-%dT%H:%M:%SZ')) ==="
-echo "boot-args timebase: $(sysctl -n kern.bootargs 2>/dev/null | tr ' ' '\n' | grep -E 'timebase' | tr '\n' ' ' || true)"
+echo "boot-args timebase: $( (sysctl -n kern.piano_bootargs 2>/dev/null || sysctl -n kern.bootargs 2>/dev/null) | tr ' ' '\n' | grep -E 'timebase' | tr '\n' ' ' || true)"
 echo "WindowServer PID: ${ws_pid:-missing}"
 
 echo "--- Microbenchmark (latency, monotonicity, scale ratio, hit rate) ---"
