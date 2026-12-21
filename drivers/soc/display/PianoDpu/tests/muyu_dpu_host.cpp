@@ -77,7 +77,7 @@ struct Sm8635Model {
   uint64_t tablePa = 0x100000000ull;
   uint64_t guardPa = 0x100200000ull;
   bool allWc = true;
-  unsigned fullChecks = 0, reusedChecks = 0;
+  unsigned fullChecks = 0, cacheModeChecks = 0;
   uint32_t surfMode = flip::kSurfaceWriteCombined;
   uint64_t physCleanCalls = 0;
   uint64_t aliasCleanCalls = 0;
@@ -85,6 +85,7 @@ struct Sm8635Model {
   bool quiet = true;
   unsigned faultHeaders = 0;
   char faultHeader[256] = {};
+  std::string lastCadenceCleanLine;
   unsigned rearmDeferredLines = 0;
   unsigned rearmIgnoredLines = 0;
   unsigned pipeDeferredLines = 0;
@@ -378,10 +379,9 @@ struct Sm8635Model {
     lastAliasCleanBytes = bytes;
     return true;
   }
-  uint32_t surfaceCacheMode(void *) { return surfMode; }
-  flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count, bool verifiedBacking) {
-    if (verifiedBacking) ++reusedChecks;
-    else ++fullChecks;
+  uint32_t surfaceCacheMode(void *) { ++cacheModeChecks; return surfMode; }
+  flip::CleanPages surfaceAttributes(const uint64_t *, unsigned count) {
+    ++fullChecks;
     return allWc ? flip::CleanPages{count, 0, 0} : flip::CleanPages{0, count, 0};
   }
   bool surfaceCleanPhysical(const uint64_t *, uint64_t, uint64_t) { ++physCleanCalls; return true; }
@@ -408,6 +408,14 @@ struct Sm8635Model {
     }
     va_list ap;
     va_start(ap, fmt);
+    if (strstr(fmt, "clean-skip=")) {
+      char line[512] = {};
+      va_list copy;
+      va_copy(copy, ap);
+      vsnprintf(line, sizeof(line), fmt, copy);
+      va_end(copy);
+      lastCadenceCleanLine = line;
+    }
     if (strstr(fmt, "UBWC fault")) {
       char line[512] = {};
       va_list copy;
@@ -548,20 +556,25 @@ static void testSmmu0x1c00AndFlips(uint32_t periodUs) {
   CHECK(m.irqLive() && m.totalMisses == 0);
   CHECK(f.st.flips == 20 && f.st.maps == 3 && f.st.cleanInits == 3 && f.st.cleanSkips == 17);
   CHECK(m.physCleanCalls == 3);  // only once per new WC backing!
-  CHECK(m.fullChecks == 9 && m.reusedChecks == 17);
+  // Initial bind performs pre-clean verify() + post-clean TOCTOU verify() (2 walks per slot, 0 on steady-state flips).
+  CHECK(m.fullChecks == 6 && m.cacheModeChecks == 23);
 
-  // Live attributes still gate each reuse. A change forces a physical clean
-  // and the next eligible flip must validate both sides of the initial clean.
+  // While initialized, steady-state flips skip the full page walk; invalidating triggers full re-verification.
   m.allWc = false;
   show(20);
-  CHECK(m.reusedChecks == 18 && m.physCleanCalls == 4 && f.st.cleanFull == 1);
+  CHECK(m.fullChecks == 6 && m.physCleanCalls == 3 && f.st.cleanSkips == 18);
+  f.invalidateCleanEpochs();
+  show(20);
+  CHECK(m.fullChecks == 7 && m.physCleanCalls == 4 && f.st.cleanFull == 1);
+  CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::attributes)] == 1);
   m.allWc = true;
   show(21);
   show(20);
-  CHECK(m.fullChecks == 11 && m.reusedChecks == 19 && m.physCleanCalls == 5);
+  // Both surf[0] (invalidated above) and surf[2] (cleared by attributes fallback) re-initialize (2 walks each).
+  CHECK(m.fullChecks == 11 && m.physCleanCalls == 6 && f.st.cleanInits == 5 && f.st.cleanSkips == 18);
   f.invalidateCleanEpochs();
   show(22);
-  CHECK(m.fullChecks == 13 && m.reusedChecks == 19 && m.physCleanCalls == 6);
+  CHECK(m.fullChecks == 13 && m.physCleanCalls == 7 && f.st.cleanInits == 6);
 
   // VblankGate: verify idle countdown turns off kVsyncIntf1
   f.vblankKeepFrames = 2;
@@ -1704,11 +1717,151 @@ static void testDpuSmmuDirtyCleanAndTlb() {
   printf("[DpuSmmu dirty clean summary] cursor 64x64: 64 B (vs 4096 B, 64.0x); base 1 MiB: 2112 B (vs 131072 B, 62.1x); same-remap: 0 B; sparse 2 PTEs: 128 B\n");
 }
 
+static void testConditionalCleanEpoch() {
+  auto makeReady = [](Sm8635Model &m, std::vector<uint64_t> &pageBuf, flip::Flipper<Sm8635Model> &f, bool cleanSkip) {
+    m.framePeriodUs = 8333;
+    Survey s;
+    s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+    surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+    SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+    pageBuf.assign(smmu::kSlotPages, 0);
+    f.pages = pageBuf.data();
+    f.cfg.level = 4;
+    f.cfg.clean = 1;
+    f.cfg.cleanSkip = cleanSkip;
+    f.cfg.cadenceS = 10;
+    f.cfg.irq = true;
+    CHECK(f.ladder(s, sm, false));
+    CHECK(f.state == flip::State::ready);
+  };
+  auto flipReq = [](void *surf, void *mem) {
+    PianoDpuFlipRequest req{};
+    req.size = sizeof(req);
+    req.version = kPianoDpuFlipVersion;
+    req.surface = surf;
+    req.memory = mem;
+    req.offset = 0;
+    req.rowBytes = kSplashStride;
+    req.width = kPanelWidth;
+    req.height = kPanelHeight;
+    req.format = flip::kFourccBgra;
+    req.planes = 1;
+    return req;
+  };
+
+  {
+    Sm8635Model m;
+    std::vector<uint64_t> pageBuf;
+    flip::Flipper<Sm8635Model> f(m);
+    makeReady(m, pageBuf, f, true);
+
+    int surf[2] = {1, 2}, mem[2] = {11, 12}, memRebind = 99;
+    // Initial bind: 2 full page-attribute walks (pre-clean + TOCTOU post-clean) + 1 whole-backing clean.
+    auto r = flipReq(&surf[0], &mem[0]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanInits == 1 && m.fullChecks == 2 && m.physCleanCalls == 1 && m.cacheModeChecks == 2);
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanInits == 2 && m.fullChecks == 4 && m.physCleanCalls == 2 && m.cacheModeChecks == 4);
+
+    // Steady-state flips: 0 page walks, 0 cleans, only O(1) surfaceCacheMode checks.
+    for (int i = 0; i < 4; ++i) {
+      r = flipReq(&surf[i % 2], &mem[i % 2]);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    }
+    CHECK(f.st.cleanSkips == 4 && m.fullChecks == 4 && m.physCleanCalls == 2 && m.cacheModeChecks == 8);
+
+    // Non-WC allocation mode triggers fallback (0 page walks) and resets epoch.
+    m.surfMode = 0x700;
+    r = flipReq(&surf[0], &mem[0]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::mode)] == 1 && !f.cleanEpochs[f.slots.shown].initialized);
+    CHECK(m.fullChecks == 4 && m.physCleanCalls == 3);
+
+    // Restoring WC mode re-initializes with 2 full page walks.
+    m.surfMode = flip::kSurfaceWriteCombined;
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 5);
+    r = flipReq(&surf[0], &mem[0]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanInits == 3 && m.fullChecks == 6 && m.physCleanCalls == 4);
+
+    // Unknown mode (0) triggers fallback (0 page walks) and resets epoch.
+    m.surfMode = 0;
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::unknownMode)] == 1 && !f.cleanEpochs[f.slots.shown].initialized);
+    CHECK(m.fullChecks == 6 && m.physCleanCalls == 5);
+
+    m.surfMode = flip::kSurfaceWriteCombined;
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanInits == 4 && m.fullChecks == 8 && m.physCleanCalls == 6);
+
+    // forceFullClean triggers forced fallback (0 walks), resets epoch, and cadence reports clean-skip=0.
+    f.cfg.forceFullClean = true;
+    r = flipReq(&surf[0], &mem[0]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::forced)] == 1 && !f.cleanEpochs[f.slots.shown].initialized);
+    CHECK(m.fullChecks == 8 && m.physCleanCalls == 7);
+    f.cadenceReport(true);
+    CHECK(m.lastCadenceCleanLine.find("clean-skip=0") != std::string::npos);
+
+    f.cfg.forceFullClean = false;
+    r = flipReq(&surf[0], &mem[0]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanInits == 5 && m.fullChecks == 10);
+    f.cadenceReport(true);
+    CHECK(m.lastCadenceCleanLine.find("clean-skip=1") != std::string::npos);
+
+    // Rebind (new memory descriptor for same surface identity) invalidates epoch and re-verifies (2 walks).
+    r = flipReq(&surf[0], &memRebind);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanInits == 6 && m.fullChecks == 12 && m.physCleanCalls == 9);
+    // Returning to surf[0] with steady-state memRebind skips page walk again.
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 6 && m.fullChecks == 12);
+    r = flipReq(&surf[0], &memRebind);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 7 && m.fullChecks == 12);
+    // Invalidation forces full page walk (1 walk on non-WC, then 2 walks on recovery).
+    m.allWc = false;
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanSkips == 8 && m.fullChecks == 12);
+    f.invalidateCleanEpochs();
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    CHECK(f.st.cleanReasons[unsigned(flip::CleanReason::attributes)] == 1 && m.fullChecks == 13);
+    m.allWc = true;
+    r = flipReq(&surf[1], &mem[1]);
+    CHECK(f.request(r, true) == kPianoDpuFlipShown && f.st.cleanInits == 7 && m.fullChecks == 15);
+    CHECK(f.st.flips + f.st.reshows == f.st.cleanInits + f.st.cleanSkips + f.st.cleanFull);
+    CHECK(m.aliasCleanCalls == 0);
+  }
+
+  {
+    // Decoupling: with cleanSkip=false, legacy alias clean runs and neither surfaceCacheMode,
+    // surfaceAttributes, nor surfaceCleanPhysical is called.
+    Sm8635Model m;
+    std::vector<uint64_t> pageBuf;
+    flip::Flipper<Sm8635Model> f(m);
+    makeReady(m, pageBuf, f, false);
+
+    int surf[2] = {1, 2}, mem[2] = {11, 12};
+    for (int i = 0; i < 4; ++i) {
+      auto r = flipReq(&surf[i % 2], &mem[i % 2]);
+      CHECK(f.request(r, true) == kPianoDpuFlipShown);
+    }
+    CHECK(m.aliasCleanCalls == 4 && m.physCleanCalls == 0);
+    CHECK(m.cacheModeChecks == 0 && m.fullChecks == 0);
+    CHECK(f.st.cleanInits == 0 && f.st.cleanSkips == 0 && f.st.cleanFull == 0);
+  }
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
   testSmmu0x1c00AndFlips(16667);
   testSmmu0x1c00AndFlips(8333);
+  testConditionalCleanEpoch();
   testUnderrunAndDeadIrqFallback();
   testHwCursorAndUbwc4();
   testDmaSplashSpareCursor();

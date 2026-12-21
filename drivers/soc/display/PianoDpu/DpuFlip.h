@@ -19,7 +19,7 @@
 //                                                prepared (wired), listed as 4 KiB pages, the clean alias made
 //   bool surfaceClean(void *cookie, uint64_t offset, uint64_t bytes)             legacy clean through the alias
 //   uint32_t surfaceCacheMode(void *cookie)                                      IOSurface allocation mode (0 if unknown)
-//   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count, bool verifiedBacking)  live physical cache attributes
+//   CleanPages surfaceAttributes(const uint64_t *pages, unsigned count)          live physical cache attributes
 //   bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes)  PoC clean through the DRAM aperture
 //   void surfaceRelease(void *cookie)
 //   bool testBuffer(uint64_t *pages, unsigned max, unsigned *count, void **cookie)   level 3's 3200x2136 pattern, drawn and cleaned
@@ -1220,7 +1220,6 @@ class Flipper {
     if (!spanFits || length > uint64_t(maxSlotPages) * 4096)
       return kPianoDpuFlipSize;
     mappedOut = false;
-    CleanPages before{};
     if (s < 0) {
       s = bank.victim();
       if (s < 0) return kPianoDpuFlipSlots;
@@ -1238,11 +1237,6 @@ class Flipper {
       if (uint64_t(count) * 4096 < spanEnd) {
         hw.surfaceRelease(cookie);
         return kPianoDpuFlipSize;
-      }
-      if (cfg.cleanSkip) {
-        const uint64_t start = hw.nowUs();
-        before = hw.surfaceAttributes(pages, count, false);
-        st.cleanCheckUs += hw.nowUs() - start;
       }
       if (!mapSlotPages(isCursor, unsigned(s), count, &why)) {
         hw.note("flip: a %llux%llu surface not mapped into %s window %d: %s", (unsigned long long)mapReq.width,
@@ -1262,7 +1256,7 @@ class Flipper {
     if (cfg.cleanSkip) {
       const uint64_t *ptes = isCursor ? tables.cursorSlotL3(unsigned(s)) : tables.slotL3(unsigned(s));
       actionOut = cleanSlotForFlip(bank.slot[s], epochs[s], lengths[s], ptes, cleanReq, cleanOff, cleanBytes,
-                                   metaOff, metaBytes, producerComplete, mappedOut ? &before : nullptr,
+                                   metaOff, metaBytes, producerComplete, mappedOut,
                                    isCursor && cfg.cursorFullClean);
       if (actionOut == CleanEpoch::Action::refused) return kPianoDpuFlipClean;
     } else if (cfg.clean || (isCursor && cfg.cursorFullClean)) {
@@ -1632,7 +1626,7 @@ class Flipper {
     // Latch times cover this interval. Clean counters are cumulative and include cursor planes.
     const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
     hw.note("cadence %llu latch-us: mean %llu max %llu; clean-skip=%u cumulative passes %llu init %llu skip %llu full %llu",
-            n(cad.lines), n(cad.latch.sumUs / cad.flips), n(cad.latch.maxUs), unsigned(cfg.cleanSkip),
+            n(cad.lines), n(cad.latch.sumUs / cad.flips), n(cad.latch.maxUs), unsigned(cfg.cleanSkip && !cfg.forceFullClean),
             n(st.cleans), n(st.cleanInits), n(st.cleanSkips), n(st.cleanFull));
     hw.note("cadence %llu cumulative: clean-us %llu failed %llu alias-failed %llu without %llu ubwc %llu cursor %llu cursor-full-clean %llu",
             n(cad.lines), n(st.cleanUs), n(st.cleanFailures), n(st.aliasFailures), n(st.uncleaned), n(st.ubwcFlips),
@@ -1788,27 +1782,35 @@ class Flipper {
  private:
   CleanEpoch::Action cleanSlotForFlip(const smmu::Slot &slot, CleanEpoch &epoch, uint64_t backingLen, const uint64_t *ptes,
                                       const PianoDpuFlipRequest &r, uint64_t cleanOff, uint64_t cleanBytes,
-                                      uint64_t metaOff, uint64_t metaBytes, bool producerComplete, const CleanPages *before,
+                                      uint64_t metaOff, uint64_t metaBytes, bool producerComplete, bool mapped,
                                       bool forceWholeBacking = false)
   {
-    const bool reportMap = before && st.maps <= cfg.detailFlips;
+    const bool reportMap = mapped && st.maps <= cfg.detailFlips;
     uint32_t mode = 0;
-    CleanPages after{};
+    CleanPages attrs{};
     const auto verify = [&] {
       const uint64_t start = hw.nowUs();
       mode = hw.surfaceCacheMode(slot.cookie);
-      if (reportMap || mode == kSurfaceWriteCombined)
-        after = hw.surfaceAttributes(ptes, slot.pages, epoch.initialized);
+      if (reportMap || mode == kSurfaceWriteCombined) attrs = hw.surfaceAttributes(ptes, slot.pages);
       st.cleanCheckUs += hw.nowUs() - start;
-      return cleanEligibility(mode, after);
+      return cleanEligibility(mode, attrs);
     };
     CleanReason reason = CleanReason::eligible;
     if (cfg.forceFullClean || forceWholeBacking) reason = CleanReason::forced;
     else if (!producerComplete) reason = CleanReason::handoff;
-    if (reason == CleanReason::eligible) reason = verify();
-    else if (reportMap) verify();
-    if (reason == CleanReason::eligible && before && !before->allWriteCombined()) reason = CleanReason::attributes;
-    const CleanPages mappedAttributes = after;
+    if (reason == CleanReason::eligible) {
+      if (epoch.initialized) {
+        // Retained, wired slot pages and their pmap cache attributes stay pinned until eviction,
+        // rebind, or invalidation; skip the per-flip full-backing page walk on steady-state flips.
+        mode = hw.surfaceCacheMode(slot.cookie);
+        if (!mode) reason = CleanReason::unknownMode;
+        else if (mode != kSurfaceWriteCombined) reason = CleanReason::mode;
+      } else {
+        reason = verify();
+      }
+    } else if (reportMap) {
+      verify();
+    }
     const auto clean = [&](bool wholeBacking) {
       const uint64_t start = hw.nowUs();
       bool ok = true;
@@ -1829,10 +1831,9 @@ class Flipper {
     const auto result = epoch.prepare(reason, clean, verify, [&] { hw.barrier(); });
     if (result.reason != CleanReason::eligible) ++st.cleanReasons[unsigned(result.reason)];
     if (reportMap)
-      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u -> %u/%u/%u init %u reason %s",
+      hw.note("clean map %llu: span %u off %u row %u mode %#x WC/other/unknown %u/%u/%u init %u reason %s",
               static_cast<unsigned long long>(st.maps), unsigned(backingLen), unsigned(r.offset), unsigned(r.rowBytes), mode,
-              before->wc, before->other, before->unknown, mappedAttributes.wc, mappedAttributes.other, mappedAttributes.unknown,
-              result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
+              attrs.wc, attrs.other, attrs.unknown, result.action == CleanEpoch::Action::initialized, cleanReasonName(result.reason));
     return result.action;
   }
 
