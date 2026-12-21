@@ -17,9 +17,9 @@
    - `VIG0`/`VIG1` residual register state (`static=0xc0000101`, `src2=0`, `op=0x80000000`, `fetch=0x87`) differs from active UBWC4 frames (`static=0x40000000`, `op=0x80000001`, `fetch=0xc0087`) and must be cleanly scrubbed on disable/revert.
 2. **SM8635 DPU 10.x cursor / pipe register verification**:
    - [`DpuCursor.h`](../../drivers/soc/display/PianoDpu/DpuCursor.h#L10-L40) explicitly notes that DMA cursor programming values remain pending verification against the SM8635 DPU 10.x catalog / `msm_drm.ko`.
-3. **Fault / rearm state hygiene**:
-   - [`DpuFlip.h`](../../drivers/soc/display/PianoDpu/DpuFlip.h#L646) re-sets `cursorRearmPending=1` when `cursorLab=0`, causing repeated deferral logs.
-   - [`NativeGopDisplay.cpp`](../../drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp#L3056) treats `ubwc && kPianoDpuFlipOff` as a fatal DPU revert even when cursor-disable was the cause.
+3. **Fault / rearm state hygiene (already resolved in current code)**:
+   - `cursorRearmPending` handling in [`DpuFlip.h`](../../drivers/soc/display/PianoDpu/DpuFlip.h#L560-L572) now explicitly ignores rearm and does **not** write `cursorRearmPending` back to `1` when `!cfg.cursorLab`.
+   - `pianoDpuFlipIsFatalForUbwc` in [`PianoDpuFlipClient.h`](../../drivers/soc/display/PianoDpu/PianoDpuFlipClient.h#L168-L175) still treats `ubwc && result == kPianoDpuFlipOff` as fatal, but cursor-off no longer returns `kPianoDpuFlipOff` and leaves `State::ready` + UBWC intact (covered by [`muyu_dpu_host.cpp`](../../drivers/soc/display/PianoDpu/tests/muyu_dpu_host.cpp#L1076)).
 4. **Live-FDT / vendor catalog check for `activeMixers()`**:
    - DPU 10.x `CTL_LAYER*` staging assumptions in `DpuSlices.h` must be validated on real hardware before scaling to multi-layer ViG + DMA composition.
 
