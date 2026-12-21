@@ -130,6 +130,7 @@ def stage_bundle_overlay_dir(
     stage_dir: str = "System/Library/Extensions",
     air_cache_dir: Path | None = None,
     air_cache_pack: Path | None = None,
+    provenance_json: Path | None = None,
 ) -> tuple[str, int]:
     """Populate overlay_root with the bundle, optional air-cache.nmpack, and .publish marker.
 
@@ -160,6 +161,10 @@ def stage_bundle_overlay_dir(
             shader_count = verify_air_cache_pack(air_cache_pack)
             shutil.copy2(air_cache_pack, pack_dst)
         os.chmod(pack_dst, 0o644)
+        if provenance_json is not None:
+            prov_dst = res_dir / "air-cache.provenance.json"
+            shutil.copy2(provenance_json, prov_dst)
+            os.chmod(prov_dst, 0o644)
 
     marker = parent / PUBLISH_MARKER_NAME
     marker.write_bytes(b"")
@@ -243,6 +248,7 @@ def main() -> int:
     )
     ap.add_argument("--air-cache-dir", type=Path, default=None, help="Directory of *.nmir3 blobs to pack into air-cache.nmpack")
     ap.add_argument("--air-cache-pack", type=Path, default=None, help="Pre-packed NMAIRPK1 file to embed as air-cache.nmpack")
+    ap.add_argument("--provenance-json", type=Path, default=None, help="Optional provenance.json placed next to air-cache.nmpack")
     args = ap.parse_args()
 
     out_dir = args.out_dir.resolve()
@@ -254,6 +260,7 @@ def main() -> int:
         stage_dir=args.stage_dir,
         air_cache_dir=args.air_cache_dir,
         air_cache_pack=args.air_cache_pack,
+        provenance_json=args.provenance_json,
     )
 
     res = project_overlay.pack_project_dbdisk(

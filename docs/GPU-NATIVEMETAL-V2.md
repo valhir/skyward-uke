@@ -168,3 +168,11 @@ fastboot boot $BUILD_ROOT/native-metal-v2/boot-native-metal-v2-ram.img
    - 冻结里程碑提交：`d11d854`（Wave 47-B 实机基线 + Wave 47-C 审查清理 + KMD 测试闭环，38 补丁）
    - 切换前基线提交：`52c791f568fb4d88ed1684fb1730e9ad5a787efb` / `f5bdfdb6a5f41e12811e98b27f525256f7ec078a`
 3. **离线 Git Bundle 恢复**：从 `$BUILD_ROOT/backups/xiaomipad7pro-macos-pre-nativemetal-20261214.bundle` 克隆或解包恢复。
+
+## 7. 内置只读共享着色器缓存与后续 TODO
+
+- **当前方案（`0012` + `0013` + `tools/pack-air-cache-overlay.py`）**：
+  - 将设备上由 `WindowServer`、`replayd`、`Safari`、`WebKit.GPU` 在 `-nospill2` 下生成的 `.nmir3` 项打包进 `System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/Resources/air-cache.nmpack`（`NMAIRPK1` 只读共享 `mmap`）并附带 `air-cache.provenance.json`（记录来源镜像、bundle SHA、编译器版本号、条目数与 pack SHA）。
+  - 查找顺序（`0012`）：只读 `seedPack` → `sysCacheDir` → `seedDir` → 进程可写 `cacheDir`。
+  - **为何设备生成的缓存目前可接受**：`nm_air_cache_compute_key()`（`air_cache.cpp:580`）和 `decode_cache_blob()`（`air_cache.cpp:1037-1040`）同时对 `nm_air_compiler_revision()` 做哈希与精确字符串比对，版本号（如 `-nospill2`）一变旧缓存即自动失效，不会错用过期 IR3。
+- **长期 TODO（本轮不做）**：在主机侧直接从 seed 中的系统 `metallib` 离线编译生成 `air-cache.nmpack`（参考 `UniXNU-sheng` 的 `stage-priming-ios-cache.py` 与 `stage-quartzcore-ios-cached-image.py`），消除首次设备预热依赖。
