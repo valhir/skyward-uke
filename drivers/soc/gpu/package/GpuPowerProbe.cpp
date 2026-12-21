@@ -2401,6 +2401,7 @@ extern "C" void muyu_gpu_set_turbo_busy_pct(uint32_t pct) {
 }
 static volatile uint32_t gGpuFrameDcvsEnabled = 0u; // V1 gpu-frame-dcvs: default OFF via machdep.muyu_gpu_frame_dcvs
 static volatile uint64_t gGpuFrameDcvsHits = 0ull;
+static volatile uint32_t gGpuWiSeq = 0u; // single-writer seqlock (progressLoggerThread writes, gpuDcvsThread reads)
 static volatile uint64_t gGpuWiRemainingNs = 0ull;
 static volatile uint64_t gGpuWiWorkEstNs = 0ull;
 static volatile uint32_t gGpuWiValid = 0u;
@@ -2409,15 +2410,18 @@ extern "C" uint32_t muyu_gpu_frame_dcvs(void) {
 }
 extern "C" void muyu_gpu_set_frame_dcvs(uint32_t enabled) {
     __atomic_store_n(&gGpuFrameDcvsEnabled, enabled ? 1u : 0u, __ATOMIC_RELEASE);
-    if (!enabled) __atomic_store_n(&gGpuWiValid, 0u, __ATOMIC_RELEASE);
 }
 extern "C" uint64_t muyu_gpu_frame_dcvs_hits(void) {
     return __atomic_load_n(&gGpuFrameDcvsHits, __ATOMIC_RELAXED);
 }
 extern "C" void muyu_gpu_set_deadline_hint(uint64_t remNs, uint64_t workEstNs, uint32_t valid) {
-    __atomic_store_n(&gGpuWiRemainingNs, remNs, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGpuWiWorkEstNs, workEstNs, __ATOMIC_RELEASE);
-    __atomic_store_n(&gGpuWiValid, valid ? 1u : 0u, __ATOMIC_RELEASE);
+    const uint32_t seq = __atomic_load_n(&gGpuWiSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuWiSeq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&gGpuWiRemainingNs, remNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuWiWorkEstNs, workEstNs, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuWiValid, valid ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gGpuWiSeq, seq + 2u, __ATOMIC_RELEASE);
 }
 static volatile uint32_t gGpuCeilingSlots[muyu_gpu_dcvs::kCeilingSlotCount] = {};
 extern "C" void muyu_gpu_set_ceiling_slot(unsigned slot, unsigned maxLevel) {
@@ -2586,9 +2590,22 @@ void gpuDcvsThread(void *, wait_result_t) {
         bool hasDlHint = false;
         uint64_t wiRemNs = 0ull, wiWorkNs = 0ull;
         if (frameDcvsOn) {
-            if (__atomic_load_n(&gGpuWiValid, __ATOMIC_ACQUIRE) != 0u) {
-                wiRemNs = __atomic_load_n(&gGpuWiRemainingNs, __ATOMIC_ACQUIRE);
-                wiWorkNs = __atomic_load_n(&gGpuWiWorkEstNs, __ATOMIC_ACQUIRE);
+            uint64_t snapRem = 0ull, snapWork = 0ull;
+            uint32_t snapValid = 0u;
+            bool snapStable = false;
+            for (unsigned attempt = 0; attempt < 4u; ++attempt) {
+                const uint32_t s1 = __atomic_load_n(&gGpuWiSeq, __ATOMIC_ACQUIRE);
+                if (s1 & 1u) continue;
+                snapRem = __atomic_load_n(&gGpuWiRemainingNs, __ATOMIC_RELAXED);
+                snapWork = __atomic_load_n(&gGpuWiWorkEstNs, __ATOMIC_RELAXED);
+                snapValid = __atomic_load_n(&gGpuWiValid, __ATOMIC_RELAXED);
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                const uint32_t s2 = __atomic_load_n(&gGpuWiSeq, __ATOMIC_RELAXED);
+                if (s1 == s2) { snapStable = true; break; }
+            }
+            if (snapStable && snapValid != 0u) {
+                wiRemNs = snapRem;
+                wiWorkNs = snapWork;
                 hasDlHint = (wiWorkNs > 0ull);
             } else if (dlFence && dlAbs > 0ull) {
                 wiRemNs = (dlAbs > t) ? gpuMachNs(dlAbs - t) : 0ull;

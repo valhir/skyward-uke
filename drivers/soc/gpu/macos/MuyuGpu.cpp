@@ -369,7 +369,7 @@ bool MuyuGpu::start(IOService *provider)
                 return err;
             if (value < 0 || value > 1)
                 return EINVAL;
-            native_adreno_set_ring_budget(value != 0, st[1] ? st[1] : 1200u);
+            native_adreno_set_ring_budget(value != 0, st[1]);
             return 0;
         };
         gMuyuGpuRingBudgetOid.oid_fmt = "I";

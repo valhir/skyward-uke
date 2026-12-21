@@ -1872,17 +1872,20 @@ extern "C" void native_adreno_set_ring_budget(bool enabled,uint32_t min_slice_us
     if(min_slice_us>NativeAdrenoSubmit::PreemptMinSliceMaxUs)min_slice_us=NativeAdrenoSubmit::PreemptMinSliceMaxUs;
     __atomic_store_n(&gRingBudgetEnabled,enabled?1u:0u,__ATOMIC_RELEASE);
     __atomic_store_n(&gRingBudgetSliceUs,min_slice_us,__ATOMIC_RELEASE);
-    if(!g.published || !g.submit || !IOLockTryLock(g.lock))return;
-    g.submit->setRingBudget(enabled,min_slice_us);
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return;
+    IOLockLock(g.lock);
+    g.submit->setRingBudget(__atomic_load_n(&gRingBudgetEnabled,__ATOMIC_ACQUIRE)!=0u,
+                            __atomic_load_n(&gRingBudgetSliceUs,__ATOMIC_ACQUIRE));
     IOLockUnlock(g.lock);
 }
 extern "C" bool native_adreno_ring_budget_stats(uint32_t out[7])
 {
     if(!out)return false;
-    out[0]=__atomic_load_n(&gRingBudgetEnabled,__ATOMIC_RELAXED);
-    out[1]=__atomic_load_n(&gRingBudgetSliceUs,__ATOMIC_RELAXED);
+    out[0]=__atomic_load_n(&gRingBudgetEnabled,__ATOMIC_ACQUIRE);
+    out[1]=__atomic_load_n(&gRingBudgetSliceUs,__ATOMIC_ACQUIRE);
     out[2]=out[3]=out[4]=out[5]=out[6]=0u;
-    if(!g.published || !g.submit || !IOLockTryLock(g.lock))return false;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return false;
+    IOLockLock(g.lock);
     const auto st=g.submit->ringBudgetStats();
     IOLockUnlock(g.lock);
     out[0]=st.budget_enabled;out[1]=st.min_slice_us;
@@ -1895,19 +1898,21 @@ static volatile uint32_t gSubmitPackEnabled=0u;
 extern "C" void native_adreno_set_submit_pack(bool enabled)
 {
     __atomic_store_n(&gSubmitPackEnabled,enabled?1u:0u,__ATOMIC_RELEASE);
-    if(!g.published || !g.submit || !IOLockTryLock(g.lock))return;
-    g.submit->setSubmitPackEnabled(enabled);
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return;
+    IOLockLock(g.lock);
+    g.submit->setSubmitPackEnabled(__atomic_load_n(&gSubmitPackEnabled,__ATOMIC_ACQUIRE)!=0u);
     IOLockUnlock(g.lock);
 }
 extern "C" uint32_t native_adreno_submit_pack_enabled(void)
 {
-    return __atomic_load_n(&gSubmitPackEnabled,__ATOMIC_RELAXED);
+    return __atomic_load_n(&gSubmitPackEnabled,__ATOMIC_ACQUIRE);
 }
 extern "C" bool native_adreno_submit_pack_stats(uint32_t out[4])
 {
     if(!out)return false;
     out[0]=out[1]=out[2]=out[3]=0u;
-    if(!g.published || !g.submit || !IOLockTryLock(g.lock))return false;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !g.lock)return false;
+    IOLockLock(g.lock);
     const auto &st=g.submit->submitPackStats();
     out[0]=uint32_t(__atomic_load_n(&st.logicalSubmits,__ATOMIC_RELAXED));
     out[1]=uint32_t(__atomic_load_n(&st.physicalSubmits,__ATOMIC_RELAXED));
@@ -2110,6 +2115,10 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     g.service=service;__atomic_store_n(&g.published,true,__ATOMIC_RELEASE);
     native_adreno_fence_page_refresh();
     IOLockLock(g.lock);
+    /* Apply any pre-publish sysctl writes after publishing g.published (pairs with release stores in setters). */
+    g.submit->setRingBudget(__atomic_load_n(&gRingBudgetEnabled,__ATOMIC_ACQUIRE)!=0u,
+                            __atomic_load_n(&gRingBudgetSliceUs,__ATOMIC_ACQUIRE));
+    g.submit->setSubmitPackEnabled(__atomic_load_n(&gSubmitPackEnabled,__ATOMIC_ACQUIRE)!=0u);
     refreshStatusPageLocked();
     IOLockUnlock(g.lock);
     gpuTraceEvent(GpuTraceConfig,0,1,submit->tableMode(),submit->preemption(),input_bits,output_bits,submit->preemptionMode());

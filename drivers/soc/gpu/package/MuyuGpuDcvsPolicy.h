@@ -127,7 +127,7 @@ inline unsigned computeGpuFrameDeadlineLevel(uint64_t remainingNs, uint64_t pred
     const uint64_t clampedMhz = reqMhz >= uint64_t(kGpuMHz[top]) ? uint64_t(kGpuMHz[top]) : uint64_t(reqMhz);
     const unsigned needLvl = gpuLevelFor(clampedMhz, top);
     // Slack when required frequency is comfortably below the previous OPP step (<= 85% of current).
-    if (isSlackOut && curLevel > floor && predWorkNs * 100ull <= remainingNs * 85ull) {
+    if (isSlackOut && curLevel > floor && __uint128_t(predWorkNs) * 100u <= __uint128_t(remainingNs) * 85u) {
         *isSlackOut = true;
     }
     const unsigned target = (needLvl < floor) ? floor : needLvl;

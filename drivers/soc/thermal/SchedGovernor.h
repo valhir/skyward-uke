@@ -340,7 +340,8 @@ struct FrameRoleTracker {
       const uint64_t until = __atomic_load_n(&leaseUntilAbs[domain][r], __ATOMIC_ACQUIRE);
       if (!until) continue;
       if (now >= until) {
-        if (__atomic_compare_exchange_n(&leaseUntilAbs[domain][r], const_cast<uint64_t *>(&until), 0ull,
+        uint64_t expected = until;
+        if (__atomic_compare_exchange_n(&leaseUntilAbs[domain][r], &expected, 0ull,
                                         false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
           __atomic_fetch_add(&leaseExpires, 1ull, __ATOMIC_RELAXED);
         }
