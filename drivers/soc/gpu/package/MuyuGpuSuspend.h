@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure C++20 IOPM suspend/resume state machine and SM8635 (Adreno 735 / gen7_11_0)
+// GMU slumber + CX/GPUCC register sequence helpers for MuyuGpu.
+//
+// Clean-room implementation matching repo license. Zero hardware access here;
+// GpuPowerProbe.cpp supplies MMIO/timer/cold-restart callbacks and MuyuGpu.cpp
+// binds IOPM setPowerState() behind opt-in boot-arg `muyu-gpu-suspend=1` (default 0).
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#ifdef KERNEL
+#include <libkern/libkern.h>
+#else
+#include <stdio.h>
+#endif
+
+#include "GpuPowerBoard.h"
+#include "MuyuGpuIfpc.h"
+
+namespace muyu_gpu_suspend {
+
+// ---- Verified SM8635 Adreno 735 window & register constants ----
+// Sources: ShengGmuSource.h, GpuPowerBoard.h, GpuPowerProbe.cpp, MuyuGpuIfpc.h,
+//          NativeAdrenoA740HwInit.h.
+static constexpr uint64_t kGmuCoreBase = 0x03d68000ull;
+static constexpr uint32_t kGmuCoreDelta = 0x68000u;
+static constexpr uint32_t gmuRegByte(uint32_t dword) { return dword * 4u - kGmuCoreDelta; }
+
+// GMU core dword offsets (ShengGmuSource.h / GpuPowerProbe.cpp / MuyuGpuIfpc.h).
+static constexpr uint32_t kGmuRegCm3SysReset = 0x1f800u;
+static constexpr uint32_t kGmuRegPowerCounterEnable = 0x1f840u;  // GpuPowerProbe.cpp:2415
+static constexpr uint32_t kGmuRegKeepalive = muyu_gpu_ifpc::kGmuRegKeepalive;  // 0x1f8c3
+static constexpr uint32_t kGmuRegSptpracPwrClkStatus = 0x1f8d0u;  // GpuPowerProbe.cpp:339
+static constexpr uint32_t kGmuRegFalIntf = 0x1f8f0u;
+static constexpr uint32_t kGmuRegFalNextIntf = 0x1f8f1u;
+static constexpr uint32_t kGmuRegHfiCtrlStatus = 0x1f980u;
+static constexpr uint32_t kGmuRegGmu2HostClr = 0x1f991u;
+static constexpr uint32_t kGmuRegGmu2HostInfo = 0x1f992u;
+static constexpr uint32_t kGmuRegGmu2HostMask = 0x1f993u;
+static constexpr uint32_t kGmuRegHost2GmuSet = 0x1f994u;
+static constexpr uint32_t kGmuRegGeneral9 = 0x1f9ceu;
+static constexpr uint32_t kGmuRegAoBusyStatus = muyu_gpu_ifpc::kGmuRegAoBusyStatus;  // 0x23b03
+static constexpr uint32_t kGmuRegAoIrqClr = 0x23b04u;
+static constexpr uint32_t kGmuRegAoIrqStatus = 0x23b05u;
+static constexpr uint32_t kGmuRegAoIrqMask = 0x23b06u;
+static constexpr uint32_t kGmuRegAoAhbFenceCtrl = muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl;  // 0x23b10
+static constexpr uint32_t kGmuRegAhbFenceStatus = muyu_gpu_ifpc::kGmuRegAhbFenceStatus;  // 0x23b13
+static constexpr uint32_t kGmuRegAhbFenceStatusClr = muyu_gpu_ifpc::kGmuRegAhbFenceStatusClr;  // 0x23b14
+
+// GMU interrupt masks (active-high MASK: 1 = masked, 0 = enabled).
+static constexpr uint32_t kGmu2HostCm3FaultMask = (1u << 23);  // GpuPowerProbe.cpp:2852
+static constexpr uint32_t kGmuAoFatalMask = 0x29u;              // ShengGmuSource.h (bits 0,3,5)
+
+// OOB handshake bits in HOST2GMU_INTR_SET / GMU2HOST_INTR_INFO (GpuPowerProbe.cpp:395-406).
+static constexpr uint32_t kOobGpuSetReqBit = 30u;
+static constexpr uint32_t kOobGpuSetAckBit = 31u;
+static constexpr uint32_t kOobGpuSetClrBit = 31u;
+static constexpr uint32_t kOobPerfReqBit = 28u;
+static constexpr uint32_t kOobPerfAckBit = 30u;
+static constexpr uint32_t kOobPerfClrBit = 29u;
+
+// Verified HFI message ID used by GpuPowerProbe.cpp:2356,2866.
+static constexpr uint32_t kHfiMsgGxBwPerfVote = 30u;
+
+// Verified GPU (0x03d00000) dword offsets (NativeAdrenoA740HwInit.h / MuyuGpuIfpc.h).
+static constexpr uint32_t kGpuRegRbbmIntClearCmd = 0x00037u;
+static constexpr uint32_t kGpuRegRbbmInt0Mask = 0x00038u;
+static constexpr uint32_t kGpuRegRbbmInt0Status = 0x00201u;
+static constexpr uint32_t kGpuRegRbbmStatus = 0x00210u;
+static constexpr uint32_t kGpuRegCpSqeCntl = 0x00808u;
+static constexpr uint32_t kGpuRegGbifHalt = 0x03c45u;
+static constexpr uint32_t kGpuRbbmInt0MaskDefault = muyu_gpu_ifpc::kRbbmInt0MaskDefault;  // 0x33d283c2
+
+// Verified RSCC (0x03d50000) dword offsets (ShengGmuSource.h).
+static constexpr uint32_t kRsccRegStatus0Drv0 = 0x4u;       // byte 0x10
+static constexpr uint32_t kRsccRegOverrideStart = 0x100u;   // byte 0x400
+static constexpr uint32_t kRsccRegSeqBusyDrv0 = 0x101u;     // byte 0x404
+
+// Verified CX_MISC (0x03d9e000) dword offsets (ShengGmuSource.h).
+static constexpr uint32_t kCxMiscRegTcmRetCntl = 0x39u;     // byte 0xe4
+
+// ---- CX_MISC interrupt mask registers (confirmed vs erhai-full 4bbec15c A830Regs.h:603-604) ----
+// Byte offsets relative to 0x03d9e000: INT_CLEAR_CMD = 0xc4 (dword 0x31),
+// INT_0_MASK = 0xcc (dword 0x33). CX_MISC_INT_0_MASK is an active-high ENABLE register
+// (1 = enabled, 0 = masked!), unlike GMU2HOST_INTR_MASK / AO_HOST_INTERRUPT_MASK
+// (1 = masked, 0 = enabled). Writing 0xffffffff here unmasks all 32 CX_MISC lines.
+// Gated behind opt-in boot-arg `muyu-gpu-suspend-cxmisc=1` (default 0) for staged
+// SM8635 silicon validation.
+static constexpr uint32_t kCxMiscIntClearCmdByte = 0xc4u;   // dword 0x31 (4bbec15c)
+static constexpr uint32_t kCxMiscInt0MaskByte = 0xccu;      // dword 0x33 (4bbec15c)
+static constexpr uint32_t kCxMiscIntGpuCcIrq = (1u << 31);  // bit 31 GPU_CC IRQ (4bbec15c)
+
+// UNVERIFIED SM8635: HFI_H2F_MSG_PREPARE_SLUMBER (33, A6XX/A7XX a6xx_hfi.h).
+static constexpr uint32_t kHfiMsgPrepareSlumber = 33u;
+
+// UNVERIFIED SM8635: GBIF_HALT_ACK (0x03c46, A6XX/A7XX right after verified 0x03c45).
+static constexpr uint32_t kGpuRegGbifHaltAck = 0x03c46u;
+
+// UNVERIFIED SM8635: RSCC_RSC_STATUS0_DRV0 sleep bit (bit 16).
+static constexpr uint32_t kRsccStatusSleepBit = (1u << 16);
+
+// GPUCC RCG parking helper constants (GpuPowerBoard.h offsets, verified SM8635).
+// Matches clk_rcg2_shared_disable mechanism: clear SRC_SEL/HID_DIV/MODE to park on XO
+// and latch via CMD_UPDATE, without writing back a PLL rate unlatched.
+static constexpr uint32_t kRcgXoClearMask = GPB_RCG_CFG_CLEAR;
+
+// ---- State Machine Types ----
+enum class Phase : uint8_t {
+    Active = 0,
+    Suspending = 1,
+    Suspended = 2,
+    Resuming = 3,
+    Failed = 4,
+};
+
+enum class ErrorCode : int32_t {
+    Ok = 0,
+    Disabled = 1,
+    NotReady = 2,
+    AlreadyState = 3,
+    DrainTimeout = 4,
+    Poisoned = 5,
+    Busy = 6,
+    TimerTimeout = 7,
+    OobFailed = 8,
+    HfiFailed = 9,
+    RsccFailed = 10,
+    GbifFailed = 11,
+    ClockGateFailed = 12,
+    CxPowerFailed = 13,
+    WakeFailed = 14,
+    ColdRestartFailed = 15,
+    IoError = 16,
+};
+
+struct Config {
+    bool enabled = false;               // Opt-in boot-arg `muyu-gpu-suspend=1` (default 0)
+    bool cxMiscIntMaskEnabled = false;  // Opt-in boot-arg `muyu-gpu-suspend-cxmisc=1` (default 0)
+    bool hasHfiSlumber = true;          // Send HFI PREPARE_SLUMBER (33) if callback provided
+    bool hasRsccSleep = false;          // Off by default until SM8635 RSCC sleep sequence is silicon-verified
+    bool hasGbifHaltAck = false;        // Off by default until SM8635 GBIF_HALT_ACK (0x3c46) is verified
+    bool collapseCxGdsc = true;         // Collapse verified GPB_CC_CX_GDSCR (0x908c) on suspend
+    uint32_t drainTimeoutUs = 250000u;
+    uint32_t timerWaitTimeoutUs = 200000u;
+    uint32_t gmuWakeTimeoutUs = 100000u;
+};
+
+struct Stats {
+    uint32_t enabled = 0;
+    uint32_t state = 0;          // Phase
+    uint32_t suspends = 0;
+    uint32_t resumes = 0;
+    uint32_t failures = 0;
+    uint32_t drain_aborts = 0;
+    uint32_t cold_restarts = 0;
+    uint32_t cx_collapsed = 0;
+    uint32_t cx_mask_saved = 0;
+    int32_t last_err = 0;        // ErrorCode
+    uint32_t last_ms = 0;
+};
+
+// Window IDs passed to Ops::readReg / writeReg (abstracted for host testing).
+enum RegWin : uint8_t {
+    WinGmu = 0,
+    WinRscc = 1,
+    WinGpu = 2,
+    WinCxMisc = 3,
+};
+
+struct Ops {
+    uint64_t (*nowUs)(void *ctx);
+    bool (*isReady)(void *ctx);
+    bool (*isPoisoned)(void *ctx);
+    void (*pauseSubmits)(void *ctx, bool paused);
+    // Returns 0 on drained, -1 on poisoned, -2 on timeout.
+    int (*drainSubmits)(void *ctx, uint32_t timeoutUs);
+    // Stops DCVS, mailbox, and hangcheck timers and waits for active ticks.
+    bool (*stopTimers)(void *ctx, uint32_t timeoutUs);
+    void (*startTimers)(void *ctx);
+    // Enables/disables GPU SPI delivery (GIC/handler gate).
+    void (*setIrqEnabled)(void *ctx, bool enabled);
+    // Releases OOB_PERF / OOB_GPU_SET votes (suspend) or re-acquires as needed on rollback.
+    void (*releaseOobVotes)(void *ctx);
+    void (*restoreOobVotes)(void *ctx);
+    // Optional GX power check so rollback never touches WinGpu registers when GX is off.
+    bool (*isGxOn)(void *ctx);
+    // Optional MMIO accessors (WinGmu/WinRscc/WinGpu/WinCxMisc byte offsets).
+    int (*readReg)(void *ctx, RegWin win, uint32_t byteOff, uint32_t *out);
+    int (*writeReg)(void *ctx, RegWin win, uint32_t byteOff, uint32_t val);
+    void (*barrier)(void *ctx);
+    // Optional GMU/RSCC/GBIF slumber steps.
+    // hfiPrepareSlumber: 0 success, -1 error/poisoned (wake/cold-restart needed), -2 refused before publish (HFI clean).
+    int (*hfiPrepareSlumber)(void *ctx);
+    int (*rsccSleep)(void *ctx);
+    int (*gbifHalt)(void *ctx);
+    // Parks GPUCC GMU/Hub RCGs on XO (keeping AON branches on) and collapses CX GDSC.
+    // `*cxCollapsedOut` is set true only if GPB_CC_CX_GDS_HW_CTRL confirms PWR_ON=0.
+    int (*gateClocksAndCollapseCx)(void *ctx, bool *cxCollapsedOut);
+    // Exact reverse: restores CX GDSC, GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, GPUCC branches.
+    int (*restoreCxAndClocks)(void *ctx);
+    // Attempts warm slumber wake; non-zero triggers coldRestart fallback.
+    int (*wakeGmu)(void *ctx, uint32_t timeoutUs);
+    // Clean cold-restart fallback when slumber wake fails/times out.
+    int (*coldRestart)(void *ctx);
+};
+
+// Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
+// matching Linux clk_rcg2_shared_disable (latch UPDATE, never write PLL rate back unlatched).
+inline int parkRcgOnXo(const gpb_io *io, uint32_t rcgr, unsigned *pollsOut = nullptr) {
+    if (!io || !io->read32 || !io->write32) return -1;
+    uint32_t cfg = 0, cmd = 0;
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, &cfg)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr + 4u, cfg & ~kRcgXoClearMask)) return -1;
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, rcgr, cmd | GPB_RCG_UPDATE)) return -1;
+    for (unsigned i = 0; i < 500u; ++i) {
+        if (pollsOut) ++(*pollsOut);
+        if (io->read32(io->cookie, GPB_WIN_GPUCC, rcgr, &cmd)) return -1;
+        if (!(cmd & GPB_RCG_UPDATE)) return 0;
+        if (io->delay_us) io->delay_us(io->cookie, 1u);
+    }
+    return 1;  // timeout
+}
+
+// Pure helper: request CX GDSC collapse via SW_COLLAPSE bit and poll HW_CTRL PWR_ON.
+// Returns 0 even if another voter keeps CX powered (sets *collapsedOut = false); -1 on IO error.
+inline int collapseCxGdsc(const gpb_io *io, bool *collapsedOut) {
+    if (collapsedOut) *collapsedOut = false;
+    if (!io || !io->read32 || !io->write32) return -1;
+    uint32_t gdscr = 0;
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &gdscr)) return -1;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, gdscr | GPB_GDSC_SW_COLLAPSE)) return -1;
+    uint32_t hw = 0;
+    for (unsigned waited = 0;; waited += 10u) {
+        if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &hw)) return -1;
+        if (!gpb_gdsc_on(hw)) {
+            if (collapsedOut) *collapsedOut = true;
+            return 0;
+        }
+        if (waited >= GPB_GDSC_POLL_US) return 0;  // another voter kept CX on
+        if (io->delay_us) io->delay_us(io->cookie, 10u);
+    }
+}
+
+// Pure helper: restore CX GDSC matching GpuPowerBoard.h mode 3 (clear SW_COLLAPSE, poll HW_CTRL,
+// force RETAIN_MEM/PERIPH then RETAIN_FF 1 us apart).
+inline int restoreCxGdsc(const gpb_io *io) {
+    if (!io || !io->read32 || !io->write32) return -1;
+    uint32_t gdscr = 0;
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &gdscr)) return -1;
+    if (gpb_gdsc_on(gdscr)) return 0;  // still powered (another voter kept it up)
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, gdscr & ~GPB_GDSC_SW_COLLAPSE)) return -1;
+    if (io->delay_us) io->delay_us(io->cookie, 1u);
+    uint32_t hw = 0;
+    for (unsigned waited = 0;; waited += 10u) {
+        if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDS_HW_CTRL, &hw)) return -1;
+        if (gpb_gdsc_on(hw)) break;
+        if (waited >= GPB_GDSC_POLL_US) return 1;  // timeout
+        if (io->delay_us) io->delay_us(io->cookie, 10u);
+    }
+    if (io->read32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &gdscr)) return -1;
+    const uint32_t retain = gdscr | GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH;
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, retain)) return -1;
+    if (io->delay_us) io->delay_us(io->cookie, 1u);
+    if (io->write32(io->cookie, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, retain | GPB_GDSC_RETAIN_FF)) return -1;
+    if (io->delay_us) io->delay_us(io->cookie, 1u);
+    return 0;
+}
+
+class Machine {
+public:
+    void configure(const Config &cfg) {
+        cfg_ = cfg;
+        stats_.enabled = cfg.enabled ? 1u : 0u;
+        stats_.state = static_cast<uint32_t>(phase_);
+    }
+
+    const Config &config() const { return cfg_; }
+    Phase phase() const { return phase_; }
+    const Stats &stats() const { return stats_; }
+    uint32_t savedCxMiscMask() const { return savedCxMiscMask_; }
+    uint32_t savedRbbmMask() const { return savedRbbmMask_; }
+
+    ErrorCode suspend(const Ops &ops, void *ctx, bool *cxCollapsedOut = nullptr) {
+        if (cxCollapsedOut) *cxCollapsedOut = false;
+        if (!cfg_.enabled) {
+            stats_.last_err = static_cast<int32_t>(ErrorCode::Disabled);
+            return ErrorCode::Disabled;
+        }
+        if (phase_ == Phase::Suspended) {
+            return ErrorCode::Ok;  // Idempotent no-op
+        }
+        if (phase_ != Phase::Active) {
+            return failKeepOn(ErrorCode::Busy);
+        }
+        if (ops.isReady && !ops.isReady(ctx)) {
+            stats_.last_err = static_cast<int32_t>(ErrorCode::NotReady);
+            return ErrorCode::NotReady;
+        }
+        if (ops.isPoisoned && ops.isPoisoned(ctx)) {
+            return failKeepOn(ErrorCode::Poisoned);
+        }
+
+        const uint64_t t0 = ops.nowUs ? ops.nowUs(ctx) : 0ull;
+        setPhase(Phase::Suspending);
+
+        // 1. Block new submissions and drain in-flight submits/fences (bounded).
+        if (ops.pauseSubmits) ops.pauseSubmits(ctx, true);
+        if (ops.drainSubmits) {
+            const int drc = ops.drainSubmits(ctx, cfg_.drainTimeoutUs);
+            if (drc != 0) {
+                ++stats_.drain_aborts;
+                if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+                return failKeepOn(drc == -1 ? ErrorCode::Poisoned : ErrorCode::DrainTimeout, t0, ops, ctx);
+            }
+        }
+
+        // 2. Stop DCVS / mailbox / hangcheck timers and wait for active ticks.
+        if (ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
+            if (ops.startTimers) ops.startTimers(ctx);
+            if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+            return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
+        }
+
+        // 3. Save, mask, and clear GPU RBBM IRQ, then gate IRQ delivery.
+        savedRbbmMask_ = kGpuRbbmInt0MaskDefault;
+        if (ops.readReg && ops.writeReg) {
+            uint32_t curRbbm = 0;
+            if (ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &curRbbm) == 0 && curRbbm != 0u)
+                savedRbbmMask_ = curRbbm;
+            (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, 0u);
+            (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmIntClearCmd * 4u, 0xffffffffu);
+            (void)ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &curRbbm);  // flush posted write
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
+
+        // 4. Stop GMU busy counter and release OOB holds.
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 0u);
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.releaseOobVotes) ops.releaseOobVotes(ctx);
+
+        // 5. Optional HFI PREPARE_SLUMBER (guarded), RSCC sleep (guarded), GBIF halt (guarded).
+        bool hfiSlumberSucceeded = false;
+        if (cfg_.hasHfiSlumber && ops.hfiPrepareSlumber) {
+            const int hrc = ops.hfiPrepareSlumber(ctx);
+            if (hrc != 0) {
+                const bool needWakeOrCold = (hrc != -2);
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, needWakeOrCold))
+                    return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                return failKeepOn(ErrorCode::HfiFailed, t0, ops, ctx);
+            }
+            hfiSlumberSucceeded = true;
+        }
+        if (cfg_.hasRsccSleep && ops.rsccSleep) {
+            if (ops.rsccSleep(ctx) != 0) {
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded))
+                    return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                return failKeepOn(ErrorCode::RsccFailed, t0, ops, ctx);
+            }
+        }
+        if (cfg_.hasGbifHaltAck && ops.gbifHalt) {
+            if (ops.gbifHalt(ctx) != 0) {
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded))
+                    return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                return failKeepOn(ErrorCode::GbifFailed, t0, ops, ctx);
+            }
+        }
+
+        // 6. Mask & clear GMU2HOST / AO IRQs (1 = masked) and CX_MISC_INT_0_MASK (0 = masked!).
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostMask), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqMask), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostClr), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqClr), 0xffffffffu);
+        }
+        if (cfg_.cxMiscIntMaskEnabled && ops.readReg && ops.writeReg) {
+            uint32_t origMask = 0u;
+            if (ops.readReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, &origMask) == 0) {
+                savedCxMiscMask_ = origMask;
+                stats_.cx_mask_saved = origMask;
+            }
+            // Active-high ENABLE mask: 0 disables all 32 CX_MISC lines (erhai 4bbec15c mechanism).
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, 0u);
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscIntClearCmdByte, 0xffffffffu);
+            uint32_t flush = 0u;
+            (void)ops.readReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, &flush);
+        }
+        if (ops.barrier) ops.barrier(ctx);
+
+        // 7. Park GPUCC RCGs on XO (keeping AON branches on) and request CX GDSC collapse.
+        bool cxCollapsed = false;
+        if (ops.gateClocksAndCollapseCx) {
+            if (ops.gateClocksAndCollapseCx(ctx, &cxCollapsed) != 0) {
+                // Partial RCG park or GDSC collapse may have run; always restore clocks,
+                // wake/cold-restart GMU, and restore CX_MISC/GMU IRQ masks before unmasking IRQs.
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/true,
+                                          /*needGmuWake=*/true, /*needCxMiscRestore=*/true))
+                    return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                return failKeepOn(ErrorCode::ClockGateFailed, t0, ops, ctx);
+            }
+        }
+        if (cxCollapsed) ++stats_.cx_collapsed;
+        if (cxCollapsedOut) *cxCollapsedOut = cxCollapsed;
+
+        ++stats_.suspends;
+        stats_.last_err = static_cast<int32_t>(ErrorCode::Ok);
+        recordDuration(t0, ops, ctx);
+        setPhase(Phase::Suspended);
+        return ErrorCode::Ok;
+    }
+
+    ErrorCode resume(const Ops &ops, void *ctx, bool *coldRestartedOut = nullptr) {
+        if (coldRestartedOut) *coldRestartedOut = false;
+        if (!cfg_.enabled) {
+            stats_.last_err = static_cast<int32_t>(ErrorCode::Disabled);
+            return ErrorCode::Disabled;
+        }
+        if (phase_ == Phase::Active) {
+            return ErrorCode::Ok;  // Idempotent no-op
+        }
+        if (phase_ != Phase::Suspended) {
+            stats_.last_err = static_cast<int32_t>(ErrorCode::Busy);
+            return ErrorCode::Busy;
+        }
+
+        const uint64_t t0 = ops.nowUs ? ops.nowUs(ctx) : 0ull;
+        setPhase(Phase::Resuming);
+
+        // 1. Restore CX GDSC, GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and GPUCC branches.
+        if (ops.restoreCxAndClocks && ops.restoreCxAndClocks(ctx) != 0) {
+            ++stats_.failures;
+            stats_.last_err = static_cast<int32_t>(ErrorCode::CxPowerFailed);
+            recordDuration(t0, ops, ctx);
+            setPhase(Phase::Failed);
+            return ErrorCode::CxPowerFailed;
+        }
+
+        // 2. Wake GMU from slumber; on failure/timeout perform clean cold-restart fallback.
+        bool didColdRestart = false;
+        int wakeRc = 0;
+        if (ops.wakeGmu) {
+            wakeRc = ops.wakeGmu(ctx, cfg_.gmuWakeTimeoutUs);
+        }
+        if (wakeRc != 0) {
+            ++stats_.cold_restarts;
+            didColdRestart = true;
+            if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
+                ++stats_.failures;
+                stats_.last_err = static_cast<int32_t>(ErrorCode::ColdRestartFailed);
+                recordDuration(t0, ops, ctx);
+                setPhase(Phase::Failed);
+                return ErrorCode::ColdRestartFailed;
+            }
+        }
+        if (coldRestartedOut) *coldRestartedOut = didColdRestart;
+
+        // 3. Restore CX_MISC_INT_0_MASK (saved value or bit 31) and GMU IRQ masks with readback flush.
+        restoreCxMiscAndGmuIrqs(ops, ctx);
+
+        // 4. Re-arm GMU busy counter, restore RBBM_INT_0_MASK, clear pending IRQs, re-enable SPI delivery.
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 1u);
+            (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmIntClearCmd * 4u, 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u,
+                               savedRbbmMask_ ? savedRbbmMask_ : kGpuRbbmInt0MaskDefault);
+            uint32_t flush = 0u;
+            if (ops.readReg) (void)ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &flush);
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
+
+        // 5. Resume DCVS / mailbox / hangcheck timers and re-open submissions.
+        if (ops.startTimers) ops.startTimers(ctx);
+        if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+
+        ++stats_.resumes;
+        stats_.last_err = static_cast<int32_t>(ErrorCode::Ok);
+        recordDuration(t0, ops, ctx);
+        setPhase(Phase::Active);
+        return ErrorCode::Ok;
+    }
+
+    // Single-line concise telemetry (< 220 B) for IOLog.
+    static int formatSuspendLine(char *buf, size_t size, ErrorCode rc, Phase before, Phase after,
+                                 uint32_t ms, const char *drainLabel, bool cxCollapsed,
+                                 uint32_t maskBefore, bool cxMiscUnverified) {
+        return snprintf(buf, size,
+                        "MuyuGpu: pm kOff ok=%u st=%u->%u ms=%u drain=%s cx=%s mask=%#x->0 err=%d%s\n",
+                        rc == ErrorCode::Ok ? 1u : 0u,
+                        static_cast<unsigned>(before), static_cast<unsigned>(after),
+                        ms, drainLabel ? drainLabel : "ok",
+                        cxCollapsed ? "col" : "on",
+                        maskBefore, static_cast<int>(rc),
+                        cxMiscUnverified ? " cxmisc=unver" : "");
+    }
+
+    static int formatResumeLine(char *buf, size_t size, ErrorCode rc, Phase before, Phase after,
+                                uint32_t ms, bool coldRestarted, uint32_t maskAfter) {
+        return snprintf(buf, size,
+                        "MuyuGpu: pm kOn ok=%u st=%u->%u ms=%u wake=%s mask=0->%#x err=%d\n",
+                        rc == ErrorCode::Ok ? 1u : 0u,
+                        static_cast<unsigned>(before), static_cast<unsigned>(after),
+                        ms, coldRestarted ? "cold" : "slumber",
+                        maskAfter, static_cast<int>(rc));
+    }
+
+    static int formatStatsLine(char *buf, size_t size, const Stats &s) {
+        return snprintf(buf, size,
+                        "en=%u st=%u sus=%u res=%u fail=%u abort=%u cold=%u cxcol=%u mask=%#x err=%d ms=%u",
+                        s.enabled, s.state, s.suspends, s.resumes, s.failures, s.drain_aborts,
+                        s.cold_restarts, s.cx_collapsed, s.cx_mask_saved, s.last_err, s.last_ms);
+    }
+
+    uint32_t restoredCxMiscMaskValue() const {
+        return savedCxMiscMask_ ? savedCxMiscMask_ : kCxMiscIntGpuCcIrq;
+    }
+
+private:
+    void setPhase(Phase p) {
+        phase_ = p;
+        stats_.state = static_cast<uint32_t>(p);
+    }
+
+    void recordDuration(uint64_t t0, const Ops &ops, void *ctx) {
+        if (!ops.nowUs) return;
+        const uint64_t t1 = ops.nowUs(ctx);
+        stats_.last_ms = (t1 >= t0) ? static_cast<uint32_t>((t1 - t0) / 1000ull) : 0u;
+    }
+
+    ErrorCode failKeepOn(ErrorCode err, uint64_t t0 = 0ull, const Ops &ops = {}, void *ctx = nullptr) {
+        ++stats_.failures;
+        stats_.last_err = static_cast<int32_t>(err);
+        if (t0 && ops.nowUs) recordDuration(t0, ops, ctx);
+        setPhase(Phase::Active);
+        return err;
+    }
+
+    ErrorCode failHard(ErrorCode err, uint64_t t0, const Ops &ops, void *ctx) {
+        ++stats_.failures;
+        stats_.last_err = static_cast<int32_t>(err);
+        if (t0 && ops.nowUs) recordDuration(t0, ops, ctx);
+        setPhase(Phase::Failed);
+        return err;
+    }
+
+    void restoreCxMiscAndGmuIrqs(const Ops &ops, void *ctx) {
+        if (cfg_.cxMiscIntMaskEnabled && ops.writeReg) {
+            const uint32_t target = restoredCxMiscMaskValue();
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscIntClearCmdByte, 0xffffffffu);
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, target);
+            if (ops.readReg) {
+                uint32_t flush = 0u;
+                (void)ops.readReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, &flush);
+            }
+        }
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostClr), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostMask), ~kGmu2HostCm3FaultMask);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqClr), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqMask), ~kGmuAoFatalMask);
+            if (ops.barrier) ops.barrier(ctx);
+        }
+    }
+
+    // Returns true iff hardware was cleanly returned to Active-safe state so timers and
+    // submissions may safely resume. Returns false if clock restore or GMU wake/cold-restart
+    // failed (caller must transition to Phase::Failed and leave submits paused).
+    bool rollbackBeforeCxGate(const Ops &ops, void *ctx, bool needClockRestore, bool needGmuWake,
+                              bool needCxMiscRestore = false) {
+        if (needClockRestore && ops.restoreCxAndClocks) {
+            if (ops.restoreCxAndClocks(ctx) != 0) return false;
+        }
+        if (needGmuWake) {
+            int wakeRc = ops.wakeGmu ? ops.wakeGmu(ctx, cfg_.gmuWakeTimeoutUs) : 0;
+            if (wakeRc != 0) {
+                ++stats_.cold_restarts;
+                if (!ops.coldRestart || ops.coldRestart(ctx) != 0) return false;
+            }
+        }
+        if (needCxMiscRestore) restoreCxMiscAndGmuIrqs(ops, ctx);
+        if (ops.restoreOobVotes) ops.restoreOobVotes(ctx);
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 1u);
+            if (!ops.isGxOn || ops.isGxOn(ctx)) {
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmIntClearCmd * 4u, 0xffffffffu);
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u,
+                                   savedRbbmMask_ ? savedRbbmMask_ : kGpuRbbmInt0MaskDefault);
+                if (ops.readReg) {
+                    uint32_t flush = 0u;
+                    (void)ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &flush);
+                }
+            } else {
+                // GX is unexpectedly off after rollback; never touch WinGpu MMIO (SError risk).
+                return false;
+            }
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
+        if (ops.startTimers) ops.startTimers(ctx);
+        if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+        return true;
+    }
+
+    Config cfg_{};
+    Phase phase_ = Phase::Active;
+    Stats stats_{};
+    uint32_t savedCxMiscMask_ = 0u;
+    uint32_t savedRbbmMask_ = kGpuRbbmInt0MaskDefault;
+};
+
+}  // namespace muyu_gpu_suspend

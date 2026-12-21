@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "BootLatencyTrace.h"
+#include "MuyuGpuSuspend.h"
 // Default-off, staged read-only observation of the Adreno power and clock state. `sheng-gpu-power=<n>`:
 //   1  read GCC GPU branches, GPUCC gdscr/branches, GPU SMMU global space 0 and RBBM_STATUS, each only when the previous stage
 //      showed its prerequisite on (GpuPowerBoard.h); no register is written
@@ -1925,6 +1926,7 @@ void probeSm8635LlccReadonly() {
 
 // hw_init (a6xx_gpu.c), A740 branches only, up to CP_SQE_INSTR_BASE; OOB GPU_SET is already held (mode 8). The restart after a hang runs
 // it again, as a6xx_recover's msm_gpu_hw_init does.
+volatile uint32_t gPmKeepIrqMasked = 0;
 void gpuHwInit() {
     __atomic_store_n(&gSm8635ScacheApplied, 0u, __ATOMIC_RELEASE);
     NativeAdrenoTimer::setGmuBaseDelta(0x68000);
@@ -1990,7 +1992,8 @@ void gpuHwInit() {
     gpuWr(A740_RBBM_NC_MODE_CNTL, 1);
     // A7XX_INT_MASK: bits 1,6,7,8,9,15,17,20,22,23,24,25,28,29. Release gGpuIrqResetting right before unmasking so
     // CP_ME_INIT's fence interrupt is serviced normally immediately after gpuHwInit().
-    __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gPmKeepIrqMasked, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
     gpuWr(A740_RBBM_INT_0_MASK, 0x33d283c2);
     gpuWr64(A740_CP_SQE_INSTR_BASE, gGpuBuffers[0].iova);
 }
@@ -2013,6 +2016,11 @@ volatile uint32_t gDcvsAtTop;
 uint32_t gDeadlineFence;
 uint64_t gDeadlineAbs;
 volatile uint32_t gDeadlineEventCount = 0;
+volatile uint32_t gDcvsPaused = 0;
+volatile uint32_t gDcvsInTick = 0;
+volatile uint32_t gHeartbeatPaused = 0;
+volatile uint32_t gHeartbeatInTick = 0;
+volatile uint32_t gGpuStartComplete = 0;
 struct GpuAuxReadGuard {
     bool active = false;
     GpuAuxReadGuard() {
@@ -2094,7 +2102,10 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     auto fail = [&](uint32_t step, IOReturn status) {r[1] = step; r[2] = uint32_t(status); return status ? status : kIOReturnIOError;};
     if (!ring) return fail(1, kIOReturnBadArgument);
     struct IrqResetGuard {
-        ~IrqResetGuard() { __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE); }
+        ~IrqResetGuard() {
+            if (!__atomic_load_n(&gPmKeepIrqMasked, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
+        }
     } irqResetGuard;
     if (gxOn()) {
         // Mask and clear GPU interrupts FIRST so the level-triggered SPI 332 line drops before gating gpuIrq(),
@@ -2280,6 +2291,7 @@ void gpuStart() {
         }
         if (dcvsWanted) startGpuDcvs();
         else __atomic_store_n(&gFixedPerformance, native_gpu_perf_vote[0], __ATOMIC_RELEASE);
+        __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
     }
 }
 // GPU frequency governor (`sheng-gpu-dcvs=1`, after the Metal service is published): the GMU's XO power counter 0 counts 19.2 MHz
@@ -2547,6 +2559,22 @@ void gpuDcvsThread(void *, wait_result_t) {
         } else {
             IOSleep(16);
         }
+        if (__atomic_load_n(&gDcvsPaused, __ATOMIC_ACQUIRE)) { needResync = true; continue; }
+        struct DcvsTickGuard {
+            bool active = false;
+            DcvsTickGuard() {
+                __atomic_fetch_add(&gDcvsInTick, 1u, __ATOMIC_ACQ_REL);
+                if (__atomic_load_n(&gDcvsPaused, __ATOMIC_ACQUIRE)) {
+                    __atomic_fetch_sub(&gDcvsInTick, 1u, __ATOMIC_RELEASE);
+                    return;
+                }
+                active = true;
+            }
+            ~DcvsTickGuard() {
+                if (active) __atomic_fetch_sub(&gDcvsInTick, 1u, __ATOMIC_RELEASE);
+            }
+        } dcvsTickGuard;
+        if (!dcvsTickGuard.active) { needResync = true; continue; }
         GpuAuxReadGuard aux;
         if (!aux.active) { needResync = true; continue; }
         const uint32_t curEpoch = __atomic_load_n(&gGpuRestartEpoch, __ATOMIC_ACQUIRE);
@@ -2768,6 +2796,22 @@ void heartbeat() {
     uint32_t prevRptr = 0;
     char row[64];
     for (unsigned t = 0;; t += 2) {
+        if (__atomic_load_n(&gHeartbeatPaused, __ATOMIC_ACQUIRE)) { prevActive = false; IOSleep(200); continue; }
+        struct HbTickGuard {
+            bool active = false;
+            HbTickGuard() {
+                __atomic_fetch_add(&gHeartbeatInTick, 1u, __ATOMIC_ACQ_REL);
+                if (__atomic_load_n(&gHeartbeatPaused, __ATOMIC_ACQUIRE)) {
+                    __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
+                    return;
+                }
+                active = true;
+            }
+            ~HbTickGuard() {
+                if (active) __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
+            }
+        } hbTickGuard;
+        if (!hbTickGuard.active) { prevActive = false; IOSleep(200); continue; }
         uint32_t info = 0;
         {
             GpuAuxReadGuard aux;
@@ -3185,6 +3229,390 @@ extern "C" void native_gpu_note_fence_deadline(uint32_t fence, uint64_t deadline
 
 extern "C" void muyu_gpu_llcc_probe_readonly(void) {
     probeSm8635LlccReadonly();
+}
+
+// ---- Opt-in IOPM suspend/resume (`muyu-gpu-suspend=1`, default 0) ----
+extern "C" void native_adreno_suspend_set_paused(bool paused) __attribute__((weak));
+extern "C" void native_adreno_suspend_set_timers_paused(bool paused) __attribute__((weak));
+extern "C" bool native_adreno_suspend_wait_timers_idle(uint32_t timeoutUs) __attribute__((weak));
+extern "C" int native_adreno_suspend_drain(uint32_t timeoutUs, bool *poisonedOut) __attribute__((weak));
+extern "C" bool native_adreno_suspend_is_poisoned(void) __attribute__((weak));
+
+namespace {
+
+muyu_gpu_suspend::Machine gPmMachine;
+IOLock *gPmLock = nullptr;
+bool gPmEnabled = false;
+bool gPmCxCollapsed = false;
+const char *gPmDrainLabel = "ok";
+
+uint64_t pmNowUs(void *) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000ull;
+}
+
+bool pmIsReady(void *) {
+    return gColdDevice.io.cookie != nullptr &&
+           gColdMaps[0] && gColdMaps[1] && gColdMaps[3] && gColdMaps[4] &&
+           gMaps[0] && gMaps[1] && gMaps[2] &&
+           __atomic_load_n(&gGpuStartComplete, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool pmIsPoisoned(void *) {
+    return native_adreno_suspend_is_poisoned && native_adreno_suspend_is_poisoned();
+}
+
+void pmPauseSubmits(void *, bool paused) {
+    if (native_adreno_suspend_set_paused) native_adreno_suspend_set_paused(paused);
+}
+
+int pmDrainSubmits(void *, uint32_t timeoutUs) {
+    bool poisoned = false;
+    if (!native_adreno_suspend_drain) { gPmDrainLabel = "ok"; return 0; }
+    const int rc = native_adreno_suspend_drain(timeoutUs, &poisoned);
+    if (rc == 0) gPmDrainLabel = "ok";
+    else if (rc == -1 || poisoned) gPmDrainLabel = "poisoned";
+    else gPmDrainLabel = "timeout";
+    return rc;
+}
+
+bool pmStopTimers(void *, uint32_t timeoutUs) {
+    __atomic_store_n(&gDcvsPaused, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHeartbeatPaused, 1u, __ATOMIC_RELEASE);
+    if (native_adreno_suspend_set_timers_paused) native_adreno_suspend_set_timers_paused(true);
+    if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lk);
+        IOLockWakeup(lk, &gDcvsWake, true);
+        IOLockUnlock(lk);
+    }
+    const uint64_t start = pmNowUs(nullptr);
+    while (__atomic_load_n(&gDcvsInTick, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gHeartbeatInTick, __ATOMIC_ACQUIRE) != 0u) {
+        if ((pmNowUs(nullptr) - start) >= timeoutUs) return false;
+        IODelay(100);
+    }
+    if (native_adreno_suspend_wait_timers_idle && !native_adreno_suspend_wait_timers_idle(timeoutUs))
+        return false;
+    return true;
+}
+
+void pmStartTimers(void *) {
+    __atomic_store_n(&gDcvsPaused, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHeartbeatPaused, 0u, __ATOMIC_RELEASE);
+    if (native_adreno_suspend_set_timers_paused) native_adreno_suspend_set_timers_paused(false);
+    if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lk);
+        IOLockWakeup(lk, &gDcvsWake, true);
+        IOLockUnlock(lk);
+    }
+}
+
+void pmSetIrqEnabled(void *, bool enabled) {
+    if (!enabled) {
+        __atomic_store_n(&gGpuIrqResetting, 1u, __ATOMIC_RELEASE);
+        for (unsigned w = 0; w < 5000u && __atomic_load_n(&gGpuIrqActive, __ATOMIC_ACQUIRE) != 0u; ++w)
+            IODelay(1);
+    } else {
+        __atomic_store_n(&gGpuIrqResetting, 0u, __ATOMIC_RELEASE);
+    }
+}
+
+void pmReleaseOobVotes(void *) {
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    if (gIfpcPerfHeld) {
+        __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+        gmuClearOobPerf();
+        gIfpcPerfHeld = false;
+    }
+    gmuClearOobGpuSet();
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+}
+
+void pmRestoreOobVotes(void *) {
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    if (!gIfpcWanted) {
+        (void)gmuSetOobGpuSet();
+    } else if (__atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE) && !gIfpcPerfHeld) {
+        if (gmuSetOobPerf()) {
+            gIfpcPerfHeld = true;
+            __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
+        }
+    }
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+}
+
+bool pmIsGxOn(void *) {
+    return gxOn();
+}
+
+int pmReadReg(void *, muyu_gpu_suspend::RegWin win, uint32_t byteOff, uint32_t *out) {
+    unsigned sw = ShengGmuCore;
+    switch (win) {
+    case muyu_gpu_suspend::WinGmu: sw = ShengGmuCore; break;
+    case muyu_gpu_suspend::WinRscc: sw = ShengGmuRscc; break;
+    case muyu_gpu_suspend::WinGpu: sw = ShengGmuGpu; break;
+    case muyu_gpu_suspend::WinCxMisc: sw = ShengGmuCxMisc; break;
+    }
+    return gColdDevice.io.read32(gColdDevice.io.cookie, sw, byteOff, out);
+}
+
+int pmWriteReg(void *, muyu_gpu_suspend::RegWin win, uint32_t byteOff, uint32_t val) {
+    unsigned sw = ShengGmuCore;
+    switch (win) {
+    case muyu_gpu_suspend::WinGmu: sw = ShengGmuCore; break;
+    case muyu_gpu_suspend::WinRscc: sw = ShengGmuRscc; break;
+    case muyu_gpu_suspend::WinGpu: sw = ShengGmuGpu; break;
+    case muyu_gpu_suspend::WinCxMisc: sw = ShengGmuCxMisc; break;
+    }
+    return gColdDevice.io.write32(gColdDevice.io.cookie, sw, byteOff, val);
+}
+
+void pmBarrier(void *) {
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+int pmHfiPrepareSlumber(void *) {
+    // UNVERIFIED SM8635 HFI_H2F_MSG_PREPARE_SLUMBER (33, a6xx_hfi.h): bw=0, freq=0.
+    // Return -2 when nothing was published (HFI untouched/unpoisoned); return -1 when HFI
+    // entered a poisoned/indeterminate state so rollback wakes or cold-restarts cleanly.
+    if (gColdDevice.hfi.poisoned) return -1;
+    const uint32_t payload[2] = {0u, 0u};
+    uint32_t out[16] = {}, error = 0u;
+    size_t count = 0;
+    const AdrenoHfiStatus st = AdrenoHfiExchange(
+        &gColdDevice.hfi, muyu_gpu_suspend::kHfiMsgPrepareSlumber,
+        payload, 2, 1000, hfiWait, out, 16, &count, &error);
+    if (st == AdrenoHfiInvalid || st == AdrenoHfiBusy || st == AdrenoHfiNoSpace) {
+        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) refused before publish st=%u\n", unsigned(st));
+        return -2;
+    }
+    if (st != AdrenoHfiSuccess || error != 0u) {
+        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) failed st=%u err=%#x poisoned=%u (cold-restart rollback)\n",
+              unsigned(st), error, gColdDevice.hfi.poisoned);
+        return -1;
+    }
+    return 0;
+}
+
+int pmGateClocksAndCollapseCx(void *, bool *cxCollapsedOut) {
+    if (cxCollapsedOut) *cxCollapsedOut = false;
+    gpb_io io{nullptr, rd, wr, delayUs};
+    // Park GMU and Hub RCGs on XO (latch UPDATE, keep AON branches enabled per 2b03ccd0 mechanism).
+    int rc = muyu_gpu_suspend::parkRcgOnXo(&io, GPB_CC_GMU_RCGR);
+    if (rc) return rc;
+    rc = muyu_gpu_suspend::parkRcgOnXo(&io, GPB_CC_HUB_RCGR);
+    if (rc) return rc;
+    // Request CX GDSC SW collapse using verified SM8635 GPB_CC_CX_GDSCR / GPB_CC_CX_GDS_HW_CTRL.
+    bool collapsed = false;
+    rc = muyu_gpu_suspend::collapseCxGdsc(&io, &collapsed);
+    if (rc) return rc;
+    // Drop GCC GPLL0 votes only when CX actually collapsed (do not yank under another CX voter).
+    if (collapsed) {
+        uint32_t vote = 0;
+        if (!rd(nullptr, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, &vote) && (vote & GPB_GPLL0_VOTES)) {
+            (void)wr(nullptr, GPB_WIN_GCC_VOTE, GPB_GCC_PLL_VOTE, vote & ~GPB_GPLL0_VOTES);
+        }
+    }
+    gPmCxCollapsed = collapsed;
+    if (cxCollapsedOut) *cxCollapsedOut = collapsed;
+    return 0;
+}
+
+int pmRestoreCxAndClocks(void *) {
+    gpb_io io{nullptr, rd, wr, delayUs};
+    // 1. Restore CX GDSC if collapsed.
+    int rc = muyu_gpu_suspend::restoreCxGdsc(&io);
+    if (rc) return rc;
+    // 2. Re-read GPUCC/GCC state and bring up GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and branches.
+    gpb_result scratch = native_gpu_power_result;
+    scratch.cc = GPB_DONE;
+    (void)rd(nullptr, GPB_WIN_GCC_GPU, GPB_GCC_GPU_CFG_AHB, &scratch.cfg_ahb_after);
+    (void)rd(nullptr, GPB_WIN_GPUCC, GPB_CC_CX_GDSCR, &scratch.cx_gdscr);
+    gpb_gmu_clocks k{};
+    gpb_read_gmu_clocks(&io, &scratch, &k);
+    gpb_gmu_clock_on o{};
+    gpb_gmu_clocks_on(&io, &scratch, &k, &o);
+    if (o.step != 7u || o.failed != 0) {
+        IOLog("MuyuGpu: pm clock restore failed step=%u fail=%d\n", o.step, o.failed);
+        return -1;
+    }
+    return 0;
+}
+
+int pmWakeGmu(void *, uint32_t timeoutUs) {
+    // Warm slumber wake check: verify GMU is out of reset, HFI ready, and responds to perf vote.
+    if (gColdDevice.hfi.poisoned) return -1;
+    uint32_t reset = 1u, hfi = 0u;
+    if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                              muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegCm3SysReset), &reset) ||
+        reset != 0u)
+        return -1;
+    const uint64_t start = pmNowUs(nullptr);
+    bool ready = false;
+    while ((pmNowUs(nullptr) - start) < timeoutUs) {
+        if (!gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                   muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegHfiCtrlStatus), &hfi) &&
+            (hfi & 1u)) {
+            ready = true;
+            break;
+        }
+        IODelay(100);
+    }
+    if (!ready) return -1;
+    armGmuBusyCounter();
+    const unsigned lvl = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+    if (!gpuVote(lvl)) return -1;
+    if (!gIfpcWanted && !gmuSetOobGpuSet()) return -1;
+    if (gIfpcWanted && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) ifpcHoldGx();
+    return 0;
+}
+
+int pmColdRestart(void *) {
+    // Clean cold-restart fallback when warm slumber wake fails or times out.
+    if (!ShengGmuColdStart || !ShengGmuBindMmio) return -1;
+    __atomic_store_n(&gGpuStartComplete, 0u, __ATOMIC_RELEASE);
+    ShengGmuIo &oldIo = gColdDevice.io;
+    // Ensure ShengGmu.c preconditions: CM3_SYSRESET=1, TCM_RET_CNTL=0, RSCC_SEQ_BUSY=0, HFI_READY=0.
+    (void)oldIo.write32(oldIo.cookie, ShengGmuCore,
+                        muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegCm3SysReset), 1u);
+    (void)oldIo.write32(oldIo.cookie, ShengGmuCxMisc,
+                        muyu_gpu_suspend::kCxMiscRegTcmRetCntl * 4u, 0u);
+    oldIo.barrier(oldIo.cookie);
+    IODelay(100);
+    uint32_t reset = 0u, tcm = 1u, rsccBusy = 1u, hfi = 1u;
+    (void)oldIo.read32(oldIo.cookie, ShengGmuCore,
+                       muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegCm3SysReset), &reset);
+    (void)oldIo.read32(oldIo.cookie, ShengGmuCxMisc,
+                       muyu_gpu_suspend::kCxMiscRegTcmRetCntl * 4u, &tcm);
+    (void)oldIo.read32(oldIo.cookie, ShengGmuRscc,
+                       muyu_gpu_suspend::kRsccRegSeqBusyDrv0 * 4u, &rsccBusy);
+    (void)oldIo.read32(oldIo.cookie, ShengGmuCore,
+                       muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegHfiCtrlStatus), &hfi);
+    if (reset != 1u || tcm != 0u || rsccBusy != 0u || (hfi & 1u) != 0u) {
+        IOLog("MuyuGpu: pm cold-restart prereq failed rst=%u tcm=%u rscc=%u hfi=%#x\n",
+              reset, tcm, rsccBusy, hfi);
+        return -1;
+    }
+    ShengGmuDevice &d = gColdDevice;
+    d = {};
+    if (ShengGmuBindMmio(&gColdMmio, &d.io) != ShengGmuSuccess) return -1;
+    d.services = {nullptr, coldSha256, coldNow, coldWait};
+    d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqClr, ~0u);
+    d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqMask, ~kAoFatal);
+    d.io.barrier(d.io.cookie);
+    const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
+    const ShengGmuStatus st = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
+    if (st != ShengGmuSuccess) {
+        IOLog("MuyuGpu: pm cold-restart ShengGmuColdStart failed st=%u\n", unsigned(st));
+        return -1;
+    }
+    d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
+    d.io.write32(d.io.cookie, ShengGmuCore, kG2hMask, ~(1u << 23));
+    d.io.barrier(d.io.cookie);
+    const unsigned lvl = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
+    if (!gpuVote(lvl)) return -1;
+    if (!gmuSetOobGpuSet()) return -1;
+    // Keep gGpuIrqResetting masked across gpuRestart() until Machine::resume() restores
+    // CX_MISC_INT_0_MASK and GMU IRQ masks, then calls setIrqEnabled(true).
+    __atomic_store_n(&gPmKeepIrqMasked, 1u, __ATOMIC_RELEASE);
+    const IOReturn rst = gpuRestart(nullptr, &gRing, 0);
+    __atomic_store_n(&gPmKeepIrqMasked, 0u, __ATOMIC_RELEASE);
+    if (gIfpcWanted) gmuClearOobGpuSet();
+    if (rst != kIOReturnSuccess) {
+        IOLog("MuyuGpu: pm cold-restart gpuRestart failed rc=%#x\n", unsigned(rst));
+        return -1;
+    }
+    armGmuBusyCounter();
+    __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+const muyu_gpu_suspend::Ops kPmOps = {
+    pmNowUs,
+    pmIsReady,
+    pmIsPoisoned,
+    pmPauseSubmits,
+    pmDrainSubmits,
+    pmStopTimers,
+    pmStartTimers,
+    pmSetIrqEnabled,
+    pmReleaseOobVotes,
+    pmRestoreOobVotes,
+    pmIsGxOn,
+    pmReadReg,
+    pmWriteReg,
+    pmBarrier,
+    pmHfiPrepareSlumber,
+    nullptr,  // rsccSleep: UNVERIFIED on SM8635
+    nullptr,  // gbifHalt: UNVERIFIED GBIF_HALT_ACK on SM8635
+    pmGateClocksAndCollapseCx,
+    pmRestoreCxAndClocks,
+    pmWakeGmu,
+    pmColdRestart,
+};
+
+}  // namespace
+
+extern "C" void muyu_gpu_pm_configure(bool enabled, bool cxMiscEnabled) {
+    if (!gPmLock) gPmLock = IOLockAlloc();
+    gPmEnabled = enabled;
+    muyu_gpu_suspend::Config cfg{};
+    cfg.enabled = enabled;
+    cfg.cxMiscIntMaskEnabled = cxMiscEnabled;  // opt-in muyu-gpu-suspend-cxmisc=1 (default 0)
+    cfg.hasHfiSlumber = true;                  // unverified SM8635 opcode 33; cold-restart rollback on poison
+    cfg.hasRsccSleep = false;                  // unverified SM8635 RSCC sleep sequence
+    cfg.hasGbifHaltAck = false;                // unverified SM8635 GBIF_HALT_ACK 0x3c46
+    cfg.collapseCxGdsc = true;                 // verified SM8635 GPB_CC_CX_GDSCR 0x908c
+    gPmMachine.configure(cfg);
+}
+
+extern "C" bool muyu_gpu_pm_ready(void) {
+    return pmIsReady(nullptr);
+}
+
+extern "C" int muyu_gpu_pm_stats_string(char *buf, size_t size) {
+    if (!buf || !size) return -1;
+    if (gPmLock) IOLockLock(gPmLock);
+    const auto s = gPmMachine.stats();
+    if (gPmLock) IOLockUnlock(gPmLock);
+    return muyu_gpu_suspend::Machine::formatStatsLine(buf, size, s);
+}
+
+extern "C" int muyu_gpu_pm_suspend(char *logBuf, size_t logSize) {
+    if (!gPmEnabled) return static_cast<int>(muyu_gpu_suspend::ErrorCode::Disabled);
+    if (gPmLock) IOLockLock(gPmLock);
+    gPmDrainLabel = "ok";
+    gPmCxCollapsed = false;
+    const auto before = gPmMachine.phase();
+    const auto rc = gPmMachine.suspend(kPmOps, nullptr, &gPmCxCollapsed);
+    const auto after = gPmMachine.phase();
+    const auto st = gPmMachine.stats();
+    if (logBuf && logSize) {
+        (void)muyu_gpu_suspend::Machine::formatSuspendLine(
+            logBuf, logSize, rc, before, after, st.last_ms, gPmDrainLabel,
+            gPmCxCollapsed, gPmMachine.savedCxMiscMask(),
+            gPmMachine.config().cxMiscIntMaskEnabled);
+    }
+    if (gPmLock) IOLockUnlock(gPmLock);
+    return static_cast<int>(rc);
+}
+
+extern "C" int muyu_gpu_pm_resume(char *logBuf, size_t logSize) {
+    if (!gPmEnabled) return static_cast<int>(muyu_gpu_suspend::ErrorCode::Disabled);
+    if (gPmLock) IOLockLock(gPmLock);
+    const auto before = gPmMachine.phase();
+    bool cold = false;
+    const auto rc = gPmMachine.resume(kPmOps, nullptr, &cold);
+    const auto after = gPmMachine.phase();
+    const auto st = gPmMachine.stats();
+    if (logBuf && logSize) {
+        (void)muyu_gpu_suspend::Machine::formatResumeLine(
+            logBuf, logSize, rc, before, after, st.last_ms, cold,
+            gPmMachine.restoredCxMiscMaskValue());
+    }
+    if (gPmLock) IOLockUnlock(gPmLock);
+    return static_cast<int>(rc);
 }
 
 extern "C" void sheng_gpu_power_probe(void) {

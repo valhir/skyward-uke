@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for MuyuGpuSuspend.h (SM8635 Adreno 735 IOPM suspend/resume).
+// Run with -Wall -Wextra -Werror -fsanitize=address,undefined.
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+#include "MuyuGpuSuspend.h"
+
+using namespace muyu_gpu_suspend;
+
+namespace {
+
+struct MockRig {
+    uint64_t now = 1000000ull;
+    bool ready = true;
+    bool poisoned = false;
+    int drainRc = 0;
+    bool stopTimersOk = true;
+    int hfiRc = 0;
+    int rsccRc = 0;
+    int gbifRc = 0;
+    int gateRc = 0;
+    bool cxWillCollapse = true;
+    int restoreRc = 0;
+    int wakeRc = 0;
+    int coldRestartRc = 0;
+
+    uint32_t rbbmMask = kGpuRbbmInt0MaskDefault;
+    uint32_t rbbmClears = 0;
+    uint32_t gmu2HostMask = ~kGmu2HostCm3FaultMask;
+    uint32_t gmu2HostClears = 0;
+    uint32_t aoIrqMask = ~kGmuAoFatalMask;
+    uint32_t aoIrqClears = 0;
+    uint32_t powerCounterEn = 1u;
+    uint32_t cxMiscMask = kCxMiscIntGpuCcIrq;
+    uint32_t cxMiscClears = 0;
+    uint32_t cxMiscMaskReads = 0;
+
+    uint32_t mmioWrites = 0;
+    uint32_t pauses = 0;
+    uint32_t unpauses = 0;
+    uint32_t drains = 0;
+    uint32_t timerStops = 0;
+    uint32_t timerStarts = 0;
+    uint32_t irqDisables = 0;
+    uint32_t irqEnables = 0;
+    uint32_t oobReleases = 0;
+    uint32_t oobRestores = 0;
+    bool gxOn = true;
+    uint32_t gxChecks = 0;
+    uint32_t gpuMmioWrites = 0;
+    uint32_t hfiCalls = 0;
+    uint32_t rsccCalls = 0;
+    uint32_t gbifCalls = 0;
+    uint32_t gates = 0;
+    uint32_t restores = 0;
+    uint32_t wakes = 0;
+    uint32_t coldRestarts = 0;
+
+    std::vector<std::string> log;
+    std::vector<uint32_t> cxMiscMaskWrites;
+
+    void resetLog() { log.clear(); }
+
+    static uint64_t sNow(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        r->now += 2500ull;  // 2.5 ms per step
+        return r->now;
+    }
+    static bool sReady(void *c) { return static_cast<MockRig *>(c)->ready; }
+    static bool sPoisoned(void *c) { return static_cast<MockRig *>(c)->poisoned; }
+    static void sPause(void *c, bool p) {
+        auto *r = static_cast<MockRig *>(c);
+        if (p) ++r->pauses;
+        else ++r->unpauses;
+        r->log.push_back(p ? "pause_submits" : "resume_submits");
+    }
+    static int sDrain(void *c, uint32_t) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->drains;
+        r->log.push_back("drain");
+        return r->drainRc;
+    }
+    static bool sStopTimers(void *c, uint32_t) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->timerStops;
+        r->log.push_back("stop_timers");
+        return r->stopTimersOk;
+    }
+    static void sStartTimers(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->timerStarts;
+        r->log.push_back("start_timers");
+    }
+    static void sSetIrq(void *c, bool en) {
+        auto *r = static_cast<MockRig *>(c);
+        if (en) ++r->irqEnables;
+        else ++r->irqDisables;
+        r->log.push_back(en ? "irq_on" : "irq_off");
+    }
+    static void sReleaseOob(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->oobReleases;
+        r->log.push_back("oob_release");
+    }
+    static void sRestoreOob(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->oobRestores;
+        r->log.push_back("oob_restore");
+    }
+    static bool sIsGxOn(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->gxChecks;
+        r->log.push_back("gx_check");
+        return r->gxOn;
+    }
+    static int sReadReg(void *c, RegWin win, uint32_t byteOff, uint32_t *out) {
+        auto *r = static_cast<MockRig *>(c);
+        if (win == WinGpu && byteOff == kGpuRegRbbmInt0Mask * 4u) {
+            *out = r->rbbmMask;
+            return 0;
+        }
+        if (win == WinCxMisc && byteOff == kCxMiscInt0MaskByte) {
+            ++r->cxMiscMaskReads;
+            *out = r->cxMiscMask;
+            return 0;
+        }
+        *out = 0u;
+        return 0;
+    }
+    static int sWriteReg(void *c, RegWin win, uint32_t byteOff, uint32_t val) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->mmioWrites;
+        if (win == WinGpu) {
+            ++r->gpuMmioWrites;
+            if (byteOff == kGpuRegRbbmInt0Mask * 4u) {
+                r->rbbmMask = val;
+                r->log.push_back(val == 0u ? "rbbm_mask_0" : "rbbm_mask_restore");
+            } else if (byteOff == kGpuRegRbbmIntClearCmd * 4u) {
+                ++r->rbbmClears;
+            }
+            return 0;
+        }
+        if (win == WinGmu) {
+            if (byteOff == gmuRegByte(kGmuRegPowerCounterEnable)) {
+                r->powerCounterEn = val;
+                r->log.push_back(val == 0u ? "gmu_ctr_off" : "gmu_ctr_on");
+            } else if (byteOff == gmuRegByte(kGmuRegGmu2HostMask)) {
+                r->gmu2HostMask = val;
+                r->log.push_back(val == 0xffffffffu ? "g2h_mask_all" : "g2h_mask_restore");
+            } else if (byteOff == gmuRegByte(kGmuRegGmu2HostClr)) {
+                ++r->gmu2HostClears;
+            } else if (byteOff == gmuRegByte(kGmuRegAoIrqMask)) {
+                r->aoIrqMask = val;
+            } else if (byteOff == gmuRegByte(kGmuRegAoIrqClr)) {
+                ++r->aoIrqClears;
+            }
+            return 0;
+        }
+        if (win == WinCxMisc) {
+            if (byteOff == kCxMiscInt0MaskByte) {
+                r->cxMiscMask = val;
+                r->cxMiscMaskWrites.push_back(val);
+                r->log.push_back(val == 0u ? "cxmisc_mask_0" : "cxmisc_mask_restore");
+            } else if (byteOff == kCxMiscIntClearCmdByte) {
+                ++r->cxMiscClears;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    static void sBarrier(void *) {}
+    static int sHfi(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->hfiCalls;
+        r->log.push_back("hfi_slumber");
+        return r->hfiRc;
+    }
+    static int sRscc(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->rsccCalls;
+        r->log.push_back("rscc_sleep");
+        return r->rsccRc;
+    }
+    static int sGbif(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->gbifCalls;
+        r->log.push_back("gbif_halt");
+        return r->gbifRc;
+    }
+    static int sGate(void *c, bool *collapsed) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->gates;
+        r->log.push_back("gate_cx_clocks");
+        if (r->gateRc != 0) return r->gateRc;
+        if (collapsed) *collapsed = r->cxWillCollapse;
+        return 0;
+    }
+    static int sRestore(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->restores;
+        r->log.push_back("restore_cx_clocks");
+        return r->restoreRc;
+    }
+    static int sWake(void *c, uint32_t) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->wakes;
+        r->log.push_back("wake_gmu");
+        return r->wakeRc;
+    }
+    static int sColdRestart(void *c) {
+        auto *r = static_cast<MockRig *>(c);
+        ++r->coldRestarts;
+        r->log.push_back("cold_restart");
+        return r->coldRestartRc;
+    }
+
+    Ops ops() const {
+        return Ops{
+            sNow, sReady, sPoisoned, sPause, sDrain, sStopTimers, sStartTimers,
+            sSetIrq, sReleaseOob, sRestoreOob, sIsGxOn, sReadReg, sWriteReg, sBarrier,
+            sHfi, sRscc, sGbif, sGate, sRestore, sWake, sColdRestart
+        };
+    }
+};
+
+static size_t indexOf(const std::vector<std::string> &v, const char *key) {
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == key) return i;
+    }
+    assert(false && "expected step missing from log");
+    return v.size();
+}
+
+static void testDefaultOffZeroWrites() {
+    MockRig rig;
+    Machine m;
+    Config cfg{};  // enabled defaults to false!
+    assert(!cfg.enabled);
+    m.configure(cfg);
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Disabled);
+    assert(m.resume(rig.ops(), &rig) == ErrorCode::Disabled);
+    assert(rig.mmioWrites == 0u);
+    assert(rig.pauses == 0u && rig.unpauses == 0u && rig.drains == 0u);
+    assert(rig.timerStops == 0u && rig.timerStarts == 0u);
+    assert(rig.gates == 0u && rig.restores == 0u && rig.wakes == 0u);
+    assert(rig.log.empty());
+    assert(m.stats().enabled == 0u && m.stats().suspends == 0u && m.stats().resumes == 0u);
+    puts("PASS: default-off performs 0 MMIO writes and 0 callbacks");
+}
+
+static void testDrainTimeoutAndPoisonAbort() {
+    MockRig rig;
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    m.configure(cfg);
+
+    rig.drainRc = -2;  // timeout
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::DrainTimeout);
+    assert(m.phase() == Phase::Active);
+    assert(m.stats().drain_aborts == 1u && m.stats().failures == 1u);
+    assert(m.stats().suspends == 0u);
+    assert(rig.pauses == 1u && rig.unpauses == 1u);
+    assert(rig.mmioWrites == 0u && rig.gates == 0u && rig.timerStops == 0u);
+
+    rig.poisoned = true;
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Poisoned);
+    assert(m.phase() == Phase::Active);
+    assert(m.stats().failures == 2u);
+    assert(rig.mmioWrites == 0u && rig.gates == 0u);
+    puts("PASS: drain timeout and poisoned GPU abort cleanly keeping clocks on");
+}
+
+static void testNormalOrderAndCxMiscMask() {
+    MockRig rig;
+    rig.cxMiscMask = 0x80000001u;
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    cfg.cxMiscIntMaskEnabled = true;
+    cfg.hasRsccSleep = true;
+    cfg.hasGbifHaltAck = true;
+    m.configure(cfg);
+
+    bool collapsed = false;
+    assert(m.suspend(rig.ops(), &rig, &collapsed) == ErrorCode::Ok);
+    assert(collapsed);
+    assert(m.phase() == Phase::Suspended);
+    assert(m.stats().suspends == 1u && m.stats().cx_collapsed == 1u);
+    assert(m.savedCxMiscMask() == 0x80000001u);
+
+    // Exact kOff ordering checks
+    const auto &sl = rig.log;
+    assert(indexOf(sl, "pause_submits") < indexOf(sl, "drain"));
+    assert(indexOf(sl, "drain") < indexOf(sl, "stop_timers"));
+    assert(indexOf(sl, "stop_timers") < indexOf(sl, "rbbm_mask_0"));
+    assert(indexOf(sl, "rbbm_mask_0") < indexOf(sl, "irq_off"));
+    assert(indexOf(sl, "irq_off") < indexOf(sl, "gmu_ctr_off"));
+    assert(indexOf(sl, "gmu_ctr_off") < indexOf(sl, "oob_release"));
+    assert(indexOf(sl, "oob_release") < indexOf(sl, "hfi_slumber"));
+    assert(indexOf(sl, "hfi_slumber") < indexOf(sl, "rscc_sleep"));
+    assert(indexOf(sl, "rscc_sleep") < indexOf(sl, "gbif_halt"));
+    assert(indexOf(sl, "gbif_halt") < indexOf(sl, "g2h_mask_all"));
+    assert(indexOf(sl, "g2h_mask_all") < indexOf(sl, "cxmisc_mask_0"));
+    assert(indexOf(sl, "cxmisc_mask_0") < indexOf(sl, "gate_cx_clocks"));
+
+    // Active-high mask checks: GMU/AO masked with 0xffffffff, CX_MISC masked with 0!
+    assert(rig.gmu2HostMask == 0xffffffffu);
+    assert(rig.aoIrqMask == 0xffffffffu);
+    assert(rig.cxMiscMask == 0u);
+    assert(rig.cxMiscClears == 1u);
+    assert(rig.cxMiscMaskReads >= 2u);  // initial read + flush readback
+
+    // Double-suspend idempotency
+    const uint32_t writesBefore = rig.mmioWrites;
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(rig.mmioWrites == writesBefore && m.stats().suspends == 1u);
+
+    // Resume exact reverse ordering
+    rig.resetLog();
+    bool cold = true;
+    assert(m.resume(rig.ops(), &rig, &cold) == ErrorCode::Ok);
+    assert(!cold);
+    assert(m.phase() == Phase::Active);
+    assert(m.stats().resumes == 1u && m.stats().cold_restarts == 0u);
+    const auto &rl = rig.log;
+    assert(indexOf(rl, "restore_cx_clocks") < indexOf(rl, "wake_gmu"));
+    assert(indexOf(rl, "wake_gmu") < indexOf(rl, "cxmisc_mask_restore"));
+    assert(indexOf(rl, "cxmisc_mask_restore") < indexOf(rl, "g2h_mask_restore"));
+    assert(indexOf(rl, "g2h_mask_restore") < indexOf(rl, "gmu_ctr_on"));
+    assert(indexOf(rl, "gmu_ctr_on") < indexOf(rl, "rbbm_mask_restore"));
+    assert(indexOf(rl, "rbbm_mask_restore") < indexOf(rl, "irq_on"));
+    assert(indexOf(rl, "irq_on") < indexOf(rl, "start_timers"));
+    assert(indexOf(rl, "start_timers") < indexOf(rl, "resume_submits"));
+
+    // Restored masks match saved values
+    assert(rig.cxMiscMask == 0x80000001u);
+    assert(rig.cxMiscClears == 2u);
+    assert(rig.gmu2HostMask == ~kGmu2HostCm3FaultMask);
+    assert(rig.aoIrqMask == ~kGmuAoFatalMask);
+    assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+
+    // Double-resume idempotency
+    const uint32_t writesAfter = rig.mmioWrites;
+    assert(m.resume(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(rig.mmioWrites == writesAfter && m.stats().resumes == 1u);
+    puts("PASS: normal kOff->kOn exact order, CX_MISC save/0/restore, and idempotency");
+}
+
+static void testCxMiscFallbackBit31AndColdRestart() {
+    MockRig rig;
+    rig.cxMiscMask = 0u;  // simulate zero initial CX_MISC mask -> wake must restore bit 31!
+    rig.wakeRc = -1;      // simulate slumber wake timeout/failure
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    cfg.cxMiscIntMaskEnabled = true;
+    m.configure(cfg);
+
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(m.savedCxMiscMask() == 0u);
+    assert(rig.cxMiscMask == 0u);
+
+    bool cold = false;
+    assert(m.resume(rig.ops(), &rig, &cold) == ErrorCode::Ok);
+    assert(cold);
+    assert(m.phase() == Phase::Active);
+    assert(m.stats().cold_restarts == 1u);
+    assert(rig.coldRestarts == 1u);
+    assert(rig.cxMiscMask == kCxMiscIntGpuCcIrq);
+    assert(m.stats().resumes == 1u);
+
+    // Now test both wake AND cold restart failing -> phase Failed, submits stay paused
+    rig.coldRestartRc = -1;
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    const uint32_t unpausesBefore = rig.unpauses;
+    assert(m.resume(rig.ops(), &rig, &cold) == ErrorCode::ColdRestartFailed);
+    assert(m.phase() == Phase::Failed);
+    assert(m.stats().cold_restarts == 2u);
+    assert(m.stats().failures == 1u);
+    assert(rig.unpauses == unpausesBefore);  // submits stay paused on fatal failure
+    puts("PASS: CX_MISC bit31 fallback and slumber-wake -> cold-restart fallback");
+}
+
+static void testHfiFailureRollback() {
+    // Case 1: HFI fails after publish (-1, poisoned) -> wakeGmu fails -> coldRestart -> OOB restore -> gxOn check -> RBBM restore.
+    {
+        MockRig rig;
+        rig.hfiRc = -1;
+        rig.wakeRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(m.stats().failures == 1u && m.stats().suspends == 0u);
+        assert(m.stats().cold_restarts == 1u);
+        assert(rig.wakes == 1u && rig.coldRestarts == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.gates == 0u);
+        assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
+        assert(rig.powerCounterEn == 1u);
+        assert(rig.irqEnables == 1u);
+        assert(rig.timerStarts == 1u);
+        assert(rig.unpauses == 1u);
+        const auto &l = rig.log;
+        assert(indexOf(l, "cold_restart") < indexOf(l, "oob_restore"));
+        assert(indexOf(l, "oob_restore") < indexOf(l, "gx_check"));
+        assert(indexOf(l, "gx_check") < indexOf(l, "rbbm_mask_restore"));
+    }
+    // Case 2: HFI refused before publish (-2, unpoisoned) -> no wake/cold-restart, still restores OOB & checks gxOn.
+    {
+        MockRig rig;
+        rig.hfiRc = -2;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.wakes == 0u && rig.coldRestarts == 0u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.unpauses == 1u);
+    }
+    // Case 3: GX stays off during rollback -> MUST NOT touch WinGpu registers (SError risk), enters Failed, submits stay paused.
+    {
+        MockRig rig;
+        rig.hfiRc = -2;
+        rig.gxOn = false;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.gxChecks == 1u);
+        // Only the initial mask+clear writes before HFI; zero WinGpu writes during rollback!
+        assert(rig.gpuMmioWrites == 2u);
+        assert(rig.unpauses == 0u && rig.timerStarts == 0u);
+    }
+    puts("PASS: HFI fail/refuse rollback restores OOB, cold-restarts when poisoned, and checks gxOn");
+}
+
+static void testPartialRcgParkRollback() {
+    // gateClocksAndCollapseCx fails (e.g. HUB RCG park failed after GMU RCG parked + HFI slumber succeeded)
+    // -> must restore clocks, wake GMU (or cold-restart), restore OOB, check gxOn before resuming timers/submits.
+    {
+        MockRig rig;
+        rig.gateRc = -1;
+        rig.wakeRc = -1;  // force cold restart fallback
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ClockGateFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.hfiCalls == 1u && rig.gates == 1u);
+        assert(rig.restores == 1u && rig.wakes == 1u && rig.coldRestarts == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.timerStarts == 1u && rig.unpauses == 1u);
+        const auto &l = rig.log;
+        assert(indexOf(l, "gate_cx_clocks") < indexOf(l, "restore_cx_clocks"));
+        assert(indexOf(l, "restore_cx_clocks") < indexOf(l, "wake_gmu"));
+        assert(indexOf(l, "wake_gmu") < indexOf(l, "cold_restart"));
+        assert(indexOf(l, "cold_restart") < indexOf(l, "oob_restore"));
+        assert(indexOf(l, "oob_restore") < indexOf(l, "resume_submits"));
+    }
+    // If clock restore fails during rollback -> enter Failed and leave submits paused.
+    {
+        MockRig rig;
+        rig.gateRc = -1;
+        rig.restoreRc = -1;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.restores == 1u && rig.wakes == 0u && rig.unpauses == 0u);
+    }
+    puts("PASS: partial RCG park failure restores clocks and wakes/cold-restarts GMU before resuming");
+}
+
+static void testCxMiscDisabledByDefault() {
+    MockRig rig;
+    rig.cxMiscMask = 0x80000001u;
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    assert(!cfg.cxMiscIntMaskEnabled);  // default OFF (muyu-gpu-suspend-cxmisc=0)
+    m.configure(cfg);
+
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(m.resume(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(rig.cxMiscMaskReads == 0u);
+    assert(rig.cxMiscMaskWrites.empty());
+    assert(rig.cxMiscClears == 0u);
+    assert(rig.cxMiscMask == 0x80000001u);
+    puts("PASS: cxMiscIntMaskEnabled=false performs zero CX_MISC reads or writes");
+}
+
+struct MockCc {
+    uint32_t regs[0xa000 / 4]{};
+    uint32_t hwCtrlReads = 0;
+    bool keepCxOn = false;
+    bool keepCxOffOnWake = false;
+};
+
+static int ccRead(void *c, unsigned, uint32_t off, uint32_t *out) {
+    auto *m = static_cast<MockCc *>(c);
+    if (off == GPB_CC_CX_GDS_HW_CTRL) {
+        ++m->hwCtrlReads;
+        if (m->keepCxOn) *out = GPB_GDSC_PWR_ON;
+        else if (m->keepCxOffOnWake) *out = 0u;
+        else *out = m->regs[off / 4u];
+        return 0;
+    }
+    if (off == GPB_CC_GMU_RCGR || off == GPB_CC_HUB_RCGR) {
+        *out = m->regs[off / 4u] & ~GPB_RCG_UPDATE;  // latched immediately
+        return 0;
+    }
+    *out = m->regs[off / 4u];
+    return 0;
+}
+static int ccWrite(void *c, unsigned, uint32_t off, uint32_t v) {
+    auto *m = static_cast<MockCc *>(c);
+    m->regs[off / 4u] = v;
+    if (off == GPB_CC_CX_GDSCR && !m->keepCxOn && !m->keepCxOffOnWake) {
+        m->regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = (v & GPB_GDSC_SW_COLLAPSE) ? 0u : GPB_GDSC_PWR_ON;
+    }
+    return 0;
+}
+
+static void testRcgParkAndGdscHelpers() {
+    MockCc cc{};
+    cc.regs[(GPB_CC_GMU_RCGR + 4u) / 4u] = (3u << 8) | 3u;
+    cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
+    cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+    gpb_io io{&cc, ccRead, ccWrite, nullptr};
+
+    assert(parkRcgOnXo(&io, GPB_CC_GMU_RCGR) == 0);
+    assert((cc.regs[(GPB_CC_GMU_RCGR + 4u) / 4u] & kRcgXoClearMask) == 0u);
+    assert((cc.regs[GPB_CC_GMU_RCGR / 4u] & GPB_RCG_UPDATE) != 0u);
+
+    bool collapsed = false;
+    assert(collapseCxGdsc(&io, &collapsed) == 0 && collapsed);
+    assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_SW_COLLAPSE) != 0u);
+
+    cc.regs[GPB_CC_CX_GDSCR / 4u] &= ~GPB_GDSC_PWR_ON;
+    assert(restoreCxGdsc(&io) == 0);
+    assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_SW_COLLAPSE) == 0u);
+    assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & (GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF)) ==
+           (GPB_GDSC_RETAIN_MEM | GPB_GDSC_RETAIN_PERIPH | GPB_GDSC_RETAIN_FF));
+
+    // Another voter keeps CX on
+    cc.keepCxOn = true;
+    cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON;
+    assert(collapseCxGdsc(&io, &collapsed) == 0 && !collapsed);
+    puts("PASS: RCG XO park and CX GDSC collapse/restore helpers");
+}
+
+static void testTelemetryFormatting() {
+    char buf[256] = {};
+    int n = Machine::formatSuspendLine(buf, sizeof buf, ErrorCode::Ok, Phase::Active, Phase::Suspended,
+                                       12u, "ok", true, 0x80000001u, true);
+    assert(n > 0 && n < 220);
+    n = Machine::formatResumeLine(buf, sizeof buf, ErrorCode::Ok, Phase::Suspended, Phase::Active,
+                                  18u, true, 0x80000000u);
+    assert(n > 0 && n < 220);
+    Stats s{};
+    s.enabled = 1; s.state = 0; s.suspends = 5; s.resumes = 5; s.cold_restarts = 1;
+    s.cx_collapsed = 4; s.cx_mask_saved = 0x80000000u; s.last_ms = 18;
+    n = Machine::formatStatsLine(buf, sizeof buf, s);
+    assert(n > 0 && n < 160);
+    assert(strstr(buf, "sus=5") && strstr(buf, "res=5") && strstr(buf, "cold=1"));
+    puts("PASS: telemetry lines fit < 220 B and stats line includes all counters");
+}
+
+}  // namespace
+
+int main() {
+    testDefaultOffZeroWrites();
+    testDrainTimeoutAndPoisonAbort();
+    testNormalOrderAndCxMiscMask();
+    testCxMiscFallbackBit31AndColdRestart();
+    testHfiFailureRollback();
+    testPartialRcgParkRollback();
+    testCxMiscDisabledByDefault();
+    testRcgParkAndGdscHelpers();
+    testTelemetryFormatting();
+    puts("ALL MuyuGpuSuspend host tests passed");
+    return 0;
+}
