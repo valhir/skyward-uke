@@ -62,6 +62,7 @@ extern const uint8_t verified_root_key[];
 #include "UfsReset.h"
 #include "SmmuTakeover.h"
 #include <Sm8750SmmuLock.h>
+#include "../../../boot/guard/boot_guard.h"
 
 // Fixed UFS DMA / SMMU device page granule (4 KiB), distinct from CPU VM page size
 // (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
@@ -1728,6 +1729,42 @@ extern "C" int native_ufs_log_sync (void) { return 0; }
 #if !NATIVE_UFS_DATA_WRITES
 extern "C" int native_ufs_log_panic (void) { return 0; }
 #endif
+
+// Origin: erhai @ 190aa67, drivers/soc/ufs/NativeUfs.cpp (adapted from gAllowedNvram to gAllowedLog).
+// The boot guard slots (boot/guard/boot_guard.h) in macos_nvram: 4096-byte LBAs on LUN 0, one per slot (LBAs 0..1,
+// before the DBGC log starting at gAllowedLog.first + 2). Each returns 1 on success, 0 without the partition or on a
+// transport error. A write stores the 64-byte record, then zeros, with forced unit access.
+static bool nvramSlot (uint32_t slot, uint64_t *lba)
+{
+  static_assert (BOOT_GUARD_SLOTS == 2u, "macos_nvram LBAs 0..1 reserved for boot_guard dual-slot");
+  if (!layoutReady () || !gHost.ready || slot >= BOOT_GUARD_SLOTS || !gAllowedLog.fits (BOOT_GUARD_SLOTS)) return false;
+  *lba = gAllowedLog.first + slot;
+  return true;
+}
+
+extern "C" int native_ufs_nvram_read (uint32_t slot, void *record)
+{
+  uint64_t lba;
+  if (!record || !nvramSlot (slot, &lba)) return 0;
+  uint8_t *block = static_cast<uint8_t *> (IOMalloc (BOOT_GUARD_SLOT_BYTES));
+  if (!block) return 0;
+  const int ok = hostRead4k (0, lba, 1, block) == kIOReturnSuccess;
+  if (ok) memcpy (record, block, BOOT_GUARD_RECORD_BYTES);
+  IOFree (block, BOOT_GUARD_SLOT_BYTES);
+  return ok;
+}
+
+extern "C" int native_ufs_nvram_write (uint32_t slot, const void *record)
+{
+  uint64_t lba;
+  if (!record || !nvramSlot (slot, &lba)) return 0;
+  uint8_t *block = static_cast<uint8_t *> (IOMallocZero (BOOT_GUARD_SLOT_BYTES));
+  if (!block) return 0;
+  memcpy (block, record, BOOT_GUARD_RECORD_BYTES);
+  const int ok = hostWrite4k (0, lba, 1, block, true) == kIOReturnSuccess;
+  IOFree (block, BOOT_GUARD_SLOT_BYTES);
+  return ok;
+}
 
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
 extern "C" unsigned native_ufs_store_gpt_check (void)
