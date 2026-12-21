@@ -19,6 +19,7 @@ patches = [
     "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch",
     "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch",
     "userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch",
+    "userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch",
 ]
 
 [nativemetal_reference]
@@ -53,4 +54,5 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch" = "9cd0baf979f99b117449bb5795edd79d9451233451a737aa24096f937ba7a2e8"
 "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch" = "19370bf1145066d217515a66d6a3f833530cbf53a38c0457a262a6e6ff84e7e6"
 "userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch" = "f433f6a251705e98a2724bcb7a682be23026eb96ba4441fc455f5839d56feb7d"
-"userland/native-metal-v2/patches/series" = "cc09ae18d20cc3bd8d9a076ba77103a86b50674615512b36da2a47bfb65e3a3c"
+"userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch" = "800218e00ef92762884e61d62d846c8d25313c2c7ba21d801653c66bbdf56a82"
+"userland/native-metal-v2/patches/series" = "776cca44354b05151bf46b07934016678b78ffd9dcc5bccc254aa3ff9587fb0f"
