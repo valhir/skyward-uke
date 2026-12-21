@@ -74,9 +74,19 @@ static void testBoardConstantsAndCurve()
     assert(kPanel[i].nits > kPanel[i - 1u].nits);
     assert(kPanel[i].code >= kPanel[i - 1u].code);
   }
-  // Check exponential mapping around mid-range (~31.6 nits -> ~4 octaves below 500 nits -> ~2047 - 912 = ~1135).
-  const unsigned midIdx = nearestIndex(kPanel, kLastLevel + 1u, uint32_t(std::lround(31.622776 * 65536.0)), false);
-  assert(kPanel[midIdx].code > 1050u && kPanel[midIdx].code < 1220u);
+  // Check exponential mapping against o81 2..800 nits peak calibration (codes_per_octave = 228):
+  //   - ~40 nits (midpoint of log-spaced 2..800 curve) -> ~4.32 octaves below 800 nits -> ~2047 - 985 = ~1062.
+  //   - 600 nits (Android o81 HBM transition point) -> ~0.415 octaves below 800 nits -> ~2047 - 95 = ~1952.
+  //   - 800 nits (Android o81 HBM max) -> 2047.
+  assert(kPanel[0].nits == uint32_t(std::lround(2.0 * 65536.0)));
+  assert(kPanel[kLastLevel].nits == uint32_t(std::lround(800.0 * 65536.0)));
+  const unsigned midIdx = nearestIndex(kPanel, kLastLevel + 1u, uint32_t(std::lround(40.0 * 65536.0)), false);
+  assert(kPanel[midIdx].code > 1020u && kPanel[midIdx].code < 1100u);
+  const unsigned hbmStartIdx = nearestIndex(kPanel, kLastLevel + 1u, uint32_t(std::lround(600.0 * 65536.0)), false);
+  assert(kPanel[hbmStartIdx].code > 1920u && kPanel[hbmStartIdx].code < 1980u);
+  const unsigned defIdx = nearestIndex(kPanel, kLastLevel + 1u, kDefaultCode, true);
+  assert(kPanel[defIdx].nits > uint32_t(std::lround(105.0 * 65536.0)) &&
+         kPanel[defIdx].nits < uint32_t(std::lround(120.0 * 65536.0)));
 }
 
 static void testReadAndApplyContract()

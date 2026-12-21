@@ -68,6 +68,13 @@ max_brightness = 4095
 [display.backlight]
 # Device-verified on i2c-2@0x11 (qup0_se0, TLMM GPIO 52/53) and i2c-7@0x11 (qup1_se4, TLMM GPIO 176/177).
 # Stock msm_drm.ko ktz_update_status uses KTZ8866 reg 0x08 (0x7f on / 0x3f off) + 11-bit reg 0x04/0x05 (0..2047).
+# Scale distinction:
+#   - KTZ8866 hardware registers 0x04/0x05 are 11-bit exponential (17..2047, ~228 codes/octave; 2..800 nits).
+#   - Android panel0-backlight is 12-bit linear (0..4095, max_brightness = 4095); dumpsys display o81 spline:
+#     mBacklight = [0.001709819, 0.49975574, 1.0] <-> mNits = [2.0, 600.0, 800.0]
+#     (transitionPoint 0.49975574 / code 2046 = 600 nits, 4095 = 800 nits HBM max).
+# codes_per_octave (228) and default_code (1400) stay unchanged; only max_nits is calibrated to 800.0
+# to match the o81 spline and Android's mW/nit power slope (~6.7-7.2 mW/nit vs ~7.1 mW/nit).
 controller = "ktz8866"
 address = 0x11
 i2c_buses = [2, 7]
@@ -77,7 +84,7 @@ led_sources = [0, 1, 2, 3, 4, 5]
 min_code = 17
 max_code = 2047
 min_nits = 2.0
-max_nits = 500.0
+max_nits = 800.0
 codes_per_octave = 228
 default_code = 1400
 
