@@ -1,24 +1,27 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
-Date: Mon, 21 Dec 2026 12:03:27 +0800
+Date: Mon, 21 Dec 2026 12:08:07 +0800
 Subject: [PATCH] feat(a735): add A/B toggles for UCHE_CACHE_WAYS,
  RB_UNKNOWN_8E09, and GMEM depth CCU
 
 Per docs/A735-PARAMS-AUDIT.md Section 7, expose hardware-sensitive FD735
 parameter toggles without silently changing the tested SM8635 baseline:
 - NM_A735_UCHE_CACHE_WAYS (default 0x00800000; upstream FD735 uses 0x0)
-- NM_A735_RB_UNKNOWN_8E09 (default 0x7; omit/off/skip matches upstream FD735)
+- NM_A735_RB_UNKNOWN_8E09 (default 0x7, emitted in-place so A740/A750 IB is
+  byte-identical; omit/off/skip matches upstream FD735)
 - NM_A735_GMEM_DEPTH_CCU_EIGHTH (default 0 FULL; 1 EIGHTH matches Mesa main)
 
-Add pure-C11 host-test override setters matching 0009's idiom and
-muyu_a735_audit_ab_toggles covering all three toggles, A740 isolation,
-and RB_DBG_ECO_CNTL (0x8e04) bit-0 preservation across GMEM emission.
+Validate numeric env overrides strictly (reject signs, leading whitespace,
+errno==ERANGE, values > UINT32_MAX, and trailing garbage). Add pure-C11
+host-test override setters matching 0009's idiom and muyu_a735_audit_ab_toggles
+covering all three toggles, A740 isolation, in-place 8E09 ordering, strict
+u32 parsing, and RB_DBG_ECO_CNTL (0x8e04) bit-0 preservation.
 ---
  cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |   6 +
  cpp/pm4-a740/src/gmem_a740.cpp                |  23 +-
- cpp/pm4-a740/src/ib_writer.cpp                |  76 +++++-
- cpp/pm4-a740/tests/pm4_a740_test.cpp          | 220 ++++++++++++++++++
- 4 files changed, 322 insertions(+), 3 deletions(-)
+ cpp/pm4-a740/src/ib_writer.cpp                |  99 ++++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp          | 280 ++++++++++++++++++
+ 4 files changed, 403 insertions(+), 5 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
 index cffda62..decd4aa 100644
@@ -94,10 +97,21 @@ index a30bae1..c1a82c0 100644
 +    g_a735_gmem_depth_ccu_eighth_override.store(state, std::memory_order_relaxed);
 +}
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 1288bb9..d9fe30f 100644
+index 1288bb9..f33b9f1 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -12,6 +12,58 @@
+@@ -4,14 +4,75 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cctype>
++#include <cerrno>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <limits>
+ #include <unistd.h>
+ 
  namespace nm::pm4 {
  
  namespace {
@@ -108,9 +122,15 @@ index 1288bb9..d9fe30f 100644
 +
 +bool parse_u32_strict(const char *s, uint32_t *out) {
 +    if (!s || !s[0] || !out) return false;
++    const unsigned char c0 = static_cast<unsigned char>(s[0]);
++    if (std::isspace(c0) || c0 == '-' || c0 == '+') return false;
++    errno = 0;
 +    char *end = nullptr;
 +    unsigned long v = std::strtoul(s, &end, 0);
-+    if (end == s || *end != '\0') return false;
++    if (errno != 0 || end == s || *end != '\0' ||
++        v > std::numeric_limits<uint32_t>::max()) {
++        return false;
++    }
 +    *out = static_cast<uint32_t>(v);
 +    return true;
 +}
@@ -156,15 +176,16 @@ index 1288bb9..d9fe30f 100644
  bool fast_sync_disabled() {
      static const bool sDisabled = []() {
          const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
-@@ -2404,13 +2456,17 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2404,13 +2465,17 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
          return static_cast<uint32_t>(strtoul(e, nullptr, 0));
      }();
+-    const struct fd_reg_pair static_pkt4[] = {
 +    const uint32_t uche_ways =
 +        a750 ? sA750UcheWays : (a732 ? a735_uche_cache_ways() : 0x00040004u);
 +    uint32_t rb_8e09_val = 0x7u;
 +    const bool emit_rb_8e09 = !a732 || a735_rb_unknown_8e09(&rb_8e09_val);
-     const struct fd_reg_pair static_pkt4[] = {
++    const struct fd_reg_pair static_pkt4_pre_8e09[] = {
          RB_CCU_CNTL(
              A7XX,
              .concurrent_resolve_mode = CONCURRENT_RESOLVE_MODE_2,
@@ -175,26 +196,34 @@ index 1288bb9..d9fe30f 100644
          A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
          // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
          // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-@@ -2435,7 +2491,6 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2435,7 +2500,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
          A6XX_RB_RBP_CNTL(.dword = 0u),
          RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
 -        RB_UNKNOWN_8E09(A7XX, .dword = 0x7u),
++    };
++    const struct fd_reg_pair static_pkt4_post_8e09[] = {
          RB_UNKNOWN_8E79(A7XX, .dword = 0u),
          VPC_DBG_ECO_CNTL(A7XX, .dword = 0x02000000u),
          VPC_LB_MODE_CNTL(A7XX, .dword = 0u),
-@@ -2450,6 +2505,10 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
-         st = emit_reg32(r);
-         if (st != NM_EMIT_OK) return st;
-     }
+@@ -2446,7 +2512,15 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+         RB_BIN_FOVEAT(A7XX, .dword = 0u),
+         RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
+     };
+-    for (const auto &r : static_pkt4) {
++    for (const auto &r : static_pkt4_pre_8e09) {
++        st = emit_reg32(r);
++        if (st != NM_EMIT_OK) return st;
++    }
 +    if (emit_rb_8e09) {
 +        st = emit_reg32(RB_UNKNOWN_8E09(A7XX, .dword = rb_8e09_val));
 +        if (st != NM_EMIT_OK) return st;
 +    }
- 
-     const uint32_t uche_0e10_to_0e12[3] = {
-         0u,
-@@ -2936,3 +2995,16 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
++    for (const auto &r : static_pkt4_post_8e09) {
+         st = emit_reg32(r);
+         if (st != NM_EMIT_OK) return st;
+     }
+@@ -2936,3 +3010,20 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
  }
  
  } // namespace nm::pm4
@@ -211,11 +240,24 @@ index 1288bb9..d9fe30f 100644
 +    else if (mode > 0) enc = static_cast<uint64_t>(value);
 +    nm::pm4::g_a735_rb_8e09_override.store(enc, std::memory_order_relaxed);
 +}
++
++extern "C" int nm_pm4_a740_test_parse_u32_strict(const char *s, uint32_t *out) {
++    return nm::pm4::parse_u32_strict(s, out) ? 1 : 0;
++}
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index f179518..cc57fbd 100644
+index f179518..c5db49e 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -19229,6 +19229,226 @@ int main(int argc, char **argv) {
+@@ -22,6 +22,8 @@
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
+ 
++extern "C" int nm_pm4_a740_test_parse_u32_strict(const char *s, uint32_t *out);
++
+ // Last value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH in a PM4 word stream.
+ static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
+     bool found = false;
+@@ -19229,6 +19231,284 @@ int main(int argc, char **argv) {
          nm_pm4_a740_set_a735_bw_sysmem_override(-1);
          std::printf("PASS: muyu_a735_bw_sysmem_selection\n");
      }
@@ -432,6 +474,64 @@ index f179518..cc57fbd 100644
 +            assert(r8e09.size() == 1u && r8e09[0] == 0x7u);
 +            auto ccu = scan_reg_values(words.data(), words.size(), reg_ccu_cache);
 +            assert(std::find(ccu.begin(), ccu.end(), exp_a740_full) != ccu.end());
++        }
++
++        // 4. Verify strict u32 env parser rejects signs, leading whitespace, overflow, and trailing garbage.
++        auto expect_ok = [&](const char *s, uint32_t expected) {
++            uint32_t v = 0xDEADBEEFu;
++            assert(nm_pm4_a740_test_parse_u32_strict(s, &v) == 1 && v == expected);
++        };
++        auto expect_bad = [&](const char *s) {
++            uint32_t v = 0xDEADBEEFu;
++            assert(nm_pm4_a740_test_parse_u32_strict(s, &v) == 0 && v == 0xDEADBEEFu);
++        };
++        expect_ok("0", 0u);
++        expect_ok("0x0", 0u);
++        expect_ok("0x00800000", 0x00800000u);
++        expect_ok("4294967295", 0xFFFFFFFFu);
++        expect_ok("0xffffffff", 0xFFFFFFFFu);
++        expect_ok("0777", 0777u);
++        expect_bad(nullptr);
++        expect_bad("");
++        expect_bad(" ");
++        expect_bad(" 0");
++        expect_bad("\t0x1");
++        expect_bad("-1");
++        expect_bad("+1");
++        expect_bad("0x100000000");
++        expect_bad("4294967296");
++        expect_bad("999999999999999999999999999");
++        expect_bad("0x7abcx");
++        expect_bad("7 ");
++
++        // 5. Verify RB_UNKNOWN_8E09 is emitted in-place (immediately after RB_CCU_DBG_ECO_CNTL, before RB_UNKNOWN_8E79).
++        {
++            const uint32_t reg_ccu_dbg = static_cast<uint32_t>(RB_CCU_DBG_ECO_CNTL(A7XX, .dword = 0u).reg);
++            const uint32_t reg_8e79 = static_cast<uint32_t>(RB_UNKNOWN_8E79(A7XX, .dword = 0u).reg);
++            auto find_pkt4_idx = [](const std::vector<uint32_t> &words, uint32_t target) -> int {
++                for (size_t i = 0; i < words.size();) {
++                    const uint32_t hdr = words[i];
++                    const uint32_t type = hdr >> 28u;
++                    if (type == 4u) {
++                        const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
++                        const uint32_t cnt = hdr & 0x7Fu;
++                        for (uint32_t k = 0; k < cnt && i + 1u + k < words.size(); ++k) {
++                            if (reg + k == target) return static_cast<int>(i);
++                        }
++                        i += 1u + cnt;
++                    } else if (type == 7u) {
++                        i += 1u + (hdr & 0x7FFFu);
++                    } else {
++                        break;
++                    }
++                }
++                return -1;
++            };
++            auto words = emit_a735_gmem_batch(NM_ADRENO740_CHIP_ID);
++            const int i_ccu_dbg = find_pkt4_idx(words, reg_ccu_dbg);
++            const int i_8e09 = find_pkt4_idx(words, reg_8e09);
++            const int i_8e79 = find_pkt4_idx(words, reg_8e79);
++            assert(i_ccu_dbg >= 0 && i_8e09 > i_ccu_dbg && i_8e79 > i_8e09);
 +        }
 +
 +        nm_pm4_a740_set_a735_uche_cache_ways_override(0, 0u);
