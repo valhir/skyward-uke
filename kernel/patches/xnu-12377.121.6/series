@@ -168,3 +168,9 @@ local/kperf-timebase-scale-no-division.patch
 local/xnuconfig-timebase-trap-count.patch
 local/muyu-cpuidle-raw-residency-sysctl.patch
 local/gpucache-system-shader-cache-view.patch
+local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
+local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch
+local/native-ktrace-bg-policy.patch
+local/xnuconfig-work-interval-counters.patch
+local/arm64-connectivity-tg-isolation.patch
+local/macos-locationd-state-deadlock.patch

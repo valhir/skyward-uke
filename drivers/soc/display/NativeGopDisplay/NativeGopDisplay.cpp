@@ -63,6 +63,7 @@
 #include "GopRefresh.h"                        // the fixed refresh contract (native-gop-display-120=1; tests/gop_host.cpp)
 #include "SwapChainTimeline.h"                 // 120 Hz triple-buffered swap_wait retirement & VBlank timeline
 #include "GopColorLog.h"                       // the Night Shift observer (native-gop-display-color-log=1; tests/gop_host.cpp)
+#include "GopFrameInfo.h"                      // FrameInfo key enumeration (tests/gop_host.cpp)
 #include "GopShot.h"
 #include "GopShotDiagnostics.h"
 #include "CopyRows.h"
@@ -372,6 +373,7 @@ public:
     IOReturn setBrightnessCorrection(unsigned int) override;                            // slot 314: its brightness correction
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
+    bool finfo_support_io_shared_queue() override;
     IOReturn factory_portal(void *, task *) override;
     IOReturn executeFactoryConfigurations_gated() override;
     IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) override;
@@ -5235,13 +5237,15 @@ IOReturn NativeGopDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type
     at<uint32_t>(request, kNotifyMask) = mask;
     return kIOReturnSuccess;
 }
-// macOS 27.3 AppleParavirtDisplay delivers frame presentation telemetry via SwapInfo (type 3),
-// RelbufInfo, and SwapNotify rather than AppleCLCD2's private supported_frame_info tag catalog.
-IOReturn NativeGopDisplay::supported_frame_info(unsigned int, unsigned int *count, char (*)[64], unsigned int *)
+IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*key)[64], unsigned int *mask)
 {
-    if (count) *count = 0;
-    return kIOReturnUnsupported;
+    if (!count || !key || !mask)
+        return kIOReturnBadArgument;
+    return gopframeinfo::supported(index, count, key, mask) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
+// The family's add_notification_gated skips setAsyncReference64 when slot 461 returns true; type-3 notifications
+// here still go through do_swap_info_notify_gated's classic OSAsyncReference64 transport.
+bool NativeGopDisplay::finfo_support_io_shared_queue() {return false;}
 IOReturn NativeGopDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}

@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 94
+local = 100
 platform = 3
 
 [categories]
@@ -984,3 +984,38 @@ risk = "适配自 UniXNU gpucache-system-shader-cache-view.patch；创建 /priva
 duplicate_check = "改编自 UniXNU profiles/os/macos-27.3-26C5035r/patches/xnu-12377/gpucache-system-shader-cache-view.patch，未发现与本索引中其他条目重复"
 
 
+[patches."local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: build the footprint_suspend sysctls only in DEBUG kernels"
+risk = "仅在 DEBUG 内核注册 vm.footprint_suspend(_allowed)，消除 DEVELOPMENT 内核语音合成 AU 日志刷屏；源自 erhai d2bca96"
+duplicate_check = "从 onepluspad-2pro-macos@d2bca96fff687ab6875790f2ed3b8900afb0db9e 直接移植，无重复"
+
+[patches."local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch"]
+classification = "generic_k27"
+summary = "[PATCH] codesign: pass exec and the caller in launch constraint data"
+risk = "导出 launch_constraint_data_get_is_exec / _get_caller_is_platform_binary / _get_caller_is_xpc_launcher 供 26C62+ AMFI 链接；struct 末尾追加字段，源自 erhai 1fc9d07a"
+duplicate_check = "从 onepluspad-2pro-macos@1fc9d07a 直接移植，无重复"
+
+[patches."local/native-ktrace-bg-policy.patch"]
+classification = "generic_k27"
+summary = "[PATCH] ktrace: disable background tailspind tracing unless ktrace-bg=1"
+risk = "DEVELOPMENT 内核默认禁用后台 tailspind ktrace（保留前台 ktrace/Instruments/spindump），减少 CPU 与 100 MiB kdebug 内存开销；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 直接移植，无重复"
+
+[patches."local/xnuconfig-work-interval-counters.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: count calls and missed deadlines by interval type"
+risk = "只读 sysctl kern.work_interval_stats 统计 work interval 创建/通知/超时及 ops 6/7/8 次数，零行为变更；源自 UniXNU 8b3aae6"
+duplicate_check = "从 UniXNU@8b3aae6 重锚至本仓 sys_work_interval.c，无重复"
+
+[patches."local/arm64-connectivity-tg-isolation.patch"]
+classification = "generic_k27"
+summary = "[PATCH] sched: isolate connectivity/audio daemons into strict-timer thread groups"
+risk = "将 airportd/wifid/bluetoothd/sharingd/wifip2pd/mDNSResponder/configd/coreaudiod 隔离至独立 STRICT_TIMERS TG，零 struct task/image_params ABI 变更；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 直接移植，无重复"
+
+[patches."local/macos-locationd-state-deadlock.patch"]
+classification = "generic_k27"
+summary = "[PATCH] exec: inject OS_ACTIVITY_MODE=off for locationd to avoid os_state deadlock"
+risk = "为 /usr/libexec/locationd 默认注入 OS_ACTIVITY_MODE=off（locationd-state-fix=0 可禁用），避免 macOS 27.3 os_state AB-BA 死锁；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 重锚至本仓 kern_exec.c，无重复"

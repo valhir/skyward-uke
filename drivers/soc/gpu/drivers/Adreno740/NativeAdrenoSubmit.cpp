@@ -50,7 +50,7 @@ extern "C" {volatile uint32_t native_uke_replay_skipped;}
 extern "C" {volatile uint32_t native_uke_ib_zero[12];}
 extern "C" int proc_selfpid(void);
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
-extern "C" {volatile uint32_t native_adreno_stall_job[24];volatile uint32_t native_adreno_stall_ib2[17];}
+extern "C" {volatile uint32_t native_adreno_stall_job[24];volatile uint32_t native_adreno_stall_ib2[17];volatile uint32_t native_adreno_preempt_nudges;}
 /* Also at the snapshot: [0] the first ring index, then 48 ring words from 32 before the read pointer; each thread's SQE PC and packet
  * (BR pc, BR packet, BV pc, BV packet); and the BR IB1 window of native_adreno_stall_mem read as the GPU translates it: [0] its first
  * dword index, then 16 words from DRAM at the physical addresses the job's tables give (0xdeadbeef: no valid leaf, 0xdeadbee1: no DRAM read). */
@@ -286,6 +286,19 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
                 (void)ring(0)->progressState(progress);
                 preempt_.noteTimeout(progress);
                 markPreemptDead(2);
+                return;
+            }
+            /* An MMIO STOP written just as the SQE finishes a ring and parks in waitin (RPTR == WPTR, RBBM_STATUS == 1) never
+             * triggers a Level-1 switch until CP_RB_WPTR moves across a CP_CONTEXT_SWITCH_YIELD. Nudge at most twice before 1 s. */
+            if(!preempt_dead_ && preempt_nudges_<PreemptNudgeMax) {
+                const uint32_t threshold=preempt_nudges_==0?PreemptNudgeFirstUs:PreemptNudgeSecondUs;
+                uint32_t hw_wptr=0;
+                if(preempt_.timedOut(threshold) && preempt_.idleStuck(&hw_wptr)) {
+                    NativeAdrenoRing *const loaded=ring(preempt_.loaded());
+                    ++preempt_nudges_;
+                    if(loaded && loaded->nudgePreemptYield(hw_wptr)==kIOReturnSuccess)
+                        native_adreno_preempt_nudges=native_adreno_preempt_nudges+1;
+                }
             }
             return;
         }
@@ -304,7 +317,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         if(!first)continue;
         if(i!=0 && high) {
             const uint64_t since=first->submit_us>low_service_us_?first->submit_us:low_service_us_;
-            if(!(now && since && now-since>PreemptAgingUs))continue;
+            if(!(now && since && now>since && now-since>preempt_aging_us_))continue;
         }
         /* The incoming ring's preemption record keeps what it was given at setup and what the CP saved into it when it switched the
          * ring out (read pointer, info, errno); only the write pointer the CP resumes at is given again before every switch. */
@@ -315,7 +328,7 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
+        if(preempt_.trigger(i,true)) {incoming->clearRestoreWptr();preempt_nudges_=0;aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
         /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
          * jobs already queued on it are replayed by the restart the hang check asks for. */
         preempt_.noteSkipped();
@@ -331,9 +344,11 @@ bool NativeAdrenoSubmit::completeSwitch()
     NativeAdrenoRing *const now=ring(preempt_.loaded());
     for(unsigned i=0;i<ring_count_;++i)ring(i)->setCurrent(false);
     if(!now) {markPreemptDead(6);return false;}
+    preempt_nudges_=0;
     now->setCurrent(true);
+    const bool restored=now->restorePending();
     if(now->restoreWptr()) {markPreemptDead(6);return false;}
-    preempt_.noteRestoredWptr();
+    if(restored)preempt_.noteRestoredWptr();
     if(!preempt_.releaseKeepalive()) {markPreemptDead(7);return false;}
     if(preempt_.loaded()==1) {
         low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
@@ -441,11 +456,47 @@ bool NativeAdrenoSubmit::fenceProgressLockless(uint32_t *submitted,uint32_t *ret
     }
     return false;
 }
+bool NativeAdrenoSubmit::bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const
+{
+    if(!r0_sub || !r0_hw || !r1_sub || !r1_hw)return false;
+    for(unsigned attempt=0;attempt<4096;++attempt) {
+        const uint32_t s1=__atomic_load_n(&fence_seq_,__ATOMIC_ACQUIRE);
+        if(s1&1u) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield":::"memory");
+#endif
+            continue;
+        }
+        const bool active=__atomic_load_n(&lockless_.active,__ATOMIC_RELAXED);
+        const bool recovering=__atomic_load_n(&lockless_.recovering,__ATOMIC_RELAXED);
+        const uint32_t count=__atomic_load_n(&lockless_.ring_count,__ATOMIC_RELAXED);
+        const uint32_t s0=count>0?__atomic_load_n(&lockless_.ring_last[0],__ATOMIC_RELAXED):0;
+        const uint32_t s1_last=count>1?__atomic_load_n(&lockless_.ring_last[1],__ATOMIC_RELAXED):0;
+        NativeAdrenoRing *const r0=count>0?__atomic_load_n(&rings_[0],__ATOMIC_RELAXED):nullptr;
+        NativeAdrenoRing *const r1=count>1?__atomic_load_n(&rings_[1],__ATOMIC_RELAXED):nullptr;
+        uint32_t done[2]={0,0};
+        bool hw_ok=true;
+        if(active && !recovering) {
+            if(count>0 && s0)hw_ok=r0 && !r0->poisoned() && r0->fenceWordLockless(&done[0]);
+            if(hw_ok && count>1 && s1_last)hw_ok=r1 && !r1->poisoned() && r1->fenceWordLockless(&done[1]);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint32_t s2=__atomic_load_n(&fence_seq_,__ATOMIC_ACQUIRE);
+        if(s1!=s2)continue;
+        if(!active || recovering || !hw_ok || (!s0 && !s1_last))return false;
+        *r0_sub=s0;
+        *r0_hw=s0?done[0]:0;
+        *r1_sub=s1_last;
+        *r1_hw=s1_last?done[1]:0;
+        return true;
+    }
+    return false;
+}
 IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on)
 {
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(outstanding())return kIOReturnBusy;
-    if(!on) {preempt_on_=false;ring_count_=1;rings_[1]=nullptr;publishLocklessState();return kIOReturnSuccess;}
+    if(!on) {preempt_on_=false;ring_count_=1;rings_[1]=nullptr;preempt_nudges_=0;publishLocklessState();return kIOReturnSuccess;}
     if(!high || !low || high==low)return kIOReturnBadArgument;
     if(!high->preemption() || !low->preemption())return kIOReturnBadArgument;
     for(unsigned i=0;i<NativeAdrenoPreemptRingCount;++i)
@@ -462,8 +513,14 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
         if(r->resetExecutedTable(ttbr0))return kIOReturnIOError;
         (void)r->writePreemptRecord(setup.pages.record_cpu[i]);
     }
+    uint32_t aging=PreemptAgingDefaultUs;
+    if(PE_parse_boot_argn("gpu-preempt-aging-us",&aging,sizeof aging)) {
+        if(aging<PreemptAgingMinUs)aging=PreemptAgingMinUs;
+        else if(aging>PreemptAgingMaxUs)aging=PreemptAgingMaxUs;
+    }
+    preempt_aging_us_=aging;preempt_nudges_=0;
     rings_[0]=high;rings_[1]=low;ring_count_=2;
-    gpuTraceEvent(GpuTraceConfig,0,2,setup.mode,table_mode_,PreemptSwitchTimeoutUs,PreemptAgingUs,PreemptAgingSliceUs);
+    gpuTraceEvent(GpuTraceConfig,0,2,setup.mode,table_mode_,PreemptSwitchTimeoutUs,preempt_aging_us_,PreemptAgingSliceUs);
     high->setCurrent(true);low->setCurrent(false);
     preempt_setup_=setup;low_service_us_=low_slice_until_=0;aging_grant_=false;
     const IOReturn attached_preempt=preempt_.attach(&setup.io,setup.pages,0,setup.now,setup.clock);
@@ -1256,6 +1313,11 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     if(!last)return kIOReturnSuccess;
     /* A job on either non-loaded ring that the CP cannot reach (preempt_dead_, or stranded while the loaded ring is idle). */
     if(preemption()) {
+        if(preempt_.inFlight() && !preempt_dead_) {
+            const uint32_t before_nudges=preempt_nudges_;
+            driveSwitch(nullptr);
+            if(preempt_nudges_!=before_nudges)return kIOReturnSuccess;
+        }
         const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
         const uint32_t loaded=preempt_.loaded();
         const bool reachable=!preempt_.inFlight() && !pendingOn(loaded);
@@ -1379,7 +1441,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     /* The restart's CP init ran on the first ring: it is the one the CP runs and every replayed job goes there, whatever ring it
      * came from (the words are ring-agnostic and their fence numbers are kept, so each waiter still finds its value). */
     if(preemption()) {
-        preempt_.restart(0);low_service_us_=low_slice_until_=0;aging_grant_=false;
+        preempt_.restart(0);low_service_us_=low_slice_until_=0;aging_grant_=false;preempt_nudges_=0;
         ring(0)->setCurrent(true);
         (void)ring(1)->restartSecondary(hung);
         ring(1)->setCurrent(false);
