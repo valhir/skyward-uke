@@ -82,6 +82,25 @@ WARN_FLAGS=(-Wall -Wextra -Werror)
   -o "$TMP/muyu_memory_reassert_host"
 "$TMP/muyu_memory_reassert_host"
 
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KContext.c" -o "$TMP/ArmSmmu4KContext.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KProgram.c" -o "$TMP/ArmSmmu4KProgram.o"
+"$CC" -std=c11 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$GPU_DIR/kits/ArmSmmu4K" \
+  -c "$GPU_DIR/kits/ArmSmmu4K/ArmSmmu4KLive.c" -o "$TMP/ArmSmmu4KLive.o"
+"$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
+  -I "$TESTS_DIR/stubs_mem" -I "$GPU_DIR/drivers/Adreno740" -I "$GPU_DIR/kits/ArmSmmu4K" \
+  "$TESTS_DIR/muyu_smmu_table_pages_host.cpp" \
+  "$GPU_DIR/drivers/Adreno740/NativeAdrenoSmmuMemory.cpp" \
+  "$TMP/ArmSmmu4KLive.o" \
+  "$TMP/ArmSmmu4KProgram.o" \
+  "$TMP/ArmSmmu4KContext.o" \
+  -o "$TMP/muyu_smmu_table_pages_host"
+"$TMP/muyu_smmu_table_pages_host"
+
 "$CXX" -std=c++20 "${WARN_FLAGS[@]}" "${SAN_FLAGS[@]}" \
   -I "$GPU_DIR/drivers/Adreno740" \
   "$TESTS_DIR/muyu_mailbox_backoff_host.cpp" \

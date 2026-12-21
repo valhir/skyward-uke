@@ -1474,20 +1474,13 @@ static void testSm8635RefreshAnd144HzModes() {
 }
 
 static void testPageGranularity4kAnd16k() {
-  constexpr uint64_t kDpuSmmuPageBytes = 4096;
-  auto validCpuPageSize = [](uint64_t ps) { return ps >= kDpuSmmuPageBytes && (ps & (ps - 1)) == 0; };
-  auto aperturePageAt = [&](uint64_t pa, uint64_t ps, auto contains, auto valid) {
-    if (!validCpuPageSize(ps) || (pa & (kDpuSmmuPageBytes - 1)) != 0) return false;
-    const uint64_t pn = pa / ps;
-    return pn <= UINT32_MAX && contains(pa) && valid(uint32_t(pn));
-  };
   uint32_t seenPn = 0;
   uint64_t seenPa = 0;
-  // 4 KiB equivalence with pa >> 12
-  CHECK(aperturePageAt(0x880001000ull, 4096, [&](uint64_t p) { seenPa = p; return true; },
-                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  // 4 KiB equivalence with pa >> 12 (exercises the real DpuFlip.h helpers)
+  CHECK(flip::aperturePageForSize(0x880001000ull, 4096, [&](uint64_t p) { seenPa = p; return true; },
+                                  [&](uint32_t pn) { seenPn = pn; return true; }));
   CHECK(seenPa == 0x880001000ull && seenPn == uint32_t(0x880001000ull >> 12));
-  CHECK(!aperturePageAt(0x880001800ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(!flip::aperturePageForSize(0x880001800ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
   // 16 KiB CPU page: all four 4 KiB SMMU subpages (+0/+4K/+8K/+12K) map to the same ppnum_t;
   // non-4K-aligned offsets remain rejected; SMMU 4 KiB constants stay untouched.
   static_assert(smmu::kSlotBytes / 4096 == smmu::kSlotPages);
@@ -1497,26 +1490,47 @@ static void testPageGranularity4kAnd16k() {
     seenPn = 0;
     seenPa = 0;
     const uint64_t subPa = kBase16k + sub;
-    CHECK(aperturePageAt(subPa, 16384, [&](uint64_t p) { seenPa = p; return true; },
-                         [&](uint32_t pn) { seenPn = pn; return true; }));
+    CHECK(flip::aperturePageForSize(subPa, 16384, [&](uint64_t p) { seenPa = p; return true; },
+                                    [&](uint32_t pn) { seenPn = pn; return true; }));
     CHECK(seenPa == subPa && seenPn == expectedPn16k);
   }
-  CHECK(!aperturePageAt(kBase16k + 0x0800ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
-  CHECK(!aperturePageAt(kBase16k + 0x1800ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
-  CHECK(!aperturePageAt(kBase16k + 0x3001ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(!flip::aperturePageForSize(kBase16k + 0x0800ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(!flip::aperturePageForSize(kBase16k + 0x1800ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(!flip::aperturePageForSize(kBase16k + 0x3001ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  // Cached pmap_valid_page lookup deduplicates within a 16 KiB CPU page while still checking
+  // arm_aperture_contains_pa() on every 4 KiB subpage (including holes inside the 16 KiB page).
+  uint32_t lastPn = 0;
+  bool havePn = false;
+  unsigned containsCalls = 0, validCalls = 0;
+  for (uint64_t sub : {0x0000ull, 0x1000ull, 0x2000ull, 0x3000ull}) {
+    CHECK(flip::aperturePageCachedForSize(kBase16k + sub, 16384, lastPn, havePn,
+                                          [&](uint64_t) { ++containsCalls; return true; },
+                                          [&](uint32_t pn) { ++validCalls; return pn == expectedPn16k; }));
+  }
+  CHECK(containsCalls == 4 && validCalls == 1);
+  // Next 16 KiB page triggers one new pmap_valid_page call.
+  CHECK(flip::aperturePageCachedForSize(kBase16k + 0x4000ull, 16384, lastPn, havePn,
+                                        [&](uint64_t) { ++containsCalls; return true; },
+                                        [&](uint32_t pn) { ++validCalls; return pn == expectedPn16k + 1; }));
+  CHECK(containsCalls == 5 && validCalls == 2);
+  // A 4 KiB aperture hole inside the same cached 16 KiB CPU page must still fail.
+  CHECK(!flip::aperturePageCachedForSize(kBase16k + 0x5000ull, 16384, lastPn, havePn,
+                                         [&](uint64_t p) { return p != kBase16k + 0x5000ull; },
+                                         [&](uint32_t) { ++validCalls; return true; }));
+  CHECK(validCalls == 2);
   // Invalid page sizes and ppnum_t overflow rejected (including +12K inside max valid 16 KiB page)
   for (uint64_t bad : {0ull, 512ull, 2048ull, 12288ull, 16385ull}) {
-    CHECK(!validCpuPageSize(bad));
-    CHECK(!aperturePageAt(0x880000000ull, bad, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+    CHECK(!flip::validCpuPageSize(bad));
+    CHECK(!flip::aperturePageForSize(0x880000000ull, bad, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
   }
-  CHECK(!aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 4096ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
-  CHECK(aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 4096ull, 16384, [](uint64_t) { return true; },
-                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(!flip::aperturePageForSize(uint64_t(UINT32_MAX + 1ull) * 4096ull, 4096, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(flip::aperturePageForSize(uint64_t(UINT32_MAX + 1ull) * 4096ull, 16384, [](uint64_t) { return true; },
+                                  [&](uint32_t pn) { seenPn = pn; return true; }));
   CHECK(seenPn == 0x40000000u);
-  CHECK(aperturePageAt(uint64_t(UINT32_MAX) * 16384ull + 0x3000ull, 16384, [](uint64_t) { return true; },
-                       [&](uint32_t pn) { seenPn = pn; return true; }));
+  CHECK(flip::aperturePageForSize(uint64_t(UINT32_MAX) * 16384ull + 0x3000ull, 16384, [](uint64_t) { return true; },
+                                  [&](uint32_t pn) { seenPn = pn; return true; }));
   CHECK(seenPn == UINT32_MAX);
-  CHECK(!aperturePageAt(uint64_t(UINT32_MAX + 1ull) * 16384ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
+  CHECK(!flip::aperturePageForSize(uint64_t(UINT32_MAX + 1ull) * 16384ull, 16384, [](uint64_t) { return true; }, [](uint32_t) { return true; }));
 }
 
 static void testDpuSmmuDirtyCleanAndTlb() {

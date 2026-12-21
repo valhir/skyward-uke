@@ -386,7 +386,9 @@ volatile uint64_t *NativeAdrenoTablePages::findPage(void *ctx, uint64_t phys) {
 int NativeAdrenoTablePages::overlapsPages(void *ctx, uint64_t p, uint64_t b) {
     return FakeTableStore::overlapsFn(ctx, p, b);
 }
-IOReturn NativeAdrenoTablePages::begin(unsigned output_bits) {
+IOReturn NativeAdrenoTablePages::begin(unsigned output_bits, size_t backing_byte_budget) {
+    backing_page_bytes_ = 4096;
+    backing_budget_ = backing_byte_budget;
     limit_ = 1ull << output_bits;
     provider_ = {gActiveTableStore, allocatePage, findPage, overlapsPages};
     return kIOReturnSuccess;

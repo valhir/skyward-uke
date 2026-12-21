@@ -326,30 +326,13 @@ struct Cookie {
   unsigned references = 1;   // window, plus any in-flight readouts
 };
 
-constexpr uint64_t kDpuSmmuPageBytes = 4096;
-
-bool validCpuPageSize(uint64_t ps)
-{
-  return ps >= kDpuSmmuPageBytes && (ps & (ps - 1)) == 0;
-}
-
-template <class ContainsPa, class ValidPage>
-bool aperturePageForSize(uint64_t pa, uint64_t ps, ContainsPa containsPa, ValidPage validPage)
-{
-  // DPU/SMMU hardware descriptors are 4 KiB pages; under 16 KiB CPU pages,
-  // +4K/+8K/+12K subpages belong to the same CPU ppnum_t (pa / ps).
-  if (!validCpuPageSize(ps) || (pa & (kDpuSmmuPageBytes - 1)) != 0) return false;
-  const uint64_t pn = pa / ps;
-  return pn <= UINT32_MAX && containsPa(pa) && validPage(ppnum_t(pn));
-}
-
 bool aperturePage(uint64_t pa)
 {
   // The allocator can supply pages outside the boot aperture after a server restart.
   // Use XNU's bank/hole map, also used by phystokv_range, rather than a contiguous envelope.
-  return aperturePageForSize(pa, uint64_t(page_size),
-                             [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
-                             [](ppnum_t pn) { return pmap_valid_page(pn) != 0; });
+  return flip::aperturePageForSize(pa, uint64_t(page_size),
+                                   [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
+                                   [](uint32_t pn) { return pmap_valid_page(ppnum_t(pn)) != 0; });
 }
 
 // The 4 KiB pages of md (at most max); false with why when a segment is not 4 KiB aligned or there are too many.
@@ -629,7 +612,7 @@ class KernelHw {
                             [](uint64_t pa, unsigned &attr) {
                               if (!aperturePage(pa)) return false;
                               const uint64_t ps = uint64_t(page_size);
-                              if (!validCpuPageSize(ps)) return false;
+                              if (!flip::validCpuPageSize(ps)) return false;
                               const uint64_t pn = pa / ps;
                               if (pn > UINT32_MAX) return false;
                               attr = pmap_cache_attributes(ppnum_t(pn));
@@ -641,14 +624,24 @@ class KernelHw {
     if (offset > smmu::kSlotBytes || bytes > smmu::kSlotBytes - offset) return false;
     // Use the same wired pages the DPU sees. The DRAM aperture is used solely for maintenance.
     // Bound each contiguous run and finish its DSB on the issuing CPU.
+    // Under 16 KiB CPU pages, deduplicate pmap_valid_page() per ppnum_t while checking
+    // arm_aperture_contains_pa() on every 4 KiB SMMU subpage.
+    const uint64_t ps = uint64_t(page_size);
+    uint32_t lastValidPn = 0;
+    bool haveValidPn = false;
+    auto checkPage = [&](uint64_t pa) {
+      return flip::aperturePageCachedForSize(pa, ps, lastValidPn, haveValidPn,
+                                             [](uint64_t p) { return arm_aperture_contains_pa(p) != 0; },
+                                             [](uint32_t pn) { return pmap_valid_page(ppnum_t(pn)) != 0; });
+    };
     while (bytes) {
       const uint64_t index = offset >> 12, inPage = offset & 4095;
       const uint64_t page = ptes[index] & smmu::kOutMask;
-      if (!aperturePage(page)) return false;
+      if (!checkPage(page)) return false;
       vm_size_t run = bytes < 4096 - inPage ? bytes : 4096 - inPage;
       for (unsigned i = 1; i < 64 && run < bytes; ++i) {
         const uint64_t next = ptes[index + i] & smmu::kOutMask;
-        if (next != page + uint64_t(i) * 4096 || !aperturePage(next)) break;
+        if (next != page + uint64_t(i) * 4096 || !checkPage(next)) break;
         run += bytes - run < 4096 ? bytes - run : 4096;
       }
       const vm_offset_t va = phystokv_range(page + inPage, &run);
