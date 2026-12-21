@@ -62,6 +62,68 @@ SM8635_LLCC_READ_ONLY_RANGES = (
     (SM8635_LLCC_BROADCAST_BASE, SM8635_LLCC_BROADCAST_SIZE, "llcc-broadcast"),
 )
 
+# SM8635 (cliffs / muyu) strictly read-only s2idle / PM audit windows.
+# Mirrors kSm8635PmReadOnlyRanges and kSm8635RpmhReadOnlyRanges in DevProxyPolicy.h.
+SM8635_AOSS_QMP_BASE = 0x0C300000
+SM8635_AOSS_QMP_SIZE = 0x00000400
+SM8635_IPCC_BASE = 0x00406000
+SM8635_IPCC_SIZE = 0x00001000
+SM8635_TLMM_BASE = 0x0F100000
+SM8635_TLMM_PIN_SIZE = 0x00001000
+SM8635_TLMM_WAKE_GPIO80_BASE = SM8635_TLMM_BASE + 80 * SM8635_TLMM_PIN_SIZE
+SM8635_TLMM_WAKE_GPIO95_BASE = SM8635_TLMM_BASE + 95 * SM8635_TLMM_PIN_SIZE
+SM8635_TLMM_WAKE_GPIO97_BASE = SM8635_TLMM_BASE + 97 * SM8635_TLMM_PIN_SIZE
+SM8635_TLMM_WAKE_GPIO99_BASE = SM8635_TLMM_BASE + 99 * SM8635_TLMM_PIN_SIZE
+SM8635_TLMM_WAKE_GPIO100_BASE = SM8635_TLMM_BASE + 100 * SM8635_TLMM_PIN_SIZE
+SM8635_PM_READ_ONLY_RANGES = (
+    (SM8635_AOSS_QMP_BASE, SM8635_AOSS_QMP_SIZE, "aoss-qmp"),
+    (SM8635_IPCC_BASE, SM8635_IPCC_SIZE, "ipcc"),
+    (SM8635_TLMM_WAKE_GPIO80_BASE, SM8635_TLMM_PIN_SIZE, "tlmm-wake-gpio80"),
+    (SM8635_TLMM_WAKE_GPIO95_BASE, SM8635_TLMM_PIN_SIZE, "tlmm-wake-gpio95"),
+    (SM8635_TLMM_WAKE_GPIO97_BASE, SM8635_TLMM_PIN_SIZE, "tlmm-wake-gpio97"),
+    (SM8635_TLMM_WAKE_GPIO99_BASE, SM8635_TLMM_PIN_SIZE, "tlmm-wake-gpio99"),
+    (SM8635_TLMM_WAKE_GPIO100_BASE, SM8635_TLMM_PIN_SIZE, "tlmm-wake-gpio100"),
+)
+
+SM8635_APPS_RSC_DRV2_BASE = 0x17A20000
+SM8635_APPS_RSC_DRV2_SIZE = 0x00010000
+SM8635_RPMH_READ_ONLY_RANGES = (
+    (SM8635_APPS_RSC_DRV2_BASE, SM8635_APPS_RSC_DRV2_SIZE, "apps-rsc-drv2"),
+)
+
+# SM8635 DPU 10.x strictly read-only cursor / pipe audit windows.
+# Mirrors kSm8635DpuReadOnlyRanges in DevProxyPolicy.h / DpuHw.h / DpuCursor.h.
+SM8635_DPU_MDSS_TOP_BASE = 0x0AE00000
+SM8635_DPU_MDSS_TOP_SIZE = 0x00002000
+SM8635_DPU_VIG0_BASE = 0x0AE05000
+SM8635_DPU_VIG1_BASE = 0x0AE07000
+SM8635_DPU_CTL_BASE = 0x0AE16000
+SM8635_DPU_CTL_SIZE = 0x00004000
+SM8635_DPU_DMA0_BASE = 0x0AE25000
+SM8635_DPU_DMA1_BASE = 0x0AE27000
+SM8635_DPU_DMA2_BASE = 0x0AE29000
+SM8635_DPU_DMA3_BASE = 0x0AE2B000
+SM8635_DPU_DMA4_BASE = 0x0AE2D000
+SM8635_DPU_PIPE_SIZE = 0x00001000
+SM8635_DPU_LM_BASE = 0x0AE45000
+SM8635_DPU_LM_SIZE = 0x00004000
+SM8635_DPU_READ_ONLY_RANGES = (
+    (SM8635_DPU_MDSS_TOP_BASE, SM8635_DPU_MDSS_TOP_SIZE, "dpu-mdss-top"),
+    (SM8635_DPU_VIG0_BASE, SM8635_DPU_PIPE_SIZE, "dpu-vig0"),
+    (SM8635_DPU_VIG1_BASE, SM8635_DPU_PIPE_SIZE, "dpu-vig1"),
+    (SM8635_DPU_CTL_BASE, SM8635_DPU_CTL_SIZE, "dpu-ctl"),
+    (SM8635_DPU_DMA0_BASE, SM8635_DPU_PIPE_SIZE, "dpu-dma0"),
+    (SM8635_DPU_DMA1_BASE, SM8635_DPU_PIPE_SIZE, "dpu-dma1"),
+    (SM8635_DPU_DMA2_BASE, SM8635_DPU_PIPE_SIZE, "dpu-dma2"),
+    (SM8635_DPU_DMA3_BASE, SM8635_DPU_PIPE_SIZE, "dpu-dma3"),
+    (SM8635_DPU_DMA4_BASE, SM8635_DPU_PIPE_SIZE, "dpu-dma4"),
+    (SM8635_DPU_LM_BASE, SM8635_DPU_LM_SIZE, "dpu-lm"),
+)
+
+# SMEM@0x81d00000 sits inside DRAM / reserved-memory carveout and is strictly excluded from MMIO.
+SM8635_SMEM_CARVEOUT_BASE = 0x81D00000
+SM8635_SMEM_CARVEOUT_SIZE = 0x00200000
+
 
 class Status(IntEnum):
     OK = 0
@@ -142,6 +204,16 @@ def overlaps_llcc_read_only(addr: int, size: int) -> bool:
     return any(ranges_overlap(addr, size, base, rsize) for base, rsize, _ in SM8635_LLCC_READ_ONLY_RANGES)
 
 
+def overlaps_static_read_only(addr: int, size: int) -> bool:
+    all_ro = (
+        SM8635_LLCC_READ_ONLY_RANGES
+        + SM8635_PM_READ_ONLY_RANGES
+        + SM8635_RPMH_READ_ONLY_RANGES
+        + SM8635_DPU_READ_ONLY_RANGES
+    )
+    return any(ranges_overlap(addr, size, base, rsize) for base, rsize, _ in all_ro)
+
+
 @dataclass
 class PolicyConfig:
     """Client-side mirror of DevProxyPolicy for dry-run validation and mock transport."""
@@ -175,7 +247,7 @@ class PolicyConfig:
             return Status.OVERFLOW
         if self.overlaps_deny(addr, width):
             return Status.DRAM_EXCLUDED
-        if is_write and overlaps_llcc_read_only(addr, width):
+        if is_write and overlaps_static_read_only(addr, width):
             return Status.READ_ONLY
         for r in self.allow:
             if is_range_contained(addr, width, r.base, r.size):

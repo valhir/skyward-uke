@@ -34,6 +34,55 @@ constexpr uint64_t kSm8635LlccBank0CommonSize = 0x00001000ULL;
 constexpr uint64_t kSm8635LlccBroadcastBase = 0x25800000ULL;
 constexpr uint64_t kSm8635LlccBroadcastSize = 0x00022000ULL;
 
+// SM8635 (cliffs / muyu) read-only s2idle / PM audit windows.
+// Only repo/DT-verified non-DRAM MMIO bases are listed here:
+//   - aoss-qmp: MuyuAdspHw.h (MUYU_ADSP_AOSS 0x0c300000, size 0x400)
+//   - ipcc: MuyuAdspHw.h (MUYU_ADSP_IPCC 0x00406000)
+//   - tlmm-wake-gpio*: board.toml / TouchBoardMuyu.h / PianoIrq.h (base 0x0f100000, stride 0x1000).
+//     Exposes ONLY candidate wake/button pins (80, 95, 97, 99, 100); reserved GPIOs 8..11 and 56..60
+//     are strictly excluded (never read or mapped).
+// Excluded intentionally (documented in docs/S2IDLE-SM8635-AUDIT.md):
+//   - SMEM (0x81d00000, 0x200000): inside DRAM / reserved-memory carveout; never bypass deny[].
+//   - aop_cmd_db (0x81c60000, 0x20000): inside DRAM carveout; kSelRpmhRead only when declared in DT.
+//   - PDC (0x0b220000, spi_cfg conflict 0x174000f0 vs 0x164400f0) and RPMH_STATS (0x0c3f0000):
+//     unverified on live SM8635 FDT; omitted to avoid faulting on provisional addresses.
+//   - PMK8550 PON/RTC/SDAM2: SPMI SID 0 peripherals (not MMIO); use kSelSpmiRead.
+constexpr uint64_t kSm8635AossQmpBase = 0x0c300000ULL;
+constexpr uint64_t kSm8635AossQmpSize = 0x00000400ULL;
+constexpr uint64_t kSm8635IpccBase = 0x00406000ULL;
+constexpr uint64_t kSm8635IpccSize = 0x00001000ULL;
+constexpr uint64_t kSm8635TlmmBase = 0x0f100000ULL;
+constexpr uint64_t kSm8635TlmmPinSize = 0x00001000ULL;
+constexpr uint64_t kSm8635TlmmWakeGpio80Base = kSm8635TlmmBase + 80ULL * kSm8635TlmmPinSize;
+constexpr uint64_t kSm8635TlmmWakeGpio95Base = kSm8635TlmmBase + 95ULL * kSm8635TlmmPinSize;
+constexpr uint64_t kSm8635TlmmWakeGpio97Base = kSm8635TlmmBase + 97ULL * kSm8635TlmmPinSize;
+constexpr uint64_t kSm8635TlmmWakeGpio99Base = kSm8635TlmmBase + 99ULL * kSm8635TlmmPinSize;
+constexpr uint64_t kSm8635TlmmWakeGpio100Base = kSm8635TlmmBase + 100ULL * kSm8635TlmmPinSize;
+
+// SM8635 apps_rsc DRV-2 (muyu-sm8635-rpmh-drv2-pa.patch / MuyuAdspHw.h / BtHw.h / VideoHw.h / WifiHw.h).
+// Exposed strictly as 32-bit read-only via kSelRpmhRead (kFlagRpmhTcs | kFlagReadOnly) and write-blocked in MMIO.
+constexpr uint64_t kSm8635AppsRscDrv2Base = 0x17a20000ULL;
+constexpr uint64_t kSm8635AppsRscDrv2Size = 0x00010000ULL;
+
+// SM8635 DPU 10.x read-only cursor / pipe audit windows.
+// Kept in lockstep with drivers/soc/display/PianoDpu/DpuHw.h (kMdss 0x0ae00000, kMdp 0x0ae01000)
+// and DpuCursor.h (PE_OVERRIDE +0x38, SW_PIX_EXT 0x100/0x110/0x120, QoS 0x60/0x64/0x74/0x78/0x134,
+// LM blend op/const alpha, CTL_LAYER* / FETCH_ACTIVE).
+constexpr uint64_t kSm8635DpuMdssTopBase = 0x0ae00000ULL;
+constexpr uint64_t kSm8635DpuMdssTopSize = 0x00002000ULL;  // MDSS top (0x0ae00000) + DPU top (0x0ae01000)
+constexpr uint64_t kSm8635DpuVig0Base = 0x0ae05000ULL;     // kMdp + 0x04000
+constexpr uint64_t kSm8635DpuVig1Base = 0x0ae07000ULL;     // kMdp + 0x06000
+constexpr uint64_t kSm8635DpuCtlBase = 0x0ae16000ULL;      // kMdp + 0x15000 (CTL0..3)
+constexpr uint64_t kSm8635DpuCtlSize = 0x00004000ULL;
+constexpr uint64_t kSm8635DpuDma0Base = 0x0ae25000ULL;     // kMdp + 0x24000
+constexpr uint64_t kSm8635DpuDma1Base = 0x0ae27000ULL;     // kMdp + 0x26000
+constexpr uint64_t kSm8635DpuDma2Base = 0x0ae29000ULL;     // kMdp + 0x28000
+constexpr uint64_t kSm8635DpuDma3Base = 0x0ae2b000ULL;     // kMdp + 0x2a000
+constexpr uint64_t kSm8635DpuDma4Base = 0x0ae2d000ULL;     // kMdp + 0x2c000
+constexpr uint64_t kSm8635DpuPipeSize = 0x00001000ULL;
+constexpr uint64_t kSm8635DpuLmBase = 0x0ae45000ULL;       // kMdp + 0x44000 (LM0..3)
+constexpr uint64_t kSm8635DpuLmSize = 0x00004000ULL;
+
 struct StaticReadOnlyRange {
   uint64_t base;
   uint64_t size;
@@ -45,12 +94,53 @@ constexpr StaticReadOnlyRange kSm8635LlccReadOnlyRanges[] = {
     {kSm8635LlccBroadcastBase, kSm8635LlccBroadcastSize, "llcc-broadcast"},
 };
 
+constexpr StaticReadOnlyRange kSm8635PmReadOnlyRanges[] = {
+    {kSm8635AossQmpBase, kSm8635AossQmpSize, "aoss-qmp"},
+    {kSm8635IpccBase, kSm8635IpccSize, "ipcc"},
+    {kSm8635TlmmWakeGpio80Base, kSm8635TlmmPinSize, "tlmm-wake-gpio80"},
+    {kSm8635TlmmWakeGpio95Base, kSm8635TlmmPinSize, "tlmm-wake-gpio95"},
+    {kSm8635TlmmWakeGpio97Base, kSm8635TlmmPinSize, "tlmm-wake-gpio97"},
+    {kSm8635TlmmWakeGpio99Base, kSm8635TlmmPinSize, "tlmm-wake-gpio99"},
+    {kSm8635TlmmWakeGpio100Base, kSm8635TlmmPinSize, "tlmm-wake-gpio100"},
+};
+
+constexpr StaticReadOnlyRange kSm8635RpmhReadOnlyRanges[] = {
+    {kSm8635AppsRscDrv2Base, kSm8635AppsRscDrv2Size, "apps-rsc-drv2"},
+};
+
+constexpr StaticReadOnlyRange kSm8635DpuReadOnlyRanges[] = {
+    {kSm8635DpuMdssTopBase, kSm8635DpuMdssTopSize, "dpu-mdss-top"},
+    {kSm8635DpuVig0Base, kSm8635DpuPipeSize, "dpu-vig0"},
+    {kSm8635DpuVig1Base, kSm8635DpuPipeSize, "dpu-vig1"},
+    {kSm8635DpuCtlBase, kSm8635DpuCtlSize, "dpu-ctl"},
+    {kSm8635DpuDma0Base, kSm8635DpuPipeSize, "dpu-dma0"},
+    {kSm8635DpuDma1Base, kSm8635DpuPipeSize, "dpu-dma1"},
+    {kSm8635DpuDma2Base, kSm8635DpuPipeSize, "dpu-dma2"},
+    {kSm8635DpuDma3Base, kSm8635DpuPipeSize, "dpu-dma3"},
+    {kSm8635DpuDma4Base, kSm8635DpuPipeSize, "dpu-dma4"},
+    {kSm8635DpuLmBase, kSm8635DpuLmSize, "dpu-lm"},
+};
+
 inline bool isReadOnlyLlccName(const char *name)
 {
   if (!name || name[0] == '\0') return false;
   return strncmp(name, "cache-controller", 16) == 0 ||
          strncmp(name, "llcc-bank0-common", 17) == 0 ||
          strncmp(name, "llcc-broadcast", 14) == 0;
+}
+
+inline bool isReadOnlyAuditName(const char *name)
+{
+  if (!name || name[0] == '\0') return false;
+  return isReadOnlyLlccName(name) ||
+         strncmp(name, "aoss-qmp", 8) == 0 ||
+         strncmp(name, "ipcc", 4) == 0 ||
+         strncmp(name, "tlmm-wake-", 10) == 0 ||
+         strncmp(name, "apps-rsc", 8) == 0 ||
+         strncmp(name, "rsc@", 4) == 0 ||
+         strncmp(name, "dpu-", 4) == 0 ||
+         strncmp(name, "mdss_mdp", 8) == 0 ||
+         strncmp(name, "mdss-audit", 10) == 0;
 }
 
 // External method selectors for MuyuDevProxyUserClient.
@@ -252,6 +342,21 @@ inline bool rangesOverlap(uint64_t aBase, uint64_t aSize, uint64_t bBase, uint64
 inline bool overlapsLlccReadOnly(uint64_t addr, uint64_t size)
 {
   for (const auto &r : kSm8635LlccReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  return false;
+}
+
+inline bool overlapsStaticReadOnly(uint64_t addr, uint64_t size)
+{
+  if (overlapsLlccReadOnly(addr, size)) return true;
+  for (const auto &r : kSm8635PmReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  for (const auto &r : kSm8635RpmhReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  for (const auto &r : kSm8635DpuReadOnlyRanges) {
     if (rangesOverlap(addr, size, r.base, r.size)) return true;
   }
   return false;
@@ -539,8 +644,8 @@ class Policy {
   bool addAllow(uint64_t base, uint64_t size, uint32_t flags, const char *name)
   {
     if (size == 0u || !rangeFits64(base, size) || allowCount >= kMaxAllowRanges) return false;
-    // Enforce strictly read-only for any LLCC node or range overlapping SM8635 LLCC windows.
-    if (isReadOnlyLlccName(name) || overlapsLlccReadOnly(base, size)) {
+    // Enforce strictly read-only for any audit node or range overlapping SM8635 RO windows.
+    if (isReadOnlyAuditName(name) || overlapsStaticReadOnly(base, size)) {
       flags |= kFlagReadOnly;
     }
     Range &r = allow[allowCount++];
@@ -552,13 +657,14 @@ class Policy {
     return true;
   }
 
-  // Register canonical SM8635 LLCC read-only telemetry windows even when ADT omits
-  // cache-controller@25000000. Deny table always takes precedence.
-  uint32_t registerReadOnlyLlccRanges()
+  // Register a static table of strictly read-only MMIO windows.
+  // Deny table always takes precedence and must already be ready.
+  uint32_t registerStaticAllowReadOnly(const StaticReadOnlyRange *ranges, size_t count)
   {
-    if (!isDenyReady()) return 0u;
+    if (!isDenyReady() || !ranges) return 0u;
     uint32_t added = 0u;
-    for (const auto &r : kSm8635LlccReadOnlyRanges) {
+    for (size_t idx = 0u; idx < count; ++idx) {
+      const auto &r = ranges[idx];
       if (overlapsDeny(r.base, r.size)) continue;
       bool exists = false;
       for (uint32_t i = 0u; i < allowCount; ++i) {
@@ -569,6 +675,44 @@ class Policy {
         }
       }
       if (!exists && addAllow(r.base, r.size, kFlagReadOnly, r.name)) {
+        ++added;
+      }
+    }
+    return added;
+  }
+
+  // Register canonical SM8635 LLCC read-only telemetry windows even when ADT omits
+  // cache-controller@25000000. Deny table always takes precedence.
+  uint32_t registerReadOnlyLlccRanges()
+  {
+    return registerStaticAllowReadOnly(
+        kSm8635LlccReadOnlyRanges,
+        sizeof(kSm8635LlccReadOnlyRanges) / sizeof(kSm8635LlccReadOnlyRanges[0]));
+  }
+
+  // Register canonical SM8635 PM/s2idle, RPMh DRV-2, and DPU 10.x read-only audit windows.
+  // Deny table always takes precedence and must already be ready.
+  uint32_t registerReadOnlyAuditRanges()
+  {
+    if (!isDenyReady()) return 0u;
+    uint32_t added = 0u;
+    added += registerStaticAllowReadOnly(
+        kSm8635PmReadOnlyRanges,
+        sizeof(kSm8635PmReadOnlyRanges) / sizeof(kSm8635PmReadOnlyRanges[0]));
+    added += registerStaticAllowReadOnly(
+        kSm8635DpuReadOnlyRanges,
+        sizeof(kSm8635DpuReadOnlyRanges) / sizeof(kSm8635DpuReadOnlyRanges[0]));
+    for (const auto &r : kSm8635RpmhReadOnlyRanges) {
+      if (overlapsDeny(r.base, r.size)) continue;
+      bool exists = false;
+      for (uint32_t i = 0u; i < rpmhCount; ++i) {
+        if (rpmh[i].base == r.base && rpmh[i].size == r.size) {
+          rpmh[i].flags |= (kFlagRpmhTcs | kFlagReadOnly);
+          exists = true;
+          break;
+        }
+      }
+      if (!exists && addRpmh(r.base, r.size, kFlagRpmhTcs | kFlagReadOnly, r.name)) {
         ++added;
       }
     }
@@ -617,9 +761,9 @@ class Policy {
     if (!rangeFits64(addr, uint64_t(width))) return Status::Overflow;
     // Fail-closed: DRAM / system memory / reserved-memory exclusions ALWAYS win.
     if (overlapsDeny(addr, uint64_t(width))) return Status::DramExcluded;
-    // Defense-in-depth: SM8635 LLCC windows are ALWAYS read-only, even for root
-    // or if an allow entry lacked kFlagReadOnly.
-    if (isWrite && overlapsLlccReadOnly(addr, uint64_t(width))) return Status::ReadOnly;
+    // Defense-in-depth: static SM8635 read-only audit windows (LLCC, PM, RPMh, DPU 10.x)
+    // ALWAYS reject writes before allow-list lookup, even if an allow entry lacked kFlagReadOnly.
+    if (isWrite && overlapsStaticReadOnly(addr, uint64_t(width))) return Status::ReadOnly;
     for (uint32_t i = 0u; i < allowCount; ++i) {
       if (isRangeContained(addr, uint64_t(width), allow[i].base, allow[i].size)) {
         if (isWrite && (allow[i].flags & kFlagReadOnly)) return Status::ReadOnly;

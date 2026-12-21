@@ -320,6 +320,13 @@ bool isLlccNode(IORegistryEntry *entry)
          compatibleHasExact(entry, "qcom,cliffs-llcc");
 }
 
+bool isReadOnlyAuditNode(IORegistryEntry *entry)
+{
+  if (!entry) return false;
+  if (isLlccNode(entry)) return true;
+  return isReadOnlyAuditName(entry->getName(gIODTPlane));
+}
+
 void collectChosenMemoryMapDenies(Policy &policy)
 {
   IORegistryEntry *map = IORegistryEntry::fromPath("/chosen/memory-map", gIODTPlane);
@@ -468,7 +475,7 @@ void collectAllowRanges(IORegistryEntry *node, uint32_t parentAddrCells, uint32_
       } else if (isSpmiNode(node)) {
         tryRegisterSpmiNode(node, scratch.decoded, n, depth - 1u, scratch, policy);
       } else {
-        const uint32_t allowFlags = isLlccNode(node) ? kFlagReadOnly : kFlagNone;
+        const uint32_t allowFlags = isReadOnlyAuditNode(node) ? kFlagReadOnly : kFlagNone;
         for (size_t i = 0u; i < n; ++i) {
           uint64_t physBase = scratch.decoded[i].base;
           if (!translateToRoot(scratch.decoded[i].base, scratch.decoded[i].size,
@@ -524,6 +531,7 @@ void loadPolicyFromDeviceTree(Policy &policy)
   if (policy.isDenyReady()) {
     collectAllowRanges(root, rootAddr, rootSize, false, 0u, *scratch, policy);
     policy.registerReadOnlyLlccRanges();
+    policy.registerReadOnlyAuditRanges();
   }
   IOFree(scratch, sizeof(LoaderScratch));
 }
