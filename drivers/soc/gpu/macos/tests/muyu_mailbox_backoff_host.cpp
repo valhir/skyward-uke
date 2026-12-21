@@ -21,8 +21,10 @@ int main()
 {
     using namespace native_adreno_mailbox;
 
-    // Clamping: 1..16 ms (upper limit clamped to 16 ms).
+    // Clamping: 1..16 ms (upper limit clamped to 16 ms; default enabled at 16 ms).
     CHECK(kMaxBackoffMsLimit == 16u);
+    CHECK(kDefaultBackoffMs == 16u);
+    CHECK(adaptiveEnabled(kDefaultBackoffMs));
     CHECK(clampBackoffMaxMs(-5) == 1u);
     CHECK(clampBackoffMaxMs(0) == 1u);
     CHECK(clampBackoffMaxMs(1) == 1u);

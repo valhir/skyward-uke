@@ -60,7 +60,7 @@ uint64_t *ownedMap()
         __atomic_store_n(&state,2u,__ATOMIC_RELEASE);
     } else {
         // The initializer allocates memory and can sleep.
-        while(__atomic_load_n(&state,__ATOMIC_ACQUIRE)!=2)IOSleep(1);
+        while(__atomic_load_n(&state,__ATOMIC_ACQUIRE)!=2)IOSleep(1); // no-poll-exempt: one-time boot init barrier while ownedMap() allocates
     }
     return ownedBits;
 }

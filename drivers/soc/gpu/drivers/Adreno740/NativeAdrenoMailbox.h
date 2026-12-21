@@ -12,6 +12,7 @@ namespace native_adreno_mailbox {
 
 constexpr uint32_t kMinBackoffMs = 1u;
 constexpr uint32_t kMaxBackoffMsLimit = 16u;
+constexpr uint32_t kDefaultBackoffMs = kMaxBackoffMsLimit; // 1..16 ms adaptive backoff (62.5 wakes/s idle vs 1000 wakes/s)
 
 inline uint32_t clampBackoffMaxMs(int raw)
 {

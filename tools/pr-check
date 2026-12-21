@@ -178,6 +178,12 @@ def build_steps(
             required_path=tools / "check-layers.py",
         ),
         CheckStep(
+            name="no-poll",
+            description="Check drivers/ for IOSleep loops and <100 ms timers (info mode; non-blocking on pre-existing debt)",
+            cmd=(py, "-B", str(tools / "check-no-poll.py"), "--info"),
+            required_path=tools / "check-no-poll.py",
+        ),
+        CheckStep(
             name="muyu-validate",
             description="Validate boards/muyu/Sample.plist and run muyu-validate self-tests",
             cmd=(py, "-B", str(tools / "muyu-validate"), "--self-test"),
