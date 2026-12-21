@@ -358,14 +358,15 @@ static void testAdaptivePolling()
     const PressRun r = runPress(0u, 10000u, 50u);
     CHECK(r.reported && r.released && r.idleSecondSamples == 100u);
   }
-  for (uint64_t phase = 0u; phase < 25u; ++phase) {
-    for (uint64_t length : {55ull, 75ull, 100ull, 300ull, 1000ull}) {
+  for (uint64_t phase = 0u; phase < kIdlePollMs; ++phase) {
+    const uint64_t shortest = kIdlePollMs + kDebounceMs + kPollMs;
+    for (uint64_t length : {shortest, 150ull, 200ull, 300ull, 1000ull}) {
       const PressRun r = runPress(kIdlePollMs, 10000u + phase, length);
       CHECK(r.reported && r.released);
       CHECK(r.reportedAfter <= kIdlePollMs + kDebounceMs + kPollMs);
-      CHECK(r.idleSecondSamples >= 39u && r.idleSecondSamples <= 41u);
+      CHECK(r.idleSecondSamples >= 1000u / kIdlePollMs - 1u && r.idleSecondSamples <= 1000u / kIdlePollMs + 1u);
     }
-    const PressRun power = runPress(kIdlePollMs, 20000u + phase, 100u, kKeyPower);
+    const PressRun power = runPress(kIdlePollMs, 20000u + phase, shortest, kKeyPower);
     CHECK(power.reported && power.released);
   }
   {

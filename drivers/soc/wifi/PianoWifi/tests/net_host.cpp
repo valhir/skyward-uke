@@ -405,6 +405,57 @@ int main()
           28);
     CHECK(rsn[19] == PIANO_WIFI_AKM_SAE && rsn[20] == 0xc0 && rsn[27] == PIANO_WIFI_CIPHER_BIP);
   }
+  // ---- idle poll backoff (TxIdleBackoff)
+  {
+    CHECK(kTxIdlePollMinMs == 2u && kTxIdlePollDefaultMs == 16u && kTxIdlePollMaxMs == 100u);
+    CHECK(clampTxIdlePollMs(-1) == 2u && clampTxIdlePollMs(0) == 2u && clampTxIdlePollMs(2) == 2u);
+    CHECK(clampTxIdlePollMs(16) == 16u && clampTxIdlePollMs(50) == 50u && clampTxIdlePollMs(100) == 100u);
+    CHECK(clampTxIdlePollMs(500) == 100u);
+
+    TxIdleBackoff b;
+    // Active window always uses activePollUs and resets backoff.
+    CHECK(b.nextSleepUs(true, 500u, true, 16u) == 500u);
+    b.onWaitDone(true, true, true, 16u);
+    CHECK(b.currentUs == 2000u);
+
+    // Control busy / not authorized keeps sleep pinned at 2 ms and resets backoff.
+    CHECK(b.nextSleepUs(false, 500u, false, 16u) == 2000u);
+
+    // Default ceiling (16 ms): 2 -> 4 -> 8 -> 16 -> 16 ms.
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 2000u);
+    b.onWaitDone(true, false, true, 16u);
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 4000u);
+    b.onWaitDone(true, false, true, 16u);
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 8000u);
+    b.onWaitDone(true, false, true, 16u);
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 16000u);
+    b.onWaitDone(true, false, true, 16u);
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 16000u);
+
+    // Early wakeup (TX enqueue) resets immediately to 2 ms.
+    b.onWaitDone(false, false, true, 16u);
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 2000u);
+
+    // Tunable ceiling (50 ms): 2 -> 4 -> 8 -> 16 -> 32 -> 50 -> 50 ms.
+    const uint32_t seq[] = {2000u, 4000u, 8000u, 16000u, 32000u, 50000u, 50000u};
+    for (uint32_t want : seq) {
+      CHECK(b.nextSleepUs(false, 500u, true, 50u) == want);
+      b.onWaitDone(true, false, true, 50u);
+    }
+
+    // Lowering cap dynamically clamps nextSleepUs immediately.
+    CHECK(b.nextSleepUs(false, 500u, true, 16u) == 16000u);
+    // Legacy fixed 2 ms mode pins at 2 ms and resets state.
+    CHECK(b.nextSleepUs(false, 500u, true, 2u) == 2000u);
+    b.onWaitDone(true, false, true, 2u);
+    CHECK(b.currentUs == 2000u);
+
+    // Control becoming busy while backed off resets immediately to 2 ms.
+    b.onWaitDone(true, false, true, 16u);
+    CHECK(b.currentUs == 4000u);
+    b.onWaitDone(true, false, false, 16u);
+    CHECK(b.currentUs == 2000u);
+  }
   if (failures) {
     std::printf("net_host: %d failure(s)\n", failures);
     return 1;

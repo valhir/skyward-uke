@@ -9,7 +9,7 @@
 //   piano-input=1        publish the buttons HID device and poll (default)
 //   piano-input=2        the same, and log every debounced key edge and HID report
 //   piano-input-mask=N   bitmask of keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7)
-//   piano-input-idle=MS  poll period in ms while idle (default 25; 0/<=10: 10 ms always; capped at 200)
+//   piano-input-idle=MS  poll period in ms while idle (default 100; 0/<=10: 10 ms always; capped at 200)
 //   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 0, <= 200)
 //   piano-wake-log=S     periodic wakeup summary period in seconds (default 60, 0 disables)
 #include <IOKit/IOBufferMemoryDescriptor.h>
