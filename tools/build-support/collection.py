@@ -34,7 +34,7 @@ def profile_paths(page_profile='4k'):
     }
 MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
            'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch', 'PianoInput',
-           'MuyuBacklight', 'Sm8750Policy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
+           'MuyuBacklight', 'Sm8750Policy', 'MuyuDevProxy', 'MuyuThermal', 'MuyuGpu', 'PianoVideo',
            'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost', 'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost', 'PianoWifi', 'PianoWifiEthernet',
            'Sm8750Bluetooth')
 
