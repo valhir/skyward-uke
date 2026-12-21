@@ -2,9 +2,10 @@
 // Host unit test for opt-in SM8635 PCIe0 L2 suspend (piano-wifi-l2-sleep=1, default 0) and
 // ordered teardown (mechanism: erhai-full commit 46a19dd; clean-room implementation).
 // Covers:
-//   - default-0 contract (Options::l2Sleep == 0, kPmeTurnOffVerifiedSm8635 == false, Hw::bus_release == nullptr, legacy safeOff order)
-//   - unverified-offset guard (ELBI+0x04 PME_Turn_Off write skipped fail-safe on SM8635 default, read-only LTSSM/link capture)
-//   - full PME_Turn_Off -> L2 state machine (L2.Idle, Detect.Wait, 10 ms timeout bound, link-down, controller-down)
+//   - default-0 contract (Options::l2Sleep == 0, kPmeTurnOffVerifiedSm8635 == true, Hw::bus_release == nullptr, legacy safeOff order)
+//   - explicit allowPmeWrite=false guard (ELBI+0x04 PME_Turn_Off write skipped fail-safe, read-only ELBI/PM_STTS/LTSSM/link capture)
+//   - full PME_Turn_Off -> L2 state machine (L2.Idle, Detect.Wait, 10 ms timeout clears stuck bit 4, self-clearing bit 4,
+//     stale bit 4 cleared before re-entry while preserving other bits, link-down, controller-down)
 //   - ordered teardown sequence (PERST# 1 ms -> WLAN_EN -> endpointOff -> PARF -> pipe mux -> GCC votes -> SN4 outside lock -> GDSC -> TCSR)
 //   - failure paths (busy GCC lock, uncleared vote bits, stuck GDSC) and strict preservation of unrelated GCC vote bits
 //   - chipSwReset() quiesce sequence and park/wake/re-park cycle
@@ -56,6 +57,7 @@ struct PcieSleepModel {
   bool gdscStuckOn = false;
   bool linkUp = true;
   bool pmeSent = false;
+  bool elbiSelfClears = false;
   unsigned l2AfterPolls = 2;          // 0 = never reach L2
   uint32_t targetLtssm = kLtssmL2Idle;
   unsigned ltssmReadsAfterPme = 0;
@@ -96,6 +98,8 @@ struct PcieSleepModel {
     regs[key(kWinTcsr, kTcsrClkrefOff)] = 0x04u | kTcsrClkRefEnable;
     regs[key(kWinParf, kParfLinkCtrl)] = kParfLinkCtrlEn;
     regs[key(kWinParf, kParfPhyCtrl)] = 0u;
+    regs[key(kWinParf, kParfPmStts)] = 0xc0000400u;   // winZ16 live readback
+    regs[key(kWinDbi, kElbiSysCtrlOffCandidate)] = 0u;   // winZ16 live readback
     regs[key(kWinTlmm, kPerstIoOff)] = 2u;
     regs[key(kWinTlmm, kWlanEnIoOff)] = 2u;
   }
@@ -140,8 +144,10 @@ struct PcieSleepModel {
     if ((win == kWinParf || win == kWinDbi) &&
         (!pcie0Powered() || !(stored(kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit))))
       ++badParfOrDbi;
-    if (win == kWinDbi && off == kElbiSysCtrlOffCandidate && (val & kElbiPmeTurnOffBitCandidate))
+    if (win == kWinDbi && off == kElbiSysCtrlOffCandidate && (val & kElbiPmeTurnOffBitCandidate)) {
       pmeSent = true;
+      if (elbiSelfClears) val &= ~kElbiPmeTurnOffBitCandidate;
+    }
     if (win == kWinGcc && off == kGccVote2) ++vote2Writes;
     if (win == kWinGcc && (off == kGccVote8 || off == kGccVote0 || off == kGccCollapse) && !lockHeld)
       ++unlockedGccWrites;
@@ -198,7 +204,7 @@ void testDefaultZeroContract()
   Options opt;
   Hw hw;
   CHECK(opt.l2Sleep == 0u);
-  CHECK(!kPmeTurnOffVerifiedSm8635);
+  CHECK(kPmeTurnOffVerifiedSm8635);
   CHECK(hw.bus_release == nullptr);
 
   // Legacy safeOff() must preserve exact pre-L2 order: WLAN_EN low before PERST# low, 0 ms delay.
@@ -211,7 +217,7 @@ void testDefaultZeroContract()
   CHECK(m.us == 0u);
 }
 
-void testUnverifiedOffsetGuardDefault()
+void testExplicitAllowPmeWriteFalseGuard()
 {
   PcieSleepModel m;
   PowerState p;
@@ -219,13 +225,16 @@ void testUnverifiedOffsetGuardDefault()
   opt.l2Sleep = 1u;
   unsigned endpointCalls = 0;
 
-  // Default allowPmeWrite == kPmeTurnOffVerifiedSm8635 (false): NO write to ELBI+0x04 may happen.
+  // Explicit allowPmeWrite == false: NO write to ELBI+0x04 may happen.
   const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [&] {
     ++endpointCalls;
     m.endpointAt = m.writes.size();
-  });
+  }, false);
 
-  CHECK(s.l2.accessible && s.l2.linkUp && s.l2.skippedUnverified && !s.l2.sent && !s.l2.reached && s.l2.polls == 0u);
+  CHECK(s.l2.accessible && s.l2.linkUp && s.l2.skippedUnverified && !s.l2.sent && !s.l2.reached &&
+        !s.l2.clearedStale && !s.l2.clearedOnTimeout && s.l2.polls == 0u);
+  CHECK(s.l2.elbiBefore == 0u && s.l2.elbiAfter == 0u);
+  CHECK(s.l2.pmSttsBefore == 0xc0000400u && s.l2.pmSttsAfter == 0xc0000400u);
   CHECK((s.l2.ltssmBefore & kLtssmMask) == kLtssmL0 && (s.l2.ltssmAfter & kLtssmMask) == kLtssmL0);
   CHECK(m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate) == m.writes.size());
   CHECK(endpointCalls == 1u && m.busReleases == 1u && !m.busUnderLock);
@@ -257,7 +266,7 @@ void testUnverifiedOffsetGuardDefault()
 
 void testL2StateMachineAndTimeoutBounds()
 {
-  {   // Nominal PME_Turn_Off -> L2.Idle on poll #2 (allowPmeWrite=true).
+  {   // Nominal PME_Turn_Off -> L2.Idle on poll #2 (using verified SM8635 default allowPmeWrite=true).
     PcieSleepModel m;
     PowerState p;
     Options opt;
@@ -266,8 +275,12 @@ void testL2StateMachineAndTimeoutBounds()
     const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [&] {
       ++endpointCalls;
       m.endpointAt = m.writes.size();
-    }, true);
-    CHECK(s.l2.accessible && s.l2.linkUp && !s.l2.skippedUnverified && s.l2.sent && s.l2.reached && s.l2.polls == 2u);
+    });
+    CHECK(s.l2.accessible && s.l2.linkUp && !s.l2.skippedUnverified && s.l2.sent && s.l2.reached &&
+          !s.l2.clearedStale && !s.l2.clearedOnTimeout && s.l2.polls == 2u);
+    CHECK(s.l2.elbiBefore == 0u && s.l2.elbiAfter == kElbiPmeTurnOffBitCandidate);
+    CHECK(s.l2.pmSttsBefore == 0xc0000400u && s.l2.pmSttsAfter == 0xc0000400u);
+    CHECK(s.l2.ltssmBefore == (kParfLtssmEnable | kLtssmL0) && s.l2.ltssmAfter == (kParfLtssmEnable | kLtssmL2Idle));
     CHECK((s.l2.ltssmAfter & kLtssmMask) == kLtssmL2Idle);
     const size_t pme = m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate);
     const size_t perstAt = m.findWrite(kWinTlmm, kPerstIoOff);
@@ -283,20 +296,58 @@ void testL2StateMachineAndTimeoutBounds()
     m.targetLtssm = kLtssmDetectWait;
     PowerState p;
     Options opt;
-    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {}, true);
-    CHECK(s.l2.sent && s.l2.reached && s.l2.polls == 1u && (s.l2.ltssmAfter & kLtssmMask) == kLtssmDetectWait);
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
+    CHECK(s.l2.sent && s.l2.reached && !s.l2.clearedOnTimeout && s.l2.polls == 1u &&
+          (s.l2.ltssmAfter & kLtssmMask) == kLtssmDetectWait);
     CHECK(s.down.ok() && m.badParfOrDbi == 0u);
   }
 
-  {   // Endpoint never responds: bounded at kPmeToL2Polls + 1 reads (10 ms), non-fatal.
+  {   // Endpoint never responds: bounded at kPmeToL2Polls + 1 reads (10 ms), clears stuck bit 4, preserves other bits, non-fatal.
     PcieSleepModel m;
     m.l2AfterPolls = 0u;
+    m.regs[PcieSleepModel::key(kWinDbi, kElbiSysCtrlOffCandidate)] = 0x00000005u;
     PowerState p;
     Options opt;
-    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {}, true);
-    CHECK(s.l2.sent && !s.l2.reached && s.l2.polls == kPmeToL2Polls + 1u);
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
+    CHECK(s.l2.sent && !s.l2.reached && !s.l2.clearedStale && s.l2.clearedOnTimeout && s.l2.polls == kPmeToL2Polls + 1u);
+    CHECK(s.l2.elbiBefore == 0x00000005u && s.l2.elbiAfter == 0x00000005u);
+    CHECK(m.stored(kWinDbi, kElbiSysCtrlOffCandidate) == 0x00000005u);
+    const size_t setAt = m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate);
+    const size_t clrAt = m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate, setAt + 1u);
+    CHECK(setAt == 0u && m.writes[setAt].val == (0x00000005u | kElbiPmeTurnOffBitCandidate));
+    CHECK(clrAt == 1u && m.writes[clrAt].val == 0x00000005u);
     CHECK(s.down.ok() && s.down.busReleased && m.badParfOrDbi == 0u);
     CHECK(m.us == kPmeToL2Polls * kPmeToL2PollUs + kL2PostSettleUs + kPerstAssertDelayMs * 1000u + 10u);
+  }
+
+  {   // Timeout when hardware self-clears ELBI+0x04 bit 4: no redundant clear write.
+    PcieSleepModel m;
+    m.l2AfterPolls = 0u;
+    m.elbiSelfClears = true;
+    PowerState p;
+    Options opt;
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
+    CHECK(s.l2.sent && !s.l2.reached && !s.l2.clearedOnTimeout && s.l2.elbiAfter == 0u);
+    const size_t setAt = m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate);
+    CHECK(setAt == 0u && m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate, setAt + 1u) == m.writes.size());
+    CHECK(s.down.ok() && m.badParfOrDbi == 0u);
+  }
+
+  {   // Stale PME_Turn_Off bit already asserted on re-entry: clear bit 4 first (preserving other bits), wait 1 us, then re-pulse.
+    PcieSleepModel m;
+    m.regs[PcieSleepModel::key(kWinDbi, kElbiSysCtrlOffCandidate)] = 0x00000002u | kElbiPmeTurnOffBitCandidate;
+    PowerState p;
+    Options opt;
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
+    CHECK(s.l2.sent && s.l2.reached && s.l2.clearedStale && !s.l2.clearedOnTimeout);
+    CHECK(s.l2.elbiBefore == (0x00000002u | kElbiPmeTurnOffBitCandidate));
+    CHECK(s.l2.elbiAfter == (0x00000002u | kElbiPmeTurnOffBitCandidate));
+    CHECK(m.writes.size() >= 2u);
+    CHECK(m.writes[0].win == kWinDbi && m.writes[0].off == kElbiSysCtrlOffCandidate && m.writes[0].val == 0x00000002u);
+    CHECK(m.writes[1].win == kWinDbi && m.writes[1].off == kElbiSysCtrlOffCandidate &&
+          m.writes[1].val == (0x00000002u | kElbiPmeTurnOffBitCandidate));
+    CHECK(m.us == 1u + kPmeToL2PollUs + kL2PostSettleUs + kPerstAssertDelayMs * 1000u + 10u);
+    CHECK(s.down.ok() && m.badParfOrDbi == 0u);
   }
 
   {   // Link not up: no ELBI write, no polling.
@@ -304,7 +355,7 @@ void testL2StateMachineAndTimeoutBounds()
     m.linkUp = false;
     PowerState p;
     Options opt;
-    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {}, true);
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
     CHECK(s.l2.accessible && !s.l2.linkUp && !s.l2.sent && s.l2.polls == 0u);
     CHECK(m.findWrite(kWinDbi, kElbiSysCtrlOffCandidate) == m.writes.size());
     CHECK(s.down.ok() && s.down.busReleased);
@@ -317,7 +368,7 @@ void testL2StateMachineAndTimeoutBounds()
     m.regs[PcieSleepModel::key(kWinGcc, kGccVote0)] = kVote0Baseline;
     PowerState p;
     Options opt;
-    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {}, true);
+    const PcieSuspend s = pcieSuspend(m.hw(true), p, opt, [] {});
     CHECK(!s.l2.accessible && !s.l2.sent && m.badParfOrDbi == 0u);
     CHECK(s.down.busReleased && m.busReleases == 1u);
     CHECK(m.findWrite(kWinTlmm, kPerstIoOff) < m.writes.size());
@@ -396,7 +447,7 @@ void testChipSwResetQuiesce()
 int main()
 {
   testDefaultZeroContract();
-  testUnverifiedOffsetGuardDefault();
+  testExplicitAllowPmeWriteFalseGuard();
   testL2StateMachineAndTimeoutBounds();
   testFailurePathsAndRePark();
   testChipSwResetQuiesce();
