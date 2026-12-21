@@ -52,7 +52,7 @@ flags = ["--retag-uuid"]
 sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 
 [local_sha256]
-"tools/build-native-metal-v2.py" = "904a308da179f8c292846f98c8e7c97e59490001b051882f8f8d61d41a82f058"
+"tools/build-native-metal-v2.py" = "f4f12da9d8068a32fecc352bbf683f5fdd9dbccac7d9e0de13f735553d185bad"
 "userland/native-metal-v2/patches/0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch" = "7d038928c711f547f2bf7d0a37bb8986b44b435724ad6ef10a8b823a7c68f2a9"
 "userland/native-metal-v2/patches/0002-perf-a735-adaptive-max_const_frag-480-with-SAFE_CONS.patch" = "4c684f94369198331d4292d5547ccc9b037cc7124da83122718829e7e994e901"
 "userland/native-metal-v2/patches/0003-feat-a735-WS-DBGC-telemetry-host-mock-v229-parity-an.patch" = "9d81acc5888892baf8a078ce6ba7cbee316e9906670146570886036443a779ce"
