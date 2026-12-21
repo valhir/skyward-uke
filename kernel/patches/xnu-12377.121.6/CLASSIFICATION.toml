@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 93
+local = 97
 platform = 3
 
 [categories]
@@ -977,4 +977,26 @@ summary = "[PATCH] arm64: export raw per-core per-state cpuidle residency ns cou
 risk = "只读 sysctl machdep.piano_cpuidle_raw，读取已有 piano_idle[cpu] 计数器并按 CNTFRQ_EL0 防溢出换算 ns；零轮询、零热路径开销，待内核构建与实机 CP1 验证"
 duplicate_check = "未发现与本索引中其他条目重复"
 
+[patches."local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vm: build the footprint_suspend sysctls only in DEBUG kernels"
+risk = "仅在 DEBUG 内核注册 vm.footprint_suspend(_allowed)，消除 DEVELOPMENT 内核语音合成 AU 日志刷屏；源自 erhai d2bca96"
+duplicate_check = "从 onepluspad-2pro-macos@d2bca96fff687ab6875790f2ed3b8900afb0db9e 直接移植，无重复"
 
+[patches."local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch"]
+classification = "generic_k27"
+summary = "[PATCH] codesign: pass exec and the caller in launch constraint data"
+risk = "导出 launch_constraint_data_get_is_exec / _get_caller_is_platform_binary / _get_caller_is_xpc_launcher 供 26C62+ AMFI 链接；struct 末尾追加字段，源自 erhai 1fc9d07a"
+duplicate_check = "从 onepluspad-2pro-macos@1fc9d07a 直接移植，无重复"
+
+[patches."local/native-ktrace-bg-policy.patch"]
+classification = "generic_k27"
+summary = "[PATCH] ktrace: disable background tailspind tracing unless ktrace-bg=1"
+risk = "DEVELOPMENT 内核默认禁用后台 tailspind ktrace（保留前台 ktrace/Instruments/spindump），减少 CPU 与 100 MiB kdebug 内存开销；源自 UniXNU f7ea553"
+duplicate_check = "从 UniXNU@f7ea553 直接移植，无重复"
+
+[patches."local/xnuconfig-work-interval-counters.patch"]
+classification = "generic_k27"
+summary = "[PATCH] work_interval: count calls and missed deadlines by interval type"
+risk = "只读 sysctl kern.work_interval_stats 统计 work interval 创建/通知/超时及 ops 6/7/8 次数，零行为变更；源自 UniXNU 8b3aae6"
+duplicate_check = "从 UniXNU@8b3aae6 重锚至本仓 sys_work_interval.c，无重复"

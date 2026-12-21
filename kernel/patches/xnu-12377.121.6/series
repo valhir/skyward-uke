@@ -167,3 +167,7 @@ local/arm64-el0-timebase-fasttrap.patch
 local/kperf-timebase-scale-no-division.patch
 local/xnuconfig-timebase-trap-count.patch
 local/muyu-cpuidle-raw-residency-sysctl.patch
+local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
+local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch
+local/native-ktrace-bg-policy.patch
+local/xnuconfig-work-interval-counters.patch
