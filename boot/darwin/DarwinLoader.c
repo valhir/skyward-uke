@@ -59,6 +59,8 @@ STATIC CHAR8                     mMuyuReqBootArgs[1024];
 STATIC CHAR8                     mMuyuTailBuf[MUYU_CORE_MAX_BOOT_ARGS];
 STATIC CHAR8                     mMuyuAppliedBuf[MUYU_CORE_MAX_APPLIED_LEN];
 
+static void checkpoint_u32(struct mailbox *box, UINT32 value);
+
 static void checkpoint_muyucore_diags_from(struct mailbox *box, const struct muyu_core_result *res, UINT32 start)
 {
     for (UINT32 i = start; i < res->diag_count && i < MUYU_CORE_MAX_DIAG_ENTRIES; ++i) {
