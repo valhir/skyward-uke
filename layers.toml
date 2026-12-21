@@ -199,6 +199,12 @@ notes = "Upstream lock/pin manifests."
 # ---------------------------------------------------------------------------
 
 [[rules]]
+id = "l1-common-power"
+layer = "L1"
+globs = ["drivers/common/power/**"]
+notes = "Clean-room SM8635 predictive cpuidle governor helper."
+
+[[rules]]
 id = "l1-soc-drivers"
 layer = "L1"
 globs = ["drivers/soc/**"]
