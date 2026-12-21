@@ -130,6 +130,91 @@ class MuyuLabDeployTests(unittest.TestCase):
             self.assertFalse(data["ok"])
             self.assertFalse(data["boot_bin"]["ok"])
 
+    def test_deploy_early_return_no_unbound_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "BOOT.BIN"
+            src.write_bytes(b"payload")
+            proc = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--boot-bin", str(src),
+                    "--esp-label", "NONEXISTENT_ESP_XYZ_999",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("unbound variable", proc.stderr)
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["command"], "deploy")
+
+    def test_deploy_rejects_non_esp_and_substring_label(self) -> None:
+        import plistlib
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "BOOT.BIN"
+            src.write_bytes(b"payload")
+            list_plist = root / "list.plist"
+            list_plist.write_bytes(plistlib.dumps({
+                "AllDisksAndPartitions": [{
+                    "DeviceIdentifier": "disk9",
+                    "Partitions": [{
+                        "DeviceIdentifier": "disk9s1",
+                        "VolumeName": "NOT_MACOS_ESP_DATA",
+                        "Content": "Apple_APFS",
+                    }],
+                }],
+            }))
+            info_apfs = root / "info.plist"
+            info_apfs.write_bytes(plistlib.dumps({
+                "DeviceIdentifier": "disk9s1",
+                "Content": "Apple_APFS",
+                "FilesystemType": "apfs",
+                "FilesystemName": "APFS",
+            }))
+            mock_diskutil = root / "diskutil-mock"
+            mock_diskutil.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "list" ] && [ "$2" = "-plist" ]; then cat "' + str(list_plist) + '"; exit 0; fi\n'
+                'if [ "$1" = "info" ] && [ "$2" = "-plist" ]; then cat "' + str(info_apfs) + '"; exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            mock_diskutil.chmod(0o755)
+            env = os.environ.copy()
+            env["MUYU_LAB_DISKUTIL_BIN"] = str(mock_diskutil)
+
+            # Substring label "MACOS_ESP" must NOT match "NOT_MACOS_ESP_DATA".
+            p_lbl = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--boot-bin", str(src), "--esp-label", "MACOS_ESP"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_lbl.returncode, 0)
+            self.assertNotIn("unbound variable", p_lbl.stderr)
+            self.assertFalse(json.loads(p_lbl.stdout)["ok"])
+
+            # Explicit --esp-dev pointing to an APFS partition must be rejected.
+            p_dev = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--boot-bin", str(src), "--esp-dev", "/dev/disk9s1"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_dev.returncode, 0)
+            self.assertNotIn("unbound variable", p_dev.stderr)
+            d_dev = json.loads(p_dev.stdout)
+            self.assertFalse(d_dev["ok"])
+            self.assertIn("EFI/FAT/MS-DOS", d_dev["error"])
+
+    def test_soak_bogus_workload_no_unbound_variable(self) -> None:
+        proc = subprocess.run(
+            [str(MUYU_LAB), "soak", "--workload", "bogus"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("unbound variable", proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertIn("unknown workload", data["error"])
+
 
 class MuyuLabTelemetryTests(unittest.TestCase):
     def _mock_env(self, soc_deci: int = 485) -> dict[str, str]:
@@ -253,6 +338,15 @@ class MuyuLabTelemetryTests(unittest.TestCase):
             self.assertIn("dry-run", proc.stdout)
             self.assertFalse((root / "libexec").exists())
 
+    def test_install_uninstall_refuses_unsafe_prefix(self) -> None:
+        for bad in ("/", "", "/usr/local"):
+            proc = subprocess.run(
+                [str(INSTALL_SH), "--uninstall", "--prefix", bad, "--dry-run"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 2, f"expected refusal for {bad!r}")
+            self.assertIn("unsafe", proc.stderr)
+
 
 class ProvenanceTests(unittest.TestCase):
     def test_provenance_generation_and_redaction(self) -> None:
@@ -304,6 +398,23 @@ class ProvenanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 PROV.write_record({"note": "oops 0xCAFEBABE"}, [target], ["0xCAFEBABE"])
             self.assertFalse(target.exists())
+
+    def test_repo_state_handles_git_rename_porcelain_z(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            (repo / "old.txt").write_text("hello\n", encoding="utf-8")
+            subprocess.run(["git", "add", "old.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "mv", "old.txt", "new.txt"], cwd=repo, check=True)
+            state = PROV.repo_state(repo, submodules=False)
+            self.assertEqual(len(state["uncommitted"]), 1)
+            entry = state["uncommitted"][0]
+            self.assertEqual(entry["status"], "R")
+            self.assertEqual(entry["path"], "new.txt")
+            self.assertEqual(entry["orig_path"], "old.txt")
 
 
 class IterateVerdictTests(unittest.TestCase):

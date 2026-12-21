@@ -119,13 +119,18 @@ def repo_state(repo: Path, *, submodules: bool = True) -> dict[str, Any]:
         binary=True,
     )
     if isinstance(status_raw, bytes):
-        for rec in status_raw.split(b"\0"):
-            if not rec:
-                continue
+        records = [r for r in status_raw.split(b"\0") if r]
+        idx = 0
+        while idx < len(records):
+            rec = records[idx]
+            idx += 1
             code = rec[:2].decode("utf-8", "replace").strip()
             name = rec[3:].decode("utf-8", "replace")
-            target = repo / name
             entry: dict[str, Any] = {"status": code, "path": name}
+            if ("R" in code or "C" in code) and idx < len(records):
+                entry["orig_path"] = records[idx].decode("utf-8", "replace")
+                idx += 1
+            target = repo / name
             if target.is_file():
                 entry["sha256"] = sha256_file(target)
             uncommitted.append(entry)

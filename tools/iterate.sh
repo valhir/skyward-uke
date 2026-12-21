@@ -164,12 +164,24 @@ else
         record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: stage & atomic deploy ${BOOT_BIN}"
         [ "$ESP_MODE" = "1" ] && ESP_DEPLOYED=1
     else
-        if [ -f "$BOOT_BIN" ] && scp_put "$BOOT_BIN" "/tmp/BOOT.BIN.stage" >/dev/null 2>&1 \
-            && ssh_run "sudo ${REMOTE_LAB} deploy --boot-bin /tmp/BOOT.BIN.stage" >"${WORK_DIR}/deploy.json" 2>"${WORK_DIR}/deploy.err"; then
-            ESP_DEPLOYED=1
-            record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "atomic ESP deploy verified"
+        if [ -f "$BOOT_BIN" ]; then
+            if command -v shasum >/dev/null 2>&1; then
+                HOST_BOOT_SHA="$(shasum -a 256 "$BOOT_BIN" | awk '{print $1}')"
+            elif command -v sha256sum >/dev/null 2>&1; then
+                HOST_BOOT_SHA="$(sha256sum "$BOOT_BIN" | awk '{print $1}')"
+            else
+                HOST_BOOT_SHA=""
+            fi
+            if [ -n "$HOST_BOOT_SHA" ] && scp_put "$BOOT_BIN" "/tmp/BOOT.BIN.stage" >/dev/null 2>&1 \
+                && ssh_run "sudo ${REMOTE_LAB} deploy --boot-bin /tmp/BOOT.BIN.stage --expect-sha256 ${HOST_BOOT_SHA}" >"${WORK_DIR}/deploy.json" 2>"${WORK_DIR}/deploy.err"; then
+                ESP_DEPLOYED=1
+                record_step "deploy" "pass" "$(( $(now_ms) - s_ms ))" "atomic ESP deploy verified (sha256=${HOST_BOOT_SHA:0:12})"
+            else
+                record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "deploy failed (see ${WORK_DIR}/deploy.err)"
+                FAILED=1
+            fi
         else
-            record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "deploy failed (see ${WORK_DIR}/deploy.err)"
+            record_step "deploy" "fail" "$(( $(now_ms) - s_ms ))" "missing BOOT.BIN: ${BOOT_BIN}"
             FAILED=1
         fi
     fi
@@ -193,9 +205,12 @@ elif [ "$SKIP_REBOOT" = "1" ]; then
 elif [ "$DRY_RUN" = "1" ]; then
     record_step "reboot" "pass" "$(( $(now_ms) - s_ms ))" "dry-run: trigger reboot (mode=${EFFECTIVE_BOOT_MODE})"
 else
-    if ssh_run "sudo /sbin/reboot" >/dev/null 2>&1 || true; then
+    if ssh_run "sudo /sbin/reboot" >/dev/null 2>"${WORK_DIR}/reboot.err"; then
         sleep 3
         record_step "reboot" "pass" "$(( $(now_ms) - s_ms ))" "reboot triggered (mode=${EFFECTIVE_BOOT_MODE})"
+    else
+        record_step "reboot" "fail" "$(( $(now_ms) - s_ms ))" "reboot SSH failed (see ${WORK_DIR}/reboot.err)"
+        FAILED=1
     fi
 fi
 

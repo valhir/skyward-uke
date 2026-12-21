@@ -21,6 +21,114 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd || pwd)"
 STATE_DIR="${MUYU_LAB_STATE_DIR:-/private/var/db/muyu-lab}"
 LOG_DIR="${MUYU_LAB_LOG_DIR:-/private/var/log/muyu-lab}"
 
+# Script-scope globals for EXIT/INT/TERM traps (bash pops function locals before EXIT trap).
+_DEPLOY_MOUNTED_BY_US=0
+_DEPLOY_NO_UNMOUNT=0
+_DEPLOY_MOUNTPOINT=""
+_DEPLOY_CREATED_MP=""
+_DEPLOY_UNMOUNTED="false"
+_SOAK_WORKLOAD_PID=""
+
+cleanup_deploy_mount() {
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if [ "${_DEPLOY_MOUNTED_BY_US:-0}" = "1" ] && [ "${_DEPLOY_NO_UNMOUNT:-0}" = "0" ] && [ -n "${_DEPLOY_MOUNTPOINT:-}" ]; then
+        if command -v "$diskutil_bin" >/dev/null 2>&1; then
+            if "$diskutil_bin" unmount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1 || umount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1; then
+                _DEPLOY_UNMOUNTED="true"
+            else
+                _DEPLOY_UNMOUNTED="false"
+            fi
+        elif umount "${_DEPLOY_MOUNTPOINT}" >/dev/null 2>&1; then
+            _DEPLOY_UNMOUNTED="true"
+        else
+            _DEPLOY_UNMOUNTED="false"
+        fi
+        _DEPLOY_MOUNTED_BY_US=0
+    fi
+    if [ -n "${_DEPLOY_CREATED_MP:-}" ] && [ -d "${_DEPLOY_CREATED_MP}" ]; then
+        rmdir "${_DEPLOY_CREATED_MP}" >/dev/null 2>&1 || true
+        _DEPLOY_CREATED_MP=""
+    fi
+}
+
+stop_soak_workload() {
+    if [ -n "${_SOAK_WORKLOAD_PID:-}" ]; then
+        kill -TERM "${_SOAK_WORKLOAD_PID}" 2>/dev/null || true
+        wait "${_SOAK_WORKLOAD_PID}" 2>/dev/null || true
+        _SOAK_WORKLOAD_PID=""
+    fi
+}
+
+find_esp_device_by_label() {
+    # Exact VolumeName lookup via `diskutil list -plist` (never unanchored regex).
+    local label="$1"
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        return 1
+    fi
+    "$diskutil_bin" list -plist 2>/dev/null | ESP_LABEL="$label" python3 - <<'PY'
+import os, plistlib, sys
+label = os.environ["ESP_LABEL"]
+raw = sys.stdin.buffer.read()
+if not raw:
+    raise SystemExit(1)
+try:
+    doc = plistlib.loads(raw)
+except Exception:
+    raise SystemExit(1)
+matches = []
+def walk(disks):
+    for d in disks or ():
+        if d.get("VolumeName") == label and d.get("DeviceIdentifier"):
+            matches.append(d["DeviceIdentifier"])
+        walk(d.get("Partitions"))
+        walk(d.get("APFSVolumes"))
+walk(doc.get("AllDisksAndPartitions"))
+if len(matches) != 1:
+    if len(matches) > 1:
+        sys.stderr.write(f"ambiguous ESP label {label!r}: {matches}\n")
+        raise SystemExit(2)
+    raise SystemExit(1)
+print(f"/dev/{matches[0]}")
+PY
+}
+
+verify_esp_device() {
+    # Fail closed unless `diskutil info -plist` confirms an EFI/FAT/MS-DOS volume.
+    local dev="$1"
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        return 1
+    fi
+    "$diskutil_bin" info -plist "$dev" 2>/dev/null | python3 - <<'PY'
+import plistlib, sys
+raw = sys.stdin.buffer.read()
+if not raw:
+    sys.stderr.write("empty diskutil info plist\n")
+    raise SystemExit(1)
+try:
+    info = plistlib.loads(raw)
+except Exception as exc:
+    sys.stderr.write(f"invalid diskutil info plist: {exc}\n")
+    raise SystemExit(1)
+content = str(info.get("Content") or "")
+fs_type = str(info.get("FilesystemType") or "").lower()
+fs_name = str(info.get("FilesystemName") or "").lower()
+efi_contents = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}
+fat_contents = {"DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+allowed_fs = {"msdos", "fat32", "fat16", "fat12", "vfat"}
+# Explicitly reject non-FAT filesystems even if Content looks generic.
+if fs_type and fs_type not in allowed_fs:
+    sys.stderr.write(f"refusing non-ESP/FAT filesystem type: {fs_type!r} (content={content!r})\n")
+    raise SystemExit(1)
+is_efi_or_fat_content = (content in efi_contents) or (content in fat_contents)
+is_fat_fs = (fs_type in allowed_fs) or ("ms-dos" in fs_name) or ("fat" in fs_name and "exfat" not in fs_name)
+if not (is_efi_or_fat_content or is_fat_fs):
+    sys.stderr.write(f"refusing non-ESP partition: content={content!r} fs_type={fs_type!r} fs_name={fs_name!r}\n")
+    raise SystemExit(1)
+PY
+}
+
 now_ms() {
     if command -v python3 >/dev/null 2>&1; then
         python3 -c 'import time; print(int(time.time() * 1000))'
@@ -274,11 +382,28 @@ atomic_replace_one() {
     local had_prev=0 old_sha="__NULL__"
     if [ -f "$dst" ]; then
         old_sha="$(sha256_file "$dst")"
-        mv -f "$dst" "$prev"
+        if ! mv -f "$dst" "$prev"; then
+            rm -f "$tmp_new"
+            printf '{"ok":false,"error":"failed to backup existing file","src":%s,"dst":%s,"prev":%s,"rolled_back":false}' \
+                "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$prev")"
+            return 1
+        fi
         had_prev=1
     fi
 
-    mv -f "$tmp_new" "$dst"
+    if ! mv -f "$tmp_new" "$dst"; then
+        rm -f "$tmp_new"
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if mv -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"error":"failed to move .new into destination","src":%s,"dst":%s,"rolled_back":%s}' \
+            "$(json_str "$src")" "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
     fsync_path "$dst_dir"
 
     local readback_sha
@@ -286,9 +411,10 @@ atomic_replace_one() {
     if [ "$readback_sha" != "$src_sha" ]; then
         local rolled_back="false"
         if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
-            mv -f "$prev" "$dst"
-            fsync_path "$dst_dir"
-            rolled_back="true"
+            if mv -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                rolled_back="true"
+            fi
         fi
         printf '{"ok":false,"error":"readback sha256 mismatch","src":%s,"dst":%s,"src_sha256":%s,"readback_sha256":%s,"rolled_back":%s}' \
             "$(json_str "$src")" "$(json_str "$dst")" "$(json_str "$src_sha")" "$(json_str "$readback_sha")" "$rolled_back"
@@ -343,49 +469,53 @@ cmd_deploy() {
         fi
     fi
 
-    local mounted_by_us=0 created_mp="" effective_mount="$esp_mount"
-    cleanup_mount() {
-        if [ "$mounted_by_us" = "1" ] && [ "$no_unmount" = "0" ] && [ -n "$effective_mount" ]; then
-            if command -v diskutil >/dev/null 2>&1; then
-                diskutil unmount "$effective_mount" >/dev/null 2>&1 || umount "$effective_mount" >/dev/null 2>&1 || true
-            else
-                umount "$effective_mount" >/dev/null 2>&1 || true
-            fi
-        fi
-        if [ -n "$created_mp" ] && [ -d "$created_mp" ]; then
-            rmdir "$created_mp" >/dev/null 2>&1 || true
-        fi
-    }
-    trap cleanup_mount EXIT INT TERM
+    local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
+    _DEPLOY_MOUNTED_BY_US=0
+    _DEPLOY_NO_UNMOUNT="$no_unmount"
+    _DEPLOY_MOUNTPOINT="$esp_mount"
+    _DEPLOY_CREATED_MP=""
+    _DEPLOY_UNMOUNTED="false"
+    trap cleanup_deploy_mount EXIT INT TERM
 
-    if [ -z "$effective_mount" ]; then
+    if [ -z "$_DEPLOY_MOUNTPOINT" ]; then
         if [ "$dry_run" = "1" ]; then
-            effective_mount="/Volumes/${esp_label}"
+            _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
         else
-            if [ -z "$esp_dev" ] && command -v diskutil >/dev/null 2>&1; then
-                esp_dev="$(diskutil list 2>/dev/null | awk -v lbl="$esp_label" '$0 ~ lbl {print "/dev/" $NF; exit}' || true)"
+            if [ -z "$esp_dev" ]; then
+                local lookup_err=""
+                if ! esp_dev="$(find_esp_device_by_label "$esp_label" 2>/dev/null)"; then
+                    printf '{"ok":false,"command":"deploy","error":"could not uniquely locate ESP device by label; pass --esp-dev or --esp-mount","esp_label":%s}\n' "$(json_str "$esp_label")"
+                    return 1
+                fi
             fi
             if [ -z "$esp_dev" ]; then
                 printf '{"ok":false,"command":"deploy","error":"could not locate ESP device; pass --esp-dev or --esp-mount"}\n'
                 return 1
             fi
-            created_mp="$(mktemp -d "${TMPDIR:-/tmp}/muyu-esp.XXXXXX")"
-            effective_mount="$created_mp"
-            if command -v diskutil >/dev/null 2>&1; then
-                diskutil mount -mountPoint "$effective_mount" "$esp_dev" >/dev/null 2>&1 || {
+            local verify_err=""
+            if ! verify_err="$(verify_esp_device "$esp_dev" 2>&1)"; then
+                printf '{"ok":false,"command":"deploy","error":"target device is not a verified EFI/FAT/MS-DOS volume","esp_dev":%s,"detail":%s}\n' \
+                    "$(json_str "$esp_dev")" "$(json_str "${verify_err:-verification failed}")"
+                return 1
+            fi
+            _DEPLOY_CREATED_MP="$(mktemp -d "${TMPDIR:-/tmp}/muyu-esp.XXXXXX")"
+            _DEPLOY_MOUNTPOINT="$_DEPLOY_CREATED_MP"
+            if command -v "$diskutil_bin" >/dev/null 2>&1; then
+                "$diskutil_bin" mount -mountPoint "$_DEPLOY_MOUNTPOINT" "$esp_dev" >/dev/null 2>&1 || {
                     printf '{"ok":false,"command":"deploy","error":"diskutil mount failed","esp_dev":%s}\n' "$(json_str "$esp_dev")"
                     return 1
                 }
             else
-                mount_msdos "$esp_dev" "$effective_mount" >/dev/null 2>&1 || {
+                mount_msdos "$esp_dev" "$_DEPLOY_MOUNTPOINT" >/dev/null 2>&1 || {
                     printf '{"ok":false,"command":"deploy","error":"mount_msdos failed","esp_dev":%s}\n' "$(json_str "$esp_dev")"
                     return 1
                 }
             fi
-            mounted_by_us=1
+            _DEPLOY_MOUNTED_BY_US=1
         fi
     fi
 
+    local effective_mount="$_DEPLOY_MOUNTPOINT"
     local overall_ok="true" rc=0
     local boot_json="null" cfg_json="null"
     if [ -n "$boot_bin" ]; then
@@ -401,14 +531,9 @@ cmd_deploy() {
         fi
     fi
 
-    local unmounted="false"
-    if [ "$mounted_by_us" = "1" ] && [ "$no_unmount" = "0" ]; then
-        cleanup_mount
-        mounted_by_us=0
-        created_mp=""
-        unmounted="true"
-    fi
+    cleanup_deploy_mount
     trap - EXIT INT TERM
+    local unmounted="$_DEPLOY_UNMOUNTED"
 
     local end_ms elapsed_ms
     end_ms="$(now_ms)"
@@ -722,15 +847,8 @@ cmd_soak() {
         esac
     done
 
-    local workload_pid=""
-    stop_workload() {
-        if [ -n "$workload_pid" ]; then
-            kill -TERM "$workload_pid" 2>/dev/null || true
-            wait "$workload_pid" 2>/dev/null || true
-            workload_pid=""
-        fi
-    }
-    trap stop_workload EXIT INT TERM
+    _SOAK_WORKLOAD_PID=""
+    trap stop_soak_workload EXIT INT TERM
 
     if [ "$dry_run" = "0" ]; then
         case "$workload" in
@@ -738,7 +856,7 @@ cmd_soak() {
             drag)
                 if [ -x "${REPO_ROOT}/tools/bench/out/auto-window-drag" ]; then
                     "${REPO_ROOT}/tools/bench/out/auto-window-drag" "$duration" >/dev/null 2>&1 &
-                    workload_pid=$!
+                    _SOAK_WORKLOAD_PID=$!
                 fi
                 ;;
             testufo)
@@ -750,13 +868,13 @@ cmd_soak() {
             resize)
                 if [ -n "$custom_cmd" ]; then
                     bash -c "$custom_cmd" >/dev/null 2>&1 &
-                    workload_pid=$!
+                    _SOAK_WORKLOAD_PID=$!
                 fi
                 ;;
             custom)
                 if [ -n "$custom_cmd" ]; then
                     bash -c "$custom_cmd" >/dev/null 2>&1 &
-                    workload_pid=$!
+                    _SOAK_WORKLOAD_PID=$!
                 fi
                 ;;
             *)
@@ -812,7 +930,7 @@ cmd_soak() {
         if [ -z "$items" ]; then items="$entry"; else items="${items},${entry}"; fi
 
         if [ "$aborted" = "true" ]; then
-            stop_workload
+            stop_soak_workload
             break
         fi
         if [ "$dry_run" = "1" ] && [ "$max_iters" -eq 0 ]; then
@@ -827,7 +945,7 @@ cmd_soak() {
         [ "$interval" != "0" ] && sleep "$interval"
     done
 
-    stop_workload
+    stop_soak_workload
     trap - EXIT INT TERM
 
     local end_ms elapsed_ms

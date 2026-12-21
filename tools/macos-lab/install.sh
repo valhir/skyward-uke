@@ -47,6 +47,12 @@ run_cmd() {
 }
 
 if [ "$UNINSTALL" = "1" ]; then
+    case "$PREFIX" in
+        ""|"/"|"/usr"|"/usr/local"|"/usr/local/libexec"|"/Library"|"/private"|"/private/var"|"/System"|"/bin"|"/sbin"|"/var"|"/tmp")
+            echo "ERROR: refusing unsafe --prefix for uninstall: '${PREFIX}'" >&2
+            exit 2
+            ;;
+    esac
     echo "Uninstalling ${LABEL}..."
     if [ "$DRY_RUN" = "1" ]; then
         echo "[dry-run] launchctl bootout system/${LABEL}"
