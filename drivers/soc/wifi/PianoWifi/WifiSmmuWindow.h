@@ -77,20 +77,28 @@ constexpr unsigned kPaBits[6] = {32, 36, 40, 42, 44, 48};
 
 // ---- the descriptors ----
 constexpr uint64_t kOutMask = 0x0000fffffffff000ull;
-constexpr uint64_t kDescTable = 3, kDescBlock = 1;
-constexpr uint64_t kAf = 1ull << 10, kShIsh = 3ull << 8, kXn = 1ull << 54, kPxn = 1ull << 53;
-// Stage 1, attribute index 0, Inner Shareable, read-write at any privilege level, accessed, never executable.
+constexpr uint64_t kDescTable = 3, kDescBlock = 1, kDescPage = 3;
+constexpr uint64_t kAttrIdx1 = 1ull << 2;   // MAIR0[15:8] = 0x00 (Device-nGnRnE in kMair0Wb)
+constexpr uint64_t kAf = 1ull << 10, kShOsh = 2ull << 8, kShIsh = 3ull << 8, kXn = 1ull << 54, kPxn = 1ull << 53;
+// Stage 1, attribute index 0 (Normal WB-RWA), Inner Shareable, read-write at any privilege level, accessed, never executable.
 constexpr uint64_t kLeafRw = kAf | kShIsh | (1ull << 6) | kXn | kPxn;
+// Stage 1, attribute index 1 (Device-nGnRnE), Outer Shareable, read-write at any privilege level, accessed, never executable.
+constexpr uint64_t kLeafDeviceRw = kAf | kShOsh | (1ull << 6) | kAttrIdx1 | kXn | kPxn;
 constexpr uint64_t blockDesc(uint64_t pa) { return (pa & kOutMask) | kLeafRw | kDescBlock; }
 constexpr uint64_t tableDesc(uint64_t pa) { return (pa & kOutMask) | kDescTable; }
+constexpr uint64_t devicePageDesc(uint64_t pa) { return (pa & kOutMask) | kLeafDeviceRw | kDescPage; }
 
-// ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space) and one level-2 page (512 blocks of 2 MiB) ----
-constexpr unsigned kTablePages = 2, kL1Entries = 4, kL2Entries = 512;
+// ---- the table: one level-1 page (4 entries of 1 GiB for a 32-bit input space), one level-2 page (512 blocks of 2 MiB),
+//      and an optional level-3 page (512 x 4 KiB) for the Device-nGnRnE MSI doorbell (GICD_SETSPI_NSR). ----
+constexpr unsigned kTablePages = 2, kTablePagesWithMsi = 3, kL1Entries = 4, kL2Entries = 512, kL3Entries = 512;
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * kWifiIommuGranule;
+constexpr uint64_t kTableBytesWithMsi = uint64_t(kTablePagesWithMsi) * kWifiIommuGranule;
 
 struct Window {
-  uint64_t tablePa = 0;        // the level-1 page (the level-2 page follows it)
-  uint64_t *l1 = nullptr, *l2 = nullptr;
+  uint64_t tablePa = 0;        // the level-1 page (the level-2 page follows it; optional level-3 page follows level-2)
+  uint64_t *l1 = nullptr, *l2 = nullptr, *l3 = nullptr;
+  uint64_t l3Pa = 0, devicePa = 0;
+  uint32_t deviceIova = 0;
   uint32_t base = kIovaWindowBase, bytes = 0, blocks = 0;
   uint64_t arenaPa = 0;
 };
@@ -114,6 +122,10 @@ inline bool buildWindow(Window &w, uint64_t *l1, uint64_t *l2, uint64_t tablePa,
   w.tablePa = tablePa;
   w.l1 = l1;
   w.l2 = l2;
+  w.l3 = nullptr;
+  w.l3Pa = 0;
+  w.deviceIova = 0;
+  w.devicePa = 0;
   w.base = base;
   w.bytes = blocks * kIovaBlockBytes;
   w.blocks = blocks;
@@ -141,10 +153,36 @@ inline bool buildWindowBlocks(Window &w, uint64_t *l1, uint64_t *l2, uint64_t ta
   w.tablePa = tablePa;
   w.l1 = l1;
   w.l2 = l2;
+  w.l3 = nullptr;
+  w.l3Pa = 0;
+  w.deviceIova = 0;
+  w.devicePa = 0;
   w.base = base;
   w.bytes = blocks * kIovaBlockBytes;
   w.blocks = blocks;
   w.arenaPa = blockPas[0];
+  return true;
+}
+
+// Maps one 4 KiB Device-nGnRnE page (for GICD_SETSPI_NSR MBI doorbell) inside the same 1 GiB L1 slot as the DMA window,
+// using a dedicated level-3 table page at an L2 slot that does not collide with any 2 MiB DMA block.
+inline bool mapDevicePage4k(Window &w, uint64_t *l3, uint64_t l3Pa, uint32_t iova, uint64_t pa)
+{
+  if (!w.l1 || !w.l2 || !l3 || !w.tablePa) return false;
+  if (!l3Pa || (l3Pa & kWifiIommuGranuleMask) || (l3Pa & ~kOutMask)) return false;
+  if (!pa || (iova & kWifiIommuGranuleMask) || (pa & kWifiIommuGranuleMask) || (pa & ~kOutMask)) return false;
+  const uint32_t gig = iova >> 30;
+  const uint32_t l2Idx = (iova >> 21) & (kL2Entries - 1u);
+  const uint32_t l3Idx = (iova >> 12) & (kL3Entries - 1u);
+  if (gig >= kL1Entries || (w.l1[gig] & 3) != kDescTable) return false;
+  if (w.l2[l2Idx] != 0) return false;
+  for (unsigned i = 0; i < kL3Entries; ++i) l3[i] = 0;
+  l3[l3Idx] = devicePageDesc(pa);
+  w.l2[l2Idx] = tableDesc(l3Pa);
+  w.l3 = l3;
+  w.l3Pa = l3Pa;
+  w.deviceIova = iova;
+  w.devicePa = pa;
   return true;
 }
 
@@ -156,8 +194,14 @@ inline uint64_t translate(const Window &w, uint64_t iova)
   const uint64_t l1 = w.l1[(iova >> 30) & 3];
   if ((l1 & 3) != kDescTable) return 0;
   const uint64_t l2 = w.l2[(iova >> 21) & 511];
-  if ((l2 & 3) != kDescBlock) return 0;
-  return (l2 & kOutMask & ~(uint64_t(kIovaBlockBytes) - 1)) | (iova & (kIovaBlockBytes - 1));
+  if ((l2 & 3) == kDescBlock)
+    return (l2 & kOutMask & ~(uint64_t(kIovaBlockBytes) - 1)) | (iova & (kIovaBlockBytes - 1));
+  if ((l2 & 3) == kDescTable && w.l3 && (l2 & kOutMask) == (w.l3Pa & kOutMask)) {
+    const uint64_t l3 = w.l3[(iova >> 12) & 511];
+    if ((l3 & 3) == kDescPage)
+      return (l3 & kOutMask) | (iova & kWifiIommuGranuleMask);
+  }
+  return 0;
 }
 
 // The chip's address for an offset in the window (0 when it is outside what was mapped).

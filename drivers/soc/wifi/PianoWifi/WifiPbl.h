@@ -20,6 +20,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#if __has_include(<stdio.h>)
+#include <stdio.h>
+#endif
 #include "WifiHw.h"
 #include "WifiCe.h"
 #include "WifiSha256.h"
@@ -251,7 +254,154 @@ constexpr uint32_t kDwMsiAddrHiParked = 0xffffffffu;
 constexpr uint32_t kDwMsiAllVectors = 0xffffffffu;
 constexpr uint32_t kDwMsiSpi = 141u;
 constexpr uint32_t kDwMsiIntid = 32u + kDwMsiSpi;
+// SM8635 live-fdt pcie0 int_global_int = SPI 140 (0x8c, INTID 172, level-high).
+constexpr uint32_t kDwMsiSpi140 = 140u;
+constexpr uint32_t kDwMsiIntid140 = 32u + kDwMsiSpi140;
+// SM8635 native GICv3 MBI doorbell (live-fdt pcie0_msi: GICD_SETSPI_NSR = 0x17110040, SPI 768..799, INTID 800..831, edge-rising).
+constexpr uint64_t kGicdBase = 0x17100000ull;
+constexpr uint32_t kGicdTyperOffset = 0x04u;
+constexpr uint32_t kGicdTyperMbis = 1u << 16;
+constexpr uint64_t kGicdSetSpiNsrPage = 0x17110000ull;
+constexpr uint32_t kGicdSetSpiNsrOffset = 0x40u;
+constexpr uint64_t kGicdSetSpiNsr = kGicdSetSpiNsrPage + kGicdSetSpiNsrOffset;
+constexpr uint32_t kMsiMbiSpiBase = 768u;
+constexpr uint32_t kMsiMbiIntidBase = 32u + kMsiMbiSpiBase;   // 800 (0x320, low 5 bits == 0)
+constexpr uint32_t kMsiMbiVecCount = 32u;
+static_assert((kMsiMbiIntidBase & 0x1fu) == 0u, "MBI base INTID must be 32-aligned for low-5-bit vector encoding");
 constexpr uint32_t kDwMsiEmptyStormLimit = 100000u;
+
+// Boot-arg piano-wifi-msi-mode selector values.
+constexpr uint32_t kWifiMsiModeLegacySpi141 = 0u;
+constexpr uint32_t kWifiMsiModeSm8635Spi140 = 1u;
+constexpr uint32_t kWifiMsiModeMbi = 2u;
+
+inline constexpr bool gicdTyperHasMbis(uint32_t typer) { return (typer & kGicdTyperMbis) != 0u; }
+
+inline constexpr uint32_t mbiIntidForVector(uint32_t vec) { return kMsiMbiIntidBase + (vec & 0x1fu); }
+
+inline constexpr uint32_t mbiActiveVecMask(bool dpFull23)
+{
+  uint32_t mask = (1u << 1u) | (1u << 2u) |                                // MHI ER[0/1]
+                  (1u << (kMsiVecCeBase + 1u)) |                           // CE1
+                  (1u << (kMsiVecCeBase + 2u)) |                           // CE2
+                  (1u << (kMsiVecCeBase + 7u)) |                           // CE7
+                  (1u << kMsiVecTxComp0) | (1u << kMsiVecTxComp4) | (1u << kMsiVecTxComp2) |
+                  (1u << kMsiVecReoBase) | (1u << (kMsiVecReoBase + 1u)) |
+                  (1u << (kMsiVecReoBase + 2u)) | (1u << (kMsiVecReoBase + 3u)) |
+                  (1u << kMsiVecReoStatus) | (1u << kMsiVecRel3);          // shared with REO_EXC / HTT
+  if (dpFull23) {
+    mask |= (1u << kMsiVecTxComp5) |
+            (1u << (kMsiVecReoBase + 4u)) | (1u << (kMsiVecReoBase + 5u)) |
+            (1u << (kMsiVecReoBase + 6u)) | (1u << (kMsiVecReoBase + 7u));
+  }
+  return mask;
+}
+
+struct WifiMsiModeConfig {
+  uint32_t mode = kWifiMsiModeLegacySpi141;
+  uint32_t spi = kDwMsiSpi;
+  uint32_t intid = kDwMsiIntid;
+  uint16_t dataBase = 0x4d40u;
+  uint64_t targetBus = 0;   // 0 means use DMA sink page bus
+  bool edge = false;
+  bool useMbi = false;
+  bool failClosed = false;
+  const char *reason = nullptr;
+};
+
+inline constexpr WifiMsiModeConfig resolveMsiModeConfig(uint32_t requestedMode, uint16_t legacyDataBase, bool gicdMbisOk,
+                                                        bool iovaEnabled, bool mbiIovaMapped, uint32_t mbiIovaDoorbellBase)
+{
+  WifiMsiModeConfig c;
+  c.dataBase = legacyDataBase;
+  if (requestedMode == kWifiMsiModeSm8635Spi140) {
+    c.mode = kWifiMsiModeSm8635Spi140;
+    c.spi = kDwMsiSpi140;
+    c.intid = kDwMsiIntid140;
+    return c;
+  }
+  if (requestedMode == kWifiMsiModeMbi) {
+    if (!gicdMbisOk) {
+      c.failClosed = true;
+      c.reason = "GICD_TYPER.MBIS is 0 or unreadable";
+      return c;
+    }
+    if (iovaEnabled && !mbiIovaMapped) {
+      c.failClosed = true;
+      c.reason = "SMMU Device-nGnRnE page for GICD_SETSPI_NSR not mapped";
+      return c;
+    }
+    c.mode = kWifiMsiModeMbi;
+    c.spi = kMsiMbiSpiBase;
+    c.intid = kMsiMbiIntidBase;
+    c.dataBase = uint16_t(kMsiMbiIntidBase);
+    c.targetBus = iovaEnabled ? (uint64_t(mbiIovaDoorbellBase) + kGicdSetSpiNsrOffset) : kGicdSetSpiNsr;
+    c.edge = true;
+    c.useMbi = true;
+    return c;
+  }
+  return c;
+}
+
+struct WifiMsiDiagSnapshot {
+  uint32_t msiMode = 0;
+  uint32_t requestedMode = 0;
+  uint32_t spi = kDwMsiSpi;
+  uint32_t intid = kDwMsiIntid;
+  uint32_t attached = 0;
+  uint64_t irqs = 0;
+  uint64_t vectors = 0;
+  bool dbiValid = false;
+  uint32_t dbiAddrLo = 0, dbiAddrHi = 0, dbiEnable0 = 0, dbiMask0 = 0, dbiStatus0 = 0;
+  bool sinkValid = false;
+  uint32_t sinkWords[4] = {};
+  uint64_t msiSinkBus = 0;
+  bool epValid = false;
+  uint32_t epCommand = 0;
+  uint32_t msiCap = 0, msiCtl = 0, msiAddrHi = 0, msiAddrLo = 0, msiData = 0;
+  bool gicdValid = false;
+  uint32_t gicdTyper = 0;
+  uint32_t mbiAttachedMask = 0;
+};
+
+inline size_t formatMsiIrqDiag(char *buf, size_t cap, const WifiMsiDiagSnapshot &s)
+{
+  if (!buf || !cap) return 0;
+  char dbi[96];
+  if (s.dbiValid)
+    snprintf(dbi, sizeof dbi, "0x%08x/0x%08x/0x%08x/0x%08x/0x%08x",
+             s.dbiAddrLo, s.dbiAddrHi, s.dbiEnable0, s.dbiMask0, s.dbiStatus0);
+  else
+    snprintf(dbi, sizeof dbi, "unavailable");
+  char sink[64];
+  if (s.sinkValid)
+    snprintf(sink, sizeof sink, "%08x %08x %08x %08x",
+             s.sinkWords[0], s.sinkWords[1], s.sinkWords[2], s.sinkWords[3]);
+  else
+    snprintf(sink, sizeof sink, "unavailable");
+  char gicd[48];
+  if (s.gicdValid)
+    snprintf(gicd, sizeof gicd, "0x%08x(mbis=%u)", s.gicdTyper, gicdTyperHasMbis(s.gicdTyper) ? 1u : 0u);
+  else
+    snprintf(gicd, sizeof gicd, "unavailable");
+  const int n = snprintf(
+      buf, cap,
+      "msi_mode=%u(req=%u) attached=%u spi=%u intid=%u irqs=%llu vectors=0x%08x "
+      "dbi_820_830=%s sink16=[%s] msi_bus=0x%llx "
+      "ep_cmd=0x%08x(bm=%u,intx_dis=%u)%s msi_cap=0x%x ctl=0x%04x addr=0x%08x:%08x data=0x%04x "
+      "gicd_typer=%s mbi_mask=0x%08x",
+      s.msiMode, s.requestedMode, s.attached, s.spi, s.intid,
+      (unsigned long long)s.irqs, uint32_t(s.vectors),
+      dbi, sink, (unsigned long long)s.msiSinkBus,
+      s.epCommand, (s.epCommand & 0x4u) ? 1u : 0u, (s.epCommand & 0x400u) ? 1u : 0u,
+      s.epValid ? "" : "(cached)", s.msiCap, s.msiCtl & 0xffffu, s.msiAddrHi, s.msiAddrLo, s.msiData & 0xffffu,
+      gicd, s.mbiAttachedMask);
+  if (n < 0) {
+    buf[0] = '\0';
+    return 0;
+  }
+  return size_t(n) >= cap ? cap - 1 : size_t(n);
+}
 
 struct WifiMsiIrq {
   uint64_t irqs = 0;
@@ -269,6 +419,19 @@ struct WifiMsiIrq {
     stormFallback = false;
   }
 };
+
+// Pure edge-rising MBI ISR accounting + unconsumed-run storm fallback guard.
+inline bool mbiIrqRecord(WifiMsiIrq &state, uint32_t vec, uint32_t &unconsumedRun, uint32_t stormLimit = kDwMsiEmptyStormLimit)
+{
+  state.irqs += 1u;
+  state.vectors |= (1u << (vec & 0x1fu));
+  if (unconsumedRun <= stormLimit) unconsumedRun += 1u;
+  if (unconsumedRun > stormLimit) {
+    state.stormFallback = true;
+    return true;   // trigger storm-fallback disarm
+  }
+  return false;
+}
 
 struct WifiMsiIrqAction {
   uint32_t clearBits = 0;       // write-one-to-clear value for DBI[0x830] (0 if nothing latched)
