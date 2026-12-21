@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "record_id": "2026-12-21-winZ-cp1",
+  "label": "CP1 winZ live hardware capture",
+  "date": "2026-12-21",
+  "phase": 2,
+  "source": "docs/POWER-BASELINE.md + docs/SPRINT-LOG.md (CP1 RESULT 2026-12-21T13:23+08:00)",
+  "build": {
+    "name": "winZ",
+    "esp_sha256": "41c07c593b62f923cd2f41e82b759109e41061cd519cd1cc6e7406d378c366f2",
+    "boot_bin_sha256": "3b1b77c17986993de4cb2254190f9f8c6fbae54b2ef57aca32886442c0e50708",
+    "loader_sha256": "1ee0a7bb429bc4da4e883da33a5aeee08686876c6ec078101cc97e115b23ec57"
+  },
+  "workload": {
+    "display_mode": "3200x2136@120Hz",
+    "profile": "Balanced",
+    "drag_rounds_fps": [112.88, 114.21, 112.34],
+    "drag_rounds_hz": [115.36, 116.6, 115.84],
+    "drag_rounds_long_frame_pct": [4.43, 2.88, 4.84]
+  },
+  "metrics": {
+    "avg_fps": 113.14,
+    "long_frame_pct": 4.05,
+    "dpu_us": 11.0,
+    "timebase_traps": 0,
+    "idle_load_mw": 5324,
+    "idle_load_mw_min": 5153,
+    "idle_load_mw_max": 5494,
+    "idle_wakes_per_s": 2929,
+    "idle_wakes_breakdown": {
+      "E": 2070,
+      "P": 772,
+      "X": 87,
+      "timer": 1974,
+      "ipi": 955
+    },
+    "cpuidle_l3_off_pct": {
+      "E": 0.0,
+      "P": 0.0,
+      "X": 0.0
+    },
+    "cpuidle_rail_pc_pct": {
+      "E": 47.0,
+      "P": 75.1,
+      "X": 87.0
+    },
+    "soc_max_c": 42.0,
+    "idle_soc_c_min": 39.2,
+    "idle_soc_c_max": 42.0,
+    "drag_peak_soc_c": 65.4,
+    "cpu_live_mhz": {
+      "E": 595,
+      "P": 787,
+      "X": 787
+    }
+  },
+  "gate_pass": false,
+  "gate_failures": [
+    "avg_fps: 113.140 fps (-5.449 fps, -4.59%) regresses > 2.0% vs baseline 118.589 fps",
+    "long_frame_pct: 4.050% exceeds threshold 0.691%",
+    "idle_wakes_per_s: 2929.0 wakes/s exceeds Phase 2 budget < 300.0 wakes/s"
+  ],
+  "notes": "Live CP1 winZ capture: avg_fps 113.14 (-5.45 fps vs winW 118.589), long_frame_pct 4.05%, dpu_us 11.0 us, timebase_traps 0, idle load 5153-5494 mW (AC 100%, Activity Monitor 10.5% + sysmond 10%), 2929 wakes/s, l3-off 0.0% across E/P/X."
+}

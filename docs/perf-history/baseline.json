@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "record_id": "winW-baseline",
+  "label": "winW normal (LKG) baseline + Phase 2 targets",
+  "date": "2026-12-21",
+  "phase": 2,
+  "source": "docs/120FPS-MILESTONE.md + docs/POWER-BASELINE.md",
+  "build": {
+    "name": "winW-final-12g",
+    "esp_sha256": "eecdff0dadf5a8ee2ac114dc21240122ef6f88c117b95a0cb20d1bbbb0297fa9",
+    "boot_bin_sha256": "ab195daa80201facb7a9e27320b60964b0c357cdf142d2eca9f7f213265e2f31",
+    "loader_sha256": "5afd8a7456e6a3599a3987e4935b3d056fb99ce3a954a52b99070625e6fefe56"
+  },
+  "workload": {
+    "display_mode": "3200x2136@120Hz",
+    "profile": "normal",
+    "drag_rounds_fps": [117.578, 118.421, 119.768],
+    "drag_rounds_long_frame_pct": [1.216, 0.76, 0.096]
+  },
+  "metrics": {
+    "avg_fps": 118.589,
+    "long_frame_pct": 0.691,
+    "dpu_us": 11.0,
+    "timebase_traps": 0,
+    "idle_load_mw": 5086,
+    "idle_wakes_per_s": 2929,
+    "cpuidle_l3_off_pct": {
+      "E": 0.0,
+      "P": 0.0,
+      "X": 0.0
+    },
+    "soc_max_c": 45.5,
+    "drag_peak_soc_c": 74.9
+  },
+  "targets": {
+    "fps_max_regression_pct": 2.0,
+    "long_frame_pct_max": 0.691,
+    "dpu_us_p50_max": 30.0,
+    "timebase_traps_max": 0,
+    "soc_max_c_limit": 80.0,
+    "phase_wake_budgets_per_s": {
+      "1": 3500,
+      "2": 300,
+      "3": 100
+    },
+    "cpuidle_l3_off_min_pct": {
+      "E": 50.0,
+      "P": 80.0,
+      "X": 80.0
+    },
+    "idle_power_mw": {
+      "target_min": 600,
+      "target_max": 1200,
+      "android_m1_lit_120hz_min": 1470,
+      "android_m1_lit_120hz_max": 1490,
+      "macos_winw_known": 5086
+    }
+  },
+  "notes": "Authoritative hardware baseline from winW-final-12g (drag mean 118.589 fps, long_frame_pct mean 0.691%, timebase_traps=0, idle power ~5.1 W). dpu_us is anchored at 11.0 us (winZ W5 cleanForFlip p50; winW pre-cleanForFlip was 14 us)."
+}
