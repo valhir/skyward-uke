@@ -293,7 +293,10 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
     if(preempt_dead_)return;
     const uint32_t loaded=preempt_.loaded();
     const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
-    if(loaded==1 && now && now<low_slice_until_ && pendingOn(1))return;
+    if(loaded==1 && now && now<low_slice_until_ && pendingOn(1)) {
+        if(ring_budget_on_)ring_budget_stats_.slice_deferrals=ring_budget_stats_.slice_deferrals+1;
+        return;
+    }
     /* Ring 0 is the high ring: while it has work the CP does not leave it for the low ring, and it takes the CP back from the low ring as
      * soon as it has some. The low ring's work still gets the GPU when the high ring is idle, and after it has waited PreemptAgingUs. */
     const Job *const high=pendingOn(0);
@@ -315,7 +318,13 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
         uint64_t ttbr0=0;
         if(incoming->executedTable(&ttbr0)) {markPreemptDead(5);return;}
         (void)NativeAdrenoPreempt::writeSmmuInfo(preempt_setup_.pages.smmu_cpu[i],ttbr0,uint32_t(ttbr0>>48),0);
-        if(preempt_.trigger(i,true)) {aging_grant_=i==1 && high;ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;}
+        if(preempt_.trigger(i,true)) {
+            aging_grant_=i==1 && high;
+            if(i==0)ring_budget_stats_.high_preempts=ring_budget_stats_.high_preempts+1;
+            else if(aging_grant_)ring_budget_stats_.aging_grants=ring_budget_stats_.aging_grants+1;
+            else ring_budget_stats_.idle_drains=ring_budget_stats_.idle_drains+1;
+            ring(0)->setCurrent(false);ring(1)->setCurrent(false);return;
+        }
         /* The trigger itself refused (a register write failed): the second ring cannot be reached, so it is given up at once and the
          * jobs already queued on it are replayed by the restart the hang check asks for. */
         preempt_.noteSkipped();
@@ -337,7 +346,15 @@ bool NativeAdrenoSubmit::completeSwitch()
     if(!preempt_.releaseKeepalive()) {markPreemptDead(7);return false;}
     if(preempt_.loaded()==1) {
         low_service_us_=clock_now_?clock_now_(clock_cookie_):0;
-        low_slice_until_=aging_grant_ && low_service_us_?low_service_us_+PreemptAgingSliceUs:0;
+        if(aging_grant_ && low_service_us_) {
+            low_slice_until_=low_service_us_+PreemptAgingSliceUs;
+        } else if(ring_budget_on_ && ring_min_slice_us_>0 && low_service_us_) {
+            /* V1 gpu-ring-budget: apply configurable Ring 1 minimum time slice (default 1.2 ms)
+             * when Ring 0 is idle to curb ping-pong preemption thrashing. */
+            low_slice_until_=low_service_us_+ring_min_slice_us_;
+        } else {
+            low_slice_until_=0;
+        }
     }
     aging_grant_=false;
     return true;

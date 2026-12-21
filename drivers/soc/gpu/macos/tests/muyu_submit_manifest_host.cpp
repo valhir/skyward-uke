@@ -402,6 +402,7 @@ struct FakeRingHw {
     uint32_t wptr0 = 0;
     uint32_t preempt_trig = 0;
     uint32_t preempt_cntl = 0;
+    uint64_t override_now_us = 0;
     std::vector<uint32_t> ring0_fence_history;
     uint8_t *ring0_buf = nullptr;
     uint32_t *fence0 = nullptr;
@@ -438,7 +439,9 @@ struct FakeRingHw {
     static int bar(void *) { return 0; }
     static int cachePublish(void *, const volatile uint32_t *, size_t) { return 0; }
     static int cacheAcquire(void *, volatile uint32_t *, size_t) { return 0; }
-    static uint64_t nowUs(void *) {
+    static uint64_t nowUs(void *ctx) {
+        auto *h = static_cast<FakeRingHw *>(ctx);
+        if (h && h->override_now_us) return h->override_now_us;
         static uint64_t t = 1000;
         t += 10;
         return t;
@@ -1175,6 +1178,100 @@ static void testSubmitSegTiming() {
     CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
 }
 
+static void testRingBudgetAndSubmitPackShadow() {
+    EnvFixture env;
+    CHECK(env.init(true, 1));
+    auto dummyWriteTable = [](void *, uint64_t) -> IOReturn { return kIOReturnSuccess; };
+    CHECK(env.submit.setTableSwitching(2, dummyWriteTable, nullptr) == kIOReturnSuccess);
+
+    // Default OFF state & clamping check.
+    CHECK(!env.submit.ringBudgetEnabled());
+    CHECK(env.submit.ringMinSliceUs() == NativeAdrenoSubmit::PreemptMinSliceDefaultUs);
+    CHECK(env.submit.ringMinSliceUs() == 1200u);
+    CHECK(!env.submit.submitPackEnabled());
+    CHECK(NativeAdrenoSubmit::PreemptSwitchTimeoutUs == 1000000u); // watchdog never lengthened
+
+    // Clamp > 4000 us down to 4000 us.
+    env.submit.setRingBudget(true, 9999u);
+    CHECK(env.submit.ringBudgetEnabled());
+    CHECK(env.submit.ringMinSliceUs() == 4000u);
+
+    // Configure 1.2 ms Ring 1 min slice.
+    env.submit.setRingBudget(true, 1200u);
+    CHECK(env.submit.ringMinSliceUs() == 1200u);
+
+    NativeAdrenoUserClient uc;
+    CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+    NativeAdrenoAbiBoAlloc ib_alloc{4096, 12, 0};
+    NativeAdrenoAbiBoAllocReply ib_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoAlloc, &ib_alloc, sizeof(ib_alloc), &ib_rep, sizeof(ib_rep), &env.rclock) == kIOReturnSuccess);
+    NativeAdrenoAbiBoMap ib_map{ib_rep.handle, 0x10000000ull, 1u, 0u, 2u, 0u};
+    NativeAdrenoAbiBoMapReply ib_map_rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &ib_map, sizeof(ib_map), &ib_map_rep, sizeof(ib_map_rep), &env.rclock) == kIOReturnSuccess);
+
+    // Submit-pack shadow hook (default OFF -> zero counts; ON -> tracks same-queue packable submits without altering fences).
+    NativeAdrenoAbiSubmit sub{};
+    sub.buffer_count = 1;
+    sub.buffers[0] = {ib_rep.handle, ib_map_rep.iova, 64};
+    NativeAdrenoAbiSubmitReply rep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(env.submit.submitPackStats().logicalSubmits == 0u);
+
+    env.submit.setSubmitPackEnabled(true);
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    const uint32_t fA = rep.fence;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    CHECK(rep.fence != fA); // logical CB fence semantics preserved!
+    CHECK(env.submit.submitPackStats().logicalSubmits == 2u);
+    CHECK(env.submit.submitPackStats().packableCount == 1u);
+    CHECK(env.submit.submitPackStats().physicalSubmits == 1u);
+    CHECK(env.submit.submitPackStats().reductionPermille() == 500u);
+
+    env.submit.setSubmitPackEnabled(false);
+    CHECK(env.submit.submitPackStats().logicalSubmits == 0u);
+
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+
+    // Ring 1 min-slice deferral test: trigger switch to Ring 1 while Ring 0 is idle,
+    // complete switch at t=50000 us, submit to Ring 0 at t=50500 us (< 1200 us) -> deferred!
+    CHECK(uc.setPriority(0, 2) == kIOReturnSuccess);
+    env.hw.override_now_us = 50000ull;
+    NativeAdrenoAbiQueue qreq{};
+    NativeAdrenoAbiQueueReply qrep{};
+    CHECK(uc.dispatch(NativeAdrenoMethodCreateQueue, &qreq, sizeof(qreq), &qrep, sizeof(qrep), &env.rclock) == kIOReturnSuccess);
+    gRoleOverride = PRIO_DARWIN_GPU_BACKGROUND;
+    sub.queue = qrep.queue;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    // Complete CP switch to ring 1 (clear STOP bit = 0) and run preemptIrq().
+    env.hw.preempt_cntl = 0u;
+    CHECK(env.submit.preemptIrq());
+    auto rb = env.submit.ringBudgetStats();
+    CHECK(rb.idle_drains >= 1u);
+
+    // High-priority submit arriving 500 us later (within 1.2 ms slice) while ring 1 is pending is deferred.
+    env.hw.override_now_us = 50500ull;
+    gRoleOverride = PRIO_DARWIN_GPU_ALLOW;
+    sub.queue = 0;
+    CHECK(uc.dispatch(NativeAdrenoMethodSubmit, &sub, sizeof(sub), &rep, sizeof(rep), &env.rclock) == kIOReturnSuccess);
+    rb = env.submit.ringBudgetStats();
+    CHECK(rb.slice_deferrals >= 1u);
+
+    // After 1.2 ms slice expires (t=51300 us), preemption back to Ring 0 proceeds.
+    env.hw.override_now_us = 51300ull;
+    CHECK(env.submit.retireCompleted() == kIOReturnSuccess);
+    rb = env.submit.ringBudgetStats();
+    CHECK(rb.high_preempts >= 1u);
+
+    env.hw.preempt_cntl = 0u;
+    (void)env.submit.preemptIrq();
+    gRoleOverride = 0;
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    env.hw.fence1[1] = env.ring1.lastSubmitted();
+    CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+    env.submit.setRingBudget(false, NativeAdrenoSubmit::PreemptMinSliceDefaultUs);
+}
+
 } // namespace
 
 int main() {
@@ -1187,6 +1284,7 @@ int main() {
     testUbwcScanoutMetadata();
     testGpuRetireTraceEncoding();
     testSubmitSegTiming();
+    testRingBudgetAndSubmitPackShadow();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

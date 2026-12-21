@@ -500,6 +500,8 @@ IOReturn NativeAdrenoUserClient::submitCommon(uint32_t buffer_count,const Native
     submit_->nextRole(task_get_gpu_role(current_task()));
     const IOReturn status=submit_->submit(vm_,buffers,buffer_count,queue_base_+queue,&fence,clock,
         manifest,manifest_count,has_manifest,manifest_complete,manifest_has_cpu_tags);
+    submit_->noteSubmitPackShadow(queue_base_+queue,buffer_count,uint32_t(wait_fence),
+        false,false,false,status!=kIOReturnSuccess);
     if(status)return status;
     reply->fence=fence;
     return kIOReturnSuccess;
