@@ -65,13 +65,15 @@ class TestPerfGate(unittest.TestCase):
         hint_tools = {h["tool"] for h in verdict["attribution_hints"]}
         self.assertIn("tools/trace/to_perfetto.py", hint_tools)
         self.assertIn("tools/powertop/muyu-powertop", hint_tools)
-        self.assertTrue(len(verdict["warnings"]) == 3)
+        self.assertEqual(len(verdict["warnings"]), 4)
+        self.assertTrue(any("subsystems: omitted" in w for w in verdict["warnings"]))
 
     def test_pass_candidate(self) -> None:
         verdict = perf_gate.evaluate(_passing_candidate(), self.baseline, phase=2)
         self.assertTrue(verdict["gate_pass"])
         self.assertEqual(verdict["failures"], [])
-        self.assertEqual(verdict["warnings"], [])
+        self.assertEqual(len(verdict["warnings"]), 1)
+        self.assertTrue(any("subsystems: omitted" in w for w in verdict["warnings"]))
         self.assertEqual(verdict["attribution_hints"], [])
 
     def test_fps_regression_reject_and_boundary(self) -> None:
@@ -225,6 +227,165 @@ class TestPerfGate(unittest.TestCase):
             with mock.patch("sys.stderr", stderr):
                 rc2 = perf_gate.main([str(bad), "--baseline", str(BASELINE_PATH)])
             self.assertEqual(rc2, 2)
+
+    def test_legacy_candidate_without_subsystems_require_flag(self) -> None:
+        cand = _passing_candidate()
+        verdict_legacy = perf_gate.evaluate(cand, self.baseline, phase=2)
+        self.assertTrue(verdict_legacy["gate_pass"])
+        self.assertTrue(any("subsystems: omitted" in w for w in verdict_legacy["warnings"]))
+
+        verdict_req = perf_gate.evaluate(cand, self.baseline, phase=2, require_subsystems=True)
+        self.assertFalse(verdict_req["gate_pass"])
+        self.assertTrue(any("subsystems: missing required" in f for f in verdict_req["failures"]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cand_path = Path(tmp) / "legacy.json"
+            cand_path.write_text(json.dumps(cand), encoding="utf-8")
+            stdout = io.StringIO()
+            with mock.patch("sys.stdout", stdout):
+                rc = perf_gate.main(
+                    [
+                        str(cand_path),
+                        "--baseline",
+                        str(BASELINE_PATH),
+                        "--phase",
+                        "2",
+                        "--require-subsystems",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertFalse(json.loads(stdout.getvalue())["gate_pass"])
+
+    def test_subsystems_pass_with_full_targets(self) -> None:
+        baseline = json.loads(json.dumps(self.baseline))
+        baseline["targets"]["subsystems"].update(
+            {
+                "wifi_udp_mbps_min": 15.0,
+                "storage_seq_read_mbps_min": 1000.0,
+                "storage_seq_write_mbps_min": 600.0,
+                "storage_rand4k_read_iops_min": 40000,
+                "storage_rand4k_write_iops_min": 25000,
+                "usb_ncm_mbps_min": 25.0,
+                "bt_rssi_dbm_min": -70.0,
+            }
+        )
+        cand = _passing_candidate()
+        cand["subsystems"] = {
+            "wifi": {"tcp_mbps": 24.5, "udp_mbps": 18.0, "rtt_p50_ms": 4.2},
+            "storage": {
+                "seq_read_mbps": 1200.0,
+                "seq_write_mbps": 750.0,
+                "rand4k_read_iops": 52000,
+                "rand4k_write_iops": 31000,
+            },
+            "usb_ncm": {"throughput_mbps": 34.0},
+            "bluetooth": {"disconnects": 0, "timeouts": 0, "error_count": 0, "rssi_dbm": -58.0},
+        }
+        verdict = perf_gate.evaluate(cand, baseline, phase=2, require_subsystems=True)
+        self.assertTrue(verdict["gate_pass"])
+        self.assertEqual(verdict["failures"], [])
+        self.assertEqual(verdict["warnings"], [])
+
+    def test_subsystems_wifi_throughput_and_rtt_fail(self) -> None:
+        cand = _passing_candidate()
+        cand["subsystems"] = {
+            "wifi": {"tcp_mbps": 19.9, "rtt_p50_ms": 10.5},
+        }
+        verdict = perf_gate.evaluate(cand, self.baseline, phase=2)
+        self.assertFalse(verdict["gate_pass"])
+        failed = {c["metric"] for c in verdict["checks"] if not c["pass"]}
+        self.assertEqual(failed, {"subsystems.wifi.tcp_mbps", "subsystems.wifi.rtt_p50_ms"})
+
+    def test_subsystems_storage_usb_ncm_bt_fail(self) -> None:
+        baseline = json.loads(json.dumps(self.baseline))
+        baseline["targets"]["subsystems"].update(
+            {
+                "storage_seq_read_mbps_min": 1000.0,
+                "storage_seq_write_mbps_min": 600.0,
+                "storage_rand4k_read_iops_min": 40000,
+                "storage_rand4k_write_iops_min": 25000,
+                "usb_ncm_mbps_min": 30.0,
+                "bt_rssi_dbm_min": -65.0,
+            }
+        )
+        cand = _passing_candidate()
+        cand["subsystems"] = {
+            "storage": {
+                "seq_read_mbps": 900.0,
+                "seq_write_mbps": 500.0,
+                "rand4k_read_iops": 30000,
+                "rand4k_write_iops": 20000,
+            },
+            "usb_ncm": {"throughput_mbps": 22.0},
+            "bluetooth": {"disconnects": 1, "timeouts": 2, "error_count": 3, "rssi_dbm": -75.0},
+        }
+        verdict = perf_gate.evaluate(cand, baseline, phase=2)
+        self.assertFalse(verdict["gate_pass"])
+        failed = {c["metric"] for c in verdict["checks"] if not c["pass"]}
+        self.assertEqual(
+            failed,
+            {
+                "subsystems.storage.seq_read_mbps",
+                "subsystems.storage.seq_write_mbps",
+                "subsystems.storage.rand4k_read_iops",
+                "subsystems.storage.rand4k_write_iops",
+                "subsystems.usb_ncm.throughput_mbps",
+                "subsystems.bluetooth.disconnects",
+                "subsystems.bluetooth.timeouts",
+                "subsystems.bluetooth.error_count",
+                "subsystems.bluetooth.rssi_dbm",
+            },
+        )
+
+    def test_subsystems_audio_placeholder_nonblocking_until_baselined(self) -> None:
+        cand = _passing_candidate()
+        cand["subsystems"] = {
+            "audio": {"audio_xruns": 5, "audio_underruns": 2},
+        }
+        verdict = perf_gate.evaluate(cand, self.baseline, phase=2)
+        self.assertTrue(verdict["gate_pass"])
+        self.assertEqual(verdict["failures"], [])
+        self.assertTrue(any("audio_xruns" in w and "placeholder" in w for w in verdict["warnings"]))
+        self.assertTrue(
+            any("audio_underruns" in w and "placeholder" in w for w in verdict["warnings"])
+        )
+
+        # Once baseline audio targets are populated, the same candidate fails
+        baseline = json.loads(json.dumps(self.baseline))
+        baseline["targets"]["subsystems"]["audio_xruns_max"] = 0
+        baseline["targets"]["subsystems"]["audio_underruns_max"] = 0
+        verdict_gated = perf_gate.evaluate(cand, baseline, phase=2)
+        self.assertFalse(verdict_gated["gate_pass"])
+        failed = {c["metric"] for c in verdict_gated["checks"] if not c["pass"]}
+        self.assertEqual(
+            failed, {"subsystems.audio.audio_xruns", "subsystems.audio.audio_underruns"}
+        )
+
+    def test_subsystems_schema_validation_errors(self) -> None:
+        bad = _passing_candidate()
+        bad["subsystems"] = "invalid"
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(bad, kind="candidate")
+
+        bad_wifi = _passing_candidate()
+        bad_wifi["subsystems"] = {"wifi": {"tcp_mbps": -1.0}}
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(bad_wifi, kind="candidate")
+
+        bad_bt = _passing_candidate()
+        bad_bt["subsystems"] = {"bluetooth": {"disconnects": 1.5}}
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(bad_bt, kind="candidate")
+
+        bad_audio = _passing_candidate()
+        bad_audio["subsystems"] = {"audio": {"audio_xruns": True}}
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(bad_audio, kind="candidate")
+
+        bad_base = json.loads(json.dumps(self.baseline))
+        bad_base["targets"]["subsystems"]["wifi_tcp_mbps_min"] = -5.0
+        with self.assertRaises(perf_gate.SchemaError):
+            perf_gate.validate_record(bad_base, kind="baseline")
 
 
 if __name__ == "__main__":

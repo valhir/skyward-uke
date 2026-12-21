@@ -52,7 +52,7 @@
       "X": 80.0
     },
     "idle_power_mw": {
-      "methodology": "sign=dp, 120Hz static desktop, matched backlight code/nits (note: verify KTZ8866 max_nits 500 vs Android o81 800)",
+      "methodology": "sign=dp, 120Hz static desktop, matched backlight code/nits (o81 max_nits=800 calibrated in winZ8)",
       "target_min": 2800,
       "target_max": 3800,
       "android_o81_screen_off": 528,
@@ -61,8 +61,27 @@
       "android_o81_323nits_120hz": 4520,
       "macos_winz7_default_code1150": 3287,
       "macos_winz7_default_code1627": 4522,
-      "macos_winz7_combo_irqspread_code1627": 4396
+      "macos_winz7_combo_irqspread_code1627": 4396,
+      "macos_winz8_default_125nits_bat": 4249,
+      "macos_winz8_combo_125nits_bat": 3920,
+      "macos_winz8_park_combo_bat": 2462
+    },
+    "subsystems": {
+      "wifi_tcp_mbps_min": 20.0,
+      "wifi_udp_mbps_min": null,
+      "wifi_rtt_p50_ms_max": 10.0,
+      "storage_seq_read_mbps_min": null,
+      "storage_seq_write_mbps_min": null,
+      "storage_rand4k_read_iops_min": null,
+      "storage_rand4k_write_iops_min": null,
+      "usb_ncm_mbps_min": null,
+      "bt_disconnects_max": 0,
+      "bt_timeouts_max": 0,
+      "bt_error_count_max": 0,
+      "bt_rssi_dbm_min": null,
+      "audio_xruns_max": null,
+      "audio_underruns_max": null
     }
   },
-  "notes": "Updated 2026-12-21 with winZ7 sign=dp (DischargePositive=1) matched-nits power baseline; prior 5086 mW / 1470 mW entries invalidated (wrong sign / mixed screen-off window / unmatched brightness). Drag fps baseline remains winW-final-12g (118.589 fps); edge_three_pset=1 hit 119.997 fps / 0% long frames on winZ6."
+  "notes": "Updated 2026-12-21 with winZ7/winZ8 sign=dp matched-nits power baseline and subsystem targets (wifi_tcp_mbps_min=20.0, wifi_rtt_p50_ms_max=10.0, BT ceilings=0; unmeasured hardware targets remain null). Prior 5086 mW / 1470 mW entries invalidated. Drag fps baseline remains winW-final-12g (118.589 fps); edge_three_pset=1 hit 119.997 fps / 0% long frames on winZ6."
 }

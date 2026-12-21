@@ -32,6 +32,31 @@ DEFAULT_L3_OFF_MIN_PCT: dict[str, float] = {
     "X": 80.0,
 }
 
+# (section, field, target_key, direction, value_kind, unit, audio_placeholder)
+SUBSYSTEM_METRIC_SPECS: tuple[tuple[str, str, str, str, str, str, bool], ...] = (
+    ("wifi", "tcp_mbps", "wifi_tcp_mbps_min", "min", "number", "MB/s", False),
+    ("wifi", "udp_mbps", "wifi_udp_mbps_min", "min", "number", "MB/s", False),
+    ("wifi", "rtt_p50_ms", "wifi_rtt_p50_ms_max", "max", "number", "ms", False),
+    ("storage", "seq_read_mbps", "storage_seq_read_mbps_min", "min", "number", "MB/s", False),
+    ("storage", "seq_write_mbps", "storage_seq_write_mbps_min", "min", "number", "MB/s", False),
+    ("storage", "rand4k_read_iops", "storage_rand4k_read_iops_min", "min", "number", "IOPS", False),
+    ("storage", "rand4k_write_iops", "storage_rand4k_write_iops_min", "min", "number", "IOPS", False),
+    ("usb_ncm", "throughput_mbps", "usb_ncm_mbps_min", "min", "number", "MB/s", False),
+    ("bluetooth", "disconnects", "bt_disconnects_max", "max", "int", "count", False),
+    ("bluetooth", "timeouts", "bt_timeouts_max", "max", "int", "count", False),
+    ("bluetooth", "error_count", "bt_error_count_max", "max", "int", "count", False),
+    ("bluetooth", "rssi_dbm", "bt_rssi_dbm_min", "min", "signed_number", "dBm", False),
+    ("audio", "audio_xruns", "audio_xruns_max", "max", "int", "count", True),
+    ("audio", "audio_underruns", "audio_underruns_max", "max", "int", "count", True),
+)
+
+SUBSYSTEM_SECTIONS: tuple[str, ...] = ("wifi", "storage", "usb_ncm", "bluetooth", "audio")
+_SUBSYSTEM_SPEC_BY_SECTION: dict[str, dict[str, str]] = {}
+_SUBSYSTEM_TARGET_KINDS: dict[str, str] = {}
+for _sec, _fld, _tkey, _dir, _vkind, _unit, _is_audio in SUBSYSTEM_METRIC_SPECS:
+    _SUBSYSTEM_SPEC_BY_SECTION.setdefault(_sec, {})[_fld] = _vkind
+    _SUBSYSTEM_TARGET_KINDS[_tkey] = _vkind
+
 PERFETTO_HINT = (
     "python3 tools/trace/to_perfetto.py <trace-dir> -o /tmp/muyu-trace.perfetto.json"
 )
@@ -50,6 +75,20 @@ def _is_number(val: Any) -> bool:
 
 def _is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_metric_value(val: Any, vkind: str, label: str) -> None:
+    if vkind == "int":
+        if not _is_int(val) or val < 0:
+            raise SchemaError(f"{label} must be a non-negative integer, got {val!r}")
+    elif vkind == "number":
+        if not _is_number(val) or float(val) < 0.0:
+            raise SchemaError(f"{label} must be a finite number >= 0, got {val!r}")
+    elif vkind == "signed_number":
+        if not _is_number(val):
+            raise SchemaError(f"{label} must be a finite number, got {val!r}")
+    else:
+        raise ValueError(f"unknown value kind: {vkind}")
 
 
 def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
@@ -104,6 +143,20 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
                     f"{kind}: 'metrics.cpuidle_l3_off_pct.{cluster}' must be a number in [0, 100], got {pct!r}"
                 )
 
+    if "subsystems" in data and data["subsystems"] is not None:
+        subsys = data["subsystems"]
+        if not isinstance(subsys, dict):
+            raise SchemaError(f"{kind}: 'subsystems' must be an object")
+        for sec, fields in _SUBSYSTEM_SPEC_BY_SECTION.items():
+            if sec not in subsys or subsys[sec] is None:
+                continue
+            sec_obj = subsys[sec]
+            if not isinstance(sec_obj, dict):
+                raise SchemaError(f"{kind}: 'subsystems.{sec}' must be an object")
+            for fld, vkind in fields.items():
+                if fld in sec_obj and sec_obj[fld] is not None:
+                    _validate_metric_value(sec_obj[fld], vkind, f"{kind}: 'subsystems.{sec}.{fld}'")
+
     if kind == "baseline" and "targets" in data:
         targets = data["targets"]
         if not isinstance(targets, dict):
@@ -116,6 +169,15 @@ def validate_record(data: Any, *, kind: str = "candidate") -> dict[str, Any]:
                 if not _is_number(p_val) or float(p_val) <= 0.0:
                     raise SchemaError(
                         f"baseline: 'targets.phase_wake_budgets_per_s.{p_key}' must be > 0, got {p_val!r}"
+                    )
+        if "subsystems" in targets and targets["subsystems"] is not None:
+            sub_targets = targets["subsystems"]
+            if not isinstance(sub_targets, dict):
+                raise SchemaError("baseline: 'targets.subsystems' must be an object")
+            for tkey, vkind in _SUBSYSTEM_TARGET_KINDS.items():
+                if tkey in sub_targets and sub_targets[tkey] is not None:
+                    _validate_metric_value(
+                        sub_targets[tkey], vkind, f"baseline: 'targets.subsystems.{tkey}'"
                     )
 
     return data
@@ -137,6 +199,7 @@ def evaluate(
     *,
     phase: int = 2,
     max_long_frame_pct: float | None = None,
+    require_subsystems: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a validated candidate record against a validated baseline record."""
     if phase not in (1, 2, 3):
@@ -318,6 +381,84 @@ def evaluate(
                     f"cpuidle_l3_off_pct.{cluster}: {float(l3[cluster]):.1f}% below target >= {min_pct:.1f}%"
                 )
 
+    # 7. Subsystem functional performance gates (Wi-Fi, Storage, USB-NCM, Bluetooth, Audio placeholder)
+    raw_sub_targets = targets.get("subsystems")
+    sub_targets = raw_sub_targets if isinstance(raw_sub_targets, dict) else {}
+    subsys = candidate.get("subsystems")
+    if subsys is None:
+        if require_subsystems:
+            checks.append(
+                {
+                    "metric": "subsystems",
+                    "value": None,
+                    "baseline": None,
+                    "threshold": "present",
+                    "pass": False,
+                }
+            )
+            failures.append(
+                "subsystems: missing required 'subsystems' section (--require-subsystems)"
+            )
+        else:
+            warnings.append(
+                "subsystems: omitted (legacy v1 record); functional subsystem gates were not evaluated"
+            )
+    else:
+        for sec, fld, tkey, direction, _vkind, unit, is_audio in SUBSYSTEM_METRIC_SPECS:
+            sec_obj = subsys.get(sec)
+            if not isinstance(sec_obj, dict) or sec_obj.get(fld) is None:
+                continue
+            val = sec_obj[fld]
+            metric_name = f"subsystems.{sec}.{fld}"
+            threshold = sub_targets.get(tkey)
+            if threshold is None:
+                checks.append(
+                    {
+                        "metric": metric_name,
+                        "value": val,
+                        "baseline": None,
+                        "threshold": None,
+                        "unit": unit,
+                        "gating": False,
+                        "pass": True,
+                    }
+                )
+                if is_audio:
+                    warnings.append(
+                        f"{metric_name}: {val} {unit} (audio gate placeholder; non-blocking until baseline target is populated)"
+                    )
+                else:
+                    warnings.append(
+                        f"{metric_name}: {val} {unit} (no baseline target '{tkey}' set yet; skipped gating)"
+                    )
+                continue
+
+            if direction == "min":
+                ok = float(val) >= float(threshold)
+            else:
+                ok = float(val) <= float(threshold)
+
+            checks.append(
+                {
+                    "metric": metric_name,
+                    "value": val,
+                    "baseline": None,
+                    "threshold": threshold,
+                    "unit": unit,
+                    "gating": True,
+                    "pass": ok,
+                }
+            )
+            if not ok:
+                if direction == "min":
+                    failures.append(
+                        f"{metric_name}: {val} {unit} below minimum target >= {threshold} {unit}"
+                    )
+                else:
+                    failures.append(
+                        f"{metric_name}: {val} {unit} exceeds maximum target <= {threshold} {unit}"
+                    )
+
     gate_pass = len(failures) == 0
     return {
         "schema_version": SCHEMA_VERSION,
@@ -405,6 +546,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional filename label when using --record",
     )
+    parser.add_argument(
+        "--require-subsystems",
+        action="store_true",
+        help="Fail the gate if the candidate JSON omits the 'subsystems' section",
+    )
     return parser.parse_args(argv)
 
 
@@ -418,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
             baseline,
             phase=args.phase,
             max_long_frame_pct=args.max_long_frame_pct,
+            require_subsystems=args.require_subsystems,
         )
     except SchemaError as exc:
         print(json.dumps({"error": str(exc), "gate_pass": False}, indent=2), file=sys.stderr)
