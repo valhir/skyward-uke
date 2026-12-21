@@ -2322,8 +2322,10 @@ uint64_t gpuBusyTicks() {
     if (hi2 != hi) io.read32(io.cookie, ShengGmuCore, kGmuReg(0x1f844), &lo);
     return (uint64_t)hi2 << 32 | lo;
 }
+// Matching ShengGmuVotesSource.h (SHENG_GPU_BANDWIDTHS = 7u): valid HFI BW indices are 1..6 (2136718..16500000 KB/s); 0 = off.
+constexpr unsigned kGpuMaxBwIndex = 6u;
 static volatile uint32_t gGpuIdleMode = 0u; // default 0 = legacy/IFPC-only; 1..2 = opt-in GMU idle/slumber policy knob (erhai PR #81)
-static volatile uint32_t gGpuIdleDdrLevel = 0u; // default 0 = unset/follow DCVS min; 1..11 = min BW/DDR floor when idle_mode >= 1
+static volatile uint32_t gGpuIdleDdrLevel = 0u; // default 0 = unset/follow DCVS min; 1..6 = min HFI BW index when idle_mode >= 1
 extern "C" uint32_t muyu_gpu_idle_mode(void) {
     return __atomic_load_n(&gGpuIdleMode, __ATOMIC_RELAXED);
 }
@@ -2335,7 +2337,7 @@ extern "C" uint32_t muyu_gpu_idle_ddr_level(void) {
     return __atomic_load_n(&gGpuIdleDdrLevel, __ATOMIC_RELAXED);
 }
 extern "C" void muyu_gpu_set_idle_ddr_level(uint32_t level) {
-    if (level > kGpuTop) level = kGpuTop;
+    if (level > kGpuMaxBwIndex) level = kGpuMaxBwIndex;
     __atomic_store_n(&gGpuIdleDdrLevel, level, __ATOMIC_RELEASE);
 }
 extern "C" uint32_t muyu_gpu_llcc_mode(void) {
@@ -2347,6 +2349,7 @@ bool gpuVote(unsigned level) {
     const unsigned idleMode = __atomic_load_n(&gGpuIdleMode, __ATOMIC_RELAXED);
     const unsigned idleDdr = __atomic_load_n(&gGpuIdleDdrLevel, __ATOMIC_RELAXED);
     if (idleMode >= 1u && idleDdr >= 1u && bw < idleDdr) bw = idleDdr;
+    if (bw > kGpuMaxBwIndex) bw = kGpuMaxBwIndex;
     const uint32_t vote[3] = {1, level, bw};
     uint32_t out[16], error = 0;
     size_t count = 0;

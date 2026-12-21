@@ -47,30 +47,40 @@ muyubacklight::cabc::State gCabcState{};
 struct sysctl_oid gCabcOid;
 bool gCabcRegistered = false;
 
-int cabcSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+int cabcSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
 {
   if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  IOLock *lock = static_cast<IOLock *>(arg1);
+  if (lock) IOLockLock(lock);
   int value = int(gCabcState.requested);
+  if (lock) IOLockUnlock(lock);
   const int err = sysctl_handle_int(oid, &value, 0, req);
   if (err || !req->newptr) return err;
   muyubacklight::cabc::Mode next = muyubacklight::cabc::Mode::Off;
   if (!muyubacklight::cabc::parseMode(value, &next)) return EINVAL;
-  if (gCabcState.request(next)) {
+  bool changed = false;
+  bool panelVerified = false;
+  if (lock) IOLockLock(lock);
+  changed = gCabcState.request(next);
+  panelVerified = gCabcState.panelVerified;
+  if (lock) IOLockUnlock(lock);
+  if (changed) {
     const auto cmd = muyubacklight::cabc::encodePowerSave(next);
     IOLog("MuyuBacklight: cabc mode=%s (%u) dcs=[0x%02x 0x%02x] panel_verified=%u (CP2 live DCS dispatch pending)\n",
           muyubacklight::cabc::modeName(next), unsigned(next), cmd.bytes[0], cmd.bytes[1],
-          unsigned(gCabcState.panelVerified));
+          unsigned(panelVerified));
   }
   return 0;
 }
 
-void registerCabcSysctl()
+void registerCabcSysctl(IOLock *lock)
 {
   if (gCabcRegistered) return;
   bzero(&gCabcOid, sizeof gCabcOid);
   gCabcOid.oid_parent = &sysctl__machdep_children;
   gCabcOid.oid_number = OID_AUTO;
   gCabcOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gCabcOid.oid_arg1 = lock;
   gCabcOid.oid_name = "muyu_backlight_cabc";
   gCabcOid.oid_handler = cabcSysctl;
   gCabcOid.oid_fmt = "I";
@@ -84,6 +94,7 @@ void unregisterCabcSysctl()
 {
   if (!gCabcRegistered) return;
   sysctl_unregister_oid(&gCabcOid);
+  gCabcOid.oid_arg1 = nullptr;
   gCabcRegistered = false;
 }
 
@@ -750,7 +761,7 @@ bool ErhaiBacklight::start(IOService *provider)
   policy.ready = true;
   IOLockUnlock(stateLock);
   registerCoalesceSysctl();
-  registerCabcSysctl();
+  registerCabcSysctl(stateLock);
 
   static IOPMPowerState states[2] = {
     {kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},

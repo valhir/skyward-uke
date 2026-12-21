@@ -332,13 +332,13 @@ bool MuyuGpu::start(IOService *provider)
             const int err = sysctl_handle_int(oid, &value, 0, req);
             if (err || !req->newptr)
                 return err;
-            if (value < 0 || value > 11)
+            if (value < 0 || value > 6)
                 return EINVAL;
             muyu_gpu_set_idle_ddr_level(uint32_t(value));
             return 0;
         };
         gMuyuGpuIdleDdrOid.oid_fmt = "I";
-        gMuyuGpuIdleDdrOid.oid_descr = "Minimum GPU BW/DDR vote level enforced when muyu_gpu_idle_mode >= 1 (0=off, 1..11)";
+        gMuyuGpuIdleDdrOid.oid_descr = "Minimum GPU HFI BW/DDR index when muyu_gpu_idle_mode >= 1 (0=off, 1..6: 2136718..16500000 KB/s)";
         gMuyuGpuIdleDdrOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuIdleDdrOid);
 
@@ -404,6 +404,9 @@ void MuyuGpu::stop(IOService *provider)
             IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
     }
     if (gMuyuGpuMailboxRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuLlccModeOid);
+        sysctl_unregister_oid(&gMuyuGpuIdleDdrOid);
+        sysctl_unregister_oid(&gMuyuGpuIdleModeOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxMaxLatOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxCallsOid);
         sysctl_unregister_oid(&gMuyuGpuMailboxOid);

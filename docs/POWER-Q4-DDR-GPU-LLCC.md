@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | Panel | 3392×2400 @ 120 Hz dual-DSI | 3200×2136 @ 120 Hz dual-DSI (`CSOT O81`) | unchanged |
 | GPU idle mode | `idle_mode = 2` (`piano-gpu-idle=2`, GMU slumber) | IFPC only (`sheng-gpu-ifpc=1`), no `idle_mode` knob | `muyu-gpu-idle` boot-arg + `machdep.muyu_gpu_idle_mode` (default `0` safe) |
-| Idle DDR floor | `idle_ddr_level = 8` (`piano-gpu-idle-ddr=8`) | DCVS floor `sheng-gpu-dcvs-min=1` (255 MHz, BW 1 = 2.14 GB/s) | `muyu-gpu-idle-ddr` boot-arg + `machdep.muyu_gpu_idle_ddr_level` (default `0` = off; `board.toml` records `8` as CP2 target) |
+| Idle DDR floor | `idle_ddr_level = 8` (`piano-gpu-idle-ddr=8`) | DCVS floor `sheng-gpu-dcvs-min=1` (255 MHz, BW 1 = 2.14 GB/s) | `muyu-gpu-idle-ddr` boot-arg + `machdep.muyu_gpu_idle_ddr_level` (`0..6`, default `0` = off; HFI BW indices `1..6`) |
 | LLCC mode | N/A | `llcc_mode = 3` (`muyu-gpu-llcc=3`, default ON) | `machdep.muyu_gpu_llcc_mode` (RD) added for runtime telemetry |
 | Reported Erhai result | 0 DPU underruns, battery 35 °C → 28 °C, ~95% GMU slumber, ~55% CPU6/7 cl5, 14–20 ms wake | — | Pending live SM8635 measurement at CP2 |
 
@@ -37,15 +37,15 @@
 
 - Boot args (in `GpuPowerProbe.cpp` `probeThread`):
   - `muyu-gpu-idle=<0..2>` (default `0`)
-  - `muyu-gpu-idle-ddr=<0..11>` (default `0`)
+  - `muyu-gpu-idle-ddr=<0..6>` (default `0`; SM8635 `SHENG_GPU_BANDWIDTHS = 7u`, valid HFI BW indices `1..6`: `2136718, 6074218, 6671875, 12449218, 14398437, 16500000` KB/s)
 - Sysctls (registered in `MuyuGpu.cpp`):
   - `machdep.muyu_gpu_idle_mode` (RW, `0..2`, default `0`)
-  - `machdep.muyu_gpu_idle_ddr_level` (RW, `0..11`, default `0`)
+  - `machdep.muyu_gpu_idle_ddr_level` (RW, `0..6`, default `0`)
   - `machdep.muyu_gpu_llcc_mode` (RD, active `native_gpu_llcc[0]`)
 
 ## 4. CP2 Hardware Verification Checklist
 
 1. Read `sysctl machdep.muyu_gpu_idle_mode machdep.muyu_gpu_idle_ddr_level machdep.muyu_gpu_llcc_mode`.
 2. Capture `tools/regdiff` LLCC slice dump on stock Android / OS4.0.4.0 to confirm whether MDSS/display uses a dedicated SCID before adding one to `MuyuGpuLlcc.h`.
-3. A/B test `muyu_gpu_idle_mode=1` with `muyu_gpu_idle_ddr_level=8` (and lower sweep down to 4) while monitoring DPU underruns, idle battery temperature, and wake latency.
+3. A/B test `muyu_gpu_idle_mode=1` with `muyu_gpu_idle_ddr_level=6` down to `1` (HFI BW indices `1..6`; erhai's `8` does not exist in SM8635's 7-entry table) while monitoring DPU underruns, idle battery temperature, and wake latency.
 4. Confirm SM8635 `gen71100_gmu.bin` slumber HFI/OOB behavior before promoting `idle_mode=2` above default `0`.
