@@ -23,6 +23,7 @@
 #include "BootArgs.h"
 #include "WindowSize.h"
 #include "ErhaiMemory.h"
+#include "muyu/MuyuCore.h"
 #include "muyu/MuyuMemoryFdt.h"
 #include "muyu/MuyuBoardReserved.h"
 #include "muyu/MuyuMemoryHandoff.h"
@@ -46,6 +47,50 @@ STATIC struct mm_fd_plan         mDynamicFdPlan;
 STATIC struct muyu_mem_selection mMemorySelection;
 STATIC struct muyu_mem_run       mStaticOutside[MM_MAX_OUTSIDE];
 STATIC struct muyu_mem_run       mStaticEligible[MM_MAX_OUTSIDE];
+STATIC struct muyu_core_config   mMuyuCoreCfg;
+STATIC struct muyu_core_result   mMuyuCoreRes;
+STATIC struct muyu_core_kc_view  mMuyuKcView;
+STATIC CHAR8                     mMuyuBootArgsA[MUYU_CORE_MAX_BOOT_ARGS];
+STATIC CHAR8                     mMuyuBootArgsB[MUYU_CORE_MAX_BOOT_ARGS];
+STATIC CHAR8                     mMuyuReqBootArgs[1024];
+STATIC CHAR8                     mMuyuTailBuf[MUYU_CORE_MAX_BOOT_ARGS];
+STATIC CHAR8                     mMuyuAppliedBuf[MUYU_CORE_MAX_APPLIED_LEN];
+
+static void checkpoint_muyucore_diags(struct mailbox *box, const struct muyu_core_result *res)
+{
+    for (UINT32 i = 0; i < res->diag_count && i < MUYU_CORE_MAX_DIAG_ENTRIES; ++i) {
+        const struct muyu_core_diag_entry *d = &res->diags[i];
+        checkpoint(box, d->is_patch ? "DarwinBoot kp[" : "DarwinBoot kb[");
+        checkpoint_u32(box, d->index);
+        checkpoint(box, "]=");
+        checkpoint(box, d->is_patch
+            ? muyu_core_patch_status_str((enum muyu_core_patch_status)d->status)
+            : muyu_core_block_status_str((enum muyu_core_block_status)d->status));
+        if (d->is_patch && d->status == MC_PATCH_APPLIED) {
+            checkpoint(box, " x");
+            checkpoint_u32(box, d->replacements);
+        }
+        if (d->text[0] != '\0') {
+            checkpoint(box, " ");
+            checkpoint(box, d->text);
+        }
+        checkpoint(box, "\n");
+    }
+}
+
+static void copy_wide_to_ascii(CHAR8 *dst, UINTN cap, CONST CHAR16 *src)
+{
+    if (!dst || cap == 0) return;
+    UINTN n = 0;
+    if (src) {
+        while (src[n] && n + 1 < cap) {
+            CHAR16 c = src[n];
+            dst[n] = (c >= 0x20 && c <= 0x7E) ? (CHAR8)c : ' ';
+            ++n;
+        }
+    }
+    dst[n] = '\0';
+}
 
 static void checkpoint_u32(struct mailbox *box, UINT32 value)
 {
@@ -264,6 +309,34 @@ TryBundle:
         input = allocated;
     }
 
+    UINT8 *cfgData = NULL;
+    UINTN cfgBytes = 0;
+    EFI_STATUS cfgStatus = DarwinReadConfigPlist(
+        box, Request->Volume, MUYU_CORE_MAX_PLIST_BYTES, &cfgData, &cfgBytes);
+    ZeroMem(&mMuyuCoreRes, sizeof(mMuyuCoreRes));
+    if (!EFI_ERROR(cfgStatus) && cfgData != NULL) {
+        int ok = muyu_core_parse_plist(cfgData, cfgBytes, &mMuyuCoreCfg);
+        FreePool(cfgData);
+        cfgData = NULL;
+        if (ok) {
+            checkpoint(box, "DarwinBoot config.plist loaded\n");
+        } else {
+            checkpoint(box, "DarwinBoot config.plist corrupt (");
+            checkpoint(box, muyu_core_parse_status_str(mMuyuCoreCfg.parse_status));
+            checkpoint(box, "); using defaults\n");
+        }
+    } else {
+        muyu_core_init_defaults(&mMuyuCoreCfg);
+        mMuyuCoreCfg.fallback_used = 1;
+        checkpoint(box, cfgStatus == EFI_NOT_FOUND
+            ? "DarwinBoot config.plist absent; using defaults\n"
+            : "DarwinBoot config.plist unreadable; using defaults\n");
+    }
+    mMuyuCoreRes.loaded_from_plist = mMuyuCoreCfg.loaded_from_plist;
+    mMuyuCoreRes.fallback_used = mMuyuCoreCfg.fallback_used;
+    mMuyuCoreRes.parse_status = mMuyuCoreCfg.parse_status;
+    mMuyuCoreRes.dev_proxy = mMuyuCoreCfg.dev_proxy;
+
     KERNEL kernel;
     status = ParseKernel(input->data, input->kernel_bytes, &kernel);
     if (EFI_ERROR(status)) {
@@ -344,7 +417,7 @@ TryBundle:
     UINT64 args_pa = ALIGN_VALUE(address + kernel_span, SIZE_16KB);
     UINT8 *tree = (UINT8 *)(UINTN)(args_pa + EFI_PAGE_SIZE);
     UINTN tree_bytes = input->tree_bytes;
-    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES;
+    UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES + MUYU_CORE_ADT_EXTRA_BYTES;
     UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
     UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
     UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
@@ -370,6 +443,26 @@ TryBundle:
     }
     checkpoint(box, "DarwinBoot KC loaded\n");
 
+    ZeroMem(&mMuyuKcView, sizeof(mMuyuKcView));
+    mMuyuKcView.mem = (mc_u8 *)(UINTN)address;
+    mMuyuKcView.mem_size = (mc_size)kernel_span;
+    mMuyuKcView.base_va = kernel.Base;
+    mMuyuKcView.segment_count = (kernel.Count <= MUYU_CORE_MAX_KC_SEGMENTS)
+        ? (mc_u32)kernel.Count
+        : MUYU_CORE_MAX_KC_SEGMENTS;
+    for (UINT32 i = 0; i < mMuyuKcView.segment_count; ++i) {
+        mMuyuKcView.segments[i].address = kernel.Segments[i].Address;
+        mMuyuKcView.segments[i].size = kernel.Segments[i].Size;
+        mMuyuKcView.segments[i].file_offset = kernel.Segments[i].FileOffset;
+        mMuyuKcView.segments[i].file_size = kernel.Segments[i].FileSize;
+        mMuyuKcView.segments[i].protection = kernel.Segments[i].Protection;
+    }
+    if (mMuyuCoreCfg.loaded_from_plist &&
+        (mMuyuCoreCfg.block_count > 0 || mMuyuCoreCfg.patch_count > 0)) {
+        muyu_core_apply_kernel_ops(&mMuyuKcView, &mMuyuCoreCfg, &mMuyuCoreRes);
+        checkpoint_muyucore_diags(box, &mMuyuCoreRes);
+    }
+
     const UINT8 *adt = input->data + input->kernel_bytes;
     CopyMem(tree, adt, input->tree_bytes);
     UINTN seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
@@ -381,22 +474,45 @@ TryBundle:
         status = EFI_COMPROMISED_DATA;
         goto FailBeforeExit;
     }
-    if (identity.Present) {
-        set_chosen(box, tree, "unique-chip-id", identity.Ecid, sizeof(identity.Ecid));
-        set_chosen(box, tree, "mac-address-wifi0", identity.WifiMac, sizeof(identity.WifiMac));
+    DEVICE_IDENTITY effectiveId = identity;
+    if (mMuyuCoreCfg.loaded_from_plist && mMuyuCoreCfg.platform.present) {
+        if (!identity.Present) ZeroMem(&effectiveId, sizeof(effectiveId));
+        if (mMuyuCoreCfg.platform.has_ecid) {
+            CopyMem(effectiveId.Ecid, mMuyuCoreCfg.platform.ecid, sizeof(effectiveId.Ecid));
+        }
+        if (mMuyuCoreCfg.platform.has_rom) {
+            CopyMem(effectiveId.WifiMac, mMuyuCoreCfg.platform.rom, sizeof(effectiveId.WifiMac));
+        }
+        if (mMuyuCoreCfg.platform.has_serial) {
+            CopyMem(effectiveId.Serial, mMuyuCoreCfg.platform.serial, DARWIN_SERIAL_LEN + 1U);
+        }
+        if (mMuyuCoreCfg.platform.has_mlb) {
+            CopyMem(effectiveId.Mlb, mMuyuCoreCfg.platform.mlb, DARWIN_MLB_LEN + 1U);
+        }
+        effectiveId.Present = TRUE;
+        mMuyuCoreRes.identity_source = MC_IDENTITY_CONFIG_PLIST;
+    } else if (identity.Present) {
+        mMuyuCoreRes.identity_source = MC_IDENTITY_IDENTITY_BIN;
+    } else {
+        mMuyuCoreRes.identity_source = MC_IDENTITY_NONE;
+    }
+
+    if (effectiveId.Present) {
+        set_chosen(box, tree, "unique-chip-id", effectiveId.Ecid, sizeof(effectiveId.Ecid));
+        set_chosen(box, tree, "mac-address-wifi0", effectiveId.WifiMac, sizeof(effectiveId.WifiMac));
         UINTN npos = 0, nlen = 0;
         UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
         BOOLEAN nv_ok = nvram &&
             darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB",
-                                 (const UINT8 *)identity.Mlb, DARWIN_MLB_LEN) &&
+                                 (const UINT8 *)effectiveId.Mlb, DARWIN_MLB_LEN) &&
             darwin_nvram_set_var(nvram, nlen, "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM",
-                                 identity.WifiMac, DARWIN_ROM_LEN);
+                                 effectiveId.WifiMac, DARWIN_ROM_LEN);
         checkpoint(box, nv_ok ? "DarwinBoot NVRAM MLB/ROM applied\n" : "DarwinBoot NVRAM MLB/ROM skipped\n");
         if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "serial-number",
-                                         (const UINT8 *)identity.Serial, DARWIN_SERIAL_LEN + 1U))
+                                         (const UINT8 *)effectiveId.Serial, DARWIN_SERIAL_LEN + 1U))
             checkpoint(box, "DarwinBoot serial-number applied\n");
         if (darwin_adt_set_root_property(tree, &tree_bytes, tree_cap, "mlb-serial-number",
-                                         (const UINT8 *)identity.Mlb, DARWIN_MLB_LEN + 1U))
+                                         (const UINT8 *)effectiveId.Mlb, DARWIN_MLB_LEN + 1U))
             checkpoint(box, "DarwinBoot mlb-serial-number applied\n");
         if (tree_bytes != input->tree_bytes) {
             if (!parse_adt_for_mode(tree, tree_bytes, use_dynamic, &seed, &trust, &addon,
@@ -405,6 +521,27 @@ TryBundle:
                 status = EFI_COMPROMISED_DATA;
                 goto FailBeforeExit;
             }
+        }
+    }
+
+    if (mMuyuCoreCfg.loaded_from_plist &&
+        (mMuyuCoreCfg.nvram_del_count > 0 || mMuyuCoreCfg.nvram_add_count > 0)) {
+        UINTN npos = 0, nlen = 0;
+        UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
+        if (nvram) {
+            for (UINT32 i = 0; i < mMuyuCoreCfg.nvram_del_count; ++i) {
+                if (darwin_nvram_delete_var(nvram, nlen, mMuyuCoreCfg.nvram_del[i].name)) {
+                    mMuyuCoreRes.nvram_deleted++;
+                }
+            }
+            for (UINT32 i = 0; i < mMuyuCoreCfg.nvram_add_count; ++i) {
+                const struct muyu_core_nvram_var *v = &mMuyuCoreCfg.nvram_add[i];
+                if (darwin_nvram_set_var(nvram, nlen, v->name, v->data, v->len)) {
+                    mMuyuCoreRes.nvram_added++;
+                }
+            }
+        } else {
+            checkpoint(box, "DarwinBoot nvram-proxy-data missing; NVRAM ops skipped\n");
         }
     }
     UINT8 *outside = NULL;
@@ -482,9 +619,112 @@ TryBundle:
     args->MemorySizeActual = main_usable;
     args->TopOfKernelData = top;
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram.Address;
-    args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
-    append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    if (mMuyuCoreCfg.loaded_from_plist) {
+        const struct muyu_core_profile *prof =
+            muyu_core_find_profile(&mMuyuCoreCfg, mMuyuCoreCfg.profile_name);
+        if (prof) {
+            UINTN plen = AsciiStrLen(prof->name);
+            if (plen >= sizeof(mMuyuCoreRes.active_profile)) plen = sizeof(mMuyuCoreRes.active_profile) - 1U;
+            CopyMem(mMuyuCoreRes.active_profile, prof->name, plen);
+            mMuyuCoreRes.active_profile[plen] = '\0';
+            mMuyuCoreRes.profile_found = 1;
+        }
+        // Build combined baseline from CommandLine head + existing /chosen/piano-boot-args tail.
+        ZeroMem(mMuyuBootArgsA, sizeof(mMuyuBootArgsA));
+        ZeroMem(mMuyuBootArgsB, sizeof(mMuyuBootArgsB));
+        UINTN headLen = AsciiStrnLenS(input->command_line, sizeof(input->command_line));
+        if (headLen >= sizeof(mMuyuBootArgsA)) headLen = sizeof(mMuyuBootArgsA) - 1U;
+        CopyMem(mMuyuBootArgsA, input->command_line, headLen);
+        mMuyuBootArgsA[headLen] = '\0';
+        {
+            UINTN tpos = 0, tlen = 0;
+            UINT8 *tailProp = chosen_property(tree, &tpos, 0, "piano-boot-args", &tlen);
+            if (tailProp && tlen > 0) {
+                UINTN copyLen = tlen;
+                while (copyLen > 0 && tailProp[copyLen - 1] == 0) copyLen--;
+                if (copyLen > 0 && headLen + 1U + copyLen < sizeof(mMuyuBootArgsA)) {
+                    if (headLen > 0) mMuyuBootArgsA[headLen++] = ' ';
+                    CopyMem(mMuyuBootArgsA + headLen, tailProp, copyLen);
+                    mMuyuBootArgsA[headLen + copyLen] = '\0';
+                }
+            }
+        }
+
+        // Merge order: base -> NVRAM.Add.boot-args -> active profile BootArgs -> Request->BootArgs.
+        mc_u32 ov = 0, add = 0;
+        const CHAR8 *cur = mMuyuBootArgsA;
+        if (mMuyuCoreCfg.has_boot_args) {
+            if (muyu_core_merge_boot_args(cur, mMuyuCoreCfg.boot_args, mMuyuBootArgsB,
+                                          sizeof(mMuyuBootArgsB), &ov, &add)) {
+                mMuyuCoreRes.ba_overridden += ov;
+                mMuyuCoreRes.ba_added += add;
+                cur = mMuyuBootArgsB;
+            }
+        }
+        if (prof && prof->boot_args[0]) {
+            CHAR8 *dst = (cur == mMuyuBootArgsA) ? mMuyuBootArgsB : mMuyuBootArgsA;
+            if (muyu_core_merge_boot_args(cur, prof->boot_args, dst,
+                                          MUYU_CORE_MAX_BOOT_ARGS, &ov, &add)) {
+                mMuyuCoreRes.ba_overridden += ov;
+                mMuyuCoreRes.ba_added += add;
+                cur = dst;
+            }
+        }
+        if (Request->BootArgs && Request->BootArgs[0]) {
+            copy_wide_to_ascii(mMuyuReqBootArgs, sizeof(mMuyuReqBootArgs), Request->BootArgs);
+            CHAR8 *dst = (cur == mMuyuBootArgsA) ? mMuyuBootArgsB : mMuyuBootArgsA;
+            if (muyu_core_merge_boot_args(cur, mMuyuReqBootArgs, dst,
+                                          MUYU_CORE_MAX_BOOT_ARGS, &ov, &add)) {
+                mMuyuCoreRes.ba_overridden += ov;
+                mMuyuCoreRes.ba_added += add;
+                cur = dst;
+            }
+        }
+
+        ZeroMem(args->CommandLine, sizeof(args->CommandLine));
+        ZeroMem(mMuyuTailBuf, sizeof(mMuyuTailBuf));
+        if (muyu_core_split_boot_args(cur, args->CommandLine, MUYU_CORE_HEAD_CAP,
+                                      mMuyuTailBuf, sizeof(mMuyuTailBuf))) {
+            UINTN tailBytes = AsciiStrLen(mMuyuTailBuf);
+            if (tailBytes > 0) {
+                (VOID)muyu_adt_set_chosen_property(
+                    tree, &tree_bytes, tree_cap, "piano-boot-args",
+                    (const mm_u8 *)mMuyuTailBuf, tailBytes + 1U);
+            }
+        } else {
+            checkpoint(box, "DarwinBoot boot-args split overflow; keeping bundle args\n");
+            CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
+            append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+        }
+    } else {
+        append_boot_args(box, args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    }
+
+    // Publish /chosen/muyucore-applied and emit concise DBGC summary.
+    {
+        mc_size appLen = muyu_core_format_applied(
+            &mMuyuCoreCfg, &mMuyuCoreRes, mMuyuAppliedBuf, sizeof(mMuyuAppliedBuf));
+        if (appLen > 0) {
+            (VOID)muyu_adt_set_chosen_property(
+                tree, &tree_bytes, tree_cap, "muyucore-applied",
+                (const mm_u8 *)mMuyuAppliedBuf, appLen + 1U);
+            checkpoint(box, "DarwinBoot muyucore ");
+            checkpoint(box, mMuyuAppliedBuf);
+            checkpoint(box, "\n");
+        }
+        // Re-scan ADT offsets after piano-boot-args / muyucore-applied updates.
+        if (!parse_adt_for_mode(tree, tree_bytes, use_dynamic, &seed, &trust, &addon,
+                                &policy, &owned, &packed)) {
+            checkpoint(box, "ADT muyucore update failed\n");
+            status = EFI_COMPROMISED_DATA;
+            goto FailBeforeExit;
+        }
+        UINTN opos = 0, olen = 0;
+        UINT8 *newOutside = chosen_property(tree, &opos, 0, "darwinboot-memory-outside", &olen);
+        if (newOutside) outside = newOutside;
+    }
+    args->DeviceTreeLength = (UINT32)tree_bytes;
     args->Video[0] = display.Address;
     args->Video[1] = 1;
     args->Video[3] = FixedPcdGet32(PcdFrameBufferWidth);

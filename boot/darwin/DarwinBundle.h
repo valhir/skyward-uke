@@ -33,6 +33,10 @@ const CHAR8 *darwin_identity_parse(const UINT8 *data, UINTN bytes, DEVICE_IDENTI
 // tail with 0xFF. Leaves nv untouched on failure.
 BOOLEAN darwin_nvram_set_var(UINT8 *nv, UINTN sz, const CHAR8 *name, const UINT8 *val, UINTN vlen);
 
+// Removes a variable from an Apple Silicon V3 NVRAM image (/chosen/nvram-proxy-data), compacting subsequent entries
+// and 0xFF-filling the free tail. Returns TRUE if the variable was found and removed, FALSE otherwise.
+BOOLEAN darwin_nvram_delete_var(UINT8 *nv, UINTN sz, const CHAR8 *name);
+
 // Inserts or replaces a property on ADT root (/). Leaves the tree untouched on failure.
 BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
                                      const CHAR8 *key, const UINT8 *val, UINTN vlen);
@@ -42,9 +46,19 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
 EFI_STATUS DarwinPingWatchdog(VOID);
 
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
+#define DARWIN_CONFIG_PLIST_PATH L"\\EFI\\DARWIN\\config.plist"
 
 // Reads only EFI/DARWIN/IDENTITY.BIN from a FAT volume (used when booting an embedded RAM bundle with an ESP).
 VOID DarwinReadIdentity(struct mailbox *Box, EFI_HANDLE VolumeHandle, DEVICE_IDENTITY *Identity);
+
+// Reads EFI/DARWIN/config.plist (bounded by MaxBytes) into an allocated pool buffer.
+// Caller frees *OutData with FreePool(). Returns EFI_NOT_FOUND when absent.
+EFI_STATUS DarwinReadConfigPlist(
+    struct mailbox *Box,
+    EFI_HANDLE VolumeHandle,
+    UINTN MaxBytes,
+    UINT8 **OutData,
+    UINTN *OutBytes);
 
 // Reads BundlePath (EFI/DARWIN/BOOT.BIN when NULL or empty) and the identity from the volume into allocated pages.
 EFI_STATUS DarwinReadBundle(

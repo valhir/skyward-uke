@@ -331,6 +331,83 @@ BOOLEAN darwin_nvram_set_var(UINT8 *nv, UINTN sz, const CHAR8 *name, const UINT8
     return TRUE;
 }
 
+BOOLEAN darwin_nvram_delete_var(UINT8 *nv, UINTN sz, const CHAR8 *name)
+{
+    enum {
+        V3_STORE_HDR_BYTES = 24,
+        V3_VAR_HDR_BYTES = 36,
+        V3_STORE_SIG = 0x4E565633U,
+        V3_STORE_VER = 1U,
+        V3_VAR_DATA = 0x55AAU,
+        V3_VAR_ADDED = 0x7FU,
+    };
+    static const UINT8 kAppleSystemGuid[16] = {
+        0x40, 0xA0, 0xDD, 0xD2, 0x77, 0xF8, 0x43, 0x92, 0xB4, 0xA3, 0x1E, 0x73, 0x04, 0x20, 0x65, 0x16
+    };
+    static const UINT8 kAppleCommonGuid[16] = {
+        0x7C, 0x43, 0x61, 0x10, 0xAB, 0x2A, 0x4B, 0xBB, 0xA8, 0x80, 0xFE, 0x41, 0x99, 0x5C, 0x9F, 0x82
+    };
+
+    if (!nv || !name || !name[0] || sz < V3_STORE_HDR_BYTES || sz > 0xFFFFFFFFU) return FALSE;
+    UINTN full_len = 0;
+    while (name[full_len]) {
+        if (name[full_len] == '=' || full_len >= sz) return FALSE;
+        ++full_len;
+    }
+    if (darwin_le32(nv) != V3_STORE_SIG || darwin_le32(nv + 4U) != (UINT32)sz || nv[14] != V3_STORE_VER)
+        return FALSE;
+    UINTN system_cap = darwin_le32(nv + 16U);
+    UINTN common_raw = darwin_le32(nv + 20U);
+    if (common_raw < V3_STORE_HDR_BYTES || system_cap > sz || common_raw > sz - system_cap ||
+        system_cap + common_raw != sz)
+        return FALSE;
+
+    UINT8 raw_guid[16], dest_guid[16];
+    const CHAR8 *var_name = NULL;
+    UINTN var_nlen = 0;
+    darwin_parse_nvram_key(name, full_len, kAppleCommonGuid, raw_guid, &var_name, &var_nlen);
+    if (!var_nlen || var_nlen >= sz) return FALSE;
+    BOOLEAN is_sys_var = !CompareMem(raw_guid, kAppleSystemGuid, 16U) || darwin_is_system_var(var_name);
+    if (system_cap != 0U) {
+        CopyMem(dest_guid, is_sys_var ? kAppleSystemGuid : raw_guid, 16U);
+    } else {
+        CopyMem(dest_guid, is_sys_var ? kAppleCommonGuid : raw_guid, 16U);
+    }
+
+    UINTN off = V3_STORE_HDR_BYTES, match_off = 0, match_len = 0;
+    BOOLEAN found = FALSE;
+    while (off < sz) {
+        if (nv[off] == 0xFFU) {
+            for (UINTN i = off; i < sz; ++i) {
+                if (nv[i] != 0xFFU) return FALSE;
+            }
+            break;
+        }
+        if (sz - off <= V3_VAR_HDR_BYTES) return FALSE;
+        const UINT8 *vh = nv + off;
+        if (darwin_le16(vh) != V3_VAR_DATA || vh[2] != V3_VAR_ADDED) return FALSE;
+        UINTN entry_nlen = darwin_le32(vh + 8U);
+        UINTN entry_dlen = darwin_le32(vh + 12U);
+        if (entry_nlen < 2U || entry_nlen > sz - off - V3_VAR_HDR_BYTES ||
+            entry_dlen > sz - off - V3_VAR_HDR_BYTES - entry_nlen)
+            return FALSE;
+        const UINT8 *entry_name = vh + V3_VAR_HDR_BYTES;
+        UINTN entry_len = V3_VAR_HDR_BYTES + entry_nlen + entry_dlen;
+        if (!CompareMem(vh + 16U, dest_guid, 16U) && entry_nlen == var_nlen + 1U &&
+            !CompareMem(entry_name, var_name, var_nlen)) {
+            found = TRUE;
+            match_off = off;
+            match_len = entry_len;
+        }
+        off += entry_len;
+    }
+    if (!found) return FALSE;
+    UINTN used_end = off;
+    CopyMem(nv + match_off, nv + match_off + match_len, used_end - (match_off + match_len));
+    SetMem(nv + (used_end - match_len), match_len, 0xFFU);
+    return TRUE;
+}
+
 static BOOLEAN darwin_adt_prop(const UINT8 *t, UINTN n, UINTN pos, UINTN *vl, UINTN *pad)
 {
     if (pos + 36U > n) return FALSE;
@@ -435,6 +512,80 @@ VOID DarwinReadIdentity(struct mailbox *box, EFI_HANDLE volumeHandle, DEVICE_IDE
     for (UINTN i = 0; i < count && !identity->Present; ++i)
         ReadIdentityFromHandle(box, handles[i], identity);
     FreePool(handles);
+}
+
+static EFI_STATUS ReadConfigPlistFromHandle(
+    struct mailbox *box,
+    EFI_HANDLE handle,
+    UINTN maxBytes,
+    UINT8 **outData,
+    UINTN *outBytes)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_FILE_PROTOCOL *file = NULL;
+    if (!handle) return EFI_NOT_FOUND;
+    EFI_STATUS status = gBS->HandleProtocol(handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs);
+    if (!EFI_ERROR(status)) status = fs->OpenVolume(fs, &root);
+    if (EFI_ERROR(status)) return status;
+
+    status = root->Open(root, &file, (CHAR16 *)DARWIN_CONFIG_PLIST_PATH, EFI_FILE_MODE_READ, 0);
+    if (!EFI_ERROR(status)) {
+        UINT64 fileSize = 0;
+        status = file->SetPosition(file, MAX_UINT64);
+        if (!EFI_ERROR(status)) status = file->GetPosition(file, &fileSize);
+        if (!EFI_ERROR(status)) status = file->SetPosition(file, 0);
+        if (!EFI_ERROR(status) && (fileSize == 0 || fileSize > maxBytes)) {
+            checkpoint(box, "ESP config.plist size invalid\n");
+            status = EFI_BAD_BUFFER_SIZE;
+        }
+        if (!EFI_ERROR(status)) {
+            UINT8 *buf = AllocatePool((UINTN)fileSize + 1U);
+            if (!buf) {
+                status = EFI_OUT_OF_RESOURCES;
+            } else {
+                UINTN want = (UINTN)fileSize;
+                status = file->Read(file, &want, buf);
+                if (!EFI_ERROR(status) && want != (UINTN)fileSize) status = EFI_END_OF_FILE;
+                if (EFI_ERROR(status)) {
+                    FreePool(buf);
+                } else {
+                    buf[want] = 0;
+                    *outData = buf;
+                    *outBytes = want;
+                }
+            }
+        }
+        file->Close(file);
+    }
+    root->Close(root);
+    return status;
+}
+
+EFI_STATUS DarwinReadConfigPlist(
+    struct mailbox *box,
+    EFI_HANDLE volumeHandle,
+    UINTN maxBytes,
+    UINT8 **outData,
+    UINTN *outBytes)
+{
+    if (!outData || !outBytes || !maxBytes) return EFI_INVALID_PARAMETER;
+    *outData = NULL;
+    *outBytes = 0;
+    if (volumeHandle) {
+        return ReadConfigPlistFromHandle(box, volumeHandle, maxBytes, outData, outBytes);
+    }
+    EFI_HANDLE *handles = NULL;
+    UINTN count = 0;
+    EFI_STATUS status = gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &count, &handles);
+    if (EFI_ERROR(status)) return status;
+    status = EFI_NOT_FOUND;
+    for (UINTN i = 0; i < count; ++i) {
+        status = ReadConfigPlistFromHandle(box, handles[i], maxBytes, outData, outBytes);
+        if (!EFI_ERROR(status)) break;
+    }
+    FreePool(handles);
+    return status;
 }
 
 static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, BOOLEAN haveWatchdog,

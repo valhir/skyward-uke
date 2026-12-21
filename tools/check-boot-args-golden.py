@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import plistlib
 import runpy
 import struct
 import sys
@@ -15,7 +16,13 @@ import unittest
 from typing import Iterable
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_BASELINE = ROOT / "boards/muyu/boot-args-golden.toml"
+DEFAULT_BASELINE = ROOT / "boards/muyu/Sample.plist"
+APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+DEFAULT_DRIVER_DEFAULTS = {
+    "piano-dpu-smmu": 2,
+    "piano-dpu-cursor": 0,
+    "piano-dpu-ubwc": 2,
+}
 HEADER_FMT = "<4I1024s"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
 MERGED_BOOT_ARGS_CAP = 4095
@@ -115,19 +122,45 @@ def parse_boot_arg_tokens(text: str) -> tuple[dict[str, str | None], dict[str, s
 
 
 def load_golden_baseline(path: Path = DEFAULT_BASELINE) -> tuple[dict[str, str | None], dict[str, str], set[str], dict]:
-    """Load and validate the golden boot-args baseline TOML."""
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    raw_tokens = data.get("baseline", {}).get("tokens")
-    if not isinstance(raw_tokens, list) or not raw_tokens or not all(isinstance(t, str) for t in raw_tokens):
-        raise ValueError(f"{path}: [baseline].tokens must be a non-empty list of strings")
+    """Load and validate the golden boot-args baseline from Sample.plist (or legacy TOML shim)."""
+    if path.suffix.lower() == ".plist":
+        plist_data = plistlib.loads(path.read_bytes())
+        boot_args_str = (
+            plist_data.get("NVRAM", {})
+            .get("Add", {})
+            .get(APPLE_COMMON_GUID, {})
+            .get("boot-args")
+        )
+        if not isinstance(boot_args_str, str) or not boot_args_str.strip():
+            raise ValueError(f"{path}: NVRAM.Add.{APPLE_COMMON_GUID}.boot-args must be a non-empty string")
+        raw_tokens = boot_args_str.split()
+        raw_allow: list[str] = []
+        data = {
+            "recipe": {
+                "name": "winN-final-12g-27ff",
+                "page_profile": "4k",
+                "persistent_data": True,
+                "project_image": True,
+                "reset_after": 0,
+            },
+            "defaults": dict(DEFAULT_DRIVER_DEFAULTS),
+            "baseline": {"tokens": raw_tokens},
+            "allowlist": {"keys": raw_allow},
+        }
+    else:
+        # Backward-compatibility path for explicit legacy .toml recipe files.
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        raw_tokens = data.get("baseline", {}).get("tokens")
+        if not isinstance(raw_tokens, list) or not raw_tokens or not all(isinstance(t, str) for t in raw_tokens):
+            raise ValueError(f"{path}: [baseline].tokens must be a non-empty list of strings")
+        raw_allow = data.get("allowlist", {}).get("keys", [])
+        if not isinstance(raw_allow, list) or not all(isinstance(k, str) for k in raw_allow):
+            raise ValueError(f"{path}: [allowlist].keys must be a list of strings")
+
     golden_text = " ".join(raw_tokens)
     golden_vals, golden_toks, dups = parse_boot_arg_tokens(golden_text)
     if dups:
-        raise ValueError(f"{path}: duplicate keys in [baseline].tokens: {', '.join(dups)}")
-
-    raw_allow = data.get("allowlist", {}).get("keys", [])
-    if not isinstance(raw_allow, list) or not all(isinstance(k, str) for k in raw_allow):
-        raise ValueError(f"{path}: [allowlist].keys must be a list of strings")
+        raise ValueError(f"{path}: duplicate keys in baseline tokens: {', '.join(dups)}")
 
     packer = _load_packer()
     head, tail = packer["split_boot_args"](golden_text)
@@ -453,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="optional negative-control BOOT.BIN expected to fail baseline lint (smmu=3, missing thermal-performance=1)",
     )
-    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="golden baseline TOML path")
+    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE, help="golden baseline Sample.plist (or legacy TOML) path")
     parser.add_argument("--allow", action="append", default=[], metavar="KEY", help="explicitly allowlisted boot-arg key")
     parser.add_argument("--no-external", action="store_true", help="skip optional external BOOT.BIN checks")
     parser.add_argument("--require-external", action="store_true", help="fail if external BOOT.BIN files are missing")
@@ -465,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         try:
             ok, merged, errors = lint_boot_bin(args.boot_bin, args.baseline, args.allow)
-        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, ValueError, tomllib.TOMLDecodeError, plistlib.InvalidFileException) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         if not ok:
@@ -490,7 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.boot_args is not None:
         try:
             ok, errors = lint_boot_args_text(args.boot_args, args.baseline, args.allow)
-        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, ValueError, tomllib.TOMLDecodeError, plistlib.InvalidFileException) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         if not ok:

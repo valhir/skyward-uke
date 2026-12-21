@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit tests for freestanding MuyuCore engine and V3 NVRAM delete helper.
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t UINT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef size_t UINTN;
+typedef char CHAR8;
+typedef bool BOOLEAN;
+typedef void VOID;
+#define TRUE true
+#define FALSE false
+
+#ifndef DARWIN_IDENTITY_HOST_TEST
+#define DARWIN_IDENTITY_HOST_TEST
+#endif
+#include "DarwinBundle.h"
+#include "MuyuCore.h"
+
+static void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void put_le64(uint8_t *p, uint64_t v)
+{
+    put_le32(p, (uint32_t)v);
+    put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t get_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void test_plist_parse_full(void)
+{
+    static const char kXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<!-- comment with <tags> & stuff -->\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>NVRAM</key>\n"
+        "  <dict>\n"
+        "    <key>Add</key>\n"
+        "    <dict>\n"
+        "      <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>\n"
+        "      <dict>\n"
+        "        <key>boot-args</key>\n"
+        "        <string>-v muyu-cpufreq=70 test=&quot;ok&quot; &amp; a=1</string>\n"
+        "        <key>custom-str</key>\n"
+        "        <string>hello</string>\n"
+        "        <key>custom-data</key>\n"
+        "        <data>AQID\n BA==</data>\n"
+        "        <key>custom-int</key>\n"
+        "        <integer>0x1234</integer>\n"
+        "        <key>custom-bool</key>\n"
+        "        <true/>\n"
+        "      </dict>\n"
+        "    </dict>\n"
+        "    <key>Delete</key>\n"
+        "    <dict>\n"
+        "      <key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>\n"
+        "      <array><string>old-var</string></array>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "  <key>Kernel</key>\n"
+        "  <dict>\n"
+        "    <key>Block</key>\n"
+        "    <array>\n"
+        "      <dict>\n"
+        "        <key>Identifier</key><string>com.example.Bad</string>\n"
+        "        <key>Enabled</key><true/>\n"
+        "        <key>Strategy</key><string>Exclude</string>\n"
+        "        <key>MinKernel</key><string>23.0.0</string>\n"
+        "      </dict>\n"
+        "    </array>\n"
+        "    <key>Patch</key>\n"
+        "    <array>\n"
+        "      <dict>\n"
+        "        <key>Identifier</key><string>kernel</string>\n"
+        "        <key>Base</key><string>__TEXT_EXEC,__text</string>\n"
+        "        <key>Find</key><data>AQIDBA==</data>\n"
+        "        <key>Mask</key><data>//8A/w==</data>\n"
+        "        <key>Replace</key><data>CgsMDQ==</data>\n"
+        "        <key>ReplaceMask</key><data>//8P/w==</data>\n"
+        "        <key>Count</key><integer>2</integer>\n"
+        "        <key>Limit</key><integer>1024</integer>\n"
+        "        <key>Skip</key><integer>1</integer>\n"
+        "        <key>MinKernel</key><string>23.0.0</string>\n"
+        "        <key>MaxKernel</key><string>25.9.9</string>\n"
+        "        <key>Enabled</key><true/>\n"
+        "        <key>Comment</key><string>demo patch</string>\n"
+        "      </dict>\n"
+        "    </array>\n"
+        "  </dict>\n"
+        "  <key>Misc</key>\n"
+        "  <dict>\n"
+        "    <key>Boot</key>\n"
+        "    <dict>\n"
+        "      <key>Profile</key><string>Balanced</string>\n"
+        "      <key>Timeout</key><integer>3</integer>\n"
+        "      <key>ShowPicker</key><false/>\n"
+        "      <key>PickerMode</key><string>External</string>\n"
+        "    </dict>\n"
+        "    <key>Debug</key>\n"
+        "    <dict>\n"
+        "      <key>DevProxy</key><true/>\n"
+        "      <key>DebugLevel</key><integer>2</integer>\n"
+        "      <key>Target</key><integer>3</integer>\n"
+        "    </dict>\n"
+        "    <key>Profiles</key>\n"
+        "    <dict>\n"
+        "      <key>Balanced</key>\n"
+        "      <dict>\n"
+        "        <key>BootArgs</key><string>muyu-cpufreq=50</string>\n"
+        "        <key>Description</key><string>Custom balanced</string>\n"
+        "      </dict>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "  <key>PlatformInfo</key>\n"
+        "  <dict>\n"
+        "    <key>Generic</key>\n"
+        "    <dict>\n"
+        "      <key>SystemSerialNumber</key><string>ABCD123456</string>\n"
+        "      <key>MLB</key><string>MLB00000000000001</string>\n"
+        "      <key>ROM</key><data>AgAAAAAB</data>\n"
+        "      <key>ECID</key><data>AQIDBAUGBwg=</data>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+
+    static struct muyu_core_config cfg;
+    assert(muyu_core_parse_plist((const mc_u8 *)kXml, strlen(kXml), &cfg) == 1);
+    assert(cfg.loaded_from_plist == 1 && cfg.fallback_used == 0);
+    assert(cfg.has_boot_args == 1);
+    assert(strstr(cfg.boot_args, "test=\"ok\" & a=1") != NULL);
+    assert(cfg.nvram_add_count == 4);
+    assert(cfg.nvram_add[1].len == 4 && cfg.nvram_add[1].data[0] == 1 && cfg.nvram_add[1].data[3] == 4);
+    assert(cfg.nvram_add[2].len == 4 && get_le32(cfg.nvram_add[2].data) == 0x1234U);
+    assert(cfg.nvram_add[3].len == 1 && cfg.nvram_add[3].data[0] == 1);
+    assert(cfg.nvram_del_count == 1);
+    assert(strcmp(cfg.nvram_del[0].name, MUYU_CORE_APPLE_COMMON_GUID ":old-var") == 0);
+
+    assert(cfg.block_count == 1);
+    assert(strcmp(cfg.blocks[0].identifier, "com.example.Bad") == 0);
+    assert(cfg.blocks[0].enabled == 1 && cfg.blocks[0].strategy == MC_BLOCK_STRATEGY_EXCLUDE);
+
+    assert(cfg.patch_count == 1);
+    const struct muyu_core_kernel_patch *p = &cfg.patches[0];
+    assert(strcmp(p->identifier, "kernel") == 0);
+    assert(strcmp(p->base, "__TEXT_EXEC,__text") == 0);
+    assert(p->find_len == 4 && p->mask_len == 4 && p->replace_len == 4 && p->replace_mask_len == 4);
+    assert(p->count == 2 && p->limit == 1024 && p->skip == 1 && p->enabled == 1);
+    assert(strcmp(p->min_kernel, "23.0.0") == 0 && strcmp(p->max_kernel, "25.9.9") == 0);
+
+    assert(strcmp(cfg.profile_name, "Balanced") == 0);
+    assert(cfg.boot_timeout == 3 && cfg.show_picker == 0);
+    assert(cfg.dev_proxy == 1 && cfg.debug_level == 2 && cfg.debug_target == 3);
+    const struct muyu_core_profile *prof = muyu_core_find_profile(&cfg, "Balanced");
+    assert(prof && strcmp(prof->boot_args, "muyu-cpufreq=50") == 0);
+
+    assert(cfg.platform.present == 1);
+    assert(cfg.platform.has_serial && strcmp(cfg.platform.serial, "ABCD123456") == 0);
+    assert(cfg.platform.has_mlb && strcmp(cfg.platform.mlb, "MLB00000000000001") == 0);
+    assert(cfg.platform.has_rom && cfg.platform.rom[0] == 2 && cfg.platform.rom[5] == 1);
+    assert(cfg.platform.has_ecid && cfg.platform.ecid[0] == 1 && cfg.platform.ecid[7] == 8);
+}
+
+static void test_plist_corrupt_fallback(void)
+{
+    static struct muyu_core_config cfg;
+    const char *cases[] = {
+        "",
+        "<plist><dict><unclosed",
+        "<plist><array/></plist>",
+        "<plist><dict><key>NVRAM</key><dict><key>Add</key><dict>"
+            "<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key><dict>"
+            "<key>x</key><data>!!!bad!!!</data></dict></dict></dict></dict></dict></plist>",
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+            "<key>Timeout</key><integer>12x</integer></dict></dict></dict></dict></plist>",
+        "<plist><dict/></plist>trailing",
+        "<!-- unterminated",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        assert(muyu_core_parse_plist((const mc_u8 *)cases[i], strlen(cases[i]), &cfg) == 0);
+        assert(cfg.loaded_from_plist == 0);
+        assert(cfg.fallback_used == 1);
+        assert(cfg.parse_status != MC_OK);
+        assert(strcmp(cfg.profile_name, "Performance") == 0);
+        assert(cfg.profile_count == 3);
+        assert(cfg.dev_proxy == 0);
+        assert(cfg.platform.present == 0);
+    }
+    // NULL input and oversized input.
+    assert(muyu_core_parse_plist(NULL, 0, &cfg) == 0 && cfg.parse_status == MC_ERR_EMPTY);
+    static mc_u8 dummy[16];
+    assert(muyu_core_parse_plist(dummy, MUYU_CORE_MAX_PLIST_BYTES + 1U, &cfg) == 0 &&
+           cfg.parse_status == MC_ERR_TOO_LARGE);
+}
+
+static void test_boot_args_merge_and_split(void)
+{
+    char out[256];
+    mc_u32 ov = 0, add = 0;
+    assert(muyu_core_merge_boot_args(
+        "-v muyu-cpufreq=65 a=1 a=2 piano-dpu=2",
+        "muyu-cpufreq=80 b=3 piano-boot-args=illegal a=9",
+        out, sizeof(out), &ov, &add) == 1);
+    assert(strcmp(out, "-v muyu-cpufreq=80 a=9 piano-dpu=2 b=3") == 0);
+    assert(ov == 2 && add == 1);
+
+    // Overflow safety: buffer stays NUL-terminated.
+    char tiny[12];
+    assert(muyu_core_merge_boot_args("alpha=1 beta=2", "gamma=3", tiny, sizeof(tiny), &ov, &add) == 0);
+    assert(strlen(tiny) < sizeof(tiny));
+
+    // Split moves tail-only prefixes to tail and respects head_cap.
+    char head[64], tail[256];
+    assert(muyu_core_split_boot_args(
+        "-v piano-wifi-cal=1 piano-wifi-phy=3 native-ufs-root=1 extra-1=1234567890 extra-2=1234567890",
+        head, sizeof(head), tail, sizeof(tail)) == 1);
+    assert(strstr(head, "-v") != NULL);
+    assert(strstr(head, "native-ufs-root=1") != NULL);
+    assert(strstr(head, "piano-wifi-cal=1") == NULL);
+    assert(strstr(tail, "piano-wifi-cal=1") != NULL);
+    assert(strstr(tail, "piano-wifi-phy=3") != NULL);
+}
+
+static void test_patch_semantics(void)
+{
+    // 1. Mask + ReplaceMask + Skip + Count + Limit.
+    uint8_t buf[32];
+    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = 0xAA;
+    // Matches for (find=0x10 0x00, mask=0xFF 0x00) at offsets 2, 6, 10, 14, 20.
+    buf[2] = 0x10; buf[3] = 0x51;
+    buf[6] = 0x10; buf[7] = 0x52;
+    buf[10] = 0x10; buf[11] = 0x53;
+    buf[14] = 0x10; buf[15] = 0x54;
+    buf[20] = 0x10; buf[21] = 0x55;
+
+    struct muyu_core_kernel_patch p;
+    memset(&p, 0, sizeof(p));
+    p.enabled = 1;
+    p.find[0] = 0x10; p.find[1] = 0x99; p.find_len = 2;
+    p.mask[0] = 0xFF; p.mask[1] = 0x00; p.mask_len = 2;
+    p.replace[0] = 0x20; p.replace[1] = 0x0F; p.replace_len = 2;
+    p.replace_mask[0] = 0xFF; p.replace_mask[1] = 0x0F; p.replace_mask_len = 2;
+    p.skip = 1;  // skip offset 2
+    p.count = 2; // patch offsets 6 and 10 only
+    p.limit = 16; // offset 20 is beyond Limit
+
+    mc_u32 reps = 0;
+    assert(muyu_core_apply_patch_buffer(buf, sizeof(buf), &p, &reps) == MC_PATCH_APPLIED);
+    assert(reps == 2);
+    // Offset 2 skipped
+    assert(buf[2] == 0x10 && buf[3] == 0x51);
+    // Offset 6 patched: high nibble of buf[7] preserved (0x50 | 0x0F = 0x5F)
+    assert(buf[6] == 0x20 && buf[7] == 0x5F);
+    // Offset 10 patched
+    assert(buf[10] == 0x20 && buf[11] == 0x5F);
+    // Offset 14 untouched (Count=2 reached)
+    assert(buf[14] == 0x10 && buf[15] == 0x54);
+    // Offset 20 untouched (beyond Limit)
+    assert(buf[20] == 0x10 && buf[21] == 0x55);
+
+    // 2. Limit prevents match beyond window.
+    p.skip = 0; p.count = 0; p.limit = 10;
+    buf[2] = 0xAA; buf[6] = 0xAA; buf[10] = 0xAA; buf[14] = 0x10;
+    assert(muyu_core_apply_patch_buffer(buf, sizeof(buf), &p, &reps) == MC_PATCH_NOT_FOUND);
+    assert(reps == 0);
+
+    // 3. Direct replace (empty Find).
+    struct muyu_core_kernel_patch direct;
+    memset(&direct, 0, sizeof(direct));
+    direct.enabled = 1;
+    direct.replace[0] = 0xDE; direct.replace[1] = 0xAD; direct.replace_len = 2;
+    assert(muyu_core_apply_patch_buffer(buf, sizeof(buf), &direct, &reps) == MC_PATCH_APPLIED);
+    assert(reps == 1 && buf[0] == 0xDE && buf[1] == 0xAD);
+
+    // 4. Kernel version matching.
+    mc_u32 ver = 0;
+    assert(muyu_core_parse_kernel_version("24.6.1", &ver) == 1);
+    assert(ver == ((24U << 16) | (6U << 8) | 1U));
+    assert(muyu_core_kernel_version_matches(ver, "24.0.0", "24.9.0") == 1);
+    assert(muyu_core_kernel_version_matches(ver, "25.0.0", "") == 0);
+    assert(muyu_core_kernel_version_matches(0, "24.0.0", "") == 0);
+    assert(muyu_core_kernel_version_matches(0, "", "") == 1);
+}
+
+// Synthetic MH_FILESET image with com.apple.kernel (__TEXT,__const + __TEXT_EXEC,__text + LC_SYMTAB)
+// and __PRELINK_INFO,__info for testing Kernel.Block and Kernel.Patch Base/Identifier/Min/MaxKernel.
+static void test_fileset_block_and_patch(void)
+{
+    static uint8_t img[8192];
+    memset(img, 0, sizeof(img));
+    const uint64_t base_va = 0xFFFFFE0007000000ULL;
+
+    const char *prelink =
+        "<plist><dict><key>_PrelinkInfoDictionary</key><array>"
+        "<dict><key>IOKitPersonalities</key><dict><key>A</key><dict/></dict>"
+        "<key>CFBundleIdentifier</key><string>com.test.BlockMe</string></dict>"
+        "<dict><key>CFBundleIdentifier</key><string>com.test.KeepMe</string>"
+        "<key>IOKitPersonalities</key><dict><key>B</key><dict/></dict></dict>"
+        "</array></dict></plist>";
+    const size_t prelink_off = 0x1000;
+    const size_t prelink_len = strlen(prelink) + 1;
+    memcpy(img + prelink_off, prelink, prelink_len);
+
+    const char *ver_str = "Darwin Kernel Version 24.6.0: xnu";
+    const size_t const_off = 0x1400;
+    memcpy(img + const_off, ver_str, strlen(ver_str) + 1);
+
+    const size_t text_off = 0x1800;
+    put_le32(img + text_off + 0, 0x11223344U);
+    put_le32(img + text_off + 4, 0x55667788U);
+    put_le32(img + text_off + 8, 0xAABBCCDDU);
+
+    // Symbol table at 0x1900, string table at 0x1920.
+    const size_t sym_off = 0x1900;
+    const size_t str_off = 0x1920;
+    const char *sym_name = "_target_fn";
+    memcpy(img + str_off + 1, sym_name, strlen(sym_name) + 1);
+    put_le32(img + sym_off + 0, 1); // strx
+    put_le64(img + sym_off + 8, base_va + text_off + 8); // n_value
+
+    // Root MH_FILESET header at offset 0.
+    put_le32(img + 0, 0xFEEDFACFU);
+    put_le32(img + 12, 12); // MH_FILESET
+    put_le32(img + 16, 2);  // LC_SEGMENT_64 (__PRELINK_INFO) + LC_FILESET_ENTRY (com.apple.kernel)
+    size_t lc = 32;
+    // LC_SEGMENT_64 (__PRELINK_INFO) with 1 section (__info).
+    put_le32(img + lc + 0, 0x19);
+    put_le32(img + lc + 4, 72 + 80);
+    strcpy((char *)(img + lc + 8), "__PRELINK_INFO");
+    put_le64(img + lc + 24, base_va);
+    put_le64(img + lc + 32, sizeof(img));
+    put_le64(img + lc + 40, 0);
+    put_le64(img + lc + 48, sizeof(img));
+    put_le32(img + lc + 64, 1);
+    strcpy((char *)(img + lc + 72 + 0), "__info");
+    strcpy((char *)(img + lc + 72 + 16), "__PRELINK_INFO");
+    put_le64(img + lc + 72 + 32, base_va + prelink_off);
+    put_le64(img + lc + 72 + 40, prelink_len);
+    lc += 72 + 80;
+    // LC_FILESET_ENTRY for com.apple.kernel at offset 0x400.
+    const size_t khdr_off = 0x400;
+    const char *kid = "com.apple.kernel";
+    size_t fse_sz = (32 + strlen(kid) + 1 + 7) & ~(size_t)7;
+    put_le32(img + lc + 0, 0x80000035U);
+    put_le32(img + lc + 4, (uint32_t)fse_sz);
+    put_le64(img + lc + 8, base_va + khdr_off);
+    put_le64(img + lc + 16, khdr_off);
+    put_le32(img + lc + 24, 32);
+    strcpy((char *)(img + lc + 32), kid);
+    lc += fse_sz;
+    put_le32(img + 20, (uint32_t)(lc - 32));
+
+    // Inner com.apple.kernel MH_EXECUTE header at 0x400.
+    put_le32(img + khdr_off + 0, 0xFEEDFACFU);
+    put_le32(img + khdr_off + 12, 2);
+    put_le32(img + khdr_off + 16, 2); // LC_SEGMENT_64 + LC_SYMTAB
+    size_t klc = khdr_off + 32;
+    put_le32(img + klc + 0, 0x19);
+    put_le32(img + klc + 4, 72 + 160);
+    strcpy((char *)(img + klc + 8), "__TEXT");
+    put_le64(img + klc + 24, base_va + const_off);
+    put_le64(img + klc + 32, 0x800);
+    put_le32(img + klc + 64, 2);
+    strcpy((char *)(img + klc + 72 + 0), "__const");
+    strcpy((char *)(img + klc + 72 + 16), "__TEXT");
+    put_le64(img + klc + 72 + 32, base_va + const_off);
+    put_le64(img + klc + 72 + 40, 0x100);
+    strcpy((char *)(img + klc + 152 + 0), "__text");
+    strcpy((char *)(img + klc + 152 + 16), "__TEXT_EXEC");
+    put_le64(img + klc + 152 + 32, base_va + text_off);
+    put_le64(img + klc + 152 + 40, 0x40);
+    klc += 72 + 160;
+    // LC_SYMTAB
+    put_le32(img + klc + 0, 0x2);
+    put_le32(img + klc + 4, 24);
+    put_le32(img + klc + 8, (uint32_t)sym_off);
+    put_le32(img + klc + 12, 1);
+    put_le32(img + klc + 16, (uint32_t)str_off);
+    put_le32(img + klc + 20, 32);
+    klc += 24;
+    put_le32(img + khdr_off + 20, (uint32_t)(klc - (khdr_off + 32)));
+
+    struct muyu_core_kc_view kc;
+    memset(&kc, 0, sizeof(kc));
+    kc.mem = img;
+    kc.mem_size = sizeof(img);
+    kc.base_va = base_va;
+    kc.segment_count = 1;
+    kc.segments[0].address = base_va;
+    kc.segments[0].size = sizeof(img);
+    kc.segments[0].file_offset = 0;
+    kc.segments[0].file_size = sizeof(img);
+
+    static struct muyu_core_config cfg;
+    muyu_core_init_defaults(&cfg);
+    // Block com.test.BlockMe (IOKitPersonalities precedes CFBundleIdentifier!)
+    cfg.block_count = 2;
+    strcpy(cfg.blocks[0].identifier, "com.test.BlockMe");
+    cfg.blocks[0].enabled = 1;
+    strcpy(cfg.blocks[1].identifier, "com.test.Missing");
+    cfg.blocks[1].enabled = 1;
+
+    // Patch 0: symbol Base "_target_fn" with empty Find -> direct overwrite.
+    cfg.patch_count = 3;
+    strcpy(cfg.patches[0].identifier, "kernel");
+    strcpy(cfg.patches[0].base, "_target_fn");
+    cfg.patches[0].enabled = 1;
+    put_le32(cfg.patches[0].replace, 0xD65F03C0U);
+    cfg.patches[0].replace_len = 4;
+    // Patch 1: section Base "__TEXT_EXEC,__text" skipped by MinKernel="25.0.0"
+    strcpy(cfg.patches[1].identifier, "kernel");
+    strcpy(cfg.patches[1].min_kernel, "25.0.0");
+    cfg.patches[1].enabled = 1;
+    put_le32(cfg.patches[1].find, 0x11223344U);
+    cfg.patches[1].find_len = 4;
+    put_le32(cfg.patches[1].replace, 0x99999999U);
+    cfg.patches[1].replace_len = 4;
+    // Patch 2: missing Identifier fails safely without crashing.
+    strcpy(cfg.patches[2].identifier, "com.test.NoSuchKext");
+    cfg.patches[2].enabled = 1;
+    put_le32(cfg.patches[2].replace, 0x11111111U);
+    cfg.patches[2].replace_len = 4;
+
+    struct muyu_core_result res;
+    memset(&res, 0, sizeof(res));
+    muyu_core_apply_kernel_ops(&kc, &cfg, &res);
+
+    assert(res.darwin_version == ((24U << 16) | (6U << 8) | 0U));
+    assert(res.blocks_applied == 1 && res.blocks_failed == 1);
+    assert(res.patches_applied == 1 && res.patches_skipped == 1 && res.patches_failed == 1);
+    assert(get_le32(img + text_off + 8) == 0xD65F03C0U);
+    assert(get_le32(img + text_off + 0) == 0x11223344U); // MinKernel skipped!
+    // BlockMe neutralized; KeepMe untouched; length unchanged!
+    assert(strlen((const char *)(img + prelink_off)) + 1 == prelink_len);
+    assert(strstr((const char *)(img + prelink_off), "<key>MuyuBlocked_IOKitP</key>") != NULL);
+    // Exactly one IOKitPersonalities remains (for KeepMe).
+    const char *rem = strstr((const char *)(img + prelink_off), "<key>IOKitPersonalities</key>");
+    assert(rem != NULL && strstr(rem + 1, "<key>IOKitPersonalities</key>") == NULL);
+
+    // Format applied summary and verify it contains no secrets.
+    char summary[MUYU_CORE_MAX_APPLIED_LEN];
+    res.loaded_from_plist = 1;
+    res.identity_source = MC_IDENTITY_IDENTITY_BIN;
+    strcpy(res.active_profile, "Performance");
+    mc_size slen = muyu_core_format_applied(&cfg, &res, summary, sizeof(summary));
+    assert(slen > 0 && strstr(summary, "cfg=plist") != NULL && strstr(summary, "kv=24.6.0") != NULL);
+    assert(strstr(summary, "pi=idbin") != NULL);
+}
+
+static void test_nvram_delete(void)
+{
+    uint8_t nv[512];
+    memset(nv, 0xFF, sizeof(nv));
+    memset(nv, 0, 24);
+    put_le32(nv + 0, 0x4E565633U); // 'NVV3'
+    put_le32(nv + 4, sizeof(nv));
+    put_le32(nv + 8, 1);
+    nv[14] = 1;
+    put_le32(nv + 16, 0);
+    put_le32(nv + 20, sizeof(nv));
+
+    assert(darwin_nvram_set_var(nv, sizeof(nv), "foo", (const UINT8 *)"bar", 3));
+    assert(darwin_nvram_set_var(nv, sizeof(nv), "keep", (const UINT8 *)"yes", 3));
+    assert(darwin_nvram_delete_var(nv, sizeof(nv), "missing") == FALSE);
+    assert(darwin_nvram_delete_var(nv, sizeof(nv), "foo") == TRUE);
+    assert(darwin_nvram_delete_var(nv, sizeof(nv), "foo") == FALSE);
+    // Remaining store still accepts writes cleanly (0xFF tail intact).
+    assert(darwin_nvram_set_var(nv, sizeof(nv), "after", (const UINT8 *)"ok", 2));
+}
+
+static void test_parse_real_sample_plist(void)
+{
+    FILE *fp = fopen("boards/muyu/Sample.plist", "rb");
+    assert(fp != NULL);
+    static uint8_t raw[65536];
+    size_t n = fread(raw, 1, sizeof(raw), fp);
+    fclose(fp);
+    assert(n > 0 && n < sizeof(raw));
+
+    static struct muyu_core_config cfg;
+    assert(muyu_core_parse_plist(raw, n, &cfg) == 1);
+    assert(cfg.loaded_from_plist == 1 && cfg.fallback_used == 0);
+    assert(cfg.has_boot_args == 1);
+    assert(strstr(cfg.boot_args, "muyu-thermal-performance=1") != NULL);
+    assert(cfg.block_count == 1 && cfg.blocks[0].enabled == 0);
+    assert(cfg.patch_count == 1 && cfg.patches[0].enabled == 0);
+    assert(strcmp(cfg.profile_name, "Performance") == 0);
+    assert(cfg.profile_count == 3);
+    assert(cfg.dev_proxy == 0);
+    assert(cfg.platform.present == 0); // Empty placeholders fall back to IDENTITY.BIN
+}
+
+int main(void)
+{
+    test_plist_parse_full();
+    test_plist_corrupt_fallback();
+    test_boot_args_merge_and_split();
+    test_patch_semantics();
+    test_fileset_block_and_patch();
+    test_nvram_delete();
+    test_parse_real_sample_plist();
+    printf("muyucore_test passed\n");
+    return 0;
+}

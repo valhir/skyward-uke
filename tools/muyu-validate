@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""OpenCore ocvalidate-style schema validator for MuyuCore config.plist."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import plistlib
+import re
+import sys
+import tempfile
+from xml.parsers.expat import ExpatError
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PLIST = ROOT / "boards/muyu/Sample.plist"
+
+APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+VER_RE = re.compile(r"^(?:[0-9]{1,3})(?:\.[0-9]{1,3}){0,2}$")
+BOOT_ARG_RE = re.compile(r"^-?[A-Za-z0-9_.-]+(?:=[!#-&(-~]+)?$")
+UPPER_ALNUM_RE = re.compile(r"^[0-9A-Z]+$")
+
+TOP_KEYS = {"NVRAM", "Kernel", "Misc", "PlatformInfo"}
+NVRAM_KEYS = {"Add", "Delete"}
+KERNEL_KEYS = {"Block", "Patch"}
+BLOCK_KEYS = {"Identifier", "Arch", "Comment", "Enabled", "MinKernel", "MaxKernel", "Strategy"}
+PATCH_KEYS = {
+    "Identifier", "Base", "Find", "Replace", "Mask", "ReplaceMask",
+    "Count", "Limit", "Skip", "MinKernel", "MaxKernel", "Enabled", "Comment", "Arch",
+}
+MISC_KEYS = {"Boot", "Debug", "Profiles"}
+MISC_BOOT_KEYS = {"Profile", "Timeout", "ShowPicker", "PickerMode"}
+MISC_DEBUG_KEYS = {"DevProxy", "DebugLevel", "Target"}
+PROFILE_KEYS = {"BootArgs", "Description"}
+PLATFORM_KEYS = {"Generic"}
+PLATFORM_GENERIC_KEYS = {"ECID", "MLB", "ROM", "SystemSerialNumber"}
+
+VALID_ARCHS = {"", "Any", "arm64", "arm64e", "x86_64"}
+VALID_STRATEGIES = {"Disable", "Exclude"}
+VALID_PICKER_MODES = {"Builtin", "External"}
+BUILTIN_PROFILES = {"Performance", "Balanced", "Battery"}
+
+MAX_BOOT_ARGS_BYTES = 4095
+MAX_PLIST_BYTES = 256 * 1024
+MAX_PATTERN_BYTES = 64
+
+
+def _is_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _check_kernel_ver(label: str, val: object, errors: list[str]) -> None:
+    if not isinstance(val, str):
+        errors.append(f"{label}: expected string, got {type(val).__name__}")
+        return
+    if val == "":
+        return
+    if not VER_RE.fullmatch(val):
+        errors.append(f"{label}: invalid kernel version {val!r} (expected X.Y.Z)")
+        return
+    for part in val.split("."):
+        if int(part) > 255:
+            errors.append(f"{label}: kernel version component out of range (0..255): {val!r}")
+
+
+def _check_boot_args_str(label: str, val: str, errors: list[str]) -> None:
+    try:
+        raw = val.encode("ascii")
+    except UnicodeEncodeError:
+        errors.append(f"{label}: must be ASCII")
+        return
+    if len(raw) > MAX_BOOT_ARGS_BYTES:
+        errors.append(f"{label}: exceeds {MAX_BOOT_ARGS_BYTES} bytes ({len(raw)})")
+    seen: set[str] = set()
+    for tok in val.split():
+        if not BOOT_ARG_RE.fullmatch(tok):
+            errors.append(f"{label}: invalid boot-arg token {tok!r}")
+            continue
+        key = tok.split("=", 1)[0]
+        if key == "piano-boot-args":
+            errors.append(f"{label}: 'piano-boot-args' is reserved for ADT tail")
+        if key in seen:
+            errors.append(f"{label}: duplicate boot-arg key {key!r}")
+        seen.add(key)
+
+
+def _check_unknown_keys(section: str, obj: dict, allowed: set[str], errors: list[str]) -> None:
+    for key in sorted(obj.keys()):
+        if key not in allowed:
+            errors.append(f"{section}: unknown key {key!r}")
+
+
+def validate_data(data: object) -> list[str]:
+    """Validate parsed config.plist object and return a list of error strings."""
+    errors: list[str] = []
+    if not isinstance(data, dict):
+        return [f"root: expected dict, got {type(data).__name__}"]
+
+    _check_unknown_keys("root", data, TOP_KEYS, errors)
+
+    # NVRAM
+    nvram = data.get("NVRAM")
+    if nvram is not None:
+        if not isinstance(nvram, dict):
+            errors.append("NVRAM: expected dict")
+        else:
+            _check_unknown_keys("NVRAM", nvram, NVRAM_KEYS, errors)
+            nv_add = nvram.get("Add")
+            if nv_add is not None:
+                if not isinstance(nv_add, dict):
+                    errors.append("NVRAM.Add: expected dict")
+                else:
+                    for guid, entries in nv_add.items():
+                        if not isinstance(guid, str) or not GUID_RE.fullmatch(guid):
+                            errors.append(f"NVRAM.Add: invalid GUID key {guid!r}")
+                            continue
+                        if not isinstance(entries, dict):
+                            errors.append(f"NVRAM.Add.{guid}: expected dict")
+                            continue
+                        for k, v in entries.items():
+                            if not isinstance(k, str) or not k or "=" in k:
+                                errors.append(f"NVRAM.Add.{guid}: invalid variable name {k!r}")
+                            if not isinstance(v, (str, bytes, bool)) and not _is_int(v):
+                                errors.append(f"NVRAM.Add.{guid}.{k}: unsupported type {type(v).__name__}")
+                            if k == "boot-args":
+                                if not isinstance(v, str):
+                                    errors.append(f"NVRAM.Add.{guid}.boot-args: expected string")
+                                else:
+                                    _check_boot_args_str(f"NVRAM.Add.{guid}.boot-args", v, errors)
+            nv_del = nvram.get("Delete")
+            if nv_del is not None:
+                if not isinstance(nv_del, dict):
+                    errors.append("NVRAM.Delete: expected dict")
+                else:
+                    for guid, entries in nv_del.items():
+                        if not isinstance(guid, str) or not GUID_RE.fullmatch(guid):
+                            errors.append(f"NVRAM.Delete: invalid GUID key {guid!r}")
+                            continue
+                        if not isinstance(entries, list) or not all(isinstance(x, str) and x for x in entries):
+                            errors.append(f"NVRAM.Delete.{guid}: expected array of non-empty strings")
+
+    # Kernel
+    kernel = data.get("Kernel")
+    if kernel is not None:
+        if not isinstance(kernel, dict):
+            errors.append("Kernel: expected dict")
+        else:
+            _check_unknown_keys("Kernel", kernel, KERNEL_KEYS, errors)
+            blocks = kernel.get("Block")
+            if blocks is not None:
+                if not isinstance(blocks, list):
+                    errors.append("Kernel.Block: expected array")
+                else:
+                    for idx, b in enumerate(blocks):
+                        lbl = f"Kernel.Block[{idx}]"
+                        if not isinstance(b, dict):
+                            errors.append(f"{lbl}: expected dict")
+                            continue
+                        _check_unknown_keys(lbl, b, BLOCK_KEYS, errors)
+                        ident = b.get("Identifier")
+                        if not isinstance(ident, str) or not ident:
+                            errors.append(f"{lbl}.Identifier: required non-empty string")
+                        if "Enabled" in b and not isinstance(b["Enabled"], bool):
+                            errors.append(f"{lbl}.Enabled: expected bool")
+                        if "Comment" in b and not isinstance(b["Comment"], str):
+                            errors.append(f"{lbl}.Comment: expected string")
+                        if "Arch" in b and (not isinstance(b["Arch"], str) or b["Arch"] not in VALID_ARCHS):
+                            errors.append(f"{lbl}.Arch: invalid value {b['Arch']!r}")
+                        if "Strategy" in b and (not isinstance(b["Strategy"], str) or b["Strategy"] not in VALID_STRATEGIES):
+                            errors.append(f"{lbl}.Strategy: invalid value {b['Strategy']!r}")
+                        if "MinKernel" in b:
+                            _check_kernel_ver(f"{lbl}.MinKernel", b["MinKernel"], errors)
+                        if "MaxKernel" in b:
+                            _check_kernel_ver(f"{lbl}.MaxKernel", b["MaxKernel"], errors)
+
+            patches = kernel.get("Patch")
+            if patches is not None:
+                if not isinstance(patches, list):
+                    errors.append("Kernel.Patch: expected array")
+                else:
+                    for idx, p in enumerate(patches):
+                        lbl = f"Kernel.Patch[{idx}]"
+                        if not isinstance(p, dict):
+                            errors.append(f"{lbl}: expected dict")
+                            continue
+                        _check_unknown_keys(lbl, p, PATCH_KEYS, errors)
+                        ident = p.get("Identifier")
+                        if not isinstance(ident, str) or not ident:
+                            errors.append(f"{lbl}.Identifier: required non-empty string")
+                        for fld in ("Base", "Comment"):
+                            if fld in p and not isinstance(p[fld], str):
+                                errors.append(f"{lbl}.{fld}: expected string")
+                        if "Enabled" in p and not isinstance(p["Enabled"], bool):
+                            errors.append(f"{lbl}.Enabled: expected bool")
+                        if "Arch" in p and (not isinstance(p["Arch"], str) or p["Arch"] not in VALID_ARCHS):
+                            errors.append(f"{lbl}.Arch: invalid value {p['Arch']!r}")
+                        for fld in ("MinKernel", "MaxKernel"):
+                            if fld in p:
+                                _check_kernel_ver(f"{lbl}.{fld}", p[fld], errors)
+                        for fld in ("Count", "Limit", "Skip"):
+                            if fld in p and (not _is_int(p[fld]) or p[fld] < 0):
+                                errors.append(f"{lbl}.{fld}: expected non-negative integer")
+                        for fld in ("Find", "Replace", "Mask", "ReplaceMask"):
+                            if fld in p and not isinstance(p[fld], bytes):
+                                errors.append(f"{lbl}.{fld}: expected data")
+                        find_b = p.get("Find", b"") if isinstance(p.get("Find"), bytes) else b""
+                        rep_b = p.get("Replace", b"") if isinstance(p.get("Replace"), bytes) else b""
+                        mask_b = p.get("Mask", b"") if isinstance(p.get("Mask"), bytes) else b""
+                        rmask_b = p.get("ReplaceMask", b"") if isinstance(p.get("ReplaceMask"), bytes) else b""
+                        for fld, buf in (("Find", find_b), ("Replace", rep_b), ("Mask", mask_b), ("ReplaceMask", rmask_b)):
+                            if len(buf) > MAX_PATTERN_BYTES:
+                                errors.append(f"{lbl}.{fld}: exceeds {MAX_PATTERN_BYTES} bytes ({len(buf)})")
+                        if not rep_b:
+                            errors.append(f"{lbl}.Replace: required non-empty data")
+                        if find_b and rep_b and len(find_b) != len(rep_b):
+                            errors.append(f"{lbl}: Find length ({len(find_b)}) != Replace length ({len(rep_b)})")
+                        if mask_b and len(mask_b) != len(find_b):
+                            errors.append(f"{lbl}: Mask length ({len(mask_b)}) != Find length ({len(find_b)})")
+                        if rmask_b and len(rmask_b) != len(rep_b):
+                            errors.append(f"{lbl}: ReplaceMask length ({len(rmask_b)}) != Replace length ({len(rep_b)})")
+
+    # Misc
+    misc = data.get("Misc")
+    defined_profiles: set[str] = set()
+    if misc is not None:
+        if not isinstance(misc, dict):
+            errors.append("Misc: expected dict")
+        else:
+            _check_unknown_keys("Misc", misc, MISC_KEYS, errors)
+            profiles = misc.get("Profiles")
+            if profiles is not None:
+                if not isinstance(profiles, dict):
+                    errors.append("Misc.Profiles: expected dict")
+                else:
+                    for pname, pval in profiles.items():
+                        plbl = f"Misc.Profiles.{pname}"
+                        if not isinstance(pname, str) or not pname:
+                            errors.append("Misc.Profiles: profile name must be non-empty string")
+                            continue
+                        defined_profiles.add(pname)
+                        if not isinstance(pval, dict):
+                            errors.append(f"{plbl}: expected dict")
+                            continue
+                        _check_unknown_keys(plbl, pval, PROFILE_KEYS, errors)
+                        if "BootArgs" in pval:
+                            if not isinstance(pval["BootArgs"], str):
+                                errors.append(f"{plbl}.BootArgs: expected string")
+                            else:
+                                _check_boot_args_str(f"{plbl}.BootArgs", pval["BootArgs"], errors)
+                        if "Description" in pval and not isinstance(pval["Description"], str):
+                            errors.append(f"{plbl}.Description: expected string")
+
+            boot = misc.get("Boot")
+            if boot is not None:
+                if not isinstance(boot, dict):
+                    errors.append("Misc.Boot: expected dict")
+                else:
+                    _check_unknown_keys("Misc.Boot", boot, MISC_BOOT_KEYS, errors)
+                    if "Profile" in boot:
+                        prof = boot["Profile"]
+                        if not isinstance(prof, str) or not prof:
+                            errors.append("Misc.Boot.Profile: expected non-empty string")
+                        elif prof not in (defined_profiles | BUILTIN_PROFILES):
+                            errors.append(f"Misc.Boot.Profile: unknown profile {prof!r}")
+                    if "Timeout" in boot and (not _is_int(boot["Timeout"]) or not (0 <= boot["Timeout"] <= 300)):
+                        errors.append("Misc.Boot.Timeout: expected integer in 0..300")
+                    if "ShowPicker" in boot and not isinstance(boot["ShowPicker"], bool):
+                        errors.append("Misc.Boot.ShowPicker: expected bool")
+                    if "PickerMode" in boot and (not isinstance(boot["PickerMode"], str) or boot["PickerMode"] not in VALID_PICKER_MODES):
+                        errors.append(f"Misc.Boot.PickerMode: expected one of {sorted(VALID_PICKER_MODES)}")
+
+            debug = misc.get("Debug")
+            if debug is not None:
+                if not isinstance(debug, dict):
+                    errors.append("Misc.Debug: expected dict")
+                else:
+                    _check_unknown_keys("Misc.Debug", debug, MISC_DEBUG_KEYS, errors)
+                    if "DevProxy" in debug and not isinstance(debug["DevProxy"], bool):
+                        errors.append("Misc.Debug.DevProxy: expected bool")
+                    if "DebugLevel" in debug and (not _is_int(debug["DebugLevel"]) or not (0 <= debug["DebugLevel"] <= 2)):
+                        errors.append("Misc.Debug.DebugLevel: expected integer in 0..2")
+                    if "Target" in debug and (not _is_int(debug["Target"]) or debug["Target"] < 0):
+                        errors.append("Misc.Debug.Target: expected non-negative integer")
+
+    # PlatformInfo
+    pi = data.get("PlatformInfo")
+    if pi is not None:
+        if not isinstance(pi, dict):
+            errors.append("PlatformInfo: expected dict")
+        else:
+            _check_unknown_keys("PlatformInfo", pi, PLATFORM_KEYS, errors)
+            gen = pi.get("Generic")
+            if gen is not None:
+                if not isinstance(gen, dict):
+                    errors.append("PlatformInfo.Generic: expected dict")
+                else:
+                    _check_unknown_keys("PlatformInfo.Generic", gen, PLATFORM_GENERIC_KEYS, errors)
+                    if "SystemSerialNumber" in gen:
+                        s = gen["SystemSerialNumber"]
+                        if not isinstance(s, str):
+                            errors.append("PlatformInfo.Generic.SystemSerialNumber: expected string")
+                        elif s != "" and (len(s) != 10 or not UPPER_ALNUM_RE.fullmatch(s)):
+                            errors.append("PlatformInfo.Generic.SystemSerialNumber: must be empty or 10 uppercase alnum chars")
+                    if "MLB" in gen:
+                        m = gen["MLB"]
+                        if not isinstance(m, str):
+                            errors.append("PlatformInfo.Generic.MLB: expected string")
+                        elif m != "" and (len(m) != 17 or not UPPER_ALNUM_RE.fullmatch(m)):
+                            errors.append("PlatformInfo.Generic.MLB: must be empty or 17 uppercase alnum chars")
+                    if "ROM" in gen:
+                        r = gen["ROM"]
+                        if not isinstance(r, bytes):
+                            errors.append("PlatformInfo.Generic.ROM: expected data")
+                        elif len(r) != 0 and (len(r) != 6 or r == b"\x00" * 6 or (r[0] & 1) != 0):
+                            errors.append("PlatformInfo.Generic.ROM: must be empty or 6-byte unicast non-zero MAC")
+                    if "ECID" in gen:
+                        e = gen["ECID"]
+                        if isinstance(e, bytes):
+                            if len(e) != 0 and (len(e) != 8 or e == b"\x00" * 8):
+                                errors.append("PlatformInfo.Generic.ECID: must be empty or 8-byte non-zero data")
+                        elif _is_int(e):
+                            if e < 0:
+                                errors.append("PlatformInfo.Generic.ECID: integer must be non-negative")
+                        else:
+                            errors.append("PlatformInfo.Generic.ECID: expected data or integer")
+
+    return errors
+
+
+def validate_bytes(raw: bytes) -> list[str]:
+    if not raw:
+        return ["file is empty"]
+    if len(raw) > MAX_PLIST_BYTES:
+        return [f"file exceeds {MAX_PLIST_BYTES} bytes ({len(raw)})"]
+    try:
+        data = plistlib.loads(raw, fmt=plistlib.FMT_XML)
+    except (plistlib.InvalidFileException, ExpatError, ValueError) as exc:
+        return [f"invalid XML plist: {exc}"]
+    return validate_data(data)
+
+
+def validate_file(path: Path) -> list[str]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return [f"cannot read {path}: {exc}"]
+    return validate_bytes(raw)
+
+
+def self_test() -> int:
+    # 1. Sample.plist must pass cleanly.
+    errs = validate_file(DEFAULT_PLIST)
+    assert errs == [], f"Sample.plist failed validation: {errs}"
+
+    # 2. Corrupt XML must fail.
+    assert validate_bytes(b"<plist><dict><unclosed") != []
+
+    # 3. Unknown top-level key must fail.
+    assert any("unknown key" in e for e in validate_data({"Bogus": {}}))
+
+    # 4. Find/Replace/Mask length mismatches must fail.
+    bad_patch = {
+        "Kernel": {
+            "Patch": [{
+                "Identifier": "kernel",
+                "Find": b"\x01\x02",
+                "Replace": b"\x03",
+                "Mask": b"\xff",
+                "ReplaceMask": b"\xff\xff",
+                "Count": -1,
+                "MinKernel": "999.0.0",
+            }]
+        }
+    }
+    pe = validate_data(bad_patch)
+    assert any("Find length" in e for e in pe)
+    assert any("Mask length" in e for e in pe)
+    assert any("ReplaceMask length" in e for e in pe)
+    assert any("Count" in e for e in pe)
+    assert any("out of range" in e for e in pe)
+
+    # 5. Invalid boot-args (duplicate key, reserved tail key) must fail.
+    bad_nv = {
+        "NVRAM": {
+            "Add": {
+                APPLE_COMMON_GUID: {
+                    "boot-args": "-v ca-test=1 ca-test=2 piano-boot-args=bad"
+                }
+            }
+        }
+    }
+    ne = validate_data(bad_nv)
+    assert any("duplicate" in e for e in ne)
+    assert any("reserved" in e for e in ne)
+
+    # 6. Unknown profile and invalid Timeout / DevProxy type must fail.
+    bad_misc = {
+        "Misc": {
+            "Boot": {"Profile": "NoSuchProfile", "Timeout": 999, "PickerMode": "Invalid"},
+            "Debug": {"DevProxy": "yes", "DebugLevel": 5},
+        }
+    }
+    me = validate_data(bad_misc)
+    assert any("unknown profile" in e for e in me)
+    assert any("Timeout" in e for e in me)
+    assert any("PickerMode" in e for e in me)
+    assert any("DevProxy" in e for e in me)
+    assert any("DebugLevel" in e for e in me)
+
+    # 7. PlatformInfo validation.
+    bad_pi = {
+        "PlatformInfo": {
+            "Generic": {
+                "SystemSerialNumber": "bad",
+                "MLB": "short",
+                "ROM": bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),  # multicast
+                "ECID": b"\x00" * 8,
+            }
+        }
+    }
+    pie = validate_data(bad_pi)
+    assert len(pie) == 4, pie
+
+    # 8. Valid custom config with PlatformInfo, DevProxy, Kernel.Block/Patch passes.
+    good = {
+        "NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "-v sheng-smp=1"}}, "Delete": {APPLE_COMMON_GUID: ["foo"]}},
+        "Kernel": {
+            "Block": [{"Identifier": "com.example.Kext", "Enabled": True, "Strategy": "Disable", "Arch": "arm64e"}],
+            "Patch": [{
+                "Identifier": "kernel",
+                "Base": "__TEXT_EXEC,__text",
+                "Find": b"\x01\x02\x03\x04",
+                "Mask": b"\xff\xff\x00\xff",
+                "Replace": b"\x0a\x0b\x0c\x0d",
+                "ReplaceMask": b"\xff\xff\x0f\xff",
+                "Count": 1,
+                "Limit": 4096,
+                "Skip": 0,
+                "MinKernel": "23.0.0",
+                "MaxKernel": "26.0.0",
+                "Enabled": True,
+                "Comment": "test",
+            }],
+        },
+        "Misc": {
+            "Boot": {"Profile": "Balanced", "Timeout": 3, "ShowPicker": False, "PickerMode": "Builtin"},
+            "Debug": {"DevProxy": True, "DebugLevel": 2, "Target": 0},
+        },
+        "PlatformInfo": {
+            "Generic": {
+                "SystemSerialNumber": "TEST000001",
+                "MLB": "TESTMLB0000000001",
+                "ROM": bytes([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]),
+                "ECID": bytes([1, 2, 3, 4, 5, 6, 7, 8]),
+            }
+        },
+    }
+    assert validate_bytes(plistlib.dumps(good, fmt=plistlib.FMT_XML)) == []
+
+    # 9. File CLI roundtrip check on temp file.
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "ok.plist"
+        p.write_bytes(plistlib.dumps(good, fmt=plistlib.FMT_XML))
+        assert validate_file(p) == []
+
+    print("muyu-validate self-test passed")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plist", nargs="?", type=Path, default=DEFAULT_PLIST,
+                        help="config.plist path to validate (default: boards/muyu/Sample.plist)")
+    parser.add_argument("--self-test", action="store_true", help="run built-in pass/fail validation tests")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    errors = validate_file(args.plist)
+    if errors:
+        print(f"FAIL {args.plist}: {len(errors)} validation issue(s):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print(f"PASS {args.plist}: valid MuyuCore config.plist")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

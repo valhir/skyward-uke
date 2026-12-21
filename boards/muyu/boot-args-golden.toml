@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+# DEPRECATED COMPATIBILITY SHIM — canonical golden baseline moved to boards/muyu/Sample.plist
+# (NVRAM.Add.7C436110-AB2A-4BBB-A880-FE41995C9F82.boot-args).
+# Retained only for out-of-tree callers that pass --baseline/--boot-recipe pointing to this TOML.
 # Solidified 120 fps persistent 12 GB recipe (winN-final-12g-27ff) for Xiaomi Pad 7 Pro (muyu).
 # Derived from winF-phase1-12g/BOOT-27ff.BIN baseline with sprint-verified wins:
 #   - muyu-cpufreq-perf=95 (with muyu-cpufreq-prime=72 and gpu_turbo=30: 117.837 fps, 1.193% long, 76.9 C peak, 0 band=1)
