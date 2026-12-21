@@ -14,6 +14,7 @@ struct RootWindow {
 struct RootLayout {
   PartitionRange data;
   PartitionRange nvram;
+  PartitionRange esp;
   uint64_t rootFirst, rootLast;   // 4096-byte LBAs on LUN 0
   uint64_t imageBytes;                    // size of the flashed root image from the manifest (0 when none)
   uint64_t gptEntriesLba;                 // GPT facts recorded for the persistent store's before/after comparison
@@ -114,6 +115,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   // GPT encodes the first three GUID fields little-endian.
   static const uint8_t apfs[] = { 0xef,0x57,0x34,0x7c,0,0,0xaa,0x11,0xaa,0x11,0,0x30,0x65,0x43,0xec,0xac };
   bool found = false;
+  bool espDuplicate = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
     if (!rootEntryUsed (entry)) continue;
@@ -140,6 +142,18 @@ static bool findRootLayout (RootLayout *layout, const char **why)
            entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14], entry[15], entryFirst, entryLast);
     if (!strcmp (label, kNvramName) && !layout->nvram.first) {
       layout->nvram = { entryFirst, entryLast };
+    }
+    if (!strcmp (label, kEspName)) {
+      if (layout->esp.first || espDuplicate) {
+        IOLog ("NativeUfs: duplicate %s GPT entry ignored (fail-closed)\n", kEspName);
+        layout->esp = {};
+        espDuplicate = true;
+      } else if (ufsEspEntryAllowed (entry, label, entryFirst, entryLast)) {
+        layout->esp = { entryFirst, entryLast };
+      } else {
+        IOLog ("NativeUfs: GPT entry %s rejected (requires EFI System Partition GUID and <=4 GiB range)\n", kEspName);
+      }
+      continue;
     }
     if (memcmp (entry, apfs, sizeof (apfs))) continue;
     if (!strcmp (label, kDataName)) {

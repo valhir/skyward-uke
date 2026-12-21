@@ -50,25 +50,107 @@ def _load_validator():
     return mod
 
 
-def _find_esp_device(label: str) -> tuple[str, str | None]:
-    """Return (device_identifier, existing_mountpoint_or_None) for GPT label."""
+def _verify_esp_info(dev_id: str) -> dict:
+    """Verify via diskutil info -plist that dev_id is an EFI/FAT/MS-DOS volume."""
+    raw = subprocess.check_output(["diskutil", "info", "-plist", f"/dev/{dev_id}"])
+    info = plistlib.loads(raw)
+    content = str(info.get("Content") or "")
+    fs_type = str(info.get("FilesystemType") or "").lower()
+    fs_name = str(info.get("FilesystemName") or "").lower()
+    efi_contents = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"}
+    fat_contents = {"DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+    allowed_fs = {"msdos", "fat32", "fat16", "fat12", "vfat"}
+    if fs_type and fs_type not in allowed_fs:
+        raise RuntimeError(f"Refusing non-ESP/FAT filesystem {fs_type!r} on /dev/{dev_id}")
+    if not (
+        content in efi_contents
+        or content in fat_contents
+        or fs_type in allowed_fs
+        or "ms-dos" in fs_name
+        or ("fat" in fs_name and "exfat" not in fs_name)
+    ):
+        raise RuntimeError(
+            f"Refusing non-ESP partition /dev/{dev_id} (content={content!r}, fs_type={fs_type!r})"
+        )
+    return info
+
+
+def _find_esp_device(label: str, media_name: str = "Native ESP Media") -> tuple[str, str | None]:
+    """Return (device_identifier, existing_mountpoint_or_None) for Native ESP Media / macos_esp.
+
+    Exact matching only (never substring). Prefers exact MediaName match on the bounded
+    NativeUfs auxiliary block device, then falls back to exact VolumeName/PartitionName match.
+    """
     out = subprocess.check_output(["diskutil", "list", "-plist"])
     data = plistlib.loads(out)
+    label_low = label.lower()
+    media_matches: list[tuple[str, str | None]] = []
+    label_matches: list[tuple[str, str | None]] = []
+
+    def visit(entry: dict) -> None:
+        dev_id = entry.get("DeviceIdentifier")
+        parts = entry.get("Partitions") or []
+        if dev_id:
+            mp = entry.get("MountPoint") or None
+            if media_name and entry.get("MediaName") == media_name:
+                if not parts:
+                    media_matches.append((dev_id, mp))
+                else:
+                    # Prefer a FAT/EFI child slice when the bounded disk carries a partition table.
+                    fat_children = [
+                        (p["DeviceIdentifier"], p.get("MountPoint") or None)
+                        for p in parts
+                        if p.get("DeviceIdentifier")
+                        and str(p.get("Content") or "") in {
+                            "EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+                            "DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12",
+                        }
+                    ]
+                    if fat_children:
+                        media_matches.extend(fat_children)
+                    else:
+                        media_matches.append((dev_id, mp))
+            vol = entry.get("VolumeName")
+            pname = entry.get("PartitionName")
+            if (isinstance(vol, str) and vol.lower() == label_low) or (
+                isinstance(pname, str) and pname.lower() == label_low
+            ):
+                label_matches.append((dev_id, mp))
+        for part in parts:
+            visit(part)
+
     for disk in data.get("AllDisksAndPartitions", []):
-        for part in disk.get("Partitions", []):
-            if part.get("VolumeName") == label or part.get("PartitionName") == label:
-                return part["DeviceIdentifier"], part.get("MountPoint") or None
-    raise RuntimeError(f"ESP partition {label!r} not found (pass --file for offline editing)")
+        visit(disk)
+
+    if len(media_matches) > 1:
+        raise RuntimeError(f"Ambiguous ESP media {media_name!r}: {[m[0] for m in media_matches]}")
+    if len(media_matches) == 1:
+        dev_id, mp = media_matches[0]
+        info = _verify_esp_info(dev_id)
+        return dev_id, mp or info.get("MountPoint") or None
+    if len(label_matches) > 1:
+        raise RuntimeError(f"Ambiguous ESP label {label!r}: {[m[0] for m in label_matches]}")
+    if len(label_matches) == 1:
+        dev_id, mp = label_matches[0]
+        info = _verify_esp_info(dev_id)
+        return dev_id, mp or info.get("MountPoint") or None
+    raise RuntimeError(
+        f"ESP partition {media_name!r} / {label!r} not found (pass --file for offline editing)"
+    )
 
 
 @contextmanager
-def open_config_path(explicit_file: Path | None, esp_label: str) -> Iterator[Path]:
+def open_config_path(
+    explicit_file: Path | None,
+    esp_label: str,
+    esp_media: str = "Native ESP Media",
+) -> Iterator[Path]:
     if explicit_file is not None:
         yield explicit_file.expanduser()
         return
     if sys.platform != "darwin":
         raise RuntimeError("ESP auto-mount requires macOS (pass --file <path> on other platforms)")
-    dev_id, existing_mp = _find_esp_device(esp_label)
+    dev_id, existing_mp = _find_esp_device(esp_label, media_name=esp_media)
     if existing_mp:
         yield Path(existing_mp) / REL_CONFIG_PATH
         return
@@ -203,7 +285,7 @@ def _format_value(val) -> str:
 
 
 def cmd_get(args: argparse.Namespace) -> int:
-    with open_config_path(args.file, args.esp_label) as cfg_path:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
         data = plistlib.loads(cfg_path.read_bytes())
         val = _get_nested(data, args.key)
         print(_format_value(val))
@@ -211,7 +293,7 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 
 def cmd_set(args: argparse.Namespace) -> int:
-    with open_config_path(args.file, args.esp_label) as cfg_path:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
         data = plistlib.loads(cfg_path.read_bytes())
         _set_nested(data, args.key, args.value, args.type)
         commit_config(cfg_path, data)
@@ -220,7 +302,7 @@ def cmd_set(args: argparse.Namespace) -> int:
 
 
 def cmd_profile(args: argparse.Namespace) -> int:
-    with open_config_path(args.file, args.esp_label) as cfg_path:
+    with open_config_path(args.file, args.esp_label, args.esp_media) as cfg_path:
         data = plistlib.loads(cfg_path.read_bytes())
         misc = data.setdefault("Misc", {})
         boot = misc.setdefault("Boot", {})
@@ -252,6 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="muyu-config", description=__doc__)
     parser.add_argument("--file", type=Path, default=None, help="edit explicit config.plist path instead of mounting ESP")
     parser.add_argument("--esp-label", default="macos_esp", help="GPT partition label for ESP (default: macos_esp)")
+    parser.add_argument("--esp-media", default="Native ESP Media", help="IOBlockStorageDevice MediaName for ESP (default: Native ESP Media)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_get = sub.add_parser("get", help="read a dotted key from config.plist")

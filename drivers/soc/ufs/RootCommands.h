@@ -102,42 +102,24 @@ static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
 static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
 static bool gZeroCopy = true;
 
-// UniXNU-piano: dataSynced (native-ufs-direct's reads, hostReadPrd only): the PRDT names physical pages the caller cleans before and
-// invalidates after the command itself (they have no single kernel address), so the data's cache maintenance here is skipped.
-struct PartitionRange {
-  uint64_t first, last;
-  bool fits (uint64_t blocks) const {
-    return first && blocks && blocks <= last - first + 1;
-  }
-  bool contains (uint64_t lba, uint32_t blocks) const {
-    return first && blocks && lba >= first && lba <= last && blocks - 1 <= last - lba;
-  }
-};
-
 // Published only after the complete LUN 0 GPT and root manifest have been validated.
 static PartitionRange gAllowedData;
 static uint64_t gStoreRegionFirst, gStoreRegionBlocks;
 static PartitionRange gAllowedLog;
+static PartitionRange gAllowedEsp;
+static bool gEspWriteEnabled = false;
 static unsigned storeMode ();
 #if NATIVE_UFS_DATA_WRITES
 static uint64_t gLogRegionFirst, gLogRegionBlocks;
 static bool hostWriteRangeAllowed (uint64_t lba, uint32_t blocks)
 {
-  if (storeMode () == 2 && gAllowedData.contains (lba, blocks) && gStoreRegionBlocks &&
-      lba >= gStoreRegionFirst && lba - gStoreRegionFirst < gStoreRegionBlocks &&
-      blocks <= gStoreRegionBlocks - (lba - gStoreRegionFirst)) return true;
-  if (gAllowedLog.contains (lba, blocks) && gLogRegionBlocks &&
-      gLogRegionBlocks <= NVRAM_LAYOUT_DBGC_LBA_COUNT &&
-      gLogRegionFirst >= gAllowedLog.first &&
-      gLogRegionFirst - gAllowedLog.first >= NVRAM_LAYOUT_DBGC_LBA_START &&
-      gLogRegionFirst - gAllowedLog.first <= NVRAM_LAYOUT_DBGC_LBA_END - gLogRegionBlocks &&
-      lba >= gLogRegionFirst && lba - gLogRegionFirst < gLogRegionBlocks &&
-      blocks <= gLogRegionBlocks - (lba - gLogRegionFirst)) return true;
-  if (gAllowedLog.fits (NVRAM_LAYOUT_GUARD_LBA_END) && lba >= gAllowedLog.first &&
-      nvram_layout_is_guard_write (lba - gAllowedLog.first, blocks)) return true;
-  // trial_boot (LBAs 2..3) and reserved tail (LBAs 1028..2047) remain write-denied here
-  // until native_ufs_trial_write() is explicitly wired up (single-LBA FUA only).
-  return false;
+  const UfsWritePolicy policy = {
+    storeMode (),
+    gAllowedData, gStoreRegionFirst, gStoreRegionBlocks,
+    gAllowedLog, gLogRegionFirst, gLogRegionBlocks,
+    gAllowedEsp, gEspWriteEnabled,
+  };
+  return ufsWriteRangeAllowed (policy, lba, blocks);
 }
 #endif
 // The first window block UNMAP may touch (the store's page area; native_ufs_store_unmap_open), 0 while unmap is off.
@@ -169,6 +151,8 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
                            (uint32_t (cdb[4]) << 8) | cdb[5];
       const uint32_t blocks = (uint32_t (cdb[7]) << 8) | cdb[8];
       if (cdb[0] != 0x2a || dataBytes != blocks * 4096U || !hostWriteRangeAllowed (lba, blocks))
+        return kIOReturnNotWritable;
+      if (ufsWriteRequiresFua (gAllowedLog, lba, blocks) && !(cdb[1] & 0x08))
         return kIOReturnNotWritable;
     }
 #else
@@ -816,7 +800,8 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   return kIOReturnNotWritable;
 #else
   if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
-      !(gAllowedData.contains (lba, blocks) || gAllowedLog.contains (lba, blocks))) {
+      !(gAllowedData.contains (lba, blocks) || gAllowedLog.contains (lba, blocks) ||
+        (gEspWriteEnabled && gAllowedEsp.contains (lba, blocks)))) {
     return kIOReturnBadArgument;
   }
   bool pooled;
