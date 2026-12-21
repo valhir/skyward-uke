@@ -60,7 +60,11 @@ struct HardwareTransferPort {
   uint32_t doorbell () { return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
-    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    if (gCoherentDma) {
+      ufsDmaRmb ();
+    } else if (!gListUncached) {
+      cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    }
 #if defined(__aarch64__)
     else __asm__ volatile ("dmb oshld" ::: "memory");
 #endif
@@ -167,13 +171,20 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     return kIOReturnBadArgument;
   if (!timeoutUs || dataBytes > (prds ? kXferMax : kDataMax) || (dataBytes & 3) ||
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
-  if (gHost.poisoned || hostAsyncPoisoned ()) return kIOReturnNotReady;
+  if (!hostRecoverOwner () && (gHost.poisoned || hostAsyncPoisoned ())) return kIOReturnNotReady;
+  if (!hostRecoverOwner () && hostAsyncRecovering ()) return kIOReturnNotReady;
   if (read32 (gHost.hc, 0x58) & slot.bit) {
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("slot doorbell already set before prepare") || hostAsyncRecovering ()) return kIOReturnNotReady;
+    }
     gHost.poisoned = true;
     gHost.ready = false;
     return recordTransport (kIOReturnBusy, *ocs);
   }
-  if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+  if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) {
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("fatal status before prepare") || hostAsyncRecovering ()) return kIOReturnNotReady;
+    }
     gHost.poisoned = true;
     gHost.ready = false;
     return recordTransport (kIOReturnIOError, *ocs);
@@ -217,13 +228,17 @@ static IOReturn hostPrepareTransfer (const UfsSlot &slot, uint32_t direction, ui
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  cacheCivac (slot.utrd, 32);
-  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-  if (dataBytes && !dataSynced) {
-    const uint64_t cleanStart = hostPerfNow ();
-    if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
-    else cacheCivac (prds ? buffer : slot.data, dataBytes);
-    hostPerfSpan (kUfsPerfClean, cleanStart, dataBytes);
+  if (gCoherentDma) {
+    ufsDmaWmb ();
+  } else {
+    cacheCivac (slot.utrd, 32);
+    cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+    if (dataBytes && !dataSynced) {
+      const uint64_t cleanStart = hostPerfNow ();
+      if (direction == 1) cacheClean (prds ? buffer : slot.data, dataBytes);
+      else cacheCivac (prds ? buffer : slot.data, dataBytes);
+      hostPerfSpan (kUfsPerfClean, cleanStart, dataBytes);
+    }
   }
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
   return kIOReturnSuccess;
@@ -271,16 +286,22 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
   *ocs = ocsVal;
   if (isLive) {
     if (live) *live = true;
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (!hostRecoverEnabled () || hostRecoverOwner ()) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     const IOReturn err = asyncStatus == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError;
     return recordTransport (err, *ocs);
   }
-  cacheInvalidate (slot.ucd, kPrdtOffset);
-  if (direction == 2 && dataBytes && !dataSynced) {
-    const uint64_t invalidateStart = hostPerfNow ();
-    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
-    hostPerfSpan (kUfsPerfInval, invalidateStart, dataBytes);
+  if (gCoherentDma) {
+    ufsDmaRmb ();
+  } else {
+    cacheInvalidate (slot.ucd, kPrdtOffset);
+    if (direction == 2 && dataBytes && !dataSynced) {
+      const uint64_t invalidateStart = hostPerfNow ();
+      cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+      hostPerfSpan (kUfsPerfInval, invalidateStart, dataBytes);
+    }
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport ((asyncStatus == kUfsAsyncOk && *ocs == 0) ? kIOReturnSuccess : kIOReturnIOError, *ocs);
@@ -294,7 +315,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t direction, uint32_t dat
   HardwareTransferPort port = { slot, deadline };
   UfsTransferPoll state;
   const uint64_t deviceStart = hostPerfNow ();
-  UfsTransferEnd end = pollUfsTransfer (port, state);
+  UfsTransferEnd end = pollUfsTransfer (port, state, hostFatalStatusMask ());
   hostPerfSpan (kUfsPerfDevice, deviceStart, dataBytes);
   if (end == UfsTransferEnd::Completed) __atomic_and_fetch (&gPolledOutstanding, ~slot.bit, __ATOMIC_RELEASE);
   gRootDiagnostic.polls = state.polls;
@@ -332,15 +353,28 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
 
 static bool hostClearUcd (const UfsSlot &slot)
 {
-  if (gHost.poisoned || hostAsyncPoisoned ()) return false;
+  if (!hostRecoverOwner () && (gHost.poisoned || hostAsyncPoisoned ())) return false;
+  if (!hostRecoverOwner () && hostAsyncRecovering ()) return false;
   // Check before touching the command/response area, not just before ringing.
   if (read32 (gHost.hc, 0x58) & slot.bit) {
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("slot doorbell already set before clear")) {
+        return !hostAsyncRecovering () && !gHost.poisoned && !hostAsyncPoisoned ();
+      }
+      if (hostAsyncRecovering ()) return false;
+    }
     gHost.poisoned = true;
     gHost.ready = false;
     recordTransport (kIOReturnBusy, 15);
     return false;
   }
-  if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
+  if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) {
+    if (hostRecoverEnabled () && !hostRecoverOwner ()) {
+      if (hostRecoverFault ("fatal status before clear")) {
+        return !hostAsyncRecovering () && !gHost.poisoned && !hostAsyncPoisoned ();
+      }
+      if (hostAsyncRecovering ()) return false;
+    }
     gHost.poisoned = true;
     gHost.ready = false;
     recordTransport (kIOReturnIOError, 15);
@@ -351,6 +385,19 @@ static bool hostClearUcd (const UfsSlot &slot)
     words[index] = 0;
   }
   return true;
+}
+
+static void hostPrepareRequeue (unsigned index)
+{
+  const UfsSlot &slot = gSlotGeom[index];
+  reinterpret_cast<volatile uint32_t *> (slot.utrd)[2] = 0x0fU;
+  memset (slot.ucd + kRspOffset, 0, kPrdtOffset - kRspOffset);
+  if (gCoherentDma) {
+    ufsDmaWmb ();
+  } else {
+    if (!gListUncached) cacheCivac (slot.utrd, 32);
+    cacheCivac (slot.ucd + kRspOffset, kPrdtOffset - kRspOffset);
+  }
 }
 
 static IOReturn hostProtocolError (uint32_t reason)

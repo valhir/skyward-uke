@@ -67,6 +67,8 @@ static constexpr uint32_t kTxLane0Fsm = 0x00410000U, kTxHibern8 = 1;
 // ---- Auto-hibernate timer -----------------------------------------------------------------------------------------
 // AHIT for MS milliseconds without a command: the finest scale that holds it (1 ms steps up to 1023 ms, 10 ms up to 10230, 100 ms
 // up to 102300), rounded up so the link never sleeps earlier than asked. 0 (refused) outside [kAhitMinMs, kAhitMaxMs].
+// Linux drivers/ufs/core/ufshcd.c: default auto-hibernate idle timer 150 ms (AHIT = 0xc96).
+static constexpr uint32_t kAhitDefaultMs = 150;
 static constexpr uint32_t kAhitMinMs = 10, kAhitMaxMs = 100000;
 static constexpr uint32_t ufsAhitEncode (uint32_t ms)
 {
@@ -85,33 +87,38 @@ static constexpr uint64_t ufsAhitMicros (uint32_t ahit)
 static_assert (ufsAhitEncode (9) == 0 && ufsAhitEncode (10) == 0xc0a && ufsAhitEncode (1023) == 0xfff, "1 ms scale");
 static_assert (ufsAhitEncode (1024) == 0x1067 && ufsAhitEncode (10230) == 0x13ff, "10 ms scale, rounded up");
 static_assert (ufsAhitEncode (10231) == 0x1467 && ufsAhitEncode (100000) == 0x17e8 && ufsAhitEncode (100001) == 0, "100 ms scale");
+static_assert (ufsAhitEncode (kAhitDefaultMs) == 0xc96U, "Linux ufshcd.c 150 ms default");
 static_assert (ufsAhitMicros (ufsAhitEncode (150)) == 150000 && ufsAhitMicros (ufsAhitEncode (1500)) == 1500000, "round trip");
 
-// At the end of the bring-up: the runtime timer (native-ufs-ahit=MS, 0 none). The controller must have auto-hibernate and take the
-// value back; anything else leaves AHIT 0 and says why.
-static void hostAutoHibernateStart (uint32_t ms)
+// At the end of the bring-up: enable a runtime Auto-Hibern8 timer (explicit native-ufs-ahit=MS or gated
+// native-ufs-ah8=1 -> kAhitDefaultMs 150 ms). The controller must have auto-hibernate and take the value
+// back; anything else leaves AHIT 0 and says why. When monitorErrors is true, enables UHES/UHXS error monitoring.
+static void hostAutoHibernateStart (uint32_t ms, bool monitorErrors = false)
 {
   if (!ms) return;
   const uint32_t cap = read32 (gHost.hc, 0x00), ahit = ufsAhitEncode (ms);
   if (!(cap & (1U << 23))) {
-    hostPowerLog ("auto-hibernate: native-ufs-ahit=%u refused: the controller has no auto-hibernate (CAP %08x bit 23 clear); AHIT stays 0",
+    hostPowerLog ("auto-hibernate: %u ms refused: the controller has no auto-hibernate (CAP %08x bit 23 clear); AHIT stays 0",
                   ms, cap);
     return;
   }
   if (!ahit) {
-    hostPowerLog ("auto-hibernate: native-ufs-ahit=%u refused: outside %u..%u ms; AHIT stays 0", ms, kAhitMinMs, kAhitMaxMs);
+    hostPowerLog ("auto-hibernate: %u ms refused: outside %u..%u ms; AHIT stays 0", ms, kAhitMinMs, kAhitMaxMs);
     return;
   }
+  if (monitorErrors) hostWrite (0x20, kUfsHibern8Status); // Clear stale UHES/UHXS before enabling AH8 error monitoring.
   hostWrite (0x18, ahit);
   const uint32_t back = read32 (gHost.hc, 0x18);
   if (back != ahit) {
     hostWrite (0x18, 0);
-    hostPowerLog ("auto-hibernate: native-ufs-ahit=%u refused: AHIT %08x read back %08x; AHIT 0 again", ms, ahit, back);
+    hostPowerLog ("auto-hibernate: %u ms refused: AHIT %08x read back %08x; AHIT 0 again", ms, ahit, back);
     return;
   }
   gPower.ahitRuntime = ahit;
-  hostPowerLog ("auto-hibernate: on (native-ufs-ahit=%u): AHIT %08x, the controller takes the link into Hibern8 after %llu ms "
-                "without a command and back at the next one", ms, ahit, (unsigned long long) (ufsAhitMicros (ahit) / 1000));
+  if (monitorErrors) hostAutoHibern8Notify (true);
+  hostPowerLog ("auto-hibernate: on (%u ms, uh8-err=%u): AHIT %08x, the controller takes the link into Hibern8 after %llu ms "
+                "without a command and back at the next one", ms, monitorErrors ? 1U : 0U, ahit,
+                (unsigned long long) (ufsAhitMicros (ahit) / 1000));
 }
 
 // ---- The queue hold -----------------------------------------------------------------------------------------------
@@ -147,27 +154,30 @@ static bool hostTxState (uint32_t *tx, const char **why)
   return true;
 }
 
-// The link back for the queue (one attempt, under gHost.lock): Hibern8 exit when lane 0 reads HIBERN8, lane 0 out of it, and a NOP
-// OUT through slot 0 (the transport end to end: the device answers).
+// The link back for the queue: UIC state/exit commands run under gHost.lock, then the lock is released
+// before NOP OUT so a fault inside hostNop() can enter hostRecoverRun() without self-deadlocking on gHost.lock.
 static bool hostLinkUp (const char **step, const char **why)
 {
   uint32_t tx = 0;
   gPower.txBefore = gPower.txAfter = 0xffffffff;
+  IOLockLock (gHost.lock);
   *step = "link state";
-  if (!hostTxState (&tx, why)) return false;
+  if (!hostTxState (&tx, why)) { IOLockUnlock (gHost.lock); return false; }
   gPower.txBefore = tx;
   if (tx == kTxHibern8) {
     *step = "Hibern8 exit";
-    if (!hostLinkCommand (0x18, 0, why)) return false;
+    if (!hostLinkCommand (0x18, 0, why)) { IOLockUnlock (gHost.lock); return false; }
     *step = "link state after the exit";
-    if (!hostTxState (&tx, why)) return false;
+    if (!hostTxState (&tx, why)) { IOLockUnlock (gHost.lock); return false; }
     gPower.txAfter = tx;
-    if (tx == kTxHibern8) { *why = "TX lane 0 still in HIBERN8"; return false; }
+    if (tx == kTxHibern8) { *why = "TX lane 0 still in HIBERN8"; IOLockUnlock (gHost.lock); return false; }
   }
   gPower.txAfter = tx;
+  IOLockUnlock (gHost.lock);
   *step = "NOP OUT";
   if (hostNop () != kIOReturnSuccess) {
-    *why = (gHost.poisoned || hostAsyncPoisoned ()) ? "no answer (the transport is quarantined)" : "rejected";
+    *why = hostAsyncRecovering () ? "no answer (recovery in progress)" :
+           (gHost.poisoned || hostAsyncPoisoned ()) ? "no answer (the transport is quarantined)" : "rejected";
     return false;
   }
   return true;
@@ -177,22 +187,49 @@ static bool hostLinkUp (const char **step, const char **why)
 // controller may still own its buffers) ends them at once. Then the running AHIT again. false: the link is not back.
 static bool hostLinkRestore (unsigned number, const char *what)
 {
+  auto restoreAhit = [&] () {
+    if (!gPower.ahitSaved) return;
+    if (hostAh8MonitorEnabled ()) hostWrite (0x20, kUfsHibern8Status);
+    hostWrite (0x18, gPower.ahitSaved);
+    const uint32_t back = read32 (gHost.hc, 0x18);
+    if (back != gPower.ahitSaved) {
+      hostWrite (0x18, 0);
+      hostAutoHibern8Notify (false);
+      hostPowerLog ("%s %u: AHIT %08x did not read back (%08x): auto-hibernate stays off", what, number, gPower.ahitSaved, back);
+    } else if (hostAh8MonitorEnabled ()) {
+      hostAutoHibern8Notify (true);
+    }
+  };
+  if (hostRecoverEnabled ()) {
+    struct LinkPort {
+      unsigned number;
+      const char *what;
+      bool linkUp () {
+        const char *step = "", *why = "";
+        const uint64_t t0 = mach_absolute_time ();
+        const bool up = hostLinkUp (&step, &why);
+        if (up) { gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0); return true; }
+        gPower.lastStep = step;
+        gPower.lastWhy = why;
+        hostPowerLog ("%s %u: link exit FAILED at %s: %s (IS %08x HCS %08x, TX lane 0 %x -> %x); invoking host reset",
+                      what, number, step, why, read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), gPower.txBefore, gPower.txAfter);
+        return false;
+      }
+      bool recover () { return hostRecoverFault ("Hibern8 exit failed"); }
+    } port { number, what };
+    if (!ufs_reset::linkRestore (port)) return false;
+    restoreAhit ();
+    return true;
+  }
   for (unsigned attempt = 0; attempt < kResumeAttempts; ++attempt) {
     if (kResumeBackoffMs[attempt]) IOSleep (kResumeBackoffMs[attempt]);
     const char *step = "", *why = "";
     const uint64_t t0 = mach_absolute_time ();
-    IOLockLock (gHost.lock);
     const bool up = hostLinkUp (&step, &why);
-    IOLockUnlock (gHost.lock);
     if (up) {
       gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0);
       gPower.retries += attempt;
-      if (gPower.ahitSaved) {
-        hostWrite (0x18, gPower.ahitSaved);
-        if (read32 (gHost.hc, 0x18) != gPower.ahitSaved)
-          hostPowerLog ("%s %u: AHIT %08x did not read back (%08x): auto-hibernate stays off", what, number, gPower.ahitSaved,
-                        read32 (gHost.hc, 0x18));
-      }
+      restoreAhit ();
       return true;
     }
     gPower.lastStep = step;
@@ -251,7 +288,7 @@ static bool hostSuspend (void)
   gPower.drainUs = drained * 1000ULL;
   if (read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78)) { why = "a doorbell is set with the queue drained"; goto release; }
   kind = UfsAbort::Link;
-  if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) { why = "the controller reports a fatal error"; goto release; }
+  if (read32 (gHost.hc, 0x20) & hostFatalStatusMask ()) { why = "the controller reports a fatal error"; goto release; }
   // Flush the device write cache before entering Hibern8 when a writable store is open.
   if (storeMode () == 2 && gStoreRegionBlocks) {
     const uint64_t s0 = mach_absolute_time ();
@@ -269,6 +306,7 @@ static bool hostSuspend (void)
   if (gPower.ahitSaved) {
     hostWrite (0x18, 0);
     if (read32 (gHost.hc, 0x18)) { why = "AHIT did not read back 0"; IOLockUnlock (gHost.lock); goto restoreAhit; }
+    hostAutoHibern8Notify (false);
   }
   step = "link state";
   // A DME_GET that fails changes nothing on the link: AHIT back, the queue released.
@@ -320,7 +358,16 @@ relink:
   }
   goto release;
 restoreAhit:
-  if (gPower.ahitSaved) hostWrite (0x18, gPower.ahitSaved);
+  if (gPower.ahitSaved) {
+    if (hostAh8MonitorEnabled ()) hostWrite (0x20, kUfsHibern8Status);
+    hostWrite (0x18, gPower.ahitSaved);
+    if (read32 (gHost.hc, 0x18) == gPower.ahitSaved) {
+      if (hostAh8MonitorEnabled ()) hostAutoHibern8Notify (true);
+    } else {
+      hostWrite (0x18, 0);
+      hostAutoHibern8Notify (false);
+    }
+  }
 release:
   hostCpuQosResume ();
   hostHoldSet (false);
