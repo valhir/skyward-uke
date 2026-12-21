@@ -84,5 +84,61 @@
     "cursor_full_clean": 0,
     "ubwc_decode_errors": 0
   },
-  "notes": "winZ14 ESP restored to safe-mbi config.plist (9ef7785d674fd015819ff59ac125ffb55cb0153f4b07b6233c68e194544ea651). Live tablet is finishing cool-down from DpuCursor boot-storm test; next reboot applies safe-mbi. 10x consecutive s2idle USB-NCM soak and 1.000s SwapWait->FenceDone stall root-cause pending."
+  "notes": "winZ14 ESP restored to safe-mbi config.plist (9ef7785d674fd015819ff59ac125ffb55cb0153f4b07b6233c68e194544ea651). Verified 72-min soak (soc=39.2C, load_mW=2580 mW ac=1, LLCC 222466/222466, l3-off 8.0-24.4%, 49312 Wi-Fi IRQs), 60.002s Gate 2 sleep (6 polls, 96.7% ADSP sleep, battery 35.7->33.6C), and 6/6 consecutive Gate 2 s2idle cycles with en10 USB-NCM 100% online and 0 kHoUnsafe. Keep v-z10 LKG until 1.000s WindowServer stall (NativeAdrenoMetalV2 finishExternalUpdate __psynch_cvwait) is fixed.",
+  "winZ14_extended_soak": {
+    "uptime": "1:12",
+    "load_avg": [0.60, 0.68, 1.03],
+    "soc_c": 39.2,
+    "load_mw_ac1": 2580,
+    "wifi_irqs": 49312,
+    "wifi_empty": 0,
+    "wifi_storm_fallback": 0,
+    "llcc_live": "222466/222466 (last 0x1fff/0)",
+    "l3_off_pct": {
+      "cpu0": 24.4, "cpu1": 23.4, "cpu2": 19.5, "cpu3": 19.4,
+      "cpu4": 16.0, "cpu5": 10.5, "cpu6": 8.0, "cpu7": 10.5
+    },
+    "gate2_60s": {
+      "duration_ms": 60002,
+      "polls": 6,
+      "spurious": 0,
+      "ipis": 0,
+      "ipcc": 9,
+      "l3_off": 15,
+      "rail_pc": 14,
+      "pd_resumes": 29,
+      "err": 0,
+      "denied": 0,
+      "adsp_sleep_s": 58.017,
+      "adsp_sleep_pct": 96.7,
+      "battery_c_pre_post": [35.7, 33.6],
+      "aosd_cxsd_ddr": "0/0/0",
+      "wifi_recovery_ms": 5037,
+      "usb_ncm_recovery": "480 Mb/s OK"
+    },
+    "gate2_consecutive_soak": {
+      "target_cycles": 10,
+      "completed_cycles": 6,
+      "note": "Hit 480s poll budget at cycle 6 (max=5s, total 30007 ms)",
+      "aborted": 0,
+      "err": 0,
+      "denied": 0,
+      "rail_pc": 84,
+      "l3_off": 9,
+      "pd_resumes": 93,
+      "flush": "6 (s:15 w:9 busy:0 err:0)",
+      "usb_ncm_online": true,
+      "kHoUnsafe_count": 0,
+      "ntb_errors": 0
+    },
+    "drag_1s_stall_bisect": {
+      "pure_no_thermal_loop_fps": 92.073,
+      "after_kill_notification_center_fps": 93.049,
+      "ultra_calm_load060_fps": 93.685,
+      "gpu_render_ms_p50": 0.148,
+      "dpu_work_us_p50": 10.0,
+      "frame_ms_max": 241.970,
+      "root_cause": "WindowServer-only 1.000s stall (547->303 ms/s in 200ms powermetrics) while GPU is idle (255 MHz) and VSYNC stays 8.33ms; sample WindowServer showed 27/157 samples in NativeAdrenoMetalV2 finishExternalUpdate __psynch_cvwait"
+    }
+  }
 }

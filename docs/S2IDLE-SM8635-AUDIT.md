@@ -51,3 +51,17 @@ After booting a build with `muyu-devproxy=1` (read-only audit only, keeping `sle
 2. `mmio_read` `0x0f150008`, `0x0f15f008`, `0x0f161008`, `0x0f163008`, `0x0f164008` (`TLMM INTR_CFG` for GPIOs 80/95/97/99/100) — check `WAKEUP_PRESENT` (bit 6), `WAKEUP_ENABLE` (bit 7), `TARGET` (bits 10:8).
 3. `mmio_read` `0x0c300000` (`aoss-qmp`) and `0x00406000` (`ipcc`) — verify readable non-`0xffffffff` values.
 4. Security self-test: confirm `mmio_write` to `0x0c300000`, `0x17a20000`, `0x0f161000` returns `status=9` (`read-only`), and `mmio_read` to `0x80000000` / `0x81d00000` returns `status=7` (`dram-excluded`).
+
+## 4. `winZ13`/`winZ14` `s2idle` Gates & `aosd/cxsd/ddr=0/0/0` Blocker Analysis (vs `erhai-full`)
+
+Live verification on `winZ13`/`winZ14` (`state=3, pd=1, max=15, wdt=1`, zero resets, zero errors):
+- **Gate 1 (`rpmh_flush=1, pdc=0, disp_rsc=0`)**: `15001 ms`, `l3-off=150, rail-pc=14, pd_resumes=164`, `flush 1 (s:15 w:9 busy:0 err:0)`, `aosd/cxsd/ddr=0/0/0`.
+- **Gate 2 (`rpmh_flush=1, pdc=1, disp_rsc=0`)**: `15001 ms`, **`2 polls`**, `l3-off=5, rail-pc=14, pd_resumes=19`, `pdc v0x30200 (v3.2+, spi hall:0 spmi:1)` (GPIO 97 refused), `adsp` slept `14.354 s`, `aosd/cxsd/ddr=0/0/0`.
+
+Why `aosd/cxsd/ddr` stay `0/0/0` (compared against `~/muyu-ref/erhai-full/` v0.8.0 breakthrough, 0 GPL copied):
+1. **Stale boot-chain `ACTIVE` TCS & unused HLOS BCMs (primary blocker)**: Our `sleep-tcs` dump only withdrew 7 BCMs (`MC0/SH0/SH1/SN0/CN0/QUP0/QUP1`) plus 8 ARCs (`cx/mx/ebi/gfx/mss/nsp/nsp2/xo`). We are missing `erhai`'s `arm64-withdraw-boot-chain-and-unused-HLOS-BCMs-in-the-sleep-.patch` (seeding unused HLOS BCMs such as `ACV/CE0/CN1/CO0/LP0/MM0/MM1/QUP2/SN2/SN3/SN4/UBW0` to `0` asleep and reading boot-chain `ACTIVE` TCS words once at init).
+2. **`xo.lvl` wake vote**: Missing `erhai` `bfbe2088` (`xo.lvl` `wake_val=3, sleep_val=0`).
+3. **`PCIe0` (`SN4` / Wi-Fi) L2 suspend**: Missing `erhai` `46a19dd` (`PME_Turn_Off`/L2, `PERST#`, clocks, NoC sequence).
+4. **SoCCP / USB-C D3 & PMIC RTC WDT**: `erhai` required SoCCP parked in D3 (releasing `aggre2->EBI1`) and PMIC RTC alarm feeding Gunyah WDT (10 s) so CX collapse does not bite. Verify SM8635 equivalent (`ac=1` / USB-C / DWC3) before enabling full CX withdrawal.
+5. **`DISP_RSC` (`0x0af20000`)**: `erhai` uses read-only dump only (`tcs-offset=0x520`, `tcs-stride=0x150`); SM8635 `muyu-stock-abl.dtb` specifies `tcs-offset=0x1c00` without explicit `tcs-stride`. Keep `piano-sleep-disp-rsc=0` until stride is read back safely on SM8635.
+6. **`mmcx.lvl`**: Intentionally preserved (keeps UEFI DPU/DSI/DISPCC state intact); `lcx.lvl`/`lmx.lvl` follow ADSP proxy handover.
