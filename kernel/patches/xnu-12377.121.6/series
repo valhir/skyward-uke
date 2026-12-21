@@ -163,3 +163,6 @@ local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch
 local/vm-scale-compressor-free-reserved-limit-4k-parity.patch
 local/persona-serve-pidinfo-by-audit-token.patch
 local/macos-swapin-io-priority.patch
+local/arm64-el0-timebase-fasttrap.patch
+local/kperf-timebase-scale-no-division.patch
+local/xnuconfig-timebase-trap-count.patch
