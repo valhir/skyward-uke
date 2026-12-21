@@ -174,7 +174,7 @@ void readArgs()
     if (gArgs.smmu > 2) gArgs.smmu = 2;
   }
   char ncmBuf[16] = {};
-  const bool hasNcm = PE_parse_boot_argn("piano-usb-ncm", ncmBuf, sizeof ncmBuf);
+  const bool hasNcm = PE_parse_boot_arg_str("piano-usb-ncm", ncmBuf, sizeof ncmBuf);
   uint32_t legacyNet = 0;
   const bool hasLegacyNet = PE_parse_boot_argn("piano-usb-net", &legacyNet, sizeof legacyNet);
   gArgs.ncmMode = ncmlab::parseNcmMode(hasNcm ? ncmBuf : nullptr, hasLegacyNet, legacyNet);

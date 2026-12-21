@@ -67,7 +67,7 @@ struct sysctl_oid gNcmOid;
 pianousbhost::ncmlab::NcmMode readNcmModeArg()
 {
   char buf[16] = {};
-  const bool hasNcm = PE_parse_boot_argn("piano-usb-ncm", buf, sizeof buf);
+  const bool hasNcm = PE_parse_boot_arg_str("piano-usb-ncm", buf, sizeof buf);
   uint32_t legacy = 0;
   const bool hasLegacy = PE_parse_boot_argn("piano-usb-net", &legacy, sizeof legacy);
   return pianousbhost::ncmlab::parseNcmMode(hasNcm ? buf : nullptr, hasLegacy, legacy);
