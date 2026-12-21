@@ -153,7 +153,7 @@ struct Args {
   char l7Target[36];
   bool l7Probe;
   uint32_t l8, l8status, l8blocks, l8tracems;
-  uint32_t sleepOff, rejoin, dropTest, clientWaitMs, l2Sleep;
+  uint32_t sleepOff, rejoin, dropTest, clientWaitMs, l2Sleep, coherent, parkEvent;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, psTxExit, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, pollUs;
   uint32_t cal, fwlog, mlo, qmiStock, w53, w54, wmiInitExt, l6rxsel, rxHash, rxHashPdev, rxHashPostVdev;
@@ -356,6 +356,15 @@ void readArgs()
   // Default 0 preserves exact legacy teardown behavior. ELBI+0x04 PME_Turn_Off is verified on SM8635
   // (winZ16 MuyuDevProxy read-only dump; kPmeTurnOffVerifiedSm8635 == true) and fires only when l2-sleep=1.
   gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 0) == 1 ? 1u : 0u;
+  // piano-wifi-coherent=1: opt-in hardware-coherent DMA maintenance skip (mechanism: erhai-full commit eba9f391; clean-room).
+  // SM8635 PCIe0 + apps_smmu stage-1 bank already use WB-RWA/ISH attributes (WifiSmmuWindow.h:74). Default 0 preserves
+  // every legacy cleanToPoc() call unchanged; when 1 and piano-wifi-iova=1, redundant dc civac cleans are skipped and
+  // MAIR0 readback is verified.
+  gArgs.coherent = bootArg("piano-wifi-coherent", 0) == 1 ? 1u : 0u;
+  // piano-wifi-park-event=1: opt-in event-driven IOLockSleepDeadline for stopRadio()/parkRadio()/user-OFF ack waits
+  // (mechanism: erhai-full commit d98f342d; clean-room). Note: restartWait() already uses WifiParkGate + gParkLock (4767085).
+  // Default 0 preserves exact legacy IOSleep(10) ack loops.
+  gArgs.parkEvent = bootArg("piano-wifi-park-event", 0) == 1 ? 1u : 0u;
   gArgs.rejoin = bootArg("piano-wifi-rejoin", gArgs.level >= 8 ? 1 : 0);
   gArgs.dropTest = bootArg("piano-wifi-droptest", 0);
   if (gArgs.dropTest > 3600) gArgs.dropTest = 0;
@@ -1618,6 +1627,29 @@ void cleanToPoc(const void *start, size_t length)
   dsb();
 }
 
+bool useCoherentDma()
+{
+  return coherentDmaActive(gArgs.coherent != 0, gArgs.iova != 0);
+}
+
+void syncDmaForDevice(const void *start, size_t length)
+{
+  if (shouldCleanForDma(useCoherentDma())) {
+    cleanToPoc(start, length);
+    return;
+  }
+  dsb();
+}
+
+void syncDmaForCpu(const void *start, size_t length)
+{
+  if (shouldCleanForDma(useCoherentDma())) {
+    cleanToPoc(start, length);
+    return;
+  }
+  mhidetail::dmaRmb();
+}
+
 bool tryAllocDmaWindow(uint32_t mib)
 {
   const uint64_t bytes = uint64_t(mib) << 20;
@@ -1688,7 +1720,7 @@ bool tryAllocDmaWindow(uint32_t mib)
     return false;
   }
   bzero(cached, size_t(bytes));
-  cleanToPoc(cached, size_t(bytes));
+  syncDmaForDevice(cached, size_t(bytes));
   gDmaMap = nullptr;
   uint8_t *va = cached;
   gDmaBuffer = buffer;
@@ -1699,8 +1731,9 @@ bool tryAllocDmaWindow(uint32_t mib)
   // piano-wifi-iova=1: the chip's addresses are the 32-bit window's, which the SMMU translates to gDmaBlockPa[] (iovaWindow()
   // below, called once stream 0x1401 has its bank); otherwise they are physical, which only works while the stream bypasses.
   arenaInit(gArena, va, gArgs.iova ? uint64_t(kIovaWindowBase) : firstPa, uint32_t(bytes));
-  note("dma: %u MiB at %#llx (%u seg(s), %s, %u x 2 MiB blocks, cached %p), the endpoint's addresses are %s", mib,
+  note("dma: %u MiB at %#llx (%u seg(s), %s, %u x 2 MiB blocks, cached %p, coherent=%u), the endpoint's addresses are %s", mib,
        (unsigned long long)firstPa, segCount, contiguousAll ? "contiguous" : "multi-run", blockCount, va,
+       unsigned(useCoherentDma()),
        gArgs.iova ? "this window's 32-bit addresses (stream 0x1401 translates)" : "physical (stream 0x1401 bypasses)");
   return true;
 }
@@ -1776,7 +1809,7 @@ bool iovaWindow()
            kIovaMsiDoorbellBase, (unsigned long long)kGicdSetSpiNsrPage);
     }
   }
-  cleanToPoc(words, size_t(tableBytes));
+  syncDmaForDevice(words, size_t(tableBytes));
   auto dropTable = [&]() {
     table->complete();
     table->release();
@@ -1802,7 +1835,7 @@ bool iovaWindow()
         const uint64_t deadline = nowMs() + 100;
         failure = iova::apply(gIovaPlan, kStreamEndpoint, tablePa, [](uint32_t off) { return smmuRead(off); },
                               [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                              [deadline] { return nowMs() >= deadline; }, tableBytes);
+                              [deadline] { return nowMs() >= deadline; }, tableBytes, useCoherentDma());
         const uint32_t cb = gIovaPlan.cb;
         rbSctlr = smmuRead(cb + iova::kCbSctlr);
         rbCba2r = smmuRead(iova::cba2rOffset(gIovaPlan.bank));
@@ -1881,7 +1914,7 @@ void barWr(void *, uint32_t off, uint32_t value)
     ++gBadAccess;
     return;
   }
-  dsb();   // drain prior write-combined DMA ring/descriptor/payload stores before an MMIO doorbell
+  dsb();   // order prior DMA ring/descriptor/payload stores before an MMIO doorbell (WC or coherent)
   wr32(gBarVa + off, value);
   dsb();
 }
@@ -3618,7 +3651,7 @@ uint64_t wlfwMemoryRegion(void *, uint32_t type, uint32_t bytes, uint8_t **va)
     uint64_t bus = 0;
     uint8_t *p = arenaCarveTail(gArena, bytes, &bus);
     if (!p) return 0;
-    cleanToPoc(p, bytes);
+    syncDmaForDevice(p, bytes);
     gCalDb.va = p;
     gCalDb.bus = bus;
     gCalDb.bytes = bytes;
@@ -5379,6 +5412,40 @@ void parkWait(uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs)
   gParkGate.wait(ops, seenEpoch, hasDeadline, waitMs);
 }
 
+// Opt-in event-driven acknowledgement gate (piano-wifi-park-event=1, default 0) for
+// stopRadio(), parkRadio(), and piano_wifi_user_control(PIANO_WIFI_USER_OFF).
+// Shares gParkLock with gParkGate while keeping a separate generation counter so
+// ack wakes never collide with restartWait() lifecycle waits.
+WifiParkGate gParkAckGate;
+
+struct XnuParkAckOps {
+  void lock() { IOLockLock(gParkLock); }
+  void unlock() { IOLockUnlock(gParkLock); }
+  void wakeAll() { IOLockWakeup(gParkLock, &gParkAckGate, false); }
+  void sleepForever() { IOLockSleep(gParkLock, &gParkAckGate, THREAD_UNINT); }
+  void sleepMs(uint64_t ms) {
+    if (!ms) return;
+    const uint32_t clamped = ms > UINT32_MAX ? UINT32_MAX : uint32_t(ms);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(clamped, kMillisecondScale, &deadline);
+    IOLockSleepDeadline(gParkLock, &gParkAckGate, deadline, THREAD_UNINT);
+  }
+};
+
+void parkAckSignal()
+{
+  if (!gArgs.parkEvent || !gParkLock) return;
+  XnuParkAckOps ops;
+  gParkAckGate.signal(ops);
+}
+
+void parkAckWait(uint32_t seenEpoch, uint64_t waitMs)
+{
+  if (!gArgs.parkEvent || !gParkLock) return;
+  XnuParkAckOps ops;
+  gParkAckGate.wait(ops, seenEpoch, true, waitMs);
+}
+
 void profileClear();
 
 void unregisterIrqStatsSysctl();
@@ -5393,7 +5460,14 @@ void stopRadio(const char *why)
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
   parkSignal();
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
-  while (__atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) && nowMs() < deadline) IOSleep(10);
+  for (;;) {
+    const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
+    const bool done = !__atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE);
+    const ParkAckPlan plan = planParkAckWait(done, nowMs(), deadline);
+    if (plan.mode != ParkAckMode::WaitTimed) break;
+    if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, plan.waitMs);
+    else IOSleep(10);
+  }
   const bool ladderActive = __atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) != 0;
   note("%s: stopping the radio (the ladder's thread %s)", why, ladderActive ? "did not finish in 2.5 s" : "is done");
   if (ladderActive) {
@@ -5442,7 +5516,15 @@ void parkRadio()
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
   parkSignal();
   const uint64_t started = nowMs(), deadline = started + 3500;
-  while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && nowMs() < deadline) IOSleep(10);
+  for (;;) {
+    const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
+    const bool parkedOk = __atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep;
+    const bool wokeEarly = gArgs.parkEvent && (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= sleep);
+    const ParkAckPlan plan = planParkAckWait(parkedOk || wokeEarly, nowMs(), deadline);
+    if (plan.mode != ParkAckMode::WaitTimed) break;
+    if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, plan.waitMs);
+    else IOSleep(10);
+  }
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
     IOLog("PianoWifi: power: the radio is parked for system sleep %u (%llu ms after the sleep's stop)\n", sleep,
           (unsigned long long)(nowMs() - started));
@@ -5889,12 +5971,16 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
        (w & WifiUserControl::kCycle) ? 1u : 0u);
   if (operation == PIANO_WIFI_USER_OFF) {
     const uint64_t deadline = nowMs() + 4000;
-    while (!gUserControl.radioOffConfirmed(w)) {
-      if (nowMs() >= deadline) {
+    for (;;) {
+      const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
+      const ParkAckPlan plan = planParkAckWait(gUserControl.radioOffConfirmed(w), nowMs(), deadline);
+      if (plan.mode == ParkAckMode::Done) break;
+      if (plan.mode == ParkAckMode::TimedOut) {
         note("PianoWifiPowerLifecycleV1 OFF unconfirmed serial %u: returning ETIMEDOUT", WifiUserControl::serial(w));
         return ETIMEDOUT;
       }
-      IOSleep(10);
+      if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, plan.waitMs);
+      else IOSleep(10);
     }
   }
   return 0;
@@ -9406,6 +9492,7 @@ bool PianoWifi::start(IOService *provider)
   __atomic_store_n(&hardwareWorkerStarted, true, __ATOMIC_RELEASE);
   if (kernel_thread_start(&PianoWifi::thread, this, &worker) != KERN_SUCCESS) {
     __atomic_store_n(&gLadderActive, 0u, __ATOMIC_RELEASE);
+    parkAckSignal();
     __atomic_store_n(&hardwareWorkerStarted, false, __ATOMIC_RELEASE);
     unregisterIrqStatsSysctl();
     release();
@@ -9434,6 +9521,7 @@ void PianoWifi::thread(void *self, wait_result_t)
   IOMemoryMap *map = __atomic_exchange_n(&gObsvMap, nullptr, __ATOMIC_ACQ_REL);
   if (map) map->release();
   __atomic_store_n(&gLadderActive, 0u, __ATOMIC_RELEASE);
+  parkAckSignal();
   gLadderThread = nullptr;
   service->release();
 }
@@ -9480,6 +9568,7 @@ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
     if (state == sm8750power::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
       parkSignal();
+      parkAckSignal();
       IOLog("PianoWifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
     return sm8750power::kAckNow;
@@ -9685,7 +9774,7 @@ bool PianoWifi::runCalPass(PowerState &power, const Options &opt)
     deferFlush();
     if (!ok && gCalDb.va && gCalDb.bytes && !gCalDb.done) {
       bzero(gCalDb.va, gCalDb.bytes);
-      cleanToPoc(gCalDb.va, gCalDb.bytes);
+      syncDmaForDevice(gCalDb.va, gCalDb.bytes);
     }
     chipDown(power, opt);
     ladderReset();
@@ -9742,12 +9831,12 @@ bool PianoWifi::runCalPass(PowerState &power, const Options &opt)
 
   uint32_t nonZero = 0;
   if (gCalDb.va && gCalDb.bytes) {
-    cleanToPoc(gCalDb.va, gCalDb.bytes);
+    syncDmaForCpu(gCalDb.va, gCalDb.bytes);
     const auto *words = reinterpret_cast<const uint32_t *>(gCalDb.va);
     const uint32_t count = gCalDb.bytes / sizeof(uint32_t);
     for (uint32_t i = 0; i < count; ++i)
       if (words[i]) ++nonZero;
-    cleanToPoc(gCalDb.va, gCalDb.bytes);
+    syncDmaForDevice(gCalDb.va, gCalDb.bytes);
     gCalDb.done = (rc == 0 || nonZero > 0);
   }
   note("cal: cold-boot calibration %s in %llu ms (rc=%d step=%d caldb %u KiB at %#llx, %u/%u non-zero words); resetting chip for mission pass",
@@ -10095,7 +10184,10 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       } else if (!off && !userParked) {
         note("PianoWifiPowerLifecycleV1 radio off readback failed serial %u", WifiUserControl::serial(user));
       }
-      if (off) gUserControl.radioOff(user);
+      if (off) {
+        gUserControl.radioOff(user);
+        parkAckSignal();
+      }
       userParked = true;
     }
     if (userParked && WifiUserControl::power(gUserControl.read()) && !gUserControl.radioStop() &&
@@ -10126,9 +10218,11 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
              gSleeps);
         __atomic_store_n(&gParked, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&gParkedFor, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+        parkAckSignal();
       }
       // still parked: a later sleep's number too (review R12: a second kOff without a wake waits for its own number)
       __atomic_store_n(&gParkedFor, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+      parkAckSignal();
       if (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&gParked, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&gStopRequested, 0u, __ATOMIC_SEQ_CST);

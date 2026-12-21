@@ -198,4 +198,25 @@ inline ParkWaitPlan planParkWait(bool radioStopped, bool userParked, bool kCycle
   if (nowMs >= untilMs) return {ParkWaitMode::ContinueNow, 0};
   return {ParkWaitMode::BackoffTimed, untilMs - nowMs};
 }
+
+enum class ParkAckMode : uint8_t {
+  Done = 0,
+  WaitTimed,
+  TimedOut,
+};
+
+struct ParkAckPlan {
+  ParkAckMode mode = ParkAckMode::Done;
+  uint64_t waitMs = 0;
+};
+
+// Pure wait decision for opt-in event-driven park/stop/radio-off acknowledgement
+// waits (piano-wifi-park-event=1, default 0): avoids IOSleep(10) polling by
+// waiting once on IOLockSleepDeadline for the remaining bounded interval.
+inline ParkAckPlan planParkAckWait(bool conditionMet, uint64_t nowMs, uint64_t deadlineMs)
+{
+  if (conditionMet) return {ParkAckMode::Done, 0};
+  if (nowMs >= deadlineMs) return {ParkAckMode::TimedOut, 0};
+  return {ParkAckMode::WaitTimed, deadlineMs - nowMs};
+}
 }

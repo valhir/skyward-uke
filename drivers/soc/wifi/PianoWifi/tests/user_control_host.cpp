@@ -306,6 +306,94 @@ int main()
                              std::chrono::steady_clock::now() - t2)
                              .count();
     CHECK(earlyDone.load() && earlyMs < 500);
+
+    // 4. planParkAckWait() + opt-in gParkAckGate (piano-wifi-park-event=1, default 0):
+    //    exact decision table, immediate wake on signal, deadline respect, zero double-sleep/lost-wakeup.
+    ParkAckPlan ap = planParkAckWait(true, 10, 100);
+    CHECK(ap.mode == ParkAckMode::Done && ap.waitMs == 0);
+    ap = planParkAckWait(true, 100, 100);
+    CHECK(ap.mode == ParkAckMode::Done && ap.waitMs == 0);
+    ap = planParkAckWait(false, 10, 100);
+    CHECK(ap.mode == ParkAckMode::WaitTimed && ap.waitMs == 90);
+    ap = planParkAckWait(false, 100, 100);
+    CHECK(ap.mode == ParkAckMode::TimedOut && ap.waitMs == 0);
+    ap = planParkAckWait(false, 150, 100);
+    CHECK(ap.mode == ParkAckMode::TimedOut && ap.waitMs == 0);
+
+    HostParkOps ackOps;
+    WifiParkGate ackGate;
+    std::atomic<uint32_t> parkedFor{0};
+    constexpr uint32_t kSleepSeq = 7;
+
+    // 4a. Lost-wakeup immunity when ack arrives between epoch() and wait().
+    const uint32_t preAckEp = ackGate.epoch();
+    parkedFor.store(kSleepSeq, std::memory_order_release);
+    ackGate.signal(ackOps);
+    CHECK(!ackGate.wait(ackOps, preAckEp, true, 5000));
+    CHECK(ackOps.timedSleeps.load() == 0);
+
+    // 4b. Immediate wake when park confirmation signals before deadline.
+    parkedFor.store(0, std::memory_order_release);
+    std::atomic<bool> ackDone{false};
+    std::atomic<unsigned> ackIters{0};
+    std::thread ackWaiter([&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+      for (;;) {
+        const uint32_t ep = ackGate.epoch();
+        ++ackIters;
+        const bool cond = parkedFor.load(std::memory_order_acquire) >= kSleepSeq;
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t rem = now < deadline
+            ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count() + 1)
+            : 0;
+        const ParkAckPlan p = planParkAckWait(cond, 0, rem);
+        if (p.mode != ParkAckMode::WaitTimed) break;
+        ackGate.wait(ackOps, ep, true, p.waitMs);
+      }
+      ackDone.store(true);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto tAck = std::chrono::steady_clock::now();
+    parkedFor.store(kSleepSeq, std::memory_order_release);
+    ackGate.signal(ackOps);
+    ackWaiter.join();
+    const auto ackWakeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - tAck)
+                               .count();
+    CHECK(ackDone.load() && ackWakeMs < 500 && ackOps.timedSleeps.load() == 1 && ackIters.load() == 2);
+
+    // 4c. Deadline expiry with no signal wakes once and respects timeout.
+    const unsigned beforeTimed = ackOps.timedSleeps.load();
+    const uint32_t epExp = ackGate.epoch();
+    const auto tExp = std::chrono::steady_clock::now();
+    CHECK(ackGate.wait(ackOps, epExp, true, 30));
+    const auto expMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - tExp)
+                           .count();
+    CHECK(ackOps.timedSleeps.load() == beforeTimed + 1 && expMs >= 20 && expMs < 500);
+
+    // 4d. Concurrent signal/wait stress (ASan/UBSan race & double-sleep check).
+    std::atomic<uint32_t> seq{0};
+    constexpr uint32_t kRounds = 50;
+    std::thread producer([&] {
+      for (uint32_t i = 1; i <= kRounds; ++i) {
+        seq.store(i, std::memory_order_release);
+        ackGate.signal(ackOps);
+        std::this_thread::yield();
+      }
+    });
+    uint32_t seen = 0;
+    while (seen < kRounds) {
+      const uint32_t ep = ackGate.epoch();
+      const uint32_t cur = seq.load(std::memory_order_acquire);
+      if (cur > seen) {
+        seen = cur;
+        continue;
+      }
+      ackGate.wait(ackOps, ep, true, 200);
+    }
+    producer.join();
+    CHECK(seen == kRounds);
   }
 
   std::printf("user_control_host: %s\n", failures ? "FAILED" : "all passed");
