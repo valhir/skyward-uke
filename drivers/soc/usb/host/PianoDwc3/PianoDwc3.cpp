@@ -21,6 +21,7 @@
 #include "UsbNet.h"
 #include "UsbIdle.h"
 #include "UsbCold.h"
+#include "UsbSleepClocks.h"
 #include "NcmLab.h"
 #include "../common/PianoIrq.h"
 #include <IOKit/IOMessage.h>
@@ -36,7 +37,7 @@ using namespace pianousb;
 using namespace pianohw;
 struct DeviceArgs {
   uint32_t smmu = 2, pid = kProduct, delay = 0;
-  bool utmi = true, handoff = false;
+  bool utmi = true, handoff = false, sleepClk = false;
 } gArgs;
 
 uint32_t arg(const char *key, uint32_t fallback = 0)
@@ -64,6 +65,7 @@ pianoirq::Waiter activity;
 bool suspending, deviceStopping;
 uint32_t gTakeoverEpoch;
 bool gSleepCycle, gWakeForceSoftReset;
+SleepPowerState gSleepPower;
 IONotifier *sleepNotifier;
 IOService *gDeviceService;
 volatile uint32_t gNcmMode = uint32_t(pianousbhost::ncmlab::NcmMode::off);
@@ -236,6 +238,16 @@ struct DeviceHal {
 };
 DeviceHal device;
 Gadget<DeviceHal> gadget;
+
+struct SleepPowerHal {
+  uint32_t gcc(uint32_t off) { return load(kGcc + off); }
+  void gccWrite(uint32_t off, uint32_t v) { store(kGcc + off, v); }
+  uint32_t tcsrUsb2() { return load(kTcsrUsb2ClkRef); }
+  void tcsrUsb2Write(uint32_t v) { store(kTcsrUsb2ClkRef, v); }
+  uint32_t tcsrUsb3() { return load(kTcsrUsb3ClkRef); }
+  void tcsrUsb3Write(uint32_t v) { store(kTcsrUsb3ClkRef, v); }
+  void udelay(unsigned us) { IODelay(us); }
+};
 
 void irqDisarm()
 {
@@ -757,6 +769,7 @@ class PianoDwc3 : public IOService {
       return false;
     };
     gArgs.handoff = arg("piano-usb-handoff") == 1;
+    gArgs.sleepClk = arg("piano-usb-sleep-clk") == 1;
     gArgs.pid = arg("piano-usb-pid", kProduct) & 0xffff;
     gArgs.utmi = arg("piano-usb-utmi", 1) != 0;
     gArgs.delay = arg("piano-usb-delay");
@@ -803,6 +816,7 @@ class PianoDwc3 : public IOService {
       }
     }
     setProperty("piano-usb", arg("piano-usb"), 32);
+    setProperty("piano-usb-sleep-clk", gArgs.sleepClk);
     setProperty("piano-usb-irq", __atomic_load_n(&gIrqMode, __ATOMIC_ACQUIRE), 32);
     setProperty("piano-usb-idle-ms", __atomic_load_n(&gIdleMsOverride, __ATOMIC_ACQUIRE), 32);
     if (sm8750power::join(this) != kIOReturnSuccess) { PMstop(); return fail(); }
@@ -848,8 +862,19 @@ class PianoDwc3 : public IOService {
     WakeRecovery recovery = WakeRecovery::none;
     uint32_t recoveryCount = 0;
     uint32_t stateBefore = lease.state;
+    SleepPowerHal sleepHal;
+    SleepPowerResult downRes;
+    SleepWakeResult wakeRes;
+    bool triedSleepPark = false;
+    bool parkHalted = false;
+    uint32_t stateAfterPark = lease.state;
     if (on) {
       suspending = false;
+      wakeRes = sleepPowerResume(sleepHal, gArgs.sleepClk, gSleepPower);
+      if (!wakeRes.skipped && wakeRes.usb30WasCollapsed) {
+        gWakeForceSoftReset = true;
+        gPhyFallbackTried = false;
+      }
       recovery = lease.onWake();
       recoveryCount = lease.wakeRecoveries;
       if (recovery == WakeRecovery::recovered) {
@@ -862,9 +887,12 @@ class PianoDwc3 : public IOService {
     }
     if (!on) irqDisarm();
     if (!on && lease.canPoll()) {
-      const bool halted = lease.onSleepPark(parkDevice(device, gadget));
+      triedSleepPark = true;
+      parkHalted = lease.onSleepPark(parkDevice(device, gadget));
+      stateAfterPark = lease.state;
+      downRes = sleepPowerSuspend(sleepHal, gArgs.sleepClk, parkHalted, lease.state, gSleepPower);
       gSleepCycle = true;
-      gWakeForceSoftReset = !halted;
+      gWakeForceSoftReset = !parkHalted;
       ++gTakeoverEpoch;
     } else if (!on && lease.state == kHoStarting) {
       gSleepCycle = true;
@@ -874,6 +902,43 @@ class PianoDwc3 : public IOService {
     lease.awake = on;
     activity.kick();
     IOLockUnlock(deviceGate);
+    if (on && !wakeRes.skipped) {
+      note("sleep-clk wake: ok=%u gdsc=%u(was=%u) clk=%u(%u) to=%#x "
+           "pre=g%08x/%08x p%08x/%08x en%02x/off%02x t%u/%u "
+           "post=g%08x/%08x p%08x/%08x en%02x/off%02x t%u/%u",
+           wakeRes.ok() ? 1u : 0u, wakeRes.gdscOn ? 1u : 0u, wakeRes.usb30WasCollapsed ? 1u : 0u,
+           wakeRes.clocksOn ? 1u : 0u, wakeRes.branchesEnabled, wakeRes.timeoutOffset,
+           wakeRes.before.gdsc[0], wakeRes.before.gdscCfg[0], wakeRes.before.gdsc[1], wakeRes.before.gdscCfg[1],
+           wakeRes.before.enableMask(), wakeRes.before.offMask(),
+           (wakeRes.before.tcsrUsb2 & kTcsrClkRefEnable) ? 1u : 0u,
+           (wakeRes.before.tcsrUsb3 & kTcsrClkRefEnable) ? 1u : 0u,
+           wakeRes.after.gdsc[0], wakeRes.after.gdscCfg[0], wakeRes.after.gdsc[1], wakeRes.after.gdscCfg[1],
+           wakeRes.after.enableMask(), wakeRes.after.offMask(),
+           (wakeRes.after.tcsrUsb2 & kTcsrClkRefEnable) ? 1u : 0u,
+           (wakeRes.after.tcsrUsb3 & kTcsrClkRefEnable) ? 1u : 0u);
+    }
+    if (!on && gArgs.sleepClk && triedSleepPark) {
+      if (downRes.skipped) {
+        note("sleep-clk suspend: skipped=%s halt=%u state=%s",
+             downRes.skipReason ? downRes.skipReason : "unknown", parkHalted ? 1u : 0u,
+             handoffStateName(stateAfterPark));
+      } else {
+        note("sleep-clk suspend: ok=%u gated=%u gdsc=%u/%u tcsr=%u/%u rb=%u(%u) to=%#x "
+             "pre=g%08x/%08x p%08x/%08x en%02x/off%02x t%u/%u "
+             "post=g%08x/%08x p%08x/%08x en%02x/off%02x t%u/%u",
+             downRes.ok() ? 1u : 0u, downRes.branchesGated, downRes.gdscsCollapsed, kSleepGdscCount,
+             downRes.usb2Cleared ? 1u : 0u, downRes.usb3Cleared ? 1u : 0u,
+             downRes.rolledBack ? 1u : 0u, downRes.rollbackOk ? 1u : 0u, downRes.timeoutOffset,
+             downRes.before.gdsc[0], downRes.before.gdscCfg[0], downRes.before.gdsc[1], downRes.before.gdscCfg[1],
+             downRes.before.enableMask(), downRes.before.offMask(),
+             (downRes.before.tcsrUsb2 & kTcsrClkRefEnable) ? 1u : 0u,
+             (downRes.before.tcsrUsb3 & kTcsrClkRefEnable) ? 1u : 0u,
+             downRes.after.gdsc[0], downRes.after.gdscCfg[0], downRes.after.gdsc[1], downRes.after.gdscCfg[1],
+             downRes.after.enableMask(), downRes.after.offMask(),
+             (downRes.after.tcsrUsb2 & kTcsrClkRefEnable) ? 1u : 0u,
+             (downRes.after.tcsrUsb3 & kTcsrClkRefEnable) ? 1u : 0u);
+      }
+    }
     if (recovery == WakeRecovery::recovered) {
       note("wake recovery %u/%u from %s: scheduling clean re-init",
            recoveryCount, DeviceLease::kMaxWakeRecoveries, handoffStateName(stateBefore));
