@@ -256,6 +256,7 @@ globs = [
     "README.md",
     "SECURITY.md",
     "VERSION",
+    "layers.toml",
     "porting.toml",
     ".gitignore",
 ]

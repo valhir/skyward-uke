@@ -24,7 +24,7 @@
 
 ## 2. 同步基础设施
 
-- **`layers.toml`**：将仓库内全部 1,533 个 tracked 文件唯一划分为 `L0`（上游 + patch queue）、`L1`（SM8635 SoC 共享层）、`L2`（muyu 设备层 + 文档/工具/测试），并在 `[references]` 注册 `Ath12kWifi`、`QcaBluetooth`、`UniXNU-sheng` 为参考上游（不替换 `PianoWifi` / `Sm8750Bluetooth`）。
+- **`layers.toml`**：将仓库内全部 1,540 个 tracked 文件唯一划分为 `L0`（上游 + patch queue）、`L1`（SM8635 SoC 共享层）、`L2`（muyu 设备层 + 文档/工具/测试），并在 `[references]` 注册 `Ath12kWifi`、`QcaBluetooth`、`UniXNU-sheng` 为参考上游（不替换 `PianoWifi` / `Sm8750Bluetooth`）。
 - **`tools/check-layers.py`**：校验 `layers.toml` 覆盖率（0 未分类）并在传入 `--refs-dir` 时报告 L0 漂移。已以 `--info`（非阻塞）方式接入 `tools/pr-check`。
 - **`tools/upstream-diff`**：源自 erhai `tools/upstream-diff`，扩展支持 `drivers/`、`userland/`、`image/`、`tools/` 以及本仓库 `ORIGIN.toml` 的 `[files]` 重命名映射。
 - **`tools/upstream-sync/sync.py`**：三方逐文件合并引擎（`ours unchanged -> take theirs`、`theirs unchanged -> keep ours`、`both changed -> git merge-file`），支持排除 SoC 目录与 JSON 冲突报告，附 11 项宿主单元测试（`tools/upstream-sync/tests/test_sync.py`）。

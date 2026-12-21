@@ -24,7 +24,6 @@ import fnmatch
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -84,7 +83,7 @@ def collect_files(root: Path) -> set[str]:
         return set()
     files: set[str] = set()
     for p in root.rglob("*"):
-        if p.is_file() and ".git" not in p.parts:
+        if not p.is_symlink() and p.is_file() and ".git" not in p.parts:
             files.add(p.relative_to(root).as_posix())
     return files
 
