@@ -141,9 +141,23 @@ test_psci_error_and_denied_downgrade(void)
 	assert(piano_s2idle_pd_fallback_level(2, -1, none_off, true) == 0);
 	assert(piano_s2idle_pd_fallback_level(3, -7, none_off, true) == 0);
 
-	/* When power-down is disallowed, always abort to WFI (0). */
+	/* When retry_on_denied is false, always abort to WFI (0). */
 	assert(piano_s2idle_pd_fallback_level(3, -3, none_off, false) == 0);
 	assert(piano_s2idle_pd_fallback_level(2, -3, none_off, false) == 0);
+
+	/*
+	 * pd=0 retention fallback (e.g. SM8750): retry_on_denied is decoupled from
+	 * pd_ok so non-PD level >= 2 states still fall back (level >= 3 && !disabled[2]) ? 2 : 1.
+	 */
+	const bool pd_ok = false;
+	const bool ret_retry_3 = pd_ok || ((k_ret_states[3].param & PIANO_PM_POWER_DOWN) == 0u);
+	const bool ret_retry_2 = pd_ok || ((k_ret_states[2].param & PIANO_PM_POWER_DOWN) == 0u);
+	assert(ret_retry_3 && ret_retry_2);
+	assert(piano_s2idle_pd_fallback_level(3, -3, none_off, ret_retry_3) == 2);
+	assert(piano_s2idle_pd_fallback_level(3, -3, rail_off, ret_retry_3) == 1);
+	assert(piano_s2idle_pd_fallback_level(2, -3, none_off, ret_retry_2) == 1);
+	assert(piano_s2idle_pd_fallback_level(2, -3, pc_off, ret_retry_2) == 0);
+	assert(piano_s2idle_pd_fallback_level(3, -2, none_off, ret_retry_3) == 0);
 }
 
 static void
