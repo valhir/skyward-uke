@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "../../boot/stage0/muyu_guard.h"
+#include "../../boot/guard/boot_guard.h"
 
 static unsigned g_checks = 0u;
 
@@ -1087,6 +1088,103 @@ static void test_avb_verifier(void)
 	CHECK(muyu_avb_verify_image(fx.buf, fx.total_size, &cb, &info) == MUYU_AVB_ERR_DIGEST_MISMATCH);
 }
 
+struct sim_nvram {
+	boot_guard_u8 slot[BOOT_GUARD_SLOTS][BOOT_GUARD_SLOT_BYTES];
+	int           fail_write;
+	int           drop_clear_write;
+};
+
+static int sim_nvram_read(void *ctx, unsigned slot, boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+	struct sim_nvram *n = (struct sim_nvram *)ctx;
+
+	if (slot >= BOOT_GUARD_SLOTS) {
+		return -1;
+	}
+	memcpy(record, n->slot[slot], BOOT_GUARD_RECORD_BYTES);
+	return 0;
+}
+
+static int sim_nvram_write(void *ctx, unsigned slot, const boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES])
+{
+	struct sim_nvram *n = (struct sim_nvram *)ctx;
+
+	if (slot >= BOOT_GUARD_SLOTS || n->fail_write) {
+		return -1;
+	}
+	if (n->drop_clear_write) {
+		/* Simulate write that returns OK without actually clearing the slot. */
+		return 0;
+	}
+	memset(n->slot[slot], 0, BOOT_GUARD_SLOT_BYTES);
+	memcpy(n->slot[slot], record, BOOT_GUARD_RECORD_BYTES);
+	return 0;
+}
+
+static void test_nvram_bridge_and_fastboot_request(void)
+{
+	struct sim_nvram nv;
+	struct boot_guard_io nio = { sim_nvram_read, sim_nvram_write, &nv };
+	struct boot_guard g;
+	struct mock_store store;
+	struct muyu_guard_io sio = { mock_read8, mock_write8, &store };
+	struct muyu_guard_snapshot snap;
+	struct muyu_guard_input in = { MUYU_VBUS_UNKNOWN, 1 };
+	struct muyu_guard_step_out out;
+	muyu_u8 req = 0u;
+	int present = 0;
+
+	memset(&nv, 0, sizeof(nv));
+	mock_store_init(&store);
+	muyu_guard_snapshot_init(&snap, 1);
+
+	/* Seed one-shot fastboot request through MUYU_EV_USER_REQUEST_FASTBOOT. */
+	muyu_guard_step(&snap, MUYU_EV_USER_REQUEST_FASTBOOT, &in, &sio, &out);
+	CHECK(out.err == MUYU_OK);
+	CHECK(out.action == MUYU_ACT_TERMINAL);
+	CHECK(out.terminal == MUYU_TERM_FASTBOOT);
+	CHECK(out.request_target == MUYU_REQ_FASTBOOT);
+	CHECK(muyu_guard_pair_read(&sio, MUYU_GUARD_REL_REQUEST, &req, &present) == MUYU_OK);
+	CHECK(present == 1 && req == MUYU_REQ_FASTBOOT);
+
+	/* Persist 2 BOOT.BIN failures into macos_nvram and reload -> selects BOOT.PREV.BIN. */
+	snap.launcher = 1u;
+	snap.boot_bin = 2u;
+	snap.macos = 2u;
+	snap.linux_os = 1u;
+	muyu_guard_snapshot_seal(&snap);
+	CHECK(muyu_guard_nvram_save(&snap, &nio) == MUYU_OK);
+
+	muyu_guard_snapshot_init(&snap, 1);
+	CHECK(muyu_guard_nvram_load(&snap, &nio) == MUYU_OK);
+	CHECK(snap.launcher == 1u && snap.boot_bin == 2u && snap.macos == 2u && snap.linux_os == 1u);
+	CHECK(snap.active_slot == MUYU_SLOT_PREV);
+
+	/* Write failure during boot-healthy latches MUYU_GF_CLEAR_ERR. */
+	nv.fail_write = 1;
+	CHECK(muyu_guard_nvram_boot_healthy(&snap, &nio) == MUYU_ERR_IO);
+	CHECK((snap.flags & MUYU_GF_CLEAR_ERR) != 0u);
+	CHECK((snap.flags & MUYU_GF_HEALTHY_SEEN) == 0u);
+	nv.fail_write = 0;
+
+	/* Silent dropped clear fails read-back verification. */
+	nv.drop_clear_write = 1;
+	CHECK(muyu_guard_nvram_boot_healthy(&snap, &nio) == MUYU_ERR_READBACK);
+	CHECK((snap.flags & MUYU_GF_CLEAR_ERR) != 0u);
+	nv.drop_clear_write = 0;
+
+	/* Successful boot-healthy zeroes macos_nvram counters and leaves SDAM2 request untouched. */
+	CHECK(muyu_guard_nvram_boot_healthy(&snap, &nio) == MUYU_OK);
+	CHECK(snap.launcher == 0u && snap.boot_bin == 0u && snap.macos == 0u && snap.linux_os == 0u);
+	CHECK(snap.active_slot == MUYU_SLOT_PRIMARY);
+	CHECK((snap.flags & MUYU_GF_CLEAR_ERR) == 0u);
+	CHECK((snap.flags & MUYU_GF_HEALTHY_SEEN) != 0u);
+	boot_guard_read(&nio, &g);
+	CHECK(g.launcher == 0u && g.boot_bin == 0u && g.macos == 0u && g.linux_os == 0u);
+	CHECK(muyu_guard_pair_read(&sio, MUYU_GUARD_REL_REQUEST, &req, &present) == MUYU_OK);
+	CHECK(present == 1 && req == MUYU_REQ_FASTBOOT);
+}
+
 int main(void)
 {
 	test_primitives_and_layout();
@@ -1097,6 +1195,7 @@ int main(void)
 	test_launcher_android_and_io_error();
 	test_corrupt_snapshots();
 	test_avb_verifier();
+	test_nvram_bridge_and_fastboot_request();
 
 	printf("PASS: test_muyu_guard (%u checks)\n", g_checks);
 	return 0;

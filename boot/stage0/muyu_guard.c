@@ -6,6 +6,7 @@
  * Host-side prototype only; NOT hardware-verified. No external headers used.
  */
 #include "muyu_guard.h"
+#include "../guard/boot_guard.h"
 
 #define MUYU_NULL ((void *)0)
 
@@ -47,7 +48,7 @@ static int muyu_valid_pair_rel(muyu_u8 rel)
 
 static int muyu_is_request_target(unsigned target)
 {
-	return target >= MUYU_REQ_ANDROID && target <= MUYU_REQ_MENU;
+	return target >= MUYU_REQ_ANDROID && target <= MUYU_REQ_FASTBOOT;
 }
 
 /* ---- Primitives ---- */
@@ -633,6 +634,23 @@ void muyu_guard_step(
 		out->action = MUYU_ACT_HANDOFF_ANDROID;
 		break;
 
+	case MUYU_EV_USER_REQUEST_FASTBOOT:
+		if (io) {
+			err = muyu_guard_pair_write(io, MUYU_GUARD_REL_REQUEST, MUYU_REQ_FASTBOOT, 0);
+			if (err != MUYU_OK) {
+				snap->flags |= MUYU_GF_CLEAR_ERR;
+				snap->flags &= ~MUYU_GF_HEALTHY_SEEN;
+				muyu_guard_snapshot_seal(snap);
+				out->err = err;
+				out->action = MUYU_ACT_PAUSE_MENU;
+				break;
+			}
+		}
+		out->request_target = MUYU_REQ_FASTBOOT;
+		out->action = MUYU_ACT_TERMINAL;
+		out->terminal = MUYU_TERM_FASTBOOT;
+		break;
+
 	case MUYU_EV_SDAM_IO_ERROR:
 		snap->flags |= MUYU_GF_CLEAR_ERR;
 		snap->flags &= ~MUYU_GF_HEALTHY_SEEN;
@@ -646,6 +664,95 @@ void muyu_guard_step(
 		out->action = MUYU_ACT_PAUSE_MENU;
 		break;
 	}
+}
+
+/* ---- macos_nvram dual-slot boot_guard bridge (boot/guard/boot_guard.h) ---- */
+
+static muyu_u8 muyu_clamp_attempt(boot_guard_u8 val)
+{
+	return val > MUYU_GUARD_ATTEMPT_CAP ? (muyu_u8)MUYU_GUARD_ATTEMPT_CAP : (muyu_u8)val;
+}
+
+enum muyu_guard_err muyu_guard_nvram_load(
+	struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram)
+{
+	struct boot_guard g;
+
+	if (!snap || !nvram || !nvram->read) {
+		return MUYU_ERR_ARG;
+	}
+	if (!muyu_guard_snapshot_valid(snap)) {
+		return MUYU_ERR_CORRUPT;
+	}
+	boot_guard_read(nvram, &g);
+	snap->launcher = muyu_clamp_attempt(g.launcher);
+	snap->boot_bin = muyu_clamp_attempt(g.boot_bin);
+	snap->macos    = muyu_clamp_attempt(g.macos);
+	snap->linux_os = muyu_clamp_attempt(g.linux_os);
+	if ((snap->flags & MUYU_GF_HAS_PREV) != 0u && snap->boot_bin >= MUYU_GUARD_MAX_ATTEMPTS) {
+		snap->active_slot = MUYU_SLOT_PREV;
+	} else {
+		snap->active_slot = MUYU_SLOT_PRIMARY;
+	}
+	muyu_guard_snapshot_seal(snap);
+	return MUYU_OK;
+}
+
+enum muyu_guard_err muyu_guard_nvram_save(
+	const struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram)
+{
+	struct boot_guard g;
+
+	if (!snap || !nvram || !nvram->read || !nvram->write) {
+		return MUYU_ERR_ARG;
+	}
+	if (!muyu_guard_snapshot_valid(snap)) {
+		return MUYU_ERR_CORRUPT;
+	}
+	g.launcher = (boot_guard_u8)snap->launcher;
+	g.boot_bin = (boot_guard_u8)snap->boot_bin;
+	g.macos    = (boot_guard_u8)snap->macos;
+	g.linux_os = (boot_guard_u8)snap->linux_os;
+	return boot_guard_write(nvram, &g) == 0 ? MUYU_OK : MUYU_ERR_IO;
+}
+
+enum muyu_guard_err muyu_guard_nvram_boot_healthy(
+	struct muyu_guard_snapshot *snap,
+	const struct boot_guard_io *nvram)
+{
+	struct boot_guard check;
+
+	if (!snap || !nvram || !nvram->read || !nvram->write) {
+		return MUYU_ERR_ARG;
+	}
+	if (!muyu_guard_snapshot_valid(snap)) {
+		return MUYU_ERR_CORRUPT;
+	}
+	if (boot_guard_clear(nvram) != 0) {
+		snap->flags |= MUYU_GF_CLEAR_ERR;
+		snap->flags &= ~MUYU_GF_HEALTHY_SEEN;
+		muyu_guard_snapshot_seal(snap);
+		return MUYU_ERR_IO;
+	}
+	boot_guard_read(nvram, &check);
+	if (check.launcher != 0u || check.boot_bin != 0u ||
+	    check.macos != 0u || check.linux_os != 0u) {
+		snap->flags |= MUYU_GF_CLEAR_ERR;
+		snap->flags &= ~MUYU_GF_HEALTHY_SEEN;
+		muyu_guard_snapshot_seal(snap);
+		return MUYU_ERR_READBACK;
+	}
+	snap->launcher = 0u;
+	snap->boot_bin = 0u;
+	snap->macos    = 0u;
+	snap->linux_os = 0u;
+	snap->active_slot = MUYU_SLOT_PRIMARY;
+	snap->flags &= ~MUYU_GF_CLEAR_ERR;
+	snap->flags |= MUYU_GF_HEALTHY_SEEN;
+	muyu_guard_snapshot_seal(snap);
+	return MUYU_OK;
 }
 
 /* ---- AVB footer + AVB0 vbmeta + AvbHashDescriptor verifier ---- */
