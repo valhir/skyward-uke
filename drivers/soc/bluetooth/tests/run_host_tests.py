@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Compile and run all 8 Sm8750Bluetooth host unit tests under ASan + UBSan."""
+"""Compile and run all Sm8750Bluetooth host unit tests under ASan + UBSan."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 CPP_TESTS = (
+    "bt_coex_host",
     "bt_host",
     "bt_bringup_host",
     "h4_att_mtu_replay",
@@ -107,7 +108,7 @@ def run_suite(out_dir: Path) -> None:
         print("PASS firmware_host")
         passed += 1
 
-    print(f"PASS: {passed}/9 Bluetooth host tests")
+    print(f"PASS: {passed}/{len(CPP_TESTS) + 1} Bluetooth host tests")
 
 
 def main() -> int:

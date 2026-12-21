@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host unit test for WifiScanPolicy.h (ported from UniXNU-sheng@b33607a).
+#include "WifiScanPolicy.h"
+#include <cstdio>
+
+using namespace pianowifi;
+
+static unsigned gChecks = 0;
+static unsigned gFailures = 0;
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    ++gChecks;                                                               \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+      ++gFailures;                                                           \
+    }                                                                        \
+  } while (0)
+
+static void testHeldStalenessAndResultHelpers()
+{
+  CHECK(!scanHeldStale(0));
+  CHECK(!scanHeldStale(kScanHeldMaxAgeMs));
+  CHECK(scanHeldStale(kScanHeldMaxAgeMs + 1u));
+  CHECK(scanHeldStale(UINT32_MAX));
+
+  CHECK(scanResultTimestampNs(10000000000ull, 2500u) == 7500000000ull);
+  CHECK(scanResultTimestampNs(1000000ull, 2u) == 0ull);
+  CHECK(scanResultTimestampNs(0ull, 0u) == 0ull);
+
+  CHECK(scanResultElementsRoom(0u) == 0u);
+  CHECK(scanResultElementsRoom(kScanResultElementsOffset) == 0u);
+  CHECK(scanResultElementsRoom(kScanResultElementsOffset + 123u) == 123u);
+  CHECK(scanResultElementsRoom(kScanResultRecordBytes) == kScanResultElementsMaxBytes);
+  CHECK(scanResultElementsRoom(kScanResultRecordBytes + 512u) == kScanResultElementsMaxBytes);
+}
+
+static void testLinkAndSettleGating()
+{
+  ScanAirHistory air{};
+  const uint32_t ch[] = {2412u, 5180u};
+
+  // Disconnected or empty cache always scans on air.
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::None, 0, true, ch, 2, 1000));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Joining, 0, false, ch, 2, 1000));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, 1000, false, ch, 2, 1000));
+
+  // Joining and link-settle period suppress off-channel scans when held results exist.
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Joining, 999999, true, ch, 2, 1000));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, 0, true, ch, 2, 1000));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs - 1u, true, ch, 2, 1000));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, ch, 2, 1000));
+}
+
+static void testCooldownAndPartialChannels()
+{
+  ScanAirHistory air{};
+  const uint32_t chA[] = {2412u, 2437u};
+  const uint32_t chB[] = {2412u, 2462u};
+  const uint32_t ch1[] = {2412u};
+
+  // Mark chA at t=1000.
+  scanAirMark(air, chA, 2, 1000);
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, chA, 2, 1000 + kScanRescanCooldownMs - 1u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, ch1, 1, 5000));
+
+  // Disjoint channel forces on-air scan.
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, chB, 2, 5000));
+  // Full-band request (count == 0) forces on-air scan if only specific channels were marked.
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, nullptr, 0, 5000));
+
+  // After cooldown expires, chA goes on air again.
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, chA, 2, 1000 + kScanRescanCooldownMs));
+
+  // Full-band scan suppresses both targeted and full-band requests during cooldown.
+  scanAirMark(air, nullptr, 0, 30000);
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, chB, 2, 30000 + kScanRescanCooldownMs - 1u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, nullptr, 0, 40000));
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, nullptr, 0, 30000 + kScanRescanCooldownMs));
+
+  // Clock going backwards must not falsely suppress a scan.
+  CHECK(scanAirRecent(5000, 5000));
+  CHECK(!scanAirRecent(5000, 4999));
+  CHECK(!scanAirRecent(0, 100));
+}
+
+static void testLruEvictionOverCapacity()
+{
+  ScanAirHistory air{};
+  // Fill all 64 slots with distinct channels at increasing timestamps.
+  for (uint32_t i = 0; i < kScanAirChannelSlots; ++i) {
+    const uint32_t freq = 5000u + i * 5u;
+    scanAirMark(air, &freq, 1, 1000u + i);
+  }
+  // Insert a 65th channel: slot with oldest timestamp (5000 MHz @ 1000) must be evicted.
+  const uint32_t extra = 5955u;
+  scanAirMark(air, &extra, 1, 2000u);
+  const uint32_t evicted = 5000u;
+  const uint32_t kept = 5005u;
+  CHECK(scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, &evicted, 1, 2500u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, &kept, 1, 2500u));
+  CHECK(!scanShouldGoOnAir(air, ScanLinkState::Up, kScanLinkSettleMs, true, &extra, 1, 2500u));
+  // Updating an existing entry refreshes it in place rather than duplicating.
+  scanAirMark(air, &kept, 1, 3000u);
+  size_t matches = 0;
+  for (size_t i = 0; i < kScanAirChannelSlots; ++i) {
+    if (air.mhz[i] == kept) ++matches;
+  }
+  CHECK(matches == 1u);
+}
+
+int main()
+{
+  testHeldStalenessAndResultHelpers();
+  testLinkAndSettleGating();
+  testCooldownAndPartialChannels();
+  testLruEvictionOverCapacity();
+  if (gFailures) {
+    std::fprintf(stderr, "FAIL: scan_policy_host (%u/%u failed)\n", gFailures, gChecks);
+    return 1;
+  }
+  std::printf("PASS: scan_policy_host (%u checks)\n", gChecks);
+  return 0;
+}

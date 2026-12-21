@@ -30,10 +30,12 @@ struct WifiJoinRequest {
   void cancel() { nativeOwner = true; terminal = 2; }
   // The same request again on the pass that runs it (a wake's restart, a rejoin after the access point
   // ended the association): its receipt belongs to that pass.
-  void rearm(uint64_t now, uint32_t restart) {
+  void rearm(uint64_t now, uint32_t restart, uint64_t extraWaitMs = 0) {
     if (!nativeOwner || !generation) return;
     radioRestart = restart;
-    deadline = now + kAcceptTimeoutMs;
+    const uint64_t maxU64 = ~uint64_t(0);
+    const uint64_t withExtra = extraWaitMs > maxU64 - now ? maxU64 : (now + extraWaitMs);
+    deadline = kAcceptTimeoutMs > maxU64 - withExtra ? maxU64 : (withExtra + kAcceptTimeoutMs);
     consumed = false;
     terminal = 0;
   }
