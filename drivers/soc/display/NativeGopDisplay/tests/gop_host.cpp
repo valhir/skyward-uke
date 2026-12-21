@@ -41,6 +41,7 @@
 #include "GopCompose.h"
 #include "GopLayerRoles.h"
 #include "GopFence.h"
+#include "GopFrameInfo.h"
 #include "GopPanelPower.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
@@ -2882,9 +2883,40 @@ static void testSwapChainTimeline()
   }
 }
 
+static void testFrameInfo()
+{
+    static const char *const expected[] = {
+        "Presentation_time",
+        "Presentation_delta",
+        "Requested_presentation",
+        "Flags",
+        "CA_mode",
+    };
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned count = 0, mask = ~0u;
+        char key[64];
+        std::memset(key, 'x', sizeof key);
+        CHECK(gopframeinfo::supported(i, &count, &key, &mask));
+        CHECK(count == 5 && mask == 0);
+        CHECK(!std::strcmp(key, expected[i]));
+        for (unsigned j = unsigned(std::strlen(expected[i])) + 1; j < sizeof key; ++j)
+            CHECK(key[j] == 0);
+    }
+    unsigned count = 0, mask = ~0u;
+    char key[64];
+    std::memset(key, 'x', sizeof key);
+    CHECK(!gopframeinfo::supported(5, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+    for (unsigned j = 0; j < sizeof key; ++j)
+        CHECK(key[j] == 0);
+    CHECK(!gopframeinfo::supported(~0u, &count, &key, &mask));
+    CHECK(count == 5 && mask == 0);
+}
+
 int main()
 {
     testPresentationContent();
+    testFrameInfo();
     testFlipResultFatalContract();
     testShotBusyDiagnostics();
     testRefreshContract();
