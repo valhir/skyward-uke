@@ -44,19 +44,6 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-normalize_mac() {
-    printf '%s' "$1" | tr 'A-F' 'a-f' | awk -F: '{
-        if (NF != 6) { print ""; exit }
-        out = ""
-        for (i = 1; i <= 6; i++) {
-            s = $i
-            if (length(s) == 1) s = "0" s
-            out = (i == 1 ? s : out ":" s)
-        }
-        print out
-    }'
-}
-
 detect_interface() {
     local if_out=""
     if [ -n "${MUYU_NCM_IFCONFIG_CMD:-}" ]; then

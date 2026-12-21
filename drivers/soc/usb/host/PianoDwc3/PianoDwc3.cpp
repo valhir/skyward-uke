@@ -84,7 +84,7 @@ int ncmModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
   if (gDeviceService) {
     gDeviceService->setProperty("piano-usb-ncm", pianousbhost::ncmlab::ncmModeName(mode));
   }
-  note("kern.piano_usb_ncm set to %s (%d); descriptor change applies on next takeover/reconnect",
+  note("kern.piano_usb_ncm set to %s (%d); descriptor enable/disable applies on next reboot/reload",
        pianousbhost::ncmlab::ncmModeName(mode), value);
   activity.kick();
   return 0;

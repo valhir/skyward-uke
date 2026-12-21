@@ -158,6 +158,9 @@ if [ "$CHECK_SSHD" = "1" ]; then
 fi
 
 CFG_CMD=(ifconfig "$IFACE" "$TABLET_IP" netmask "$NETMASK" up)
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    CFG_CMD=(sudo "${CFG_CMD[@]}")
+fi
 
 if [ "$DRY_RUN" = "1" ]; then
     if [ "$JSON_OUT" = "1" ]; then

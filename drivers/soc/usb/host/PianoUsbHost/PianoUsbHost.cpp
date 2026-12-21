@@ -2623,6 +2623,21 @@ bool liveDown(LiveHost &h)
 // ---- the published view
 const char *orientationWord(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
 
+// Copy the property under IORegistry locking so a concurrent setProperty() in PianoDwc3 cannot free it mid-read.
+ncmlab::NcmMode readDwc3NcmMode()
+{
+  ncmlab::NcmMode mode = gArgs.ncmMode;
+  if (gDwc3) {
+    if (OSObject *obj = gDwc3->copyProperty("piano-usb-ncm")) {
+      if (OSString *ms = OSDynamicCast(OSString, obj)) {
+        mode = ncmlab::parseNcmMode(ms->getCStringNoCopy());
+      }
+      obj->release();
+    }
+  }
+  return mode;
+}
+
 void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const PortView &v,
                  const RoleSwitch &rs, char *line, size_t size)
 {
@@ -2656,13 +2671,7 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
     snprintf(hand, sizeof hand, "%s: controller %s, %u to host, %u to device, %u failed", gArgs.handoff == 6 ? "Apple's xHCI" : "our probe",
              roleName(rs.current), rs.toHost, rs.toDevice, rs.failures);
   self->setProperty("piano-usbhost-handoff", hand);
-  ncmlab::NcmMode activeNcmMode = gArgs.ncmMode;
-  if (gDwc3) {
-    if (OSString *ms = OSDynamicCast(OSString, gDwc3->getProperty("piano-usb-ncm"))) {
-      activeNcmMode = ncmlab::parseNcmMode(ms->getCStringNoCopy());
-    }
-  }
-  self->setProperty("piano-usbhost-ncm", ncmlab::ncmModeName(activeNcmMode));
+  self->setProperty("piano-usbhost-ncm", ncmlab::ncmModeName(readDwc3NcmMode()));
   snprintf(line, size, "ucsi %s | port %s | orientation %s%s | vbus %s | role %s | hand-off %s",
            !ucsiOn ? "off" : w.ucsiReady ? "shared fresh" : "shared waiting/stale",
            !v.known ? "?" : !v.connected ? "empty" : w.ucsiReady ? partnerTypeName(w.ucsi.partnerType) : "connected",
@@ -2807,12 +2816,7 @@ void portManager(IOService *self)
     const bool settling = settle.waiting(gLive.active && !gLoan.diagnostic && ready && v.connected &&
         v.role.role == Role::host && (v.vbus == 1 || gArgs.sinkHost) && epoch == gLive.epoch &&
         w.panSeen && usbMux(true, w.pan.mux) && v.ucsiO == gLive.cc && !v.agree, now);
-    ncmlab::NcmMode activeNcm = gArgs.ncmMode;
-    if (gDwc3) {
-      if (OSString *ms = OSDynamicCast(OSString, gDwc3->getProperty("piano-usb-ncm"))) {
-        activeNcm = ncmlab::parseNcmMode(ms->getCStringNoCopy());
-      }
-    }
+    const ncmlab::NcmMode activeNcm = readDwc3NcmMode();
     // In piano-usb-ncm=1 (forceOn), keep device/NCM mode pinned and refuse/return from host mode.
     const bool ncmForcesDevice = (activeNcm == ncmlab::NcmMode::forceOn);
     SwitchAction a = rs.step((!ncmForcesDevice && (hostWitness || settling)) ? Role::host : Role::device, v.connected, now);

@@ -45,7 +45,7 @@ Direct USB-C Ethernet link between the Mac host (`169.254.77.1/24`) and Xiaomi P
 - **Runtime `sysctl` override**:
   - `sudo sysctl -w kern.piano_usb_ncm=1` — forces device/NCM (immediately returns controller from host mode if `PianoUsbHost` holds a loan).
   - `sudo sysctl -w kern.piano_usb_ncm=2` — restores `auto` UCSI role selection.
-  - `sudo sysctl -w kern.piano_usb_ncm=0` — disables NCM (USB descriptor changes take effect on next takeover/reconnect).
+  - `sudo sysctl -w kern.piano_usb_ncm=0` — disables NCM (USB descriptor enable/disable takes effect on next reboot/reload).
 
 ## 4. Setup
 
