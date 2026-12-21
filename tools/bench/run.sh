@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # One-command 3-round window-drag benchmark: build/upload tools, wait load1 < 2, run 3 rounds, pull & summarize.
-# Usage: MUYU_HOST=10.66.255.43 MUYU_TRACE_BIN=... ./tools/bench/run.sh [tag] [max_wait_s]
+# Usage: MUYU_HOST=10.66.255.43 MUYU_TRACE_BIN=... ./tools/bench/run.sh [--allow-locked] [tag] [max_wait_s]
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -27,8 +27,30 @@ PY
     fi
 fi
 USER_NAME="${MUYU_USER:-muyu}"
-TAG="${1:-bench-$(date +%Y%m%dT%H%M%S)}"
-MAX_WAIT_S="${2:-180}"
+ALLOW_LOCKED="${ALLOW_LOCKED:-0}"
+TAG=""
+MAX_WAIT_S=""
+for arg in "$@"; do
+    case "$arg" in
+        --allow-locked)
+            ALLOW_LOCKED=1
+            ;;
+        *)
+            if [ -z "$TAG" ]; then
+                TAG="$arg"
+            elif [ -z "$MAX_WAIT_S" ]; then
+                MAX_WAIT_S="$arg"
+            fi
+            ;;
+    esac
+done
+TAG="${TAG:-bench-$(date +%Y%m%dT%H%M%S)}"
+MAX_WAIT_S="${MAX_WAIT_S:-180}"
+if [ "$ALLOW_LOCKED" = "1" ]; then
+    ALLOW_LOCKED_FLAG="--allow-locked"
+else
+    ALLOW_LOCKED_FLAG=""
+fi
 ROUNDS="${MUYU_ROUNDS:-3}"
 OUT_DIR="${MUYU_BENCH_OUT:-$HOME/muyu-build/bench/$TAG}"
 TRACE_BIN="${MUYU_TRACE_BIN:-$HOME/muyu-build/winB-12g/muyu-trace-arm64e}"
@@ -105,8 +127,31 @@ while [ \"\$waited\" -lt \"$MAX_WAIT_S\" ]; do
   sleep 10
   waited=\$((waited + 10))
 done
+if command -v ioreg >/dev/null 2>&1; then
+  if ioreg -n Root -d1 -a 2>/dev/null | awk '
+    found {
+      if (\$0 ~ /^[[:space:]]*\$/) next
+      if (\$0 ~ /<true\/>/) { locked = 1; exit 0 }
+      found = 0
+    }
+    /<key>CGSSessionScreenIsLocked<\/key>/ {
+      if (\$0 ~ /<true\/>/) { locked = 1; exit 0 }
+      found = 1
+    }
+    END { exit (locked ? 0 : 1) }
+  '; then
+    if [ \"$ALLOW_LOCKED\" = \"1\" ]; then
+      echo \"WARNING: CGSSessionScreenIsLocked is true (macOS lock screen is active; check autoLoginUserScreenLocked). Proceeding because ALLOW_LOCKED=1 / --allow-locked is set.\" >&2
+    else
+      echo \"ERROR: CGSSessionScreenIsLocked is true (macOS lock screen is active).\" >&2
+      echo \"ERROR: Drag benchmarks behind loginwindow produce bogus stalls (e.g. 1.000s / 225ms) and invalid FPS.\" >&2
+      echo \"ERROR: Unlock the display (or disable autoLoginUserScreenLocked), or re-run with ALLOW_LOCKED=1 / --allow-locked to override.\" >&2
+      exit 3
+    fi
+  fi
+fi
 for r in \$(seq 1 $ROUNDS); do
-  $REMOTE_SUDO /tmp/run-auto-drag.sh \"${TAG}-r\$r\" > \"/tmp/${TAG}-r\$r.out\" 2>&1
+  $REMOTE_SUDO /tmp/run-auto-drag.sh $ALLOW_LOCKED_FLAG \"${TAG}-r\$r\" > \"/tmp/${TAG}-r\$r.out\" 2>&1
   sleep 6
 done
 tar -czf \"/tmp/${TAG}.tgz\" -C /tmp \$(seq 1 $ROUNDS | sed \"s/^/${TAG}-r/\")
