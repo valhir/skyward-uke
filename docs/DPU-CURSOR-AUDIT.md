@@ -21,6 +21,17 @@ Zero GPL source code was copied. Keep all four `DpuCursor.h` verification flags 
 | `LM0 blend0..` | `0x0ae45020/2c/38` | `0x400 / 0x0 / 0x400` | Live stage blend cfg (read full `+0x0/+0x4` pairs before flipping `kBlendModeVerified`) |
 | Write self-test | `0x0ae00360` | `status=9` (`read-only`) | Fail-closed RO verified |
 | Deny self-test | `0x81d00000` / `0x0b220000` | `status=8` (`out-of-range`) | SMEM & PDC remain blocked |
+| `TOP0 DANGER/SAFE` (correct MDP off) | `0x0ae01360` / `0x364` | `0x0 / 0x0` | Zeroed on boot-active TOP0 |
+| `DMA0 FETCH_CONFIG / QOS_CTRL` | `0x0ae25048` / `0x6c` | **`0x00000087` / `0x00000001`** | Live SM8635 DMA0 fetch & QoS ctrl |
+| `DMA0 CREQ0 / CREQ1` | `0x0ae25074` / `0x78` | **`0x44556677` / `0x00112233`** | Live SM8635 DMA0 CREQ LUTs |
+| `DMA0 SW_PIX_EXT` | `0x0ae25100/10/20` | `0x0 / 0x0 / 0x0` | Zeroed (unscaled `PE_OVERRIDE=1`) |
+| `DMA1 FETCH_CONFIG / QOS_CTRL` | `0x0ae27048` / `0x6c` | **`0x00000087` / `0x00000001`** | Matches DMA0 |
+| `DMA1 CREQ0 / CREQ1` | `0x0ae27074` / `0x78` | **`0x44556677` / `0x00112233`** | Matches DMA0 |
+| `DMA1 SW_PIX_EXT` | `0x0ae27100/10/20` | `0x0 / 0x0 / 0x0` | Matches DMA0 |
+| `CTL0 LAYER0 / EXT..4` | `0x0ae16000` / `0x40..b8` | `0x0100002d` / `0x0` | Single-layer active staging |
+| `CTL0 FETCH_ACTIVE / LAYER_ACTIVE` | `0x0ae160fc` / `0x130` | `0x00030000` / `0x0` | `VIG0` + `VIG1` active |
+| `LM0` stages `0..3` (`OP` / `CONST_ALPHA`) | `0x0ae45020..0x0ae4506c` | **`0x00000400` / `0x00ff0000`** | 8-bit `CONST_ALPHA` (`FG=0xff, BG=0x00`) |
+| `LM1` stages `0..1` (`OP` / `CONST_ALPHA`) | `0x0ae46020..0x0ae4603c` | **`0x00000400` / `0x00ff0000`** | Matches LM0 |
 
 ## 1. Exposed Read-Only Windows (`boards/muyu/muyu.dts` / `DevProxyPolicy.h`)
 

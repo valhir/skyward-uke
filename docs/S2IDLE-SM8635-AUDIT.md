@@ -9,7 +9,9 @@ Zero GPL source code was copied. All exposed windows enforce `kFlagReadOnly`, ov
 |---|---|---:|---|
 | `apps-rsc-drv2` (`kSelRpmhRead`) | `0x17a20000` / `+4` / `+0xc` | `0x00030200` / `0x04010100` / `0x800c0004` | RSC v3.0.2 & TCS config verified |
 | `aoss-qmp` | `0x0c300000` | `0x4d41494c` (`"MAIL"`) | Live & verified |
-| `tlmm-wake-gpio80/95/97/99/100` | `0x0f150000..0x0f164000` | `1 / 0 / 0 / 0 / 1` | Readable (read `+0x08` `INTR_CFG` next) |
+| `tlmm-wake-gpio80/95/97/99/100` | `0x0f150000..0x0f164000` | `1 / 0 / 0 / 0 / 1` | Readable |
+| `tlmm-wake-gpio80/95/97/99/100 INTR_CFG` | `+0x08` | `0x742 / 0x742 / 0x702 / 0x742 / 0x742` | **`GPIO 97` has `WAKEUP_PRESENT(bit6)=0` (not Hall wake!); 80/95/99/100 = 1** |
+| `apps-rsc-drv2 TCS` | `0x17a20d00/+4/+8/+0x10` | `0x1 / 0x0 / 0x0 / 0x0` | TCS0 base verified |
 | `SMEM` / `PDC` / `apps-rsc-drv2` MMIO | `0x81d00000` / `0x0b220000` / `0x17a20000` | `status=8` (`out-of-range`) | Fail-closed enforced |
 | DPU write self-test | `0x0ae00360` | `status=9` (`read-only`) | Fail-closed RO enforced |
 
