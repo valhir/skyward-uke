@@ -216,6 +216,21 @@ static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combin
     if(wired)*wired=mach_absolute_time();
     return descriptor;
 }
+static IOReturn cleanDescriptorPages(IOBufferMemoryDescriptor *descriptor,size_t whole,bool write_combined)
+{
+    const NativeAdrenoCacheOperation op=write_combined?NativeAdrenoCleanInvalidate:NativeAdrenoClean;
+    for(size_t offset=0;offset<whole;) {
+        IOByteCount length=0;
+        const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+        if(!physical || (physical&4095) || length<4096)return kIOReturnUnsupported;
+        if(length>whole-offset)length=whole-offset;
+        length&=~IOByteCount(4095);
+        const IOReturn status=NativeAdrenoMaintainPhysicalPages(physical,length,op);
+        if(status!=kIOReturnSuccess)return status;
+        offset+=length;
+    }
+    return kIOReturnSuccess;
+}
 IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,NativeAdrenoSystemPages *out)
 {
     if(!out || out->descriptor || !bytes || (bytes&4095))return kIOReturnBadArgument;
@@ -226,27 +241,14 @@ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,Nati
     if(!descriptor)return kIOReturnNoMemory;
     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
     if(descriptor->getLength()!=whole) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
-    bool cleaned=false;
     /* Default-attribute pages may still hold the zero fill in a CPU's cache: written back here, by physical runs, as allocateSystem would.
      * uke: write-combined pages too, cleaned and invalidated. On macOS the zero fill of a new pageable write-combined page can stay in a
      * CPU cache as dirty lines; the client then writes its commands straight to DRAM and the late eviction of those zeros lands on top
      * (log M31: the first IB of every process, 0x100034000 in a system write-combined BO, read as zero by the GPU before and after the
      * submission's maintenance; M2y: its first words zero, its end intact). Clean the full rounded CPU backing page so 16 KiB tail
      * subpages do not retain stale zero-fill cache lines. */
-    {
-        cleaned=true;
-        for(size_t offset=0;offset<whole && cleaned;) {
-            IOByteCount length=0;
-            const addr64_t physical=descriptor->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-            if(!physical || (physical&4095) || length<4096) {cleaned=false;break;}
-            if(length>whole-offset)length=whole-offset;
-            length&=~IOByteCount(4095);
-            if(NativeAdrenoMaintainPhysicalPages(physical,length,write_combined?NativeAdrenoCleanInvalidate:NativeAdrenoClean)!=kIOReturnSuccess)
-                cleaned=false;
-            offset+=length;
-        }
-        if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
-    }
+    const bool cleaned=cleanDescriptorPages(descriptor,whole,write_combined)==kIOReturnSuccess;
+    if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
     out->descriptor=descriptor;out->bytes=bytes;out->write_combined=write_combined;out->cleaned=cleaned;out->made=made;out->wired=wired;
     return kIOReturnSuccess;
 }
@@ -270,13 +272,20 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t bu
     } else descriptor_=systemDescriptor(bytes,write_combined);
     status=descriptor_?kIOReturnSuccess:kIOReturnNoMemory;
     if(status==kIOReturnSuccess) {
+        const size_t whole=NativeAdrenoRoundCpuPage(bytes);
         system_=true;prepared_=true;bytes_=bytes;write_combined_=write_combined;noteSystem((int64_t)bytes);
-        status=descriptor_->getLength()==NativeAdrenoRoundCpuPage(bytes)?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
+        status=(whole && whole>=bytes && descriptor_->getLength()==whole)?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
         /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them. uke: also the
-         * write-combined ones (see prepareSystem), cleaned and invalidated before any client view exists. */
+         * write-combined ones (see prepareSystem), cleaned and invalidated before any client view exists. Under mixed16k, clean the full
+         * rounded CPU backing page so tail subpages [bytes, whole) do not retain stale zero-fill cache lines. */
         if(status==kIOReturnSuccess && !cleaned) {
-            status=maintainImported(0,bytes,write_combined?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
-            NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+            if(whole>bytes) {
+                status=cleanDescriptorPages(descriptor_,whole,write_combined);
+                if(status==kIOReturnSuccess)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
+            } else {
+                status=maintainImported(0,bytes,write_combined?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
+                NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,bytes);
+            }
         }
         if(status==kIOReturnSuccess && write_combined) {
             __atomic_add_fetch(&native_uke_wc_zero_fill[0],1u,__ATOMIC_RELAXED);

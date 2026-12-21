@@ -1323,7 +1323,10 @@ def main():
     if args.target == 'image':
         print(container_image())
         return
-    warn_explicit_compression_limit(args.page_profile, args.boot_arg)
+    warn_explicit_compression_limit(
+        args.page_profile,
+        (*((boot_recipe or {}).get('tokens', ())), *args.boot_arg),
+    )
     if args.dry_run or args.check_only:
         preview = build_boot_args(0xA7000000, 0x100000, reset_after=reset_after, persistent=args.persistent_data, seeded=bool(args.data_seed and args.trust_cache), boot_args=args.boot_arg, profile=args.profile, page_profile=args.page_profile, project_image=args.project_image is not None, boot_recipe=boot_recipe)
         page_suffix = profile_suffix(args.page_profile)
