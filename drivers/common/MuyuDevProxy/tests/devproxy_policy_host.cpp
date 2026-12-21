@@ -439,6 +439,86 @@ void testDtRegParsingAndAuditFormat()
   assert(strstr(buf, "status=ok(0)") != nullptr);
 }
 
+void testSm8635LlccReadOnly()
+{
+  Policy p;
+  p.gateSources = kGateBootArg;
+  // Empty deny table must fail closed and refuse to register LLCC windows.
+  assert(p.registerReadOnlyLlccRanges() == 0u);
+  assert(p.validateMmio(0x25034000ULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0x25821060ULL, 4u, true) == Status::DramExcluded);
+
+  assert(p.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(p.addDeny(0xff800000ULL, 0x00380000ULL, kFlagReservedMem, "llcc-lpi"));
+  assert(p.registerReadOnlyLlccRanges() == 2u);
+  // Idempotent registration
+  assert(p.registerReadOnlyLlccRanges() == 0u);
+
+  // Target SM8635 LLCC registers MUST be ALLOWED for read.
+  const uint64_t requiredReadAddrs[] = {
+      0x25034000ULL,  // bank0 COMMON_HW_INFO
+      0x2503400cULL,  // bank0 COMMON_STATUS0
+      0x2580c004ULL,  // broadcast SCID 12 (ISLAND1) TRP_STATUS
+      0x25821060ULL,  // broadcast SCID 12 TRP_ATTR0 (res_ways)
+      0x25821064ULL,  // broadcast SCID 12 TRP_ATTR1 (cfg)
+      0x25821130ULL,  // broadcast SCID 12 TRP_ATTR2 (bonus_ways)
+      0x25801004ULL,  // broadcast SCID 1 (CPUSS) TRP_STATUS
+      0x25809004ULL,  // broadcast SCID 9 (GPU) TRP_STATUS
+      0x2580b004ULL,  // broadcast SCID 11 (GPUHTW) TRP_STATUS
+      0x25821f00ULL,  // broadcast DIS_CAP
+      0x25821f20ULL,  // broadcast WR_SCID_EN
+      0x25821f2cULL,  // broadcast WR_SCID_CACHE_EN
+  };
+  for (uint64_t addr : requiredReadAddrs) {
+    assert(p.validateMmio(addr, 4u, false) == Status::Ok);
+    assert(p.validateMmio(addr, 4u, true) == Status::ReadOnly);
+    assert(p.validateMmio(addr, 1u, true) == Status::ReadOnly);
+    assert(p.validateMmio(addr, 2u, true) == Status::ReadOnly);
+    if ((addr & 7u) == 0u) {
+      assert(p.validateMmio(addr, 8u, false) == Status::Ok);
+      assert(p.validateMmio(addr, 8u, true) == Status::ReadOnly);
+    }
+  }
+
+  // Exact window boundaries
+  assert(p.validateMmio(0x25033ffcULL, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(0x25035000ULL, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(0x257ffffcULL, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(0x25822000ULL, 4u, false) == Status::OutOfRange);
+  assert(p.validateMmio(0x25034ffcULL, 4u, false) == Status::Ok);
+  assert(p.validateMmio(0x25034ffcULL, 4u, true) == Status::ReadOnly);
+  assert(p.validateMmio(0x25821ffcULL, 4u, false) == Status::Ok);
+  assert(p.validateMmio(0x25821ffcULL, 4u, true) == Status::ReadOnly);
+
+  // Defense-in-depth: even adding an overlapping RW allow entry MUST remain read-only.
+  assert(p.addAllow(0x25034000ULL, 0x1000ULL, kFlagNone, "evil-llcc-rw"));
+  assert(p.addAllow(0x25000000ULL, 0x00900000ULL, kFlagNone, "cache-controller@25000000"));
+  for (uint32_t i = 0u; i < p.allowCount; ++i) {
+    RangeOut ro{};
+    assert(p.getRange(kRangeAllowMmio, i, &ro));
+    assert((ro.flags & kFlagReadOnly) != 0u);
+  }
+  for (uint64_t addr : requiredReadAddrs) {
+    assert(p.validateMmio(addr, 4u, true) == Status::ReadOnly);
+  }
+  // Even an unallowed write to an LLCC address on a bare policy is rejected as ReadOnly.
+  Policy bare;
+  bare.gateSources = kGateBootArg;
+  assert(bare.addDeny(kDramBase, kDramSize, kFlagSystemDram, "memory"));
+  assert(bare.validateMmio(0x25034000ULL, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(0x25821060ULL, 4u, true) == Status::ReadOnly);
+  assert(bare.validateMmio(0x25034000ULL, 4u, false) == Status::OutOfRange);
+
+  // DRAM and llcc-lpi@ff800000 reserved-memory MUST remain REJECTED for both read and write.
+  assert(p.addAllow(0xff800000ULL, 0x00380000ULL, kFlagNone, "evil-llcc-lpi-allow"));
+  assert(p.validateMmio(0xff800000ULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0xff800000ULL, 4u, true) == Status::DramExcluded);
+  assert(p.validateMmio(0xffb7fffcULL, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(0xffb7fffcULL, 4u, true) == Status::DramExcluded);
+  assert(p.validateMmio(kDramBase, 4u, false) == Status::DramExcluded);
+  assert(p.validateMmio(kDramBase, 4u, true) == Status::DramExcluded);
+}
+
 void testRangeEnumeration()
 {
   Policy p = makeBasePolicy();
@@ -470,6 +550,7 @@ int main()
   testRegNamesLookup();
   testBusRangesTranslation();
   testDtRegParsingAndAuditFormat();
+  testSm8635LlccReadOnly();
   testRangeEnumeration();
   printf("MuyuDevProxy host policy tests PASSED\n");
   return 0;

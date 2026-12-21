@@ -197,6 +197,21 @@ class DevProxyClientTests(unittest.TestCase):
         self.assertTrue(fake_proc.stdout.closed)
         self.assertTrue(fake_proc.stderr.closed)
 
+    def test_llcc_read_only_and_reserved_deny(self) -> None:
+        llcc_addrs = (0x25034000, 0x2503400C, 0x2580C004, 0x25821060, 0x25821064, 0x25821130)
+        for addr in llcc_addrs:
+            self.assertEqual(self.client.mmio_read(addr, 4), 0)
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_write(addr, 0x1234, 4)
+            self.assertEqual(ctx.exception.status, Status.READ_ONLY)
+        for addr in (0xFF800000, 0xFFB7FFFC, 0x80000000):
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_read(addr, 4)
+            self.assertEqual(ctx.exception.status, Status.DRAM_EXCLUDED)
+            with self.assertRaises(DevProxyError) as ctx:
+                self.client.mmio_write(addr, 1, 4)
+            self.assertEqual(ctx.exception.status, Status.DRAM_EXCLUDED)
+
     def test_cli_mock_and_dry_run(self) -> None:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

@@ -27,6 +27,32 @@ constexpr uint32_t kSpmiMaxPeriph = 0xffu;
 constexpr uint32_t kSpmiMaxBytes = 8u;
 constexpr uint32_t kSpmiRegSpace = 0x100u;
 
+// SM8635 (cliffs / muyu, qcom,llcc-v50) read-only LLCC windows.
+// Kept in lockstep with drivers/soc/gpu/package/MuyuGpuLlcc.h.
+constexpr uint64_t kSm8635LlccBank0CommonBase = 0x25034000ULL;
+constexpr uint64_t kSm8635LlccBank0CommonSize = 0x00001000ULL;
+constexpr uint64_t kSm8635LlccBroadcastBase = 0x25800000ULL;
+constexpr uint64_t kSm8635LlccBroadcastSize = 0x00022000ULL;
+
+struct StaticReadOnlyRange {
+  uint64_t base;
+  uint64_t size;
+  const char *name;
+};
+
+constexpr StaticReadOnlyRange kSm8635LlccReadOnlyRanges[] = {
+    {kSm8635LlccBank0CommonBase, kSm8635LlccBank0CommonSize, "llcc-bank0-common"},
+    {kSm8635LlccBroadcastBase, kSm8635LlccBroadcastSize, "llcc-broadcast"},
+};
+
+inline bool isReadOnlyLlccName(const char *name)
+{
+  if (!name || name[0] == '\0') return false;
+  return strncmp(name, "cache-controller", 16) == 0 ||
+         strncmp(name, "llcc-bank0-common", 17) == 0 ||
+         strncmp(name, "llcc-broadcast", 14) == 0;
+}
+
 // External method selectors for MuyuDevProxyUserClient.
 enum Selector : uint32_t {
   kSelGetInfo = 0,
@@ -221,6 +247,14 @@ inline bool rangesOverlap(uint64_t aBase, uint64_t aSize, uint64_t bBase, uint64
   const uint64_t aLast = aBase + (aSize - 1u);
   const uint64_t bLast = bBase + (bSize - 1u);
   return aBase <= bLast && bBase <= aLast;
+}
+
+inline bool overlapsLlccReadOnly(uint64_t addr, uint64_t size)
+{
+  for (const auto &r : kSm8635LlccReadOnlyRanges) {
+    if (rangesOverlap(addr, size, r.base, r.size)) return true;
+  }
+  return false;
 }
 
 // Overflow-safe half-open containment: [addr, addr+size) subset of [base, base+containerSize).
@@ -505,6 +539,10 @@ class Policy {
   bool addAllow(uint64_t base, uint64_t size, uint32_t flags, const char *name)
   {
     if (size == 0u || !rangeFits64(base, size) || allowCount >= kMaxAllowRanges) return false;
+    // Enforce strictly read-only for any LLCC node or range overlapping SM8635 LLCC windows.
+    if (isReadOnlyLlccName(name) || overlapsLlccReadOnly(base, size)) {
+      flags |= kFlagReadOnly;
+    }
     Range &r = allow[allowCount++];
     r.base = base;
     r.size = size;
@@ -512,6 +550,29 @@ class Policy {
     r.reserved = 0u;
     copyName(r.name, name);
     return true;
+  }
+
+  // Register canonical SM8635 LLCC read-only telemetry windows even when ADT omits
+  // cache-controller@25000000. Deny table always takes precedence.
+  uint32_t registerReadOnlyLlccRanges()
+  {
+    if (!isDenyReady()) return 0u;
+    uint32_t added = 0u;
+    for (const auto &r : kSm8635LlccReadOnlyRanges) {
+      if (overlapsDeny(r.base, r.size)) continue;
+      bool exists = false;
+      for (uint32_t i = 0u; i < allowCount; ++i) {
+        if (allow[i].base == r.base && allow[i].size == r.size) {
+          allow[i].flags |= kFlagReadOnly;
+          exists = true;
+          break;
+        }
+      }
+      if (!exists && addAllow(r.base, r.size, kFlagReadOnly, r.name)) {
+        ++added;
+      }
+    }
+    return added;
   }
 
   bool addRpmh(uint64_t base, uint64_t size, uint32_t flags, const char *name)
@@ -556,6 +617,9 @@ class Policy {
     if (!rangeFits64(addr, uint64_t(width))) return Status::Overflow;
     // Fail-closed: DRAM / system memory / reserved-memory exclusions ALWAYS win.
     if (overlapsDeny(addr, uint64_t(width))) return Status::DramExcluded;
+    // Defense-in-depth: SM8635 LLCC windows are ALWAYS read-only, even for root
+    // or if an allow entry lacked kFlagReadOnly.
+    if (isWrite && overlapsLlccReadOnly(addr, uint64_t(width))) return Status::ReadOnly;
     for (uint32_t i = 0u; i < allowCount; ++i) {
       if (isRangeContained(addr, uint64_t(width), allow[i].base, allow[i].size)) {
         if (isWrite && (allow[i].flags & kFlagReadOnly)) return Status::ReadOnly;

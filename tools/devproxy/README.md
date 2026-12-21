@@ -42,6 +42,27 @@ One UTF-8 JSON object per line (`\n`-terminated). Every response includes intege
 | 11 | `IO_ERROR` | Mapping/transport/bus error |
 | 12 | `TIMEOUT` | Bus transaction timeout |
 
+## Remote Helper (`muyu-devproxy-helper`)
+
+Build on macOS (links `IOKit` + `CoreFoundation`):
+
+```bash
+make -C tools/devproxy
+# Cross-build for target arm64e macOS 14+:
+clang++ -target arm64e-apple-macos14.0 -isysroot "$MACOS_SDK" \
+  -std=c++20 -O2 -Wall -Wextra -Werror \
+  -I drivers/common/MuyuDevProxy \
+  tools/devproxy/muyu-devproxy-helper.cpp \
+  -framework IOKit -framework CoreFoundation -o muyu-devproxy-helper
+rcodesign sign --config-file /dev/null --binary-identifier org.muyu.devproxy-helper muyu-devproxy-helper
+```
+
+Host dry-run self-test (ASan/UBSan, zero IOKit access):
+
+```bash
+make -C tools/devproxy host-test
+```
+
 ## Examples
 
 ```bash
@@ -53,6 +74,14 @@ python3 -m tools.devproxy --mock --dry-run mmio-write 0x0c400000 0x1234 --width 
 python3 -m tools.devproxy --ssh root@<device> ranges
 python3 -m tools.devproxy --ssh root@<device> spmi-read 0 0x01 0x04 --count 2
 python3 -m tools.devproxy --ssh root@<device> rpmh-read 0x17a20000 --width 4
+
+# Read-only SM8635 LLCC registers
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25034000 --width 4  # COMMON_HW_INFO
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x2503400c --width 4  # COMMON_STATUS0
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x2580c004 --width 4  # SCID 12 TRP_STATUS
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821060 --width 4  # SCID 12 TRP_ATTR0
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821064 --width 4  # SCID 12 TRP_ATTR1
+python3 -m tools.devproxy --ssh root@<device> mmio-read 0x25821130 --width 4  # SCID 12 TRP_ATTR2
 ```
 
 ## Tests
