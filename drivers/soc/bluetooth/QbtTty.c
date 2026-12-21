@@ -582,10 +582,45 @@ static int bt_lemask_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 
+static int bt_coex_clamp_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    int value = (int)__atomic_load_n(&qbt_bt_coex_clamp, __ATOMIC_RELAXED);
+    int error = SYSCTL_OUT(req, &value, sizeof value);
+    if (error || !req->newptr) return error;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    int requested = 0;
+    error = SYSCTL_IN(req, &requested, sizeof requested);
+    if (error) return error;
+    if (requested != 0 && requested != 1) return EINVAL;
+    __atomic_store_n(&qbt_bt_coex_clamp, (uint32_t)requested, __ATOMIC_RELEASE);
+    BT_LOG("Sm8750Bluetooth: bt-coex: machdep.sm8750_bt_coex_clamp=%d", requested);
+    bt_kick();
+    return 0;
+}
+
+static int bt_le_dedup_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp,arg1,arg2)
+    int value = (int)__atomic_load_n(&qbt_bt_le_dedup, __ATOMIC_RELAXED);
+    int error = SYSCTL_OUT(req, &value, sizeof value);
+    if (error || !req->newptr) return error;
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    int requested = 0;
+    error = SYSCTL_IN(req, &requested, sizeof requested);
+    if (error) return error;
+    if (requested != 0 && requested != 1) return EINVAL;
+    __atomic_store_n(&qbt_bt_le_dedup, (uint32_t)requested, __ATOMIC_RELEASE);
+    BT_LOG("Sm8750Bluetooth: bt-dedup: machdep.sm8750_bt_le_dedup=%d", requested);
+    bt_kick();
+    return 0;
+}
+
 /* XNU's node macros make permanent OIDs for kernel startup. Kexts register
  * non-permanent, versioned OIDs at run time and unregister them on stop. */
 SYSCTL_DECL(_machdep);
 static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid,bt_uptime_oid,bt_baseline_oid,bt_lemask_oid;
+static struct sysctl_oid bt_coex_clamp_oid,bt_le_dedup_oid;
 static bool bt_sysctls_registered;
 static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,int type,
                                sysctl_handler_t handler,const char *format,const char *description)
@@ -621,6 +656,8 @@ void qbt_transport_unregister_sysctls(void)
     bt_tty_wake_writers();
     lck_mtx_unlock(&bt_tty_lock);
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
+    sysctl_unregister_oid(&bt_le_dedup_oid);
+    sysctl_unregister_oid(&bt_coex_clamp_oid);
     sysctl_unregister_oid(&bt_lemask_oid);
     sysctl_unregister_oid(&bt_power_on_oid);
     sysctl_unregister_oid(&bt_firmware_oid);
@@ -666,6 +703,10 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     bt_tty_register_oid(&bt_power_on_oid,"sm8750_bt_power_on",CTLTYPE_INT,bt_tty_power_on_sysctl,"I","WCN7850 startup request");
     bt_tty_register_oid(&bt_lemask_oid, "sm8750_bt_lemask", CTLTYPE_INT|CTLFLAG_WR, bt_lemask_sysctl, "I",
                         "OR LE Data Length Change and PHY Update Complete into the host LE event mask (0 off, 1 on)");
+    bt_tty_register_oid(&bt_coex_clamp_oid, "sm8750_bt_coex_clamp", CTLTYPE_INT|CTLFLAG_WR, bt_coex_clamp_sysctl, "I",
+                        "Clamp LE scan duty cycle via BtCoex.h for 2.4 GHz coex (0 off, 1 on)");
+    bt_tty_register_oid(&bt_le_dedup_oid, "sm8750_bt_le_dedup", CTLTYPE_INT|CTLFLAG_WR, bt_le_dedup_sysctl, "I",
+                        "Force filter_duplicates=1 on LE scan enable 0x200c/0x2042 (0 off, 1 on)");
     if(qbt_bt_trace_enabled)
         bt_tty_register_oid(&bt_uptime_oid,"sm8750_bt_uptime_ms",CTLTYPE_QUAD,bt_uptime_sysctl,"Q","BT observation monotonic milliseconds");
     if(qbt_bt_wait_baseline)

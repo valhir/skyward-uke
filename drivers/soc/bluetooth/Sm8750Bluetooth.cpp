@@ -66,6 +66,8 @@ volatile int32_t sm8750_bt_stage = 0;
 bool qbt_bt_trace_enabled = false;
 bool qbt_bt_wait_baseline = false;
 volatile uint32_t qbt_bt_lemask = 1;
+volatile uint32_t qbt_bt_coex_clamp = 0;
+volatile uint32_t qbt_bt_le_dedup = 0;
 
 uint64_t qbt_bt_uptime_ms(void)
 {
@@ -913,9 +915,12 @@ bool Sm8750Bluetooth::start(IOService *provider)
   qbt_bt_wait_baseline = gArgs.level == 5 && qbt_bt_trace_enabled &&
                         bootArg("sm8750-bt-wait-baseline", 0) == 1;
   qbt_bt_lemask = bootArg("sm8750-bt-lemask", 1) == 1 ? 1 : 0;
+  qbt_bt_coex_clamp = bootArg("sm8750-bt-coex-clamp", 0) == 1 ? 1u : 0u;
+  qbt_bt_le_dedup = bootArg("sm8750-bt-le-dedup", 0) == 1 ? 1u : 0u;
   if (gArgs.level == 5) {
-    note("bt-lemask1: sm8750-bt-lemask=%u sm8750-bt-sco-mode=%u (1=hw mSBC<->PCM over HCI, 0=transparent)",
-         qbt_bt_lemask, gArgs.scoMode);
+    note("bt-lemask1: sm8750-bt-lemask=%u sm8750-bt-sco-mode=%u (1=hw mSBC<->PCM over HCI, 0=transparent) "
+         "sm8750-bt-coex-clamp=%u sm8750-bt-le-dedup=%u",
+         qbt_bt_lemask, gArgs.scoMode, qbt_bt_coex_clamp, qbt_bt_le_dedup);
   }
   if (qbt_bt_trace_enabled) {
     thread_t sampler = nullptr;
@@ -1215,14 +1220,19 @@ void Sm8750Bluetooth::flushRx(Port &p)
 {
   drainShimRx();
   observeAndStripRx(p);
-  while (fObserved && !(fShim->rxFramer.pos == 0 && fShim->rxAvailable())) {
+  while ((fObserved || fShim->rxFramer.evFlush) &&
+         !(fShim->rxFramer.pos == 0 && !fShim->rxFramer.evFlush && fShim->rxAvailable())) {
+    const bool evFlushBefore = fShim->rxFramer.evFlush;
+    const uint8_t evPosBefore = fShim->rxFramer.evPos;
     const size_t taken = fShim->forwardRealRx(gStream, fObserved, [](const uint8_t *buf, size_t len) -> size_t {
       return qbt_transport_receive(buf, uint32_t(len));
     });
-    if (!taken) break;
-    memmove(gStream, gStream + taken, p.rawHave - taken);
-    p.rawHave -= taken;
-    fObserved -= taken;
+    if (!taken && fShim->rxFramer.evFlush == evFlushBefore && fShim->rxFramer.evPos == evPosBefore) break;
+    if (taken) {
+      memmove(gStream, gStream + taken, p.rawHave - taken);
+      p.rawHave -= taken;
+      fObserved -= taken;
+    }
     drainShimRx();
     if (p.rawHave > fObserved) observeAndStripRx(p);
   }
@@ -1292,6 +1302,12 @@ void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
   setProperty("sm8750-bt-h4-sco-dropped", fShim->scoTxDropped, 64);
   setProperty("sm8750-bt-h4-tx-oversized", fShim->txOversizedDropped, 64);
   setProperty("sm8750-bt-h4-le-evictions", fShim->leHandleEvictions, 64);
+  setProperty("sm8750-bt-coex-clamp", (unsigned long long)__atomic_load_n(&qbt_bt_coex_clamp, __ATOMIC_RELAXED), 32);
+  setProperty("sm8750-bt-coex-clamps", (unsigned long long)fShim->coex.clamps, 64);
+  setProperty("sm8750-bt-coex-restores", (unsigned long long)fShim->coex.restores, 64);
+  setProperty("sm8750-bt-coex-swallowed", fShim->coexSwallowed, 64);
+  setProperty("sm8750-bt-le-dedup", (unsigned long long)__atomic_load_n(&qbt_bt_le_dedup, __ATOMIC_RELAXED), 32);
+  setProperty("sm8750-bt-le-dedup-forced", fShim->leScanDedupForced, 64);
   fUartIrq.publish(this);
   setProperty("sm8750-bt-h4-backpressure", p.backpressurePolls, 64);
   const auto &framing = fRxDecoder.stats();
@@ -1300,11 +1316,13 @@ void Sm8750Bluetooth::publishStatsIfDue(const Port &p)
   setProperty("sm8750-bt-h4-ibs", framing.ibs, 64);
   note("bt-path1: H4 stats rx=%llu tx=%llu packets=%llu/%llu completions=%llu LE-reports=%llu "
        "retained=%lu backpressure=%llu TX-timeouts=%u resyncs=%llu oversized=%llu "
-       "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu(drop=%llu)",
+       "IBS=%llu(s=%llu/w=%llu/a=%llu/txW=%llu/txA=%llu) SCO=%llu/%llu(drop=%llu) "
+       "COEX=%u/%u/%llu DEDUP=%llu",
        p.rxBytes, p.txBytes, fRxPackets, fTxPackets, fCompletions, fLeReports,
        (unsigned long)p.rawHave, p.backpressurePolls, p.txTimeouts, framing.resyncs, framing.oversized,
        framing.ibs, fIbs.sleepInds, fIbs.wakeInds, fIbs.wakeAcksRx, fIbs.wakeIndsSent, fIbs.wakeAcksSent,
-       fScoTxPackets, fScoRxPackets, fShim->scoTxDropped);
+       fScoTxPackets, fScoRxPackets, fShim->scoTxDropped,
+       fShim->coex.clamps, fShim->coex.restores, fShim->coexSwallowed, fShim->leScanDedupForced);
 }
 
 void Sm8750Bluetooth::pump()
@@ -1323,7 +1341,11 @@ void Sm8750Bluetooth::pump()
     }
   };
   const bool lemask = qbt_bt_lemask == 1;
+  const bool coexClamp = __atomic_load_n(&qbt_bt_coex_clamp, __ATOMIC_RELAXED) == 1u;
+  const bool leDedup = __atomic_load_n(&qbt_bt_le_dedup, __ATOMIC_RELAXED) == 1u;
   fShim->enableLeReadyEvents = lemask;
+  fShim->coex.setWifiCoex(coexClamp);
+  fShim->forceLeScanDedup = leDedup;
   fShim->synthesizeLeReadyEvents = (gArgs.synthLeReady != 0);
   fShim->hwMsbcOverHci = (gArgs.scoMode != 0);
   flushRx(p);
@@ -1427,6 +1449,27 @@ void Sm8750Bluetooth::pump()
       (void)portPoll(p);
       traceRx();
       flushRx(p);
+    }
+    if (fShim->coex.updatePending && !hwCancelled(nullptr)) {
+      uint8_t coexCmd[kCoexSavedCmdMax];
+      const size_t coexLen = fShim->coex.buildPendingUpdate(coexCmd, sizeof(coexCmd));
+      if (coexLen > 0u) {
+        wakePeerForTx(p);
+        const int crc = portSend(p, coexCmd, uint32_t(coexLen), 1000);
+        if (!crc) {
+          fIbs.peerAsleep = false;
+          ++fTxPackets;
+          note("bt-coex: sent synthetic op=%04x len=%zu clamp=%u clamps=%u restores=%u",
+               le16(coexCmd + 1), coexLen, coexClamp ? 1u : 0u,
+               fShim->coex.clamps, fShim->coex.restores);
+        } else {
+          fShim->coex.swallowOpcode = 0u;
+          note("bt-coex: synthetic op=%04x TX failed (%d)", le16(coexCmd + 1), crc);
+        }
+        (void)portPoll(p);
+        traceRx();
+        flushRx(p);
+      }
     }
     if (__atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE)) {
       const bool wireIdle = !fShim->txPending() &&
@@ -1689,7 +1732,8 @@ void Sm8750Bluetooth::run()
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool idle = !fStopping && !fWant && !fPowerRequest && !fPowerOffRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
-                        !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending;
+                        !gB.port.rawHave && !qbt_transport_tx_pending() && !drainPending &&
+                        !(fShim->coex.updatePending && !fShim->coex.swallowOpcode);
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
       const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
                          (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
