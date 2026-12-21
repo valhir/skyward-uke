@@ -62,15 +62,18 @@ stop_soak_workload() {
 }
 
 find_esp_device_by_label() {
-    # Exact VolumeName lookup via `diskutil list -plist` (never unanchored regex).
+    # Exact MediaName ("Native ESP Media") / VolumeName / PartitionName lookup via `diskutil list -plist` (never substring).
     local label="$1"
+    local media_name="${2:-Native ESP Media}"
     local diskutil_bin="${MUYU_LAB_DISKUTIL_BIN:-diskutil}"
     if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
         return 1
     fi
-    "$diskutil_bin" list -plist 2>/dev/null | ESP_LABEL="$label" python3 - <<'PY'
+    "$diskutil_bin" list -plist 2>/dev/null | ESP_LABEL="$label" ESP_MEDIA="$media_name" python3 -c '
 import os, plistlib, sys
 label = os.environ["ESP_LABEL"]
+label_low = label.lower()
+media_name = os.environ.get("ESP_MEDIA", "Native ESP Media")
 raw = sys.stdin.buffer.read()
 if not raw:
     raise SystemExit(1)
@@ -78,21 +81,45 @@ try:
     doc = plistlib.loads(raw)
 except Exception:
     raise SystemExit(1)
-matches = []
+efi_fat = {"EFI", "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "DOS_FAT_32", "DOS_FAT_16", "DOS_FAT_12"}
+media_matches = []
+label_matches = []
 def walk(disks):
     for d in disks or ():
-        if d.get("VolumeName") == label and d.get("DeviceIdentifier"):
-            matches.append(d["DeviceIdentifier"])
-        walk(d.get("Partitions"))
-        walk(d.get("APFSVolumes"))
+        dev_id = d.get("DeviceIdentifier")
+        parts = d.get("Partitions") or ()
+        if dev_id:
+            if media_name and d.get("MediaName") == media_name:
+                if not parts:
+                    media_matches.append(dev_id)
+                else:
+                    fat_children = [
+                        p["DeviceIdentifier"] for p in parts
+                        if p.get("DeviceIdentifier") and str(p.get("Content") or "") in efi_fat
+                    ]
+                    media_matches.extend(fat_children if fat_children else [dev_id])
+            vol = d.get("VolumeName")
+            pname = d.get("PartitionName")
+            if (isinstance(vol, str) and vol.lower() == label_low) or (
+                isinstance(pname, str) and pname.lower() == label_low
+            ):
+                label_matches.append(dev_id)
+        walk(parts)
 walk(doc.get("AllDisksAndPartitions"))
-if len(matches) != 1:
-    if len(matches) > 1:
-        sys.stderr.write(f"ambiguous ESP label {label!r}: {matches}\n")
-        raise SystemExit(2)
-    raise SystemExit(1)
-print(f"/dev/{matches[0]}")
-PY
+if len(media_matches) > 1:
+    sys.stderr.write(f"ambiguous ESP media {media_name!r}: {media_matches}\n")
+    raise SystemExit(2)
+if len(media_matches) == 1:
+    print(f"/dev/{media_matches[0]}")
+    raise SystemExit(0)
+if len(label_matches) > 1:
+    sys.stderr.write(f"ambiguous ESP label {label!r}: {label_matches}\n")
+    raise SystemExit(2)
+if len(label_matches) == 1:
+    print(f"/dev/{label_matches[0]}")
+    raise SystemExit(0)
+raise SystemExit(1)
+'
 }
 
 verify_esp_device() {
@@ -102,7 +129,7 @@ verify_esp_device() {
     if ! command -v "$diskutil_bin" >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
         return 1
     fi
-    "$diskutil_bin" info -plist "$dev" 2>/dev/null | python3 - <<'PY'
+    "$diskutil_bin" info -plist "$dev" 2>/dev/null | python3 -c '
 import plistlib, sys
 raw = sys.stdin.buffer.read()
 if not raw:
@@ -128,7 +155,7 @@ is_fat_fs = (fs_type in allowed_fs) or ("ms-dos" in fs_name) or ("fat" in fs_nam
 if not (is_efi_or_fat_content or is_fat_fs):
     sys.stderr.write(f"refusing non-ESP partition: content={content!r} fs_type={fs_type!r} fs_name={fs_name!r}\n")
     raise SystemExit(1)
-PY
+'
 }
 
 now_ms() {
@@ -547,10 +574,11 @@ atomic_replace_one() {
 cmd_deploy() {
     local start_ms; start_ms="$(now_ms)"
     local boot_bin="" expect_sha="" config_plist="" expect_cfg_sha=""
-    local esp_dev="" esp_label="${MUYU_ESP_LABEL:-MACOS_ESP}" esp_mount=""
-    local dest_rel="EFI/DARWIN/BOOT.BIN" prev_rel="EFI/DARWIN/BOOT.PREV.BIN"
+    local esp_dev="" esp_label="${MUYU_ESP_LABEL:-MACOS_ESP}" esp_media="${MUYU_ESP_MEDIA:-Native ESP Media}" esp_mount=""
+    local dest_rel="" prev_rel=""
     local cfg_dest_rel="EFI/DARWIN/config.plist" cfg_prev_rel="EFI/DARWIN/config.prev.plist"
     local dry_run=0 no_unmount=0 skip_plist_lint=0
+    local legacy_swap=0 require_arm=0 trial_arm_cmd="${MUYU_LAB_TRIAL_ARM_CMD:-}"
 
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -560,10 +588,15 @@ cmd_deploy() {
             --expect-config-sha256) expect_cfg_sha="$2"; shift 2 ;;
             --esp-dev) esp_dev="$2"; shift 2 ;;
             --esp-label) esp_label="$2"; shift 2 ;;
+            --esp-media) esp_media="$2"; shift 2 ;;
             --esp-mount) esp_mount="$2"; shift 2 ;;
             --dest-rel) dest_rel="$2"; shift 2 ;;
             --prev-rel) prev_rel="$2"; shift 2 ;;
             --config-dest-rel) cfg_dest_rel="$2"; shift 2 ;;
+            --trial-boot) legacy_swap=0; shift ;;
+            --legacy-swap) legacy_swap=1; shift ;;
+            --trial-arm-cmd) trial_arm_cmd="$2"; shift 2 ;;
+            --require-arm) require_arm=1; shift ;;
             --dry-run) dry_run=1; shift ;;
             --no-unmount) no_unmount=1; shift ;;
             --skip-plist-lint) skip_plist_lint=1; shift ;;
@@ -573,6 +606,16 @@ cmd_deploy() {
                 ;;
         esac
     done
+
+    local deploy_mode="trial"
+    if [ "$legacy_swap" = "1" ]; then
+        deploy_mode="legacy-swap"
+        [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.BIN"
+        [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.PREV.BIN"
+    else
+        [ -n "$dest_rel" ] || dest_rel="EFI/DARWIN/BOOT.NEXT.BIN"
+        [ -n "$prev_rel" ] || prev_rel="EFI/DARWIN/BOOT.NEXT.PREV.BIN"
+    fi
 
     if [ -z "$boot_bin" ] && [ -z "$config_plist" ]; then
         printf '{"ok":false,"command":"deploy","error":"at least one of --boot-bin or --config-plist is required"}\n'
@@ -599,9 +642,9 @@ cmd_deploy() {
             _DEPLOY_MOUNTPOINT="/Volumes/${esp_label}"
         else
             if [ -z "$esp_dev" ]; then
-                local lookup_err=""
-                if ! esp_dev="$(find_esp_device_by_label "$esp_label" 2>/dev/null)"; then
-                    printf '{"ok":false,"command":"deploy","error":"could not uniquely locate ESP device by label; pass --esp-dev or --esp-mount","esp_label":%s}\n' "$(json_str "$esp_label")"
+                if ! esp_dev="$(find_esp_device_by_label "$esp_label" "$esp_media" 2>/dev/null)"; then
+                    printf '{"ok":false,"command":"deploy","error":"could not uniquely locate ESP device by media/label; pass --esp-dev or --esp-mount","esp_label":%s,"esp_media":%s}\n' \
+                        "$(json_str "$esp_label")" "$(json_str "$esp_media")"
                     return 1
                 fi
             fi
@@ -634,7 +677,7 @@ cmd_deploy() {
 
     local effective_mount="$_DEPLOY_MOUNTPOINT"
     local overall_ok="true" rc=0
-    local boot_json="null" cfg_json="null"
+    local boot_json="null" cfg_json="null" trial_json="null"
     if [ -n "$boot_bin" ]; then
         if ! boot_json="$(atomic_replace_one "$boot_bin" "${effective_mount}/${dest_rel}" "${effective_mount}/${prev_rel}" "$expect_sha" "$dry_run")"; then
             overall_ok="false"
@@ -647,6 +690,37 @@ cmd_deploy() {
             rc=1
         fi
     fi
+    if [ "$deploy_mode" = "trial" ] && [ -n "$boot_bin" ] && [ "$overall_ok" = "true" ]; then
+        local staged_sha staged_bytes sha_prefix armed="false" arm_method="unavailable"
+        staged_sha="$(sha256_file "$boot_bin")"
+        staged_bytes="$(file_size_bytes "$boot_bin")"
+        sha_prefix="${staged_sha:0:16}"
+        if [ "$dry_run" = "1" ]; then
+            arm_method="dry_run"
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":true,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":%s}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes" "$(json_str "$arm_method")")"
+        elif [ -n "$trial_arm_cmd" ]; then
+            if eval "$trial_arm_cmd \"$staged_sha\" \"$staged_bytes\" \"$effective_mount\"" >/dev/null 2>&1; then
+                armed="true"
+                arm_method="cmd"
+                trial_json="$(printf '{"mode":"trial","armed":true,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":%s}' \
+                    "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes" "$(json_str "$arm_method")")"
+            else
+                overall_ok="false"
+                rc=1
+                trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"cmd","error":"trial arm command failed"}' \
+                    "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+            fi
+        elif [ "$require_arm" = "1" ]; then
+            overall_ok="false"
+            rc=1
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"unavailable","error":"no trial arm command configured"}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+        else
+            trial_json="$(printf '{"mode":"trial","armed":false,"dry_run":false,"dest_rel":%s,"sha256_prefix":%s,"bundle_bytes":%s,"arm_method":"unavailable"}' \
+                "$(json_str "$dest_rel")" "$(json_str "$sha_prefix")" "$staged_bytes")"
+        fi
+    fi
 
     cleanup_deploy_mount
     trap - EXIT INT TERM
@@ -655,15 +729,18 @@ cmd_deploy() {
     local end_ms elapsed_ms
     end_ms="$(now_ms)"
     elapsed_ms=$((end_ms - start_ms))
-    printf '{"ok":%s,"command":"deploy","timestamp":%s,"dry_run":%s,"esp":{"device":%s,"label":%s,"mount_point":%s,"unmounted":%s},"boot_bin":%s,"config_plist":%s,"elapsed_ms":%s}\n' \
+    printf '{"ok":%s,"command":"deploy","mode":%s,"timestamp":%s,"dry_run":%s,"esp":{"device":%s,"label":%s,"media":%s,"mount_point":%s,"unmounted":%s},"boot_bin":%s,"trial_boot":%s,"config_plist":%s,"elapsed_ms":%s}\n' \
         "$overall_ok" \
+        "$(json_str "$deploy_mode")" \
         "$(json_str "$(iso_now)")" \
         "$([ "$dry_run" = "1" ] && echo true || echo false)" \
         "$(json_str "${esp_dev:-__NULL__}")" \
         "$(json_str "$esp_label")" \
+        "$(json_str "$esp_media")" \
         "$(json_str "$effective_mount")" \
         "$unmounted" \
         "$boot_json" \
+        "$trial_json" \
         "$cfg_json" \
         "$elapsed_ms"
     return "$rc"

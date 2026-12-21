@@ -39,4 +39,5 @@ constexpr unsigned kUfsSpi = 265;
 constexpr char kRootName[] = "macos_root";
 constexpr char kDataName[] = "macos_data";
 constexpr char kNvramName[] = "macos_nvram";
+constexpr char kEspName[] = "macos_esp";
 #endif

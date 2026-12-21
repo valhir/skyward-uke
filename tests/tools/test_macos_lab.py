@@ -90,6 +90,7 @@ class MuyuLabDeployTests(unittest.TestCase):
             proc = subprocess.run(
                 [
                     str(MUYU_LAB), "deploy",
+                    "--legacy-swap",
                     "--boot-bin", str(src),
                     "--expect-sha256", new_sha,
                     "--config-plist", str(cfg),
@@ -100,6 +101,7 @@ class MuyuLabDeployTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             data = json.loads(proc.stdout)
             self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], "legacy-swap")
             self.assertTrue(data["boot_bin"]["verified"])
             self.assertEqual(data["boot_bin"]["readback_sha256"], new_sha)
             self.assertEqual(data["boot_bin"]["prev_sha256"], old_sha)
@@ -108,6 +110,147 @@ class MuyuLabDeployTests(unittest.TestCase):
             self.assertEqual((darwin / "BOOT.PREV.BIN").read_bytes(), old_bytes)
             self.assertFalse((darwin / "BOOT.BIN.new").exists())
             self.assertTrue((darwin / "config.plist").is_file())
+
+    def test_deploy_trial_boot_default_and_arm_hook(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_primary = b"known-good-boot-bin"
+            next_bytes = b"candidate-trial-boot-next-bin"
+            next_sha = hashlib.sha256(next_bytes).hexdigest()
+
+            src = root / "BOOT.BIN"
+            src.write_bytes(next_bytes)
+            esp = root / "esp"
+            darwin = esp / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            (darwin / "BOOT.BIN").write_bytes(old_primary)
+
+            arm_log = root / "arm.log"
+            arm_script = root / "arm.sh"
+            arm_script.write_text(
+                "#!/bin/sh\n"
+                f'printf "%s %s %s\\n" "$1" "$2" "$3" > "{arm_log}"\n',
+                encoding="utf-8",
+            )
+            arm_script.chmod(0o755)
+
+            proc = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--boot-bin", str(src),
+                    "--expect-sha256", next_sha,
+                    "--esp-mount", str(esp),
+                    "--trial-arm-cmd", str(arm_script),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            data = json.loads(proc.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["mode"], "trial")
+            self.assertTrue(data["boot_bin"]["verified"])
+            self.assertEqual(data["trial_boot"]["mode"], "trial")
+            self.assertTrue(data["trial_boot"]["armed"])
+            self.assertEqual(data["trial_boot"]["sha256_prefix"], next_sha[:16])
+            self.assertEqual(data["trial_boot"]["bundle_bytes"], len(next_bytes))
+            # Primary BOOT.BIN must remain untouched; candidate written to BOOT.NEXT.BIN.
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), old_primary)
+            self.assertEqual((darwin / "BOOT.NEXT.BIN").read_bytes(), next_bytes)
+            self.assertFalse((darwin / "BOOT.NEXT.BIN.new").exists())
+            recorded = arm_log.read_text(encoding="utf-8").strip().split()
+            self.assertEqual(recorded, [next_sha, str(len(next_bytes)), str(esp)])
+
+    def test_deploy_trial_boot_arm_failure_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "BOOT.BIN"
+            src.write_bytes(b"trial-payload")
+            esp = root / "esp"
+            (esp / "EFI" / "DARWIN").mkdir(parents=True)
+            proc = subprocess.run(
+                [
+                    str(MUYU_LAB), "deploy",
+                    "--boot-bin", str(src),
+                    "--esp-mount", str(esp),
+                    "--trial-arm-cmd", "false",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            data = json.loads(proc.stdout)
+            self.assertFalse(data["ok"])
+            self.assertFalse(data["trial_boot"]["armed"])
+
+    def test_deploy_matches_native_esp_media_and_rejects_ambiguous(self) -> None:
+        import plistlib
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "BOOT.BIN"
+            src.write_bytes(b"esp-media-payload")
+
+            # 1. Exact MediaName "Native ESP Media" with whole-disk FAT32.
+            list_ok = root / "list_ok.plist"
+            list_ok.write_bytes(plistlib.dumps({
+                "AllDisksAndPartitions": [{
+                    "DeviceIdentifier": "disk4",
+                    "MediaName": "Native ESP Media",
+                    "Content": "DOS_FAT_32",
+                    "Partitions": [],
+                }],
+            }))
+            info_ok = root / "info_ok.plist"
+            info_ok.write_bytes(plistlib.dumps({
+                "DeviceIdentifier": "disk4",
+                "MediaName": "Native ESP Media",
+                "Content": "DOS_FAT_32",
+                "FilesystemType": "msdos",
+                "FilesystemName": "MS-DOS (FAT32)",
+            }))
+            mounted_target = root / "mounted-esp"
+            mock_diskutil = root / "diskutil-mock"
+            mock_diskutil.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "list" ] && [ "$2" = "-plist" ]; then cat "' + str(list_ok) + '"; exit 0; fi\n'
+                'if [ "$1" = "info" ] && [ "$2" = "-plist" ] && [ "$3" = "/dev/disk4" ]; then cat "' + str(info_ok) + '"; exit 0; fi\n'
+                'if [ "$1" = "mount" ] && [ "$2" = "-mountPoint" ]; then mkdir -p "$3/EFI/DARWIN"; printf "%s" "$4" > "' + str(mounted_target) + '"; exit 0; fi\n'
+                'if [ "$1" = "unmount" ]; then exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            mock_diskutil.chmod(0o755)
+            env = os.environ.copy()
+            env["MUYU_LAB_DISKUTIL_BIN"] = str(mock_diskutil)
+            p_ok = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--boot-bin", str(src)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stderr + p_ok.stdout)
+            d_ok = json.loads(p_ok.stdout)
+            self.assertTrue(d_ok["ok"])
+            self.assertEqual(d_ok["esp"]["device"], "/dev/disk4")
+            self.assertEqual(d_ok["esp"]["media"], "Native ESP Media")
+            self.assertEqual(mounted_target.read_text(encoding="utf-8"), "/dev/disk4")
+
+            # 2. Ambiguous duplicate "Native ESP Media" must fail closed.
+            list_dup = root / "list_dup.plist"
+            list_dup.write_bytes(plistlib.dumps({
+                "AllDisksAndPartitions": [
+                    {"DeviceIdentifier": "disk4", "MediaName": "Native ESP Media", "Partitions": []},
+                    {"DeviceIdentifier": "disk5", "MediaName": "Native ESP Media", "Partitions": []},
+                ],
+            }))
+            mock_diskutil.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "list" ] && [ "$2" = "-plist" ]; then cat "' + str(list_dup) + '"; exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            p_dup = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--boot-bin", str(src)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(p_dup.returncode, 0)
+            self.assertFalse(json.loads(p_dup.stdout)["ok"])
 
     def test_deploy_rejects_sha_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -634,6 +777,102 @@ class UsbNcmLabTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertIn("setup-ncm-tablet.sh", proc.stdout)
             self.assertIn("com.muyu.ncm", proc.stdout)
+
+
+class MuyuConfigEspTests(unittest.TestCase):
+    def _load_muyu_config(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        path = REPO_ROOT / "tools" / "muyu-config"
+        loader = SourceFileLoader("muyu_config_mod", str(path))
+        spec = spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def test_find_esp_device_exact_media_and_label_and_rejects_bad(self) -> None:
+        import plistlib
+        from unittest import mock
+        mc = self._load_muyu_config()
+
+        def fake_check_output(responses):
+            def _fn(cmd):
+                if cmd[:2] == ["diskutil", "list"]:
+                    return plistlib.dumps(responses["list"])
+                if cmd[:2] == ["diskutil", "info"]:
+                    dev = cmd[3]
+                    return plistlib.dumps(responses["info"][dev])
+                raise AssertionError(f"unexpected cmd: {cmd}")
+            return _fn
+
+        # 1. Exact Native ESP Media whole-disk match.
+        r_media = {
+            "list": {"AllDisksAndPartitions": [
+                {"DeviceIdentifier": "disk4", "MediaName": "Native ESP Media", "Partitions": []},
+                {"DeviceIdentifier": "disk9", "MediaName": "NOT Native ESP Media", "Partitions": []},
+            ]},
+            "info": {"/dev/disk4": {"Content": "DOS_FAT_32", "FilesystemType": "msdos", "MountPoint": "/tmp/esp"}},
+        }
+        with mock.patch.object(mc.subprocess, "check_output", side_effect=fake_check_output(r_media)):
+            self.assertEqual(mc._find_esp_device("macos_esp"), ("disk4", "/tmp/esp"))
+
+        # 2. Exact Native ESP Media with child FAT slice.
+        r_slice = {
+            "list": {"AllDisksAndPartitions": [{
+                "DeviceIdentifier": "disk4",
+                "MediaName": "Native ESP Media",
+                "Partitions": [{"DeviceIdentifier": "disk4s1", "Content": "EFI"}],
+            }]},
+            "info": {"/dev/disk4s1": {"Content": "EFI", "FilesystemType": "msdos"}},
+        }
+        with mock.patch.object(mc.subprocess, "check_output", side_effect=fake_check_output(r_slice)):
+            self.assertEqual(mc._find_esp_device("macos_esp"), ("disk4s1", None))
+
+        # 3. Substring label must NOT match.
+        r_sub = {
+            "list": {"AllDisksAndPartitions": [{
+                "DeviceIdentifier": "disk9",
+                "Partitions": [{"DeviceIdentifier": "disk9s1", "VolumeName": "NOT_MACOS_ESP_DATA", "Content": "DOS_FAT_32"}],
+            }]},
+            "info": {},
+        }
+        with mock.patch.object(mc.subprocess, "check_output", side_effect=fake_check_output(r_sub)):
+            with self.assertRaises(RuntimeError):
+                mc._find_esp_device("macos_esp")
+
+        # 4. Non-FAT filesystem rejected even if MediaName matches.
+        r_apfs = {
+            "list": {"AllDisksAndPartitions": [
+                {"DeviceIdentifier": "disk4", "MediaName": "Native ESP Media", "Partitions": []},
+            ]},
+            "info": {"/dev/disk4": {"Content": "Apple_APFS", "FilesystemType": "apfs"}},
+        }
+        with mock.patch.object(mc.subprocess, "check_output", side_effect=fake_check_output(r_apfs)):
+            with self.assertRaises(RuntimeError):
+                mc._find_esp_device("macos_esp")
+
+    def test_commit_config_preserves_prev_plist(self) -> None:
+        import plistlib
+        mc = self._load_muyu_config()
+        sample = REPO_ROOT / "boards" / "muyu" / "Sample.plist"
+        self.assertTrue(sample.is_file(), f"missing {sample}")
+        with tempfile.TemporaryDirectory() as td:
+            darwin = Path(td) / "EFI" / "DARWIN"
+            darwin.mkdir(parents=True)
+            cfg_path = darwin / "config.plist"
+            orig_bytes = sample.read_bytes()
+            cfg_path.write_bytes(orig_bytes)
+
+            data = plistlib.loads(orig_bytes)
+            data.setdefault("Misc", {}).setdefault("Boot", {})["Profile"] = "Balanced"
+            mc.commit_config(cfg_path, data)
+
+            prev_path = darwin / "config.prev.plist"
+            self.assertTrue(prev_path.is_file())
+            self.assertEqual(prev_path.read_bytes(), orig_bytes)
+            updated = plistlib.loads(cfg_path.read_bytes())
+            self.assertEqual(updated["Misc"]["Boot"]["Profile"], "Balanced")
 
 
 if __name__ == "__main__":

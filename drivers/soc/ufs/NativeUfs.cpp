@@ -64,6 +64,8 @@ extern const uint8_t verified_root_key[];
 #include <Sm8750SmmuLock.h>
 #include "../../../boot/guard/boot_guard.h"
 #include "../../../boot/guard/nvram_layout.h"
+#include "../../../boot/guard/trial_boot.h"
+#include "WriteRangePolicy.h"
 
 // Fixed UFS DMA / SMMU device page granule (4 KiB), distinct from CPU VM page size
 // (kept pinned at 4 KiB until TGran16 probing is completed on hardware).
@@ -94,9 +96,11 @@ static void rootDiagnosticFailure (const char *reason);
 //   native-ufs-recover=1       enable UfsReset.h host reset/restore recovery engine (default 0: quarantine-only)
 //   native-ufs-ah8=1           enable 150 ms runtime Auto-Hibern8 (AHIT 0xc96) + UHES/UHXS recovery (requires native-ufs-recover=1)
 //   native-ufs-coherent-dma=1  upgrade SMMU CBAR to 0x1f300 and replace per-I/O cache maintenance with dmb oshst/oshld
+//   native-ufs-esp=1           publish bounded macos_esp ("Native ESP Media") and read-only macos_nvram DBGC log ("Native NVRAM Log Media")
 static bool gRecoverEnabled = false;
 static bool gAh8Enabled = false;
 static bool gCoherentDma = false;
+static uint32_t gEspArg = 0;
 
 extern "C" {
 // Optional passive observer; absent in ordinary builds. It may run while a
@@ -1770,6 +1774,44 @@ extern "C" int native_ufs_nvram_write (uint32_t slot, const void *record)
   return ok;
 }
 
+// Trial-boot dual-slot metadata (boot/guard/trial_boot.h) in macos_nvram LBAs 2..3.
+// Strictly single-LBA FUA=1 writes gated by nvram_layout_is_trial_write().
+static bool trialSlot (uint32_t slot, uint64_t *lba)
+{
+  static_assert (TRIAL_BOOT_SLOTS == NVRAM_LAYOUT_TRIAL_LBA_COUNT,
+                 "macos_nvram LBAs 2..3 reserved for trial_boot dual-slot");
+  static_assert (TRIAL_BOOT_LBA_START == NVRAM_LAYOUT_TRIAL_LBA_START,
+                 "trial_boot LBA start must match nvram_layout.h");
+  if (!layoutReady () || !gHost.ready || slot >= NVRAM_LAYOUT_TRIAL_LBA_COUNT ||
+      !gAllowedLog.fits (NVRAM_LAYOUT_TRIAL_LBA_END)) return false;
+  *lba = gAllowedLog.first + NVRAM_LAYOUT_TRIAL_LBA_START + slot;
+  return true;
+}
+
+extern "C" int native_ufs_trial_read (uint32_t slot, void *record)
+{
+  uint64_t lba;
+  if (!record || !trialSlot (slot, &lba)) return 0;
+  uint8_t *block = static_cast<uint8_t *> (IOMalloc (TRIAL_BOOT_SLOT_BYTES));
+  if (!block) return 0;
+  const int ok = hostRead4k (0, lba, 1, block) == kIOReturnSuccess;
+  if (ok) memcpy (record, block, TRIAL_BOOT_RECORD_BYTES);
+  IOFree (block, TRIAL_BOOT_SLOT_BYTES);
+  return ok;
+}
+
+extern "C" int native_ufs_trial_write (uint32_t slot, const void *record)
+{
+  uint64_t lba;
+  if (!record || !trialSlot (slot, &lba)) return 0;
+  uint8_t *block = static_cast<uint8_t *> (IOMallocZero (TRIAL_BOOT_SLOT_BYTES));
+  if (!block) return 0;
+  memcpy (block, record, TRIAL_BOOT_RECORD_BYTES);
+  const int ok = hostWrite4k (0, lba, 1, block, true) == kIOReturnSuccess;
+  IOFree (block, TRIAL_BOOT_SLOT_BYTES);
+  return ok;
+}
+
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
 extern "C" unsigned native_ufs_store_gpt_check (void)
 {
@@ -1873,6 +1915,162 @@ public:
   bool readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, UfsWindowResult *outcome, bool *held);
 };
 OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
+
+// Bounded auxiliary partition block device (native-ufs-esp=1, default 0).
+// Exposes ONLY:
+//   - macos_esp ("Native ESP Media"): 4 KiB sectors, strictly bounded to [gAllowedEsp.first, gAllowedEsp.last];
+//     read/write only when NATIVE_UFS_DATA_WRITES=1 AND GPT CRC check passes, else read-only.
+//   - macos_nvram DBGC log ("Native NVRAM Log Media"): 4 KiB sectors, strictly bounded to
+//     [gAllowedLog.first + 4, gAllowedLog.first + 1027], ALWAYS read-only (BGRD/TRLB/reserved never exposed).
+// Whole LUN 0 and all stock Android partitions are never exposed.
+class NativeUfsAuxBlock : public IOBlockStorageDevice {
+  OSDeclareDefaultStructors (NativeUfsAuxBlock)
+  NativeUfs *controller = nullptr;
+  uint64_t firstLba = 0;
+  uint64_t lastLba = 0;
+  uint64_t totalBlocks = 0;
+  bool writable = false;
+  bool online = false;
+  char product[32] = {};
+  char info[64] = {};
+  char partLabel[24] = {};
+  char kind[16] = {};
+  uint8_t *bounce = nullptr;
+  IOLock *auxLock = nullptr;
+public:
+  const char *productName () const { return product; }
+  bool configure (const char *productStr, const char *infoStr, const char *labelStr,
+                  const char *kindStr, uint64_t first, uint64_t last, bool allowWrite)
+  {
+    if (!productStr || !infoStr || !labelStr || !kindStr || !first || last < first || last > 0xffffffffULL)
+      return false;
+    firstLba = first;
+    lastLba = last;
+    totalBlocks = last - first + 1;
+#if NATIVE_UFS_DATA_WRITES
+    writable = allowWrite;
+#else
+    (void) allowWrite;
+    writable = false;
+#endif
+    strlcpy (product, productStr, sizeof (product));
+    strlcpy (info, infoStr, sizeof (info));
+    strlcpy (partLabel, labelStr, sizeof (partLabel));
+    strlcpy (kind, kindStr, sizeof (kind));
+    auxLock = IOLockAlloc ();
+    bounce = static_cast<uint8_t *> (IOMallocAligned (kDataMax, kUfsDmaGranule));
+    return auxLock && bounce;
+  }
+  bool start (IOService *provider) override
+  {
+    controller = OSDynamicCast (NativeUfs, provider);
+    if (controller) controller->retain ();
+    if (!controller || !auxLock || !bounce || !totalBlocks || !IOBlockStorageDevice::start (provider))
+      return false;
+    markInternalStorage (this, "UFS");
+    setProperty ("MuyuPartitionLabel", partLabel);
+    setProperty ("MuyuAuxKind", kind);
+    setProperty (kIOMaximumByteCountReadKey, kDataMax, 64);
+    setProperty (kIOMaximumBlockCountReadKey, kDataMax / 4096, 64);
+    if (writable) {
+      setProperty (kIOMaximumByteCountWriteKey, kDataMax, 64);
+      setProperty (kIOMaximumBlockCountWriteKey, kDataMax / 4096, 64);
+    }
+    online = true;
+    registerService ();
+    return true;
+  }
+  void free () override
+  {
+    online = false;
+    if (bounce) {
+      IOFreeAligned (bounce, kDataMax);
+      bounce = nullptr;
+    }
+    if (auxLock) {
+      IOLockFree (auxLock);
+      auxLock = nullptr;
+    }
+    if (controller) {
+      controller->release ();
+      controller = nullptr;
+    }
+    IOBlockStorageDevice::free ();
+  }
+  IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
+  IOReturn doFormatMedia (UInt64) override { return kIOReturnNotWritable; }
+  UInt32 doGetFormatCapacities (UInt64 *, UInt32) const override { return 0; }
+  char *getVendorString () override { return const_cast<char *> ("Native"); }
+  char *getProductString () override { return product; }
+  char *getRevisionString () override { return const_cast<char *> ("1.0"); }
+  char *getAdditionalDeviceInfoString () override { return info; }
+  IOReturn reportBlockSize (UInt64 *value) override { *value = 4096; return kIOReturnSuccess; }
+  IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportMaxValidBlock (UInt64 *value) override { *value = totalBlocks - 1; return kIOReturnSuccess; }
+  IOReturn reportMediaState (bool *present, bool *changed) override {
+    *present = online; if (changed) *changed = false; return kIOReturnSuccess;
+  }
+  IOReturn reportRemovability (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn reportWriteProtection (bool *value) override { *value = !writable; return kIOReturnSuccess; }
+  IOReturn doSynchronizeCache () override {
+    if (!online) return kIOReturnNotReady;
+    return writable ? hostSyncCache () : kIOReturnSuccess;
+  }
+  IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
+  IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
+  IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
+  IOReturn doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
+                             IOStorageAttributes *, IOStorageCompletion *completion) override
+  {
+    if (!buffer || !completion || !completion->action || !count ||
+        block >= totalBlocks || count > totalBlocks - block ||
+        count > UINT64_MAX / 4096ULL || buffer->getLength () < count * 4096ULL) {
+      return kIOReturnBadArgument;
+    }
+    if (!online) return kIOReturnNotReady;
+    const IODirection dir = buffer->getDirection ();
+    if (dir != kIODirectionIn && dir != kIODirectionOut) return kIOReturnBadArgument;
+    if (dir == kIODirectionOut && !writable) return kIOReturnNotWritable;
+
+    const uint64_t startLba = firstLba + block;
+    if (startLba < firstLba || startLba > lastLba || count - 1 > lastLba - startLba)
+      return kIOReturnBadArgument;
+
+    const uint64_t maxBlocks = kDataMax / 4096ULL;
+    uint64_t doneBlocks = 0;
+    IOReturn status = kIOReturnSuccess;
+
+    IOLockLock (auxLock);
+    while (doneBlocks < count) {
+      const uint32_t chunk = static_cast<uint32_t> ((count - doneBlocks) > maxBlocks ? maxBlocks : (count - doneBlocks));
+      const uint32_t chunkBytes = chunk * 4096U;
+      const uint64_t offsetBytes = doneBlocks * 4096ULL;
+      if (dir == kIODirectionIn) {
+        status = hostRead4k (0, startLba + doneBlocks, chunk, bounce);
+        if (status != kIOReturnSuccess) break;
+        if (buffer->writeBytes (offsetBytes, bounce, chunkBytes) != chunkBytes) {
+          status = kIOReturnUnderrun;
+          break;
+        }
+      } else {
+        if (buffer->readBytes (offsetBytes, bounce, chunkBytes) != chunkBytes) {
+          status = kIOReturnUnderrun;
+          break;
+        }
+        status = hostWrite4k (0, startLba + doneBlocks, chunk, bounce, true);
+        if (status != kIOReturnSuccess) break;
+      }
+      doneBlocks += chunk;
+    }
+    IOLockUnlock (auxLock);
+
+    IOStorage::complete (completion, status, doneBlocks * 4096ULL);
+    return kIOReturnSuccess;
+  }
+};
+OSDefineMetaClassAndStructors (NativeUfsAuxBlock, IOBlockStorageDevice)
+
+extern "C" volatile uint32_t native_ufs_aux_blocks_published = 0;
 
 #if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
 // The source runtime owns registration and attachment after IOStorageFamily
@@ -2658,6 +2856,58 @@ static void publishThread (void *, wait_result_t)
     // Start failures have already released their unpublished object; do not
     // dereference it here. The media-failure object is deliberately retained.
     rootDiagnosticFailure (reason);
+  } else if (gEspArg == 1) {
+    auto publishAux = [] (const char *product, const char *info, const char *label, const char *kind,
+                          uint64_t first, uint64_t last, bool allowWrite) {
+      NativeUfsAuxBlock *aux = OSTypeAlloc (NativeUfsAuxBlock);
+      if (!aux || !aux->init (static_cast<OSDictionary *> (nullptr)) ||
+          !aux->configure (product, info, label, kind, first, last, allowWrite)) {
+        if (aux) aux->release ();
+        IOLog ("NativeUfs: aux block %s configure failed\n", product);
+        return false;
+      }
+      if (!aux->attach (gPendingProvider)) {
+        aux->release ();
+        IOLog ("NativeUfs: aux block %s attach failed\n", product);
+        return false;
+      }
+      if (!aux->start (gPendingProvider)) {
+        aux->detach (gPendingProvider);
+        aux->release ();
+        IOLog ("NativeUfs: aux block %s start failed\n", product);
+        return false;
+      }
+      __atomic_fetch_add (&native_ufs_aux_blocks_published, 1, __ATOMIC_RELAXED);
+      IOLog ("NativeUfs: published %s (%s LBAs %llu..%llu %s)\n",
+             product, label, first, last, allowWrite ? "rw-fua" : "ro");
+      return true;
+    };
+    if (gAllowedEsp.valid ()) {
+      const unsigned gptStatus = native_ufs_store_gpt_check ();
+      bool espWritable = false;
+#if NATIVE_UFS_DATA_WRITES
+      if (gptStatus == 0) {
+        gEspWriteEnabled = true;
+        espWritable = true;
+      } else {
+        IOLog ("NativeUfs: ESP GPT check failed (status=%u); publishing Native ESP Media read-only\n", gptStatus);
+      }
+#else
+      (void) gptStatus;
+#endif
+      if (!publishAux ("Native ESP Media", "UFS macos_esp bounded partition",
+                       kEspName, "esp", gAllowedEsp.first, gAllowedEsp.last, espWritable)) {
+        gEspWriteEnabled = false;
+      }
+    } else {
+      IOLog ("NativeUfs: native-ufs-esp=1 set, but no valid EFI macos_esp GPT entry found\n");
+    }
+    if (gAllowedLog.fits (NVRAM_LAYOUT_DBGC_LBA_END)) {
+      const uint64_t dbgcFirst = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_START;
+      const uint64_t dbgcLast = gAllowedLog.first + NVRAM_LAYOUT_DBGC_LBA_END - 1;
+      publishAux ("Native NVRAM Log Media", "UFS macos_nvram DBGC log, read-only",
+                  kNvramName, "nvram-log", dbgcFirst, dbgcLast, false);
+    }
   }
   gPendingProvider->release ();  // Balanced with successful thread dispatch.
 }
@@ -3118,10 +3368,11 @@ bool NativeUfs::start (IOService *provider)
   gRecoverEnabled = MuyuConfig::get ("native-ufs-recover", uint32_t(0), ufsOpts) == 1;
   gAh8Enabled = MuyuConfig::get ("native-ufs-ah8", uint32_t(0), ufsOpts) == 1;
   gCoherentDma = MuyuConfig::get ("native-ufs-coherent-dma", uint32_t(0), ufsOpts) == 1;
+  gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u esp=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
-         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U);
+         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gEspArg);
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
   if (!rootMode || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
@@ -3216,6 +3467,8 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   gAllowedData = layout->data;
   gAllowedLog = layout->nvram;
+  gAllowedEsp = (gEspArg == 1 && layout->esp.valid ()) ? layout->esp : PartitionRange {};
+  gEspWriteEnabled = false;
   gStoreGeometry = { layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
   __atomic_store_n (&gLayoutReady, true, __ATOMIC_RELEASE);
