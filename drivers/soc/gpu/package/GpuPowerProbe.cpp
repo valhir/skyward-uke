@@ -2797,26 +2797,29 @@ void heartbeat() {
     char row[64];
     for (unsigned t = 0;; t += 2) {
         if (__atomic_load_n(&gHeartbeatPaused, __ATOMIC_ACQUIRE)) { prevActive = false; IOSleep(200); continue; }
-        struct HbTickGuard {
-            bool active = false;
-            HbTickGuard() {
-                __atomic_fetch_add(&gHeartbeatInTick, 1u, __ATOMIC_ACQ_REL);
-                if (__atomic_load_n(&gHeartbeatPaused, __ATOMIC_ACQUIRE)) {
-                    __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
-                    return;
-                }
-                active = true;
-            }
-            ~HbTickGuard() {
-                if (active) __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
-            }
-        } hbTickGuard;
-        if (!hbTickGuard.active) { prevActive = false; IOSleep(200); continue; }
-        uint32_t info = 0;
         {
-            GpuAuxReadGuard aux;
-            if (!aux.active) {prevActive = false; IOSleep(2000); continue;}
-            struct HeartbeatOobLock {
+            struct HbTickGuard {
+                bool active = false;
+                HbTickGuard() {
+                    __atomic_fetch_add(&gHeartbeatInTick, 1u, __ATOMIC_ACQ_REL);
+                    if (__atomic_load_n(&gHeartbeatPaused, __ATOMIC_ACQUIRE)) {
+                        __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
+                        return;
+                    }
+                    active = true;
+                }
+                ~HbTickGuard() {
+                    if (active) __atomic_fetch_sub(&gHeartbeatInTick, 1u, __ATOMIC_RELEASE);
+                }
+            } hbTickGuard;
+            if (!hbTickGuard.active) { prevActive = false; IOSleep(200); continue; }
+            uint32_t info = 0;
+            bool auxInactive = false;
+            {
+                GpuAuxReadGuard aux;
+                if (!aux.active) { prevActive = false; auxInactive = true; }
+                else {
+                    struct HeartbeatOobLock {
                 bool locked = false;
                 HeartbeatOobLock() {
                     if (gIfpcWanted && gIfpcOobLock) {
@@ -2871,14 +2874,20 @@ void heartbeat() {
                 snprintf(row, sizeof row, "H%u gx-off g%x", t, info);
             }
             setRow(4, row);
-            if (diag && !stalled) gicRow();
-        }
+                    if (diag && !stalled) gicRow();
+                }
+            }
+            if (auxInactive) {
+                // Leave hbTickGuard scope before sleeping 2 s so suspend stopTimers never times out.
+            } else {
 #if !defined(TARGET_OS_OSX) || !TARGET_OS_OSX
-        metalRows();
+                metalRows();
 #endif
-        if (diag) {
-            registerExecObserver();
-            if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+                if (diag) {
+                    registerExecObserver();
+                    if (t == 4 || t == 40 || t == 120) ipiSelfTest();
+                }
+            }
         }
         IOSleep(2000);
     }
