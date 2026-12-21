@@ -172,6 +172,12 @@ def build_steps(
             required_path=tools / "check-pins.py",
         ),
         CheckStep(
+            name="layers",
+            description="Verify layers.toml covers every tracked file (info mode; non-blocking on L0 drift)",
+            cmd=(py, "-B", str(tools / "check-layers.py"), "--info"),
+            required_path=tools / "check-layers.py",
+        ),
+        CheckStep(
             name="boot-args",
             description=(
                 "Verify golden boot-args recipe and require external BOOT.BIN baseline lint"
