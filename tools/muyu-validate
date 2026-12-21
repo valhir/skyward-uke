@@ -18,6 +18,8 @@ APPLE_COMMON_GUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
 GUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
 VER_RE = re.compile(r"^(?:[0-9]{1,3})(?:\.[0-9]{1,3}){0,2}$")
 BOOT_ARG_RE = re.compile(r"^-?[A-Za-z0-9_.-]+(?:=[!#-&(-~]+)?$")
+MUYU_KFEAT_VAL_RE = re.compile(r"^(?:0[xX][0-9A-Fa-f]+|0[0-7]*|[1-9][0-9]*)$")
+MUYU_KFEAT_KNOWN_MASK = 0x01FF
 UPPER_ALNUM_RE = re.compile(r"^[0-9A-Z]+$")
 
 TOP_KEYS = {"DeviceProperties", "NVRAM", "Kernel", "Misc", "PlatformInfo"}
@@ -97,6 +99,17 @@ def _check_boot_args_str(label: str, val: str, errors: list[str]) -> None:
         key = tok.split("=", 1)[0]
         if key == "piano-boot-args":
             errors.append(f"{label}: 'piano-boot-args' is reserved for ADT tail")
+        if key == "muyu-kfeat":
+            if "=" not in tok:
+                errors.append(f"{label}: 'muyu-kfeat' requires a numeric bitmask value (e.g. muyu-kfeat=0x01ff)")
+            else:
+                raw_val = tok.split("=", 1)[1]
+                if not MUYU_KFEAT_VAL_RE.fullmatch(raw_val):
+                    errors.append(f"{label}: invalid muyu-kfeat value {raw_val!r} (expected hex 0x..., decimal, or octal)")
+                else:
+                    parsed = int(raw_val, 0)
+                    if parsed > UINT32_MAX:
+                        errors.append(f"{label}: muyu-kfeat value out of range (0..UINT32_MAX): {raw_val!r}")
         if key in seen:
             errors.append(f"{label}: duplicate boot-arg key {key!r}")
         seen.add(key)
@@ -505,6 +518,17 @@ def self_test() -> int:
     ne = validate_data(bad_nv)
     assert any("duplicate" in e for e in ne)
     assert any("reserved" in e for e in ne)
+
+    # 5b. muyu-kfeat boot-arg validation.
+    assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0x01ff"}}}}) == []
+    assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0x0"}}}}) == []
+    assert validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=511"}}}}) == []
+    ke_bad = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0xzzz"}}}})
+    assert any("invalid muyu-kfeat" in e for e in ke_bad), ke_bad
+    ke_missing = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat"}}}})
+    assert any("requires a numeric" in e for e in ke_missing), ke_missing
+    ke_big = validate_data({"NVRAM": {"Add": {APPLE_COMMON_GUID: {"boot-args": "muyu-kfeat=0x100000000"}}}})
+    assert any("out of range" in e for e in ke_big), ke_big
 
     # 6. Unknown profile and invalid Timeout / DevProxy type must fail.
     bad_misc = {
