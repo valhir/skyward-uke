@@ -11,13 +11,83 @@ python3 -B tools/check-no-poll.py --diff HEAD~1
 
 ## 1. Summary Delta
 
-| Metric | Before `PW2-Q2` | After `PW2-Q2` |
-| --- | ---: | ---: |
-| Scanned files | 482 | 482 |
-| Unexempted findings | 108 | 95 |
-| `iosleep-in-loop` (unexempted) | 105 | 95 |
-| `short-timer` (`< 100 ms`, unexempted) | 3 | 0 |
-| Explicitly exempted (`// no-poll-exempt: <reason>`) | 0 | 10 |
+| Metric | Before `PW2-Q2` | After `PW2-Q2` | `L1` Before (old scanner) | `L1` After (upgraded scanner) |
+| --- | ---: | ---: | ---: | ---: |
+| Scanned files | 482 | 482 | 501 | 501 |
+| Unexempted findings | 108 | 95 | 92 | 176 |
+| `iosleep-in-loop` (unexempted) | 105 | 95 | 92 | 95 |
+| `sleep-in-loop` (unexempted, new in `L1`) | — | — | 0 | 73 |
+| `short-timer` (`< 100 ms`, unexempted) | 3 | 0 | 0 | 0 |
+| `variable-timer` (unexempted, new in `L1`) | — | — | 0 | 8 |
+| Explicitly exempted (`// no-poll-exempt: <reason>`) | 0 | 10 | 10 | 12 |
+
+> [!NOTE]
+> `L1` upgraded [`tools/check-no-poll.py`](../tools/check-no-poll.py) to detect **variable-interval** and non-`IOSleep` polling/deadline calls inside `for`/`while`/`do` loops and same-file helpers called from loops (`IODelay`, `clock_interval_to_deadline`, `clock_absolutetime_interval_to_deadline`, `IOLockSleepDeadline`, `assert_wait_timeout`, `assert_wait_deadline`, deadline-paired `thread_block`/`thread_block_parameter`, `setTimeout*`, and `thread_call_enter_delayed`), plus variable-interval re-arming timer callbacks outside loops (`variable-timer`).
+> `tools/pr-check` keeps the `no-poll` stage in non-blocking `--info` mode.
+
+### `L1` Breakdown of Newly Caught Unexempted Findings (+84)
+
+| Call / Rule | Newly Caught |
+| --- | ---: |
+| `IODelay(...)` (`sleep-in-loop`) | 30 |
+| `IOLockSleepDeadline(...)` (`sleep-in-loop`) | 20 |
+| `clock_interval_to_deadline(...)` (`sleep-in-loop`) | 15 |
+| `thread_block(...)` (`sleep-in-loop`, deadline-paired) | 5 |
+| `thread_call_enter_delayed(...)` (`variable-timer`) | 4 |
+| `IOSleep(...)` (`iosleep-in-loop`, via loop-called helper) | 3 |
+| `assert_wait_deadline(...)` (`sleep-in-loop`) | 3 |
+| `setTimeoutMS(...)` (`variable-timer`) | 2 |
+| `setTimeoutUS(...)` (`variable-timer`) | 2 |
+
+### `L1` Subsystem Totals (Before vs After)
+
+| Subsystem | Before `L1` | After `L1` | Delta |
+| --- | ---: | ---: | ---: |
+| `drivers/soc/wifi` | 31 | 36 | +5 |
+| `drivers/board/muyu` | 15 | 28 | +13 |
+| `drivers/soc/gpu` | 9 | 27 | +18 |
+| `drivers/soc/display` | 8 | 21 | +13 |
+| `drivers/soc/usb` | 11 | 17 | +6 |
+| `drivers/soc/ufs` | 8 | 14 | +6 |
+| `drivers/soc/video` | 2 | 11 | +9 |
+| `drivers/soc/adsp` | 0 | 8 | +8 |
+| `drivers/soc/thermal` | 2 | 5 | +3 |
+| `drivers/soc/bluetooth` | 2 | 3 | +1 |
+| `drivers/soc/power` | 2 | 2 | 0 |
+| `drivers/common/include` | 1 | 1 | 0 |
+| `drivers/common/ramblock` | 1 | 1 | 0 |
+| `drivers/common/smmu` | 0 | 1 | +1 |
+| `drivers/soc/frametrace` | 0 | 1 | +1 |
+
+### `L1` High-Frequency Idle Poller Highlights
+
+Key variable-interval / non-`IOSleep` polling sites missed by the previous scanner and now flagged:
+
+- **`PianoWifi`** (`drivers/soc/wifi/PianoWifi/PianoWifi.cpp`):
+  - Line `7333`: `clock_interval_to_deadline(sleepUs, kMicrosecondScale, &deadline)` inside `waitForTx()` (called from `for` loop at line `8332`) — the exact site missed during the `winZ` CP1 wake audit.
+  - Line `7335`: `IOLockSleepDeadline(gTxLock, &gTxQueue, deadline, THREAD_UNINT)` inside `waitForTx()`.
+  - Lines `729`, `1210`: `IODelay(1)` and `IODelay(kLockStepUs)` inside loops.
+  - `drivers/soc/wifi/PianoWifi/PianoWifi80211.h:161`: `thread_call_enter_delayed(deadline)` (`variable-timer`).
+- **`MuyuTouch`** (`drivers/board/muyu/touch/MuyuTouch.cpp`):
+  - Line `88`: `IODelay(10u)` inside `for` loop.
+  - Line `158`: `IODelay(us)` inside `ioDelayUs()` called from `for` loop at line `838`.
+  - Line `558`: `IOLockSleepDeadline(powerLock, &displayPower, deadline, THREAD_UNINT)` inside `while` loop.
+- **`PianoInput`** (`drivers/board/muyu/input/PianoInput.cpp`):
+  - Lines `490`, `493`: `clock_interval_to_deadline(period, kMillisecondScale, &deadline)` and `IOLockSleepDeadline(...)` inside `for` loop.
+- **`NativeAdrenoPublish`** (`drivers/soc/gpu/drivers/Adreno740/NativeAdrenoPublish.cpp`):
+  - Lines `539`, `540`: `clock_interval_to_deadline(backoff.nextSleepMs(curMax), ...)` and `IOLockSleepDeadline(...)` inside `for` loop.
+  - Lines `306`, `1003`, `1032`, `1109`, `2009`: variable `clock_interval_to_deadline(...)` and `IOLockSleepDeadline(...)` waits inside loops / loop-called `runCore()`.
+- **`NativeGopDisplay`** (`drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp`):
+  - Lines `1576`, `1673`: `setTimeoutMS(...)` variable-interval timers.
+  - Lines `1961`, `1970`: `setTimeoutUS(static_cast<UInt32>(waitUs))` and `setTimeoutUS(1000000 / fRefreshHz)` (`variable-timer`).
+  - Lines `2304`, `2308`: `assert_wait_deadline(...)` and `thread_block(...)` inside `for` loop.
+  - Line `3624`: `thread_block(...)` inside `waitGpuFence()` called from `while` loop at line `3754`.
+
+All 8 `variable-timer` sites across the repo:
+- `drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp:1576, 1673, 1961, 1970`
+- `drivers/soc/ufs/NativeUfs.cpp:582, 666`
+- `drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp:1316`
+- `drivers/soc/wifi/PianoWifi/PianoWifi80211.h:161`
 
 ## 2. Subsystem Ranking (Pre-PW2-Q2 Baseline)
 
