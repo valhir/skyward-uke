@@ -181,3 +181,4 @@ local/xnuconfig-macos-idle-compressor.patch
 local/muyu-kfeat-registry.patch
 local/muyu-sm8635-s2idle-pd.patch
 local/muyu-sm8635-s2idle-pd-fix.patch
+local/muyu-sm8635-s2idle-addrs.patch

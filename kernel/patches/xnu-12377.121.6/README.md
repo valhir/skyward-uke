@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 182 项；另有 3 个独立平台补丁，共 185 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 107 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 183 项；另有 3 个独立平台补丁，共 186 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 108 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -66,3 +66,8 @@
 - **后续准入条件**：仅当后续决定移植 `timebase-user-scaled-read.patch`（`timebase-user=1` 原地注入 `add x0, x0, x0, lsr #2` 消除 `mach_absolute_time` trap）时，**必须成套引入** `cshash-signed-text-revalidation.patch`、`cshash-compressed-text-revalidation.patch`、`cshash-timebase-fixup-revalidation.patch`（以及 `native-text-fixup.patch` 或无 `cs_text_fixups` 依赖的等价 `cs_timebase_fixup_*` 恢复逻辑）与 `tests/codesign/test_text_fixup.py` / `text_fixup_probe.h`，否则原生 16 KiB 页首启时 `/usr/lib/dyld` 初始 16 KiB 页（`0x120000 + 0x2574`）被 PID 1 改写后，PID 2 会在 `cs_validate_range()` 触发 `EBADEXEC (85)`。
 
 更改 `series` 后核对文件和同文件顺序。更改 `platform/` 后检查 `tools/build-support/kernel.py` 和 `tools/build` 的应用及缓存键。版本锁定见 [kernel.lock.toml](../../../pins/kernel.lock.toml)，操作说明见 [kernel README](../../README.md)。
+
+## SM8635 s2idle 地址修正与隔离门控注记（`series` #183）
+
+- `local/muyu-sm8635-s2idle-addrs.patch`（`APSL-2.0`）：基于 `muyu-stock-abl.dtb` 全量审计修正残留 SM8750 地址与偏移（`PDC spi_cfg 0x17400000+0xf0`、`qcom,pdc-ranges` 与 `SPMI INTID 513`、`DISP_RSC tcs-offset 0x1c00` 与 `size 0x10000`、`sram@c3f0000` 边界断言 `0x400`），无条件拒绝 `GPIO 97`（`winZ11` 实测 `INTR_CFG=0x702`、`WAKEUP_PRESENT=0`）PDC 唤醒配置，并新增默认 `0`（显式 opt-in）的 `piano-sleep-pdc=0/1`、`piano-sleep-disp-rsc=0/1`、`piano-sleep-rpmh-flush=0/1` 隔离门控（由 `machdep.piano_sleep` 输出 `pdc=/disp_rsc=/rpmh_flush=`）。
+- 注意：`drivers/soc/usb/host/common/PianoIrq.h:366` 与 `drivers/soc/display/common/PianoIrq.h:369` 仍留有 `kPdcSpiCfg = 0x164400f0`（待独立驱动清理任务处理）。
