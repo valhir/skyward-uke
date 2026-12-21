@@ -257,6 +257,53 @@ void testStage1WeakHostPortReplay()
     CHECK(!rv.external && rv.warn);
 }
 
+void testBacklightStepChargePositiveRegression()
+{
+    // Live winZ4/winZ5 BL 0.85 <-> 0.15 step regression:
+    // On muyu (SM8635 battmgr), rawCurrentUa is ChargePositive (>0 charging, <0 discharging).
+    // When running unlocked Auto (defaulting chargePositive=false), AC boots never hit status==2
+    // so dimming 0.85 -> 0.15 inverted battery current and raised SystemLoad by ~+3.8 W.
+    CurrentSignTracker cp;
+    cp.configure(CurrentSignMode::ChargePositive);
+    CHECK(cp.locked && cp.chargePositive && std::strcmp(cp.modeTag(), "cp") == 0);
+
+    CurrentSignTracker dp;
+    dp.configure(CurrentSignMode::DischargePositive);
+    CHECK(dp.locked && !dp.chargePositive && std::strcmp(dp.modeTag(), "dp") == 0);
+
+    CurrentSignTracker autoSign;
+    autoSign.configure(CurrentSignMode::Auto);
+    CHECK(!autoSign.locked && std::strcmp(autoSign.modeTag(), "auto-u") == 0);
+    autoSign.observe(2, -505000);
+    CHECK(autoSign.locked && autoSign.chargePositive && std::strcmp(autoSign.modeTag(), "auto-l") == 0);
+
+    PortHint port;
+    // BL=0.85 (winZ4, high power): raw=-505 mA @ 4413 mV, SystemPowerIn=5556 mW -> SystemLoad=7785 mW.
+    PbmState bright = makeQtiState(1, 9900, 4413000, -505000, true, 5051000, 1100000, 6u);
+    PowerValues pBright = mapPower(bright, port, cp, false);
+    CHECK(pBright.valid && pBright.online && !pBright.charging);
+    CHECK(pBright.amperageMa == -505 && pBright.batteryPowerMw == -2229);
+    CHECK(pBright.systemPowerInMw == 5556 && pBright.systemLoadMw == 7785);
+
+    // BL=0.15 (winZ5, low power): raw=+542 mA @ 4430 mV (+17 mV), SystemPowerIn=5559 mW -> SystemLoad=3158 mW.
+    PbmState dim = makeQtiState(1, 9900, 4430000, 542000, true, 5054000, 1100000, 6u);
+    PowerValues pDim = mapPower(dim, port, cp, false);
+    CHECK(pDim.valid && pDim.online && pDim.charging);
+    CHECK(pDim.amperageMa == 542 && pDim.batteryPowerMw == 2401);
+    CHECK(pDim.systemPowerInMw == 5559 && pDim.systemLoadMw == 3158);
+
+    // Physical sanity: dimming 70% must strictly lower SystemLoad and raise terminal voltage.
+    CHECK(pDim.systemLoadMw < pBright.systemLoadMw);
+    CHECK(pDim.voltageMv > pBright.voltageMv);
+
+    // Confirm inverted DischargePositive reproduced the impossible sign-flip (3327 vs 7960 mW).
+    PowerValues pBrightInv = mapPower(bright, port, dp, false);
+    PowerValues pDimInv = mapPower(dim, port, dp, false);
+    CHECK(pBrightInv.amperageMa == 505 && pBrightInv.systemLoadMw == 3327);
+    CHECK(pDimInv.amperageMa == -542 && pDimInv.systemLoadMw == 7960);
+    CHECK(pDimInv.systemLoadMw > pBrightInv.systemLoadMw);
+}
+
 }  // namespace
 
 int main()
@@ -266,6 +313,7 @@ int main()
     testAdapterClassificationAndHvc();
     testReserveWeakAdapterAndCritical();
     testStage1WeakHostPortReplay();
+    testBacklightStepChargePositiveRegression();
     if (failures) {
         std::printf("power_values_host: %d FAILURE(S)\n", failures);
         return 1;

@@ -44,7 +44,7 @@ For a RAM-only comparison keep the same KC, seed, trust cache and `muyu-power=2`
 - `muyu-power-delay=S` (default `10`, max `600`): Delay before ADSP startup in power-only mode (`piano-usbhost=0`).
 - `muyu-charge-limit=N` (`0` or `20..99`, default `0`): Stop charging at `N%` and resume at `(N - 5)%` (requires `muyu-power=2`).
 - `muyu-charge-ma=N` (`0` or `500..12300`, default `0`): Cap charge current to `N mA` (requires `muyu-power=2`).
-- `muyu-power-current-sign=0|1|2` (default `0`): `0` auto-detect from `PbmStatus` + `>=50 mA` current, `1` discharge-positive (QTI standard), `2` charge-positive.
+- `muyu-power-current-sign=0|1|2` (default `2`): `0` auto-detect from `PbmStatus` + `>=50 mA` current, `1` discharge-positive (QTI standard), `2` charge-positive (verified on `muyu` `winZ4`/`winZ5` backlight steps).
 - `muyu-power-emergency=0|1` (default `0`): Opt-in `kIOPMPowerEmergency` notification at critical level (`<=2%`).
 - `muyu-power-selftest=0|1` (default `0`): Opt-in Stage 2 active charging write/readback/restore verification sequence (requires `muyu-power=2`).
 

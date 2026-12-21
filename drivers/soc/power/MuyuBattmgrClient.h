@@ -60,6 +60,7 @@ struct MuyuBatterySnapshot {
     int32_t rawUsbVoltUv = 0;
     int32_t rawUsbCurrUa = 0;
     int32_t rawUsbMaxUa = 0;
+    CurrentSignMode signMode = CurrentSignMode::Auto;
     bool signLocked = false;
     bool signChargePositive = false;
     uint32_t lastSetDone = 0;
@@ -390,6 +391,7 @@ class MuyuBattmgrClient {
         s.rawUsbVoltUv = pagani_bm_has(&bm, PbmUsbVoltage) ? bm.value[PbmUsbVoltage] : 0;
         s.rawUsbCurrUa = pagani_bm_has(&bm, PbmUsbCurrent) ? bm.value[PbmUsbCurrent] : 0;
         s.rawUsbMaxUa = pagani_bm_has(&bm, PbmUsbCurrentMax) ? bm.value[PbmUsbCurrentMax] : 0;
+        s.signMode = sign.mode;
         s.signLocked = sign.locked;
         s.signChargePositive = sign.chargePositive;
         s.lastSetDone = bm.last_set_done;
