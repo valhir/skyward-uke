@@ -10,8 +10,8 @@
 //   - docs/DPU-CURSOR-AUDIT.md (DPU 10.0.1 live winZ11 readback) and docs/S2IDLE-SM8635-AUDIT.md (DISP_RSC stride).
 //
 // Safe two-level piano-dpu-panel contract:
-//   0  off (default, unchanged behavior).
-//   1  light panel sleep (DpuPanel.h): DCS 0x28 (display-off) + 0x10 (sleep-in) + stop INTF1/2 timing engines.
+//   0  off (explicit opt-out).
+//   1  light panel sleep (default; DpuPanel.h): DCS 0x28 (display-off) + 0x10 (sleep-in) + stop INTF1/2 timing engines.
 //      Fast wake, zero PLL risk.
 //   2  full cold power-down (opt-in): Level 1 + DCS 0x4f (deep standby) + CSOT O81 reset/VSN/VSP/VDDIO off +
 //      DSI hosts/PHYs off + SM8635 dispcc-cliffs branch clocks off + MDSS_GDSC collapse + drop DISP_RSC/MMCX vote.
@@ -885,19 +885,56 @@ bool verifyDpuSnapshot(Io &io, const Snapshot &s, Report &r)
   return mismatches == 0u;
 }
 
+struct ExpectedPhyPll {
+  uint32_t dsiClkSel = 0;
+  uint32_t clkCfg0[2] = {};
+  uint32_t clkCfg1[2] = {};
+  uint32_t ctrl0[2] = {};
+  uint32_t ctrl3[2] = {};
+  uint32_t rbuf[2] = {};
+  uint32_t outdiv[2] = {};
+  uint32_t perfOpt[2] = {};
+  uint32_t statusOne[2] = {};
+};
+
+// Shared by linkOn() and verifyPhyPllSnapshot() so post-wake verification checks the exact values
+// intentionally programmed for bonded dual-DSI (while piano-dpu-cold-diag still records raw s.phy[l]).
+inline ExpectedPhyPll expectedPhyPllProgram(const Snapshot &s)
+{
+  const PhyRegs &master = s.phy[0];
+  const PhyRegs &slave = s.phy[1];
+  const uint32_t masterDsiClkSel = phyWord(master, kPhyClkCfg1) & kPhyDsiClkSel;
+  const uint32_t slaveSnapDsiClkSel = phyWord(slave, kPhyClkCfg1) & kPhyDsiClkSel;
+  ExpectedPhyPll exp;
+  exp.dsiClkSel = slaveSnapDsiClkSel ? slaveSnapDsiClkSel : masterDsiClkSel;
+  exp.clkCfg0[0] = phyWord(master, kPhyClkCfg0);
+  exp.clkCfg0[1] = (phyWord(slave, kPhyClkCfg0) & ~(kPhyPixDiv | 1u)) | (phyWord(master, kPhyClkCfg0) & kPhyPixDiv) | 1u;
+  exp.clkCfg1[0] = phyWord(master, kPhyClkCfg1);
+  exp.clkCfg1[1] = (phyWord(slave, kPhyClkCfg1) & ~kPhyDsiClkSel) | exp.dsiClkSel;
+  for (unsigned l = 0; l < 2u; ++l) {
+    exp.ctrl0[l] = phyWord(s.phy[l], kPhyCtrl0);
+    exp.ctrl3[l] = phyWord(s.phy[l], kPhyCtrl3);
+    exp.rbuf[l] = 1u;
+    exp.statusOne[l] = pllWord(s.phy[l], kPllStatusOne);
+  }
+  exp.outdiv[0] = exp.outdiv[1] = pllWord(master, kPllOutdivRate);
+  exp.perfOpt[0] = exp.perfOpt[1] = pllWord(master, kPllPerfOptimize);
+  return exp;
+}
+
 template <class Io>
 bool verifyPhyPllSnapshot(Io &io, const Snapshot &s, Report &r)
 {
   r.phyChecked = true;
   DiagSnapshot &d = r.diag;
   d.phyCaptured = true;
+  const ExpectedPhyPll exp = expectedPhyPllProgram(s);
   bool ok = true;
   for (unsigned l = 0; l < 2u; ++l) {
     const PhyRegs &ph = s.phy[l];
-    auto checkPhy = [&](uint32_t off, uint32_t &snapOut, uint32_t &gotOut) {
-      const uint32_t want = phyWord(ph, off);
+    auto checkPhy = [&](uint32_t off, uint32_t want, uint32_t &snapOut, uint32_t &gotOut) {
       const uint32_t now = io.rd(kDsiPhy[l] + off);
-      snapOut = want;
+      snapOut = phyWord(ph, off);   // record raw snapshot for diagnostics
       gotOut = now;
       if (now != want) {
         ++r.phyDiffer[l];
@@ -905,10 +942,9 @@ bool verifyPhyPllSnapshot(Io &io, const Snapshot &s, Report &r)
         ok = false;
       }
     };
-    auto checkPll = [&](uint32_t off, uint32_t &snapOut, uint32_t &gotOut, uint32_t mask, bool checkAlways) {
-      const uint32_t want = pllWord(ph, off);
+    auto checkPll = [&](uint32_t off, uint32_t want, uint32_t &snapOut, uint32_t &gotOut, uint32_t mask, bool checkAlways) {
       const uint32_t now = io.rd(kDsiPll[l] + off);
-      snapOut = want;
+      snapOut = pllWord(ph, off);   // record raw snapshot for diagnostics
       gotOut = now;
       if (checkAlways && (now & mask) != (want & mask)) {
         ++r.phyDiffer[l];
@@ -916,16 +952,17 @@ bool verifyPhyPllSnapshot(Io &io, const Snapshot &s, Report &r)
         ok = false;
       }
     };
-    checkPhy(kPhyClkCfg0, d.phySnapClkCfg0[l], d.phyGotClkCfg0[l]);
-    checkPhy(kPhyClkCfg1, d.phySnapClkCfg1[l], d.phyGotClkCfg1[l]);
-    checkPhy(kPhyCtrl0, d.phySnapCtrl0[l], d.phyGotCtrl0[l]);
-    checkPhy(kPhyCtrl3, d.phySnapCtrl3[l], d.phyGotCtrl3[l]);
-    checkPhy(kPhyRbuf, d.phySnapRbuf[l], d.phyGotRbuf[l]);
-    checkPll(kPllOutdivRate, d.pllSnapOutdiv[l], d.pllGotOutdiv[l], 0xffffffffu, true);
-    checkPll(kPllPerfOptimize, d.pllSnapPerfOpt[l], d.pllGotPerfOpt[l], 0xffffffffu, true);
+    checkPhy(kPhyClkCfg0, exp.clkCfg0[l], d.phySnapClkCfg0[l], d.phyGotClkCfg0[l]);
+    checkPhy(kPhyClkCfg1, exp.clkCfg1[l], d.phySnapClkCfg1[l], d.phyGotClkCfg1[l]);
+    checkPhy(kPhyCtrl0, exp.ctrl0[l], d.phySnapCtrl0[l], d.phyGotCtrl0[l]);
+    checkPhy(kPhyCtrl3, exp.ctrl3[l], d.phySnapCtrl3[l], d.phyGotCtrl3[l]);
+    checkPhy(kPhyRbuf, exp.rbuf[l], d.phySnapRbuf[l], d.phyGotRbuf[l]);
+    checkPll(kPllOutdivRate, exp.outdiv[l], d.pllSnapOutdiv[l], d.pllGotOutdiv[l], 0xffffffffu, true);
+    checkPll(kPllPerfOptimize, exp.perfOpt[l], d.pllSnapPerfOpt[l], d.pllGotPerfOpt[l], 0xffffffffu, true);
     // COMMON_STATUS_ONE is RO status: bit 0 is PLL lock. Check bit 0 on master (always locked) and on slave only if
     // captured locked so unstarted slave PLL RO noise never triggers a false mismatch.
-    checkPll(kPllStatusOne, d.pllSnapStatusOne[l], d.pllGotStatusOne[l], 1u, l == 0u || (pllWord(ph, kPllStatusOne) & 1u) != 0u);
+    checkPll(kPllStatusOne, exp.statusOne[l], d.pllSnapStatusOne[l], d.pllGotStatusOne[l], 1u,
+             l == 0u || (exp.statusOne[l] & 1u) != 0u);
   }
   return ok;
 }
@@ -964,16 +1001,18 @@ bool stopIntfsBeforeCold(Io &io, uint32_t savedIntfEn[2], const char **why)
 }
 
 template <class Io>
-void restartIntfsAfterAbort(Io &io, const uint32_t savedIntfEn[2])
+bool restartIntfsAfterAbort(Io &io, const uint32_t savedIntfEn[2])
 {
+  bool ok = true;
   const uintptr_t irq = io.irqOff();
   for (unsigned i = 0; i < 2u; ++i)
-    if (savedIntfEn[i] & 1u) (void)io.wr(slices::intfReg(i + 1u, kIntfEn), savedIntfEn[i]);
+    if (savedIntfEn[i] & 1u) ok &= io.wr(slices::intfReg(i + 1u, kIntfEn), savedIntfEn[i]);
   io.irqRestore(irq);
+  return ok;
 }
 
 template <class Io>
-bool verifyLiveness(Io &io, const Snapshot &s, Report &r, uint32_t waitMs = 20u)
+bool verifyLiveness(Io &io, const Snapshot &s, Report &r, uint32_t waitMs = 40u)
 {
   DiagSnapshot &d = r.diag;
   d.livenessChecked = true;
@@ -1235,9 +1274,9 @@ struct Run {
     at("O81 panel resume");
     resetHosts();
     commandMode();
-    if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out (0x11) was not sent");
+    if (!dcs1Long(panel::kDcsSleepOut)) return fail("sleep-out (0x11) was not sent");
     ms(kO81SleepOutMs);
-    if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on (0x29) was not sent");
+    if (!dcs1Long(panel::kDcsDisplayOn)) return fail("display-on (0x29) was not sent");
     ms(kO81DisplayOnMs);
     videoMode();
     return r.ok;
@@ -1384,21 +1423,15 @@ struct Run {
     // Dual-DSI bonded clocking (qcom,dsi-select-clocks = "pll_byte_clk0", "pll_dsi_clk0"): program master PLL0,
     // program DSI1 slave OUTDIV_RATE, CLK_CFG0 pixel divider, CLK_CFG1 DSICLK_SEL (preserving a non-zero live slave
     // snapshot select if SM8635 differs from master), and PERF_OPTIMIZE before starting PLL0.
-    const PhyRegs &master = s.phy[0];
-    const PhyRegs &slave = s.phy[1];
-    const uint32_t masterDsiClkSel = phyWord(master, kPhyClkCfg1) & kPhyDsiClkSel;
-    const uint32_t slaveSnapDsiClkSel = phyWord(slave, kPhyClkCfg1) & kPhyDsiClkSel;
-    const uint32_t dsiClkSel = slaveSnapDsiClkSel ? slaveSnapDsiClkSel : masterDsiClkSel;
-    const uint32_t slaveClkCfg0 =
-        (phyWord(slave, kPhyClkCfg0) & ~(kPhyPixDiv | 1u)) | (phyWord(master, kPhyClkCfg0) & kPhyPixDiv) | 1u;
+    const ExpectedPhyPll exp = expectedPhyPllProgram(s);
     for (unsigned l = 0; l < 2u; ++l) wr(kDsiPll[l] + kPllSystemMuxes, kPllBiasOn);
     io.delayUs(1u);
-    for (uint32_t w : kPllOrder) wr(kDsiPll[0] + w, pllWord(master, w));
-    wr(kDsiPhy[0] + kPhyClkCfg0, phyWord(master, kPhyClkCfg0));
-    wr(kDsiPll[1] + kPllOutdivRate, pllWord(master, kPllOutdivRate));
-    wr(kDsiPhy[1] + kPhyClkCfg0, slaveClkCfg0);
-    wr(kDsiPhy[1] + kPhyClkCfg1, (io.rd(kDsiPhy[1] + kPhyClkCfg1) & ~kPhyDsiClkSel) | dsiClkSel);
-    wr(kDsiPll[1] + kPllPerfOptimize, pllWord(master, kPllPerfOptimize));
+    for (uint32_t w : kPllOrder) wr(kDsiPll[0] + w, pllWord(s.phy[0], w));
+    wr(kDsiPhy[0] + kPhyClkCfg0, exp.clkCfg0[0]);
+    wr(kDsiPll[1] + kPllOutdivRate, exp.outdiv[1]);
+    wr(kDsiPhy[1] + kPhyClkCfg0, exp.clkCfg0[1]);
+    wr(kDsiPhy[1] + kPhyClkCfg1, (io.rd(kDsiPhy[1] + kPhyClkCfg1) & ~kPhyDsiClkSel) | exp.dsiClkSel);
+    wr(kDsiPll[1] + kPllPerfOptimize, exp.perfOpt[1]);
     wr(kDsiPhy[0] + kPhyPllCntrl, 1u);
     if (!poll(kDsiPll[0] + kPllStatusOne, 1u, 1u, 100u, 5000u, "the DSI PLL did not lock")) {
       wr(kDsiPhy[0] + kPhyPllCntrl, 0u);
@@ -1409,11 +1442,10 @@ struct Run {
       wr(kDsiPhy[l] + kPhyDigReset, 0u);
     }
     for (unsigned l = 0; l < 2u; ++l) {
-      wr(kDsiPhy[l] + kPhyCtrl3, phyWord(s.phy[l], kPhyCtrl3));
-      const uint32_t cfg1 = phyWord(s.phy[l], kPhyClkCfg1);
-      wr(kDsiPhy[l] + kPhyClkCfg1, l ? ((cfg1 & ~kPhyDsiClkSel) | dsiClkSel) : cfg1);
+      wr(kDsiPhy[l] + kPhyCtrl3, exp.ctrl3[l]);
+      wr(kDsiPhy[l] + kPhyClkCfg1, exp.clkCfg1[l]);
     }
-    for (unsigned l = 0; l < 2u; ++l) wr(kDsiPhy[l] + kPhyRbuf, 1u);
+    for (unsigned l = 0; l < 2u; ++l) wr(kDsiPhy[l] + kPhyRbuf, exp.rbuf[l]);
     at("link clocks on");
     static constexpr unsigned kOnOrder[4] = {0u, 1u, 2u, 3u};   // esc, byte, pclk, byte_intf
     for (unsigned l = 0; l < 2u; ++l) {
@@ -1674,6 +1706,11 @@ Report powerOffWithRollback(Io &io, const ColdConfig &cfg, const Snapshot &s)
   off.stores += back.stores;
   off.refused += back.refused;
   off.rollbackOk = back.ok;
+  // When unwinding from kHosts/kPanel/kLink, powerOn() skips dpuOn() so INTF1/2 stay stopped unless restarted here.
+  if (off.rollbackOk && off.reached < kMdssDepth && !restartIntfsAfterAbort(io, s.intfEn)) {
+    off.rollbackOk = false;
+    off.failed = "INTF restart after rollback failed";
+  }
   return off;
 }
 

@@ -55,6 +55,8 @@ struct MockIo {
   bool forceGdscUpTimeout = false;
   bool forceVbifHaltTimeout = false;
   bool forceRscDropFail = false;
+  bool forceVddioOffFail = false;
+  bool forceLinkBranchOffFail = false;
   bool forceIntfNoStart = false;
   bool forceLaneNotLp11 = false;
   unsigned forceStallIntfMask = 0u;   // bit 0: INTF1 frame count stalled, bit 1: INTF2 stalled
@@ -182,6 +184,9 @@ struct MockIo {
         if (dsi01d4ReadOnly && l == 0u) return true;   // simulate RO COUNT bits in DSI_RDBK_DATA_CTRL
       }
     }
+    if (pa == kDispCc + kCcEsc0 && forceLinkBranchOffFail && !v) {
+      return false;
+    }
     regs[pa] = v;
     for (unsigned i = 0; i < 3u; ++i) {
       if (pa == pinIo(kO81Pins[i])) pinLog.push_back({kO81Pins[i], (v & kPinOut) != 0u});
@@ -220,6 +225,7 @@ struct MockIo {
 
   bool vddio(bool on)
   {
+    if (!on && forceVddioOffFail) return false;
     vddioLog.push_back(on);
     vddioState = on;
     return true;
@@ -1128,6 +1134,31 @@ void testDsi1SlaveProgramAndPhyVerify()
     CHECK(strcmp(on.mismatchDomain, "dsipll1") == 0);
     CHECK(on.mismatchAddr == kPllOutdivRate && on.mismatchGot == 0x99u);
   }
+  // 3. When s.phy[1] differs from master s.phy[0] on 0x010, 0x014 (slave DSICLK_SEL=0), 0x154, and 0x260,
+  //    verifyPhyPllSnapshot() compares against expectedPhyPllProgram() (no false mismatch) while diag keeps raw snapshot.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.regs[kDsiPhy[0] + kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPhy[1] + kPhyClkCfg0] = 0x101u;   // extra bit 8 preserved, pixel div 0xf0 from master (0x30) + bit 0
+    io.regs[kDsiPhy[0] + kPhyClkCfg1] = 0x22u;    // master DSICLK_SEL=2
+    io.regs[kDsiPhy[1] + kPhyClkCfg1] = 0x20u;    // slave snapshot DSICLK_SEL=0 -> inherits master 2
+    io.regs[kDsiPll[0] + kPllOutdivRate] = 0x05u;
+    io.regs[kDsiPll[1] + kPllOutdivRate] = 0x00u; // slave raw snapshot differs from master
+    io.regs[kDsiPll[0] + kPllPerfOptimize] = 0x07u;
+    io.regs[kDsiPll[1] + kPllPerfOptimize] = 0x01u; // slave raw snapshot differs from master
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok && on.phyChecked && !on.snapshotMismatch && !on.fallbackToLight);
+    CHECK(on.phyDiffer[0] == 0u && on.phyDiffer[1] == 0u);
+    CHECK(on.diag.phySnapClkCfg0[1] == 0x101u && on.diag.phyGotClkCfg0[1] == 0x131u);
+    CHECK(on.diag.phySnapClkCfg1[1] == 0x20u && on.diag.phyGotClkCfg1[1] == 0x22u);
+    CHECK(on.diag.pllSnapOutdiv[1] == 0x00u && on.diag.pllGotOutdiv[1] == 0x05u);
+    CHECK(on.diag.pllSnapPerfOpt[1] == 0x01u && on.diag.pllGotPerfOpt[1] == 0x07u);
+  }
 }
 
 void testStopIntfBeforeCaptureAndNoDs()
@@ -1167,6 +1198,39 @@ void testStopIntfBeforeCaptureAndNoDs()
     const Report off = powerOff(io, cfg, snap);
     CHECK(off.ok && !io.vddioState && !io.rscVoteState);
     CHECK(io.dcsLog.size() == 2u && io.dcsLog[0] == 0x28u && io.dcsLog[1] == 0x10u);
+  }
+  // 3. powerOffWithRollback() failing at kPanel or kLink MUST restart INTF1/2 even though dpuOn() is skipped.
+  {
+    ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVddioOffFail = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.reached == kPanel && off.rollbackAttempted && off.rollbackOk);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+  }
+  {
+    ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceLinkBranchOffFail = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.reached == kLink && off.rollbackAttempted && off.rollbackOk);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
   }
 }
 
@@ -1251,8 +1315,30 @@ void testLivenessSelfCheckStallFails()
     Report on = powerOn(io, cfg, snap, kMdssDepth);
     CHECK(on.ok);
     io.forceStallIntfMask = 0x1u;
-    CHECK(!verifyLiveness(io, snap, on, 20u));
+    CHECK(!verifyLiveness(io, snap, on, 40u));
     CHECK(on.diag.intfDf[0] == 0u && on.diag.intfDf[1] > 0u);
+  }
+  // Worst-case UINT32_MAX diag summary must NOT truncate inside a 1024-byte buffer.
+  {
+    Report r;
+    DiagSnapshot &d = r.diag;
+    const uint32_t maxv = 0xffffffffu;
+    for (unsigned i = 0; i < 2u; ++i) {
+      d.intfDf[i] = d.intfFrame0[i] = d.intfFrame1[i] = d.intfLine[i] = d.intfStatus[i] = d.intfEn[i] = maxv;
+      d.dsiStatus0[i] = d.dsiLaneStatus[i] = d.dsiAckErr[i] = d.lanePreReset[i] = maxv;
+      d.phySnapClkCfg0[i] = d.phyGotClkCfg0[i] = d.phySnapClkCfg1[i] = d.phyGotClkCfg1[i] = maxv;
+      d.phySnapCtrl0[i] = d.phyGotCtrl0[i] = d.phySnapCtrl3[i] = d.phyGotCtrl3[i] = maxv;
+      d.phySnapRbuf[i] = d.phyGotRbuf[i] = d.pllSnapOutdiv[i] = d.pllGotOutdiv[i] = maxv;
+      d.pllSnapPerfOpt[i] = d.pllGotPerfOpt[i] = d.pllSnapStatusOne[i] = d.pllGotStatusOne[i] = maxv;
+    }
+    for (unsigned i = 0; i < 3u; ++i) d.pinCfg[i] = d.pinIo[i] = maxv;
+    d.lp11Ok = true;
+    d.dcs0aAttempted = true;
+    d.dcs0aOk = true;
+    char diag[1024];
+    const size_t n = formatDiagSummary(r, diag, sizeof diag);
+    CHECK(n > 0u && n < sizeof diag - 1u);
+    CHECK(strstr(diag, "d0a=ok") != nullptr);
   }
 }
 

@@ -298,7 +298,7 @@ uint32_t gColdMisses = 0, gColdRefused = 0;
 char gColdFailReasonBuf[256] = {};
 char gColdMismatchBuf[512] = {};
 char gColdDsiProbeBuf[192] = {};
-char gColdDiagBuf[512] = {};
+char gColdDiagBuf[1024] = {};
 bool gColdLastBusy = false;
 
 void setColdFailReason(const char *why)
@@ -919,8 +919,13 @@ bool panelSleep()
       publish();
       return true;
     }
-    if (!off.rollbackAttempted) {
-      cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
+    const bool needIntfRestart = !off.rollbackAttempted || (off.rollbackOk && off.reached < cold::kMdssDepth);
+    bool restartOk = true;
+    if (needIntfRestart) {
+      restartOk = cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
+      if (!restartOk) {
+        note("panel: cold sleep abort/rollback failed to restart INTF1/2 (saved=%x/%x)", savedIntfEn[0], savedIntfEn[1]);
+      }
     }
     const char *why = (gColdRt.lastMmcxBusy && gColdRt.lastError && gColdRt.lastError[0])
                           ? gColdRt.lastError
@@ -929,11 +934,11 @@ bool panelSleep()
     note("panel: cold sleep FAILED at %s (%s; reached=%u, dcs=%02x:%s, rollback=%u/%u, mmcxBusy=%u, stores=%u, refused=%u)",
          off.step, why ? why : "?", off.reached, off.lastDcs, off.dcsWhy, unsigned(off.rollbackAttempted),
          unsigned(off.rollbackOk), unsigned(gColdRt.lastMmcxBusy), off.stores, off.refused);
-    if (off.rollbackAttempted && !off.rollbackOk) {
+    if ((off.rollbackAttempted && !off.rollbackOk) || !restartOk) {
       gPanelBroken = true;
       gScanoutActive = false;
       flipPanelEnd(true);
-      coldFailFallback(why ? why : "cold sleep rollback failed", true);
+      coldFailFallback(!restartOk ? "cold INTF restart failed" : (why ? why : "cold sleep rollback failed"), true);
     } else {
       // Display remained awake (or rolled back cleanly). Do not degrade permanently if MMCX was only held by VIDEO/CAMERA.
       gColdLastBusy = gColdRt.lastMmcxBusy;
@@ -973,8 +978,8 @@ bool panelWake()
     if (on.ok) {
       // Restore non-VSync top interrupt enables while gPanelPaused is still true (no race with gFlipper.intrEn).
       cold::interruptsOn(gColdIo, *gColdSnap);
-      // Anti-fake-green hardware liveness check: wait 20 ms and verify both INTF frame counters actually advance.
-      const bool liveOk = cold::verifyLiveness(gColdIo, *gColdSnap, on, 20u);
+      // Anti-fake-green hardware liveness check: wait 40 ms (covers 30 Hz VRR) and verify both INTF frame counters advance.
+      const bool liveOk = cold::verifyLiveness(gColdIo, *gColdSnap, on, 40u);
       cold::formatDiagSummary(on, gColdDiagBuf, sizeof gColdDiagBuf);
       if (liveOk) {
         gAsleep = false;
