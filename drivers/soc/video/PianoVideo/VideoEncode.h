@@ -28,6 +28,12 @@ constexpr uint32_t kBufFlagHostHold = 0x200u;
 constexpr uint32_t kPayloadNone = 0u, kPayloadU32 = 1u, kPayloadBuffer = 5u, kPayloadQ16 = 8u,
                    kPayloadU32Enum = 9u, kPayload32Packed = 10u, kPayload64Packed = 13u;
 
+// HFI Gen2 system debug property IDs & masks (matches Iris VPU3x Q2 diagnostics).
+constexpr uint32_t kPropDebugConfig = 0x0300000au;
+constexpr uint32_t kPropDebugLogLevel = 0x0300000bu;
+constexpr uint32_t kDebugConfigDefault = 0u;
+constexpr uint32_t kDebugLogErrFatalHigh = 0x0000000bu; // ERROR | FATAL | HIGH
+
 constexpr uint32_t kPropCodec = 0x03000100u;
 constexpr uint32_t kPropColorFormat = 0x03000101u;
 constexpr uint32_t kPropBitstreamRes = 0x03000103u;
@@ -217,6 +223,34 @@ constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h)
 {
   // Single encoder DPB/SCRATCH_2 reconstructed reference pool (kNumRef=1 -> 4 pictures + 4 KiB).
   return encRefPicBytes(w, h) * 4u + 4096u;
+}
+
+constexpr uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
+{
+  // HFI_H264_LEVEL_* enums (ITU-T H.264 Table A-1):
+  // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16, L6.0=17.
+  const uint64_t mbs = ((uint64_t(w) + 15ull) / 16ull) * ((uint64_t(h) + 15ull) / 16ull);
+  const uint64_t mbps = mbs * (fps ? fps : 30u);
+  if (mbs <= 3600ull && mbps <= 108000ull) return 9u;     // Level 3.1 (720p30)
+  if (mbs <= 8192ull && mbps <= 245760ull) return 11u;    // Level 4.0 (1080p30)
+  if (mbs <= 8704ull && mbps <= 522240ull) return 13u;    // Level 4.2 (1080p60)
+  if (mbs <= 36864ull && mbps <= 983040ull) return 15u;   // Level 5.1 (4K30)
+  if (mbs <= 36864ull && mbps <= 2073600ull) return 16u;  // Level 5.2 (4K60)
+  return 17u;                                             // Level 6.0 (4K120)
+}
+
+constexpr uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
+{
+  // HFI HEVC level indices (ITU-T H.265 Table A.8):
+  // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
+  const uint64_t px = uint64_t(w) * uint64_t(h);
+  const uint64_t pps = px * (fps ? fps : 30u);
+  if (px <= 983040ull && pps <= 33423360ull) return 4u;   // Level 3.1 (720p30)
+  if (px <= 2228224ull && pps <= 66846720ull) return 5u;  // Level 4.0 (1080p30)
+  if (px <= 2228224ull && pps <= 133693440ull) return 6u; // Level 4.1 (1080p60)
+  if (px <= 8912896ull && pps <= 267386880ull) return 7u; // Level 5.0 (4K30)
+  if (px <= 8912896ull && pps <= 534773760ull) return 8u; // Level 5.1 (4K60)
+  return 9u;                                              // Level 5.2
 }
 
 inline bool initEncLayout(session::Layout &layout, const Config &cfg)
@@ -484,6 +518,49 @@ class Session {
     if (!error) error = rc;
     return error;
   }
+  void dumpFwDiag()
+  {
+    if (!o.mem.uc) return;
+    const uint32_t qh = hfi::qhdr(hfi::kDbgq);
+    bool drained = false;
+    auto drainQ2 = [&] {
+      uint32_t bytes = 0;
+      // Use o.tx so calling from failPkt() inside receive() never clobbers o.rx.
+      for (unsigned n = 0; n < 64u; ++n) {
+        if (hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [this] { o.hw.barrier(); })) break;
+        char *line = reinterpret_cast<char *>(o.tx) + 16;
+        if (!hfi::debugText(o.tx, bytes, line, sizeof o.tx - 16)) continue;
+        while (*line) {
+          const size_t chunk = strnlen(line, 400u);
+          o.hw.note("VEnc fw-dbg level %08x [%.*s]", o.tx[1], int(chunk), line);
+          line += chunk;
+          drained = true;
+        }
+      }
+    };
+    drainQ2();
+    // MSGQ may publish an error before Q2 publishes its diagnostic text.
+    o.hw.sleepMs(2u);
+    drainQ2();
+    if (!drained) {
+      o.hw.note("VEnc fw-dbg empty q2 r=%u w=%u", o.mem.ld(qh + hfi::kQRead), o.mem.ld(qh + hfi::kQWrite));
+    }
+    o.hw.barrier();
+    char sfr[160] = {};
+    hfi::sfrText(o.mem, sfr, sizeof sfr);
+    if (sfr[0]) o.hw.note("VEnc SFR size %u [%s]", o.mem.ld(kSfrOffset), sfr);
+  }
+  int txDebugConfig()
+  {
+    if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
+    const uint32_t cfgVal = kDebugConfigDefault;
+    const uint32_t lvlVal = kDebugLogErrFatalHigh;
+    hfi::begin(o.tx, 0u, o.ids);
+    hfi::add(o.tx, kPropDebugConfig, 0u, kPayloadU32Enum, &cfgVal, 1u, o.ids, kPortNone);
+    hfi::add(o.tx, kPropDebugLogLevel, 0u, kPayloadU32Enum, &lvlVal, 1u, o.ids, kPortNone);
+    const int rc = o.send(o.tx[0], "VEnc-debug-cfg");
+    return rc ? fail(rc) : 0;
+  }
   int failPkt(int rc, uint32_t type, uint32_t flags, uint32_t port, uint32_t payload0)
   {
     if (!error) {
@@ -493,7 +570,7 @@ class Session {
       firstErrorPayload0 = payload0;
       o.hw.note("VEnc RX err sid %08x rc %d type %08x flags %08x port %u payload0 %08x",
                 sessionId, rc, type, flags, port, payload0);
-      o.drainDebug();
+      dumpFwDiag();
     }
     return fail(rc);
   }
@@ -533,6 +610,7 @@ class Session {
     sessionId = sid;
     startRawAck = startBsAck = inputStarted = outputStarted = false;
     deadline = o.hw.nowUs() + 5000000ull;
+    if (txDebugConfig()) return error;
     const uint32_t openSid = sessionId;
     if (tx(CmdOpen, kHfiHostIntr | kHfiHostResponse, kPortNone, kPayloadU32, &openSid, 1u, true)) return error;
     opened = true;
@@ -553,7 +631,7 @@ class Session {
     const uint32_t bitrate = cfg.bitrate < 250000u ? 250000u : (cfg.bitrate > 160000000u ? 160000000u : cfg.bitrate);
     const uint32_t gop = cfg.gop > 0u ? (cfg.gop - 1u) : 59u;
     const uint32_t profile = isHevc ? 0u : 4u; // HEVC Main / AVC High
-    const uint32_t level = (uint64_t(w) * uint64_t(h) > 1920ull * 1088ull) ? 15u : 12u; // L5.1 or L4.1
+    const uint32_t level = isHevc ? autoHevcLevel(w, h, fps) : autoLevel(w, h, fps);
 
     // Session codec + input port (Port 2, RAW) properties. Encoders do NOT send CmdSubscribe.
     if (prop(kPropCodec, hfiCodecId(cfg.codec), kPortNone, kPayloadU32Enum) ||
