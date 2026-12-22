@@ -2,9 +2,12 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host unit tests for 12 GB memory budget defaults and boot-arg assembly."""
 from pathlib import Path
+import plistlib
 import runpy
 import struct
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -232,6 +235,47 @@ class BootArgsBudgetTest(unittest.TestCase):
         ).split()
         self.assertIn("muyu-cpufreq=80", overridden)
         self.assertNotIn("muyu-cpufreq=65", overridden)
+
+    def test_nvram_delete_boot_args_keys_validate(self):
+        validate = ROOT / "tools/muyu-validate"
+        apple_guid = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
+        doc = {
+            "NVRAM": {
+                "Delete": {
+                    apple_guid: [
+                        "boot-args:-v",
+                        "boot-args:vm_compression_limit",
+                        "boot-args:ca-metal-stats",
+                        "boot-args:piano-dpu-cadence",
+                    ],
+                },
+                "Add": {
+                    apple_guid: {
+                        "boot-args": "-v vm_compression_limit=655360",
+                    },
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.plist"
+            path.write_bytes(plistlib.dumps(doc))
+            proc = subprocess.run(
+                [sys.executable, "-B", str(validate), str(path)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("PASS", proc.stdout)
+
+        # Negative: empty string in NVRAM.Delete array is rejected.
+        bad_doc = {"NVRAM": {"Delete": {apple_guid: [""]}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.plist"
+            path.write_bytes(plistlib.dumps(bad_doc))
+            proc = subprocess.run(
+                [sys.executable, "-B", str(validate), str(path)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":
