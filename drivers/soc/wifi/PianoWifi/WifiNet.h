@@ -620,6 +620,15 @@ inline bool netKeysCanAuthorize(const NetKeys &k, bool rsn)
          k.assocRefused == 0 && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting;
 }
 
+constexpr uint16_t kNetReasonFourWayTimeout = 15;
+
+// Refuse 4-way handshake timeout leaves (IEEE 802.11 reason 15) on open networks (no 4-way handshake)
+// or already-authorized associations; keep legitimate disconnects/deauths and unauthorized RSN timeouts intact.
+inline bool netShouldRefuseLeave(bool rsn, bool authorized, uint16_t reason)
+{
+  return reason == kNetReasonFourWayTimeout && (!rsn || authorized);
+}
+
 // Snapshot of consumer range so the sole consumer thread may copy frame bytes and stage hardware
 // descriptors outside the queue lock while producers only write at head.
 struct NetBatchSpan {

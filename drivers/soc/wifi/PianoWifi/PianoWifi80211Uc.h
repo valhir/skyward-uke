@@ -208,7 +208,7 @@ IOReturn PianoWifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodArg
   }
   const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
   if (selector < kUcSelMax) fSeen |= 1u << selector;
-  if (first || result != kIOReturnSuccess)
+  if (first || (fOwner->debugLog() && result != kIOReturnSuccess))
     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
                          args->scalarOutputCount, requestType, answered, result, fCalls);
   return result;

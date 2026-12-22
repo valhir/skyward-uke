@@ -137,6 +137,8 @@ enum : uint32_t {
 //   0xb4: per-core noise valid (u8, 0 here).
 // Total kernel event size = 24 (header) + 16 (ifname) + 184 = 224 bytes <= MLEN (288).
 constexpr uint32_t kLqmEventBytes = 0xb8u;
+constexpr unsigned kLqmMinIntervalMs = 1000;     // wifid ignores LQM reports < 1 s apart
+constexpr unsigned kLqmSteadyIntervalMs = 5000;  // steady-state LQM cadence (5 s); urgent changes still use 1 s
 struct LinkQualityEvent {
   uint8_t rssiValid;        // 0x00
   uint8_t unused0[3];       // 0x01..0x03
@@ -739,6 +741,11 @@ inline AssociationEvents associationEvents(const Association &old, const Associa
     events.codes[events.count++] = kEvBssidChanged;
   }
   return events;
+}
+
+inline bool shouldLogAssociationState(const AssociationEvents &events)
+{
+  return events.count > 0;
 }
 
 // The interface's apple80211 state (one per interface; the kext keeps it under its lock). No pointer in it: the kext keeps it in
