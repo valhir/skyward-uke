@@ -4317,7 +4317,8 @@ void NativeGopDisplay::copyLoop()
         uint64_t done = 0;
         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial, holdSlot);
         if (holdSlot) {
-            fBootBackRetry.arm(job.serial ? job.serial : fWaitSerial);
+            const uint64_t retryId = job.serial;
+            fBootBackRetry.arm(retryId ? retryId : fWaitSerial);
             fBootBackRetryDue = false;
         } else {
             fDoneSerial = done;

@@ -49,6 +49,9 @@ patches = [
     "userland/native-metal-v2/mesa-patches/0004-ir3-ra-predicates-match-reloaded-def.patch",
     "userland/native-metal-v2/mesa-patches/0005-ir3-legalize-opt-jump-flow-lists-built-once.patch",
     "userland/native-metal-v2/mesa-patches/0006-ir3-round-default-rne.patch",
+    "userland/native-metal-v2/mesa-patches/0007-ir3-add-prefetch_sam_helpers_quirk-for-a7xx_gen2.patch",
+    "userland/native-metal-v2/mesa-patches/0008-ir3-legalize-dummy-bary.f-ei-when-last-input-is-flat.patch",
+    "userland/native-metal-v2/mesa-patches/0009-ir3-alias-disable-alias.tex-in-pred-sequences.patch",
 ]
 
 [pac_rewrite]
@@ -88,4 +91,7 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/mesa-patches/0004-ir3-ra-predicates-match-reloaded-def.patch" = "60e705b0f0693f8224f73c85f0dcedffd53761eba3069e26e4b6eb1573398a83"
 "userland/native-metal-v2/mesa-patches/0005-ir3-legalize-opt-jump-flow-lists-built-once.patch" = "d913693a6740b74c340a168cb310e4ac1ce8009e6bcc3ee8e78c0cf9ede5b907"
 "userland/native-metal-v2/mesa-patches/0006-ir3-round-default-rne.patch" = "05b15ba26d3e1fd40c3a6391fc743611c7740975f55982c1abfb96a8fdbb0234"
-"userland/native-metal-v2/mesa-patches/series" = "d6027fc8efed6fab0afa5aa344275490bbd9a87c83c454d1972fb2c11d75fc4d"
+"userland/native-metal-v2/mesa-patches/0007-ir3-add-prefetch_sam_helpers_quirk-for-a7xx_gen2.patch" = "e8afe35c880175f1c14d566956139ea34a3701aef32efdef0e060730e2c79d8a"
+"userland/native-metal-v2/mesa-patches/0008-ir3-legalize-dummy-bary.f-ei-when-last-input-is-flat.patch" = "0d6b6e073cec5ad15c229787bb88462ba51963d44d5d845753b8e3fe423cba87"
+"userland/native-metal-v2/mesa-patches/0009-ir3-alias-disable-alias.tex-in-pred-sequences.patch" = "d1e6c45ff7b8ddc0c15d2b5cd9452ad37cb322426ce1f017a4fcc7af07392834"
+"userland/native-metal-v2/mesa-patches/series" = "8492e74f56708eedae9be2364c48397194414f4a5c9437ebb86d16b5c660cf22"
