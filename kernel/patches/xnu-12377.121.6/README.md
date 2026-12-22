@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 191 项；另有 3 个独立平台补丁，共 194 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 116 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 195 项；另有 3 个独立平台补丁，共 198 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 120 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 116 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 120 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -92,3 +92,10 @@
 ## `mixed16k` 外部 DRAM 虚拟地址对齐修复注记（`series` #191）
 
 - `local/arm64-mixed16k-outside-va-round-twig.patch`（`APSL-2.0`）：在 `osfmk/arm64/arm_vm_init.c` 将 `arm_vm_outside_va = under - ROUND_L1(length)` 改为 `ROUND_TWIG(length)`。16K 页下 `ARM_TT_L1_SIZE` 为 64 GiB，`ROUND_L1(2 GiB)` 得出 `0xffffffdf00000000 < 0xffffffe100000000`，导致在 `console_pstore_init()` 前早期确定性 panic；`arm_vm_outside_base`/`arm_vm_outside_end` 已在 `arm_vm_outside_init()` 按 `ARM_TT_TWIG_SIZE` 对齐且 `pmap_adopt_outside_page()` 动态调用 `pmap_expand()`。
+
+## Wave C `wc1-xnu-s2idle-rpmh-forensics` s2idle 生命线、取消与卡死诊断注记（`series` #192–#195）
+
+- `local/muyu-sm8635-s2idle-rtc-wdt-feed.patch`（`APSL-2.0`）：核实 `muyu-live-fdt.dtb` 中 `pmk8550@0/rtc@6100`（`0x061`/`0x062`）、`spmi0_bus` PDC pin 1 → GIC INTID 513 及 `sdam@7100` 保留区（`restart@48`、`wr_thermal-flag@58`、`alarm-log@76..0x7b`）；门控于 `piano-sleep-pdc=1` 下通过 PMK8550 RTC 闹钟每 10 s 喂 32 s Gunyah WDT（wrap-safe 32 位算术，重装失败时回退 `PIANO_WAKE_TIMER`），并加 `_Static_assert` 确保 `PIANO_SLEEP_SDAM_OFFSET`（`0x50..0x57`）与 Stage 0/原厂偏移零冲突。
+- `local/muyu-sm8635-xo-lvl-wake-guard.patch`（`APSL-2.0`）：注：#184（`muyu-sm8635-s2idle-bcm-all.patch`）已实现启动链 `ACTIVE` TCS 与未使用 HLOS BCM 撤回及 `xo.lvl` `wake=3/sleep=0`（默认 `piano-sleep-bcm-all=0`）；本补丁在 `piano_rpmh_cache_update()` 中进一步保护 `xo.lvl` 不被运行期更新覆盖。
+- `local/muyu-sm8635-honour-sleep-cancel.patch`（`APSL-2.0`）：移除 `piano-sleep-cancel` 启动参数门控，只要 `piano-sleep=1` 管理休眠即响应驱动取消请求（窗口外与冻结后仍拒绝）。
+- `local/muyu-sm8635-cpu-stuck-diag.patch`（`APSL-2.0`）：新增洁净室 `osfmk/arm64/piano_stuck_policy.h` 及 `sleh_irq`/idle/park 无锁面包屑，在 park 异常与 boot-guard CPU 卡死时打印 `piano-stuck:` 诊断（`SIGPnop` 20 ms 等待对齐 SM8635 `llcc-off` 4400 us 退出延迟），并在三次 boot-guard 复位前保留 pstore 控制台供 `machdep.piano_last_console` 读取。注：崩溃取证三件套（`machdep.piano_last_reset` #132、`machdep.piano_last_panic` #134、`machdep.piano_last_console` #134）已在系列中并核对 SM8635 `sdam@7100`。

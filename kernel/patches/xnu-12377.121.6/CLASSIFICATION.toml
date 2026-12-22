@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 116
+local = 120
 platform = 3
 
 [categories]
@@ -1115,3 +1115,27 @@ classification = "mixed_page"
 summary = "[PATCH] arm64: round outside-memory VA span to twig size for mixed16k"
 risk = "修复 16K 页（ARM_TT_L1_SIZE=64 GiB）下 arm_vm_init() 对外部 DRAM 跨度使用 ROUND_L1(length) 导致 arm_vm_outside_va 落至 0xffffffdf00000000（低于 0xffffffe100000000）并在 console_pstore_init() 前确定性 panic 的缺陷；改为 ROUND_TWIG(length)（4K 为 2 MiB、16K 为 32 MiB），与 arm_vm_outside_init() 对齐语义一致且 pmap_adopt_outside_page() 已通过 pmap_expand() 动态扩展缺失的 L1/L2/L3 表"
 duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/muyu-sm8635-s2idle-rtc-wdt-feed.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: feed s2idle Gunyah watchdog from PMK8550 RTC alarm"
+risk = "洁净室移植 PMK8550 RTC Alarm 喂狗机制（零 GPL 代码复制），依据 muyu-live-fdt.dtb 核实 rtc@6100（PPID 0x061/0x062）、spmi0_bus PDC pin 1 -> INTID 513 与 sdam@7100 布局；门控于 piano-sleep-pdc=1，增加 wrap-safe 32 位模块化闹钟计算与 _Static_assert SDAM2 零冲突断言，并在重装失败时回退唤醒 PIANO_WAKE_TIMER"
+duplicate_check = "muyu 洁净室适配，无重复"
+
+[patches."local/muyu-sm8635-xo-lvl-wake-guard.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: guard xo.lvl wake=3 / sleep=0 vote against cache overwrites"
+risk = "加固 #184（muyu-sm8635-s2idle-bcm-all.patch）：在 piano_rpmh_cache_update() 内保持 xo.lvl 在 piano-sleep-bcm-all=1 且 cmd-db 已解析时恒为 wake_val=3、sleep_val=0，防止运行期缓存写入覆盖唤醒投票"
+duplicate_check = "muyu 本仓原创加固，依赖 #184，无重复"
+
+[patches."local/muyu-sm8635-honour-sleep-cancel.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: honour driver sleep cancel without a boot argument"
+risk = "洁净室移除 piano-sleep-cancel 启动参数门控；只要 piano-sleep=1 管理休眠，即始终响应驱动经 piano_s2idle_cancel() 或 IOPMrootDomain \"piano-sleep-cancel\" 发起的休眠取消请求（窗口外与冻结后仍拒绝）"
+duplicate_check = "muyu 洁净室适配，更新 #64 行为，无重复"
+
+[patches."local/muyu-sm8635-cpu-stuck-diag.patch"]
+classification = "s2idle_rpmh_llcc"
+summary = "[PATCH] arm64: add lock-free CPU stuck-IRQ diagnostic and guard console save"
+risk = "洁净室新增 osfmk/arm64/piano_stuck_policy.h（APSL-2.0），在 sleh_irq/idle/park 记录无锁时间面包屑并在 s2idle park 异常与 boot-guard CPU 卡死时打印 piano-stuck 诊断（SIGPnop 20 ms 等待对齐 SM8635 llcc-off 4400 us 退出延迟）；并在三次 boot-guard 复位前保留 pstore 控制台供 machdep.piano_last_console 读取"
+duplicate_check = "muyu 洁净室适配，无重复"
