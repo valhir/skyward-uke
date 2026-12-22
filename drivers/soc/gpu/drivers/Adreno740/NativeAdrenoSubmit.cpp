@@ -1505,6 +1505,48 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     return kIOReturnSuccess;
 }
 
+uint32_t NativeAdrenoSubmit::lastIssuedFence() const {
+    uint32_t last=fence_issued_;
+    for(unsigned i=0;i<ring_count_;++i) {
+        NativeAdrenoRing *const r=rings_[i];
+        if(r && (int32_t)(r->lastSubmitted()-last)>0)last=r->lastSubmitted();
+    }
+    return last;
+}
+
+IOReturn NativeAdrenoSubmit::resetAfterColdRestart(uint32_t completed) {
+    if(!attached_ || !vm_ || !ring(0))return kIOReturnNotReady;
+    if(table_mode_) {
+        if(!write_table_)return poison();
+        const IOReturn st=write_table_(table_cookie_,vm_->ttbr0());
+        if(st)return poison();
+        if(table_mode_==2)ring(0)->tableInstalled(vm_->ttbr0());
+        table_vm_=vm_;
+    }
+    if(preemption()) {
+        preempt_.restart(0);
+        low_service_us_=low_slice_until_=0;
+        aging_grant_=false;
+        preempt_nudges_=0;
+        ring(0)->setCurrent(true);
+        if(ring(1)) {
+            const IOReturn r1=ring(1)->restartSecondary(completed);
+            if(r1)return poison();
+            ring(1)->setCurrent(false);
+        }
+        for(unsigned i=0;i<ring_count_;++i) {
+            if(!ring(i))continue;
+            ring(i)->tableInstalled(vm_->ttbr0());
+            if(ring(i)->resetExecutedTable(vm_->ttbr0()))return poison();
+        }
+    }
+    poisoned_=false;
+    hang_fence_=completed;
+    progress_retries_=0;
+    publishLocklessState();
+    return kIOReturnSuccess;
+}
+
 void NativeAdrenoSubmit::markPreemptDead(uint32_t reason) {
     if(!preempt_dead_) {preempt_dead_=true;dead_reason_=reason;}
 }

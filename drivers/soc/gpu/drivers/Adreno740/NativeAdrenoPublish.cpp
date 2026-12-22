@@ -770,6 +770,32 @@ IOReturn AGXDeviceUserClient::clientClose()
 {
     dropViews(0);
     IOLockLock(g.lock);
+    if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+        uint64_t dl=0;
+        clock_interval_to_deadline(2000,kMillisecondScale,&dl);
+        while(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+            if(IOLockSleepDeadline(g.lock,const_cast<uint32_t *>(&gSuspendPaused),dl,THREAD_UNINT)==THREAD_TIMED_OUT)
+                break;
+        }
+    }
+    const bool stillPaused=__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)!=0u;
+    if(stillPaused) {
+        /* Suspend did not resume within 2 s (e.g. Phase::Failed): do not touch GPU/SMMU MMIO while
+         * power may be collapsed, but still release software references and call terminate() so
+         * IOKit never leaks this user client. `free()` keeps core_ live when live_==true. */
+        if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
+        AGXDeviceUserClient *mailbox=nullptr;
+        if(gMailboxOwner==this) {
+            mailbox=gMailboxOwner;
+            __atomic_store_n(&gMailboxOwner,(AGXDeviceUserClient *)nullptr,__ATOMIC_RELEASE);
+            IOLockWakeup(g.lock,&gMailboxWait,false);
+        }
+        IOLockUnlock(g.lock);
+        if(mailbox)mailbox->release();
+        IOLog("NativeAdreno: clientClose timed out waiting for suspend resume; terminating without GPU MMIO teardown\n");
+        terminate();
+        return kIOReturnSuccess;
+    }
     waitRetireIdleLocked();
     if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
     IOReturn status=kIOReturnSuccess;
@@ -983,6 +1009,14 @@ static inline bool isSubmitMethod(uint32_t method)
            method==NativeAdrenoMethodSubmitManifest ||
            method==NativeAdrenoMethodSubmitManifestFlex;
 }
+static inline bool isSuspendBlockedMethod(uint32_t method)
+{
+    return isSubmitMethod(method) ||
+           method==NativeAdrenoMethodBoMap ||
+           method==NativeAdrenoMethodBoFree ||
+           method==NativeAdrenoMethodCloseQueue ||
+           method==NativeAdrenoMethodWaitFence;
+}
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
@@ -1004,6 +1038,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.inflight=method+1;
     native_adreno_metal_diag.inflight_since_calls=__atomic_load_n(&native_adreno_metal_diag.calls,__ATOMIC_RELAXED);
     IOReturn status;
+    if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
     if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
         /* int-147: a fence wait pauses outside the lock. int-146 slept inside the lock (up to the caller's 1 ms slice per call), so every
          * other thread's submit, map or allocation waited for the GPU to finish unrelated work. i55eb173a6: the polls still took the lock
@@ -1027,6 +1063,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(waited>=timeout_us || !fencePending(poll.fence) || (waited>=lastStallPollUs+50000ull)) {
                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
                 lockTimed(lockWait);
+                if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                    status=kIOReturnNotReady;
+                    unlockTimed(lockWait);
+                    break;
+                }
                 bool retiring_timeout=false;
                 if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence))) {
                     const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-began;
@@ -1037,6 +1078,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                         uint64_t dl=0;
                         clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                         (void)waitRetireIdleLockedDeadline(dl);
+                        if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                            status=kIOReturnNotReady;
+                            unlockTimed(lockWait);
+                            break;
+                        }
                         if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence)))
                             retiring_timeout=true;
                     }
@@ -1056,6 +1102,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(idleStatus) {
                 if(!polled) {
                     lockTimed(lockWait);
+                    if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                        status=kIOReturnNotReady;
+                        unlockTimed(lockWait);
+                        break;
+                    }
                     bool retiring_timeout=false;
                     if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence))) {
                         const uint64_t elapsed=g.clock.now_us(g.clock.cookie)-began;
@@ -1066,6 +1117,11 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                             uint64_t dl=0;
                             clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                             (void)waitRetireIdleLockedDeadline(dl);
+                            if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                                status=kIOReturnNotReady;
+                                unlockTimed(lockWait);
+                                break;
+                            }
                             if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(poll.fence)))
                                 retiring_timeout=true;
                         }
@@ -1122,7 +1178,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
         if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
-        if(isSubmitMethod(method) && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+        if(isSuspendBlockedMethod(method) && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
             status=kIOReturnNotReady;
         } else {
         if(connection->live_ && freeing) {
@@ -1147,26 +1203,29 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 uint64_t dl=0;
                 clock_interval_to_deadline(wf_us>UINT32_MAX?UINT32_MAX:uint32_t(wf_us),NSEC_PER_USEC,&dl);
                 (void)waitRetireIdleLockedDeadline(dl);
-                if(!connection->live_)status=kIOReturnNotReady;
+                if(!connection->live_ || __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE))status=kIOReturnNotReady;
                 else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
                 else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
             }
         } else {
             const bool retry_retire_busy=(freeing || isSubmitMethod(method) || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
+            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_ && !__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE);++tries) {
                 if(freeing) {
                     connection->core_->collectFreedPages(nullptr);
                     connection->core_->collectFreedImportedPages(nullptr);
                 }
                 waitRetireIdleLocked();
-                if(connection->live_) {
+                if(connection->live_ && !__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
                     if(freeing) {
                         connection->core_->collectFreedPages(&freed);
                         connection->core_->collectFreedImportedPages(&freedImp);
                     }
                     status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
-                } else status=kIOReturnNotReady;
+                } else {
+                    status=kIOReturnNotReady;
+                    break;
+                }
             }
         }
         if(isSubmitMethod(method) && !status && output && output_size==sizeof(NativeAdrenoAbiSubmitReply)) {
@@ -2073,6 +2132,7 @@ extern "C" void native_adreno_suspend_set_paused(bool paused)
 {
     if(g.lock)IOLockLock(g.lock);
     __atomic_store_n(&gSuspendPaused,paused?1u:0u,__ATOMIC_RELEASE);
+    if(!paused && g.lock)IOLockWakeup(g.lock,const_cast<uint32_t *>(&gSuspendPaused),false);
     if(g.lock)IOLockUnlock(g.lock);
 }
 extern "C" void native_adreno_suspend_set_timers_paused(bool paused)

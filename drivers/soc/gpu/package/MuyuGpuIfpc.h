@@ -77,6 +77,91 @@ inline int resetAhbFenceOnIfpcResume(const Ops *ops, void *cookie) {
     return 0;
 }
 
+// Hardirq-safe refcounted wrapper around kGmuRegKeepalive (0x1f8c3).
+// Prevents concurrent gpuIrq() (hardirq) and logFaultIrq() (thread_call) from
+// dropping keepalive=0 while another CPU is still accessing GX MMIO.
+struct KeepaliveRef {
+    static constexpr uint32_t kBusyBit = 1u << 31;
+    static constexpr uint32_t kCountMask = kBusyBit - 1u;
+    static constexpr uint32_t kMaxSpins = 200000u;
+
+    uint32_t state = 0u;  // bit 31: transitioning busy lock, bits 0..30: active holders
+
+    uint32_t count() const {
+        return __atomic_load_n(&state, __ATOMIC_ACQUIRE) & kCountMask;
+    }
+
+    int lock() {
+        for (uint32_t i = 0; i < kMaxSpins; ++i) {
+            uint32_t cur = __atomic_load_n(&state, __ATOMIC_RELAXED);
+            if (cur & kBusyBit) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+                continue;
+            }
+            if (__atomic_compare_exchange_n(&state, &cur, cur | kBusyBit, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                return 0;
+            }
+        }
+        return -4;  // lock timeout
+    }
+
+    void unlock(uint32_t newCount) {
+        __atomic_store_n(&state, newCount & kCountMask, __ATOMIC_RELEASE);
+    }
+
+    int enter(const Ops *ops, void *cookie, uint32_t maxPolls = kIrqFencePollLimit) {
+        if (!ops || !ops->readGmu || !ops->writeGmu || !ops->barrier || !ops->delayUs || !maxPolls) return -1;
+        const int lrc = lock();
+        if (lrc != 0) return lrc;
+        const uint32_t cnt = __atomic_load_n(&state, __ATOMIC_RELAXED) & kCountMask;
+        if (cnt == 0u) {
+            const int rc = irqEnterIfpc(ops, cookie, maxPolls);
+            if (rc != 0) {
+                unlock(0u);
+                return rc;
+            }
+            unlock(1u);
+            return 0;
+        }
+        if (cnt >= kCountMask) {
+            unlock(cnt);
+            return -5;
+        }
+        unlock(cnt + 1u);
+        return 0;
+    }
+
+    int exit(const Ops *ops, void *cookie) {
+        if (!ops || !ops->writeGmu || !ops->barrier) return -1;
+        const int lrc = lock();
+        if (lrc != 0) return lrc;
+        const uint32_t cnt = __atomic_load_n(&state, __ATOMIC_RELAXED) & kCountMask;
+        if (cnt == 0u) {
+            unlock(0u);
+            return 0;
+        }
+        if (cnt == 1u) {
+            const int rc = irqExitIfpc(ops, cookie);
+            unlock(0u);
+            return rc;
+        }
+        unlock(cnt - 1u);
+        return 0;
+    }
+
+    // Quiesced reset (called only after GPU IRQs and fault thread_call are drained).
+    int reset(const Ops *ops, void *cookie) {
+        const int lrc = lock();
+        if (lrc != 0) return lrc;
+        const int rc = resetAhbFenceOnIfpcResume(ops, cookie);
+        unlock(0u);
+        return rc;
+    }
+};
+
 inline bool ahbFenceClean(const Ops *ops, void *cookie) {
     if (!ops || !ops->readGmu) return false;
     uint32_t status = 0;

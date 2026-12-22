@@ -404,7 +404,7 @@ static void testHfiFailureRollback() {
         assert(m.stats().failures == 1u && m.stats().suspends == 0u);
         assert(m.stats().cold_restarts == 1u);
         assert(rig.wakes == 1u && rig.coldRestarts == 1u);
-        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 2u);
         assert(rig.gates == 0u);
         assert(rig.rbbmMask == kGpuRbbmInt0MaskDefault);
         assert(rig.powerCounterEn == 1u);
@@ -412,9 +412,14 @@ static void testHfiFailureRollback() {
         assert(rig.timerStarts == 1u);
         assert(rig.unpauses == 1u);
         const auto &l = rig.log;
-        assert(indexOf(l, "cold_restart") < indexOf(l, "oob_restore"));
-        assert(indexOf(l, "oob_restore") < indexOf(l, "gx_check"));
-        assert(indexOf(l, "gx_check") < indexOf(l, "rbbm_mask_restore"));
+        const size_t oobIdx = indexOf(l, "oob_restore");
+        assert(indexOf(l, "cold_restart") < oobIdx);
+        size_t gxAfterOob = l.size();
+        for (size_t i = oobIdx + 1; i < l.size(); ++i) {
+            if (l[i] == "gx_check") { gxAfterOob = i; break; }
+        }
+        assert(gxAfterOob < l.size());
+        assert(gxAfterOob < indexOf(l, "rbbm_mask_restore"));
     }
     // Case 2: HFI refused before publish (-2, unpoisoned) -> no wake/cold-restart, still restores OOB & checks gxOn.
     {
@@ -428,7 +433,7 @@ static void testHfiFailureRollback() {
         assert(m.suspend(rig.ops(), &rig) == ErrorCode::HfiFailed);
         assert(m.phase() == Phase::Active);
         assert(rig.wakes == 0u && rig.coldRestarts == 0u);
-        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 2u);
         assert(rig.unpauses == 1u);
     }
     // Case 3: GX stays off during rollback -> MUST NOT touch WinGpu registers (SError risk), enters Failed, submits stay paused.
@@ -443,9 +448,9 @@ static void testHfiFailureRollback() {
 
         assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
         assert(m.phase() == Phase::Failed);
-        assert(rig.gxChecks == 1u);
-        // Only the initial mask+clear writes before HFI; zero WinGpu writes during rollback!
-        assert(rig.gpuMmioWrites == 2u);
+        assert(rig.gxChecks == 2u);
+        // GX was off for the entire suspend+rollback path: zero WinGpu MMIO writes (no SError risk)!
+        assert(rig.gpuMmioWrites == 0u);
         assert(rig.unpauses == 0u && rig.timerStarts == 0u);
     }
     puts("PASS: HFI fail/refuse rollback restores OOB, cold-restarts when poisoned, and checks gxOn");
@@ -467,7 +472,7 @@ static void testPartialRcgParkRollback() {
         assert(m.phase() == Phase::Active);
         assert(rig.hfiCalls == 1u && rig.gates == 1u);
         assert(rig.restores == 1u && rig.wakes == 1u && rig.coldRestarts == 1u);
-        assert(rig.oobRestores == 1u && rig.gxChecks == 1u);
+        assert(rig.oobRestores == 1u && rig.gxChecks == 2u);
         assert(rig.timerStarts == 1u && rig.unpauses == 1u);
         const auto &l = rig.log;
         assert(indexOf(l, "gate_cx_clocks") < indexOf(l, "restore_cx_clocks"));
@@ -590,6 +595,191 @@ static void testTelemetryFormatting() {
 
 }  // namespace
 
+static void testWinGpuGuardedByGxAndOob() {
+    struct GxRig : MockRig {
+        bool acquireOk = true;
+        uint32_t acquires = 0;
+        uint32_t releases = 0;
+        static bool sAcq(void *c) {
+            auto *r = static_cast<GxRig *>(c);
+            ++r->acquires;
+            if (r->acquireOk) r->log.push_back("gx_acquire");
+            return r->acquireOk;
+        }
+        static void sRel(void *c) {
+            auto *r = static_cast<GxRig *>(c);
+            ++r->releases;
+            r->log.push_back("gx_release");
+        }
+        Ops gxOps() const {
+            Ops o = ops();
+            o.acquireGx = sAcq;
+            o.releaseGx = sRel;
+            return o;
+        }
+    };
+
+    // 1. suspend() with acquireGx failing MUST NOT touch WinGpu MMIO and rolls back cleanly.
+    {
+        GxRig rig;
+        rig.acquireOk = false;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+        assert(m.suspend(rig.gxOps(), &rig) == ErrorCode::OobFailed);
+        assert(m.phase() == Phase::Active);
+        assert(rig.gpuMmioWrites == 0u);
+        assert(rig.acquires == 1u && rig.releases == 0u);
+        assert(rig.timerStarts == 1u && rig.unpauses == 1u);
+    }
+
+    // 2. suspend() with isGxOn=false (without acquireGx) skips WinGpu MMIO safely (zero SError).
+    {
+        GxRig rig;
+        rig.gxOn = false;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+        assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+        assert(rig.gpuMmioWrites == 0u);
+        assert(rig.gxChecks == 1u);
+        // resume() with isGxOn=false MUST NOT touch WinGpu MMIO and fails cleanly.
+        assert(m.resume(rig.ops(), &rig) == ErrorCode::WakeFailed);
+        assert(m.phase() == Phase::Failed);
+        assert(rig.gpuMmioWrites == 0u);
+        assert(rig.gxChecks == 2u);
+    }
+
+    // 3. Normal suspend + resume wraps WinGpu RBBM accesses in acquireGx/releaseGx.
+    {
+        GxRig rig;
+        Machine m;
+        Config cfg{};
+        cfg.enabled = true;
+        m.configure(cfg);
+        assert(m.suspend(rig.gxOps(), &rig) == ErrorCode::Ok);
+        assert(rig.acquires == 1u && rig.releases == 1u);
+        assert(rig.gpuMmioWrites == 2u);
+        assert(m.resume(rig.gxOps(), &rig) == ErrorCode::Ok);
+        assert(rig.acquires == 2u && rig.releases == 2u);
+        assert(rig.gpuMmioWrites == 4u);
+    }
+    puts("PASS: WinGpu RBBM accesses guarded by acquireGx/releaseGx and isGxOn on suspend & resume");
+}
+
+static void testRestoreCxGdscClearsSwCollapseUnconditionally() {
+    MockCc cc{};
+    // Simulate another voter keeping CX powered ON (PWR_ON=1) while our SW_COLLAPSE bit is still set.
+    cc.keepCxOn = true;
+    cc.regs[GPB_CC_CX_GDSCR / 4u] = GPB_GDSC_PWR_ON | GPB_GDSC_SW_COLLAPSE;
+    cc.regs[GPB_CC_CX_GDS_HW_CTRL / 4u] = GPB_GDSC_PWR_ON;
+    gpb_io io{&cc, ccRead, ccWrite, nullptr};
+
+    assert(restoreCxGdsc(&io) == 0);
+    // MUST have cleared SW_COLLAPSE unconditionally even though PWR_ON was already 1!
+    assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_SW_COLLAPSE) == 0u);
+    assert((cc.regs[GPB_CC_CX_GDSCR / 4u] & GPB_GDSC_PWR_ON) != 0u);
+    puts("PASS: restoreCxGdsc clears GPB_GDSC_SW_COLLAPSE unconditionally even when gdsc_on=1");
+}
+
+static void testColdRestartPrereqsHandlesLatchedHfiBit0() {
+    struct PrereqRig {
+        uint32_t reset = 0u;
+        uint32_t tcm = 1u;
+        uint32_t rsccBusy = 0u;
+        uint32_t hfi = 0x1u;  // latched HFI_READY=1 when CX did NOT collapse
+        uint32_t hfiClears = 0u;
+        bool hfiStuck = false;
+        static int sRd(void *c, RegWin win, uint32_t off, uint32_t *out) {
+            auto *r = static_cast<PrereqRig *>(c);
+            if (win == WinGmu && off == gmuRegByte(kGmuRegCm3SysReset)) *out = r->reset;
+            else if (win == WinCxMisc && off == kCxMiscRegTcmRetCntl * 4u) *out = r->tcm;
+            else if (win == WinRscc && off == kRsccRegSeqBusyDrv0 * 4u) *out = r->rsccBusy;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegHfiCtrlStatus)) *out = r->hfi;
+            else *out = 0u;
+            return 0;
+        }
+        static int sWr(void *c, RegWin win, uint32_t off, uint32_t val) {
+            auto *r = static_cast<PrereqRig *>(c);
+            if (win == WinGmu && off == gmuRegByte(kGmuRegCm3SysReset)) r->reset = val;
+            else if (win == WinCxMisc && off == kCxMiscRegTcmRetCntl * 4u) r->tcm = val;
+            else if (win == WinGmu && off == gmuRegByte(kGmuRegHfiCtrlStatus)) {
+                ++r->hfiClears;
+                if (!r->hfiStuck) r->hfi = val;
+            }
+            return 0;
+        }
+        static void sBar(void *) {}
+    };
+
+    PrereqRig ok{};
+    Ops ops{};
+    ops.readReg = PrereqRig::sRd;
+    ops.writeReg = PrereqRig::sWr;
+    ops.barrier = PrereqRig::sBar;
+    uint32_t rst = 0, tcm = 1, rscc = 1, hfi = 1;
+    assert(prepareColdRestartPrereqs(ops, &ok, 500u, &rst, &tcm, &rscc, &hfi));
+    assert(ok.hfiClears >= 1u && rst == 1u && tcm == 0u && rscc == 0u && (hfi & 1u) == 0u);
+
+    PrereqRig stuck{};
+    stuck.hfiStuck = true;
+    assert(!prepareColdRestartPrereqs(ops, &stuck, 300u, &rst, &tcm, &rscc, &hfi));
+    assert((hfi & 1u) == 1u);
+    puts("PASS: prepareColdRestartPrereqs clears latched HFI_CTRL_STATUS[0] when CX stayed up");
+}
+
+static void testKeepaliveRefcountRace() {
+    struct KaRig {
+        uint32_t keepalive = 0u;
+        uint32_t writes1 = 0u;
+        uint32_t writes0 = 0u;
+        uint32_t fenceVal = 0u;
+        static int sRd(void *c, uint32_t dword, uint32_t *out) {
+            auto *r = static_cast<KaRig *>(c);
+            if (dword == muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl) *out = r->fenceVal;
+            else *out = r->keepalive;
+            return 0;
+        }
+        static int sWr(void *c, uint32_t dword, uint32_t val) {
+            auto *r = static_cast<KaRig *>(c);
+            if (dword == muyu_gpu_ifpc::kGmuRegKeepalive) {
+                r->keepalive = val;
+                if (val) ++r->writes1;
+                else ++r->writes0;
+            }
+            return 0;
+        }
+        static void sBar(void *) {}
+        static void sDelay(void *, uint32_t) {}
+    };
+
+    KaRig rig{};
+    muyu_gpu_ifpc::Ops ops{KaRig::sRd, KaRig::sWr, KaRig::sBar, KaRig::sDelay};
+    muyu_gpu_ifpc::KeepaliveRef ref{};
+
+    // Concurrent gpuIrq + logFaultIrq overlap: keepalive must stay 1 until BOTH exit.
+    assert(ref.enter(&ops, &rig) == 0);
+    assert(ref.count() == 1u && rig.keepalive == 1u && rig.writes1 == 1u && rig.writes0 == 0u);
+    assert(ref.enter(&ops, &rig) == 0);
+    assert(ref.count() == 2u && rig.keepalive == 1u && rig.writes1 == 1u && rig.writes0 == 0u);
+    assert(ref.exit(&ops, &rig) == 0);
+    assert(ref.count() == 1u && rig.keepalive == 1u && rig.writes0 == 0u);
+    assert(ref.exit(&ops, &rig) == 0);
+    assert(ref.count() == 0u && rig.keepalive == 0u && rig.writes0 == 1u);
+
+    // Fence timeout on 0->1 rolls back keepalive=0 and keeps count=0.
+    rig.fenceVal = 1u;
+    assert(ref.enter(&ops, &rig, 3u) != 0);
+    assert(ref.count() == 0u && rig.keepalive == 0u);
+
+    // Quiesced reset clears keepalive & refcount.
+    assert(ref.reset(&ops, &rig) == 0);
+    assert(ref.count() == 0u && rig.keepalive == 0u);
+    puts("PASS: KeepaliveRef prevents premature kGmuRegKeepalive (0x1f8c3) drop on overlap");
+}
+
 int main() {
     testDefaultOffZeroWrites();
     testDrainTimeoutAndPoisonAbort();
@@ -599,6 +789,10 @@ int main() {
     testPartialRcgParkRollback();
     testCxMiscDisabledByDefault();
     testRcgParkAndGdscHelpers();
+    testWinGpuGuardedByGxAndOob();
+    testRestoreCxGdscClearsSwCollapseUnconditionally();
+    testColdRestartPrereqsHandlesLatchedHfiBit0();
+    testKeepaliveRefcountRace();
     testTelemetryFormatting();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;

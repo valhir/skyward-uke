@@ -17,14 +17,106 @@ Adds opt_nm3_trim_dead_transient_stores unit tests covering positive
 color/depth trims and negative external/load/blit guards.
 Does not alter air-to-nir compiler output (no shader cache bump needed).
 ---
- rust/metal-plan/src/batch_builder.rs | 708 +++++++++++++++++++++++++++
- 1 file changed, 708 insertions(+)
+ rust/metal-plan/src/batch_builder.rs | 988 +++++++++++++++++++++++++++
+ 1 file changed, 988 insertions(+)
 
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index d5a796c..bb734f1 100644
+index d5a796c..97abc20 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -4432,6 +4432,18 @@ impl CommandPlan {
+@@ -611,6 +611,14 @@ enum PlannedOp {
+     },
+ }
+
++/// Per-attachment `(level, slice)` coordinates for a render pass, used to prevent cross-pass
++/// dead-store trimming from confusing distinct mip levels or array/cubemap faces of the same BO.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct PassAttachmentSubresources {
++    pub color: [(u32, u32); 8],
++    pub depth_stencil: (u32, u32),
++}
++
+ /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
+ #[derive(Debug)]
+ pub struct CommandPlan {
+@@ -634,6 +642,9 @@ pub struct CommandPlan {
+     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
+     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
+     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
++    /// Pass-scoped attachment `(level, slice)` subresource coordinates for exact dead-store
++    /// matching across multi-mip and multi-slice/cubemap textures. Empty = all `(0, 0)`.
++    pass_subresources: Vec<(u32, PassAttachmentSubresources)>,
+     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
+     oq_scratch: Option<(NmResourceToken, u64, u32)>,
+     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
+@@ -733,6 +744,7 @@ impl CommandPlan {
+             pass_use_resources: BTreeMap::new(),
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
++            pass_subresources: Vec::new(),
+             oq_scratch: None,
+             ubo_patch_entries: Vec::new(),
+             max_ib_dwords: 16384,
+@@ -765,6 +777,7 @@ impl CommandPlan {
+             pass_use_resources: BTreeMap::new(),
+             pass_visibility: Vec::new(),
+             pass_separate_stencil: Vec::new(),
++            pass_subresources: Vec::new(),
+             oq_scratch: None,
+             ubo_patch_entries: Vec::new(),
+             max_ib_dwords: 16384,
+@@ -819,6 +832,7 @@ impl CommandPlan {
+         self.pass_use_resources.clear();
+         self.pass_visibility.clear();
+         self.pass_separate_stencil.clear();
++        self.pass_subresources.clear();
+         self.oq_scratch = None;
+         self.ubo_patch_entries.clear();
+         self.committed = false;
+@@ -961,6 +975,7 @@ impl CommandPlan {
+             && self.pass_use_resources.is_empty()
+             && self.pass_visibility.is_empty()
+             && self.pass_separate_stencil.is_empty()
++            && self.pass_subresources.is_empty()
+             && self.ubo_patch_entries.is_empty()
+             && self.arenas.pass_descs.is_empty()
+         {
+@@ -1228,6 +1243,12 @@ impl CommandPlan {
+                 self.pass_separate_stencil.push((pid + pass_bias, att));
+             }
+         }
++        if !other.pass_subresources.is_empty() {
++            self.pass_subresources.reserve(other.pass_subresources.len());
++            for (pid, sr) in other.pass_subresources.drain(..) {
++                self.pass_subresources.push((pid + pass_bias, sr));
++            }
++        }
+         if !other.ubo_patch_entries.is_empty() {
+             self.ubo_patch_entries.reserve(other.ubo_patch_entries.len());
+             for (patch_id, op_idx) in other.ubo_patch_entries.drain(..) {
+@@ -1284,6 +1305,21 @@ impl CommandPlan {
+     }
+
+     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
++    /// Record `(level, slice)` subresource coordinates for the currently active render pass
++    /// (or an explicit `pass_id`). Used by `trim_dead_transient_stores()` so different mip levels
++    /// or array/cubemap faces of the same token are never treated as overwriting each other.
++    pub fn set_pass_attachment_subresources(
++        &mut self,
++        pass_id: u32,
++        subres: PassAttachmentSubresources,
++    ) {
++        if let Some((_, existing)) = self.pass_subresources.iter_mut().find(|(p, _)| *p == pass_id) {
++            *existing = subres;
++        } else {
++            self.pass_subresources.push((pass_id, subres));
++        }
++    }
++
+     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
+         self.explicit_leases.add(token, access_mask & 0xFFFF);
+         if (access_mask & USE_RESOURCE_LEASE_ONLY) != 0 {
+@@ -4432,6 +4468,19 @@ impl CommandPlan {
                  self.max_ib_relocs,
              );
          }
@@ -39,11 +131,12 @@ index d5a796c..bb734f1 100644
 +            registry,
 +            &self.pass_use_resources,
 +            &self.pass_separate_stencil,
++            &self.pass_subresources,
 +        );
          let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
              if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                  if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
-@@ -10853,6 +10865,421 @@ fn pass_separate_stencil_for(
+@@ -10853,6 +10902,469 @@ fn pass_separate_stencil_for(
          .map(|&(_, att)| att)
  }
  
@@ -54,6 +147,7 @@ index d5a796c..bb734f1 100644
 +    registry: RegistryView<'_>,
 +    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
 +    pass_separate_stencil: &[(u32, RenderPassAttachment)],
++    pass_subresources: &[(u32, PassAttachmentSubresources)],
 +) -> u64 {
 +    static STORE_TRIM_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    let enabled = *STORE_TRIM_ENABLED.get_or_init(|| {
@@ -75,12 +169,32 @@ index d5a796c..bb734f1 100644
 +    struct StoreCand {
 +        slot: StoreSlot,
 +        tok_id: u64,
++        level: u32,
++        slice: u32,
 +        va: u64,
 +        end: u64,
 +        w: u32,
 +        h: u32,
 +        live: bool,
 +    }
++
++    let color_subres = |pid: u32, ci: usize| -> (u32, u32) {
++        if ci >= 8 {
++            return (0, 0);
++        }
++        pass_subresources
++            .iter()
++            .find(|(p, _)| *p == pid)
++            .map(|(_, sr)| sr.color[ci])
++            .unwrap_or((0, 0))
++    };
++    let ds_subres = |pid: u32| -> (u32, u32) {
++        pass_subresources
++            .iter()
++            .find(|(p, _)| *p == pid)
++            .map(|(_, sr)| sr.depth_stencil)
++            .unwrap_or((0, 0))
++    };
 +
 +    let desc_ok_for_trim = |tok: NmResourceToken| -> Option<(u64, u64, u32, u32)> {
 +        if tok.id == 0 {
@@ -153,9 +267,12 @@ index d5a796c..bb734f1 100644
 +            for (ci, a) in d1.color_attachments.iter().enumerate() {
 +                if a.resolve_texture.is_none() && a.store_action == StoreAction::Store {
 +                    if let Some((va, end, w, h)) = desc_ok_for_trim(a.texture) {
++                        let (level, slice) = color_subres(pid1, ci);
 +                        cands.push(StoreCand {
 +                            slot: StoreSlot::Color(ci),
 +                            tok_id: a.texture.id,
++                            level,
++                            slice,
 +                            va,
 +                            end,
 +                            w,
@@ -169,6 +286,7 @@ index d5a796c..bb734f1 100644
 +                if ds.resolve_texture.is_none() {
 +                    if let Some((va, end, w, h)) = desc_ok_for_trim(ds.texture) {
 +                        use native_metal_schema::attachment_flags;
++                        let (level, slice) = ds_subres(pid1);
 +                        let has_sep_st_acts =
 +                            (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0;
 +                        let ds_fmt = registry
@@ -183,6 +301,8 @@ index d5a796c..bb734f1 100644
 +                            cands.push(StoreCand {
 +                                slot: StoreSlot::Depth,
 +                                tok_id: ds.texture.id,
++                                level,
++                                slice,
 +                                va,
 +                                end,
 +                                w,
@@ -197,6 +317,8 @@ index d5a796c..bb734f1 100644
 +                                cands.push(StoreCand {
 +                                    slot: StoreSlot::Stencil,
 +                                    tok_id: ds.texture.id,
++                                    level,
++                                    slice,
 +                                    va,
 +                                    end,
 +                                    w,
@@ -293,7 +415,7 @@ index d5a796c..bb734f1 100644
 +                                let mut matched_role = false;
 +                                let mut aliased_other = false;
 +                                let mut can_drop_slot = true;
-+                                for a2 in &d2.color_attachments {
++                                for (ci2, a2) in d2.color_attachments.iter().enumerate() {
 +                                    if a2.texture.id == 0 {
 +                                        continue;
 +                                    }
@@ -301,11 +423,18 @@ index d5a796c..bb734f1 100644
 +                                    if !overlaps(c, tid, va, end) {
 +                                        continue;
 +                                    }
-+                                    if tid == c.tok_id && full_cover(c) {
++                                    let (lvl2, slc2) = color_subres(pid2, ci2);
++                                    if tid == c.tok_id
++                                        && lvl2 == c.level
++                                        && slc2 == c.slice
++                                        && full_cover(c)
++                                    {
 +                                        matched_role = true;
-+                                        let slot_drop = a2.load_action == LoadAction::Clear
-+                                            || (a2.load_action == LoadAction::DontCare
-+                                                && !touches_this);
++                                        let slot_drop = !touches_this
++                                            && matches!(
++                                                a2.load_action,
++                                                LoadAction::Clear | LoadAction::DontCare
++                                            );
 +                                        if !slot_drop {
 +                                            can_drop_slot = false;
 +                                        }
@@ -338,11 +467,18 @@ index d5a796c..bb734f1 100644
 +                                if let Some(ds2) = d2.depth_stencil_attachment {
 +                                    let (tid, va, end) = tok_info(ds2.texture);
 +                                    if overlaps(c, tid, va, end) {
-+                                        if tid == c.tok_id && full_cover(c) {
++                                        let (lvl2, slc2) = ds_subres(pid2);
++                                        if tid == c.tok_id
++                                            && lvl2 == c.level
++                                            && slc2 == c.slice
++                                            && full_cover(c)
++                                        {
 +                                            matched_role = true;
-+                                            let slot_drop = ds2.load_action == LoadAction::Clear
-+                                                || (ds2.load_action == LoadAction::DontCare
-+                                                    && !touches_this);
++                                            let slot_drop = !touches_this
++                                                && matches!(
++                                                    ds2.load_action,
++                                                    LoadAction::Clear | LoadAction::DontCare
++                                                );
 +                                            if !slot_drop {
 +                                                can_drop_slot = false;
 +                                            }
@@ -371,6 +507,7 @@ index d5a796c..bb734f1 100644
 +                                    let (tid, va, end) = tok_info(ds2.texture);
 +                                    if overlaps(c, tid, va, end) {
 +                                        use native_metal_schema::attachment_flags;
++                                        let (lvl2, slc2) = ds_subres(pid2);
 +                                        let s_load2 = if (d2.stencil_flags
 +                                            & attachment_flags::HAS_STENCIL_ACTIONS)
 +                                            != 0
@@ -380,11 +517,15 @@ index d5a796c..bb734f1 100644
 +                                        } else {
 +                                            ds2.load_action as u32
 +                                        };
-+                                        if tid == c.tok_id && full_cover(c) {
++                                        if tid == c.tok_id
++                                            && lvl2 == c.level
++                                            && slc2 == c.slice
++                                            && full_cover(c)
++                                        {
 +                                            matched_role = true;
-+                                            let slot_drop = s_load2 == LoadAction::Clear as u32
-+                                                || (s_load2 == LoadAction::DontCare as u32
-+                                                    && !touches_this);
++                                            let slot_drop = !touches_this
++                                                && (s_load2 == LoadAction::Clear as u32
++                                                    || s_load2 == LoadAction::DontCare as u32);
 +                                            if !slot_drop {
 +                                                can_drop_slot = false;
 +                                            }
@@ -465,7 +606,7 @@ index d5a796c..bb734f1 100644
  #[allow(clippy::too_many_arguments)]
  fn fuse_legal_intra_cb_gmem_passes(
      ops: &mut Vec<PlannedOp>,
-@@ -13114,4 +13541,285 @@ mod occlusion_query_tests {
+@@ -13114,4 +13626,480 @@ mod occlusion_query_tests {
              .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
          assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
      }
@@ -744,6 +885,201 @@ index d5a796c..bb734f1 100644
 +            )
 +            .unwrap();
 +            p.explicit_barrier(true, true);
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++        }
++
++        // 7. Multi-slice cubemap regression: P1 writes (tok, level=0, slice=0), P2 clears
++        //    (tok, level=0, slice=1) -> P1 MUST keep StoreAction::Store.
++        {
++            let mut p = CommandPlan::new(916, BackendKind::XnuAdreno, 0, 0);
++            let pid1 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid1,
++                PassAttachmentSubresources {
++                    color: [(0, 0); 8],
++                    depth_stencil: (0, 0),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let pid2 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid2,
++                PassAttachmentSubresources {
++                    color: [(0, 1); 8],
++                    depth_stencil: (0, 1),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++            assert_eq!(bps[0].depth_stencil.store_action, StoreAction::Store as u16);
++        }
++
++        // 8. Different mip level regression: P1 writes (tok, level=0, slice=0), P2 clears
++        //    (tok, level=1, slice=0) -> P1 MUST keep StoreAction::Store.
++        {
++            let mut p = CommandPlan::new(917, BackendKind::XnuAdreno, 0, 0);
++            let pid1 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid1,
++                PassAttachmentSubresources {
++                    color: [(0, 0); 8],
++                    depth_stencil: (0, 0),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let pid2 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid2,
++                PassAttachmentSubresources {
++                    color: [(1, 0); 8],
++                    depth_stencil: (1, 0),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++            assert_eq!(bps[0].depth_stencil.store_action, StoreAction::Store as u16);
++        }
++
++        // 9. Exact matching non-zero (tok, level=0, slice=2) with no reads IS trimmed to DontCare.
++        {
++            let mut p = CommandPlan::new(918, BackendKind::XnuAdreno, 0, 0);
++            let pid1 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid1,
++                PassAttachmentSubresources {
++                    color: [(0, 2); 8],
++                    depth_stencil: (0, 2),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let pid2 = p
++                .begin_render_pass_with_desc(
++                    mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                    true,
++                )
++                .unwrap();
++            p.set_pass_attachment_subresources(
++                pid2,
++                PassAttachmentSubresources {
++                    color: [(0, 2); 8],
++                    depth_stencil: (0, 2),
++                },
++            );
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::DontCare as u16);
++            assert_eq!(bps[0].depth_stencil.store_action, StoreAction::DontCare as u16);
++        }
++
++        // 10. Clear-and-sample-same-pass regression: P1 stores color+depth, P2 uses LoadAction::Clear
++        //     on the exact same attachment AND reads/references it inside P2 (touches_this=true)
++        //     -> P1 MUST keep StoreAction::Store on both color and depth!
++        {
++            let mut p = CommandPlan::new(919, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_priv, Some(t_depth), LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.use_resource(t_priv, ACCESS_READ);
++            p.use_resource(t_depth, ACCESS_READ);
++            p.end_render_pass().unwrap();
++            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++            let bps = begin_payloads(&f.batch_bytes);
++            assert_eq!(bps[0].colors[0].store_action, StoreAction::Store as u16);
++            assert_eq!(bps[0].depth_stencil.store_action, StoreAction::Store as u16);
++        }
++
++        // 11. Overlapping cubemap face subview token (parent VA covers 6 faces; P2 clears face 1
++        //     subview token inside parent's VA range) -> P1 MUST keep StoreAction::Store.
++        {
++            let cube_base = ADRENO740_VA_START + 0x150_0000;
++            let face_bytes = 128u64 * 512u64;
++            let mk_cube_tok = |reg: &mut ResourceRegistry, id: u64, va: u64, sz: u64| {
++                let tok = NmResourceToken {
++                    id,
++                    generation: 1,
++                    kind: ResourceKind::Texture2D as u16,
++                    flags: 0,
++                };
++                let vis =
++                    ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
++                reg.register_resource(
++                    NmResourceDescriptor {
++                        token: tok,
++                        gpu_addr: NmGpuAddress {
++                            va,
++                            address_space_generation: 1,
++                            size_bytes: sz,
++                            align_bytes: 4096,
++                            flags: 0,
++                        },
++                        visibility: vis,
++                        pixel_format: PixelFormat::Bgra8Unorm as u16,
++                        layout: ImageLayout::Linear as u16,
++                        width: 128,
++                        height: 128,
++                        stride_bytes: 512,
++                    },
++                    None,
++                    None,
++                )
++                .unwrap();
++                tok
++            };
++            let t_cube = mk_cube_tok(&mut reg, 920, cube_base, face_bytes * 6);
++            let t_face1 = mk_cube_tok(&mut reg, 921, cube_base + face_bytes, face_bytes);
++            let mut p = CommandPlan::new(922, BackendKind::XnuAdreno, 0, 0);
++            p.begin_render_pass_with_desc(
++                mk_rp(t_cube, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
++            p.end_render_pass().unwrap();
++            p.begin_render_pass_with_desc(
++                mk_rp(t_face1, None, LoadAction::Clear, StoreAction::Store),
++                true,
++            )
++            .unwrap();
 +            p.end_render_pass().unwrap();
 +            let f = p.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
 +            let bps = begin_payloads(&f.batch_bytes);
