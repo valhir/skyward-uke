@@ -2242,6 +2242,132 @@ static void testActiveMoveDivider()
     CHECK(d.coalesced == 6u);
 }
 
+static void testDedupLatchAndTiming()
+{
+    std::printf("[9] NativeRouter dedup/deadband, 7800us MoveLatchCoalescer, timing & use_hw_ts\n");
+
+    // (a) Byte-level dedup suppresses stationary / NVT_HOLD_FRAMES duplicate MOVE reports,
+    //     while DOWN, UP, Cancel, and Palm ALWAYS pass immediately with 0 latency.
+    NativeRouter r;
+    NativeOut o;
+    const NativeContact p1{1, false, 1000, 1000};
+    nativeUpdate(r, &p1, 1, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 1 && o.notes[0].kind == NativeNoteKind::Down);
+    // 3 identical hold frames -> all suppressed.
+    for (int i = 0; i < 3; ++i) {
+        nativeUpdate(r, &p1, 1, 32000, 21360, o);
+        CHECK(o.count == 0);
+    }
+    CHECK(r.dupSkipped == 3u);
+    CHECK(r.reports == 1u);
+    // Real move passes immediately.
+    const NativeContact p2{1, false, 1500, 1200};
+    nativeUpdate(r, &p2, 1, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 0);
+    CHECK(r.dupSkipped == 3u);
+    // Stationary again -> suppressed.
+    nativeUpdate(r, &p2, 1, 32000, 21360, o);
+    CHECK(o.count == 0 && r.dupSkipped == 4u);
+    // Palm transition ALWAYS passes immediately (cancel + release).
+    const NativeContact palm{1, true, 1500, 1200};
+    nativeUpdate(r, &palm, 1, 32000, 21360, o);
+    CHECK(o.count == 2 && r.palms == 1u && r.cancels == 1u);
+    // Fresh DOWN after palm at same coordinates passes immediately (0 latency).
+    nativeUpdate(r, &p2, 1, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 1 && o.notes[0].kind == NativeNoteKind::Down);
+    // UP passes immediately.
+    nativeUpdate(r, nullptr, 0, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 1 && o.notes[0].kind == NativeNoteKind::Up);
+    // Cancel on active finger clears lastSent so identical re-DOWN emits immediately.
+    nativeUpdate(r, &p1, 1, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 1);
+    nativeCancel(r, o);
+    CHECK(o.count == 2 && !r.hasLastSent);
+    nativeUpdate(r, &p1, 1, 32000, 21360, o);
+    CHECK(o.count == 1 && o.noteCount == 1 && o.notes[0].kind == NativeNoteKind::Down);
+
+    // (b) Optional deadband suppresses micro-jitter within threshold, passes larger moves.
+    nativeReset(r);
+    const NativeContact d0{7, false, 16000, 10680};
+    nativeUpdate(r, &d0, 1, 32000, 21360, o, 16u);
+    CHECK(o.count == 1 && o.noteCount == 1);
+    const NativeContact dJitter{7, false, 16005, 10684};  // ~5 HID units <= 16
+    nativeUpdate(r, &dJitter, 1, 32000, 21360, o, 16u);
+    CHECK(o.count == 0 && r.dupSkipped == 1u);
+    const NativeContact dBig{7, false, 16100, 10680};     // ~102 HID units > 16
+    nativeUpdate(r, &dBig, 1, 32000, 21360, o, 16u);
+    CHECK(o.count == 1 && o.noteCount == 0 && r.dupSkipped == 1u);
+    // With deadband=0, same 5-panel-pixel move IS delivered.
+    nativeUpdate(r, &dBig, 1, 32000, 21360, o, 0u);
+    CHECK(o.count == 0 && r.dupSkipped == 2u);
+    const NativeContact dSmall{7, false, 16105, 10680};
+    nativeUpdate(r, &dSmall, 1, 32000, 21360, o, 0u);
+    CHECK(o.count == 1 && r.dupSkipped == 2u);
+
+    // (c) MoveLatchCoalescer: default 7800 us, latch latest + flush final resting coordinate.
+    CHECK(MoveLatchCoalescer::kDefaultMinIntervalUs == 7800u);
+    CHECK(MoveLatchCoalescer::kMaxMinIntervalUs == 20000u);
+    MoveLatchCoalescer mc;
+    auto makeRep = [](uint8_t marker, uint8_t out[kScreenReportBytes]) {
+        std::memset(out, 0, kScreenReportBytes);
+        out[0] = kScreenReportId;
+        out[1] = marker;
+    };
+    uint8_t r0[kScreenReportBytes], r1[kScreenReportBytes], r2[kScreenReportBytes], flushed[kScreenReportBytes];
+    makeRep(0x10, r0);
+    makeRep(0x20, r1);
+    makeRep(0x30, r2);
+    uint64_t fAbs = 0;
+
+    // t=0: DOWN bypasses immediately and starts 7800 us window.
+    CHECK(mc.submitMove(r0, 100u, 10000u, 7800u, true));
+    CHECK(!mc.hasPending && mc.lastDeliverUs == 10000u);
+    // t=+2000us: MOVE 1 latched.
+    CHECK(!mc.submitMove(r1, 200u, 12000u, 7800u, false));
+    CHECK(mc.hasPending && mc.coalesced == 1u);
+    CHECK(mc.remainingUs(12000u, 7800u) == 5800u);
+    // t=+5000us: MOVE 2 replaces latch (latest coords & scanAbs preserved, never dropped!).
+    CHECK(!mc.submitMove(r2, 300u, 15000u, 7800u, false));
+    CHECK(mc.hasPending && mc.coalesced == 2u);
+    CHECK(mc.remainingUs(15000u, 7800u) == 2800u);
+    // Before window expires: flushDue does NOT emit.
+    CHECK(!mc.flushDue(17799u, 7800u, false, flushed, fAbs));
+    CHECK(mc.hasPending);
+    // At t=+7800us (pump timeout or stationary frame): flushDue emits final resting r2 & scanAbs=300!
+    CHECK(mc.flushDue(17800u, 7800u, false, flushed, fAbs));
+    CHECK(flushed[1] == 0x30 && fAbs == 300u);
+    CHECK(!mc.hasPending && mc.lastDeliverUs == 17800u);
+    CHECK(!mc.flushDue(25000u, 7800u, false, flushed, fAbs));
+
+    // Edge bypass (UP / DOWN / Palm / mask change) passes at 0 latency, discards stale latch, resets timer.
+    CHECK(!mc.submitMove(r1, 400u, 19000u, 7800u, false));
+    CHECK(mc.hasPending);
+    CHECK(mc.submitMove(r2, 500u, 19500u, 7800u, true));  // 0-latency edge bypass
+    CHECK(!mc.hasPending && mc.lastDeliverUs == 19500u);
+    CHECK(!mc.submitMove(r1, 600u, 22000u, 7800u, false));  // timer was reset to 19500
+
+    // minIntervalUs=0 disables coalescing completely for live A/B.
+    CHECK(mc.submitMove(r0, 700u, 22001u, 0u, false));
+    CHECK(!mc.hasPending);
+
+    // (d) ReportTimingStats tracks minInterReportUs, burstsUnder6ms, reportsPerSec.
+    ReportTimingStats ts;
+    ts.recordDelivery(0u);
+    ts.recordDelivery(5000u);   // 5000 us -> burst < 6000 us
+    ts.recordDelivery(13000u);  // 8000 us -> not a burst
+    ts.recordDelivery(18000u);  // 5000 us -> burst < 6000 us
+    ts.recordDelivery(1000000u);
+    CHECK(ts.minInterReportUs == 5000u);
+    CHECK(ts.burstsUnder6ms == 2u);
+    CHECK(ts.reportsPerSec == 5u);
+    ts.reset();
+    CHECK(ts.minInterReportUs == 0u && ts.burstsUnder6ms == 0u && ts.reportsPerSec == 0u);
+
+    // (e) use_hw_ts toggle logic.
+    CHECK(shouldUseHwTimestamp(1u));
+    CHECK(!shouldUseHwTimestamp(0u));
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -2253,6 +2379,7 @@ int main(int argc, char **argv)
     testSingleDmaIrqPathAndFastCmd();
     testFilterDeadzoneAndTuning();
     testActiveMoveDivider();
+    testDedupLatchAndTiming();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

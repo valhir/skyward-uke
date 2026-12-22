@@ -43,28 +43,37 @@ diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
 index d5aa40e..b444fdf 100644
 --- a/osfmk/kern/sched_amp.c
 +++ b/osfmk/kern/sched_amp.c
-@@ -506,9 +506,21 @@ sched_amp_steal_thread(processor_set_t pset)
+@@ -506,9 +506,33 @@ sched_amp_steal_thread(processor_set_t pset)
  		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
  		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
  		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {
--			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
--			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
--			SCHED(update_pset_load_average)(pset, 0);
-+			bool skip_steal = false;
 +#if CONFIG_THREAD_GROUPS
-+			thread_t candidate = run_queue_peek(&pset->pset_runq);
-+			if (candidate != THREAD_NULL) {
-+				struct thread_group *tg = thread_group_get(candidate);
-+				if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0) {
-+					skip_steal = true;
++			run_queue_t rq = &pset->pset_runq;
++			for (int queue_index = bitmap_first(rq->bitmap, NRQS);
++			    queue_index >= 0 && thread == THREAD_NULL;
++			    queue_index = bitmap_next(rq->bitmap, queue_index)) {
++				circle_queue_t queue = &rq->queues[queue_index];
++				thread_t candidate;
++
++				cqe_foreach_element(candidate, queue, runq_links) {
++					struct thread_group *tg = thread_group_get(candidate);
++					if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0) {
++						continue;
++					}
++					thread = candidate;
++					break;
 +				}
 +			}
-+#endif /* CONFIG_THREAD_GROUPS */
-+			if (!skip_steal) {
-+				thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
++			if (thread != THREAD_NULL) {
++				run_queue_remove(rq, thread);
 +				KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
 +				SCHED(update_pset_load_average)(pset, 0);
 +			}
++#else
+ 			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
+ 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
+ 			SCHED(update_pset_load_average)(pset, 0);
++#endif /* CONFIG_THREAD_GROUPS */
  		}
  	}
  

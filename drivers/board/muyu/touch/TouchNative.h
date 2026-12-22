@@ -43,6 +43,8 @@ struct NativeNote {
 
 struct NativeRouter {
     NativeSlotRec slot[kScreenSlots];
+    ScreenSlot lastSent[kScreenSlots] = {};
+    bool hasLastSent = false;
     uint32_t reports = 0;
     uint32_t downs = 0;
     uint32_t ups = 0;
@@ -50,6 +52,7 @@ struct NativeRouter {
     uint32_t palms = 0;
     uint32_t full = 0;
     uint32_t maxFingers = 0;
+    uint32_t dupSkipped = 0;
 };
 
 constexpr unsigned kNativeMaxReports = 2;
@@ -92,6 +95,10 @@ inline void nativeEmit(NativeRouter &r, NativeOut &o, const ScreenSlot slots[kSc
         return;
     }
     screenReport(slots, o.report[o.count++]);
+    for (unsigned s = 0; s < kScreenSlots; ++s) {
+        r.lastSent[s] = slots[s];
+    }
+    r.hasLastSent = true;
     ++r.reports;
 }
 
@@ -130,6 +137,10 @@ inline void nativeCancelAll(NativeRouter &r, NativeOut &o)
     ++r.cancels;
     nativeEmit(r, o, a);
     nativeEmit(r, o, b);
+    for (ScreenSlot &s : r.lastSent) {
+        s = ScreenSlot{};
+    }
+    r.hasLastSent = false;
 }
 
 }  // namespace detail
@@ -141,7 +152,7 @@ inline void nativeCancel(NativeRouter &r, NativeOut &o)
 }
 
 inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, int32_t panelW, int32_t panelH,
-                         NativeOut &o)
+                         NativeOut &o, uint32_t deadband)
 {
     o = NativeOut{};
     // Slots a lift or cancel emptied on the previous frame are free from this frame on.
@@ -226,10 +237,29 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
         }
         send = true;
         if (found) {
-            pos(*found, k.x, k.y);
+            uint16_t nx = 0;
+            uint16_t ny = 0;
+            pos(*found, nx, ny);
+            const uint8_t flags = static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid);
+            const uint8_t contactId = static_cast<uint8_t>(s + 1);
+            bool withinDeadband = false;
+            if (deadband > 0u && !anyPalm && r.hasLastSent &&
+                r.lastSent[s].flags == flags && r.lastSent[s].contact == contactId) {
+                const int32_t dx = static_cast<int32_t>(nx) - static_cast<int32_t>(r.lastSent[s].x);
+                const int32_t dy = static_cast<int32_t>(ny) - static_cast<int32_t>(r.lastSent[s].y);
+                const int32_t adx = dx < 0 ? -dx : dx;
+                const int32_t ady = dy < 0 ? -dy : dy;
+                if (static_cast<uint32_t>(adx) <= deadband && static_cast<uint32_t>(ady) <= deadband) {
+                    withinDeadband = true;
+                }
+            }
+            if (!withinDeadband) {
+                k.x = nx;
+                k.y = ny;
+            }
             out[s] = ScreenSlot{
-                static_cast<uint8_t>(kSlotTip | kSlotInRange | kSlotValid),
-                static_cast<uint8_t>(s + 1),
+                flags,
+                contactId,
                 k.x,
                 k.y,
             };
@@ -289,8 +319,32 @@ inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, in
         r.maxFingers = touching;
     }
     if (send) {
+        // Byte-level (flags, contact, x, y) deduplication for steady-state MOVE-only frames.
+        // DOWN / UP / Cancel / Palm / Full ALWAYS pass immediately with 0 latency.
+        if (!anyPalm && o.noteCount == 0u && r.hasLastSent) {
+            bool same = true;
+            for (unsigned s = 0; s < kScreenSlots; ++s) {
+                if (out[s].flags != r.lastSent[s].flags ||
+                    out[s].contact != r.lastSent[s].contact ||
+                    out[s].x != r.lastSent[s].x ||
+                    out[s].y != r.lastSent[s].y) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                ++r.dupSkipped;
+                return;
+            }
+        }
         detail::nativeEmit(r, o, out);
     }
+}
+
+inline void nativeUpdate(NativeRouter &r, const NativeContact *c, unsigned n, int32_t panelW, int32_t panelH,
+                         NativeOut &o)
+{
+    nativeUpdate(r, c, n, panelW, panelH, o, 0u);
 }
 
 }  // namespace muyutouch
