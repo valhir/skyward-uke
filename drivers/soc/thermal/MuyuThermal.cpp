@@ -21,6 +21,7 @@
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 
+SYSCTL_DECL(_kern);
 SYSCTL_DECL(_machdep);
 
 extern "C" {
@@ -95,8 +96,10 @@ static int gEdgeThreePset = 0;   // 0 = off (default), 1 = 3-cluster capacity/en
 static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = PW2 Q3 pin utility/background/idle QoS to E-cores (cpu 0..2)
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
+static int gPowerMode = 0;   // kern.muyu_power_mode: 0=auto, 1=low, 2=high
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
+static struct sysctl_oid gPowerModeOid;
 static struct sysctl_oid gGovOid;
 static struct sysctl_oid gDeadlineDvfsOid;
 static struct sysctl_oid gEdgeFrameRoleOid;
@@ -820,12 +823,13 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const auto &t = s.sample;
     const auto &p = s.power;
     const int govSnapshot = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
+    const int powerModeSnapshot = __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
     char buf[768];
     const int len = snprintf(buf, sizeof(buf),
         "ms=%llu sample_ms=%u valid=%u soc=%d cpu=%d gpu=%d video=%d ddr=%d camera=%d modem=%d aoss=%d "
         "battery=%d pmic=%d unit=deciC stage=%u band=%u gpuCap=%u critical=%u shutdown=%u fallback=%u "
         "profile=%s ac=%d percent=%d load_mW=%lld battery_mW=%lld "
-        "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u low_live=%u/%u/%u gov=%d",
+        "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u low_live=%u/%u/%u gov=%d power_mode=%d",
         (unsigned long long)s.timeMs, s.interval, unsigned(t.validCount), t.socMaxDeci, t.cpuMaxDeci,
         t.gpuMaxDeci, t.videoDeci, t.ddrDeci, t.cameraDeci, t.modemDeci, t.aossDeci,
         p.battery, p.pmic, s.stage, s.band, s.cap, unsigned(s.critical), unsigned(s.shutdown), unsigned(s.fallback),
@@ -833,7 +837,7 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         unsigned(s.activity.hasBusyPct), unsigned(s.activity.eBusyPct), unsigned(s.activity.pBusyPct),
         unsigned(s.activity.xBusyPct), s.dom[0].live, s.dom[1].live, s.dom[2].live, s.dom[0].requested, s.dom[1].requested, s.dom[2].requested,
         s.dom[0].episodes, s.dom[1].episodes, s.dom[2].episodes,
-        s.dom[0].lowLiveSamples, s.dom[1].lowLiveSamples, s.dom[2].lowLiveSamples, govSnapshot);
+        s.dom[0].lowLiveSamples, s.dom[1].lowLiveSamples, s.dom[2].lowLiveSamples, govSnapshot, powerModeSnapshot);
     if (len < 0 || size_t(len) >= sizeof(buf)) return EOVERFLOW;
     return SYSCTL_OUT(req, buf, size_t(len) + 1);
 }
@@ -858,6 +862,7 @@ static void publish(IOService *svc, const Snapshot &s)
     svc->setProperty("PmicTempValid", s.power.pmic != -2049);
     number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
     number("CpuGovernor", uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
+    number("PowerMode", uint32_t(__atomic_load_n(&gPowerMode, __ATOMIC_RELAXED)));
     number("CpuDeadlineDvfs", uint32_t(__atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED)));
     svc->setProperty("CpuInputBoosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     svc->setProperty("CpuCswCpuIdBad", __atomic_load_n(&schedState.cswCpuIdBad, __ATOMIC_RELAXED), 64);
@@ -1160,6 +1165,7 @@ static void governorThread(void *context, wait_result_t)
             nextLoad = nextSample = nextPower = 0;
         }
         const int govMode = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
+        const int powerMode = __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
         const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
         const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
         const uint32_t runPerfPct = (capPerfOvr >= 15 && capPerfOvr <= 95) ? uint32_t(capPerfOvr) : perfPct;
@@ -1187,7 +1193,7 @@ static void governorThread(void *context, wait_result_t)
             trip = protection.update(nowMs, sample, decision.stage, smoothThermal.band);
             // A previously critical channel disappearing is not evidence of cooling.
             if (protection.missingHot && effBasePct) thermalDomainCaps = {{1, 1, 1}};
-            const unsigned cap = protection.missingHot ? 1u : decision.gpuCapLevel;
+            const unsigned cap = protection.missingHot ? 1u : applyPowerModeGpuCap(decision.gpuCapLevel, powerMode);
             changed |= decision.changed || status.band != smoothThermal.band ||
                        status.critical != protection.sustained || cap != status.cap;
             status.timeMs = nowMs;
@@ -1219,7 +1225,7 @@ static void governorThread(void *context, wait_result_t)
             low = profile(status.power, false, low) == Profile::Low;
             nextPower = nowMs + (dark ? 5000 : 1000);
         }
-        const Profile mode = profile(status.power, dark, low);
+        const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
         changed |= mode != status.mode;
         status.mode = mode;
 
@@ -1326,9 +1332,7 @@ static void governorThread(void *context, wait_result_t)
         muyu_thermal::CpuEpssTargets desired{};
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
             const uint32_t effPerf = (runPerfPct > 0u) ? runPerfPct : effBasePct;
-            const uint32_t effPrime = (capPrimeOvr >= 15 && capPrimeOvr <= 95)
-                ? uint32_t(capPrimeOvr)
-                : ((runPrimePct > 0u && runPrimePct < effBasePct) ? runPrimePct : effBasePct);
+            const uint32_t effPrime = gov1EffPrimePct(capPrimeOvr, runPrimePct, effBasePct);
             muyu_thermal::CpuEpssTargets ceilingTargets{{effBasePct, effPerf, effPrime}};
             for (unsigned d = 0; d < 3u; ++d) {
                 if (thermalDomainCaps.pct[d] != 0u && thermalDomainCaps.pct[d] < ceilingTargets.pct[d])
@@ -1658,6 +1662,35 @@ bool MuyuThermal::start(IOService *provider)
     gCapPrimeOid.oid_descr = "Runtime dom2 (Prime-X4) ceiling pct override (0=boot-arg, 15..95; thermal caps still apply)";
     gCapPrimeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gCapPrimeOid);
+
+    auto powerModeCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (!isValidPowerMode(value))
+            return EINVAL;
+        const int prev = __atomic_exchange_n(slot, value, __ATOMIC_ACQ_REL);
+        if (value != prev) {
+            __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gForceLegacyReapply, 1u, __ATOMIC_RELEASE);
+            signalChange();
+            IOLog("MuyuThermal: kern.muyu_power_mode=%d\n", value);
+        }
+        return 0;
+    };
+    gPowerModeOid.oid_parent = &sysctl__kern_children;
+    gPowerModeOid.oid_number = OID_AUTO;
+    gPowerModeOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gPowerModeOid.oid_name = "muyu_power_mode";
+    gPowerModeOid.oid_arg1 = &gPowerMode;
+    gPowerModeOid.oid_arg2 = 0;
+    gPowerModeOid.oid_handler = powerModeCtl;
+    gPowerModeOid.oid_fmt = "I";
+    gPowerModeOid.oid_descr = "SM8635 system power mode (0=auto, 1=low, 2=high)";
+    gPowerModeOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gPowerModeOid);
 
     registerService();
     return true;
