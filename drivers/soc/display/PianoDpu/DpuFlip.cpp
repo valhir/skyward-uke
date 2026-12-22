@@ -1054,6 +1054,10 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   const bool after = gFlipper.watching();
   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
   IOLockUnlock(lock);
+  if (r->result == kPianoDpuFlipShown) {
+    if (r->flags & kPianoDpuFlipFlagCursorPresent) dpuSlicesIdleEvent(kDpuIdleCursor);
+    else if (r->surface) dpuSlicesIdleEvent(kDpuIdleDirtyFrame);
+  }
   if (after && !before) gWatch.kick();
   return true;
 }

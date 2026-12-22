@@ -76,13 +76,22 @@ inline bool progFetchLines(const Link &k, unsigned *fetchLines, unsigned *fetchO
   return true;
 }
 
+constexpr unsigned vtotalForHz(unsigned hz)
+{
+  return hz == 30u ? kVtotal30 : hz == 60u ? kVtotal60 : hz == 120u ? kVtotal120 : 0u;
+}
+constexpr unsigned hzForVtotal(unsigned vtotal)
+{
+  return vtotal == kVtotal30 ? 30u : vtotal == kVtotal60 ? 60u : vtotal == kVtotal120 ? 120u : 0u;
+}
+
 // Whether this path takes a VFP switch at all (read only).
 inline const char *refuse(const LivePath &p)
 {
   if (!p.ok) return p.why;
   const Link &a = p.link[0], &b = p.link[1];
-  if ((a.vtotal != kVtotal120 && a.vtotal != kVtotal60) || b.vtotal != a.vtotal)
-    return "INTF vtotal is neither 2310 nor 4620 (not the 120 Hz family)";
+  if ((a.vtotal != kVtotal120 && a.vtotal != kVtotal60 && a.vtotal != kVtotal30) || b.vtotal != a.vtotal)
+    return "INTF vtotal is neither 2310, 4620 nor 9240 (not the 120 Hz family)";
   if (a.dsiVtotal() != a.vtotal || b.dsiVtotal() != b.vtotal) return "a DSI TOTAL does not match its INTF's vtotal";
   if ((a.dsiTotal & 0xffffu) != (b.dsiTotal & 0xffffu)) return "the two DSI controllers' horizontal totals differ";
   if ((a.config & kIntfConfigProgFetch) != (b.config & kIntfConfigProgFetch))
@@ -224,7 +233,7 @@ Switch switchTo(Io &io, const LivePath &p, unsigned vtotal, const Options &o)
     s.why = why;
     return s;
   }
-  if (vtotal != kVtotal120 && vtotal != kVtotal60) {
+  if (vtotal != kVtotal120 && vtotal != kVtotal60 && vtotal != kVtotal30) {
     s.why = "not a total of the 120 Hz family";
     return s;
   }

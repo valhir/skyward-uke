@@ -5149,7 +5149,8 @@ bool NativeGopDisplay::createDisplayAttributes()
     uint32_t width = static_cast<uint32_t>(fVideo.v_width), height = static_cast<uint32_t>(fVideo.v_height);
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
-    OSDictionary *chromaticity = OSDictionary::withCapacity(3), *whitePoint = point(20493, 21561);
+    OSDictionary *chromaticity = OSDictionary::withCapacity(3);
+    OSDictionary *whitePoint = point(gopcolor::kDisplayP3WhiteD65.x, gopcolor::kDisplayP3WhiteD65.y);
     OSDictionary *transport = OSDictionary::withCapacity(2), *sourceLimits = OSDictionary::withCapacity(5);
     OSDictionary *scalingLimits = OSDictionary::withCapacity(2), *numLayers = OSDictionary::withCapacity(1);
     OSArray *colors = OSArray::withCapacity(fHdrEnabled ? 2 : 1), *timings = OSArray::withCapacity(1), *timingColors = OSArray::withCapacity(fHdrEnabled ? 2 : 1);
@@ -5186,8 +5187,10 @@ bool NativeGopDisplay::createDisplayAttributes()
               appendString(product, "ProductName", fExternal ? pianodp::kFakeProductName : "Xiaomi Pad 7 Pro") &&
               appendNumber(product, "WeekOfManufacture", 1) && appendNumber(product, "YearOfManufacture", 2025)))
             break;
-        if (!(appendDictionary(chromaticity, "Red", point(41943, 21627)) && appendDictionary(chromaticity, "Green", point(19661, 39322)) &&
-              appendDictionary(chromaticity, "Blue", point(9830, 3932))))
+        // Display P3 wide-gamut CIE 1931 xy primaries (16.16 fixed-point, matching erhai 1fa90567).
+        if (!(appendDictionary(chromaticity, "Red", point(gopcolor::kDisplayP3Red.x, gopcolor::kDisplayP3Red.y)) &&
+              appendDictionary(chromaticity, "Green", point(gopcolor::kDisplayP3Green.x, gopcolor::kDisplayP3Green.y)) &&
+              appendDictionary(chromaticity, "Blue", point(gopcolor::kDisplayP3Blue.x, gopcolor::kDisplayP3Blue.y))))
             break;
         if (!appendNumber(whitePoint, "Gamma", 144179))   // 2.2
             break;

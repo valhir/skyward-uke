@@ -38,15 +38,32 @@ SYSCTL_DECL(_machdep);
 
 namespace {
 
-volatile uint32_t gBacklightCoalesce = 0u; // default 0 = legacy thread_call + unconditional ++seq
+volatile uint32_t gBacklightCoalesce = 0u; // default 0 = legacy thread_call (no idle worker thread spawned)
 struct sysctl_oid gCoalesceOid;
 bool gCoalesceRegistered = false;
+bool (*gEnsureWorkerFn)(void *) = nullptr;
+void *gEnsureWorkerCtx = nullptr;
 
 // Default-OFF CABC mode control (0=off, 1=ui, 2=still).
-// Live MIPI DCS 0x55/0x53/0x51 dispatch on CSOT O81 requires CP2 hardware verification via PianoDpu.
+// Dispatched fail-closed over PianoDpu's "PianoDpuCabc" DSI DCS short-write channel (0x15 {0x55, mode} / 0x53 ctrl).
 muyubacklight::cabc::State gCabcState{};
 struct sysctl_oid gCabcOid;
 bool gCabcRegistered = false;
+
+IOReturn dispatchCabcDcs(muyubacklight::cabc::Mode mode, bool sendCtrl)
+{
+  OSDictionary *match = IOService::serviceMatching("PianoDpu");
+  if (!match) return kIOReturnNoMemory;
+  IOService *dpu = IOService::copyMatchingService(match);
+  match->release();
+  if (!dpu) return kIOReturnNotReady;
+  const IOReturn r = dpu->callPlatformFunction("PianoDpuCabc", false,
+                                               reinterpret_cast<void *>(uintptr_t(unsigned(mode))),
+                                               reinterpret_cast<void *>(uintptr_t(sendCtrl ? 1u : 0u)),
+                                               nullptr, nullptr);
+  dpu->release();
+  return r;
+}
 
 int cabcSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
 {
@@ -60,18 +77,28 @@ int cabcSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
   muyubacklight::cabc::Mode next = muyubacklight::cabc::Mode::Off;
   if (!muyubacklight::cabc::parseMode(value, &next)) return EINVAL;
   bool changed = false;
-  bool panelVerified = false;
+  muyubacklight::cabc::Mode prevApplied = muyubacklight::cabc::Mode::Off;
   if (lock) IOLockLock(lock);
+  prevApplied = gCabcState.applied;
   changed = gCabcState.request(next);
-  panelVerified = gCabcState.panelVerified;
   if (lock) IOLockUnlock(lock);
-  if (changed) {
-    const auto cmd = muyubacklight::cabc::encodePowerSave(next);
-    IOLog("MuyuBacklight: cabc mode=%s (%u) dcs=[0x%02x 0x%02x] panel_verified=%u (CP2 live DCS dispatch pending)\n",
-          muyubacklight::cabc::modeName(next), unsigned(next), cmd.bytes[0], cmd.bytes[1],
-          unsigned(panelVerified));
+  if (!changed) return 0;
+
+  // Never write DCS 0x53 = 0x00 on CABC disable (clearing BCTRL/BL risks panel blackout on CSOT O81).
+  const bool sendCtrl = (next != muyubacklight::cabc::Mode::Off) && (prevApplied == muyubacklight::cabc::Mode::Off);
+  const auto cmd = muyubacklight::cabc::encodePowerSave(next);
+  const IOReturn tx = dispatchCabcDcs(next, sendCtrl);
+  const bool ok = (tx == kIOReturnSuccess);
+  if (lock) IOLockLock(lock);
+  gCabcState.markApplied(next, ok);
+  if (ok && sendCtrl) {
+    gCabcState.controlDisplay = muyubacklight::cabc::encodeControlDisplay(true, false, true).bytes[1];
   }
-  return 0;
+  if (lock) IOLockUnlock(lock);
+  IOLog("MuyuBacklight: cabc mode=%s (%u) dcs=[0x%02x 0x%02x] ctrl=%u tx=0x%x\n",
+        muyubacklight::cabc::modeName(next), unsigned(next), cmd.bytes[0], cmd.bytes[1],
+        unsigned(sendCtrl), unsigned(tx));
+  return ok ? 0 : (tx == kIOReturnBadArgument ? EINVAL : tx == kIOReturnNotReady ? ENXIO : EIO);
 }
 
 void registerCabcSysctl(IOLock *lock)
@@ -85,7 +112,7 @@ void registerCabcSysctl(IOLock *lock)
   gCabcOid.oid_name = "muyu_backlight_cabc";
   gCabcOid.oid_handler = cabcSysctl;
   gCabcOid.oid_fmt = "I";
-  gCabcOid.oid_descr = "MuyuBacklight CABC DCS 0x55 mode (0=off default, 1=ui, 2=still; CP2 hardware verify required)";
+  gCabcOid.oid_descr = "MuyuBacklight CABC DCS 0x55 mode (0=off default, 1=ui, 2=still)";
   gCabcOid.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&gCabcOid);
   gCabcRegistered = true;
@@ -106,6 +133,9 @@ int coalesceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   const int err = sysctl_handle_int(oid, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
+  if (value == 1 && gEnsureWorkerFn && gEnsureWorkerCtx) {
+    (void)gEnsureWorkerFn(gEnsureWorkerCtx);
+  }
   __atomic_store_n(&gBacklightCoalesce, uint32_t(value), __ATOMIC_RELEASE);
   return 0;
 }
@@ -130,6 +160,8 @@ void unregisterCoalesceSysctl()
 {
   if (!gCoalesceRegistered) return;
   sysctl_unregister_oid(&gCoalesceOid);
+  gEnsureWorkerFn = nullptr;
+  gEnsureWorkerCtx = nullptr;
   gCoalesceRegistered = false;
 }
 
@@ -355,6 +387,8 @@ class ErhaiBacklight : public IOService {
 
   static void applyCall(thread_call_param_t self, thread_call_param_t);
   static void workerEntry(void *self, wait_result_t);
+  static bool ensureWorkerThunk(void *self);
+  bool ensureWorkerStarted();
   void workerLoop();
   void scheduleAsyncLocked();
   bool publish(unsigned code, bool calibration);
@@ -480,6 +514,40 @@ void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t)
 void ErhaiBacklight::workerEntry(void *arg, wait_result_t)
 {
   static_cast<ErhaiBacklight *>(arg)->workerLoop();
+}
+
+bool ErhaiBacklight::ensureWorkerThunk(void *self)
+{
+  return static_cast<ErhaiBacklight *>(self)->ensureWorkerStarted();
+}
+
+bool ErhaiBacklight::ensureWorkerStarted()
+{
+  IOLockLock(stateLock);
+  if (workerRunning) {
+    IOLockUnlock(stateLock);
+    return true;
+  }
+  if (workerStop) {
+    IOLockUnlock(stateLock);
+    return false;
+  }
+  workerDone = false;
+  workerRunning = true;
+  IOLockUnlock(stateLock);
+
+  thread_t worker = nullptr;
+  if (kernel_thread_start(workerEntry, this, &worker) == KERN_SUCCESS) {
+    thread_set_thread_name(worker, "MuyuBacklight");
+    thread_deallocate(worker);
+    return true;
+  }
+  note("warning: dedicated worker thread unavailable; falling back to thread_call");
+  IOLockLock(stateLock);
+  workerRunning = false;
+  IOLockWakeup(stateLock, &workerDone, false);
+  IOLockUnlock(stateLock);
+  return false;
 }
 
 // Dedicated worker thread keeps bit-banged I2C busy-waits off the shared kernel thread-call pool.
@@ -750,21 +818,15 @@ bool ErhaiBacklight::start(IOService *provider)
   policy.appliedOk = initialApplied;
   workerStop = false;
   workerDone = false;
-  workerRunning = true;
-  IOLockUnlock(stateLock);
-  thread_t worker = nullptr;
-  if (kernel_thread_start(workerEntry, this, &worker) == KERN_SUCCESS) {
-    thread_set_thread_name(worker, "MuyuBacklight");
-    thread_deallocate(worker);
-  } else {
-    note("warning: dedicated worker thread unavailable; falling back to thread_call");
-    IOLockLock(stateLock);
-    workerRunning = false;
-    IOLockUnlock(stateLock);
-  }
-  IOLockLock(stateLock);
+  workerRunning = false;
   policy.ready = true;
   IOLockUnlock(stateLock);
+  gEnsureWorkerFn = &ErhaiBacklight::ensureWorkerThunk;
+  gEnsureWorkerCtx = this;
+  // Spawn the dedicated worker thread only when coalescing mode is enabled (eliminates idle thread at default 0).
+  if (__atomic_load_n(&gBacklightCoalesce, __ATOMIC_ACQUIRE) != 0u) {
+    (void)ensureWorkerStarted();
+  }
   registerCoalesceSysctl();
   {
     MuyuConfig::Options cabcOpts;
@@ -776,9 +838,13 @@ bool ErhaiBacklight::start(IOService *provider)
         IOLockLock(stateLock);
         (void)gCabcState.request(bootMode);
         IOLockUnlock(stateLock);
+        const IOReturn tx = dispatchCabcDcs(bootMode, true);
+        IOLockLock(stateLock);
+        gCabcState.markApplied(bootMode, tx == kIOReturnSuccess);
+        IOLockUnlock(stateLock);
         const auto cmd = muyubacklight::cabc::encodePowerSave(bootMode);
-        note("boot-arg muyu-backlight-cabc=%u (%s) dcs=[0x%02x 0x%02x] (CP2 live DCS dispatch pending)",
-             cabcBoot, muyubacklight::cabc::modeName(bootMode), cmd.bytes[0], cmd.bytes[1]);
+        note("boot-arg muyu-backlight-cabc=%u (%s) dcs=[0x%02x 0x%02x] tx=0x%x",
+             cabcBoot, muyubacklight::cabc::modeName(bootMode), cmd.bytes[0], cmd.bytes[1], unsigned(tx));
       } else {
         note("warning: ignoring unsupported muyu-backlight-cabc=%u (valid: 0=off, 1=ui, 2=still)", cabcBoot);
       }

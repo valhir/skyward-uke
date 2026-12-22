@@ -12,6 +12,8 @@ constexpr unsigned kRefreshOff = 0, kRefreshAuto = 1, kRefreshPlan = 2;
 struct SliceArgs {
   unsigned level = 0;
   unsigned refresh = kRefreshOff, refreshDb = 1, refreshTest = 0;
+  unsigned idleRefresh = 0;   // piano-dpu-idle-refresh: 0 off (default), 1 120<->60, 2 120<->60<->30
+  unsigned vrrMinHz = 0;      // native-gop-display-vrr-min-hz (0 = fixed rate)
   unsigned modeHz = 0;
   refresh::PolicyConfig policy;
   unsigned pcc = 0, pccEncode = 1, pccNegative = 0;
@@ -23,7 +25,7 @@ struct SliceArgs {
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
 
   bool modesEnabled() const { return modeHz && refreshDb; }
-  bool wanted() const { return refresh || modesEnabled() || pcc || panel || nightShift; }
+  bool wanted() const { return refresh || idleRefresh || modesEnabled() || pcc || panel || nightShift; }
 };
 
 template <class ReadNumber, class ReadString>
@@ -44,6 +46,8 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
     else if (!strcmp(s, "120")) args.refresh = 120;
   }
   args.refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, 2);
+  args.idleRefresh = argNumber("piano-dpu-idle-refresh", 0, 0, 2);
+  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", 0, 0, 240);
   args.modeHz = modes::bootModeHz(argNumber("piano-dpu-modes", 0, 0, UINT32_MAX));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);

@@ -157,6 +157,12 @@ class StateMachine {
   }
 
   constexpr const Config &config() const { return cfg_; }
+  constexpr void updateConfig(const Config &cfg) {
+    const bool keepEnabled = cfg_.enabled;
+    cfg_ = cfg;
+    cfg_.enabled = keepEnabled;
+    sanitizeConfig();
+  }
   constexpr State state() const { return state_; }
   constexpr uint32_t currentHz() const { return currentHz_; }
   constexpr PowerMode powerMode() const { return powerMode_; }
@@ -178,21 +184,21 @@ class StateMachine {
   // Enable or disable the state machine. If disabled while lowered, decide() returns SwitchNow -> baseHz.
   constexpr Decision setEnabled(bool enabled, uint64_t nowMs) {
     if (faulted_) {
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
-                                       : Decision{Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
+                                      : Decision{Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
     }
     cfg_.enabled = enabled;
     if (!enabled) {
       state_ = State::Disabled;
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Disabled, WakeReason::Disabled);
       }
-      return {Action::None, cfg_.baseHz, State::Disabled, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Disabled, WakeReason::None, 0u};
     }
     if (suppressed_) {
       state_ = State::Suppressed;
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed)
-                                       : Decision{Action::None, cfg_.baseHz, State::Suppressed, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed)
+                                      : Decision{Action::None, currentHz_, State::Suppressed, WakeReason::None, 0u};
     }
     if (state_ == State::Disabled) {
       lastActivityMs_ = nowMs;
@@ -204,18 +210,18 @@ class StateMachine {
   constexpr Decision setSuppressed(bool suppressed, uint64_t nowMs) {
     suppressed_ = suppressed;
     if (faulted_) {
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
-                                       : Decision{Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
+                                      : Decision{Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
     }
     if (!cfg_.enabled) {
       return {Action::None, currentHz_, State::Disabled, WakeReason::None, 0u};
     }
     if (suppressed_) {
       state_ = State::Suppressed;
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed);
       }
-      return {Action::None, cfg_.baseHz, State::Suppressed, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Suppressed, WakeReason::None, 0u};
     }
     lastActivityMs_ = nowMs;
     state_ = stateForHz(currentHz_);
@@ -227,7 +233,7 @@ class StateMachine {
     if (faulted_ || !cfg_.enabled || suppressed_) {
       return {Action::None, currentHz_, state_, WakeReason::None, 0u};
     }
-    if (mode == PowerMode::High && cfg_.hold120InHighPower && currentHz_ != cfg_.baseHz) {
+    if (mode == PowerMode::High && cfg_.hold120InHighPower && currentHz_ < cfg_.baseHz) {
       lastActivityMs_ = nowMs;
       return makeSwitch(cfg_.baseHz, State::Active120, WakeReason::PowerMode);
     }
@@ -289,37 +295,37 @@ class StateMachine {
     faulted_ = true;
     cfg_.enabled = false;
     state_ = State::Faulted;
-    if (currentHz_ != cfg_.baseHz) {
+    if (currentHz_ < cfg_.baseHz) {
       return makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert);
     }
-    return {Action::None, cfg_.baseHz, State::Faulted, WakeReason::FaultRevert, 0u};
+    return {Action::None, currentHz_, State::Faulted, WakeReason::FaultRevert, 0u};
   }
 
   // Pure evaluation of desired state at `nowMs` (no side effects).
   constexpr Decision decide(uint64_t nowMs) const {
     if (faulted_) {
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert);
       }
-      return {Action::None, cfg_.baseHz, State::Faulted, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
     }
     if (!cfg_.enabled) {
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Disabled, WakeReason::Disabled);
       }
-      return {Action::None, cfg_.baseHz, State::Disabled, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Disabled, WakeReason::None, 0u};
     }
     if (suppressed_) {
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed);
       }
-      return {Action::None, cfg_.baseHz, State::Suppressed, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Suppressed, WakeReason::None, 0u};
     }
     if (powerMode_ == PowerMode::High && cfg_.hold120InHighPower) {
-      if (currentHz_ != cfg_.baseHz) {
+      if (currentHz_ < cfg_.baseHz) {
         return makeSwitch(cfg_.baseHz, State::Active120, WakeReason::PowerMode);
       }
-      return {Action::None, cfg_.baseHz, State::Active120, WakeReason::None, 0u};
+      return {Action::None, currentHz_, State::Active120, WakeReason::None, 0u};
     }
 
     const uint64_t baseActivity = nowMs >= lastActivityMs_ ? lastActivityMs_ : nowMs;
@@ -342,6 +348,9 @@ class StateMachine {
     }
 
     if (currentHz_ == cfg_.idleHz) {
+      if (!can60) {
+        return makeSwitch(cfg_.baseHz, State::Active120, WakeReason::Disabled);
+      }
       if (!can30) {
         return {Action::None, cfg_.idleHz, State::Idle60, WakeReason::None, 0u};
       }
@@ -353,6 +362,10 @@ class StateMachine {
     }
 
     if (currentHz_ == cfg_.deepIdleHz) {
+      if (!can30) {
+        return makeSwitch(can60 ? cfg_.idleHz : cfg_.baseHz,
+                          can60 ? State::Idle60 : State::Active120, WakeReason::Disabled);
+      }
       return {Action::None, cfg_.deepIdleHz, State::DeepIdle30, WakeReason::None, 0u};
     }
 
@@ -426,16 +439,16 @@ class StateMachine {
       lastActivityMs_ = nowMs;
     }
     if (faulted_) {
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
-                                       : Decision{Action::None, cfg_.baseHz, State::Faulted, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Faulted, WakeReason::FaultRevert)
+                                      : Decision{Action::None, currentHz_, State::Faulted, WakeReason::None, 0u};
     }
     if (!cfg_.enabled) {
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Disabled, WakeReason::Disabled)
-                                       : Decision{Action::None, cfg_.baseHz, State::Disabled, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Disabled, WakeReason::Disabled)
+                                      : Decision{Action::None, currentHz_, State::Disabled, WakeReason::None, 0u};
     }
     if (suppressed_) {
-      return currentHz_ != cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed)
-                                       : Decision{Action::None, cfg_.baseHz, State::Suppressed, WakeReason::None, 0u};
+      return currentHz_ < cfg_.baseHz ? makeSwitch(cfg_.baseHz, State::Suppressed, WakeReason::Suppressed)
+                                      : Decision{Action::None, currentHz_, State::Suppressed, WakeReason::None, 0u};
     }
     if (currentHz_ < cfg_.baseHz) {
       if (!cfg_.instantWakeBypassDwell) {
@@ -453,6 +466,38 @@ class StateMachine {
     return decide(nowMs);
   }
 };
+
+// Runtime sysctl machdep.piano_dpu_idle_refresh modes:
+//   0 = off (default, zero VFP writes; reverts to 120 Hz if previously lowered)
+//   1 = seamless VFP 120 <-> 60 Hz
+//   2 = seamless VFP 120 <-> 60 <-> 30 Hz
+constexpr uint32_t kSysctlOff = 0u;
+constexpr uint32_t kSysctl60 = 1u;
+constexpr uint32_t kSysctl30 = 2u;
+
+constexpr bool parseSysctlMode(int value, uint32_t *out) {
+  if (value < 0 || value > 2) return false;
+  if (out) *out = static_cast<uint32_t>(value);
+  return true;
+}
+
+// Apply runtime sysctl mode while respecting native-gop-display-vrr-min-hz (0 = unrestricted live A/B).
+// Prevents conflicting VFP writes below the floor advertised to WindowServer via IOMFBDisplayRefresh.
+constexpr Decision applySysctlMode(StateMachine &sm, uint32_t mode, uint32_t vrrMinHz,
+                                   bool isHfp144, uint64_t nowMs) {
+  if (mode == kSysctlOff || isHfp144) {
+    return sm.setEnabled(false, nowMs);
+  }
+  Config cfg = sm.config();
+  const bool allow60 = (vrrMinHz == 0u || vrrMinHz <= cfg.idleHz);
+  const bool allow30 = (mode >= kSysctl30) && (vrrMinHz == 0u || vrrMinHz <= cfg.deepIdleHz);
+  cfg.allow30Hz = allow30;
+  cfg.supportedMask = cfg.baseHz ? modeBitForHz(cfg.baseHz) : kMode120;
+  if (allow60) cfg.supportedMask |= modeBitForHz(cfg.idleHz);
+  if (allow30) cfg.supportedMask |= modeBitForHz(cfg.deepIdleHz);
+  sm.updateConfig(cfg);
+  return sm.setEnabled(allow60, nowMs);
+}
 
 }  // namespace idlerefresh
 }  // namespace pianodpu

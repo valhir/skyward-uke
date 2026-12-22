@@ -48,6 +48,7 @@ using namespace pianodpu;
 bool dpuSlicesWanted();
 void dpuSlicesReadArgs();
 void dpuSlicesStart(IOService *dpu);
+void dpuSlicesRegisterIdleSysctl(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
 
@@ -749,7 +750,10 @@ bool PianoDpu::start(IOService *provider)
   }
   thread_deallocate(t);
   dpuSlicesStart(this);
-  if (gArgs.level >= 2) registerService();   // publish after the slice callouts can accept requests
+  if (gArgs.level >= 2) {
+    dpuSlicesRegisterIdleSysctl(this);
+    registerService();   // publish after the slice callouts can accept requests
+  }
   return true;
 }
 

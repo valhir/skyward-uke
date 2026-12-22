@@ -14,6 +14,9 @@
 #include "DpuAhbVote.h"
 #include "DpuFlip.h"
 #include "DpuModeSwitch.h"
+#include "DpuNightShift.h"
+#include "DpuPanel.h"
+#include "DpuPcc.h"
 #include "DpuRefresh.h"
 #include "DpuSurvey.h"
 
@@ -2363,6 +2366,188 @@ static void testToBootInvalidatesCleanEpochs() {
   CHECK(!f.cleanEpochs[shownSlot].initialized);
 }
 
+static void testCabcDcsTransmitAndFailClosed() {
+  // DCS 0x55 packet encoding for 0/1/2 and rejection of invalid modes.
+  panel::Packet pk{};
+  CHECK(panel::dcsCabcPacket(0u, &pk) && pk.count == 2u && pk.bytes == 4u && pk.words[0] == 0x80150055u && pk.words[1] == 0u);
+  CHECK(panel::dcsCabcPacket(1u, &pk) && pk.count == 2u && pk.bytes == 4u && pk.words[0] == 0x80150155u && pk.words[1] == 0u);
+  CHECK(panel::dcsCabcPacket(2u, &pk) && pk.count == 2u && pk.bytes == 4u && pk.words[0] == 0x80150255u && pk.words[1] == 0u);
+  CHECK(!panel::dcsCabcPacket(3u, &pk) && !panel::dcsCabcPacket(255u, &pk) && !panel::dcsCabcPacket(0u, nullptr));
+
+  // DCS 0x53 WRCTRLD packet encoding: 1/2 -> BCTRL|BL = 0x24; 0 is rejected (never clear BCTRL/BL on disable).
+  CHECK(!panel::dcsCtrlDisplayPacket(0u, &pk));
+  CHECK(panel::dcsCtrlDisplayPacket(1u, &pk) && pk.words[0] == 0x80152453u && pk.words[1] == 0u);
+  CHECK(panel::dcsCtrlDisplayPacket(2u, &pk) && pk.words[0] == 0x80152453u && pk.words[1] == 0u);
+  CHECK(!panel::dcsCtrlDisplayPacket(3u, &pk) && !panel::dcsCtrlDisplayPacket(1u, nullptr));
+
+  // Minimal DSI FIFO model for sendCabc().
+  struct CabcIo {
+    Sm8635Model &m;
+    std::vector<uint32_t> fifoWords[2];
+    uint32_t stores = 0;
+    uint32_t rd(uint64_t pa) {
+      for (unsigned l = 0; l < 2; ++l) {
+        if (pa == slices::dsiReg(l, kDsiIntrCtrl)) return m.rd(pa) | panel::kIntDmaDone;
+      }
+      return m.rd(pa);
+    }
+    bool wr(uint64_t pa, uint32_t v, int panelCtl = -1) {
+      if (!slices::storeAllowed(pa, v, false, panelCtl)) return false;
+      ++stores;
+      for (unsigned l = 0; l < 2; ++l) {
+        if (pa == slices::dsiReg(l, slices::kDsiTpgFifo)) fifoWords[l].push_back(v);
+      }
+      m.mmio[pa] = v;
+      return true;
+    }
+    void delayUs(uint32_t us) { m.nowUsVal += us; }
+    void sleepMs(uint32_t ms) { m.nowUsVal += uint64_t(ms) * 1000u; }
+    uint64_t nowUs() { return m.nowUsVal; }
+    uintptr_t irqOff() { return 0; }
+    void irqRestore(uintptr_t) {}
+  };
+
+  Sm8635Model m;
+  seedCsotO81Timings(m);
+  for (unsigned l = 0; l < 2; ++l) {
+    m.mmio[slices::dsiReg(l, kDsiCtrl)] = panel::kCtrlEnable | panel::kCtrlVideo;
+    m.mmio[slices::dsiReg(l, slices::kDsiTpgCtrl)] = 0u;
+    m.mmio[slices::dsiReg(l, slices::kDsiTrigCtrl)] = panel::kTrigDmaSw | panel::kTrigBlockDmaInFrame;
+    m.mmio[slices::dsiReg(l, kDsiStatus0)] = 0u;
+  }
+  CabcIo io{m, {}, 0u};
+  const slices::LivePath lp = slices::readPath(io, true);
+  CHECK(lp.ok);
+  const panel::Options opts{};
+
+  // Fail-closed when invalid mode, asleep, engines stopped, or path not ok.
+  CHECK(!panel::sendCabc(io, lp, 3u, opts, false, false, true).ok && io.stores == 0u);
+  CHECK(!panel::sendCabc(io, lp, 1u, opts, true, false, true).ok && io.stores == 0u);
+  CHECK(!panel::sendCabc(io, lp, 1u, opts, false, true, true).ok && io.stores == 0u);
+  slices::LivePath badLp = lp;
+  badLp.ok = false;
+  CHECK(!panel::sendCabc(io, badLp, 1u, opts, false, false, true).ok && io.stores == 0u);
+
+  // Active & awake: mode 1 with sendCtrl=true emits 0x53=0x24 then 0x55=0x01 on both DSI links.
+  const auto r1 = panel::sendCabc(io, lp, 1u, opts, false, false, true);
+  CHECK(r1.ok && r1.ctrl.ok && r1.cabc.ok);
+  CHECK(io.fifoWords[0].size() == 4u && io.fifoWords[1].size() == 4u);
+  CHECK(io.fifoWords[0][0] == 0x80152453u && io.fifoWords[0][2] == 0x80150155u);
+  CHECK(io.fifoWords[1][0] == 0x80152453u && io.fifoWords[1][2] == 0x80150155u);
+
+  // Mode 2 with sendCtrl=false emits only 0x55=0x02.
+  io.fifoWords[0].clear();
+  io.fifoWords[1].clear();
+  const auto r2 = panel::sendCabc(io, lp, 2u, opts, false, false, false);
+  CHECK(r2.ok && r2.cabc.ok);
+  CHECK(io.fifoWords[0].size() == 2u && io.fifoWords[0][0] == 0x80150255u);
+
+  // Mode 0 even with sendCtrl=true emits ONLY 0x55=0x00 (never writes 0x53=0x00).
+  io.fifoWords[0].clear();
+  io.fifoWords[1].clear();
+  const auto r0 = panel::sendCabc(io, lp, 0u, opts, false, false, true);
+  CHECK(r0.ok && !r0.ctrl.ok && r0.cabc.ok);
+  CHECK(io.fifoWords[0].size() == 2u && io.fifoWords[0][0] == 0x80150055u);
+  CHECK(io.fifoWords[1].size() == 2u && io.fifoWords[1][0] == 0x80150055u);
+}
+
+static void testRefresh30HzAndPccUbwcCoexistence() {
+  // Verify 120 <-> 60 <-> 30 Hz VFP cycle (2310 <-> 4620 <-> 9240).
+  CHECK(refresh::vtotalForHz(120u) == 2310u);
+  CHECK(refresh::vtotalForHz(60u) == 4620u);
+  CHECK(refresh::vtotalForHz(30u) == 9240u);
+  CHECK(refresh::vtotalForHz(90u) == 0u);
+  CHECK(refresh::hzForVtotal(2310u) == 120u);
+  CHECK(refresh::hzForVtotal(4620u) == 60u);
+  CHECK(refresh::hzForVtotal(9240u) == 30u);
+
+  Sm8635Model m;
+  seedCsotO81Timings(m);
+  Sm8635SlicesIo io{m, false};
+  refresh::Options ro{};
+  ro.measureMs = 120;
+  const slices::LivePath lp120 = slices::readPath(io, true);
+  CHECK(lp120.ok);
+  const auto sw30 = refresh::switchTo(io, lp120, slices::kVtotal30, ro);
+  CHECK(sw30.ok && !sw30.reverted && sw30.to == 9240u);
+  CHECK(sw30.rate.milliHz >= 29400u && sw30.rate.milliHz <= 30600u);
+  const slices::LivePath lp30 = slices::readPath(io, true);
+  CHECK(refresh::hzForVtotal(lp30.link[0].vtotal) == 30u);
+  const auto swBack = refresh::switchTo(io, lp30, slices::kVtotal120, ro);
+  CHECK(swBack.ok && !swBack.reverted && swBack.to == 2310u);
+
+  // Verify PCC (piano-dpu-pcc=2 gamma + Night Shift matrix) never clobbers UBWC4 SSPP registers
+  // and uses disjoint CTL_FLUSH bits (kFlushDspp = 1<<29 vs pipe flush bits).
+  slices::LivePath lpPcc = lp120;
+  lpPcc.dspps = pcc::kPanelDspps;
+  const uint64_t vig0 = kMdp + kPipes[0].base;
+  m.mmio[vig0 + kUbwcStatic] = flip::kUbwcStaticRgb4;
+  m.mmio[vig0 + kOpMode] = flip::kOpModeBwcEn;
+  m.mmio[vig0 + kSrc2Addr] = 0x40100000u;
+  m.mmio[vig0 + kYStride1] = 256u;
+  m.mmio[vig0 + kUbwcError] = 0u;
+  m.mmio[slices::ctlReg(0, kCtlFlush)] = 0u;
+
+  pcc::State colorState;
+  const uint64_t warmRaw[9] = {1ull << 32, 0, 0, 0, 0x00000000e0000000ull, 0, 0, 0, 0x00000000b0000000ull};
+  const auto decoded = pcc::decodeS3132(warmRaw);
+  CHECK(decoded.ok && colorState.setMatrix(0u, decoded.m));
+  bool approx = false;
+  const pcc::Matrix mat = colorState.pcc(true, &approx);
+  CHECK(!approx && mat.m[0][0] == pcc::kOne && mat.m[1][1] < pcc::kOne && mat.m[2][2] < mat.m[1][1]);
+
+  // Build valid 0xc0c-byte gamma table (piano-dpu-pcc=2) with warm scaling.
+  std::vector<uint32_t> gamma(pcc::kGammaWords, 0u);
+  for (unsigned k = 0; k < pcc::kGammaEntries; ++k) {
+    gamma[1u + k] = k * 256u;
+    gamma[1u + pcc::kGammaChannelWords + k] = (k * 256u * 9u) / 10u;
+    gamma[1u + 2u * pcc::kGammaChannelWords + k] = (k * 256u * 8u) / 10u;
+  }
+  const auto fit = pcc::fitGamma(gamma.data(), unsigned(gamma.size()));
+  CHECK(fit.ok);
+  colorState.setGamma(fit.m);
+  const pcc::Matrix combined = colorState.pcc(true, &approx);
+  CHECK(!approx);
+
+  // Track stores during pcc::apply: none may touch SSPP/UBWC registers.
+  struct PccIo {
+    Sm8635Model &m;
+    uint32_t lastCtlFlush = 0;
+    bool touchedUbwc = false;
+    uint32_t rd(uint64_t pa) { return m.rd(pa); }
+    bool wr(uint64_t pa, uint32_t v) {
+      if (!slices::storeAllowed(pa, v)) return false;
+      if (pa >= kMdp + kPipes[0].base && pa < kMdp + kPipes[0].base + 0x200) touchedUbwc = true;
+      if (pa == slices::ctlReg(0, kCtlFlush)) {
+        lastCtlFlush = v;
+        m.mmio[pa] = 0u;  // latch immediately
+        return true;
+      }
+      m.mmio[pa] = v;
+      return true;
+    }
+    void delayUs(uint32_t us) { m.nowUsVal += us; }
+    void sleepMs(uint32_t ms) { m.nowUsVal += uint64_t(ms) * 1000u; }
+    uint64_t nowUs() { return m.nowUsVal; }
+  } pccIo{m};
+
+  const pcc::Apply ap = pcc::apply(pccIo, lpPcc, combined, true);
+  CHECK(ap.ok && ap.refused == 0u && !pccIo.touchedUbwc);
+  CHECK(pccIo.lastCtlFlush == slices::kFlushDspp);
+  CHECK((pccIo.lastCtlFlush & flipFlushMask(1u << 0)) == 0u);
+  CHECK(m.mmio[vig0 + kUbwcStatic] == flip::kUbwcStaticRgb4);
+  CHECK(m.mmio[vig0 + kOpMode] == flip::kOpModeBwcEn);
+  CHECK(m.mmio[vig0 + kSrc2Addr] == 0x40100000u);
+  CHECK(m.mmio[vig0 + kYStride1] == 256u);
+  CHECK(m.mmio[vig0 + kUbwcError] == 0u);
+
+  // Stale offset guard in bypassed DSPP must fail closed.
+  m.mmio[slices::pccReg(0, 0)] = 0u;
+  m.mmio[slices::pccReg(0, 4)] = 0x100u;
+  pcc::PanelPcc base{};
+  CHECK(!pcc::capturePanelPcc(pccIo, lpPcc, base));
+}
+
 int main() {
   testClockGateAndAhbVote();
   testDpu10xStagingAndSurvey();
@@ -2379,6 +2564,8 @@ int main() {
   testSm8635RefreshAnd144HzModes();
   testPageGranularity4kAnd16k();
   testDpuSmmuDirtyCleanAndTlb();
+  testCabcDcsTransmitAndFailClosed();
+  testRefresh30HzAndPccUbwcCoexistence();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

@@ -216,6 +216,100 @@ void testDwellWhenBypassDisabledAndCursorOptOut() {
   CHECK(d.action == Action::SwitchNow && d.targetHz == 120u);
 }
 
+void testSysctlModesVrrCoordinationAndOneFrameSnap() {
+  // Sysctl mode parser accepts only 0 (off), 1 (120<->60), 2 (120<->60<->30).
+  uint32_t parsed = 99u;
+  CHECK(parseSysctlMode(0, &parsed) && parsed == kSysctlOff);
+  CHECK(parseSysctlMode(1, &parsed) && parsed == kSysctl60);
+  CHECK(parseSysctlMode(2, &parsed) && parsed == kSysctl30);
+  CHECK(!parseSysctlMode(-1, &parsed) && !parseSysctlMode(3, &parsed) && !parseSysctlMode(42, &parsed));
+
+  // Default sysctl 0 is a strict no-op (never drops below 120 Hz).
+  StateMachine sm;
+  sm.reset(0u);
+  auto d = applySysctlMode(sm, kSysctlOff, 0u, false, 0u);
+  CHECK(d.action == Action::None && sm.state() == State::Disabled && sm.currentHz() == 120u);
+  CHECK(sm.decide(100000u).action == Action::None && sm.currentHz() == 120u);
+
+  // Mode 1 (vrrMinHz=0 live A/B): drops 120 -> 60, never 30.
+  d = applySysctlMode(sm, kSysctl60, 0u, false, 0u);
+  CHECK(d.action == Action::None && sm.state() == State::Active120);
+  d = sm.decide(1000u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 60u);
+  sm.onSwitchApplied(60u, 1000u);
+  CHECK(sm.decide(10000u).action == Action::None && sm.currentHz() == 60u);
+
+  // Mode 2 (vrrMinHz=0): drops further 60 -> 30 when idle, then 1-frame snap back to 120 on swap/touch/cursor.
+  d = applySysctlMode(sm, kSysctl30, 0u, false, 1000u);
+  CHECK(d.action == Action::None && d.nextEvalMs == 4000u);
+  d = sm.decide(4000u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 30u);
+  sm.onSwitchApplied(30u, 4000u);
+
+  // 1-frame snap back to 120 Hz on swap (dirty frame) even immediately (1 ms after drop, bypassing dwell).
+  d = sm.onDirtyFrame(4001u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 120u && d.reason == WakeReason::DirtyFrame);
+  sm.onSwitchApplied(120u, 4001u);
+
+  // Re-drop 120 -> 60 -> 30, then 1-frame snap back on touch (input).
+  CHECK(sm.decide(5001u).targetHz == 60u);
+  sm.onSwitchApplied(60u, 5001u);
+  CHECK(sm.decide(8001u).targetHz == 30u);
+  sm.onSwitchApplied(30u, 8001u);
+  d = sm.onInputEvent(8002u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 120u && d.reason == WakeReason::Input);
+  sm.onSwitchApplied(120u, 8002u);
+
+  // Re-drop 120 -> 60 -> 30, then 1-frame snap back on cursor move.
+  CHECK(sm.decide(9002u).targetHz == 60u);
+  sm.onSwitchApplied(60u, 9002u);
+  CHECK(sm.decide(12002u).targetHz == 30u);
+  sm.onSwitchApplied(30u, 12002u);
+  d = sm.onCursorMove(12003u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 120u && d.reason == WakeReason::Cursor);
+  sm.onSwitchApplied(120u, 12003u);
+
+  // Stepping sysctl 2 -> 1 while at 30 Hz raises back to 60 Hz; 1 -> 0 snaps back to 120 Hz.
+  CHECK(sm.decide(13003u).targetHz == 60u);
+  sm.onSwitchApplied(60u, 13003u);
+  CHECK(sm.decide(16003u).targetHz == 30u);
+  sm.onSwitchApplied(30u, 16003u);
+  d = applySysctlMode(sm, kSysctl60, 0u, false, 16004u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 60u);
+  sm.onSwitchApplied(60u, 16004u);
+  d = applySysctlMode(sm, kSysctlOff, 0u, false, 16005u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 120u && d.reason == WakeReason::Disabled);
+  sm.onSwitchApplied(120u, 16005u);
+
+  // Coordination with native-gop-display-vrr-min-hz:
+  //   vrrMinHz=60 clamps mode 2 to 60 Hz floor (no 30 Hz drop).
+  d = applySysctlMode(sm, kSysctl30, 60u, false, 20000u);
+  CHECK(sm.decide(21000u).targetHz == 60u);
+  sm.onSwitchApplied(60u, 21000u);
+  CHECK(sm.decide(30000u).action == Action::None && sm.currentHz() == 60u);
+  //   vrrMinHz=30 allows mode 2 to drop to 30 Hz.
+  d = applySysctlMode(sm, kSysctl30, 30u, false, 21000u);
+  CHECK(sm.decide(24000u).targetHz == 30u);
+  sm.onSwitchApplied(30u, 24000u);
+  //   vrrMinHz=90 suppresses even 60 Hz drop (snaps back to 120 Hz).
+  d = applySysctlMode(sm, kSysctl30, 90u, false, 24001u);
+  CHECK(d.action == Action::SwitchNow && d.targetHz == 120u);
+  sm.onSwitchApplied(120u, 24001u);
+  CHECK(sm.decide(40000u).action == Action::None && sm.currentHz() == 120u);
+
+  // HFP 144 Hz mode suppresses idle refresh completely (never writes 120-family VFP, even when disabled/suppressed/woken).
+  sm.onSwitchApplied(144u, 40000u);
+  d = applySysctlMode(sm, kSysctl30, 0u, true, 40000u);
+  CHECK(d.action == Action::None && sm.state() == State::Disabled && sm.currentHz() == 144u);
+  CHECK(sm.decide(50000u).action == Action::None && sm.currentHz() == 144u);
+  CHECK(sm.setEnabled(false, 50001u).action == Action::None);
+  CHECK(sm.setSuppressed(true, 50002u).action == Action::None);
+  CHECK(sm.onDirtyFrame(50003u).action == Action::None);
+  CHECK(sm.onInputEvent(50004u).action == Action::None);
+  CHECK(sm.onCursorMove(50005u).action == Action::None);
+  CHECK(sm.onSwitchFailed(50006u).action == Action::None);
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +319,7 @@ int main() {
   testOptional30HzAndPowerModeHints();
   testFaultLatchDisableAndSuppression();
   testDwellWhenBypassDisabledAndCursorOptOut();
+  testSysctlModesVrrCoordinationAndOneFrameSnap();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;
