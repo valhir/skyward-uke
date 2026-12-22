@@ -1121,6 +1121,7 @@ static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vt
     OSStatus firstSyncError = noErr;
     NSInteger syncErrors = 0;
     NSInteger syncDrops = 0;
+    int submittedCount = 0;
     VTDecodeFrameFlags decFlags = kVTDecodeFrame_EnableAsynchronousDecompression;
 
     for (int i = 0; i < total; i++) {
@@ -1130,6 +1131,7 @@ static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vt
             if (decodeStatus == noErr) decodeStatus = -12911;
             break;
         }
+        submittedCount = i + 1;
         EncodedPacket *src = gop[(NSUInteger)i % gopCount];
         CMSampleTimingInfo timing = {
             .duration = CMTimeMake(1, fps),
@@ -1184,6 +1186,9 @@ static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vt
 
     VTDecompressionSessionInvalidate(dec);
     CFRelease(dec);
+    for (int j = 0; j < submittedCount; j++) {
+        ceiling_release_slot(col, j);
+    }
 
     /* Step 4: Compute steady-state FPS and p50/p95/max over indices [warmup .. total-1]. */
     uint64_t steadyT0 = (warmup > 0 && completeNs[warmup - 1] > 0)
@@ -1196,6 +1201,7 @@ static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vt
     double *latMs = (double *)calloc((size_t)measured, sizeof(double));
     if (!frameMs || !latMs) {
         free(frameMs); free(latMs);
+        col->slotSignaled = NULL;
         free(slotSignaled); free(submitNs); free(completeNs);
         return @{ @"mode": modeName, @"ok": @NO, @"stage": @"alloc_stats" };
     }
@@ -1224,6 +1230,7 @@ static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vt
 
     free(frameMs);
     free(latMs);
+    col->slotSignaled = NULL;
     free(slotSignaled);
     free(submitNs);
     free(completeNs);
