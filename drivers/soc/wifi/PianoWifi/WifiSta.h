@@ -32,6 +32,7 @@
 #include "WifiDot11.h"
 #include "WifiHtt.h"
 #include "WifiWmi.h"
+#include "WifiFastRejoin.h"
 #include "WifiSha256.h"
 
 namespace pianowifi {
@@ -201,6 +202,9 @@ struct StaOptions {
   // ours: a supplicant scans after such a disconnect); kickoutEnds: the firmware's kickout ends the association (the old
   // behaviour; by default it is reported and the association kept, as ath12k's low-ack report is)
   bool scanFirst = false, kickoutEnds = false;
+  // Fast wake / disconnect rejoin: optional cached AP for a directed single-channel probe (~150 ms) before full-band scan.
+  FastRejoinCache fastRejoin;
+  uint32_t fastRejoinMinRound = 0;
 };
 
 struct StaDma {
@@ -275,6 +279,7 @@ struct Sta {
   uint32_t paramsSent = 0, tidsSent = 0, rescansDone = 0, scanId = 0;
   bool refreshNss = false;
   bool scanFirstDone = false;           // options.scanFirst's scan asked
+  bool fastRejoinProbing = false, fastRejoinAttempted = false, fastRejoinHit = false, fastRejoinFallback = false;
   uint32_t kickouts = 0, lastKickoutReason = 0;   // kickouts kept in this association
   bool routingSent = false, nssChainSent = false, scanAsked = false, scanDone = false;
   uint8_t aggrSent = 0;
@@ -1428,6 +1433,20 @@ inline int staRun(Sta &s, uint64_t nowMs)
     if (s.options.scanFirst && !s.scanFirstDone) {   // a rejoin after an end that was not ours: the list is refreshed first
       s.scanFirstDone = true;
       WmiScanRequest req;
+      if (fastRejoinCacheMatchesProfile(s.options.fastRejoin, s.ssid, s.ssidLength, s.security,
+                                        s.bssidPref, s.bssidGiven) &&
+          fastRejoinPlanDirectedProbe(s.options.fastRejoin, kFastRejoinScanId, s.options.vdevId, req, s.env.chanList)) {
+        s.fastRejoinProbing = true;
+        s.fastRejoinAttempted = true;
+        s.scanId = req.scanId;
+        s.scanAsked = true;
+        s.scanDone = false;
+        say(s, kStaRepScanPlan, 0, 4u | (req.channelCount << 8));   // kind 4: directed single-channel fast rejoin probe
+        enter(s, kStaRescan, nowMs, kFastRejoinProbeMs);
+        if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return wmiBuildStartScan(w, b, c, req); }))
+          fail(s, kStaErrBuild, nowMs);
+        break;
+      }
       const uint32_t kind = planScan(s, 0, req);
       s.scanId = req.scanId;
       s.scanAsked = true;
@@ -1488,6 +1507,29 @@ inline int staRun(Sta &s, uint64_t nowMs)
   }
   case kStaRescan:
     if (s.scanDone || nowMs > s.deadline) {
+      if (s.fastRejoinProbing) {
+        s.fastRejoinProbing = false;
+        s.scanAsked = false;
+        if (s.env.scan && fastRejoinTargetHeard(*s.env.scan, s.options.fastRejoin, s.options.fastRejoinMinRound)) {
+          s.fastRejoinHit = true;
+          say(s, kStaRepScanDone, 0, s.env.scan->count);
+          enter(s, kStaChoose, nowMs, s.options.stepMs);
+          break;
+        }
+        // Target AP did not respond within the directed probe window: clear fast cache and fall back to full-band scan.
+        s.fastRejoinFallback = true;
+        fastRejoinCacheClear(s.options.fastRejoin);
+        WmiScanRequest req;
+        const uint32_t kind = planScan(s, 0, req);
+        s.scanId = req.scanId;
+        s.scanAsked = true;
+        s.scanDone = false;
+        say(s, kStaRepScanPlan, 0, kind | req.channelCount << 8);
+        enter(s, kStaRescan, nowMs, s.options.scanWaitMs);
+        if (!post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return wmiBuildStartScan(w, b, c, req); }))
+          fail(s, kStaErrBuild, nowMs);
+        break;
+      }
       say(s, kStaRepScanDone, s.rescansDone, s.env.scan ? s.env.scan->count : 0);
       s.scanAsked = false;
       enter(s, kStaChoose, nowMs, s.options.stepMs);

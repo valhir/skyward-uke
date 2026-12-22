@@ -1989,11 +1989,27 @@ static void testWindow()
   CHECK(iova::kTcrWindow == 0x00803520u && iova::tcr2Window(1) == 0x00038011u);
   CHECK(iova::kMair0Wb == 0x000000ffu && (iova::kLeafRw & iova::kShIsh) == iova::kShIsh);
   // Opt-in coherent DMA maintenance policy (piano-wifi-coherent=1, default 0):
-  // default 0 always keeps cache cleans; opt-in 1 skips them ONLY with translating IOVA active.
-  CHECK(!coherentDmaActive(false, false) && shouldCleanForDma(coherentDmaActive(false, false)));
-  CHECK(!coherentDmaActive(false, true) && shouldCleanForDma(coherentDmaActive(false, true)));
-  CHECK(!coherentDmaActive(true, false) && shouldCleanForDma(coherentDmaActive(true, false)));
-  CHECK(coherentDmaActive(true, true) && !shouldCleanForDma(coherentDmaActive(true, true)));
+  // fail closed to non-coherent cache clean unless ALL four hold: opt-in, translating IOVA,
+  // SMMU_IDR0.CTTW (bit 14), AND live gIovaTable != nullptr.
+  CHECK(iova::kIdr0Cttw == (1u << 14));
+  CHECK(!iova::idr0HasCttw(iova::kIdr0S1ts));
+  CHECK(iova::idr0HasCttw(iova::kIdr0S1ts | iova::kIdr0Cttw));
+  CHECK(!coherentPageTableSkip(false, true, iova::kIdr0S1ts | iova::kIdr0Cttw));
+  CHECK(!coherentPageTableSkip(true, false, iova::kIdr0S1ts | iova::kIdr0Cttw));
+  CHECK(!coherentPageTableSkip(true, true, iova::kIdr0S1ts));                        // missing CTTW bit 14 -> clean
+  CHECK(coherentPageTableSkip(true, true, iova::kIdr0S1ts | iova::kIdr0Cttw));       // CTTW set -> may skip clean
+  // Legacy 2-arg call defaults fail-closed (cttwSupported=false, iovaTableLive=false).
+  CHECK(!coherentDmaActive(true, true) && shouldCleanForDma(coherentDmaActive(true, true)));
+  // Full 4-arg truth table: fails closed on any single false bit.
+  for (unsigned mask = 0; mask < 16u; ++mask) {
+    const bool optIn = (mask & 1u) != 0;
+    const bool iovaOn = (mask & 2u) != 0;
+    const bool cttw = (mask & 4u) != 0;
+    const bool tableLive = (mask & 8u) != 0;
+    const bool active = coherentDmaActive(optIn, iovaOn, cttw, tableLive);
+    CHECK(active == (mask == 15u));
+    CHECK(shouldCleanForDma(active) == (mask != 15u));
+  }
   // 64-bit MHI context rp/wp load64/store64 round-trips full 36-bit physical addresses at 4-byte offsets (28, 36).
   mhidetail::dmaMb();
   alignas(64) uint8_t ctxBuf[64] = {};
@@ -2047,7 +2063,15 @@ static void testWindow()
   model.occupy(0, 0x100, 10);     // somebody else's stream and bank
   auto rd = [&](uint32_t off) { return model.rd(off); };
   iova::Plan plan = iova::plan(kStreamEndpoint, kSmmuBytes, rd);
-  CHECK(!plan.error && plan.slot == 1 && plan.bank == model.banks - 2 && !plan.reuse);
+  CHECK(!plan.error && !plan.cttw && plan.slot == 1 && plan.bank == model.banks - 2 && !plan.reuse);
+  // Plan records CTTW (bit 14) from SMMU_IDR0.
+  {
+    SmmuModel cttwModel;
+    cttwModel.regs[iova::kIdr0] |= iova::kIdr0Cttw;
+    auto rdC = [&](uint32_t off) { return cttwModel.rd(off); };
+    iova::Plan planC = iova::plan(kStreamEndpoint, kSmmuBytes, rdC);
+    CHECK(!planC.error && planC.cttw);
+  }
   CHECK(plan.pasize == 2 && plan.cb == (model.pages + plan.bank) * 4096);
   // The bypass entry level 3 left for the same stream is redirected in place, and its bank counts as free.
   SmmuModel reuse;

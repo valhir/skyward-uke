@@ -394,6 +394,112 @@ int main()
     }
     producer.join();
     CHECK(seen == kRounds);
+
+    // 5. c0db1a5 residual fix: planParkAckRace() guards gRadioStopped, !gLadderActive,
+    //    unified wokeEarly (independent of parkEvent), and single non-duplicate parkAckSignal().
+    {
+      ParkAckOutcome r = planParkAckRace(true, false, false, true, 10, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::Confirmed && r.waitMs == 0);
+      r = planParkAckRace(false, true, false, true, 10, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::WokeEarly && r.waitMs == 0);
+      r = planParkAckRace(false, false, true, true, 10, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::RadioStopped && r.waitMs == 0);
+      r = planParkAckRace(false, false, false, false, 10, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::LadderInactive && r.waitMs == 0);
+      r = planParkAckRace(false, false, false, true, 100, 100);
+      CHECK(r.mode == ParkAckMode::TimedOut && r.stop == ParkAckStop::TimedOut && r.waitMs == 0);
+      r = planParkAckRace(false, false, false, true, 25, 100);
+      CHECK(r.mode == ParkAckMode::WaitTimed && r.stop == ParkAckStop::None && r.waitMs == 75);
+      // Priority: Confirmed beats WokeEarly/RadioStopped/LadderInactive.
+      r = planParkAckRace(true, true, true, false, 200, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::Confirmed);
+      // Priority: WokeEarly beats RadioStopped/LadderInactive.
+      r = planParkAckRace(false, true, true, false, 200, 100);
+      CHECK(r.mode == ParkAckMode::Done && r.stop == ParkAckStop::WokeEarly);
+    }
+
+    // 5a. Live WifiParkGate wake on gRadioStopped while waiting for park/off ack.
+    {
+      HostParkOps ops;
+      WifiParkGate gate;
+      std::atomic<bool> radioStopped{false}, ladderActive{true};
+      std::atomic<ParkAckStop> exitStop{ParkAckStop::None};
+      std::thread waiter([&] {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        for (;;) {
+          const uint32_t ep = gate.epoch();
+          const auto now = std::chrono::steady_clock::now();
+          const uint64_t rem = now < dl
+              ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1)
+              : 0;
+          const ParkAckOutcome o = planParkAckRace(false, false, radioStopped.load(std::memory_order_acquire),
+                                                   ladderActive.load(std::memory_order_acquire), 0, rem);
+          if (o.mode != ParkAckMode::WaitTimed) {
+            exitStop.store(o.stop, std::memory_order_release);
+            break;
+          }
+          gate.wait(ops, ep, true, o.waitMs);
+        }
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const auto t0 = std::chrono::steady_clock::now();
+      radioStopped.store(true, std::memory_order_release);
+      gate.signal(ops);
+      waiter.join();
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+      CHECK(exitStop.load() == ParkAckStop::RadioStopped && ms < 500 && ops.timedSleeps.load() == 1);
+    }
+
+    // 5b. Live WifiParkGate wake on !gLadderActive while waiting for park/off ack.
+    {
+      HostParkOps ops;
+      WifiParkGate gate;
+      std::atomic<bool> ladderActive{true};
+      std::atomic<ParkAckStop> exitStop{ParkAckStop::None};
+      std::thread waiter([&] {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+        for (;;) {
+          const uint32_t ep = gate.epoch();
+          const auto now = std::chrono::steady_clock::now();
+          const uint64_t rem = now < dl
+              ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(dl - now).count() + 1)
+              : 0;
+          const ParkAckOutcome o = planParkAckRace(false, false, false,
+                                                   ladderActive.load(std::memory_order_acquire), 0, rem);
+          if (o.mode != ParkAckMode::WaitTimed) {
+            exitStop.store(o.stop, std::memory_order_release);
+            break;
+          }
+          gate.wait(ops, ep, true, o.waitMs);
+        }
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const auto t0 = std::chrono::steady_clock::now();
+      ladderActive.store(false, std::memory_order_release);
+      gate.signal(ops);
+      waiter.join();
+      const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+      CHECK(exitStop.load() == ParkAckStop::LadderInactive && ms < 500 && ops.timedSleeps.load() == 1);
+    }
+
+    // 5c. Unified single-signal transition model for restartWait() parkedFor < sleepNow (no duplicate signal).
+    {
+      HostParkOps ops;
+      WifiParkGate gate;
+      uint32_t parkedFor = 0;
+      auto publishPark = [&](uint32_t sleepNow) {
+        if (parkedFor < sleepNow) {
+          parkedFor = sleepNow;
+          gate.signal(ops);
+        }
+      };
+      const uint32_t ep0 = gate.epoch();
+      publishPark(1);
+      publishPark(1);   // repeated turn for same sleep must NOT emit a duplicate signal
+      CHECK(gate.epoch() == ep0 + 1 && parkedFor == 1);
+      publishPark(2);   // new sleep emits exactly one signal
+      CHECK(gate.epoch() == ep0 + 2 && parkedFor == 2);
+    }
   }
 
   std::printf("user_control_host: %s\n", failures ? "FAILED" : "all passed");

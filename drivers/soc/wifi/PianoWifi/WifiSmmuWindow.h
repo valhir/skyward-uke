@@ -33,11 +33,12 @@ constexpr bool iovaEnabled(unsigned level, bool hasOverride, uint32_t overrideVa
 }
 
 // Opt-in hardware-coherent DMA maintenance skip (piano-wifi-coherent=1, default 0):
-// only skip CPU dc civac cache clean/invalidate when explicitly opted in AND the
-// endpoint translates through the coherent stage-1 SMMU bank (never on bypass).
-constexpr bool coherentDmaActive(bool optIn, bool iovaActive)
+// only skip CPU dc civac cache clean/invalidate when explicitly opted in, translating
+// IOVA is requested AND its live page table is installed, AND SMMU_IDR0.CTTW (bit 14)
+// confirms coherent translation table walks. Fails closed to non-coherent clean otherwise.
+constexpr bool coherentDmaActive(bool optIn, bool iovaActive, bool cttwSupported = false, bool iovaTableLive = false)
 {
-  return optIn && iovaActive;
+  return optIn && iovaActive && cttwSupported && iovaTableLive;
 }
 constexpr bool shouldCleanForDma(bool coherentActive)
 {
@@ -48,7 +49,8 @@ namespace iova {
 
 // ---- the apps SMMU's registers (ARM IHI 0062: global space, then a page per context bank) ----
 constexpr uint32_t kIdr0 = 0x020, kIdr1 = 0x024, kIdr2 = 0x028;
-constexpr uint32_t kIdr0S1ts = 1u << 30, kIdr2Ptfs4k = 1u << 12;
+constexpr uint32_t kIdr0S1ts = 1u << 30, kIdr0Cttw = 1u << 14, kIdr2Ptfs4k = 1u << 12;
+constexpr bool idr0HasCttw(uint32_t idr0) { return (idr0 & kIdr0Cttw) != 0u; }
 constexpr uint32_t kTlbiAllNsNh = 0x68, kTlbGSync = 0x70, kTlbGStatus = 0x74;
 constexpr uint32_t smrOffset(unsigned n) { return 0x800 + 4 * n; }
 constexpr uint32_t s2crOffset(unsigned n) { return 0xc00 + 4 * n; }
@@ -226,6 +228,7 @@ inline uint64_t busOf(const Window &w, uint64_t offset)
 struct Plan {
   unsigned groups = 0, banks = 0, pages = 0, slot = ~0u, bank = ~0u, pasize = 0;
   bool reuse = false;          // the stream's own exact entry is redirected in place (level 3 may have left a bypass one)
+  bool cttw = false;           // SMMU_IDR0.CTTW (bit 14): coherent translation table walks supported
   uint32_t smr = 0, s2cr = 0, idr0 = 0, idr2 = 0, cb = 0;
   const char *error = nullptr;
 };
@@ -235,6 +238,7 @@ inline Plan plan(uint16_t stream, uint64_t windowBytes, Read rd)
 {
   Plan p;
   p.idr0 = rd(kIdr0);
+  p.cttw = idr0HasCttw(p.idr0);
   p.idr2 = rd(kIdr2);
   const uint32_t idr1 = rd(kIdr1);
   if (!(p.idr0 & kIdr0S1ts) || !(p.idr2 & kIdr2Ptfs4k)) {
@@ -367,4 +371,11 @@ inline Fault fault(const Plan &p, Read rd)
 }
 
 }  // namespace iova
+
+// Whether piano-wifi-coherent=1 may skip the initial SMMU page-table cache clean before
+// gIovaTable is published: requires opt-in, translating IOVA, and SMMU_IDR0.CTTW (bit 14).
+constexpr bool coherentPageTableSkip(bool optIn, bool iovaActive, uint32_t idr0)
+{
+  return optIn && iovaActive && iova::idr0HasCttw(idr0);
+}
 }  // namespace pianowifi

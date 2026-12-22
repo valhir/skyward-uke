@@ -779,6 +779,8 @@ struct WmiScanRequest {
   // at all for a passive scan.
   uint8_t ssid[kSsidMax] = {};
   uint32_t ssidLength = 0;
+  uint8_t bssid[6] = {};
+  bool hasBssid = false;
   const uint8_t *extraIe = nullptr;
   uint32_t extraIeLength = 0;
 };
@@ -834,8 +836,15 @@ inline uint32_t wmiBuildStartScan(WmiWriter &w, uint8_t *buffer, uint32_t capaci
     for (uint32_t i = 0; i < request.ssidLength && i < kSsidMax; ++i) names[4 + i] = request.ssid[i];
   }
   uint8_t *bssid = wmiTlv(w, kWmiTagArrayFixedStruct, 8);   // one address entry: six bytes and two of padding
-  if (bssid)
-    for (unsigned i = 0; i < 6; ++i) bssid[i] = 0xff;
+  if (bssid) {
+    if (request.hasBssid) {
+      for (unsigned i = 0; i < 6; ++i) bssid[i] = request.bssid[i];
+      bssid[6] = 0;
+      bssid[7] = 0;
+    } else {
+      for (unsigned i = 0; i < 6; ++i) bssid[i] = 0xff;
+    }
+  }
   // the elements to add to a probe: none, or the request's (padded to a whole word; the fixed structure has their length)
   const uint32_t ieBytes = request.extraIe ? request.extraIeLength : 0u;
   uint8_t *ies = wmiTlv(w, kWmiTagArrayByte, ieBytes);
