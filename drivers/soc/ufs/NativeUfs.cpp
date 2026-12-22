@@ -529,6 +529,7 @@ static void hostPowerPanic (const char *text)
   IOSleep (200);
   panic ("NativeUfs: %s", text);
 }
+static void probePowerTcsrBoot (void);
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
@@ -1175,6 +1176,7 @@ static bool hostBringUp (const char **why)
       *why = "UFS power/clocks off after the firmware; cold initialization required";
       return false;
     }
+    probePowerTcsrBoot ();
   }
 #endif
   rootStage ("controller map");
@@ -3210,10 +3212,33 @@ static NativeUfs *gPowerOwner = nullptr;
 // UEFI's UFS clocks and power domains, read only, for the log: NativeUfs holds none of them and never writes GCC (GccUfs.h).
 static OSSharedPtr<IOMemoryMap> gPowerGccMap, gPowerPhyGdscMap, gPowerTcsrMap;
 static uintptr_t gPowerGcc = 0, gPowerPhyGdsc = 0, gPowerTcsr = 0;
+static bool gPowerTcsrBootProbed = false, gPowerTcsrBootOk = false;
+static uint32_t gPowerTcsrBootRaw = 0;
 static ufs_sleep_clocks::State gPowerClockState;
 
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
 namespace {
+static void probePowerTcsrBoot (void)
+{
+  if (gPowerTcsrBootProbed) return;
+  gPowerTcsrBootProbed = true;
+  if (TCSR_UFS_CLKREF_PAGE == 0) {
+    IOLog ("NativeUfs: TCSR tcsr_ufs_clkref_en unconfigured; gdsc-sleep=%u fail-closed\n", gGdscSleepArg == 1 ? 1U : 0U);
+    return;
+  }
+  OSSharedPtr<IOMemoryMap> tcsrMap;
+  const uintptr_t tcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, tcsrMap);
+  const bool mapped = tcsr != 0;
+  const uint32_t raw = mapped ? read32 (tcsr, TCSR_UFS_CLKREF_OFF) : 0U;
+  gPowerTcsrBootRaw = raw;
+  gPowerTcsrBootOk = ufs_sleep_clocks::tcsrClkrefBootOk (mapped, raw);
+  const bool allowGdsc = ufs_sleep_clocks::shouldCollapseGdsc (gGdscSleepArg == 1, gPowerTcsrBootOk);
+  IOLog ("NativeUfs: TCSR tcsr_ufs_clkref_en @%#llx mapped=%u raw=%08x bit0=%u gdsc-sleep=%u->%s\n",
+         static_cast<unsigned long long> (TCSR_UFS_CLKREF_PAGE + TCSR_UFS_CLKREF_OFF),
+         mapped ? 1U : 0U, raw, raw & ufs_sleep_clocks::kCbcrEnable,
+         gGdscSleepArg == 1 ? 1U : 0U, allowGdsc ? "enabled" : "fail-closed");
+}
+
 static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
 {
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -3223,7 +3248,7 @@ static void ufsMmioWrite (uintptr_t base, uint32_t off, uint32_t v)
 static ufs_sleep_clocks::Io hostPowerClockIo (void)
 {
   return {
-    nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0,
+    nullptr, gPowerGcc != 0, gPowerPhyGdsc != 0, gPowerTcsr != 0 && gPowerTcsrBootOk,
     [] (void *, uint32_t off) { return read32 (gPowerGcc, off); },
     [] (void *, uint32_t off, uint32_t v) { ufsMmioWrite (gPowerGcc, off, v); },
     [] (void *, uint32_t off) { return read32 (gPowerPhyGdsc, off); },
@@ -3235,7 +3260,8 @@ static ufs_sleep_clocks::Io hostPowerClockIo (void)
 }
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount)
 {
-  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, gGdscSleepArg == 1, why);
+  const bool collapseGdsc = ufs_sleep_clocks::shouldCollapseGdsc (gGdscSleepArg == 1, gPowerTcsrBootOk);
+  const bool ok = ufs_sleep_clocks::gate (hostPowerClockIo (), gPowerClockState, collapseGdsc, why);
   *gatedCount = ok ? ufs_sleep_clocks::gatedCount (gPowerClockState) : 0;
   if (!ok) IOLog ("NativeUfs: clock gate failed on %s (reg=%08x): %s\n", gPowerClockState.failedName, gPowerClockState.failedReg, why && *why ? *why : "error");
   return ok;
@@ -3248,7 +3274,8 @@ static bool hostPowerRestoreClocks (const char **why)
 }
 static bool hostPowerClocksUp (void)
 {
-  return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
+  return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.tcsrGated &&
+         !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
 }
 }
 #endif
@@ -3258,9 +3285,10 @@ static void powerClockLine (const char *when)
   if (!gPowerGcc) return;
   const auto r = [] (unsigned offset) { return read32 (gPowerGcc, offset - GCC_UFS_PAGE_OFFSET); };
   erhai_log::logf ("NativeUfs: ",
-                   "%s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
+                   "%s: UFS clocks/GDSCs (gated %u, gdsc-sleep=%u, tcsr-ok=%u, tcsr=%08x): GDSC %08x/%08x, PHY GDSC %08x/%08x, AXI %08x, "
                    "AHB %08x, UniPro %08x, ICE %08x, TX symbol 0 %08x, RX symbol 0/1 %08x/%08x, PHY aux %08x, aggre AXI %08x", when,
                    ufs_sleep_clocks::gatedCount (gPowerClockState), gGdscSleepArg == 1 ? 1u : 0u,
+                   gPowerTcsrBootOk ? 1u : 0u, gPowerTcsr ? read32 (gPowerTcsr, TCSR_UFS_CLKREF_OFF) : gPowerTcsrBootRaw,
                    r (GCC_UFS_PHY_GDSCR), r (GCC_UFS_PHY_GDSCR + 4),
                    gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 0) : 0, gPowerPhyGdsc ? read32 (gPowerPhyGdsc, 4) : 0,
                    r (GCC_UFS_PHY_AXI_ENABLE), r (GCC_UFS_PHY_AHB_ENABLE),
@@ -3274,7 +3302,17 @@ void NativeUfs::joinPower (void)
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   gPowerGcc = mapPhys (GCC_BASE + GCC_UFS_PAGE_OFFSET, 0x1000, gPowerGccMap);
   gPowerPhyGdsc = mapPhys (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR, 0x1000, gPowerPhyGdscMap);
-  if (gGdscSleepArg == 1 && TCSR_UFS_CLKREF_PAGE != 0) gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
+  probePowerTcsrBoot ();
+  if (ufs_sleep_clocks::shouldCollapseGdsc (gGdscSleepArg == 1, gPowerTcsrBootOk) && TCSR_UFS_CLKREF_PAGE != 0) {
+    gPowerTcsr = mapPhys (TCSR_UFS_CLKREF_PAGE, 0x1000, gPowerTcsrMap);
+    if (!gPowerTcsr) {
+      gPowerTcsrBootOk = false;
+      IOLog ("NativeUfs: power: TCSR re-map failed; failing closed for native-ufs-gdsc-sleep=1\n");
+    }
+  } else if (gGdscSleepArg == 1 && !gPowerTcsrBootOk) {
+    IOLog ("NativeUfs: power: native-ufs-gdsc-sleep=1 gated off (fail-closed: tcsr_ufs_clkref_en boot raw=%08x bit0!=1)\n",
+           gPowerTcsrBootRaw);
+  }
   const IOReturn r = sm8750power::join (this);
   if (r != kIOReturnSuccess) {
     IOLog ("NativeUfs: power: native-ufs-suspend=1 but registerPowerDriver failed (%#x): no part in a system sleep\n", r);

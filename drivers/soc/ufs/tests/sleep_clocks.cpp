@@ -392,6 +392,49 @@ void testPollCfgGdscrIgnoresRawPwrOn ()
   assert (hw2.readGcc (kPhyGdscPageOff) == 0x5222f801U);
 }
 
+// 10. SM8635 register constants (FDT-verified) and bit-0 fail-closed TCSR gate.
+void testSm8635TcsrAddressAndFailClosedGate ()
+{
+  static_assert (TCSR_UFS_CLKREF_PAGE == 0x01ff1000ULL, "SM8635 TCSR UFS clkref page");
+  static_assert (TCSR_UFS_CLKREF_OFF == 0x110U, "SM8635 TCSR UFS clkref offset");
+  static_assert (TCSR_UFS_CLKREF_PAGE + TCSR_UFS_CLKREF_OFF == 0x01ff1110ULL, "SM8635 tcsr_ufs_clkref_en PA");
+  static_assert (GCC_BASE + GCC_UFS_PHY_GDSCR == 0x177004ULL, "SM8635 gcc_ufs_phy_gdsc PA");
+  static_assert (GCC_BASE + GCC_UFS_MEM_PHY_GDSCR == 0x19e000ULL, "SM8635 gcc_ufs_mem_phy_gdsc PA");
+
+  // Unmapped or bit 0 == 0 must fail closed.
+  assert (!tcsrClkrefBootOk (false, 1U));
+  assert (!tcsrClkrefBootOk (false, 0xffffffffU));
+  assert (!tcsrClkrefBootOk (true, 0x00000000U));
+  assert (!tcsrClkrefBootOk (true, 0x80000000U));
+  assert (!tcsrClkrefBootOk (true, 0x00000002U));
+  assert (!shouldCollapseGdsc (true, tcsrClkrefBootOk (true, 0x00000000U)));
+  assert (!shouldCollapseGdsc (true, tcsrClkrefBootOk (false, 0x00000001U)));
+  assert (!shouldCollapseGdsc (false, tcsrClkrefBootOk (true, 0x00000001U)));
+
+  // Only mapped + bit 0 == 1 + requested allows TCSR + dual-GDSC collapse.
+  assert (tcsrClkrefBootOk (true, 0x00000001U));
+  assert (tcsrClkrefBootOk (true, 0x80000001U));
+  assert (shouldCollapseGdsc (true, tcsrClkrefBootOk (true, 0x00000001U)));
+
+  // Fail-closed sleep: raw=0 at boot keeps TCSR and both GDSCs untouched while gating the 9 GCC branches.
+  MockHw hw;
+  hw.tcsrReg = 0U;
+  State st;
+  const char *why = nullptr;
+  const bool allowGdsc = shouldCollapseGdsc (true, tcsrClkrefBootOk (true, hw.readTcsr ()));
+  assert (!allowGdsc);
+  const Io io = hw.makeIo (true, true, allowGdsc);
+  assert (gate (io, st, allowGdsc, &why));
+  assert (st.active && gatedCount (st) == kBranchCount);
+  assert (!st.tcsrGated && !st.memPhyCollapsed && !st.phyGdscCollapsed);
+  assert (hw.ops.size () == kBranchCount);
+  assert ((hw.readMemGdsc (0) & kGdscSwCollapse) == 0);
+  assert ((hw.readGcc (kPhyGdscPageOff) & kGdscSwCollapse) == 0);
+  assert (hw.readTcsr () == 0U);
+  assert (ungate (io, st, &why));
+  assert (!st.active && st.gatedMask == 0);
+}
+
 }  // namespace
 
 int main ()
@@ -405,6 +448,7 @@ int main ()
   testRollbackOnMemGdscStuck ();
   testWakeRetryResumable ();
   testPollCfgGdscrIgnoresRawPwrOn ();
-  std::printf ("ufs-sleep-clocks: all 9 host tests passed\n");
+  testSm8635TcsrAddressAndFailClosedGate ();
+  std::printf ("ufs-sleep-clocks: all 10 host tests passed\n");
   return 0;
 }
