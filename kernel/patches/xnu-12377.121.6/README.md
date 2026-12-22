@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 198 项；另有 3 个独立平台补丁，共 201 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 123 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 201 项；另有 3 个独立平台补丁，共 204 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 126 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 123 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 126 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -107,3 +107,9 @@
 - `local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch`（`APSL-2.0`，移植自 `UniXNU@4a8355fa`）：为启动期 `native_bindfs_boot_mount` / `BINDM_FORCE_ROOT` 挂载按 `f_mntonname` 分配确定性 FNV-1a `f_fsid` 与 RFC-4122 v5 `ATTR_VOL_UUID`，避免重启后 LaunchServices/IconServices 缓存失效；`mixed16k` 安全。
 - `local/shutdown-initproc-fault-and-proc-rele-guard.patch`（`APSL-2.0`，移植自 `UniXNU@6c8423f`）：在 `get_system_inshutdown()` 置位期间阻止 PID 1 触发退出 panic，并为 `proc_shutdown()` 的 `proc_rele(p)` 增加 NULL 守卫（`kern_shutdown.c` hunk 按 #104 后重锚至第 616 行）；`mixed16k` 安全。
 - 暂缓/不合入核查：`arm64-memorystatus-idle-warn.patch`（`UniXNU` 依赖 `CONFIG_JETSAM=1`，本仓 #161 已置 `CONFIG_JETSAM=0`，待 `colima` XNU 树验证 `#if CONFIG_JETSAM` 范围）；`native-rodata-segment.patch` 仍为 N/A（无 `XnuPrelink` / `__NATIVE_RODATA`）；`aks-keybag=1` `_copyin`（`6f1f593` + `3154bcd`）与 USB `8e85e37`（`8e73cb6`）已合入；`PianoDp` 仅含 `DpFake.h` 无 `DMA4` 竞争。
+
+## Wave 34 `wt/z34-xnu-no-assert-workloop` 断言裁剪、workloop 纵深防御与 `sched_amp` E 核隔离注记（`series` #199–#201）
+
+- `local/xnu-dev-no-assertions.patch`（`APSL-2.0`，洁净室参考 `AFK-surf/xnulinux#203`）：移除 `KERNEL_DEV` 中的 `mach_assert`（保留 `development`、`config_xnupost`、`config_proc_resource_limits`、`config_ext_paniclog` 及全部 `SYSCTL_*(_debug, ...)`；`proc_ref_debug` 已在 #146 移除），将 `iokit/conf/Makefile.template` 的 `CFLAGS_DEVELOPMENT` 改为 `-DIOASSERT=0`，并将 `osfmk/ipc/ipc_port.h` 的 `160`/`144` 静态断言改为 `#if MACH_ASSERT`。
+- `local/arm64e-workloop-active-eventsource.patch`（`APSL-2.0`，重锚自 `UniXNU` `patches/xnu-12377/arm64e-workloop-active-eventsource.patch`）：在 #93（`OSMetaClassBase::_ptmf2ptf` 14 指令 vfpthunk 解析）后补加纵深防御，确保 `IOInterruptEventSource` 与 `AppleUSBRequestCompleter` 在非 `kPassive` 时始终视为 active。
+- `local/sched-amp-keep-critical-tg-off-ecores.patch`（`APSL-2.0`）：因 `CONFIG_SCHED_EDGE_OPT_OUT=1`，当前启用 `sched_amp`（`ecore_set`=CPU0–2，`pcore_set`=CPU3–7），#157 中的 `sched_clutch_ui_critical_interactivity_floor()` 未编入；补齐 `recommended_pset_type()`、`should_spill_to_ecores()` 与 `sched_amp_steal_thread()` 对 `THREAD_GROUP_FLAGS_CRITICAL` 的无锁检查。

@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 123
+local = 126
 platform = 3
 
 [categories]
@@ -1157,3 +1157,21 @@ classification = "generic_k27"
 summary = "[PATCH] shutdown: prevent initproc teardown during shutdown and guard proc_rele(NULL)"
 risk = "移植自 UniXNU 6c8423f（BSD-2-Clause-Patent）；在 get_system_inshutdown() 置位期间阻止 PID 1 触发退出 panic，并为 proc_shutdown() 中的 proc_rele(p) 增加 NULL 守卫；kern_shutdown.c hunk 偏移已按 #103 后重锚为 616；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
 duplicate_check = "无重复（与 local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch 互补）"
+
+[patches."local/xnu-dev-no-assertions.patch"]
+classification = "generic_k27"
+summary = "[PATCH] config/iokit/ipc: disable MACH_ASSERT and IOASSERT in DEVELOPMENT kernel"
+risk = "洁净室实现（参考 AFK-surf/xnulinux#203 思路，APSL-2.0）；从 KERNEL_DEV 移除 mach_assert，将 iokit/conf/Makefile.template 的 CFLAGS_DEVELOPMENT 改为 -DIOASSERT=0，并将 osfmk/ipc/ipc_port.h 的 160/144 静态断言改为按 MACH_ASSERT 门控；保留 development、config_xnupost、config_proc_resource_limits、config_ext_paniclog 及全部 SYSCTL_*(_debug, ...)（仅 EXPERIMENT_FACTOR_UINT(jitguard) 随 MACH_ASSERT 关闭）；待 colima XNU 编译与实机验证"
+duplicate_check = "无重复（proc_ref_debug 已在 #146 移除）"
+
+[patches."local/arm64e-workloop-active-eventsource.patch"]
+classification = "generic_k27"
+summary = "[PATCH] iokit: keep IOInterruptEventSource and AppleUSBRequestCompleter active on arm64e IOWorkLoop"
+risk = "移植并重锚自 UniXNU patches/xnu-12377/arm64e-workloop-active-eventsource.patch（APSL-2.0）；作为 #93（OSMetaClassBase::_ptmf2ptf 14 指令 vfpthunk 解析）的纵深防御，确保任何未匹配 thunk 模式的 IOInterruptEventSource 或 AppleUSBRequestCompleter 在非 kPassive 时不会被误判为 passive"
+duplicate_check = "与 #93 互补（#93 仅覆盖特定 14 指令 vfpthunk 序列）"
+
+[patches."local/sched-amp-keep-critical-tg-off-ecores.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] sched_amp: keep THREAD_GROUP_FLAGS_CRITICAL threads off the E cluster"
+risk = "洁净室修复（APSL-2.0）；因 CONFIG_SCHED_EDGE_OPT_OUT=1，当前实际启用 sched_amp（非 Edge/Clutch），#157 中的 sched_clutch_ui_critical_interactivity_floor() 未编入；补齐 recommended_pset_type()、should_spill_to_ecores() 与 sched_amp_steal_thread() 对 THREAD_GROUP_FLAGS_CRITICAL 的无锁检查，避免 WindowServer 合成线程被溢出/窃取至 CPU0-2 E 核；CPU3-6 P 与 CPU7 X4 仍共享 pcore_set（需 3-pset Edge 才能拆分）"
+duplicate_check = "与 #157 互补（#157 仅覆盖 thread_group/work_interval 标记与未启用的 sched_clutch 路径）"
