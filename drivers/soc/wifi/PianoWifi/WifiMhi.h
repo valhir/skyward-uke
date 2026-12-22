@@ -656,6 +656,7 @@ inline bool mhiDevWake(const MhiIo &io, uint32_t reglen, bool on)
 inline void mhiSetState(const MhiIo &io, uint32_t state)
 {
   const uint32_t ctrl = io.read(io.ctx, kMhiCtrl);
+  if (ctrl == 0xffffffffu) return;
   io.write(io.ctx, kMhiCtrl, (ctrl & ~(0xffu << kMhiStateShift) & ~kMhiCtrlReset) | (state & 0xffu) << kMhiStateShift);
 }
 // What MHISTATUS and the execution environment say about a firmware that runs: dead when the device reports a system error (the

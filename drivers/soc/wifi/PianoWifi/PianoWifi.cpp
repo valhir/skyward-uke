@@ -7153,15 +7153,18 @@ extern "C" int piano_wifi_lqm_snapshot(struct piano_wifi_lqm_snapshot *out)
   const uint32_t freq = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
   for (int ri = 1; ri >= 0 && !ccaValid; --ri) {
     const ScanRound &sr = gLink.rounds[ri];
-    for (uint32_t vi = sr.visits; vi-- > 0;) {
+    const uint32_t visits = sr.visits <= kChanVisitsMax ? sr.visits : kChanVisitsMax;
+    for (uint32_t vi = visits; vi-- > 0;) {
       const ChanVisit &cv = sr.visit[vi];
       if (freq && cv.freq != freq) continue;
       if (!noiseValid && cv.noiseFloor <= -40 && cv.noiseFloor >= -120) {
         noise = cv.noiseFloor;
         noiseValid = true;
       }
-      if (cv.cycles > 0) {
-        const uint64_t pct = (uint64_t(cv.busy) * 100u) / cv.cycles;
+      const uint32_t cycles = cv.cycles;
+      const uint32_t busy = cv.busy;
+      if (cycles > 0) {
+        const uint64_t pct = (uint64_t(busy) * 100u) / cycles;
         cca = uint8_t(pct > 100u ? 100u : pct);
         ccaValid = true;
       }
@@ -7172,8 +7175,10 @@ extern "C" int piano_wifi_lqm_snapshot(struct piano_wifi_lqm_snapshot *out)
         noise = sr.stats.noiseFloor;
         noiseValid = true;
       }
-      if (sr.stats.cycles > 0) {
-        const uint64_t pct = (uint64_t(sr.stats.busyCycles) * 100u) / sr.stats.cycles;
+      const uint32_t cycles = sr.stats.cycles;
+      const uint32_t busy = sr.stats.busyCycles;
+      if (cycles > 0) {
+        const uint64_t pct = (uint64_t(busy) * 100u) / cycles;
         cca = uint8_t(pct > 100u ? 100u : pct);
         ccaValid = true;
       }
@@ -7198,7 +7203,7 @@ extern "C" int piano_wifi_lqm_snapshot(struct piano_wifi_lqm_snapshot *out)
   out->rssi_dbm = rssi;
   out->snr_valid = snrValid ? 1 : 0;
   out->snr_db = int16_t(snr);
-  out->noise_valid = 1;
+  out->noise_valid = noiseValid ? 1 : 0;
   out->noise_dbm = int16_t(noise);
   out->cca_valid = ccaValid ? 1 : 0;
   out->cca_percent = cca;
