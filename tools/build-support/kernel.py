@@ -199,6 +199,8 @@ def refresh_fakeroot_headers(page_profile='4k'):
             if not target.is_file():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy(source, target)
+            else:
+                os.utime(target, None)
     logs = paths['fakeroot_logs']
     logs.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, XNU_BUILD_TARGET='installhdrs', XNU_TREE='../k27/xnu', XNU_OBJ=paths['hdrs_name'],

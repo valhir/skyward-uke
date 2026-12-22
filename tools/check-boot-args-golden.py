@@ -311,9 +311,9 @@ class GoldenBootArgsLintTest(unittest.TestCase):
             self.assertIn("changed: muyu-cpufreq expected=muyu-cpufreq=65 actual=muyu-cpufreq=80", errs)
 
             # Duplicate key in raw text / BOOT.BIN head
-            ok, errs = lint_boot_args_text(" ".join([*base_tokens, "ca-metal-stats=1"]), self.baseline_path)
+            ok, errs = lint_boot_args_text(" ".join([*base_tokens, "muyu-audio=192"]), self.baseline_path)
             self.assertFalse(ok)
-            self.assertIn("duplicate keys: ca-metal-stats", errs)
+            self.assertIn("duplicate keys: muyu-audio", errs)
 
     def test_explicit_allowlist_permits_only_allowlisted_keys(self):
         _, _, _, data = load_golden_baseline(self.baseline_path)
@@ -382,11 +382,14 @@ def check_external_boot_args(
         pos_bin = boot_bin.expanduser()
     elif external_dir is not None:
         golden_bin = external_dir / "BOOT-27ff.BIN"
+        mixed16k_bin = external_dir / "BOOT-16k.BIN"
         default_bin = external_dir / "BOOT.BIN"
         if golden_bin.is_file() and default_bin.is_file():
             pos_bin = golden_bin
             if neg_bin is None:
                 neg_bin = default_bin
+        elif mixed16k_bin.is_file():
+            pos_bin = mixed16k_bin
         elif default_bin.is_file():
             pos_bin = default_bin
         elif golden_bin.is_file():

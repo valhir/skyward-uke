@@ -95,7 +95,7 @@ class EffectiveConfigReportTest(unittest.TestCase):
             check=True,
         )
         payload = json.loads(res_json.stdout)
-        self.assertEqual(payload["kfeat_default_mask"], "0x01ff")
+        self.assertEqual(payload["kfeat_default_mask"], "0x003f")
 
 
 if __name__ == "__main__":

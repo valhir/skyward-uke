@@ -447,6 +447,37 @@ def build_kernel_fresh(output, inputs, *, replace=False, page_profile='4k'):
     print(kdir / 'kernel.macho')
 
 
+def refresh_iig_mtimes(builder_dir, changed=()):
+    """Bump mtimes on pre-generated k27/iig headers in hdrs*-obj and native*-obj.
+
+    Prevents Linux installhdrs/incremental builds from trying to invoke macOS-only
+    IIG after resetting the XNU checkout when no .iig sources changed.
+    """
+    if any(Path(p).suffix.lower() == '.iig' for p in changed):
+        return 0
+    iig_root = builder_dir / 'k27/iig'
+    xnu_obj_root = builder_dir / 'out/x12377/build/xnu'
+    if not iig_root.is_dir() or not xnu_obj_root.is_dir():
+        return 0
+    obj_dirs = [
+        d for d in xnu_obj_root.iterdir()
+        if d.is_dir() and (d.name.startswith('hdrs') or d.name.startswith('native')) and d.name.endswith('-obj')
+    ]
+    if not obj_dirs:
+        return 0
+    touched = 0
+    for source in iig_root.rglob('*'):
+        if not source.is_file():
+            continue
+        rel = source.relative_to(iig_root)
+        for obj_dir in obj_dirs:
+            target = obj_dir / rel
+            if target.is_file():
+                os.utime(target, None)
+                touched += 1
+    return touched
+
+
 def ensure_kernel(output, inputs, page_profile='4k'):
     suffix = profile_suffix(page_profile)
     other_profile = 'mixed16k' if page_profile == '4k' else '4k'
@@ -480,6 +511,7 @@ def ensure_kernel(output, inputs, page_profile='4k'):
         changed = subprocess.check_output([*git, 'diff', '--name-only', 'HEAD', 'FETCH_HEAD'], text=True).splitlines()
         if changed:
             run(*git, 'reset', '-q', '--hard', 'FETCH_HEAD')
+            refresh_iig_mtimes(output / 'builder', changed)
     flags = ['--incremental']
     if (any(Path(p).suffix.lower() in ('.h', '.hpp') for p in changed)
             or (not changed and has_profile_kernel_outputs(output / 'builder', other_profile))):
@@ -831,14 +863,14 @@ def build_boot_args(console, console_size, *, reset_after=60, persistent=False, 
     if seeded:
         data_args = ('data-persist=2 data-store-flatten=1' if persistent
                      else 'data-persist=0 data-volatile-mib=3072 data-volatile-reserve-mib=512')
-        args = (f'-v sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
-                f'vm_compression_limit={vm_limit} vm_compressor=2 droidvm-timebase-hz=24000000 '
+        args = (f'sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
+                f'vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 '
                 f'native-ufs-root=1 offline-apfs-load=1 {data_args} rootauth=0 union-hide-lower=1 '
                 'k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices '
                 'acm_fastsim=1 native-gop-display-builtin=1 panic_on_crash_disabled=1 '
                 'ca-triple-buffer=1 ca-free-wakeup=1 native-gop-display-120=1')
     else:
-        args = (f'-v sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
+        args = (f'sheng-smp=1 armcpu-spi-ipi=1 pstore-console={console:#x} pstore-console-size={console_size:#x} '
                 f'vm_compression_limit={vm_limit} native-ufs-root=1')
     if reset_after:
         args += f' piano-reset-after={reset_after}'

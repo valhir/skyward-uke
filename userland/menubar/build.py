@@ -68,7 +68,28 @@ def build_host(work: Path) -> Path:
     return out
 
 
-def build_cross(work: Path) -> Path:
+CODESIGN_PAGESIZES = (4096, 16384)
+
+
+def make_signer_command(signer: str, binary: Path, codesign_pagesize: int = 4096) -> list[str]:
+    if codesign_pagesize not in CODESIGN_PAGESIZES:
+        raise ValueError(f"Unsupported codesign pagesize: {codesign_pagesize}")
+    name = Path(signer).name
+    if name == "codesign":
+        return [
+            signer, "--force", "--sign", "-",
+            "--pagesize", str(codesign_pagesize),
+            "--identifier", BUNDLE_ID, str(binary),
+        ]
+    return [
+        signer, "sign", "--config-file", "/dev/null",
+        "--binary-identifier", BUNDLE_ID,
+        "--pagesize", str(codesign_pagesize),
+        str(binary),
+    ]
+
+
+def build_cross(work: Path, codesign_pagesize: int = 4096) -> Path:
     src = Path(__file__).resolve().parent
     work = work.resolve()
     work.mkdir(parents=True, exist_ok=True)
@@ -103,7 +124,7 @@ def build_cross(work: Path) -> Path:
     ld_cmd.extend(["-lobjc", "-lSystem"])
     subprocess.run(ld_cmd, check=True)
     subprocess.run(
-        [signer, "sign", "--config-file", "/dev/null", "--binary-identifier", BUNDLE_ID, str(binary)],
+        make_signer_command(signer, binary, codesign_pagesize=codesign_pagesize),
         check=True,
     )
     binary.chmod(0o755)
@@ -119,9 +140,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("work", type=Path, help="build output directory")
     parser.add_argument("--host", action="store_true", help="compile native host binary for offline verification")
+    parser.add_argument(
+        "--codesign-pagesize",
+        type=int,
+        choices=CODESIGN_PAGESIZES,
+        default=4096,
+        help="codesign --pagesize value for cross builds (default: 4096)",
+    )
     args = parser.parse_args()
 
-    out = build_host(args.work) if (args.host or "SDK" not in os.environ) else build_cross(args.work)
+    out = (
+        build_host(args.work)
+        if (args.host or "SDK" not in os.environ)
+        else build_cross(args.work, codesign_pagesize=args.codesign_pagesize)
+    )
     print(f"built {out}")
     return 0
 
