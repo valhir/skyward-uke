@@ -1278,7 +1278,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   };
   gOwner = owner;
   flip::Config &cfg = gFlipper.cfg;
-  cfg.level = bootArg("piano-dpu-flip", 1);
+  cfg.level = bootArg("piano-dpu-flip", 4);
   if (cfg.level < 1) cfg.level = 1;
   if (cfg.level > 4) cfg.level = 4;
   cfg.irq = bootArg("piano-dpu-irq", 1) != 0;
@@ -1293,7 +1293,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   cfg.summaryS = bootArg("piano-dpu-status", 0) ? 60 : 0;
   cfg.watchS = bootArg("piano-dpu-watch", 10);
   if (cfg.watchS > 3600) cfg.watchS = 3600;
-  cfg.cleanThreads = bootArg("piano-dpu-clean-threads", 1);
+  cfg.cleanThreads = bootArg("piano-dpu-clean-threads", 2);
   if (cfg.cleanThreads < 1) cfg.cleanThreads = 1;
   if (cfg.cleanThreads > kMaxCleanThreads) cfg.cleanThreads = kMaxCleanThreads;
   if ((cfg.cleanThreads > 1 || cfg.level == 4) && !gCleanLock) gCleanLock = IOLockAlloc();   // level 4: the sysctl may raise it

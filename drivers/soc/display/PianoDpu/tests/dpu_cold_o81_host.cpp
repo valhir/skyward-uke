@@ -381,11 +381,14 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(resolvePanelSleepLevel(3u) == kPanelSleepLight);
   CHECK(resolvePanelSleepLevel(99u) == kPanelSleepLight);
 
-  // Verify default SliceArgs keeps piano-dpu-panel=0 and idleRefresh=0.
+  // Verify sunk SM8635 daily defaults in SliceArgs (all still overridable to 0 via boot-arg).
   auto readNoneNum = [](const char *, void *, uint32_t) { return false; };
   auto readNoneStr = [](const char *, char *, uint32_t) { return false; };
   const slices::SliceArgs def = slices::readStartupArgs(readNoneNum, readNoneStr);
-  CHECK(def.panel == 0u);
+  CHECK(def.level == 2u);
+  CHECK(def.vrrMinHz == 24u);
+  CHECK(def.pcc == 2u);
+  CHECK(def.panel == 2u);
   CHECK(!def.panelTrace);
   CHECK(def.idleRefresh == 0u);
 
@@ -398,12 +401,29 @@ void testTwoLevelPanelSleepArgsAndGates()
       return false;
     };
   };
+  const slices::SliceArgs lv0 = slices::readStartupArgs(makeReader(0u), readNoneStr);
+  CHECK(lv0.panel == 0u && !lv0.panelTrace);
   const slices::SliceArgs lv1 = slices::readStartupArgs(makeReader(1u), readNoneStr);
   CHECK(lv1.panel == 1u && lv1.panelTrace);
   const slices::SliceArgs lv2 = slices::readStartupArgs(makeReader(2u), readNoneStr);
   CHECK(lv2.panel == 2u && !lv2.panelTrace);
   const slices::SliceArgs lv3 = slices::readStartupArgs(makeReader(3u), readNoneStr);
   CHECK(lv3.panel == 1u && !lv3.panelTrace);
+
+  // Explicit =0 boot-args must override all sunk display defaults back to 0.
+  auto readAllZero = [](const char *name, void *buf, uint32_t bytes) {
+    if (bytes == sizeof(uint32_t) &&
+        (!strcmp(name, "piano-dpu") || !strcmp(name, "native-gop-display-vrr-min-hz") ||
+         !strcmp(name, "piano-dpu-pcc") || !strcmp(name, "piano-dpu-panel"))) {
+      uint32_t zero = 0u;
+      memcpy(buf, &zero, sizeof(zero));
+      return true;
+    }
+    return false;
+  };
+  const slices::SliceArgs zeroed = slices::readStartupArgs(readAllZero, readNoneStr);
+  CHECK(zeroed.level == 0u && zeroed.vrrMinHz == 0u && zeroed.pcc == 0u && zeroed.panel == 0u);
+  CHECK(zeroed.ahbVote == 0u && !zeroed.wanted());
 
   // Default ColdConfig MUST now pass all 4 SM8635 hardware-verification gates (winZ23-16k decoded).
   const ColdConfig liveCfg{};

@@ -951,7 +951,7 @@ void PianoDpu::run()
     reportDsi(s);
     reportColdImage(s);
     reportColdWords(s);
-    if (bootArg("piano-dpu-dispcc-probe", 0) != 0 || bootArg("piano-dpu-panel", 0) == 2) {
+    if (bootArg("piano-dpu-dispcc-probe", 1) != 0 || bootArg("piano-dpu-panel", 2) == 2) {
       reportDispccProbe();
     }
   } else {

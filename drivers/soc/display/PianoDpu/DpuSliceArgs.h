@@ -37,7 +37,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
     return v < lo ? lo : v > hi ? hi : v;
   };
   SliceArgs args;
-  args.level = argNumber("piano-dpu", 0, 0, 100);
+  args.level = argNumber("piano-dpu", 2, 0, 100);
   char s[32] = {};
   if (readString("piano-dpu-refresh", s, sizeof s)) {
     if (!strcmp(s, "auto")) args.refresh = kRefreshAuto;
@@ -47,19 +47,19 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   }
   args.refreshDb = argNumber("piano-dpu-refresh-db", 1, 0, 2);
   args.idleRefresh = argNumber("piano-dpu-idle-refresh", 0, 0, 2);
-  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", 0, 0, 240);
+  args.vrrMinHz = argNumber("native-gop-display-vrr-min-hz", 24, 0, 240);
   args.modeHz = modes::bootModeHz(argNumber("piano-dpu-modes", 0, 0, UINT32_MAX));
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);
   args.policy.burstSwaps = argNumber("piano-dpu-refresh-burst", 2, 1, 8);
   args.policy.burstWindowMs = argNumber("piano-dpu-refresh-window", 250, 20, 5000);
   args.policy.dwellMs = argNumber("piano-dpu-refresh-dwell", 200, 50, 60000);
-  args.pcc = argNumber("piano-dpu-pcc", 0, 0, 2);
+  args.pcc = argNumber("piano-dpu-pcc", 2, 0, 2);
   uint32_t nightShift = 0;
   readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
   args.nightShift = nightShift == 1;
   if (args.nightShift && !args.pcc) args.pcc = 2;   // same gamma contract as NativeGopDisplay
-  const unsigned panelArg = argNumber("piano-dpu-panel", 0, 0, UINT32_MAX);
+  const unsigned panelArg = argNumber("piano-dpu-panel", 2, 0, UINT32_MAX);
   args.panel = panelArg == 2u ? 2u : (panelArg != 0u ? 1u : 0u);
   args.panelTrace = panelArg == 1u;
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;
