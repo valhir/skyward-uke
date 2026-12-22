@@ -50,12 +50,31 @@ struct piano_wifi_net_client {
  * this returns (the link callback first, with the state at that moment). */
 int piano_wifi_net_attach(const struct piano_wifi_net_client *client);
 /* Queue-aware clients receive these calls under the same detach barrier as input/link. */
-enum piano_wifi_queue_action { PIANO_WIFI_TX_RESUME, PIANO_WIFI_TX_DROP_COUNT };
+enum piano_wifi_queue_action { PIANO_WIFI_TX_RESUME, PIANO_WIFI_TX_DROP_COUNT, PIANO_WIFI_RX_FLUSH };
 typedef uint32_t (*piano_wifi_queue_handler)(void *ctx, enum piano_wifi_queue_action action);
 int piano_wifi_net_attach_queue(const struct piano_wifi_net_client *client, piano_wifi_queue_handler handler);
+/* Hardware checksum offload flags shared between PianoWifi and PianoWifiEthernet. */
+#define PIANO_WIFI_CSUM_IP4  (1u << 0)
+#define PIANO_WIFI_CSUM_TCP4 (1u << 1)
+#define PIANO_WIFI_CSUM_UDP4 (1u << 2)
+#define PIANO_WIFI_CSUM_TCP6 (1u << 3)
+#define PIANO_WIFI_CSUM_UDP6 (1u << 4)
+#define PIANO_WIFI_CSUM_ALL  (PIANO_WIFI_CSUM_IP4 | PIANO_WIFI_CSUM_TCP4 | PIANO_WIFI_CSUM_UDP4 | \
+                              PIANO_WIFI_CSUM_TCP6 | PIANO_WIFI_CSUM_UDP6)
+/* Offload feature bits returned by piano_wifi_net_offload_flags(). */
+#define PIANO_WIFI_OFFLOAD_CSUM (1u << 0)
+#define PIANO_WIFI_OFFLOAD_TSO  (1u << 1)
+typedef void (*piano_wifi_rx_csum_handler)(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
+void piano_wifi_net_set_rx_csum(void *ctx, piano_wifi_rx_csum_handler handler);
+uint32_t piano_wifi_net_offload_flags(void);
 struct __mbuf;
 /* Copies the mbuf without consuming it. EAGAIN lets IOBasicOutputQueue retain and retry it. */
 int piano_wifi_net_send_mbuf(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry);
+int piano_wifi_net_send_mbuf_csum(void *ctx, struct __mbuf *packet, uint32_t length, int can_retry, uint32_t csum_flags);
+/* Trigger an on-demand firmware scan outside the 120s periodic timer. Returns 0 when queued, or errno. */
+int piano_wifi_request_scan(uint32_t directed, uint32_t scan_type, uint32_t *out_seq);
+/* Sequence number of the last completed on-demand scan (0 if none completed yet). */
+uint32_t piano_wifi_scan_done_seq(void);
 /* Returns when no callback of the client runs and none will start. Never call it from inside a callback. */
 void piano_wifi_net_detach(void *ctx);
 /* 0 queued, ENETDOWN (no link), ENOBUFS (the queue is full: the frame is dropped), EMSGSIZE (shorter than 14 bytes or longer

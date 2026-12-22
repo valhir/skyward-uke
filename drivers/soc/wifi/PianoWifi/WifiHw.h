@@ -223,6 +223,24 @@ static_assert(kElbiBaseOff + kElbiSize <= kDbiBytes, "ELBI window must fit insid
 // Standard Synopsys DWC LTSSM state encodings (same PARF+0x1b0 bits 5:0 as verified kLtssmL0 = 0x11).
 constexpr uint32_t kLtssmDetectWait = 0x06u, kLtssmL2Idle = 0x15u;
 constexpr uint32_t kPmeToL2PollUs = 1000u, kPmeToL2Polls = 10u, kPerstAssertDelayMs = 1u, kL2PostSettleUs = 1u;
+// PCIe ASPM L1 / L1 PM Substates (L1SS) capability & SM8635 DT-verified constants (clean-room, PCIe Base Spec r6.0/r7.0
+// 7.5.3, 7.8.3.3; DT values verified in muyu-abl.dtb pcie@1c00000). Opt-in behind piano-wifi-aspm=1 (default 0).
+constexpr uint32_t kPciCapPcie = 0x10u, kExtCapL1ss = 0x001eu;
+constexpr uint32_t kExpLinkCapAspmL1 = 1u << 11, kExpLinkCapCpm = 1u << 18;
+constexpr uint32_t kExpLinkCtlAspmMask = 0x3u, kExpLinkCtlAspmL1 = 0x2u, kExpLinkCtlCommonClk = 1u << 6, kExpLinkCtlCpm = 1u << 8;
+constexpr uint32_t kExpDevCap2 = 0x24u, kExpDevCap2Ltr = 1u << 11, kExpDevCtl2 = 0x28u, kExpDevCtl2LtrEn = 1u << 10;
+constexpr uint32_t kL1ssCap = 0x04u, kL1ssCtl1 = 0x08u, kL1ssCtl2 = 0x0cu;
+constexpr uint32_t kL1ssCapPciPmL12 = 1u << 0, kL1ssCapPciPmL11 = 1u << 1, kL1ssCapAspmL12 = 1u << 2,
+                   kL1ssCapAspmL11 = 1u << 3, kL1ssCapSupported = 1u << 4;
+constexpr uint32_t kL1ssCapCmrtShift = 8, kL1ssCapCmrtMask = 0xffu;
+constexpr uint32_t kL1ssCapTpoScaleShift = 16, kL1ssCapTpoScaleMask = 0x3u;
+constexpr uint32_t kL1ssCapTpoValShift = 19, kL1ssCapTpoValMask = 0x1fu;
+constexpr uint32_t kL1ssCtl1EnableMask = 0xfu, kL1ssCtl1CmrtShift = 8, kL1ssCtl1CmrtMask = 0xffu;
+constexpr uint32_t kL1ssCtl1LtrValShift = 16, kL1ssCtl1LtrValMask = 0x3ffu, kL1ssCtl1LtrScaleShift = 29,
+                   kL1ssCtl1LtrScaleMask = 0x7u;
+constexpr uint32_t kL1ssCtl2TpoScaleMask = 0x3u, kL1ssCtl2TpoValShift = 3, kL1ssCtl2TpoValMask = 0x1fu;
+constexpr uint32_t kL1ssSm8635LtrScale = 2u, kL1ssSm8635LtrValue = 150u, kL1ssSm8635TimeoutUs = 5000u;
+constexpr uint32_t kParfClkreqOffset = 0x2c48u;
 // The GCC branch vote bits level 3 sets (the words are shared: PianoA830 votes GPLL0 in 0x52000, PianoTouch the QUP branches)
 constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = (1u << 11) | (1u << 12) | (1u << 19) | (1u << 20) | (1u << 22);
 // Link speeds: the PHY is gen3x2, but Gen3 needs cx/mx at NOM (DT opp-table: opp-level 0x100 for the two fastest OPPs), which
@@ -1238,6 +1256,9 @@ constexpr uint32_t kDpRbmSw0 = 5, kDpRbmSw1 = 6, kDpRbmIdleDescDev0 = 1;
 constexpr uint32_t kDpTclBankShift = 2, kDpTclCmdNumShift = 16, kDpTclVdevShift = 24, kDpTclTidShift = 4, kDpTclPmacShift = 9;
 constexpr uint32_t kDpTclTidOverwrite = 1u << 0, kDpTclToFw = 1u << 21, kDpTclCacheSetShift = 20;
 constexpr uint32_t kDpTclMetaVdevType = 1, kDpTclMetaVdevShift = 3, kDpTclMetaPdevShift = 11;
+// TCL data command info2 (word 4, offset +16) hardware checksum insertion enable bits (WCN7850/QCC2072 HAL).
+constexpr uint32_t kDpTclCksumIp4 = 1u << 16, kDpTclCksumUdp4 = 1u << 17, kDpTclCksumUdp6 = 1u << 18,
+                   kDpTclCksumTcp4 = 1u << 19, kDpTclCksumTcp6 = 1u << 20;
 // A WBM release entry (8 words): the buffer address info (the cookie in 31:12 of word 1, the manager in 11:8), info0 the
 // release source (2:0: 0 TQM, 1 receive DMA, 2 REO, 3 firmware, 4 software), the descriptor type (8:6), the TQM's reason (18:13
 // for a transmit completion: 0 acknowledged), the REO's push reason (25:24) and error (30:26). With hardware cookie
@@ -1304,6 +1325,11 @@ constexpr uint32_t rxOffsetWord(RxLayout layout)
 }
 constexpr uint32_t kRxDescL3PadShift = 10, kRxDescL3PadMask = 0x3, kRxDescFirstMsdu = 1u << 12, kRxDescLastMsdu = 1u << 13;
 constexpr uint32_t kRxDescMsduLenMask = 0x3fff, kRxDescDecapShift = 8, kRxDescDecapMask = 0x3;
+// WCN7850/QCC2072 msdu_end info11/info13 checksum classification and failure bits (separate from kRxDescErrors).
+constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 1u << 12, kRxDescUdp = 1u << 13,
+                   kRxDescIpFrag = 1u << 14, kRxDescIpFixedHdrValid = 1u << 19, kRxDescIpExtnHdrValid = 1u << 20,
+                   kRxDescTcpUdpHdrValid = 1u << 21;
+constexpr uint32_t kRxDescTcpUdpCksumFail = 1u << 18, kRxDescIpCksumFail = 1u << 19;
 constexpr uint32_t kRxDescMcbc = 1u << 2, kRxDescNullData = 1u << 7;
 constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;

@@ -482,21 +482,215 @@ inline PcieL2 pcieEnterL2(const Hw &hw, bool allowPmeWrite = kPmeTurnOffVerified
   return st;
 }
 
+struct PcieAspmState {
+  bool active = false;
+  bool restored = false;
+  bool l1Active = false;
+  bool l1ssActive = false;
+  bool l12Active = false;
+  bool ltrModified = false;
+  bool cpmActive = false;
+  uint32_t rpExpCap = 0, epExpCap = 0;
+  uint32_t rpL1ssCap = 0, epL1ssCap = 0;
+  uint32_t rpLinkCtlSaved = 0, epLinkCtlSaved = 0;
+  uint32_t rpDevCtl2Saved = 0, epDevCtl2Saved = 0;
+  uint32_t rpL1ssCtl1Saved = 0, epL1ssCtl1Saved = 0;
+  uint32_t rpL1ssCtl2Saved = 0, epL1ssCtl2Saved = 0;
+  const char *skipReason = nullptr;
+};
+
+// Walk standard PCI capability list (offset 0x34) in a mapped config window (kWinDbi or kWinCfg).
+inline uint32_t pcieFindCap(const Hw &hw, unsigned win, uint8_t targetId)
+{
+  using namespace detail;
+  if (!hwUsable(hw)) return 0;
+  uint32_t ptr = rd(hw, win, 0x34u) & 0xfcu;
+  for (unsigned step = 0; ptr && ptr >= 0x40u && step < 48u; ++step) {
+    const uint32_t hdr = rd(hw, win, ptr);
+    if (hdr == 0xffffffffu) return 0;
+    if ((hdr & 0xffu) == targetId) return ptr;
+    const uint32_t next = (hdr >> 8) & 0xfcu;
+    if (next == ptr) return 0;
+    ptr = next;
+  }
+  return 0;
+}
+
+// Walk PCIe extended capability list (starting at 0x100) in a mapped config window (kWinDbi or kWinCfg).
+inline uint32_t pcieFindExtCap(const Hw &hw, unsigned win, uint16_t targetId)
+{
+  using namespace detail;
+  if (!hwUsable(hw)) return 0;
+  uint32_t ptr = kExtCapStart;
+  for (unsigned step = 0; ptr && ptr >= kExtCapStart && ptr <= 0xffcu && step < 64u; ++step) {
+    const uint32_t hdr = rd(hw, win, ptr);
+    if (hdr == 0u || hdr == 0xffffffffu) return 0;
+    if ((hdr & 0xffffu) == targetId) return ptr;
+    const uint32_t next = (hdr >> 20) & 0xffcu;
+    if (next == ptr) return 0;
+    ptr = next;
+  }
+  return 0;
+}
+
+// Enable SM8635 PCIe ASPM L1 and (when both ends support it + LTR) L1.1/L1.2 (L1SS).
+// Clean-room implementation from PCIe Base Spec r6.0/r7.0 5.4.1.2 / 5.5.4 / 7.8.3.3 and
+// SM8635 DT values verified in muyu-abl.dtb pcie@1c00000 (scale=2, val=150, timeout=5000 us).
+// Strictly opt-in (optIn == true, piano-wifi-aspm=1, default 0); fails closed without touching link.
+inline bool pcieAspmEnable(const Hw &hw, PcieAspmState &st, bool optIn, uint32_t rpExpHint = 0, uint32_t epExpHint = 0)
+{
+  using namespace detail;
+  st = PcieAspmState{};
+  if (!optIn) { st.skipReason = "opt-in disabled"; return false; }
+  if (!hwUsable(hw) || !pcieAccessible(hw)) { st.skipReason = "controller inaccessible"; return false; }
+  if ((rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) == 0u) { st.skipReason = "link down"; return false; }
+  const uint32_t rpExp = rpExpHint ? rpExpHint : pcieFindCap(hw, kWinDbi, uint8_t(kPciCapPcie));
+  const uint32_t epExp = epExpHint ? epExpHint : pcieFindCap(hw, kWinCfg, uint8_t(kPciCapPcie));
+  if (!rpExp || !epExp) { st.skipReason = "missing PCIe cap"; return false; }
+  const uint32_t rpLinkCap = rd(hw, kWinDbi, rpExp + kExpLinkCap);
+  const uint32_t epLinkCap = rd(hw, kWinCfg, epExp + kExpLinkCap);
+  if (!(rpLinkCap & kExpLinkCapAspmL1) || !(epLinkCap & kExpLinkCapAspmL1)) {
+    st.skipReason = "ASPM L1 unsupported";
+    return false;
+  }
+  st.rpExpCap = rpExp;
+  st.epExpCap = epExp;
+  st.rpLinkCtlSaved = rd(hw, kWinDbi, rpExp + kExpLinkCtlSta);
+  st.epLinkCtlSaved = rd(hw, kWinCfg, epExp + kExpLinkCtlSta);
+
+  // Configure L1 PM Substates (L1.1 / L1.2) before enabling ASPM L1 (PCIe r6.0 5.5.4).
+  const uint32_t rpL1ss = pcieFindExtCap(hw, kWinDbi, uint16_t(kExtCapL1ss));
+  const uint32_t epL1ss = pcieFindExtCap(hw, kWinCfg, uint16_t(kExtCapL1ss));
+  if (rpL1ss && epL1ss) {
+    const uint32_t rpL1Cap = rd(hw, kWinDbi, rpL1ss + kL1ssCap);
+    const uint32_t epL1Cap = rd(hw, kWinCfg, epL1ss + kL1ssCap);
+    const bool bothSup = (rpL1Cap & kL1ssCapSupported) && (epL1Cap & kL1ssCapSupported);
+    uint32_t l1ssEn = 0;
+    if (bothSup) {
+      if ((rpL1Cap & kL1ssCapAspmL11) && (epL1Cap & kL1ssCapAspmL11)) l1ssEn |= kL1ssCapAspmL11;
+      if ((rpL1Cap & kL1ssCapPciPmL11) && (epL1Cap & kL1ssCapPciPmL11)) l1ssEn |= kL1ssCapPciPmL11;
+      const bool l12Cap = (rpL1Cap & kL1ssCapAspmL12) && (epL1Cap & kL1ssCapAspmL12);
+      const bool pciPm12Cap = (rpL1Cap & kL1ssCapPciPmL12) && (epL1Cap & kL1ssCapPciPmL12);
+      const uint32_t rpDevCap2 = rd(hw, kWinDbi, rpExp + kExpDevCap2);
+      const uint32_t epDevCap2 = rd(hw, kWinCfg, epExp + kExpDevCap2);
+      const bool ltrOk = (rpDevCap2 & kExpDevCap2Ltr) && (epDevCap2 & kExpDevCap2Ltr);
+      if ((l12Cap || pciPm12Cap) && ltrOk) {
+        st.rpDevCtl2Saved = rd(hw, kWinDbi, rpExp + kExpDevCtl2);
+        st.epDevCtl2Saved = rd(hw, kWinCfg, epExp + kExpDevCtl2);
+        // Enable LTR on endpoint first, then root port.
+        wr(hw, kWinCfg, epExp + kExpDevCtl2, st.epDevCtl2Saved | kExpDevCtl2LtrEn, "EP DevCtl2: LTR enable");
+        wr(hw, kWinDbi, rpExp + kExpDevCtl2, st.rpDevCtl2Saved | kExpDevCtl2LtrEn, "RP DevCtl2: LTR enable");
+        st.ltrModified = true;
+        if (l12Cap) l1ssEn |= kL1ssCapAspmL12;
+        if (pciPm12Cap) l1ssEn |= kL1ssCapPciPmL12;
+      }
+      if (l1ssEn) {
+        st.rpL1ssCap = rpL1ss;
+        st.epL1ssCap = epL1ss;
+        st.rpL1ssCtl1Saved = rd(hw, kWinDbi, rpL1ss + kL1ssCtl1);
+        st.epL1ssCtl1Saved = rd(hw, kWinCfg, epL1ss + kL1ssCtl1);
+        st.rpL1ssCtl2Saved = rd(hw, kWinDbi, rpL1ss + kL1ssCtl2);
+        st.epL1ssCtl2Saved = rd(hw, kWinCfg, epL1ss + kL1ssCtl2);
+        // Common mode restore time = max(RP, EP); T_POWER_ON scale/val = max(RP, EP) in us units.
+        const uint32_t rpCmrt = (rpL1Cap >> kL1ssCapCmrtShift) & kL1ssCapCmrtMask;
+        const uint32_t epCmrt = (epL1Cap >> kL1ssCapCmrtShift) & kL1ssCapCmrtMask;
+        const uint32_t cmrt = rpCmrt > epCmrt ? rpCmrt : epCmrt;
+        auto tpoUs = [](uint32_t scale, uint32_t val) -> uint32_t {
+          return val * (scale == 2u ? 100u : scale == 1u ? 10u : 2u);
+        };
+        const uint32_t rpScale = (rpL1Cap >> kL1ssCapTpoScaleShift) & kL1ssCapTpoScaleMask;
+        const uint32_t rpVal = (rpL1Cap >> kL1ssCapTpoValShift) & kL1ssCapTpoValMask;
+        const uint32_t epScale = (epL1Cap >> kL1ssCapTpoScaleShift) & kL1ssCapTpoScaleMask;
+        const uint32_t epVal = (epL1Cap >> kL1ssCapTpoValShift) & kL1ssCapTpoValMask;
+        const uint32_t useScale = tpoUs(rpScale, rpVal) >= tpoUs(epScale, epVal) ? rpScale : epScale;
+        const uint32_t useVal = tpoUs(rpScale, rpVal) >= tpoUs(epScale, epVal) ? rpVal : epVal;
+        const uint32_t ctl2Val = (useScale & kL1ssCtl2TpoScaleMask) | ((useVal & kL1ssCtl2TpoValMask) << kL1ssCtl2TpoValShift);
+        const uint32_t ltrField = (l1ssEn & (kL1ssCapAspmL12 | kL1ssCapPciPmL12))
+                                    ? ((kL1ssSm8635LtrValue & kL1ssCtl1LtrValMask) << kL1ssCtl1LtrValShift) |
+                                      ((kL1ssSm8635LtrScale & kL1ssCtl1LtrScaleMask) << kL1ssCtl1LtrScaleShift)
+                                    : 0u;
+        const uint32_t ctl1Base = (cmrt << kL1ssCtl1CmrtShift) | ltrField;
+        // Program timing first, then enable L1SS on RP then EP while ASPM L1 is still disabled.
+        wr(hw, kWinDbi, rpL1ss + kL1ssCtl2, ctl2Val, "RP L1SS CTL2: T_POWER_ON");
+        wr(hw, kWinCfg, epL1ss + kL1ssCtl2, ctl2Val, "EP L1SS CTL2: T_POWER_ON");
+        wr(hw, kWinDbi, rpL1ss + kL1ssCtl1, ctl1Base | l1ssEn, "RP L1SS CTL1: enable");
+        wr(hw, kWinCfg, epL1ss + kL1ssCtl1, ctl1Base | l1ssEn, "EP L1SS CTL1: enable");
+        st.l1ssActive = true;
+        st.l12Active = (l1ssEn & (kL1ssCapAspmL12 | kL1ssCapPciPmL12)) != 0u;
+      }
+    }
+  }
+
+  // Enable CPM (CLKREQ#) on EP if advertised, then enable ASPM L1 (EP first, then RP per PCIe r6.0 5.4.1.2).
+  uint32_t epCtl = (st.epLinkCtlSaved & ~kExpLinkCtlAspmMask) | kExpLinkCtlAspmL1;
+  if (epLinkCap & kExpLinkCapCpm) {
+    epCtl |= kExpLinkCtlCpm;
+    st.cpmActive = true;
+  }
+  const uint32_t rpCtl = (st.rpLinkCtlSaved & ~kExpLinkCtlAspmMask) | kExpLinkCtlAspmL1;
+  wr(hw, kWinCfg, epExp + kExpLinkCtlSta, epCtl, "EP LinkCtl: ASPM L1 enable");
+  wr(hw, kWinDbi, rpExp + kExpLinkCtlSta, rpCtl, "RP LinkCtl: ASPM L1 enable");
+  st.active = true;
+  st.l1Active = true;
+  return true;
+}
+
+// Cleanly exit and restore ASPM L1 / L1SS / LTR in reverse order before L2 sleep, PME_Turn_Off, reset, or rejoin.
+// Idempotent: safe to call when ASPM was never enabled or when already restored.
+inline bool pcieAspmRestore(const Hw &hw, PcieAspmState &st)
+{
+  using namespace detail;
+  if (!st.active) return false;
+  if (!hwUsable(hw) || !pcieAccessible(hw)) {
+    st.active = false;
+    return false;
+  }
+  // Reverse order: RP LinkCtl first, then EP LinkCtl (disable ASPM L1 before touching L1SS).
+  // Guard all endpoint (kWinCfg) writes behind link-up so surprise link-down cannot abort/stall.
+  const bool linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0u;
+  if (st.rpExpCap) wr(hw, kWinDbi, st.rpExpCap + kExpLinkCtlSta, st.rpLinkCtlSaved, "RP LinkCtl: ASPM restore");
+  if (linkUp && st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpLinkCtlSta, st.epLinkCtlSaved, "EP LinkCtl: ASPM restore");
+  if (st.l1ssActive) {
+    if (st.rpL1ssCap) {
+      wr(hw, kWinDbi, st.rpL1ssCap + kL1ssCtl1, st.rpL1ssCtl1Saved, "RP L1SS CTL1: restore");
+      wr(hw, kWinDbi, st.rpL1ssCap + kL1ssCtl2, st.rpL1ssCtl2Saved, "RP L1SS CTL2: restore");
+    }
+    if (linkUp && st.epL1ssCap) {
+      wr(hw, kWinCfg, st.epL1ssCap + kL1ssCtl1, st.epL1ssCtl1Saved, "EP L1SS CTL1: restore");
+      wr(hw, kWinCfg, st.epL1ssCap + kL1ssCtl2, st.epL1ssCtl2Saved, "EP L1SS CTL2: restore");
+    }
+  }
+  if (st.ltrModified) {
+    if (st.rpExpCap) wr(hw, kWinDbi, st.rpExpCap + kExpDevCtl2, st.rpDevCtl2Saved, "RP DevCtl2: LTR restore");
+    if (linkUp && st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpDevCtl2, st.epDevCtl2Saved, "EP DevCtl2: LTR restore");
+  }
+  st.active = false;
+  st.l1Active = false;
+  st.l1ssActive = false;
+  st.l12Active = false;
+  st.cpmActive = false;
+  st.ltrModified = false;
+  st.restored = true;
+  return true;
+}
+
 struct PcieSuspend {
   PcieL2 l2;
   PcieSleepState down;
 };
 
 // Ordered PCIe0 suspend sequence (clean-room port of mechanism from erhai-full commit 46a19dd):
+//   0. pcieAspmRestore (if ASPM state is active, exit L1/L1.2 cleanly before PME_Turn_Off)
 //   1. pcieEnterL2 (ELBI+0x04 bit 4 PME_Turn_Off handshake on SM8635, cleared if timeout)
 //   2. safeOffOrdered (PERST# low, 1 ms hold, WLAN_EN low)
 //   3. endpointOff() (withdraw rail owner bit while shared rails stay safe for BT)
 //   4. pciePowerDown (PARF power-down -> pipe mux TCXO -> GCC votes cleared -> SN4 withdrawn -> GDSC collapse -> TCSR clkref)
 template <class EndpointOff>
 inline PcieSuspend pcieSuspend(const Hw &hw, PowerState &p, const Options &opt, EndpointOff endpointOff,
-                               bool allowPmeWrite = kPmeTurnOffVerifiedSm8635)
+                               bool allowPmeWrite = kPmeTurnOffVerifiedSm8635, PcieAspmState *aspm = nullptr)
 {
   PcieSuspend res;
+  if (aspm) pcieAspmRestore(hw, *aspm);
   res.l2 = pcieEnterL2(hw, allowPmeWrite);
   safeOffOrdered(hw, p, opt);
   endpointOff();

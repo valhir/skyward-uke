@@ -39,6 +39,7 @@
 #include <sys/sockio.h>   // SIOCGIFMEDIA
 #include <sys/sysctl.h>
 #include "WifiApple80211.h"
+#include "WifiScanPolicy.h"
 #include "PianoWifiUcTransport.h"
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
@@ -68,8 +69,10 @@ class PianoWifi80211 : public IO80211Controller {
   using State = pianowifi::a80211::State;
   using Seen = pianowifi::a80211::Seen;
   static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 900;   // the ifnet waited for up to 180 s
-  static constexpr unsigned kScanDoneMs = 2000;   // a scan answered from the list completes after a short scan's time (sheng:
+  static constexpr unsigned kScanDoneMs = 2000;   // fallback delay when answering from held scan list (sheng:
                                                   // answered at once, the daemon asks again straight away)
+  static constexpr unsigned kScanPollMs = 50;     // poll interval while waiting for an on-demand firmware scan
+  static constexpr unsigned kScanOnDemandMaxMs = 4000;
   static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
@@ -113,6 +116,9 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fScanRecords = 0; // records served since the serial's scan; printed at its list end
   uint32_t fScanDonePending = 0; // one completion is required for every accepted scan request
   bool fScanDoneArmed = false;   // guarded by fLock; the delayed callback drains fScanDonePending
+  uint32_t fOnDemandScanSeq = 0; // non-zero while waiting for piano_wifi_request_scan() completion
+  uint64_t fOnDemandDeadlineMs = 0;
+  bool fOnDemandScanActive = false;
   unsigned long fOtherSeen[16] = {};
   unsigned fOtherCount = 0;
 
@@ -137,7 +143,7 @@ class PianoWifi80211 : public IO80211Controller {
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
   void waitAssociationOutcome();
-  void scanStarted();
+  void scanStarted(uint32_t onDemandSeq = 0);
   void noteOtherIoctl(unsigned long cmd);
   void report(const char *why);
   void syncAssociation(bool emit = true, bool powerSetAccepted = false);
@@ -799,7 +805,16 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
                   proc_selfpid(), unsigned(records), a.error);
     }
   }
-  if (a.effects & kDoScanStarted) scanStarted();
+  uint32_t onDemandSeq = 0;
+  if (a.effects & kDoScanStarted) {
+    // Trigger real on-demand firmware scanning instead of returning the 120 s stale cache + fixed 2 s delay,
+    // except for explicit cached-result scans (kScanTypeCached). Falls back gracefully if radio is busy/down.
+    if (scanType != kScanTypeCached) {
+      uint32_t seq = 0;
+      if (piano_wifi_request_scan(directed, scanType, &seq) == 0 && seq != 0) onDemandSeq = seq;
+    }
+    scanStarted(onDemandSeq);
+  }
   return a.error ? a.error : EJUSTRETURN;   // EJUSTRETURN: answered, nothing after this filter runs (ifnet_ioctl makes it 0)
 }
 
@@ -989,19 +1004,29 @@ void PianoWifi80211::waitAssociationOutcome()
   IOLockUnlock(fLock);
 }
 
-// One completion per accepted scan: an earlier one still waiting is posted at once (thread_call_cancel is true only for a call
-// that had not started; one that runs posts its own), this one's after kScanDoneMs.
-void PianoWifi80211::scanStarted()
+// One completion per accepted scan. When onDemandSeq != 0, polls quickly (kScanPollMs) for the real
+// firmware scan completion (bounded by kScanOnDemandMaxMs), refreshes piano-wifi-scan immediately on
+// completion, and posts scan-cache-updated + scan-done without waiting the legacy fixed 2 s delay.
+void PianoWifi80211::scanStarted(uint32_t onDemandSeq)
 {
   bool schedule = false;
+  unsigned delayMs = onDemandSeq ? kScanPollMs : kScanDoneMs;
+  uint64_t nowMs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowMs);
+  nowMs /= 1000000ull;
   IOLockLock(fLock);
   ++fScanDonePending;
+  if (onDemandSeq) {
+    fOnDemandScanSeq = onDemandSeq;
+    fOnDemandDeadlineMs = nowMs + kScanOnDemandMaxMs;
+    fOnDemandScanActive = true;
+  }
   if (!fScanDoneArmed) {
     fScanDoneArmed = true;
     schedule = true;
   }
   IOLockUnlock(fLock);
-  if (schedule) arm(fScanDoneCall, kScanDoneMs);
+  if (schedule) arm(fScanDoneCall, delayMs);
 }
 
 void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
@@ -1009,8 +1034,24 @@ void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
   auto *self = static_cast<PianoWifi80211 *>(p);
   Tick tick(self);
   if (!tick.run) return;
+  uint64_t nowMs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowMs);
+  nowMs /= 1000000ull;
   uint32_t pending = 0;
   IOLockLock(self->fLock);
+  if (self->fOnDemandScanActive && self->fOnDemandScanSeq) {
+    const uint32_t doneSeq = piano_wifi_scan_done_seq();
+    const bool completed = doneSeq != 0 && int32_t(doneSeq - self->fOnDemandScanSeq) >= 0;
+    const bool timedOut = nowMs >= self->fOnDemandDeadlineMs;
+    if (!completed && !timedOut) {
+      IOLockUnlock(self->fLock);
+      self->arm(self->fScanDoneCall, kScanPollMs);
+      return;
+    }
+    self->fOnDemandScanActive = false;
+    self->fOnDemandScanSeq = 0;
+    self->refreshScanLocked();
+  }
   const bool power = self->fState->power;
   pending = self->fScanDonePending;
   self->fScanDonePending = 0;
@@ -1794,7 +1835,8 @@ void PianoWifi80211::setShengMode(uint32_t mode, const char *why)
   }
   note80211("%s: sheng mode %#x (was %#x, %s): 0x1 the 802.11 medium selected, 0x2 SSID/BSSID events beside link ones, 0x4 card "
             "caps bit 46, 0x8 kernel-buffer copies for user-client requests, 0x10 NativeSandboxGrantProcess, 0x20 SIOCGIFMEDIA "
-            "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state; every request kind is "
+            "in the filter, 0x40 interface identity, 0x80 interface user client, 0x100 association state, 0x200 interface name "
+            "(BSD/IOKit preassignment, piano-wifi-sheng=1023); every request kind is "
             "logged again from here",
             fIfName, unsigned(masked), unsigned(was), why);
 }
