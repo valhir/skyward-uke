@@ -524,9 +524,10 @@ struct Model {
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams, psParams, pdevParams;
   struct Scan {
     bool passive = true;
+    uint32_t scanId = 0, dwellActiveMs = 0, maxScanTimeMs = 0;
     uint32_t channels = 0, ssids = 0, ieLength = 0;
     std::vector<uint32_t> freqs;
-    std::vector<uint8_t> ssid, ies;
+    std::vector<uint8_t> ssid, bssid, ies;
   };
   std::vector<Scan> scanLog;
   bool hiddenAnswers = false;
@@ -822,9 +823,14 @@ struct Model {
     case kWmiCmdStartScan: {
       ++scans;
       const uint8_t *c = wmiFind(tlvs, left, kWmiTagStartScanCmd, &size);
-      CHECK(c && wmiGet(c, 0) == kAssocScanId + scans - 1);
+      const uint32_t sid = c ? wmiGet(c, 0) : 0;
+      const bool isFastProbe = sid == kFastRejoinScanId;
+      CHECK(c && (isFastProbe || sid == kAssocScanId + scans - 1 - (scanLog.size() && scanLog[0].scanId == kFastRejoinScanId ? 1u : 0u)));
       if (!c) return;
       Scan sc;
+      sc.scanId = sid;
+      sc.dwellActiveMs = wmiGet(c, 5);
+      sc.maxScanTimeMs = wmiGet(c, 12);
       sc.passive = (wmiGet(c, 14) & kWmiScanFlagPassive) != 0;
       sc.channels = wmiGet(c, 16);
       sc.ssids = wmiGet(c, 18);
@@ -835,6 +841,15 @@ struct Model {
       const uint8_t *names = wmiFind(tlvs, left, kWmiTagArrayFixedStruct, &size);   // the first fixed array: the names
       CHECK(names && size == sc.ssids * (4 + kSsidMax));
       if (names && sc.ssids) sc.ssid.assign(names + 4, names + 4 + wmiGet(names, 0));
+      // second fixed array: the BSSID entry (6 bytes + 2 padding)
+      if (names) {
+        const size_t skip = size_t(names - tlvs) + ((size + 3) & ~size_t(3));
+        if (skip < left) {
+          uint32_t bsz = 0;
+          const uint8_t *bssidTlv = wmiFind(tlvs + skip, left - skip, kWmiTagArrayFixedStruct, &bsz);
+          if (bssidTlv && bsz >= 6) sc.bssid.assign(bssidTlv, bssidTlv + 6);
+        }
+      }
       // the elements: the first array of bytes (ie_data; trailing MLO/empty byte array comes later)
       const uint8_t *ie = wmiFind(tlvs, left, kWmiTagArrayByte, &size);
       CHECK(!sc.ieLength || (ie && size >= sc.ieLength));
@@ -1839,8 +1854,130 @@ static void testJoinWpa3Sae()
   }
 }
 
+static void testFastRejoin()
+{
+  // 1. Cache save/clear/validation basics (no zero/broadcast/multicast BSSID, zero-wipe on clear).
+  FastRejoinCache c;
+  const uint8_t zeroBssid[6] = {};
+  const uint8_t bcastBssid[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+  const uint8_t mcastBssid[6] = {0x01, 0x00, 0x5e, 0x00, 0x00, 0x01};
+  CHECK(!fastRejoinCacheSave(c, kName, sizeof kName, zeroBssid, 5200, PianoWifiSecWpa2Psk));
+  CHECK(!fastRejoinCacheSave(c, kName, sizeof kName, bcastBssid, 5200, PianoWifiSecWpa2Psk));
+  CHECK(!fastRejoinCacheSave(c, kName, sizeof kName, mcastBssid, 5200, PianoWifiSecWpa2Psk));
+  CHECK(!fastRejoinCacheSave(c, kName, 0, kAp5, 5200, PianoWifiSecWpa2Psk));
+  CHECK(!fastRejoinCacheSave(c, kName, sizeof kName, kAp5, 1000, PianoWifiSecWpa2Psk));
+  CHECK(!fastRejoinCacheSave(c, kName, sizeof kName, kAp5, 5200, 3));
+  CHECK(fastRejoinCacheSave(c, kName, sizeof kName, kAp5, 5200, PianoWifiSecWpa2Psk) && c.valid);
+  CHECK(fastRejoinCacheMatchesProfile(c, kName, sizeof kName, PianoWifiSecWpa2Psk, nullptr, false));
+  CHECK(fastRejoinCacheMatchesProfile(c, kName, sizeof kName, PianoWifiSecWpa2Psk, kAp5, true));
+  CHECK(!fastRejoinCacheMatchesProfile(c, kName, sizeof kName, PianoWifiSecWpa2Psk, kAp24, true));
+  CHECK(!fastRejoinCacheMatchesProfile(c, kName, sizeof kName, PianoWifiSecOpen, nullptr, false));
+  fastRejoinCacheClear(c);
+  CHECK(!c.valid && c.ssidLength == 0 && c.channelMhz == 0 && c.security == 0);
+  for (unsigned i = 0; i < kSsidMax; ++i) CHECK(c.ssid[i] == 0);
+  for (unsigned i = 0; i < 6; ++i) CHECK(c.bssid[i] == 0);
+
+  // 2. Directed single-channel fast rejoin HIT (<1s path, single channel, target SSID+BSSID in WMI, no full-band scan).
+  {
+    Model m;
+    m.chanList.count = 0;
+    m.hiddenAnswers = true;
+    m.hiddenFreq = 5200;
+    m.deauthAfterUpMs = 100;
+    scanRoundBegin(m.list);
+    StaOptions o = fastOptions();
+    o.scanFirst = true;
+    CHECK(fastRejoinCacheSave(o.fastRejoin, kName, sizeof kName, kAp5, 5200, PianoWifiSecWpa2Psk));
+    o.fastRejoinMinRound = m.list.round;
+    const uint64_t t0 = m.now;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+    CHECK(m.sta.fastRejoinAttempted && m.sta.fastRejoinHit && !m.sta.fastRejoinFallback);
+    CHECK(m.scans == 1 && m.scanLog.size() == 1);
+    const auto &sc = m.scanLog[0];
+    CHECK(sc.scanId == kFastRejoinScanId && !sc.passive);
+    CHECK(sc.channels == 1 && sc.freqs.size() == 1 && sc.freqs[0] == 5200u);
+    CHECK(sc.dwellActiveMs == kFastRejoinProbeMs && sc.maxScanTimeMs == kFastRejoinProbeMs);
+    CHECK(sc.ssid == std::vector<uint8_t>(kName, kName + sizeof kName));
+    CHECK(sc.bssid == std::vector<uint8_t>(kAp5, kAp5 + 6));
+    CHECK(m.now - t0 < 1000);   // fast rejoin path finishes well under 1 s
+  }
+
+  // 3. Directed single-channel fast rejoin MISS -> automatic fallback to full-band scan & cache wiped.
+  {
+    Model m;
+    m.networks();
+    m.hiddenAnswers = false;
+    m.deauthAfterUpMs = 100;
+    // Pre-existing stale entry from round 0 MUST NOT fool round 1's directed probe!
+    scanRoundBegin(m.list);
+    StaOptions o = fastOptions();
+    o.scanFirst = true;
+    CHECK(fastRejoinCacheSave(o.fastRejoin, kName, sizeof kName, kAp5, 5200, PianoWifiSecWpa2Psk));
+    o.fastRejoinMinRound = m.list.round;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+    CHECK(m.sta.fastRejoinAttempted && !m.sta.fastRejoinHit && m.sta.fastRejoinFallback);
+    CHECK(!m.sta.options.fastRejoin.valid);   // cache cleared after miss
+    CHECK(m.scans == 2 && m.scanLog.size() == 2);
+    CHECK(m.scanLog[0].scanId == kFastRejoinScanId && m.scanLog[0].channels == 1);
+    CHECK(m.scanLog[1].scanId == kAssocScanId && m.scanLog[1].channels > 1);
+    CHECK(m.scanLog[1].bssid == std::vector<uint8_t>(6, 0xff));   // full scan uses broadcast BSSID
+  }
+
+  // 4. Directed probe timeout (no completion event from firmware) falls back to full-band scan after ~150 ms.
+  {
+    Model m;
+    m.networks();
+    m.answerScan = false;
+    m.deauthAfterUpMs = 100;
+    scanRoundBegin(m.list);
+    StaOptions o = fastOptions();
+    o.scanFirst = true;
+    o.scanWaitMs = 100;
+    CHECK(fastRejoinCacheSave(o.fastRejoin, kName, sizeof kName, kAp5, 5200, PianoWifiSecWpa2Psk));
+    o.fastRejoinMinRound = m.list.round;
+    const uint64_t t0 = m.now;
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+    CHECK(m.sta.fastRejoinAttempted && !m.sta.fastRejoinHit && m.sta.fastRejoinFallback);
+    CHECK(m.scans == 2 && m.now - t0 >= kFastRejoinProbeMs);
+  }
+
+  // 5. Passive-only regulatory channel refuses directed probe and goes straight to full scan.
+  {
+    Model m;
+    m.networks();
+    m.chanList.count = 1;
+    m.chanList.entry[0] = {5260u, kWmiChanInfoPassive};
+    m.deauthAfterUpMs = 100;
+    StaOptions o = fastOptions();
+    o.scanFirst = true;
+    CHECK(fastRejoinCacheSave(o.fastRejoin, kName, sizeof kName, kAp5, 5260, PianoWifiSecWpa2Psk));
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+    CHECK(!m.sta.fastRejoinAttempted && m.scans == 1 && m.scanLog[0].scanId == kAssocScanId);
+  }
+
+  // 6. Explicit disconnect/forget clears cache -> next rejoin does full-band scan directly.
+  {
+    Model m;
+    m.networks();
+    m.deauthAfterUpMs = 100;
+    StaOptions o = fastOptions();
+    o.scanFirst = true;
+    CHECK(fastRejoinCacheSave(o.fastRejoin, kName, sizeof kName, kAp5, 5200, PianoWifiSecWpa2Psk));
+    fastRejoinCacheClear(o.fastRejoin);   // explicit disconnect / forget
+    m.begin(o);
+    CHECK(m.run() == kStaDone && m.sta.assocAnswered);
+    CHECK(!m.sta.fastRejoinAttempted && m.scans == 1 && m.scanLog[0].scanId == kAssocScanId);
+    CHECK(m.scanLog[0].channels > 1);
+  }
+}
+
 int main()
 {
+  testFastRejoin();
   testBlockedTeardown();
   testStartResponseWindow();
   testTargetSync();

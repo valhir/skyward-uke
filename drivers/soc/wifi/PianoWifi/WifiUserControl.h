@@ -219,4 +219,33 @@ inline ParkAckPlan planParkAckWait(bool conditionMet, uint64_t nowMs, uint64_t d
   if (nowMs >= deadlineMs) return {ParkAckMode::TimedOut, 0};
   return {ParkAckMode::WaitTimed, deadlineMs - nowMs};
 }
+
+enum class ParkAckStop : uint8_t {
+  None = 0,
+  Confirmed,
+  WokeEarly,
+  RadioStopped,
+  LadderInactive,
+  TimedOut,
+};
+
+struct ParkAckOutcome {
+  ParkAckMode mode = ParkAckMode::Done;
+  ParkAckStop stop = ParkAckStop::None;
+  uint64_t waitMs = 0;
+};
+
+// Unified, race-safe decision table for parkRadio() and PIANO_WIFI_USER_OFF ack waits
+// (shared by both event-driven park-event=1 and legacy IOSleep(10) modes): always exits
+// immediately on confirmation, unified wokeEarly, gRadioStopped, or !gLadderActive.
+inline ParkAckOutcome planParkAckRace(bool confirmed, bool wokeEarly, bool radioStopped,
+                                      bool ladderActive, uint64_t nowMs, uint64_t deadlineMs)
+{
+  if (confirmed) return {ParkAckMode::Done, ParkAckStop::Confirmed, 0};
+  if (wokeEarly) return {ParkAckMode::Done, ParkAckStop::WokeEarly, 0};
+  if (radioStopped) return {ParkAckMode::Done, ParkAckStop::RadioStopped, 0};
+  if (!ladderActive) return {ParkAckMode::Done, ParkAckStop::LadderInactive, 0};
+  if (nowMs >= deadlineMs) return {ParkAckMode::TimedOut, ParkAckStop::TimedOut, 0};
+  return {ParkAckMode::WaitTimed, ParkAckStop::None, deadlineMs - nowMs};
+}
 }

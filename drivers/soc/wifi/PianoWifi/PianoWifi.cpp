@@ -1627,9 +1627,14 @@ void cleanToPoc(const void *start, size_t length)
   dsb();
 }
 
+extern IOBufferMemoryDescriptor *gIovaTable;
+bool gSmmuCttw;
+
 bool useCoherentDma()
 {
-  return coherentDmaActive(gArgs.coherent != 0, gArgs.iova != 0);
+  return coherentDmaActive(gArgs.coherent != 0, gArgs.iova != 0,
+                           __atomic_load_n(&gSmmuCttw, __ATOMIC_ACQUIRE),
+                           __atomic_load_n(&gIovaTable, __ATOMIC_ACQUIRE) != nullptr);
 }
 
 void syncDmaForDevice(const void *start, size_t length)
@@ -1809,7 +1814,10 @@ bool iovaWindow()
            kIovaMsiDoorbellBase, (unsigned long long)kGicdSetSpiNsrPage);
     }
   }
-  syncDmaForDevice(words, size_t(tableBytes));
+  const uint32_t idr0Pre = smmuRead(iova::kIdr0);
+  const bool skipTableClean = coherentPageTableSkip(gArgs.coherent != 0, gArgs.iova != 0, idr0Pre);
+  if (shouldCleanForDma(skipTableClean)) cleanToPoc(words, size_t(tableBytes));
+  else dsb();
   auto dropTable = [&]() {
     table->complete();
     table->release();
@@ -1832,10 +1840,12 @@ bool iovaWindow()
     } else {
       gIovaPlan = iova::plan(kStreamEndpoint, kSmmuBytes, [](uint32_t off) { return smmuRead(off); });
       if (!gIovaPlan.error) {
+        if (skipTableClean && !gIovaPlan.cttw) cleanToPoc(words, size_t(tableBytes));   // fail closed if CTTW cleared
+        const bool verifyMair0 = (gArgs.coherent != 0 && gArgs.iova != 0 && gIovaPlan.cttw);
         const uint64_t deadline = nowMs() + 100;
         failure = iova::apply(gIovaPlan, kStreamEndpoint, tablePa, [](uint32_t off) { return smmuRead(off); },
                               [](uint32_t off, uint32_t v) { wr32(gSmmuVa + off, v); dsb(); },
-                              [deadline] { return nowMs() >= deadline; }, tableBytes, useCoherentDma());
+                              [deadline] { return nowMs() >= deadline; }, tableBytes, verifyMair0);
         const uint32_t cb = gIovaPlan.cb;
         rbSctlr = smmuRead(cb + iova::kCbSctlr);
         rbCba2r = smmuRead(iova::cba2rOffset(gIovaPlan.bank));
@@ -1876,9 +1886,11 @@ bool iovaWindow()
     dropTable();
     return false;
   }
-  gIovaTable = table;
-  note("iova: stream %#x translates through bank %u (smr %08x s2cr %08x sctlr %08x tcr %08x tcr2 %08x mair0 %08x cbar %08x cba2r %08x)",
-       kStreamEndpoint, gIovaPlan.bank, rbSmr, rbS2cr, rbSctlr, rbTcr, rbTcr2, rbMair0, rbCbar, rbCba2r);
+  __atomic_store_n(&gSmmuCttw, gIovaPlan.cttw, __ATOMIC_RELEASE);
+  __atomic_store_n(&gIovaTable, table, __ATOMIC_RELEASE);
+  note("iova: stream %#x translates through bank %u (smr %08x s2cr %08x sctlr %08x tcr %08x tcr2 %08x mair0 %08x cbar %08x cba2r %08x cttw=%u coherent=%u)",
+       kStreamEndpoint, gIovaPlan.bank, rbSmr, rbS2cr, rbSctlr, rbTcr, rbTcr2, rbMair0, rbCbar, rbCba2r,
+       unsigned(gIovaPlan.cttw), unsigned(useCoherentDma()));
   return true;
 }
 
@@ -5459,6 +5471,7 @@ void stopRadio(const char *why)
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
   parkSignal();
+  parkAckSignal();
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
   for (;;) {
     const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
@@ -5516,13 +5529,19 @@ void parkRadio()
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
   parkSignal();
   const uint64_t started = nowMs(), deadline = started + 3500;
+  ParkAckStop stop = ParkAckStop::None;
   for (;;) {
     const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
     const bool parkedOk = __atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep;
-    const bool wokeEarly = gArgs.parkEvent && (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= sleep);
-    const ParkAckPlan plan = planParkAckWait(parkedOk || wokeEarly, nowMs(), deadline);
-    if (plan.mode != ParkAckMode::WaitTimed) break;
-    if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, plan.waitMs);
+    const bool wokeEarly = __atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= sleep;
+    const bool radioStopped = __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) != 0;
+    const bool ladderActive = __atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) != 0;
+    const ParkAckOutcome outcome = planParkAckRace(parkedOk, wokeEarly, radioStopped, ladderActive, nowMs(), deadline);
+    if (outcome.mode != ParkAckMode::WaitTimed) {
+      stop = outcome.stop;
+      break;
+    }
+    if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, outcome.waitMs);
     else IOSleep(10);
   }
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
@@ -5533,6 +5552,10 @@ void parkRadio()
   // the wake of this sleep has come already (its pass may be running): nothing of the hardware is touched from here
   if (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= sleep) {
     IOLog("PianoWifi: power: system sleep %u has woken before the ladder parked: nothing done here\n", sleep);
+    return;
+  }
+  if (stop == ParkAckStop::RadioStopped || stop == ParkAckStop::LadderInactive) {
+    IOLog("PianoWifi: power: radio stopped or ladder inactive before parking for sleep %u: nothing done here\n", sleep);
     return;
   }
   // review of today's merges, #3 (F4's rule for stopRadio, here too): the ladder's thread still owns the hardware, and powering
@@ -5553,6 +5576,7 @@ bool gProfileSet;
 piano_wifi_profile_stamp gProfileStamp;   // the file's at the last read (profileFileCheck)
 bool gProfileStampValid, gProfileFromFile, gProfileFromMenu, gProfileReadOnce;
 WifiJoinRequest gJoinRequest;  // under gProfileLock
+FastRejoinCache gFastRejoinCache;  // under gProfileLock
 uint32_t gRestarts;            // written by the ladder, sampled atomically for the join receipt
 
 WifiJoinRequest joinRequest()
@@ -5564,11 +5588,41 @@ WifiJoinRequest joinRequest()
   return request;
 }
 
+void fastRejoinClear()
+{
+  if (!gProfileLock) {
+    fastRejoinCacheClear(gFastRejoinCache);
+    return;
+  }
+  IOLockLock(gProfileLock);
+  fastRejoinCacheClear(gFastRejoinCache);
+  IOLockUnlock(gProfileLock);
+}
+
+void fastRejoinSave(const uint8_t *ssid, uint8_t ssidLen, const uint8_t *bssid, uint32_t channelMhz, uint8_t security)
+{
+  if (!gProfileLock) return;
+  IOLockLock(gProfileLock);
+  fastRejoinCacheSave(gFastRejoinCache, ssid, ssidLen, bssid, channelMhz, security);
+  IOLockUnlock(gProfileLock);
+}
+
+FastRejoinCache fastRejoinSnapshot()
+{
+  FastRejoinCache copy;
+  if (!gProfileLock) return copy;
+  IOLockLock(gProfileLock);
+  copy = gFastRejoinCache;
+  IOLockUnlock(gProfileLock);
+  return copy;
+}
+
 void profileClear()
 {
   if (!gProfileLock) return;
   IOLockLock(gProfileLock);
   piano_wifi_profile_wipe(&gProfile);
+  fastRejoinCacheClear(gFastRejoinCache);
   gProfileSet = false;
   gProfileFromMenu = false;
   if (gJoinRequest.nativeOwner) gJoinRequest.cancel();
@@ -5611,6 +5665,9 @@ int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     return EBUSY;
   }
   gProfile = incoming;
+  if (!fastRejoinCacheMatchesProfile(gFastRejoinCache, incoming.ssid, incoming.ssid_len, incoming.security,
+                                     incoming.bssid, (incoming.flags & PianoWifiProfileBssid) != 0))
+    fastRejoinCacheClear(gFastRejoinCache);
   gProfileSet = true;
   gProfileFromFile = false;
   gProfileFromMenu = false;   // the sysctl's profile is replaced by a file only when the file changes
@@ -5930,6 +5987,9 @@ extern "C" int piano_wifi_net_menu_join_profile(const struct piano_wifi_profile 
   IOLockLock(gProfileLock);
   if (!gUserControl.join()) { IOLockUnlock(gProfileLock); return EPWROFF; }
   gProfile = *incoming;
+  if (!fastRejoinCacheMatchesProfile(gFastRejoinCache, incoming->ssid, incoming->ssid_len, incoming->security,
+                                     incoming->bssid, (incoming->flags & PianoWifiProfileBssid) != 0))
+    fastRejoinCacheClear(gFastRejoinCache);
   gProfileSet = true;
   gProfileFromFile = false;
   gProfileFromMenu = true;
@@ -5952,6 +6012,7 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
   uint32_t w;
   if (operation == PIANO_WIFI_USER_LEAVE) {
     w = gUserControl.disconnect();
+    fastRejoinCacheClear(gFastRejoinCache);
     gJoinRequest.cancel();
   } else {
     const bool alreadyNative = gJoinRequest.nativeOwner;
@@ -5961,6 +6022,7 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
       return EBUSY;
     }
     w = gUserControl.read();
+    if (operation == PIANO_WIFI_USER_OFF) fastRejoinCacheClear(gFastRejoinCache);
     if (!alreadyNative || operation == PIANO_WIFI_USER_OFF) gJoinRequest.cancel();
   }
   IOLockUnlock(gProfileLock);
@@ -5973,13 +6035,23 @@ extern "C" int piano_wifi_user_control(uint32_t operation)
     const uint64_t deadline = nowMs() + 4000;
     for (;;) {
       const uint32_t ackEp = (gArgs.parkEvent && gParkLock) ? gParkAckGate.epoch() : 0;
-      const ParkAckPlan plan = planParkAckWait(gUserControl.radioOffConfirmed(w), nowMs(), deadline);
-      if (plan.mode == ParkAckMode::Done) break;
-      if (plan.mode == ParkAckMode::TimedOut) {
+      const bool confirmed = gUserControl.radioOffConfirmed(w);
+      const bool radioStopped = __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) != 0;
+      const bool ladderActive = __atomic_load_n(&gLadderActive, __ATOMIC_ACQUIRE) != 0;
+      const ParkAckOutcome outcome = planParkAckRace(confirmed, false, radioStopped, ladderActive, nowMs(), deadline);
+      if (outcome.mode == ParkAckMode::Done) {
+        if (outcome.stop == ParkAckStop::RadioStopped || outcome.stop == ParkAckStop::LadderInactive) {
+          note("PianoWifiPowerLifecycleV1 OFF aborted serial %u: radio stopped or ladder inactive",
+               WifiUserControl::serial(w));
+          return ENXIO;
+        }
+        break;
+      }
+      if (outcome.mode == ParkAckMode::TimedOut) {
         note("PianoWifiPowerLifecycleV1 OFF unconfirmed serial %u: returning ETIMEDOUT", WifiUserControl::serial(w));
         return ETIMEDOUT;
       }
-      if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, plan.waitMs);
+      if (gArgs.parkEvent && gParkLock) parkAckWait(ackEp, outcome.waitMs);
       else IOSleep(10);
     }
   }
@@ -6262,6 +6334,7 @@ __attribute__((noinline)) bool profileFileCheck(const char *when)
     IOLockLock(gProfileLock);
     if (gProfileSet && gProfileFromFile) {
       piano_wifi_profile_wipe(&gProfile);
+      fastRejoinCacheClear(gFastRejoinCache);
       gProfileSet = gProfileFromFile = false;
       ++gProfileGeneration;
       dropped = true;
@@ -6316,6 +6389,9 @@ __attribute__((noinline)) bool profileFileCheck(const char *when)
   }
   if (changed) {
     gProfile = fromFile;
+    if (!fastRejoinCacheMatchesProfile(gFastRejoinCache, fromFile.ssid, fromFile.ssid_len, fromFile.security,
+                                       fromFile.bssid, (fromFile.flags & PianoWifiProfileBssid) != 0))
+      fastRejoinCacheClear(gFastRejoinCache);
     gProfileSet = true;
     generation = ++gProfileGeneration;
   }
@@ -8297,6 +8373,8 @@ __attribute__((noinline)) void restartTurn(IOService *owner, uint64_t now, uint6
     e.opened = true;
     gLastNet = gSta.choice.net;   // the next fast restart joins it directly
     gLastNetValid = true;
+    fastRejoinSave(gSta.choice.net.ssidRaw, gSta.choice.net.ssidLength, gSta.choice.net.bssid,
+                   gSta.choice.net.freq, gSta.security);
     if (e.pass > 1) {
       // (10p said "came only 1890 ms after it began" of a profile that was there at once: levels 2 to 6 took that long; the
       // wait is counted from level 7's start)
@@ -8925,9 +9003,19 @@ int level7(IOService *owner)
   o.phy = __atomic_load_n(&gPhyWanted, __ATOMIC_ACQUIRE);
   o.kickoutEnds = gArgs.kickoutEnds != 0;
   o.scanFirst = gRejoinScanCause != 0 || gRejoinNeedRescan;
-  if (o.scanFirst)
-    note("level 7: PianoWifiRejoinScanV1 join %u: %s: one scan of our own before the choice", joins,
-         gRejoinScanCause ? staDisconnectName(gRejoinScanCause) : "prior join failed before association");
+  if (o.scanFirst) {
+    const FastRejoinCache cached = fastRejoinSnapshot();
+    if (cached.valid) {
+      scanRoundBegin(gLink.scan);
+      o.fastRejoin = cached;
+      o.fastRejoinMinRound = gLink.scan.round;
+      note("level 7: fast rejoin cache armed (channel %u MHz, ssid %u B, sec %u, probe %u ms)",
+           cached.channelMhz, unsigned(cached.ssidLength), unsigned(cached.security), kFastRejoinProbeMs);
+    }
+    note("level 7: PianoWifiRejoinScanV1 join %u: %s: %s", joins,
+         gRejoinScanCause ? staDisconnectName(gRejoinScanCause) : "prior join failed before association",
+         cached.valid ? "directed single-channel probe first, full-band fallback on miss" : "one scan of our own before the choice");
+  }
   staBeginOnce(o, env, nowMs());
   uint32_t probeFrames = gLink.mgmtFrames;
   bool txWaiting = false;
@@ -9193,6 +9281,12 @@ int level7(IOService *owner)
          "%u s for %u min)", joins, gSta.disconnect ? staDisconnectName(gSta.disconnect) : "no answer from the access point",
          gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS, kBgScanQuickMs / 60000);
   }
+  if (gSta.fastRejoinAttempted)
+    note("level 7: fast rejoin probe %s (fallback=%u)",
+         gSta.fastRejoinHit ? "HIT (skipped full-band scan)" : "MISS",
+         gSta.fastRejoinFallback ? 1u : 0u);
+  if (userStopped || gSta.fastRejoinFallback || gSta.error == kStaErrAuthRefused || gSta.error == kStaErrSecurity)
+    fastRejoinClear();
   if (gArgs.level >= 8) level8Follow(nowMs());
   if (userStopped) {
     if (gUserControl.radioStop()) stoppedOnRequest = true;
@@ -9297,6 +9391,7 @@ int level7(IOService *owner)
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.ssid[i] = 0;
   for (unsigned i = 0; i < kSsidMax; ++i) gSta.choice.net.ssidRaw[i] = 0;
   for (unsigned i = 0; i < sizeof gSta.choice.net.ssid; ++i) gSta.choice.net.ssid[i] = 0;
+  fastRejoinCacheClear(gSta.options.fastRejoin);
   gSta.ssidLength = 0;
   if (preTxAsserted && gArgs.rddm) dumpL6FailureState();
   linkTeardown();
@@ -10203,6 +10298,7 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
       continue;
     }
     if (stopReq) {
+      const uint32_t sleepNow = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
       if (!parked) {
         if (chipOn) {
           chipDown(power, opt);
@@ -10215,14 +10311,14 @@ bool PianoWifi::restartWait(uint32_t pass, PowerState &power, const Options &opt
         parked = true;
         note("restart: the radio is parked for system sleep %u: WLAN_EN low and PERST# asserted, the rails given back; the "
              "wake brings it up again",
-             gSleeps);
+             sleepNow);
         __atomic_store_n(&gParked, 1u, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&gParkedFor, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
-        parkAckSignal();
       }
       // still parked: a later sleep's number too (review R12: a second kOff without a wake waits for its own number)
-      __atomic_store_n(&gParkedFor, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
-      parkAckSignal();
+      if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleepNow) {
+        __atomic_store_n(&gParkedFor, sleepNow, __ATOMIC_SEQ_CST);
+        parkAckSignal();
+      }
       if (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST)) {
         __atomic_store_n(&gParked, 0u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&gStopRequested, 0u, __ATOMIC_SEQ_CST);
