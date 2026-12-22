@@ -70,6 +70,18 @@ static void testResolveSleep()
   assert(resolveSleep(0, "on; state 3, custom", 0u, 0u, &on, &mask) == SleepSource::kernel);
   assert(on && mask == kWakePowerKey);
 
+  // Truncated / empty "wake mask " and "wake mask 0x" at end of string (ASan OOB guard).
+  assert(resolveSleep(0, "on; wake mask ", 0u, 0u, &on, &mask) == SleepSource::kernel);
+  assert(on && mask == kWakePowerKey);
+  assert(resolveSleep(0, "on; wake mask 0x", 0u, 0x3u, &on, &mask) == SleepSource::kernel);
+  assert(on && mask == 0x3u);
+  assert(resolveSleep(0, "on; wake mask wake mask 0x5", 0u, 0u, &on, &mask) == SleepSource::kernel);
+  assert(on && mask == 0x5u);
+  assert(resolveSleep(0, "on; wake mask 0xfffffffff wake mask 0x7", 0u, 0u, &on, &mask) == SleepSource::kernel);
+  assert(on && mask == 0x7u);
+  assert(resolveSleep(0, "on; wake mask 0xfffffffff", 0u, 0u, &on, &mask) == SleepSource::kernel);
+  assert(on && mask == kWakePowerKey);
+
   // Malformed "wake mask ," before a valid "wake mask 0x5".
   assert(resolveSleep(0, "on; wake mask , wake mask 0x5;", 0u, 0u, &on, &mask) == SleepSource::kernel);
   assert(on && mask == 0x5u);
@@ -92,7 +104,7 @@ static void testResolveSleep()
   assert(resolveSleep(99, "", 1u, 0x15u, &on, &mask) == SleepSource::unreadable);
   assert(!on && mask == 0u);
 
-  // Deferred/lazy reload: absent/unreadable -> retry; later kernel "on;" -> stop retrying.
+  // Deferred/lazy reload: absent/unreadable -> retry; once kernel answers ("on;" or "off;"), stop retrying.
   SleepSource src = resolveSleep(kErrNoEnt, "", 1u, kWakePowerKey, &on, &mask);
   assert(src == SleepSource::absent && !on && mask == 0u);
   assert(shouldRetrySleepQuery(src, on, 1u));
@@ -106,10 +118,9 @@ static void testResolveSleep()
   assert(src == SleepSource::kernel && on && mask == kWakePowerKey);
   assert(!shouldRetrySleepQuery(src, on, 1u));
 
-  // If kernel reports off while boot-arg sleep==1, still allow lazy retry; when sleep==0, stop retrying.
   src = resolveSleep(0, "off; state 0", 1u, kWakePowerKey, &on, &mask);
   assert(src == SleepSource::kernel && !on && mask == 0u);
-  assert(shouldRetrySleepQuery(src, on, 1u));
+  assert(!shouldRetrySleepQuery(src, on, 1u));
   assert(!shouldRetrySleepQuery(src, on, 0u));
 }
 

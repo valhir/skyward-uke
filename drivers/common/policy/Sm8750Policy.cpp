@@ -252,6 +252,7 @@ class Sm8750Policy : public IOService {
   uint32_t fWakeMask = 0u;
   SleepSource fSleepSource = SleepSource::absent;
   int fSleepErr = ENOENT;
+  bool fSm8750SleepAbsent = false;
   Screen fLastScreen = Screen::unknown;
   Power fLastPower = Power::unknown;
   uint32_t fBlanked = 0u;
@@ -273,29 +274,18 @@ Sm8750Policy *gInstance = nullptr;
 
 int Sm8750Policy::sysctlStatus(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-  Sm8750Policy *inst = nullptr;
+  char buf[sizeof(gStatus)];
+  // Never call kernel_sysctlbyname() synchronously inside a sysctl handler
+  // (avoids sysctl_geometry_lock re-entrancy/deadlock); kick the async refresh
+  // worker instead when a lazy retry is still needed.
   IOLockLock(gStatusLock);
-  if (gInstance && __atomic_load_n(&gInstance->fStopped, __ATOMIC_ACQUIRE) == 0u) {
-    inst = gInstance;
-    inst->retain();
+  strlcpy(buf, gStatus, sizeof(buf));
+  if (gInstance && __atomic_load_n(&gInstance->fStopped, __ATOMIC_ACQUIRE) == 0u &&
+      gInstance->fRefreshCall &&
+      shouldRetrySleepQuery(gInstance->fSleepSource, gInstance->fSleepOn, gArgs.sleep)) {
+    thread_call_enter(gInstance->fRefreshCall);
   }
   IOLockUnlock(gStatusLock);
-
-  char buf[sizeof(gStatus)];
-  if (inst) {
-    if (inst->syncSleepFromKernel(false) && inst->fRefreshCall &&
-        __atomic_load_n(&inst->fStopped, __ATOMIC_ACQUIRE) == 0u) {
-      thread_call_enter(inst->fRefreshCall);
-    }
-    IOLockLock(gStatusLock);
-    strlcpy(buf, gStatus, sizeof(buf));
-    IOLockUnlock(gStatusLock);
-    inst->release();
-  } else {
-    IOLockLock(gStatusLock);
-    strlcpy(buf, gStatus, sizeof(buf));
-    IOLockUnlock(gStatusLock);
-  }
   return SYSCTL_OUT(req, buf, strlen(buf) + 1u);
 }
 
@@ -318,17 +308,19 @@ bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
 {
   IOLockLock(gStatusLock);
   const bool need = force || shouldRetrySleepQuery(fSleepSource, fSleepOn, gArgs.sleep);
-  const bool prevOn = fSleepOn;
-  const uint32_t prevMask = fWakeMask;
-  const SleepSource prevSrc = fSleepSource;
-  const int prevErr = fSleepErr;
+  const bool skipAlias = fSm8750SleepAbsent;
   IOLockUnlock(gStatusLock);
   if (!need) return false;
 
   char *sleep = nullptr;
   size_t cap = 0u;
   size_t len = 0u;
-  int err = readSleepSysctl("machdep.sm8750_sleep", &sleep, &cap, &len);
+  bool aliasAbsent = skipAlias;
+  int err = ENOENT;
+  if (!skipAlias) {
+    err = readSleepSysctl("machdep.sm8750_sleep", &sleep, &cap, &len);
+    if (err == ENOENT) aliasAbsent = true;
+  }
   if (err != 0) {
     err = readSleepSysctl("machdep.piano_sleep", &sleep, &cap, &len);
   }
@@ -339,11 +331,22 @@ bool Sm8750Policy::syncSleepFromKernel(bool force, size_t *outLen)
   if (outLen) *outLen = len;
 
   IOLockLock(gStatusLock);
+  if (aliasAbsent) fSm8750SleepAbsent = true;
+  const bool curOn = fSleepOn;
+  const uint32_t curMask = fWakeMask;
+  const SleepSource curSrc = fSleepSource;
+  const int curErr = fSleepErr;
+  // Never downgrade an already-live kernel result to absent/unreadable/bootArgs
+  // on a concurrent retry race or transient read failure.
+  if (!force && curSrc == SleepSource::kernel && newSrc != SleepSource::kernel) {
+    IOLockUnlock(gStatusLock);
+    return false;
+  }
   fSleepOn = newOn;
   fWakeMask = newMask;
   fSleepSource = newSrc;
   fSleepErr = err;
-  const bool changed = (newOn != prevOn) || (newMask != prevMask) || (newSrc != prevSrc) || (err != prevErr);
+  const bool changed = (newOn != curOn) || (newMask != curMask) || (newSrc != curSrc) || (err != curErr);
   if (!force && changed) {
     formatStatusLocked(fLastScreen, fLastPower, newOn, newMask,
                        __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE) != 0u,

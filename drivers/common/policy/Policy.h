@@ -254,10 +254,13 @@ inline void parseSleep(const char *s, bool *on, uint32_t *mask, bool *hasExplici
   while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') ++s;
   *on = s[0] == 'o' && s[1] == 'n' && s[2] == ';';
   static const char kKey[] = "wake mask ";
-  for (const char *p = s; *p; ++p) {
+  for (const char *p = s; *p; ) {
     unsigned i = 0u;
     while (kKey[i] && p[i] == kKey[i]) ++i;
-    if (kKey[i]) continue;
+    if (kKey[i]) {
+      ++p;
+      continue;
+    }
     p += i;
     if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
     uint32_t v = 0u;
@@ -270,15 +273,20 @@ inline void parseSleep(const char *s, bool *on, uint32_t *mask, bool *hasExplici
                     : (ch >= 'A' && ch <= 'F') ? (ch - 'A' + 10)
                                                : -1;
       if (d < 0) break;
-      if (v > UINT32_MAX / 16u) {
+      if (overflow || v > UINT32_MAX / 16u) {
         overflow = true;
-        break;
+        continue;
       }
       gotDigit = true;
       v = v * 16u + uint32_t(d);
     }
-    if (overflow || !gotDigit) continue;
-    if (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ')') continue;
+    if (overflow || !gotDigit) {
+      if (!*p) break;
+      continue;
+    }
+    if (*p && *p != ',' && *p != ';' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' && *p != ')') {
+      continue;
+    }
     *mask = v;
     if (hasExplicitMask) *hasExplicitMask = true;
     return;
@@ -309,13 +317,15 @@ inline SleepSource resolveSleep(int err, const char *s, uint32_t argSleep, uint3
   return SleepSource::bootArgs;
 }
 
-// Retry querying machdep.sm8750_sleep / machdep.piano_sleep lazily when the
-// previous read did not come from the kernel or when sleep is still reported
-// off despite non-zero sleep boot-arg.
+// Retry querying machdep.sm8750_sleep / machdep.piano_sleep lazily only while
+// the previous read failed with absent/unreadable. Once the kernel itself has
+// answered (including an explicit "off;"), stop retrying until forced so we do
+// not repeatedly re-read the sysctl on every refresh or status read.
 inline bool shouldRetrySleepQuery(SleepSource src, bool sleepOn, uint32_t argSleep)
 {
-  if (src == SleepSource::absent || src == SleepSource::unreadable) return true;
-  return !sleepOn && argSleep != 0u;
+  (void)sleepOn;
+  (void)argSleep;
+  return src == SleepSource::absent || src == SleepSource::unreadable;
 }
 
 inline const char *screenName(Screen s) { return s == Screen::on ? "on" : s == Screen::off ? "off" : "unknown"; }
