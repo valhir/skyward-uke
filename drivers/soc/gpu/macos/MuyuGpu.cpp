@@ -591,7 +591,7 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuSuspendStatsOid.oid_handler = [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
             if (req->newptr)
                 return EPERM;
-            char buf[160] = {};
+            char buf[512] = {};
             const int n = muyu_gpu_pm_stats_string(buf, sizeof buf);
             const size_t len = (n > 0 && static_cast<size_t>(n) < sizeof buf) ? static_cast<size_t>(n) + 1u : 1u;
             return SYSCTL_OUT(req, buf, len);

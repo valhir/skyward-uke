@@ -44,6 +44,12 @@ struct MockRig {
     uint32_t mmioWrites = 0;
     uint32_t pauses = 0;
     uint32_t unpauses = 0;
+    bool isPaused = false;
+    bool suspendFailed = false;
+    uint32_t failSets = 0;
+    uint32_t failClears = 0;
+    uint32_t pendingCount = 0;
+    HfiDiag diag{};
     uint32_t drains = 0;
     uint32_t timerStops = 0;
     uint32_t timerStarts = 0;
@@ -76,9 +82,23 @@ struct MockRig {
     static bool sPoisoned(void *c) { return static_cast<MockRig *>(c)->poisoned; }
     static void sPause(void *c, bool p) {
         auto *r = static_cast<MockRig *>(c);
+        r->isPaused = p;
         if (p) ++r->pauses;
         else ++r->unpauses;
         r->log.push_back(p ? "pause_submits" : "resume_submits");
+    }
+    static void sCaptureDiag(void *c, HfiDiag *out) {
+        auto *r = static_cast<MockRig *>(c);
+        if (out) *out = r->diag;
+    }
+    static void sSetFailed(void *c, bool failed) {
+        auto *r = static_cast<MockRig *>(c);
+        r->suspendFailed = failed;
+        if (failed) ++r->failSets;
+        else ++r->failClears;
+    }
+    static uint32_t sPending(void *c) {
+        return static_cast<MockRig *>(c)->pendingCount;
     }
     static int sDrain(void *c, uint32_t) {
         auto *r = static_cast<MockRig *>(c);
@@ -224,7 +244,8 @@ struct MockRig {
         return Ops{
             sNow, sReady, sPoisoned, sPause, sDrain, sStopTimers, sStartTimers,
             sSetIrq, sReleaseOob, sRestoreOob, sIsGxOn, sReadReg, sWriteReg, sBarrier,
-            sHfi, sRscc, sGbif, sGate, sRestore, sWake, sColdRestart
+            sHfi, sRscc, sGbif, sGate, sRestore, sWake, sColdRestart,
+            nullptr, nullptr, sCaptureDiag, sSetFailed, sPending
         };
     }
 };
@@ -376,15 +397,18 @@ static void testCxMiscFallbackBit31AndColdRestart() {
     assert(rig.cxMiscMask == kCxMiscIntGpuCcIrq);
     assert(m.stats().resumes == 1u);
 
-    // Now test both wake AND cold restart failing -> phase Failed, submits stay paused
+    // Now test both wake AND cold restart failing -> phase Failed, submits blocked via setSuspendFailed,
+    // while gSuspendPaused IS cleared because CX was already restored (no clientClose deadlock).
     rig.coldRestartRc = -1;
     assert(m.suspend(rig.ops(), &rig) == ErrorCode::Ok);
+    assert(rig.isPaused);
     const uint32_t unpausesBefore = rig.unpauses;
     assert(m.resume(rig.ops(), &rig, &cold) == ErrorCode::ColdRestartFailed);
     assert(m.phase() == Phase::Failed);
     assert(m.stats().cold_restarts == 2u);
     assert(m.stats().failures == 1u);
-    assert(rig.unpauses == unpausesBefore);  // submits stay paused on fatal failure
+    assert(rig.suspendFailed && rig.failSets == 1u);
+    assert(!rig.isPaused && !m.isPaused() && rig.unpauses == unpausesBefore + 1u);
     puts("PASS: CX_MISC bit31 fallback and slumber-wake -> cold-restart fallback");
 }
 
@@ -436,7 +460,9 @@ static void testHfiFailureRollback() {
         assert(rig.oobRestores == 1u && rig.gxChecks == 2u);
         assert(rig.unpauses == 1u);
     }
-    // Case 3: GX stays off during rollback -> MUST NOT touch WinGpu registers (SError risk), enters Failed, submits stay paused.
+    // Case 3: GX stays off during rollback -> MUST NOT touch WinGpu registers (SError risk), enters Failed,
+    // blocks new submits via setSuspendFailed, keeps timers stopped, and STILL clears gSuspendPaused
+    // because CX was NOT collapsed (prevents clientClose 30s WindowServer crash loop).
     {
         MockRig rig;
         rig.hfiRc = -2;
@@ -451,7 +477,8 @@ static void testHfiFailureRollback() {
         assert(rig.gxChecks == 2u);
         // GX was off for the entire suspend+rollback path: zero WinGpu MMIO writes (no SError risk)!
         assert(rig.gpuMmioWrites == 0u);
-        assert(rig.unpauses == 0u && rig.timerStarts == 0u);
+        assert(rig.timerStarts == 0u);
+        assert(rig.suspendFailed && !rig.isPaused && !m.isPaused() && rig.unpauses == 1u);
     }
     puts("PASS: HFI fail/refuse rollback restores OOB, cold-restarts when poisoned, and checks gxOn");
 }
@@ -577,7 +604,7 @@ static void testRcgParkAndGdscHelpers() {
 }
 
 static void testTelemetryFormatting() {
-    char buf[256] = {};
+    char buf[512] = {};
     int n = Machine::formatSuspendLine(buf, sizeof buf, ErrorCode::Ok, Phase::Active, Phase::Suspended,
                                        12u, "ok", true, 0x80000001u, true);
     assert(n > 0 && n < 220);
@@ -587,10 +614,82 @@ static void testTelemetryFormatting() {
     Stats s{};
     s.enabled = 1; s.state = 0; s.suspends = 5; s.resumes = 5; s.cold_restarts = 1;
     s.cx_collapsed = 4; s.cx_mask_saved = 0x80000000u; s.last_ms = 18;
+    s.hfi_st = 7; s.hfi_err = 0xdeadu; s.busy_reason = BusyPhaseFailed; s.fail_stage = FailHfi;
     n = Machine::formatStatsLine(buf, sizeof buf, s);
-    assert(n > 0 && n < 160);
+    assert(n > 0 && n < 400);
     assert(strstr(buf, "sus=5") && strstr(buf, "res=5") && strstr(buf, "cold=1"));
-    puts("PASS: telemetry lines fit < 220 B and stats line includes all counters");
+    assert(strstr(buf, "hst=7") && strstr(buf, "herr=0xdead") && strstr(buf, "br=3") && strstr(buf, "fs=4"));
+    puts("PASS: telemetry lines fit < 220 B and stats line includes all counters & HFI/Busy diag");
+}
+
+static void testPauseGuardAndBusyPhasePreservation() {
+    // Regression for Wave C Stage 3:
+    // 1. HfiFailed + coldRestart failure transitions to Phase::Failed, clears gSuspendPaused (CX is ON!),
+    //    and blocks new submits via setSuspendFailed(true).
+    // 2. Subsequent suspend() hits Busy: MUST preserve Phase::Failed (never corrupt back to Active!),
+    //    preserve last_ms, record busy_reason=BusyPhaseFailed & busy_detail=ColdRestartFailed, and
+    //    ensure gSuspendPaused remains cleared.
+    MockRig rig;
+    rig.hfiRc = -1;
+    rig.wakeRc = -1;
+    rig.coldRestartRc = -1;
+    rig.diag.hfi_st = 7;
+    rig.diag.hfi_err = 0x1234u;
+    rig.diag.hfi_q0_rw = 0x00040004u;
+    rig.diag.hfi_q1_rw = 0x00000004u;
+    rig.diag.gx_status = 0x3u;
+    rig.diag.oob_ifpc = 0x5u;
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    m.configure(cfg);
+
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::ColdRestartFailed);
+    assert(m.phase() == Phase::Failed);
+    assert(!rig.isPaused && !m.isPaused());
+    assert(rig.unpauses == 1u && rig.suspendFailed);
+    assert(m.stats().hfi_st == 7 && m.stats().hfi_err == 0x1234u);
+    assert(m.stats().hfi_q0_rw == 0x00040004u && m.stats().hfi_q1_rw == 0x00000004u);
+    assert(m.stats().gx_status == 0x3u && m.stats().oob_ifpc == 0x5u);
+    assert(m.stats().fail_stage == FailColdRestart && m.stats().pause_stuck == 0u);
+    const uint32_t firstMs = m.stats().last_ms;
+
+    // Second suspend attempt returns Busy while keeping Phase::Failed and cleared pause flag.
+    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Busy);
+    assert(m.phase() == Phase::Failed);
+    assert(m.stats().failures == 2u);
+    assert(m.stats().last_err == static_cast<int32_t>(ErrorCode::Busy));
+    assert(m.stats().busy_reason == BusyPhaseFailed);
+    assert(m.stats().busy_detail == static_cast<uint32_t>(ErrorCode::ColdRestartFailed));
+    assert(m.stats().last_ms == firstMs);
+    assert(!rig.isPaused && !m.isPaused() && rig.unpauses == 2u);
+
+    // Drain timeout records BusyDrainPending + pending count and releases pause.
+    MockRig rig2;
+    rig2.drainRc = -2;
+    rig2.pendingCount = 5u;
+    Machine m2;
+    m2.configure(cfg);
+    assert(m2.suspend(rig2.ops(), &rig2) == ErrorCode::DrainTimeout);
+    assert(!rig2.isPaused && !m2.isPaused());
+    assert(m2.stats().busy_reason == BusyDrainPending && m2.stats().busy_detail == 5u);
+    assert(m2.stats().fail_stage == FailDrain);
+
+    // Resume on Phase::Failed keeps Phase::Failed and releases pause when !cxPowerDown.
+    assert(m.resume(rig.ops(), &rig) == ErrorCode::Busy);
+    assert(m.phase() == Phase::Failed);
+    assert(!rig.isPaused && !m.isPaused());
+
+    // Resume where restoreCxAndClocks fails sets cxPowerDown=true and keeps pause set.
+    MockRig rig3;
+    rig3.cxWillCollapse = false;
+    rig3.restoreRc = -1;
+    Machine m3;
+    m3.configure(cfg);
+    assert(m3.suspend(rig3.ops(), &rig3) == ErrorCode::Ok);
+    assert(m3.resume(rig3.ops(), &rig3) == ErrorCode::CxPowerFailed);
+    assert(m3.phase() == Phase::Failed && m3.isCxPowerDown() && m3.isPaused() && rig3.isPaused);
+    puts("PASS: PauseGuard clears gSuspendPaused on HfiFailed/Phase::Failed/Busy/DrainTimeout and preserves Phase::Failed");
 }
 
 }  // namespace
@@ -793,6 +892,7 @@ int main() {
     testRestoreCxGdscClearsSwCollapseUnconditionally();
     testColdRestartPrereqsHandlesLatchedHfiBit0();
     testKeepaliveRefcountRace();
+    testPauseGuardAndBusyPhasePreservation();
     testTelemetryFormatting();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
