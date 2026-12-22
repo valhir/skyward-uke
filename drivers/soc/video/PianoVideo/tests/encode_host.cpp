@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for VideoEncode.h: sizing/layout, Annex-B -> AVCC/HVCC + avcC/hvcC,
 // QuickTime ImageDescription (=fds) round-trip with vtwire::imageDescription, and CMSampleBuffer (=sbf).
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "../VideoEncode.h"
 #include "../vt/PianoVideoVTWire.h"
@@ -14,22 +16,50 @@ static int failures = 0;
 
 static void testLayout()
 {
-  pianovideo::session::Layout l;
-  pianovideo::encode::Config cfg;
-  cfg.codec = pianovideo::encode::Codec::Avc;
+  namespace enc = pianovideo::encode;
+  namespace ses = pianovideo::session;
+  CHECK(uint32_t(enc::Codec::Avc) == 2u && uint32_t(enc::Codec::Hevc) == 4u);
+  CHECK(enc::kPortNone == 0u && enc::kPortBitstream == 1u && enc::kPortRaw == 2u);
+  CHECK(enc::kBufArp == 9u);
+
+  ses::Layout l;
+  enc::Config cfg;
+  cfg.codec = enc::Codec::Avc;
   cfg.width = 1920;
   cfg.height = 1080;
-  CHECK(pianovideo::encode::initEncLayout(l, cfg));
-  CHECK(l.find(pianovideo::session::Raw, 0) && l.find(pianovideo::session::Raw, 3));
-  CHECK(l.find(pianovideo::session::Bitstream, 0) && l.find(pianovideo::session::Bitstream, 3));
-  CHECK(l.find(pianovideo::session::Persist, 0)->capacity == pianovideo::encode::kEncArpBytes);
-  CHECK(l.find(pianovideo::session::Bin, 0) && l.find(pianovideo::session::Comv, 0) &&
-        l.find(pianovideo::session::NonComv, 0) && l.find(pianovideo::session::Line, 0) &&
-        l.find(pianovideo::session::Dpb, 3));
-  CHECK(l.arenaBytes <= pianovideo::session::kMaxArenaBytes);
+  CHECK(enc::initEncLayout(l, cfg));
+  for (unsigned i = 0; i < enc::kEncSlots; ++i) {
+    CHECK(l.find(ses::Raw, i) && l.find(ses::Raw, i)->port == enc::kPortRaw);
+    CHECK(l.find(ses::Bitstream, i) && l.find(ses::Bitstream, i)->port == enc::kPortBitstream);
+  }
+  CHECK(l.find(enc::kBufArp, 0) && l.find(enc::kBufArp, 0)->port == enc::kPortNone &&
+        l.find(enc::kBufArp, 0)->capacity == enc::kEncArpBytes);
+  CHECK(!l.find(ses::Persist, 0));
+  CHECK(l.find(ses::Bin, 0) && l.find(ses::Bin, 0)->port == enc::kPortBitstream &&
+        l.find(ses::Bin, 0)->capacity >= 10740224u);
+  CHECK(l.find(ses::Comv, 0) && l.find(ses::Comv, 0)->port == enc::kPortBitstream);
+  CHECK(l.find(ses::NonComv, 0) && l.find(ses::NonComv, 0)->port == enc::kPortBitstream);
+  CHECK(l.find(ses::Line, 0) && l.find(ses::Line, 0)->port == enc::kPortBitstream);
+  CHECK(l.find(ses::Dpb, 0) && l.find(ses::Dpb, 0)->port == enc::kPortBitstream &&
+        l.find(ses::Dpb, 0)->capacity >= 12636160u && !l.find(ses::Dpb, 1));
+  CHECK(l.arenaBytes <= ses::kMaxArenaBytes);
+
+  // 720p BIN sizing meets Iris VPU 3.0 2-pipe minimum.
+  cfg.width = 1280;
+  cfg.height = 720;
+  CHECK(enc::initEncLayout(l, cfg));
+  CHECK(l.find(ses::Bin, 0)->capacity >= 4782080u);
+
+  // 4K DCI BIN sizing meets Iris VPU 3.0 2-pipe minimum.
+  cfg.codec = enc::Codec::Hevc;
+  cfg.width = 4096;
+  cfg.height = 2160;
+  CHECK(enc::initEncLayout(l, cfg));
+  CHECK(l.find(ses::Bin, 0)->capacity >= 45698048u);
+  CHECK(l.arenaBytes <= ses::kMaxArenaBytes);
 
   cfg.width = 64; // below 128 minimum
-  CHECK(!pianovideo::encode::initEncLayout(l, cfg));
+  CHECK(!enc::initEncLayout(l, cfg));
 }
 
 static void testAvcAnnexBAndWire()
@@ -397,6 +427,337 @@ static void testVtInventoryAndEncWire()
   }
 }
 
+struct EncMockHw {
+  uint64_t timeUs = 0;
+  std::vector<std::string> logs;
+  uint64_t nowUs() const { return timeUs; }
+  void sleepMs(uint32_t ms) { timeUs += uint64_t(ms) * 1000ull; }
+  void barrier() {}
+  bool dmaCoherent() const { return true; }
+  void note(const char *fmt, ...)
+  {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    logs.emplace_back(buf);
+  }
+};
+
+struct EncMockOps {
+  uint32_t rd(uint64_t) { return 0; }
+};
+
+struct EncMockDma {
+  std::vector<uint8_t> storage;
+  uint8_t *arena = nullptr;
+};
+
+struct EncMockOwner {
+  EncMockHw hw;
+  EncMockOps ops;
+  EncMockDma dma;
+  std::vector<uint32_t> ucWords;
+  pianovideo::hfi::Mem mem;
+  pianovideo::hfi::Ids ids;
+  pianovideo::vsmmu::Plan plan;
+  pianovideo::session::Layout layout;
+  uint32_t tx[pianovideo::hfi::kBufferWords] = {};
+  uint32_t rx[pianovideo::hfi::kBufferWords] = {};
+
+  struct SentPkt {
+    uint32_t headerSid = 0, type = 0, flags = 0, payloadInfo = 0, port = 0;
+    std::vector<uint32_t> data;
+  };
+  std::vector<SentPkt> sent;
+  std::vector<uint32_t> stopPorts;
+  bool failStartBs = false;
+  uint32_t failStartPayload0 = 0xdeadbeefu;
+  unsigned bsQueuedBeforeStartAck = 0, bsQueuedAfterStartAck = 0;
+  bool gotStartRaw = false, gotStartBs = false;
+  bool sawSubscribe = false;
+  bool gotOpen = false;
+  uint32_t activeSid = 0;
+  uint32_t picTypePort = pianovideo::encode::kPortBitstream;
+
+  EncMockOwner() : ucWords(pianovideo::kUcBytes / 4u, 0u)
+  {
+    mem.uc = ucWords.data();
+    mem.iova = pianovideo::kIovaBase;
+    pianovideo::hfi::initQueues(mem);
+  }
+
+  void allocArena()
+  {
+    dma.storage.assign(layout.arenaBytes, 0u);
+    dma.arena = dma.storage.data();
+  }
+
+  void postMsg(uint32_t sid, uint32_t type, uint32_t flags, uint32_t port,
+               const uint32_t *payload = nullptr, uint32_t words = 0, uint32_t payloadInfo = 0)
+  {
+    uint32_t msg[pianovideo::hfi::kBufferWords] = {};
+    pianovideo::hfi::Ids fwIds;
+    pianovideo::hfi::begin(msg, sid, fwIds);
+    pianovideo::hfi::add(msg, type, flags, payloadInfo, payload, words, fwIds, port);
+    (void)pianovideo::hfi::write(mem, pianovideo::hfi::kMsgq, msg, msg[0], [] {});
+  }
+
+  void postBufReply(uint32_t sid, uint32_t port, uint32_t btype, uint32_t idx, uint32_t size,
+                    uint32_t dataSize, uint64_t tok, uint32_t bflags, uint32_t picType = 0)
+  {
+    uint32_t msg[pianovideo::hfi::kBufferWords] = {};
+    pianovideo::hfi::Ids fwIds;
+    pianovideo::hfi::begin(msg, sid, fwIds);
+    if (picType) pianovideo::hfi::add(msg, pianovideo::encode::kPropPictureType, 0u, 1u, &picType, 1u, fwIds, picTypePort);
+    uint32_t v[16] = {btype, idx, 0, 0, 0, size, 0, dataSize,
+                      uint32_t(tok), uint32_t(tok >> 32), bflags, 0, 0, 0, 0, 0};
+    pianovideo::hfi::add(msg, pianovideo::encode::CmdBuffers, 1u, 5u, v, 16u, fwIds, port);
+    (void)pianovideo::hfi::write(mem, pianovideo::hfi::kMsgq, msg, msg[0], [] {});
+  }
+
+  void drainDebug() {}
+
+  int send(uint32_t bytes, const char *)
+  {
+    namespace enc = pianovideo::encode;
+    namespace hfi = pianovideo::hfi;
+    CHECK(bytes >= 64u && tx[0] == bytes);
+    const uint32_t sid = tx[1];
+    const uint32_t *p = tx + 8;
+    SentPkt sp;
+    sp.headerSid = sid;
+    sp.type = p[1];
+    sp.flags = p[2];
+    sp.payloadInfo = p[3];
+    sp.port = p[4];
+    const uint32_t words = (p[0] > 32u) ? (p[0] - 32u) / 4u : 0u;
+    sp.data.assign(p + 8, p + 8 + words);
+    sent.push_back(sp);
+
+    // Advance CMDQ read pointer to simulate firmware consuming the command.
+    (void)hfi::write(mem, hfi::kCmdq, tx, bytes, [] {});
+    mem.st(hfi::qhdr(hfi::kCmdq) + hfi::kQRead, mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite));
+
+    if (sp.type == 0x0100000bu) sawSubscribe = true;
+    if (sp.type == enc::CmdOpen && !sp.data.empty()) {
+      gotOpen = true;
+      activeSid = sp.data[0];
+    } else if (sp.type == enc::CmdBuffers && sp.data.size() == 16u &&
+               sp.data[0] == pianovideo::session::Bitstream) {
+      if (gotStartRaw && gotStartBs) ++bsQueuedAfterStartAck;
+      else ++bsQueuedBeforeStartAck;
+    } else if (sp.type == enc::CmdStart) {
+      if (sp.port == enc::kPortRaw) {
+        gotStartRaw = true;
+        postMsg(activeSid, enc::CmdStart, pianovideo::kHfiFwSuccess, enc::kPortRaw);
+      } else if (sp.port == enc::kPortBitstream) {
+        if (failStartBs) {
+          postMsg(activeSid, enc::CmdStart, pianovideo::kHfiFwSessionError, enc::kPortBitstream,
+                  &failStartPayload0, 1u, 1u);
+        } else {
+          gotStartBs = true;
+          postMsg(activeSid, enc::CmdStart, pianovideo::kHfiFwSuccess, enc::kPortBitstream);
+        }
+      }
+    } else if (sp.type == enc::CmdDrain) {
+      postMsg(activeSid, enc::CmdDrain, pianovideo::kHfiFwSuccess, sp.port);
+      postMsg(activeSid, 0x06000006u, 0u, sp.port);
+    } else if (sp.type == enc::CmdStop) {
+      stopPorts.push_back(sp.port);
+      postMsg(activeSid, enc::CmdStop, pianovideo::kHfiFwSuccess, sp.port);
+    } else if (sp.type == enc::CmdClose) {
+      postMsg(activeSid, enc::CmdClose, pianovideo::kHfiFwSuccess, enc::kPortNone);
+    }
+    return 0;
+  }
+
+  const SentPkt *findProp(uint32_t id, uint32_t port) const
+  {
+    for (const auto &s : sent)
+      if (s.type == id && s.port == port) return &s;
+    return nullptr;
+  }
+};
+
+static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint32_t w, uint32_t h)
+{
+  namespace enc = pianovideo::encode;
+  namespace ses = pianovideo::session;
+  const bool isHevc = (codec == enc::Codec::Hevc);
+  const uint32_t lcu = isHevc ? 32u : 16u;
+  const uint32_t cw = ses::alignUp(w, lcu), ch = ses::alignUp(h, lcu);
+
+  EncMockOwner owner;
+  enc::Config cfg;
+  cfg.codec = codec;
+  cfg.width = w;
+  cfg.height = h;
+  cfg.bitrate = 6000000u;
+  cfg.fps = 30u;
+  cfg.gop = 60u;
+  CHECK(enc::initEncLayout(owner.layout, cfg));
+  owner.allocArena();
+
+  enc::Session<EncMockOwner> s(owner, owner.layout);
+  CHECK(s.openAndStart(0x56450011u, cfg) == 0);
+  CHECK(owner.gotOpen && !owner.sawSubscribe);
+  CHECK(owner.bsQueuedBeforeStartAck == 0u && owner.bsQueuedAfterStartAck == enc::kEncSlots);
+
+  // Verify codec ID (2=AVC, 4=HEVC), stage, pipe on port 0.
+  auto *pCodec = owner.findProp(enc::kPropCodec, enc::kPortNone);
+  CHECK(pCodec && pCodec->payloadInfo == enc::kPayloadU32Enum &&
+        pCodec->data.size() == 1u && pCodec->data[0] == (isHevc ? 4u : 2u));
+  auto *pStage = owner.findProp(enc::kPropStage, enc::kPortNone);
+  auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
+  CHECK(pStage && pStage->data[0] == 2u && pPipe && pPipe->data[0] == enc::kEncPipes);
+
+  // Verify RAW input port (Port 2) properties.
+  auto *pFmt = owner.findProp(enc::kPropColorFormat, enc::kPortRaw);
+  auto *pRawRes = owner.findProp(enc::kPropRawResolution, enc::kPortRaw);
+  auto *pRawCrop = owner.findProp(enc::kPropCropOffsets, enc::kPortRaw);
+  auto *pStride = owner.findProp(enc::kPropLinearStrideScanline, enc::kPortRaw);
+  auto *pColor = owner.findProp(enc::kPropSignalColorInfo, enc::kPortRaw);
+  auto *pRawHost = owner.findProp(enc::kPropBufHostMaxCount, enc::kPortRaw);
+  CHECK(pFmt && pFmt->data[0] == enc::kColorFmtNv12);
+  CHECK(pRawRes && pRawRes->payloadInfo == enc::kPayload32Packed && pRawRes->data[0] == ((w << 16) | h));
+  CHECK(pRawCrop && pRawCrop->payloadInfo == enc::kPayload64Packed && pRawCrop->data.size() == 2u &&
+        pRawCrop->data[0] == 0u && pRawCrop->data[1] == 0u);
+  CHECK(pStride && pStride->payloadInfo == enc::kPayload64Packed && pStride->data.size() == 2u);
+  CHECK(pColor && pColor->payloadInfo == enc::kPayload32Packed && pColor->data[0] == enc::kColorInfoBt709LimitedDefault);
+  CHECK(pRawHost && pRawHost->data[0] == 64u);
+
+  // Verify BITSTREAM output port (Port 1) properties.
+  const uint32_t bsCropRB = ((cw - w) << 16) | (ch - h);
+  auto *pBsRes = owner.findProp(enc::kPropBitstreamRes, enc::kPortBitstream);
+  auto *pBsCrop = owner.findProp(enc::kPropCropOffsets, enc::kPortBitstream);
+  auto *pFps = owner.findProp(enc::kPropFrameRate, enc::kPortBitstream);
+  auto *pProf = owner.findProp(enc::kPropProfile, enc::kPortBitstream);
+  auto *pLvl = owner.findProp(enc::kPropLevel, enc::kPortBitstream);
+  auto *pTier = owner.findProp(enc::kPropTier, enc::kPortBitstream);
+  auto *pSeq = owner.findProp(enc::kPropSeqHeaderMode, enc::kPortBitstream);
+  auto *pRc = owner.findProp(enc::kPropRateControl, enc::kPortBitstream);
+  auto *pTdRc = owner.findProp(enc::kPropTimeDeltaRc, enc::kPortBitstream);
+  auto *pBr = owner.findProp(enc::kPropTotalBitrate, enc::kPortBitstream);
+  auto *pPeak = owner.findProp(enc::kPropTotalPeakBitrate, enc::kPortBitstream);
+  auto *pGop = owner.findProp(enc::kPropMaxGopFrames, enc::kPortBitstream);
+  auto *pBfr = owner.findProp(enc::kPropMaxBFrames, enc::kPortBitstream);
+  auto *pCabac = owner.findProp(enc::kPropCabacSession, enc::kPortBitstream);
+  auto *pBsHost = owner.findProp(enc::kPropBufHostMaxCount, enc::kPortBitstream);
+  auto *pComvCnt = owner.findProp(enc::kPropComvBufCount, enc::kPortBitstream);
+  CHECK(pBsRes && pBsRes->payloadInfo == enc::kPayload32Packed && pBsRes->data[0] == ((cw << 16) | ch));
+  CHECK(pBsCrop && pBsCrop->payloadInfo == enc::kPayload64Packed && pBsCrop->data[1] == bsCropRB);
+  CHECK(pFps && pFps->payloadInfo == enc::kPayloadQ16 && pFps->data[0] == (30u << 16));
+  CHECK(pProf && pProf->data[0] == (isHevc ? 0u : 4u));
+  CHECK(pLvl && pLvl->data[0] == 12u);
+  CHECK(isHevc ? (pTier && pTier->data[0] == 0u) : (pTier == nullptr));
+  CHECK(pSeq && pSeq->data[0] == 4u);
+  CHECK(pRc && pRc->data[0] == 0u);
+  CHECK(pTdRc && pTdRc->data[0] == 0u);
+  CHECK(pBr && pBr->data[0] == 6000000u);
+  CHECK(pPeak && pPeak->data[0] == 6000000u);
+  CHECK(pGop && pGop->data[0] == 59u);
+  CHECK(pBfr && pBfr->data[0] == 0u);
+  CHECK(isHevc ? (pCabac == nullptr) : (pCabac && pCabac->data[0] == 1u));
+  CHECK(pBsHost && pBsHost->data[0] == 64u);
+  CHECK(pComvCnt && pComvCnt->data[0] == enc::kEncSlots);
+
+  // Verify ARP (type 9, port 0) and internal buffers (port 1) queued with HostHold (0x200) and capacity.
+  unsigned arpCount = 0, intPort1 = 0;
+  for (const auto &pkt : owner.sent) {
+    if (pkt.type == enc::CmdBuffers && pkt.data.size() == 16u) {
+      CHECK(pkt.data[10] == enc::kBufFlagHostHold);
+      if (pkt.data[0] == enc::kBufArp) { CHECK(pkt.port == enc::kPortNone); ++arpCount; }
+      else if (pkt.data[0] == ses::Bin || pkt.data[0] == ses::Comv || pkt.data[0] == ses::NonComv ||
+               pkt.data[0] == ses::Line || pkt.data[0] == ses::Dpb) {
+        CHECK(pkt.port == enc::kPortBitstream);
+        ++intPort1;
+      } else if (pkt.data[0] == ses::Bitstream) {
+        CHECK(pkt.port == enc::kPortBitstream);
+      }
+    }
+  }
+  CHECK(arpCount == 1u && intPort1 == 5u);
+
+  // Submit frame with forceKey -> must send kPropRequestSyncFrame=2 on kPortRaw (2) and queue Raw on port 2.
+  std::vector<uint8_t> y(w * h, 0x10u), uv(w * ((h + 1u) / 2u), 0x80u);
+  owner.sent.clear();
+  CHECK(s.submit(y.data(), w, uv.data(), w, w, h, 0x1122334455667788ull, true) == 0);
+  auto *pKey = owner.findProp(enc::kPropRequestSyncFrame, enc::kPortRaw);
+  CHECK(pKey && pKey->data.size() == 1u && pKey->data[0] == enc::kSyncFrameWithPrefixSeqHdr);
+  CHECK(!owner.findProp(enc::kPropRequestSyncFrame, enc::kPortBitstream));
+  bool sawRawQueue = false;
+  for (const auto &pkt : owner.sent)
+    if (pkt.type == enc::CmdBuffers && pkt.data[0] == ses::Raw)
+      sawRawQueue = (pkt.port == enc::kPortRaw && pkt.data[10] == enc::kBufFlagHostHold && pkt.data[7] == ses::nv12Bytes(cw, ch));
+  CHECK(sawRawQueue);
+
+  // Receive pictureType on kPortBitstream (1) + Raw return (port 2) + Bitstream output (port 1).
+  owner.postBufReply(0x56450011u, enc::kPortRaw, ses::Raw, 0u, owner.layout.rawCap, 0u, 0u, 0u);
+  owner.postBufReply(0x56450011u, enc::kPortBitstream, ses::Bitstream, 0u,
+                     owner.layout.find(ses::Bitstream, 0)->capacity, 1024u, 0x1122334455667788ull, 0u, 1u);
+  CHECK(s.pump() == 0);
+  enc::Session<EncMockOwner>::Output out;
+  CHECK(s.popOutput(out) && out.isKey && out.bytes == 1024u && out.token == 0x1122334455667788ull);
+  CHECK(s.releaseOutput(out.index) == 0);
+
+  // Wrong-port 0x03000162 (port 2) must be ignored.
+  owner.picTypePort = enc::kPortRaw;
+  owner.postBufReply(0x56450011u, enc::kPortBitstream, ses::Bitstream, 1u,
+                     owner.layout.find(ses::Bitstream, 1)->capacity, 512u, 99ull, 0u, 1u);
+  CHECK(s.pump() == 0);
+  CHECK(s.popOutput(out) && !out.isKey && out.bytes == 512u && out.token == 99ull);
+  CHECK(s.releaseOutput(out.index) == 0);
+
+  // Drain sends CmdDrain on kPortRaw (2), and shutdown stops port 2 BEFORE port 1 then closes port 0.
+  owner.sent.clear();
+  CHECK(s.beginDrain() == 0 && s.pump() == 0 && s.drainAck && s.drainDone());
+  CHECK(owner.findProp(enc::CmdDrain, enc::kPortRaw) != nullptr);
+  CHECK(s.shutdown() == 0);
+  CHECK(owner.stopPorts.size() == 2u && owner.stopPorts[0] == enc::kPortRaw && owner.stopPorts[1] == enc::kPortBitstream);
+  CHECK(s.closed);
+}
+
+static void testEncHfiGen2ErrorAndDiag()
+{
+  namespace enc = pianovideo::encode;
+  EncMockOwner owner;
+  enc::Config cfg;
+  cfg.codec = enc::Codec::Avc;
+  cfg.width = 1280;
+  cfg.height = 720;
+  CHECK(enc::initEncLayout(owner.layout, cfg));
+  owner.allocArena();
+  owner.failStartBs = true;
+  owner.failStartPayload0 = 0xbad00019u;
+
+  enc::Session<EncMockOwner> s(owner, owner.layout);
+  CHECK(s.openAndStart(0x56450099u, cfg) == pianovideo::kErrHfi);
+  CHECK(s.firstErrorType == enc::CmdStart);
+  CHECK(s.firstErrorFlags == pianovideo::kHfiFwSessionError);
+  CHECK(s.firstErrorPort == enc::kPortBitstream);
+  CHECK(s.firstErrorPayload0 == 0xbad00019u);
+  CHECK(owner.bsQueuedBeforeStartAck == 0u && owner.bsQueuedAfterStartAck == 0u);
+  bool sawDiagLog = false;
+  for (const auto &line : owner.hw.logs)
+    if (line.find("bad00019") != std::string::npos && line.find("port 1") != std::string::npos)
+      sawDiagLog = true;
+  CHECK(sawDiagLog);
+
+  // Shutdown after failed bitstream START stops only the ACKed RAW port (2) and then closes cleanly.
+  CHECK(s.shutdown() == 0);
+  CHECK(owner.stopPorts.size() == 1u && owner.stopPorts[0] == enc::kPortRaw);
+  CHECK(s.closed);
+}
+
+static void testEncHfiGen2Contract()
+{
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 1920, 1080);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 1280, 720);
+  testEncHfiGen2ErrorAndDiag();
+}
+
 int main()
 {
   testLayout();
@@ -405,6 +766,7 @@ int main()
   test4KQueueSizingAndBufferReuse();
   testEncoderCacheMaintenanceGating();
   testVtInventoryAndEncWire();
+  testEncHfiGen2Contract();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;

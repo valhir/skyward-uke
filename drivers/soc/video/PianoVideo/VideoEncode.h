@@ -16,9 +16,53 @@ namespace pianovideo {
 namespace encode {
 
 constexpr uint32_t CmdOpen = 0x01000003u, CmdClose = 0x01000004u, CmdStart = 0x01000005u, CmdStop = 0x01000006u,
-                   CmdDrain = 0x01000007u, CmdResume = 0x01000008u, CmdBuffers = 0x01000009u, CmdSubscribe = 0x0100000bu;
+                   CmdDrain = 0x01000007u, CmdResume = 0x01000008u, CmdBuffers = 0x01000009u;
 
-enum class Codec : uint32_t { Avc = 1, Hevc = 3 };
+// Iris HFI Gen2 encoder codec IDs, ports, buffer types, payload types, and property IDs.
+constexpr uint32_t kCodecEncodeAvc = 2u;
+constexpr uint32_t kCodecEncodeHevc = 4u;
+constexpr uint32_t kPortNone = 0u, kPortBitstream = 1u, kPortRaw = 2u;
+constexpr uint32_t kBufArp = 9u; // HFI_BUFFER_ARP (encoder persistent buffer, distinct from decoder Persist=12)
+constexpr uint32_t kBufFlagHostHold = 0x200u;
+
+constexpr uint32_t kPayloadNone = 0u, kPayloadU32 = 1u, kPayloadBuffer = 5u, kPayloadQ16 = 8u,
+                   kPayloadU32Enum = 9u, kPayload32Packed = 10u, kPayload64Packed = 13u;
+
+constexpr uint32_t kPropCodec = 0x03000100u;
+constexpr uint32_t kPropColorFormat = 0x03000101u;
+constexpr uint32_t kPropBitstreamRes = 0x03000103u;
+constexpr uint32_t kPropLinearStrideScanline = 0x03000104u;
+constexpr uint32_t kPropCropOffsets = 0x03000105u;
+constexpr uint32_t kPropProfile = 0x03000107u;
+constexpr uint32_t kPropLevel = 0x03000108u;
+constexpr uint32_t kPropTier = 0x03000109u;
+constexpr uint32_t kPropStage = 0x0300010au;
+constexpr uint32_t kPropPipe = 0x0300010bu;
+constexpr uint32_t kPropFrameRate = 0x0300010cu;
+constexpr uint32_t kPropCabacSession = 0x03000121u;
+constexpr uint32_t kPropBufHostMaxCount = 0x03000123u;
+constexpr uint32_t kPropRateControl = 0x0300012au;
+constexpr uint32_t kPropTimeDeltaRc = 0x0300012bu;
+constexpr uint32_t kPropTotalBitrate = 0x0300013bu;
+constexpr uint32_t kPropRequestSyncFrame = 0x03000145u;
+constexpr uint32_t kPropMaxGopFrames = 0x03000146u;
+constexpr uint32_t kPropMaxBFrames = 0x03000147u;
+constexpr uint32_t kPropSeqHeaderMode = 0x03000149u;
+constexpr uint32_t kPropSignalColorInfo = 0x03000155u;
+constexpr uint32_t kPropPictureType = 0x03000162u;
+constexpr uint32_t kPropRawResolution = 0x03000178u;
+constexpr uint32_t kPropTotalPeakBitrate = 0x0300017cu;
+constexpr uint32_t kPropComvBufCount = 0x03000193u;
+
+constexpr uint32_t kColorFmtNv12 = 1u;
+constexpr uint32_t kColorInfoBt709LimitedDefault = 0x14000003u;
+constexpr uint32_t kRateControlVbrCfr = 0u;
+constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4u;
+constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2u;
+constexpr uint32_t kSessionErrorBegin = 0x04000000u, kSessionErrorEnd = 0x04ffffffu;
+
+enum class Codec : uint32_t { Avc = kCodecEncodeAvc, Hevc = kCodecEncodeHevc };
+constexpr uint32_t hfiCodecId(Codec c) { return c == Codec::Hevc ? kCodecEncodeHevc : kCodecEncodeAvc; }
 
 struct Config {
   Codec codec = Codec::Avc;
@@ -31,6 +75,7 @@ struct Config {
 };
 
 constexpr uint32_t kEncSlots = 4u;
+constexpr uint32_t kEncPipes = kVppPipes; // SM8635 cliffs Iris 3.0 2-pipe core
 constexpr uint32_t kEncArpBytes = 0x32000u; // msm_vidc_encoder_arp_size_iris33
 constexpr uint32_t kEncIrqWaitMs = virq::kDefaultSliceMs; // 10 ms SPI 174 wait slice (eliminates 1 kHz poll)
 constexpr uint32_t kEncPollFallbackMs = 2u;               // safe fallback when SPI 174 is unavailable/storm-tripped
@@ -127,10 +172,27 @@ constexpr uint32_t encBitstreamBytes(uint32_t w, uint32_t h)
   const uint32_t maxSz = 8u * 1024u * 1024u;
   return est < minSz ? minSz : (est > maxSz ? maxSz : est);
 }
-constexpr uint32_t encBinBytes(uint32_t w, uint32_t h)
+constexpr uint32_t encBinBytes(Codec c, uint32_t w, uint32_t h)
 {
-  const uint32_t est = session::alignUp(session::alignUp(w, 64u) * session::alignUp(h, 64u) * 3u / 2u, 4096u);
-  return est > (4u * 1024u * 1024u) ? est : (4u * 1024u * 1024u);
+  // Iris VPU 3.0 (2-pipe, 3-stage) encoder BIN scratch sizing (non-CQ).
+  const uint64_t lcu = (c == Codec::Hevc) ? 32ull : 16ull;
+  const uint64_t wc = (uint64_t(w) + lcu - 1ull) / lcu * lcu;
+  const uint64_t hc = (uint64_t(h) + lcu - 1ull) / lcu * lcu;
+  const uint64_t aw = (uint64_t(w) + 31ull) & ~31ull;
+  const uint64_t ah = (uint64_t(h) + 31ull) & ~31ull;
+  const uint64_t mbs = (aw * ah) / 256ull;
+  uint64_t bs0 = uint64_t(w) * uint64_t(h) * 3ull;
+  if (mbs < 3680ull) bs0 <<= 1;
+  else if (mbs <= 36864ull) bs0 >>= 2;
+  else bs0 >>= 3;
+  bs0 = ((bs0 * 5ull) / 4ull + 4095ull) & ~4095ull;
+  const uint64_t binBase = ((bs0 * 17ull) / 10ull + 255ull) & ~255ull;
+  const uint64_t perPipe = ((binBase / 2ull + 255ull) & ~255ull) +
+                           64ull * (((uint64_t(w) + 32ull) * (uint64_t(h) + 32ull)) >> 10) + 384ull;
+  const uint64_t staged = (((((perPipe + 255ull) & ~255ull) * uint64_t(kEncPipes)) + 255ull) & ~255ull) * 3ull + 512ull;
+  const uint64_t floorBytes = ((wc * hc * 3ull) / 2ull + 4095ull) & ~4095ull;
+  const uint64_t out = staged > floorBytes ? staged : floorBytes;
+  return uint32_t((out + 4095ull) & ~4095ull);
 }
 constexpr uint32_t encComvBytes(uint32_t w, uint32_t h)
 {
@@ -145,7 +207,17 @@ constexpr uint32_t encLineBytes(Codec c, uint32_t w, uint32_t h)
 {
   return session::lineBytesFor(c == Codec::Avc ? session::Codec::Avc : session::Codec::Hevc, w, h);
 }
-constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h) { return session::dpbUbwcBytes(w, h); }
+constexpr uint32_t encRefPicBytes(uint32_t w, uint32_t h)
+{
+  const uint32_t lumaChroma = (session::alignUp(h, 32u) + session::alignUp(h >> 1, 32u)) * session::alignUp(w, 128u);
+  const uint32_t meta = session::alignUp(session::alignUp((w + 31u) / 32u, 64u) * session::alignUp((h + 7u) / 8u, 16u), 4096u);
+  return lumaChroma + 2u * meta;
+}
+constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h)
+{
+  // Single encoder DPB/SCRATCH_2 reconstructed reference pool (kNumRef=1 -> 4 pictures + 4 KiB).
+  return encRefPicBytes(w, h) * 4u + 4096u;
+}
 
 inline bool initEncLayout(session::Layout &layout, const Config &cfg)
 {
@@ -153,28 +225,28 @@ inline bool initEncLayout(session::Layout &layout, const Config &cfg)
   if (cfg.width < 128u || cfg.height < 96u || cfg.width > 4096u || cfg.height > 4096u ||
       uint64_t(cfg.width) * uint64_t(cfg.height) > 4096ull * 2176ull || (cfg.width & 1u) || (cfg.height & 1u))
     return false;
+  const uint32_t lcu = (cfg.codec == Codec::Hevc) ? 32u : 16u;
   layout.used = 0;
   layout.bytes = 0;
   layout.codec = (cfg.codec == Codec::Avc) ? session::Codec::Avc : session::Codec::Hevc;
   layout.tenBit = false;
-  layout.maxWidth = alignUp(cfg.width, 16u);
-  layout.maxHeight = alignUp(cfg.height, 16u);
+  layout.maxWidth = alignUp(cfg.width, lcu);
+  layout.maxHeight = alignUp(cfg.height, lcu);
   layout.maxN = kEncSlots;
   layout.persistCap = kEncArpBytes;
   layout.dpbCap = encDpbBytes(layout.maxWidth, layout.maxHeight);
   layout.rawCap = encRawBytes(layout.maxWidth, layout.maxHeight);
   const uint32_t bsCap = encBitstreamBytes(layout.maxWidth, layout.maxHeight);
 
+  // HFI Gen2 encoder port contract: ARP on port 0; internal scratch + DPB pool + BITSTREAM on port 1; RAW on port 2.
+  if (!layout.add(kBufArp, 0, kEncArpBytes, kPortNone)) return false;
+  if (!layout.add(Bin, 0, encBinBytes(cfg.codec, layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(Comv, 0, encComvBytes(layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(NonComv, 0, encNonComvBytes(layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(Line, 0, encLineBytes(cfg.codec, layout.maxWidth, layout.maxHeight), kPortBitstream)) return false;
+  if (!layout.add(Dpb, 0, layout.dpbCap, kPortBitstream)) return false;
   for (unsigned i = 0; i < kEncSlots; ++i)
-    if (!layout.add(Raw, i, layout.rawCap, 1u) || !layout.add(Bitstream, i, bsCap, 2u))
-      return false;
-  if (!layout.add(Persist, 0, kEncArpBytes, 0u)) return false;
-  if (!layout.add(Bin, 0, encBinBytes(layout.maxWidth, layout.maxHeight), 2u)) return false;
-  if (!layout.add(Comv, 0, encComvBytes(layout.maxWidth, layout.maxHeight), 2u)) return false;
-  if (!layout.add(NonComv, 0, encNonComvBytes(layout.maxWidth, layout.maxHeight), 2u)) return false;
-  if (!layout.add(Line, 0, encLineBytes(cfg.codec, layout.maxWidth, layout.maxHeight), 2u)) return false;
-  for (unsigned i = 0; i < kEncSlots; ++i)
-    if (!layout.add(Dpb, i, layout.dpbCap, 2u))
+    if (!layout.add(Raw, i, layout.rawCap, kPortRaw) || !layout.add(Bitstream, i, bsCap, kPortBitstream))
       return false;
 
   layout.arenaBytes = alignUp(layout.bytes, 2u * 1024u * 1024u);
@@ -392,7 +464,9 @@ class Session {
   Config cfg;
   uint32_t sessionId = 0x56450001u;
   int error = 0;
+  uint32_t firstErrorType = 0, firstErrorFlags = 0, firstErrorPort = 0, firstErrorPayload0 = 0;
   bool opened = false, inputStarted = false, outputStarted = false;
+  bool startRawAck = false, startBsAck = false;
   bool draining = false, drainAck = false, lastSeen = false, paused = false, closed = false, cleanup = false;
   bool stopInDone = false, stopOutDone = false;
   uint32_t stopPending = 0, lastPicture = 0;
@@ -410,6 +484,19 @@ class Session {
     if (!error) error = rc;
     return error;
   }
+  int failPkt(int rc, uint32_t type, uint32_t flags, uint32_t port, uint32_t payload0)
+  {
+    if (!error) {
+      firstErrorType = type;
+      firstErrorFlags = flags;
+      firstErrorPort = port;
+      firstErrorPayload0 = payload0;
+      o.hw.note("VEnc RX err sid %08x rc %d type %08x flags %08x port %u payload0 %08x",
+                sessionId, rc, type, flags, port, payload0);
+      o.drainDebug();
+    }
+    return fail(rc);
+  }
   int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr,
          unsigned words = 0, bool sysOpen = false)
   {
@@ -419,23 +506,23 @@ class Session {
     const int rc = o.send(o.tx[0], "VEnc-session");
     return rc ? fail(rc) : 0;
   }
-  int prop(uint32_t id, uint32_t val, uint32_t port, uint32_t payload = 1u)
+  int prop(uint32_t id, uint32_t val, uint32_t port, uint32_t payload = kPayloadU32)
   {
     return tx(id, 0, port, payload, &val, 1u);
   }
   int pairProp(uint32_t id, uint32_t a, uint32_t b, uint32_t port)
   {
     const uint32_t v[2] = {a, b};
-    return tx(id, 0, port, 13u, v, 2u);
+    return tx(id, 0, port, kPayload64Packed, v, 2u);
   }
   int queueBuf(session::Buffer &b, uint32_t dataSize, uint64_t token)
   {
-    if (!b.size || b.size > b.capacity || b.queued || dataSize > b.size) return fail(kErrHfi);
-    uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.size, 0, dataSize,
-                      dataSize ? uint32_t(token) : 0u, dataSize ? uint32_t(token >> 32) : 0u, 0x200u,
+    if (!b.capacity || b.queued || dataSize > b.capacity) return fail(kErrHfi);
+    uint32_t v[16] = {b.type, b.index, b.iova(), 0, 0, b.capacity, 0, dataSize,
+                      dataSize ? uint32_t(token) : 0u, dataSize ? uint32_t(token >> 32) : 0u, kBufFlagHostHold,
                       0, 0, 0, 0, 0};
     b.queued = true;
-    const int rc = tx(CmdBuffers, 1u, b.port, 5u, v, 16u);
+    const int rc = tx(CmdBuffers, kHfiHostIntr, b.port, kPayloadBuffer, v, 16u);
     if (rc) b.queued = false;
     return rc;
   }
@@ -444,67 +531,86 @@ class Session {
   {
     cfg = c;
     sessionId = sid;
+    startRawAck = startBsAck = inputStarted = outputStarted = false;
     deadline = o.hw.nowUs() + 5000000ull;
     const uint32_t openSid = sessionId;
-    if (tx(CmdOpen, 3u, 0u, 1u, &openSid, 1u, true)) return error;
+    if (tx(CmdOpen, kHfiHostIntr | kHfiHostResponse, kPortNone, kPayloadU32, &openSid, 1u, true)) return error;
     opened = true;
     const uint32_t target = o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite);
     if (wait([this, target] { return o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead) == target; })) return error;
 
+    const bool isHevc = (cfg.codec == Codec::Hevc);
+    const uint32_t lcu = isHevc ? 32u : 16u;
     const uint32_t w = cfg.width, h = cfg.height;
-    const uint32_t cw = session::alignUp(w, 16u), ch = session::alignUp(h, 16u);
-    const uint32_t yStr = session::nv12Stride(cw), yScan = session::nv12Scanlines(ch), uvScan = session::nv12UvScanlines(ch);
-    const uint32_t res = (w << 16) | h;
+    const uint32_t cw = session::alignUp(w, lcu), ch = session::alignUp(h, lcu);
+    const uint32_t yStr = session::nv12Stride(w), yScan = session::nv12Scanlines(h), uvScan = session::nv12UvScanlines(h);
+    const uint32_t rawRes = (w << 16) | h;
+    const uint32_t bsRes = (cw << 16) | ch;
     const uint32_t cropRight = (cw > w) ? (cw - w) : 0u;
     const uint32_t cropBottom = (ch > h) ? (ch - h) : 0u;
-    const uint32_t cropRB = (cropRight << 16) | cropBottom;
+    const uint32_t bsCropRB = (cropRight << 16) | cropBottom;
     const uint32_t fps = (cfg.fps >= 1u && cfg.fps <= 120u) ? cfg.fps : 30u;
     const uint32_t bitrate = cfg.bitrate < 250000u ? 250000u : (cfg.bitrate > 160000000u ? 160000000u : cfg.bitrate);
     const uint32_t gop = cfg.gop > 0u ? (cfg.gop - 1u) : 59u;
-    const uint32_t profile = (cfg.codec == Codec::Avc) ? 4u : 0u; // AVC High / HEVC Main
+    const uint32_t profile = isHevc ? 0u : 4u; // HEVC Main / AVC High
     const uint32_t level = (uint64_t(w) * uint64_t(h) > 1920ull * 1088ull) ? 15u : 12u; // L5.1 or L4.1
-    const uint32_t subOut[4] = {2u, 0x03000162u, 0x0300016cu, 0x03000174u};
 
-    if (prop(0x03000100u, uint32_t(cfg.codec), 0u, 9u) ||
-        prop(0x0300010au, 2u, 0u, 1u) ||
-        prop(0x0300010bu, 2u, 0u, 1u) ||
-        prop(0x03000101u, 1u, 1u, 9u) || // HFI_COLOR_FMT_NV12 linear
-        prop(0x03000178u, res, 1u, 1u) || // HFI_PROP_RAW_RESOLUTION
-        pairProp(0x03000105u, 0u, cropRB, 1u) ||
-        pairProp(0x03000104u, (yStr << 16) | yScan, (yStr << 16) | uvScan, 1u) ||
-        prop(0x03000103u, res, 2u, 1u) || // HFI_PROP_BITSTREAM_RESOLUTION
-        pairProp(0x03000105u, 0u, cropRB, 2u) ||
-        prop(0x03000107u, profile, 2u, 9u) ||
-        prop(0x03000108u, level, 2u, 9u) ||
-        prop(0x0300012au, 2u, 2u, 9u) || // RC: VBR_CFR
-        prop(0x0300013bu, bitrate, 2u, 1u) ||
-        prop(0x0300010cu, fps << 16, 2u, 1u) ||
-        prop(0x03000146u, gop, 2u, 1u) ||
-        prop(0x03000149u, 1u, 2u, 9u) || // PREPEND_SPSPPS_TO_IDR
-        tx(CmdSubscribe, 3u, 2u, 11u, subOut, 4u))
+    // Session codec + input port (Port 2, RAW) properties. Encoders do NOT send CmdSubscribe.
+    if (prop(kPropCodec, hfiCodecId(cfg.codec), kPortNone, kPayloadU32Enum) ||
+        prop(kPropColorFormat, kColorFmtNv12, kPortRaw, kPayloadU32Enum) ||
+        prop(kPropRawResolution, rawRes, kPortRaw, kPayload32Packed) ||
+        pairProp(kPropCropOffsets, 0u, 0u, kPortRaw) ||
+        pairProp(kPropLinearStrideScanline, (yStr << 16) | yScan, (yStr << 16) | uvScan, kPortRaw) ||
+        prop(kPropSignalColorInfo, kColorInfoBt709LimitedDefault, kPortRaw, kPayload32Packed) ||
+        prop(kPropBufHostMaxCount, 64u, kPortRaw, kPayloadU32))
       return error;
 
-    const uint32_t intTypes[5] = {session::Persist, session::Bin, session::Comv, session::NonComv, session::Line};
-    for (uint32_t t : intTypes) {
-      auto *b = layout.find(t, 0u);
-      if (!b || queueBuf(*b, 0u, 0u)) return error ? error : fail(kErrHfi);
-    }
-    for (unsigned i = 0; i < kEncSlots; ++i) {
-      auto *db = layout.find(session::Dpb, i);
-      if (!db || queueBuf(*db, 0u, 0u)) return error ? error : fail(kErrHfi);
-    }
+    // Output port (Port 1, BITSTREAM) & session (Port 0) properties.
+    if (prop(kPropBitstreamRes, bsRes, kPortBitstream, kPayload32Packed) ||
+        pairProp(kPropCropOffsets, 0u, bsCropRB, kPortBitstream) ||
+        prop(kPropFrameRate, fps << 16, kPortBitstream, kPayloadQ16) ||
+        prop(kPropProfile, profile, kPortBitstream, kPayloadU32Enum) ||
+        prop(kPropLevel, level, kPortBitstream, kPayloadU32Enum) ||
+        (isHevc && prop(kPropTier, 0u, kPortBitstream, kPayloadU32Enum)) ||
+        prop(kPropStage, 2u, kPortNone, kPayloadU32) ||
+        prop(kPropPipe, kEncPipes, kPortNone, kPayloadU32) ||
+        prop(kPropSeqHeaderMode, kSeqHeaderPrefixWithSyncFrame, kPortBitstream, kPayloadU32Enum) ||
+        prop(kPropRateControl, kRateControlVbrCfr, kPortBitstream, kPayloadU32Enum) ||
+        prop(kPropTimeDeltaRc, 0u, kPortBitstream, kPayloadU32) ||
+        prop(kPropTotalBitrate, bitrate, kPortBitstream, kPayloadU32) ||
+        prop(kPropTotalPeakBitrate, bitrate, kPortBitstream, kPayloadU32) ||
+        prop(kPropMaxGopFrames, gop, kPortBitstream, kPayloadU32) ||
+        prop(kPropMaxBFrames, 0u, kPortBitstream, kPayloadU32) ||
+        (!isHevc && prop(kPropCabacSession, 1u, kPortBitstream, kPayloadU32)) ||
+        prop(kPropBufHostMaxCount, 64u, kPortBitstream, kPayloadU32))
+      return error;
+
+    // Queue ARP (Port 0) + internal scratch buffers and DPB pool (Port 1).
+    auto queueInternal = [&](uint32_t type) -> int {
+      auto *b = layout.find(type, 0u);
+      return b ? queueBuf(*b, 0u, 0u) : fail(kErrHfi);
+    };
+    if (queueInternal(kBufArp) ||
+        queueInternal(session::Bin) ||
+        prop(kPropComvBufCount, kEncSlots, kPortBitstream, kPayloadU32) ||
+        queueInternal(session::Comv) ||
+        queueInternal(session::NonComv) ||
+        queueInternal(session::Line) ||
+        queueInternal(session::Dpb))
+      return error;
+
+    // Start both ports (RAW=2 then BITSTREAM=1), wait for BOTH ACKs, then pre-queue BITSTREAM output buffers.
+    if (tx(CmdStart, kHfiHostIntr | kHfiHostResponse, kPortRaw, kPayloadNone) ||
+        tx(CmdStart, kHfiHostIntr | kHfiHostResponse, kPortBitstream, kPayloadNone))
+      return error;
+    if (wait([this] { return startRawAck && startBsAck; }, 2000u)) return error;
+
     for (unsigned i = 0; i < kEncSlots; ++i) {
       auto *bs = layout.find(session::Bitstream, i);
       if (!bs || queueBuf(*bs, 0u, 0u)) return error ? error : fail(kErrHfi);
       bsQueued[i] = true;
     }
-
-    if (tx(CmdStart, 3u, 2u, 0u)) return error;
-    outputStarted = true;
-    if (tx(CmdStart, 3u, 1u, 0u)) return error;
-    inputStarted = true;
-    const uint32_t qTarget = o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQWrite);
-    return wait([this, qTarget] { return o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead) == qTarget; });
+    return pump();
   }
 
   int submit(const uint8_t *yPlane, uint32_t yStride, const uint8_t *uvPlane, uint32_t uvStride,
@@ -513,7 +619,8 @@ class Session {
     if (!inputStarted || cleanup || error || !yPlane || !uvPlane || w != cfg.width || h != cfg.height) return -22;
     if (paused) {
       const uint32_t cause = CmdDrain;
-      if (tx(CmdResume, 3u, 1u, 1u, &cause, 1u) || tx(CmdResume, 3u, 2u, 1u, &cause, 1u))
+      if (tx(CmdResume, kHfiHostIntr | kHfiHostResponse, kPortRaw, kPayloadU32, &cause, 1u) ||
+          tx(CmdResume, kHfiHostIntr | kHfiHostResponse, kPortBitstream, kPayloadU32, &cause, 1u))
         return error;
       paused = draining = drainAck = lastSeen = false;
       for (unsigned i = 0; i < kEncSlots; ++i) {
@@ -528,23 +635,24 @@ class Session {
     auto *rb = layout.find(session::Raw, unsigned(freeIdx));
     if (!rb || rb->queued) return fail(kErrHfi);
 
-    const uint32_t dstStride = session::nv12Stride(session::alignUp(w, 16u));
-    const uint32_t dstUvOff = session::nv12UvOffset(session::alignUp(w, 16u), session::alignUp(h, 16u));
+    const uint32_t lcu = (cfg.codec == Codec::Hevc) ? 32u : 16u;
+    const uint32_t cw = session::alignUp(w, lcu), ch = session::alignUp(h, lcu);
+    const uint32_t dstStride = session::nv12Stride(cw);
+    const uint32_t dstUvOff = session::nv12UvOffset(cw, ch);
     uint8_t *dstY = const_cast<uint8_t *>(o.dma.arena) + rb->off;
     uint8_t *dstUv = dstY + dstUvOff;
     for (uint32_t y = 0; y < h; ++y) memcpy(dstY + uint64_t(y) * dstStride, yPlane + uint64_t(y) * yStride, w);
     const uint32_t uvRows = (h + 1u) / 2u;
     for (uint32_t y = 0; y < uvRows; ++y) memcpy(dstUv + uint64_t(y) * dstStride, uvPlane + uint64_t(y) * uvStride, w);
-    const uint32_t filled = session::nv12Bytes(session::alignUp(w, 16u), session::alignUp(h, 16u));
+    const uint32_t filled = session::nv12Bytes(cw, ch);
     if (filled > rb->capacity) return fail(kErrHfi);
     cleanDmaRangeIfNonCoherent(o.hw, dstY, filled);
     o.hw.barrier();
 
-    if (forceKey && prop(0x03000145u, 1u, 1u, 9u)) return error;
+    if (forceKey && prop(kPropRequestSyncFrame, kSyncFrameWithPrefixSeqHdr, kPortRaw, kPayloadU32Enum)) return error;
     rawOwned[freeIdx] = true;
     ++submitted;
     deadline = o.hw.nowUs() + 5000000ull;
-    rb->size = filled;
     const int rc = queueBuf(*rb, filled, token);
     if (rc) rawOwned[freeIdx] = false;
     return rc;
@@ -578,7 +686,7 @@ class Session {
     if (paused || draining) return 0;
     draining = true; drainAck = lastSeen = false;
     deadline = o.hw.nowUs() + 5000000ull;
-    return tx(CmdDrain, 7u, 1u, 0u);
+    return tx(CmdDrain, kHfiHostIntr | kHfiHostResponse | kHfiHostNonDiscardable, kPortRaw, kPayloadNone);
   }
   bool inputsEmpty() const
   {
@@ -603,25 +711,63 @@ class Session {
       const uint32_t *p = b + at / 4u;
       if (p[0] < 32u || (p[0] & 3u) || at + p[0] > bytes) return fail(kErrHfi);
       const uint32_t type = p[1], flags = p[2], port = p[4];
-      if ((flags & 8u) || (flags & 4u) || (type > 0x04000000u && type < 0x04ffffffu) || (type > 0x05000000u && type < 0x05ffffffu))
-        fail(kErrHfi);
-      if (type == 0x03000162u && port == 2u && p[0] >= 36u) lastPicture = p[8];
-      if (type == 0x06000006u && draining) lastSeen = true;
-      if (type == CmdDrain && draining && port == 1u && (flags & 1u)) drainAck = true;
-      if (type == CmdStop && stopPending == port && (flags & 1u)) {
-        if (port == 1u) stopInDone = true;
-        else if (port == 2u) stopOutDone = true;
-        stopPending = 0;
+      const uint32_t payload0 = (p[0] >= 36u) ? p[8] : 0u;
+      const bool isSysErr = (flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd);
+      const bool isSessErr = (flags & kHfiFwSessionError) || (type > kSessionErrorBegin && type < kSessionErrorEnd);
+      if (type == CmdStart && (port == kPortRaw || port == kPortBitstream)) {
+        if (isSysErr || isSessErr || !(flags & kHfiFwSuccess)) {
+          failPkt(kErrHfi, type, flags, port, payload0);
+        } else if (port == kPortRaw) {
+          startRawAck = true;
+          inputStarted = true;
+        } else {
+          startBsAck = true;
+          outputStarted = true;
+        }
+        continue;
       }
-      if (type == CmdClose && !(flags & 4u) && (flags & 1u)) closed = true;
+      if (type == CmdStop && stopPending == port) {
+        if (isSysErr) {
+          failPkt(kErrHfi, type, flags, port, payload0);
+        } else if (flags & kHfiFwSuccess) {
+          if (port == kPortRaw) stopInDone = true;
+          else if (port == kPortBitstream) stopOutDone = true;
+          stopPending = 0;
+        } else if (cleanup && submitted == 0u) {
+          o.hw.note("VEnc idle STOP port %u flags %08x payload0 %08x tolerated (submitted=0)", port, flags, payload0);
+          if (port == kPortRaw) stopInDone = true;
+          else if (port == kPortBitstream) stopOutDone = true;
+          stopPending = 0;
+        } else {
+          failPkt(kErrHfi, type, flags, port, payload0);
+        }
+        continue;
+      }
+      if (isSysErr) {
+        failPkt(kErrHfi, type, flags, port, payload0);
+        continue;
+      }
+      if (isSessErr) {
+        if (cleanup && submitted == 0u) {
+          o.hw.note("VEnc idle teardown session-error type %08x flags %08x port %u payload0 %08x ignored",
+                    type, flags, port, payload0);
+        } else {
+          failPkt(kErrHfi, type, flags, port, payload0);
+        }
+        continue;
+      }
+      if (type == kPropPictureType && port == kPortBitstream && p[0] >= 36u) lastPicture = p[8];
+      if (type == 0x06000006u && draining) lastSeen = true;
+      if (type == CmdDrain && draining && port == kPortRaw && (flags & kHfiFwSuccess)) drainAck = true;
+      if (type == CmdClose && !(flags & kHfiFwSessionError) && (flags & kHfiFwSuccess)) closed = true;
       if (type == CmdBuffers && p[0] >= 96u) {
         const uint32_t *v = p + 8u;
         auto *buf = layout.find(v[0], v[1]);
         if (!buf) continue;
         buf->queued = false;
-        if (v[0] == session::Raw && v[1] < kEncSlots) {
+        if (v[0] == session::Raw && port == kPortRaw && v[1] < kEncSlots) {
           rawOwned[v[1]] = false;
-        } else if (v[0] == session::Bitstream && v[1] < kEncSlots) {
+        } else if (v[0] == session::Bitstream && port == kPortBitstream && v[1] < kEncSlots) {
           bsQueued[v[1]] = false;
           if (v[10] & 0x10000000u) lastSeen = true;
           if (v[7] > 0u && !cleanup) {
@@ -675,20 +821,22 @@ class Session {
     }
   }
 
+  // Stop order: STOP(Port 2 RAW input) -> STOP(Port 1 BITSTREAM output) -> CLOSE(Port 0).
   int shutdown()
   {
     cleanup = true;
     int rc = 0;
+    const uint32_t syncFlags = kHfiHostIntr | kHfiHostResponse | kHfiHostNonDiscardable;
     if (inputStarted) {
-      stopPending = 1u;
-      if (!tx(CmdStop, 7u, 1u, 0u)) { int w = wait([this] { return stopInDone; }); if (w && !rc) rc = w; }
+      stopPending = kPortRaw;
+      if (!tx(CmdStop, syncFlags, kPortRaw, kPayloadNone)) { int w = wait([this] { return stopInDone; }); if (w && !rc) rc = w; }
     }
     if (outputStarted) {
-      stopPending = 2u;
-      if (!tx(CmdStop, 7u, 2u, 0u)) { int w = wait([this] { return stopOutDone; }); if (w && !rc) rc = w; }
+      stopPending = kPortBitstream;
+      if (!tx(CmdStop, syncFlags, kPortBitstream, kPayloadNone)) { int w = wait([this] { return stopOutDone; }); if (w && !rc) rc = w; }
     }
     if (opened) {
-      if (!tx(CmdClose, 7u, 0u, 0u)) { int w = wait([this] { return closed; }); if (w && !rc) rc = w; }
+      if (!tx(CmdClose, syncFlags, kPortNone, kPayloadNone)) { int w = wait([this] { return closed; }); if (w && !rc) rc = w; }
     }
     (void)pump();
     return rc;
