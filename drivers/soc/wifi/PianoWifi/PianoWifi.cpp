@@ -8329,9 +8329,15 @@ void level8Requests(uint64_t now)
     IOLockLock(gPortLock);
     gPortLeaveWanted = false;
     IOLockUnlock(gPortLock);
-    note("level 8: the 802.1X client gave up (reason %u): the association is taken down", leaveReason);
-    staStop(gSta, now);
-    portResult(leaveSeq, PIANO_WIFI_8021X_LEAVE, 0, 0, generation);
+    if (netShouldRefuseLeave(gSta.rsn, gSta.authorized, leaveReason)) {
+      note("level 8: the 802.1X client asked to leave (reason %u) on %s association: refused",
+           leaveReason, !gSta.rsn ? "an open" : "an authorized");
+      portResult(leaveSeq, PIANO_WIFI_8021X_LEAVE, EPERM, 0, generation);
+    } else {
+      note("level 8: the 802.1X client gave up (reason %u): the association is taken down", leaveReason);
+      staStop(gSta, now);
+      portResult(leaveSeq, PIANO_WIFI_8021X_LEAVE, 0, 0, generation);
+    }
   }
 }
 

@@ -374,6 +374,16 @@ int main()
     CHECK(netKeysMatchesComplete(k, 0, 0, gk.index));
     CHECK(netKeysDone(k, true) == 51 && k.groupDone && k.groupEpoch == 1);
     CHECK(netKeysCanAuthorize(k, true));     // PTK + GTK ACKs confirmed
+    // Refuse 4-way handshake timeout LEAVE (reason 15) on open or authorized associations.
+    CHECK(netShouldRefuseLeave(false, false, kNetReasonFourWayTimeout));
+    CHECK(netShouldRefuseLeave(false, true, kNetReasonFourWayTimeout));
+    CHECK(netShouldRefuseLeave(true, true, kNetReasonFourWayTimeout));
+    CHECK(!netShouldRefuseLeave(true, false, kNetReasonFourWayTimeout));
+    // Keep legitimate non-timeout disconnects/deauths intact.
+    CHECK(!netShouldRefuseLeave(true, true, 3));
+    CHECK(!netShouldRefuseLeave(true, false, 3));
+    CHECK(!netShouldRefuseLeave(false, true, 3));
+    CHECK(!netShouldRefuseLeave(false, false, 3));
   }
   // ---- WPA3-SAE auth relay & MFPR RSN element
   {

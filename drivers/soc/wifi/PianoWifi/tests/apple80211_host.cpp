@@ -262,11 +262,19 @@ int main()
     events = associationEvents(failed, failedAgain, false);
     CHECK(events.count == 4 && events.codes[0] == 9); // another generation can fail between polls
     CHECK(associationEvents(open, open, false).count == 0);
+    CHECK(!shouldLogAssociationState(associationEvents(open, open, false)));
+    Association rssiDrift = open;
+    rssiDrift.rssi = open.rssi - 1;
+    CHECK(associationEvents(open, rssiDrift, false).count == 0);
+    CHECK(!shouldLogAssociationState(associationEvents(open, rssiDrift, false)));
     events = associationEvents(old, open, false);
     CHECK(events.count == 4 && events.codes[0] == 9 && events.codes[1] == 4 &&
           events.codes[2] == 2 && events.codes[3] == 3);
+    CHECK(shouldLogAssociationState(events));
     events = associationEvents(open, failed, false);
     CHECK(events.count == 3 && events.codes[0] == 4 && events.codes[1] == 2 && events.codes[2] == 3);
+    CHECK(shouldLogAssociationState(events));
+    CHECK(kLqmMinIntervalMs == 1000 && kLqmSteadyIntervalMs == 5000);
   }
 
   // Post-size checks include both BSD vectors and the 24-byte kernel header.

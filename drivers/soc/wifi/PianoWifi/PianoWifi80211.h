@@ -24,6 +24,7 @@
 #pragma once
 #include <IOKit/IOLocks.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
@@ -75,8 +76,8 @@ class PianoWifi80211 : public IO80211Controller {
   static constexpr unsigned kScanOnDemandMaxMs = 4000;
   static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
-  static constexpr unsigned kLqmMinIntervalMs = 1000;     // wifid ignores LQM reports < 1 s apart
-  static constexpr unsigned kLqmSteadyIntervalMs = 2000;
+  static constexpr unsigned kLqmMinIntervalMs = pianowifi::a80211::kLqmMinIntervalMs;
+  static constexpr unsigned kLqmSteadyIntervalMs = pianowifi::a80211::kLqmSteadyIntervalMs;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -123,6 +124,7 @@ class PianoWifi80211 : public IO80211Controller {
   bool fOnDemandScanActive = false;
   bool fScanListPending = false; // background publication waiting for cursor == 0 (erhai 8e42b0e)
   bool fLqmEventEnabled = true;  // piano-wifi-lqm-event=0 disables BSD event 39 (default 1)
+  bool fDebugLog = false;        // piano-wifi-debug=1 enables verbose UC selector and scan-cache logs
   uint64_t fLqmLastPostMs = 0;
   int32_t fLqmLastRssi = 0;
   uint8_t fLqmLastCca = 0;
@@ -208,6 +210,7 @@ class PianoWifi80211 : public IO80211Controller {
   IOReturn newUserClient(task_t owningTask, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
   IOReturn ucRequest(IOExternalMethodArguments *args, bool large, uint32_t &answered, uint32_t &requestType);
   uint32_t ucMode();
+  bool debugLog() const { return fDebugLog; }
   void noteUserClient(const char *what, task_t task, uint32_t type, uint64_t calls);
   void noteSelector(uint32_t selector, uint32_t inBytes, uint32_t inDescriptorBytes, uint32_t outBytes,
                     uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType, uint32_t answered,
@@ -481,6 +484,7 @@ bool PianoWifi80211::start(IOService *provider)
   uint32_t lqmEvent = 1;
   PE_parse_boot_argn("piano-wifi-lqm-event", &lqmEvent, sizeof lqmEvent);
   fLqmEventEnabled = lqmEvent != 0;
+  fDebugLog = MuyuConfig::get("piano-wifi-debug", uint32_t(0)) != 0u;
   note80211("LQM event 39 (184 B): %s (piano-wifi-lqm-event=%u)", fLqmEventEnabled ? "enabled" : "disabled", unsigned(lqmEvent != 0));
   arm(fAttachCall, kAttachTickMs);
   arm(fAssociationCall, kAssociationTickMs);
@@ -1084,8 +1088,9 @@ void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
     // this profile because selector 5 reports no IOUC event pipe.
     if (power) {
       self->postEvent(pianowifi::a80211::kEvScanCacheUpdated);
-      note80211("%s: PianoWifiPowerAckV2 scan cache updated BSD event %u posted before scan done", self->fIfName,
-                unsigned(pianowifi::a80211::kEvScanCacheUpdated));
+      if (self->fDebugLog)
+        note80211("%s: PianoWifiPowerAckV2 scan cache updated BSD event %u posted before scan done", self->fIfName,
+                  unsigned(pianowifi::a80211::kEvScanCacheUpdated));
     }
     self->postEvent(pianowifi::a80211::kEvScanDone);
   }
@@ -1293,10 +1298,11 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   // waits for AUTHORIZE so configd cannot start DHCP early.
   const auto events = associationEvents(old, next, raw.user_stop);
   for (unsigned i = 0; i < events.count; ++i) postEvent(events.codes[i], link);
-  note80211("%s: association state %s (channel %u, %u MHz, phy %u, mcs %u, nss %u, rssi %d, rate %u; events emitted)",
-            fIfName, next.associated ? (next.authorized ? "authorized" : "associated") : "idle",
-            unsigned(next.channel), unsigned(next.bandwidthMhz), unsigned(next.phyKind), unsigned(next.mcs),
-            unsigned(next.nss), int(next.rssi), unsigned(next.rate));
+  if (shouldLogAssociationState(events))
+    note80211("%s: association state %s (channel %u, %u MHz, phy %u, mcs %u, nss %u, rssi %d, rate %u; events emitted)",
+              fIfName, next.associated ? (next.authorized ? "authorized" : "associated") : "idle",
+              unsigned(next.channel), unsigned(next.bandwidthMhz), unsigned(next.phyKind), unsigned(next.mcs),
+              unsigned(next.nss), int(next.rssi), unsigned(next.rate));
   IOLockUnlock(fSyncLock);
 }
 
@@ -1750,7 +1756,8 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
     records = fUcScanRecords;
     fUcScanActive = false;
     IOLockUnlock(fLock);
-    note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
+    if (fDebugLog)
+      note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
   }
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
   if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))

@@ -69,7 +69,8 @@ class PianoWifi80211Uc : public IOUserClient {
   task_t fTask = nullptr;
   uint32_t fType = 0;
   uint64_t fCalls = 0;
-  uint32_t fSeen = 0;   // bit per selector below kUcSelMax, for one line each
+  uint32_t fSeen = 0;       // bit per selector below kUcSelMax, for one line each
+  uint32_t fErrorSeen = 0;  // bit per selector below kUcSelMax, for first error line each
   bool fOwnerRetained = false;
  public:
   bool fCounted = false;
@@ -208,7 +209,10 @@ IOReturn PianoWifi80211Uc::externalMethod(uint32_t selector, IOExternalMethodArg
   }
   const bool first = selector < kUcSelMax && !(fSeen & (1u << selector));
   if (selector < kUcSelMax) fSeen |= 1u << selector;
-  if (first || result != kIOReturnSuccess)
+  const bool firstError =
+      result != kIOReturnSuccess && selector < kUcSelMax && !(fErrorSeen & (1u << selector));
+  if (result != kIOReturnSuccess && selector < kUcSelMax) fErrorSeen |= 1u << selector;
+  if (first || firstError || (fOwner->debugLog() && result != kIOReturnSuccess))
     fOwner->noteSelector(selector, inBytes, inDescriptorBytes, outBytes, outDescriptorBytes, args->scalarInputCount,
                          args->scalarOutputCount, requestType, answered, result, fCalls);
   return result;
