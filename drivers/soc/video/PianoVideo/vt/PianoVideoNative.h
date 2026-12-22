@@ -24,6 +24,7 @@ struct EncConfig {
   uint32_t codec = 1; // 1 = Avc, 3 = Hevc
   uint32_t width = 1280, height = 720, bitrate = 4000000, fps = 30, gop = 60;
   bool realTime = true;
+  bool tenBit = false; // HEVC Main10 (x420 / P010)
 };
 struct EncPacket {
   const uint8_t *bytes = nullptr;
@@ -39,6 +40,7 @@ int32_t piano_video_native_quarantine_reason(void);
 bool piano_video_native_dma_coherent(void);
 bool piano_video_native_zc_enabled(void);
 bool piano_video_native_enc_enabled(void);
+bool piano_video_native_enc10_enabled(void);
 bool piano_video_native_vp9_enabled(void);
 bool piano_video_native_av1_enabled(void);
 bool piano_video_native_hevc10_enabled(void);

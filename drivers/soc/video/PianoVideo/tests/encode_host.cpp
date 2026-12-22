@@ -643,8 +643,10 @@ static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint
         pCodec->data.size() == 1u && pCodec->data[0] == (isHevc ? 4u : 2u));
   auto *pStage = owner.findProp(enc::kPropStage, enc::kPortNone);
   auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
-  CHECK(pStage && pStage->data[0] == 2u && pPipe && pPipe->data[0] == enc::kEncDefaultPipe &&
-        enc::kEncDefaultPipe == 1u);
+  const uint32_t expectPipe = enc::autoPipe(codec, w, h);
+  CHECK(pStage && pStage->data[0] == 2u && pPipe && pPipe->data[0] == expectPipe);
+  if (isHevc && w >= 3840u && h >= 2160u) CHECK(expectPipe == 2u);
+  else CHECK(expectPipe == 1u);
 
   // Verify RAW input port (Port 2) properties.
   auto *pFmt = owner.findProp(enc::kPropColorFormat, enc::kPortRaw);
@@ -906,6 +908,129 @@ static void testEncDiagOverrides()
   CHECK(sh.shutdown() == 0);
 }
 
+static void testHevc10BitAndAdaptivePipe()
+{
+  namespace enc = pianovideo::encode;
+  namespace ses = pianovideo::session;
+  namespace vte = pianovideo::vtenc;
+
+  // 1. Adaptive pipe auto-selection & explicit override.
+  CHECK(enc::autoPipe(enc::Codec::Hevc, 3840u, 2160u) == 2u);
+  CHECK(enc::autoPipe(enc::Codec::Hevc, 4096u, 2160u) == 2u);
+  CHECK(enc::autoPipe(enc::Codec::Hevc, 1920u, 1080u) == 1u);
+  CHECK(enc::autoPipe(enc::Codec::Hevc, 1280u, 720u) == 1u);
+  CHECK(enc::autoPipe(enc::Codec::Hevc, 2048u, 1088u) == 1u);
+  CHECK(enc::autoPipe(enc::Codec::Avc, 3840u, 2160u) == 1u);
+  CHECK(enc::autoPipe(enc::Codec::Avc, 4096u, 2160u) == 1u);
+  CHECK(enc::autoPipe(enc::Codec::Avc, 1920u, 1080u) == 1u);
+
+  enc::Config ov;
+  ov.codec = enc::Codec::Hevc; ov.width = 3840u; ov.height = 2160u;
+  ov.diagPipe = 0u; CHECK(enc::resolvePipe(ov) == 2u);
+  ov.diagPipe = 1u; CHECK(enc::resolvePipe(ov) == 1u);
+  ov.codec = enc::Codec::Avc; ov.diagPipe = 0u; CHECK(enc::resolvePipe(ov) == 1u);
+  ov.diagPipe = 2u; CHECK(enc::resolvePipe(ov) == 2u);
+
+  // 2. H.264 10-bit encode must be rejected cleanly by layout and session open.
+  {
+    ses::Layout badL;
+    enc::Config badCfg;
+    badCfg.codec = enc::Codec::Avc;
+    badCfg.width = 1920u; badCfg.height = 1080u; badCfg.tenBit = true;
+    CHECK(!enc::initEncLayout(badL, badCfg));
+    EncMockOwner o;
+    o.layout.init();
+    enc::Session<EncMockOwner> s(o, o.layout);
+    CHECK(s.openAndStart(0x564500b0u, badCfg) == -12910);
+  }
+
+  // 3. HEVC 10-bit Main10 (x420 / P010) layout, HFI properties, submit rowBytes, and adaptive pipe.
+  struct Dim { uint32_t w, h; };
+  const Dim kDims[] = {{1920u, 1080u}, {3840u, 2160u}};
+  for (const Dim &d : kDims) {
+    const uint32_t w = d.w, h = d.h;
+    const uint32_t cw = ses::alignUp(w, 32u), ch = ses::alignUp(h, 32u);
+    EncMockOwner owner;
+    enc::Config cfg;
+    cfg.codec = enc::Codec::Hevc;
+    cfg.width = w; cfg.height = h;
+    cfg.bitrate = 25000000u; cfg.fps = 30u; cfg.gop = 30u;
+    cfg.tenBit = true;
+    CHECK(enc::initEncLayout(owner.layout, cfg));
+    CHECK(owner.layout.tenBit);
+    CHECK(owner.layout.rawCap == ses::p010Bytes(cw, ch));
+    CHECK(owner.layout.dpbCap == ses::dpbTp10UbwcBytes(cw, ch, true) * 4u + 4096u);
+    CHECK(owner.layout.arenaBytes <= ses::kMaxArenaBytes);
+    owner.allocArena();
+
+    enc::Session<EncMockOwner> s(owner, owner.layout);
+    CHECK(s.openAndStart(0x564500b1u, cfg) == 0);
+    auto *pFmt = owner.findProp(enc::kPropColorFormat, enc::kPortRaw);
+    auto *pStr = owner.findProp(enc::kPropLinearStrideScanline, enc::kPortRaw);
+    auto *pProf = owner.findProp(enc::kPropProfile, enc::kPortBitstream);
+    auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
+    const uint32_t expectPixStr = ses::p010Stride(w) / 2u;
+    CHECK(pFmt && pFmt->data[0] == enc::kColorFmtP010 && enc::kColorFmtP010 == 3u);
+    CHECK(pStr && pStr->data.size() == 2u &&
+          pStr->data[0] == ((expectPixStr << 16) | ses::p010Scanlines(h)) &&
+          pStr->data[1] == ((expectPixStr << 16) | ses::p010UvScanlines(h)));
+    CHECK(pProf && pProf->data[0] == 1u); // HEVC Main10
+    CHECK(pPipe && pPipe->data[0] == (w >= 3840u ? 2u : 1u));
+
+    // Reject undersized 8-bit stride on a 10-bit session; accept full P010 stride.
+    std::vector<uint8_t> y(size_t(w) * 2u * h, 0x40u), uv(size_t(w) * 2u * ((h + 1u) / 2u), 0x80u);
+    CHECK(s.submit(y.data(), w, uv.data(), w, w, h, 1ull, true) == -22);
+    owner.sent.clear();
+    CHECK(s.submit(y.data(), w * 2u, uv.data(), w * 2u, w, h, 2ull, true) == 0);
+    bool sawRaw10 = false;
+    for (const auto &pkt : owner.sent)
+      if (pkt.type == enc::CmdBuffers && pkt.data[0] == ses::Raw)
+        sawRaw10 = (pkt.data[7] == ses::p010Bytes(cw, ch));
+    CHECK(sawRaw10);
+    CHECK(s.shutdown() == 0);
+  }
+
+  // 4. convertAnnexB(..., tenBit=true) emits 10-bit Main10 hvcC record.
+  {
+    const uint8_t annexB[] = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01,
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x72,
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf, 0x08
+    };
+    uint8_t hvcc[256] = {}, cfg[256] = {};
+    uint32_t hvccLen = 0, cfgLen = 0;
+    bool isKey = false;
+    CHECK(enc::convertAnnexB(enc::Codec::Hevc, annexB, sizeof annexB,
+                             hvcc, sizeof hvcc, hvccLen, cfg, sizeof cfg, cfgLen, isKey, true));
+    CHECK(cfg[1] == 0x02u && cfg[16] == 0xfdu && cfg[17] == 0xfau && cfg[18] == 0xfau);
+  }
+
+  // 5. Epba 10-bit attributes advertise x420 + BytesPerRowAlignment=256 + ProfileLevel matchers.
+  {
+    CHECK(vte::isHevcMain10ProfileLevel("HEVC_Main10_AutoLevel"));
+    CHECK(vte::isHevcMain10ProfileLevel("HEVC_Main10_5_1"));
+    CHECK(!vte::isHevcMain10ProfileLevel("HEVC_Main_AutoLevel"));
+    CHECK(vte::isHevcMain8ProfileLevel("HEVC_Main_AutoLevel"));
+    CHECK(!vte::isHevcMain8ProfileLevel("HEVC_Main10_AutoLevel"));
+
+    vtwire::Plist p;
+    const int top = vte::buildEpbaAttributes(p, 3840, 2160, true);
+    uint8_t bp[512] = {};
+    const uint32_t bn = p.write(top, bp, sizeof bp);
+    CHECK(bn > 40u);
+    vte::BplistReader br;
+    CHECK(br.parse(bp, bn));
+    bool sawAlign256 = false;
+    br.forEachDict(br.topObject, [&](const char *k, uint64_t vRef) {
+      int64_t iv = 0;
+      if (!strcmp(k, "BytesPerRowAlignment") && br.asNumber(vRef, iv)) sawAlign256 = (iv == 256);
+      return true;
+    });
+    CHECK(sawAlign256);
+  }
+}
+
 static void testEncHfiGen2Contract()
 {
   testAutoLevels();
@@ -917,6 +1042,7 @@ static void testEncHfiGen2Contract()
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 2048, 1088);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 3840, 2160);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 3840, 2160);
+  testHevc10BitAndAdaptivePipe();
   testEncDiagOverrides();
   testEncHfiGen2ErrorAndDiag();
 }

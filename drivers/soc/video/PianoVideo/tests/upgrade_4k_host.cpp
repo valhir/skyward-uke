@@ -351,6 +351,15 @@ void testOppGovernor()
   CHECK(selectBase(3840u, 2160u, 30u, 8u, false) == 4u); // 444 MHz
   CHECK(selectBase(3840u, 2160u, 60u, 8u, false) == 5u); // 533 MHz
   CHECK(selectBase(3840u, 2160u, 30u, 10u, false) == 5u); // 10-bit 4K -> 533 MHz
+  // Encode paths: 4K HEVC & 4K H.264 always select OPP 5 (533 MHz); sub-4K floor is OPP 2 (338 MHz).
+  CHECK(selectBase(1280u, 720u, 30u, 8u, true) == 2u);
+  CHECK(selectBase(1920u, 1080u, 30u, 8u, true) == 2u);
+  CHECK(selectBase(3840u, 2160u, 24u, 8u, true) == 5u);
+  CHECK(selectBase(3840u, 2160u, 30u, 8u, true) == 5u);
+  CHECK(selectBase(3840u, 2160u, 60u, 8u, true) == 5u);
+  CHECK(selectBase(4096u, 2160u, 30u, 8u, true) == 5u);
+  CHECK(selectBase(2160u, 3840u, 30u, 8u, true) == 5u);
+  CHECK(selectBase(3840u, 2160u, 30u, 10u, true) == 5u);
 
   Governor g;
   g.init(2u, 0u, 5u, 1000ull);

@@ -61,6 +61,7 @@ constexpr uint32_t kPropTotalPeakBitrate = 0x0300017cu;
 constexpr uint32_t kPropComvBufCount = 0x03000193u;
 
 constexpr uint32_t kColorFmtNv12 = 1u;
+constexpr uint32_t kColorFmtP010 = 3u;
 constexpr uint32_t kColorInfoBt709LimitedDefault = 0x14000003u;
 constexpr uint32_t kRateControlVbrCfr = 0u;
 constexpr uint32_t kRateControlCbrCfr = 1u;
@@ -89,8 +90,9 @@ struct Config {
   uint32_t fps = 30;
   uint32_t gop = 60;
   bool realTime = true;
+  bool tenBit = false; // HEVC Main10 (x420 / P010) opt-in; strictly false for H.264 & 8-bit 420v/420f
   // Runtime diagnostic overrides (defaults preserve verified SM8635 auto behavior).
-  uint32_t diagPipe = 0;                        // 0 = auto (kEncDefaultPipe=1), 1..kEncPipes explicit
+  uint32_t diagPipe = 0;                        // 0 = auto (4K HEVC->2, else 1), 1..kEncPipes explicit
   uint32_t diagStage = 0;                       // 0 = auto (2), 1..2 explicit
   int32_t diagProfile = -1;                     // -1 = auto (HEVC Main=0, AVC High=4), >=0 explicit
   int32_t diagLevel = -1;                       // -1 = auto (bitrate-aware), >=0 explicit
@@ -101,6 +103,15 @@ struct Config {
 constexpr uint32_t kEncSlots = 4u;
 constexpr uint32_t kEncPipes = kVppPipes; // SM8635 cliffs Iris 3.0 2-pipe core (max explicit override / BIN sizing)
 constexpr uint32_t kEncDefaultPipe = 1u;  // Verified on vpu30_2v.mbn: pipe=2 rejected on H.264 & non-4K HEVC (port 1 rc=-19)
+constexpr uint32_t kEncPipe4kHevc = 2u;   // Verified on winZ24: 4K HEVC accepts pipe=2
+constexpr uint32_t autoPipe(Codec c, uint32_t w, uint32_t h)
+{
+  return (c == Codec::Hevc && w >= 3840u && h >= 2160u) ? kEncPipe4kHevc : kEncDefaultPipe;
+}
+constexpr uint32_t resolvePipe(const Config &cfg)
+{
+  return (cfg.diagPipe >= 1u && cfg.diagPipe <= kEncPipes) ? cfg.diagPipe : autoPipe(cfg.codec, cfg.width, cfg.height);
+}
 constexpr uint32_t kEncArpBytes = 0x32000u; // msm_vidc_encoder_arp_size_iris33
 constexpr uint32_t kEncIrqWaitMs = virq::kDefaultSliceMs; // 10 ms SPI 174 wait slice (eliminates 1 kHz poll)
 constexpr uint32_t kEncPollFallbackMs = 2u;               // safe fallback when SPI 174 is unavailable/storm-tripped
@@ -189,7 +200,10 @@ inline void cleanDmaRangeIfNonCoherent(Hw &hw, const void *ptr, uint64_t bytes)
   if (!isDmaCoherent(hw)) detail::CacheMaint<Hw>::clean(hw, ptr, bytes);
 }
 
-constexpr uint32_t encRawBytes(uint32_t w, uint32_t h) { return session::nv12Bytes(w, h); }
+constexpr uint32_t encRawBytes(uint32_t w, uint32_t h, bool tenBit = false)
+{
+  return tenBit ? session::p010Bytes(w, h) : session::nv12Bytes(w, h);
+}
 constexpr uint32_t encBitstreamBytes(uint32_t w, uint32_t h)
 {
   const uint32_t est = session::alignUp(w * h, 4096u);
@@ -232,16 +246,17 @@ constexpr uint32_t encLineBytes(Codec c, uint32_t w, uint32_t h)
 {
   return session::lineBytesFor(c == Codec::Avc ? session::Codec::Avc : session::Codec::Hevc, w, h);
 }
-constexpr uint32_t encRefPicBytes(uint32_t w, uint32_t h)
+constexpr uint32_t encRefPicBytes(uint32_t w, uint32_t h, bool tenBit = false)
 {
+  if (tenBit) return session::dpbTp10UbwcBytes(w, h, true);
   const uint32_t lumaChroma = (session::alignUp(h, 32u) + session::alignUp(h >> 1, 32u)) * session::alignUp(w, 128u);
   const uint32_t meta = session::alignUp(session::alignUp((w + 31u) / 32u, 64u) * session::alignUp((h + 7u) / 8u, 16u), 4096u);
   return lumaChroma + 2u * meta;
 }
-constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h)
+constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h, bool tenBit = false)
 {
   // Single encoder DPB/SCRATCH_2 reconstructed reference pool (kNumRef=1 -> 4 pictures + 4 KiB).
-  return encRefPicBytes(w, h) * 4u + 4096u;
+  return encRefPicBytes(w, h, tenBit) * 4u + 4096u;
 }
 
 constexpr uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate = 0)
@@ -283,17 +298,18 @@ inline bool initEncLayout(session::Layout &layout, const Config &cfg)
   if (cfg.width < 128u || cfg.height < 96u || cfg.width > 4096u || cfg.height > 4096u ||
       uint64_t(cfg.width) * uint64_t(cfg.height) > 4096ull * 2176ull || (cfg.width & 1u) || (cfg.height & 1u))
     return false;
+  if (cfg.tenBit && cfg.codec != Codec::Hevc) return false;
   const uint32_t lcu = (cfg.codec == Codec::Hevc) ? 32u : 16u;
   layout.used = 0;
   layout.bytes = 0;
   layout.codec = (cfg.codec == Codec::Avc) ? session::Codec::Avc : session::Codec::Hevc;
-  layout.tenBit = false;
+  layout.tenBit = cfg.tenBit;
   layout.maxWidth = alignUp(cfg.width, lcu);
   layout.maxHeight = alignUp(cfg.height, lcu);
   layout.maxN = kEncSlots;
   layout.persistCap = kEncArpBytes;
-  layout.dpbCap = encDpbBytes(layout.maxWidth, layout.maxHeight);
-  layout.rawCap = encRawBytes(layout.maxWidth, layout.maxHeight);
+  layout.dpbCap = encDpbBytes(layout.maxWidth, layout.maxHeight, cfg.tenBit);
+  layout.rawCap = encRawBytes(layout.maxWidth, layout.maxHeight, cfg.tenBit);
   const uint32_t bsCap = encBitstreamBytes(layout.maxWidth, layout.maxHeight);
 
   // HFI Gen2 encoder port contract: ARP on port 0; internal scratch + DPB pool + BITSTREAM on port 1; RAW on port 2.
@@ -328,7 +344,8 @@ constexpr uint32_t cc(const char (&s)[5])
 // ISO 14496-15 avcC or hvcC configuration record into cfgOut (setting cfgLen > 0).
 inline bool convertAnnexB(Codec codec, const uint8_t *src, uint32_t srcLen,
                           uint8_t *avccOut, uint32_t avccCap, uint32_t &avccLen,
-                          uint8_t *cfgOut, uint32_t cfgCap, uint32_t &cfgLen, bool &isKey)
+                          uint8_t *cfgOut, uint32_t cfgCap, uint32_t &cfgLen, bool &isKey,
+                          bool tenBit = false)
 {
   avccLen = 0;
   cfgLen = 0;
@@ -423,15 +440,15 @@ inline bool convertAnnexB(Codec codec, const uint8_t *src, uint32_t srcLen,
         if (got == 13u) {
           memcpy(cfgOut + 1u, ptl + 1u, 12u);
         } else {
-          cfgOut[1] = 0x01u; // general_profile_idc = Main (1)
+          cfgOut[1] = tenBit ? 0x02u : 0x01u; // general_profile_idc = Main10 (2) / Main (1)
           cfgOut[2] = 0x60u; // profile_compatibility_flags
           cfgOut[12] = 93u;  // general_level_idc fallback when synthetic SPS is short
         }
         cfgOut[13] = 0xf0u;
         cfgOut[15] = 0xfcu;
-        cfgOut[16] = 0xfcu;
-        cfgOut[17] = 0xf8u;
-        cfgOut[18] = 0xf8u;
+        cfgOut[16] = tenBit ? 0xfdu : 0xfcu; // chroma_format_idc = 1 (4:2:0) for Main10
+        cfgOut[17] = tenBit ? 0xfau : 0xf8u; // bitDepthLumaMinus8 (2 for 10-bit, 0 for 8-bit)
+        cfgOut[18] = tenBit ? 0xfau : 0xf8u; // bitDepthChromaMinus8 (2 for 10-bit, 0 for 8-bit)
         cfgOut[21] = 0x03u; // lengthSizeMinusOne = 3 (4 bytes)
         cfgOut[22] = 3u;    // 3 NAL arrays: VPS, SPS, PPS
         uint32_t o = 23u;
@@ -642,10 +659,16 @@ class Session {
     if (wait([this, target] { return o.mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead) == target; })) return error;
 
     const bool isHevc = (cfg.codec == Codec::Hevc);
+    if (cfg.tenBit && !isHevc) return fail(-12910);
+    const bool tenBit = cfg.tenBit;
     const uint32_t lcu = isHevc ? 32u : 16u;
     const uint32_t w = cfg.width, h = cfg.height;
     const uint32_t cw = session::alignUp(w, lcu), ch = session::alignUp(h, lcu);
-    const uint32_t yStr = session::nv12Stride(w), yScan = session::nv12Scanlines(h), uvScan = session::nv12UvScanlines(h);
+    const uint32_t colorFmt = tenBit ? kColorFmtP010 : kColorFmtNv12;
+    const uint32_t yStrBytes = tenBit ? session::p010Stride(w) : session::nv12Stride(w);
+    const uint32_t yStr = tenBit ? (yStrBytes / 2u) : yStrBytes;
+    const uint32_t yScan = tenBit ? session::p010Scanlines(h) : session::nv12Scanlines(h);
+    const uint32_t uvScan = tenBit ? session::p010UvScanlines(h) : session::nv12UvScanlines(h);
     const uint32_t rawRes = (w << 16) | h;
     const uint32_t bsRes = (cw << 16) | ch;
     const uint32_t cropRight = (cw > w) ? (cw - w) : 0u;
@@ -655,9 +678,11 @@ class Session {
     const uint32_t bitrate = cfg.bitrate < 250000u ? 250000u : (cfg.bitrate > 160000000u ? 160000000u : cfg.bitrate);
     const uint32_t gop = cfg.gop > 0u ? (cfg.gop - 1u) : 59u;
     const uint32_t flags = cfg.diagFlags;
-    const uint32_t pipeVal = (cfg.diagPipe >= 1u && cfg.diagPipe <= kEncPipes) ? cfg.diagPipe : kEncDefaultPipe;
+    const uint32_t pipeVal = resolvePipe(cfg);
     const uint32_t stageVal = (cfg.diagStage >= 1u && cfg.diagStage <= 2u) ? cfg.diagStage : 2u;
-    const uint32_t profile = (cfg.diagProfile >= 0) ? uint32_t(cfg.diagProfile) : (isHevc ? 0u : 4u); // HEVC Main / AVC High
+    const uint32_t profile = (cfg.diagProfile >= 0)
+                                 ? uint32_t(cfg.diagProfile)
+                                 : (isHevc ? (tenBit ? 1u : 0u) : 4u); // HEVC Main10=1 / Main=0 / AVC High=4
     const uint32_t level = (cfg.diagLevel >= 0)
                                ? uint32_t(cfg.diagLevel)
                                : (isHevc ? autoHevcLevel(w, h, fps, bitrate) : autoLevel(w, h, fps, bitrate));
@@ -665,7 +690,7 @@ class Session {
 
     // Session codec + input port (Port 2, RAW) properties. Encoders do NOT send CmdSubscribe.
     if (prop(kPropCodec, hfiCodecId(cfg.codec), kPortNone, kPayloadU32Enum) ||
-        prop(kPropColorFormat, kColorFmtNv12, kPortRaw, kPayloadU32Enum) ||
+        prop(kPropColorFormat, colorFmt, kPortRaw, kPayloadU32Enum) ||
         prop(kPropRawResolution, rawRes, kPortRaw, kPayload32Packed) ||
         pairProp(kPropCropOffsets, 0u, 0u, kPortRaw) ||
         pairProp(kPropLinearStrideScanline, (yStr << 16) | yScan, (yStr << 16) | uvScan, kPortRaw) ||
@@ -707,8 +732,8 @@ class Session {
         queueInternal(session::Dpb))
       return error;
 
-    o.hw.note("VEnc start sid %08x codec %u raw %ux%u bs %ux%u crop %ux%u fps %u br %u prof %u lvl %u stg %u pipe %u rc %u dbg %#x flags %#x",
-              sessionId, hfiCodecId(cfg.codec), w, h, cw, ch, cropRight, cropBottom, fps, bitrate,
+    o.hw.note("VEnc start sid %08x codec %u %ubit raw %ux%u bs %ux%u crop %ux%u fps %u br %u prof %u lvl %u stg %u pipe %u rc %u dbg %#x flags %#x",
+              sessionId, hfiCodecId(cfg.codec), tenBit ? 10u : 8u, w, h, cw, ch, cropRight, cropBottom, fps, bitrate,
               profile, level, stageVal, pipeVal, rcMode, cfg.diagDbgMask, flags);
 
     // Start both ports (RAW=2 then BITSTREAM=1), wait for BOTH ACKs, then pre-queue BITSTREAM output buffers.
@@ -747,16 +772,20 @@ class Session {
     auto *rb = layout.find(session::Raw, unsigned(freeIdx));
     if (!rb || rb->queued) return fail(kErrHfi);
 
+    const bool tenBit = cfg.tenBit;
+    const uint32_t bpp = tenBit ? 2u : 1u;
+    const uint32_t rowBytes = w * bpp;
+    if (yStride < rowBytes || uvStride < rowBytes) return -22;
     const uint32_t lcu = (cfg.codec == Codec::Hevc) ? 32u : 16u;
     const uint32_t cw = session::alignUp(w, lcu), ch = session::alignUp(h, lcu);
-    const uint32_t dstStride = session::nv12Stride(cw);
-    const uint32_t dstUvOff = session::nv12UvOffset(cw, ch);
+    const uint32_t dstStride = tenBit ? session::p010Stride(cw) : session::nv12Stride(cw);
+    const uint32_t dstUvOff = tenBit ? session::p010UvOffset(cw, ch) : session::nv12UvOffset(cw, ch);
     uint8_t *dstY = const_cast<uint8_t *>(o.dma.arena) + rb->off;
     uint8_t *dstUv = dstY + dstUvOff;
-    for (uint32_t y = 0; y < h; ++y) memcpy(dstY + uint64_t(y) * dstStride, yPlane + uint64_t(y) * yStride, w);
+    for (uint32_t y = 0; y < h; ++y) memcpy(dstY + uint64_t(y) * dstStride, yPlane + uint64_t(y) * yStride, rowBytes);
     const uint32_t uvRows = (h + 1u) / 2u;
-    for (uint32_t y = 0; y < uvRows; ++y) memcpy(dstUv + uint64_t(y) * dstStride, uvPlane + uint64_t(y) * uvStride, w);
-    const uint32_t filled = session::nv12Bytes(cw, ch);
+    for (uint32_t y = 0; y < uvRows; ++y) memcpy(dstUv + uint64_t(y) * dstStride, uvPlane + uint64_t(y) * uvStride, rowBytes);
+    const uint32_t filled = encRawBytes(cw, ch, tenBit);
     if (filled > rb->capacity) return fail(kErrHfi);
     cleanDmaRangeIfNonCoherent(o.hw, dstY, filled);
     o.hw.barrier();
