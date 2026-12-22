@@ -567,8 +567,6 @@ static void evaluate_and_apply(bridge_ctx_t *ctx, const char *trigger) {
         }
 
         int saved_errno = errno;
-        ctx->last_applied_mode = mode;
-        ctx->has_applied = true;
         if (saved_errno == ENOENT) {
             if (!ctx->enoent_logged || ctx->verbose || ctx->once) {
                 ctx->enoent_logged = true;

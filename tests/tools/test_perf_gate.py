@@ -351,6 +351,7 @@ class TestPerfGate(unittest.TestCase):
         cand = _passing_candidate()
         cand["subsystems"] = {
             "wifi": {"tcp_MBps": 19.9, "rtt_p50_ms": 10.5},
+            "bluetooth": {"disconnects": 0, "timeouts": 0, "error_count": 0},
         }
         verdict = perf_gate.evaluate(cand, self.baseline, phase=2)
         self.assertFalse(verdict["gate_pass"])
@@ -371,6 +372,7 @@ class TestPerfGate(unittest.TestCase):
         )
         cand = _passing_candidate()
         cand["subsystems"] = {
+            "wifi": {"tcp_MBps": 40.0, "rtt_p50_ms": 2.0},
             "storage": {
                 "seq_read_MBps": 900.0,
                 "seq_write_MBps": 500.0,
@@ -401,6 +403,8 @@ class TestPerfGate(unittest.TestCase):
     def test_subsystems_audio_placeholder_nonblocking_until_baselined(self) -> None:
         cand = _passing_candidate()
         cand["subsystems"] = {
+            "wifi": {"tcp_MBps": 40.0, "rtt_p50_ms": 2.0},
+            "bluetooth": {"disconnects": 0, "timeouts": 0, "error_count": 0},
             "audio": {"audio_xruns": 5, "audio_underruns": 2},
         }
         verdict = perf_gate.evaluate(cand, self.baseline, phase=2)
@@ -459,6 +463,21 @@ class TestPerfGate(unittest.TestCase):
         with self.assertRaises(perf_gate.SchemaError) as bctx:
             perf_gate.validate_record(deprecated_base, kind="baseline")
         self.assertIn("wifi_tcp_MBps_min", str(bctx.exception))
+
+    def test_subsystems_missing_expected_key_fails(self) -> None:
+        base = json.loads(json.dumps(self.baseline))
+        base["targets"]["subsystems"]["wifi_tcp_MBps_min"] = 25.0
+        base["targets"]["subsystems"]["storage_seq_read_MBps_min"] = 200.0
+        cand = _passing_candidate()
+        cand["subsystems"] = {"wifi": {"udp_MBps": 20.0}}
+        verdict = perf_gate.evaluate(cand, base, phase=2)
+        self.assertFalse(verdict["gate_pass"])
+        failed = {c["metric"] for c in verdict["checks"] if not c["pass"]}
+        self.assertIn("subsystems.wifi.tcp_MBps", failed)
+        self.assertIn("subsystems.storage.seq_read_MBps", failed)
+        self.assertTrue(
+            any("subsystems.wifi.tcp_MBps: missing expected metric" in f for f in verdict["failures"])
+        )
 
 
 if __name__ == "__main__":

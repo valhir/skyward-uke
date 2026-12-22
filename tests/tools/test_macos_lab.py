@@ -1175,42 +1175,87 @@ class MuyuLabDeltaTests(unittest.TestCase):
             root = Path(td)
             small = root / "small.BIN"
             large = root / "large.BIN"
-            small.write_bytes(b"\x01" * 4096)
-            large.write_bytes(b"\x01" * 8192)
-            patch = root / "size.delta.gz"
+            small_bytes = b"\x01" * 4096 + b"\x02" * 512
+            large_bytes = b"\x01" * 4096 + b"\x03" * 4096 + b"\x04" * 777
+            small.write_bytes(small_bytes)
+            large.write_bytes(large_bytes)
+            small_sha = hashlib.sha256(small_bytes).hexdigest()
+            large_sha = hashlib.sha256(large_bytes).hexdigest()
 
-            # 1. Host generator rejects mismatched sizes with exit 3 / size_mismatch.
-            p_gen = subprocess.run(
-                [str(MUYU_LAB), "delta", "generate", str(small), str(large), str(patch)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(p_gen.returncode, 3, p_gen.stderr + p_gen.stdout)
-            d_gen = json.loads(p_gen.stdout)
-            self.assertFalse(d_gen["ok"])
-            self.assertEqual(d_gen["error_code"], "size_mismatch")
-
-            # 2. Device deploy rejects tampered patch where target_size != base_size.
-            bad_patch = root / "tampered_size.delta.gz"
-            small_sha = hashlib.sha256(small.read_bytes()).digest()
-            bad_patch.write_bytes(self._make_raw_patch(
-                base_size=4096, target_size=8192,
-                base_sha=small_sha, target_sha=small_sha, entries=[],
-            ))
             esp = root / "esp"
             darwin = esp / "EFI" / "DARWIN"
             darwin.mkdir(parents=True)
-            (darwin / "BOOT.BIN").write_bytes(small.read_bytes())
 
+            # 1. Grow roundtrip: base_size < target_size via delta.py and muyu-lab deploy --delta.
+            grow_patch = root / "grow.delta.gz"
+            p_grow = subprocess.run(
+                [str(MUYU_LAB), "delta", "generate", str(small), str(large), str(grow_patch)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_grow.returncode, 0, p_grow.stderr + p_grow.stdout)
+            d_grow = json.loads(p_grow.stdout)
+            self.assertTrue(d_grow["ok"])
+            self.assertEqual(d_grow["base_size"], len(small_bytes))
+            self.assertEqual(d_grow["target_size"], len(large_bytes))
+
+            grow_out = root / "grow.out.BIN"
+            p_grow_app = subprocess.run(
+                [str(MUYU_LAB), "delta", "apply", str(grow_patch), str(small), str(grow_out),
+                 "--expect-sha256", large_sha],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_grow_app.returncode, 0, p_grow_app.stderr + p_grow_app.stdout)
+            d_grow_app = json.loads(p_grow_app.stdout)
+            self.assertEqual(d_grow_app["readback_sha256"], large_sha)
+            self.assertEqual(grow_out.read_bytes(), large_bytes)
+
+            (darwin / "BOOT.BIN").write_bytes(small_bytes)
+            p_dev_grow = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--delta", str(grow_patch),
+                 "--expect-sha256", large_sha, "--esp-mount", str(esp)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dev_grow.returncode, 0, p_dev_grow.stderr + p_dev_grow.stdout)
+            d_dev_grow = json.loads(p_dev_grow.stdout)
+            self.assertTrue(d_dev_grow["ok"])
+            self.assertEqual(d_dev_grow["boot_bin"]["readback_sha256"], large_sha)
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), large_bytes)
+
+            # 2. Shrink roundtrip: base_size > target_size via muyu-lab deploy --delta.
+            shrink_patch = root / "shrink.delta.gz"
+            p_shrink = subprocess.run(
+                [str(MUYU_LAB), "delta", "generate", str(large), str(small), str(shrink_patch)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_shrink.returncode, 0, p_shrink.stderr + p_shrink.stdout)
+            p_dev_shrink = subprocess.run(
+                [str(MUYU_LAB), "deploy", "--delta", str(shrink_patch),
+                 "--expect-sha256", small_sha, "--esp-mount", str(esp)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_dev_shrink.returncode, 0, p_dev_shrink.stderr + p_dev_shrink.stdout)
+            d_dev_shrink = json.loads(p_dev_shrink.stdout)
+            self.assertTrue(d_dev_shrink["ok"])
+            self.assertEqual(d_dev_shrink["boot_bin"]["bytes"], len(small_bytes))
+            self.assertEqual(d_dev_shrink["boot_bin"]["readback_sha256"], small_sha)
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), small_bytes)
+
+            # 3. Tampered patch where target_size doesn't match actual content still fails & falls back.
+            bad_patch = root / "tampered_size.delta.gz"
+            small_sha_raw = hashlib.sha256(small_bytes).digest()
+            bad_patch.write_bytes(self._make_raw_patch(
+                base_size=len(small_bytes), target_size=len(large_bytes),
+                base_sha=small_sha_raw, target_sha=small_sha_raw, entries=[],
+            ))
             p_dev = subprocess.run(
                 [str(MUYU_LAB), "deploy", "--delta", str(bad_patch), "--esp-mount", str(esp)],
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(p_dev.returncode, 0)
             d_dev = json.loads(p_dev.stdout)
-            self.assertEqual(d_dev["boot_bin"]["error_code"], "size_mismatch")
+            self.assertFalse(d_dev["ok"])
 
-            # 3. With --boot-bin present, target_size mismatch falls back to full stream.
-            large_sha = hashlib.sha256(large.read_bytes()).hexdigest()
+            # 4. With --boot-bin present, corrupt/mismatched delta falls back to full stream.
             p_fb = subprocess.run(
                 [
                     str(MUYU_LAB), "deploy",
@@ -1226,7 +1271,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertTrue(d_fb["ok"])
             self.assertTrue(d_fb["fallback_used"])
             self.assertEqual(d_fb["method"], "full")
-            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), large.read_bytes())
+            self.assertEqual((darwin / "BOOT.BIN").read_bytes(), large_bytes)
 
     def test_iterate_prefers_delta_and_falls_back_on_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1324,7 +1369,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             log2 = cmd_log.read_text(encoding="utf-8")
             self.assertIn("--legacy-swap --boot-bin", log2)
 
-            # 3. Size mismatch between matching base and new target -> falls back to full stream.
+            # 3. Unequal size between matching base and new target -> delta succeeds & cleans up /tmp.
             cmd_log.write_text("", encoding="utf-8")
             bigger_target = target_bytes + b"\x77" * 512
             (out_dir / "BOOT.BIN").write_bytes(bigger_target)
@@ -1334,7 +1379,7 @@ class MuyuLabDeltaTests(unittest.TestCase):
             p3 = subprocess.run(
                 [
                     str(ITERATE_SH), "--host", "127.0.0.1",
-                    "--output", str(out_dir), "--tag", "delta-szfb",
+                    "--output", str(out_dir), "--tag", "delta-szgrow",
                     "--skip-build", "--skip-reboot", "--skip-bench",
                     "--json-out", str(rep3),
                 ],
@@ -1343,8 +1388,9 @@ class MuyuLabDeltaTests(unittest.TestCase):
             self.assertEqual(p3.returncode, 0, p3.stderr + p3.stdout)
             d3 = json.loads(rep3.read_text(encoding="utf-8"))
             self.assertEqual(d3["verdict"], "PASS")
-            self.assertIn("full sha256=", d3["steps"]["deploy"]["detail"])
+            self.assertIn("delta ESP deploy verified", d3["steps"]["deploy"]["detail"])
             self.assertEqual((darwin / "BOOT.BIN").read_bytes(), bigger_target)
+            self.assertIn("rm -f /tmp/BOOT.BIN.delta.gz", cmd_log.read_text(encoding="utf-8"))
 
             # 4. --no-delta skips delta probe/generation and uses full stream directly.
             cmd_log.write_text("", encoding="utf-8")

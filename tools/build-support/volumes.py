@@ -58,8 +58,8 @@ def data_cache_key(data_digest, size_mib, os_sha256, tools):
         'tools': _image_tools_digest(tools),
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    state.update((IMAGE / 'build_volumes.py').read_bytes())
-    state.update((IMAGE / 'bringup/offline-services.sh').read_bytes())
+    for rel in ('build_volumes.py', 'seed_settings.py', 'disabled-jobs', 'data-template.sh', 'bringup/offline-services.sh'):
+        state.update(rel.encode() + b'\0' + (IMAGE / rel).read_bytes() + b'\0')
     return state.hexdigest()
 
 

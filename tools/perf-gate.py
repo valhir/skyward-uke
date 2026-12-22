@@ -579,11 +579,26 @@ def evaluate(
     else:
         for sec, fld, tkey, direction, _vkind, unit, is_audio in SUBSYSTEM_METRIC_SPECS:
             sec_obj = subsys.get(sec)
+            threshold = sub_targets.get(tkey)
+            metric_name = f"subsystems.{sec}.{fld}"
             if not isinstance(sec_obj, dict) or sec_obj.get(fld) is None:
+                if threshold is not None and not is_audio:
+                    checks.append(
+                        {
+                            "metric": metric_name,
+                            "value": None,
+                            "baseline": None,
+                            "threshold": threshold,
+                            "unit": unit,
+                            "gating": True,
+                            "pass": False,
+                        }
+                    )
+                    failures.append(
+                        f"{metric_name}: missing expected metric (baseline target '{tkey}' = {threshold} {unit})"
+                    )
                 continue
             val = sec_obj[fld]
-            metric_name = f"subsystems.{sec}.{fld}"
-            threshold = sub_targets.get(tkey)
             if threshold is None:
                 checks.append(
                     {

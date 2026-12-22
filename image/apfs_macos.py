@@ -519,13 +519,11 @@ def stage_system(disk, os_image, overlay_tar, log_path):
 def stage_data(disk, os_image, overlay_tar, settings, log_path):
     sys.path.insert(0, str(HERE))
     import seed_settings as seed
-    premounted = []
-    if settings.get('auto_login'):
-        board = tomllib.loads((HERE.parent / 'boards/muyu/board.toml').read_text())
-        premounted = [
-            board['payload']['adt']['root_match_volume_uuid'],
-            board['adt']['chosen']['string']['owner-systemos-uuid'],
-        ]
+    board = tomllib.loads((HERE.parent / 'boards/muyu/board.toml').read_text())
+    premounted = [
+        board['payload']['adt']['root_match_volume_uuid'],
+        board['adt']['chosen']['string']['owner-systemos-uuid'],
+    ]
     meta = json.dumps({
         'seed_user': settings.get('user', ''),
         'seed_templates': seed.user_templates(settings),

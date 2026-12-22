@@ -243,7 +243,8 @@ else
             deploy_detail=""
             if [ -n "$HOST_BOOT_SHA" ] && [ "$USE_DELTA" = "1" ] && [ -f "$DELTA_PY" ]; then
                 REMOTE_BOOT_PATH="/Volumes/${ESP_LABEL}/EFI/DARWIN/BOOT.BIN"
-                REMOTE_BASE_SHA="$(ssh_run "shasum -a 256 ${REMOTE_BOOT_PATH} 2>/dev/null | awk '{print \$1}'" 2>/dev/null | tr 'A-F' 'a-f' | tr -d ' \t\r\n' || true)"
+                # Auto-mount the ESP before hashing when it is not yet mounted at /Volumes/<label>.
+                REMOTE_BASE_SHA="$(ssh_run "if [ ! -f ${REMOTE_BOOT_PATH} ]; then sudo diskutil mount ${ESP_LABEL} >/dev/null 2>&1 || true; fi; shasum -a 256 ${REMOTE_BOOT_PATH} 2>/dev/null | awk '{print \$1}'" 2>/dev/null | tr 'A-F' 'a-f' | tr -d ' \t\r\n' || true)"
                 if [[ "$REMOTE_BASE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
                     MATCHED_BASE=""
                     for cand in "$BASE_BOOT_BIN" "${OUTPUT_DIR}/BOOT.BIN.last-deployed" "${OUTPUT_DIR}/BOOT.PREV.BIN" "${OUTPUT_DIR}/BOOT.BIN.prev"; do
@@ -266,8 +267,9 @@ else
                             else
                                 printf '[iterate] delta deploy failed; falling back to full BOOT.BIN stream\n' >&2
                             fi
+                            ssh_run "rm -f /tmp/BOOT.BIN.delta.gz" >/dev/null 2>&1 || true
                         else
-                            printf '[iterate] delta generation failed (size mismatch or error); falling back to full BOOT.BIN stream\n' >&2
+                            printf '[iterate] delta generation failed; falling back to full BOOT.BIN stream\n' >&2
                         fi
                     else
                         printf '[iterate] no local base BOOT.BIN matches tablet sha256=%s; falling back to full stream\n' "${REMOTE_BASE_SHA:0:12}" >&2
@@ -283,6 +285,7 @@ else
                     deploy_done=1
                     deploy_detail="atomic ESP deploy verified (full sha256=${HOST_BOOT_SHA:0:12})"
                 fi
+                ssh_run "rm -f /tmp/BOOT.BIN.stage" >/dev/null 2>&1 || true
             fi
 
             if [ "$deploy_done" = "1" ]; then

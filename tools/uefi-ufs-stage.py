@@ -23,6 +23,8 @@ def stage(tree, esp_name, linux_rootfs_name):
         shutil.copyfile(SOC / name, dest / name)
     shutil.copyfile(ROOT / "drivers/common/smmu/SmmuAsid.h", dest / "SmmuAsid.h")
     shutil.copyfile(ROOT / "firmware/diagnostic/Checkpoint.h", dest / "Checkpoint.h")
+    shutil.copyfile(ROOT / "boot/guard/boot_guard.h", dest / "boot_guard.h")
+    shutil.copyfile(ROOT / "boot/guard/nvram_layout.h", dest / "nvram_layout.h")
     registers = (SOC / "Muyu.h").read_text().splitlines()
     (dest / "BoardRegisters.h").write_text(
         "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n"
