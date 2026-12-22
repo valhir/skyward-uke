@@ -1028,6 +1028,8 @@ static void testDpuCursorModuleAndFaultGrading() {
         cursor::kSwPixExtUnscaledZero[2] == 0u);
   CHECK(!cursor::kBlendModeVerified);
   CHECK(cursor::kBlendOpOpaque == 0x00000400u);
+  CHECK(cursor::kBlendOpStraightAlpha == 0x00000602u);
+  CHECK(cursor::kBlendOpPlaceholder == cursor::kBlendOpStraightAlpha);
   CHECK(cursor::kConstAlpha8BitFgFull == 0x00ff0000u);
   CHECK(cursor::kConstAlphaPlaceholder == 0x00ff0000u);
   CHECK(cursor::kQosLutVerified);
@@ -1317,6 +1319,10 @@ static void testDpuCursorModuleAndFaultGrading() {
     for (int i = 0; i < 2; ++i) {
       auto r = makeReq(1580 + i);
       CHECK(f.request(r, true) == kPianoDpuFlipCursorTransient && f.state == flip::State::ready);
+      // Pending slots stay pinned for late HW latch, while shadow programmed state is invalidated
+      // so the next flip cannot tear against slots.shown/current or skip SSPP/UBWC/CTL reprogramming.
+      CHECK(!f.programmedValid && !f.programmedCursorValid && !f.ubwcCursorOnlyReuse);
+      CHECK(f.slots.pending >= 0 && f.cursorSlots.pending >= 0);
     }
     auto r = makeReq(1582);
     CHECK(f.request(r, true) == kPianoDpuFlipLatch && f.state == flip::State::failed &&

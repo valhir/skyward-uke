@@ -67,7 +67,7 @@ constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiple
 constexpr uint32_t kCursorFormatBgra = cursor::kFormatBgra;
 constexpr uint32_t kCursorUnpackBgra = cursor::kUnpackBgra;
 constexpr uint32_t kUbwcUnpackRgba = 0x03010002u;     // R=2, G=0, B=1, A=3 (Adreno TILE6_3 / UBWC4 WZYX order)
-constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // premul candidate; live opaque LM0/1=0x00000400u (kBlendModeVerified=false)
+constexpr uint32_t kLmBlendOpPremul = cursor::kBlendOpPlaceholder;      // straight-alpha coverage candidate 0x602; live opaque LM0/1=0x00000400u (kBlendModeVerified=false)
 constexpr uint32_t kLmConstAlphaFull = cursor::kConstAlphaPlaceholder;  // live SM8635 8-bit FG=0xff, BG=0x00 (0x00ff0000u)
 constexpr uint32_t kUbwcStaticRgb4 = 0x40000000u;     // DPU 10.x / UBWC 4.0 RGB static control
 constexpr uint32_t kOpModeBwcEn = 1u << 0;            // SSPP_SRC_OP_MODE MDSS_MDP_OP_BWC_EN
@@ -765,7 +765,7 @@ class Flipper {
     const bool rewriteCursorCtl = cfg.cursorRewriteCtl &&
         (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]);
     const bool cursorNeedsProgram = path.cursorPlan.capable && (forceRestore || rewriteCursorCtl ||
-        (!programmedCursorValid ? (ct.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)));
+        (!programmedCursorValid ? (ct.active || currentCursor.active || programmedCursorSlice[0] || programmedCursorSlice[1]) : !(programmedCursor == ct)));
     // On a cursor-only reuse of an already-latched, unchanged primary target, leave primary SSPP
     // registers (and kUbwcError) untouched and emit only the cursor DMA/LM/CTL flush bits.
     const bool baseUnchanged = !forceRestore && !scaleChanged &&
@@ -1457,7 +1457,12 @@ class Flipper {
       cursorWarmup.reset();
       const auto act = cursorFaults.record(cursor::FaultKind::missedLatch, cursorInvolved);
       if (act == cursor::FaultAction::rejectFrame) {
-        // Keep slots.pending and cursorSlots.pending pinned in case hardware latches late.
+        // Keep slots.pending and cursorSlots.pending pinned in case hardware latches late,
+        // but invalidate shadow programmed state and disable cursor-only reuse so the next flip
+        // cannot tear against current/slots.shown or skip reprogramming SSPP/UBWC/CTL registers.
+        programmedValid = false;
+        programmedCursorValid = false;
+        ubwcCursorOnlyReuse = false;
         ++st.cursorTransientRefusals;
         hw.note("flip: transient cursor missed latch (%u/%u, total %llu): frame refused, staying ready",
                 cursorFaults.stats.consecutiveMissedLatch, cfg.cursorFaultPolicy.maxConsecutiveMissedLatch,

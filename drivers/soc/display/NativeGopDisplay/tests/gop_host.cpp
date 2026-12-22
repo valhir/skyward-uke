@@ -3137,8 +3137,103 @@ static void testEarlyDone()
   CHECK(std::strstr(buf, "late=1 eng=1 arrivals=1") != nullptr);
 }
 
+static void testDisplaySyncZ31()
+{
+  // 1. CPU composition skipped: slot guard + holdSlot semantics (NativeScanReturn invariant).
+  {
+    using namespace gopcompose;
+    CHECK(unsafeComposeAction(false, true, false) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(false, true, true) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, false, true) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, true, false) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, true, true) == UnsafeComposeAction::bootBackAndSkip);
+
+    CHECK(!shouldHoldSwapSlot(true, true, true, true));
+    CHECK(shouldHoldSwapSlot(true, true, true, false));
+    CHECK(!shouldHoldSwapSlot(true, false, true, false));
+    CHECK(!shouldHoldSwapSlot(false, true, true, false));
+
+    Busy busy{};
+    busy.serial = 42;
+    busy.base = reinterpret_cast<const void *>(0x1000);
+    uint64_t done = 41;
+    // holdSlot=true clears busy so copy thread does not deadlock, but MUST NOT advance done or signal waiter.
+    CHECK(!finishJob(busy, &done, 42, true));
+    CHECK(busy.serial == 0);
+    CHECK(done == 41);
+
+    // Once boot-back or a subsequent frame succeeds (holdSlot=false), done advances and wakes waiter.
+    busy.serial = 43;
+    CHECK(finishJob(busy, &done, 42, false));
+    CHECK(busy.serial == 0);
+    CHECK(done == 43);
+  }
+
+  // 2. Honest 8-bit ColorModes: HDR advertisement defaults OFF (0), explicit boot-arg =1|=2 opts in.
+  {
+    CHECK(gopcolor::kDefaultHdrEnabled == 0);
+    CHECK(!gopcolor::hdrEnabled(0));
+    CHECK(gopcolor::hdrEnabled(1));
+    CHECK(gopcolor::hdrEnabled(2));
+  }
+
+  // 3. timedHeld two-phase wait aligned to next hw VSync edge (bounded, full-period fallback instead of effPeriod/2).
+  {
+    const uint64_t period = 8333;   // ~120 Hz in us-scaled units
+    const uint64_t minW = 500;
+    const uint64_t maxW = 16000;
+    // Phase 1: anchor fresh (2000 into frame) -> waits until exact next edge (anchor + period).
+    const uint64_t anchor = 100000;
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 2000, anchor, period, minW, maxW) == anchor + period);
+    // Anchor 3 periods ago -> aligns to anchor + 4*period.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 3 * period + 1500, anchor, period, minW, maxW) == anchor + 4 * period);
+    // Tiny remainder (< minW) clamps up to minW to prevent busy spinning.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + period - 100, anchor, period, minW, maxW) == anchor + period - 100 + minW);
+    // Phase 2: no hw VSync anchor -> waits one full period (NOT period/2).
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 2000, 0, period, minW, maxW) == anchor + 2000 + period);
+    // Stale anchor (> 16 periods old) -> falls back to one full period.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 20 * period, anchor, period, minW, maxW) == anchor + 20 * period + period);
+    // Huge period clamps to maxW.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor, 0, 50000, minW, maxW) == anchor + maxW);
+  }
+
+  // 4. planSwapColorMatrix(): 27.3 ABI-2 offset checks + identity noop when PCC inactive + forward when active.
+  {
+    using gopcolor::SwapColorMatrixAction;
+    uint64_t raw[9]{};
+    // Null defaults to identity -> noopIdentity without PCC, forwardToPcc with PCC.
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, 0, 0, raw) == SwapColorMatrixAction::noopIdentity);
+    CHECK(gopcolor::shape(raw) == gopcolor::Shape::identity);
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, true, 0, 0, raw) == SwapColorMatrixAction::forwardToPcc);
+    // Invalid function or non-zero arg rejected without PCC.
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, gopcolor::kSwapColorFunctions, 0, raw) == SwapColorMatrixAction::unsupported);
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, 0, 1, raw) == SwapColorMatrixAction::unsupported);
+    // 120-byte ABI-2 matrix with zero offsets + identity 3x3 at +24.
+    uint8_t abi2[120]{};
+    const uint64_t id[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+    std::memcpy(abi2 + 24, id, sizeof(id));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, false, 0, 0, raw) == SwapColorMatrixAction::noopIdentity);
+    // Non-zero pre_offset rejected even with PCC active.
+    uint64_t one = 1;
+    std::memcpy(abi2, &one, sizeof(one));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    // Non-zero post_offset rejected even with PCC active.
+    std::memset(abi2, 0, 24);
+    std::memcpy(abi2 + 96, &one, sizeof(one));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    // Non-identity matrix rejected without PCC, forwarded with PCC.
+    std::memset(abi2 + 96, 0, 24);
+    const uint64_t half = 1ull << 31;
+    std::memcpy(abi2 + 24, &half, sizeof(half));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, false, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::forwardToPcc);
+    CHECK(raw[0] == half && raw[4] == (1ull << 32) && raw[8] == (1ull << 32));
+  }
+}
+
 int main()
 {
+    testDisplaySyncZ31();
     testPresentationContent();
     testFrameInfo();
     testEarlyDone();
