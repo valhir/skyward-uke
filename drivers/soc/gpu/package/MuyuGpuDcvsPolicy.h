@@ -428,12 +428,16 @@ struct GpuDcvsState {
                 kGpuMHz[cur], in.queueDepth, cur, floor, top, finalCap, &isSlack);
             out.frameDcvsFloorLevel = fdLvl;
             if (isSlack) {
-                if (frameSlackStreak < 16u) ++frameSlackStreak;
-                if (frameSlackStreak >= 4u && want >= cur && want > floor && fdLvl < want) {
-                    const unsigned oneStep = (cur > floor) ? (cur - 1u) : floor;
-                    const unsigned stepDown = (oneStep < fdLvl) ? fdLvl : oneStep;
-                    want = (stepDown < floor) ? floor : stepDown;
-                    reason = 3u;
+                if (!inDrag && !inFrameHold) {
+                    if (frameSlackStreak < 16u) ++frameSlackStreak;
+                    if (frameSlackStreak >= 4u && want >= cur && want > floor && fdLvl < want) {
+                        const unsigned oneStep = (cur > floor) ? (cur - 1u) : floor;
+                        const unsigned stepDown = (oneStep < fdLvl) ? fdLvl : oneStep;
+                        want = (stepDown < floor) ? floor : stepDown;
+                        reason = 3u;
+                        frameSlackStreak = 0u;
+                    }
+                } else {
                     frameSlackStreak = 0u;
                 }
             } else {

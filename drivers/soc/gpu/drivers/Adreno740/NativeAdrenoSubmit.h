@@ -183,6 +183,7 @@ private:
     NativeAdrenoSubmitStats stats_{};
     void noteStall(uint32_t observed,const NativeAdrenoRingClock *clock);   /* the CP's state for a fence that stopped advancing (native_adreno_stall) */
     bool attached_=false,poisoned_=false;
+    uint32_t poison_reason_=0,poison_recover_attempts_=0;
     uint32_t audit_tick_=0;   /* submissions since attach; every eighth one audits its IB lines */
     /* submit()'s distinct buffers and ring words: too large for the kernel stack at 128 IBs (callers serialize every method) */
     uint64_t scratch_handles_[NativeAdrenoSubmitMaxBuffers]{};
@@ -190,7 +191,7 @@ private:
     Job *find(uint32_t fence);
     Job *free();
     IOReturn release(Job &,bool acquire_imports=true);
-    IOReturn poison();
+    IOReturn poison(uint32_t reason=PoisonUnknown);
     int32_t next_owner_=0;
     /* Lock-free fence progress snapshot (seqlock-protected): updated under the caller's lock on every submit,
      * retire, recovery, attach/detach, and preemption change so display/IRQ/WaitFence readers never fail on lock contention. */
@@ -384,7 +385,23 @@ public:
     /* Restores gSubmit table VM state, secondary ring, and preemption engine after a cold restart
      * (suspend/resume fallback). Preserves monotonic fence seqno `completed`. */
     IOReturn resetAfterColdRestart(uint32_t completed);
+    enum PoisonReason : uint32_t {
+        PoisonNone = 0,
+        PoisonUnknown = 1,
+        PoisonTableSwitch = 2,
+        PoisonSubmitCommit = 3,
+        PoisonRingFence = 4,
+        PoisonFinishRetire = 5,
+        PoisonRecover = 6,
+        PoisonColdRestart = 7,
+        PoisonAcquireCollect = 8,
+    };
+    enum : uint32_t {
+        kMaxPoisonRecoverAttempts = 3,
+    };
     bool poisoned() const {return poisoned_;}
+    uint32_t poisonReason() const {return poison_reason_;}
+    uint32_t poisonRecoverAttempts() const {return poison_recover_attempts_;}
     bool recovering() const {return recovering_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}

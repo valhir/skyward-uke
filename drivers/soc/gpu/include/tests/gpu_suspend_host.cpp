@@ -291,11 +291,172 @@ static void testDrainTimeoutAndPoisonAbort() {
     assert(rig.mmioWrites == 0u && rig.gates == 0u && rig.timerStops == 0u);
 
     rig.poisoned = true;
-    assert(m.suspend(rig.ops(), &rig) == ErrorCode::Poisoned);
+    Ops baseOps = rig.ops();
+    baseOps.coldRestart = nullptr;  // verify bare abort path when no coldRestart hook is wired
+    assert(m.suspend(baseOps, &rig) == ErrorCode::Poisoned);
     assert(m.phase() == Phase::Active);
     assert(m.stats().failures == 2u);
     assert(rig.mmioWrites == 0u && rig.gates == 0u);
     puts("PASS: drain timeout and poisoned GPU abort cleanly keeping clocks on");
+}
+
+static void testPauseTimersBeforeDrainAndPoisonRecovery() {
+    MockRig rig;
+    uint32_t drainPauses = 0u, drainResumes = 0u;
+    bool pauseDrainOk = true;
+    struct ExtCtx {
+        MockRig *rig;
+        uint32_t *drainPauses;
+        uint32_t *drainResumes;
+        bool *pauseDrainOk;
+    } ext{&rig, &drainPauses, &drainResumes, &pauseDrainOk};
+    auto sPauseForDrain = [](void *c, uint32_t) -> bool {
+        auto *e = static_cast<ExtCtx *>(c);
+        ++(*e->drainPauses);
+        e->rig->log.push_back("pause_timers_for_drain");
+        return *e->pauseDrainOk;
+    };
+    auto sResumeAfterDrain = [](void *c) {
+        auto *e = static_cast<ExtCtx *>(c);
+        ++(*e->drainResumes);
+        e->rig->log.push_back("resume_timers_after_drain");
+    };
+    auto makeOps = [&]() {
+        Ops o{};
+        o.nowUs = [](void *c) { return MockRig::sNow(static_cast<ExtCtx *>(c)->rig); };
+        o.isReady = [](void *c) { return MockRig::sReady(static_cast<ExtCtx *>(c)->rig); };
+        o.isPoisoned = [](void *c) { return MockRig::sPoisoned(static_cast<ExtCtx *>(c)->rig); };
+        o.pauseSubmits = [](void *c, bool p) { MockRig::sPause(static_cast<ExtCtx *>(c)->rig, p); };
+        o.drainSubmits = [](void *c, uint32_t t) { return static_cast<ExtCtx *>(c)->rig->drainRc; (void)t; };
+        o.stopTimers = [](void *c, uint32_t) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            ++r->timerStops;
+            r->log.push_back("stop_timers");
+            return r->stopTimersOk;
+        };
+        o.startTimers = [](void *c) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            ++r->timerStarts;
+            r->log.push_back("start_timers");
+        };
+        o.setIrqEnabled = [](void *c, bool en) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            if (en) ++r->irqEnables;
+            else ++r->irqDisables;
+            r->log.push_back(en ? "irq_on" : "irq_off");
+        };
+        o.releaseOobVotes = [](void *c) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            ++r->oobReleases;
+            r->log.push_back("oob_release");
+        };
+        o.restoreOobVotes = [](void *c) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            ++r->oobRestores;
+            r->log.push_back("oob_restore");
+        };
+        o.isGxOn = [](void *c) { return static_cast<ExtCtx *>(c)->rig->gxOn; };
+        o.readReg = [](void *c, RegWin w, uint32_t off, uint32_t *out) {
+            return MockRig::sReadReg(static_cast<ExtCtx *>(c)->rig, w, off, out);
+        };
+        o.writeReg = [](void *c, RegWin w, uint32_t off, uint32_t v) {
+            return MockRig::sWriteReg(static_cast<ExtCtx *>(c)->rig, w, off, v);
+        };
+        o.barrier = [](void *c) { MockRig::sBarrier(static_cast<ExtCtx *>(c)->rig); };
+        o.hfiPrepareSlumber = [](void *c) { return MockRig::sHfi(static_cast<ExtCtx *>(c)->rig); };
+        o.gateClocksAndCollapseCx = [](void *c, bool *col) {
+            return MockRig::sGate(static_cast<ExtCtx *>(c)->rig, col);
+        };
+        o.restoreCxAndClocks = [](void *c) { return MockRig::sRestore(static_cast<ExtCtx *>(c)->rig); };
+        o.wakeGmu = [](void *c, uint32_t t) { return MockRig::sWake(static_cast<ExtCtx *>(c)->rig, t); };
+        o.coldRestart = [](void *c) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            r->poisoned = false;
+            return MockRig::sColdRestart(r);
+        };
+        o.captureDiag = [](void *c, HfiDiag *d) { MockRig::sCaptureDiag(static_cast<ExtCtx *>(c)->rig, d); };
+        o.setSuspendFailed = [](void *c, bool f) {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            r->suspendFailed = f;
+            if (f) ++r->failSets;
+            else ++r->failClears;
+        };
+        o.pendingSubmits = [](void *c) { return static_cast<ExtCtx *>(c)->rig->pendingCount; };
+        o.pauseTimersForDrain = sPauseForDrain;
+        o.resumeTimersAfterDrain = sResumeAfterDrain;
+        return o;
+    };
+
+    // Wrap drainSubmits so ordering appears in log.
+    auto makeLoggingOps = [&]() {
+        Ops o = makeOps();
+        o.drainSubmits = [](void *c, uint32_t) -> int {
+            auto *r = static_cast<ExtCtx *>(c)->rig;
+            ++r->drains;
+            r->log.push_back("drain");
+            return r->drainRc;
+        };
+        return o;
+    };
+
+    Machine m;
+    Config cfg{};
+    cfg.enabled = true;
+    m.configure(cfg);
+
+    // 1. Normal suspend pauses timers BEFORE drain while keeping IRQ alive until stop_timers.
+    assert(m.suspend(makeLoggingOps(), &ext) == ErrorCode::Ok);
+    const auto &okLog = rig.log;
+    assert(indexOf(okLog, "pause_submits") < indexOf(okLog, "pause_timers_for_drain"));
+    assert(indexOf(okLog, "pause_timers_for_drain") < indexOf(okLog, "drain"));
+    assert(indexOf(okLog, "drain") < indexOf(okLog, "stop_timers"));
+    assert(indexOf(okLog, "stop_timers") < indexOf(okLog, "irq_off"));
+    assert(m.resume(makeLoggingOps(), &ext) == ErrorCode::Ok);
+
+    // 2. Drain timeout resumes timers cleanly without cold restart.
+    rig.resetLog();
+    rig.drainRc = -2;
+    drainResumes = 0u;
+    rig.coldRestarts = 0u;
+    assert(m.suspend(makeLoggingOps(), &ext) == ErrorCode::DrainTimeout);
+    assert(m.phase() == Phase::Active);
+    assert(drainResumes == 1u && rig.coldRestarts == 0u && !rig.isPaused);
+    assert(indexOf(rig.log, "drain") < indexOf(rig.log, "resume_timers_after_drain"));
+
+    // 3. Drain poisoned (-1, becoming poisoned mid-drain) executes full stopTimers -> mask -> disable IRQ -> coldRestart -> restore.
+    rig.resetLog();
+    rig.drainRc = -1;
+    rig.poisoned = false;
+    rig.coldRestarts = 0u;
+    rig.timerStops = 0u;
+    rig.timerStarts = 0u;
+    assert(m.suspend(makeLoggingOps(), &ext) == ErrorCode::Poisoned);
+    assert(m.phase() == Phase::Active);
+    assert(!rig.poisoned && !rig.isPaused && rig.coldRestarts == 1u);
+    assert(rig.timerStops == 1u && rig.timerStarts == 1u);
+    assert(indexOf(rig.log, "drain") < indexOf(rig.log, "stop_timers"));
+    assert(indexOf(rig.log, "stop_timers") < indexOf(rig.log, "rbbm_mask_0"));
+    assert(indexOf(rig.log, "rbbm_mask_0") < indexOf(rig.log, "irq_off"));
+    assert(indexOf(rig.log, "irq_off") < indexOf(rig.log, "cold_restart"));
+    assert(indexOf(rig.log, "cold_restart") < indexOf(rig.log, "rbbm_mask_restore"));
+    assert(indexOf(rig.log, "rbbm_mask_restore") < indexOf(rig.log, "irq_on"));
+    assert(indexOf(rig.log, "irq_on") < indexOf(rig.log, "start_timers"));
+
+    // 4. Pre-drain isPoisoned()==true also runs full recovery rather than bare failKeepOn.
+    rig.resetLog();
+    rig.drainRc = 0;
+    rig.poisoned = true;
+    rig.coldRestarts = 0u;
+    assert(m.suspend(makeLoggingOps(), &ext) == ErrorCode::Poisoned);
+    assert(m.phase() == Phase::Active && !rig.poisoned && rig.coldRestarts == 1u && !rig.isPaused);
+
+    // 5. Failed coldRestart on Poisoned enters Phase::Failed with ColdRestartFailed.
+    rig.resetLog();
+    rig.poisoned = true;
+    rig.coldRestartRc = -1;
+    assert(m.suspend(makeLoggingOps(), &ext) == ErrorCode::ColdRestartFailed);
+    assert(m.phase() == Phase::Failed && rig.suspendFailed && !rig.isPaused);
+    puts("PASS: W35-A pause-timers-before-drain and poisoned full recovery");
 }
 
 static void testNormalOrderAndCxMiscMask() {
@@ -894,6 +1055,7 @@ int main() {
     testKeepaliveRefcountRace();
     testPauseGuardAndBusyPhasePreservation();
     testTelemetryFormatting();
+    testPauseTimersBeforeDrainAndPoisonRecovery();
     puts("ALL MuyuGpuSuspend host tests passed");
     return 0;
 }

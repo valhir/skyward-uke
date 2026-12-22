@@ -1529,6 +1529,31 @@ void testCommitResultAccountingParkAndGating()
     frameRoleTracker.resetLeases();
 }
 
+static void testSm8635BootWarmupSeparatedFromCompositorFloor()
+{
+    governor::Tracker tr;
+    const bool srbFlags[3] = {true, true, true};
+    tr.configureSm8635(srbFlags);
+    const uint64_t t0 = 1000000ull;
+    const uint64_t dur = 200000ull;
+    tr.noteBootWarmup(t0, dur);
+    // Boot warmup uses interactiveFloorKhz, NOT compositorFloorKhz (inputBoostTarget).
+    for (unsigned d = 0; d < 3u; ++d) {
+        CHECK(tr.compositorFloorKhz(d, t0 + 1000ull) == 0u);
+        CHECK(tr.bootWarmupFloorKhz(d, t0 + 1000ull) == governor::kSm8635InteractiveFloorKhz[d]);
+        CHECK(tr.bootWarmupFloorKhz(d, t0 + dur) == 0u);
+    }
+    const uint32_t bgCap = 1000000u;
+    tr.bgSrbCapKhz[1] = bgCap;
+    const uint32_t warmupDemand = tr.domainDemandKhz(0x78ull, t0 + 1000ull, 0u, 3014400u, 3014400u, 1u);
+    CHECK(warmupDemand == governor::kSm8635InteractiveFloorKhz[1]);
+    // Real compositor drag sets compositorFloorKhz to inputBoostTarget independently.
+    tr.noteCompositorActive(t0, dur);
+    CHECK(tr.compositorFloorKhz(1u, t0 + 1000ull) == governor::kSm8635InputBoostKhz[1]);
+    const uint32_t dragDemand = tr.domainDemandKhz(0x78ull, t0 + 1000ull, 0u, 3014400u, 3014400u, 1u);
+    CHECK(dragDemand == governor::kSm8635InputBoostKhz[1]);
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -1555,6 +1580,7 @@ int main()
     sm8635_callbacks::testSm8635EdgeThreePsetAndBgQosPin();
     sm8635_callbacks::testSm8635PartialDomainAndBootGovActivationLock();
     sm8635_callbacks::testCommitResultAccountingParkAndGating();
+    sm8635_callbacks::testSm8635BootWarmupSeparatedFromCompositorFloor();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;

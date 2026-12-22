@@ -613,6 +613,72 @@ int main() {
         CHECK(tr.logicalSubmits == 0u && tr.reductionPermille() == 0u);
     }
 
+    // W35-A: frame-DCVS slack down-step must NOT undercut GPU clock during active drag or frame hold.
+    {
+        GpuDcvsState dg{};
+        uint64_t now = 150000 * MS;
+        dg.resetTiming(now, 0u);
+        dg.cur = 8u;
+        // Prime touchStreak >= 3 to enter active sustained drag, then confirm slack frames never step down.
+        uint32_t touch = 0u;
+        for (int i = 0; i < 2; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample p{};
+            p.nowNs = now;
+            p.dtNs = 16 * MS;
+            p.busyNs = 3 * MS;
+            p.ringBusy = true;
+            p.touchCount = ++touch;
+            p.floor = 1u;
+            p.top = 11u;
+            p.dragHoldNs = 500 * MS;
+            (void)dg.step(p);
+        }
+        for (int i = 0; i < 6; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample x{};
+            x.nowNs = now;
+            x.dtNs = 16 * MS;
+            x.busyNs = 3 * MS;
+            x.ringBusy = true;
+            x.touchCount = ++touch;
+            x.floor = 1u;
+            x.top = 11u;
+            x.dragHoldNs = 500 * MS;
+            x.frameDcvsEnabled = true;
+            x.hasDeadlineHint = true;
+            x.wiRemainingNs = 12 * MS;
+            x.wiWorkEstNs = 2 * MS; // slack
+            auto d = dg.step(x);
+            CHECK(d.wantLevel >= 8u);
+            CHECK(dg.frameSlackStreak == 0u);
+        }
+        // Frame-hold guard: deadlineBoost / frameActivity sets frameHoldEndNs; slack frames must not step down.
+        GpuDcvsState fh{};
+        now = 160000 * MS;
+        fh.resetTiming(now, 0u);
+        fh.cur = 8u;
+        for (int i = 0; i < 6; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample x{};
+            x.nowNs = now;
+            x.dtNs = 16 * MS;
+            x.busyNs = 3 * MS;
+            x.ringBusy = true;
+            x.floor = 1u;
+            x.top = 11u;
+            x.deadlineBoost = true;
+            x.frameActivity = true;
+            x.frameDcvsEnabled = true;
+            x.hasDeadlineHint = true;
+            x.wiRemainingNs = 12 * MS;
+            x.wiWorkEstNs = 2 * MS; // slack
+            auto d = fh.step(x);
+            CHECK(d.wantLevel >= 8u);
+            CHECK(fh.frameSlackStreak == 0u);
+        }
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_gpu_dcvs_host: %d failure(s)\n", gFails);
         return 1;

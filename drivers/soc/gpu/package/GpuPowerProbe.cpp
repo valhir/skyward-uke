@@ -365,6 +365,7 @@ volatile uint32_t gIfpcActive = 0;
 IOLock *gIfpcOobLock = nullptr;
 bool gIfpcPerfHeld = false;
 bool gIfpcRecovering = false;
+volatile uint32_t gIfpcDrainBlocked = 0u;
 volatile uint32_t gIfpcOobTransitions = 0;
 volatile bool gDcvsRunning = false;
 volatile uint32_t gIfpcGxReaders = 0;
@@ -439,7 +440,7 @@ void ifpcHoldGx() {
 void ifpcAllowCollapse() {
     if (!gIfpcWanted) return;
     if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
-    if (gIfpcRecovering) {
+    if (gIfpcRecovering || __atomic_load_n(&gIfpcDrainBlocked, __ATOMIC_ACQUIRE)) {
         if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
         return;
     }
@@ -506,6 +507,7 @@ int gmuFenceStatus(void *, int clear, uint32_t *status) {
 extern "C" {volatile uint32_t native_gpu_preempt[8];}
 extern "C" bool native_adreno_preempt_irq() __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_fence_page_refresh(void) __attribute__((weak));   // NativeAdrenoPublish.cpp
+extern "C" void native_adreno_fence_page_after_recovery(bool ok) __attribute__((weak));   // NativeAdrenoPublish.cpp
 extern "C" void native_adreno_irq_retire_kick(void) __attribute__((weak));      // NativeAdrenoPublish.cpp
 // The ring, memptrs and lists are Normal non-cacheable on both sides (GPU PTE MAIR 0, CPU write-combine): no cache
 // maintenance, only ordering.
@@ -2469,7 +2471,7 @@ void armGmuBusyCounter() {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
 }
-static volatile uint32_t gGpuTurboBusyPct = 30u; // runtime default (promoted W34-C); 30..95 via machdep.muyu_gpu_turbo_busy_pct
+static volatile uint32_t gGpuTurboBusyPct = 55u; // runtime default (tuned W35-A to avoid L11 pegs on light drags); 30..95 via machdep.muyu_gpu_turbo_busy_pct
 extern "C" uint32_t muyu_gpu_turbo_busy_pct(void) {
     return __atomic_load_n(&gGpuTurboBusyPct, __ATOMIC_RELAXED);
 }
@@ -3293,6 +3295,8 @@ extern "C" void muyu_gpu_llcc_probe_readonly(void) {
 extern "C" void native_adreno_suspend_set_paused(bool paused) __attribute__((weak));
 extern "C" void native_adreno_suspend_set_failed(bool failed) __attribute__((weak));
 extern "C" uint32_t native_adreno_suspend_pending_count(void) __attribute__((weak));
+extern "C" void native_adreno_suspend_set_hangcheck_paused(bool paused) __attribute__((weak));
+extern "C" bool native_adreno_suspend_wait_hangcheck_idle(uint32_t timeoutUs) __attribute__((weak));
 extern "C" void native_adreno_suspend_set_timers_paused(bool paused) __attribute__((weak));
 extern "C" bool native_adreno_suspend_wait_timers_idle(uint32_t timeoutUs) __attribute__((weak));
 extern "C" int native_adreno_suspend_drain(uint32_t timeoutUs, bool *poisonedOut) __attribute__((weak));
@@ -3408,7 +3412,53 @@ int pmDrainSubmits(void *, uint32_t timeoutUs) {
     return rc;
 }
 
+// Strict lock order: gPmLock -> gIfpcOobLock / gDcvsLock / g.lock.
+// Never hold g.lock while waiting for *InTick == 0.
+bool pmPauseTimersForDrain(void *, uint32_t timeoutUs) {
+    // Serialize with any in-flight ifpcAllowCollapse() before pausing timers.
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    __atomic_store_n(&gIfpcDrainBlocked, 1u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+
+    __atomic_store_n(&gDcvsPaused, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHeartbeatPaused, 1u, __ATOMIC_RELEASE);
+    // Pause hangcheck only; keep IRQ, mailbox, and retirement alive for drain.
+    if (native_adreno_suspend_set_hangcheck_paused) native_adreno_suspend_set_hangcheck_paused(true);
+    if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lk);
+        IOLockWakeup(lk, &gDcvsWake, true);
+        IOLockUnlock(lk);
+    }
+    const uint64_t start = pmNowUs(nullptr);
+    while (__atomic_load_n(&gDcvsInTick, __ATOMIC_ACQUIRE) != 0u ||
+           __atomic_load_n(&gHeartbeatInTick, __ATOMIC_ACQUIRE) != 0u) {
+        if ((pmNowUs(nullptr) - start) >= timeoutUs) return false;
+        IODelay(100);
+    }
+    if (native_adreno_suspend_wait_hangcheck_idle && !native_adreno_suspend_wait_hangcheck_idle(timeoutUs))
+        return false;
+    return true;
+}
+
+void pmResumeTimersAfterDrain(void *) {
+    __atomic_store_n(&gDcvsPaused, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gHeartbeatPaused, 0u, __ATOMIC_RELEASE);
+    if (native_adreno_suspend_set_hangcheck_paused) native_adreno_suspend_set_hangcheck_paused(false);
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    __atomic_store_n(&gIfpcDrainBlocked, 0u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+    if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lk);
+        IOLockWakeup(lk, &gDcvsWake, true);
+        IOLockUnlock(lk);
+    }
+}
+
 bool pmStopTimers(void *, uint32_t timeoutUs) {
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    __atomic_store_n(&gIfpcDrainBlocked, 1u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+
     __atomic_store_n(&gDcvsPaused, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gIrqDeferredPaused, 1u, __ATOMIC_RELEASE);
@@ -3435,6 +3485,9 @@ void pmStartTimers(void *) {
     __atomic_store_n(&gIrqDeferredPaused, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDcvsPaused, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gHeartbeatPaused, 0u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+    __atomic_store_n(&gIfpcDrainBlocked, 0u, __ATOMIC_RELEASE);
+    if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
     if (native_adreno_suspend_set_timers_paused) native_adreno_suspend_set_timers_paused(false);
     if (IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lk);
@@ -3764,11 +3817,13 @@ int pmColdRestart(void *) {
         if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
     }
     if (subRc != kIOReturnSuccess) {
+        if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(false);
         IOLog("MuyuGpu: pm cold-restart gSubmit reset failed rc=%#x\n", unsigned(subRc));
         return -1;
     }
     armGmuBusyCounter();
     __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
+    if (native_adreno_fence_page_after_recovery) native_adreno_fence_page_after_recovery(true);
     return 0;
 }
 
@@ -3799,6 +3854,8 @@ const muyu_gpu_suspend::Ops kPmOps = {
     pmCaptureDiag,
     pmSetSuspendFailed,
     pmPendingSubmits,
+    pmPauseTimersForDrain,
+    pmResumeTimersAfterDrain,
 };
 
 }  // namespace

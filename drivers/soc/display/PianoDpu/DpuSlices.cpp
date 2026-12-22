@@ -863,18 +863,20 @@ bool panelSleep()
   }
   gColdLastBusy = false;
   flipPanelBegin();
-  if (gA.panel == cold::kPanelSleepCold && gColdRt.ready && gColdSnap) {
+  bool tryCold = (gA.panel == cold::kPanelSleepCold && gColdRt.ready && gColdSnap);
+  if (tryCold) {
     // Pre-check shared MMCX contention BEFORE blanking the panel or tearing down DSI/PHY/GDSC.
     bool mmcxBusy = false;
     if (const char *busyWhy = coldio::mmcxContentionReason(gColdRt, &mmcxBusy)) {
-      flipPanelEnd(false);
       gColdLastBusy = mmcxBusy;
       gColdMismatchBuf[0] = '\0';
-      note("panel: cold sleep skipped before blank (%s, busy=%u)", busyWhy, unsigned(mmcxBusy));
+      note("panel: cold sleep skipped before blank (%s, busy=%u); falling back to level 1 light sleep",
+           busyWhy, unsigned(mmcxBusy));
       coldFailFallback(busyWhy, !mmcxBusy);
-      publish();
-      return false;
+      tryCold = false;
     }
+  }
+  if (tryCold) {
     // Stop INTF1 (master) then INTF2 cleanly BEFORE cold::capture() / powerOffWithRollback() so DSI reset
     // never runs while timing engines are actively scanning pixels. Save pre-stop INTF_EN so wake restarts them.
     uint32_t savedIntfEn[2] = {};
@@ -955,6 +957,7 @@ bool panelSleep()
   if (r.ok) {
     gAsleep = true;
     gColdActiveSleep = false;
+    gColdLastBusy = false;
     gEnginesStopped = r.enginesStopped;
     gPanelFetch = r.fetch;
     gScanoutActive = !r.enginesStopped;

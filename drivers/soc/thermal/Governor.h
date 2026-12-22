@@ -131,7 +131,7 @@ inline uint32_t adjustedBusy(uint64_t counter, uint64_t idle, uint64_t mach, uin
 struct Protection {
     uint64_t since[kChannelCount] = {};
     uint64_t last = 0, active = 0, missingHot = 0;
-    bool sustained = false, fast = false;
+    bool sustained = false, fast = false, bandFast = false;
     // Gaps, unverified values and changes of sensor cannot qualify for shutdown.
     bool update(uint64_t now, const ThermalSample &s, unsigned stage, unsigned band) {
         if (now < last || now - last > 250) active = 0;
@@ -147,11 +147,12 @@ struct Protection {
         active = s.criticalMask;
         const bool rising = qualified && !sustained;
         sustained = qualified;
-        fast = stage || band || missingHot || s.socMaxDeci >= (fast ? 970 : 1000) ||
+        fast = stage || missingHot || s.socMaxDeci >= (fast ? 970 : 1000) ||
                s.gpuMaxDeci >= (fast ? 820 : 850);
+        bandFast = (band >= 1u);
         return rising;
     }
-    unsigned intervalMs(bool dark) const { return fast ? 15u : dark ? 1000u : 500u; }
+    unsigned intervalMs(bool dark) const { return fast ? 15u : bandFast ? 100u : dark ? 1000u : 500u; }
 };
 
 // Count episodes, not polling ticks. DOMAIN_STATE alone cannot identify the limiter.

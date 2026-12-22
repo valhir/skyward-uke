@@ -674,6 +674,7 @@ class Tracker {
   uint64_t base = 0;       // a timestamp before the first switch
   uint64_t inputBoostUntilAbs = 0;
   uint64_t compositorActiveUntilAbs = 0;
+  uint64_t bootWarmupUntilAbs = 0;
   CoreLoad cores[kCores]{};
   uint32_t interactiveFloorKhz[kMaxDomains] = {
       kInteractiveFloorKhz, kInteractiveFloorKhz, kInteractiveFloorKhz, kInteractiveFloorKhz};
@@ -813,6 +814,23 @@ class Tracker {
     while (until > prev &&
            !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
+  }
+
+  void noteBootWarmup(uint64_t now, uint64_t durationAbs)
+  {
+    if (!durationAbs) return;
+    const uint64_t until = now + durationAbs;
+    uint64_t prev = __atomic_load_n(&bootWarmupUntilAbs, __ATOMIC_RELAXED);
+    while (until > prev &&
+           !__atomic_compare_exchange_n(&bootWarmupUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+  }
+
+  uint32_t bootWarmupFloorKhz(unsigned domain, uint64_t now) const
+  {
+    const uint64_t until = __atomic_load_n(&bootWarmupUntilAbs, __ATOMIC_ACQUIRE);
+    if (!until || now >= until) return 0u;
+    return domain < kMaxDomains ? interactiveFloorKhz[domain] : kInteractiveFloorKhz;
   }
 
   void noteCompositorActive(uint64_t now, uint64_t durationAbs)
@@ -1058,8 +1076,10 @@ class Tracker {
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now, domain);
     const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
     const uint32_t compFloor = compositorFloorKhz(domain, now);
+    const uint32_t warmupFloor = bootWarmupFloorKhz(domain, now);
     uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     if (compFloor > floorKhz) floorKhz = compFloor;
+    if (warmupFloor > floorKhz) floorKhz = warmupFloor;
     if (roleFloorKhz > floorKhz) floorKhz = roleFloorKhz;
     uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
     uint32_t dlFloor = 0u;
@@ -1071,7 +1091,7 @@ class Tracker {
           __atomic_fetch_add(&deadline[domain].floorHits, 1ull, __ATOMIC_RELAXED);
       }
     }
-    if (!hasEligibleWork && !inputFloor && !compFloor && !dlFloor && !roleFloorKhz && domain < kMaxDomains) {
+    if (!hasEligibleWork && !inputFloor && !compFloor && !warmupFloor && !dlFloor && !roleFloorKhz && domain < kMaxDomains) {
       const uint32_t bgCap = __atomic_load_n(&bgSrbCapKhz[domain], __ATOMIC_ACQUIRE);
       if (bgCap && (!cap || bgCap < cap)) cap = bgCap;
     }

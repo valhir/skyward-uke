@@ -1469,6 +1469,58 @@ void testZ33WcRecoveryAndRingRouting() {
     }
 }
 
+void testZ35PoisonRecoveryAndDiagnostics() {
+    EnvFixture env;
+    CHECK(env.init(false, 0, false));
+    NativeAdrenoMemory ib;
+    CHECK(ib.allocateSystem(4096, 36, 4096, true, nullptr) == kIOReturnSuccess);
+    uint64_t ib_h = 0;
+    CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+    NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+    uint32_t f0 = 0;
+    CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f0, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+
+    // Poison via failed recover() restart and verify reason tracking + bounded hangCheck recovery.
+    auto failRestart = [](void *, NativeAdrenoRing *, uint32_t) -> IOReturn { return kIOReturnIOError; };
+    NativeAdrenoRecovery rec{};
+    CHECK(env.submit.recover(failRestart, nullptr, &env.rclock, &rec) != kIOReturnSuccess);
+    CHECK(env.submit.poisoned());
+    CHECK(env.submit.poisonReason() == NativeAdrenoSubmit::PoisonRecover);
+
+    // hangCheck allows bounded recovery (up to kMaxPoisonRecoverAttempts=3), then refuses.
+    bool hung = false;
+    for (uint32_t i = 0; i < NativeAdrenoSubmit::kMaxPoisonRecoverAttempts; ++i) {
+        hung = false;
+        CHECK(env.submit.hangCheck(&hung) == kIOReturnSuccess && hung);
+    }
+    hung = false;
+    CHECK(env.submit.hangCheck(&hung) == kIOReturnNotReady && !hung);
+    CHECK(env.submit.poisonRecoverAttempts() == NativeAdrenoSubmit::kMaxPoisonRecoverAttempts);
+
+    // resetAfterColdRestart clears poisoned_, poisonReason_, and poisonRecoverAttempts_.
+    CHECK(env.submit.resetAfterColdRestart(env.submit.lastIssuedFence()) == kIOReturnSuccess);
+    CHECK(!env.submit.poisoned());
+    CHECK(env.submit.poisonReason() == NativeAdrenoSubmit::PoisonNone);
+    CHECK(env.submit.poisonRecoverAttempts() == 0u);
+
+    // Re-poison and confirm recover() succeeds on a poisoned submit object.
+    CHECK(env.submit.recover(failRestart, nullptr, &env.rclock, &rec) != kIOReturnSuccess);
+    CHECK(env.submit.poisoned());
+    auto okRestart = [](void *, NativeAdrenoRing *r, uint32_t completed) -> IOReturn {
+        return r->restart(completed);
+    };
+    rec = {};
+    CHECK(env.submit.recover(okRestart, nullptr, &env.rclock, &rec) == kIOReturnSuccess);
+    CHECK(!env.submit.poisoned());
+    CHECK(env.submit.poisonReason() == NativeAdrenoSubmit::PoisonNone);
+    CHECK(env.submit.poisonRecoverAttempts() == 0u);
+
+    env.hw.fence0[1] = env.ring0.lastSubmitted();
+    CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+    CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+    CHECK(ib.release() == kIOReturnSuccess);
+}
+
 } // namespace
 
 int main() {
@@ -1484,6 +1536,7 @@ int main() {
     testRingBudgetAndSubmitPackShadow();
     testZ31CoherencyAndUpstreamRegressions();
     testZ33WcRecoveryAndRingRouting();
+    testZ35PoisonRecoveryAndDiagnostics();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

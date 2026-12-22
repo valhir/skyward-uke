@@ -25,6 +25,15 @@ inline void applyPanelWakeResult(bool ok, bool busy, bool &needsWake, bool &back
     }
 }
 
+// Fail-safe wake policy: only report panel awake (allowing backlightCallout(true))
+// when PianoDpuPanel(on=true) succeeded (!needsWake && live). On kIOReturnBusy or
+// failed cold wake (kIOReturnIOError / gAsleep=true), keep needsWake=true, keep
+// backlight OFF, and retry with bounded delay.
+inline bool shouldFinishPanelWake(bool on, bool wakeConfirmed, bool needsWake)
+{
+    return !on || (wakeConfirmed && !needsWake);
+}
+
 // Tracks "piano-display-power" publication on the work loop. Early boot off
 // states before the panel has ever been commanded on (or published on) are
 // suppressed so consumers do not suspend or park before kAPIPowerState becomes 1.
@@ -106,6 +115,15 @@ struct PanelPower {
     {
         ready = on;
         wakeComplete = ready && wantedOn && !pending;
+    }
+
+    bool requeueWake()
+    {
+        if (!wantedOn || pending || ready)
+            return false;
+        pending = true;
+        wakeComplete = false;
+        return true;
     }
 
     bool canPresent() const { return wantedOn && !pending && ready; }
