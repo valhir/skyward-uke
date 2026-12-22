@@ -7,6 +7,7 @@
 #include "../VideoEncode.h"
 #include "../vt/PianoVideoVTWire.h"
 #include "../vt/PianoVideoVTContract.h"
+#include "../vt/PianoVideoVTEnc.h"
 
 static int failures = 0;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
@@ -202,6 +203,200 @@ static void testEncoderCacheMaintenanceGating()
   CHECK(lh.cleans == 1u && lh.cleanedBytes == sizeof dummy); // unknown coherence cleans conservatively
 }
 
+static void testVtInventoryAndEncWire()
+{
+  namespace vte = pianovideo::vtenc;
+  using namespace vtwire;
+
+  // 1. Decoder inventory with all 4 codecs (AVC, HEVC, AV1, VP9) fits cleanly in kDecoderReplyBytes (3072).
+  {
+    Plist p;
+    int entries[4] = {};
+    unsigned count = 0;
+    vte::buildDecoderInventory(p, true, true, entries, count);
+    CHECK(count == 4u && p.ok());
+    const int list = p.array(entries, count);
+    uint8_t buf[vte::kDecoderReplyBytes] = {};
+    uint8_t uuid[16] = {};
+    Writer w(buf, sizeof buf);
+    w.header(cc("decs"), FlagReply, uuid, 7);
+    w.plist(cc(",dec"), p, list);
+    w.u32(cc(",ver"), 6);
+    CHECK(w.ok() && w.size() < vte::kDecoderReplyBytes);
+    Param decP;
+    CHECK(param(buf, w.size(), cc(",dec"), decP) && decP.type == cc("=pls"));
+    vte::BplistReader br;
+    CHECK(br.parse(decP.value, decP.size) && br.numObjects <= 160u);
+    uint64_t off = 0;
+    CHECK(br.objectOffset(br.topObject, off) && (br.data[off] & 0xf0u) == 0xa0u && (br.data[off] & 0x0fu) == 4u);
+  }
+
+  // 2. Encoder inventory uses integer FourCC VTCodecType + VTCodecName (macOS 27.3 format).
+  {
+    Plist p;
+    int entries[2] = {
+      vte::buildEncoderInventoryEntry(p, false),
+      vte::buildEncoderInventoryEntry(p, true),
+    };
+    const int list = p.array(entries, 2);
+    CHECK(p.ok());
+    uint8_t buf[vte::kDecoderReplyBytes] = {};
+    uint8_t uuid[16] = {};
+    Writer w(buf, sizeof buf);
+    w.header(cc("encs"), FlagReply, uuid, 8);
+    w.plist(cc(",enc"), p, list);
+    w.u32(cc(",ver"), 6);
+    CHECK(w.ok() && w.size() < 1024u);
+    Param encP;
+    CHECK(param(buf, w.size(), cc(",enc"), encP) && encP.type == cc("=pls"));
+    vte::BplistReader br;
+    CHECK(br.parse(encP.value, encP.size));
+    uint64_t arrOff = 0;
+    CHECK(br.objectOffset(br.topObject, arrOff) && (br.data[arrOff] & 0x0fu) == 2u);
+    for (unsigned i = 0; i < 2; ++i) {
+      uint64_t dictRef = 0;
+      CHECK(br.readRef(arrOff + 1 + i * br.refSize, dictRef));
+      bool sawId = false, sawName = false, sawCodecName = false, sawCodecType = false, sawRating = false;
+      CHECK(br.forEachDict(dictRef, [&](const char *k, uint64_t vRef) {
+        char s[96] = {};
+        int64_t iv = 0;
+        if (!strcmp(k, "CMClassImplementationID") && br.asString(vRef, s, sizeof s)) {
+          sawId = !strcmp(s, i ? vte::kHevcEncoderId : vte::kAvcEncoderId);
+        } else if (!strcmp(k, "CMClassImplementationName") && br.asString(vRef, s, sizeof s)) {
+          sawName = (s[0] != '\0');
+        } else if (!strcmp(k, "VTCodecName") && br.asString(vRef, s, sizeof s)) {
+          sawCodecName = !strcmp(s, i ? "HEVC" : "H.264");
+        } else if (!strcmp(k, "VTCodecType") && br.asNumber(vRef, iv)) {
+          sawCodecType = (uint32_t(iv) == cc(i ? "hvc1" : "avc1"));
+        } else if (!strcmp(k, "VTRating") && br.asNumber(vRef, iv)) {
+          sawRating = (iv == 400);
+        }
+        return true;
+      }));
+      CHECK(sawId && sawName && sawCodecName && sawCodecType && sawRating);
+    }
+  }
+
+  // 3. +enc matching accepts ,cid only, ,cod only, or matching pair, and rejects conflicts.
+  {
+    auto mkOpen = [](const char *cid, uint32_t cod, bool withCod) {
+      uint8_t uuid[16] = {};
+      std::vector<uint8_t> out(512);
+      Writer w(out.data(), uint32_t(out.size()));
+      w.header(cc("+enc"), FlagRequest, uuid, 1);
+      if (cid) {
+        Plist p;
+        const int top = p.string(cid);
+        w.plist(cc(",cid"), p, top);
+      }
+      if (withCod) w.s32(cc(",cod"), int32_t(cod));
+      out.resize(w.size());
+      return out;
+    };
+    bool isHevc = false;
+    uint32_t fc = 0;
+    auto m1 = mkOpen(vte::kAvcEncoderId, 0, false);
+    CHECK(vte::matchEncOpenCodec(m1.data(), uint32_t(m1.size()), isHevc, fc) && !isHevc && fc == cc("avc1"));
+    auto m2 = mkOpen(vte::kHevcEncoderId, 0, false);
+    CHECK(vte::matchEncOpenCodec(m2.data(), uint32_t(m2.size()), isHevc, fc) && isHevc && fc == cc("hvc1"));
+    auto m3 = mkOpen(nullptr, cc("hev1"), true);
+    CHECK(vte::matchEncOpenCodec(m3.data(), uint32_t(m3.size()), isHevc, fc) && isHevc && fc == cc("hev1"));
+    auto m4 = mkOpen(vte::kHevcEncoderId, cc("hvc1"), true);
+    CHECK(vte::matchEncOpenCodec(m4.data(), uint32_t(m4.size()), isHevc, fc) && isHevc && fc == cc("hvc1"));
+    auto mBad1 = mkOpen(vte::kAvcEncoderId, cc("hvc1"), true);
+    CHECK(!vte::matchEncOpenCodec(mBad1.data(), uint32_t(mBad1.size()), isHevc, fc));
+    auto mBad2 = mkOpen("com.example.other", 0, false);
+    CHECK(!vte::matchEncOpenCodec(mBad2.data(), uint32_t(mBad2.size()), isHevc, fc));
+  }
+
+  // 4. IEEE754 pure-integer conversion (30.0f / 60.0d / NaN).
+  {
+    int64_t out = 0;
+    CHECK(vte::ieee754ToInt64(0x41f00000u, false, out) && out == 30);
+    CHECK(vte::ieee754ToInt64(0x404e000000000000ull, true, out) && out == 60);
+    CHECK(!vte::ieee754ToInt64(0x7fc00000u, false, out));
+  }
+
+  // 5. Epba attributes advertise 420v/420f, BytesPerRowAlignment=16, no PlaneAlignment.
+  {
+    Plist p;
+    const int top = vte::buildEpbaAttributes(p, 1920, 1080);
+    uint8_t bp[512] = {};
+    const uint32_t bn = p.write(top, bp, sizeof bp);
+    CHECK(bn > 40u);
+    vte::BplistReader br;
+    CHECK(br.parse(bp, bn));
+    bool sawAlign = false, sawPlaneAlign = false;
+    br.forEachDict(br.topObject, [&](const char *k, uint64_t vRef) {
+      int64_t iv = 0;
+      if (!strcmp(k, "BytesPerRowAlignment") && br.asNumber(vRef, iv)) sawAlign = (iv == 16);
+      if (!strcmp(k, "PlaneAlignment")) sawPlaneAlign = true;
+      return true;
+    });
+    CHECK(sawAlign && !sawPlaneAlign);
+  }
+
+  // 6. Efds carries ,ext (=pls) with FormatName and SampleDescriptionExtensionAtoms.
+  {
+    Plist p;
+    uint8_t uuid[16] = {1, 2, 3, 4}, cfg[12] = {1, 100, 0, 41, 0xff, 0xe1, 0, 2, 0x67, 0x64, 1, 0};
+    uint8_t msg[1024] = {};
+    const uint32_t mn = vte::buildEfdsMessage(p, uuid, 42, 1920, 1080, false, cfg, sizeof cfg, msg, sizeof msg);
+    CHECK(mn > HeaderBytes && pianovideo::vtcontract::message(msg, mn));
+    Param extP;
+    CHECK(param(msg, mn, cc(",ext"), extP) && extP.type == cc("=pls"));
+    vte::BplistReader br;
+    CHECK(br.parse(extP.value, extP.size));
+    bool sawFmtName = false, sawAtoms = false;
+    br.forEachDict(br.topObject, [&](const char *k, uint64_t vRef) {
+      char s[32] = {};
+      if (!strcmp(k, "FormatName") && br.asString(vRef, s, sizeof s)) sawFmtName = !strcmp(s, "H.264");
+      if (!strcmp(k, "SampleDescriptionExtensionAtoms")) sawAtoms = true;
+      return true;
+    });
+    CHECK(sawFmtName && sawAtoms);
+  }
+
+  // 7. buildSampleBufferV2 + emitEemtFragmented round-trip across 16 KiB chunks.
+  {
+    std::vector<uint8_t> avcc(40000, 0x5a);
+    uint8_t cfg[8] = {1, 0x64, 0x00, 0x28, 0xff, 0xe1, 0, 0};
+    std::vector<uint8_t> sbf(avcc.size() + 2048);
+    const uint32_t sbfLen = vte::buildSampleBufferV2(
+        3000, 90000, 3000, 90000, true, false, 3840, 2160,
+        cfg, sizeof cfg, avcc.data(), uint32_t(avcc.size()), sbf.data(), uint32_t(sbf.size()));
+    CHECK(sbfLen > avcc.size());
+    Atom sbuf, opts, stia, sdat, nsmp, ssiz, fdsc, sary;
+    CHECK(find(sbf.data(), sbfLen, cc("sbuf"), sbuf));
+    CHECK(find(sbuf.body, sbuf.size, cc("opts"), opts) && opts.size == 24);
+    CHECK(find(sbuf.body, sbuf.size, cc("stia"), stia) && stia.size == 72);
+    CHECK(find(sbuf.body, sbuf.size, cc("sdat"), sdat) && sdat.size == avcc.size());
+    CHECK(find(sbuf.body, sbuf.size, cc("nsmp"), nsmp) && nsmp.size == 4);
+    CHECK(find(sbuf.body, sbuf.size, cc("ssiz"), ssiz) && ssiz.size == 4);
+    CHECK(find(sbuf.body, sbuf.size, cc("fdsc"), fdsc));
+    CHECK(find(sbuf.body, sbuf.size, cc("sary"), sary));
+    CHECK(!memcmp(stia.body + 48, opts.body, 24)); // dts == pts
+
+    uint8_t uuid[16] = {9, 8, 7, 6};
+    uint8_t chunk[vte::kEemtChunkLimit] = {};
+    std::vector<uint8_t> reassembled;
+    unsigned chunks = 0;
+    bool ok = vte::emitEemtFragmented(uuid, 77, 1234, 0, 1, sbf.data(), sbfLen, chunk,
+                                      [&](const uint8_t *b, uint32_t n, bool isFinal) {
+      Header h;
+      if (n > vte::kEemtChunkLimit || !header(b, n, h) || h.type != cc("Eemt")) return false;
+      if (isFinal) { if (h.flags != FlagHostRequest || h.request != 77) return false; }
+      else { if (h.flags != FlagFragment || h.request != 0) return false; }
+      Param sp;
+      if (!param(b, n, cc(",sbf"), sp) || sp.type != cc("=sbf")) return false;
+      reassembled.insert(reassembled.end(), sp.value, sp.value + sp.size);
+      ++chunks;
+      return true;
+    });
+    CHECK(ok && chunks >= 3u && reassembled.size() == sbfLen && !memcmp(reassembled.data(), sbf.data(), sbfLen));
+  }
+}
+
 int main()
 {
   testLayout();
@@ -209,6 +404,7 @@ int main()
   testHevcAnnexBAndWire();
   test4KQueueSizingAndBufferReuse();
   testEncoderCacheMaintenanceGating();
+  testVtInventoryAndEncWire();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;
