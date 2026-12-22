@@ -37,7 +37,7 @@ using namespace pianousb;
 using namespace pianohw;
 struct DeviceArgs {
   uint32_t smmu = 2, pid = kProduct, delay = 0;
-  bool utmi = true, handoff = false, sleepClk = false;
+  bool utmi = true, handoff = false, sleepClk = true;
 } gArgs;
 
 uint32_t arg(const char *key, uint32_t fallback = 0)
@@ -68,7 +68,7 @@ bool gSleepCycle, gWakeForceSoftReset;
 SleepPowerState gSleepPower;
 IONotifier *sleepNotifier;
 IOService *gDeviceService;
-volatile uint32_t gNcmMode = uint32_t(pianousbhost::ncmlab::NcmMode::off);
+volatile uint32_t gNcmMode = uint32_t(pianousbhost::ncmlab::defaultNcmMode());
 struct sysctl_oid gNcmOid;
 struct sysctl_oid gIdleOid;
 volatile uint32_t gIdleMsOverride = 0;   // kern.piano_usb_idle_ms (0=auto, 1..1000 ms for pure NCM open tier)
@@ -750,7 +750,7 @@ class PianoDwc3 : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override
   {
-    if (arg("piano-usb") < 2 || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+    if (arg("piano-usb", 2) < 2 || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
     return IOService::probe(provider, score);
   }
 
@@ -770,7 +770,7 @@ class PianoDwc3 : public IOService {
       return false;
     };
     gArgs.handoff = arg("piano-usb-handoff") == 1;
-    gArgs.sleepClk = arg("piano-usb-sleep-clk") == 1;
+    gArgs.sleepClk = arg("piano-usb-sleep-clk", 1) == 1;
     gArgs.pid = arg("piano-usb-pid", kProduct) & 0xffff;
     gArgs.utmi = arg("piano-usb-utmi", 1) != 0;
     gArgs.delay = arg("piano-usb-delay");
@@ -816,7 +816,7 @@ class PianoDwc3 : public IOService {
         }
       }
     }
-    setProperty("piano-usb", arg("piano-usb"), 32);
+    setProperty("piano-usb", arg("piano-usb", 2), 32);
     setProperty("piano-usb-sleep-clk", gArgs.sleepClk);
     setProperty("piano-usb-irq", __atomic_load_n(&gIrqMode, __ATOMIC_ACQUIRE), 32);
     setProperty("piano-usb-idle-ms", __atomic_load_n(&gIdleMsOverride, __ATOMIC_ACQUIRE), 32);

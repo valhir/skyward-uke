@@ -25,13 +25,15 @@ constexpr uint32_t kLabMaskIpv4 = 0xffffff00u;    // /24
 constexpr uint16_t kLabSshPort = 22u;
 
 // Boot-arg `piano-usb-ncm=0|1|auto` (and runtime sysctl `kern.piano_usb_ncm`: 0=off, 1=forceOn, 2=auto).
-// Safe default when neither `piano-usb-ncm` nor legacy `piano-usb-net` is provided is `off` until live
-// CDC-NCM hardware enumeration and dynamic handoff are verified on muyu.
+// Validated SM8635 daily default when neither `piano-usb-ncm` nor legacy `piano-usb-net` is provided is
+// `forceOn` (1); explicit `piano-usb-ncm=0` or `piano-usb-net=0` overrides it back to `off`.
 enum class NcmMode : uint8_t {
   off = 0,
   forceOn = 1,
   autoRole = 2,
 };
+
+constexpr NcmMode defaultNcmMode() { return NcmMode::forceOn; }
 
 constexpr char toLowerAscii(char c) { return (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : c; }
 
@@ -68,7 +70,8 @@ constexpr bool ncmEnabledInGadget(NcmMode m) { return m != NcmMode::off; }
 inline NcmMode parseNcmMode(const char *value, bool hasLegacyNet = false, uint32_t legacyNet = 0)
 {
   if (!value || value[0] == '\0') {
-    return (hasLegacyNet && legacyNet == 1u) ? NcmMode::forceOn : NcmMode::off;
+    if (hasLegacyNet) return legacyNet == 1u ? NcmMode::forceOn : NcmMode::off;
+    return defaultNcmMode();
   }
   if (streqNoCase(value, "auto") || streqNoCase(value, "2")) return NcmMode::autoRole;
   if (streqNoCase(value, "1") || streqNoCase(value, "on") || streqNoCase(value, "true")) return NcmMode::forceOn;

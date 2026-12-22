@@ -25,13 +25,15 @@ static int failures;
 
 static void modeParsingTests()
 {
-  // Safe default when neither boot-arg is present.
-  CHECK(parseNcmMode(nullptr) == NcmMode::off);
-  CHECK(parseNcmMode("") == NcmMode::off);
-  // Legacy piano-usb-net=1 fallback when piano-usb-ncm is absent.
+  // Validated SM8635 daily default when neither boot-arg is present.
+  CHECK(defaultNcmMode() == NcmMode::forceOn);
+  CHECK(parseNcmMode(nullptr) == NcmMode::forceOn);
+  CHECK(parseNcmMode("") == NcmMode::forceOn);
+  // Explicit legacy piano-usb-net overrides the default when piano-usb-ncm is absent.
   CHECK(parseNcmMode(nullptr, true, 1) == NcmMode::forceOn);
   CHECK(parseNcmMode("", true, 1) == NcmMode::forceOn);
   CHECK(parseNcmMode(nullptr, true, 0) == NcmMode::off);
+  CHECK(parseNcmMode("", true, 0) == NcmMode::off);
   // Explicit piano-usb-ncm overrides legacy flag.
   CHECK(parseNcmMode("0", true, 1) == NcmMode::off);
   CHECK(parseNcmMode("off", true, 1) == NcmMode::off);

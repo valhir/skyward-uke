@@ -31,7 +31,7 @@
 // Other arguments: piano-usbhost-delay=S (wait first, default 0), piano-usbhost-xhci=0|1|2 (default 1; 2 walks the xHCI registers
 // in device mode too), piano-usbhost-qmp=0 (skip the PHY), piano-usbhost-spmi=0|1 (default 1, 0 when piano-power is set: MuyuPower
 // reads the same Type-C block on its own schedule and one observer channel serves one reader at a time), piano-usbhost-watch=S
-// (default 300; at levels 5/6 the host session's port watch), piano-usbhost-period=MS (default 1000, at least 100); levels 5/6:
+// (default 300; at levels 5/6 the host session's port watch), piano-usbhost-period=MS (default 500, at least 100); levels 5/6:
 // piano-usbhost-back=S (0: stay in host mode), -csr=0|1|2 (GCTL soft reset: never, always, Linux's rule; default 2), -utmi=0|1
 // (default 1), -reset=0|1 (a connected USB 2 port reset, default 0), -smmu=0|1|2 (none, bypass, identity; default 1 at level 5,
 // 2 at level 6), -slots=N (default 8); level 6: -attach=0|1|2 (nub only, the personality, a direct allocation; default 1),
@@ -133,7 +133,7 @@ void readArgs()
   gArgs.spmi = bootArg("piano-usbhost-spmi", 1);
   gArgs.watch = bootArg("piano-usbhost-watch", 300);
   if (gArgs.watch > 3600) gArgs.watch = 3600;
-  gArgs.period = bootArg("piano-usbhost-period", 1000);
+  gArgs.period = bootArg("piano-usbhost-period", 500);
   if (gArgs.period < 100) gArgs.period = 100;
   if (gArgs.period > 60000) gArgs.period = 60000;
   gArgs.diagnosticSeconds = bootArg("piano-usbhost-diagnostic-seconds", 60);
@@ -2704,7 +2704,7 @@ void portManager(IOService *self)
   if (portSlot == kPortTimedOut) { stage(-40, "MuyuPower PAN registration timed out after 10 s"); return; }
   if (portSlot < 0) { stage(-40, "PAN registration refused"); return; }
   note("port events: slot %d, %u seen", portSlot, sm8750_port_seen());
-  const uint32_t usbLevel = bootArg("piano-usb", 0);
+  const uint32_t usbLevel = bootArg("piano-usb", 2);
   const bool dwc3Owns = usbLevel >= 2;
   RoleSwitch rs;
   PanSettle settle;
@@ -2911,6 +2911,8 @@ void portManager(IOService *self)
           rs.failedThisConnection = false;
           rs.defer(nowMs() + 250);
         }
+      } else {
+        rs.done(a, false);
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool stopped = liveDown(gLive);
@@ -2920,7 +2922,7 @@ void portManager(IOService *self)
       rs.done(a, reclaimed);
       const bool retry = reclaimed && (reason == LoanEnd::retrain || reason == LoanEnd::suspend);
       if (retry) { gLoan.disconnected(); rs.wantedSince = nowMs(); }
-      rs.failedThisConnection = !retry;
+      rs.failedThisConnection = !retry && (loanEndBars(reason) || !reclaimed);
       note("usb-a2b loan RETURN %s domain-pinned %u", reclaimed ? "device" : "FAILED held for boot guard", sharedDomain(false));
       publishLoan(self, reclaimed ? "device" : "held for the boot guard");
     }
@@ -3048,7 +3050,7 @@ bool PianoUsbHost::start(IOService *provider)
   gArgs.level = runLevel(asked);
   if (gArgs.level != asked)
     note("piano-usbhost=%u: levels 1 to 6 exist (docs/drivers/usb-host.md section 8); running 2", asked);
-  const uint32_t usb = bootArg("piano-usb", 0);
+  const uint32_t usb = bootArg("piano-usb", 2);
   const bool powerWaitsForHost = asked >= 5 && asked <= 6 && usb < 2;
   if (gArgs.level >= 5 && usb >= 2) {
     note("Standalone host mode refused while PianoDwc3 owns the controller");
