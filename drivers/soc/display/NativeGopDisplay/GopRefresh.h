@@ -71,6 +71,29 @@ constexpr uint64_t nextDeadline(uint64_t due, uint64_t now, uint64_t period)
     return due + ((now - due) / period + 1) * period;
 }
 
+// Two-phase wait deadline for a timedHeld swap, replacing the old effPeriod/2 (240/s) poll:
+//   - Phase 1 (fresh hardware VSync anchor within 16 periods): wait until the next hardware VSync edge on that grid.
+//   - Phase 2 (hw-vsync inactive or stale): fall back to one full period instead of half a period.
+// The resulting delay is clamped to [minWaitAbs, maxWaitAbs] (preventing both busy loops and unbounded sleeps).
+constexpr uint64_t timedHeldDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, uint64_t periodAbs,
+                                        uint64_t minWaitAbs, uint64_t maxWaitAbs)
+{
+    uint64_t waitAbs = periodAbs;
+    if (periodAbs && lastVsyncAbs && nowAbs >= lastVsyncAbs) {
+        const uint64_t elapsed = nowAbs - lastVsyncAbs;
+        const uint64_t wholePeriods = elapsed / periodAbs;
+        if (wholePeriods < 16 || (wholePeriods == 16 && (elapsed % periodAbs) == 0)) {
+            const uint64_t nextEdge = lastVsyncAbs + (wholePeriods + 1) * periodAbs;
+            waitAbs = nextEdge > nowAbs ? (nextEdge - nowAbs) : periodAbs;
+        }
+    }
+    if (waitAbs < minWaitAbs)
+        waitAbs = minWaitAbs;
+    if (maxWaitAbs && waitAbs > maxWaitAbs)
+        waitAbs = maxWaitAbs;
+    return nowAbs + waitAbs;
+}
+
 enum class VblSource : uint8_t { Stopped = 0, HardwareVsync = 1, SoftwareTimer = 2 };
 
 constexpr const char *vblSourceName(VblSource s)

@@ -54,7 +54,12 @@ constexpr uint32_t kSwPixExtUnscaledZero[3] = {0u, 0u, 0u};
 constexpr bool kBlendModeVerified = false;
 constexpr uint32_t kBlendOpOpaque = 0x00000400u;
 constexpr uint32_t kConstAlpha8BitFgFull = 0x00ff0000u;
-constexpr uint32_t kBlendOpPlaceholder = 0x00000600u;       // premul source-over candidate (NOT opaque 0x400)
+// Cross-checked against erhai Sm8750Dpu/DpuCursor.h:22: macOS WindowServer Layer 1 cursor IOSurfaces
+// store straight (unpremultiplied) BGRA. DRM_MODE_BLEND_COVERAGE bits from dpu_hw_mdss.h:
+// FG_ALPHA=FG_PIXEL(2<<0) | BG_ALPHA=FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x00000602u
+// (deliberately omitting DPU 12.0 COLOR_OUT3 bit 30 until verified on SM8635 DPU 10.0.1).
+constexpr uint32_t kBlendOpStraightAlpha = 0x00000602u;
+constexpr uint32_t kBlendOpPlaceholder = kBlendOpStraightAlpha;
 constexpr uint32_t kConstAlphaPlaceholder = kConstAlpha8BitFgFull;
 
 constexpr bool kQosLutVerified = true;

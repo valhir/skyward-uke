@@ -3137,8 +3137,163 @@ static void testEarlyDone()
   CHECK(std::strstr(buf, "late=1 eng=1 arrivals=1") != nullptr);
 }
 
+static void testDisplaySyncZ31()
+{
+  // 1. CPU composition skipped: slot guard + holdSlot + bounded BootBackRetry with pending==true state machine.
+  {
+    using namespace gopcompose;
+    CHECK(unsafeComposeAction(false, true, false) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(false, true, true) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, false, true) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, true, false) == UnsafeComposeAction::skipKeepState);
+    CHECK(unsafeComposeAction(true, true, true) == UnsafeComposeAction::bootBackAndSkip);
+
+    CHECK(!shouldHoldSwapSlot(true, true, true, true));
+    CHECK(shouldHoldSwapSlot(true, true, true, false));
+    CHECK(!shouldHoldSwapSlot(true, false, true, false));
+    CHECK(!shouldHoldSwapSlot(false, true, true, false));
+
+    // Simulate full pending==true lifecycle: swap admitted -> boot-back fails -> held across VBL ticks -> recovers.
+    Pipeline pipe{};
+    Slot slot{};
+    Busy busy{};
+    BootBackRetry retry{};
+    LayerChange change{};
+    const void *surfA = reinterpret_cast<const void *>(0x1000);
+    const void *surfB = reinterpret_cast<const void *>(0x2000);
+    SwapLayers swapA{};
+    swapA.mask = 1u;
+    swapA.surface[0] = surfA;
+    Job jobA = pipe.swapJob(swapA, false, 0, true, &change);
+    Admission admA = admitSwap(slot, busy, jobA, change, kDeferAlways);
+    CHECK(admA.waitSerial == jobA.serial);
+    Job taken{};
+    CHECK(takeJob(slot, busy, &taken));
+    uint64_t done = 0;
+    CHECK(finishJob(busy, &done, admA.waitSerial, false));
+    pipe.swapDone(true);
+
+    // Swap B replaces live flipped surfA; boot-back fails -> holdSlot=true keeps pipe.pending==true and done unchanged.
+    SwapLayers swapB{};
+    swapB.mask = 1u;
+    swapB.surface[0] = surfB;
+    Job jobB = pipe.swapJob(swapB, false, 0, true, &change);
+    Admission admB = admitSwap(slot, busy, jobB, change, kDeferAlways);
+    pipe.pending = true;
+    pipe.waitSerial = admB.waitSerial;
+    CHECK(takeJob(slot, busy, &taken));
+    const uint64_t prevDone = done;
+    CHECK(!finishJob(busy, &done, pipe.waitSerial, true));
+    CHECK(busy.serial == 0);
+    CHECK(done == prevDone);
+    retry.arm(taken.serial);
+    CHECK(retry.active && pipe.pending);
+    // While held, pipe.refreshJob() / retryJob() stay blocked so nothing corrupts surfA.
+    Job dummy{};
+    CHECK(!pipe.refreshJob(&dummy));
+    CHECK(!pipe.retryJob(true, &dummy));
+
+    // Two failed VBL retry ticks keep slot pinned.
+    uint64_t relSerial = 0;
+    bool exhausted = false;
+    CHECK(!retry.onAttempt(false, &relSerial, &exhausted, 4));
+    CHECK(retry.active && !exhausted && relSerial == 0);
+    CHECK(!retry.onAttempt(false, &relSerial, &exhausted, 4));
+    CHECK(retry.active && !exhausted && relSerial == 0);
+    // Third retry succeeds -> releases held serial and clears pending.
+    CHECK(retry.onAttempt(true, &relSerial, &exhausted, 4));
+    CHECK(!retry.active && !exhausted && relSerial == jobB.serial);
+    done = relSerial;
+    CHECK(done >= pipe.waitSerial);
+    pipe.swapDone(false);
+    CHECK(!pipe.pending);
+
+    // Bounded exhaustion: if boot-back fails maxAttempts times, retry releases slot to prevent permanent deadlock.
+    retry.arm(99);
+    for (uint32_t i = 0; i < 3; ++i) {
+      CHECK(!retry.onAttempt(false, &relSerial, &exhausted, 4));
+      CHECK(retry.active && !exhausted);
+    }
+    CHECK(retry.onAttempt(false, &relSerial, &exhausted, 4));
+    CHECK(!retry.active && exhausted && relSerial == 99);
+  }
+
+  // 2. Honest 8-bit ColorModes: HDR advertisement defaults OFF (0), explicit boot-arg =1|=2 opts in,
+  //    and transient PCC error classification never caches NotReady/Busy/Offline.
+  {
+    CHECK(gopcolor::kDefaultHdrEnabled == 0);
+    CHECK(!gopcolor::hdrEnabled(0));
+    CHECK(gopcolor::hdrEnabled(1));
+    CHECK(gopcolor::hdrEnabled(2));
+    CHECK(gopcolor::isTransientPccError(static_cast<int32_t>(0xe00002d8u)));   // kIOReturnNotReady
+    CHECK(gopcolor::isTransientPccError(static_cast<int32_t>(0xe00002d5u)));   // kIOReturnBusy
+    CHECK(gopcolor::isTransientPccError(static_cast<int32_t>(0xe00002d7u)));   // kIOReturnOffline
+    CHECK(!gopcolor::isTransientPccError(0));
+    CHECK(!gopcolor::isTransientPccError(static_cast<int32_t>(0xe00002c7u)));  // kIOReturnUnsupported
+    CHECK(!gopcolor::isTransientPccError(static_cast<int32_t>(0xe00002c2u)));  // kIOReturnBadArgument
+  }
+
+  // 3. timedHeld two-phase wait aligned to next hw VSync edge (bounded, overflow-safe, full-period fallback).
+  {
+    const uint64_t period = 8333;   // ~120 Hz in us-scaled units
+    const uint64_t minW = 500;
+    const uint64_t maxW = 16000;
+    // Phase 1: anchor fresh (2000 into frame) -> waits until exact next edge (anchor + period).
+    const uint64_t anchor = 100000;
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 2000, anchor, period, minW, maxW) == anchor + period);
+    // Anchor 3 periods ago -> aligns to anchor + 4*period.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 3 * period + 1500, anchor, period, minW, maxW) == anchor + 4 * period);
+    // Exact 16-period boundary stays aligned; 16*period + 1 falls back to full period.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 16 * period, anchor, period, minW, maxW) == anchor + 17 * period);
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 16 * period + 1, anchor, period, minW, maxW) == anchor + 16 * period + 1 + period);
+    // Tiny remainder (< minW) clamps up to minW to prevent busy spinning.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + period - 100, anchor, period, minW, maxW) == anchor + period - 100 + minW);
+    // Phase 2: no hw VSync anchor -> waits one full period (NOT period/2).
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 2000, 0, period, minW, maxW) == anchor + 2000 + period);
+    // Stale anchor (> 16 periods old) -> falls back to one full period.
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + 20 * period, anchor, period, minW, maxW) == anchor + 20 * period + period);
+    // Huge period clamps to maxW without overflowing 16 * periodAbs.
+    const uint64_t hugePeriod = UINT64_MAX / 2;
+    CHECK(goprefresh::timedHeldDeadlineAbs(anchor + hugePeriod, anchor, hugePeriod, minW, maxW) == anchor + hugePeriod + maxW);
+  }
+
+  // 4. planSwapColorMatrix(): 27.3 ABI-2 offset checks + identity noop when PCC inactive + forward when active.
+  {
+    using gopcolor::SwapColorMatrixAction;
+    uint64_t raw[9]{};
+    // Null defaults to identity -> noopIdentity without PCC, forwardToPcc with PCC.
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, 0, 0, raw) == SwapColorMatrixAction::noopIdentity);
+    CHECK(gopcolor::shape(raw) == gopcolor::Shape::identity);
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, true, 0, 0, raw) == SwapColorMatrixAction::forwardToPcc);
+    // Invalid function or non-zero arg rejected without PCC.
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, gopcolor::kSwapColorFunctions, 0, raw) == SwapColorMatrixAction::unsupported);
+    CHECK(gopcolor::planSwapColorMatrix(nullptr, true, false, 0, 1, raw) == SwapColorMatrixAction::unsupported);
+    // 120-byte ABI-2 matrix with zero offsets + identity 3x3 at +24.
+    uint8_t abi2[120]{};
+    const uint64_t id[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+    std::memcpy(abi2 + 24, id, sizeof(id));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, false, 0, 0, raw) == SwapColorMatrixAction::noopIdentity);
+    // Non-zero pre_offset rejected even with PCC active.
+    uint64_t one = 1;
+    std::memcpy(abi2, &one, sizeof(one));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    // Non-zero post_offset rejected even with PCC active.
+    std::memset(abi2, 0, 24);
+    std::memcpy(abi2 + 96, &one, sizeof(one));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    // Non-identity matrix rejected without PCC, forwarded with PCC.
+    std::memset(abi2 + 96, 0, 24);
+    const uint64_t half = 1ull << 31;
+    std::memcpy(abi2 + 24, &half, sizeof(half));
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, false, 0, 0, raw) == SwapColorMatrixAction::unsupported);
+    CHECK(gopcolor::planSwapColorMatrix(abi2, true, true, 0, 0, raw) == SwapColorMatrixAction::forwardToPcc);
+    CHECK(raw[0] == half && raw[4] == (1ull << 32) && raw[8] == (1ull << 32));
+  }
+}
+
 int main()
 {
+    testDisplaySyncZ31();
     testPresentationContent();
     testFrameInfo();
     testEarlyDone();

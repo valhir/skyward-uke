@@ -753,10 +753,14 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   return true;
 }
 // The job is done (under the lock): *done is its serial; true when a swap waits for it (or for an earlier one).
-inline bool finishJob(Busy &busy, uint64_t *done, uint64_t waitSerial)
+// When holdSlot is true (e.g. a flipped surface could not be switched back to the boot framebuffer), do NOT advance
+// *done or wake the waiting swap so IOMFB never reclaims a surface still scanned out by the DPU.
+inline bool finishJob(Busy &busy, uint64_t *done, uint64_t waitSerial, bool holdSlot = false)
 {
-  *done = busy.serial;
+  const uint64_t serial = busy.serial;
   busy = Busy();
+  if (holdSlot) return false;
+  *done = serial;
   return waitSerial && *done >= waitSerial;
 }
 
@@ -1037,6 +1041,66 @@ inline bool cpuComposeBaseSafe(bool hasBase, bool requestUbwc, bool flippedSurfa
 {
   return cpuComposeBaseSafe(hasBase, requestUbwc, flippedSurfaceUbwc, true);
 }
+// Action when CPU composition is skipped (e.g. UBWC4 base refused by DPU or unsafe layout):
+//   - skipKeepState:   no flipped surface is being replaced (either already on boot framebuffer, or cursor-only/refresh
+//                      on the currently scanned flipped surface, where kUnchanged returns no page per NativeScanReturn.h).
+//   - bootBackAndSkip: a new primary swap is replacing an actively flipped surface; DPU must latch back to the boot
+//                      framebuffer before the swap may complete and hand the old surface back to Core Animation.
+enum class UnsafeComposeAction : uint8_t { skipKeepState, bootBackAndSkip };
+inline UnsafeComposeAction unsafeComposeAction(bool panelFlipped, bool hasNewBase, bool hasFlippedSurface)
+{
+  return (panelFlipped && hasNewBase && hasFlippedSurface)
+             ? UnsafeComposeAction::bootBackAndSkip
+             : UnsafeComposeAction::skipKeepState;
+}
+inline bool shouldHoldSwapSlot(bool panelFlipped, bool hasNewBase, bool hasFlippedSurface, bool bootBackOk)
+{
+  return panelFlipped && hasNewBase && hasFlippedSurface && !bootBackOk;
+}
+// Bounded retry state machine for when dpuFlip(nullptr) fails while replacing an actively flipped surface.
+// Keeps fWaitingSwap/fDoneSerial held across VBL ticks while retrying boot-back so IOMFB never reclaims a
+// live scanned-out UBWC4 surface, and guarantees forward progress (never permanent deadlock) after maxAttempts.
+struct BootBackRetry {
+  static constexpr uint32_t kDefaultMaxAttempts = 16;   // ~133 ms @ 120 Hz, ~267 ms @ 60 Hz
+  bool active = false;
+  uint32_t attempts = 0;
+  uint64_t waitSerial = 0;
+
+  void arm(uint64_t serial)
+  {
+    if (!serial) return;
+    if (!active || waitSerial < serial) {
+      active = true;
+      waitSerial = serial;
+      attempts = 0;
+    }
+  }
+  void clear()
+  {
+    active = false;
+    attempts = 0;
+    waitSerial = 0;
+  }
+  bool onAttempt(bool bootBackOk, uint64_t *releaseSerial = nullptr, bool *exhausted = nullptr,
+                 uint32_t maxAttempts = kDefaultMaxAttempts)
+  {
+    if (releaseSerial) *releaseSerial = 0;
+    if (exhausted) *exhausted = false;
+    if (!active) return false;
+    if (bootBackOk) {
+      if (releaseSerial) *releaseSerial = waitSerial;
+      clear();
+      return true;
+    }
+    if (++attempts >= maxAttempts) {
+      if (releaseSerial) *releaseSerial = waitSerial;
+      if (exhausted) *exhausted = true;
+      clear();
+      return true;
+    }
+    return false;
+  }
+};
 
 // ------------------------------------------------------------------------------------------------------- the work loop's side
 // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.
