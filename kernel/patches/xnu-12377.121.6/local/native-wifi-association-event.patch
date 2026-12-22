@@ -1,9 +1,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU Contributors <dev@unixnu.local>
+Date: Tue, 22 Dec 2026 22:00:00 +0800
+Subject: [PATCH] bsd: allow MCLBYTES cluster allocation for KEV_IEEE80211_CLASS events
+
 Allow Apple IEEE 802.11 kernel events (KEV_VENDOR_APPLE && KEV_IEEE80211_CLASS)
 to use an mbuf cluster (up to MCLBYTES) so macOS 27 / iPadOS 27 Wi-Fi
 association events (~540-byte payload) are not dropped with EMSGSIZE.
 
 Promoted from UniXNU patches/xnu-12377/native-wifi-association-event.patch.
+---
+ bsd/kern/kern_event.c | 19 +++++++++----------
+ 1 file changed, 9 insertions(+), 10 deletions(-)
 
+diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
 --- a/bsd/kern/kern_event.c
 +++ b/bsd/kern/kern_event.c
 @@ -8912,22 +8912,21 @@
