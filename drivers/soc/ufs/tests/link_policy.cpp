@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host ASan+UBSan tests for UfsLinkPolicy.h (PA gear/lane probing, HS-Gear5 negotiation
+// & rollback, WriteBooster descriptor decode & enable) and multi-descriptor UNMAP (RootUnmap.h).
+#include "../UfsLinkPolicy.h"
+#include "../RootUnmap.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <vector>
+
+namespace {
+
+struct FakeLinkPort {
+  std::map<uint16_t, uint32_t> local;
+  std::map<uint16_t, uint32_t> peer;
+  std::vector<std::pair<uint16_t, uint32_t>> setLog;
+  bool failPwrModeSet = false;
+  bool ignoreGear5Apply = false;
+  uint32_t lastFollow = 0;
+
+  void seed (uint32_t gear = 4, uint32_t lanes = 2, uint32_t maxLocal = 5, uint32_t maxPeer = 5)
+  {
+    local[ufs_link::kPaTxGear] = gear;
+    local[ufs_link::kPaRxGear] = gear;
+    local[ufs_link::kPaActiveTxDataLanes] = lanes;
+    local[ufs_link::kPaConnectedTxDataLanes] = 2;
+    local[ufs_link::kPaActiveRxDataLanes] = lanes;
+    local[ufs_link::kPaConnectedRxDataLanes] = 2;
+    local[ufs_link::kPaPwrMode] = ufs_link::kPwrModeFast;
+    local[ufs_link::kPaHsSeries] = ufs_link::kHsSeriesB;
+    local[ufs_link::kPaTxTermination] = 1;
+    local[ufs_link::kPaRxTermination] = 1;
+    local[ufs_link::kPaTxHsAdaptType] = gear >= 4 ? ufs_link::kAdaptInitial : ufs_link::kAdaptNo;
+    local[ufs_link::kPaMaxRxHsGear] = maxLocal;
+    peer[ufs_link::kPaMaxRxHsGear] = maxPeer;
+  }
+
+  bool dmeGet (uint16_t attr, uint32_t *val, bool isPeer)
+  {
+    auto &m = isPeer ? peer : local;
+    auto it = m.find (attr);
+    if (it == m.end ()) return false;
+    *val = it->second;
+    return true;
+  }
+
+  bool dmeSet (uint16_t attr, uint32_t val, uint32_t follow)
+  {
+    setLog.push_back ({ attr, val });
+    lastFollow = follow;
+    if (attr == ufs_link::kPaPwrMode && val == ufs_link::kPwrModeFast && failPwrModeSet) {
+      failPwrModeSet = false;
+      return false;
+    }
+    if (ignoreGear5Apply && (attr == ufs_link::kPaTxGear || attr == ufs_link::kPaRxGear) && val == 5) {
+      return true;  // hardware silently keeps old gear -> readback must catch mismatch & roll back
+    }
+    local[attr] = val;
+    return true;
+  }
+};
+
+struct FakeWbPort {
+  uint8_t devDesc[ufs_link::kDeviceDescReadLen] = {};
+  uint8_t geoDesc[ufs_link::kGeometryDescReadLen] = {};
+  uint32_t devDescLen = ufs_link::kDeviceDescReadLen;
+  uint32_t geoDescLen = ufs_link::kGeometryDescReadLen;
+  bool failDevDesc = false;
+  std::map<uint8_t, uint32_t> flags;
+  std::map<uint8_t, uint32_t> attrs;
+  bool refuseSetFlag = false;
+  bool ignoreSetFlagEffect = false;
+  unsigned setFlagCalls = 0;
+
+  void seedSupported (bool enabled = false, uint32_t type = 1, uint32_t sharedUnits = 256, uint32_t curSize = 256)
+  {
+    devDesc[0] = ufs_link::kDeviceDescReadLen;
+    devDesc[1] = ufs_link::kDescIdnDevice;
+    // dExtendedUFSFeaturesSupport bit 8 (0x100) big-endian at offset 0x4f..0x52
+    devDesc[0x51] = 0x01;
+    devDesc[0x53] = 1;  // preserve user space
+    devDesc[0x54] = static_cast<uint8_t> (type);
+    devDesc[0x55] = static_cast<uint8_t> (sharedUnits >> 24);
+    devDesc[0x56] = static_cast<uint8_t> (sharedUnits >> 16);
+    devDesc[0x57] = static_cast<uint8_t> (sharedUnits >> 8);
+    devDesc[0x58] = static_cast<uint8_t> (sharedUnits);
+
+    geoDesc[0] = ufs_link::kGeometryDescReadLen;
+    geoDesc[1] = ufs_link::kDescIdnGeometry;
+    geoDesc[0x51] = 0x02;
+    geoDesc[0x52] = 0x00;  // 512 max alloc units
+
+    flags[ufs_link::kFlagWbEn] = enabled ? 1U : 0U;
+    flags[ufs_link::kFlagWbFlushEn] = 0U;
+    flags[ufs_link::kFlagWbFlushHibernate] = 0U;
+    attrs[ufs_link::kAttrWbFlushStatus] = 0U;
+    attrs[ufs_link::kAttrWbAvailBufSize] = 10U;  // 100%
+    attrs[ufs_link::kAttrWbLifeTimeEst] = 1U;
+    attrs[ufs_link::kAttrWbCurBufSize] = curSize;
+  }
+
+  bool readDesc (uint8_t idn, uint8_t, uint8_t, uint8_t *out, uint32_t cap, uint32_t *outLen)
+  {
+    if (idn == ufs_link::kDescIdnDevice) {
+      if (failDevDesc) return false;
+      const uint32_t n = devDescLen < cap ? devDescLen : cap;
+      memcpy (out, devDesc, n);
+      *outLen = n;
+      return true;
+    }
+    if (idn == ufs_link::kDescIdnGeometry) {
+      const uint32_t n = geoDescLen < cap ? geoDescLen : cap;
+      memcpy (out, geoDesc, n);
+      *outLen = n;
+      return true;
+    }
+    return false;
+  }
+  bool readFlag (uint8_t idn, uint8_t, uint32_t *val)
+  {
+    auto it = flags.find (idn);
+    if (it == flags.end ()) return false;
+    *val = it->second;
+    return true;
+  }
+  bool readAttr (uint8_t idn, uint8_t, uint32_t *val)
+  {
+    auto it = attrs.find (idn);
+    if (it == attrs.end ()) return false;
+    *val = it->second;
+    return true;
+  }
+  bool setFlag (uint8_t idn, uint8_t)
+  {
+    ++setFlagCalls;
+    if (refuseSetFlag) return false;
+    if (!ignoreSetFlagEffect) flags[idn] = 1U;
+    return true;
+  }
+};
+
+void testGear5NegotiationAndRefusals ()
+{
+  // Happy path: HS-G4 1-lane -> HS-G5 2-lane Series B FAST_MODE.
+  {
+    FakeLinkPort p;
+    p.seed (4, 1, 5, 5);
+    ufs_link::UfsLinkState before, after;
+    ufs_link::probeLinkState (p, before);
+    bool upgraded = false, rolledBack = false;
+    const char *why = "";
+    assert (ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (upgraded && !rolledBack);
+    assert (after.txGear == 5 && after.rxGear == 5);
+    assert (after.txActiveLanes == 2 && after.rxActiveLanes == 2);
+    assert (after.pwrMode == ufs_link::kPwrModeFast && after.hsSeries == ufs_link::kHsSeriesB);
+    assert (p.lastFollow == ufs_link::kIsUpms);
+  }
+
+  // Already at HS-Gear5 2-lane Series B -> no DME_SET emitted.
+  {
+    FakeLinkPort p;
+    p.seed (5, 2, 5, 5);
+    ufs_link::UfsLinkState before, after;
+    ufs_link::probeLinkState (p, before);
+    bool upgraded = false, rolledBack = false;
+    const char *why = "";
+    assert (!ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (!upgraded && p.setLog.empty ());
+  }
+
+  // Host or peer max gear < 5 -> refused safely without touching link.
+  {
+    FakeLinkPort p;
+    p.seed (4, 2, 4, 5);
+    ufs_link::UfsLinkState before, after;
+    ufs_link::probeLinkState (p, before);
+    bool upgraded = false, rolledBack = false;
+    const char *why = "";
+    assert (!ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (!upgraded && p.setLog.empty ());
+
+    p.seed (4, 2, 5, 4);
+    ufs_link::probeLinkState (p, before);
+    assert (!ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (!upgraded && p.setLog.empty ());
+  }
+
+  // PA_PWRMODE failure -> rolls back cleanly to saved HS-G4 1-lane.
+  {
+    FakeLinkPort p;
+    p.seed (4, 1, 5, 5);
+    p.failPwrModeSet = true;
+    ufs_link::UfsLinkState before, after;
+    ufs_link::probeLinkState (p, before);
+    bool upgraded = false, rolledBack = false;
+    const char *why = "";
+    assert (!ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (!upgraded && rolledBack);
+    assert (after.txGear == 4 && after.rxGear == 4 && after.txActiveLanes == 1);
+  }
+
+  // Readback mismatch -> rolls back cleanly to saved HS-G4.
+  {
+    FakeLinkPort p;
+    p.seed (4, 2, 5, 5);
+    p.ignoreGear5Apply = true;
+    ufs_link::UfsLinkState before, after;
+    ufs_link::probeLinkState (p, before);
+    bool upgraded = false, rolledBack = false;
+    const char *why = "";
+    assert (!ufs_link::negotiateGear5 (p, before, after, &upgraded, &rolledBack, &why));
+    assert (!upgraded && rolledBack);
+    assert (after.txGear == 4 && after.rxGear == 4);
+  }
+}
+
+void testWriteBoosterProbeAndEnable ()
+{
+  // Probe-only (enable=false): never issues SET FLAG.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (false);
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, false, wb, &changed, &why);
+    assert (wb.probed && wb.supported && !wb.enabled);
+    assert (wb.bufferType == 1 && wb.sharedAllocUnits == 256 && wb.maxAllocUnits == 512);
+    assert (wb.availPct () == 100 && wb.lifeTimeEst == 1 && wb.currentBufSize == 256);
+    assert (!changed && wp.setFlagCalls == 0);
+  }
+
+  // Enable happy path: sets fWriteBoosterEn + verifies readback + sets flushDuringHibernate.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (false);
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (changed && wb.enabled && wb.flushDuringHibernate && wp.setFlagCalls == 2);
+  }
+
+  // Refused when zero buffer allocated.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (false, 1, 0, 0);
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (!changed && !wb.enabled && wp.setFlagCalls == 0);
+  }
+
+  // Refused when short/unsupported Device Descriptor.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (false);
+    wp.devDescLen = 0x20;
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (wb.probed && !wb.supported && !changed && wp.setFlagCalls == 0);
+  }
+
+  // Ignored SET FLAG readback stays 0 and changed=false.
+  {
+    FakeWbPort wp;
+    wp.seedSupported (false);
+    wp.ignoreSetFlagEffect = true;
+    ufs_link::UfsWbState wb;
+    bool changed = false;
+    const char *why = "";
+    ufs_link::probeAndEnableWb (wp, true, wb, &changed, &why);
+    assert (!changed && !wb.enabled);
+  }
+
+  // Summary formatting sanity.
+  {
+    FakeLinkPort p;
+    p.seed (5, 2, 5, 5);
+    ufs_link::UfsLinkState link;
+    ufs_link::probeLinkState (p, link);
+    ufs_link::UfsWbState wb;
+    wb.supported = true;
+    wb.enabled = true;
+    wb.availUnits = 8;
+    wb.bufferType = 1;
+    wb.currentBufSize = 256;
+    char buf[192];
+    const int n = ufs_link::formatLinkSummary (buf, sizeof (buf), link, wb);
+    assert (n > 0 && strstr (buf, "HS-G5/5 L2(2)/2(2)") && strstr (buf, "wb=sup:on avail=80%"));
+  }
+}
+
+void testMultiDescriptorUnmap ()
+{
+  constexpr uint64_t kFloor = 1000, kEnd = 50000;
+  UfsUnmapDesc descs[4] = {
+    { 1000, 16 },
+    { 2048, 32 },
+    { 10000, 64 },
+    { 49990, 10 },
+  };
+  uint8_t cdb[10];
+  uint8_t list[kUfsUnmapHeaderBytes + 4 * kUfsUnmapDescBytes];
+  const uint32_t bytes = ufsUnmapCommandMulti (cdb, list, descs, 4);
+  assert (bytes == 8 + 4 * 16);
+
+  unsigned count = 0;
+  uint64_t total = 0;
+  assert (ufsUnmapAllowedMulti (cdb, list, bytes, kFloor, kEnd, 4, &count, &total));
+  assert (count == 4 && total == 122);
+  // Reject if maxDescs too low.
+  assert (!ufsUnmapAllowedMulti (cdb, list, bytes, kFloor, kEnd, 3, &count, &total));
+  // Verify every descriptor decodes cleanly.
+  for (unsigned k = 0; k < 4; ++k) {
+    uint64_t lba = 0;
+    uint32_t blk = 0;
+    ufsUnmapReadDesc (list, k, &lba, &blk);
+    assert (lba == descs[k].lba && blk == descs[k].blocks);
+  }
+  // Tamper descriptor 2 to exceed kEnd -> rejected.
+  descs[2] = { kEnd - 5, 10 };
+  ufsUnmapCommandMulti (cdb, list, descs, 4);
+  assert (!ufsUnmapAllowedMulti (cdb, list, bytes, kFloor, kEnd, 4, &count, &total));
+  // Tamper descriptor 0 below floor -> rejected.
+  descs[2] = { 10000, 64 };
+  descs[0] = { kFloor - 1, 2 };
+  ufsUnmapCommandMulti (cdb, list, descs, 4);
+  assert (!ufsUnmapAllowedMulti (cdb, list, bytes, kFloor, kEnd, 4, &count, &total));
+  // Tamper reserved byte in descriptor 3 -> rejected.
+  descs[0] = { 1000, 16 };
+  ufsUnmapCommandMulti (cdb, list, descs, 4);
+  list[kUfsUnmapHeaderBytes + 3 * kUfsUnmapDescBytes + 15] = 1;
+  assert (!ufsUnmapAllowedMulti (cdb, list, bytes, kFloor, kEnd, 4, &count, &total));
+}
+
+}  // namespace
+
+int main ()
+{
+  testGear5NegotiationAndRefusals ();
+  testWriteBoosterProbeAndEnable ();
+  testMultiDescriptorUnmap ();
+  std::puts ("ufs-link-policy: all tests passed");
+  return 0;
+}

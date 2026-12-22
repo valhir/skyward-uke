@@ -59,7 +59,9 @@ extern const uint8_t verified_root_key[];
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
 #include "UfsCpuQos.h"
+#include "UfsLinkPolicy.h"
 #include "UfsReset.h"
+#include "UfsRetryQueue.h"
 #include "SmmuTakeover.h"
 #include <Sm8750SmmuLock.h>
 #include "../../../boot/guard/boot_guard.h"
@@ -101,6 +103,11 @@ static bool gRecoverEnabled = false;
 static bool gAh8Enabled = false;
 static bool gCoherentDma = false;
 static uint32_t gEspArg = 0;
+static uint32_t gGear5Arg = 0;
+static uint32_t gWbArg = 0;
+static ufs_link::UfsLinkState gNegotiatedLink;
+static ufs_link::UfsWbState gNegotiatedWb;
+static char gLinkSummary[192] = {};
 
 extern "C" {
 // Optional passive observer; absent in ordinary builds. It may run while a
@@ -389,31 +396,40 @@ struct UfsHost {
   uintptr_t smmu = 0, cb = 0;
 };
 UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, 0, nullptr, false };
+static UfsSlotDiagnostic gSlotDiag[kSlots];
 // Command slots in use (1 to kSlots), for the log.
 extern "C" volatile uint32_t native_ufs_slots = 0;
 
-static IOReturn recordTransport (IOReturn result, uint32_t ocs)
+static IOReturn recordTransport (IOReturn result, uint32_t ocs, unsigned slotIndex = kSlots)
 {
-  gRootDiagnostic.result = static_cast<uint32_t> (result);
-  gRootDiagnostic.ocs = ocs;
+  if (slotIndex < kSlots) {
+    gSlotDiag[slotIndex].result = static_cast<uint32_t> (result);
+    gSlotDiag[slotIndex].ocs = ocs;
+    if (result != kIOReturnSuccess) {
+      ufsDiagPublishSlot (gRootDiagnostic, gSlotDiag[slotIndex]);
+    }
+  } else {
+    ufsDiagStore (gRootDiagnostic.result, static_cast<uint32_t> (result));
+    ufsDiagStore (gRootDiagnostic.ocs, ocs);
+  }
   if (result != kIOReturnSuccess && gRootDiagnosticEnabled) {
     // Read only the already mapped HC's status/registers used by this driver.
-    gRootDiagnostic.hcs = read32 (gHost.hc, 0x30);
-    gRootDiagnostic.hce = read32 (gHost.hc, 0x34);
-    gRootDiagnostic.doorbell = read32 (gHost.hc, 0x58);
-    gRootDiagnostic.interrupt = read32 (gHost.hc, 0x20);
-    gRootDiagnostic.list = uint64_t (read32 (gHost.hc, 0x50)) |
-                          (uint64_t (read32 (gHost.hc, 0x54)) << 32);
-    gRootDiagnostic.runStop = read32 (gHost.hc, 0x60);
-    gRootDiagnostic.ahit = read32 (gHost.hc, 0x18);
-    for (unsigned i = 0; i < 5; ++i) gRootDiagnostic.uic[i] = read32 (gHost.hc, 0x38 + 4 * i);
+    ufsDiagStore (gRootDiagnostic.hcs, read32 (gHost.hc, 0x30));
+    ufsDiagStore (gRootDiagnostic.hce, read32 (gHost.hc, 0x34));
+    ufsDiagStore (gRootDiagnostic.doorbell, read32 (gHost.hc, 0x58));
+    ufsDiagStore (gRootDiagnostic.interrupt, read32 (gHost.hc, 0x20));
+    ufsDiagStore (gRootDiagnostic.list, uint64_t (read32 (gHost.hc, 0x50)) |
+                                       (uint64_t (read32 (gHost.hc, 0x54)) << 32));
+    ufsDiagStore (gRootDiagnostic.runStop, read32 (gHost.hc, 0x60));
+    ufsDiagStore (gRootDiagnostic.ahit, read32 (gHost.hc, 0x18));
+    for (unsigned i = 0; i < 5; ++i) ufsDiagStore (gRootDiagnostic.uic[i], read32 (gHost.hc, 0x38 + 4 * i));
     if (gHost.smmu && gHost.cb) {
-      gRootDiagnostic.gfsr = read32 (gHost.smmu, 0x48);
-      gRootDiagnostic.gsyn = read32 (gHost.smmu, 0x54);
-      gRootDiagnostic.fsr = read32 (gHost.cb, 0x58);
-      gRootDiagnostic.fsyn = read32 (gHost.cb, 0x68);
-      gRootDiagnostic.far = uint64_t (read32 (gHost.cb, 0x60)) |
-                            (uint64_t (read32 (gHost.cb, 0x64)) << 32);
+      ufsDiagStore (gRootDiagnostic.gfsr, read32 (gHost.smmu, 0x48));
+      ufsDiagStore (gRootDiagnostic.gsyn, read32 (gHost.smmu, 0x54));
+      ufsDiagStore (gRootDiagnostic.fsr, read32 (gHost.cb, 0x58));
+      ufsDiagStore (gRootDiagnostic.fsyn, read32 (gHost.cb, 0x68));
+      ufsDiagStore (gRootDiagnostic.far, uint64_t (read32 (gHost.cb, 0x60)) |
+                                        (uint64_t (read32 (gHost.cb, 0x64)) << 32));
     }
   }
   return result;
@@ -557,6 +573,9 @@ static volatile uint32_t gDeliveryNext = 0;
 static thread_call_t gTimeoutCall = nullptr;
 static thread_call_t gRecoverCall = nullptr;
 static IOLock *gTimeoutLock = nullptr;
+static IOSimpleLock *gRetryLock = nullptr;
+static thread_call_t gStoreRetryCall = nullptr;
+static UfsDelayedRetryQueue<UfsAsyncStoreReq> gStoreRetryQueue;
 static thread_t gRecoverOwner = nullptr;
 static ufs_reset::Snapshot gLinkSnapshot;
 extern "C" volatile uint64_t native_ufs_recoveries = 0, native_ufs_recover_failures = 0;
@@ -745,6 +764,40 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
 static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
 {
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
+}
+
+static void hostStoreRetryWorker (thread_call_param_t, thread_call_param_t)
+{
+  if (!gRetryLock) return;
+  const uint64_t now = mach_absolute_time ();
+  bool needRearm = false;
+  uint64_t rearmTarget = 0;
+  IOSimpleLockLock (gRetryLock);
+  UfsAsyncStoreReq *due = gStoreRetryQueue.popDueLocked (now, &needRearm, &rearmTarget);
+  IOSimpleLockUnlock (gRetryLock);
+  if (needRearm && gStoreRetryCall) {
+    thread_call_enter_delayed (gStoreRetryCall, rearmTarget);
+  }
+  while (due) {
+    UfsAsyncStoreReq *next = due->nextRetry;
+    due->nextRetry = nullptr;
+    hostStoreAsyncResubmit (due);
+    due = next;
+  }
+}
+
+static bool hostScheduleStoreRetry (UfsAsyncStoreReq *req, uint32_t delayUs)
+{
+  if (!gRetryLock || !gStoreRetryCall || !req) return false;
+  uint64_t delta = 0;
+  clock_interval_to_absolutetime_interval (delayUs, kMicrosecondScale, &delta);
+  const uint64_t dueTick = mach_absolute_time () + (delta ? delta : 1ULL);
+  uint64_t armTarget = 0;
+  IOSimpleLockLock (gRetryLock);
+  const bool needArm = gStoreRetryQueue.pushLocked (req, dueTick, &armTarget);
+  IOSimpleLockUnlock (gRetryLock);
+  if (needArm) thread_call_enter_delayed (gStoreRetryCall, armTarget);
+  return true;
 }
 
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
@@ -1020,6 +1073,7 @@ static void hostEnableInterrupt (void)
 {
   if (gIrqMode) return;
   if (!gIrqLock) gIrqLock = IOSimpleLockAlloc ();
+  if (!gRetryLock) gRetryLock = IOSimpleLockAlloc ();
   if (!gCpuQosLock) gCpuQosLock = IOSimpleLockAlloc ();
   if (!gCpuQosCall) gCpuQosCall = thread_call_allocate_with_priority (hostCpuQosTimerFn, nullptr, THREAD_CALL_PRIORITY_KERNEL);
   for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
@@ -1028,6 +1082,7 @@ static void hostEnableInterrupt (void)
     }
   }
   if (!gTimeoutCall) gTimeoutCall = thread_call_allocate_with_priority (hostTimeoutWatchdog, nullptr, THREAD_CALL_PRIORITY_KERNEL);
+  if (!gStoreRetryCall) gStoreRetryCall = thread_call_allocate_with_priority (hostStoreRetryWorker, nullptr, THREAD_CALL_PRIORITY_KERNEL);
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
   if (gRecoverEnabled && !gRecoverCall) {
     gRecoverCall = thread_call_allocate_with_priority (hostRecoverCall, nullptr, THREAD_CALL_PRIORITY_KERNEL);
@@ -1035,7 +1090,7 @@ static void hostEnableInterrupt (void)
   }
 #endif
   if (!gTimeoutLock) gTimeoutLock = IOLockAlloc ();
-  if (!gIrqLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall) return;
+  if (!gIrqLock || !gRetryLock || !gTimeoutLock || !gCpuQosLock || !gCpuQosCall || !gTimeoutCall || !gStoreRetryCall) return;
   for (unsigned i = 0; i < kDeliveryWorkers; ++i) {
     if (!gDeliveryCalls[i]) return;
   }
@@ -1144,6 +1199,93 @@ static bool ufsBusClocksOn (unsigned gdsc, unsigned axi, unsigned ahb, unsigned 
 {
   auto on = [](unsigned v) { return (v & 3) && (!(v & 0x80000000U) || (v & 2)); };
   return (gdsc & 0x80000000U) && on (axi) && on (ahb) && on (aggre);
+}
+
+static bool hostDmeCmd (uint32_t command, uint32_t arg1, uint32_t arg3, uint32_t *outVal, uint32_t follow)
+{
+  if (!hostWaitRegister (0x30, 8, 8, 500)) return false;
+  hostWrite (0x20, ufs_reset::kIsUccs | follow);
+  hostWrite (0x94, arg1);
+  hostWrite (0x98, 0);
+  hostWrite (0x9c, arg3);
+  hostWrite (0x90, command);
+  bool done = hostWaitRegister (0x20, ufs_reset::kIsUccs, ufs_reset::kIsUccs, 500);
+  const uint32_t result = read32 (gHost.hc, 0x98) & 0xff;
+  if (done && !result && follow && !(read32 (gHost.hc, 0x20) & kUfsFatalStatus)) {
+    done = hostWaitRegister (0x20, follow, follow, 500);
+  }
+  const uint32_t is = read32 (gHost.hc, 0x20);
+  if (outVal) *outVal = read32 (gHost.hc, 0x9c);
+  hostWrite (0x20, ufs_reset::kIsUccs | follow);
+  if (!done || result || (is & kUfsFatalStatus)) return false;
+  if (follow && ((read32 (gHost.hc, 0x30) >> 8) & 7) != 1) return false;
+  return true;
+}
+
+static void hostProbeAndTuneLinkAndWb (void)
+{
+  struct LinkPort {
+    bool dmeGet (uint16_t attr, uint32_t *val, bool peer) {
+      return hostDmeCmd (peer ? 0x03U : 0x01U, uint32_t (attr) << 16, 0, val, 0);
+    }
+    bool dmeSet (uint16_t attr, uint32_t val, uint32_t follow) {
+      return hostDmeCmd (0x02U, uint32_t (attr) << 16, val, nullptr, follow);
+    }
+  } lp;
+  IOLockLock (gHost.lock);
+  ufs_link::probeLinkState (lp, gNegotiatedLink);
+  const ufs_link::UfsLinkState beforeLink = gNegotiatedLink;
+  bool gearUpgraded = false, gearRolledBack = false;
+  const char *gearWhy = "";
+  if (gGear5Arg == 1) {
+    ufs_link::negotiateGear5 (lp, beforeLink, gNegotiatedLink, &gearUpgraded, &gearRolledBack, &gearWhy);
+  }
+  IOLockUnlock (gHost.lock);
+  if (gearUpgraded) {
+    if (hostNop () != kIOReturnSuccess) {
+      IOLockLock (gHost.lock);
+      gearRolledBack = ufs_link::restoreLinkState (lp, beforeLink);
+      ufs_link::probeLinkState (lp, gNegotiatedLink);
+      IOLockUnlock (gHost.lock);
+      gearUpgraded = false;
+      gearWhy = "NOP OUT failed after HS-Gear5 change; rolled back";
+    }
+  }
+  if (gGear5Arg == 1) {
+    IOLog ("NativeUfs: gear5: %s (upgraded=%u rolledBack=%u tx=%u->%u rx=%u->%u)\n",
+           gearWhy, gearUpgraded ? 1U : 0U, gearRolledBack ? 1U : 0U,
+           beforeLink.txGear, gNegotiatedLink.txGear, beforeLink.rxGear, gNegotiatedLink.rxGear);
+  }
+
+  struct WbPort {
+    bool readDesc (uint8_t idn, uint8_t index, uint8_t selector, uint8_t *out, uint32_t cap, uint32_t *outLen) {
+      return hostQueryReadDesc (idn, index, selector, out, cap, outLen) == kIOReturnSuccess;
+    }
+    bool readFlag (uint8_t idn, uint8_t index, uint32_t *val) {
+      return hostQueryRead (ufs_link::kQueryOpcodeReadFlag, idn, val, index, 0) == kIOReturnSuccess;
+    }
+    bool readAttr (uint8_t idn, uint8_t index, uint32_t *val) {
+      return hostQueryRead (ufs_link::kQueryOpcodeReadAttr, idn, val, index, 0) == kIOReturnSuccess;
+    }
+    bool setFlag (uint8_t idn, uint8_t index) {
+      return hostQuerySetFlag (idn, index, 0) == kIOReturnSuccess;
+    }
+  } wp;
+  bool wbChanged = false;
+  const char *wbWhy = "";
+  ufs_link::probeAndEnableWb (wp, gWbArg == 1, gNegotiatedWb, &wbChanged, &wbWhy);
+  ufs_link::formatLinkSummary (gLinkSummary, sizeof (gLinkSummary), gNegotiatedLink, gNegotiatedWb);
+  IOLog ("NativeUfs: link: %s (txTerm=%u rxTerm=%u adapt=%u ahit=%08x slots=%u listMode=%u coherent=%u zc=%u)\n",
+         gLinkSummary, gNegotiatedLink.txTerm, gNegotiatedLink.rxTerm, gNegotiatedLink.adaptType,
+         read32 (gHost.hc, 0x18), native_ufs_slots, native_ufs_list_mode,
+         gCoherentDma ? 1U : 0U, gZeroCopy ? 1U : 0U);
+  IOLog ("NativeUfs: wb: probed=%u supported=%u extFeat=%08x enabled=%u flushHib=%u type=%u avail=%u%% "
+         "life=%u cur=%u sharedUnits=%u maxUnits=%u%s%s\n",
+         gNegotiatedWb.probed ? 1U : 0U, gNegotiatedWb.supported ? 1U : 0U, gNegotiatedWb.extFeatures,
+         gNegotiatedWb.enabled ? 1U : 0U, gNegotiatedWb.flushDuringHibernate ? 1U : 0U,
+         gNegotiatedWb.bufferType, gNegotiatedWb.availPct (), gNegotiatedWb.lifeTimeEst,
+         gNegotiatedWb.currentBufSize, gNegotiatedWb.sharedAllocUnits, gNegotiatedWb.maxAllocUnits,
+         (gWbArg == 1 && wbWhy && wbWhy[0]) ? " note=" : "", (gWbArg == 1 && wbWhy) ? wbWhy : "");
 }
 
 static bool hostBringUp (const char **why)
@@ -1301,6 +1443,7 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
+      hostProbeAndTuneLinkAndWb ();
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
       if (hostRecoverEnabled ()) {
@@ -1566,8 +1709,8 @@ extern "C" int native_ufs_store_sync (void)
 // it returns 1 with the blocks per command in *maxBlocks, and native_ufs_store_unmap may then unmap the window's blocks from `floor`
 // on (the caller's page area; the window blocks below it, the store's header and bitmap, never). 0 with the reason in *why otherwise,
 // and nothing is ever unmapped.
-static uint32_t gStoreUnmapMax;
 static uint64_t gStoreUnmapFailures;   // the first four get a console line
+static volatile uint32_t gStoreUnmapMultiBroken = 0;
 extern "C" int native_ufs_store_unmap_open (uint64_t floor, uint32_t *maxBlocks, const char **why)
 {
   const char *reason = "";
@@ -1602,6 +1745,8 @@ extern "C" int native_ufs_store_unmap_open (uint64_t floor, uint32_t *maxBlocks,
            limits.alignment, b2Scsi, b2Bytes, b2Bytes >= 8 ? b2[5] >> 7 : 0);
     if (max) {
       gStoreUnmapMax = max;
+      gStoreUnmapMaxDescs = limits.maxDescriptors < kUfsUnmapMaxBatchDescs
+                              ? limits.maxDescriptors : kUfsUnmapMaxBatchDescs;
       gStoreUnmapFloor = floor;
       *maxBlocks = max;
     }
@@ -1620,19 +1765,89 @@ extern "C" int native_ufs_store_unmap (uint64_t rel, uint64_t blocks)
   if (!gStoreUnmapFloor || !ufsUnmapWindowRun (gStoreRegionFirst, gStoreRegionBlocks, gStoreUnmapFloor, rel, blocks, &lba)) return 0;
   while (blocks) {
     const uint32_t chunk = blocks > gStoreUnmapMax ? gStoreUnmapMax : static_cast<uint32_t> (blocks);
-    uint32_t scsi = 0;
-    const IOReturn status = hostUnmap4k (lba, chunk, &scsi);
+    uint32_t scsi = 0, sense = 0;
+    const IOReturn status = hostUnmap4k (lba, chunk, &scsi, &sense);
     if (status != kIOReturnSuccess) {
       const uint64_t failures = __atomic_add_fetch (&gStoreUnmapFailures, 1, __ATOMIC_RELAXED);
       if (failures <= 4)
         IOLog ("NativeUfs: UNMAP of %u blocks at LBA %llu failed: %#x, SCSI status %#x, sense %05x%s\n", chunk, lba, status, scsi,
-               gRootDiagnostic.sense, failures == 4 ? " (later failures are only counted by NativeRamBlock)" : "");
+               sense, failures == 4 ? " (later failures are only counted by NativeRamBlock)" : "");
       return 0;
     }
     lba += chunk;
     blocks -= chunk;
   }
   return 1;
+}
+
+// Multi-descriptor UNMAP batch: packs validated runs into SBC-4 UNMAP commands respecting both
+// gStoreUnmapMaxDescs and gStoreUnmapMax (sum of LBA counts per command). Falls back cleanly to
+// single-descriptor UNMAP if a device refuses a multi-descriptor command with CHECK CONDITION.
+extern "C" int native_ufs_store_unmap_multi (const uint64_t *rels, const uint64_t *counts, uint32_t n,
+                                             uint64_t *unmappedPages, uint32_t *failedExtents)
+{
+  if (unmappedPages) *unmappedPages = 0;
+  if (failedExtents) *failedExtents = 0;
+  if (!gStoreUnmapFloor || !rels || !counts || !n) return 0;
+  const unsigned maxDescs = (gStoreUnmapMaxDescs && !__atomic_load_n (&gStoreUnmapMultiBroken, __ATOMIC_RELAXED))
+                              ? gStoreUnmapMaxDescs : 1U;
+  UfsUnmapDesc batch[kUfsUnmapMaxBatchDescs];
+  uint64_t totalUnmapped = 0;
+  uint32_t totalFailed = 0;
+  auto flushBatch = [&] (unsigned count, uint64_t batchBlocks) {
+    if (!count) return;
+    uint32_t scsi = 0, sense = 0;
+    IOReturn status = hostUnmapMulti4k (batch, count, &scsi, &sense);
+    if (status == kIOReturnSuccess) {
+      totalUnmapped += batchBlocks;
+      return;
+    }
+    if (count > 1) {
+      if (scsi == 0x02) __atomic_store_n (&gStoreUnmapMultiBroken, 1U, __ATOMIC_RELAXED);
+      for (unsigned i = 0; i < count; ++i) {
+        if (hostUnmap4k (batch[i].lba, batch[i].blocks, &scsi, &sense) == kIOReturnSuccess) {
+          totalUnmapped += batch[i].blocks;
+        } else {
+          ++totalFailed;
+          const uint64_t failures = __atomic_add_fetch (&gStoreUnmapFailures, 1, __ATOMIC_RELAXED);
+          if (failures <= 4)
+            IOLog ("NativeUfs: UNMAP (fallback) of %u blocks at LBA %llu failed: %#x, SCSI %#x, sense %05x\n",
+                   batch[i].blocks, batch[i].lba, status, scsi, sense);
+        }
+      }
+      return;
+    }
+    ++totalFailed;
+    const uint64_t failures = __atomic_add_fetch (&gStoreUnmapFailures, 1, __ATOMIC_RELAXED);
+    if (failures <= 4)
+      IOLog ("NativeUfs: UNMAP of %u blocks at LBA %llu failed: %#x, SCSI %#x, sense %05x\n",
+             batch[0].blocks, batch[0].lba, status, scsi, sense);
+  };
+  unsigned batchCount = 0;
+  uint64_t batchBlocks = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    uint64_t lba = 0, left = counts[i];
+    if (!ufsUnmapWindowRun (gStoreRegionFirst, gStoreRegionBlocks, gStoreUnmapFloor, rels[i], left, &lba)) {
+      ++totalFailed;
+      continue;
+    }
+    while (left) {
+      const uint32_t chunk = left > gStoreUnmapMax ? gStoreUnmapMax : static_cast<uint32_t> (left);
+      if (batchCount && (batchCount >= maxDescs || batchBlocks + chunk > gStoreUnmapMax)) {
+        flushBatch (batchCount, batchBlocks);
+        batchCount = 0;
+        batchBlocks = 0;
+      }
+      batch[batchCount++] = { lba, chunk };
+      batchBlocks += chunk;
+      lba += chunk;
+      left -= chunk;
+    }
+  }
+  flushBatch (batchCount, batchBlocks);
+  if (unmappedPages) *unmappedPages = totalUnmapped;
+  if (failedExtents) *failedExtents = totalFailed;
+  return totalFailed == 0 ? 1 : 0;
 }
 
 // The boot logger can query this ABI, but it has no storage window.
@@ -2098,7 +2313,8 @@ static char gRootMediaText[1000];
 // represent adjacent updates; this is explicitly not an atomic HW snapshot.
 extern "C" void native_ufs_progress_text (char *out, size_t size)
 {
-  UfsRootDiagnostics sample = gRootDiagnostic;
+  UfsRootDiagnostics sample;
+  ufsDiagSnapshot (sample, gRootDiagnostic);
   sample.published = native_ufs_blocks_published;
   sample.reads = native_ufs_block_reads;
   sample.failures = native_ufs_block_failures;
@@ -3416,10 +3632,12 @@ bool NativeUfs::start (IOService *provider)
   gAh8Enabled = MuyuConfig::get ("native-ufs-ah8", uint32_t(0), ufsOpts) == 1;
   gCoherentDma = MuyuConfig::get ("native-ufs-coherent-dma", uint32_t(0), ufsOpts) == 1;
   gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u esp=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u esp=%u gear5=%u wb=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
-         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gEspArg);
+         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gEspArg, gGear5Arg, gWbArg);
   // Default: match for observability only, never touch the controller. Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
   if (!rootMode || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
@@ -3465,7 +3683,7 @@ bool NativeUfs::start (IOService *provider)
     gBounceBytes = bounceKiB > kDataMax / 1024 ? (bounceKiB >= kXferMax / 1024 ? kXferMax : (bounceKiB * 1024) & ~(kDataMax - 1)) : kDataMax;
     gMaxIoBytes = maxioKiB >= 64 && maxioKiB <= 16384 ? maxioKiB * 1024 : 0;
     gReadWorkers = reads.start(workers, "NativeUfs.read");
-    if (!gReadWorkers) return false;
+    if (!gReadWorkers) { gPowerJoin = -1; return false; }
     IOLog ("NativeUfs: read path: async %u of %u workers, bounce %u KiB, maxio %u KiB, direct %u, perf %u\n",
            gReadWorkers, workers, gBounceBytes >> 10, gMaxIoBytes >> 10, gDirect ? 1 : 0, gPerf ? 1 : 0);
   }
@@ -3483,6 +3701,41 @@ bool NativeUfs::start (IOService *provider)
   if (gPowerJoin == 0) gPowerJoin = -1;
   if (!started) { reads.stop(); }
   return started;
+}
+
+static void publishLinkProperties (IOService *service)
+{
+  if (!service) return;
+  service->setProperty ("MuyuUfsTxGear", gNegotiatedLink.txGear, 32);
+  service->setProperty ("MuyuUfsRxGear", gNegotiatedLink.rxGear, 32);
+  service->setProperty ("MuyuUfsTxLanes", gNegotiatedLink.txActiveLanes, 32);
+  service->setProperty ("MuyuUfsRxLanes", gNegotiatedLink.rxActiveLanes, 32);
+  service->setProperty ("MuyuUfsTxConnectedLanes", gNegotiatedLink.txConnectedLanes, 32);
+  service->setProperty ("MuyuUfsRxConnectedLanes", gNegotiatedLink.rxConnectedLanes, 32);
+  service->setProperty ("MuyuUfsPwrMode", gNegotiatedLink.pwrMode, 32);
+  service->setProperty ("MuyuUfsHsSeries", gNegotiatedLink.hsSeries, 32);
+  service->setProperty ("MuyuUfsTxTerm", gNegotiatedLink.txTerm, 32);
+  service->setProperty ("MuyuUfsRxTerm", gNegotiatedLink.rxTerm, 32);
+  service->setProperty ("MuyuUfsMaxLocalRxHsGear", gNegotiatedLink.localMaxRxHsGear, 32);
+  service->setProperty ("MuyuUfsMaxPeerRxHsGear", gNegotiatedLink.peerMaxRxHsGear, 32);
+  service->setProperty ("MuyuUfsWbSupported", gNegotiatedWb.supported);
+  service->setProperty ("MuyuUfsWbEnabled", gNegotiatedWb.enabled);
+  service->setProperty ("MuyuUfsWbFlushDuringHibernate", gNegotiatedWb.flushDuringHibernate);
+  service->setProperty ("MuyuUfsWbBufferType", gNegotiatedWb.bufferType, 32);
+  service->setProperty ("MuyuUfsWbAvailPct", gNegotiatedWb.availPct (), 32);
+  service->setProperty ("MuyuUfsWbLifeTimeEst", gNegotiatedWb.lifeTimeEst, 32);
+  service->setProperty ("MuyuUfsWbCurrentSize", gNegotiatedWb.currentBufSize, 32);
+  service->setProperty ("MuyuUfsWbSharedAllocUnits", gNegotiatedWb.sharedAllocUnits, 32);
+  service->setProperty ("MuyuUfsWbMaxAllocUnits", gNegotiatedWb.maxAllocUnits, 32);
+  service->setProperty ("MuyuUfsCoherentDma", gCoherentDma);
+  service->setProperty ("MuyuUfsZeroCopy", gZeroCopy);
+  service->setProperty ("MuyuUfsSlots", static_cast<uint32_t> (native_ufs_slots), 32);
+  service->setProperty ("MuyuUfsListMode", static_cast<uint32_t> (native_ufs_list_mode), 32);
+  service->setProperty ("MuyuUfsBounceKiB", gBounceBytes >> 10, 32);
+  service->setProperty ("MuyuUfsMaxIoKiB", gMaxIoBytes >> 10, 32);
+  service->setProperty ("MuyuUfsDirect", gDirect);
+  service->setProperty ("MuyuUfsWorkers", static_cast<uint32_t> (gReadWorkers), 32);
+  if (gLinkSummary[0]) service->setProperty ("MuyuUfsLinkSummary", gLinkSummary);
 }
 
 // Boot the root image's windows as block devices. Soft-fails (logs, publishes nothing).
@@ -3534,6 +3787,7 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
+  publishLinkProperties (this);
   // Prepare all windows or publish none. Diagnostics never decide policy.
   gPending = 0;
   gPendingProvider = this;

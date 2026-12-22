@@ -3,6 +3,18 @@
 // leozhang, 2026-11-18: video: dispose output surface references without stopping the task client
 // Passive snapshot formatter; caller supplies integer types and snprintf.
 // No hardware access or decision about trust, transport or publication here.
+// Concurrent 31-slot command paths write cache-line-isolated UfsSlotDiagnostic records and publish
+// atomically into UfsRootDiagnostics on errors/failures; native_ufs_progress_text() reads fields
+// with relaxed atomics so there are zero data races under IRQ or multi-slot concurrency.
+#pragma once
+
+struct alignas (64) UfsSlotDiagnostic {
+  uint64_t lba = 0;
+  uint32_t type = 0, opcode = 0, lun = 0, ocs = 0xff, scsi = 0xffff;
+  uint32_t response = 0, result = 0, protocol = 0, residual = 0, sense = 0;
+  uint32_t polls = 0, dbSeen = 0, isSeen = 0;
+};
+
 struct UfsRootDiagnostics {
   const char *stage = "not started";
   uint64_t dma = 0, list = 0, lba = 0, first = 0, last = 0;
@@ -27,6 +39,122 @@ struct UfsRootDiagnostics {
   uint32_t linkResult = 0xffffffff, linkStatus = 0, linkAhit = 0;
 };
 
+template <typename T>
+static inline T ufsDiagLoad (const T &field)
+{
+  return __atomic_load_n (&field, __ATOMIC_RELAXED);
+}
+
+template <typename T>
+static inline void ufsDiagStore (T &field, T value)
+{
+  __atomic_store_n (&field, value, __ATOMIC_RELAXED);
+}
+
+static inline uint32_t ufsDiagInc (uint32_t &field)
+{
+  return __atomic_fetch_add (&field, 1U, __ATOMIC_RELAXED) + 1U;
+}
+
+static inline void ufsDiagPublishSlot (UfsRootDiagnostics &dst, const UfsSlotDiagnostic &src)
+{
+  ufsDiagStore (dst.lba, src.lba);
+  ufsDiagStore (dst.type, src.type);
+  ufsDiagStore (dst.opcode, src.opcode);
+  ufsDiagStore (dst.lun, src.lun);
+  ufsDiagStore (dst.ocs, src.ocs);
+  ufsDiagStore (dst.scsi, src.scsi);
+  ufsDiagStore (dst.response, src.response);
+  ufsDiagStore (dst.result, src.result);
+  ufsDiagStore (dst.protocol, src.protocol);
+  ufsDiagStore (dst.residual, src.residual);
+  ufsDiagStore (dst.sense, src.sense);
+  ufsDiagStore (dst.polls, src.polls);
+  ufsDiagStore (dst.dbSeen, src.dbSeen);
+  ufsDiagStore (dst.isSeen, src.isSeen);
+}
+
+static inline void ufsDiagSnapshot (UfsRootDiagnostics &dst, const UfsRootDiagnostics &src)
+{
+  dst.stage = ufsDiagLoad (src.stage);
+  dst.dma = ufsDiagLoad (src.dma);
+  dst.list = ufsDiagLoad (src.list);
+  dst.lba = ufsDiagLoad (src.lba);
+  dst.first = ufsDiagLoad (src.first);
+  dst.last = ufsDiagLoad (src.last);
+  dst.windowBytes = ufsDiagLoad (src.windowBytes);
+  dst.policyCount = ufsDiagLoad (src.policyCount);
+  dst.reads = ufsDiagLoad (src.reads);
+  dst.failures = ufsDiagLoad (src.failures);
+  dst.cap = ufsDiagLoad (src.cap);
+  dst.version = ufsDiagLoad (src.version);
+  dst.hcs = ufsDiagLoad (src.hcs);
+  dst.hce = ufsDiagLoad (src.hce);
+  dst.doorbell = ufsDiagLoad (src.doorbell);
+  dst.interrupt = ufsDiagLoad (src.interrupt);
+  dst.smr = ufsDiagLoad (src.smr);
+  dst.s2cr = ufsDiagLoad (src.s2cr);
+  dst.cbar = ufsDiagLoad (src.cbar);
+  dst.sctlr = ufsDiagLoad (src.sctlr);
+  dst.type = ufsDiagLoad (src.type);
+  dst.opcode = ufsDiagLoad (src.opcode);
+  dst.lun = ufsDiagLoad (src.lun);
+  dst.command = ufsDiagLoad (src.command);
+  dst.ocs = ufsDiagLoad (src.ocs);
+  dst.scsi = ufsDiagLoad (src.scsi);
+  dst.response = ufsDiagLoad (src.response);
+  dst.result = ufsDiagLoad (src.result);
+  dst.power = ufsDiagLoad (src.power);
+  dst.manifest = ufsDiagLoad (src.manifest);
+  dst.magic0 = ufsDiagLoad (src.magic0);
+  dst.magic1 = ufsDiagLoad (src.magic1);
+  dst.windows = ufsDiagLoad (src.windows);
+  dst.prepared = ufsDiagLoad (src.prepared);
+  dst.published = ufsDiagLoad (src.published);
+  dst.verify = ufsDiagLoad (src.verify);
+  dst.protocol = ufsDiagLoad (src.protocol);
+  dst.residual = ufsDiagLoad (src.residual);
+  dst.sense = ufsDiagLoad (src.sense);
+  dst.far = ufsDiagLoad (src.far);
+  dst.contiguous = ufsDiagLoad (src.contiguous);
+  dst.runStop = ufsDiagLoad (src.runStop);
+  dst.ahit = ufsDiagLoad (src.ahit);
+  dst.polls = ufsDiagLoad (src.polls);
+  dst.dbSeen = ufsDiagLoad (src.dbSeen);
+  dst.isSeen = ufsDiagLoad (src.isSeen);
+  dst.isBefore = ufsDiagLoad (src.isBefore);
+  dst.gfsrBefore = ufsDiagLoad (src.gfsrBefore);
+  dst.gfsr = ufsDiagLoad (src.gfsr);
+  dst.gsyn = ufsDiagLoad (src.gsyn);
+  dst.fsrBefore = ufsDiagLoad (src.fsrBefore);
+  dst.fsr = ufsDiagLoad (src.fsr);
+  dst.fsyn = ufsDiagLoad (src.fsyn);
+  dst.smmuId2 = ufsDiagLoad (src.smmuId2);
+  dst.cba2r = ufsDiagLoad (src.cba2r);
+  for (unsigned i = 0; i < 5; ++i) dst.uic[i] = ufsDiagLoad (src.uic[i]);
+  dst.smmuId1 = ufsDiagLoad (src.smmuId1);
+  dst.smmuSlot = ufsDiagLoad (src.smmuSlot);
+  dst.publicationPhase = ufsDiagLoad (src.publicationPhase);
+  dst.publicationWindow = ufsDiagLoad (src.publicationWindow);
+  dst.waitTicks = ufsDiagLoad (src.waitTicks);
+  dst.elapsedTicks = ufsDiagLoad (src.elapsedTicks);
+  dst.counterHz = ufsDiagLoad (src.counterHz);
+  dst.counterControl = ufsDiagLoad (src.counterControl);
+  dst.dmaOcs = ufsDiagLoad (src.dmaOcs);
+  dst.dmaResponse = ufsDiagLoad (src.dmaResponse);
+  dst.ie = ufsDiagLoad (src.ie);
+  dst.iacrBefore = ufsDiagLoad (src.iacrBefore);
+  dst.iacr = ufsDiagLoad (src.iacr);
+  dst.memcfg = ufsDiagLoad (src.memcfg);
+  dst.tlbStatus = ufsDiagLoad (src.tlbStatus);
+  dst.txBefore = ufsDiagLoad (src.txBefore);
+  dst.txAfter = ufsDiagLoad (src.txAfter);
+  dst.linkCommand = ufsDiagLoad (src.linkCommand);
+  dst.linkResult = ufsDiagLoad (src.linkResult);
+  dst.linkStatus = ufsDiagLoad (src.linkStatus);
+  dst.linkAhit = ufsDiagLoad (src.linkAhit);
+}
+
 static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
                                           const UfsRootDiagnostics &d, const char *reason,
                                           const char *title = "UFS ROOT FAILURE")
@@ -46,7 +174,7 @@ static inline int formatUfsRootDiagnostics(char *buffer, size_t capacity,
     "GPT/read lba=%llx partition=%llx..%llx magic=%08x %08x manifest=%u\n"
     "WINDOWS found=%u prepared=%u published=%u bytes=%llx policies=%llu verify=%08x\n"
     "IO reads=%llu failures=%llu pubPhase=%u window=%u\n",
-    title, reason, d.stage, d.result, d.cap, d.version, d.hcs, d.hce, d.doorbell, d.interrupt,
+    title, reason, d.stage ? d.stage : "?", d.result, d.cap, d.version, d.hcs, d.hce, d.doorbell, d.interrupt,
     (unsigned long long)d.dma, (unsigned long long)d.list, d.smr, d.s2cr, d.cbar, d.sctlr,
     d.command, d.type, d.opcode, d.lun, d.ocs, d.response, d.scsi, d.power,
     d.protocol, d.residual, d.sense, d.smmuSlot, d.smmuId1,
