@@ -46,8 +46,9 @@ constexpr uint32_t kCsc10Offset = 0x1a00u;
 
 // Known QSEED hardware version IDs observed across Qualcomm DPU generations.
 constexpr uint32_t kQseed4Sm8550Version = 0x3002u;  // DPU 9.0 (SM8550)
+constexpr uint32_t kQseed4Sm8635Version = 0x3003u;  // DPU 10.0.1 (SM8635 cliffs, live winZ22-16k vig0/vig1)
 constexpr uint32_t kQseed4Sm8750Version = 0x3004u;  // DPU 12.0 (SM8750)
-constexpr uint32_t kQseed3LiteV110      = 0x100au;  // reference tag only; verify live SM8635 +0xa00
+constexpr uint32_t kQseed3LiteV110      = 0x100au;  // reference tag only
 
 // Fixed-point Q11.21 phase step constants (matching DpuScale.h / erhai 9a63df6).
 constexpr uint32_t kUnitStep = 1u << 21;
@@ -420,7 +421,8 @@ inline SepLutTable buildCleanSeparableLuts()
 
 inline bool isSupportedQseedVersion(uint32_t ver)
 {
-  return ver == kQseed4Sm8550Version || ver == kQseed4Sm8750Version || ver == kQseed3LiteV110;
+  return ver == kQseed4Sm8550Version || ver == kQseed4Sm8635Version ||
+         ver == kQseed4Sm8750Version || ver == kQseed3LiteV110;
 }
 
 // Default-OFF separable QSEED programming helper. Returns the selected LUT row [0..9],

@@ -786,7 +786,7 @@ void PianoDpu::thread(void *self, wait_result_t)
 // Publishes the full report to IORegistry ("MuyuDispccProbe", "MuyuQseedVer") so dmesg wrap cannot lose it.
 void PianoDpu::reportDispccProbe()
 {
-  static char prop[3072];
+  static char prop[8192];
   size_t pos = 0;
   prop[0] = '\0';
   auto append = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
@@ -800,8 +800,39 @@ void PianoDpu::reportDispccProbe()
       pos += size_t(n) < avail ? size_t(n) : avail;
     }
   };
+  auto scanRange = [&](const char *tag, uint32_t start, uint32_t end) {
+    unsigned nonZero = 0u, total = 0u;
+    char line[192];
+    size_t linePos = 0;
+    line[0] = '\0';
+    auto flushLine = [&]() {
+      if (!linePos) return;
+      note("dispcc-probe: %s:%s", tag, line);
+      linePos = 0;
+      line[0] = '\0';
+    };
+    append(";%s=", tag);
+    for (uint32_t off = start; off <= end; off += 4u) {
+      ++total;
+      const uint32_t v = load(kDispCc + off);
+      if (!v) continue;
+      append("%s%04x:%08x", nonZero ? "," : "", off, v);
+      ++nonZero;
+      char tok[18];
+      const int tn = snprintf(tok, sizeof(tok), " %04x=%08x", off, v);
+      if (tn > 0) {
+        if (linePos + size_t(tn) >= sizeof(line)) flushLine();
+        memcpy(line + linePos, tok, size_t(tn));
+        linePos += size_t(tn);
+        line[linePos] = '\0';
+      }
+    }
+    flushLine();
+    note("dispcc-probe: %s non-zero=%u/%u", tag, nonZero, total);
+    append(";%s_nz=%u/%u", tag, nonZero, total);
+  };
 
-  // 1. GDSC windows: 0x9000..0x901c (MDSS_GDSC + CFG_GDSCR candidate) and 0xb000..0xb01c (CORE_INT2).
+  // 1. GDSC windows: 0x9000..0x901c (MDSS_GDSC + CFG_GDSCR 0x9004) and 0xb000..0xb01c (CORE_INT2).
   uint32_t gdsc9[8], gdscB[8];
   for (unsigned i = 0; i < 8u; ++i) {
     gdsc9[i] = load(kDispCc + 0x9000u + 4u * i);
@@ -816,72 +847,70 @@ void PianoDpu::reportDispccProbe()
   append(";gdscB=");
   for (unsigned i = 0; i < 8u; ++i) append("%s%04x:%08x", i ? "," : "", 0xb000u + 4u * i, gdscB[i]);
 
-  // 2. PLL candidate bases: 0x0000, 0x1000, 0x2000, 0x3000, 0x4000.
-  static constexpr uint32_t kPllBases[] = {0x0000u, 0x1000u, 0x2000u, 0x3000u, 0x4000u};
+  // 2. PLLs: full Lucid EVO word set (+0x00, +0x04, +0x10, +0x14, +0x18, +0x1c, +0x20, +0x24, +0x28, +0x2c, +0x30)
+  //    for verified PLL0 (0x0000) and PLL1 (0x1000).
+  static constexpr uint32_t kPllBases[] = {0x0000u, 0x1000u};
   for (uint32_t base : kPllBases) {
     const uint32_t mode = load(kDispCc + base + 0x00u);
     const uint32_t op = load(kDispCc + base + 0x04u);
     const uint32_t l = load(kDispCc + base + 0x10u);
     const uint32_t alpha = load(kDispCc + base + 0x14u);
     const uint32_t user = load(kDispCc + base + 0x18u);
+    const uint32_t userU = load(kDispCc + base + 0x1cu);
     const uint32_t cfg0 = load(kDispCc + base + 0x20u);
     const uint32_t cfg1 = load(kDispCc + base + 0x24u);
     const uint32_t cfg2 = load(kDispCc + base + 0x28u);
-    note("dispcc-probe: pll@%04x mode=%08x op=%08x l=%08x alpha=%08x user=%08x cfg=%08x/%08x/%08x",
-         base, mode, op, l, alpha, user, cfg0, cfg1, cfg2);
-    append(";pll@%04x=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x", base, mode, op, l, alpha, user, cfg0, cfg1, cfg2);
+    const uint32_t test0 = load(kDispCc + base + 0x2cu);
+    const uint32_t test1 = load(kDispCc + base + 0x30u);
+    note("dispcc-probe: pll@%04x mode=%08x op=%08x l=%08x alpha=%08x user=%08x/%08x cfg=%08x/%08x/%08x test=%08x/%08x",
+         base, mode, op, l, alpha, user, userU, cfg0, cfg1, cfg2, test0, test1);
+    append(";pll@%04x=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x",
+           base, mode, op, l, alpha, user, userU, cfg0, cfg1, cfg2, test0, test1);
   }
 
-  // 3. Explicit MDP RCG window (0x80d8..0x80ec), AHB (0x80a4), and AON/non_gdsc_ahb/sleep/xo (0xc000..0xc01c).
-  uint32_t mdpW[6], c000[8];
+  // 3. Explicit MDP RCG window (0x80d8..0x80ec), AHB (0x80a4), and cc_misc (0xf000).
+  uint32_t mdpW[6];
   for (unsigned i = 0; i < 6u; ++i) mdpW[i] = load(kDispCc + 0x80d8u + 4u * i);
   const uint32_t ahb80a4 = load(kDispCc + 0x80a4u);
-  for (unsigned i = 0; i < 8u; ++i) c000[i] = load(kDispCc + 0xc000u + 4u * i);
-  note("dispcc-probe: ahb@80a4=%08x mdp@80d8..80ec=%08x %08x %08x %08x %08x %08x",
-       ahb80a4, mdpW[0], mdpW[1], mdpW[2], mdpW[3], mdpW[4], mdpW[5]);
-  note("dispcc-probe: c000..c01c=%08x %08x %08x %08x %08x %08x %08x %08x",
-       c000[0], c000[1], c000[2], c000[3], c000[4], c000[5], c000[6], c000[7]);
-  append(";ahb80a4=%08x;mdp=", ahb80a4);
+  const uint32_t miscF000 = load(kDispCc + 0xf000u);
+  note("dispcc-probe: ahb@80a4=%08x misc@f000=%08x mdp@80d8..80ec=%08x %08x %08x %08x %08x %08x",
+       ahb80a4, miscF000, mdpW[0], mdpW[1], mdpW[2], mdpW[3], mdpW[4], mdpW[5]);
+  append(";ahb80a4=%08x;miscf000=%08x;mdp=", ahb80a4, miscF000);
   for (unsigned i = 0; i < 6u; ++i) append("%s%04x:%08x", i ? "," : "", 0x80d8u + 4u * i, mdpW[i]);
-  append(";c000=");
-  for (unsigned i = 0; i < 8u; ++i) append("%s%04x:%08x", i ? "," : "", 0xc000u + 4u * i, c000[i]);
 
-  // 4. Compact scan of all dispcc RCG/CBCR slots across 0x8000..0x8120 (4-byte stride, non-zero words).
-  unsigned nonZero = 0u;
-  char line[192];
-  size_t linePos = 0;
-  line[0] = '\0';
-  auto flushLine = [&]() {
-    if (!linePos) return;
-    note("dispcc-probe: 8000..8120:%s", line);
-    linePos = 0;
-    line[0] = '\0';
-  };
-  append(";rcg=");
-  for (uint32_t off = 0x8000u; off <= 0x8120u; off += 4u) {
-    const uint32_t v = load(kDispCc + off);
-    if (!v) continue;
-    append("%s%04x:%08x", nonZero ? "," : "", off, v);
-    ++nonZero;
-    char tok[18];
-    const int tn = snprintf(tok, sizeof(tok), " %04x=%08x", off, v);
-    if (tn > 0) {
-      if (linePos + size_t(tn) >= sizeof(line)) flushLine();
-      memcpy(line + linePos, tok, size_t(tn));
-      linePos += size_t(tn);
-      line[linePos] = '\0';
-    }
-  }
-  flushLine();
-  note("dispcc-probe: 8000..8120 non-zero=%u/73", nonZero);
-  append(";nz=%u/73", nonZero);
+  // 4. Full non-zero scans (strictly read-only):
+  //    - 0x8000..0x8120: baseline CBCRs/early RCGs (already seen in winZ22-16k)
+  //    - 0x8124..0x84fc: remaining RCGs (ahb, esc0/1, byte0/1, byte_div, any late CBCR/CDIV)
+  //    - 0xc000..0xc03c: non_gdsc_ahb / xo / sleep / rscc clocks
+  //    - 0xe000..0xe080: AON / misc clock control
+  scanRange("rcg", 0x8000u, 0x8120u);
+  scanRange("rcg2", 0x8124u, 0x84fcu);
+  scanRange("c000", 0xc000u, 0xc03cu);
+  scanRange("e000", 0xe000u, 0xe080u);
 
-  // 5. SSPP+0xa00 QSEED version words for VIG0 and VIG1 (see DpuYuvQseed.h kQseedOffset).
+  // 5. SSPP+0xa00 QSEED version words for VIG0/VIG1 + VIG0 QSEED register readback to confirm 0x3003 layout.
   constexpr uint32_t kQseedVerOff = 0x0a00u;
   const uint32_t qseedVig0 = load(kMdp + kPipes[0].base + kQseedVerOff);
   const uint32_t qseedVig1 = load(kMdp + kPipes[1].base + kQseedVerOff);
-  char qseedProp[64];
-  snprintf(qseedProp, sizeof(qseedProp), "vig0=%08x vig1=%08x", qseedVig0, qseedVig1);
+  char qseedProp[384];
+  size_t qpos = 0;
+  qseedProp[0] = '\0';
+  int qn = snprintf(qseedProp, sizeof(qseedProp), "vig0=%08x vig1=%08x", qseedVig0, qseedVig1);
+  if (qn > 0) qpos = size_t(qn) < sizeof(qseedProp) ? size_t(qn) : sizeof(qseedProp) - 1u;
+  static constexpr uint32_t kQseedReadOffs[] = {
+      0x0a04u, 0x0a10u, 0x0a14u, 0x0a18u, 0x0a1cu, 0x0a20u,
+      0x0a40u, 0x0a44u, 0x0a48u, 0x0a4cu, 0x0a90u, 0x0a94u, 0x0a98u, 0x0a9cu,
+  };
+  for (unsigned i = 0; i < sizeof(kQseedReadOffs) / sizeof(kQseedReadOffs[0]); ++i) {
+    if (qpos + 1u >= sizeof(qseedProp)) break;
+    const uint32_t v = load(kMdp + kPipes[0].base + kQseedReadOffs[i]);
+    const int n = snprintf(qseedProp + qpos, sizeof(qseedProp) - qpos, "%s%03x:%08x",
+                           i ? "," : " v0=", kQseedReadOffs[i], v);
+    if (n > 0) {
+      const size_t avail = sizeof(qseedProp) - 1u - qpos;
+      qpos += size_t(n) < avail ? size_t(n) : avail;
+    }
+  }
   note("dispcc-probe: qseed %s", qseedProp);
   append(";qseed=%08x,%08x", qseedVig0, qseedVig1);
 

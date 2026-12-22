@@ -9,7 +9,12 @@ namespace scale {
 
 constexpr uint32_t kUnit = 1u << 21;
 constexpr uint32_t kMaxPhaseStep = (1u << 24) - 1;
-constexpr uint32_t kQseed4Version = 0x3004;
+constexpr uint32_t kQseed4Sm8635Version = 0x3003;  // DPU 10.0.1 (SM8635 cliffs, live winZ22-16k vig0/vig1)
+constexpr uint32_t kQseed4Version = 0x3004;        // DPU 12.0 (SM8750)
+inline bool isSupportedQseed4Version(uint32_t ver)
+{
+  return ver == kQseed4Sm8635Version || ver == kQseed4Version;
+}
 constexpr uint32_t kPreloadH4V2 = (2u << 24) | (4u << 16) | (2u << 8) | 4u;
 constexpr uint32_t kOpModeBilinearOpaque = (1u << 31) | (3u << 16) | (1u << 14) | 1u;
 
@@ -49,7 +54,7 @@ template <class Hw>
 bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH,
              bool useExplicitOrigin = false, uint32_t originX = 0, uint32_t originY = 0)
 {
-  if (hw.rd(b + 0xa00) != kQseed4Version)
+  if (!isSupportedQseed4Version(hw.rd(b + 0xa00)))
     return false;
   for (unsigned i = 0; i < kCount; ++i)
     s.value[i] = hw.rd(b + kRegs[i]);
