@@ -1215,7 +1215,7 @@ static void governorThread(void *context, wait_result_t)
     bool pendingSmp = !__atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE);
 
     if (thermalEnabled) {
-        IOLog("MuyuThermal: guard armed (tsens0=%s tsens1=%s tsens2=%s baseCpuPct=%u%% perfPct=%u%% midPct=%u%% primePct=%u%% idlePct=%u%% holdMs=%u busDcvs=%u srbGuard=1, smooth=77/83/90C warm=92C/86C hot=99C/92C emerg=105C/97C)\n",
+        IOLog("MuyuThermal: guard armed (tsens0=%s tsens1=%s tsens2=%s baseCpuPct=%u%% perfPct=%u%% midPct=%u%% primePct=%u%% idlePct=%u%% holdMs=%u busDcvs=%u srbGuard=1, smooth=77/83/90C perfSmooth=84/89/94C warm=92C/86C hot=99C/92C emerg=105C/97C)\n",
               tsens0 ? "ok" : "nomap", tsens1 ? "ok" : "nomap", tsens2 ? "ok" : "nomap",
               basePct, perfPct, midPct, primePct, idlePct, frameHoldMs, busDcvsEnabled ? 1u : 0u);
     } else {
@@ -1324,8 +1324,10 @@ static void governorThread(void *context, wait_result_t)
                 tsens0 != nullptr, [tsens0](uint32_t off) { return tsens0[off / 4u]; },
                 tsens1 != nullptr, [tsens1](uint32_t off) { return tsens1[off / 4u]; },
                 tsens2 != nullptr, [tsens2](uint32_t off) { return tsens2[off / 4u]; });
+            const bool perfThermal =
+                (applyPowerMode(profile(status.power, dark, low), powerMode) == Profile::Performance);
             const auto decision = thermal.update(sample, thermalBasePct);
-            thermalDomainCaps = smoothThermal.update(sample, decision);
+            thermalDomainCaps = smoothThermal.update(sample, decision, perfThermal);
             trip = protection.update(nowMs, sample, decision.stage, smoothThermal.band);
             // A previously critical channel disappearing is not evidence of cooling.
             if (protection.missingHot && effBasePct) thermalDomainCaps = {{1, 1, 1}};
@@ -1384,6 +1386,20 @@ static void governorThread(void *context, wait_result_t)
             nextPower = nowMs + (dark ? 5000 : 1000);
         }
         const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
+        if (thermalEnabled && status.mode == Profile::Performance && mode != Profile::Performance) {
+            // Immediately tighten caps when leaving Performance mode and re-sample on next wake.
+            if (status.sample.validCount > 0u && status.sample.socMaxDeci > -2000) {
+                const uint32_t nextBand = muyu_thermal::SmoothThermalState::stepSmoothBand(
+                    smoothThermal.band, status.sample.socMaxDeci, false);
+                if (nextBand > smoothThermal.band) smoothThermal.band = nextBand;
+            }
+            const auto defaultCaps = muyu_thermal::SmoothThermalState::capsForBand(smoothThermal.band, false);
+            for (unsigned d = 0; d < 3u; ++d) {
+                if (defaultCaps.pct[d] < thermalDomainCaps.pct[d])
+                    thermalDomainCaps.pct[d] = defaultCaps.pct[d];
+            }
+            nextSample = 0;
+        }
         changed |= mode != status.mode;
         status.mode = mode;
 
