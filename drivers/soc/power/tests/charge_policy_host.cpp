@@ -507,6 +507,211 @@ void testMidVdmStopCleanupAndNextWake()
     CHECK(pol.vdmStage == XmVdmStage::Done && !pol.vdmSessionActive() && !pol.needsRestoreWrite());
 }
 
+void testBypassChargingOptIn()
+{
+    // Opt-in bypass halts battery charging via BATT_CHG_CTRL_LIM without suspending USB input.
+    MuyuChargePolicy pol;
+    pol.cfg.activeMode = true;
+    pol.cfg.bypassCharging = false;
+    PbmState b = makeValidQti(50, 0, 15);
+    PowerValues pv = makeValidPower(50);
+
+    pol.evaluate(b, pv, 1000ULL);
+    CHECK(!pol.bypassActive && !pol.holdActive && b.queued == 0u);
+
+    // Enable bypass while online: thermal index mode writes baselineMaxUa (15), leaves USB input untouched.
+    pol.cfg.bypassCharging = true;
+    pol.evaluate(b, pv, 2000ULL);
+    CHECK(pol.bypassActive && !pol.holdActive && pol.view().bypassActive);
+    CHECK(pol.inFlight && pol.inFlightLever == kLeverChargeLimit && b.queued == 1u);
+    CHECK(b.queue[0].opcode == PBM_OP_BATTERY_SET && b.queue[0].property == PbmPropChargeControlLimit &&
+          b.queue[0].value == 15u);
+
+    uint8_t req[PBM_REQUEST_BYTES];
+    CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverChargeLimit, 15u, 0, 2050ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+
+    // USB input stays unrestricted (no USB_SET queued).
+    pol.evaluate(b, pv, 3000ULL);
+    CHECK(b.queued == 0u && !pol.modifiedInputLimit);
+
+    // Disable bypass: restores baseline thermal level 0.
+    pol.cfg.bypassCharging = false;
+    pol.evaluate(b, pv, 4000ULL);
+    CHECK(!pol.bypassActive && pol.inFlight && b.queue[0].value == 0u);
+    CHECK(pagani_bm_next(&b, req) == PBM_REQUEST_BYTES);
+    pol.onWriteFinished(kLeverChargeLimit, 0u, 0, 4050ULL);
+    b.set_in_flight = 0;
+    b.queued = 0;
+    CHECK(!pol.modifiedChargeLimit);
+
+    // Unplugging while bypass enabled clears bypassActive.
+    pol.cfg.bypassCharging = true;
+    pv.online = false;
+    pol.evaluate(b, pv, 5000ULL);
+    CHECK(!pol.bypassActive && b.queued == 0u);
+}
+
+void testChargeThermalGlitchAndFallback()
+{
+    ChargeThermalController ct;
+    ChargeThermalInput in{};
+    in.external = true;
+    in.boardValid = false;  // fallback to batteryMc
+    in.batteryMc = 30000;
+
+    ChargeThermalOutput out = ct.step(in);
+    CHECK(out.sensorFallback && out.virtualMc == 30000);
+    CHECK(out.fccUa == kCtFccDefaultUa && out.thermalLevel == 0u);
+
+    // Exact 10.000 C jump is accepted (threshold is >= 10.001 C).
+    in.batteryMc = 40000;
+    out = ct.step(in);
+    CHECK(out.virtualMc == 40000 && ct.glitchStreak == 0u);
+
+    // 10.001 C jump is rejected for 2 consecutive ticks, accepted on 3rd.
+    in.batteryMc = 50001;
+    out = ct.step(in);
+    CHECK(out.virtualMc == 40000 && ct.glitchStreak == 1u);
+    out = ct.step(in);
+    CHECK(out.virtualMc == 40000 && ct.glitchStreak == 2u);
+    out = ct.step(in);
+    CHECK(out.virtualMc == 50001 && ct.glitchStreak == 0u);
+
+    // Missing battery sensor returns kCtTempNone without crashing.
+    ct.reset();
+    in.batteryMc = kCtTempNone;
+    out = ct.step(in);
+    CHECK(out.virtualMc == kCtTempNone && !out.writeDue);
+}
+
+void testChargeThermalJeitaUsbAndDisconnect()
+{
+    ChargeThermalController ct;
+    ChargeThermalInput in{};
+    in.external = true;
+    in.boardValid = false;
+    in.batteryMc = 34999;
+    in.usbValid = true;
+    in.usbMc = 40000;
+
+    ChargeThermalOutput out = ct.step(in);
+    CHECK(out.jeitaTier == 0u && !out.usbHot);
+
+    // Single raw battery spike to 45 C (10.001 C jump) triggers JEITA tier 1 IMMEDIATELY
+    // even though virtual sensor glitch filter ignores the spike for 1 tick!
+    in.batteryMc = 45000;
+    out = ct.step(in);
+    CHECK(out.virtualMc == 34999);  // glitch filtered
+    CHECK(out.jeitaTier == 1u && out.fccUa <= 1000000u && out.thermalLevel >= 14u && out.writeDue);
+
+    // Tier 2 (46 C) -> <= 500 mA, level 15.
+    in.batteryMc = 46000;
+    out = ct.step(in);
+    CHECK(out.jeitaTier == 2u && out.fccUa == 500000u && out.thermalLevel == 15u);
+
+    // Hysteresis (matches batteryMc < kClr[i]): stays tier 2 at 44.5 C, drops to tier 1 at 44.499 C, clears below 43.5 C.
+    in.batteryMc = 44500;
+    out = ct.step(in);
+    CHECK(out.jeitaTier == 2u);
+    in.batteryMc = 44499;
+    out = ct.step(in);
+    CHECK(out.jeitaTier == 1u);
+    in.batteryMc = 43499;
+    out = ct.step(in);
+    CHECK(out.jeitaTier == 0u);
+
+    // USB-C NTC hot backstop: 60 C enter -> cap 1000 mA; stays at 55.1 C; clears at 55.0 C.
+    in.batteryMc = 30000;
+    in.usbMc = 60000;
+    out = ct.step(in);
+    CHECK(out.usbHot && out.fccUa <= 1000000u);
+    in.usbMc = 55100;
+    out = ct.step(in);
+    CHECK(out.usbHot);
+    in.usbMc = 55000;
+    out = ct.step(in);
+    CHECK(!out.usbHot);
+
+    // Disconnect emits single reset write (level=0, fcc=12.3 A), subsequent disconnect ticks quiet.
+    in.external = false;
+    out = ct.step(in);
+    CHECK(out.writeDue && out.thermalLevel == 0u && out.fccUa == kCtFccDefaultUa);
+    out = ct.step(in);
+    CHECK(!out.writeDue);
+}
+
+void testChargeThermalDeadbandAndProfiles()
+{
+    ChargeThermalController ct;
+    ChargeThermalInput in{};
+    in.external = true;
+    in.boardValid = false;
+    in.batteryMc = 36000;
+    in.dtMs = 2000u;
+
+    ChargeThermalOutput out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::Normal);
+
+    // Deadband check: quantizeFcc rounds to 100 mA and respects bounds.
+    CHECK(ChargeThermalController::quantizeFcc(5140000u, kCtFccMinUa, kCtFccDefaultUa) == 5100000u);
+    CHECK(ChargeThermalController::quantizeFcc(5150000u, kCtFccMinUa, kCtFccDefaultUa) == 5200000u);
+    CHECK(ChargeThermalController::quantizeFcc(100000u, kCtFccMinUa, kCtFccDefaultUa) == kCtFccMinUa);
+    CHECK(ChargeThermalController::quantizeFcc(25000000u, kCtFccMinUa, kCtFccDefaultUa) == kCtFccDefaultUa);
+
+    // Panel off switches immediately to ChgOnly.
+    in.panelOff = true;
+    out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::ChgOnly);
+
+    // Panel on + sustained GPU busy >= 450 pm enters Tgame after 30 s dwell.
+    in.panelOff = false;
+    in.gpuBusyPm = 500u;
+    in.dtMs = 15000u;
+    out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::Normal);
+    out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::Tgame);
+
+    // GPU busy in hysteresis band (300 pm) stays in Tgame indefinitely.
+    in.gpuBusyPm = 300u;
+    in.dtMs = 60000u;
+    out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::Tgame);
+
+    // GPU busy < 250 pm exits Tgame after 30 s dwell.
+    in.gpuBusyPm = 200u;
+    in.dtMs = 30000u;
+    out = ct.step(in);
+    CHECK(out.profile == ChargeThermalProfile::Normal);
+}
+
+void testChargeThermalDeadbandSuppressesSmallDelta()
+{
+    ChargeThermalController ct;
+    ChargeThermalInput in{};
+    in.external = true;
+    in.boardValid = false;
+    in.batteryMc = 39600;  // inside Normal SIC step [39500, target=40000, min=3600, max=9000]
+    (void)ct.step(in);
+    ct.appliedFccUa = 6000000u;
+    ct.sicFccUa = 6000000u;
+    // Set temp slightly above target so incremental PID drops FCC by ~67 mA (under 200 mA deadband).
+    in.batteryMc = 40100;
+    ct.histMc[0] = 40000;
+    ct.histMc[1] = 40000;
+    ct.histMc[2] = 40000;
+    ChargeThermalOutput out = ct.step(in);
+    // Applied FCC must not chatter when quantized change is < 200 mA and not at a bound.
+    CHECK(ct.appliedFccUa == 6000000u ||
+          ((ct.appliedFccUa > 6000000u ? ct.appliedFccUa - 6000000u : 6000000u - ct.appliedFccUa) >=
+           kCtFccDeadbandUa));
+    CHECK(out.fccUa == ct.appliedFccUa);
+    CHECK(out.mappedLevel >= out.thermalLevel);
+}
+
 }  // namespace
 
 int main()
@@ -520,6 +725,11 @@ int main()
     testXmVdmErrorRecoveryAndBackoff();
     testMidVdmStopCleanupAndNextWake();
     testLiftInheritedThermalThrottleAndLimitRange();
+    testBypassChargingOptIn();
+    testChargeThermalGlitchAndFallback();
+    testChargeThermalJeitaUsbAndDisconnect();
+    testChargeThermalDeadbandAndProfiles();
+    testChargeThermalDeadbandSuppressesSmallDelta();
     if (failures) {
         std::printf("charge_policy_host: %d FAILURE(S)\n", failures);
         return 1;

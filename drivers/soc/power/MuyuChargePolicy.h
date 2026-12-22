@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C++20 charging management policy for Xiaomi Pad 7 Pro (muyu) over QTI BATTMGR.
 // Freestanding: no libc, no locks, no I/O.
+// Copyright (c) 2026, Muyu contributors. All rights reserved.
 #pragma once
 #include <stdint.h>
 #include "protocol/BatteryBattmgr.h"
 #include "MuyuPowerValues.h"
+
+#if defined(__APPLE__) && defined(KERNEL)
+#define MUYU_CT_RO_CONST __attribute__((section("__DATA_CONST,__const")))
+#else
+#define MUYU_CT_RO_CONST
+#endif
 
 namespace muyupower {
 
@@ -67,6 +74,7 @@ struct ChargePolicyConfig {
     uint32_t chargeLimitPct = 0;   // 0 = disabled, or 20..99
     uint32_t chargeCapMa = 0;      // 0 = disabled, or 500..12300
     bool inputSuspend = false;
+    bool bypassCharging = false;   // opt-in: halt battery charging while keeping USB input unrestricted
     bool xmFastChargeUnlock = false;
 };
 
@@ -75,6 +83,7 @@ struct ChargePolicyView {
     bool baselineCaptured = false;
     bool thermalIndexMode = false;
     bool holdActive = false;
+    bool bypassActive = false;
     bool inputSuspended = false;
     bool modifiedChargeLimit = false;
     bool modifiedInputLimit = false;
@@ -103,6 +112,7 @@ class MuyuChargePolicy {
     uint32_t baselineMaxUa = kDefaultMaxChargeUa;
 
     bool holdActive = false;
+    bool bypassActive = false;
     bool modifiedChargeLimit = false;
     bool modifiedInputLimit = false;
 
@@ -280,8 +290,10 @@ class MuyuChargePolicy {
             } else {
                 holdActive = false;
             }
+            bypassActive = cfg.activeMode && cfg.bypassCharging && pv.valid && pv.online;
         } else {
             holdActive = false;
+            bypassActive = false;
         }
 
         if (!canWrite(b, pv)) return;
@@ -305,15 +317,16 @@ class MuyuChargePolicy {
         // otherwise it is microamperes.
         if (nowMs >= chargeRetryAtMs) {
             uint32_t wantChargeVal = baselineChargeLimitUa;
+            const bool stopCharging = holdActive || bypassActive;
             if (!stopping) {
                 if (thermalIndexMode) {
-                    if (holdActive) {
+                    if (stopCharging) {
                         wantChargeVal = baselineMaxUa;
                     } else if (validChargeCapMa(cfg.chargeCapMa) && cfg.chargeCapMa > 0) {
                         wantChargeVal = thermalLevelForMa(cfg.chargeCapMa, baselineMaxUa);
                     }
                 } else {
-                    if (holdActive) {
+                    if (stopCharging) {
                         wantChargeVal = 0u;
                     } else if (validChargeCapMa(cfg.chargeCapMa) && cfg.chargeCapMa > 0) {
                         const uint32_t capUa = cfg.chargeCapMa * 1000u;
@@ -480,6 +493,7 @@ class MuyuChargePolicy {
         v.baselineCaptured = baselineCaptured;
         v.thermalIndexMode = thermalIndexMode;
         v.holdActive = holdActive;
+        v.bypassActive = bypassActive;
         v.inputSuspended = inputKnown && appliedInputLimitUa == 0u;
         v.modifiedChargeLimit = modifiedChargeLimit;
         v.modifiedInputLimit = modifiedInputLimit;
@@ -632,6 +646,432 @@ class MuyuChargePolicy {
             return true;
         }
         return false;
+    }
+};
+
+// ---- Pure integer charging thermal PID controller (clean-room adapted for muyu SM8635) ----
+//   - Weighted virtual skin temperature with 10 C glitch rejection (up to 2 skips) and
+//     fail-safe fallback to ADSP battery temperature.
+//   - Incremental PID with 100 mA quantization and 200 mA deadband to prevent GLINK chatter.
+//   - Pack JEITA safety backstop (45/46/47 C enter, 1.5 C hysteresis) on raw battery_mc.
+//   - USB-C connector NTC safety backstop (60 C enter / 55 C exit -> 1000 mA cap).
+//   - Disconnect reset (level=0, fccUa=12300000 uA) emitted once when exiting control.
+//   - Scaled to muyu live-fdt mi,thermal range: 500..12300 mA (prop 10 index 0..15).
+
+constexpr int32_t kCtTempNone = static_cast<int32_t>(-2147483647 - 1);
+constexpr uint32_t kCtPollMs = 2000u;
+constexpr uint32_t kCtFccDefaultUa = kMaxChargeCapMa * 1000u;  // 12,300,000 uA
+constexpr uint32_t kCtFccMinUa = kMinChargeCapMa * 1000u;      //    500,000 uA
+constexpr uint32_t kCtFccQuantUa = 100000u;                    //    100 mA quantization step
+constexpr uint32_t kCtFccDeadbandUa = 200000u;                 //    200 mA GLINK deadband
+constexpr int32_t kCtGlitchDeltaMc = 10001;                    // reject >= 10.001 C jump
+constexpr uint8_t kCtGlitchMaxSkips = 2u;
+constexpr uint32_t kCtTgameGpuEnterPm = 450u;
+constexpr uint32_t kCtTgameGpuExitPm = 250u;
+constexpr uint32_t kCtTgameDwellMs = 30000u;
+constexpr uint32_t kCtMaxThermalLevel = 15u;
+constexpr int32_t kCtUsbHotEnterMc = 60000;
+constexpr int32_t kCtUsbHotExitMc = 55000;
+
+enum class ChargeThermalProfile : uint8_t {
+    Normal = 0,   // screen ON, normal use
+    ChgOnly = 1,  // screen OFF, charging only
+    Tgame = 2,    // screen ON + sustained 3D load
+};
+
+struct CtMonitorStep {
+    int32_t trigMc;
+    int32_t clrMc;
+    uint16_t levelNormal;  // prop 10 thermal index (0..15) when screen on
+};
+
+struct CtSicStep {
+    int32_t trigMc;
+    int32_t clrMc;
+    int32_t targetMc;
+    int32_t ks;
+    int32_t ki;
+    int32_t kc;
+    uint32_t maxMa;
+    uint32_t minMa;
+};
+
+static constexpr uint32_t kCtMonitorLevels = 12u;
+static constexpr uint32_t kCtSicNormalLevels = 9u;
+static constexpr uint32_t kCtSicChgOnlyLevels = 9u;
+static constexpr uint32_t kCtSicTgameLevels = 10u;
+
+static const CtMonitorStep kCtMonitorTable[kCtMonitorLevels] MUYU_CT_RO_CONST = {
+    { 33000, 31000,  3u },
+    { 34000, 33000,  7u },
+    { 35000, 34000,  7u },
+    { 37000, 35000,  8u },
+    { 38500, 37000,  9u },
+    { 39000, 38500, 10u },
+    { 39500, 39300, 10u },
+    { 41000, 40000, 11u },
+    { 42000, 41000, 13u },
+    { 43000, 42000, 14u },
+    { 44500, 43000, 14u },
+    { 45000, 44500, 15u },
+};
+
+static const CtSicStep kCtSicNormal[kCtSicNormalLevels] MUYU_CT_RO_CONST = {
+    { 15000, 14000,     0,        0,      0, 0, 12300u, 12300u },
+    { 33500, 29000, 34700,        0,      0, 0, 12300u, 12300u },
+    { 35500, 34500, 36000, 10650000, 670000, 0, 12300u,  5000u },
+    { 38500, 37500, 39200, 10650000, 670000, 0, 10500u,  4400u },
+    { 39500, 39000, 40000, 10650000, 670000, 0,  9000u,  3600u },
+    { 40500, 39700, 43000, 10650000, 670000, 0,  6200u,  2500u },
+    { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
+    { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
+    { 45500, 45000, 45500, 10650000, 670000, 0,   500u,   500u },
+};
+
+static const CtSicStep kCtSicChgOnly[kCtSicChgOnlyLevels] MUYU_CT_RO_CONST = {
+    { 15000, 14000,     0,        0,      0, 0, 12300u, 12300u },
+    { 33500, 29000, 34500,        0,      0, 0, 10500u, 10500u },
+    { 35500, 34500, 37100, 10650000, 670000, 0,  9000u,  4400u },
+    { 38500, 37500, 39200, 10650000, 670000, 0,  7000u,  3600u },
+    { 39500, 39000, 40000, 10650000, 670000, 0,  5000u,  2500u },
+    { 40500, 39700, 42800, 10650000, 670000, 0,  3000u,  2000u },
+    { 44000, 43500, 44000, 10650000, 670000, 0,  1000u,  1000u },
+    { 45000, 44500, 45000, 10650000, 670000, 0,   500u,   500u },
+    { 45500, 45000, 45500, 10650000, 670000, 0,   500u,   500u },
+};
+
+static const CtSicStep kCtSicTgame[kCtSicTgameLevels] MUYU_CT_RO_CONST = {
+    { 15000, 14000,     0,        0,      0, 0, 12300u, 12300u },
+    { 28000, 25000,     0,        0,      0, 0, 12300u, 12300u },
+    { 30000, 29000,     0,        0,      0, 0, 12300u, 12300u },
+    { 34000, 32500, 35500,        0,      0, 0, 12300u, 12300u },
+    { 36000, 35000, 37500, 10650000, 670000, 0, 12300u,  9000u },
+    { 38000, 37500, 39000, 10650000, 670000, 0,  9000u,  1000u },
+    { 41000, 40000, 42500, 10650000, 670000, 0,  4000u,  2500u },
+    { 45500, 44500, 45500, 10650000, 670000, 0,  2800u,  2000u },
+    { 46500, 46000, 46500, 10650000, 670000, 0,  2000u,  1000u },
+    { 47000, 46700, 47000,  6650000, 670000, 0,   500u,   500u },
+};
+
+struct ChargeThermalInput {
+    int32_t batteryMc = kCtTempNone;
+    int32_t quietMc = 0;
+    int32_t cpuMc = 0;
+    int32_t wifiMc = 0;
+    int32_t charger0Mc = 0;
+    int32_t usbMc = kCtTempNone;
+    bool boardValid = false;
+    bool usbValid = false;
+    bool external = false;
+    bool panelOff = false;
+    uint32_t gpuBusyPm = 0;
+    uint32_t dtMs = kCtPollMs;
+    uint32_t maxLevel = kCtMaxThermalLevel;
+};
+
+struct ChargeThermalOutput {
+    int32_t virtualMc = kCtTempNone;
+    ChargeThermalProfile profile = ChargeThermalProfile::Normal;
+    bool sensorFallback = false;
+    uint8_t jeitaTier = 0;
+    bool usbHot = false;
+    uint8_t thermalLevel = 0;          // 0..15 for BATT_CHG_CTRL_LIM (prop 10)
+    uint32_t fccUa = kCtFccDefaultUa;  // 500000..12300000 uA
+    uint8_t mappedLevel = 0;           // max(thermalLevel, thermalLevelForMa(fccUa/1000))
+    bool writeDue = false;
+};
+
+class ChargeThermalController {
+  public:
+    bool active = false;
+    ChargeThermalProfile profile = ChargeThermalProfile::Normal;
+    bool hasVirtual = false;
+    bool sensorFallback = false;
+    uint8_t glitchStreak = 0;
+    bool sicHistValid = false;
+    uint8_t jeitaTier = 0;
+    bool usbHot = false;
+    int32_t virtualMc = kCtTempNone;
+    int32_t histMc[3] = {};
+    uint16_t monitorFlags = 0;
+    uint16_t sicFlags = 0;
+    uint32_t gameEnterMs = 0;
+    uint32_t gameExitMs = 0;
+    uint32_t sicFccUa = kCtFccDefaultUa;
+    uint32_t appliedFccUa = kCtFccDefaultUa;
+    uint8_t appliedLevel = 0;
+    bool needResetSend = false;
+
+    void reset()
+    {
+        *this = ChargeThermalController{};
+    }
+
+    static int32_t virtualRawMc(const ChargeThermalInput &in, bool *fallbackOut)
+    {
+        if (in.batteryMc == kCtTempNone) {
+            if (fallbackOut) *fallbackOut = true;
+            return kCtTempNone;
+        }
+        if (!in.boardValid) {
+            if (fallbackOut) *fallbackOut = true;
+            return in.batteryMc;
+        }
+        if (fallbackOut) *fallbackOut = false;
+        const int64_t weighted =
+            373LL  * static_cast<int64_t>(in.batteryMc) +
+            1000LL * static_cast<int64_t>(in.quietMc) +
+            66LL   * static_cast<int64_t>(in.charger0Mc) -
+            716LL  * static_cast<int64_t>(in.wifiMc) +
+            248LL  * static_cast<int64_t>(in.cpuMc);
+        return static_cast<int32_t>(weighted / 1000LL + 865LL);
+    }
+
+    static uint8_t updateJeita(uint8_t curTier, int32_t batteryMc)
+    {
+        static const int32_t kTrig[3] MUYU_CT_RO_CONST = { 45000, 46000, 47000 };
+        static const int32_t kClr[3]  MUYU_CT_RO_CONST = { 43500, 44500, 45500 };
+        if (batteryMc == kCtTempNone) return 0u;
+        uint8_t tier = 0u;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const int32_t thr = (curTier > i) ? kClr[i] : kTrig[i];
+            if (batteryMc < thr) break;
+            tier = static_cast<uint8_t>(i + 1u);
+        }
+        return tier;
+    }
+
+    static uint32_t quantizeFcc(uint32_t ua, uint32_t minUa, uint32_t maxUa)
+    {
+        if (ua <= minUa) return minUa;
+        if (ua >= maxUa) return maxUa;
+        uint32_t q = ((ua + kCtFccQuantUa / 2u) / kCtFccQuantUa) * kCtFccQuantUa;
+        if (q < minUa) q = minUa;
+        if (q > maxUa) q = maxUa;
+        return q;
+    }
+
+    ChargeThermalOutput step(const ChargeThermalInput &in)
+    {
+        ChargeThermalOutput out{};
+        out.profile = profile;
+        out.sensorFallback = sensorFallback;
+
+        if (!in.external) {
+            const bool hadControl = active || needResetSend || appliedLevel != 0u || appliedFccUa != kCtFccDefaultUa;
+            reset();
+            if (hadControl) {
+                out.thermalLevel = 0u;
+                out.fccUa = kCtFccDefaultUa;
+                out.mappedLevel = 0u;
+                out.writeDue = true;
+            }
+            return out;
+        }
+
+        bool fallback = false;
+        const int32_t rawVirtual = virtualRawMc(in, &fallback);
+        if (rawVirtual == kCtTempNone) return out;
+
+        if (hasVirtual) {
+            int64_t diff = static_cast<int64_t>(rawVirtual) - static_cast<int64_t>(virtualMc);
+            if (diff < 0) diff = -diff;
+            if (diff >= kCtGlitchDeltaMc && glitchStreak < kCtGlitchMaxSkips) {
+                ++glitchStreak;
+            } else {
+                virtualMc = rawVirtual;
+                sensorFallback = fallback;
+                glitchStreak = 0u;
+            }
+        } else {
+            virtualMc = rawVirtual;
+            sensorFallback = fallback;
+            hasVirtual = true;
+            glitchStreak = 0u;
+        }
+
+        const ChargeThermalProfile nextProfile = selectProfile(in);
+        if (!active || nextProfile != profile) {
+            profile = nextProfile;
+            sicFlags = 0u;
+            sicHistValid = false;
+            active = true;
+        }
+
+        const int monIdx = hystMonitor(virtualMc);
+        const uint32_t maxLvl = (in.maxLevel >= 1u && in.maxLevel <= kCtMaxThermalLevel)
+                                    ? in.maxLevel
+                                    : kCtMaxThermalLevel;
+        uint32_t level = 0u;
+        if (monIdx >= 0 && profile == ChargeThermalProfile::Normal) {
+            level = kCtMonitorTable[monIdx].levelNormal;
+        }
+
+        const CtSicStep *sicTable = kCtSicNormal;
+        uint32_t sicCount = kCtSicNormalLevels;
+        if (profile == ChargeThermalProfile::ChgOnly) {
+            sicTable = kCtSicChgOnly;
+            sicCount = kCtSicChgOnlyLevels;
+        } else if (profile == ChargeThermalProfile::Tgame) {
+            sicTable = kCtSicTgame;
+            sicCount = kCtSicTgameLevels;
+        }
+
+        if (!sicHistValid) {
+            histMc[0] = histMc[1] = histMc[2] = virtualMc;
+            sicHistValid = true;
+        } else {
+            histMc[2] = histMc[1];
+            histMc[1] = histMc[0];
+            histMc[0] = virtualMc;
+        }
+
+        const int sicIdx = hystSic(sicTable, sicCount, virtualMc);
+        uint32_t minUa = kCtFccDefaultUa;
+        uint32_t maxUa = kCtFccDefaultUa;
+        if (sicIdx < 0) {
+            sicFccUa = kCtFccDefaultUa;
+        } else {
+            const CtSicStep &s = sicTable[sicIdx];
+            minUa = s.minMa * 1000u;
+            maxUa = s.maxMa * 1000u;
+            if (minUa < kCtFccMinUa) minUa = kCtFccMinUa;
+            if (maxUa > kCtFccDefaultUa) maxUa = kCtFccDefaultUa;
+            int64_t next = static_cast<int64_t>(sicFccUa);
+            if (s.ks != 0 || s.ki != 0 || s.kc != 0) {
+                const int64_t ek = static_cast<int64_t>(s.targetMc) - static_cast<int64_t>(histMc[0]);
+                const int64_t ek1 = static_cast<int64_t>(s.targetMc) - static_cast<int64_t>(histMc[1]);
+                const int64_t ek2 = static_cast<int64_t>(s.targetMc) - static_cast<int64_t>(histMc[2]);
+                const int64_t delta = ((ek - ek1) * static_cast<int64_t>(s.ks) +
+                                       ek * static_cast<int64_t>(s.ki) +
+                                       (ek - 2LL * ek1 + ek2) * static_cast<int64_t>(s.kc)) /
+                                      1000LL;
+                next += delta;
+            }
+            if (next < static_cast<int64_t>(minUa)) next = static_cast<int64_t>(minUa);
+            if (next > static_cast<int64_t>(maxUa)) next = static_cast<int64_t>(maxUa);
+            sicFccUa = static_cast<uint32_t>(next);
+        }
+
+        // Safety backstops always inspect raw battery_mc / usb_mc (never glitch-filtered).
+        jeitaTier = updateJeita(jeitaTier, in.batteryMc);
+        if (in.usbValid && in.usbMc != kCtTempNone) {
+            if (in.usbMc >= kCtUsbHotEnterMc) usbHot = true;
+            else if (in.usbMc <= kCtUsbHotExitMc) usbHot = false;
+        } else {
+            usbHot = false;
+        }
+
+        uint32_t effFcc = sicFccUa;
+        if (jeitaTier >= 3u) {
+            if (effFcc > 500000u) effFcc = 500000u;
+            if (profile == ChargeThermalProfile::Normal && level < 15u) level = 15u;
+        } else if (jeitaTier == 2u) {
+            if (effFcc > 500000u) effFcc = 500000u;
+            if (profile == ChargeThermalProfile::Normal && level < 15u) level = 15u;
+        } else if (jeitaTier == 1u) {
+            if (effFcc > 1000000u) effFcc = 1000000u;
+            if (profile == ChargeThermalProfile::Normal && level < 14u) level = 14u;
+        }
+        if (usbHot && effFcc > 1000000u) effFcc = 1000000u;
+
+        if (level > maxLvl) level = maxLvl;
+        if (effFcc < kCtFccMinUa) effFcc = kCtFccMinUa;
+        if (effFcc > kCtFccDefaultUa) effFcc = kCtFccDefaultUa;
+
+        const uint32_t qFcc = quantizeFcc(effFcc, kCtFccMinUa, kCtFccDefaultUa);
+        const uint32_t fccDiff = (qFcc >= appliedFccUa) ? (qFcc - appliedFccUa) : (appliedFccUa - qFcc);
+        const bool atBound = (qFcc == minUa || qFcc == maxUa ||
+                              qFcc == kCtFccDefaultUa || qFcc == kCtFccMinUa ||
+                              jeitaTier != 0u || usbHot);
+        const bool fccChanged = (fccDiff >= kCtFccDeadbandUa) || (atBound && qFcc != appliedFccUa);
+        const bool lvlChanged = static_cast<uint8_t>(level) != appliedLevel;
+
+        if (fccChanged) appliedFccUa = qFcc;
+        if (lvlChanged) appliedLevel = static_cast<uint8_t>(level);
+        needResetSend = true;
+
+        uint32_t mapped = MuyuChargePolicy::thermalLevelForMa(appliedFccUa / 1000u, maxLvl);
+        if (appliedLevel > mapped) mapped = appliedLevel;
+        if (mapped > maxLvl) mapped = maxLvl;
+
+        out.virtualMc = virtualMc;
+        out.profile = profile;
+        out.sensorFallback = sensorFallback;
+        out.jeitaTier = jeitaTier;
+        out.usbHot = usbHot;
+        out.thermalLevel = appliedLevel;
+        out.fccUa = appliedFccUa;
+        out.mappedLevel = static_cast<uint8_t>(mapped);
+        out.writeDue = fccChanged || lvlChanged;
+        return out;
+    }
+
+  private:
+    ChargeThermalProfile selectProfile(const ChargeThermalInput &in)
+    {
+        const uint32_t dt = (in.dtMs > 60000u) ? 60000u : in.dtMs;
+        if (in.panelOff) {
+            gameEnterMs = 0u;
+            gameExitMs = 0u;
+            return ChargeThermalProfile::ChgOnly;
+        }
+        if (profile == ChargeThermalProfile::Tgame) {
+            if (in.gpuBusyPm < kCtTgameGpuExitPm) {
+                gameExitMs += dt;
+                if (gameExitMs >= kCtTgameDwellMs) {
+                    gameEnterMs = 0u;
+                    gameExitMs = 0u;
+                    return ChargeThermalProfile::Normal;
+                }
+            } else {
+                gameExitMs = 0u;
+            }
+            return ChargeThermalProfile::Tgame;
+        }
+        if (in.gpuBusyPm >= kCtTgameGpuEnterPm) {
+            gameEnterMs += dt;
+            gameExitMs = 0u;
+            if (gameEnterMs >= kCtTgameDwellMs) {
+                gameEnterMs = 0u;
+                return ChargeThermalProfile::Tgame;
+            }
+        } else {
+            gameEnterMs = 0u;
+        }
+        return ChargeThermalProfile::Normal;
+    }
+
+    int hystMonitor(int32_t tempMc)
+    {
+        uint16_t f = monitorFlags;
+        for (int i = static_cast<int>(kCtMonitorLevels) - 1; i >= 0; --i) {
+            if (tempMc >= kCtMonitorTable[i].trigMc)
+                f |= static_cast<uint16_t>(1u << static_cast<unsigned>(i));
+            else if (tempMc <= kCtMonitorTable[i].clrMc)
+                f &= static_cast<uint16_t>(~(1u << static_cast<unsigned>(i)));
+        }
+        monitorFlags = f;
+        for (int i = static_cast<int>(kCtMonitorLevels) - 1; i >= 0; --i) {
+            if (f & static_cast<uint16_t>(1u << static_cast<unsigned>(i))) return i;
+        }
+        return -1;
+    }
+
+    int hystSic(const CtSicStep *table, uint32_t count, int32_t tempMc)
+    {
+        uint16_t f = sicFlags;
+        for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+            if (tempMc >= table[i].trigMc)
+                f |= static_cast<uint16_t>(1u << static_cast<unsigned>(i));
+            else if (tempMc <= table[i].clrMc)
+                f &= static_cast<uint16_t>(~(1u << static_cast<unsigned>(i)));
+        }
+        sicFlags = f;
+        for (int i = static_cast<int>(count) - 1; i >= 0; --i) {
+            if (f & static_cast<uint16_t>(1u << static_cast<unsigned>(i))) return i;
+        }
+        return -1;
     }
 };
 
