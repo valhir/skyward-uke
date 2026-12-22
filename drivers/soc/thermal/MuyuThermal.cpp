@@ -1401,7 +1401,7 @@ static void governorThread(void *context, wait_result_t)
         const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
         if (thermalEnabled && status.mode == Profile::Performance && mode != Profile::Performance) {
             // Immediately tighten caps when leaving Performance mode and re-sample on next wake.
-            if (status.sample.validCount > 0u && status.sample.socMaxDeci > -2000) {
+            if (status.sample.validCount > 0u && isValidTempDeci(status.sample.socMaxDeci)) {
                 const uint32_t nextBand = muyu_thermal::SmoothThermalState::stepSmoothBand(
                     smoothThermal.band, status.sample.socMaxDeci, false);
                 if (nextBand > smoothThermal.band) smoothThermal.band = nextBand;
@@ -1552,42 +1552,48 @@ static void governorThread(void *context, wait_result_t)
                     ? tracker.domainDemandKhz(schedState.domainMask[d], nowAbs, curKhz,
                                               schedState.maxKhz[d], thermalCapKhz, d)
                     : 0u;
-                FcGuard guard(schedState.fcLock[d]);
-                auto &ds = schedState.sched[d];
-                __atomic_store_n(&ds.maxLevel, uint32_t(ceilingIdx), __ATOMIC_RELEASE);
-                const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-                const unsigned demandIdx = ds.clampLevel(governor::slowestAtLeast(dom, reqKhz));
-                const unsigned checkTarget = critical ? ceilingIdx : (dark ? 0u : demandIdx);
-                const volatile uint32_t *regs = schedState.ep[d].regs;
-                bool hwSlotAbove = false;
-                for (unsigned s = 0; s < schedState.ep[d].slots && s < 4u; ++s) {
-                    const unsigned vote = regs[(kRegPerfState / 4u) + s] & 0xffu;
-                    if (vote < dom.count && vote > checkTarget) {
-                        hwSlotAbove = true;
-                        break;
+                bool shouldDumpFloor = false;
+                const volatile uint32_t *regs = nullptr;
+                uint32_t hwLiveMhz = 0u, targetMhz = 0u;
+                {
+                    FcGuard guard(schedState.fcLock[d]);
+                    auto &ds = schedState.sched[d];
+                    __atomic_store_n(&ds.maxLevel, uint32_t(ceilingIdx), __ATOMIC_RELEASE);
+                    const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
+                    const unsigned demandIdx = ds.clampLevel(governor::slowestAtLeast(dom, reqKhz));
+                    const unsigned checkTarget = critical ? ceilingIdx : (dark ? 0u : demandIdx);
+                    regs = schedState.ep[d].regs;
+                    bool hwSlotAbove = false;
+                    for (unsigned s = 0; s < schedState.ep[d].slots && s < 4u; ++s) {
+                        const unsigned vote = regs[(kRegPerfState / 4u) + s] & 0xffu;
+                        if (vote < dom.count && vote > checkTarget) {
+                            hwSlotAbove = true;
+                            break;
+                        }
                     }
+                    const uint32_t hwLiveLval = regs[kRegDomainState / 4u] & 0xffu;
+                    const uint32_t targetLval = dom.levels[checkTarget].value;
+                    hwLiveMhz = (hwLiveLval * 192u + 5u) / 10u;
+                    targetMhz = (targetLval * 192u + 5u) / 10u;
+                    const bool hwLiveAbove = (hwLiveLval > targetLval);
+                    bool useClamp = false;
+                    const unsigned target = governor::resolveLoopTarget(
+                        critical, dark, current, ceilingIdx, demandIdx,
+                        useClamp, enteringDark, hwSlotAbove, hwLiveAbove);
+                    const auto req = useClamp ? governor::FastRequest::Clamp : governor::FastRequest::Demand;
+                    governor::CommitResult res = governor::CommitResult::Skipped;
+                    const int committed = ds.commitEpss(schedState.ep[d], dom, target, mach_absolute_time, req, &res);
+                    if (committed >= 0) {
+                        __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+                    } else if (res == governor::CommitResult::Failed) {
+                        __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
+                    }
+                    shouldDumpFloor = dark && hwLiveAbove;
                 }
-                const uint32_t hwLiveLval = regs[kRegDomainState / 4u] & 0xffu;
-                const uint32_t targetLval = dom.levels[checkTarget].value;
-                const uint32_t hwLiveMhz = (hwLiveLval * 192u + 5u) / 10u;
-                const uint32_t targetMhz = (targetLval * 192u + 5u) / 10u;
-                const bool hwLiveAbove = (hwLiveLval > targetLval);
-                bool useClamp = false;
-                const unsigned target = governor::resolveLoopTarget(
-                    critical, dark, current, ceilingIdx, demandIdx,
-                    useClamp, enteringDark, hwSlotAbove, hwLiveAbove);
-                const auto req = useClamp ? governor::FastRequest::Clamp : governor::FastRequest::Demand;
-                governor::CommitResult res = governor::CommitResult::Skipped;
-                const int committed = ds.commitEpss(schedState.ep[d], dom, target, mach_absolute_time, req, &res);
-                if (committed >= 0) {
-                    __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
-                    __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-                } else if (res == governor::CommitResult::Failed) {
-                    __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
-                } else {
-                    __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
-                }
-                if (dark && hwLiveAbove) {
+                if (shouldDumpFloor) {
                     dumpEpssFloorRegistersOnce(d, regs, hwLiveMhz, targetMhz, elapsedMs >= 30000);
                 }
             }

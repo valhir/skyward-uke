@@ -255,6 +255,7 @@ void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     FcGuard guard(schedState.fcLock[domIdx]);
     if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u ||
         !schedGovernorActive() ||
         (!deadlineDvfsActive() && !edgeFrameRoleActive()) ||
         !schedState.ep[domIdx].ready()) return;
@@ -292,6 +293,7 @@ void boostInputNow() {
         FcGuard guard(schedState.fcLock[d]);
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u ||
             !schedGovernorActive() ||
             !schedState.ep[d].ready()) continue;
         governor::CommitResult res = governor::CommitResult::Skipped;
