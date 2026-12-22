@@ -32,6 +32,92 @@ struct Config {
 
 constexpr uint32_t kEncSlots = 4u;
 constexpr uint32_t kEncArpBytes = 0x32000u; // msm_vidc_encoder_arp_size_iris33
+constexpr uint32_t kEncIrqWaitMs = virq::kDefaultSliceMs; // 10 ms SPI 174 wait slice (eliminates 1 kHz poll)
+constexpr uint32_t kEncPollFallbackMs = 2u;               // safe fallback when SPI 174 is unavailable/storm-tripped
+constexpr uint32_t kEncDefaultAvccCap = 4u * 1024u * 1024u;
+constexpr uint32_t kEncMaxAvccCap = 6u * 1024u * 1024u;
+
+constexpr uint32_t encWaitMs(bool irqArmed) { return irqArmed ? kEncIrqWaitMs : kEncPollFallbackMs; }
+
+// Reusable page-aligned buffer for encoder frame staging/messages (avoids per-frame IOMalloc(4 MiB) churn).
+struct ReusableBuffer {
+  uint8_t *data = nullptr;
+  uint32_t cap = 0;
+  uint32_t allocs = 0;
+  uint32_t reuses = 0;
+  uint32_t grows = 0;
+
+  template <class AllocFn, class FreeFn>
+  bool ensure(uint32_t need, uint32_t maxCap, AllocFn allocFn, FreeFn freeFn)
+  {
+    if (!need || need > maxCap) return false;
+    if (data && need <= cap) {
+      ++reuses;
+      return true;
+    }
+    uint32_t nextCap = (need + 4095u) & ~4095u;
+    if (nextCap > maxCap) nextCap = maxCap;
+    uint8_t *next = allocFn(nextCap);
+    if (!next) return false;
+    if (data) {
+      freeFn(data, cap);
+      ++grows;
+    }
+    data = next;
+    cap = nextCap;
+    ++allocs;
+    return true;
+  }
+
+  template <class FreeFn>
+  void release(FreeFn freeFn)
+  {
+    if (data) {
+      freeFn(data, cap);
+      data = nullptr;
+      cap = 0;
+    }
+  }
+};
+
+// Coherence-gated DC CIVAC dispatch for encoder DMA input/output buffers.
+// Coherent platforms skip redundant CPU cache maintenance; non-coherent (and legacy mocks without dmaCoherent()) clean to PoC.
+namespace detail {
+template <class T, class = void> struct HasDmaCoherent { static constexpr bool value = false; };
+template <class T>
+struct HasDmaCoherent<T, decltype(void(static_cast<const T *>(nullptr)->dmaCoherent()))> {
+  static constexpr bool value = true;
+};
+template <class T, class = void> struct HasCleanToPoc { static constexpr bool value = false; };
+template <class T>
+struct HasCleanToPoc<T, decltype(void(static_cast<T *>(nullptr)->cleanToPoc(static_cast<const void *>(nullptr), uint64_t(0))))> {
+  static constexpr bool value = true;
+};
+template <class Hw, bool Has = HasDmaCoherent<Hw>::value> struct CoherenceQuery {
+  static bool isCoherent(const Hw &) { return false; }
+};
+template <class Hw> struct CoherenceQuery<Hw, true> {
+  static bool isCoherent(const Hw &hw) { return hw.dmaCoherent(); }
+};
+template <class Hw, bool Has = HasCleanToPoc<Hw>::value> struct CacheMaint {
+  static void clean(Hw &, const void *, uint64_t) {}
+};
+template <class Hw> struct CacheMaint<Hw, true> {
+  static void clean(Hw &hw, const void *ptr, uint64_t bytes)
+  {
+    if (ptr && bytes) hw.cleanToPoc(ptr, bytes);
+  }
+};
+}  // namespace detail
+
+template <class Hw>
+inline bool isDmaCoherent(const Hw &hw) { return detail::CoherenceQuery<Hw>::isCoherent(hw); }
+
+template <class Hw>
+inline void cleanDmaRangeIfNonCoherent(Hw &hw, const void *ptr, uint64_t bytes)
+{
+  if (!isDmaCoherent(hw)) detail::CacheMaint<Hw>::clean(hw, ptr, bytes);
+}
 
 constexpr uint32_t encRawBytes(uint32_t w, uint32_t h) { return session::nv12Bytes(w, h); }
 constexpr uint32_t encBitstreamBytes(uint32_t w, uint32_t h)
@@ -449,14 +535,15 @@ class Session {
     for (uint32_t y = 0; y < h; ++y) memcpy(dstY + uint64_t(y) * dstStride, yPlane + uint64_t(y) * yStride, w);
     const uint32_t uvRows = (h + 1u) / 2u;
     for (uint32_t y = 0; y < uvRows; ++y) memcpy(dstUv + uint64_t(y) * dstStride, uvPlane + uint64_t(y) * uvStride, w);
+    const uint32_t filled = session::nv12Bytes(session::alignUp(w, 16u), session::alignUp(h, 16u));
+    if (filled > rb->capacity) return fail(kErrHfi);
+    cleanDmaRangeIfNonCoherent(o.hw, dstY, filled);
     o.hw.barrier();
 
     if (forceKey && prop(0x03000145u, 1u, 1u, 9u)) return error;
     rawOwned[freeIdx] = true;
     ++submitted;
     deadline = o.hw.nowUs() + 5000000ull;
-    const uint32_t filled = session::nv12Bytes(session::alignUp(w, 16u), session::alignUp(h, 16u));
-    if (filled > rb->capacity) return fail(kErrHfi);
     rb->size = filled;
     const int rc = queueBuf(*rb, filled, token);
     if (rc) rawOwned[freeIdx] = false;
@@ -539,6 +626,8 @@ class Session {
           if (v[10] & 0x10000000u) lastSeen = true;
           if (v[7] > 0u && !cleanup) {
             if (outCount == kEncSlots) { fail(kErrHfi); continue; }
+            if (v[7] <= buf->capacity)
+              cleanDmaRangeIfNonCoherent(o.hw, const_cast<const uint8_t *>(o.dma.arena) + buf->off, v[7]);
             const uint64_t tok = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
             outputs[(outHead + outCount) % kEncSlots] = {tok, v[1], v[7], lastPicture, (lastPicture & 1u) != 0};
             ++outCount; ++encoded;

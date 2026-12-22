@@ -26,6 +26,8 @@ constexpr uint32_t kPscHevc[9] = {0x03000103, 0x03000105, 0x0300010f, 0x03000124
 constexpr uint32_t kPscAv1[10] = {0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000180,
                                   0x03000181, 0x03000107, 0x03000108, 0x03000109, 0x03000155};
 constexpr uint32_t kPscVp9[6] = {0x03000103, 0x03000105, 0x0300010f, 0x03000124, 0x03000107, 0x03000108};
+// HFI_GEN2_PICTURE_NOSHOW (hidden reference frame in VP9/AV1; clean-room mechanism studied from QcomIris PR #3 / d037ff9).
+constexpr uint32_t kPictureNoshow = 0x40u;
 struct Psc {
   uint32_t resolution = 0x014000f0, crop[2] = {0, 0}, depth = 0x00080008, coded = 1, n = 4, poc = 0, profile = 4, level = 18,
            color = 0x14000003, tier = 0, filmGrain = 0, superBlock = 0, maxReorder = 0;
@@ -605,7 +607,7 @@ public:
       }
       if (!v[7]) {
         if (!(v[10] & 0x10000000u) && !cleanup) {
-          if (streaming && (codec == Codec::Av1 || codec == Codec::Vp9)) {
+          if (streaming && (codec == Codec::Av1 || codec == Codec::Vp9) && !frameError) {
             ++hiddenRawRequeues;
             deadline = o.hw.nowUs() + 5000000;
             if (!ro && !(r.drainAck && r.last)) (void)sendZcBuffer(slot);
@@ -618,15 +620,17 @@ public:
       }
       if (cleanup) return;
       const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-      if ((codec == Codec::Av1 || codec == Codec::Vp9) && (picture & 0x40u) && !frameError && !ro) {
+      // HFI_GEN2_PICTURE_NOSHOW (QcomIris PR #3 / d037ff9 mechanism): recycle hidden reference frames without error.
+      // Never emit to guest or treat as keyframe; only skip requeue when readonly, LAST, or post-drain.
+      if ((codec == Codec::Av1 || codec == Codec::Vp9) && (picture & kPictureNoshow) && !frameError) {
         ++hiddenRawRequeues;
         deadline = o.hw.nowUs() + 5000000;
-        if (!(r.drainAck && r.last)) (void)sendZcBuffer(slot);
+        if (!ro && !(v[10] & 0x10000000u) && !(r.drainAck && r.last)) (void)sendZcBuffer(slot);
         return;
       }
       const bool tenBit = (psc.depth == 0x000a000au) || (expectedBitDepth == 10u);
       const uint32_t rawNeed = tenBit ? p010Bytes(psc.codedW(), psc.codedH()) : nv12Bytes(psc.codedW(), psc.codedH());
-      if (!rawStarted || v[6] || v[7] < rawNeed || ro || frameError || !(picture & 15u) || (picture & 0x40u) ||
+      if (!rawStarted || v[6] || v[7] < rawNeed || ro || frameError || !(picture & 15u) || (picture & kPictureNoshow) ||
           outputCount == stream::Credits || !ledger.pictureZc(returnedToken, slot)) {
         o.hw.note("V4 buffer-fail why=zc-fbd idx=%u v6=%u v7=%u need=%u ts=%llu v10=%08x pic=%x err=%u ro=%u out=%u",
                   slot, v[6], v[7], rawNeed, (unsigned long long)returnedToken, v[10], picture, unsigned(frameError), unsigned(ro), outputCount);
@@ -725,7 +729,7 @@ public:
     }
     if (!v[7]) {
       if (!(v[10] & 0x10000000) && !cleanup) {
-        if (streaming && (codec == Codec::Av1 || codec == Codec::Vp9)) {
+        if (streaming && (codec == Codec::Av1 || codec == Codec::Vp9) && !frameError) {
           if (hiddenRawRequeues < 4)
             o.hw.note("V6 hidden-frame RAW empty index %u flags %08x pic %x token %llu -> requeue",
                       b->index, v[10], picture, (unsigned long long)(uint64_t(v[8]) | (uint64_t(v[9]) << 32)));
@@ -744,13 +748,14 @@ public:
     if (streaming) {
       if (cleanup) return; // cancellation never delivers a late success
       const uint64_t returnedToken = uint64_t(v[8]) | (uint64_t(v[9]) << 32);
-      if ((codec == Codec::Av1 || codec == Codec::Vp9) && (picture & 0x40) && !frameError && !b->readonly) {
+      // HFI_GEN2_PICTURE_NOSHOW (QcomIris PR #3 / d037ff9 mechanism): recycle hidden reference frames without error.
+      if ((codec == Codec::Av1 || codec == Codec::Vp9) && (picture & kPictureNoshow) && !frameError) {
         if (hiddenRawRequeues < 4)
           o.hw.note("V6 hidden-frame RAW noshow index %u bytes %u flags %08x pic %x token %llu -> requeue",
                     b->index, v[7], v[10], picture, (unsigned long long)returnedToken);
         ++hiddenRawRequeues;
         deadline = o.hw.nowUs() + 5000000;
-        if (!(r.drainAck && r.last)) (void)buffer(*b);
+        if (!b->readonly && !(v[10] & 0x10000000u) && !(r.drainAck && r.last)) (void)buffer(*b);
         return;
       }
       // Gen2 picture is a bitmask. Like the pinned Iris/sheng references,
@@ -758,7 +763,7 @@ public:
       // as the firmware's 0x80 do not invalidate an otherwise owned frame.
       const bool tenBit = (psc.depth == 0x000a000au) || (expectedBitDepth == 10u);
       const uint32_t rawNeed = tenBit ? p010Bytes(psc.codedW(), psc.codedH()) : nv12Bytes(psc.codedW(), psc.codedH());
-      if (!rawStarted || v[6] || v[7] < rawNeed || b->readonly || frameError || !(picture & 15) || (picture & 0x40) ||
+      if (!rawStarted || v[6] || v[7] < rawNeed || b->readonly || frameError || !(picture & 15) || (picture & kPictureNoshow) ||
           outputCount == stream::Credits || !ledger.picture(returnedToken,b->index)) {
         o.hw.note("V4 buffer-fail why=raw-fbd type=%u idx=%u v6=%u v7=%u need=%u ts=%llu v10=%08x pic=%x err=%u ro=%u out=%u",
                   v[0], b->index, v[6], v[7], rawNeed, (unsigned long long)returnedToken,

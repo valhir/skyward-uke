@@ -470,6 +470,183 @@ void testVtSurfaceLruLifecycle()
   CHECK(cache.acct.zcMaps == cache.acct.zcUnmaps);
 }
 
+void testNoshowRecyclingVp9AndAv1()
+{
+  // Clean-room test of HFI_GEN2_PICTURE_NOSHOW (0x40) mechanism from QcomIris PR #3 / d037ff9:
+  // hidden reference frames (empty, non-empty, NOSHOW|I, NOSHOW+RO, NOSHOW+LAST) recycle without error,
+  // while real corruption (DATA_CORRUPT) still flags an error.
+  struct FakeHw {
+    void note(const char *, ...) {}
+    void barrier() {}
+    uint64_t nowUs() const { return 1000000ull; }
+    void hashActive(const volatile uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, char out[65]) {
+      memset(out, '0', 64); out[64] = 0;
+    }
+  };
+  struct FakeCore {
+    FakeHw hw;
+    struct { uint8_t *arena = nullptr; } dma;
+    struct { void wr(uint64_t, uint32_t) {} } ops;
+    struct { uint32_t ld(uint32_t) const { return 0; } } mem;
+    struct { uint32_t irq = 0; } hwState;
+    struct {
+      uint32_t q[4] = {};
+      void write(uint32_t, uint32_t) {}
+    } ring;
+    uint32_t tx[256] = {};
+    hfi::Ids ids;
+    int send(uint32_t, const char *) { return 0; }
+    void drainDebug() {}
+  };
+
+  for (session::Codec codec : {session::Codec::Vp9, session::Codec::Av1}) {
+    FakeCore core;
+    session::Layout layout;
+    CHECK(layout.init(codec, 320u, 240u, 4u, 0u, 0u, false, false, false));
+    std::vector<uint8_t> arena(layout.arenaBytes, 0);
+    core.dma.arena = arena.data();
+
+    session::SelfTest<FakeCore> tx(core, layout);
+    tx.streaming = true;
+    tx.codec = codec;
+    tx.sessionId = 0x56360001u;
+    tx.rawStarted = true;
+    tx.psc.resolution = (320u << 16) | 240u;
+    tx.psc.depth = 0x00080008u;
+    const uint32_t rawNeed = session::nv12Bytes(320u, 240u);
+
+    auto makeBufMsg = [&](uint32_t idx, uint32_t dataSize, uint32_t flags, uint32_t pic, bool corrupt) {
+      auto *rb = layout.find(session::Raw, idx);
+      CHECK(rb != nullptr);
+      rb->queued = true;
+      rb->size = rb->capacity;
+      std::vector<uint32_t> pkt(8, 0);
+      pkt[1] = tx.sessionId;
+      pkt[2] = 1;
+      auto pushPkt = [&](uint32_t type, uint32_t port, uint32_t pInfo, const uint32_t *payload, unsigned words) {
+        const uint32_t sz = (8u + words) * 4u;
+        pkt.push_back(sz); pkt.push_back(type); pkt.push_back(0); pkt.push_back(pInfo);
+        pkt.push_back(port); pkt.push_back(0); pkt.push_back(0); pkt.push_back(0);
+        for (unsigned i = 0; i < words; ++i) pkt.push_back(payload[i]);
+        ++pkt[7];
+      };
+      if (corrupt) pushPkt(0x05000001u, 2u, 0u, nullptr, 0u);
+      pushPkt(0x03000162u, 2u, 1u, &pic, 1u);
+      const uint32_t buf[16] = {session::Raw, idx, rb->iova(), 0, 0, rb->size, 0, dataSize, 42, 0, flags, 0, 0, 0, 0, 0};
+      pushPkt(session::Buffers, 2u, 5u, buf, 16u);
+      pkt[0] = uint32_t(pkt.size() * 4u);
+      return pkt;
+    };
+
+    // 1. Non-empty NOSHOW | I -> recycled, no error, no output emitted.
+    auto m1 = makeBufMsg(0, rawNeed, 0u, session::kPictureNoshow | 1u, false);
+    CHECK(tx.receive(m1.data(), m1[0]) == 0 && !tx.r.error && tx.outputCount == 0u && tx.hiddenRawRequeues == 1u);
+    CHECK(layout.find(session::Raw, 0)->queued); // immediately requeued
+
+    // 2. Empty NOSHOW -> recycled, no error, no output emitted.
+    auto m2 = makeBufMsg(1, 0u, 0u, session::kPictureNoshow, false);
+    CHECK(tx.receive(m2.data(), m2[0]) == 0 && !tx.r.error && tx.outputCount == 0u && tx.hiddenRawRequeues == 2u);
+    CHECK(layout.find(session::Raw, 1)->queued);
+
+    // 3. NOSHOW with READONLY flag -> no error, NOT requeued while firmware holds reference.
+    auto m3 = makeBufMsg(2, rawNeed, 0x10u, session::kPictureNoshow, false);
+    CHECK(tx.receive(m3.data(), m3[0]) == 0 && !tx.r.error && tx.outputCount == 0u && tx.hiddenRawRequeues == 3u);
+    CHECK(!layout.find(session::Raw, 2)->queued);
+
+    // 4. NOSHOW with LAST flag during drain -> no error, sets LAST, NOT requeued.
+    tx.drainSent = true;
+    auto m4 = makeBufMsg(3, rawNeed, 0x10000000u, session::kPictureNoshow, false);
+    CHECK(tx.receive(m4.data(), m4[0]) == 0 && !tx.r.error && tx.r.last && tx.outputCount == 0u);
+    CHECK(!layout.find(session::Raw, 3)->queued);
+
+    // 5. Real corruption (DATA_CORRUPT) on NOSHOW frame -> MUST still flag error!
+    auto m5 = makeBufMsg(0, rawNeed, 0u, session::kPictureNoshow, true);
+    CHECK(tx.receive(m5.data(), m5[0]) != 0 && tx.r.error != 0);
+  }
+
+  // Same NOSHOW recycling check on Zero-Copy slots (Av1/Vp9).
+  {
+    FakeCore core;
+    session::Layout layout;
+    CHECK(layout.init(session::Codec::Vp9, 320u, 240u, 4u, 0u, 0u, false, true, false));
+    std::vector<uint8_t> arena(layout.arenaBytes, 0);
+    core.dma.arena = arena.data();
+    session::SelfTest<FakeCore> tx(core, layout);
+    tx.streaming = true;
+    tx.codec = session::Codec::Vp9;
+    tx.sessionId = 0x56360002u;
+    tx.rawStarted = true;
+    tx.psc.resolution = (320u << 16) | 240u;
+    tx.psc.depth = 0x00080008u;
+    const uint32_t rawNeed = session::nv12Bytes(320u, 240u);
+    tx.zcSlots[0] = {0x28000000u, rawNeed + 4096u, rawNeed, true, true, false};
+
+    std::vector<uint32_t> pkt(8, 0);
+    pkt[1] = tx.sessionId;
+    pkt[2] = 1;
+    auto pushPkt = [&](uint32_t type, uint32_t port, uint32_t pInfo, const uint32_t *payload, unsigned words) {
+      const uint32_t sz = (8u + words) * 4u;
+      pkt.push_back(sz); pkt.push_back(type); pkt.push_back(0); pkt.push_back(pInfo);
+      pkt.push_back(port); pkt.push_back(0); pkt.push_back(0); pkt.push_back(0);
+      for (unsigned i = 0; i < words; ++i) pkt.push_back(payload[i]);
+      ++pkt[7];
+    };
+    const uint32_t pic = session::kPictureNoshow | 1u;
+    pushPkt(0x03000162u, 2u, 1u, &pic, 1u);
+    const uint32_t buf[16] = {session::Raw, session::SelfTest<FakeCore>::kZcIndexBase, 0x28000000u, 0, 0, rawNeed, 0, rawNeed, 99, 0, 0x10u, 0, 0, 0, 0, 0};
+    pushPkt(session::Buffers, 2u, 5u, buf, 16u);
+    pkt[0] = uint32_t(pkt.size() * 4u);
+    // NOSHOW+RO on ZC slot must NOT flag error and must NOT requeue while readonly.
+    CHECK(tx.receive(pkt.data(), pkt[0]) == 0 && !tx.r.error && tx.outputCount == 0u && tx.hiddenRawRequeues == 1u);
+    CHECK(!tx.zcSlots[0].queued);
+  }
+}
+
+void testQuarantineRecovery()
+{
+  stream::SessionScheduler sched;
+  const auto req = makeReq(session::Codec::Avc, 1920u, 1080u, 8u, 8u);
+  uint32_t s0 = 0, s1 = 0, s2 = 0;
+  unsigned k0 = 0, k1 = 0;
+  CHECK(sched.admit(req, 1000000ull, &s0, &k0) == stream::AdmitError::Ok && sched.start(s0));
+  CHECK(sched.admit(req, 1000000ull, &s1, &k1) == stream::AdmitError::Ok && sched.start(s1));
+
+  // Slot 0 closes abnormally (held=true) while slot 1 is still running -> quarantined.
+  CHECK(sched.closing(s0, false, &k0) == 0);
+  sched.closed(k0, true);
+  CHECK(sched.isQuarantined() && sched.poisonedDecoderCount() == 1u && sched.liveDecoderCount() == 1u);
+  CHECK(sched.admit(req, 2000000ull, &s2) == stream::AdmitError::Quarantined);
+  // Cannot recover while slot 1 is still live, even if caller claims quiesced.
+  CHECK(!sched.canRecoverQuarantine());
+  CHECK(!sched.recoverFromQuarantine(true));
+
+  // Slot 1 closes cleanly -> liveDecoderCount == 0.
+  CHECK(sched.closing(s1, false, &k1) == 0);
+  sched.closed(k1, false);
+  CHECK(sched.liveDecoderCount() == 0u && sched.canRecoverQuarantine());
+  // Cannot recover if hardware quiesce/SMMU detach/power-off failed!
+  CHECK(!sched.recoverFromQuarantine(false));
+  CHECK(sched.isQuarantined());
+  // Once hardware teardown succeeds, recovery clears poisoned slot and un-wedges scheduler.
+  CHECK(sched.recoverFromQuarantine(true));
+  CHECK(!sched.isQuarantined() && sched.poisonedDecoderCount() == 0u && sched.activeDecoderCount() == 0u);
+  CHECK(sched.admit(req, 3000000ull, &s2) == stream::AdmitError::Ok && sched.start(s2));
+  unsigned k2 = 0;
+  CHECK(sched.closing(s2, false, &k2) == 0);
+  sched.closed(k2, false);
+
+  // Encoder abnormal close recovery works identically.
+  uint32_t e0 = 0;
+  CHECK(sched.acquireEncoder(&e0) == 0 && sched.startEncoder(e0));
+  CHECK(sched.closingEncoder(e0, false) == 0);
+  sched.closedEncoder(true);
+  CHECK(sched.isQuarantined() && sched.canRecoverQuarantine());
+  CHECK(!sched.recoverFromQuarantine(false));
+  CHECK(sched.recoverFromQuarantine(true));
+  CHECK(!sched.isQuarantined() && sched.encoder.phase == stream::Owner::Idle);
+  CHECK(sched.acquireEncoder(&e0) == 0);
+}
+
 }  // namespace
 
 int main()
@@ -479,6 +656,8 @@ int main()
   testSharedDispatcherAndHfiProperties();
   testIrisTp10AndAv1Capacity();
   testVtSurfaceLruLifecycle();
+  testNoshowRecyclingVp9AndAv1();
+  testQuarantineRecovery();
   if (gFailures) {
     std::printf("PianoVideo multi-session host tests: %d failed\n", gFailures);
     return 1;

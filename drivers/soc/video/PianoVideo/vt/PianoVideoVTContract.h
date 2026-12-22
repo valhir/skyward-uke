@@ -11,6 +11,16 @@ constexpr uint32_t kMaxAuBytes = 12u << 20;
 // Bound snapshots independently of the native AU limit. Rejected frames still
 // need completion; a dfrm error reply alone does not retire a VT frame.
 constexpr uint32_t kMaxMessageBytes = 16u << 20;
+// Host->guest IOSharedDataQueue capacity (8 MiB) so 4K IDR keyframes are never silently dropped.
+constexpr uint32_t kReplyQueueBytes = 8u * 1024u * 1024u;
+constexpr uint32_t kMaxEncReplyMsgBytes = kReplyQueueBytes - 4096u;
+constexpr uint32_t kDefaultEncAvccBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kMaxEncSampleBytes = 6u * 1024u * 1024u;
+constexpr uint32_t kEncSbfOverheadBytes = 512u;
+constexpr uint32_t kEncMsgOverheadBytes = 192u;
+constexpr bool encReplyFitsQueue(uint32_t msgBytes, uint32_t queueBytes = kReplyQueueBytes) {
+  return msgBytes > 0u && msgBytes + 4096u <= queueBytes;
+}
 constexpr uint32_t kMaxSurfaceBytes = 128u << 20; // bounded task wiring up to 8K 8-bit/10-bit
 constexpr uint32_t kParameterBytes = 35; // start4+SPS22+start4+PPS5
 inline bool atoms(const uint8_t *p, uint32_t n) {

@@ -144,6 +144,34 @@ struct SessionScheduler {
 
   bool isQuarantined() const { return quarantined; }
   void quarantine() { quarantined = true; }
+  unsigned poisonedDecoderCount() const {
+    unsigned n = 0;
+    for (const auto &s : slots)
+      if (s.phase == Owner::Poisoned) ++n;
+    return n;
+  }
+  unsigned liveDecoderCount() const {
+    unsigned n = 0;
+    for (const auto &s : slots)
+      if (s.phase == Owner::Reserved || s.phase == Owner::Running || s.phase == Owner::Closing) ++n;
+    return n;
+  }
+  bool canRecoverQuarantine() const {
+    return quarantined && liveDecoderCount() == 0u &&
+           (encoder.phase == Owner::Idle || encoder.phase == Owner::Poisoned);
+  }
+  // Clear quarantine and poisoned slots ONLY after hardware quiesce, SMMU detach, and power-off are confirmed.
+  bool recoverFromQuarantine(bool hwQuiescedAndDetached) {
+    if (!hwQuiescedAndDetached || !canRecoverQuarantine()) return false;
+    for (auto &s : slots)
+      if (s.phase == Owner::Poisoned) s = SlotState{};
+    if (encoder.phase == Owner::Poisoned) {
+      encoder.phase = Owner::Idle;
+      encoder.id = 0;
+    }
+    quarantined = false;
+    return true;
+  }
 
   unsigned activeDecoderCount() const {
     unsigned n = 0;

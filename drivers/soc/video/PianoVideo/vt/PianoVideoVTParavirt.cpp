@@ -31,7 +31,7 @@ extern "C" int proc_selfpid(void);
 namespace {
 constexpr uint32_t FirstSendBytes = 0x4000;       // the framework's first request
 constexpr uint64_t MaxSendBytes = pianovideo::vtcontract::kMaxMessageBytes;    // a message's limit (a compressed frame and its attachments)
-constexpr uint32_t QueueBytes = 256 * 1024;       // the host's messages waiting for the guest
+constexpr uint32_t QueueBytes = pianovideo::vtcontract::kReplyQueueBytes; // 8 MiB host->guest queue for 4K IDR keyframes
 constexpr uint32_t HeaderBytes = 48;              // the 'vtpv' atom
 constexpr uint32_t MaxSurfaces = 5;
 constexpr unsigned LogEntries = 32, CaptureEntries = 32, CaptureBytes = 8192;
@@ -300,7 +300,7 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     if (!hot || !sent)
         IOLog("PianoVideoVT V5c: reply-queue type %08x flags %u request %llu bytes %u decision %s\n",valid?h.type:0,valid?h.flags:0,valid?h.request:0,size,sent?"enqueued":"dropped");
     if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
-    else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u\n", size); }
+    else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("PianoVideoVT V5a: transport DROP size %u queueCap %u\n", size, QueueBytes); }
     return sent;
 }
 

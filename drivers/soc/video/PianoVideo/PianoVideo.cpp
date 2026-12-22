@@ -81,7 +81,7 @@ namespace {
 struct Args {
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
-  uint32_t irq, directMode, oppMin, oppMax, vp9, hevc10, av110;
+  uint32_t irq, directMode, oppMin, oppMax, vp9, av1, hevc10, av110, coherent;
 };
 Args gArgs;
 extern "C" int piano_video_vt_attach(void);
@@ -123,8 +123,10 @@ void readArgs()
   gArgs.oppMax = clampArg("piano-video-opp-max", 5u, 5u);
   if (gArgs.oppMax < gArgs.oppMin) gArgs.oppMax = gArgs.oppMin;
   gArgs.vp9 = bootArg("piano-video-vp9", 0u) ? 1u : 0u;
+  gArgs.av1 = bootArg("piano-video-av1", 1u) ? 1u : 0u;
   gArgs.hevc10 = bootArg("piano-video-hevc10", 1u) ? 1u : 0u;
   gArgs.av110 = bootArg("piano-video-av110", 1u) ? 1u : 0u;
+  gArgs.coherent = bootArg("piano-video-coherent", kSmmuDmaCoherent ? 1u : 0u) ? 1u : 0u;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -503,6 +505,7 @@ struct KernelHw {
   }
   void stage(int n, const char *what) { ::stage(n, what); }
   void barrier() { dsb(); }
+  bool dmaCoherent() const { return gArgs.coherent != 0; }
   void cleanToPoc(const void *p, uint64_t bytes) { ::cleanToPoc(p, bytes); }
 
   // PianoA830's DRV-2 owner word: compare-exchange 0 for our tag, 10 us between tries, at most 2 s (its documented protocol).
@@ -1248,6 +1251,69 @@ void cancelIdleOff()
   if (gIdleCall) (void)thread_call_cancel(gIdleCall);
 }
 
+// Attempt safe recovery from quarantine after abnormal decoder/encoder exit.
+// Only frees poisoned DMA backing and clears quarantine once PAS shutdown, SMMU detach, and power-off succeed.
+bool recoverQuarantineLocked()
+{
+  if (!gCoreQuarantineReason || !gNativeLock) return false;
+  IOLockLock(gNativeLock);
+  const bool canRecover = gScheduler.canRecoverQuarantine();
+  const bool encPoisoned = (gScheduler.encoder.phase == stream::Owner::Poisoned);
+  IOLockUnlock(gNativeLock);
+  if (!canRecover) return false;
+
+  bool encOk = true;
+  if (encPoisoned && gNativeEncOwner) {
+    NativeEncOwner *o = gNativeEncOwner;
+    if (o->core.dmaHeld) (void)o->core.teardown();
+    encOk = !o->core.dmaHeld;
+    if (encOk) {
+      delete o;
+      gNativeEncOwner = nullptr;
+    }
+  }
+
+  bool coreOk = true;
+  if (gSharedCoreBooted) {
+    const int un = gBringup.teardown();
+    coreOk = !gBringup.dmaHeld;
+    if (coreOk) {
+      gSharedCoreBooted = false;
+      gVideoSuspendedPower = false;
+    } else {
+      note("V6 quarantine recovery deferred: core teardown rc %d dma-held 1", un);
+    }
+  }
+
+  if (!encOk || !coreOk) return false;
+
+  // Hardware is confirmed quiesced, detached from SMMU, and powered off: safe to release poisoned session backing.
+  NativeSession *dead[stream::kMaxDecoderSlots] = {};
+  IOLockLock(gNativeLock);
+  for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
+    if (gScheduler.slots[i].phase == stream::Owner::Poisoned && gDecoders[i]) {
+      dead[i] = gDecoders[i];
+      gDecoders[i] = nullptr;
+    }
+  }
+  const int prevReason = gCoreQuarantineReason;
+  const bool cleared = gScheduler.recoverFromQuarantine(true);
+  if (cleared) gCoreQuarantineReason = 0;
+  IOLockUnlock(gNativeLock);
+  for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
+    if (dead[i]) {
+      dead[i]->releaseSubMems();
+      dead[i]->backing.freeAll();
+      delete dead[i];
+    }
+  }
+  if (cleared) {
+    unmapAll();
+    note("V6 quarantine recovered (previous reason %d): PAS shutdown + SMMU detach + power-off confirmed", prevReason);
+  }
+  return cleared;
+}
+
 void teardownSharedCoreLocked()
 {
   if (gCoreQuarantineReason || !gSharedCoreBooted) return;
@@ -1502,14 +1568,22 @@ int closeDecoderLocked(uint32_t sid, bool *outBusy)
     }
   }
   unsigned activeLeft = 0;
+  unsigned liveLeft = 0;
   bool encIdle = true;
+  bool encPoisoned = false;
   {
     IOLockLock(gNativeLock);
     gScheduler.closed(slot, held);
     if (held) gScheduler.quarantine();
     activeLeft = gScheduler.activeDecoderCount();
+    liveLeft = gScheduler.liveDecoderCount();
     encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
+    encPoisoned = (gScheduler.encoder.phase == stream::Owner::Poisoned);
     IOLockUnlock(gNativeLock);
+  }
+  if (gCoreQuarantineReason && liveLeft == 0 && (encIdle || encPoisoned)) {
+    (void)recoverQuarantineLocked();
+    return rc;
   }
   if (!gCoreQuarantineReason && activeLeft == 0 && encIdle && gSharedCoreBooted) {
     if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) || !gArgs.idleMs || !gIdleCall) {
@@ -1549,6 +1623,11 @@ extern "C" bool piano_video_native_ready(void)
   return !__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) && gArgs.level == 6 && gNativeLock && gNativeOpLock && !gCoreQuarantineReason;
 }
 
+extern "C" bool piano_video_native_dma_coherent(void)
+{
+  return gArgs.coherent != 0;
+}
+
 extern "C" bool piano_video_native_zc_enabled(void)
 {
   return gArgs.directMode != 0;
@@ -1562,6 +1641,11 @@ extern "C" uint32_t piano_video_native_direct_mode(void)
 extern "C" uint64_t piano_video_native_irq_gen(void)
 {
   return gIrisIrq.ctrl.gen();
+}
+
+extern "C" bool piano_video_native_irq_active(void)
+{
+  return gIrisIrq.ctrl.isArmed();
 }
 
 extern "C" bool piano_video_native_irq_wait(uint64_t seenGen, uint32_t timeoutMs)
@@ -1582,6 +1666,11 @@ extern "C" bool piano_video_native_enc_enabled(void)
 extern "C" bool piano_video_native_vp9_enabled(void)
 {
   return gArgs.vp9 != 0;
+}
+
+extern "C" bool piano_video_native_av1_enabled(void)
+{
+  return gArgs.av1 != 0;
 }
 
 extern "C" bool piano_video_native_hevc10_enabled(void)
@@ -2371,6 +2460,7 @@ static int closeEncoderLocked(uint32_t sid)
   IOLockLock(gNativeLock);
   gScheduler.closedEncoder(held);
   IOLockUnlock(gNativeLock);
+  if (held && gCoreQuarantineReason) (void)recoverQuarantineLocked();
   return rc;
 }
 
