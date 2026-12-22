@@ -21,6 +21,8 @@ extern "C" {volatile uint32_t native_adreno_wc_distrusted;}
  * [3] stale clean lines, [4] the last audit failure (any failure also ends the trust), [5] pages found back at the default attribute
  * and write-combined again. */
 extern "C" {volatile uint32_t native_adreno_wc_audit[6];}
+/* Spot-check dirty WC BO recoveries: [0] BO reassert attempts triggered by dirty spot-check, [1] pages reset to WC. */
+extern "C" {volatile uint32_t native_adreno_wc_reassert_hits[2];}
 /* Fence waits: [0] calls, [1] timeouts, [2] the fence of the last timed-out wait, [3] the fence value the GPU had written then, [4] the newest fence handed out,
  * [5] the newest completed, [6] waits for a fence no job holds (observeFence path), [7] the last fence refused as never submitted. */
 extern "C" {volatile uint32_t native_adreno_fence_wait[8];}
@@ -258,14 +260,14 @@ uint32_t NativeAdrenoSubmit::ringIndexForFence(uint32_t fence) const
     NativeAdrenoRing *const r=ringOfFence(fence);
     return (r && r==rings_[1])?1u:0u;
 }
-/* The ring a submission of this priority goes to: high (0), normal-high (4) and real-time (5) to the first, the rest to the second.
- * A ring alone takes everything. */
+/* The ring a submission of this priority goes to: high (0), normal-high (4) and real-time (5) to the first, the rest (including unset -1)
+ * to the second. A ring alone takes everything. */
 unsigned NativeAdrenoSubmit::ringForPriority() const
 {
     if(!preemption() || preempt_dead_ || table_mode_!=2)return 0;
-    /* Mode 2 separates normal work from requested high priorities. */
+    /* Mode 2 separates normal/unset work (e.g. background daemons) from requested high priorities (0, 4, 5). */
     const int32_t p=next_priority_;
-    return p==2 || p==3 || (preempt_setup_.mode>=2 && (p==1 || p<0))?1:0;
+    return p<0 || p==2 || p==3 || (preempt_setup_.mode>=2 && p==1)?1:0;
 }
 const NativeAdrenoSubmit::Job *NativeAdrenoSubmit::pendingOn(unsigned index)
 {
@@ -518,6 +520,23 @@ bool NativeAdrenoSubmit::bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_h
         return true;
     }
     return false;
+}
+bool NativeAdrenoSubmit::displayFencesLockFree(uint32_t ws_fence,uint32_t *submitted,uint32_t *retired) const
+{
+    if(!submitted || !retired)return false;
+    if(preemption()) {
+        uint32_t r0_sub=0,r0_hw=0,r1_sub=0,r1_hw=0;
+        if(bothRingsFencesLockFree(&r0_sub,&r0_hw,&r1_sub,&r1_hw) && r0_sub) {
+            *submitted=(ws_fence && (int32_t)(ws_fence-r0_sub)<=0)?ws_fence:r0_sub;
+            *retired=r0_hw;
+            return true;
+        }
+    }
+    uint32_t hw_sub=0,hw_ret=0;
+    if(!fenceProgressLockless(&hw_sub,&hw_ret,nullptr))return false;
+    *submitted=(ws_fence && (int32_t)(ws_fence-hw_sub)<=0)?ws_fence:hw_sub;
+    *retired=hw_ret;
+    return true;
 }
 IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRing *low,const PreemptSetup &setup,bool on)
 {
@@ -820,17 +839,35 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
         (void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
         /* Belt-and-suspenders: if a write-combined user BO still had genuinely dirty CPU lines past submission #16
          * (cachedRead32's DC CIVAC visibly changed DRAM from before to after==cached, ruling out failed reads or stale
-         * clean lines), distrust WC on this VM immediately and clean before handing the IB to the CP. */
-        if(cached!=before && after==cached && (vm_->kindAt(buffers[0].iova)&2u) && vm_->writeCombinedTrusted()) {
-            vm_->distrustWriteCombined();
-            native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
+         * clean lines), first re-assert WC on that BO and clean for this submission; only distrust the whole VM if
+         * re-assertion fails, finds no page attribute drift (already WC yet cached), or repeats past 2 recoveries. */
+        const unsigned kind=vm_->kindAt(buffers[0].iova);
+        if(cached!=before && after==cached && (kind&2u) && vm_->writeCombinedTrusted()) {
+            uint32_t boReset=0;
+            bool isSystem=false;
+            unsigned int pmapAttr=~0u;
+            const IOReturn reassertRc=vm_->reassertWriteCombinedAt(buffers[0].iova,&boReset,&isSystem,&pmapAttr);
+            __atomic_fetch_add(&native_adreno_wc_reassert_hits[0],1u,__ATOMIC_RELAXED);
+            if(boReset) {
+                __atomic_fetch_add(&native_adreno_wc_reassert_hits[1],boReset,__ATOMIC_RELAXED);
+                native_adreno_wc_audit[5]=native_adreno_wc_audit[5]+boReset;
+            }
+            const uint32_t hit=vm_->noteWcDirtyRecovery();
+            constexpr uint32_t kMaxWcDirtyRecoveries=3u;
+            const bool recoverable=(reassertRc==kIOReturnSuccess && boReset>0u && hit<kMaxWcDirtyRecoveries);
+            if(!recoverable) {
+                vm_->distrustWriteCombined();
+                native_adreno_wc_distrusted=native_adreno_coherence[0]+1;
+            }
             status=vm_->publishMapped();
             if(!status)(void)vm_->sampleWord(buffers[0].iova,&ignored,&after);
             static unsigned lateDirtyLogged=0;
-            if(lateDirtyLogged<8) {
+            if(lateDirtyLogged<16) {
                 ++lateDirtyLogged;
-                IOLog("NativeAdrenoSubmit: late dirty WC IB pid=%d asid=%u iova=%#llx c=%#x u=%#x v=%#x -> distrust WC\n",
-                      proc_selfpid(),vm_->asid(),(unsigned long long)buffers[0].iova,cached,before,after);
+                IOLog("NativeAdrenoSubmit: late dirty WC IB pid=%d asid=%u iova=%#llx kind=%#x sys=%u pmap_attr=%#x reset=%u rc=%#x hit=%u c=%#x u=%#x v=%#x -> %s\n",
+                      proc_selfpid(),vm_->asid(),(unsigned long long)buffers[0].iova,kind,isSystem?1u:0u,pmapAttr,
+                      boReset,(unsigned)reassertRc,hit,cached,before,after,
+                      recoverable?"reassert WC":"distrust WC");
             }
         }
         native_adreno_coherence[0]=native_adreno_coherence[0]+1;

@@ -171,8 +171,10 @@ extern "C" {volatile uint32_t native_uke_wc_zero_fill[2];}
 extern "C" {volatile uint32_t native_adreno_wc_reassert_fail[2];}
 /* No task: the memory is mapped nowhere until a client view maps it. The cache mode is the memory entry's, so every mapping of it (the
  * client views) and the pages themselves take it. */
-static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr)
+static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combined,uint64_t *made=nullptr,uint64_t *wired=nullptr,
+    bool *reassert_eligible=nullptr)
 {
+    if(reassert_eligible)*reassert_eligible=false;
     IOOptionBits options=static_cast<IOOptionBits>(kIODirectionInOut)|static_cast<IOOptionBits>(kIOMemoryMapperNone)|
         static_cast<IOOptionBits>(kIOMemoryPageable);
     if(write_combined)options|=kIOMapWriteCombineCache;
@@ -207,7 +209,11 @@ static IOBufferMemoryDescriptor *systemDescriptor(size_t bytes,bool write_combin
         IOBufferMemoryDescriptor *run=IOBufferMemoryDescriptor::inTaskWithPhysicalMask(nullptr,
             (options&~static_cast<IOOptionBits>(kIOMemoryPageable))|static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
             NativeAdrenoRoundCpuPage(bytes),UINT64_C(0xfffffffff000)&~(uint64_t)(NativeAdrenoCpuPageBytes()-1));
-        if(run && run->prepare()==kIOReturnSuccess) {__atomic_fetch_add(&native_adreno_bo_contig[0],1u,__ATOMIC_RELAXED);return run;}
+        if(run && run->prepare()==kIOReturnSuccess) {
+            __atomic_fetch_add(&native_adreno_bo_contig[0],1u,__ATOMIC_RELAXED);
+            if(reassert_eligible)*reassert_eligible=true;
+            return run;
+        }
         if(run)run->release();
         __atomic_fetch_add(&native_adreno_bo_contig[1],1u,__ATOMIC_RELAXED);
         __atomic_store_n(&failedAt,now,__ATOMIC_RELAXED);
@@ -242,7 +248,8 @@ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,Nati
     const size_t whole=NativeAdrenoRoundCpuPage(bytes);
     if(!whole || whole<bytes)return kIOReturnBadArgument;
     uint64_t made=0,wired=0;
-    IOBufferMemoryDescriptor *descriptor=systemDescriptor(bytes,write_combined,&made,&wired);
+    bool reassert_eligible=false;
+    IOBufferMemoryDescriptor *descriptor=systemDescriptor(bytes,write_combined,&made,&wired,&reassert_eligible);
     if(!descriptor)return kIOReturnNoMemory;
     if(!made)made=wired=mach_absolute_time();   /* a contiguous run: made and wired in one step */
     if(descriptor->getLength()!=whole) {descriptor->complete();descriptor->release();return kIOReturnUnsupported;}
@@ -255,6 +262,7 @@ IOReturn NativeAdrenoMemory::prepareSystem(size_t bytes,bool write_combined,Nati
     const bool cleaned=cleanDescriptorPages(descriptor,whole,write_combined)==kIOReturnSuccess;
     if(cleaned)NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
     out->descriptor=descriptor;out->bytes=bytes;out->write_combined=write_combined;out->cleaned=cleaned;out->made=made;out->wired=wired;
+    out->reassert_eligible=write_combined && reassert_eligible;
     return kIOReturnSuccess;
 }
 void NativeAdrenoMemory::discardSystem(NativeAdrenoSystemPages *pages)
@@ -271,14 +279,15 @@ IOReturn NativeAdrenoMemory::allocateSystem(size_t bytes,unsigned bits,size_t bu
     NativeAdrenoCpuState cpu{};
     IOReturn status=NativeAdrenoQueryCpu4K(&cpu);if(status!=kIOReturnSuccess)return status;
     /* Pages prepared outside the lock for this very request are taken over; any other request makes its own. */
-    bool cleaned=false;
+    bool cleaned=false,reassert_eligible=false;
     if(prepared && prepared->descriptor && prepared->bytes==bytes && prepared->write_combined==write_combined) {
-        descriptor_=prepared->descriptor;cleaned=prepared->cleaned;*prepared=NativeAdrenoSystemPages{};
-    } else descriptor_=systemDescriptor(bytes,write_combined);
+        descriptor_=prepared->descriptor;cleaned=prepared->cleaned;reassert_eligible=prepared->reassert_eligible;
+        *prepared=NativeAdrenoSystemPages{};
+    } else descriptor_=systemDescriptor(bytes,write_combined,nullptr,nullptr,&reassert_eligible);
     status=descriptor_?kIOReturnSuccess:kIOReturnNoMemory;
     if(status==kIOReturnSuccess) {
         const size_t whole=NativeAdrenoRoundCpuPage(bytes);
-        system_=true;prepared_=true;bytes_=bytes;write_combined_=write_combined;noteSystem((int64_t)bytes);
+        system_=true;reassert_eligible_=write_combined && reassert_eligible;prepared_=true;bytes_=bytes;write_combined_=write_combined;noteSystem((int64_t)bytes);
         status=(whole && whole>=bytes && descriptor_->getLength()==whole)?takeSegments(descriptor_,bytes,UINT64_C(1)<<bits,false):kIOReturnUnsupported;
         /* Default-attribute pages may still hold the zero fill in this CPU's cache: written back before the GPU reads them. uke: also the
          * write-combined ones (see prepareSystem), cleaned and invalidated before any client view exists. Under mixed16k, clean the full
@@ -540,6 +549,7 @@ IOReturn NativeAdrenoMemory::release()
     }
     if(owned_) {noteOwned(spans_,span_count_,false);owned_=false;}
     if(system_) {noteSystem(-(int64_t)bytes_);system_=false;}
+    reassert_eligible_=false;
     if(borrowed_) {borrowed_=false;prepared_=false;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;owner_uncached_=false;
@@ -549,13 +559,16 @@ IOReturn NativeAdrenoMemory::release()
 IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)
 {
     if(!out || out->descriptor || !system_ || !descriptor_ || !prepared_ || imported_ || device_references_ || quarantined_)return release();
+    bool out_wc=write_combined_;
     if(wc_reasserted_) {
         const IOReturn status=NativeAdrenoRestoreDefaultCacheMode(spans_,span_count_);
         if(status) {quarantined_=true;return status;}
         wc_reasserted_=false;
+        out_wc=false;
     }
     /* The GPU no longer maps the pages (the free unmapped them first) and every client view holds the descriptor itself. */
-    out->descriptor=descriptor_;out->bytes=bytes_;out->write_combined=write_combined_;out->cleaned=false;
+    out->descriptor=descriptor_;out->bytes=bytes_;out->write_combined=out_wc;out->cleaned=false;
+    out->reassert_eligible=out_wc && reassert_eligible_;
     descriptor_=nullptr;prepared_=false;
     return release();
 }

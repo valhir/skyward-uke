@@ -177,6 +177,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
     memset(mappings_,0,sizeof(Mapping)*64);
     free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));order_count_[0]=order_count_[1]=0;
     publish_count_=reassert_wc_count_=coherent_skip_count_=0;
+    wc_dirty_recoveries_=0;
     imported_count_=imported_aliases_owned_=vm_maint_pins_=0;
     alias_degraded_=false;
     publish_io_coherent_=native_adreno_io_coherent;
@@ -229,6 +230,7 @@ void NativeAdrenoVm::freeTables()
     alias_degraded_=false;
     changes_=nullptr;alias_scratch_=nullptr;mappings_=nullptr;order_=nullptr;publish_slots_=nullptr;
     capacity_=mapping_capacity_=publish_count_=reassert_wc_count_=coherent_skip_count_=0;
+    wc_dirty_recoveries_=0;
 }
 bool NativeAdrenoVm::growScratch(size_t needed)
 {
@@ -603,7 +605,7 @@ static bool preemptRecordHeadOnly(uint64_t iova,size_t bytes)
 extern "C" {volatile uint64_t native_uke_record_head_only;}   /* submissions' record passes cut to their first page */
 bool NativeAdrenoVm::mappingNeedsReassert(const Mapping &m)
 {
-    return m.memory && m.memory->writeCombined() && m.spans && !m.memory->system();
+    return m.memory && m.memory->reassertEligible() && m.spans;
 }
 bool NativeAdrenoVm::mappingCoherentSkip(const Mapping &m,uint32_t ioCoherent)
 {
@@ -1078,6 +1080,30 @@ IOReturn NativeAdrenoVm::reassertWriteCombined(uint32_t *reset) const
         if(status)return status;
     }
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::reassertWriteCombinedAt(uint64_t iova,uint32_t *reset,bool *is_system,unsigned int *cache_attr) const
+{
+    if(!reset)return kIOReturnBadArgument;
+    if(is_system)*is_system=false;
+    if(cache_attr)*cache_attr=~0u;
+    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    for(size_t i=0;i<high_;++i) {
+        const Mapping &m=mappings_[i];
+        if(!m.memory || iova<m.iova || iova-m.iova>=m.memory->bytes())continue;
+        if(is_system)*is_system=m.memory->system();
+        if(cache_attr) {
+            const size_t offset=(size_t)(iova-m.iova);
+            for(size_t j=0;j<m.memory->spanCount();++j) {
+                const auto &span=m.memory->spans()[j];
+                if(offset<span.offset || offset-span.offset>=span.bytes)continue;
+                unsigned int attr=0;
+                if(NativeAdrenoQueryPageCacheAttr(span.physical+(offset-span.offset),&attr))*cache_attr=attr;
+                break;
+            }
+        }
+        return m.memory->forceReassertWriteCombined(reset);
+    }
+    return kIOReturnNotFound;
 }
 IOReturn NativeAdrenoVm::auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const
 {

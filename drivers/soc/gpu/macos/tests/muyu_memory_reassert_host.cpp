@@ -29,7 +29,14 @@ extern volatile uint32_t native_adreno_wc_reassert_fail[2];
 static uint64_t gNow = 1000;
 uint64_t mach_absolute_time(void) { return gNow += 10; }
 void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *result) { if (result) *result = ns; }
-boolean_t PE_parse_boot_argn(const char *, void *, int) { return FALSE; }
+static bool gParseContigBootArg = false;
+boolean_t PE_parse_boot_argn(const char *name, void *out, int size) {
+    if (gParseContigBootArg && name && std::strcmp(name, "sheng-gpu-bo-contig") == 0 && out && size >= (int)sizeof(uint32_t)) {
+        *static_cast<uint32_t *>(out) = 64u;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static std::vector<std::string> gLogs;
 void IOLog(const char *fmt, ...) {
@@ -96,12 +103,20 @@ struct FakeCacheHooks {
     size_t maintPhysBytes = 0;
     int maintPhysCalls = 0;
     NativeAdrenoCacheOperation maintPhysLastOp = NativeAdrenoClean;
+    bool allowContig = false;
+    int contigCalls = 0;
 };
 static FakeCacheHooks gHooks;
 }
 
 IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(uint64_t, size_t, IOOptionBits, task_t) { return nullptr; }
-IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithPhysicalMask(task_t, IOOptionBits, size_t, uint64_t) { return nullptr; }
+IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithPhysicalMask(task_t, IOOptionBits, size_t capacity, uint64_t) {
+    if (!gHooks.allowContig) return nullptr;
+    ++gHooks.contigCalls;
+    const uint64_t pa = gDesc.nextPa;
+    gDesc.nextPa += capacity;
+    return new FakeBufferDescriptor(capacity, pa);
+}
 IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::inTaskWithOptions(task_t, IOOptionBits, size_t capacity, size_t) {
     const uint64_t pa = gDesc.nextPa;
     gDesc.nextPa += capacity;
@@ -155,6 +170,48 @@ static void assertNoLiveDescOrSystemBytes(const FakeDescState &before) {
 int main() {
     constexpr size_t kBudget = 16 * 1024 * 1024;
     constexpr size_t kSize = 1024 * 1024;
+
+    // 0. Run first before systemDescriptor() caches sheng-gpu-bo-contig:
+    //    Contiguous non-pageable WC BO from systemDescriptor() is reassert-eligible, tracks wcReasserted(),
+    //    and releaseSystemInto() clears write_combined after restoring default cache mode.
+    {
+        resetHooks();
+        gParseContigBootArg = true;
+        gHooks.allowContig = true;
+        gHooks.pagesUncached = true;
+        const FakeDescState before = gDesc;
+        constexpr size_t kContigSize = 64 * 1024;
+        NativeAdrenoSystemPages prepared{};
+        assert(NativeAdrenoMemory::prepareSystem(kContigSize, true, &prepared) == kIOReturnSuccess);
+        assert(gHooks.contigCalls == 1);
+        assert(prepared.reassert_eligible);
+        NativeAdrenoMemory mem;
+        assert(mem.allocateSystem(kContigSize, 36, kBudget, true, &prepared) == kIOReturnSuccess);
+        assert(mem.system());
+        assert(mem.writeCombined());
+        assert(mem.reassertEligible());
+        assert(!mem.wcReasserted());
+
+        // Reassert resets 1 page -> wcReasserted() becomes true.
+        gHooks.reassertReset = 1;
+        gHooks.reassertStatus = kIOReturnSuccess;
+        uint32_t reset = 0;
+        assert(mem.reassertWriteCombined(&reset) == kIOReturnSuccess);
+        assert(reset == 1);
+        assert(gHooks.reassertCalls == 1);
+        assert(mem.wcReasserted());
+
+        // releaseSystemInto() restores default cache mode and MUST NOT report write_combined=true.
+        NativeAdrenoSystemPages recycled{};
+        assert(mem.releaseSystemInto(&recycled) == kIOReturnSuccess);
+        assert(gHooks.restoreCalls == 1);
+        assert(recycled.descriptor != nullptr);
+        assert(!recycled.write_combined);
+        assert(!recycled.reassert_eligible);
+        NativeAdrenoMemory::discardSystem(&recycled);
+        assertNoLiveDescOrSystemBytes(before);
+        gHooks.allowContig = false;
+    }
 
     // 1. Pages already uncached: reassert is skipped.
     {
@@ -341,6 +398,40 @@ int main() {
         assert(gHooks.maintPhysBytes == 16384);
         assert(gHooks.maintPhysLastOp == NativeAdrenoCleanInvalidate);
         assert(mem.release() == kIOReturnSuccess);
+        assert(gDesc.live == before.live);
+        assert(gDesc.completed - before.completed == gDesc.created - before.created);
+        assert(gDesc.released - before.released == gDesc.created - before.created);
+        assert(native_adreno_bo_memory[4] == liveMiBBefore);
+    }
+
+    // 11. Pageable WC BO is NOT reassert-eligible by default, but forceReassertWriteCombined()
+    //     handles targeted dirty-WC recovery and releaseSystemInto() clears write_combined.
+    {
+        resetHooks();
+        gHooks.allowContig = false;
+        gHooks.pagesUncached = true;
+        const FakeDescState before = gDesc;
+        const uint32_t liveMiBBefore = native_adreno_bo_memory[4];
+        NativeAdrenoMemory mem;
+        assert(mem.allocateSystem(64 * 1024, 36, kBudget, true) == kIOReturnSuccess);
+        assert(mem.system());
+        assert(mem.writeCombined());
+        assert(!mem.reassertEligible());
+        uint32_t reset = 0;
+        assert(mem.reassertWriteCombined(&reset) == kIOReturnSuccess);
+        assert(reset == 0 && gHooks.reassertCalls == 0);
+
+        gHooks.reassertReset = 1;
+        assert(mem.forceReassertWriteCombined(&reset) == kIOReturnSuccess);
+        assert(reset == 1 && gHooks.reassertCalls == 1);
+        assert(mem.wcReasserted());
+
+        NativeAdrenoSystemPages recycled{};
+        assert(mem.releaseSystemInto(&recycled) == kIOReturnSuccess);
+        assert(gHooks.restoreCalls == 1);
+        assert(!recycled.write_combined);
+        assert(!recycled.reassert_eligible);
+        NativeAdrenoMemory::discardSystem(&recycled);
         assert(gDesc.live == before.live);
         assert(gDesc.completed - before.completed == gDesc.created - before.created);
         assert(gDesc.released - before.released == gDesc.created - before.created);

@@ -23,6 +23,13 @@ struct NativeAdrenoUnifiedPageList {
     } upl;
     unsigned int type;
 };
+/* Verified against xnu-12377.121.6 (osfmk/vm/pmap.h:476, osfmk/arm/pmap/pmap.c:10703,
+ * osfmk/arm64/sptm/pmap/pmap.c:11135) and live k27-16k kernel.macho (_pmap_batch_set_cache_attributes
+ * at 0xfffffff00bc5e7c8: reads x0=page_list, x1=cacheattr only; loads upl_info@[x0], upl_size@[x0+8],
+ * type@[x0+16]). Public ABI takes 2 args; only the internal SPTM helper takes update_attr_table. */
+static_assert(sizeof(NativeAdrenoUplPageInfo)==8,"upl_page_info size mismatch");
+static_assert(offsetof(NativeAdrenoUnifiedPageList,upl)==0,"unified_page_list_t.upl offset mismatch");
+static_assert(offsetof(NativeAdrenoUnifiedPageList,type)==16,"unified_page_list_t.type offset mismatch");
 extern "C" void pmap_batch_set_cache_attributes(const NativeAdrenoUnifiedPageList *,unsigned int) __attribute__((weak));
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
  * write-combined: [0] ticks, [1] bytes, [2] longest pass in ticks, [3] passes, [4] write-combined pages now. */
@@ -38,6 +45,12 @@ void NativeAdrenoNotePhase(unsigned phase,size_t bytes)
 size_t NativeAdrenoCpuPageBytes() {return page_size;}
 /* The pmap's page number of a physical address: units of the kernel page (pa >> PAGE_SHIFT, 14 on macOS), not of 4 KiB. */
 static inline ppnum_t cpuPage(uint64_t physical) {return (ppnum_t)(physical/page_size);}
+bool NativeAdrenoQueryPageCacheAttr(uint64_t physical,unsigned int *attr_out)
+{
+    if(!attr_out || !pmap_valid_address(physical))return false;
+    *attr_out=pmap_cache_attributes(cpuPage(physical));
+    return true;
+}
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *spans,size_t count)
 {
     if(!spans || !count)return false;
@@ -310,8 +323,39 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
      * page (NativeAdrenoMemory allocates whole kernel pages). Batch deduplicated CPU page numbers through pmap_batch_set_cache_attributes
      * when available (bounded stack chunk of 256 pages, zero heap allocation). */
     const uint64_t mask=uint64_t(page_size-1);
+    auto pageSeenBefore=[&](size_t spanIdx,ppnum_t pn)->bool {
+        const uint64_t pa=uint64_t(pn)*page_size;
+        for(size_t j=0;j<spanIdx;++j) {
+            const uint64_t sStart=spans[j].physical&~mask;
+            const uint64_t sEnd=spans[j].physical+spans[j].bytes;
+            if(pa>=sStart && pa<sEnd)return true;
+        }
+        return false;
+    };
     ppnum_t last=0;
-    bool any=false;
+    bool any=false,seenOutOfOrder=false;
+    auto forEachUniqueCpuPage=[&](auto &&emit) {
+        for(size_t i=0;i<count;++i) {
+            const uint64_t end=spans[i].physical+spans[i].bytes;
+            for(uint64_t page=spans[i].physical&~mask;;page+=page_size) {
+                const ppnum_t pn=cpuPage(page);
+                if(any) {
+                    if(pn==last) {
+                        if(end-page<=page_size)break;
+                        continue;
+                    }
+                    if(pn<last)seenOutOfOrder=true;
+                    if(seenOutOfOrder && pageSeenBefore(i,pn)) {
+                        if(end-page<=page_size)break;
+                        continue;
+                    }
+                }
+                any=true;last=pn;
+                emit(pn);
+                if(end-page<=page_size)break;
+            }
+        }
+    };
     if(pmap_batch_set_cache_attributes) {
         NativeAdrenoUplPageInfo chunk[256];
         unsigned int n=0;
@@ -328,27 +372,15 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
             }
             n=0;
         };
-        for(size_t i=0;i<count;++i) {
-            const uint64_t end=spans[i].physical+spans[i].bytes;
-            for(uint64_t page=spans[i].physical&~mask;page<end;page+=page_size) {
-                const ppnum_t pn=cpuPage(page);
-                if(any && pn==last)continue;
-                any=true;last=pn;
-                chunk[n++]={pn,0u};
-                if(n==256u)flushBatch();
-            }
-        }
+        forEachUniqueCpuPage([&](ppnum_t pn) {
+            chunk[n++]={pn,0u};
+            if(n==256u)flushBatch();
+        });
         flushBatch();
     } else {
-        for(size_t i=0;i<count;++i) {
-            const uint64_t end=spans[i].physical+spans[i].bytes;
-            for(uint64_t page=spans[i].physical&~mask;page<end;page+=page_size) {
-                const ppnum_t pn=cpuPage(page);
-                if(any && pn==last)continue;
-                any=true;last=pn;
-                pmap_set_cache_attributes(pn,attr);
-            }
-        }
+        forEachUniqueCpuPage([&](ppnum_t pn) {
+            pmap_set_cache_attributes(pn,attr);
+        });
     }
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);

@@ -373,9 +373,11 @@ int main() {
         struct FakeOpsCtx {
             uint32_t keepalive = 0u;
             uint32_t fenceCtrl = 0u;
+            uint32_t ahbFenceStatus = 0u;
             static int rd(void *c, uint32_t dword, uint32_t *out) {
                 auto *s = static_cast<FakeOpsCtx *>(c);
                 if (dword == muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl) { *out = s->fenceCtrl; return 0; }
+                if (dword == muyu_gpu_ifpc::kGmuRegAhbFenceStatus) { *out = s->ahbFenceStatus; return 0; }
                 return -1;
             }
             static int wr(void *c, uint32_t dword, uint32_t val) {
@@ -440,6 +442,15 @@ int main() {
         reader.join();
         writer.join();
         CHECK(__atomic_load_n(&races, __ATOMIC_ACQUIRE) == 0u);
+
+        // 7d. Short lock-held collapse drain bound and irqFallbackCanTouchGx safety gate.
+        CHECK(muyu_gpu_ifpc::kIfpcCollapseDrainUs == 200u);
+        ctx.ahbFenceStatus = 0u;
+        CHECK(muyu_gpu_ifpc::irqFallbackCanTouchGx(true, &ops, &ctx));
+        CHECK(!muyu_gpu_ifpc::irqFallbackCanTouchGx(false, &ops, &ctx));
+        ctx.ahbFenceStatus = 2u;
+        CHECK(!muyu_gpu_ifpc::irqFallbackCanTouchGx(true, &ops, &ctx));
+        ctx.ahbFenceStatus = 0u;
     }
 
     // 8. NativeAdrenoPreempt::trigger() + rearm() AHB fence poll and 32-word nudgePreemptYield().
