@@ -1802,7 +1802,7 @@ void MuyuTouchHID::pump()
     uint64_t lastTouchMs = 0;
     dozeState.reset(nowMs());
 #ifdef KERNEL
-    const bool irqWanted = bootArgU32("muyu-touch-irq", 0) != 0;
+    const bool irqWanted = bootArgU32("muyu-touch-irq", 1) != 0;
     unsigned irqWaitMs = kIrqWaitMs;
     {
         MuyuConfig::Options cfgOpts;
