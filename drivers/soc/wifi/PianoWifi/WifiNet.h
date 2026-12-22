@@ -308,6 +308,7 @@ constexpr uint32_t kNetQueueSlots = PIANO_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
   uint16_t length = 0;
   bool eapol = false;
+  uint32_t csumFlags = 0;
   uint8_t bytes[PIANO_WIFI_NET_FRAME_MAX];
 };
 struct NetQueue {
@@ -332,7 +333,8 @@ inline uint32_t netDataCapacity(const NetQueue &q)
 enum class NetOffer { queued, down, full, retry, badFrame };
 
 template <class Copy>
-inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy)
+inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy,
+                         uint32_t csumFlags = 0)
 {
   if (!open) return NetOffer::down;
   if (length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return NetOffer::badFrame;
@@ -346,6 +348,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
   if (!copy(f)) return NetOffer::badFrame;
   if (!control) ++q.dataCount;
   f.eapol = control;
+  f.csumFlags = control ? 0u : csumFlags;
   f.length = uint16_t(length);
   q.head = (q.head + 1) % q.slots;
   const uint32_t used = netQueueCount(q);
@@ -589,6 +592,31 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok)
     ++k.refused;
   }
   return k.inFlightSeq;
+}
+
+// Snapshot of consumer range so the sole consumer thread may copy frame bytes and stage hardware
+// descriptors outside the queue lock while producers only write at head.
+struct NetBatchSpan {
+  uint32_t tail = 0;
+  uint32_t slots = 0;
+  uint32_t count = 0;
+};
+
+inline NetBatchSpan netQueueSnapshot(const NetQueue &q, uint32_t maxCount)
+{
+  NetBatchSpan s;
+  const uint32_t avail = netQueueCount(q);
+  if (!avail || !q.slot || !q.slots) return s;
+  s.tail = q.tail;
+  s.slots = q.slots;
+  s.count = avail < maxCount ? avail : maxCount;
+  return s;
+}
+
+inline const NetFrame *netQueueSlotAt(const NetQueue &q, const NetBatchSpan &s, uint32_t idx)
+{
+  if (!q.slot || !s.slots || idx >= s.count) return nullptr;
+  return &q.slot[(s.tail + idx) % s.slots];
 }
 
 }  // namespace pianowifi

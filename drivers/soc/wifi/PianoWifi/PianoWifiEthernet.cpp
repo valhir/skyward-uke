@@ -70,6 +70,12 @@ class PianoWifiEthernet : public IOEthernetController {
   // PianoWifi publishes the address the device really took as piano-wifi-mac, which wins.
   IOEthernetAddress fAddress = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x04}};
   bool fAttached = false;
+  bool fCsumEnabled = true;   // fail-safe gated by piano-wifi-csum (default 1)
+  bool fTsoEnabled = false;   // fail-safe gated by piano-wifi-tso (default 0; requires fCsumEnabled)
+  static constexpr uint32_t kRxBatchFlushLimit = 64u;
+  uint32_t fRxBatchCount = 0;
+  UInt64 fRxBatchBytes = 0;
+  UInt64 fRxBatchesFlushed = 0;
   IOBasicOutputQueue *fQueue = nullptr;   // owned by IONetworkController
   bool fQueueEnabled = false, fQueueLink = false, fQueueRunning = false;  // fWorkLoop only
   enum class QueueOp : uintptr_t { enable, link, service };
@@ -87,7 +93,9 @@ class PianoWifiEthernet : public IOEthernetController {
   void counters(const char *why);
 
   void takeScanList(IOService *wifi);
+  void flushRxQueue();
   static void netInput(void *ctx, const uint8_t *frame, uint32_t length);
+  static void netInputCsum(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid);
   static void netLink(void *ctx, int up, const uint8_t *mac);
 
  protected:
@@ -154,7 +162,22 @@ class PianoWifiEthernet : public IOEthernetController {
     note("the interface is taken down (disable %llu)", fDisables);
     return kIOReturnSuccess;
   }
-  UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
+  IOReturn getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool) override
+  {
+    if (!checksumMask) return kIOReturnBadArgument;
+    if (checksumFamily != kChecksumFamilyTCPIP) {
+      *checksumMask = 0;
+      return kIOReturnUnsupported;
+    }
+    *checksumMask = fCsumEnabled ? (kChecksumIP | kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6) : 0u;
+    return kIOReturnSuccess;
+  }
+  UInt32 getFeatures() const override
+  {
+    UInt32 features = kIONetworkFeatureNoBSDWait;
+    if (fTsoEnabled && fCsumEnabled) features |= kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6;
+    return features;
+  }
   UInt32 outputPacket(mbuf_t packet, void *) override { return sendPacket(packet, false); }
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
@@ -201,8 +224,30 @@ void PianoWifiEthernet::counters(const char *why)
        fTxRefused, fLastRefusal, fQueue ? fQueue->IOBasicOutputQueue::getDropCount() : 0, fRxFrames, fRxDrops);
 }
 
-// A received frame, on PianoWifi's thread (one at a time): into an mbuf of the family's and up the stack.
+void PianoWifiEthernet::flushRxQueue()
+{
+  if (!fInterface || !fRxBatchCount) return;
+  const UInt32 submitted = fInterface->flushInputQueue();
+  const UInt64 bytes = fRxBatchBytes;
+  fRxBatchCount = 0;
+  fRxBatchBytes = 0;
+  if (submitted) {
+    ++fRxBatchesFlushed;
+    if (ifnet_t ifp = fInterface->getIfnet()) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+    }
+  }
+}
+
+// A received frame, on PianoWifi's thread (serialized by gNetCallLock): queued into the family's
+// input queue and submitted as a batch via flushInputQueue() at poll end (or when full / before link down).
 void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t length)
+{
+  netInputCsum(ctx, frame, length, 0);
+}
+
+void PianoWifiEthernet::netInputCsum(void *ctx, const uint8_t *frame, uint32_t length, uint32_t csum_valid)
 {
   auto *self = static_cast<PianoWifiEthernet *>(ctx);
   if (!self || !self->fInterface || !frame || length < 14 || length > PIANO_WIFI_NET_FRAME_MAX) return;
@@ -216,10 +261,29 @@ void PianoWifiEthernet::netInput(void *ctx, const uint8_t *frame, uint32_t lengt
     ++self->fRxDrops;
     return;
   }
-  self->fInterface->inputPacket(m, length);
-  if (ifnet_t ifp = self->fInterface->getIfnet()) {
-    if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
-      ifnet_stat_increment_in(ifp, 1, length, 0);
+  if (self->fCsumEnabled && csum_valid) {
+    UInt32 validMask = 0;
+    if (csum_valid & PIANO_WIFI_CSUM_IP4) validMask |= kChecksumIP;
+    if (csum_valid & PIANO_WIFI_CSUM_TCP4) validMask |= kChecksumTCP;
+    if (csum_valid & PIANO_WIFI_CSUM_UDP4) validMask |= kChecksumUDP;
+    if (csum_valid & PIANO_WIFI_CSUM_TCP6) validMask |= kChecksumTCPIPv6;
+    if (csum_valid & PIANO_WIFI_CSUM_UDP6) validMask |= kChecksumUDPIPv6;
+    if (validMask) self->setChecksumResult(m, kChecksumFamilyTCPIP, validMask, validMask);
+  }
+  const UInt32 submitted = self->fInterface->inputPacket(m, length, IONetworkInterface::kInputOptionQueuePacket);
+  if (submitted) {
+    const UInt64 bytes = self->fRxBatchBytes + length;
+    self->fRxBatchCount = 0;
+    self->fRxBatchBytes = 0;
+    ++self->fRxBatchesFlushed;
+    if (ifnet_t ifp = self->fInterface->getIfnet()) {
+      if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
+        ifnet_stat_increment_in(ifp, submitted, bytes, 0);
+    }
+  } else {
+    ++self->fRxBatchCount;
+    self->fRxBatchBytes += length;
+    if (self->fRxBatchCount >= kRxBatchFlushLimit) self->flushRxQueue();
   }
   ++self->fRxFrames;
   if (self->fRxLogged < 6) {
@@ -235,6 +299,7 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
   auto *self = static_cast<PianoWifiEthernet *>(ctx);
   if (!self) return;
   const bool now = up != 0;
+  if (!now) self->flushRxQueue();
   if (mac && now) {
     bool same = true;
     for (unsigned i = 0; i < 6; ++i) same = same && mac[i] == self->fAddress.bytes[i];
@@ -307,13 +372,27 @@ IOReturn PianoWifiEthernet::queueWorkLoopAction(OSObject *owner, void *arg0, voi
 UInt32 PianoWifiEthernet::sendPacket(mbuf_t packet, bool queued)
 {
   const size_t length = mbuf_pkthdr_len(packet);
-  const int rc = length <= PIANO_WIFI_NET_FRAME_MAX ? piano_wifi_net_send_mbuf(this, packet, uint32_t(length), queued) : EMSGSIZE;
+  uint32_t csumFlags = 0;
+  if (fCsumEnabled && length >= 14 && length <= PIANO_WIFI_NET_FRAME_MAX) {
+    mbuf_csum_request_flags_t req = 0;
+    u_int32_t val = 0;
+    if (mbuf_get_csum_requested(packet, &req, &val) == 0) {
+      if (req & MBUF_CSUM_REQ_IP) csumFlags |= PIANO_WIFI_CSUM_IP4;
+      if (req & MBUF_CSUM_REQ_TCP) csumFlags |= PIANO_WIFI_CSUM_TCP4;
+      if (req & MBUF_CSUM_REQ_UDP) csumFlags |= PIANO_WIFI_CSUM_UDP4;
+      if (req & MBUF_CSUM_REQ_TCPIPV6) csumFlags |= PIANO_WIFI_CSUM_TCP6;
+      if (req & MBUF_CSUM_REQ_UDPIPV6) csumFlags |= PIANO_WIFI_CSUM_UDP6;
+    }
+  }
+  const int rc = length <= PIANO_WIFI_NET_FRAME_MAX
+                   ? piano_wifi_net_send_mbuf_csum(this, packet, uint32_t(length), queued, csumFlags)
+                   : EMSGSIZE;
   if (queued && rc == EAGAIN) return kIOReturnOutputStall;  // only the family owns this mbuf
   freePacket(packet);
   if (!rc) {
     if (ifnet_t ifp = fInterface ? fInterface->getIfnet() : nullptr) {
       if (ifnet_capabilities_supported(ifp) & IFCAP_SKYWALK)
-        ifnet_stat_increment_out(ifp, 1, 0, 0);
+        ifnet_stat_increment_out(ifp, 1, length, 0);
     }
     ++fTxFrames;
     return kIOReturnOutputSuccess;
@@ -335,6 +414,9 @@ uint32_t PianoWifiEthernet::queueAction(void *ctx, piano_wifi_queue_action actio
     return 0;
   case PIANO_WIFI_TX_DROP_COUNT:
     return self->fQueue ? self->fQueue->IOBasicOutputQueue::getDropCount() : 0;
+  case PIANO_WIFI_RX_FLUSH:
+    self->flushRxQueue();
+    return 0;
   }
   return 0;
 }
@@ -481,6 +563,14 @@ bool PianoWifiEthernet::start(IOService *provider)
   uint32_t txErrno = 1;
   if (!PE_parse_boot_argn("piano-wifi-txerr", &txErrno, sizeof txErrno)) txErrno = 1;
   fTxErrno = txErrno != 0;
+  const uint32_t offload = piano_wifi_net_offload_flags();
+  uint32_t csumArg = (offload & PIANO_WIFI_OFFLOAD_CSUM) ? 1u : 0u;
+  PE_parse_boot_argn("piano-wifi-csum", &csumArg, sizeof csumArg);
+  fCsumEnabled = (csumArg != 0u) && ((offload & PIANO_WIFI_OFFLOAD_CSUM) != 0u);
+  uint32_t tsoArg = (offload & PIANO_WIFI_OFFLOAD_TSO) ? 1u : 0u;
+  PE_parse_boot_argn("piano-wifi-tso", &tsoArg, sizeof tsoArg);
+  fTsoEnabled = fCsumEnabled && (tsoArg != 0u) && ((offload & PIANO_WIFI_OFFLOAD_TSO) != 0u);
+  note("offload: csum=%u tso=%u batch-rx=1 (limit %u)", unsigned(fCsumEnabled), unsigned(fTsoEnabled), kRxBatchFlushLimit);
   // PianoWifi is the service that published the resource this driver matched: its properties are the scan's.
   OSDictionary *matching = IOService::serviceMatching("PianoWifi");
   IOService *wifi = matching ? IOService::waitForMatchingService(matching, kWaitNs) : nullptr;
@@ -567,6 +657,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   client.link = &PianoWifiEthernet::netLink;
   const int rc = piano_wifi_net_attach_queue(&client, &PianoWifiEthernet::queueAction);
   fAttached = rc == 0;
+  if (fAttached) piano_wifi_net_set_rx_csum(this, &PianoWifiEthernet::netInputCsum);
   // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
   // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.
   note("the interface is published (MAC %02x:%02x:%02x:..:%02x, built in, %s, link down until the station's port is "
@@ -582,6 +673,7 @@ void PianoWifiEthernet::stop(IOService *provider)
 {
   if (fAttached) piano_wifi_net_detach(this);   // returns when no callback of ours runs
   fAttached = false;
+  flushRxQueue();
   runQueueOp(QueueOp::link, false);
   counters("at the stop");
   if (fInterface) {

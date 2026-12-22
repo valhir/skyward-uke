@@ -21,10 +21,12 @@
 // frame to en0. Nothing here allocates, maps or sleeps.
 #pragma once
 #include <stdint.h>
+#include "PianoWifiNet.h"
 #include "WifiCe.h"
 #include "WifiHtt.h"
 #include "WifiHw.h"
 #include "WifiMhi.h"
+#include "WifiSmmuWindow.h"
 
 namespace pianowifi {
 
@@ -101,6 +103,8 @@ struct DpStats {
   // transmit
   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
            txAcked = 0, txNotAcked = 0, txFwReleased = 0, txOtherRelease = 0, txBadCookie = 0, txEapol = 0;
+  uint32_t txDoorbells = 0, txCsumOffload = 0, rxCsumValid = 0;
+  uint32_t txCacheCleans = 0, rxCacheCleans = 0, txCacheSkips = 0, rxCacheSkips = 0;
   uint32_t lastTxReason = 0, lastTxSource = 0;
 };
 
@@ -161,7 +165,52 @@ struct Dp {
   RxPostHistory rxHistory;
   bool rxInContinuation[kDpReoDstRings] = {};
   bool rxAmsduActive[kDpReoDstRings] = {};
+  uint32_t txStaged = 0;
+  bool coherentActive = false;
+  void *syncCtx = nullptr;
+  void (*syncForDevice)(void *ctx, const void *addr, uint32_t length) = nullptr;
+  void (*syncForCpu)(void *ctx, const void *addr, uint32_t length) = nullptr;
 };
+
+// Configure hot-path TX/RX DMA coherency mode strictly gated by SMMU_IDR0.CTTW (bit 14).
+inline void dpSetCoherentMode(Dp &dp, bool optIn, bool iovaActive, uint32_t smmuIdr0, bool iovaTableLive)
+{
+  dp.coherentActive = coherentDmaActive(optIn, iovaActive, iova::idr0HasCttw(smmuIdr0), iovaTableLive);
+}
+
+// Translate PIANO_WIFI_CSUM_* transmit offload requests into TCL descriptor info2 enable bits.
+inline uint32_t dpTclCksumBits(uint32_t flags)
+{
+  uint32_t bits = 0;
+  if (flags & PIANO_WIFI_CSUM_IP4) bits |= kDpTclCksumIp4;
+  if (flags & PIANO_WIFI_CSUM_TCP4) bits |= kDpTclCksumTcp4;
+  if (flags & PIANO_WIFI_CSUM_UDP4) bits |= kDpTclCksumUdp4;
+  if (flags & PIANO_WIFI_CSUM_TCP6) bits |= kDpTclCksumTcp6;
+  if (flags & PIANO_WIFI_CSUM_UDP6) bits |= kDpTclCksumUdp6;
+  return bits;
+}
+
+// Translate WCN7850/QCC2072 msdu_end info11/info13 into verified PIANO_WIFI_CSUM_* bits.
+// Fails closed (returns 0) when IP header is missing, fragmented, has extension headers,
+// ambiguous IP version, or either IP or L4 hardware checksum verification failed.
+inline uint32_t dpRxCksumValid(uint32_t info11, uint32_t info13)
+{
+  if ((info11 & (kRxDescIpFrag | kRxDescIpExtnHdrValid)) || !(info11 & kRxDescIpFixedHdrValid)) return 0;
+  if (info13 & (kRxDescIpCksumFail | kRxDescTcpUdpCksumFail)) return 0;
+  const bool v4 = (info11 & kRxDescIpv4) != 0;
+  const bool v6 = (info11 & kRxDescIpv6) != 0;
+  if (v4 == v6) return 0;
+  uint32_t valid = v4 ? PIANO_WIFI_CSUM_IP4 : 0u;
+  const bool tcp = (info11 & kRxDescTcp) != 0;
+  const bool udp = (info11 & kRxDescUdp) != 0;
+  if (tcp != udp && (info11 & kRxDescTcpUdpHdrValid)) {
+    if (v4 && tcp) valid |= PIANO_WIFI_CSUM_TCP4;
+    else if (v4 && udp) valid |= PIANO_WIFI_CSUM_UDP4;
+    else if (v6 && tcp) valid |= PIANO_WIFI_CSUM_TCP6;
+    else if (v6 && udp) valid |= PIANO_WIFI_CSUM_UDP6;
+  }
+  return valid;
+}
 
 namespace dpdetail {
 
@@ -868,9 +917,9 @@ inline uint32_t dpReapTx(Dp &dp, const ChipIo &io)
   return seen;
 }
 
-// An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
-// not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
-inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length)
+// Stage one 802.3 frame into a TX buffer and the TCL ring in memory without issuing an MMIO doorbell.
+// Callers reap completions before staging when dp.freeTx == kDpTxBuffers, then call dpFlushTx() once per batch.
+inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
 {
   using namespace dpdetail;
   if (!dp.txReady) {
@@ -881,7 +930,6 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
     ++dp.st.txTooLong;
     return false;
   }
-  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
   const uint32_t buffer = dp.freeTx;
   if (buffer == kDpTxBuffers) {
     ++dp.st.txNoBuffer;
@@ -899,20 +947,60 @@ inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t leng
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
+  const uint32_t csumBits = dpTclCksumBits(csumFlags);
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
-  put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+  put32(e + 16, (length & 0xffffu) | csumBits);                                 // no offset, not to the firmware
   put32(e + 20, kDpTclTidOverwrite | (dp.tid & 0xfu) << kDpTclTidShift | (dp.vdevId & 0xffu) << kDpTclVdevShift);
   put32(e + 24, dp.searchIndex | dp.cacheSet << kDpTclCacheSetShift);
   put32(e + 28, 0);
+  if (shouldCleanForDma(dp.coherentActive)) {
+    if (dp.syncForDevice) {
+      dp.syncForDevice(dp.syncCtx, b.va, length);
+      dp.syncForDevice(dp.syncCtx, e, r.words * 4);
+      ++dp.st.txCacheCleans;
+    }
+  } else {
+    ++dp.st.txCacheSkips;
+  }
   r.ours = (r.ours + 1) % r.entries;
-  dmaWmb();
-  write(dp, io, r.shadowReg ? r.shadowReg : r.r2, r.ours * r.words);
+  ++dp.txStaged;
   ++dp.st.txFrames;
   dp.st.txBytes += length;
+  if (csumBits) ++dp.st.txCsumOffload;
   if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  return true;
+}
+
+// Coalesced TCL doorbell publish: issues one DMA write barrier and one MMIO doorbell for all staged descriptors.
+inline void dpFlushTx(Dp &dp, const ChipIo &io)
+{
+  using namespace dpdetail;
+  if (!dp.txStaged) return;
+  CeRing &r = dp.tcl;
+  dmaWmb();
+  write(dp, io, r.shadowReg ? r.shadowReg : r.r2, r.ours * r.words);
+  ++dp.st.txDoorbells;
+  dp.txStaged = 0;
+}
+
+// An 802.3 frame out: a transmit buffer, the descriptor, the TCL ring's head. False when the station is not up, the frame does
+// not fit, every buffer is in flight or the ring is full (the caller keeps the frame for a later turn or drops it).
+inline bool dpSend(Dp &dp, const ChipIo &io, const uint8_t *frame, uint32_t length, uint32_t csumFlags = 0)
+{
+  if (!dp.txReady) {
+    ++dp.st.txNotReady;
+    return false;
+  }
+  if (!frame || length < 14 || length > kDpTxBufferBytes) {
+    ++dp.st.txTooLong;
+    return false;
+  }
+  if (dp.freeTx == kDpTxBuffers) dpReapTx(dp, io);
+  if (!dpStageTx(dp, frame, length, csumFlags)) return false;
+  dpFlushTx(dp, io);
   return true;
 }
 
@@ -974,8 +1062,16 @@ inline bool isRfc1042Da(const uint8_t *frame)
 // !last, !continuation) is hardware-decapsulated into its own 802.3 buffer (erhai Sm8750Wifi/WifiDp.h). `allowAmsdu` is true
 // on REO2SW1..4 and false on WBM2SW3. Returns true when the frame was delivered.
 template <class Deliver>
-inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu, Deliver &deliver)
+inline bool deliverBufferEx(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu, Deliver &deliver)
 {
+  if (shouldCleanForDma(dp.coherentActive)) {
+    if (dp.syncForCpu) {
+      dp.syncForCpu(dp.syncCtx, va, kRxBufferBytes);
+      ++dp.st.rxCacheCleans;
+    }
+  } else {
+    ++dp.st.rxCacheSkips;
+  }
   const uint32_t info14 = get32(va + kRxDescInfo14), info13 = get32(va + kRxDescInfo13);
   const uint32_t info5 = get16(va + kRxDescInfo5), info11 = get32(va + kRxDescInfo11);
   const uint32_t length = get32(va + kRxDescInfo10) & kRxDescMsduLenMask;
@@ -1008,6 +1104,8 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
       ++dp.st.rxMulti;
       return false;
     }
+    const uint32_t csumValid = eapol ? 0u : dpRxCksumValid(info11, info13);
+    if (csumValid) ++dp.st.rxCsumValid;
     ++dp.st.rxFrames;
     dp.st.rxBytes += length;
     if (amsdu) ++dp.st.rxAmsdu;
@@ -1015,10 +1113,17 @@ inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool
       ++dp.st.rxEapol;
       dp.st.lastEapolLength = length;
     }
-    deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length);
+    deliver(eapol ? kDpRxEapol : kDpRxEthernet, frame, length, csumValid);
     return true;
   }
   return false;
+}
+
+template <class Deliver>
+inline bool deliverBuffer(Dp &dp, const uint8_t *va, bool first, bool last, bool continuation, bool allowAmsdu, Deliver &deliver)
+{
+  auto wrap = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t) { deliver(kind, frame, length); };
+  return deliverBufferEx(dp, va, first, last, continuation, allowAmsdu, wrap);
 }
 }  // namespace dpdetail
 
@@ -1037,8 +1142,9 @@ inline bool dpTrafficPending(const Dp &dp)
 // One turn: the transmit completions, the received MSDUs (each delivered and its buffer posted again), the release rings'
 // buffers posted again, the exception ring passed over. `deliver(kind, frame, length)` gets each frame; the frame lives in the
 // receive buffer only until deliver returns. Returns how many entries were seen.
+// Checksum-aware poll variant: `deliver(kind, frame, length, csumValid)` receives verified PIANO_WIFI_CSUM_* flags.
 template <class Deliver>
-inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+inline uint32_t dpPollEx(Dp &dp, const ChipIo &io, Deliver deliver)
 {
   using namespace dpdetail;
   uint32_t seen = 0;
@@ -1127,7 +1233,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
         continue;
       }
       const uint8_t *va = dp.rx->refillVa[cookie];
-      const bool delivered = va && deliverBuffer(dp, va, first, last, false, true, deliver);
+      const bool delivered = va && deliverBufferEx(dp, va, first, last, false, true, deliver);
       dp.rxAmsduActive[index] = delivered && !last;
     }
     publishTail(dp, io, r);
@@ -1277,7 +1383,7 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
       if (ours && rec.source == kDpRelSrcReo && rec.reoPush == 0 && rec.reoError == kDpReoErrQueueAddrZero && rx->refillVa[cookie]) {
         const uint8_t *va = rx->refillVa[cookie];
         const uint32_t info5 = get16(va + kRxDescInfo5);
-        if (deliverBuffer(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, deliver))
+        if (deliverBufferEx(dp, va, (info5 & kRxDescFirstMsdu) != 0, (info5 & kRxDescLastMsdu) != 0, false, false, deliver))
           ++dp.st.relDelivered;
       }
       if (ours)
@@ -1297,6 +1403,13 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
     if (deferred) ++dp.st.rxRecycleFull;
   }
   return seen;
+}
+
+template <class Deliver>
+inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver)
+{
+  auto wrap = [&](uint32_t kind, const uint8_t *frame, uint32_t length, uint32_t) { deliver(kind, frame, length); };
+  return dpPollEx(dp, io, wrap);
 }
 
 // Read-only UMAC RXDMA 88-word BAR0 control snapshot (piano-wifi-rxdmadiag, matching Android Candidate C / D1 CTL_SPEC).

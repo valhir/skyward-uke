@@ -131,4 +131,81 @@ class Contract {
   Counters count_{};
 };
 
+// Clean-room AWDL social-channel and STA off-channel ROC backoff scaffolding
+// (inspired conceptually by UniXNU/Ath12kWifi PR #23/#26; strictly opt-in behind piano-wifi-awdl=1,
+// default 0; does not register OS interfaces or alter normal station operation).
+struct SocialChannel {
+  uint8_t channel;
+  uint16_t freqMhz;
+};
+
+inline constexpr SocialChannel kSocialChannels[] = {
+  {6u, 2437u},
+  {44u, 5220u},
+  {149u, 5745u},
+};
+inline constexpr uint8_t kSocialChannelCount = sizeof(kSocialChannels) / sizeof(kSocialChannels[0]);
+inline constexpr uint16_t kAvailabilityWindowTu = 16u;
+inline constexpr uint8_t kSlotsPerPeriod = 16u;
+
+inline bool isSocialChannelFreq(uint32_t freqMhz)
+{
+  for (uint8_t i = 0; i < kSocialChannelCount; ++i)
+    if (kSocialChannels[i].freqMhz == freqMhz) return true;
+  return false;
+}
+
+struct RocBackoffState {
+  static constexpr uint32_t kBaseBackoffMs = 100u;
+  static constexpr uint32_t kMaxBackoffMs = 1600u;
+  static constexpr uint8_t kIdleEscalationLimit = 3u;
+
+  uint32_t backoffMs = kBaseBackoffMs;
+  uint64_t nextAllowedMs = 0;
+  uint8_t idleActionStreak = 0;
+  uint32_t deferredCount = 0;
+  uint32_t grantedCount = 0;
+
+  void reset()
+  {
+    backoffMs = kBaseBackoffMs;
+    nextAllowedMs = 0;
+    idleActionStreak = 0;
+  }
+
+  // Returns true if an AWDL off-channel ROC slot may run now while protecting an active STA link.
+  // Idle action frames escalate the backoff window (capped at kMaxBackoffMs) so STA stays on its
+  // home channel; genuine peer traffic resets the backoff back to baseline.
+  bool allowRoc(bool awdlOptIn, bool staAssociated, bool isIdleAction, uint64_t nowMs)
+  {
+    if (!awdlOptIn) {
+      ++deferredCount;
+      return false;
+    }
+    if (!staAssociated) {
+      reset();
+      ++grantedCount;
+      return true;
+    }
+    if (nowMs < nextAllowedMs) {
+      ++deferredCount;
+      return false;
+    }
+    if (isIdleAction) {
+      if (idleActionStreak < kIdleEscalationLimit) ++idleActionStreak;
+      if (idleActionStreak >= kIdleEscalationLimit) {
+        const uint32_t doubled = backoffMs > kMaxBackoffMs / 2u ? kMaxBackoffMs : backoffMs * 2u;
+        backoffMs = doubled;
+      }
+      nextAllowedMs = nowMs + backoffMs;
+      ++deferredCount;
+      return false;
+    }
+    reset();
+    nextAllowedMs = nowMs + kBaseBackoffMs;
+    ++grantedCount;
+    return true;
+  }
+};
+
 }  // namespace awdl_contract
