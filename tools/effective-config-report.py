@@ -134,7 +134,7 @@ XNU_PATCH_META: dict[str, dict[str, Any]] = {
     "local/muyu-kfeat-registry.patch": {
         "status": "INFRASTRUCTURE",
         "kfeat_bit": None,
-        "override": "muyu-kfeat=0x01ff (default preserves winZ2)",
+        "override": "muyu-kfeat=0x003f (default)",
         "batch": "C1",
         "impact": "Early-parsed muyu-kfeat bitmask registry + machdep.muyu_kfeat(_mask) sysctls",
     },
@@ -382,7 +382,7 @@ def build_bisection_plan() -> list[dict[str, str]]:
         {
             "step": "0 (baseline check)",
             "config_plist_or_cmd": "Verify winZ2 boot-args + `sysctl machdep.muyu_kfeat machdep.muyu_gpu_mailbox_backoff_max_ms machdep.piano_wifi_idle_poll_ms`",
-            "isolates": "Confirms active mask (0x01ff) and driver defaults before bisecting",
+            "isolates": "Confirms active mask (0x003f) and driver defaults before bisecting",
         },
         {
             "step": "1 (runtime, NO reboot — highest suspect #1)",
@@ -481,7 +481,7 @@ def collect_report(
             "native_metal_added": [p for p in ul_nm_target if p not in set(ul_nm_base)],
             "mesa_ir3_added": [p for p in ul_mesa_target if p not in set(ul_mesa_base)],
         },
-        "kfeat_default_mask": "0x01ff",
+        "kfeat_default_mask": "0x003f",
         "bisection_plan": build_bisection_plan(),
     }
 
@@ -504,7 +504,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             t["ref"], t["sha"][:12], t["boot_args_source"]
         ),
         "- **Known regression**: `winW` normal cold-boot drag avg **`118.589 fps`** (`0.691%` long) vs `winZ` **`113.1 fps`** (`~5.5 fps` regression).",
-        f"- **Default `muyu-kfeat` mask**: `{report['kfeat_default_mask']}` (preserves current `winZ2` behavior; `0x0` disables all 9 gated post-`winW` XNU behaviors/telemetry).",
+        f"- **Default `muyu-kfeat` mask**: `{report['kfeat_default_mask']}` (telemetry bits 6..8 off by default; `0x0` disables all gated post-`winW` XNU behaviors).",
         "",
         "## 1. Boot-args Diff",
         "",
@@ -583,7 +583,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         "",
         "| Target Off | `muyu-kfeat` value |",
         "| --- | --- |",
-        "| All ON (default `winZ2`) | `0x01ff` |",
+        "| All ON (default) | `0x003f` |",
         "| All OFF (`winW` XNU equiv) | `0x0000` |",
         "| Disable `fasttrap` (bit 0) | `0x01fe` |",
         "| Disable `nodiv` (bit 1) | `0x01fd` |",
