@@ -163,6 +163,9 @@ static int displayTraceRead(struct sysctl_oid *, void *, int, struct sysctl_req 
     return erhaiTraceRead(&gDisplayTrace, req);
 }
 
+static uint64_t gHoldWmCalls = 0, gHoldWmNonZero = 0, gHoldWmFail = 0;  // relaxed atomics (primary panel)
+static int32_t gHoldWmLastErr = 0;                                       // relaxed atomic (primary panel)
+
 // Every line of an instance names it: "NativeGopDisplay: " (the panel), "NativeGopDisplay-ext: " (D6's second display). A line
 // longer than the console's 254 characters goes out in pieces (drivers/common/log/LogLine.h).
 #define GOPLOG(fmt, ...) erhai_log::logf(*logTag() ? "NativeGopDisplay-ext: " : "NativeGopDisplay: ", fmt, ##__VA_ARGS__)
@@ -2197,11 +2200,26 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             const auto t = fGpuTiming;
             fGpuTiming = {};
             IOLockUnlock(fCopyLock);
-            if (t.waits || t.holds)
+            const uint64_t wmCalls = fExternal ? 0ull : __atomic_load_n(&gHoldWmCalls, __ATOMIC_RELAXED);
+            const uint64_t wmNz = fExternal ? 0ull : __atomic_load_n(&gHoldWmNonZero, __ATOMIC_RELAXED);
+            const uint64_t wmFail = fExternal ? 0ull : __atomic_load_n(&gHoldWmFail, __ATOMIC_RELAXED);
+            const int32_t wmErr = fExternal ? 0 : __atomic_load_n(&gHoldWmLastErr, __ATOMIC_RELAXED);
+            DisplayHoldStats dh{};
+            bool hasDh = false;
+            IOService *gpu = fExternal ? nullptr : __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+            if (gpu && fGpuHoldSymbol) {
+                hasDh = gpu->callPlatformFunction(fGpuHoldSymbol, false, reinterpret_cast<void *>(2), &dh, nullptr, nullptr) ==
+                        kIOReturnSuccess;
+            }
+            if (t.waits || t.holds || wmCalls || (hasDh && (dh.req || dh.rej)))
                 GOPLOG("GPU sync: %llu holds mean %llu us, %llu fence waits mean %llu us max %llu us, "
-                       "%llu timeouts, %llu IRQ changes, %llu timer wakes\n",
+                       "%llu timeouts, %llu IRQ changes, %llu timer wakes, "
+                       "wm %llu/%llu/%llu err=%#x, dh %s req=%llu ok=%llu rej=%llu last=%u uid=%u op=%u in=%u out=%u act=%u sync=%llu\n",
                        t.holds, t.holds ? t.holdNs / t.holds / 1000 : 0, t.waits,
-                       t.waits ? t.waitNs / t.waits / 1000 : 0, t.maxNs / 1000, t.timeouts, t.irqChanges, t.timerWakes);
+                       t.waits ? t.waitNs / t.waits / 1000 : 0, t.maxNs / 1000, t.timeouts, t.irqChanges, t.timerWakes,
+                       wmCalls, wmNz, wmFail, uint32_t(wmErr), hasDh ? "ok" : "na",
+                       dh.req, dh.ok, dh.rej, dh.lastRej, dh.lastRejUid, dh.lastRejOp, dh.lastRejIn, dh.lastRejOut,
+                       dh.active, dh.sync);
         }
         if (__atomic_load_n(&fGpuFencePollMode, __ATOMIC_ACQUIRE) != gopfence::Unavailable) {
             FencePollTiming samples[2];
@@ -4065,15 +4083,36 @@ bool NativeGopDisplay::gpuHoldSnapshot(DisplayHoldSnapshot *out)
 
 uint64_t NativeGopDisplay::gpuHoldWatermark()
 {
-    if (!fGpuHoldSymbol)
+    if (!fExternal)
+        __atomic_add_fetch(&gHoldWmCalls, 1ull, __ATOMIC_RELAXED);
+    if (!fGpuHoldSymbol) {
+        if (!fExternal) {
+            __atomic_add_fetch(&gHoldWmFail, 1ull, __ATOMIC_RELAXED);
+            __atomic_store_n(&gHoldWmLastErr, int32_t(kIOReturnNotReady), __ATOMIC_RELAXED);
+        }
         return 0;
+    }
     IOService *gpu = ensureGpu();
-    if (!gpu)
+    if (!gpu) {
+        if (!fExternal) {
+            __atomic_add_fetch(&gHoldWmFail, 1ull, __ATOMIC_RELAXED);
+            __atomic_store_n(&gHoldWmLastErr, int32_t(kIOReturnNotFound), __ATOMIC_RELAXED);
+        }
         return 0;
+    }
     // Request just the watermark. Older providers ignore param3 and fill the full snapshot.
     DisplayHoldSnapshot snap{};
     const auto status = gpu->callPlatformFunction(fGpuHoldSymbol, false, nullptr, &snap, reinterpret_cast<void *>(1), nullptr);
-    return status == kIOReturnSuccess ? snap.watermark : 0;
+    if (status != kIOReturnSuccess) {
+        if (!fExternal) {
+            __atomic_add_fetch(&gHoldWmFail, 1ull, __ATOMIC_RELAXED);
+            __atomic_store_n(&gHoldWmLastErr, int32_t(status), __ATOMIC_RELAXED);
+        }
+        return 0;
+    }
+    if (snap.watermark && !fExternal)
+        __atomic_add_fetch(&gHoldWmNonZero, 1ull, __ATOMIC_RELAXED);
+    return snap.watermark;
 }
 
 IOReturn NativeGopDisplay::waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out)

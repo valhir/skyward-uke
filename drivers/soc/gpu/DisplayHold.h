@@ -14,6 +14,36 @@ enum : uint32_t {
   kDisplayHoldOpNoteSync = 2,
 };
 
+enum : uint32_t {
+  kDisplayHoldRejNone = 0,
+  kDisplayHoldRejUid = 1,
+  kDisplayHoldRejSize = 2,
+  kDisplayHoldRejReserved = 3,
+  kDisplayHoldRejNotReady = 4,
+  kDisplayHoldRejFull = 5,
+  kDisplayHoldRejEndNotFound = 6,
+  kDisplayHoldRejAbandonNotFound = 7,
+  kDisplayHoldRejBadOp = 8,
+  kDisplayHoldRejExtDispatch = 9,
+  kDisplayHoldRejNonHandoffSel17 = 10,
+  kDisplayHoldRejNonHandoffTunnel17 = 11,
+};
+
+struct DisplayHoldStats {
+  uint64_t req;
+  uint64_t ok;
+  uint64_t rej;
+  uint64_t ticketed;
+  uint64_t sync;
+  uint64_t lastWatermark;
+  uint32_t active;
+  uint32_t lastRej;
+  uint32_t lastRejUid;
+  uint32_t lastRejOp;
+  uint32_t lastRejIn;
+  uint32_t lastRejOut;
+};
+
 struct NativeAdrenoAbiDisplayHold {
   uint64_t ticket;
   uint32_t op;

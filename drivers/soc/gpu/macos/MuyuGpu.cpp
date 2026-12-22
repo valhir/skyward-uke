@@ -107,6 +107,7 @@ void native_gpu_note_fence_deadline(uint32_t fence, uint64_t deadlineAbs, uint32
 volatile uint32_t *native_gpu_display_irq(void);
 bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out, bool watermarkOnly);
 IOReturn native_adreno_display_hold_wait(uint64_t watermark, uint32_t timeoutMs, DisplayHoldWaitResult *out);
+void native_adreno_display_hold_stats(DisplayHoldStats *out);
 IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type,
                                        OSDictionary *properties, IOUserClient **handler, unsigned limit);
 void native_adreno_note_property_read(const char *key);
@@ -437,7 +438,7 @@ bool MuyuGpu::start(IOService *provider)
             return 0;
         };
         gMuyuGpuFrameDcvsOid.oid_fmt = "I";
-        gMuyuGpuFrameDcvsOid.oid_descr = "V1 gpu-frame-dcvs deadline-aware GPU frequency floor sharing Idea #1 telemetry (0=off, 1=on)";
+        gMuyuGpuFrameDcvsOid.oid_descr = "V1 gpu-frame-dcvs deadline-aware GPU frequency floor sharing Idea #1 telemetry (0=off, 1=on, default 1)";
         gMuyuGpuFrameDcvsOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuFrameDcvsOid);
 
@@ -790,6 +791,13 @@ IOReturn MuyuGpu::callPlatformFunction(const OSSymbol *functionName, bool waitFo
                 return kIOReturnBadArgument;
             return native_adreno_display_hold_wait(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2)),
                                                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param3)), res);
+        }
+        if (op == 2) {
+            auto *stats = static_cast<DisplayHoldStats *>(param2);
+            if (!stats)
+                return kIOReturnBadArgument;
+            native_adreno_display_hold_stats(stats);
+            return kIOReturnSuccess;
         }
         return kIOReturnBadArgument;
     }
