@@ -25,6 +25,8 @@ if [[ -n ${SPMI_REFERENCE:-} ]]; then
   done
   flags+=(-I "$SPMI_REFERENCE/package")
 fi
+"${CXX:-c++}" -std=c++20 -pthread "${flags[@]}" -I "$adreno" "$P/tests/suspend_gate_host.cpp" -o "$T/suspend_gate_host"
+"$T/suspend_gate_host"
 for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_host extra_ram_host gpu_suspend_host; do
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$P/../package" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"

@@ -31,6 +31,7 @@ static void refreshStatusPageLocked(void);
 static void nativeAdrenoRetireWorker(void *, wait_result_t);
 #include "DisplayHold.h"
 #include "NativeAdrenoMailbox.h"
+#include "NativeAdrenoSuspendGate.h"
 #include "../../MuyuGpuFrameTrace.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoGpuContext.h"
@@ -142,7 +143,7 @@ class AGXDeviceUserClient;
 /* The render server's connection serves the mailbox; it is retained while set (under g.lock), so the poller never runs on a freed object. */
 static AGXDeviceUserClient *gMailboxOwner=nullptr;
 void nativeAdrenoMailboxPoller(void *,wait_result_t);
-static IOReturn runCore(AGXDeviceUserClient *,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait);
+static IOReturn runCore(AGXDeviceUserClient *,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait,bool fromMailbox=false);
 /* Every call into a connection, for the boot export (kernel.gpucalls.bin): when it came in (mach units), microseconds in the driver and
  * of those waiting for the device lock, the ABI method, how long it held the lock (16 us units), the caller's pid, the status, and for an
  * allocation its KiB. The newest 262144; the board's export code allocates the ring once the home screen draws, and no call is recorded
@@ -501,7 +502,7 @@ class AGXDeviceUserClient : public IOUserClient {
 public:
     void setHandoffOnly() {handoffOnly_=true;proc_selfname(name_,sizeof name_);isCompositor_=!strncmp(name_,UKE_RENDER_SERVER_NAME,sizeof name_);}
     bool mount(bool kernel);
-    friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *);
+    friend IOReturn runCore(AGXDeviceUserClient *,uint32_t,const void *,size_t,void *,size_t,uint64_t *,bool);
     friend void nativeAdrenoMailboxPoller(void *,wait_result_t);
     IOReturn clientClose() APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
@@ -518,10 +519,24 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
     const AGXDeviceUserClient *lastOwner=nullptr;
     for(;;) {
         const uint32_t maxMs=__atomic_load_n(&gMailboxBackoffMaxMs,__ATOMIC_ACQUIRE);
-        if(__atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE)) {
+        const auto preWait=native_adreno_suspend_gate::mailboxPreTickWait(
+            __atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE)!=0u,
+            __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)!=0u,
+            __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE)!=0u);
+        if(preWait!=native_adreno_suspend_gate::MailboxWait::None) {
             IOLockLock(g.lock);
-            while(__atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE))
-                IOLockSleep(g.lock,&gMailboxWait,THREAD_UNINT);
+            for(;;) {
+                const auto curWait=native_adreno_suspend_gate::mailboxPreTickWait(
+                    __atomic_load_n(&gMailboxPaused,__ATOMIC_ACQUIRE)!=0u,
+                    __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)!=0u,
+                    __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE)!=0u);
+                if(curWait==native_adreno_suspend_gate::MailboxWait::WaitMailbox)
+                    IOLockSleep(g.lock,&gMailboxWait,THREAD_UNINT);
+                else if(curWait==native_adreno_suspend_gate::MailboxWait::WaitSuspend)
+                    IOLockSleep(g.lock,const_cast<uint32_t *>(&gSuspendPaused),THREAD_UNINT);
+                else
+                    break;
+            }
             IOLockUnlock(g.lock);
             backoff.reset();
             continue;
@@ -605,7 +620,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         if(in_size<=0x700 && out_size<=0x700) {
             uint8_t input[0x700];
             memcpy(input,const_cast<uint32_t *>(words)+0x10,in_size);
-            status=runCore(owner,method,input,in_size,output,out_size,nullptr);
+            status=runCore(owner,method,input,in_size,output,out_size,nullptr,true);
         }
         /* Publish the reply only if this connection still owns the mailbox (a restarted WindowServer resets words). */
         IOLockLock(g.lock);
@@ -774,7 +789,8 @@ IOReturn AGXDeviceUserClient::clientClose()
     if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
         uint64_t dl=0;
         clock_interval_to_deadline(2000,kMillisecondScale,&dl);
-        while(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+        while(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE) &&
+              !__atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE)) {
             if(IOLockSleepDeadline(g.lock,const_cast<uint32_t *>(&gSuspendPaused),dl,THREAD_UNINT)==THREAD_TIMED_OUT)
                 break;
         }
@@ -1017,6 +1033,40 @@ static inline bool isSuspendBlocked()
     return __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE) ||
            __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE);
 }
+static inline native_adreno_suspend_gate::Action suspendGateAction(bool allowWait)
+{
+    return native_adreno_suspend_gate::decide(
+        __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)!=0u,
+        __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE)!=0u,
+        allowWait);
+}
+/* Called with g.lock held. Returns true iff the caller may proceed (neither paused nor failed). */
+static bool waitSuspendGateLocked(bool allowWait)
+{
+    auto action=suspendGateAction(allowWait);
+    if(action==native_adreno_suspend_gate::Action::Wait) {
+        uint64_t dl=0;
+        clock_interval_to_deadline(native_adreno_suspend_gate::kResumeWaitBudgetMs,kMillisecondScale,&dl);
+        do {
+            if(IOLockSleepDeadline(g.lock,const_cast<uint32_t *>(&gSuspendPaused),dl,THREAD_UNINT)==THREAD_TIMED_OUT)
+                break;
+            action=suspendGateAction(allowWait);
+        } while(action==native_adreno_suspend_gate::Action::Wait);
+        action=suspendGateAction(allowWait);
+    }
+    return action==native_adreno_suspend_gate::Action::Proceed;
+}
+/* Unlocked fast path for WaitFence entry. */
+static bool waitSuspendGate(bool allowWait)
+{
+    const auto action=suspendGateAction(allowWait);
+    if(action==native_adreno_suspend_gate::Action::Proceed)return true;
+    if(action==native_adreno_suspend_gate::Action::FailNotReady || !g.lock)return false;
+    IOLockLock(g.lock);
+    const bool ok=waitSuspendGateLocked(allowWait);
+    IOLockUnlock(g.lock);
+    return ok;
+}
 static inline bool isSuspendBlockedMethod(uint32_t method)
 {
     return isSubmitMethod(method) ||
@@ -1025,8 +1075,9 @@ static inline bool isSuspendBlockedMethod(uint32_t method)
            method==NativeAdrenoMethodCloseQueue ||
            method==NativeAdrenoMethodWaitFence;
 }
-static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
+static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait,bool fromMailbox)
 {
+    const bool allowSuspendWait=!fromMailbox;
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
         const NativeAdrenoAbiMetadata *meta=static_cast<const NativeAdrenoAbiMetadata *>(input);
         const bool isUbwcMeta=meta->bytes>=4 &&
@@ -1046,7 +1097,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.inflight=method+1;
     native_adreno_metal_diag.inflight_since_calls=__atomic_load_n(&native_adreno_metal_diag.calls,__ATOMIC_RELAXED);
     IOReturn status;
-    if(method==NativeAdrenoMethodWaitFence && isSuspendBlocked())
+    if(method==NativeAdrenoMethodWaitFence && !waitSuspendGate(allowSuspendWait))
         return kIOReturnNotReady;
     if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
         /* int-147: a fence wait pauses outside the lock. int-146 slept inside the lock (up to the caller's 1 ms slice per call), so every
@@ -1071,7 +1122,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(waited>=timeout_us || !fencePending(poll.fence) || (waited>=lastStallPollUs+50000ull)) {
                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
                 lockTimed(lockWait);
-                if(isSuspendBlocked()) {
+                if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
                     status=kIOReturnNotReady;
                     unlockTimed(lockWait);
                     break;
@@ -1086,7 +1137,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                         uint64_t dl=0;
                         clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                         (void)waitRetireIdleLockedDeadline(dl);
-                        if(isSuspendBlocked()) {
+                        if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
                             status=kIOReturnNotReady;
                             unlockTimed(lockWait);
                             break;
@@ -1110,7 +1161,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(idleStatus) {
                 if(!polled) {
                     lockTimed(lockWait);
-                    if(isSuspendBlocked()) {
+                    if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
                         status=kIOReturnNotReady;
                         unlockTimed(lockWait);
                         break;
@@ -1125,7 +1176,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                             uint64_t dl=0;
                             clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                             (void)waitRetireIdleLockedDeadline(dl);
-                            if(isSuspendBlocked()) {
+                            if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
                                 status=kIOReturnNotReady;
                                 unlockTimed(lockWait);
                                 break;
@@ -1185,16 +1236,16 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         lockTimed(lockWait);
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
-        if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
-        if(isSuspendBlockedMethod(method) && isSuspendBlocked()) {
+        if(isSuspendBlockedMethod(method) && isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
             status=kIOReturnNotReady;
         } else {
-        if(connection->live_ && freeing) {
-            connection->core_->collectFreedPages(&freed);
-            connection->core_->collectFreedImportedPages(&freedImp);
-        }
-        if(segMeasure && g.submit)g.submit->setTimingEnabled(true,mach_absolute_time);
-        status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+            if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
+            if(connection->live_ && freeing) {
+                connection->core_->collectFreedPages(&freed);
+                connection->core_->collectFreedImportedPages(&freedImp);
+            }
+            if(segMeasure && g.submit)g.submit->setTimingEnabled(true,mach_absolute_time);
+            status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
         }
         NativeAdrenoSubmitSegs submitSeg{};
         if(segMeasure && g.submit) {
@@ -1211,20 +1262,29 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 uint64_t dl=0;
                 clock_interval_to_deadline(wf_us>UINT32_MAX?UINT32_MAX:uint32_t(wf_us),NSEC_PER_USEC,&dl);
                 (void)waitRetireIdleLockedDeadline(dl);
-                if(!connection->live_ || isSuspendBlocked())status=kIOReturnNotReady;
+                if(!connection->live_ || (isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) || !connection->live_)status=kIOReturnNotReady;
                 else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
                 else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
             }
         } else {
             const bool retry_retire_busy=(freeing || isSubmitMethod(method) || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_ && !isSuspendBlocked();++tries) {
+            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
+                if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
+                    status=kIOReturnNotReady;
+                    break;
+                }
+                if(!connection->live_) {status=kIOReturnNotReady;break;}
                 if(freeing) {
                     connection->core_->collectFreedPages(nullptr);
                     connection->core_->collectFreedImportedPages(nullptr);
                 }
                 waitRetireIdleLocked();
-                if(connection->live_ && !isSuspendBlocked()) {
+                if(isSuspendBlocked() && !waitSuspendGateLocked(allowSuspendWait)) {
+                    status=kIOReturnNotReady;
+                    break;
+                }
+                if(connection->live_) {
                     if(freeing) {
                         connection->core_->collectFreedPages(&freed);
                         connection->core_->collectFreedImportedPages(&freedImp);
@@ -1621,7 +1681,7 @@ IOReturn AGXDeviceUserClient::runTimed(uint32_t method,const void *input,size_t 
         if(!status)memcpy(output,&reply,sizeof(reply));
         return status;
     }
-    return runCore(this,method,input,input_size,output,output_size,lockWait);
+    return runCore(this,method,input,input_size,output,output_size,lockWait,false);
 }
 IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArguments *arguments)
 {
@@ -2147,6 +2207,7 @@ extern "C" void native_adreno_suspend_set_failed(bool failed)
 {
     if(g.lock)IOLockLock(g.lock);
     __atomic_store_n(&gSuspendFailed,failed?1u:0u,__ATOMIC_RELEASE);
+    if(failed && g.lock)IOLockWakeup(g.lock,const_cast<uint32_t *>(&gSuspendPaused),false);
     if(g.lock)IOLockUnlock(g.lock);
 }
 extern "C" uint32_t native_adreno_suspend_pending_count(void)
