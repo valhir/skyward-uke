@@ -85,11 +85,11 @@ static void protection() {
     p.update(530, cool, 0, 0);
     assert(!p.fast);
     p.update(545, cool, 0, 1);
-    assert(p.fast);
+    assert(!p.fast && p.bandFast && p.intervalMs(false) == 100u && p.intervalMs(true) == 100u);
     p.update(560, cool, 1, 0);
-    assert(p.fast);
+    assert(p.fast && !p.bandFast && p.intervalMs(false) == 15u && p.intervalMs(true) == 15u);
     p.update(575, cool, 0, 0);
-    assert(!p.fast);
+    assert(!p.fast && !p.bandFast && p.intervalMs(false) == 500u && p.intervalMs(true) == 1000u);
     p.update(590, sample(1000), 0, 0);
     assert(p.fast);
     ThermalGuardState guard{};

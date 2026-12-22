@@ -3413,6 +3413,43 @@ int main()
     applyPanelWakeResult(false, false, needsWake, backlightOnly);
     CHECK(!needsWake && backlightOnly);
   }
+  // W35-A: ubwcCompanionFailClosed rejects query failures once UBWC scanout was ever enabled.
+  {
+    CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::NotApplicable, false));
+    CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::NotApplicable, true));
+    CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::ConfirmedLinear, false));
+    CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::ConfirmedLinear, true));
+    CHECK(ubwcCompanionFailClosed(UbwcQueryOutcome::ConfirmedUbwc, false));
+    CHECK(ubwcCompanionFailClosed(UbwcQueryOutcome::ConfirmedUbwc, true));
+    CHECK(!ubwcCompanionFailClosed(UbwcQueryOutcome::QueryFailed, false));
+    CHECK(ubwcCompanionFailClosed(UbwcQueryOutcome::QueryFailed, true));
+    CHECK(!cpuComposeBaseSafe(true, false, false,
+                              cpuReadableBaseLayout(kFormatBGRA, 1,
+                                                    ubwcCompanionFailClosed(UbwcQueryOutcome::QueryFailed, true))));
+  }
+  // W35-A: shouldFinishPanelWake + PanelPower::requeueWake keep backlight OFF until confirmed awake.
+  {
+    CHECK(shouldFinishPanelWake(false, false, true));
+    CHECK(!shouldFinishPanelWake(true, false, true));
+    CHECK(!shouldFinishPanelWake(true, true, true));
+    CHECK(!shouldFinishPanelWake(true, false, false));
+    CHECK(shouldFinishPanelWake(true, true, false));
+    PanelPower pp;
+    bool on = false;
+    CHECK(pp.request(false));
+    CHECK(pp.begin(on) && !on);
+    pp.finish(false);
+    CHECK(pp.request(true));
+    CHECK(pp.begin(on) && on);
+    CHECK(!pp.canPresent() && !pp.wakeComplete);
+    // Simulate failed/busy wake: do NOT call finish(true), requeue retry.
+    CHECK(pp.requeueWake());
+    CHECK(!pp.canPresent() && !pp.wakeComplete && pp.pending);
+    CHECK(pp.begin(on) && on);
+    pp.finish(true);
+    CHECK(pp.canPresent() && pp.wakeComplete);
+    CHECK(!pp.requeueWake());
+  }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

@@ -1068,6 +1068,23 @@ inline bool shouldQueryGpuUbwcCompanion(bool hasSurface, bool hasSymbol, int32_t
   return hasSurface && hasSymbol;
 }
 
+// Fail-closed outcome for MuyuGpu "muyu-gpu-ubwc" companion query.
+// Once UBWC scanout has ever been enabled during the boot, ANY query failure
+// (GPU service missing, anchor PA unavailable, or non-kIOReturnSuccess e.g. 0xe00002d8)
+// MUST be treated as potentially UBWC-compressed so CPU composition never reads raw UBWC4 memory.
+enum class UbwcQueryOutcome : uint8_t {
+  NotApplicable = 0,
+  ConfirmedLinear = 1,
+  ConfirmedUbwc = 2,
+  QueryFailed = 3,
+};
+inline bool ubwcCompanionFailClosed(UbwcQueryOutcome outcome, bool ubwcEverEnabled)
+{
+  if (outcome == UbwcQueryOutcome::ConfirmedUbwc) return true;
+  if (outcome == UbwcQueryOutcome::QueryFailed && ubwcEverEnabled) return true;
+  return false;
+}
+
 // CPU composition may read only a known linear layout. An UBWC IOSurface or its companion-backed alias
 // contains compressed blocks and metadata, even when the exposed pixel format says BGRA.
 inline bool cpuReadableBaseLayout(uint32_t format, uint32_t planes, bool ubwcCompanion)

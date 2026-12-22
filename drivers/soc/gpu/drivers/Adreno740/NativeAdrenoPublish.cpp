@@ -397,6 +397,31 @@ static void refreshStatusPageLocked(void)
     __atomic_store_n(&sp->recovery_epoch,native_adreno_recovery[1],__ATOMIC_RELAXED);
     __atomic_store_n(&sp->seq,seq+2u,__ATOMIC_RELEASE);
 }
+static void fencePageAfterRecoveryLocked(bool ok)
+{
+    NativeAdrenoAbiFencePage *const fp=__atomic_load_n(&gFencePageWords,__ATOMIC_ACQUIRE);
+    if(fp) {
+        if(!ok || !g.submit || g.submit->poisoned()) {
+            __atomic_store_n(&fp->flags,NativeAdrenoFenceFlagLost,__ATOMIC_RELEASE);
+            __atomic_add_fetch(&fp->epoch,1u,__ATOMIC_RELEASE);
+        } else {
+            uint32_t sub=0,ret=0;
+            if(g.submit->fenceProgressLockless(&sub,&ret) && ret)
+                __atomic_store_n(&fp->retired,ret,__ATOMIC_RELEASE);
+            __atomic_add_fetch(&fp->epoch,1u,__ATOMIC_RELEASE);
+            __atomic_store_n(&fp->flags,0u,__ATOMIC_RELEASE);
+        }
+    }
+    if(g.lock)IOLockWakeup(g.lock,&g.displayHoldWait,false);
+}
+extern "C" void native_adreno_fence_page_after_recovery(bool ok)
+{
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit)return;
+    if(g.lock)IOLockLock(g.lock);
+    fencePageAfterRecoveryLocked(ok);
+    refreshStatusPageLocked();
+    if(g.lock)IOLockUnlock(g.lock);
+}
 extern "C" void native_adreno_fence_page_refresh(void)
 {
     NativeAdrenoAbiFencePage *const fp=__atomic_load_n(&gFencePageWords,__ATOMIC_ACQUIRE);
@@ -449,19 +474,7 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 }
                 NativeAdrenoRecovery result{};
                 const IOReturn status=g.submit->recover(g.restart,g.restart_cookie,&g.clock,&result);
-                if(fp) {
-                    if(status || g.submit->poisoned()) {
-                        __atomic_store_n(&fp->flags,NativeAdrenoFenceFlagLost,__ATOMIC_RELEASE);
-                        __atomic_add_fetch(&fp->epoch,1u,__ATOMIC_RELEASE);
-                    } else {
-                        uint32_t sub=0,ret=0;
-                        if(g.submit->fenceProgressLockless(&sub,&ret) && ret)
-                            __atomic_store_n(&fp->retired,ret,__ATOMIC_RELEASE);
-                        __atomic_add_fetch(&fp->epoch,1u,__ATOMIC_RELEASE);
-                        __atomic_store_n(&fp->flags,0u,__ATOMIC_RELEASE);
-                    }
-                }
-                if(status || g.submit->poisoned())IOLockWakeup(g.lock,&g.displayHoldWait,false);
+                fencePageAfterRecoveryLocked(status==kIOReturnSuccess && !g.submit->poisoned());
                 native_adreno_recovery[3]=result.fence;native_adreno_recovery[4]=uint32_t(status?status:result.status);
                 native_adreno_recovery[5]=native_adreno_recovery[5]+result.replayed;
                 if(result.guilty)native_adreno_recovery[6]=native_adreno_recovery[6]+1;
@@ -2328,6 +2341,25 @@ extern "C" uint32_t native_adreno_suspend_pending_count(void)
     IOLockUnlock(g.lock);
     return pending;
 }
+extern "C" void native_adreno_suspend_set_hangcheck_paused(bool paused)
+{
+    __atomic_store_n(&gHangcheckPaused,paused?1u:0u,__ATOMIC_RELEASE);
+}
+extern "C" bool native_adreno_suspend_wait_hangcheck_idle(uint32_t timeoutUs)
+{
+    const uint64_t start=g.clock.now_us?g.clock.now_us(g.clock.cookie):0ull;
+    const uint32_t maxPolls=(timeoutUs/100u)+1u;
+    uint32_t polls=0u;
+    while(__atomic_load_n(&gHangcheckInTick,__ATOMIC_ACQUIRE)!=0u) {
+        if(g.clock.now_us) {
+            if((g.clock.now_us(g.clock.cookie)-start)>=timeoutUs)return false;
+        } else if(++polls>=maxPolls) {
+            return false;
+        }
+        IODelay(100);
+    }
+    return true;
+}
 extern "C" void native_adreno_suspend_set_timers_paused(bool paused)
 {
     __atomic_store_n(&gHangcheckPaused,paused?1u:0u,__ATOMIC_RELEASE);
@@ -2579,7 +2611,14 @@ static void nativeAdrenoRetireWorker(void *,wait_result_t)
                     it.status=it.memory->acquireDeviceWrites(it.offset,it.bytes,NativeAdrenoPhaseComplete);
                 }
                 IOLockLock(g.lock);
-                (void)g.submit->finishRetireCompleted(batch);
+                const IOReturn finSt=g.submit->finishRetireCompleted(batch);
+                if(finSt!=kIOReturnSuccess) {
+                    static uint32_t finErrLogged=0;
+                    if(finErrLogged<16u || (finErrLogged&63u)==0u)
+                        IOLog("NativeAdreno: finishRetireCompleted err=%#x poisoned=%u reason=%u\n",
+                              unsigned(finSt),g.submit->poisoned()?1u:0u,g.submit->poisonReason());
+                    ++finErrLogged;
+                }
                 refreshStatusPageLocked();
                 g.retire_in_flight=false;
                 IOLockWakeup(g.lock,&g.retire_in_flight,false);

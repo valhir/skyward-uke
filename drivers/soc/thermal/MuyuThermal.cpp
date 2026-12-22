@@ -720,6 +720,7 @@ static void resetSchedStateForEnable(bool probePending)
     memset(tracker.cores, 0, sizeof(tracker.cores));
     __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+    __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
     tracker.resetDeadlineActive();
     tracker.base = mach_absolute_time();
     for (unsigned d = 0; d < SchedState::kMaxDomains; ++d) {
@@ -1131,9 +1132,9 @@ static void governorThread(void *context, wait_result_t)
     const uint64_t startMs = uptimeMs();
     uint64_t lastLoopMs = startMs;
     uint64_t lastPeriodicLogMs = 0;
-    uint64_t touchActiveUntilMs = startMs + muyu_thermal::kBootWarmupMs;
+    uint64_t touchActiveUntilMs = 0;
     uint64_t sustainedDragUntilMs = 0;
-    uint64_t wsBusyUntilMs = startMs + muyu_thermal::kBootWarmupMs;
+    uint64_t wsBusyUntilMs = 0;
     uint64_t touchWindowStartMs = 0;
     uint32_t touchBurstCount = 0;
     bool did6s = false, did30s = false;
@@ -1312,6 +1313,7 @@ static void governorThread(void *context, wait_result_t)
             if (dark) {
                 __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
                 frameRoleTracker.resetLeases();
                 tracker.resetDeadlineActive();
             }
@@ -1513,7 +1515,8 @@ static void governorThread(void *context, wait_result_t)
         const bool bootWarmup = muyu_thermal::isBootWarmup(dark, elapsedMs);
         const bool touchActive = !dark && (bootWarmup || nowMs < touchActiveUntilMs);
         const bool sustainedDrag = !dark && nowMs < sustainedDragUntilMs;
-        const bool compositorBusy = !dark && (bootWarmup || nowMs < wsBusyUntilMs);
+        const bool realCompositorBusy = !dark && (nowMs < wsBusyUntilMs);
+        const bool compositorBusy = !dark && (bootWarmup || realCompositorBusy);
         const bool smp = pendingSmp && !first && (elapsedMs >= 500 || __atomic_load_n(&armcpu_smp_running, __ATOMIC_ACQUIRE));
         const bool at6 = !did6s && elapsedMs >= 6000 && !protection.fast;
         const bool at30 = !did30s && elapsedMs >= 30000 && !protection.fast;
@@ -1541,11 +1544,17 @@ static void governorThread(void *context, wait_result_t)
             desired = ceilingTargets;
             const bool critical = protection.missingHot || status.stage >= 3u;
             const uint64_t nowAbs = mach_absolute_time();
-            if (!critical && !dark && compositorBusy) {
+            if (!critical && !dark) {
                 uint64_t holdAbs = 0;
                 nanoseconds_to_absolutetime(200ULL * NSEC_PER_MSEC, &holdAbs);
-                tracker.noteCompositorActive(nowAbs, holdAbs);
-            } else if (critical || dark) {
+                if (bootWarmup)
+                    tracker.noteBootWarmup(nowAbs, holdAbs);
+                else
+                    __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
+                if (realCompositorBusy)
+                    tracker.noteCompositorActive(nowAbs, holdAbs);
+            } else {
+                __atomic_store_n(&tracker.bootWarmupUntilAbs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
             }
             // Drop Prime-X4 (dom2) before P-A720 (dom1) when parking or clamping so APC1 SRB=1
@@ -1699,6 +1708,7 @@ static void governorThread(void *context, wait_result_t)
         first = false;
         const bool interactive = touchActive || sustainedDrag || compositorBusy;
         uint64_t deadline = nowMs + (dark ? 1000 : interactive ? 50 : 250);
+        // nextSample uses Protection::intervalMs(): 15 ms emergency, 100 ms Band >= 1, 500 ms active, 1000 ms dark.
         if (thermalEnabled && deadline > nextSample) deadline = nextSample;
         // Only attribute runtime to a core when both endpoints agree. Never bind or wake remote CPUs.
         const uint64_t end = thread_get_runtime_self();

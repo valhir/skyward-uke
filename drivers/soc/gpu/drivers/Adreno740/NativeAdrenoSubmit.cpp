@@ -101,8 +101,10 @@ extern "C" {volatile uint64_t (*native_adreno_tl)[8]=nullptr;volatile uint32_t n
  * events 1 and 3, [5] client queue, [6] the job's first buffer handle | its buffer count << 48, [7] the sequence number. */
 extern "C" {volatile uint64_t native_adreno_stall_log[32][8];volatile uint32_t native_adreno_stall_log_count;}
 extern "C" volatile uint32_t native_gpu_dcvs[18] __attribute__((weak_import));
-IOReturn NativeAdrenoSubmit::poison()
+IOReturn NativeAdrenoSubmit::poison(uint32_t reason)
 {
+    if(!poisoned_ || poison_reason_==PoisonNone)
+        poison_reason_=reason?reason:PoisonUnknown;
     poisoned_=true;
     recovering_=false;
     publishLocklessState();
@@ -1321,7 +1323,7 @@ IOReturn NativeAdrenoSubmit::beginRetireCompleted(RetireBatch *batch)
             ++batch->inline_retired;
         } else {
             abortRetireBatch(*batch);
-            return poison();
+            return poison(PoisonAcquireCollect);
         }
     }
     if(visited_blocked && batch->job_count>0)batch->more=true;
@@ -1331,11 +1333,24 @@ IOReturn NativeAdrenoSubmit::beginRetireCompleted(RetireBatch *batch)
 IOReturn NativeAdrenoSubmit::finishRetireCompleted(const RetireBatch &batch)
 {
     bool global_err=false;
+    NativeAdrenoVm *failed_client_vms[RetireBatchMaxAcquires]{};
+    size_t failed_client_vm_count=0;
+    auto isFailedClientVm=[&](const NativeAdrenoVm *v) {
+        for(size_t k=0;k<failed_client_vm_count;++k)if(failed_client_vms[k]==v)return true;
+        return false;
+    };
     /* Always unpin every mapping first, even if an error or poison occurred while unlocked. */
     for(size_t i=0;i<batch.acquire_count;++i) {
         const auto &it=batch.acquires[i];
         if(it.vm && it.vm->finishAcquireItem(it.vm_handle,it.gpu_write_dec,it.status)!=kIOReturnSuccess) {
-            if(it.vm==vm_ || !it.vm->poisoned())global_err=true;
+            if(it.vm==vm_) {
+                global_err=true;
+            } else {
+                /* Isolate non-kernel client VM failure to that VM rather than global poison(). */
+                it.vm->noteHang(true);
+                if(!isFailedClientVm(it.vm) && failed_client_vm_count<RetireBatchMaxAcquires)
+                    failed_client_vms[failed_client_vm_count++]=it.vm;
+            }
         }
     }
     IOReturn result=kIOReturnSuccess;
@@ -1344,12 +1359,24 @@ IOReturn NativeAdrenoSubmit::finishRetireCompleted(const RetireBatch &batch)
         if(!job)continue;
         job->retiring=false;
         if(!global_err && !poisoned_) {
-            const IOReturn st=release(*job,false);
-            if(st) {global_err=true;result=st;}
-            else ++stats_.completed;
+            const bool client_failed=job->vm && job->vm!=vm_ && isFailedClientVm(job->vm);
+            const IOReturn st=release(*job,!client_failed);
+            if(st) {
+                if(job->vm && job->vm!=vm_) {
+                    job->vm->noteHang(true);
+                    if(!result)result=st;
+                } else {
+                    global_err=true;
+                    result=st;
+                }
+            } else {
+                ++stats_.completed;
+                poison_recover_attempts_=0;
+                if(client_failed && !result)result=kIOReturnIOError;
+            }
         }
     }
-    if(global_err && !poisoned_)result=poison();
+    if(global_err && !poisoned_)result=poison(PoisonFinishRetire);
     else if(poisoned_ && !result)result=kIOReturnNotReady;
     if(!poisoned_)driveSwitch(nullptr);
     return result;
@@ -1374,7 +1401,16 @@ bool NativeAdrenoSubmit::madeProgress(NativeAdrenoRing *target)
 IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
 {
     if(!hung)return kIOReturnBadArgument;*hung=false;
-    if(!attached_ || poisoned_)return kIOReturnNotReady;
+    if(!attached_)return kIOReturnNotReady;
+    if(poisoned_) {
+        if(poison_recover_attempts_<kMaxPoisonRecoverAttempts) {
+            ++poison_recover_attempts_;
+            ++stats_.hangs;
+            *hung=true;
+            return kIOReturnSuccess;
+        }
+        return kIOReturnNotReady;
+    }
     /* The newest submission of either ring: each ring's fence numbers rise, so the later of the two is the device's newest. */
     const uint32_t last0=ring(0)->lastSubmitted(),last1=preemption()?ring(1)->lastSubmitted():0;
     const uint32_t last=(int32_t)(last1-last0)>0?last1:last0;
@@ -1407,13 +1443,13 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
         NativeAdrenoRing *const jr=ringOfFence(job.fence)?ringOfFence(job.fence):ring(0);
         uint32_t jdone=0;
         const NativeAdrenoRingFence jst=jr->observeFence(job.fence,nullptr,0,&jdone);
-        if(jst==NativeAdrenoRingFencePoisoned)return poison();
+        if(jst==NativeAdrenoRingFencePoisoned)return poison(PoisonRingFence);
         if(jst!=NativeAdrenoRingFenceComplete && (!haveUnretired || (int32_t)(job.fence-targetFence)<0)) {
             targetFence=job.fence;r=jr;haveUnretired=true;
         }
     }
     uint32_t fence=0;
-    if(r->observeFence(targetFence,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
+    if(r->observeFence(targetFence,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison(PoisonRingFence);
     if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
     if(fence && (int32_t)(fence-targetFence)>=0)return kIOReturnSuccess;
     if(madeProgress(r))return kIOReturnSuccess;
@@ -1466,7 +1502,14 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     } else {
         const IOReturn fr=ring(0)->fenceValue(&fence);
         native_adreno_recover_trace[2]=fence;native_adreno_recover_trace[3]=last;
-        if(fr || (fence && (int32_t)(fence-last)>0)) {native_adreno_recover_trace[0]=1;native_adreno_recover_trace[1]=uint32_t(fr);return poison();}
+        if(fr || (fence && (int32_t)(fence-last)>0)) {
+            if(!poisoned_) {
+                native_adreno_recover_trace[0]=1;native_adreno_recover_trace[1]=uint32_t(fr);
+                return poison(PoisonRecover);
+            }
+            fence=last_retired_fence_[0];
+            if(fence && (int32_t)(fence-last)>0)fence=last;
+        }
         /* What already completed retires as usual (wrap-safe 32-bit comparison). */
         for(auto &job:jobs_)if(job.active && fence && (int32_t)(fence-job.fence)>=0) {
             IOReturn status=release(job);if(status)return status;
@@ -1506,8 +1549,8 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     } recoveringGuard(this,last,fence);
     IOReturn status=restart(cookie,ring(0),hung);
     out->status=status;
-    if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
-    poisoned_=false;hang_fence_=hung;progress_retries_=0;
+    if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison(PoisonRecover);}
+    poisoned_=false;poison_reason_=PoisonNone;poison_recover_attempts_=0;hang_fence_=hung;progress_retries_=0;
     if(guilty) {status=release(*guilty);if(status)return status;}
     /* The GPU is idle after the restart's CP init: the CPU installs the kernel table, and each replayed job switches to its own. */
     if(table_mode_) {
@@ -1546,12 +1589,17 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
         auto replay=[&]() {return preemption()?ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,next,&value):
             ring(0)->submitFramed(run?job->words:&nop,run?job->word_count:1,&value);};
         status=replay();
-        if(status==kIOReturnNoResources && out->replayed && clock && clock->now_us) {
+        for(unsigned drainTry=0;
+            status==kIOReturnNoResources && out->replayed && drainTry<8u;
+            ++drainTry) {
             uint32_t observed=0;
-            if(ring(0)->observeFence(ring(0)->lastSubmitted(),clock,100000,&observed)==NativeAdrenoRingFenceComplete)
-                status=replay();
+            const uint32_t waitTarget=ring(0)->lastSubmitted();
+            const NativeAdrenoRingFence dr=ring(0)->observeFence(waitTarget,clock,250000,&observed);
+            if(dr!=NativeAdrenoRingFenceComplete && dr!=NativeAdrenoRingFenceTimeout)break;
+            status=replay();
+            if(dr==NativeAdrenoRingFenceTimeout && status==kIOReturnNoResources && (!clock || !clock->now_us))break;
         }
-        if(status || value!=next) {native_adreno_recover_trace[0]=6;native_adreno_recover_trace[1]=status?uint32_t(status):value;return poison();}
+        if(status || value!=next) {native_adreno_recover_trace[0]=6;native_adreno_recover_trace[1]=status?uint32_t(status):value;return poison(PoisonRecover);}
         if(job) {
             if(job->replays<255)++job->replays;
             job->replay_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
@@ -1600,6 +1648,8 @@ IOReturn NativeAdrenoSubmit::resetAfterColdRestart(uint32_t completed) {
         }
     }
     poisoned_=false;
+    poison_reason_=PoisonNone;
+    poison_recover_attempts_=0;
     hang_fence_=completed;
     progress_retries_=0;
     publishLocklessState();

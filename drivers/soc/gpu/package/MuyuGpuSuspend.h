@@ -270,6 +270,10 @@ struct Ops {
     void (*captureDiag)(void *ctx, HfiDiag *out) = nullptr;
     void (*setSuspendFailed)(void *ctx, bool failed) = nullptr;
     uint32_t (*pendingSubmits)(void *ctx) = nullptr;
+    // Optional pre-drain timer pause/resume (pauses DCVS, heartbeat, hangcheck and blocks
+    // IFPC collapse while keeping IRQ, mailbox, and retirement alive).
+    bool (*pauseTimersForDrain)(void *ctx, uint32_t timeoutUs) = nullptr;
+    void (*resumeTimersAfterDrain)(void *ctx) = nullptr;
 };
 
 // Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
@@ -432,11 +436,6 @@ public:
             stats_.last_err = static_cast<int32_t>(ErrorCode::NotReady);
             return ErrorCode::NotReady;
         }
-        if (ops.isPoisoned && ops.isPoisoned(ctx)) {
-            stats_.fail_stage = FailDrain;
-            return failKeepOn(ErrorCode::Poisoned);
-        }
-
         const uint64_t t0 = ops.nowUs ? ops.nowUs(ctx) : 0ull;
         setPhase(Phase::Suspending);
 
@@ -469,8 +468,33 @@ public:
             }
         } pauseGuard(this, &ops, ctx);
 
-        // 1. Block new submissions and drain in-flight submits/fences (bounded).
+        if (ops.isPoisoned && ops.isPoisoned(ctx)) {
+            pauseGuard.arm();
+            stats_.fail_stage = FailDrain;
+            captureDiagIntoStats(ops, ctx);
+            if (ops.coldRestart) {
+                if (!recoverFromPoisoned(ops, ctx, /*timersStopped=*/false)) {
+                    stats_.fail_stage = FailColdRestart;
+                    if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                    pauseGuard.releaseNow();
+                    return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                }
+            }
+            pauseGuard.releaseNow();
+            return failKeepOn(ErrorCode::Poisoned, t0, ops, ctx);
+        }
+
+        // 1. Block new submissions, pause DCVS/heartbeat/hangcheck (keeping IRQ & retirement alive),
+        //    block IFPC collapse, then drain in-flight submits/fences (bounded).
         pauseGuard.arm();
+        if (ops.pauseTimersForDrain) {
+            if (!ops.pauseTimersForDrain(ctx, cfg_.timerWaitTimeoutUs)) {
+                stats_.fail_stage = FailTimers;
+                if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
+                pauseGuard.releaseNow();
+                return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
+            }
+        }
         if (ops.drainSubmits) {
             const int drc = ops.drainSubmits(ctx, cfg_.drainTimeoutUs);
             if (drc != 0) {
@@ -479,15 +503,29 @@ public:
                 stats_.busy_reason = (drc == -1) ? BusyNone : BusyDrainPending;
                 stats_.busy_detail = ops.pendingSubmits ? ops.pendingSubmits(ctx) : 0u;
                 captureDiagIntoStats(ops, ctx);
+                if (drc == -1 && ops.coldRestart) {
+                    // Do NOT leave poisoned_=true and return Phase::Active via bare failKeepOn;
+                    // run full stopTimers -> disable IRQ -> mask -> coldRestart -> restore.
+                    if (!recoverFromPoisoned(ops, ctx, /*timersStopped=*/false)) {
+                        stats_.fail_stage = FailColdRestart;
+                        if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                        pauseGuard.releaseNow();
+                        return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                    }
+                    pauseGuard.releaseNow();
+                    return failKeepOn(ErrorCode::Poisoned, t0, ops, ctx);
+                }
+                if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
                 pauseGuard.releaseNow();
                 return failKeepOn(drc == -1 ? ErrorCode::Poisoned : ErrorCode::DrainTimeout, t0, ops, ctx);
             }
         }
 
-        // 2. Stop DCVS / mailbox / hangcheck timers and wait for active ticks.
+        // 2. Stop remaining timers (mailbox / IRQ-deferred) and wait for active ticks.
         if (ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
             stats_.fail_stage = FailTimers;
             if (ops.startTimers) ops.startTimers(ctx);
+            else if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
             pauseGuard.releaseNow();
             return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
         }
@@ -851,6 +889,76 @@ private:
         stats_.gx_status = d.gx_status;
         stats_.ahb_fence = d.ahb_fence;
         stats_.oob_ifpc = d.oob_ifpc;
+    }
+
+    // Full recovery path when suspend() encounters Poisoned before or during drain:
+    // stopTimers -> mask RBBM -> disable IRQ -> mask GMU/AO/CX_MISC -> coldRestart -> restore.
+    bool recoverFromPoisoned(const Ops &ops, void *ctx, bool timersStopped) {
+        if (!timersStopped && ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
+            return false;
+        }
+        savedRbbmMask_ = kGpuRbbmInt0MaskDefault;
+        if (ops.readReg && ops.writeReg) {
+            const bool heldGx = ops.acquireGx ? ops.acquireGx(ctx) : true;
+            if (heldGx && (!ops.isGxOn || ops.isGxOn(ctx))) {
+                uint32_t curRbbm = 0;
+                if (ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &curRbbm) == 0 && curRbbm != 0u)
+                    savedRbbmMask_ = curRbbm;
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, 0u);
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmIntClearCmd * 4u, 0xffffffffu);
+                (void)ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &curRbbm);
+                if (ops.barrier) ops.barrier(ctx);
+            }
+            if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
+        }
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, false);
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostMask), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqMask), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegGmu2HostClr), 0xffffffffu);
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegAoIrqClr), 0xffffffffu);
+        }
+        if (cfg_.cxMiscIntMaskEnabled && ops.readReg && ops.writeReg) {
+            uint32_t origMask = 0u;
+            if (ops.readReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, &origMask) == 0) {
+                savedCxMiscMask_ = origMask;
+                stats_.cx_mask_saved = origMask;
+            }
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, 0u);
+            (void)ops.writeReg(ctx, WinCxMisc, kCxMiscIntClearCmdByte, 0xffffffffu);
+            uint32_t flush = 0u;
+            (void)ops.readReg(ctx, WinCxMisc, kCxMiscInt0MaskByte, &flush);
+        }
+        if (ops.barrier) ops.barrier(ctx);
+
+        ++stats_.cold_restarts;
+        if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
+            return false;
+        }
+        restoreCxMiscAndGmuIrqs(ops, ctx);
+        if (ops.restoreOobVotes) ops.restoreOobVotes(ctx);
+        if (ops.writeReg) {
+            (void)ops.writeReg(ctx, WinGmu, gmuRegByte(kGmuRegPowerCounterEnable), 1u);
+            const bool heldGx = ops.acquireGx ? ops.acquireGx(ctx) : true;
+            const bool gxReady = heldGx && (!ops.isGxOn || ops.isGxOn(ctx));
+            if (gxReady) {
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmIntClearCmd * 4u, 0xffffffffu);
+                (void)ops.writeReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u,
+                                   savedRbbmMask_ ? savedRbbmMask_ : kGpuRbbmInt0MaskDefault);
+                if (ops.readReg) {
+                    uint32_t flush = 0u;
+                    (void)ops.readReg(ctx, WinGpu, kGpuRegRbbmInt0Mask * 4u, &flush);
+                }
+            }
+            if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
+            if (!gxReady) return false;
+            if (ops.barrier) ops.barrier(ctx);
+        }
+        if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
+        if (ops.startTimers) ops.startTimers(ctx);
+        else if (ops.resumeTimersAfterDrain) ops.resumeTimersAfterDrain(ctx);
+        if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, false);
+        return true;
     }
 
     // Returns true iff hardware was cleanly returned to Active-safe state so timers and

@@ -703,7 +703,7 @@ private:
     uint32_t fAuditShown, fAuditWanted, fAuditBad, fAuditCount;
     void publishDisplayPower(bool on);
     void backlightCallout(bool on);
-    void setPanelPower(bool on, uintptr_t system, uintptr_t api);
+    bool setPanelPower(bool on, uintptr_t system, uintptr_t api);
     void swapBrightness(const uint8_t *rec);   // 2026-11-21: lockless capture of the swap's nits (27.3 verified 0x3b4/0x3be)
     void drainSwapBrightness();                // work-loop drain to PianoBacklight (no IORegistry/callout on swap_submit)
     int32_t fPendingSwapNits = 0;
@@ -1003,6 +1003,10 @@ static void registerEarlyDoneSysctls()
 
 namespace {
 int32_t gOpd2404DpuUbwcScanout = 0;
+uint32_t gUbwcScanoutEverEnabled = 0;
+uint32_t gUbwcQueryFailClosed = 0;
+uint64_t gPanelWakeRetryDueAbs = 0;  // internal panel only, guarded by fCopyLock
+uint32_t gPanelWakeRetries = 0;      // internal panel only, guarded by fCopyLock
 struct sysctl_oid gOidUbwcScanout;
 bool gOidUbwcScanoutRegistered = false;
 
@@ -1014,6 +1018,8 @@ int sysctlUbwcScanout(struct sysctl_oid *oidp, void *, int, struct sysctl_req *r
         return err;
     if (v < 0 || v > 2)
         return EINVAL;
+    if (v > 0)
+        __atomic_store_n(&gUbwcScanoutEverEnabled, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gOpd2404DpuUbwcScanout, int32_t(v), __ATOMIC_RELEASE);
     IOLog("NativeGopDisplay: machdep.opd2404_dpu_ubwc_scanout=%d\n", v);
     return 0;
@@ -1477,8 +1483,11 @@ bool NativeGopDisplay::start(IOService *provider)
         PE_parse_boot_argn("piano-dpu-ubwc", &ubwc, sizeof(ubwc));
         PE_parse_boot_argn("native-gop-display-flip-ubwc", &ubwc, sizeof(ubwc));
         fFlipUbwc = fFlipMode && (ubwc != 0);
-        if (!fExternal)
+        if (!fExternal) {
+            if (ubwc != 0)
+                __atomic_store_n(&gUbwcScanoutEverEnabled, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&gOpd2404DpuUbwcScanout, int32_t(ubwc <= 2u ? ubwc : 2u), __ATOMIC_RELEASE);
+        }
         unsigned ubwcAdv = 0;
         PE_parse_boot_argn("piano-dpu-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
         PE_parse_boot_argn("native-gop-display-flip-ubwc-adv", &ubwcAdv, sizeof(ubwcAdv));
@@ -3008,21 +3017,27 @@ void NativeGopDisplay::backlightCallout(bool on)
 
 // The copy worker drains the in-flight job before it gets here. On wake the
 // work loop publishes display power and allows the backlight to light again.
-void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
+// Returns true only when the panel is confirmed awake (for on==true) or after sleep handling.
+bool NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
 {
     void *const enable = reinterpret_cast<void *>(uintptr_t(on));
     if (on) {
         if (fPanelNeedsWake) {
-            fPanelNeedsWake = false;
             IOService *dpu = dpuService(true);
             const IOReturn result = dpu ? dpu->callPlatformFunction("PianoDpuPanel", false, enable, nullptr, nullptr, nullptr)
                                         : kIOReturnNotReady;
-            gopcompose::applyPanelWakeResult(result == kIOReturnSuccess, result == kIOReturnBusy,
-                                             fPanelNeedsWake, fPanelBacklightOnly);
-            if (result == kIOReturnBusy)
-                GOPLOG("panel wake deferred (busy %#x), keeping wake pending for retry\n", result);
-            else if (result != kIOReturnSuccess)
-                GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", result);
+            if (result == kIOReturnSuccess) {
+                fPanelNeedsWake = false;
+            } else {
+                // Keep fPanelNeedsWake=true and do NOT allow backlightCallout(true) on
+                // lockBusyOnly (kIOReturnBusy) or failed cold wake (kIOReturnIOError / gAsleep=true).
+                fPanelNeedsWake = true;
+                if (result == kIOReturnBusy)
+                    GOPLOG("panel wake deferred (busy %#x), keeping backlight off for retry\n", result);
+                else
+                    GOPLOG("panel wake failed (%#x), keeping backlight off and wake pending for retry\n", result);
+                return false;
+            }
         } else if (fDpuNightShift) {
             // Backlight-only wake still needs the PCC replay.
             nightShiftCall("PianoDpuNightShiftModeSet");
@@ -3030,25 +3045,25 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
         if (fPanelTouch)
             fPanelTouch->callPlatformFunction(pianotouch::kFunctionPanel, false, enable, nullptr, nullptr, nullptr);
         OSSafeReleaseNULL(fPanelTouch);
-        return;
+        return true;
     }
 
     if (fPanelBacklightOnly)
-        return;   // the display gate has already queued the backlight blank
+        return true;   // the display gate has already queued the backlight blank
     IOService *dpu = dpuService(true);
     IOService *backlight = pianobacklight::service();
     if (!dpu || !backlight || !fBacklightCallout || backlight->callPlatformFunction(
             pianobacklight::kFunctionDisplay, false, nullptr, reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
             this) != kIOReturnSuccess) {
         GOPLOG("panel sleep refused: DPU service or confirmed backlight blank unavailable\n");
-        return;
+        return true;
     }
     if (fPanelWantsTouch) {
         if (!fPanelTouch) fPanelTouch = pianotouch::copyService();
         if (!fPanelTouch || fPanelTouch->callPlatformFunction(pianotouch::kFunctionPanel, false, nullptr, nullptr, nullptr,
                                                             nullptr) != kIOReturnSuccess) {
             GOPLOG("panel sleep refused: touch SPI did not park\n");
-            return;
+            return true;
         }
     }
     const IOReturn result = dpu->callPlatformFunction("PianoDpuPanel", false, nullptr, nullptr, nullptr, nullptr);
@@ -3058,6 +3073,7 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
     fPanelNeedsWake |= result == kIOReturnSuccess || result == kIOReturnIOError;
     if (result != kIOReturnSuccess && result != kIOReturnNotReady)
         GOPLOG("panel sleep refused by PianoDpu (%#x)\n", result);
+    return true;
 }
 
 // AppleParavirtDisplay::program_hardware_gated (its slot 473): show the swap, then complete it. Every layer the swap hands over goes into
@@ -3355,27 +3371,45 @@ void NativeGopDisplay::clearAnchorCache()
 
 bool NativeGopDisplay::hasGpuUbwcCompanion(IOSurface *surface)
 {
-    if (!gopcompose::shouldQueryGpuUbwcCompanion(surface != nullptr, fGpuUbwcSymbol != nullptr,
-                                                __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE)))
+    if (__atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE) > 0 || fFlipUbwc)
+        __atomic_store_n(&gUbwcScanoutEverEnabled, 1u, __ATOMIC_RELEASE);
+    const bool ubwcEver = __atomic_load_n(&gUbwcScanoutEverEnabled, __ATOMIC_ACQUIRE) != 0u;
+    if (!surface)
         return false;
     const uint32_t format = ioSurfacePixelFormat(surface);
     if (format != gopcompose::kFormatBGRALossless && format != gopcompose::kFormatBGRA)
         return false;
+    auto failClosed = [&](const char *why, IOReturn rc) -> bool {
+        if (!gopcompose::ubwcCompanionFailClosed(gopcompose::UbwcQueryOutcome::QueryFailed, ubwcEver))
+            return false;
+        const uint32_t count = ++gUbwcQueryFailClosed;
+        if (count <= 8u || (count % 100u) == 0u)
+            GOPLOG("UBWC companion query fail-closed (%s rc=%#x fmt=%#x count=%u); refusing CPU linear read\n",
+                   why, unsigned(rc), format, count);
+        return true;
+    };
+    if (!gopcompose::shouldQueryGpuUbwcCompanion(true, fGpuUbwcSymbol != nullptr,
+                                                __atomic_load_n(&gOpd2404DpuUbwcScanout, __ATOMIC_ACQUIRE)))
+        return failClosed("no-symbol", kIOReturnUnsupported);
     IOMemoryDescriptor *surfaceMem = ioSurfaceMemory(surface);
     if (!surfaceMem)
-        return false;
+        return failClosed("no-mem", kIOReturnNoMemory);
     IOService *gpu = ensureGpu(true);
     if (!gpu)
-        return false;
+        return failClosed("no-gpu", kIOReturnNotReady);
     const uint64_t anchorPa = lookupOrWireAnchorPa(surface, surfaceMem);
     if (!anchorPa)
-        return false;
+        return failClosed("no-anchor", kIOReturnNoResources);
     MuyuGpuUbwcQuery q{};
     q.anchorPa = anchorPa;
-    const bool ok = gpu->callPlatformFunction(fGpuUbwcSymbol, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    const IOReturn callRc = gpu->callPlatformFunction(fGpuUbwcSymbol, false, &q, nullptr, nullptr, nullptr);
     if (q.companion)
         static_cast<OSObject *>(q.companion)->release();
-    return ok && q.found;
+    if (callRc != kIOReturnSuccess)
+        return failClosed("call-failed", callRc);
+    return gopcompose::ubwcCompanionFailClosed(
+        q.found ? gopcompose::UbwcQueryOutcome::ConfirmedUbwc : gopcompose::UbwcQueryOutcome::ConfirmedLinear,
+        ubwcEver);
 }
 
 // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
@@ -3606,9 +3640,14 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     display->fPanelPower.wakeComplete = false;
     IOLockUnlock(display->fCopyLock);
     if (wake) {
-        display->publishDisplayPower(true);
-        if (display->fBacklightCallout)
-            display->backlightCallout(true);
+        if (!display->fPanelNeedsWake) {
+            display->publishDisplayPower(true);
+            if (display->fBacklightCallout)
+                display->backlightCallout(true);
+        } else {
+            IOLog("%s: wake completion suppressed: panel still needs wake; keeping backlight off\n",
+                  display->fExternal ? "NativeGopDisplay-ext" : "NativeGopDisplay");
+        }
     }
     if (display->completeInFlight() || wake)
         display->swap_begin_gated();
@@ -4243,13 +4282,34 @@ void NativeGopDisplay::copyLoop()
 {
     IOLockLock(fCopyLock);
     while (!fCopyStop) {
+        static constexpr uint32_t kMaxPanelWakeRetries = 5u;
+        static constexpr uint64_t kPanelWakeRetryDelayNs = 200000000ull;  // 200 ms bounded retry
         bool on;
         if (fPanelPower.begin(on)) {
             const uint32_t system = fPanelSystem, api = fPanelAPI;
             IOLockUnlock(fCopyLock);
-            setPanelPower(on, system, api);
+            const bool awakeConfirmed = setPanelPower(on, system, api);
+            const bool needsWake = fPanelNeedsWake;
             IOLockLock(fCopyLock);
-            fPanelPower.finish(on);
+            if (gopcompose::shouldFinishPanelWake(on, awakeConfirmed, needsWake)) {
+                fPanelPower.finish(on);
+                gPanelWakeRetries = 0;
+                gPanelWakeRetryDueAbs = 0;
+            } else if (fPanelPower.wantedOn && !fPanelPower.pending) {
+                if (gPanelWakeRetries < kMaxPanelWakeRetries) {
+                    ++gPanelWakeRetries;
+                    uint64_t delayAbs = 0;
+                    nanoseconds_to_absolutetime(kPanelWakeRetryDelayNs, &delayAbs);
+                    gPanelWakeRetryDueAbs = mach_absolute_time() + delayAbs;
+                } else {
+                    GOPLOG("panel wake retry exhausted after %u attempts; keeping backlight off\n",
+                           gPanelWakeRetries);
+                    gPanelWakeRetryDueAbs = 0;
+                }
+            } else {
+                gPanelWakeRetries = 0;
+                gPanelWakeRetryDueAbs = 0;
+            }
             if (fPanelPower.wakeComplete) {
                 if (fBootBackRetry.active)
                     fBootBackRetryDue = true;
@@ -4258,6 +4318,17 @@ void NativeGopDisplay::copyLoop()
                 IOLockLock(fCopyLock);
             }
             continue;
+        }
+        if (gPanelWakeRetryDueAbs && fPanelPower.wantedOn && !fPanelPower.pending && !fPanelPower.ready) {
+            const uint64_t nowAbs = mach_absolute_time();
+            if (nowAbs >= gPanelWakeRetryDueAbs) {
+                gPanelWakeRetryDueAbs = 0;
+                if (fPanelPower.requeueWake())
+                    continue;
+            } else {
+                IOLockSleepDeadline(fCopyLock, &fSlot, gPanelWakeRetryDueAbs, THREAD_UNINT);
+                continue;
+            }
         }
         if (fBootBackRetry.active && fBootBackRetryDue && fPanelPower.canPresent()) {
             fBootBackRetryDue = false;
