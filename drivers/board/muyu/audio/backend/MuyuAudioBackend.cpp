@@ -12,6 +12,7 @@
 #include "SpeakerMix.h"
 #include "output/AudioCapture.h"
 #include "output/AudioPcm.h"
+#include "output/AudioTap.h"
 #include "output/OutputVolume.h"
 #include "capture/CaptureHardware.h"
 #include "capture/HardwareJobs.h"
@@ -449,6 +450,24 @@ void muyu_adsp_set_mic_gain(int adcGain, int decGain)
 extern "C" const PianoPcmTransport *muyu_audio_pcm_transport(void)
 {
   return &muyuadsp::kMuyuPcmTransport;
+}
+
+extern "C" void muyu_audio_tap_set_header(PianoTapHeader *header)
+{
+  if (!muyuadsp::gAudioLock) return;
+  IOLockLock(muyuadsp::gAudioLock);
+  muyuadsp::capture.setTapLocked(header);
+  IOLockUnlock(muyuadsp::gAudioLock);
+}
+
+extern "C" int muyu_audio_tap_client(int delta)
+{
+  if (!muyuadsp::gCfg.coreAudioMic || !muyuadsp::gAudioLock) return 0;
+  IOLockLock(muyuadsp::gAudioLock);
+  const int open = muyuadsp::capture.tapClientLocked(delta);
+  IOLockUnlock(muyuadsp::gAudioLock);
+  muyuadsp::wakeAudio();
+  return open;
 }
 
 using namespace muyuadsp;

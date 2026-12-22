@@ -26,7 +26,9 @@ struct Capture {
   bool pendingIsData = false;
   uint64_t deadline = 0, due = 0, lastStats = 0;
   uint32_t epoch = 0, openedEpoch = 0, tokenBase = 0;
-  bool want = false, attempted = false, dspLost = false, disabled = false, streaming = false;
+  bool want = false, clientWant = false, attempted = false, dspLost = false, disabled = false, streaming = false;
+  uint32_t tapClients = 0;
+  PianoTapHeader *tap = nullptr;
   bool sleeping = false;
   uint32_t sleepReqSeq = 0, sleepAckSeq = 0;
   int16_t fifo[kFifoFrames][kChannels] = {};
@@ -76,11 +78,41 @@ struct Capture {
     }
   }
 
-  void requestLocked(bool input) {
-    if (want == input) return;
-    want = input;
+  void updateWantLocked() {
+    const bool next = clientWant || tapClients > 0u;
+    if (want == next) return;
+    want = next;
     ++epoch;
     frames = wr = rd = 0;
+  }
+
+  void requestLocked(bool input) {
+    clientWant = input;
+    updateWantLocked();
+  }
+
+  uint32_t tapGainQ15Locked() const {
+    return level == 0u ? 0u : uint32_t(piano_audio_input_q15(int(level)));
+  }
+
+  void setTapLocked(PianoTapHeader *header) {
+    tap = header;
+    if (!tap) return;
+    __atomic_store_n(&tap->gain_q15, tapGainQ15Locked(), __ATOMIC_RELAXED);
+    __atomic_store_n(&tap->muted, mute ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&tap->clients, tapClients, __ATOMIC_RELAXED);
+  }
+
+  int tapClientLocked(int delta) {
+    if (delta > 0) {
+      ++tapClients;
+      if (tap) __atomic_add_fetch(&tap->opens, 1u, __ATOMIC_RELAXED);
+    } else if (delta < 0 && tapClients > 0u) {
+      --tapClients;
+    }
+    if (tap) __atomic_store_n(&tap->clients, tapClients, __ATOMIC_RELAXED);
+    updateWantLocked();
+    return int(tapClients);
   }
 
   unsigned popLocked(int16_t *dst, unsigned count) {
@@ -104,6 +136,10 @@ struct Capture {
   void controlLocked(int gain, int muted) {
     if (gain >= 0) level = gain > 100 ? 100u : uint32_t(gain);
     if (muted >= 0) mute = muted != 0;
+    if (tap) {
+      __atomic_store_n(&tap->gain_q15, tapGainQ15Locked(), __ATOMIC_RELAXED);
+      __atomic_store_n(&tap->muted, mute ? 1u : 0u, __ATOMIC_RELAXED);
+    }
   }
 
   void adjustAfterSleep(uint64_t sleptMs) {
@@ -288,19 +324,25 @@ struct Capture {
       return;
     }
     if (!gAudioLock) return;
+    const uint32_t stampMs = uint32_t(nowMs());
     IOLockLock(gAudioLock);
     if (want && epoch == openedEpoch) {
-      const unsigned discard = n > (kFifoFrames - frames) ? n - (kFifoFrames - frames) : 0u;
-      if (discard) {
-        rd = (rd + discard) % kFifoFrames;
-        frames -= discard;
-        dropped += discard;
+      if (tap) {
+        audio_tap_write2(tap, samples, n, tapGainQ15Locked(), mute ? 1 : 0, stampMs);
       }
-      const unsigned first = n < kFifoFrames - wr ? n : kFifoFrames - wr;
-      memcpy(fifo[wr], samples, first * sizeof(fifo[0]));
-      if (n > first) memcpy(fifo, samples + first * kChannels, (n - first) * sizeof(fifo[0]));
-      wr = (wr + n) % kFifoFrames;
-      frames += n;
+      if (clientWant) {
+        const unsigned discard = n > (kFifoFrames - frames) ? n - (kFifoFrames - frames) : 0u;
+        if (discard) {
+          rd = (rd + discard) % kFifoFrames;
+          frames -= discard;
+          dropped += discard;
+        }
+        const unsigned first = n < kFifoFrames - wr ? n : kFifoFrames - wr;
+        memcpy(fifo[wr], samples, first * sizeof(fifo[0]));
+        if (n > first) memcpy(fifo, samples + first * kChannels, (n - first) * sizeof(fifo[0]));
+        wr = (wr + n) % kFifoFrames;
+        frames += n;
+      }
     }
     IOLockUnlock(gAudioLock);
   }
@@ -379,6 +421,11 @@ struct Capture {
       streaming = true;
       lastStats = 0;
       ++starts;
+      if (gAudioLock) {
+        IOLockLock(gAudioLock);
+        if (tap) __atomic_add_fetch(&tap->run, 1u, __ATOMIC_RELEASE);
+        IOLockUnlock(gAudioLock);
+      }
       if (gCfg.micTest && !micTestStopAt) micTestStopAt = now + 2000ULL;
       setPropU32("CaptureGraphStarts", starts);
       setPropU32("CaptureDSPHandle", graph.handle);

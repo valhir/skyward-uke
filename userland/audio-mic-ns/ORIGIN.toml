@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "GPL-2.0-or-later AND BSD-2-Clause-Patent AND BSD-3-Clause"
+component = "PianoMicNS (Mic noise-reduction AudioServerPlugIn)"
+source_path = "package/PianoMicNS"
+target_path = "userland/audio-mic-ns"
+notes = "Paired with drivers/board/muyu/audio/output/{AudioTap.h,PianoAudioTap.cpp}. Preserves upstream licenses per file; see NOTICE, UPSTREAM, and third_party/rnnoise/COPYING."

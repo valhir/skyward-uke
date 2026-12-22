@@ -20,6 +20,8 @@ Quad-speaker (`4x AW88261`) + dual-mic (`WCD9395` SoundWire TX) AudioReach + Cor
     - `tools/muyu-audio-acf.py`
   - `GPL-2.0-only`:
     - `capture/Wcd9395.cpp` (register sequence and programming order derived from Linux WCD9395 / SoundWire codec driver)
+  - `GPL-2.0-or-later`:
+    - `output/AudioTap.h`, `output/PianoAudioTap.cpp` (read-only microphone tap ABI and IOService/IOUserClient adapted from `UniXNU-xiaomipad8pro` `package/PianoAudio/{AudioTap.h,PianoAudioTap.cpp}`, paired with `userland/audio-mic-ns/`)
 
 ## 2. Reused Upstream `UniXNU-piano` / `UniXNU-sheng` / `onepluspad-2pro-macos` Modules
 - **License**: `BSD-2-Clause-Patent` (see `reach/UPSTREAM` and `reach/LICENSE` for exact commit/SHA-256 origins)
