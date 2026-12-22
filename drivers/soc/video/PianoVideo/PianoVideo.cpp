@@ -91,6 +91,7 @@ struct Args {
 };
 Args gArgs;
 extern "C" int piano_video_vt_attach(void);
+extern "C" void piano_video_vt_publish_telemetry(void);
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -1560,7 +1561,12 @@ void updateSharedOppLocked(bool idleFallback)
     if (next > maxOpp) maxOpp = next;
   }
   if (!anyActive) maxOpp = gArgs.oppMin;
-  if (maxOpp != gBringup.power.st.currentOpp) (void)gBringup.power.setOpp(maxOpp);
+  if (maxOpp != gBringup.power.st.currentOpp) {
+    const unsigned prevOpp = gBringup.power.st.currentOpp;
+    const int oppRc = gBringup.power.setOpp(maxOpp);
+    if (oppRc != kOk) note("V6 OPP transition %u -> %u failed rc=%d", prevOpp, maxOpp, oppRc);
+    else piano_video_vt_publish_telemetry();
+  }
 }
 
 int closeDecoderLocked(uint32_t sid, bool *outBusy)
@@ -1727,7 +1733,7 @@ extern "C" bool piano_video_native_irq_active(void)
 
 extern "C" uint32_t piano_video_native_opp_mhz(void)
 {
-  if (!__atomic_load_n(&gBringup.power.st.on, __ATOMIC_RELAXED)) return 0u;
+  if (!__atomic_load_n(&gBringup.power.st.on, __ATOMIC_ACQUIRE)) return 0u;
   const unsigned opp = __atomic_load_n(&gBringup.power.st.currentOpp, __ATOMIC_RELAXED);
   return (opp < opp::kCount) ? kOppTable[opp].mhz : 0u;
 }
@@ -2070,6 +2076,7 @@ static int prepareDecoderLocked(uint32_t sid, const codec::Config *format)
   s->tx.psc.level = s->tx.expectedLevel;
   s->tx.psc.tier = s->tx.expectedTier;
   updateSharedOppLocked(false);
+  piano_video_vt_publish_telemetry();
   note("V6 mixed-arena slot=%u sid=%08x %ux%u %ubit N=%u direct=%u wired=%u MiB slice=[%08x,+%uMiB) OPP=%u (%u MHz) irq=%u",
        slot, sid, s->geomPlan.codedW, s->geomPlan.codedH, s->geomPlan.bitDepth, s->geomPlan.dpbCount,
        unsigned(wantDirect), unsigned(s->mixedArena.wiredBytes >> 20), aBase, aBytes >> 20,

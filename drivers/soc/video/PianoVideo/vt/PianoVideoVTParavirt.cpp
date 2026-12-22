@@ -130,8 +130,9 @@ public:
         setProperty("piano-video-vt-opp-mhz", uint64_t(piano_video_native_opp_mhz()), 32);
         setProperty("piano-video-vt-zc-hits", uint64_t(droidvm_vthost_zc_hits), 32);
         setProperty("piano-video-vt-zc-misses", uint64_t(droidvm_vthost_zc_misses), 32);
-        setProperty("piano-video-vt-avg-ack-us", uint64_t(droidvm_vthost_ack_avg_us), 32);
-        setProperty("piano-video-vt-avg-ack-ms", uint64_t(droidvm_vthost_ack_avg_us / 1000u), 32);
+        const uint32_t avgAckUs = __atomic_load_n(&droidvm_vthost_ack_avg_us, __ATOMIC_RELAXED);
+        setProperty("piano-video-vt-avg-ack-us", uint64_t(avgAckUs), 32);
+        setProperty("piano-video-vt-avg-ack-ms", uint64_t(avgAckUs / 1000u), 32);
         setProperty("piano-video-vt-prefetch-depth", uint64_t(droidvm_vthost_prefetch_depth), 32);
     }
     bool start(IOService *provider) override {
