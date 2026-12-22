@@ -197,3 +197,6 @@ local/muyu-sm8635-cpu-stuck-diag.patch
 local/native-wifi-association-event.patch
 local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch
 local/shutdown-initproc-fault-and-proc-rele-guard.patch
+local/xnu-dev-no-assertions.patch
+local/arm64e-workloop-active-eventsource.patch
+local/sched-amp-keep-critical-tg-off-ecores.patch
