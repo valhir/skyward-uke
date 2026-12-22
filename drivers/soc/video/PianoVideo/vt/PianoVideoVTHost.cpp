@@ -520,9 +520,9 @@ void worker(void *arg,wait_result_t){
         IOLockLock(s->lock);s->guest.clear();IOLockUnlock(s->lock);
         if(!zcOk){
           s->directMode.onReject(rejectReason);
-          IOLog("PianoVideoVT ZC: surface rejected (why=%s replyErr=%d has=%u elig=%u p0.off=%llu p0.str=%llu p1.off=%llu)\n",
+          IOLog("PianoVideoVT ZC: surface rejected (why=%s replyErr=%d has=%u elig=%u fmt=%08x rawNeed=%u sz=%llu p0.off=%llu p0.str=%llu p1.off=%llu)\n",
                 pianovideo::direct::rejectName(rejectReason),replyError,unsigned(hasSurface),unsigned(elig),
-                v.plane[0].offset,v.plane[0].stride,v.plane[1].offset);
+                v.format,rawNeed,v.size,v.plane[0].offset,v.plane[0].stride,v.plane[1].offset);
           if(s->directMode.allowsDirect())continue; // request another surface before committing to copy
           s->zcState=Session::ZcDisabled;
           if(s->native)(void)piano_video_native_zc_fallback(s->native);
@@ -545,7 +545,7 @@ void worker(void *arg,wait_result_t){
         const int released=piano_video_native_frame_release(s->native,&s->frame);
         if(released){failure(s,74,released);break;}
         s->directMode.onFallbackDelivered();
-        droidvm_vthost_zc_misses=droidvm_vthost_zc_misses+1;
+        __atomic_fetch_add(&droidvm_vthost_zc_misses, 1u, __ATOMIC_RELAXED);
         if(cancelled)break;
         emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
       }else{
@@ -643,7 +643,7 @@ void worker(void *arg,wait_result_t){
             }
             s->timing.onDirectOrCopyDone(s->currentToken,nowUs());
             ++s->perfZcHits;s->directMode.onDirectDelivered();s->currentZcSlot=int(zcIdx);
-            droidvm_vthost_zc_hits=droidvm_vthost_zc_hits+1;
+            __atomic_fetch_add(&droidvm_vthost_zc_hits, 1u, __ATOMIC_RELAXED);
           }
           else if(zcIdx<kSurfaceCacheSize)s->mapCache[zcIdx].zcInFlight=false;
           const uint8_t *zcU=noImage?nullptr:s->mapCache[zcIdx].zcUuid;

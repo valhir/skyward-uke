@@ -94,8 +94,8 @@ class Power {
       st.error = rc;
       return rc;
     }
-    st.on = true;
-    st.currentOpp = targetOpp < 6 ? targetOpp : 0;
+    __atomic_store_n(&st.currentOpp, targetOpp < 6 ? targetOpp : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&st.on, true, __ATOMIC_RELEASE);
     st.error = kOk;
     return kOk;
   }
@@ -140,7 +140,7 @@ class Power {
       if (rpmh::railsUp(ops, res, votes, nxt.mxcVlvl, nxt.mmcxVlvl)) return kErrRpmh;
     }
     const unsigned prev = st.currentOpp;
-    st.currentOpp = want;
+    __atomic_store_n(&st.currentOpp, want, __ATOMIC_RELAXED);
     ops.hw.note("power: dynamic OPP %u (%u MHz) -> %u (%u MHz)", prev, cur.mhz, want, nxt.mhz);
     return kOk;
   }
@@ -149,8 +149,8 @@ class Power {
   // Everything that is on goes off, in Linux's order. Returns kErrOffCheck if a GDSC still reads on, kErrRpmh if a vote failed.
   int off()
   {
-    st.on = false;
-    st.currentOpp = 0;
+    __atomic_store_n(&st.on, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&st.currentOpp, 0u, __ATOMIC_RELAXED);
     step(kStepCodecOff, "codec power-off (Linux iris_vpu35_power_off_hw)");
     codecOff();
     step(kStepCtrlOff, "controller power-off (Linux iris_vpu35_vpu4x_power_off_controller)");
