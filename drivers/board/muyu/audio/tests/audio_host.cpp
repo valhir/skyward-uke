@@ -803,6 +803,74 @@ void testCaptureVrmOffSymmetry() {
 
 }  // namespace
 
+static void testCaptureClientWantFifoReset() {
+    // Mirror MuyuCapture's want/clientWant/tapClients/FIFO state transitions directly.
+    struct CapState {
+        enum : unsigned { kFifo = 16u };
+        bool want = false, clientWant = false;
+        uint32_t tapClients = 0, epoch = 0;
+        unsigned wr = 0, rd = 0, frames = 0;
+        int16_t fifo[kFifo] = {};
+        void updateWant() {
+            const bool next = clientWant || tapClients > 0u;
+            if (want == next) return;
+            want = next;
+            ++epoch;
+            frames = wr = rd = 0;
+        }
+        void request(bool input) {
+            if (clientWant != input) {
+                clientWant = input;
+                frames = wr = rd = 0;
+            }
+            updateWant();
+        }
+        void tapDelta(int d) {
+            if (d > 0) ++tapClients;
+            else if (d < 0 && tapClients > 0u) --tapClients;
+            updateWant();
+        }
+        void push(int16_t sample) {
+            if (!clientWant) return;
+            if (frames == kFifo) { rd = (rd + 1u) % kFifo; --frames; }
+            fifo[wr] = sample;
+            wr = (wr + 1u) % kFifo;
+            ++frames;
+        }
+        unsigned pop(int16_t *out) {
+            if (!want || !frames) return 0u;
+            *out = fifo[rd];
+            rd = (rd + 1u) % kFifo;
+            --frames;
+            return 1u;
+        }
+    } cap;
+
+    cap.tapDelta(1);
+    assert(cap.want && !cap.clientWant && cap.epoch == 1u);
+    cap.request(true);
+    assert(cap.want && cap.clientWant && cap.epoch == 1u);
+    cap.push(1234);
+    cap.push(5678);
+    assert(cap.frames == 2u);
+
+    // Stopping clientWant while tapClients keeps want==true must still drop stale FIFO frames.
+    cap.request(false);
+    assert(cap.want && !cap.clientWant && cap.epoch == 1u && cap.frames == 0u && cap.wr == 0u && cap.rd == 0u);
+    int16_t s = 0;
+    assert(cap.pop(&s) == 0u);
+
+    // Restarting clientWant delivers only newly captured frames.
+    cap.request(true);
+    assert(cap.want && cap.clientWant && cap.epoch == 1u && cap.frames == 0u);
+    cap.push(4321);
+    assert(cap.pop(&s) == 1u && s == 4321);
+    cap.tapDelta(-1);
+    assert(cap.want && cap.tapClients == 0u);
+    cap.request(false);
+    assert(!cap.want && cap.epoch == 2u);
+}
+
 int main() {
     testOutputVolume();
     testSpeakerMix();
@@ -815,6 +883,7 @@ int main() {
     testMicBoardAndWcd9395();
     testCaptureSequenceAndPump();
     testCaptureVrmOffSymmetry();
+    testCaptureClientWantFifoReset();
     printf("muyu audio_host: all tests passed\n");
     return 0;
 }

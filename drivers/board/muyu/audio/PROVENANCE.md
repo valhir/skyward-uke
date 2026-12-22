@@ -12,6 +12,7 @@ Quad-speaker (`4x AW88261`) + dual-mic (`WCD9395` SoundWire TX) AudioReach + Cor
     - `capture/CaptureHardware.{h,cpp}`, `capture/HardwareJobs.{h,cpp}`
     - `backend/MuyuCapture.inc`, `backend/MuyuAudioBackend.cpp` (extracted from local MuyuAdspGlink.cpp and PianoUsbHost.cpp), `backend/MuyuAudioBackend.json`, `tests/audio_binding.cpp`
     - `output/MuyuAudioOutput.cpp`, `output/MuyuAudioOutput.json`
+    - `output/AudioTap.h`, `output/PianoAudioTap.cpp` (clean-room BSD-2-Clause-Patent implementation of the read-only `PTAP` v3 microphone tap ring ABI and `PianoMicTap` / `PianoMicTapUserClient` service, paired with `userland/audio-mic-ns/`)
     - `tests/run-host-tests.sh`, `tests/audio_host.cpp` (reuses `Soc`/`CHECK` test style from `UniXNU-piano`)
   - `BSD-3-Clause`:
     - `MuyuAudio.h`, `AmpBus.h`, `PlaybackAmps.h`, `AudioGpr.h`

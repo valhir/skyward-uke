@@ -11,6 +11,7 @@
 #include "../../../../common/include/Sm8750PowerContract.h"
 #include "AudioPcm.h"
 #include "AudioPower.h"
+#include "PianoAudioTap.cpp"
 
 extern "C" const PianoPcmTransport *muyu_audio_pcm_transport(void);
 extern "C" int erhai_audio_devices_attach_mask(const PianoPcmTransport *, unsigned);
@@ -76,12 +77,17 @@ class MuyuAudioOutput : public IOService {
             if (devices > 0) publishedMask = unsigned(devices);
             IOLog("MuyuAudioOutput: published mask=%#x devices=%d stage=%d\n", mask, devices, stage);
         }
+        if ((publishedMask & 2u) && !gTapPublished) {
+            const bool tapOk = (muyu_audio_tap_publish() == 0);
+            setProperty("MicTapPublished", tapOk ? kOSBooleanTrue : kOSBooleanFalse);
+        }
         IOLockUnlock(publishLock);
     }
 
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
+        muyu_audio_tap_init_lock();
         publishLock = IOLockAlloc();
         if (!publishLock) return false;
         publishCall = thread_call_allocate_with_options(
@@ -153,10 +159,13 @@ public:
             interest = nullptr;
         }
         if (publishCall) thread_call_cancel_wait(publishCall);
+        muyu_audio_tap_teardown();
         IOService::stop(provider);
     }
 
     void free() override {
+        muyu_audio_tap_teardown();
+        muyu_audio_tap_free_lock();
         if (publishCall) {
             thread_call_free(publishCall);
             publishCall = nullptr;
