@@ -159,11 +159,15 @@ test_rtc_alarm_bounds(void)
 	assert(piano_s2idle_rtc_target(100u, 0u, true, 40u) == 120u);
 	assert(piano_s2idle_rtc_target(100u, 0u, true, 20u) == 120u);
 
-	/* 32-bit wraparound across UINT32_MAX. */
+	/* 32-bit wraparound across UINT32_MAX, including exact wrap to 0. */
 	assert(piano_s2idle_rtc_target(0xfffffffcu, 0x00000020u, true, 10u) == 0x00000006u);
 	assert(piano_s2idle_rtc_is_feed(0x00000006u, 0x00000020u, true));
 	assert(piano_s2idle_rtc_target(0x00000018u, 0x00000020u, true, 10u) == 0x00000020u);
 	assert(!piano_s2idle_rtc_is_feed(0x00000020u, 0x00000020u, true));
+	assert(piano_s2idle_rtc_target(0xfffffff6u, 0u, true, 10u) == 1u);
+	assert(piano_s2idle_rtc_target(0xfffffff6u, 0xfffffffcu, true, 10u) == 0xfffffffcu);
+	assert(piano_s2idle_rtc_target(0xfffffff6u, 1u, true, 10u) == 1u);
+	assert(piano_s2idle_rtc_target(0xfffffff6u, 5u, true, 10u) == 1u);
 }
 
 static void
@@ -223,9 +227,6 @@ test_cancel_without_bootarg(void)
 	piano_cancel_open(&c, 1u, true, false);
 	assert(piano_cancel_request(&c, true, "UFS", "flush busy") == PIANO_CANCEL_TAKEN);
 	assert(piano_cancel_pending(&c));
-
-	char who[PIANO_CANCEL_WHO];
-	(void)who;
 	assert(piano_cancel_consume(&c, true));
 	assert(c.total == 1u);
 	assert(piano_cancel_request(&c, true, "Touch", "too late") == PIANO_CANCEL_LATE);

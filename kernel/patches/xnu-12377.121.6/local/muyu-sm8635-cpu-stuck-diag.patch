@@ -33,10 +33,10 @@ SPDX-License-Identifier: APSL-2.0
 ---
  osfmk/arm64/machine_routines.c   |  22 +++++
  osfmk/arm64/piano_pm.c           | 195 ++++++++++++++++++++++++++++++++++++++-
- osfmk/arm64/piano_pm.h           |  28 ++++++
+ osfmk/arm64/piano_pm.h           |  40 ++++++++
  osfmk/arm64/piano_stuck_policy.h |  68 ++++++++++++++
  osfmk/arm64/sleh.c               |   3 +
- 5 files changed, 314 insertions(+), 2 deletions(-)
+ 5 files changed, 326 insertions(+), 2 deletions(-)
 ---
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 03572fa..19ecdfd 100644
@@ -99,18 +99,17 @@ index 03572fa..19ecdfd 100644
  		piano_psci_reset();
  		return;   /* still here: no more pings, the watchdog bites within 32 s */
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index 2e64524..c9573b2 100644
+index 2e64524..395c8e3 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -95,6 +95,8 @@ _Static_assert(PIANO_SLEEP_SDAM_END <= 0x70u || PIANO_SLEEP_SDAM_OFFSET >= 0x7cu
+@@ -111,5 +111,7 @@ extern kern_return_t armcpu_spi_set_enabled(uint32_t intid, bool enabled);
  
- static bool piano_sdam2_ready;
+ #if defined(XNU_VM_GUEST)
  
 +struct piano_irq_crumb piano_irq_crumbs[MAX_CPUS];
 +
- static bool
- piano_sdam2_ensure_ready(void)
- {
+ extern uint32_t ml_psci_conduit;          /* k27 0053: 1 HVC, 2 SMC (the ADT's /psci method) */
+ #define PIANO_CONDUIT_SMC       2
 @@ -237,6 +239,10 @@ struct piano_idle_cpu {
  	uint64_t pd_t0;
  	uint64_t icc_pmr, icc_bpr1, icc_ctlr, icc_igrpen1, icc_sre;
@@ -437,15 +436,16 @@ index 2e64524..c9573b2 100644
  piano_cpuidle_format(char *buf, size_t len)
  {
 diff --git a/osfmk/arm64/piano_pm.h b/osfmk/arm64/piano_pm.h
-index 7f5560e..5fdb194 100644
+index 7f5560e..29048db 100644
 --- a/osfmk/arm64/piano_pm.h
 +++ b/osfmk/arm64/piano_pm.h
-@@ -21,6 +21,28 @@ extern bool piano_cpuidle_on;
+@@ -21,6 +21,40 @@ extern bool piano_cpuidle_on;
  void piano_cpuidle_enter(cpu_data_t *cdp);
  /* arm_init_idle_cpu: a CPU back through the reset vector after a power-down CPU_SUSPEND (piano-cpuidle-pd=1). */
  void piano_cpuidle_reset_resume(cpu_data_t *cdp);
 +
 +/* sleh_irq: last interrupt entry/exit counter ticks per CPU for piano_stuck_dump(). */
++#if defined(XNU_VM_GUEST)
 +struct piano_irq_crumb {
 +	volatile uint64_t in, out;
 +} __attribute__((aligned(128)));
@@ -466,10 +466,21 @@ index 7f5560e..5fdb194 100644
 +		piano_irq_crumbs[cpu].out = __builtin_arm_rsr64("CNTVCT_EL0");
 +	}
 +}
++#else /* !defined(XNU_VM_GUEST) */
++static inline void
++piano_irq_crumb_in(unsigned int cpu __unused)
++{
++}
++
++static inline void
++piano_irq_crumb_out(unsigned int cpu __unused)
++{
++}
++#endif /* !defined(XNU_VM_GUEST) */
  #endif /* MACH_KERNEL_PRIVATE */
  
  __BEGIN_DECLS
-@@ -105,6 +127,12 @@ void piano_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
+@@ -105,6 +139,12 @@ void piano_panic_record_write(unsigned long caller, const char *fmt, va_list *ar
  size_t piano_panic_record_format(char *buf, size_t len);
  size_t piano_panic_area_format(char *buf, size_t len);
  const char *piano_panic_console(uint32_t *len);

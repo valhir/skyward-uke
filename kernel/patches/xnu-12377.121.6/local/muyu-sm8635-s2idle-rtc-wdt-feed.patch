@@ -26,8 +26,8 @@ Clean-room adaptation (mechanism only; zero GPL code copied):
 SPDX-License-Identifier: APSL-2.0
 ---
  osfmk/arm64/piano_pm.c            | 105 +++++++++++++++++++++++++++++---------
- osfmk/arm64/piano_s2idle_policy.h |  42 +++++++++++++++
- 2 files changed, 124 insertions(+), 23 deletions(-)
+ osfmk/arm64/piano_s2idle_policy.h |  43 ++++++++++++++++
+ 2 files changed, 125 insertions(+), 23 deletions(-)
 ---
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index d799e0c..76502ae 100644
@@ -209,10 +209,10 @@ index d799e0c..76502ae 100644
  }
  
 diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy.h
-index e997a77..edc4522 100644
+index e997a77..95e3a1f 100644
 --- a/osfmk/arm64/piano_s2idle_policy.h
 +++ b/osfmk/arm64/piano_s2idle_policy.h
-@@ -442,4 +442,46 @@ piano_s2idle_bcm_all_allowed(uint32_t bcm_all_gate)
+@@ -442,4 +442,47 @@ piano_s2idle_bcm_all_allowed(uint32_t bcm_all_gate)
  	return bcm_all_gate == 1u;
  }
  
@@ -244,7 +244,8 @@ index e997a77..edc4522 100644
 +	} else if (feed_s > PIANO_S2IDLE_RTC_FEED_MAX_S) {
 +		feed_s = PIANO_S2IDLE_RTC_FEED_MAX_S;
 +	}
-+	const uint32_t feed_target = now_s + feed_s;
++	const uint32_t raw_target = now_s + feed_s;
++	const uint32_t feed_target = (raw_target != 0u) ? raw_target : 1u;
 +	if (has_final && (int32_t)(final_s - feed_target) <= 0) {
 +		return final_s;
 +	}
