@@ -3343,7 +3343,8 @@ static NSDictionary *run_hevc_10bit_enc_roundtrip(const vt_config_t *cfg, BOOL *
         }
     }
 
-    BOOL ok = encOK && decOK;
+    BOOL hvcc10OK = (hvccProfileIdc == 2 && hvccBitDepthLuma == 10 && hvccBitDepthChroma == 10);
+    BOOL ok = encOK && decOK && hvcc10OK;
     if (outOK) *outOK = ok;
     return @{
         @"mode": @"hevc-10bit-enc",

@@ -1121,9 +1121,13 @@ CachedSurface *encLookupSurface(EncSession *s, uint32_t id) {
                     ioSurfacePlaneOffset(surf, p), ioSurfacePlaneBytesPerRow(surf, p),
                     ioSurfacePlaneAddressFormat(surf, p)};
   }
+  IOLockLock(s->lock);
+  const bool cfgTenBit = s->cfg.tenBit;
+  const bool nativeStarted = s->nativeStarted;
+  IOLockUnlock(s->lock);
   const bool allowX420 = (s->cfg.codec == 3u) && piano_video_native_enc10_enabled() &&
-                         (s->cfg.tenBit || !s->nativeStarted);
-  const bool fmtOk = s->cfg.tenBit
+                         (cfgTenBit || !nativeStarted);
+  const bool fmtOk = cfgTenBit
       ? (v.format == cc("x420"))
       : (v.format == cc("420v") || v.format == cc("420f") || (allowX420 && v.format == cc("x420")));
   const bool ok = mem != nullptr && fmtOk && contract::surface(v, s->cfg.width, s->cfg.height);
@@ -1225,9 +1229,12 @@ void encWorker(void *arg, wait_result_t) {
         encFailure(s, 172, (s->pkt.size > contract::kMaxEncSampleBytes) ? kBadData : kNoMemory);
         break;
       }
+      IOLockLock(s->lock);
+      const bool convTenBit = s->cfg.tenBit;
+      IOLockUnlock(s->lock);
       const bool convOk = pianovideo::encode::convertAnnexB(
           codec, s->pkt.bytes, s->pkt.size, s->avccBuf.data, s->avccBuf.cap, avccLen,
-          s->cfgBuf, s->cfgCap, cfgLen, isKey, s->cfg.tenBit);
+          s->cfgBuf, s->cfgCap, cfgLen, isKey, convTenBit);
       if (!convOk) {
         (void)piano_video_native_enc_release(s->native, s->pkt.index);
         s->pkt = {};
@@ -1341,29 +1348,41 @@ void encWorker(void *arg, wait_result_t) {
       CachedSurface *slot = encLookupSurface(s, job.surfaceId);
       if (!slot) { encFailure(s, 161, kBadData); break; }
       const bool surfIs10 = (slot->meta.format == cc("x420"));
+      int fmtErr = 0;
+      bool promoted10 = false;
+      pianovideo::native::EncConfig submitCfg;
+      IOLockLock(s->lock);
       if (surfIs10 && !s->cfg.tenBit) {
         if (s->cfg.codec == 3u && piano_video_native_enc10_enabled() && !s->nativeStarted) {
           s->cfg.tenBit = true;
-          IOLog("PianoVideoVT VEnc: auto-enabled HEVC Main10 (x420) on first frame %ux%u\n", s->cfg.width, s->cfg.height);
+          promoted10 = true;
         } else {
-          encFailure(s, 161, kUnsupported);
-          break;
+          fmtErr = kUnsupported;
         }
       } else if (s->cfg.tenBit && !surfIs10) {
-        encFailure(s, 161, kUnsupported);
+        fmtErr = kUnsupported;
+      }
+      submitCfg = s->cfg;
+      IOLockUnlock(s->lock);
+      if (fmtErr) {
+        encFailure(s, 161, fmtErr);
         break;
+      }
+      if (promoted10) {
+        IOLog("PianoVideoVT VEnc: auto-enabled HEVC Main10 (x420) on first frame %ux%u\n",
+              submitCfg.width, submitCfg.height);
       }
       const uint8_t *yPtr = slot->dst + slot->meta.plane[0].offset;
       const uint8_t *uvPtr = slot->dst + slot->meta.plane[1].offset;
       const int rc = piano_video_native_enc_submit(
           s->native, yPtr, uint32_t(slot->meta.plane[0].stride),
           uvPtr, uint32_t(slot->meta.plane[1].stride),
-          s->cfg.width, s->cfg.height, job.token, &s->cfg, job.forceKey);
+          submitCfg.width, submitCfg.height, job.token, &submitCfg, job.forceKey);
       if (rc < 0) { encFailure(s, 162, rc); break; }
       if (rc == 0) {
-        s->nativeStarted = true;
         didWork = true;
         IOLockLock(s->lock);
+        s->nativeStarted = true;
         if (!s->stopping) s->jobs[chosen].submitted = true;
         IOLockUnlock(s->lock);
       }
@@ -1481,8 +1500,10 @@ void encProperties(Client *c, const Header &h, EncSession *s, const char *key, b
     else if (!strcmp(key, "MaxKeyFrameInterval")) root = p->integer(s ? s->cfg.gop : 60);
     else if (!strcmp(key, "RealTime")) root = p->boolean(s ? s->cfg.realTime : true);
     else if (!strcmp(key, "ProfileLevel")) {
+      bool is10 = false;
+      if (s) { IOLockLock(s->lock); is10 = s->cfg.tenBit; IOLockUnlock(s->lock); }
       const char *pl = (s && s->cfg.codec == 3u)
-          ? (s->cfg.tenBit ? "HEVC_Main10_AutoLevel" : "HEVC_Main_AutoLevel")
+          ? (is10 ? "HEVC_Main10_AutoLevel" : "HEVC_Main_AutoLevel")
           : "H264_High_AutoLevel";
       root = p->string(pl);
     }
@@ -1493,7 +1514,10 @@ void encProperties(Client *c, const Header &h, EncSession *s, const char *key, b
   send(c, w, b); delete p;
 }
 int encStart(EncSession *s, uint64_t estaReq, const uint8_t *m, uint32_t n) {
-  IOLockLock(s->lock); const bool busy = s->started || s->epbaPending || s->stopping; IOLockUnlock(s->lock);
+  IOLockLock(s->lock);
+  const bool busy = s->started || s->epbaPending || s->stopping;
+  const bool startTenBit = s->cfg.tenBit;
+  IOLockUnlock(s->lock);
   if (busy) return kBadState;
   uint32_t w = 1280, hgt = 720;
   Param p;
@@ -1513,7 +1537,7 @@ int encStart(EncSession *s, uint64_t estaReq, const uint8_t *m, uint32_t n) {
         sw > 0 && sh > 0 && validEncDim(uint32_t(sw), uint32_t(sh))) { w = uint32_t(sw); hgt = uint32_t(sh); }
   }
   if (!validEncDim(w, hgt)) return kUnsupported;
-  if (s->cfg.tenBit && (s->cfg.codec != 3u || !piano_video_native_enc10_enabled())) return kUnsupported;
+  if (startTenBit && (s->cfg.codec != 3u || !piano_video_native_enc10_enabled())) return kUnsupported;
   uint32_t encSid = 0;
   if (piano_video_native_enc_open(&encSid) != 0 || !encSid) return kUnsupported;
   s->native = encSid;
@@ -1544,7 +1568,7 @@ int encStart(EncSession *s, uint64_t estaReq, const uint8_t *m, uint32_t n) {
   IOLockUnlock(s->lock);
 
   uint8_t pb[640];
-  const int root = pianovideo::vtenc::buildEpbaAttributes(*pl, w, hgt, s->cfg.tenBit);
+  const int root = pianovideo::vtenc::buildEpbaAttributes(*pl, w, hgt, startTenBit);
   Writer pw(pb, sizeof pb);
   pw.header(cc("Epba"), FlagHostRequest, s->uuid, epbaReq);
   pw.plist(cc(",pba"), *pl, root);
@@ -1561,7 +1585,7 @@ int encStart(EncSession *s, uint64_t estaReq, const uint8_t *m, uint32_t n) {
     return kDecodeError;
   }
   IOLog("PianoVideoVT VEnc: esta %ux%u %ubit codec %u bitrate %u Epba sent req=%llu\n",
-        w, hgt, s->cfg.tenBit ? 10u : 8u, s->cfg.codec, s->cfg.bitrate, epbaReq);
+        w, hgt, startTenBit ? 10u : 8u, s->cfg.codec, s->cfg.bitrate, epbaReq);
   return 0;
 }
 }
@@ -1728,10 +1752,17 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
           else if(!strcmp(key,"ProfileLevel")&&plistString(vp.value,vp.size,sv,sizeof sv)){
             if(pianovideo::vtenc::isHevcMain10ProfileLevel(sv)){
               if(es->cfg.codec!=3u||!piano_video_native_enc10_enabled()) setErr=kUnsupported;
-              else if(es->nativeStarted&&!es->cfg.tenBit) setErr=kBadState;
-              else es->cfg.tenBit=true;
-            }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)&&!es->nativeStarted){
-              es->cfg.tenBit=false;
+              else {
+                IOLockLock(es->lock);
+                if(es->nativeStarted&&!es->cfg.tenBit) setErr=kBadState;
+                else es->cfg.tenBit=true;
+                IOLockUnlock(es->lock);
+              }
+            }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)){
+              IOLockLock(es->lock);
+              if(es->nativeStarted&&es->cfg.tenBit) setErr=kBadState;
+              else es->cfg.tenBit=false;
+              IOLockUnlock(es->lock);
             }
           }
           status(c,h,setErr);
@@ -1750,10 +1781,17 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
             else if(!strcmp(key,"ProfileLevel")&&br.asString(vRef,sv,sizeof sv)){
               if(pianovideo::vtenc::isHevcMain10ProfileLevel(sv)){
                 if(es->cfg.codec!=3u||!piano_video_native_enc10_enabled()) mulErr=kUnsupported;
-                else if(es->nativeStarted&&!es->cfg.tenBit) mulErr=kBadState;
-                else es->cfg.tenBit=true;
-              }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)&&!es->nativeStarted){
-                es->cfg.tenBit=false;
+                else {
+                  IOLockLock(es->lock);
+                  if(es->nativeStarted&&!es->cfg.tenBit) mulErr=kBadState;
+                  else es->cfg.tenBit=true;
+                  IOLockUnlock(es->lock);
+                }
+              }else if(pianovideo::vtenc::isHevcMain8ProfileLevel(sv)){
+                IOLockLock(es->lock);
+                if(es->nativeStarted&&es->cfg.tenBit) mulErr=kBadState;
+                else es->cfg.tenBit=false;
+                IOLockUnlock(es->lock);
               }
             }
             return true;

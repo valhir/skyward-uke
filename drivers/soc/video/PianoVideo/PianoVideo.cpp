@@ -2453,7 +2453,10 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
       (void)closeEncoderLocked(sid);
       return kErrSmmu;
     }
-    if (cfg->tenBit && (cfg->codec != 3u || !piano_video_native_enc10_enabled())) return -12910;
+    if (cfg->tenBit && (cfg->codec != 3u || !piano_video_native_enc10_enabled())) {
+      (void)closeEncoderLocked(sid);
+      return -12910;
+    }
     NativeEncOwner *o = new NativeEncOwner;
     if (!o) { (void)closeEncoderLocked(sid); return kErrNoMemory; }
     encode::Config ec;
@@ -2502,6 +2505,8 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
       (void)closeEncoderLocked(sid);
       return rc;
     }
+  } else if (cfg->tenBit != gNativeEncOwner->cfg.tenBit) {
+    return -12903;
   }
   return gNativeEncOwner->enc.submit(yPlane, yStride, uvPlane, uvStride, width, height, token, forceKey);
 }
