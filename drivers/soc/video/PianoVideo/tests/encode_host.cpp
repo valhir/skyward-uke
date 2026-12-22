@@ -791,7 +791,7 @@ static void testEncHfiGen2ErrorAndDiag()
 static void testAutoLevels()
 {
   namespace enc = pianovideo::encode;
-  // H.264 levels (L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16, L6.0=17)
+  // H.264 levels (L3.1=9, L4.0=11, L4.1=12, L4.2=13, L5.0=14, L5.1=15, L5.2=16, L6.0=17)
   CHECK(enc::autoLevel(1280, 720, 30) == 9u);
   CHECK(enc::autoLevel(1920, 1080, 30) == 11u);
   CHECK(enc::autoLevel(1920, 1088, 30) == 11u);
@@ -800,6 +800,13 @@ static void testAutoLevels()
   CHECK(enc::autoLevel(3840, 2160, 30) == 15u);
   CHECK(enc::autoLevel(3840, 2160, 60) == 16u);
   CHECK(enc::autoLevel(3840, 2160, 120) == 17u);
+  // H.264 High profile bitrate-aware level bumps (Table A-1: 1.25x Main)
+  CHECK(enc::autoLevel(1280, 720, 30, 10000000u) == 9u);
+  CHECK(enc::autoLevel(1280, 720, 30, 20000000u) == 11u);  // >17.5 Mbps -> L4.0
+  CHECK(enc::autoLevel(1920, 1080, 30, 25000000u) == 11u); // ==25 Mbps -> L4.0
+  CHECK(enc::autoLevel(1920, 1080, 30, 30000000u) == 12u); // >25 Mbps -> L4.1
+  CHECK(enc::autoLevel(1920, 1080, 30, 70000000u) == 14u); // >62.5 Mbps -> L5.0
+  CHECK(enc::autoLevel(3840, 2160, 30, 25000000u) == 15u);
   // HEVC levels (L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9)
   CHECK(enc::autoHevcLevel(1280, 720, 30) == 4u);
   CHECK(enc::autoHevcLevel(1920, 1080, 30) == 5u);
@@ -809,16 +816,90 @@ static void testAutoLevels()
   CHECK(enc::autoHevcLevel(3840, 2160, 30) == 7u);
   CHECK(enc::autoHevcLevel(3840, 2160, 60) == 8u);
   CHECK(enc::autoHevcLevel(3840, 2160, 120) == 9u);
+  // HEVC Main tier bitrate-aware level bumps (Table A.8: 10M/12M/20M/25M/40M/60M)
+  CHECK(enc::autoHevcLevel(1280, 720, 30, 10000000u) == 4u);  // ==10 Mbps -> L3.1
+  CHECK(enc::autoHevcLevel(1280, 720, 30, 25000000u) == 7u);  // 25 Mbps -> L5.0
+  CHECK(enc::autoHevcLevel(1920, 1080, 30, 10000000u) == 5u); // <=12 Mbps -> L4.0
+  CHECK(enc::autoHevcLevel(1920, 1080, 30, 15000000u) == 6u); // >12 Mbps -> L4.1
+  CHECK(enc::autoHevcLevel(1920, 1080, 30, 25000000u) == 7u); // >20 Mbps -> L5.0
+  CHECK(enc::autoHevcLevel(2048, 1088, 30, 25000000u) == 7u); // >20 Mbps -> L5.0
+  CHECK(enc::autoHevcLevel(3840, 2160, 30, 25000000u) == 7u); // ==25 Mbps -> L5.0
+  CHECK(enc::autoHevcLevel(3840, 2160, 30, 40000000u) == 8u); // >25 Mbps -> L5.1
+  CHECK(enc::autoHevcLevel(3840, 2160, 30, 60000000u) == 9u); // >40 Mbps -> L5.2
+}
+
+static void testEncDiagOverrides()
+{
+  namespace enc = pianovideo::encode;
+  EncMockOwner owner;
+  enc::Config cfg;
+  cfg.codec = enc::Codec::Avc;
+  cfg.width = 1920;
+  cfg.height = 1080;
+  cfg.bitrate = 25000000u;
+  cfg.fps = 30u;
+  cfg.diagPipe = 1u;
+  cfg.diagStage = 1u;
+  cfg.diagProfile = 2; // Main
+  cfg.diagLevel = 12;  // L4.1
+  cfg.diagDbgMask = 0x3fu;
+  cfg.diagFlags = enc::kEncFlagSkipCabac | enc::kEncFlagSkipPeak | enc::kEncFlagSkipComvCnt |
+                  enc::kEncFlagSkipColor | enc::kEncFlagSkipTdRc | enc::kEncFlagUseCbr;
+  CHECK(enc::initEncLayout(owner.layout, cfg));
+  owner.allocArena();
+
+  enc::Session<EncMockOwner> s(owner, owner.layout);
+  CHECK(s.openAndStart(0x564500a1u, cfg) == 0);
+  auto *pDbgLvl = owner.findProp(enc::kPropDebugLogLevel, enc::kPortNone);
+  auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
+  auto *pStage = owner.findProp(enc::kPropStage, enc::kPortNone);
+  auto *pProf = owner.findProp(enc::kPropProfile, enc::kPortBitstream);
+  auto *pLvl = owner.findProp(enc::kPropLevel, enc::kPortBitstream);
+  auto *pRc = owner.findProp(enc::kPropRateControl, enc::kPortBitstream);
+  CHECK(pDbgLvl && pDbgLvl->data[0] == 0x3fu);
+  CHECK(pPipe && pPipe->data[0] == 1u);
+  CHECK(pStage && pStage->data[0] == 1u);
+  CHECK(pProf && pProf->data[0] == 2u);
+  CHECK(pLvl && pLvl->data[0] == 12u);
+  CHECK(pRc && pRc->data[0] == enc::kRateControlCbrCfr);
+  CHECK(!owner.findProp(enc::kPropCabacSession, enc::kPortBitstream));
+  CHECK(!owner.findProp(enc::kPropTotalPeakBitrate, enc::kPortBitstream));
+  CHECK(!owner.findProp(enc::kPropComvBufCount, enc::kPortBitstream));
+  CHECK(!owner.findProp(enc::kPropSignalColorInfo, enc::kPortRaw));
+  CHECK(!owner.findProp(enc::kPropTimeDeltaRc, enc::kPortBitstream));
+  CHECK(s.shutdown() == 0);
+
+  // HEVC skip-tier override + bitrate-aware auto-level at 25 Mbps.
+  EncMockOwner ownerHevc;
+  enc::Config hcfg;
+  hcfg.codec = enc::Codec::Hevc;
+  hcfg.width = 1920;
+  hcfg.height = 1080;
+  hcfg.bitrate = 25000000u;
+  hcfg.fps = 30u;
+  hcfg.diagFlags = enc::kEncFlagSkipTier;
+  CHECK(enc::initEncLayout(ownerHevc.layout, hcfg));
+  ownerHevc.allocArena();
+  enc::Session<EncMockOwner> sh(ownerHevc, ownerHevc.layout);
+  CHECK(sh.openAndStart(0x564500a2u, hcfg) == 0);
+  auto *hLvl = ownerHevc.findProp(enc::kPropLevel, enc::kPortBitstream);
+  CHECK(hLvl && hLvl->data[0] == 7u); // bumped L4.0 -> L5.0 for 25 Mbps
+  CHECK(!ownerHevc.findProp(enc::kPropTier, enc::kPortBitstream));
+  CHECK(sh.shutdown() == 0);
 }
 
 static void testEncHfiGen2Contract()
 {
   testAutoLevels();
-  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 1920, 1080);
+  // Full 6-case matrix: 720p/1080p/4K x AVC/HEVC, plus 2048x1088 HEVC.
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 1280, 720);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 1280, 720);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 1920, 1080);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 1920, 1080);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 2048, 1088);
-  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 3840, 2160);
   testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Avc, 3840, 2160);
+  testEncHfiGen2ContractForCodec(pianovideo::encode::Codec::Hevc, 3840, 2160);
+  testEncDiagOverrides();
   testEncHfiGen2ErrorAndDiag();
 }
 

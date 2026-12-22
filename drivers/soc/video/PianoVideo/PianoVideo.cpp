@@ -43,6 +43,10 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+// <sys/sysctl.h> transitively pulls <sys/proc.h>'s global `struct session`, which collides with pianovideo::session.
+#define session xnu_bsd_proc_session
+#include <sys/sysctl.h>
+#undef session
 #include <stdarg.h>
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750ScmLock.h>
@@ -82,6 +86,8 @@ struct Args {
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
   uint32_t irq, directMode, oppMin, oppMax, vp9, av1, hevc10, av110, coherent;
+  uint32_t encPipe, encStage, encDbgMask, encFlags;
+  int32_t encProfile, encLevel;
 };
 Args gArgs;
 extern "C" int piano_video_vt_attach(void);
@@ -89,6 +95,12 @@ extern "C" int piano_video_vt_attach(void);
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
   uint32_t v = fallback;
+  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
+  return v;
+}
+int32_t bootArgI32(const char *name, int32_t fallback)
+{
+  int32_t v = fallback;
   if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
   return v;
 }
@@ -127,6 +139,66 @@ void readArgs()
   gArgs.hevc10 = bootArg("piano-video-hevc10", 1u) ? 1u : 0u;
   gArgs.av110 = bootArg("piano-video-av110", 1u) ? 1u : 0u;
   gArgs.coherent = bootArg("piano-video-coherent", kSmmuDmaCoherent ? 1u : 0u) ? 1u : 0u;
+  gArgs.encPipe = clampArg("piano-video-enc-pipe", 0u, encode::kEncPipes);
+  gArgs.encStage = clampArg("piano-video-enc-stage", 0u, 2u);
+  gArgs.encProfile = bootArgI32("piano-video-enc-profile", -1);
+  gArgs.encLevel = bootArgI32("piano-video-enc-level", -1);
+  gArgs.encDbgMask = bootArg("piano-video-enc-dbg-mask", encode::kDebugLogErrFatalHigh);
+  gArgs.encFlags = bootArg("piano-video-enc-flags", 0u);
+}
+
+// Runtime encoder diagnostic sysctls (machdep.piano_video_enc_*): zero-rebuild bisecting on live silicon.
+struct EncSysctlEntry {
+  struct sysctl_oid oid;
+  const char *name;
+  const char *descr;
+  int32_t *valPtr;
+  int32_t minVal;
+  int32_t maxVal;
+};
+bool gEncSysctlsRegistered = false;
+int encDiagSysctlHandler(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req)
+{
+  auto *entry = static_cast<EncSysctlEntry *>(arg1);
+  if (!entry || !entry->valPtr) return EINVAL;
+  int32_t v = __atomic_load_n(entry->valPtr, __ATOMIC_RELAXED);
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (v < entry->minVal || v > entry->maxVal) return EINVAL;
+  __atomic_store_n(entry->valPtr, v, __ATOMIC_RELAXED);
+  return 0;
+}
+EncSysctlEntry gEncSysctls[6] = {
+    {{}, "piano_video_enc_pipe", "PianoVideo enc kPropPipe override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encPipe), 0, int32_t(encode::kEncPipes)},
+    {{}, "piano_video_enc_stage", "PianoVideo enc kPropStage override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encStage), 0, 2},
+    {{}, "piano_video_enc_profile", "PianoVideo enc kPropProfile override (-1=auto)", &gArgs.encProfile, -1, 0x7fffffff},
+    {{}, "piano_video_enc_level", "PianoVideo enc kPropLevel override (-1=auto)", &gArgs.encLevel, -1, 0x7fffffff},
+    {{}, "piano_video_enc_dbg_mask", "PianoVideo enc Q2 debug log mask (default 0x0b)", reinterpret_cast<int32_t *>(&gArgs.encDbgMask), 0, 0x7fffffff},
+    {{}, "piano_video_enc_flags", "PianoVideo enc diag skip/mode bitmask (0=default)", reinterpret_cast<int32_t *>(&gArgs.encFlags), 0, 0x7fffffff},
+};
+void registerEncSysctls()
+{
+  if (gEncSysctlsRegistered) return;
+  for (auto &e : gEncSysctls) {
+    bzero(&e.oid, sizeof e.oid);
+    e.oid.oid_parent = &sysctl__machdep_children;
+    e.oid.oid_number = OID_AUTO;
+    e.oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    e.oid.oid_arg1 = &e;
+    e.oid.oid_name = e.name;
+    e.oid.oid_handler = encDiagSysctlHandler;
+    e.oid.oid_fmt = "I";
+    e.oid.oid_descr = e.descr;
+    e.oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&e.oid);
+  }
+  gEncSysctlsRegistered = true;
+}
+void unregisterEncSysctls()
+{
+  if (!gEncSysctlsRegistered) return;
+  for (auto &e : gEncSysctls) sysctl_unregister_oid(&e.oid);
+  gEncSysctlsRegistered = false;
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -2370,6 +2442,12 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     ec.fps = cfg->fps;
     ec.gop = cfg->gop;
     ec.realTime = cfg->realTime;
+    ec.diagPipe = __atomic_load_n(&gArgs.encPipe, __ATOMIC_RELAXED);
+    ec.diagStage = __atomic_load_n(&gArgs.encStage, __ATOMIC_RELAXED);
+    ec.diagProfile = __atomic_load_n(&gArgs.encProfile, __ATOMIC_RELAXED);
+    ec.diagLevel = __atomic_load_n(&gArgs.encLevel, __ATOMIC_RELAXED);
+    ec.diagDbgMask = __atomic_load_n(&gArgs.encDbgMask, __ATOMIC_RELAXED);
+    ec.diagFlags = __atomic_load_n(&gArgs.encFlags, __ATOMIC_RELAXED);
     if (!encode::initEncLayout(o->core.layout, ec)) { delete o; (void)closeEncoderLocked(sid); return -22; }
     gNativeEncOwner = o;
     o->cfg = *cfg;
@@ -2377,7 +2455,9 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     opt.level = 6;
     opt.customLayout = true;
     opt.mmcxFloor = gArgs.mmcxFloor;
-    const unsigned baseEncOpp = opp::selectBase(ec.width, ec.height, ec.fps, 8u, true);
+    const unsigned baseEncOpp = (ec.diagFlags & encode::kEncFlagForceOppMax)
+        ? (opp::kCount - 1u)
+        : opp::selectBase(ec.width, ec.height, ec.fps, 8u, true);
     opt.targetOpp = opp::clampOpp(baseEncOpp, gArgs.oppMin, gArgs.oppMax);
     int rc = o->core.run(opt);
     o->prepared = (rc == 0);
@@ -2550,6 +2630,7 @@ class PianoVideo : public IOService {
   }
   void stop(IOService *provider) override {
     if (gArgs.level == 6) {
+      unregisterEncSysctls();
       __atomic_store_n(&gVideoStopping, true, __ATOMIC_RELEASE);
       PMstop();
       if (gIdleCall) {
@@ -2593,6 +2674,7 @@ bool PianoVideo::start(IOService *provider)
       return false;
     }
     gVideoService=this;
+    registerEncSysctls();
     note("V6 multi-session streaming ready level 6 slots=%u arena=%uMiB wired<=%uMiB px<=%llu credits8 inputs2 RAW-reuse descriptor-WC 1",
          stream::kMaxDecoderSlots, session::kMaxArenaBytes >> 20, geometry::kMultiSessionWiredBudgetBytes >> 20,
          (unsigned long long)geometry::kMultiSessionPixelBudget);
