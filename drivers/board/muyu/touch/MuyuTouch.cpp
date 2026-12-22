@@ -360,6 +360,10 @@ volatile uint32_t gSpiIrqEnabled = 1u;     // default 1 with StormGuard + timeou
 volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
 volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
 volatile uint32_t gActiveDiv = 1u;         // default 1 (valid 1..4; coalesces steady-state MOVE only)
+volatile uint32_t gDeadband = 0u;          // default 0 (valid 0..512 HID units)
+volatile uint32_t gMinIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs; // default 7800 us (valid 0..20000)
+volatile uint32_t gUseHwTs = 1u;           // default 1 (handleReportWithTime; 0=handleReport)
+constexpr uint32_t kMaxDeadband = 512u;
 #endif
 
 }  // namespace
@@ -461,6 +465,9 @@ private:
     static int dozeRearmSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
     static int idleDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
     static int activeDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int deadbandSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int minIntervalUsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int useHwTsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
     static int statsSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req);
     void registerSysctls();
     void unregisterSysctls();
@@ -475,7 +482,9 @@ private:
     void wakePowerWaiters();
     bool publishNative(const char *uuid);
     void unpublishNative();
+    bool deliverRawReport(const uint8_t bytes[kScreenReportBytes], uint64_t scanAbs);
     void deliverNative(const NativeOut &o, uint64_t scanAbs = 0);
+    void flushPendingMove(uint64_t nowUs, bool force);
     void cancelActiveTouches();
     void notifyGpuInput();
     bool clockOn();
@@ -541,11 +550,15 @@ private:
     uint64_t gpuPerfLookupNs = 0;
     NativeRouter nativeRouter{};
     ActiveMoveDivider activeMoveDiv{};
+    MoveLatchCoalescer moveLatch{};
+    ReportTimingStats reportStats{};
+    uint32_t lastActiveMask = 0;
     uint32_t rotMode = 0;
     uint32_t quit = 0;
     uint32_t running = 0;
-    uint32_t nativeSent = 0;
-    uint32_t nativeErrors = 0;
+    volatile uint32_t nativeSent = 0;
+    volatile uint32_t nativeErrors = 0;
+    volatile uint64_t statDupSkipped = 0;
 #ifdef KERNEL
     pianoirq::SpiLine spiIrqLine{};
     volatile uint32_t spiIrqWaiting = 0;
@@ -573,6 +586,9 @@ private:
     struct sysctl_oid oidDozeRearm{};
     struct sysctl_oid oidIdleDiv{};
     struct sysctl_oid oidActiveDiv{};
+    struct sysctl_oid oidDeadband{};
+    struct sysctl_oid oidMinIntervalUs{};
+    struct sysctl_oid oidUseHwTs{};
     struct sysctl_oid oidStats{};
     bool sysctlsRegistered = false;
 #endif
@@ -701,11 +717,16 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
                        !__atomic_load_n(&spiIrqFallback, __ATOMIC_ACQUIRE);
     const bool tlmmOn = __atomic_load_n(&tlmmIrqLive, __ATOMIC_ACQUIRE) != 0u;
     const char *mode = (spiOn && tlmmOn) ? "spi-irq+tlmm" : spiOn ? "spi-irq" : tlmmOn ? "tlmm-irq" : "poll";
+    const uint64_t totalCoalesced =
+        __atomic_load_n(&activeMoveDiv.coalesced, __ATOMIC_RELAXED) +
+        __atomic_load_n(&moveLatch.coalesced, __ATOMIC_RELAXED);
     snprintf(buf, size,
              "spi_irq_on=%u spi_irqs=%llu spi_timeouts=%llu spi_fallbacks=%u "
              "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u direct_reads=%u page_writes=%u mode=%s "
              "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u "
-             "active_div=%u active_coalesced=%llu",
+             "active_div=%u active_coalesced=%llu native_sent=%u dup_skipped=%llu "
+             "min_interval_us=%u min_inter_report_us=%llu bursts_under_6ms=%llu reports_per_sec=%u "
+             "deadband=%u use_hw_ts=%u",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -725,7 +746,15 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              static_cast<unsigned long long>(__atomic_load_n(&statHoldsBridged, __ATOMIC_RELAXED)),
              __atomic_load_n(&statBadHdr, __ATOMIC_RELAXED),
              __atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE),
-             static_cast<unsigned long long>(__atomic_load_n(&activeMoveDiv.coalesced, __ATOMIC_RELAXED)));
+             static_cast<unsigned long long>(totalCoalesced),
+             __atomic_load_n(&nativeSent, __ATOMIC_RELAXED),
+             static_cast<unsigned long long>(__atomic_load_n(&statDupSkipped, __ATOMIC_RELAXED)),
+             __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&reportStats.minInterReportUs, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&reportStats.burstsUnder6ms, __ATOMIC_RELAXED)),
+             __atomic_load_n(&reportStats.reportsPerSec, __ATOMIC_RELAXED),
+             __atomic_load_n(&gDeadband, __ATOMIC_ACQUIRE),
+             __atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE));
 }
 
 int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
@@ -802,6 +831,57 @@ int MuyuTouchHID::activeDivSysctl(struct sysctl_oid *oid, void *, int, struct sy
     return 0;
 }
 
+int MuyuTouchHID::deadbandSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gDeadband, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value < 0 || value > static_cast<int>(kMaxDeadband)) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gDeadband, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int MuyuTouchHID::minIntervalUsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value < 0 || value > static_cast<int>(MoveLatchCoalescer::kMaxMinIntervalUs)) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gMinIntervalUs, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
+int MuyuTouchHID::useHwTsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value != 0 && value != 1) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gUseHwTs, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
 int MuyuTouchHID::statsSysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *req)
 {
     const auto *self = static_cast<const MuyuTouchHID *>(arg1);
@@ -863,6 +943,39 @@ void MuyuTouchHID::registerSysctls()
     oidActiveDiv.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oidActiveDiv);
 
+    bzero(&oidDeadband, sizeof(oidDeadband));
+    oidDeadband.oid_parent = &sysctl__machdep_children;
+    oidDeadband.oid_number = OID_AUTO;
+    oidDeadband.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidDeadband.oid_name = "muyu_touch_deadband";
+    oidDeadband.oid_handler = deadbandSysctl;
+    oidDeadband.oid_fmt = "I";
+    oidDeadband.oid_descr = "MuyuTouch stationary MOVE deadband in HID units (0..512; default 0)";
+    oidDeadband.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidDeadband);
+
+    bzero(&oidMinIntervalUs, sizeof(oidMinIntervalUs));
+    oidMinIntervalUs.oid_parent = &sysctl__machdep_children;
+    oidMinIntervalUs.oid_number = OID_AUTO;
+    oidMinIntervalUs.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidMinIntervalUs.oid_name = "muyu_touch_min_interval_us";
+    oidMinIntervalUs.oid_handler = minIntervalUsSysctl;
+    oidMinIntervalUs.oid_fmt = "I";
+    oidMinIntervalUs.oid_descr = "MuyuTouch latching MOVE min interval in us (0..20000; default 7800; 0=off)";
+    oidMinIntervalUs.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidMinIntervalUs);
+
+    bzero(&oidUseHwTs, sizeof(oidUseHwTs));
+    oidUseHwTs.oid_parent = &sysctl__machdep_children;
+    oidUseHwTs.oid_number = OID_AUTO;
+    oidUseHwTs.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidUseHwTs.oid_name = "muyu_touch_use_hw_ts";
+    oidUseHwTs.oid_handler = useHwTsSysctl;
+    oidUseHwTs.oid_fmt = "I";
+    oidUseHwTs.oid_descr = "MuyuTouch HID report timestamp mode (1=handleReportWithTime, 0=handleReport)";
+    oidUseHwTs.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidUseHwTs);
+
     bzero(&oidStats, sizeof(oidStats));
     oidStats.oid_parent = &sysctl__machdep_children;
     oidStats.oid_number = OID_AUTO;
@@ -884,6 +997,9 @@ void MuyuTouchHID::unregisterSysctls()
         return;
     }
     sysctl_unregister_oid(&oidStats);
+    sysctl_unregister_oid(&oidUseHwTs);
+    sysctl_unregister_oid(&oidMinIntervalUs);
+    sysctl_unregister_oid(&oidDeadband);
     sysctl_unregister_oid(&oidActiveDiv);
     sysctl_unregister_oid(&oidIdleDiv);
     sysctl_unregister_oid(&oidDozeRearm);
@@ -1157,39 +1273,61 @@ void MuyuTouchHID::notifyGpuInput()
     }
 }
 
-void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
+bool MuyuTouchHID::deliverRawReport(const uint8_t bytes[kScreenReportBytes], uint64_t scanAbs)
 {
-    bool delivered = false;
-    for (unsigned i = 0; i < o.count; ++i) {
-        // Only the pump submits these synchronous HID reports.
-        auto *report = nativeReport;
-        memcpy(report->getBytesNoCopy(), o.report[i], kScreenReportBytes);
-        MuyuTouchScreenHID *target = nullptr;
-        if (screenLock) {
-            IOLockLock(screenLock);
-            target = screen;
-            if (target) {
-                target->retain();
-            }
-            IOLockUnlock(screenLock);
+    // Only the pump submits these synchronous HID reports.
+    auto *report = nativeReport;
+    memcpy(report->getBytesNoCopy(), bytes, kScreenReportBytes);
+    MuyuTouchScreenHID *target = nullptr;
+    if (screenLock) {
+        IOLockLock(screenLock);
+        target = screen;
+        if (target) {
+            target->retain();
         }
-        uint64_t ts = scanAbs ? scanAbs : mach_absolute_time();
+        IOLockUnlock(screenLock);
+    }
+    const uint64_t now = mach_absolute_time();
+    uint64_t ts = scanAbs ? scanAbs : now;
+#ifdef KERNEL
+    const bool useHwTs = shouldUseHwTimestamp(__atomic_load_n(&gUseHwTs, __ATOMIC_ACQUIRE));
+#else
+    const bool useHwTs = true;
+#endif
+    if (useHwTs) {
         if (ts <= lastReportAbs) {
             ts = lastReportAbs + 1u;
         }
         lastReportAbs = ts;
-        const IOReturn rc = target ? target->handleReportWithTime(ts, report) : kIOReturnOffline;
-        if (target) {
-            target->release();
-        }
-        if (rc == kIOReturnOffline) {
-            continue;
-        }
-        __atomic_add_fetch(&nativeSent, 1u, __ATOMIC_RELAXED);
-        if (rc == kIOReturnSuccess) {
+    }
+    const IOReturn rc = target
+        ? (useHwTs ? target->handleReportWithTime(ts, report) : target->handleReport(report))
+        : kIOReturnOffline;
+    if (target) {
+        target->release();
+    }
+    if (rc == kIOReturnOffline) {
+        return false;
+    }
+    __atomic_add_fetch(&nativeSent, 1u, __ATOMIC_RELAXED);
+    uint64_t deliverNs = 0;
+    absolutetime_to_nanoseconds(now, &deliverNs);
+    reportStats.recordDelivery(deliverNs / 1000ULL);
+    if (rc == kIOReturnSuccess) {
+        return true;
+    }
+    if (__atomic_add_fetch(&nativeErrors, 1u, __ATOMIC_RELAXED) <= 5) {
+        IOLog("MuyuTouch: handleReport %#x\n", rc);
+    }
+    return false;
+}
+
+void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
+{
+    bool delivered = false;
+    for (unsigned i = 0; i < o.count; ++i) {
+        if (deliverRawReport(o.report[i], scanAbs)) {
             delivered = true;
-        } else if (__atomic_add_fetch(&nativeErrors, 1u, __ATOMIC_RELAXED) <= 5) {
-            IOLog("MuyuTouch: handleReport %#x\n", rc);
         }
     }
     if (delivered) {
@@ -1198,9 +1336,28 @@ void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
     }
 }
 
+void MuyuTouchHID::flushPendingMove(uint64_t nowUs, bool force)
+{
+#ifdef KERNEL
+    const uint32_t minIntervalUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t minIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs;
+#endif
+    uint8_t report[kScreenReportBytes];
+    uint64_t scanAbs = 0;
+    if (moveLatch.flushDue(nowUs, minIntervalUs, force, report, scanAbs)) {
+        if (deliverRawReport(report, scanAbs)) {
+            thermalPerf.notify(pianoperf::kTouch);
+            notifyGpuInput();
+        }
+    }
+}
+
 void MuyuTouchHID::cancelActiveTouches()
 {
     activeMoveDiv.reset();
+    moveLatch.reset();
+    lastActiveMask = 0u;
     if (nativeIdle(nativeRouter)) {
         return;
     }
@@ -1832,8 +1989,21 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
         st.lastX = nc[firstFinger].x;
         st.lastY = nc[firstFinger].y;
     }
+#ifdef KERNEL
+    const uint32_t deadband = __atomic_load_n(&gDeadband, __ATOMIC_ACQUIRE);
+    const uint32_t activeDiv = __atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE);
+    const uint32_t minIntervalUs = __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE);
+#else
+    const uint32_t deadband = 0u;
+    const uint32_t activeDiv = 1u;
+    const uint32_t minIntervalUs = MoveLatchCoalescer::kDefaultMinIntervalUs;
+#endif
+    uint64_t frameNs = 0;
+    absolutetime_to_nanoseconds(scanAbs ? scanAbs : mach_absolute_time(), &frameNs);
+    const uint64_t frameUs = frameNs / 1000ULL;
     NativeOut no;
-    nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
+    nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no, deadband);
+    __atomic_store_n(&statDupSkipped, static_cast<uint64_t>(nativeRouter.dupSkipped), __ATOMIC_RELAXED);
     if (no.count) {
         uint32_t activeMask = 0u;
         for (unsigned s = 0; s < kScreenSlots; ++s) {
@@ -1841,14 +2011,18 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
                 activeMask |= (1u << s);
             }
         }
-#ifdef KERNEL
-        const uint32_t activeDiv = __atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE);
-#else
-        const uint32_t activeDiv = 1u;
-#endif
+        const bool stateChange = (no.noteCount > 0u) || (activeMask != lastActiveMask);
+        lastActiveMask = activeMask;
         if (activeMoveDiv.shouldDeliver(activeDiv, no.count, no.noteCount, activeMask)) {
-            deliverNative(no, scanAbs);
+            const bool bypass = stateChange || (activeMask == 0u) || (no.count > 1u);
+            if (moveLatch.submitMove(no.report[no.count - 1u], scanAbs, frameUs, minIntervalUs, bypass)) {
+                deliverNative(no, scanAbs);
+            }
+        } else {
+            flushPendingMove(frameUs, false);
         }
+    } else {
+        flushPendingMove(frameUs, false);
     }
     if (firstFinger >= 0 && st.loggedTouches < 5) {
         ++st.loggedTouches;
@@ -1979,11 +2153,20 @@ void MuyuTouchHID::pump()
             // read the THP frame directly in ONE transfer (zero redundant nvt_peek_frame_header()
             // pre-reads and zero redundant page writes when already on event_buf's page).
             if (IrqPumpPolicy::shouldWaitBeforeRead(irqPin.live(), missGuard.dead, lastCounter)) {
+                flushPendingMove(nowNs() / 1000ULL, false);
                 const uint32_t seen = irqPin.gen();
                 irqPin.arm();
                 bool wokeByIrq = true;
                 if (!irqPin.latched()) {
-                    const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                    unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                    if (moveLatch.hasPending) {
+                        const uint32_t remUs = moveLatch.remainingUs(
+                            nowNs() / 1000ULL, __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE));
+                        const unsigned capMs = remUs == 0u ? 1u : (remUs + 999u) / 1000u;
+                        if (capMs < waitMs) {
+                            waitMs = capMs;
+                        }
+                    }
                     wokeByIrq = irqPin.wait(seen, waitMs);
                 }
                 scanAbs = mach_absolute_time();
@@ -1995,6 +2178,7 @@ void MuyuTouchHID::pump()
                 if (isDisplayOff()) {
                     continue;
                 }
+                flushPendingMove(nowNs() / 1000ULL, false);
                 if (wokeByIrq) {
                     missGuard.delivered();
                     checkedAfterTimeout = false;
@@ -2068,7 +2252,20 @@ void MuyuTouchHID::pump()
             }
             const unsigned counter = nvt_peek_counter(header);
             if (counter == lastCounter) {
-                IOSleep(preActive ? kActivePollMs : kIdlePollMs);
+                const uint64_t pollUs = nowNs() / 1000ULL;
+                flushPendingMove(pollUs, false);
+                unsigned sleepMs = preActive ? kActivePollMs : kIdlePollMs;
+#ifdef KERNEL
+                if (moveLatch.hasPending) {
+                    const uint32_t remUs = moveLatch.remainingUs(
+                        pollUs, __atomic_load_n(&gMinIntervalUs, __ATOMIC_ACQUIRE));
+                    const unsigned capMs = remUs == 0u ? 1u : (remUs + 999u) / 1000u;
+                    if (capMs < sleepMs) {
+                        sleepMs = capMs;
+                    }
+                }
+#endif
+                IOSleep(sleepMs);
                 continue;
             }
             const unsigned peekType = nvt_peek_type(header);
@@ -2229,6 +2426,21 @@ void MuyuTouchHID::worker()
         }
         __atomic_store_n(&gActiveDiv, div, __ATOMIC_RELEASE);
     }
+    {
+        uint32_t db = bootArgU32("muyu-touch-deadband", 0);
+        if (db > kMaxDeadband) {
+            db = kMaxDeadband;
+        }
+        __atomic_store_n(&gDeadband, db, __ATOMIC_RELEASE);
+    }
+    {
+        uint32_t minUs = bootArgU32("muyu-touch-min-interval-us", MoveLatchCoalescer::kDefaultMinIntervalUs);
+        if (minUs > MoveLatchCoalescer::kMaxMinIntervalUs) {
+            minUs = MoveLatchCoalescer::kMaxMinIntervalUs;
+        }
+        __atomic_store_n(&gMinIntervalUs, minUs, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gUseHwTs, bootArgU32("muyu-touch-use-hw-ts", 1) ? 1u : 0u, __ATOMIC_RELEASE);
 #endif
 
     char uuid[40] = {};

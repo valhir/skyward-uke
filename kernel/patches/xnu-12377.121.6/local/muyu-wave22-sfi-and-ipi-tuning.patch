@@ -141,7 +141,12 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
 index b2aae03..032195b 100644
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -136,6 +136,10 @@
+@@ -132,10 +132,15 @@
+ #include <os/atomic_private.h>
+ #include <os/log.h>
+ 
++static TUNABLE(uint32_t, piano_ipi_stats_en, "piano-ipi-stats", 0);
+ 
  struct sched_statistics PERCPU_DATA(sched_stats);
  bool sched_stats_active;
  
@@ -152,28 +157,32 @@ index b2aae03..032195b 100644
  TUNABLE(bool, cpulimit_affects_quantum, "cpulimit_affects_quantum", true);
  
  TUNABLE(uint32_t, nonurgent_preemption_timer_us, "nonurgent_preemption_timer", 50); /* microseconds */
-@@ -1550,6 +1554,7 @@ thread_stop(
+@@ -1550,6 +1555,9 @@ thread_stop(
  			assert(thread->state & TH_RUN);
  			processor_t processor = thread->chosen_processor;
  			assert(processor != PROCESSOR_NULL);
-+			os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
  			cause_ast_check(processor);
  		}
  
-@@ -1658,6 +1663,7 @@ thread_wait(
+@@ -1658,6 +1666,9 @@ thread_wait(
  		if (oncpu) {
  			assert(thread->state & TH_RUN);
  			processor = thread->chosen_processor;
-+			os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
  			cause_ast_check(processor);
  		}
  
-@@ -4445,6 +4451,30 @@ sched_ipi_action(processor_t dst, thread_t thread, sched_ipi_event_t event)
+@@ -4445,6 +4456,30 @@ sched_ipi_action(processor_t dst, thread_t thread, sched_ipi_event_t event)
  	default:
  		processor_set_pending_AST_URGENT(pset, dst, thread, SCHED_AST_URGENT_SET_REASON_IPI_DEFAULT);
  		atomic_bit_set(&pset->pending_AST_PREEMPT_cpu_mask, dst->cpu_id, memory_order_relaxed);
 +#if !SCHED_TEST_HARNESS
-+		if (ipi_type == SCHED_IPI_IMMEDIATE) {
++		if (__improbable(piano_ipi_stats_en) && ipi_type == SCHED_IPI_IMMEDIATE) {
 +			unsigned ast_bkt = 4;
 +			switch (event) {
 +			case SCHED_IPI_EVENT_PREEMPT:
@@ -199,7 +208,7 @@ index b2aae03..032195b 100644
  		break;
  	}
  	return ipi_type;
-@@ -4594,7 +4624,16 @@ processor_setrun(
+@@ -4594,7 +4629,16 @@ processor_setrun(
  			processor_set_pending_AST_URGENT(pset, processor, thread, SCHED_AST_URGENT_SET_REASON_SETRUN_PREEMPT);
  		} else if (processor->state == PROCESSOR_RUNNING &&
  		    (thread->sched_pri >= processor->current_pri)) {
@@ -217,19 +226,23 @@ index b2aae03..032195b 100644
  		}
  	} else {
  		/*
-@@ -6095,6 +6134,7 @@ set_sched_pri(
+@@ -6095,6 +6139,9 @@ set_sched_pri(
  		    processor != PROCESSOR_NULL &&
  		    processor != current_processor() &&
  		    processor->active_thread == thread) {
-+			os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
  			cause_ast_check(processor);
  		}
  	}
-@@ -7136,6 +7176,7 @@ thread_set_eager_preempt(thread_t thread)
+@@ -7136,6 +7183,9 @@ thread_set_eager_preempt(thread_t thread)
  		if (last_processor != PROCESSOR_NULL &&
  		    last_processor->state == PROCESSOR_RUNNING &&
  		    last_processor->active_thread == thread) {
-+			os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			if (__improbable(piano_ipi_stats_en)) {
++				os_atomic_inc(&piano_ast_src_stats[4], relaxed);
++			}
  			cause_ast_check(last_processor);
  		}
  

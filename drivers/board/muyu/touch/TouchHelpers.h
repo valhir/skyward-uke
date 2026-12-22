@@ -7,6 +7,7 @@
 #define MUYU_TOUCH_HELPERS_H
 
 #include <stdint.h>
+#include "TouchScreenHid.h"
 
 extern "C" {
 #include "GeniSpi.h"
@@ -330,6 +331,146 @@ struct ActiveMoveDivider {
         }
         __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
         return false;
+    }
+};
+
+// Time-window latching coalescer for steady-state MOVE-only HID reports:
+//   - DOWN, UP, Cancel, Palm, Full, or any contact-mask transition ALWAYS deliver
+//     immediately (0 latency), discard any stale latched MOVE, and reset the window timer.
+//   - Steady-state MOVE arriving < minIntervalUs since the last delivered report is
+//     LATCHED (latest report bytes & scanAbs preserved, never dropped).
+//   - When the window expires (either on next frame or pump timeout), flushDue() emits
+//     the latched final resting position so it is never stranded.
+struct MoveLatchCoalescer {
+    static constexpr uint32_t kDefaultMinIntervalUs = 7800u;
+    static constexpr uint32_t kMaxMinIntervalUs = 20000u;
+
+    bool hasPending = false;
+    uint8_t pendingReport[kScreenReportBytes] = {};
+    uint64_t pendingScanAbs = 0;
+    uint64_t lastDeliverUs = 0;
+    bool haveLastDeliver = false;
+    volatile uint64_t coalesced = 0;
+
+    void reset()
+    {
+        hasPending = false;
+        pendingScanAbs = 0;
+        lastDeliverUs = 0;
+        haveLastDeliver = false;
+    }
+
+    bool submitMove(const uint8_t report[kScreenReportBytes], uint64_t scanAbs,
+                    uint64_t nowUs, uint32_t minIntervalUs, bool bypass)
+    {
+        if (bypass || minIntervalUs == 0u || !haveLastDeliver ||
+            nowUs < lastDeliverUs || (nowUs - lastDeliverUs) >= minIntervalUs) {
+            hasPending = false;
+            pendingScanAbs = 0;
+            lastDeliverUs = nowUs;
+            haveLastDeliver = true;
+            return true;
+        }
+        for (size_t i = 0; i < kScreenReportBytes; ++i) {
+            pendingReport[i] = report[i];
+        }
+        pendingScanAbs = scanAbs;
+        hasPending = true;
+        __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+
+    bool flushDue(uint64_t nowUs, uint32_t minIntervalUs, bool force,
+                  uint8_t outReport[kScreenReportBytes], uint64_t &outScanAbs)
+    {
+        if (!hasPending) {
+            return false;
+        }
+        if (!force && minIntervalUs > 0u && haveLastDeliver &&
+            nowUs >= lastDeliverUs && (nowUs - lastDeliverUs) < minIntervalUs) {
+            return false;
+        }
+        for (size_t i = 0; i < kScreenReportBytes; ++i) {
+            outReport[i] = pendingReport[i];
+        }
+        outScanAbs = pendingScanAbs;
+        hasPending = false;
+        pendingScanAbs = 0;
+        lastDeliverUs = nowUs;
+        haveLastDeliver = true;
+        return true;
+    }
+
+    uint32_t remainingUs(uint64_t nowUs, uint32_t minIntervalUs) const
+    {
+        if (!hasPending || minIntervalUs == 0u || !haveLastDeliver ||
+            nowUs < lastDeliverUs || (nowUs - lastDeliverUs) >= minIntervalUs) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(minIntervalUs - (nowUs - lastDeliverUs));
+    }
+};
+
+// Toggle helper for live A/B comparison of handleReportWithTime(scanAbs, report) vs handleReport(report).
+inline bool shouldUseHwTimestamp(uint32_t useHwTs)
+{
+    return useHwTs != 0u;
+}
+
+// Atomic inter-report timing and burst telemetry exported via machdep.muyu_touch_stats.
+struct ReportTimingStats {
+    static constexpr uint64_t kBurstThresholdUs = 6000u;
+
+    uint64_t lastReportUs = 0;
+    uint64_t windowStartUs = 0;
+    uint32_t windowCount = 0;
+    bool haveLastReport = false;
+    bool haveWindow = false;
+
+    volatile uint64_t minInterReportUs = 0;
+    volatile uint64_t burstsUnder6ms = 0;
+    volatile uint32_t reportsPerSec = 0;
+
+    void reset()
+    {
+        lastReportUs = 0;
+        windowStartUs = 0;
+        windowCount = 0;
+        haveLastReport = false;
+        haveWindow = false;
+        __atomic_store_n(&minInterReportUs, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&burstsUnder6ms, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&reportsPerSec, 0u, __ATOMIC_RELAXED);
+    }
+
+    void recordDelivery(uint64_t nowUs)
+    {
+        if (haveLastReport && nowUs >= lastReportUs) {
+            const uint64_t dtUs = nowUs - lastReportUs;
+            const uint64_t curMin = __atomic_load_n(&minInterReportUs, __ATOMIC_RELAXED);
+            if (curMin == 0u || dtUs < curMin) {
+                __atomic_store_n(&minInterReportUs, dtUs, __ATOMIC_RELAXED);
+            }
+            if (dtUs < kBurstThresholdUs) {
+                __atomic_fetch_add(&burstsUnder6ms, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        lastReportUs = nowUs;
+        haveLastReport = true;
+        if (!haveWindow || nowUs < windowStartUs) {
+            windowStartUs = nowUs;
+            windowCount = 1u;
+            haveWindow = true;
+            return;
+        }
+        ++windowCount;
+        const uint64_t elapsedUs = nowUs - windowStartUs;
+        if (elapsedUs >= 1000000ULL) {
+            const uint32_t rps = static_cast<uint32_t>((static_cast<uint64_t>(windowCount) * 1000000ULL) / elapsedUs);
+            __atomic_store_n(&reportsPerSec, rps, __ATOMIC_RELAXED);
+            windowStartUs = nowUs;
+            windowCount = 0u;
+        }
     }
 };
 
