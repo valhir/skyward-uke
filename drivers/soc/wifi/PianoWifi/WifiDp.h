@@ -947,7 +947,8 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   b.length = length;
   b.busy = true;
   uint8_t *e = r.va + r.ours * r.words * 4;
-  const uint32_t csumBits = dpTclCksumBits(csumFlags);
+  const bool isEapol = length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e;
+  const uint32_t csumBits = isEapol ? 0u : dpTclCksumBits(csumFlags);
   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
   put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
@@ -970,7 +971,7 @@ inline bool dpStageTx(Dp &dp, const uint8_t *frame, uint32_t length, uint32_t cs
   ++dp.st.txFrames;
   dp.st.txBytes += length;
   if (csumBits) ++dp.st.txCsumOffload;
-  if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+  if (isEapol) ++dp.st.txEapol;
   return true;
 }
 

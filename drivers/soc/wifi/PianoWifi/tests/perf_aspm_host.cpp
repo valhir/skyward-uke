@@ -192,6 +192,19 @@ void testCoherentGatingAndDoorbellCoalescing()
   assert(dp.st.txCacheCleans == 1);
   assert(sc.devCleans == 2);  // payload + descriptor
   assert(mmio.writes == 2);
+
+  // Defense-in-depth: EAPOL TX MUST force csumBits == 0 even if caller passed checksum flags.
+  uint8_t eapol[64] = {};
+  eapol[12] = 0x88; eapol[13] = 0x8e;
+  const uint32_t csumBefore = dp.st.txCsumOffload;
+  const uint32_t eapolBefore = dp.st.txEapol;
+  const uint32_t slotOffset = dp.tcl.ours * dp.tcl.words * 4;
+  assert(dpStageTx(dp, eapol, sizeof eapol, PIANO_WIFI_CSUM_ALL));
+  const uint32_t eapolInfo2 = dpdetail::get32(tclRingMem + slotOffset + 16);
+  assert((eapolInfo2 & (kDpTclCksumIp4 | kDpTclCksumTcp4 | kDpTclCksumUdp4 | kDpTclCksumTcp6 | kDpTclCksumUdp6)) == 0u);
+  assert(dp.st.txCsumOffload == csumBefore);
+  assert(dp.st.txEapol == eapolBefore + 1);
+  dpFlushTx(dp, io);
 }
 
 void testNetQueueBatchAndCsum()
@@ -327,6 +340,24 @@ void testAspmStateMachine()
       pmeIdx = int(i);
   }
   assert(rpAspmIdx >= 0 && pmeIdx >= 0 && rpAspmIdx < pmeIdx);
+
+  // Surprise link-down: pcieAspmRestore() MUST restore RP (kWinDbi) and MUST NOT write EP (kWinCfg).
+  mmio.gccGdsc = kGdscPwrOn;
+  mmio.gccGdscCfg = kGdscPowerUpComplete;
+  mmio.gccVote8 = 1u << kBranches[kCfgAhb].bit;
+  mmio.regs[kWinDbi][kPortDebug1 / 4] = kPortDebug1LinkUp;
+  assert(pcieAspmEnable(hw, st, true));
+  assert(st.active);
+  mmio.regs[kWinDbi][kPortDebug1 / 4] = 0u;  // link down
+  mmio.writeCount = 0;
+  assert(pcieAspmRestore(hw, st));
+  assert(!st.active && st.restored);
+  bool sawRpRestore = false, sawEpWrite = false;
+  for (uint32_t i = 0; i < mmio.writeCount; ++i) {
+    if (mmio.writeWin[i] == kWinDbi && mmio.writeAddr[i] == expCap + kExpLinkCtlSta) sawRpRestore = true;
+    if (mmio.writeWin[i] == kWinCfg) sawEpWrite = true;
+  }
+  assert(sawRpRestore && !sawEpWrite);
 }
 
 void testDeliverBufferExCsumAndRfc1042()

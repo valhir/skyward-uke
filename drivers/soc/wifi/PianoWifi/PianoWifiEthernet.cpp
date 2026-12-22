@@ -174,9 +174,9 @@ class PianoWifiEthernet : public IOEthernetController {
   }
   UInt32 getFeatures() const override
   {
-    UInt32 features = kIONetworkFeatureNoBSDWait;
-    if (fTsoEnabled && fCsumEnabled) features |= kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6;
-    return features;
+    // TSO segmentation (mbuf_get_tso_requested() / TCL TSO descriptor programming) is not
+    // implemented yet; never advertise kIONetworkFeatureTSOIPv4/IPv6 to avoid >MTU drops.
+    return kIONetworkFeatureNoBSDWait;
   }
   UInt32 outputPacket(mbuf_t packet, void *) override { return sendPacket(packet, false); }
   IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
@@ -569,7 +569,8 @@ bool PianoWifiEthernet::start(IOService *provider)
   fCsumEnabled = (csumArg != 0u) && ((offload & PIANO_WIFI_OFFLOAD_CSUM) != 0u);
   uint32_t tsoArg = (offload & PIANO_WIFI_OFFLOAD_TSO) ? 1u : 0u;
   PE_parse_boot_argn("piano-wifi-tso", &tsoArg, sizeof tsoArg);
-  fTsoEnabled = fCsumEnabled && (tsoArg != 0u) && ((offload & PIANO_WIFI_OFFLOAD_TSO) != 0u);
+  fTsoEnabled = false;
+  if (tsoArg) note("offload: piano-wifi-tso=%u ignored (unsupported until TSO TX segmentation exists)", tsoArg);
   note("offload: csum=%u tso=%u batch-rx=1 (limit %u)", unsigned(fCsumEnabled), unsigned(fTsoEnabled), kRxBatchFlushLimit);
   // PianoWifi is the service that published the resource this driver matched: its properties are the scan's.
   OSDictionary *matching = IOService::serviceMatching("PianoWifi");

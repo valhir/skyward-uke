@@ -602,6 +602,9 @@ struct NetBatchSpan {
   uint32_t count = 0;
 };
 
+// Snapshot of consumer range so the sole consumer thread may copy frame bytes and stage hardware
+// descriptors outside the queue lock while producers only write at head.
+// Caller must hold gTxLock while calling netQueueSnapshot().
 inline NetBatchSpan netQueueSnapshot(const NetQueue &q, uint32_t maxCount)
 {
   NetBatchSpan s;

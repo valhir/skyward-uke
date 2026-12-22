@@ -370,8 +370,8 @@ void readArgs()
   gArgs.aspm = bootArg("piano-wifi-aspm", 0) == 1 ? 1u : 0u;
   // piano-wifi-csum=0 disables hardware TCP/UDP checksum offload (default 1, fail-safe).
   gArgs.csum = bootArg("piano-wifi-csum", 1) != 0 ? 1u : 0u;
-  // piano-wifi-tso=1 opts in to TSO feature flags (default 0; requires csum=1).
-  gArgs.tso = (gArgs.csum && bootArg("piano-wifi-tso", 0) == 1) ? 1u : 0u;
+  // piano-wifi-tso=1 reserved; TX segmentation is not implemented yet, so TSO stays fail-closed off.
+  gArgs.tso = 0u;
   // piano-wifi-awdl=1 opts in to AWDL scaffolding state/channel gating (default 0; STA unaffected).
   gArgs.awdl = bootArg("piano-wifi-awdl", 0) == 1 ? 1u : 0u;
   gArgs.rejoin = bootArg("piano-wifi-rejoin", gArgs.level >= 8 ? 1 : 0);
@@ -9100,7 +9100,9 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
-    if (request.nativeOwner && (gArgs.bgScanS || __atomic_load_n(&gScanReqSeq, __ATOMIC_ACQUIRE) != gScanReqTaken)) {
+    if (request.nativeOwner &&
+        (gArgs.bgScanS || gScanReqActiveSeq != 0 || gBgScan == kBgScanSent ||
+         __atomic_load_n(&gScanReqSeq, __ATOMIC_ACQUIRE) != gScanReqTaken)) {
       if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
       bgScanTurn(owner, now, 0, false, true);
     }

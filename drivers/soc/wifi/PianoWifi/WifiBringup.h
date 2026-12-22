@@ -646,21 +646,23 @@ inline bool pcieAspmRestore(const Hw &hw, PcieAspmState &st)
     return false;
   }
   // Reverse order: RP LinkCtl first, then EP LinkCtl (disable ASPM L1 before touching L1SS).
+  // Guard all endpoint (kWinCfg) writes behind link-up so surprise link-down cannot abort/stall.
+  const bool linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0u;
   if (st.rpExpCap) wr(hw, kWinDbi, st.rpExpCap + kExpLinkCtlSta, st.rpLinkCtlSaved, "RP LinkCtl: ASPM restore");
-  if (st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpLinkCtlSta, st.epLinkCtlSaved, "EP LinkCtl: ASPM restore");
+  if (linkUp && st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpLinkCtlSta, st.epLinkCtlSaved, "EP LinkCtl: ASPM restore");
   if (st.l1ssActive) {
     if (st.rpL1ssCap) {
       wr(hw, kWinDbi, st.rpL1ssCap + kL1ssCtl1, st.rpL1ssCtl1Saved, "RP L1SS CTL1: restore");
       wr(hw, kWinDbi, st.rpL1ssCap + kL1ssCtl2, st.rpL1ssCtl2Saved, "RP L1SS CTL2: restore");
     }
-    if (st.epL1ssCap) {
+    if (linkUp && st.epL1ssCap) {
       wr(hw, kWinCfg, st.epL1ssCap + kL1ssCtl1, st.epL1ssCtl1Saved, "EP L1SS CTL1: restore");
       wr(hw, kWinCfg, st.epL1ssCap + kL1ssCtl2, st.epL1ssCtl2Saved, "EP L1SS CTL2: restore");
     }
   }
   if (st.ltrModified) {
     if (st.rpExpCap) wr(hw, kWinDbi, st.rpExpCap + kExpDevCtl2, st.rpDevCtl2Saved, "RP DevCtl2: LTR restore");
-    if (st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpDevCtl2, st.epDevCtl2Saved, "EP DevCtl2: LTR restore");
+    if (linkUp && st.epExpCap) wr(hw, kWinCfg, st.epExpCap + kExpDevCtl2, st.epDevCtl2Saved, "EP DevCtl2: LTR restore");
   }
   st.active = false;
   st.l1Active = false;
