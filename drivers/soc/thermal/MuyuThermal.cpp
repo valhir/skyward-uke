@@ -23,6 +23,7 @@
 #include <Sm8750DisplayFollow.h>
 #include <kern/cpu_number.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 
@@ -110,10 +111,16 @@ static int gCpuCapEff = 0;   // 0 = use boot-arg muyu-cpufreq; 15..100 overrides
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..100 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..100 overrides dom2 (Prime-X4) ceiling
 static int gPowerMode = 0;   // kern.muyu_power_mode: 0=auto, 1=low, 2=high
+static uint32_t gInputBoostKhz[3] = {
+    muyu_thermal::governor::kSm8635InputBoostKhz[0],
+    muyu_thermal::governor::kSm8635InputBoostKhz[1],
+    muyu_thermal::governor::kSm8635InputBoostKhz[2],
+};
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
 static struct sysctl_oid gPowerModeOid;
 static struct sysctl_oid gGovOid;
+static struct sysctl_oid gInputBoostKhzOid;
 static struct sysctl_oid gDeadlineDvfsOid;
 static struct sysctl_oid gEdgeFrameRoleOid;
 static struct sysctl_oid gEdgeThreePsetOid;
@@ -694,7 +701,11 @@ static void initEpssSchedState(IOService *service, IOMemoryMap *const epssMaps[3
     tracker.base = mach_absolute_time();
     const bool srbFlags[3] = {false, false, false};
     tracker.configureSm8635(srbFlags);
-    nanoseconds_to_absolutetime(uint64_t(governor::kInputBoostDurationMs) * NSEC_PER_MSEC,
+    uint32_t boostVals[3] = {};
+    for (unsigned d = 0; d < 3u; ++d)
+        boostVals[d] = __atomic_load_n(&gInputBoostKhz[d], __ATOMIC_ACQUIRE);
+    tracker.setInputBoostKhz(boostVals);
+    nanoseconds_to_absolutetime(uint64_t(governor::kSm8635InputBoostDurationMs) * NSEC_PER_MSEC,
                                 &schedState.inputBoostDurationAbs);
     __atomic_store_n(&schedState.fastSwitchReady, 0u, __ATOMIC_RELEASE);
     if (service)
@@ -1724,6 +1735,7 @@ bool MuyuThermal::start(IOService *provider)
     __atomic_store_n(&gCpuWakeLock, wake, __ATOMIC_RELEASE);
     __atomic_store_n(&gGovSwitchLock, swLock, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gEdgeFrameRole, MuyuConfig::get("muyu-edge-frame-role", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(1)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     muyu_cpuidle_gov_init(&gCpuidleGov);
@@ -1736,10 +1748,12 @@ bool MuyuThermal::start(IOService *provider)
                                             250000u, 25000u, false, timerRegBoot != 0);
     if (__atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) ||
+        __atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)) {
-        IOLog("MuyuThermal: boot toggles gov=%d deadline_dvfs=%d edge_three_pset=%d\n",
+        IOLog("MuyuThermal: boot toggles gov=%d deadline_dvfs=%d edge_frame_role=%d edge_three_pset=%d\n",
               __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED),
               __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED),
+              __atomic_load_n(&gEdgeFrameRole, __ATOMIC_RELAXED),
               __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED));
     }
     setProperty("thermal-state", uint64_t(0), 32);
@@ -1777,6 +1791,45 @@ bool MuyuThermal::start(IOService *provider)
     gGovOid.oid_descr = "SM8635 CPU frequency governor (0=legacy polling, 1=scheduler-driven PELT)";
     gGovOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gGovOid);
+
+    auto inputBoostKhzCtl = [](struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) -> int {
+        if (req->newptr && !kauth_cred_issuser(kauth_cred_get()))
+            return EPERM;
+        uint32_t cur[3] = {};
+        for (unsigned d = 0; d < 3u; ++d)
+            cur[d] = __atomic_load_n(&gInputBoostKhz[d], __ATOMIC_ACQUIRE);
+        char buf[128] = {};
+        if (!governor::formatInputBoostKhz(cur, buf, sizeof(buf)))
+            return EOVERFLOW;
+        const int error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+        if (error || !req->newptr)
+            return error;
+        uint32_t parsed[3] = {};
+        if (!governor::parseInputBoostKhz(buf, parsed))
+            return EINVAL;
+        for (unsigned d = 0; d < 3u; ++d) {
+            const uint32_t liveMax = __atomic_load_n(&schedState.maxKhz[d], __ATOMIC_ACQUIRE);
+            if (parsed[d] != 0u && liveMax != 0u && parsed[d] > liveMax)
+                return EINVAL;
+        }
+        for (unsigned d = 0; d < 3u; ++d)
+            __atomic_store_n(&gInputBoostKhz[d], parsed[d], __ATOMIC_RELEASE);
+        tracker.setInputBoostKhz(parsed);
+        IOLog("MuyuThermal: machdep.muyu_input_boost_khz=%u,%u,%u\n",
+              parsed[0], parsed[1], parsed[2]);
+        return 0;
+    };
+    gInputBoostKhzOid.oid_parent = &sysctl__machdep_children;
+    gInputBoostKhzOid.oid_number = OID_AUTO;
+    gInputBoostKhzOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gInputBoostKhzOid.oid_name = "muyu_input_boost_khz";
+    gInputBoostKhzOid.oid_arg1 = nullptr;
+    gInputBoostKhzOid.oid_arg2 = 0;
+    gInputBoostKhzOid.oid_handler = inputBoostKhzCtl;
+    gInputBoostKhzOid.oid_fmt = "A";
+    gInputBoostKhzOid.oid_descr = "SM8635 input-boost target kHz as e,p,x (0 disables domain; clamped by thermal/profile caps)";
+    gInputBoostKhzOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gInputBoostKhzOid);
 
     auto dlCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);

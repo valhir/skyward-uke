@@ -41,13 +41,94 @@ constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
 constexpr uint32_t kInputBoostDurationMs = 200;
 
-// SM8635 (cliffs) silicon-verified efficiency knees and APC1 SRB=1 ceilings:
-// - dom0 (E-A520, cpu 0..2): idx 8 = 1344 MHz @ 676 mV (bg), idx 9 = 1478.4 MHz @ 704 mV (interactive/input knee, below +96 mV cliff)
-// - dom1 (P-A720, cpu 3..6): idx 9 = 1593.6 MHz @ 704 mV (SRB=1 safe bg/handoff floor), idx 13 = 2073.6 MHz @ 800 mV (input knee, -28 mV vs idx 14)
-// - dom2 (Prime-X4, cpu 7):   idx 6 = 1324.8 MHz @ 660 mV (bg), idx 8 = 1651.2 MHz @ 704 mV (handoff floor), idx 12 = 2304 MHz @ 800 mV (input knee)
-constexpr uint32_t kSm8635InputBoostKhz[3] = {1478400u, 2073600u, 2304000u};
+// SM8635 (cliffs) silicon-verified OPP bounds and interactive input-boost defaults:
+// - dom0 (E-A520, cpu 0..2, 15 OPPs, L_VAL 16..105): min=307.2 MHz, input boost=idx 10 (1593.6 MHz), max=2016.0 MHz
+// - dom1 (P-A720, cpu 3..6, 20 OPPs, L_VAL 20..146): min=384.0 MHz, input boost=idx 18 (2688.0 MHz), max=2803.2 MHz
+// - dom2 (Prime-X4, cpu 7,   18 OPPs, L_VAL 32..157): min=614.4 MHz, input boost=idx 16 (2899.2 MHz), max=3014.4 MHz
+// Interactive/background knees (APC1 SRB=1 safe):
+// - dom0: idx 8 = 1344 MHz @ 676 mV (bg), idx 9 = 1478.4 MHz @ 704 mV (interactive knee)
+// - dom1: idx 9 = 1593.6 MHz @ 704 mV (SRB=1 safe bg/handoff floor)
+// - dom2: idx 6 = 1324.8 MHz @ 660 mV (bg), idx 8 = 1651.2 MHz @ 704 mV (handoff floor)
+// Input-boost targets are strictly subordinate to thermal/power-profile ceilings (ds.maxLevel / thermalCapKhz).
+constexpr uint32_t kSm8635MinOppKhz[3] = {307200u, 384000u, 614400u};
+constexpr uint32_t kSm8635MaxOppKhz[3] = {2016000u, 2803200u, 3014400u};
+constexpr uint32_t kSm8635InputBoostKhz[3] = {1593600u, 2688000u, 2899200u};
+constexpr uint32_t kSm8635InputBoostDurationMs = 250u;
 constexpr uint32_t kSm8635InteractiveFloorKhz[3] = {1478400u, 1593600u, 1651200u};
 constexpr uint32_t kSm8635BgSrbCapKhz[3] = {1344000u, 1593600u, 1324800u};
+
+// Parse comma-separated "e,p,x" input-boost target frequencies in kHz.
+// Each domain allows 0 (disables input-boost floor for that domain) or [minKhz[d], maxKhz[d]].
+// Leaves `out` unmodified on parse or validation failure.
+inline bool parseInputBoostKhz(const char *str, uint32_t out[3],
+                               const uint32_t minKhz[3] = kSm8635MinOppKhz,
+                               const uint32_t maxKhz[3] = kSm8635MaxOppKhz)
+{
+  if (!str || !out || !minKhz || !maxKhz) return false;
+  auto isSpace = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+  const char *p = str;
+  while (isSpace(*p)) ++p;
+  uint32_t parsed[3] = {};
+  for (unsigned d = 0; d < 3u; ++d) {
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p < '0' || *p > '9') return false;
+    uint64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+      val = val * 10ull + uint64_t(*p - '0');
+      if (val > UINT32_MAX) return false;
+      ++p;
+    }
+    if (val != 0ull && (val < uint64_t(minKhz[d]) || val > uint64_t(maxKhz[d])))
+      return false;
+    parsed[d] = uint32_t(val);
+    while (*p == ' ' || *p == '\t') ++p;
+    if (d < 2u) {
+      if (*p != ',') return false;
+      ++p;
+    }
+  }
+  while (isSpace(*p)) ++p;
+  if (*p != '\0') return false;
+  for (unsigned d = 0; d < 3u; ++d)
+    out[d] = parsed[d];
+  return true;
+}
+
+// Format "e,p,x" input-boost target frequencies into `buf` without libc dependencies.
+// Returns formatted length excluding NUL, or 0 if `buf` is null or too small.
+inline size_t formatInputBoostKhz(const uint32_t vals[3], char *buf, size_t cap)
+{
+  if (!vals || !buf || cap == 0u) return 0u;
+  size_t pos = 0u;
+  for (unsigned d = 0; d < 3u; ++d) {
+    if (d > 0u) {
+      if (pos + 1u >= cap) {
+        buf[0] = '\0';
+        return 0u;
+      }
+      buf[pos++] = ',';
+    }
+    char rev[16];
+    size_t r = 0u;
+    uint32_t v = vals[d];
+    if (v == 0u) {
+      rev[r++] = '0';
+    } else {
+      while (v > 0u) {
+        rev[r++] = char('0' + (v % 10u));
+        v /= 10u;
+      }
+    }
+    if (pos + r >= cap) {
+      buf[0] = '\0';
+      return 0u;
+    }
+    while (r > 0u)
+      buf[pos++] = rev[--r];
+  }
+  buf[pos] = '\0';
+  return pos;
+}
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 {
@@ -703,11 +784,25 @@ class Tracker {
   {
     for (unsigned d = 0; d < 3u; ++d) {
       interactiveFloorKhz[d] = kSm8635InteractiveFloorKhz[d];
-      inputBoostKhz[d] = kSm8635InputBoostKhz[d];
+      __atomic_store_n(&inputBoostKhz[d], kSm8635InputBoostKhz[d], __ATOMIC_RELEASE);
     }
     bgSrbCapKhz[0] = kSm8635BgSrbCapKhz[0];
     bgSrbCapKhz[1] = (srb && srb[1]) ? kSm8635BgSrbCapKhz[1] : 0u;
     bgSrbCapKhz[2] = (srb && (srb[1] || srb[2])) ? kSm8635BgSrbCapKhz[2] : 0u;
+  }
+
+  void setInputBoostKhz(const uint32_t vals[3])
+  {
+    if (!vals) return;
+    for (unsigned d = 0; d < 3u; ++d)
+      __atomic_store_n(&inputBoostKhz[d], vals[d], __ATOMIC_RELEASE);
+  }
+
+  void getInputBoostKhz(uint32_t vals[3]) const
+  {
+    if (!vals) return;
+    for (unsigned d = 0; d < 3u; ++d)
+      vals[d] = __atomic_load_n(&inputBoostKhz[d], __ATOMIC_ACQUIRE);
   }
 
   void boostInput(uint64_t now, uint64_t durationAbs)
@@ -738,7 +833,8 @@ class Tracker {
 
   uint32_t inputBoostTarget(unsigned domain) const
   {
-    return domain < kMaxDomains ? inputBoostKhz[domain] : kInputBoostFloorPrimeKhz;
+    return domain < kMaxDomains ? __atomic_load_n(&inputBoostKhz[domain], __ATOMIC_RELAXED)
+                                : kInputBoostFloorPrimeKhz;
   }
 
   uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
