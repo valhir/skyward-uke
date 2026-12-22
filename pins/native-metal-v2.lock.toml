@@ -29,7 +29,7 @@ patches = [
     "userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch",
     "userland/native-metal-v2/patches/0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch",
     "userland/native-metal-v2/patches/0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch",
-    "userland/native-metal-v2/patches/0024-perf-objc-on-demand-zero-clear-DisplayHold-OPT-NM7-e.patch",
+    "userland/native-metal-v2/patches/0024-perf-objc-on-demand-zero-clear-DisplayHold-client.patch",
 ]
 
 [nativemetal_reference]
@@ -85,8 +85,8 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch" = "b391182787b6ebc039fbb9b7ee27f85d0b18095ef2249a5b54a6e15c5925eb56"
 "userland/native-metal-v2/patches/0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch" = "e649c4cf1cd8645644c9b7240c5411ad0f21c085cb9ecfa8056d0c6e1d879daf"
 "userland/native-metal-v2/patches/0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch" = "e6bd2f5fcc788589142e8d47342eded52e51ef24a43bc0e03babd2520712c97e"
-"userland/native-metal-v2/patches/0024-perf-objc-on-demand-zero-clear-DisplayHold-OPT-NM7-e.patch" = "6d150fb21497f26993e90ea63d1f6fe12b6f901f77c786e69a949128b04a9743"
-"userland/native-metal-v2/patches/series" = "60b5f0b22b90a5933ab86db372a9438c8d5d400b166c60684bcd48df557d860a"
+"userland/native-metal-v2/patches/0024-perf-objc-on-demand-zero-clear-DisplayHold-client.patch" = "4f4462e9a2cfe968f6982672fec06b256b2746162f891aa4a3207345dbb716d5"
+"userland/native-metal-v2/patches/series" = "21d25f13e8a514d06e9a18542428a98f0d377c3d4d9dcabc0bc0f8fc5f3cca44"
 "userland/native-metal-v2/mesa-patches/0001-ir3-dedup-preamble-slots.patch" = "ead7337ab92c783215af64082a5320a3f55c83b571ba879dfb56627920ed0635"
 "userland/native-metal-v2/mesa-patches/0002-ir3-fuse-subgroup-reduce-clusters.patch" = "e56b5a559c6b9d1eb4aaebf87023d0e4e343a8787c44c30095de395e59b6d859"
 "userland/native-metal-v2/mesa-patches/0003-ir3-opt-hoist-simplify-imul.patch" = "8238c4147a5345ed976b1cee641637b19f5d3780134bb1ff461c4bf5eabc7011"

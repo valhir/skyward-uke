@@ -20,4 +20,4 @@
 0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch
 0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch
 0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch
-0024-perf-objc-on-demand-zero-clear-DisplayHold-OPT-NM7-e.patch
+0024-perf-objc-on-demand-zero-clear-DisplayHold-client.patch
