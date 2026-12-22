@@ -14,7 +14,7 @@ patch_sha256 = { "patches/linux-apfs-rw-user-data-block-counters.patch" = "ee27d
 [apfsprogs]
 git = "https://github.com/linux-apfs/apfsprogs"
 commit = "b9c4cb404f88ffab6c4f260bbab29a8fb4784907"
-archive_sha256 = "6055716b3c3f8a6db71b899a7b9340ecf801c24f06ba86e30c0a6129beb3e546"
+archive_sha256 = "eb6800794dfb850aa014ab440967fa65b41ac766d4bb7424dc0e7ad24804d755"
 archive_env = "APFSPROGS_ARCHIVE"
 patches = ["patches/apfsprogs-root-owner.patch", "patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch"]
 patch_sha256 = { "patches/apfsprogs-root-owner.patch" = "7bd5119e94fda2dc9525a48df9ffa892993d79e2e1406c18cebcf2458b78af50", "patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch" = "8b05e52228a5e0dbacd5a3a9771c4b28294aaa4f37a4d156ce7e62b8f1b72072" }
