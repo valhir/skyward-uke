@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 110
+local = 115
 platform = 3
 
 [categories]
@@ -1078,4 +1078,34 @@ duplicate_check = "muyu 洁净室移植，严格 opt-in（默认 0），无重�
 classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: scan SM8635 rpmh-stats-v4 SRAM dynamically for aosd/cxsd/ddr"
 risk = "洁净室新增 osfmk/arm64/piano_rpmh_stats.h（APSL-2.0），在 sram@c3f0000（0x400）边界内按 4 字节对齐动态扫描 \"aosd\"/\"cxsd\"/\"ddr \"/\"ddr\\0\" 并原子缓存偏移，消除 SM8750 硬编码 PIANO_RPMH_RECORDS=0x48 假设；拒绝未上电 0xffffffff 与伪造标签，在 machdep.piano_sleep 末尾追加 [@0xXX/0xYY/0xZZ]（保留原字段可解析），并将 ml_io_map 长度收敛为 0x400"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-bcm2837-enable-range-tlbi.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: enable __ARM_RANGE_TLBI__ on BCM2837 (SM8635)"
+risk = "对齐 VMAPPLE.h 启用 ARMv8.4 TLBI RVAE1IS/RVALE1IS 范围刷新并恢复 pmap_clear_refmod_range_options()，消除 arm64-pmap-remove-batch.patch 128 页批处理在 4K 页上绕过 ASIDE1IS 造成的 512x-2048x TLB shootdown 放大；同时兼容 4K 与 16K 页（RTLBI_TG 按 pmap_page_shift 编码）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/vfs-restore-firmlink-lockfree-fastpath.patch"]
+classification = "generic_k27"
+summary = "[PATCH] vfs: restore lock-free v_fmlink fast path in firmlink lookup"
+risk = "修复 muyu-deep-audit-fixes.patch 导致的全局 NAME_CACHE_LOCK_SHARED() 与双倍 vnode_lock_spin 争用；写入端在 NAME_CACHE_LOCK() 下以 release 语义发布 v_fmlink，读端快路径以 relaxed 原子加载判断 NULL 后再进入慢路径加锁复检"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-commpage-pauth-ecv-mte-fixes.patch"]
+classification = "sm8635_cliffs"
+summary = "[PATCH] arm64: fix commpage PAuth APA/APA3 detection and mask ECV/MTE"
+risk = "补充检测 ID_AA64ISAR1_EL1.APA 与 ID_AA64ISAR2_EL1.APA3（bits [15:12]）以正确上报 SM8635 FEAT_PAuth/PAuth2/FPAC/FPACCOMBINE；在 BCM2837/Gunyah 上屏蔽 FEAT_ECV（避免 EL0 CNTVCTSS_EL0 触发 SIGILL）；并将全部 FEAT_MTE* 门控于 HAS_MTE"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: fix mixed16k ml_io_unmap/io_map rounding and idle-compress subbatch"
+risk = "修复 16K 页下 ml_io_unmap(addr, 0x1000)（如 piano_pm.c）panic、早期 io_map() 虚拟空间步长未包含 start_offset、以及 VM_IDLE_COMPRESS_SUBBATCH_PAGES 硬编码 4096 页（改为 16 MiB / PAGE_SIZE）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-baremetal-guards-and-hotpath-offload.patch"]
+classification = "generic_k27"
+summary = "[PATCH] arm64: tighten veil/0051 guard, cache diag boot-args, and offload telemetry"
+risk = "将 veil/0051 vnode_rele_dead_past_zero 收紧为按值判断 XNU_VM_GUEST || XNU_OWNER_UNION_SYSTEMOS；缓存 exec-log/mount-log/union-hide-lower 避免热路径线性扫描 boot-args；将 droidvm/0019 timer_resync_deadlines() 诊断门控于 virt_pc_sample_period != 0；并将 MUYU_KFEAT_DEFAULT 设为 0x003Fu（默认关闭纯遥测位 6/7/8，仍可通过 muyu-kfeat 开启）"
 duplicate_check = "muyu 本仓原创修复，无重复"
