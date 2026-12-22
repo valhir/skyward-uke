@@ -1,0 +1,89 @@
+# Wave E Release Report (`winZ22-16k`)
+
+- **Date:** 2026-12-22
+- **Release Target Tag:** `v-z22-final` (TBD — Wave E live)
+- **Previous Tags:** `v-z21` (`eb526cf`), `v-z20-s2idle` (`28d5bb0`), `v-z19-16k` (`ab75f43`), `v-z18` (`0488cb6`, 4K LKG)
+- **Production Profiles:**
+  - `boards/muyu/profiles/winZ22-16k-daily.plist` (daily driver with `piano-sleep=1` + full Wave A–E gains)
+  - `boards/muyu/profiles/winZ22-16k-safe-nosleep.plist` (steady no-sleep fallback with `piano-sleep=0` + full I/O, Touch, Video, Wi-Fi, UFS, Display gains)
+- **Safety Invariants:** Both profiles keep `-v` (verbose boot) and `muyu-touch-doze-rearm=0` (110 ms first-touch freeze guard), and keep critical early-boot flags inside the first 512 bytes of `boot-args` matching the `winZ21-16k-*.plist` convention.
+
+## 1. Wave A → E Evolution Metrics
+
+Numbers for Waves A–D come directly from the recorded live JSON reports (`docs/perf-history/2026-12-22-winZ{18-waveA,19-16k,20-s2idle,21-waveD}-live.json`) and `docs/SPRINT-LOG.md` in the primary workspace. Wave E cells remain `TBD (Wave E live)` until live verification completes.
+
+| Metric | Wave A (`v-z18`, 4K) | Wave B (`v-z19-16k`, 16K) | Wave C (`v-z20-s2idle`, 16K) | Wave D (`v-z21`, 16K) | Wave E (`v-z22-final`, 16K) |
+| --- | --- | --- | --- | --- | --- |
+| Commit / Tag | `0488cb6` / `v-z18` | `ab75f43` / `v-z19-16k` | `28d5bb0` / `v-z20-s2idle` | `eb526cf` / `v-z21` | `TBD (Wave E live)` |
+| `BOOT*.BIN` SHA-256 (prefix) | `75c47554...` | `958f42cb...` | `e03de3c0...` | `c19ecafa...` | `TBD (Wave E live)` |
+| `boot_a` Flashed? | No | No | No | No | **No** (awaiting user auth) |
+| Page Size (`hw.pagesize`) | 4096 B | 16384 B | 16384 B | 16384 B | 16384 B (`TBD (Wave E live)`) |
+| `hw.memsize` | 12,067,454,976 B | 12,067,356,672 B | 12,067,356,672 B | 12,067,356,672 B | `TBD (Wave E live)` |
+| `muyu_kfeat_mask` | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `TBD (Wave E live)` |
+| Cold Boot Time | 58.2 s | — | — | — | `TBD (Wave E live)` |
+| 3R Unlocked Drag Mean FPS | 119.998 fps (`0/3016`, 0.000%) | Stage 1: 116.995 (`46/3004`); Stage 3: **119.997 fps** (`0/2929`, 0.000%) | Skipped (`IOConsoleLocked=Yes`) | Skipped (`IOConsoleLocked=Yes`) | `TBD (Wave E live)` |
+| Worst Frame / DPU `p50` | 8.982 ms / 15–17 µs | Stage 3: 8.925 ms / 14–15 µs | — | — | `TBD (Wave E live)` |
+| Display Features | Fixed 120 Hz, `dpu_ubwc=6545/6545` | P3, HDR (PQ/BT.2020), VRR 24–120 Hz, PCC=2, CABC tx=`0x0` | + `INTF` counters fixed (`+2/+2`) | + O81 DTS init verified (3 dispcc gates remain fail-closed) | `TBD (Wave E live)` (`piano-dpu-panel=2`) |
+| Idle Load (`mW`, AC=1) | — | Stage 1: 4428 mW; Stage 3: 4027 mW | Stage 3 post-wake: 3427 mW (SoC 50.7 °C) | Stage 0 park: **2893 mW** (SoC 42.4 °C); Stage 2 post-wake perf: 6281 mW (64.2 °C) | `TBD (Wave E live)` |
+| s2idle Max Verified | — | — | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=32`, `err=0`) | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=34`, `err=0`, battery 34.9→32.0 °C) | `TBD (Wave E live)` |
+| GPU Suspend / CX Collapse | — | — | `fail=2` (`err=9` HfiFailed / `err=6` Busy; `gSuspendPaused` WS loop) | **4/4 pass**: `sus=2 res=2 fail=0 cxcol=2 err=0 ms=67 pst=0` | `TBD (Wave E live)` |
+| RPMh `aosd/cxsd/ddr` | — | — | `0/0/0` (`@0x48/0x68/0x88`) | `0/0/0` (`@0x48/0x68/0x88`) | `TBD (Wave E live)` |
+| Touch Idle / Peeks | — | — | 44,495 IRQs / 60 s (741/s) | **`peeks=0`**, 0 idle IRQs across bench window (201→201) | `TBD (Wave E live)` |
+| UFS Seq Write (256M `fsync`) | — | — | — | Stage 0: 1261.36 MB/s; Stage 2 (`coherent-dma=1`): **3247.31 MB/s** | `TBD (Wave E live)` |
+| UFS Seq Read (256M cached) | — | — | — | Stage 0: 3041.35 MB/s; Stage 2 (`coherent-dma=1`): **7599.67 MB/s** | `TBD (Wave E live)` |
+| Wi-Fi MBI / Offload | `irqs=744`, `empty=0`, `storm=0` | — | `irqs=424`, `empty=0`, `storm=0` | `RXCSUM,TXCSUM`, `irqs=1120` (S0) / `3611` (S2), `empty=0`, `storm=0` | `TBD (Wave E live)` |
+| USB-NCM / BT | `TX-timeouts=0` | `piano_usb_fail_reason=ok` | — | NCM SSH 8.27 MB/s (`stalls 0`, NTB err 0); BT `tx_irq_waits=92` | `TBD (Wave E live)` |
+| WindowServer Post-Wake | — | — | Restarted every ~30 s (`gSuspendPaused`) | S1 2×45 s: PID 167 intact; S2: PID 167→772 once (`pst=0`, `fail=0`) | `TBD (Wave E live)` |
+
+## 2. Known Limitations & Environment-Gated Items
+
+1. **Display Cold Sleep (`piano-dpu-panel=2`) & RPMh Deep Sleep (`aosd/cxsd/ddr`):**
+   - `winZ21` remained at `panel_level=1` because 3 SM8635 `dispcc@0af00000` gates (`PLL`/`aux RCG`/`CFG_GDSCR`) remained fail-closed in `DpuCold.h` pending silicon verification.
+   - `aosd/cxsd/ddr` read `0/0/0` (`@0x48/0x68/0x88`) under AC=1 with `panel_level=1`; re-test on battery (`ac=0`) is pending `piano-dpu-panel=2` dropping MMCX.
+2. **WindowServer Post-Wake Restart (`PID 167→772`):**
+   - Observed once on Wave D Stage 2 wake (and Stage 1 20 s wake) despite `pst=0` / `fail=0` / zero `clientClose` timeouts; tracked in Wave E (`we2-ws-wake-fix`).
+3. **Environment-Gated Benchmarks (not run in Wave D live):**
+   - Wi-Fi associated AP throughput & <1 s directed fast-rejoin (`en0` inactive, no lab AP).
+   - Unlocked 3R drag bench & 144 Hz / HiDPI A/B (`IOConsoleLocked=Yes`).
+   - `piano-wifi-aspm=1` steady park-mode mW comparison on `ac=0` (Stage 2 auto-slept before park idle reading; post-wake stayed in `performance` at 6281 mW / 64.2 °C).
+   - 4K hardware encode & VP9 live playback fixture test (`we3-bench-video-ufs-suite`).
+   - RAM-only `fastboot boot` or approved `boot_a` flash of C7 `muyu-esp.fd` (`/chosen/piano-extra-ram`).
+4. **Deferred Opt-In Flags (not enabled by default):**
+   - `piano-cpuidle-gov=1` (A4 predictive cpuidle governor helper, `sysctl_only`).
+   - `muyu-timer-registry=1` (A3 periodic timer registry fire recording, `sysctl_only`).
+   - 144 Hz refresh / HiDPI scaling flags (manual A/B overrides until unlocked validation completes).
+
+## 3. `boot_a` (`/dev/block/sde11`) Upgrade Assessment Checklist
+
+> **等待用户显式授权 — 本轮未刷写 `boot_a`**
+
+### Candidate Firmware Artifact (Offline `-b RELEASE`)
+- **File:** `muyu-esp.fd` (RELEASE, built offline; **not** flashed to `boot_a`)
+- **SHA-256:** `fef1afce7bdf882186d1da1b429491532f9dfd8cfe1e5143e7c8fe9d3ca722ec`
+- **Volume Headroom:**
+  - `FVMAIN`: **504 B free** (`99%Full`)
+  - `FVMAIN_COMPACT`: `8%Full`
+- **Baseline Backup Already Captured:** Stock `boot_a` (`/dev/block/sde11`, 96 MiB, SHA-256 `2e9d93a3ffb48e324b746c2a0dcb5b800674922b3e99d789040d3e425013f8cc`)
+
+### Expected Benefits
+1. **Faster UEFI/boot chain** with `-b RELEASE` `muyu-esp.fd` (lower firmware logging overhead vs DEBUG builds).
+2. **C7 `MuyuCore.c` 512 B early-boot head priority:** guarantees critical early-boot flags remain in the first 512 bytes of `kern.bootargs`, activating `piano-last-reset=1` and `piano-last-panic=1` (currently reported `off` in Wave C Stage 0 on the unflashed `boot_a`).
+3. **C7 `DarwinLoader.c` `/chosen/piano-extra-ram`:** emits the ADT node and wires the `+1,630 MiB` (16 runs) GPU memory pool into `MuyuGpu` / `PianoVideo` (currently `adt=absent` while `boot_a` remains unflashed).
+
+### Risks
+1. **`FVMAIN` tight margin:** only **504 B free** (`99%Full`); any future DXE growth or debug print added to `FVMAIN` can overflow the volume during rebuild.
+2. **Unverified live on `boot_a`:** C7 `DarwinLoader.c` `/chosen/piano-extra-ram` has not yet been live-booted via `boot_a` or RAM-only `fastboot boot`.
+3. **Partition criticality:** `/dev/block/sde11` (`boot_a`) is required to enter UEFI/macOS; a bad flash requires `fastboot` recovery.
+
+### Rollback Plan
+1. Verify double-backed-up stock `boot_a` image SHA-256 matches `2e9d93a3ffb48e324b746c2a0dcb5b800674922b3e99d789040d3e425013f8cc`.
+2. Boot device into bootloader (`fastboot` mode).
+3. Restore stock image with `fastboot flash boot_a <backup-boot_a.img>` and verify boot back into Android / UEFI recovery.
+4. Keep `BOOT.PREV.BIN` (`winZ21` `c19ecafa...` / `winZ20` `e03de3c0...` / `v-z19-16k` `958f42cb...`) intact on ESP (`sda33`) for instant kernel rollback.
+
+### Pre-Flash Sign-Off Checklist
+- [ ] User explicitly authorizes flashing `boot_a` (`/dev/block/sde11`) — **NOT YET GRANTED**
+- [ ] Optional RAM-only `fastboot boot` smoke test of C7 `muyu-esp.fd` (`/chosen/piano-extra-ram` + `piano-last-reset`/`piano-last-panic`)
+- [ ] Confirm stock `boot_a` backup integrity (`2e9d93a3...`, 96 MiB) is accessible on host
+- [ ] Confirm `muyu-esp.fd` SHA-256 matches `fef1afce7bdf882186d1da1b429491532f9dfd8cfe1e5143e7c8fe9d3ca722ec`
+- [ ] Keep `winZ22-16k-safe-nosleep.plist` staged on ESP alongside `winZ22-16k-daily.plist`
