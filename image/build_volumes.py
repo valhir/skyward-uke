@@ -144,11 +144,10 @@ def stage(tools, volume, disk, os_image, tmp, recipe):
     if volume == 'Data':
         script = ('SEED_USER=' + q(settings.get('user', '')) + '\nSEED_TEMPLATES='
                   + q(' '.join(seed.user_templates(settings))) + '\n' + script)
-        if settings.get('auto_login'):
-            board = tomllib.loads((HERE.parent / 'boards/muyu/board.toml').read_text())
-            root_uuid = board['payload']['adt']['root_match_volume_uuid']
-            systemos_uuid = board['adt']['chosen']['string']['owner-systemos-uuid']
-            script = 'PREMOUNTED_UUIDS=' + q(root_uuid + ' ' + systemos_uuid) + '\n' + script
+        board = tomllib.loads((HERE.parent / 'boards/muyu/board.toml').read_text())
+        root_uuid = board['payload']['adt']['root_match_volume_uuid']
+        systemos_uuid = board['adt']['chosen']['string']['owner-systemos-uuid']
+        script = 'PREMOUNTED_UUIDS=' + q(root_uuid + ' ' + systemos_uuid) + '\n' + script
     disks = [(disk, True), (os_image, False), (archive, False)]
     job(tools, volume, ARCHIVE_OPTIONS + script, disks, work/f'{volume}.log')
     run([tools.apfsck(), disk])

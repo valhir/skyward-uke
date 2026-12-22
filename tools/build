@@ -211,7 +211,9 @@ def firmware_version(memory_map, board_config, esp=False):
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
                                                  'DarwinBundle.c', 'DarwinBundle.h')]
     files += ['boot/darwin/muyu/' + name for name in ('MuyuMemoryFdt.h', 'MuyuMemoryFdt.c', 'MuyuBoardReserved.h',
-                                                      'MuyuMemoryHandoff.h', 'MuyuMemoryHandoff.c')]
+                                                      'MuyuMemoryHandoff.h', 'MuyuMemoryHandoff.c',
+                                                      'MuyuCore.h', 'MuyuCore.c')]
+    files += ['boot/guard/boot_guard.h', 'boot/guard/nvram_layout.h', 'boot/guard/trial_boot.h']
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/boot-manager').iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch'))
     files += ['firmware/boot-manager/generated/PickerAssets.h']
@@ -714,6 +716,26 @@ def collection_kext_fast(output, inputs, *, persistent=False, page_profile='4k',
     return selected, scope_desc
 
 
+def collection_kernel_fast(output, inputs, *, persistent=False, page_profile='4k'):
+    """Incrementally recompile XNU kernel in Docker, reuse already-built kexts, and relink the KC."""
+    _verify_cached_kexts(output, page_profile=page_profile, persistent=persistent, rebuild_kexts=())
+    ensure_kernel(output, inputs, page_profile=page_profile)
+    ensure_mac_sdk(output, inputs)
+    stage_vendor_inputs(output, inputs)
+    suffix = profile_suffix(page_profile)
+    base_bin = output / 'driver-inputs/desktop_collection.bin'
+    ref_bin = output / 'driver-inputs/display_reference.bin'
+    abi_header = output / f'native-kexts{suffix}/include/IOMobileFramebufferABI.h'
+    if not (base_bin.is_file() and ref_bin.is_file() and abi_header.is_file()):
+        ensure_display_abi(output, inputs, need_header=True, page_profile=page_profile)
+
+    image = container_image()
+    profile_args = ['--page-profile', page_profile] if page_profile != '4k' else []
+    mode = ['--persistent-data'] if persistent else []
+    print(f'kernel-fast: incremental XNU kernel rebuilt; reusing cached kexts for {page_profile} KC relink')
+    in_container(output, inputs, image, 'collection.py', *mode, *profile_args)
+
+
 def pack_esp_image(output, inputs, bundle_path, esp_out, *, blocks=DEFAULT_ESP_BLOCKS, first_lba=DEFAULT_ESP_FIRST_LBA):
     """Build a 4 KiB-sector FAT32 -c 2 ESP image containing BOOT.BIN and optional vpu30_2v.mbn."""
     vpu_args = []
@@ -1093,9 +1115,11 @@ def pack_boot(output, inputs, memory_map, dtb_path, reset_after=60, persistent=F
 # --- Native Metal V2 ----------------------------------------------------------
 
 
-def native_metal_v2(output, inputs):
+def native_metal_v2(output, inputs, page_profile='4k', codesign_pagesize=None):
     if sys.platform != 'darwin':
         raise SystemExit('native-metal-v2 target currently requires a macOS host with Xcode/Clang')
+    if codesign_pagesize is None:
+        codesign_pagesize = 16384 if page_profile == 'mixed16k' else 4096
     lock = tomllib.loads((REPO / 'pins/native-metal-v2.lock.toml').read_text())
     pac = lock['pac_rewrite']
     if digest(REPO / pac['local_copy']) != pac['sha256']:
@@ -1110,6 +1134,7 @@ def native_metal_v2(output, inputs):
     mesa_patch_dir = REPO / 'userland/native-metal-v2/mesa-patches'
     mesa_patches = lock['mesa'].get('patches', [])
     h = hashlib.sha256()
+    h.update(f'codesign_pagesize={codesign_pagesize}\0'.encode())
     for p in [REPO / 'pins/native-metal-v2.lock.toml', REPO / 'tools/build-native-metal-v2.py',
               REPO / 'userland/native-metal-v2/rust-pac-rewrite.py',
               *sorted((REPO / 'userland/native-metal-v2/patches').glob('*')),
@@ -1178,6 +1203,7 @@ def native_metal_v2(output, inputs):
         '--work-dir', str(nmv2_work),
         '--sdk', str(sdk),
         '--pac-rewrite', str(REPO / lock['pac_rewrite']['local_copy']),
+        '--codesign-pagesize', str(codesign_pagesize),
     ]
     if (venv_dir / 'bin/python3').is_file():
         cmd += ['--venv-bin', str(venv_dir / 'bin')]
@@ -1223,6 +1249,10 @@ def main():
     parser.add_argument('--trust-cache', type=Path)
     parser.add_argument('--boot-recipe', help="boot-args recipe plist/TOML path or 'golden' (boards/muyu/Sample.plist)")
     parser.add_argument('--boot-arg', action='append', default=[])
+    parser.add_argument('--codesign-pagesize', type=int, choices=(4096, 16384), default=None,
+                        help='with native-metal-v2, override codesign --pagesize (default: 16384 for mixed16k, 4096 for 4k)')
+    parser.add_argument('--kernel-fast', action='store_true',
+                        help='incrementally recompile XNU kernel in Docker, reuse already-built kexts, relink KC, and repack boot/ESP')
     parser.add_argument('--kext-fast', action='store_true',
                         help='incrementally recompile affected kext(s) against cached kernel.macho, relink KC, repack boot/ESP, and run pr-check --preflash')
     parser.add_argument('--kext-base', metavar='REV', type=_validate_kext_base, default=None,
@@ -1240,16 +1270,20 @@ def main():
     args = parser.parse_args()
 
     manifest_only = args.write_manifest or args.target == 'manifest'
-    if args.kext_fast and args.target is None and not manifest_only:
+    if args.kernel_fast and args.kext_fast:
+        parser.error('--kernel-fast and --kext-fast are mutually exclusive')
+    if (args.kext_fast or args.kernel_fast) and args.target is None and not manifest_only:
         args.target = 'boot'
     if not manifest_only and args.target is None:
         parser.error('target is required unless --write-manifest is specified')
+    if args.kernel_fast and args.target not in ('boot', 'collection'):
+        parser.error('--kernel-fast only supports targets boot and collection')
     if args.kext_fast and args.target not in ('boot', 'collection'):
         parser.error('--kext-fast only supports targets boot and collection')
     if (args.kext_base is not None or args.kext_name is not None) and not args.kext_fast:
         parser.error('--kext-base and --kext-name require --kext-fast')
-    if args.kext_fast and args.esp and len(args.esp_image) > 1:
-        parser.error('--kext-fast --esp accepts at most one --esp-image path')
+    if (args.kext_fast or args.kernel_fast) and args.esp and len(args.esp_image) > 1:
+        parser.error('--kext-fast/--kernel-fast --esp accepts at most one --esp-image path')
     if not manifest_only and args.inputs is None:
         parser.error('--inputs is required')
 
@@ -1334,6 +1368,8 @@ def main():
         kc_suffix = f'{page_suffix}-persistent' if args.persistent_data else page_suffix
         print(f'plan target={args.target} output={output}')
         print(f'page-profile={args.page_profile}')
+        if args.kernel_fast:
+            print(f'kernel-fast=true page-profile={args.page_profile} kexts=reuse')
         if args.kext_fast:
             try:
                 selected_kexts, scope_desc = detect_kext_fast_targets(
@@ -1371,19 +1407,20 @@ def main():
         parser.error(f'Missing project trustcache: {args.project_trustcache}')
 
     esp_out = None
-    if args.kext_fast and args.esp and args.target == 'boot':
+    if (args.kext_fast or args.kernel_fast) and args.esp and args.target == 'boot':
         if args.esp_image:
             raw_esp = Path(args.esp_image[0])
             esp_out = (raw_esp if raw_esp.is_absolute() else (output / raw_esp)).resolve()
             if not esp_out.is_relative_to(output):
                 parser.error(f'--esp-image must reside inside --output {output}: {esp_out}')
         else:
-            esp_out = output / f'esp-c2{profile_suffix(args.page_profile)}-kext-fast.img'
+            mode_tag = 'kernel-fast' if args.kernel_fast else 'kext-fast'
+            esp_out = output / f'esp-c2{profile_suffix(args.page_profile)}-{mode_tag}.img'
 
     if args.target == 'firmware':
         firmware(output, inputs, memory_map=memory_map, esp=args.esp)
     elif args.target == 'native-metal-v2':
-        native_metal_v2(output, inputs)
+        native_metal_v2(output, inputs, page_profile=args.page_profile, codesign_pagesize=args.codesign_pagesize)
     elif args.target == 'kernel':
         ensure_kernel(output, inputs, page_profile=args.page_profile)
     elif args.target == 't1':
@@ -1392,7 +1429,10 @@ def main():
         profile_args = ['--page-profile', args.page_profile] if args.page_profile != '4k' else []
         in_container(output, inputs, container_image(), 'drivers.py', '--t1', *profile_args)
     elif args.target == 'collection':
-        if args.kext_fast:
+        if args.kernel_fast:
+            collection_kernel_fast(output, inputs, persistent=args.persistent_data,
+                                   page_profile=args.page_profile)
+        elif args.kext_fast:
             try:
                 collection_kext_fast(output, inputs, persistent=args.persistent_data,
                                      page_profile=args.page_profile,
@@ -1402,13 +1442,17 @@ def main():
         else:
             collection(output, inputs, persistent=args.persistent_data, page_profile=args.page_profile)
     elif args.target == 'boot':
-        if args.kext_fast:
-            try:
-                collection_kext_fast(output, inputs, persistent=args.persistent_data,
-                                     page_profile=args.page_profile,
-                                     kext_base=args.kext_base, kext_names=args.kext_name)
-            except ValueError as err:
-                parser.error(str(err))
+        if args.kernel_fast or args.kext_fast:
+            if args.kernel_fast:
+                collection_kernel_fast(output, inputs, persistent=args.persistent_data,
+                                       page_profile=args.page_profile)
+            else:
+                try:
+                    collection_kext_fast(output, inputs, persistent=args.persistent_data,
+                                         page_profile=args.page_profile,
+                                         kext_base=args.kext_base, kext_names=args.kext_name)
+                except ValueError as err:
+                    parser.error(str(err))
             firmware(output, inputs, memory_map=memory_map, esp=args.esp)
             produced = pack_boot(output, inputs, memory_map, dtb_path, reset_after=reset_after,
                                  persistent=args.persistent_data, data_seed=args.data_seed,

@@ -119,8 +119,7 @@ def keybag_grace():
 def launchd_overrides(settings, previous, jobs=DESKTOP_DISABLED):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
-    if settings.get('auto_login'):
-        disabled.update(dict.fromkeys(jobs, True))
+    disabled.update(dict.fromkeys(jobs, True))
     # Older desktop seeds disabled the service that supplies Safari's default media route,
     # and disabled apsd before networking and /product/sub-product-type were in place.
     for job in ('com.apple.audiomxd', 'com.apple.apsd'):
@@ -160,17 +159,16 @@ def files(settings, originals):
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
     # Accounts made later start from the Data volume's user template (/System/Library/User Template links to it).
     yield f'{TEMPLATE}/Non_localized/{WALLPAPER_INDEX}', wallpaper_index(now), 0o644, 0, 0
-    if settings.get('auto_login'):
-        # launchd may already have registered a system job before reading disabled.plist.
-        # Apply the same policy once from a regular system-domain job.
-        script = 'Library/Scripts/muyu-offline-services.sh'
-        label = 'org.muyu.offline-services'
-        yield script, (Path(__file__).parent / 'bringup/offline-services.sh').read_bytes(), 0o755, 0, 0
-        yield updated('Library/LaunchDaemons/' + label + '.plist', {
-            'Label': label, 'RunAtLoad': True,
-            'ProgramArguments': ['/bin/sh', '/' + script, *OFFLINE_SERVICES],
-            'StandardErrorPath': '/dev/console',
-        })
+    # launchd may already have registered a system job before reading disabled.plist.
+    # Apply the same policy once from a regular system-domain job.
+    script = 'Library/Scripts/muyu-offline-services.sh'
+    label = 'org.muyu.offline-services'
+    yield script, (Path(__file__).parent / 'bringup/offline-services.sh').read_bytes(), 0o755, 0, 0
+    yield updated('Library/LaunchDaemons/' + label + '.plist', {
+        'Label': label, 'RunAtLoad': True,
+        'ProgramArguments': ['/bin/sh', '/' + script, *OFFLINE_SERVICES],
+        'StandardErrorPath': '/dev/console',
+    })
     if skips_setup(settings):
         yield 'private/var/db/.AppleSetupDone', b'', 0o644, 0, 0
         languages, locale, templates = localization(settings)

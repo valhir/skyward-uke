@@ -379,31 +379,35 @@ read_ncm_json() {
     local iface="" state="missing" ip=""
     if command -v ifconfig >/dev/null 2>&1; then
         local info=""
-        info="$(ifconfig -a 2>/dev/null | NCM_MAC="$target_mac" python3 -c '
-import os, re, sys
-target = os.environ["NCM_MAC"].lower()
-cur = None
-blocks = {}
-for line in sys.stdin:
-    m = re.match(r"^([a-z0-9]+):\s+flags=", line)
-    if m:
-        cur = m.group(1)
-        blocks[cur] = [line]
-        continue
-    if cur:
-        blocks[cur].append(line)
-for name, lines in blocks.items():
-    text = "".join(lines)
-    e = re.search(r"\bether\s+([0-9a-fA-F:]{11,17})", text)
-    if not e:
-        continue
-    norm = "".join(p.zfill(2).lower() for p in e.group(1).split(":"))
-    if norm == target:
-        st = re.search(r"\bstatus:\s*(\S+)", text)
-        addr = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)", text)
-        print(f"{name}\t{st.group(1) if st else '\''up'\''}\t{addr.group(1) if addr else '\'''\''}")
-        raise SystemExit(0)
-' 2>/dev/null || true)"
+        info="$(ifconfig -a 2>/dev/null | awk -v target="$target_mac" '
+            function norm_mac(m,   n, a, i, s) {
+                n = split(tolower(m), a, ":")
+                s = ""
+                for (i = 1; i <= n; i++) {
+                    if (length(a[i]) == 1) a[i] = "0" a[i]
+                    s = s a[i]
+                }
+                return s
+            }
+            function check_iface() {
+                if (cur != "" && mac != "" && norm_mac(mac) == tolower(target)) {
+                    print cur "\t" (st != "" ? st : "up") "\t" addr
+                    found = 1
+                    exit 0
+                }
+            }
+            /^[a-z0-9]+:[ \t]+flags=/ {
+                check_iface()
+                cur = $1
+                sub(/:$/, "", cur)
+                mac = ""; st = ""; addr = ""
+                next
+            }
+            cur != "" && $1 == "ether" { mac = $2; next }
+            cur != "" && $1 == "status:" { st = $2; next }
+            cur != "" && $1 == "inet" && addr == "" { addr = $2; next }
+            END { if (!found) check_iface() }
+        ' 2>/dev/null || true)"
         if [ -n "$info" ]; then
             IFS=$'\t' read -r iface state ip <<< "$info"
         fi
@@ -421,7 +425,14 @@ probe_tcp_port() {
         eval "$MUYU_LAB_PROBE_CMD \"$host\" \"$port\" \"$timeout_s\"" >/dev/null 2>&1
         return $?
     fi
-    python3 - "$host" "$port" "$timeout_s" <<'PY'
+    if command -v nc >/dev/null 2>&1; then
+        local wait_s
+        wait_s="$(awk -v t="$timeout_s" 'BEGIN{w=int(t+0.999); if (w < 1) w = 1; print w}')"
+        nc -z -G "$wait_s" "$host" "$port" >/dev/null 2>&1
+        return $?
+    fi
+    if has_python3; then
+        python3 - "$host" "$port" "$timeout_s" <<'PY'
 import socket, sys
 host, port, timeout_s = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
 try:
@@ -430,6 +441,9 @@ try:
 except OSError:
     raise SystemExit(1)
 PY
+        return $?
+    fi
+    return 1
 }
 
 cmd_select_host() {
@@ -698,12 +712,6 @@ apply_delta_one() {
     local hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count
     read -r hdr_base_sha hdr_target_sha hdr_base_size hdr_target_size hdr_block_size hdr_entry_count <<< "$hdr_out"
 
-    if [ "$hdr_base_size" != "$hdr_target_size" ]; then
-        printf '{"ok":false,"method":"delta","error_code":"size_mismatch","error":"patch base_size differs from target_size","patch":%s,"patch_bytes":%s,"base_size":%s,"target_size":%s,"dst":%s}' \
-            "$(json_str "$patch_gz")" "$patch_bytes" "$hdr_base_size" "$hdr_target_size" "$(json_str "$dst")"
-        return 1
-    fi
-
     if [ -n "$expect_sha" ] && [ "$hdr_target_sha" != "$expect_sha" ]; then
         printf '{"ok":false,"method":"delta","error_code":"expect_sha256_mismatch","error":"patch target_sha256 does not match --expect-sha256","patch":%s,"patch_target_sha256":%s,"expected_sha256":%s,"dst":%s}' \
             "$(json_str "$patch_gz")" "$(json_str "$hdr_target_sha")" "$(json_str "$expect_sha")" "$(json_str "$dst")"
@@ -751,7 +759,7 @@ apply_delta_one() {
     if ! apply_out="$("$perl_bin" -e '
         use strict;
         use warnings;
-        my ($gunzip, $patch, $out_path, $exp_base_sha, $exp_tgt_sha, $exp_size, $exp_bs, $exp_cnt) = @ARGV;
+        my ($gunzip, $patch, $out_path, $exp_base_sha, $exp_tgt_sha, $exp_base_size, $exp_size, $exp_bs, $exp_cnt) = @ARGV;
         sub read_exact {
             my ($fh, $n) = @_;
             my $buf = "";
@@ -773,14 +781,14 @@ apply_delta_one() {
             unpack("a8VVVVVVa32a32VV", $hdr);
         die "header mismatch in pass 2\n"
             if $magic ne "MUYUDLT1" || $ver != 1 || $bs != $exp_bs
-            || $base_hi != 0 || $tgt_hi != 0 || $base_lo != $exp_size || $tgt_lo != $exp_size
+            || $base_hi != 0 || $tgt_hi != 0 || $base_lo != $exp_base_size || $tgt_lo != $exp_size
             || unpack("H*", $base_sha) ne $exp_base_sha || unpack("H*", $tgt_sha) ne $exp_tgt_sha
             || $cnt != $exp_cnt;
 
         open(my $out, "+<", $out_path) or die "cannot open output $out_path: $!\n";
         binmode($out);
         my $file_size = -s $out;
-        die "output file size mismatch ($file_size != $exp_size)\n" if !defined($file_size) || $file_size != $exp_size;
+        die "output file size mismatch ($file_size != $exp_base_size)\n" if !defined($file_size) || $file_size != $exp_base_size;
 
         my $applied = 0;
         my $changed_bytes = 0;
@@ -815,12 +823,13 @@ apply_delta_one() {
         }
         die "missing sentinel\n" if !$seen_sentinel;
         die "entry count mismatch ($applied != $exp_cnt)\n" if $applied != $exp_cnt;
+        truncate($out, $exp_size) or die "truncate to $exp_size failed: $!\n";
         close($out) or die "close output failed: $!\n";
         if (!close($in)) {
             die($! ? "close gunzip pipe failed: $!\n" : "gunzip exited with status $?\n");
         }
         printf "%u %u\n", $applied, $changed_bytes;
-    ' "$gunzip_bin" "$patch_gz" "$tmp_new" "$hdr_base_sha" "$hdr_target_sha" "$hdr_target_size" "$hdr_block_size" "$hdr_entry_count" 2>"$apply_err_file")"; then
+    ' "$gunzip_bin" "$patch_gz" "$tmp_new" "$hdr_base_sha" "$hdr_target_sha" "$hdr_base_size" "$hdr_target_size" "$hdr_block_size" "$hdr_entry_count" 2>"$apply_err_file")"; then
         apply_err="$(tr '\n' ' ' < "$apply_err_file" | sed 's/[[:space:]]*$//')"
         rm -f "$apply_err_file" "$tmp_new"
         printf '{"ok":false,"method":"delta","error_code":"corrupt_delta","error":%s,"patch":%s,"patch_bytes":%s,"dst":%s,"rolled_back":false}' \
@@ -885,10 +894,27 @@ apply_delta_one() {
     fsync_path "$dst_dir" || true
     [ -n "$sync_bin" ] && "$sync_bin" || true
 
+    # Step 5: whole-file readback SHA-256 verification after mv.
+    local readback_sha
+    readback_sha="$(lowercase_hex "$(sha256_file "$dst" 2>/dev/null || true)")"
+    if [ "$readback_sha" != "$hdr_target_sha" ] || { [ -n "$expect_sha" ] && [ "$readback_sha" != "$expect_sha" ]; }; then
+        local rolled_back="false"
+        if [ "$had_prev" = "1" ] && [ -f "$prev" ]; then
+            if "$mv_bin" -f "$prev" "$dst" 2>/dev/null; then
+                fsync_path "$dst_dir" || true
+                [ -n "$sync_bin" ] && "$sync_bin" || true
+                rolled_back="true"
+            fi
+        fi
+        printf '{"ok":false,"method":"delta","error_code":"readback_sha256_mismatch","error":"post-mv readback sha256 mismatch","patch":%s,"readback_sha256":%s,"target_sha256":%s,"expected_sha256":%s,"dst":%s,"rolled_back":%s}' \
+            "$(json_str "$patch_gz")" "$(json_str "$readback_sha")" "$(json_str "$hdr_target_sha")" "$(json_str "${expect_sha:-$hdr_target_sha}")" "$(json_str "$dst")" "$rolled_back"
+        return 1
+    fi
+
     printf '{"ok":true,"dry_run":false,"method":"delta","patch":%s,"patch_bytes":%s,"base":%s,"dst":%s,"prev":%s,"bytes":%s,"base_sha256":%s,"src_sha256":%s,"readback_sha256":%s,"prev_sha256":%s,"changed_blocks":%s,"changed_bytes":%s,"verified":true}' \
         "$(json_str "$patch_gz")" "$patch_bytes" "$(json_str "$base_path")" \
         "$(json_str "$dst")" "$(json_str "$prev")" "$new_size" \
-        "$(json_str "$actual_base_sha")" "$(json_str "$new_sha")" "$(json_str "$new_sha")" \
+        "$(json_str "$actual_base_sha")" "$(json_str "$new_sha")" "$(json_str "$readback_sha")" \
         "$(json_str "$old_sha")" "$applied_blocks" "$applied_bytes"
     return 0
 }

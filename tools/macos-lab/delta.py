@@ -128,19 +128,18 @@ def generate_delta(
 
     base_size_stat = base_path.stat().st_size
     target_size_stat = target_path.stat().st_size
-    if base_size_stat != target_size_stat:
+    if base_size_stat > MAX_FILE_SIZE or target_size_stat > MAX_FILE_SIZE:
         raise DeltaError(
-            "size_mismatch",
-            f"base and target sizes differ (base={base_size_stat}, target={target_size_stat})",
+            "file_too_large",
+            f"file exceeds 32-bit offset limit: base={base_size_stat} target={target_size_stat}",
         )
-    if target_size_stat > MAX_FILE_SIZE:
-        raise DeltaError("file_too_large", f"file exceeds 32-bit offset limit: {target_size_stat}")
 
     base_hasher = hashlib.sha256()
     target_hasher = hashlib.sha256()
     entry_count = 0
     changed_bytes = 0
-    offset = 0
+    base_offset = 0
+    target_offset = 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     raw_tmp_fd, raw_tmp_name = tempfile.mkstemp(prefix=".muyu-delta-raw.", dir=str(out_path.parent))
@@ -154,26 +153,27 @@ def generate_delta(
             while True:
                 b_chunk = base_fh.read(block_size)
                 t_chunk = tgt_fh.read(block_size)
-                if len(b_chunk) != len(t_chunk):
-                    raise DeltaError(
-                        "size_mismatch",
-                        f"base and target sizes changed during read at offset {offset}",
-                    )
-                if not b_chunk:
+                if not b_chunk and not t_chunk:
                     break
-                base_hasher.update(b_chunk)
-                target_hasher.update(t_chunk)
-                if b_chunk != t_chunk:
-                    if offset >= SENTINEL:
-                        raise DeltaError("file_too_large", f"offset exceeds 32-bit limit: {offset}")
-                    raw_fh.write(struct.pack(ENTRY_HDR_FMT, offset, len(t_chunk)))
-                    raw_fh.write(t_chunk)
-                    entry_count += 1
-                    changed_bytes += len(t_chunk)
-                offset += len(t_chunk)
+                if b_chunk:
+                    base_hasher.update(b_chunk)
+                    base_offset += len(b_chunk)
+                if t_chunk:
+                    target_hasher.update(t_chunk)
+                    if b_chunk != t_chunk:
+                        if target_offset >= SENTINEL:
+                            raise DeltaError("file_too_large", f"offset exceeds 32-bit limit: {target_offset}")
+                        raw_fh.write(struct.pack(ENTRY_HDR_FMT, target_offset, len(t_chunk)))
+                        raw_fh.write(t_chunk)
+                        entry_count += 1
+                        changed_bytes += len(t_chunk)
+                    target_offset += len(t_chunk)
 
-        if offset != target_size_stat:
-            raise DeltaError("size_mismatch", f"file size changed during read ({offset} != {target_size_stat})")
+        if base_offset != base_size_stat or target_offset != target_size_stat:
+            raise DeltaError(
+                "size_mismatch",
+                f"file size changed during read (base={base_offset}!={base_size_stat}, target={target_offset}!={target_size_stat})",
+            )
 
         base_digest = base_hasher.digest()
         target_digest = target_hasher.digest()
@@ -182,8 +182,8 @@ def generate_delta(
             MAGIC,
             VERSION,
             block_size,
-            offset,
-            offset,
+            base_offset,
+            target_offset,
             base_digest,
             target_digest,
             0,
@@ -211,7 +211,7 @@ def generate_delta(
             raw_tmp.unlink()
 
     patch_bytes = out_path.stat().st_size
-    ratio = round(patch_bytes / offset, 6) if offset > 0 else 0.0
+    ratio = round(patch_bytes / target_offset, 6) if target_offset > 0 else 0.0
     return {
         "ok": True,
         "command": "delta",
@@ -219,8 +219,8 @@ def generate_delta(
         "target": str(target_path),
         "patch": str(out_path),
         "block_size": block_size,
-        "base_size": offset,
-        "target_size": offset,
+        "base_size": base_offset,
+        "target_size": target_offset,
         "base_sha256": base_digest.hex(),
         "target_sha256": target_digest.hex(),
         "changed_blocks": entry_count,
@@ -245,11 +245,6 @@ def apply_delta(
 
     expect_norm = expect_sha256.strip().lower() if expect_sha256 else None
     header = read_header(patch_path)
-    if header["base_size"] != header["target_size"]:
-        raise DeltaError(
-            "size_mismatch",
-            f"patch base_size ({header['base_size']}) != target_size ({header['target_size']})",
-        )
     if expect_norm and expect_norm != header["target_sha256"]:
         raise DeltaError(
             "expect_sha256_mismatch",
@@ -312,6 +307,7 @@ def apply_delta(
                 raise DeltaError("corrupt_delta", "missing sentinel")
             if applied != header["entry_count"]:
                 raise DeltaError("corrupt_delta", f"entry count mismatch ({applied} != {header['entry_count']})")
+            dst.truncate(header["target_size"])
             dst.flush()
             os.fsync(dst.fileno())
 
@@ -329,6 +325,12 @@ def apply_delta(
                 f"output sha256 {out_digest.hex()} != expected {expect_norm}",
             )
         os.replace(tmp_out, out_path)
+        readback_digest, readback_size = _sha256_file(out_path)
+        if readback_size != header["target_size"] or readback_digest.hex() != header["target_sha256"]:
+            raise DeltaError(
+                "readback_sha256_mismatch",
+                f"post-replace readback mismatch: size={readback_size} sha256={readback_digest.hex()}",
+            )
     except DeltaError:
         if tmp_out.exists():
             tmp_out.unlink()
@@ -344,9 +346,10 @@ def apply_delta(
         "patch": str(patch_path),
         "base": str(base_path),
         "out": str(out_path),
-        "bytes": out_size,
+        "bytes": readback_size,
         "base_sha256": header["base_sha256"],
-        "target_sha256": out_digest.hex(),
+        "target_sha256": readback_digest.hex(),
+        "readback_sha256": readback_digest.hex(),
         "changed_blocks": applied,
         "changed_bytes": changed_bytes,
         "verified": True,

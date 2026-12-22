@@ -48,7 +48,7 @@ if command -v ioreg >/dev/null 2>&1; then
     fi
   fi
 fi
-sysctl machdep.muyu_thermal machdep.piano_dpu_clean_threads machdep.piano_dpu_clean_skip machdep.muyu_gpu_turbo_busy_pct machdep.piano_dpu_wimg_cache machdep.muyu_cpu_governor 2>&1 | tee "$OUT/sys.before" || true
+sysctl machdep.muyu_thermal machdep.piano_dpu_clean_threads machdep.piano_dpu_clean_skip machdep.muyu_gpu_turbo_busy_pct machdep.muyu_cpu_governor 2>&1 | tee "$OUT/sys.before" || true
 dmesg > "$OUT/dmesg.before"
 caffeinate -u -t 40 >/dev/null 2>&1 &
 CAF_PID=$!

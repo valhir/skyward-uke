@@ -63,15 +63,19 @@ def inventory_records(path):
                     if n < 44:
                         raise ValueError(f'{name}: short CodeDirectory')
                     algorithm = blob[at + 37]
+                    page_shift = blob[at + 39]
+                    if page_shift not in (0, 12, 14):
+                        raise ValueError(f'{name}: unsupported CodeDirectory pageSize shift {page_shift}')
+                    page_size = (1 << page_shift) if page_shift else 0
                     hashes = {1: 'sha1', 2: 'sha256', 3: 'sha256', 4: 'sha384'}
                     if algorithm not in hashes:
                         raise ValueError(f'{name}: unsupported CodeDirectory hash {algorithm}')
                     digest = hashlib.new(hashes[algorithm], blob[at:at+n]).digest()[:20]
-                    directories.append((algorithm, digest.hex()))
+                    directories.append((algorithm, digest.hex(), page_size))
             # XNU prefers full SHA-256 over truncated SHA-256, and SHA-384 over either.
             rank = {1: 1, 3: 2, 2: 3, 4: 4}
-            best = max(directories, key=lambda d: rank[d[0]]) if directories else (0, None)
-            records.append(dict(path=name, cpu=cpu, subtype=sub, filetype=kind, hash_type=best[0], cdhash=best[1]))
+            best = max(directories, key=lambda d: rank[d[0]]) if directories else (0, None, None)
+            records.append(dict(path=name, cpu=cpu, subtype=sub, filetype=kind, hash_type=best[0], cdhash=best[1], page_size=best[2]))
     return records
 
 
@@ -339,7 +343,7 @@ def payload(path):
     return parts
 
 
-def gate(inventory, root_image, data_seed, images, project_image=None):
+def gate(inventory, root_image, data_seed, images, project_image=None, min_pagesize=None):
     if not root_matches(inventory, root_image):
         raise ValueError('Root image changed after signing inventory')
     seed = Path(data_seed).read_bytes()
@@ -350,6 +354,12 @@ def gate(inventory, root_image, data_seed, images, project_image=None):
         raise ValueError('Project image changed after signing inventory')
     embedded = seed + project
     records, excluded = signable_records(inventory['records'])
+    if min_pagesize is not None:
+        bad_ps = [r for r in records if r.get('page_size') not in (None, 0) and r['page_size'] < min_pagesize]
+        if bad_ps:
+            for r in bad_ps:
+                print(f"BAD_PAGESIZE {r['path']}: page_size={r['page_size']} < {min_pagesize}")
+            return False
     if images:
         print(f"Inventory: {len(inventory['records'])} Mach-O slices; {len(excluded)} non-user-executable slices recorded separately")
     failed = []
@@ -378,10 +388,13 @@ def main():
     p.add_argument('--write-trustcache', type=Path)
     p.add_argument('--base-trustcache', type=Path)
     p.add_argument('--boot-image', action='append', default=[], type=Path)
+    p.add_argument('--min-pagesize', type=int, choices=(4096, 16384),
+                   help='enforce minimum CodeDirectory.pageSize (0=unpaged allowed)')
     a = p.parse_args()
     if a.inventory:
         inventory = json.loads(a.inventory.read_text())
-        gate(inventory, a.root_image, a.data_seed, [], a.project_image)
+        if not gate(inventory, a.root_image, a.data_seed, [], a.project_image, min_pagesize=a.min_pagesize):
+            raise SystemExit(1)
     else:
         if not a.work or (sys.platform != 'darwin' and not a.scanner):
             p.error('scanning requires --work, and --scanner for the Linux APFS guest')
@@ -390,7 +403,7 @@ def main():
         if not a.base_trustcache:
             p.error('--write-trustcache requires --base-trustcache')
         a.write_trustcache.write_bytes(make_trust(inventory['records'], a.base_trustcache.read_bytes()))
-    if a.boot_image and not gate(inventory, a.root_image, a.data_seed, a.boot_image, a.project_image):
+    if a.boot_image and not gate(inventory, a.root_image, a.data_seed, a.boot_image, a.project_image, min_pagesize=a.min_pagesize):
         raise SystemExit(1)
 
 if __name__ == '__main__':

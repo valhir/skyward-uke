@@ -21,7 +21,5 @@ com.apple.endpointsecurity.endpointsecurityd  # same driver; respawned 46 times 
 com.apple.modelcatalogd  # downloads and tracks the models
 gui/com.apple.ModelCatalogAgent  # same, per account
 
-# Muyu-specific idle telemetry daemons (no Apple power model behind them) and static cryptex union.
-com.apple.PerfPowerServices
-com.apple.PerfPowerServicesExtended
+# Static cryptex union does not use this service.
 com.apple.security.cryptexd  # static cryptex union does not use this service

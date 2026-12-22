@@ -144,6 +144,8 @@ def main():
     (unixnu_lib / "ErhaiBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
     shutil.copyfile(repo / "boot/guard/boot_guard.h", unixnu_lib / "boot_guard.h")
+    shutil.copyfile(repo / "boot/guard/trial_boot.h", unixnu_lib / "trial_boot.h")
+    shutil.copyfile(repo / "boot/guard/nvram_layout.h", unixnu_lib / "nvram_layout.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
