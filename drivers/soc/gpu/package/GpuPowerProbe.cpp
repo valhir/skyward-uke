@@ -444,9 +444,11 @@ void ifpcAllowCollapse() {
         return;
     }
     if (gIfpcPerfHeld) {
-        // Flip gIfpcActive=1 and drain active hardirq/fault GX readers BEFORE dropping OOB_PERF,
-        // preventing GX power-collapse mid-register-read in gpuIrq()/logFaultIrq().
-        if (!muyu_gpu_ifpc::waitGxReadersIdle(&gIfpcGxReaders, &gIfpcActive, ifpcDelayUs, nullptr)) {
+        // Flip gIfpcActive=1 and briefly drain active hardirq/fault GX readers BEFORE dropping OOB_PERF,
+        // preventing GX power-collapse mid-register-read in gpuIrq()/logFaultIrq() without holding
+        // gIfpcOobLock for milliseconds (the next DCVS tick retries if a slow reader is still active).
+        if (!muyu_gpu_ifpc::waitGxReadersIdle(&gIfpcGxReaders, &gIfpcActive, ifpcDelayUs, nullptr,
+                                              muyu_gpu_ifpc::kIfpcCollapseDrainUs)) {
             if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
             return;
         }
@@ -867,56 +869,62 @@ void gpuIrq(void *) {
         return;
     }
     muyu_gpu_ifpc::GxReaderGuard gxGuard;
-    if (!gxGuard.enter(&gIfpcGxReaders, &gIfpcActive, &gIfpcKeepaliveRef, &kIfpcOps, nullptr)) {
+    const bool gxGuardOk = gxGuard.enter(&gIfpcGxReaders, &gIfpcActive, &gIfpcKeepaliveRef, &kIfpcOps, nullptr);
+    const bool ifpc = gxGuardOk && gxGuard.keepaliveHeld;
+    bool canTouchGx = gxGuardOk;
+    if (!gxGuardOk) {
         __atomic_add_fetch(&native_gpu_ifpc_irq_timeouts, 1u, __ATOMIC_RELAXED);
-        __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
-        return;
+        // Do not skip clearing a level-triggered interrupt or advancing gIrqCount when keepalive
+        // enter fails; only touch GX MMIO if GX is actually powered and the AHB fence is open.
+        canTouchGx = muyu_gpu_ifpc::irqFallbackCanTouchGx(gxOn(), &kIfpcOps, nullptr);
     }
-    const bool ifpc = gxGuard.keepaliveHeld;
-    // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
-    // before the EOI. A storm (a line with no source to clear) masks the GPU interrupts instead of hanging the boot CPU; the
-    // fence interrupts of a running desktop are not one (the waiters then fall back to their 100 us timeout).
-    const uint32_t status = gpuRd(A740_RBBM_INT_0_STATUS);
-    if (status) {
-        gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
-        // Posted AHB readback barrier: guarantee RBBM_INT_CLEAR_CMD retires and drops level-high SPI 332 before GIC EOI.
-        (void)gpuRd(A740_RBBM_INT_0_STATUS);
-    }
-    gIrqLast = status;
-    gIrqSeen = gIrqSeen | status;
-    gIrqEmpty = status ? 0 : gIrqEmpty + 1;
-    if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
-    if (gFaultIrqEnabled) {
-        uint32_t newMask = 0;
-        if (gFaultLatch.record(status, &newMask)) {
-            uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
-            (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
-            (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAoBusyStatus, &ao);
-            (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAhbFenceStatus, &ahb);
-            const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
-            native_gpu_fault_irq[0] = gFaultLatch.count;
-            native_gpu_fault_irq[1] = status;
-            native_gpu_fault_irq[2] = gFaultLatch.seenMask;
-            native_gpu_fault_irq[3] = gx;
-            native_gpu_fault_irq[4] = ao;
-            native_gpu_fault_irq[5] = ahb;
-            native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
-            native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            if (newMask != 0u) gpuWr(A740_RBBM_INT_0_MASK, newMask);
-            if (gFaultLogCall && !__atomic_load_n(&gIrqDeferredPaused, __ATOMIC_ACQUIRE))
-                thread_call_enter(gFaultLogCall);
+    uint32_t status = 0;
+    if (canTouchGx) {
+        // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
+        // before the EOI. A storm (a line with no source to clear) masks the GPU interrupts instead of hanging the boot CPU; the
+        // fence interrupts of a running desktop are not one (the waiters then fall back to their 100 us timeout).
+        status = gpuRd(A740_RBBM_INT_0_STATUS);
+        if (status) {
+            gpuWr(A740_RBBM_INT_CLEAR_CMD, status);
+            // Posted AHB readback barrier: guarantee RBBM_INT_CLEAR_CMD retires and drops level-high SPI 332 before GIC EOI.
+            (void)gpuRd(A740_RBBM_INT_0_STATUS);
+        }
+        gIrqLast = status;
+        gIrqSeen = gIrqSeen | status;
+        gIrqEmpty = status ? 0 : gIrqEmpty + 1;
+        if (gIrqEmpty > 100000) gpuWr(A740_RBBM_INT_0_MASK, 0);
+        if (gFaultIrqEnabled && gxGuardOk) {
+            uint32_t newMask = 0;
+            if (gFaultLatch.record(status, &newMask)) {
+                uint32_t gx = 0xdeadbeefu, ao = 0xdeadbeefu, ahb = 0xdeadbeefu;
+                (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGxStatus, &gx);
+                (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAoBusyStatus, &ao);
+                (void)ifpcReadGmu(nullptr, muyu_gpu_ifpc::kGmuRegAhbFenceStatus, &ahb);
+                const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
+                native_gpu_fault_irq[0] = gFaultLatch.count;
+                native_gpu_fault_irq[1] = status;
+                native_gpu_fault_irq[2] = gFaultLatch.seenMask;
+                native_gpu_fault_irq[3] = gx;
+                native_gpu_fault_irq[4] = ao;
+                native_gpu_fault_irq[5] = ahb;
+                native_gpu_fault_irq[6] = m0 ? m0[0] : 0u;
+                native_gpu_fault_irq[7] = m0 ? m0[1] : 0u;
+                __asm__ volatile("dsb sy" ::: "memory");
+                if (newMask != 0u) gpuWr(A740_RBBM_INT_0_MASK, newMask);
+                if (gFaultLogCall && !__atomic_load_n(&gIrqDeferredPaused, __ATOMIC_ACQUIRE))
+                    thread_call_enter(gFaultLogCall);
+            }
+        }
+        // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW): defer completion out of hardirq
+        // because even IOLockUnlock() waking a waiter in hardirq corrupts the interrupted thread's turnstile state.
+        if (status & (1u << 8)) {
+            native_gpu_preempt[1] = native_gpu_preempt[1] + 1;   // CP_SW interrupts seen, whether or not a switch was in flight
+            native_gpu_preempt[2] = status;
+            if (gPreemptCall && !__atomic_load_n(&gIrqDeferredPaused, __ATOMIC_ACQUIRE))
+                thread_call_enter(gPreemptCall);
         }
     }
-    // The CP finished a context switch (RBBM_INT_0_MASK bit 8, CP_SW): defer completion out of hardirq
-    // because even IOLockUnlock() waking a waiter in hardirq corrupts the interrupted thread's turnstile state.
-    if (status & (1u << 8)) {
-        native_gpu_preempt[1] = native_gpu_preempt[1] + 1;   // CP_SW interrupts seen, whether or not a switch was in flight
-        native_gpu_preempt[2] = status;
-        if (gPreemptCall && !__atomic_load_n(&gIrqDeferredPaused, __ATOMIC_ACQUIRE))
-            thread_call_enter(gPreemptCall);
-    }
-    gxGuard.exit();
+    if (gxGuardOk) gxGuard.exit();
     if (MUYU_GPU_TRACE_ON()) {
         const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
         const uint32_t memFence = m0 ? m0[1] : 0u;
@@ -2582,7 +2590,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             }
             const bool touchPending = dragHoldNs && &native_hid_input_events &&
                 __atomic_load_n(&native_hid_input_events[6], __ATOMIC_ACQUIRE) != dcvs.lastTouchCount &&
-                dcvs.cur < top;
+                (dcvs.cur < top || __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE));
             const bool dlEventPending =
                 (__atomic_load_n(&gDeadlineEventCount, __ATOMIC_ACQUIRE) != lastDlEvents) &&
                 (dcvs.cur < top || __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE));
@@ -3235,7 +3243,9 @@ extern "C" void native_gpu_note_input_event(void) {
     if (&native_hid_input_events)
         __atomic_add_fetch(&native_hid_input_events[6], 1u, __ATOMIC_RELEASE);
     IOLock *lk = __atomic_load_n(&gDcvsLock, __ATOMIC_ACQUIRE);
-    if (lk && (!__atomic_load_n(&gDcvsAtTop, __ATOMIC_ACQUIRE) || __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE))) {
+    if (lk) {
+        // Always wake a sleeping gpuDcvsThread on touch input (avoid suppressing first touch
+        // on stale gDcvsAtTop and eliminating 100-250 ms idle ramp lag).
         IOLockLock(lk);
         IOLockWakeup(lk, &gDcvsWake, true);
         IOLockUnlock(lk);

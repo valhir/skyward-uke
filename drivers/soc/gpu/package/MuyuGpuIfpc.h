@@ -24,6 +24,7 @@ static constexpr uint32_t kFaultIrqMask =
 static constexpr uint32_t kFaultIrqThrottleLimit = 4u;
 static constexpr uint32_t kIrqFencePollLimit = 100u;
 static constexpr uint32_t kIfpcResumeDelayUs = 20u;
+static constexpr uint32_t kIfpcCollapseDrainUs = 200u;
 
 struct Ops {
     int (*readGmu)(void *cookie, uint32_t dword, uint32_t *out);
@@ -244,6 +245,13 @@ inline bool ahbFenceClean(const Ops *ops, void *cookie) {
     uint32_t status = 0;
     if (ops->readGmu(cookie, kGmuRegAhbFenceStatus, &status) != 0) return false;
     return (status & 3u) == 0u;
+}
+
+// When GxReaderGuard::enter() fails in gpuIrq(), allow a best-effort interrupt status read/clear
+// only if GX is actually powered and the GMU AHB fence is open (prevents level-triggered IRQ storms
+// without faulting on a collapsed GX rail).
+inline bool irqFallbackCanTouchGx(bool gxPowered, const Ops *ops, void *cookie) {
+    return gxPowered && ahbFenceClean(ops, cookie);
 }
 
 struct FaultIrqLatch {

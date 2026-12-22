@@ -223,10 +223,58 @@ static void testReassertAndSetCacheModeAndUncached() {
     assert(reset == 99);
 }
 
+static void testNonAdjacent16KDedupAndQueryAttr() {
+    resetState(16384);
+    const uint64_t p0 = UINT64_C(0x400000000);  // 16K page A
+    const uint64_t p1 = UINT64_C(0x400008000);  // 16K page B
+    const uint64_t p2 = UINT64_C(0x400010000);  // 16K page C
+    const ppnum_t pn0 = static_cast<ppnum_t>(p0 / page_size);
+    const ppnum_t pn1 = static_cast<ppnum_t>(p1 / page_size);
+    const ppnum_t pn2 = static_cast<ppnum_t>(p2 / page_size);
+
+    // Non-adjacent sub-pages of 16K page A separated by page B, plus another sub-page of A after C.
+    const NativeAdrenoPhysicalSpan nonAdj[] = {
+        {0,     p0,          4096},  // A + 0
+        {4096,  p1,          4096},  // B + 0
+        {8192,  p0 + 4096,   4096},  // A + 4K (non-adjacent dup of A!)
+        {12288, p2,          4096},  // C + 0
+        {16384, p0 + 12288,  4096},  // A + 12K (non-adjacent dup of A!)
+        {20480, p1 + 8192,   4096},  // B + 8K (non-adjacent dup of B!)
+    };
+    assert(NativeAdrenoSetPagesCacheMode(nonAdj, 6, true) == kIOReturnSuccess);
+    assert(gBatchCalls == 1);
+    assert(gSetCalls.size() == 3);
+    assert(gSetCalls[0].pn == pn0 && gSetCalls[0].attr == VM_WIMG_WCOMB);
+    assert(gSetCalls[1].pn == pn1 && gSetCalls[1].attr == VM_WIMG_WCOMB);
+    assert(gSetCalls[2].pn == pn2 && gSetCalls[2].attr == VM_WIMG_WCOMB);
+
+    // Verify dedup holds across >256 distinct 16K pages (batch flush boundary).
+    gSetCalls.clear();
+    gBatchCalls = 0;
+    std::vector<NativeAdrenoPhysicalSpan> many;
+    const uint64_t bigBase = UINT64_C(0x500000000);
+    for (uint32_t i = 0; i < 260; ++i) {
+        many.push_back({uint64_t(i) * 4096u, bigBase + uint64_t(i) * 16384u, 4096});
+    }
+    // Non-adjacent duplicate of page 0 after the 256-page flush boundary.
+    many.push_back({uint64_t(260) * 4096u, bigBase + 8192u, 4096});
+    assert(NativeAdrenoSetPagesCacheMode(many.data(), many.size(), true) == kIOReturnSuccess);
+    assert(gBatchCalls == 2);
+    assert(gSetCalls.size() == 260);
+
+    // NativeAdrenoQueryPageCacheAttr returns exact attribute for managed page, false for unmanaged.
+    unsigned int attr = 0;
+    assert(NativeAdrenoQueryPageCacheAttr(p0, &attr) && attr == VM_WIMG_WCOMB);
+    assert(!NativeAdrenoQueryPageCacheAttr(p0, nullptr));
+    gValidPhys[p0] = false;
+    assert(!NativeAdrenoQueryPageCacheAttr(p0, &attr));
+}
+
 int main() {
     testRestoreSkipsDefaultAndUpdatesWcomb();
     testRestore4KGranuleAndRejectsUnmanaged();
     testReassertAndSetCacheModeAndUncached();
+    testNonAdjacent16KDedupAndQueryAttr();
     std::printf("muyu_cache_mode_host: OK\n");
     return 0;
 }

@@ -144,7 +144,7 @@ private:
     uint8_t *fence_ring_=nullptr;
     uint32_t fence_issued_=0;
     PreemptSetup preempt_setup_{};
-    int32_t next_priority_=-1;    /* the Metal GPU priority of the next submission (-1: not given, the middle ring) */
+    int32_t next_priority_=-1;    /* the Metal GPU priority of the next submission (-1: not given, Ring 1 when preempting) */
     int32_t next_role_=0;         /* the GPU role of the task submitting next (only logged) */
     bool last_stranded_=false;
     uint32_t recovery_info_[4]={};   /* the last recovery: the hung job's ring (9: none), each ring's newest fence, the ring the CP ran */
@@ -293,6 +293,9 @@ public:
     /* Software-retired prefix (every fence <= *retired has strictly finished release(*job)); caller holds g.lock. */
     bool softwareProgress(uint32_t *submitted,uint32_t *retired,uint32_t *rings=nullptr) const;
     bool bothRingsFencesLockFree(uint32_t *r0_sub,uint32_t *r0_hw,uint32_t *r1_sub,uint32_t *r1_hw) const;
+    /* Display scanout fence query: when preempting and Ring 0 has submitted work, tracks Ring 0 / ws_fence
+     * instead of blocking on Ring 1 background submits. */
+    bool displayFencesLockFree(uint32_t ws_fence,uint32_t *submitted,uint32_t *retired) const;
     /* The switch counters, the ring the CP runs, whether a switch is in flight and the control register as the hardware holds it. */
     /* A word of ring `index`'s preemption record as the CPU sees it now (the CP saves the read pointer, info and errno there). */
     uint32_t recordWord(unsigned index,uint32_t byte_offset) const

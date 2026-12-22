@@ -146,9 +146,16 @@ bool native_adreno_ubwc_lookup(uint64_t anchor_pa, struct MuyuGpuUbwcQuery *out)
 }
 void NativeAdrenoNotePhase(unsigned, size_t) {}
 IOReturn NativeAdrenoMaintainOwnedPages(void *, size_t, NativeAdrenoCacheOperation) { return kIOReturnSuccess; }
+static uint32_t gFakeReassertReset = 0;
+static unsigned int gFakeQueryCacheAttr = 0x2u;
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *, size_t, uint32_t *reset) {
-    if (reset) *reset = 0;
+    if (reset) *reset = gFakeReassertReset;
     return kIOReturnSuccess;
+}
+bool NativeAdrenoQueryPageCacheAttr(uint64_t, unsigned int *attr_out) {
+    if (!attr_out) return false;
+    *attr_out = gFakeQueryCacheAttr;
+    return true;
 }
 IOReturn NativeAdrenoBindSmmuVisibility(NativeAdrenoTablePages *, ArmSmmu4KLiveVisibility *) {
     return kIOReturnSuccess;
@@ -1210,6 +1217,8 @@ static void testRingBudgetAndSubmitPackShadow() {
 
     NativeAdrenoUserClient uc;
     CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+    gRoleOverride = PRIO_DARWIN_GPU_ALLOW;
+    CHECK(uc.setPriority(0, 2) == kIOReturnSuccess);
     NativeAdrenoAbiBoAlloc ib_alloc{4096, 12, 0};
     NativeAdrenoAbiBoAllocReply ib_rep{};
     CHECK(uc.dispatch(NativeAdrenoMethodBoAlloc, &ib_alloc, sizeof(ib_alloc), &ib_rep, sizeof(ib_rep), &env.rclock) == kIOReturnSuccess);
@@ -1404,6 +1413,62 @@ void testZ31CoherencyAndUpstreamRegressions() {
     gRoleOverride = saved_role;
 }
 
+void testZ33WcRecoveryAndRingRouting() {
+    native_adreno_vm_now_us = nullptr;
+    {
+        EnvFixture env;
+        CHECK(env.init(true, 1, true));
+        auto dummyWriteTable = [](void *, uint64_t) -> IOReturn { return kIOReturnSuccess; };
+        CHECK(env.submit.setTableSwitching(2, dummyWriteTable, nullptr) == kIOReturnSuccess);
+
+        NativeAdrenoMemory ib;
+        CHECK(ib.allocateSystem(4096, 36, 4096, true, nullptr) == kIOReturnSuccess);
+        uint64_t ib_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+
+        // 1. Unset priority (-1) routes to Ring 1 even in preemption mode 1 (protects WindowServer Ring 0).
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        env.submit.nextPriority(0);
+        uint32_t f_ws = 0, f_bg = 0;
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 10, &f_ws, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        env.submit.nextPriority(-1);
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 11, &f_bg, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        CHECK(env.submit.ringIndexForFence(f_ws) == 0u);
+        CHECK(env.submit.ringIndexForFence(f_bg) == 1u);
+
+        // 2. displayFencesLockFree tracks Ring 0 / ws_fence while preemption is enabled and Ring 1 is still pending.
+        uint32_t dsub = 0, dret = 0;
+        CHECK(env.submit.displayFencesLockFree(f_ws, &dsub, &dret));
+        CHECK(dsub == f_ws && dret == 0u);
+        // Complete Ring 0 only while Ring 1 stays pending: display sees f_ws completed without stalling on Ring 1!
+        env.hw.fence0[1] = f_ws;
+        CHECK(env.submit.displayFencesLockFree(f_ws, &dsub, &dret));
+        CHECK(dsub == f_ws && dret == f_ws);
+
+        // 3. Targeted WC reassertion on a mapped BO reports is_system + pmap_cache_attributes + reset count.
+        gFakeReassertReset = 1;
+        gFakeQueryCacheAttr = 0x2u;  // VM_WIMG_DEFAULT (drifted from WC)
+        uint32_t boReset = 0;
+        bool isSystem = false;
+        unsigned int pmapAttr = 0;
+        CHECK(env.vm.reassertWriteCombinedAt(0x10000000ull, &boReset, &isSystem, &pmapAttr) == kIOReturnSuccess);
+        CHECK(boReset == 1u && isSystem && pmapAttr == 0x2u);
+        CHECK(ib.wcReasserted());
+        gFakeReassertReset = 0;
+
+        // Dirty WC recovery counter starts at 0 and increments per hit.
+        CHECK(env.vm.wcDirtyRecoveries() == 0u);
+        CHECK(env.vm.noteWcDirtyRecovery() == 1u);
+        CHECK(env.vm.noteWcDirtyRecovery() == 2u);
+        CHECK(env.vm.writeCombinedTrusted());
+
+        env.hw.fence1[1] = env.ring1.lastSubmitted();
+        CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1418,6 +1483,7 @@ int main() {
     testSubmitSegTiming();
     testRingBudgetAndSubmitPackShadow();
     testZ31CoherencyAndUpstreamRegressions();
+    testZ33WcRecoveryAndRingRouting();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

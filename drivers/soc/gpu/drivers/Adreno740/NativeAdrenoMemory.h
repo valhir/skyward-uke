@@ -8,7 +8,7 @@ class IOBufferMemoryDescriptor;
 /* System memory prepared outside the driver's lock (NativeAdrenoMemory::prepareSystem). */
 /* made, wired: when the descriptor was made and when its pages were wired (mach units), for the allocation trace. */
 struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;size_t bytes=0;bool write_combined=false,cleaned=false;
-    uint64_t made=0,wired=0;};
+    uint64_t made=0,wired=0;bool reassert_eligible=false;};
 class IOMemoryDescriptor;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
 struct NativeAdrenoImportedPages {
@@ -42,6 +42,8 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t c
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size_t count,uint32_t *reset);
 /* Restores VM_WIMG_USE_DEFAULT on pages previously modified via NativeAdrenoReassertWriteCombined() without touching cache_stats[4]. */
 IOReturn NativeAdrenoRestoreDefaultCacheMode(const NativeAdrenoPhysicalSpan *,size_t count);
+/* Query pmap cache attributes for a managed physical address; false if unmanaged or attr_out is null. */
+bool NativeAdrenoQueryPageCacheAttr(uint64_t physical,unsigned int *attr_out);
 /* Whether every page of the spans has a non-cacheable attribute in the pmap (write-combined, device, real-time): no CPU mapping of them can
  * hold a line, so the GPU needs no CPU cache maintenance around them. */
 bool NativeAdrenoPagesUncached(const NativeAdrenoPhysicalSpan *,size_t count);
@@ -67,7 +69,8 @@ class NativeAdrenoMemory final {
     NativeAdrenoPhysicalSpan *spans_=nullptr;
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
-    bool prepared_=false,quarantined_=false,write_combined_=false,wc_reasserted_=false,system_=false,borrowed_=false,owned_=false;
+    bool prepared_=false,quarantined_=false,write_combined_=false,system_=false,reassert_eligible_=false,borrowed_=false,owned_=false;
+    mutable bool wc_reasserted_=false;
     bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
     bool shared_=false;         /* declareShared(): mapped across multiple VMs (shared kernel buffer) */
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
@@ -135,8 +138,33 @@ public:
      * XNU set the pages of BOs whose views mapped their physical pages back to the default attribute as it tore a device-pager view down
      * (int-160: 123847 pages; untagged-2319cf3e5: 685208 pages, 3.8 s of submissions), while a view of a VM object maps it with the
      * object's own attribute. The submissions' line audit still covers every object. */
+    /* True for WC BOs whose pages XNU does not protect via a pageable VM object (non-system allocations and contiguous non-pageable
+     * systemDescriptor() runs). */
+    bool reassertEligible() const {return write_combined_ && (!system_ || reassert_eligible_);}
+    bool wcReasserted() const {return wc_reasserted_;}
+    /* NativeAdrenoReassertWriteCombined over this object's pages when reassertEligible(). */
     IOReturn reassertWriteCombined(uint32_t *reset) const
-    {return write_combined_ && span_count_ && !system_?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
+    {
+        if(!reassertEligible() || !span_count_)return kIOReturnSuccess;
+        if(!reset)return kIOReturnBadArgument;
+        uint32_t local=0;
+        const IOReturn st=NativeAdrenoReassertWriteCombined(spans_,span_count_,&local);
+        if(local)wc_reasserted_=true;
+        *reset+=local;
+        return st;
+    }
+    /* Targeted recovery when the WC spot-check catches a dirty line on any WC BO (including pageable system BOs): reasserts WC and marks
+     * wc_reasserted_ if any page changed so release()/releaseSystemInto() restores VM_WIMG_USE_DEFAULT before freeing. */
+    IOReturn forceReassertWriteCombined(uint32_t *reset) const
+    {
+        if(!write_combined_ || !span_count_)return kIOReturnSuccess;
+        if(!reset)return kIOReturnBadArgument;
+        uint32_t local=0;
+        const IOReturn st=NativeAdrenoReassertWriteCombined(spans_,span_count_,&local);
+        if(local)wc_reasserted_=true;
+        *reset+=local;
+        return st;
+    }
     bool backed() const {return descriptor_ || imported_ || borrowed_;}
     /* Refuses device references/quarantine; only clears ownership after real
      * descriptor complete() succeeds. No automatic reset or resource recycling. */

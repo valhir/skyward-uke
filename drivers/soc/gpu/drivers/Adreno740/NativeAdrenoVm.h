@@ -91,6 +91,7 @@ class NativeAdrenoVm final {
     uint32_t *publish_slots_=nullptr;
     size_t publish_count_=0,reassert_wc_count_=0,coherent_skip_count_=0;
     uint32_t publish_io_coherent_=0;
+    uint32_t wc_dirty_recoveries_=0;
     /* One mapping's spans as the table transaction takes them, and the kit's physical-alias sort scratch
      * (ArmSmmu4KLiveArena::alias_scratch) for them: capacity_ entries each, grown to the largest mapping. */
     ArmSmmu4KRange *changes_=nullptr;
@@ -171,6 +172,8 @@ public:
      * like any other (sticky; the safe behaviour of int-070..097). */
     void distrustWriteCombined() {distrust_write_combined_=true;}
     bool writeCombinedTrusted() const {return !distrust_write_combined_;}
+    uint32_t noteWcDirtyRecovery() {return ++wc_dirty_recoveries_;}
+    uint32_t wcDirtyRecoveries() const {return wc_dirty_recoveries_;}
     /* uke: the write-combine audit runs on the first 16 submissions of each VM (it was the first 16 of the whole GPU, so a process that
      * started later was never audited: log M2z, iconservicesagent's IB read as zeros by the CP). */
     bool auditDue() {return audit_submissions_<16 && ++audit_submissions_;}
@@ -211,6 +214,9 @@ public:
     /* Before a submission while write-combined BOs are trusted: every page of every mapped write-combined BO that XNU set back to the
      * default attribute is write-combined again (and its lines written back); *reset counts the pages. */
     IOReturn reassertWriteCombined(uint32_t *reset) const;
+    /* Targeted WC reassertion on the single BO covering iova (including pageable system BOs),
+     * optionally returning is_system and the page's prior pmap_cache_attributes (~0u if unavailable). */
+    IOReturn reassertWriteCombinedAt(uint64_t iova,uint32_t *reset,bool *is_system=nullptr,unsigned int *cache_attr=nullptr) const;
     IOReturn auditRange(uint64_t iova,size_t bytes,uint32_t *lines,uint32_t *dirty,uint32_t *stale) const;
     /* Read-only description of a live mapping; never pins or extends it. */
     IOReturn describe(uint64_t handle,uint64_t *iova,size_t *bytes,unsigned *permissions) const;

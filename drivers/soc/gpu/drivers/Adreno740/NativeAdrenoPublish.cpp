@@ -2169,16 +2169,9 @@ extern "C" bool native_adreno_both_rings_fences(uint32_t *r0_sub,uint32_t *r0_hw
 }
 extern "C" bool native_adreno_display_fences(uint32_t *submitted,uint32_t *retired)
 {
-    uint32_t hwSubmitted=0,hwRetired=0;
-    if(!native_adreno_fences_detail(&hwSubmitted,&hwRetired,nullptr))return false;
-    uint32_t target=hwSubmitted;
-    if(!g.submit->preemption()) {
-        const uint32_t wsFence=__atomic_load_n(&g.wsLastFence,__ATOMIC_ACQUIRE);
-        if(wsFence && (int32_t)(wsFence-hwSubmitted)<=0)target=wsFence;
-    }
-    *submitted=target;
-    *retired=hwRetired;
-    return true;
+    if(!__atomic_load_n(&g.published,__ATOMIC_ACQUIRE) || !g.submit || !submitted || !retired)return false;
+    const uint32_t wsFence=__atomic_load_n(&g.wsLastFence,__ATOMIC_ACQUIRE);
+    return g.submit->displayFencesLockFree(wsFence,submitted,retired);
 }
 static bool displayHoldGpuLost()
 {
