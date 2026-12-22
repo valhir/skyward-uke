@@ -69,6 +69,18 @@ IOReturn NativeAdrenoSmmuContext::reprogramAfterCollapse()
 
     const ArmSmmu4KStreamState saved_streams=streams_;
     config_.ttbr0_switched=0;
+    /* If CB0 is still enabled (e.g. stale/faulted TTBR0 when CX did not collapse),
+     * quiesce it only if it validates as our owned context; never clobber an unknown bank. */
+    const uint64_t cb_off=state_.context_offset;
+    uint32_t sctlr=0u;
+    if(cb_off && io_.read32(io_.cookie,(size_t)cb_off,&sctlr)==0 && (sctlr&1u)!=0u) {
+        ArmSmmu4KProgramResult dis{};
+        const ArmSmmu4KStatus dst=ArmSmmu4KDisableOwnedContext(&io_,bank_,&config_,poll_budget_,&dis);
+        if(dst!=ArmSmmu4KSuccess) {
+            config_.ttbr0_switched=saved_switched;
+            return kIOReturnBusy;
+        }
+    }
     ArmSmmu4KStatus st=ArmSmmu4KProgramDisabledContext(&io_,bank_,&config_,poll_budget_,&program_);
     program_status_=st;
     if(st!=ArmSmmu4KSuccess) {

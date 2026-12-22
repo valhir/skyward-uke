@@ -369,6 +369,15 @@ volatile uint32_t gIfpcOobTransitions = 0;
 volatile bool gDcvsRunning = false;
 muyu_gpu_ifpc::KeepaliveRef gIfpcKeepaliveRef{};
 volatile uint32_t gIrqDeferredPaused = 0;
+volatile uint32_t gPmKeepOobHeld = 0;
+extern "C" boolean_t ml_set_interrupts_enabled(boolean_t enable);
+namespace {
+struct ScopedIrqDisable {
+    boolean_t prev;
+    ScopedIrqDisable() : prev(ml_set_interrupts_enabled(FALSE)) {}
+    ~ScopedIrqDisable() { (void)ml_set_interrupts_enabled(prev); }
+};
+}
 int ifpcReadGmu(void *, uint32_t dword, uint32_t *out) {
     return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, kGmuReg(dword), out);
 }
@@ -2051,6 +2060,9 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
     uint32_t rbbm = 0xdeadbeefu, cpInt = 0xdeadbeefu, cpFault = 0xdeadbeefu, cpProt = 0xdeadbeefu;
     GpuAuxReadGuard aux;
     if (aux.active) {
+        // Mask local interrupts while holding KeepaliveRef so gpuIrq() can never preempt
+        // logFaultIrq() on the same CPU while kBusyBit is held (prevents SPI 332 livelock/storm).
+        ScopedIrqDisable irqGuard;
         const bool ifpc = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) != 0;
         const bool entered = ifpc && (gIfpcKeepaliveRef.enter(&kIfpcOps, nullptr) == 0);
         if ((!ifpc || entered) && gxOn() && muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr)) {
@@ -2086,16 +2098,23 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
         ~GmuOobRestartGuard() {
             if (gIfpcWanted) {
                 if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
-                if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
-                    if (gmuSetOobPerf()) gIfpcPerfHeld = true;
-                }
-                if (!gIfpcPerfHeld) {
-                    (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
-                    __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+                const bool callerHoldsOob = __atomic_load_n(&gPmKeepOobHeld, __ATOMIC_ACQUIRE) != 0u;
+                if (!callerHoldsOob) {
+                    if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
+                        if (gmuSetOobPerf()) gIfpcPerfHeld = true;
+                    }
+                    if (!gIfpcPerfHeld) {
+                        ScopedIrqDisable irqGuard;
+                        (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
+                        __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
+                    }
+                    if (oobAcquired) gmuClearOobGpuSet();
                 } else {
+                    // Caller (pmColdRestart) owns OOB_GPU_SET until resetAfterColdRestart() finishes.
                     __atomic_store_n(&gIfpcActive, 0u, __ATOMIC_RELEASE);
                 }
-                if (oobAcquired) gmuClearOobGpuSet();
                 gIfpcRecovering = false;
                 if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
             }
@@ -3560,24 +3579,39 @@ int pmColdRestart(void *) {
         }
     }
     gpuSetActlr();
-    // Keep gGpuIrqResetting masked across gpuRestart() until Machine::resume() restores
-    // CX_MISC_INT_0_MASK and GMU IRQ masks, then calls setIrqEnabled(true).
+    // Keep gGpuIrqResetting masked and OOB_GPU_SET held across BOTH gpuRestart() AND
+    // gSubmit.resetAfterColdRestart() so ~GmuOobRestartGuard() cannot drop OOB_GPU_SET or
+    // re-arm gIfpcActive=1 before preemption/table VM state is restored.
     __atomic_store_n(&gPmKeepIrqMasked, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPmKeepOobHeld, 1u, __ATOMIC_RELEASE);
     const IOReturn rst = gpuRestart(nullptr, &gRing, completed);
     __atomic_store_n(&gPmKeepIrqMasked, 0u, __ATOMIC_RELEASE);
     if (rst != kIOReturnSuccess) {
+        __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
         if (gIfpcWanted) gmuClearOobGpuSet();
         IOLog("MuyuGpu: pm cold-restart gpuRestart failed rc=%#x\n", unsigned(rst));
         return -1;
     }
     // Restore gSubmit table VM, secondary ring (gRing1), and preemption engine state.
     const IOReturn subRc = gSubmit.resetAfterColdRestart(completed);
-    if (gIfpcWanted) gmuClearOobGpuSet();
+    __atomic_store_n(&gPmKeepOobHeld, 0u, __ATOMIC_RELEASE);
+    {
+        ScopedIrqDisable irqGuard;
+        (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
+    }
+    if (gIfpcWanted) {
+        if (gIfpcOobLock) IOLockLock(gIfpcOobLock);
+        if (!gIfpcPerfHeld && __atomic_load_n(&gDcvsRunning, __ATOMIC_ACQUIRE)) {
+            if (gmuSetOobPerf()) gIfpcPerfHeld = true;
+        }
+        __atomic_store_n(&gIfpcActive, gIfpcPerfHeld ? 0u : 1u, __ATOMIC_RELEASE);
+        gmuClearOobGpuSet();
+        if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+    }
     if (subRc != kIOReturnSuccess) {
         IOLog("MuyuGpu: pm cold-restart gSubmit reset failed rc=%#x\n", unsigned(subRc));
         return -1;
     }
-    (void)gIfpcKeepaliveRef.reset(&kIfpcOps, nullptr);
     armGmuBusyCounter();
     __atomic_store_n(&gGpuStartComplete, 1u, __ATOMIC_RELEASE);
     return 0;
