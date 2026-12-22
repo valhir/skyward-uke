@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import stat
 import struct
 import subprocess
@@ -120,6 +121,17 @@ def validate_nmpack_file(pack_path: Path, *, require_revision: str | None = None
     return count, hashlib.sha256(data).hexdigest()
 
 
+def _validate_stage_name(stage_name: str) -> None:
+    if (
+        not stage_name
+        or stage_name in (".", "..")
+        or "/" in stage_name
+        or "\\" in stage_name
+        or any(ch.isspace() for ch in stage_name)
+    ):
+        raise ValueError(f"Invalid stage_name: {stage_name!r}")
+
+
 def verify_host_codesign(bundle_dir: Path, pagesize: int = 16384) -> str:
     """Verify codesign integrity and Page size on the macOS host (NEVER on the tablet).
 
@@ -131,6 +143,8 @@ def verify_host_codesign(bundle_dir: Path, pagesize: int = 16384) -> str:
     if not bin_path.is_file():
         raise FileNotFoundError(f"Missing bundle executable: {bin_path}")
 
+    expected_page = f"Page size={pagesize}"
+    cdhash = ""
     for target in (bin_path, bundle_dir):
         desc = subprocess.run(
             ["codesign", "-d", "--verbose=4", str(target)],
@@ -141,9 +155,14 @@ def verify_host_codesign(bundle_dir: Path, pagesize: int = 16384) -> str:
         combined = desc.stderr + "\n" + desc.stdout
         if desc.returncode != 0:
             raise RuntimeError(f"Host codesign inspect failed for {target}:\n{combined.strip()}")
-        expected_page = f"Page size={pagesize}"
-        if expected_page not in combined:
-            raise ValueError(f"Expected {expected_page!r} on {target}, got:\n{combined.strip()}")
+        lines = [ln.strip() for ln in combined.splitlines()]
+        if expected_page not in lines:
+            raise ValueError(f"Expected exact line {expected_page!r} on {target}, got:\n{combined.strip()}")
+        if target == bundle_dir:
+            for ln in lines:
+                if ln.startswith("CDHash="):
+                    cdhash = ln.split("=", 1)[1].strip()
+                    break
 
     verify = subprocess.run(
         ["codesign", "--verify", "--deep", "--strict", str(bundle_dir)],
@@ -157,18 +176,40 @@ def verify_host_codesign(bundle_dir: Path, pagesize: int = 16384) -> str:
             f"{(verify.stderr + verify.stdout).strip()}"
         )
 
-    cdhash = ""
-    desc = subprocess.run(
-        ["codesign", "-d", "--verbose=4", str(bundle_dir)],
+    return cdhash
+
+
+def stage_and_resign_bundle_with_nmpack(
+    bundle_dir: Path,
+    nmpack_path: Path,
+    stage_root: Path,
+    *,
+    pagesize: int = 16384,
+) -> tuple[Path, str]:
+    """Copy bundle_dir into stage_root, embed air-cache.nmpack, re-sign, and re-verify."""
+    staged_bundle = stage_root / BUNDLE_NAME
+    if staged_bundle.exists():
+        shutil.rmtree(staged_bundle)
+    shutil.copytree(bundle_dir, staged_bundle, symlinks=True)
+    res_dir = staged_bundle / "Contents" / "Resources"
+    res_dir.mkdir(parents=True, exist_ok=True)
+    dst_nmpack = staged_bundle / NMPACK_REL
+    shutil.copy2(nmpack_path, dst_nmpack)
+    os.chmod(dst_nmpack, 0o644)
+
+    sign = subprocess.run(
+        ["codesign", "--force", "--sign", "-", "--pagesize", str(pagesize), str(staged_bundle)],
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
-    for line in (desc.stderr + "\n" + desc.stdout).splitlines():
-        if line.startswith("CDHash="):
-            cdhash = line.split("=", 1)[1].strip()
-            break
-    return cdhash
+    if sign.returncode != 0:
+        raise RuntimeError(
+            f"Host codesign re-sign failed for {staged_bundle}:\n"
+            f"{(sign.stderr + sign.stdout).strip()}"
+        )
+    new_cdhash = verify_host_codesign(staged_bundle, pagesize=pagesize)
+    return staged_bundle, new_cdhash
 
 
 def verify_local_inputs(
@@ -177,11 +218,16 @@ def verify_local_inputs(
     expected_sha: str | None = None,
     old_sha: str | None = None,
     nmpack_path: Path | None = None,
+    resign_with_nmpack: bool = False,
     pagesize: int = 16384,
     require_nmpack_revision: str | None = None,
     skip_codesign: bool = False,
 ) -> dict[str, object]:
-    """Validate local bundle, binary SHA-256, host codesign pagesize, and optional nmpack."""
+    """Validate local bundle, binary SHA-256, host codesign pagesize, and optional nmpack.
+
+    Refuses to inject an external --nmpack post-codesign unless resign_with_nmpack=True,
+    preventing broken sealed bundle signatures on the tablet.
+    """
     bundle_dir = bundle_dir.resolve()
     bin_path = bundle_dir / BIN_REL
     if not bin_path.is_file():
@@ -203,6 +249,11 @@ def verify_local_inputs(
     nmpack_sha: str | None = None
     nmpack_entries = 0
     if nmpack_path is not None:
+        if not resign_with_nmpack:
+            raise ValueError(
+                "Refusing to inject --nmpack post-codesign (would break sealed bundle signature). "
+                "Either embed air-cache.nmpack and re-sign the bundle first, or pass --resign-with-nmpack."
+            )
         nmpack_path = nmpack_path.resolve()
         if not nmpack_path.is_file():
             raise FileNotFoundError(f"Missing nmpack file: {nmpack_path}")
@@ -233,12 +284,13 @@ def verify_local_inputs(
 def build_bundle_tar_bytes(
     bundle_dir: Path,
     stage_name: str,
-    *,
-    nmpack_path: Path | None = None,
 ) -> bytes:
-    """Build a deterministic POSIX tar stream with zero AppleDouble (._*) clutter."""
-    if "/" in stage_name or not stage_name or stage_name in (".", ".."):
-        raise ValueError(f"Invalid stage_name: {stage_name!r}")
+    """Build a deterministic POSIX tar stream from an already-signed bundle directory.
+
+    Excludes AppleDouble (._*) and .DS_Store clutter. Does not mutate bundle contents
+    post-codesign.
+    """
+    _validate_stage_name(stage_name)
 
     buf = io.BytesIO()
     bundle_root_arc = f"{stage_name}/{BUNDLE_NAME}"
@@ -266,7 +318,6 @@ def build_bundle_tar_bytes(
         _add_dir(bundle_root_arc)
 
         added_dirs = {stage_name, bundle_root_arc}
-        nmpack_arc = f"{bundle_root_arc}/{NMPACK_REL.as_posix()}"
 
         for root, dirs, files in os.walk(bundle_dir):
             dirs[:] = sorted(d for d in dirs if not d.startswith("._"))
@@ -282,8 +333,6 @@ def build_bundle_tar_bytes(
                 src_p = Path(root) / fname
                 rel_p = (rel_root / fname).as_posix()
                 arc_f = f"{bundle_root_arc}/{rel_p}"
-                if nmpack_path is not None and arc_f == nmpack_arc:
-                    continue
                 st = src_p.lstat()
                 if stat.S_ISLNK(st.st_mode):
                     ti = tarfile.TarInfo(arc_f)
@@ -297,17 +346,6 @@ def build_bundle_tar_bytes(
                 elif stat.S_ISREG(st.st_mode):
                     mode = 0o755 if (rel_p == BIN_REL.as_posix() or (st.st_mode & 0o111)) else 0o644
                     _add_file(arc_f, src_p.read_bytes(), mode)
-
-        if nmpack_path is not None:
-            res_arc = f"{bundle_root_arc}/Contents/Resources"
-            contents_arc = f"{bundle_root_arc}/Contents"
-            if contents_arc not in added_dirs:
-                _add_dir(contents_arc)
-                added_dirs.add(contents_arc)
-            if res_arc not in added_dirs:
-                _add_dir(res_arc)
-                added_dirs.add(res_arc)
-            _add_file(nmpack_arc, nmpack_path.read_bytes(), 0o644)
 
     return buf.getvalue()
 
@@ -339,6 +377,7 @@ def build_remote_install_script(
     use_sudo: bool = False,
 ) -> str:
     """Build a POSIX /bin/sh remote install script using zero CLT shims or python3."""
+    _validate_stage_name(stage_name)
     p = "sudo " if use_sudo else ""
     q_stage_parent = shlex.quote(stage_parent)
     q_stage_dir = shlex.quote(f"{stage_parent.rstrip('/')}/{stage_name}")
@@ -348,6 +387,7 @@ def build_remote_install_script(
     q_live_bin = shlex.quote(f"{install_dir.rstrip('/')}/{BUNDLE_NAME}/{BIN_REL.as_posix()}")
     q_new_bundle = shlex.quote(f"{install_dir.rstrip('/')}/.{BUNDLE_NAME}.new.{stage_name}")
     q_new_bin = shlex.quote(f"{install_dir.rstrip('/')}/.{BUNDLE_NAME}.new.{stage_name}/{BIN_REL.as_posix()}")
+    q_new_nmpack = shlex.quote(f"{install_dir.rstrip('/')}/.{BUNDLE_NAME}.new.{stage_name}/{NMPACK_REL.as_posix()}")
     q_prev_slot = shlex.quote(f"{install_dir.rstrip('/')}/.{BUNDLE_NAME}.prev.{stage_name}")
     q_backup = shlex.quote(backup_path)
     q_host_sha = shlex.quote(host_sha)
@@ -366,14 +406,29 @@ def build_remote_install_script(
         f"LIVE_BIN={q_live_bin}",
         f"NEW_BUNDLE={q_new_bundle}",
         f"NEW_BIN={q_new_bin}",
+        f"NEW_NMPACK={q_new_nmpack}",
         f"PREV_SLOT={q_prev_slot}",
         f"BACKUP_PATH={q_backup}",
         f"HOST_SHA={q_host_sha}",
         f"OLD_SHA={q_old_sha}",
         f"NMPACK_SHA={q_nmpack_sha}",
+        "SWAPPED_OLD=0",
+        "rollback_and_exit() {",
+        '  _code="$1"',
+        '  _msg="$2"',
+        '  echo "ERROR=$_msg"',
+        '  if [ "$SWAPPED_OLD" = "1" ] && [ -d "$PREV_SLOT" ]; then',
+        f'    {p}rm -rf "$LIVE_BUNDLE"',
+        f'    {p}mv "$PREV_SLOT" "$LIVE_BUNDLE"',
+        '    sync',
+        '    echo "ROLLED_BACK=1"',
+        '  fi',
+        f'  {p}rm -rf "$STAGE_DIR"',
+        '  exit "$_code"',
+        "}",
         'CUR_SHA=""',
         'if [ -f "$LIVE_BIN" ]; then',
-        '  set -- $(shasum -a 256 "$LIVE_BIN")',
+        f'  set -- $({p}shasum -a 256 "$LIVE_BIN")',
         '  CUR_SHA="$1"',
         '  echo "TABLET_OLD_SHA=$CUR_SHA"',
         '  if [ -n "$OLD_SHA" ] && [ "$CUR_SHA" != "$OLD_SHA" ]; then',
@@ -391,7 +446,7 @@ def build_remote_install_script(
         f'  {p}rm -rf "$STAGE_DIR"',
         '  exit 13',
         'fi',
-        'set -- $(shasum -a 256 "$STAGE_BUNDLE/Contents/MacOS/NativeAdrenoMetalV2")',
+        f'set -- $({p}shasum -a 256 "$STAGE_BUNDLE/Contents/MacOS/NativeAdrenoMetalV2")',
         'STAGE_SHA="$1"',
         'if [ "$STAGE_SHA" != "$HOST_SHA" ]; then',
         '  echo "ERROR=staged_sha_mismatch expected=$HOST_SHA actual=$STAGE_SHA"',
@@ -404,7 +459,7 @@ def build_remote_install_script(
         f'    {p}rm -rf "$STAGE_DIR"',
         '    exit 15',
         '  fi',
-        f'  set -- $(shasum -a 256 {q_stage_nmpack})',
+        f'  set -- $({p}shasum -a 256 {q_stage_nmpack})',
         '  STAGE_NP_SHA="$1"',
         '  if [ "$STAGE_NP_SHA" != "$NMPACK_SHA" ]; then',
         '    echo "ERROR=staged_nmpack_sha_mismatch expected=$NMPACK_SHA actual=$STAGE_NP_SHA"',
@@ -414,47 +469,64 @@ def build_remote_install_script(
         'fi',
         f'{p}rm -rf "$NEW_BUNDLE" "$PREV_SLOT"',
         f'{p}cp -R "$STAGE_BUNDLE" "$NEW_BUNDLE"',
-        'set -- $(shasum -a 256 "$NEW_BIN")',
+        f'set -- $({p}shasum -a 256 "$NEW_BIN")',
         'NEW_SHA="$1"',
         'if [ "$NEW_SHA" != "$HOST_SHA" ]; then',
         '  echo "ERROR=target_stage_sha_mismatch expected=$HOST_SHA actual=$NEW_SHA"',
         f'  {p}rm -rf "$NEW_BUNDLE" "$STAGE_DIR"',
         '  exit 17',
         'fi',
+        'if [ -n "$NMPACK_SHA" ]; then',
+        '  if [ ! -f "$NEW_NMPACK" ]; then',
+        '    echo "ERROR=target_stage_nmpack_missing"',
+        f'    {p}rm -rf "$NEW_BUNDLE" "$STAGE_DIR"',
+        '    exit 22',
+        '  fi',
+        f'  set -- $({p}shasum -a 256 "$NEW_NMPACK")',
+        '  NEW_NP_SHA="$1"',
+        '  if [ "$NEW_NP_SHA" != "$NMPACK_SHA" ]; then',
+        '    echo "ERROR=target_stage_nmpack_sha_mismatch expected=$NMPACK_SHA actual=$NEW_NP_SHA"',
+        f'    {p}rm -rf "$NEW_BUNDLE" "$STAGE_DIR"',
+        '    exit 23',
+        '  fi',
+        'fi',
         'if [ -d "$LIVE_BUNDLE" ]; then',
         f'  {p}rm -rf "$BACKUP_PATH"',
         f'  {p}cp -R "$LIVE_BUNDLE" "$BACKUP_PATH"',
         '  sync',
         f'  {p}mv "$LIVE_BUNDLE" "$PREV_SLOT"',
+        '  SWAPPED_OLD=1',
         f'  if ! {p}mv "$NEW_BUNDLE" "$LIVE_BUNDLE"; then',
         f'    {p}mv "$PREV_SLOT" "$LIVE_BUNDLE"',
         f'    {p}rm -rf "$NEW_BUNDLE" "$STAGE_DIR"',
         '    echo "ERROR=atomic_swap_failed_rolled_back"',
         '    exit 18',
         '  fi',
-        f'  {p}rm -rf "$PREV_SLOT"',
         'else',
         f'  {p}mv "$NEW_BUNDLE" "$LIVE_BUNDLE"',
         'fi',
         'sync',
-        'set -- $(shasum -a 256 "$LIVE_BIN")',
+        f'set -- $({p}shasum -a 256 "$LIVE_BIN")',
         'FINAL_SHA="$1"',
         'if [ "$FINAL_SHA" != "$HOST_SHA" ]; then',
-        '  echo "ERROR=final_sha_mismatch expected=$HOST_SHA actual=$FINAL_SHA"',
-        '  exit 19',
+        '  rollback_and_exit 19 "final_sha_mismatch expected=$HOST_SHA actual=$FINAL_SHA"',
         'fi',
         'if [ -n "$OLD_SHA" ] && [ "$FINAL_SHA" = "$OLD_SHA" ]; then',
-        '  echo "ERROR=final_sha_unchanged sha=$FINAL_SHA"',
-        '  exit 20',
+        '  rollback_and_exit 20 "final_sha_unchanged sha=$FINAL_SHA"',
         'fi',
         'if [ -n "$NMPACK_SHA" ]; then',
-        f'  set -- $(shasum -a 256 {q_live_nmpack})',
+        f'  if [ ! -f {q_live_nmpack} ]; then',
+        '    rollback_and_exit 21 "final_nmpack_missing"',
+        '  fi',
+        f'  set -- $({p}shasum -a 256 {q_live_nmpack})',
         '  FINAL_NP_SHA="$1"',
         '  if [ "$FINAL_NP_SHA" != "$NMPACK_SHA" ]; then',
-        '    echo "ERROR=final_nmpack_sha_mismatch expected=$NMPACK_SHA actual=$FINAL_NP_SHA"',
-        '    exit 21',
+        '    rollback_and_exit 21 "final_nmpack_sha_mismatch expected=$NMPACK_SHA actual=$FINAL_NP_SHA"',
         '  fi',
         '  echo "TABLET_NMPACK_SHA=$FINAL_NP_SHA"',
+        'fi',
+        'if [ "$SWAPPED_OLD" = "1" ]; then',
+        f'  {p}rm -rf "$PREV_SLOT"',
         'fi',
         f'{p}rm -rf "$STAGE_DIR"',
         'echo "TABLET_NEW_SHA=$FINAL_SHA"',
@@ -474,7 +546,7 @@ def build_ssh_command(
     identity: Path | None = None,
     ssh_opts: list[str] | None = None,
 ) -> list[str]:
-    if not target or any(ch.isspace() for ch in target):
+    if not target or target.startswith("-") or any(ch.isspace() for ch in target):
         raise ValueError(f"Invalid SSH target: {target!r}")
     cmd = ["ssh", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=accept-new"]
     if port is not None:
@@ -543,14 +615,29 @@ def run_self_test() -> int:
         else:
             raise AssertionError("unchanged old_sha was accepted")
 
-        # 4. nmpack revision check passes on matching tag, rejects stale tag.
+        # 4. nmpack injection refused without --resign-with-nmpack; validated when enabled.
         nmpack = root / "air-cache.nmpack"
         nmpack_sha = _make_synthetic_nmpack(nmpack, "air-to-nir-v124-z31-ns2-tc0")
+        try:
+            verify_local_inputs(
+                bundle,
+                expected_sha=new_sha,
+                old_sha=old_sha,
+                nmpack_path=nmpack,
+                require_nmpack_revision="-v124-z31",
+                skip_codesign=True,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("post-codesign nmpack injection without --resign-with-nmpack was accepted")
+
         info_np = verify_local_inputs(
             bundle,
             expected_sha=new_sha,
             old_sha=old_sha,
             nmpack_path=nmpack,
+            resign_with_nmpack=True,
             require_nmpack_revision="-v124-z31",
             skip_codesign=True,
         )
@@ -561,6 +648,7 @@ def run_self_test() -> int:
             verify_local_inputs(
                 bundle,
                 nmpack_path=stale_pack,
+                resign_with_nmpack=True,
                 require_nmpack_revision="-v124-z31",
                 skip_codesign=True,
             )
@@ -569,16 +657,18 @@ def run_self_test() -> int:
         else:
             raise AssertionError("stale nmpack revision was accepted")
 
-        # 5. Tar stream excludes ._ AppleDouble files and embeds air-cache.nmpack cleanly.
+        # 5. Tar stream excludes ._ AppleDouble files and preserves bundle layout cleanly.
+        (bundle / "Contents/Resources").mkdir(parents=True, exist_ok=True)
+        (bundle / "Contents/Resources/air-cache.nmpack").write_bytes(nmpack.read_bytes())
         stage_name = "nmv2-stage-selftest"
-        tar_bytes = build_bundle_tar_bytes(bundle, stage_name, nmpack_path=nmpack)
+        tar_bytes = build_bundle_tar_bytes(bundle, stage_name)
         with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
             names = tf.getnames()
             assert f"{stage_name}/{BUNDLE_NAME}/Contents/MacOS/NativeAdrenoMetalV2" in names
             assert f"{stage_name}/{BUNDLE_NAME}/Contents/Resources/air-cache.nmpack" in names
             assert not any("/._" in n for n in names), f"AppleDouble leaked into tar: {names}"
 
-        # 6. Remote /bin/sh script contains zero CLT shims or python3.
+        # 6. Remote /bin/sh script contains zero CLT shims or python3 and keeps PREV_SLOT until verified.
         script = build_remote_install_script(
             stage_parent=DEFAULT_STAGE_PARENT,
             stage_name=stage_name,
@@ -587,10 +677,13 @@ def run_self_test() -> int:
             host_sha=new_sha,
             old_sha=old_sha,
             nmpack_sha=nmpack_sha,
+            use_sudo=True,
         )
         assert_remote_script_clean(script)
+        assert "sudo shasum -a 256" in script
+        assert script.index("FINAL_NP_SHA=") < script.index('rm -rf "$PREV_SLOT"')
 
-        # 7. assert_remote_script_clean rejects python3 and strings.
+        # 7. assert_remote_script_clean rejects python3 and strings; target rejects leading '-'.
         for bad in ("python3 -c 'print(1)'", "strings /tmp/bin"):
             try:
                 assert_remote_script_clean(bad)
@@ -598,6 +691,24 @@ def run_self_test() -> int:
                 pass
             else:
                 raise AssertionError(f"forbidden command accepted: {bad}")
+        try:
+            build_ssh_command("-oProxyCommand=bad", script)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("target starting with '-' was accepted")
+        try:
+            build_remote_install_script(
+                stage_parent=DEFAULT_STAGE_PARENT,
+                stage_name="../escape",
+                install_dir=DEFAULT_INSTALL_DIR,
+                backup_path=DEFAULT_BACKUP_PATH,
+                host_sha=new_sha,
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid stage_name was accepted")
 
         # 8. IPv6 link-local and IPv4 SSH command formatting.
         cmd_v6 = build_ssh_command("root@fe80::1234:5678%en5", script)
@@ -615,7 +726,17 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Validate locally and print SSH plan without connecting")
     ap.add_argument("--target", default=None, help="SSH target, e.g. root@fe80::...%%en5 or root@169.254.77.2")
     ap.add_argument("--bundle", type=Path, default=None, help="Path to signed NativeAdrenoMetalV2.bundle")
-    ap.add_argument("--nmpack", type=Path, default=None, help="Optional clean NMAIRPK1 air-cache.nmpack to deploy")
+    ap.add_argument(
+        "--nmpack",
+        type=Path,
+        default=None,
+        help="Optional clean NMAIRPK1 air-cache.nmpack (requires --resign-with-nmpack to preserve codesign seal)",
+    )
+    ap.add_argument(
+        "--resign-with-nmpack",
+        action="store_true",
+        help="Copy --bundle to a temp dir, embed --nmpack, re-sign with --pagesize, and re-verify before streaming",
+    )
     ap.add_argument(
         "--require-nmpack-revision",
         default=None,
@@ -650,19 +771,29 @@ def main() -> int:
         expected_sha=args.expected_sha,
         old_sha=args.old_sha,
         nmpack_path=args.nmpack,
+        resign_with_nmpack=args.resign_with_nmpack,
         pagesize=args.pagesize,
         require_nmpack_revision=args.require_nmpack_revision,
     )
     host_sha = str(info["host_sha"])
     old_sha = info["old_sha"]
     nmpack_sha = info["nmpack_sha"]
+    old_cdhash = str(info["cdhash"])
+    cdhash = old_cdhash
     stage_name = f"nmv2-stage-{host_sha[:12]}-{os.getpid()}"
 
-    tar_bytes = build_bundle_tar_bytes(
-        Path(str(info["bundle_dir"])),
-        stage_name,
-        nmpack_path=info["nmpack_path"],  # type: ignore[arg-type]
-    )
+    if info["nmpack_path"] is not None:
+        with tempfile.TemporaryDirectory(prefix="nmv2-resign-") as td:
+            staged_bundle, cdhash = stage_and_resign_bundle_with_nmpack(
+                Path(str(info["bundle_dir"])),
+                info["nmpack_path"],  # type: ignore[arg-type]
+                Path(td),
+                pagesize=args.pagesize,
+            )
+            tar_bytes = build_bundle_tar_bytes(staged_bundle, stage_name)
+    else:
+        tar_bytes = build_bundle_tar_bytes(Path(str(info["bundle_dir"])), stage_name)
+
     remote_script = build_remote_install_script(
         stage_parent=args.stage_parent,
         stage_name=stage_name,
@@ -683,8 +814,12 @@ def main() -> int:
 
     print(f"HOST_SHA={host_sha}")
     print(f"HOST_CODESIGN_PAGESIZE={info['pagesize']}")
-    if info["cdhash"]:
-        print(f"HOST_CDHASH={info['cdhash']}")
+    if info["nmpack_path"] is not None and old_cdhash:
+        print(f"HOST_OLD_CDHASH={old_cdhash}")
+    if cdhash:
+        print(f"HOST_CDHASH={cdhash}")
+    if info["nmpack_path"] is not None:
+        print("WARNING=bundle_resigned_for_nmpack_update_trustcache_if_enforced")
     if info["nmpack_sha"]:
         print(f"HOST_NMPACK_SHA={info['nmpack_sha']} entries={info['nmpack_entries']}")
     print(f"TAR_BYTES={len(tar_bytes)}")

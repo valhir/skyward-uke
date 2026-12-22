@@ -405,7 +405,11 @@ def main() -> int:
             else:
                 kept = verify_air_cache_pack(args.air_cache_pack)
                 out_pack.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(args.air_cache_pack, out_pack)
+                if args.air_cache_pack.resolve() != out_pack:
+                    try:
+                        shutil.copy2(args.air_cache_pack, out_pack)
+                    except shutil.SameFileError:
+                        pass
                 out_sha = hashlib.sha256(out_pack.read_bytes()).hexdigest()
                 print(f"kept={kept} dropped=0 bytes={out_pack.stat().st_size} sha256={out_sha}")
         elif args.air_cache_dir is not None:

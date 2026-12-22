@@ -54,9 +54,17 @@ class DeployNmv2UsbTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     MOD.verify_host_codesign(bundle, pagesize=16384)
 
+            # Substring decoy (e.g. Page size=163840) must NOT pass line-exact check.
+            fake_decoy = mock.Mock(returncode=0, stdout="", stderr="Page size=163840\nCDHash=bad\n")
+            with mock.patch.object(MOD.subprocess, "run", return_value=fake_decoy):
+                with self.assertRaises(ValueError):
+                    MOD.verify_host_codesign(bundle, pagesize=16384)
+
             fake_16k = mock.Mock(returncode=0, stdout="", stderr="Page size=16384\nCDHash=cafebabe\n")
-            with mock.patch.object(MOD.subprocess, "run", return_value=fake_16k):
+            with mock.patch.object(MOD.subprocess, "run", return_value=fake_16k) as run_mock:
                 self.assertEqual(MOD.verify_host_codesign(bundle, pagesize=16384), "cafebabe")
+                # Must invoke codesign -d once for bin, once for bundle, and --verify once (3 calls total).
+                self.assertEqual(run_mock.call_count, 3)
 
     def test_remote_script_is_clt_free_and_atomic(self) -> None:
         sha = "a" * 64
@@ -70,16 +78,31 @@ class DeployNmv2UsbTests(unittest.TestCase):
             host_sha=sha,
             old_sha=old,
             nmpack_sha=np_sha,
+            use_sudo=True,
         )
         MOD.assert_remote_script_clean(script)
-        self.assertIn("shasum -a 256", script)
+        self.assertIn("sudo shasum -a 256", script)
         self.assertIn("atomic_swap_failed_rolled_back", script)
+        self.assertIn("rollback_and_exit", script)
+        self.assertIn("target_stage_nmpack_sha_mismatch", script)
+        self.assertLess(script.index("FINAL_NP_SHA="), script.index('rm -rf "$PREV_SLOT"'))
         self.assertIn('BACKUP_PATH=', script)
         self.assertNotIn("python3", script)
         self.assertNotIn("strings", script)
         self.assertNotIn("codesign", script)
 
-    def test_dry_run_with_mocked_codesign_and_nmpack(self) -> None:
+        with self.assertRaises(ValueError):
+            MOD.build_ssh_command("-oProxyCommand=id", script)
+        with self.assertRaises(ValueError):
+            MOD.build_remote_install_script(
+                stage_parent="/tmp",
+                stage_name="../bad",
+                install_dir="/System/Library/Extensions",
+                backup_path="/private/var/tmp/bak",
+                host_sha=sha,
+            )
+
+    def test_nmpack_requires_resign_and_stages_signed_copy(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             bundle = root / MOD.BUNDLE_NAME
@@ -92,25 +115,45 @@ class DeployNmv2UsbTests(unittest.TestCase):
             nmpack = root / "clean.nmpack"
             np_sha = _make_nmpack(nmpack, "air-to-nir-v124-z31-ns2-tc0")
 
-            tar_bytes = MOD.build_bundle_tar_bytes(bundle, "st1", nmpack_path=nmpack)
-            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
-                info_bin = tf.getmember(f"st1/{MOD.BUNDLE_NAME}/Contents/MacOS/NativeAdrenoMetalV2")
-                self.assertEqual(info_bin.mode, 0o755)
-                info_np = tf.getmember(f"st1/{MOD.BUNDLE_NAME}/Contents/Resources/air-cache.nmpack")
-                self.assertEqual(info_np.mode, 0o644)
-
             fake_16k = mock.Mock(returncode=0, stdout="", stderr="Page size=16384\nCDHash=12345678\n")
             with mock.patch.object(MOD.subprocess, "run", return_value=fake_16k):
+                # Default refuses post-codesign injection.
+                with self.assertRaises(ValueError):
+                    MOD.verify_local_inputs(
+                        bundle,
+                        expected_sha=sha,
+                        old_sha=old,
+                        nmpack_path=nmpack,
+                        pagesize=16384,
+                        require_nmpack_revision="-v124-z31",
+                    )
+                # Explicit --resign-with-nmpack validates and stages into temp copy without mutating source bundle.
                 info = MOD.verify_local_inputs(
                     bundle,
                     expected_sha=sha,
                     old_sha=old,
                     nmpack_path=nmpack,
+                    resign_with_nmpack=True,
                     pagesize=16384,
                     require_nmpack_revision="-v124-z31",
                 )
-            self.assertEqual(info["nmpack_sha"], np_sha)
-            self.assertEqual(info["cdhash"], "12345678")
+                self.assertEqual(info["nmpack_sha"], np_sha)
+                self.assertEqual(info["cdhash"], "12345678")
+
+                stage_root = root / "resign-stage"
+                staged, new_cdhash = MOD.stage_and_resign_bundle_with_nmpack(
+                    bundle, nmpack, stage_root, pagesize=16384
+                )
+                self.assertEqual(new_cdhash, "12345678")
+                self.assertTrue((staged / MOD.NMPACK_REL).is_file())
+                self.assertFalse((bundle / MOD.NMPACK_REL).exists())
+
+            tar_bytes = MOD.build_bundle_tar_bytes(staged, "st1")
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                info_bin = tf.getmember(f"st1/{MOD.BUNDLE_NAME}/Contents/MacOS/NativeAdrenoMetalV2")
+                self.assertEqual(info_bin.mode, 0o755)
+                info_np = tf.getmember(f"st1/{MOD.BUNDLE_NAME}/Contents/Resources/air-cache.nmpack")
+                self.assertEqual(info_np.mode, 0o644)
 
 
 if __name__ == "__main__":
