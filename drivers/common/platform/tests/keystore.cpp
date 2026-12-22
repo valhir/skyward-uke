@@ -630,6 +630,47 @@ int main()
     secd501->release();
     secd502->release();
     aksd->release();
+    // 7. Strict ASN.1 DER SEQUENCE validation (reject malformed/non-canonical/truncated/indefinite payloads)
+    // and multi-byte 0x82 length encoding in DerWriter.
+    {
+        const uint8_t validSeq[] = {0x30, 0x06, 0x0c, 0x01, 'a', 0x02, 0x01, 0x2a};
+        assert(validateDerSequence(validSeq, sizeof(validSeq)));
+        const uint8_t emptySeq[] = {0x30, 0x00};
+        assert(validateDerSequence(emptySeq, sizeof(emptySeq)));
+        const uint8_t wrongTag[] = {0x31, 0x00};
+        assert(!validateDerSequence(wrongTag, sizeof(wrongTag)));
+        const uint8_t trailingByte[] = {0x30, 0x02, 0x02, 0x00, 0x00};
+        assert(!validateDerSequence(trailingByte, sizeof(trailingByte)));
+        const uint8_t truncated[] = {0x30, 0x05, 0x02, 0x01, 0x01};
+        assert(!validateDerSequence(truncated, sizeof(truncated)));
+        const uint8_t nonMinimalLen[] = {0x30, 0x81, 0x03, 0x02, 0x01, 0x01};
+        assert(!validateDerSequence(nonMinimalLen, sizeof(nonMinimalLen)));
+        const uint8_t leadingZeroLen[] = {0x30, 0x82, 0x00, 0x80, 0x02, 0x01, 0x01};
+        assert(!validateDerSequence(leadingZeroLen, sizeof(leadingZeroLen)));
+        const uint8_t indefiniteLen[] = {0x30, 0x80, 0x00, 0x00};
+        assert(!validateDerSequence(indefiniteLen, sizeof(indefiniteLen)));
+        const uint8_t nestedTruncated[] = {0x30, 0x04, 0x30, 0x05, 0x02, 0x01};
+        assert(!validateDerSequence(nestedTruncated, sizeof(nestedTruncated)));
+        // Excessive nesting beyond kDerMaxDepth must be rejected.
+        std::vector<uint8_t> deep((kDerMaxDepth + 2) * 2);
+        for (size_t i = 0; i < kDerMaxDepth + 2; ++i) {
+            deep[i * 2] = 0x30;
+            deep[i * 2 + 1] = static_cast<uint8_t>((kDerMaxDepth + 1 - i) * 2);
+        }
+        assert(!validateDerSequence(deep.data(), deep.size()));
+        // 0x82 multi-byte length encoding round-trip (payload = 300 bytes).
+        uint8_t big[304];
+        DerWriter w{big, sizeof(big)};
+        w.put(0x30);
+        w.len(300);
+        w.put(0x04);
+        w.len(296);
+        for (size_t i = 0; i < 296; ++i)
+            w.put(0x5a);
+        assert(w.ok && w.n == sizeof(big));
+        assert(validateDerSequence(big, w.n));
+    }
+
     destroyService(service);
 
     // 6. Simulated reboot: fresh AppleKeyStore instance; applekeystored loads saved user.kb blob (via descriptor),
