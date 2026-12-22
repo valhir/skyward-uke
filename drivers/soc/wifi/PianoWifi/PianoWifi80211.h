@@ -24,6 +24,7 @@
 #pragma once
 #include <IOKit/IOLocks.h>
 #include <LogLine.h>
+#include <MuyuConfig.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
@@ -483,9 +484,7 @@ bool PianoWifi80211::start(IOService *provider)
   uint32_t lqmEvent = 1;
   PE_parse_boot_argn("piano-wifi-lqm-event", &lqmEvent, sizeof lqmEvent);
   fLqmEventEnabled = lqmEvent != 0;
-  uint32_t debugLog = 0;
-  PE_parse_boot_argn("piano-wifi-debug", &debugLog, sizeof debugLog);
-  fDebugLog = debugLog != 0;
+  fDebugLog = MuyuConfig::get("piano-wifi-debug", uint32_t(0)) != 0u;
   note80211("LQM event 39 (184 B): %s (piano-wifi-lqm-event=%u)", fLqmEventEnabled ? "enabled" : "disabled", unsigned(lqmEvent != 0));
   arm(fAttachCall, kAttachTickMs);
   arm(fAssociationCall, kAssociationTickMs);
