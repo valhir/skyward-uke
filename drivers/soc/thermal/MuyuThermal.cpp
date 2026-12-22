@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
@@ -806,7 +807,7 @@ struct Snapshot {
     ClampMonitor dom[3]{};
     CoreActivityDelta activity{};
     uint64_t timeMs = 0;
-    uint32_t stage = 0, band = 0, cap = 0, interval = 0;
+    uint32_t stage = 0, band = 0, cap = 0, interval = 0, thermalState = 0;
     bool critical = false, fallback = false, shutdown = false;
 };
 
@@ -1126,6 +1127,8 @@ static void governorThread(void *context, wait_result_t)
     status.shutdown = thermalEnabled && bootArg("muyu-thermal-shutdown", 0) == 1;
     const bool performance = bootArg("muyu-thermal-performance", 0) == 1;
     Protection protection{};
+    ThermalStatePublisher thermalStatePub{};
+    thermalStatePub.update(0u); // initial property published in MuyuThermal::start()
     bool emergencyVoted = false;
     bool halted = false, low = false, dark = false;
     uint64_t nextSample = 0, nextPower = 0, nextPublish = 0, nextLoad = 0;
@@ -1218,6 +1221,18 @@ static void governorThread(void *context, wait_result_t)
                 __atomic_store_n(&gGpuCapLevel, cap, __ATOMIC_RELEASE);
                 if (!gpu) gpu = copyService("MuyuGpu");
                 if (gpu) gpu->callPlatformFunction("muyu-thermal-ceiling", false, &status.cap, nullptr, nullptr, nullptr);
+            }
+            const uint32_t nextThermalState =
+                muyu_thermal::thermalStateFromBandStage(decision.stage, smoothThermal.band, protection.missingHot != 0);
+            if (thermalStatePub.update(nextThermalState)) {
+                const uint32_t prevState = status.thermalState;
+                status.thermalState = nextThermalState;
+                changed = true;
+                service->setProperty("thermal-state", uint64_t(nextThermalState), 32);
+                service->messageClients(kIOMessageServicePropertyChange, const_cast<char *>("thermal-state"));
+                IOLog("MuyuThermal: thermal-state %u -> %u (stage=%u band=%u missingHot=%u)\n",
+                      prevState, nextThermalState, decision.stage, smoothThermal.band,
+                      protection.missingHot ? 1u : 0u);
             }
         }
         if (nowMs >= nextPower && !protection.missingHot) {
@@ -1692,6 +1707,7 @@ bool MuyuThermal::start(IOService *provider)
     gPowerModeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gPowerModeOid);
 
+    setProperty("thermal-state", uint64_t(0), 32);
     registerService();
     return true;
 }

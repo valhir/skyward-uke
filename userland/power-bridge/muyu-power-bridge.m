@@ -22,6 +22,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/IOMessage.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <SystemConfiguration/SystemConfiguration.h>
@@ -29,6 +30,7 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libkern/OSThermalNotification.h>
 #include <notify.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -38,6 +40,19 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+#include "ThermalNotifyMap.h"
+
+_Static_assert((int)kOSThermalPressureLevelNominal == MUYU_OSX_THERMAL_PRESSURE_NOMINAL,
+               "Nominal OSThermalPressureLevel mismatch");
+_Static_assert((int)kOSThermalPressureLevelModerate == MUYU_OSX_THERMAL_PRESSURE_MODERATE,
+               "Moderate OSThermalPressureLevel mismatch");
+_Static_assert((int)kOSThermalPressureLevelHeavy == MUYU_OSX_THERMAL_PRESSURE_HEAVY,
+               "Heavy OSThermalPressureLevel mismatch");
+_Static_assert((int)kOSThermalPressureLevelTrapping == MUYU_OSX_THERMAL_PRESSURE_TRAPPING,
+               "Trapping OSThermalPressureLevel mismatch");
+_Static_assert((int)kOSThermalPressureLevelSleeping == MUYU_OSX_THERMAL_PRESSURE_SLEEPING,
+               "Sleeping OSThermalPressureLevel mismatch");
 
 enum {
     MUYU_PM_AUTO = 0,
@@ -77,6 +92,8 @@ typedef struct {
     const char *low_notify_name;
     const char *high_notify_name;
     const char *sysctl_name;
+    const char *thermal_service_class;
+    const char *thermal_notify_name;
     const char *custom_plist_path;
     const char *muyu_config_plist_path;
     const char *muyucore_profile_override;
@@ -92,7 +109,12 @@ typedef struct {
     int pm_mode_token;
     int ps_token;
     int ps_attach_token;
+    int thermal_token;
     CFRunLoopSourceRef iops_source;
+    IONotificationPortRef thermal_port;
+    io_iterator_t thermal_match_iter;
+    io_service_t thermal_service;
+    io_object_t thermal_interest;
     dispatch_source_t sigterm_source;
     dispatch_source_t sigint_source;
 
@@ -102,10 +124,12 @@ typedef struct {
     bool watch_muyu_config;
 
     int32_t last_applied_mode;
+    uint64_t last_thermal_pressure;
     bool watchers_started;
     bool has_applied;
     bool enoent_logged;
     bool perm_logged;
+    bool thermal_notify_err_logged;
 } bridge_ctx_t;
 
 static const char kDefaultLowPowerNotify[] = "com.apple.system.lowpowermode";
@@ -222,6 +246,128 @@ MUYU_HELPER int32_t muyu_resolve_power_mode(const muyu_power_inputs_t *in, const
         *reason_out = reason;
     }
     return mode;
+}
+
+typedef int (*muyu_sysctl_write_fn)(const char *name, const void *val, size_t len, int *err_out);
+typedef uint32_t (*muyu_thermal_post_fn)(int token, const char *name, uint64_t pressure, void *user_ctx);
+
+// Apply resolved power mode with transition deduplication. Never sets has_applied
+// when sysctl write fails so subsequent events retry after ENOENT/EPERM/errors.
+MUYU_HELPER bool muyu_apply_mode_with_fn(bridge_ctx_t *ctx,
+                                         int32_t mode,
+                                         const char *source_name,
+                                         const char *reason,
+                                         const char *trigger,
+                                         muyu_sysctl_write_fn write_fn) {
+    if (ctx->has_applied && mode == ctx->last_applied_mode) {
+        if (ctx->verbose) {
+            fprintf(stdout,
+                    "muyu-power-bridge: unchanged mode=%d source=%s reason=%s trigger=%s\n",
+                    mode, source_name, reason, trigger);
+        }
+        return true;
+    }
+
+    if (ctx->dry_run) {
+        ctx->last_applied_mode = mode;
+        ctx->has_applied = true;
+        fprintf(stdout,
+                "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s dry_run=1\n",
+                mode, source_name, reason, trigger, ctx->sysctl_name);
+        return true;
+    }
+
+    int saved_errno = 0;
+    int rc = write_fn ? write_fn(ctx->sysctl_name, &mode, sizeof(mode), &saved_errno) : -1;
+    if (rc == 0) {
+        ctx->last_applied_mode = mode;
+        ctx->has_applied = true;
+        ctx->enoent_logged = false;
+        ctx->perm_logged = false;
+        fprintf(stdout,
+                "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=ok\n",
+                mode, source_name, reason, trigger, ctx->sysctl_name);
+        return true;
+    }
+
+    if (saved_errno == ENOENT) {
+        if (!ctx->enoent_logged || ctx->verbose || ctx->once) {
+            ctx->enoent_logged = true;
+            fprintf(stderr,
+                    "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=enoent\n",
+                    mode, source_name, reason, trigger, ctx->sysctl_name);
+        }
+    } else if (saved_errno == EPERM || saved_errno == EACCES) {
+        if (!ctx->perm_logged || ctx->verbose || ctx->once) {
+            ctx->perm_logged = true;
+            fprintf(stderr,
+                    "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=eperm\n",
+                    mode, source_name, reason, trigger, ctx->sysctl_name);
+        }
+    } else {
+        fprintf(stderr,
+                "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=error errno=%d (%s)\n",
+                mode, source_name, reason, trigger, ctx->sysctl_name,
+                saved_errno, strerror(saved_errno));
+    }
+    return false;
+}
+
+// Broadcast macOS native thermal pressure level strictly on valid transitions.
+// Leaves last_thermal_pressure unchanged on post failure so the next event retries.
+MUYU_HELPER bool muyu_apply_thermal_with_fn(bridge_ctx_t *ctx,
+                                            int64_t raw_state,
+                                            const char *trigger,
+                                            muyu_thermal_post_fn post_fn,
+                                            void *user_ctx) {
+    uint64_t pressure = muyu_thermal_pressure_from_state(raw_state);
+    if (pressure == MUYU_THERMAL_PRESSURE_UNKNOWN) {
+        ctx->last_thermal_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
+        return false;
+    }
+    if (!muyu_thermal_pressure_should_post(ctx->last_thermal_pressure, pressure)) {
+        if (ctx->verbose) {
+            fprintf(stdout,
+                    "muyu-power-bridge: thermal unchanged state=%lld pressure=%llu trigger=%s\n",
+                    (long long)raw_state, (unsigned long long)pressure, trigger);
+        }
+        return true;
+    }
+    if (ctx->dry_run) {
+        ctx->last_thermal_pressure = pressure;
+        fprintf(stdout,
+                "muyu-power-bridge: thermal-state=%lld pressure=%llu trigger=%s notify=%s dry_run=1\n",
+                (long long)raw_state, (unsigned long long)pressure, trigger,
+                ctx->thermal_notify_name ? ctx->thermal_notify_name : MUYU_THERMAL_NOTIFY_NAME);
+        return true;
+    }
+    if (ctx->thermal_token == NOTIFY_TOKEN_INVALID || !post_fn) {
+        if (!ctx->thermal_notify_err_logged || ctx->verbose || ctx->once) {
+            ctx->thermal_notify_err_logged = true;
+            fprintf(stderr,
+                    "muyu-power-bridge: thermal-state=%lld pressure=%llu trigger=%s notify=%s status=no-token\n",
+                    (long long)raw_state, (unsigned long long)pressure, trigger,
+                    ctx->thermal_notify_name ? ctx->thermal_notify_name : MUYU_THERMAL_NOTIFY_NAME);
+        }
+        return false;
+    }
+    const char *key = ctx->thermal_notify_name ? ctx->thermal_notify_name : MUYU_THERMAL_NOTIFY_NAME;
+    uint32_t rc = post_fn(ctx->thermal_token, key, pressure, user_ctx);
+    if (rc == NOTIFY_STATUS_OK) {
+        ctx->last_thermal_pressure = pressure;
+        ctx->thermal_notify_err_logged = false;
+        fprintf(stdout,
+                "muyu-power-bridge: thermal-state=%lld pressure=%llu trigger=%s notify=%s status=ok\n",
+                (long long)raw_state, (unsigned long long)pressure, trigger, key);
+        return true;
+    }
+    if (!ctx->thermal_notify_err_logged || ctx->verbose || ctx->once) {
+        ctx->thermal_notify_err_logged = true;
+        fprintf(stderr,
+                "muyu-power-bridge: thermal-state=%lld pressure=%llu trigger=%s notify=%s status=error rc=%u\n",
+                (long long)raw_state, (unsigned long long)pressure, trigger, key, rc);
+    }
+    return false;
 }
 
 #ifndef MUYU_POWER_BRIDGE_NO_MAIN
@@ -492,6 +638,168 @@ static bool query_notify_state(int token, const char *name, uint64_t *state_out)
     return true;
 }
 
+static int default_write_sysctl(const char *name, const void *val, size_t len, int *err_out) {
+    int rc = sysctlbyname(name, NULL, NULL, (void *)val, len);
+    if (rc != 0 && err_out) {
+        *err_out = errno;
+    }
+    return rc;
+}
+
+static uint32_t default_post_thermal(int token, const char *name, uint64_t pressure, void *user_ctx) {
+    (void)user_ctx;
+    uint32_t set_rc = notify_set_state(token, pressure);
+    uint32_t post_rc = notify_post(name);
+    if (set_rc != NOTIFY_STATUS_OK) {
+        return set_rc;
+    }
+    return post_rc;
+}
+
+static void sync_thermal_from_service(bridge_ctx_t *ctx, io_service_t service, const char *trigger) {
+    if (service == IO_OBJECT_NULL) {
+        return;
+    }
+    CFStringRef key_str = CFStringCreateWithCString(
+        kCFAllocatorDefault, MUYU_THERMAL_STATE_PROP, kCFStringEncodingUTF8);
+    if (!key_str) {
+        return;
+    }
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(service, key_str, kCFAllocatorDefault, 0);
+    CFRelease(key_str);
+    int64_t state = -1;
+    if (prop) {
+        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+            if (!CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &state)) {
+                state = -1;
+            }
+        }
+        CFRelease(prop);
+    }
+    (void)muyu_apply_thermal_with_fn(ctx, state, trigger, default_post_thermal, NULL);
+}
+
+static void detach_thermal_service(bridge_ctx_t *ctx) {
+    if (ctx->thermal_interest != IO_OBJECT_NULL) {
+        IOObjectRelease(ctx->thermal_interest);
+        ctx->thermal_interest = IO_OBJECT_NULL;
+    }
+    if (ctx->thermal_service != IO_OBJECT_NULL) {
+        IOObjectRelease(ctx->thermal_service);
+        ctx->thermal_service = IO_OBJECT_NULL;
+    }
+}
+
+static void on_thermal_service_interest(void *refcon,
+                                        io_service_t service,
+                                        uint32_t message_type,
+                                        void *message_argument) {
+    (void)message_argument;
+    bridge_ctx_t *ctx = (bridge_ctx_t *)refcon;
+    if (!ctx) {
+        return;
+    }
+    if (message_type == kIOMessageServicePropertyChange) {
+        sync_thermal_from_service(ctx, service, "thermal:interest");
+    } else if (message_type == kIOMessageServiceIsTerminated) {
+        detach_thermal_service(ctx);
+        ctx->last_thermal_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
+    }
+}
+
+static void on_thermal_service_matched(void *refcon, io_iterator_t iterator) {
+    bridge_ctx_t *ctx = (bridge_ctx_t *)refcon;
+    if (!ctx) {
+        return;
+    }
+    io_service_t s = IO_OBJECT_NULL;
+    while ((s = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+        detach_thermal_service(ctx);
+        ctx->thermal_service = s;
+        if (ctx->thermal_port) {
+            kern_return_t kr = IOServiceAddInterestNotification(
+                ctx->thermal_port,
+                ctx->thermal_service,
+                kIOGeneralInterest,
+                on_thermal_service_interest,
+                ctx,
+                &ctx->thermal_interest);
+            if (kr != KERN_SUCCESS) {
+                fprintf(stderr,
+                        "muyu-power-bridge: IOServiceAddInterestNotification(%s) failed: 0x%x\n",
+                        ctx->thermal_service_class, kr);
+            }
+        }
+        sync_thermal_from_service(ctx, ctx->thermal_service, "thermal:match");
+    }
+}
+
+static void start_thermal_watcher(bridge_ctx_t *ctx) {
+    if (!ctx->dry_run && ctx->thermal_notify_name && ctx->thermal_notify_name[0] != '\0') {
+        uint32_t rc = notify_register_check(ctx->thermal_notify_name, &ctx->thermal_token);
+        if (rc != NOTIFY_STATUS_OK || ctx->thermal_token == NOTIFY_TOKEN_INVALID) {
+            ctx->thermal_token = NOTIFY_TOKEN_INVALID;
+            fprintf(stderr,
+                    "muyu-power-bridge: notify_register_check(%s) failed: %u\n",
+                    ctx->thermal_notify_name, rc);
+        }
+    }
+
+    if (!ctx->thermal_service_class || ctx->thermal_service_class[0] == '\0') {
+        return;
+    }
+
+    ctx->thermal_port = IONotificationPortCreate(kIOMainPortDefault);
+    if (!ctx->thermal_port) {
+        fprintf(stderr, "muyu-power-bridge: IONotificationPortCreate failed\n");
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(),
+                       IONotificationPortGetRunLoopSource(ctx->thermal_port),
+                       kCFRunLoopCommonModes);
+
+    CFMutableDictionaryRef matching = IOServiceMatching(ctx->thermal_service_class);
+    if (!matching) {
+        fprintf(stderr, "muyu-power-bridge: IOServiceMatching(%s) failed\n",
+                ctx->thermal_service_class);
+        return;
+    }
+    kern_return_t kr = IOServiceAddMatchingNotification(
+        ctx->thermal_port,
+        kIOFirstPublishNotification,
+        matching,
+        on_thermal_service_matched,
+        ctx,
+        &ctx->thermal_match_iter);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr,
+                "muyu-power-bridge: IOServiceAddMatchingNotification(%s) failed: 0x%x\n",
+                ctx->thermal_service_class, kr);
+        return;
+    }
+    // Drain immediately: attaches if already present, arms for late arrival (zero polling).
+    on_thermal_service_matched(ctx, ctx->thermal_match_iter);
+}
+
+static void stop_thermal_watcher(bridge_ctx_t *ctx) {
+    detach_thermal_service(ctx);
+    if (ctx->thermal_match_iter != IO_OBJECT_NULL) {
+        IOObjectRelease(ctx->thermal_match_iter);
+        ctx->thermal_match_iter = IO_OBJECT_NULL;
+    }
+    if (ctx->thermal_port) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(),
+                              IONotificationPortGetRunLoopSource(ctx->thermal_port),
+                              kCFRunLoopCommonModes);
+        IONotificationPortDestroy(ctx->thermal_port);
+        ctx->thermal_port = NULL;
+    }
+    if (ctx->thermal_token != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(ctx->thermal_token);
+        ctx->thermal_token = NOTIFY_TOKEN_INVALID;
+    }
+}
+
 static void evaluate_and_apply(bridge_ctx_t *ctx, const char *trigger) {
     @autoreleasepool {
         muyu_power_source_t source = detect_power_source(ctx);
@@ -535,58 +843,8 @@ static void evaluate_and_apply(bridge_ctx_t *ctx, const char *trigger) {
 
         const char *reason = "auto";
         int32_t mode = muyu_resolve_power_mode(&inputs, &reason);
-
-        if (ctx->has_applied && mode == ctx->last_applied_mode) {
-            if (ctx->verbose) {
-                fprintf(stdout,
-                        "muyu-power-bridge: unchanged mode=%d source=%s reason=%s trigger=%s\n",
-                        mode, muyu_power_source_name(source), reason, trigger);
-            }
-            return;
-        }
-
-        if (ctx->dry_run) {
-            ctx->last_applied_mode = mode;
-            ctx->has_applied = true;
-            fprintf(stdout,
-                    "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s dry_run=1\n",
-                    mode, muyu_power_source_name(source), reason, trigger, ctx->sysctl_name);
-            return;
-        }
-
-        int rc = sysctlbyname(ctx->sysctl_name, NULL, NULL, &mode, sizeof(mode));
-        if (rc == 0) {
-            ctx->last_applied_mode = mode;
-            ctx->has_applied = true;
-            ctx->enoent_logged = false;
-            ctx->perm_logged = false;
-            fprintf(stdout,
-                    "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=ok\n",
-                    mode, muyu_power_source_name(source), reason, trigger, ctx->sysctl_name);
-            return;
-        }
-
-        int saved_errno = errno;
-        if (saved_errno == ENOENT) {
-            if (!ctx->enoent_logged || ctx->verbose || ctx->once) {
-                ctx->enoent_logged = true;
-                fprintf(stderr,
-                        "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=enoent\n",
-                        mode, muyu_power_source_name(source), reason, trigger, ctx->sysctl_name);
-            }
-        } else if (saved_errno == EPERM || saved_errno == EACCES) {
-            if (!ctx->perm_logged || ctx->verbose || ctx->once) {
-                ctx->perm_logged = true;
-                fprintf(stderr,
-                        "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=eperm\n",
-                        mode, muyu_power_source_name(source), reason, trigger, ctx->sysctl_name);
-            }
-        } else {
-            fprintf(stderr,
-                    "muyu-power-bridge: mode=%d source=%s reason=%s trigger=%s sysctl=%s status=error errno=%d (%s)\n",
-                    mode, muyu_power_source_name(source), reason, trigger, ctx->sysctl_name,
-                    saved_errno, strerror(saved_errno));
-        }
+        (void)muyu_apply_mode_with_fn(
+            ctx, mode, muyu_power_source_name(source), reason, trigger, default_write_sysctl);
     }
 }
 
@@ -771,11 +1029,13 @@ static void start_watchers(bridge_ctx_t *ctx) {
         });
         dispatch_resume(ctx->sigint_source);
     }
+    start_thermal_watcher(ctx);
     ctx->watchers_started = true;
 }
 
 static void stop_watchers(bridge_ctx_t *ctx) {
     ctx->watchers_started = false;
+    stop_thermal_watcher(ctx);
     if (ctx->low_token != NOTIFY_TOKEN_INVALID) {
         notify_cancel(ctx->low_token);
         ctx->low_token = NOTIFY_TOKEN_INVALID;
@@ -841,6 +1101,8 @@ static void print_usage(FILE *stream) {
             "  --power-source <ac|battery>    Override power source detection\n"
             "  --notify-low-name <name>       Override lowpowermode notify key\n"
             "  --notify-high-name <name>      Override highpowermode notify key\n"
+            "  --thermal-service <class>      Override thermal IOKit service class (default MuyuThermal)\n"
+            "  --thermal-notify-name <name>   Override thermal pressure notify key\n"
             "  --sysctl-name <name>           Override target sysctl name (default kern.muyu_power_mode)\n"
             "  --verbose, -v                  Log unchanged evaluations as well\n"
             "  --help, -h                     Show this help\n");
@@ -867,12 +1129,18 @@ int main(int argc, char **argv) {
     ctx.low_notify_name = kDefaultLowPowerNotify;
     ctx.high_notify_name = kDefaultHighPowerNotify;
     ctx.sysctl_name = kDefaultSysctlName;
+    ctx.thermal_service_class = MUYU_THERMAL_SERVICE_CLASS;
+    ctx.thermal_notify_name = kOSThermalNotificationPressureLevelName
+                                  ? kOSThermalNotificationPressureLevelName
+                                  : MUYU_THERMAL_NOTIFY_NAME;
     ctx.mode_override = -1;
     ctx.low_token = NOTIFY_TOKEN_INVALID;
     ctx.high_token = NOTIFY_TOKEN_INVALID;
     ctx.pm_mode_token = NOTIFY_TOKEN_INVALID;
     ctx.ps_token = NOTIFY_TOKEN_INVALID;
     ctx.ps_attach_token = NOTIFY_TOKEN_INVALID;
+    ctx.thermal_token = NOTIFY_TOKEN_INVALID;
+    ctx.last_thermal_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
 
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -944,6 +1212,18 @@ int main(int argc, char **argv) {
             }
             ctx.high_notify_name = argv[++i];
             ctx.custom_notify_names = true;
+        } else if (strcmp(arg, "--thermal-service") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "muyu-power-bridge: --thermal-service requires a class name\n");
+                return 2;
+            }
+            ctx.thermal_service_class = argv[++i];
+        } else if (strcmp(arg, "--thermal-notify-name") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "muyu-power-bridge: --thermal-notify-name requires a name\n");
+                return 2;
+            }
+            ctx.thermal_notify_name = argv[++i];
         } else if (strcmp(arg, "--sysctl-name") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '\0') {
                 fprintf(stderr, "muyu-power-bridge: --sysctl-name requires a name\n");
@@ -961,6 +1241,24 @@ int main(int argc, char **argv) {
 
     if (ctx.once) {
         evaluate_and_apply(&ctx, "startup");
+        if (!ctx.dry_run && ctx.thermal_notify_name && ctx.thermal_notify_name[0] != '\0') {
+            uint32_t rc = notify_register_check(ctx.thermal_notify_name, &ctx.thermal_token);
+            if (rc != NOTIFY_STATUS_OK) {
+                ctx.thermal_token = NOTIFY_TOKEN_INVALID;
+            }
+        }
+        CFMutableDictionaryRef matching = IOServiceMatching(ctx.thermal_service_class);
+        if (matching) {
+            io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+            if (svc != IO_OBJECT_NULL) {
+                sync_thermal_from_service(&ctx, svc, "startup");
+                IOObjectRelease(svc);
+            }
+        }
+        if (ctx.thermal_token != NOTIFY_TOKEN_INVALID) {
+            notify_cancel(ctx.thermal_token);
+            ctx.thermal_token = NOTIFY_TOKEN_INVALID;
+        }
         return 0;
     }
 

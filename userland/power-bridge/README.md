@@ -15,7 +15,14 @@ Event-driven, **zero-polling** LaunchDaemon for Xiaomi Pad 7 Pro (`muyu` / SM863
   - `kIOPSNotifyPowerSource` / `kIOPSNotifyAttach` / `IOPSNotificationCreateRunLoopSource`
   - `SCPreferences` + `DISPATCH_SOURCE_TYPE_VNODE` watchers on `com.apple.PowerManagement*.plist`
   - Optional `DISPATCH_SOURCE_TYPE_VNODE` watcher on `--muyu-config-plist <path>`
+  - IOKit `kIOFirstPublishNotification` + `kIOGeneralInterest` (`kIOMessageServicePropertyChange`) on `MuyuThermal` `thermal-state` (0=Nominal / 1=Moderate / 2=Trapping / 3=Sleeping), broadcast to `com.apple.system.thermalpressurelevel` (`OSThermalPressureLevel`) via `notify_set_state` + `notify_post` strictly on transitions.
 - **Target sysctl**: `kern.muyu_power_mode` (`int32_t`: `0` = auto, `1` = low power, `2` = high power).
+
+## Build (4K / 16K Codesign)
+
+```sh
+python3 userland/power-bridge/build.py /path/to/out macos27 --codesign-pagesize 16384
+```
 
 ## Resolution Precedence
 

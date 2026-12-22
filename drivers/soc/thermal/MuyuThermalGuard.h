@@ -155,6 +155,32 @@ struct ThermalDecision {
     bool unreadableFallback = false;
 };
 
+// Event-driven IORegistry "thermal-state" (0..3) contract consumed by userland/power-bridge
+// and mapped to macOS com.apple.system.thermalpressurelevel (OSThermalPressureLevel):
+//   0 = Nominal  (cool / smooth band 0..1, hard stage 0)
+//   1 = Moderate (smooth band >= 2 or hard stage 1 Warm / unreadable fallback)
+//   2 = Trapping (hard stage 2 Hot)
+//   3 = Sleeping (hard stage 3 Emergency or missingHot critical sensor loss)
+static inline uint32_t thermalStateFromBandStage(uint32_t stage, uint32_t band, bool missingHot = false) {
+    if (missingHot || stage >= 3u) return 3u;
+    if (stage == 2u) return 2u;
+    if (stage == 1u || band >= 2u) return 1u;
+    return 0u;
+}
+
+// Transition-only gate so MuyuThermal publishes "thermal-state" and fires
+// kIOMessageServicePropertyChange strictly when the state changes (zero churn).
+struct ThermalStatePublisher {
+    static constexpr uint32_t kUnset = 0xffffffffu;
+    uint32_t last = kUnset;
+
+    bool update(uint32_t next) {
+        if (next == last) return false;
+        last = next;
+        return true;
+    }
+};
+
 struct ThermalGuardState {
     uint32_t stage = 0;
     uint32_t cpuStage = 0;

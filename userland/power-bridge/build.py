@@ -23,7 +23,9 @@ def main() -> None:
     parser.add_argument("target", choices=("macos27", "host"))
     parser.add_argument("--asan", action="store_true", help="Compile with ASan and UBSan (host testing)")
     parser.add_argument(
+        "--codesign-pagesize",
         "--pagesize",
+        dest="pagesize",
         type=int,
         choices=(4096, 16384),
         default=int(os.environ.get("MUYU_PAGE_SIZE", "4096")),
@@ -111,6 +113,12 @@ def main() -> None:
     match = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
     if not match:
         raise SystemExit("signed muyu-power-bridge has no CDHash")
+    ps_match = re.search(r"^Page size=(\d+)$", detail, re.M)
+    if not ps_match or int(ps_match.group(1)) != args.pagesize:
+        got = ps_match.group(0) if ps_match else "missing"
+        raise SystemExit(
+            f"expected codesign Page size={args.pagesize}, got: {got}"
+        )
 
     plist_src = ROOT / "org.muyu.power-bridge.plist"
     plist_dst = out / "daemons/org.muyu.power-bridge.plist"

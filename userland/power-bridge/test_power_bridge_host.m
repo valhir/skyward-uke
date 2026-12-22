@@ -146,10 +146,156 @@ static void test_plist_readers(void) {
     }
 }
 
+static int g_fake_sysctl_calls = 0;
+static int g_fake_sysctl_rc = 0;
+static int g_fake_sysctl_errno = 0;
+static int32_t g_fake_sysctl_last_mode = -1;
+
+static int fake_write_sysctl(const char *name, const void *val, size_t len, int *err_out) {
+    (void)name;
+    assert(val != NULL && len == sizeof(int32_t));
+    ++g_fake_sysctl_calls;
+    g_fake_sysctl_last_mode = *(const int32_t *)val;
+    if (g_fake_sysctl_rc != 0 && err_out) {
+        *err_out = g_fake_sysctl_errno;
+    }
+    return g_fake_sysctl_rc;
+}
+
+static int g_fake_thermal_calls = 0;
+static uint32_t g_fake_thermal_rc = NOTIFY_STATUS_OK;
+static uint64_t g_fake_thermal_last_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
+static char g_fake_thermal_last_name[128];
+
+static uint32_t fake_post_thermal(int token, const char *name, uint64_t pressure, void *user_ctx) {
+    (void)user_ctx;
+    assert(token != NOTIFY_TOKEN_INVALID);
+    ++g_fake_thermal_calls;
+    g_fake_thermal_last_pressure = pressure;
+    strlcpy(g_fake_thermal_last_name, name, sizeof(g_fake_thermal_last_name));
+    return g_fake_thermal_rc;
+}
+
+static void test_thermal_pressure_mapping_and_dedup(void) {
+    assert(muyu_thermal_pressure_from_state(-5) == MUYU_THERMAL_PRESSURE_UNKNOWN);
+    assert(muyu_thermal_pressure_from_state(-1) == MUYU_THERMAL_PRESSURE_UNKNOWN);
+    assert(muyu_thermal_pressure_from_state(0) == MUYU_OSX_THERMAL_PRESSURE_NOMINAL);
+    assert(muyu_thermal_pressure_from_state(1) == MUYU_OSX_THERMAL_PRESSURE_MODERATE);
+    assert(muyu_thermal_pressure_from_state(2) == MUYU_OSX_THERMAL_PRESSURE_TRAPPING);
+    assert(muyu_thermal_pressure_from_state(3) == MUYU_OSX_THERMAL_PRESSURE_SLEEPING);
+    assert(muyu_thermal_pressure_from_state(9) == MUYU_OSX_THERMAL_PRESSURE_SLEEPING);
+
+    assert(!muyu_thermal_pressure_should_post(MUYU_THERMAL_PRESSURE_UNKNOWN, MUYU_THERMAL_PRESSURE_UNKNOWN));
+    assert(!muyu_thermal_pressure_should_post(MUYU_OSX_THERMAL_PRESSURE_NOMINAL, MUYU_THERMAL_PRESSURE_UNKNOWN));
+    assert(muyu_thermal_pressure_should_post(MUYU_THERMAL_PRESSURE_UNKNOWN, MUYU_OSX_THERMAL_PRESSURE_NOMINAL));
+    assert(!muyu_thermal_pressure_should_post(MUYU_OSX_THERMAL_PRESSURE_NOMINAL, MUYU_OSX_THERMAL_PRESSURE_NOMINAL));
+    assert(muyu_thermal_pressure_should_post(MUYU_OSX_THERMAL_PRESSURE_MODERATE, MUYU_OSX_THERMAL_PRESSURE_TRAPPING));
+    assert(muyu_thermal_pressure_should_post(MUYU_OSX_THERMAL_PRESSURE_TRAPPING, MUYU_OSX_THERMAL_PRESSURE_SLEEPING));
+    assert(muyu_thermal_pressure_should_post(MUYU_OSX_THERMAL_PRESSURE_SLEEPING, MUYU_OSX_THERMAL_PRESSURE_NOMINAL));
+
+    bridge_ctx_t ctx = {0};
+    ctx.thermal_notify_name = MUYU_THERMAL_NOTIFY_NAME;
+    ctx.thermal_token = 42;
+    ctx.last_thermal_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
+
+    g_fake_thermal_calls = 0;
+    g_fake_thermal_rc = NOTIFY_STATUS_OK;
+    g_fake_thermal_last_pressure = MUYU_THERMAL_PRESSURE_UNKNOWN;
+    g_fake_thermal_last_name[0] = '\0';
+
+    // Initial unknown state does not post.
+    assert(!muyu_apply_thermal_with_fn(&ctx, -1, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 0);
+
+    // 0 -> Nominal posts once; repeat is deduplicated.
+    assert(muyu_apply_thermal_with_fn(&ctx, 0, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 1);
+    assert(g_fake_thermal_last_pressure == MUYU_OSX_THERMAL_PRESSURE_NOMINAL);
+    assert(strcmp(g_fake_thermal_last_name, MUYU_THERMAL_NOTIFY_NAME) == 0);
+    assert(muyu_apply_thermal_with_fn(&ctx, 0, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 1);
+
+    // Failure during transition leaves last_thermal_pressure at Nominal so next event retries.
+    g_fake_thermal_rc = NOTIFY_STATUS_FAILED;
+    assert(!muyu_apply_thermal_with_fn(&ctx, 2, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 2);
+    assert(ctx.last_thermal_pressure == MUYU_OSX_THERMAL_PRESSURE_NOMINAL);
+
+    g_fake_thermal_rc = NOTIFY_STATUS_OK;
+    assert(muyu_apply_thermal_with_fn(&ctx, 2, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 3);
+    assert(g_fake_thermal_last_pressure == MUYU_OSX_THERMAL_PRESSURE_TRAPPING);
+    assert(ctx.last_thermal_pressure == MUYU_OSX_THERMAL_PRESSURE_TRAPPING);
+
+    // Escalate to Sleeping (3 -> 4), repeat suppressed.
+    assert(muyu_apply_thermal_with_fn(&ctx, 3, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 4);
+    assert(g_fake_thermal_last_pressure == MUYU_OSX_THERMAL_PRESSURE_SLEEPING);
+    assert(muyu_apply_thermal_with_fn(&ctx, 3, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 4);
+
+    // Missing/terminated resets last_thermal_pressure without posting; re-publish at Sleeping posts again.
+    assert(!muyu_apply_thermal_with_fn(&ctx, -1, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 4);
+    assert(ctx.last_thermal_pressure == MUYU_THERMAL_PRESSURE_UNKNOWN);
+    assert(muyu_apply_thermal_with_fn(&ctx, 3, "test", fake_post_thermal, NULL));
+    assert(g_fake_thermal_calls == 5);
+    assert(g_fake_thermal_last_pressure == MUYU_OSX_THERMAL_PRESSURE_SLEEPING);
+}
+
+static void test_retry_after_enoent(void) {
+    bridge_ctx_t ctx = {0};
+    ctx.sysctl_name = "kern.muyu_power_mode";
+
+    g_fake_sysctl_calls = 0;
+    g_fake_sysctl_last_mode = -1;
+
+    // ENOENT must NOT set has_applied = true.
+    g_fake_sysctl_rc = -1;
+    g_fake_sysctl_errno = ENOENT;
+    assert(!muyu_apply_mode_with_fn(&ctx, MUYU_PM_LOW_POWER, "battery", "notify:lowpowermode", "test", fake_write_sysctl));
+    assert(!ctx.has_applied);
+    assert(ctx.enoent_logged);
+    assert(g_fake_sysctl_calls == 1);
+
+    // Second event with the SAME mode retries instead of being deduplicated.
+    g_fake_sysctl_rc = 0;
+    g_fake_sysctl_errno = 0;
+    assert(muyu_apply_mode_with_fn(&ctx, MUYU_PM_LOW_POWER, "battery", "notify:lowpowermode", "test", fake_write_sysctl));
+    assert(ctx.has_applied);
+    assert(ctx.last_applied_mode == MUYU_PM_LOW_POWER);
+    assert(!ctx.enoent_logged);
+    assert(g_fake_sysctl_calls == 2);
+    assert(g_fake_sysctl_last_mode == MUYU_PM_LOW_POWER);
+
+    // Third event with the SAME mode is now deduplicated.
+    assert(muyu_apply_mode_with_fn(&ctx, MUYU_PM_LOW_POWER, "battery", "notify:lowpowermode", "test", fake_write_sysctl));
+    assert(g_fake_sysctl_calls == 2);
+
+    // Transition to HIGH_POWER failing with EPERM keeps last_applied_mode at LOW_POWER so retry runs.
+    g_fake_sysctl_rc = -1;
+    g_fake_sysctl_errno = EPERM;
+    assert(!muyu_apply_mode_with_fn(&ctx, MUYU_PM_HIGH_POWER, "ac", "notify:highpowermode", "test", fake_write_sysctl));
+    assert(ctx.has_applied);
+    assert(ctx.last_applied_mode == MUYU_PM_LOW_POWER);
+    assert(ctx.perm_logged);
+    assert(g_fake_sysctl_calls == 3);
+
+    g_fake_sysctl_rc = 0;
+    g_fake_sysctl_errno = 0;
+    assert(muyu_apply_mode_with_fn(&ctx, MUYU_PM_HIGH_POWER, "ac", "notify:highpowermode", "test", fake_write_sysctl));
+    assert(ctx.last_applied_mode == MUYU_PM_HIGH_POWER);
+    assert(!ctx.perm_logged);
+    assert(g_fake_sysctl_calls == 4);
+    assert(g_fake_sysctl_last_mode == MUYU_PM_HIGH_POWER);
+}
+
 int main(void) {
     test_resolver_precedence();
     test_profile_parsing();
     test_plist_readers();
+    test_thermal_pressure_mapping_and_dedup();
+    test_retry_after_enoent();
     printf("muyu-power-bridge host unit tests: ALL PASSED\n");
     return 0;
 }

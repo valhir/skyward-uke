@@ -520,6 +520,35 @@ int main() {
         CHECK(cH.cxVlvl == 256u && cH.mxVlvl == 256u);
     }
 
+    // 15. Event-driven thermal-state mapping (0=Nominal, 1=Moderate, 2=Trapping, 3=Sleeping)
+    //     and transition-only publishing gate
+    {
+        CHECK(thermalStateFromBandStage(0u, 0u, false) == 0u);
+        CHECK(thermalStateFromBandStage(0u, 1u, false) == 0u);
+        CHECK(thermalStateFromBandStage(0u, 2u, false) == 1u);
+        CHECK(thermalStateFromBandStage(0u, 3u, false) == 1u);
+        CHECK(thermalStateFromBandStage(1u, 0u, false) == 1u);
+        CHECK(thermalStateFromBandStage(1u, 1u, false) == 1u);
+        CHECK(thermalStateFromBandStage(1u, 3u, false) == 1u);
+        CHECK(thermalStateFromBandStage(2u, 0u, false) == 2u);
+        CHECK(thermalStateFromBandStage(2u, 3u, false) == 2u);
+        CHECK(thermalStateFromBandStage(3u, 0u, false) == 3u);
+        CHECK(thermalStateFromBandStage(3u, 3u, false) == 3u);
+        // Missing previously-hot critical sensor forces Sleeping regardless of stage/band
+        CHECK(thermalStateFromBandStage(0u, 0u, true) == 3u);
+        CHECK(thermalStateFromBandStage(1u, 2u, true) == 3u);
+
+        ThermalStatePublisher pub{};
+        CHECK(pub.update(0u));   // initial publish
+        CHECK(!pub.update(0u));  // duplicate suppressed
+        CHECK(pub.update(1u));   // 0 -> 1 transition
+        CHECK(!pub.update(1u));  // duplicate suppressed
+        CHECK(pub.update(2u));   // 1 -> 2 transition
+        CHECK(pub.update(3u));   // 2 -> 3 transition
+        CHECK(!pub.update(3u));  // duplicate suppressed
+        CHECK(pub.update(0u));   // cooldown 3 -> 0 transition
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_thermal_host: %d failure(s)\n", gFails);
         return 1;
