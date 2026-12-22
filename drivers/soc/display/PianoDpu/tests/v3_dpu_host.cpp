@@ -227,10 +227,11 @@ static void testStageBYuvAndQseed() {
   // Linear row 1 midpoint (p=32 -> frac=0.5) must be exactly (0, 128, 128, 0) = 0x00808000!
   CHECK(tbl.words[1][32] == 0x00808000u);
 
-  // programExact stays completely silent when default-OFF or when unverified.
+  // programExact accepts SM8635 live 0x3003 (and 0x3002/0x3004), stays completely silent when default-OFF or unverified.
+  CHECK(isSupportedQseedVersion(kQseed4Sm8635Version));
   FakeMmio mmio;
   const uint64_t vig0 = kMdp + kPipes[0].base;
-  mmio.regs[vig0 + kQseedOffset] = kQseed4Sm8750Version;
+  mmio.regs[vig0 + kQseedOffset] = kQseed4Sm8635Version;
   CHECK(programExact(mmio, vig0, cfg, 4800, 3204, 3200, 2136, 0, 1600, 0, 2136) == kSepLuts);
   CHECK(mmio.writeOrder.empty());
 

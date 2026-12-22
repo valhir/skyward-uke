@@ -1670,14 +1670,20 @@ static void testSm8635RefreshAnd144HzModes() {
 }
 
 static void testVig2xQseedScaling() {
-  // 1. SM8635 2xViG (VIG0+VIG1) with QSEED4 version 0x3004 enables scaleReady and fractional HiDPI flips.
+  // 0. Live winZ22-16k SM8635 QSEED version 0x3003 is accepted while unknown versions remain rejected.
+  CHECK(scale::isSupportedQseed4Version(scale::kQseed4Sm8635Version));
+  CHECK(scale::isSupportedQseed4Version(scale::kQseed4Version));
+  CHECK(!scale::isSupportedQseed4Version(0x3005u));
+  CHECK(!scale::isSupportedQseed4Version(0u));
+
+  // 1. SM8635 2xViG (VIG0+VIG1) with QSEED4 version 0x3003/0x3004 enables scaleReady and fractional HiDPI flips.
   Sm8635Model m;
   m.useVigSplash();
   m.framePeriodUs = 8333;
   const uint64_t vig0 = kMdp + kPipes[0].base;
   const uint64_t vig1 = kMdp + kPipes[1].base;
-  m.mmio[vig0 + 0xa00] = scale::kQseed4Version;
-  m.mmio[vig1 + 0xa00] = scale::kQseed4Version;
+  m.mmio[vig0 + 0xa00] = scale::kQseed4Sm8635Version;
+  m.mmio[vig1 + 0xa00] = scale::kQseed4Sm8635Version;
   Survey s;
   s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
   surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
