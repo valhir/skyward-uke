@@ -19,6 +19,7 @@
 #include "SensorsCore.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
@@ -51,8 +52,8 @@ static uint32_t bootArgU32(const char *name, uint32_t fallback) {
   return PE_parse_boot_argn(name, &v, sizeof(v)) ? v : fallback;
 }
 
-static int unixnuAlsDiagSysctl SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
+#ifdef KERNEL
+static int unixnuAlsDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
   MuyuAlsDiagSnapshot snap;
   memset(&snap, 0, sizeof(snap));
   for (size_t i = 0; i < 16; ++i) {
@@ -71,13 +72,7 @@ static int unixnuAlsDiagSysctl SYSCTL_HANDLER_ARGS {
   if (!len) return ENOTSUP;
   return SYSCTL_OUT(req, text, len + 1);
 }
-
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag,
-            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, unixnuAlsDiagSysctl, "A",
-            "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry");
-
-static bool gSysctlRegistered = false;
+#endif
 
 }  // namespace
 
@@ -92,30 +87,70 @@ class MuyuSensors : public IOService {
  private:
   static void workerEntry(void *arg, wait_result_t);
   void worker();
+  void finishWorker();
+  void registerSysctl();
+  void unregisterSysctl();
 
+  IOLock *fLock = nullptr;
   thread_t fWorker = nullptr;
+  bool fWorkerStarted = false;
+  bool fWorkerDone = true;
+  bool fPmStarted = false;
   volatile uint32_t fQuit = 0;
   volatile uint32_t fSleeping = 0;
   uint32_t fMode = 0;
   MuyuSensorGuard fGuard{};
   MuyuOrientFilter fOrient{};
   MuyuAlsFilter fAls{};
+#ifdef KERNEL
+  struct sysctl_oid fOidAlsDiag{};
+  bool fSysctlRegistered = false;
+#endif
 };
 
 OSDefineMetaClassAndStructors(MuyuSensors, IOService)
 
+void MuyuSensors::registerSysctl() {
+#ifdef KERNEL
+  if (fSysctlRegistered) return;
+  bzero(&fOidAlsDiag, sizeof(fOidAlsDiag));
+  fOidAlsDiag.oid_parent = &sysctl__kern_children;
+  fOidAlsDiag.oid_number = OID_AUTO;
+  fOidAlsDiag.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  fOidAlsDiag.oid_arg1 = this;
+  fOidAlsDiag.oid_name = "unixnu_als_diag";
+  fOidAlsDiag.oid_handler = unixnuAlsDiagSysctl;
+  fOidAlsDiag.oid_fmt = "A";
+  fOidAlsDiag.oid_descr = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry";
+  fOidAlsDiag.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&fOidAlsDiag);
+  fSysctlRegistered = true;
+#endif
+}
+
+void MuyuSensors::unregisterSysctl() {
+#ifdef KERNEL
+  if (!fSysctlRegistered) return;
+  sysctl_unregister_oid(&fOidAlsDiag);
+  fSysctlRegistered = false;
+#endif
+}
+
 bool MuyuSensors::start(IOService *provider) {
   if (!IOService::start(provider)) return false;
+
+  fLock = IOLockAlloc();
+  if (!fLock) {
+    IOLog("MuyuSensors: IOLockAlloc failed; failing closed\n");
+    return false;
+  }
 
   fMode = bootArgU32("muyu-sensors", 0);
   __atomic_store_n(&native_als_stats[0], static_cast<int32_t>(fMode), __ATOMIC_RELAXED);
   __atomic_store_n(&native_fastrpc_stats[2], static_cast<int32_t>(12), __ATOMIC_RELAXED);  // compute_cb12
   __atomic_store_n(&native_fastrpc_stats[15], 1, __ATOMIC_RELAXED);                        // ro=1
 
-  if (!gSysctlRegistered) {
-    sysctl_register_oid(&sysctl__kern_unixnu_als_diag);
-    gSysctlRegistered = true;
-  }
+  registerSysctl();
 
   muyu_guard_init(&fGuard, 3u);
   muyu_orient_init(&fOrient, 350u);
@@ -138,9 +173,23 @@ bool MuyuSensors::start(IOService *provider) {
   PMinit();
   provider->joinPMtree(this);
   registerPowerDriver(this, kPowerStates, 2);
+  fPmStarted = true;
+
+  IOLockLock(fLock);
+  fWorkerStarted = true;
+  fWorkerDone = false;
+  IOLockUnlock(fLock);
 
   thread_t th = nullptr;
   if (kernel_thread_start(workerEntry, this, &th) != KERN_SUCCESS) {
+    IOLockLock(fLock);
+    fWorkerStarted = false;
+    fWorkerDone = true;
+    IOLockUnlock(fLock);
+    if (fPmStarted) {
+      PMstop();
+      fPmStarted = false;
+    }
     IOLog("MuyuSensors: failed to start worker thread; failing closed\n");
     muyu_als_latch_fault(&fAls);
     setProperty("muyu-sensors-state", "fault-closed");
@@ -154,11 +203,26 @@ bool MuyuSensors::start(IOService *provider) {
 
 void MuyuSensors::stop(IOService *provider) {
   __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
+  if (fLock) {
+    IOLockLock(fLock);
+    while (fWorkerStarted && !fWorkerDone) {
+      IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
+    }
+    IOLockUnlock(fLock);
+  }
   if (fWorker) {
     thread_deallocate(fWorker);
     fWorker = nullptr;
   }
-  if (fMode != 0) PMstop();
+  if (fPmStarted) {
+    PMstop();
+    fPmStarted = false;
+  }
+  unregisterSysctl();
+  if (fLock) {
+    IOLockFree(fLock);
+    fLock = nullptr;
+  }
   IOService::stop(provider);
 }
 
@@ -169,17 +233,25 @@ IOReturn MuyuSensors::setPowerState(unsigned long powerStateOrdinal, IOService *
   return kIOPMAckImplied;
 }
 
+void MuyuSensors::finishWorker() {
+  if (fLock) {
+    IOLockLock(fLock);
+    fWorkerDone = true;
+    IOLockWakeup(fLock, &fWorkerDone, false);
+    IOLockUnlock(fLock);
+  }
+}
+
 void MuyuSensors::workerEntry(void *arg, wait_result_t) {
-  static_cast<MuyuSensors *>(arg)->worker();
+  auto *self = static_cast<MuyuSensors *>(arg);
+  self->worker();
+  self->finishWorker();
 }
 
 void MuyuSensors::worker() {
 #ifdef KERNEL
   thread_set_thread_name(current_thread(), "muyu-sensors");
 #endif
-  // Fail-closed bring-up gate: until ADSP GLINK IPCRTR + FastRPC sensorspd
-  // transport is wired for muyu's adsp_pas@03000000 / compute_cb12, verify
-  // prerequisites non-blockingly and park with zero error spam / zero wakeups.
   if (!muyu_guard_allow(&fGuard)) {
     setProperty("muyu-sensors-state", "guard-tripped");
     return;
@@ -198,9 +270,5 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *) {
 }
 
 extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *) {
-  if (gSysctlRegistered) {
-    sysctl_unregister_oid(&sysctl__kern_unixnu_als_diag);
-    gSysctlRegistered = false;
-  }
   return KERN_SUCCESS;
 }

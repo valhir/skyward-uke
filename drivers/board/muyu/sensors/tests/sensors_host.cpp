@@ -5,6 +5,7 @@
 // QMI TLV parsing, Protobuf wire helpers, integer orientation hysteresis,
 // ALS curve + hysteresis + fault latch, fail-closed guard, and zero-poll
 // kern.unixnu_als_diag formatter).
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -86,6 +87,9 @@ static void testQrtr() {
   CHECK(muyu_qrtr_build_resume_tx(pkt, sizeof(pkt), 1u, 2u, 2u, 0x1234u) ==
         MUYU_QRTR_HDR_BYTES + MUYU_QRTR_CTRL_BYTES);
 
+  // Null out pointer guard
+  CHECK(muyu_qrtr_build_data(nullptr, 64u, 1u, 1u, 2u, 2u, 0u, payload, 5u) == 0u);
+
   // Malformed short packet & wrong version rejected
   CHECK(muyu_qrtr_ingest(&st, pkt, 10u, &rx) != 0);
   pkt[0] = 99u;
@@ -151,6 +155,18 @@ static void testOrientAndAlsAndGuard() {
   // Keyboard cover locks to TOP immediately
   CHECK(muyu_orient_update(&of, 980, 0, 0, 4000u, 1));
   CHECK(of.current == MUYU_ORIENT_TOP && of.cover_locked == 1u);
+
+  // INT32_MIN regression test (must not trigger UBSan signed integer overflow)
+  muyu_orient_init(&of, 0u);
+  CHECK(!muyu_orient_update(&of, 0, INT32_MIN, 0, 1000u, 0));
+  CHECK(muyu_orient_update(&of, 0, INT32_MIN, 0, 1000u, 0));
+  CHECK(of.current == MUYU_ORIENT_BOTTOM);
+  CHECK(!muyu_orient_update(&of, INT32_MIN, 0, 0, 2000u, 0));
+  CHECK(muyu_orient_update(&of, INT32_MIN, 0, 0, 2000u, 0));
+  CHECK(of.current == MUYU_ORIENT_LEFT);
+  CHECK(!muyu_orient_update(&of, 0, 0, INT32_MIN, 3000u, 0));
+  CHECK(muyu_orient_update(&of, 0, 0, INT32_MIN, 3000u, 0));
+  CHECK(of.current == MUYU_ORIENT_FLAT);
 
   // ALS curve + hysteresis + 0-lux darkness + fault latch
   MuyuAlsFilter af;

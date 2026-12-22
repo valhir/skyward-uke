@@ -13,22 +13,20 @@
 //   muyu-keyboard-lid=1:       publish lid Hall state property for clamshell policy.
 #include "KeyboardBoardMuyu.h"
 #include "BitI2c.h"
-#include "HidDescriptors.h"
 #include "Wn8030Protocol.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
-#include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSBoolean.h>
-#include <libkern/c++/OSData.h>
-#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
+#include <string.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
@@ -40,6 +38,8 @@ SYSCTL_DECL(_kern);
 using namespace muyukb;
 
 namespace {
+
+constexpr uint32_t kTlmmFuncSelMask = (0xfu << 2);  // bits [5:2]: FUNC_SEL (0 = GPIO)
 
 // Read-only telemetry published via `kern.muyu_keyboard_diag` (zero hardware access).
 static volatile int32_t gDiagState = static_cast<int32_t>(LinkState::disabled);
@@ -62,14 +62,50 @@ static inline void wr32(uintptr_t va, uint32_t off, uint32_t val) {
   *reinterpret_cast<volatile uint32_t *>(va + off) = val;
 }
 
+struct SavedGpioState {
+  uint32_t gpio = 0;
+  uint32_t ctl = 0;
+  uint32_t io = 0;
+};
+
 struct TlmmBusCtx {
   uintptr_t tlmmVa = 0;
+  SavedGpioState saved[2]{};
+  bool savedValid = false;
+
+  void saveAndEnterGpioMode() {
+    const uint32_t pins[2] = {kGpioSda, kGpioScl};
+    for (unsigned i = 0; i < 2; ++i) {
+      const uint32_t g = pins[i];
+      saved[i].gpio = g;
+      saved[i].ctl = rd32(tlmmVa, tlmmCtlOffset(g));
+      saved[i].io = rd32(tlmmVa, tlmmIoOffset(g));
+      // Switch pin to GPIO mode (FUNC_SEL=0), input/released (OE=0), keeping drive/pull.
+      wr32(tlmmVa, tlmmCtlOffset(g), saved[i].ctl & ~(kTlmmFuncSelMask | kTlmmOeBit));
+    }
+    savedValid = true;
+  }
+
+  void restore() {
+    if (!savedValid || !tlmmVa) return;
+    for (unsigned i = 0; i < 2; ++i) {
+      const uint32_t g = saved[i].gpio;
+      wr32(tlmmVa, tlmmIoOffset(g), saved[i].io);
+      wr32(tlmmVa, tlmmCtlOffset(g), saved[i].ctl);
+    }
+    savedValid = false;
+  }
+};
+
+struct ScopedBusPins {
+  TlmmBusCtx &ctx;
+  explicit ScopedBusPins(TlmmBusCtx &c) : ctx(c) { ctx.saveAndEnterGpioMode(); }
+  ~ScopedBusPins() { ctx.restore(); }
 };
 
 static void tlmmSetOpenDrain(uintptr_t va, uint32_t gpio, bool release) {
   const uint32_t ctlOff = tlmmCtlOffset(gpio);
-  uint32_t ctl = rd32(va, ctlOff);
-  // Keep mux=0 (GPIO) and clear pull/drive changes except OE.
+  uint32_t ctl = rd32(va, ctlOff) & ~kTlmmFuncSelMask;  // enforce FUNC_SEL=0 (GPIO)
   if (release) {
     ctl &= ~kTlmmOeBit;
   } else {
@@ -101,8 +137,8 @@ static void busDelayUs(void *, unsigned us) {
   IODelay(us);
 }
 
-static int muyuKeyboardDiagSysctl SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
+#ifdef KERNEL
+static int muyuKeyboardDiagSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
   char buf[160];
   const int n = snprintf(
       buf, sizeof(buf),
@@ -118,13 +154,7 @@ static int muyuKeyboardDiagSysctl SYSCTL_HANDLER_ARGS {
   buf[len] = '\0';
   return SYSCTL_OUT(req, buf, len + 1);
 }
-
-SYSCTL_PROC(_kern, OID_AUTO, muyu_keyboard_diag,
-            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, muyuKeyboardDiagSysctl, "A",
-            "Read-only MuyuKeyboard pogo keyboard and Hall telemetry");
-
-static bool gSysctlRegistered = false;
+#endif
 
 }  // namespace
 
@@ -139,11 +169,18 @@ class MuyuKeyboard : public IOService {
  private:
   static void workerEntry(void *arg, wait_result_t);
   void worker();
+  void finishWorker();
   void releaseMapping();
+  void registerSysctl();
+  void unregisterSysctl();
 
+  IOLock *fLock = nullptr;
   IOMemoryMap *fTlmmMap = nullptr;
   uintptr_t fTlmmVa = 0;
   thread_t fWorker = nullptr;
+  bool fWorkerStarted = false;
+  bool fWorkerDone = false;
+  bool fPmStarted = false;
   volatile uint32_t fQuit = 0;
   volatile uint32_t fSleeping = 0;
   uint32_t fMode = 0;
@@ -151,22 +188,59 @@ class MuyuKeyboard : public IOService {
   PollPlan fPoll{};
   HallDebounce fLidHall{};
   HallDebounce fTableHall{};
+#ifdef KERNEL
+  struct sysctl_oid fOidDiag{};
+  bool fSysctlRegistered = false;
+#endif
 };
 
 OSDefineMetaClassAndStructors(MuyuKeyboard, IOService)
 
+void MuyuKeyboard::registerSysctl() {
+#ifdef KERNEL
+  if (fSysctlRegistered) return;
+  bzero(&fOidDiag, sizeof(fOidDiag));
+  fOidDiag.oid_parent = &sysctl__kern_children;
+  fOidDiag.oid_number = OID_AUTO;
+  fOidDiag.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  fOidDiag.oid_arg1 = this;
+  fOidDiag.oid_name = "muyu_keyboard_diag";
+  fOidDiag.oid_handler = muyuKeyboardDiagSysctl;
+  fOidDiag.oid_fmt = "A";
+  fOidDiag.oid_descr = "Read-only MuyuKeyboard pogo keyboard and Hall telemetry";
+  fOidDiag.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&fOidDiag);
+  fSysctlRegistered = true;
+#endif
+}
+
+void MuyuKeyboard::unregisterSysctl() {
+#ifdef KERNEL
+  if (!fSysctlRegistered) return;
+  sysctl_unregister_oid(&fOidDiag);
+  fSysctlRegistered = false;
+#endif
+}
+
 bool MuyuKeyboard::start(IOService *provider) {
   if (!IOService::start(provider)) return false;
 
-  if (!gSysctlRegistered) {
-    sysctl_register_oid(&sysctl__kern_muyu_keyboard_diag);
-    gSysctlRegistered = true;
+  fLock = IOLockAlloc();
+  if (!fLock) {
+    IOLog("MuyuKeyboard: IOLockAlloc failed\n");
+    return false;
   }
 
   fMode = bootArgU32("muyu-keyboard", 0);
   fLidPublish = bootArgU32("muyu-keyboard-lid", 0) != 0;
+  IOLockLock(fLock);
   fPoll.reset(fMode != 0);
-  __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+  fWorkerDone = true;
+  const int32_t st = static_cast<int32_t>(fPoll.state);
+  IOLockUnlock(fLock);
+  __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
+
+  registerSysctl();
 
   if (fMode == 0) {
     // Opt-in default: completely inert, zero MMIO, zero threads, zero polling wakeups.
@@ -182,9 +256,26 @@ bool MuyuKeyboard::start(IOService *provider) {
   PMinit();
   provider->joinPMtree(this);
   registerPowerDriver(this, kPowerStates, 2);
+  fPmStarted = true;
+
+  IOLockLock(fLock);
+  fWorkerStarted = true;
+  fWorkerDone = false;
+  IOLockUnlock(fLock);
 
   thread_t th = nullptr;
   if (kernel_thread_start(workerEntry, this, &th) != KERN_SUCCESS) {
+    IOLockLock(fLock);
+    fWorkerStarted = false;
+    fWorkerDone = true;
+    IOLockUnlock(fLock);
+    if (fPmStarted) {
+      PMstop();
+      fPmStarted = false;
+    }
+    unregisterSysctl();
+    IOLockFree(fLock);
+    fLock = nullptr;
     IOLog("MuyuKeyboard: failed to start worker thread\n");
     return false;
   }
@@ -195,20 +286,41 @@ bool MuyuKeyboard::start(IOService *provider) {
 
 void MuyuKeyboard::stop(IOService *provider) {
   __atomic_store_n(&fQuit, 1u, __ATOMIC_RELEASE);
+  if (fLock) {
+    IOLockLock(fLock);
+    while (fWorkerStarted && !fWorkerDone) {
+      IOLockSleep(fLock, &fWorkerDone, THREAD_UNINT);
+    }
+    IOLockUnlock(fLock);
+  }
   if (fWorker) {
     thread_deallocate(fWorker);
     fWorker = nullptr;
   }
   releaseMapping();
-  if (fMode != 0) PMstop();
+  if (fPmStarted) {
+    PMstop();
+    fPmStarted = false;
+  }
+  unregisterSysctl();
+  if (fLock) {
+    IOLockFree(fLock);
+    fLock = nullptr;
+  }
   IOService::stop(provider);
 }
 
 IOReturn MuyuKeyboard::setPowerState(unsigned long powerStateOrdinal, IOService *) {
   const bool sleeping = (powerStateOrdinal == 0);
   __atomic_store_n(&fSleeping, sleeping ? 1u : 0u, __ATOMIC_RELEASE);
-  fPoll.noteSleep(sleeping);
-  __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+  int32_t st = 0;
+  if (fLock) {
+    IOLockLock(fLock);
+    fPoll.noteSleep(sleeping);
+    st = static_cast<int32_t>(fPoll.state);
+    IOLockUnlock(fLock);
+    __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
+  }
   return kIOPMAckImplied;
 }
 
@@ -220,8 +332,21 @@ void MuyuKeyboard::releaseMapping() {
   }
 }
 
+void MuyuKeyboard::finishWorker() {
+  // Always drop the 2 MiB TLMM mapping before signaling completion.
+  releaseMapping();
+  if (fLock) {
+    IOLockLock(fLock);
+    fWorkerDone = true;
+    IOLockWakeup(fLock, &fWorkerDone, false);
+    IOLockUnlock(fLock);
+  }
+}
+
 void MuyuKeyboard::workerEntry(void *arg, wait_result_t) {
-  static_cast<MuyuKeyboard *>(arg)->worker();
+  auto *self = static_cast<MuyuKeyboard *>(arg);
+  self->worker();
+  self->finishWorker();
 }
 
 void MuyuKeyboard::worker() {
@@ -230,20 +355,26 @@ void MuyuKeyboard::worker() {
 #endif
   IODeviceMemory *mem = IODeviceMemory::withRange(kTlmmBase, kTlmmWindowSize);
   if (!mem) {
+    IOLockLock(fLock);
     fPoll.noteProbeFailure();
     fPoll.noteProbeFailure();
     fPoll.noteProbeFailure();
-    __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+    const int32_t st = static_cast<int32_t>(fPoll.state);
+    IOLockUnlock(fLock);
+    __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
     IOLog("MuyuKeyboard: TLMM map unavailable; parked\n");
     return;
   }
   fTlmmMap = mem->map(kIOMapInhibitCache);
   mem->release();
   if (!fTlmmMap) {
+    IOLockLock(fLock);
     fPoll.noteProbeFailure();
     fPoll.noteProbeFailure();
     fPoll.noteProbeFailure();
-    __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+    const int32_t st = static_cast<int32_t>(fPoll.state);
+    IOLockUnlock(fLock);
+    __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
     IOLog("MuyuKeyboard: TLMM VA map failed; parked\n");
     return;
   }
@@ -264,56 +395,65 @@ void MuyuKeyboard::worker() {
     setProperty("muyu-keyboard-table", fTableHall.closed ? "tablet" : "dock");
   }
 
-  // Bounded non-intrusive probe of nanosic@4c on GPIO12/13.
-  // When no physical keyboard cover is connected, park immediately with zero
-  // error spam and zero polling wakeups.
+  // Save prior GPIO12/13 CTL/IO state, switch cleanly to FUNC_SEL=0 GPIO for the
+  // bounded non-intrusive probe, and automatically restore on every exit path.
   TlmmBusCtx busCtx{fTlmmVa};
-  LineIo io{&busCtx, busSda, busScl, busReadSda, busReadScl, busDelayUs};
-  BitI2c i2c;
-  i2c.configure(io, 2u, 2000u);
-
-  uint8_t idCmd[2] = {};
-  uint8_t bootId = 0;
-  buildRomCmd(kRomCmdId, idCmd);
   bool mcuPresent = false;
-  for (uint32_t attempt = 0; attempt < PollPlan::kMaxProbeErrors && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE); ++attempt) {
-    if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE)) {
-      IOSleep(50);
-      continue;
-    }
-    const I2cStatus wr = i2c.write(kI2cAddr, idCmd, sizeof(idCmd));
-    if (wr == I2cStatus::ok) {
-      const I2cStatus rd = i2c.readReg(kI2cAddr, kRegBoot, &bootId, 1u);
-      if (rd == I2cStatus::ok && bootId == kBootIdExpected) {
-        mcuPresent = true;
-        break;
+  uint8_t bootId = 0;
+  {
+    ScopedBusPins pinGuard(busCtx);
+    LineIo io{&busCtx, busSda, busScl, busReadSda, busReadScl, busDelayUs};
+    BitI2c i2c;
+    i2c.configure(io, 2u, 2000u);
+
+    uint8_t idCmd[2] = {};
+    buildRomCmd(kRomCmdId, idCmd);
+    uint32_t attempt = 0;
+    while (attempt < PollPlan::kMaxProbeErrors && !__atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
+      if (__atomic_load_n(&fSleeping, __ATOMIC_ACQUIRE)) {
+        // Do not burn probe attempts while suspended.
+        IOSleep(50);
+        continue;
       }
+      ++attempt;
+      const I2cStatus wr = i2c.write(kI2cAddr, idCmd, sizeof(idCmd));
+      if (wr == I2cStatus::ok) {
+        const I2cStatus rd = i2c.readReg(kI2cAddr, kRegBoot, &bootId, 1u);
+        if (rd == I2cStatus::ok && bootId == kBootIdExpected) {
+          mcuPresent = true;
+          break;
+        }
+      }
+      __atomic_fetch_add(&gDiagProbeErrs, 1u, __ATOMIC_RELAXED);
+      IOLockLock(fLock);
+      const bool shouldLog = fPoll.noteProbeFailure();
+      const int32_t st = static_cast<int32_t>(fPoll.state);
+      IOLockUnlock(fLock);
+      if (shouldLog) {
+        __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDiagAttached, 0, __ATOMIC_RELEASE);
+        setProperty("muyu-keyboard-attached", kOSBooleanFalse);
+        setProperty("muyu-keyboard-state", "absent-parked");
+        IOLog("MuyuKeyboard: no nanosic@4c keyboard detected (status=%d lid=%d table=%d); parked\n",
+              statusHigh ? 1 : 0, fLidHall.closed ? 1 : 0, fTableHall.closed ? 1 : 0);
+        return;
+      }
+      IOSleep(20);
     }
-    __atomic_fetch_add(&gDiagProbeErrs, 1u, __ATOMIC_RELAXED);
-    if (fPoll.noteProbeFailure()) {
-      __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
-      __atomic_store_n(&gDiagAttached, 0, __ATOMIC_RELEASE);
-      setProperty("muyu-keyboard-attached", kOSBooleanFalse);
-      setProperty("muyu-keyboard-state", "absent-parked");
-      IOLog("MuyuKeyboard: no nanosic@4c keyboard detected (status=%d lid=%d table=%d); parked\n",
-            statusHigh ? 1 : 0, fLidHall.closed ? 1 : 0, fTableHall.closed ? 1 : 0);
-      return;
-    }
-    IOSleep(20);
   }
 
   if (!mcuPresent || __atomic_load_n(&fQuit, __ATOMIC_ACQUIRE)) {
     return;
   }
 
+  IOLockLock(fLock);
   fPoll.noteMcuAlive(false, false);
-  __atomic_store_n(&gDiagState, static_cast<int32_t>(fPoll.state), __ATOMIC_RELEASE);
+  const int32_t st = static_cast<int32_t>(fPoll.state);
+  IOLockUnlock(fLock);
+  __atomic_store_n(&gDiagState, st, __ATOMIC_RELEASE);
   IOLog("MuyuKeyboard: nanosic@4c boot ROM responded (id=0x%02x, status=%d)\n",
         bootId, statusHigh ? 1 : 0);
   setProperty("muyu-keyboard-state", "boot-rom-ready");
-
-  // Full firmware load + HID event pump is gated until physical keyboard hardware is attached
-  // and MCU_Upgrade.bin is staged. Exit worker cleanly to avoid idle wakeups.
 }
 
 extern "C" kern_return_t native_kext_start(kmod_info_t *, void *) {
@@ -321,9 +461,5 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *) {
 }
 
 extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *) {
-  if (gSysctlRegistered) {
-    sysctl_unregister_oid(&sysctl__kern_muyu_keyboard_diag);
-    gSysctlRegistered = false;
-  }
   return KERN_SUCCESS;
 }

@@ -74,6 +74,7 @@ uint32_t muyu_qrtr_build_data(uint8_t *out, size_t cap,
                               uint32_t dst_node, uint32_t dst_port,
                               uint32_t confirm_rx,
                               const uint8_t *payload, uint32_t payload_len) {
+    if (!out) return 0u;
     const uint32_t aligned = (payload_len + 3u) & ~3u;
     if (aligned < payload_len) return 0u;
     if (payload_len > 0 && !payload) return 0u;
@@ -216,10 +217,10 @@ int muyu_qmi_parse(const uint8_t *buf, uint32_t len, MuyuQmiMsg *out) {
 const uint8_t *muyu_qmi_find_tlv(const MuyuQmiMsg *msg, uint8_t tlv_type, uint32_t *out_len) {
     if (!msg || !msg->tlvs) return NULL;
     uint32_t pos = 0;
-    while (pos + 3u <= msg->tlv_len) {
+    while (msg->tlv_len - pos >= 3u) {
         const uint8_t t = msg->tlvs[pos];
         const uint16_t l = rd_le16(msg->tlvs + pos + 1u);
-        if (pos + 3u + (uint32_t)l > msg->tlv_len) return NULL;
+        if (msg->tlv_len - (pos + 3u) < (uint32_t)l) return NULL;
         if (t == tlv_type) {
             if (out_len) *out_len = l;
             return msg->tlvs + pos + 3u;
@@ -335,8 +336,8 @@ void muyu_pb_write_bytes(MuyuPbWriter *w, uint32_t field, const uint8_t *data, s
 
 /* ---- Orientation filter (integer milli-g, no FP) ---- */
 
-static int32_t iabs32(int32_t x) {
-    return x < 0 ? -x : x;
+static uint32_t uabs32(int32_t x) {
+    return x < 0 ? (uint32_t)(0u - (uint32_t)x) : (uint32_t)x;
 }
 
 void muyu_orient_init(MuyuOrientFilter *f, uint32_t dwell_ms) {
@@ -348,18 +349,18 @@ void muyu_orient_init(MuyuOrientFilter *f, uint32_t dwell_ms) {
 }
 
 static MuyuOrient classify_pose(int32_t ax_mg, int32_t ay_mg, int32_t az_mg) {
-    const int32_t absx = iabs32(ax_mg);
-    const int32_t absy = iabs32(ay_mg);
-    const int32_t absz = iabs32(az_mg);
+    const uint32_t absx = uabs32(ax_mg);
+    const uint32_t absy = uabs32(ay_mg);
+    const uint32_t absz = uabs32(az_mg);
     /* Flat threshold: |az| dominates (> 750 mg) and tilt axes small (< 450 mg). */
-    if (absz >= 750 && absx < 450 && absy < 450) {
+    if (absz >= 750u && absx < 450u && absy < 450u) {
         return MUYU_ORIENT_FLAT;
     }
     /* Hysteresis band: require dominant axis >= 600 mg. */
-    if (absy >= absx && absy >= 600) {
+    if (absy >= absx && absy >= 600u) {
         return ay_mg > 0 ? MUYU_ORIENT_TOP : MUYU_ORIENT_BOTTOM;
     }
-    if (absx > absy && absx >= 600) {
+    if (absx > absy && absx >= 600u) {
         return ax_mg > 0 ? MUYU_ORIENT_RIGHT : MUYU_ORIENT_LEFT;
     }
     return MUYU_ORIENT_NONE;
@@ -453,8 +454,9 @@ int muyu_als_update(MuyuAlsFilter *f, uint32_t lux) {
         ++f->updates;
         return 1;
     }
-    const int32_t diff = (int32_t)raw - f->last_target;
-    if (iabs32(diff) >= (int32_t)MUYU_ALS_HYSTERESIS_PERMILLE) {
+    const uint32_t prev = (uint32_t)f->last_target;
+    const uint32_t diff = (raw >= prev) ? (raw - prev) : (prev - raw);
+    if (diff >= MUYU_ALS_HYSTERESIS_PERMILLE) {
         f->last_target = (int32_t)raw;
         ++f->updates;
         return 1;
