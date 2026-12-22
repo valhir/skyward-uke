@@ -858,10 +858,14 @@ bool panelWake()
 {
   if (!gAsleep) return false;
   if (gColdActiveSleep && gColdSnap) {
+    gColdRt.lastMmcxBusy = false;
+    gColdRt.lastError = "";
     const cold::Report on = cold::powerOn(gColdIo, gColdCfg, *gColdSnap, gColdSnap->depth);
     cold::formatDsi01d4Probe(on, gColdDsiProbeBuf, sizeof gColdDsiProbeBuf);
     gColdActiveSleep = false;
     if (on.ok) {
+      // Restore non-VSync top interrupt enables while gPanelPaused is still true (no race with gFlipper.intrEn).
+      cold::interruptsOn(gColdIo, *gColdSnap);
       gAsleep = false;
       gEnginesStopped = false;
       gScanoutActive = true;
@@ -889,14 +893,12 @@ bool panelWake()
          on.step, failReason, on.lastDcs, on.dcsWhy, unsigned(on.snapshotMismatch), on.diffs, on.mismatchCount,
          gColdMismatchBuf, on.pllDiffer[0], on.pllDiffer[1], on.dsiDiffer[0], on.dsiDiffer[1], on.dpuDiffer, on.stores,
          on.refused);
-    if (gColdRt.mmcxDropped || gColdRt.drv2SleepDropped || gColdRt.dispRscDropped) {
-      (void)coldio::mmcxVote(gColdRt, gColdBackend, true);
-    }
     const bool lockBusyOnly = gColdRt.lastMmcxBusy && !gColdRt.vddioOn && gColdRt.mmcxDropped &&
                               strcmp(on.step, "DISP_RSC/MMCX vote on") == 0;
     if (lockBusyOnly) {
       // Failed strictly on shared MMCX lock contention before touching DISPCC/MDSS/PHY/O81;
-      // keep display marked cold-asleep so a subsequent wake retry can succeed cleanly.
+      // keep display marked cold-asleep so a subsequent wake retry can succeed cleanly
+      // (and do not spuriously re-invoke mmcxVote(true) right after it returned busy).
       gAsleep = true;
       gColdActiveSleep = true;
       gEnginesStopped = true;
@@ -906,6 +908,9 @@ bool panelWake()
       coldFailFallback(failReason, false);
       publish();
       return false;
+    }
+    if (gColdRt.mmcxDropped || gColdRt.drv2SleepDropped || gColdRt.dispRscDropped) {
+      (void)coldio::mmcxVote(gColdRt, gColdBackend, true);
     }
     const bool live = reread("cold-wake");
     gPanelBroken = true;

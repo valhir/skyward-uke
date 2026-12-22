@@ -489,6 +489,7 @@ struct Snapshot {
   uint32_t gdscr = 0, aon[kMaxAonWords] = {}, gccAxi = 0, mdp = 0, vsync = 0, mdpLut = 0;
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
   uint32_t mixerMask[kCtlCount] = {};
+  uint32_t intfEn[2] = {};   // INTF1/INTF2 TIMING_ENGINE_EN (0x000), restored after CTL flush
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
   bool rscVoteHeld = false;
   uint32_t dsiWord(unsigned l, uint32_t off) const { return dsi[l][dsiIndex(off)]; }
@@ -618,6 +619,7 @@ bool capture(Io &io, const ColdConfig &cfg, unsigned depth, Snapshot &s, const c
     for (unsigned k = 0; k < kVbifWords; ++k) s.vbif[k] = io.rd(kVbif + vbifWord(k));
     for (unsigned k = 0; k < kDpu.n; ++k) s.dpu[k] = io.rd(kMdss + kDpu.off[k]);
     for (unsigned c = 0; c < kCtlCount; ++c) s.mixerMask[c] = slices::activeMixers(io, c);
+    for (unsigned i = 0; i < 2u; ++i) s.intfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
     s.intrEn = io.rd(kMdp + kTopIntrEn);
     s.intr2En = io.rd(kMdp + kTopIntr2En);
     s.rscVoteHeld = true;
@@ -803,6 +805,15 @@ bool verifyDpuSnapshot(Io &io, const Snapshot &s, Report &r)
     if (now != s.dpu[k]) {
       ++mismatches;
       recordDiff(r, 2u, 0u, kDpu.off[k], s.dpu[k], now);
+    }
+  }
+  for (unsigned i = 0; i < 2u; ++i) {
+    if (!(s.intfEn[i] & 1u)) continue;
+    const uint64_t pa = slices::intfReg(i + 1u, kIntfEn);
+    const uint32_t en = io.rd(pa);
+    if (en != s.intfEn[i]) {
+      ++mismatches;
+      recordDiff(r, 2u, 0u, uint32_t(pa - kMdss), s.intfEn[i], en);
     }
   }
   r.dpuDiffer = mismatches;
@@ -1351,6 +1362,19 @@ struct Run {
       }
       wr(b + kCtlIntfFlush, intf);
       wr(b + kCtlFlush, flush);
+    }
+    // Re-enable active DSI INTF timing engines ONLY after timing, DSC, LM, CTL, and flush words are restored.
+    // MDSS_GDSC collapse clears INTF_TIMING_ENGINE_EN (0x000), which is intentionally kept out of kIntfWords[]
+    // so engines never start with stale timing registers.
+    const uintptr_t irq = io.irqOff();
+    for (unsigned i = 0; i < 2u; ++i)
+      if (s.intfEn[i] & 1u) wr(slices::intfReg(i + 1u, kIntfEn), s.intfEn[i]);
+    io.irqRestore(irq);
+    for (unsigned i = 0; i < 2u; ++i) {
+      if ((s.intfEn[i] & 1u) &&
+          !poll(slices::intfReg(i + 1u, kIntfStatus), slices::kIntfStatusOn, slices::kIntfStatusOn, 100u, 50000u,
+                "an INTF timing engine did not start after cold wake"))
+        return false;
     }
     return r.ok;
   }

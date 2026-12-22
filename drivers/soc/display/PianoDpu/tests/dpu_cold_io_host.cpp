@@ -531,6 +531,33 @@ void testWakeFailureDiagnostics()
     CHECK(!on.ok && on.snapshotMismatch && on.fallbackToLight && on.dpuDiffer == 1u);
     CHECK(!rt.mmcxDropped && rt.vddioOn);
   }
+  // Lock-busy wake retry: first attempt hits Sm8750MmBusy (lastMmcxBusy=true, step="DISP_RSC/MMCX vote on");
+  // clearing lastMmcxBusy/lastError before the retry ensures a clean wake (or non-busy error) is never
+  // misclassified from stale lastMmcxBusy.
+  {
+    MockBackend b;
+    b.seedDispRsc(kSm8635HdrCfg);
+    Runtime rt;
+    CHECK(init(rt, b, db.data(), uint32_t(db.size())));
+    AdapterIo io{b, rt};
+    seedDisplay(io);
+    cold::Snapshot snap;
+    const char *why = nullptr;
+    CHECK(cold::capture(io, io.cfg, cold::kMdssDepth, snap, &why));
+    CHECK(cold::powerOffWithRollback(io, io.cfg, snap).ok);
+    b.mmVotesOwner = 99u;   // simulate another client holding shared MM vote lock
+    rt.lastMmcxBusy = false;
+    rt.lastError = "";
+    const cold::Report busyWake = cold::powerOn(io, io.cfg, snap, cold::kMdssDepth);
+    CHECK(!busyWake.ok && strcmp(busyWake.step, "DISP_RSC/MMCX vote on") == 0);
+    CHECK(rt.lastMmcxBusy && !rt.vddioOn && rt.mmcxDropped);
+    // Lock released: clear stale flag before retry (matches DpuSlices.cpp::panelWake()).
+    b.mmVotesOwner = 0u;
+    rt.lastMmcxBusy = false;
+    rt.lastError = "";
+    const cold::Report retryWake = cold::powerOn(io, io.cfg, snap, cold::kMdssDepth);
+    CHECK(retryWake.ok && !rt.lastMmcxBusy && rt.vddioOn && !rt.mmcxDropped);
+  }
 }
 
 }  // namespace

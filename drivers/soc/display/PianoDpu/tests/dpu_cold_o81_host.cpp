@@ -54,6 +54,10 @@ struct MockIo {
   bool forceGdscUpTimeout = false;
   bool forceVbifHaltTimeout = false;
   bool forceRscDropFail = false;
+  bool forceIntfNoStart = false;
+  uint64_t lastCtlFlushWriteIdx = 0;
+  uint64_t intfEnWriteIdx[2] = {};
+  uint64_t writeSeq = 0;
   int forceDcsFailCmd = -1;
   bool mdpBranchOffBeforePark = false;
   bool sawDpuWriteAfterGdscFail = false;
@@ -93,6 +97,12 @@ struct MockIo {
     if (pa == kVbif + kVbifAxiHalt1) {
       if (forceVbifHaltTimeout) return 0u;
       return regs[kVbif + kVbifAxiHalt0] & 1u;
+    }
+    for (unsigned i = 1u; i <= 2u; ++i) {
+      if (pa == slices::intfReg(i, kIntfStatus)) {
+        if (forceIntfNoStart) return 0u;
+        return (regs[slices::intfReg(i, kIntfEn)] & 1u) ? slices::kIntfStatusOn : 0u;
+      }
     }
     if (cfg.gdscCfgOff && pa == kDispCc + cfg.gdscCfgOff) {
       const bool collapsed = (regs[kDispCc + kCcMdssGdsc] & kGdscCollapse) != 0u;
@@ -135,6 +145,11 @@ struct MockIo {
     if (corruptDpuOnWrite && pa == corruptDpuAddr) {
       regs[pa] = corruptDpuVal;
       return true;
+    }
+    ++writeSeq;
+    if (pa == slices::ctlReg(0u, kCtlFlush)) lastCtlFlushWriteIdx = writeSeq;
+    for (unsigned i = 0; i < 2u; ++i) {
+      if (pa == slices::intfReg(i + 1u, kIntfEn)) intfEnWriteIdx[i] = writeSeq;
     }
     for (unsigned l = 0; l < 2u; ++l) {
       if (pa == kDsi[l] + kDsiCheck01d4) {
@@ -209,6 +224,10 @@ struct MockIo {
         for (unsigned k = 0; k < 3u; ++k) regs[kDispCc + cfg.rcg[r] + 8u + 4u * k] = 0u;
       }
       for (unsigned k = 0; k < kDpu.n; ++k) regs[kMdss + kDpu.off[k]] = 0u;
+      regs[slices::intfReg(1u, kIntfEn)] = 0u;
+      regs[slices::intfReg(2u, kIntfEn)] = 0u;
+      regs[kMdp + kTopIntrEn] = 0u;
+      regs[kMdp + kTopIntr2En] = 0u;
     }
     return true;
   }
@@ -273,6 +292,10 @@ void seedSm8635State(MockIo &io, const ColdConfig &cfg)
   io.regs[kMdp + kCtlBase + kCtlIntfMaster] = slices::kDsiIntfMaster;
   io.regs[kMdp + kCtlBase + kCtlFetchActive] = 0x00030000u;
   io.regs[kMdp + kCtlBase + kCtlLayerBase] = 0x0100002du;
+  io.regs[slices::intfReg(1u, kIntfEn)] = 1u;
+  io.regs[slices::intfReg(2u, kIntfEn)] = 1u;
+  io.regs[kMdp + kTopIntrEn] = 0x14000000u;
+  io.regs[kMdp + kTopIntr2En] = 0x00000055u;
 }
 
 void testZeroSm8750ConstantsInSources()
@@ -532,6 +555,18 @@ void testFullColdOffOnAndSnapshotVerify()
   CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 8u] == 0x44u);
   CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 12u] == 0x55u);
   CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 16u] == 0x66u);
+  // Active DSI INTF1/2 engines must be restored strictly AFTER CTL_FLUSH.
+  CHECK(snap.intfEn[0] == 1u && snap.intfEn[1] == 1u);
+  CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u);
+  CHECK(io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+  CHECK(io.lastCtlFlushWriteIdx > 0u);
+  CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx);
+  CHECK(io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+  // interruptsOn() restores top interrupt enables captured before collapse.
+  CHECK(io.regs[kMdp + kTopIntrEn] == 0u && io.regs[kMdp + kTopIntr2En] == 0u);
+  interruptsOn(io, snap);
+  CHECK(io.regs[kMdp + kTopIntrEn] == 0x14000000u);
+  CHECK(io.regs[kMdp + kTopIntr2En] == 0x00000055u);
   CHECK(io.refused.empty());
 }
 
@@ -795,6 +830,21 @@ void testSnapshotMismatchAndRollback()
     CHECK(on.lastDcs == 0x91u);
     CHECK(!io.dcsLog.empty() && io.dcsLog.back() == 0x91u);
     CHECK(io.dcsLog.size() < kO81InitCommandCount120);
+  }
+
+  // 7. INTF timing engine failing to assert INTF_STATUS bit 0 after cold wake fails cleanly with fallbackToLight.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.forceIntfNoStart = true;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(on.fallbackToLight);
+    CHECK(strstr(on.failed, "INTF timing engine") != nullptr);
   }
 }
 
