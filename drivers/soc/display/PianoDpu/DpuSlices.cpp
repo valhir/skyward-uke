@@ -298,6 +298,7 @@ uint32_t gColdMisses = 0, gColdRefused = 0;
 char gColdFailReasonBuf[256] = {};
 char gColdMismatchBuf[512] = {};
 char gColdDsiProbeBuf[192] = {};
+char gColdDiagBuf[512] = {};
 bool gColdLastBusy = false;
 
 void setColdFailReason(const char *why)
@@ -439,6 +440,7 @@ void publish()
     gService->setProperty("piano-dpu-cold-fail-reason", gColdFailReasonBuf);
     gService->setProperty("piano-dpu-cold-mismatch", gColdMismatchBuf);
     gService->setProperty("piano-dpu-cold-dsi-probe", gColdDsiProbeBuf);
+    gService->setProperty("piano-dpu-cold-diag", gColdDiagBuf);
   }
   if ((gA.pcc || gA.nightShift) && gPccLastValid) {
     char s[96];
@@ -842,10 +844,13 @@ bool coldInitRuntime()
     return false;
   }
   gColdFailReasonBuf[0] = '\0';
-  note("panel: level 2 ready (ldob8=%#x %u mV, mmcx.lvl=%#x hlvl=%u, DISP_RSC=%#llx id=%08x cfg=%08x tcs=%u amc=%u)",
+  uint32_t noDeepStandby = 0;
+  readBootNumber("piano-dpu-cold-nods", &noDeepStandby, sizeof noDeepStandby);
+  gColdCfg.noDeepStandby = noDeepStandby == 1u;
+  note("panel: level 2 ready (ldob8=%#x %u mV, mmcx.lvl=%#x hlvl=%u, DISP_RSC=%#llx id=%08x cfg=%08x tcs=%u amc=%u nods=%u)",
        gColdRt.vddioAddr, coldio::kVddioMillivolts, gColdRt.mmcxArc.addr, gColdRt.savedMmcxHlvl,
        (unsigned long long)cold::kDispRsc, gColdRt.rscSnap.id, gColdRt.rscSnap.hdrConfig, gColdRt.rscSnap.numTcs,
-       gColdRt.rscSnap.amcCount);
+       gColdRt.rscSnap.amcCount, unsigned(gColdCfg.noDeepStandby));
   return true;
 }
 
@@ -869,8 +874,22 @@ bool panelSleep()
       publish();
       return false;
     }
+    // Stop INTF1 (master) then INTF2 cleanly BEFORE cold::capture() / powerOffWithRollback() so DSI reset
+    // never runs while timing engines are actively scanning pixels. Save pre-stop INTF_EN so wake restarts them.
+    uint32_t savedIntfEn[2] = {};
+    const char *stopWhy = nullptr;
+    if (!cold::stopIntfsBeforeCold(gColdIo, savedIntfEn, &stopWhy)) {
+      cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
+      flipPanelEnd(false);
+      gColdMismatchBuf[0] = '\0';
+      note("panel: cold INTF stop failed (%s); falling back to level 1", stopWhy ? stopWhy : "?");
+      coldFailFallback(stopWhy ? stopWhy : "cold INTF stop failed", true);
+      publish();
+      return false;
+    }
     const char *capWhy = nullptr;
     if (!cold::capture(gColdIo, gColdCfg, cold::kMdssDepth, *gColdSnap, &capWhy)) {
+      cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
       flipPanelEnd(false);
       gColdMismatchBuf[0] = '\0';
       note("panel: cold capture failed (%s); falling back to level 1", capWhy ? capWhy : "?");
@@ -878,6 +897,10 @@ bool panelSleep()
       publish();
       return false;
     }
+    // Preserve pre-stop INTF_EN so dpuOn() restarts both engines after CTL flush.
+    gColdSnap->intfEn[0] = savedIntfEn[0];
+    gColdSnap->intfEn[1] = savedIntfEn[1];
+    gColdDiagBuf[0] = '\0';
     gColdRt.lastMmcxBusy = false;
     gColdRt.lastError = "";
     const cold::Report off = cold::powerOffWithRollback(gColdIo, gColdCfg, *gColdSnap);
@@ -890,10 +913,14 @@ bool panelSleep()
       ++gColdSleeps;
       gColdFailReasonBuf[0] = '\0';
       gColdMismatchBuf[0] = '\0';
-      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, stores=%u, refused=%u, %llu us)",
-           off.reached, unsigned(off.rscVoteDropped), off.dcsSent, off.stores, off.refused, (unsigned long long)off.us);
+      note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
+           off.reached, unsigned(off.rscVoteDropped), off.dcsSent, unsigned(gColdCfg.noDeepStandby),
+           savedIntfEn[0], savedIntfEn[1], off.stores, off.refused, (unsigned long long)off.us);
       publish();
       return true;
+    }
+    if (!off.rollbackAttempted) {
+      cold::restartIntfsAfterAbort(gColdIo, savedIntfEn);
     }
     const char *why = (gColdRt.lastMmcxBusy && gColdRt.lastError && gColdRt.lastError[0])
                           ? gColdRt.lastError
@@ -940,27 +967,47 @@ bool panelWake()
   if (gColdActiveSleep && gColdSnap) {
     gColdRt.lastMmcxBusy = false;
     gColdRt.lastError = "";
-    const cold::Report on = cold::powerOn(gColdIo, gColdCfg, *gColdSnap, gColdSnap->depth);
+    cold::Report on = cold::powerOn(gColdIo, gColdCfg, *gColdSnap, gColdSnap->depth);
     cold::formatDsi01d4Probe(on, gColdDsiProbeBuf, sizeof gColdDsiProbeBuf);
     gColdActiveSleep = false;
     if (on.ok) {
       // Restore non-VSync top interrupt enables while gPanelPaused is still true (no race with gFlipper.intrEn).
       cold::interruptsOn(gColdIo, *gColdSnap);
+      // Anti-fake-green hardware liveness check: wait 20 ms and verify both INTF frame counters actually advance.
+      const bool liveOk = cold::verifyLiveness(gColdIo, *gColdSnap, on, 20u);
+      cold::formatDiagSummary(on, gColdDiagBuf, sizeof gColdDiagBuf);
+      if (liveOk) {
+        gAsleep = false;
+        gEnginesStopped = false;
+        gScanoutActive = true;
+        ++gColdWakes;
+        gColdFailReasonBuf[0] = '\0';
+        gColdMismatchBuf[0] = '\0';
+        gColdLastBusy = false;
+        flipPanelEnd(false);
+        note("panel: cold wake ok (dcs=%u, stores=%u, refused=%u, %llu us, 0x1d4=[%s], diag=[%s])", on.dcsSent, on.stores, on.refused,
+             (unsigned long long)on.us, gColdDsiProbeBuf, gColdDiagBuf);
+        reread("cold-wake");
+        if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake", true);
+        publish();
+        return true;
+      }
+      on.ok = false;
+      on.fallbackToLight = true;
+      on.failed = "cold wake FAILED (INTF frame counter stalled)";
+      const char *stallWhy = on.failed;
+      note("panel: %s (diag=[%s])", stallWhy, gColdDiagBuf);
+      gPanelBroken = true;
+      gColdLastBusy = false;
       gAsleep = false;
       gEnginesStopped = false;
-      gScanoutActive = true;
-      ++gColdWakes;
-      gColdFailReasonBuf[0] = '\0';
-      gColdMismatchBuf[0] = '\0';
-      gColdLastBusy = false;
-      flipPanelEnd(false);
-      note("panel: cold wake ok (dcs=%u, stores=%u, refused=%u, %llu us, 0x1d4=[%s])", on.dcsSent, on.stores, on.refused,
-           (unsigned long long)on.us, gColdDsiProbeBuf);
-      reread("cold-wake");
-      if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake", true);
+      gScanoutActive = false;
+      flipPanelEnd(true);
+      coldFailFallback(stallWhy, true);
       publish();
-      return true;
+      return false;
     }
+    cold::formatDiagSummary(on, gColdDiagBuf, sizeof gColdDiagBuf);
     const char *why = (on.failed && on.failed[0]) ? on.failed : gColdRt.lastError;
     const size_t mmLen = cold::formatMismatchSummary(on, gColdMismatchBuf, sizeof gColdMismatchBuf);
     if (gColdDsiProbeBuf[0] && mmLen + 10u < sizeof gColdMismatchBuf) {
@@ -969,10 +1016,10 @@ bool panelWake()
     }
     char failReason[sizeof gColdFailReasonBuf];
     cold::formatFailReason(on, why ? why : "cold wake failed", failReason, sizeof failReason);
-    note("panel: cold wake FAILED at %s (%s; dcs=%02x:%s, mismatch=%u diffs=%u count=%u [%s] pll=%u/%u dsi=%u/%u dpu=%u, stores=%u, refused=%u)",
+    note("panel: cold wake FAILED at %s (%s; dcs=%02x:%s, mismatch=%u diffs=%u count=%u [%s] pll=%u/%u phy=%u/%u dsi=%u/%u dpu=%u, stores=%u, refused=%u, diag=[%s])",
          on.step, failReason, on.lastDcs, on.dcsWhy, unsigned(on.snapshotMismatch), on.diffs, on.mismatchCount,
-         gColdMismatchBuf, on.pllDiffer[0], on.pllDiffer[1], on.dsiDiffer[0], on.dsiDiffer[1], on.dpuDiffer, on.stores,
-         on.refused);
+         gColdMismatchBuf, on.pllDiffer[0], on.pllDiffer[1], on.phyDiffer[0], on.phyDiffer[1], on.dsiDiffer[0], on.dsiDiffer[1], on.dpuDiffer, on.stores,
+         on.refused, gColdDiagBuf);
     const bool lockBusyOnly = gColdRt.lastMmcxBusy && !gColdRt.vddioOn && gColdRt.mmcxDropped &&
                               strcmp(on.step, "DISP_RSC/MMCX vote on") == 0;
     if (lockBusyOnly) {

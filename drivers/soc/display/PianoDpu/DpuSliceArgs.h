@@ -59,7 +59,7 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
   args.nightShift = nightShift == 1;
   if (args.nightShift && !args.pcc) args.pcc = 2;   // same gamma contract as NativeGopDisplay
-  const unsigned panelArg = argNumber("piano-dpu-panel", 2, 0, UINT32_MAX);
+  const unsigned panelArg = argNumber("piano-dpu-panel", 1, 0, UINT32_MAX);
   args.panel = panelArg == 2u ? 2u : (panelArg != 0u ? 1u : 0u);
   args.panelTrace = panelArg == 1u;
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 0, 0, UINT32_MAX) == 1;

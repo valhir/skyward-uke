@@ -286,9 +286,11 @@ constexpr bool rebuiltAsRead(uint32_t off)
 // PHY v5.2 common & lane words (bases 0x0ae95000 / 0x0ae97000, pll_base 0x0ae95500 / 0x0ae97500).
 constexpr uint32_t kPhyClkCfg0 = 0x010u, kPhyClkCfg1 = 0x014u, kPhyRbuf = 0x01cu, kPhyCtrl3 = 0x030u, kPhyPllCntrl = 0x03cu,
                    kPhyLaneCtrl0 = 0x0a0u, kPhyDigReset = 0x128u, kPhyStatus = 0x140u, kPhyRefgen = 0x1acu;
-constexpr uint32_t kPhyClkEn = 1u << 5, kPhyPllBias = 1u << 5, kPhyLanesOn = 0x1fu;
+constexpr uint32_t kPhyClkEn = 1u << 5, kPhyDsiClkSel = 3u, kPhyPixDiv = 0xf0u, kPhyPllBias = 1u << 5, kPhyLanesOn = 0x1fu;
 constexpr uint32_t kLaneLprx = 0x14u;
-constexpr uint32_t kPllSystemMuxes = 0x028u, kPllStatusOne = 0x1b0u, kPllBiasOn = 0xc0u;
+constexpr uint32_t kPllSystemMuxes = 0x028u, kPllOutdivRate = 0x154u, kPllStatusOne = 0x1b0u, kPllPerfOptimize = 0x260u,
+                   kPllBiasOn = 0xc0u;
+constexpr uint32_t kDsiLaneStopData = 0x0fu, kDsiLaneStopAll = 0x1fu;   // DSI_LANE_STATUS (0x0a8): DLN0..3 + CLKLN stop state
 
 constexpr uint32_t kPhyEarlyWords[] = {0x114u, 0x034u, 0x038u, 0x018u, 0x020u, 0x110u, 0x030u, 0x10cu,
                                        0x0ecu, 0x0f0u, 0x104u, 0x108u, 0x0f4u, 0x0f8u, 0x0fcu, 0x100u};
@@ -412,6 +414,7 @@ struct ColdConfig {
   // Optional parent-map callback: returns 0/1 (DISPCC PLL index), kCcXo (2), or kCcOutside (3).
   unsigned (*parentPll)(bool mdp, uint32_t cfg) = nullptr;
   OnCommands onCommands = o81OnCommands120();
+  bool noDeepStandby = false;            // piano-dpu-cold-nods=1: skip DCS 0x4f deep standby in panelOff()
 };
 
 enum : unsigned { kCcXo = 2u, kCcOutside = 3u };
@@ -652,8 +655,32 @@ inline const char *mismatchDomainName(uint8_t block, uint8_t index)
 {
   if (block == 0u) return index ? "dsi1" : "dsi0";
   if (block == 1u) return "pll";
+  if (block == 3u) return index ? "phy1" : "phy0";
+  if (block == 4u) return index ? "dsipll1" : "dsipll0";
   return "dpu";
 }
+
+struct DiagSnapshot {
+  bool phyCaptured = false;
+  uint32_t phySnapClkCfg0[2] = {}, phyGotClkCfg0[2] = {};
+  uint32_t phySnapClkCfg1[2] = {}, phyGotClkCfg1[2] = {};
+  uint32_t phySnapCtrl0[2] = {}, phyGotCtrl0[2] = {};
+  uint32_t phySnapCtrl3[2] = {}, phyGotCtrl3[2] = {};
+  uint32_t phySnapRbuf[2] = {}, phyGotRbuf[2] = {};
+  uint32_t pllSnapOutdiv[2] = {}, pllGotOutdiv[2] = {};
+  uint32_t pllSnapPerfOpt[2] = {}, pllGotPerfOpt[2] = {};
+  uint32_t pllSnapStatusOne[2] = {}, pllGotStatusOne[2] = {};
+  uint32_t pinCfg[3] = {}, pinIo[3] = {};
+  uint32_t lanePreReset[2] = {};
+  bool lp11Checked = false, lp11Ok = false;
+  uint32_t savedIntfEn[2] = {};
+  bool livenessChecked = false;
+  uint32_t intfFrame0[2] = {}, intfFrame1[2] = {}, intfDf[2] = {};
+  uint32_t intfLine[2] = {}, intfStatus[2] = {}, intfEn[2] = {};
+  uint32_t dsiStatus0[2] = {}, dsiLaneStatus[2] = {}, dsiAckErr[2] = {};
+  bool dcs0aAttempted = false, dcs0aOk = false;
+  uint32_t dcs0aVal = 0;
+};
 
 struct Dsi01d4Probe {
   uint32_t snap = 0;
@@ -677,15 +704,16 @@ struct Report {
   uint8_t lastDcs = 0;
   uint64_t us = 0;
   bool rscVoteDropped = false;
-  bool dsiChecked = false, pllChecked = false, dpuChecked = false;
+  bool dsiChecked = false, pllChecked = false, dpuChecked = false, phyChecked = false;
   bool snapshotMismatch = false;
   bool rollbackAttempted = false, rollbackOk = false, fallbackToLight = false;
   uint32_t tpgFound[2] = {};
   unsigned resetDiffer[2] = {}, resets = 0;
   Diff reset[12] = {};
-  unsigned dsiDiffer[2] = {}, pllDiffer[2] = {}, dpuDiffer = 0, diffs = 0;
+  unsigned dsiDiffer[2] = {}, pllDiffer[2] = {}, phyDiffer[2] = {}, dpuDiffer = 0, diffs = 0;
   Diff diff[16] = {};
   Dsi01d4Probe dsi01d4[2] = {};
+  DiagSnapshot diag{};
   const char *mismatchDomain = "";
   uint32_t mismatchAddr = 0;
   uint32_t mismatchWant = 0;
@@ -788,6 +816,39 @@ inline size_t formatDsi01d4Probe(const Report &r, char *out, size_t cap)
   return size_t(n) < cap ? size_t(n) : cap - 1u;
 }
 
+inline size_t formatDiagSummary(const Report &r, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  out[0] = '\0';
+  const DiagSnapshot &d = r.diag;
+  const int n = snprintf(
+      out, cap,
+      "i1(df=%u,f=%u->%u,l=%u,st=%x,en=%x) i2(df=%u,f=%u->%u,l=%u,st=%x,en=%x) "
+      "d0(st=%x,ln=%x,ack=%x,lp=%x) d1(st=%x,ln=%x,ack=%x,lp=%x) lp11=%u "
+      "p0(c0=%x/%x,c1=%x/%x,k0=%x/%x,k3=%x/%x,rb=%x/%x,od=%x/%x,po=%x/%x,s1=%x/%x) "
+      "p1(c0=%x/%x,c1=%x/%x,k0=%x/%x,k3=%x/%x,rb=%x/%x,od=%x/%x,po=%x/%x,s1=%x/%x) "
+      "gpio(2=%x/%x,74=%x/%x,75=%x/%x) d0a=%s",
+      d.intfDf[0], d.intfFrame0[0], d.intfFrame1[0], d.intfLine[0], d.intfStatus[0], d.intfEn[0],
+      d.intfDf[1], d.intfFrame0[1], d.intfFrame1[1], d.intfLine[1], d.intfStatus[1], d.intfEn[1],
+      d.dsiStatus0[0], d.dsiLaneStatus[0], d.dsiAckErr[0], d.lanePreReset[0],
+      d.dsiStatus0[1], d.dsiLaneStatus[1], d.dsiAckErr[1], d.lanePreReset[1], unsigned(d.lp11Ok),
+      d.phySnapClkCfg0[0], d.phyGotClkCfg0[0], d.phySnapClkCfg1[0], d.phyGotClkCfg1[0],
+      d.phySnapCtrl0[0], d.phyGotCtrl0[0], d.phySnapCtrl3[0], d.phyGotCtrl3[0],
+      d.phySnapRbuf[0], d.phyGotRbuf[0], d.pllSnapOutdiv[0], d.pllGotOutdiv[0],
+      d.pllSnapPerfOpt[0], d.pllGotPerfOpt[0], d.pllSnapStatusOne[0], d.pllGotStatusOne[0],
+      d.phySnapClkCfg0[1], d.phyGotClkCfg0[1], d.phySnapClkCfg1[1], d.phyGotClkCfg1[1],
+      d.phySnapCtrl0[1], d.phyGotCtrl0[1], d.phySnapCtrl3[1], d.phyGotCtrl3[1],
+      d.phySnapRbuf[1], d.phyGotRbuf[1], d.pllSnapOutdiv[1], d.pllGotOutdiv[1],
+      d.pllSnapPerfOpt[1], d.pllGotPerfOpt[1], d.pllSnapStatusOne[1], d.pllGotStatusOne[1],
+      d.pinCfg[0], d.pinIo[0], d.pinCfg[1], d.pinIo[1], d.pinCfg[2], d.pinIo[2],
+      d.dcs0aAttempted ? (d.dcs0aOk ? "ok" : "err") : "skip");
+  if (n <= 0) {
+    out[0] = '\0';
+    return 0u;
+  }
+  return size_t(n) < cap ? size_t(n) : cap - 1u;
+}
+
 // Compare active DPU 10.0.1 words (excluding volatile INTF counters / status) against the pre-sleep snapshot.
 inline bool isVolatileDpuOffset(uint32_t mdssOff)
 {
@@ -822,6 +883,129 @@ bool verifyDpuSnapshot(Io &io, const Snapshot &s, Report &r)
   }
   r.dpuDiffer = mismatches;
   return mismatches == 0u;
+}
+
+template <class Io>
+bool verifyPhyPllSnapshot(Io &io, const Snapshot &s, Report &r)
+{
+  r.phyChecked = true;
+  DiagSnapshot &d = r.diag;
+  d.phyCaptured = true;
+  bool ok = true;
+  for (unsigned l = 0; l < 2u; ++l) {
+    const PhyRegs &ph = s.phy[l];
+    auto checkPhy = [&](uint32_t off, uint32_t &snapOut, uint32_t &gotOut) {
+      const uint32_t want = phyWord(ph, off);
+      const uint32_t now = io.rd(kDsiPhy[l] + off);
+      snapOut = want;
+      gotOut = now;
+      if (now != want) {
+        ++r.phyDiffer[l];
+        recordDiffAt(r, 3u, uint8_t(l), off, off, want, now);
+        ok = false;
+      }
+    };
+    auto checkPll = [&](uint32_t off, uint32_t &snapOut, uint32_t &gotOut, uint32_t mask, bool checkAlways) {
+      const uint32_t want = pllWord(ph, off);
+      const uint32_t now = io.rd(kDsiPll[l] + off);
+      snapOut = want;
+      gotOut = now;
+      if (checkAlways && (now & mask) != (want & mask)) {
+        ++r.phyDiffer[l];
+        recordDiffAt(r, 4u, uint8_t(l), off, off, want & mask, now & mask);
+        ok = false;
+      }
+    };
+    checkPhy(kPhyClkCfg0, d.phySnapClkCfg0[l], d.phyGotClkCfg0[l]);
+    checkPhy(kPhyClkCfg1, d.phySnapClkCfg1[l], d.phyGotClkCfg1[l]);
+    checkPhy(kPhyCtrl0, d.phySnapCtrl0[l], d.phyGotCtrl0[l]);
+    checkPhy(kPhyCtrl3, d.phySnapCtrl3[l], d.phyGotCtrl3[l]);
+    checkPhy(kPhyRbuf, d.phySnapRbuf[l], d.phyGotRbuf[l]);
+    checkPll(kPllOutdivRate, d.pllSnapOutdiv[l], d.pllGotOutdiv[l], 0xffffffffu, true);
+    checkPll(kPllPerfOptimize, d.pllSnapPerfOpt[l], d.pllGotPerfOpt[l], 0xffffffffu, true);
+    // COMMON_STATUS_ONE is RO status: bit 0 is PLL lock. Check bit 0 on master (always locked) and on slave only if
+    // captured locked so unstarted slave PLL RO noise never triggers a false mismatch.
+    checkPll(kPllStatusOne, d.pllSnapStatusOne[l], d.pllGotStatusOne[l], 1u, l == 0u || (pllWord(ph, kPllStatusOne) & 1u) != 0u);
+  }
+  return ok;
+}
+
+template <class Io>
+bool stopIntfsBeforeCold(Io &io, uint32_t savedIntfEn[2], const char **why)
+{
+  for (unsigned i = 0; i < 2u; ++i) savedIntfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
+  // Stop INTF1 (master) first, then INTF2 (slave), waiting for each INTF_STATUS bit to clear.
+  for (unsigned i = 0; i < 2u; ++i) {
+    if (savedIntfEn[i] & 1u) {
+      if (!io.wr(slices::intfReg(i + 1u, kIntfEn), 0u)) {
+        if (why) *why = i ? "refused to disable INTF2 before cold sleep" : "refused to disable INTF1 before cold sleep";
+        return false;
+      }
+    }
+    uint32_t elapsed = 0u;
+    while (io.rd(slices::intfReg(i + 1u, kIntfStatus)) & slices::kIntfStatusOn) {
+      if (elapsed >= panel::kEngineStopUs) {
+        if (why) *why = i ? "INTF2 did not stop before cold sleep" : "INTF1 did not stop before cold sleep";
+        return false;
+      }
+      io.delayUs(100u);
+      elapsed += 100u;
+    }
+  }
+  io.delayUs(100u);
+  for (unsigned i = 0; i < 2u; ++i) {
+    if ((io.rd(slices::intfReg(i + 1u, kIntfStatus)) & slices::kIntfStatusOn) ||
+        (io.rd(slices::intfReg(i + 1u, kIntfEn)) & 1u)) {
+      if (why) *why = i ? "INTF2 did not quiesce before cold sleep" : "INTF1 did not quiesce before cold sleep";
+      return false;
+    }
+  }
+  return true;
+}
+
+template <class Io>
+void restartIntfsAfterAbort(Io &io, const uint32_t savedIntfEn[2])
+{
+  const uintptr_t irq = io.irqOff();
+  for (unsigned i = 0; i < 2u; ++i)
+    if (savedIntfEn[i] & 1u) (void)io.wr(slices::intfReg(i + 1u, kIntfEn), savedIntfEn[i]);
+  io.irqRestore(irq);
+}
+
+template <class Io>
+bool verifyLiveness(Io &io, const Snapshot &s, Report &r, uint32_t waitMs = 20u)
+{
+  DiagSnapshot &d = r.diag;
+  d.livenessChecked = true;
+  d.savedIntfEn[0] = s.intfEn[0];
+  d.savedIntfEn[1] = s.intfEn[1];
+  for (unsigned i = 0; i < 2u; ++i) d.intfFrame0[i] = io.rd(slices::intfReg(i + 1u, kIntfFrameCount));
+  if (waitMs) io.sleepMs(waitMs);
+  for (unsigned i = 0; i < 2u; ++i) {
+    d.intfFrame1[i] = io.rd(slices::intfReg(i + 1u, kIntfFrameCount));
+    d.intfDf[i] = d.intfFrame1[i] - d.intfFrame0[i];
+    d.intfLine[i] = io.rd(slices::intfReg(i + 1u, kIntfLineCount));
+    d.intfStatus[i] = io.rd(slices::intfReg(i + 1u, kIntfStatus));
+    d.intfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
+  }
+  for (unsigned l = 0; l < 2u; ++l) {
+    d.dsiStatus0[l] = io.rd(kDsi[l] + kDsiStatus0);
+    d.dsiLaneStatus[l] = io.rd(kDsi[l] + kDsiLaneStatus);
+    d.dsiAckErr[l] = io.rd(kDsi[l] + slices::kDsiAckErr);
+    if (!d.phyCaptured) {
+      d.phySnapClkCfg0[l] = phyWord(s.phy[l], kPhyClkCfg0);
+      d.phyGotClkCfg0[l] = io.rd(kDsiPhy[l] + kPhyClkCfg0);
+      d.phySnapClkCfg1[l] = phyWord(s.phy[l], kPhyClkCfg1);
+      d.phyGotClkCfg1[l] = io.rd(kDsiPhy[l] + kPhyClkCfg1);
+      d.pllSnapOutdiv[l] = pllWord(s.phy[l], kPllOutdivRate);
+      d.pllGotOutdiv[l] = io.rd(kDsiPll[l] + kPllOutdivRate);
+      d.pllSnapPerfOpt[l] = pllWord(s.phy[l], kPllPerfOptimize);
+      d.pllGotPerfOpt[l] = io.rd(kDsiPll[l] + kPllPerfOptimize);
+      d.pllSnapStatusOne[l] = pllWord(s.phy[l], kPllStatusOne);
+      d.pllGotStatusOne[l] = io.rd(kDsiPll[l] + kPllStatusOne);
+    }
+  }
+  return d.intfDf[0] > 0u && d.intfDf[1] > 0u;
 }
 
 template <class Io>
@@ -926,11 +1110,9 @@ struct Run {
   {
     for (unsigned l = 0; l < 2u; ++l) wr(kDsi[l] + kDsiCtrl, s.dsiWord(l, kDsiCtrl));
   }
-  bool dcs(const uint8_t *bytes, unsigned n)
+  bool dcsPacket(const panel::Packet &p, uint8_t cmd)
   {
-    panel::Packet p;
-    if (!panel::dcsWrite(bytes, n, &p)) return fail("a command is not a valid DCS write");
-    const panel::Sent sent = panel::sendPacket(io, p, bytes[0], panel::Options(), true);
+    const panel::Sent sent = panel::sendPacket(io, p, cmd, panel::Options(), true);
     r.stores += sent.stores;
     r.refused += sent.refused;
     if (sent.ok) {
@@ -938,7 +1120,7 @@ struct Run {
       return true;
     }
     ++r.dcsFailed;
-    r.lastDcs = bytes[0];
+    r.lastDcs = cmd;
     r.dcsWhy = sent.why;
     if (sent.triggerAttempted && (!sent.done[0] || !sent.done[1])) {
       resetHosts();
@@ -947,7 +1129,20 @@ struct Run {
     }
     return false;
   }
+  bool dcs(const uint8_t *bytes, unsigned n)
+  {
+    panel::Packet p;
+    if (!panel::dcsWrite(bytes, n, &p)) return fail("a command is not a valid DCS write");
+    return dcsPacket(p, bytes[0]);
+  }
+  bool dcsLong(const uint8_t *bytes, unsigned n)
+  {
+    panel::Packet p;
+    if (!panel::dcsWriteLong(bytes, n, &p)) return fail("a command is not a valid DCS long write");
+    return dcsPacket(p, bytes[0]);
+  }
   bool dcs1(uint8_t cmd) { return dcs(&cmd, 1u); }
+  bool dcs1Long(uint8_t cmd) { return dcsLong(&cmd, 1u); }
   void pin(unsigned gpio, bool high) { wr(pinIo(gpio), high ? kPinOut : 0u); }
 
   // --------------------------------------------------------------------------------------------------------- CSOT O81
@@ -964,9 +1159,11 @@ struct Run {
     if (!dcs1(panel::kDcsSleepIn)) return fail("sleep-in (0x10) was not sent");
     ms(kO81SleepInMs);
     if (!deepStandbyAndRails) return r.ok;
-    at("deep-standby");
-    if (!dcs1(kDcsDeepStandby)) return fail("deep-standby (0x4f) was not sent");
-    ms(kO81DeepStandbyMs);
+    if (!cfg.noDeepStandby) {
+      at("deep-standby");
+      if (!dcs1(kDcsDeepStandby)) return fail("deep-standby (0x4f) was not sent");
+      ms(kO81DeepStandbyMs);
+    }
     at("O81 panel power off");
     r.reached = kPanel;
     pin(kO81ResetGpio, false);
@@ -982,28 +1179,52 @@ struct Run {
   bool panelOn()
   {
     at("O81 panel power on");
+    for (unsigned i = 0; i < 3u; ++i) {
+      const uint32_t c = io.rd(pinCfg(kO81Pins[i]));
+      r.diag.pinCfg[i] = c;
+      r.diag.pinIo[i] = io.rd(pinIo(kO81Pins[i]));
+      if ((c & (kPinFunc | kPinOe)) != kPinOe)
+        return fail("an O81 panel pin (reset GPIO 2, VSP 74, or VSN 75) lost GPIO output enable");
+    }
     if (!io.vddio(true)) return fail("O81 vddio vote (on) did not complete");
     ms(kO81VddioPostOnMs);
     pin(kO81VspGpio, true);
     ms(kO81VspPostOnMs);
     pin(kO81VsnGpio, true);
     ms(kO81VsnPostOnMs);
+    // CSOT O81 requires qcom,mdss-dsi-lp11-init: enter command mode and confirm DSI0/DSI1 lanes are in LP11
+    // BEFORE releasing GPIO 2 reset.
+    commandMode();
+    at("O81 LP11 wait");
+    r.diag.lp11Checked = true;
+    r.diag.lp11Ok = true;
+    for (unsigned l = 0; l < 2u; ++l) {
+      const bool ok = poll(kDsi[l] + kDsiLaneStatus, kDsiLaneStopData, kDsiLaneStopData, 100u, 10000u,
+                           "DSI lanes did not enter LP11 before panel reset");
+      r.diag.lanePreReset[l] = io.rd(kDsi[l] + kDsiLaneStatus);
+      if (!ok) {
+        r.diag.lp11Ok = false;
+        return false;
+      }
+    }
+    at("O81 panel reset");
     for (const ResetStep &st : kO81ResetSeq) {
       pin(kO81ResetGpio, st.high);
       ms(st.ms);
     }
+    for (unsigned i = 0; i < 3u; ++i) r.diag.pinIo[i] = io.rd(pinIo(kO81Pins[i]));
     if (!r.ok) return false;
-    commandMode();
     at("O81 on-commands");
     if (!cfg.onCommands.data || !cfg.onCommands.count) return fail("O81 on-command sequence missing");
+    // Live FDT encodes all 108 O81 on-commands (106 body + 0x11 + 0x29) as dtype=0x39 (DCS Long Write).
     const uint8_t *b = cfg.onCommands.data;
     for (unsigned c = 0; c < cfg.onCommands.count; ++c, b += 1u + b[0])
-      if (!dcs(b + 1u, b[0])) return fail("an O81 on-command was not sent");
+      if (!dcsLong(b + 1u, b[0])) return fail("an O81 on-command was not sent");
     at("sleep-out");
-    if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out (0x11) was not sent");
+    if (!dcs1Long(panel::kDcsSleepOut)) return fail("sleep-out (0x11) was not sent");
     ms(kO81SleepOutMs);
     at("display-on");
-    if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on (0x29) was not sent");
+    if (!dcs1Long(panel::kDcsDisplayOn)) return fail("display-on (0x29) was not sent");
     ms(kO81DisplayOnMs);
     videoMode();
     return r.ok;
@@ -1160,10 +1381,24 @@ struct Run {
     for (unsigned l = 0; l < 2u; ++l)
       if (!phyOn(l)) return false;
     at("DSI PLL on");
+    // Dual-DSI bonded clocking (qcom,dsi-select-clocks = "pll_byte_clk0", "pll_dsi_clk0"): program master PLL0,
+    // program DSI1 slave OUTDIV_RATE, CLK_CFG0 pixel divider, CLK_CFG1 DSICLK_SEL (preserving a non-zero live slave
+    // snapshot select if SM8635 differs from master), and PERF_OPTIMIZE before starting PLL0.
+    const PhyRegs &master = s.phy[0];
+    const PhyRegs &slave = s.phy[1];
+    const uint32_t masterDsiClkSel = phyWord(master, kPhyClkCfg1) & kPhyDsiClkSel;
+    const uint32_t slaveSnapDsiClkSel = phyWord(slave, kPhyClkCfg1) & kPhyDsiClkSel;
+    const uint32_t dsiClkSel = slaveSnapDsiClkSel ? slaveSnapDsiClkSel : masterDsiClkSel;
+    const uint32_t slaveClkCfg0 =
+        (phyWord(slave, kPhyClkCfg0) & ~(kPhyPixDiv | 1u)) | (phyWord(master, kPhyClkCfg0) & kPhyPixDiv) | 1u;
     for (unsigned l = 0; l < 2u; ++l) wr(kDsiPll[l] + kPllSystemMuxes, kPllBiasOn);
     io.delayUs(1u);
-    for (uint32_t w : kPllOrder) wr(kDsiPll[0] + w, pllWord(s.phy[0], w));
-    for (unsigned l = 0; l < 2u; ++l) wr(kDsiPhy[l] + kPhyClkCfg0, phyWord(s.phy[l], kPhyClkCfg0));
+    for (uint32_t w : kPllOrder) wr(kDsiPll[0] + w, pllWord(master, w));
+    wr(kDsiPhy[0] + kPhyClkCfg0, phyWord(master, kPhyClkCfg0));
+    wr(kDsiPll[1] + kPllOutdivRate, pllWord(master, kPllOutdivRate));
+    wr(kDsiPhy[1] + kPhyClkCfg0, slaveClkCfg0);
+    wr(kDsiPhy[1] + kPhyClkCfg1, (io.rd(kDsiPhy[1] + kPhyClkCfg1) & ~kPhyDsiClkSel) | dsiClkSel);
+    wr(kDsiPll[1] + kPllPerfOptimize, pllWord(master, kPllPerfOptimize));
     wr(kDsiPhy[0] + kPhyPllCntrl, 1u);
     if (!poll(kDsiPll[0] + kPllStatusOne, 1u, 1u, 100u, 5000u, "the DSI PLL did not lock")) {
       wr(kDsiPhy[0] + kPhyPllCntrl, 0u);
@@ -1175,7 +1410,8 @@ struct Run {
     }
     for (unsigned l = 0; l < 2u; ++l) {
       wr(kDsiPhy[l] + kPhyCtrl3, phyWord(s.phy[l], kPhyCtrl3));
-      wr(kDsiPhy[l] + kPhyClkCfg1, phyWord(s.phy[l], kPhyClkCfg1));
+      const uint32_t cfg1 = phyWord(s.phy[l], kPhyClkCfg1);
+      wr(kDsiPhy[l] + kPhyClkCfg1, l ? ((cfg1 & ~kPhyDsiClkSel) | dsiClkSel) : cfg1);
     }
     for (unsigned l = 0; l < 2u; ++l) wr(kDsiPhy[l] + kPhyRbuf, 1u);
     at("link clocks on");
@@ -1409,8 +1645,9 @@ Report powerOn(Io &io, const ColdConfig &cfg, const Snapshot &s, unsigned depth)
       if (run.panelOn() && depth >= kMdssDepth) {
         if (run.dpuOn()) {
           const bool pllOk = verifyPllSnapshot(io, cfg, s, r);
+          const bool phyOk = verifyPhyPllSnapshot(io, s, r);
           const bool dpuOk = verifyDpuSnapshot(io, s, r);
-          if (!pllOk || !dpuOk || r.dsiDiffer[0] || r.dsiDiffer[1]) {
+          if (!pllOk || !phyOk || !dpuOk || r.dsiDiffer[0] || r.dsiDiffer[1]) {
             r.fallbackToLight = true;
             run.fail("post-wake snapshot mismatch");
           }
