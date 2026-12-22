@@ -139,3 +139,26 @@ Numbers for Waves A–E come directly from the recorded live JSON reports (`docs
 - **Clean Reboot + `2×45 s` `s2idle` PASS (`w25-daily.plist`, no `panel-test=1`):** `boottime=1797922921`, `16384 B` pages, `12,067,356,672 B` RAM, `pipe=1`, `piano-dpu-panel="awake"` (`level=2`, `cold-failures=0`, `2697/2697` `ubwc` swaps flipped), `WindowServer` PID `167` intact (**`9/9` across `winZ22`–`winZ25`**, `24→24` `.ips`, `0` new), GPU `sus=2 res=2 fail=0 cold=2 cxcol=2 ms=67 pst=0`, `90002 ms`, `rail-pc=28 l3-off=32` (`pd_resumes=60, err=0`), `LLCC 1270/1269`, `flush 2 (s:19 w:13 err=0)`, `pdc v0x30200 (spmi:1, rtc:8)`, `aosd/cxsd/ddr=0/0/0 [@0x48/0x68/0x88]`, `soc 53.2→39.6 °C`, `battery 33.5→31.4 °C`, `load_mW=2616` (`ac=1`, `park`), `MuyuTouch peeks=0`.
 - **Unplugged `ac=0` soak helper:** `sh ~/s2idle-soak.sh --delay-sec 15 --duration-sec 60 --out ~/ac0-s2idle.log`.
 - **Full record:** `docs/perf-history/2026-12-22-winZ25-panel2-venc-live.json`.
+
+## 7. `winZ26-16k` (`v-z26`) Final Addendum
+
+- **Merged Tracks (all independent `Gemini Helium (High)` `SIGN-OFF: APPROVED`):**
+  - **J1** (`c514b53`, `9b089d8`, review `8290c06f`): fixed `NativeGopDisplay` `fDpuPanel` (`dpuPanelEnabled` for `1||2`), `classifySleepReply`, and persisted exact `domain/addr/want/got/count` into `piano-dpu-cold-mismatch` & `piano-dpu-cold-fail-reason`.
+  - **J2** (`f3111b9`, `910ba7e`, review `5bda1041`): set SM8635 default `kEncDefaultPipe=1`, raised 4K100/120 prefetch depth `4→6`, exported live VTPV telemetry (`opp-mhz`, `zc-hits`, `zc-misses`, `avg-ack-us/ms`, `prefetch-depth`), added `--decode-ceiling`.
+  - **J1b** (`676622e`, `e90cd5f`+`22a1e7b`, review `33b85466`): added `0x1d4` stage probe, fixed wake `lockBusyOnly` retry + stale `lastMmcxBusy` clear, restored `INTF1/2` `kIntfEn` after `CTL_FLUSH` + `kIntfStatus` poll + `cold::interruptsOn()` before `flipPanelEnd(false)`.
+  - **J2b** (`59ec2b5`, `0c4db98`+`7dc1c4d`, review `ad95e4ec`): added `kCVPixelBufferExtendedPixelsBottomKey=16` for exact `Dpba` ZC match, release/acquire `VideoPower` OPP ordering + live telemetry publish, `--ceiling-inflight 6` pacing + post-Invalidate drain, SW GOP default, atomic ZC counters, single-load `avg-ack` snapshot.
+  - **J1c** (`de0abe8`, `cf9684b`, review `9fbcef05`): excluded read-only `DSI_RDBK_DATA_CTRL` (`0x1d4`, `CLR` bit 0 + RO `COUNT` bits 16–23) from `rebuiltAsRead()` backed by `winZ26b` silicon proof `d0(s=e0000 pre=0 pw=0 ...) d1(s=0 ...)`.
+- **Artifacts:** `BOOT-winZ26c-16k.BIN` (`c6329be3c5963cc992bc6389746d95265b63da7c6bc905b16e57268961f0ed08`, delta `47,822 B` / 25 blocks), `BOOT.PREV.BIN` = `winZ26b-16k` (`88f3338c...`), `config.plist` (`afe8baa1...`, `panel=2`, **no `piano-video-enc-pipe=1` override**), `video-vt-bench-z26b-16k` (`b073a5c3...`, `pageSizeLog2=14`), `pr-check --preflash` **15/15 PASS (5.16 s)**. `boot_a` untouched.
+- **Default `pipe=0→1` Out-of-Box Video 6-Mode + VP9/AV1 (`winZ26`, `0` drops/errors/quarantine, `zc=75/0`, `avg_ack_us=383`):**
+  - HEVC `720p/1080p/4K`: enc **`93.62 / 67.82 / 25.80 fps`**, dec **`300.42 / 195.98 / 72.94 fps`**.
+  - H.264 `720p/1080p/4K`: enc **`103.02 / 59.48 / 13.24 fps`**, dec **`93.08 / 73.74 / 25.34 fps`** (`hw=yes`).
+  - VP9 & AV1 HW decode: both `yes(sess=OK,st=0,hw=yes)`.
+- **4K120 HEVC HW Decode Ceiling (`winZ26b`, 300 frames / steady 270, `inflight=6`, `prefetch=6`, `opp=533 MHz`, `dropped=0/errors=0/refused=0`):**
+  - **8-bit (`420v`):** **`166.69 fps`** (`p50=6.01 ms`, `p95=6.25 ms`, `max=7.14 ms` — **all frames `< 8.33 ms`, sustained 4K120!**), `zc=300/0` (100% zero-copy), `avg_ack=778 µs`.
+  - **10-bit Main10 (`x420`):** **`61.56 fps`** (`p50=16.24 ms`, `p95=16.47 ms`, `max=16.68 ms` — **sustained 4K60 HDR10!**), `zc=300/0` (cumulative **`600/0`** zero-copy), `avg_ack=943 µs`.
+- **`piano-dpu-panel=2` + `2×45 s` `s2idle` BREAKTHROUGH (`winZ26c-16k`):**
+  - **`cold-sleeps=3, cold-wakes=3, cold-failures=0, cold-mismatch="", panel="awake", panel-level=2`!**
+  - Cold off `depth=3, rscDropped=1, dcs=3, stores=170, refused=0, 153.37 ms`; cold wake `dcs=108, stores=5011, refused=0, 216.43–221.25 ms`; PCC re-applied `5.95–6.70 ms` (`0` refused); `dpu_ubwc` zero-copy flips resumed `2124 → 2153 → 2247 → 2698` (`0` copied).
+  - Display-off `panel=2` `park` load dropped to **`1,523 mW`** (`soc=39.2 °C`, `battery=32.8 °C`, `ac=1`, **`-596 mW`** vs prior `2,119 mW` record).
+  - `WindowServer` PID `167` (**`11/11` across `winZ22`–`winZ26c`**, `24→24` `.ips`, `0` new), GPU `sus=2 res=2 fail=0 cold=2 cxcol=2 ms=89 pst=0`, `90002 ms`, `rail-pc=28 l3-off=32` (`pd_resumes=60, err=0`), `LLCC 1679/1678`, `flush 2 (s:20 w:14 err=0)`, `pdc v0x30200 (spmi:1, rtc:8)`, `adsp 6361/313.061s*`, `aosd/cxsd/ddr=0/0/0 [@0x48/0x68/0x88]` (`ac=1`), `battery 32.8→31.7 °C`, `MuyuTouch peeks=0`.
+- **Full record:** `docs/perf-history/2026-12-22-winZ26-panel2-4k120-live.json`.
