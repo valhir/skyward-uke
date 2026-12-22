@@ -53,6 +53,11 @@ struct UfsPowerStatus {
   uint64_t drainUs = 0, syncUs = 0, enterUs = 0, exitUs = 0, held = 0;
   uint32_t clocksGated = 0;
   uint32_t hceSaved = 0, utrlbaSaved = 0, utrlbauSaved = 0, utrlrsrSaved = 0;
+  bool gdscCollapsed = false;        // last suspend collapsed dual GDSCs / TCSR clkref (CX collapse vulnerable)
+  bool hcRetainedLast = true;        // last resume saw HC sentinel intact (HCE.E=1 and saved regs match)
+  uint32_t coldRebuilds = 0;         // full controller + PHY cold rebuilds executed (spm_lvl=5 equivalent)
+  uint32_t hcLosses = 0;             // resumes where HC sentinel changed (skipped DME_HIBERNATE_EXIT)
+  uint32_t exitFallbacks = 0;        // resumes where Hibern8 exit/NOP failed and escalated to cold rebuild
 };
 static UfsPowerStatus gPower;
 static bool gPanicClockBlocked;
@@ -183,9 +188,13 @@ static bool hostLinkUp (const char **step, const char **why)
   return true;
 }
 
-// The link back with a wake's attempts, each failure logged with the registers; a quarantined transport (a command timed out: the
-// controller may still own its buffers) ends them at once. Then the running AHIT again. false: the link is not back.
-static bool hostLinkRestore (unsigned number, const char *what)
+// Bring the link back on resume or suspend-undo.
+// SM8550/SM8635 UFS PHY does NOT retain state across true VDD_CX collapse: if HC sentinel registers
+// changed (!hcRetained), skip DME_HIBERNATE_EXIT and go straight to full controller + PHY cold rebuild
+// (spm_lvl=5 equivalent). If HC sentinel looks retained, attempt DME_HIBERNATE_EXIT + NOP ONCE; on any
+// failure escalate immediately to full controller + PHY cold rebuild instead of retrying 5 times and
+// panicking (even when native-ufs-recover=0). Then restore running AHIT.
+static bool hostLinkRestore (unsigned number, const char *what, bool hcRetained = true, bool gdscCollapsed = false)
 {
   auto restoreAhit = [&] () {
     if (!gPower.ahitSaved) return;
@@ -200,58 +209,62 @@ static bool hostLinkRestore (unsigned number, const char *what)
       hostAutoHibern8Notify (true);
     }
   };
-  if (hostRecoverEnabled ()) {
-    struct LinkPort {
-      unsigned number;
-      const char *what;
-      bool linkUp () {
-        const char *step = "", *why = "";
-        const uint64_t t0 = mach_absolute_time ();
-        const bool up = hostLinkUp (&step, &why);
-        if (up) { gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0); return true; }
-        gPower.lastStep = step;
-        gPower.lastWhy = why;
-        hostPowerLog ("%s %u: link exit FAILED at %s: %s (IS %08x HCS %08x, TX lane 0 %x -> %x); invoking host reset",
-                      what, number, step, why, read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), gPower.txBefore, gPower.txAfter);
-        return false;
-      }
-      bool recover () { return hostRecoverFault ("Hibern8 exit failed"); }
-    } port { number, what };
-    if (!ufs_reset::linkRestore (port)) return false;
-    restoreAhit ();
-    return true;
-  }
-  for (unsigned attempt = 0; attempt < kResumeAttempts; ++attempt) {
-    if (kResumeBackoffMs[attempt]) IOSleep (kResumeBackoffMs[attempt]);
-    const char *step = "", *why = "";
-    const uint64_t t0 = mach_absolute_time ();
-    const bool up = hostLinkUp (&step, &why);
-    if (up) {
-      gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0);
-      gPower.retries += attempt;
-      restoreAhit ();
-      return true;
+  struct LinkPort {
+    unsigned number;
+    const char *what;
+    bool linkUp () {
+      const char *step = "", *why = "";
+      const uint64_t t0 = mach_absolute_time ();
+      const bool up = hostLinkUp (&step, &why);
+      if (up) { gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0); return true; }
+      gPower.lastStep = step;
+      gPower.lastWhy = why;
+      hostPowerLog ("%s %u: link exit FAILED at %s: %s (IS %08x HCS %08x, TX lane 0 %x -> %x); escalating to cold rebuild",
+                    what, number, step, why, read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), gPower.txBefore, gPower.txAfter);
+      return false;
     }
-    gPower.lastStep = step;
-    gPower.lastWhy = why;
-    const bool quarantined = gHost.poisoned || hostAsyncPoisoned ();
-    hostPowerLog ("%s %u: attempt %u of %u FAILED at %s: %s (IS %08x HCS %08x, TX lane 0 %x -> %x)%s", what, number, attempt + 1,
-                  kResumeAttempts, step, why, read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), gPower.txBefore, gPower.txAfter,
-                  quarantined ? "; the transport is quarantined: no more attempts" : attempt + 1 < kResumeAttempts ? "; retrying" : "");
-    if (quarantined) break;
+    bool coldRebuild (bool coldPhy, unsigned *attempts) {
+      ++gPower.coldRebuilds;
+      const uint64_t t0 = mach_absolute_time ();
+      const bool ok = hostColdRebuild (what, coldPhy, attempts);
+      if (ok) gPower.exitUs = hostPowerMicros (mach_absolute_time () - t0);
+      else {
+        gPower.lastStep = "cold rebuild";
+        gPower.lastWhy = "controller+PHY cold rebuild failed after bounded retries";
+      }
+      return ok;
+    }
+  } port { number, what };
+  ufs_reset::ResumeOutcome outcome;
+  const bool ok = ufs_reset::resumeLink (port, hcRetained, gdscCollapsed, &outcome);
+  if (outcome.path == ufs_reset::ResumePath::ColdAfterHcLoss) ++gPower.hcLosses;
+  else if (outcome.path == ufs_reset::ResumePath::ColdAfterExitFail) ++gPower.exitFallbacks;
+  if (!ok) {
+    hostPowerLog ("%s %u: FAILED after %s (hcRetained=%u gdscCollapsed=%u coldPhy=%u coldAttempts=%u)",
+                  what, number, outcome.attemptedLinkUp ? "Hibern8 exit + cold rebuild" : "direct cold rebuild",
+                  hcRetained ? 1U : 0U, gdscCollapsed ? 1U : 0U, outcome.coldPhy ? 1U : 0U, outcome.coldAttempts);
+    return false;
   }
-  return false;
+  if (outcome.attemptedColdRebuild) {
+    hostPowerLog ("%s %u: recovered via full controller+PHY cold rebuild (path=%u hcRetained=%u gdscCollapsed=%u attempts=%u)",
+                  what, number, static_cast<unsigned> (outcome.path), hcRetained ? 1U : 0U,
+                  gdscCollapsed ? 1U : 0U, outcome.coldAttempts);
+  }
+  restoreAhit ();
+  return true;
 }
 
 static void hostLinkLost (unsigned number, const char *what)
 {
   gPower.state = UfsPower::Failed;
   const bool hcReadable = hostPowerClocksUp ();
-  static char text[300];
-  snprintf (text, sizeof (text), "the UFS link did not come back (%s %u): %s: %s; IS %08x HCS %08x doorbell %08x; %u commands waited "
-            "for it. Every write acknowledged before the sleep is on the medium.", what, number, gPower.lastStep, gPower.lastWhy,
+  static char text[360];
+  snprintf (text, sizeof (text), "the UFS link did not come back (%s %u): %s: %s; IS %08x HCS %08x doorbell %08x; "
+            "hcRetained=%u gdscCollapsed=%u coldRebuilds=%u; %u commands waited for it. Every write acknowledged before the sleep is on the medium.",
+            what, number, gPower.lastStep, gPower.lastWhy,
             hcReadable ? read32 (gHost.hc, 0x20) : 0, hcReadable ? read32 (gHost.hc, 0x30) : 0,
-            hcReadable ? read32 (gHost.hc, 0x58) : 0, unsigned (gHoldWaits - gPower.held));
+            hcReadable ? read32 (gHost.hc, 0x58) : 0, gPower.hcRetainedLast ? 1U : 0U,
+            gPower.gdscCollapsed ? 1U : 0U, gPower.coldRebuilds, unsigned (gHoldWaits - gPower.held));
   hostPowerPanic (text);
 }
 
@@ -338,6 +351,7 @@ static bool hostSuspend (void)
     linkTouched = true;
     goto relink;
   }
+  gPower.gdscCollapsed = hostPowerGdscCollapsed ();
   gPower.state = UfsPower::Suspended;
   hostPowerLog ("suspend %u: queue held and drained in %u ms, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us; "
                 "%llu us in all", number, drained,
@@ -352,7 +366,7 @@ relink:
   gPower.lastWhy = why;
   hostPowerLog ("suspend %u: %s FAILED: %s (IS %08x HCS %08x TX %x): bringing the link back", number, step, why,
                 read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), tx);
-  if (!hostLinkRestore (number, "suspend undo")) {
+  if (!hostLinkRestore (number, "suspend undo", true, false)) {
     hostLinkLost (number, "suspend undo");
     return false;
   }
@@ -406,15 +420,19 @@ static bool hostResume (void)
   gPower.clocksGated = 0;
   const uint32_t hce = read32 (gHost.hc, 0x34), utrlba = read32 (gHost.hc, 0x50),
                  utrlbau = read32 (gHost.hc, 0x54), utrlrsr = read32 (gHost.hc, 0x60);
-  const bool retained = hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&
+  const bool retained = (hce & 1U) != 0 && hce == gPower.hceSaved && utrlba == gPower.utrlbaSaved &&
                         utrlbau == gPower.utrlbauSaved && utrlrsr == gPower.utrlrsrSaved;
-  hostPowerLog ("resume %u: HC sentinel %s (HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)", number,
-                retained ? "retained" : "CHANGED", gPower.hceSaved, hce, gPower.utrlbauSaved, gPower.utrlbaSaved,
-                utrlbau, utrlba, gPower.utrlrsrSaved, utrlrsr);
-  if (!hostLinkRestore (number, "resume")) {
+  gPower.hcRetainedLast = retained;
+  hostPowerLog ("resume %u: HC sentinel %s (gdscCollapsed=%u HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)%s", number,
+                retained ? "retained" : "CHANGED", gPower.gdscCollapsed ? 1U : 0U,
+                gPower.hceSaved, hce, gPower.utrlbauSaved, gPower.utrlbaSaved,
+                utrlbau, utrlba, gPower.utrlrsrSaved, utrlrsr,
+                retained ? "" : "; skipping DME_HIBERNATE_EXIT -> full controller+PHY cold rebuild");
+  if (!hostLinkRestore (number, "resume", retained, gPower.gdscCollapsed)) {
     hostLinkLost (number, "resume");
     return false;
   }
+  gPower.gdscCollapsed = false;
   ++gPower.resumes;
   gPower.state = UfsPower::On;
   __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_RELEASE);
