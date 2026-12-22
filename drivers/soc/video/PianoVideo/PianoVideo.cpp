@@ -2404,7 +2404,8 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncPacket *pkt)
 {
   NativeOp op;
   if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE)) return -45;
-  if (!pkt || !gNativeEncOwner || !gScheduler.encoder.owns(sid)) return -22;
+  if (!pkt || !gScheduler.encoder.owns(sid)) return -22;
+  if (!gNativeEncOwner) return 1; // reserved via enc_open; first frame not submitted yet
   NativeEncOwner &o = *gNativeEncOwner;
   const int rc = o.enc.pump();
   if (rc) return rc;

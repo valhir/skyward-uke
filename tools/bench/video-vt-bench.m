@@ -37,9 +37,11 @@ typedef struct {
     int bitrate_mbps;
     int skip_vp9;
     int no_hw_spec;
+    int require_hw;
     int json_only;
     int do_h264;
     int do_hevc;
+    const char *encoder_id;
 } vt_config_t;
 
 @interface EncodedPacket : NSObject
@@ -62,6 +64,9 @@ typedef struct {
 @property (nonatomic, assign) BOOL encodeOK;
 @property (nonatomic, assign) BOOL hwEncoderUsed;
 @property (nonatomic, assign) BOOL hwEncoderPropOK;
+@property (nonatomic, copy) NSString *encoderID;
+@property (nonatomic, strong) NSArray<NSDictionary *> *matchedEncoders;
+@property (nonatomic, strong) NSDictionary *encoderProps;
 @property (nonatomic, assign) OSStatus encodeStatus;
 @property (nonatomic, assign) NSInteger encodedFrames;
 @property (nonatomic, assign) NSInteger droppedFrames;
@@ -126,6 +131,8 @@ static void print_usage(const char *prog) {
         "  --bitrate-mbps N   Target average bitrate in Mbps (default: 25)\n"
         "  --codec MODE       h264 | hevc | both (default: both)\n"
         "  --no-hw-spec       Do not pass EnableHardwareAcceleratedVideo* specs\n"
+        "  --require-hw       Pass RequireHardwareAcceleratedVideoEncoder\n"
+        "  --encoder-id ID    Request a specific EncoderID\n"
         "  --skip-vp9         Skip VP9/AV1 decoder capability probe\n"
         "  --json             Emit JSON only to stdout\n"
         "  --help, -h         Show this help\n",
@@ -150,9 +157,11 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
     cfg->bitrate_mbps = 25;
     cfg->skip_vp9 = 0;
     cfg->no_hw_spec = 0;
+    cfg->require_hw = 0;
     cfg->json_only = 0;
     cfg->do_h264 = 1;
     cfg->do_hevc = 1;
+    cfg->encoder_id = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -185,6 +194,10 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
             }
         } else if (strcmp(arg, "--no-hw-spec") == 0) {
             cfg->no_hw_spec = 1;
+        } else if (strcmp(arg, "--require-hw") == 0) {
+            cfg->require_hw = 1;
+        } else if (strcmp(arg, "--encoder-id") == 0 && i + 1 < argc) {
+            cfg->encoder_id = argv[++i];
         } else if (strcmp(arg, "--skip-vp9") == 0) {
             cfg->skip_vp9 = 1;
         } else if (strcmp(arg, "--json") == 0) {
@@ -317,6 +330,95 @@ static NSDictionary *compute_vtpv_delta(NSDictionary *before, NSDictionary *afte
     };
 }
 
+static id json_safe_value(id v) {
+    if (!v) return nil;
+    if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) {
+        return v;
+    }
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSMutableArray *arr = [NSMutableArray array];
+        for (id item in (NSArray *)v) {
+            id s = json_safe_value(item);
+            if (s) [arr addObject:s];
+        }
+        return arr;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *d = [NSMutableDictionary dictionary];
+        [(NSDictionary *)v enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+            (void)stop;
+            id s = json_safe_value(obj);
+            if (s) d[[key description]] = s;
+        }];
+        return d;
+    }
+    return [v description];
+}
+
+static NSString *read_session_string_prop(VTSessionRef session, CFStringRef key) {
+    if (!session || !key) return nil;
+    CFTypeRef val = NULL;
+    OSStatus st = VTSessionCopyProperty(session, key, kCFAllocatorDefault, &val);
+    if (st != noErr || !val) {
+        if (val) CFRelease(val);
+        return nil;
+    }
+    NSString *out = nil;
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        out = [(__bridge NSString *)val copy];
+    } else {
+        out = [[(__bridge id)val description] copy];
+    }
+    CFRelease(val);
+    return out;
+}
+
+static NSDictionary *copy_encoder_diagnostics(VTSessionRef session) {
+    NSMutableDictionary *diag = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *keys = @[
+        (__bridge NSString *)kVTCompressionPropertyKey_EncoderID,
+        (__bridge NSString *)kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime,
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate,
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate,
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        @"VTRating",
+        @"IsHardwareAccelerated",
+    ];
+    for (NSString *k in keys) {
+        CFTypeRef val = NULL;
+        OSStatus st = VTSessionCopyProperty(session, (__bridge CFStringRef)k, kCFAllocatorDefault, &val);
+        if (st == noErr && val) {
+            id safe = json_safe_value(CFBridgingRelease(val));
+            if (safe) diag[k] = safe;
+        } else if (val) {
+            CFRelease(val);
+        }
+    }
+    return diag;
+}
+
+static NSArray<NSDictionary *> *list_encoders_for_codec(CMVideoCodecType codec) {
+    CFArrayRef rawList = NULL;
+    OSStatus st = VTCopyVideoEncoderList(NULL, &rawList);
+    if (st != noErr || !rawList) {
+        if (rawList) CFRelease(rawList);
+        return @[];
+    }
+    NSArray *list = CFBridgingRelease(rawList);
+    NSMutableArray<NSDictionary *> *matched = [NSMutableArray array];
+    for (NSDictionary *entry in list) {
+        if (![entry isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *ct = entry[(__bridge NSString *)kVTVideoEncoderList_CodecType];
+        if (!ct || ct.unsignedIntValue != (unsigned int)codec) continue;
+        id safe = json_safe_value(entry);
+        if ([safe isKindOfClass:[NSDictionary class]]) {
+            [matched addObject:safe];
+        }
+    }
+    return matched;
+}
+
 static BOOL read_session_bool_prop(VTSessionRef session, CFStringRef key, BOOL *outOK) {
     if (outOK) *outOK = NO;
     if (!session || !key) return NO;
@@ -424,11 +526,20 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
     CodecStats *st = [[CodecStats alloc] init];
     st.name = name;
 
+    st.matchedEncoders = list_encoders_for_codec(codec);
+
     EncodeCollector *encCol = [[EncodeCollector alloc] init];
     VTCompressionSessionRef enc = NULL;
-    NSDictionary *encSpec = cfg->no_hw_spec
-        ? @{}
-        : @{ (id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES };
+    NSMutableDictionary *encSpec = [NSMutableDictionary dictionary];
+    if (!cfg->no_hw_spec) {
+        encSpec[(id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @YES;
+    }
+    if (cfg->require_hw) {
+        encSpec[(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
+    }
+    if (cfg->encoder_id && cfg->encoder_id[0] != '\0') {
+        encSpec[(id)kVTVideoEncoderSpecification_EncoderID] = [NSString stringWithUTF8String:cfg->encoder_id];
+    }
     OSStatus err = VTCompressionSessionCreate(
         kCFAllocatorDefault, cfg->width, cfg->height, codec,
         (__bridge CFDictionaryRef)encSpec, NULL, kCFAllocatorDefault,
@@ -443,6 +554,8 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
     st.hwEncoderUsed = read_session_bool_prop(
         enc, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, &encHwPropOK);
     st.hwEncoderPropOK = encHwPropOK;
+    st.encoderID = read_session_string_prop(enc, kVTCompressionPropertyKey_EncoderID);
+    st.encoderProps = copy_encoder_diagnostics(enc);
 
     int bitrateBps = cfg->bitrate_mbps * 1000 * 1000;
     VTSessionSetProperty(enc, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
@@ -502,6 +615,10 @@ static CodecStats *run_codec_roundtrip(NSString *name, CMVideoCodecType codec, c
         st.hwEncoderPropOK = YES;
         st.hwEncoderUsed = postEncHwUsed;
     }
+    NSString *postEncID = read_session_string_prop(enc, kVTCompressionPropertyKey_EncoderID);
+    if (postEncID) st.encoderID = postEncID;
+    NSDictionary *postProps = copy_encoder_diagnostics(enc);
+    if (postProps.count > 0) st.encoderProps = postProps;
     VTCompressionSessionInvalidate(enc);
     CFRelease(enc);
 
@@ -648,6 +765,9 @@ static NSDictionary *codec_stats_to_dict(CodecStats *s) {
         @"encode_ok": @(s.encodeOK),
         @"hw_encoder_used": @(s.hwEncoderUsed),
         @"hw_encoder_prop_ok": @(s.hwEncoderPropOK),
+        @"encoder_id": s.encoderID ?: @"",
+        @"matched_encoders": s.matchedEncoders ?: @[],
+        @"encoder_props": s.encoderProps ?: @{},
         @"encode_status": @(s.encodeStatus),
         @"encoded_frames": @(s.encodedFrames),
         @"dropped_frames": @(s.droppedFrames),
@@ -694,6 +814,9 @@ int main(int argc, char **argv) {
 
         NSMutableDictionary *extraDecoders = [NSMutableDictionary dictionary];
         if (!cfg.skip_vp9) {
+            /* Register supplemental VP9/AV1 decoders per-process so macOS exposes HW decoders instead of -12906. */
+            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9);
+            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1);
             /* Minimal valid MP4 vpcC FullBox (Profile 0, Level 5.0, 8-bit 4:2:0) and av1C (Main, Level 5.0, 8-bit 4:2:0). */
             static const uint8_t kVpcc[12] = {
                 0x01, 0x00, 0x00, 0x00,
@@ -709,6 +832,7 @@ int main(int argc, char **argv) {
                                                       kVpcc, sizeof(kVpcc), probeW, probeH, cfg.no_hw_spec);
             NSDictionary *av1Probe = probe_hw_decoder(@"av1", kCMVideoCodecType_AV1, "av1C",
                                                       kAv1c, sizeof(kAv1c), probeW, probeH, cfg.no_hw_spec);
+            extraDecoders[@"supplemental_registered"] = @YES;
             extraDecoders[@"vp9_hw_decode"] = vp9Probe[@"hw_decode_supported"];
             extraDecoders[@"av1_hw_decode"] = av1Probe[@"hw_decode_supported"];
             extraDecoders[@"vp9_probe"] = vp9Probe;
@@ -732,6 +856,8 @@ int main(int argc, char **argv) {
             @"gop": @(cfg.gop),
             @"bitrate_mbps": @(cfg.bitrate_mbps),
             @"hw_spec_requested": @(!cfg.no_hw_spec),
+            @"require_hw_requested": @(cfg.require_hw != 0),
+            @"encoder_id_requested": cfg.encoder_id ? [NSString stringWithUTF8String:cfg.encoder_id] : @"",
             @"all_ok": @(allOK),
             @"codecs": jsonResults,
             @"extra_decoders": extraDecoders,
@@ -756,11 +882,12 @@ int main(int argc, char **argv) {
                    cfg.width, cfg.height, cfg.frames, cfg.gop, cfg.bitrate_mbps,
                    cfg.no_hw_spec ? "no" : "yes");
             for (CodecStats *s in results) {
-                printf("[%s] enc=%s(hw=%s,err=%d,frames=%ld,drop=%ld,kf=%ld,max_kf=%zuB,%.2ffps) "
+                printf("[%s] enc=%s(hw=%s,id=%s,err=%d,frames=%ld,drop=%ld,kf=%ld,max_kf=%zuB,%.2ffps) "
                        "dec=%s(hw=%s,err=%d,frames=%ld,%.2ffps)\n",
                        s.name.UTF8String,
                        s.encodeOK ? "OK" : "FAIL",
                        s.hwEncoderPropOK ? (s.hwEncoderUsed ? "yes" : "no") : "?",
+                       (s.encoderID.length ? s.encoderID.UTF8String : "?"),
                        (int)s.encodeStatus,
                        (long)s.encodedFrames, (long)s.droppedFrames,
                        (long)s.keyframeCount, s.maxKeyframeBytes, s.encodeFps,
@@ -768,6 +895,13 @@ int main(int argc, char **argv) {
                        s.hwDecoderPropOK ? (s.hwDecoderUsed ? "yes" : "no") : "?",
                        (int)s.decodeStatus,
                        (long)s.decodedFrames, s.decodeFps);
+                for (NSDictionary *me in s.matchedEncoders) {
+                    printf("  encoder_list: id=%s hw=%s name=%s rating=%s\n",
+                           [me[@"EncoderID"] ?: @"?" description].UTF8String,
+                           [me[@"IsHardwareAccelerated"] ?: @"?" description].UTF8String,
+                           [me[@"EncoderName"] ?: me[@"DisplayName"] ?: @"?" description].UTF8String,
+                           [me[@"VTRating"] ?: @"?" description].UTF8String);
+                }
             }
             if (!cfg.skip_vp9) {
                 NSDictionary *vp9P = extraDecoders[@"vp9_probe"];
