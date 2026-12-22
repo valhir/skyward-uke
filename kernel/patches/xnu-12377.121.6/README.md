@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 195 项；另有 3 个独立平台补丁，共 198 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 120 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 197 项；另有 3 个独立平台补丁，共 200 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 122 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 120 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 122 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -99,3 +99,9 @@
 - `local/muyu-sm8635-xo-lvl-wake-guard.patch`（`APSL-2.0`）：注：#184（`muyu-sm8635-s2idle-bcm-all.patch`）已实现启动链 `ACTIVE` TCS 与未使用 HLOS BCM 撤回及 `xo.lvl` `wake=3/sleep=0`（默认 `piano-sleep-bcm-all=0`）；本补丁在 `piano_rpmh_cache_update()` 中进一步保护 `xo.lvl` 不被运行期更新覆盖。
 - `local/muyu-sm8635-honour-sleep-cancel.patch`（`APSL-2.0`）：移除 `piano-sleep-cancel` 启动参数门控，只要 `piano-sleep=1` 管理休眠即响应驱动取消请求（窗口外与冻结后仍拒绝）。
 - `local/muyu-sm8635-cpu-stuck-diag.patch`（`APSL-2.0`）：新增洁净室 `osfmk/arm64/piano_stuck_policy.h` 及 `sleh_irq`/idle/park 无锁面包屑，在 park 异常与 boot-guard CPU 卡死时打印 `piano-stuck:` 诊断（`SIGPnop` 20 ms 等待对齐 SM8635 `llcc-off` 4400 us 退出延迟），并在三次 boot-guard 复位前保留 pstore 控制台供 `machdep.piano_last_console` 读取。注：崩溃取证三件套（`machdep.piano_last_reset` #132、`machdep.piano_last_panic` #134、`machdep.piano_last_console` #134）已在系列中并核对 SM8635 `sdam@7100`。
+
+## Wave 2 `wt/z32-xnu-ecosync` 上游生态同步注记（`series` #196–#197）
+
+- `local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch`（`APSL-2.0`，移植自 `UniXNU@4a8355fa`）：为启动期 `native_bindfs_boot_mount` / `BINDM_FORCE_ROOT` 挂载按 `f_mntonname` 分配确定性 FNV-1a `f_fsid` 与 RFC-4122 v5 `ATTR_VOL_UUID`，避免重启后 LaunchServices/IconServices 缓存失效；`mixed16k` 安全。
+- `local/shutdown-initproc-fault-and-proc-rele-guard.patch`（`APSL-2.0`，移植自 `UniXNU@6c8423f`）：在 `get_system_inshutdown()` 置位期间阻止 PID 1 触发退出 panic，并为 `proc_shutdown()` 的 `proc_rele(p)` 增加 NULL 守卫（`kern_shutdown.c` hunk 按 #104 后重锚至第 616 行）；`mixed16k` 安全。
+- 暂缓/不合入核查：`arm64-memorystatus-idle-warn.patch`（`UniXNU` 依赖 `CONFIG_JETSAM=1`，本仓 #161 已置 `CONFIG_JETSAM=0`，待 `colima` XNU 树验证 `#if CONFIG_JETSAM` 范围）；`native-rodata-segment.patch` 仍为 N/A（无 `XnuPrelink` / `__NATIVE_RODATA`）；`aks-keybag=1` `_copyin`（`6f1f593` + `3154bcd`）与 USB `8e85e37`（`8e73cb6`）已合入；`PianoDp` 仅含 `DpFake.h` 无 `DMA4` 竞争。

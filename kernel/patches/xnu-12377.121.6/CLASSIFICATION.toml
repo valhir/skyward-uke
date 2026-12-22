@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 120
+local = 122
 platform = 3
 
 [categories]
@@ -1139,3 +1139,15 @@ classification = "s2idle_rpmh_llcc"
 summary = "[PATCH] arm64: add lock-free CPU stuck-IRQ diagnostic and guard console save"
 risk = "洁净室新增 osfmk/arm64/piano_stuck_policy.h（APSL-2.0），在 sleh_irq/idle/park 记录无锁时间面包屑并在 s2idle park 异常与 boot-guard CPU 卡死时打印 piano-stuck 诊断（SIGPnop 20 ms 等待对齐 SM8635 llcc-off 4400 us 退出延迟）；并在三次 boot-guard 复位前保留 pstore 控制台供 machdep.piano_last_console 读取"
 duplicate_check = "muyu 洁净室适配，无重复"
+
+[patches."local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bindfs: assign deterministic f_fsid and persistent ATTR_VOL_UUID on boot mounts"
+risk = "移植自 UniXNU 4a8355fa（BSD-2-Clause-Patent）；对 native_bindfs_boot_mount / BINDM_FORCE_ROOT 挂载按 f_mntonname 计算稳定 FNV-1a f_fsid（vfs_getvfs 探测 1024 槽位避碰）与 RFC-4122 v5 ATTR_VOL_UUID，使 LaunchServices/IconServices 缓存跨重启有效；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
+duplicate_check = "无重复（droidvm/0002 仅新增 native_bindfs_boot_mount 与 BINDM_FORCE_ROOT）"
+
+[patches."local/shutdown-initproc-fault-and-proc-rele-guard.patch"]
+classification = "generic_k27"
+summary = "[PATCH] shutdown: prevent initproc teardown during shutdown and guard proc_rele(NULL)"
+risk = "移植自 UniXNU 6c8423f（BSD-2-Clause-Patent）；在 get_system_inshutdown() 置位期间阻止 PID 1 触发退出 panic，并为 proc_shutdown() 中的 proc_rele(p) 增加 NULL 守卫；kern_shutdown.c hunk 偏移已按 #104 后重锚为 616；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
+duplicate_check = "无重复（与 local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch 互补）"
