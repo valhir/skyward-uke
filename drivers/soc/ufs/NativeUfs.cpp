@@ -973,7 +973,16 @@ static bool hostRecoverRun (const char *reason, bool coldPhy, bool startedEngine
 
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts)
 {
-  const bool startedEngine = gIrqMode && gAsyncEngine.startRecovery ();
+  bool startedEngine = false;
+  if (gIrqMode) {
+    startedEngine = gAsyncEngine.startRecovery ();
+    if (!startedEngine) {
+      if (attempts) *attempts = 0;
+      hostPowerLog ("recover: %s: async engine unavailable (recovering=%u down=%u); failing closed without clearing quarantine",
+                    reason, gAsyncEngine.isRecovering () ? 1U : 0U, gAsyncEngine.isDown () ? 1U : 0U);
+      return false;
+    }
+  }
   return hostRecoverRun (reason, coldPhy, startedEngine, attempts);
 }
 
@@ -1372,7 +1381,15 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
   uint8_t *ref = gZeroCopy ? static_cast<uint8_t *> (IOMalloc (kUfsDmaGranule)) : nullptr;
   bool haveRef = false;
   if (ref) {
+    // Force full UTRD/UCD/data cache maintenance while reading the reference block so a
+    // non-snooping cold boot still reads LBA 1 cleanly without poisoning gHost or returning stale zeros.
+    const bool prevCoherent = gCoherentDma;
+    const bool prevProbing = gUfsProbing;
+    gCoherentDma = false;
+    gUfsProbing = false;
     haveRef = hostRead4k (0, 1, 1, ref) == kIOReturnSuccess && memcmp (ref, "EFI PART", 8) == 0;
+    gUfsProbing = prevProbing;
+    gCoherentDma = prevCoherent;
     if (gHost.poisoned) {
       IOFree (ref, kUfsDmaGranule);
       *why = "coherence reference read";
@@ -1391,12 +1408,6 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
     outcome = hostProbeSnoop (probe, phys, ref, [] {
       return gHost.cb && (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) != 0;
     }) ? 1 : -4;
-  } else if (!haveRef) {
-    // Do not downgrade validated coherent DMA when LBA 1 reference read was unavailable.
-    if (dma) dma->release ();
-    if (ref) IOFree (ref, kUfsDmaGranule);
-    gUfsCoherentProbed = -1;
-    return true;
   }
   const bool abandoned = gHost.poisoned;
   if (dma && !abandoned) dma->release ();
@@ -1594,7 +1605,7 @@ static bool hostBringUp (const char **why)
       hostProbeAndTuneLinkAndWb ();
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
-      if (hostRecoverEnabled () || gPowerArg || gGdscSleepArg) {
+      if (hostRecoverEnabled () || gPowerArg) {
         XnuResetPort snapPort { gSlotPool.count > 1 ? ufsSlot (gSlotPool.allocPanic ()) : ufsSlot (0) };
         gLinkSnapshot = ufs_reset::take (snapPort);
         IOLog ("NativeUfs: recover: link snapshot taken (local %u/%u, peer %u/%u)\n",
