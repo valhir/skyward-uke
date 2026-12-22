@@ -954,9 +954,27 @@ static void testHwCursorAndUbwc4() {
   req.cursorDstX = 2200;
   req.cursorDstY = 120;
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
+  // Transient UBWC_ERR #1 and #2: clear error and stay ready without killing B1B;
+  // #3 consecutive UBWC_ERR trips B1B and auto-reverts cleanly.
+  m.ubwcErrClears = 0;
   m.mmio[vig0 + kUbwcError] = 0x00000002u;
   m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
   f.cursorDiagnosticLines = 16;  // fault snapshot must remain independent of ordinary diagnostics quota
+  f.watch();
+  CHECK(f.state == flip::State::ready && f.smmuOn);
+  CHECK(f.st.ubwcTransientRefusals == 1 && f.cursorFaults.stats.consecutiveUbwcErrors == 1);
+  CHECK(m.mmio[vig0 + kUbwcError] == 0u && m.mmio[vig1 + kUbwcError] == 0u);
+  CHECK(m.ubwcErrClears >= 2);
+
+  m.mmio[vig0 + kUbwcError] = 0x00000002u;
+  m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
+  f.watch();
+  CHECK(f.state == flip::State::ready && f.smmuOn);
+  CHECK(f.st.ubwcTransientRefusals == 2 && f.cursorFaults.stats.consecutiveUbwcErrors == 2);
+  CHECK(m.mmio[vig0 + kUbwcError] == 0u && m.mmio[vig1 + kUbwcError] == 0u);
+
+  m.mmio[vig0 + kUbwcError] = 0x00000002u;
+  m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
   f.watch();
   CHECK(f.state == flip::State::failed && !f.smmuOn);
   CHECK(f.slots.used() == 0 && f.cursorSlots.used() == 0);
@@ -1111,6 +1129,17 @@ static void testDpuCursorModuleAndFaultGrading() {
     CHECK(ft.record(cursor::FaultKind::smmuFault, true) == cursor::FaultAction::revertAndStop);
     CHECK(ft.stats.smmuFaults == 1);
     ft.resetAll();
+    CHECK(ft.record(cursor::FaultKind::ubwcError, true) == cursor::FaultAction::rejectFrame);
+    CHECK(ft.record(cursor::FaultKind::ubwcError, false) == cursor::FaultAction::rejectFrame);
+    CHECK(ft.stats.ubwcErrors == 2 && ft.stats.consecutiveUbwcErrors == 2 && ft.stats.nonFatalUbwcErrors == 2);
+    ft.resetConsecutive();
+    CHECK(ft.stats.consecutiveUbwcErrors == 0 && ft.stats.ubwcErrors == 2);
+    CHECK(ft.record(cursor::FaultKind::ubwcError, false) == cursor::FaultAction::rejectFrame);
+    CHECK(ft.record(cursor::FaultKind::ubwcError, false) == cursor::FaultAction::rejectFrame);
+    CHECK(ft.record(cursor::FaultKind::ubwcError, false) == cursor::FaultAction::revertAndStop);
+    CHECK(ft.stats.fatalEscalations == 1 && ft.stats.ubwcErrors == 5);
+    ft.resetAll();
+    ft.policy.maxConsecutiveUbwcError = 1;
     CHECK(ft.record(cursor::FaultKind::ubwcError, true) == cursor::FaultAction::revertAndStop);
     CHECK(ft.stats.ubwcErrors == 1);
     ft.resetAll();
@@ -2514,11 +2543,33 @@ static void testCursorWarmupAndReuseSafety() {
       CHECK(f.request(r, true) == kPianoDpuFlipShown);
       CHECK((r.outFlags & kPianoDpuFlipOutCursorShown) != 0u);
     }
+    // 1st and 2nd transient UBWC_ERR clear & reject with kPianoDpuFlipUbwcTransient while keeping
+    // the previous safe frame and State::ready; 3rd consecutive UBWC_ERR trips B1B cleanly.
     m.ubwcErrClears = 0;
     m.mmio[vig0 + kUbwcError] = 0x00000004u;
     m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
     {
       auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 260, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipUbwcTransient);
+      CHECK(f.state == flip::State::ready && f.smmuOn && !f.revertComplete);
+      CHECK(f.st.ubwcTransientRefusals == 1 && f.cursorFaults.stats.consecutiveUbwcErrors == 1);
+      CHECK(m.mmio[vig0 + kUbwcError] == 0u && m.mmio[vig1 + kUbwcError] == 0u && m.ubwcErrClears >= 2);
+      CHECK(f.currentCursor.dstX == 220 && f.currentCursor.dstY == 120);
+    }
+    m.mmio[vig0 + kUbwcError] = 0x00000004u;
+    m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 280, 120, true);
+      CHECK(f.request(r, true) == kPianoDpuFlipUbwcTransient);
+      CHECK(f.state == flip::State::ready && f.smmuOn && !f.revertComplete);
+      CHECK(f.st.ubwcTransientRefusals == 2 && f.cursorFaults.stats.consecutiveUbwcErrors == 2);
+      CHECK(m.mmio[vig0 + kUbwcError] == 0u && m.mmio[vig1 + kUbwcError] == 0u);
+      CHECK(f.currentCursor.dstX == 220 && f.currentCursor.dstY == 120);
+    }
+    m.mmio[vig0 + kUbwcError] = 0x00000004u;
+    m.mmio[vig1 + kUbwcError] = 0x00ff0001u;
+    {
+      auto r = makeUbwcReq(&base1, &baseMem1, 0x24000u, true, &cur1, &curMem1, 300, 120, true);
       CHECK(f.request(r, true) == kPianoDpuFlipUbwc);
       CHECK(f.state == flip::State::failed && f.cursorState == cursor::State::failed && f.revertComplete);
       CHECK(!f.smmuOn && f.slots.used() == 0 && f.cursorSlots.used() == 0);

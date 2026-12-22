@@ -150,6 +150,39 @@ struct VblZeroClientGate {
     }
 };
 
+// Hysteresis grace window (in consecutive idle evaluations) before entering fVblIdle,
+// preventing rapid idleStopped flapping across brief empty-queue gaps during active scrolling.
+constexpr uint32_t kVblIdleGraceFrames = 3;
+
+struct VblIdleHysteresis {
+    uint32_t idleGraceLeft = kVblIdleGraceFrames;
+    bool idle = false;
+
+    constexpr void reset(uint32_t graceFrames = kVblIdleGraceFrames)
+    {
+        idleGraceLeft = graceFrames;
+        idle = false;
+    }
+
+    // Returns true only on the debounced false -> true transition into idle.
+    constexpr bool update(bool wantIdle, bool activeWork, uint32_t graceFrames = kVblIdleGraceFrames)
+    {
+        if (!wantIdle || activeWork) {
+            idleGraceLeft = graceFrames;
+            idle = false;
+            return false;
+        }
+        if (idle)
+            return false;
+        if (idleGraceLeft > 0) {
+            --idleGraceLeft;
+            return false;
+        }
+        idle = true;
+        return true;
+    }
+};
+
 struct VblDecision {
     VblSource source = VblSource::Stopped;
     bool armSoftTimer = false;

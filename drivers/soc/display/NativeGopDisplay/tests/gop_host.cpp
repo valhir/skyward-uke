@@ -2674,12 +2674,15 @@ static void testFlipResultFatalContract()
   CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipOff), "off") == 0);
   CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipCursorOff), "cursor-off") == 0);
   CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipCursorTransient), "cursor-transient") == 0);
+  CHECK(std::strcmp(pianoDpuFlipResultName(kPianoDpuFlipUbwcTransient), "ubwc-transient") == 0);
 
-  // Non-fatal cursor refusals must never trigger fatalDpu or clear UBWC scanout.
+  // Non-fatal cursor & transient UBWC refusals must never trigger fatalDpu or clear UBWC scanout.
   CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorOff, false));
   CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorOff, true));
   CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorTransient, false));
   CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipCursorTransient, true));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUbwcTransient, false));
+  CHECK(!pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipUbwcTransient, true));
 
   // Service-level off stays fatal for UBWC requests (and non-fatal for linear boot-time races).
   CHECK(pianoDpuFlipIsFatalForUbwc(kPianoDpuFlipOff, true));
@@ -3291,8 +3294,73 @@ static void testDisplaySyncZ31()
   }
 }
 
+static void testZ33UbwcGuardInFlightAndVblHysteresis()
+{
+  // 1. hasGpuUbwcCompanion gate must never short-circuit when gOpd2404DpuUbwcScanout == 0.
+  CHECK(shouldQueryGpuUbwcCompanion(true, true, 0));
+  CHECK(shouldQueryGpuUbwcCompanion(true, true, -1));
+  CHECK(shouldQueryGpuUbwcCompanion(true, true, 1));
+  CHECK(!shouldQueryGpuUbwcCompanion(false, true, 1));
+  CHECK(!shouldQueryGpuUbwcCompanion(true, false, 1));
+  // Registered UBWC surface must still refuse CPU linear copy even when scanout sysctl is 0.
+  const bool companionFound = shouldQueryGpuUbwcCompanion(true, true, 0) && true;
+  CHECK(!cpuComposeBaseSafe(true, false, false, cpuReadableBaseLayout(kFormatBGRA, 1, companionFound)));
+  // Transient UBWC rejection that kept previous safe flipped surface skips bootBack.
+  CHECK(unsafeComposeAction(true, true, true, true) == UnsafeComposeAction::skipKeepState);
+  CHECK(unsafeComposeAction(true, true, true, false) == UnsafeComposeAction::bootBackAndSkip);
+
+  // 2. 16-entry InFlight queue: FIFO order, wrap-around, full guard, lastSerial.
+  struct FakeSwap { uint32_t tag; };
+  FakeSwap swaps[20];
+  for (uint32_t i = 0; i < 20; ++i) swaps[i].tag = i + 1;
+  InFlight<FakeSwap, 16> q;
+  CHECK(q.empty() && !q.full() && q.lastSerial() == 0);
+  for (uint32_t i = 0; i < 16; ++i)
+    CHECK(q.push({&swaps[i], swaps[i].tag, uint64_t(i + 1) * 10, uint64_t(i)}));
+  CHECK(q.full() && !q.empty() && q.lastSerial() == 160);
+  CHECK(!q.push({&swaps[16], 17, 170, 16}));
+  InFlight<FakeSwap, 16>::Entry out{};
+  CHECK(!q.popDone(9, &out));
+  CHECK(q.popDone(25, &out) && out.id == 1 && out.serial == 10 && out.swap == &swaps[0]);
+  CHECK(q.popDone(25, &out) && out.id == 2 && out.serial == 20 && out.swap == &swaps[1]);
+  CHECK(!q.popDone(25, &out));
+  // Push 2 more to exercise ring wrap-around.
+  CHECK(q.push({&swaps[16], 17, 170, 16}));
+  CHECK(q.push({&swaps[17], 18, 180, 17}));
+  CHECK(q.full() && q.lastSerial() == 180);
+  uint32_t popped = 2;
+  while (q.popDone(180, &out)) {
+    ++popped;
+    CHECK(out.id == popped);
+  }
+  CHECK(popped == 18 && q.empty() && q.lastSerial() == 0);
+
+  // 3. VblIdleHysteresis: suppress idleStopped flapping across 1-3 frame empty-queue gaps.
+  goprefresh::VblIdleHysteresis h;
+  CHECK(!h.idle && h.idleGraceLeft == goprefresh::kVblIdleGraceFrames);
+  // 3 consecutive idle gaps interrupted by active work must never fire an idle edge.
+  for (int burst = 0; burst < 10; ++burst) {
+    CHECK(!h.update(true, false));
+    CHECK(!h.update(true, false));
+    CHECK(!h.update(true, false));
+    CHECK(!h.idle);
+    CHECK(!h.update(false, true));  // next scroll frame arrives
+    CHECK(!h.idle && h.idleGraceLeft == goprefresh::kVblIdleGraceFrames);
+  }
+  // True idle: 3 grace ticks stay awake, 4th fires exactly one edge, subsequent stay debounced.
+  CHECK(!h.update(true, false) && !h.idle);
+  CHECK(!h.update(true, false) && !h.idle);
+  CHECK(!h.update(true, false) && !h.idle);
+  CHECK(h.update(true, false) && h.idle);
+  CHECK(!h.update(true, false) && h.idle);
+  CHECK(!h.update(false, true) && !h.idle);
+  h.reset();
+  CHECK(!h.idle && h.idleGraceLeft == goprefresh::kVblIdleGraceFrames);
+}
+
 int main()
 {
+    testZ33UbwcGuardInFlightAndVblHysteresis();
     testDisplaySyncZ31();
     testPresentationContent();
     testFrameInfo();

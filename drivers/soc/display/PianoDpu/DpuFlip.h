@@ -481,6 +481,7 @@ struct Stats {
   uint64_t cursorFullCleans = 0;
   uint64_t cursorDeferredWarmup = 0;
   uint64_t cursorTransientRefusals = 0;
+  uint64_t ubwcTransientRefusals = 0;
   uint64_t revertReadbackMismatches = 0, revertMismatchEvents = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
@@ -1444,6 +1445,11 @@ class Flipper {
       if (cfg.cleanSkip) summary(false);
       return r.result;
     }
+    const Target prevTarget = current;
+    const CursorTarget prevCursor = currentCursor;
+    const int prevSlotShown = slots.shown;
+    const int prevCursorSlotShown = cursorSlots.shown;
+    const bool prevUbwcCursorOnlyReuse = ubwcCursorOnlyReuse;
     slots.pending = s;
     cursorSlots.pending = cs;
     const uint64_t p0 = hw.nowUs();
@@ -1524,10 +1530,36 @@ class Flipper {
     }
     if (ue) {
       cursorWarmup.reset();
-      cursorFaults.record(cursor::FaultKind::ubwcError, cursorInvolved);
-      cursorState = cursor::State::failed;
-      hw.note("flip: UBWC error %08x at a flip", ue);
+      cursorFaults.policy = cfg.cursorFaultPolicy;
+      const auto act = cursorFaults.record(cursor::FaultKind::ubwcError, cursorInvolved);
       faultSnapshot("ubwc", f, u, ue, cursorOnlyReuse);
+      if (act == cursor::FaultAction::rejectFrame) {
+        // Transient UBWC_ERR: ubwcErrors() already wrote kUbwcErrorClear on each affected pipe.
+        // Reject only this frame and keep the previous safe frame on screen instead of killing B1B.
+        bool restored = true;
+        if (!sameTarget(prevTarget, t) || !(prevCursor == ct)) {
+          const Latch rl = flushTo(prevTarget, prevCursor, /*forceRestore=*/!prevTarget.ubwc);
+          restored = rl.ok;
+          if (restored) {
+            slots.shown = prevSlotShown;
+            cursorSlots.shown = prevCursorSlotShown;
+            ubwcCursorOnlyReuse = prevUbwcCursorOnlyReuse;
+          }
+        }
+        if (restored) {
+          slots.pending = -1;
+          cursorSlots.pending = -1;
+          ++st.ubwcTransientRefusals;
+          hw.note("flip: transient UBWC error %08x (%u/%u, total %llu): error cleared, frame rejected, keeping previous safe frame",
+                  ue, cursorFaults.stats.consecutiveUbwcErrors, cfg.cursorFaultPolicy.maxConsecutiveUbwcError,
+                  (unsigned long long)cursorFaults.stats.nonFatalUbwcErrors);
+          return refuse(r, kPianoDpuFlipUbwcTransient);
+        }
+        hw.note("flip: UBWC error %08x restore to previous safe frame failed to latch; escalating to revert", ue);
+      }
+      cursorState = cursor::State::failed;
+      hw.note("flip: UBWC error %08x at a flip (%u/%u)", ue,
+              cursorFaults.stats.consecutiveUbwcErrors, cfg.cursorFaultPolicy.maxConsecutiveUbwcError);
       revert("a UBWC decode error at a flip");
       return refuse(r, kPianoDpuFlipUbwc);
     }
@@ -1659,11 +1691,20 @@ class Flipper {
         revert("an SMMU fault while a surface was shown");
       } else if (ue) {
         cursorWarmup.reset();
-        cursorFaults.record(cursor::FaultKind::ubwcError, cursorSlots.shown >= 0);
-        cursorState = cursor::State::failed;
-        hw.note("watch: UBWC error %08x while a surface was shown", ue);
+        cursorFaults.policy = cfg.cursorFaultPolicy;
+        const auto act = cursorFaults.record(cursor::FaultKind::ubwcError, cursorSlots.shown >= 0);
         faultSnapshot("ubwc", f, u, ue, ubwcCursorOnlyReuse);
-        revert("a UBWC decode error while a surface was shown");
+        if (act == cursor::FaultAction::rejectFrame) {
+          ++st.ubwcTransientRefusals;
+          hw.note("watch: transient UBWC error %08x (%u/%u, total %llu): error cleared, staying ready",
+                  ue, cursorFaults.stats.consecutiveUbwcErrors, cfg.cursorFaultPolicy.maxConsecutiveUbwcError,
+                  (unsigned long long)cursorFaults.stats.nonFatalUbwcErrors);
+        } else {
+          cursorState = cursor::State::failed;
+          hw.note("watch: UBWC error %08x while a surface was shown (%u/%u)", ue,
+                  cursorFaults.stats.consecutiveUbwcErrors, cfg.cursorFaultPolicy.maxConsecutiveUbwcError);
+          revert("a UBWC decode error while a surface was shown");
+        }
       } else if (cfg.underrun && u) {
         cursorWarmup.reset();
         cursorFaults.policy = cfg.cursorFaultPolicy;

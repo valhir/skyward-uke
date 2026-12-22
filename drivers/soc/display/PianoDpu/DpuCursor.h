@@ -614,17 +614,20 @@ enum class FaultAction : uint8_t { ignore, rejectFrame, revertAndStop };
 struct FaultPolicy {
   uint32_t maxConsecutiveMissedLatch = 3;  // cursor-involved frames only; non-cursor stays strict (1)
   uint32_t maxConsecutiveUnderrun = 3;     // cursor-involved frames only; non-cursor stays strict (1)
-  uint32_t maxConsecutiveErrors = 3;       // combined cap for alternating missedLatch/underrun (0 disables)
+  uint32_t maxConsecutiveErrors = 3;       // combined cap for alternating errors (0 disables)
+  uint32_t maxConsecutiveUbwcError = 3;    // consecutive UBWC_ERR tolerance before permanent B1B revert
 };
 
 struct FaultStats {
   uint64_t missedLatchFrames = 0;
   uint64_t nonFatalUnderruns = 0;
+  uint64_t nonFatalUbwcErrors = 0;
   uint64_t fatalEscalations = 0;
   uint64_t smmuFaults = 0;
   uint64_t ubwcErrors = 0;
   uint32_t consecutiveMissedLatch = 0;
   uint32_t consecutiveUnderruns = 0;
+  uint32_t consecutiveUbwcErrors = 0;
   uint32_t consecutiveErrors = 0;
 };
 
@@ -636,6 +639,7 @@ struct FaultTracker {
   {
     stats.consecutiveMissedLatch = 0;
     stats.consecutiveUnderruns = 0;
+    stats.consecutiveUbwcErrors = 0;
     stats.consecutiveErrors = 0;
   }
 
@@ -650,10 +654,20 @@ struct FaultTracker {
         ++stats.smmuFaults;
         ++stats.fatalEscalations;
         return FaultAction::revertAndStop;
-      case FaultKind::ubwcError:
+      case FaultKind::ubwcError: {
         ++stats.ubwcErrors;
-        ++stats.fatalEscalations;
-        return FaultAction::revertAndStop;
+        ++stats.consecutiveUbwcErrors;
+        ++stats.consecutiveErrors;
+        const bool escalate = policy.maxConsecutiveUbwcError <= 1 ||
+                              stats.consecutiveUbwcErrors >= policy.maxConsecutiveUbwcError ||
+                              (policy.maxConsecutiveErrors && stats.consecutiveErrors >= policy.maxConsecutiveErrors);
+        if (escalate) {
+          ++stats.fatalEscalations;
+          return FaultAction::revertAndStop;
+        }
+        ++stats.nonFatalUbwcErrors;
+        return FaultAction::rejectFrame;
+      }
       case FaultKind::missedLatch: {
         ++stats.missedLatchFrames;
         ++stats.consecutiveMissedLatch;
