@@ -39,7 +39,11 @@ constexpr unsigned selectBase(uint32_t width, uint32_t height, uint32_t fps = 30
 
   // 10-bit 4K or encode paths need one higher OPP step (up to 533 MHz TURBO).
   if (bitDepth >= 10u && (w > 1920u || h > 1088u) && idx < 5u) ++idx;
-  if (encode && idx < 2u) idx = 2u;
+  if (encode) {
+    // 4K encode (both HEVC and H.264, landscape or portrait) always targets OPP 5 (533 MHz TURBO).
+    if (w * h >= 3840ull * 2160ull) idx = 5u;
+    else if (idx < 2u) idx = 2u;
+  }
   return idx;
 }
 

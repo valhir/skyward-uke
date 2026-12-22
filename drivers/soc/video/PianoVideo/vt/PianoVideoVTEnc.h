@@ -265,10 +265,20 @@ inline bool readBplistNumber(const uint8_t *p, uint32_t n, int64_t &out) {
 // -----------------------------------------------------------------------------
 // Epba / Efds / sbuf / fragmented Eemt builders
 // -----------------------------------------------------------------------------
-inline int buildEpbaAttributes(vtwire::Plist &p, uint32_t w, uint32_t h) {
-  const int fmts[2] = {
+inline bool isHevcMain10ProfileLevel(const char *s) {
+  return s && strncmp(s, "HEVC_Main10", 11) == 0;
+}
+inline bool isHevcMain8ProfileLevel(const char *s) {
+  return s && strncmp(s, "HEVC_Main_", 10) == 0;
+}
+
+inline int buildEpbaAttributes(vtwire::Plist &p, uint32_t w, uint32_t h, bool tenBit = false) {
+  const int fmts8[2] = {
     p.integer(int64_t(vtwire::cc("420v"))),
     p.integer(int64_t(vtwire::cc("420f"))),
+  };
+  const int fmts10[1] = {
+    p.integer(int64_t(vtwire::cc("x420"))),
   };
   const int keys[5] = {
     p.string("Width"),
@@ -280,8 +290,8 @@ inline int buildEpbaAttributes(vtwire::Plist &p, uint32_t w, uint32_t h) {
   const int vals[5] = {
     p.integer(int64_t(w)),
     p.integer(int64_t(h)),
-    p.array(fmts, 2),
-    p.integer(16),
+    tenBit ? p.array(fmts10, 1) : p.array(fmts8, 2),
+    p.integer(tenBit ? 256 : 16),
     p.dict(nullptr, nullptr, 0),
   };
   return p.dict(keys, vals, 5);

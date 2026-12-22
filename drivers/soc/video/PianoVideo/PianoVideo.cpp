@@ -86,7 +86,7 @@ struct Args {
   uint32_t level, cc, smmu, carveout, delay, repeat, samples;
   uint32_t cycles, holdMs, idleMs, resumes, unload, stop, mmcxFloor;
   uint32_t irq, directMode, oppMin, oppMax, vp9, av1, hevc10, av110, coherent;
-  uint32_t encPipe, encStage, encDbgMask, encFlags;
+  uint32_t encPipe, encStage, encDbgMask, encFlags, enc10Bit;
   int32_t encProfile, encLevel;
 };
 Args gArgs;
@@ -146,6 +146,7 @@ void readArgs()
   gArgs.encLevel = bootArgI32("piano-video-enc-level", -1);
   gArgs.encDbgMask = bootArg("piano-video-enc-dbg-mask", encode::kDebugLogErrFatalHigh);
   gArgs.encFlags = bootArg("piano-video-enc-flags", 0u);
+  gArgs.enc10Bit = bootArg("piano-video-enc-10bit", 1u) ? 1u : 0u;
 }
 
 // Runtime encoder diagnostic sysctls (machdep.piano_video_enc_*): zero-rebuild bisecting on live silicon.
@@ -169,13 +170,14 @@ int encDiagSysctlHandler(struct sysctl_oid *oidp, void *arg1, int, struct sysctl
   __atomic_store_n(entry->valPtr, v, __ATOMIC_RELAXED);
   return 0;
 }
-EncSysctlEntry gEncSysctls[6] = {
-    {{}, "piano_video_enc_pipe", "PianoVideo enc kPropPipe override (0=auto->1, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encPipe), 0, int32_t(encode::kEncPipes)},
+EncSysctlEntry gEncSysctls[7] = {
+    {{}, "piano_video_enc_pipe", "PianoVideo enc kPropPipe override (0=auto(4K HEVC->2, else 1), 1..2)", reinterpret_cast<int32_t *>(&gArgs.encPipe), 0, int32_t(encode::kEncPipes)},
     {{}, "piano_video_enc_stage", "PianoVideo enc kPropStage override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encStage), 0, 2},
     {{}, "piano_video_enc_profile", "PianoVideo enc kPropProfile override (-1=auto)", &gArgs.encProfile, -1, 0x7fffffff},
     {{}, "piano_video_enc_level", "PianoVideo enc kPropLevel override (-1=auto)", &gArgs.encLevel, -1, 0x7fffffff},
     {{}, "piano_video_enc_dbg_mask", "PianoVideo enc Q2 debug log mask (default 0x0b)", reinterpret_cast<int32_t *>(&gArgs.encDbgMask), 0, 0x7fffffff},
     {{}, "piano_video_enc_flags", "PianoVideo enc diag skip/mode bitmask (0=default)", reinterpret_cast<int32_t *>(&gArgs.encFlags), 0, 0x7fffffff},
+    {{}, "piano_video_enc_10bit", "PianoVideo enc HEVC Main10 (x420/P010) enable (0..1)", reinterpret_cast<int32_t *>(&gArgs.enc10Bit), 0, 1},
 };
 void registerEncSysctls()
 {
@@ -1753,6 +1755,11 @@ extern "C" bool piano_video_native_enc_enabled(void)
   return bootArg("piano-video-enc", 1) != 0;
 }
 
+extern "C" bool piano_video_native_enc10_enabled(void)
+{
+  return __atomic_load_n(&gArgs.enc10Bit, __ATOMIC_RELAXED) != 0u;
+}
+
 extern "C" bool piano_video_native_vp9_enabled(void)
 {
   return gArgs.vp9 != 0;
@@ -2446,6 +2453,10 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
       (void)closeEncoderLocked(sid);
       return kErrSmmu;
     }
+    if (cfg->tenBit && (cfg->codec != 3u || !piano_video_native_enc10_enabled())) {
+      (void)closeEncoderLocked(sid);
+      return -12910;
+    }
     NativeEncOwner *o = new NativeEncOwner;
     if (!o) { (void)closeEncoderLocked(sid); return kErrNoMemory; }
     encode::Config ec;
@@ -2456,6 +2467,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     ec.fps = cfg->fps;
     ec.gop = cfg->gop;
     ec.realTime = cfg->realTime;
+    ec.tenBit = cfg->tenBit;
     ec.diagPipe = __atomic_load_n(&gArgs.encPipe, __ATOMIC_RELAXED);
     ec.diagStage = __atomic_load_n(&gArgs.encStage, __ATOMIC_RELAXED);
     ec.diagProfile = __atomic_load_n(&gArgs.encProfile, __ATOMIC_RELAXED);
@@ -2471,8 +2483,9 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
     opt.mmcxFloor = gArgs.mmcxFloor;
     const unsigned baseEncOpp = (ec.diagFlags & encode::kEncFlagForceOppMax)
         ? (opp::kCount - 1u)
-        : opp::selectBase(ec.width, ec.height, ec.fps, 8u, true);
+        : opp::selectBase(ec.width, ec.height, ec.fps, ec.tenBit ? 10u : 8u, true);
     opt.targetOpp = opp::clampOpp(baseEncOpp, gArgs.oppMin, gArgs.oppMax);
+    const uint32_t pipeVal = encode::resolvePipe(ec);
     int rc = o->core.run(opt);
     o->prepared = (rc == 0);
     if (!rc) {
@@ -2483,13 +2496,17 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
         IOLockLock(gNativeLock);
         gScheduler.startEncoder(sid);
         IOLockUnlock(gNativeLock);
-        note("VEnc open ok session %08x codec %u %ux%u bitrate %u fps %u", sid, unsigned(ec.codec), ec.width, ec.height, ec.bitrate, ec.fps);
+        note("VEnc open ok session %08x codec %u %ubit %ux%u bitrate %u fps %u pipe %u OPP %u (%u MHz)",
+             sid, unsigned(ec.codec), ec.tenBit ? 10u : 8u, ec.width, ec.height, ec.bitrate, ec.fps,
+             pipeVal, opt.targetOpp, kOppTable[opt.targetOpp < opp::kCount ? opt.targetOpp : 0u].mhz);
       }
     }
     if (rc) {
       (void)closeEncoderLocked(sid);
       return rc;
     }
+  } else if (cfg->tenBit != gNativeEncOwner->cfg.tenBit) {
+    return -12903;
   }
   return gNativeEncOwner->enc.submit(yPlane, yStride, uvPlane, uvStride, width, height, token, forceKey);
 }
