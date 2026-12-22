@@ -63,9 +63,20 @@ constexpr uint32_t kPropComvBufCount = 0x03000193u;
 constexpr uint32_t kColorFmtNv12 = 1u;
 constexpr uint32_t kColorInfoBt709LimitedDefault = 0x14000003u;
 constexpr uint32_t kRateControlVbrCfr = 0u;
+constexpr uint32_t kRateControlCbrCfr = 1u;
 constexpr uint32_t kSeqHeaderPrefixWithSyncFrame = 4u;
 constexpr uint32_t kSyncFrameWithPrefixSeqHdr = 2u;
 constexpr uint32_t kSessionErrorBegin = 0x04000000u, kSessionErrorEnd = 0x04ffffffu;
+
+// Diagnostic bitmask flags (machdep.piano_video_enc_flags) for live SM8635 vpu30_2v.mbn bisecting.
+constexpr uint32_t kEncFlagSkipCabac   = 1u << 0; // skip kPropCabacSession (0x03000121)
+constexpr uint32_t kEncFlagSkipPeak    = 1u << 1; // skip kPropTotalPeakBitrate (0x0300017c)
+constexpr uint32_t kEncFlagSkipComvCnt = 1u << 2; // skip kPropComvBufCount (0x03000193)
+constexpr uint32_t kEncFlagSkipTier    = 1u << 3; // skip kPropTier (0x03000109)
+constexpr uint32_t kEncFlagSkipColor   = 1u << 4; // skip kPropSignalColorInfo (0x03000155)
+constexpr uint32_t kEncFlagSkipTdRc    = 1u << 5; // skip kPropTimeDeltaRc (0x0300012b)
+constexpr uint32_t kEncFlagForceOppMax = 1u << 6; // force OPP 5 (533 MHz) for encoder core
+constexpr uint32_t kEncFlagUseCbr      = 1u << 7; // send kRateControlCbrCfr (1) instead of VBR_CFR (0)
 
 enum class Codec : uint32_t { Avc = kCodecEncodeAvc, Hevc = kCodecEncodeHevc };
 constexpr uint32_t hfiCodecId(Codec c) { return c == Codec::Hevc ? kCodecEncodeHevc : kCodecEncodeAvc; }
@@ -78,6 +89,13 @@ struct Config {
   uint32_t fps = 30;
   uint32_t gop = 60;
   bool realTime = true;
+  // Runtime diagnostic overrides (defaults preserve verified SM8635 auto behavior).
+  uint32_t diagPipe = 0;                        // 0 = auto (kEncPipes=2), 1..kEncPipes explicit
+  uint32_t diagStage = 0;                       // 0 = auto (2), 1..2 explicit
+  int32_t diagProfile = -1;                     // -1 = auto (HEVC Main=0, AVC High=4), >=0 explicit
+  int32_t diagLevel = -1;                       // -1 = auto (bitrate-aware), >=0 explicit
+  uint32_t diagDbgMask = kDebugLogErrFatalHigh; // Q2 firmware debug log mask (default 0x0b)
+  uint32_t diagFlags = 0;                       // kEncFlag* bitmask
 };
 
 constexpr uint32_t kEncSlots = 4u;
@@ -225,32 +243,37 @@ constexpr uint32_t encDpbBytes(uint32_t w, uint32_t h)
   return encRefPicBytes(w, h) * 4u + 4096u;
 }
 
-constexpr uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps)
+constexpr uint32_t autoLevel(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate = 0)
 {
-  // HFI_H264_LEVEL_* enums (ITU-T H.264 Table A-1):
-  // L3.1=9, L4.0=11, L4.2=13, L5.1=15, L5.2=16, L6.0=17.
+  // HFI_H264_LEVEL_* enums (ITU-T H.264 Table A-1, High profile MaxBR = 1.25x Main):
+  // L3.1=9 (17.5M), L4.0=11 (25M), L4.1=12 (62.5M), L4.2=13 (62.5M),
+  // L5.0=14 (168.75M), L5.1=15 (300M), L5.2=16 (300M), L6.0=17 (300M).
   const uint64_t mbs = ((uint64_t(w) + 15ull) / 16ull) * ((uint64_t(h) + 15ull) / 16ull);
   const uint64_t mbps = mbs * (fps ? fps : 30u);
-  if (mbs <= 3600ull && mbps <= 108000ull) return 9u;     // Level 3.1 (720p30)
-  if (mbs <= 8192ull && mbps <= 245760ull) return 11u;    // Level 4.0 (1080p30)
-  if (mbs <= 8704ull && mbps <= 522240ull) return 13u;    // Level 4.2 (1080p60)
-  if (mbs <= 36864ull && mbps <= 983040ull) return 15u;   // Level 5.1 (4K30)
-  if (mbs <= 36864ull && mbps <= 2073600ull) return 16u;  // Level 5.2 (4K60)
-  return 17u;                                             // Level 6.0 (4K120)
+  const uint64_t br = bitrate;
+  if (mbs <= 3600ull && mbps <= 108000ull && br <= 17500000ull) return 9u;     // Level 3.1 (720p30)
+  if (mbs <= 8192ull && mbps <= 245760ull && br <= 25000000ull) return 11u;    // Level 4.0 (1080p30)
+  if (mbs <= 8192ull && mbps <= 245760ull && br <= 62500000ull) return 12u;    // Level 4.1 (1080p30 high-br)
+  if (mbs <= 8704ull && mbps <= 522240ull && br <= 62500000ull) return 13u;    // Level 4.2 (1080p60)
+  if (mbs <= 22080ull && mbps <= 589824ull && br <= 168750000ull) return 14u;  // Level 5.0 (high-br <=1440p)
+  if (mbs <= 36864ull && mbps <= 983040ull && br <= 300000000ull) return 15u;  // Level 5.1 (4K30)
+  if (mbs <= 36864ull && mbps <= 2073600ull && br <= 300000000ull) return 16u; // Level 5.2 (4K60)
+  return 17u;                                                                  // Level 6.0 (4K120)
 }
 
-constexpr uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps)
+constexpr uint32_t autoHevcLevel(uint32_t w, uint32_t h, uint32_t fps, uint32_t bitrate = 0)
 {
-  // HFI HEVC level indices (ITU-T H.265 Table A.8):
-  // L3.1=4, L4.0=5, L4.1=6, L5.0=7, L5.1=8, L5.2=9.
+  // HFI HEVC level indices (ITU-T H.265 Table A.8, Main tier MaxBR):
+  // L3.1=4 (10M), L4.0=5 (12M), L4.1=6 (20M), L5.0=7 (25M), L5.1=8 (40M), L5.2=9 (60M).
   const uint64_t px = uint64_t(w) * uint64_t(h);
   const uint64_t pps = px * (fps ? fps : 30u);
-  if (px <= 983040ull && pps <= 33423360ull) return 4u;   // Level 3.1 (720p30)
-  if (px <= 2228224ull && pps <= 66846720ull) return 5u;  // Level 4.0 (1080p30)
-  if (px <= 2228224ull && pps <= 133693440ull) return 6u; // Level 4.1 (1080p60)
-  if (px <= 8912896ull && pps <= 267386880ull) return 7u; // Level 5.0 (4K30)
-  if (px <= 8912896ull && pps <= 534773760ull) return 8u; // Level 5.1 (4K60)
-  return 9u;                                              // Level 5.2
+  const uint64_t br = bitrate;
+  if (px <= 983040ull && pps <= 33423360ull && br <= 10000000ull) return 4u;   // Level 3.1 (720p30)
+  if (px <= 2228224ull && pps <= 66846720ull && br <= 12000000ull) return 5u;  // Level 4.0 (1080p30)
+  if (px <= 2228224ull && pps <= 133693440ull && br <= 20000000ull) return 6u; // Level 4.1 (1080p60)
+  if (px <= 8912896ull && pps <= 267386880ull && br <= 25000000ull) return 7u; // Level 5.0 (4K30)
+  if (px <= 8912896ull && pps <= 534773760ull && br <= 40000000ull) return 8u; // Level 5.1 (4K60)
+  return 9u;                                                                    // Level 5.2
 }
 
 inline bool initEncLayout(session::Layout &layout, const Config &cfg)
@@ -526,7 +549,7 @@ class Session {
     auto drainQ2 = [&] {
       uint32_t bytes = 0;
       // Use o.tx so calling from failPkt() inside receive() never clobbers o.rx.
-      for (unsigned n = 0; n < 64u; ++n) {
+      for (unsigned n = 0; n < 256u; ++n) {
         if (hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [this] { o.hw.barrier(); })) break;
         char *line = reinterpret_cast<char *>(o.tx) + 16;
         if (!hfi::debugText(o.tx, bytes, line, sizeof o.tx - 16)) continue;
@@ -554,7 +577,7 @@ class Session {
   {
     if (o.ids.header == 0xffffffffu || o.ids.packet >= 0xfffffffeu) return fail(kErrHfi);
     const uint32_t cfgVal = kDebugConfigDefault;
-    const uint32_t lvlVal = kDebugLogErrFatalHigh;
+    const uint32_t lvlVal = cfg.diagDbgMask;
     hfi::begin(o.tx, 0u, o.ids);
     hfi::add(o.tx, kPropDebugConfig, 0u, kPayloadU32Enum, &cfgVal, 1u, o.ids, kPortNone);
     hfi::add(o.tx, kPropDebugLogLevel, 0u, kPayloadU32Enum, &lvlVal, 1u, o.ids, kPortNone);
@@ -630,8 +653,14 @@ class Session {
     const uint32_t fps = (cfg.fps >= 1u && cfg.fps <= 120u) ? cfg.fps : 30u;
     const uint32_t bitrate = cfg.bitrate < 250000u ? 250000u : (cfg.bitrate > 160000000u ? 160000000u : cfg.bitrate);
     const uint32_t gop = cfg.gop > 0u ? (cfg.gop - 1u) : 59u;
-    const uint32_t profile = isHevc ? 0u : 4u; // HEVC Main / AVC High
-    const uint32_t level = isHevc ? autoHevcLevel(w, h, fps) : autoLevel(w, h, fps);
+    const uint32_t flags = cfg.diagFlags;
+    const uint32_t pipeVal = (cfg.diagPipe >= 1u && cfg.diagPipe <= kEncPipes) ? cfg.diagPipe : kEncPipes;
+    const uint32_t stageVal = (cfg.diagStage >= 1u && cfg.diagStage <= 2u) ? cfg.diagStage : 2u;
+    const uint32_t profile = (cfg.diagProfile >= 0) ? uint32_t(cfg.diagProfile) : (isHevc ? 0u : 4u); // HEVC Main / AVC High
+    const uint32_t level = (cfg.diagLevel >= 0)
+                               ? uint32_t(cfg.diagLevel)
+                               : (isHevc ? autoHevcLevel(w, h, fps, bitrate) : autoLevel(w, h, fps, bitrate));
+    const uint32_t rcMode = (flags & kEncFlagUseCbr) ? kRateControlCbrCfr : kRateControlVbrCfr;
 
     // Session codec + input port (Port 2, RAW) properties. Encoders do NOT send CmdSubscribe.
     if (prop(kPropCodec, hfiCodecId(cfg.codec), kPortNone, kPayloadU32Enum) ||
@@ -639,7 +668,7 @@ class Session {
         prop(kPropRawResolution, rawRes, kPortRaw, kPayload32Packed) ||
         pairProp(kPropCropOffsets, 0u, 0u, kPortRaw) ||
         pairProp(kPropLinearStrideScanline, (yStr << 16) | yScan, (yStr << 16) | uvScan, kPortRaw) ||
-        prop(kPropSignalColorInfo, kColorInfoBt709LimitedDefault, kPortRaw, kPayload32Packed) ||
+        (!(flags & kEncFlagSkipColor) && prop(kPropSignalColorInfo, kColorInfoBt709LimitedDefault, kPortRaw, kPayload32Packed)) ||
         prop(kPropBufHostMaxCount, 64u, kPortRaw, kPayloadU32))
       return error;
 
@@ -649,17 +678,17 @@ class Session {
         prop(kPropFrameRate, fps << 16, kPortBitstream, kPayloadQ16) ||
         prop(kPropProfile, profile, kPortBitstream, kPayloadU32Enum) ||
         prop(kPropLevel, level, kPortBitstream, kPayloadU32Enum) ||
-        (isHevc && prop(kPropTier, 0u, kPortBitstream, kPayloadU32Enum)) ||
-        prop(kPropStage, 2u, kPortNone, kPayloadU32) ||
-        prop(kPropPipe, kEncPipes, kPortNone, kPayloadU32) ||
+        (isHevc && !(flags & kEncFlagSkipTier) && prop(kPropTier, 0u, kPortBitstream, kPayloadU32Enum)) ||
+        prop(kPropStage, stageVal, kPortNone, kPayloadU32) ||
+        prop(kPropPipe, pipeVal, kPortNone, kPayloadU32) ||
         prop(kPropSeqHeaderMode, kSeqHeaderPrefixWithSyncFrame, kPortBitstream, kPayloadU32Enum) ||
-        prop(kPropRateControl, kRateControlVbrCfr, kPortBitstream, kPayloadU32Enum) ||
-        prop(kPropTimeDeltaRc, 0u, kPortBitstream, kPayloadU32) ||
+        prop(kPropRateControl, rcMode, kPortBitstream, kPayloadU32Enum) ||
+        (!(flags & kEncFlagSkipTdRc) && prop(kPropTimeDeltaRc, 0u, kPortBitstream, kPayloadU32)) ||
         prop(kPropTotalBitrate, bitrate, kPortBitstream, kPayloadU32) ||
-        prop(kPropTotalPeakBitrate, bitrate, kPortBitstream, kPayloadU32) ||
+        (!(flags & kEncFlagSkipPeak) && prop(kPropTotalPeakBitrate, bitrate, kPortBitstream, kPayloadU32)) ||
         prop(kPropMaxGopFrames, gop, kPortBitstream, kPayloadU32) ||
         prop(kPropMaxBFrames, 0u, kPortBitstream, kPayloadU32) ||
-        (!isHevc && prop(kPropCabacSession, 1u, kPortBitstream, kPayloadU32)) ||
+        (!isHevc && !(flags & kEncFlagSkipCabac) && prop(kPropCabacSession, 1u, kPortBitstream, kPayloadU32)) ||
         prop(kPropBufHostMaxCount, 64u, kPortBitstream, kPayloadU32))
       return error;
 
@@ -670,12 +699,16 @@ class Session {
     };
     if (queueInternal(kBufArp) ||
         queueInternal(session::Bin) ||
-        prop(kPropComvBufCount, kEncSlots, kPortBitstream, kPayloadU32) ||
+        (!(flags & kEncFlagSkipComvCnt) && prop(kPropComvBufCount, kEncSlots, kPortBitstream, kPayloadU32)) ||
         queueInternal(session::Comv) ||
         queueInternal(session::NonComv) ||
         queueInternal(session::Line) ||
         queueInternal(session::Dpb))
       return error;
+
+    o.hw.note("VEnc start sid %08x codec %u raw %ux%u bs %ux%u crop %ux%u fps %u br %u prof %u lvl %u stg %u pipe %u rc %u dbg %#x flags %#x",
+              sessionId, hfiCodecId(cfg.codec), w, h, cw, ch, cropRight, cropBottom, fps, bitrate,
+              profile, level, stageVal, pipeVal, rcMode, cfg.diagDbgMask, flags);
 
     // Start both ports (RAW=2 then BITSTREAM=1), wait for BOTH ACKs, then pre-queue BITSTREAM output buffers.
     if (tx(CmdStart, kHfiHostIntr | kHfiHostResponse, kPortRaw, kPayloadNone) ||
