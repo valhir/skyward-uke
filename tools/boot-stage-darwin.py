@@ -115,6 +115,8 @@ def main():
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
                  "DarwinBundle.h"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
+    for name in ("boot_guard.h", "trial_boot.h", "nvram_layout.h"):
+        shutil.copyfile(repo / "boot/guard" / name, driver / name)
     muyu_dir = driver / "muyu"
     muyu_dir.mkdir()
     for name in ("MuyuCore.h", "MuyuCore.c", "MuyuMemoryFdt.h", "MuyuMemoryFdt.c", "MuyuBoardReserved.h",
