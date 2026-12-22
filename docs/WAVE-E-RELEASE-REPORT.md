@@ -40,8 +40,8 @@ Numbers for Waves A–E come directly from the recorded live JSON reports (`docs
 1. **Display Cold Sleep (`piano-dpu-panel=2`) & RPMh Deep Sleep (`aosd/cxsd/ddr`):**
    - `winZ21` remained at `panel_level=1` because 3 SM8635 `dispcc@0af00000` gates (`PLL`/`aux RCG`/`CFG_GDSCR`) remained fail-closed in `DpuCold.h` pending silicon verification.
    - `aosd/cxsd/ddr` read `0/0/0` (`@0x48/0x68/0x88`) under AC=1 with `panel_level=1`; re-test on battery (`ac=0`) is pending `piano-dpu-panel=2` dropping MMCX.
-2. **WindowServer Post-Wake Restart (`PID 167→772`):**
-   - Observed once on Wave D Stage 2 wake (and Stage 1 20 s wake) despite `pst=0` / `fail=0` / zero `clientClose` timeouts; tracked in Wave E (`we2-ws-wake-fix`).
+2. **WindowServer Post-Wake Restart (`PID 167→772`):** *(Resolved in Wave E / `winZ23`)*
+   - Fixed by E2 (`be3112a`, `NativeAdrenoSuspendGate`); verified **3/3** intact on `winZ22` (`PID 167 → 167 → 167 → 167`) and **2/2** intact on `winZ23` (`PID 167 → 167 → 167`), with **0 new `.ips` crash reports**.
 3. **Environment-Gated Benchmarks (not run in Wave D live):**
    - Wi-Fi associated AP throughput & <1 s directed fast-rejoin (`en0` inactive, no lab AP).
    - Unlocked 3R drag bench & 144 Hz / HiDPI A/B (`IOConsoleLocked=Yes`).
@@ -87,3 +87,18 @@ Numbers for Waves A–E come directly from the recorded live JSON reports (`docs
 - [ ] Confirm stock `boot_a` backup integrity (`2e9d93a3...`, 96 MiB) is accessible on host
 - [ ] Confirm `muyu-esp.fd` SHA-256 matches `fef1afce7bdf882186d1da1b429491532f9dfd8cfe1e5143e7c8fe9d3ca722ec`
 - [ ] Keep `winZ22-16k-safe-nosleep.plist` staged on ESP alongside `winZ22-16k-daily.plist`
+
+## 4. `winZ23-16k` (`v-z23`) Addendum
+
+- **Code Head / Tag:** `a309f80` / `v-z23` (merges `3a424a4` F1 `4c4d4af` review `f0e72efd SIGN-OFF`, `a309f80` F2 `2666641` review `320a1873 SIGN-OFF`).
+- **Artifacts:** `BOOT-winZ23-16k.BIN` (`ee2a843d506d25d673c9feb1d489f3331d7a3a9c24e4841d009a0e5ac61dfe90`), delta from `winZ22` `572,344 B` (`411` 4K blocks, `0.30%`), `BOOT.PREV.BIN` = `winZ22` (`3e64b83e...`), `boot_a` untouched.
+- **Checks:** `pr-check --quick` **14/14 PASS (5.04 s)**; `pr-check --preflash` **15/15 PASS (5.29 s)**.
+- **Expanded `MuyuDispccProbe` & `MuyuQseedVer`:** Captured `0x8000..0x84fc` (`rcg_nz=52/73`, `rcg2_nz=22/247`), `0xc000..0xc03c` (`2/16`), `0xe000..0xe080` (`18/33`), `f000=0`, 11-word `pll@0000`/`pll@1000`, and `VIG0` QSEED `0x3003` (`a10..a1c=0x00200000`, `a20=0x03070307`, `a4c=0x80000000`). `kCliffsPllOffsetsVerified=true` and `kCliffsGdscCfgVerified=true` are unlocked; `kCliffsAuxClocksVerified=false` remains intentionally fail-closed until the exact 9-RCG mapping in `0x8000..0x84fc` is decoded (`piano-dpu-panel-level=1`, `aosd/cxsd/ddr=0/0/0`).
+- **`PianoVideo` Real HW Decode Proof (`AppleVideoToolboxParavirtualizationDriver`):** Previous `before=no after=no` was a bench query mismatch (`PianoVideo` vs registered `AppleVideoToolboxParavirtualizationDriver`). Live `video-vt-bench` (`bf6a2668...`) proved HW decode with **0 errors / 0 drops / 0 quarantine** (`irq-active=1`, cumulative `dec_sessions=23, dec_frames=32, messages=207, sent=189`):
+  - **1080p H.264 (8 f):** `dec` HW `14.04 fps` (`msgs=+50, dec=+8`); `enc` SW `2.63 fps` (`enc_sessions=+0`).
+  - **1080p HEVC (8 f):** `dec` HW `7.42 fps` (`msgs=+40, dec=+8`); `enc` SW `0.91 fps` (`enc_sessions=+0`).
+  - **4K H.264 (6 f):** `dec` HW `5.23 fps` (`msgs=+34, dec=+6`); `enc` SW `0.75 fps` (`enc_sessions=+0`).
+  - **AV1 probe:** `av1_hw_decode=true`, `session_ok=true`, `session_status=0`, `hw_decoder_used=true`.
+  - **VP9 probe:** `vp9_hw_decode=false`, `session_status=-12906` (`kVTCouldNotFindVideoDecoderErr` — kernel `vp9-enabled=1`, guest VT plugin not yet advertising VP9).
+- **Daily `2×45 s` `s2idle` PASS (`w22-daily-probe.plist`, `afe8baa1...`):** `kern.boottime=1797917480` unchanged, `16384 B` pages, `12,067,356,672 B` RAM, `WindowServer` PID `167 → 167 → 167` (0 new `.ips`), `sus=2 res=2 fail=0 cold=2 cxcol=2 err=0 ms=70 pst=0`, `90002 ms`, `rail-pc=28 l3-off=30`, `rtc:8`, `LLCC 178/177`, `battery 31.6→31.2 °C`, `soc=42.4 °C`, `MuyuTouch peeks=0`, `Wi-Fi MBI irqs=1358 empty=0`. Persistent soak script installed at `/Users/muyu/s2idle-soak.sh`.
+- **Full record:** `docs/perf-history/2026-12-22-winZ23-panel2-video-live.json`.
