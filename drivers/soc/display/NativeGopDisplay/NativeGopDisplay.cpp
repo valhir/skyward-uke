@@ -62,6 +62,7 @@
 #include "../PianoBacklight/PianoBacklightClient.h"
 #include "../PianoTouch/PianoTouchClient.h"
 #include "GopRefresh.h"                        // the fixed refresh contract (native-gop-display-120=1; tests/gop_host.cpp)
+#include "GopEarlyDone.h"                      // frame arrival/late-frame histogram + opt-in adaptive early_done
 #include "SwapChainTimeline.h"                 // 120 Hz triple-buffered swap_wait retirement & VBlank timeline
 #include "GopColorLog.h"                       // the Night Shift observer (native-gop-display-color-log=1; tests/gop_host.cpp)
 #include "GopFrameInfo.h"                      // FrameInfo key enumeration (tests/gop_host.cpp)
@@ -693,9 +694,17 @@ private:
     void publishDisplayPower(bool on);
     void backlightCallout(bool on);
     void setPanelPower(bool on, uintptr_t system, uintptr_t api);
-    void swapBrightness(const uint8_t *rec);   // 2026-11-21: the swap's nits to PianoBacklight
+    void swapBrightness(const uint8_t *rec);   // 2026-11-21: lockless capture of the swap's nits (27.3 verified 0x3b4/0x3be)
+    void drainSwapBrightness();                // work-loop drain to PianoBacklight (no IORegistry/callout on swap_submit)
+    int32_t fPendingSwapNits = 0;
+    bool fPendingSwapNitsValid = false;
+    uint32_t fSwapNitsRejected = 0;
     int32_t fSwapNitsLast = -1;
     uint32_t fSwapNitsSent = 0;
+    gopearly::State *fEarlyDone = nullptr;   // points to gEarlyDone for !fExternal (keeps sizeof(NativeGopDisplay) <= 16 KiB)
+    bool fEarlyScreenHeld = false;
+    bool fInVblTick = false;
+    uint32_t fEarlyHoldMs = gopearly::kDefaultHoldMs;
     // Zero-copy flips (boot-arg native-gop-display-flip=1, with PianoDpu's piano-dpu=2 piano-dpu-flip=4; docs/drivers/dpu.md §4.1;
     // without the argument nothing of this runs): the copy thread hands a swap's surface, after the GPU fence wait, to PianoDpu's
     // "PianoDpuFlip" (package/PianoDpu/PianoDpuFlipClient.h), found by class like the GPU; refused, it copies the surface as before
@@ -906,6 +915,77 @@ static void registerFlipLosslessSysctl()
     o.oid_version = SYSCTL_OID_VERSION;
     o.oid_refcnt = 0;
     sysctl_register_oid(&o);
+}
+
+namespace {
+volatile uint32_t gEarlyDoneMode = gopearly::kModeOff;
+gopearly::State gEarlyDone;
+IOLock *gFrameHistLock = nullptr;
+char gFrameHistBuf[256] = "mode=0 on=0 early=0 late=0 eng=0 arrivals=0 ahead=0 arr=0/0/0/0/0/0/0/0/0 lat=0/0/0/0";
+struct sysctl_oid gOidEarlyDone;
+struct sysctl_oid gOidFrameHist;
+bool gOidEarlyDoneRegistered = false;
+
+int sysctlEarlyDone(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    int v = int(__atomic_load_n(&gEarlyDoneMode, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v < 0 || v > int(gopearly::kModeAdaptive))
+        return EINVAL;
+    __atomic_store_n(&gEarlyDoneMode, uint32_t(v), __ATOMIC_RELEASE);
+    IOLog("NativeGopDisplay: early_done mode=%d (machdep.native_gop_display_early_done)\n", v);
+    return 0;
+}
+
+int sysctlFrameHist(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+    char copy[256];
+    if (gFrameHistLock) {
+        IOLockLock(gFrameHistLock);
+        strlcpy(copy, gFrameHistBuf, sizeof copy);
+        IOLockUnlock(gFrameHistLock);
+    } else {
+        strlcpy(copy, "unavailable", sizeof copy);
+    }
+    return sysctl_handle_string(oidp, copy, sizeof copy, req);
+}
+}  // namespace
+
+static void registerEarlyDoneSysctls()
+{
+    if (gOidEarlyDoneRegistered)
+        return;
+    gOidEarlyDoneRegistered = true;
+    gFrameHistLock = IOLockAlloc();
+    struct sysctl_oid &oe = gOidEarlyDone;
+    oe.oid_parent = &sysctl__machdep_children;
+    oe.oid_number = OID_AUTO;
+    oe.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oe.oid_arg1 = nullptr;
+    oe.oid_arg2 = 0;
+    oe.oid_name = "native_gop_display_early_done";
+    oe.oid_handler = sysctlEarlyDone;
+    oe.oid_fmt = "I";
+    oe.oid_descr = "NativeGopDisplay: layer-0 early completion (0=off default, 1=always, 2=adaptive)";
+    oe.oid_version = SYSCTL_OID_VERSION;
+    oe.oid_refcnt = 0;
+    sysctl_register_oid(&oe);
+
+    struct sysctl_oid &oh = gOidFrameHist;
+    oh.oid_parent = &sysctl__machdep_children;
+    oh.oid_number = OID_AUTO;
+    oh.oid_kind = static_cast<int>(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oh.oid_arg1 = nullptr;
+    oh.oid_arg2 = 0;
+    oh.oid_name = "native_gop_display_frame_hist";
+    oh.oid_handler = sysctlFrameHist;
+    oh.oid_fmt = "A";
+    oh.oid_descr = "NativeGopDisplay: frame arrival and late-frame histogram (read-only)";
+    oh.oid_version = SYSCTL_OID_VERSION;
+    oh.oid_refcnt = 0;
+    sysctl_register_oid(&oh);
 }
 
 namespace {
@@ -1155,14 +1235,14 @@ bool NativeGopDisplay::start(IOService *provider)
     nanoseconds_to_absolutetime(1000000000ull, &fFramePropIntervalAbs);
     setProperty("frames-shown", uint64_t(0), 64);
     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
-    fStatusLog = 0;
+    fStatusLog = 1;
     PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
     fFrameInfoEnabled = MuyuConfig::get("native-gop-frameinfo", uint32_t(1)) != 0u;
     IORegistryEntry *node = adtNode(provider);
     GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
     uint64_t number = 0;
     fRefreshHz = adtNumber(node, "refresh-hz", &number) ? static_cast<uint32_t>(number) : 60;
-    uint32_t contract = 0;
+    uint32_t contract = 1;
     PE_parse_boot_argn("native-gop-display-120", &contract, sizeof(contract));
     fRefreshContract = contract == 1 && !fExternal;   // D6's second display keeps its own timing (fFake.hz)
     if (fRefreshContract)
@@ -1170,6 +1250,7 @@ bool NativeGopDisplay::start(IOService *provider)
     PE_parse_boot_argn("native-gop-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
         fRefreshHz = 60;
+    fVrrMinHz = fExternal ? 0 : 24;
     if (!fExternal)
         PE_parse_boot_argn("native-gop-display-vrr-min-hz", &fVrrMinHz, sizeof(fVrrMinHz));
     uint32_t explicitFalse = 0;
@@ -1178,7 +1259,7 @@ bool NativeGopDisplay::start(IOService *provider)
     uint32_t modes = 0;
     PE_parse_boot_argn("piano-dpu-modes", &modes, sizeof(modes));
     fDpuModeHz = fExternal ? 0 : pianodpu::modes::bootModeHz(modes);
-    uint32_t builtin = 0;
+    uint32_t builtin = 1;
     PE_parse_boot_argn("native-gop-display-builtin", &builtin, sizeof(builtin));
     fBuiltin = builtin == 1 && !fExternal;   // D6's second display stays external
     fWidthMM = adtNumber(node, "panel-width-mm", &number) ? static_cast<uint32_t>(number) : 239;
@@ -1237,14 +1318,27 @@ bool NativeGopDisplay::start(IOService *provider)
     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
     fCopyMode = kCopyCachedRead;
     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
-    fCopyThreads = 4;
+    fCopyThreads = 6;
     PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
     if (fCopyThreads < 1 || fCopyThreads > 6)
-        fCopyThreads = 4;
+        fCopyThreads = 6;
     if (!fExternal) {
         __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
         registerNativeGopCopyThreadsSysctl();
         fCopyThreadsSysctl = true;
+        uint32_t earlyMode = gopearly::kModeOff;
+        PE_parse_boot_argn("native-gop-display-early-done", &earlyMode, sizeof(earlyMode));
+        if (earlyMode > gopearly::kModeAdaptive)
+            earlyMode = gopearly::kModeOff;
+        uint32_t holdMs = gopearly::kDefaultHoldMs;
+        PE_parse_boot_argn("native-gop-display-early-hold-ms", &holdMs, sizeof(holdMs));
+        if (holdMs < gopearly::kMinHoldMs) holdMs = gopearly::kMinHoldMs;
+        if (holdMs > gopearly::kMaxHoldMs) holdMs = gopearly::kMaxHoldMs;
+        fEarlyHoldMs = holdMs;
+        fEarlyDone = &gEarlyDone;
+        fEarlyDone->init(earlyMode, goprefresh::periodNs(fRefreshHz), uint64_t(holdMs) * 1000000ull, 1000000ull);
+        __atomic_store_n(&gEarlyDoneMode, earlyMode, __ATOMIC_RELEASE);
+        registerEarlyDoneSysctls();
         fTrace = &gDisplayTrace;
         if (!gDisplayTraceRegistered) {
             erhaiTraceRegister(gDisplayTraceOids, "erhai_trace_display_on", "erhai_trace_display", displayTraceControl, displayTraceRead);
@@ -1298,6 +1392,7 @@ bool NativeGopDisplay::start(IOService *provider)
     unsigned backlight = 2;
     PE_parse_boot_argn("erhai-backlight", &backlight, sizeof(backlight));
     fBacklightCallout = backlight >= 2 && !fExternal;
+    fDpuPcc = fExternal ? 0 : 2;
     if (!fExternal)
         PE_parse_boot_argn("piano-dpu-pcc", &fDpuPcc, sizeof(fDpuPcc));
     unsigned colorLog = 0;
@@ -1312,7 +1407,7 @@ bool NativeGopDisplay::start(IOService *provider)
     } else if (fColorLog)
         GOPLOG("color log: set_matrix (slot 309) and setBrightnessCorrection (slot 314) logged, then answered unsupported as the "
                "family does (native-gop-display-color-log=1; nothing applied)\n");
-    unsigned dpuPanel = 0;
+    unsigned dpuPanel = 2;
     PE_parse_boot_argn("piano-dpu-panel", &dpuPanel, sizeof(dpuPanel));
     fDpuPanel = gopcompose::dpuPanelEnabled(dpuPanel, fExternal);
     if (fDpuPanel) {
@@ -1342,7 +1437,7 @@ bool NativeGopDisplay::start(IOService *provider)
            fCopyThreads);
     // Flip mode is on by default where PianoDpu serves flips (piano-dpu=2 with piano-dpu-flip=4 or more, 2026-11-12): the ladder's
     // last step needs no argument of this driver; native-gop-display-flip=0 keeps the copy, =1 asks PianoDpu whatever its level.
-    unsigned dpuLevel = 2, dpuFlip = 1;
+    unsigned dpuLevel = 2, dpuFlip = 4;
     PE_parse_boot_argn("piano-dpu", &dpuLevel, sizeof(dpuLevel));
     PE_parse_boot_argn("piano-dpu-flip", &dpuFlip, sizeof(dpuFlip));
     unsigned flip = dpuLevel >= 2 && dpuFlip >= 4 ? 1 : 0;
@@ -1359,7 +1454,7 @@ bool NativeGopDisplay::start(IOService *provider)
         fDefer = gopcompose::kDeferAlways;
         GOPLOG("flip mode (native-gop-display-flip): each swap's surface to PianoDpu's flip (piano-dpu=2 "
               "piano-dpu-flip=4), copied when refused or while a cursor is on the panel; a swap completes once on the panel\n");
-        unsigned lossless = 0;
+        unsigned lossless = 1;
         PE_parse_boot_argn("native-gop-display-flip-lossless", &lossless, sizeof(lossless));
         __atomic_store_n(&gFlipLossless, lossless ? 1u : 0u, __ATOMIC_RELEASE);
         if (lossless)
@@ -1831,13 +1926,15 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
         display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
     if (display->fExternal || !display->fHwVsyncLive)
         display->recordVblankEdge(now, display->fTickRuns);
+    display->fInVblTick = true;
     display->swap_begin_gated();
+    display->fInVblTick = false;
 }
 
 // AppleParavirtDisplay::clean_queue_gated: whether a queued swap is ready to be programmed.
 bool NativeGopDisplay::clean_queue_gated()
 {
-    if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
+    if (at<IOMFBSwapIORequest *>(this, kCurrentSwap) || fEarlyScreenHeld || !at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         return false;
     uint32_t queued[32];
     unsigned count = 0;
@@ -1876,6 +1973,22 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(goprefresh::VblSource::Stopped), __ATOMIC_RELEASE);
         fVBLDue = 0;
         return kIOReturnSuccess;
+    }
+    if (fEarlyDone) {
+        drainSwapBrightness();
+        fEarlyDone->setMode(__atomic_load_n(&gEarlyDoneMode, __ATOMIC_ACQUIRE));
+        fEarlyDone->period = goprefresh::periodNs(fRefreshHz);
+    }
+    uint64_t earlyNowNs = 0;
+    const bool wasEarlyHeld = fEarlyScreenHeld;
+    if (fEarlyDone) {
+        absolutetime_to_nanoseconds(mach_absolute_time(), &earlyNowNs);
+        if (fInVblTick) {
+            fEarlyScreenHeld = false;
+        } else if (IOMFBSwapIORequest *first = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
+            if (at<uint32_t>(first, kSwapLayers) & 1u)
+                fEarlyDone->onArrival(earlyNowNs, at<IOMFBSwapIORequest *>(first, kSwapNext) == nullptr);
+        }
     }
     uint64_t frames = fFrames;
     bool timedHeld = false;
@@ -1937,6 +2050,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         case gopcompose::QueueTick::Idle:
             break;
         }
+    }
+    if (fEarlyDone && fInVblTick) {
+        const bool hadFrame = wasEarlyHeld || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr;
+        const bool served = (fFrames != frames) || (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr);
+        fEarlyDone->onTick(earlyNowNs, hadFrame, served);
     }
     // About every 10 s while swaps arrive (by the clock since 2026-11-12: the tick stops while nothing moves, so counting its calls no
     // longer measures time; a period that spans such a stop is longer, and its length is logged).
@@ -2078,6 +2196,39 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fFenceWaits = fFenceWaitNs = fFenceWaitMaxNs = 0;
         fPeakFps = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
+        if (fEarlyDone) {
+            char histLine[256];
+            fEarlyDone->formatSummary(histLine, sizeof histLine, earlyNowNs, true);
+            if (gFrameHistLock) {
+                IOLockLock(gFrameHistLock);
+                strlcpy(gFrameHistBuf, histLine, sizeof gFrameHistBuf);
+                IOLockUnlock(gFrameHistLock);
+            }
+            if (fEarlyDone->arrivals || fEarlyDone->late || fEarlyDone->early) {
+                char winLine[256];
+                fEarlyDone->formatSummary(winLine, sizeof winLine, earlyNowNs, false);
+                GOPSTATUS("frame-hist: %s\n", winLine);
+            }
+            char arrBuf[128], latBuf[64];
+            const auto *a = fEarlyDone->totalArr;
+            const auto *lt = fEarlyDone->totalLat;
+            snprintf(arrBuf, sizeof arrBuf, "%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",
+                     (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2],
+                     (unsigned long long)a[3], (unsigned long long)a[4], (unsigned long long)a[5],
+                     (unsigned long long)a[6], (unsigned long long)a[7], (unsigned long long)a[8]);
+            snprintf(latBuf, sizeof latBuf, "%llu/%llu/%llu/%llu",
+                     (unsigned long long)lt[0], (unsigned long long)lt[1],
+                     (unsigned long long)lt[2], (unsigned long long)lt[3]);
+            setProperty("gop-frame-arrival-hist", arrBuf);
+            setProperty("gop-late-frame-hist", latBuf);
+            setProperty("gop-early-done-mode", uint64_t(fEarlyDone->mode), 32);
+            setProperty("gop-early-done-count", fEarlyDone->totalEarly, 64);
+            setProperty("gop-late-frame-count", fEarlyDone->totalLate, 64);
+            setProperty("gop-early-done-engages", fEarlyDone->totalEngages, 64);
+            setProperty("gop-frame-arrivals", fEarlyDone->totalArrivals, 64);
+            setProperty("gop-frame-ahead", fEarlyDone->totalAhead, 64);
+            fEarlyDone->nextWindow();
+        }
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
     if (!fExternal) {
@@ -2644,6 +2795,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         wakeSwapWaiters();
     if (!on && !fExternal) {
         dpuVsyncDisable();
+        if (fEarlyDone) fEarlyDone->resetTiming();
+        fEarlyScreenHeld = false;
         fPeriodTracker.reset();
         fVblClientGate.reset();
         __atomic_store_n(&fVblGraceLeftLast, 0u, __ATOMIC_RELAXED);
@@ -2651,15 +2804,8 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
         __atomic_store_n(&fCalibratedPeriodAbs, 0ull, __ATOMIC_RELEASE);
         fLastVsyncNotifyAbs = 0;
     }
-    // y12m merge (M4 + M5): with piano-dpu-panel=1|2 the copy worker hands the transition to PianoDpu synchronously (setPanelPower,
-    // M5a), and PianoDpu replays Night Shift inside that wake; Night Shift alone keeps M4's notify from this gate
-    if (!fDpuPanel && fDpuNightShift) {   // PCC replay only (PianoDpu's thread)
-        IOService *dpu = dpuService(true);
-        if (dpu)
-            dpu->callPlatformFunction("PianoDpuPanel", false, reinterpret_cast<void *>(uintptr_t(on)), nullptr, nullptr, nullptr);
-        else
-            GOPLOG("display %s: no PianoDpu service (Night Shift needs piano-dpu>=1)\n", on ? "on" : "off");
-    }
+    // With piano-dpu-panel=1|2 the copy worker hands transitions to PianoDpu synchronously (setPanelPower); without it,
+    // PianoDpu tracks display power and replays Night Shift automatically from piano-display-power via DisplayFollow.
     powerstate_notify(true, on);
     if (on && !fDpuPanel && (fVblStopped || fVblIdle))
         swap_begin_gated();
@@ -2718,8 +2864,9 @@ static inline int32_t swapNitsFixed(uint64_t bits)
     return shift <= -64 ? 0 : (mantissa >> -shift) > uint64_t(INT32_MAX) ? INT32_MAX : int32_t(mantissa >> -shift);
 }
 
-// 2026-11-21: a swap that carries WindowServer's brightness (CoreBrightness's slider, keys and ramps) hands the nits, as 16.16,
-// to PianoBacklight, which clamps, tells the user's moves from the ramps and applies them (BRIGHTNESS-SLIDER.md).
+// 2026-11-21 / SnapAdreno lockless pattern: capture WindowServer's brightness from the verified macOS 27.3
+// (26C5035r) IOMFBSwapRec offsets (+0x3b4 flag, +0x3be double) atomically on swap_submit with zero locks,
+// zero callouts and zero IORegistry writes; drain on the work loop in swap_begin_gated().
 void NativeGopDisplay::swapBrightness(const uint8_t *rec)
 {
     if (!kRecBrightnessKnown || !(rec[kRecBrightnessSet] & 1))
@@ -2727,14 +2874,26 @@ void NativeGopDisplay::swapBrightness(const uint8_t *rec)
     uint64_t bits = 0;
     memcpy(&bits, rec + kRecBrightnessNits, sizeof bits);
     const bool zero = (bits << 1) == 0;
-    if (!zero && ((bits >> 63) || ((bits >> 52) & 0x7ffu) == 0x7ffu))
+    if (!zero && ((bits >> 63) || ((bits >> 52) & 0x7ffu) == 0x7ffu)) {
+        __atomic_fetch_add(&fSwapNitsRejected, 1u, __ATOMIC_RELAXED);
         return;
+    }
     const int32_t decoded = swapNitsFixed(bits);
     const int32_t fixed = !zero && !decoded ? 1 : decoded;
+    __atomic_store_n(&fPendingSwapNits, fixed, __ATOMIC_RELEASE);
+    __atomic_store_n(&fPendingSwapNitsValid, true, __ATOMIC_RELEASE);
+}
+
+void NativeGopDisplay::drainSwapBrightness()
+{
+    if (!__atomic_exchange_n(&fPendingSwapNitsValid, false, __ATOMIC_ACQ_REL))
+        return;
+    const int32_t fixed = __atomic_load_n(&fPendingSwapNits, __ATOMIC_ACQUIRE);
     if (fixed == fSwapNitsLast)
         return;
     IOService *backlight = backlightService();
-    if (!backlight) return;
+    if (!backlight)
+        return;
     const IOReturn r = backlight->callPlatformFunction("ErhaiBacklightNits", false, reinterpret_cast<void *>(uintptr_t(uint32_t(fixed))),
                                                         nullptr, nullptr, nullptr);
     if (r == kIOReturnSuccess) {
@@ -2997,9 +3156,17 @@ void NativeGopDisplay::program_hardware_gated()
     }
     // The job and the completion rule in one step under the lock: the copy thread cannot take a job that reads a surface this swap
     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
+    uint64_t earlyProgNs = 0;
+    const bool tryEarlyDone = fEarlyDone && !fFlipMode && (layers.mask & 1u) && fDefer == gopcompose::kDeferAlways;
+    bool earlyDoneActive = false;
+    if (tryEarlyDone) {
+        absolutetime_to_nanoseconds(mach_absolute_time(), &earlyProgNs);
+        earlyDoneActive = fEarlyDone->active(earlyProgNs);
+    }
+    const uint32_t effectiveDefer = earlyDoneActive ? uint32_t(gopcompose::kDeferWhenRead) : fDefer;
     retainJob(job);
     IOLockLock(fCopyLock);
-    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer);
+    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, effectiveDefer);
     const bool wait = admission.waitSerial && fDoneSerial < admission.waitSerial;
     if (wait)
         fWaitSerial = admission.waitSerial;
@@ -3025,6 +3192,10 @@ void NativeGopDisplay::program_hardware_gated()
         fWaitingSwap = swap;
         fDeferStart = mach_absolute_time();
         return;
+    }
+    if (earlyDoneActive) {
+        fEarlyScreenHeld = true;
+        fEarlyDone->completed();
     }
     swap_complete_gated();
 }

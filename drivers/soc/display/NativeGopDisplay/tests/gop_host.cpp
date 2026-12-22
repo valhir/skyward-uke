@@ -44,6 +44,7 @@
 #include "GopFrameInfo.h"
 #include "GopPanelPower.h"
 #include "GopRefresh.h"
+#include "GopEarlyDone.h"
 #include "GopShotDiagnostics.h"
 #include "../SwapChainTimeline.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"           // pianoPrepareSurface: how the copy's kept maps prepare a surface
@@ -3088,10 +3089,59 @@ static void testWimgMapPolicyAndPr18AndThrottle()
   CHECK(!shouldPublishFrameProperty(2, 100 + kOneSec, 0, 0)); // disabled interval
 }
 
+static void testEarlyDone()
+{
+  constexpr uint64_t kMs = 1000000ull;
+  constexpr uint64_t kPeriod = 8333333ull;   // 120 Hz
+  constexpr uint64_t kHold = 500ull * kMs;
+
+  // Mode 0 (default): off, never active, still records read-only arrival & late histograms.
+  gopearly::State s;
+  s.init(gopearly::kModeOff, kPeriod, kHold, kMs);
+  CHECK(s.mode == gopearly::kModeOff && !s.active(0));
+  s.onTick(100 * kMs, true, false);   // missed tick
+  CHECK(s.onArrival(103 * kMs, true)); // 3 ms late -> bin arr[1], lat[1]
+  CHECK(s.late == 1 && s.arrivals == 1 && s.engages == 0 && !s.active(103 * kMs));
+  CHECK(s.arr[1] == 1 && s.lat[1] == 1);
+  // Second arrival before next tick must NOT double-count late frame.
+  CHECK(!s.onArrival(105 * kMs, true));
+  CHECK(s.late == 1 && s.arrivals == 2 && s.arr[2] == 1);
+  // Non-alone arrival increments ahead only.
+  CHECK(!s.onArrival(106 * kMs, false));
+  CHECK(s.ahead == 1 && s.arrivals == 2);
+
+  // Mode 1 (always): always active.
+  s.setMode(gopearly::kModeAlways);
+  CHECK(s.active(0) && s.active(10000 * kMs));
+  s.completed();
+  CHECK(s.early == 1 && s.totalEarly == 1);
+
+  // Mode 2 (adaptive): inactive until late frame, engages for hold duration, then expires.
+  s.init(gopearly::kModeAdaptive, kPeriod, kHold, kMs);
+  CHECK(!s.active(10 * kMs));
+  s.onTick(20 * kMs, true, false);
+  CHECK(s.onArrival(21 * kMs, true));   // 1 ms late -> bin arr[0], lat[0]
+  CHECK(s.engages == 1 && s.active(21 * kMs) && s.active(520 * kMs));
+  CHECK(!s.active(521 * kMs));
+  // Window rollover preserves totals while clearing current window.
+  s.nextWindow();
+  CHECK(s.arrivals == 0 && s.late == 0 && s.totalArrivals == 1 && s.totalLate == 1);
+  // resetTiming clears engagement without touching cumulative totals.
+  s.resetTiming();
+  CHECK(!s.active(21 * kMs) && s.totalEngages == 1);
+  // Summary formatting fits safely inside 256-byte sysctl buffer.
+  char buf[256];
+  const int n = s.formatSummary(buf, sizeof buf, 100 * kMs, true);
+  CHECK(n > 0 && size_t(n) < sizeof buf);
+  CHECK(std::strstr(buf, "mode=2 on=0") != nullptr);
+  CHECK(std::strstr(buf, "late=1 eng=1 arrivals=1") != nullptr);
+}
+
 int main()
 {
     testPresentationContent();
     testFrameInfo();
+    testEarlyDone();
     testFlipResultFatalContract();
     testShotBusyDiagnostics();
     testRefreshContract();

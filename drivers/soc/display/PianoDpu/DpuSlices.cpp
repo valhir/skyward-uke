@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <libkern/libkern.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
@@ -236,6 +237,7 @@ struct Shared {
   pcc::State color;
   pcc::NightShift night;
   bool replayColor = false;
+  bool displayWake = false;
   bool colorDirty = false;
   uint32_t matrixCalls = 0, matrixRefused = 0, gammaCalls = 0, gammaFits = 0, swapCalls = 0, panelCalls = 0;
   uint64_t lastRaw[9] = {};
@@ -654,9 +656,87 @@ void pccStart()
   }
 }
 
-void pccUpdate(bool force, const char *why)
+// Lock-free display-power follower (ported from yzddmr6/onepluspad-2pro-macos f16db37):
+// tracks NativeGopDisplay's "piano-display-power" property to gate PCC updates while dark
+// and trigger an automatic Night Shift / PCC replay on display wake (panel=0 or panel=2).
+struct DisplayFollow {
+  static constexpr int32_t kUnknown = -1, kOff = 0, kOn = 1;
+  volatile int32_t state = kUnknown;
+  IONotifier *matchNotifier = nullptr;
+  IONotifier *interestNotifier = nullptr;
+  IOService *display = nullptr;
+
+  bool dark() const { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == kOff; }
+
+  void handleProperty(IOService *svc)
+  {
+    if (!svc) return;
+    OSObject *prop = svc->copyProperty("piano-display-power");
+    OSBoolean *b = OSDynamicCast(OSBoolean, prop);
+    if (b) {
+      const int32_t next = b->getValue() ? kOn : kOff;
+      const int32_t prev = __atomic_exchange_n(&state, next, __ATOMIC_ACQ_REL);
+      if (next == kOn && prev != kOn && (gA.pcc || gA.nightShift)) {
+        if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+          IOLockLock(lock);
+          gS.displayWake = gS.wake = true;
+          IOLockWakeup(lock, &gS, false);
+          IOLockUnlock(lock);
+        }
+      }
+    }
+    if (prop) prop->release();
+  }
+
+  static IOReturn onInterest(void *target, void *, UInt32 msgType, IOService *provider, void *msgArg, vm_size_t)
+  {
+    auto *self = static_cast<DisplayFollow *>(target);
+    if (!self || msgType != kIOMessageServicePropertyChange) return kIOReturnSuccess;
+    const char *key = static_cast<const char *>(msgArg);
+    if (key && !strcmp(key, "piano-display-power")) self->handleProperty(provider);
+    return kIOReturnSuccess;
+  }
+
+  static bool onMatch(void *target, void *, IOService *svc, IONotifier *)
+  {
+    auto *self = static_cast<DisplayFollow *>(target);
+    if (!self || !svc || self->display) return true;
+    IOService *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&self->display, &expected, svc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return true;
+    svc->retain();
+    self->interestNotifier = svc->registerInterest(gIOGeneralInterest, onInterest, self, nullptr);
+    self->handleProperty(svc);
+    return true;
+  }
+
+  bool start()
+  {
+    if (matchNotifier) return true;
+    OSDictionary *matching = IOService::serviceMatching("NativeGopDisplay");
+    if (!matching) return false;
+    matchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, onMatch, this, nullptr, 0);
+    matching->release();
+    return matchNotifier != nullptr;
+  }
+};
+DisplayFollow gDisplayFollow;
+bool gDisplayFollowStarted = false, gDisplayFollowOk = false;
+
+bool nightShiftDisplayOff() { return gDisplayFollow.dark(); }
+
+bool startDisplayFollow()
 {
-  if (gPccBroken || gAsleep) return;
+  if (!gDisplayFollowStarted) {
+    gDisplayFollowStarted = true;
+    gDisplayFollowOk = gDisplayFollow.start();
+  }
+  return gDisplayFollowOk;
+}
+
+void pccUpdate(bool force, const char *why, bool ignoreDisplayPower = false)
+{
+  if (gPccBroken || gAsleep || (!ignoreDisplayPower && nightShiftDisplayOff())) return;
   bool approximate = false;
   const pcc::Matrix m = pccWanted(&approximate);
   if (!force && gPccLastValid && pcc::same(m, gPccLast)) return;
@@ -877,7 +957,7 @@ bool panelWake()
       note("panel: cold wake ok (dcs=%u, stores=%u, refused=%u, %llu us, 0x1d4=[%s])", on.dcsSent, on.stores, on.refused,
            (unsigned long long)on.us, gColdDsiProbeBuf);
       reread("cold-wake");
-      if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake");
+      if (gA.pcc || gA.nightShift) pccUpdate(true, "re-applied at cold wake", true);
       publish();
       return true;
     }
@@ -935,7 +1015,7 @@ bool panelWake()
     note("panel: wake failed (%s)", r.why ? r.why : "?");
   }
   reread("wake");
-  if (r.ok && (gA.pcc || gA.nightShift)) pccUpdate(true, "re-applied at wake");
+  if (r.ok && (gA.pcc || gA.nightShift)) pccUpdate(true, "re-applied at wake", true);
   publish();
   return r.ok;
 }
@@ -992,7 +1072,9 @@ void serve()
     const unsigned modeWant = gS.modeWant;
     const uint64_t modeSeq = gS.modeSeq;
     const bool replay = gS.replayColor;
+    const bool displayWake = gS.displayWake;
     gS.replayColor = false;
+    gS.displayWake = false;
     gS.modeWant = 0;
     const bool colorDirty = gS.colorDirty;
     const uint64_t nowEval = nowMs();
@@ -1053,7 +1135,8 @@ void serve()
       IOLockWakeup(gLock, &gS.modeDone, true);
       IOLockUnlock(gLock);
     }
-    if ((replay || colorDirty) && (gA.pcc || gA.nightShift)) pccUpdate(replay, "macOS matrices");
+    if ((replay || displayWake || colorDirty) && (gA.pcc || gA.nightShift))
+      pccUpdate(replay || displayWake, displayWake ? "display wake" : "macOS matrices");
     if (!modeWant && idleMode && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep &&
         id.action == idlerefresh::Action::SwitchNow && id.targetHz != gHz) {
       if (ensureIdleReady()) {
@@ -1157,10 +1240,10 @@ void worker(void *, wait_result_t)
     panelStart();
   }
   __atomic_store_n(&piano_dpu_slices_stage, 6, __ATOMIC_RELEASE);
-  note("slices: serving (refresh %s, idle-refresh %u, vrr-min %u, modes %u Hz, pcc %s, panel %s)",
+  note("slices: serving (refresh %s, idle-refresh %u, vrr-min %u, modes %u Hz, pcc %s [dspps %x lms %02x], panel %s)",
        gA.refresh == kRefreshAuto && !gRefreshBroken ? "auto" : gRefreshBroken ? "off" : gA.refresh ? "fixed" : "idle-only",
        idleBoot, gA.vrrMinHz, gA.modeHz, (gA.pcc || gA.nightShift) && !gPccBroken ? "on" : "off",
-       gA.panel && !gPanelBroken ? "on" : "off");
+       gPath.dspps, gPath.lms, gA.panel && !gPanelBroken ? "on" : "off");
   publish();
   serve();
 }
@@ -1194,6 +1277,8 @@ void ensureSlicesThread(IOService *dpu)
   gS.started = true;
   IOLockUnlock(gLock);
   if (gService) gService->registerService();
+  if ((gA.pcc || gA.nightShift) && !startDisplayFollow())
+    note("night shift: display-power follow unavailable; display-off gating and automatic wake PCC replay off");
 }
 
 int idleRefreshSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)

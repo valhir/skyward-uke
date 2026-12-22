@@ -1697,18 +1697,49 @@ static void testVig2xQseedScaling() {
   CHECK(f.path.count == 2u);
   CHECK(f.scaleReady);
 
-  // Seamless global phase progression for fractional HiDPI across 2xViG split (0..1600, 1600..3200).
+  // Seamless global phase progression & pixel-extension continuity (99dd20d) across 2xViG split (0..1600, 1600..3200)
+  // and 4-pipe split (0..800, 800..1600, 1600..2400, 2400..3200).
   const uint32_t fractionalSizes[][2] = {{2560, 1708}, {2400, 1602}, {2134, 1424}, {1600, 1068}};
   for (const auto &sz : fractionalSizes) {
     scale::Axis leftX, rightX, fullY;
-    CHECK(scale::axis(sz[0], kPanelWidth, 0, kPanelWidth / 2, leftX));
-    CHECK(scale::axis(sz[0], kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, rightX));
-    CHECK(scale::axis(sz[1], kPanelHeight, 0, kPanelHeight, fullY));
+    CHECK(scale::axis(sz[0], kPanelWidth, 0, kPanelWidth / 2, leftX, scale::kHalfSupportH));
+    CHECK(scale::axis(sz[0], kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, rightX, scale::kHalfSupportH));
+    CHECK(scale::axis(sz[1], kPanelHeight, 0, kPanelHeight, fullY, scale::kHalfSupportV));
     CHECK(leftX.step == rightX.step);
-    CHECK(rightX.first == uint32_t((uint64_t(kPanelWidth / 2) * leftX.step) >> 21));
+    // Exact ROI partition [0, source) with zero overlap/gap.
+    CHECK(leftX.first == 0u);
+    CHECK(rightX.first == leftX.first + leftX.count);
+    CHECK(rightX.first + rightX.count == sz[0]);
+    // SW_PIX_EXT overfetch strictly bounded inside [0, source).
+    CHECK(leftX.leftFtch == 0u && leftX.rightFtch > 0u);
+    CHECK(rightX.leftFtch > 0u && rightX.rightFtch == 0u);
+    CHECK(rightX.leftFtch <= rightX.first);
+    CHECK(leftX.rightFtch <= sz[0] - leftX.first - leftX.count);
+    CHECK(leftX.req == leftX.count + leftX.leftFtch + leftX.rightFtch);
+    CHECK(rightX.req == rightX.count + rightX.leftFtch + rightX.rightFtch);
+    // Exact global sample-grid continuity across the seam (last pixel of left -> first pixel of right = +step).
+    const int64_t leftLast = (int64_t(leftX.first) << 21) + int64_t(leftX.phase) +
+                             int64_t(kPanelWidth / 2 - 1) * int64_t(leftX.step);
+    const int64_t rightFirst = (int64_t(rightX.first) << 21) + int64_t(rightX.phase);
+    // Both fractional phases are modulo 2^21; check congruence mod 2^21 against leftLast + step.
+    CHECK(((leftLast + int64_t(leftX.step) - rightFirst) & (int64_t(scale::kUnit) - 1)) == 0);
+    // 4-pipe split partition continuity.
+    uint32_t covered = 0;
+    uint32_t prevStep = 0;
+    for (unsigned p = 0; p < 4u; ++p) {
+      scale::Axis qa;
+      CHECK(scale::axis(sz[0], kPanelWidth, p * (kPanelWidth / 4), kPanelWidth / 4, qa, scale::kHalfSupportH));
+      CHECK(qa.first == covered);
+      CHECK(qa.leftFtch <= qa.first);
+      CHECK(qa.rightFtch <= sz[0] - qa.first - qa.count);
+      if (p) CHECK(qa.step == prevStep);
+      prevStep = qa.step;
+      covered += qa.count;
+    }
+    CHECK(covered == sz[0]);
   }
 
-  // Flip a 150% HiDPI surface (2134x1424 -> 3200x2136) and verify both ViG pipes enable QSEED, then restore.
+  // Flip a 150% HiDPI surface (2134x1424 -> 3200x2136) and verify both ViG pipes enable QSEED with continuous phase, preload & pix ext.
   int surf = 7, mem = 17;
   PianoDpuFlipRequest req{};
   req.size = sizeof(req);
@@ -1722,15 +1753,27 @@ static void testVig2xQseedScaling() {
   req.sourceHeight = 1424u;
   req.format = flip::kFourccBgra;
   req.planes = 1;
+  scale::Axis expL, expR, expY;
+  CHECK(scale::axis(2134u, kPanelWidth, 0, kPanelWidth / 2, expL, scale::kHalfSupportH));
+  CHECK(scale::axis(2134u, kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, expR, scale::kHalfSupportH));
+  CHECK(scale::axis(1424u, kPanelHeight, 0, kPanelHeight, expY, scale::kHalfSupportV));
   CHECK(f.request(req, true) == kPianoDpuFlipShown);
   CHECK(m.mmio[vig0 + 0xa04] == scale::kOpModeBilinearOpaque);
   CHECK(m.mmio[vig1 + 0xa04] == scale::kOpModeBilinearOpaque);
-  CHECK(m.mmio[vig0 + 0xa20] == scale::kPreloadH4V2);
-  CHECK(m.mmio[vig1 + 0xa20] == scale::kPreloadH4V2);
+  const uint32_t expPreloadL = (expY.preload << 24) | (expL.preload << 16) | (expY.preload << 8) | expL.preload;
+  const uint32_t expPreloadR = (expY.preload << 24) | (expR.preload << 16) | (expY.preload << 8) | expR.preload;
+  CHECK(m.mmio[vig0 + 0xa20] == expPreloadL);
+  CHECK(m.mmio[vig1 + 0xa20] == expPreloadR);
+  CHECK(m.mmio[vig0 + 0xa40] == ((expY.req << 16) | expL.req));
+  CHECK(m.mmio[vig1 + 0xa40] == ((expY.req << 16) | expR.req));
+  CHECK(m.mmio[vig0 + 0xa90] == expL.phase);
+  CHECK(m.mmio[vig1 + 0xa90] == expR.phase);
+  CHECK(m.mmio[vig0 + 0x100] == ((uint32_t(expL.rightFtch) << 24) | (uint32_t(expL.leftFtch) << 8)));
+  CHECK(m.mmio[vig1 + 0x100] == ((uint32_t(expR.rightFtch) << 24) | (uint32_t(expR.leftFtch) << 8)));
   // Scaled surface must fetch from t.base on both split ViG pipes (never double-offset by boot ps.offset[0]).
   CHECK(m.mmio[vig0 + kSrc0Addr] == smmu::slotIova(0));
   CHECK(m.mmio[vig1 + kSrc0Addr] == smmu::slotIova(0));
-  CHECK((m.mmio[vig1 + kSrcXy] & 0xffffu) == uint32_t((uint64_t(kPanelWidth / 2) * ((uint64_t(2134u) << 21) / kPanelWidth)) >> 21));
+  CHECK((m.mmio[vig1 + kSrcXy] & 0xffffu) == expR.first);
 
   PianoDpuFlipRequest bootReq{};
   bootReq.size = sizeof(bootReq);
@@ -1798,9 +1841,10 @@ static void testVig2xQseedScaling() {
     lReq.sourceHeight = 1424u;
     lReq.rowBytes = 2240u * 4u;
     CHECK(fu.request(lReq, true) == kPianoDpuFlipShown);
-    const uint32_t xStep = uint32_t((uint64_t(2134u) << 21) / kPanelWidth);
+    scale::Axis expRL;
+    CHECK(scale::axis(2134u, kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, expRL, scale::kHalfSupportH));
     const uint32_t expectLeftXy = (16u << 16) | 32u;
-    const uint32_t expectRightXy = (16u << 16) | (32u + uint32_t((uint64_t(kPanelWidth / 2) * xStep) >> 21));
+    const uint32_t expectRightXy = (16u << 16) | (32u + expRL.first);
     CHECK(um.mmio[vig0 + kSrcXy] == expectLeftXy);
     CHECK(um.mmio[vig1 + kSrcXy] == expectRightXy);
     CHECK((um.mmio[vig0 + kOpMode] & flip::kOpModeBwcEn) == 0u);
@@ -2759,6 +2803,72 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
   m.mmio[slices::pccReg(0, 4)] = 0x100u;
   pcc::PanelPcc base{};
   CHECK(!pcc::capturePanelPcc(pccIo, lpPcc, base));
+
+  // Ported f16db37 checks: multi-LM Night Shift PCC validation, atomic capture, DSPP2 dedup,
+  // topology mismatch guard, and refusal when an active LM lacks a hardware DSPP.
+  m.mmio[slices::pccReg(0, 4)] = 0u;
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    m.mmio[slices::pccReg(d, 0)] = 0u;
+    m.mmio[slices::pccReg(d, 4)] = 0u;
+    m.mmio[slices::pccReg(d, 8)] = 0u;
+    m.mmio[slices::pccReg(d, 12)] = 0u;
+    m.mmio[slices::pccReg(d, 0x10)] = 0x1111u * (d + 1u);
+  }
+  slices::LivePath lp3 = lp120;
+  lp3.lms = 0x7u;
+  lp3.dspps = 0x7u;
+  CHECK(pcc::validPanelDspps(lp3));
+  // LM3 has no DSPP on SM8635 (kDsppCount == 3): must refuse 0xf and partial 0x1f/0x7-vs-0x3.
+  slices::LivePath lp4 = lp120;
+  lp4.lms = 0xfu;
+  lp4.dspps = 0xfu;
+  CHECK(!pcc::validPanelDspps(lp4));
+  slices::LivePath lpPartial = lp120;
+  lpPartial.lms = 0x7u;
+  lpPartial.dspps = 0x3u;
+  CHECK(!pcc::validPanelDspps(lpPartial));
+
+  // Atomic capture: stale offset on DSPP2 refuses capture without mutating existing sentinel baseline.
+  pcc::PanelPcc sentinel{};
+  sentinel.dspps = 0x3u;
+  sentinel.dspp[0].enabled = true;
+  sentinel.dspp[0].words.w[0][0] = 0x7777u;
+  pcc::PanelPcc captured = sentinel;
+  m.mmio[slices::pccReg(2, 4)] = 0x42u;
+  CHECK(!pcc::capturePanelPcc(pccIo, lp3, captured) && pcc::same(captured, sentinel));
+  m.mmio[slices::pccReg(2, 4)] = 0u;
+  CHECK(pcc::capturePanelPcc(pccIo, lp3, captured) && captured.dspps == 0x7u);
+
+  pcc::PanelPcc last = captured;
+  pcc::NightShift ns;
+  const uint64_t unity[9] = {1ull << 32, 0, 0, 0, 1ull << 32, 0, 0, 0, 1ull << 32};
+  const uint64_t warm[9] = {1ull << 32, 0, 0, 0, 0x00000000c0000000ull, 0, 0, 0, 0x0000000080000000ull};
+  CHECK(ns.setMatrix(unity) == pcc::NightShift::Input::accepted && ns.neutral());
+  CHECK(ns.setMatrix(warm) == pcc::NightShift::Input::accepted && !ns.neutral());
+  pcc::PanelPcc wanted = pcc::nightShiftPrograms(captured, ns);
+  CHECK(wanted.dspps == 0x7u);
+  const auto nsApply = pcc::updateNightShift(pccIo, lp3, wanted, last, false);
+  CHECK(nsApply.attempted && nsApply.result.ok && nsApply.result.dspps == 0x7u);
+  // Deduplication detects DSPP2-only changes.
+  pcc::PanelPcc dspp2Only = wanted;
+  dspp2Only.dspp[2].words.w[2][2] = 0x3000u;
+  CHECK(!pcc::same(dspp2Only, last));
+  // Topology mismatch (0x7 vs 0x3) writes nothing.
+  slices::LivePath lp2 = lp120;
+  lp2.lms = 0x3u;
+  lp2.dspps = 0x3u;
+  CHECK(!pcc::updateNightShift(pccIo, lp2, wanted, last, true).attempted);
+  // Neutral restore preserves per-DSPP bypassed residues.
+  CHECK(ns.setMatrix(unity) == pcc::NightShift::Input::accepted && ns.neutral());
+  CHECK(pcc::updateNightShift(pccIo, lp3, pcc::nightShiftPrograms(captured, ns), last, false).result.ok);
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    CHECK(m.mmio[slices::pccReg(d, 0)] == 0u);
+    CHECK(m.mmio[slices::pccReg(d, 0x10)] == 0x1111u * (d + 1u));
+  }
+  // Clean-skip default sink check (1 at flip=4, overridable to 0).
+  CHECK(flip::readCleanSkip(4u, [](const char *, uint32_t fb) { return fb; }));
+  CHECK(!flip::readCleanSkip(4u, [](const char *n, uint32_t fb) { return !strcmp(n, "piano-dpu-clean-skip") ? 0u : fb; }));
+  CHECK(!flip::readCleanSkip(3u, [](const char *, uint32_t fb) { return fb; }));
 }
 
 int main() {
