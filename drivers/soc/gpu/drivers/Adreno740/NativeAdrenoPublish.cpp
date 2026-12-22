@@ -1012,6 +1012,11 @@ static inline bool isSubmitMethod(uint32_t method)
            method==NativeAdrenoMethodSubmitManifest ||
            method==NativeAdrenoMethodSubmitManifestFlex;
 }
+static inline bool isSuspendBlocked()
+{
+    return __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE);
+}
 static inline bool isSuspendBlockedMethod(uint32_t method)
 {
     return isSubmitMethod(method) ||
@@ -1041,7 +1046,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.inflight=method+1;
     native_adreno_metal_diag.inflight_since_calls=__atomic_load_n(&native_adreno_metal_diag.calls,__ATOMIC_RELAXED);
     IOReturn status;
-    if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE))
+    if(method==NativeAdrenoMethodWaitFence && isSuspendBlocked())
         return kIOReturnNotReady;
     if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
         /* int-147: a fence wait pauses outside the lock. int-146 slept inside the lock (up to the caller's 1 ms slice per call), so every
@@ -1066,7 +1071,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(waited>=timeout_us || !fencePending(poll.fence) || (waited>=lastStallPollUs+50000ull)) {
                 /* The connection's own core while it is live; a close that ran between two polls ends the wait. */
                 lockTimed(lockWait);
-                if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                if(isSuspendBlocked()) {
                     status=kIOReturnNotReady;
                     unlockTimed(lockWait);
                     break;
@@ -1081,7 +1086,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                         uint64_t dl=0;
                         clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                         (void)waitRetireIdleLockedDeadline(dl);
-                        if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                        if(isSuspendBlocked()) {
                             status=kIOReturnNotReady;
                             unlockTimed(lockWait);
                             break;
@@ -1105,7 +1110,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             if(idleStatus) {
                 if(!polled) {
                     lockTimed(lockWait);
-                    if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                    if(isSuspendBlocked()) {
                         status=kIOReturnNotReady;
                         unlockTimed(lockWait);
                         break;
@@ -1120,7 +1125,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                             uint64_t dl=0;
                             clock_interval_to_deadline(left>UINT32_MAX?UINT32_MAX:uint32_t(left),NSEC_PER_USEC,&dl);
                             (void)waitRetireIdleLockedDeadline(dl);
-                            if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                            if(isSuspendBlocked()) {
                                 status=kIOReturnNotReady;
                                 unlockTimed(lockWait);
                                 break;
@@ -1181,9 +1186,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
         if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
-        if(isSuspendBlockedMethod(method) &&
-           (__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&gSuspendFailed,__ATOMIC_ACQUIRE))) {
+        if(isSuspendBlockedMethod(method) && isSuspendBlocked()) {
             status=kIOReturnNotReady;
         } else {
         if(connection->live_ && freeing) {
@@ -1208,20 +1211,20 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
                 uint64_t dl=0;
                 clock_interval_to_deadline(wf_us>UINT32_MAX?UINT32_MAX:uint32_t(wf_us),NSEC_PER_USEC,&dl);
                 (void)waitRetireIdleLockedDeadline(dl);
-                if(!connection->live_ || __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE))status=kIOReturnNotReady;
+                if(!connection->live_ || isSuspendBlocked())status=kIOReturnNotReady;
                 else if(g.retire_in_flight && g.submit && g.submit->hasRetiringFenceAtOrBefore(uint32_t(wf.fence)))status=kIOReturnTimeout;
                 else status=connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock);
                 if(status==kIOReturnBusy)status=kIOReturnTimeout;
             }
         } else {
             const bool retry_retire_busy=(freeing || isSubmitMethod(method) || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_ && !__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE);++tries) {
+            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_ && !isSuspendBlocked();++tries) {
                 if(freeing) {
                     connection->core_->collectFreedPages(nullptr);
                     connection->core_->collectFreedImportedPages(nullptr);
                 }
                 waitRetireIdleLocked();
-                if(connection->live_ && !__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+                if(connection->live_ && !isSuspendBlocked()) {
                     if(freeing) {
                         connection->core_->collectFreedPages(&freed);
                         connection->core_->collectFreedImportedPages(&freedImp);

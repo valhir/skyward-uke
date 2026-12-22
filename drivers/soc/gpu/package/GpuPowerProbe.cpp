@@ -3314,7 +3314,7 @@ void pmSampleHfiDiag(muyu_gpu_suspend::HfiDiag *out) {
     d.hfi_skip_code = gColdDevice.hfi.skipped_code;
     pmReadHfiQueueRw(&d.hfi_q0_rw, &d.hfi_q1_rw);
     uint32_t v = 0u, ctrl = 0u, stat = 0u, rsccBusy = 0u;
-    if (gColdMaps[0]) {
+    if (gColdMaps[0] && gColdDevice.io.read32) {
         if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
                                   muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegHfiCtrlStatus), &v) == 0)
             d.hfi_ctrl = v;
@@ -3333,7 +3333,7 @@ void pmSampleHfiDiag(muyu_gpu_suspend::HfiDiag *out) {
                                     muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAhbFenceStatus), &stat);
         d.ahb_fence = ((ctrl & 0xffffu) << 16) | (stat & 0xffffu);
     }
-    if (gColdMaps[1]) {
+    if (gColdMaps[1] && gColdDevice.io.read32) {
         (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuRscc,
                                     muyu_gpu_suspend::kRsccRegSeqBusyDrv0 * 4u, &rsccBusy);
     }
@@ -3508,9 +3508,9 @@ void pmBarrier(void *) {
 }
 
 int pmHfiPrepareSlumber(void *) {
-    // SM8635 HFI_H2F_MSG_PREPARE_SLUMBER (33):
-    //   muyu-gpu-slumber-vote=0 (default): {0, 0} (a6xx_hfi_send_prep_slumber / erhai A830PowerState.cpp:369)
-    //   muyu-gpu-slumber-vote=1:           {0xFFFF0000 | bw, freq} (KGSL gen8 / erhai A830Hfi.cpp:561)
+    // SM8635 HFI_H2F_MSG_PREPARE_SLUMBER (33) (clean-room ref: erhai-full 190aa67f, MIT):
+    //   muyu-gpu-slumber-vote=0 (default): {0, 0} (A830PowerState.cpp:369)
+    //   muyu-gpu-slumber-vote=1:           {0xFFFF0000 | bw, freq} (A830Hfi.cpp:561)
     // Return -2 when nothing was published (HFI untouched/unpoisoned); return -1 when HFI
     // entered a poisoned/indeterminate state so rollback wakes or cold-restarts cleanly.
     gPmLastHfiDiag = {};
@@ -3573,7 +3573,7 @@ int pmHfiPrepareSlumber(void *) {
               post.hfi_ctrl, post.g2h_info, post.ao_busy, post.gx_status, post.ahb_fence, post.oob_ifpc);
         return -1;
     }
-    // Match erhai-full A830PowerState.cpp:371-372: open AHB fence (ALLOW=0) and veto FALNEXT (1).
+    // Match erhai-full 190aa67f (MIT) A830PowerState.cpp:371-372: open AHB fence (ALLOW=0) and veto FALNEXT (1).
     (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore,
                                  muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
     (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore,

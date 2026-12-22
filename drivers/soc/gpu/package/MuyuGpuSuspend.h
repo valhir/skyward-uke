@@ -80,7 +80,7 @@ static constexpr uint32_t kRsccRegSeqBusyDrv0 = 0x101u;     // byte 0x404
 // Verified CX_MISC (0x03d9e000) dword offsets (ShengGmuSource.h).
 static constexpr uint32_t kCxMiscRegTcmRetCntl = 0x39u;     // byte 0xe4
 
-// ---- CX_MISC interrupt mask registers (confirmed vs erhai-full 4bbec15c A830Regs.h:603-604) ----
+// ---- CX_MISC interrupt mask registers (confirmed vs erhai-full 190aa67f, MIT, A830Regs.h:603-604) ----
 // Byte offsets relative to 0x03d9e000: INT_CLEAR_CMD = 0xc4 (dword 0x31),
 // INT_0_MASK = 0xcc (dword 0x33). CX_MISC_INT_0_MASK is an active-high ENABLE register
 // (1 = enabled, 0 = masked!), unlike GMU2HOST_INTR_MASK / AO_HOST_INTERRUPT_MASK
@@ -658,6 +658,7 @@ public:
 
         // 1. Restore CX GDSC, GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and GPUCC branches.
         if (ops.restoreCxAndClocks && ops.restoreCxAndClocks(ctx) != 0) {
+            cxPowerDown_ = true;  // CX may still be powered down; keep gSuspendPaused set.
             ++stats_.failures;
             stats_.fail_stage = FailRestore;
             stats_.last_err = static_cast<int32_t>(ErrorCode::CxPowerFailed);

@@ -679,6 +679,16 @@ static void testPauseGuardAndBusyPhasePreservation() {
     assert(m.resume(rig.ops(), &rig) == ErrorCode::Busy);
     assert(m.phase() == Phase::Failed);
     assert(!rig.isPaused && !m.isPaused());
+
+    // Resume where restoreCxAndClocks fails sets cxPowerDown=true and keeps pause set.
+    MockRig rig3;
+    rig3.cxWillCollapse = false;
+    rig3.restoreRc = -1;
+    Machine m3;
+    m3.configure(cfg);
+    assert(m3.suspend(rig3.ops(), &rig3) == ErrorCode::Ok);
+    assert(m3.resume(rig3.ops(), &rig3) == ErrorCode::CxPowerFailed);
+    assert(m3.phase() == Phase::Failed && m3.isCxPowerDown() && m3.isPaused() && rig3.isPaused);
     puts("PASS: PauseGuard clears gSuspendPaused on HfiFailed/Phase::Failed/Busy/DrainTimeout and preserves Phase::Failed");
 }
 
