@@ -1627,11 +1627,18 @@ bool NativeGopDisplay::start(IOService *provider)
     if (!IOMobileFramebufferLegacy::start(provider)) {
         GOPLOG("IOMobileFramebufferLegacy::start failed\n");
         stopCopies();
-        stopSwapWaiters();
         if (fInFlight) {
+            InFlightQueue::Entry e;
+            while (fInFlight->popDone(UINT64_MAX, &e)) {
+                at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
+                swap_complete_gated();
+                recordSwapCompleted(e.id);
+            }
+            __atomic_store_n(&fInFlightCount, 0u, __ATOMIC_RELEASE);
             IOFree(fInFlight, sizeof(InFlightQueue));
             fInFlight = nullptr;
         }
+        stopSwapWaiters();
         fPointerInput.finish();
         OSSafeReleaseNULL(fBacklight);
         OSSafeReleaseNULL(fScanoutMap);
@@ -1727,11 +1734,18 @@ void NativeGopDisplay::stop(IOService *provider)
     }
     IOMobileFramebufferLegacy::stop(provider);
     stopCopies();
-    stopSwapWaiters();
     if (fInFlight) {
+        InFlightQueue::Entry e;
+        while (fInFlight->popDone(UINT64_MAX, &e)) {
+            at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
+            swap_complete_gated();
+            recordSwapCompleted(e.id);
+        }
+        __atomic_store_n(&fInFlightCount, 0u, __ATOMIC_RELEASE);
         IOFree(fInFlight, sizeof(InFlightQueue));
         fInFlight = nullptr;
     }
+    stopSwapWaiters();
     fPointerInput.finish();
     releaseSurfaceMaps();
     if (fTables)
@@ -3234,12 +3248,14 @@ void NativeGopDisplay::program_hardware_gated()
         if (released)
             reinterpret_cast<const OSObject *>(released)->release();
     if (wait && fInFlight) {
-        fInFlight->push({swap, swapID, waitSerial, mach_absolute_time()});
-        __atomic_store_n(&fInFlightCount, fInFlight->count, __ATOMIC_RELEASE);
-        fPipe.pending = true;
-        fPipe.waitSerial = waitSerial;
-        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
-        return;
+        if (fInFlight->push({swap, swapID, waitSerial, mach_absolute_time()})) {
+            __atomic_store_n(&fInFlightCount, fInFlight->count, __ATOMIC_RELEASE);
+            fPipe.pending = true;
+            fPipe.waitSerial = waitSerial;
+            at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
+            return;
+        }
+        GOPLOG("fInFlight full (%u) at swap %u: completing synchronously\n", fInFlight->count, swapID);
     }
     if (earlyDoneActive) {
         fEarlyScreenHeld = true;
@@ -3542,10 +3558,11 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, PianoDpuFlipRequest *request,
         const bool curReq = (request->flags & kPianoDpuFlipFlagCursorPresent) != 0;
         if (curReq) fHwCursorRefusals++;
         if (refusals++ < 8)
-            GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s%s; copied\n", pianoDpuFlipResultName(request->result),
+            GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s%s; %s\n", pianoDpuFlipResultName(request->result),
                   request->width, request->height, request->rowBytes, request->format,
                   ubwc ? " (from '&BGA' UBWC4)" : normalized ? " (from '&BGA' plane 0)" : "",
-                  curReq ? " [with hw-cursor]" : "");
+                  curReq ? " [with hw-cursor]" : "",
+                  request->result == kPianoDpuFlipUbwcTransient ? "kept previous frame" : "copied");
         if (curReq && fHwCursorRefusals <= 8)
             GOPLOG("  hw-cursor detail: %ux%u row %u off %llu src(%d,%d %dx%d) -> dst(%d,%d) res=%s\n",
                    request->cursorWidth, request->cursorHeight, request->cursorRowBytes, request->cursorOffset,
