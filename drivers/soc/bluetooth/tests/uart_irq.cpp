@@ -167,12 +167,88 @@ static void testWakeGateRaceFree()
   assert(arms == 0 && asserts == 0 && blocks == 0 && disarms == 0);
 }
 
+static void testGeniMIrqTxArmAndRestore()
+{
+  struct MockTxSe {
+    uint32_t mIrqStatus = 0, mIrqEn = 0, sIrqStatus = 0, sIrqEn = 0;
+    uint32_t txFifoStatus = 16, rxFifoStatus = 0, seIrqEn = 0;
+    uint32_t injectDoneOnClear = 0;
+    uint32_t rd(uint32_t reg)
+    {
+      if (reg == ErhaiBtGeniIrqOps::kRegMIrqStatus) return mIrqStatus;
+      if (reg == ErhaiBtGeniIrqOps::kRegMIrqEn) return mIrqEn;
+      if (reg == ErhaiBtGeniIrqOps::kRegSIrqStatus) return sIrqStatus;
+      if (reg == ErhaiBtGeniIrqOps::kRegSIrqEn) return sIrqEn;
+      if (reg == ErhaiBtGeniIrqOps::kRegTxFifoStatus) return txFifoStatus;
+      if (reg == ErhaiBtGeniIrqOps::kRegRxFifoStatus) return rxFifoStatus;
+      if (reg == ErhaiBtGeniIrqOps::kRegSeIrqEn) return seIrqEn;
+      return 0u;
+    }
+    void wr(uint32_t reg, uint32_t val)
+    {
+      if (reg == ErhaiBtGeniIrqOps::kRegMIrqEnClear) mIrqEn &= ~val;
+      else if (reg == ErhaiBtGeniIrqOps::kRegMIrqEnSet) mIrqEn |= val;
+      else if (reg == ErhaiBtGeniIrqOps::kRegMIrqClear) {
+        mIrqStatus &= ~val;
+        if (injectDoneOnClear) {
+          mIrqStatus |= injectDoneOnClear;
+          injectDoneOnClear = 0;
+        }
+      } else if (reg == ErhaiBtGeniIrqOps::kRegSIrqEnClear) sIrqEn &= ~val;
+      else if (reg == ErhaiBtGeniIrqOps::kRegSIrqEnSet) sIrqEn |= val;
+      else if (reg == ErhaiBtGeniIrqOps::kRegSIrqClear) sIrqStatus &= ~val;
+      else if (reg == ErhaiBtGeniIrqOps::kRegSeIrqEn) seIrqEn = val;
+    }
+  };
+
+  MockTxSe se;
+  const uint32_t kOrigM = 0x7eu | (1u << 28);
+  const uint32_t kOrigS = 0x3eu | ErhaiBtGeniIrqOps::kBitRxIrqs;
+  se.mIrqEn = kOrigM;
+  se.sIrqEn = kOrigS;
+  se.mIrqStatus = 1u << 29;  // stale non-DONE bit
+  uint32_t savedM = 0, savedS = 0;
+  bool hasSavedM = false, hasSavedS = false;
+  auto rd = [&](uint32_t r) { return se.rd(r); };
+  auto wr = [&](uint32_t r, uint32_t v) { se.wr(r, v); };
+
+  // FIFO full + rxOn: arms both M_IRQ watermark and S_IRQ RX bits.
+  assert(ErhaiBtGeniIrqOps::armTx(rd, wr, true, 16u, true, savedM, hasSavedM, savedS, hasSavedS));
+  assert(hasSavedM && savedM == kOrigM && hasSavedS && savedS == kOrigS);
+  assert(se.mIrqEn == ErhaiBtGeniIrqOps::kBitTxFifoWatermark);
+  assert(se.sIrqEn == ErhaiBtGeniIrqOps::kBitRxIrqs);
+  assert(se.seIrqEn == (ErhaiBtGeniIrqOps::kBitSeMIrqOut | ErhaiBtGeniIrqOps::kBitSeSIrqOut));
+  assert(se.mIrqStatus == 0u);
+  ErhaiBtGeniIrqOps::disarmTx(rd, wr, savedM, hasSavedM, savedS, hasSavedS);
+  assert(!hasSavedM && !hasSavedS && se.mIrqEn == kOrigM && se.sIrqEn == kOrigS && se.seIrqEn == 0u);
+
+  // Waiting for M_CMD_DONE with rxOff: arms ONLY kBitTxCmdDone and kBitSeMIrqOut.
+  se.txFifoStatus = 0u;
+  se.mIrqStatus = 0u;
+  assert(ErhaiBtGeniIrqOps::armTx(rd, wr, false, 16u, false, savedM, hasSavedM, savedS, hasSavedS));
+  assert(se.mIrqEn == ErhaiBtGeniIrqOps::kBitTxCmdDone && se.seIrqEn == ErhaiBtGeniIrqOps::kBitSeMIrqOut);
+  ErhaiBtGeniIrqOps::disarmTx(rd, wr, savedM, hasSavedM, savedS, hasSavedS);
+
+  // Already DONE -> refuses to sleep immediately without touching SE_IRQ_EN.
+  se.mIrqStatus = ErhaiBtGeniIrqOps::kBitTxCmdDone;
+  assert(!ErhaiBtGeniIrqOps::armTx(rd, wr, false, 16u, false, savedM, hasSavedM, savedS, hasSavedS));
+  assert(!hasSavedM && se.seIrqEn == 0u);
+
+  // Race: M_CMD_DONE arrives right as stale bits are cleared -> aborts arm and restores M_IRQ_EN.
+  se.mIrqStatus = 1u << 29;
+  se.injectDoneOnClear = ErhaiBtGeniIrqOps::kBitTxCmdDone;
+  assert(!ErhaiBtGeniIrqOps::armTx(rd, wr, false, 16u, false, savedM, hasSavedM, savedS, hasSavedS));
+  assert(!hasSavedM && se.seIrqEn == 0u && se.mIrqEn == kOrigM);
+  assert((se.mIrqStatus & ErhaiBtGeniIrqOps::kBitTxCmdDone) != 0u);
+}
+
 }  // namespace
 
 int main()
 {
   testGeniSIrqNarrowAndFlush();
+  testGeniMIrqTxArmAndRestore();
   testWakeGateRaceFree();
-  std::puts("uart_irq: GENI S_IRQ narrowing and race-free wake gate PASS");
+  std::puts("uart_irq: GENI S_IRQ/M_IRQ narrowing and race-free wake gate PASS");
   return 0;
 }

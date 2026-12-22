@@ -95,6 +95,10 @@ struct nvt_chip {
     // Tracks dirty prefix of scratch[] so pure-read TX dummy tails do not re-zero 5+ KiB every frame.
     int scratch_zeroed;
     size_t scratch_dirty;
+    // Cached NT36532E page register (addr >> 7) so steady-state nvt_read_frame() skips redundant 0xff page writes.
+    uint32_t cur_page;
+    int page_valid;
+    unsigned page_writes;
 };
 
 struct nvt_fw_partition {
@@ -125,6 +129,7 @@ int nvt_write(struct nvt_chip *c, uint32_t addr, const uint8_t *data, size_t len
 int nvt_read(struct nvt_chip *c, uint32_t addr, uint8_t *out, size_t len);
 int nvt_write_byte(struct nvt_chip *c, uint32_t addr, uint8_t value);
 int nvt_set_page(struct nvt_chip *c, uint32_t addr);
+void nvt_invalidate_page(struct nvt_chip *c);
 
 int nvt_fw_parse(struct nvt_fw *fw, const uint8_t *data, size_t size);
 // Bootloader reset, read the trim id and select the NT36532 / NT36532E memory map.
@@ -163,6 +168,8 @@ struct nvt_fw_info {
 int nvt_get_fw_info(struct nvt_chip *c, struct nvt_fw_info *info);
 // Host command {0xbf, cmd, 0, lo, hi} at the event buffer; firmware clears first byte when taken.
 int nvt_set_custom_cmd(struct nvt_chip *c, uint8_t cmd, uint16_t value);
+// Non-stalling runtime variant: skips unconditional 35+20 ms sleeps by polling the mailbox clear in 1 ms steps.
+int nvt_set_custom_cmd_fast(struct nvt_chip *c, uint8_t cmd, uint16_t value);
 int nvt_set_doze_delay(struct nvt_chip *c, uint16_t value);
 int nvt_start_scanning(struct nvt_chip *c, struct nvt_fw_info *info);
 // A frame is announced by a 32-byte window of its THP header (frame[NVT_THP_HEADER_LEN..+32)): cheap to read,

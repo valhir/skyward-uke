@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
 #include <map>
+#include <string>
 #include "QmpPhy.h"
 #include "UsbCold.h"
 #include "ControllerLoan.h"
@@ -50,15 +51,24 @@ int main() {
   Mock m;
   m.regs[kQmp+kDpComTypec] = kTypecInvertCc;
   for (unsigned cc : {1u,2u}) {
-    assert(qmpUp(m,cc) == Training::usb3);
+    QmpDiag diag{};
+    assert(qmpUp(m,cc,false,&diag) == Training::usb3);
+    assert(std::string(diag.stage) == "ok");
     assert(m.rd(kQmp+kDpComTypec) == cc+1);
     assert(!(m.rd(kQscratch+kExtraInput)&kSsDisable));
+    assert(m.rd(kGcc+kGccUsb3PhyPipe) == 1);
     for (auto w : muyuQmpInit) assert(m.rd(kQmp+w.offset) == w.value);
     assert(qmpDown(m));
     assert(m.rd(kQscratch+kExtraInput)&kSsDisable);
+    assert(m.rd(kGcc+kGccUsb3PhyPipe) == 0);
   }
   m.regs[kQmp+kPcs+kPcsStatus1] = kPcsPhyStatus;
-  assert(qmpUp(m,1) == Training::usb2 && m.elapsed < 60000);
+  {
+    QmpDiag diag{};
+    assert(qmpUp(m,1,false,&diag) == Training::usb2 && m.elapsed < 60000);
+    assert(std::string(diag.stage) == "pcs-lock-timeout" && (diag.pcsStatus1 & kPcsPhyStatus));
+    assert(m.rd(kGcc+kGccUsb3PhyPipe) == 0);
+  }
   assert(m.rd(kQscratch+kQsGeneralCfg) & kQsPipeUtmiClkSel);
   assert(m.rd(kQscratch+kExtraInput)&kSsDisable);
   Mock dp;

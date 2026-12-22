@@ -37,6 +37,15 @@ template<class H> bool replayHostGlue(H &h)
 
 enum class Training { usb2, usb3, unsafe };
 
+struct QmpDiag {
+  const char *stage = "ok";
+  uint32_t phyMode = 0;
+  uint32_t typec = 0;
+  uint32_t pcsStatus1 = 0;
+  uint32_t pipeMux = 0;
+  uint32_t usb3Pipe = 0;
+};
+
 template<class H> bool masked(H &h, uint64_t reg, uint32_t mask, uint32_t value)
 {
   const uint32_t old = h.rd(reg);
@@ -85,29 +94,50 @@ template<class H> bool qmpDown(H &h, bool preserveDp = false)
   if (mode == ~0u) return false;
   if (mode & kPhyModeDp) return pipeSelect(h, false);
   return pipeSelect(h, false) && masked(h, kGcc + kPipeMux, 3, 2) &&
+         masked(h, kGcc + kGccUsb3PhyPipe, 1, 0) &&
          phyAccessible(h) && masked(h, kQmp + kPcs + kPcsSwReset, 1, 1) &&
          phyAccessible(h) && masked(h, kQmp + kPcs + kPcsStart, 3, 0) &&
          phyAccessible(h) && masked(h, kQmp + kPcs + kPcsPowerDown, 1, 0);
 }
 
-template<class H> Training qmpUp(H &h, unsigned cc, bool preserveDp = false)
+template<class H> Training qmpUp(H &h, unsigned cc, bool preserveDp = false, QmpDiag *diag = nullptr)
 {
   using namespace pianohw;
-  if (!h.glueClocked()) return Training::unsafe;
-  const auto utmi = [&] { return pipeSelect(h, false) ? Training::usb2 : Training::unsafe; };
-  if (preserveDp || (cc != 1 && cc != 2) || !gdscOn(h.rd(kGcc + kGccUsb3PhyGdsc))) return utmi();
+  auto failStage = [&](const char *stage, Training ret) {
+    if (diag) {
+      diag->stage = stage;
+      if (phyAccessible(h)) {
+        diag->phyMode = h.rd(kQmp + kDpComPhyMode);
+        diag->typec = h.rd(kQmp + kDpComTypec);
+        diag->pcsStatus1 = h.rd(kQmp + kPcs + kPcsStatus1);
+      }
+      if (h.glueClocked()) {
+        diag->pipeMux = h.rd(kGcc + kPipeMux);
+        diag->usb3Pipe = h.rd(kGcc + kGccUsb3PhyPipe);
+      }
+    }
+    return ret;
+  };
+  if (!h.glueClocked()) return failStage("glue-unclocked", Training::unsafe);
+  const auto utmi = [&](const char *why) {
+    return pipeSelect(h, false) ? failStage(why, Training::usb2) : failStage("pipe-select-utmi", Training::unsafe);
+  };
+  if (preserveDp) return utmi("preserve-dp");
+  if (cc != 1 && cc != 2) return utmi("invalid-cc");
+  if (!gdscOn(h.rd(kGcc + kGccUsb3PhyGdsc))) return utmi("phy-gdsc-off");
   if (!masked(h, kTcsrUsb3ClkRef, 1, 1) || !masked(h, kGcc + kGccUsb3PhyAux, 1, 1) ||
-      !masked(h, kGcc + kGccUsb3PhyComAux, 1, 1)) return utmi();
+      !masked(h, kGcc + kGccUsb3PhyComAux, 1, 1)) return utmi("phy-aux-clk");
   h.delayUs(50);
-  if (!phyAccessible(h) || (h.rd(kQmp + kDpComPhyMode) & kPhyModeDp)) return utmi();
-  if (!qmpDown(h) || !phyAccessible(h)) return Training::unsafe;
-  if (h.rd(kQmp + kDpComPhyMode) & kPhyModeDp) return utmi();
+  if (!phyAccessible(h)) return utmi("phy-inaccessible");
+  if (h.rd(kQmp + kDpComPhyMode) & kPhyModeDp) return utmi("dp-active");
+  if (!qmpDown(h) || !phyAccessible(h)) return failStage("pre-qmp-down", Training::unsafe);
+  if (h.rd(kQmp + kDpComPhyMode) & kPhyModeDp) return utmi("dp-active-post-down");
   // stock resets <0x14 0x16>, phy-msm-ssusb-qmp: global encloses USB.
-  if (!masked(h, kGcc + kComboReset, 1, 1)) return Training::unsafe;
+  if (!masked(h, kGcc + kComboReset, 1, 1)) return failStage("combo-reset-assert", Training::unsafe);
   const bool asserted = masked(h, kGcc + kUsbReset, 1, 1);
   h.delayUs(20);
   const bool released = masked(h, kGcc + kUsbReset, 1, 0);
-  if (!masked(h, kGcc + kComboReset, 1, 0) || !asserted || !released) return Training::unsafe;
+  if (!masked(h, kGcc + kComboReset, 1, 0) || !asserted || !released) return failStage("reset-release", Training::unsafe);
   h.delayUs(20);
   auto update = [&](uint32_t off, uint32_t mask, uint32_t value) {
     return phyAccessible(h) && masked(h, kQmp + off, mask, value);
@@ -116,23 +146,30 @@ template<class H> Training qmpUp(H &h, unsigned cc, bool preserveDp = false)
       !update(kDpComTypec, 3 | kTypecInvertCc, kTypecPortSelectMux | (cc - 1)) ||
       !update(kDpComPhyMode, 3, kPhyModeUsb3) || !update(kDpComResetOvrd, 12, 0) ||
       !update(kDpComSwi, 3, 0) || !update(kDpComSwReset, 1, 0) ||
-      !update(kPcs + kPcsPowerDown, 1, 1)) return Training::unsafe;
+      !update(kPcs + kPcsPowerDown, 1, 1)) return failStage("com-init", Training::unsafe);
   for (auto w : muyuQmpInit) {
-    if (!phyAccessible(h)) return Training::unsafe;
+    if (!phyAccessible(h)) return failStage("table-write", Training::unsafe);
     h.wr(kQmp + w.offset, w.value);
   }
   h.delayUs(20);
-  if (!update(kPcs + kPcsSwReset, 1, 0) || !update(kPcs + kPcsStart, 3, 3)) return Training::unsafe;
+  if (!update(kPcs + kPcsSwReset, 1, 0) || !update(kPcs + kPcsStart, 3, 3)) return failStage("pcs-start", Training::unsafe);
+  const char *lockFail = "pcs-lock-timeout";
   for (unsigned i = 0; i < 500; ++i) {
-    if (!phyAccessible(h)) return Training::unsafe;
+    if (!phyAccessible(h)) return failStage("pcs-poll-inaccessible", Training::unsafe);
     if (!(h.rd(kQmp + kPcs + kPcsStatus1) & kPcsPhyStatus)) {
-      if (!masked(h, kGcc + kPipeMux, 3, 0) || !masked(h, kGcc + kGccUsb3PhyPipe, 1, 1)) break;
+      if (!masked(h, kGcc + kPipeMux, 3, 0) || !masked(h, kGcc + kGccUsb3PhyPipe, 1, 1)) {
+        lockFail = "pipe-clk-enable";
+        break;
+      }
       h.delayUs(100);
-      if (branchOn(h.rd(kGcc + kGccUsb3PhyPipe)) && pipeSelect(h, true)) return Training::usb3;
+      if (branchOn(h.rd(kGcc + kGccUsb3PhyPipe)) && pipeSelect(h, true)) {
+        return failStage("ok", Training::usb3);
+      }
+      lockFail = "pipe-select-ss";
       break;
     }
     h.delayUs(100);
   }
-  return qmpDown(h) ? Training::usb2 : Training::unsafe;
+  return qmpDown(h) ? failStage(lockFail, Training::usb2) : failStage("post-fail-qmp-down", Training::unsafe);
 }
 } // namespace pianousbhost

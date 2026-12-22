@@ -421,7 +421,7 @@ private:
   EpState ep[kPhys];
   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
   Phase phase;
-  bool threeStage, highSpeed;
+  bool threeStage, highSpeed, superSpeed = false;
   uint8_t statusPhys, dataPhys;
   uint16_t ep0Mps;
   uint32_t setupNotes;
@@ -650,7 +650,8 @@ private:
       const uint32_t speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
       stats.speed = uint8_t(speed);
       highSpeed = speed == SPEED_HS;
-      ep0Mps = speed == SPEED_SS ? 512 : 64;
+      superSpeed = speed == SPEED_SS;
+      ep0Mps = superSpeed ? 512 : 64;
       h->note("connected: %s", speed == SPEED_HS ? "high speed" : speed == SPEED_SS ? "super speed" : "full speed");
       configureEp(0, EP_CONTROL, ep0Mps, DEPCFG_ACTION_MODIFY, 0);
       configureEp(1, EP_CONTROL, ep0Mps, DEPCFG_ACTION_MODIFY, 0);
@@ -954,7 +955,8 @@ private:
   // ------------------------------------------------------------------------------------------------ the network function
   unsigned netComm() const { return 2 * portCount; }
   unsigned netData() const { return 2 * portCount + 1; }
-  uint32_t netBitrate() const { return highSpeed ? 480000000u : 12000000u; }
+  // CDC-NCM ConnectionSpeedChange carries a 32-bit bps field (saturate SS 5 Gbps to 4.25 Gbps to avoid u32 wrap).
+  uint32_t netBitrate() const { return superSpeed ? 4250000000u : (highSpeed ? 480000000u : 12000000u); }
 
   // The NCM requests (6.2) to the communications interface. NTB16 only, no CRC; the optional ones the host may still send are
   // taken and ignored rather than stalled.
@@ -1020,7 +1022,7 @@ private:
     uint32_t enable = h->rd(DALEPENA) & ~(1u << kNetOutPhys | 1u << kNetInPhys);
     bool ok = true;
     if (alt == 1) {
-      const unsigned mps = highSpeed ? 512 : 64;
+      const unsigned mps = superSpeed ? 1024 : (highSpeed ? 512 : 64);
       ok = configureEp(kNetOutPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0) && configureEp(kNetInPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0);
       if (ok) {
         ep[kNetOutPhys].configured = ep[kNetInPhys].configured = true;
@@ -1156,7 +1158,8 @@ private:
     }
     // The network function: its notification endpoint; the data interface starts at alternate 0 (no bulk endpoints).
     if (netOn) {
-      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, highSpeed ? kNotifyIntervalHs - 1 : 0)) return false;
+      const unsigned nInterval = (highSpeed || superSpeed) ? kNotifyIntervalHs - 1 : 0;
+      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, nInterval)) return false;
       ep[kNetNotifyPhys].configured = true;
       enable |= 1u << kNetNotifyPhys;
     }

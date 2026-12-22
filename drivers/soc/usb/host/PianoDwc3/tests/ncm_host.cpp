@@ -322,6 +322,28 @@ static void fifoTests()
   CHECK(!planTxFifos(huge, 16, 0x43, 0xffff, 4, false).error);                   // DWC_usb3: 16 bits
 }
 
+static void txFlowTests()
+{
+  TxFlowState flow{64 * 1024, false, 0, 0};
+  // Stall triggers once on full ring; duplicate onStall() while already stalled does not double-count.
+  CHECK(!flow.stalled && !flow.shouldResume(256 * 1024));
+  flow.onStall();
+  flow.onStall();
+  CHECK(flow.stalled && flow.stalls == 1 && flow.resumes == 0);
+  // Hysteresis: must not resume until ringSpace reaches resumeBytes.
+  CHECK(!flow.shouldResume(0));
+  CHECK(!flow.shouldResume(64 * 1024 - 1));
+  CHECK(flow.shouldResume(64 * 1024));
+  flow.onResume();
+  flow.onResume();
+  CHECK(!flow.stalled && flow.resumes == 1);
+  // Second stall/resume cycle counts cleanly; reset() clears stalled flag while keeping counters.
+  flow.onStall();
+  CHECK(flow.stalled && flow.stalls == 2);
+  flow.reset();
+  CHECK(!flow.stalled && flow.stalls == 2 && flow.resumes == 1);
+}
+
 int main()
 {
   writerTests();
@@ -329,6 +351,7 @@ int main()
   parameterTests();
   ringTests();
   fifoTests();
+  txFlowTests();
   std::printf("ncm: %s: %d failure(s)\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

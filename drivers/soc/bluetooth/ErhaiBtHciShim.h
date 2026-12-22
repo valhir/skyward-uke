@@ -92,6 +92,7 @@ struct ErhaiBtHciShim {
   uint64_t vscCount = 0;
   uint64_t leAclPbFixed = 0;
   uint64_t scoTxDropped = 0;
+  uint64_t scoCreditsReturned = 0;
   uint64_t txOversizedDropped = 0;
   uint64_t rxOversizedResets = 0;
   uint64_t leHandleEvictions = 0;
@@ -857,10 +858,21 @@ struct ErhaiBtHciShim {
           ++leAclPbFixed;
         }
       } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+        // Bluetooth Core Spec Vol 4 Part E 4.5 / 7.7.19: dropping an H4 SCO TX packet locally
+        // without forwarding it to WCN7850 would permanently leak 1 host SCO TX credit unless
+        // we return a synthetic Number_Of_Completed_Packets (0x13) event for its handle.
+        const uint16_t scoHandle = uint16_t(txBuf[1]) | (uint16_t(txBuf[2] & 0x0fu) << 8);
+        const uint8_t nocp[8] = {
+            0x04u, 0x13u, 0x05u, 0x01u,
+            uint8_t(scoHandle & 0xffu), uint8_t((scoHandle >> 8) & 0x0fu),
+            0x01u, 0x00u,
+        };
+        if (!enqueueRx(nocp, sizeof(nocp))) return 0;
         ++scoTxDropped;
+        ++scoCreditsReturned;
         txHave = 0;
         txNeed = 0;
-        continue;
+        return 2;
       }
       txReady = true;
       return 1;

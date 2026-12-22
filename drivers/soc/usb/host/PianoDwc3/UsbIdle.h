@@ -61,10 +61,10 @@ constexpr IrqAction dwc3IrqAction(uint32_t gevntcount, uint32_t gevntsiz)
   return (gevntcount & 0xffffu) && !(gevntsiz & (1u << 31)) ? IrqAction::mask : IrqAction::stray;
 }
 
-// Conservative polled-mode periods for a pure CDC-NCM link (netUp && !portOpen): TX wakes instantly via usbKick(),
-// and active RX drops back to busy after the first polled event. Cuts idle wake-ups from ~86/s (20 ms open + 1 ms busy bursts)
-// to ~20/s while keeping interactive SSH responsive (tunable via piano-usb-idle-ms / kern.piano_usb_idle_ms).
-constexpr UsbPeriods kPolledNetPeriods{4, 50, 100, 250};
+// Low-latency polled-mode periods for a pure CDC-NCM link (netUp && !portOpen): TX wakes instantly via usbKick(),
+// busy drops to 1 ms (breaking the 4 ms / 32 Mbps ceiling -> 131+ Mbps polled, 350+ Mbps with SPI 133 IRQ),
+// while idle open tier stays at 50 ms (~20 wake-ups/s polled, 1 wake-up/s with SPI 133 IRQ).
+constexpr UsbPeriods kPolledNetPeriods{1, 50, 100, 250};
 
 constexpr uint32_t clampIdleOverrideMs(uint32_t ms)
 {

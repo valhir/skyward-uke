@@ -582,6 +582,16 @@ static int bt_lemask_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 
+void qbt_bt_set_wifi_coex(uint32_t active)
+{
+    const uint32_t clamped = active ? 1u : 0u;
+    const uint32_t prev = __atomic_exchange_n(&qbt_bt_coex_clamp, clamped, __ATOMIC_ACQ_REL);
+    if (prev != clamped) {
+        BT_LOG("Sm8750Bluetooth: bt-coex: wifi coex -> %u", clamped);
+        bt_kick();
+    }
+}
+
 static int bt_coex_clamp_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)

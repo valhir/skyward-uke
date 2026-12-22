@@ -204,5 +204,32 @@ private:
   uint8_t &byte(uint32_t i) const { return buf[i & (size - 1)]; }
 };
 
+// Backpressure state machine for IOBasicOutputQueue (txflow): stalls the output queue
+// when the TX FrameRing cannot fit the next Ethernet frame and resumes once at least
+// resumeBytes of ring space have drained (hysteresis prevents stall/resume thrashing).
+struct TxFlowState {
+  uint32_t resumeBytes = 0;
+  bool stalled = false;
+  uint64_t stalls = 0;
+  uint64_t resumes = 0;
+
+  void reset() { stalled = false; }
+  void onStall()
+  {
+    if (!stalled) {
+      stalled = true;
+      ++stalls;
+    }
+  }
+  bool shouldResume(uint32_t ringSpace) const { return stalled && ringSpace >= resumeBytes; }
+  void onResume()
+  {
+    if (stalled) {
+      stalled = false;
+      ++resumes;
+    }
+  }
+};
+
 }  // namespace ncm
 }  // namespace pianousb

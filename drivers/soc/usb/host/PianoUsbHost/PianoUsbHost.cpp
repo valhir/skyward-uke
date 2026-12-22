@@ -599,10 +599,13 @@ bool panReservesPhy()
 bool trainStopped(unsigned cc, bool forceUsb2 = false)
 {
   if (!gArgs.train) return true;
-  const Training result = qmpUp(gHal, forceUsb2 ? 0 : cc, panReservesPhy());
+  QmpDiag diag{};
+  const Training result = qmpUp(gHal, forceUsb2 ? 0 : cc, panReservesPhy(), &diag);
   ssActive = result == Training::usb3;
   trainedCC = cc;
-  note("cliffs QMP cc%u: %s", cc, ssActive ? "PIPE" : result == Training::usb2 ? "UTMI" : "unsafe");
+  note("cliffs QMP cc%u: %s (stage=%s mode=%#x typec=%#x pcs=%#x mux=%#x pipe=%#x)",
+       cc, ssActive ? "PIPE" : result == Training::usb2 ? "UTMI" : "unsafe",
+       diag.stage, diag.phyMode, diag.typec, diag.pcsStatus1, diag.pipeMux, diag.usb3Pipe);
   return result != Training::unsafe;
 }
 HostPolicy policy()

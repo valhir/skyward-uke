@@ -170,14 +170,21 @@ void ioDelayUs(void *, unsigned us)
         IODelay(us);
         return;
     }
-    uint64_t freq = 0;
+    static uint64_t cachedFreq = 0;
+    uint64_t freq = __atomic_load_n(&cachedFreq, __ATOMIC_RELAXED);
+    if (!freq) {
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (!freq) {
+            freq = 19200000ULL;
+        }
+        __atomic_store_n(&cachedFreq, freq, __ATOMIC_RELAXED);
+    }
     uint64_t start = 0;
     uint64_t now = 0;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(start));
-    const uint64_t ticks = ((freq ? freq : 19200000ULL) * us) / 1000000ULL + 1ULL;
+    const uint64_t ticks = (freq * us) / 1000000ULL + 1ULL;
     do {
-        __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now));
+        __asm__ volatile("yield\n\tmrs %0, cntpct_el0" : "=r"(now));
     } while (now - start < ticks);
 }
 
@@ -423,6 +430,7 @@ private:
     struct PumpStats {
         unsigned frames = 0;
         unsigned peeks = 0;
+        unsigned directReads = 0;
         unsigned badHdr = 0;
         unsigned errors = 0;
         unsigned loggedTouches = 0;
@@ -549,6 +557,7 @@ private:
     volatile uint64_t idleSkips = 0;
     volatile uint32_t statFrames = 0;
     volatile uint32_t statPeeks = 0;
+    volatile uint32_t statDirectReads = 0;
     volatile uint32_t tlmmIrqLive = 0;
     struct sysctl_oid oidSpiIrq{};
     struct sysctl_oid oidDozeRearm{};
@@ -683,7 +692,7 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
     const char *mode = (spiOn && tlmmOn) ? "spi-irq+tlmm" : spiOn ? "spi-irq" : tlmmOn ? "tlmm-irq" : "poll";
     snprintf(buf, size,
              "spi_irq_on=%u spi_irqs=%llu spi_timeouts=%llu spi_fallbacks=%u "
-             "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u mode=%s",
+             "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u direct_reads=%u page_writes=%u mode=%s",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -693,6 +702,8 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              static_cast<unsigned long long>(__atomic_load_n(&idleSkips, __ATOMIC_RELAXED)),
              __atomic_load_n(&statFrames, __ATOMIC_RELAXED),
              __atomic_load_n(&statPeeks, __ATOMIC_RELAXED),
+             __atomic_load_n(&statDirectReads, __ATOMIC_RELAXED),
+             chip.page_writes,
              mode);
 }
 
@@ -1257,6 +1268,7 @@ bool MuyuTouchHID::clockOff()
         return false;
     }
     clocksOff = true;
+    nvt_invalidate_page(&chip);
     const uint32_t vote = rd32(gccMapped.va, TM_GCC_VOTE_REG);
     const uint32_t cmd = rd32(gccMapped.va, TM_S4_RCG_CMD);
     char buf[144];
@@ -1534,6 +1546,7 @@ bool MuyuTouchHID::reinitHardware()
 #ifdef KERNEL
     disarmSpiEngineIrq();
 #endif
+    nvt_invalidate_page(&chip);
     if (!clockOn() || !setPads() || !armDma()) {
         return false;
     }
@@ -1566,8 +1579,8 @@ void MuyuTouchHID::publishLiveStats(PumpStats &st, uint64_t now)
     st.nextPropMs = now + kLiveStatsIntervalMs;
     char live[192];
     snprintf(live, sizeof(live),
-             "pk=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u sent=%u hErr=%u xy=%d,%d",
-             st.peeks, st.badHdr, st.frames, st.lastType, st.errors, st.lastMn, st.lastMx,
+             "pk=%u dr=%u pw=%u bad=%u fr=%u ty=%u err=%u mn=%d mx=%d d=%d..%d downs=%u ups=%u sent=%u hErr=%u xy=%d,%d",
+             st.peeks, st.directReads, chip.page_writes, st.badHdr, st.frames, st.lastType, st.errors, st.lastMn, st.lastMx,
              st.peakDmin, st.peakDmax, nativeRouter.downs, nativeRouter.ups,
              __atomic_load_n(&nativeSent, __ATOMIC_RELAXED),
              __atomic_load_n(&nativeErrors, __ATOMIC_RELAXED), st.lastX, st.lastY);
@@ -1665,6 +1678,7 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
 #ifdef KERNEL
     (void)armSpiEngineIrq();
 #endif
+    nvt_invalidate_page(&chip);
     uint8_t probe[NVT_THP_PEEK_LEN];
     if (!nvt_peek_frame_header(&chip, probe) && nvt_peek_valid(probe)) {
         recovery.onValidFrame();
@@ -1847,78 +1861,28 @@ void MuyuTouchHID::pump()
             }
         }
 
-        uint8_t header[NVT_THP_PEEK_LEN];
-        ++st.peeks;
-#ifdef KERNEL
-        __atomic_store_n(&statPeeks, st.peeks, __ATOMIC_RELAXED);
-#endif
-        const uint64_t now = nowMs();
+        uint64_t now = nowMs();
         publishLiveStats(st, now);
 #ifdef KERNEL
         if (irqWanted) {
             pianoirq::WakeStats::Window wakeWin{};
             if (wakeStats.due(now, &wakeWin)) {
-                IOLog("MuyuTouch: idle: %u wakeups in %u s, irq %u, misses %u, mode=%s\n",
+                IOLog("MuyuTouch: idle: %u wakeups in %u s, irq %u, misses %u, peeks %u, dr %u, pw %u, mode=%s\n",
                       wakeWin.wakeups, wakeWin.seconds, wakeWin.irqs, missGuard.total,
+                      st.peeks, st.directReads, chip.page_writes,
                       (irqPin.live() && !missGuard.dead) ? "irq" : "poll");
             }
-        }
-#endif
-
-        if (nvt_peek_frame_header(&chip, header)) {
-            if (++st.errors == 1) {
-                noteStatus("peek failed");
-            }
-            recovery.onPeekError();
-            handlePumpFault(recovery, now, st.frames, "peek errors", lastCounter, lastFrameNs);
-            IOSleep(kErrorPollMs);
-            continue;
-        }
-        if (!nvt_peek_valid(header)) {
-            handleBadHeader(header, st);
-            recovery.onBadHeader();
-            handlePumpFault(recovery, now, st.frames, "bad headers", lastCounter, lastFrameNs);
-            IOSleep(kActivePollMs);
-            continue;
-        }
-        const unsigned counter = nvt_peek_counter(header);
-        if (counter == lastCounter) {
-            const bool active = !nativeIdle(nativeRouter) ||
-                                (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
-#ifdef KERNEL
             if (missGuard.dead && now >= retryIrqMs) {
                 missGuard.dead = false;
                 missGuard.delivered();
             }
-            if (irqPin.live() && !missGuard.dead) {
-                const uint32_t seen = irqPin.gen();
-                irqPin.arm();
-                bool wokeByIrq = true;
-                if (!irqPin.latched()) {
-                    wokeByIrq = irqPin.wait(seen, active ? kActivePollMs : irqWaitMs);
-                }
-                irqPin.mask();
-                irqPin.clear();
-                if (wokeByIrq) {
-                    missGuard.delivered();
-                    checkedAfterTimeout = false;
-                    wakeStats.count(pianoirq::Woke::irq);
-                } else {
-                    checkedAfterTimeout = !active;
-                    wakeStats.count(pianoirq::Woke::timeout);
-                }
-                continue;
-            }
+        }
+        const bool directIrqMode = IrqPumpPolicy::useDirectIrqRead(irqPin.live(), missGuard.dead);
+#else
+        const bool directIrqMode = false;
 #endif
-            IOSleep(active ? kActivePollMs : kIdlePollMs);
-            continue;
-        }
-        const unsigned peekType = nvt_peek_type(header);
-        if (!nvt_frame_type_valid(peekType)) {
-            lastCounter = counter;
-            st.lastType = peekType;
-            continue;
-        }
+        const bool preActive = !nativeIdle(nativeRouter) ||
+                               (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
 #ifdef KERNEL
         const uint32_t idleDiv = __atomic_load_n(&gIdleDiv, __ATOMIC_ACQUIRE);
         const bool dozeRearmOn = __atomic_load_n(&gDozeRearmEnabled, __ATOMIC_ACQUIRE) != 0u;
@@ -1926,31 +1890,133 @@ void MuyuTouchHID::pump()
         const uint32_t idleDiv = 1u;
         const bool dozeRearmOn = false;
 #endif
-        const bool preActive = !nativeIdle(nativeRouter) ||
-                               (lastTouchMs != 0 && now - lastTouchMs < kActiveHoldWindowMs);
-        if (dozeState.shouldSkipFrame(now, preActive, idleDiv)) {
-            lastCounter = counter;
-            st.lastType = peekType;
+        unsigned frameCounter = 0;
+        unsigned frameType = 0;
+
+        if (directIrqMode) {
 #ifdef KERNEL
-            __atomic_fetch_add(&idleSkips, 1u, __ATOMIC_RELAXED);
+            // IRQ-first path: wait for GPIO 54 IRQ BEFORE issuing any SPI DMA transfer, then
+            // read the THP frame directly in ONE transfer (zero redundant nvt_peek_frame_header()
+            // pre-reads and zero redundant page writes when already on event_buf's page).
+            if (IrqPumpPolicy::shouldWaitBeforeRead(irqPin.live(), missGuard.dead, lastCounter)) {
+                const uint32_t seen = irqPin.gen();
+                irqPin.arm();
+                bool wokeByIrq = true;
+                if (!irqPin.latched()) {
+                    const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
+                    wokeByIrq = irqPin.wait(seen, waitMs);
+                }
+                irqPin.mask();
+                irqPin.clear();
+                if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
+                    break;
+                }
+                if (isDisplayOff()) {
+                    continue;
+                }
+                if (wokeByIrq) {
+                    missGuard.delivered();
+                    checkedAfterTimeout = false;
+                    wakeStats.count(pianoirq::Woke::irq);
+                } else {
+                    checkedAfterTimeout = !preActive;
+                    wakeStats.count(pianoirq::Woke::timeout);
+                    // Proceed to the single nvt_read_frame() below (at most once per irqWaitMs,
+                    // default 2/s while idle) so MissGuard can still detect a broken GPIO 54 IRQ.
+                }
+                now = nowMs();
+            }
+            ++st.directReads;
+            __atomic_store_n(&statDirectReads, st.directReads, __ATOMIC_RELAXED);
+            if (nvt_read_frame(&chip, frame)) {
+                nvt_invalidate_page(&chip);
+                if (++st.errors == 1) {
+                    noteStatus("frame read failed");
+                }
+                recovery.onPeekError();
+                handlePumpFault(recovery, now, st.frames, "frame read errors", lastCounter, lastFrameNs);
+                IOSleep(kErrorPollMs);
+                continue;
+            }
+            if (!nvt_frame_header_valid(frame)) {
+                nvt_invalidate_page(&chip);
+                handleBadHeader(frame + NVT_THP_HEADER_LEN, st);
+                recovery.onBadHeader();
+                handlePumpFault(recovery, now, st.frames, "bad headers", lastCounter, lastFrameNs);
+                IOSleep(kActivePollMs);
+                continue;
+            }
+            frameCounter = nvt_frame_counter(frame);
+            frameType = nvt_frame_type(frame);
+            if (frameCounter == lastCounter) {
+                continue;
+            }
+            if (!nvt_frame_type_valid(frameType)) {
+                lastCounter = frameCounter;
+                st.lastType = frameType;
+                continue;
+            }
 #endif
-            continue;
-        }
-        if (nvt_read_frame(&chip, frame) || !nvt_frame_header_valid(frame)) {
-            ++st.errors;
-            recovery.onPeekError();
-            handlePumpFault(recovery, now, st.frames, "frame read errors", lastCounter, lastFrameNs);
-            IOSleep(kActivePollMs);
-            continue;
-        }
-        const unsigned frameCounter = nvt_frame_counter(frame);
-        const unsigned frameType = nvt_frame_type(frame);
-        if (frameCounter != counter || !nvt_frame_type_valid(frameType)) {
-            ++st.errors;
-            recovery.onBadHeader();
-            handlePumpFault(recovery, now, st.frames, "frame mismatch", lastCounter, lastFrameNs);
-            IOSleep(kActivePollMs);
-            continue;
+        } else {
+            uint8_t header[NVT_THP_PEEK_LEN];
+            ++st.peeks;
+#ifdef KERNEL
+            __atomic_store_n(&statPeeks, st.peeks, __ATOMIC_RELAXED);
+#endif
+            if (nvt_peek_frame_header(&chip, header)) {
+                nvt_invalidate_page(&chip);
+                if (++st.errors == 1) {
+                    noteStatus("peek failed");
+                }
+                recovery.onPeekError();
+                handlePumpFault(recovery, now, st.frames, "peek errors", lastCounter, lastFrameNs);
+                IOSleep(kErrorPollMs);
+                continue;
+            }
+            if (!nvt_peek_valid(header)) {
+                nvt_invalidate_page(&chip);
+                handleBadHeader(header, st);
+                recovery.onBadHeader();
+                handlePumpFault(recovery, now, st.frames, "bad headers", lastCounter, lastFrameNs);
+                IOSleep(kActivePollMs);
+                continue;
+            }
+            const unsigned counter = nvt_peek_counter(header);
+            if (counter == lastCounter) {
+                IOSleep(preActive ? kActivePollMs : kIdlePollMs);
+                continue;
+            }
+            const unsigned peekType = nvt_peek_type(header);
+            if (!nvt_frame_type_valid(peekType)) {
+                lastCounter = counter;
+                st.lastType = peekType;
+                continue;
+            }
+            if (dozeState.shouldSkipFrame(now, preActive, idleDiv)) {
+                lastCounter = counter;
+                st.lastType = peekType;
+#ifdef KERNEL
+                __atomic_fetch_add(&idleSkips, 1u, __ATOMIC_RELAXED);
+#endif
+                continue;
+            }
+            if (nvt_read_frame(&chip, frame) || !nvt_frame_header_valid(frame)) {
+                nvt_invalidate_page(&chip);
+                ++st.errors;
+                recovery.onPeekError();
+                handlePumpFault(recovery, now, st.frames, "frame read errors", lastCounter, lastFrameNs);
+                IOSleep(kActivePollMs);
+                continue;
+            }
+            frameCounter = nvt_frame_counter(frame);
+            frameType = nvt_frame_type(frame);
+            if (frameCounter != counter || !nvt_frame_type_valid(frameType)) {
+                ++st.errors;
+                recovery.onBadHeader();
+                handlePumpFault(recovery, now, st.frames, "frame mismatch", lastCounter, lastFrameNs);
+                IOSleep(kActivePollMs);
+                continue;
+            }
         }
         lastCounter = frameCounter;
         st.lastType = frameType;
@@ -1982,9 +2048,9 @@ void MuyuTouchHID::pump()
         }
         const DozeAction dozeAct = dozeState.step(now, dozeRearmOn, hadTouch || deltaWake || preActive);
         if (dozeAct == DozeAction::EnterDoze) {
-            int drc = nvt_set_custom_cmd(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE_DOZE);
+            int drc = nvt_set_custom_cmd_fast(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE_DOZE);
             if (drc == 0) {
-                drc = nvt_set_custom_cmd(&chip, NVT_CMD_HIGH_RESPONSE, 0x0000);
+                drc = nvt_set_custom_cmd_fast(&chip, NVT_CMD_HIGH_RESPONSE, 0x0000);
             }
             dozeState.onEnterResult(now, drc == 0);
 #ifdef KERNEL
@@ -1995,8 +2061,8 @@ void MuyuTouchHID::pump()
 #endif
             IOLog("MuyuTouch: active doze re-arm rc=%d\n", drc);
         } else if (dozeAct == DozeAction::ExitDoze) {
-            const int rc1 = nvt_set_custom_cmd(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE);
-            const int rc2 = nvt_set_custom_cmd(&chip, NVT_CMD_HIGH_RESPONSE, 0x0001);
+            const int rc1 = nvt_set_custom_cmd_fast(&chip, NVT_CMD_SCAN_MODE, NVT_SCAN_MODE_ACTIVE);
+            const int rc2 = nvt_set_custom_cmd_fast(&chip, NVT_CMD_HIGH_RESPONSE, 0x0001);
             dozeState.onExitComplete();
 #ifdef KERNEL
             __atomic_store_n(&dozeMode, 0u, __ATOMIC_RELEASE);
