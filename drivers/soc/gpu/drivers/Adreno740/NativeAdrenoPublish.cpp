@@ -91,6 +91,28 @@ extern "C" bool native_adreno_status_page_ready(void)
 {
     return __atomic_load_n(&gStatusPageWords,__ATOMIC_ACQUIRE)!=nullptr;
 }
+extern "C" int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
+static uint32_t gDpuUbwcScanoutMode = 0u;
+static void native_adreno_refresh_dpu_ubwc_scanout_mode(void)
+{
+    int val = 0;
+    size_t len = sizeof(val);
+    if (kernel_sysctlbyname("machdep.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+        len = sizeof(val);
+        if (kernel_sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+            len = sizeof(val);
+            if (kernel_sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+                val = 0;
+            }
+        }
+    }
+    const uint32_t mode = (val >= 0 && val <= 2) ? static_cast<uint32_t>(val) : 0u;
+    __atomic_store_n(&gDpuUbwcScanoutMode, mode, __ATOMIC_RELEASE);
+}
+extern "C" uint32_t native_adreno_dpu_ubwc_scanout_mode(void)
+{
+    return __atomic_load_n(&gDpuUbwcScanoutMode, __ATOMIC_ACQUIRE);
+}
 /* Open type 0x4148 is a connection that serves only the hand-off: it does not mount a GPU core, so it does not need (or take) a
  * GPU connection slot (the Vulkan driver holds one for as long as the Metal device lives). Same class, so the same sandbox admission. */
 extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
@@ -1681,6 +1703,8 @@ IOReturn AGXDeviceUserClient::runTimed(uint32_t method,const void *input,size_t 
         if(!status)memcpy(output,&reply,sizeof(reply));
         return status;
     }
+    // Refresh DPU UBWC scanout mode unlocked before runCore() takes g.lock so QUERY never nests sysctl_lock.
+    if (method == NativeAdrenoMethodQuery) native_adreno_refresh_dpu_ubwc_scanout_mode();
     return runCore(this,method,input,input_size,output,output_size,lockWait,false);
 }
 IOReturn AGXDeviceUserClient::action(OSObject *target,void *,IOExternalMethodArguments *arguments)

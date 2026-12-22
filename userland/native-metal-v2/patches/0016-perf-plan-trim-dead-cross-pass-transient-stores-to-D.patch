@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 12:02:15 +0800
-Subject: [PATCH] perf(plan): trim dead cross-pass transient stores to DontCare
+Subject: [PATCH 16/21] perf(plan): trim dead cross-pass transient stores to
+ DontCare
 
 Add trim_dead_transient_stores() after Phase 5A GMEM pass fusion in
 metal-plan. For private (non-EXTERNAL_SHARED, non-SCANOUT_COMPATIBLE),
@@ -21,13 +22,13 @@ Does not alter air-to-nir compiler output (no shader cache bump needed).
  1 file changed, 988 insertions(+)
 
 diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
-index d5a796c..97abc20 100644
+index 1e3beb4..b59686c 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -611,6 +611,14 @@ enum PlannedOp {
+@@ -612,6 +612,14 @@ enum PlannedOp {
      },
  }
-
+ 
 +/// Per-attachment `(level, slice)` coordinates for a render pass, used to prevent cross-pass
 +/// dead-store trimming from confusing distinct mip levels or array/cubemap faces of the same BO.
 +#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,7 +40,7 @@ index d5a796c..97abc20 100644
  /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
  #[derive(Debug)]
  pub struct CommandPlan {
-@@ -634,6 +642,9 @@ pub struct CommandPlan {
+@@ -635,6 +643,9 @@ pub struct CommandPlan {
      /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
      /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
      pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
@@ -49,7 +50,7 @@ index d5a796c..97abc20 100644
      /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
      oq_scratch: Option<(NmResourceToken, u64, u32)>,
      /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
-@@ -733,6 +744,7 @@ impl CommandPlan {
+@@ -734,6 +745,7 @@ impl CommandPlan {
              pass_use_resources: BTreeMap::new(),
              pass_visibility: Vec::new(),
              pass_separate_stencil: Vec::new(),
@@ -57,7 +58,7 @@ index d5a796c..97abc20 100644
              oq_scratch: None,
              ubo_patch_entries: Vec::new(),
              max_ib_dwords: 16384,
-@@ -765,6 +777,7 @@ impl CommandPlan {
+@@ -766,6 +778,7 @@ impl CommandPlan {
              pass_use_resources: BTreeMap::new(),
              pass_visibility: Vec::new(),
              pass_separate_stencil: Vec::new(),
@@ -65,7 +66,7 @@ index d5a796c..97abc20 100644
              oq_scratch: None,
              ubo_patch_entries: Vec::new(),
              max_ib_dwords: 16384,
-@@ -819,6 +832,7 @@ impl CommandPlan {
+@@ -820,6 +833,7 @@ impl CommandPlan {
          self.pass_use_resources.clear();
          self.pass_visibility.clear();
          self.pass_separate_stencil.clear();
@@ -73,7 +74,7 @@ index d5a796c..97abc20 100644
          self.oq_scratch = None;
          self.ubo_patch_entries.clear();
          self.committed = false;
-@@ -961,6 +975,7 @@ impl CommandPlan {
+@@ -962,6 +976,7 @@ impl CommandPlan {
              && self.pass_use_resources.is_empty()
              && self.pass_visibility.is_empty()
              && self.pass_separate_stencil.is_empty()
@@ -81,7 +82,7 @@ index d5a796c..97abc20 100644
              && self.ubo_patch_entries.is_empty()
              && self.arenas.pass_descs.is_empty()
          {
-@@ -1228,6 +1243,12 @@ impl CommandPlan {
+@@ -1229,6 +1244,12 @@ impl CommandPlan {
                  self.pass_separate_stencil.push((pid + pass_bias, att));
              }
          }
@@ -94,9 +95,9 @@ index d5a796c..97abc20 100644
          if !other.ubo_patch_entries.is_empty() {
              self.ubo_patch_entries.reserve(other.ubo_patch_entries.len());
              for (patch_id, op_idx) in other.ubo_patch_entries.drain(..) {
-@@ -1284,6 +1305,21 @@ impl CommandPlan {
+@@ -1285,6 +1306,21 @@ impl CommandPlan {
      }
-
+ 
      /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
 +    /// Record `(level, slice)` subresource coordinates for the currently active render pass
 +    /// (or an explicit `pass_id`). Used by `trim_dead_transient_stores()` so different mip levels
@@ -116,7 +117,7 @@ index d5a796c..97abc20 100644
      pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
          self.explicit_leases.add(token, access_mask & 0xFFFF);
          if (access_mask & USE_RESOURCE_LEASE_ONLY) != 0 {
-@@ -4432,6 +4468,19 @@ impl CommandPlan {
+@@ -4445,6 +4481,19 @@ impl CommandPlan {
                  self.max_ib_relocs,
              );
          }
@@ -136,7 +137,7 @@ index d5a796c..97abc20 100644
          let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
              if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                  if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
-@@ -10853,6 +10902,469 @@ fn pass_separate_stencil_for(
+@@ -10874,6 +10923,469 @@ fn pass_separate_stencil_for(
          .map(|&(_, att)| att)
  }
  
@@ -606,7 +607,7 @@ index d5a796c..97abc20 100644
  #[allow(clippy::too_many_arguments)]
  fn fuse_legal_intra_cb_gmem_passes(
      ops: &mut Vec<PlannedOp>,
-@@ -13114,4 +13626,480 @@ mod occlusion_query_tests {
+@@ -13135,4 +13647,480 @@ mod occlusion_query_tests {
              .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
          assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
      }
@@ -1087,6 +1088,3 @@ index d5a796c..97abc20 100644
 +        }
 +    }
  }
--- 
-2.50.1 (Apple Git-155)
-

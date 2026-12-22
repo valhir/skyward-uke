@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 09:59:00 +0800
-Subject: [PATCH] fix(air): fall back to spill for graphics shaders that exceed W64 regs
+Subject: [PATCH 13/21] fix(air): fall back to spill for graphics shaders that
+ exceed W64 regs
 
 On a cold cache under 0012 (-nospill1), WindowServer crashed every 22.5 s
 in COREANIMATION SIGABRT on fixed_frag_lph_cpf spec=Xghfc because 0011
@@ -14,11 +15,11 @@ cannot fit without spilling, fall back to has_pvtmem=true instead of
 aborting WindowServer. Bump revision tag to -nospill2.
 ---
  cpp/air-to-nir/src/air_to_nir_cabi.cpp |  2 +-
- cpp/air-to-nir/src/ir3_pipeline.cpp    | 44 +++++++++++++++++++++++++++++++-
- 2 files changed, 44 insertions(+), 2 deletions(-)
+ cpp/air-to-nir/src/ir3_pipeline.cpp    | 44 +++++++++++++++++++++++---
+ 2 files changed, 41 insertions(+), 5 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 3c5378d..51e7977 100644
+index d10d3eb..6e250b0 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -613,7 +613,7 @@ const char *nm_air_compiler_revision(void) {

@@ -5,7 +5,7 @@
 [nativemetal]
 url = "https://github.com/UniXNU/NativeMetal.git"
 branch = "main"
-commit = "24d15979cf470f90b312c2c5db42f41a80638e0b"
+commit = "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
 patches = [
     "userland/native-metal-v2/patches/0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch",
     "userland/native-metal-v2/patches/0002-perf-a735-adaptive-max_const_frag-480-with-SAFE_CONS.patch",
@@ -15,17 +15,19 @@ patches = [
     "userland/native-metal-v2/patches/0006-fix-muyu-query-machdep.opd2404_dpu_ubwc_scanout-sysc.patch",
     "userland/native-metal-v2/patches/0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch",
     "userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch",
-    "userland/native-metal-v2/patches/0009-a735-bw-sysmem.patch",
-    "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch",
-    "userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch",
-    "userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch",
-    "userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch",
-    "userland/native-metal-v2/patches/0014-feat-air-bump-cache-rev-for-mesa-ir3-opts.patch",
+    "userland/native-metal-v2/patches/0009-perf-a735-Turnip-0047-GMEM-SYSMEM-bandwidth-selectio.patch",
+    "userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead-to-1000-us-for-lo.patch",
+    "userland/native-metal-v2/patches/0011-fix-air-guard-ir3_spill-OOM-on-large-graphics-uber-s.patch",
+    "userland/native-metal-v2/patches/0012-feat-air-bump-compiler-revision-for-0011-and-prefer-.patch",
+    "userland/native-metal-v2/patches/0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch",
+    "userland/native-metal-v2/patches/0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch",
     "userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch",
     "userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch",
     "userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch",
-    "userland/native-metal-v2/patches/0018-feat-a735-ab-toggles-uche-ccu-8e09.patch",
-    "userland/native-metal-v2/patches/0019-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch",
+    "userland/native-metal-v2/patches/0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch",
+    "userland/native-metal-v2/patches/0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch",
+    "userland/native-metal-v2/patches/0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch",
+    "userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch",
 ]
 
 [nativemetal_reference]
@@ -43,6 +45,9 @@ patches = [
     "userland/native-metal-v2/mesa-patches/0001-ir3-dedup-preamble-slots.patch",
     "userland/native-metal-v2/mesa-patches/0002-ir3-fuse-subgroup-reduce-clusters.patch",
     "userland/native-metal-v2/mesa-patches/0003-ir3-opt-hoist-simplify-imul.patch",
+    "userland/native-metal-v2/mesa-patches/0004-ir3-ra-predicates-match-reloaded-def.patch",
+    "userland/native-metal-v2/mesa-patches/0005-ir3-legalize-opt-jump-flow-lists-built-once.patch",
+    "userland/native-metal-v2/mesa-patches/0006-ir3-round-default-rne.patch",
 ]
 
 [pac_rewrite]
@@ -53,27 +58,32 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 
 [local_sha256]
 "tools/build-native-metal-v2.py" = "f4f12da9d8068a32fecc352bbf683f5fdd9dbccac7d9e0de13f735553d185bad"
-"userland/native-metal-v2/patches/0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch" = "7d038928c711f547f2bf7d0a37bb8986b44b435724ad6ef10a8b823a7c68f2a9"
-"userland/native-metal-v2/patches/0002-perf-a735-adaptive-max_const_frag-480-with-SAFE_CONS.patch" = "4c684f94369198331d4292d5547ccc9b037cc7124da83122718829e7e994e901"
-"userland/native-metal-v2/patches/0003-feat-a735-WS-DBGC-telemetry-host-mock-v229-parity-an.patch" = "9d81acc5888892baf8a078ce6ba7cbee316e9906670146570886036443a779ce"
-"userland/native-metal-v2/patches/0004-muyu-UBWC4-scanout-support-for-3200x2136-and-UBWI-in.patch" = "da8b33b9ecca658b143b88650bdade0bc0afac6a6eca788b746f54a09be5d09f"
-"userland/native-metal-v2/patches/0005-feat-a735-unlock-HW-VSC-GMEM-MSAA-tiled63-preamble-c.patch" = "e62a63ce8b681a4b1f9ddf70176836d6a832582e74b65b0625782ee6199d4690"
-"userland/native-metal-v2/patches/0006-fix-muyu-query-machdep.opd2404_dpu_ubwc_scanout-sysc.patch" = "701b47ef81199013564965ab9bc8a9eee1f1f32bf43a72ef483b7fecd5ca2d9e"
-"userland/native-metal-v2/patches/0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch" = "36d96bbccc432bf9a08ea9b5b34a5045dd01e76f711cf90c9b073dbc6a5567e1"
-"userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch" = "86e37fdd8489d200bb140c5dcc880cbfe8fb31f603cecba1fca24a3dbe5710f9"
-"userland/native-metal-v2/patches/0009-a735-bw-sysmem.patch" = "04f57924be13ab91109f92d8734870f9553ef8cdbf8c199179328bb4ccbaba5d"
-"userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead.patch" = "9cd0baf979f99b117449bb5795edd79d9451233451a737aa24096f937ba7a2e8"
-"userland/native-metal-v2/patches/0011-fix-air-guard-ir3-spill-oom-on-large-gfx-shaders.patch" = "19370bf1145066d217515a66d6a3f833530cbf53a38c0457a262a6e6ff84e7e6"
-"userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch" = "f433f6a251705e98a2724bcb7a682be23026eb96ba4441fc455f5839d56feb7d"
-"userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch" = "800218e00ef92762884e61d62d846c8d25313c2c7ba21d801653c66bbdf56a82"
-"userland/native-metal-v2/patches/0014-feat-air-bump-cache-rev-for-mesa-ir3-opts.patch" = "47c1bbb15347ffc9d9a5dd5ad6fcfb020bbc586ff76324b7e008160c88df526f"
+"userland/native-metal-v2/patches/0001-feat-a735-port-Adreno-735-0x43030b00-FD735-support-o.patch" = "763348a190810234ac328836f6c6f76395f881f52fb2e3ccc0a169704fc08808"
+"userland/native-metal-v2/patches/0002-perf-a735-adaptive-max_const_frag-480-with-SAFE_CONS.patch" = "7b9a6d0ca80ebeb6e4eece0c8ad65a3a0cfb7db222c0d710509de480533f0edf"
+"userland/native-metal-v2/patches/0003-feat-a735-WS-DBGC-telemetry-host-mock-v229-parity-an.patch" = "7737f233774d5cc8da8c40c20f5d38adf3997801ae6c5682d4cb5067899f3de7"
+"userland/native-metal-v2/patches/0004-muyu-UBWC4-scanout-support-for-3200x2136-and-UBWI-in.patch" = "f09c2d9dae2d5b9aaf0cbf0e4a4ae532a12a91ddcaa73f397e6a507c74cf10ad"
+"userland/native-metal-v2/patches/0005-feat-a735-unlock-HW-VSC-GMEM-MSAA-tiled63-preamble-c.patch" = "a6cce2c23c7a38bc10f372c36c466cfa7b56beedbd3f5025db9b8ccf63de0849"
+"userland/native-metal-v2/patches/0006-fix-muyu-query-machdep.opd2404_dpu_ubwc_scanout-sysc.patch" = "a5a916fb0117ab42e6bac571bc5c1046a4da5ce0870ae7f93aee73eba17df200"
+"userland/native-metal-v2/patches/0007-feat-muyu-harden-sandbox-shader-cache-fallback-trim-.patch" = "aff6f87ac03849ddcfb88c34d33d3abbac31d174ee0ac93cccd6ef75b45dbf9c"
+"userland/native-metal-v2/patches/0008-perf-objc-narrow-WS-finishExternalUpdate-drain-to-pe.patch" = "d37fbe113211271de2347ceb01fcaf02c4a32ee313786edc5db33e6c0117c805"
+"userland/native-metal-v2/patches/0009-perf-a735-Turnip-0047-GMEM-SYSMEM-bandwidth-selectio.patch" = "8ccb8e1da6c73a2d7c2be33415ab91742919cb764ea43b94595acc3da83c3348"
+"userland/native-metal-v2/patches/0010-perf-objc-tune-ca-free-wakeup-lead-to-1000-us-for-lo.patch" = "6816ee044208d06e0cae38905921b6d397896985ccd52272e3dfaa2ec5a086c4"
+"userland/native-metal-v2/patches/0011-fix-air-guard-ir3_spill-OOM-on-large-graphics-uber-s.patch" = "2e7eade3ca8ec955a529f9073e6c3a71c81a39af49dc0ebdf2dcd7d7ec5bde1e"
+"userland/native-metal-v2/patches/0012-feat-air-bump-compiler-revision-for-0011-and-prefer-.patch" = "4a4ecc8d70ff0db4f0a3ff41f29bf5e9b0447cb95af7fd9a12bb5c3c261d33b7"
+"userland/native-metal-v2/patches/0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch" = "9cf6d38862afc3433783a6fe5c7b4e36693e528ef0ea9aa2961e9887c3a5fdac"
+"userland/native-metal-v2/patches/0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch" = "9eb2c28493a136cda7bf34c3af597d01dde1cb1f230748ee6fa6aec74570f6dc"
+"userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch" = "c91eabd96b78893bc0c774a12fbfea09e1b5284ada6ba64da943f6a3ac8cba68"
+"userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch" = "167002213d8e0a3cec26c6458f54e0ce06267020931911b1c6673c30aac6cbee"
+"userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch" = "8e25eb257a7c9cd2cdfb4c3fd7e7ff86aa5e7032c145c5a1d92e2838df78f198"
+"userland/native-metal-v2/patches/0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch" = "e90838b4c4998b4cc7324e053522eb74f155e09f0546c39df05ab2c9d011dad0"
+"userland/native-metal-v2/patches/0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch" = "c5dbf7835a99e7ef36d642136265d5850e74973ca4a6e1ded32a618fe6e10e73"
+"userland/native-metal-v2/patches/0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch" = "3a29fc33bb675f5ef5338f1be7ea033647a0a7b1883a2646e5281d82b54822c6"
+"userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch" = "b391182787b6ebc039fbb9b7ee27f85d0b18095ef2249a5b54a6e15c5925eb56"
+"userland/native-metal-v2/patches/series" = "7542d98d3d18503446c1e4a061ee58a0fb5ecf78317eeca45af49b47f38a5e78"
 "userland/native-metal-v2/mesa-patches/0001-ir3-dedup-preamble-slots.patch" = "ead7337ab92c783215af64082a5320a3f55c83b571ba879dfb56627920ed0635"
 "userland/native-metal-v2/mesa-patches/0002-ir3-fuse-subgroup-reduce-clusters.patch" = "e56b5a559c6b9d1eb4aaebf87023d0e4e343a8787c44c30095de395e59b6d859"
 "userland/native-metal-v2/mesa-patches/0003-ir3-opt-hoist-simplify-imul.patch" = "8238c4147a5345ed976b1cee641637b19f5d3780134bb1ff461c4bf5eabc7011"
-"userland/native-metal-v2/mesa-patches/series" = "d9ab7819f658e41e38740b3bbd4659e460118489caed02348c58ca2bc51f670b"
-"userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch" = "0b0dab1d47309898f4e23d9ad25c37c4dea3e5cb5076bc600a012de5c645cac6"
-"userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch" = "b1d4b599add27d3e4bc5ce1a87e26d01105ab28ee2662cb20254204ec5bccc9f"
-"userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch" = "c1baef77754992b972eccd8ee543aee4625b9345c2e762b5678d218705ab607b"
-"userland/native-metal-v2/patches/0018-feat-a735-ab-toggles-uche-ccu-8e09.patch" = "47960ec6a300bf76eceff8fe48428c8035da1433b07199d315d817e21fa89fe9"
-"userland/native-metal-v2/patches/0019-feat-air-a735-preamble-toggles-and-v122-cache-tag.patch" = "003a4c1eca119f6003fa6aad3dcbd67fa220071eaa1a711898f8cb6aa7b16e4f"
-"userland/native-metal-v2/patches/series" = "dc5a196275ce584e942486d16451ef3a863fc5a55b1c37259180765764e72fa9"
+"userland/native-metal-v2/mesa-patches/0004-ir3-ra-predicates-match-reloaded-def.patch" = "60e705b0f0693f8224f73c85f0dcedffd53761eba3069e26e4b6eb1573398a83"
+"userland/native-metal-v2/mesa-patches/0005-ir3-legalize-opt-jump-flow-lists-built-once.patch" = "d913693a6740b74c340a168cb310e4ac1ce8009e6bcc3ee8e78c0cf9ede5b907"
+"userland/native-metal-v2/mesa-patches/0006-ir3-round-default-rne.patch" = "05b15ba26d3e1fd40c3a6391fc743611c7740975f55982c1abfb96a8fdbb0234"
+"userland/native-metal-v2/mesa-patches/series" = "d6027fc8efed6fab0afa5aa344275490bbd9a87c83c454d1972fb2c11d75fc4d"

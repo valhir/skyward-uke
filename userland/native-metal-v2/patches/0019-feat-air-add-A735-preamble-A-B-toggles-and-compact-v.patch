@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 12:08:07 +0800
-Subject: [PATCH] feat(air): add A735 preamble A/B toggles and compact v122
- cache revision
+Subject: [PATCH 19/21] feat(air): add A735 preamble A/B toggles and compact
+ v122 cache revision
 
 Add independent Adreno 732/735 (0x43030b00) A/B controls per
 docs/A735-PARAMS-AUDIT.md Section 7:
@@ -21,7 +21,7 @@ with zero semantic collisions.
  1 file changed, 49 insertions(+), 10 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 51e7977..1ba71e7 100644
+index 4b7b783..78f9c55 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -43,6 +43,12 @@ bool early_preamble_disabled() {
@@ -136,6 +136,3 @@ index 51e7977..1ba71e7 100644
          const size_t pos = base.find("-a750r3");
          return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
      }();
--- 
-2.50.1 (Apple Git-155)
-

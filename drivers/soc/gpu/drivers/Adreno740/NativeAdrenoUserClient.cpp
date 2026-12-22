@@ -56,6 +56,7 @@ extern "C" {volatile uint32_t native_adreno_window_overflow[4][3];}   /* {count,
  * Never issue a BO token equal to any of these values, or IOConnectMapMemory64 maps the
  * kernel fence page / firmware scanout / shared mailbox instead of the client's BO. */
 extern "C" bool native_adreno_status_page_ready(void) __attribute__((weak));
+extern "C" __attribute__((weak)) uint32_t native_adreno_dpu_ubwc_scanout_mode(void) { return 0u; }
 static bool reservedBoToken(uint32_t token)
 {
     return token==0x464Eu || token==NativeAdrenoStatusPageType || token==0x5343u || token==0xC0DEu;
@@ -241,13 +242,15 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     if(!open_)return kIOReturnNotReady;
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
+    const uint32_t ubwc_mode = native_adreno_dpu_ubwc_scanout_mode() & NativeAdrenoParamsDpuUbwcModeMask;
     params->flags=NativeAdrenoParamsHostImport|NativeAdrenoParamsImportUncachedProbe|
         NativeAdrenoParamsSubmitManifest|NativeAdrenoParamsSubmitManifestSeed|
         NativeAdrenoParamsSubmitManifestFlex|
         ((&native_adreno_status_page_ready && native_adreno_status_page_ready())?NativeAdrenoParamsStatusPage:0u)|
         (ownedCoherent()?NativeAdrenoParamsOwnedCoherent:0u)|
         (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|
-        (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u);params->max_bo_bytes=maxBoBytes();
+        (NativeAdrenoMemory::memoryPressure()?NativeAdrenoParamsMemoryPressure:0u)|
+        ((ubwc_mode<=2u?ubwc_mode:0u)<<NativeAdrenoParamsDpuUbwcModeShift);params->max_bo_bytes=maxBoBytes();
     return kIOReturnSuccess;
 }
 /* Per client slot (4, the kernel's own client last): [0] live objects now, [1] their peak, [2] refused BoAllocs, [3] last refusal status,

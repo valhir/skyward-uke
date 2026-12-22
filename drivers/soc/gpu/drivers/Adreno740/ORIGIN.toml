@@ -2,7 +2,7 @@
 license = "MIT"
 scope = "Adreno740 kernel driver sources with local SM8635 / Adreno 735 adaptations"
 evidence = "docs/GPU-NATIVEMETAL-V2.md"
-comparison = "TODO: verify the upstream KMD repository, revisions and per-file differences online"
+comparison = "Local Adreno740 fork diverged from UniXNU/Adreno740 (0bd6c5e) with SM8635 / Adreno 735 (0x43030b00) adaptations, dual-ring sync, manifest ABI, and QUERY DPU_UBWC_MODE_SHIFT (bits 10..11) advertisement; per-file upstream diff requires manual audit against UniXNU/Adreno740."
 ported = [
     "PR 36 physical page index and alias preflight",
     "PR 37 coherent imports and two-stage retirement",

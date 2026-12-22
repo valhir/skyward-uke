@@ -1,34 +1,31 @@
-From b5379b2a233ce0fcfa188d6acc0ae38de1a84d8f Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Thu, 17 Dec 2026 22:07:37 +0800
-Subject: [PATCH] fix(muyu): query machdep.opd2404_dpu_ubwc_scanout sysctl
- (fallback hw.)
+Subject: [PATCH 06/21] fix(muyu): query machdep.opd2404_dpu_ubwc_scanout
+ sysctl (fallback hw.)
 
 ---
  objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 9 ++++++---
  1 file changed, 6 insertions(+), 3 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 367249b..8834ee7 100644
+index 4330132..0fc19a7 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2399,10 +2399,13 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(void) {
+@@ -2425,10 +2425,13 @@ static inline int nm_v2_dpu_ubwc_scanout_mode(NmV2Device *dev) {
      }
-     int val = 0;
-     size_t len = sizeof(val);
--    if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-+    if (sysctlbyname("machdep.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-         len = sizeof(val);
--        if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
--            val = 0;
-+        if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-+            len = sizeof(val);
-+            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
-+                val = 0;
-+            }
+     if (val == 0) {
+         size_t len = sizeof(val);
+-        if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
++        if (sysctlbyname("machdep.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+             len = sizeof(val);
+-            if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
+-                val = 0;
++            if (sysctlbyname("hw.unixnu_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
++                len = sizeof(val);
++                if (sysctlbyname("hw.opd2404_dpu_ubwc_scanout", &val, &len, nullptr, 0) != 0) {
++                    val = 0;
++                }
+             }
          }
      }
-     const int clamped = (val >= 0 && val <= 2) ? val : 0;
--- 
-2.50.1 (Apple Git-155)
-

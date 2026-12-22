@@ -1,8 +1,8 @@
-From 2017024f162cb88d666fcd69e9d7bb86482d0bfe Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Sun, 20 Dec 2026 22:58:32 +0800
-Subject: [PATCH] perf(a735): Turnip 0047 GMEM->SYSMEM bandwidth selection with
- NATIVE_METAL_A735_BW_SYSMEM
+Subject: [PATCH 09/21] perf(a735): Turnip 0047 GMEM->SYSMEM bandwidth
+ selection with NATIVE_METAL_A735_BW_SYSMEM
 
 ---
  cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |   2 +
@@ -24,7 +24,7 @@ index f4d18ac..cffda62 100644
  /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
  /* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 2684f51..52f8673 100644
+index cf2f246..08995d7 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -114,6 +114,18 @@ bool hw_vsc_disabled(uint32_t chip_id) {
@@ -128,7 +128,7 @@ index 2684f51..52f8673 100644
  enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
      switch (fmt) {
          case NM_FMT_R8_UINT:
-@@ -2012,13 +2099,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1996,13 +2083,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
      struct PassFacts {
          uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
          uint64_t sys_words;
@@ -161,7 +161,7 @@ index 2684f51..52f8673 100644
          for (uint32_t j = begin + 1; j < limit; ++j) {
              const auto &c = commands[j];
              if (c.opcode == NM_CMD_END_PASS || c.opcode == NM_CMD_BEGIN_PASS) {
-@@ -2033,8 +2137,58 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2017,8 +2121,58 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      const uint32_t mask = bind_fb_fetch_mask(c);
                      f.fb_mask |= mask;
                      pipe_fb = mask != 0;
@@ -220,7 +220,7 @@ index 2684f51..52f8673 100644
                  case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
                  case NM_CMD_BARRIER:
                      if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
-@@ -2047,6 +2201,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2031,6 +2185,24 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  case NM_CMD_DRAW_PRIMITIVES:
                  case NM_CMD_DRAW_INDEXED_PRIMITIVES:
                      if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
@@ -245,7 +245,7 @@ index 2684f51..52f8673 100644
                      ++f.draws;
                      break;
                  case NM_CMD_WRITE_TIMESTAMP: break;
-@@ -4004,7 +4176,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3988,7 +4160,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          return e && e[0] != '\0' && e[0] != '0';
                      }();
                      const bool preferGmem1x = limits.prefer_gmem_1x || envPreferGmemTiled1x;
@@ -254,7 +254,7 @@ index 2684f51..52f8673 100644
                      const uint32_t gmem_end_ci = facts.end;
                      uint64_t pending_fb_probe_sig = 0ULL;
                      if (rp.render_mode == NM_RENDER_MODE_GMEM) {
-@@ -4120,10 +4292,35 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4104,10 +4276,35 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              !raster_order_feedback &&
                              can_fallback_to_sysmem(rp)) {
                              const bool is_a750_chip = (limits.chip_id == NM_ADRENO750_CHIP_ID);
@@ -290,7 +290,7 @@ index 2684f51..52f8673 100644
                                  bool any_att = false;
                                  bool all_persistent_tiled63 = true;
                                  bool any_persistent_color = false;
-@@ -4443,6 +4640,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4427,6 +4624,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                      }
                                      rp.render_mode = NM_RENDER_MODE_SYSMEM;
                                  }
@@ -298,7 +298,7 @@ index 2684f51..52f8673 100644
                              }
                          }
                      }
-@@ -5572,7 +5770,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -5556,7 +5754,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          // Distinguish general mid-pass barriers (memoryBarrierWithScope: /
                          // textureBarrier -> SYSMEM) from OPT-NM1 FB-fetch-only barriers
                          // (inline_args[0] == 1 -> stays in GMEM + IB2 via SB6_FS_TEX!).
@@ -307,7 +307,7 @@ index 2684f51..52f8673 100644
                          const bool has_general_midpass_barrier = merged.general_barrier;
                          const bool has_fb_fetch_barrier = merged.fb_barriers != 0;
                          const bool first_fb_draw_has_prior_barrier = !merged.fb_before_barrier;
-@@ -6087,8 +6285,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6071,8 +6269,33 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                (sGmemMaxTilesNoVsc > 0u) &&
                                (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
                                (pass_draw_count >= 16u)));
@@ -342,7 +342,7 @@ index 2684f51..52f8673 100644
                          bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                            !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
                                            !fb_fetch_gmem_unsupported;
-@@ -6392,7 +6615,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6376,7 +6599,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                              fallback_sysmem = true;
                              g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
                          } else if (high_tile_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
@@ -564,6 +564,3 @@ index dbea881..f179518 100644
      std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
      return 0;
  }
--- 
-2.50.1 (Apple Git-155)
-

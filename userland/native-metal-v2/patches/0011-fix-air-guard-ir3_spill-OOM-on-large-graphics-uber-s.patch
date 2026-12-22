@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 01:57:00 +0800
-Subject: [PATCH] fix(air): guard ir3_spill OOM on large graphics uber-shaders
+Subject: [PATCH 11/21] fix(air): guard ir3_spill OOM on large graphics
+ uber-shaders
 
 Mesa ir3_spill::compute_next_distance() allocates 2 * sizeof(unsigned) *
 block_count * definitions_count (~8 B/pair). On large graphics shaders
@@ -15,8 +16,8 @@ paths) when a shader exceeds 16M block*def pairs:
 - Spilling W128 shaders retry IR3_SINGLE_ONLY (W64, 2x regs/thread).
 - Shaders that still cannot fit fail cleanly instead of OOM-looping.
 ---
- cpp/air-to-nir/src/ir3_pipeline.cpp | 52 +++++++++++++++++++++++++++++++++++--
- 1 file changed, 50 insertions(+), 2 deletions(-)
+ cpp/air-to-nir/src/ir3_pipeline.cpp | 57 +++++++++++++++++++++++++++--
+ 1 file changed, 54 insertions(+), 3 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
 index e761198..252a063 100644
