@@ -187,4 +187,20 @@ int muyu_mem_rescan_adt(
     mm_size tree_bytes,
     struct muyu_adt_scan *scan_out);
 
+#define MUYU_EXTRA_RAM_RECORD_BYTES 24U
+#define MUYU_EXTRA_RAM_MAX_RUNS     16U
+
+// Emits /chosen/piano-extra-ram as 24-byte LE records {base u64, size u64, bank u32, use u32}
+// matching drivers/soc/gpu/include/PianoExtraRam.h kAllowed[] for 12 GB muyu (1,630 MiB total).
+// Any run overlapping [xnu_base, xnu_base + xnu_size) or board_reserved[] is excluded.
+int muyu_mem_emit_extra_ram(
+    mm_u8 *tree,
+    mm_size *tlen,
+    mm_size cap,
+    mm_u64 xnu_base,
+    mm_u64 xnu_size,
+    const struct mm_range *board_reserved,
+    mm_u32 board_reserved_count,
+    mm_u32 *emitted_out);
+
 #endif

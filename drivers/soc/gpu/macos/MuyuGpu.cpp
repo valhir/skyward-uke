@@ -23,6 +23,8 @@
 #include "MuyuGpuUbwc.h"
 #include "NativeAdrenoMailbox.h"
 #include "../MuyuGpuFrameTrace.h"
+#include "../include/PianoExtraRamKernel.h"
+#include "../include/PianoExtraRamSysctl.h"
 
 ErhaiTraceRing gMuyuGpuTrace = {0, 32768u, 0, nullptr};  // 32768 * 24 B = 768 KiB; allocated lazily on first enable
 static struct sysctl_oid gMuyuGpuTraceOids[2];
@@ -43,6 +45,8 @@ static struct sysctl_oid gMuyuGpuSubmitPackOid;
 static struct sysctl_oid gMuyuGpuSubmitPackPctOid;
 static struct sysctl_oid gMuyuGpuPreemptNudgeOid;
 static struct sysctl_oid gMuyuGpuSuspendStatsOid;
+static struct sysctl_oid gMuyuGpuExtraRamOid;
+static pianoxram::KernelPool gMuyuGpuExtraRam;
 static bool gMuyuGpuMailboxRegistered = false;
 static IOService *gMuyuGpuPmService = nullptr;
 static thread_call_t gMuyuGpuPmCall = nullptr;
@@ -59,6 +63,7 @@ static int muyuGpuTraceRead(struct sysctl_oid *, void *, int, struct sysctl_req 
 }
 
 extern "C" {
+extern uint64_t gPhysBase, gPhysSize;
 volatile uint32_t muyu_gpu_thermal_cap_level = 0;
 void proc_selfname(char *buf, int size);
 void sheng_gpu_power_probe(void);
@@ -596,6 +601,14 @@ bool MuyuGpu::start(IOService *provider)
         gMuyuGpuSuspendStatsOid.oid_version = SYSCTL_OID_VERSION;
         sysctl_register_oid(&gMuyuGpuSuspendStatsOid);
 
+        bzero(&gMuyuGpuExtraRamOid, sizeof gMuyuGpuExtraRamOid);
+        pianoxram::registerSysctl(
+            gMuyuGpuExtraRamOid,
+            "piano_extra_ram_gpu",
+            [](struct sysctl_oid *, void *, int, struct sysctl_req *req) -> int {
+                return pianoxram::sysctlRead(gMuyuGpuExtraRam, req);
+            });
+
         gMuyuGpuMailboxRegistered = true;
     }
     // The compatibility stubs above do not measure either diagnostic on this XNU.
@@ -615,6 +628,14 @@ bool MuyuGpu::start(IOService *provider)
     }
 #endif
     const unsigned mode = bootArg("sheng-gpu-power", 9);
+    const uint32_t xramSlabs = gMuyuGpuExtraRam.start(
+        pianoxram::UseGpu, "piano-extra-ram", gPhysBase, gPhysSize);
+    if (xramSlabs) {
+        IOLog("MuyuGpu: piano-extra-ram enabled: %u slabs (%u MiB) passed CPU self-test\n",
+              xramSlabs, xramSlabs * 2u);
+    } else if (gMuyuGpuExtraRam.master) {
+        IOLog("MuyuGpu: piano-extra-ram=1: 0 slabs reclaimed (check machdep.piano_extra_ram_gpu)\n");
+    }
     const bool suspendEnabled = bootArg("muyu-gpu-suspend", 0) == 1u;
     const bool cxMiscEnabled = suspendEnabled && (bootArg("muyu-gpu-suspend-cxmisc", 0) == 1u);
     muyu_gpu_pm_configure(suspendEnabled, cxMiscEnabled);
@@ -674,6 +695,7 @@ void MuyuGpu::stop(IOService *provider)
             IOLog("MuyuGpu: trace stop: writers still active after 1 ms\n");
     }
     if (gMuyuGpuMailboxRegistered) {
+        sysctl_unregister_oid(&gMuyuGpuExtraRamOid);
         sysctl_unregister_oid(&gMuyuGpuSuspendStatsOid);
         sysctl_unregister_oid(&gMuyuGpuPreemptNudgeOid);
         sysctl_unregister_oid(&gMuyuGpuLlccModeOid);

@@ -1270,11 +1270,65 @@ static void test_boot_args_key_deletion(void)
     assert(slen > 0 && strstr(summary, "ba=+1/~0/-4") != NULL);
 }
 
+static void test_boot_args_early_head_priority_512(void)
+{
+    static const char *const kWaveC =
+        "ca-triple-buffer=1 ca-free-wakeup=1 "
+        "k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices "
+        "native-gop-display-builtin=1 native-gop-display-120=1 native-gop-display-vrr-min-hz=24 "
+        "native-gop-display-hdr=1 native-gop-display-flip-lossless=1 native-gop-display-copy-threads=6 "
+        "native-gop-display-status=1 piano-dpu=2 piano-dpu-flip=4 piano-dpu-cursor=0 piano-dpu-pcc=2 "
+        "piano-wifi=8 piano-wifi-country=CN piano-wifi-cal=1 piano-wifi-qmi-stock=1 piano-wifi-phy=3 "
+        "piano-wifi-irq=1 piano-wifi-dp-msi=1 piano-wifi-msi-mode=2 "
+        "piano-sleep=1 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 "
+        "piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 "
+        "vm_compressor=4 vm_compressor_validation=0 "
+        "sheng-smp=1 native-ufs-root=1 native-ufs-esp=1 "
+        "pstore-console=0xa7000000 pstore-console-size=0x100000 droidvm-timebase-hz=24000000 -v";
+    char head[MUYU_CORE_HEAD_CAP];
+    char tail[MUYU_CORE_MAX_BOOT_ARGS];
+    assert(muyu_core_split_boot_args(kWaveC, head, sizeof(head), tail, sizeof(tail)) == 1);
+
+    static const char *const kMustFit512[] = {
+        "-v",
+        "piano-llcc-island-live=1",
+        "kc-segment-release=1",
+        "piano-sleep=1",
+        "piano-sleep-pd=1",
+        "piano-sleep-pdc=1",
+        "piano-sleep-rpmh-flush=1",
+        "piano-sleep-bcm-all=1",
+        "vm_compressor=4",
+        "vm_compressor_validation=0",
+        "piano-wifi-irq=1",
+        "piano-wifi-dp-msi=1",
+        "piano-wifi-msi-mode=2",
+        "piano-extra-ram=1",
+        "sheng-smp=1",
+        "native-ufs-root=1",
+        "native-ufs-esp=1",
+        "pstore-console=0xa7000000",
+        "pstore-console-size=0x100000",
+        "droidvm-timebase-hz=24000000",
+    };
+    for (size_t i = 0; i < sizeof(kMustFit512) / sizeof(kMustFit512[0]); ++i) {
+        const char *hit = strstr(head, kMustFit512[i]);
+        assert(hit != NULL);
+        size_t end_off = (size_t)(hit - head) + strlen(kMustFit512[i]);
+        assert(end_off <= 512U);
+    }
+    // Bulk Wi-Fi args remain in tail.
+    assert(strstr(head, "piano-wifi-cal=1") == NULL);
+    assert(strstr(tail, "piano-wifi-cal=1") != NULL);
+    assert(strstr(tail, "piano-wifi-phy=3") != NULL);
+}
+
 int main(void)
 {
     test_plist_parse_full();
     test_plist_corrupt_fallback();
     test_boot_args_merge_and_split();
+    test_boot_args_early_head_priority_512();
     test_boot_args_key_deletion();
     test_patch_semantics();
     test_fileset_block_and_patch();

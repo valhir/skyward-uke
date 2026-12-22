@@ -988,6 +988,93 @@ static void test_main_span_consistency_checks(void)
     free(sel);
 }
 
+static uint32_t mh_test_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t mh_test_rd64(const uint8_t *p)
+{
+    return (uint64_t)mh_test_rd32(p) | ((uint64_t)mh_test_rd32(p + 4U) << 32);
+}
+
+static const uint8_t *find_chosen_prop_raw(const uint8_t *tree, size_t tlen, const char *key, uint32_t *len_out)
+{
+    if (tlen < 8U) return NULL;
+    uint32_t rprops = mh_test_rd32(tree);
+    size_t off = 8U;
+    for (uint32_t i = 0; i < rprops && off + 36U <= tlen; ++i) {
+        uint32_t vlen = mh_test_rd32(tree + off + 32U);
+        off += 36U + ((vlen + 3U) & ~3U);
+    }
+    if (off + 8U > tlen) return NULL;
+    uint32_t cprops = mh_test_rd32(tree + off);
+    off += 8U;
+    for (uint32_t i = 0; i < cprops && off + 36U <= tlen; ++i) {
+        const char *name = (const char *)(tree + off);
+        uint32_t vlen = mh_test_rd32(tree + off + 32U);
+        const uint8_t *val = tree + off + 36U;
+        if (strcmp(name, key) == 0) {
+            if (len_out) *len_out = vlen;
+            return val;
+        }
+        off += 36U + ((vlen + 3U) & ~3U);
+    }
+    return NULL;
+}
+
+static void test_emit_extra_ram_adt(void)
+{
+    uint8_t tree[8192];
+    size_t tlen = build_syn_adt(tree, sizeof(tree), 0, 0, 0);
+    assert(tlen > 0);
+
+    // 12 GB muyu 9 GiB XNU window: [0x8c0000000, 0xafff00000) -> all 16 runs (1,630 MiB) emitted, 0 overlap.
+    const uint64_t xnu_base = 0x8c0000000ULL;
+    const uint64_t xnu_size = 0x23ff00000ULL;
+    mm_u32 emitted = 0;
+    assert(muyu_mem_emit_extra_ram(tree, &tlen, sizeof(tree), xnu_base, xnu_size, NULL, 0, &emitted) == 1);
+    assert(emitted == 16U);
+
+    uint32_t vlen = 0;
+    const uint8_t *prop = find_chosen_prop_raw(tree, tlen, "piano-extra-ram", &vlen);
+    assert(prop != NULL);
+    assert(vlen == 16U * 24U);
+
+    uint64_t r0_bytes = 0, r1_bytes = 0;
+    for (uint32_t i = 0; i < 16U; ++i) {
+        const uint8_t *r = prop + i * 24U;
+        uint64_t base = mh_test_rd64(r + 0U);
+        uint64_t size = mh_test_rd64(r + 8U);
+        uint32_t bank = mh_test_rd32(r + 16U);
+        uint32_t use = mh_test_rd32(r + 20U);
+        assert(size > 0 && (base % (2ULL << 20)) == 0 && (size % (2ULL << 20)) == 0);
+        assert(bank <= 1U && use <= 5U);
+        // Zero overlap with XNU 9 GiB window.
+        assert(!(base < xnu_base + xnu_size && xnu_base < base + size));
+        // Zero overlap with earlier records.
+        for (uint32_t j = 0; j < i; ++j) {
+            const uint8_t *p = prop + j * 24U;
+            uint64_t pb = mh_test_rd64(p + 0U);
+            uint64_t ps = mh_test_rd64(p + 8U);
+            assert(!(base < pb + ps && pb < base + size));
+        }
+        if (bank == 0U) r0_bytes += size;
+        else r1_bytes += size;
+    }
+    assert((r0_bytes >> 20) == 716ULL);
+    assert((r1_bytes >> 20) == 914ULL);
+
+    // If XNU window starts at 0x880000000, Region1 runs must be excluded (only 13 Region0 runs = 716 MiB).
+    assert(muyu_mem_emit_extra_ram(tree, &tlen, sizeof(tree), 0x880000000ULL, 0x280000000ULL, NULL, 0, &emitted) == 1);
+    assert(emitted == 13U);
+    prop = find_chosen_prop_raw(tree, tlen, "piano-extra-ram", &vlen);
+    assert(prop != NULL && vlen == 13U * 24U);
+    for (uint32_t i = 0; i < 13U; ++i) {
+        assert(mh_test_rd32(prop + i * 24U + 16U) == 0U);
+    }
+}
+
 int main(void)
 {
     test_board_reserved_split_1_plus_3_mib();
@@ -996,6 +1083,7 @@ int main(void)
     test_fail_closed_oob_overflow_and_adt_space();
     test_main_span_consistency_checks();
     test_parameterized_finalize_outside();
+    test_emit_extra_ram_adt();
     puts("memory_handoff_test: ok");
     return 0;
 }
