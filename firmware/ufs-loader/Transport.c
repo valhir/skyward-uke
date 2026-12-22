@@ -67,30 +67,36 @@ static EFI_STATUS StartLink(VOID)
     return EFI_ERROR(status) ? status : (result ? EFI_DEVICE_ERROR : EFI_SUCCESS);
 }
 
-static EFI_STATUS Submit(UINTN Bytes)
+static EFI_STATUS Submit(UINTN Bytes, BOOLEAN Write)
 {
     if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
-    if (Bytes) WriteBackInvalidateDataCacheRange(mData, Bytes);
+    if (Bytes) {
+        if (Write) WriteBackInvalidateDataCacheRange(mData, Bytes);
+        else InvalidateDataCacheRange(mData, Bytes);
+    }
     WriteBackInvalidateDataCacheRange(mCommand, UFS_UCD_BYTES);
     WriteBackInvalidateDataCacheRange(mTrl, 32);
     WriteReg(0x58, 1);
     if (!WaitReg(0x58, 1, 0, 1000)) return EFI_TIMEOUT;
     InvalidateDataCacheRange(mTrl, 32);
     InvalidateDataCacheRange(mCommand, UFS_UCD_BYTES);
-    if (Bytes) InvalidateDataCacheRange(mData, Bytes);
+    if (Bytes && !Write) InvalidateDataCacheRange(mData, Bytes);
     if ((ReadReg(0x20) & FATAL_STATUS) || mTrl[8]) return EFI_DEVICE_ERROR;
     return EFI_SUCCESS;
 }
 
-static EFI_STATUS Scsi(UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
+static EFI_STATUS Scsi(UFS_READ_COMMAND Command, BOOLEAN Write, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
 {
     UINT32 transferred;
     EFI_STATUS status;
     for (UINTN attempt = 0; attempt < 3; ++attempt) {
-        status = UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
-            COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Command, Lba, Blocks);
+        status = Write ?
+            UfsBuildWrite10(mTrl, 32, mCommand, UFS_UCD_BYTES,
+                COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Lba, Blocks) :
+            UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
+                COMMAND_IOVA, DATA_IOVA, Bytes, 0, 0, Command, Lba, Blocks);
         if (EFI_ERROR(status)) return status;
-        status = Submit(Bytes);
+        status = Submit(Bytes, Write);
         if (EFI_ERROR(status)) return status;
         status = UfsCheckReadResponse(mTrl, mCommand, 0, Bytes, &transferred);
         if (!EFI_ERROR(status)) return transferred == Bytes ? EFI_SUCCESS : EFI_BAD_BUFFER_SIZE;
@@ -104,11 +110,11 @@ static EFI_STATUS Scsi(UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT
 static EFI_STATUS WakeDevice(VOID)
 {
     EFI_STATUS status = UfsBuildNop(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
-    if (!EFI_ERROR(status)) status = Submit(0);
+    if (!EFI_ERROR(status)) status = Submit(0, FALSE);
     if (!EFI_ERROR(status)) status = UfsCheckNop(mTrl, mCommand, 0);
     if (EFI_ERROR(status)) return status;
     status = UfsBuildReadPowerMode(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
-    if (!EFI_ERROR(status)) status = Submit(0);
+    if (!EFI_ERROR(status)) status = Submit(0, FALSE);
     if (EFI_ERROR(status)) return status;
     UINT8 *reply = mCommand + UFS_RESPONSE_OFFSET;
     if ((reply[0] & 0x3f) != 0x36 || reply[3] || reply[6] || reply[12] != 3 || reply[13] != 2)
@@ -118,7 +124,7 @@ static EFI_STATUS WakeDevice(VOID)
     for (UINTN attempt = 0; attempt < 3; ++attempt) {
         UINT32 transferred;
         status = UfsBuildResumeActive(mTrl, 32, mCommand, UFS_UCD_BYTES, COMMAND_IOVA, 0);
-        if (!EFI_ERROR(status)) status = Submit(0);
+        if (!EFI_ERROR(status)) status = Submit(0, FALSE);
         if (EFI_ERROR(status)) return status;
         status = UfsCheckReadResponse(mTrl, mCommand, 0, 0, &transferred);
         if (!EFI_ERROR(status) || !UfsReadRetryable(mTrl,mCommand,0,0xd0,0)) break;
@@ -191,7 +197,7 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
     status = WakeDevice();
     if (EFI_ERROR(status)) return UfsStartCleanup(Box, status, tables, pages, contextAttached, queueMayRun);
     Stage(Box, "UFS LUN0 capacity");
-    status = Scsi(UfsReadCapacity16, 0, 0, 32);
+    status = Scsi(UfsReadCapacity16, FALSE, 0, 0, 32);
     if (!EFI_ERROR(status)) status = UfsParseCapacity(mData, 32, Last, BlockBytes);
     if (!EFI_ERROR(status)) mBlockBytes = *BlockBytes;
     else return UfsStartCleanup(Box, status, tables, pages, contextAttached, queueMayRun);
@@ -199,11 +205,18 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
 }
 EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
 {
-    UINT32 bytes = Blocks * mBlockBytes;
+    UINT64 bytes = (UINT64)Blocks * (UINT64)mBlockBytes;
     if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
-    EFI_STATUS status = Scsi(UfsReadLba10, Lba, Blocks, bytes);
-    if (!EFI_ERROR(status)) CopyMem(Buffer, mData, bytes);
+    EFI_STATUS status = Scsi(UfsReadLba10, FALSE, Lba, Blocks, (UINT32)bytes);
+    if (!EFI_ERROR(status)) CopyMem(Buffer, mData, (UINTN)bytes);
     return status;
+}
+EFI_STATUS UfsWrite(UINT32 Lba, UINT16 Blocks, CONST VOID *Buffer)
+{
+    UINT64 bytes = (UINT64)Blocks * (UINT64)mBlockBytes;
+    if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
+    CopyMem(mData, Buffer, (UINTN)bytes);
+    return Scsi(UfsReadLba10, TRUE, Lba, Blocks, (UINT32)bytes);
 }
 EFI_STATUS UfsStop(struct mailbox *box)
 {

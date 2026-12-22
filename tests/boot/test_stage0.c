@@ -612,6 +612,25 @@ static void test_fdt_bootmode(void)
 	}
 	CHECK(stage0_fdt_bootmode(NULL, sz, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
 	      "NULL FDT is INVALID");
+
+	/* Trailing NUL padding is tolerated; trailing non-NUL after embedded NUL is rejected. */
+	{
+		static const char padded_rec[] = "quiet oplusboot.mode=recovery\0\0\0";
+		const unsigned alen = (unsigned)sizeof(padded_rec) - 1u; /* 32 bytes incl. 3 trailing NULs */
+		const unsigned prop_data_off = 56u + 12u + ((6u + 4u) & ~3u) + 12u;
+		sz = build_fdt(fdt, "chosen", "quiet oplusboot.mode=recovery__");
+		memcpy(fdt + prop_data_off, padded_rec, alen);
+		CHECK(stage0_fdt_bootmode(fdt, sz, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_RECOVERY,
+		      "trailing NUL padded bootargs accepted");
+		/* Embedded NUL followed by non-NUL garbage must still fail. */
+		fdt[prop_data_off + alen - 1u] = 'x';
+		CHECK(stage0_fdt_bootmode(fdt, sz, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
+		      "embedded NUL with trailing garbage rejected");
+		/* Missing NUL terminator altogether must still fail. */
+		memset(fdt + prop_data_off, 'a', alen);
+		CHECK(stage0_fdt_bootmode(fdt, sz, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
+		      "unterminated bootargs rejected");
+	}
 }
 
 static void test_boot_stage_marker(void)

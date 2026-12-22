@@ -38,6 +38,7 @@
 #include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
 #include "../BootManager/ErhaiSdam.h"
 #include "../BootManager/ErhaiGuardStore.h"
+#include "trial_boot.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 extern UINT32 ErhaiGetInstalledOs(VOID);
@@ -58,6 +59,48 @@ STATIC CHAR8                     mMuyuBootArgsB[MUYU_CORE_MAX_BOOT_ARGS];
 STATIC CHAR8                     mMuyuReqBootArgs[1024];
 STATIC CHAR8                     mMuyuTailBuf[MUYU_CORE_MAX_BOOT_ARGS];
 STATIC CHAR8                     mMuyuAppliedBuf[MUYU_CORE_MAX_APPLIED_LEN];
+STATIC UINT8                     mErhaiTrialSlot[TRIAL_BOOT_SLOT_BYTES];
+
+STATIC int
+ErhaiTrialRead(VOID *Ctx, unsigned Slot, trial_u8 Record[TRIAL_BOOT_RECORD_BYTES])
+{
+    EFI_BLOCK_IO_PROTOCOL *Block = (EFI_BLOCK_IO_PROTOCOL *)Ctx;
+    if (!Block || Slot >= TRIAL_BOOT_SLOTS) return -1;
+    EFI_LBA Lba = (EFI_LBA)TRIAL_BOOT_LBA_START + Slot;
+    if (EFI_ERROR(Block->ReadBlocks(Block, Block->Media->MediaId, Lba,
+                                    sizeof(mErhaiTrialSlot), mErhaiTrialSlot))) {
+        return -1;
+    }
+    CopyMem(Record, mErhaiTrialSlot, TRIAL_BOOT_RECORD_BYTES);
+    return 0;
+}
+
+STATIC int
+ErhaiTrialWrite(VOID *Ctx, unsigned Slot, CONST trial_u8 Record[TRIAL_BOOT_RECORD_BYTES])
+{
+    EFI_BLOCK_IO_PROTOCOL *Block = (EFI_BLOCK_IO_PROTOCOL *)Ctx;
+    if (!Block || Slot >= TRIAL_BOOT_SLOTS) return -1;
+    EFI_LBA Lba = (EFI_LBA)TRIAL_BOOT_LBA_START + Slot;
+    ZeroMem(mErhaiTrialSlot, sizeof(mErhaiTrialSlot));
+    CopyMem(mErhaiTrialSlot, Record, TRIAL_BOOT_RECORD_BYTES);
+    return EFI_ERROR(Block->WriteBlocks(Block, Block->Media->MediaId, Lba,
+                                        sizeof(mErhaiTrialSlot), mErhaiTrialSlot)) ? -1 : 0;
+}
+
+STATIC BOOLEAN
+ErhaiTrialInit(CONST struct boot_guard_io *GuardIo, struct trial_boot_io *Out)
+{
+    if (!GuardIo || !GuardIo->ctx || !Out) return FALSE;
+    EFI_BLOCK_IO_PROTOCOL *Block = (EFI_BLOCK_IO_PROTOCOL *)GuardIo->ctx;
+    if (Block->Media->ReadOnly || Block->Media->BlockSize != NVRAM_LAYOUT_BLOCK_BYTES ||
+        Block->Media->LastBlock < (EFI_LBA)(NVRAM_LAYOUT_TRIAL_LBA_END - 1U)) {
+        return FALSE;
+    }
+    Out->read = ErhaiTrialRead;
+    Out->write = ErhaiTrialWrite;
+    Out->ctx = Block;
+    return TRUE;
+}
 
 static void checkpoint_u32(struct mailbox *box, UINT32 value);
 
@@ -290,6 +333,11 @@ DarwinLoaderBoot(
     BOOLEAN embedded = mHandoff->bundle != NULL &&
         (Request->Volume == NULL || (Request->KernelPath != NULL && StrCmp(Request->KernelPath, L"\\ram:bundle") == 0));
     BOOLEAN usedPrev = FALSE;
+    BOOLEAN usingTrial = FALSE;
+    struct trial_boot_io trialIo;
+    struct trial_boot_record trialRec;
+    ZeroMem(&trialIo, sizeof(trialIo));
+    ZeroMem(&trialRec, sizeof(trialRec));
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
     BOOLEAN haveSdam = !EFI_ERROR(ErhaiSdamInit(&sdam, &sdamApid));
@@ -298,7 +346,15 @@ DarwinLoaderBoot(
     }
     struct boot_guard_io guardIo;
     BOOLEAN haveGuard = !EFI_ERROR(ErhaiGuardInit(&guardIo));
-    if (!embedded && haveGuard) {
+    BOOLEAN haveTrial = haveGuard && ErhaiTrialInit(&guardIo, &trialIo);
+    if (!embedded && haveTrial) {
+        // Durably clear pending=0 (state=CONSUMED) with FUA BEFORE loading or jumping to BOOT.NEXT.BIN.
+        if (trial_boot_consume_on_boot(&trialIo, &trialRec) == TRIAL_BOOT_USE_NEXT) {
+            usingTrial = TRUE;
+            checkpoint(box, "DarwinBoot trial boot armed; one-shot flag consumed, loading BOOT.NEXT.BIN\n");
+        }
+    }
+    if (!embedded && haveGuard && !usingTrial) {
         struct boot_guard guard;
         boot_guard_read(&guardIo, &guard);
         usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
@@ -313,19 +369,37 @@ TryBundle:
         input = mHandoff->bundle;
         DarwinReadIdentity(box, Request->Volume, &identity);
     } else {
+        CONST CHAR16 *bundlePath = usingTrial
+            ? DARWIN_NEXT_BUNDLE_PATH
+            : (usedPrev ? DARWIN_PREV_BUNDLE_PATH : Request->KernelPath);
         EFI_STATUS loadStatus = DarwinReadBundle(
             box,
             Request->Volume,
-            usedPrev ? DARWIN_PREV_BUNDLE_PATH : Request->KernelPath,
+            bundlePath,
             &allocated,
             &allocatedPages,
             &identity);
         if (EFI_ERROR(loadStatus)) {
-            checkpoint(box, "ESP bundle unavailable\n");
+            checkpoint(box, usingTrial ? "Trial bundle unavailable\n" : "ESP bundle unavailable\n");
             status = loadStatus;
             goto FailBeforeExit;
         }
         input = allocated;
+        if (usingTrial) {
+            UINT64 actualBytes = (UINT64)sizeof(struct boot_bundle) + input->kernel_bytes +
+                input->tree_bytes + input->seed_bytes + input->trust_bytes;
+            (VOID)DarwinPingWatchdog();
+            if (actualBytes != (UINT64)trialRec.bundle_bytes ||
+                !darwin_trial_hash_matches((const UINT8 *)input, (UINTN)actualBytes,
+                                           trialRec.sha256_prefix, trialRec.bundle_bytes)) {
+                checkpoint(box, "DarwinBoot BOOT.NEXT.BIN SHA-256/length mismatch; aborting trial\n");
+                (VOID)trial_boot_abort(&trialIo);
+                status = EFI_COMPROMISED_DATA;
+                goto FailBeforeExit;
+            }
+            (VOID)DarwinPingWatchdog();
+            checkpoint(box, "DarwinBoot BOOT.NEXT.BIN verified\n");
+        }
     }
 
     UINT8 *cfgData = NULL;
@@ -454,11 +528,39 @@ TryBundle:
         goto FailBeforeExit;
     }
 
-    ZeroMem((VOID *)(UINTN)address, top - address);
+    // Sort segment indices by virtual address so we zero only inter-segment gaps,
+    // segment tail BSS, and the post-kernel metadata region (never the loaded payload).
+    UINTN segOrder[MAX_SEGMENTS];
+    for (UINTN i = 0; i < kernel.Count; ++i) segOrder[i] = i;
+    for (UINTN i = 1; i < kernel.Count; ++i) {
+        UINTN keyIdx = segOrder[i];
+        UINT64 keyAddr = kernel.Segments[keyIdx].Address;
+        UINTN j = i;
+        while (j > 0 && kernel.Segments[segOrder[j - 1]].Address > keyAddr) {
+            segOrder[j] = segOrder[j - 1];
+            --j;
+        }
+        segOrder[j] = keyIdx;
+    }
+    UINT64 zeroCursor = address;
     for (UINTN i = 0; i < kernel.Count; ++i) {
-        SEGMENT *seg = &kernel.Segments[i];
-        CopyMem((VOID *)(UINTN)(address + seg->Address - kernel.Base),
-                input->data + seg->FileOffset, seg->FileSize);
+        SEGMENT *seg = &kernel.Segments[segOrder[i]];
+        UINT64 segStart = address + (seg->Address - kernel.Base);
+        UINT64 segFileEnd = segStart + seg->FileSize;
+        UINT64 segEnd = segStart + seg->Size;
+        if (segStart > zeroCursor) {
+            ZeroMem((VOID *)(UINTN)zeroCursor, (UINTN)(segStart - zeroCursor));
+        }
+        if (seg->FileSize > 0) {
+            CopyMem((VOID *)(UINTN)segStart, input->data + seg->FileOffset, (UINTN)seg->FileSize);
+        }
+        if (segEnd > segFileEnd) {
+            ZeroMem((VOID *)(UINTN)segFileEnd, (UINTN)(segEnd - segFileEnd));
+        }
+        zeroCursor = segEnd;
+    }
+    if (top > zeroCursor) {
+        ZeroMem((VOID *)(UINTN)zeroCursor, (UINTN)(top - zeroCursor));
     }
     checkpoint(box, "DarwinBoot KC loaded\n");
 
@@ -682,10 +784,16 @@ TryBundle:
             if (tailProp && tlen > 0) {
                 UINTN copyLen = tlen;
                 while (copyLen > 0 && tailProp[copyLen - 1] == 0) copyLen--;
-                if (copyLen > 0 && headLen + 1U + copyLen < sizeof(mMuyuBootArgsA)) {
-                    if (headLen > 0) mMuyuBootArgsA[headLen++] = ' ';
-                    CopyMem(mMuyuBootArgsA + headLen, tailProp, copyLen);
-                    mMuyuBootArgsA[headLen + copyLen] = '\0';
+                if (copyLen > 0) {
+                    UINTN sep = (headLen > 0) ? 1U : 0U;
+                    if (headLen + sep < sizeof(mMuyuBootArgsA) &&
+                        copyLen < sizeof(mMuyuBootArgsA) - headLen - sep) {
+                        if (sep) mMuyuBootArgsA[headLen++] = ' ';
+                        CopyMem(mMuyuBootArgsA + headLen, tailProp, copyLen);
+                        mMuyuBootArgsA[headLen + copyLen] = '\0';
+                    } else {
+                        checkpoint(box, "DarwinBoot piano-boot-args truncated (exceeds buffer)\n");
+                    }
                 }
             }
         }
@@ -787,7 +895,12 @@ TryBundle:
         }
         UINTN opos = 0, olen = 0;
         UINT8 *newOutside = chosen_property(tree, &opos, 0, "darwinboot-memory-outside", &olen);
-        if (newOutside) outside = newOutside;
+        if (!newOutside || olen != 128 * sizeof(struct memory_run)) {
+            checkpoint(box, "ADT darwinboot-memory-outside missing or wrong size\n");
+            status = EFI_COMPROMISED_DATA;
+            goto FailBeforeExit;
+        }
+        outside = newOutside;
     }
     args->DeviceTreeLength = (UINT32)tree_bytes;
     args->Video[0] = display.Address;
@@ -804,7 +917,7 @@ TryBundle:
     }
 
     if (haveGuard) {
-        if (embedded) {
+        if (embedded || usingTrial) {
             (VOID)boot_guard_clear_launcher(&guardIo);
         } else {
             (VOID)boot_darwin_record_attempt(&guardIo, usedPrev ? 1 : 0);
@@ -836,6 +949,13 @@ FailBeforeExit:
     if (allocated != NULL) {
         FreePages((VOID *)allocated, allocatedPages);
         allocated = NULL;
+    }
+    if (!embedded && usingTrial) {
+        checkpoint(box, "DarwinBoot trial bundle failed; falling back to BOOT.BIN\n");
+        if (haveTrial) (VOID)trial_boot_abort(&trialIo);
+        usingTrial = FALSE;
+        usedPrev = FALSE;
+        goto TryBundle;
     }
     if (!embedded && !usedPrev) {
         checkpoint(box, "DarwinBoot primary bundle failed; trying BOOT.PREV.BIN\n");

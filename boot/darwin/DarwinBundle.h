@@ -41,11 +41,19 @@ BOOLEAN darwin_nvram_delete_var(UINT8 *nv, UINTN sz, const CHAR8 *name);
 BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
                                      const CHAR8 *key, const UINT8 *val, UINTN vlen);
 
+// Computes SHA-256 (FIPS 180-4) over data[0..len).
+VOID darwin_sha256(const UINT8 *data, UINTN len, UINT8 out[32]);
+
+// Verifies that len == expected_bytes and the first 8 bytes of SHA-256(data) match expected_prefix.
+BOOLEAN darwin_trial_hash_matches(const UINT8 *data, UINTN len,
+                                  const UINT8 expected_prefix[8], UINT32 expected_bytes);
+
 #ifndef DARWIN_IDENTITY_HOST_TEST
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.
 EFI_STATUS DarwinPingWatchdog(VOID);
 
 #define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
+#define DARWIN_NEXT_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.NEXT.BIN"
 #define DARWIN_CONFIG_PLIST_PATH L"\\EFI\\DARWIN\\config.plist"
 
 // Reads only EFI/DARWIN/IDENTITY.BIN from a FAT volume (used when booting an embedded RAM bundle with an ESP).
