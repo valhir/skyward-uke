@@ -31,33 +31,10 @@ void expect(bool cond, const char *msg, int line)
 using namespace pianodpu;
 using namespace pianodpu::cold;
 
-// Full-table test ColdConfig using the REAL CSOT O81 init sequence from DpuCold.h (allowUnverified = true strictly for host model verification).
+// Full-table ColdConfig using the REAL verified SM8635 dispcc-cliffs & CSOT O81 defaults (allowUnverified = false).
 ColdConfig makeTestCfg()
 {
-  ColdConfig cfg;
-  cfg.allowUnverified = true;
-  cfg.pllBase[0] = 0x0000u;
-  cfg.pllBase[1] = 0x1000u;
-  cfg.pllMask = 0x3u;
-  cfg.rcg[kRcgMdp] = kCcMdpRcg;   // verified 0x80d8
-  cfg.rcg[kRcgAhb] = 0x8400u;     // synthetic test-only slot
-  cfg.rcg[kRcgEsc0] = 0x8420u;
-  cfg.rcg[kRcgEsc1] = 0x8440u;
-  cfg.rcg[kRcgVsync] = 0x8460u;
-  cfg.rcg[kRcgByte0] = 0x8480u;
-  cfg.rcg[kRcgByte1] = 0x84a0u;
-  cfg.rcg[kRcgPclk0] = 0x84c0u;
-  cfg.rcg[kRcgPclk1] = 0x84e0u;
-  cfg.byteDiv[0] = 0x8500u;
-  cfg.byteDiv[1] = 0x8504u;
-  cfg.byteIntf[0] = 0x8044u;
-  cfg.byteIntf[1] = 0x8048u;
-  cfg.esc1 = 0x803cu;
-  cfg.mdpLut = 0x8010u;
-  cfg.gdscCfgOff = 0x9004u;
-  cfg.aon[0] = 0xc004u;
-  cfg.aonCount = 1u;
-  cfg.onCommands = o81OnCommands120();
+  ColdConfig cfg{};
   return cfg;
 }
 
@@ -238,13 +215,13 @@ void seedSm8635State(MockIo &io, const ColdConfig &cfg)
   io.regs[kDispCc + kCcByte1] = kCbcrEnable;
   io.regs[kDispCc + kCcPclk0] = kCbcrEnable;
   io.regs[kDispCc + kCcPclk1] = kCbcrEnable;
-  io.regs[kDispCc + kCcMdssGdsc] = (1u << 31) | kGdscHwCtrl;
+  io.regs[kDispCc + kCcMdssGdsc] = 0xf822f800u;
   io.regs[kGcc + kGccDispHfAxi] = kCbcrEnable;
-  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 4u] = 0x00000105u;   // live winZ22-16k: PLL0, half-div 5
+  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 4u] = 0x00000105u;   // live winZ22/winZ23-16k: PLL0, half-div 5
   io.regs[kDispCc + cfg.rcg[kRcgMdp] + 8u] = 0x11u;
   io.regs[kDispCc + cfg.rcg[kRcgMdp] + 12u] = 0x22u;
   io.regs[kDispCc + cfg.rcg[kRcgMdp] + 16u] = 0x33u;
-  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 4u] = (4u << kRcgSrcShift) | 1u;   // PLL1
+  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 4u] = (4u << kRcgSrcShift) | 1u;   // PLL1 (exercises dual-PLL restore)
   io.regs[kDispCc + cfg.rcg[kRcgAhb] + 8u] = 0x44u;
   io.regs[kDispCc + cfg.rcg[kRcgAhb] + 12u] = 0x55u;
   io.regs[kDispCc + cfg.rcg[kRcgAhb] + 16u] = 0x66u;
@@ -397,25 +374,55 @@ void testTwoLevelPanelSleepArgsAndGates()
   const slices::SliceArgs lv3 = slices::readStartupArgs(makeReader(3u), readNoneStr);
   CHECK(lv3.panel == 1u && !lv3.panelTrace);
 
-  // Default ColdConfig MUST fail closed (dispcc-cliffs aux RCGs still awaiting winZ23-16k readback),
-  // while PLL0/PLL1 (0x0000/0x1000) and CFG_GDSCR (0x9004) are verified from live winZ22-16k.
+  // Default ColdConfig MUST now pass all 4 SM8635 hardware-verification gates (winZ23-16k decoded).
   const ColdConfig liveCfg{};
   CHECK(kCliffsPllOffsetsVerified);
-  CHECK(!kCliffsAuxClocksVerified);
+  CHECK(kCliffsAuxClocksVerified);
   CHECK(kCliffsGdscCfgVerified);
   CHECK(kO81InitCommandsVerified);
   CHECK(liveCfg.pllBase[0] == 0x0000u && liveCfg.pllBase[1] == 0x1000u && liveCfg.pllMask == 0x3u);
+  CHECK(liveCfg.rcg[kRcgPclk0] == 0x80a8u);
+  CHECK(liveCfg.rcg[kRcgPclk1] == 0x80c0u);
+  CHECK(liveCfg.rcg[kRcgMdp] == 0x80d8u);
+  CHECK(liveCfg.rcg[kRcgVsync] == 0x80f0u);
+  CHECK(liveCfg.rcg[kRcgByte0] == 0x8108u);
+  CHECK(liveCfg.rcg[kRcgByte1] == 0x8124u);
+  CHECK(liveCfg.rcg[kRcgEsc0] == 0x8140u);
+  CHECK(liveCfg.rcg[kRcgEsc1] == 0x8158u);
+  CHECK(liveCfg.rcg[kRcgAhb] == 0x82e8u);
+  CHECK(liveCfg.byteDiv[0] == 0x8120u && liveCfg.byteDiv[1] == 0x813cu);
+  CHECK(liveCfg.byteIntf[0] == 0x802cu && liveCfg.byteIntf[1] == 0x8034u);
+  CHECK(liveCfg.esc1 == 0x803cu);
+  CHECK(liveCfg.mdpLut == 0u);
+  CHECK(liveCfg.aonCount == 0u);
   CHECK(liveCfg.gdscCfgOff == 0x9004u);
-  CHECK(!fullColdAvailable(liveCfg));
-  CHECK(fullColdGateReason(liveCfg) != nullptr);
+  CHECK(fullColdAvailable(liveCfg));
+  CHECK(fullColdGateReason(liveCfg) == nullptr);
 
+  // Verify zero overlap among all 9 RCG [base, base+0x10] windows and both byteDiv registers.
+  for (unsigned i = 0; i < kRcgCount; ++i) {
+    const uint32_t a0 = liveCfg.rcg[i], a1 = a0 + 0x10u;
+    for (unsigned j = i + 1u; j < kRcgCount; ++j) {
+      const uint32_t b0 = liveCfg.rcg[j], b1 = b0 + 0x10u;
+      CHECK(a1 < b0 || b1 < a0);
+    }
+    for (uint32_t div : liveCfg.byteDiv) {
+      CHECK(div < a0 || div > a1);
+    }
+  }
+
+  // Incomplete ColdConfig (missing AHB RCG) MUST still fail closed.
+  ColdConfig brokenCfg = liveCfg;
+  brokenCfg.rcg[kRcgAhb] = 0u;
+  CHECK(!fullColdAvailable(brokenCfg));
+  CHECK(fullColdGateReason(brokenCfg) != nullptr);
   MockIo io;
   Snapshot snap;
   const char *why = nullptr;
-  CHECK(!capture(io, liveCfg, kMdssDepth, snap, &why));
+  CHECK(!capture(io, brokenCfg, kMdssDepth, snap, &why));
   CHECK(why != nullptr);
 
-  // Store guard rejects old SM8750 GPIOs (98/117/118), REGDMA, SMMU, and unrelated GCC words.
+  // Store guard allows verified SM8635 offsets and rejects ambiguous/idle/non-CBCR/DP/RSCC/AON words.
   const ColdConfig testCfg = makeTestCfg();
   CHECK(storeAllowed(pinIo(2u), testCfg));
   CHECK(storeAllowed(pinIo(74u), testCfg));
@@ -427,6 +434,26 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(!storeAllowed(kSmmu, testCfg));
   CHECK(!storeAllowed(kGcc + kGccDispAhb, testCfg));
   CHECK(storeAllowed(kGcc + kGccDispHfAxi, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcByte0Intf, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcByte1Intf, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcEsc1, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcByte0Div, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcByte1Div, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcEsc0Rcg, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcEsc1Rcg, testCfg));
+  CHECK(storeAllowed(kDispCc + kCcAhbRcg, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x8010u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x8014u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x801cu, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x8020u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x8040u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x8170u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0x82d0u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0xc008u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0xc00cu, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0xe040u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0xe054u, testCfg));
+  CHECK(!storeAllowed(kDispCc + 0xe074u, testCfg));
 }
 
 void testFullColdOffOnAndSnapshotVerify()
@@ -667,6 +694,110 @@ void testSnapshotMismatchAndRollback()
   }
 }
 
+void testLiveWinZ23DispccRoundTrip()
+{
+  const ColdConfig cfg{};   // real default SM8635 config (allowUnverified=false)
+  MockIo io;
+  seedSm8635State(io, cfg);
+
+  // Overwrite dispcc state with verbatim winZ23-16k MuyuDispccProbe readout.
+  io.regs[kDispCc + 0x9000u] = 0xf822f800u;
+  io.regs[kDispCc + 0x9004u] = 0x04070000u;
+  io.regs[kDispCc + 0xb000u] = 0x0022f801u;
+  io.regs[kDispCc + 0xb004u] = 0x04088000u;
+
+  // PLL0 active & locked (1800 MHz), PLL1 standby (untouched).
+  const uint32_t pll0[11] = {0xe0000005u, 0x00000001u, 0x0044005du, 0x0000c000u, 0x00000001u, 0x00000005u,
+                             0x20485699u, 0x00182261u, 0x82aa299cu, 0x00000000u, 0x00000003u};
+  const uint32_t pll1[11] = {0x00000100u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000001u, 0x00000805u,
+                             0x20485699u, 0x00182261u, 0x82aa299cu, 0x00000000u, 0x00000000u};
+  const uint32_t pllOffs[11] = {0x00u, 0x04u, 0x10u, 0x14u, 0x18u, 0x1cu, 0x20u, 0x24u, 0x28u, 0x2cu, 0x30u};
+  for (unsigned i = 0; i < 11u; ++i) {
+    io.regs[kDispCc + 0x0000u + pllOffs[i]] = pll0[i];
+    io.regs[kDispCc + 0x1000u + pllOffs[i]] = pll1[i];
+  }
+
+  // Exact RCG2s & byte dividers.
+  io.regs[kDispCc + kCcPclk0Rcg + 4u] = 0x00002100u;
+  io.regs[kDispCc + kCcPclk0Rcg + 8u] = 0x00000002u;
+  io.regs[kDispCc + kCcPclk0Rcg + 12u] = 0x000000feu;
+  io.regs[kDispCc + kCcPclk0Rcg + 16u] = 0x000000fdu;
+  io.regs[kDispCc + kCcPclk1Rcg + 4u] = 0x00002100u;
+  io.regs[kDispCc + kCcPclk1Rcg + 8u] = 0x00000002u;
+  io.regs[kDispCc + kCcPclk1Rcg + 12u] = 0x000000feu;
+  io.regs[kDispCc + kCcPclk1Rcg + 16u] = 0x000000fdu;
+  io.regs[kDispCc + kCcMdpRcg + 4u] = 0x00000105u;
+  io.regs[kDispCc + kCcMdpRcg + 8u] = 0u;
+  io.regs[kDispCc + kCcMdpRcg + 12u] = 0u;
+  io.regs[kDispCc + kCcMdpRcg + 16u] = 0u;
+  io.regs[kDispCc + kCcVsyncRcg + 4u] = 0x00000001u;
+  io.regs[kDispCc + kCcByte0Rcg + 4u] = 0x00000201u;
+  io.regs[kDispCc + kCcByte0Div] = 0x00000001u;
+  io.regs[kDispCc + kCcByte1Rcg + 4u] = 0x00000201u;
+  io.regs[kDispCc + kCcByte1Div] = 0x00000001u;
+  io.regs[kDispCc + kCcEsc0Rcg] = 0u;
+  io.regs[kDispCc + kCcEsc0Rcg + 4u] = 0u;
+  io.regs[kDispCc + kCcEsc1Rcg] = 0u;
+  io.regs[kDispCc + kCcEsc1Rcg + 4u] = 0u;
+  io.regs[kDispCc + kCcAhbRcg + 4u] = 0x00000001u;
+  io.regs[kDispCc + kCcAhbRcg + 8u] = 0u;
+  io.regs[kDispCc + kCcAhbRcg + 12u] = 0u;
+  io.regs[kDispCc + kCcAhbRcg + 16u] = 0u;
+
+  // Ambiguous non-CBCR words & RSCC/AON words (must stay completely untouched).
+  io.regs[kDispCc + 0x8010u] = 0x00010c00u;
+  io.regs[kDispCc + 0x8014u] = 0x03c82020u;
+  io.regs[kDispCc + 0x801cu] = 0x00010c00u;
+  io.regs[kDispCc + 0x8020u] = 0x03c82020u;
+  io.regs[kDispCc + 0xc008u] = 0x00000001u;
+  io.regs[kDispCc + 0xc00cu] = 0x00000001u;
+  io.regs[kDispCc + 0xe040u] = 0x00000001u;
+  io.regs[kDispCc + 0xe054u] = 0x00000001u;
+  io.regs[kDispCc + 0xe074u] = 0x00000001u;
+
+  // Only PLL0 is active (AHB runs off TCXO src=0).
+  Snapshot snap;
+  const char *why = nullptr;
+  CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+  CHECK(snap.valid);
+  CHECK(snap.ccUse == 0x1u);
+
+  io.wipeOnRscDrop = true;
+  const Report off = powerOff(io, cfg, snap);
+  CHECK(off.ok && off.rscVoteDropped && io.refused.empty());
+  CHECK(io.regs[kDispCc + 0x8010u] == 0x00010c00u);
+  CHECK(io.regs[kDispCc + 0x8014u] == 0x03c82020u);
+  CHECK(io.regs[kDispCc + 0x801cu] == 0x00010c00u);
+  CHECK(io.regs[kDispCc + 0x8020u] == 0x03c82020u);
+  CHECK(io.regs[kDispCc + 0xc008u] == 0x00000001u);
+  CHECK(io.regs[kDispCc + 0xc00cu] == 0x00000001u);
+  CHECK(io.regs[kDispCc + 0xe040u] == 0x00000001u);
+
+  const Report on = powerOn(io, cfg, snap, kMdssDepth);
+  CHECK(on.ok && !on.snapshotMismatch && !on.fallbackToLight && io.refused.empty());
+  CHECK(io.regs[kDispCc + kCcPclk0Rcg + 4u] == 0x00002100u);
+  CHECK(io.regs[kDispCc + kCcPclk0Rcg + 8u] == 0x00000002u);
+  CHECK(io.regs[kDispCc + kCcPclk0Rcg + 12u] == 0x000000feu);
+  CHECK(io.regs[kDispCc + kCcPclk0Rcg + 16u] == 0x000000fdu);
+  CHECK(io.regs[kDispCc + kCcPclk1Rcg + 4u] == 0x00002100u);
+  CHECK(io.regs[kDispCc + kCcPclk1Rcg + 8u] == 0x00000002u);
+  CHECK(io.regs[kDispCc + kCcPclk1Rcg + 12u] == 0x000000feu);
+  CHECK(io.regs[kDispCc + kCcPclk1Rcg + 16u] == 0x000000fdu);
+  CHECK(io.regs[kDispCc + kCcMdpRcg + 4u] == 0x00000105u);
+  CHECK(io.regs[kDispCc + kCcVsyncRcg + 4u] == 0x00000001u);
+  CHECK(io.regs[kDispCc + kCcByte0Rcg + 4u] == 0x00000201u);
+  CHECK(io.regs[kDispCc + kCcByte0Div] == 0x00000001u);
+  CHECK(io.regs[kDispCc + kCcByte1Rcg + 4u] == 0x00000201u);
+  CHECK(io.regs[kDispCc + kCcByte1Div] == 0x00000001u);
+  CHECK(io.regs[kDispCc + kCcAhbRcg + 4u] == 0x00000001u);
+  CHECK(io.regs[kDispCc + 0x0000u + kPllUserCtl] == 0x00000001u);
+  CHECK(io.regs[kDispCc + 0x0000u + 0x10u] == 0x0044005du);
+  CHECK(io.regs[kDispCc + 0x0000u + 0x14u] == 0x0000c000u);
+  CHECK(io.regs[kDispCc + 0x8010u] == 0x00010c00u);
+  CHECK(io.regs[kDispCc + 0xc008u] == 0x00000001u);
+  CHECK(io.regs[kDispCc + 0xe074u] == 0x00000001u);
+}
+
 }  // namespace
 
 int main()
@@ -676,6 +807,7 @@ int main()
   testO81TablesAndDtsProvenance();
   testTwoLevelPanelSleepArgsAndGates();
   testFullColdOffOnAndSnapshotVerify();
+  testLiveWinZ23DispccRoundTrip();
   testSnapshotMismatchAndRollback();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
