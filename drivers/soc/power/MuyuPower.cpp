@@ -81,7 +81,9 @@ uint32_t bootArg(const char *name, uint32_t fallback)
 void readArgs()
 {
   gArgs.hostLevel = bootArg("piano-usbhost", 6);
-  gArgs.usbLevel = bootArg("piano-usb", 0);
+  // Match PianoUsbHost/PianoDwc3 sunk default (M5: piano-usb=2) so omitting
+  // piano-usb from boot-args never deadlocks in hostCoordinated(6, 0).
+  gArgs.usbLevel = bootArg("piano-usb", 2);
   gArgs.standalone = gArgs.hostLevel == 0;
   gArgs.power = bootArg("muyu-power", 2);
   if (gArgs.power > 2) gArgs.power = 2;
