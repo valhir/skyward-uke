@@ -190,3 +190,7 @@ local/arm64-commpage-pauth-ecv-mte-fixes.patch
 local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch
 local/arm64-baremetal-guards-and-hotpath-offload.patch
 local/arm64-mixed16k-outside-va-round-twig.patch
+local/muyu-sm8635-s2idle-rtc-wdt-feed.patch
+local/muyu-sm8635-xo-lvl-wake-guard.patch
+local/muyu-sm8635-honour-sleep-cancel.patch
+local/muyu-sm8635-cpu-stuck-diag.patch
