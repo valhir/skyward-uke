@@ -297,9 +297,17 @@ void testSysctlModesVrrCoordinationAndOneFrameSnap() {
   sm.onSwitchApplied(120u, 24001u);
   CHECK(sm.decide(40000u).action == Action::None && sm.currentHz() == 120u);
 
-  // HFP 144 Hz mode suppresses idle refresh completely (never writes 120-family VFP).
+  // HFP 144 Hz mode suppresses idle refresh completely (never writes 120-family VFP, even when disabled/suppressed/woken).
+  sm.onSwitchApplied(144u, 40000u);
   d = applySysctlMode(sm, kSysctl30, 0u, true, 40000u);
-  CHECK(d.action == Action::None && sm.state() == State::Disabled);
+  CHECK(d.action == Action::None && sm.state() == State::Disabled && sm.currentHz() == 144u);
+  CHECK(sm.decide(50000u).action == Action::None && sm.currentHz() == 144u);
+  CHECK(sm.setEnabled(false, 50001u).action == Action::None);
+  CHECK(sm.setSuppressed(true, 50002u).action == Action::None);
+  CHECK(sm.onDirtyFrame(50003u).action == Action::None);
+  CHECK(sm.onInputEvent(50004u).action == Action::None);
+  CHECK(sm.onCursorMove(50005u).action == Action::None);
+  CHECK(sm.onSwitchFailed(50006u).action == Action::None);
 }
 
 }  // namespace

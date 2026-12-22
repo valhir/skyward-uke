@@ -2374,11 +2374,11 @@ static void testCabcDcsTransmitAndFailClosed() {
   CHECK(panel::dcsCabcPacket(2u, &pk) && pk.count == 2u && pk.bytes == 4u && pk.words[0] == 0x80150255u && pk.words[1] == 0u);
   CHECK(!panel::dcsCabcPacket(3u, &pk) && !panel::dcsCabcPacket(255u, &pk) && !panel::dcsCabcPacket(0u, nullptr));
 
-  // DCS 0x53 WRCTRLD packet encoding: 0 -> 0x00, 1/2 -> BCTRL|BL = 0x24.
-  CHECK(panel::dcsCtrlDisplayPacket(0u, &pk) && pk.words[0] == 0x80150053u && pk.words[1] == 0u);
+  // DCS 0x53 WRCTRLD packet encoding: 1/2 -> BCTRL|BL = 0x24; 0 is rejected (never clear BCTRL/BL on disable).
+  CHECK(!panel::dcsCtrlDisplayPacket(0u, &pk));
   CHECK(panel::dcsCtrlDisplayPacket(1u, &pk) && pk.words[0] == 0x80152453u && pk.words[1] == 0u);
   CHECK(panel::dcsCtrlDisplayPacket(2u, &pk) && pk.words[0] == 0x80152453u && pk.words[1] == 0u);
-  CHECK(!panel::dcsCtrlDisplayPacket(3u, &pk) && !panel::dcsCtrlDisplayPacket(0u, nullptr));
+  CHECK(!panel::dcsCtrlDisplayPacket(3u, &pk) && !panel::dcsCtrlDisplayPacket(1u, nullptr));
 
   // Minimal DSI FIFO model for sendCabc().
   struct CabcIo {
@@ -2442,12 +2442,13 @@ static void testCabcDcsTransmitAndFailClosed() {
   CHECK(r2.ok && r2.cabc.ok);
   CHECK(io.fifoWords[0].size() == 2u && io.fifoWords[0][0] == 0x80150255u);
 
-  // Mode 0 with sendCtrl=true emits 0x53=0x00 then 0x55=0x00.
+  // Mode 0 even with sendCtrl=true emits ONLY 0x55=0x00 (never writes 0x53=0x00).
   io.fifoWords[0].clear();
   io.fifoWords[1].clear();
   const auto r0 = panel::sendCabc(io, lp, 0u, opts, false, false, true);
-  CHECK(r0.ok && r0.ctrl.ok && r0.cabc.ok);
-  CHECK(io.fifoWords[0][0] == 0x80150053u && io.fifoWords[0][2] == 0x80150055u);
+  CHECK(r0.ok && !r0.ctrl.ok && r0.cabc.ok);
+  CHECK(io.fifoWords[0].size() == 2u && io.fifoWords[0][0] == 0x80150055u);
+  CHECK(io.fifoWords[1].size() == 2u && io.fifoWords[1][0] == 0x80150055u);
 }
 
 static void testRefresh30HzAndPccUbwcCoexistence() {

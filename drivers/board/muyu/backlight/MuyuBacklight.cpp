@@ -84,16 +84,15 @@ int cabcSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
   if (lock) IOLockUnlock(lock);
   if (!changed) return 0;
 
-  const bool sendCtrl = (next != muyubacklight::cabc::Mode::Off) || (prevApplied != muyubacklight::cabc::Mode::Off);
+  // Never write DCS 0x53 = 0x00 on CABC disable (clearing BCTRL/BL risks panel blackout on CSOT O81).
+  const bool sendCtrl = (next != muyubacklight::cabc::Mode::Off) && (prevApplied == muyubacklight::cabc::Mode::Off);
   const auto cmd = muyubacklight::cabc::encodePowerSave(next);
   const IOReturn tx = dispatchCabcDcs(next, sendCtrl);
   const bool ok = (tx == kIOReturnSuccess);
   if (lock) IOLockLock(lock);
   gCabcState.markApplied(next, ok);
-  if (ok && next != muyubacklight::cabc::Mode::Off) {
+  if (ok && sendCtrl) {
     gCabcState.controlDisplay = muyubacklight::cabc::encodeControlDisplay(true, false, true).bytes[1];
-  } else if (ok) {
-    gCabcState.controlDisplay = 0u;
   }
   if (lock) IOLockUnlock(lock);
   IOLog("MuyuBacklight: cabc mode=%s (%u) dcs=[0x%02x 0x%02x] ctrl=%u tx=0x%x\n",
@@ -546,6 +545,7 @@ bool ErhaiBacklight::ensureWorkerStarted()
   note("warning: dedicated worker thread unavailable; falling back to thread_call");
   IOLockLock(stateLock);
   workerRunning = false;
+  IOLockWakeup(stateLock, &workerDone, false);
   IOLockUnlock(stateLock);
   return false;
 }

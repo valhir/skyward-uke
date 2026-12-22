@@ -578,11 +578,11 @@ void serve()
     const uint32_t idleMode0 = gS.idleMode;
     const idlerefresh::Decision id0 = idleMode0 ? gS.idle.decide(now0) : idlerefresh::Decision{};
     const refresh::Policy::Decision d0 = gS.policy.decide(now0);
-    const bool idleNeedsWork = idleMode0 && !gRefreshBroken && !gAsleep &&
+    const bool idleNeedsWork = idleMode0 && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep &&
                                id0.action == idlerefresh::Action::SwitchNow && id0.targetHz != gHz;
     const bool legacyNeedsWork = !idleMode0 && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto &&
                                  !gRefreshBroken && !gAsleep && d0.hz != gHz;
-    if (idleMode0 && !gRefreshBroken && !gAsleep && id0.nextEvalMs && id0.nextEvalMs < due) due = id0.nextEvalMs;
+    if (idleMode0 && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep && id0.nextEvalMs && id0.nextEvalMs < due) due = id0.nextEvalMs;
     else if (!idleMode0 && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
     if (!gS.wake && !idleNeedsWork && !legacyNeedsWork && !gS.modeWant && gS.cabcWant < 0) {
       const uint64_t now = nowMs();
@@ -656,7 +656,7 @@ void serve()
       IOLockUnlock(gLock);
     }
     if ((replay || colorDirty) && (gA.pcc || gA.nightShift)) pccUpdate(replay, "macOS matrices");
-    if (!modeWant && idleMode && !gRefreshBroken && !gAsleep &&
+    if (!modeWant && idleMode && gHz != modes::kHighModeHz && !gRefreshBroken && !gAsleep &&
         id.action == idlerefresh::Action::SwitchNow && id.targetHz != gHz) {
       if (ensureIdleReady()) {
         const char *reason = id.reason == idlerefresh::WakeReason::DirtyFrame ? "idle-wake-swap"
@@ -803,6 +803,7 @@ int idleRefreshSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *re
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     gS.idleMode = next;
+    gS.idle.onSwitchApplied(gHz, nowMs());
     (void)idlerefresh::applySysctlMode(gS.idle, next, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
     gS.wake = true;
     IOLockWakeup(lock, &gS, false);

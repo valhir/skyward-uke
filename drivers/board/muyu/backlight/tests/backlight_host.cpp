@@ -334,8 +334,9 @@ static void testCabcEncodingAndStateMachine()
   assert(headerFor(encodePowerSave(Mode::Off)) == 0x80150055u);
   assert(headerFor(encodePowerSave(Mode::Ui)) == 0x80150155u);
   assert(headerFor(encodePowerSave(Mode::Still)) == 0x80150255u);
-  assert(headerFor(encodeControlDisplay(false, false, false)) == 0x80150053u);
   assert(headerFor(encodeControlDisplay(true, false, true)) == 0x80152453u);
+  // CABC disable uses DCS 0x55 = 0x00 only; never clear BCTRL/BL via 0x53 = 0x00 on CSOT O81.
+  assert(encodePowerSave(Mode::Off).bytes[0] == kDcsWritePowerSave && encodePowerSave(Mode::Off).bytes[1] == 0x00u);
 
   // Invalid mode values are strictly rejected and never mutate state.
   assert(!isValidMode(-1) && !isValidMode(3) && !isValidMode(4) && !isValidMode(255));
