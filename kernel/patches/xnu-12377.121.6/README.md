@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 197 项；另有 3 个独立平台补丁，共 200 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 122 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 198 项；另有 3 个独立平台补丁，共 201 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 123 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 122 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 123 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -100,7 +100,9 @@
 - `local/muyu-sm8635-honour-sleep-cancel.patch`（`APSL-2.0`）：移除 `piano-sleep-cancel` 启动参数门控，只要 `piano-sleep=1` 管理休眠即响应驱动取消请求（窗口外与冻结后仍拒绝）。
 - `local/muyu-sm8635-cpu-stuck-diag.patch`（`APSL-2.0`）：新增洁净室 `osfmk/arm64/piano_stuck_policy.h` 及 `sleh_irq`/idle/park 无锁面包屑，在 park 异常与 boot-guard CPU 卡死时打印 `piano-stuck:` 诊断（`SIGPnop` 20 ms 等待对齐 SM8635 `llcc-off` 4400 us 退出延迟），并在三次 boot-guard 复位前保留 pstore 控制台供 `machdep.piano_last_console` 读取。注：崩溃取证三件套（`machdep.piano_last_reset` #132、`machdep.piano_last_panic` #134、`machdep.piano_last_console` #134）已在系列中并核对 SM8635 `sdam@7100`。
 
-## Wave 2 `wt/z32-xnu-ecosync` 上游生态同步注记（`series` #196–#197）
+## Wave 2 `wt/z32-xnu-ecosync` / `wt/z32-wifi-mhi-lqm` 上游生态同步注记（`series` #196–#198）
+
+- `local/native-wifi-association-event.patch`（`APSL-2.0`，移植自 `UniXNU@6071e03b`）：放宽 `KEV_VENDOR_APPLE && KEV_IEEE80211_CLASS` 事件至 `MCLBYTES` 避免 540B macOS 27 关联事件被截断。
 
 - `local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch`（`APSL-2.0`，移植自 `UniXNU@4a8355fa`）：为启动期 `native_bindfs_boot_mount` / `BINDM_FORCE_ROOT` 挂载按 `f_mntonname` 分配确定性 FNV-1a `f_fsid` 与 RFC-4122 v5 `ATTR_VOL_UUID`，避免重启后 LaunchServices/IconServices 缓存失效；`mixed16k` 安全。
 - `local/shutdown-initproc-fault-and-proc-rele-guard.patch`（`APSL-2.0`，移植自 `UniXNU@6c8423f`）：在 `get_system_inshutdown()` 置位期间阻止 PID 1 触发退出 panic，并为 `proc_shutdown()` 的 `proc_rele(p)` 增加 NULL 守卫（`kern_shutdown.c` hunk 按 #104 后重锚至第 616 行）；`mixed16k` 安全。

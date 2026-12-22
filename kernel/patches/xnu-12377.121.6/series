@@ -194,5 +194,6 @@ local/muyu-sm8635-s2idle-rtc-wdt-feed.patch
 local/muyu-sm8635-xo-lvl-wake-guard.patch
 local/muyu-sm8635-honour-sleep-cancel.patch
 local/muyu-sm8635-cpu-stuck-diag.patch
+local/native-wifi-association-event.patch
 local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch
 local/shutdown-initproc-fault-and-proc-rele-guard.patch

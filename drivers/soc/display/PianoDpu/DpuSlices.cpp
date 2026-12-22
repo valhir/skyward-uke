@@ -48,6 +48,7 @@ struct piano_rpmh_cmd {
   uint32_t wait;
 };
 int piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+void piano_s2idle_set_display_quiesced(bool quiesced);
 }
 
 bool dpuSlicesWanted();
@@ -911,6 +912,7 @@ bool panelSleep()
       gScanoutActive = false;
       ++gSleeps;
       ++gColdSleeps;
+      piano_s2idle_set_display_quiesced(true);
       gColdFailReasonBuf[0] = '\0';
       gColdMismatchBuf[0] = '\0';
       note("panel: cold sleep ok (depth=%u, rscDropped=%u, dcs=%u, nods=%u, intfEn=%x/%x, stores=%u, refused=%u, %llu us)",
@@ -970,6 +972,7 @@ bool panelWake()
 {
   if (!gAsleep) return false;
   if (gColdActiveSleep && gColdSnap) {
+    piano_s2idle_set_display_quiesced(false);
     gColdRt.lastMmcxBusy = false;
     gColdRt.lastError = "";
     cold::Report on = cold::powerOn(gColdIo, gColdCfg, *gColdSnap, gColdSnap->depth);
@@ -1036,6 +1039,7 @@ bool panelWake()
       gEnginesStopped = true;
       gScanoutActive = false;
       gColdLastBusy = true;
+      piano_s2idle_set_display_quiesced(true);
       flipPanelEnd(false);
       coldFailFallback(failReason, false);
       publish();

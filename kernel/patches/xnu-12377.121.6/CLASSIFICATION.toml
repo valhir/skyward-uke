@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 122
+local = 123
 platform = 3
 
 [categories]
@@ -1140,6 +1140,12 @@ summary = "[PATCH] arm64: add lock-free CPU stuck-IRQ diagnostic and guard conso
 risk = "洁净室新增 osfmk/arm64/piano_stuck_policy.h（APSL-2.0），在 sleh_irq/idle/park 记录无锁时间面包屑并在 s2idle park 异常与 boot-guard CPU 卡死时打印 piano-stuck 诊断（SIGPnop 20 ms 等待对齐 SM8635 llcc-off 4400 us 退出延迟）；并在三次 boot-guard 复位前保留 pstore 控制台供 machdep.piano_last_console 读取"
 duplicate_check = "muyu 洁净室适配，无重复"
 
+[patches."local/native-wifi-association-event.patch"]
+classification = "generic_k27"
+summary = "[PATCH] bsd: allow MCLBYTES cluster allocation for KEV_IEEE80211_CLASS events"
+risk = "移植自 UniXNU 6071e03b（BSD-2-Clause-Patent / APSL-2.0）；放宽 KEV_VENDOR_APPLE && KEV_IEEE80211_CLASS 事件至 MCLBYTES 防止 macOS 27 540B Wi-Fi 关联事件被截断"
+duplicate_check = "无重复"
+
 [patches."local/bindfs-stable-fsid-uuid-and-ls-store-persist.patch"]
 classification = "generic_k27"
 summary = "[PATCH] bindfs: assign deterministic f_fsid and persistent ATTR_VOL_UUID on boot mounts"
@@ -1149,5 +1155,5 @@ duplicate_check = "无重复（droidvm/0002 仅新增 native_bindfs_boot_mount �
 [patches."local/shutdown-initproc-fault-and-proc-rele-guard.patch"]
 classification = "generic_k27"
 summary = "[PATCH] shutdown: prevent initproc teardown during shutdown and guard proc_rele(NULL)"
-risk = "移植自 UniXNU 6c8423f（BSD-2-Clause-Patent）；在 get_system_inshutdown() 置位期间阻止 PID 1 触发退出 panic，并为 proc_shutdown() 中的 proc_rele(p) 增加 NULL 守卫；kern_shutdown.c hunk 偏移已按 #104 后重锚为 616；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
+risk = "移植自 UniXNU 6c8423f（BSD-2-Clause-Patent）；在 get_system_inshutdown() 置位期间阻止 PID 1 触发退出 panic，并为 proc_shutdown() 中的 proc_rele(p) 增加 NULL 守卫；kern_shutdown.c hunk 偏移已按 #103 后重锚为 616；与 4K/16K mixed16k 页大小无关，待 colima XNU 编译与实机重启验证"
 duplicate_check = "无重复（与 local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch 互补）"
