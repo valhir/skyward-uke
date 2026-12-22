@@ -103,6 +103,7 @@ struct UfsSdbQueue {
   Mmio &mmio;
 
   void submit (uint32_t entry) { mmio.write32 (0x58, 1U << entry); }
+  void submitMask (uint32_t mask) { if (mask) mmio.write32 (0x58, mask); }
   uint32_t readInterruptStatus () { return mmio.read32 (0x20); }
   void ackTransferCompletion () { mmio.write32 (0x20, kUfsIrqUtrcs); }
   void enableInterrupts (uint32_t mask = kUfsIrqEnableMask) { mmio.write32 (0x24, mask); }
@@ -111,6 +112,15 @@ struct UfsSdbQueue {
 };
 
 using UfsAsyncCallback = void (*) (void *ctx, int status, uint32_t ocs, bool live);
+
+struct UfsAsyncBatchItem {
+  unsigned slot = 0;
+  uint32_t entry = 0;
+  uint64_t deadline = 0;
+  bool directWait = false;
+  UfsAsyncCallback callback = nullptr;
+  void *ctx = nullptr;
+};
 
 struct UfsAsyncCompletion {
   unsigned slot = 0;
@@ -179,6 +189,18 @@ class UfsAsyncEngine {
     p.prepareRequeue (slot);
   }
   template <class P> static void callPrepareRequeueImpl (P &, unsigned, long) {}
+  template <class Q> static auto callSubmitMaskImpl (Q &q, uint32_t mask, int) -> decltype (q.submitMask (mask), void ())
+  {
+    q.submitMask (mask);
+  }
+  template <class Q> static void callSubmitMaskImpl (Q &q, uint32_t mask, long)
+  {
+    while (mask) {
+      const unsigned entry = static_cast<unsigned> (__builtin_ctz (mask));
+      mask &= mask - 1U;
+      q.submit (entry);
+    }
+  }
 
   Queue &queue;
   Port &port;
@@ -405,6 +427,59 @@ public:
   bool submitDirect (unsigned slot, uint32_t entry, uint64_t deadline)
   {
     return submitInternal (slot, entry, deadline, true, nullptr, nullptr);
+  }
+
+  // Atomic all-or-nothing batch submit: validates and registers every command under one
+  // lockIrq critical section, rings all doorbells via a single submitMask() write, and
+  // rearms the watchdog timer at most once.
+  bool submitBatch (const UfsAsyncBatchItem *items, unsigned count)
+  {
+    if (!items || !count || count > maxSlots) return false;
+    uint32_t seenSlots = 0;
+    uint32_t seenEntries = 0;
+    uint64_t minDeadline = 0;
+    const uint64_t nowTick = port.now ();
+    for (unsigned i = 0; i < count; ++i) {
+      const UfsAsyncBatchItem &it = items[i];
+      if (it.slot >= maxSlots || it.entry >= 32 || !it.deadline || (!it.directWait && !it.callback)) return false;
+      const uint32_t sbit = 1U << it.slot;
+      const uint32_t ebit = 1U << it.entry;
+      if ((seenSlots & sbit) || (seenEntries & ebit)) return false;
+      seenSlots |= sbit;
+      seenEntries |= ebit;
+      if (!minDeadline || it.deadline < minDeadline) minDeadline = it.deadline;
+    }
+    port.lockIrq ();
+    const unsigned queued = (readyTail + kReadyCap - readyHead) % kReadyCap;
+    if (queued + unsigned (__builtin_popcount (outstanding)) + count >= kReadyCap ||
+        poisoned || down || (outstanding & seenEntries)) {
+      port.unlockIrq ();
+      return false;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+      if (slots[items[i].slot].active) {
+        port.unlockIrq ();
+        return false;
+      }
+    }
+    const bool hold = recoveryEnabled && recovering;
+    for (unsigned i = 0; i < count; ++i) {
+      const UfsAsyncBatchItem &it = items[i];
+      const uint64_t timeoutTicks = it.deadline > nowTick ? it.deadline - nowTick : 1ULL;
+      const uint32_t bit = 1U << it.entry;
+      slots[it.slot] = { true, it.directWait, hold, false, 0, kUfsAsyncFatal, it.entry, bit, nowTick, it.deadline, timeoutTicks, it.callback, it.ctx };
+      if (!hold) entryToSlot[it.entry] = static_cast<int8_t> (it.slot);
+    }
+    if (hold) {
+      port.unlockIrq ();
+      return true;
+    }
+    __atomic_store_n (&outstanding, outstanding | seenEntries, __ATOMIC_RELEASE);
+    callSubmitMaskImpl (queue, seenEntries, 0);
+    const bool needArm = !armedDeadline || minDeadline < armedDeadline;
+    port.unlockIrq ();
+    if (needArm) rearmTimeout ();
+    return true;
   }
 
   // Primary interrupt handler (matching Linux ufshcd_intr / ufshcd_transfer_req_compl).

@@ -495,6 +495,7 @@ static uint64_t gDmaLimit = 0;
 static bool hostInterruptMode (void);
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx);
 static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline);
+static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *items, unsigned count);
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live);
 static void hostAsyncDisarmTimeout (void);
 static bool hostAsyncPoisoned (void);
@@ -732,6 +733,19 @@ static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
   w.live = false;
   __atomic_store_n (&w.done, 0U, __ATOMIC_SEQ_CST);
   return gAsyncEngine.submitDirect (slot.index, slot.entry, deadline);
+}
+static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *items, unsigned count)
+{
+  for (unsigned i = 0; i < count; ++i) {
+    if (items[i].directWait && items[i].slot < kSlots) {
+      UfsDirectWait &w = gDirectWait[items[i].slot];
+      w.status = kUfsAsyncIoError;
+      w.ocs = kUfsOcsInvalid;
+      w.live = false;
+      __atomic_store_n (&w.done, 0U, __ATOMIC_SEQ_CST);
+    }
+  }
+  return gAsyncEngine.submitBatch (items, count);
 }
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live)
 {
@@ -1519,6 +1533,7 @@ static unsigned storeMode (void)
 }
 
 extern "C" unsigned native_ufs_store_mode (void) { return storeMode (); }
+extern "C" uint32_t native_ufs_max_io_bytes (void) { return gMaxIoBytes; }
 
 // Returns 1 and the first absolute 4096-byte LBA of the window, 0 on refusal (reason in *why, may be null).
 // The window starts at the partition's first block whatever its size, so every store on a partition has its header in the same
@@ -1575,6 +1590,11 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;
   const uint64_t t0 = mach_absolute_time ();
   int ok = 1;
+  if (blocks > kXferMax / 4096 && hostInterruptMode ()) {
+    if (hostTransferBatch4k (false, false, 0, gStoreRegionFirst + rel, blocks, dst) != kIOReturnSuccess) ok = 0;
+    storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0);
+    return ok;
+  }
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
     if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
@@ -1592,6 +1612,11 @@ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
       blocks > gStoreRegionBlocks - rel) return 0;
   const uint64_t t0 = mach_absolute_time ();
   int ok = 1;
+  if (blocks > kXferMax / 4096 && hostInterruptMode ()) {
+    if (hostTransferBatch4k (true, fua, 0, gStoreRegionFirst + rel, blocks, const_cast<void *> (src)) != kIOReturnSuccess) ok = 0;
+    storeAccount (&native_ufs_store_wr_ops, &native_ufs_store_wr_ticks, t0);
+    return ok;
+  }
   while (blocks) {
     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
     if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) { ok = 0; break; }
@@ -2587,10 +2612,16 @@ bool NativeUfsBlock::start (IOService *provider)
   markInternalStorage (this, "UFS");
   online = true;
   // native-ufs-maxio=KiB: the read size the layers above may send (IOBlockStorageDriver, the BSD client's DKIOCGETMAXBYTECOUNTREAD that
-  // sizes the file systems' clusters); set before registerService, which starts IOBlockStorageDriver. Write keys stay absent.
+  // sizes the file systems' clusters); set before registerService, which starts IOBlockStorageDriver. Write keys stay absent on this
+  // read-only root window.
   if (gMaxIoBytes) {
+    const uint32_t xferChunks = gMaxIoBytes / kXferMax;
+    uint32_t maxSegs = (xferChunks ? xferChunks : 1U) * kMaxPrds;
+    if (maxSegs > 4096U) maxSegs = 4096U;
     setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
     setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
+    setProperty (kIOMaximumSegmentByteCountReadKey, gMaxIoBytes, 64);
+    setProperty (kIOMaximumSegmentCountReadKey, maxSegs, 64);
   }
   registerService ();
   return true;
@@ -2751,20 +2782,32 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
   }
   const uint64_t directStart = hostPerfNow ();
   UfsWindowResult result = { kIOReturnSuccess, 0 };
-  for (uint64_t at = 0; at < length; at += kXferMax) {
-    const uint64_t piece = length - at < kXferMax ? length - at : kXferMax;
-    bool live = false;
+  if (length > kXferMax && hostInterruptMode ()) {
+    uint64_t doneBytes = 0;
     const uint64_t t0 = timerTicks ();
-    result.status = hostReadSegments (0, (start + at) / 4096, static_cast<uint32_t> (piece / 4096), segments, at, gDmaLimit, &live);
+    result.status = hostReadSegmentsBatch (0, start / 4096, static_cast<uint32_t> (length / 4096), segments, 0, gDmaLimit, &doneBytes, held);
     __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
-    if (result.status != kIOReturnSuccess && live) {
-      *held = true;   // this command may still be live: no CPU access to its pages, the buffer stays prepared
-      break;
+    result.done = doneBytes;
+    if (doneBytes) {
+      __atomic_fetch_add (&native_ufs_block_reads, (doneBytes + kXferMax - 1ULL) / kXferMax, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&native_ufs_bytes_read, doneBytes, __ATOMIC_RELAXED);
     }
-    if (result.status != kIOReturnSuccess) break;   // the error and the pieces before it
-    result.done += piece;
-    __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
-    __atomic_fetch_add (&native_ufs_bytes_read, piece, __ATOMIC_RELAXED);
+  } else {
+    for (uint64_t at = 0; at < length; at += kXferMax) {
+      const uint64_t piece = length - at < kXferMax ? length - at : kXferMax;
+      bool live = false;
+      const uint64_t t0 = timerTicks ();
+      result.status = hostReadSegments (0, (start + at) / 4096, static_cast<uint32_t> (piece / 4096), segments, at, gDmaLimit, &live);
+      __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
+      if (result.status != kIOReturnSuccess && live) {
+        *held = true;   // this command may still be live: no CPU access to its pages, the buffer stays prepared
+        break;
+      }
+      if (result.status != kIOReturnSuccess) break;   // the error and the pieces before it
+      result.done += piece;
+      __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&native_ufs_bytes_read, piece, __ATOMIC_RELAXED);
+    }
   }
   if (result.status == kIOReturnSuccess && result.done != length) result.status = kIOReturnIOError;   // never a short success
   if (!*held) buffer->complete (kIODirectionIn);

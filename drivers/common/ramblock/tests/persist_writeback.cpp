@@ -617,6 +617,18 @@ static void testDirectAsyncBatchStateMachine ()
     assert (b.onSubDone (1, false));
     assert (b.isFailed () && b.isLive ());
   }
+
+  // Max 8-command (8 MiB) batch: both normal completion and partial live failure.
+  {
+    DirectAsyncBatch b;
+    b.init (kDirectMaxBatchCmds);
+    assert (b.pending == kDirectMaxBatchCmds + 1);
+    for (unsigned i = 0; i < 4; ++i) assert (!b.onSubDone (1, false));
+    assert (!b.finishMultiSubmit (kDirectMaxBatchCmds));
+    for (unsigned i = 4; i < 7; ++i) assert (!b.onSubDone (1, false));
+    assert (b.onSubDone (1, false));
+    assert (!b.isFailed () && !b.isLive ());
+  }
 }
 
 } // namespace

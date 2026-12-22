@@ -27,6 +27,7 @@ struct FakeMmio {
   std::atomic<uint32_t> ie {0};
   std::atomic<uint32_t> db {0};
   std::atomic<unsigned> clearCalls {0};
+  std::atomic<unsigned> doorbellWrites {0};
 
   uint32_t read32 (unsigned offset) const
   {
@@ -42,7 +43,10 @@ struct FakeMmio {
     switch (offset) {
       case 0x20: is.fetch_and (~value, std::memory_order_acq_rel); break; // W1C
       case 0x24: ie.store (value, std::memory_order_release); break;
-      case 0x58: db.fetch_or (value, std::memory_order_acq_rel); break;  // doorbell write-1-to-ring
+      case 0x58:
+        doorbellWrites.fetch_add (1, std::memory_order_relaxed);
+        db.fetch_or (value, std::memory_order_acq_rel);
+        break;  // doorbell write-1-to-ring
       case 0x5C:                                                         // UTRLCLR: must not be used without device-side ABORT TASK
         clearCalls.fetch_add (1, std::memory_order_relaxed);
         db.fetch_and (value, std::memory_order_acq_rel);
@@ -751,6 +755,122 @@ static void testCpuQosLifecycle ()
   assert (port.activeHandle < 0);
 }
 
+void testSubmitBatchAtomicAndSingleDoorbell ()
+{
+  FakeMmio mmio;
+  FakePort port (mmio);
+  UfsSdbQueue<FakeMmio> queue { mmio };
+  UfsAsyncEngine<UfsSdbQueue<FakeMmio>, FakePort> engine (queue, port);
+  engine.reset (31);
+  mmio.ie.store (kUfsIrqEnableMask);
+
+  // Rejects duplicate slot/entry, missing callback, zero deadline, and empty/oversized count with zero doorbell writes.
+  {
+    UfsAsyncBatchItem bad[2] = {
+      { 0, 0, 500, true, nullptr, nullptr },
+      { 0, 1, 500, true, nullptr, nullptr },
+    };
+    assert (!engine.submitBatch (bad, 2));
+    bad[1] = { 1, 0, 500, true, nullptr, nullptr };
+    assert (!engine.submitBatch (bad, 2));
+    bad[1] = { 1, 1, 500, false, nullptr, nullptr };
+    assert (!engine.submitBatch (bad, 2));
+    bad[1] = { 1, 1, 0, true, nullptr, nullptr };
+    assert (!engine.submitBatch (bad, 2));
+    assert (!engine.submitBatch (nullptr, 1));
+    assert (!engine.submitBatch (bad, 0));
+    assert (!engine.submitBatch (bad, 32));
+    assert (mmio.doorbellWrites.load () == 0 && engine.outstandingMask () == 0);
+  }
+
+  // Submits 4 direct-wait items with ONE doorbell MMIO write and ONE timeout arm (earliest deadline).
+  {
+    UfsAsyncBatchItem items[4] = {
+      { 2, 2, 900, true, nullptr, nullptr },
+      { 4, 4, 500, true, nullptr, nullptr },
+      { 6, 6, 700, true, nullptr, nullptr },
+      { 8, 8, 600, true, nullptr, nullptr },
+    };
+    assert (engine.submitBatch (items, 4));
+    assert (mmio.doorbellWrites.load () == 1);
+    const uint32_t mask = (1U << 2) | (1U << 4) | (1U << 6) | (1U << 8);
+    assert (mmio.db.load () == mask);
+    assert (engine.outstandingMask () == mask);
+    assert (port.armCalls.load () == 1 && port.armedDeadline.load () == 500);
+
+    // Partial conflict rejects entire batch atomically without ringing doorbell.
+    UfsAsyncBatchItem conflict[2] = {
+      { 10, 10, 400, true, nullptr, nullptr },
+      { 4, 11, 400, true, nullptr, nullptr },
+    };
+    assert (!engine.submitBatch (conflict, 2));
+    assert (mmio.doorbellWrites.load () == 1 && engine.outstandingMask () == mask);
+
+    // Complete out of order (entries 8 & 2 first, then 6 & 4).
+    mmio.db.fetch_and (~((1U << 8) | (1U << 2)));
+    mmio.is.store (kUfsIrqUtrcs);
+    assert (engine.handleInterrupt () == 2);
+    assert (port.directWakes[8].woken && port.directWakes[8].status == kUfsAsyncOk);
+    assert (port.directWakes[2].woken && port.directWakes[2].status == kUfsAsyncOk);
+    assert (!port.directWakes[4].woken && !port.directWakes[6].woken);
+
+    mmio.db.fetch_and (~((1U << 6) | (1U << 4)));
+    mmio.is.store (kUfsIrqUtrcs);
+    assert (engine.handleInterrupt () == 2);
+    assert (port.directWakes[4].woken && port.directWakes[6].woken);
+    assert (engine.outstandingMask () == 0);
+  }
+
+  // Callback batch (8 x 1 MiB) submits in 1 doorbell write and delivers all 8 callbacks.
+  {
+    struct CbState { std::atomic<unsigned> count {0}; std::atomic<unsigned> ok {0}; } st;
+    auto cb = [] (void *ctx, int status, uint32_t, bool live) {
+      auto *s = static_cast<CbState *> (ctx);
+      s->count.fetch_add (1, std::memory_order_relaxed);
+      if (status == kUfsAsyncOk && !live) s->ok.fetch_add (1, std::memory_order_relaxed);
+    };
+    const unsigned beforeWrites = mmio.doorbellWrites.load ();
+    UfsAsyncBatchItem items[8];
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+      items[i] = { i, i, 1000 + i, false, cb, &st };
+      mask |= (1U << i);
+    }
+    assert (engine.submitBatch (items, 8));
+    assert (mmio.doorbellWrites.load () == beforeWrites + 1);
+    assert (mmio.db.load () == mask);
+    mmio.db.store (0);
+    mmio.is.store (kUfsIrqUtrcs);
+    assert (engine.handleInterrupt () == 8);
+    assert (engine.drainCompletions () == 8);
+    assert (st.count.load () == 8 && st.ok.load () == 8);
+    assert (engine.outstandingMask () == 0);
+  }
+
+  // Recovery hold + finishRecovery replays a submitted batch cleanly.
+  {
+    engine.reset (31);
+    for (auto &w : port.directWakes) w = {};
+    engine.setRecoveryEnabled (true);
+    assert (engine.startRecovery ());
+    assert (engine.isRecovering ());
+    UfsAsyncBatchItem items[3] = {
+      { 0, 0, 800, true, nullptr, nullptr },
+      { 1, 1, 800, true, nullptr, nullptr },
+      { 2, 2, 800, true, nullptr, nullptr },
+    };
+    assert (engine.submitBatch (items, 3));
+    assert (engine.outstandingMask () == 0);
+    assert (engine.finishRecovery (true, true) == 3);
+    const uint32_t mask = (1U << 0) | (1U << 1) | (1U << 2);
+    assert (engine.outstandingMask () == mask && mmio.db.load () == mask);
+    mmio.db.store (0);
+    mmio.is.store (kUfsIrqUtrcs);
+    assert (engine.handleInterrupt () == 3);
+    assert (engine.outstandingMask () == 0);
+  }
+}
+
 } // namespace
 
 int main ()
@@ -767,6 +887,7 @@ int main ()
   testMixedDeadlineNoLaterOverwrite ();
   testTimeoutStressConcurrency ();
   testCpuQosLifecycle ();
+  testSubmitBatchAtomicAndSingleDoorbell ();
   std::printf ("ufs-async-queue: all tests passed\n");
   return 0;
 }

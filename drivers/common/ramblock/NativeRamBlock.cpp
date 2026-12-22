@@ -55,6 +55,7 @@ uint8_t native_ram_block_seed_sha256[32];
 // Optional persistence of the changed pages through a board-provided store window (see PersistOverlay.h). All weak: a build
 // without the provider keeps the volatile disk.
 unsigned native_ufs_store_mode(void) __attribute__((weak));
+uint32_t native_ufs_max_io_bytes(void) __attribute__((weak));
 int native_ufs_store_open(uint64_t, uint64_t *, const char **) __attribute__((weak));
 int native_ufs_store_read(uint64_t, uint32_t, void *) __attribute__((weak));
 int native_ufs_store_write(uint64_t, uint32_t, const void *) __attribute__((weak));
@@ -335,13 +336,28 @@ class NativeRamBlock : public IOBlockStorageDevice {
         ++totalStages;
       }
     }
-    setProperty(kIOMaximumByteCountReadKey, 4ULL * 1024 * 1024, 64);
-    setProperty(kIOMaximumByteCountWriteKey, 4ULL * 1024 * 1024, 64);
-    setProperty(kIOMaximumBlockCountReadKey, 8192ULL, 64);
-    setProperty(kIOMaximumBlockCountWriteKey, 8192ULL, 64);
+    const uint64_t hardMaxIo = static_cast<uint64_t>(kDirectMaxBatchCmds) * kDirectStageMaxPages * persist::kBlock;
+    uint64_t maxIo = 4ULL * 1024 * 1024;
+    if (native_ufs_max_io_bytes) {
+      const uint32_t reqMax = native_ufs_max_io_bytes();
+      if (reqMax >= 64U * 1024U) {
+        maxIo = reqMax;
+        if (maxIo > hardMaxIo) maxIo = hardMaxIo;
+        maxIo &= ~uint64_t(kRamBlockGranuleMask);
+      }
+    }
+    const uint64_t maxSegs = ((maxIo + 1048575ULL) / 1048576ULL) * 256ULL;
+    setProperty(kIOMaximumByteCountReadKey, maxIo, 64);
+    setProperty(kIOMaximumByteCountWriteKey, maxIo, 64);
+    setProperty(kIOMaximumBlockCountReadKey, maxIo / 512ULL, 64);
+    setProperty(kIOMaximumBlockCountWriteKey, maxIo / 512ULL, 64);
+    setProperty(kIOMaximumSegmentByteCountReadKey, maxIo, 64);
+    setProperty(kIOMaximumSegmentByteCountWriteKey, maxIo, 64);
+    setProperty(kIOMaximumSegmentCountReadKey, maxSegs, 64);
+    setProperty(kIOMaximumSegmentCountWriteKey, maxSegs, 64);
     directConcurrent = totalStages > 0 && bitmapLock != nullptr && overlayDirty != nullptr && directFinishCall != nullptr;
-    IOLog("NativeRamBlock: direct concurrency: %u stages (%u x 1 MiB contiguous), zero-copy async fast path + write-back cache + deferred bitmap on\n",
-          totalStages, bigStages);
+    IOLog("NativeRamBlock: direct concurrency: %u stages (%u x 1 MiB contiguous), maxio %llu KiB / %llu segs, zero-copy async fast path + write-back cache + deferred bitmap on\n",
+          totalStages, bigStages, maxIo >> 10, maxSegs);
   }
 
   bool hasRangeConflictLocked(bool write, uint64_t firstPage, uint64_t lastPage) const {

@@ -848,6 +848,9 @@ static unsigned hostPrdsFromSegments (Segments &segments, uint64_t offset, uint6
   return count;
 }
 
+// Forward declaration of async batch cap used by synchronous multi-slot pipelines below.
+static constexpr unsigned kMaxBatchCmds = 8;
+
 // READ(10) of `blocks` 4096-byte blocks straight into physical segments described by `segments` at `baseOffset`.
 // Uses per-slot PRDT storage (zero stack array) and physmap cache clean/invalidate.
 template <class Segments>
@@ -887,6 +890,171 @@ static IOReturn hostReadSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Se
   return status;
 }
 
+// Pipelined multi-slot READ(10) of `totalBlocks` straight into physical segments described by `segments`.
+// Submits up to kMaxBatchCmds x kXferMax (1 MiB) commands with a single combined doorbell write,
+// waits for every submitted command via zero-hop direct IRQ wakeups, and strictly preserves
+// contiguous prefix reporting (*doneBytes) and live-DMA hold (*held).
+template <class Segments>
+static IOReturn hostReadSegmentsBatch (uint8_t lun, uint64_t baseLba, uint32_t totalBlocks, Segments &segments,
+                                       uint64_t baseOffset, uint64_t limit, uint64_t *doneBytes, bool *held = nullptr)
+{
+  if (doneBytes) *doneBytes = 0;
+  if (held) *held = false;
+  if (!gHost.ready || !ufsRangeFitsRead10 (baseLba, totalBlocks)) return kIOReturnBadArgument;
+  const uint32_t maxBlocks = kXferMax / 4096;
+  uint64_t done = 0;
+  while (done < totalBlocks) {
+    const uint32_t left = totalBlocks - static_cast<uint32_t> (done);
+    unsigned batchCmds = (left + maxBlocks - 1U) / maxBlocks;
+    if (batchCmds > kMaxBatchCmds) batchCmds = kMaxBatchCmds;
+    unsigned slotIdx[kMaxBatchCmds];
+    if (batchCmds <= 1 || !hostInterruptMode () || !hostSlotTryTakeBatch (batchCmds, slotIdx)) {
+      const uint32_t chunk = left > maxBlocks ? maxBlocks : left;
+      bool cmdLive = false;
+      const IOReturn st = hostReadSegments (lun, baseLba + done, chunk, segments, baseOffset + done * 4096ULL, limit, &cmdLive);
+      if (st != kIOReturnSuccess) {
+        if (held && cmdLive) *held = true;
+        if (doneBytes) *doneBytes = done * 4096ULL;
+        return st;
+      }
+      done += chunk;
+      continue;
+    }
+    unsigned prdCounts[kMaxBatchCmds];
+    uint32_t chunkBlocks[kMaxBatchCmds];
+    UfsAsyncBatchItem items[kMaxBatchCmds];
+    uint32_t offBlocks = 0;
+    unsigned prepared = 0;
+    IOReturn prepErr = kIOReturnSuccess;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      const uint32_t n = (left - offBlocks) > maxBlocks ? maxBlocks : (left - offBlocks);
+      chunkBlocks[c] = n;
+      const UfsSlot slot = ufsSlot (slotIdx[c]);
+      UfsPrd *prd = gSlotPrds[slot.index];
+      prdCounts[c] = hostPrdsFromSegments (segments, baseOffset + (done + offBlocks) * 4096ULL,
+                                           uint64_t (n) * 4096ULL, prd, limit);
+      if (!prdCounts[c]) { prepErr = kIOReturnIOError; break; }
+      hostDmaCivacPhys (prd, prdCounts[c]);
+      const uint64_t lba = baseLba + done + offBlocks;
+      gSlotDiag[slot.index].lba = lba;
+      uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                          0, uint8_t (n >> 8), uint8_t (n), 0 };
+      uint32_t scsi = 0xffff, ocs = 15;
+      uint64_t deadline = 0;
+      prepErr = hostScsiPrepare (slot, lun, cdb, 10, 2, n * 4096U, prdCounts[c], &scsi);
+      if (prepErr == kIOReturnSuccess) {
+        prepErr = hostPrepareTransfer (slot, 2, n * 4096U, kUfsScsiTimeoutUs, &deadline, &ocs, prd, prdCounts[c], nullptr, true);
+      }
+      if (prepErr != kIOReturnSuccess) break;
+      items[c] = { slot.index, slot.entry, deadline, true, nullptr, nullptr };
+      ++prepared;
+      offBlocks += n;
+    }
+    if (prepErr != kIOReturnSuccess || prepared != batchCmds) {
+      for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      if (doneBytes) *doneBytes = done * 4096ULL;
+      return prepErr;
+    }
+    const uint64_t deviceStart = hostPerfNow ();
+    hostCpuQosBegin ();
+    if (!hostAsyncSubmitBatch (items, batchCmds)) {
+      hostCpuQosEnd ();
+      for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      if (doneBytes) *doneBytes = done * 4096ULL;
+      return kIOReturnNotReady;
+    }
+    for (unsigned c = 0; c < batchCmds; ++c) hostPerfDepth (1);
+    IOReturn statuses[kMaxBatchCmds];
+    bool lives[kMaxBatchCmds];
+    uint32_t scsis[kMaxBatchCmds];
+    bool anyLive = false;
+    uint32_t totalBatchBytes = 0;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      const UfsSlot slot = ufsSlot (slotIdx[c]);
+      const uint32_t bytes = chunkBlocks[c] * 4096U;
+      totalBatchBytes += bytes;
+      int waitStatus = kUfsAsyncIoError;
+      uint32_t waitOcs = kUfsOcsInvalid;
+      bool waitLive = false;
+      hostAsyncWaitDirect (slot.index, &waitStatus, &waitOcs, &waitLive);
+      uint32_t ocs = 15;
+      lives[c] = false;
+      scsis[c] = 0xffff;
+      statuses[c] = hostCompleteTransfer (slot, 2, bytes, waitStatus, waitOcs, waitLive, &ocs, nullptr, true, &lives[c]);
+      if (lives[c]) anyLive = true;
+      else hostDmaInvalPhys (gSlotPrds[slot.index], prdCounts[c]);
+      if (statuses[c] == kIOReturnSuccess) {
+        statuses[c] = hostScsiCheckResponse (slot, lun, bytes, &scsis[c]);
+      }
+      hostSlotGive (slot, true);
+    }
+    hostCpuQosEnd ();
+    hostPerfSpan (kUfsPerfDevice, deviceStart, totalBatchBytes);
+    hostPerfSpan (kUfsPerfCommandDirect, deviceStart, totalBatchBytes);
+    offBlocks = 0;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      if (statuses[c] != kIOReturnSuccess && !lives[c] && !anyLive && hostIsRetryable (statuses[c], scsis[c], 0)) {
+        bool retryLive = false;
+        statuses[c] = hostReadSegments (lun, baseLba + done + offBlocks, chunkBlocks[c], segments,
+                                        baseOffset + (done + offBlocks) * 4096ULL, limit, &retryLive);
+        if (retryLive) { lives[c] = true; anyLive = true; }
+      }
+      if (statuses[c] != kIOReturnSuccess) {
+        if (held && anyLive) *held = true;
+        if (doneBytes) *doneBytes = (done + offBlocks) * 4096ULL;
+        return statuses[c];
+      }
+      offBlocks += chunkBlocks[c];
+    }
+    done += offBlocks;
+  }
+  if (doneBytes) *doneBytes = done * 4096ULL;
+  return kIOReturnSuccess;
+}
+
+// WRITE(10) of `blocks` 4096-byte blocks straight from physical segments described by `segments` at `baseOffset`.
+// Enforces the exact same window and FUA checks as hostPrepareTransfer / hostWrite4k.
+template <class Segments>
+static IOReturn hostWriteSegments (uint8_t lun, uint64_t lba, uint32_t blocks, Segments &segments, uint64_t baseOffset,
+                                   uint64_t limit, bool fua = true, bool *live = nullptr)
+{
+  if (live) *live = false;
+#if !NATIVE_UFS_DATA_WRITES
+  (void) lun; (void) lba; (void) blocks; (void) segments; (void) baseOffset; (void) limit; (void) fua;
+  return kIOReturnNotWritable;
+#else
+  if (!gHost.ready || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+      !(gAllowedData.contains (lba, blocks) || gAllowedLog.contains (lba, blocks) ||
+        (gEspWriteEnabled && gAllowedEsp.contains (lba, blocks)))) {
+    return kIOReturnBadArgument;
+  }
+  if (ufsWriteRequiresFua (gAllowedLog, lba, blocks) && !fua) return kIOReturnNotWritable;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  UfsPrd *prd = gSlotPrds[slot.index];
+  const unsigned prds = hostPrdsFromSegments (segments, baseOffset, uint64_t (blocks) * 4096, prd, limit);
+  if (!prds) {
+    hostSlotGive (slot, pooled);
+    return kIOReturnIOError;
+  }
+  hostDmaCleanPhys (prd, prds);
+  gSlotDiag[slot.index].lba = lba;
+  uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  IOReturn status;
+  bool cmdLive = false;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, kUfsScsiTimeoutUs, &scsi, prd, prds, nullptr, true, &cmdLive);
+    if (!hostRetryable (status, scsi, attempt)) break;
+    hostDmaCleanPhys (prd, prds);
+  }
+  if (live) *live = cmdLive;
+  hostSlotGive (slot, pooled);
+  return status;
+#endif
+}
+
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
 // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
 static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = true)
@@ -895,10 +1063,19 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   (void) lun; (void) lba; (void) blocks; (void) src; (void) fua;
   return kIOReturnNotWritable;
 #else
-  if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || blocks > kXferMax / 4096 || lun != 0 ||
+  if (!gHost.ready || !src || !ufsRangeFitsRead10 (lba, blocks) || lun != 0 ||
       !(gAllowedData.contains (lba, blocks) || gAllowedLog.contains (lba, blocks) ||
         (gEspWriteEnabled && gAllowedEsp.contains (lba, blocks)))) {
     return kIOReturnBadArgument;
+  }
+  if (blocks > kXferMax / 4096) {
+    const uint32_t step = kXferMax / 4096;
+    for (uint32_t done = 0; done < blocks; done += step) {
+      const uint32_t chunk = blocks - done > step ? step : blocks - done;
+      IOReturn status = hostWrite4k (lun, lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096, fua);
+      if (status != kIOReturnSuccess) return status;
+    }
+    return kIOReturnSuccess;
   }
   bool pooled;
   const UfsSlot slot = hostSlotTake (&pooled);
@@ -926,6 +1103,138 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
   hostSlotGive (slot, pooled);
   return status;
 #endif
+}
+
+// Synchronous pipelined multi-slot READ(10)/WRITE(10) for large virtually contiguous zero-copy buffers.
+// Splits `totalBlocks` into up to kMaxBatchCmds x kXferMax (1 MiB) commands, submits each batch with a
+// single combined doorbell write, and waits for every command via zero-hop primary-IRQ wakeups before
+// returning. Falls back cleanly to serial hostRead4k/hostWrite4k when ineligible or slots are contended.
+static IOReturn hostTransferBatch4k (bool write, bool fua, uint8_t lun, uint64_t baseLba, uint32_t totalBlocks, void *buf)
+{
+  if (!gHost.ready || !buf || !ufsRangeFitsRead10 (baseLba, totalBlocks)) return kIOReturnBadArgument;
+  if (write) {
+#if !NATIVE_UFS_DATA_WRITES
+    (void) fua;
+    return kIOReturnNotWritable;
+#else
+    if (lun != 0 || !(gAllowedData.contains (baseLba, totalBlocks) || gAllowedLog.contains (baseLba, totalBlocks) ||
+                      (gEspWriteEnabled && gAllowedEsp.contains (baseLba, totalBlocks)))) {
+      return kIOReturnBadArgument;
+    }
+    if (ufsWriteRequiresFua (gAllowedLog, baseLba, totalBlocks) && !fua) return kIOReturnNotWritable;
+#endif
+  }
+  const uint32_t maxBlocks = kXferMax / 4096;
+  const uint32_t dir = write ? 1U : 2U;
+  uint32_t done = 0;
+  while (done < totalBlocks) {
+    const uint32_t left = totalBlocks - done;
+    unsigned batchCmds = (left + maxBlocks - 1U) / maxBlocks;
+    if (batchCmds > kMaxBatchCmds) batchCmds = kMaxBatchCmds;
+    unsigned slotIdx[kMaxBatchCmds];
+    if (batchCmds <= 1 || !hostInterruptMode () || !hostSlotTryTakeBatch (batchCmds, slotIdx)) {
+      const uint32_t chunk = left > maxBlocks ? maxBlocks : left;
+      void *ptr = static_cast<uint8_t *> (buf) + uint64_t (done) * 4096ULL;
+      const IOReturn st = write ? hostWrite4k (lun, baseLba + done, chunk, ptr, fua)
+                                : hostRead4k (lun, baseLba + done, chunk, ptr);
+      if (st != kIOReturnSuccess) return st;
+      done += chunk;
+      continue;
+    }
+    unsigned prdCounts[kMaxBatchCmds];
+    uint32_t chunkBlocks[kMaxBatchCmds];
+    void *chunkBufs[kMaxBatchCmds];
+    UfsAsyncBatchItem items[kMaxBatchCmds];
+    uint32_t offBlocks = 0;
+    bool allZc = true;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      const uint32_t n = (left - offBlocks) > maxBlocks ? maxBlocks : (left - offBlocks);
+      chunkBlocks[c] = n;
+      chunkBufs[c] = static_cast<uint8_t *> (buf) + uint64_t (done + offBlocks) * 4096ULL;
+      prdCounts[c] = hostBuildPrds (chunkBufs[c], uint64_t (n) * 4096ULL, gSlotPrds[slotIdx[c]]);
+      if (!prdCounts[c]) { allZc = false; break; }
+      offBlocks += n;
+    }
+    if (!allZc) {
+      for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      const uint32_t chunk = left > maxBlocks ? maxBlocks : left;
+      void *ptr = static_cast<uint8_t *> (buf) + uint64_t (done) * 4096ULL;
+      const IOReturn st = write ? hostWrite4k (lun, baseLba + done, chunk, ptr, fua)
+                                : hostRead4k (lun, baseLba + done, chunk, ptr);
+      if (st != kIOReturnSuccess) return st;
+      done += chunk;
+      continue;
+    }
+    offBlocks = 0;
+    IOReturn prepErr = kIOReturnSuccess;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      const UfsSlot slot = ufsSlot (slotIdx[c]);
+      const uint32_t n = chunkBlocks[c];
+      const uint64_t lba = baseLba + done + offBlocks;
+      gSlotDiag[slot.index].lba = lba;
+      uint8_t cdb[10] = { uint8_t (write ? 0x2a : 0x28), uint8_t ((write && fua) ? 0x08 : 0),
+                          uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                          0, uint8_t (n >> 8), uint8_t (n), 0 };
+      uint32_t scsi = 0xffff, ocs = 15;
+      uint64_t deadline = 0;
+      prepErr = hostScsiPrepare (slot, lun, cdb, 10, dir, n * 4096U, prdCounts[c], &scsi);
+      if (prepErr == kIOReturnSuccess) {
+        prepErr = hostPrepareTransfer (slot, dir, n * 4096U, kUfsScsiTimeoutUs, &deadline, &ocs,
+                                       gSlotPrds[slot.index], prdCounts[c], chunkBufs[c], false);
+      }
+      if (prepErr != kIOReturnSuccess) break;
+      items[c] = { slot.index, slot.entry, deadline, true, nullptr, nullptr };
+      offBlocks += n;
+    }
+    if (prepErr != kIOReturnSuccess) {
+      for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      return prepErr;
+    }
+    const uint64_t deviceStart = hostPerfNow ();
+    hostCpuQosBegin ();
+    if (!hostAsyncSubmitBatch (items, batchCmds)) {
+      hostCpuQosEnd ();
+      for (unsigned j = 0; j < batchCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
+      return kIOReturnNotReady;
+    }
+    for (unsigned c = 0; c < batchCmds; ++c) hostPerfDepth (1);
+    IOReturn statuses[kMaxBatchCmds];
+    bool lives[kMaxBatchCmds];
+    uint32_t scsis[kMaxBatchCmds];
+    bool anyLive = false;
+    uint32_t totalBatchBytes = 0;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      const UfsSlot slot = ufsSlot (slotIdx[c]);
+      const uint32_t bytes = chunkBlocks[c] * 4096U;
+      totalBatchBytes += bytes;
+      int waitStatus = kUfsAsyncIoError;
+      uint32_t waitOcs = kUfsOcsInvalid;
+      bool waitLive = false;
+      hostAsyncWaitDirect (slot.index, &waitStatus, &waitOcs, &waitLive);
+      uint32_t ocs = 15;
+      lives[c] = false;
+      scsis[c] = 0xffff;
+      statuses[c] = hostCompleteTransfer (slot, dir, bytes, waitStatus, waitOcs, waitLive, &ocs, chunkBufs[c], false, &lives[c]);
+      if (lives[c]) anyLive = true;
+      if (statuses[c] == kIOReturnSuccess) {
+        statuses[c] = hostScsiCheckResponse (slot, lun, bytes, &scsis[c]);
+      }
+      hostSlotGive (slot, true);
+    }
+    hostCpuQosEnd ();
+    hostPerfSpan (kUfsPerfDevice, deviceStart, totalBatchBytes);
+    offBlocks = 0;
+    for (unsigned c = 0; c < batchCmds; ++c) {
+      if (statuses[c] != kIOReturnSuccess && !lives[c] && !anyLive && hostIsRetryable (statuses[c], scsis[c], 0)) {
+        statuses[c] = write ? hostWrite4k (lun, baseLba + done + offBlocks, chunkBlocks[c], chunkBufs[c], fua)
+                            : hostRead4k (lun, baseLba + done + offBlocks, chunkBlocks[c], chunkBufs[c]);
+      }
+      if (statuses[c] != kIOReturnSuccess) return statuses[c];
+      offBlocks += chunkBlocks[c];
+    }
+    done += offBlocks;
+  }
+  return kIOReturnSuccess;
 }
 
 // SYNCHRONIZE CACHE(10) for LUN 0 on `slot` (based on lenzhang/UniXNU-xiaomipad8pro 223b22cc).
@@ -1118,7 +1427,6 @@ static IOReturn hostStoreSubmitAsync (bool write, bool fua, uint64_t lba, uint32
 //   -1 : refused before any doorbell (slots busy, segments unaligned/unreachable, > kMaxBatchCmds); caller falls back cleanly
 //    0 : transport/bounds error before any doorbell
 //   >0 : number of sub-commands submitted (each will invoke `cb` once)
-static constexpr unsigned kMaxBatchCmds = 8;
 template <class Segments>
 static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLba, uint32_t totalBlocks,
                                            Segments &segments, uint64_t baseOffset,
@@ -1156,9 +1464,13 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     doneBlocks += n;
   }
 
-  int submitted = 0;
+  // Validate and prepare every chunk before ringing any doorbell so the entire batch
+  // submits atomically via one combined UTRLDBR write (zero partial prefixes).
   doneBlocks = 0;
   const uint32_t dir = write ? 1U : 2U;
+  UfsAsyncBatchItem items[kMaxBatchCmds];
+  const uint64_t storeT0 = mach_absolute_time ();
+  const uint64_t deviceStart = hostPerfNow ();
   for (unsigned c = 0; c < numCmds; ++c) {
     const UfsSlot slot = ufsSlot (slotIdx[c]);
     const uint32_t n = chunkBlocks[c];
@@ -1179,7 +1491,8 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
     req.prds = prdCounts[c];
     req.buffer = nullptr;
     req.attempt = 0;
-    req.storeT0 = mach_absolute_time ();
+    req.storeT0 = storeT0;
+    req.deviceStart = deviceStart;
     req.cb = cb;
     req.ctx = ctx;
     req.cdb[0] = write ? 0x2a : 0x28;
@@ -1196,27 +1509,34 @@ static int hostStoreSubmitPagesBatchAsync (bool write, bool fua, uint64_t baseLb
 
     uint32_t scsi = 0xffff, ocs = 15;
     uint64_t deadline = 0;
-    hostCpuQosBegin ();
     IOReturn status = hostScsiPrepare (slot, 0, req.cdb, 10, dir, dataBytes, prdCounts[c], &scsi);
     if (status == kIOReturnSuccess) {
-      req.deviceStart = hostPerfNow ();
-      status = hostIssueAsync (slot, dir, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs,
-                               hostStoreAsyncComplete, &req, prd, prdCounts[c], nullptr, true);
+      status = hostPrepareTransfer (slot, dir, dataBytes, kUfsScsiTimeoutUs, &deadline, &ocs, prd, prdCounts[c], nullptr, true);
     }
     if (status != kIOReturnSuccess) {
-      hostCpuQosEnd ();
-      req.cb = nullptr;
-      req.ctx = nullptr;
-      for (unsigned j = c; j < numCmds; ++j) hostSlotGive (ufsSlot (slotIdx[j]), true);
-      // DirectAsyncBatch::finishMultiSubmit marks a short prefix failed and
-      // waits for every accepted command. Never fall back after a doorbell.
-      if (!submitted && status == kIOReturnUnsupported) return -1;
-      return submitted;
+      for (unsigned j = 0; j < numCmds; ++j) {
+        gAsyncStoreReqs[slotIdx[j]].cb = nullptr;
+        gAsyncStoreReqs[slotIdx[j]].ctx = nullptr;
+        hostSlotGive (ufsSlot (slotIdx[j]), true);
+      }
+      return status == kIOReturnUnsupported ? -1 : 0;
     }
-    ++submitted;
+    items[c] = { slot.index, slot.entry, deadline, false, hostStoreAsyncComplete, &req };
     doneBlocks += n;
   }
-  return submitted;
+
+  for (unsigned c = 0; c < numCmds; ++c) hostCpuQosBegin ();
+  if (!hostAsyncSubmitBatch (items, numCmds)) {
+    for (unsigned c = 0; c < numCmds; ++c) {
+      hostCpuQosEnd ();
+      gAsyncStoreReqs[slotIdx[c]].cb = nullptr;
+      gAsyncStoreReqs[slotIdx[c]].ctx = nullptr;
+      hostSlotGive (ufsSlot (slotIdx[c]), true);
+    }
+    return 0;
+  }
+  for (unsigned c = 0; c < numCmds; ++c) hostPerfDepth (1);
+  return static_cast<int> (numCmds);
 }
 
 // UNMAP (RootUnmap.h) of 1..kUfsUnmapMaxBatchDescs descriptors on LUN 0; hostPrepareTransfer confines every descriptor
