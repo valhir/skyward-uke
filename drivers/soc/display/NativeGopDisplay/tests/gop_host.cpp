@@ -2101,6 +2101,21 @@ static void testColorLog()
     CHECK(shape(blank) == Shape::zero && shape(I) == Shape::identity && shape(warm) == Shape::diagonal && shape(gen) == Shape::general);
     CHECK(matrixHash(9, I) == matrixHash(9, I) && matrixHash(9, I) != matrixHash(8, I) && matrixHash(9, I) != matrixHash(9, warm));
     CHECK(logged(1) && logged(16) && !logged(17) && logged(100) && !logged(101));
+
+    // Display P3 wide-gamut primaries (16.16 fixed-point, matching erhai 1fa90567) and D65 white point.
+    CHECK(kDisplayP3Red.x == 44564u && kDisplayP3Red.y == 20972u);
+    CHECK(kDisplayP3Green.x == 17367u && kDisplayP3Green.y == 45220u);
+    CHECK(kDisplayP3Blue.x == 9830u && kDisplayP3Blue.y == 3932u);
+    CHECK(kDisplayP3WhiteD65.x == 20493u && kDisplayP3WhiteD65.y == 21561u);
+    const auto near = [](uint32_t q16, double want) {
+        return std::fabs(double(q16) / 65536.0 - want) <= 1.0 / 65536.0;
+    };
+    CHECK(near(kDisplayP3Red.x, 0.680) && near(kDisplayP3Red.y, 0.320));
+    CHECK(near(kDisplayP3Green.x, 0.265) && near(kDisplayP3Green.y, 0.690));
+    CHECK(near(kDisplayP3Blue.x, 0.150) && near(kDisplayP3Blue.y, 0.060));
+    CHECK(near(kDisplayP3WhiteD65.x, 0.3127) && near(kDisplayP3WhiteD65.y, 0.3290));
+    // Display P3 covers a strictly wider gamut than sRGB (higher red x and green y).
+    CHECK(kDisplayP3Red.x > 41943u && kDisplayP3Green.y > 39322u);
 }
 
 static void testShotBusyDiagnostics()

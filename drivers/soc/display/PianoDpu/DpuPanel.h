@@ -139,6 +139,16 @@ inline bool dcsCabcPacket(uint8_t mode, Packet *out)
   return dcsWrite(bytes, 2u, out);
 }
 
+// Encodes MIPI DCS 0x53 (WRCTRLD) short write with 1 parameter (data type 0x15).
+// Active CABC (mode 1/2): BCTRL(bit5) | BL(bit2) = 0x24; off (mode 0): 0x00.
+inline bool dcsCtrlDisplayPacket(uint8_t mode, Packet *out)
+{
+  if (!out || mode > 2u) return false;
+  const uint8_t ctrl = mode ? 0x24u : 0x00u;
+  const uint8_t bytes[2] = {kDcsWriteControlDisplay, ctrl};
+  return dcsWrite(bytes, 2u, out);
+}
+
 struct Options {
   bool lowPower = true;   // the panel's MIPI_DSI_MODE_LPM (piano-dpu-panel-hs=1: high speed)
   bool engines = true;    // stop the timing engines (piano-dpu-panel-engines=0: DCS only)
@@ -302,6 +312,56 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
     return s;
   }
   return sendPacket(io, dcsShort(command), command, o, commandOnly);
+}
+
+struct CabcResult {
+  bool ok = false;
+  const char *why = "";
+  Sent ctrl;
+  Sent cabc;
+};
+
+// Fail-closed CABC DCS transmit over the dual-DSI FIFO command channel.
+// Sends 0x15 {0x53, ctrl} when sendCtrl is true, then 0x15 {0x55, mode}.
+// Refuses unless mode <= 2 and the panel timing engines are active and awake.
+template <class Io>
+CabcResult sendCabc(Io &io, const LivePath &p, uint8_t mode, const Options &o, bool asleep, bool enginesStopped,
+                    bool sendCtrl = true)
+{
+  CabcResult r;
+  if (mode > 2u) {
+    r.why = "invalid CABC mode (valid: 0=off, 1=ui, 2=still)";
+    return r;
+  }
+  if (asleep || enginesStopped || !p.ok) {
+    r.why = "panel not active/awake";
+    return r;
+  }
+  Packet cabcPk{};
+  if (!dcsCabcPacket(mode, &cabcPk)) {
+    r.why = "failed to encode DCS 0x55 packet";
+    return r;
+  }
+  if (sendCtrl) {
+    Packet ctrlPk{};
+    if (!dcsCtrlDisplayPacket(mode, &ctrlPk)) {
+      r.why = "failed to encode DCS 0x53 packet";
+      return r;
+    }
+    r.ctrl = sendPacket(io, ctrlPk, kDcsWriteControlDisplay, o, false);
+    if (!r.ctrl.ok) {
+      r.why = r.ctrl.why;
+      return r;
+    }
+  }
+  r.cabc = sendPacket(io, cabcPk, kDcsWritePowerSave, o, false);
+  if (!r.cabc.ok) {
+    r.why = r.cabc.why;
+    return r;
+  }
+  r.ok = true;
+  r.why = "ok";
+  return r;
 }
 
 // --------------------------------------------------------------------------------------------------------- the engines

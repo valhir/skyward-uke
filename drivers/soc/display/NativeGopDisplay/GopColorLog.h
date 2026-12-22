@@ -9,6 +9,20 @@
 
 namespace gopcolor {
 
+// Display P3 wide-gamut CIE 1931 xy chromaticity primaries (16.16 fixed-point, matching erhai 1fa90567):
+//   Red   (0.680, 0.320) -> (44564, 20972)
+//   Green (0.265, 0.690) -> (17367, 45220)
+//   Blue  (0.150, 0.060) -> (9830, 3932)
+//   White D65 (0.3127, 0.3290) -> (20493, 21561)
+struct ChromaticityPoint {
+  uint32_t x;
+  uint32_t y;
+};
+constexpr ChromaticityPoint kDisplayP3Red{44564u, 20972u};
+constexpr ChromaticityPoint kDisplayP3Green{17367u, 45220u};
+constexpr ChromaticityPoint kDisplayP3Blue{9830u, 3932u};
+constexpr ChromaticityPoint kDisplayP3WhiteD65{20493u, 21561u};
+
 constexpr uint32_t kNightShiftLocation = 9;
 constexpr bool nightShiftEnabled(uint32_t arg, bool external) { return arg == 1 && !external; }
 

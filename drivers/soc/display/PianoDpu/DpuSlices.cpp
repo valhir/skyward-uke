@@ -15,13 +15,19 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <string.h>
+#include <sys/errno.h>
+#include <sys/kauth.h>
+#include <sys/sysctl.h>
 #include "DpuFlipKernel.h"
+#include "DpuIdleRefresh.h"
 #include "DpuModeSwitch.h"
 #include "DpuPanel.h"
 #include "DpuPcc.h"
 #include "DpuNightShift.h"
 #include "DpuRefresh.h"
 #include "DpuSliceArgs.h"
+
+SYSCTL_DECL(_machdep);
 
 using namespace pianodpu;
 using namespace pianodpu::slices;
@@ -34,6 +40,7 @@ volatile int32_t piano_dpu_slices_stage = 0;
 bool dpuSlicesWanted();
 void dpuSlicesReadArgs();
 void dpuSlicesStart(IOService *dpu);
+void dpuSlicesRegisterIdleSysctl(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
 
@@ -190,10 +197,16 @@ bool premap()
 
 IOService *gService = nullptr;
 IOLock *gLock = nullptr;
+volatile uint32_t gIdleRefreshLive = 0u;
+struct sysctl_oid gIdleRefreshOid;
+bool gIdleRefreshRegistered = false;
+bool gIdleCountersChecked = false;
 struct Shared {
   bool wake = false;
   bool started = false;
   refresh::Policy policy;
+  idlerefresh::StateMachine idle;
+  uint32_t idleMode = 0;
   pcc::State color;
   pcc::NightShift night;
   bool replayColor = false;
@@ -207,6 +220,9 @@ struct Shared {
   uint32_t gammaWorstMilli = 0, gammaWords = 0;
   bool gammaLog = false;
   int panelWant = -1;
+  int cabcWant = -1;
+  bool cabcCtrl = true, cabcWaiting = false, cabcDone = false;
+  IOReturn cabcResult = kIOReturnNotReady;
   unsigned modeWant = 0;
   uint64_t modeSeq = 0, modeDone = 0;
   bool modeWaiting = false, panelWaiting = false, panelDone = false;
@@ -265,8 +281,9 @@ bool reread(const char *after)
     return false;
   }
   gPath = p;
-  if (p.link[0].vtotal == kVtotal60) {
-    gHz = 60;
+  const unsigned matchedHz = refresh::hzForVtotal(p.link[0].vtotal);
+  if (matchedHz == 30u || matchedHz == 60u) {
+    gHz = matchedHz;
   } else {
     const uint32_t h120 = kBoardLinkHtotal120;
     gHz = (p.link[0].htotal && p.link[0].htotal < h120 - 40u) ? 144u : 120u;
@@ -275,9 +292,27 @@ bool reread(const char *after)
   return true;
 }
 
+bool ensureIdleReady()
+{
+  if (gIdleCountersChecked) return !gRefreshBroken;
+  gIdleCountersChecked = true;
+  if (!countersOn(gIo, gPath)) {
+    note("idle-refresh: INTF counters off (%x/%x): disabled for this boot", gPath.link[0].countEn, gPath.link[1].countEn);
+    gRefreshBroken = true;
+    return false;
+  }
+  if (const char *why = refresh::refuse(gPath)) {
+    note("idle-refresh: refused (%s): disabled for this boot", why);
+    gRefreshBroken = true;
+    return false;
+  }
+  return !gRefreshBroken;
+}
+
 bool doSwitch(unsigned hz, const char *why)
 {
-  const unsigned vt = hz == 60 ? kVtotal60 : kVtotal120;
+  const unsigned vt = refresh::vtotalForHz(hz);
+  if (!vt) return false;
   refresh::Switch s;
   uint32_t us = 0;
   {
@@ -307,6 +342,7 @@ bool doSwitch(unsigned hz, const char *why)
     gRefreshBroken = true;
     IOLockLock(gLock);
     gS.policy.disable();
+    (void)gS.idle.onSwitchFailed(nowMs());
     IOLockUnlock(gLock);
     note("refresh: off for this boot");
   }
@@ -407,7 +443,7 @@ void pccStart()
   for (unsigned d = 0; d < kDsppCount; ++d) {
     if (!((gPath.dspps >> d) & 1u)) continue;
     enabled[d] = gIo.rd(pccReg(d, 0)) & 1u;
-    if (gA.nightShift && !enabled[d] &&
+    if (!enabled[d] &&
         (gIo.rd(pccReg(d, 4)) || gIo.rd(pccReg(d, 8)) || gIo.rd(pccReg(d, 12)))) {
       gPccBroken = true;
       note("pcc: refusing to enable DSPP %u with stale offsets", d);
@@ -538,9 +574,17 @@ void serve()
   for (;;) {
     IOLockLock(gLock);
     uint64_t due = nextAlive;
-    const refresh::Policy::Decision d0 = gS.policy.decide(nowMs());
-    if (gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
-    if (!gS.wake && !(gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.hz != gHz) && !gS.modeWant) {
+    const uint64_t now0 = nowMs();
+    const uint32_t idleMode0 = gS.idleMode;
+    const idlerefresh::Decision id0 = idleMode0 ? gS.idle.decide(now0) : idlerefresh::Decision{};
+    const refresh::Policy::Decision d0 = gS.policy.decide(now0);
+    const bool idleNeedsWork = idleMode0 && !gRefreshBroken && !gAsleep &&
+                               id0.action == idlerefresh::Action::SwitchNow && id0.targetHz != gHz;
+    const bool legacyNeedsWork = !idleMode0 && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto &&
+                                 !gRefreshBroken && !gAsleep && d0.hz != gHz;
+    if (idleMode0 && !gRefreshBroken && !gAsleep && id0.nextEvalMs && id0.nextEvalMs < due) due = id0.nextEvalMs;
+    else if (!idleMode0 && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d0.nextMs && d0.nextMs < due) due = d0.nextMs;
+    if (!gS.wake && !idleNeedsWork && !legacyNeedsWork && !gS.modeWant && gS.cabcWant < 0) {
       const uint64_t now = nowMs();
       if (due > now) {
         uint64_t deadline = 0;
@@ -551,13 +595,19 @@ void serve()
     gS.wake = false;
     const int want = gS.panelWant;
     gS.panelWant = -1;
+    const int cabcWant = gS.cabcWant;
+    const bool cabcCtrl = gS.cabcCtrl;
+    gS.cabcWant = -1;
     const unsigned modeWant = gS.modeWant;
     const uint64_t modeSeq = gS.modeSeq;
     const bool replay = gS.replayColor;
     gS.replayColor = false;
     gS.modeWant = 0;
     const bool colorDirty = gS.colorDirty;
-    const refresh::Policy::Decision d = gS.policy.decide(nowMs());
+    const uint64_t nowEval = nowMs();
+    const uint32_t idleMode = gS.idleMode;
+    const idlerefresh::Decision id = idleMode ? gS.idle.decide(nowEval) : idlerefresh::Decision{};
+    const refresh::Policy::Decision d = gS.policy.decide(nowEval);
     IOLockUnlock(gLock);
 
     if (want >= 0) {
@@ -565,7 +615,28 @@ void serve()
       IOLockLock(gLock);
       gS.panelResult = ok ? kIOReturnSuccess : kIOReturnIOError;
       gS.panelDone = true;
+      if (want && ok) {
+        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+        gS.idle.onSwitchApplied(gHz, nowMs());
+      }
       IOLockWakeup(gLock, &gS.panelDone, true);
+      IOLockUnlock(gLock);
+    }
+    if (cabcWant >= 0) {
+      panel::CabcResult cr;
+      IOReturn cabcRes = kIOReturnNotReady;
+      if (!gAsleep && !gEnginesStopped && gPath.ok) {
+        ScopedFlipLock guard;
+        cr = panel::sendCabc(gIo, gPath, uint8_t(cabcWant), gPanelOptions, gAsleep, gEnginesStopped, cabcCtrl);
+        cabcRes = cr.ok ? kIOReturnSuccess : kIOReturnIOError;
+      } else {
+        cr.why = "panel not active/awake";
+      }
+      note("cabc: mode=%d ctrl=%u -> %s (%s)", cabcWant, unsigned(cabcCtrl), cr.ok ? "ok" : "refused", cr.why ? cr.why : "?");
+      IOLockLock(gLock);
+      gS.cabcResult = cabcRes;
+      gS.cabcDone = true;
+      IOLockWakeup(gLock, &gS.cabcDone, true);
       IOLockUnlock(gLock);
     }
     if (modeWant) {
@@ -576,12 +647,29 @@ void serve()
       gS.modeVerifiedHz = verifiedHz;
       gS.modeDone = modeSeq;
       // Auto refresh uses VFP only. Never apply its 120 Hz porch to 144 Hz.
-      if (!mr && gHz != modes::kHighModeHz) gS.policy.applied(gHz, nowMs());
+      if (!mr) {
+        if (gHz != modes::kHighModeHz) gS.policy.applied(gHz, nowMs());
+        (void)idlerefresh::applySysctlMode(gS.idle, gS.idleMode, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+        gS.idle.onSwitchApplied(gHz, nowMs());
+      }
       IOLockWakeup(gLock, &gS.modeDone, true);
       IOLockUnlock(gLock);
     }
     if ((replay || colorDirty) && (gA.pcc || gA.nightShift)) pccUpdate(replay, "macOS matrices");
-    if (!modeWant && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d.hz != gHz) {
+    if (!modeWant && idleMode && !gRefreshBroken && !gAsleep &&
+        id.action == idlerefresh::Action::SwitchNow && id.targetHz != gHz) {
+      if (ensureIdleReady()) {
+        const char *reason = id.reason == idlerefresh::WakeReason::DirtyFrame ? "idle-wake-swap"
+                           : id.reason == idlerefresh::WakeReason::Input      ? "idle-wake-touch"
+                           : id.reason == idlerefresh::WakeReason::Cursor     ? "idle-wake-cursor"
+                           : id.reason == idlerefresh::WakeReason::Disabled   ? "idle-off"
+                                                                              : "idle-drop";
+        const bool ok = doSwitch(id.targetHz, reason);
+        IOLockLock(gLock);
+        if (ok) gS.idle.onSwitchApplied(gHz, nowMs());
+        IOLockUnlock(gLock);
+      }
+    } else if (!modeWant && !idleMode && gHz != modes::kHighModeHz && gA.refresh == kRefreshAuto && !gRefreshBroken && !gAsleep && d.hz != gHz) {
       const bool ok = doSwitch(d.hz, d.hz == 60 ? "idle" : "swaps");
       IOLockLock(gLock);
       if (ok) gS.policy.applied(gHz, nowMs());
@@ -630,10 +718,14 @@ void worker(void *, wait_result_t)
   gPath = p;
   gPanelCtl = p.ctl;
   gScanoutActive = true;
-  if (p.link[0].vtotal == kVtotal60) gHz = 60;
+  const unsigned matchedHz = refresh::hzForVtotal(p.link[0].vtotal);
+  if (matchedHz == 30u || matchedHz == 60u) gHz = matchedHz;
   else gHz = (p.link[0].htotal && p.link[0].htotal < kBoardLinkHtotal120 - 40u) ? 144u : 120u;
+  gRefreshOptions.db = refresh::Db(gA.refreshDb);
+  gPanelOptions.lowPower = !gA.panelHs;
+  gPanelOptions.engines = gA.panelEngines != 0;
 
-  if (((gA.refresh && gA.refresh != kRefreshPlan) || gA.panel) && !countersOn(gIo, gPath)) {
+  if (((gA.refresh && gA.refresh != kRefreshPlan) || gA.idleRefresh || gA.panel) && !countersOn(gIo, gPath)) {
     note("slices: INTF counters off (%x/%x): refresh & panel disabled", gPath.link[0].countEn, gPath.link[1].countEn);
     gRefreshBroken = gPanelBroken = true;
   }
@@ -644,28 +736,110 @@ void worker(void *, wait_result_t)
   if (gA.refresh) {
     __atomic_store_n(&piano_dpu_slices_stage, 4, __ATOMIC_RELEASE);
     refreshStart();
-  } else {
-    gRefreshBroken = true;
   }
+  IOLockLock(gLock);
+  const uint32_t idleBoot = gS.idleMode ? gS.idleMode : __atomic_load_n(&gIdleRefreshLive, __ATOMIC_ACQUIRE);
+  gS.idleMode = idleBoot;
+  gS.idle.reset(nowMs());
+  (void)idlerefresh::applySysctlMode(gS.idle, idleBoot, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+  gS.idle.onSwitchApplied(gHz, nowMs());
+  IOLockUnlock(gLock);
   if (gA.panel) {
     __atomic_store_n(&piano_dpu_slices_stage, 5, __ATOMIC_RELEASE);
     panelStart();
   }
   __atomic_store_n(&piano_dpu_slices_stage, 6, __ATOMIC_RELEASE);
-  note("slices: serving (refresh %s, modes %u Hz, pcc %s, panel %s)",
-       gA.refresh == kRefreshAuto && !gRefreshBroken ? "auto" : gRefreshBroken ? "off" : "fixed",
-       gA.modeHz, (gA.pcc || gA.nightShift) && !gPccBroken ? "on" : "off", gA.panel && !gPanelBroken ? "on" : "off");
+  note("slices: serving (refresh %s, idle-refresh %u, vrr-min %u, modes %u Hz, pcc %s, panel %s)",
+       gA.refresh == kRefreshAuto && !gRefreshBroken ? "auto" : gRefreshBroken ? "off" : gA.refresh ? "fixed" : "idle-only",
+       idleBoot, gA.vrrMinHz, gA.modeHz, (gA.pcc || gA.nightShift) && !gPccBroken ? "on" : "off",
+       gA.panel && !gPanelBroken ? "on" : "off");
   publish();
   serve();
 }
 
+void ensureSlicesThread(IOService *dpu)
+{
+  if (gLock) return;
+  if (!gA.level) return;
+  IOLock *lock = IOLockAlloc();
+  if (!lock) {
+    __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
+    note("slices: FAILED to allocate lock");
+    return;
+  }
+  IOLock *expected = nullptr;
+  if (!__atomic_compare_exchange_n(&gLock, &expected, lock, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLockFree(lock);
+    return;
+  }
+  gS.policy = refresh::Policy(gA.policy);
+  gS.idleMode = __atomic_load_n(&gIdleRefreshLive, __ATOMIC_ACQUIRE);
+  if (dpu) gService = dpu;
+  thread_t t = nullptr;
+  if (kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
+    __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
+    note("slices: FAILED to start worker thread");
+    return;
+  }
+  thread_deallocate(t);
+  IOLockLock(gLock);
+  gS.started = true;
+  IOLockUnlock(gLock);
+  if (gService) gService->registerService();
+}
+
+int idleRefreshSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  int value = int(__atomic_load_n(&gIdleRefreshLive, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  uint32_t next = 0u;
+  if (!idlerefresh::parseSysctlMode(value, &next)) return EINVAL;
+  __atomic_store_n(&gIdleRefreshLive, next, __ATOMIC_RELEASE);
+  if (next != 0u && !__atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+    ensureSlicesThread(gService);
+  }
+  if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
+    IOLockLock(lock);
+    gS.idleMode = next;
+    (void)idlerefresh::applySysctlMode(gS.idle, next, gA.vrrMinHz, gHz == modes::kHighModeHz, nowMs());
+    gS.wake = true;
+    IOLockWakeup(lock, &gS, false);
+    IOLockUnlock(lock);
+  }
+  note("idle-refresh: machdep.piano_dpu_idle_refresh=%u (vrr-min=%u Hz)", next, gA.vrrMinHz);
+  return 0;
+}
+
 }  // namespace
+
+void pianodpu::dpuSlicesIdleEvent(unsigned kind)
+{
+  if (__atomic_load_n(&gIdleRefreshLive, __ATOMIC_ACQUIRE) == 0u) return;
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  if (!lock) return;
+  const uint64_t now = nowMs();
+  IOLockLock(lock);
+  idlerefresh::Decision d{};
+  if (gS.idleMode) {
+    if (kind == kDpuIdleInput) d = gS.idle.onInputEvent(now);
+    else if (kind == kDpuIdleCursor) d = gS.idle.onCursorMove(now);
+    else d = gS.idle.onDirtyFrame(now);
+    if (d.action == idlerefresh::Action::SwitchNow) {
+      gS.wake = true;
+      IOLockWakeup(lock, &gS, false);
+    }
+  }
+  IOLockUnlock(lock);
+}
 
 void dpuSlicesReadArgs()
 {
   if (gArgsRead) return;
   gArgsRead = true;
   gA = readStartupArgs(readBootNumber, readBootString);
+  __atomic_store_n(&gIdleRefreshLive, gA.idleRefresh, __ATOMIC_RELEASE);
 }
 
 bool dpuSlicesWanted()
@@ -674,36 +848,93 @@ bool dpuSlicesWanted()
   return gA.wanted();
 }
 
+void dpuSlicesRegisterIdleSysctl(IOService *dpu)
+{
+  dpuSlicesReadArgs();
+  if (dpu) gService = dpu;
+  if (gIdleRefreshRegistered) return;
+  bzero(&gIdleRefreshOid, sizeof gIdleRefreshOid);
+  gIdleRefreshOid.oid_parent = &sysctl__machdep_children;
+  gIdleRefreshOid.oid_number = OID_AUTO;
+  gIdleRefreshOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gIdleRefreshOid.oid_name = "piano_dpu_idle_refresh";
+  gIdleRefreshOid.oid_handler = idleRefreshSysctl;
+  gIdleRefreshOid.oid_fmt = "I";
+  gIdleRefreshOid.oid_descr = "PianoDpu seamless VFP idle refresh (0=off default, 1=120<->60 Hz, 2=120<->60<->30 Hz)";
+  gIdleRefreshOid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gIdleRefreshOid);
+  gIdleRefreshRegistered = true;
+}
+
 void dpuSlicesStart(IOService *dpu)
 {
   if (!dpuSlicesWanted() || gLock) return;
-  note("slices: SM8635 CSOT O81 active (refresh=%s modes=%u pcc=%u nightShift=%u panel=%u)",
+  note("slices: SM8635 CSOT O81 active (refresh=%s idleRefresh=%u vrrMin=%u modes=%u pcc=%u nightShift=%u panel=%u)",
        gA.refresh == kRefreshAuto ? "auto" : gA.refresh == kRefreshPlan ? "plan" : gA.refresh == 60 ? "60" : gA.refresh == 120 ? "120" : "off",
-       gA.modeHz, gA.pcc, unsigned(gA.nightShift), gA.panel);
-  if (!gA.level) return;
-  gLock = IOLockAlloc();
-  if (gLock) gS.policy = refresh::Policy(gA.policy);
-  gService = dpu;
-  thread_t t = nullptr;
-  if (!gLock || kernel_thread_start(worker, nullptr, &t) != KERN_SUCCESS) {
-    __atomic_store_n(&piano_dpu_slices_stage, -1, __ATOMIC_RELEASE);
-    note("slices: FAILED to allocate lock/thread");
-    return;
-  }
-  thread_deallocate(t);
-  IOLockLock(gLock);
-  gS.started = true;
-  IOLockUnlock(gLock);
-  dpu->registerService();
+       gA.idleRefresh, gA.vrrMinHz, gA.modeHz, gA.pcc, unsigned(gA.nightShift), gA.panel);
+  ensureSlicesThread(dpu);
 }
 
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result)
 {
-  if (!name || !gLock) return false;
+  if (!name) return false;
+  if (name->isEqualTo("PianoDpuCabc")) {
+    const unsigned mode = unsigned(uintptr_t(p1));
+    if (mode > 2u) {
+      *result = kIOReturnBadArgument;
+      return true;
+    }
+    IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+    if (!lock) {
+      *result = kIOReturnNotReady;
+      return true;
+    }
+    const bool sendCtrl = uintptr_t(p2) != 0u;
+    IOLockLock(lock);
+    if (gS.cabcWaiting || __atomic_load_n(&piano_dpu_slices_stage, __ATOMIC_ACQUIRE) != 6 || gAsleep || gEnginesStopped) {
+      *result = gS.cabcWaiting ? kIOReturnBusy : kIOReturnNotReady;
+      IOLockUnlock(lock);
+      return true;
+    }
+    gS.cabcWaiting = true;
+    gS.cabcDone = false;
+    gS.cabcWant = int(mode);
+    gS.cabcCtrl = sendCtrl;
+    gS.wake = true;
+    IOLockWakeup(lock, &gS, false);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(1500, kMillisecondScale, &deadline);
+    while (!gS.cabcDone) {
+      if (gS.cabcWant < 0) {
+        IOLockSleep(lock, &gS.cabcDone, THREAD_UNINT);
+      } else if (IOLockSleepDeadline(lock, &gS.cabcDone, deadline, THREAD_UNINT) != THREAD_AWAKENED &&
+                 gS.cabcWant >= 0) {
+        gS.cabcWant = -1;
+        gS.cabcResult = kIOReturnTimeout;
+        break;
+      }
+    }
+    *result = gS.cabcResult;
+    gS.cabcWaiting = false;
+    IOLockUnlock(lock);
+    return true;
+  }
+  if (!gLock) return false;
+  if (name->isEqualTo("PianoDpuTouch") || name->isEqualTo("PianoDpuCursor")) {
+    dpuSlicesIdleEvent(name->isEqualTo("PianoDpuCursor") ? kDpuIdleCursor : kDpuIdleInput);
+    *result = kIOReturnSuccess;
+    return true;
+  }
   if (name->isEqualTo("PianoDpuSwap")) {
     IOLockLock(gLock);
     ++gS.swapCalls;
-    if (gS.policy.swap(nowMs())) {
+    bool wake = false;
+    if (gS.idleMode) {
+      wake = gS.idle.onDirtyFrame(nowMs()).action == idlerefresh::Action::SwitchNow;
+    } else if (gS.policy.swap(nowMs())) {
+      wake = true;
+    }
+    if (wake) {
       gS.wake = true;
       IOLockWakeup(gLock, &gS, false);
     }

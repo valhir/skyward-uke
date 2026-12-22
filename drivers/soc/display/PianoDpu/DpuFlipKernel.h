@@ -41,4 +41,12 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 void flipPanelBegin();
 void flipPanelEnd(bool paused);
 
+// Idle refresh activity kinds signaled from DpuFlip.cpp into DpuSlices.cpp.
+enum DpuIdleEventKind : unsigned {
+  kDpuIdleDirtyFrame = 1u,
+  kDpuIdleInput = 2u,
+  kDpuIdleCursor = 3u,
+};
+void dpuSlicesIdleEvent(unsigned kind);
+
 }  // namespace pianodpu

@@ -326,6 +326,21 @@ static void testCabcEncodingAndStateMachine()
   assert(st.request(Mode::Off));
   st.markApplied(Mode::Off, true);
   assert(!st.enabled() && st.transitions == 3u && st.applied == Mode::Off && !st.dirty);
+
+  // Verify DCS 0x15 short-write header words match PianoDpu's FIFO packet format for 0/1/2.
+  const auto headerFor = [](const Cmd2 &c) -> uint32_t {
+    return 0x80000000u | (0x15u << 16) | (uint32_t(c.bytes[1]) << 8) | c.bytes[0];
+  };
+  assert(headerFor(encodePowerSave(Mode::Off)) == 0x80150055u);
+  assert(headerFor(encodePowerSave(Mode::Ui)) == 0x80150155u);
+  assert(headerFor(encodePowerSave(Mode::Still)) == 0x80150255u);
+  assert(headerFor(encodeControlDisplay(false, false, false)) == 0x80150053u);
+  assert(headerFor(encodeControlDisplay(true, false, true)) == 0x80152453u);
+
+  // Invalid mode values are strictly rejected and never mutate state.
+  assert(!isValidMode(-1) && !isValidMode(3) && !isValidMode(4) && !isValidMode(255));
+  assert(!st.request(static_cast<Mode>(3u)));
+  assert(st.requested == Mode::Off && st.applied == Mode::Off && !st.dirty && st.transitions == 3u);
 }
 
 int main()

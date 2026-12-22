@@ -22,6 +22,9 @@
 
 #define kPianoDpuServiceClass "PianoDpu"
 #define kPianoDpuFlipFunction "PianoDpuFlip"
+#define kPianoDpuCabcFunction "PianoDpuCabc"
+#define kPianoDpuTouchFunction "PianoDpuTouch"
+#define kPianoDpuCursorFunction "PianoDpuCursor"
 #define kPianoDpuFlipVersion 5u
 
 constexpr uint32_t kPianoDpuFlipFlagUbwc4 = 1u << 0;         // scanout is 2-plane UBWC 4.0 'BGRA' (metaOffset/metaRowBytes valid)

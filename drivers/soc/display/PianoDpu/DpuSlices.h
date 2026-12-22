@@ -40,6 +40,7 @@ constexpr uint32_t kIntfStatusOn = 1u, kIntfConfigProgFetch = 1u << 31, kCounter
 // VFP change keeps it: 1e9 / (120 * 2310) ns.
 constexpr uint32_t kLineNs = pianodpu::kBoardLineNs120;
 constexpr unsigned kVtotal120 = pianodpu::kBoardVtotal120, kVtotal60 = pianodpu::kBoardVtotal60;
+constexpr unsigned kVtotal30 = kVtotal120 * 4u;
 constexpr unsigned kVActiveEnd = pianodpu::kBoardVActiveEnd;   // CSOT O81 SM8635 vsync(2) + vbp(146) + vactive(2136)
 
 // Absolute addresses.
@@ -372,7 +373,9 @@ CounterInit initCounters(Io &io, LivePath &p)
     result.firstLine[i] = result.lastLine[i] = io.rd(intfReg(i + 1, kIntfLineCount));
   }
   result.sampled = true;
-  while (io.nowUs() - first.us < 50000) {   // enough for at least two frame edges at 60 Hz
+  // 50 ms covers >=2 frame edges at 60 Hz; 30 Hz (33.3 ms period) needs 100 ms so 30 -> 120 Hz switches succeed.
+  const uint64_t waitUs = p.link[0].vtotal > kVtotal60 ? 100000u : 50000u;
+  while (io.nowUs() - first.us < waitUs) {
     io.sleepMs(1);
     const Frames now = readFrames(io);
     bool linesInRange = true;
