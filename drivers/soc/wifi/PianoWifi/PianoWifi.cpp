@@ -153,7 +153,7 @@ struct Args {
   char l7Target[36];
   bool l7Probe;
   uint32_t l8, l8status, l8blocks, l8tracems;
-  uint32_t sleepOff, rejoin, dropTest, clientWaitMs, l2Sleep, coherent, parkEvent;
+  uint32_t sleepOff, rejoin, dropTest, clientWaitMs, l2Sleep, m3Sleep, coherent, parkEvent;
   uint32_t aspm, csum, tso, awdl;
   uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, en0, ps, psIdleMs, psTxExit, l8stats, bgScanS, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds, pollUs;
@@ -352,6 +352,10 @@ void readArgs()
   // piano-wifi-l2-sleep=1 (daily default): ordered PCIe0 L2 suspend; explicit =0 restores legacy teardown.
   // ELBI+0x04 PME_Turn_Off is verified on SM8635 (kPmeTurnOffVerifiedSm8635 == true).
   gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 1) == 1 ? 1u : 0u;
+  // piano-wifi-m3-sleep=1: opt-in MHI M3/M0 firmware keepalive across s2idle (default 0).
+  // Bypasses PCIe0 L2/PME_Turn_Off while firmware stays in M3; automatically falls back to cold
+  // restart (with l2-sleep=1 if enabled) on any M3/M0 timeout, dead firmware, or inaccessible BAR.
+  gArgs.m3Sleep = bootArg("piano-wifi-m3-sleep", 0) == 1 ? 1u : 0u;
   // piano-wifi-coherent=1 (daily default): hardware-coherent DMA maintenance skip when iova=1 and SMMU_IDR0.CTTW==1;
   // explicit =0 restores every legacy cleanToPoc() call.
   gArgs.coherent = bootArg("piano-wifi-coherent", 1) == 1 ? 1u : 0u;
@@ -4495,6 +4499,11 @@ void linkTeardown()
   uint32_t expected = 0;
   if (!__atomic_compare_exchange_n(&gLinkTornDown, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   msiIrqDisarm("linkTeardown");
+  if (!gLinkState || !gBarVa || !gWin[kWinDbi].va || !gWin[kWinGcc].va || !gWin[kWinCfg].va ||
+      !pcieAccessible(gHwL2) || !(hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp)) {
+    note("level 6: teardown skipped BAR writes (PCIe0 root complex inaccessible or link down)");
+    return;
+  }
   const uint64_t deadline = nowMs() + 1000;
   bool idle = false;
   while (!idle && nowMs() < deadline) {
@@ -7114,6 +7123,100 @@ struct VdevCounters {
   int32_t beaconRssi = 0;
 };
 VdevCounters gVdevCounters;
+
+extern "C" int piano_wifi_lqm_snapshot(struct piano_wifi_lqm_snapshot *out)
+{
+  if (!out) return EINVAL;
+  bzero(out, sizeof *out);
+  out->version = PIANO_WIFI_LQM_SNAPSHOT_VERSION;
+  if (!gProfileLock) return 0;
+  IOLockLock(gProfileLock);
+  const uint32_t user = gUserControl.read();
+  const WifiJoinRequest request = gJoinRequest;
+  const uint32_t stationGeneration = gStaProfileGeneration;
+  const bool nativeStation = request.consumed && request.generation == stationGeneration;
+  const uint32_t nativeResult = request.result(nowMs());
+  const bool live = gUserControl.allowed(user) && stationLinkLive() &&
+                    (!request.nativeOwner || (nativeStation && nativeResult == 1));
+  if (!live || !gSta.vdevUp || !gSta.authorized) {
+    IOLockUnlock(gProfileLock);
+    return 0;
+  }
+  const int32_t beacons = gL8.beacon.read();
+  const int32_t rssi = beacons ? beacons : gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
+  const VdevCounters &v = gVdevCounters;
+  // Pull real noise floor & CCA busy % from the latest channel visit or pdev stats record matching our channel.
+  int32_t noise = kNoiseFloorDbm;
+  bool noiseValid = false;
+  uint8_t cca = 0;
+  bool ccaValid = false;
+  const uint32_t freq = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
+  for (int ri = 1; ri >= 0 && !ccaValid; --ri) {
+    const ScanRound &sr = gLink.rounds[ri];
+    const uint32_t visits = sr.visits <= kChanVisitsMax ? sr.visits : kChanVisitsMax;
+    for (uint32_t vi = visits; vi-- > 0;) {
+      const ChanVisit &cv = sr.visit[vi];
+      if (freq && cv.freq != freq) continue;
+      if (!noiseValid && cv.noiseFloor <= -40 && cv.noiseFloor >= -120) {
+        noise = cv.noiseFloor;
+        noiseValid = true;
+      }
+      const uint32_t cycles = cv.cycles;
+      const uint32_t busy = cv.busy;
+      if (cycles > 0) {
+        const uint64_t pct = (uint64_t(busy) * 100u) / cycles;
+        cca = uint8_t(pct > 100u ? 100u : pct);
+        ccaValid = true;
+      }
+      break;
+    }
+    if (!ccaValid && sr.stats.seen) {
+      if (!noiseValid && sr.stats.noiseFloor <= -40 && sr.stats.noiseFloor >= -120) {
+        noise = sr.stats.noiseFloor;
+        noiseValid = true;
+      }
+      const uint32_t cycles = sr.stats.cycles;
+      const uint32_t busy = sr.stats.busyCycles;
+      if (cycles > 0) {
+        const uint64_t pct = (uint64_t(busy) * 100u) / cycles;
+        cca = uint8_t(pct > 100u ? 100u : pct);
+        ccaValid = true;
+      }
+    }
+  }
+  const int32_t rawDataSnr = int32_t(v.dataSnr);
+  const int32_t rawBeaconSnr = int32_t(v.beaconSnr);
+  int32_t snr = 0;
+  bool snrValid = false;
+  if (v.seen && rawDataSnr > 0 && rawDataSnr <= 95) {
+    snr = rawDataSnr;
+    snrValid = true;
+  } else if (v.seen && rawBeaconSnr > 0 && rawBeaconSnr <= 95) {
+    snr = rawBeaconSnr;
+    snrValid = true;
+  } else if (rssi > -128 && rssi < -1) {
+    snr = rssi > noise ? rssi - noise : 0;
+    snrValid = true;
+  }
+  const PhyMetrics metrics = phyMetrics(gSta.phy, gSta.choice.net);
+  out->valid = 1;
+  out->rssi_dbm = rssi;
+  out->snr_valid = snrValid ? 1 : 0;
+  out->snr_db = int16_t(snr);
+  out->noise_valid = noiseValid ? 1 : 0;
+  out->noise_dbm = int16_t(noise);
+  out->cca_valid = ccaValid ? 1 : 0;
+  out->cca_percent = cca;
+  out->tx_rate_mbps = (v.seen && v.txRate > 0 && v.txRate < 10000000u) ? (v.txRate / 1000u ? v.txRate / 1000u : metrics.rateMbps) : metrics.rateMbps;
+  out->rx_rate_mbps = metrics.rateMbps;
+  out->tx_frames = v.txFrames;
+  out->rx_frames = v.rxFrames;
+  out->tx_retries = v.retries;
+  out->tx_failures = v.failures;
+  out->rx_errors = v.rxErrors;
+  IOLockUnlock(gProfileLock);
+  return 0;
+}
 struct RateWindow {
   uint64_t at = 0;
   uint32_t rxBytes = 0, txBytes = 0, rxFrames = 0, txFrames = 0, txAcked = 0, txNotAcked = 0;
@@ -8608,7 +8711,17 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool s
          gBgScanRefused ? "was refused at its start" : gBgScanDone ? "ended" : stopping ? "was cut short by the stop" : "ran out of time",
          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
          publish ? "published" : "not published: the list published before stays");
-    if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
+    if (publish) {
+      publishScan(owner, gLink.scan, gArgs.bssid != 0);
+      // PR #21 (UniXNU/Ath12kWifi 24e29df): learn regulatory alpha2 passively from beacon 11D Country IE
+      // instead of running per-scan 11D offload (which added a 4.88 s stall per scan).
+      static char sLearnedCc[3];
+      if (!gCountryWanted[0] && !gArgs.country[0] && !sLearnedCc[0] &&
+          wmiLearnCountryFromScan(gLink.scan, sLearnedCc)) {
+        note("level 7: passive 11D country learned from strongest scan Country IE -> %s (11D offload disabled)",
+             sLearnedCc);
+      }
+    }
     if (gScanReqActiveSeq) {
       __atomic_store_n(&gScanReqDoneSeq, gScanReqActiveSeq, __ATOMIC_RELEASE);
       gScanReqActiveSeq = 0;
@@ -8780,6 +8893,101 @@ __attribute__((noinline)) void baTurn(uint64_t now, bool stopping)
   }
 }
 
+// Opt-in MHI M3 keepalive state and callbacks (piano-wifi-m3-sleep=1, default 0).
+// Every BAR access checks pcieAccessible(gHwL2) && kPortDebug1LinkUp so unclocked or L2-suspended
+// PCIe0 registers are never touched; any error/timeout falls back automatically to cold restart.
+MhiM3State gM3;
+bool gM3SavedIrqAttached;
+uint32_t gM3SavedSpiIntid;
+uint32_t gM3SavedMbiMask;
+
+bool m3PcieReady(void *)
+{
+  return gLinkState && gBarVa && gWin[kWinDbi].va && gWin[kWinGcc].va && gWin[kWinCfg].va &&
+         pcieAccessible(gHwL2) && (hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp);
+}
+
+uint64_t m3NowMs(void *) { return nowMs(); }
+void m3DelayMs(void *, uint32_t ms) { IOSleep(ms); }
+
+void m3SetIrqEnabled(void *, bool enabled)
+{
+  if (!enabled) {
+    gM3SavedIrqAttached = __atomic_load_n(&gMsiIrqAttached, __ATOMIC_ACQUIRE) != 0;
+    gM3SavedSpiIntid = gMsiIrqSpiRegistered ? __atomic_load_n(&gMsiIrqSpiRegIntid, __ATOMIC_ACQUIRE) : 0u;
+    gM3SavedMbiMask = __atomic_load_n(&gMbiSpiAttachedMask, __ATOMIC_ACQUIRE);
+    if (gM3SavedSpiIntid) (void)armcpu_spi_set_enabled(gM3SavedSpiIntid, false);
+    if (gM3SavedMbiMask) mbiDisableAllVectors();
+    __atomic_store_n(&gMsiIrqAttached, 0u, __ATOMIC_RELEASE);
+    return;
+  }
+  if (gM3SavedSpiIntid) (void)armcpu_spi_set_enabled(gM3SavedSpiIntid, true);
+  if (gM3SavedMbiMask) {
+    uint32_t restored = 0;
+    for (uint32_t vec = 0; vec < kMsiMbiVecCount; ++vec) {
+      const uint32_t bit = 1u << vec;
+      if (!(gM3SavedMbiMask & bit)) continue;
+      if (armcpu_spi_set_enabled(mbiIntidForVector(vec), true) == kIOReturnSuccess) restored |= bit;
+    }
+    __atomic_store_n(&gMbiSpiAttachedMask, restored, __ATOMIC_RELEASE);
+  }
+  if (gM3SavedIrqAttached) __atomic_store_n(&gMsiIrqAttached, 1u, __ATOMIC_RELEASE);
+  gM3SavedIrqAttached = false;
+  gM3SavedSpiIntid = 0u;
+  gM3SavedMbiMask = 0u;
+}
+
+// Attempts an in-place MHI M3 suspend/wake cycle inside level 7 (owning thread for all WMI/MHI/DMA).
+// Returns true if firmware was kept alive and cleanly resumed in M0; false if the caller must fall
+// back to normal teardown + cold restart (with l2-sleep=1 PME_Turn_Off when enabled).
+bool m3ParkCycle(uint32_t &sleepsSeen, uint32_t &wakesSeen)
+{
+  const uint32_t sleepNow = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
+  const MhiM3Ops ops = {nullptr, m3PcieReady, m3NowMs, m3DelayMs, m3SetIrqEnabled, nullptr, nullptr};
+  const uint64_t enterAt = nowMs();
+  if (!mhiM3Enter(gM3, gMhiIo, gBoot.bhi, ops, 500u)) {
+    note("power: MHI M3 enter failed (%s); falling back to cold restart (l2-sleep=%u)",
+         mhiM3ErrorName(gM3.error), gArgs.l2Sleep);
+    return false;
+  }
+  // mhiM3ShouldBypassL2(true, gM3) is now true: keep rails, WLAN_EN, PERST# and PCIe0 powered.
+  note("power: MHI M3 keepalive engaged for system sleep %u in %llu ms (l2-sleep bypassed; enters=%u fallbacks=%u)",
+       sleepNow, (unsigned long long)(nowMs() - enterAt), gM3.enters, gM3.fallbacks);
+  __atomic_store_n(&gParked, 1u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleepNow) {
+    __atomic_store_n(&gParkedFor, sleepNow, __ATOMIC_SEQ_CST);
+    parkAckSignal();
+  }
+  for (;;) {
+    const uint32_t epoch = gParkGate.epoch();
+    if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) || gUserControl.radioStop()) {
+      __atomic_store_n(&gParked, 0u, __ATOMIC_SEQ_CST);
+      note("power: shutdown/radio-stop arrived during MHI M3 park; falling back to full teardown");
+      return false;
+    }
+    if (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) >= __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST)) break;
+    parkWait(epoch, false, 0);
+  }
+  const uint64_t wakeAt = nowMs();
+  const bool resumed = mhiM3Leave(gM3, gMhiIo, gBoot.bhi, gMhiRegLen, ops, 500u);
+  __atomic_store_n(&gParked, 0u, __ATOMIC_SEQ_CST);
+  if (!resumed) {
+    note("power: MHI M3 resume failed (%s) after %llu ms; falling back to cold restart (l2-sleep=%u)",
+         mhiM3ErrorName(gM3.error), (unsigned long long)(nowMs() - wakeAt), gArgs.l2Sleep);
+    return false;
+  }
+  __atomic_store_n(&gStopRequested, 0u, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&gWakes, __ATOMIC_SEQ_CST) < __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST)) {
+    // Back-to-back system sleep arrived before gStopRequested cleared: let outer loop handle it cleanly.
+    __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
+  }
+  sleepsSeen = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
+  wakesSeen = __atomic_load_n(&gWakes, __ATOMIC_SEQ_CST);
+  note("power: MHI M3 fast resume to M0 succeeded in %llu ms (no firmware reload; leaves=%u fallbacks=%u)",
+       (unsigned long long)(nowMs() - wakeAt), gM3.leaves, gM3.fallbacks);
+  return true;
+}
+
 // The radio powered down between two passes (level 8's restart): WLAN_EN low and PERST# asserted, the PCIe NoC's vote and the
 // rails' owner bit given back while this driver holds them, and the link's state renewed (stopRadio's teardown looks at it:
 // nothing may reach the endpoint's registers any more).
@@ -8835,6 +9043,8 @@ __attribute__((noinline)) void ladderReset()
   if (gMsiDiagLock) IOLockUnlock(gMsiDiagLock);
   gChipDead = false;
   gM0Events = gM1Answers = 0;
+  gM3.status = kM3Awake;
+  gM3.error = kM3ErrNone;
   renew(gRouter);
   renew(gClient);
   gQrtrUnrouted = 0;
@@ -9091,6 +9301,14 @@ int level7(IOService *owner)
   for (;;) {
     const uint32_t user = gUserControl.read();
     if (gUserControl.radioStop() || __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE)) {
+      const bool sysSleep = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0 &&
+                            !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) &&
+                            !gUserControl.radioStop() &&
+                            !(gStopWhy[0] == 's' && gStopWhy[1] == 'h');
+      if (sysSleep && gArgs.m3Sleep && gArgs.level >= 8 && gArgs.sleepOff == 2 &&
+          gChipHeld && gBoot.bhi && !gChipDead) {
+        if (m3ParkCycle(sleepsSeen, wakesSeen)) continue;
+      }
       stoppedOnRequest = true;
       break;
     }

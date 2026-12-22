@@ -768,8 +768,10 @@ constexpr uint32_t kWmiScanId = 0xa000, kWmiScanRequestorId = 1;
 // firmware reads a zero there, and so does this driver (the same wire bytes).
 constexpr uint32_t kWmiScanPriorityZero = 0;
 constexpr uint32_t kWmiScanFlagPassive = 0x1, kWmiScanFlagChanStatEvent = 0x10, kWmiScanFlagFilterProbeReq = 0x20;
-constexpr uint32_t kWmiScanDwellActiveMs = 50, kWmiScanDwellPassiveMs = 150, kWmiScanMinRestMs = 50,
-                   kWmiScanMaxRestMs = 500, kWmiScanProbeDelayMs = 5, kWmiScanMaxTimeMs = 20000;
+// Fast-scan dwell tuning (UniXNU/Ath12kWifi PR #21, 24e29df): regdb is preloaded and per-scan
+// 11D offload is disabled (kWmiUse11dOffload == false), eliminating the 4.88 s all-band stall.
+constexpr uint32_t kWmiScanDwellActiveMs = 30, kWmiScanDwellPassiveMs = 105, kWmiScanMinRestMs = 25,
+                   kWmiScanMaxRestMs = 100, kWmiScanProbeDelayMs = 5, kWmiScanMaxTimeMs = 20000;
 // The per-band dwell times of the same structure's last words: none for the 2.4 GHz band (it takes the general one) and
 // 70 ms for the 6 GHz band's two, which this scan never reaches.
 constexpr uint32_t kWmiScanDwellActive2GhzMs = 0, kWmiScanDwell6GhzMs = 70;
@@ -1256,6 +1258,7 @@ constexpr uint32_t kDpReoHashAllSw1 = 0x11111111u;
 // The transmit "bank" registers (the TCL's per-bank configuration, 0xa4408c + 4 * bank): EPD (0), encapsulation (2:1: 0 raw,
 // 1 native Wi-Fi, 2 Ethernet), encryption (6:3), index lookup (9), address X search (10), address Y search (11), mesh (13:12),
 // vdev identifier check (14), radio (16:15). A station's bank: Ethernet, index lookup, address Y search, the vdev check.
+constexpr uint32_t kDpMaxBanks = 64u;
 constexpr uint32_t kDpTclBankConfig = 0x00a4408c;
 constexpr uint32_t kDpBankEncapEthernet = 2u << 1, kDpBankIndexLookup = 1u << 9, kDpBankAddrY = 1u << 11,
                    kDpBankVdevCheck = 1u << 14;

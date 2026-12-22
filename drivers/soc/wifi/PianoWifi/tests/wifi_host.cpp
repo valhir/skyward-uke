@@ -8,6 +8,7 @@
 //   - the PMIC survey over an SPMI arbiter model: the LDO page choice, and no store other than the observer read commands.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. wifi_host.cpp -o /tmp/wifi_host && /tmp/wifi_host
 #include "WifiSurvey.h"
+#include "WifiMhi.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -512,6 +513,99 @@ int main()
   testPmicGlitch();
   testPmk8550Gpios();
   testPmk8550SleepClk();
+  // MHI M3 keepalive state machine (PR #20 inspired, with unclocked-BAR guard & fallback).
+  {
+    struct FakeM3 {
+      bool pcieReady = true;
+      bool irqEnabled = true;
+      bool autoTransition = true;
+      uint32_t mhiStatus = uint32_t(kStateM0) << kMhiStateShift;
+      uint32_t ee = kEeAmss;
+      uint32_t ctrl = 0;
+      uint32_t chdbOff = 0x400;
+      uint32_t devWake = 0;
+      uint32_t barReads = 0;
+      uint32_t barWrites = 0;
+      uint64_t now = 1000;
+      uint32_t wowEnCalls = 0, wowWakeCalls = 0;
+      int wowEnRc = 0, wowWakeRc = 0;
+      static uint32_t rd(void *ctx, uint32_t reg) {
+        auto &f = *static_cast<FakeM3 *>(ctx);
+        ++f.barReads;
+        if (reg == kMhiStatus) return f.mhiStatus;
+        if (reg == kMhiCtrl) return f.ctrl;
+        if (reg == kMhiChdbOff) return f.chdbOff;
+        if (reg == 0x200u + kBhiExecEnv) return f.ee;
+        return 0;
+      }
+      static void wr(void *ctx, uint32_t reg, uint32_t val) {
+        auto &f = *static_cast<FakeM3 *>(ctx);
+        ++f.barWrites;
+        if (reg == kMhiCtrl) {
+          f.ctrl = val;
+          if (f.autoTransition) {
+            const uint32_t target = (val >> kMhiStateShift) & 0xffu;
+            f.mhiStatus = (f.mhiStatus & ~(0xffu << kMhiStateShift)) | (target << kMhiStateShift);
+          }
+        } else if (reg == f.chdbOff + 8u * kMhiDevWakeChannel) {
+          f.devWake = val;
+        }
+      }
+      static bool ready(void *ctx) { return static_cast<FakeM3 *>(ctx)->pcieReady; }
+      static uint64_t clock(void *ctx) { return static_cast<FakeM3 *>(ctx)->now; }
+      static void delay(void *ctx, uint32_t ms) { static_cast<FakeM3 *>(ctx)->now += ms; }
+      static void irq(void *ctx, bool en) { static_cast<FakeM3 *>(ctx)->irqEnabled = en; }
+      static int wowEn(void *ctx) {
+        auto &f = *static_cast<FakeM3 *>(ctx);
+        ++f.wowEnCalls;
+        return f.wowEnRc;
+      }
+      static int wowWake(void *ctx) {
+        auto &f = *static_cast<FakeM3 *>(ctx);
+        ++f.wowWakeCalls;
+        return f.wowWakeRc;
+      }
+    };
+
+    // 1. Happy path: enter M3 -> bypass L2 -> wake M0.
+    FakeM3 f;
+    MhiIo io{&f, FakeM3::rd, FakeM3::wr};
+    MhiM3Ops ops{&f, FakeM3::ready, FakeM3::clock, FakeM3::delay, FakeM3::irq, FakeM3::wowEn, FakeM3::wowWake};
+    MhiM3State st;
+    CHECK(mhiM3Enter(st, io, 0x200u, ops, 100u));
+    CHECK(st.status == kM3Suspended && st.error == kM3ErrNone && st.enters == 1 && !f.irqEnabled && f.wowEnCalls == 1);
+    CHECK(mhiM3ShouldBypassL2(true, st));
+    CHECK(!mhiM3ShouldBypassL2(false, st));
+    CHECK(mhiM3Leave(st, io, 0x200u, 0x1000u, ops, 100u));
+    CHECK(st.status == kM3Awake && st.leaves == 1 && f.irqEnabled && f.devWake == 1u && f.wowWakeCalls == 1);
+    CHECK(!mhiM3ShouldBypassL2(true, st));
+
+    // 2. Unclocked PCIe0 BAR on wake -> ZERO BAR reads/writes, fallback to cold restart.
+    CHECK(mhiM3Enter(st, io, 0x200u, ops, 100u));
+    f.pcieReady = false;
+    f.barReads = f.barWrites = 0;
+    CHECK(!mhiM3Leave(st, io, 0x200u, 0x1000u, ops, 100u));
+    CHECK(st.status == kM3Failed && st.error == kM3ErrPcieDown && f.barReads == 0 && f.barWrites == 0 && st.fallbacks == 1);
+
+    // 3. M3 timeout undoes request to M0 and re-enables IRQs.
+    FakeM3 t;
+    t.autoTransition = false;
+    MhiIo tio{&t, FakeM3::rd, FakeM3::wr};
+    MhiM3Ops tops{&t, FakeM3::ready, FakeM3::clock, FakeM3::delay, FakeM3::irq, nullptr, nullptr};
+    MhiM3State tst;
+    CHECK(!mhiM3Enter(tst, tio, 0x200u, tops, 20u));
+    CHECK(tst.status == kM3Failed && tst.error == kM3ErrM3Timeout && tst.fallbacks == 1);
+    CHECK(((t.ctrl >> kMhiStateShift) & 0xffu) == kStateM0 && t.irqEnabled);
+
+    // 4. Dead firmware (RDDM) refuses M3 enter immediately.
+    FakeM3 d;
+    d.ee = kEeRddm;
+    MhiIo dio{&d, FakeM3::rd, FakeM3::wr};
+    MhiM3Ops dops{&d, FakeM3::ready, FakeM3::clock, FakeM3::delay, FakeM3::irq, nullptr, nullptr};
+    MhiM3State dst;
+    CHECK(!mhiM3Enter(dst, dio, 0x200u, dops, 50u));
+    CHECK(dst.status == kM3Failed && dst.error == kM3ErrDead && d.barWrites == 0);
+  }
   if (failures) {
     std::printf("wifi_host: %d failures\n", failures);
     return 1;

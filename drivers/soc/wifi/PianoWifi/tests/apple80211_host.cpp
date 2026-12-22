@@ -1072,6 +1072,57 @@ int main()
     CHECK(kShengDailyDefault == 511u);
   }
 
+  // Event 39 full 184-byte (0xb8) LQM struct (Trogdor 97cf27a) + cursor-preserving list refresh (erhai 8e42b0e).
+  {
+    LinkQualityEvent lqm{};
+    LqmMetrics m{};
+    m.rssiValid = true;
+    m.rssiDbm = -58;
+    m.snrValid = true;
+    m.snrDb = 36;
+    m.noiseValid = true;
+    m.noiseDbm = -94;
+    m.ccaValid = true;
+    m.ccaPercent = 142;  // must clamp to 100
+    m.txRateMbps = 866;
+    m.rxRateMbps = 1201;
+    fillLinkQualityEvent(lqm, m);
+    CHECK(sizeof(lqm) == 0xb8u);
+    CHECK(lqm.rssiValid == 1u && lqm.rssi == -58);
+    CHECK(lqm.perCoreRssi[0] == -58 && lqm.perCoreRssi[1] == -58 && lqm.perCoreRssi[2] == -58);
+    CHECK(lqm.snrValid == 1u && lqm.snr == 36);
+    CHECK(lqm.noiseValid == 1u && lqm.noise == -94);
+    CHECK(lqm.ccaValid == 1u && lqm.cca == 100u);
+    CHECK(lqm.perCoreNoiseValid == 0u);
+    for (uint32_t i = 0; i < sizeof lqm.counters; ++i) CHECK(lqm.counters[i] == 0u);
+
+    const LinkEvent emptyLink{};
+    const BsdEventPayload p = bsdEventPayload(kEvRssiChanged, emptyLink, false, nullptr, nullptr, &lqm);
+    CHECK(p.data == &lqm && p.size == 0xb8u);
+    CHECK(kBsdEventHeaderSize + kBsdEventNameSize + p.size == 224u);
+    CHECK(224u <= kBsdEventMaxSize);
+
+    // Without pointer, event 39 carries no dangling data.
+    const BsdEventPayload empty = bsdEventPayload(kEvRssiChanged, emptyLink, false);
+    CHECK(empty.data == nullptr && empty.size == 0u);
+
+    // Background scan refresh must wait until cursor == 0 (erhai 8e42b0e).
+    State st{};
+    st.power = true;
+    st.cacheCleared = false;
+    st.cursor = 0;
+    CHECK(shouldRefreshScanList(true, st));
+    CHECK(!shouldRefreshScanList(false, st));
+    st.cursor = 2;
+    CHECK(!shouldRefreshScanList(true, st));
+    st.cursor = 0;
+    st.cacheCleared = true;
+    CHECK(!shouldRefreshScanList(true, st));
+    st.cacheCleared = false;
+    st.power = false;
+    CHECK(!shouldRefreshScanList(true, st));
+  }
+
   if (failures) {
     std::printf("apple80211_host: %d failure(s)\n", failures);
     return 1;

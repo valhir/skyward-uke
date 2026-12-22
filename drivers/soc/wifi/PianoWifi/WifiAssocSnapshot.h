@@ -46,6 +46,30 @@ struct piano_wifi_assoc_snapshot {
 // station starts and reports power off/idle in that case.
 int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out);
 
+// Separate read-only link-quality snapshot (keeps PIANO_WIFI_ASSOC_SNAPSHOT_VERSION 3u ABI intact).
+// Carries live RSSI, SNR, noise floor, CCA busy %, and real TX/RX counters/rates for Event 39 LQM.
+#define PIANO_WIFI_LQM_SNAPSHOT_VERSION 1u
+struct piano_wifi_lqm_snapshot {
+  uint32_t version;
+  uint8_t valid;         // 1 when associated and authorized
+  uint8_t snr_valid;
+  uint8_t noise_valid;
+  uint8_t cca_valid;
+  int32_t rssi_dbm;
+  int16_t snr_db;
+  int16_t noise_dbm;
+  uint8_t cca_percent;   // 0..100 when cca_valid == 1
+  uint8_t reserved[3];
+  uint32_t tx_rate_mbps;
+  uint32_t rx_rate_mbps;
+  uint32_t tx_frames;
+  uint32_t rx_frames;
+  uint32_t tx_retries;
+  uint32_t tx_failures;
+  uint32_t rx_errors;
+};
+int piano_wifi_lqm_snapshot(struct piano_wifi_lqm_snapshot *out);
+
 // 1 while the radio can scan and join (a pass reached level 7, the chip is up and the user power is ON), else 0: the front end
 // posts it to airportd as DRIVER_AVAILABLE (BSD event 55).
 int piano_wifi_assoc_radio_usable(void);

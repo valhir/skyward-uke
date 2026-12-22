@@ -75,6 +75,8 @@ class PianoWifi80211 : public IO80211Controller {
   static constexpr unsigned kScanOnDemandMaxMs = 4000;
   static constexpr unsigned kReportMs = 60000;
   static constexpr unsigned kAssociationTickMs = 250;
+  static constexpr unsigned kLqmMinIntervalMs = 1000;     // wifid ignores LQM reports < 1 s apart
+  static constexpr unsigned kLqmSteadyIntervalMs = 2000;
   static constexpr unsigned kAssociateWaitMs = 8000, kAssociateWaitStepMs = 20;   // ASSOCIATE's bounded wait for an outcome
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -119,6 +121,12 @@ class PianoWifi80211 : public IO80211Controller {
   uint32_t fOnDemandScanSeq = 0; // non-zero while waiting for piano_wifi_request_scan() completion
   uint64_t fOnDemandDeadlineMs = 0;
   bool fOnDemandScanActive = false;
+  bool fScanListPending = false; // background publication waiting for cursor == 0 (erhai 8e42b0e)
+  bool fLqmEventEnabled = true;  // piano-wifi-lqm-event=0 disables BSD event 39 (default 1)
+  uint64_t fLqmLastPostMs = 0;
+  int32_t fLqmLastRssi = 0;
+  uint8_t fLqmLastCca = 0;
+  uint64_t fLqmEvents = 0;
   unsigned long fOtherSeen[16] = {};
   unsigned fOtherCount = 0;
 
@@ -139,7 +147,9 @@ class PianoWifi80211 : public IO80211Controller {
   void attachStep();
   errno_t apple80211(bool set, pianowifi::a80211::Req &rq, const pianowifi::a80211::UserIo *io = nullptr);
   void refreshScanLocked();
-  void postEvent(uint32_t code, const pianowifi::a80211::LinkEvent &link = {});
+  void postEvent(uint32_t code, const pianowifi::a80211::LinkEvent &link = {},
+                 const pianowifi::a80211::LinkQualityEvent *lqm = nullptr);
+  void postLqmIfDue();
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
   void waitAssociationOutcome();
@@ -468,6 +478,10 @@ bool PianoWifi80211::start(IOService *provider)
   note80211("sheng mode %#x (machdep.piano_wifi_sheng changes it at run time: 0x1 medium, 0x2 SSID/BSSID events, 0x4 caps 46, "
             "0x8 kernel-buffer user-client copies, 0x10 grant, 0x20 filter media, 0x40 interface binding/user-client A/B)",
             unsigned(fState->sheng));
+  uint32_t lqmEvent = 1;
+  PE_parse_boot_argn("piano-wifi-lqm-event", &lqmEvent, sizeof lqmEvent);
+  fLqmEventEnabled = lqmEvent != 0;
+  note80211("LQM event 39 (184 B): %s (piano-wifi-lqm-event=%u)", fLqmEventEnabled ? "enabled" : "disabled", unsigned(lqmEvent != 0));
   arm(fAttachCall, kAttachTickMs);
   arm(fAssociationCall, kAssociationTickMs);
   return true;
@@ -673,10 +687,10 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   uint64_t nowNs = 0;
   absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
   IOLockLock(fLock);
-  if (scanSet) {
+  if (scanSet || (!set && type == kScanResult && shouldRefreshScanList(fScanListPending, *fState))) {
     refreshScanLocked();
-    if (type == kScanReq) scanReqInfo(rq, io, directed, scanType);
   }
+  if (scanSet && type == kScanReq) scanReqInfo(rq, io, directed, scanType);
   fState->nowNs = nowNs;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
@@ -885,11 +899,13 @@ void PianoWifi80211::refreshScanLocked()
     ++snap.count;
   }
   OSSafeReleaseNULL(property);
+  fScanListPending = false;
   ++fListRefreshes;
 }
 
 // Vendor Apple, class 6 (IEEE 802.11), subclass 1 (apple80211), the interface's name (16 bytes) and the payload.
-void PianoWifi80211::postEvent(uint32_t code, const pianowifi::a80211::LinkEvent &link)
+void PianoWifi80211::postEvent(uint32_t code, const pianowifi::a80211::LinkEvent &link,
+                               const pianowifi::a80211::LinkQualityEvent *lqm)
 {
   using namespace pianowifi::a80211;
   static_assert(KEV_MSG_HEADER_SIZE == kBsdEventHeaderSize, "kernel event header layout");
@@ -916,7 +932,8 @@ void PianoWifi80211::postEvent(uint32_t code, const pianowifi::a80211::LinkEvent
   }
   const auto payload = bsdEventPayload(code, link, code == kEvScanDone && (ucMode() & kUcEventPayloads),
                                        code == kEvPowerChanged ? &power : nullptr,
-                                       code == kEvDriverAvailable ? &availability : nullptr);
+                                       code == kEvDriverAvailable ? &availability : nullptr,
+                                       code == kEvRssiChanged ? lqm : nullptr);
   struct kev_msg m = {};
   m.vendor_code = KEV_VENDOR_APPLE;
   m.kev_class = kEventClass;
@@ -1051,7 +1068,9 @@ void PianoWifi80211::scanDoneTick(thread_call_param_t p, thread_call_param_t)
     }
     self->fOnDemandScanActive = false;
     self->fOnDemandScanSeq = 0;
-    self->refreshScanLocked();
+    // erhai 8e42b0e: preserve an active SCAN_RESULT reader's cursor until the next list boundary.
+    if (self->fState->cursor) self->fScanListPending = true;
+    else self->refreshScanLocked();
   }
   const bool power = self->fState->power;
   pending = self->fScanDonePending;
@@ -1281,12 +1300,64 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   IOLockUnlock(fSyncLock);
 }
 
+void PianoWifi80211::postLqmIfDue()
+{
+  using namespace pianowifi::a80211;
+  if (!fLqmEventEnabled || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+  struct piano_wifi_lqm_snapshot raw = {};
+  if (piano_wifi_lqm_snapshot(&raw) != 0 || raw.version != PIANO_WIFI_LQM_SNAPSHOT_VERSION || !raw.valid) return;
+  uint64_t nowNs = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+  const uint64_t nowMs = nowNs / 1000000ull;
+  IOLockLock(fLock);
+  const uint64_t elapsed = fLqmLastPostMs && nowMs >= fLqmLastPostMs ? nowMs - fLqmLastPostMs : UINT64_MAX;
+  const int32_t dRssi = raw.rssi_dbm >= fLqmLastRssi ? raw.rssi_dbm - fLqmLastRssi : fLqmLastRssi - raw.rssi_dbm;
+  const uint8_t dCca = raw.cca_percent >= fLqmLastCca ? raw.cca_percent - fLqmLastCca : fLqmLastCca - raw.cca_percent;
+  const bool due = elapsed >= kLqmSteadyIntervalMs ||
+                   (elapsed >= kLqmMinIntervalMs && (dRssi >= 3 || (raw.cca_valid && dCca >= 10)));
+  if (!due) {
+    IOLockUnlock(fLock);
+    return;
+  }
+  fLqmLastPostMs = nowMs;
+  fLqmLastRssi = raw.rssi_dbm;
+  fLqmLastCca = raw.cca_percent;
+  const bool first = fLqmEvents == 0;
+  ++fLqmEvents;
+  IOLockUnlock(fLock);
+  LqmMetrics m = {};
+  m.rssiValid = true;
+  m.rssiDbm = raw.rssi_dbm;
+  m.snrValid = raw.snr_valid != 0;
+  m.snrDb = raw.snr_db;
+  m.noiseValid = raw.noise_valid != 0;
+  m.noiseDbm = raw.noise_dbm;
+  m.ccaValid = raw.cca_valid != 0;
+  m.ccaPercent = raw.cca_percent;
+  m.txRateMbps = raw.tx_rate_mbps;
+  m.rxRateMbps = raw.rx_rate_mbps;
+  m.txFrames = raw.tx_frames;
+  m.rxFrames = raw.rx_frames;
+  m.txRetries = raw.tx_retries;
+  m.txFailures = raw.tx_failures;
+  m.rxErrors = raw.rx_errors;
+  LinkQualityEvent ev = {};
+  fillLinkQualityEvent(ev, m);
+  postEvent(kEvRssiChanged, {}, &ev);
+  if (first)
+    note80211("%s: LQM event 39 (184 B) first post: rssi=%d snr=%d(%u) noise=%d(%u) cca=%u%%(%u) tx=%uMbps rx=%uMbps",
+              fIfName, int(raw.rssi_dbm), int(raw.snr_db), unsigned(raw.snr_valid), int(raw.noise_dbm),
+              unsigned(raw.noise_valid), unsigned(raw.cca_percent), unsigned(raw.cca_valid),
+              unsigned(raw.tx_rate_mbps), unsigned(raw.rx_rate_mbps));
+}
+
 void PianoWifi80211::associationTick(thread_call_param_t p, thread_call_param_t)
 {
   auto *self = static_cast<PianoWifi80211 *>(p);
   Tick tick(self);
   if (!tick.run) return;
   self->syncAssociation(true);
+  self->postLqmIfDue();
   self->countryChanged(false);
   self->arm(self->fAssociationCall, kAssociationTickMs);
 }

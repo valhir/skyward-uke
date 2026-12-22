@@ -1894,6 +1894,26 @@ int main()
 
   testAmsduRx();
 
+  // PR #21 (UniXNU/Ath12kWifi 24e29df): bank-profile null/bounds safety + fast-scan dwell constants.
+  {
+    CHECK(kWmiUse11dOffload == false);
+    CHECK(kWmiScanDwellActiveMs == 30u && kWmiScanDwellPassiveMs == 105u);
+    CHECK(kWmiScanMinRestMs == 25u && kWmiScanMaxRestMs == 100u);
+    CHECK(dpBankValid(0u) && dpBankValid(kDpMaxBanks - 1u) && !dpBankValid(kDpMaxBanks));
+    Dp nullDp;
+    nullDp.txReady = true;
+    nullDp.bank = 0u;
+    ChipIo nullIo{};
+    dpTxSetup(nullDp, nullIo, 0u, 0u, 0u, 0u);
+    CHECK(!nullDp.txReady);
+    dpTxPutBank(nullptr, 0u);
+    nullDp.txReady = true;
+    dpTxPutBank(&nullDp, kDpMaxBanks);
+    CHECK(nullDp.txReady);
+    dpTxPutBank(&nullDp, 0u);
+    CHECK(!nullDp.txReady);
+  }
+
   std::free(window);
   if (failures) {
     std::printf("dp_host: %d failure(s)\n", failures);

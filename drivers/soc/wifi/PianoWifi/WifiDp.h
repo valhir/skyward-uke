@@ -765,12 +765,20 @@ inline bool dpCookieConversionOn(const Dp &dp)
 // The transmit side for a joined station: the bank's configuration (bank 0), the TCL metadata naming the device and its radio,
 // and the access point's search index (the peer map's hardware peer and hash, which only the second and third peer-map forms
 // carry; the first gives none, and then they are 0, as this chip's host leaves them).
+// PR #21 (UniXNU/Ath12kWifi 24e29df) bank-profile safety: reject null I/O callbacks or out-of-range
+// bank indices before programming or releasing TCL bank configuration registers.
+inline bool dpBankValid(uint32_t bank) { return bank < kDpMaxBanks; }
+
 inline void dpTxSetup(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pdevId, uint32_t searchIndex, uint32_t cacheSet)
 {
   using namespace dpdetail;
   dp.vdevId = vdevId;
   dp.pdevId = pdevId;
   dp.bank = 0;
+  if (!dpBankValid(dp.bank) || !io.write) {
+    dp.txReady = false;
+    return;
+  }
   dp.tclMetadata = kDpTclMetaVdevType | (vdevId & 0xffu) << kDpTclMetaVdevShift | (pdevId & 0x3u) << kDpTclMetaPdevShift;
   dp.searchIndex = searchIndex & 0xfffffu;
   dp.cacheSet = cacheSet & 0xfu;
@@ -783,6 +791,12 @@ inline void dpTxSetupPeer(Dp &dp, const ChipIo &io, uint32_t vdevId, uint32_t pd
 {
   const bool search = peer && peer->hasSearch;
   dpTxSetup(dp, io, vdevId, pdevId, search ? peer->hwPeerId : 0, search ? peer->astHash : 0);
+}
+
+inline void dpTxPutBank(Dp *dp, uint32_t bank)
+{
+  if (!dp || !dpBankValid(bank)) return;
+  if (dp->bank == bank) dp->txReady = false;
 }
 
 inline void dpTxStop(Dp &dp) { dp.txReady = false; }
