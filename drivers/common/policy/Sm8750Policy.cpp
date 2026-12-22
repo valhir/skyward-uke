@@ -391,7 +391,7 @@ void Sm8750Policy::applyDisplayPower(bool on)
 void Sm8750Policy::executeActions(const Actions &out)
 {
   for (unsigned i = 0u; i < out.n; ++i) {
-    const Action &x = out.a[i];
+    const sm8750policy::Action &x = out.a[i];
     if (x.kind == Kind::backlightBlank) {
       (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
       __atomic_store_n(&fBlanked, x.value ? 1u : 0u, __ATOMIC_RELEASE);
