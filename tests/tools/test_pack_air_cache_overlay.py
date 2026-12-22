@@ -20,12 +20,17 @@ sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 
-def _make_nmir3(key_byte: int, payload: bytes = b"ir3-payload") -> bytes:
+def _make_nmir3(key_byte: int, payload: bytes = b"ir3-payload", *, revision: str | None = None) -> bytes:
     header = bytearray(128)
     struct.pack_into("<I", header, 0, MOD.NMAC_MAGIC)
+    rev_bytes = revision.encode("ascii") if revision is not None else b""
+    body = rev_bytes + payload
+    if revision is not None:
+        struct.pack_into("<I", header, 16, len(body))
+        struct.pack_into("<I", header, 20, len(rev_bytes))
     key = bytes([key_byte]) * 32
     header[64:96] = key
-    return bytes(header) + payload
+    return bytes(header) + body
 
 
 class PackAirCacheOverlayTests(unittest.TestCase):
@@ -94,6 +99,87 @@ class PackAirCacheOverlayTests(unittest.TestCase):
             (cdir / "b.nmir3").write_bytes(_make_nmir3(0x44, b"two"))
             with self.assertRaises(ValueError):
                 MOD.pack_air_cache_dir(cdir, root / "dup.nmpack")
+
+    def test_keep_revision_filters_stale_dir_and_pack_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cdir = root / "cache"
+            cdir.mkdir()
+            (cdir / "v121.nmir3").write_bytes(
+                _make_nmir3(0x11, b"old121", revision="air-to-nir-v121-nospill2-tc0")
+            )
+            (cdir / "v122.nmir3").write_bytes(
+                _make_nmir3(0x22, b"old122", revision="air-to-nir-v122-ns2-ir3opt1-tc0")
+            )
+            (cdir / "v123.nmir3").write_bytes(
+                _make_nmir3(0x33, b"old123", revision="air-to-nir-v123-ns2-ir3opt1-tc0")
+            )
+            (cdir / "v124a.nmir3").write_bytes(
+                _make_nmir3(0x44, b"new124a", revision="air-to-nir-v124-z31-ns2-ir3opt1-tc0")
+            )
+            (cdir / "v124b.nmir3").write_bytes(
+                _make_nmir3(0x55, b"new124b", revision="air-to-nir-v124-z31-ns2-ir3opt1-tc1")
+            )
+            (cdir / "legacy.nmir3").write_bytes(_make_nmir3(0x66, b"norev"))
+
+            # Unfiltered pack preserves all 6 entries (backward compatibility).
+            full_pack = root / "full.nmpack"
+            n_full, _, _ = MOD.pack_air_cache_dir(cdir, full_pack)
+            self.assertEqual(n_full, 6)
+            revs = MOD.summarize_pack_revisions(full_pack)
+            self.assertEqual(revs["<unknown>"], 1)
+            self.assertEqual(revs["air-to-nir-v124-z31-ns2-ir3opt1-tc0"], 1)
+
+            # Filtered pack from dir keeps only the 2 matching -v124-z31 entries.
+            dir_clean = root / "dir-clean.nmpack"
+            n_clean, _, h_dir = MOD.pack_air_cache_dir(cdir, dir_clean, keep_revision="-v124-z31")
+            self.assertEqual(n_clean, 2)
+            self.assertEqual(MOD.verify_air_cache_pack(dir_clean), 2)
+            clean_revs = MOD.summarize_pack_revisions(dir_clean)
+            self.assertEqual(
+                clean_revs,
+                {
+                    "air-to-nir-v124-z31-ns2-ir3opt1-tc0": 1,
+                    "air-to-nir-v124-z31-ns2-ir3opt1-tc1": 1,
+                },
+            )
+
+            # Filtering the pre-packed full.nmpack produces byte-identical output.
+            pack_clean = root / "pack-clean.nmpack"
+            kept, dropped, _, h_pack, dropped_revs = MOD.filter_air_cache_pack(
+                full_pack, pack_clean, keep_revision="-v124-z31"
+            )
+            self.assertEqual((kept, dropped), (2, 4))
+            self.assertEqual(h_pack, h_dir)
+            self.assertEqual(dropped_revs["<unknown>"], 1)
+            self.assertEqual(dropped_revs["air-to-nir-v121-nospill2-tc0"], 1)
+            self.assertEqual(dropped_revs["air-to-nir-v122-ns2-ir3opt1-tc0"], 1)
+            self.assertEqual(dropped_revs["air-to-nir-v123-ns2-ir3opt1-tc0"], 1)
+
+            # Staging an overlay with keep_revision filters stale pack entries in place.
+            bundle = root / "NativeAdrenoMetalV2.bundle"
+            (bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (bundle / "Contents" / "Info.plist").write_text("<plist/>")
+            (bundle / "Contents" / "MacOS" / "NativeAdrenoMetalV2").write_bytes(b"bin")
+            _, staged_count = MOD.stage_bundle_overlay_dir(
+                bundle,
+                root / "ov-filtered",
+                stage_dir="System/Library/Extensions",
+                air_cache_pack=full_pack,
+                keep_revision="-v124-z31",
+            )
+            self.assertEqual(staged_count, 2)
+            staged_pack = (
+                root
+                / "ov-filtered/System/Library/Extensions/NativeAdrenoMetalV2.bundle/Contents/Resources/air-cache.nmpack"
+            )
+            self.assertEqual(hashlib.sha256(staged_pack.read_bytes()).hexdigest(), h_dir)
+
+            # Fail closed if no entries match keep_revision.
+            with self.assertRaises(ValueError):
+                MOD.filter_air_cache_pack(full_pack, root / "empty.nmpack", keep_revision="-v999-none")
+            with self.assertRaises(ValueError):
+                MOD.pack_air_cache_dir(cdir, root / "empty2.nmpack", keep_revision="-v999-none")
 
 
 if __name__ == "__main__":
