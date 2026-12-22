@@ -8,21 +8,52 @@
 
 namespace sm8750policy {
 
+enum class Lid : uint8_t { unknown, open, closed };
 enum class Screen : uint8_t { unknown, on, off };
 enum class Power : uint8_t { unknown, battery, external };
+enum class Close : uint8_t { none, sleep, lock };
 enum class Key : uint8_t { passThrough, sleep, wakeDisplay, blankDisplay, unblankDisplay };
 
 constexpr uint32_t kWakePowerKey = 1u;
+constexpr uint32_t kWakeLid = 1u << 1;
 constexpr uint32_t kSleepNow = 1u << 0;
+constexpr uint32_t kClamshellClosed = 1u << 4;
+constexpr uint32_t kDisableClamshell = 1u << 6;
+constexpr uint32_t kEnableClamshell = 1u << 7;
+constexpr uint32_t kClamshellOpened = 1u << 10;
+constexpr uint32_t kSetValue = 1u << 16;
+constexpr uint32_t kSetAcAdaptorConnected = 1u << 18;
 constexpr uint32_t kLongPressMs = 600u;
+
+// Verified SM8635 (muyu-live-fdt.dtb xiaomi_hall + tlmm: pinctrl@f000000, tile +0x100000):
+//   lid_hall   = GPIO 99  (0x63), GPIO_ACTIVE_LOW (0x01), SMP2P mi_hall_lid
+//   table_hall = GPIO 100 (0x64), GPIO_ACTIVE_LOW (0x01), SMP2P mi_hall_table
+constexpr uint64_t kTlmmBase = 0x0f100000ULL;
+constexpr uint64_t kTlmmPinStride = 0x1000ULL;
+constexpr uint32_t kTlmmInOutOffset = 0x04u;
+constexpr uint32_t kLidHallGpio = 99u;
+constexpr uint32_t kTableHallGpio = 100u;
+
+inline Lid decodeHallActiveLow(uint32_t inOutReg)
+{
+  return (inOutReg & 1u) == 0u ? Lid::closed : Lid::open;
+}
+
+inline bool decodeTableFoldedActiveLow(uint32_t inOutReg)
+{
+  return (inOutReg & 1u) == 0u;
+}
 
 struct Config {
   bool act = false;             // piano-policy=2 (1: log decisions only)
   bool powerKey = true;         // piano-policy-powerkey=1
-  bool blankOnNoSleep = true;   // piano-policy-blank=1: toggle backlight + touch blank when !sleepOn
+  bool blankOnNoSleep = true;   // piano-policy-blank=1: toggle backlight + touch + display blank when !sleepOn
+  bool lid = false;             // sm8750-policy-lid=1: opt-in dual Hall lid close/open policy (default 0)
 };
 
 struct Inputs {
+  Lid lid = Lid::unknown;
+  bool tableClosed = false;     // table_hall (GPIO 100) folded flat behind tablet suppresses lid sleep
   Screen screen = Screen::unknown;
   Power power = Power::unknown;
   bool sleepOn = false;
@@ -30,7 +61,7 @@ struct Inputs {
   bool blanked = false;
 };
 
-enum class Kind : uint8_t { root, userActive, backlightBlank, touchBlank };
+enum class Kind : uint8_t { root, userActive, backlightBlank, touchBlank, displayPower };
 
 struct Action {
   Kind kind;
@@ -39,7 +70,7 @@ struct Action {
 };
 
 struct Actions {
-  static constexpr unsigned kMax = 8u;
+  static constexpr unsigned kMax = 12u;
   Action a[kMax]{};
   unsigned n = 0u;
 
@@ -53,6 +84,8 @@ class Engine {
  public:
   explicit Engine(const Config &c) : c_(c) {}
   const Config &config() const { return c_; }
+  bool seenOpen() const { return seenOpen_; }
+  bool lidBlanked() const { return lidBlanked_; }
 
   Key powerKey(const Inputs &in, uint32_t heldMs, Actions &out, const char **why) const
   {
@@ -73,6 +106,7 @@ class Engine {
       if (in.blanked) {
         out.add(Kind::backlightBlank, 0u, "display wake");
         out.add(Kind::touchBlank, 0u, "display wake");
+        out.add(Kind::displayPower, 1u, "display wake");
       }
       out.add(Kind::userActive, 0u, "power key");
       *why = "display is off: wake it";
@@ -88,21 +122,114 @@ class Engine {
       if (in.blanked) {
         out.add(Kind::backlightBlank, 0u, "power key unblank");
         out.add(Kind::touchBlank, 0u, "power key unblank");
+        out.add(Kind::displayPower, 1u, "power key unblank");
         out.add(Kind::userActive, 0u, "power key unblank");
-        *why = "sleep disabled, unblanking backlight and touch";
+        *why = "sleep disabled, unblanking backlight, touch, and display";
         return Key::unblankDisplay;
       }
       out.add(Kind::backlightBlank, 1u, "power key blank");
       out.add(Kind::touchBlank, 1u, "power key blank");
-      *why = "sleep disabled, blanking backlight and touch";
+      out.add(Kind::displayPower, 0u, "power key blank");
+      *why = "sleep disabled, blanking backlight, touch, and display";
       return Key::blankDisplay;
     }
     *why = "no system sleep and blanking disabled: macOS's own power key";
     return Key::passThrough;
   }
 
+  // Dual Hall lid coordination (only active when sm8750-policy-lid=1 and act=true).
+  Close stepLid(const Inputs &in, Actions &out, const char **why)
+  {
+    out.n = 0u;
+    if (!c_.act) {
+      *why = "sm8750-policy=1: decisions only";
+      return Close::none;
+    }
+    if (!c_.lid) {
+      *why = "sm8750-policy-lid=0: lid disabled";
+      return Close::none;
+    }
+    if (in.lid == Lid::unknown) {
+      *why = "hall reading unknown";
+      return Close::none;
+    }
+    if (in.lid == Lid::open) seenOpen_ = true;
+
+    const bool effectiveClosed = (in.lid == Lid::closed) && !in.tableClosed;
+    bool allowSleep = false;
+    if (in.tableClosed) {
+      *why = "table_hall folded back: suppress lid close";
+    } else if (in.power == Power::external) {
+      *why = "external power: lock only";
+    } else if (in.power == Power::unknown) {
+      *why = "power source unknown: lock only";
+    } else if (!in.sleepOn) {
+      *why = "no system sleep: lock/blank only";
+    } else if (!(in.wakeMask & kWakeLid)) {
+      *why = "lid wake bit not armed: lock only";
+    } else if (!seenOpen_) {
+      *why = "lid not seen open since boot: lock only";
+    } else {
+      allowSleep = true;
+      *why = "on battery with lid wake armed: sleep";
+    }
+
+    if (!allowSleep && clamshell_ == 1) {
+      out.add(Kind::root, kDisableClamshell, *why);
+      clamshell_ = 0;
+    } else if (!allowSleep && clamshell_ < 0) {
+      out.add(Kind::root, kDisableClamshell, *why);
+      clamshell_ = 0;
+    }
+
+    // Report reopening before AC / clamshell re-evaluation so wake sees the open lid first.
+    if (lid_ == 1 && !effectiveClosed) {
+      out.add(Kind::root, kClamshellOpened, "lid open");
+      if (lidBlanked_) {
+        out.add(Kind::backlightBlank, 0u, "lid open unblank");
+        out.add(Kind::touchBlank, 0u, "lid open unblank");
+        out.add(Kind::displayPower, 1u, "lid open unblank");
+        lidBlanked_ = false;
+      }
+      out.add(Kind::userActive, 0u, "lid open");
+      lid_ = 0;
+    }
+
+    if (in.power != Power::unknown) {
+      const int ac = in.power == Power::external ? 1 : 0;
+      if (ac_ != ac) {
+        out.add(Kind::root, kSetAcAdaptorConnected | (ac ? kSetValue : 0u), ac ? "external power" : "on battery");
+        ac_ = ac;
+      }
+    }
+
+    if (allowSleep && clamshell_ != 1) {
+      out.add(Kind::root, kEnableClamshell, *why);
+      clamshell_ = 1;
+    }
+
+    const int closedInt = effectiveClosed ? 1 : 0;
+    if (lid_ != closedInt) {
+      out.add(Kind::root, closedInt ? kClamshellClosed : kClamshellOpened, closedInt ? *why : "lid open");
+      if (closedInt && !allowSleep && !in.sleepOn && c_.blankOnNoSleep && !in.blanked) {
+        out.add(Kind::backlightBlank, 1u, "lid close blank");
+        out.add(Kind::touchBlank, 1u, "lid close blank");
+        out.add(Kind::displayPower, 0u, "lid close blank");
+        lidBlanked_ = true;
+      }
+      lid_ = closedInt;
+    }
+
+    return allowSleep ? Close::sleep : Close::lock;
+  }
+
  private:
   Config c_;
+  bool seenOpen_ = false;
+  bool lidBlanked_ = false;
+  int ac_ = -1;
+  int clamshell_ = -1;
+  int lid_ = -1;
 };
 
 // Parse machdep.piano_sleep string ("on; state 1, ..., wake mask 0x13, ..." or "off; ...").
