@@ -1806,7 +1806,15 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
         IOLockLock(es->lock);
         int freeIdx=-1;
         for(unsigned i=0;i<EncSession::kMaxJobs;++i)if(!es->jobs[i].active){freeIdx=int(i);break;}
-        if(freeIdx<0||!es->started||es->stopping||es->firstError||es->finishWanted){IOLockUnlock(es->lock);status(c,h,kBadState);break;}
+        if(freeIdx<0||!es->started||es->stopping||es->firstError||es->finishWanted){
+          const bool st=es->started,stp=es->stopping,fin=es->finishWanted;
+          const int fe=es->firstError;
+          IOLockUnlock(es->lock);
+          IOLog("PianoVideoVT VEnc: efrm rejected -12903 (freeIdx=%d started=%u stopping=%u firstError=%d finishWanted=%u)\n",
+                freeIdx,unsigned(st),unsigned(stp),fe,unsigned(fin));
+          status(c,h,kBadState);
+          break;
+        }
         EncJob &jb=es->jobs[freeIdx];
         jb=EncJob{};jb.token=uint64_t(frm);jb.serial=++es->jobSerial;jb.surfaceId=ids[0];jb.active=true;
         jb.ptsVal=frm;jb.ptsScale=90000;jb.durVal=3000;jb.durScale=90000;

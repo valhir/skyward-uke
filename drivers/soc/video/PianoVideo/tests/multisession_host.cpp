@@ -7,6 +7,7 @@
 #include <vector>
 #include "VideoSession.h"
 #include "VideoArena.h"
+#include "VideoMixedArena.h"
 #include "VideoGeometry.h"
 #include "VideoStreamState.h"
 #include "VideoSmmu.h"
@@ -647,6 +648,141 @@ void testQuarantineRecovery()
   CHECK(sched.acquireEncoder(&e0) == 0);
 }
 
+void testArenaOverflowBoundaries()
+{
+  // 1. pad8pro 874365c 1 GiB IOVA arena concurrent-4K overflow boundary:
+  //    two 550 MiB 4K Main10 slices (1100 MiB > 1024 MiB) must fail closed even
+  //    when is4K/pixel/wired gates are relaxed to isolate the arena pool allocator.
+  {
+    stream::SessionScheduler sched;
+    sched.arenaPoolBytes = 1024u * 1024u * 1024u;
+    sched.maxPixels = 64000000ull;
+    sched.maxWiredBytes = 2048u * 1024u * 1024u;
+    stream::SessionBudgetReq r;
+    r.width = 3840u;
+    r.height = 2160u;
+    r.codedW = 3840u;
+    r.codedH = 2160u;
+    r.wiredBytes = 550u * 1024u * 1024u;
+    r.arenaBytes = 550u * 1024u * 1024u;
+    r.directOutput = false;
+    r.is4K = false;
+    uint32_t s0 = 0, s1 = 0;
+    CHECK(sched.admit(r, 1000000ull, &s0) == stream::AdmitError::Ok && sched.start(s0));
+    CHECK(sched.admit(r, 1000000ull, &s1) == stream::AdmitError::OverBudget);
+
+    // Exact 512 + 512 MiB fits the 1 GiB pool; 512 + 514 MiB overflows and fails closed.
+    sched = stream::SessionScheduler{};
+    sched.arenaPoolBytes = 1024u * 1024u * 1024u;
+    sched.maxPixels = 64000000ull;
+    sched.maxWiredBytes = 2048u * 1024u * 1024u;
+    r.arenaBytes = 512u * 1024u * 1024u;
+    r.wiredBytes = 512u * 1024u * 1024u;
+    CHECK(sched.admit(r, 1000000ull, &s0) == stream::AdmitError::Ok && sched.start(s0));
+    r.arenaBytes = 514u * 1024u * 1024u;
+    CHECK(sched.admit(r, 1000000ull, &s1) == stream::AdmitError::OverBudget);
+    r.arenaBytes = 512u * 1024u * 1024u;
+    CHECK(sched.admit(r, 1000000ull, &s1) == stream::AdmitError::Ok && sched.start(s1));
+    CHECK(sched.slots[0].arenaBase + sched.slots[0].arenaBytes == sched.slots[1].arenaBase);
+    uint32_t s2 = 0;
+    r.arenaBytes = 2u * 1024u * 1024u;
+    CHECK(sched.admit(r, 1000000ull, &s2) == stream::AdmitError::OverBudget);
+  }
+
+  // 2. Default muyu scheduler rejects dual 4K even if caller clears is4K (pixel + wired caps hold).
+  {
+    stream::SessionScheduler sched;
+    auto req4k = makeReq(session::Codec::Hevc, 3840u, 2160u, 10u, 12u);
+    req4k.is4K = false;
+    uint32_t s0 = 0, s1 = 0;
+    CHECK(sched.admit(req4k, 1000000ull, &s0) == stream::AdmitError::Ok && sched.start(s0));
+    CHECK(sched.admit(req4k, 1000000ull, &s1) == stream::AdmitError::OverBudget);
+  }
+
+  // 3. zcSlotStride uint32_t multiplication wrap and inverted ZC window fail closed.
+  {
+    stream::SessionScheduler sched;
+    auto req = makeReq(session::Codec::Avc, 1920u, 1080u, 8u, 8u);
+    req.zcSlotStride = 0x10000001u; // 16 * 0x10000001u wraps uint32_t to 16 bytes
+    uint32_t s0 = 0;
+    CHECK(sched.admit(req, 1000000ull, &s0) == stream::AdmitError::OverBudget);
+
+    req.zcSlotStride = vsmmu::kZcSlotStride1080p;
+    sched.zcLowBase = 0x7f800000u;
+    sched.zcLowEnd = 0x28000000u;
+    CHECK(sched.admit(req, 1000000ull, &s0) == stream::AdmitError::OverBudget);
+  }
+
+  // 4. MixedArenaState::init rejects UINT32_MAX-wrapping tier sizes.
+  {
+    geometry::Plan badPlan;
+    badPlan.valid = true;
+    badPlan.budgetBytes = geometry::kMuyuSessionHardCapBytes;
+    badPlan.fixedBytes = 0xfffff800u;
+    arena::MixedArenaState ma;
+    CHECK(!ma.init(badPlan, session::kArenaBase));
+  }
+
+  // 5. buildArena rejects oversized (> kMaxArenaBytes), unaligned, and non-kArenaBase layouts.
+  {
+    std::vector<uint64_t> words(8u * 512u, 0);
+    vsmmu::Tables t{words.data(), 0x8e0000000ull, 8u, nullptr};
+    session::Layout bad;
+    CHECK(bad.init());
+    const uint32_t savedBase = bad.baseIova;
+    bad.baseIova = session::kArenaBase + 0x200000u;
+    CHECK(!session::buildArena(t, bad, nullptr));
+    bad.baseIova = savedBase;
+    bad.arenaBytes = session::kMaxArenaBytes + 2u * 1024u * 1024u;
+    bad.arenaPages = bad.arenaBytes / kVideoIommuGranule;
+    CHECK(!session::buildArena(t, bad, nullptr));
+    bad.arenaBytes = session::kArenaBytes + 4096u;
+    bad.arenaPages = bad.arenaBytes / kVideoIommuGranule;
+    CHECK(!session::buildArena(t, bad, nullptr));
+  }
+
+  // 6. mapArenaSlice is atomic: mid-slice DRAM hole or exhausted table pages leaves zero partial mappings.
+  {
+    const unsigned tablePages = 64u;
+    std::vector<uint64_t> words(tablePages * 512u, 0);
+    std::vector<uint64_t> uc(vsmmu::kUcPages);
+    std::vector<uint64_t> tablePas(tablePages);
+    for (unsigned i = 0; i < vsmmu::kUcPages; ++i) uc[i] = 0x8d0000000ull + uint64_t(i) * 4096ull;
+    for (unsigned i = 0; i < tablePages; ++i) tablePas[i] = 0x8e0000000ull + uint64_t(i) * 4096ull;
+    vsmmu::Tables t{words.data(), tablePas[0], tablePages, tablePas.data()};
+    CHECK(vsmmu::build(t, uc.data(), unsigned(uc.size()), 0x8e8000000ull));
+
+    session::Layout l;
+    CHECK(l.init() && l.setBase(session::kArenaBase, session::kArenaBytes));
+    std::vector<uint64_t> pages(session::kArenaPages);
+    for (unsigned i = 0; i < session::kArenaPages; ++i) pages[i] = 0x900000000ull + uint64_t(i) * 4096ull;
+
+    // Put a non-granted hole at the last mapped page; mapArenaSlice must fail without mapping page 0.
+    unsigned lastMapped = 0;
+    for (unsigned i = 0; i < l.arenaPages; ++i)
+      if (l.mapped(i)) lastMapped = i;
+    CHECK(lastMapped > 0);
+    const uint64_t savedPa = pages[lastMapped];
+    pages[lastMapped] = kMuyuHole2Start;
+    unsigned nextPage = vsmmu::kTablePages;
+    CHECK(!session::mapArenaSlice(t, nextPage, l, pages.data()));
+    CHECK(nextPage == vsmmu::kTablePages);
+    CHECK(vsmmu::walk(t, l.buf[0].iova()) == 0ull);
+    pages[lastMapped] = savedPa;
+
+    // Exhausted table budget (only 2 pages left for a 64 MiB layout needing 32 L3 pages): fails atomically.
+    unsigned tightNext = tablePages - 2u;
+    CHECK(!session::mapArenaSlice(t, tightNext, l, pages.data()));
+    CHECK(tightNext == tablePages - 2u);
+    CHECK(vsmmu::walk(t, l.buf[0].iova()) == 0ull);
+
+    // Caller passing nextPage > t.pageCount fails cleanly without underflow.
+    unsigned badNext = tablePages + 5u;
+    CHECK(!session::mapArenaSlice(t, badNext, l, pages.data()));
+    CHECK(badNext == tablePages + 5u);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -658,6 +794,7 @@ int main()
   testVtSurfaceLruLifecycle();
   testNoshowRecyclingVp9AndAv1();
   testQuarantineRecovery();
+  testArenaOverflowBoundaries();
   if (gFailures) {
     std::printf("PianoVideo multi-session host tests: %d failed\n", gFailures);
     return 1;

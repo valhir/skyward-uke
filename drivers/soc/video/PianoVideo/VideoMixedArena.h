@@ -37,6 +37,7 @@ struct MixedArenaState {
     uint32_t cursor = baseIova;
     const uint64_t arenaLimit = uint64_t(session::kArenaBase) + uint64_t(session::kMaxArenaBytes);
     for (unsigned t = 0; t < kTierCount; ++t) {
+      if (sizes[t] > UINT32_MAX - kVideoIommuGranuleMask) return false;
       const uint32_t aligned = session::alignUp(sizes[t], kVideoIommuGranule);
       if (uint64_t(cursor) + aligned > arenaLimit) return false;
       tiers[t].iovaBase = cursor;

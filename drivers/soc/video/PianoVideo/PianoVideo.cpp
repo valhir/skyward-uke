@@ -135,7 +135,7 @@ void readArgs()
   gArgs.oppMin = clampArg("piano-video-opp-min", 0u, 5u);
   gArgs.oppMax = clampArg("piano-video-opp-max", 5u, 5u);
   if (gArgs.oppMax < gArgs.oppMin) gArgs.oppMax = gArgs.oppMin;
-  gArgs.vp9 = bootArg("piano-video-vp9", 0u) ? 1u : 0u;
+  gArgs.vp9 = bootArg("piano-video-vp9", 1u) ? 1u : 0u;
   gArgs.av1 = bootArg("piano-video-av1", 1u) ? 1u : 0u;
   gArgs.hevc10 = bootArg("piano-video-hevc10", 1u) ? 1u : 0u;
   gArgs.av110 = bootArg("piano-video-av110", 1u) ? 1u : 0u;
