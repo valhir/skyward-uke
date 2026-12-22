@@ -2181,6 +2181,67 @@ static void testFilterDeadzoneAndTuning()
     delete core;
 }
 
+static void testActiveMoveDivider()
+{
+    std::printf("[8] ActiveMoveDivider coalescing & 0-latency edge checks\n");
+    ActiveMoveDivider d;
+
+    // div=1 delivers every frame unchanged.
+    CHECK(d.shouldDeliver(1u, 1u, 1u, 0x1u));  // DOWN
+    for (int i = 0; i < 6; ++i) {
+        CHECK(d.shouldDeliver(1u, 1u, 0u, 0x1u));  // MOVE
+    }
+    CHECK(d.shouldDeliver(1u, 1u, 1u, 0x0u));  // UP
+    CHECK(d.coalesced == 0u);
+
+    // div=2: DOWN immediate, steady MOVE every 2nd frame, mask change/UP immediate.
+    d = ActiveMoveDivider{};
+    CHECK(d.shouldDeliver(2u, 1u, 1u, 0x1u));      // DOWN -> immediate
+    CHECK(!d.shouldDeliver(2u, 1u, 0u, 0x1u));     // MOVE 1 -> coalesce
+    CHECK(d.shouldDeliver(2u, 1u, 0u, 0x1u));      // MOVE 2 -> deliver
+    CHECK(!d.shouldDeliver(2u, 1u, 0u, 0x1u));     // MOVE 3 -> coalesce
+    CHECK(d.shouldDeliver(2u, 1u, 0u, 0x3u));      // mask change (2nd finger) -> immediate
+    CHECK(!d.shouldDeliver(2u, 1u, 0u, 0x3u));     // MOVE 4 -> coalesce
+    CHECK(d.shouldDeliver(2u, 1u, 0u, 0x3u));      // MOVE 5 -> deliver
+    CHECK(!d.shouldDeliver(2u, 1u, 0u, 0x3u));     // MOVE 6 -> coalesce
+    CHECK(d.shouldDeliver(2u, 1u, 1u, 0x1u));      // UP of 2nd finger -> immediate
+    CHECK(d.shouldDeliver(2u, 1u, 1u, 0x0u));      // UP of 1st finger -> immediate
+    CHECK(d.coalesced == 4u);
+
+    // div=3: exact 1/3 delivery rate on steady moves.
+    d = ActiveMoveDivider{};
+    CHECK(d.shouldDeliver(3u, 1u, 1u, 0x1u));      // DOWN
+    unsigned sent = 0;
+    for (int i = 0; i < 9; ++i) {
+        if (d.shouldDeliver(3u, 1u, 0u, 0x1u)) {
+            ++sent;
+        }
+    }
+    CHECK(sent == 3u);
+    CHECK(d.coalesced == 6u);
+    CHECK(!d.shouldDeliver(3u, 0u, 0u, 0x1u));     // empty report never delivered
+    CHECK(d.shouldDeliver(3u, 1u, 1u, 0x0u));      // UP always immediate
+    CHECK(d.phase == 0u && d.lastMask == 0u);
+
+    // div=4, dynamic div raise/lower mid-gesture, noteCount>0 with unchanged mask, and reset().
+    d = ActiveMoveDivider{};
+    CHECK(d.shouldDeliver(4u, 1u, 1u, 0x1u));      // DOWN
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // phase=1
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // phase=2
+    CHECK(d.shouldDeliver(2u, 1u, 0u, 0x1u));      // lower div 4->2: phase=3 >= 2 -> immediate
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // raise div 2->4: phase=1
+    CHECK(d.shouldDeliver(4u, 1u, 1u, 0x1u));      // noteCount>0 (e.g. Full) with same mask -> immediate
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // phase=1
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // phase=2
+    CHECK(!d.shouldDeliver(4u, 1u, 0u, 0x1u));     // phase=3
+    CHECK(d.shouldDeliver(4u, 1u, 0u, 0x1u));      // phase=4 -> deliver
+    d.phase = 2u;
+    d.reset();
+    CHECK(d.phase == 0u && d.lastMask == 0u && d.coalesced == 6u);
+    CHECK(d.shouldDeliver(4u, 1u, 0u, 0x1u));      // post-reset mask change -> immediate
+    CHECK(d.coalesced == 6u);
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -2191,6 +2252,7 @@ int main(int argc, char **argv)
     testClockOffOnSymmetry();
     testSingleDmaIrqPathAndFastCmd();
     testFilterDeadzoneAndTuning();
+    testActiveMoveDivider();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);

@@ -292,6 +292,47 @@ struct IrqPumpPolicy {
     }
 };
 
+// Active-move report rate divider: coalesces steady-state MOVE-only reports
+// (noteCount == 0, unchanged contact mask) to 1/div while ALWAYS delivering
+// DOWN, UP, Cancel, Palm, Full, or any contact-mask transition with 0 latency.
+struct ActiveMoveDivider {
+    static constexpr uint32_t kMaxDiv = 4u;
+    uint32_t phase = 0;
+    uint32_t lastMask = 0;
+    volatile uint64_t coalesced = 0;
+
+    void reset()
+    {
+        phase = 0;
+        lastMask = 0;
+    }
+
+    bool shouldDeliver(uint32_t div, unsigned reportCount, unsigned noteCount, uint32_t activeMask)
+    {
+        if (reportCount == 0u) {
+            return false;
+        }
+        if (activeMask == 0u) {
+            phase = 0;
+            lastMask = 0;
+            return true;
+        }
+        const bool stateChange = (noteCount > 0u) || (activeMask != lastMask);
+        lastMask = activeMask;
+        if (stateChange || div <= 1u) {
+            phase = 0;
+            return true;
+        }
+        ++phase;
+        if (phase >= div) {
+            phase = 0;
+            return true;
+        }
+        __atomic_fetch_add(&coalesced, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+};
+
 }  // namespace muyutouch
 
 #endif

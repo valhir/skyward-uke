@@ -359,6 +359,7 @@ bool hasActiveCoreSlot(const struct nvt_touch_core *c)
 volatile uint32_t gSpiIrqEnabled = 1u;     // default 1 with StormGuard + timeout fallback to poll
 volatile uint32_t gDozeRearmEnabled = 0u;  // default 0 (opt-in for live A/B)
 volatile uint32_t gIdleDiv = 1u;           // default 1 (valid 1..8)
+volatile uint32_t gActiveDiv = 1u;         // default 1 (valid 1..4; coalesces steady-state MOVE only)
 #endif
 
 }  // namespace
@@ -459,6 +460,7 @@ private:
     static int spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req);
     static int dozeRearmSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
     static int idleDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
+    static int activeDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req);
     static int statsSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req);
     void registerSysctls();
     void unregisterSysctls();
@@ -538,6 +540,7 @@ private:
     uint64_t gpuPerfLastNs = 0;
     uint64_t gpuPerfLookupNs = 0;
     NativeRouter nativeRouter{};
+    ActiveMoveDivider activeMoveDiv{};
     uint32_t rotMode = 0;
     uint32_t quit = 0;
     uint32_t running = 0;
@@ -569,6 +572,7 @@ private:
     struct sysctl_oid oidSpiIrq{};
     struct sysctl_oid oidDozeRearm{};
     struct sysctl_oid oidIdleDiv{};
+    struct sysctl_oid oidActiveDiv{};
     struct sysctl_oid oidStats{};
     bool sysctlsRegistered = false;
 #endif
@@ -700,7 +704,8 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
     snprintf(buf, size,
              "spi_irq_on=%u spi_irqs=%llu spi_timeouts=%llu spi_fallbacks=%u "
              "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u direct_reads=%u page_writes=%u mode=%s "
-             "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u",
+             "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u "
+             "active_div=%u active_coalesced=%llu",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -718,7 +723,9 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              __atomic_load_n(&statSmoothedMax, __ATOMIC_RELAXED),
              static_cast<unsigned long long>(__atomic_load_n(&statMerges, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&statHoldsBridged, __ATOMIC_RELAXED)),
-             __atomic_load_n(&statBadHdr, __ATOMIC_RELAXED));
+             __atomic_load_n(&statBadHdr, __ATOMIC_RELAXED),
+             __atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE),
+             static_cast<unsigned long long>(__atomic_load_n(&activeMoveDiv.coalesced, __ATOMIC_RELAXED)));
 }
 
 int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
@@ -778,13 +785,30 @@ int MuyuTouchHID::idleDivSysctl(struct sysctl_oid *oid, void *, int, struct sysc
     return 0;
 }
 
+int MuyuTouchHID::activeDivSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr && !kauth_cred_issuser(kauth_cred_get())) {
+        return EPERM;
+    }
+    int value = static_cast<int>(__atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE));
+    const int err = sysctl_handle_int(oid, &value, 0, req);
+    if (err || !req->newptr) {
+        return err;
+    }
+    if (value < 1 || value > static_cast<int>(ActiveMoveDivider::kMaxDiv)) {
+        return EINVAL;
+    }
+    __atomic_store_n(&gActiveDiv, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
+    return 0;
+}
+
 int MuyuTouchHID::statsSysctl(struct sysctl_oid *, void *arg1, int, struct sysctl_req *req)
 {
     const auto *self = static_cast<const MuyuTouchHID *>(arg1);
     if (!self) {
         return ENODEV;
     }
-    char buf[512];
+    char buf[768];
     self->formatStats(buf, sizeof(buf));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
@@ -828,6 +852,17 @@ void MuyuTouchHID::registerSysctls()
     oidIdleDiv.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&oidIdleDiv);
 
+    bzero(&oidActiveDiv, sizeof(oidActiveDiv));
+    oidActiveDiv.oid_parent = &sysctl__machdep_children;
+    oidActiveDiv.oid_number = OID_AUTO;
+    oidActiveDiv.oid_kind = static_cast<int>(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oidActiveDiv.oid_name = "muyu_touch_active_div";
+    oidActiveDiv.oid_handler = activeDivSysctl;
+    oidActiveDiv.oid_fmt = "I";
+    oidActiveDiv.oid_descr = "MuyuTouch steady-state MOVE report divider (1..4; DOWN/UP always immediate)";
+    oidActiveDiv.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oidActiveDiv);
+
     bzero(&oidStats, sizeof(oidStats));
     oidStats.oid_parent = &sysctl__machdep_children;
     oidStats.oid_number = OID_AUTO;
@@ -849,6 +884,7 @@ void MuyuTouchHID::unregisterSysctls()
         return;
     }
     sysctl_unregister_oid(&oidStats);
+    sysctl_unregister_oid(&oidActiveDiv);
     sysctl_unregister_oid(&oidIdleDiv);
     sysctl_unregister_oid(&oidDozeRearm);
     sysctl_unregister_oid(&oidSpiIrq);
@@ -1164,6 +1200,7 @@ void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
 
 void MuyuTouchHID::cancelActiveTouches()
 {
+    activeMoveDiv.reset();
     if (nativeIdle(nativeRouter)) {
         return;
     }
@@ -1798,7 +1835,20 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
     if (no.count) {
-        deliverNative(no, scanAbs);
+        uint32_t activeMask = 0u;
+        for (unsigned s = 0; s < kScreenSlots; ++s) {
+            if (nativeRouter.slot[s].state == NativeSlotState::Touching) {
+                activeMask |= (1u << s);
+            }
+        }
+#ifdef KERNEL
+        const uint32_t activeDiv = __atomic_load_n(&gActiveDiv, __ATOMIC_ACQUIRE);
+#else
+        const uint32_t activeDiv = 1u;
+#endif
+        if (activeMoveDiv.shouldDeliver(activeDiv, no.count, no.noteCount, activeMask)) {
+            deliverNative(no, scanAbs);
+        }
     }
     if (firstFinger >= 0 && st.loggedTouches < 5) {
         ++st.loggedTouches;
@@ -2169,6 +2219,15 @@ void MuyuTouchHID::worker()
             div = kMaxIdleDiv;
         }
         __atomic_store_n(&gIdleDiv, div, __ATOMIC_RELEASE);
+    }
+    {
+        uint32_t div = bootArgU32("muyu-touch-active-div", 1);
+        if (div < 1u) {
+            div = 1u;
+        } else if (div > ActiveMoveDivider::kMaxDiv) {
+            div = ActiveMoveDivider::kMaxDiv;
+        }
+        __atomic_store_n(&gActiveDiv, div, __ATOMIC_RELEASE);
     }
 #endif
 
