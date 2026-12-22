@@ -558,6 +558,9 @@ enum : uint32_t {
 };
 constexpr uint32_t kShengAll = kShengMedium | kShengEvents | kShengCaps46 | kShengUcKernel | kShengGrant | kShengMediaFilter |
                                 kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
+// Validated SM8635/WCN7850 daily profile default (winZ28-16k-daily.plist: piano-wifi-sheng=511).
+constexpr uint32_t kShengDailyDefault = kShengAll & ~kShengInterfaceName;
+static_assert(kShengDailyDefault == 511u, "kShengDailyDefault must match winZ28 piano-wifi-sheng=511");
 
 // piano-wifi-ifnet2-old=1 selects the pre-D.1 synchronous/preassigned path for one A/B boot.
 // The default (0, including an omitted argument) is D.1's asynchronous registration path.

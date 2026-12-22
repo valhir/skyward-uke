@@ -584,7 +584,7 @@ bool PianoWifiEthernet::start(IOService *provider)
   // answers that ioctl from this dictionary, ShengEthernet.cpp:271-277). piano-wifi-sheng bit 0x1 selects the 802.11 one from
   // the start; both stay published either way, so the run-time switch (machdep.piano_wifi_sheng, PianoWifi80211::applyMedium)
   // only re-selects, never re-publishes.
-  uint32_t apple80211On = 0, sheng = 0;
+  uint32_t apple80211On = 1, sheng = pianowifi::a80211::kShengDailyDefault;
   PE_parse_boot_argn("piano-wifi-apple80211", &apple80211On, sizeof apple80211On);
   PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng);
   OSDictionary *media = OSDictionary::withCapacity(2);

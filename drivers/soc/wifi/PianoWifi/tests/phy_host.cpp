@@ -207,6 +207,38 @@ int main()
     const uint8_t *ch2 = wmiFind(buf + kWmiCmdHeaderBytes, m2 - kWmiCmdHeaderBytes, kWmiTagChannel, &size);
     CHECK(ch2 && (wmiGet(ch2, 3) & kWmiChanInfoHt40Plus) && wmiGet(ch2, 1) == 5190);
   }
+  // ---- lenzhang/xiaomipad8pro 177e68a: HE retains VHT lane's 80 MHz when own.phy[0] omits BW80
+  // but the peer still advertises HE 80 MHz; peer lacking BW80 must NOT select HE 80 MHz.
+  {
+    ScanEntry ap = vhtAp();
+    ap.htPrimary = 36;
+    ap.he.seen = true;
+    ap.he.phy[0] = kHePhyCap0Bw80;   // peer advertises HE 80 MHz
+    ap.he.rx[0] = 0xfffau;
+    ap.he.tx[0] = 0xfffau;
+    ap.heOp.seen = true;
+    ap.heOp.basic = 0xfffcu;
+    HeRadio r5;
+    r5.caps.seen = true;
+    r5.caps.phy[0] = 0;   // firmware service-ready-ext omits kHePhyCap0Bw80
+    r5.caps.rx[0] = 0xfffau;
+    r5.caps.tx[0] = 0xfffau;
+    r5.halRange = {5150, 5850};
+    const PhyChoice he80 = phyChoose(ap, kPhyHe, 2, true, 5180, &r5, true, nullptr, true);
+    CHECK(he80.kind == kPhyHe && he80.bw80 && he80.phyMode == kWmiModeHe80 && he80.centerFreq == 5210);
+    // Negative case: peer lacks kHePhyCap0Bw80 -> must NOT select HE 80 MHz.
+    ap.he.phy[0] = 0;
+    const PhyChoice noPeer80 = phyChoose(ap, kPhyHe, 2, true, 5180, &r5, true, nullptr, true);
+    CHECK(noPeer80.phyMode != kWmiModeHe80 && !noPeer80.bw80);
+  }
+  // ---- UniXNU/Ath12kWifi a42666a: clamp vendor 4096-QAM HE MCS 12/13 to MCS 11 instead of returning 0
+  {
+    const uint32_t mcs11 = phydetail::ofdmRateMbps(980u, 11u, 2u, 136u);
+    CHECK(mcs11 == 1201u);
+    CHECK(phydetail::ofdmRateMbps(980u, 12u, 2u, 136u) == mcs11);
+    CHECK(phydetail::ofdmRateMbps(980u, 13u, 2u, 136u) == mcs11);
+    CHECK(phydetail::ofdmRateMbps(980u, 14u, 2u, 136u) == 0u);
+  }
   std::printf(failures ? "phy_host: %d check(s) failed\n" : "phy_host: all passed\n", failures);
   return failures ? 1 : 0;
 }

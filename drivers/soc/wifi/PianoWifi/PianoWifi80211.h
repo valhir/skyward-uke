@@ -360,11 +360,11 @@ void unregisterAcceptSysctl()
 }
 }  // namespace
 
-// Only with piano-wifi-apple80211=1; otherwise PianoWifiEthernet (the same match category, a lower score) starts instead.
+// Enabled by default (piano-wifi-apple80211=1); explicit =0 falls back to PianoEthernet-only mode.
 IOService *PianoWifi80211::probe(IOService *provider, SInt32 *score)
 {
-  uint32_t on = 0;
-  if (!PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) || !on) return nullptr;
+  uint32_t on = 1;
+  if (PE_parse_boot_argn("piano-wifi-apple80211", &on, sizeof on) && !on) return nullptr;
   return IO80211Controller::probe(provider, score);
 }
 
@@ -425,8 +425,9 @@ bool PianoWifi80211::start(IOService *provider)
   // The UniXNU-sheng binding bits (docs/drivers/wifi-menu.md section 9): what their hardware-verified macOS-27.3 en0 binding
   // does that ours does not, each its own A/B on this one front end. The medium bit was already applied where the dictionary
   // is published (PianoWifiEthernet::start read the same argument); the grant is installed during interface configuration.
-  uint32_t sheng = 0;
+  uint32_t sheng = pianowifi::a80211::kShengDailyDefault;
   if (PE_parse_boot_argn("piano-wifi-sheng", &sheng, sizeof sheng)) fState->sheng = sheng & pianowifi::a80211::kShengAll;
+  else fState->sheng = pianowifi::a80211::kShengDailyDefault;
   // The production form of ADOPTION.md P0, confirmed on the tablet (wm3b, 2026-11-14: with the override airportd created its
   // CWFApple80211 and its SystemConfiguration objects for en2; without it, "Did NOT find matching WiFi interface"): the override
   // on the controller by default, set in configureInterface before the interface registers. piano-wifi-apple80211-uc=0 is the
