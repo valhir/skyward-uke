@@ -921,6 +921,18 @@ TryBundle:
             kDevProxyOn, sizeof(kDevProxyOn));
     }
 
+    // Publish /chosen/piano-extra-ram (verified 12 GB muyu 2 MiB outside-window pools).
+    {
+        mm_u32 xramCount = 0;
+        if (muyu_mem_emit_extra_ram(tree, &tree_bytes, tree_cap,
+                                    main_base, main_span,
+                                    NULL, 0, &xramCount)) {
+            checkpoint(box, "DarwinBoot piano-extra-ram emitted\n");
+        } else {
+            checkpoint(box, "DarwinBoot piano-extra-ram emit skipped\n");
+        }
+    }
+
     // Publish /chosen/muyucore-applied and emit concise DBGC summary.
     {
         mc_size appLen = muyu_core_format_applied(

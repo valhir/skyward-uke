@@ -1304,3 +1304,101 @@ int muyu_mem_rescan_adt(
     mm_size offset = 0U;
     return mh_rescan_node(tree, tree_bytes, &offset, 0U, 3U, scan_out) && offset == tree_bytes;
 }
+
+static int mh_ranges_overlap(mm_u64 a, mm_u64 a_size, mm_u64 b, mm_u64 b_size)
+{
+    if (a_size == 0ULL || b_size == 0ULL) {
+        return 0;
+    }
+    if (a_size > (~(mm_u64)0) - a || b_size > (~(mm_u64)0) - b) {
+        return 1;
+    }
+    return a < b + b_size && b < a + a_size;
+}
+
+int muyu_mem_emit_extra_ram(
+    mm_u8 *tree,
+    mm_size *tlen,
+    mm_size cap,
+    mm_u64 xnu_base,
+    mm_u64 xnu_size,
+    const struct mm_range *board_reserved,
+    mm_u32 board_reserved_count,
+    mm_u32 *emitted_out)
+{
+    // Verified 12 GB muyu 2 MiB-aligned pools matching drivers/soc/gpu/include/PianoExtraRam.h kAllowed[].
+    // Region0: 13 runs = 716 MiB (358 slabs); Region1: 3 runs = 914 MiB (457 slabs); total = 1,630 MiB.
+    struct extra_ram_entry {
+        mm_u64 base;
+        mm_u64 size;
+        mm_u32 bank;
+        mm_u32 use;
+    };
+    static const struct extra_ram_entry kMuyuExtraRam[] = {
+        { 0x081800000ULL, 0x00200000ULL, 0U, 0U }, // r0-low-a (2 MiB, any)
+        { 0x082000000ULL, 0x00400000ULL, 0U, 0U }, // r0-low-b (4 MiB, any)
+        { 0x084800000ULL, 0x00200000ULL, 0U, 0U }, // r0-low-c (2 MiB, any)
+        { 0x084c00000ULL, 0x01e00000ULL, 0U, 0U }, // r0-low-d (30 MiB, any)
+        { 0x08a200000ULL, 0x0e600000ULL, 0U, 3U }, // r0-mpss (230 MiB, video)
+        { 0x09ae00000ULL, 0x00400000ULL, 0U, 0U }, // r0-cdsp-gap (4 MiB, any)
+        { 0x09bc00000ULL, 0x01800000ULL, 0U, 2U }, // r0-wpss (24 MiB, dsp)
+        { 0x0a1a00000ULL, 0x05600000ULL, 0U, 3U }, // r0-pre-ramoops (86 MiB, video)
+        { 0x0d3a00000ULL, 0x04600000ULL, 0U, 0U }, // r0-post-dxe (70 MiB, any)
+        { 0x0e3600000ULL, 0x00200000ULL, 0U, 0U }, // r0-pre-splash (2 MiB, any)
+        { 0x0e6600000ULL, 0x0d200000ULL, 0U, 0U }, // r0-post-splash (210 MiB, any)
+        { 0x0fc800000ULL, 0x03000000ULL, 0U, 0U }, // r0-post-vm (48 MiB, any)
+        { 0x0ffc00000ULL, 0x00400000ULL, 0U, 0U }, // r0-top (4 MiB, any)
+        { 0x880000000ULL, 0x2f800000ULL, 1U, 1U }, // region1-a (760 MiB, gpu)
+        { 0x8b0000000ULL, 0x07e00000ULL, 1U, 1U }, // region1-b (126 MiB, gpu)
+        { 0x8b8200000ULL, 0x01c00000ULL, 1U, 1U }, // region1-c (28 MiB, gpu)
+    };
+
+    if (emitted_out != NULL) {
+        *emitted_out = 0U;
+    }
+    if (tree == NULL || tlen == NULL) {
+        return 0;
+    }
+
+    mm_u8 buf[MUYU_EXTRA_RAM_MAX_RUNS * MUYU_EXTRA_RAM_RECORD_BYTES];
+    mm_u32 count = 0U;
+    const mm_u32 total = (mm_u32)(sizeof(kMuyuExtraRam) / sizeof(kMuyuExtraRam[0]));
+    for (mm_u32 i = 0U; i < total && count < MUYU_EXTRA_RAM_MAX_RUNS; ++i) {
+        const struct extra_ram_entry *e = &kMuyuExtraRam[i];
+        if (mh_ranges_overlap(e->base, e->size, xnu_base, xnu_size)) {
+            continue;
+        }
+        int skip = 0;
+        if (board_reserved != NULL) {
+            for (mm_u32 j = 0U; j < board_reserved_count; ++j) {
+                const mm_u64 rbase = board_reserved[j].start;
+                const mm_u64 rsize = (board_reserved[j].end > rbase) ? (board_reserved[j].end - rbase) : 0ULL;
+                if (mh_ranges_overlap(e->base, e->size, rbase, rsize)) {
+                    skip = 1;
+                    break;
+                }
+            }
+        }
+        if (skip) {
+            continue;
+        }
+        mm_u8 *rec = buf + (mm_size)count * MUYU_EXTRA_RAM_RECORD_BYTES;
+        mh_put_le64(rec + 0U, e->base);
+        mh_put_le64(rec + 8U, e->size);
+        mh_put_le32(rec + 16U, e->bank);
+        mh_put_le32(rec + 20U, e->use);
+        count++;
+    }
+
+    if (count == 0U) {
+        return 0;
+    }
+    if (!muyu_adt_set_chosen_property(tree, tlen, cap, "piano-extra-ram",
+                                      buf, (mm_size)count * MUYU_EXTRA_RAM_RECORD_BYTES)) {
+        return 0;
+    }
+    if (emitted_out != NULL) {
+        *emitted_out = count;
+    }
+    return 1;
+}

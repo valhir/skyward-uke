@@ -1799,13 +1799,30 @@ int muyu_core_merge_boot_args(
         base, override, out, out_cap, overridden_count, added_count, NULL);
 }
 
+static int mc_is_early_head_priority(const char *tok, mc_size len)
+{
+    // Critical early-boot XNU / kext keys placed first in head so they never
+    // spill past the 512-byte early-read boundary into /chosen/piano-boot-args.
+    static const char *const kEarlyPriority[] = {
+        "-v", "piano-llcc-island-live", "kc-segment-release", "piano-sleep",
+        "vm_compressor", "vm_compression_limit",
+        "piano-wifi-irq", "piano-wifi-dp-msi", "piano-wifi-msi-mode",
+        "piano-extra-ram", "sheng-smp", "native-ufs-root", "native-ufs-esp",
+        "pstore-console", "droidvm-timebase-hz",
+    };
+    for (mc_size i = 0; i < sizeof(kEarlyPriority) / sizeof(kEarlyPriority[0]); ++i) {
+        mc_size plen = mc_strlen(kEarlyPriority[i]);
+        if (len >= plen && mc_memeq(tok, kEarlyPriority[i], plen)) return 1;
+    }
+    return 0;
+}
+
 static int mc_is_head_priority(const char *tok, mc_size len)
 {
+    if (mc_is_early_head_priority(tok, len)) return 1;
     static const char *const kPriority[] = {
-        "-v", "ca-", "native-gop-display-", "sheng-smp", "native-ufs-root",
-        "offline-apfs-load", "data-persist", "data-store-flatten",
-        "rootauth", "union-hide-lower", "armcpu-spi-ipi", "pstore-console",
-        "vm_compression_limit", "vm_compressor", "droidvm-timebase-hz",
+        "ca-", "native-gop-display-", "offline-apfs-load", "data-persist",
+        "data-store-flatten", "rootauth", "union-hide-lower", "armcpu-spi-ipi",
         "k27-deny-exec", "acm_fastsim", "panic_on_crash_disabled",
         "project-image", "piano-dpu", "piano-reset-after",
     };
@@ -1845,23 +1862,33 @@ int muyu_core_split_boot_args(
     mc_zero(placed, sizeof(placed));
     mc_size hpos = 0, tpos = 0;
 
-    // Pass 1: priority tokens go into head if they fit.
-    const char *cur = merged;
+    // Pass 1a: critical early-boot keys go FIRST so they stay inside the 512B head.
+    // Pass 1b: remaining priority tokens fill next in head.
+    const char *cur = NULL;
     const char *tp = NULL;
     mc_size tl = 0;
     mc_size idx = 0;
-    while (mc_next_token(&cur, &tp, &tl)) {
-        if (idx >= MAX_SPLIT_TOKENS) return 0;
-        if (mc_is_head_priority(tp, tl) && !mc_is_tail_only(tp, tl)) {
-            mc_size need = tl + (hpos > 0 ? 1U : 0U);
-            if (need < head_cap - hpos) {
-                if (hpos > 0) head[hpos++] = ' ';
-                mc_copy(head + hpos, tp, tl);
-                hpos += tl;
-                placed[idx >> 3] |= (mc_u8)(1U << (idx & 7U));
+    for (int pass = 0; pass < 2; ++pass) {
+        cur = merged;
+        idx = 0;
+        while (mc_next_token(&cur, &tp, &tl)) {
+            if (idx >= MAX_SPLIT_TOKENS) return 0;
+            if (!(placed[idx >> 3] & (mc_u8)(1U << (idx & 7U)))) {
+                int take = (pass == 0)
+                    ? mc_is_early_head_priority(tp, tl)
+                    : (mc_is_head_priority(tp, tl) && !mc_is_tail_only(tp, tl));
+                if (take) {
+                    mc_size need = tl + (hpos > 0 ? 1U : 0U);
+                    if (need < head_cap - hpos) {
+                        if (hpos > 0) head[hpos++] = ' ';
+                        mc_copy(head + hpos, tp, tl);
+                        hpos += tl;
+                        placed[idx >> 3] |= (mc_u8)(1U << (idx & 7U));
+                    }
+                }
             }
+            idx++;
         }
-        idx++;
     }
 
     // Pass 2: remaining non-tail-only tokens fill head, overflow goes to tail.
