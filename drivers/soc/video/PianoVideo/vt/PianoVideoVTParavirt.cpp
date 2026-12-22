@@ -29,6 +29,8 @@ volatile uint32_t droidvm_vtpv_sent, droidvm_vtpv_dropped;
 extern volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_enc_sessions;
 extern volatile uint32_t droidvm_vthost_frames_in, droidvm_vthost_frames_out;
 extern volatile uint32_t droidvm_vthost_enc_frames_out, droidvm_vthost_vp9_frames_out, droidvm_vthost_av1_frames_out;
+extern volatile uint32_t droidvm_vthost_zc_hits, droidvm_vthost_zc_misses;
+extern volatile uint32_t droidvm_vthost_ack_avg_us, droidvm_vthost_prefetch_depth;
 extern volatile uint32_t droidvm_vthost_errors, droidvm_vthost_error_stage;
 extern volatile int32_t droidvm_vthost_error_value;
 void piano_video_vt_publish_telemetry(void);
@@ -125,6 +127,12 @@ public:
         setProperty("piano-video-vt-hevc10-enabled", uint64_t(piano_video_native_hevc10_enabled() ? 1u : 0u), 32);
         setProperty("piano-video-vt-direct-mode", uint64_t(piano_video_native_direct_mode()), 32);
         setProperty("piano-video-vt-irq-active", uint64_t(piano_video_native_irq_active() ? 1u : 0u), 32);
+        setProperty("piano-video-vt-opp-mhz", uint64_t(piano_video_native_opp_mhz()), 32);
+        setProperty("piano-video-vt-zc-hits", uint64_t(droidvm_vthost_zc_hits), 32);
+        setProperty("piano-video-vt-zc-misses", uint64_t(droidvm_vthost_zc_misses), 32);
+        setProperty("piano-video-vt-avg-ack-us", uint64_t(droidvm_vthost_ack_avg_us), 32);
+        setProperty("piano-video-vt-avg-ack-ms", uint64_t(droidvm_vthost_ack_avg_us / 1000u), 32);
+        setProperty("piano-video-vt-prefetch-depth", uint64_t(droidvm_vthost_prefetch_depth), 32);
     }
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;

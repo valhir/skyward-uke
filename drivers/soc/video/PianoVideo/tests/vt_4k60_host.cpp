@@ -328,6 +328,17 @@ void testTimingAndCadence()
   CHECK(clk.workerWaitMs(true, 2u, false) == 2u);
   CHECK(clk.workerWaitMs(true, 0u, true) == 10u);
 
+  cadence::FrameClock clk120;
+  clk120.init(3840u, 2160u, 120u);
+  CHECK(clk120.highRate && clk120.targetIntervalUs == cadence::kMinIntervalUs);
+  CHECK(clk120.targetPrefetchDepth(true, true) == 6u);
+  CHECK(clk120.targetPrefetchDepth(false, true) == 0u);
+  cadence::FrameClock clk120Dur;
+  clk120Dur.init(3840u, 2160u);
+  clk120Dur.onSampleDuration(1, 120);
+  CHECK(clk120Dur.targetIntervalUs == cadence::kMinIntervalUs);
+  CHECK(clk120Dur.targetPrefetchDepth(true, true) == 6u);
+
   pt.reset(clk.targetIntervalUs);
   uint64_t t = 1000000ull;
   for (unsigned i = 1; i <= 200u; ++i) {

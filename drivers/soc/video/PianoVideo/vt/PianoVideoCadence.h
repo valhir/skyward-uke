@@ -47,6 +47,7 @@ struct FrameClock {
   unsigned targetPrefetchDepth(bool directActive, bool is4K) const
   {
     if (!directActive) return 0u;
+    if (is4K && targetIntervalUs <= 10000ull) return 6u;
     if (is4K && targetIntervalUs <= 20000ull) return 4u;
     if (is4K || targetIntervalUs <= 20000ull) return 3u;
     return 2u;

@@ -28,6 +28,8 @@ extern "C" {
 volatile uint32_t droidvm_vthost_sessions, droidvm_vthost_enc_sessions;
 volatile uint32_t droidvm_vthost_frames_in, droidvm_vthost_frames_out, droidvm_vthost_errors;
 volatile uint32_t droidvm_vthost_enc_frames_out, droidvm_vthost_vp9_frames_out, droidvm_vthost_av1_frames_out;
+volatile uint32_t droidvm_vthost_zc_hits, droidvm_vthost_zc_misses;
+volatile uint32_t droidvm_vthost_ack_avg_us, droidvm_vthost_prefetch_depth;
 volatile uint32_t droidvm_vthost_error_stage, droidvm_vthost_replies, droidvm_vthost_unknown, droidvm_vthost_last_unknown;
 volatile int32_t droidvm_vthost_error_value;
 void piano_video_vt_publish_telemetry(void);
@@ -543,6 +545,7 @@ void worker(void *arg,wait_result_t){
         const int released=piano_video_native_frame_release(s->native,&s->frame);
         if(released){failure(s,74,released);break;}
         s->directMode.onFallbackDelivered();
+        droidvm_vthost_zc_misses=droidvm_vthost_zc_misses+1;
         if(cancelled)break;
         emitFrame(s,ok?0:kDecodeError,hasSurface?uuid:nullptr);
       }else{
@@ -570,7 +573,11 @@ void worker(void *arg,wait_result_t){
             droidvm_vthost_av1_frames_out=droidvm_vthost_av1_frames_out+1;
           ++s->perfTotal;
           ++s->perfFrames;
-          if(s->perfTotal<=4u || (s->perfTotal&15u)==0u) piano_video_vt_publish_telemetry();
+          if(s->perfTotal<=4u || (s->perfTotal&15u)==0u){
+            const uint64_t avgAckUs=s->timing.stages[unsigned(pianovideo::timing::Stage::ReadyAck)].avgUs();
+            droidvm_vthost_ack_avg_us=avgAckUs>UINT32_MAX?UINT32_MAX:uint32_t(avgAckUs);
+            piano_video_vt_publish_telemetry();
+          }
           s->perfAckMs+=ackMs;
           const uint64_t now=nowMs();
           if(!s->perfWindowStartMs)s->perfWindowStartMs=now;
@@ -636,6 +643,7 @@ void worker(void *arg,wait_result_t){
             }
             s->timing.onDirectOrCopyDone(s->currentToken,nowUs());
             ++s->perfZcHits;s->directMode.onDirectDelivered();s->currentZcSlot=int(zcIdx);
+            droidvm_vthost_zc_hits=droidvm_vthost_zc_hits+1;
           }
           else if(zcIdx<kSurfaceCacheSize)s->mapCache[zcIdx].zcInFlight=false;
           const uint8_t *zcU=noImage?nullptr:s->mapCache[zcIdx].zcUuid;
@@ -671,6 +679,7 @@ void worker(void *arg,wait_result_t){
       }
       const bool is4K = (uint64_t(s->config.width) * uint64_t(s->config.height) > 1920ull * 1088ull);
       const unsigned wantPrefetch = s->clock.targetPrefetchDepth(s->zcState != Session::ZcDisabled, is4K);
+      droidvm_vthost_prefetch_depth = wantPrefetch;
       if(s->zcState!=Session::ZcDisabled&&s->zcQueued<wantPrefetch&&!s->finishWanted&&!s->current&&!s->guest.type&&!s->pendingPrefetch&&!(record.flags&2u)){
         didWork=true;
         s->pendingPrefetch=true;
@@ -832,6 +841,9 @@ void worker(void *arg,wait_result_t){
         int(s->zcMaps)-int(s->zcUnmaps),
         int(s->surfaceOpens)-int(s->surfaceCloses),
         s->staleEvicts,s->lruEvicts,s->busySkips);
+  const uint64_t finalAckUs=s->timing.stages[unsigned(pianovideo::timing::Stage::ReadyAck)].avgUs();
+  if(s->timing.stages[unsigned(pianovideo::timing::Stage::ReadyAck)].count)
+    droidvm_vthost_ack_avg_us=finalAckUs>UINT32_MAX?UINT32_MAX:uint32_t(finalAckUs);
   piano_video_vt_publish_telemetry();
   IOLockLock(s->lock);s->workerRunning=false;IOLockWakeup(s->lock,&s->workerRunning,false);IOLockUnlock(s->lock);
   thread_terminate(current_thread());

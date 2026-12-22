@@ -643,7 +643,8 @@ static void testEncHfiGen2ContractForCodec(pianovideo::encode::Codec codec, uint
         pCodec->data.size() == 1u && pCodec->data[0] == (isHevc ? 4u : 2u));
   auto *pStage = owner.findProp(enc::kPropStage, enc::kPortNone);
   auto *pPipe = owner.findProp(enc::kPropPipe, enc::kPortNone);
-  CHECK(pStage && pStage->data[0] == 2u && pPipe && pPipe->data[0] == enc::kEncPipes);
+  CHECK(pStage && pStage->data[0] == 2u && pPipe && pPipe->data[0] == enc::kEncDefaultPipe &&
+        enc::kEncDefaultPipe == 1u);
 
   // Verify RAW input port (Port 2) properties.
   auto *pFmt = owner.findProp(enc::kPropColorFormat, enc::kPortRaw);
@@ -868,6 +869,23 @@ static void testEncDiagOverrides()
   CHECK(!owner.findProp(enc::kPropSignalColorInfo, enc::kPortRaw));
   CHECK(!owner.findProp(enc::kPropTimeDeltaRc, enc::kPortBitstream));
   CHECK(s.shutdown() == 0);
+
+  // Explicit diagPipe=2 override emits kPropPipe=2 (A/B testing against default pipe=1).
+  EncMockOwner ownerPipe2;
+  enc::Config p2cfg;
+  p2cfg.codec = enc::Codec::Hevc;
+  p2cfg.width = 3840;
+  p2cfg.height = 2160;
+  p2cfg.bitrate = 25000000u;
+  p2cfg.fps = 30u;
+  p2cfg.diagPipe = 2u;
+  CHECK(enc::initEncLayout(ownerPipe2.layout, p2cfg));
+  ownerPipe2.allocArena();
+  enc::Session<EncMockOwner> sp2(ownerPipe2, ownerPipe2.layout);
+  CHECK(sp2.openAndStart(0x564500a3u, p2cfg) == 0);
+  auto *p2Pipe = ownerPipe2.findProp(enc::kPropPipe, enc::kPortNone);
+  CHECK(p2Pipe && p2Pipe->data[0] == 2u);
+  CHECK(sp2.shutdown() == 0);
 
   // HEVC skip-tier override + bitrate-aware auto-level at 25 Mbps.
   EncMockOwner ownerHevc;
