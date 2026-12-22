@@ -324,24 +324,47 @@ static void fifoTests()
 
 static void txFlowTests()
 {
-  TxFlowState flow{64 * 1024, false, 0, 0};
+  TxFlowState flow{64 * 1024, false, false, 0, 0};
   // Stall triggers once on full ring; duplicate onStall() while already stalled does not double-count.
-  CHECK(!flow.stalled && !flow.shouldResume(256 * 1024));
+  CHECK(!flow.stalled && !flow.verifyUnstalled && !flow.shouldResume(256 * 1024));
   flow.onStall();
   flow.onStall();
-  CHECK(flow.stalled && flow.stalls == 1 && flow.resumes == 0);
+  CHECK(flow.stalled && flow.verifyUnstalled && flow.stalls == 1 && flow.resumes == 0);
   // Hysteresis: must not resume until ringSpace reaches resumeBytes.
   CHECK(!flow.shouldResume(0));
   CHECK(!flow.shouldResume(64 * 1024 - 1));
   CHECK(flow.shouldResume(64 * 1024));
   flow.onResume();
   flow.onResume();
-  CHECK(!flow.stalled && flow.resumes == 1);
-  // Second stall/resume cycle counts cleanly; reset() clears stalled flag while keeping counters.
-  flow.onStall();
-  CHECK(flow.stalled && flow.stalls == 2);
+  CHECK(!flow.stalled && flow.verifyUnstalled && flow.resumes == 1);
+  // Lost-resume race regression: outputPacket() unlocked gNetLock (queueActive=true, queueStalled=false)
+  // while txNext() already drained >= 64 KiB and ran service(kServiceAsync) early.
+  // verifyUnstalled MUST stay true until both !queueStalled && !queueActive are observed!
   flow.reset();
-  CHECK(!flow.stalled && flow.stalls == 2 && flow.resumes == 1);
+  flow.onStall();
+  CHECK(flow.reconcile(128 * 1024, true, /*queueStalled=*/false, /*queueActive=*/true));
+  CHECK(!flow.stalled && flow.verifyUnstalled);   // still active: do NOT clear verifyUnstalled yet
+  // Now preempted outputPacket() finishes returning kIOReturnOutputStall (queueStalled=true, queueActive=false).
+  // Reconcile catches the stalled bit and returns true so netThread calls service(kServiceAsync).
+  CHECK(flow.reconcile(128 * 1024, true, /*queueStalled=*/true, /*queueActive=*/false));
+  CHECK(!flow.stalled && flow.verifyUnstalled);
+  // Once queue transitions to !stalled && !active, verifyUnstalled clears cleanly (zero steady-state wakes).
+  CHECK(!flow.reconcile(128 * 1024, true, /*queueStalled=*/false, /*queueActive=*/false));
+  CHECK(!flow.verifyUnstalled);
+
+  // Link-bounce regression: stalled on link-down must request service(kServiceAsync) and clear stalled flag.
+  flow.onStall();
+  CHECK(flow.reconcile(0, /*linkUp=*/false, /*queueStalled=*/true, /*queueActive=*/false));
+  CHECK(!flow.stalled && flow.verifyUnstalled);
+  CHECK(!flow.reconcile(256 * 1024, /*linkUp=*/false, /*queueStalled=*/false, /*queueActive=*/false));
+  CHECK(!flow.verifyUnstalled);
+
+  // Second stall/resume cycle counts cleanly; reset() clears flags while keeping counters.
+  flow.onStall();
+  const uint64_t stallsBefore = flow.stalls;
+  const uint64_t resumesBefore = flow.resumes;
+  flow.reset();
+  CHECK(!flow.stalled && !flow.verifyUnstalled && flow.stalls == stallsBefore && flow.resumes == resumesBefore);
 }
 
 int main()

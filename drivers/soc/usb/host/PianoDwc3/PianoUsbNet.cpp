@@ -82,7 +82,7 @@ public:
   {
     OSSafeReleaseNULL(fMediumSs);
     OSSafeReleaseNULL(fMedium);
-    OSSafeReleaseNULL(fTxQueue);
+    fTxQueue = nullptr;   // owned and released by IONetworkController::free()
     IOEthernetController::free();
   }
   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }
@@ -115,6 +115,10 @@ public:
   void serviceTxQueue()
   {
     if (fTxQueue && gEnabled) fTxQueue->service(IOBasicOutputQueue::kServiceAsync);
+  }
+  UInt32 txQueueState() const
+  {
+    return fTxQueue ? fTxQueue->getState() : 0u;
   }
   // The thread that starts us waited for IOBSD already; the family's own wait would only cost the same check again.
   UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
@@ -277,22 +281,36 @@ void netThread(void *arg, wait_result_t)
   uint64_t reported = 0, last[3] = {};
   while (!owner->isInactive()) {
     IOLockLock(gNetLock);
+    const bool waitShort = gTxFlow.verifyUnstalled && !gTxResumePending && !gLinkChanged;
     if (!gFromHost.used() && !gLinkChanged && !gTxResumePending && !first) {
       uint64_t deadline = 0;
-      clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+      clock_interval_to_deadline(waitShort ? 2 : 1000, kMillisecondScale, &deadline);
       IOLockSleepDeadline(gNetLock, &gFromHost, deadline, THREAD_UNINT);
     }
     const bool changed = gLinkChanged || first, up = gLinkUp;
     const bool resumeTx = gTxResumePending;
     const uint32_t bps = gLinkBps;
+    const uint32_t txSpace = gToHost.space();
+    const bool needCheckStall = resumeTx || gTxFlow.verifyUnstalled || gTxFlow.stalled;
     gLinkChanged = gTxResumePending = first = false;
     IOLockUnlock(gNetLock);
     if (changed && gNet) {
       gNet->applyLink(up, bps);
       IOLog("PianoDwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down",
             up ? (bps >= 1000000000u ? " (5 Gb/s)" : (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)")) : "");
+      // Always kick the output queue on link up/down so a packet stalled across a link bounce never leaks.
+      gNet->serviceTxQueue();
     }
-    if (resumeTx && gNet) gNet->serviceTxQueue();
+    if (gNet && (needCheckStall || changed)) {
+      const UInt32 qState = gNet->txQueueState();
+      const bool qStalled = (qState & IOBasicOutputQueue::kStateOutputStalled) != 0;
+      const bool qActive = (qState & IOBasicOutputQueue::kStateOutputActive) != 0;
+      IOLockLock(gNetLock);
+      const bool doService = gTxFlow.reconcile(gToHost.space(), gLinkUp, qStalled, qActive) || (resumeTx && txSpace >= kTxResumeBytes);
+      gCount.txResumes = gTxFlow.resumes;
+      IOLockUnlock(gNetLock);
+      if (doService) gNet->serviceTxQueue();
+    }
     unsigned taken = 0;
     bool kickedRx = false;
     for (unsigned k = 0; k < 256; ++k, ++taken) {   // a batch, then the link again
@@ -339,7 +357,7 @@ bool init(const ncm::NetStats *gadget)
   gFromHost.buf = static_cast<uint8_t *>(IOMallocData(kQueueBytes));
   gFrame = static_cast<uint8_t *>(IOMallocData(ncm::kMaxFrame));
   gToHost.size = gFromHost.size = kQueueBytes;
-  gTxFlow = ncm::TxFlowState{kTxResumeBytes, false, 0, 0};
+  gTxFlow = ncm::TxFlowState{kTxResumeBytes, false, false, 0, 0};
   return gNetLock && gToHost.buf && gFromHost.buf && gFrame;
 }
 
@@ -366,9 +384,7 @@ unsigned txNext(uint8_t *dst, unsigned room)
   IOLockLock(gNetLock);
   const uint32_t length = gToHost.peek(), wire = length < kMinWireFrame ? kMinWireFrame : length;
   const uint32_t n = length && wire <= room ? gToHost.get(dst, length) : 0;
-  if (n && gTxFlow.shouldResume(gToHost.space())) {
-    gTxFlow.onResume();
-    gCount.txResumes = gTxFlow.resumes;
+  if (n && gTxFlow.shouldResume(gToHost.space()) && !gTxResumePending) {
     gTxResumePending = true;
     IOLockWakeup(gNetLock, &gFromHost, false);
   }
@@ -408,7 +424,16 @@ void link(bool up, uint32_t bitsPerSecond)
   gLinkUp = up;
   gLinkBps = bitsPerSecond;
   gLinkChanged = true;
-  if (!up) { gToHost.clear(); gFromHost.clear(); gTxFlow.reset(); gTxResumePending = false; }   // nothing stale for the next session
+  if (!up) {
+    gToHost.clear();
+    gFromHost.clear();
+    gTxFlow.stalled = false;
+    gTxFlow.verifyUnstalled = true;   // netThread checks kStateOutputStalled on link down
+    gTxResumePending = true;
+  } else {
+    gTxFlow.verifyUnstalled = true;   // netThread ensures stalled queue wakes on link up
+    gTxResumePending = true;
+  }
   IOLockWakeup(gNetLock, &gFromHost, false);
   IOLockUnlock(gNetLock);
 }

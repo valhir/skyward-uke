@@ -184,7 +184,7 @@ void ioDelayUs(void *, unsigned us)
     __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(start));
     const uint64_t ticks = (freq * us) / 1000000ULL + 1ULL;
     do {
-        __asm__ volatile("yield\n\tmrs %0, cntpct_el0" : "=r"(now));
+        __asm__ volatile("yield\n\tisb\n\tmrs %0, cntpct_el0" : "=r"(now));
     } while (now - start < ticks);
 }
 
@@ -1949,6 +1949,7 @@ void MuyuTouchHID::pump()
             frameCounter = nvt_frame_counter(frame);
             frameType = nvt_frame_type(frame);
             if (frameCounter == lastCounter) {
+                checkedAfterTimeout = false;
                 continue;
             }
             if (!nvt_frame_type_valid(frameType)) {

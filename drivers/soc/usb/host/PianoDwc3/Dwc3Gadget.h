@@ -173,6 +173,7 @@ public:
     phase = kIdle;
     ep0Mps = 64;
     highSpeed = true;
+    superSpeed = false;
     setupNotes = 0;
     stats = GadgetStats{};
     traceBudget = traceLimit;
