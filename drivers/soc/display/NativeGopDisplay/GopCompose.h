@@ -739,6 +739,40 @@ inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const L
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
   return a;
 }
+// The swaps programmed into commits that have not latched, oldest first. The work loop keeps programming the swaps that become ready
+// while one waits (the copy thread merges their jobs into the one it shows next), so a refresh shows every layer's newest state. They
+// complete in the order they were programmed, each once the job with its serial (or a newer one) is done: the family takes a completed
+// swap's layers as the ones on screen, so a swap completed before an older one would hand back a surface the panel still shows.
+template <typename Swap, unsigned N>
+struct InFlight {
+  struct Entry {
+    Swap *swap = nullptr;
+    uint32_t id = 0;
+    uint64_t serial = 0;
+    uint64_t start = 0;
+  };
+  Entry entry[N]{};
+  unsigned first = 0, count = 0;
+
+  bool empty() const { return !count; }
+  bool full() const { return count == N; }
+  const Entry &front() const { return entry[first]; }
+  uint64_t lastSerial() const { return count ? entry[(first + count - 1) % N].serial : 0; }
+  bool push(const Entry &e)
+  {
+    if (count >= N) return false;
+    entry[(first + count++) % N] = e;
+    return true;
+  }
+  bool popDone(uint64_t done, Entry *out)
+  {
+    if (!count || entry[first].serial > done) return false;
+    *out = entry[first];
+    first = (first + 1) % N;
+    --count;
+    return true;
+  }
+};
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
 inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 {
@@ -1025,6 +1059,15 @@ inline bool shouldPublishFrameProperty(uint64_t count, uint64_t nowAbs, uint64_t
   return nowAbs >= lastAbs && (nowAbs - lastAbs) >= intervalAbs;
 }
 
+// Always query MuyuGpu for a UBWC companion when the surface and query symbol exist, even if
+// gOpd2404DpuUbwcScanout <= 0 (e.g. after DPU UBWC scanout is disabled or permanently tripped).
+// Otherwise cpuComposeBaseSafe() could linear-copy compressed UBWC4 bytes into the boot framebuffer.
+inline bool shouldQueryGpuUbwcCompanion(bool hasSurface, bool hasSymbol, int32_t ubwcScanoutEnabled)
+{
+  (void)ubwcScanoutEnabled;
+  return hasSurface && hasSymbol;
+}
+
 // CPU composition may read only a known linear layout. An UBWC IOSurface or its companion-backed alias
 // contains compressed blocks and metadata, even when the exposed pixel format says BGRA.
 inline bool cpuReadableBaseLayout(uint32_t format, uint32_t planes, bool ubwcCompanion)
@@ -1052,6 +1095,13 @@ inline UnsafeComposeAction unsafeComposeAction(bool panelFlipped, bool hasNewBas
   return (panelFlipped && hasNewBase && hasFlippedSurface)
              ? UnsafeComposeAction::bootBackAndSkip
              : UnsafeComposeAction::skipKeepState;
+}
+inline UnsafeComposeAction unsafeComposeAction(bool panelFlipped, bool hasNewBase, bool hasFlippedSurface,
+                                                 bool keptPrevSafeFrame)
+{
+  if (keptPrevSafeFrame && panelFlipped && hasFlippedSurface)
+    return UnsafeComposeAction::skipKeepState;
+  return unsafeComposeAction(panelFlipped, hasNewBase, hasFlippedSurface);
 }
 inline bool shouldHoldSwapSlot(bool panelFlipped, bool hasNewBase, bool hasFlippedSurface, bool bootBackOk)
 {
