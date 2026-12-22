@@ -90,7 +90,7 @@ struct Config {
   uint32_t gop = 60;
   bool realTime = true;
   // Runtime diagnostic overrides (defaults preserve verified SM8635 auto behavior).
-  uint32_t diagPipe = 0;                        // 0 = auto (kEncPipes=2), 1..kEncPipes explicit
+  uint32_t diagPipe = 0;                        // 0 = auto (kEncDefaultPipe=1), 1..kEncPipes explicit
   uint32_t diagStage = 0;                       // 0 = auto (2), 1..2 explicit
   int32_t diagProfile = -1;                     // -1 = auto (HEVC Main=0, AVC High=4), >=0 explicit
   int32_t diagLevel = -1;                       // -1 = auto (bitrate-aware), >=0 explicit
@@ -99,7 +99,8 @@ struct Config {
 };
 
 constexpr uint32_t kEncSlots = 4u;
-constexpr uint32_t kEncPipes = kVppPipes; // SM8635 cliffs Iris 3.0 2-pipe core
+constexpr uint32_t kEncPipes = kVppPipes; // SM8635 cliffs Iris 3.0 2-pipe core (max explicit override / BIN sizing)
+constexpr uint32_t kEncDefaultPipe = 1u;  // Verified on vpu30_2v.mbn: pipe=2 rejected on H.264 & non-4K HEVC (port 1 rc=-19)
 constexpr uint32_t kEncArpBytes = 0x32000u; // msm_vidc_encoder_arp_size_iris33
 constexpr uint32_t kEncIrqWaitMs = virq::kDefaultSliceMs; // 10 ms SPI 174 wait slice (eliminates 1 kHz poll)
 constexpr uint32_t kEncPollFallbackMs = 2u;               // safe fallback when SPI 174 is unavailable/storm-tripped
@@ -198,7 +199,7 @@ constexpr uint32_t encBitstreamBytes(uint32_t w, uint32_t h)
 }
 constexpr uint32_t encBinBytes(Codec c, uint32_t w, uint32_t h)
 {
-  // Iris VPU 3.0 (2-pipe, 3-stage) encoder BIN scratch sizing (non-CQ).
+  // Iris VPU 3.0 (2-pipe, 3-stage) encoder BIN scratch sizing (non-CQ; sized for max kEncPipes=2).
   const uint64_t lcu = (c == Codec::Hevc) ? 32ull : 16ull;
   const uint64_t wc = (uint64_t(w) + lcu - 1ull) / lcu * lcu;
   const uint64_t hc = (uint64_t(h) + lcu - 1ull) / lcu * lcu;
@@ -654,7 +655,7 @@ class Session {
     const uint32_t bitrate = cfg.bitrate < 250000u ? 250000u : (cfg.bitrate > 160000000u ? 160000000u : cfg.bitrate);
     const uint32_t gop = cfg.gop > 0u ? (cfg.gop - 1u) : 59u;
     const uint32_t flags = cfg.diagFlags;
-    const uint32_t pipeVal = (cfg.diagPipe >= 1u && cfg.diagPipe <= kEncPipes) ? cfg.diagPipe : kEncPipes;
+    const uint32_t pipeVal = (cfg.diagPipe >= 1u && cfg.diagPipe <= kEncPipes) ? cfg.diagPipe : kEncDefaultPipe;
     const uint32_t stageVal = (cfg.diagStage >= 1u && cfg.diagStage <= 2u) ? cfg.diagStage : 2u;
     const uint32_t profile = (cfg.diagProfile >= 0) ? uint32_t(cfg.diagProfile) : (isHevc ? 0u : 4u); // HEVC Main / AVC High
     const uint32_t level = (cfg.diagLevel >= 0)

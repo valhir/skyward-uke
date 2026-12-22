@@ -50,6 +50,7 @@ bool piano_video_native_zc_slot_busy(uint32_t session, uint32_t slot);
 uint32_t piano_video_native_direct_mode(void);
 uint64_t piano_video_native_irq_gen(void);
 bool piano_video_native_irq_active(void);
+uint32_t piano_video_native_opp_mhz(void);
 bool piano_video_native_irq_wait(uint64_t seenGen, uint32_t timeoutMs);
 void piano_video_native_irq_kick(void);
 bool piano_video_native_last_ebd(uint32_t session, uint64_t *token, uint64_t *us);

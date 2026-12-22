@@ -19,7 +19,7 @@ shasum -a 256 "$OUT_DIR/ufs-raw-bench"
 
 clang -arch "$ARCH" -fobjc-arc -O2 -Wall -Wextra \
     -framework Foundation -framework VideoToolbox -framework CoreVideo \
-    -framework CoreMedia -framework IOKit \
+    -framework CoreMedia -framework IOKit -framework IOSurface \
     "$DIR/video-vt-bench.m" -o "$OUT_DIR/video-vt-bench"
 codesign --force --sign - --pagesize "$PAGESIZE" "$OUT_DIR/video-vt-bench" >/dev/null
 shasum -a 256 "$OUT_DIR/video-vt-bench"

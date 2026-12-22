@@ -169,7 +169,7 @@ int encDiagSysctlHandler(struct sysctl_oid *oidp, void *arg1, int, struct sysctl
   return 0;
 }
 EncSysctlEntry gEncSysctls[6] = {
-    {{}, "piano_video_enc_pipe", "PianoVideo enc kPropPipe override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encPipe), 0, int32_t(encode::kEncPipes)},
+    {{}, "piano_video_enc_pipe", "PianoVideo enc kPropPipe override (0=auto->1, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encPipe), 0, int32_t(encode::kEncPipes)},
     {{}, "piano_video_enc_stage", "PianoVideo enc kPropStage override (0=auto, 1..2)", reinterpret_cast<int32_t *>(&gArgs.encStage), 0, 2},
     {{}, "piano_video_enc_profile", "PianoVideo enc kPropProfile override (-1=auto)", &gArgs.encProfile, -1, 0x7fffffff},
     {{}, "piano_video_enc_level", "PianoVideo enc kPropLevel override (-1=auto)", &gArgs.encLevel, -1, 0x7fffffff},
@@ -1723,6 +1723,13 @@ extern "C" uint64_t piano_video_native_irq_gen(void)
 extern "C" bool piano_video_native_irq_active(void)
 {
   return gIrisIrq.ctrl.isArmed();
+}
+
+extern "C" uint32_t piano_video_native_opp_mhz(void)
+{
+  if (!__atomic_load_n(&gBringup.power.st.on, __ATOMIC_RELAXED)) return 0u;
+  const unsigned opp = __atomic_load_n(&gBringup.power.st.currentOpp, __ATOMIC_RELAXED);
+  return (opp < opp::kCount) ? kOppTable[opp].mhz : 0u;
 }
 
 extern "C" bool piano_video_native_irq_wait(uint64_t seenGen, uint32_t timeoutMs)

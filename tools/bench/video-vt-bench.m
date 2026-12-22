@@ -7,20 +7,23 @@
  *     IDR keyframes complete cleanly, counts drops/errors, reports FPS + bytes).
  *   - VTDecompressionSession round-trip decode from encoded CMSampleBuffers.
  *   - Optional VP9 / AV1 hardware decode capability check (--skip-vp9 to skip).
+ *   - Optional 4K120 HEVC steady-state HW decode ceiling mode (--decode-ceiling,
+ *     --ceiling-10bit, --ceiling-frames N, --ceiling-warmup W).
  *   - Queries AppleVideoToolboxParavirtualizationDriver (and PianoVideo for
  *     completeness) IORegistry telemetry before & after the run.
  *
- * Build on macOS / arm64e target:
+ * Build on macOS / arm64e target (use --pagesize 16384 for mixed16k):
  *   clang -arch arm64e -fobjc-arc -O2 -Wall -Wextra \
  *     -framework Foundation -framework VideoToolbox -framework CoreVideo \
- *     -framework CoreMedia -framework IOKit \
+ *     -framework CoreMedia -framework IOKit -framework IOSurface \
  *     -o tools/bench/out/video-vt-bench tools/bench/video-vt-bench.m
- *   codesign --force --sign - --pagesize 4096 tools/bench/out/video-vt-bench
+ *   codesign --force --sign - --pagesize 16384 tools/bench/out/video-vt-bench
  */
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <IOSurface/IOSurface.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -41,6 +44,10 @@ typedef struct {
     int json_only;
     int do_h264;
     int do_hevc;
+    int decode_ceiling;
+    int ceiling_10bit;
+    int ceiling_frames;
+    int ceiling_warmup;
     const char *encoder_id;
 } vt_config_t;
 
@@ -134,6 +141,10 @@ static void print_usage(const char *prog) {
         "  --require-hw       Pass RequireHardwareAcceleratedVideoEncoder\n"
         "  --encoder-id ID    Request a specific EncoderID\n"
         "  --skip-vp9         Skip VP9/AV1 decoder capability probe\n"
+        "  --decode-ceiling   Run 4K120 HEVC steady-state HW decode ceiling bench\n"
+        "  --ceiling-10bit    Use HEVC Main10 (x420) for --decode-ceiling\n"
+        "  --ceiling-frames N Total decoded frames in --decode-ceiling (default: 300)\n"
+        "  --ceiling-warmup W Warm-up frames discarded in --decode-ceiling (default: 30)\n"
         "  --json             Emit JSON only to stdout\n"
         "  --help, -h         Show this help\n",
         prog);
@@ -161,6 +172,10 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
     cfg->json_only = 0;
     cfg->do_h264 = 1;
     cfg->do_hevc = 1;
+    cfg->decode_ceiling = 0;
+    cfg->ceiling_10bit = 0;
+    cfg->ceiling_frames = 300;
+    cfg->ceiling_warmup = 30;
     cfg->encoder_id = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -200,6 +215,14 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
             cfg->encoder_id = argv[++i];
         } else if (strcmp(arg, "--skip-vp9") == 0) {
             cfg->skip_vp9 = 1;
+        } else if (strcmp(arg, "--decode-ceiling") == 0) {
+            cfg->decode_ceiling = 1;
+        } else if (strcmp(arg, "--ceiling-10bit") == 0) {
+            cfg->ceiling_10bit = 1;
+        } else if (strcmp(arg, "--ceiling-frames") == 0 && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 2, &cfg->ceiling_frames) != 0) return 2;
+        } else if (strcmp(arg, "--ceiling-warmup") == 0 && i + 1 < argc) {
+            if (parse_int_arg(argv[++i], 0, &cfg->ceiling_warmup) != 0) return 2;
         } else if (strcmp(arg, "--json") == 0) {
             cfg->json_only = 1;
         } else {
@@ -207,6 +230,11 @@ static int parse_args(int argc, char **argv, vt_config_t *cfg) {
             print_usage(argv[0]);
             return 2;
         }
+    }
+    if (cfg->decode_ceiling && cfg->ceiling_warmup >= cfg->ceiling_frames) {
+        fprintf(stderr, "ERROR: --ceiling-warmup (%d) must be less than --ceiling-frames (%d)\n",
+                cfg->ceiling_warmup, cfg->ceiling_frames);
+        return 2;
     }
     return 0;
 }
@@ -264,7 +292,13 @@ static NSDictionary *query_vtpv_counters(void) {
         @"piano-video-vt-av1-enabled",
         @"piano-video-vt-hevc10-enabled",
         @"piano-video-vt-direct-mode",
-        @"piano-video-vt-irq-active"
+        @"piano-video-vt-irq-active",
+        @"piano-video-vt-opp-mhz",
+        @"piano-video-vt-zc-hits",
+        @"piano-video-vt-zc-misses",
+        @"piano-video-vt-avg-ack-us",
+        @"piano-video-vt-avg-ack-ms",
+        @"piano-video-vt-prefetch-depth"
     ];
     NSMutableDictionary *out = [query_service_props("AppleVideoToolboxParavirtualizationDriver", vtpvKeys) mutableCopy];
     int32_t vtSysctl = 0;
@@ -326,7 +360,9 @@ static NSDictionary *compute_vtpv_delta(NSDictionary *before, NSDictionary *afte
         @"enc_frames_delta": @(counter_delta(before, after, @"piano-video-vt-enc-frames")),
         @"vp9_frames_delta": @(counter_delta(before, after, @"piano-video-vt-vp9-frames")),
         @"av1_frames_delta": @(counter_delta(before, after, @"piano-video-vt-av1-frames")),
-        @"errors_delta": @(counter_delta(before, after, @"piano-video-vt-errors"))
+        @"errors_delta": @(counter_delta(before, after, @"piano-video-vt-errors")),
+        @"zc_hits_delta": @(counter_delta(before, after, @"piano-video-vt-zc-hits")),
+        @"zc_misses_delta": @(counter_delta(before, after, @"piano-video-vt-zc-misses"))
     };
 }
 
@@ -759,6 +795,427 @@ static NSDictionary *probe_hw_decoder(NSString *label, CMVideoCodecType codec, c
     return info;
 }
 
+@interface CeilingCollector : NSObject
+@property (nonatomic, assign) NSInteger decodedFrames;
+@property (nonatomic, assign) NSInteger droppedFrames;
+@property (nonatomic, assign) NSInteger errors;
+@property (nonatomic, assign) NSInteger totalExpected;
+@property (nonatomic, assign) NSInteger warmupFrames;
+@property (nonatomic, assign) uint64_t *submitNs;
+@property (nonatomic, assign) uint64_t *completeNs;
+@property (nonatomic, assign) BOOL surfaceInspected;
+@property (nonatomic, assign) OSType surfaceFormat;
+@property (nonatomic, assign) size_t surfacePlanes;
+@property (nonatomic, assign) size_t surfaceP0Stride;
+@property (nonatomic, assign) size_t surfaceP0Align;
+@property (nonatomic, assign) size_t surfaceUvOffset;
+@property (nonatomic, assign) BOOL hasIOSurface;
+@end
+
+@implementation CeilingCollector
+@end
+
+static int cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+static double percentile_sorted(const double *vals, size_t n, double p) {
+    if (!vals || n == 0) return 0.0;
+    size_t idx = (size_t)((double)(n - 1) * p + 0.5);
+    if (idx >= n) idx = n - 1;
+    return vals[idx];
+}
+
+static void fill_test_pixel_buffer_x420(CVPixelBufferRef pb, int frameIdx) {
+    CVPixelBufferLockBaseAddress(pb, 0);
+    size_t w = CVPixelBufferGetWidth(pb);
+    size_t h = CVPixelBufferGetHeight(pb);
+    uint16_t *yBase = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    size_t yStrideBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    uint16_t *uvBase = (uint16_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    size_t uvStrideBytes = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    uint16_t phase = (uint16_t)((frameIdx * 29) & 0x1FF);
+
+    for (size_t y = 0; y < h; y++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)yBase + y * yStrideBytes);
+        uint16_t y10 = (uint16_t)(64 + ((y * 3 + phase) % 876));
+        uint16_t yVal = (uint16_t)(y10 << 6);
+        size_t barX = ((size_t)frameIdx * 97U + y) % (w > 64 ? w - 64 : 1);
+        size_t barEnd = barX + (w > 64 ? 64 : w);
+        for (size_t x = 0; x < w; x++) {
+            row[x] = (x >= barX && x < barEnd) ? (uint16_t)((y10 ^ 0x155) << 6) : yVal;
+        }
+    }
+    size_t uvH = h / 2;
+    for (size_t y = 0; y < uvH; y++) {
+        uint16_t *row = (uint16_t *)((uint8_t *)uvBase + y * uvStrideBytes);
+        uint16_t uVal = (uint16_t)((256 + ((y + frameIdx * 13) & 0x1FF)) << 6);
+        uint16_t vVal = (uint16_t)((768 - ((y + frameIdx * 11) & 0x1FF)) << 6);
+        for (size_t x = 0; x + 1 < w; x += 2) {
+            row[x] = uVal;
+            row[x + 1] = vVal;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+}
+
+static void ceiling_output_cb(void *refcon, void *frameRefcon, OSStatus status,
+                              VTDecodeInfoFlags infoFlags, CVImageBufferRef imageBuffer,
+                              CMTime pts, CMTime duration) {
+    (void)pts; (void)duration;
+    uint64_t now = monotonic_ns();
+    CeilingCollector *col = (__bridge CeilingCollector *)refcon;
+    if (status != noErr) {
+        col.errors += 1;
+        return;
+    }
+    if (infoFlags & kVTDecodeInfo_FrameDropped) {
+        col.droppedFrames += 1;
+    }
+    NSInteger idx = (NSInteger)(uintptr_t)frameRefcon;
+    if (idx >= 0 && idx < col.totalExpected && col.completeNs) {
+        col.completeNs[idx] = now;
+    }
+    if (!col.surfaceInspected && idx >= col.warmupFrames && imageBuffer) {
+        col.surfaceInspected = YES;
+        IOSurfaceRef surf = CVPixelBufferGetIOSurface(imageBuffer);
+        if (surf) {
+            col.hasIOSurface = YES;
+            col.surfaceFormat = IOSurfaceGetPixelFormat(surf);
+            col.surfacePlanes = IOSurfaceGetPlaneCount(surf);
+            if (col.surfacePlanes >= 2) {
+                col.surfaceP0Stride = IOSurfaceGetBytesPerRowOfPlane(surf, 0);
+                uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+                uint8_t *p0 = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0);
+                uint8_t *p1 = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+                if (p0 && base) col.surfaceP0Align = ((size_t)(p0 - base)) & 4095u;
+                if (p0 && p1 && p1 > p0) col.surfaceUvOffset = (size_t)(p1 - p0);
+            }
+        } else {
+            col.hasIOSurface = NO;
+            col.surfaceFormat = CVPixelBufferGetPixelFormatType(imageBuffer);
+        }
+    }
+    col.decodedFrames += 1;
+}
+
+static NSString *fourcc_string(OSType fc) {
+    char s[5] = {
+        (char)((fc >> 24) & 0xFF), (char)((fc >> 16) & 0xFF),
+        (char)((fc >> 8) & 0xFF), (char)(fc & 0xFF), '\0'
+    };
+    return [NSString stringWithUTF8String:s];
+}
+
+static NSDictionary *run_decode_ceiling(const vt_config_t *cfg, NSDictionary *vtpvBefore,
+                                        NSDictionary **outMid, BOOL *outOK) {
+    const int width = cfg->width;
+    const int height = cfg->height;
+    const int fps = 120;
+    const int total = cfg->ceiling_frames;
+    const int warmup = cfg->ceiling_warmup < total ? cfg->ceiling_warmup : (total - 1);
+    const int measured = total - warmup;
+    const int tenBit = cfg->ceiling_10bit ? 1 : 0;
+    const int gopMax = (cfg->gop > 0 && cfg->gop <= 30) ? cfg->gop : 15;
+    const int gopLen = total < gopMax ? total : gopMax;
+    NSString *modeName = [NSString stringWithFormat:@"%dx%d@120-hevc-%s",
+                          width, height, tenBit ? "10bit" : "8bit"];
+    if (outOK) *outOK = NO;
+
+    /* Step 1: Pre-encode a closed GOP with 120 fps frame duration metadata. */
+    EncodeCollector *encCol = [[EncodeCollector alloc] init];
+    VTCompressionSessionRef enc = NULL;
+    NSMutableDictionary *encSpec = [NSMutableDictionary dictionary];
+    if (!tenBit && !cfg->no_hw_spec) {
+        /* PianoVideo HW encoder is 8-bit NV12; 10-bit uses SW encoder to generate Main10 test bitstream. */
+        encSpec[(id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = @YES;
+    }
+    if (!tenBit && cfg->require_hw) {
+        encSpec[(id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = @YES;
+    }
+    if (cfg->encoder_id && cfg->encoder_id[0] != '\0' && !tenBit) {
+        encSpec[(id)kVTVideoEncoderSpecification_EncoderID] = [NSString stringWithUTF8String:cfg->encoder_id];
+    }
+    OSStatus err = VTCompressionSessionCreate(
+        kCFAllocatorDefault, width, height, kCMVideoCodecType_HEVC,
+        encSpec.count ? (__bridge CFDictionaryRef)encSpec : NULL, NULL, kCFAllocatorDefault,
+        encode_output_cb, (__bridge void *)encCol, &enc);
+    if (err != noErr || !enc) {
+        return @{
+            @"mode": modeName, @"ok": @NO, @"stage": @"encode_create",
+            @"status": @(err), @"frames": @(total), @"warmup": @(warmup), @"measured": @(measured)
+        };
+    }
+
+    int bitrateBps = cfg->bitrate_mbps * 1000 * 1000;
+    VTSessionSetProperty(enc, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
+    VTSessionSetProperty(enc, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(enc, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(fps));
+    VTSessionSetProperty(enc, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(gopLen));
+    VTSessionSetProperty(enc, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(bitrateBps));
+    if (tenBit) {
+        VTSessionSetProperty(enc, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel);
+    }
+    VTCompressionSessionPrepareToEncodeFrames(enc);
+
+    OSType encPixFmt = tenBit
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    NSDictionary *encPbAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(encPixFmt),
+        (id)kCVPixelBufferWidthKey: @(width),
+        (id)kCVPixelBufferHeightKey: @(height),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(enc);
+    uint64_t encT0 = monotonic_ns();
+    for (int i = 0; i < gopLen; i++) {
+        CVPixelBufferRef pb = NULL;
+        CVReturn cvr = (!tenBit && pool)
+            ? CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
+            : kCVReturnError;
+        if (cvr != kCVReturnSuccess || !pb) {
+            cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)width, (size_t)height,
+                                      encPixFmt, (__bridge CFDictionaryRef)encPbAttrs, &pb);
+        }
+        if (cvr != kCVReturnSuccess || !pb) {
+            encCol.errors += 1;
+            continue;
+        }
+        if (tenBit) fill_test_pixel_buffer_x420(pb, i);
+        else fill_test_pixel_buffer(pb, i);
+        CMTime pts = CMTimeMake(i, fps);
+        CMTime dur = CMTimeMake(1, fps);
+        NSDictionary *fProps = (i == 0)
+            ? @{ (id)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES }
+            : nil;
+        OSStatus er = VTCompressionSessionEncodeFrame(
+            enc, pb, pts, dur, (__bridge CFDictionaryRef)fProps, NULL, NULL);
+        CVPixelBufferRelease(pb);
+        if (er != noErr) encCol.errors += 1;
+    }
+    OSStatus finErr = VTCompressionSessionCompleteFrames(enc, kCMTimeInvalid);
+    uint64_t encT1 = monotonic_ns();
+    VTCompressionSessionInvalidate(enc);
+    CFRelease(enc);
+
+    if (finErr != noErr || encCol.errors > 0 || encCol.packets.count == 0) {
+        return @{
+            @"mode": modeName, @"ok": @NO, @"stage": @"encode_gop",
+            @"status": @(finErr), @"gop_encoded": @(encCol.packets.count),
+            @"encode_errors": @(encCol.errors)
+        };
+    }
+
+    NSArray<EncodedPacket *> *gop = encCol.packets;
+    const NSUInteger gopCount = gop.count;
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(gop[0].sampleBuffer);
+    if (!fmt) {
+        return @{ @"mode": modeName, @"ok": @NO, @"stage": @"format_desc" };
+    }
+
+    /* Step 2: Create HW decode session with Dpba-aligned IOSurface destination attributes. */
+    uint64_t *submitNs = (uint64_t *)calloc((size_t)total, sizeof(uint64_t));
+    uint64_t *completeNs = (uint64_t *)calloc((size_t)total, sizeof(uint64_t));
+    if (!submitNs || !completeNs) {
+        free(submitNs); free(completeNs);
+        return @{ @"mode": modeName, @"ok": @NO, @"stage": @"alloc" };
+    }
+
+    CeilingCollector *col = [[CeilingCollector alloc] init];
+    col.totalExpected = total;
+    col.warmupFrames = warmup;
+    col.submitNs = submitNs;
+    col.completeNs = completeNs;
+
+    VTDecompressionOutputCallbackRecord decCB = {
+        .decompressionOutputCallback = ceiling_output_cb,
+        .decompressionOutputRefCon = (__bridge void *)col
+    };
+    OSType decPixFmt = tenBit
+        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    int rowAlign = tenBit ? 256 : 128;
+    NSDictionary *destAttrs = @{
+        (id)kCVPixelBufferPixelFormatTypeKey: @(decPixFmt),
+        (id)kCVPixelBufferBytesPerRowAlignmentKey: @(rowAlign),
+        (id)kCVPixelBufferPlaneAlignmentKey: @(4096),
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}
+    };
+    NSDictionary *decSpec = cfg->no_hw_spec
+        ? nil
+        : @{ (id)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES };
+    VTDecompressionSessionRef dec = NULL;
+    OSStatus derr = VTDecompressionSessionCreate(
+        kCFAllocatorDefault, fmt, (__bridge CFDictionaryRef)decSpec,
+        (__bridge CFDictionaryRef)destAttrs, &decCB, &dec);
+    if (derr != noErr || !dec) {
+        free(submitNs); free(completeNs);
+        return @{
+            @"mode": modeName, @"ok": @NO, @"stage": @"decode_create",
+            @"status": @(derr)
+        };
+    }
+
+    BOOL decHwPropOK = NO;
+    BOOL decHwUsed = read_session_bool_prop(
+        dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, &decHwPropOK);
+
+    /* Step 3: Decode total frames continuously looping the pre-encoded IDR-aligned GOP. */
+    const int midIdx = warmup + measured / 2;
+    NSDictionary *vtpvMid = nil;
+    OSStatus decodeStatus = noErr;
+    NSInteger syncErrors = 0;
+    NSInteger syncDrops = 0;
+    VTDecodeFrameFlags decFlags = kVTDecodeFrame_EnableAsynchronousDecompression;
+
+    for (int i = 0; i < total; i++) {
+        EncodedPacket *src = gop[(NSUInteger)i % gopCount];
+        CMSampleTimingInfo timing = {
+            .duration = CMTimeMake(1, fps),
+            .presentationTimeStamp = CMTimeMake(i, fps),
+            .decodeTimeStamp = CMTimeMake(i, fps)
+        };
+        CMSampleBufferRef sb = NULL;
+        OSStatus cr = CMSampleBufferCreateCopyWithNewTiming(
+            kCFAllocatorDefault, src.sampleBuffer, 1, &timing, &sb);
+        if (cr != noErr || !sb) {
+            syncErrors += 1;
+            if (decodeStatus == noErr) decodeStatus = cr;
+            continue;
+        }
+        submitNs[i] = monotonic_ns();
+        VTDecodeInfoFlags flagsOut = 0;
+        OSStatus dr = VTDecompressionSessionDecodeFrame(
+            dec, sb, decFlags, (void *)(uintptr_t)i, &flagsOut);
+        CFRelease(sb);
+        if (dr != noErr) {
+            syncErrors += 1;
+            if (decodeStatus == noErr) decodeStatus = dr;
+        } else if (flagsOut & kVTDecodeInfo_FrameDropped) {
+            syncDrops += 1;
+        }
+        if (i == midIdx) {
+            vtpvMid = query_vtpv_counters();
+        }
+    }
+    OSStatus werr = VTDecompressionSessionWaitForAsynchronousFrames(dec);
+    if (werr != noErr && decodeStatus == noErr) decodeStatus = werr;
+    NSInteger totalErrors = col.errors + syncErrors;
+    NSInteger totalDrops = col.droppedFrames + syncDrops;
+
+    BOOL postHwPropOK = NO;
+    BOOL postHwUsed = read_session_bool_prop(
+        dec, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, &postHwPropOK);
+    if (postHwPropOK) {
+        decHwPropOK = YES;
+        decHwUsed = postHwUsed;
+    }
+    if (!vtpvMid) vtpvMid = query_vtpv_counters();
+    if (outMid) *outMid = vtpvMid;
+
+    VTDecompressionSessionInvalidate(dec);
+    CFRelease(dec);
+
+    /* Step 4: Compute steady-state FPS and p50/p95/max over indices [warmup .. total-1]. */
+    uint64_t steadyT0 = (warmup > 0 && completeNs[warmup - 1] > 0)
+        ? completeNs[warmup - 1]
+        : submitNs[warmup];
+    uint64_t steadyT1 = completeNs[total - 1];
+    double steadySec = (steadyT1 > steadyT0) ? (double)(steadyT1 - steadyT0) / 1e9 : 0.0;
+
+    double *frameMs = (double *)calloc((size_t)measured, sizeof(double));
+    double *latMs = (double *)calloc((size_t)measured, sizeof(double));
+    size_t nFrame = 0, nLat = 0;
+    for (int i = warmup; i < total; i++) {
+        if (completeNs[i] == 0) continue;
+        if (i > 0 && completeNs[i - 1] > 0 && completeNs[i] >= completeNs[i - 1]) {
+            frameMs[nFrame++] = (double)(completeNs[i] - completeNs[i - 1]) / 1e6;
+        } else if (submitNs[i] > 0 && completeNs[i] >= submitNs[i]) {
+            frameMs[nFrame++] = (double)(completeNs[i] - submitNs[i]) / 1e6;
+        }
+        if (submitNs[i] > 0 && completeNs[i] >= submitNs[i]) {
+            latMs[nLat++] = (double)(completeNs[i] - submitNs[i]) / 1e6;
+        }
+    }
+    qsort(frameMs, nFrame, sizeof(double), cmp_double);
+    qsort(latMs, nLat, sizeof(double), cmp_double);
+
+    double steadyFps = (steadySec > 0.0) ? (double)nFrame / steadySec : 0.0;
+    double fP50 = percentile_sorted(frameMs, nFrame, 0.50);
+    double fP95 = percentile_sorted(frameMs, nFrame, 0.95);
+    double fMax = nFrame ? frameMs[nFrame - 1] : 0.0;
+    double lP50 = percentile_sorted(latMs, nLat, 0.50);
+    double lP95 = percentile_sorted(latMs, nLat, 0.95);
+    double lMax = nLat ? latMs[nLat - 1] : 0.0;
+
+    free(frameMs);
+    free(latMs);
+    free(submitNs);
+    free(completeNs);
+
+    NSDictionary *vtpvAfter = query_vtpv_counters();
+    long long zcHitsDelta = counter_delta(vtpvBefore, vtpvAfter, @"piano-video-vt-zc-hits");
+    long long zcMissesDelta = counter_delta(vtpvBefore, vtpvAfter, @"piano-video-vt-zc-misses");
+    long long vtpvDropDelta = counter_delta(vtpvBefore, vtpvAfter, @"piano-video-vt-dropped");
+    long long vtpvErrDelta = counter_delta(vtpvBefore, vtpvAfter, @"piano-video-vt-errors");
+    id oppMid = vtpvMid[@"piano-video-vt-opp-mhz"];
+    id oppAfter = vtpvAfter[@"piano-video-vt-opp-mhz"];
+    id oppVal = ([oppMid isKindOfClass:[NSNumber class]] && [oppMid intValue] > 0) ? oppMid : oppAfter;
+    id ackUsVal = vtpvAfter[@"piano-video-vt-avg-ack-us"];
+    id ackMsVal = vtpvAfter[@"piano-video-vt-avg-ack-ms"];
+    id prefetchVal = vtpvMid[@"piano-video-vt-prefetch-depth"] ?: vtpvAfter[@"piano-video-vt-prefetch-depth"];
+
+    BOOL ok = (decodeStatus == noErr && totalErrors == 0 && totalDrops == 0 &&
+               col.decodedFrames == total && vtpvErrDelta == 0);
+    if (outOK) *outOK = ok;
+
+    NSMutableDictionary *res = [@{
+        @"mode": modeName,
+        @"ok": @(ok),
+        @"width": @(width),
+        @"height": @(height),
+        @"fps_metadata": @(fps),
+        @"ten_bit": @(tenBit != 0),
+        @"gop_frames": @(gopCount),
+        @"gop_encode_seconds": @((double)(encT1 - encT0) / 1e9),
+        @"hw_decoder_used": @(decHwUsed),
+        @"hw_decoder_prop_ok": @(decHwPropOK),
+        @"decode_status": @(decodeStatus),
+        @"frames_requested": @(total),
+        @"warmup_frames": @(warmup),
+        @"measured_frames": @(nFrame),
+        @"decoded_frames": @(col.decodedFrames),
+        @"dropped_frames": @(totalDrops),
+        @"decode_errors": @(totalErrors),
+        @"vtpv_dropped_delta": @(vtpvDropDelta),
+        @"vtpv_errors_delta": @(vtpvErrDelta),
+        @"steady_seconds": @(steadySec),
+        @"steady_fps": @(steadyFps),
+        @"frame_p50_ms": @(fP50),
+        @"frame_p95_ms": @(fP95),
+        @"frame_max_ms": @(fMax),
+        @"latency_p50_ms": @(lP50),
+        @"latency_p95_ms": @(lP95),
+        @"latency_max_ms": @(lMax),
+        @"zc_hits_delta": @(zcHitsDelta),
+        @"zc_misses_delta": @(zcMissesDelta),
+        @"surface_is_iosurface": @(col.hasIOSurface),
+        @"surface_format": fourcc_string(col.surfaceFormat),
+        @"surface_planes": @(col.surfacePlanes),
+        @"surface_p0_stride": @(col.surfaceP0Stride),
+        @"surface_p0_align_mod_4k": @(col.surfaceP0Align),
+        @"surface_uv_offset": @(col.surfaceUvOffset)
+    } mutableCopy];
+    if (oppVal) res[@"opp_mhz"] = oppVal;
+    if (ackUsVal) res[@"avg_ack_us"] = ackUsVal;
+    if (ackMsVal) res[@"avg_ack_ms"] = ackMsVal;
+    if (prefetchVal) res[@"prefetch_depth"] = prefetchVal;
+    return res;
+}
+
 static NSDictionary *codec_stats_to_dict(CodecStats *s) {
     return @{
         @"codec": s.name ?: @"",
@@ -800,6 +1257,72 @@ int main(int argc, char **argv) {
         NSDictionary *pvBefore = query_pianovideo_counters();
         NSMutableArray<CodecStats *> *results = [NSMutableArray array];
         BOOL allOK = YES;
+
+        if (cfg.decode_ceiling) {
+            NSDictionary *vtpvMid = nil;
+            BOOL ceilOK = NO;
+            NSDictionary *ceil = run_decode_ceiling(&cfg, vtpvBefore, &vtpvMid, &ceilOK);
+            NSDictionary *vtpvAfter = query_vtpv_counters();
+            NSDictionary *pvAfter = query_pianovideo_counters();
+            NSDictionary *vtpvDelta = compute_vtpv_delta(vtpvBefore, vtpvAfter);
+            NSDictionary *report = @{
+                @"tool": @"video-vt-bench",
+                @"mode": @"decode-ceiling",
+                @"all_ok": @(ceilOK),
+                @"ceiling": ceil,
+                @"vtpv_delta": vtpvDelta,
+                @"vtpv_before": vtpvBefore,
+                @"vtpv_mid": vtpvMid ?: @{},
+                @"vtpv_after": vtpvAfter,
+                @"pianovideo_before": pvBefore,
+                @"pianovideo_after": pvAfter
+            };
+            NSError *jerr = nil;
+            NSData *jdata = [NSJSONSerialization dataWithJSONObject:report
+                                                          options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                            error:&jerr];
+            NSString *jstr = jdata ? [[NSString alloc] initWithData:jdata encoding:NSUTF8StringEncoding] : @"{}";
+            if (cfg.json_only) {
+                printf("%s\n", jstr.UTF8String);
+            } else {
+                NSString *oppStr = ceil[@"opp_mhz"] ? [ceil[@"opp_mhz"] description] : @"n/a";
+                NSString *ackStr = ceil[@"avg_ack_us"] ? [ceil[@"avg_ack_us"] description] : @"n/a";
+                NSString *pfStr = ceil[@"prefetch_depth"] ? [ceil[@"prefetch_depth"] description] : @"n/a";
+                printf("[ceiling] mode=%s ok=%s hw=%s frames=%d warmup=%d measured=%d fps=%.2f "
+                       "frame_ms(p50=%.2f p95=%.2f max=%.2f) lat_ms(p50=%.2f p95=%.2f max=%.2f) "
+                       "zc=%lld/%lld opp_mhz=%s avg_ack_us=%s prefetch=%s dropped=%d errors=%d "
+                       "surf(ios=%s fmt=%s planes=%lu p0_stride=%lu p0_mod4k=%lu uv_off=%lu)\n",
+                       [ceil[@"mode"] ?: @"?" description].UTF8String,
+                       ceilOK ? "yes" : "no",
+                       [ceil[@"hw_decoder_prop_ok"] boolValue]
+                           ? ([ceil[@"hw_decoder_used"] boolValue] ? "yes" : "no") : "?",
+                       [ceil[@"frames_requested"] intValue],
+                       [ceil[@"warmup_frames"] intValue],
+                       [ceil[@"measured_frames"] intValue],
+                       [ceil[@"steady_fps"] doubleValue],
+                       [ceil[@"frame_p50_ms"] doubleValue],
+                       [ceil[@"frame_p95_ms"] doubleValue],
+                       [ceil[@"frame_max_ms"] doubleValue],
+                       [ceil[@"latency_p50_ms"] doubleValue],
+                       [ceil[@"latency_p95_ms"] doubleValue],
+                       [ceil[@"latency_max_ms"] doubleValue],
+                       [ceil[@"zc_hits_delta"] longLongValue],
+                       [ceil[@"zc_misses_delta"] longLongValue],
+                       oppStr.UTF8String,
+                       ackStr.UTF8String,
+                       pfStr.UTF8String,
+                       [ceil[@"dropped_frames"] intValue],
+                       [ceil[@"decode_errors"] intValue],
+                       [ceil[@"surface_is_iosurface"] boolValue] ? "yes" : "no",
+                       [ceil[@"surface_format"] ?: @"?" description].UTF8String,
+                       (unsigned long)[ceil[@"surface_planes"] unsignedLongValue],
+                       (unsigned long)[ceil[@"surface_p0_stride"] unsignedLongValue],
+                       (unsigned long)[ceil[@"surface_p0_align_mod_4k"] unsignedLongValue],
+                       (unsigned long)[ceil[@"surface_uv_offset"] unsignedLongValue]);
+                printf("--- JSON ---\n%s\n", jstr.UTF8String);
+            }
+            return ceilOK ? 0 : 1;
+        }
 
         if (cfg.do_h264) {
             CodecStats *s = run_codec_roundtrip(@"h264", kCMVideoCodecType_H264, &cfg);
