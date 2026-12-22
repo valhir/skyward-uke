@@ -39,6 +39,7 @@
 - `sm8750-bt-lemask=0|1`：是否在 HCI LE Set Event Mask 中并入 Data Length Change 与 PHY Update Complete（默认 `1`，也可通过 `sysctl machdep.sm8750_bt_lemask` 动态切换）。
 - `sm8750-bt-sco-mode=1|0`：对 `voice=0x0063` 是否启用片上硬件 `mSBC (0x05)` ↔ `16-bit Linear PCM (0x04)` over HCI 转换（默认 `1`；设为 `0` 退回透明透传 `0x03`）。
 - `sm8750-bt-synth-le-ready=0|1`（默认 `1`）：是否启用 LE ready 合成辅助。
+- `sm8750-bt-sleep-off=0|1`（默认 `1`）：系统休眠时强制完整下电并在唤醒后重新初始化（需保留供电时显式传 `sm8750-bt-sleep-off=0`）。
 
 ## 测试与构建
 

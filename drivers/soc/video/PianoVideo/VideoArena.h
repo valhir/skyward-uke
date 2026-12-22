@@ -12,7 +12,9 @@ inline bool buildArena(vsmmu::Tables &t, const Layout &layout, const uint64_t *p
 {
   const unsigned l3Count = layout.arenaBytes / (2u * 1024u * 1024u);
   const unsigned needL2Hi = (l3Count > 510u) ? 1u : 0u;
-  if (!l3Count || t.pageCount < 4u + l3Count + needL2Hi || layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
+  if (layout.baseIova != kArenaBase || !layout.arenaBytes || layout.arenaBytes > kMaxArenaBytes ||
+      (layout.arenaBytes & 0x1fffffu) != 0 || !l3Count || l3Count > 1022u ||
+      t.pageCount < 4u + l3Count + needL2Hi || layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
     return false;
   uint64_t *l2 = t.cpu + 512;
   const unsigned loCount = needL2Hi ? 510u : l3Count;
@@ -48,9 +50,42 @@ inline bool mapArenaSlice(vsmmu::Tables &t, unsigned &nextPage, const Layout &la
       layout.arenaPages != layout.arenaBytes / kVideoIommuGranule)
     return false;
 
+  // Phase 1: validate all mapped pages and table-page budget before mutating descriptors or nextPage.
+  unsigned neededTables = 0;
+  bool needL2Alloc[4] = {};
+  uint64_t l3Seen[2][8] = {};
   for (unsigned i = 0; i < layout.arenaPages; ++i) {
     if (!layout.mapped(i)) continue;
     if (!isXnuDramPage(pages[i])) return false;
+    const uint32_t iova = layout.baseIova + i * kVideoIommuGranule;
+    const unsigned l1i = iova >> 30;
+    const unsigned l2i = (iova >> 21) & 511u;
+    if (l1i < 2u || l1i > 3u) return false;
+    const bool hasL2 = (t.cpu[l1i] & 3u) == vsmmu::kDescTable;
+    if (!hasL2 && !needL2Alloc[l1i]) {
+      needL2Alloc[l1i] = true;
+      ++neededTables;
+    }
+    const unsigned l1Off = l1i - 2u;
+    const uint64_t l2Bit = 1ull << (l2i & 63u);
+    if (!(l3Seen[l1Off][l2i >> 6] & l2Bit)) {
+      l3Seen[l1Off][l2i >> 6] |= l2Bit;
+      if (!hasL2) {
+        ++neededTables;
+      } else {
+        const int l2Idx = vsmmu::findTablePage(t, t.cpu[l1i]);
+        if (l2Idx < 0) return false;
+        const uint64_t *l2 = t.cpu + unsigned(l2Idx) * 512u;
+        if ((l2[l2i] & 3u) != vsmmu::kDescTable) ++neededTables;
+        else if (vsmmu::findTablePage(t, l2[l2i]) < 0) return false;
+      }
+    }
+  }
+  if (nextPage > t.pageCount || neededTables > t.pageCount - nextPage) return false;
+
+  // Phase 2: commit L2/L3 tables and leaves; guaranteed not to fail partway from hole or table exhaustion.
+  for (unsigned i = 0; i < layout.arenaPages; ++i) {
+    if (!layout.mapped(i)) continue;
     const uint32_t iova = layout.baseIova + i * kVideoIommuGranule;
     const unsigned l1i = iova >> 30;
     const unsigned l2i = (iova >> 21) & 511u;

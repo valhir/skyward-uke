@@ -304,8 +304,10 @@ struct SessionScheduler {
       if (req.is8K) {
         zBase = zcLowBase; // 8K uses exclusive dual-window [0x28000000, ...) + [0xd2000000, ...)
       } else {
-        const uint32_t zBytes = ZcSlots * req.zcSlotStride;
-        if (!allocZcWindow(zBytes, zBase, ignoreSlot)) return AdmitError::OverBudget;
+        if (zcLowEnd < zcLowBase) return AdmitError::OverBudget;
+        const uint64_t zBytes64 = uint64_t(ZcSlots) * uint64_t(req.zcSlotStride);
+        if (zBytes64 > uint64_t(zcLowEnd - zcLowBase)) return AdmitError::OverBudget;
+        if (!allocZcWindow(uint32_t(zBytes64), zBase, ignoreSlot)) return AdmitError::OverBudget;
       }
     }
     if (outSlot) *outSlot = unsigned(freeIdx);

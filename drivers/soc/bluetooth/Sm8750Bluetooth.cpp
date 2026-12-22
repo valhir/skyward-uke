@@ -125,7 +125,7 @@ void readArgs()
   gArgs.stop = bootArg("sm8750-bt-stop", 0);
   gArgs.scoMode = bootArg("sm8750-bt-sco-mode", 1) ? 1u : 0u;
   gArgs.synthLeReady = bootArg("sm8750-bt-synth-le-ready", 1) ? 1u : 0u;
-  gArgs.sleepOff = bootArg("sm8750-bt-sleep-off", 0) ? 1u : 0u;
+  gArgs.sleepOff = bootArg("sm8750-bt-sleep-off", 1) ? 1u : 0u;
   if (gArgs.level == 5) {
     // /dev/cu.BLTH presents an initialized H4 stream; runtime Qualcomm IBS bytes are
     // handled and stripped before forwarding frames to the POSIX TTY client.
