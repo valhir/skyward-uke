@@ -425,6 +425,7 @@ void publish()
     gService->setProperty("piano-dpu-panel-level", gA.panel, 32);
     gService->setProperty("piano-dpu-cold-sleeps", gColdSleeps, 32);
     gService->setProperty("piano-dpu-cold-wakes", gColdWakes, 32);
+    gService->setProperty("piano-dpu-cold-failures", gColdFailures, 32);
     gService->setProperty("piano-dpu-cold-fail-reason", gColdFailReason ? gColdFailReason : "");
   }
   if ((gA.pcc || gA.nightShift) && gPccLastValid) {
@@ -749,9 +750,10 @@ bool coldInitRuntime()
     return false;
   }
   gColdFailReason = "";
-  note("panel: level 2 ready (ldob8=%#x %u mV, mmcx.lvl=%#x hlvl=%u, DISP_RSC=%#llx id=%08x cfg=%08x)",
+  note("panel: level 2 ready (ldob8=%#x %u mV, mmcx.lvl=%#x hlvl=%u, DISP_RSC=%#llx id=%08x cfg=%08x tcs=%u amc=%u)",
        gColdRt.vddioAddr, coldio::kVddioMillivolts, gColdRt.mmcxArc.addr, gColdRt.savedMmcxHlvl,
-       (unsigned long long)cold::kDispRsc, gColdRt.rscSnap.id, gColdRt.rscSnap.hdrConfig);
+       (unsigned long long)cold::kDispRsc, gColdRt.rscSnap.id, gColdRt.rscSnap.hdrConfig, gColdRt.rscSnap.numTcs,
+       gColdRt.rscSnap.amcCount);
   return true;
 }
 
@@ -760,6 +762,15 @@ bool panelSleep()
   if (gAsleep || gPanelBroken) return false;
   flipPanelBegin();
   if (gA.panel == cold::kPanelSleepCold && gColdRt.ready && gColdSnap) {
+    // Pre-check shared MMCX contention BEFORE blanking the panel or tearing down DSI/PHY/GDSC.
+    bool mmcxBusy = false;
+    if (const char *busyWhy = coldio::mmcxContentionReason(gColdRt, &mmcxBusy)) {
+      flipPanelEnd(false);
+      note("panel: cold sleep skipped before blank (%s, busy=%u)", busyWhy, unsigned(mmcxBusy));
+      coldFailFallback(busyWhy, !mmcxBusy);
+      publish();
+      return false;
+    }
     const char *capWhy = nullptr;
     if (!cold::capture(gColdIo, gColdCfg, cold::kMdssDepth, *gColdSnap, &capWhy)) {
       flipPanelEnd(false);
@@ -847,6 +858,20 @@ bool panelWake()
          on.pllDiffer[1], on.dsiDiffer[0], on.dsiDiffer[1], on.dpuDiffer, on.stores, on.refused);
     if (gColdRt.mmcxDropped || gColdRt.drv2SleepDropped || gColdRt.dispRscDropped) {
       (void)coldio::mmcxVote(gColdRt, gColdBackend, true);
+    }
+    const bool lockBusyOnly = gColdRt.lastMmcxBusy && !gColdRt.vddioOn && gColdRt.mmcxDropped &&
+                              strcmp(on.step, "DISP_RSC/MMCX vote on") == 0;
+    if (lockBusyOnly) {
+      // Failed strictly on shared MMCX lock contention before touching DISPCC/MDSS/PHY/O81;
+      // keep display marked cold-asleep so a subsequent wake retry can succeed cleanly.
+      gAsleep = true;
+      gColdActiveSleep = true;
+      gEnginesStopped = true;
+      gScanoutActive = false;
+      flipPanelEnd(false);
+      coldFailFallback(why ? why : "shared MM vote lock busy", false);
+      publish();
+      return false;
     }
     const bool live = reread("cold-wake");
     gPanelBroken = true;

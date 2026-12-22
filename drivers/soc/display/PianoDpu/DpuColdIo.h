@@ -4,10 +4,17 @@
 //   - Shared DRV-2 MMCX coordination via Sm8750MmVotes (slot SM8750_MM_DISPLAY = 2) and XNU's
 //     piano_rpmh_write_batch() (which owns the DRV-2 lock internally; never touches DRV-2 TCS directly).
 //   - DISP_RSC DRV-0 (0x0af20000, tcs-offset 0x1c00, tcs-stride 0x150, RSC v3) read-only probe,
-//     snapshot, idle AMC TCS drop/restore with readback check & bounded completion poll, and rollback.
+//     strict HDR_00c (num_tcs / ncpt) decoding, SLEEP/WAKE pinned-vote check, and safe handling:
+//       * On SM8635 live hardware (HDR_00c = 0x80000002 -> num_tcs=2, ncpt=16; FDT ACTIVE_ONLY=0,
+//         SLEEP=1, WAKE=1, CONTROL=0), DISP_RSC has NO AMC slots. NEVER trigger AMC on slot 0/1;
+//         MMCX drop/restore executes solely through shared DRV-2 (piano_rpmh_write_batch).
+//       * On AMC-capable RSC v3 configurations (num_tcs >= 4), AMC uses IRQ_ENABLE |= bit,
+//         checks IRQ_STATUS & bit == 0 before trigger, polls fresh IRQ_STATUS & bit, and cleans up
+//         in order: AMC_TRIGGER -> AMC_ENABLE -> CMD_ENABLE -> IRQ_CLEAR -> restore origIrqEn.
 //
 // Clean-room BSD-2-Clause-Patent. No raw SPMI writes. Fail-closed on any missing resource,
-// non-v3 ID, busy/stuck TCS, active other-client MMCX vote, readback mismatch, or poll timeout.
+// non-v3 ID, invalid HDR_00c, pinned SLEEP/WAKE mmcx vote, active other-client MMCX vote,
+// readback mismatch, or poll timeout.
 #pragma once
 
 #include <stdint.h>
@@ -42,9 +49,10 @@ constexpr const char *kMmcxName = "mmcx.lvl";
 constexpr uint32_t kMmcxDisplayVlvl = 0x140u;
 constexpr uint32_t kDisplayTag = 0x44495350u;   // "DISP"
 constexpr unsigned kDisplayClient = SM8750_MM_DISPLAY;
-constexpr uint32_t kMmLockBoundMs = 100u;
+constexpr uint32_t kMmLockBoundMs = Sm8750MmDefaultBoundMs;
 
 // DISP_RSC DRV-0 (0x0af20000, tcs-offset 0x1c00, tcs-stride 0x150, RSC v3.0.2 verified in winZ17).
+// Live SM8635 HDR_00c = 0x80000002 -> num_tcs = 2, ncpt = 16 (FDT: ACTIVE_ONLY=0, SLEEP=1, WAKE=1, CONTROL=0).
 constexpr uint32_t kDispRscMapBytes = 0x4000u;
 constexpr uint32_t kDispRscId = 0x00u;
 constexpr uint32_t kDispRscConfig = 0x0cu;
@@ -59,22 +67,21 @@ constexpr uint32_t kDispRscTcsCmdEn = 0x2cu;
 constexpr uint32_t kDispRscTcsMsgId = 0x34u;
 constexpr uint32_t kDispRscTcsAddr = 0x38u;
 constexpr uint32_t kDispRscTcsData = 0x3cu;
-constexpr uint32_t kDispRscTcsCmdSt = 0x40u;
 constexpr uint32_t kDispRscTcsCmdStride = 24u;
-constexpr uint32_t kDispRscAmcCount = 2u;    // TCS 0..1: AMC
-constexpr uint32_t kDispRscSleepSlot = 2u;   // TCS 2: SLEEP
-constexpr uint32_t kDispRscWakeSlot = 3u;    // TCS 3: WAKE
-constexpr uint32_t kDispRscTotalTcs = 4u;
-constexpr uint32_t kDispRscMaxCmds = 4u;
+constexpr uint32_t kDispRscMaxAmcCount = 2u;
+constexpr uint32_t kDispRscMaxTotalTcs = 4u;
+constexpr uint32_t kDispRscMaxSnapCmds = 4u;
 constexpr uint32_t kDispRscMsgIdWrite = 0x00010108u;
-constexpr uint32_t kDispRscCmdComplete = 0x00010100u;
 constexpr uint32_t kDispRscAmcEnable = 1u << 16;
 constexpr uint32_t kDispRscAmcTrigger = 1u << 24;
 constexpr unsigned kDispRscReadbackTries = 100u;
 constexpr unsigned kDispRscCompletePolls = 100u;   // 100 * 1 ms = 100 ms max
 
-static_assert(cold::kDispRscTcsOffset + kDispRscTotalTcs * cold::kDispRscTcsStride <= kDispRscMapBytes,
-              "DISP_RSC map window must cover all 4 TCS slots");
+static_assert(cold::kDispRscTcsOffset + kDispRscMaxTotalTcs * cold::kDispRscTcsStride <= kDispRscMapBytes,
+              "DISP_RSC map window must cover up to 4 TCS slots");
+
+constexpr uint32_t dispRscNumTcs(uint32_t hdrConfig) { return hdrConfig & 0x3fu; }
+constexpr uint32_t dispRscNcpt(uint32_t hdrConfig) { return (hdrConfig >> 27) & 0x1fu; }
 
 constexpr uint32_t dispRscTcsBase(unsigned slot)
 {
@@ -93,18 +100,23 @@ struct DispRscTcsSnapshot {
   uint32_t cmdEn = 0;
   uint32_t wait = 0;
   uint32_t status = 0;
-  uint32_t cmdMsgId[kDispRscMaxCmds] = {};
-  uint32_t cmdAddr[kDispRscMaxCmds] = {};
-  uint32_t cmdData[kDispRscMaxCmds] = {};
+  uint32_t cmdMsgId[kDispRscMaxSnapCmds] = {};
+  uint32_t cmdAddr[kDispRscMaxSnapCmds] = {};
+  uint32_t cmdData[kDispRscMaxSnapCmds] = {};
 };
 
 struct DispRscSnapshot {
   bool valid = false;
   uint32_t id = 0;
   uint32_t hdrConfig = 0;
+  uint32_t numTcs = 0;
+  uint32_t ncpt = 0;
+  uint32_t amcCount = 0;    // 0 on SM8635 live DISP_RSC (SLEEP=1, WAKE=1 only)
+  uint32_t sleepSlot = 0;
+  uint32_t wakeSlot = 1;
   uint32_t irqEnable = 0;
   uint32_t irqStatus = 0;
-  DispRscTcsSnapshot tcs[kDispRscTotalTcs] = {};
+  DispRscTcsSnapshot tcs[kDispRscMaxTotalTcs] = {};
 };
 
 struct Runtime {
@@ -113,9 +125,9 @@ struct Runtime {
   bool mmcxDropped = false;
   bool drv2SleepDropped = false;
   bool dispRscDropped = false;
-  bool lastMmcxBusy = false;   // true when drop was skipped only because another MM client holds MMCX
+  bool lastMmcxBusy = false;   // true when drop/wake hit MMCX contention or shared lock busy
   bool vddioOn = true;
-  bool dispRscStuck[kDispRscAmcCount] = {};
+  bool dispRscStuck[kDispRscMaxAmcCount] = {};
 
   uint32_t vddioAddr = 0;
   Sm8750MmArc mmcxArc = {};
@@ -191,14 +203,35 @@ bool snapshotDispRsc(Backend &b, const Runtime &rt, DispRscSnapshot *out, const 
     if (why) *why = "DISP_RSC DRV-0 invalid config";
     return false;
   }
+  s.numTcs = dispRscNumTcs(s.hdrConfig);
+  s.ncpt = dispRscNcpt(s.hdrConfig);
+  if (s.numTcs < 2u || s.numTcs > 16u || s.ncpt == 0u || s.ncpt > 16u) {
+    if (why) *why = "DISP_RSC DRV-0 invalid num_tcs/ncpt";
+    return false;
+  }
+  // SM8635 live DISP_RSC (HDR_00c=0x80000002 -> num_tcs=2, ncpt=16) has NO AMC slots:
+  // FDT tcs-config is ACTIVE_ONLY=0, SLEEP=1, WAKE=1, CONTROL=0.
+  if (s.numTcs >= 4u) {
+    s.amcCount = kDispRscMaxAmcCount;
+    s.sleepSlot = 2u;
+    s.wakeSlot = 3u;
+  } else {
+    s.amcCount = 0u;
+    s.sleepSlot = 0u;
+    s.wakeSlot = 1u;
+  }
+
   s.irqEnable = b.rscRd(kDispRscIrqEnable);
   s.irqStatus = b.rscRd(kDispRscIrqStatus);
   if (s.irqEnable == 0xffffffffu || s.irqStatus == 0xffffffffu) {
     if (why) *why = "DISP_RSC DRV-0 IRQ regs unreadable";
     return false;
   }
-  bool anyAmcIdle = false;
-  for (unsigned slot = 0; slot < kDispRscTotalTcs; ++slot) {
+
+  const uint32_t slotCount = s.numTcs < kDispRscMaxTotalTcs ? s.numTcs : kDispRscMaxTotalTcs;
+  const uint32_t validCmdMask = s.ncpt >= 32u ? 0xffffffffu : ((1u << s.ncpt) - 1u);
+  bool anyAmcIdle = (s.amcCount == 0u);
+  for (unsigned slot = 0; slot < slotCount; ++slot) {
     const uint32_t base = dispRscTcsBase(slot);
     DispRscTcsSnapshot &t = s.tcs[slot];
     t.wait = b.rscRd(base + kDispRscTcsWait);
@@ -209,26 +242,38 @@ bool snapshotDispRsc(Backend &b, const Runtime &rt, DispRscSnapshot *out, const 
       if (why) *why = "DISP_RSC DRV-0 TCS unreadable";
       return false;
     }
-    if (slot < kDispRscAmcCount) {
+    if (slot < s.amcCount) {
       if (!rt.dispRscStuck[slot] && t.ctrl == 0u && t.cmdEn == 0u && t.wait == 0u && t.status == 1u &&
           (s.irqStatus & (1u << slot)) == 0u) {
         anyAmcIdle = true;
       }
-    } else if (t.cmdEn != 0u) {
-      // Snapshot SLEEP/WAKE TCS entries up to kDispRscMaxCmds; refuse if a non-zero mmcx.lvl vote is pinned there.
-      if (t.cmdEn & ~((1u << kDispRscMaxCmds) - 1u)) {
-        if (why) *why = "DISP_RSC SLEEP/WAKE TCS has unsupported cmd mask";
-        return false;
-      }
-      for (unsigned i = 0; i < kDispRscMaxCmds; ++i) {
-        if (!(t.cmdEn & (1u << i))) continue;
-        const uint32_t c = base + i * kDispRscTcsCmdStride;
-        t.cmdMsgId[i] = b.rscRd(c + kDispRscTcsMsgId);
-        t.cmdAddr[i] = b.rscRd(c + kDispRscTcsAddr);
-        t.cmdData[i] = b.rscRd(c + kDispRscTcsData);
-        if (t.cmdAddr[i] == rt.mmcxArc.addr && t.cmdData[i] != 0u) {
-          if (why) *why = "DISP_RSC SLEEP/WAKE TCS holds mmcx vote";
+    } else if (slot == s.sleepSlot || slot == s.wakeSlot) {
+      if (t.cmdEn != 0u) {
+        if (t.cmdEn & ~validCmdMask) {
+          if (why) *why = "DISP_RSC SLEEP/WAKE TCS has unsupported cmd mask";
           return false;
+        }
+        // Scan all enabled slots up to ncpt; refuse if a non-zero mmcx.lvl vote is pinned there.
+        for (unsigned i = 0; i < s.ncpt; ++i) {
+          if (!(t.cmdEn & (1u << i))) continue;
+          const uint32_t cmdOff = i * kDispRscTcsCmdStride;
+          if (cmdOff + kDispRscTcsData >= cold::kDispRscTcsStride) {
+            if (why) *why = "DISP_RSC SLEEP/WAKE TCS cmd out of bounds";
+            return false;
+          }
+          const uint32_t c = base + cmdOff;
+          const uint32_t msgId = b.rscRd(c + kDispRscTcsMsgId);
+          const uint32_t addr = b.rscRd(c + kDispRscTcsAddr);
+          const uint32_t data = b.rscRd(c + kDispRscTcsData);
+          if (i < kDispRscMaxSnapCmds) {
+            t.cmdMsgId[i] = msgId;
+            t.cmdAddr[i] = addr;
+            t.cmdData[i] = data;
+          }
+          if (addr == rt.mmcxArc.addr && data != 0u) {
+            if (why) *why = "DISP_RSC SLEEP/WAKE TCS holds mmcx vote";
+            return false;
+          }
         }
       }
     }
@@ -242,9 +287,17 @@ bool snapshotDispRsc(Backend &b, const Runtime &rt, DispRscSnapshot *out, const 
   return true;
 }
 
+// RSC v3 AMC transaction (only ever called when rt.rscSnap.amcCount > 0; never touches SLEEP/WAKE slots).
+// Sequence: enable IRQ_ENABLE |= bit, verify IRQ_STATUS & bit == 0 before trigger, program MSGID/ADDR/DATA/
+// CMD_ENABLE/AMC_ENABLE, trigger AMC_TRIGGER, poll fresh IRQ_STATUS & bit, then clean up in order:
+// AMC_TRIGGER off -> AMC_ENABLE off -> CMD_ENABLE off -> IRQ_CLEAR -> restore origIrqEn.
 template <class Backend>
 bool dispRscSendAmc(Backend &b, Runtime &rt, uint32_t addr, uint32_t data)
 {
+  if (!rt.rscSnap.valid || rt.rscSnap.amcCount == 0u) {
+    rt.lastError = "DISP_RSC has no AMC TCS";
+    return false;
+  }
   if (!addr || (addr & 3u) != 0u || data > 0xffu) {
     rt.lastError = "DISP_RSC invalid AMC command";
     return false;
@@ -254,8 +307,9 @@ bool dispRscSendAmc(Backend &b, Runtime &rt, uint32_t addr, uint32_t data)
     rt.lastError = "DISP_RSC IRQ_STATUS unreadable";
     return false;
   }
-  unsigned slot = kDispRscAmcCount;
-  for (unsigned t = 0; t < kDispRscAmcCount; ++t) {
+  const unsigned limit = rt.rscSnap.amcCount < kDispRscMaxAmcCount ? rt.rscSnap.amcCount : kDispRscMaxAmcCount;
+  unsigned slot = limit;
+  for (unsigned t = 0; t < limit; ++t) {
     if (rt.dispRscStuck[t]) continue;
     const uint32_t base = dispRscTcsBase(t);
     if (b.rscRd(base + kDispRscTcsCtrl) == 0u &&
@@ -267,7 +321,7 @@ bool dispRscSendAmc(Backend &b, Runtime &rt, uint32_t addr, uint32_t data)
       break;
     }
   }
-  if (slot == kDispRscAmcCount) {
+  if (slot == limit) {
     rt.lastError = "DISP_RSC no idle AMC TCS";
     return false;
   }
@@ -279,17 +333,20 @@ bool dispRscSendAmc(Backend &b, Runtime &rt, uint32_t addr, uint32_t data)
     return false;
   }
 
-  bool ok = rscWrChecked(b, kDispRscIrqEnable, origIrqEn & ~bit) &&
+  // Confirm IRQ_STATUS bit is still clear immediately before arming and enable completion IRQ bit.
+  if ((b.rscRd(kDispRscIrqStatus) & bit) != 0u) {
+    rt.lastError = "DISP_RSC AMC IRQ already pending";
+    return false;
+  }
+  bool ok = rscWrChecked(b, kDispRscIrqEnable, origIrqEn | bit) &&
             rscWrChecked(b, base + kDispRscTcsMsgId, kDispRscMsgIdWrite) &&
             rscWrChecked(b, base + kDispRscTcsAddr, addr) &&
             rscWrChecked(b, base + kDispRscTcsData, data) &&
-            rscWrChecked(b, base + kDispRscTcsWait, 1u) &&
             rscWrChecked(b, base + kDispRscTcsCmdEn, 1u) &&
             rscWrChecked(b, base + kDispRscTcsCtrl, kDispRscAmcEnable);
   if (!ok) {
     (void)rscWrChecked(b, base + kDispRscTcsCtrl, 0u);
     (void)rscWrChecked(b, base + kDispRscTcsCmdEn, 0u);
-    (void)rscWrChecked(b, base + kDispRscTcsWait, 0u);
     const uint32_t curIrq = b.rscRd(kDispRscIrqEnable);
     if (curIrq != 0xffffffffu) (void)rscWrChecked(b, kDispRscIrqEnable, (curIrq & ~bit) | (origIrqEn & bit));
     rt.lastError = "DISP_RSC AMC readback mismatch";
@@ -299,33 +356,34 @@ bool dispRscSendAmc(Backend &b, Runtime &rt, uint32_t addr, uint32_t data)
   if (!b.rscWr(base + kDispRscTcsCtrl, kDispRscAmcEnable | kDispRscAmcTrigger)) {
     (void)rscWrChecked(b, base + kDispRscTcsCtrl, 0u);
     (void)rscWrChecked(b, base + kDispRscTcsCmdEn, 0u);
-    (void)rscWrChecked(b, base + kDispRscTcsWait, 0u);
-    (void)rscWrChecked(b, kDispRscIrqEnable, origIrqEn);
+    (void)rscWrChecked(b, kDispRscIrqEnable, (b.rscRd(kDispRscIrqEnable) & ~bit) | (origIrqEn & bit));
     rt.lastError = "DISP_RSC AMC trigger write failed";
     return false;
   }
 
+  // Poll fresh IRQ_STATUS & bit (and IDLE status) instead of stale CMD_STATUS words.
   bool done = false;
   for (unsigned p = 0; p < kDispRscCompletePolls; ++p) {
-    const uint32_t st = b.rscRd(base + kDispRscTcsStatus);
-    const uint32_t cmdSt = b.rscRd(base + kDispRscTcsCmdSt);
-    if (st == 1u && cmdSt != 0xffffffffu && (cmdSt & kDispRscCmdComplete) == kDispRscCmdComplete) {
+    const uint32_t curIrqSt = b.rscRd(kDispRscIrqStatus);
+    if (curIrqSt != 0xffffffffu && (curIrqSt & bit) != 0u && b.rscRd(base + kDispRscTcsStatus) == 1u) {
       done = true;
       break;
     }
     b.sleepMs(1u);
   }
   if (!done) {
-    // Leave TCS triggered with IRQ masked as evidence; never reuse this slot.
+    // Leave TCS triggered as evidence with IRQ bit masked; never reuse this slot.
+    const uint32_t curIrq = b.rscRd(kDispRscIrqEnable);
+    if (curIrq != 0xffffffffu) (void)b.rscWr(kDispRscIrqEnable, curIrq & ~bit);
     rt.dispRscStuck[slot] = true;
     rt.lastError = "DISP_RSC AMC completion timeout";
     return false;
   }
 
+  // Cleanup order: AMC_TRIGGER off -> AMC_ENABLE off -> CMD_ENABLE off -> IRQ_CLEAR -> restore origIrqEn.
   const bool clean = rscWrChecked(b, base + kDispRscTcsCtrl, kDispRscAmcEnable) &&
                      rscWrChecked(b, base + kDispRscTcsCtrl, 0u) &&
-                     rscWrChecked(b, base + kDispRscTcsCmdEn, 0u) &&
-                     rscWrChecked(b, base + kDispRscTcsWait, 0u);
+                     rscWrChecked(b, base + kDispRscTcsCmdEn, 0u);
   (void)b.rscWr(kDispRscIrqClear, bit);
   const uint32_t nowIrq = b.rscRd(kDispRscIrqEnable);
   const bool irqOk = nowIrq != 0xffffffffu &&
@@ -363,7 +421,7 @@ struct MmVoteCtx {
   static void sleepMs(void *c, uint32_t ms) { static_cast<MmVoteCtx *>(c)->b->sleepMs(ms); }
 };
 
-// ------------------------------------------------------------------------------- init / vddio / mmcxVote
+// ------------------------------------------------------------------------------- init / contention / vddio / mmcxVote
 // Probes cmd-db ("ldob8", "mmcx.lvl"), probes/snapshots DISP_RSC DRV-0, and registers
 // display's active MMCX vote via shared Sm8750MmVotes (DRV-2). Never pins monotonic floor[].
 template <class Backend>
@@ -412,6 +470,36 @@ bool init(Runtime &rt, Backend &b, const uint8_t *cmdDb, uint32_t cmdDbBytes)
   return true;
 }
 
+// Non-blocking pre-sleep check called BEFORE blanking the panel or tearing down DSI/PHY/GDSC.
+// Returns nullptr when clear to enter Level 2 cold sleep, or a reason string (with *busy=true
+// for transient contention so callers skip cleanly without screen glitch or degrading Level 2).
+inline const char *mmcxContentionReason(Runtime &rt, bool *busy)
+{
+  if (busy) *busy = false;
+  if (!rt.ready || !rt.mmcxRegistered || !rt.mmVotes.words || !rt.mmVotes.lock) {
+    return "MMCX runtime not ready";
+  }
+  uint32_t expected = 0u;
+  if (!__atomic_compare_exchange_n(rt.mmVotes.lock, &expected, kDisplayTag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (busy) *busy = true;
+    rt.lastMmcxBusy = true;
+    rt.lastError = "shared MM vote lock busy";
+    return rt.lastError;
+  }
+  const char *why = nullptr;
+  const uint32_t valid = sm8750_mm_load(&rt.mmVotes.words[SM8750_MM_SENT_VALID]);
+  if (!(valid & (1u << SM8750_MM_MMCX))) {
+    why = "mmcx sent cache invalid";
+  } else if (sm8750_mm_holders(&rt.mmVotes, SM8750_MM_MMCX) & ~(1u << kDisplayClient)) {
+    if (busy) *busy = true;
+    rt.lastMmcxBusy = true;
+    why = "mmcx held by another client";
+  }
+  sm8750_mm_unlock(&rt.mmVotes);
+  if (why) rt.lastError = why;
+  return why;
+}
+
 // pmxr2230_l8 ("ldob8", 1900 mV) enable/disable via apps DRV-2 (piano_rpmh_write_batch).
 template <class Backend>
 bool vddioVote(Runtime &rt, Backend &b, bool on)
@@ -439,15 +527,16 @@ bool vddioVote(Runtime &rt, Backend &b, bool on)
   return true;
 }
 
-// Safe coordinated MMCX drop/restore across DRV-2 (Sm8750MmVotes) and DISP_RSC DRV-0 (AMC TCS).
-// Drop: refuses if another client (VIDEO/CAMERA/GPU) holds MMCX, snapshots held level & DISP_RSC,
-// drops DRV-2 SLEEP vote then DISP_RSC DRV-0 vote; rolls back DRV-2 if DISP_RSC drop fails.
-// Wake: idempotent; restores exact snapshotted level on both DRV-2 (ACTIVE + SLEEP) and DISP_RSC.
+// Safe coordinated MMCX drop/restore across DRV-2 (Sm8750MmVotes) and optional DISP_RSC DRV-0 AMC TCS.
+//   * On SM8635 live DISP_RSC (HDR_00c=0x80000002 -> amcCount=0), never touches DISP_RSC AMC; drops/restores
+//     solely via DRV-2 SLEEP/ACTIVE votes after verifying SLEEP/WAKE TCS has no pinned mmcx.lvl vote.
+//   * On wake (on=true), computes restoreHlvl = max(savedMmcxHlvl, current max of need[MMCX][*], floor[MMCX],
+//     sent[MMCX] when valid) so wake NEVER downgrades a concurrent VIDEO/CAMERA/GPU vote.
 template <class Backend>
 bool mmcxVote(Runtime &rt, Backend &b, bool on)
 {
   // Preserve lastMmcxBusy across rollback/wake so callers can distinguish temporary
-  // contention (VIDEO/CAMERA holding MMCX) from a real hardware fault.
+  // contention (VIDEO/CAMERA holding MMCX or lock busy) from a real hardware fault.
   if (!on) rt.lastMmcxBusy = false;
   if (!rt.ready || !rt.mmcxRegistered || !rt.mmcxArc.addr) {
     rt.lastError = "MMCX runtime not ready";
@@ -461,7 +550,7 @@ bool mmcxVote(Runtime &rt, Backend &b, bool on)
   const int lockRc = sm8750_mm_lock(&rt.mmVotes);
   if (lockRc != Sm8750MmOk) {
     rt.mmVotes.ops = nullptr;
-    rt.lastMmcxBusy = (lockRc == Sm8750MmBusy);
+    if (lockRc == Sm8750MmBusy) rt.lastMmcxBusy = true;
     rt.lastError = "shared MM vote lock busy";
     return false;
   }
@@ -502,14 +591,20 @@ bool mmcxVote(Runtime &rt, Backend &b, bool on)
             ok = false;
           } else {
             rt.drv2SleepDropped = true;
-            // Step 2: Withdraw DISP_RSC DRV-0 MMCX vote via idle AMC TCS with completion poll.
-            if (!dispRscSendAmc(b, rt, rt.mmcxArc.addr, 0u)) {
-              // Roll back DRV-2 SLEEP vote to exact snapshotted level.
-              const RpmhCmd sleepRestore = {rt.mmcxArc.addr, rt.savedMmcxHlvl, 1u};
-              if (b.rpmhWriteBatch(kRpmhStateSleep, &sleepRestore, 1u) == 0) rt.drv2SleepDropped = false;
-              ok = false;
+            // Step 2: Only when DISP_RSC actually has AMC slots (num_tcs >= 4), withdraw via AMC TCS.
+            // On SM8635 (HDR_00c=0x80000002, amcCount=0), DRV-2 is the sole mmcx.lvl vote channel.
+            if (rt.rscSnap.amcCount > 0u) {
+              if (!dispRscSendAmc(b, rt, rt.mmcxArc.addr, 0u)) {
+                const RpmhCmd sleepRestore = {rt.mmcxArc.addr, rt.savedMmcxHlvl, 1u};
+                if (b.rpmhWriteBatch(kRpmhStateSleep, &sleepRestore, 1u) == 0) rt.drv2SleepDropped = false;
+                ok = false;
+              } else {
+                rt.dispRscDropped = true;
+                rt.mmcxDropped = true;
+                rt.lastMmcxData = 0u;
+              }
             } else {
-              rt.dispRscDropped = true;
+              rt.dispRscDropped = false;
               rt.mmcxDropped = true;
               rt.lastMmcxData = 0u;
             }
@@ -518,27 +613,44 @@ bool mmcxVote(Runtime &rt, Backend &b, bool on)
       }
     }
   } else {
-    // Wake path is idempotent: restore only what was dropped (and verify exact level on DRV-2).
-    const uint32_t restoreHlvl = rt.savedMmcxHlvl ? rt.savedMmcxHlvl : rt.mmcxNeedHlvl;
-    if (rt.dispRscDropped) {
+    // Wake path is idempotent and NEVER downgrades another client's concurrent MMCX vote.
+    const uint32_t saved = rt.savedMmcxHlvl ? rt.savedMmcxHlvl : rt.mmcxNeedHlvl;
+    uint32_t maxVlvl = rt.savedDisplayNeed ? rt.savedDisplayNeed : kMmcxDisplayVlvl;
+    for (unsigned c = 0; c < SM8750_MM_CLIENTS; ++c) {
+      const uint32_t n = sm8750_mm_need(&rt.mmVotes, SM8750_MM_MMCX, c);
+      if (n > maxVlvl) maxVlvl = n;
+    }
+    const uint32_t floorVlvl = sm8750_mm_load(&rt.mmVotes.words[sm8750_mm_floor_index(SM8750_MM_MMCX)]);
+    if (floorVlvl > maxVlvl) maxVlvl = floorVlvl;
+    uint32_t currentMaxHlvl = 0u;
+    if (sm8750_mm_arc_level(&rt.mmcxArc, maxVlvl, &currentMaxHlvl) != 0) {
+      rt.lastError = "mmcx restore corner unavailable";
+      ok = false;
+    }
+    uint32_t restoreHlvl = currentMaxHlvl > saved ? currentMaxHlvl : saved;
+    const uint32_t valid = sm8750_mm_load(&rt.mmVotes.words[SM8750_MM_SENT_VALID]);
+    if (valid & (1u << SM8750_MM_MMCX)) {
+      const uint32_t sentHlvl = sm8750_mm_load(&rt.mmVotes.words[sm8750_mm_sent_index(SM8750_MM_MMCX)]);
+      if (sentHlvl > restoreHlvl) restoreHlvl = sentHlvl;
+    }
+
+    if (ok && rt.dispRscDropped) {
       if (!dispRscSendAmc(b, rt, rt.mmcxArc.addr, restoreHlvl)) {
         ok = false;
       } else {
         rt.dispRscDropped = false;
       }
     }
-    if (ok) {
+    if (ok && (rt.drv2SleepDropped || rt.mmcxDropped)) {
       const RpmhCmd restoreCmd = {rt.mmcxArc.addr, restoreHlvl, 1u};
-      if (rt.drv2SleepDropped || rt.mmcxDropped) {
-        if (b.rpmhWriteBatch(kRpmhStateActive, &restoreCmd, 1u) != 0 ||
-            b.rpmhWriteBatch(kRpmhStateSleep, &restoreCmd, 1u) != 0) {
-          rt.lastError = "DRV-2 mmcx restore failed";
-          ok = false;
-        } else {
-          rt.drv2SleepDropped = false;
-          rt.mmcxDropped = false;
-          rt.lastMmcxData = restoreHlvl;
-        }
+      if (b.rpmhWriteBatch(kRpmhStateActive, &restoreCmd, 1u) != 0 ||
+          b.rpmhWriteBatch(kRpmhStateSleep, &restoreCmd, 1u) != 0) {
+        rt.lastError = "DRV-2 mmcx restore failed";
+        ok = false;
+      } else {
+        rt.drv2SleepDropped = false;
+        rt.mmcxDropped = false;
+        rt.lastMmcxData = restoreHlvl;
       }
     }
   }

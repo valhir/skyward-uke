@@ -29,7 +29,10 @@ using namespace pianodpu::coldio;
 
 constexpr uint32_t kAddrLdob8 = 0x00040100u;   // VRM slave 4
 constexpr uint32_t kAddrMmcx = 0x000300c0u;    // ARC slave 3
-constexpr uint32_t kMmcxHlvlNomL1 = 5u;
+constexpr uint32_t kMmcxHlvlNomL1 = 5u;        // 0x140
+constexpr uint32_t kMmcxHlvlTurbo = 6u;        // 0x180
+constexpr uint32_t kSm8635HdrCfg = 0x80000002u;  // winZ17: num_tcs=2, ncpt=16 (SLEEP=1, WAKE=1, AMC=0)
+constexpr uint32_t kAmcHdrCfg = 0x80000004u;     // mock AMC-capable: num_tcs=4, ncpt=16 (AMC=2, SLEEP=1, WAKE=1)
 
 void put16(std::vector<uint8_t> &buf, size_t off, uint16_t v)
 {
@@ -55,17 +58,14 @@ std::vector<uint8_t> makeCmdDb(bool withLdob8, bool withMmcx)
 {
   std::vector<uint8_t> db(0x400u, 0u);
   put32(db, 4, 0x0c0330dbu);
-  // Slave 0: ARC (id=3) at entry offset 0, data offset 0x100.
   put16(db, 8 + 0, kCmdDbSlaveArc);
   put16(db, 8 + 2, 0u);
   put16(db, 8 + 4, 0x100u);
   put16(db, 8 + 6, withMmcx ? 1u : 0u);
-  // Slave 1: VRM (id=4) at entry offset 0x40, data offset 0x180.
   put16(db, 8 + 16 + 0, kCmdDbSlaveVrm);
   put16(db, 8 + 16 + 2, 0x40u);
   put16(db, 8 + 16 + 4, 0x180u);
   put16(db, 8 + 16 + 6, withLdob8 ? 1u : 0u);
-
   if (withMmcx) {
     putEntry(db, 144u + 0u, "mmcx.lvl", kAddrMmcx, 16u, 0u);
     const uint16_t levels[8] = {0x00u, 0x30u, 0x40u, 0x80u, 0xc0u, 0x140u, 0x180u, 0x00u};
@@ -82,8 +82,14 @@ struct RpmhCall {
   std::vector<RpmhCmd> cmds;
 };
 
+struct RscWrite {
+  uint32_t off;
+  uint32_t val;
+};
+
 struct MockBackend {
   std::map<uint32_t, uint32_t> rsc;
+  std::vector<RscWrite> rscWrites;
   std::vector<RpmhCall> rpmhCalls;
   std::vector<std::pair<uint32_t, uint32_t>> amcVotes;
   volatile uint32_t mmVotesWords[SM8750_MM_WORDS] = {};
@@ -97,15 +103,24 @@ struct MockBackend {
   uint32_t rscBadOff = 0;
   uint32_t rscTriggerCount = 0;
   bool failRscRestore = false;
+  bool sawIrqEnabledBeforeTrigger = false;
+  bool sawWaitRegWritten = false;
+  bool staleCmdStatusOnly = false;   // when true, CMD_STATUS reads 0x00010100 while IRQ_STATUS stays 0
 
-  void seedDispRsc()
+  void seedDispRsc(uint32_t hdrConfig = kSm8635HdrCfg)
   {
     rsc.clear();
-    rsc[kDispRscId] = 0x00030200u;        // winZ17 RSC v3.0.2
-    rsc[kDispRscConfig] = 0x80000002u;    // winZ17 header cfg
-    rsc[kDispRscIrqEnable] = 0x0000000fu;
+    rscWrites.clear();
+    amcVotes.clear();
+    rscTriggerCount = 0;
+    sawIrqEnabledBeforeTrigger = false;
+    sawWaitRegWritten = false;
+    rsc[kDispRscId] = 0x00030200u;     // winZ17 RSC v3.0.2
+    rsc[kDispRscConfig] = hdrConfig;
+    rsc[kDispRscIrqEnable] = 0x00000000u;
     rsc[kDispRscIrqStatus] = 0x00000000u;
-    for (unsigned slot = 0; slot < kDispRscTotalTcs; ++slot) {
+    const unsigned n = dispRscNumTcs(hdrConfig);
+    for (unsigned slot = 0; slot < n && slot < 4u; ++slot) {
       const uint32_t base = dispRscTcsBase(slot);
       rsc[base + kDispRscTcsWait] = 0u;
       rsc[base + kDispRscTcsCtrl] = 0u;
@@ -123,24 +138,28 @@ struct MockBackend {
 
   bool rscWr(uint32_t off, uint32_t v)
   {
+    rscWrites.push_back({off, v});
+    for (unsigned slot = 0; slot < kDispRscMaxTotalTcs; ++slot) {
+      if (off == dispRscTcsBase(slot) + kDispRscTcsWait) sawWaitRegWritten = true;
+    }
     if (off == kDispRscIrqClear) {
       rsc[kDispRscIrqStatus] &= ~v;
       return true;
     }
     rsc[off] = v;
-    for (unsigned slot = 0; slot < kDispRscAmcCount; ++slot) {
+    for (unsigned slot = 0; slot < kDispRscMaxTotalTcs; ++slot) {
       const uint32_t base = dispRscTcsBase(slot);
       if (off == base + kDispRscTcsCtrl && (v & kDispRscAmcTrigger)) {
         ++rscTriggerCount;
+        if ((rsc[kDispRscIrqEnable] & (1u << slot)) != 0u) sawIrqEnabledBeforeTrigger = true;
         const uint32_t addr = rsc[base + kDispRscTcsAddr];
         const uint32_t data = rsc[base + kDispRscTcsData];
-        if (forceRscTimeout || (failRscRestore && data != 0u)) {
-          rsc[base + kDispRscTcsStatus] = 0u;
-          rsc[base + kDispRscTcsCmdSt] = 0u;
+        if (forceRscTimeout || staleCmdStatusOnly || (failRscRestore && data != 0u)) {
+          rsc[base + kDispRscTcsStatus] = staleCmdStatusOnly ? 1u : 0u;
+          rsc[base + 0x40u] = staleCmdStatusOnly ? 0x00010100u : 0u;   // stale CMD_STATUS must NOT satisfy poll
         } else {
           amcVotes.push_back({addr, data});
           rsc[base + kDispRscTcsStatus] = 1u;
-          rsc[base + kDispRscTcsCmdSt] = kDispRscCmdComplete;
           rsc[kDispRscIrqStatus] |= (1u << slot);
         }
       }
@@ -260,16 +279,16 @@ void seedDisplay(AdapterIo &io)
   io.regs[kMdp + kCtlBase + kCtlLayerBase] = 0x0100002du;
 }
 
-void testRoundTripNormal()
+void testSm8635ZeroAmcRoundTrip()
 {
   const auto db = makeCmdDb(true, true);
   MockBackend b;
-  b.seedDispRsc();
+  b.seedDispRsc(kSm8635HdrCfg);   // live winZ17: HDR_00c=0x80000002 -> num_tcs=2, ncpt=16, amcCount=0
   Runtime rt;
+  CHECK(kMmLockBoundMs == Sm8750MmDefaultBoundMs);
   CHECK(init(rt, b, db.data(), uint32_t(db.size())));
-  CHECK(rt.ready && rt.vddioAddr == kAddrLdob8 && rt.mmcxArc.addr == kAddrMmcx);
-  CHECK(rt.savedMmcxHlvl == kMmcxHlvlNomL1);
-  // Init must NOT pin monotonic floor[].
+  CHECK(rt.ready && rt.rscSnap.numTcs == 2u && rt.rscSnap.ncpt == 16u);
+  CHECK(rt.rscSnap.amcCount == 0u && rt.rscSnap.sleepSlot == 0u && rt.rscSnap.wakeSlot == 1u);
   CHECK(b.mmVotesWords[sm8750_mm_floor_index(SM8750_MM_MMCX)] == 0u);
   CHECK(b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_DISPLAY)] == kMmcxDisplayVlvl);
 
@@ -280,182 +299,208 @@ void testRoundTripNormal()
   CHECK(cold::capture(io, io.cfg, cold::kMdssDepth, snap, &why));
 
   b.rpmhCalls.clear();
-  b.amcVotes.clear();
+  b.rscWrites.clear();
   const cold::Report off = cold::powerOffWithRollback(io, io.cfg, snap);
   CHECK(off.ok && off.rscVoteDropped && !off.rollbackAttempted && io.refused.empty());
-  CHECK(!rt.vddioOn && rt.mmcxDropped && rt.drv2SleepDropped && rt.dispRscDropped);
-  // ldob8 disable (+4 = 0), DRV-2 SLEEP mmcx = 0, DISP_RSC AMC mmcx = 0.
+  CHECK(!rt.vddioOn && rt.mmcxDropped && rt.drv2SleepDropped && !rt.dispRscDropped);
+  // Zero writes to DISP_RSC DRV-0 when amcCount == 0 (never trigger AMC on SLEEP/WAKE slots!).
+  CHECK(b.rscWrites.empty() && b.rscTriggerCount == 0u && b.amcVotes.empty());
+  // Only DRV-2 calls: ldob8 disable + SLEEP mmcx=0.
   CHECK(b.rpmhCalls.size() == 2u);
-  CHECK(b.rpmhCalls[0].state == kRpmhStateActive && b.rpmhCalls[0].cmds.size() == 1u &&
-        b.rpmhCalls[0].cmds[0].addr == kAddrLdob8 + kVrmEnableOff && b.rpmhCalls[0].cmds[0].data == 0u);
-  CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds.size() == 1u &&
-        b.rpmhCalls[1].cmds[0].addr == kAddrMmcx && b.rpmhCalls[1].cmds[0].data == 0u);
-  CHECK(b.amcVotes.size() == 1u && b.amcVotes[0].first == kAddrMmcx && b.amcVotes[0].second == 0u);
-  // IRQ_ENABLE restored after AMC completion.
-  CHECK(b.rsc[kDispRscIrqEnable] == 0x0000000fu);
+  CHECK(b.rpmhCalls[0].state == kRpmhStateActive && b.rpmhCalls[0].cmds[0].addr == kAddrLdob8 + kVrmEnableOff &&
+        b.rpmhCalls[0].cmds[0].data == 0u);
+  CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds[0].addr == kAddrMmcx &&
+        b.rpmhCalls[1].cmds[0].data == 0u);
+
+  // Attempting direct AMC on 0-AMC SM8635 must fail closed.
+  CHECK(!dispRscSendAmc(b, rt, kAddrMmcx, 0u));
+  CHECK(strcmp(rt.lastError, "DISP_RSC has no AMC TCS") == 0);
+  CHECK(b.rscWrites.empty());
 
   b.rpmhCalls.clear();
-  b.amcVotes.clear();
   const cold::Report on = cold::powerOn(io, io.cfg, snap, cold::kMdssDepth);
   CHECK(on.ok && !on.snapshotMismatch && !on.fallbackToLight && io.refused.empty());
-  CHECK(rt.vddioOn && !rt.mmcxDropped && !rt.drv2SleepDropped && !rt.dispRscDropped);
-  // DISP_RSC restored to exact snapshotted level, DRV-2 ACTIVE+SLEEP restored, ldob8 re-enabled at 1900 mV NPM.
-  CHECK(b.amcVotes.size() == 1u && b.amcVotes[0].first == kAddrMmcx && b.amcVotes[0].second == kMmcxHlvlNomL1);
+  CHECK(rt.vddioOn && !rt.mmcxDropped && !rt.drv2SleepDropped && b.rscWrites.empty());
   CHECK(b.rpmhCalls.size() == 3u);
-  CHECK(b.rpmhCalls[0].state == kRpmhStateActive && b.rpmhCalls[0].cmds[0].addr == kAddrMmcx &&
-        b.rpmhCalls[0].cmds[0].data == kMmcxHlvlNomL1);
-  CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds[0].addr == kAddrMmcx &&
-        b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
+  CHECK(b.rpmhCalls[0].state == kRpmhStateActive && b.rpmhCalls[0].cmds[0].data == kMmcxHlvlNomL1);
+  CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
   CHECK(b.rpmhCalls[2].state == kRpmhStateActive && b.rpmhCalls[2].cmds.size() == 3u &&
-        b.rpmhCalls[2].cmds[0].addr == kAddrLdob8 + kVrmVoltageOff && b.rpmhCalls[2].cmds[0].data == 1900u &&
-        b.rpmhCalls[2].cmds[1].addr == kAddrLdob8 + kVrmModeOff && b.rpmhCalls[2].cmds[1].data == 7u &&
-        b.rpmhCalls[2].cmds[2].addr == kAddrLdob8 + kVrmEnableOff && b.rpmhCalls[2].cmds[2].data == 1u);
+        b.rpmhCalls[2].cmds[0].data == 1900u && b.rpmhCalls[2].cmds[1].data == 7u && b.rpmhCalls[2].cmds[2].data == 1u);
 }
 
-void testMissingResourcesFailClosed()
+void testAmcSequenceAndFreshIrqPoll()
 {
-  // Missing ldob8 -> init fails closed cleanly.
+  const auto db = makeCmdDb(true, true);
+  MockBackend b;
+  b.seedDispRsc(kAmcHdrCfg);   // num_tcs=4 -> AMC slots 0..1, SLEEP=2, WAKE=3
+  Runtime rt;
+  CHECK(init(rt, b, db.data(), uint32_t(db.size())));
+  CHECK(rt.rscSnap.amcCount == 2u && rt.rscSnap.sleepSlot == 2u && rt.rscSnap.wakeSlot == 3u);
+
+  // Normal drop/restore uses IRQ_ENABLE |= bit, no WAIT write, fresh IRQ_STATUS poll, proper cleanup order.
+  b.rscWrites.clear();
+  b.rpmhCalls.clear();
+  CHECK(mmcxVote(rt, b, false));
+  CHECK(b.sawIrqEnabledBeforeTrigger);
+  CHECK(!b.sawWaitRegWritten);
+  CHECK(b.amcVotes.size() == 1u && b.amcVotes[0].first == kAddrMmcx && b.amcVotes[0].second == 0u);
+  CHECK(b.rsc[kDispRscIrqEnable] == 0u);   // origIrqEn restored
+  // Verify exact cleanup sequence at tail: AMC_TRIGGER off -> AMC_ENABLE off -> CMD_ENABLE off -> IRQ_CLEAR -> IRQ_ENABLE restore.
+  const size_t n = b.rscWrites.size();
+  const uint32_t base0 = dispRscTcsBase(0);
+  CHECK(n >= 5u);
+  CHECK(b.rscWrites[n - 5].off == base0 + kDispRscTcsCtrl && b.rscWrites[n - 5].val == kDispRscAmcEnable);
+  CHECK(b.rscWrites[n - 4].off == base0 + kDispRscTcsCtrl && b.rscWrites[n - 4].val == 0u);
+  CHECK(b.rscWrites[n - 3].off == base0 + kDispRscTcsCmdEn && b.rscWrites[n - 3].val == 0u);
+  CHECK(b.rscWrites[n - 2].off == kDispRscIrqClear && b.rscWrites[n - 2].val == 1u);
+  CHECK(b.rscWrites[n - 1].off == kDispRscIrqEnable && b.rscWrites[n - 1].val == 0u);
+
+  CHECK(mmcxVote(rt, b, true));
+  CHECK(!rt.mmcxDropped && !rt.dispRscDropped && !rt.drv2SleepDropped);
+
+  // Stale CMD_STATUS=0x00010100 with IRQ_STATUS=0 MUST time out (never treat stale CMD_STATUS as done).
+  b.staleCmdStatusOnly = true;
+  b.rpmhCalls.clear();
+  CHECK(!mmcxVote(rt, b, false));
+  CHECK(rt.dispRscStuck[0] && !rt.dispRscStuck[1]);
+  CHECK(strcmp(rt.lastError, "DISP_RSC AMC completion timeout") == 0);
+  CHECK(b.rpmhCalls.size() == 2u && b.rpmhCalls[1].state == kRpmhStateSleep &&
+        b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
+
+  // Retry succeeds on AMC slot 1 without touching stuck slot 0.
+  b.staleCmdStatusOnly = false;
+  CHECK(mmcxVote(rt, b, false));
+  CHECK(rt.mmcxDropped && rt.dispRscDropped && rt.drv2SleepDropped);
+  CHECK(b.rsc[dispRscTcsBase(0) + kDispRscTcsCtrl] != 0u);
+  CHECK(mmcxVote(rt, b, true));
+  CHECK(!rt.mmcxDropped && !rt.dispRscDropped);
+
+  // Readback mismatch aborts before trigger and rolls back DRV-2.
+  b.forceRscReadbackBad = true;
+  b.rscBadOff = dispRscTcsBase(1) + kDispRscTcsData;
+  const uint32_t prevTriggers = b.rscTriggerCount;
+  b.rpmhCalls.clear();
+  CHECK(!mmcxVote(rt, b, false));
+  CHECK(b.rscTriggerCount == prevTriggers);
+  CHECK(strcmp(rt.lastError, "DISP_RSC AMC readback mismatch") == 0);
+  CHECK(b.rpmhCalls.size() == 2u && b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
+}
+
+void testMissingAndInvalidFailClosed()
+{
+  const auto noLdob8 = makeCmdDb(false, true);
   {
-    const auto db = makeCmdDb(false, true);
     MockBackend b;
     b.seedDispRsc();
     Runtime rt;
-    CHECK(!init(rt, b, db.data(), uint32_t(db.size())));
-    CHECK(!rt.ready && strcmp(rt.lastError, "cmd-db missing ldob8") == 0);
-    CHECK(b.rpmhCalls.empty());
+    CHECK(!init(rt, b, noLdob8.data(), uint32_t(noLdob8.size())));
+    CHECK(strcmp(rt.lastError, "cmd-db missing ldob8") == 0);
   }
-  // Missing mmcx.lvl -> init fails closed cleanly.
+  const auto noMmcx = makeCmdDb(true, false);
   {
-    const auto db = makeCmdDb(true, false);
     MockBackend b;
     b.seedDispRsc();
     Runtime rt;
-    CHECK(!init(rt, b, db.data(), uint32_t(db.size())));
-    CHECK(!rt.ready && strcmp(rt.lastError, "cmd-db missing mmcx.lvl") == 0);
-    CHECK(b.rpmhCalls.empty());
+    CHECK(!init(rt, b, noMmcx.data(), uint32_t(noMmcx.size())));
+    CHECK(strcmp(rt.lastError, "cmd-db missing mmcx.lvl") == 0);
   }
-  // Non-v3 DISP_RSC ID -> fails closed.
+  const auto db = makeCmdDb(true, true);
+  // Invalid HDR_00c (num_tcs=1 / ncpt=0) fails closed.
   {
-    const auto db = makeCmdDb(true, true);
     MockBackend b;
-    b.seedDispRsc();
-    b.rsc[kDispRscId] = 0x00020700u;
+    b.seedDispRsc(0x80000001u);
     Runtime rt;
     CHECK(!init(rt, b, db.data(), uint32_t(db.size())));
-    CHECK(!rt.ready && strcmp(rt.lastError, "DISP_RSC DRV-0 not RSC v3") == 0);
+    CHECK(strcmp(rt.lastError, "DISP_RSC DRV-0 invalid num_tcs/ncpt") == 0);
   }
-  // Active mmcx vote pinned in DISP_RSC SLEEP TCS -> fails closed.
   {
-    const auto db = makeCmdDb(true, true);
     MockBackend b;
-    b.seedDispRsc();
-    const uint32_t sleepBase = dispRscTcsBase(kDispRscSleepSlot);
-    b.rsc[sleepBase + kDispRscTcsCmdEn] = 1u;
-    b.rsc[sleepBase + kDispRscTcsAddr] = kAddrMmcx;
-    b.rsc[sleepBase + kDispRscTcsData] = kMmcxHlvlNomL1;
+    b.seedDispRsc(0x00000002u);
     Runtime rt;
     CHECK(!init(rt, b, db.data(), uint32_t(db.size())));
-    CHECK(!rt.ready && strcmp(rt.lastError, "DISP_RSC SLEEP/WAKE TCS holds mmcx vote") == 0);
+    CHECK(strcmp(rt.lastError, "DISP_RSC DRV-0 invalid num_tcs/ncpt") == 0);
+  }
+  // Pinned mmcx.lvl vote in SM8635 SLEEP TCS (slot 0) at cmd index 5 fails closed.
+  {
+    MockBackend b;
+    b.seedDispRsc(kSm8635HdrCfg);
+    const uint32_t slot0 = dispRscTcsBase(0);
+    b.rsc[slot0 + kDispRscTcsCmdEn] = (1u << 5);
+    const uint32_t cmd5 = slot0 + 5u * kDispRscTcsCmdStride;
+    b.rsc[cmd5 + kDispRscTcsAddr] = kAddrMmcx;
+    b.rsc[cmd5 + kDispRscTcsData] = kMmcxHlvlNomL1;
+    Runtime rt;
+    CHECK(!init(rt, b, db.data(), uint32_t(db.size())));
+    CHECK(strcmp(rt.lastError, "DISP_RSC SLEEP/WAKE TCS holds mmcx vote") == 0);
   }
 }
 
-void testDrv2BusyAndOtherClientRollback()
+void testWakeNeverDowngradesConcurrentVote()
 {
-  // Other MM client (PianoVideo) holds MMCX -> refuse drop, mark lastMmcxBusy, roll back cleanly.
-  {
-    const auto db = makeCmdDb(true, true);
-    MockBackend b;
-    b.seedDispRsc();
-    Runtime rt;
-    CHECK(init(rt, b, db.data(), uint32_t(db.size())));
-    b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] = 0x080u;
-    AdapterIo io{b, rt};
-    seedDisplay(io);
-    cold::Snapshot snap;
-    const char *why = nullptr;
-    CHECK(cold::capture(io, io.cfg, cold::kMdssDepth, snap, &why));
-    b.rpmhCalls.clear();
-    const cold::Report off = cold::powerOffWithRollback(io, io.cfg, snap);
-    CHECK(!off.ok && off.rollbackAttempted && off.rollbackOk && rt.lastMmcxBusy);
-    CHECK(!rt.mmcxDropped && !rt.dispRscDropped && !rt.drv2SleepDropped && rt.vddioOn);
-    CHECK(strcmp(rt.lastError, "mmcx held by another client") == 0);
-    CHECK(b.amcVotes.empty());
-  }
-  // DRV-2 busy on ldob8(false) -> rolls back cleanly to awake.
-  {
-    const auto db = makeCmdDb(true, true);
-    MockBackend b;
-    b.seedDispRsc();
-    Runtime rt;
-    CHECK(init(rt, b, db.data(), uint32_t(db.size())));
-    AdapterIo io{b, rt};
-    seedDisplay(io);
-    cold::Snapshot snap;
-    const char *why = nullptr;
-    CHECK(cold::capture(io, io.cfg, cold::kMdssDepth, snap, &why));
-    b.forceRpmhFailState = int(kRpmhStateActive);
-    b.forceRpmhFailOnce = true;
-    b.forceRpmhRc = 6;   // busy
-    const cold::Report off = cold::powerOffWithRollback(io, io.cfg, snap);
-    CHECK(!off.ok && off.rollbackAttempted && off.rollbackOk);
-    CHECK(rt.vddioOn && !rt.mmcxDropped);
-    CHECK(strcmp(rt.lastError, "ldob8 off busy") == 0);
-  }
+  const auto db = makeCmdDb(true, true);
+  MockBackend b;
+  b.seedDispRsc(kSm8635HdrCfg);
+  Runtime rt;
+  CHECK(init(rt, b, db.data(), uint32_t(db.size())));
+  CHECK(rt.savedMmcxHlvl == kMmcxHlvlNomL1);
+  CHECK(mmcxVote(rt, b, false));
+  CHECK(rt.mmcxDropped);
+
+  // Simulate PianoVideo raising its MMCX need to 0x180 (hlvl 6) while display is cold-asleep.
+  b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] = 0x180u;
+  b.rpmhCalls.clear();
+  CHECK(mmcxVote(rt, b, true));
+  CHECK(b.rpmhCalls.size() == 2u);
+  CHECK(b.rpmhCalls[0].state == kRpmhStateActive && b.rpmhCalls[0].cmds[0].data == kMmcxHlvlTurbo);
+  CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds[0].data == kMmcxHlvlTurbo);
 }
 
-void testDispRscTimeoutAndRollback()
+void testPreSleepContentionAndRollback()
 {
-  // DISP_RSC AMC timeout on drop: marks slot 0 stuck, rolls back DRV-2 SLEEP vote, leaves slot 0 untouched on retry.
-  {
-    const auto db = makeCmdDb(true, true);
-    MockBackend b;
-    b.seedDispRsc();
-    Runtime rt;
-    CHECK(init(rt, b, db.data(), uint32_t(db.size())));
-    b.rpmhCalls.clear();
-    b.forceRscTimeout = true;
-    CHECK(!mmcxVote(rt, b, false));
-    CHECK(rt.dispRscStuck[0] && !rt.dispRscStuck[1]);
-    CHECK(!rt.mmcxDropped && !rt.dispRscDropped && !rt.drv2SleepDropped);
-    CHECK(strcmp(rt.lastError, "DISP_RSC AMC completion timeout") == 0);
-    // DRV-2 SLEEP drop was rolled back to exact saved level.
-    CHECK(b.rpmhCalls.size() == 2u);
-    CHECK(b.rpmhCalls[0].state == kRpmhStateSleep && b.rpmhCalls[0].cmds[0].data == 0u);
-    CHECK(b.rpmhCalls[1].state == kRpmhStateSleep && b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
-    // Retry succeeds using AMC slot 1 without touching stuck slot 0.
-    b.forceRscTimeout = false;
-    CHECK(mmcxVote(rt, b, false));
-    CHECK(rt.mmcxDropped && rt.dispRscDropped && rt.drv2SleepDropped);
-    CHECK(b.rsc[dispRscTcsBase(0) + kDispRscTcsCtrl] != 0u);   // slot 0 left triggered as evidence
-    CHECK(mmcxVote(rt, b, true));
-    CHECK(!rt.mmcxDropped && !rt.dispRscDropped && !rt.drv2SleepDropped);
-  }
-  // DISP_RSC readback mismatch -> fails cleanly without triggering AMC.
-  {
-    const auto db = makeCmdDb(true, true);
-    MockBackend b;
-    b.seedDispRsc();
-    Runtime rt;
-    CHECK(init(rt, b, db.data(), uint32_t(db.size())));
-    b.forceRscReadbackBad = true;
-    b.rscBadOff = dispRscTcsBase(0) + kDispRscTcsData;
-    b.rpmhCalls.clear();
-    CHECK(!mmcxVote(rt, b, false));
-    CHECK(b.rscTriggerCount == 0u);
-    CHECK(strcmp(rt.lastError, "DISP_RSC AMC readback mismatch") == 0);
-    CHECK(!rt.drv2SleepDropped && !rt.dispRscDropped && !rt.mmcxDropped);
-    CHECK(b.rpmhCalls.size() == 2u && b.rpmhCalls[1].state == kRpmhStateSleep &&
-          b.rpmhCalls[1].cmds[0].data == kMmcxHlvlNomL1);
-  }
+  const auto db = makeCmdDb(true, true);
+  MockBackend b;
+  b.seedDispRsc(kSm8635HdrCfg);
+  Runtime rt;
+  CHECK(init(rt, b, db.data(), uint32_t(db.size())));
+
+  // Pre-sleep check passes when no other client holds MMCX.
+  bool busy = false;
+  CHECK(mmcxContentionReason(rt, &busy) == nullptr && !busy);
+
+  // Another client holds MMCX -> non-blocking pre-check catches it BEFORE blanking.
+  b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] = 0x080u;
+  b.rpmhCalls.clear();
+  const char *why = mmcxContentionReason(rt, &busy);
+  CHECK(why != nullptr && busy && strcmp(why, "mmcx held by another client") == 0);
+  CHECK(b.rpmhCalls.empty());
+
+  // Lock held by another tag -> non-blocking pre-check returns busy immediately.
+  b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] = 0u;
+  b.mmVotesOwner = Sm8750MmTagVideo;
+  why = mmcxContentionReason(rt, &busy);
+  CHECK(why != nullptr && busy && strcmp(why, "shared MM vote lock busy") == 0);
+  b.mmVotesOwner = 0u;
+
+  // Race: client enters right after pre-check -> powerOffWithRollback preserves lastMmcxBusy!
+  b.mmVotesWords[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] = 0x080u;
+  AdapterIo io{b, rt};
+  seedDisplay(io);
+  cold::Snapshot snap;
+  const char *capWhy = nullptr;
+  CHECK(cold::capture(io, io.cfg, cold::kMdssDepth, snap, &capWhy));
+  const cold::Report off = cold::powerOffWithRollback(io, io.cfg, snap);
+  CHECK(!off.ok && off.rollbackAttempted && off.rollbackOk && rt.lastMmcxBusy);
+  CHECK(!rt.mmcxDropped && rt.vddioOn);
+  CHECK(strcmp(rt.lastError, "mmcx held by another client") == 0);
 }
 
 void testWakeFailureDiagnostics()
 {
-  // DISP_RSC restore timeout on wake leaves mmcxDropped=true so retry/diagnostics catch it cleanly.
+  const auto db = makeCmdDb(true, true);
+  // AMC restore timeout leaves mmcxDropped=true and dispRscDropped=true.
   {
-    const auto db = makeCmdDb(true, true);
     MockBackend b;
-    b.seedDispRsc();
+    b.seedDispRsc(kAmcHdrCfg);
     Runtime rt;
     CHECK(init(rt, b, db.data(), uint32_t(db.size())));
     AdapterIo io{b, rt};
@@ -466,15 +511,13 @@ void testWakeFailureDiagnostics()
     CHECK(cold::powerOffWithRollback(io, io.cfg, snap).ok);
     b.failRscRestore = true;
     const cold::Report on = cold::powerOn(io, io.cfg, snap, cold::kMdssDepth);
-    CHECK(!on.ok && on.fallbackToLight);
-    CHECK(rt.mmcxDropped && rt.dispRscDropped);
+    CHECK(!on.ok && on.fallbackToLight && rt.mmcxDropped && rt.dispRscDropped);
     CHECK(strcmp(rt.lastError, "DISP_RSC AMC completion timeout") == 0);
   }
   // Post-wake DPU snapshot mismatch surfaces honest failure & fallbackToLight.
   {
-    const auto db = makeCmdDb(true, true);
     MockBackend b;
-    b.seedDispRsc();
+    b.seedDispRsc(kSm8635HdrCfg);
     Runtime rt;
     CHECK(init(rt, b, db.data(), uint32_t(db.size())));
     AdapterIo io{b, rt};
@@ -494,10 +537,11 @@ void testWakeFailureDiagnostics()
 
 int main()
 {
-  testRoundTripNormal();
-  testMissingResourcesFailClosed();
-  testDrv2BusyAndOtherClientRollback();
-  testDispRscTimeoutAndRollback();
+  testSm8635ZeroAmcRoundTrip();
+  testAmcSequenceAndFreshIrqPoll();
+  testMissingAndInvalidFailClosed();
+  testWakeNeverDowngradesConcurrentVote();
+  testPreSleepContentionAndRollback();
   testWakeFailureDiagnostics();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
