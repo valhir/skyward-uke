@@ -272,11 +272,11 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerHeMcsCount = 2;
     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
     picked = true;
-  } else if (band5 && c.bw80 && centers.primary80 && htPairOk &&
-             ((own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) || c.bw80) &&
+  } else if (band5 && c.bw80 && centers.primary80 && htPairOk && (peer.phy[0] & kHePhyCap0Bw80) &&
              radio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
     // lenzhang/UniXNU-xiaomipad8pro 177e68a: firmware service-ready-ext may omit the 40/80 MHz 5 GHz bit
-    // in own.phy[0]; retain the VHT lane's standing 80 MHz (c.bw80) when radio and regulatory domain allow it.
+    // in own.phy[0]; retain the VHT lane's standing 80 MHz (c.bw80) when the peer advertises HE 80 MHz
+    // and our radio/regulatory domain allow it.
     c.bw160 = false;
     c.phyMode = kWmiModeHe80;
     c.centerFreq = centers.primary80;

@@ -8528,7 +8528,7 @@ __attribute__((noinline)) void restartTurn(IOService *owner, uint64_t now, uint6
   }
 }
 
-__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64_t openedAt, bool stopping, bool idle = false)
+__attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool stopping, bool idle = false)
 {
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
   // (review of ee9980a, #3) with the menu binding on (piano-wifi-apple80211), a scan again every piano-wifi-bgscan s while
@@ -8542,8 +8542,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   } else if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) {
     gBgScan = kBgScanArmed;
   }
-  const bool mayScan = !stopping && (idle || onDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now) ||
-                                     (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs));
+  const bool mayScan = !stopping && (idle || onDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now));
   if (gBgScan == kBgScanArmed && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
@@ -9115,7 +9114,7 @@ int level7(IOService *owner)
         (gArgs.bgScanS || gScanReqActiveSeq != 0 || gBgScan == kBgScanSent ||
          __atomic_load_n(&gScanReqSeq, __ATOMIC_ACQUIRE) != gScanReqTaken)) {
       if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
-      bgScanTurn(owner, now, 0, false, true);
+      bgScanTurn(owner, now, false, true);
     }
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     IOSleep(20);
@@ -9198,7 +9197,7 @@ int level7(IOService *owner)
     if (gArgs.level >= 8 && gSta.authorized && !firstOpenAt) firstOpenAt = now;
     if (firstOpenAt) {
       restartTurn(owner, now, firstOpenAt, stopping);
-      bgScanTurn(owner, now, firstOpenAt, stopping);
+      bgScanTurn(owner, now, stopping);
     }
     const uint32_t user = gUserControl.read();
     const WifiJoinRequest request = joinRequest();
