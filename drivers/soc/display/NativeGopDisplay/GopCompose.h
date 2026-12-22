@@ -1057,6 +1057,50 @@ inline bool shouldHoldSwapSlot(bool panelFlipped, bool hasNewBase, bool hasFlipp
 {
   return panelFlipped && hasNewBase && hasFlippedSurface && !bootBackOk;
 }
+// Bounded retry state machine for when dpuFlip(nullptr) fails while replacing an actively flipped surface.
+// Keeps fWaitingSwap/fDoneSerial held across VBL ticks while retrying boot-back so IOMFB never reclaims a
+// live scanned-out UBWC4 surface, and guarantees forward progress (never permanent deadlock) after maxAttempts.
+struct BootBackRetry {
+  static constexpr uint32_t kDefaultMaxAttempts = 16;   // ~133 ms @ 120 Hz, ~267 ms @ 60 Hz
+  bool active = false;
+  uint32_t attempts = 0;
+  uint64_t waitSerial = 0;
+
+  void arm(uint64_t serial)
+  {
+    if (!serial) return;
+    if (!active || waitSerial < serial) {
+      active = true;
+      waitSerial = serial;
+      attempts = 0;
+    }
+  }
+  void clear()
+  {
+    active = false;
+    attempts = 0;
+    waitSerial = 0;
+  }
+  bool onAttempt(bool bootBackOk, uint64_t *releaseSerial = nullptr, bool *exhausted = nullptr,
+                 uint32_t maxAttempts = kDefaultMaxAttempts)
+  {
+    if (releaseSerial) *releaseSerial = 0;
+    if (exhausted) *exhausted = false;
+    if (!active) return false;
+    if (bootBackOk) {
+      if (releaseSerial) *releaseSerial = waitSerial;
+      clear();
+      return true;
+    }
+    if (++attempts >= maxAttempts) {
+      if (releaseSerial) *releaseSerial = waitSerial;
+      if (exhausted) *exhausted = true;
+      clear();
+      return true;
+    }
+    return false;
+  }
+};
 
 // ------------------------------------------------------------------------------------------------------- the work loop's side
 // Under the family's gate: the layers as the swaps left them, the jobs they need, the refresh countdown, the swap that waits.

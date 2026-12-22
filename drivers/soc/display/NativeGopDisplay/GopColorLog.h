@@ -32,6 +32,14 @@ constexpr bool nightShiftEnabled(uint32_t arg, bool external) { return arg == 1 
 // SupportsBT2020RGB) by default. Explicit native-gop-display-hdr=1|2 remains opt-in for HDR testing.
 constexpr uint32_t kDefaultHdrEnabled = 0;
 constexpr bool hdrEnabled(uint32_t bootArgHdr) { return bootArgHdr != 0; }
+// Transient IOReturn codes that must NOT poison the gamma/color-matrix deduplication cache so early-boot
+// or busy calls retry cleanly once PianoDpu is ready.
+inline bool isTransientPccError(int32_t status)
+{
+  return status == static_cast<int32_t>(0xe00002d8u) ||   // kIOReturnNotReady
+         status == static_cast<int32_t>(0xe00002d5u) ||   // kIOReturnBusy
+         status == static_cast<int32_t>(0xe00002d7u);     // kIOReturnOffline
+}
 
 // A two's-complement S31.32 word in thousandths, rounded to nearest (exact for any 64-bit value: the integer part separately).
 inline int64_t s3132ToMilli(uint64_t raw)

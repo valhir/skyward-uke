@@ -580,6 +580,8 @@ private:
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
     uint64_t fDoneSerial;             // fCopyLock: the last job done
     uint64_t fWaitSerial;             // fCopyLock: the job the waiting swap needs done (0: none waits)
+    gopcompose::BootBackRetry fBootBackRetry; // fCopyLock: bounded retry when dpuFlip(nullptr) fails on a live flipped surface
+    bool fBootBackRetryDue = false;   // fCopyLock: VBL tick or wake authorized one retry attempt
     bool fCopyStop, fCopyThreadDone;
     uint64_t fCopiesSkipped;
     gopcompose::Pipeline fPipe;       // the work loop's: the layers (their surfaces retained), the refresh countdown
@@ -777,6 +779,7 @@ private:
     const OSSymbol *fDpuSwapSymbol;
     uint64_t fDpuSlicesLookupNext;
     uint32_t fColorCalls, fColorChanges, fColorSeen, fGammaCalls, fGammaChanges, fGammaHash;
+    bool fGammaCached = false;
     uint32_t fColorFunction[kColorFunctions];
     uint64_t fColorLast[kColorFunctions][9];
     IOReturn fColorResult[kColorFunctions] = {}, fGammaResult = kIOReturnSuccess;
@@ -2250,8 +2253,18 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const bool queuedSwap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
     const bool waitingSwap = fWaitingSwap != nullptr;
     const bool unfinishedJob = __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE) != 0;
+    bool bootBackRetry = false;
+    if (fCopyLock) {
+        IOLockLock(fCopyLock);
+        if (fBootBackRetry.active) {
+            bootBackRetry = true;
+            fBootBackRetryDue = true;
+            IOLockWakeup(fCopyLock, &fSlot, true);
+        }
+        IOLockUnlock(fCopyLock);
+    }
     const bool hasSwapWork = fFrames != frames || queuedSwap || waitingSwap || fPipe.refreshLeft != 0 ||
-                             unfinishedJob || timedHeld;
+                             unfinishedJob || bootBackRetry || timedHeld;
     const bool zeroClientGate = __atomic_load_n(&fVblZeroClientMode, __ATOMIC_ACQUIRE) != 0;
     const bool vsyncClients = fVblClientGate.evaluate(zeroClientGate, rawVsyncClients, hasSwapWork);
     const bool hasActivity = hasSwapWork || vsyncClients;
@@ -2267,7 +2280,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
         hwLive, fPowerPublish.isPublishedOff(),
         fExternal, fPlugged, idleStop, fVblDarkStop, fPipe.refreshLeft,
-        unfinishedJob, waitingSwap, queuedSwap, hasActivity, vsyncClients, timedHeld);
+        unfinishedJob || bootBackRetry, waitingSwap, queuedSwap, hasActivity, vsyncClients, timedHeld);
     __atomic_store_n(&fVblSourceLast, static_cast<uint32_t>(vbl.source), __ATOMIC_RELEASE);
     __atomic_store_n(&fVblVsyncClientsLast, rawVsyncClients ? 1u : 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&fVblHwLiveLast, hwLive ? 1u : 0u, __ATOMIC_RELAXED);
@@ -4138,10 +4151,49 @@ void NativeGopDisplay::copyLoop()
             IOLockLock(fCopyLock);
             fPanelPower.finish(on);
             if (fPanelPower.wakeComplete) {
+                if (fBootBackRetry.active)
+                    fBootBackRetryDue = true;
                 IOLockUnlock(fCopyLock);
                 fJobDone->interruptOccurred(nullptr, nullptr, 0);
                 IOLockLock(fCopyLock);
             }
+            continue;
+        }
+        if (fBootBackRetry.active && fBootBackRetryDue && fPanelPower.canPresent()) {
+            fBootBackRetryDue = false;
+            const uint32_t attemptNo = fBootBackRetry.attempts + 1;
+            IOLockUnlock(fCopyLock);
+            PianoDpuFlipRequest bootReq{};
+            const bool bootOk = dpuFlip(nullptr, &bootReq);
+            if (bootOk) {
+                setFlippedSurface(nullptr, {});
+                fPanel.flipped = false;
+                fPanel.current = false;
+                fPanel.cursor = Rect();
+            }
+            IOLockLock(fCopyLock);
+            uint64_t releaseSerial = 0;
+            bool exhausted = false;
+            const bool release = fBootBackRetry.onAttempt(bootOk, &releaseSerial, &exhausted);
+            bool signalRetry = false;
+            if (release) {
+                if (releaseSerial > fDoneSerial)
+                    fDoneSerial = releaseSerial;
+                signalRetry = fWaitSerial && fDoneSerial >= fWaitSerial;
+            }
+            IOLockUnlock(fCopyLock);
+            if (bootOk) {
+                GOPLOG("flip mode: boot-back retry succeeded on attempt %u; releasing held swap slot\n", attemptNo);
+            } else if (exhausted) {
+                GOPLOG("flip mode: boot-back retry exhausted after %u attempts (%s); releasing held swap slot to prevent deadlock\n",
+                       attemptNo, pianoDpuFlipResultName(bootReq.result));
+            } else if (attemptNo <= 4) {
+                GOPLOG("flip mode: boot-back retry %u/%u failed (%s); keeping swap slot pinned\n",
+                       attemptNo, gopcompose::BootBackRetry::kDefaultMaxAttempts, pianoDpuFlipResultName(bootReq.result));
+            }
+            if (signalRetry && fJobDone)
+                fJobDone->interruptOccurred(nullptr, nullptr, 0);
+            IOLockLock(fCopyLock);
             continue;
         }
         Job job;
@@ -4264,8 +4316,14 @@ void NativeGopDisplay::copyLoop()
         IOLockLock(fCopyLock);
         uint64_t done = 0;
         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial, holdSlot);
-        if (!holdSlot)
+        if (holdSlot) {
+            fBootBackRetry.arm(job.serial ? job.serial : fWaitSerial);
+            fBootBackRetryDue = false;
+        } else {
             fDoneSerial = done;
+            fBootBackRetry.clear();
+            fBootBackRetryDue = false;
+        }
         IOLockUnlock(fCopyLock);
         releaseJob(job);
         if (signal && fJobDone)
@@ -5625,8 +5683,13 @@ IOReturn NativeGopDisplay::surface_layer_unmap(IOMFB::AP::DisplayedData *, unsig
 IOReturn NativeGopDisplay::set_display_device(unsigned int) {return kIOReturnSuccess;}
 IOReturn NativeGopDisplay::get_gamma_table(IOMFBGammaTable *) {return kIOReturnUnsupported;}
 
+static_assert(static_cast<int32_t>(kIOReturnNotReady) == static_cast<int32_t>(0xe00002d8u), "kIOReturnNotReady drift");
+static_assert(static_cast<int32_t>(kIOReturnBusy) == static_cast<int32_t>(0xe00002d5u), "kIOReturnBusy drift");
+static_assert(static_cast<int32_t>(kIOReturnOffline) == static_cast<int32_t>(0xe00002d7u), "kIOReturnOffline drift");
+
 // Success only when the DPU applied the table (piano-dpu-pcc=2 fits ramps that are scaled copies of each other to a PCC diagonal);
 // otherwise propagate the DPU status or kIOReturnUnsupported, the family's own answer.
+// Transient failures (missing DPU, NotReady/Busy/Offline) are NOT cached so early-boot calls retry cleanly.
 IOReturn NativeGopDisplay::set_gamma_table(IOMFBGammaTable *table)
 {
     if (!table)
@@ -5639,18 +5702,24 @@ IOReturn NativeGopDisplay::set_gamma_table(IOMFBGammaTable *table)
     for (unsigned i = 0; i < words; i++)
         hash = (hash ^ w[i]) * 16777619u;
     fGammaCalls++;
-    if (!fDpuNightShift && fGammaChanges && hash == fGammaHash)
+    if (!fDpuNightShift && fGammaCached && hash == fGammaHash)
         return fGammaResult;
-    fGammaHash = hash;
-    if (++fGammaChanges <= 8 || fGammaChanges % 100 == 0)
-        GOPLOG("set_gamma_table #%u (call %u): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x%s\n",
-              fGammaChanges, fGammaCalls, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
-              w[15], fDpuPcc >= 2 ? " (771 words handed over)" : "");
     IOService *dpu = dpuService(true);
-    fGammaResult = dpu ? dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w),
-                                                   reinterpret_cast<void *>(uintptr_t(fDpuPcc >= 2 ? kGammaWords : 0)), nullptr, nullptr)
-                       : kIOReturnNotReady;
-    return fGammaResult;
+    const IOReturn status = dpu ? dpu->callPlatformFunction("PianoDpuGammaTable", false, const_cast<uint32_t *>(w),
+                                                            reinterpret_cast<void *>(uintptr_t(fDpuPcc >= 2 ? kGammaWords : 0)), nullptr, nullptr)
+                                : kIOReturnNotReady;
+    if (!dpu || gopcolor::isTransientPccError(status)) {
+        fGammaCached = false;
+    } else {
+        fGammaCached = true;
+        fGammaHash = hash;
+        fGammaResult = status;
+    }
+    if (++fGammaChanges <= 8 || fGammaChanges % 100 == 0)
+        GOPLOG("set_gamma_table #%u (call %u): %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x%s status=%#x\n",
+              fGammaChanges, fGammaCalls, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14],
+              w[15], fDpuPcc >= 2 ? " (771 words handed over)" : "", status);
+    return status;
 }
 IOReturn NativeGopDisplay::set_color_remap_mode(DisplayColorRemapMode mode)
 {
@@ -5665,6 +5734,7 @@ IOReturn NativeGopDisplay::get_color_remap_mode(DisplayColorRemapMode *mode) con
 // Each new matrix of a function handed to PianoDpu's PCC (a 3x3 matrix, no constant term); the same matrix again is only counted.
 // Without a PCC owner, an identity transform (zero offsets and S31.32 identity 3x3, or null) is already a no-op in hardware and
 // succeeds so WindowServer does not retry every frame; any non-identity matrix or non-zero 27.3 ABI-2 offset returns kIOReturnUnsupported.
+// Transient failures (missing DPU, NotReady/Busy/Offline) are NOT cached so early-boot calls retry cleanly.
 IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, IOMFBColorMatrixFunction function, unsigned int arg)
 {
     uint64_t raw[9];
@@ -5681,18 +5751,23 @@ IOReturn NativeGopDisplay::swap_set_color_matrix(IOMFBColorFixedMatrix *matrix, 
     fColorCalls++;
     if ((fColorSeen >> slot & 1) && fColorFunction[slot] == f && !memcmp(fColorLast[slot], raw, sizeof(raw)))
         return fColorResult[slot];
-    fColorSeen |= 1u << slot;
-    fColorFunction[slot] = f;
-    memcpy(fColorLast[slot], raw, sizeof(raw));
+    IOService *dpu = dpuService(true);
+    const IOReturn status = dpu ? dpu->callPlatformFunction("PianoDpuColorMatrix", false, raw, reinterpret_cast<void *>(uintptr_t(f)),
+                                                            reinterpret_cast<void *>(uintptr_t(arg)), nullptr)
+                                : kIOReturnNotReady;
+    if (!dpu || gopcolor::isTransientPccError(status)) {
+        fColorSeen &= ~(1u << slot);
+    } else {
+        fColorSeen |= 1u << slot;
+        fColorFunction[slot] = f;
+        memcpy(fColorLast[slot], raw, sizeof(raw));
+        fColorResult[slot] = status;
+    }
     if (++fColorChanges <= 16 || fColorChanges % 100 == 0)
         GOPLOG("swap_set_color_matrix #%u (call %u): function %u arg %#x: %016llx %016llx %016llx | %016llx %016llx %016llx | "
-              "%016llx %016llx %016llx\n", fColorChanges, fColorCalls, f, arg, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-              raw[8]);
-    IOService *dpu = dpuService(true);
-    fColorResult[slot] = dpu ? dpu->callPlatformFunction("PianoDpuColorMatrix", false, raw, reinterpret_cast<void *>(uintptr_t(f)),
-                                                         reinterpret_cast<void *>(uintptr_t(arg)), nullptr)
-                             : kIOReturnNotReady;
-    return fColorResult[slot];
+              "%016llx %016llx %016llx status=%#x\n", fColorChanges, fColorCalls, f, arg, raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+              raw[8], status);
+    return status;
 }
 
 IOReturn NativeGopDisplay::nightShiftCall(const char *name, void *value)

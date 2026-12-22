@@ -79,9 +79,13 @@ constexpr uint64_t timedHeldDeadlineAbs(uint64_t nowAbs, uint64_t lastVsyncAbs, 
                                         uint64_t minWaitAbs, uint64_t maxWaitAbs)
 {
     uint64_t waitAbs = periodAbs;
-    if (periodAbs && lastVsyncAbs && nowAbs >= lastVsyncAbs && nowAbs - lastVsyncAbs <= 16 * periodAbs) {
-        const uint64_t nextEdge = lastVsyncAbs + ((nowAbs - lastVsyncAbs) / periodAbs + 1) * periodAbs;
-        waitAbs = nextEdge > nowAbs ? (nextEdge - nowAbs) : periodAbs;
+    if (periodAbs && lastVsyncAbs && nowAbs >= lastVsyncAbs) {
+        const uint64_t elapsed = nowAbs - lastVsyncAbs;
+        const uint64_t wholePeriods = elapsed / periodAbs;
+        if (wholePeriods < 16 || (wholePeriods == 16 && (elapsed % periodAbs) == 0)) {
+            const uint64_t nextEdge = lastVsyncAbs + (wholePeriods + 1) * periodAbs;
+            waitAbs = nextEdge > nowAbs ? (nextEdge - nowAbs) : periodAbs;
+        }
     }
     if (waitAbs < minWaitAbs)
         waitAbs = minWaitAbs;
