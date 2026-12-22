@@ -265,6 +265,14 @@ constexpr uint32_t kDsiCheckWords[] = {
     0x1a8u, 0x1acu, 0x1b0u, 0x1b4u, 0x1b8u, 0x1bcu, 0x1c0u, 0x1ccu, 0x1d0u, 0x1d4u, 0x1e4u, 0x1e8u, 0x1ecu, 0x1f0u, 0x1f8u, 0x1fcu,
     0x200u, 0x2a4u, 0x2a8u, 0x2acu, 0x2b0u, 0x2b4u, 0x2bcu, 0x2c0u, 0x2c8u, 0x2d0u, 0x2d4u, 0x2d8u, 0x310u, 0x330u};
 constexpr unsigned kDsiCheckCount = sizeof kDsiCheckWords / sizeof kDsiCheckWords[0];
+constexpr uint32_t kDsiCheck01d4 = 0x1d4u;
+constexpr unsigned dsiCheckIndex(uint32_t off)
+{
+  for (unsigned k = 0; k < kDsiCheckCount; ++k)
+    if (kDsiCheckWords[k] == off) return k;
+  return kDsiCheckCount;
+}
+static_assert(dsiCheckIndex(kDsiCheck01d4) < kDsiCheckCount, "kDsiCheckWords must include 0x1d4");
 constexpr uint32_t kDsiTimingFlush = 0x1e4u;
 constexpr bool rebuiltAsRead(uint32_t off)
 {
@@ -481,6 +489,7 @@ struct Snapshot {
   uint32_t gdscr = 0, aon[kMaxAonWords] = {}, gccAxi = 0, mdp = 0, vsync = 0, mdpLut = 0;
   uint32_t vbifClkOn = 0, vbif[kVbifWords] = {};
   uint32_t mixerMask[kCtlCount] = {};
+  uint32_t intfEn[2] = {};   // INTF1/INTF2 TIMING_ENGINE_EN (0x000), restored after CTL flush
   uint32_t dpu[kDpu.n] = {}, intrEn = 0, intr2En = 0;
   bool rscVoteHeld = false;
   uint32_t dsiWord(unsigned l, uint32_t off) const { return dsi[l][dsiIndex(off)]; }
@@ -610,6 +619,7 @@ bool capture(Io &io, const ColdConfig &cfg, unsigned depth, Snapshot &s, const c
     for (unsigned k = 0; k < kVbifWords; ++k) s.vbif[k] = io.rd(kVbif + vbifWord(k));
     for (unsigned k = 0; k < kDpu.n; ++k) s.dpu[k] = io.rd(kMdss + kDpu.off[k]);
     for (unsigned c = 0; c < kCtlCount; ++c) s.mixerMask[c] = slices::activeMixers(io, c);
+    for (unsigned i = 0; i < 2u; ++i) s.intfEn[i] = io.rd(slices::intfReg(i + 1u, kIntfEn));
     s.intrEn = io.rd(kMdp + kTopIntrEn);
     s.intr2En = io.rd(kMdp + kTopIntr2En);
     s.rscVoteHeld = true;
@@ -641,6 +651,18 @@ inline const char *mismatchDomainName(uint8_t block, uint8_t index)
   return "dpu";
 }
 
+struct Dsi01d4Probe {
+  uint32_t snap = 0;
+  uint32_t preWrite = 0;
+  uint32_t postWrite = 0;
+  uint32_t postShadow = 0;
+  uint32_t postSwReset = 0;
+  uint32_t postHostReset = 0;
+  uint32_t postRestore = 0;
+  bool captured = false;
+  bool reRestored = false;
+};
+
 struct Report {
   bool ok = true;
   unsigned reached = kHosts;
@@ -659,6 +681,7 @@ struct Report {
   Diff reset[12] = {};
   unsigned dsiDiffer[2] = {}, pllDiffer[2] = {}, dpuDiffer = 0, diffs = 0;
   Diff diff[16] = {};
+  Dsi01d4Probe dsi01d4[2] = {};
   const char *mismatchDomain = "";
   uint32_t mismatchAddr = 0;
   uint32_t mismatchWant = 0;
@@ -741,6 +764,26 @@ inline size_t formatFailReason(const Report &r, const char *baseWhy, char *out, 
   return size_t(n) < cap ? size_t(n) : cap - 1u;
 }
 
+inline size_t formatDsi01d4Probe(const Report &r, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  out[0] = '\0';
+  if (!r.dsi01d4[0].captured && !r.dsi01d4[1].captured) return 0u;
+  const Dsi01d4Probe &a = r.dsi01d4[0], &b = r.dsi01d4[1];
+  const int n = snprintf(out, cap,
+                         "d0(s=%x pre=%x pw=%x sh=%x sw=%x hr=%x rr=%x r=%u) "
+                         "d1(s=%x pre=%x pw=%x sh=%x sw=%x hr=%x rr=%x r=%u)",
+                         a.snap, a.preWrite, a.postWrite, a.postShadow, a.postSwReset, a.postHostReset, a.postRestore,
+                         unsigned(a.reRestored),
+                         b.snap, b.preWrite, b.postWrite, b.postShadow, b.postSwReset, b.postHostReset, b.postRestore,
+                         unsigned(b.reRestored));
+  if (n <= 0) {
+    out[0] = '\0';
+    return 0u;
+  }
+  return size_t(n) < cap ? size_t(n) : cap - 1u;
+}
+
 // Compare active DPU 10.0.1 words (excluding volatile INTF counters / status) against the pre-sleep snapshot.
 inline bool isVolatileDpuOffset(uint32_t mdssOff)
 {
@@ -762,6 +805,15 @@ bool verifyDpuSnapshot(Io &io, const Snapshot &s, Report &r)
     if (now != s.dpu[k]) {
       ++mismatches;
       recordDiff(r, 2u, 0u, kDpu.off[k], s.dpu[k], now);
+    }
+  }
+  for (unsigned i = 0; i < 2u; ++i) {
+    if (!(s.intfEn[i] & 1u)) continue;
+    const uint64_t pa = slices::intfReg(i + 1u, kIntfEn);
+    const uint32_t en = io.rd(pa);
+    if (en != s.intfEn[i]) {
+      ++mismatches;
+      recordDiff(r, 2u, 0u, uint32_t(pa - kMdss), s.intfEn[i], en);
     }
   }
   r.dpuDiffer = mismatches;
@@ -1131,8 +1183,12 @@ struct Run {
         if (!branch(linkBranch(cfg, kind, l), true)) return false;
     }
     at("DSI hosts on");
+    const unsigned idx01d4 = dsiCheckIndex(kDsiCheck01d4);
     for (unsigned l = 0; l < 2u; ++l) {
       r.tpgFound[l] = io.rd(kDsi[l] + slices::kDsiTpgCtrl);
+      r.dsi01d4[l].snap = s.dsiCheck[l][idx01d4];
+      r.dsi01d4[l].preWrite = io.rd(kDsi[l] + kDsiCheck01d4);
+      r.dsi01d4[l].captured = true;
       for (unsigned k = 0; k < kDsiCheckCount; ++k) {
         const uint32_t found = io.rd(kDsi[l] + kDsiCheckWords[k]);
         if (found == s.dsiCheck[l][k] || !rebuiltAsRead(kDsiCheckWords[k])) continue;
@@ -1144,15 +1200,20 @@ struct Run {
       for (unsigned k = 0; k < kDsiWordCount; ++k)
         if (kDsiWords[k] != kDsiCtrl && kDsiWords[k] != kDsiIntrCtrl) wr(kDsi[l] + kDsiWords[k], s.dsi[l][k]);
     for (unsigned l = 0; l < 2u; ++l)
-      for (unsigned k = 0; k < kDsiCheckCount; ++k)
-        if (rebuiltAsRead(kDsiCheckWords[k])) wr(kDsi[l] + kDsiCheckWords[k], s.dsiCheck[l][k]);
+      for (unsigned k = 0; k < kDsiCheckCount; ++k) {
+        if (!rebuiltAsRead(kDsiCheckWords[k])) continue;
+        wr(kDsi[l] + kDsiCheckWords[k], s.dsiCheck[l][k]);
+        if (kDsiCheckWords[k] == kDsiCheck01d4) r.dsi01d4[l].postWrite = io.rd(kDsi[l] + kDsiCheck01d4);
+      }
     for (unsigned l = 0; l < 2u; ++l) {
       wr(kDsi[l] + slices::kDsiTpgCtrl, 0u);
       wr(kDsi[l] + slices::kDsiShadow[2], 1u);
       io.delayUs(1u);
       wr(kDsi[l] + slices::kDsiShadow[2], 0u);
+      r.dsi01d4[l].postShadow = io.rd(kDsi[l] + kDsiCheck01d4);
     }
     swReset();
+    for (unsigned l = 0; l < 2u; ++l) r.dsi01d4[l].postSwReset = io.rd(kDsi[l] + kDsiCheck01d4);
     for (unsigned l = 0; l < 2u; ++l) {
       wr(kDsi[l] + kDsiClkCtrl, s.dsiWord(l, kDsiClkCtrl));
       wr(kDsi[l] + kDsiIntrCtrl, s.dsiWord(l, kDsiIntrCtrl) & kDsiIntrMasks);
@@ -1163,6 +1224,23 @@ struct Run {
       wr(kDsiPhy[l] + kPhyRbuf, 1u);
     }
     resetHosts();
+    for (unsigned l = 0; l < 2u; ++l) {
+      Dsi01d4Probe &pr = r.dsi01d4[l];
+      pr.postHostReset = io.rd(kDsi[l] + kDsiCheck01d4);
+      // Re-restore 0x1d4 strictly while kDsiCtrl is paused (~panel::kCtrlRun) only when it latched
+      // on the initial write and was subsequently cleared by the shadow pulse, swReset(), or resetHosts().
+      // Never mask a read-only/non-writable/self-clearing register (if postWrite != snap, leave untouched).
+      if (pr.postWrite == pr.snap && pr.postHostReset != pr.snap) {
+        const uint32_t ctrl = io.rd(kDsi[l] + kDsiCtrl);
+        wr(kDsi[l] + kDsiCtrl, ctrl & ~panel::kCtrlRun);
+        wr(kDsi[l] + kDsiCheck01d4, pr.snap);
+        pr.postRestore = io.rd(kDsi[l] + kDsiCheck01d4);
+        wr(kDsi[l] + kDsiCtrl, ctrl);
+        pr.reRestored = true;
+      } else {
+        pr.postRestore = pr.postHostReset;
+      }
+    }
     checkHosts();
     return r.ok;
   }
@@ -1284,6 +1362,19 @@ struct Run {
       }
       wr(b + kCtlIntfFlush, intf);
       wr(b + kCtlFlush, flush);
+    }
+    // Re-enable active DSI INTF timing engines ONLY after timing, DSC, LM, CTL, and flush words are restored.
+    // MDSS_GDSC collapse clears INTF_TIMING_ENGINE_EN (0x000), which is intentionally kept out of kIntfWords[]
+    // so engines never start with stale timing registers.
+    const uintptr_t irq = io.irqOff();
+    for (unsigned i = 0; i < 2u; ++i)
+      if (s.intfEn[i] & 1u) wr(slices::intfReg(i + 1u, kIntfEn), s.intfEn[i]);
+    io.irqRestore(irq);
+    for (unsigned i = 0; i < 2u; ++i) {
+      if ((s.intfEn[i] & 1u) &&
+          !poll(slices::intfReg(i + 1u, kIntfStatus), slices::kIntfStatusOn, slices::kIntfStatusOn, 100u, 50000u,
+                "an INTF timing engine did not start after cold wake"))
+        return false;
     }
     return r.ok;
   }

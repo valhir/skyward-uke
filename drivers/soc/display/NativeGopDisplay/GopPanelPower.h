@@ -10,6 +10,21 @@ constexpr bool dpuPanelEnabled(unsigned bootArg, bool external)
     return !external && (bootArg == 1u || bootArg == 2u);
 }
 
+// Updates wake-retry and backlight-only state after a PianoDpuPanel(on=true) call.
+// kIOReturnBusy means transient shared-lock contention before touching HW: keep
+// needsWake=true and do NOT latch backlightOnly so the next wake retries cleanly.
+inline void applyPanelWakeResult(bool ok, bool busy, bool &needsWake, bool &backlightOnly)
+{
+    if (ok) {
+        needsWake = false;
+    } else if (busy) {
+        needsWake = true;
+    } else {
+        needsWake = false;
+        backlightOnly = true;
+    }
+}
+
 // Tracks "piano-display-power" publication on the work loop. Early boot off
 // states before the panel has ever been commanded on (or published on) are
 // suppressed so consumers do not suspend or park before kAPIPowerState becomes 1.
