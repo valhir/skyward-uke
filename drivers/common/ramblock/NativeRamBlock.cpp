@@ -31,6 +31,7 @@
 #include "DirectDisk.h"
 #include "DirectConcurrent.h"
 #include "DirectUnmap.h"
+#include "SyncCoalesce.h"
 #include "VolatileDisk.h"
 #include "VolatilePool.h"
 #include "ProjectDisk.h"
@@ -69,6 +70,7 @@ unsigned native_ufs_store_gpt_check(void) __attribute__((weak));
 // Unmap of the direct disk's freed pages (DirectUnmap.h): the UFS side's probe and command (NativeUfs, RootUnmap.h).
 int native_ufs_store_unmap_open(uint64_t, uint32_t *, const char **) __attribute__((weak));
 int native_ufs_store_unmap(uint64_t, uint64_t) __attribute__((weak));
+int native_ufs_store_unmap_multi(const uint64_t *, const uint64_t *, uint32_t, uint64_t *, uint32_t *) __attribute__((weak));
 // UniXNU-piano (NativeUfs, native-ufs-suspend=1): the Data disk's power parent (nullptr: no part in a system sleep), and the veto a
 // failed store sync sends it (its suspend then leaves the link up).
 IOService *native_ufs_power_parent(void) __attribute__((weak));
@@ -80,8 +82,9 @@ void native_ufs_power_veto(const char *who) __attribute__((weak));
 volatile uint32_t native_data_persist_state = 0, native_data_persist_header = 9, native_data_persist_gpt = 0xff, native_data_persist_gpt_after = 0xff,
                   native_data_persist_flags = 0, native_data_persist_store_tag = 0;
 volatile uint64_t native_data_persist_pages = 0, native_data_persist_loaded = 0, native_data_persist_writes = 0,
-                  native_data_persist_syncs = 0, native_data_persist_errors = 0, native_data_persist_first_lba = 0,
-                  native_data_persist_present = 0, native_data_persist_flattened = 0, native_ram_block_volatile_bytes = 0;
+                  native_data_persist_syncs = 0, native_data_persist_syncs_coalesced = 0, native_data_persist_errors = 0,
+                  native_data_persist_first_lba = 0, native_data_persist_present = 0, native_data_persist_flattened = 0,
+                  native_ram_block_volatile_bytes = 0;
 // Unmap of the direct disk: doUnmap calls, pages unmapped on the medium, extents with no whole page in them (or past the disk, or
 // after a store error), extents whose UNMAP failed (their pages hold what they held: APFS reads none of them).
 volatile uint64_t native_data_persist_unmap_calls = 0, native_data_persist_unmap_pages = 0, native_data_persist_unmap_skipped = 0,
@@ -165,6 +168,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
   IOLock *gate = nullptr;
   IOLock *bitmapLock = nullptr;
   IOLock *asyncWaitLock = nullptr;
+  IOLock *syncLock = nullptr;
+  SyncCoalescer syncCoalescer;
   static constexpr unsigned kDirectStages = 31;
   static constexpr unsigned kMaxActiveRanges = kDirectStages * 2;
   static constexpr uint32_t kDirectStageMaxPages = 256;       // 1 MiB
@@ -291,6 +296,8 @@ class NativeRamBlock : public IOBlockStorageDevice {
   void initDirectStages() {
     if (!bitmapLock) bitmapLock = IOLockAlloc();
     if (!asyncWaitLock) asyncWaitLock = IOLockAlloc();
+    if (!syncLock) syncLock = IOLockAlloc();
+    syncCoalescer.reset();
     if (!directFinishCall) {
       directFinishCall = thread_call_allocate_with_priority(directDeferredFinishFn, this, THREAD_CALL_PRIORITY_KERNEL);
     }
@@ -356,7 +363,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     IOLockUnlock(gate);
     if (!io.beginBarrier()) {
       IOLockLock(gate);
-      if (directBarrier) --directBarrier;
+      if (directBarrier && --directBarrier == 0) IOLockWakeup(gate, &activeRanges, false);
       IOLockUnlock(gate);
       return false;
     }
@@ -369,7 +376,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   void endAllBarriers() {
     if (gate) {
       IOLockLock(gate);
-      if (directBarrier) --directBarrier;
+      if (directBarrier && --directBarrier == 0) IOLockWakeup(gate, &activeRanges, false);
       IOLockUnlock(gate);
     }
     io.endBarrier();
@@ -450,6 +457,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
 
     if (!failed && write) {
       if (!directMarkPresent(firstPage, totalPages)) failed = true;
+      else syncCoalescer.onWriteFinished();
     }
     if (failed) {
       if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
@@ -506,6 +514,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
     if (write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE)) return kDirectTryFallback;
     if (!overlay.active || (write && overlay.readOnly)) return kDirectTryFallback;
     if (!write && !overlay.hasRange(firstPage, totalPages)) return kDirectTryFallback;
+    if (!native_ufs_store_submit_pages_batch_async) return kDirectTryFallback;
 
     const uint64_t subStart = mach_absolute_time();
     // Wire/prepare client pages before entering gate/directActive: paging in a swappable buffer
@@ -546,7 +555,6 @@ class NativeRamBlock : public IOBlockStorageDevice {
     req->nextDeferred = nullptr;
     req->batch.init(expectedCmds);
 
-    if (!native_ufs_store_submit_pages_batch_async) return -1;
     this->retain();
     buffer->retain();
     const int rc = native_ufs_store_submit_pages_batch_async(
@@ -605,7 +613,11 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool directMarkPresent(uint64_t index, uint32_t count) {
     if (overlay.hasRange(index, count)) return true;
     IOLockLock(bitmapLock);
+    const uint64_t before = __atomic_load_n(&overlay.present, __ATOMIC_RELAXED);
     const bool ok = overlay.markRangeDirty(index, count);
+    if (ok && __atomic_load_n(&overlay.present, __ATOMIC_RELAXED) != before) {
+      syncCoalescer.onDirtyBitmapSet();
+    }
     IOLockUnlock(bitmapLock);
     return ok;
   }
@@ -622,6 +634,68 @@ class NativeRamBlock : public IOBlockStorageDevice {
     const bool ok = overlay.syncDeferred(sops);
     IOLockUnlock(bitmapLock);
     return ok;
+  }
+
+  IOReturn syncDirectStore(bool force) {
+    if (!directConcurrent || !syncLock || !gate) {
+      if (!beginAllBarriers()) return kIOReturnNotReady;
+      IOLockLock(gate);
+      const bool okOnline = online;
+      const bool needSync = okOnline && direct && overlay.active && !overlay.readOnly;
+      IOLockUnlock(gate);
+      IOReturn result = okOnline ? kIOReturnSuccess : kIOReturnNotReady;
+      if (needSync) {
+        if (!flushDirectStore()) {
+          __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+          native_data_persist_state = 5;
+          __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
+          result = kIOReturnIOError;
+        } else {
+          __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
+        }
+      }
+      endAllBarriers();
+      return result;
+    }
+    IOLockLock(gate);
+    const bool fastOnline = online;
+    const bool fastDirect = direct && overlay.active && !overlay.readOnly;
+    IOLockUnlock(gate);
+    if (!fastOnline) return kIOReturnNotReady;
+    if (!fastDirect) return kIOReturnSuccess;
+    struct CoalesceOps {
+      NativeRamBlock *self;
+      void lockSync() { IOLockLock(self->syncLock); }
+      void unlockSync() { IOLockUnlock(self->syncLock); }
+      bool beginBarrier() { return self->beginAllBarriers(); }
+      void endBarrier() { self->endAllBarriers(); }
+      bool isOnline() {
+        IOLockLock(self->gate);
+        const bool ok = self->online;
+        IOLockUnlock(self->gate);
+        return ok;
+      }
+      bool flush() { return self->flushDirectStore(); }
+      bool hasDirty() {
+        if (!self->bitmapLock) return self->overlay.hasDirtyBitmap();
+        IOLockLock(self->bitmapLock);
+        const bool dirty = self->overlay.hasDirtyBitmap();
+        IOLockUnlock(self->bitmapLock);
+        return dirty;
+      }
+    } cops = { this };
+    bool didFlush = false;
+    const int rc = syncCoalescer.sync(cops, force, &didFlush);
+    __atomic_store_n(&native_data_persist_syncs_coalesced, syncCoalescer.coalescedCount(), __ATOMIC_RELAXED);
+    if (rc == 0) return kIOReturnNotReady;
+    if (rc < 0) {
+      __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
+      native_data_persist_state = 5;
+      __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
+      return kIOReturnIOError;
+    }
+    if (didFlush) __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
+    return kIOReturnSuccess;
   }
 
   // Concurrent direct-mode I/O: runs without holding `gate`, delegating to DirectConcurrent.h::directDiskIOConcurrent.
@@ -975,24 +1049,7 @@ public:
   IOReturn reportRemovability(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportWriteProtection(bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override {
-    if (!beginAllBarriers()) return kIOReturnNotReady;
-    IOLockLock(gate);
-    const bool okOnline = online;
-    const bool needSync = okOnline && direct && overlay.active && !overlay.readOnly;
-    IOLockUnlock(gate);
-    IOReturn result = okOnline ? kIOReturnSuccess : kIOReturnNotReady;
-    if (needSync) {
-      if (!flushDirectStore()) {
-        __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
-        native_data_persist_state = 5;
-        __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
-        result = kIOReturnIOError;
-      } else {
-        __atomic_fetch_add(&native_data_persist_syncs, 1, __ATOMIC_RELAXED);
-      }
-    }
-    endAllBarriers();
-    return result;
+    return syncDirectStore(false);
   }
   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
   IOReturn getWriteCacheState(bool *value) override {
@@ -1003,6 +1060,7 @@ public:
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
   __attribute__((noinline)) BlockIOResult transfer(IOMemoryDescriptor *, UInt64, UInt64, UInt64);
   IOReturn unmap(IOBlockStorageDeviceExtent *, UInt32);
+  IOReturn unmapDirectConcurrent(IOBlockStorageDeviceExtent *, UInt32);
   IOReturn doUnmap(IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions) override;
 };
 OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
@@ -1275,6 +1333,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
       __atomic_fetch_add(&native_data_persist_errors, 1, __ATOMIC_RELAXED);
     }
     if (write && actual) {
+      if (!storeError) syncCoalescer.onWriteFinished();
       __atomic_fetch_add(&native_data_persist_writes, (actual + 4095) / 4096, __ATOMIC_RELAXED);
       native_data_persist_present = __atomic_load_n(&overlay.present, __ATOMIC_RELAXED);
     }
@@ -1375,7 +1434,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
         if(write)directFailed=true;
         native_data_persist_state=5;__atomic_fetch_add(&native_data_persist_errors,1,__ATOMIC_RELAXED);
       }
-      if(write && actual){__atomic_fetch_add(&native_data_persist_writes,(actual+4095)/4096,__ATOMIC_RELAXED);__atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);native_data_persist_present=overlay.present;}
+      if(write && actual){if(!storeError)syncCoalescer.onWriteFinished();__atomic_fetch_add(&native_data_persist_writes,(actual+4095)/4096,__ATOMIC_RELAXED);__atomic_fetch_add(&native_data_persist_syncs,1,__ATOMIC_RELAXED);native_data_persist_present=overlay.present;}
     } else {
     actual=ramSparseIO(sparse,write,block*512,bytes,ops,noMemory);
     }
@@ -1581,17 +1640,114 @@ void NativeRamBlock::storeUnmapStatus()
   const uint64_t qosMs = ticksToUs(ufsD[5]) / 1000;
   erhai_log::logf("NativeRamBlock: ",
                   "Data unmap: %llu calls, %llu pages (%llu MiB) unmapped on UFS in %llu ms, %llu extents with no whole page "
-                  "(or skipped), %llu failed; io fast %llu fb %llu sz %llu/%llu/%llu/%llu sub %llu dev %llu irq2cb %llu cb %llu us qos %llu/%llums",
+                  "(or skipped), %llu failed; io fast %llu fb %llu sz %llu/%llu/%llu/%llu sub %llu dev %llu irq2cb %llu cb %llu us qos %llu/%llums sync %llu/%llu",
                   native_data_persist_unmap_calls, pages, pages / 256, ms / 1000000,
                   native_data_persist_unmap_skipped, native_data_persist_unmap_failures,
-                  fastD, fbD, szD[0], szD[1], szD[2], szD[3], subUs, devUs, irq2cbUs, cbUs, ufsD[4], qosMs);
+                  fastD, fbD, szD[0], szD[1], szD[2], szD[3], subUs, devUs, irq2cbUs, cbUs, ufsD[4], qosMs,
+                  native_data_persist_syncs, native_data_persist_syncs_coalesced);
 }
 
 // UniXNU-piano: unmap (TRIM) of the volatile disk: the pages APFS freed go back to the pool. Never allocates.
 // Direct mode, when storeUnmap (storeUnmapOpen): the whole pages of each extent are unmapped on the medium (DirectUnmap.h). A
 // failure is not the disk's error: those pages hold what they held, or zeros, and APFS reads none of them; doUnmap succeeds.
+// Non-blocking concurrent multi-descriptor UNMAP for direct mode: reserves fine-grained
+// activeRanges (write=true) for each non-conflicting extent chunk, drops `gate` across UFS
+// UNMAP I/O so non-overlapping APFS reads/writes run at full speed, and cooperates with
+// directBarrier/power.held so suspend and cache sync always wait for in-flight UNMAPs.
+IOReturn NativeRamBlock::unmapDirectConcurrent(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount)
+{
+  static constexpr unsigned kMaxUnmapChunk = 16;
+  const uint64_t pageFloor = persist::pageBlock(overlay.pages, 0);
+  const uint64_t t0 = mach_absolute_time();
+  UInt32 idx = 0;
+  uint64_t skipped = 0;
+  while (idx < extentsCount) {
+    unsigned rangeIdx[kMaxUnmapChunk];
+    uint64_t rels[kMaxUnmapChunk];
+    uint64_t counts[kMaxUnmapChunk];
+    unsigned batch = 0;
+
+    IOLockLock(gate);
+    for (;;) {
+      while (power.held || directBarrier) {
+        if (power.held) { ++powerWaits; IOLockSleep(gate, &power, THREAD_UNINT); }
+        else IOLockSleep(gate, &activeRanges, THREAD_UNINT);
+        if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
+      }
+      if (!online) { IOLockUnlock(gate); return kIOReturnNotReady; }
+      const bool usable = !directFailed && overlay.active && !overlay.readOnly;
+      while (idx < extentsCount && batch < kMaxUnmapChunk) {
+        DirectRun run;
+        if (!usable || !directUnmapRun(capacity, overlay.pages, extents[idx].blockStart, extents[idx].blockCount, &run)) {
+          ++skipped;
+          ++idx;
+          continue;
+        }
+        const uint64_t firstPage = run.block - pageFloor;
+        const uint64_t lastPage = firstPage + run.count - 1;
+        const uint64_t freeMask = ((1ULL << kMaxActiveRanges) - 1ULL) & ~activeRangeMask;
+        if (!freeMask || hasRangeConflictLocked(true, firstPage, lastPage)) {
+          break;
+        }
+        const unsigned r = static_cast<unsigned>(__builtin_ctzll(freeMask));
+        activeRangeMask |= 1ULL << r;
+        activeRanges[r] = { true, true, firstPage, lastPage };
+        ++directActive;
+        rangeIdx[batch] = r;
+        rels[batch] = run.block;
+        counts[batch] = run.count;
+        ++batch;
+        ++idx;
+      }
+      if (batch > 0 || idx >= extentsCount) break;
+      // Next valid extent conflicts with an active I/O (or range table full): wait until released.
+      IOLockSleep(gate, &activeRanges, THREAD_UNINT);
+    }
+    IOLockUnlock(gate);
+
+    if (!batch) continue;
+
+    // Issue UNMAP completely unlocked so non-overlapping concurrent APFS reads & writes proceed.
+    if (native_ufs_store_unmap_multi) {
+      uint64_t unmapped = 0;
+      uint32_t failed = 0;
+      native_ufs_store_unmap_multi(rels, counts, batch, &unmapped, &failed);
+      if (unmapped) __atomic_fetch_add(&native_data_persist_unmap_pages, unmapped, __ATOMIC_RELAXED);
+      if (failed) __atomic_fetch_add(&native_data_persist_unmap_failures, failed, __ATOMIC_RELAXED);
+    } else if (native_ufs_store_unmap) {
+      for (unsigned k = 0; k < batch; ++k) {
+        if (native_ufs_store_unmap(rels[k], counts[k]))
+          __atomic_fetch_add(&native_data_persist_unmap_pages, counts[k], __ATOMIC_RELAXED);
+        else __atomic_fetch_add(&native_data_persist_unmap_failures, 1, __ATOMIC_RELAXED);
+      }
+    } else {
+      __atomic_fetch_add(&native_data_persist_unmap_failures, batch, __ATOMIC_RELAXED);
+    }
+
+    IOLockLock(gate);
+    for (unsigned k = 0; k < batch; ++k) {
+      activeRangeMask &= ~(1ULL << rangeIdx[k]);
+      activeRanges[rangeIdx[k]].used = false;
+      if (directActive) --directActive;
+    }
+    IOLockWakeup(gate, &activeRanges, false);
+    IOLockUnlock(gate);
+  }
+  if (skipped) __atomic_fetch_add(&native_data_persist_unmap_skipped, skipped, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&unmapTicks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&native_data_persist_unmap_calls, 1, __ATOMIC_RELAXED);
+  return kIOReturnSuccess;
+}
+
 IOReturn NativeRamBlock::doUnmap(IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
 {
+  if (!extents && extentsCount) return kIOReturnBadArgument;
+  if (!extentsCount) return kIOReturnSuccess;
+  if (storeUnmap && direct && directConcurrent) {
+    const IOReturn result = unmapDirectConcurrent(extents, extentsCount);
+    if (result == kIOReturnSuccess) storeUnmapStatus();
+    return result;
+  }
   if (!beginAllBarriers()) return kIOReturnNotReady;
   IOReturn result = unmap(extents, extentsCount);
   endAllBarriers();
@@ -1675,7 +1831,7 @@ void NativeRamBlock::systemWillShutdown(IOOptionBits specifier)
     needSync = online && direct && overlay.active && !overlay.readOnly && !power.held;
     IOLockUnlock(gate);
   }
-  if (needSync) doSynchronizeCache();
+  if (needSync) syncDirectStore(true);
   IOBlockStorageDevice::systemWillShutdown(specifier);
 }
 
@@ -1733,6 +1889,7 @@ void NativeRamBlock::free()
   directStageFree = 0;
   if (bitmapLock) { IOLockFree(bitmapLock); bitmapLock = nullptr; }
   if (asyncWaitLock) { IOLockFree(asyncWaitLock); asyncWaitLock = nullptr; }
+  if (syncLock) { IOLockFree(syncLock); syncLock = nullptr; }
   if (overlayDirty) { IOFree(overlayDirty, persist::dirtyBitmapBytes(sparse.bytes / 4096)); overlayDirty = nullptr; }
   if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }

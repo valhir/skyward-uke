@@ -64,9 +64,10 @@ static uint64_t gUtrlPhys = 0;
 // bit 6) where the exit has UHXS (bit 5), and the same HCS.UPMCRS = PWR_LOCAL check; 0x18 and DME_GET (0x01) are unchanged.
 static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **why, uint32_t *result = nullptr)
 {
-  gRootDiagnostic.linkCommand = command;
-  gRootDiagnostic.linkResult = 0xffffffff;
-  gRootDiagnostic.linkStatus = read32 (gHost.hc, 0x20);
+  ufsDiagStore (gRootDiagnostic.linkCommand, command);
+  ufsDiagStore (gRootDiagnostic.linkResult, 0xffffffffU);
+  uint32_t linkStatus = read32 (gHost.hc, 0x20);
+  ufsDiagStore (gRootDiagnostic.linkStatus, linkStatus);
   if (!hostWaitRegister (0x30, 8, 8)) {
     recordTransport (kIOReturnTimeout, 15);
     *why = "UIC command not ready";
@@ -86,15 +87,17 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
   hostWrite (0x9c, 0);
   hostWrite (0x90, command);
   bool done = hostWaitRegister (0x20, 0x400, 0x400);
-  gRootDiagnostic.linkResult = read32 (gHost.hc, 0x98) & 0xff;
+  const uint32_t linkResult = read32 (gHost.hc, 0x98) & 0xff;
+  ufsDiagStore (gRootDiagnostic.linkResult, linkResult);
   // UHXS (UHES) may arrive after UCCS; allow the link transition its own bounded wait.
-  if (done && !gRootDiagnostic.linkResult && linkBit &&
+  if (done && !linkResult && linkBit &&
       !(read32 (gHost.hc, 0x20) & (kUfsFatalStatus | 4))) {
     done = hostWaitRegister (0x20, linkBit, linkBit, 500);
   }
-  gRootDiagnostic.linkStatus = read32 (gHost.hc, 0x20);
-  if (result) *result = gRootDiagnostic.linkResult;
-  if (!done || (!result && gRootDiagnostic.linkResult) || (gRootDiagnostic.linkStatus & (kUfsFatalStatus | 4)) ||
+  linkStatus = read32 (gHost.hc, 0x20);
+  ufsDiagStore (gRootDiagnostic.linkStatus, linkStatus);
+  if (result) *result = linkResult;
+  if (!done || (!result && linkResult) || (linkStatus & (kUfsFatalStatus | 4)) ||
       (linkBit && ((read32 (gHost.hc, 0x30) >> 8) & 7) != 1)) {
     recordTransport (done ? kIOReturnIOError : kIOReturnTimeout, 15);
     // Clear any latched manual Hibern8 completion bit before ~ManualHibern8Guard() unmasks UHES/UHXS.
@@ -108,10 +111,11 @@ static bool hostLinkCommand (uint32_t command, uint32_t argument, const char **w
 
 static bool hostWakeLink (const char **why)
 {
-  gRootDiagnostic.stage = "link state";
+  ufsDiagStore (gRootDiagnostic.stage, "link state");
   // Keep the link awake between the state query and the first transfer.
-  gRootDiagnostic.linkAhit = read32 (gHost.hc, 0x18);
-  if (gRootDiagnostic.linkAhit) hostWrite (0x18, 0);
+  const uint32_t linkAhit = read32 (gHost.hc, 0x18);
+  ufsDiagStore (gRootDiagnostic.linkAhit, linkAhit);
+  if (linkAhit) hostWrite (0x18, 0);
   if (read32 (gHost.hc, 0x18)) {
     recordTransport (kIOReturnIOError, 15);
     *why = "auto hibernation disable";
