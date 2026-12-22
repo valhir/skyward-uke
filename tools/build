@@ -275,7 +275,7 @@ def firmware(output, inputs, board_config=REPO / 'boards/muyu/board.toml', memor
             '-e', 'HOME=/build', '-e', f'JOBS={jobs}', image,
             'bash', '/project/tools/fw-compile-diagnostic.sh')
         with tempfile.TemporaryDirectory(dir=output) as pub:
-            shutil.copyfile(build / 'Build/muyuPkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd', Path(pub) / fd.name)
+            shutil.copyfile(build / 'Build/muyuPkg/RELEASE_CLANGPDB/FV/SILICIUM_UEFI.fd', Path(pub) / fd.name)
             (Path(pub) / stamp.name).write_text(version)
             stamp.unlink(missing_ok=True)
             (Path(pub) / fd.name).replace(fd)
