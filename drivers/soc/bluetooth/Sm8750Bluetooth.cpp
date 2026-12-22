@@ -1691,7 +1691,7 @@ void Sm8750Bluetooth::run()
   fWant = !fSuspended && !fStopping;
   for (;;) {
     while (!fStopping &&
-           (fSuspended || (!fWant && !fPowerRequest && !fPowerOffRequest && (!fTransport || fBootError)))) {
+           (fSuspended || fHardwareBusy || (!fWant && !fPowerRequest && !fPowerOffRequest && (!fTransport || fBootError)))) {
       if (fTransport && !qbt_transport_active()) {
         if (fSessionActive) {
           fShim->resetSession();
@@ -1855,21 +1855,22 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
   IOLockLock(fLock);
   while (fHardwareBusy) IOLockSleep(fLock, &fHardwareBusy, THREAD_UNINT);
   if (fSuspended) {
-    fSuspended = false;
     if (fUartSuspended) {
       fUartSuspended = false;
       fHardwareBusy = true;
       const Options opts = bringupOptions(4, false);
       IOLockUnlock(fLock);
-      // Do not hold fLock across blocking uartResume() polls/delays.
+      // Do not hold fLock across blocking uartResume() polls/delays; keep fSuspended=true
+      // and fHardwareBusy=true until uartResume() finishes so run() cannot call pump().
       const int rc = uartResume(gB, gHw, opts);
       IOLockLock(fLock);
       fHardwareBusy = false;
       IOLockWakeup(fLock, &fHardwareBusy, false);
-      if (fStopping || fSuspended) {
+      if (fStopping) {
         IOLockUnlock(fLock);
         return sm8750power::kAckNow;
       }
+      fSuspended = false;
       if (rc == kBtOk) {
         fIbs.peerAsleep = (gArgs.ibs != 0);
         fIbs.waitingAck = false;
@@ -1888,6 +1889,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
       note("system wake: UART resume FAILED (%d: %s); radio off", rc, bringupErrorName(rc));
       return sm8750power::kAckNow;
     }
+    fSuspended = false;
     fWant = true;
     fBootError = EAGAIN;
     fWakeRetriesLeft = gArgs.sleepOff ? kWakeRetryMax : 0u;

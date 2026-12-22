@@ -1175,6 +1175,7 @@ struct NativeSession {
 
 IOLock *gNativeLock, *gNativeOpLock;
 bool gVideoSleeping;
+bool gVideoStopping;
 bool gVideoSuspendedPower;
 thread_call_t gIdleCall;
 stream::SessionScheduler gScheduler;
@@ -1240,6 +1241,8 @@ void nativeTimeoutSnapshot(void *context,const session::SelfTest<Bringup<KernelH
 
 void kickIrqFromDispatcher(void *) { gIrisIrq.kick(); }
 
+int closeDecoderLocked(uint32_t sid, bool *outBusy = nullptr);
+
 void cancelIdleOff()
 {
   if (gIdleCall) (void)thread_call_cancel(gIdleCall);
@@ -1264,6 +1267,7 @@ void teardownSharedCoreLocked()
 void armIdleOffLocked(uint64_t now)
 {
   if (!gIdleCall || !gSharedCoreBooted || gCoreQuarantineReason || !gBringup.power.st.on) return;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) || __atomic_load_n(&gVideoStopping, __ATOMIC_ACQUIRE)) return;
   gBringup.idle.delayMs = gArgs.idleMs;
   gBringup.idle.touch(now);
   uint64_t deadline = 0;
@@ -1274,6 +1278,7 @@ void armIdleOffLocked(uint64_t now)
 void idleOffCallback(thread_call_param_t, thread_call_param_t)
 {
   NativeOp op;
+  if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) || __atomic_load_n(&gVideoStopping, __ATOMIC_ACQUIRE)) return;
   if (!gNativeLock || !gSharedCoreBooted || gCoreQuarantineReason || !gBringup.power.st.on) return;
   IOLockLock(gNativeLock);
   const unsigned activeLeft = gScheduler.activeDecoderCount();
@@ -1284,7 +1289,9 @@ void idleOffCallback(thread_call_param_t, thread_call_param_t)
                          activeLeft, encIdle, gBringup.idle, now)) {
     note("V6 idle auto power-off after %u ms (no active sessions)", gBringup.idle.delayMs);
     teardownSharedCoreLocked();
-  } else if (activeLeft == 0 && encIdle && gBringup.power.st.on) {
+  } else if (activeLeft == 0 && encIdle && gBringup.power.st.on &&
+             !__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) &&
+             !__atomic_load_n(&gVideoStopping, __ATOMIC_ACQUIRE)) {
     const uint64_t leftUs = gBringup.idle.leftUs(now);
     const uint32_t waitMs = uint32_t((leftUs + 999ull) / 1000ull);
     uint64_t deadline = 0;
@@ -1298,7 +1305,12 @@ void suspendVideoForSleepLocked()
   cancelIdleOff();
   if (gNativeEncOwner) {
     NativeEncOwner *o = gNativeEncOwner;
-    const uint32_t encSid = gScheduler.encoder.sid;
+    uint32_t encSid = 0;
+    if (gNativeLock) {
+      IOLockLock(gNativeLock);
+      encSid = gScheduler.encoder.id;
+      IOLockUnlock(gNativeLock);
+    }
     if (o->attempted) (void)o->enc.shutdown();
     if (o->prepared) (void)o->core.teardown();
     const bool held = o->core.dmaHeld;
@@ -1339,7 +1351,7 @@ void suspendVideoForSleepLocked()
     virq::hwArm(gHw, false);
     if (gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateSuspend);
     const int offRc = gBringup.power.off();
-    gVideoSuspendedPower = true;
+    if (offRc == 0) gVideoSuspendedPower = true;
     note("V6 sleep suspend power.off() rc %d active %u encIdle %u", offRc, activeLeft, unsigned(encIdle));
   }
 }
@@ -1353,6 +1365,7 @@ void resumeVideoFromSleepLocked()
   }
   const int onRc = gBringup.power.on();
   if (!onRc && gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateResume);
+  if (!onRc && gArgs.irq != 0) virq::hwArm(gHw, true);
   if (!onRc) gVideoSuspendedPower = false;
   note("V6 wake power.on() rc %d", onRc);
 }
@@ -1412,7 +1425,7 @@ void updateSharedOppLocked(bool idleFallback)
   if (maxOpp != gBringup.power.st.currentOpp) (void)gBringup.power.setOpp(maxOpp);
 }
 
-int closeDecoderLocked(uint32_t sid, bool *outBusy = nullptr)
+int closeDecoderLocked(uint32_t sid, bool *outBusy)
 {
   if (outBusy) *outBusy = false;
   unsigned slot = 0;
@@ -2424,6 +2437,7 @@ class PianoVideo : public IOService {
   }
   void stop(IOService *provider) override {
     if (gArgs.level == 6) {
+      __atomic_store_n(&gVideoStopping, true, __ATOMIC_RELEASE);
       PMstop();
       if (gIdleCall) {
         thread_call_cancel_wait(gIdleCall);
@@ -2450,6 +2464,7 @@ bool PianoVideo::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   if (!gPageLock && !(gPageLock = IOLockAlloc())) return false;
   if (gArgs.level == 6) {
+    __atomic_store_n(&gVideoStopping, false, __ATOMIC_RELEASE);
     gNativeLock = IOLockAlloc();
     gNativeOpLock = IOLockAlloc();
     gIdleCall = thread_call_allocate_with_options(idleOffCallback, nullptr, THREAD_CALL_PRIORITY_KERNEL,

@@ -387,13 +387,17 @@ int captureHardwareOff(void *owner)
     if (railsOn) {
         const unsigned count = sizeof(muyu::micboard::supply_names) / sizeof(*muyu::micboard::supply_names);
         unsigned disabled = 0;
+        bool allDisabled = true;
         for (unsigned i = count; i > 0; --i) {
             const int rc = muyu_adsp_vrm_disable(muyu::micboard::supply_names[i - 1u]);
             if (!rc) disabled |= 1u << (i - 1u);
-            else if (!warn) warn = "codec supply disable failed";
+            else {
+                allDisabled = false;
+                if (!warn) warn = "codec supply disable failed";
+            }
         }
         if (s) s->setProperty("CaptureSupplyDisabled", disabled, 32);
-        railsOn = false;
+        if (allDisabled) railsOn = false;
     }
     if (online) {
         online = false;
