@@ -218,10 +218,59 @@ static void warmupDarkPolicy() {
     }
 }
 
+static void gov1PrimeAndPowerMode() {
+    // Regression: gov=1 must not clamp prime=72 down to base=65.
+    assert(gov1EffPrimePct(0, 72u, 65u) == 72u);
+    assert(gov1EffPrimePct(0, 55u, 65u) == 55u);
+    assert(gov1EffPrimePct(0, 0u, 65u) == 65u);
+    assert(gov1EffPrimePct(80, 72u, 65u) == 80u);
+    assert(gov1EffPrimePct(15, 72u, 65u) == 15u);
+    assert(gov1EffPrimePct(95, 72u, 65u) == 95u);
+    assert(gov1EffPrimePct(14, 72u, 65u) == 72u); // out-of-range override ignored
+    assert(gov1EffPrimePct(96, 72u, 65u) == 72u);
+
+    // kern.muyu_power_mode bounds validation (0=auto, 1=low, 2=high).
+    assert(isValidPowerMode(0));
+    assert(isValidPowerMode(1));
+    assert(isValidPowerMode(2));
+    assert(!isValidPowerMode(-1));
+    assert(!isValidPowerMode(3));
+    assert(!isValidPowerMode(100));
+
+    // CPU profile mapping preserves Park and enforces Low / High cleanly.
+    const CpuEpssTargets req{{95, 95, 95}};
+    assert(applyPowerMode(Profile::Battery, 0) == Profile::Battery);
+    assert(applyPowerMode(Profile::AC, 0) == Profile::AC);
+    assert(applyPowerMode(Profile::Performance, 0) == Profile::Performance);
+    assert(applyPowerMode(Profile::Park, 0) == Profile::Park);
+
+    assert(applyPowerMode(Profile::Performance, 1) == Profile::Low);
+    assert(applyPowerMode(Profile::AC, 1) == Profile::Low);
+    assert(applyPowerMode(Profile::Battery, 1) == Profile::Low);
+    assert(applyPowerMode(Profile::Park, 1) == Profile::Park);
+    assert(limitTargets(req, applyPowerMode(Profile::Performance, 1)) == (CpuEpssTargets{{48, 48, 40}}));
+
+    assert(applyPowerMode(Profile::Battery, 2) == Profile::Performance);
+    assert(applyPowerMode(Profile::AC, 2) == Profile::Performance);
+    assert(applyPowerMode(Profile::Low, 2) == Profile::Performance);
+    assert(applyPowerMode(Profile::Park, 2) == Profile::Park);
+    assert(limitTargets(req, applyPowerMode(Profile::Battery, 2)) == (CpuEpssTargets{{95, 95, 95}}));
+
+    // GPU cap mapping: Low caps at kWarmGpuCapLevel (7) unless thermal cap is stricter.
+    assert(applyPowerModeGpuCap(0u, 0) == 0u);
+    assert(applyPowerModeGpuCap(kHotGpuCapLevel, 0) == kHotGpuCapLevel);
+    assert(applyPowerModeGpuCap(0u, 1) == kWarmGpuCapLevel);
+    assert(applyPowerModeGpuCap(kHotGpuCapLevel, 1) == kHotGpuCapLevel);
+    assert(applyPowerModeGpuCap(kEmergGpuCapLevel, 1) == kEmergGpuCapLevel);
+    assert(applyPowerModeGpuCap(0u, 2) == 0u);
+    assert(applyPowerModeGpuCap(kWarmGpuCapLevel, 2) == kWarmGpuCapLevel);
+}
+
 int main() {
     profiles();
     protection();
     accounting();
     warmupDarkPolicy();
+    gov1PrimeAndPowerMode();
     std::puts("governor_host: ALL PASSED");
 }

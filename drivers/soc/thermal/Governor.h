@@ -46,6 +46,33 @@ inline const char *profileName(Profile mode) {
     }
 }
 
+inline uint32_t gov1EffPrimePct(int capPrimeOvr, uint32_t runPrimePct, uint32_t effBasePct) {
+    if (capPrimeOvr >= 15 && capPrimeOvr <= 95) return uint32_t(capPrimeOvr);
+    return (runPrimePct > 0u) ? runPrimePct : effBasePct;
+}
+
+enum class PowerMode : int { Auto = 0, Low = 1, High = 2 };
+
+inline bool isValidPowerMode(int value) {
+    return value >= static_cast<int>(PowerMode::Auto) &&
+           value <= static_cast<int>(PowerMode::High);
+}
+
+inline Profile applyPowerMode(Profile baseMode, int powerMode) {
+    if (baseMode == Profile::Park) return Profile::Park;
+    if (powerMode == static_cast<int>(PowerMode::Low)) return Profile::Low;
+    if (powerMode == static_cast<int>(PowerMode::High)) return Profile::Performance;
+    return baseMode;
+}
+
+inline uint32_t applyPowerModeGpuCap(uint32_t thermalGpuCap, int powerMode) {
+    if (powerMode == static_cast<int>(PowerMode::Low)) {
+        if (thermalGpuCap == 0u || thermalGpuCap > kWarmGpuCapLevel)
+            return kWarmGpuCapLevel;
+    }
+    return thermalGpuCap;
+}
+
 inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
     CpuEpssTargets limits{{95, 70, 60}}; // battery and unavailable telemetry
     switch (mode) {
