@@ -70,6 +70,48 @@ struct MuyuAdspStatus {
   char crash[80] = {};
 };
 
+struct VrmBatch {
+  uint32_t addrs[3] = {};
+  uint32_t vals[3] = {};
+  unsigned count = 0;
+};
+
+// Symmetric RPMh VRM batch encoders (offsets: +0 voltage mV, +4 enable, +8 mode).
+inline bool vrmEncodeEnable(uint32_t baseAddr, uint32_t millivolts, VrmBatch *out)
+{
+  if (!baseAddr || !out) return false;
+  *out = VrmBatch{};
+  if (millivolts > 0) {
+    out->addrs[0] = baseAddr;
+    out->vals[0] = millivolts;
+    out->addrs[1] = baseAddr + 8u;
+    out->vals[1] = 7u;
+    out->addrs[2] = baseAddr + 4u;
+    out->vals[2] = 1u;
+    out->count = 3u;
+  } else {
+    out->addrs[0] = baseAddr + 8u;
+    out->vals[0] = 7u;
+    out->addrs[1] = baseAddr + 4u;
+    out->vals[1] = 1u;
+    out->count = 2u;
+  }
+  return true;
+}
+
+inline bool vrmEncodeDisable(uint32_t baseAddr, VrmBatch *out)
+{
+  if (!baseAddr || !out) return false;
+  *out = VrmBatch{};
+  // Disable before clearing mode so the regulator never switches mode while enabled.
+  out->addrs[0] = baseAddr + 4u;
+  out->vals[0] = 0u;
+  out->addrs[1] = baseAddr + 8u;
+  out->vals[1] = 0u;
+  out->count = 2u;
+  return true;
+}
+
 const char *muyu_adsp_stage_name(int stage);
 int muyu_adsp_survey(MuyuAdspSurvey *out);
 // Source compatibility for the Stage 2 power client. USB no longer owns audio.
@@ -80,3 +122,6 @@ void muyu_adsp_request_stop(void);
 void muyu_adsp_snapshot(MuyuAdspStatus *st);
 
 }  // namespace muyuadsp
+
+extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts);
+extern "C" int muyu_adsp_vrm_disable(const char *resource);

@@ -49,7 +49,7 @@ fi
 "$CC" "${C_WARN_FLAGS[@]}" "${SANITIZE_FLAGS[@]}" -I"$AUDIO_DIR" \
   -c "$AUDIO_DIR/reach/PianoGpr.c" -o "$TMP_DIR/PianoGpr.o"
 
-"$CXX" "${CXXFLAGS[@]}" -I"$AUDIO_DIR" -I"$TMP_DIR/gen" \
+"$CXX" "${CXXFLAGS[@]}" -I"$AUDIO_DIR" -I"$TMP_DIR/gen" -I"$ROOT/drivers/soc/adsp" -I"$ROOT/drivers/common/include" \
   "$AUDIO_DIR/tests/audio_host.cpp" \
   "$TMP_DIR/AudioSequence.o" "$TMP_DIR/PianoAudioReach.o" "$TMP_DIR/PianoGpr.o" \
   -o "$TMP_DIR/audio_host"

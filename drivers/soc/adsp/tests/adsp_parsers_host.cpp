@@ -3,6 +3,7 @@
 #include "QcomMdt.h"
 #include "QcomQmp.h"
 #include "QcomSmem.h"
+#include "MuyuAdspGlink.h"
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -65,10 +66,42 @@ static void testSmemNonalignedPartition()
     QcomSmemPartition part{};
     assert(qcom_smem_partition(&smem, QCOM_SMEM_HOST_APPS, QCOM_SMEM_HOST_GLOBAL, &part) == QcomSmemBadPartition);
 }
+static void testVrmEnableDisableSymmetry()
+{
+    muyuadsp::VrmBatch on{}, off{};
+    assert(!muyuadsp::vrmEncodeEnable(0u, 1800u, &on));
+    assert(!muyuadsp::vrmEncodeEnable(0x40000u, 1800u, nullptr));
+    assert(!muyuadsp::vrmEncodeDisable(0u, &off));
+    assert(!muyuadsp::vrmEncodeDisable(0x40000u, nullptr));
+
+    // LDO with voltage (e.g. ldob7 at 1800 mV): voltage + mode + enable.
+    assert(muyuadsp::vrmEncodeEnable(0x40100u, 1800u, &on));
+    assert(on.count == 3u);
+    assert(on.addrs[0] == 0x40100u && on.vals[0] == 1800u);
+    assert(on.addrs[1] == 0x40108u && on.vals[1] == 7u);
+    assert(on.addrs[2] == 0x40104u && on.vals[2] == 1u);
+
+    // Disable clears enable (+4) before mode (+8).
+    assert(muyuadsp::vrmEncodeDisable(0x40100u, &off));
+    assert(off.count == 2u);
+    assert(off.addrs[0] == 0x40104u && off.vals[0] == 0u);
+    assert(off.addrs[1] == 0x40108u && off.vals[1] == 0u);
+
+    // BOB without voltage override (e.g. bobb1): mode + enable.
+    assert(muyuadsp::vrmEncodeEnable(0x40200u, 0u, &on));
+    assert(on.count == 2u);
+    assert(on.addrs[0] == 0x40208u && on.vals[0] == 7u);
+    assert(on.addrs[1] == 0x40204u && on.vals[1] == 1u);
+    assert(muyuadsp::vrmEncodeDisable(0x40200u, &off));
+    assert(off.count == 2u);
+    assert(off.addrs[0] == 0x40204u && off.vals[0] == 0u);
+    assert(off.addrs[1] == 0x40208u && off.vals[1] == 0u);
+}
 int main()
 {
     testFatLongNameSequenceZero();
     testMdtOverflowInputs();
     testQmpShortBuffer();
     testSmemNonalignedPartition();
+    testVrmEnableDisableSymmetry();
 }

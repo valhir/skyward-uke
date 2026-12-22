@@ -522,11 +522,60 @@ static void testUartSuspendResumePreservesControllerAndState()
   CHECK((dfsBoard.tlmm[btCfgOff] & (1u << 12)) != 0 && dfsBoard.powered);
 }
 
+static void testSleepOffReleaseAndWakeRetry()
+{
+  // Opt-in sm8750-bt-sleep-off=1 forces SleepMode::kQuiesce even when the stack is fully up.
+  CHECK(sleepMode(true, true, true, true, 3200000, false) == SleepMode::kParkUart);
+  CHECK(sleepMode(true, true, true, true, 3200000, true) == SleepMode::kQuiesce);
+
+  // Full sleep-off safeOff(release=true): pulls BT_EN low, withdraws QUP/UART clock votes, releases rails.
+  SleepBoard b;
+  const Hw hw = hwFor(b);
+  Options o = level4Options();
+  o.release = true;
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  CHECK(gB.up && b.powered && b.railsOn && gB.uart.added != 0);
+  const unsigned putsBefore = b.railsPuts;
+  safeOff(gB, hw, o);
+  CHECK(!gB.up && !b.powered && !b.railsOn);
+  CHECK(!gB.uart.clocked && gB.uart.added == 0 && b.g(kGccQup2Vote) == 0);
+  CHECK(b.railsPuts == putsBefore + 1);
+
+  // Wake retry policy: transient failures retry with bounded exponential backoff; permanent/cancel do not.
+  CHECK(kWakeRetryMax == 3u);
+  CHECK(isTransientWakeError(kBtRails));
+  CHECK(isTransientWakeError(kBtPmuLock));
+  CHECK(isTransientWakeError(kBtBranch));
+  CHECK(isTransientWakeError(kBtRcg));
+  CHECK(isTransientWakeError(kBtLoopback));
+  CHECK(isTransientWakeError(kBtTx));
+  CHECK(isTransientWakeError(kBtSetup));
+  CHECK(isTransientWakeError(kBtBtEnWrite));
+  CHECK(!isTransientWakeError(kBtOk));
+  CHECK(!isTransientWakeError(kBtArgument));
+  CHECK(!isTransientWakeError(kBtNoBtEn));
+  CHECK(!isTransientWakeError(kBtBtEnOwner));
+  CHECK(!isTransientWakeError(kBtProtocol));
+  CHECK(!isTransientWakeError(kBtCancelled));
+  CHECK(!isTransientWakeError(kBtStopped));
+  CHECK(wakeRetryBackoffMs(1u) == 100u);
+  CHECK(wakeRetryBackoffMs(2u) == 200u);
+  CHECK(wakeRetryBackoffMs(3u) == 400u);
+  CHECK(wakeRetryBackoffMs(4u) == 400u);
+
+  // Simulated wake re-init after sleep-off succeeds cleanly.
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  CHECK(gB.up && b.powered && b.railsOn && b.railsGets == 2);
+  safeOff(gB, hw, o);
+  CHECK(!b.powered && !b.railsOn);
+}
+
 int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
   testUartSuspendResumePreservesControllerAndState();
+  testSleepOffReleaseAndWakeRetry();
   if (failures) {
     std::printf("sleep_resume_host: %d failure(s)\n", failures);
     return 1;

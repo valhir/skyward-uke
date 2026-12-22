@@ -14,10 +14,11 @@
 //   CMD_STATUS issued + completed); the TCS put back (CONTROL, CMD_ENABLE, WAIT_FOR_CMPL 0, IRQ_CLEAR, IRQ_ENABLE as it was). A TCS
 //   that does not complete is left triggered with its interrupt masked, as evidence, and marked stuck.
 // - the votes this driver holds (docs/drivers/video.md section 12.1): MXC at svs and MMCX at max(low_svs, the display's floor)
-//   while the core is powered; MXC back to 0 at power-off, MMCX never below the floor (the boot framebuffer's display needs NOM_L1
-//   and a DRV-2 vote replaces the DRV's earlier one); MM1 on while powered, off after. Only what changes is sent. Since 2026-11-12
-//   these needs go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h): the vote is the maximum of every
-//   client's need (PianoCamera's level 3 is the other client) with the highest floor any client declares; alone, the same commands.
+//   while the core is powered; MXC and PianoVideo's own MMCX back to 0 at power-off (the display owns its own MMCX vote while lit,
+//   so once the screen blanks MMCX can collapse; PianoVideo never pins the shared monotonic floor word in Sm8750MmVotes); MM1 on
+//   while powered, off after. Only what changes is sent. Since 2026-11-12 these needs go through the shared multimedia-vote helper
+//   (package/include/Sm8750MmVotes.h): the vote is the maximum of every client's need (PianoCamera's level 3 is the other client)
+//   with any floor declared by other clients preserved.
 // The Hw adds to VideoOps.h's: bool drv2Take(uint32_t *waits) (the owner word; false after 2 s), void drv2Give(), and the shared
 // votes' words: volatile uint32_t *mmWords(), volatile uint32_t *mmLock().
 #pragma once
@@ -271,12 +272,13 @@ inline Resources resources(const uint8_t *db, uint32_t bytes)
 
 // The votes go through the shared multimedia-vote helper (package/include/Sm8750MmVotes.h, PianoA830's words): the video core is
 // one client; PianoCamera's level 3 is another; the display's floor is the highest MMCX floor any client declares. With PianoVideo
-// alone the commands are exactly those this file sent before the helper (railsUp: MXC svs and MMCX max(low_svs, floor) in one TCS,
-// only what changes; railsDown: MXC 0, MMCX to the floor, only what changes and only for what was sent; bus: MM1 on/off when it
-// changes); with another client the maximum of the needs is voted, so the video core's release never drops the camera's need.
+// alone the commands are: railsUp votes MXC target and MMCX max(target, floorVlvl) in one TCS, only what changes; railsDown releases
+// both MXC and PianoVideo's own MMCX vote to 0 (never pinning the monotonic shared floor word so MMCX can collapse when the display
+// blanks); bus votes MM1 on/off when it changes. With another client, the maximum of all needs (and any other client's floor word)
+// is kept, so the video core's release never drops another client's need.
 // The Hw adds: volatile uint32_t *mmWords() (sm8750_mm_votes), volatile uint32_t *mmLock() (sm8750_mm_votes_owner).
 struct Votes {
-  uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX is never voted or lowered below this (piano-video-mmcx-floor)
+  uint32_t floorVlvl = kMmcxDisplayFloor;   // MMCX floor voted while powered ON (released to 0 on power.off())
   bool mm1On = false;                       // the video core's own MM1 need
   bool stuck[kRscActiveTcs] = {};
   uint32_t requests = 0, unchanged = 0;
@@ -331,7 +333,10 @@ int mmUpdate(O &ops, const Resources &res, Votes &v, uint32_t mask, const uint32
   v.mm.lock = ops.hw.mmLock();
   v.mm.tag = Sm8750MmTagVideo;
   v.mm.client = SM8750_MM_VIDEO;
-  v.mm.floor[SM8750_MM_MMCX] = v.floorVlvl;
+  // Do not write PianoVideo's floor into the monotonic shared floor word in Sm8750MmVotes:
+  // PianoVideo votes max(mmcxVlvl, v.floorVlvl) in need[MMCX] on railsUp() and releases it
+  // to 0 on railsDown(), while other clients' needs and floor words remain untouched.
+  v.mm.floor[SM8750_MM_MMCX] = 0;
   v.mm.ops = &mmOps;
   const int rc = sm8750_mm_votes_update(&v.mm, mask, need);
   v.mm.ops = nullptr;
@@ -344,7 +349,8 @@ template <class O>
 int railsUp(O &ops, const Resources &res, Votes &v, uint32_t mxcVlvl = kMxcNeed, uint32_t mmcxVlvl = kMmcxNeed)
 {
   if (res.error) return kErrRpmh;
-  const uint32_t need[SM8750_MM_RESOURCES] = {mxcVlvl, mmcxVlvl, 0};
+  const uint32_t effMmcx = mmcxVlvl > v.floorVlvl ? mmcxVlvl : v.floorVlvl;
+  const uint32_t need[SM8750_MM_RESOURCES] = {mxcVlvl, effMmcx, 0};
   const int rc = mmUpdate(ops, res, v, 1u << SM8750_MM_MXC | 1u << SM8750_MM_MMCX, need);
   const Sm8750MmVotes &m = v.mm;
   if (m.count)
@@ -356,8 +362,8 @@ int railsUp(O &ops, const Resources &res, Votes &v, uint32_t mxcVlvl = kMxcNeed,
     ops.hw.note("rpmh: rails up: nothing sent (%s)", m.error == Sm8750MmBusy ? "the shared vote lock stayed held" : "no level or address");
   return rc;
 }
-// After the power-off: MXC to hlvl 0, MMCX to the floor (nothing when it already is there: the usual case). Only what changes; with
-// another client's need (the camera's), its level instead.
+// After the power-off: release MXC and PianoVideo's own MMCX vote to hlvl 0. Only what changes;
+// with another client's need or floor word, its level is preserved instead.
 template <class O>
 int railsDown(O &ops, const Resources &res, Votes &v)
 {

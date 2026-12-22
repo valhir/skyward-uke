@@ -39,6 +39,7 @@
 #include <libkern/libkern.h>
 #include <libkern/crypto/sha2.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -1174,6 +1175,8 @@ struct NativeSession {
 
 IOLock *gNativeLock, *gNativeOpLock;
 bool gVideoSleeping;
+bool gVideoSuspendedPower;
+thread_call_t gIdleCall;
 stream::SessionScheduler gScheduler;
 NativeSession *gDecoders[stream::kMaxDecoderSlots] = {};
 struct NativeOp {
@@ -1236,6 +1239,123 @@ void nativeTimeoutSnapshot(void *context,const session::SelfTest<Bringup<KernelH
 }
 
 void kickIrqFromDispatcher(void *) { gIrisIrq.kick(); }
+
+void cancelIdleOff()
+{
+  if (gIdleCall) (void)thread_call_cancel(gIdleCall);
+}
+
+void teardownSharedCoreLocked()
+{
+  if (gCoreQuarantineReason || !gSharedCoreBooted) return;
+  const int un = gBringup.teardown();
+  gSharedCoreBooted = false;
+  gVideoSuspendedPower = false;
+  if (gBringup.dmaHeld) {
+    gCoreQuarantineReason = un ? un : kErrSmmu;
+    IOLockLock(gNativeLock);
+    gScheduler.quarantine();
+    IOLockUnlock(gNativeLock);
+  } else {
+    unmapAll();
+  }
+}
+
+void armIdleOffLocked(uint64_t now)
+{
+  if (!gIdleCall || !gSharedCoreBooted || gCoreQuarantineReason || !gBringup.power.st.on) return;
+  gBringup.idle.delayMs = gArgs.idleMs;
+  gBringup.idle.touch(now);
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(gArgs.idleMs, kMillisecondScale, &deadline);
+  (void)thread_call_enter_delayed(gIdleCall, deadline);
+}
+
+void idleOffCallback(thread_call_param_t, thread_call_param_t)
+{
+  NativeOp op;
+  if (!gNativeLock || !gSharedCoreBooted || gCoreQuarantineReason || !gBringup.power.st.on) return;
+  IOLockLock(gNativeLock);
+  const unsigned activeLeft = gScheduler.activeDecoderCount();
+  const bool encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
+  IOLockUnlock(gNativeLock);
+  const uint64_t now = ::nowUs();
+  if (shouldIdlePowerOff(gSharedCoreBooted, gCoreQuarantineReason != 0, gBringup.power.st.on,
+                         activeLeft, encIdle, gBringup.idle, now)) {
+    note("V6 idle auto power-off after %u ms (no active sessions)", gBringup.idle.delayMs);
+    teardownSharedCoreLocked();
+  } else if (activeLeft == 0 && encIdle && gBringup.power.st.on) {
+    const uint64_t leftUs = gBringup.idle.leftUs(now);
+    const uint32_t waitMs = uint32_t((leftUs + 999ull) / 1000ull);
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(waitMs ? waitMs : 1u, kMillisecondScale, &deadline);
+    (void)thread_call_enter_delayed(gIdleCall, deadline);
+  }
+}
+
+void suspendVideoForSleepLocked()
+{
+  cancelIdleOff();
+  if (gNativeEncOwner) {
+    NativeEncOwner *o = gNativeEncOwner;
+    const uint32_t encSid = gScheduler.encoder.sid;
+    if (o->attempted) (void)o->enc.shutdown();
+    if (o->prepared) (void)o->core.teardown();
+    const bool held = o->core.dmaHeld;
+    if (held) gCoreQuarantineReason = gCoreQuarantineReason ? gCoreQuarantineReason : kErrSmmu;
+    note("VEnc sleep power-off session %08x dma-held %u", encSid, unsigned(held));
+    if (!held) { delete o; gNativeEncOwner = nullptr; }
+    if (gNativeLock) {
+      IOLockLock(gNativeLock);
+      gScheduler.closedEncoder(held);
+      IOLockUnlock(gNativeLock);
+    }
+  }
+  uint32_t sids[stream::kMaxDecoderSlots] = {};
+  unsigned count = 0;
+  if (gNativeLock) {
+    IOLockLock(gNativeLock);
+    for (unsigned i = 0; i < stream::kMaxDecoderSlots; ++i) {
+      if (gDecoders[i]) {
+        gDecoders[i]->tx.cleanup = true;
+        gDecoders[i]->tx.ledger.cancel();
+        sids[count++] = gDecoders[i]->sid;
+      }
+    }
+    IOLockUnlock(gNativeLock);
+  }
+  for (unsigned i = 0; i < count; ++i) (void)closeDecoderLocked(sids[i]);
+  unsigned activeLeft = 0;
+  bool encIdle = true;
+  if (gNativeLock) {
+    IOLockLock(gNativeLock);
+    activeLeft = gScheduler.activeDecoderCount();
+    encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
+    IOLockUnlock(gNativeLock);
+  }
+  if (!gCoreQuarantineReason && activeLeft == 0 && encIdle && gSharedCoreBooted) {
+    teardownSharedCoreLocked();
+  } else if (gSharedCoreBooted && gBringup.power.st.on) {
+    virq::hwArm(gHw, false);
+    if (gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateSuspend);
+    const int offRc = gBringup.power.off();
+    gVideoSuspendedPower = true;
+    note("V6 sleep suspend power.off() rc %d active %u encIdle %u", offRc, activeLeft, unsigned(encIdle));
+  }
+}
+
+void resumeVideoFromSleepLocked()
+{
+  if (!gVideoSuspendedPower) return;
+  if (!gSharedCoreBooted || gBringup.power.st.on) {
+    gVideoSuspendedPower = false;
+    return;
+  }
+  const int onRc = gBringup.power.on();
+  if (!onRc && gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateResume);
+  if (!onRc) gVideoSuspendedPower = false;
+  note("V6 wake power.on() rc %d", onRc);
+}
 
 bool reclaimSessionScratch0(void *ctx)
 {
@@ -1379,16 +1499,22 @@ int closeDecoderLocked(uint32_t sid, bool *outBusy = nullptr)
     IOLockUnlock(gNativeLock);
   }
   if (!gCoreQuarantineReason && activeLeft == 0 && encIdle && gSharedCoreBooted) {
-    const int un = gBringup.teardown();
-    if (!rc) rc = un;
-    gSharedCoreBooted = false;
-    if (gBringup.dmaHeld) {
-      gCoreQuarantineReason = un ? un : kErrSmmu;
-      IOLockLock(gNativeLock);
-      gScheduler.quarantine();
-      IOLockUnlock(gNativeLock);
+    if (__atomic_load_n(&gVideoSleeping, __ATOMIC_ACQUIRE) || !gArgs.idleMs || !gIdleCall) {
+      const int un = gBringup.teardown();
+      if (!rc) rc = un;
+      gSharedCoreBooted = false;
+      gVideoSuspendedPower = false;
+      if (gBringup.dmaHeld) {
+        gCoreQuarantineReason = un ? un : kErrSmmu;
+        IOLockLock(gNativeLock);
+        gScheduler.quarantine();
+        IOLockUnlock(gNativeLock);
+      } else {
+        unmapAll();
+      }
     } else {
-      unmapAll();
+      updateSharedOppLocked(true);
+      armIdleOffLocked(::nowUs());
     }
   } else if (gSharedCoreBooted) {
     updateSharedOppLocked(true);
@@ -1703,20 +1829,31 @@ static int prepareDecoderLocked(uint32_t sid, const codec::Config *format)
     delete s;
     return coreRc;
   }
+  cancelIdleOff();
+  auto idleIfEmpty = [&]() {
+    IOLockLock(gNativeLock);
+    const unsigned active = gScheduler.activeDecoderCount();
+    const bool encIdle = (gScheduler.encoder.phase == stream::Owner::Idle);
+    IOLockUnlock(gNativeLock);
+    if (active == 0 && encIdle) armIdleOffLocked(::nowUs());
+  };
   if (!session::mapArenaSlice(gBringup.tables, gBringup.nextTablePage, s->layout, s->backing.arenaPages)) {
     note("V6 SMMU slice map failed slot=%u base=%08x", slot, aBase);
     delete s;
+    idleIfEmpty();
     return kErrSmmu;
   }
   direct::cleanL3Range(gBringup.tables, s->layout.baseIova, s->layout.arenaPages, ::cleanToPoc);
   if (gBringup.routed.bank && !vsmmu::tlbSync(gBringup.ops, gBringup.plan.cb())) {
     (void)session::unmapArenaSlice(gBringup.tables, s->layout);
     delete s;
+    idleIfEmpty();
     return kErrSmmu;
   }
   if (!gNativeDispatcher.attach(slot, s->tx)) {
     (void)session::unmapArenaSlice(gBringup.tables, s->layout);
     delete s;
+    idleIfEmpty();
     return kErrNoMemory;
   }
 
@@ -2237,18 +2374,41 @@ class PianoVideo : public IOService {
   IOReturn setPowerState(unsigned long state, IOService *) override {
     const bool off = state == sm8750power::kOff;
     __atomic_store_n(&gVideoSleeping, off, __ATOMIC_RELEASE);
-    if (!off || !gNativeOpLock) return sm8750power::kAckNow;
-    if (IOLockTryLock(gNativeOpLock)) {
+    if (!gNativeOpLock) return sm8750power::kAckNow;
+    if (!off) {
+      if (!__atomic_load_n(&gVideoSuspendedPower, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
+      thread_t wakeThread = nullptr;
+      retain();
+      if (kernel_thread_start([](void *ctx, wait_result_t) {
+            auto *driver = static_cast<PianoVideo *>(ctx);
+            {
+              NativeOp op;
+              resumeVideoFromSleepLocked();
+            }
+            driver->acknowledgeSetPowerState();
+            driver->release();
+          }, this, &wakeThread) == KERN_SUCCESS) {
+        thread_deallocate(wakeThread);
+        return 15000000;
+      }
+      release();
+      return sm8750power::kAckNow;
+    }
+    cancelIdleOff();
+    const bool needsWork = gSharedCoreBooted || gNativeEncOwner != nullptr;
+    if (!needsWork && IOLockTryLock(gNativeOpLock)) {
       IOLockUnlock(gNativeOpLock);
       return sm8750power::kAckNow;
     }
-    // Firmware startup can take several seconds. Drain outside the PM thread.
+    // Firmware drain and power-off can take several seconds; execute outside the PM thread.
     thread_t pmThread = nullptr;
     retain();
     if (kernel_thread_start([](void *ctx, wait_result_t) {
           auto *driver = static_cast<PianoVideo *>(ctx);
-          IOLockLock(gNativeOpLock);
-          IOLockUnlock(gNativeOpLock);
+          {
+            NativeOp op;
+            suspendVideoForSleepLocked();
+          }
           driver->acknowledgeSetPowerState();
           driver->release();
         }, this, &pmThread) == KERN_SUCCESS) {
@@ -2256,11 +2416,21 @@ class PianoVideo : public IOService {
       return 15000000;
     }
     release();
-    NativeOp drain;
+    {
+      NativeOp op;
+      suspendVideoForSleepLocked();
+    }
     return sm8750power::kAckNow;
   }
   void stop(IOService *provider) override {
-    if (gArgs.level == 6) PMstop();
+    if (gArgs.level == 6) {
+      PMstop();
+      if (gIdleCall) {
+        thread_call_cancel_wait(gIdleCall);
+        thread_call_free(gIdleCall);
+        gIdleCall = nullptr;
+      }
+    }
     IOService::stop(provider);
   }
 };
@@ -2282,8 +2452,12 @@ bool PianoVideo::start(IOService *provider)
   if (gArgs.level == 6) {
     gNativeLock = IOLockAlloc();
     gNativeOpLock = IOLockAlloc();
-    if (!gNativeLock || !gNativeOpLock || sm8750power::join(this) != kIOReturnSuccess) {
-      if (gNativeLock && gNativeOpLock) PMstop();
+    gIdleCall = thread_call_allocate_with_options(idleOffCallback, nullptr, THREAD_CALL_PRIORITY_KERNEL,
+                                                  THREAD_CALL_OPTIONS_ONCE);
+    gBringup.idle.delayMs = gArgs.idleMs;
+    if (!gNativeLock || !gNativeOpLock || !gIdleCall || sm8750power::join(this) != kIOReturnSuccess) {
+      if (gNativeLock && gNativeOpLock && gIdleCall) PMstop();
+      if (gIdleCall) { thread_call_free(gIdleCall); gIdleCall = nullptr; }
       if (gNativeLock) IOLockFree(gNativeLock);
       if (gNativeOpLock) IOLockFree(gNativeOpLock);
       gNativeLock = gNativeOpLock = nullptr;
