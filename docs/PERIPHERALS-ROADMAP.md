@@ -48,6 +48,6 @@ Physical ALS and IMU therefore sit behind the **ADSP/SSC SLPI hub** (QMI/SNS ser
   - **Missing**: `AppleSMC` / `AppleSMCClient` endpoint serving `CHLS` (selector 2, `READ_KEYINFO`/`READ_BYTES`/`WRITE_BYTES`, entitlement-gated to platform binaries holding `com.apple.private.iokit.soc-limit` and `com.apple.private.applesmc.user-access`, matching `erhai` `AppleSMCBridge.cpp`).
   - **Action**: Add clean-room `AppleSMC` `CHLS` bridge routing writes directly to `MuyuChargePolicy` (`chargeLimitPct` 0 or 55–100%, clamping/validating `MuyuChargePolicy`'s 20–99% contract), exposing `CHLS` to `powerd` and macOS Battery settings.
 - **Low Power Mode status**:
-  - `userland/power-bridge/muyu-power-bridge.m` already listens zero-poll on `com.apple.system.lowpowermode`, `highpowermode`, `IOPS`, and `Misc.Boot.Profile`, targeting `kern.muyu_power_mode` (`0=auto, 1=low, 2=high`).
-  - **Missing**: kernel/kext handler registering `kern.muyu_power_mode` (`status=enoent` today) and connecting it to `MuyuThermal` governor caps + `MuyuControl` profile readout.
-  - **Action**: Register `kern.muyu_power_mode` in `MuyuThermal` so macOS Low Power Mode immediately shifts CPU/GPU/display budgets without rebooting; keep `muyu-config profile` for boot-time persistence.
+  - `userland/power-bridge/muyu-power-bridge.m` listens zero-poll on `com.apple.system.lowpowermode`, `highpowermode`, `IOPS`, and `Misc.Boot.Profile`, targeting `kern.muyu_power_mode` (`0=auto, 1=low, 2=high`).
+  - **Wired in kernel**: `drivers/soc/thermal/MuyuThermal.cpp` now registers `kern.muyu_power_mode` (`0=auto, 1=low, 2=high`, bounds-validated).
+  - **Remaining**: wire `muyu-power-bridge` into `image/` and trustcache, and expose `MuyuControl` profile readout if needed; keep `muyu-config profile` for boot-time persistence.

@@ -4,7 +4,7 @@
 Event-driven, **zero-polling** LaunchDaemon for Xiaomi Pad 7 Pro (`muyu` / SM8635) on macOS 27.
 
 - **Upstream attribution**: Directly ported from `UniXNU/scripts/power-bridge/` at commit `UniXNU@733ec93` (`733ec93c4b6e41e9b08eef71c7062a9f4758418f`).
-- **Status**: Offline port + host-verified. Not yet wired into `image/` or trustcache; target sysctl `kern.muyu_power_mode` is defined as the kernel contract (daemon logs `status=enoent` once and remains idle without polling until the kernel/kext publishes the sysctl).
+- **Status**: Offline port + host-verified; target sysctl `kern.muyu_power_mode` (`0=auto, 1=low, 2=high`) is now registered in `drivers/soc/thermal/MuyuThermal.cpp` (bounds-validated). Not yet wired into `image/` or trustcache (daemon logs `status=enoent` once and remains idle without polling on older kernels that omit the sysctl).
 
 ## Design
 
