@@ -46,9 +46,38 @@ inline const char *profileName(Profile mode) {
     }
 }
 
+inline bool isValidCpuCapPct(int value) {
+    return value == 0 || (value >= 15 && value <= 100);
+}
+
+inline uint32_t resolveCpuCapOverride(int ovr, uint32_t fallback) {
+    return (ovr >= 15 && ovr <= 100) ? uint32_t(ovr) : fallback;
+}
+
 inline uint32_t gov1EffPrimePct(int capPrimeOvr, uint32_t runPrimePct, uint32_t effBasePct) {
-    if (capPrimeOvr >= 15 && capPrimeOvr <= 95) return uint32_t(capPrimeOvr);
+    if (capPrimeOvr >= 15 && capPrimeOvr <= 100) return uint32_t(capPrimeOvr);
     return (runPrimePct > 0u) ? runPrimePct : effBasePct;
+}
+
+inline uint32_t applyLegacyEffCapOverride(uint32_t desiredDom0, uint32_t basePct, int capEffOvr,
+                                          uint32_t idlePct, bool interactive,
+                                          bool missingHot, const CpuEpssTargets &thermalDomainCaps) {
+    if (missingHot || !basePct || capEffOvr < 15 || capEffOvr > 100) return desiredDom0;
+    if (thermalDomainCaps.pct[0] == kEmergCpuPct ||
+        thermalDomainCaps.pct[1] == kEmergCpuPct ||
+        thermalDomainCaps.pct[2] == kEmergCpuPct) {
+        return desiredDom0;
+    }
+    const uint32_t ovr = uint32_t(capEffOvr);
+    uint32_t p0 = desiredDom0;
+    if (idlePct == 0u || interactive) {
+        p0 = ovr;
+    } else if (ovr < p0) {
+        p0 = ovr;
+    }
+    if (thermalDomainCaps.pct[0] != 0u && thermalDomainCaps.pct[0] < p0)
+        p0 = thermalDomainCaps.pct[0];
+    return p0;
 }
 
 enum class PowerMode : int { Auto = 0, Low = 1, High = 2 };
@@ -74,12 +103,12 @@ inline uint32_t applyPowerModeGpuCap(uint32_t thermalGpuCap, int powerMode) {
 }
 
 inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
-    CpuEpssTargets limits{{95, 70, 60}}; // battery and unavailable telemetry
+    CpuEpssTargets limits{{100, 70, 60}}; // battery and unavailable telemetry
     switch (mode) {
         case Profile::Park: limits = {{25, 20, 15}}; break;
         case Profile::Low: limits = {{48, 48, 40}}; break;
-        case Profile::AC: limits = {{95, 85, 80}}; break;
-        case Profile::Performance: limits = {{95, 95, 95}}; break;
+        case Profile::AC: limits = {{100, 85, 80}}; break;
+        case Profile::Performance: limits = {{100, 100, 100}}; break;
         default: break;
     }
     for (unsigned d = 0; d < 3; ++d)
