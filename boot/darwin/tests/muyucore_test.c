@@ -342,6 +342,7 @@ static void test_fileset_block_and_patch(void)
     const char *sym_name = "_target_fn";
     memcpy(img + str_off + 1, sym_name, strlen(sym_name) + 1);
     put_le32(img + sym_off + 0, 1); // strx
+    img[sym_off + 4] = 0x0FU;       // N_SECT | N_EXT (valid defined symbol)
     put_le64(img + sym_off + 8, base_va + text_off + 8); // n_value
 
     // Root MH_FILESET header at offset 0.
@@ -914,6 +915,206 @@ static void test_device_properties_adt_injection(void)
     assert(res.diags[4].is_patch == 2U && res.diags[4].status == MC_DEVPROP_INVALID_KEY);
     assert(res.diags[5].is_patch == 2U && res.diags[5].status == MC_DEVPROP_INVALID_KEY);
     assert(res.diags[6].is_patch == 2U && res.diags[6].status == MC_DEVPROP_ADT_INVALID);
+
+    // Denylist check: /chosen/darwinboot-memory-{outside,size}, nvram-proxy-data, piano-boot-args.
+    static struct muyu_core_config deny_cfg;
+    muyu_core_init_defaults(&deny_cfg);
+    deny_cfg.devprop_count = 4U;
+    strcpy(deny_cfg.devprops[0].path, "/chosen");
+    strcpy(deny_cfg.devprops[0].key, "darwinboot-memory-outside");
+    deny_cfg.devprops[0].len = 4U;
+    strcpy(deny_cfg.devprops[1].path, "/chosen");
+    strcpy(deny_cfg.devprops[1].key, "darwinboot-memory-size");
+    deny_cfg.devprops[1].len = 8U;
+    strcpy(deny_cfg.devprops[2].path, "/chosen");
+    strcpy(deny_cfg.devprops[2].key, "nvram-proxy-data");
+    deny_cfg.devprops[2].len = 4U;
+    strcpy(deny_cfg.devprops[3].path, "/chosen");
+    strcpy(deny_cfg.devprops[3].key, "piano-boot-args");
+    deny_cfg.devprops[3].len = 4U;
+    memset(&res, 0, sizeof(res));
+    assert(muyu_core_apply_device_properties(adt, &tlen, sizeof(adt), &deny_cfg, &res) == 0);
+    assert(res.devprops_applied == 0U && res.devprops_failed == 4U);
+    assert(tlen == saved_len && memcmp(adt, snap, saved_len) == 0);
+    for (UINT32 i = 0; i < 4U; ++i) {
+        assert(res.diags[i].is_patch == 2U && res.diags[i].status == MC_DEVPROP_INVALID_KEY);
+    }
+}
+
+static void test_w2_security_fixes(void)
+{
+    // 1. XML comment must NOT swallow whitespace inside <string>.
+    static const char kCommentWsXml[] =
+        "<plist><dict><key>Misc</key><dict><key>Boot</key><dict>"
+        "<key>Profile</key><string>a<!--c--> b</string>"
+        "</dict></dict></dict></plist>";
+    static struct muyu_core_config cfg;
+    assert(muyu_core_parse_plist((const mc_u8 *)kCommentWsXml, sizeof(kCommentWsXml) - 1U, &cfg) == 1);
+    assert(strcmp(cfg.profile_name, "a b") == 0);
+
+    // 2. Non-contiguous MH_FILESET segments: patch must NOT cross unrelated kext between them.
+    //    Also test N_STAB / N_UNDF skip in mc_macho_find_symbol.
+    //    Also test Kernel.Block Strategy=Exclude and IOKitPersonalities_arm64.
+    static uint8_t img[8192];
+    memset(img, 0, sizeof(img));
+    const uint64_t base_va = 0xFFFFFE0007000000ULL;
+    const size_t prelink_off = 0x1000;
+    const char *prelink =
+        "<plist><dict><key>_PrelinkInfoDictionary</key><array>"
+        "<dict><key>CFBundleIdentifier</key><string>com.test.Arm64Dis</string>"
+        "<key>IOKitPersonalities_arm64</key><dict><key>A</key><dict/></dict></dict>"
+        "<dict><key>CFBundleIdentifier</key><string>com.test.Excl</string>"
+        "<key>IOKitPersonalities</key><dict><key>B</key><dict/></dict></dict>"
+        "</array></dict></plist>";
+    const size_t prelink_len = strlen(prelink) + 1;
+    memcpy(img + prelink_off, prelink, prelink_len);
+
+    // Kext A seg0 at 0x1400..0x1500, UNRELATED kext B at 0x1600..0x1700, Kext A seg1 at 0x1800..0x1900.
+    const size_t seg0_off = 0x1400;
+    const size_t unrel_off = 0x1600;
+    const size_t seg1_off = 0x1800;
+    put_le32(img + seg0_off + 0, 0x11112222U);
+    put_le32(img + unrel_off + 0, 0xDEADC0DEU); // Must NEVER be touched!
+    put_le32(img + seg1_off + 0, 0xDEADC0DEU);  // Inside kext A's second segment -> patched!
+
+    // Symtab at 0x1A00, strtab at 0x1A60:
+    //   sym 0: N_STAB (0x20) "_my_sym" -> must be skipped
+    //   sym 1: N_UNDF (0x01) "_my_sym" -> must be skipped
+    //   sym 2: N_SECT (0x0F) "_my_sym" -> valid, points to seg0_off + 0x10
+    const size_t sym_off = 0x1A00;
+    const size_t str_off = 0x1A60;
+    memcpy(img + str_off + 1, "_my_sym", 8);
+    // sym 0: N_STAB pointing to unrel_off
+    put_le32(img + sym_off + 0, 1);
+    img[sym_off + 4] = 0x20U;
+    put_le64(img + sym_off + 8, base_va + unrel_off);
+    // sym 1: N_UNDF pointing to unrel_off
+    put_le32(img + sym_off + 16, 1);
+    img[sym_off + 16 + 4] = 0x01U;
+    put_le64(img + sym_off + 16 + 8, base_va + unrel_off);
+    // sym 2: N_SECT|N_EXT pointing to seg0_off + 0x10
+    put_le32(img + sym_off + 32, 1);
+    img[sym_off + 32 + 4] = 0x0FU;
+    put_le64(img + sym_off + 32 + 8, base_va + seg0_off + 0x10);
+    put_le32(img + seg0_off + 0x10, 0x55AA55AAU);
+
+    // Root MH_FILESET header at 0.
+    put_le32(img + 0, 0xFEEDFACFU);
+    put_le32(img + 12, 12);
+    put_le32(img + 16, 2); // __PRELINK_INFO + LC_FILESET_ENTRY (com.test.KextA)
+    size_t lc = 32;
+    put_le32(img + lc + 0, 0x19);
+    put_le32(img + lc + 4, 72 + 80);
+    strcpy((char *)(img + lc + 8), "__PRELINK_INFO");
+    put_le64(img + lc + 24, base_va);
+    put_le64(img + lc + 32, sizeof(img));
+    put_le64(img + lc + 40, 0);
+    put_le64(img + lc + 48, sizeof(img));
+    put_le32(img + lc + 64, 1);
+    strcpy((char *)(img + lc + 72), "__info");
+    strcpy((char *)(img + lc + 72 + 16), "__PRELINK_INFO");
+    put_le64(img + lc + 72 + 32, base_va + prelink_off);
+    put_le64(img + lc + 72 + 40, prelink_len);
+    lc += 72 + 80;
+    const size_t khdr_off = 0x400;
+    const char *kid = "com.test.KextA";
+    size_t fse_sz = (32 + strlen(kid) + 1 + 7) & ~(size_t)7;
+    put_le32(img + lc + 0, 0x80000035U);
+    put_le32(img + lc + 4, (uint32_t)fse_sz);
+    put_le64(img + lc + 8, base_va + khdr_off);
+    put_le64(img + lc + 16, khdr_off);
+    put_le32(img + lc + 24, 32);
+    strcpy((char *)(img + lc + 32), kid);
+    lc += fse_sz;
+    put_le32(img + 20, (uint32_t)(lc - 32));
+
+    // Inner KextA header at 0x400 with 2 non-contiguous LC_SEGMENT_64 + LC_SYMTAB.
+    put_le32(img + khdr_off + 0, 0xFEEDFACFU);
+    put_le32(img + khdr_off + 12, 2);
+    put_le32(img + khdr_off + 16, 3);
+    size_t klc = khdr_off + 32;
+    put_le32(img + klc + 0, 0x19);
+    put_le32(img + klc + 4, 72);
+    strcpy((char *)(img + klc + 8), "__TEXT");
+    put_le64(img + klc + 24, base_va + seg0_off);
+    put_le64(img + klc + 32, 0x100);
+    klc += 72;
+    put_le32(img + klc + 0, 0x19);
+    put_le32(img + klc + 4, 72);
+    strcpy((char *)(img + klc + 8), "__DATA");
+    put_le64(img + klc + 24, base_va + seg1_off);
+    put_le64(img + klc + 32, 0x100);
+    klc += 72;
+    put_le32(img + klc + 0, 0x2);
+    put_le32(img + klc + 4, 24);
+    put_le32(img + klc + 8, (uint32_t)sym_off);
+    put_le32(img + klc + 12, 3);
+    put_le32(img + klc + 16, (uint32_t)str_off);
+    put_le32(img + klc + 20, 32);
+    klc += 24;
+    put_le32(img + khdr_off + 20, (uint32_t)(klc - (khdr_off + 32)));
+
+    struct muyu_core_kc_view kc;
+    memset(&kc, 0, sizeof(kc));
+    kc.mem = img;
+    kc.mem_size = sizeof(img);
+    kc.base_va = base_va;
+    kc.segment_count = 1;
+    kc.segments[0].address = base_va;
+    kc.segments[0].size = sizeof(img);
+    kc.segments[0].file_offset = 0;
+    kc.segments[0].file_size = sizeof(img);
+
+    muyu_core_init_defaults(&cfg);
+    // Block 0: Disable with IOKitPersonalities_arm64 (keeps CFBundleIdentifier intact).
+    // Block 1: Exclude with IOKitPersonalities (also neutralizes CFBundleIdentifier).
+    cfg.block_count = 2;
+    strcpy(cfg.blocks[0].identifier, "com.test.Arm64Dis");
+    cfg.blocks[0].strategy = MC_BLOCK_STRATEGY_DISABLE;
+    cfg.blocks[0].enabled = 1;
+    strcpy(cfg.blocks[1].identifier, "com.test.Excl");
+    cfg.blocks[1].strategy = MC_BLOCK_STRATEGY_EXCLUDE;
+    cfg.blocks[1].enabled = 1;
+
+    // Patch 0: whole-kext scan for 0xDEADC0DE -> must patch seg1_off ONLY, NOT unrel_off!
+    // Patch 1: symbol Base "_my_sym" -> must skip N_STAB/N_UNDF and patch seg0_off + 0x10!
+    // Patch 2: symbol Base "_my_sym" searching for 0xDEADC0DE -> must NOT cross into seg1_off or unrel_off!
+    cfg.patch_count = 3;
+    strcpy(cfg.patches[0].identifier, "com.test.KextA");
+    cfg.patches[0].enabled = 1;
+    put_le32(cfg.patches[0].find, 0xDEADC0DEU);
+    cfg.patches[0].find_len = 4;
+    put_le32(cfg.patches[0].replace, 0x12345678U);
+    cfg.patches[0].replace_len = 4;
+
+    strcpy(cfg.patches[1].identifier, "com.test.KextA");
+    strcpy(cfg.patches[1].base, "_my_sym");
+    cfg.patches[1].enabled = 1;
+    put_le32(cfg.patches[1].replace, 0xD65F03C0U);
+    cfg.patches[1].replace_len = 4;
+
+    strcpy(cfg.patches[2].identifier, "com.test.KextA");
+    strcpy(cfg.patches[2].base, "_my_sym");
+    cfg.patches[2].enabled = 1;
+    put_le32(cfg.patches[2].find, 0xDEADC0DEU);
+    cfg.patches[2].find_len = 4;
+    put_le32(cfg.patches[2].replace, 0x99999999U);
+    cfg.patches[2].replace_len = 4;
+
+    struct muyu_core_result res;
+    memset(&res, 0, sizeof(res));
+    muyu_core_apply_kernel_ops(&kc, &cfg, &res);
+
+    assert(res.blocks_applied == 2 && res.blocks_failed == 0);
+    assert(strlen((const char *)(img + prelink_off)) + 1 == prelink_len);
+    assert(strstr((const char *)(img + prelink_off), "<key>MuyuBlocked_IOKitP_arm64</key>") != NULL);
+    assert(strstr((const char *)(img + prelink_off), "com.test.Arm64Dis") != NULL);
+    assert(strstr((const char *)(img + prelink_off), "<key>MuyuExcludedBundle</key>") != NULL);
+
+    assert(res.patches_applied == 2 && res.patches_failed == 1);
+    assert(get_le32(img + unrel_off) == 0xDEADC0DEU);       // Unrelated kext UNTOUCHED!
+    assert(get_le32(img + seg1_off) == 0x12345678U);        // Kext A seg1 patched!
+    assert(get_le32(img + seg0_off + 0x10) == 0xD65F03C0U); // Valid sym patched, N_STAB/N_UNDF skipped!
 }
 
 int main(void)
@@ -926,6 +1127,7 @@ int main(void)
     test_nvram_delete();
     test_review_edge_cases();
     test_device_properties_adt_injection();
+    test_w2_security_fixes();
     test_parse_real_sample_plist();
     printf("muyucore_test passed\n");
     return 0;

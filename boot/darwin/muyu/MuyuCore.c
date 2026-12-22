@@ -377,25 +377,26 @@ static int mc_xml_match(struct mc_xml *x, const char *lit)
     return 1;
 }
 
+static void mc_xml_skip_comment(struct mc_xml *x)
+{
+    x->pos += 4;
+    while (x->pos + 3 <= x->len) {
+        if (x->buf[x->pos] == '-' && x->buf[x->pos + 1] == '-' && x->buf[x->pos + 2] == '>') {
+            x->pos += 3;
+            return;
+        }
+        x->pos++;
+    }
+    mc_xml_fail(x, MC_ERR_XML_SYNTAX);
+}
+
 static void mc_xml_skip_trivia(struct mc_xml *x)
 {
     for (;;) {
         mc_xml_skip_ws(x);
         if (mc_xml_match(x, "<!--")) {
-            x->pos += 4;
-            int closed = 0;
-            while (x->pos + 3 <= x->len) {
-                if (x->buf[x->pos] == '-' && x->buf[x->pos + 1] == '-' && x->buf[x->pos + 2] == '>') {
-                    x->pos += 3;
-                    closed = 1;
-                    break;
-                }
-                x->pos++;
-            }
-            if (!closed) {
-                mc_xml_fail(x, MC_ERR_XML_SYNTAX);
-                return;
-            }
+            mc_xml_skip_comment(x);
+            if (x->err != MC_OK) return;
             continue;
         }
         if (mc_xml_match(x, "<?")) {
@@ -553,7 +554,8 @@ static int mc_xml_read_text(struct mc_xml *x, const char *close_tag, char *out, 
     while (x->pos < x->len) {
         if (x->buf[x->pos] == '<') {
             if (mc_xml_match(x, "<!--")) {
-                mc_xml_skip_trivia(x);
+                // Skip only the comment itself; preserve surrounding whitespace in text nodes.
+                mc_xml_skip_comment(x);
                 if (x->err != MC_OK) return 0;
                 continue;
             }
@@ -662,7 +664,7 @@ static int mc_xml_read_data_val(struct mc_xml *x, const struct mc_tag *t, mc_u8 
     while (x->pos < x->len) {
         if (x->buf[x->pos] == '<') {
             if (mc_xml_match(x, "<!--")) {
-                mc_xml_skip_trivia(x);
+                mc_xml_skip_comment(x);
                 if (x->err != MC_OK) return 0;
                 continue;
             }
@@ -1798,18 +1800,31 @@ static int mc_kc_find_fileset_header(
     return 0;
 }
 
-static int mc_macho_span(const struct muyu_core_kc_view *kc, mc_u64 hdr_va, mc_u8 **out_ptr, mc_size *out_len)
+struct mc_seg_span {
+    mc_u8 *ptr;
+    mc_size len;
+    mc_u64 vmaddr;
+};
+
+// Collect individual non-__LINKEDIT LC_SEGMENT_64 spans for a Mach-O header.
+// Never merges non-contiguous segments into a single [min, max] span that could
+// cross unrelated kexts inside an MH_FILESET kernel collection.
+static mc_u32 mc_macho_collect_segments(
+    const struct muyu_core_kc_view *kc,
+    mc_u64 hdr_va,
+    struct mc_seg_span *out,
+    mc_u32 max_out)
 {
     mc_u8 *hdr = mc_kc_va_to_ptr(kc, hdr_va, 32U);
-    if (!hdr || mc_le32(hdr) != 0xFEEDFACFU) return 0;
+    if (!hdr || mc_le32(hdr) != 0xFEEDFACFU || !out || max_out == 0) return 0;
     mc_u32 ncmds = mc_le32(hdr + 16U);
     mc_u32 sizeofcmds = mc_le32(hdr + 20U);
     if (32U + (mc_size)sizeofcmds > (mc_size)(kc->mem + kc->mem_size - hdr)) return 0;
 
-    mc_u64 lo = ~0ULL, hi = 0;
+    mc_u32 count = 0;
     mc_size off = 32U;
     mc_size end = 32U + sizeofcmds;
-    for (mc_u32 i = 0; i < ncmds && off + 8U <= end; ++i) {
+    for (mc_u32 i = 0; i < ncmds && off + 8U <= end && count < max_out; ++i) {
         mc_u32 cmd = mc_le32(hdr + off);
         mc_u32 cmdsize = mc_le32(hdr + off + 4U);
         if (cmdsize < 8U || cmdsize > end - off) break;
@@ -1821,20 +1836,35 @@ static int mc_macho_span(const struct muyu_core_kc_view *kc, mc_u64 hdr_va, mc_u
             }
             mc_u64 vmaddr = mc_le64(hdr + off + 24U);
             mc_u64 vmsize = mc_le64(hdr + off + 32U);
-            if (vmsize > 0 && vmaddr >= kc->base_va && vmaddr - kc->base_va <= kc->mem_size &&
-                vmsize <= kc->mem_size - (vmaddr - kc->base_va)) {
-                if (vmaddr < lo) lo = vmaddr;
-                if (vmaddr + vmsize > hi) hi = vmaddr + vmsize;
+            if (vmsize > 0) {
+                mc_u8 *p = mc_kc_va_to_ptr(kc, vmaddr, (mc_size)vmsize);
+                if (p) {
+                    out[count].ptr = p;
+                    out[count].len = (mc_size)vmsize;
+                    out[count].vmaddr = vmaddr;
+                    count++;
+                }
             }
         }
         off += cmdsize;
     }
-    if (lo >= hi) return 0;
-    mc_u8 *p = mc_kc_va_to_ptr(kc, lo, (mc_size)(hi - lo));
-    if (!p) return 0;
-    *out_ptr = p;
-    *out_len = (mc_size)(hi - lo);
-    return 1;
+    return count;
+}
+
+static int mc_macho_span(const struct muyu_core_kc_view *kc, mc_u64 hdr_va, mc_u64 target_va,
+                         mc_u8 **out_ptr, mc_size *out_len)
+{
+    struct mc_seg_span segs[MUYU_CORE_MAX_KC_SEGMENTS];
+    mc_u32 count = mc_macho_collect_segments(kc, hdr_va, segs, MUYU_CORE_MAX_KC_SEGMENTS);
+    for (mc_u32 i = 0; i < count; ++i) {
+        if (target_va >= segs[i].vmaddr && (target_va - segs[i].vmaddr) < (mc_u64)segs[i].len) {
+            mc_size off = (mc_size)(target_va - segs[i].vmaddr);
+            *out_ptr = segs[i].ptr + off;
+            *out_len = segs[i].len - off;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static int mc_macho_find_section(
@@ -1914,7 +1944,10 @@ static int mc_macho_find_symbol(
             for (mc_u32 j = 0; j < nsyms; ++j) {
                 const mc_u8 *nl = syms + (mc_size)j * 16U;
                 mc_u32 strx = mc_le32(nl);
+                mc_u8 n_type = nl[4];
                 mc_u64 n_value = mc_le64(nl + 8U);
+                // Skip debug stab entries (N_STAB = 0xE0) and undefined symbols (N_UNDF = 0x00).
+                if ((n_type & 0xE0U) != 0U || (n_type & 0x0EU) == 0x00U) continue;
                 if (strx >= strsize) continue;
                 const char *cand = (const char *)(strs + strx);
                 mc_size rem = strsize - strx;
@@ -1973,13 +2006,15 @@ mc_u32 muyu_core_detect_darwin_version(const struct muyu_core_kc_view *kc)
 
 // ---- Kernel.Patch ----------------------------------------------------------
 
-enum muyu_core_patch_status muyu_core_apply_patch_buffer(
+static enum muyu_core_patch_status mc_apply_patch_buffer_step(
     mc_u8 *buf,
     mc_size buf_len,
     const struct muyu_core_kernel_patch *patch,
-    mc_u32 *out_replacements)
+    mc_u32 *seen_io,
+    mc_u32 *replaced_io,
+    mc_size *limit_rem_io,
+    int has_limit)
 {
-    if (out_replacements) *out_replacements = 0;
     if (!buf || !patch) return MC_PATCH_INVALID_SPEC;
     if (!patch->enabled) return MC_PATCH_DISABLED;
     if (patch->replace_len == 0 || patch->replace_len > MUYU_CORE_MAX_PATTERN_LEN) return MC_PATCH_INVALID_SPEC;
@@ -1991,26 +2026,29 @@ enum muyu_core_patch_status muyu_core_apply_patch_buffer(
     if (patch->replace_mask_len > 0 && patch->replace_mask_len != patch->replace_len) return MC_PATCH_INVALID_SPEC;
 
     mc_size search_len = buf_len;
-    if (patch->limit > 0 && (mc_size)patch->limit < search_len) {
-        search_len = (mc_size)patch->limit;
+    if (has_limit && limit_rem_io) {
+        if (*limit_rem_io < search_len) search_len = *limit_rem_io;
+        *limit_rem_io -= search_len;
     }
 
     // Empty Find with valid Replace patches directly at offset 0 (used with Base).
     if (patch->find_len == 0) {
         if (patch->replace_len > search_len) return MC_PATCH_NOT_FOUND;
-        if (patch->skip > 0) return MC_PATCH_NOT_FOUND;
+        if (*seen_io < patch->skip) {
+            (*seen_io)++;
+            return MC_PATCH_NOT_FOUND;
+        }
         for (mc_size j = 0; j < patch->replace_len; ++j) {
             mc_u8 rm = (patch->replace_mask_len > 0) ? patch->replace_mask[j] : 0xFFU;
             buf[j] = (mc_u8)((buf[j] & (mc_u8)(~rm)) | (patch->replace[j] & rm));
         }
-        if (out_replacements) *out_replacements = 1U;
+        (*replaced_io)++;
         return MC_PATCH_APPLIED;
     }
 
     if (patch->find_len > search_len) return MC_PATCH_NOT_FOUND;
 
-    mc_u32 seen = 0;
-    mc_u32 replaced = 0;
+    mc_u32 replaced_before = *replaced_io;
     mc_size last = search_len - patch->find_len;
     for (mc_size i = 0; i <= last; ++i) {
         int matched = 1;
@@ -2022,21 +2060,35 @@ enum muyu_core_patch_status muyu_core_apply_patch_buffer(
             }
         }
         if (!matched) continue;
-        if (seen < patch->skip) {
-            seen++;
+        if (*seen_io < patch->skip) {
+            (*seen_io)++;
             continue;
         }
         for (mc_size j = 0; j < patch->replace_len; ++j) {
             mc_u8 rm = (patch->replace_mask_len > 0) ? patch->replace_mask[j] : 0xFFU;
             buf[i + j] = (mc_u8)((buf[i + j] & (mc_u8)(~rm)) | (patch->replace[j] & rm));
         }
-        replaced++;
-        if (patch->count > 0 && replaced >= patch->count) break;
+        (*replaced_io)++;
+        if (patch->count > 0 && *replaced_io >= patch->count) break;
         i += patch->find_len - 1U; // Avoid overlapping re-match.
     }
 
+    return (*replaced_io > replaced_before) ? MC_PATCH_APPLIED : MC_PATCH_NOT_FOUND;
+}
+
+enum muyu_core_patch_status muyu_core_apply_patch_buffer(
+    mc_u8 *buf,
+    mc_size buf_len,
+    const struct muyu_core_kernel_patch *patch,
+    mc_u32 *out_replacements)
+{
+    mc_u32 seen = 0, replaced = 0;
+    mc_size limit_rem = (patch && patch->limit > 0) ? (mc_size)patch->limit : buf_len;
+    int has_limit = (patch && patch->limit > 0) ? 1 : 0;
+    enum muyu_core_patch_status st =
+        mc_apply_patch_buffer_step(buf, buf_len, patch, &seen, &replaced, &limit_rem, has_limit);
     if (out_replacements) *out_replacements = replaced;
-    return (replaced > 0) ? MC_PATCH_APPLIED : MC_PATCH_NOT_FOUND;
+    return st;
 }
 
 // ---- Kernel.Block (in-place zero-delta __PRELINK_INFO personality disable) -
@@ -2067,12 +2119,15 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
 
     // Locate <key>CFBundleIdentifier</key><whitespace><string>ID</string> inside this kext's dict.
     static const char kIdKey[] = "<key>CFBundleIdentifier</key>";
+    static const char kIdExcludeRep[] = "<key>MuyuExcludedBundle</key>"; // exact same 29-byte length!
     static const char kStrOpen[] = "<string>";
     static const char kStrClose[] = "</string>";
     static const char kPersKey[] = "<key>IOKitPersonalities</key>";
     static const char kPersRep[] = "<key>MuyuBlocked_IOKitP</key>"; // exact same 29-byte length!
+    static const char kPersArm64[] = "<key>IOKitPersonalities_arm64</key>";
+    static const char kPersArm64Rep[] = "<key>MuyuBlocked_IOKitP_arm64</key>"; // exact same 35-byte length!
     static const char kPersArm[] = "<key>IOKitPersonalities_arm64e</key>";
-    static const char kPersArmRep[] = "<key>MuyuBlocked_IOKitP_arm64e</key>"; // exact same length!
+    static const char kPersArmRep[] = "<key>MuyuBlocked_IOKitP_arm64e</key>"; // exact same 36-byte length!
 
     mc_size id_len = mc_strlen(blk->identifier);
     mc_size search_pos = 0;
@@ -2082,7 +2137,8 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
     while (search_pos < info_len) {
         mc_size rel = mc_find_bytes(info + search_pos, info_len - search_pos, kIdKey, sizeof(kIdKey) - 1U);
         if (rel >= info_len - search_pos) break;
-        mc_size at = search_pos + rel + (sizeof(kIdKey) - 1U);
+        mc_size id_key_pos = search_pos + rel;
+        mc_size at = id_key_pos + (sizeof(kIdKey) - 1U);
         search_pos = at;
         while (at < info_len && mc_is_space((char)info[at])) at++;
         if (at + (sizeof(kStrOpen) - 1U) > info_len ||
@@ -2144,6 +2200,13 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
                         p += sizeof(kPersKey) - 1U;
                         continue;
                     }
+                    if (p + (sizeof(kPersArm64) - 1U) <= info_len &&
+                        mc_memeq(info + p, kPersArm64, sizeof(kPersArm64) - 1U)) {
+                        mc_copy(info + p, kPersArm64Rep, sizeof(kPersArm64Rep) - 1U);
+                        neutralized++;
+                        p += sizeof(kPersArm64) - 1U;
+                        continue;
+                    }
                     if (p + (sizeof(kPersArm) - 1U) <= info_len &&
                         mc_memeq(info + p, kPersArm, sizeof(kPersArm) - 1U)) {
                         mc_copy(info + p, kPersArmRep, sizeof(kPersArmRep) - 1U);
@@ -2154,6 +2217,10 @@ static enum muyu_core_block_status mc_apply_block_in_prelink(
                 }
             }
             p++;
+        }
+        if (blk->strategy == MC_BLOCK_STRATEGY_EXCLUDE) {
+            mc_copy(info + id_key_pos, kIdExcludeRep, sizeof(kIdExcludeRep) - 1U);
+            neutralized++;
         }
         break;
     }
@@ -2235,6 +2302,8 @@ void muyu_core_apply_kernel_ops(
         }
         mc_u8 *region = NULL;
         mc_size region_len = 0;
+        mc_u32 reps = 0;
+        enum muyu_core_patch_status st = MC_PATCH_NOT_FOUND;
         if (p->base[0]) {
             // Check "SEG,SECT" syntax first, otherwise resolve via LC_SYMTAB.
             const char *comma = NULL;
@@ -2257,32 +2326,37 @@ void muyu_core_apply_kernel_ops(
                     mc_add_diag(res, 1, MC_PATCH_BASE_NOT_FOUND, i, 0, label);
                     continue;
                 }
-                mc_u8 *full = NULL;
-                mc_size full_len = 0;
-                if (!mc_macho_span(kc, hdr_va, &full, &full_len)) {
+                if (!mc_macho_span(kc, hdr_va, sym_va, &region, &region_len)) {
                     res->patches_failed++;
                     mc_add_diag(res, 1, MC_PATCH_BASE_NOT_FOUND, i, 0, label);
                     continue;
                 }
-                mc_u8 *sym_ptr = mc_kc_va_to_ptr(kc, sym_va, 1U);
-                if (!sym_ptr || sym_ptr < full || sym_ptr >= full + full_len) {
-                    res->patches_failed++;
-                    mc_add_diag(res, 1, MC_PATCH_BASE_NOT_FOUND, i, 0, label);
-                    continue;
-                }
-                region = sym_ptr;
-                region_len = (mc_size)((full + full_len) - sym_ptr);
             }
+            st = muyu_core_apply_patch_buffer(region, region_len, p, &reps);
         } else {
-            if (!mc_macho_span(kc, hdr_va, &region, &region_len)) {
+            struct mc_seg_span segs[MUYU_CORE_MAX_KC_SEGMENTS];
+            mc_u32 nsegs = mc_macho_collect_segments(kc, hdr_va, segs, MUYU_CORE_MAX_KC_SEGMENTS);
+            if (nsegs == 0) {
                 res->patches_failed++;
                 mc_add_diag(res, 1, MC_PATCH_ID_NOT_FOUND, i, 0, label);
                 continue;
             }
+            mc_u32 seen = 0;
+            mc_size limit_rem = (p->limit > 0) ? (mc_size)p->limit : 0;
+            int has_limit = (p->limit > 0) ? 1 : 0;
+            for (mc_u32 s = 0; s < nsegs; ++s) {
+                enum muyu_core_patch_status step_st =
+                    mc_apply_patch_buffer_step(segs[s].ptr, segs[s].len, p, &seen, &reps, &limit_rem, has_limit);
+                if (step_st == MC_PATCH_INVALID_SPEC || step_st == MC_PATCH_DISABLED) {
+                    st = step_st;
+                    break;
+                }
+                if (step_st == MC_PATCH_APPLIED) st = MC_PATCH_APPLIED;
+                if (p->find_len == 0 && st == MC_PATCH_APPLIED) break;
+                if (p->count > 0 && reps >= p->count) break;
+                if (has_limit && limit_rem == 0) break;
+            }
         }
-
-        mc_u32 reps = 0;
-        enum muyu_core_patch_status st = muyu_core_apply_patch_buffer(region, region_len, p, &reps);
         if (st == MC_PATCH_APPLIED) {
             res->patches_applied++;
             res->total_replacements += reps;
@@ -2535,7 +2609,11 @@ static enum muyu_core_devprop_status mc_apply_single_devprop(
     if (mc_streq(dp->path, "/chosen") &&
         (mc_streq(dp->key, "Misc.Debug.DevProxy") ||
          mc_streq(dp->key, "devproxy") ||
-         mc_streq(dp->key, "muyucore-applied"))) {
+         mc_streq(dp->key, "muyucore-applied") ||
+         mc_streq(dp->key, "darwinboot-memory-outside") ||
+         mc_streq(dp->key, "darwinboot-memory-size") ||
+         mc_streq(dp->key, "nvram-proxy-data") ||
+         mc_streq(dp->key, "piano-boot-args"))) {
         return MC_DEVPROP_INVALID_KEY;
     }
     if (dp->len > MUYU_CORE_MAX_DEVPROP_VAL) return MC_DEVPROP_ADT_INVALID;

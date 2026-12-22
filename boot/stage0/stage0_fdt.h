@@ -151,12 +151,22 @@ static inline unsigned stage0_fdt_bootmode(
 
 				if (s[0] == 'b' && s[1] == 'o' && s[2] == 'o' && s[3] == 't' &&
 				    s[4] == 'a' && s[5] == 'r' && s[6] == 'g' && s[7] == 's' && !s[8]) {
-					if (seen_bootargs || !n || stage0_fdt_strlen(fdt + pos, n) != n - 1u)
+					unsigned alen, k;
+
+					if (seen_bootargs || !n)
 						return STAGE0_MODE_INVALID;
+					alen = stage0_fdt_strlen(fdt + pos, n);
+					if (alen == n)
+						return STAGE0_MODE_INVALID;
+					/* Tolerate bootloader trailing NUL padding, reject embedded NULs. */
+					for (k = alen; k < n; ++k) {
+						if (fdt[pos + k] != 0u)
+							return STAGE0_MODE_INVALID;
+					}
 					seen_bootargs = 1;
-					if (stage0_fdt_matches_any(fdt + pos, n - 1u, recovery_args, recovery_cap))
+					if (stage0_fdt_matches_any(fdt + pos, alen, recovery_args, recovery_cap))
 						mode = STAGE0_MODE_RECOVERY;
-					else if (stage0_fdt_matches_any(fdt + pos, n - 1u, charger_args, charger_cap))
+					else if (stage0_fdt_matches_any(fdt + pos, alen, charger_args, charger_cap))
 						mode = STAGE0_MODE_CHARGER;
 				}
 			}

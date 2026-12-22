@@ -379,8 +379,14 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 		clear_ok = stage0_sdam_request_clear(&sdam_io);
 	hf_flags = stage0_finalize_decision(&in, &out, clear_ok);
 
+#define STAGE0_ACTIVE_FB_BYTES (3200ULL * 2136ULL * 4ULL)
+
 	if (out.dest == STAGE0_DEST_UEFI) {
-		cache_clean_inval(m->splash_base, m->splash_size);
+		stage0_u64 flush_bytes = m->splash_size;
+
+		if (flush_bytes > STAGE0_ACTIVE_FB_BYTES)
+			flush_bytes = STAGE0_ACTIVE_FB_BYTES;
+		cache_clean_inval(m->splash_base, flush_bytes);
 		if (m->mailbox_base) {
 			cache_clean_inval(m->mailbox_base, STAGE0_MAILBOX_USED);
 			stage0_emit_handoff((volatile void *)m->mailbox_base, &in, &out, hf_flags);
