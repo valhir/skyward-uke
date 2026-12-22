@@ -57,6 +57,8 @@ def _detect_tool(env_name: str, container_default: str, darwin_name: str) -> str
 def _extract_cdhash_and_pagesize(binary: Path) -> tuple[str, int]:
     """Parse LC_CODE_SIGNATURE CodeDirectory (SHA-256) to get (cdhash_hex, page_size_log2)."""
     data = binary.read_bytes()
+    if len(data) < 32:
+        raise SystemExit(f"{binary}: truncated Mach-O header ({len(data)} bytes)")
     magic = struct.unpack_from("<I", data, 0)[0]
     if magic != 0xFEEDFACF:
         raise SystemExit(f"{binary}: not a 64-bit little-endian Mach-O (magic={magic:#x})")
@@ -64,23 +66,38 @@ def _extract_cdhash_and_pagesize(binary: Path) -> tuple[str, int]:
     off = 32
     cs_off = cs_size = 0
     for _ in range(ncmds):
+        if off + 8 > len(data):
+            raise SystemExit(f"{binary}: truncated Mach-O load command at offset {off}")
         cmd, cmdsize = struct.unpack_from("<II", data, off)
+        if cmdsize < 8 or off + cmdsize > len(data):
+            raise SystemExit(f"{binary}: invalid Mach-O load command size {cmdsize} at offset {off}")
         if cmd == 0x1D:  # LC_CODE_SIGNATURE
+            if cmdsize < 16 or off + 16 > len(data):
+                raise SystemExit(f"{binary}: truncated LC_CODE_SIGNATURE command at offset {off}")
             cs_off, cs_size = struct.unpack_from("<II", data, off + 8)
             break
         off += cmdsize
     if not cs_off or not cs_size:
         raise SystemExit(f"{binary}: missing LC_CODE_SIGNATURE")
+    cs_end = cs_off + cs_size
+    if cs_size < 12 or cs_end > len(data):
+        raise SystemExit(f"{binary}: invalid LC_CODE_SIGNATURE range (off={cs_off}, size={cs_size})")
     sb_magic, _sb_len, count = struct.unpack_from(">III", data, cs_off)
     if sb_magic != 0xFADE0CC0:
         raise SystemExit(f"{binary}: invalid SuperBlob magic {sb_magic:#x}")
+    if cs_off + 12 + count * 8 > cs_end:
+        raise SystemExit(f"{binary}: truncated SuperBlob slot index (count={count})")
     candidates = []
     for i in range(count):
         _slot_type, slot_off = struct.unpack_from(">II", data, cs_off + 12 + i * 8)
         cd_pos = cs_off + slot_off
+        if cd_pos < cs_off or cd_pos + 8 > cs_end:
+            raise SystemExit(f"{binary}: invalid CodeDirectory slot offset {slot_off}")
         cd_magic, cd_len = struct.unpack_from(">II", data, cd_pos)
         if cd_magic != 0xFADE0C02:
             continue
+        if cd_len < 40 or cd_pos + cd_len > cs_end:
+            raise SystemExit(f"{binary}: invalid CodeDirectory length {cd_len} at offset {cd_pos}")
         hash_type = data[cd_pos + 37]
         page_size_log2 = data[cd_pos + 39]
         cd_bytes = data[cd_pos:cd_pos + cd_len]
