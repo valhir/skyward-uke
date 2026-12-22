@@ -35,6 +35,7 @@ if [[ -f "$ROOT/firmware/patches/darwinboot/region0-allow.json" ]]; then
 else
   python3 "$P/tests/region0_allow_check.py" --header-only
 fi
+python3 "$P/tests/muyu_extraram_overlap_check.py"
 # The protocol halves are plain C too.
 printf '#include "Sm8750ScmLock.h"\n#include "PianoWcnRails.h"\n#include "Sm8750MmVotes.h"\n#include "Sm8750Spmi.h"\nint main(void) { return sm8750_scm_lock_owner(0) == 0 && piano_wcn_rails_owners(0) == 0 && sm8750_mm_need(0, 0, 0) == 0 && sm8750_spmi_owner(0) == 0 ? 0 : 1; }\n' > "$T/c.c"
 "${CC:-cc}" -std=c11 "${flags[@]}" -I "$P" "$T/c.c" -o "$T/c" && "$T/c"

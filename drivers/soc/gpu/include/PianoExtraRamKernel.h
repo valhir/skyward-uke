@@ -31,7 +31,7 @@ class KernelPool {
   uint32_t master = 0, driver = 0, testArg = 1;
   bool started = false;
   IOLock *lock = nullptr;
-  char text[2048] = "not started";
+  char text[3072] = "not started";
 
   // use: the caller's tag; driverArg: its own switch; xnuBase/xnuSize: gPhysBase/gPhysSize (the caller declares them).
   // Returns the free slabs after the self-test (0: the driver uses XNU memory as before).

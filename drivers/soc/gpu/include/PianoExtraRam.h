@@ -62,34 +62,54 @@ struct Span {
   const char *name;
 };
 
-// Where a published run may lie. Region0: region0-allow.json "allow" (exact). Region1: the three HLOS runs below the window (ABL
-// /memory, docs/hyp-evidence/memory-map-running-dt.txt; RAM-WINDOW.md 1.2), R1's GPU tier.
+// Where a published run may lie on Xiaomi Pad 7 Pro (muyu, SM8635, 12 GB live FDT):
+//   - Region0 (0x80000000..0x100000000): 13 granted, 2 MiB-aligned runs = 716 MiB (358 slabs), strictly excluding every enabled
+//     live /reserved-memory node (no-map, reusable, static-other), boards/muyu/muyu.dts reservations, ramoops + muyuPkg UEFI FD
+//     (0xa7000000..0xa7400000), CPU_Vectors/Info_Blk (0xa7400000..0xa8000000), UEFI Kernel bundle (0xa8000000..0xc0000000),
+//     UEFI DXE_Heap (0xc0000000..0xd3a00000), and splash_region (0xe3940000..0xe6440000).
+//     Note: 0x8bc00000..0x98900000 (mpss_region), 0x9bb00000..0x9d400000 (wpss_region), and 0xa6400000..0xa7000000 (wlan_msa_region)
+//     are status="disabled" in the Wi-Fi-only live FDT and granted in /memory.
+//   - Region1 (0x880000000..0x8c0000000): 3 granted, 2 MiB-aligned runs = 914 MiB (457 slabs) below the 9 GiB XNU window
+//     (0x8c0000000..0xafff00000). On boots where XNU maps main from 0x880000000, classify() refuses these via RefWindow.
+//   - Combined safe 2 MiB-aligned pool: 1,630 MiB (815 slabs = 1.592 GiB).
 inline constexpr Span kAllowed[] = {
-    {0x89e00000ull, 0x9b000000ull, Region0, UseVideo, 1, "modem"},
-    {0x9ee00000ull, 0xa3400000ull, Region0, UseDsp, 1, "pil-tail"},
-    {0xe3800000ull, 0xf3800000ull, Region0, UseAny, 2, "cma-block"},
-    {0x880000000ull, 0x8af6fd000ull, Region1, UseGpu, 1, "region1-a"},
-    {0x8b0000000ull, 0x8b5500000ull, Region1, UseGpu, 1, "region1-b"},
-    {0x8b5700000ull, 0x8b7500000ull, Region1, UseGpu, 1, "region1-c"},
+    {0x81800000ull, 0x81a00000ull, Region0, UseAny, 2, "r0-low-a"},
+    {0x82000000ull, 0x82400000ull, Region0, UseAny, 2, "r0-low-b"},
+    {0x84800000ull, 0x84a00000ull, Region0, UseAny, 2, "r0-low-c"},
+    {0x84c00000ull, 0x86a00000ull, Region0, UseAny, 2, "r0-low-d"},
+    {0x8a200000ull, 0x98800000ull, Region0, UseVideo, 1, "r0-mpss"},
+    {0x9ae00000ull, 0x9b200000ull, Region0, UseAny, 2, "r0-cdsp-gap"},
+    {0x9bc00000ull, 0x9d400000ull, Region0, UseDsp, 1, "r0-wpss"},
+    {0xa1a00000ull, 0xa7000000ull, Region0, UseVideo, 1, "r0-pre-ramoops"},
+    {0xd3a00000ull, 0xd8000000ull, Region0, UseAny, 2, "r0-post-dxe"},
+    {0xe3600000ull, 0xe3800000ull, Region0, UseAny, 2, "r0-pre-splash"},
+    {0xe6600000ull, 0xf3800000ull, Region0, UseAny, 2, "r0-post-splash"},
+    {0xfc800000ull, 0xff800000ull, Region0, UseAny, 2, "r0-post-vm"},
+    {0xffc00000ull, 0x100000000ull, Region0, UseAny, 2, "r0-top"},
+    {0x880000000ull, 0x8af800000ull, Region1, UseGpu, 1, "region1-a"},
+    {0x8b0000000ull, 0x8b7e00000ull, Region1, UseGpu, 1, "region1-b"},
+    {0x8b8200000ull, 0x8b9e00000ull, Region1, UseGpu, 1, "region1-c"},
 };
 
-// Never, whatever the ADT says (region0-allow.json "never", plus region1's undeclared holes). A run touching one is refused whole.
+// Never, whatever the ADT says: exact complement of kAllowed[] across Region0 (0x80000000..0x100000000) and Region1
+// (0x880000000..0x8c0000000) for muyu 12 GB. A run touching any span below is refused whole.
 inline constexpr Span kNever[] = {
-    {0x80000000ull, 0x82800000ull, Region0, UseNone, 0, "gunyah/cpucp/aop/smem/pdp/scandump/pvmfw/global_sync/tz_stat"},
-    {0x82800000ull, 0x84a00000ull, Region0, UseNone, 0, "qdss"},
-    {0x84a00000ull, 0x89d80000ull, Region0, UseNone, 0, "dsm_partition_1/2"},
-    {0x9b000000ull, 0x9ee00000ull, Region0, UseNone, 0, "subsystem carve-outs"},
-    {0xa3400000ull, 0xa7000000ull, Region0, UseNone, 0, "ramoops + Display_Demura"},
-    {0xa7000000ull, 0xb8000000ull, Region0, UseNone, 0, "UEFI FD + Kernel"},
-    {0xb8000000ull, 0xbd980000ull, Region0, UseNone, 0, "xbl_ramdump + adspslpi"},
-    {0xbd930000ull, 0xd8000000ull, Region0, UseNone, 0, "DXE_Heap + hwfence + Piano_Log"},
-    {0xd8000000ull, 0xe3720000ull, Region0, UseNone, 0, "tz_merged + undeclared hole"},
-    {0xf3800000ull, 0xf8800000ull, Region0, UseNone, 0, "trust_ui_vm"},
-    {0xf8800000ull, 0xfc400000ull, Region0, UseNone, 0, "oem_vm + vm-shared"},
-    {0xfc400000ull, 0x100000000ull, Region0, UseNone, 0, "splash + cdsp_eva + llcc_lpi"},
-    {0x8af6fd000ull, 0x8b0000000ull, Region1, UseNone, 0, "region1 hole 9 MiB"},
-    {0x8b5500000ull, 0x8b5700000ull, Region1, UseNone, 0, "region1 hole 2 MiB"},
-    {0x8b7500000ull, 0x8c0000000ull, Region1, UseNone, 0, "region1 hole 139 MiB"},
+    {0x80000000ull, 0x81800000ull, Region0, UseNone, 0, "gunyah_hyp + cpusys_vm + tags + dump_display"},
+    {0x81a00000ull, 0x82000000ull, Region0, UseNone, 0, "xbl_dtlog + aop + tme + uefi_log + smem + adsp_mhi"},
+    {0x82400000ull, 0x84800000ull, Region0, UseNone, 0, "pvm_fw + hyp_mem_db + global_sync + tz_stat + qdss_apps"},
+    {0x84a00000ull, 0x84c00000ull, Region0, UseNone, 0, "xbl_ramdump"},
+    {0x86a00000ull, 0x8a200000ull, Region0, UseNone, 0, "dsm_partition_1"},
+    {0x98800000ull, 0x9ae00000ull, Region0, UseNone, 0, "q6_mpss_dtb + ipa + gpu_ucode + video + cvp + cdsp + q6_cdsp_dtb"},
+    {0x9b200000ull, 0x9bc00000ull, Region0, UseNone, 0, "camera"},
+    {0x9d400000ull, 0xa1a00000ull, Region0, UseNone, 0, "adspslpi + q6_adsp_dtb"},
+    {0xa7000000ull, 0xd3a00000ull, Region0, UseNone, 0, "ramoops + uefi-fd + CPU_Vectors/Info_Blk + Kernel + DXE_Heap"},
+    {0xd8000000ull, 0xe3600000ull, Region0, UseNone, 0, "xbl_sc + cpucp_fw + qtee + tatags + ungranted"},
+    {0xe3800000ull, 0xe6600000ull, Region0, UseNone, 0, "splash_region/framebuffer"},
+    {0xf3800000ull, 0xfc800000ull, Region0, UseNone, 0, "trust_ui_vm + oem_vm"},
+    {0xff800000ull, 0xffc00000ull, Region0, UseNone, 0, "llcc_lpi"},
+    {0x8af800000ull, 0x8b0000000ull, Region1, UseNone, 0, "region1 hole 8 MiB"},
+    {0x8b7e00000ull, 0x8b8200000ull, Region1, UseNone, 0, "region1 hole 4 MiB"},
+    {0x8b9e00000ull, 0x8c0000000ull, Region1, UseNone, 0, "region1 hole 98 MiB"},
 };
 
 enum State : uint32_t { StateOurs = 1, StateOtherUse = 2, StateRefused = 3 };

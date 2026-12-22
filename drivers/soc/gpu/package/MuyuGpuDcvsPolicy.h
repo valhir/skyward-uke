@@ -16,7 +16,7 @@ static constexpr uint32_t kGpuMHz[12] = {
 static constexpr unsigned kTapBoostLevel = 6u;       // 736 MHz (12.45 GB/s, avoids ACV perfmode=8)
 static constexpr unsigned kDragBoostLevel = 9u;      // 950 MHz (16.50 GB/s full DDR bandwidth)
 static constexpr unsigned kDeadlineBoostLevel = 9u;  // 950 MHz (16.50 GB/s full DDR, avoids 1100 MHz turbo over-volt)
-static constexpr unsigned kNominalTop = 9u;          // 950 MHz (16.50 GB/s full DDR, NOMINAL ACD 0xa8285ffd)
+static constexpr unsigned kNominalTop = 9u;          // 950 MHz (16.50 GB/s full DDR, TURBO_L1 ACD 0xa8285ffd)
 static constexpr uint64_t kUtilWindowNs = 12000000ull; // 12 ms minimum frame-scale utilization window
 static constexpr uint64_t kTapHoldMaxNs = 350000000ull;       // 350 ms single-tap pulse
 static constexpr uint64_t kDragTurboHoldNs = 250000000ull;    // 250 ms L11 turbo latch (independent of L9 dragHoldNs)
