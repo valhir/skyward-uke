@@ -1056,10 +1056,10 @@ static void governorThread(void *context, wait_result_t)
     unsigned midPct = bootArg("muyu-cpufreq-mid", 48);
     if (midPct > basePct)
         midPct = basePct;
-    unsigned perfPct = bootArg("muyu-cpufreq-perf", 100);
+    unsigned perfPct = bootArg("muyu-cpufreq-perf", 0);
     if (perfPct > 100u)
         perfPct = 100u;
-    unsigned primePct = bootArg("muyu-cpufreq-prime", 100);
+    unsigned primePct = bootArg("muyu-cpufreq-prime", basePct);
     if (primePct > 100u)
         primePct = 100u;
     unsigned idlePct = bootArg("muyu-cpufreq-idle", 15);

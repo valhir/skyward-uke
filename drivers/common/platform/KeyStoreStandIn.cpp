@@ -1327,9 +1327,9 @@ extern "C" void native_aks_keybag_unlock(void)
 
 extern "C" int native_aks_keybag_copyin(uint64_t uaddr, void *dst, size_t len)
 {
-    if (!dst || len == 0)
+    if (len == 0)
         return 0;
-    if (!&muyu_xnu_copyin)
+    if (!dst || !&muyu_xnu_copyin)
         return 14;  // EFAULT
     return muyu_xnu_copyin(uaddr, dst, len);
 }
