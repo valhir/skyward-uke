@@ -22,6 +22,11 @@ struct FakeResetPort {
   uint32_t fDeviceInitPolls = 2;
   uint32_t bCurrentPowerMode = 0x11;
   int turFailuresBeforeGood = 1;
+  int failPhyReinitRemaining = 0;
+  unsigned phyReinitCalls = 0;
+  bool phyReinitSawHceAndVendor = false;
+  bool requirePhyBeforeLinkStartup = false;
+  bool phyReady = true;
   unsigned failedCalls = 0;
   bool ssuSent = false;
   bool sawAdaptInitial = false;
@@ -77,6 +82,10 @@ struct FakeResetPort {
     }
     if (cmd == 0x04) { peerAttrs[attr] = arg3; return true; }
     if (cmd == 0x16) {
+      if (requirePhyBeforeLinkStartup && !phyReady) {
+        *why = "PHY lost CX state (link startup failed)";
+        return false;
+      }
       if (failLinkStartupRemaining > 0) {
         --failLinkStartupRemaining;
         *why = "link startup failed";
@@ -119,6 +128,18 @@ struct FakeResetPort {
     return -1;
   }
   void failed (unsigned, const char *step, const char *) { ++failedCalls; lastFailedStep = step; }
+  bool phyReinit (const char **why)
+  {
+    ++phyReinitCalls;
+    phyReinitSawHceAndVendor = (regs[0x34] == 1) && (regs[ufs_reset::kVendor[0]] == 0x100);
+    if (failPhyReinitRemaining > 0) {
+      --failPhyReinitRemaining;
+      *why = "PHY PLL lock timeout";
+      return false;
+    }
+    phyReady = true;
+    return true;
+  }
 };
 
 void testHappyPathAndVendorRestore ()
@@ -212,6 +233,143 @@ void testLinkRestoreFallback ()
   assert (!ufs_reset::linkRestore (c) && c.recovers == 1);
 }
 
+void testColdPhyReinitOrderAndRetries ()
+{
+  // Successful cold PHY reinit runs after HCE=1 and vendor register restore, before link startup.
+  FakeResetPort port;
+  port.seedDefault (5);
+  const ufs_reset::Snapshot snap = ufs_reset::take (port);
+  port.requirePhyBeforeLinkStartup = true;
+  port.phyReady = false;
+  port.failPhyReinitRemaining = 1;  // transient failure on attempt 1 -> succeeds on attempt 2
+  const char *step = "", *why = "";
+  bool stopped = false;
+  unsigned attempts = 0;
+  auto phyHook = [&port] (const char **w) { return port.phyReinit (w); };
+  assert (ufs_reset::resetAndRestoreWithPhy (port, snap, true, phyHook, &step, &why, &stopped, &attempts));
+  assert (stopped && attempts == 2 && port.phyReinitCalls == 2);
+  assert (port.phyReinitSawHceAndVendor && port.phyReady);
+
+  // Bounded failure when PHY reinit keeps failing.
+  FakeResetPort dead;
+  dead.seedDefault (5);
+  const ufs_reset::Snapshot deadSnap = ufs_reset::take (dead);
+  dead.failPhyReinitRemaining = ufs_reset::kHostResets + 5;
+  auto deadPhy = [&dead] (const char **w) { return dead.phyReinit (w); };
+  assert (!ufs_reset::resetAndRestoreWithPhy (dead, deadSnap, true, deadPhy, &step, &why, &stopped, &attempts));
+  assert (attempts == ufs_reset::kHostResets && dead.phyReinitCalls == ufs_reset::kHostResets);
+  assert (std::string (step) == "PHY cold reinit");
+}
+
+void testResumeLinkCxCollapsePaths ()
+{
+  struct ScriptedResumePort {
+    bool linkUpResult = false;
+    bool coldResult = true;
+    unsigned linkUpCalls = 0;
+    unsigned coldCalls = 0;
+    bool lastColdPhy = false;
+    unsigned fakeAttempts = 1;
+    bool linkUp () { ++linkUpCalls; return linkUpResult; }
+    bool coldRebuild (bool coldPhy, unsigned *attempts)
+    {
+      ++coldCalls;
+      lastColdPhy = coldPhy;
+      if (attempts) *attempts = fakeAttempts;
+      return coldResult;
+    }
+  };
+
+  // 1. Warm wake: HC retained + Hibern8 exit succeeds on single attempt; no cold rebuild.
+  {
+    ScriptedResumePort p { true, false };
+    ufs_reset::ResumeOutcome out;
+    assert (ufs_reset::resumeLink (p, true, false, &out));
+    assert (out.path == ufs_reset::ResumePath::LinkUp && out.recovered);
+    assert (out.attemptedLinkUp && !out.attemptedColdRebuild);
+    assert (p.linkUpCalls == 1 && p.coldCalls == 0);
+  }
+  // 2. True CX collapse (HC sentinel lost): skips DME_HIBERNATE_EXIT, goes straight to cold rebuild with coldPhy=true.
+  {
+    ScriptedResumePort p { false, true };
+    ufs_reset::ResumeOutcome out;
+    assert (ufs_reset::resumeLink (p, false, true, &out));
+    assert (out.path == ufs_reset::ResumePath::ColdAfterHcLoss && out.recovered);
+    assert (!out.attemptedLinkUp && out.attemptedColdRebuild && out.coldPhy);
+    assert (p.linkUpCalls == 0 && p.coldCalls == 1 && p.lastColdPhy);
+  }
+  // 3. HC retained, DME_HIBERNATE_EXIT failed (PHY lost power): tries linkUp ONCE (not 5x), escalates to cold rebuild.
+  {
+    ScriptedResumePort p { false, true };
+    ufs_reset::ResumeOutcome out;
+    assert (ufs_reset::resumeLink (p, true, true, &out));
+    assert (out.path == ufs_reset::ResumePath::ColdAfterExitFail && out.recovered);
+    assert (out.attemptedLinkUp && out.attemptedColdRebuild && out.coldPhy);
+    assert (p.linkUpCalls == 1 && p.coldCalls == 1 && p.lastColdPhy);
+  }
+  // 4. Bounded failure: both Hibern8 exit and cold rebuild fail -> returns false cleanly (no hang / infinite retry).
+  {
+    ScriptedResumePort p { false, false, 0, 0, false, ufs_reset::kHostResets };
+    ufs_reset::ResumeOutcome out;
+    assert (!ufs_reset::resumeLink (p, true, false, &out));
+    assert (out.path == ufs_reset::ResumePath::Failed && !out.recovered);
+    assert (out.attemptedLinkUp && out.attemptedColdRebuild && out.coldPhy);
+    assert (out.coldAttempts == ufs_reset::kHostResets);
+    assert (p.linkUpCalls == 1 && p.coldCalls == 1);
+  }
+  // 5. End-to-end: Hibern8 exit fail -> resetAndRestoreWithPhy -> PHY reinit -> full recovery.
+  {
+    FakeResetPort hw;
+    hw.seedDefault (5);
+    const ufs_reset::Snapshot snap = ufs_reset::take (hw);
+    // Simulate CX collapse wiping vendor registers and PHY state.
+    for (unsigned i = 0; i < ufs_reset::kVendors; ++i) hw.regs[ufs_reset::kVendor[i]] = 0;
+    hw.regs[0x34] = 0;
+    hw.requirePhyBeforeLinkStartup = true;
+    hw.phyReady = false;
+    struct EndToEndPort {
+      FakeResetPort &hw;
+      const ufs_reset::Snapshot &snap;
+      bool linkUp () { return false; }  // DME_HIBERNATE_EXIT failed
+      bool coldRebuild (bool coldPhy, unsigned *attempts)
+      {
+        const char *step = "", *why = "";
+        bool stopped = false;
+        auto phy = [this] (const char **w) { return hw.phyReinit (w); };
+        return ufs_reset::resetAndRestoreWithPhy (hw, snap, coldPhy, phy, &step, &why, &stopped, attempts);
+      }
+    } e2e { hw, snap };
+    ufs_reset::ResumeOutcome out;
+    assert (ufs_reset::resumeLink (e2e, false, true, &out));
+    assert (out.path == ufs_reset::ResumePath::ColdAfterHcLoss && out.recovered && out.coldAttempts == 1);
+    assert (hw.phyReinitCalls == 1 && hw.phyReady && hw.regs[0x34] == 1);
+    for (unsigned i = 0; i < ufs_reset::kVendors; ++i) assert (hw.regs[ufs_reset::kVendor[i]] == snap.vendor[i]);
+  }
+  // 6. End-to-end bounded failure when PHY truly lost power and no PHY reinit is available.
+  {
+    FakeResetPort hw;
+    hw.seedDefault (5);
+    const ufs_reset::Snapshot snap = ufs_reset::take (hw);
+    hw.requirePhyBeforeLinkStartup = true;
+    hw.phyReady = false;
+    struct NoPhyPort {
+      FakeResetPort &hw;
+      const ufs_reset::Snapshot &snap;
+      bool linkUp () { return false; }
+      bool coldRebuild (bool coldPhy, unsigned *attempts)
+      {
+        const char *step = "", *why = "";
+        bool stopped = false;
+        auto noopPhy = [] (const char **) { return true; };
+        return ufs_reset::resetAndRestoreWithPhy (hw, snap, coldPhy, noopPhy, &step, &why, &stopped, attempts);
+      }
+    } nophy { hw, snap };
+    ufs_reset::ResumeOutcome out;
+    assert (!ufs_reset::resumeLink (nophy, true, true, &out));
+    assert (out.path == ufs_reset::ResumePath::Failed && out.coldAttempts == ufs_reset::kHostResets);
+  }
+}
+
 }  // namespace
 
 int main ()
@@ -221,5 +379,7 @@ int main ()
   testNoSnapshotFailsWithoutStopping ();
   testRetrySucceedsAndExhaustionTracksStopped ();
   testLinkRestoreFallback ();
+  testColdPhyReinitOrderAndRetries ();
+  testResumeLinkCxCollapsePaths ();
   return 0;
 }

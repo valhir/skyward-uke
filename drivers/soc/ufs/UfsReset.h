@@ -74,8 +74,17 @@ template <class P> Snapshot take (P &p)
   return s;
 }
 
-// One host reset and restore. *stopped: HCE read 0, so the controller no longer moves data for any command it held.
-template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped)
+struct NoPhyReinit {
+  bool operator () (const char **) const { return true; }
+};
+
+// One host reset and restore (spm_lvl=5 equivalent when coldPhy is true).
+// *stopped: HCE read 0, so the controller no longer moves data for any command it held.
+// When coldPhy is true, phyReinit() runs after HCE=1 and vendor register restore and before
+// pre-link-startup UniPro attributes / DME_LINKSTARTUP (matching Qualcomm UFS hardware ordering
+// after VDD_CX collapse; zero GPL code).
+template <class P, class PhyFn>
+bool hostResetWithPhy (P &p, const Snapshot &s, bool coldPhy, PhyFn &phyReinit, const char **step, const char **why, bool *stopped)
 {
   *step = "snapshot";
   if (!s.taken) { *why = "no link snapshot"; return false; }
@@ -93,6 +102,10 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
   *step = "vendor registers";
   for (unsigned i = 0; i < kVendors; ++i)
     if (p.read32 (kVendor[i]) != s.vendor[i]) p.write32 (kVendor[i], s.vendor[i]);
+  if (coldPhy) {
+    *step = "PHY cold reinit";
+    if (!phyReinit (why)) return false;
+  }
   *step = "attributes before the link start-up";
   for (unsigned i = 0; i < kLocals; ++i)
     if (kLocal[i].phase == 0 && (s.localOk >> i & 1) && !dmeSet (p, kLocal[i].id, s.local[i], why)) return false;
@@ -159,14 +172,23 @@ template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, c
   return true;
 }
 
-// Linux reset_and_restore's attempts. The last failure's step and reason stay in *step / *why.
-template <class P> bool resetAndRestore (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped, unsigned *attempts)
+template <class P> bool hostReset (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped)
+{
+  NoPhyReinit noPhy;
+  return hostResetWithPhy (p, s, false, noPhy, step, why, stopped);
+}
+
+// Linux reset_and_restore's attempts with optional PHY cold reinit.
+// The last failure's step and reason stay in *step / *why.
+template <class P, class PhyFn>
+bool resetAndRestoreWithPhy (P &p, const Snapshot &s, bool coldPhy, PhyFn &phyReinit, const char **step, const char **why,
+                             bool *stopped, unsigned *attempts)
 {
   *stopped = false;
   for (*attempts = 1;; ++*attempts) {
     *step = ""; *why = "";
     bool stop = false;
-    const bool ok = hostReset (p, s, step, why, &stop);
+    const bool ok = hostResetWithPhy (p, s, coldPhy, phyReinit, step, why, &stop);
     *stopped = *stopped || stop;
     if (ok) return true;
     p.failed (*attempts, *step, *why);
@@ -174,11 +196,63 @@ template <class P> bool resetAndRestore (P &p, const Snapshot &s, const char **s
   }
 }
 
+template <class P> bool resetAndRestore (P &p, const Snapshot &s, const char **step, const char **why, bool *stopped, unsigned *attempts)
+{
+  NoPhyReinit noPhy;
+  return resetAndRestoreWithPhy (p, s, false, noPhy, step, why, stopped, attempts);
+}
+
 // A wake or an aborted suspend: the link out of Hibern8 once; a failed exit is fatal for the link (Linux ufshcd_is_saved_err_fatal:
 // UFSHCD_UIC_HIBERN8_MASK), so the error handler resets it. Port: bool linkUp (); bool recover ().
 template <class P> bool linkRestore (P &p)
 {
   return p.linkUp () || p.recover ();
+}
+
+// CX-collapse-aware resume policy (SM8550/SM8635 QMP UFS PHY does NOT retain state across true VDD_CX collapse):
+// - If controller sentinel registers changed/lost (!hcRetained), skip DME_HIBERNATE_EXIT completely and execute
+//   a full controller + PHY cold rebuild (spm_lvl=5 equivalent).
+// - Otherwise try DME_HIBERNATE_EXIT + NOP once; if that fails (e.g. PHY lost power while HC kept partial state),
+//   do NOT retry Hibern8 exit 5 times and panic — immediately escalate to a full controller + PHY cold rebuild.
+// Port: bool linkUp (); bool coldRebuild (bool coldPhy, unsigned *attempts).
+enum class ResumePath : uint8_t {
+  LinkUp = 0,
+  ColdAfterHcLoss = 1,
+  ColdAfterExitFail = 2,
+  Failed = 3,
+};
+struct ResumeOutcome {
+  ResumePath path = ResumePath::Failed;
+  bool attemptedLinkUp = false;
+  bool attemptedColdRebuild = false;
+  bool coldPhy = false;
+  bool recovered = false;
+  unsigned coldAttempts = 0;
+};
+template <class P>
+bool resumeLink (P &p, bool hcRetained, bool gdscCollapsed, ResumeOutcome *out = nullptr)
+{
+  ResumeOutcome local;
+  ResumeOutcome &r = out ? *out : local;
+  r = ResumeOutcome {};
+  if (hcRetained) {
+    r.attemptedLinkUp = true;
+    if (p.linkUp ()) {
+      r.path = ResumePath::LinkUp;
+      r.recovered = true;
+      return true;
+    }
+  }
+  r.attemptedColdRebuild = true;
+  r.coldPhy = !hcRetained || gdscCollapsed || r.attemptedLinkUp;
+  if (p.coldRebuild (r.coldPhy, &r.coldAttempts)) {
+    r.path = hcRetained ? ResumePath::ColdAfterExitFail : ResumePath::ColdAfterHcLoss;
+    r.recovered = true;
+    return true;
+  }
+  r.path = ResumePath::Failed;
+  r.recovered = false;
+  return false;
 }
 
 }  // namespace ufs_reset
