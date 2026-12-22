@@ -78,6 +78,9 @@ emit() {
 
 read_sysctl() {
     val="$(sysctl -n "$1" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
+    if [ -z "$val" ] && command -v sudo >/dev/null 2>&1; then
+        val="$(sudo -n sysctl -n "$1" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//' || true)"
+    fi
     if [ -n "$val" ]; then
         printf '%s' "$val"
     else
@@ -100,7 +103,13 @@ read_dpu_prop() {
 }
 
 read_rpmh_summary() {
-    # Check optional kernel sysctls first; on SM8635 raw SRAM (0x0c3f0000) is also readable via tools.devproxy.
+    # Primary tablet sysctl containing rpmh aosd/cxsd/ddr, rtc, pd_resumes, l3-off, rail-pc, flush.
+    ps="$(read_sysctl machdep.piano_sleep)"
+    if [ "$ps" != "N/A" ]; then
+        printf '%s' "$ps"
+        return
+    fi
+    # Fallback optional sysctls; on SM8635 raw SRAM (0x0c3f0000) is also readable via tools.devproxy.
     aosd="$(read_sysctl machdep.rpmh_aosd)"
     cxsd="$(read_sysctl machdep.rpmh_cxsd)"
     ddr="$(read_sysctl machdep.rpmh_ddr)"
@@ -118,18 +127,22 @@ read_rpmh_summary() {
 
 read_batt_summary() {
     th="$(read_sysctl machdep.muyu_thermal)"
-    if [ "$th" != "N/A" ]; then
-        printf '%s' "$th"
-        return
-    fi
+    pm="N/A"
     if command -v pmset >/dev/null 2>&1; then
-        pm="$(pmset -g batt 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g; s/[[:space:]]*$//')"
-        if [ -n "$pm" ]; then
-            printf '%s' "$pm"
-            return
+        pm_raw="$(pmset -g batt 2>/dev/null | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/[[:space:]]*$//' || true)"
+        if [ -n "$pm_raw" ]; then
+            pm="$pm_raw"
         fi
     fi
-    printf 'N/A'
+    if [ "$th" != "N/A" ] && [ "$pm" != "N/A" ]; then
+        printf 'thermal=[%s] pmset=[%s]' "$th" "$pm"
+    elif [ "$th" != "N/A" ]; then
+        printf '%s' "$th"
+    elif [ "$pm" != "N/A" ]; then
+        printf '%s' "$pm"
+    else
+        printf 'N/A'
+    fi
 }
 
 snapshot() {
@@ -165,7 +178,6 @@ snapshot() {
 if [ -n "$OUT_FILE" ]; then
     out_dir="$(dirname "$OUT_FILE")"
     mkdir -p "$out_dir"
-    : > "$OUT_FILE"
 fi
 
 emit "=== s2idle-soak start delay=${DELAY_SEC}s duration=${DURATION_SEC}s rounds=${ROUNDS} check_only=${CHECK_ONLY} ==="

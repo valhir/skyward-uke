@@ -300,6 +300,18 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (cfg.size_mb > UINT64_MAX / (1024ULL * 1024ULL)) {
+        fprintf(stderr, "ERROR: --size-mb overflows uint64\n");
+        return 2;
+    }
+    if (cfg.block_kb > SIZE_MAX / 1024UL) {
+        fprintf(stderr, "ERROR: --block-kb overflows size_t\n");
+        return 2;
+    }
+    if (cfg.max_sec > UINT64_MAX / 1000000000ULL) {
+        fprintf(stderr, "ERROR: --max-sec overflows uint64 nanoseconds\n");
+        return 2;
+    }
     const uint64_t total_bytes = cfg.size_mb * 1024ULL * 1024ULL;
     const size_t block_bytes = (size_t)(cfg.block_kb * 1024ULL);
     const uint64_t num_4k_blocks = total_bytes / RAND_BLOCK_BYTES;
