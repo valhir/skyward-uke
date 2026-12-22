@@ -110,8 +110,8 @@ int main()
 
   CHECK(standalone::defaultHostDelay(true, 1) == 0);
   CHECK(standalone::defaultHostDelay(true, 4) == 0);
-  CHECK(standalone::defaultHostDelay(true, 5) == 3);
-  CHECK(standalone::defaultHostDelay(true, 6) == 3);
+  CHECK(standalone::defaultHostDelay(true, 5) == 5);
+  CHECK(standalone::defaultHostDelay(true, 6) == 5);
   CHECK(standalone::defaultHostDelay(false, 6) == 0);
   CHECK(standalone::defaultHostProbe(true, 5));
   CHECK(!standalone::defaultHostProbe(true, 6));

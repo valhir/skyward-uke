@@ -41,7 +41,7 @@ constexpr uint32_t defaultHostLevel(bool standalone) { return standalone ? 6u : 
 /// Defer standalone host takeover briefly so NativeUfs early boot settles first.
 constexpr uint32_t defaultHostDelay(bool standalone, uint32_t level)
 {
-  return (standalone && level >= 5) ? 3u : 0u;
+  return (standalone && level >= 5) ? 5u : 0u;
 }
 
 /// Level 6 standalone hands control directly to PianoXhciHost without spending extra DMA/time on the H5 probe.
