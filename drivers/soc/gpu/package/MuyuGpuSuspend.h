@@ -146,6 +146,48 @@ struct Config {
     uint32_t gmuWakeTimeoutUs = 100000u;
 };
 
+struct HfiDiag {
+    int32_t hfi_st = -1;         // AdrenoHfiStatus, or -1 if never sent
+    uint32_t hfi_err = 0;        // ACK firmware error word (packet[2])
+    uint32_t hfi_poisoned = 0;
+    uint32_t hfi_ctrl = 0;       // kGmuRegHfiCtrlStatus
+    uint32_t hfi_pending = 0;    // AdrenoHfi.pending_header
+    uint32_t hfi_skipped = 0;    // AdrenoHfi.skipped
+    uint32_t hfi_skip_code = 0;  // AdrenoHfi.skipped_code
+    uint32_t hfi_q0_rw = 0;      // (q0_read << 16) | q0_write
+    uint32_t hfi_q1_rw = 0;      // (q1_read << 16) | q1_write
+    uint32_t g2h_info = 0;       // kGmuRegGmu2HostInfo
+    uint32_t ao_busy = 0;        // kGmuRegAoBusyStatus
+    uint32_t gx_status = 0;      // kGmuRegSptpracPwrClkStatus
+    uint32_t ahb_fence = 0;      // (ctrl << 16) | status
+    uint32_t oob_ifpc = 0;       // b0=ifpcWanted b1=perfHeld b2=ifpcActive b3=rsccBusy b4=voteMode
+};
+
+enum BusyReason : uint32_t {
+    BusyNone = 0,
+    BusySuspending = 1,
+    BusyResuming = 2,
+    BusyPhaseFailed = 3,
+    BusyDrainPending = 4,
+    BusyHfiPending = 5,
+    BusyNotReady = 6,
+};
+
+enum FailStage : uint32_t {
+    FailNone = 0,
+    FailDrain = 1,
+    FailTimers = 2,
+    FailOobGx = 3,
+    FailHfi = 4,
+    FailRscc = 5,
+    FailGbif = 6,
+    FailGate = 7,
+    FailRestore = 8,
+    FailWake = 9,
+    FailColdRestart = 10,
+    FailPostWakeGx = 11,
+};
+
 struct Stats {
     uint32_t enabled = 0;
     uint32_t state = 0;          // Phase
@@ -158,6 +200,24 @@ struct Stats {
     uint32_t cx_mask_saved = 0;
     int32_t last_err = 0;        // ErrorCode
     uint32_t last_ms = 0;
+    int32_t hfi_st = -1;
+    uint32_t hfi_err = 0;
+    uint32_t hfi_poisoned = 0;
+    uint32_t hfi_ctrl = 0;
+    uint32_t hfi_pending = 0;
+    uint32_t hfi_skipped = 0;
+    uint32_t hfi_skip_code = 0;
+    uint32_t hfi_q0_rw = 0;
+    uint32_t hfi_q1_rw = 0;
+    uint32_t g2h_info = 0;
+    uint32_t ao_busy = 0;
+    uint32_t gx_status = 0;
+    uint32_t ahb_fence = 0;
+    uint32_t oob_ifpc = 0;
+    uint32_t busy_reason = 0;
+    uint32_t busy_detail = 0;
+    uint32_t fail_stage = 0;
+    uint32_t pause_stuck = 0;
 };
 
 // Window IDs passed to Ops::readReg / writeReg (abstracted for host testing).
@@ -206,6 +266,10 @@ struct Ops {
     // Optional OOB_GPU_SET hold/release so WinGpu RBBM accesses never race IFPC/GX collapse.
     bool (*acquireGx)(void *ctx) = nullptr;
     void (*releaseGx)(void *ctx) = nullptr;
+    // Optional rich HFI/GMU/IFPC diagnostic snapshot & separate submit-failed gate.
+    void (*captureDiag)(void *ctx, HfiDiag *out) = nullptr;
+    void (*setSuspendFailed)(void *ctx, bool failed) = nullptr;
+    uint32_t (*pendingSubmits)(void *ctx) = nullptr;
 };
 
 // Pure helper: park a single GPUCC RCG on XO (src_sel=0, hid_div=0, mode=0),
@@ -331,6 +395,8 @@ public:
 
     const Config &config() const { return cfg_; }
     Phase phase() const { return phase_; }
+    bool isPaused() const { return paused_; }
+    bool isCxPowerDown() const { return cxPowerDown_; }
     const Stats &stats() const { return stats_; }
     uint32_t savedCxMiscMask() const { return savedCxMiscMask_; }
     uint32_t savedRbbmMask() const { return savedRbbmMask_; }
@@ -345,34 +411,84 @@ public:
             return ErrorCode::Ok;  // Idempotent no-op
         }
         if (phase_ != Phase::Active) {
-            return failKeepOn(ErrorCode::Busy);
+            // Do NOT call failKeepOn() here: that previously corrupted Phase::Failed back to
+            // Phase::Active while leaving gSuspendPaused=1, timers stopped, and IRQs masked.
+            stats_.busy_detail = static_cast<uint32_t>(stats_.last_err);
+            if (phase_ == Phase::Suspending) stats_.busy_reason = BusySuspending;
+            else if (phase_ == Phase::Resuming) stats_.busy_reason = BusyResuming;
+            else stats_.busy_reason = BusyPhaseFailed;
+            ++stats_.failures;
+            stats_.last_err = static_cast<int32_t>(ErrorCode::Busy);
+            // If power is NOT collapsed, guarantee pause waiters are woken on Busy.
+            if (phase_ == Phase::Failed && !cxPowerDown_) {
+                setPaused(ops, ctx, false);
+            }
+            captureDiagIntoStats(ops, ctx);
+            return ErrorCode::Busy;
         }
         if (ops.isReady && !ops.isReady(ctx)) {
+            stats_.busy_reason = BusyNotReady;
+            stats_.busy_detail = 0u;
             stats_.last_err = static_cast<int32_t>(ErrorCode::NotReady);
             return ErrorCode::NotReady;
         }
         if (ops.isPoisoned && ops.isPoisoned(ctx)) {
+            stats_.fail_stage = FailDrain;
             return failKeepOn(ErrorCode::Poisoned);
         }
 
         const uint64_t t0 = ops.nowUs ? ops.nowUs(ctx) : 0ull;
         setPhase(Phase::Suspending);
 
+        // RAII scope guard: ANY exit that does not reach Phase::Suspended clears
+        // gSuspendPaused and wakes clientClose() waiters unless CX is actually powered down.
+        struct PauseGuard {
+            Machine *self;
+            const Ops *ops;
+            void *ctx;
+            bool armed = false;
+            bool released = false;
+            PauseGuard(Machine *s, const Ops *o, void *c) : self(s), ops(o), ctx(c) {}
+            void arm() {
+                armed = true;
+                released = false;
+                self->setPaused(*ops, ctx, true);
+            }
+            void releaseNow() {
+                if (!released) {
+                    released = true;
+                    armed = false;
+                    self->setPaused(*ops, ctx, false);
+                }
+            }
+            void disarm() { armed = false; }
+            ~PauseGuard() {
+                if (armed && !released && !self->cxPowerDown_) {
+                    self->setPaused(*ops, ctx, false);
+                }
+            }
+        } pauseGuard(this, &ops, ctx);
+
         // 1. Block new submissions and drain in-flight submits/fences (bounded).
-        if (ops.pauseSubmits) ops.pauseSubmits(ctx, true);
+        pauseGuard.arm();
         if (ops.drainSubmits) {
             const int drc = ops.drainSubmits(ctx, cfg_.drainTimeoutUs);
             if (drc != 0) {
                 ++stats_.drain_aborts;
-                if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+                stats_.fail_stage = FailDrain;
+                stats_.busy_reason = (drc == -1) ? BusyNone : BusyDrainPending;
+                stats_.busy_detail = ops.pendingSubmits ? ops.pendingSubmits(ctx) : 0u;
+                captureDiagIntoStats(ops, ctx);
+                pauseGuard.releaseNow();
                 return failKeepOn(drc == -1 ? ErrorCode::Poisoned : ErrorCode::DrainTimeout, t0, ops, ctx);
             }
         }
 
         // 2. Stop DCVS / mailbox / hangcheck timers and wait for active ticks.
         if (ops.stopTimers && !ops.stopTimers(ctx, cfg_.timerWaitTimeoutUs)) {
+            stats_.fail_stage = FailTimers;
             if (ops.startTimers) ops.startTimers(ctx);
-            if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+            pauseGuard.releaseNow();
             return failKeepOn(ErrorCode::TimerTimeout, t0, ops, ctx);
         }
 
@@ -382,8 +498,10 @@ public:
         if (ops.readReg && ops.writeReg) {
             const bool heldGx = ops.acquireGx ? ops.acquireGx(ctx) : true;
             if (!heldGx) {
+                stats_.fail_stage = FailOobGx;
+                captureDiagIntoStats(ops, ctx);
                 if (ops.startTimers) ops.startTimers(ctx);
-                if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+                pauseGuard.releaseNow();
                 return failKeepOn(ErrorCode::OobFailed, t0, ops, ctx);
             }
             if (!ops.isGxOn || ops.isGxOn(ctx)) {
@@ -411,24 +529,46 @@ public:
         if (cfg_.hasHfiSlumber && ops.hfiPrepareSlumber) {
             const int hrc = ops.hfiPrepareSlumber(ctx);
             if (hrc != 0) {
+                stats_.fail_stage = FailHfi;
+                if (hrc == -2) stats_.busy_reason = BusyHfiPending;
+                captureDiagIntoStats(ops, ctx);
                 const bool needWakeOrCold = (hrc != -2);
-                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, needWakeOrCold))
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, needWakeOrCold)) {
+                    stats_.fail_stage = FailColdRestart;
+                    if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                    pauseGuard.releaseNow();
                     return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                }
+                pauseGuard.releaseNow();
                 return failKeepOn(ErrorCode::HfiFailed, t0, ops, ctx);
             }
             hfiSlumberSucceeded = true;
         }
         if (cfg_.hasRsccSleep && ops.rsccSleep) {
             if (ops.rsccSleep(ctx) != 0) {
-                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded))
+                stats_.fail_stage = FailRscc;
+                captureDiagIntoStats(ops, ctx);
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded)) {
+                    stats_.fail_stage = FailColdRestart;
+                    if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                    pauseGuard.releaseNow();
                     return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                }
+                pauseGuard.releaseNow();
                 return failKeepOn(ErrorCode::RsccFailed, t0, ops, ctx);
             }
         }
         if (cfg_.hasGbifHaltAck && ops.gbifHalt) {
             if (ops.gbifHalt(ctx) != 0) {
-                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded))
+                stats_.fail_stage = FailGbif;
+                captureDiagIntoStats(ops, ctx);
+                if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/false, hfiSlumberSucceeded)) {
+                    stats_.fail_stage = FailColdRestart;
+                    if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                    pauseGuard.releaseNow();
                     return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                }
+                pauseGuard.releaseNow();
                 return failKeepOn(ErrorCode::GbifFailed, t0, ops, ctx);
             }
         }
@@ -460,19 +600,37 @@ public:
             if (ops.gateClocksAndCollapseCx(ctx, &cxCollapsed) != 0) {
                 // Partial RCG park or GDSC collapse may have run; always restore clocks,
                 // wake/cold-restart GMU, and restore CX_MISC/GMU IRQ masks before unmasking IRQs.
+                stats_.fail_stage = FailGate;
+                bool clockRestoreFailed = false;
                 if (!rollbackBeforeCxGate(ops, ctx, /*needClockRestore=*/true,
-                                          /*needGmuWake=*/true, /*needCxMiscRestore=*/true))
+                                          /*needGmuWake=*/true, /*needCxMiscRestore=*/true,
+                                          &clockRestoreFailed)) {
+                    stats_.fail_stage = clockRestoreFailed ? FailRestore : FailColdRestart;
+                    if (clockRestoreFailed) {
+                        cxPowerDown_ = true;  // CX may genuinely be powered down.
+                    }
+                    if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                    if (!cxPowerDown_) pauseGuard.releaseNow();
+                    else pauseGuard.disarm();
                     return failHard(ErrorCode::ColdRestartFailed, t0, ops, ctx);
+                }
+                pauseGuard.releaseNow();
                 return failKeepOn(ErrorCode::ClockGateFailed, t0, ops, ctx);
             }
         }
+        cxPowerDown_ = cxCollapsed;
         if (cxCollapsed) ++stats_.cx_collapsed;
         if (cxCollapsedOut) *cxCollapsedOut = cxCollapsed;
 
         ++stats_.suspends;
+        stats_.busy_reason = BusyNone;
+        stats_.busy_detail = 0u;
+        stats_.fail_stage = FailNone;
         stats_.last_err = static_cast<int32_t>(ErrorCode::Ok);
+        captureDiagIntoStats(ops, ctx);
         recordDuration(t0, ops, ctx);
         setPhase(Phase::Suspended);
+        pauseGuard.disarm();
         return ErrorCode::Ok;
     }
 
@@ -486,7 +644,12 @@ public:
             return ErrorCode::Ok;  // Idempotent no-op
         }
         if (phase_ != Phase::Suspended) {
+            stats_.busy_detail = static_cast<uint32_t>(stats_.last_err);
+            stats_.busy_reason = (phase_ == Phase::Failed) ? BusyPhaseFailed : BusySuspending;
             stats_.last_err = static_cast<int32_t>(ErrorCode::Busy);
+            if (phase_ == Phase::Failed && !cxPowerDown_) {
+                setPaused(ops, ctx, false);
+            }
             return ErrorCode::Busy;
         }
 
@@ -496,11 +659,14 @@ public:
         // 1. Restore CX GDSC, GCC GPLL0 votes, PLL0/PLL1, Hub/GMU RCGs, and GPUCC branches.
         if (ops.restoreCxAndClocks && ops.restoreCxAndClocks(ctx) != 0) {
             ++stats_.failures;
+            stats_.fail_stage = FailRestore;
             stats_.last_err = static_cast<int32_t>(ErrorCode::CxPowerFailed);
+            if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
             recordDuration(t0, ops, ctx);
             setPhase(Phase::Failed);
             return ErrorCode::CxPowerFailed;
         }
+        cxPowerDown_ = false;  // CX is now powered on.
 
         // 2. Wake GMU from slumber; on failure/timeout perform clean cold-restart fallback.
         bool didColdRestart = false;
@@ -513,7 +679,11 @@ public:
             didColdRestart = true;
             if (!ops.coldRestart || ops.coldRestart(ctx) != 0) {
                 ++stats_.failures;
+                stats_.fail_stage = FailColdRestart;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::ColdRestartFailed);
+                captureDiagIntoStats(ops, ctx);
+                if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                setPaused(ops, ctx, false);  // CX is ON; never strand clientClose().
                 recordDuration(t0, ops, ctx);
                 setPhase(Phase::Failed);
                 return ErrorCode::ColdRestartFailed;
@@ -541,7 +711,11 @@ public:
             if (ops.acquireGx && heldGx && ops.releaseGx) ops.releaseGx(ctx);
             if (!gxReady) {
                 ++stats_.failures;
+                stats_.fail_stage = FailPostWakeGx;
                 stats_.last_err = static_cast<int32_t>(ErrorCode::WakeFailed);
+                captureDiagIntoStats(ops, ctx);
+                if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, true);
+                setPaused(ops, ctx, false);  // CX is ON; never strand clientClose().
                 recordDuration(t0, ops, ctx);
                 setPhase(Phase::Failed);
                 return ErrorCode::WakeFailed;
@@ -551,9 +725,13 @@ public:
 
         // 5. Resume DCVS / mailbox / hangcheck timers and re-open submissions.
         if (ops.startTimers) ops.startTimers(ctx);
-        if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+        if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, false);
+        setPaused(ops, ctx, false);
 
         ++stats_.resumes;
+        stats_.busy_reason = BusyNone;
+        stats_.busy_detail = 0u;
+        stats_.fail_stage = FailNone;
         stats_.last_err = static_cast<int32_t>(ErrorCode::Ok);
         recordDuration(t0, ops, ctx);
         setPhase(Phase::Active);
@@ -586,9 +764,15 @@ public:
 
     static int formatStatsLine(char *buf, size_t size, const Stats &s) {
         return snprintf(buf, size,
-                        "en=%u st=%u sus=%u res=%u fail=%u abort=%u cold=%u cxcol=%u mask=%#x err=%d ms=%u",
+                        "en=%u st=%u sus=%u res=%u fail=%u abort=%u cold=%u cxcol=%u mask=%#x err=%d ms=%u "
+                        "hst=%d herr=%#x hpois=%u hctrl=%#x hpend=%#x hskip=%u hskc=%#x "
+                        "q0=%#x q1=%#x g2h=%#x aob=%#x gxs=%#x ahbf=%#x oobi=%#x br=%u bd=%u fs=%u pst=%u",
                         s.enabled, s.state, s.suspends, s.resumes, s.failures, s.drain_aborts,
-                        s.cold_restarts, s.cx_collapsed, s.cx_mask_saved, s.last_err, s.last_ms);
+                        s.cold_restarts, s.cx_collapsed, s.cx_mask_saved, s.last_err, s.last_ms,
+                        s.hfi_st, s.hfi_err, s.hfi_poisoned, s.hfi_ctrl, s.hfi_pending,
+                        s.hfi_skipped, s.hfi_skip_code, s.hfi_q0_rw, s.hfi_q1_rw,
+                        s.g2h_info, s.ao_busy, s.gx_status, s.ahb_fence, s.oob_ifpc,
+                        s.busy_reason, s.busy_detail, s.fail_stage, s.pause_stuck);
     }
 
     uint32_t restoredCxMiscMaskValue() const {
@@ -642,13 +826,44 @@ private:
         }
     }
 
+    void setPaused(const Ops &ops, void *ctx, bool paused) {
+        paused_ = paused;
+        stats_.pause_stuck = paused ? 1u : 0u;
+        if (ops.pauseSubmits) ops.pauseSubmits(ctx, paused);
+    }
+
+    void captureDiagIntoStats(const Ops &ops, void *ctx) {
+        if (!ops.captureDiag) return;
+        HfiDiag d{};
+        ops.captureDiag(ctx, &d);
+        stats_.hfi_st = d.hfi_st;
+        stats_.hfi_err = d.hfi_err;
+        stats_.hfi_poisoned = d.hfi_poisoned;
+        stats_.hfi_ctrl = d.hfi_ctrl;
+        stats_.hfi_pending = d.hfi_pending;
+        stats_.hfi_skipped = d.hfi_skipped;
+        stats_.hfi_skip_code = d.hfi_skip_code;
+        stats_.hfi_q0_rw = d.hfi_q0_rw;
+        stats_.hfi_q1_rw = d.hfi_q1_rw;
+        stats_.g2h_info = d.g2h_info;
+        stats_.ao_busy = d.ao_busy;
+        stats_.gx_status = d.gx_status;
+        stats_.ahb_fence = d.ahb_fence;
+        stats_.oob_ifpc = d.oob_ifpc;
+    }
+
     // Returns true iff hardware was cleanly returned to Active-safe state so timers and
     // submissions may safely resume. Returns false if clock restore or GMU wake/cold-restart
-    // failed (caller must transition to Phase::Failed and leave submits paused).
+    // failed (caller must transition to Phase::Failed; caller's PauseGuard clears pause unless
+    // *clockRestoreFailedOut is true).
     bool rollbackBeforeCxGate(const Ops &ops, void *ctx, bool needClockRestore, bool needGmuWake,
-                              bool needCxMiscRestore = false) {
+                              bool needCxMiscRestore = false, bool *clockRestoreFailedOut = nullptr) {
+        if (clockRestoreFailedOut) *clockRestoreFailedOut = false;
         if (needClockRestore && ops.restoreCxAndClocks) {
-            if (ops.restoreCxAndClocks(ctx) != 0) return false;
+            if (ops.restoreCxAndClocks(ctx) != 0) {
+                if (clockRestoreFailedOut) *clockRestoreFailedOut = true;
+                return false;
+            }
         }
         if (needGmuWake) {
             int wakeRc = ops.wakeGmu ? ops.wakeGmu(ctx, cfg_.gmuWakeTimeoutUs) : 0;
@@ -681,13 +896,15 @@ private:
         }
         if (ops.setIrqEnabled) ops.setIrqEnabled(ctx, true);
         if (ops.startTimers) ops.startTimers(ctx);
-        if (ops.pauseSubmits) ops.pauseSubmits(ctx, false);
+        if (ops.setSuspendFailed) ops.setSuspendFailed(ctx, false);
         return true;
     }
 
     Config cfg_{};
     Phase phase_ = Phase::Active;
     Stats stats_{};
+    bool paused_ = false;
+    bool cxPowerDown_ = false;
     uint32_t savedCxMiscMask_ = 0u;
     uint32_t savedRbbmMask_ = kGpuRbbmInt0MaskDefault;
 };

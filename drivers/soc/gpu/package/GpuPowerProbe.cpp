@@ -3019,6 +3019,11 @@ void gmuColdStart(const gpb_result &r) {
     // a6xx_gmu_resume, before a6xx_gmu_fw_start: clear every AO interrupt and unmask only the fatal ones.
     d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqClr, ~0u);
     d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqMask, ~kAoFatal);
+    // Clear any latched GMU2HOST CM3_FAULT (bit 23) and AHB fence before ShengGmuColdStart():
+    // ShengGmu.c:110 check_faults() fails immediately with ShengGmuFault if bit 23 remained set.
+    d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
+    d.io.write32(d.io.cookie, ShengGmuCore,
+                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
     d.io.barrier(d.io.cookie);
     uint32_t before[4], after[4];
     readGmuState(before);
@@ -3266,6 +3271,8 @@ extern "C" void muyu_gpu_llcc_probe_readonly(void) {
 
 // ---- Opt-in IOPM suspend/resume (`muyu-gpu-suspend=1`, default 0) ----
 extern "C" void native_adreno_suspend_set_paused(bool paused) __attribute__((weak));
+extern "C" void native_adreno_suspend_set_failed(bool failed) __attribute__((weak));
+extern "C" uint32_t native_adreno_suspend_pending_count(void) __attribute__((weak));
 extern "C" void native_adreno_suspend_set_timers_paused(bool paused) __attribute__((weak));
 extern "C" bool native_adreno_suspend_wait_timers_idle(uint32_t timeoutUs) __attribute__((weak));
 extern "C" int native_adreno_suspend_drain(uint32_t timeoutUs, bool *poisonedOut) __attribute__((weak));
@@ -3274,10 +3281,81 @@ extern "C" bool native_adreno_suspend_is_poisoned(void) __attribute__((weak));
 namespace {
 
 muyu_gpu_suspend::Machine gPmMachine;
+muyu_gpu_suspend::HfiDiag gPmLastHfiDiag{};
 IOLock *gPmLock = nullptr;
 bool gPmEnabled = false;
 bool gPmCxCollapsed = false;
 const char *gPmDrainLabel = "ok";
+
+uint32_t pmSlumberVoteMode() {
+    unsigned v = 0u;
+    PE_parse_boot_argn("muyu-gpu-slumber-vote", &v, sizeof v);
+    return v > 1u ? 1u : v;
+}
+
+void pmReadHfiQueueRw(uint32_t *q0rw, uint32_t *q1rw) {
+    *q0rw = 0u;
+    *q1rw = 0u;
+    const volatile uint32_t *shared = gColdDevice.hfi.shared;
+    if (!shared || (reinterpret_cast<uintptr_t>(shared) & 4095u)) return;
+    __asm__ volatile("dmb oshld" ::: "memory");
+    const volatile uint32_t *q0 = shared + 6;
+    const volatile uint32_t *q1 = shared + 6 + 12;
+    *q0rw = ((q0[10] & 0xffffu) << 16) | (q0[11] & 0xffffu);
+    *q1rw = ((q1[10] & 0xffffu) << 16) | (q1[11] & 0xffffu);
+}
+
+void pmSampleHfiDiag(muyu_gpu_suspend::HfiDiag *out) {
+    if (!out) return;
+    muyu_gpu_suspend::HfiDiag d = gPmLastHfiDiag;
+    d.hfi_poisoned = gColdDevice.hfi.poisoned;
+    d.hfi_pending = gColdDevice.hfi.pending_header;
+    d.hfi_skipped = gColdDevice.hfi.skipped;
+    d.hfi_skip_code = gColdDevice.hfi.skipped_code;
+    pmReadHfiQueueRw(&d.hfi_q0_rw, &d.hfi_q1_rw);
+    uint32_t v = 0u, ctrl = 0u, stat = 0u, rsccBusy = 0u;
+    if (gColdMaps[0]) {
+        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                  muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegHfiCtrlStatus), &v) == 0)
+            d.hfi_ctrl = v;
+        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                  muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegGmu2HostInfo), &v) == 0)
+            d.g2h_info = v;
+        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                  muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoBusyStatus), &v) == 0)
+            d.ao_busy = v;
+        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                  muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegSptpracPwrClkStatus), &v) == 0)
+            d.gx_status = v;
+        (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                    muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), &ctrl);
+        (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                    muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAhbFenceStatus), &stat);
+        d.ahb_fence = ((ctrl & 0xffffu) << 16) | (stat & 0xffffu);
+    }
+    if (gColdMaps[1]) {
+        (void)gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuRscc,
+                                    muyu_gpu_suspend::kRsccRegSeqBusyDrv0 * 4u, &rsccBusy);
+    }
+    d.oob_ifpc = (gIfpcWanted ? 1u : 0u) |
+                 (gIfpcPerfHeld ? 2u : 0u) |
+                 (__atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) ? 4u : 0u) |
+                 (rsccBusy ? 8u : 0u) |
+                 (pmSlumberVoteMode() ? 16u : 0u);
+    *out = d;
+}
+
+void pmCaptureDiag(void *, muyu_gpu_suspend::HfiDiag *out) {
+    pmSampleHfiDiag(out);
+}
+
+void pmSetSuspendFailed(void *, bool failed) {
+    if (native_adreno_suspend_set_failed) native_adreno_suspend_set_failed(failed);
+}
+
+uint32_t pmPendingSubmits(void *) {
+    return native_adreno_suspend_pending_count ? native_adreno_suspend_pending_count() : 0u;
+}
 
 uint64_t pmNowUs(void *) {
     uint64_t ns = 0;
@@ -3430,25 +3508,77 @@ void pmBarrier(void *) {
 }
 
 int pmHfiPrepareSlumber(void *) {
-    // UNVERIFIED SM8635 HFI_H2F_MSG_PREPARE_SLUMBER (33, a6xx_hfi.h): bw=0, freq=0.
+    // SM8635 HFI_H2F_MSG_PREPARE_SLUMBER (33):
+    //   muyu-gpu-slumber-vote=0 (default): {0, 0} (a6xx_hfi_send_prep_slumber / erhai A830PowerState.cpp:369)
+    //   muyu-gpu-slumber-vote=1:           {0xFFFF0000 | bw, freq} (KGSL gen8 / erhai A830Hfi.cpp:561)
     // Return -2 when nothing was published (HFI untouched/unpoisoned); return -1 when HFI
     // entered a poisoned/indeterminate state so rollback wakes or cold-restarts cleanly.
-    if (gColdDevice.hfi.poisoned) return -1;
-    const uint32_t payload[2] = {0u, 0u};
+    gPmLastHfiDiag = {};
+    // Bounded pre-wait for RSCC sequencer idle before issuing PREPARE_SLUMBER.
+    for (unsigned i = 0; i < 100u; ++i) {
+        uint32_t rsccBusy = 0u;
+        if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuRscc,
+                                  muyu_gpu_suspend::kRsccRegSeqBusyDrv0 * 4u, &rsccBusy) != 0 ||
+            rsccBusy == 0u)
+            break;
+        IODelay(100);
+    }
+    // When IFPC is enabled, give the GMU up to 5 ms after releasing OOB votes to settle GX off.
+    if (gIfpcWanted) {
+        for (unsigned i = 0; i < 50u; ++i) {
+            uint32_t pwrClk = 0u;
+            if (gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore,
+                                      muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegSptpracPwrClkStatus),
+                                      &pwrClk) != 0 ||
+                (pwrClk & 3u) == 3u)
+                break;
+            IODelay(100);
+        }
+    }
+    muyu_gpu_suspend::HfiDiag pre{};
+    pmSampleHfiDiag(&pre);
+    if (gColdDevice.hfi.poisoned) {
+        gPmLastHfiDiag.hfi_st = static_cast<int32_t>(AdrenoHfiPoisoned);
+        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) pre-poisoned q0=%#x q1=%#x hctrl=%#x g2h=%#x gxs=%#x oobi=%#x\n",
+              pre.hfi_q0_rw, pre.hfi_q1_rw, pre.hfi_ctrl, pre.g2h_info, pre.gx_status, pre.oob_ifpc);
+        return -1;
+    }
+    const uint32_t voteMode = pmSlumberVoteMode();
+    const uint32_t bwIdx = 1u;
+    const uint32_t freqIdx = 1u;
+    const uint32_t payload[2] = {voteMode ? (0xffff0000u | bwIdx) : 0u,
+                                 voteMode ? freqIdx : 0u};
     uint32_t out[16] = {}, error = 0u;
     size_t count = 0;
     const AdrenoHfiStatus st = AdrenoHfiExchange(
         &gColdDevice.hfi, muyu_gpu_suspend::kHfiMsgPrepareSlumber,
         payload, 2, 1000, hfiWait, out, 16, &count, &error);
+    gPmLastHfiDiag.hfi_st = static_cast<int32_t>(st);
+    gPmLastHfiDiag.hfi_err = error;
+    muyu_gpu_suspend::HfiDiag post{};
+    pmSampleHfiDiag(&post);
     if (st == AdrenoHfiInvalid || st == AdrenoHfiBusy || st == AdrenoHfiNoSpace) {
-        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) refused before publish st=%u\n", unsigned(st));
+        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) refused st=%u pay={%#x,%#x} pend=%#x q0=%#x q1=%#x hctrl=%#x g2h=%#x gxs=%#x oobi=%#x\n",
+              unsigned(st), payload[0], payload[1], post.hfi_pending, post.hfi_q0_rw, post.hfi_q1_rw,
+              post.hfi_ctrl, post.g2h_info, post.gx_status, post.oob_ifpc);
         return -2;
     }
     if (st != AdrenoHfiSuccess || error != 0u) {
-        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) failed st=%u err=%#x poisoned=%u (cold-restart rollback)\n",
-              unsigned(st), error, gColdDevice.hfi.poisoned);
+        IOLog("MuyuGpu: pm HFI PREPARE_SLUMBER(33) failed st=%u err=%#x pois=%u pay={%#x,%#x} "
+              "skip=%u(%#x/%#x/%#x) q0=%#x->%#x q1=%#x->%#x hctrl=%#x g2h=%#x aob=%#x gxs=%#x ahbf=%#x oobi=%#x\n",
+              unsigned(st), error, gColdDevice.hfi.poisoned, payload[0], payload[1],
+              gColdDevice.hfi.skipped, gColdDevice.hfi.skipped_header,
+              gColdDevice.hfi.skipped_ret, gColdDevice.hfi.skipped_code,
+              pre.hfi_q0_rw, post.hfi_q0_rw, pre.hfi_q1_rw, post.hfi_q1_rw,
+              post.hfi_ctrl, post.g2h_info, post.ao_busy, post.gx_status, post.ahb_fence, post.oob_ifpc);
         return -1;
     }
+    // Match erhai-full A830PowerState.cpp:371-372: open AHB fence (ALLOW=0) and veto FALNEXT (1).
+    (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore,
+                                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
+    (void)gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore,
+                                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegFalNextIntf), 1u);
+    gColdDevice.io.barrier(gColdDevice.io.cookie);
     return 0;
 }
 
@@ -3556,6 +3686,11 @@ int pmColdRestart(void *) {
     d.services = {nullptr, coldSha256, coldNow, coldWait};
     d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqClr, ~0u);
     d.io.write32(d.io.cookie, ShengGmuCore, kAoIrqMask, ~kAoFatal);
+    // Clear any latched GMU2HOST CM3_FAULT (bit 23) and AHB fence before ShengGmuColdStart():
+    // ShengGmu.c:110 check_faults() fails immediately with ShengGmuFault if bit 23 remained set.
+    d.io.write32(d.io.cookie, ShengGmuCore, kG2hClr, ~0u);
+    d.io.write32(d.io.cookie, ShengGmuCore,
+                 muyu_gpu_suspend::gmuRegByte(muyu_gpu_suspend::kGmuRegAoAhbFenceCtrl), 0u);
     d.io.barrier(d.io.cookie);
     const ShengGmuStartupLimits limits = {1000, 100, 50000, 2000000};
     const ShengGmuStatus st = ShengGmuColdStart(&d, &gColdConfig, &gStartup, &limits, &gColdResult);
@@ -3641,6 +3776,9 @@ const muyu_gpu_suspend::Ops kPmOps = {
     pmColdRestart,
     pmAcquireGx,
     pmReleaseGx,
+    pmCaptureDiag,
+    pmSetSuspendFailed,
+    pmPendingSubmits,
 };
 
 }  // namespace
