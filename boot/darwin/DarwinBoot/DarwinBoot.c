@@ -45,6 +45,7 @@ typedef struct {
 
 STATIC EFI_HANDLE  mImage;
 UINT64 EFIAPI DarwinCurrentEl (VOID);
+VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
 VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
 
 #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
@@ -410,12 +411,12 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
   UINT32     Version;
   UINTN      Attempt;
 
-  for (Attempt = 0; Attempt < 3; Attempt++) {
+  for (Attempt = 0; Attempt < 16; Attempt++) {
     *Size = *Capacity;
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
     if (*Map != NULL) { FreePool (*Map); }
-    *Capacity = *Size + 32 * sizeof (EFI_MEMORY_DESCRIPTOR);
+    *Capacity = *Size + 256 * sizeof (EFI_MEMORY_DESCRIPTOR);
     *Map = AllocatePool (*Capacity);
     if (*Map == NULL) { return EFI_OUT_OF_RESOURCES; }
   }
@@ -833,12 +834,12 @@ Boot (
           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
-  for (Attempt = 0; Attempt < 3; Attempt++) {
+  for (Attempt = 0; Attempt < 16; Attempt++) {
     MapSize = Capacity;
     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
     if (Status == EFI_BUFFER_TOO_SMALL) {
       if (Map != NULL) FreePool(Map);
-      Capacity = MapSize + 32 * sizeof(EFI_MEMORY_DESCRIPTOR);
+      Capacity = MapSize + 256 * sizeof(EFI_MEMORY_DESCRIPTOR);
       Map = AllocatePool(Capacity);
       if (Map == NULL) goto Fail;
       if (Attempt > 0) { Attempt--; }
@@ -846,6 +847,8 @@ Boot (
     }
     if (EFI_ERROR (Status)) {
       if (Attempt == 0) { goto Fail; }
+      DEBUG ((DEBUG_ERROR, "EBS FAIL(GetMap): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n",
+              (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
       CpuDeadLoop ();
     }
     Status = gBS->ExitBootServices (mImage, Key);
@@ -853,8 +856,14 @@ Boot (
       DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
       CpuDeadLoop ();
     }
-    if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+    if (Status != EFI_INVALID_PARAMETER) {
+      DEBUG ((DEBUG_ERROR, "EBS FAIL(ExitBootServices): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n",
+              (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
+      CpuDeadLoop ();
+    }
   }
+  DEBUG ((DEBUG_ERROR, "EBS FAIL(Exhausted): status=0x%lx attempt=%lu map=0x%lx cap=0x%lx\n",
+          (UINT64)Status, (UINT64)Attempt, (UINT64)MapSize, (UINT64)Capacity));
   CpuDeadLoop ();
   return EFI_ABORTED;
 Fail:
