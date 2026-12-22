@@ -174,6 +174,11 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
+    // DIAGNOSTIC-ONLY (audit): XNU sched_perfcontrol `csw` returns void and exposes
+    // no thread-migration / pset-override / CPU-affinity hook. Furthermore,
+    // `in.loadPermille` is not populated here (stays 0). The return value of
+    // selectCluster() is intentionally recorded in clusterPlacementStats for
+    // telemetry only; it does NOT steer thread placement or CPU frequency.
     if (oncore && (edgeThreePsetActive() || bgQosEcorePinActive())) {
         governor::ClusterPlacementInput in{};
         const governor::ThreadLoad *tl = threadLoad(oncore);
