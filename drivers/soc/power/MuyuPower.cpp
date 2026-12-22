@@ -9,10 +9,13 @@
 #include "PmicGlinkUcsi.h"
 #include "MuyuAdspBoot.h"
 #include "PowerStartup.h"
+#include "PmicDieTemp.h"
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
 #include <MuyuConfig.h>
+#include <Sm8750Spmi.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -28,7 +31,7 @@ struct Args {
   bool standalone;
   uint32_t hostLevel, usbLevel;
   uint32_t power, powerDelay, chargeLimit, chargeCapMa, powerCurrentSign;
-  bool powerEmergency, powerSelftest;
+  bool powerEmergency, powerSelftest, pmicDieProbe;
 };
 Args gArgs;
 IOLock *gStateLock = nullptr;
@@ -92,6 +95,136 @@ void readArgs()
   if (gArgs.powerCurrentSign > 2) gArgs.powerCurrentSign = kDefaultCurrentSign;
   gArgs.powerEmergency = bootArg("muyu-power-emergency", 0) != 0;
   gArgs.powerSelftest = bootArg("muyu-power-selftest", 0) != 0;
+  gArgs.pmicDieProbe = bootArg("muyu-power-pmic-die", 1) != 0;
+}
+
+inline uint32_t spmiRd32(uintptr_t addr)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+  return v;
+}
+inline void spmiWr32(uintptr_t addr, uint32_t v)
+{
+  __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(addr) : "memory");
+}
+
+// Strictly read-only one-shot probe of pmk8550@0/vadc@9000 (adc-sdam0=0x090, adc-sdam1=0x091)
+// shadow buffers for die temp channels 0x103 (pmxr2230_die_temp) and 0x703 (pm7550ba_die_temp).
+// Never writes any PMIC/SDAM register, never starts a conversion, never sets PmicTempValid.
+void probePmicDieTempsReadOnly()
+{
+  using namespace muyupower::pmicdie;
+  if (!gService) return;
+  auto mapWin = [](uint64_t pa, uint32_t bytes, IOMemoryMap **outMap) -> uintptr_t {
+    IODeviceMemory *m = IODeviceMemory::withRange(pa, bytes);
+    *outMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    if (m) m->release();
+    return *outMap ? uintptr_t((*outMap)->getVirtualAddress()) : 0u;
+  };
+  IOMemoryMap *coreMap = nullptr, *cnfgMap = nullptr, *obsvMap = nullptr;
+  const uintptr_t coreVa = mapWin(kSpmiCoreBase, kSpmiCoreBytes, &coreMap);
+  const uintptr_t cnfgVa = mapWin(kSpmiCnfgBase, kSpmiCnfgBytes, &cnfgMap);
+  const uintptr_t obsvVa = mapWin(kSpmiObsvBase, kSpmiObsvBytes, &obsvMap);
+  if (!coreVa || !cnfgVa || !obsvVa) {
+    OSSafeReleaseNULL(obsvMap);
+    OSSafeReleaseNULL(cnfgMap);
+    OSSafeReleaseNULL(coreMap);
+    gService->setProperty("PmicDieProbeStatus", "spmi-map-failed");
+    say("pmic-die: SPMI map failed (read-only probe skipped)");
+    return;
+  }
+
+  const uint32_t ver = spmiRd32(coreVa + 0u);
+  const uint32_t cnt = spmiRd32(coreVa + 4u) & 0x7ffu;
+  const bool v7 = ver >= 0x70000000u && ver < 0x80000000u && cnt > 0u && cnt <= kSpmiMaxApids;
+  if (!v7) {
+    OSSafeReleaseNULL(obsvMap);
+    OSSafeReleaseNULL(cnfgMap);
+    OSSafeReleaseNULL(coreMap);
+    gService->setProperty("PmicDieProbeStatus", "not-spmi-v7");
+    say("pmic-die: arbiter ver=%#x cnt=%u not v7 (read-only probe skipped)", ver, cnt);
+    return;
+  }
+
+  auto findApid = [coreVa, cnfgVa, cnt](uint16_t ppid) -> int {
+    int found = -1;
+    uint32_t owner = 0u;
+    for (uint32_t i = 0; i < cnt; ++i) {
+      const uint32_t entry = spmiRd32(coreVa + kSpmiApidMapOff + 4u * i);
+      if (!entry || ((entry >> 8) & 0xfffu) != ppid) continue;
+      const uint32_t ee = spmiRd32(cnfgVa + 4u * i) & 7u;
+      if (found < 0 || (ee == 0u && owner != 0u)) {
+        found = int(i);
+        owner = ee;
+      }
+    }
+    return found;
+  };
+
+  auto readSdam = [obsvVa](int apid, uint8_t buf[kSdamDataBytes], uint8_t *typeOut, uint8_t *subOut) -> bool {
+    if (apid < 0 || uint32_t(apid) >= kSpmiMaxApids) return false;
+    const uintptr_t ch = obsvVa + kSpmiObsvStride * uintptr_t(apid);
+    auto rd = [ch](uint32_t off) { return spmiRd32(ch + off); };
+    auto wr = [ch](uint32_t off, uint32_t val) { spmiWr32(ch + off, val); };
+    auto dly = [](unsigned us) { IODelay(us); };
+    uint8_t hdr[2] = {};
+    if (sm8750spmi::readOnce(rd, wr, dly, kRegType, hdr, 2u) != sm8750spmi::Result::ok) return false;
+    *typeOut = hdr[0];
+    *subOut = hdr[1];
+    if (!validSdamHeader(hdr[0], hdr[1])) return false;
+    for (uint32_t off = 0u; off < kSdamDataBytes; off += 8u) {
+      if (sm8750spmi::readOnce(rd, wr, dly, uint8_t(kSdamDataStart + off), buf + off, 8u) != sm8750spmi::Result::ok)
+        return false;
+    }
+    return true;
+  };
+
+  static constexpr uint16_t kSdams[2] = {kAdcSdam0Ppid, kAdcSdam1Ppid};
+  static constexpr uint16_t kChannels[2] = {kChPmxr2230DieTemp, kChPm7550baDieTemp};
+  bool rawPresent[2] = {false, false};
+  uint16_t rawVal[2] = {0u, 0u};
+  unsigned sdamsOk = 0u;
+
+  for (unsigned si = 0u; si < 2u; ++si) {
+    const int apid = findApid(kSdams[si]);
+    uint8_t type = 0u, sub = 0u;
+    uint8_t shadow[kSdamDataBytes] = {};
+    const bool ok = readSdam(apid, shadow, &type, &sub);
+    say("pmic-die: sdam%u ppid=%#05x apid=%d type=%#04x sub=%#04x ok=%u",
+        si, kSdams[si], apid, type, sub, ok ? 1u : 0u);
+    if (!ok) continue;
+    ++sdamsOk;
+    for (unsigned ci = 0u; ci < 2u; ++ci) {
+      if (rawPresent[ci]) continue;
+      uint16_t foundRaw = 0u;
+      if (findSdamChannelRaw(shadow, sizeof shadow, kChannels[ci], &foundRaw)) {
+        rawPresent[ci] = true;
+        rawVal[ci] = foundRaw;
+      }
+    }
+  }
+
+  OSSafeReleaseNULL(obsvMap);
+  OSSafeReleaseNULL(cnfgMap);
+  OSSafeReleaseNULL(coreMap);
+
+  gService->setProperty("PmicDieFormulaVerified", false);
+  gService->setProperty("PmicDieProbeStatus", sdamsOk ? "ok-readonly" : "sdam-unavailable");
+  for (unsigned ci = 0u; ci < 2u; ++ci) {
+    const DieTempSample s = decodeDieTempRaw(kChannels[ci], rawVal[ci], rawPresent[ci]);
+    const char *rawKey = ci == 0u ? "PmicDie0x103Raw" : "PmicDie0x703Raw";
+    if (s.rawPresent) gService->setProperty(rawKey, uint64_t(s.raw), 32);
+    if (s.convertedValid) {
+      const int32_t mag = s.tentativeDeciC < 0 ? -s.tentativeDeciC : s.tentativeDeciC;
+      say("pmic-die: ch=%#05x (%s) raw=%#06x (%u) tentative=%s%d.%dC verified=0 reason=%s",
+          s.channel, channelName(s.channel), s.raw, s.raw,
+          s.tentativeDeciC < 0 ? "-" : "", int(mag / 10), int(mag % 10), s.reason);
+    } else {
+      say("pmic-die: ch=%#05x (%s) raw=%#06x (%u) tentative=n/a verified=0 reason=%s",
+          s.channel, channelName(s.channel), s.raw, s.raw, s.reason);
+    }
+  }
 }
 
 void publishPowerStatus(const muyuadsp::MuyuAdspStatus &adspSt, const muyupower::MuyuBatterySnapshot &bs)
@@ -409,10 +542,15 @@ void powerThread(void *, wait_result_t)
   int32_t lastStage = 0;
   uint64_t selftestBaseMs = 0;
   uint32_t selftestStep = 0;
+  bool pmicDieProbed = false;
   IOService *lastHost = nullptr;
   while (!stopping()) {
     IOSleep(1000u);
     if (stopping()) break;
+    if (!pmicDieProbed && gArgs.pmicDieProbe) {
+      pmicDieProbed = true;
+      probePmicDieTempsReadOnly();
+    }
     muyuadsp::MuyuAdspStatus adspSt;
     muyu_adsp_snapshot(&adspSt);
     muyupower::MuyuBatterySnapshot bs;

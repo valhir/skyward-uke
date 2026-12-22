@@ -39,6 +39,7 @@ PY
 "$CXX" -std=c++20 -Wall -Wextra -Werror \
   -fsanitize=address,undefined -fno-omit-frame-pointer -g \
   -DMUYU_INPUT_BOARD=1 \
+  -DMUYU_INPUT_SOURCE="\"$INPUT_DIR/PianoInput.cpp\"" \
   -I"$TMP_DIR" \
   -I"$INPUT_DIR" \
   -I"$ROOT/drivers/common/include" \

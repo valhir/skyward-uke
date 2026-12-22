@@ -9,7 +9,9 @@
 //   piano-policy=1           decisions logged only (platform functions return kIOReturnUnsupported)
 //   piano-policy=2           acting: routes short-press Power to sleep / wake / backlight+touch blank toggle (default)
 //   piano-policy-powerkey=0  leave power key to macOS (default 1)
-//   piano-policy-blank=0     disable backlight+touch blanking fallback when system sleep is off (default 1)
+//   piano-policy-blank=0     disable backlight+touch+display blanking fallback when system sleep is off (default 1)
+//   sm8750-policy-lid=0|1    opt-in dual Hall lid sensor (lid_hall=GPIO 99, table_hall=GPIO 100; default 0)
+#include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -19,8 +21,11 @@
 #include <LogLine.h>
 #include <MuyuConfig.h>
 #include <Sm8750DisplayFollow.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
@@ -33,7 +38,9 @@
 using namespace sm8750policy;
 
 static_assert(kErrPerm == EPERM && kErrNoEnt == ENOENT, "Policy.h errno values");
-static_assert(kSleepNow == kIOPMSleepNow, "Policy.h IOPM sleep message value");
+static_assert(kSleepNow == kIOPMSleepNow && kClamshellClosed == kIOPMClamshellClosed &&
+              kClamshellOpened == kIOPMClamshellOpened && kDisableClamshell == kIOPMDisableClamshell &&
+              kEnableClamshell == kIOPMEnableClamshell, "Policy.h IOPM message values");
 
 extern "C" {
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
@@ -46,6 +53,7 @@ struct Args {
   uint32_t level;
   uint32_t powerKey;
   uint32_t blankOnNoSleep;
+  uint32_t lid;
   uint32_t sleep;
   uint32_t sleepWake;
 };
@@ -65,6 +73,7 @@ void readArgs()
   gArgs.level = rawLevel > 2u ? 2u : rawLevel;
   gArgs.powerKey = bootArg("sm8750-policy-powerkey", "piano-policy-powerkey", 1u) != 0u ? 1u : 0u;
   gArgs.blankOnNoSleep = bootArg("sm8750-policy-blank", "piano-policy-blank", 1u) != 0u ? 1u : 0u;
+  gArgs.lid = bootArg("sm8750-policy-lid", "piano-policy-lid", 0u) != 0u ? 1u : 0u;
   gArgs.sleep = bootArg("sm8750-sleep", "piano-sleep", 0u);
   gArgs.sleepWake = bootArg("sm8750-sleep-wake", "piano-sleep-wake", kWakePowerKey);
 }
@@ -78,7 +87,44 @@ void note(const char *fmt, ...)
   va_end(ap);
 }
 
-bool logged(uint32_t n) { return n <= 64u || (n % 16u) == 0u; }
+static inline uint32_t rd32(uintptr_t a)
+{
+  uint32_t v;
+  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
+  return v;
+}
+
+static IOService *copyPanelDisplay()
+{
+  OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
+  if (!match) return nullptr;
+  OSIterator *it = IOService::getMatchingServices(match);
+  match->release();
+  if (!it) return nullptr;
+  IOService *fallback = nullptr;
+  IOService *marked = nullptr;
+  while (OSObject *obj = it->getNextObject()) {
+    IOService *s = OSDynamicCast(IOService, obj);
+    if (!s) continue;
+    if (sm8750display::marked(s)) {
+      s->retain();
+      marked = s;
+      break;
+    }
+    if (!fallback) {
+      s->retain();
+      fallback = s;
+    }
+  }
+  it->release();
+  if (marked) {
+    OSSafeReleaseNULL(fallback);
+    return marked;
+  }
+  return fallback;
+}
+
+static bool logged(uint32_t n) { return n <= 64u || (n % 16u) == 0u; }
 
 IOService *copyByClass(const char *name)
 {
@@ -154,18 +200,28 @@ class Sm8750Policy : public IOService {
  private:
   static void onDisplayChange(void *ctx, int state);
   static void refreshCall(thread_call_param_t self, thread_call_param_t);
+  static void lidPollThread(void *self, wait_result_t);
   static bool powerPublished(void *target, void *ref, IOService *service, IONotifier *notifier);
   static IOReturn powerInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   static IOReturn rootInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
 
   Inputs gather() const;
   IOReturn callDriver(const char *serviceClass, const char *fn, uint32_t value, bool sync);
+  void applyDisplayPower(bool on);
+  void executeActions(const Actions &out);
   void refreshState();
 
   Config fConfig{};
   Engine fEngine{Config()};
   sm8750display::Follow fDisplay;
   thread_call_t fRefreshCall = nullptr;
+  IOLock *fLidLock = nullptr;
+  IOMemoryMap *fLidMap = nullptr;
+  IOMemoryMap *fTableMap = nullptr;
+  bool fLidRunning = false;
+  bool fLidStop = false;
+  uint32_t fLidState = uint32_t(Lid::unknown);
+  uint32_t fTableClosed = 0u;
   IONotifier *fPowerMatch = nullptr;
   IONotifier *fPowerInterest = nullptr;
   IONotifier *fRootInterest = nullptr;
@@ -180,6 +236,7 @@ class Sm8750Policy : public IOService {
   uint32_t fWakes = 0u;
   uint32_t fSleeps = 0u;
   uint32_t fDisplayChanges = 0u;
+  uint32_t fLidChanges = 0u;
 };
 
 OSDefineMetaClassAndStructors(Sm8750Policy, IOService)
@@ -191,13 +248,47 @@ IOService *Sm8750Policy::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
-void Sm8750Policy::onDisplayChange(void *ctx, int)
+void Sm8750Policy::onDisplayChange(void *ctx, int state)
 {
   auto *self = static_cast<Sm8750Policy *>(ctx);
   if (__atomic_load_n(&self->fStopped, __ATOMIC_ACQUIRE) != 0u) return;
-  __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
+  // Only clear blanked when the display actually turns ON; turning off keeps
+  // fBlanked latched so wakeDisplay restores backlight, touch, and display power.
+  if (state == sm8750display::kOn) __atomic_store_n(&self->fBlanked, 0u, __ATOMIC_RELEASE);
   __atomic_add_fetch(&self->fDisplayChanges, 1u, __ATOMIC_ACQ_REL);
   if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
+}
+
+void Sm8750Policy::lidPollThread(void *ctx, wait_result_t)
+{
+  auto *self = static_cast<Sm8750Policy *>(ctx);
+  const uintptr_t lidVa = self->fLidMap ? uintptr_t(self->fLidMap->getVirtualAddress()) : 0u;
+  const uintptr_t tblVa = self->fTableMap ? uintptr_t(self->fTableMap->getVirtualAddress()) : 0u;
+  for (;;) {
+    IOLockLock(self->fLidLock);
+    const bool stop = self->fLidStop;
+    IOLockUnlock(self->fLidLock);
+    if (stop) break;
+    if (lidVa) {
+      const Lid lid = decodeHallActiveLow(rd32(lidVa + kTlmmInOutOffset));
+      const uint32_t tbl = tblVa ? (decodeTableFoldedActiveLow(rd32(tblVa + kTlmmInOutOffset)) ? 1u : 0u) : 0u;
+      const uint32_t prevLid = __atomic_exchange_n(&self->fLidState, uint32_t(lid), __ATOMIC_ACQ_REL);
+      const uint32_t prevTbl = __atomic_exchange_n(&self->fTableClosed, tbl, __ATOMIC_ACQ_REL);
+      if (prevLid != uint32_t(lid) || prevTbl != tbl) {
+        __atomic_add_fetch(&self->fLidChanges, 1u, __ATOMIC_ACQ_REL);
+        if (self->fRefreshCall) thread_call_enter(self->fRefreshCall);
+      }
+    }
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(250, kMillisecondScale, &deadline);
+    IOLockLock(self->fLidLock);
+    if (!self->fLidStop) IOLockSleepDeadline(self->fLidLock, &self->fLidStop, deadline, THREAD_UNINT);
+    IOLockUnlock(self->fLidLock);
+  }
+  IOLockLock(self->fLidLock);
+  self->fLidRunning = false;
+  IOLockWakeup(self->fLidLock, &self->fLidRunning, false);
+  IOLockUnlock(self->fLidLock);
 }
 
 void Sm8750Policy::refreshCall(thread_call_param_t self, thread_call_param_t)
@@ -253,6 +344,8 @@ IOReturn Sm8750Policy::rootInterest(void *target, void *, UInt32 type, IOService
 Inputs Sm8750Policy::gather() const
 {
   Inputs in;
+  in.lid = static_cast<Lid>(__atomic_load_n(&fLidState, __ATOMIC_ACQUIRE));
+  in.tableClosed = __atomic_load_n(&fTableClosed, __ATOMIC_ACQUIRE) != 0u;
   const int disp = fDisplay.state();
   in.screen = disp < 0 ? Screen::unknown : disp ? Screen::on : Screen::off;
   IOLockLock(gStatusLock);
@@ -278,21 +371,72 @@ IOReturn Sm8750Policy::callDriver(const char *serviceClass, const char *fn, uint
   return r;
 }
 
+void Sm8750Policy::applyDisplayPower(bool on)
+{
+  // Put PianoDpu panel slice to sleep / wake when piano-dpu-panel=1 (tolerated if unsupported).
+  (void)callDriver("PianoDpu", "PianoDpuPanel", on ? 1u : 0u, false);
+  // Turn NativeGopDisplay off/on directly so blankOnNoSleep stops display scanout/vsync
+  // instead of leaving NativeGopDisplay powered with only backlight/touch blanked.
+  IOService *panel = copyPanelDisplay();
+  if (!panel) return;
+  const IOReturn blankRc = panel->callPlatformFunction("piano-display-blank", false,
+                                                       reinterpret_cast<void *>(uintptr_t(on ? 0u : 1u)),
+                                                       nullptr, nullptr, nullptr);
+  if (blankRc == kIOReturnUnsupported) {
+    (void)panel->setPowerState(on ? 1ul : 0ul, this);
+  }
+  panel->release();
+}
+
+void Sm8750Policy::executeActions(const Actions &out)
+{
+  for (unsigned i = 0u; i < out.n; ++i) {
+    const Action &x = out.a[i];
+    if (x.kind == Kind::backlightBlank) {
+      (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
+      __atomic_store_n(&fBlanked, x.value ? 1u : 0u, __ATOMIC_RELEASE);
+    } else if (x.kind == Kind::touchBlank) {
+      (void)callDriver("MuyuTouchHID", "MuyuTouchBlank", x.value, false);
+    } else if (x.kind == Kind::displayPower) {
+      applyDisplayPower(x.value != 0u);
+    } else if (x.kind == Kind::userActive) {
+      if (IOPMrootDomain *root = getPMRootDomain()) root->requestUserActive(this, x.why);
+    } else if (x.kind == Kind::root) {
+      if (IOPMrootDomain *root = getPMRootDomain()) root->receivePowerNotification(x.value);
+    }
+  }
+}
+
 void Sm8750Policy::refreshState()
 {
-  const Inputs in = gather();
+  Inputs in = gather();
+  if (fConfig.lid && fConfig.act && in.lid != Lid::unknown) {
+    Actions lidOut;
+    const char *why = "";
+    IOLockLock(gStatusLock);
+    (void)fEngine.stepLid(in, lidOut, &why);
+    IOLockUnlock(gStatusLock);
+    if (lidOut.n > 0u) {
+      executeActions(lidOut);
+      in.blanked = __atomic_load_n(&fBlanked, __ATOMIC_ACQUIRE) != 0u;
+      note("lid (%u/table=%u): %s (%u actions)", unsigned(in.lid), unsigned(in.tableClosed), why, lidOut.n);
+    }
+  }
   setProperty("sm8750-policy-blanked", in.blanked ? 1u : 0u, 32);
   setProperty("piano-policy-blanked", in.blanked ? 1u : 0u, 32);
+  setProperty("sm8750-policy-lid", fConfig.lid ? 1u : 0u, 32);
   (void)callDriver("MuyuThermal", "muyu-thermal-blank", in.blanked ? 1u : 0u, false);
   const uint32_t keys = __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE);
   setProperty("sm8750-policy-keys", keys, 32);
   setProperty("piano-policy-keys", keys, 32);
   IOLockLock(gStatusLock);
   snprintf(gStatus, sizeof(gStatus),
-           "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; "
+           "level %u (%s); display %s; %s; sleep %s (wake mask %#x); blanked %u; lid %u (state %u, tbl %u, chg %u); "
            "keys %u (blanks %u, wakes %u, sleeps %u); dispChanges %u\n",
            gArgs.level, fConfig.act ? "acting" : "decisions only", screenName(in.screen), powerName(in.power),
            in.sleepOn ? "on" : "off", in.wakeMask, in.blanked ? 1u : 0u,
+           fConfig.lid ? 1u : 0u, unsigned(in.lid), unsigned(in.tableClosed),
+           __atomic_load_n(&fLidChanges, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fKeys, __ATOMIC_ACQUIRE), __atomic_load_n(&fBlanks, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fWakes, __ATOMIC_ACQUIRE), __atomic_load_n(&fSleeps, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fDisplayChanges, __ATOMIC_ACQUIRE));
@@ -312,7 +456,35 @@ bool Sm8750Policy::start(IOService *provider)
   fConfig.act = gArgs.level >= 2u;
   fConfig.powerKey = gArgs.powerKey != 0u;
   fConfig.blankOnNoSleep = gArgs.blankOnNoSleep != 0u;
+  fConfig.lid = gArgs.lid != 0u;
   fEngine = Engine(fConfig);
+
+  if (fConfig.lid && fConfig.act) {
+    auto mapPin = [](uint32_t gpio) -> IOMemoryMap * {
+      const uint64_t pa = kTlmmBase + uint64_t(gpio) * kTlmmPinStride;
+      IODeviceMemory *m = IODeviceMemory::withRange(pa, kTlmmPinStride);
+      IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+      OSSafeReleaseNULL(m);
+      return map;
+    };
+    fLidLock = IOLockAlloc();
+    fLidMap = mapPin(kLidHallGpio);
+    fTableMap = mapPin(kTableHallGpio);
+    if (fLidLock && fLidMap) {
+      fLidRunning = true;
+      thread_t t = nullptr;
+      if (kernel_thread_start(&Sm8750Policy::lidPollThread, this, &t) == KERN_SUCCESS) {
+        thread_deallocate(t);
+        note("dual Hall lid enabled (opt-in): lid_hall=GPIO %u, table_hall=GPIO %u (%s)",
+             kLidHallGpio, kTableHallGpio, fTableMap ? "mapped" : "unmapped");
+      } else {
+        fLidRunning = false;
+        note("FAILED: lid poll thread start failed");
+      }
+    } else {
+      note("lid enabled but TLMM map/lock failed (lidMap=%p tblMap=%p)", fLidMap, fTableMap);
+    }
+  }
 
   char sleep[640] = {};
   size_t len = sizeof(sleep) - 1u;
@@ -348,9 +520,9 @@ bool Sm8750Policy::start(IOService *provider)
   registerService();
   sm8750_policy_stage = 2;
 
-  note("start: sm8750-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, sleep=%s (src=%u, err=%d, wake=%#x)",
+  note("start: sm8750-policy=%u (%s), powerKey=%u, blankOnNoSleep=%u, lid=%u, sleep=%s (src=%u, err=%d, wake=%#x)",
        gArgs.level, fConfig.act ? "acting" : "decisions only", unsigned(fConfig.powerKey),
-       unsigned(fConfig.blankOnNoSleep), fSleepOn ? "on" : "off", unsigned(src), err, fWakeMask);
+       unsigned(fConfig.blankOnNoSleep), unsigned(fConfig.lid), fSleepOn ? "on" : "off", unsigned(src), err, fWakeMask);
   return true;
 }
 
@@ -385,8 +557,9 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
       __atomic_store_n(&fBlanked, 1u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fBlanks, 1u, __ATOMIC_ACQ_REL);
       const IOReturn tch = callDriver("MuyuTouchHID", "MuyuTouchBlank", 1u, false);
+      applyDisplayPower(false);
       if (logged(n)) {
-        note("power key (%u ms): blankDisplay (backlight=0, touch=%#x)", held, tch);
+        note("power key (%u ms): blankDisplay (backlight=0, touch=%#x, display=off)", held, tch);
       }
       refreshState();
       return kIOReturnSuccess;
@@ -395,14 +568,7 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
     if (k == Key::unblankDisplay || k == Key::wakeDisplay) {
       __atomic_store_n(&fBlanked, 0u, __ATOMIC_RELEASE);
       __atomic_add_fetch(&fWakes, 1u, __ATOMIC_ACQ_REL);
-      for (unsigned i = 0u; i < out.n; ++i) {
-        const sm8750policy::Action &x = out.a[i];
-        if (x.kind == Kind::backlightBlank) (void)callDriver("ErhaiBacklight", "ErhaiBacklightBlank", x.value, false);
-        else if (x.kind == Kind::touchBlank) (void)callDriver("MuyuTouchHID", "MuyuTouchBlank", x.value, false);
-        else if (x.kind == Kind::userActive) {
-          if (IOPMrootDomain *root = getPMRootDomain()) root->requestUserActive(this, x.why);
-        }
-      }
+      executeActions(out);
       if (logged(n)) {
         note("power key (%u ms): %s (%s)", held, keyName(k), why);
       }
@@ -426,6 +592,15 @@ IOReturn Sm8750Policy::callPlatformFunction(const OSSymbol *functionName, bool w
 void Sm8750Policy::stop(IOService *provider)
 {
   __atomic_store_n(&fStopped, 1u, __ATOMIC_RELEASE);
+  if (fLidLock) {
+    IOLockLock(fLidLock);
+    fLidStop = true;
+    IOLockWakeup(fLidLock, &fLidStop, false);
+    while (fLidRunning) IOLockSleep(fLidLock, &fLidRunning, THREAD_UNINT);
+    IOLockUnlock(fLidLock);
+  }
+  OSSafeReleaseNULL(fTableMap);
+  OSSafeReleaseNULL(fLidMap);
   fDisplay.stop();
   if (fSysctlRegistered) {
     sysctl_unregister_oid(&gOidStatusAlias);
@@ -456,6 +631,10 @@ void Sm8750Policy::stop(IOService *provider)
 
 void Sm8750Policy::free()
 {
+  if (fLidLock) {
+    IOLockFree(fLidLock);
+    fLidLock = nullptr;
+  }
   if (fRefreshCall) {
     thread_call_free(fRefreshCall);
     fRefreshCall = nullptr;

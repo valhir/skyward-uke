@@ -549,6 +549,77 @@ int main() {
         CHECK(pub.update(0u));   // cooldown 3 -> 0 transition
     }
 
+    // 16. Lock 5: sleep-set RPMh vote release (MC0/SH1/SH0/cx.lvl/mx.lvl = 0 in SLEEP set=2)
+    {
+        CHECK(kRpmhStateActive == 0u && kRpmhStateWake == 1u && kRpmhStateSleep == 2u);
+        RpmhSleepVote votes[5] = {};
+        CHECK(buildBusSleepReleaseVotes(false, 0x30004u, 0x30008u, votes) == 3u);
+        CHECK(votes[0].addr == 0x50000u && votes[0].data == 0u && votes[0].wait == 1u);
+        CHECK(votes[1].addr == 0x50008u && votes[1].data == 0u && votes[1].wait == 0u);
+        CHECK(votes[2].addr == 0x50004u && votes[2].data == 0u && votes[2].wait == 1u);
+
+        CHECK(buildBusSleepReleaseVotes(true, 0x30004u, 0x30008u, votes) == 5u);
+        CHECK(votes[3].addr == 0x30004u && votes[3].data == 0u && votes[3].wait == 1u);
+        CHECK(votes[4].addr == 0x30008u && votes[4].data == 0u && votes[4].wait == 1u);
+        CHECK(buildBusSleepReleaseVotes(true, 0u, 0x30008u, votes) == 3u);
+        CHECK(buildBusSleepReleaseVotes(false, 0u, 0u, nullptr) == 0u);
+    }
+
+    // 17. Thermal-charge coordination hysteresis (68/40 C enter -> 1500 mA, 63/37 C exit -> 0 mA)
+    {
+        ThermalChargeState tc{};
+        uint32_t cap = 999u;
+
+        // Disabled or unplugged -> stays uncapped.
+        CHECK(!tc.evaluate(false, true, true, 750, 450, cap) && cap == 0u);
+        CHECK(!tc.evaluate(true, true, false, 750, 450, cap) && cap == 0u);
+        CHECK(!tc.evaluate(true, false, true, 750, 450, cap) && cap == 0u);
+
+        // Below both thresholds -> no change.
+        CHECK(!tc.evaluate(true, true, true, 679, 399, cap) && cap == 0u);
+
+        // SoC >= 68.0 C enters throttle.
+        CHECK(tc.evaluate(true, true, true, 680, 350, cap) && cap == 1500u);
+        tc.commit(cap);
+        CHECK(tc.throttled);
+
+        // Inside hysteresis band (SoC 65.0 C, bat 35.0 C) -> stays throttled.
+        CHECK(!tc.evaluate(true, true, true, 650, 350, cap) && cap == 1500u);
+        CHECK(!tc.evaluate(true, true, true, 631, 370, cap) && cap == 1500u);
+
+        // Both sensors missing while throttled -> stay latched safe.
+        CHECK(!tc.evaluate(true, true, true, -2049, -2049, cap) && cap == 1500u);
+
+        // Both cool (SoC <= 63.0 C && battery <= 37.0 C) -> restore uncapped.
+        CHECK(tc.evaluate(true, true, true, 630, 370, cap) && cap == 0u);
+        tc.commit(cap);
+        CHECK(!tc.throttled);
+
+        // Battery >= 40.0 C alone enters throttle.
+        CHECK(tc.evaluate(true, true, true, 450, 400, cap) && cap == 1500u);
+        tc.commit(cap);
+        // Battery 37.1 C keeps throttle latched even though SoC is cool.
+        CHECK(!tc.evaluate(true, true, true, 450, 371, cap) && cap == 1500u);
+        // Battery drops to 37.0 C with SoC <= 63.0 C -> restores uncapped.
+        CHECK(tc.evaluate(true, true, true, 600, 370, cap) && cap == 0u);
+        tc.commit(cap);
+        CHECK(!tc.throttled);
+
+        // Unplug while throttled restores uncapped immediately.
+        CHECK(tc.evaluate(true, true, true, 700, 350, cap) && cap == 1500u);
+        tc.commit(cap);
+        CHECK(tc.evaluate(true, true, false, 700, 450, cap) && cap == 0u);
+        tc.commit(cap);
+        CHECK(!tc.throttled);
+
+        // Disabling while throttled restores uncapped immediately.
+        CHECK(tc.evaluate(true, true, true, 700, 350, cap) && cap == 1500u);
+        tc.commit(cap);
+        CHECK(tc.evaluate(false, true, true, 700, 350, cap) && cap == 0u);
+        tc.commit(cap);
+        CHECK(!tc.throttled);
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_thermal_host: %d failure(s)\n", gFails);
         return 1;

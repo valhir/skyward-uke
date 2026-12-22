@@ -14,7 +14,10 @@
 #include "PowerKey.h"
 #include <atomic>
 #include <cstdio>
+#include <fstream>
 #include <map>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -332,6 +335,8 @@ static PressRun runPress(uint32_t idleMs, uint64_t start, uint64_t length, uint8
 
 static void testDarkPolling()
 {
+  CHECK(kDefaultDarkPollMs == 200u);
+  CHECK(darkPeriod(kIdlePollMs, true, kDefaultDarkPollMs) == 200u);
   CHECK(darkPeriod(kIdlePollMs, false, 100u) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 0u) == kIdlePollMs);
   CHECK(darkPeriod(kPollMs, true, 100u) == kPollMs && darkPeriod(kIdlePollMs, true, 100u) == 100u);
   CHECK(darkPeriod(kIdlePollMs, true, 20u) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 5000u) == kIdlePollMaxMs);
@@ -618,6 +623,30 @@ static void testDescriptor()
         deviceInfo(Kind::buttons).descriptorBytes == sizeof(kButtonsDescriptor));
 }
 
+static void testStartFailureAndBufferReuseContract()
+{
+#ifdef MUYU_INPUT_SOURCE
+  std::ifstream in(MUYU_INPUT_SOURCE);
+  CHECK(in.good());
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string src = ss.str();
+  CHECK(src.find("bootArg(\"piano-input-dark\", kDefaultDarkPollMs)") != std::string::npos);
+  CHECK(src.find("fReportBuf = IOBufferMemoryDescriptor::withCapacity(kButtonsReportBytes, kIODirectionNone)") != std::string::npos);
+  CHECK(src.find("fButtons->handleReport(fReportBuf)") != std::string::npos);
+  const auto sendPos = src.find("void PianoInput::send(");
+  CHECK(sendPos != std::string::npos);
+  const auto sendBody = src.substr(sendPos, src.find("\nvoid PianoInput::describe(", sendPos) - sendPos);
+  CHECK(sendBody.find("withBytes(") == std::string::npos);
+  // Both start() failure paths must stop provider and return false (no zombie service).
+  const auto startPos = src.find("bool PianoInput::start(");
+  CHECK(startPos != std::string::npos);
+  const auto startBody = src.substr(startPos, src.find("\nbool PianoInput::probeKeys(", startPos) - startPos);
+  CHECK(startBody.find("IOService::stop(provider);\n    return false;") != std::string::npos);
+  CHECK(startBody.find("stage(-5, \"poll thread: kernel_thread_start\");\n    setProperty(\"piano-input-stage\", uint64_t(uint32_t(piano_input_stage)), 32);\n    IOService::stop(provider);\n    return false;") != std::string::npos);
+#endif
+}
+
 int main()
 {
   testBoardConstants();
@@ -629,6 +658,7 @@ int main()
   testAdaptivePolling();
   testPowerKey();
   testDescriptor();
+  testStartFailureAndBufferReuseContract();
   if (failures) {
     std::printf("buttons_host: %d failure(s)\n", failures);
     return 1;

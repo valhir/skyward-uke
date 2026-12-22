@@ -10,7 +10,7 @@
 //   piano-input=2        the same, and log every debounced key edge and HID report
 //   piano-input-mask=N   bitmask of keys reported to macOS (bit 0 power, bit 1 vol+, bit 2 vol-; default 7)
 //   piano-input-idle=MS  poll period in ms while idle (default 100; 0/<=10: 10 ms always; capped at 200)
-//   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 0, <= 200)
+//   piano-input-dark=MS  poll period in ms while display is off (NativeGopDisplay piano-display-power; default 200, <= 200)
 //   piano-wake-log=S     periodic wakeup summary period in seconds (default 60, 0 disables)
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -70,7 +70,7 @@ void readArgs()
   gArgs.level = bootArg("piano-input", 1u);
   gArgs.mask = bootArg("piano-input-mask", kKeysAll) & kKeysAll;
   gArgs.idle = PollPlan::clampIdle(bootArg("piano-input-idle", kIdlePollMs));
-  gArgs.dark = clampDark(bootArg("piano-input-dark", 0u));
+  gArgs.dark = clampDark(bootArg("piano-input-dark", kDefaultDarkPollMs));
 }
 
 inline uint32_t rd32(uintptr_t a)
@@ -202,6 +202,7 @@ class PianoInput : public IOService {
   OSDeclareDefaultStructors(PianoInput)
 
   PianoHIDDevice *fButtons = nullptr;
+  IOBufferMemoryDescriptor *fReportBuf = nullptr;
   IONotifier *fPublished = nullptr;
   int fPonApid = -1, fGpioApid = -1;
   Debounce fFilter;
@@ -262,8 +263,10 @@ bool PianoInput::start(IOService *provider)
   setProperty("piano-input", gArgs.level, 32);
   if (!probeKeys() || !publishButtons()) {
     unmapKeys();
+    OSSafeReleaseNULL(fReportBuf);
     setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
-    return true;
+    IOService::stop(provider);
+    return false;
   }
   if (gArgs.dark > gArgs.idle && gDisplay.start(nullptr, nullptr))
     note("piano-input-dark=%u: every %u ms while idle with the display off (NativeGopDisplay's messages)", gArgs.dark, gArgs.dark);
@@ -282,10 +285,19 @@ bool PianoInput::start(IOService *provider)
       fPublished->remove();
       fPublished = nullptr;
     }
-    fButtons->terminate();
-    OSSafeReleaseNULL(fButtons);
+    if (fButtons) {
+      fButtons->terminate();
+      OSSafeReleaseNULL(fButtons);
+    }
+    OSSafeReleaseNULL(fReportBuf);
+    if (fLock) {
+      IOLockFree(fLock);
+      fLock = nullptr;
+    }
     stage(-5, "poll thread: kernel_thread_start");
-    return true;
+    setProperty("piano-input-stage", uint64_t(uint32_t(piano_input_stage)), 32);
+    IOService::stop(provider);
+    return false;
   }
   thread_deallocate(thread);
   registerService();
@@ -423,6 +435,13 @@ bool PianoInput::publishButtons()
     hid->detach(this);
     OSSafeReleaseNULL(hid);
     stage(-4, "HID device: IOHIDDevice::start");
+    return false;
+  }
+  fReportBuf = IOBufferMemoryDescriptor::withCapacity(kButtonsReportBytes, kIODirectionNone);
+  if (!fReportBuf) {
+    hid->terminate();
+    OSSafeReleaseNULL(hid);
+    stage(-4, "HID device: report buffer");
     return false;
   }
   fButtons = hid;
@@ -645,9 +664,17 @@ IOReturn PianoInput::setPowerState(unsigned long state, IOService *)
 
 void PianoInput::send(uint8_t keys)
 {
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(&keys, kButtonsReportBytes, kIODirectionNone);
-  const IOReturn rc = report ? fButtons->handleReport(report) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(report);
+  if (!fReportBuf) {
+    fReportBuf = IOBufferMemoryDescriptor::withCapacity(kButtonsReportBytes, kIODirectionNone);
+  }
+  IOReturn rc = kIOReturnNoMemory;
+  if (fReportBuf) {
+    void *bytes = fReportBuf->getBytesNoCopy();
+    if (bytes) {
+      memcpy(bytes, &keys, kButtonsReportBytes);
+      rc = fButtons->handleReport(fReportBuf);
+    }
+  }
   ++fReports;
   if (rc == kIOReturnSuccess) fSent = keys;
   if (rc != kIOReturnSuccess && ++fSendErrors > 5u && fSendErrors % 1000u) return;
@@ -712,6 +739,7 @@ void PianoInput::stop(IOService *provider)
   }
   fPerf.finish();
   OSSafeReleaseNULL(fPolicy);
+  OSSafeReleaseNULL(fReportBuf);
   OSSafeReleaseNULL(fButtons);
   IOService::stop(provider);
 }

@@ -571,4 +571,85 @@ struct BusDcvsState {
     }
 };
 
+// Portable sleep-set vote builder for RPMh DRV-2 bus/rail release (Lock 5).
+// Matches kernel PIANO_RPMH_STATE_* (0=ACTIVE, 1=WAKE, 2=SLEEP).
+static constexpr uint32_t kRpmhStateActive = 0u;
+static constexpr uint32_t kRpmhStateWake = 1u;
+static constexpr uint32_t kRpmhStateSleep = 2u;
+
+static constexpr uint32_t kBcmMc0Addr = 0x50000u;
+static constexpr uint32_t kBcmSh0Addr = 0x50004u;
+static constexpr uint32_t kBcmSh1Addr = 0x50008u;
+
+struct RpmhSleepVote {
+    uint32_t addr;
+    uint32_t data;
+    uint32_t wait;
+};
+
+static inline uint32_t buildBusSleepReleaseVotes(bool withRails, uint32_t cxAddr, uint32_t mxAddr,
+                                                 RpmhSleepVote out[5]) {
+    if (!out) return 0u;
+    out[0] = RpmhSleepVote{kBcmMc0Addr, 0u, 1u};
+    out[1] = RpmhSleepVote{kBcmSh1Addr, 0u, 0u};
+    out[2] = RpmhSleepVote{kBcmSh0Addr, 0u, 1u};
+    if (withRails && cxAddr != 0u && mxAddr != 0u) {
+        out[3] = RpmhSleepVote{cxAddr, 0u, 1u};
+        out[4] = RpmhSleepVote{mxAddr, 0u, 1u};
+        return 5u;
+    }
+    return 3u;
+}
+
+// Thermal-charge coordination hysteresis state machine (muyu-thermal-charge=1 default ON).
+// Throttles charging to 1500 mA when plugged in and (SoC >= 68.0 C || battery >= 40.0 C).
+// Restores uncapped (0 mA) only when unplugged or when (SoC <= 63.0 C && battery <= 37.0 C).
+struct ThermalChargeState {
+    static constexpr int32_t kEnterSocDeci = 680;      // 68.0 C
+    static constexpr int32_t kEnterBatteryDeci = 400;  // 40.0 C
+    static constexpr int32_t kExitSocDeci = 630;       // 63.0 C
+    static constexpr int32_t kExitBatteryDeci = 370;   // 37.0 C
+    static constexpr uint32_t kThrottledCapMa = 1500u;
+    static constexpr uint32_t kUncappedMa = 0u;
+
+    bool throttled = false;
+
+    bool evaluate(bool enabled, bool powerValid, bool ac, int32_t socMaxDeci, int32_t batteryDeci,
+                  uint32_t &desiredCapMa) const {
+        if (!enabled || !powerValid || !ac) {
+            desiredCapMa = kUncappedMa;
+            return throttled;
+        }
+        const bool socValid = socMaxDeci > -2000;
+        const bool batValid = batteryDeci > -2000;
+        if (!throttled) {
+            const bool hot = (socValid && socMaxDeci >= kEnterSocDeci) ||
+                             (batValid && batteryDeci >= kEnterBatteryDeci);
+            if (hot) {
+                desiredCapMa = kThrottledCapMa;
+                return true;
+            }
+            desiredCapMa = kUncappedMa;
+            return false;
+        }
+        // Keep throttle latched if both sensors disappear while hot.
+        if (!socValid && !batValid) {
+            desiredCapMa = kThrottledCapMa;
+            return false;
+        }
+        const bool socCool = !socValid || socMaxDeci <= kExitSocDeci;
+        const bool batCool = !batValid || batteryDeci <= kExitBatteryDeci;
+        if (socCool && batCool) {
+            desiredCapMa = kUncappedMa;
+            return true;
+        }
+        desiredCapMa = kThrottledCapMa;
+        return false;
+    }
+
+    void commit(uint32_t appliedCapMa) {
+        throttled = (appliedCapMa == kThrottledCapMa);
+    }
+};
+
 } // namespace muyu_thermal

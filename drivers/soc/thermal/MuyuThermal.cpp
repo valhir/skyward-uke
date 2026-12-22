@@ -3,6 +3,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
+#include <Sm8750PowerContract.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
@@ -50,6 +52,7 @@ struct MuyuRpmhCmd {
 };
 int piano_rpmh_write_batch(uint32_t state, const struct MuyuRpmhCmd *cmds, uint32_t count);
 int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]) __attribute__((weak));
+void muyu_adsp_set_charge_cap_ma(uint32_t ma) __attribute__((weak));
 }
 
 
@@ -57,6 +60,7 @@ class MuyuThermal : public IOService {
     OSDeclareDefaultStructors(MuyuThermal)
 public:
     bool start(IOService *provider) override;
+    IOReturn setPowerState(unsigned long state, IOService *device) override;
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
 };
 
@@ -487,6 +491,9 @@ static void formatDeciC(int32_t deci, char *buf, size_t n)
 
 static IOLock *gCpuWakeLock = nullptr;
 static uint32_t gCpuWakeEvt = 0;
+static uint32_t gSystemSleeping = 0;
+static uint32_t gThreadParked = 0;
+static uint32_t gThermalSleepCount = 0;
 
 static void wakeCpuGovernor()
 {
@@ -1009,6 +1016,7 @@ static void governorThread(void *context, wait_result_t)
         frameHoldMs = 2000u;
     const bool thermalEnabled = bootArg("muyu-thermal-off", 0) == 0;
     const bool busDcvsEnabled = bootArg("muyu-bus-dcvs", 0) >= 1u;
+    const bool thermalChargeEnabled = MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u;
 
     IOLock *wakeLock = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
 
@@ -1078,7 +1086,7 @@ static void governorThread(void *context, wait_result_t)
             cmds[4] = {gDynamicRails.mxAddr, gDynamicRails.mxHlvl[tierIdx], 1u};
             cmdCount = 5u;
         }
-        const int kr = piano_rpmh_write_batch(0u, cmds, cmdCount);
+        const int kr = piano_rpmh_write_batch(muyu_thermal::kRpmhStateActive, cmds, cmdCount);
         service->setProperty("BusVoteResult", static_cast<uint32_t>(kr), 32);
         if (!kr)
             service->setProperty("BusTier", p.tag);
@@ -1098,6 +1106,47 @@ static void governorThread(void *context, wait_result_t)
                       p.tag, p.mc0Data, p.sh0Data, kr, busTransitions);
             }
         }
+    };
+
+    auto applyBusSleepRelease = [service]() {
+        muyu_thermal::RpmhSleepVote votes[5] = {};
+        const uint32_t voteCount = muyu_thermal::buildBusSleepReleaseVotes(
+            gDynamicRails.valid, gDynamicRails.cxAddr, gDynamicRails.mxAddr, votes);
+        MuyuRpmhCmd cmds[5] = {};
+        for (uint32_t i = 0; i < voteCount; ++i) {
+            cmds[i] = {votes[i].addr, votes[i].data, votes[i].wait};
+        }
+        const int kr = piano_rpmh_write_batch(muyu_thermal::kRpmhStateSleep, cmds, voteCount);
+        service->setProperty("BusSleepVoteResult", static_cast<uint32_t>(kr), 32);
+        IOLog("MuyuBusDcvs: sleep-set release count=%u rails=%u mc0=0 sh1=0 sh0=0 cx=0 mx=0 kr=%d\n",
+              voteCount, voteCount > 3u ? 1u : 0u, kr);
+    };
+
+    auto applyThermalChargeCap = [service](uint32_t capMa) -> bool {
+        if (&muyu_adsp_set_charge_cap_ma != nullptr) {
+            muyu_adsp_set_charge_cap_ma(capMa);
+            service->setProperty("ThermalChargeCapMa", capMa, 32);
+            service->setProperty("ThermalChargeThrottled", capMa != 0u);
+            return true;
+        }
+        IOService *pwr = copyService("MuyuPower");
+        if (!pwr) return false;
+        OSDictionary *dict = OSDictionary::withCapacity(1);
+        OSNumber *num = OSNumber::withNumber(capMa, 32);
+        IOReturn rc = kIOReturnNoMemory;
+        if (dict && num) {
+            dict->setObject("muyu-charge-ma", num);
+            rc = pwr->setProperties(dict);
+        }
+        OSSafeReleaseNULL(num);
+        OSSafeReleaseNULL(dict);
+        pwr->release();
+        if (rc == kIOReturnSuccess) {
+            service->setProperty("ThermalChargeCapMa", capMa, 32);
+            service->setProperty("ThermalChargeThrottled", capMa != 0u);
+            return true;
+        }
+        return false;
     };
 
     uint32_t prevTouch = __atomic_load_n(&gTouchEvents, __ATOMIC_ACQUIRE);
@@ -1129,6 +1178,10 @@ static void governorThread(void *context, wait_result_t)
     Protection protection{};
     ThermalStatePublisher thermalStatePub{};
     thermalStatePub.update(0u); // initial property published in MuyuThermal::start()
+    ThermalChargeState thermalCharge{};
+    service->setProperty("ThermalChargeEnabled", thermalChargeEnabled);
+    service->setProperty("ThermalChargeThrottled", false);
+    service->setProperty("ThermalChargeCapMa", uint64_t(0), 32);
     bool emergencyVoted = false;
     bool halted = false, low = false, dark = false;
     uint64_t nextSample = 0, nextPower = 0, nextPublish = 0, nextLoad = 0;
@@ -1148,6 +1201,31 @@ static void governorThread(void *context, wait_result_t)
     gDisplay.start([](void *, int) { signalChange(); }, nullptr);
 
     for (;;) {
+        if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+            const uint32_t sleepNum = __atomic_add_fetch(&gThermalSleepCount, 1u, __ATOMIC_ACQ_REL);
+            if (busDcvsEnabled && (busDcvsArmed || did6s)) {
+                applyBusSleepRelease();
+            }
+            IOLockLock(wakeLock);
+            if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+                __atomic_store_n(&gThreadParked, 1u, __ATOMIC_RELEASE);
+                IOLockWakeup(wakeLock, &gThreadParked, true);
+                while (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+                    IOLockSleep(wakeLock, &gSystemSleeping, THREAD_UNINT);
+                }
+                __atomic_store_n(&gThreadParked, 0u, __ATOMIC_RELEASE);
+            }
+            IOLockUnlock(wakeLock);
+            havePrevIdle = false;
+            nextSample = nextPower = nextPublish = nextLoad = 0;
+            lastLoopMs = prevFramePoll = uptimeMs();
+            if (busDcvsEnabled && (busDcvsArmed || did6s)) {
+                applyBusTier(busDcvs.tier, true);
+                busDcvsArmed = true;
+            }
+            IOLog("MuyuThermal: resumed from sleep #%u (poll restored, busTier=%s)\n",
+                  sleepNum, busParamsForTier(busDcvs.tier).tag);
+        }
         const unsigned runningCpu = unsigned(cpu_number());
         const uint64_t began = thread_get_runtime_self();
         const uint32_t generation = __atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE);
@@ -1238,6 +1316,16 @@ static void governorThread(void *context, wait_result_t)
         if (nowMs >= nextPower && !protection.missingHot) {
             status.power = readPower(performance);
             low = profile(status.power, false, low) == Profile::Low;
+            uint32_t desiredCapMa = 0u;
+            if (thermalCharge.evaluate(thermalChargeEnabled, status.power.valid, status.power.ac,
+                                       status.sample.socMaxDeci, status.power.battery, desiredCapMa)) {
+                if (applyThermalChargeCap(desiredCapMa)) {
+                    thermalCharge.commit(desiredCapMa);
+                    IOLog("MuyuThermal: thermal-charge %s cap=%umA (ac=%u soc=%d bat=%d deciC)\n",
+                          thermalCharge.throttled ? "throttle" : "restore",
+                          desiredCapMa, unsigned(status.power.ac), status.sample.socMaxDeci, status.power.battery);
+                }
+            }
             nextPower = nowMs + (dark ? 5000 : 1000);
         }
         const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
@@ -1709,7 +1797,38 @@ bool MuyuThermal::start(IOService *provider)
     sysctl_register_oid(&gPowerModeOid);
 
     registerService();
+    const IOReturn pmRc = sm8750power::join(this);
+    IOLog("MuyuThermal: power tree join rc=%#x (muyu-thermal-charge=%u)\n",
+          pmRc, MuyuConfig::get("muyu-thermal-charge", uint32_t(1)) != 0u ? 1u : 0u);
     return true;
+}
+
+IOReturn MuyuThermal::setPowerState(unsigned long state, IOService *)
+{
+    IOLock *lk = __atomic_load_n(&gCpuWakeLock, __ATOMIC_ACQUIRE);
+    if (!lk) return sm8750power::kAckNow;
+    IOLockLock(lk);
+    if (state == sm8750power::kOff) {
+        __atomic_store_n(&gSystemSleeping, 1u, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gGeneration, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(lk, &gCpuWakeEvt, true);
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+        while (__atomic_load_n(&gThreadParked, __ATOMIC_ACQUIRE) == 0u &&
+               IOLockSleepDeadline(lk, &gThreadParked, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
+        }
+        const bool parked = __atomic_load_n(&gThreadParked, __ATOMIC_ACQUIRE) != 0u;
+        IOLockUnlock(lk);
+        IOLog("MuyuThermal: setPowerState(kOff) parked=%u\n", parked ? 1u : 0u);
+        return sm8750power::kAckNow;
+    }
+    __atomic_store_n(&gSystemSleeping, 0u, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gGeneration, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(lk, &gSystemSleeping, true);
+    IOLockWakeup(lk, &gCpuWakeEvt, true);
+    IOLockUnlock(lk);
+    IOLog("MuyuThermal: setPowerState(kOn)\n");
+    return sm8750power::kAckNow;
 }
 
 IOReturn MuyuThermal::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)

@@ -37,4 +37,7 @@ GLINK_OBJ="$TMP_DIR/QcomGlink.o"
   "$POWER_DIR/tests/glink_power_host.cpp" "$BATTMGR_OBJ" "$GLINK_OBJ" -o "$TMP_DIR/glink_power_host"
 "$TMP_DIR/glink_power_host"
 
-echo "4 Power C++ host tests PASSED"
+"$CXX" "${CXXFLAGS[@]}" -I"$POWER_DIR" "$POWER_DIR/tests/pmic_die_temp_host.cpp" -o "$TMP_DIR/pmic_die_temp_host"
+"$TMP_DIR/pmic_die_temp_host"
+
+echo "5 Power C++ host tests PASSED"
