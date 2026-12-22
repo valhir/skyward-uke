@@ -4774,9 +4774,42 @@ static void testBgScanEventOutcome()
     WmiScanEvent ev;
     ev.scanId = kBgScanId + 1u;
     ev.type = evType;
+    ev.reason = kWmiScanReasonCompleted;
     const BgScanEventOutcome o = wmiClassifyBgScanEvent(ev, true, kBgScanId + 1u);
     CHECK(o.matched && o.done && o.shouldWake);
-    CHECK(o.refused == (evType == kWmiScanEvStartFailed));
+    CHECK(o.refused == !scanCompleted(ev));
+  }
+  // Cancelled completion reason is not a completed scan (erhai 8e42b0e).
+  {
+    WmiScanEvent ev;
+    ev.scanId = kBgScanId;
+    ev.type = kWmiScanEvCompleted;
+    ev.reason = kWmiScanReasonCancelled;
+    CHECK(!scanCompleted(ev));
+    const BgScanEventOutcome o = wmiClassifyBgScanEvent(ev, true, kBgScanId);
+    CHECK(o.matched && o.done && o.refused);
+  }
+  // Passive 802.11d country learning + 11d offload disabled (UniXNU/Ath12kWifi 24e29df).
+  {
+    CHECK(!kWmiUse11dOffload);
+    ScanListWith<> list;
+    list.count = 3;
+    list.entries[0].rssi = -40;
+    list.entries[0].country[0] = 'X';
+    list.entries[0].country[1] = 'X';   // world sentinel ignored
+    list.entries[1].rssi = -70;
+    list.entries[1].country[0] = 'U';
+    list.entries[1].country[1] = 'S';
+    list.entries[2].rssi = -50;
+    list.entries[2].country[0] = 'C';
+    list.entries[2].country[1] = 'N';
+    char learned[3] = {};
+    CHECK(wmiLearnCountryFromScan(list, learned) && learned[0] == 'C' && learned[1] == 'N' && learned[2] == 0);
+    // scanRoundAbort rolls back cancelled round cleanly.
+    list.round = 4;
+    list.roundFrames = 7;
+    scanRoundAbort(list);
+    CHECK(list.round == 3 && list.roundFrames == 0);
   }
 }
 

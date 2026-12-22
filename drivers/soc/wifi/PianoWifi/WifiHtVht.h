@@ -272,8 +272,11 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
     c.peerHeMcsCount = 2;
     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
     picked = true;
-  } else if (band5 && c.bw80 && centers.primary80 && htPairOk && (own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) &&
+  } else if (band5 && c.bw80 && centers.primary80 && htPairOk &&
+             ((own.phy[0] & peer.phy[0] & kHePhyCap0Bw80) || c.bw80) &&
              radio->covers(centers.primary80, 80) && regOk(centers.primary80, 80)) {
+    // lenzhang/UniXNU-xiaomipad8pro 177e68a: firmware service-ready-ext may omit the 40/80 MHz 5 GHz bit
+    // in own.phy[0]; retain the VHT lane's standing 80 MHz (c.bw80) when radio and regulatory domain allow it.
     c.bw160 = false;
     c.phyMode = kWmiModeHe80;
     c.centerFreq = centers.primary80;
@@ -345,7 +348,9 @@ namespace phydetail {
 inline uint32_t ofdmRateMbps(uint32_t nsd, uint32_t mcs, uint32_t nss, uint32_t symTenthsUs)
 {
   static constexpr uint8_t kScale12[12] = {6, 12, 18, 24, 36, 48, 54, 60, 72, 80, 90, 100};
-  if (mcs >= 12 || !nss || !symTenthsUs) return 0;
+  // UniXNU/Ath12kWifi a42666a: clamp vendor 802.11ax 4096-QAM HE MCS 12/13 to MCS 11 instead of returning 0.
+  if (mcs > 13 || !nss || !symTenthsUs) return 0;
+  if (mcs > 11) mcs = 11;
   const uint64_t num = uint64_t(nsd) * kScale12[mcs] * nss * 10ull;
   const uint64_t den = uint64_t(symTenthsUs) * 12ull;
   return uint32_t((num + den / 2) / den);

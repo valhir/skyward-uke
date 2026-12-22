@@ -703,6 +703,14 @@ constexpr uint32_t kWmiSvcHwModeOffload = 304;  // Kiwi policy_mgr_is_hwmode_off
 constexpr uint32_t kWmiSvcRegCcExt = 281;             // WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT
 constexpr uint32_t kWmiSvcPeerMetadataV1aV1b = 365;   // WMI_TLV_SERVICE_PEER_METADATA_V1A_V1B_SUPPORT
 constexpr uint32_t kWmiSvcWdsNullFrame = 421;         // WMI_TLV_SERVICE_WDS_NULL_FRAME_SUPPORT
+// WMI_TLV_SERVICE_11D_OFFLOAD (ath12k svc_map bit 163): intentionally never enabled/invoked;
+// per-scan 11D offload added a 4.88 s all-band stall per scan (UniXNU/Ath12kWifi 24e29df).
+constexpr uint32_t kWmiSvc11dOffload = 163;
+constexpr bool kWmiUse11dOffload = false;
+// Apple Platform Deployment roaming trigger threshold for Mac clients (-75 dBm; erhai 8e42b0e).
+constexpr int32_t kMacRoamTriggerDbm = -75;
+// IEEE 802.11 Country Information Element (element ID 7, minimum 6 bytes: alpha2 + env + triplet).
+constexpr uint8_t kDot11ElementCountry = 7;
 // The resource configuration mobile WLAN.HMT firmware wants (83 words = 0x14c bytes after the TLV header, matching
 // stock qca_cld3_kiwi_v2.ko init_cmd_send_tlv / wma_set_default_tgt_config).
 constexpr uint32_t kWmiResourceConfigWords = 83;
@@ -848,6 +856,11 @@ constexpr uint32_t kPreNoMonStatus = 1u << 10, kPreZeroSrngThresh = 1u << 11, kP
                    kPreStockPostWmiReo = 1u << 22, kPreStockSrngReset = 1u << 23;
 constexpr uint32_t kPreDefault = kPreHwMode | kPrePdevParams | kPreChanList | kPreVdevMac | kPreRegWait | kPrePace |
                                  kPreRxRings | kPreDiag | kPreRbmSw1;
+// Validated SM8635/WCN7850 daily profile default (winZ28-16k-daily.plist: piano-wifi-l6pre=9892799).
+constexpr uint32_t kPreDailyDefault = kPreDefault | kPreSingleErrDst | kPreNoMonStatusRxSel | kPreStockExtraHtt |
+                                      kPreDfsPhyerrOffload | kPreStockFstFisa | kPreStockDualMacCfg |
+                                      kPreStockHtt56Msi | kPreStockSrngReset;
+static_assert(kPreDailyDefault == 9892799u, "kPreDailyDefault must match winZ28 piano-wifi-l6pre=9892799");
 constexpr uint32_t kPreRegWaitMsDefault = 2000;   // for the firmware's regulatory event, which it sends after the init
 constexpr uint32_t kPrePaceMsDefault = 50;        // between the pieces, so that a log names the last command before a death
 constexpr uint32_t kPreHoldMsDefault = 8000;      // with kPreNoScan: how long the level holds after the virtual device

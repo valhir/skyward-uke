@@ -53,6 +53,18 @@ def generate(board):
     lines.append(f"#define MUYU_WIFI_AMSS_SIZE {files['amss20.bin']['size']}")
     lines.append("#define MUYU_WIFI_AMSS_DIGEST " + digest(files["amss20.bin"]["sha256"]))
     lines.append("#define MUYU_WIFI_SBL_DIGEST " + digest(files["amss20.bin"]["sbl_sha256"]))
+    # Multi-SKU firmware digest table (erhai 0abc919): pin all board firmware members and any
+    # variant overrides (amss20.bin cannot be replaced and sizes must match the board entry).
+    names = sorted(files)
+    images = ["    {" + f'{json.dumps(n)}, {files[n]["size"]}, {digest(files[n]["sha256"])}' + "},"
+              for n in names]
+    lines.append("#define MUYU_WIFI_IMAGES \\\n" + " \\\n".join(images))
+    own = [f for v in board.get("variants", []) for f in v.get("wifi_firmware", [])]
+    for f in own:
+        if f["name"] not in files or f["name"] == "amss20.bin" or f["size"] != files[f["name"]]["size"]:
+            raise ValueError(f"{f['name']}: a model replaces a board file other than amss20.bin, of the same size")
+    lines.append("#define MUYU_WIFI_MODEL_IMAGES " + " ".join(
+        "{" + f'{json.dumps(f["name"])}, {f["size"]}, {digest(f["sha256"])}' + "}," for f in own))
     return "\n".join(lines) + "\n"
 
 

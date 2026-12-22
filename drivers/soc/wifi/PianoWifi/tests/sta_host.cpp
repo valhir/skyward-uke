@@ -1137,7 +1137,7 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.startFreq == 5200 && !(m.startInfo & kWmiChanInfoPassive) && m.sta.choice.cls == kStaClass5);
   }
-  {   // the order of the candidates: 5 GHz not radar, then radar, then 2.4 GHz, whatever their strength
+  {   // erhai 8e42b0e: stronger permitted radar 5 GHz candidate competes with non-radar 5 GHz; both beat 2.4 GHz
     Model m;
     m.reg.seen = true;
     m.reg.ruleCount = 3;
@@ -1155,8 +1155,8 @@ static void testFailures()
     m.deauthAfterUpMs = 100;
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.sta.candCount == 3 && m.sta.candAt == 2);
-    CHECK(m.sta.cand[0].cls == kStaClass5 && m.sta.cand[1].cls == kStaClassRadar && m.sta.cand[2].cls == kStaClass24);
-    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5200 && m.authFreqs[3] == 5260 && m.authFreqs[6] == 2437);
+    CHECK(m.sta.cand[0].cls == kStaClassRadar && m.sta.cand[1].cls == kStaClass5 && m.sta.cand[2].cls == kStaClass24);
+    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5260 && m.authFreqs[3] == 5200 && m.authFreqs[6] == 2437);
     CHECK(m.hasReport(kStaRepCandidate, 3));
   }
   {   // a network found by our scan (the beacon arrives while it runs; the first scan is the directed one on 5 GHz)
@@ -1975,8 +1975,39 @@ static void testFastRejoin()
   }
 }
 
+static void testDailyDefaultsAndWeakLink()
+{
+  CHECK(kStaFlagsDailyDefault == 7999u);
+  CHECK(kPreDailyDefault == 9892799u);
+  // erhai 8e42b0e: BeaconSignal edge trigger at kMacRoamTriggerDbm (-75 dBm) & stationMayScan grace.
+  BeaconSignal sig;
+  CHECK(!sig.update(-74, true) && sig.read() == -74);
+  CHECK(sig.update(-75, true) && !sig.update(-76, true));
+  for (int bad : {0, -1, -128, 2, -129}) CHECK(!sig.update(bad, true) && sig.read() == -76);
+  CHECK(!sig.update(-79, true));
+  CHECK(!sig.update(-74, true) && sig.update(-75, true));
+  sig.reset();
+  CHECK(sig.read() == 0);
+  CHECK(!sig.update(-78, false) && sig.update(-78, true));
+  Sta station;
+  station.step = kStaAssociated;
+  const uint64_t now = 90000;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.authorized = true;
+  CHECK(!stationMayScan(station, false, 0, now));
+  CHECK(!stationMayScan(station, true, now + 1, now));
+  CHECK(!stationMayScan(station, true, now - 9999, now));
+  CHECK(stationMayScan(station, true, now - 10000, now));
+  station.disconnect = kStaDiscBeaconMiss;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.disconnect = 0;
+  station.step = kStaTeardown;
+  CHECK(!stationMayScan(station, true, 0, now));
+}
+
 int main()
 {
+  testDailyDefaultsAndWeakLink();
   testFastRejoin();
   testBlockedTeardown();
   testStartResponseWindow();

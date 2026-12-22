@@ -1069,6 +1069,7 @@ int main()
     PhyChoice leg;
     const PhyMetrics mLeg = phyMetrics(leg, se);
     CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
+    CHECK(kShengDailyDefault == 511u);
   }
 
   if (failures) {

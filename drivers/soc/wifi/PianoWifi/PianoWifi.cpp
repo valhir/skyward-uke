@@ -224,20 +224,20 @@ void readArgs()
   // device (P22, docs section 10.27). Bit 0 the hardware mode, 1 the radio's six parameters, 2 the channel list, 3 a usable
   // virtual-device address, 4 wait for the regulatory event first, 5 pace the commands apart, 6 no scan (hold after the
   // virtual device instead, so that a death cannot be blamed on the scan). Default: everything but the last.
-  gArgs.l6pre = bootArg("piano-wifi-l6pre", kPreDefault);
+  gArgs.l6pre = bootArg("piano-wifi-l6pre", kPreDailyDefault);
   gArgs.w53 = bootArg("piano-wifi-w53", 0) ? 1u : 0u;
   gArgs.w54 = bootArg("piano-wifi-w54", 0);
-  gArgs.wmiInitExt = bootArg("piano-wifi-wmiinit-ext", 0);
+  gArgs.wmiInitExt = bootArg("piano-wifi-wmiinit-ext", 16);
   gArgs.fwlog = bootArg("piano-wifi-fwlog", 0);
   gArgs.mlo = bootArg("piano-wifi-mlo", 1) != 0 ? 1u : 0u;
-  gArgs.qmiStock = bootArg("piano-wifi-qmi-stock", 0) == 1 ? 1u : 0u;
-  gArgs.l6rxsel = bootArg("piano-wifi-l6rxsel", 0);
+  gArgs.qmiStock = bootArg("piano-wifi-qmi-stock", 1) == 1 ? 1u : 0u;
+  gArgs.l6rxsel = bootArg("piano-wifi-l6rxsel", uint32_t(HttRxSelMode::Kiwi112));
   if (gArgs.l6rxsel > uint32_t(HttRxSelMode::Qwz68)) gArgs.l6rxsel = 0;
-  gArgs.rxHash = bootArg("piano-wifi-rxhash", 0);
+  gArgs.rxHash = bootArg("piano-wifi-rxhash", uint32_t(WmiRxHashMode::KiwiGro));
   if (gArgs.rxHash > uint32_t(WmiRxHashMode::KiwiGro)) gArgs.rxHash = 0;
   gArgs.rxHashPdev = bootArg("piano-wifi-rxhash-pdev", kWmiPdevIdSoc);
   if (gArgs.rxHashPdev > 2u) gArgs.rxHashPdev = kWmiPdevIdSoc;
-  gArgs.rxHashPostVdev = bootArg("piano-wifi-rxhash-postvdev", 0) == 1 ? 1u : 0u;
+  gArgs.rxHashPostVdev = bootArg("piano-wifi-rxhash-postvdev", 1) == 1 ? 1u : 0u;
   gArgs.l6regwait = bootArg("piano-wifi-l6regwait", kPreRegWaitMsDefault);
   gArgs.l6pace = bootArg("piano-wifi-l6pace", kPrePaceMsDefault);
   gArgs.l6hold = bootArg("piano-wifi-l6hold", kPreHoldMsDefault);
@@ -249,19 +249,17 @@ void readArgs()
   gArgs.socreset = bootArg("piano-wifi-socreset", 1);
   // piano-wifi-msi=0: the endpoint's MSI left off (by default one vector into a sink page of the DMA window, as the host boots it);
   gArgs.msi = bootArg("piano-wifi-msi", 1);
-  // piano-wifi-irq=1: opt-in MSI event-driven wakeup (inspect via machdep.piano_wifi_irq_stats / _diag).
-  // Default 0 keeps polled waitForTx() for safe A/B until verified live.
-  gArgs.irq = bootArg("piano-wifi-irq", 0) ? 1u : 0u;
-  // piano-wifi-msi-mode: 0 = legacy DW iMSI SPI 141 (INTID 173, default), 1 = SM8635 int_global_int SPI 140 (INTID 172),
-  // 2 = SM8635 native GICv3 MBI (GICD_SETSPI_NSR 0x17110040, edge-rising INTID 800..831; fails closed if MBIS==0).
-  gArgs.msiMode = bootArg("piano-wifi-msi-mode", kWifiMsiModeLegacySpi141);
+  // piano-wifi-irq=1 (daily default): MSI event-driven wakeup; explicit =0 keeps polled waitForTx().
+  gArgs.irq = bootArg("piano-wifi-irq", 1) ? 1u : 0u;
+  // piano-wifi-msi-mode: 0 = legacy DW iMSI SPI 141 (INTID 173), 1 = SM8635 int_global_int SPI 140 (INTID 172),
+  // 2 = SM8635 native GICv3 MBI (daily default; GICD_SETSPI_NSR 0x17110040, edge-rising INTID 800..831; fails closed if MBIS==0).
+  gArgs.msiMode = bootArg("piano-wifi-msi-mode", kWifiMsiModeMbi);
   if (gArgs.msiMode > kWifiMsiModeMbi) gArgs.msiMode = kWifiMsiModeLegacySpi141;
   // piano-wifi-msi-watchdog-ms: idle safety watchdog (ms) when native GICv3 MBI (mode 2) and DP SRNG MSIs are live
   // (default 250 -> 4 Hz max idle wake; clamped to [100, 1000]; bgScan remains capped at 32 ms).
   gArgs.msiWatchdogMs = clampMsiMbiWatchdogMs(bootArg("piano-wifi-msi-watchdog-ms", kMsiMbiWatchdogDefaultMs));
-  // piano-wifi-dp-msi=1: opt-in WCN7850 SRNG MSI1 programming for REO2SW1..4(+5..8), WBM2SW0/2/3/4(+5),
-  // REO2SW0, REO_STATUS, and CE1/2/7_DST_ST. Default 0 keeps SRNGs polled and bit-identical for safe A/B.
-  gArgs.dpMsi = bootArg("piano-wifi-dp-msi", 0) ? 1u : 0u;
+  // piano-wifi-dp-msi=1 (daily default): WCN7850 SRNG MSI1 programming; explicit =0 keeps SRNGs polled.
+  gArgs.dpMsi = bootArg("piano-wifi-dp-msi", 1) ? 1u : 0u;
   // piano-wifi-ctxearly=1: the MHI context registers written before the doorbell as well (the 2026-11-12 boots did; the MHI host
   //   writes them only once the device reports READY, which level 4 does in any case);
   gArgs.ctxearly = bootArg("piano-wifi-ctxearly", 0);
@@ -280,9 +278,8 @@ void readArgs()
   gArgs.dpFull23 = bootArg("piano-wifi-dp-full23", 0) == 1 ? 1u : 0u;
   // piano-wifi-pmk-sleep-clk=0: opt-out of default PMK8550 GPIO3 (0x0ba, owner EE0) func1 alt_sleep_clk (32.768 kHz) recovery (Boot 85B).
   gArgs.pmkSleepClk = bootArg("piano-wifi-pmk-sleep-clk", 1) != 0 ? 1u : 0u;
-  // piano-wifi-defer=0: every line printed at once, even while the firmware starts (see note() below); =2: held, and printed only
-  //   when the ladder stops, with no helper thread (the fifth round's way); =3: held during levels 4 and 5, then printed at once;
-  gArgs.defer = bootArg("piano-wifi-defer", 1);
+  // piano-wifi-defer=3 (daily default): held during levels 4 and 5, then printed at once; =0 prints at once; =2 held until stop.
+  gArgs.defer = bootArg("piano-wifi-defer", 3);
   // piano-wifi-wake=0: no device wake doorbell at mission mode.
   gArgs.wake = bootArg("piano-wifi-wake", 1);
   // piano-wifi-deadline=MS: the hard deadline of each of levels 4, 5 and 6 as a whole (default 60000; level 6 at least its own
@@ -297,7 +294,7 @@ void readArgs()
   // until a suspend), piano-wifi-l7tries=N the tries of each frame (3), piano-wifi-l7scans=N the scans of its own when the
   // network is not in the list (2), piano-wifi-l7frame=MS the wait for each answer (500; the association's is twice that),
   // piano-wifi-l7step=MS the wait for a command's answer (3000).
-  gArgs.l7 = bootArg("piano-wifi-l7", kStaFlagsDefault);
+  gArgs.l7 = bootArg("piano-wifi-l7", kStaFlagsDailyDefault);
   gArgs.l7wait = bootArg("piano-wifi-l7wait", kAssocProfileWaitMs);
   if (gArgs.l7wait > 3600000) gArgs.l7wait = kAssocProfileWaitMs;
   // Level 8 keeps the association until a suspend by default (the station is for use, not a watch); level 7 watches 30 s.
@@ -311,9 +308,8 @@ void readArgs()
   // piano-wifi-l7file=0: the profile only through the sysctl (by default the kext also reads the root-only profile file
   // itself while it waits, every 2 s: a RAM probe's Data may have no helper); piano-wifi-l7cands=N: how many access points of
   // the profile's name are tried in turn (4, at most 6).
-  // Daily Wi-Fi starts from airportd's SET20. The file is still available to
-  // the userland helper and to kernel-only RAM probes.
-  gArgs.nativeBoot = bootArg("piano-wifi-native-boot", 0) != 0;
+  // Daily Wi-Fi starts from airportd's SET20 (default 1); explicit =0 restores file/kernel-only RAM probe mode.
+  gArgs.nativeBoot = bootArg("piano-wifi-native-boot", 1) != 0;
   // On by default: the join helper's fallback then follows the current association, not any SET20 of this boot.
   gArgs.currentJoinReceipt = bootArg("piano-wifi-join-current", 1) == 1;
   gArgs.l7file = !gArgs.nativeBoot && bootArg("piano-wifi-l7file", 1);
@@ -353,21 +349,19 @@ void readArgs()
   // up again from level 2 at the wake (the restart below); 1 stops it until the next boot; 0 keeps it on (10k).
   gArgs.sleepOff = bootArg("piano-wifi-sleepoff", gArgs.level >= 8 ? 2 : 1);
   if (gArgs.sleepOff > 2) gArgs.sleepOff = gArgs.level >= 8 ? 2 : 1;
-  // piano-wifi-l2-sleep=1: opt-in ordered PCIe0 L2 suspend (mechanism: erhai-full commit 46a19dd; clean-room).
-  // Default 0 preserves exact legacy teardown behavior. ELBI+0x04 PME_Turn_Off is verified on SM8635
-  // (winZ16 MuyuDevProxy read-only dump; kPmeTurnOffVerifiedSm8635 == true) and fires only when l2-sleep=1.
-  gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 0) == 1 ? 1u : 0u;
-  // piano-wifi-coherent=1: opt-in hardware-coherent DMA maintenance skip (mechanism: erhai-full commit eba9f391; clean-room).
-  // SM8635 PCIe0 + apps_smmu stage-1 bank already use WB-RWA/ISH attributes (WifiSmmuWindow.h:74). Default 0 preserves
-  // every legacy cleanToPoc() call unchanged; when 1 and piano-wifi-iova=1, redundant dc civac cleans are skipped and
-  // MAIR0 readback is verified.
-  gArgs.coherent = bootArg("piano-wifi-coherent", 0) == 1 ? 1u : 0u;
+  // piano-wifi-l2-sleep=1 (daily default): ordered PCIe0 L2 suspend; explicit =0 restores legacy teardown.
+  // ELBI+0x04 PME_Turn_Off is verified on SM8635 (kPmeTurnOffVerifiedSm8635 == true).
+  gArgs.l2Sleep = bootArg("piano-wifi-l2-sleep", 1) == 1 ? 1u : 0u;
+  // piano-wifi-coherent=1 (daily default): hardware-coherent DMA maintenance skip when iova=1 and SMMU_IDR0.CTTW==1;
+  // explicit =0 restores every legacy cleanToPoc() call.
+  gArgs.coherent = bootArg("piano-wifi-coherent", 1) == 1 ? 1u : 0u;
   // piano-wifi-park-event=1: opt-in event-driven IOLockSleepDeadline for stopRadio()/parkRadio()/user-OFF ack waits
   // (mechanism: erhai-full commit d98f342d; clean-room). Note: restartWait() already uses WifiParkGate + gParkLock (4767085).
   // Default 0 preserves exact legacy IOSleep(10) ack loops.
   gArgs.parkEvent = bootArg("piano-wifi-park-event", 0) == 1 ? 1u : 0u;
-  // piano-wifi-aspm=1: opt-in SM8635 PCIe ASPM L1/L1.2 (L1SS) after MHI bringup (default 0; clean-room).
-  gArgs.aspm = bootArg("piano-wifi-aspm", 0) == 1 ? 1u : 0u;
+  // piano-wifi-aspm=1 (daily default): SM8635 PCIe ASPM L1/L1.2 (L1SS) after MHI bringup (fails closed if unsupported);
+  // explicit =0 disables.
+  gArgs.aspm = bootArg("piano-wifi-aspm", 1) == 1 ? 1u : 0u;
   // piano-wifi-csum=0 disables hardware TCP/UDP checksum offload (default 1, fail-safe).
   gArgs.csum = bootArg("piano-wifi-csum", 1) != 0 ? 1u : 0u;
   // piano-wifi-tso=1 reserved; TX segmentation is not implemented yet, so TSO stays fail-closed off.
@@ -391,7 +385,8 @@ void readArgs()
   // crash dump environment (MHI's SoC reset request, as the MHI host forces a dump), so that one boot shows a crash's restart.
   gArgs.restart = bootArg("piano-wifi-restart", gArgs.level >= 8 ? 1 : 0);
   gArgs.cal = bootArg("piano-wifi-cal", 1);
-  gBootPower.enabled = bootArg("piano-wifi-boot-on", gArgs.nativeBoot ? 0 : 1) != 0;
+  // Daily default matches winZ28-16k-daily.plist (piano-wifi-boot-on=1); explicit =0 disables.
+  gBootPower.enabled = bootArg("piano-wifi-boot-on", 1) != 0;
   gArgs.restartCap = bootArg("piano-wifi-restarts", 6);
   if (!gArgs.restartCap || gArgs.restartCap > 100) gArgs.restartCap = 6;
   gArgs.crashTest = bootArg("piano-wifi-crashtest", 0);
@@ -436,16 +431,21 @@ void readArgs()
   if (gArgs.pollUs < 100 || gArgs.pollUs > 2000) gArgs.pollUs = 500;
   // piano-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
   // menu's snapshot; by default 120 with the menu binding on (piano-wifi-apple80211=1), 0 (only a fast pass's one) without.
-  gArgs.apple80211 = bootArg("piano-wifi-apple80211", 0);
+  gArgs.apple80211 = bootArg("piano-wifi-apple80211", 1);
   gArgs.bgScanS = bootArg("piano-wifi-bgscan", gArgs.apple80211 ? 120 : 0);
   if (gArgs.bgScanS && gArgs.bgScanS < 30) gArgs.bgScanS = 30;
   if (gArgs.sleepOff == 2 && !(gArgs.level >= 8 && gArgs.restart)) gArgs.sleepOff = 1;   // no restart: nothing brings it back
-  // piano-wifi-country=XX: two capital letters, the build's system region. Anything else is not a country: the firmware's
-  // own domain stays, and level 6 says so.
+  // piano-wifi-country=XX: two capital letters (daily default "CN"). An explicit invalid/empty override (e.g. =0)
+  // keeps the firmware's own regulatory domain.
   char country[4] = {};
-  if (PE_parse_boot_argn("piano-wifi-country", country, sizeof country) && countryValid(country) && !country[2]) {
-    gArgs.country[0] = country[0];
-    gArgs.country[1] = country[1];
+  if (PE_parse_boot_argn("piano-wifi-country", country, sizeof country)) {
+    if (countryValid(country) && !country[2]) {
+      gArgs.country[0] = country[0];
+      gArgs.country[1] = country[1];
+    }
+  } else {
+    gArgs.country[0] = 'C';
+    gArgs.country[1] = 'N';
   }
   for (unsigned i = 0; i < 3; ++i) gCountryWanted[i] = gArgs.country[i];
 }
@@ -6959,6 +6959,7 @@ struct Level8 {
   uint16_t lastReason = 0;
   KeyComplete key;
   bool keyAnswered = false;
+  BeaconSignal beacon;
 };
 Level8 gL8;
 uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
@@ -7043,7 +7044,8 @@ extern "C" int piano_wifi_assoc_snapshot(struct piano_wifi_assoc_snapshot *out)
   for (unsigned i = 0; i < 6; ++i) out->bssid[i] = gSta.bssid[i];
   out->channel = uint16_t(gSta.choice.channel ? gSta.choice.channel : gSta.choice.net.channel);
   out->frequency_mhz = gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq;
-  out->rssi_dbm = gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
+  const int32_t beacons = gL8.beacon.read();
+  out->rssi_dbm = beacons ? beacons : gSta.choice.rssi ? gSta.choice.rssi : gSta.choice.net.rssi;
   const PhyMetrics metrics = phyMetrics(gSta.phy, gSta.choice.net);
   out->rate_mbps = metrics.rateMbps;
   out->phy_kind = uint8_t(gSta.phy.kind);
@@ -7663,6 +7665,13 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
     if (wmiGet(r, 0) != gLink.options.vdevId) continue;
     v.seen = true;
     v.beaconSnr = wmiGet(r, 1);
+    const int32_t snr = int32_t(v.beaconSnr);
+    if (gL8.live && snr) {
+      // On WCN7850 kiwi_v2, negative beaconSnr words are already signed dBm (e.g. -39); positive are SNR.
+      const int32_t dbm = snr < 0 ? snr : snr + kNoiseFloorDbm;
+      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
+        gBgScan = kBgScanArmed;
+    }
     v.dataSnr = wmiGet(r, 2);
     v.txFrames = wmiGet(r, 3) + wmiGet(r, 4) + wmiGet(r, 5) + wmiGet(r, 6);
     v.rxFrames = wmiGet(r, 7);
@@ -7937,6 +7946,7 @@ void level8Follow(uint64_t now)
   if (live && !gL8.live) {
     const bool fromSae = gL8.saeAuth;
     gL8.saeAuth = false;
+    gL8.beacon.reset();
     gL8.live = true;
     gL8.associatedAt = now;
     IOLockLock(gNetLock);
@@ -8157,7 +8167,7 @@ void level8Requests(uint64_t now)
     for (volatile uint8_t *at = keyBytes; at < keyBytes + sizeof keyBytes; ++at) *at = 0;
     if (rc == 1) {
       const uint8_t kind = next->group;
-      netKeysSent(gKeys, kind, now);
+      netKeysSent(gKeys, kind, now, k.index);
       IOLockUnlock(gPortLock);
       ++gL8.keyCommands;
       gL8.keyAnswered = false;
@@ -8178,9 +8188,7 @@ void level8Requests(uint64_t now)
     return;
   }
   const bool authorize = gPortAuthorizeWanted && !gKeys.inFlight;
-  const bool keysReady = !gSta.rsn ||
-                         (gKeys.pairwiseDone && gKeys.assocRefused == 0 &&
-                          !gKeys.pairwiseWaiting && !gKeys.groupWaiting && !gKeys.igtkWaiting);
+  const bool keysReady = netKeysCanAuthorize(gKeys, gSta.rsn);
   const uint32_t authorizeSeq = gPortAuthorizeSeq;
   const bool leave = gPortLeaveWanted;
   const uint32_t leaveSeq = gPortLeaveSeq;
@@ -8429,6 +8437,7 @@ bool level8Event(uint32_t id, const uint8_t *payload, uint32_t length)
   if (!gL8.on || id != uint32_t(kWmiEvtVdevInstallKeyComplete)) return false;
   KeyComplete k;
   if (!assocParseKeyComplete(k, payload, length)) return false;
+  if (!netKeysMatchesComplete(gKeys, gLink.options.vdevId, k.vdevId, k.index)) return false;
   gL8.key = k;
   gL8.keyAnswered = true;
   ++gL8.keyComplete;
@@ -8533,7 +8542,9 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
   } else if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) {
     gBgScan = kBgScanArmed;
   }
-  if (gBgScan == kBgScanArmed && !stopping && (idle || onDemand || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
+  const bool mayScan = !stopping && (idle || onDemand || stationMayScan(gSta, gL8.linkUpTold, gL8.authorizedAt, now) ||
+                                     (gSta.step == kStaAssociated && now >= openedAt + kBgScanAfterOpenMs));
+  if (gBgScan == kBgScanArmed && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
@@ -8584,8 +8595,8 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, uint64
                gBgSuspectSet ? (looked ? "; the lost access point looked for" : "; the lost access point kept: nothing heard") : "",
                gLink.scan.count);
         if (looked) gBgSuspectSet = false;
-      } else if (gLink.scan.round) {
-        --gLink.scan.round;
+      } else {
+        scanRoundAbort(gLink.scan);
       }
     }
     // (review of ee9980a, #1 and #6) a list is published only from a scan that ran to its end and found more than it began
@@ -8909,7 +8920,7 @@ __attribute__((noinline)) void userStopScans()
     note("PianoWifiPowerLifecycleV1 stop scan: %s", rc == 1 ? "sent" : "transport refused or timed out");
   }
   // an idle round cut short counts for nothing (PianoWifiScanExpireV1)
-  if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
+  if (gBgScanIdle && gBgScan == kBgScanSent) scanRoundAbort(gLink.scan);
   gBgScanIdle = false;
   gBgScan = kBgScanNone;
   gBgScanNext = 0;

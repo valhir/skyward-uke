@@ -67,6 +67,37 @@ constexpr uint32_t kStaFlagNssChainParams = 1u << 11;  // opt-in: send WMI 0x502
 constexpr uint32_t kStaFlagCustomAggrSize = 1u << 12;  // opt-in: send WMI 0x5019 (AMPDU + AMSDU sizes) before VDEV_START
 constexpr uint32_t kStaFlagsDefault = kStaFlagParams | kStaFlagPeerData | kStaFlagPeerMap | kStaFlagPrefer5 |
                                       kStaFlagRadarOk | kStaFlagDeauth | kStaFlagTxPower | kStaFlagDirected | kStaFlagNextAp;
+// Validated SM8635/WCN7850 daily profile default (winZ28-16k-daily.plist: piano-wifi-l7=7999).
+constexpr uint32_t kStaFlagsDailyDefault = kStaFlagsDefault | kStaFlagNssChainParams | kStaFlagCustomAggrSize;
+static_assert(kStaFlagsDailyDefault == 7999u, "kStaFlagsDailyDefault must match winZ28 piano-wifi-l7=7999");
+
+// Keep the post-open DHCP grace across every association, including rejoins (erhai 8e42b0e).
+constexpr uint32_t kBgScanAfterOpenMs = 10000;
+
+// Tracks beacon RSSI from firmware vdev counters and raises a single edge when entering weak-link
+// territory (<= kMacRoamTriggerDbm, -75 dBm) to trigger a background refresh scan (erhai 8e42b0e).
+struct BeaconSignal {
+  int32_t dbm = 0;
+  bool weak = false;
+
+  int32_t read() const { return __atomic_load_n(&dbm, __ATOMIC_RELAXED); }
+  void reset()
+  {
+    __atomic_store_n(&dbm, 0, __ATOMIC_RELAXED);
+    weak = false;
+  }
+
+  bool update(int32_t sample, bool authorized)
+  {
+    // Ignore empty/full sentinel readings (ath12k ATH12K_INVALID_RSSI_EMPTY / FULL).
+    if (sample <= -128 || sample >= -1) return false;
+    __atomic_store_n(&dbm, sample, __ATOMIC_RELAXED);
+    if (!authorized) return false;
+    const bool wasWeak = weak;
+    weak = sample <= kMacRoamTriggerDbm;
+    return weak && !wasWeak;
+  }
+};
 
 // The order the candidates are tried in, by their channel's class: a 5 GHz channel the station may transmit on at once, then a
 // radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
@@ -314,6 +345,12 @@ struct Sta {
   void *ctx = nullptr;
 };
 
+inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, uint64_t now)
+{
+  return linkUp && sta.step == kStaAssociated && sta.authorized && !sta.disconnect &&
+         now >= authorizedAt && now - authorizedAt >= kBgScanAfterOpenMs;
+}
+
 namespace stadetail {
 
 inline bool sameMac(const uint8_t *a, const uint8_t *b)
@@ -402,19 +439,41 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
   return c.radar ? kStaClassRadar : kStaClass5;
 }
 
-// Every access point of the profile's network out of the scan list (the names compared byte for byte), in the order they are
-// tried: the profile's access point first when it names one in the list; then by class (with bit 3) — 5 GHz not radar, 5 GHz
-// radar, 2.4 GHz, weak 5 GHz — and the strongest first inside a class; a radar channel only with bit 4. Returns how many were
-// kept (at most `capacity`); `total` counts every entry of the name, `radar` those left out for their radar channel, `hidden`
-// the list's entries that do not say their name (a directed probe is what can name them).
+// Keep radar distinct for diagnostics and passive operation. A permitted radar channel competes
+// on signal with other 5 GHz channels; below minRssi5 both yield to 2.4 GHz (erhai 8e42b0e).
+struct SecurityChoice {
+  bool rsn = false, pmf = false, pmfRequired = false, sae = false, saeH2e = false;
+  uint8_t groupCipher = 0, pairwise = 0, akm = 0, groupMgmtCipher = 0;
+};
+inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s);
+
+struct CandidateRank {
+  bool compatible = false, preferred = false;
+  uint32_t band = 0;
+  int32_t rssi = 0;
+  bool radar = false;
+
+  bool before(const CandidateRank &other) const
+  {
+    if (compatible != other.compatible) return compatible;
+    if (preferred != other.preferred) return preferred;
+    if (band != other.band) return band < other.band;
+    if (rssi != other.rssi) return rssi > other.rssi;
+    return !radar && other.radar;
+  }
+};
+
+// Rank before bounding the candidate list so incompatible or weaker BSSs cannot crowd out a usable
+// stronger peer (including a permitted radar-channel 5 GHz BSS; erhai 8e42b0e).
 inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
 {
   total = radar = hidden = 0;
   uint32_t outside = 0;
-  if (!s.env.scan || !out || !capacity || capacity > kStaCandidatesMax) return 0;
+  if (!s.env.scan || !out || !capacity) return 0;
+  if (capacity > kStaCandidatesMax) capacity = kStaCandidatesMax;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
-  int32_t keys[kStaCandidatesMax + 1] = {};
+  CandidateRank keys[kStaCandidatesMax] = {};
   for (uint32_t i = 0; i < list.count; ++i) {
     const ScanEntry &e = list.entries[i];
     if (s.options.exactBssid && (!s.bssidGiven || !sameMac(e.bssid, s.bssidPref))) continue;
@@ -442,11 +501,13 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
       continue;
     }
     c.cls = classOf(s, c);
-    // a smaller key is tried first
-    int32_t key = ((s.options.flags & kStaFlagPrefer5) ? int32_t(c.cls) * 1000 : 0) - c.rssi;
-    if (s.bssidGiven && sameMac(e.bssid, s.bssidPref)) key = -100000;
+    SecurityChoice selection;
+    const bool prefer5 = (s.options.flags & kStaFlagPrefer5) != 0;
+    const uint32_t band = !prefer5 || c.cls == kStaClassRadar ? kStaClass5 : c.cls;
+    const CandidateRank key{selectSecurity(s.security, e, selection), s.bssidGiven && sameMac(e.bssid, s.bssidPref),
+                            band, c.rssi, prefer5 && c.radar};
     uint32_t at = kept;
-    while (at > 0 && keys[at - 1] > key) --at;
+    while (at > 0 && key.before(keys[at - 1])) --at;
     if (at >= capacity) continue;
     const uint32_t last = kept < capacity ? kept : capacity - 1;
     for (uint32_t k = last; k > at; --k) {
@@ -479,16 +540,15 @@ inline StaChoice choose(const Sta &s)
 
 // The security the profile wants against the network's: open (0), WPA2-PSK (1), or WPA3-SAE (2). Returns false
 // when the join must not be tried.
-inline bool securityFits(Sta &s)
+inline bool selectSecurity(uint8_t security, const ScanEntry &n, SecurityChoice &s)
 {
-  const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
   s.pmf = false;
   s.pmfRequired = false;
   s.sae = false;
   s.saeH2e = false;
   s.groupMgmtCipher = 0;
-  if (s.security == 0) {   // open
+  if (security == 0) {   // open
     s.rsn = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
@@ -504,7 +564,7 @@ inline bool securityFits(Sta &s)
   const bool bipOk = sec.groupMgmtCipher == 0 || sec.groupMgmtCipher == kRsnCipherBip ||
                      sec.groupMgmtCipher == kRsnCipherBipGmac128 || sec.groupMgmtCipher == kRsnCipherBipGmac256;
   const uint8_t chosenMgmt = sec.groupMgmtCipher ? sec.groupMgmtCipher : kRsnCipherBip;
-  if (s.security == 2) {   // WPA3-SAE (always PMF capable, H2E when RSNXE bit 5 is advertised)
+  if (security == 2) {   // WPA3-SAE (always PMF capable, H2E when RSNXE bit 5 is advertised)
     if (!(sec.akm & (1u << kRsnAkmSae)) || !(sec.rsnCaps & kRsnCapMfpCapable) || !bipOk) return false;
     s.rsn = true;
     s.pmf = true;
@@ -517,6 +577,7 @@ inline bool securityFits(Sta &s)
     s.groupMgmtCipher = chosenMgmt;
     return true;
   }
+  if (security != 1) return false;
   bool usePmf = false;
   uint8_t chosenAkm = 0;
   if (sec.rsnCaps & kRsnCapMfpRequired) {
@@ -542,6 +603,22 @@ inline bool securityFits(Sta &s)
   s.akm = chosenAkm;
   s.groupMgmtCipher = usePmf ? chosenMgmt : 0;
   return true;
+}
+
+inline bool securityFits(Sta &s)
+{
+  SecurityChoice selected;
+  const bool fits = selectSecurity(s.security, s.choice.net, selected);
+  s.rsn = selected.rsn;
+  s.pmf = selected.pmf;
+  s.pmfRequired = selected.pmfRequired;
+  s.sae = selected.sae;
+  s.saeH2e = selected.saeH2e;
+  s.groupCipher = selected.groupCipher;
+  s.pairwise = selected.pairwise;
+  s.akm = selected.akm;
+  s.groupMgmtCipher = selected.groupMgmtCipher;
+  return fits;
 }
 
 // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit
@@ -1715,7 +1792,9 @@ inline int staRun(Sta &s, uint64_t nowMs)
     enter(s, kStaAssociated, nowMs, s.options.holdMs);
     break;
   case kStaAuthorize:
-    s.authorized = true;
+    // Reachable only from kStaVdevUp when !s.rsn (open networks). Protected RSN associations stay
+    // unauthorized here and are gated by PianoWifi.cpp level8Requests + netKeysCanAuthorize (PTK+GTK ACK epochs).
+    if (!s.rsn) s.authorized = true;
     enter(s, kStaAssociated, nowMs, s.options.holdMs);
     break;
   case kStaAssociated:

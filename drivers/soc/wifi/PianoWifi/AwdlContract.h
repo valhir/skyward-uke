@@ -3,8 +3,9 @@
 
 #include <cstdint>
 
-// Offline-only AWDL contract model. It deliberately contains no OS interface
-// registration, firmware command, address, SSID, key, or raw action-frame data.
+// STATUS (audited 2026-12-22): OFFLINE-ONLY / NOT WIRED INTO RUNTIME (`PianoWifi.cpp`).
+// Retained strictly for unit-tested protocol contract and ROC backoff modeling (`tests/awdl_host.cpp`,
+// `tests/perf_aspm_host.cpp`). It deliberately registers no OS interface and sends no firmware commands.
 namespace awdl_contract {
 
 enum class Lifecycle : uint8_t { Empty, Created, Configured, Running, Stopping, Removed };

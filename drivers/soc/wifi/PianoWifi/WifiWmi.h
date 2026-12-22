@@ -892,6 +892,12 @@ inline bool wmiParseScanEvent(WmiScanEvent &out, const uint8_t *payload, uint32_
   return true;
 }
 
+inline bool scanCompleted(const WmiScanEvent &event)
+{
+  return (event.type & kWmiScanEvCompleted) && !(event.type & (kWmiScanEvDequeued | kWmiScanEvStartFailed)) &&
+         event.reason == kWmiScanReasonCompleted;
+}
+
 // Classification of a WMI scan event against an in-flight background scan.
 struct BgScanEventOutcome {
   bool matched = false;     // scanId is kBgScanId or kBgScanId + 1
@@ -906,8 +912,8 @@ inline BgScanEventOutcome wmiClassifyBgScanEvent(const WmiScanEvent &ev, bool in
   if (ev.scanId != kBgScanId && ev.scanId != kBgScanId + 1u) return out;
   out.matched = true;
   if (!inFlight || ev.scanId != activeScanId) return out;
-  if (ev.type & kWmiScanEvStartFailed) out.refused = true;
   if (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed)) {
+    out.refused = !scanCompleted(ev);
     out.done = true;
     out.shouldWake = true;
   }
@@ -971,6 +977,7 @@ struct ScanEntry {
   bool htCapSeen = false, htOpSeen = false, vhtCapSeen = false, vhtOpSeen = false, wmm = false;
   HeCaps he;
   HeOperation heOp;
+  char country[3] = {};             // passive 802.11d alpha2 from Country IE (element 7), NUL-terminated
   uint32_t heardRound = 0;          // the list's round when a frame of the network last came (scanExpire)
 };
 
@@ -1141,6 +1148,13 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       out.hidden = bytes == 0 || zeros;
     } else if (id == kDot11ElementDsParams && bytes == 1) {
       out.channel = body[0];
+    } else if (id == kDot11ElementCountry && bytes >= 2) {
+      const uint8_t c0 = body[0], c1 = body[1];
+      if (c0 >= 'A' && c0 <= 'Z' && c1 >= 'A' && c1 <= 'Z' && !(c0 == 'X' && c1 == 'X')) {
+        out.country[0] = char(c0);
+        out.country[1] = char(c1);
+        out.country[2] = 0;
+      }
     } else if ((id == kDot11ElementRates || id == kDot11ElementExtRates) && bytes) {
       for (uint32_t i = 0; i < bytes && out.rateCount < sizeof out.rates; ++i) out.rates[out.rateCount++] = body[i];
     } else if (id == kDot11ElementTim && bytes >= 2) {
@@ -1339,7 +1353,41 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
 inline void scanRoundBegin(ScanList &list)
 {
   ++list.round;
+  // erhai 8e42b0e: a cancelled round can leave this number on its entries; decrement so a directed
+  // probe between full scans can still replace the discarded peak.
+  for (uint32_t i = 0; i < list.count; ++i)
+    if (list.entries[i].heardRound == list.round) --list.entries[i].heardRound;
   list.roundFrames = 0;
+}
+
+inline void scanRoundAbort(ScanList &list)
+{
+  if (!list.round) return;
+  --list.round;
+  list.roundFrames = 0;
+}
+
+// UniXNU/Ath12kWifi 24e29df (clean-room): learn regulatory alpha2 passively from the strongest
+// scanned BSS carrying a valid non-"XX" 802.11d Country IE instead of running 11D offload scans.
+inline bool wmiLearnCountryFromScan(const ScanList &list, char outAlpha2[3])
+{
+  if (!outAlpha2) return false;
+  outAlpha2[0] = outAlpha2[1] = outAlpha2[2] = 0;
+  int32_t best = -200;
+  bool found = false;
+  for (uint32_t i = 0; i < list.count; ++i) {
+    const ScanEntry &e = list.entries[i];
+    if (e.country[0] < 'A' || e.country[0] > 'Z' || e.country[1] < 'A' || e.country[1] > 'Z') continue;
+    if (e.country[0] == 'X' && e.country[1] == 'X') continue;
+    if (!found || e.rssi > best) {
+      best = e.rssi;
+      outAlpha2[0] = e.country[0];
+      outAlpha2[1] = e.country[1];
+      outAlpha2[2] = 0;
+      found = true;
+    }
+  }
+  return found;
 }
 
 inline uint32_t scanExpire(ScanList &list, uint32_t keep, const uint8_t *suspect, const uint8_t *keepBssid)

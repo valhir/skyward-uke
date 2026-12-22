@@ -354,8 +354,26 @@ int main()
     CHECK(netKeysOffer(k, gk, 40));
     CHECK(netKeysOffer(k, ig, 41));
     netKeysReset(k);
-    CHECK(!k.groupWaiting && !k.igtkWaiting && !k.pairwiseDone && k.assocRefused == 0 &&
+    CHECK(!k.groupWaiting && !k.igtkWaiting && !k.pairwiseDone && !k.groupDone && k.assocRefused == 0 &&
           k.group.key[0] == 0 && k.igtk.key[0] == 0 && k.installed == 2 && k.refused == 1);
+    // u0er/WCN7860 0450 audit: RSN authorize strictly requires BOTH PTK and GTK ACK epochs + matching vdev/index
+    CHECK(netKeysCanAuthorize(k, false));    // open network
+    CHECK(!netKeysCanAuthorize(k, true));    // neither PTK nor GTK installed
+    CHECK(netKeysOffer(k, pk, 50));
+    CHECK(netKeysNext(k, &seq) != nullptr);
+    netKeysSent(k, PIANO_WIFI_KEY_PAIRWISE, 2000, pk.index);
+    CHECK(!netKeysMatchesComplete(k, 0, 1, pk.index));      // wrong vdev
+    CHECK(!netKeysMatchesComplete(k, 0, 0, pk.index + 1));  // wrong key index
+    CHECK(netKeysMatchesComplete(k, 0, 0, pk.index));
+    CHECK(netKeysDone(k, true) == 50 && k.pairwiseDone && k.pairwiseEpoch == 1);
+    CHECK(!netKeysCanAuthorize(k, true));    // PTK only without GTK must NOT authorize!
+    CHECK(netKeysOffer(k, gk, 51));
+    CHECK(netKeysNext(k, &seq) != nullptr);
+    netKeysSent(k, PIANO_WIFI_KEY_GTK, 2100, gk.index);
+    CHECK(!netKeysCanAuthorize(k, true));    // GTK in flight
+    CHECK(netKeysMatchesComplete(k, 0, 0, gk.index));
+    CHECK(netKeysDone(k, true) == 51 && k.groupDone && k.groupEpoch == 1);
+    CHECK(netKeysCanAuthorize(k, true));     // PTK + GTK ACKs confirmed
   }
   // ---- WPA3-SAE auth relay & MFPR RSN element
   {

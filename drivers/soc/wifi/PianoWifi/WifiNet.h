@@ -496,9 +496,11 @@ struct NetKeys {
   bool pairwiseWaiting = false, groupWaiting = false, igtkWaiting = false;   // given by the client, not sent yet
   bool inFlight = false, inFlightGroup = false;
   uint8_t inFlightKind = 0;     // 0 pairwise, 1 GTK group, 2 IGTK group management
+  uint32_t inFlightIndex = 0;
   uint32_t inFlightSeq = 0;
   uint64_t inFlightAt = 0;
-  bool pairwiseDone = false;
+  bool pairwiseDone = false, groupDone = false;
+  uint32_t pairwiseEpoch = 0, groupEpoch = 0, igtkEpoch = 0;
   uint32_t assocRefused = 0, installed = 0, refused = 0;
 };
 
@@ -558,11 +560,12 @@ inline const piano_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 }
 
 // The key netKeysNext gave went out: its copy is wiped, its completion awaited.
-inline void netKeysSent(NetKeys &k, uint8_t kind, uint64_t nowMs)
+inline void netKeysSent(NetKeys &k, uint8_t kind, uint64_t nowMs, uint32_t keyIndex = 0)
 {
   k.inFlight = true;
   k.inFlightKind = kind;
   k.inFlightGroup = kind != PIANO_WIFI_KEY_PAIRWISE;
+  k.inFlightIndex = keyIndex;
   k.inFlightAt = nowMs;
   if (kind == PIANO_WIFI_KEY_IGTK) {
     k.inFlightSeq = k.igtkSeq;
@@ -586,12 +589,35 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok)
   k.inFlight = false;
   if (ok) {
     ++k.installed;
-    if (k.inFlightKind == PIANO_WIFI_KEY_PAIRWISE) k.pairwiseDone = true;
+    if (k.inFlightKind == PIANO_WIFI_KEY_PAIRWISE) {
+      k.pairwiseDone = true;
+      ++k.pairwiseEpoch;
+    } else if (k.inFlightKind == PIANO_WIFI_KEY_GTK) {
+      k.groupDone = true;
+      ++k.groupEpoch;
+    } else if (k.inFlightKind == PIANO_WIFI_KEY_IGTK) {
+      ++k.igtkEpoch;
+    }
   } else {
     ++k.assocRefused;
     ++k.refused;
   }
   return k.inFlightSeq;
+}
+
+// Verify a WMI_VDEV_INSTALL_KEY_COMPLETE event matches the serialized in-flight key (u0er/WCN7860 0450 epoch audit).
+inline bool netKeysMatchesComplete(const NetKeys &k, uint32_t expectedVdev, uint32_t evVdev, uint32_t evIndex)
+{
+  return k.inFlight && evVdev == expectedVdev && evIndex == k.inFlightIndex;
+}
+
+// Authorization gate (u0er/WCN7860 0450 audit): open networks authorize immediately; RSN networks require
+// confirmed WMI INSTALL_KEY_COMPLETE ACKs for both PTK and GTK epochs with zero pending or refused keys.
+inline bool netKeysCanAuthorize(const NetKeys &k, bool rsn)
+{
+  if (!rsn) return true;
+  return !k.inFlight && k.pairwiseDone && k.groupDone && k.pairwiseEpoch > 0 && k.groupEpoch > 0 &&
+         k.assocRefused == 0 && !k.pairwiseWaiting && !k.groupWaiting && !k.igtkWaiting;
 }
 
 // Snapshot of consumer range so the sole consumer thread may copy frame bytes and stage hardware
