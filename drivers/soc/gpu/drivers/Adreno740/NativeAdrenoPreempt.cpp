@@ -21,6 +21,8 @@ enum : uint32_t {
     RecordMagic = 0xAE399D6Eu,
     SmmuInfoMagic = 0x241350d5u,
     GmuPreemptKeepalive = 0x1f8c4,   /* a6xx_gmu.xml GMU_PWR_COL_PREEMPT_KEEPALIVE (dword offset in the GMU's window) */
+    GmuAoAhbFenceCtrl = 0x23b10,     /* a6xx_gmu.xml GMU_AO_AHB_FENCE_CTRL (0 == fence open for GX MMIO) */
+    GmuAhbFencePollLimit = 100,
     RecordCntlOffset = 16,      /* magic, info, errno, data, cntl */
     RecordRptrOffset = 20,
     RecordWptrOffset = 24,
@@ -164,6 +166,17 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
     if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,1))return false;
     keepalive_=true;
     if(io_.barrier(io_.cookie)) {releaseKeepalive();return false;}
+    /* Wait for GMU_AO_AHB_FENCE_CTRL == 0 so GX preemption register writes are not dropped. */
+    if(io_.gmu_read32) {
+        bool open=false;
+        for(unsigned i=0;i<GmuAhbFencePollLimit;++i) {
+            uint32_t fence=1;
+            if(io_.gmu_read32(io_.gmu_cookie,GmuAoAhbFenceCtrl,&fence)) {releaseKeepalive();return false;}
+            if(!fence) {open=true;break;}
+            IODelay(1);
+        }
+        if(!open) {stats_.faulted++;releaseKeepalive();return false;}
+    }
     const uint64_t info=rings_.smmu_info[ring],record=rings_.record[ring];
     event_=openEvent(ring);
     if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||
@@ -195,6 +208,33 @@ bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const
     if(io_.read32(io_.cookie,RegCpRbRptr,&rptr) || io_.read32(io_.cookie,RegCpRbWptr,&wptr))return false;
     if(rptr!=wptr)return false;
     *hw_wptr=wptr;
+    return true;
+}
+bool NativeAdrenoPreempt::rearm(uint32_t cntl)
+{
+    if(!attached_ || !armed_ || next_>=NativeAdrenoPreemptRingCount)return false;
+    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,1))return false;
+    keepalive_=true;
+    if(io_.barrier(io_.cookie))return false;
+    if(io_.gmu_read32) {
+        bool open=false;
+        for(unsigned i=0;i<GmuAhbFencePollLimit;++i) {
+            uint32_t fence=1;
+            if(io_.gmu_read32(io_.gmu_cookie,GmuAoAhbFenceCtrl,&fence))return false;
+            if(!fence) {open=true;break;}
+            IODelay(1);
+        }
+        if(!open)return false;
+    }
+    /* Clear STOP first so writing `cntl` creates a clean 0 -> 1 rising edge in CP hardware. */
+    if(io_.write32(io_.cookie,PreemptCntl,0) || io_.barrier(io_.cookie))return false;
+    const uint64_t info=rings_.smmu_info[next_],record=rings_.record[next_];
+    if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||
+        io_.write32(io_.cookie,PreemptSmmuInfo+1,(uint32_t)(info>>32)) ||
+        io_.write32(io_.cookie,PreemptRestoreAddr,(uint32_t)record) ||
+        io_.write32(io_.cookie,PreemptRestoreAddr+1,(uint32_t)(record>>32)) ||
+        io_.barrier(io_.cookie))return false;
+    if(io_.write32(io_.cookie,PreemptCntl,cntl) || io_.barrier(io_.cookie))return false;
     return true;
 }
 uint32_t NativeAdrenoPreempt::readCntl() const

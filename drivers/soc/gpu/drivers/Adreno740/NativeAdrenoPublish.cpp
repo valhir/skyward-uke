@@ -1322,7 +1322,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             NativeAdrenoAbiSubmitReply submitReply{};
             memcpy(&submitReply,output,sizeof(submitReply));
             if(submitReply.fence) {
-                g.displayHold.noteSubmit(proc_selfpid(),0,submitReply.fence);
+                const uint32_t ringIdx=g.submit?g.submit->ringIndexForFence(submitReply.fence):0u;
+                g.displayHold.noteSubmit(proc_selfpid(),ringIdx,submitReply.fence);
                 if(connection->isCompositor_)__atomic_store_n(&g.wsLastFence,submitReply.fence,__ATOMIC_RELEASE);
             }
         }

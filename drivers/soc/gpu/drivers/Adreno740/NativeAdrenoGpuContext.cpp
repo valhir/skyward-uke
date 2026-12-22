@@ -37,8 +37,16 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         /* Stage-1 input size: smmu->va_size from ID2.UBS (arm_smmu_init_domain_context: ias = smmu->va_size for AArch64 stage 1). */
         input_bits_=NativeAdrenoSmmuInputBits(report->id2);
     }
-    for(unsigned i=0;!status && i<GpuBufferCount;++i)
+    for(unsigned i=0;!status && i<GpuBufferCount;++i) {
         status=buffers_[i].allocate(kBytes[i],report->output_bits,true,kBytes[i]);
+        /* All 11 kernel BOs are written via WC mappings (gGpuCpu[0..10] in GpuPowerProbe.cpp) with explicit
+         * dsb/cache_.publish(), except buffers_[4] (GpuScratchIova) in probeBuffer(), which calls
+         * buffers_[4].publishForDevice() directly on its cacheable alias. declareSynchronized() cleans &
+         * invalidates the full CPU backing pages at bring-up so per-submit publishMapped()/publishManifest()
+         * skips redundant flushes (up to 8.5 MiB with preempt records). */
+        if(!status)status=buffers_[i].declareSynchronized();
+        buffers_[i].declareShared();
+    }
     if(!status) {
         step(Prepare);
         const uint64_t aperture=UINT64_C(1)<<input_bits_;

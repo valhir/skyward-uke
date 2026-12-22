@@ -68,6 +68,8 @@ class NativeAdrenoMemory final {
     size_t bytes_=0,span_count_=0,span_capacity_=0;
     uint32_t device_references_=0;
     bool prepared_=false,quarantined_=false,write_combined_=false,wc_reasserted_=false,system_=false,borrowed_=false,owned_=false;
+    bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
+    bool shared_=false;         /* declareShared(): mapped across multiple VMs (shared kernel buffer) */
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
 public:
@@ -123,6 +125,12 @@ public:
      * write-combined, so publishForDevice/acquireDeviceWrites have nothing left to do. release() restores the default attribute. */
     IOReturn makeWriteCombined();
     bool writeCombined() const {return write_combined_;}
+    /* After allocate(), before any device or client mapping: cleans and invalidates the full CPU backing pages on the cacheable
+     * alias so callers writing via a WC mapping or calling publishForDevice() directly avoid redundant per-submit flushes. */
+    IOReturn declareSynchronized();
+    bool synchronized() const {return synchronized_;}
+    void declareShared() {shared_=true;}
+    bool shared() const {return shared_;}
     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for system memory:
      * XNU set the pages of BOs whose views mapped their physical pages back to the default attribute as it tore a device-pager view down
      * (int-160: 123847 pages; untagged-2319cf3e5: 685208 pages, 3.8 s of submissions), while a view of a VM object maps it with the

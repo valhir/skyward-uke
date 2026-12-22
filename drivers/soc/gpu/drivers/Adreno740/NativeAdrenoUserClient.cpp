@@ -382,14 +382,22 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
         if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)
             return kIOReturnBadArgument;
     }
+    /* Never map an owner-uncached (WC/NC) IOSurface as write-back inner-shareable (WB-IS), even for RO imports. */
+    if(entry->memory.imported() && entry->memory.ownerUncached() && request->writeback)
+        return kIOReturnBadArgument;
     /* Imported memory is the owner's cacheable memory (IOSurfaces, no-copy buffers): once the board proved IO coherence, the GPU maps it
      * write-back inner-shareable (Linux's IOMMU_CACHE PTE) and the CPU caches over it need no maintenance. The GPU's own BOs stay
      * non-cacheable: their CPU view is write-combined, and a snoop could find a stale line of the kernel's cacheable alias. */
-    /* Only memory the GPU never writes is mapped coherent: sysmem passes written through write-back inner-shareable mappings stopped
-     * the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did. */
-    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+    /* Only memory the GPU never writes is mapped coherent by default: sysmem passes written through write-back inner-shareable mappings
+     * stopped the GPU inside its end-of-pass cache clean (BR and BV idle at the clean events), while non-coherent mappings never did.
+     * Owner-uncached (WC/NC) imports must NEVER be promoted to WB-IS (writeback=1, shareability=3). */
+    const bool import_uncached=entry->memory.imported() && entry->memory.ownerUncached();
+    const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u) && !import_uncached) ||
+        (!entry->memory.imported() && ownedCoherent());
+    const unsigned map_writeback=import_uncached?0u:(coherent?1u:request->writeback);
+    const unsigned map_shareability=import_uncached?2u:(coherent?3u:request->shareability);
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
-        coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
+        map_writeback,map_shareability,&handle);
     if(status)return status;
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
     if(end>window_peak_)window_peak_=end;
@@ -448,7 +456,7 @@ int32_t NativeAdrenoUserClient::submitPriority() const
 {
     if(priority_foreground_<0 && priority_background_<0)return -1;
     const int32_t role=task_get_gpu_role(current_task());
-    const bool background=role==PRIO_DARWIN_GPU_BACKGROUND || role==PRIO_DARWIN_GPU_UTILITY;
+    const bool background=role==PRIO_DARWIN_GPU_DENY || role==PRIO_DARWIN_GPU_BACKGROUND || role==PRIO_DARWIN_GPU_UTILITY;
     return background?(priority_background_>=0?priority_background_:priority_foreground_)
                      :(priority_foreground_>=0?priority_foreground_:priority_background_);
 }

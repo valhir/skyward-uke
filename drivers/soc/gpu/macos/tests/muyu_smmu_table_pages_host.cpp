@@ -204,9 +204,43 @@ static void test4kTablePagesAndRefusalQuarantine() {
     assert(gLiveDescs == 2);
 }
 
+static void testPublishTableValidatesEvenWhenWalkCoherent() {
+    resetGlobals(16384);
+    NativeAdrenoTablePages tables;
+    assert(tables.begin(40) == kIOReturnSuccess);
+    const ArmSmmu4KTablePages *prov = tables.provider();
+    uint64_t rootPa = 0;
+    volatile uint64_t *rootMap = nullptr;
+    assert(prov->allocate(prov->cookie, &rootPa, &rootMap) == 0);
+    ArmSmmu4KLiveVisibility vis{};
+    assert(NativeAdrenoBindSmmuVisibility(&tables, &vis) == kIOReturnSuccess);
+
+    native_adreno_walk_coherent[0] = 1;
+    // Valid owned 4 KiB page succeeds with dsb st only (no cache clean).
+    assert(vis.publish_table_page(vis.cookie, rootMap, 4096) == 0);
+    assert(native_adreno_walk_coherent[1] == 1);
+    assert(gCleanCalls == 0);
+    // Invalid cookie, null page, wrong size, unaligned pointer must all fail even when walk_coherent=1.
+    assert(vis.publish_table_page(nullptr, rootMap, 4096) != 0);
+    assert(vis.publish_table_page(vis.cookie, nullptr, 4096) != 0);
+    assert(vis.publish_table_page(vis.cookie, rootMap, 16384) != 0);
+    assert(vis.publish_table_page(vis.cookie, reinterpret_cast<volatile uint64_t *>(reinterpret_cast<uintptr_t>(rootMap) + 8), 4096) != 0);
+    assert(native_adreno_walk_coherent[1] == 1);
+
+    // Quarantined table set must fail publish_table_page even when walk_coherent=1.
+    gForceCompleteFail = true;
+    assert(tables.release() == kIOReturnIOError);
+    assert(tables.quarantined());
+    assert(vis.publish_table_page(vis.cookie, rootMap, 4096) != 0);
+    assert(native_adreno_walk_coherent[1] == 1);
+    gForceCompleteFail = false;
+    native_adreno_walk_coherent[0] = 0;
+}
+
 int main() {
     testHybrid16kTablePages();
     test4kTablePagesAndRefusalQuarantine();
+    testPublishTableValidatesEvenWhenWalkCoherent();
     std::printf("muyu_smmu_table_pages_host: OK\n");
     return 0;
 }
