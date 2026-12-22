@@ -15,6 +15,7 @@ constexpr uint64_t kVideoCc = 0x0aaf0000;     // DT clock-controller@aaf0000 (qc
 constexpr uint32_t kVideoCcBytes = 0x10000;   // domains are MMCX and MXC (DT power-domains, required-opps low_svs)
 constexpr uint64_t kGcc = 0x00100000;         // GCC (DpuHw.h, the same SoC block)
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;   // apps SMMU (qcom,sm8750-smmu-500, dma-coherent in the DT)
+constexpr bool kSmmuDmaCoherent = true;                         // DT apps_smmu dma-coherent + MAIR0=0xff WB-RWA ISH
 // The firmware carveout: DT reserved-memory video_mem@9899c000 (len 0x800000, no-map). Outside XNU's DRAM window
 // (0x880000000..0xb00000000, muyu-memory.json): XNU never allocates it.
 constexpr uint64_t kCarveout = 0x9899c000, kCarveoutBytes = 0x800000;

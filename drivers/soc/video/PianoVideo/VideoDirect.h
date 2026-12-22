@@ -37,6 +37,18 @@ struct Requirements {
   unsigned bitDepth = 8u;
 };
 
+constexpr bool needsCopybackOverride(bool dmaCoherent)
+{
+  // Avoid overriding IOSurface WIMG attributes to kIOMapCopybackCache on dma-coherent SMMU paths.
+  return !dmaCoherent;
+}
+
+constexpr bool needsCacheMaint(bool dmaCoherent, bool mappingCacheable)
+{
+  // Skip redundant CPU DC CIVAC flushes on dma-coherent zero-copy paths; keep them when non-coherent.
+  return !dmaCoherent && mappingCacheable;
+}
+
 constexpr Requirements requirementsFor(uint32_t width, uint32_t height, uint32_t codedW, uint32_t codedH,
                                        uint32_t cropX, uint32_t cropY, unsigned bitDepth)
 {

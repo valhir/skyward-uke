@@ -283,6 +283,14 @@ void testDirectOutputAndL3Rewrite()
   }
 
   // ModeController transitions cleanly on Direct -> FallbackCopy.
+  // Coherence guards skip redundant DC CIVAC and kIOMapCopybackCache override on dma-coherent paths.
+  CHECK(!direct::needsCopybackOverride(true));
+  CHECK(direct::needsCopybackOverride(false));
+  CHECK(!direct::needsCacheMaint(true, true));
+  CHECK(!direct::needsCacheMaint(true, false));
+  CHECK(direct::needsCacheMaint(false, true));
+  CHECK(!direct::needsCacheMaint(false, false));
+
   direct::ModeController mc;
   mc.init(direct::Policy::Auto);
   CHECK(mc.allowsDirect());

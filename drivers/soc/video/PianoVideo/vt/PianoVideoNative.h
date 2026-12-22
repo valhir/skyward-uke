@@ -35,9 +35,11 @@ struct EncPacket {
 } }
 extern "C" {
 bool piano_video_native_ready(void);
+bool piano_video_native_dma_coherent(void);
 bool piano_video_native_zc_enabled(void);
 bool piano_video_native_enc_enabled(void);
 bool piano_video_native_vp9_enabled(void);
+bool piano_video_native_av1_enabled(void);
 bool piano_video_native_hevc10_enabled(void);
 bool piano_video_native_av1_10bit_enabled(void);
 unsigned piano_video_native_active_sessions(void);
@@ -46,6 +48,7 @@ uint64_t piano_video_native_active_wired_bytes(void);
 bool piano_video_native_zc_slot_busy(uint32_t session, uint32_t slot);
 uint32_t piano_video_native_direct_mode(void);
 uint64_t piano_video_native_irq_gen(void);
+bool piano_video_native_irq_active(void);
 bool piano_video_native_irq_wait(uint64_t seenGen, uint32_t timeoutMs);
 void piano_video_native_irq_kick(void);
 bool piano_video_native_last_ebd(uint32_t session, uint64_t *token, uint64_t *us);

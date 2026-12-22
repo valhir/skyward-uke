@@ -6,6 +6,7 @@
 #include <vector>
 #include "../VideoEncode.h"
 #include "../vt/PianoVideoVTWire.h"
+#include "../vt/PianoVideoVTContract.h"
 
 static int failures = 0;
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
@@ -116,11 +117,98 @@ static void testHevcAnnexBAndWire()
   CHECK(cfg[12] == 153u);
 }
 
+static void test4KQueueSizingAndBufferReuse()
+{
+  // 1. Reply queue must be 8 MiB (old 256 KiB silently dropped 4K IDR keyframes).
+  namespace vtc = pianovideo::vtcontract;
+  CHECK(vtc::kReplyQueueBytes == 8u * 1024u * 1024u);
+  CHECK(vtc::kMaxEncSampleBytes >= 4u * 1024u * 1024u);
+  const uint32_t idr4K = 3u * 1024u * 1024u; // typical 3 MiB 4K IDR keyframe
+  const uint32_t idr4KMsg = vtc::kEncMsgOverheadBytes + vtc::kEncSbfOverheadBytes + idr4K;
+  CHECK(!vtc::encReplyFitsQueue(idr4KMsg, 256u * 1024u)); // old 256 KiB queue would drop 4K IDR
+  CHECK(vtc::encReplyFitsQueue(idr4KMsg));
+  const uint32_t maxMsg = vtc::kEncMsgOverheadBytes + vtc::kEncSbfOverheadBytes + vtc::kMaxEncSampleBytes;
+  CHECK(vtc::encReplyFitsQueue(maxMsg));
+  CHECK(!vtc::encReplyFitsQueue(vtc::kReplyQueueBytes)); // no framing headroom
+
+  // 2. SPI 174 wait replaces 1000 Hz (1 ms) polling when IRQ is armed; safe fallback when disarmed.
+  CHECK(pianovideo::encode::encWaitMs(true) >= 10u);
+  CHECK(pianovideo::encode::encWaitMs(false) >= 1u && pianovideo::encode::encWaitMs(false) < pianovideo::encode::encWaitMs(true));
+
+  // 3. ReusableBuffer allocates once across 60 steady frames, grows once for a larger 4K IDR, and releases cleanly.
+  struct Pool {
+    uint32_t allocCalls = 0, freeCalls = 0;
+    uint64_t liveBytes = 0;
+  } pool;
+  auto allocFn = [&](uint32_t n) -> uint8_t * {
+    ++pool.allocCalls;
+    pool.liveBytes += n;
+    return new uint8_t[n];
+  };
+  auto freeFn = [&](uint8_t *p, uint32_t n) {
+    ++pool.freeCalls;
+    pool.liveBytes -= n;
+    delete[] p;
+  };
+  pianovideo::encode::ReusableBuffer rb;
+  CHECK(rb.ensure(vtc::kDefaultEncAvccBytes, vtc::kMaxEncSampleBytes, allocFn, freeFn));
+  uint8_t *firstPtr = rb.data;
+  for (unsigned i = 0; i < 60u; ++i) {
+    const uint32_t sz = (i % 30u == 0u) ? (3u << 20) : (128u << 10);
+    CHECK(rb.ensure(sz, vtc::kMaxEncSampleBytes, allocFn, freeFn));
+    CHECK(rb.data == firstPtr);
+  }
+  CHECK(rb.allocs == 1u && rb.reuses == 60u && rb.grows == 0u && pool.allocCalls == 1u);
+  // Larger 5 MiB 4K IDR grows once and reuses thereafter.
+  CHECK(rb.ensure(5u << 20, vtc::kMaxEncSampleBytes, allocFn, freeFn));
+  uint8_t *grownPtr = rb.data;
+  CHECK(rb.allocs == 2u && rb.grows == 1u && pool.allocCalls == 2u && pool.freeCalls == 1u);
+  CHECK(rb.ensure(5u << 20, vtc::kMaxEncSampleBytes, allocFn, freeFn) && rb.data == grownPtr);
+  CHECK(rb.reuses == 61u);
+  // Over-cap rejected without leaking or clobbering existing buffer.
+  CHECK(!rb.ensure(vtc::kMaxEncSampleBytes + 4096u, vtc::kMaxEncSampleBytes, allocFn, freeFn));
+  CHECK(rb.data == grownPtr);
+  rb.release(freeFn);
+  CHECK(rb.data == nullptr && pool.liveBytes == 0u && pool.allocCalls == pool.freeCalls);
+}
+
+static void testEncoderCacheMaintenanceGating()
+{
+  struct CoherentHw {
+    uint32_t cleans = 0;
+    uint64_t cleanedBytes = 0;
+    bool coherent = true;
+    bool dmaCoherent() const { return coherent; }
+    void cleanToPoc(const void *, uint64_t bytes) { ++cleans; cleanedBytes += bytes; }
+  };
+  struct LegacyHw {
+    uint32_t cleans = 0;
+    uint64_t cleanedBytes = 0;
+    void cleanToPoc(const void *, uint64_t bytes) { ++cleans; cleanedBytes += bytes; }
+  };
+
+  uint8_t dummy[4096] = {};
+  CoherentHw ch;
+  ch.coherent = true;
+  pianovideo::encode::cleanDmaRangeIfNonCoherent(ch, dummy, sizeof dummy);
+  CHECK(ch.cleans == 0u && ch.cleanedBytes == 0u); // coherent skips redundant DC CIVAC
+
+  ch.coherent = false;
+  pianovideo::encode::cleanDmaRangeIfNonCoherent(ch, dummy, sizeof dummy);
+  CHECK(ch.cleans == 1u && ch.cleanedBytes == sizeof dummy); // non-coherent cleans full encoder DMA range
+
+  LegacyHw lh;
+  pianovideo::encode::cleanDmaRangeIfNonCoherent(lh, dummy, sizeof dummy);
+  CHECK(lh.cleans == 1u && lh.cleanedBytes == sizeof dummy); // unknown coherence cleans conservatively
+}
+
 int main()
 {
   testLayout();
   testAvcAnnexBAndWire();
   testHevcAnnexBAndWire();
+  test4KQueueSizingAndBufferReuse();
+  testEncoderCacheMaintenanceGating();
   if (failures) {
     std::printf("PianoVideo encode host tests: %d failed\n", failures);
     return 1;
