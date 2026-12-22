@@ -669,7 +669,7 @@ private:
     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
     uint64_t fFramePropIntervalAbs = 0;
     uint64_t fFramesSelectedPublished = 0, fFramesSelectedPublishedAbs = 0;
-    volatile uint64_t fPresentedPublished = 0, fFramesShownPublishedAbs = 0;
+    uint64_t fPresentedPublished = 0, fFramesShownPublishedAbs = 0;
     // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
     // rectangles, not 27 MB. After each such frame kAuditPoints panel pixels outside the region are compared with the new frame; one
@@ -1993,9 +1993,9 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             setProperty("frames-selected", fFrames, 64);
         }
         const uint64_t shownNow = __atomic_load_n(&fPresented, __ATOMIC_ACQUIRE);
-        if (shownNow != __atomic_load_n(&fPresentedPublished, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&fPresentedPublished, shownNow, __ATOMIC_RELEASE);
-            __atomic_store_n(&fFramesShownPublishedAbs, reportNow, __ATOMIC_RELEASE);
+        if (shownNow > fPresentedPublished) {
+            fPresentedPublished = shownNow;
+            fFramesShownPublishedAbs = reportNow;
             setProperty("frames-shown", shownNow, 64);
             setProperty("frames-flipped", __atomic_load_n(&fPresentedFlips, __ATOMIC_ACQUIRE), 64);
             setProperty("frames-copied", __atomic_load_n(&fPresentedCopies, __ATOMIC_ACQUIRE), 64);
@@ -2079,6 +2079,17 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         fPeakFps = 0;
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
+    }
+    if (!fExternal) {
+        const uint64_t shownNow = __atomic_load_n(&fPresented, __ATOMIC_ACQUIRE);
+        if (shownNow > fPresentedPublished &&
+            gopcompose::shouldPublishFrameProperty(shownNow, reportNow, fFramesShownPublishedAbs, fFramePropIntervalAbs)) {
+            fPresentedPublished = shownNow;
+            fFramesShownPublishedAbs = reportNow;
+            setProperty("frames-shown", shownNow, 64);
+            setProperty("frames-flipped", __atomic_load_n(&fPresentedFlips, __ATOMIC_ACQUIRE), 64);
+            setProperty("frames-copied", __atomic_load_n(&fPresentedCopies, __ATOMIC_ACQUIRE), 64);
+        }
     }
     const bool rawVsyncClients = !fExternal && vsyncClientsWanted();
     const bool queuedSwap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr;
@@ -3625,7 +3636,7 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
         composeJob.geometry = flipGeometry;
     const bool requestUbwc = !*flipped && (request.flags & kPianoDpuFlipFlagUbwc4);
     const bool flippedSurfaceUbwc = composeBase && composeBase == fFlippedSurface && fFlippedUbwc;
-    const bool composeBaseUbwc = !*flipped && plan.count && composeBase && !plan.tryFlip &&
+    const bool composeBaseUbwc = !*flipped && plan.count && composeBase &&
                                  !requestUbwc && !flippedSurfaceUbwc && hasGpuUbwcCompanion(composeBase);
     const bool composeBaseLayoutSafe = !composeBase ||
         gopcompose::cpuReadableBaseLayout(ioSurfacePixelFormat(composeBase),
@@ -3683,7 +3694,6 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
     if (!fExternal && (latched || copied) && job.content && job.content != fPresentedContent) {
         fPresentedContent = job.content;
         const uint64_t shown = fPresented + 1;
-        __atomic_store_n(&fPresented, shown, __ATOMIC_RELEASE);
         uint64_t latchAbs = 0;
         if ((*flipped && latched && request.latchTimeAbs) || (copied && plan.bootBack && request.latchTimeAbs)) {
             latchAbs = request.latchTimeAbs;
@@ -3696,20 +3706,11 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             const uint64_t meta = (uint64_t(uint32_t(job.content)) << 2) | (latched ? 2ull : 0ull) | 1ull;
             __atomic_store_n(&fPendingShownMeta, meta, __ATOMIC_RELEASE);
         }
-        const uint64_t flips = latched ? fPresentedFlips + 1 : fPresentedFlips;
-        const uint64_t copies = latched ? fPresentedCopies : fPresentedCopies + 1;
-        if (latched) __atomic_store_n(&fPresentedFlips, flips, __ATOMIC_RELEASE);
-        else __atomic_store_n(&fPresentedCopies, copies, __ATOMIC_RELEASE);
-        const uint64_t propNow = mach_absolute_time();
-        if (gopcompose::shouldPublishFrameProperty(shown, propNow,
-                                                   __atomic_load_n(&fFramesShownPublishedAbs, __ATOMIC_ACQUIRE),
-                                                   fFramePropIntervalAbs)) {
-            __atomic_store_n(&fFramesShownPublishedAbs, propNow, __ATOMIC_RELEASE);
-            __atomic_store_n(&fPresentedPublished, shown, __ATOMIC_RELEASE);
-            setProperty("frames-shown", shown, 64);
-            setProperty("frames-flipped", flips, 64);
-            setProperty("frames-copied", copies, 64);
-        }
+        // Publish flips/copies before advancing fPresented so the work-loop thread reads consistent
+        // monotonic totals (single-threaded setProperty prevents out-of-order IORegistry updates).
+        if (latched) __atomic_store_n(&fPresentedFlips, fPresentedFlips + 1, __ATOMIC_RELEASE);
+        else __atomic_store_n(&fPresentedCopies, fPresentedCopies + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&fPresented, shown, __ATOMIC_RELEASE);
     }
 }
 
