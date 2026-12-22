@@ -55,12 +55,43 @@ struct UfsPowerStatus {
   uint32_t hceSaved = 0, utrlbaSaved = 0, utrlbauSaved = 0, utrlrsrSaved = 0;
   bool gdscCollapsed = false;        // last suspend collapsed dual GDSCs / TCSR clkref (CX collapse vulnerable)
   bool hcRetainedLast = true;        // last resume saw HC sentinel intact (HCE.E=1 and saved regs match)
+  bool irqDisabled = false;          // GIC SPI masked for suspend/resume (polled NOP/relink while true)
   uint32_t coldRebuilds = 0;         // full controller + PHY cold rebuilds executed (spm_lvl=5 equivalent)
   uint32_t hcLosses = 0;             // resumes where HC sentinel changed (skipped DME_HIBERNATE_EXIT)
   uint32_t exitFallbacks = 0;        // resumes where Hibern8 exit/NOP failed and escalated to cold rebuild
 };
 static UfsPowerStatus gPower;
 static bool gPanicClockBlocked;
+static int32_t gPowerIrqActive = 0;
+
+// Hard MMIO guard shared by hostInterrupt() and host/test callers: false whenever clocks are gated/collapsing
+// or the sleep clock-block flag is armed.
+static inline bool hostPowerCanTouchMmio (void)
+{
+  return hostPowerClocksUp () && !__atomic_load_n (&gPanicClockBlocked, __ATOMIC_SEQ_CST);
+}
+static inline bool hostPowerInterruptEnter (void)
+{
+  if (!hostPowerCanTouchMmio ()) return false;
+  __atomic_fetch_add (&gPowerIrqActive, 1, __ATOMIC_SEQ_CST);
+  if (!hostPowerCanTouchMmio ()) {
+    __atomic_fetch_sub (&gPowerIrqActive, 1, __ATOMIC_SEQ_CST);
+    return false;
+  }
+  return true;
+}
+static inline void hostPowerInterruptLeave (void)
+{
+  __atomic_fetch_sub (&gPowerIrqActive, 1, __ATOMIC_SEQ_CST);
+}
+static inline bool hostPowerIrqActiveZero (void)
+{
+  return __atomic_load_n (&gPowerIrqActive, __ATOMIC_SEQ_CST) == 0;
+}
+static inline bool hostPowerIrqMasked (void)
+{
+  return __atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE);
+}
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
 static const char *gPowerVeto = nullptr;
 
@@ -343,11 +374,19 @@ static bool hostSuspend (void)
   gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
   step = "clock gate";
-  __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_RELEASE);
+  __atomic_store_n (&gPanicClockBlocked, true, __ATOMIC_SEQ_CST);
+  if (!hostPowerSetIrqEnabled (false)) {
+    why = "failed to disable UFS IRQ before clock gate";
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
+    (void) hostPowerSetIrqEnabled (true);
+    __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+    linkTouched = true;
+    goto relink;
+  }
+  __atomic_store_n (&gPower.irqDisabled, true, __ATOMIC_RELEASE);
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
     gPower.clocksGated = 0;
-    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_RELEASE);
     linkTouched = true;
     goto relink;
   }
@@ -362,6 +401,7 @@ static bool hostSuspend (void)
 
 relink:
   // The link may be in Hibern8 (or between): bring it back as a wake does before the queue is released.
+  // If gPower.irqDisabled is true, hostLinkRestore()/hostNop() runs polled with clocks already confirmed up.
   gPower.lastStep = step;
   gPower.lastWhy = why;
   hostPowerLog ("suspend %u: %s FAILED: %s (IS %08x HCS %08x TX %x): bringing the link back", number, step, why,
@@ -383,9 +423,18 @@ restoreAhit:
     }
   }
 release:
+  if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
+    if (gHost.hc) hostWrite (0x20, kUfsIrqUtrcs);
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
+    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+  }
   hostCpuQosResume ();
   hostHoldSet (false);
 aborted:
+  if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
+    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+  }
   ++gPower.aborts;
   gPower.abortKind = kind;
   gPower.lastStep = step;
@@ -435,7 +484,11 @@ static bool hostResume (void)
   gPower.gdscCollapsed = false;
   ++gPower.resumes;
   gPower.state = UfsPower::On;
-  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_RELEASE);
+  __atomic_store_n (&gPanicClockBlocked, false, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&gPower.irqDisabled, __ATOMIC_ACQUIRE)) {
+    if (gHost.hc) hostWrite (0x20, kUfsIrqUtrcs);
+    if (hostPowerSetIrqEnabled (true)) __atomic_store_n (&gPower.irqDisabled, false, __ATOMIC_RELEASE);
+  }
   hostCpuQosResume ();
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
