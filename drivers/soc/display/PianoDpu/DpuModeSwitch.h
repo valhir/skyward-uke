@@ -101,7 +101,12 @@ template <class Io>
 const char *sendRateGroup(Io &io, const RateGroup &group, const LinkWords &timing, bool &transmitted, bool restoring = false)
 {
   using namespace panel;
-  constexpr unsigned lo = kVActiveEnd + 4, kLeadLines = 8, kTailLines = 24;
+  // CSOT O81 (SM8635) has a 26-line VFP (vtotal=2310, kVActiveEnd=2284; 3.0-3.6 us/line).
+  // Use the tighter HS front-porch window when VFP < 40 lines; keep wider margins otherwise.
+  const bool tightVfp = timing.vtotal > kVActiveEnd && (timing.vtotal - kVActiveEnd) < 40u;
+  const unsigned lo = kVActiveEnd + (tightVfp ? 2u : 4u);
+  const unsigned kLeadLines = tightVfp ? 2u : 8u;
+  const unsigned kTailLines = tightVfp ? 4u : 24u;
   transmitted = false;
   if (!group.count || group.count > sizeof group.w / sizeof group.w[0]) return "invalid DSI rate group";
   if (!timing.htotal || timing.htotal > UINT16_MAX || timing.vtotal < lo + kLeadLines + kTailLines)

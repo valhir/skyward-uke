@@ -775,14 +775,10 @@ class Flipper {
       for (unsigned i = 0; i < path.count; ++i) {
         const PipeState &ps = path.pipe[i];
         const uint64_t b = kMdp + kPipes[ps.pipe].base;
-        if (scaleReady && (scaleChanged || forceRestore)) {
-          if (isScaled(t))
-            scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
-          else
-            scale::restore(hw, b, scaling[i]);
-        }
         const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
         if (t.ubwc) {
+          if (scaleReady && (scaleChanged || forceRestore))
+            scale::restore(hw, b, scaling[i]);
           const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
           hw.wr(b + kFetchConfig, fetchCfg);
           hw.wr(b + kSrc0Addr, t.base);
@@ -798,14 +794,22 @@ class Flipper {
         } else {
           if (restoreLinear) {
             hw.wr(b + kFetchConfig, ps.fetchConfig);
-            hw.wr(b + kSrcXy, ps.srcXy);
+            if (!(scaleReady && isScaled(t))) {
+              hw.wr(b + kSrcXy, ps.srcXy);
+              hw.wr(b + kOpMode, ps.opMode);
+            }
             hw.wr(b + kSrc2Addr, ps.src2Addr);
             hw.wr(b + kYStride1, ps.ystride1);
             hw.wr(b + kUbwcStatic, ps.ubwcStatic);
             hw.wr(b + kUnpack, ps.unpack);
-            hw.wr(b + kOpMode, ps.opMode);
           }
-          hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+          if (scaleReady && (scaleChanged || forceRestore)) {
+            if (isScaled(t))
+              scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+            else
+              scale::restore(hw, b, scaling[i]);
+          }
+          hw.wr(b + kSrc0Addr, (scaleReady && isScaled(t)) ? t.base : rectAddress(ps.offset[0], t));
           if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
           hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
           hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
@@ -928,11 +932,21 @@ class Flipper {
     cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
     cursorWarmup.resetAll();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
-    scaleReady = path.count == 4;
+    // Support both SM8635 2xViG (VIG0+VIG1) and SM8750 4xViG full-panel QSEED scaling paths.
+    scaleReady = (path.count == 2 || path.count == 4);
+    uint32_t qseedFailVer = 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
-      scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
-                   scale::capture(hw, kMdp + kPipes[ps.pipe].base, scaling[i], kPanelWidth, kPanelHeight);
+      const uint64_t pb = kMdp + kPipes[ps.pipe].base;
+      const bool vigOk = kPipes[ps.pipe].vig && !ps.multirect;
+      if (!vigOk) {
+        scaleReady = false;
+        break;
+      }
+      if (!scale::capture(hw, pb, scaling[i], kPanelWidth, kPanelHeight, ps.offset[0] != 0, ps.originX, ps.originY)) {
+        qseedFailVer = hw.rd(pb + 0xa00);
+        scaleReady = false;
+      }
     }
     if (scaleReady) {
       programmed = Target{};
@@ -940,8 +954,11 @@ class Flipper {
     }
     if (cfg.cursorDiagnostics || cfg.cursorCopyQos || path.cursorPlan.capable)
       for (unsigned i = 0; i < 4; ++i) bootQos[i] = readQos(kMdp + kPipes[i].base);
-    hw.note("QSEED full-panel scaling: %s; hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+    hw.note("QSEED full-panel scaling (%ux pipes): %s%s (qseed-ver=%#x); hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+            path.count,
             scaleReady ? "ready" : "unsupported boot geometry",
+            (!scaleReady && qseedFailVer) ? " [version mismatch]" : "",
+            qseedFailVer,
             (cfg.cursorEnabled && path.cursorPlan.capable) ? "ready" : !cfg.cursorEnabled ? "off" : "no spare pipes",
             path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[0].pipe].name : "-",
             path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[1].pipe].name : "-",

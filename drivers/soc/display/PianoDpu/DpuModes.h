@@ -247,9 +247,34 @@ struct RateGroup {
   DcsWrite w[4];
   unsigned count = 0;
 };
-// SM8635 CSOT O81 modes with matching vertical sync + back porch need no DCS rate-group write.
-inline bool sameGroup(const Mode &a, const Mode &b) { return a.vsync == b.vsync && a.vbp == b.vbp; }
-inline RateGroup rateGroup(const Mode &, bool) { return {}; }
+// CSOT O81 (42_02_0b) timing-switch-video-command payloads from muyu-live-fdt.dtb:
+//   - timing@120 (mi,mdss-dsi-supported-fps-list = <120 60>):  ff 10, fb 01, b2 91, b3 40
+//   - timing@144 (mi,mdss-dsi-supported-fps-list = <144>):     ff 10, fb 01, b2 00, b3 00
+//   - timing@90  (mi,mdss-dsi-supported-fps-list = <90 50 48 30>): ff 10, fb 01, b2 00, b3 80
+// Note: DTS encodes each 2-byte payload as dtype 0x39 with batch flag 0x40 on the first 3 packets;
+// sendRateGroup() transmits the identical 1-param DCS writes via bonded FIFO shortWrite() (dtype 0x15).
+// 120 <-> 60 Hz share group 0 (no DCS command needed, pure VFP switch).
+inline unsigned rateGroupId(const Mode &m)
+{
+  if (m.hz == 144u) return 1u;
+  if (m.hz == 90u || m.hz == 50u || m.hz == 48u || m.hz == 30u) return 2u;
+  return 0u;   // 120 / 60 Hz
+}
+inline bool sameGroup(const Mode &a, const Mode &b)
+{
+  return a.vsync == b.vsync && a.vbp == b.vbp && rateGroupId(a) == rateGroupId(b);
+}
+inline RateGroup rateGroup(const Mode &m, bool)
+{
+  switch (rateGroupId(m)) {
+    case 1u:  // timing@144
+      return {{{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x00u}, {0xb3u, 0x00u}}, 4u};
+    case 2u:  // timing@90 (90/50/48/30 Hz)
+      return {{{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x00u}, {0xb3u, 0x80u}}, 4u};
+    default:  // timing@120 (120/60 Hz)
+      return {{{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x91u}, {0xb3u, 0x40u}}, 4u};
+  }
+}
 
 } // namespace modes
 } // namespace pianodpu

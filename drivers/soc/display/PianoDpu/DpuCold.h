@@ -49,11 +49,16 @@ constexpr PanelSleepLevel resolvePanelSleepLevel(unsigned bootArg)
 }
 
 // -------------------------------------------------------------------------------- fail-closed SM8635 verification gates
-// Flip to true ONLY after live SM8635 readback/qualification confirms the exact register offsets / init bytes.
+// Flip to true ONLY after live SM8635 readback/DT/qualification confirms the exact register offsets / init bytes.
+//   - kO81InitCommandsVerified: true — exact byte-for-byte table extracted from muyu-live-fdt.dtb
+//     (qcom,mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid timing@120/timing@144/timing@90, verified by dpu_cold_o81_host).
+//   - kCliffsPllOffsetsVerified / kCliffsAuxClocksVerified / kCliffsGdscCfgVerified: false — live dispcc@0af00000
+//     MMIO readback is pending (muyu-live-fdt.dtb names qcom,cliffs-dispcc and qcom,support-cfg-gdscr without
+//     explicit PLL0/PLL1, aux RCG, or CFG_GDSCR offset properties).
 constexpr bool kCliffsPllOffsetsVerified = false;
 constexpr bool kCliffsAuxClocksVerified = false;
 constexpr bool kCliffsGdscCfgVerified = false;
-constexpr bool kO81InitCommandsVerified = false;
+constexpr bool kO81InitCommandsVerified = true;
 
 // ------------------------------------------------------------------------------- CSOT O81 panel facts (muyu-live-fdt.dtb)
 // qcom,mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid
@@ -80,16 +85,75 @@ constexpr ResetStep kO81ResetSeq[4] = {
     {true, 15u},
 };
 
-// qcom,mdss-dsi-off-command: DCS 0x28 (20 ms), 0x10 (100 ms), 0x4f (deep standby, 0 ms; Level 2 only).
-// qcom,mdss-dsi-on-command tail: DCS 0x11 (120 ms), 0x29 (10 ms conservative margin).
+// qcom,mdss-dsi-off-command: <0x5000000 0x14000128 0x5000000 0x64000110 0x5000000 0x14f>
+//   (DCS 0x28 display-off wait 20 ms, 0x10 sleep-in wait 100 ms, 0x4f deep standby wait 0 ms; Level 2 only).
+// qcom,mdss-dsi-on-command tail: DCS 0x11 (wait 120 ms), 0x29 (wait 0 ms in DTS; 10 ms conservative margin).
+struct OffStep {
+  uint8_t cmd;
+  uint32_t waitMs;
+};
 constexpr uint8_t kDcsDeepStandby = 0x4fu;
 constexpr uint32_t kO81DisplayOffMs = 20u;
 constexpr uint32_t kO81SleepInMs = 100u;
 constexpr uint32_t kO81DeepStandbyMs = 0u;
 constexpr uint32_t kO81SleepOutMs = 120u;
 constexpr uint32_t kO81DisplayOnMs = 10u;
+constexpr OffStep kO81OffCommands[3] = {
+    {panel::kDcsDisplayOff, kO81DisplayOffMs},
+    {panel::kDcsSleepIn, kO81SleepInMs},
+    {kDcsDeepStandby, kO81DeepStandbyMs},
+};
 constexpr uint32_t kO81VdoBpp = 30u;                 // qcom,mdss-dsi-bpp = <0x1e>
 constexpr uint64_t kO81ClockRateHz = 1189190000ULL;  // qcom,mdss-dsi-panel-clockrate = <0x46e19970>
+
+// Exact CSOT O81 (42_02_0b) timing-switch-video-command payloads from muyu-live-fdt.dtb:
+//   timing@120 (120/60 Hz): <0x39000040 0x2ff 0x10390000 0x40000002 0xfb013900 0x400000 0x2b29139 0x00 0x2b340>
+//   timing@144 (144 Hz):    <0x39000040 0x2ff 0x10390000 0x40000002 0xfb013900 0x400000 0x2b20039 0x00 0x2b300>
+//   timing@90  (90/50/30):  <0x39000040 0x2ff 0x10390000 0x40000002 0xfb013900 0x400000 0x2b20039 0x00 0x2b380>
+struct TimingSwitchWrite {
+  uint8_t reg;
+  uint8_t val;
+};
+constexpr TimingSwitchWrite kO81TimingSwitch120[4] = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x91u}, {0xb3u, 0x40u}};
+constexpr TimingSwitchWrite kO81TimingSwitch144[4] = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x00u}, {0xb3u, 0x00u}};
+constexpr TimingSwitchWrite kO81TimingSwitch90[4]  = {{0xffu, 0x10u}, {0xfbu, 0x01u}, {0xb2u, 0x00u}, {0xb3u, 0x80u}};
+
+// Exact CSOT O81 (42_02_0b) qcom,mdss-dsi-on-command body (106 commands, 346 bytes, all dtype 0x39, wait 0 ms)
+// from muyu-live-fdt.dtb qcom,mdss_dsi_o81_42_02_0b_dualdsi_dsc_vid/qcom,mdss-dsi-display-timings/timing@120.
+// Format: length-prefixed [len, cmd, params...]. Trailing DCS 0x11 (wait 120 ms) and 0x29 (wait 0 ms in DTS;
+// 10 ms conservative margin in panelOn()) are sent immediately after this table by panelOn().
+// timing@144 differs only in the last two commands (b3 00, b2 00); timing@90 differs only in (b3 80, b2 00).
+constexpr unsigned kO81InitCommandCount120 = 106u;
+constexpr uint8_t kO81InitCommands120[] = {
+    2u, 0xffu, 0x27u,  2u, 0xfbu, 0x01u,  2u, 0xd0u, 0x31u,  2u, 0xd1u, 0x20u,
+    2u, 0xd2u, 0x38u,  2u, 0xdeu, 0x43u,  2u, 0xdfu, 0x02u,  3u, 0x08u, 0x24u, 0x0au,
+    3u, 0x0cu, 0x1eu, 0x00u,  3u, 0x10u, 0x1eu, 0x00u,  3u, 0x80u, 0x57u, 0x09u,  3u, 0x84u, 0x2du, 0x00u,
+    3u, 0x88u, 0x2du, 0x00u,  2u, 0xffu, 0x23u,  2u, 0xfbu, 0x01u,  2u, 0x00u, 0x80u,
+    2u, 0x01u, 0x84u,  2u, 0x05u, 0xf6u,  2u, 0x06u, 0x02u,  2u, 0x11u, 0x03u,
+    2u, 0x12u, 0x2au,  2u, 0x15u, 0xd0u,  2u, 0x16u, 0x16u,  2u, 0x29u, 0x0au,
+    2u, 0x30u, 0xffu,  2u, 0x31u, 0xfeu,  2u, 0x32u, 0xfdu,  2u, 0x33u, 0xfbu,
+    2u, 0x34u, 0xf8u,  2u, 0x35u, 0xf5u,  2u, 0x36u, 0xf3u,  2u, 0x37u, 0xf2u,
+    2u, 0x38u, 0xf2u,  2u, 0x39u, 0xf2u,  2u, 0x3au, 0xefu,  2u, 0x3bu, 0xecu,
+    2u, 0x3du, 0xe9u,  2u, 0x3fu, 0xe5u,  2u, 0x40u, 0xe5u,  2u, 0x41u, 0xe5u,
+    2u, 0x2au, 0x13u,  2u, 0x45u, 0xffu,  2u, 0x46u, 0xf4u,  2u, 0x47u, 0xe7u,
+    2u, 0x48u, 0xdau,  2u, 0x49u, 0xcdu,  2u, 0x4au, 0xc0u,  2u, 0x4bu, 0xb3u,
+    2u, 0x4cu, 0xb1u,  2u, 0x4du, 0xb1u,  2u, 0x4eu, 0xb1u,  2u, 0x4fu, 0x95u,
+    2u, 0x50u, 0x79u,  2u, 0x51u, 0x5cu,  2u, 0x52u, 0x58u,  2u, 0x53u, 0x58u,
+    2u, 0x54u, 0x58u,  2u, 0xffu, 0x23u,  2u, 0xfbu, 0x01u,  2u, 0x58u, 0xffu,
+    2u, 0x59u, 0xfbu,  2u, 0x5au, 0xf7u,  2u, 0x5bu, 0xf3u,  2u, 0x5cu, 0xefu,
+    2u, 0x5du, 0xe3u,  2u, 0x5eu, 0xd9u,  2u, 0x5fu, 0xd7u,  2u, 0x60u, 0xd7u,
+    2u, 0x61u, 0xd7u,  2u, 0x62u, 0xc9u,  2u, 0x63u, 0xb9u,  2u, 0x64u, 0xacu,
+    2u, 0x65u, 0xaau,  2u, 0x66u, 0xaau,  2u, 0x67u, 0xaau,  2u, 0xffu, 0x25u,
+    2u, 0xfbu, 0x01u,  2u, 0x0fu, 0x20u,  2u, 0xffu, 0x2au,  2u, 0xfbu, 0x01u,
+    2u, 0xc4u, 0x82u,  2u, 0xffu, 0x26u,  2u, 0xfbu, 0x01u,  2u, 0x3bu, 0x06u,
+    2u, 0x4bu, 0x06u,  2u, 0xffu, 0x22u,  2u, 0xfbu, 0x01u,  2u, 0xc4u, 0x06u,
+    2u, 0xffu, 0xf0u,  2u, 0xfbu, 0x01u,  2u, 0xfau, 0x05u,  2u, 0x76u, 0x16u,
+    2u, 0xffu, 0x20u,  2u, 0xfbu, 0x01u,  2u, 0x30u, 0x00u,  2u, 0xffu, 0x10u,
+    2u, 0xfbu, 0x01u,  3u, 0x51u, 0x0fu, 0xffu,  2u, 0x53u, 0x24u,  7u, 0x3bu, 0x03u, 0x94u, 0x1au, 0x04u, 0x04u, 0x00u,
+    2u, 0x90u, 0x03u,  17u, 0x91u, 0xabu, 0x28u, 0x00u, 0x18u, 0xd2u, 0x00u, 0x02u, 0xb2u, 0x02u, 0x9fu, 0x00u, 0x0bu, 0x04u, 0x86u, 0x02u, 0xdcu,  3u, 0x92u, 0x10u, 0xf0u,  2u, 0x9du, 0x01u,
+    2u, 0xb3u, 0x40u,  2u, 0xb2u, 0x91u,
+};
+static_assert(sizeof(kO81InitCommands120) == 346u, "CSOT O81 120 Hz init command table size mismatch");
 
 // TLMM pin registers (CFG +0: func[5:2], OE bit 9; IN_OUT +4: output bit 1).
 constexpr uint64_t pinCfg(unsigned gpio) { return kTlmm + uint64_t(kTlmmStride) * gpio; }
@@ -287,6 +351,8 @@ struct OnCommands {
   const uint8_t *data = nullptr;   // length-prefixed DCS writes: [len, cmd, params...], repeated `count` times
   unsigned count = 0;
 };
+
+constexpr OnCommands o81OnCommands120() { return {kO81InitCommands120, kO81InitCommandCount120}; }
 
 constexpr unsigned kMaxAonWords = 8u;
 
