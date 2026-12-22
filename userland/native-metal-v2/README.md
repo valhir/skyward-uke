@@ -6,7 +6,7 @@
 - **PR #96 (`a21c97d`)**：Turnip/Metal 对齐的并行着色器编译 + single-flight 去重（`nm_air_shader_clone`、`std::shared_ptr<NmAirCompiler>`、`_airInFlight` / `_airInFlightMu`）。
 - **PR #95 (`f99ddcd`)**：锁外 `clean_dcache_range_unlocked`、`plan_msaa_sysmem_clear_prepass()` 的 `sample_count > 1` 守卫、RW buffer 一致性修复、`ResourceLeaseSet::recent` `64 → 256`、`logical_size_bytes` 私有 UBWC4 池化、`supportsBackgroundAppRole`、以及 IOKit `QUERY` `params_flags` `DPU_UBWC_MODE_SHIFT`（bits `10..11`，取代沙盒易拒的 `machdep.opd2404_dpu_ubwc_scanout` sysctl 主路径）。
 
-`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致（当前 **21** 个 NativeMetal 补丁）。Mesa `ir3` 补丁位于 [`mesa-patches/`](mesa-patches/)（当前 **6** 个，见 [`mesa-patches/README.md`](mesa-patches/README.md)）。
+`patches/series` 定义应用顺序；`pins/native-metal-v2.lock.toml` 的 `[nativemetal].patches` 与之逐项、同序一致（当前 **22** 个 NativeMetal 补丁；原 `0016` 因存在 3 处已证实正确性缺陷已从 `series` 移除）。Mesa `ir3` 补丁位于 [`mesa-patches/`](mesa-patches/)（当前 **6** 个，见 [`mesa-patches/README.md`](mesa-patches/README.md)）。
 
 | 序号 | 文件 | 主题 |
 | --- | --- | --- |
@@ -24,13 +24,14 @@
 | 0012 | `0012-feat-air-bump-compiler-revision-for-0011-and-prefer-.patch` | 为 `0011` 升版编译器修订并优先读取只读缓存 |
 | 0013 | `0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch` | 超出 W64 寄存器的图形着色器回退 spill |
 | 0014 | `0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch` | 为 Mesa `ir3` 优化补丁升级缓存修订标签 |
-| 0015 | `0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch` | 为 FB-fetch GMEM pass 启用 HW-VSC 保留 |
-| 0016 | `0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch` | 裁剪跨 pass 死瞬态 store 为 `DontCare` |
+| 0015 | `0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch` | 为 FB-fetch GMEM pass 启用 HW-VSC 保留（由 `0022` 改为默认关闭、仅 `NATIVE_METAL_ENABLE_A735_FB_VSC=1` 显式开启） |
 | 0017 | `0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch` | 池化 CB slot/retain 表、扩展 `useMemo[64]`、精简 compute `useResource` |
 | 0018 | `0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch` | 增加 `UCHE_CACHE_WAYS`、`RB_UNKNOWN_8E09` 与 GMEM depth CCU A/B 开关 |
 | 0019 | `0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch` | 增加 `NM_AIR_A735_PREAMBLE_CONSTS` / `NM_AIR_A735_EARLY_PREAMBLE` A/B 开关及紧凑 `v122` 标签 |
 | 0020 | `0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch` | 移植 `yzddmr6/onepluspad-2pro-macos` `5310534` (MIT) 的 `FPCommandBuffer{Created,Committed,Scheduled,Completed}` C hook 兜底（经 `dlsym` 零额外链接参数解析，含 `mach_absolute_time` 换算与 `_fpCompleted` 单次完成保护；`FPMTLMetricsServiceInternal` 存在时不重复上报） |
 | 0021 | `0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch` | 将 `nm_air_compiler_revision()` 由 `air-to-nir-v122-*` 升至 `air-to-nir-v123-*`，使旧 AIR 缓存失效以匹配新增 Mesa `ir3` 补丁 `0004`–`0006` |
+| 0022 | `0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch` | PR #91（`UCHE_CACHE_WAYS=0x0`、`emit_a740_sysmem_clear_sync` 完整 `CCU_RESOLVE_CLEAN + CACHE_CLEAN + WMW + WFI + CACHE_INVALIDATE7`）、PR #98（`BRANCHSTACK <= 64`）、A735 6 点 barrier/sync 与 `vsc_bo` 分配、`synchronizeResource:` UCHE 失效、`a740_ubwc_uche_ok` 默认关闭、以及 `0015` FB-fetch GMEM 改为默认 SYSMEM（`NATIVE_METAL_ENABLE_A735_FB_VSC=1` opt-in） |
+| 0023 | `0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch` | 禁用伪 XR10（`supportsExtendedXR10Formats` 返回 `NO`）、修复复用纹理脏像素泄漏（默认 zero-clear，`<32K px` `MTLHeap` 走 UBWC4 GPU-timeline 初始化）、3D `depthPlane` UBWC4 元数据复制、`MTLCompareFunctionNever` 返回 `0.0`、逐位精确 `BLIT_COPY_TEXTURE`、`unnormalized_coords`/LOD clamp、`GENERATE_MIPMAPS` 双线性 `SRC_XMAX/YMAX`、`air_to_nir` `f16` 舍入后缀与 16-bit smooth/noperspective varying 宽度，并升版编译器缓存标签至 `air-to-nir-v124-z31-*` |
 
 ## FD735 `load_shader_consts_via_preamble` 说明
 

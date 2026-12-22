@@ -22,12 +22,13 @@ patches = [
     "userland/native-metal-v2/patches/0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch",
     "userland/native-metal-v2/patches/0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch",
     "userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch",
-    "userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch",
     "userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch",
     "userland/native-metal-v2/patches/0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch",
     "userland/native-metal-v2/patches/0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch",
     "userland/native-metal-v2/patches/0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch",
     "userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch",
+    "userland/native-metal-v2/patches/0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch",
+    "userland/native-metal-v2/patches/0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch",
 ]
 
 [nativemetal_reference]
@@ -73,13 +74,14 @@ sha256 = "afe6af1278872b659dfb43902781a568ea67348076b9e808beadddeb4cdca782"
 "userland/native-metal-v2/patches/0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch" = "9cf6d38862afc3433783a6fe5c7b4e36693e528ef0ea9aa2961e9887c3a5fdac"
 "userland/native-metal-v2/patches/0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch" = "9eb2c28493a136cda7bf34c3af597d01dde1cb1f230748ee6fa6aec74570f6dc"
 "userland/native-metal-v2/patches/0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch" = "c91eabd96b78893bc0c774a12fbfea09e1b5284ada6ba64da943f6a3ac8cba68"
-"userland/native-metal-v2/patches/0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch" = "167002213d8e0a3cec26c6458f54e0ce06267020931911b1c6673c30aac6cbee"
 "userland/native-metal-v2/patches/0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch" = "8e25eb257a7c9cd2cdfb4c3fd7e7ff86aa5e7032c145c5a1d92e2838df78f198"
 "userland/native-metal-v2/patches/0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch" = "e90838b4c4998b4cc7324e053522eb74f155e09f0546c39df05ab2c9d011dad0"
 "userland/native-metal-v2/patches/0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch" = "c5dbf7835a99e7ef36d642136265d5850e74973ca4a6e1ded32a618fe6e10e73"
 "userland/native-metal-v2/patches/0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch" = "3167ca62bd56f47210018b93f56892edef764c808080a7f6b9eabe19c24e2745"
 "userland/native-metal-v2/patches/0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch" = "b391182787b6ebc039fbb9b7ee27f85d0b18095ef2249a5b54a6e15c5925eb56"
-"userland/native-metal-v2/patches/series" = "7542d98d3d18503446c1e4a061ee58a0fb5ecf78317eeca45af49b47f38a5e78"
+"userland/native-metal-v2/patches/0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch" = "e2e6735ded9a027b2eca683c132020a1ff0a2a47feef696541a19d03e3c82a60"
+"userland/native-metal-v2/patches/0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch" = "7510f236631affc49e6046acc9a70b79ee4d68961be2ade97b91949253ab2011"
+"userland/native-metal-v2/patches/series" = "33b8b9174ede62548564b87326486b69beac6b83be06a5fe8879cd7564cd89d5"
 "userland/native-metal-v2/mesa-patches/0001-ir3-dedup-preamble-slots.patch" = "ead7337ab92c783215af64082a5320a3f55c83b571ba879dfb56627920ed0635"
 "userland/native-metal-v2/mesa-patches/0002-ir3-fuse-subgroup-reduce-clusters.patch" = "e56b5a559c6b9d1eb4aaebf87023d0e4e343a8787c44c30095de395e59b6d859"
 "userland/native-metal-v2/mesa-patches/0003-ir3-opt-hoist-simplify-imul.patch" = "8238c4147a5345ed976b1cee641637b19f5d3780134bb1ff461c4bf5eabc7011"
