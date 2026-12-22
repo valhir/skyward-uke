@@ -4,7 +4,7 @@
 droidvm = 49
 veil = 3
 sm8750 = 23
-local = 115
+local = 116
 platform = 3
 
 [categories]
@@ -1108,4 +1108,10 @@ duplicate_check = "muyu 本仓原创修复，无重复"
 classification = "generic_k27"
 summary = "[PATCH] arm64: tighten veil/0051 guard, cache diag boot-args, and offload telemetry"
 risk = "将 veil/0051 vnode_rele_dead_past_zero 收紧为按值判断 XNU_VM_GUEST || XNU_OWNER_UNION_SYSTEMOS；缓存 exec-log/mount-log/union-hide-lower 避免热路径线性扫描 boot-args；将 droidvm/0019 timer_resync_deadlines() 诊断门控于 virt_pc_sample_period != 0；并将 MUYU_KFEAT_DEFAULT 设为 0x003Fu（默认关闭纯遥测位 6/7/8，仍可通过 muyu-kfeat 开启）"
+duplicate_check = "muyu 本仓原创修复，无重复"
+
+[patches."local/arm64-mixed16k-outside-va-round-twig.patch"]
+classification = "mixed_page"
+summary = "[PATCH] arm64: round outside-memory VA span to twig size for mixed16k"
+risk = "修复 16K 页（ARM_TT_L1_SIZE=64 GiB）下 arm_vm_init() 对外部 DRAM 跨度使用 ROUND_L1(length) 导致 arm_vm_outside_va 落至 0xffffffdf00000000（低于 0xffffffe100000000）并在 console_pstore_init() 前确定性 panic 的缺陷；改为 ROUND_TWIG(length)（4K 为 2 MiB、16K 为 32 MiB），与 arm_vm_outside_init() 对齐语义一致且 pmap_adopt_outside_page() 已通过 pmap_expand() 动态扩展缺失的 L1/L2/L3 表"
 duplicate_check = "muyu 本仓原创修复，无重复"

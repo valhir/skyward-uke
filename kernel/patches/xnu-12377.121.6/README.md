@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 190 项；另有 3 个独立平台补丁，共 193 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 115 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 191 项；另有 3 个独立平台补丁，共 194 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 116 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 115 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 116 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -88,3 +88,7 @@
 - `local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch`（`APSL-2.0`）：`ml_io_unmap()` 对齐 `trunc_page(addr)` / `round_page(addr + sz)`（`sz == 0` 直接返回），早期 `io_map()` 使用 `alloc_size = round_page(size + start_offset)`，`VM_IDLE_COMPRESS_SUBBATCH_PAGES` 改为按字节定义 `((16u * 1024u * 1024u) / PAGE_SIZE)`。
 - `local/arm64-baremetal-guards-and-hotpath-offload.patch`（`APSL-2.0`）：`veil/0051` 守卫改为按值判断 `XNU_VM_GUEST || XNU_OWNER_UNION_SYSTEMOS`；缓存 `exec-log`、`mount-log`、`union-hide-lower`；`droidvm/0019` `timer_resync_deadlines()` 诊断门控于 `virt_pc_sample_period != 0`；`MUYU_KFEAT_DEFAULT` 改为 `0x003Fu`（默认关闭纯遥测位 6/7/8，可经 `muyu-kfeat=0x01ff` 开启）。
 - 上游 `UniXNU` PR #408/#409（`c0748a3` / `2f32611`，`__NATIVE_RODATA` 映射与保护）：核查为 **N/A**。本仓构建链不使用 `XnuPrelink`（且当前 `kernel.macho` `__TEXT` 仅 `0x88000` 字节，无 `__NATIVE_RODATA` 段），暂不合入死代码。
+
+## `mixed16k` 外部 DRAM 虚拟地址对齐修复注记（`series` #191）
+
+- `local/arm64-mixed16k-outside-va-round-twig.patch`（`APSL-2.0`）：在 `osfmk/arm64/arm_vm_init.c` 将 `arm_vm_outside_va = under - ROUND_L1(length)` 改为 `ROUND_TWIG(length)`。16K 页下 `ARM_TT_L1_SIZE` 为 64 GiB，`ROUND_L1(2 GiB)` 得出 `0xffffffdf00000000 < 0xffffffe100000000`，导致在 `console_pstore_init()` 前早期确定性 panic；`arm_vm_outside_base`/`arm_vm_outside_end` 已在 `arm_vm_outside_init()` 按 `ARM_TT_TWIG_SIZE` 对齐且 `pmap_adopt_outside_page()` 动态调用 `pmap_expand()`。
