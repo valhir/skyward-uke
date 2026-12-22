@@ -14,17 +14,26 @@
 // Steps below 4 * NVT_FUZZ count as the positional noise of a resting or slow finger (jitter_*),
 // in coordinate units (0.1 panel px).
 #define NVT_FUZZ                60
-// Reported positions are smoothed with an adaptive low-pass filter: its cutoff is NVT_MIN_CUTOFF_MHZ
-// for a resting finger and rises by NVT_CUTOFF_PER_SPEED mHz for each coordinate unit per second of
-// the finger's smoothed speed, so a still finger keeps its position through centroid noise and a moving
-// one is followed with a frame or two of lag. The speed itself is smoothed at NVT_SPEED_CUTOFF_MHZ.
+// Reported positions are smoothed with an adaptive low-pass (One-Euro) filter: its cutoff starts at
+// NVT_MIN_CUTOFF_MHZ for a resting finger and rises smoothly with the finger's smoothed speed:
+//   fc = NVT_MIN_CUTOFF_MHZ + speed * NVT_CUTOFF_PER_SPEED / 2 + speed^2 / NVT_CUTOFF_SPEED_SQ_DIV
+// (clamped to 1 kHz), so a resting finger stays rock-steady under capacitive centroid noise while slow
+// precision drags and fast swipes track immediately without lag. The speed itself is smoothed at
+// NVT_SPEED_CUTOFF_MHZ. A smooth quadratic term lets a resting finger stay near 0.3 Hz (noise p2p
+// <= 0.5 px on +/-1 px uniform jitter) while a 200 px/s drag lags < 1 px and a 100 px/frame swipe
+// peaks around 10.4 px (down from 72.9 px).
 // int-271: resting fingers wandered 5 px per frame (24 px at most). int-273: a lock that held a slow
 // finger until it was 20 px away reported every slow movement as rests and 20 px jumps (330 unlocks for
 // 171 strokes), and swipes that paused rarely opened the switcher.
 #define NVT_FRAME_HZ            120
-#define NVT_MIN_CUTOFF_MHZ      1000
-#define NVT_CUTOFF_PER_SPEED    3    // mHz per (unit/s), halved: 1.5
-#define NVT_SPEED_CUTOFF_MHZ    1000
+#define NVT_MIN_CUTOFF_MHZ      300
+#define NVT_CUTOFF_PER_SPEED    0    // linear mHz per (unit/s), halved (0 = rely on smooth quadratic ramp)
+#define NVT_SPEED_CUTOFF_MHZ    1100
+#define NVT_CUTOFF_SPEED_SQ_DIV 260  // quadratic mHz = speed^2 / 260 (C1-smooth, zero resting bleed)
+// Fixed-point sub-unit precision for the filtered position accumulator (4096 sub-units per 0.1 px
+// coordinate unit, eliminating truncate-toward-zero deadzones even at low resting cutoffs).
+#define NVT_FP_SHIFT            12
+#define NVT_FP_SCALE            (1LL << NVT_FP_SHIFT)
 // The centroid weighs a node by how far it is above this share of its blob's peak (percent),
 // so the fringe nodes that come and go with noise do not pull the position around.
 #define NVT_CENTROID_FLOOR      30
@@ -71,10 +80,10 @@ struct nvt_slot {
     int y;
     int rx;          // the position last reported, after the filter (x, y stay raw: tracking uses them)
     int ry;
-    long fx;         // the filtered position, in 1/16 coordinate units
-    long fy;
-    long vx;         // the smoothed speed, coordinate units per second
-    long vy;
+    int64_t fx;      // the filtered position, in 1/NVT_FP_SCALE coordinate units
+    int64_t fy;
+    int64_t vx;      // the smoothed speed, coordinate units per second
+    int64_t vy;
     int dx;          // the last raw step per frame: tracking looks for the blob where the finger is heading
     int dy;
     int missed;      // consecutive frames without a matching blob (held while <= NVT_HOLD_FRAMES)

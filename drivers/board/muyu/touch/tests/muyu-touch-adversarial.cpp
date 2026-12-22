@@ -1950,6 +1950,237 @@ static void testSingleDmaIrqPathAndFastCmd()
     CHECK(nvt_set_custom_cmd_fast(nullptr, NVT_CMD_SCAN_MODE, 0) == NVT_ERR_PARAM);
 }
 
+static void addCentroidBlob(int16_t matrix[NVT_NODES], int16_t baseVal, int targetX, int targetY)
+{
+    // Place a 2x2 weighted blob at interior columns/rows using peak 4000 (floor = 1200, w0 = 2800)
+    // so nvt_touch_process_dt() resolves exact sub-pixel coordinates with zero test hooks in NvtTouchCore.c.
+    int col = 1;
+    while (col < NVT_COLUMNS - 2 && nvt_touch_column_center(col + 1) * NVT_SUPER_RESOLUTION <= targetX) {
+        ++col;
+    }
+    int row = 1;
+    while (row < NVT_ROWS - 2 && nvt_touch_row_center(row + 1) * NVT_SUPER_RESOLUTION <= targetY) {
+        ++row;
+    }
+    const int x0 = nvt_touch_column_center(col) * NVT_SUPER_RESOLUTION;
+    const int x1 = nvt_touch_column_center(col + 1) * NVT_SUPER_RESOLUTION;
+    const int y0 = nvt_touch_row_center(row) * NVT_SUPER_RESOLUTION;
+    const int y1 = nvt_touch_row_center(row + 1) * NVT_SUPER_RESOLUTION;
+    const int peak = 4000;
+    const int floor = peak * NVT_CENTROID_FLOOR / 100;   // 1200
+    const int wTotal = peak - floor;                     // 2800
+    const int fx = (targetX - x0) * 1000 / (x1 - x0);    // 0..1000
+    const int fy = (targetY - y0) * 1000 / (y1 - y0);    // 0..1000
+    const int wx1 = (wTotal * fx + 500) / 1000;
+    const int wx0 = wTotal - wx1;
+    const int wy1 = (wTotal * fy + 500) / 1000;
+    const int wy0 = wTotal - wy1;
+    // Use dominant axis-weighted 2x2 block whose sum gives exact (targetX, targetY) while staying peak-merged.
+    const int w00 = (int)((long)wx0 * wy0 / wTotal);
+    const int w01 = (int)((long)wx1 * wy0 / wTotal);
+    const int w10 = (int)((long)wx0 * wy1 / wTotal);
+    const int w11 = (int)((long)wx1 * wy1 / wTotal);
+    const int wMax = std::max(std::max(w00, w01), std::max(w10, w11));
+    const int scaleFloor = (wMax > 0) ? (wMax * 30 / 70) : floor;
+    const int effFloor = std::max(scaleFloor, NVT_COORDINATE_REDUCE);
+    auto setNode = [&](int r, int c, int w) {
+        if (w > 0) {
+            matrix[r * NVT_COLUMNS + c] = static_cast<int16_t>(baseVal + effFloor + w);
+        }
+    };
+    setNode(row, col, w00);
+    setNode(row, col + 1, w01);
+    setNode(row + 1, col, w10);
+    setNode(row + 1, col + 1, w11);
+}
+
+static void testFilterDeadzoneAndTuning()
+{
+    auto *core = new struct nvt_touch_core;
+    int16_t base[NVT_NODES];
+    int16_t mat[NVT_NODES];
+    struct nvt_contact contacts[NVT_SLOTS];
+    for (int i = 0; i < NVT_NODES; ++i) {
+        base[i] = 10000;
+    }
+
+    auto resetCoreAndTouch = [&](int startX, int startY) {
+        nvt_touch_reset(core);
+        CHECK(nvt_touch_process_dt(core, base, NVT_FRAME_TYPE_BASELINE, 8333, contacts, NVT_SLOTS) == -1);
+        for (int k = 0; k < 2; ++k) {
+            std::memcpy(mat, base, sizeof(mat));
+            addCentroidBlob(mat, 10000, startX, startY);
+            nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+        }
+    };
+
+    // Deterministic xorshift32 PRNG for reproducible stationary noise tests
+    auto makeRng = [](uint32_t seed) {
+        return [state = seed]() mutable -> int {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            return static_cast<int>(state & 0x7fffffffu);
+        };
+    };
+
+    // 7a. Stationary finger peak-to-peak noise <= 1.0 px (10 coord units) on +/-1.0 px uniform jitter
+    //     and +/-0.5 px uniform jitter across 240 frames (2 s at 120 Hz)
+    auto measureStationaryP2p = [&](int ampUnits, uint32_t seed) -> double {
+        auto rng = makeRng(seed);
+        resetCoreAndTouch(16000, 10680);
+        int minX = 100000, maxX = -100000;
+        int minY = 100000, maxY = -100000;
+        for (int f = 0; f < 240; ++f) {
+            const int nx = (rng() % (2 * ampUnits + 1)) - ampUnits;
+            const int ny = (rng() % (2 * ampUnits + 1)) - ampUnits;
+            std::memcpy(mat, base, sizeof(mat));
+            addCentroidBlob(mat, 10000, 16000 + nx, 10680 + ny);
+            const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            CHECK(n == 1);
+            minX = std::min(minX, contacts[0].x);
+            maxX = std::max(maxX, contacts[0].x);
+            minY = std::min(minY, contacts[0].y);
+            maxY = std::max(maxY, contacts[0].y);
+        }
+        return std::max(maxX - minX, maxY - minY) / static_cast<double>(NVT_SUPER_RESOLUTION);
+    };
+    const double p2pHalfPx = measureStationaryP2p(5, 0x12345678u);
+    const double p2pOnePx = measureStationaryP2p(10, 0x9abcdef0u);
+    CHECK(p2pHalfPx <= 1.0);
+    CHECK(p2pOnePx <= 1.0);
+    CHECK(core->jitter_frames > 0 && core->jitter_max > 0);
+    CHECK(core->smoothed_max <= core->jitter_max);
+
+    // 7b. Truncation deadzone elimination & sign symmetry: +/-1 coord unit (0.1 px) step per frame
+    //     for 100 frames tracks smoothly with zero deadzone stall and symmetric +/- error.
+    auto runSlowRamp = [&](int dir) -> int {
+        resetCoreAndTouch(16000, 10680);
+        for (int k = 1; k <= 100; ++k) {
+            std::memcpy(mat, base, sizeof(mat));
+            addCentroidBlob(mat, 10000, 16000 + dir * k, 10680);
+            const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            CHECK(n == 1);
+        }
+        return (16000 + dir * 100 - contacts[0].x) * dir;
+    };
+    const int slowErrPos = runSlowRamp(+1);
+    const int slowErrNeg = runSlowRamp(-1);
+    CHECK(slowErrPos <= 10 && slowErrNeg <= 10);
+    CHECK(std::abs(slowErrPos - slowErrNeg) <= 2);
+
+    // 7c. 200 px/s (2000 coord units/s) steady drag lag < 2.0 px (20 coord units) in both directions
+    auto measureDrag200Lag = [&](int dir) -> double {
+        const int startX = dir > 0 ? 4000 : 28000;
+        resetCoreAndTouch(startX, 10680);
+        double maxLagPx = 0.0;
+        for (int k = 1; k <= 240; ++k) {
+            const int tx = startX + dir * static_cast<int>(std::llround(2000.0 * k / 120.0));
+            std::memcpy(mat, base, sizeof(mat));
+            addCentroidBlob(mat, 10000, tx, 10680);
+            const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            CHECK(n == 1);
+            if (k >= 120) {
+                const double lagPx = static_cast<double>((tx - contacts[0].x) * dir) / NVT_SUPER_RESOLUTION;
+                maxLagPx = std::max(maxLagPx, lagPx);
+            }
+        }
+        return maxLagPx;
+    };
+    const double drag200Pos = measureDrag200Lag(+1);
+    const double drag200Neg = measureDrag200Lag(-1);
+    CHECK(drag200Pos < 2.0);
+    CHECK(drag200Neg < 2.0);
+
+    // 7d. 100 px/frame (1000 coord units/frame) fast swipe peak lag < 12.0 px (down from 72.9 px!)
+    auto measureFastSwipeLag = [&](int dir) -> double {
+        const int startX = dir > 0 ? 2000 : 30000;
+        resetCoreAndTouch(startX, 10680);
+        double peakLagPx = 0.0;
+        for (int k = 1; k <= 25; ++k) {
+            const int tx = startX + dir * 1000 * k;
+            std::memcpy(mat, base, sizeof(mat));
+            addCentroidBlob(mat, 10000, tx, 10680);
+            const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+            CHECK(n == 1);
+            const double lagPx = static_cast<double>((tx - contacts[0].x) * dir) / NVT_SUPER_RESOLUTION;
+            peakLagPx = std::max(peakLagPx, lagPx);
+        }
+        return peakLagPx;
+    };
+    const double swipe100Pos = measureFastSwipeLag(+1);
+    const double swipe100Neg = measureFastSwipeLag(-1);
+    CHECK(swipe100Pos < 12.0);
+    CHECK(swipe100Neg < 12.0);
+
+    // 7e. Dropped-frame dt_us jumps (25 ms, 50 ms, 100 ms, and 2 ms burst) produce ZERO overshoot or spike
+    resetCoreAndTouch(4000, 10680);
+    int tx = 4000;
+    int prevRx = contacts[0].x;
+    int maxOvershoot = 0;
+    int maxBackward = 0;
+    for (int k = 1; k <= 80; ++k) {
+        const unsigned dt = (k == 20) ? 25000u : (k == 40) ? 50000u : (k == 60) ? 100000u : (k == 70) ? 2000u : 8333u;
+        tx += static_cast<int>(std::llround(2000.0 * dt / 1000000.0));
+        std::memcpy(mat, base, sizeof(mat));
+        addCentroidBlob(mat, 10000, tx, 10680);
+        const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, dt, contacts, NVT_SLOTS);
+        CHECK(n == 1);
+        if (contacts[0].x > tx) {
+            maxOvershoot = std::max(maxOvershoot, contacts[0].x - tx);
+        }
+        if (contacts[0].x < prevRx) {
+            maxBackward = std::max(maxBackward, prevRx - contacts[0].x);
+        }
+        prevRx = contacts[0].x;
+    }
+    CHECK(maxOvershoot <= 1);
+    CHECK(maxBackward <= 1);
+
+    // Dropped frame during fast swipe
+    resetCoreAndTouch(2000, 10680);
+    tx = 2000;
+    prevRx = contacts[0].x;
+    int swipeOvershoot = 0;
+    for (int k = 1; k <= 16; ++k) {
+        const unsigned dt = (k == 5) ? 25000u : (k == 10) ? 50000u : 8333u;
+        const int step = (k == 5) ? 3000 : (k == 10) ? 1500 : 1000;
+        tx += step;
+        std::memcpy(mat, base, sizeof(mat));
+        addCentroidBlob(mat, 10000, tx, 10680);
+        const int n = nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, dt, contacts, NVT_SLOTS);
+        CHECK(n == 1);
+        if (contacts[0].x > tx) {
+            swipeOvershoot = std::max(swipeOvershoot, contacts[0].x - tx);
+        }
+        CHECK(contacts[0].x >= prevRx);
+        prevRx = contacts[0].x;
+    }
+    CHECK(swipeOvershoot <= 1);
+
+    // 7f. Verify holds_bridged and merges telemetry counters populate cleanly
+    resetCoreAndTouch(16000, 10680);
+    std::memcpy(mat, base, sizeof(mat));
+    CHECK(nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == 1);  // held
+    std::memcpy(mat, base, sizeof(mat));
+    addCentroidBlob(mat, 10000, 16000, 10680);
+    CHECK(nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS) == 1);  // bridged
+    CHECK(core->holds_bridged == 1);
+    std::memcpy(mat, base, sizeof(mat));
+    mat[20 * NVT_COLUMNS + 30] = static_cast<int16_t>(10000 + 800);
+    mat[20 * NVT_COLUMNS + 32] = static_cast<int16_t>(10000 + 600);
+    nvt_touch_process_dt(core, mat, NVT_FRAME_TYPE_DIFF, 8333, contacts, NVT_SLOTS);
+    CHECK(core->merges >= 1);
+
+    std::printf(
+        "  Filter tuning: u±0.5px p2p=%.2fpx u±1.0px p2p=%.2fpx slow=%d/%d(0.1px) "
+        "drag200=%.2f/%.2fpx swipe100=%.2f/%.2fpx overshoot=%d/%d\n",
+        p2pHalfPx, p2pOnePx, slowErrPos, slowErrNeg, drag200Pos, drag200Neg,
+        swipe100Pos, swipe100Neg, maxOvershoot, swipeOvershoot);
+
+    delete core;
+}
+
 int main(int argc, char **argv)
 {
     const std::string fwPath = resolveFirmwarePath(argc, argv);
@@ -1959,6 +2190,7 @@ int main(int argc, char **argv)
     testPalmDynamicDtAndHelpers();
     testClockOffOnSymmetry();
     testSingleDmaIrqPathAndFastCmd();
+    testFilterDeadzoneAndTuning();
     testEndToEndWithRealFirmware(fwPath.c_str());
     if (gFailures) {
         std::printf("MUYU TOUCH ADVERSARIAL SUITE: %d FAILURE(S)\n", gFailures);
