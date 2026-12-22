@@ -775,14 +775,10 @@ class Flipper {
       for (unsigned i = 0; i < path.count; ++i) {
         const PipeState &ps = path.pipe[i];
         const uint64_t b = kMdp + kPipes[ps.pipe].base;
-        if (scaleReady && (scaleChanged || forceRestore)) {
-          if (isScaled(t))
-            scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
-          else
-            scale::restore(hw, b, scaling[i]);
-        }
         const uint32_t clear = t.surface && path.alpha ? kFormatAlphaEnable : 0;
         if (t.ubwc) {
+          if (scaleReady && (scaleChanged || forceRestore))
+            scale::restore(hw, b, scaling[i]);
           const uint32_t fetchCfg = (ps.fetchConfig ? (ps.fetchConfig & ~(7u << 18)) : kFetchConfigReset) | (kMdssUbwcHbbCode << 18);
           hw.wr(b + kFetchConfig, fetchCfg);
           hw.wr(b + kSrc0Addr, t.base);
@@ -798,12 +794,20 @@ class Flipper {
         } else {
           if (restoreLinear) {
             hw.wr(b + kFetchConfig, ps.fetchConfig);
-            hw.wr(b + kSrcXy, ps.srcXy);
+            if (!(scaleReady && isScaled(t))) {
+              hw.wr(b + kSrcXy, ps.srcXy);
+              hw.wr(b + kOpMode, ps.opMode);
+            }
             hw.wr(b + kSrc2Addr, ps.src2Addr);
             hw.wr(b + kYStride1, ps.ystride1);
             hw.wr(b + kUbwcStatic, ps.ubwcStatic);
             hw.wr(b + kUnpack, ps.unpack);
-            hw.wr(b + kOpMode, ps.opMode);
+          }
+          if (scaleReady && (scaleChanged || forceRestore)) {
+            if (isScaled(t))
+              scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight, t.sourceX, t.sourceY);
+            else
+              scale::restore(hw, b, scaling[i]);
           }
           hw.wr(b + kSrc0Addr, (scaleReady && isScaled(t)) ? t.base : rectAddress(ps.offset[0], t));
           if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));

@@ -1733,7 +1733,91 @@ static void testVig2xQseedScaling() {
   CHECK(m.mmio[vig0 + 0xa04] == 0u);
   CHECK(m.mmio[vig1 + 0xa04] == 0u);
 
-  // 2. Mismatched QSEED version on ViG pipe must fail closed (scaleReady = false).
+  // 2. Regression test: UBWC4 -> linear-scaled (with non-zero sourceX/sourceY and VIG1 ps.srcXy=1600) -> toBoot.
+  //    restoreLinear must NOT clobber scale::program()'s kSrcXy or kOpMode (PE override bit 31).
+  {
+    Sm8635Model um;
+    um.useVigSplash();
+    um.framePeriodUs = 8333;
+    um.mmio[vig0 + 0xa00] = scale::kQseed4Version;
+    um.mmio[vig1 + 0xa00] = scale::kQseed4Version;
+    um.mmio[vig1 + kSrc0Addr] = uint32_t(kSplash);
+    um.mmio[vig1 + kSrcXy] = kPanelWidth / 2;   // 1600 (real boot ps.srcXy on right split ViG pipe)
+    Survey su;
+    su.clocks = surveyClocks([&](uint64_t pa) { return um.rd(pa); }, &su.loads, true);
+    surveyDpu(su, [&](uint64_t pa) { return um.rd(pa); });
+    SmmuSurvey smu = surveySmmu(2, [&](uint32_t off) { return um.smmuRd(off); });
+
+    flip::Flipper<Sm8635Model> fu(um);
+    fu.pages = pageBuf.data();
+    fu.cfg.level = 4;
+    fu.cfg.ubwcEnabled = true;
+    CHECK(fu.ladder(su, smu, false));
+    CHECK(fu.path.count == 2u && fu.scaleReady);
+
+    // Step A: Unscaled UBWC4 flip.
+    int uSurf = 21, uMem = 31;
+    PianoDpuFlipRequest uReq{};
+    uReq.size = sizeof(uReq);
+    uReq.version = kPianoDpuFlipVersion;
+    uReq.surface = &uSurf;
+    uReq.memory = &uMem;
+    uReq.flags = kPianoDpuFlipFlagUbwc4;
+    uReq.format = flip::kFourccBgra;
+    uReq.planes = 2;
+    uReq.width = kPanelWidth;
+    uReq.height = kPanelHeight;
+    uReq.rowBytes = uint32_t(flip::alignUp64(kPanelWidth * 4, 256));
+    uReq.metaRowBytes = uint32_t(flip::alignUp64((kPanelWidth + 15) / 16, 64));
+    uReq.metaOffset = 0;
+    uReq.offset = 0x100000;
+    CHECK(fu.request(uReq, true) == kPianoDpuFlipShown);
+    CHECK((um.mmio[vig0 + kOpMode] & flip::kOpModeBwcEn) != 0u);
+    CHECK((um.mmio[vig1 + kOpMode] & flip::kOpModeBwcEn) != 0u);
+
+    // Step B: Transition directly UBWC4 -> linear-scaled (2134x1424 with sourceX=32, sourceY=16).
+    int lSurf = 22, lMem = 32;
+    PianoDpuFlipRequest lReq{};
+    lReq.size = sizeof(lReq);
+    lReq.version = kPianoDpuFlipVersion;
+    lReq.surface = &lSurf;
+    lReq.memory = &lMem;
+    lReq.format = flip::kFourccBgra;
+    lReq.planes = 1;
+    lReq.width = 2200u;
+    lReq.height = 1480u;
+    lReq.sourceX = 32u;
+    lReq.sourceY = 16u;
+    lReq.sourceWidth = 2134u;
+    lReq.sourceHeight = 1424u;
+    lReq.rowBytes = 2240u * 4u;
+    CHECK(fu.request(lReq, true) == kPianoDpuFlipShown);
+    const uint32_t xStep = uint32_t((uint64_t(2134u) << 21) / kPanelWidth);
+    const uint32_t expectLeftXy = (16u << 16) | 32u;
+    const uint32_t expectRightXy = (16u << 16) | (32u + uint32_t((uint64_t(kPanelWidth / 2) * xStep) >> 21));
+    CHECK(um.mmio[vig0 + kSrcXy] == expectLeftXy);
+    CHECK(um.mmio[vig1 + kSrcXy] == expectRightXy);
+    CHECK((um.mmio[vig0 + kOpMode] & flip::kOpModeBwcEn) == 0u);
+    CHECK((um.mmio[vig1 + kOpMode] & flip::kOpModeBwcEn) == 0u);
+    CHECK((um.mmio[vig0 + kOpMode] & (1u << 31)) != 0u);
+    CHECK((um.mmio[vig1 + kOpMode] & (1u << 31)) != 0u);
+    CHECK(um.mmio[vig0 + 0xa04] == scale::kOpModeBilinearOpaque);
+    CHECK(um.mmio[vig1 + 0xa04] == scale::kOpModeBilinearOpaque);
+    CHECK(um.mmio[vig0 + kSrc0Addr] == smmu::slotIova(1));
+    CHECK(um.mmio[vig1 + kSrc0Addr] == smmu::slotIova(1));
+
+    // Step C: Restore back to boot framebuffer -> exact boot kSrcXy and disabled QSEED.
+    PianoDpuFlipRequest bReq{};
+    bReq.size = sizeof(bReq);
+    bReq.version = kPianoDpuFlipVersion;
+    CHECK(fu.toBoot(bReq) == kPianoDpuFlipShown);
+    CHECK(um.mmio[vig0 + kSrcXy] == 0u);
+    CHECK(um.mmio[vig1 + kSrcXy] == kPanelWidth / 2);
+    CHECK(um.mmio[vig0 + 0xa04] == 0u);
+    CHECK(um.mmio[vig1 + 0xa04] == 0u);
+  }
+
+  // 3. Mismatched QSEED version on ViG pipe must fail closed (scaleReady = false).
   Sm8635Model bad;
   bad.useVigSplash();
   bad.mmio[vig0 + 0xa00] = 0x100au;
