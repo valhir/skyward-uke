@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <mutex>
+#include <thread>
 
 #define CHECK(cond)                                                                                    \
     do {                                                                                               \
@@ -1087,6 +1089,262 @@ void testSm8635EdgeThreePsetAndBgQosPin()
     gBgQosEcorePin = 0;
 }
 
+void testSm8635PartialDomainAndBootGovActivationLock()
+{
+    // Simulate XNU's non-recursive IOLock mutex (panics like lock_mtx.c:165 on recursive lock).
+    struct NonRecursiveIOLock {
+        bool held = false;
+        std::thread::id owner{};
+        unsigned lockCount = 0;
+        void lock()
+        {
+            CHECK(!(held && owner == std::this_thread::get_id()));
+            CHECK(!held);
+            held = true;
+            owner = std::this_thread::get_id();
+            ++lockCount;
+        }
+        void unlock()
+        {
+            CHECK(held && owner == std::this_thread::get_id());
+            held = false;
+            owner = {};
+        }
+    };
+    struct SwLockGuard {
+        NonRecursiveIOLock *lk;
+        explicit SwLockGuard(NonRecursiveIOLock *l) : lk(l) { lk->lock(); }
+        ~SwLockGuard() { lk->unlock(); }
+    };
+
+    // Exercise the exact caller->probePendingEpssDomains->resetSchedStateForEnable(false)->registerPerfcontrol
+    // contract mirrored from MuyuThermal.cpp, plus real SchedulerCallbacks.inc partial-domain behavior.
+    auto runScenario = [&](bool allDomainsFirst) {
+        NonRecursiveIOLock swLock;
+        NonRecursiveIOLock *gGovSwitchLockSim = &swLock;
+        int gCpuGovernorBootPendingSim = 1;
+        unsigned gForceThermalSampleSim = 0;
+        unsigned probeCalls = 0;
+        unsigned registerCalls = 0;
+        IOSimpleLock fcLocks[3]{};
+        uint32_t regs[3][0x100]{};
+        bool hwEnabled[3] = {true, allDomainsFirst, allDomainsFirst};
+
+        clockNow = 100000;
+        gCpuGovernor = 0;
+        gCpuDeadlineDvfs = 0;
+        gEdgeFrameRole = 0;
+        gEdgeThreePset = 0;
+        gBgQosEcorePin = 0;
+        schedState = {};
+        tracker = {};
+        frameRoleTracker = {};
+        clusterPlacementStats = {};
+        schedState.domainCount = 3u;
+        for (auto &cd : schedState.coreDomain) cd = -1;
+        for (unsigned cpu = 0; cpu < 8u; ++cpu) {
+            const int8_t d = governor::sm8635CoreDomain(cpu);
+            schedState.coreDomain[cpu] = d;
+            schedState.domainMask[d] |= uint64_t(1) << cpu;
+        }
+        for (unsigned d = 0; d < 3u; ++d) {
+            schedState.fcLock[d] = &fcLocks[d];
+            std::memset(regs[d], 0, sizeof(regs[d]));
+        }
+        tracker.halfLife = 32000ULL;
+        tracker.base = clockNow;
+        const bool srbInit[3] = {false, false, false};
+        tracker.configureSm8635(srbInit);
+        schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
+
+        const uint32_t *const lvalTables[3] = {kDom0Lval, kDom1Lval, kDom2Lval};
+        const unsigned lvalCounts[3] = {15u, 20u, 18u};
+        const unsigned coresPerDom[3] = {3u, 4u, 1u};
+        const bool domSrb[3] = {false, true, true};
+        const bool domPerCore[3] = {true, true, false};
+
+        auto refreshSrb = [&] {
+            const bool srb1 = schedState.ep[1].ready() && schedState.ep[1].srb;
+            const bool srb2 = schedState.ep[2].ready() && schedState.ep[2].srb;
+            __atomic_store_n(&tracker.bgSrbCapKhz[0], governor::kSm8635BgSrbCapKhz[0], __ATOMIC_RELEASE);
+            __atomic_store_n(&tracker.bgSrbCapKhz[1], srb1 ? governor::kSm8635BgSrbCapKhz[1] : 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&tracker.bgSrbCapKhz[2], (srb1 || srb2) ? governor::kSm8635BgSrbCapKhz[2] : 0u, __ATOMIC_RELEASE);
+        };
+
+        std::function<void()> probePending;
+        auto resetSchedStateForEnable = [&](bool doProbe) {
+            if (doProbe) probePending();
+            std::memset(tracker.cores, 0, sizeof(tracker.cores));
+            __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
+            __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+            tracker.resetDeadlineActive();
+            tracker.base = clockNow;
+            for (unsigned d = 0; d < 3u; ++d) {
+                if (!__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) ||
+                    !schedState.ep[d].ready() || !schedState.fcLock[d])
+                    continue;
+                FcGuard guard(schedState.fcLock[d]);
+                __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[0].khz, __ATOMIC_RELEASE);
+                __atomic_store_n(&schedState.sched[d].nextLevel, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&schedState.sched[d].lastUpdate, 0ull, __ATOMIC_RELEASE);
+            }
+        };
+
+        probePending = [&] {
+            // Caller MUST already hold gGovSwitchLockSim; probePendingEpssDomains never acquires it.
+            CHECK(gGovSwitchLockSim->held && gGovSwitchLockSim->owner == std::this_thread::get_id());
+            ++probeCalls;
+            bool newlyReady = false;
+            bool anyReady = false;
+            for (unsigned d = 0; d < 3u; ++d) {
+                if (__atomic_load_n(&schedState.domains[d].count, __ATOMIC_ACQUIRE) && schedState.ep[d].ready()) {
+                    anyReady = true;
+                    continue;
+                }
+                if (!hwEnabled[d]) continue;
+                governor::Domain parsed{};
+                for (unsigned i = 0; i < lvalCounts[d]; ++i) {
+                    parsed.levels[i].key = i;
+                    parsed.levels[i].value = lvalTables[d][i];
+                    parsed.levels[i].khz = lvalTables[d][i] * 19200u;
+                    parsed.levels[i].latencyUs = 30u;
+                }
+                parsed.canSet = true;
+                parsed.count = 0;
+                {
+                    FcGuard guard(schedState.fcLock[d]);
+                    schedState.domains[d] = parsed;
+                    schedState.ep[d].regs = regs[d];
+                    schedState.ep[d].perfStateOffset = 0x320u;
+                    schedState.ep[d].slots = domPerCore[d] ? coresPerDom[d] : 1u;
+                    schedState.ep[d].srb = domSrb[d];
+                    schedState.maxKhz[d] = parsed.levels[lvalCounts[d] - 1u].khz;
+                    __atomic_store_n(&schedState.curKhz[d], parsed.levels[0].khz, __ATOMIC_RELEASE);
+                    __atomic_store_n(&schedState.sched[d].nextLevel, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&schedState.sched[d].maxLevel, lvalCounts[d] - 1u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&schedState.sched[d].lastUpdate, 0ull, __ATOMIC_RELEASE);
+                    __atomic_store_n(&schedState.domains[d].count, uint8_t(lvalCounts[d]), __ATOMIC_RELEASE);
+                }
+                anyReady = true;
+                newlyReady = true;
+            }
+            if (newlyReady) {
+                refreshSrb();
+                __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
+                if (anyReady && __atomic_load_n(&gCpuGovernorBootPendingSim, __ATOMIC_ACQUIRE) != 0 &&
+                    gGovSwitchLockSim != nullptr) {
+                    if (__atomic_exchange_n(&gCpuGovernorBootPendingSim, 0, __ATOMIC_ACQ_REL) != 0 &&
+                        __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+                        __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
+                        resetSchedStateForEnable(false);
+                        __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gForceThermalSampleSim, 1u, __ATOMIC_RELEASE);
+                        registerPerfcontrol();
+                        ++registerCalls;
+                    }
+                }
+            }
+        };
+
+        // governorThread acquires gGovSwitchLock once and calls probePendingEpssDomains.
+        {
+            SwLockGuard guard(&swLock);
+            probePending();
+        }
+        CHECK(swLock.lockCount == 1u);
+        CHECK(probeCalls == 1u);
+        CHECK(registerCalls == 1u);
+        CHECK(gCpuGovernor == 1);
+        CHECK(gCpuGovernorBootPendingSim == 0);
+        CHECK(gForceThermalSampleSim == 1u);
+        CHECK(schedState.fastSwitchReady == 1u);
+
+        // Verify real SchedulerCallbacks.inc handles dom0-only safely (no div-by-zero or unready deref).
+        clockNow += 5000;
+        governor::ThreadLoad heavy{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+        perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_NONUI, &heavy};
+        perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+        gCpuDeadlineDvfs = 1;
+        gEdgeFrameRole = 1;
+        gEdgeThreePset = 1;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+        CHECK(regs[0][0x320u / 4u] == 14u); // dom0 actuated cleanly
+
+        // CPUs 3..7 with dom1/dom2 unready must be safe no-ops on EPSS MMIO.
+        governor::ThreadLoad pLoad{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+        governor::ThreadLoad xLoad{clockNow, governor::kUtilOne, governor::kUtilOne, 0, 0};
+        perfcontrol_thread_data pT{PERFCONTROL_CLASS_NONUI, &pLoad};
+        perfcontrol_thread_data xT{PERFCONTROL_CLASS_NONUI, &xLoad};
+        installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &pT, nullptr, nullptr);
+        installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &xT, nullptr, nullptr);
+        installed.state_update(QUANTUM_EXPIRY, 4, clockNow, 0, &pT, nullptr);
+        installed.state_update(QUANTUM_EXPIRY, 7, clockNow, 0, &xT, nullptr);
+        currentCpuNumber = 3;
+        perfcontrol_work_interval wi{};
+        wi.create_flags = governor::kWiTypeCaRenderServer;
+        wi.start = clockNow;
+        wi.deadline = clockNow + 8333;
+        installed.work_interval_notify(nullptr, &wi);
+        currentCpuNumber = 7;
+        installed.work_interval_notify(nullptr, &wi);
+        currentCpuNumber = 0;
+        boostInputNow();
+        if (!allDomainsFirst) {
+            CHECK(regs[1][0x320u / 4u] == 0u && regs[2][0x320u / 4u] == 0u);
+            CHECK(tracker.bgSrbCapKhz[1] == 0u && tracker.bgSrbCapKhz[2] == 0u);
+
+            // Now dom1 and dom2 come online on a later governorThread probe pass.
+            hwEnabled[1] = true;
+            hwEnabled[2] = true;
+            {
+                SwLockGuard guard(&swLock);
+                probePending();
+            }
+            CHECK(swLock.lockCount == 2u);
+            CHECK(probeCalls == 2u);
+            CHECK(registerCalls == 1u); // must NOT re-register
+            CHECK(tracker.bgSrbCapKhz[1] == governor::kSm8635BgSrbCapKhz[1]);
+            CHECK(tracker.bgSrbCapKhz[2] == governor::kSm8635BgSrbCapKhz[2]);
+
+            // Late-arriving dom1/dom2 must now actuate cleanly on csw.
+            clockNow += 5000;
+            pLoad.stamp = clockNow;
+            xLoad.stamp = clockNow;
+            installed.csw(CONTEXT_SWITCH, 3, clockNow, 0, &idleT, &pT, nullptr, nullptr);
+            installed.csw(CONTEXT_SWITCH, 7, clockNow, 0, &idleT, &xT, nullptr, nullptr);
+            CHECK(regs[1][0x320u / 4u] == 19u && regs[2][0x320u / 4u] == 17u);
+        } else {
+            CHECK(regs[1][0x320u / 4u] == 19u && regs[2][0x320u / 4u] == 17u);
+            CHECK(tracker.bgSrbCapKhz[1] == governor::kSm8635BgSrbCapKhz[1]);
+            CHECK(tracker.bgSrbCapKhz[2] == governor::kSm8635BgSrbCapKhz[2]);
+        }
+
+        // Verify sysctl toggle path (1 -> 0 -> 1) under the same non-recursive mutex.
+        {
+            SwLockGuard guard(&swLock);
+            gCpuGovernor = 0;
+            unregisterPerfcontrol();
+        }
+        {
+            SwLockGuard guard(&swLock);
+            resetSchedStateForEnable(true);
+            gCpuGovernor = 1;
+            registerPerfcontrol();
+            ++registerCalls;
+        }
+        CHECK(gCpuGovernor == 1 && registerCalls == 2u);
+
+        unregisterPerfcontrol();
+        gCpuDeadlineDvfs = 0;
+        gEdgeFrameRole = 0;
+        gEdgeThreePset = 0;
+        gBgQosEcorePin = 0;
+    };
+
+    runScenario(false); // single-domain-first (exact live winZ28-16k sequence)
+    runScenario(true);  // all-domains-ready on initial probe
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -1111,6 +1369,7 @@ int main()
     sm8635_callbacks::testSm8635DeadlineDvfsFormulaAndGating();
     sm8635_callbacks::testSm8635EdgeFrameRole();
     sm8635_callbacks::testSm8635EdgeThreePsetAndBgQosPin();
+    sm8635_callbacks::testSm8635PartialDomainAndBootGovActivationLock();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;

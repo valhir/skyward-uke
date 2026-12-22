@@ -552,8 +552,10 @@ static void refreshSm8635SrbCaps()
     __atomic_store_n(&tracker.bgSrbCapKhz[2], (srb1 || srb2) ? governor::kSm8635BgSrbCapKhz[2] : 0u, __ATOMIC_RELEASE);
 }
 
-static void resetSchedStateForEnable();
+// Caller must hold gGovSwitchLock when non-null; never acquire gGovSwitchLock here.
+static void resetSchedStateForEnable(bool probePending = true);
 
+// Caller must hold gGovSwitchLock when non-null; never acquire gGovSwitchLock here.
 static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssMaps[3])
 {
     if (!epssMaps)
@@ -647,20 +649,17 @@ static void probePendingEpssDomains(IOService *service, IOMemoryMap *const epssM
         __atomic_store_n(&schedState.fastSwitchReady, anyReady ? 1u : 0u, __ATOMIC_RELEASE);
         if (service)
             service->setProperty("CpuFastSwitchReady", anyReady);
-        if (anyReady && __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_ACQUIRE) != 0) {
-            IOLock *swLock = __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE);
-            if (swLock) {
-                IOLockLock(swLock);
-                if (__atomic_exchange_n(&gCpuGovernorBootPending, 0, __ATOMIC_ACQ_REL) != 0 &&
-                    __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
-                    __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
-                    resetSchedStateForEnable();
-                    __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
-                    __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
-                    registerPerfcontrol();
-                    IOLog("MuyuThermal: enabled scheduler-driven CPU governor from boot-arg (muyu-cpu-governor=1)\n");
-                }
-                IOLockUnlock(swLock);
+        if (anyReady && __atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_ACQUIRE) != 0 &&
+            __atomic_load_n(&gGovSwitchLock, __ATOMIC_ACQUIRE) != nullptr) {
+            // Caller already holds gGovSwitchLock (non-recursive XNU mutex).
+            if (__atomic_exchange_n(&gCpuGovernorBootPending, 0, __ATOMIC_ACQ_REL) != 0 &&
+                __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 0) {
+                resetSchedStateForEnable(false);
+                __atomic_store_n(&gCpuGovernor, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
+                registerPerfcontrol();
+                IOLog("MuyuThermal: enabled scheduler-driven CPU governor from boot-arg (muyu-cpu-governor=1)\n");
             }
         }
     }
@@ -702,9 +701,10 @@ static void initEpssSchedState(IOService *service, IOMemoryMap *const epssMaps[3
     probePendingEpssDomains(service, epssMaps);
 }
 
-static void resetSchedStateForEnable()
+static void resetSchedStateForEnable(bool probePending)
 {
-    probePendingEpssDomains(gThermalService, gEpssMaps);
+    if (probePending)
+        probePendingEpssDomains(gThermalService, gEpssMaps);
     memset(tracker.cores, 0, sizeof(tracker.cores));
     __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
@@ -1574,7 +1574,9 @@ static void governorThread(void *context, wait_result_t)
             }
             desired = limitTargets(desired, mode);
             const bool forceReapply = __atomic_exchange_n(&gForceLegacyReapply, 0u, __ATOMIC_ACQ_REL) != 0;
-            if (first || smp || at6 || at30 || desired != appliedTargets || trip || forceReapply) {
+            const bool govStillLegacy = __atomic_load_n(&gCpuGovernor, __ATOMIC_ACQUIRE) == 0;
+            if ((govStillLegacy || trip) &&
+                (first || smp || at6 || at30 || desired != appliedTargets || trip || forceReapply)) {
                 const bool verbose = !protection.fast && (first || smp || at6 || at30);
                 applyCpuEpssMapped(first ? "boot" : at6 ? "post-smp" : at30 ? "30s" : smp ? "boot-smp" : "dcvs",
                                    epssMaps, desired.pct, true, verbose, !verbose, elapsedMs >= 30000);
