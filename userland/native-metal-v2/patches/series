@@ -13,9 +13,10 @@
 0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch
 0014-feat-air-bump-cache-revision-tag-for-Mesa-ir3-opt-pa.patch
 0015-perf-a735-enable-HW-VSC-retention-for-FB-fetch-GMEM-.patch
-0016-perf-plan-trim-dead-cross-pass-transient-stores-to-D.patch
 0017-perf-objc-pool-CB-slot-retain-tables-expand-useMemo-.patch
 0018-feat-a735-add-A-B-toggles-for-UCHE_CACHE_WAYS-RB_UNK.patch
 0019-feat-air-add-A735-preamble-A-B-toggles-and-compact-v.patch
 0020-feat-objc-add-FramePacing-C-hook-fallback-for-MTL_HU.patch
 0021-feat-air-bump-compiler-revision-to-v123-for-Mesa-ir3.patch
+0022-fix-a735-PR-91-98-correctness-6-pt-barrier-sync-VSC-.patch
+0023-fix-render-air-disable-fake-XR10-zero-reused-RTs-sam.patch
