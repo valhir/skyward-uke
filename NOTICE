@@ -52,6 +52,7 @@ BSD-3-Clause
   drivers/board/muyu/audio/backend/MuyuPlayback.inc
   drivers/board/muyu/audio/reach/MuyuReachBoard.h
   drivers/board/muyu/audio/PlaybackAmps.h
+  userland/audio-mic-ns/third_party/rnnoise (RNNoise v0.1.1 @ 6cbfd53eb348a8d394e0757b4025c6ded34eb2b6; see COPYING and UPSTREAM)
 
 APSL-1.1
   drivers/common/network/include (see per-file .license notices)

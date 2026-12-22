@@ -19,7 +19,7 @@ Background: [GPU-NATIVEMETAL-V2.md](GPU-NATIVEMETAL-V2.md) §7 and [120FPS-MILES
 
 ## Lookup Order
 
-With NativeMetal V2 patches [0012](../userland/native-metal-v2/patches/0012-feat-air-cache-version-and-ro-first-lookup.patch) and [0013](../userland/native-metal-v2/patches/0013-fix-air-nospill-gfx-fallback.patch), `nm_v2_compile_air_function_ex()` resolves shaders in strict read-only-first order:
+With NativeMetal V2 patches [0012](../userland/native-metal-v2/patches/0012-feat-air-bump-compiler-revision-for-0011-and-prefer-.patch) and [0013](../userland/native-metal-v2/patches/0013-fix-air-fall-back-to-spill-for-graphics-shaders-that.patch), `nm_v2_compile_air_function_ex()` resolves shaders in strict read-only-first order:
 
 ```text
 seedPack (factory NMAIRPK1, shared mmap)

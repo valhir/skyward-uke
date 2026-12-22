@@ -365,6 +365,28 @@ def backlight_driver():
     )
 
 
+def keyboard_driver():
+    kb = DRIVERS / 'board/muyu/keyboard'
+    compile_driver(
+        'MuyuKeyboard',
+        [kb / 'MuyuKeyboard.cpp'],
+        [kb, INCLUDE, OUTPUT / 'include-shim'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=kb / 'MuyuKeyboard.json',
+    )
+
+
+def sensors_driver():
+    sn = DRIVERS / 'board/muyu/sensors'
+    compile_driver(
+        'MuyuSensors',
+        [sn / 'MuyuSensors.cpp', sn / 'SensorsCore.c'],
+        [sn, INCLUDE, OUTPUT / 'include-shim'],
+        defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
+        descriptor=sn / 'MuyuSensors.json',
+    )
+
+
 def policy_driver():
     pol = DRIVERS / 'common/policy'
     compile_driver(
@@ -716,7 +738,8 @@ def thermal_driver():
 MVP_KEXTS = (
     'ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'PianoDpu',
     'NativeGopDisplay', 'PianoNullEthernet', 'SoftwareAES', 'MuyuTouch',
-    'PianoInput', 'MuyuBacklight', 'Sm8750Policy', 'MuyuDevProxy', 'MuyuThermal', 'MuyuGpu',
+    'PianoInput', 'MuyuBacklight', 'MuyuKeyboard', 'MuyuSensors',
+    'Sm8750Policy', 'MuyuDevProxy', 'MuyuThermal', 'MuyuGpu',
     'PianoVideo', 'MuyuAdspCore', 'MuyuPower', 'PianoDwc3', 'PianoUsbHost',
     'MuyuAudioBackend', 'MuyuAudioOutput', 'PianoUsbHostStackA2', 'PianoXhciHost',
     'PianoWifi', 'PianoWifiEthernet', 'Sm8750Bluetooth',
@@ -753,6 +776,8 @@ def mvp_group(persistent=False, kexts=None):
         ('MuyuTouch', touch_driver),
         ('PianoInput', input_driver),
         ('MuyuBacklight', backlight_driver),
+        ('MuyuKeyboard', keyboard_driver),
+        ('MuyuSensors', sensors_driver),
         ('Sm8750Policy', policy_driver),
         ('MuyuDevProxy', devproxy_driver),
         ('MuyuThermal', thermal_driver),

@@ -18,6 +18,8 @@
       k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices,
       acm_fastsim=1, panic_on_crash_disabled=1, piano-nvram-log=1,
       piano-rtc=1, piano-rtc-offset=1754727358, piano-cpuidle=3
+    - GPU/Lid still explicit (outside M1-M11 defaults): sheng-gpu-timeline=1,
+      muyu-gpu-suspend=1, sm8750-policy-lid=1 (sheng-gpu-frame-hold=6 already default)
     - Deep sleep & thermal/governor: piano-sleep=1, piano-sleep-state=3,
       piano-sleep-pd=1, piano-sleep-pdc=1, piano-sleep-rpmh-flush=1,
       piano-sleep-bcm-all=1, piano-sleep-wdt=1, piano-sleep-max=45,
@@ -31,7 +33,8 @@
       piano-dpu-flip=4, piano-dpu-cursor=0, piano-dpu-pcc=2, piano-dpu-panel=2,
       native-gop-display-flip-lossless=1, native-gop-display-copy-threads=6,
       piano-dpu-clean-skip=1, piano-dpu-clean-threads=2, native-gop-display-status=1
-    - GPU/Metal (M5): sheng-gpu-timeline=1, sheng-gpu-frame-hold=6, muyu-gpu-suspend=1
+    - GPU/Metal: sheng-gpu-frame-hold=6 (already kFrameHoldLevel=6u);
+      sheng-gpu-timeline=1 and muyu-gpu-suspend=1 retained explicitly above
     - Thermal/CPUFreq/Bus (M6): muyu-cpufreq=100, muyu-cpufreq-perf=100,
       muyu-cpufreq-mid=48, muyu-cpufreq-prime=100, muyu-cpufreq-idle=15,
       muyu-cpufreq-hold-ms=300, muyu-bus-dcvs=1, muyu-rpmh-unproxy=2,
@@ -53,7 +56,7 @@
       piano-wifi-apple80211=1, piano-wifi-sheng=511, piano-wifi-native-boot=1,
       piano-wifi-boot-on=1, piano-wifi-phy=3, piano-wifi-l2-sleep=1,
       piano-wifi-aspm=1, piano-wifi-coherent=1
-    - Audio/Touch/Lid: muyu-audio=192, muyu-touch-irq=1, sm8750-policy-lid=1
+    - Audio/Touch: muyu-audio=192, muyu-touch-irq=1 (sm8750-policy-lid=1 retained above)
 -->
 <plist version="1.0">
 <dict>
@@ -124,7 +127,7 @@
 			<key>7C436110-AB2A-4BBB-A880-FE41995C9F82</key>
 			<dict>
 				<key>boot-args</key>
-				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 piano-last-reset=1 piano-last-panic=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-sleep=1 piano-sleep-state=3 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-wdt=1 piano-sleep-max=45 muyu-cpu-governor=1 muyu-thermal-performance=1 muyu-touch-doze-rearm=0</string>
+				<string>-v piano-llcc-island-live=1 kc-segment-release=1 piano-extra-ram=1 piano-last-reset=1 piano-last-panic=1 sheng-smp=1 offline-apfs-load=1 data-persist=2 data-store-flatten=1 rootauth=0 union-hide-lower=1 ca-triple-buffer=1 ca-free-wakeup=1 project-image=1 armcpu-spi-ipi=1 pstore-console=0xa7000000 pstore-console-size=0x100000 vm_compressor=4 vm_compressor_validation=0 droidvm-timebase-hz=24000000 k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd,/usr/libexec/PerfPowerServices acm_fastsim=1 panic_on_crash_disabled=1 piano-nvram-log=1 piano-rtc=1 piano-rtc-offset=1754727358 piano-cpuidle=3 piano-sleep=1 piano-sleep-state=3 piano-sleep-pd=1 piano-sleep-pdc=1 piano-sleep-rpmh-flush=1 piano-sleep-bcm-all=1 piano-sleep-wdt=1 piano-sleep-max=45 muyu-cpu-governor=1 muyu-thermal-performance=1 sheng-gpu-timeline=1 muyu-gpu-suspend=1 sm8750-policy-lid=1 muyu-touch-doze-rearm=0</string>
 			</dict>
 		</dict>
 		<key>Delete</key>
