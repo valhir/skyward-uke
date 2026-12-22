@@ -8,6 +8,7 @@
 #include "../../input/SpmiObserver.h"
 
 extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts);
+extern "C" int muyu_adsp_vrm_disable(const char *resource);
 
 namespace muyucapture {
 namespace {
@@ -277,7 +278,12 @@ int captureHardwareOn(void *owner)
             if (!rc) votes |= 1u << i;
         }
         if (s) s->setProperty("CaptureSupplyVotes", votes, 32);
-        if (rc) return fail(s, "codec supply vote failed", rc);
+        if (rc) {
+            for (unsigned j = count; j > 0; --j) {
+                if (votes & (1u << (j - 1u))) (void)muyu_adsp_vrm_disable(muyu::micboard::supply_names[j - 1u]);
+            }
+            return fail(s, "codec supply vote failed", rc);
+        }
         uint32_t observed[2] = {};
         const unsigned valid = observeCodecSupplies(observed, 2u);
         if (s) {
@@ -355,21 +361,44 @@ void setCaptureHardwareGain(int adcGain, int decGain)
 int captureHardwareOff(void *owner)
 {
     auto *s = static_cast<IOService *>(owner);
-    if (!clocksOn) return 0;
+    if (!clocksOn && !resetReleased && !railsOn) return 0;
     const char *warn = nullptr;
-    if (decimatorsOn) disableDecimators();
-    if (portTouched) {
-        portTouched = false;
-        if (!txBus.stream(false)) warn = "SoundWire port disable failed";
+    if (clocksOn) {
+        if (decimatorsOn) disableDecimators();
+        if (portTouched) {
+            portTouched = false;
+            if (!txBus.stream(false)) warn = "SoundWire port disable failed";
+        }
+        if (controlsTouched) {
+            controlsTouched = false;
+            if (!setWcdCapture(txBus, false) && !warn) warn = "WCD analog disable failed";
+        }
+        if ((txBus.version >> 24) == 2u) txBus.master.write(0x5004u, 0u);
+        if ((rxBus.version >> 24) == 2u) rxBus.master.write(0x5004u, 0u);
+        restoreClocks();
+        restorePins();
     }
-    if (controlsTouched) {
-        controlsTouched = false;
-        if (!setWcdCapture(txBus, false) && !warn) warn = "WCD analog disable failed";
+    if (resetReleased) {
+        const unsigned resetOff = muyu::micboard::lpi_reset_pin * 0x1000u;
+        bits(lpi, resetOff + 4u, 2u, 0u);
+        resetReleased = false;
+        codecPrepared = false;
     }
-    if ((txBus.version >> 24) == 2u) txBus.master.write(0x5004u, 0u);
-    if ((rxBus.version >> 24) == 2u) rxBus.master.write(0x5004u, 0u);
-    restoreClocks();
-    restorePins();
+    if (railsOn) {
+        const unsigned count = sizeof(muyu::micboard::supply_names) / sizeof(*muyu::micboard::supply_names);
+        unsigned disabled = 0;
+        bool allDisabled = true;
+        for (unsigned i = count; i > 0; --i) {
+            const int rc = muyu_adsp_vrm_disable(muyu::micboard::supply_names[i - 1u]);
+            if (!rc) disabled |= 1u << (i - 1u);
+            else {
+                allDisabled = false;
+                if (!warn) warn = "codec supply disable failed";
+            }
+        }
+        if (s) s->setProperty("CaptureSupplyDisabled", disabled, 32);
+        if (allDisabled) railsOn = false;
+    }
     if (online) {
         online = false;
         ++stops;

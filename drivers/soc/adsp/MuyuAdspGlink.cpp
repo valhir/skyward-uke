@@ -473,14 +473,23 @@ int vrmEnableImpl(const char *resource, uint32_t millivolts)
   const bool found = readCmdDb(db) && !qcom_cmd_db_find(db, MUYU_ADSP_CMD_DB_SIZE, resource, &vrm);
   IOFreeData(db, MUYU_ADSP_CMD_DB_SIZE);
   if (!found || !vrm.address) return -2;
-  if (millivolts > 0) {
-    const uint32_t addrs[3] = {vrm.address, vrm.address + 8u, vrm.address + 4u};
-    const uint32_t vals[3] = {millivolts, 7u, 1u};
-    return writeBatch(addrs, vals, 3u, resource);
-  }
-  const uint32_t addrs[2] = {vrm.address + 8u, vrm.address + 4u};
-  const uint32_t vals[2] = {7u, 1u};
-  return writeBatch(addrs, vals, 2u, resource);
+  VrmBatch batch;
+  if (!vrmEncodeEnable(vrm.address, millivolts, &batch)) return -22;
+  return writeBatch(batch.addrs, batch.vals, batch.count, resource);
+}
+
+int vrmDisableImpl(const char *resource)
+{
+  if (!resource || !resource[0]) return -22;
+  uint8_t *db = static_cast<uint8_t *>(IOMallocData(MUYU_ADSP_CMD_DB_SIZE));
+  if (!db) return -12;
+  QcomRpmhResource vrm = {};
+  const bool found = readCmdDb(db) && !qcom_cmd_db_find(db, MUYU_ADSP_CMD_DB_SIZE, resource, &vrm);
+  IOFreeData(db, MUYU_ADSP_CMD_DB_SIZE);
+  if (!found || !vrm.address) return -2;
+  VrmBatch batch;
+  if (!vrmEncodeDisable(vrm.address, &batch)) return -22;
+  return writeBatch(batch.addrs, batch.vals, batch.count, resource);
 }
 
 void dropVotes()
@@ -1329,4 +1338,9 @@ void muyu_adsp_snapshot(MuyuAdspStatus *st)
 extern "C" int muyu_adsp_vrm_enable(const char *resource, uint32_t millivolts)
 {
   return muyuadsp::vrmEnableImpl(resource, millivolts);
+}
+
+extern "C" int muyu_adsp_vrm_disable(const char *resource)
+{
+  return muyuadsp::vrmDisableImpl(resource);
 }

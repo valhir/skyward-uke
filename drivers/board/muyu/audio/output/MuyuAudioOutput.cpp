@@ -25,6 +25,8 @@ class MuyuAudioOutput : public IOService {
     bool pmSeenOn = false;
     bool pmSleeping = false;
     bool pmRequestedSleep = false;
+    bool pmStopping = false;
+    unsigned pmThreadCount = 0;
     static void publishLater(thread_call_param_t target, thread_call_param_t) {
         static_cast<MuyuAudioOutput *>(target)->publishReady();
     }
@@ -49,6 +51,10 @@ class MuyuAudioOutput : public IOService {
         const bool sleep = __atomic_load_n(&self->pmRequestedSleep, __ATOMIC_ACQUIRE);
         self->handlePower(sleep);
         self->acknowledgeSetPowerState();
+        IOLockLock(self->publishLock);
+        if (self->pmThreadCount) --self->pmThreadCount;
+        if (!self->pmThreadCount) IOLockWakeup(self->publishLock, &self->pmThreadCount, false);
+        IOLockUnlock(self->publishLock);
         self->release();
     }
 
@@ -107,9 +113,15 @@ public:
         }
         if (!pmSeenOn) return sm8750power::kAckNow;
         const bool wantSleep = (state == sm8750power::kOff);
-        if (wantSleep == pmSleeping) return sm8750power::kAckNow;
+        IOLockLock(publishLock);
+        if (pmStopping || wantSleep == pmSleeping) {
+            IOLockUnlock(publishLock);
+            return sm8750power::kAckNow;
+        }
         pmSleeping = wantSleep;
         __atomic_store_n(&pmRequestedSleep, wantSleep, __ATOMIC_RELEASE);
+        ++pmThreadCount;
+        IOLockUnlock(publishLock);
         retain();
         thread_t t = nullptr;
         if (kernel_thread_start(powerThread, this, &t) == KERN_SUCCESS) {
@@ -118,10 +130,20 @@ public:
         }
         release();
         handlePower(wantSleep);
+        IOLockLock(publishLock);
+        if (pmThreadCount) --pmThreadCount;
+        if (!pmThreadCount) IOLockWakeup(publishLock, &pmThreadCount, false);
+        IOLockUnlock(publishLock);
         return sm8750power::kAckNow;
     }
 
     void stop(IOService *provider) override {
+        if (publishLock) {
+            IOLockLock(publishLock);
+            pmStopping = true;
+            while (pmThreadCount) IOLockSleep(publishLock, &pmThreadCount, THREAD_UNINT);
+            IOLockUnlock(publishLock);
+        }
         if (pmJoined) {
             PMstop();
             pmJoined = false;

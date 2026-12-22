@@ -10,6 +10,7 @@
 #include "AmpBus.h"
 #include "MuyuAudio.h"
 #include "MuyuMicBoard.h"
+#include "MuyuAdspGlink.h"
 #include "PlaybackAmps.h"
 #include "SpeakerMix.h"
 #include "output/AudioCapture.h"
@@ -779,6 +780,27 @@ void testLimitsAndPreflight() {
     assert(pins[1] == 3u && bus.resetHigh[0] == 0u);
 }
 
+void testCaptureVrmOffSymmetry() {
+    // Verify capture supplies (bobb1, ldob7) encode symmetric enable/disable VRM batches.
+    static_assert(sizeof(muyu::micboard::supply_names) / sizeof(*muyu::micboard::supply_names) == 2u,
+                  "expected bobb1 and ldob7");
+    assert(strcmp(muyu::micboard::supply_names[0], "bobb1") == 0);
+    assert(strcmp(muyu::micboard::supply_names[1], "ldob7") == 0);
+    assert(muyu::micboard::supply_mv[0] == 0u);
+    assert(muyu::micboard::supply_mv[1] == 1800u);
+    assert(muyu::micboard::lpi_reset_pin == 12u);
+
+    for (unsigned i = 0; i < 2u; ++i) {
+        const uint32_t base = 0x40000u + i * 0x100u;
+        muyuadsp::VrmBatch en{}, dis{};
+        assert(muyuadsp::vrmEncodeEnable(base, muyu::micboard::supply_mv[i], &en));
+        assert(muyuadsp::vrmEncodeDisable(base, &dis));
+        assert(en.addrs[en.count - 1u] == base + 4u && en.vals[en.count - 1u] == 1u);
+        assert(dis.count == 2u && dis.addrs[0] == base + 4u && dis.vals[0] == 0u);
+        assert(dis.addrs[1] == base + 8u && dis.vals[1] == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -792,6 +814,7 @@ int main() {
     testSpeakerSequenceAndPump();
     testMicBoardAndWcd9395();
     testCaptureSequenceAndPump();
+    testCaptureVrmOffSymmetry();
     printf("muyu audio_host: all tests passed\n");
     return 0;
 }

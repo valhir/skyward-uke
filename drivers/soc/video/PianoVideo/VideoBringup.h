@@ -88,6 +88,15 @@ struct IdleClock {
   }
 };
 
+// Auto power-down gate for piano-video=6 when no sessions are active and IdleClock expires.
+inline bool shouldIdlePowerOff(bool coreBooted, bool quarantined, bool powerOn,
+                               unsigned activeDecoders, bool encIdle,
+                               const IdleClock &idle, uint64_t nowUs)
+{
+  return coreBooted && !quarantined && powerOn && activeDecoders == 0 && encIdle &&
+         idle.leftUs(nowUs) == 0;
+}
+
 struct Report {
   int level = 0, error = kOk, failedStep = 0;
   unsigned cycles = 0, cyclesOk = 0, resumesOk = 0, collapses = 0;

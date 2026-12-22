@@ -826,9 +826,35 @@ inline int bringUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &fw, u
 // is parked and restored. Full power-down (safeOff) is used when bring-up was incomplete.
 enum class SleepMode : uint8_t { kQuiesce = 0, kParkUart = 1 };
 
-inline SleepMode sleepMode(bool transportReady, bool controllerUp, bool btEnHigh, bool railsHeld, uint32_t baud)
+inline SleepMode sleepMode(bool transportReady, bool controllerUp, bool btEnHigh, bool railsHeld, uint32_t baud,
+                           bool forceOff = false)
 {
+  if (forceOff) return SleepMode::kQuiesce;
   return (transportReady && controllerUp && btEnHigh && railsHeld && baud != 0) ? SleepMode::kParkUart : SleepMode::kQuiesce;
+}
+
+constexpr unsigned kWakeRetryMax = 3u;
+inline bool isTransientWakeError(int btRc)
+{
+  switch (btRc) {
+  case kBtRails:
+  case kBtBtEnWrite:
+  case kBtBranch:
+  case kBtRcg:
+  case kBtLoopback:
+  case kBtTx:
+  case kBtSetup:
+  case kBtPmuLock:
+    return true;
+  default:
+    return false;
+  }
+}
+inline uint32_t wakeRetryBackoffMs(unsigned attempt)
+{
+  // Bounded exponential backoff: 100 ms, 200 ms, 400 ms.
+  const unsigned shift = attempt > 0 ? (attempt - 1u > 2u ? 2u : attempt - 1u) : 0u;
+  return 100u << shift;
 }
 
 namespace detail {

@@ -314,7 +314,7 @@ struct Model {
     } else if (addr == kAddrMmcx) {
       mmcx = data;
       event("vote mmcx " + std::to_string(data));
-      if (data < kMmcxNomL1 && !allowMmcxDrop) violation("MMCX voted below the boot display's NOM_L1 (hlvl %u)", data);
+      if (data != 0 && data < kMmcxNomL1 && !allowMmcxDrop) violation("MMCX voted below the boot display's NOM_L1 (hlvl %u)", data);
     } else if (addr == kAddrMm1) {
       mm1 = data;
       event(data == kBcmMm1On ? "mm1 on" : data == kBcmMm1Off ? "mm1 off" : "mm1 ?");
@@ -1100,10 +1100,10 @@ static void testV1Cycles()
   Model &m = *x.m;
   CHECK(x.b->rep.cyclesOk == 20 && x.b->rep.cycles == 20);
   CHECK(m.allOff());
-  // The votes: MXC up and down every cycle, MM1 on and off, MMCX sent once at the display's floor and never lowered.
+  // The votes: MXC and PianoVideo's own MMCX up and down every cycle, MM1 on and off.
   CHECK(m.count("vote mxc 4") == 20 && m.count("vote mxc 0") == 20);
   CHECK(m.count("mm1 on") == 20 && m.count("mm1 off") == 20);
-  CHECK(m.count("vote mmcx 8") == 1 && m.mmcx == kMmcxNomL1);
+  CHECK(m.count("vote mmcx 8") == 20 && m.count("vote mmcx 0") == 20 && m.mmcx == 0);
   CHECK(one.b->votes.requests == 4 && x.b->votes.requests == 80);   // rails up, MM1 on, MM1 off, rails down: four a cycle
   // The order, cycle 1: rails before VIDEO_CC, MVS0C before its clocks, PLL0 locked before the RCG switch, MVS0C before MVS0, the
   // codec off before the controller, the resets after the controller's GDSC, MM1 off before the rails go down.
@@ -1248,7 +1248,8 @@ static void testMmcxFloor()
   x.o.mmcxFloor = 0;
   x.m->allowMmcxDrop = true;
   CHECK(x.go() == kOk);
-  CHECK(x.m->count("vote mmcx 8") == 1 && x.m->count("vote mmcx 4") == 0 && x.m->count("vote mmcx 0") == 0);
+  CHECK(x.m->count("vote mmcx 8") == 1 && x.m->count("vote mmcx 4") == 0 && x.m->count("vote mmcx 0") == 1);
+  CHECK(x.m->mmcx == 0 && x.m->mmWords()[sm8750_mm_floor_index(SM8750_MM_MMCX)] == 0);
   CHECK(x.b->votes.floorVlvl == kMmcxDisplayFloor);
   CHECK(x.m->logged("boot-display guard"));
   quiet(*x.m, "V1 floor 0");
@@ -1939,7 +1940,7 @@ static void testOppPower()
     CHECK(x.m->R(kVideoCc + kCcPll0 + kPllL) == (kOppTable[5].pllL | kPllCalL));
     CHECK(x.m->R(kVideoCc + kCcPll0 + kPllAlpha) == kOppTable[5].pllAlpha);
     CHECK(x.m->count("vote mxc 8") == 1 && x.m->count("vote mxc 0") == 1);
-    CHECK(x.m->count("vote mmcx 10") == 1 && x.m->mmcx == kMmcxNomL1);
+    CHECK(x.m->count("vote mmcx 10") == 1 && x.m->count("vote mmcx 0") == 1 && x.m->mmcx == 0);
   }
   {
     // Dynamic 6-step cliffs OPP transitions while powered: 0 (192) -> 4 (444) -> 5 (533) -> 2 (338) -> 0 (192).
@@ -1963,6 +1964,41 @@ static void testOppPower()
     x.m->f.pllNoLock = false;
     CHECK(x.b->off() == kOk && x.m->allOff());
   }
+}
+
+static void testMmcxReleaseRestoreAndIdleAutoOff()
+{
+  Run x(2);
+  uint32_t dbBytes = 0;
+  const uint8_t *db = x.m->cmdDb(&dbBytes);
+  x.b->opt = x.o;
+  x.b->res = rpmh::resources(db, dbBytes);
+  x.b->votes.floorVlvl = kMmcxDisplayFloor;
+  x.b->idle.delayMs = kIdleCollapseMs;
+
+  // Cycle 1: power.on() raises MMCX to NOM_L1 without pinning the monotonic shared floor word;
+  // power.off() releases PianoVideo's own MMCX vote to 0.
+  CHECK(x.b->on() == kOk && x.m->mmcx == kMmcxNomL1);
+  CHECK(x.m->mmWords()[sm8750_mm_floor_index(SM8750_MM_MMCX)] == 0u);
+  CHECK(x.b->off() == kOk && x.m->mmcx == 0u && x.m->allOff());
+  CHECK(x.m->mmWords()[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_VIDEO)] == 0u);
+
+  // Cycle 2: power.on() restores MMCX vote; power.off() releases it again.
+  CHECK(x.b->on() == kOk && x.m->mmcx == kMmcxNomL1);
+  CHECK(x.b->off() == kOk && x.m->mmcx == 0u && x.m->allOff());
+  CHECK(x.m->count("vote mmcx 8") == 2 && x.m->count("vote mmcx 0") == 2);
+
+  // Idle auto-off gate (piano-video=6, gArgs.idleMs = 1500 ms).
+  IdleClock ic;
+  ic.delayMs = kIdleCollapseMs;
+  ic.touch(1000000ull);
+  CHECK(!shouldIdlePowerOff(true, false, true, 0u, true, ic, 1000000ull + 1499000ull));
+  CHECK(shouldIdlePowerOff(true, false, true, 0u, true, ic, 1000000ull + 1500000ull));
+  CHECK(!shouldIdlePowerOff(false, false, true, 0u, true, ic, 1000000ull + 2000000ull));
+  CHECK(!shouldIdlePowerOff(true, true, true, 0u, true, ic, 1000000ull + 2000000ull));
+  CHECK(!shouldIdlePowerOff(true, false, false, 0u, true, ic, 1000000ull + 2000000ull));
+  CHECK(!shouldIdlePowerOff(true, false, true, 1u, true, ic, 1000000ull + 2000000ull));
+  CHECK(!shouldIdlePowerOff(true, false, true, 0u, false, ic, 1000000ull + 2000000ull));
 }
 
 // The owner's own file when it is on this Mac: the real pin, the real headers.
@@ -2105,6 +2141,7 @@ int main()
   testPoweredVerdict();
   testIdleClock();
   testOppPower();
+  testMmcxReleaseRestoreAndIdleAutoOff();
   testRealFirmware();
   if (failures) {
     std::printf("PianoVideo bring-up host tests: %d failed\n", failures);
