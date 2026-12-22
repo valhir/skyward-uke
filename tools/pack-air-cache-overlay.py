@@ -39,6 +39,22 @@ K_MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
 K_PACK_MAX_FILE_BYTES = 256 * 1024 * 1024
 
 ALLOWED_STAGE_DIRS = ("System/Library/Extensions", "Library/GPUBundles")
+# Safe mount prefixes for --extra-file / --extra-dir:
+# - System/* entries are union-mounted read-only (MNT_RDONLY | MNT_UNION) over the sealed system.
+# - Library/GPUBundles and Library/Application Support/Muyu are project-owned Data dirs (MNT_RDONLY).
+# Writable shared Data dirs (project_overlay.DISALLOWED_SHARED_DIRS: usr/local/bin, usr/local/libexec,
+# Library/LaunchAgents, Library/LaunchDaemons, Applications, etc.) and Library/Preferences (which has
+# NO MNT_UNION in kern_exec.c:native_project_view() and would replace/hide base-data-seed.img prefs
+# such as com.apple.loginwindow.plist) are strictly rejected.
+ALLOWED_EXTRA_MOUNT_PREFIXES = (
+    "System/Library/Extensions",
+    "Library/GPUBundles",
+    "System/Library/LaunchAgents",
+    "System/Library/LaunchDaemons",
+    "Library/Application Support/Muyu",
+)
+DISALLOWED_NON_UNION_DATA_DIRS = ("Library/Preferences",)
+ALLOWED_PAGESIZES = (4096, 16384)
 BUNDLE_NAME = "NativeAdrenoMetalV2.bundle"
 PUBLISH_MARKER_NAME = "NativeAdrenoMetalV2.publish"
 
@@ -238,6 +254,131 @@ def verify_air_cache_pack(pack_path: Path) -> int:
     return len(_read_air_cache_pack_entries(pack_path))
 
 
+def _parse_extra_mode(raw: str) -> int:
+    text = raw.strip()
+    if not text or text.startswith(("0x", "0X")):
+        raise ValueError(f"Invalid octal mode {raw!r} in --extra-file")
+    try:
+        mode = int(text, 8)
+    except ValueError as exc:
+        raise ValueError(f"Invalid octal mode {raw!r} in --extra-file") from exc
+    if not 0 <= mode <= 0o7777:
+        raise ValueError(f"Mode {mode:#o} out of range (0000..7777)")
+    return mode
+
+
+def parse_extra_file_spec(spec: str) -> tuple[Path, str, int | None]:
+    """Parse SRC:DEST_REL[:MODE] for --extra-file."""
+    parts = spec.split(":")
+    if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+        raise ValueError(f"Invalid --extra-file spec {spec!r}; expected SRC:DEST_REL[:MODE]")
+    src = Path(parts[0])
+    dest_rel = project_overlay.normalize_rel_path(parts[1], label="extra-file destination")
+    mode = _parse_extra_mode(parts[2]) if len(parts) == 3 else None
+    return src, dest_rel, mode
+
+
+def parse_extra_dir_spec(spec: str) -> tuple[Path, str]:
+    """Parse SRC:DEST_REL for --extra-dir."""
+    parts = spec.split(":")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        raise ValueError(f"Invalid --extra-dir spec {spec!r}; expected SRC:DEST_REL")
+    src = Path(parts[0])
+    dest_rel = project_overlay.normalize_rel_path(parts[1], label="extra-dir destination")
+    return src, dest_rel
+
+
+def resolve_extra_mount_dir(dest_rel: str, *, is_dir: bool = False) -> str:
+    """Validate an extra destination path against kernel/project_overlay mount rules and return its mount dir."""
+    norm = project_overlay.normalize_rel_path(dest_rel, label="extra destination")
+    if ".." in norm:
+        raise ValueError(f"Forbidden '..' in extra destination: {norm!r}")
+    for blocked in project_overlay.DISALLOWED_SHARED_DIRS:
+        if norm == blocked or norm.startswith(blocked + "/") or blocked.startswith(norm + "/"):
+            raise ValueError(
+                f"Refusing extra destination {norm!r}: overlaps DISALLOWED_SHARED_DIRS entry {blocked!r} "
+                "(writable Data directory must not be bindfs-mounted read-only; seed it in Data or use "
+                f"one of {ALLOWED_EXTRA_MOUNT_PREFIXES})"
+            )
+    for blocked in DISALLOWED_NON_UNION_DATA_DIRS:
+        if norm == blocked or norm.startswith(blocked + "/") or blocked.startswith(norm + "/"):
+            raise ValueError(
+                f"Refusing extra destination {norm!r}: overlaps {blocked!r}; non-System/ project mounts use "
+                "MNT_RDONLY without MNT_UNION in kern_exec.c:native_project_view(), which would hide "
+                "base-data-seed.img preferences and make system preferences read-only"
+            )
+    for prefix in ALLOWED_EXTRA_MOUNT_PREFIXES:
+        if is_dir and norm == prefix:
+            return prefix
+        if norm.startswith(prefix + "/"):
+            return prefix
+    raise ValueError(
+        f"Refusing extra destination {norm!r}: must lie beneath one of {ALLOWED_EXTRA_MOUNT_PREFIXES}"
+    )
+
+
+def stage_extra_entries(
+    overlay_root: Path,
+    *,
+    extra_files: list[str] | tuple[str, ...] = (),
+    extra_dirs: list[str] | tuple[str, ...] = (),
+    reserved_paths: set[str] | None = None,
+) -> list[str]:
+    """Validate and copy --extra-file / --extra-dir payloads into overlay_root, returning extra mount dirs."""
+    reserved = set(reserved_paths or ())
+    staged_dests: set[str] = set()
+    mounts: set[str] = set()
+
+    def _check_collision(rel: str) -> None:
+        if rel in reserved or any(r.startswith(rel + "/") or rel.startswith(r + "/") for r in reserved):
+            raise ValueError(f"Extra destination {rel!r} collides with staged bundle/marker path")
+        if rel in staged_dests:
+            raise ValueError(f"Duplicate extra destination: {rel!r}")
+
+    for spec in extra_files:
+        src, dest_rel, mode = parse_extra_file_spec(spec)
+        mount_dir = resolve_extra_mount_dir(dest_rel, is_dir=False)
+        if not src.is_file() or src.is_symlink():
+            raise ValueError(f"--extra-file source must be a regular file: {src}")
+        _check_collision(dest_rel)
+        dst = overlay_root / dest_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+        os.chmod(dst, mode if mode is not None else (stat.S_IMODE(src.stat().st_mode) & 0o777))
+        staged_dests.add(dest_rel)
+        mounts.add(mount_dir)
+
+    for spec in extra_dirs:
+        src, dest_rel = parse_extra_dir_spec(spec)
+        mount_dir = resolve_extra_mount_dir(dest_rel, is_dir=True)
+        if not src.is_dir() or src.is_symlink():
+            raise ValueError(f"--extra-dir source must be a directory: {src}")
+        for item in sorted(src.rglob("*")):
+            rel_sub = item.relative_to(src).as_posix()
+            target_rel = project_overlay.normalize_rel_path(f"{dest_rel}/{rel_sub}", label="extra-dir entry")
+            if item.is_dir() and not item.is_symlink():
+                (overlay_root / target_rel).mkdir(parents=True, exist_ok=True)
+                continue
+            _check_collision(target_rel)
+            dst = overlay_root / target_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if item.is_symlink():
+                link_target = os.readlink(item)
+                project_overlay.validate_symlink_target(link_target, target_rel)
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                os.symlink(link_target, dst)
+            elif item.is_file():
+                shutil.copyfile(item, dst)
+                os.chmod(dst, stat.S_IMODE(item.stat().st_mode) & 0o777)
+            else:
+                raise ValueError(f"Unsupported special file in --extra-dir: {item}")
+            staged_dests.add(target_rel)
+        mounts.add(mount_dir)
+
+    return sorted(mounts)
+
+
 def stage_bundle_overlay_dir(
     bundle_src: Path,
     overlay_root: Path,
@@ -370,6 +511,33 @@ def main() -> int:
         default="System/Library/Extensions",
         help="Target mount dir in project overlay (default: System/Library/Extensions for Plan A)",
     )
+    ap.add_argument(
+        "--pagesize",
+        type=int,
+        choices=ALLOWED_PAGESIZES,
+        default=4096,
+        help="Project overlay CodeDirectory page size enforcement (default: 4096; use 16384 for mixed16k)",
+    )
+    ap.add_argument(
+        "--extra-file",
+        action="append",
+        default=[],
+        metavar="SRC:DEST_REL[:MODE]",
+        help=(
+            "Repeatable extra regular file to stage beneath an allowed overlay mount prefix "
+            f"({', '.join(ALLOWED_EXTRA_MOUNT_PREFIXES)}). Rejects DISALLOWED_SHARED_DIRS and Library/Preferences."
+        ),
+    )
+    ap.add_argument(
+        "--extra-dir",
+        action="append",
+        default=[],
+        metavar="SRC:DEST_REL",
+        help=(
+            "Repeatable extra directory tree to stage beneath an allowed overlay mount prefix "
+            f"({', '.join(ALLOWED_EXTRA_MOUNT_PREFIXES)}). Rejects DISALLOWED_SHARED_DIRS and Library/Preferences."
+        ),
+    )
     ap.add_argument("--air-cache-dir", type=Path, default=None, help="Directory of *.nmir3 blobs to pack into air-cache.nmpack")
     ap.add_argument("--air-cache-pack", type=Path, default=None, help="Pre-packed NMAIRPK1 file to embed or filter into air-cache.nmpack")
     ap.add_argument("--provenance-json", type=Path, default=None, help="Optional provenance.json placed next to air-cache.nmpack")
@@ -451,12 +619,19 @@ def main() -> int:
         provenance_json=args.provenance_json,
         keep_revision=args.keep_revision,
     )
+    extra_mounts = stage_extra_entries(
+        src_dir,
+        extra_files=args.extra_file,
+        extra_dirs=args.extra_dir,
+        reserved_paths={f"{args.stage_dir}/{BUNDLE_NAME}", marker_rel},
+    )
+    all_mounts = sorted(set([args.stage_dir, *extra_mounts]))
 
     res = project_overlay.pack_project_dbdisk(
         src_dir,
-        mounts=[args.stage_dir],
+        mounts=all_mounts,
         required_markers=[marker_rel],
-        pagesize=4096,
+        pagesize=args.pagesize,
         build_id=args.build_id,
         base_trustcache_blob=args.base_trustcache.read_bytes(),
         data_seed_path=args.seed,
@@ -479,6 +654,8 @@ def main() -> int:
     assert parts[0] == seed_bytes, "Seed bytes mutated!"
     l0, e0 = packed_ramdisk.regions(parts[0])
     print(f"stageDir={args.stage_dir}")
+    print(f"mounts={','.join(all_mounts)}")
+    print(f"pagesize={args.pagesize}")
     print(f"airCacheEntries={shader_count}")
     if args.keep_revision is not None:
         print(f"keepRevision={args.keep_revision}")

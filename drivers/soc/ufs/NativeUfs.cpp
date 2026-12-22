@@ -564,10 +564,14 @@ static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
 static bool hostPowerGdscCollapsed (void);
+static bool hostPowerSetIrqEnabled (bool on);
 static bool hostColdRebuild (const char *reason, bool coldPhy, unsigned *attempts);
 static uint32_t gPowerArg = 0;
 static uint32_t gGdscSleepArg = 0;
 #include "RootPower.h"
+#else
+static bool hostPowerClocksUp (void) { return true; }
+static bool hostPowerIrqMasked (void) { return false; }
 #endif
 
 // ---- Completion interrupt and async queue --------------------------------------------------------------------------
@@ -727,7 +731,7 @@ static bool hostRecoverEnabled (void) { return gRecoverEnabled && gRecoverCall !
 static bool hostAh8MonitorEnabled (void) { return gAh8Enabled && hostRecoverEnabled (); }
 static bool hostRecoverOwner (void) { return gRecoverOwner && gRecoverOwner == current_thread (); }
 static bool hostAsyncRecovering (void) { return gAsyncEngine.isRecovering (); }
-static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic && !hostRecoverOwner (); }
+static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic && !hostRecoverOwner () && !hostPowerIrqMasked (); }
 static uint32_t hostFatalStatusMask (void)
 {
   return ufsFatalStatusMask (gAsyncEngine.isAutoHibern8 (), gAsyncEngine.isManualHibern8 ());
@@ -870,6 +874,10 @@ static void hostDeliverCompletions (thread_call_param_t, thread_call_param_t)
 
 static void hostTimeoutWatchdog (thread_call_param_t, thread_call_param_t)
 {
+  if (!hostPowerClocksUp ()) return;
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  if (!hostPowerCanTouchMmio ()) return;
+#endif
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
 }
 
@@ -1149,10 +1157,41 @@ static void hostPerfDepth (int delta) { perfDepth (gPerfCommands, delta); }
 
 static void hostInterrupt (void *)
 {
+  if (!hostPowerClocksUp ()) return;
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  if (!hostPowerInterruptEnter ()) return;
+#endif
   __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
   __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
   gAsyncEngine.handleInterrupt ();
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  hostPowerInterruptLeave ();
+#endif
 }
+
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+static bool hostPowerSetIrqEnabled (bool on)
+{
+  if (!gIrqMode) return true;
+  const IOReturn r = armcpu_spi_set_enabled (kUfsIrq, on);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  if (r != kIOReturnSuccess) {
+    IOLog ("NativeUfs: power: armcpu_spi_set_enabled(%u, %s) failed (%#x)\n",
+           kUfsIrq, on ? "true" : "false", r);
+    return false;
+  }
+  if (!on) {
+    // Wait (bounded 50 ms) for any primary IRQ handler already running on another core to finish before gating clocks.
+    for (unsigned i = 0; i < 5000; ++i) {
+      if (hostPowerIrqActiveZero ()) return true;
+      IODelay (10);
+    }
+    IOLog ("NativeUfs: power: UFS IRQ handler still active after 50 ms; aborting clock gate\n");
+    return false;
+  }
+  return true;
+}
+#endif
 
 // Zero copy (RootCommands.h): a kernel page's physical address, if the storage stream can reach it (gDmaLimit, from the SMMU's
 // bypass width and the controller's 64-bit addressing, set at bring-up; 0 until then, so no zero copy).
@@ -1899,6 +1938,10 @@ extern "C" int native_ufs_store_write_async (uint64_t rel, uint32_t blocks, cons
 // Called from a worker without its wait lock, with a submitted batch pinned.
 extern "C" void native_ufs_store_recover_wait (void)
 {
+  if (!hostPowerClocksUp ()) return;
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  if (!hostPowerCanTouchMmio ()) return;
+#endif
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
   gAsyncEngine.drainCompletions ();
 }
@@ -2121,12 +2164,18 @@ extern "C" int native_ufs_export_write (uint64_t, uint32_t, const void *) { retu
 // UIC command at a time. Returns 1 with *value, 0 on refusal, timeout or a nonzero result code (*value then holds 0xffff0000 | code).
 extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value)
 {
-  if (!gHost.ready || !value || gHostPanic) return 0;
+  if (!gHost.ready || !value || gHostPanic || !hostPowerClocksUp ()) return 0;
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+  if (!hostPowerCanTouchMmio ()) return 0;
+#endif
   IOLockLock (gHost.lock);
   int ok = 0;
   *value = 0xffffffffU;
   // UniXNU-piano: not while a system sleep holds the queue (the link is going into, or is in, Hibern8: RootPower.h).
-  if (!gHostHeld && hostWaitRegister (0x30, 1U << 3, 1U << 3)) {
+  if (hostPowerClocksUp () && !gHostHeld && hostWaitRegister (0x30, 1U << 3, 1U << 3)) {
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+    if (hostPowerCanTouchMmio ()) {
+#endif
     hostWrite (0x20, 1U << 10);                       // clear a stale UIC completion
     hostWrite (0x94, (attribute << 16) | (selector & 0xffff));
     hostWrite (0x98, 0);
@@ -2138,6 +2187,9 @@ extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32
       else *value = 0xffff0000U | code;
       hostWrite (0x20, 1U << 10);
     }
+#if defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635
+    }
+#endif
   }
   IOLockUnlock (gHost.lock);
   return ok;
@@ -3683,7 +3735,7 @@ static void nvramLogThread (void *, wait_result_t)
 // native-ufs-suspend=1 joins NativeUfs to the power tree once the root windows are prepared (startRoot), so IOPMrootDomain takes it
 // to off before a system sleep and back on after; the Data disk (NativeRamBlock) joins as its power child, so it is held and synced
 // before the link goes down and released after the link is back. 0 (the default): not in the power tree at all, as before.
-// native-ufs-gdsc-sleep=1 (default 1, overridable to 0): after gating the 9 GCC UFS branch clocks in Hibern8, also gate tcsr_ufs_clkref_en
+// native-ufs-gdsc-sleep=1 (default 0, overridable to 1): after gating the 9 GCC UFS branch clocks in Hibern8, also gate tcsr_ufs_clkref_en
 // and collapse gcc_ufs_mem_phy_gdsc / gcc_ufs_phy_gdsc (with RETAIN_FF_ENABLE preserved) so VDD_CX can collapse (fail-closed if TCSR bit0!=1).
 #if !(defined(NATIVE_UFS_SM8635) && NATIVE_UFS_SM8635)
 static uint32_t gPowerArg = 0;
@@ -3765,8 +3817,11 @@ static bool hostPowerRestoreClocks (const char **why)
 }
 static bool hostPowerClocksUp (void)
 {
-  return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.tcsrGated &&
-         !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
+  return !__atomic_load_n (&gPowerClockState.active, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.gatedMask, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.tcsrGated, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.memPhyCollapsed, __ATOMIC_ACQUIRE) &&
+         !__atomic_load_n (&gPowerClockState.phyGdscCollapsed, __ATOMIC_ACQUIRE);
 }
 static bool hostPowerGdscCollapsed (void)
 {
@@ -3906,7 +3961,7 @@ bool NativeUfs::start (IOService *provider)
   // via boot-arg/ADT/sysctl including explicit =0 opt-out.
   const unsigned rootMode = MuyuConfig::get ("native-ufs-root", uint32_t(1), ufsOpts);
   gPowerArg = MuyuConfig::get ("native-ufs-suspend", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
-  gGdscSleepArg = MuyuConfig::get ("native-ufs-gdsc-sleep", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
+  gGdscSleepArg = MuyuConfig::get ("native-ufs-gdsc-sleep", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gCancelArg = MuyuConfig::get ("native-ufs-suspend-cancel", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gAbortTest = MuyuConfig::get ("native-ufs-suspend-abort-test", uint32_t(0), ufsOpts);
   gRecoverEnabled = MuyuConfig::get ("native-ufs-recover", uint32_t(0), ufsOpts) == 1;

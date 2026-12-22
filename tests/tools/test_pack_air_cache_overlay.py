@@ -6,7 +6,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 from pathlib import Path
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -180,6 +182,95 @@ class PackAirCacheOverlayTests(unittest.TestCase):
                 MOD.filter_air_cache_pack(full_pack, root / "empty.nmpack", keep_revision="-v999-none")
             with self.assertRaises(ValueError):
                 MOD.pack_air_cache_dir(cdir, root / "empty2.nmpack", keep_revision="-v999-none")
+
+    def test_pagesize_cli_flag_defaults_to_4096_and_accepts_16384(self) -> None:
+        help_out = subprocess.run(
+            [sys.executable, "-B", str(TOOL_PATH), "--help"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("--pagesize {4096,16384}", help_out)
+        self.assertIn("--extra-file", help_out)
+        self.assertIn("--extra-dir", help_out)
+        bad = subprocess.run(
+            [sys.executable, "-B", str(TOOL_PATH), "--pagesize", "8192"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("invalid choice", bad.stderr)
+
+    def test_extra_file_and_dir_validation_and_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_bin = root / "helper"
+            src_bin.write_bytes(b"#!/bin/sh\necho ok\n")
+            src_bin.chmod(0o755)
+            src_plist = root / "org.muyu.test.plist"
+            src_plist.write_text("<plist/>")
+            src_dir = root / "assets"
+            (src_dir / "sub").mkdir(parents=True)
+            (src_dir / "sub" / "cfg.txt").write_text("hello")
+
+            # Reject DISALLOWED_SHARED_DIRS (would lock writable Data dirs read-only).
+            for bad_dest in (
+                "usr/local/bin/muyu-battery-limit",
+                "usr/local/libexec/muyu-osk",
+                "Library/LaunchAgents/org.muyu.osk.plist",
+                "Library/LaunchDaemons/org.muyu.daemon.plist",
+                "private/etc/test.conf",
+                "Applications/Foo.app/Contents/MacOS/Foo",
+            ):
+                with self.assertRaises(ValueError, msg=bad_dest):
+                    MOD.resolve_extra_mount_dir(bad_dest)
+
+            # Reject Library/Preferences (non-System/ mount lacks MNT_UNION and hides base-data-seed prefs).
+            with self.assertRaises(ValueError):
+                MOD.resolve_extra_mount_dir("Library/Preferences/com.apple.airplay.plist")
+            with self.assertRaises(ValueError):
+                MOD.resolve_extra_mount_dir("Library/Preferences")
+
+            # Reject traversal and unknown mounts.
+            for bad_dest in ("../System/Library/Extensions/x", "Library/Unknown/foo"):
+                with self.assertRaises(ValueError, msg=bad_dest):
+                    MOD.resolve_extra_mount_dir(bad_dest)
+
+            # Stage valid extra files/dir beneath allowed union/project-owned mount prefixes.
+            overlay = root / "overlay"
+            bundle = root / "NativeAdrenoMetalV2.bundle"
+            (bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (bundle / "Contents" / "MacOS" / "NativeAdrenoMetalV2").write_bytes(b"bin")
+            marker_rel, _ = MOD.stage_bundle_overlay_dir(bundle, overlay)
+            mounts = MOD.stage_extra_entries(
+                overlay,
+                extra_files=[
+                    f"{src_plist}:System/Library/LaunchAgents/org.muyu.test.plist:0644",
+                    f"{src_bin}:Library/Application Support/Muyu/helper:0755",
+                ],
+                extra_dirs=[f"{src_dir}:Library/Application Support/Muyu/assets"],
+                reserved_paths={f"System/Library/Extensions/{MOD.BUNDLE_NAME}", marker_rel},
+            )
+            self.assertEqual(
+                mounts,
+                ["Library/Application Support/Muyu", "System/Library/LaunchAgents"],
+            )
+            staged_plist = overlay / "System/Library/LaunchAgents/org.muyu.test.plist"
+            staged_bin = overlay / "Library/Application Support/Muyu/helper"
+            staged_cfg = overlay / "Library/Application Support/Muyu/assets/sub/cfg.txt"
+            self.assertTrue(staged_plist.is_file())
+            self.assertEqual(stat.S_IMODE(staged_plist.stat().st_mode), 0o644)
+            self.assertTrue(staged_bin.is_file())
+            self.assertEqual(stat.S_IMODE(staged_bin.stat().st_mode), 0o755)
+            self.assertEqual(staged_cfg.read_text(), "hello")
+
+            # Reject collision with staged bundle or publish marker.
+            with self.assertRaises(ValueError):
+                MOD.stage_extra_entries(
+                    overlay,
+                    extra_files=[f"{src_plist}:System/Library/Extensions/{MOD.PUBLISH_MARKER_NAME}:0644"],
+                    reserved_paths={f"System/Library/Extensions/{MOD.BUNDLE_NAME}", marker_rel},
+                )
 
 
 if __name__ == "__main__":
