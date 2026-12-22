@@ -1494,6 +1494,7 @@ struct Sm8635SlicesIo {
   Sm8635Model &m;
   bool allowModeTiming = false;
   bool injectUnderrun = false;
+  std::vector<uint32_t> dcsWrites[2];
   uint32_t frameUs(uint64_t period) const {
     return uint32_t((period * 1000000ull + modes::kPixelClockHz / 2) / modes::kPixelClockHz);
   }
@@ -1502,6 +1503,14 @@ struct Sm8635SlicesIo {
   }
   bool wr(uint64_t pa, uint32_t v) {
     if (!slices::storeAllowed(pa, v, allowModeTiming)) return false;
+    // Model DSI INTR_CTRL bit 0 (CMD_DMA_DONE) as write-one-to-clear like real DSI 6G hardware.
+    for (unsigned l = 0; l < 2; ++l) {
+      if (pa == slices::dsiReg(l, kDsiIntrCtrl)) {
+        const uint32_t old = m.mmio[pa];
+        m.mmio[pa] = (v & ~panel::kIntDmaDone) | ((old & panel::kIntDmaDone) & ~(v & panel::kIntDmaDone));
+        return true;
+      }
+    }
     m.wr(pa, v);
     if (pa == slices::intfReg(1, kIntfVsyncPeriod) && v) {
       m.framePeriodUs = frameUs(v);
@@ -1512,6 +1521,8 @@ struct Sm8635SlicesIo {
       injectUnderrun = false;
     }
     for (unsigned l = 0; l < 2; ++l) {
+      if (pa == slices::dsiReg(l, slices::kDsiTpgFifo))
+        dcsWrites[l].push_back(v);
       if (pa == slices::dsiReg(l, slices::kDsiTrigDma) && v == 1u)
         m.mmio[slices::dsiReg(l, kDsiIntrCtrl)] |= panel::kIntDmaDone;
     }
@@ -1558,10 +1569,18 @@ static void seedCsotO81Timings(Sm8635Model &m) {
 static void testSm8635RefreshAnd144HzModes() {
   CHECK(modes::kPixelClockHz == 158558400ULL);
   CHECK(slices::kVActiveEnd == 2284u);
+  CHECK(modes::sameGroup(kModes[0], kModes[1]));    // 120 <-> 60: VFP only, no DCS
+  CHECK(!modes::sameGroup(kModes[0], kModes[2]));   // 120 <-> 144: requires O81 rate-group DCS
+  const modes::RateGroup rg120 = modes::rateGroup(kModes[0], false);
+  const modes::RateGroup rg144 = modes::rateGroup(kModes[2], false);
+  CHECK(rg120.count == 4u && rg120.w[2].command == 0xb2u && rg120.w[2].param == 0x91u &&
+        rg120.w[3].command == 0xb3u && rg120.w[3].param == 0x40u);
+  CHECK(rg144.count == 4u && rg144.w[2].command == 0xb2u && rg144.w[2].param == 0x00u &&
+        rg144.w[3].command == 0xb3u && rg144.w[3].param == 0x00u);
 
   Sm8635Model m;
   seedCsotO81Timings(m);
-  Sm8635SlicesIo io{m, false};
+  Sm8635SlicesIo io{m, false, false, {}};
 
   const slices::LivePath lp = slices::readPath(io, true);
   CHECK(lp.ok && lp.ctl == 0 && lp.link[0].htotal == 572u && lp.link[0].vtotal == 2310u);
@@ -1599,6 +1618,8 @@ static void testSm8635RefreshAnd144HzModes() {
   CHECK(sw120.rate.milliHz >= 117600u && sw120.rate.milliHz <= 122400u);
 
   // 120 -> 144 Hz candidate HFP mode switch (htotal=477, vtotal=2310, progFetch=2285*477+1=0x10a19a)
+  io.dcsWrites[0].clear();
+  io.dcsWrites[1].clear();
   io.allowModeTiming = true;
   modes::Options mo{};
   mo.hwGatedAhb = true;
@@ -1609,21 +1630,123 @@ static void testSm8635RefreshAnd144HzModes() {
   CHECK(m.rd(slices::intfReg(1, kIntfHsyncCtl)) == ((477u << 16) | 16u));
   CHECK(m.rd(slices::intfReg(1, kIntfProgFetch)) == 2285u * 477u + 1u);
   CHECK(m.rd(slices::dsiReg(0, kDsiTotal)) == ((2309u << 16) | 476u));
+  // Verify exact CSOT O81 timing@144 DCS sequence sent on BOTH links (ff 10, fb 01, b2 00, b3 00).
+  for (unsigned l = 0; l < 2; ++l) {
+    CHECK(io.dcsWrites[l].size() == 4u);
+    if (io.dcsWrites[l].size() == 4u) {
+      CHECK(io.dcsWrites[l][0] == modes::shortWrite(0xffu, 0x10u));
+      CHECK(io.dcsWrites[l][1] == modes::shortWrite(0xfbu, 0x01u));
+      CHECK(io.dcsWrites[l][2] == modes::shortWrite(0xb2u, 0x00u));
+      CHECK(io.dcsWrites[l][3] == (modes::shortWrite(0xb3u, 0x00u) | 0x80000000u));
+    }
+  }
 
-  // Verify classify recognizes 144 Hz and an injected underrun reverts cleanly back to 120 Hz.
+  // Verify classify recognizes 144 Hz and an injected underrun reverts cleanly back to 144 Hz
+  // after sending 120 Hz DCS (b2 91, b3 40) and restoring 144 Hz DCS (b2 00, b3 00).
   const slices::LivePath lp144 = slices::readPath(io, true);
   modes::LinkLive live[2] = {modes::readTiming(io, lp144.link[0], 0), modes::readTiming(io, lp144.link[1], 1)};
   CHECK(modes::classify(live).hz == 144u);
 
+  io.dcsWrites[0].clear();
+  io.dcsWrites[1].clear();
   io.injectUnderrun = true;
   mo.fixedHz = 120;
   mo.allowUnqualified = true;
   const modes::Result mrRevert = modes::switchTo(io, 120, mo, []() {}, []() {});
   CHECK(mrRevert.reverted && !mrRevert.restoreWhy);
+  for (unsigned l = 0; l < 2; ++l) {
+    CHECK(io.dcsWrites[l].size() == 8u);
+    if (io.dcsWrites[l].size() == 8u) {
+      CHECK(io.dcsWrites[l][2] == modes::shortWrite(0xb2u, 0x91u));
+      CHECK(io.dcsWrites[l][3] == (modes::shortWrite(0xb3u, 0x40u) | 0x80000000u));
+      CHECK(io.dcsWrites[l][6] == modes::shortWrite(0xb2u, 0x00u));
+      CHECK(io.dcsWrites[l][7] == (modes::shortWrite(0xb3u, 0x00u) | 0x80000000u));
+    }
+  }
   io.injectUnderrun = false;
   const slices::LivePath lpRestored = slices::readPath(io, true);
   modes::LinkLive liveRestored[2] = {modes::readTiming(io, lpRestored.link[0], 0), modes::readTiming(io, lpRestored.link[1], 1)};
   CHECK(modes::classify(liveRestored).hz == 144u);
+}
+
+static void testVig2xQseedScaling() {
+  // 1. SM8635 2xViG (VIG0+VIG1) with QSEED4 version 0x3004 enables scaleReady and fractional HiDPI flips.
+  Sm8635Model m;
+  m.useVigSplash();
+  m.framePeriodUs = 8333;
+  const uint64_t vig0 = kMdp + kPipes[0].base;
+  const uint64_t vig1 = kMdp + kPipes[1].base;
+  m.mmio[vig0 + 0xa00] = scale::kQseed4Version;
+  m.mmio[vig1 + 0xa00] = scale::kQseed4Version;
+  Survey s;
+  s.clocks = surveyClocks([&](uint64_t pa) { return m.rd(pa); }, &s.loads, true);
+  surveyDpu(s, [&](uint64_t pa) { return m.rd(pa); });
+  SmmuSurvey sm = surveySmmu(2, [&](uint32_t off) { return m.smmuRd(off); });
+
+  flip::Flipper<Sm8635Model> f(m);
+  std::vector<uint64_t> pageBuf(smmu::kSlotPages);
+  f.pages = pageBuf.data();
+  f.cfg.level = 4;
+  CHECK(f.ladder(s, sm, false));
+  CHECK(f.path.count == 2u);
+  CHECK(f.scaleReady);
+
+  // Seamless global phase progression for fractional HiDPI across 2xViG split (0..1600, 1600..3200).
+  const uint32_t fractionalSizes[][2] = {{2560, 1708}, {2400, 1602}, {2134, 1424}, {1600, 1068}};
+  for (const auto &sz : fractionalSizes) {
+    scale::Axis leftX, rightX, fullY;
+    CHECK(scale::axis(sz[0], kPanelWidth, 0, kPanelWidth / 2, leftX));
+    CHECK(scale::axis(sz[0], kPanelWidth, kPanelWidth / 2, kPanelWidth / 2, rightX));
+    CHECK(scale::axis(sz[1], kPanelHeight, 0, kPanelHeight, fullY));
+    CHECK(leftX.step == rightX.step);
+    CHECK(rightX.first == uint32_t((uint64_t(kPanelWidth / 2) * leftX.step) >> 21));
+  }
+
+  // Flip a 150% HiDPI surface (2134x1424 -> 3200x2136) and verify both ViG pipes enable QSEED, then restore.
+  int surf = 7, mem = 17;
+  PianoDpuFlipRequest req{};
+  req.size = sizeof(req);
+  req.version = kPianoDpuFlipVersion;
+  req.surface = &surf;
+  req.memory = &mem;
+  req.rowBytes = 2176u * 4u;
+  req.width = 2134u;
+  req.height = 1424u;
+  req.sourceWidth = 2134u;
+  req.sourceHeight = 1424u;
+  req.format = flip::kFourccBgra;
+  req.planes = 1;
+  CHECK(f.request(req, true) == kPianoDpuFlipShown);
+  CHECK(m.mmio[vig0 + 0xa04] == scale::kOpModeBilinearOpaque);
+  CHECK(m.mmio[vig1 + 0xa04] == scale::kOpModeBilinearOpaque);
+  CHECK(m.mmio[vig0 + 0xa20] == scale::kPreloadH4V2);
+  CHECK(m.mmio[vig1 + 0xa20] == scale::kPreloadH4V2);
+  // Scaled surface must fetch from t.base on both split ViG pipes (never double-offset by boot ps.offset[0]).
+  CHECK(m.mmio[vig0 + kSrc0Addr] == smmu::slotIova(0));
+  CHECK(m.mmio[vig1 + kSrc0Addr] == smmu::slotIova(0));
+  CHECK((m.mmio[vig1 + kSrcXy] & 0xffffu) == uint32_t((uint64_t(kPanelWidth / 2) * ((uint64_t(2134u) << 21) / kPanelWidth)) >> 21));
+
+  PianoDpuFlipRequest bootReq{};
+  bootReq.size = sizeof(bootReq);
+  bootReq.version = kPianoDpuFlipVersion;
+  CHECK(f.toBoot(bootReq) == kPianoDpuFlipShown);
+  CHECK(m.mmio[vig0 + 0xa04] == 0u);
+  CHECK(m.mmio[vig1 + 0xa04] == 0u);
+
+  // 2. Mismatched QSEED version on ViG pipe must fail closed (scaleReady = false).
+  Sm8635Model bad;
+  bad.useVigSplash();
+  bad.mmio[vig0 + 0xa00] = 0x100au;
+  bad.mmio[vig1 + 0xa00] = 0x100au;
+  Survey sb;
+  sb.clocks = surveyClocks([&](uint64_t pa) { return bad.rd(pa); }, &sb.loads, true);
+  surveyDpu(sb, [&](uint64_t pa) { return bad.rd(pa); });
+  SmmuSurvey smb = surveySmmu(2, [&](uint32_t off) { return bad.smmuRd(off); });
+  flip::Flipper<Sm8635Model> fb(bad);
+  fb.pages = pageBuf.data();
+  fb.cfg.level = 4;
+  CHECK(fb.ladder(sb, smb, false));
+  CHECK(!fb.scaleReady);
 }
 
 static void testPageGranularity4kAnd16k() {
@@ -2463,7 +2586,7 @@ static void testRefresh30HzAndPccUbwcCoexistence() {
 
   Sm8635Model m;
   seedCsotO81Timings(m);
-  Sm8635SlicesIo io{m, false};
+  Sm8635SlicesIo io{m, false, false, {}};
   refresh::Options ro{};
   ro.measureMs = 120;
   const slices::LivePath lp120 = slices::readPath(io, true);
@@ -2562,6 +2685,7 @@ int main() {
   testDpuCursorModuleAndFaultGrading();
   testRevertFullRestoreAndReadbackMismatch();
   testSm8635RefreshAnd144HzModes();
+  testVig2xQseedScaling();
   testPageGranularity4kAnd16k();
   testDpuSmmuDirtyCleanAndTlb();
   testCabcDcsTransmitAndFailClosed();

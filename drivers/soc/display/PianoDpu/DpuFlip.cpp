@@ -100,27 +100,105 @@ void cleanRange(const void *p, size_t n)
   dsb();
 }
 
-// piano-dpu-clean-threads: band i (1..n-1) of a clean on its own kernel thread; the flip's thread cleans band 0 and waits for the
-// others (DpuCadence.h cleanBand). Each band ends with its own DSB on its own CPU (cleanRange), before its completion is counted under
-// gCleanLock; the flip's thread takes the lock after the count reached 0 and issues one more DSB before it programs the DPU. The bands
-// cover every line of the range exactly once, so the result is the single thread's: every line of the range at the point of coherency.
+// piano-dpu-clean-threads: persistent worker pool (up to kMaxCleanWorkers threads) cleaning bands 1..n-1 of a flip's cache range;
+// the flip's thread cleans band 0 (and any band whose worker failed to start) and waits for the pending count to reach 0.
+// Each band ends with its own DSB on its own CPU (cleanRange) before signalling completion under gCleanLock; the flip's thread issues
+// one more DSB before programming the DPU. The bands cover every line exactly once with zero per-flip kernel_thread_start() churn.
 constexpr unsigned kMaxCleanThreads = 8;
+constexpr unsigned kMaxCleanWorkers = kMaxCleanThreads - 1;
 IOLock *gCleanLock = nullptr;
-struct CleanBandWork {
-  const uint8_t *p;
-  size_t n;
-  unsigned *pending;   // under gCleanLock
+struct CleanWorker {
+  const uint8_t *p = nullptr;
+  size_t n = 0;
+  uint64_t jobSeq = 0;
+  uint64_t doneSeq = 0;
+  bool running = false;
+  bool busy = false;
+  bool stop = false;
 };
-void cleanBandMain(void *arg, wait_result_t)
+struct CleanPool {
+  CleanWorker workers[kMaxCleanWorkers]{};
+  unsigned alive = 0;
+  unsigned pending = 0;
+  bool shuttingDown = false;
+};
+CleanPool gCleanPool;
+
+void cleanWorkerMain(void *arg, wait_result_t)
 {
-  CleanBandWork *w = static_cast<CleanBandWork *>(arg);
-  cleanRange(w->p, w->n);
-  unsigned *pending = w->pending;   // w lives on the waiting thread's stack: not touched after the count
+  thread_set_thread_name(current_thread(), "piano-dpu-clean");
+  CleanWorker *w = static_cast<CleanWorker *>(arg);
   IOLockLock(gCleanLock);
-  --*pending;
-  IOLockWakeup(gCleanLock, (event_t)pending, false);
+  for (;;) {
+    while (!w->stop && w->jobSeq == w->doneSeq)
+      IOLockSleep(gCleanLock, w, THREAD_UNINT);
+    if (w->stop && w->jobSeq == w->doneSeq) break;
+    const uint8_t *p = w->p;
+    const size_t n = w->n;
+    const uint64_t seq = w->jobSeq;
+    IOLockUnlock(gCleanLock);
+
+    cleanRange(p, n);
+
+    IOLockLock(gCleanLock);
+    w->doneSeq = seq;
+    w->busy = false;
+    if (gCleanPool.pending && --gCleanPool.pending == 0)
+      IOLockWakeup(gCleanLock, &gCleanPool.pending, false);
+  }
+  w->running = false;
+  w->busy = false;
+  w->stop = false;
+  if (gCleanPool.alive && --gCleanPool.alive == 0)
+    IOLockWakeup(gCleanLock, &gCleanPool.alive, false);
   IOLockUnlock(gCleanLock);
   thread_terminate(current_thread());
+}
+
+void ensureCleanWorkers(unsigned wantWorkers)
+{
+  if (!gCleanLock) return;
+  if (wantWorkers > kMaxCleanWorkers) wantWorkers = kMaxCleanWorkers;
+  for (unsigned i = 0; i < wantWorkers; ++i) {
+    CleanWorker &w = gCleanPool.workers[i];
+    IOLockLock(gCleanLock);
+    if (gCleanPool.shuttingDown || w.running) {
+      IOLockUnlock(gCleanLock);
+      continue;
+    }
+    w.running = true;
+    w.stop = false;
+    w.busy = false;
+    w.jobSeq = w.doneSeq = 0;
+    ++gCleanPool.alive;
+    IOLockUnlock(gCleanLock);
+    thread_t t = nullptr;
+    if (kernel_thread_start(cleanWorkerMain, &w, &t) == KERN_SUCCESS) {
+      thread_deallocate(t);
+    } else {
+      IOLockLock(gCleanLock);
+      w.running = false;
+      if (gCleanPool.alive) --gCleanPool.alive;
+      IOLockUnlock(gCleanLock);
+    }
+  }
+}
+
+__attribute__((unused)) void shutdownCleanPool()
+{
+  if (!gCleanLock) return;
+  IOLockLock(gCleanLock);
+  gCleanPool.shuttingDown = true;
+  for (unsigned i = 0; i < kMaxCleanWorkers; ++i) {
+    CleanWorker &w = gCleanPool.workers[i];
+    if (w.running) {
+      w.stop = true;
+      IOLockWakeup(gCleanLock, &w, false);
+    }
+  }
+  while (gCleanPool.alive)
+    IOLockSleep(gCleanLock, &gCleanPool.alive, THREAD_UNINT);
+  IOLockUnlock(gCleanLock);
 }
 uint64_t gCleanSplits = 0, gCleanInline = 0;
 uint32_t *gCleanThreadsLive[2] = {};   // the Hw's and the flipper's copies (the summary prints the flipper's)
@@ -375,36 +453,44 @@ void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
     cleanRange(p, n);
     return;
   }
+  ensureCleanWorkers(threads - 1);
   uint64_t ctr;
   __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
   const uint64_t line = uint64_t(4) << ((ctr >> 16) & 15);
   // Bands of whole lines from the aligned start (the same lines cleanRange's loop visits).
   const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t(line) - 1);
   const uint64_t bytes = reinterpret_cast<uintptr_t>(p) + n - start;
-  CleanBandWork work[kMaxCleanThreads];
-  unsigned pending = 0;   // under gCleanLock
+  Band bands[kMaxCleanThreads]{};
+  uint32_t inlineMask = 0;
+  IOLockLock(gCleanLock);
+  while (gCleanPool.pending)
+    IOLockSleep(gCleanLock, &gCleanPool.pending, THREAD_UNINT);
   for (unsigned i = 1; i < threads; ++i) {
-    const Band b = cleanBand(bytes, i, threads, line);
-    work[i] = CleanBandWork{reinterpret_cast<const uint8_t *>(start + b.begin), size_t(b.end - b.begin), &pending};
-    if (!work[i].n) continue;
-    IOLockLock(gCleanLock);
-    ++pending;
-    IOLockUnlock(gCleanLock);
-    thread_t t = nullptr;
-    if (kernel_thread_start(cleanBandMain, &work[i], &t) == KERN_SUCCESS) {
-      thread_deallocate(t);
+    bands[i] = cleanBand(bytes, i, threads, line);
+    const size_t bandBytes = size_t(bands[i].end - bands[i].begin);
+    if (!bandBytes) continue;
+    CleanWorker &w = gCleanPool.workers[i - 1];
+    if (!gCleanPool.shuttingDown && w.running && !w.busy) {
+      w.p = reinterpret_cast<const uint8_t *>(start + bands[i].begin);
+      w.n = bandBytes;
+      ++w.jobSeq;
+      w.busy = true;
+      ++gCleanPool.pending;
+      IOLockWakeup(gCleanLock, &w, false);
     } else {
-      IOLockLock(gCleanLock);
-      --pending;
-      IOLockUnlock(gCleanLock);
-      ++gCleanInline;
-      cleanRange(work[i].p, work[i].n);
+      inlineMask |= 1u << i;
     }
   }
+  IOLockUnlock(gCleanLock);
   const Band b0 = cleanBand(bytes, 0, threads, line);
   cleanRange(reinterpret_cast<const uint8_t *>(start + b0.begin), size_t(b0.end - b0.begin));
+  for (unsigned i = 1; i < threads; ++i) {
+    if (!(inlineMask & (1u << i))) continue;
+    ++gCleanInline;
+    cleanRange(reinterpret_cast<const uint8_t *>(start + bands[i].begin), size_t(bands[i].end - bands[i].begin));
+  }
   IOLockLock(gCleanLock);
-  while (pending) IOLockSleep(gCleanLock, (event_t)&pending, THREAD_UNINT);
+  while (gCleanPool.pending) IOLockSleep(gCleanLock, &gCleanPool.pending, THREAD_UNINT);
   IOLockUnlock(gCleanLock);
   dsb();
   ++gCleanSplits;
@@ -1212,6 +1298,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.cleanThreads > kMaxCleanThreads) cfg.cleanThreads = kMaxCleanThreads;
   if ((cfg.cleanThreads > 1 || cfg.level == 4) && !gCleanLock) gCleanLock = IOLockAlloc();   // level 4: the sysctl may raise it
   if (!gCleanLock) cfg.cleanThreads = 1;
+  else if (cfg.cleanThreads > 1) ensureCleanWorkers(cfg.cleanThreads - 1);
   cfg.cadenceS = bootArg("piano-dpu-cadence", cfg.summaryS ? 10 : 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
   cfg.cursorEnabled = bootArg("piano-dpu-cursor", 0) != 0;

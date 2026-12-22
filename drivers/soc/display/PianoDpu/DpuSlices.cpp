@@ -168,13 +168,27 @@ struct KernelIo {
   }
   bool voteModeBandwidth(const Mode &mode)
   {
-    // No MM0 provider here. Check the live MDP gate and inherited scanout
-    // budget, capped at the highest board timing, without fabricating a vote.
+    // No MM0 RPMh provider is wired inside DpuSlices.cpp yet; verify the live MDP clock gate,
+    // scale the required scanout bandwidth & MDP clock floor linearly with mode.hz (120 Hz baseline
+    // -> 144 Hz needs 1.2x floor), and enforce the configured cap (default capped at 144 Hz).
     const uint64_t frameBytes = uint64_t(kPanelWidth) * kPanelHeight * 4;
-    uint32_t capMBps = uint32_t((frameBytes * modes::kHighModeHz + 999999) / 1000000);
+    const uint64_t needBytesPerSec = frameBytes * mode.hz;
+    const uint32_t defaultCapMBps = uint32_t((frameBytes * modes::kHighModeHz + 999999) / 1000000);
+    uint32_t capMBps = defaultCapMBps;
     readBootNumber("piano-dpu-bandwidth-mbps", &capMBps, sizeof capMBps);
-    return mode.hz <= modes::kHighModeHz && frameBytes * mode.hz <= uint64_t(capMBps) * 1000000 &&
-           branchOn(rd(kDispCc + kCcMdp));
+    const uint32_t mdpCbcr = rd(kDispCc + kCcMdp);
+    const uint32_t mdpRcgCfg = rd(kDispCc + kCcMdpRcg + 4u);
+    const bool rcgOk = mdpRcgCfg != 0xffffffffu && (mdpRcgCfg & (7u << 8)) != 0u;
+    const uint32_t baseMdpKHz = 575000u;   // conservative boot OPP ceiling reference for scaling log
+    const uint32_t scaledFloorKHz = uint32_t((uint64_t(mode.hz) * baseMdpKHz) / modes::kHighModeHz);
+    const bool ok = mode.hz <= modes::kHighModeHz && needBytesPerSec <= uint64_t(capMBps) * 1000000 &&
+                    branchOn(mdpCbcr) && rcgOk;
+    if (mode.hz == modes::kHighModeHz || !ok) {
+      note("mode: bw-check %u Hz need=%llu MB/s cap=%u MB/s mdp-cbcr=%08x rcg-cfg=%08x scaled-floor=%u kHz -> %s",
+           mode.hz, (unsigned long long)((needBytesPerSec + 999999) / 1000000), capMBps, mdpCbcr, mdpRcgCfg,
+           scaledFloorKHz, ok ? "ok" : "refused");
+    }
+    return ok;
   }
 };
 KernelIo gIo;

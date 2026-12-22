@@ -46,15 +46,16 @@ struct Saved {
 };
 
 template <class Hw>
-bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
+bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH,
+             bool useExplicitOrigin = false, uint32_t originX = 0, uint32_t originY = 0)
 {
   if (hw.rd(b + 0xa00) != kQseed4Version)
     return false;
   for (unsigned i = 0; i < kCount; ++i)
     s.value[i] = hw.rd(b + kRegs[i]);
   const uint32_t src = s.value[0], xy = s.value[1], out = hw.rd(b + 0xc);
-  s.x = xy & 0xffff;
-  s.y = xy >> 16;
+  s.x = useExplicitOrigin ? originX : (xy & 0xffff);
+  s.y = useExplicitOrigin ? originY : (xy >> 16);
   s.w = src & 0xffff;
   s.h = src >> 16;
   s.valid = src == out && s.x + s.w <= panelW && s.y + s.h <= panelH && !(s.value[12] & 1);

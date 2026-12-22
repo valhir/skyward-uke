@@ -5106,11 +5106,38 @@ bool NativeGopDisplay::createDisplayAttributes()
             fRefreshContract = true;
         } else {
             if (fDpuModeHz != kBootModeHz) {
-                GOPLOG("M3 initial %u Hz mode could not be verified (%#x)\n", fDpuModeHz, status);
-                return false;
+                if (fDpuModeHz != kInheritedModeHz) {
+                    GOPLOG("M3 initial %u Hz mode could not be verified (%#x); falling back to %u Hz\n",
+                           fDpuModeHz, status, kInheritedModeHz);
+                    unsigned fallbackHz = 0;
+                    IOReturn fbStatus = kIOReturnUnsupported;
+                    if (fVideo.v_width == pianodpu::kPanelWidth && fVideo.v_height == pianodpu::kPanelHeight) {
+                        fbStatus = setPianoDpuMode(kInheritedModeHz, fallbackHz);
+                    }
+                    if (fbStatus == kIOReturnOffline) {
+                        GOPLOG("M3: 120 Hz fallback recovery could not be verified\n");
+                        return false;
+                    }
+                    if ((fbStatus == kIOReturnSuccess || fbStatus == kIOReturnAborted) && fallbackHz) {
+                        fDpuModeHz = kInheritedModeHz;
+                        fRefreshHz = fallbackHz;
+                        fRefreshContract = true;
+                    } else {
+                        fDpuModeHz = 0;
+                        fRefreshHz = kInheritedModeHz;
+                        GOPLOG("M3 120 Hz fallback refused (%#x), publishing the boot profile's %u Hz single timing\n",
+                               fbStatus, fRefreshHz);
+                    }
+                } else {
+                    fDpuModeHz = 0;
+                    fRefreshHz = kInheritedModeHz;
+                    GOPLOG("M3 initial %u Hz mode could not be verified (%#x), publishing the boot profile's %u Hz single timing\n",
+                           kInheritedModeHz, status, fRefreshHz);
+                }
+            } else {
+                fDpuModeHz = 0;
+                GOPLOG("M3 initial 60 Hz mode refused (%#x), publishing the boot profile's single timing\n", status);
             }
-            fDpuModeHz = 0;
-            GOPLOG("M3 initial 60 Hz mode refused (%#x), publishing the boot profile's single timing\n", status);
         }
     }
     // native-gop-display-120: IOMFBDisplayRefresh first (start_hardware runs before the family registers us; WindowServer reads it once,

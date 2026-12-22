@@ -31,15 +31,7 @@ void expect(bool cond, const char *msg, int line)
 using namespace pianodpu;
 using namespace pianodpu::cold;
 
-// Minimal length-prefixed O81 test init command table (pure synthetic test bytes).
-const uint8_t kTestOnCmds[] = {
-    2u, 0xffu, 0x10u,
-    2u, 0xfbu, 0x01u,
-    3u, 0x3bu, 0x03u, 0x94u,
-};
-constexpr unsigned kTestOnCmdCount = 3u;
-
-// Synthetic SM8635 test ColdConfig (allowUnverified = true strictly for host model verification).
+// Full-table test ColdConfig using the REAL CSOT O81 init sequence from DpuCold.h (allowUnverified = true strictly for host model verification).
 ColdConfig makeTestCfg()
 {
   ColdConfig cfg;
@@ -65,7 +57,7 @@ ColdConfig makeTestCfg()
   cfg.gdscCfgOff = 0x9004u;
   cfg.aon[0] = 0xc004u;
   cfg.aonCount = 1u;
-  cfg.onCommands = {kTestOnCmds, kTestOnCmdCount};
+  cfg.onCommands = o81OnCommands120();
   return cfg;
 }
 
@@ -158,9 +150,11 @@ struct MockIo {
     for (unsigned i = 0; i < 3u; ++i) {
       if (pa == pinIo(kO81Pins[i])) pinLog.push_back({kO81Pins[i], (v & kPinOut) != 0u});
     }
-    // Capture DCS header command sent on DSI0 FIFO.
+    // Capture DCS command byte sent on DSI0 FIFO (header word 0 carries last-flag bit 31).
     if (pa == kDsi[0] + slices::kDsiTpgFifo && dcsLog.size() < 256u) {
       if ((v & 0x80000000u) != 0u) {
+        lastDsiCmd[0] = (v & 0x40000000u) ? 0x100u : (v & 0xffu);
+      } else if (lastDsiCmd[0] == 0x100u) {
         lastDsiCmd[0] = v & 0xffu;
       }
     }
@@ -376,12 +370,12 @@ void testTwoLevelPanelSleepArgsAndGates()
   const slices::SliceArgs lv3 = slices::readStartupArgs(makeReader(3u), readNoneStr);
   CHECK(lv3.panel == 1u && !lv3.panelTrace);
 
-  // Default ColdConfig MUST fail closed (unverified SM8635 dispcc-cliffs / O81 init sequence).
+  // Default ColdConfig MUST fail closed (dispcc-cliffs offsets still awaiting live readback).
   const ColdConfig liveCfg{};
   CHECK(!kCliffsPllOffsetsVerified);
   CHECK(!kCliffsAuxClocksVerified);
   CHECK(!kCliffsGdscCfgVerified);
-  CHECK(!kO81InitCommandsVerified);
+  CHECK(kO81InitCommandsVerified);
   CHECK(!fullColdAvailable(liveCfg));
   CHECK(fullColdGateReason(liveCfg) != nullptr);
 
@@ -444,10 +438,89 @@ void testFullColdOffOnAndSnapshotVerify()
   CHECK(io.pinLog[3].first == 2u && io.pinLog[3].second);
   CHECK(io.pinLog[4].first == 2u && !io.pinLog[4].second);
   CHECK(io.pinLog[5].first == 2u && io.pinLog[5].second);
-  // 3 O81 init cmds + 0x11 sleep-out + 0x29 display-on.
-  CHECK(io.dcsLog.size() == 5u);
-  CHECK(io.dcsLog[3] == 0x11u && io.dcsLog[4] == 0x29u);
+  // 106 O81 init cmds + 0x11 sleep-out + 0x29 display-on.
+  CHECK(io.dcsLog.size() == kO81InitCommandCount120 + 2u);
+  CHECK(io.dcsLog[0] == 0xffu);
+  CHECK(io.dcsLog[kO81InitCommandCount120 - 2u] == 0xb3u);
+  CHECK(io.dcsLog[kO81InitCommandCount120 - 1u] == 0xb2u);
+  CHECK(io.dcsLog[kO81InitCommandCount120] == 0x11u && io.dcsLog[kO81InitCommandCount120 + 1u] == 0x29u);
   CHECK(io.refused.empty());
+}
+
+void testO81TablesAndDtsProvenance()
+{
+  // Verify structured off-command and timing-switch tables.
+  CHECK(kO81OffCommands[0].cmd == 0x28u && kO81OffCommands[0].waitMs == 20u);
+  CHECK(kO81OffCommands[1].cmd == 0x10u && kO81OffCommands[1].waitMs == 100u);
+  CHECK(kO81OffCommands[2].cmd == 0x4fu && kO81OffCommands[2].waitMs == 0u);
+  CHECK(kO81TimingSwitch120[0].reg == 0xffu && kO81TimingSwitch120[0].val == 0x10u);
+  CHECK(kO81TimingSwitch120[1].reg == 0xfbu && kO81TimingSwitch120[1].val == 0x01u);
+  CHECK(kO81TimingSwitch120[2].reg == 0xb2u && kO81TimingSwitch120[2].val == 0x91u);
+  CHECK(kO81TimingSwitch120[3].reg == 0xb3u && kO81TimingSwitch120[3].val == 0x40u);
+  CHECK(kO81TimingSwitch144[2].reg == 0xb2u && kO81TimingSwitch144[2].val == 0x00u);
+  CHECK(kO81TimingSwitch144[3].reg == 0xb3u && kO81TimingSwitch144[3].val == 0x00u);
+  CHECK(kO81TimingSwitch90[2].reg == 0xb2u && kO81TimingSwitch90[2].val == 0x00u);
+  CHECK(kO81TimingSwitch90[3].reg == 0xb3u && kO81TimingSwitch90[3].val == 0x80u);
+
+  // Verify every single command in kO81InitCommands120 encodes cleanly with panel::dcsWrite().
+  const OnCommands oc = o81OnCommands120();
+  CHECK(oc.count == 106u);
+  const uint8_t *p = oc.data;
+  size_t off = 0;
+  for (unsigned i = 0; i < oc.count; ++i) {
+    CHECK(off < sizeof(kO81InitCommands120));
+    const unsigned len = p[0];
+    CHECK(len >= 1u && len <= 28u);
+    CHECK(off + 1u + len <= sizeof(kO81InitCommands120));
+    panel::Packet pkt;
+    CHECK(panel::dcsWrite(p + 1u, len, &pkt));
+    off += 1u + len;
+    p += 1u + len;
+  }
+  CHECK(off == sizeof(kO81InitCommands120));
+  // Verify exact tail writes: 0xb3 0x40, 0xb2 0x91.
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 6] == 2u);
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 5] == 0xb3u);
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 4] == 0x40u);
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 3] == 2u);
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 2] == 0xb2u);
+  CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 1] == 0x91u);
+
+  // If the extracted CSOT O81 DTS is available in this environment, verify byte-for-byte parity.
+  const char *dtsPath =
+      "/Users/yujiale/.gemini/antigravity/brain/a8db35a3-23be-46ec-a007-c30ea1dafeec/scratch/o81-full.dts";
+  std::ifstream in(dtsPath);
+  if (in.good()) {
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    const size_t t120 = text.find("timing@120");
+    CHECK(t120 != std::string::npos);
+    const size_t key = text.find("qcom,mdss-dsi-on-command = [", t120);
+    CHECK(key != std::string::npos);
+    const size_t open = text.find('[', key);
+    const size_t close = text.find(']', open);
+    CHECK(open != std::string::npos && close != std::string::npos);
+    std::istringstream hs(text.substr(open + 1, close - open - 1));
+    std::vector<uint8_t> dtsRaw;
+    std::string tok;
+    while (hs >> tok) dtsRaw.push_back(uint8_t(strtoul(tok.c_str(), nullptr, 16)));
+    CHECK(dtsRaw.size() == 998u);
+
+    std::vector<uint8_t> rebuilt;
+    const uint8_t *q = kO81InitCommands120;
+    for (unsigned i = 0; i < kO81InitCommandCount120; ++i) {
+      const unsigned len = q[0];
+      const uint8_t ack = (q[1] == 0xdfu || q[1] == 0x88u || q[1] == 0x67u || q[1] == 0xb2u) ? 0x00u : 0x40u;
+      rebuilt.insert(rebuilt.end(), {0x39u, 0x00u, 0x00u, ack, 0x00u, uint8_t(len >> 8), uint8_t(len & 0xffu)});
+      rebuilt.insert(rebuilt.end(), q + 1u, q + 1u + len);
+      q += 1u + len;
+    }
+    // Append trailing DCS 0x11 (wait 120 ms) and 0x29 (wait 0 ms) from DTS.
+    rebuilt.insert(rebuilt.end(), {0x39u, 0x00u, 0x00u, 0x00u, 0x78u, 0x00u, 0x01u, 0x11u});
+    rebuilt.insert(rebuilt.end(), {0x39u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0x29u});
+    CHECK(rebuilt == dtsRaw);
+  }
 }
 
 void testSnapshotMismatchAndRollback()
@@ -526,6 +599,7 @@ int main()
 {
   testZeroSm8750ConstantsInSources();
   testSm8635AndO81Constants();
+  testO81TablesAndDtsProvenance();
   testTwoLevelPanelSleepArgsAndGates();
   testFullColdOffOnAndSnapshotVerify();
   testSnapshotMismatchAndRollback();

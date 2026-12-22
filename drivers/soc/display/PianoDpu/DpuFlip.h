@@ -805,7 +805,7 @@ class Flipper {
             hw.wr(b + kUnpack, ps.unpack);
             hw.wr(b + kOpMode, ps.opMode);
           }
-          hw.wr(b + kSrc0Addr, rectAddress(ps.offset[0], t));
+          hw.wr(b + kSrc0Addr, (scaleReady && isScaled(t)) ? t.base : rectAddress(ps.offset[0], t));
           if (ps.multirect) hw.wr(b + kSrc1Addr, rectAddress(ps.offset[1], t));
           hw.wr(b + kYStride0, ps.multirect ? t.stride << 16 | t.stride : (ps.ystride0 & 0xffff0000u) | t.stride);
           hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
@@ -928,11 +928,21 @@ class Flipper {
     cursorWarmup.required = cfg.cursorWarmupUbwcFlips;
     cursorWarmup.resetAll();
     cursorState = cursor::nextState(cfg.cursorEnabled, path.cursorPlan.capable, false, false);
-    scaleReady = path.count == 4;
+    // Support both SM8635 2xViG (VIG0+VIG1) and SM8750 4xViG full-panel QSEED scaling paths.
+    scaleReady = (path.count == 2 || path.count == 4);
+    uint32_t qseedFailVer = 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
-      scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
-                   scale::capture(hw, kMdp + kPipes[ps.pipe].base, scaling[i], kPanelWidth, kPanelHeight);
+      const uint64_t pb = kMdp + kPipes[ps.pipe].base;
+      const bool vigOk = kPipes[ps.pipe].vig && !ps.multirect;
+      if (!vigOk) {
+        scaleReady = false;
+        break;
+      }
+      if (!scale::capture(hw, pb, scaling[i], kPanelWidth, kPanelHeight, ps.offset[0] != 0, ps.originX, ps.originY)) {
+        qseedFailVer = hw.rd(pb + 0xa00);
+        scaleReady = false;
+      }
     }
     if (scaleReady) {
       programmed = Target{};
@@ -940,8 +950,11 @@ class Flipper {
     }
     if (cfg.cursorDiagnostics || cfg.cursorCopyQos || path.cursorPlan.capable)
       for (unsigned i = 0; i < 4; ++i) bootQos[i] = readQos(kMdp + kPipes[i].base);
-    hw.note("QSEED full-panel scaling: %s; hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+    hw.note("QSEED full-panel scaling (%ux pipes): %s%s (qseed-ver=%#x); hw-cursor %s (%s+%s, ctl stage %u/%u); ubwc4 %s",
+            path.count,
             scaleReady ? "ready" : "unsupported boot geometry",
+            (!scaleReady && qseedFailVer) ? " [version mismatch]" : "",
+            qseedFailVer,
             (cfg.cursorEnabled && path.cursorPlan.capable) ? "ready" : !cfg.cursorEnabled ? "off" : "no spare pipes",
             path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[0].pipe].name : "-",
             path.cursorPlan.capable ? kPipes[path.cursorPlan.pipe[1].pipe].name : "-",

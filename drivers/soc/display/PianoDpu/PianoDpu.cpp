@@ -780,6 +780,28 @@ void PianoDpu::thread(void *self, wait_result_t)
   static_cast<PianoDpu *>(self)->run();
 }
 
+// Opt-in read-only dispcc@0af00000 probe for qualifying SM8635 cliffs cold-path offsets
+// (PLL0/PLL1 bases, GDSC/CFG_GDSCR, verified branch CBCRs, and MDP RCG window).
+void reportDispccProbe()
+{
+  const uint32_t gdscOffs[] = {0x9000u, 0x9004u, 0x9008u, 0xb000u, 0xb004u, 0xb008u};
+  note("dispcc-probe: gdsc 9000=%08x 9004=%08x 9008=%08x b000=%08x b004=%08x b008=%08x",
+       load(kDispCc + gdscOffs[0]), load(kDispCc + gdscOffs[1]), load(kDispCc + gdscOffs[2]),
+       load(kDispCc + gdscOffs[3]), load(kDispCc + gdscOffs[4]), load(kDispCc + gdscOffs[5]));
+  const uint32_t pllBases[2] = {0x0000u, 0x1000u};
+  for (uint32_t base : pllBases) {
+    note("dispcc-probe: pll@%04x mode=%08x op=%08x l=%08x alpha=%08x user=%08x cfg=%08x/%08x/%08x",
+         base, load(kDispCc + base + 0x00u), load(kDispCc + base + 0x04u), load(kDispCc + base + 0x10u),
+         load(kDispCc + base + 0x14u), load(kDispCc + base + 0x18u), load(kDispCc + base + 0x20u),
+         load(kDispCc + base + 0x24u), load(kDispCc + base + 0x28u));
+  }
+  note("dispcc-probe: rcg mdp@80d8 cmd=%08x cfg=%08x m=%08x n=%08x d=%08x; aux 8004=%08x 8008=%08x 800c=%08x 8024=%08x 8028=%08x 8030=%08x 8038=%08x 80a4=%08x c004=%08x",
+       load(kDispCc + 0x80d8u), load(kDispCc + 0x80dcu), load(kDispCc + 0x80e0u), load(kDispCc + 0x80e4u),
+       load(kDispCc + 0x80e8u), load(kDispCc + 0x8004u), load(kDispCc + 0x8008u), load(kDispCc + 0x800cu),
+       load(kDispCc + 0x8024u), load(kDispCc + 0x8028u), load(kDispCc + 0x8030u), load(kDispCc + 0x8038u),
+       load(kDispCc + 0x80a4u), load(kDispCc + 0xc004u));
+}
+
 void PianoDpu::run()
 {
   if (gArgs.delay) {
@@ -813,6 +835,9 @@ void PianoDpu::run()
     reportDsi(s);
     reportColdImage(s);
     reportColdWords(s);
+    if (bootArg("piano-dpu-dispcc-probe", 0) != 0 || bootArg("piano-dpu-panel", 0) == 2) {
+      reportDispccProbe();
+    }
   } else {
     stage(2, "MDSS, DPU and DSI skipped: the gate is closed (docs/drivers/dpu.md section 8: the next step)");
   }
