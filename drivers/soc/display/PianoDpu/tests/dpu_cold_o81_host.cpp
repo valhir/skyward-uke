@@ -64,6 +64,12 @@ struct MockIo {
   uint64_t corruptPllAddr = 0;
   uint32_t corruptPllVal = 0xbad00001u;
   bool wipeOnRscDrop = true;
+  bool dsi01d4ReadOnly = false;
+  bool dsi01d4ClearOnShadow = false;
+  bool dsi01d4ClearOnSwReset = false;
+  bool dsi01d4ClearOnHostReset = false;
+  uint32_t dsi01d4WriteCount[2] = {};
+  uint32_t dsi01d4CtrlAtWrite[2] = {};
   ColdConfig cfg{};
   uint32_t lastDsiCmd[2] = {};
   unsigned tpgWordIdx = 0;
@@ -129,6 +135,22 @@ struct MockIo {
     if (corruptDpuOnWrite && pa == corruptDpuAddr) {
       regs[pa] = corruptDpuVal;
       return true;
+    }
+    for (unsigned l = 0; l < 2u; ++l) {
+      if (pa == kDsi[l] + kDsiCheck01d4) {
+        ++dsi01d4WriteCount[l];
+        dsi01d4CtrlAtWrite[l] = regs[kDsi[l] + kDsiCtrl];
+        if (dsi01d4ReadOnly && l == 0u) return true;   // simulate RO/non-latching 0x1d4 on dsi0
+      }
+      if (dsi01d4ClearOnShadow && pa == kDsi[l] + slices::kDsiShadow[2] && v == 1u) {
+        regs[kDsi[l] + kDsiCheck01d4] = 0u;
+      }
+      if (pa == kDsi[l] + slices::kDsiSwReset && v == 1u) {
+        // Distinguish swReset() (clk == kDsiEnableClocks) from resetHosts() (clk has kDsiResetClocks bits).
+        const bool isHostReset = (regs[kDsi[l] + kDsiClkCtrl] & (1u << 8)) != 0u;
+        if (dsi01d4ClearOnSwReset && !isHostReset) regs[kDsi[l] + kDsiCheck01d4] = 0u;
+        if (dsi01d4ClearOnHostReset && isHostReset) regs[kDsi[l] + kDsiCheck01d4] = 0u;
+      }
     }
     regs[pa] = v;
     for (unsigned i = 0; i < 3u; ++i) {
@@ -695,13 +717,18 @@ void testSnapshotMismatchAndRollback()
     CHECK(r.mismatchWant == kPllRun && r.mismatchGot == kPllStandby);
   }
 
-  // 2d. SleepReply classification keeps awake skips from poisoning fPanelNeedsWake.
+  // 2d. SleepReply & WakeReply classification keeps awake skips / wake lockBusyOnly retries safe.
   {
     CHECK(panel::classifySleepReply(true, true, false, false) == panel::SleepReply::kOk);
     CHECK(panel::classifySleepReply(false, false, false, true) == panel::SleepReply::kBusy);
     CHECK(panel::classifySleepReply(false, false, false, false) == panel::SleepReply::kNotReady);
     CHECK(panel::classifySleepReply(false, false, true, false) == panel::SleepReply::kIoError);
     CHECK(panel::classifySleepReply(false, true, false, true) == panel::SleepReply::kIoError);
+    CHECK(panel::classifyWakeReply(true, false, false, false) == panel::SleepReply::kOk);
+    CHECK(panel::classifyWakeReply(false, true, true, true) == panel::SleepReply::kBusy);
+    CHECK(panel::classifyWakeReply(false, true, false, true) == panel::SleepReply::kIoError);
+    CHECK(panel::classifyWakeReply(false, true, true, false) == panel::SleepReply::kIoError);
+    CHECK(panel::classifyWakeReply(false, false, true, true) == panel::SleepReply::kIoError);
   }
 
   // 3. Rollback on GDSC collapse timeout during powerOffWithRollback.
@@ -875,6 +902,90 @@ void testLiveWinZ23DispccRoundTrip()
   CHECK(io.regs[kDispCc + 0xe074u] == 0x00000001u);
 }
 
+void testDsi01d4ProbeAndRecovery()
+{
+  const ColdConfig cfg = makeTestCfg();
+  const uint32_t kWinZ26Val = 0x000e0000u;
+
+  auto runCase = [&](bool onShadow, bool onSwReset, bool onHostReset, bool readOnly, Report &out, MockIo &io) {
+    seedSm8635State(io, cfg);
+    io.regs[kDsi[0] + kDsiCheck01d4] = kWinZ26Val;
+    io.regs[kDsi[1] + kDsiCheck01d4] = 0u;
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    // Simulate power collapse clearing 0x1d4 on DSI0.
+    io.regs[kDsi[0] + kDsiCheck01d4] = 0u;
+    io.regs[kDsi[1] + kDsiCheck01d4] = 0u;
+    io.dsi01d4WriteCount[0] = io.dsi01d4WriteCount[1] = 0u;
+    io.dsi01d4ClearOnShadow = onShadow;
+    io.dsi01d4ClearOnSwReset = onSwReset;
+    io.dsi01d4ClearOnHostReset = onHostReset;
+    io.dsi01d4ReadOnly = readOnly;
+    out = powerOn(io, cfg, snap, kMdssDepth);
+  };
+
+  // H1: cleared by swReset() (20 ms pulse) -> re-restored strictly under ~kCtrlRun, passes truthfully.
+  {
+    MockIo io;
+    Report on;
+    runCase(false, true, false, false, on, io);
+    CHECK(on.ok && !on.snapshotMismatch && !on.fallbackToLight);
+    CHECK(on.dsi01d4[0].captured && on.dsi01d4[0].reRestored);
+    CHECK(on.dsi01d4[0].snap == kWinZ26Val && on.dsi01d4[0].preWrite == 0u);
+    CHECK(on.dsi01d4[0].postWrite == kWinZ26Val && on.dsi01d4[0].postShadow == kWinZ26Val);
+    CHECK(on.dsi01d4[0].postSwReset == 0u && on.dsi01d4[0].postHostReset == 0u);
+    CHECK(on.dsi01d4[0].postRestore == kWinZ26Val);
+    CHECK((io.dsi01d4CtrlAtWrite[0] & panel::kCtrlRun) == 0u);
+    CHECK(io.regs[kDsi[0] + kDsiCheck01d4] == kWinZ26Val);
+    CHECK(on.dsi01d4[1].captured && !on.dsi01d4[1].reRestored);
+    CHECK(io.dsi01d4WriteCount[0] == 2u && io.dsi01d4WriteCount[1] == 1u);
+    char buf[192];
+    CHECK(formatDsi01d4Probe(on, buf, sizeof buf) > 0u);
+    CHECK(strstr(buf, "d0(s=e0000 pre=0 pw=e0000 sh=e0000 sw=0 hr=0 rr=e0000 r=1)") != nullptr);
+    CHECK(strstr(buf, "d1(s=0 pre=0 pw=0 sh=0 sw=0 hr=0 rr=0 r=0)") != nullptr);
+  }
+
+  // H2: survives swReset(), cleared by resetHosts() (1 us pulse) -> re-restored cleanly.
+  {
+    MockIo io;
+    Report on;
+    runCase(false, false, true, false, on, io);
+    CHECK(on.ok && !on.snapshotMismatch && !on.fallbackToLight);
+    CHECK(on.dsi01d4[0].postSwReset == kWinZ26Val && on.dsi01d4[0].postHostReset == 0u);
+    CHECK(on.dsi01d4[0].reRestored && on.dsi01d4[0].postRestore == kWinZ26Val);
+    CHECK((io.dsi01d4CtrlAtWrite[0] & panel::kCtrlRun) == 0u);
+  }
+
+  // Shadow pulse clear: cleared by kDsiShadow[2] -> re-restored cleanly.
+  {
+    MockIo io;
+    Report on;
+    runCase(true, false, false, false, on, io);
+    CHECK(on.ok && !on.snapshotMismatch && !on.fallbackToLight);
+    CHECK(on.dsi01d4[0].postWrite == kWinZ26Val && on.dsi01d4[0].postShadow == 0u);
+    CHECK(on.dsi01d4[0].reRestored && on.dsi01d4[0].postRestore == kWinZ26Val);
+  }
+
+  // H3: read-only / non-writable -> never masked, never rewritten, fails honestly with full probe.
+  {
+    MockIo io;
+    Report on;
+    runCase(false, false, false, true, on, io);
+    CHECK(!on.ok && on.snapshotMismatch && on.fallbackToLight);
+    CHECK(on.dsi01d4[0].captured && !on.dsi01d4[0].reRestored);
+    CHECK(on.dsi01d4[0].postWrite == 0u && on.dsi01d4[0].postRestore == 0u);
+    CHECK(io.dsi01d4WriteCount[0] == 1u);
+    CHECK(on.mismatchCount == 1u && strcmp(on.mismatchDomain, "dsi0") == 0);
+    CHECK(on.mismatchAddr == kDsiCheck01d4 && on.mismatchWant == kWinZ26Val && on.mismatchGot == 0u);
+    char small[24];
+    CHECK(formatDsi01d4Probe(on, small, sizeof small) == sizeof small - 1u);
+    Report empty;
+    CHECK(formatDsi01d4Probe(empty, small, sizeof small) == 0u && small[0] == '\0');
+  }
+}
+
 }  // namespace
 
 int main()
@@ -886,6 +997,7 @@ int main()
   testFullColdOffOnAndSnapshotVerify();
   testLiveWinZ23DispccRoundTrip();
   testSnapshotMismatchAndRollback();
+  testDsi01d4ProbeAndRecovery();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

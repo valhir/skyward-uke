@@ -3129,6 +3129,17 @@ int main()
   CHECK(!dpuPanelEnabled(3u, false));
   CHECK(!dpuPanelEnabled(1u, true));
   CHECK(!dpuPanelEnabled(2u, true));
+  // applyPanelWakeResult: busy keeps wake pending without latching backlight-only.
+  {
+    bool needsWake = false, backlightOnly = false;
+    applyPanelWakeResult(false, true, needsWake, backlightOnly);
+    CHECK(needsWake && !backlightOnly);
+    applyPanelWakeResult(true, false, needsWake, backlightOnly);
+    CHECK(!needsWake && !backlightOnly);
+    needsWake = true;
+    applyPanelWakeResult(false, false, needsWake, backlightOnly);
+    CHECK(!needsWake && backlightOnly);
+  }
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

@@ -2781,10 +2781,12 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
             IOService *dpu = dpuService(true);
             const IOReturn result = dpu ? dpu->callPlatformFunction("PianoDpuPanel", false, enable, nullptr, nullptr, nullptr)
                                         : kIOReturnNotReady;
-            if (result != kIOReturnSuccess) {
-                fPanelBacklightOnly = true;
+            gopcompose::applyPanelWakeResult(result == kIOReturnSuccess, result == kIOReturnBusy,
+                                             fPanelNeedsWake, fPanelBacklightOnly);
+            if (result == kIOReturnBusy)
+                GOPLOG("panel wake deferred (busy %#x), keeping wake pending for retry\n", result);
+            else if (result != kIOReturnSuccess)
                 GOPLOG("panel wake failed (%#x), using backlight-only power for this boot\n", result);
-            }
         } else if (fDpuNightShift) {
             // Backlight-only wake still needs the PCC replay.
             nightShiftCall("PianoDpuNightShiftModeSet");

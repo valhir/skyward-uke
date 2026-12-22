@@ -69,6 +69,13 @@ constexpr SleepReply classifySleepReply(bool ok, bool asleep, bool broken, bool 
                               : SleepReply::kNotReady;
 }
 
+constexpr SleepReply classifyWakeReply(bool ok, bool asleep, bool coldActiveSleep, bool busy)
+{
+  return ok                                    ? SleepReply::kOk
+         : (asleep && coldActiveSleep && busy) ? SleepReply::kBusy
+                                               : SleepReply::kIoError;
+}
+
 struct RequestGate {
   bool ready = false;
   bool wakePending = false;
