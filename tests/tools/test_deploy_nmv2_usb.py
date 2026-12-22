@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import io
 from pathlib import Path
+import io
+import contextlib
 import struct
 import sys
 import tarfile
@@ -154,6 +155,68 @@ class DeployNmv2UsbTests(unittest.TestCase):
                 self.assertEqual(info_bin.mode, 0o755)
                 info_np = tf.getmember(f"st1/{MOD.BUNDLE_NAME}/Contents/Resources/air-cache.nmpack")
                 self.assertEqual(info_np.mode, 0o644)
+
+    def test_resign_recomputes_host_sha_in_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bundle = root / MOD.BUNDLE_NAME
+            (bundle / "Contents/MacOS").mkdir(parents=True)
+            (bundle / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+            orig_bytes = b"arm64e-nmv2-z31-orig"
+            resigned_bytes = b"arm64e-nmv2-z31-resigned-lcsig"
+            (bundle / "Contents/MacOS/NativeAdrenoMetalV2").write_bytes(orig_bytes)
+            orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+            resigned_sha = hashlib.sha256(resigned_bytes).hexdigest()
+            nmpack = root / "clean.nmpack"
+            _make_nmpack(nmpack, "air-to-nir-v124-z31-ns2-tc0")
+
+            def _fake_codesign(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if "--force" in cmd:
+                    staged_dir = Path(cmd[-1])
+                    (staged_dir / MOD.BIN_REL).write_bytes(resigned_bytes)
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                cdhash = "9999aaaa" if "nmv2-resign-" in cmd[-1] else "1111bbbb"
+                return mock.Mock(returncode=0, stdout="", stderr=f"Page size=16384\nCDHash={cdhash}\n")
+
+            argv = [
+                "deploy-nmv2-usb.py",
+                "--dry-run",
+                "--target", "root@169.254.77.2",
+                "--bundle", str(bundle),
+                "--nmpack", str(nmpack),
+                "--resign-with-nmpack",
+                "--require-nmpack-revision=-v124-z31",
+                "--expected-sha", orig_sha,
+                "--old-sha", "0" * 64,
+                "--pagesize", "16384",
+            ]
+            out = io.StringIO()
+            with (
+                mock.patch.object(MOD.subprocess, "run", side_effect=_fake_codesign),
+                mock.patch.object(sys, "argv", argv),
+                contextlib.redirect_stdout(out),
+            ):
+                rc = MOD.main()
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn(f"HOST_PRE_RESIGN_SHA={orig_sha}", text)
+            self.assertEqual(text.count(f"HOST_SHA={resigned_sha}\n"), 2)
+            self.assertIn(f"nmv2-stage-{resigned_sha[:12]}-", text)
+            self.assertIn("HOST_OLD_CDHASH=1111bbbb", text)
+            self.assertIn("HOST_CDHASH=9999aaaa", text)
+            # Source bundle must remain untouched.
+            self.assertEqual((bundle / MOD.BIN_REL).read_bytes(), orig_bytes)
+
+            # Reject if post-resign SHA unexpectedly collides with --old-sha.
+            argv_collide = argv.copy()
+            argv_collide[argv_collide.index("--old-sha") + 1] = resigned_sha
+            with (
+                mock.patch.object(MOD.subprocess, "run", side_effect=_fake_codesign),
+                mock.patch.object(sys, "argv", argv_collide),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaises(ValueError):
+                    MOD.main()
 
 
 if __name__ == "__main__":

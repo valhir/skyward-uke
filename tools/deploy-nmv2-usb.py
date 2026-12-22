@@ -109,10 +109,15 @@ def validate_nmpack_file(pack_path: Path, *, require_revision: str | None = None
             rev_len = struct.unpack_from("<I", data, off + NMAC_REV_LEN_OFFSET)[0]
             if rev_len == 0 or rev_len > NMAC_MAX_REV_LEN or off + NMAC_HEADER_BYTES + rev_len > off + sz:
                 raise ValueError(f"{pack_path}: entry {i} missing compiler revision (required {require_revision!r})")
+            raw_rev = data[off + NMAC_HEADER_BYTES : off + NMAC_HEADER_BYTES + rev_len]
+            if b"\x00" in raw_rev:
+                raise ValueError(f"{pack_path}: entry {i} compiler revision contains NUL byte")
             try:
-                rev = data[off + NMAC_HEADER_BYTES : off + NMAC_HEADER_BYTES + rev_len].decode("ascii")
+                rev = raw_rev.decode("ascii")
             except UnicodeDecodeError as exc:
                 raise ValueError(f"{pack_path}: entry {i} has non-ASCII compiler revision") from exc
+            if not all(32 <= ord(ch) < 127 for ch in rev):
+                raise ValueError(f"{pack_path}: entry {i} compiler revision contains non-printable ASCII")
             if require_revision not in rev:
                 raise ValueError(
                     f"{pack_path}: entry {i} revision {rev!r} does not contain required {require_revision!r}"
@@ -775,14 +780,15 @@ def main() -> int:
         pagesize=args.pagesize,
         require_nmpack_revision=args.require_nmpack_revision,
     )
-    host_sha = str(info["host_sha"])
+    pre_resign_sha = str(info["host_sha"])
+    host_sha = pre_resign_sha
     old_sha = info["old_sha"]
     nmpack_sha = info["nmpack_sha"]
     old_cdhash = str(info["cdhash"])
     cdhash = old_cdhash
-    stage_name = f"nmv2-stage-{host_sha[:12]}-{os.getpid()}"
+    resigned = info["nmpack_path"] is not None
 
-    if info["nmpack_path"] is not None:
+    if resigned:
         with tempfile.TemporaryDirectory(prefix="nmv2-resign-") as td:
             staged_bundle, cdhash = stage_and_resign_bundle_with_nmpack(
                 Path(str(info["bundle_dir"])),
@@ -790,8 +796,15 @@ def main() -> int:
                 Path(td),
                 pagesize=args.pagesize,
             )
+            host_sha = sha256_file(staged_bundle / BIN_REL)
+            if old_sha and host_sha == old_sha:
+                raise ValueError(
+                    f"Post-resign binary SHA-256 {host_sha} matches --old-sha (refusing no-op deploy)"
+                )
+            stage_name = f"nmv2-stage-{host_sha[:12]}-{os.getpid()}"
             tar_bytes = build_bundle_tar_bytes(staged_bundle, stage_name)
     else:
+        stage_name = f"nmv2-stage-{host_sha[:12]}-{os.getpid()}"
         tar_bytes = build_bundle_tar_bytes(Path(str(info["bundle_dir"])), stage_name)
 
     remote_script = build_remote_install_script(
@@ -812,13 +825,15 @@ def main() -> int:
         ssh_opts=args.ssh_opt,
     )
 
+    if resigned:
+        print(f"HOST_PRE_RESIGN_SHA={pre_resign_sha}")
     print(f"HOST_SHA={host_sha}")
     print(f"HOST_CODESIGN_PAGESIZE={info['pagesize']}")
-    if info["nmpack_path"] is not None and old_cdhash:
+    if resigned and old_cdhash:
         print(f"HOST_OLD_CDHASH={old_cdhash}")
     if cdhash:
         print(f"HOST_CDHASH={cdhash}")
-    if info["nmpack_path"] is not None:
+    if resigned:
         print("WARNING=bundle_resigned_for_nmpack_update_trustcache_if_enforced")
     if info["nmpack_sha"]:
         print(f"HOST_NMPACK_SHA={info['nmpack_sha']} entries={info['nmpack_entries']}")
