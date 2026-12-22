@@ -658,13 +658,13 @@ void MuyuGpu::stop(IOService *provider)
 {
     if (gMuyuGpuPmJoined) {
         gMuyuGpuPmJoined = false;
-        PMstop();
+        __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
         if (gMuyuGpuPmCall) {
             (void)thread_call_cancel_wait(gMuyuGpuPmCall);
             thread_call_free(gMuyuGpuPmCall);
             gMuyuGpuPmCall = nullptr;
         }
-        __atomic_store_n(&gMuyuGpuPmService, nullptr, __ATOMIC_RELEASE);
+        PMstop();
     }
     if (gMuyuGpuTraceRegistered) {
         sysctl_unregister_oid(&gMuyuGpuTraceOids[1]);

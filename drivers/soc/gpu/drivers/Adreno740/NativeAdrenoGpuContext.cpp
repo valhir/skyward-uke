@@ -92,6 +92,11 @@ IOReturn NativeAdrenoGpuContext::enableSwitching()
     smmu_.configHandle()->ttbr0_switched=1;
     return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoGpuContext::reprogramAfterCollapse()
+{
+    if(!ready_)return kIOReturnNotReady;
+    return smmu_.reprogramAfterCollapse();
+}
 IOReturn NativeAdrenoGpuContext::writeTtbr0(uint64_t ttbr0)
 {
     if(!ready_ || !smmu_.configHandle()->ttbr0_switched)return kIOReturnNotReady;

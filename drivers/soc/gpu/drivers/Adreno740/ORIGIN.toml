@@ -6,7 +6,8 @@ comparison = "TODO: verify the upstream KMD repository, revisions and per-file d
 ported = [
     "PR 36 physical page index and alias preflight",
     "PR 37 coherent imports and two-stage retirement",
-    "PR 38 bounded SMMU observation retry",
+    "PR 38 (6093143, MIT) bounded SMMU StateMismatch observation retry under ttbr0_switched",
+    "PR 39 (b3244e0, MIT) native_adreno_both_rings_fences dual-ring DPU sync export (seqlock-backed)",
 ]
 excluded = ["PR 39 gpu_render_sched", "GL broker"]
 modifications = "Muyu board cells, dual-ring progress and recovery, diagnostics and import handling"

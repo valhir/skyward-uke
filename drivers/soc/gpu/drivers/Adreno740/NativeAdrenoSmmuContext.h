@@ -43,6 +43,9 @@ public:
     IOReturn observe() const;
     /* Only after attach; leaves streams faulted by the caller's own recovery. */
     IOReturn disable();
+    /* Rebuilds CB0 and re-attaches saved stream routes if CX power collapse wiped SMMU state.
+     * No-op when CB0 and streams still match the owned configuration. */
+    IOReturn reprogramAfterCollapse();
     bool prepared() const {return prepared_;}
     bool programmed() const {return programmed_;}
     bool attached() const {return attached_;}

@@ -770,6 +770,10 @@ IOReturn AGXDeviceUserClient::clientClose()
 {
     dropViews(0);
     IOLockLock(g.lock);
+    if(__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+        IOLockUnlock(g.lock);
+        return kIOReturnNotReady;
+    }
     waitRetireIdleLocked();
     if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
     IOReturn status=kIOReturnSuccess;
@@ -983,6 +987,14 @@ static inline bool isSubmitMethod(uint32_t method)
            method==NativeAdrenoMethodSubmitManifest ||
            method==NativeAdrenoMethodSubmitManifestFlex;
 }
+static inline bool isSuspendBlockedMethod(uint32_t method)
+{
+    return isSubmitMethod(method) ||
+           method==NativeAdrenoMethodBoMap ||
+           method==NativeAdrenoMethodBoFree ||
+           method==NativeAdrenoMethodCloseQueue ||
+           method==NativeAdrenoMethodWaitFence;
+}
 static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
 {
     if(method==NativeAdrenoMethodSetMetadata && input && input_size==sizeof(NativeAdrenoAbiMetadata)) {
@@ -1004,6 +1016,8 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
     native_adreno_metal_diag.inflight=method+1;
     native_adreno_metal_diag.inflight_since_calls=__atomic_load_n(&native_adreno_metal_diag.calls,__ATOMIC_RELAXED);
     IOReturn status;
+    if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
     if(method==NativeAdrenoMethodWaitFence && __atomic_load_n(&connection->live_,__ATOMIC_ACQUIRE) && input && input_size==sizeof(NativeAdrenoAbiWaitFence) && g.clock.now_us) {
         /* int-147: a fence wait pauses outside the lock. int-146 slept inside the lock (up to the caller's 1 ms slice per call), so every
          * other thread's submit, map or allocation waited for the GPU to finish unrelated work. i55eb173a6: the polls still took the lock
@@ -1122,7 +1136,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         locked=mach_absolute_time();
         spans=native_adreno_bo_memory[1];
         if(connection->live_)connection->core_->offerSystemPages(pages.descriptor?&pages:nullptr);
-        if(isSubmitMethod(method) && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
+        if(isSuspendBlockedMethod(method) && __atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE)) {
             status=kIOReturnNotReady;
         } else {
         if(connection->live_ && freeing) {
@@ -1154,7 +1168,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             }
         } else {
             const bool retry_retire_busy=(freeing || isSubmitMethod(method) || method==NativeAdrenoMethodCloseQueue);
-            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_;++tries) {
+            for(unsigned tries=0;tries<64 && retry_retire_busy && status==kIOReturnBusy && g.retire_in_flight && connection->live_ && !__atomic_load_n(&gSuspendPaused,__ATOMIC_ACQUIRE);++tries) {
                 if(freeing) {
                     connection->core_->collectFreedPages(nullptr);
                     connection->core_->collectFreedImportedPages(nullptr);

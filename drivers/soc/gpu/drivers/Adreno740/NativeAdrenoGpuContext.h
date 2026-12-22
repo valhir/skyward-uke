@@ -77,6 +77,8 @@ public:
     NativeAdrenoVm *vm() {return ready_?&vm_:nullptr;}
     /* From now on the bank's TTBR0 may hold a process table: the kernel table's updates stop comparing the bank's TTBR0 with it. */
     IOReturn enableSwitching();
+    /* Rebuilds GPU SMMU CB0 and stream routes after CX power collapse during suspend/cold restart. */
+    IOReturn reprogramAfterCollapse();
     /* The CPU's switch: TTBR0 (root | ASID << 48) into the bank. Every GPU master quiesced (the submit object waited for its jobs). */
     IOReturn writeTtbr0(uint64_t ttbr0);
     /* A new process address space (ASIDs 16..65535: the kernel's is the bring-up input); null when memory or ASIDs ran out. */

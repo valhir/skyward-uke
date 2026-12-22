@@ -374,6 +374,11 @@ public:
      * moves past it, restart resets the GPU, the guilty job is retired, then every later job is submitted again with its own fence
      * (a job of an unusable VM without its buffers). Callers serialize this with every other method. A failed restart poisons. */
     IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *);
+    /* Highest monotonic fence seqno issued across attached rings (0 if none). */
+    uint32_t lastIssuedFence() const;
+    /* Restores gSubmit table VM state, secondary ring, and preemption engine after a cold restart
+     * (suspend/resume fallback). Preserves monotonic fence seqno `completed`. */
+    IOReturn resetAfterColdRestart(uint32_t completed);
     bool poisoned() const {return poisoned_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}
