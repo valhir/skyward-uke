@@ -16,11 +16,8 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];
 volatile uint64_t native_adreno_manifest_stats[8];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
-/* GPU-written imports (render targets) are mapped non-coherent (the GPU stopped inside its end-of-pass clean writing them through
- * write-back mappings), and the CPU never touches their pixels while the GPU owns them: they were cleaned when mapped and need no
- * maintenance per submission, which cost about 60 ms per frame. */
-static bool importedUntouched(const NativeAdrenoMemory *memory,unsigned permissions)
-{return memory->imported() && (permissions&ArmSmmu4KWrite) && native_adreno_io_coherent;}
+/* Only mappings actually backed by WB-IS SMMU PTEs under proven IO coherence skip CPU cache maintenance.
+ * Non-coherent (writeback=0) RW imports must always maintain dc cvac/civac (fail-closed; never assume CPU untouched). */
 /* Mappings of one cache/shareability/privilege class may share pages; only pages shared across classes refuse. */
 static unsigned aliasClass(unsigned permissions,unsigned writeback,unsigned shareability)
 {return writeback|(shareability<<1)|((permissions&ArmSmmu4KPrivileged)?8u:0u);}
@@ -610,12 +607,12 @@ bool NativeAdrenoVm::mappingNeedsReassert(const Mapping &m)
 }
 bool NativeAdrenoVm::mappingCoherentSkip(const Mapping &m,uint32_t ioCoherent)
 {
-    return ioCoherent && (m.writeback || (m.memory->imported() && (m.permissions&ArmSmmu4KWrite)));
+    return ioCoherent && m.writeback && m.memory && !(m.memory->imported() && m.memory->ownerUncached());
 }
 bool NativeAdrenoVm::mappingNeedsTrustedPublish(const Mapping &m,uint32_t ioCoherent)
 {
     return m.memory && !mappingCoherentSkip(m,ioCoherent) && !m.memory->writeCombined() &&
-        !(m.memory->imported() && m.memory->ownerUncached());
+        !m.memory->synchronized() && !(m.memory->imported() && m.memory->ownerUncached());
 }
 void NativeAdrenoVm::rebuildPublishIndex(uint32_t ioCoherent)
 {
@@ -689,7 +686,7 @@ IOReturn NativeAdrenoVm::publishMapped()
     for(size_t i=0;i<high_;++i) {
         Mapping &m=mappings_[i];
         if(!m.memory)continue;
-        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
+        if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+1;continue;}
         const bool head=preemptRecordHeadOnly(m.iova,m.memory->bytes());
         if(head)native_uke_record_head_only=native_uke_record_head_only+1;
         if(m.memory->publishForDevice(0,head?4096:m.memory->bytes(),true,true,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError,"publishMapped");
@@ -802,7 +799,7 @@ IOReturn NativeAdrenoVm::acquireImported()
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
-        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
+        if(coherentMapping(m.writeback)) {native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;continue;}
         if(m.memory->acquireDeviceWrites(0,m.memory->bytes(),NativeAdrenoPhaseComplete))return fail(ArmSmmu4KIoError,"acquireImported");
     }
     return kIOReturnSuccess;
@@ -848,9 +845,9 @@ bool NativeAdrenoVm::addAliasEdge(uint32_t s1,uint32_t s2)
     }
     if(alias_edges_count_>=alias_edges_capacity_) {
         const size_t next=alias_edges_capacity_?alias_edges_capacity_*2:64;
-        if(next>SIZE_MAX/sizeof(AliasEdge))return false;
+        if(next>SIZE_MAX/sizeof(AliasEdge)) {alias_degraded_=true;return false;}
         AliasEdge *made=IONewData(AliasEdge,next);
-        if(!made)return false;
+        if(!made) {alias_degraded_=true;return false;}
         if(alias_edges_) {
             memcpy(made,alias_edges_,alias_edges_count_*sizeof(AliasEdge));
             IODeleteData(alias_edges_,AliasEdge,alias_edges_capacity_);
@@ -976,7 +973,7 @@ bool NativeAdrenoVm::needsAcquireWork() const
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
-        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions))continue;
+        if(coherentMapping(m.writeback))continue;
         if(m.memory->needsAcquireDeviceWrites())return true;
     }
     return false;
@@ -991,7 +988,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
     for(size_t i=0;i<high_;++i) {
         Mapping &m=mappings_[i];
         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite))continue;
-        if(coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions)) {++coh;continue;}
+        if(coherentMapping(m.writeback)) {++coh;continue;}
         if(!m.memory->needsAcquireDeviceWrites())continue;
         if(start+local>=capacity)return AcquireCollect::Overflow;
         const uint32_t dec=(!vm_next || m.handle<vm_next)?1u:0u;
@@ -1001,7 +998,7 @@ NativeAdrenoVm::AcquireCollect NativeAdrenoVm::collectAcquireFallback(uint64_t v
     for(size_t i=0;i<high_;++i) {
         Mapping &m=mappings_[i];
         if(!m.memory || !m.memory->imported() || !(m.permissions&ArmSmmu4KWrite) ||
-           coherentMapping(m.writeback) || importedUntouched(m.memory,m.permissions))continue;
+           coherentMapping(m.writeback))continue;
         if(!m.memory->needsAcquireDeviceWrites() && (!vm_next || m.handle<vm_next) && m.gpu_write_jobs)--m.gpu_write_jobs;
     }
     for(size_t i=0;i<local;++i) {

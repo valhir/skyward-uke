@@ -252,6 +252,12 @@ NativeAdrenoRing *NativeAdrenoSubmit::ringOfFence(uint32_t fence) const
     if((int32_t)(fence-rings_[0]->lastSubmitted())<=0)return rings_[0];
     return ring_count_>1?rings_[1]:rings_[0];
 }
+uint32_t NativeAdrenoSubmit::ringIndexForFence(uint32_t fence) const
+{
+    if(!preemption() || ring_count_<2)return 0u;
+    NativeAdrenoRing *const r=ringOfFence(fence);
+    return (r && r==rings_[1])?1u:0u;
+}
 /* The ring a submission of this priority goes to: high (0), normal-high (4) and real-time (5) to the first, the rest to the second.
  * A ring alone takes everything. */
 unsigned NativeAdrenoSubmit::ringForPriority() const
@@ -288,14 +294,17 @@ void NativeAdrenoSubmit::driveSwitch(const NativeAdrenoRingClock *clock)
                 markPreemptDead(2);
                 return;
             }
-            /* An MMIO STOP written just as the SQE finishes a ring and parks in waitin (RPTR == WPTR, RBBM_STATUS == 1) never
-             * triggers a Level-1 switch until CP_RB_WPTR moves across a CP_CONTEXT_SWITCH_YIELD. Nudge at most twice before 1 s. */
+            /* An MMIO STOP written just as the SQE finishes a ring and parks in waitin (RPTR == WPTR, RBBM_STATUS == 1) may
+             * miss the STOP edge or stall in L1; re-arm STOP with a clean 0 -> cntl rising edge (escalating L1 -> L0) and nudge yield. */
             if(preemptNudgeEnabled() && !preempt_dead_ && preempt_nudges_<PreemptNudgeMax) {
-                const uint32_t threshold=preempt_nudges_==0?PreemptNudgeFirstUs:PreemptNudgeSecondUs;
+                const uint32_t threshold=preempt_nudges_==0?PreemptNudgeFirstUs:(PreemptNudgeSecondUs*preempt_nudges_);
                 uint32_t hw_wptr=0;
                 if(preempt_.timedOut(threshold) && preempt_.idleStuck(&hw_wptr)) {
                     NativeAdrenoRing *const loaded=ring(preempt_.loaded());
+                    const uint32_t attempt=preempt_nudges_;
                     ++preempt_nudges_;
+                    static const uint32_t kRearmCntl[4]={0x341u,0x101u,0x001u,0x341u};
+                    (void)preempt_.rearm(kRearmCntl[attempt&3u]);
                     if(loaded && loaded->nudgePreemptYield(hw_wptr)==kIOReturnSuccess)
                         native_adreno_preempt_nudges=native_adreno_preempt_nudges+1;
                 }
@@ -1311,12 +1320,16 @@ IOReturn NativeAdrenoSubmit::finishRetireCompleted(const RetireBatch &batch)
 bool NativeAdrenoSubmit::madeProgress(NativeAdrenoRing *target)
 {
     if(progress_retries_>=3)return false;
-    uint32_t state[6]={};
-    uint32_t *previous=last_cp_[target==ring(0)?0:1];
-    if(target->progressState(state))return false;
+    uint32_t state[6]={},bv[5]={};
+    const unsigned slot=target==ring(0)?0u:1u;
+    uint32_t *previous=last_cp_[slot];
+    uint32_t *previous_bv=last_bv_[slot];
+    if(target->progressState(state) || target->bvProgressState(bv))return false;
     bool progress=false;
     for(unsigned i=0;i<6;++i)if(state[i]!=previous[i])progress=true;
+    for(unsigned i=0;i<5;++i)if(bv[i]!=previous_bv[i])progress=true;   /* BR may be waiting for a visibility pass BV still runs */
     for(unsigned i=0;i<6;++i)previous[i]=state[i];
+    for(unsigned i=0;i<5;++i)previous_bv[i]=bv[i];
     if(!progress)return false;
     ++progress_retries_;
     return true;
@@ -1441,8 +1454,19 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     /* A hang inside a second-ring job is blamed on the second ring: it is given up (reason 4), the replay and everything after run on the first. */
     if(guilty && guilty->ring==1)markPreemptDead(4);
     recovery_info_[0]=guilty?uint32_t(guilty->ring):9;recovery_info_[1]=last0;recovery_info_[2]=last1;recovery_info_[3]=preemption()?preempt_.loaded():0;
-    recovering_=true;recover_frozen_issued_=last;recover_frozen_retired_=fence;
-    publishLocklessState();
+    struct RecoveringGuard {
+        NativeAdrenoSubmit *self;
+        explicit RecoveringGuard(NativeAdrenoSubmit *s,uint32_t frozen_issued,uint32_t frozen_retired):self(s) {
+            self->recovering_=true;
+            self->recover_frozen_issued_=frozen_issued;
+            self->recover_frozen_retired_=frozen_retired;
+            self->publishLocklessState();
+        }
+        ~RecoveringGuard() {
+            self->recovering_=false;
+            self->publishLocklessState();
+        }
+    } recoveringGuard(this,last,fence);
     IOReturn status=restart(cookie,ring(0),hung);
     out->status=status;
     if(status) {native_adreno_recover_trace[0]=2;native_adreno_recover_trace[1]=uint32_t(status);return poison();}
@@ -1461,7 +1485,7 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     if(preemption()) {
         preempt_.restart(0);low_service_us_=low_slice_until_=0;aging_grant_=false;preempt_nudges_=0;
         ring(0)->setCurrent(true);
-        (void)ring(1)->restartSecondary(hung);
+        if(ring(1)->restartSecondary(hung))return poison();
         ring(1)->setCurrent(false);
         for(unsigned i=0;i<ring_count_;++i) {
             ring(i)->tableInstalled(vm_->ttbr0());
@@ -1500,8 +1524,6 @@ IOReturn NativeAdrenoSubmit::recover(NativeAdrenoRestart restart,void *cookie,co
     }
     ++stats_.restarts;
     fence_issued_=last;
-    recovering_=false;
-    publishLocklessState();
     return kIOReturnSuccess;
 }
 

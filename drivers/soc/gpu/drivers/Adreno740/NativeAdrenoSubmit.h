@@ -120,8 +120,8 @@ private:
         It begin() const {return {items};}
         It end() const {return {items+count};}
     } jobs_;
-    /* msm hangcheck state: the fence seen at the last check, the progress retries spent on it and the CP state then (a6xx_progress). */
-    uint32_t hang_fence_=0,progress_retries_=0,last_cp_[2][6]{};
+    /* msm hangcheck state: the fence seen at the last check, the progress retries spent on it and the CP/BV state then (a6xx_progress). */
+    uint32_t hang_fence_=0,progress_retries_=0,last_cp_[2][6]{},last_bv_[2][5]{};
     bool madeProgress(NativeAdrenoRing *);
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
@@ -376,10 +376,13 @@ public:
     IOReturn recover(NativeAdrenoRestart restart,void *cookie,const NativeAdrenoRingClock *,NativeAdrenoRecovery *);
     /* Highest monotonic fence seqno issued across attached rings (0 if none). */
     uint32_t lastIssuedFence() const;
+    /* Returns the ring index (0 or 1) that owns `fence`, or 0 when single-ring or unattached. */
+    uint32_t ringIndexForFence(uint32_t fence) const;
     /* Restores gSubmit table VM state, secondary ring, and preemption engine after a cold restart
      * (suspend/resume fallback). Preserves monotonic fence seqno `completed`. */
     IOReturn resetAfterColdRestart(uint32_t completed);
     bool poisoned() const {return poisoned_;}
+    bool recovering() const {return recovering_;}
     size_t outstanding() const;
     NativeAdrenoSubmitStats stats() const {return stats_;}
 };

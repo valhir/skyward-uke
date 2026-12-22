@@ -2,6 +2,7 @@
 // Host unit tests (ASan + UBSan) for A735 IFPC pwrup list, GMU AO timer, and IFPC-safe ring.
 #include "AdrenoPM4.h"
 #include "MuyuGpuIfpc.h"
+#include "NativeAdrenoPreempt.h"
 #include "NativeAdrenoProfile.h"
 #include "NativeAdrenoPwrup.h"
 #include "NativeAdrenoPwrupRegs.h"
@@ -10,6 +11,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 static int gFails = 0;
@@ -134,17 +136,25 @@ int main() {
             FakeGpuRegs::read, FakeGpuRegs::write, &regs, buf, sizeof buf, &written);
         CHECK(rc == kIOReturnSuccess);
         CHECK(NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT == 55u);
-        CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 17u);
-        CHECK(written == 16u + (55u + 17u) * 8u + 2u * 12u);
-        CHECK(written == 616u);
+        CHECK(NATIVE_ADRENO_A740_PWRUP_COUNT == 19u);
+        CHECK(written == 16u + (55u + 19u) * 8u + 2u * 12u);
+        CHECK(written == 632u);
 
-        // Lock words 0, then counts: ifpc=55, preemption=17, dynamic=2 (le16).
+        // Lock words 0, then counts: ifpc=55, preemption=19, dynamic=2 (le16).
         CHECK(rd32(buf, 0) == 0u && rd32(buf, 4) == 0u && rd32(buf, 8) == 0u);
         CHECK(buf[12] == 55u);
-        CHECK(buf[13] == 17u);
+        CHECK(buf[13] == 19u);
         CHECK(buf[14] == 2u && buf[15] == 0u);
 
-        // Verify all 55 IFPC pairs, then 17 preemption pairs, then 2 dynamic triplets.
+        // Verify UCHE_CMDQ_CONFIG (0x0e3c) and RBBM_NC_MODE_CNTL (0x0534) are present in gx-off restore list.
+        bool sawCmdq = false, sawRbbmNc = false;
+        for (size_t i = 0; i < NATIVE_ADRENO_A740_PWRUP_COUNT; ++i) {
+            if (NativeAdrenoA740PwrupRegs[i] == 0x00000e3cu) sawCmdq = true;
+            if (NativeAdrenoA740PwrupRegs[i] == 0x00000534u) sawRbbmNc = true;
+        }
+        CHECK(sawCmdq && sawRbbmNc);
+
+        // Verify all 55 IFPC pairs, then 19 preemption pairs, then 2 dynamic triplets.
         size_t off = 16u;
         for (size_t i = 0; i < NATIVE_ADRENO_A735_IFPC_PWRUP_COUNT; ++i) {
             const uint32_t r = NativeAdrenoA735IfpcPwrupRegs[i];
@@ -356,6 +366,165 @@ int main() {
         CHECK((newMask & (1u << 8)) != 0u);   // CP_SW preserved
         CHECK((newMask & (1u << 20)) != 0u);  // CP_CACHE_FLUSH_TS preserved
         CHECK((newMask & muyu_gpu_ifpc::kFaultIrqMask) == 0u);
+    }
+
+    // 7. GxReaderGuard + waitGxReadersIdle race-free protocol (including multi-threaded stress).
+    {
+        struct FakeOpsCtx {
+            uint32_t keepalive = 0u;
+            uint32_t fenceCtrl = 0u;
+            static int rd(void *c, uint32_t dword, uint32_t *out) {
+                auto *s = static_cast<FakeOpsCtx *>(c);
+                if (dword == muyu_gpu_ifpc::kGmuRegAoAhbFenceCtrl) { *out = s->fenceCtrl; return 0; }
+                return -1;
+            }
+            static int wr(void *c, uint32_t dword, uint32_t val) {
+                auto *s = static_cast<FakeOpsCtx *>(c);
+                if (dword == muyu_gpu_ifpc::kGmuRegKeepalive) { s->keepalive = val; return 0; }
+                return -1;
+            }
+            static void bar(void *) {}
+            static void dly(void *, uint32_t) {}
+        } ctx;
+        const muyu_gpu_ifpc::Ops ops{FakeOpsCtx::rd, FakeOpsCtx::wr, FakeOpsCtx::bar, FakeOpsCtx::dly};
+        volatile uint32_t readers = 0u;
+        volatile uint32_t ifpcActive = 0u;
+        muyu_gpu_ifpc::KeepaliveRef kref{};
+
+        // 7a. When ifpcActive=0, GxReaderGuard holds readers without touching GMU keepalive.
+        {
+            muyu_gpu_ifpc::GxReaderGuard g;
+            CHECK(g.enter(&readers, &ifpcActive, &kref, &ops, &ctx));
+            CHECK(!g.keepaliveHeld && ctx.keepalive == 0u && __atomic_load_n(&readers, __ATOMIC_ACQUIRE) == 1u);
+            // waitGxReadersIdle must fail-closed (restore ifpcActive=0) if reader does not drain.
+            CHECK(!muyu_gpu_ifpc::waitGxReadersIdle(&readers, &ifpcActive, FakeOpsCtx::dly, nullptr, 4u));
+            CHECK(__atomic_load_n(&ifpcActive, __ATOMIC_ACQUIRE) == 0u);
+        }
+        CHECK(__atomic_load_n(&readers, __ATOMIC_ACQUIRE) == 0u);
+        // Once drained, waitGxReadersIdle sets ifpcActive=1 and succeeds.
+        CHECK(muyu_gpu_ifpc::waitGxReadersIdle(&readers, &ifpcActive, FakeOpsCtx::dly, nullptr, 4u));
+        CHECK(__atomic_load_n(&ifpcActive, __ATOMIC_ACQUIRE) == 1u);
+
+        // 7b. When ifpcActive=1, GxReaderGuard acquires & releases KeepaliveRef.
+        {
+            muyu_gpu_ifpc::GxReaderGuard g;
+            CHECK(g.enter(&readers, &ifpcActive, &kref, &ops, &ctx));
+            CHECK(g.keepaliveHeld && ctx.keepalive == 1u && kref.count() == 1u);
+        }
+        CHECK(ctx.keepalive == 0u && kref.count() == 0u && __atomic_load_n(&readers, __ATOMIC_ACQUIRE) == 0u);
+
+        // 7c. Multi-threaded race test: writer never observes (gxCollapsed && readerWithoutKeepalive).
+        volatile uint32_t gxCollapsed = 0u;
+        volatile uint32_t races = 0u;
+        ifpcActive = 0u;
+        std::thread reader([&]() {
+            for (int i = 0; i < 20000; ++i) {
+                muyu_gpu_ifpc::GxReaderGuard g;
+                if (g.enter(&readers, &ifpcActive, &kref, &ops, &ctx)) {
+                    if (!g.keepaliveHeld && __atomic_load_n(&gxCollapsed, __ATOMIC_SEQ_CST)) {
+                        __atomic_fetch_add(&races, 1u, __ATOMIC_RELAXED);
+                    }
+                    g.exit();
+                }
+            }
+        });
+        std::thread writer([&]() {
+            for (int i = 0; i < 5000; ++i) {
+                if (muyu_gpu_ifpc::waitGxReadersIdle(&readers, &ifpcActive, nullptr, nullptr, 100000u)) {
+                    __atomic_store_n(&gxCollapsed, 1u, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&gxCollapsed, 0u, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&ifpcActive, 0u, __ATOMIC_RELEASE);
+                }
+            }
+        });
+        reader.join();
+        writer.join();
+        CHECK(__atomic_load_n(&races, __ATOMIC_ACQUIRE) == 0u);
+    }
+
+    // 8. NativeAdrenoPreempt::trigger() + rearm() AHB fence poll and 32-word nudgePreemptYield().
+    {
+        struct PreemptHw {
+            uint32_t gmu_fence_polls = 0;
+            uint32_t gmu_fence_clear_at = 2;
+            uint32_t gmu_keepalive = 0;
+            uint32_t cntl = 0;
+            std::vector<uint32_t> cntl_writes;
+            uint32_t wptr = 0;
+            uint32_t rptr = 0;
+            uint32_t rbbm_status = 1;
+            static int wr(void *c, uint32_t reg, uint32_t val) {
+                auto *s = static_cast<PreemptHw *>(c);
+                if (reg == 0x08a0u) { s->cntl = val; s->cntl_writes.push_back(val); }
+                else if (reg == 0x0807u) { s->wptr = val; }
+                return 0;
+            }
+            static int rd(void *c, uint32_t reg, uint32_t *out) {
+                auto *s = static_cast<PreemptHw *>(c);
+                if (reg == 0x08a0u) *out = s->cntl;
+                else if (reg == 0x0210u) *out = s->rbbm_status;
+                else if (reg == 0x0806u) *out = s->rptr;
+                else if (reg == 0x0807u) *out = s->wptr;
+                else *out = 0;
+                return 0;
+            }
+            static int bar(void *) { return 0; }
+            static int gmuWr(void *c, uint32_t dword, uint32_t val) {
+                auto *s = static_cast<PreemptHw *>(c);
+                if (dword == 0x1f8c4u) s->gmu_keepalive = val;
+                return 0;
+            }
+            static int gmuRd(void *c, uint32_t dword, uint32_t *out) {
+                auto *s = static_cast<PreemptHw *>(c);
+                if (dword == 0x23b10u) {
+                    *out = (++s->gmu_fence_polls >= s->gmu_fence_clear_at) ? 0u : 1u;
+                    return 0;
+                }
+                return -1;
+            }
+            static int pub(void *, const volatile uint32_t *, size_t) { return 0; }
+            static int acq(void *, volatile uint32_t *, size_t) { return 0; }
+        } phw;
+        uint8_t rec0[64] = {}, rec1[64] = {}, smmu0[64] = {}, smmu1[64] = {};
+        NativeAdrenoPreemptRings pr{};
+        pr.record[0] = 0x10000000ull; pr.record[1] = 0x10418000ull;
+        pr.smmu_info[0] = 0x20000000ull; pr.smmu_info[1] = 0x20001000ull;
+        pr.record_cpu[0] = rec0; pr.record_cpu[1] = rec1;
+        pr.smmu_cpu[0] = smmu0; pr.smmu_cpu[1] = smmu1;
+        NativeAdrenoPreemptIo pio{&phw, PreemptHw::wr, PreemptHw::rd, PreemptHw::bar, &phw, PreemptHw::gmuWr, PreemptHw::gmuRd};
+        NativeAdrenoPreempt preempt;
+        CHECK(preempt.attach(&pio, pr, 0, nullptr, nullptr) == kIOReturnSuccess);
+        // Trigger polls GMU_AO_AHB_FENCE_CTRL until 0 on attempt 2.
+        CHECK(preempt.trigger(1, true));
+        CHECK(phw.gmu_fence_polls == 2u && phw.gmu_keepalive == 1u && preempt.next() == 1u);
+        // Rearm clears STOP (0) before writing rising-edge cntl (0x101).
+        phw.cntl_writes.clear();
+        phw.gmu_fence_polls = 0u;
+        CHECK(preempt.rearm(0x101u));
+        CHECK(phw.gmu_fence_polls == 2u);
+        CHECK(phw.cntl_writes.size() == 2u && phw.cntl_writes[0] == 0u && phw.cntl_writes[1] == 0x101u);
+
+        // Stuck AHB fence rejects trigger cleanly and releases keepalive.
+        phw.cntl = 0u;
+        CHECK(preempt.complete());
+        phw.gmu_fence_clear_at = 9999u;
+        phw.gmu_fence_polls = 0u;
+        CHECK(!preempt.trigger(0, true));
+        CHECK(phw.gmu_keepalive == 0u && !preempt.inFlight());
+        CHECK(preempt.detach() == kIOReturnSuccess);
+
+        // 32-word bracketed nudgePreemptYield() advances WPTR by exactly 32 dwords.
+        alignas(4096) uint32_t ringBuf[2048] = {};
+        alignas(4096) uint32_t fenceBuf[1024] = {};
+        NativeAdrenoRingIo rio{&phw, PreemptHw::wr, PreemptHw::rd, PreemptHw::bar, nullptr, nullptr};
+        NativeAdrenoRingCache rcache{&phw, PreemptHw::pub, PreemptHw::acq};
+        NativeAdrenoRing ring;
+        CHECK(ring.attach(&rio, &rcache, ringBuf, sizeof ringBuf, 0x200000ull, fenceBuf, sizeof fenceBuf, 0x300000ull) == kIOReturnSuccess);
+        CHECK(ring.setPreempt(0x10000000ull, 0x20000000ull, 0x300008ull) == kIOReturnSuccess);
+        phw.wptr = 0u; phw.rptr = 0u;
+        CHECK(ring.nudgePreemptYield(0u) == kIOReturnSuccess);
+        CHECK(phw.wptr == 32u && ring.writePointer() == 32u);
+        CHECK(ring.detach() == kIOReturnSuccess);
     }
 
     if (gFails) {

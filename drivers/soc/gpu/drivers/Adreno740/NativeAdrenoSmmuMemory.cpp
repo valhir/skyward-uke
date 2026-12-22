@@ -99,7 +99,7 @@ bool NativeAdrenoTablePages::overlaps(uint64_t physical,uint64_t bytes) const
 }
 bool NativeAdrenoTablePages::contains(const volatile void *mapping) const
 {
-    for(size_t i=0;i<count_;++i)if(pages_[i].mapping==mapping)return true;
+    for(size_t i=0;i<count_;++i)if(pages_[i].descriptor && pages_[i].mapping==mapping)return true;
     return false;
 }
 IOReturn NativeAdrenoTablePages::release()
@@ -109,6 +109,7 @@ IOReturn NativeAdrenoTablePages::release()
         IOBufferMemoryDescriptor *page=pages_[i].descriptor;
         if(page->complete()!=kIOReturnSuccess) {quarantined_=true;return kIOReturnIOError;}
         page->release();pages_[i].descriptor=nullptr;
+        backing_bytes_-=backing_page_bytes_;
         native_adreno_table_pages[0]=native_adreno_table_pages[0]-1;native_adreno_table_pages[2]=native_adreno_table_pages[2]+1;
     }
     if(pages_)IODeleteData(pages_,Page,capacity_);
@@ -117,14 +118,14 @@ IOReturn NativeAdrenoTablePages::release()
 }
 static int publishTable(void *cookie,volatile uint64_t *page,size_t bytes)
 {
+    auto *pages=static_cast<NativeAdrenoTablePages *>(cookie);
+    if(!pages || pages->quarantined() || !page || bytes!=4096 || ((uintptr_t)page&4095) || !pages->contains(page))return 1;
     if(native_adreno_walk_coherent[0]) {
         __asm__ volatile("dsb st":::"memory");
         native_adreno_walk_coherent[1]=native_adreno_walk_coherent[1]+1;
         return 0;
     }
     native_adreno_walk_coherent[2]=native_adreno_walk_coherent[2]+1;
-    auto *pages=static_cast<NativeAdrenoTablePages *>(cookie);
-    if(!pages || !page || bytes!=4096 || ((uintptr_t)page&4095) || !pages->contains(page))return 1;
     NativeAdrenoNotePhase(NativeAdrenoPhaseTable,bytes);
     return NativeAdrenoMaintainOwnedPages(const_cast<uint64_t *>(page),bytes,NativeAdrenoClean)==kIOReturnSuccess?0:1;
 }

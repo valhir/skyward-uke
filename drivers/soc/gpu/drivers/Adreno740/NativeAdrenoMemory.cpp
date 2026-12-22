@@ -473,6 +473,17 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
     if(status)return status;
     write_combined_=true;return kIOReturnSuccess;
 }
+IOReturn NativeAdrenoMemory::declareSynchronized()
+{
+    if(!descriptor_ || system_ || imported_ || borrowed_ || !prepared_ || quarantined_ || device_references_ || !mapping_ || !span_count_)
+        return kIOReturnNotReady;
+    const size_t whole=NativeAdrenoRoundCpuPage(bytes_);
+    if(!whole || whole<bytes_)return kIOReturnBadArgument;
+    const IOReturn status=NativeAdrenoMaintainOwnedPages(mapping_,whole,NativeAdrenoCleanInvalidate);
+    if(status)return status;
+    NativeAdrenoNotePhase(NativeAdrenoPhaseAllocate,whole);
+    synchronized_=true;return kIOReturnSuccess;
+}
 /* Frees of an owned BO whose first pages a user task still maps: [0] count, [1] the last mapping's page number. */
 extern "C" {volatile uint32_t native_adreno_free_user_mapped[2];}
 extern "C" unsigned int native_pmap_user_mappings(ppnum_t,void **,uint64_t *,char *) __attribute__((weak_import));
@@ -532,6 +543,7 @@ IOReturn NativeAdrenoMemory::release()
     if(borrowed_) {borrowed_=false;prepared_=false;}
     if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
     mapping_=nullptr;spans_=nullptr;bytes_=span_count_=span_capacity_=0;read_only_=false;owner_uncached_=false;
+    synchronized_=false;shared_=false;
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoMemory::releaseSystemInto(NativeAdrenoSystemPages *out)

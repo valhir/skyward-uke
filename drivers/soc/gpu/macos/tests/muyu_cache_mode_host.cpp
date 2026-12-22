@@ -44,6 +44,7 @@ struct SetCall {
 static std::unordered_map<uint64_t, bool> gValidPhys;
 static std::unordered_map<ppnum_t, unsigned int> gPageAttr;
 static std::vector<SetCall> gSetCalls;
+static unsigned gBatchCalls = 0;
 static bool gDefaultValid = true;
 
 boolean_t pmap_valid_address(uint64_t physical) {
@@ -64,6 +65,24 @@ void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr) {
         gPageAttr[pn] = cacheattr & VM_WIMG_MASK;
     }
 }
+
+struct HostUplPageInfo {
+    ppnum_t phys_addr;
+    uint32_t flags;
+};
+struct HostUnifiedPageList {
+    struct {
+        HostUplPageInfo *upl_info;
+        unsigned int upl_size;
+    } upl;
+    unsigned int type;
+};
+void pmap_batch_set_cache_attributes(const HostUnifiedPageList *list, unsigned int cacheattr) {
+    ++gBatchCalls;
+    for (unsigned int i = 0; i < list->upl.upl_size; ++i) {
+        pmap_set_cache_attributes(list->upl.upl_info[i].phys_addr, cacheattr);
+    }
+}
 }
 
 static void resetState(vm_size_t pgSize) {
@@ -71,6 +90,7 @@ static void resetState(vm_size_t pgSize) {
     gValidPhys.clear();
     gPageAttr.clear();
     gSetCalls.clear();
+    gBatchCalls = 0;
     gDefaultValid = true;
     for (int i = 0; i < 5; ++i) native_adreno_cache_stats[i] = 0;
     native_adreno_reassert_ticks = 0;
@@ -174,12 +194,15 @@ static void testReassertAndSetCacheModeAndUncached() {
     gSetCalls.clear();
     assert(NativeAdrenoSetPagesCacheMode(spans, 2, true) == kIOReturnSuccess);
     assert(native_adreno_cache_stats[4] == 8);
+    assert(gBatchCalls == 1);
     assert(gSetCalls.size() == 2);
     assert(gSetCalls[0].attr == VM_WIMG_WCOMB && gSetCalls[1].attr == VM_WIMG_WCOMB);
 
     gSetCalls.clear();
+    gBatchCalls = 0;
     assert(NativeAdrenoSetPagesCacheMode(spans, 2, false) == kIOReturnSuccess);
     assert(native_adreno_cache_stats[4] == 0);
+    assert(gBatchCalls == 1);
     assert(gSetCalls.size() == 2);
     assert(gSetCalls[0].attr == VM_WIMG_USE_DEFAULT && gSetCalls[1].attr == VM_WIMG_USE_DEFAULT);
     assert(gPageAttr[pn0] == VM_WIMG_DEFAULT && gPageAttr[pn1] == VM_WIMG_DEFAULT);

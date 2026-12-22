@@ -367,6 +367,7 @@ bool gIfpcPerfHeld = false;
 bool gIfpcRecovering = false;
 volatile uint32_t gIfpcOobTransitions = 0;
 volatile bool gDcvsRunning = false;
+volatile uint32_t gIfpcGxReaders = 0;
 muyu_gpu_ifpc::KeepaliveRef gIfpcKeepaliveRef{};
 volatile uint32_t gIrqDeferredPaused = 0;
 volatile uint32_t gPmKeepOobHeld = 0;
@@ -443,7 +444,12 @@ void ifpcAllowCollapse() {
         return;
     }
     if (gIfpcPerfHeld) {
-        __atomic_store_n(&gIfpcActive, 1u, __ATOMIC_RELEASE);
+        // Flip gIfpcActive=1 and drain active hardirq/fault GX readers BEFORE dropping OOB_PERF,
+        // preventing GX power-collapse mid-register-read in gpuIrq()/logFaultIrq().
+        if (!muyu_gpu_ifpc::waitGxReadersIdle(&gIfpcGxReaders, &gIfpcActive, ifpcDelayUs, nullptr)) {
+            if (gIfpcOobLock) IOLockUnlock(gIfpcOobLock);
+            return;
+        }
         gmuClearOobPerf();
         gIfpcPerfHeld = false;
         __atomic_add_fetch(&gIfpcOobTransitions, 1u, __ATOMIC_RELAXED);
@@ -464,6 +470,9 @@ int ringBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory"); return 0;}
 // started (i-run 2eae28775: 1092 triggers refused).
 int gmuWrAt(void *, uint32_t dword, uint32_t value) {
     return gColdDevice.io.write32(gColdDevice.io.cookie, ShengGmuCore, size_t(kGmuReg(dword)), value);
+}
+int gmuRdAt(void *, uint32_t dword, uint32_t *value) {
+    return gColdDevice.io.read32(gColdDevice.io.cookie, ShengGmuCore, size_t(kGmuReg(dword)), value);
 }
 // AHB fence bit 1 reports dropped context-switch register writes. The keepalive
 // vote is already held; write GX directly and retry for at most 2 ms while GX wakes from IFPC.
@@ -857,12 +866,13 @@ void gpuIrq(void *) {
         __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
         return;
     }
-    const bool ifpc = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) != 0;
-    if (ifpc && gIfpcKeepaliveRef.enter(&kIfpcOps, nullptr) != 0) {
+    muyu_gpu_ifpc::GxReaderGuard gxGuard;
+    if (!gxGuard.enter(&gIfpcGxReaders, &gIfpcActive, &gIfpcKeepaliveRef, &kIfpcOps, nullptr)) {
         __atomic_add_fetch(&native_gpu_ifpc_irq_timeouts, 1u, __ATOMIC_RELAXED);
         __atomic_fetch_sub(&gGpuIrqActive, 1u, __ATOMIC_RELEASE);
         return;
     }
+    const bool ifpc = gxGuard.keepaliveHeld;
     // a6xx_irq: read RBBM_INT_0_STATUS and clear it through RBBM_INT_CLEAR_CMD before anything else, so the level line drops
     // before the EOI. A storm (a line with no source to clear) masks the GPU interrupts instead of hanging the boot CPU; the
     // fence interrupts of a running desktop are not one (the waiters then fall back to their 100 us timeout).
@@ -906,7 +916,7 @@ void gpuIrq(void *) {
         if (gPreemptCall && !__atomic_load_n(&gIrqDeferredPaused, __ATOMIC_ACQUIRE))
             thread_call_enter(gPreemptCall);
     }
-    if (ifpc) (void)gIfpcKeepaliveRef.exit(&kIfpcOps, nullptr);
+    gxGuard.exit();
     if (MUYU_GPU_TRACE_ON()) {
         const volatile uint32_t *m0 = reinterpret_cast<const volatile uint32_t *>(gGpuCpu[2]);
         const uint32_t memFence = m0 ? m0[1] : 0u;
@@ -1526,7 +1536,7 @@ void publishAndWrapperTest(bool rounds) {
     // timed with.
     if (vm && gPreemptWanted) {
         NativeAdrenoSubmit::PreemptSetup setup{};
-        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt};
+        setup.io = NativeAdrenoPreemptIo{nullptr, preemptWrite, ringRead, ringBarrier, nullptr, gmuWrAt, gmuRdAt};
         setup.pages.record[0] = gGpuBuffers[5].iova; setup.pages.record[1] = gGpuBuffers[6].iova;
         setup.pages.smmu_info[0] = gGpuBuffers[7].iova; setup.pages.smmu_info[1] = gGpuBuffers[8].iova;
         setup.pages.record_cpu[0] = const_cast<uint8_t *>(gGpuCpu[5]); setup.pages.record_cpu[1] = const_cast<uint8_t *>(gGpuCpu[6]);
@@ -1970,7 +1980,7 @@ void gpuHwInit() {
     gpuWr64(A740_UCHE_WRITE_THRU_BASE, 0x1fffffffff000ull);
     gpuWr64(A740_UCHE_GMEM_RANGE_MIN, 0x1000000);                    // a740 family: SZ_16M
     gpuWr64(A740_UCHE_GMEM_RANGE_MAX, 0x1000000 + 0x180000 - 1);  // gmem 1.5 MiB (Adreno 735)
-    gpuWr(A740_UCHE_CACHE_WAYS, 1u << 23);
+    gpuWr(A740_UCHE_CACHE_WAYS, 0x0u);   // aligned with upstream FD735 / PR #91
     gpuWr(A740_CP_AHB_CNTL, 0x1);
     gpuWr(A740_RBBM_PERFCTR_CNTL, 0x1);
     gpuWr(A740_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
@@ -2063,15 +2073,15 @@ static void logFaultIrq(thread_call_param_t, thread_call_param_t) {
         // Mask local interrupts while holding KeepaliveRef so gpuIrq() can never preempt
         // logFaultIrq() on the same CPU while kBusyBit is held (prevents SPI 332 livelock/storm).
         ScopedIrqDisable irqGuard;
-        const bool ifpc = __atomic_load_n(&gIfpcActive, __ATOMIC_ACQUIRE) != 0;
-        const bool entered = ifpc && (gIfpcKeepaliveRef.enter(&kIfpcOps, nullptr) == 0);
-        if ((!ifpc || entered) && gxOn() && muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr)) {
+        muyu_gpu_ifpc::GxReaderGuard gxGuard;
+        if (gxGuard.enter(&gIfpcGxReaders, &gIfpcActive, &gIfpcKeepaliveRef, &kIfpcOps, nullptr) &&
+            gxOn() && muyu_gpu_ifpc::ahbFenceClean(&kIfpcOps, nullptr)) {
             rbbm = gpuRd(A740_RBBM_STATUS);
             cpInt = gpuRd(0x0823);
             cpFault = gpuRd(A740_CP_HW_FAULT);
             cpProt = gpuRd(0x0824);
         }
-        if (entered) (void)gIfpcKeepaliveRef.exit(&kIfpcOps, nullptr);
+        gxGuard.exit();
     }
     IOLog("MuyuGpu: fault-irq #%u st=%x gx=%x ao=%x ahb=%x r0=%x/%x f=%x R=%x cpi=%x cpf=%x prot=%x\n",
           cnt, st, gx, ao, ahb, rp, gRing.writePointer(), fn, rbbm, cpInt, cpFault, cpProt);

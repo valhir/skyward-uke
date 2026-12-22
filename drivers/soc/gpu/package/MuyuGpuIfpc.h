@@ -162,6 +162,83 @@ struct KeepaliveRef {
     }
 };
 
+// Synchronizes hardirq/fault GX MMIO readers (gpuIrq(), logFaultIrq()) against
+// ifpcAllowCollapse() dropping OOB_PERF (gmuClearOobPerf()).
+// Protocol (seq_cst Dekker):
+//   Reader: fetch_add(readers, 1, SEQ_CST); ifpc = load(ifpcActive, SEQ_CST);
+//           if (ifpc) enter KeepaliveRef;
+//           ... GX MMIO ...
+//           if (entered) exit KeepaliveRef; fetch_sub(readers, 1, RELEASE);
+//   Writer: store(ifpcActive, 1, SEQ_CST); wait until load(readers, SEQ_CST) == 0;
+//           if (timed out) { store(ifpcActive, 0, RELEASE); return false; }
+//           gmuClearOobPerf();
+// Both sides can never pass simultaneously, so GX cannot collapse mid-register-read.
+struct GxReaderGuard {
+    volatile uint32_t *readers = nullptr;
+    KeepaliveRef *keepalive = nullptr;
+    const Ops *ops = nullptr;
+    void *cookie = nullptr;
+    bool counting = false;
+    bool keepaliveHeld = false;
+    bool ok = false;
+
+    bool enter(volatile uint32_t *readersPtr, const volatile uint32_t *ifpcActivePtr,
+               KeepaliveRef *keepalivePtr, const Ops *opsPtr, void *cookiePtr,
+               uint32_t maxPolls = kIrqFencePollLimit) {
+        readers = readersPtr;
+        keepalive = keepalivePtr;
+        ops = opsPtr;
+        cookie = cookiePtr;
+        if (!readers || !ifpcActivePtr) {
+            ok = true;
+            return true;
+        }
+        __atomic_fetch_add(readers, 1u, __ATOMIC_SEQ_CST);
+        counting = true;
+        const bool ifpc = __atomic_load_n(ifpcActivePtr, __ATOMIC_SEQ_CST) != 0u;
+        if (ifpc) {
+            if (!keepalive || keepalive->enter(ops, cookie, maxPolls) != 0) {
+                __atomic_fetch_sub(readers, 1u, __ATOMIC_RELEASE);
+                counting = false;
+                ok = false;
+                return false;
+            }
+            keepaliveHeld = true;
+        }
+        ok = true;
+        return true;
+    }
+
+    void exit() {
+        if (keepaliveHeld && keepalive) {
+            (void)keepalive->exit(ops, cookie);
+            keepaliveHeld = false;
+        }
+        if (counting && readers) {
+            __atomic_fetch_sub(readers, 1u, __ATOMIC_RELEASE);
+            counting = false;
+        }
+        ok = false;
+    }
+
+    ~GxReaderGuard() { exit(); }
+};
+
+inline bool waitGxReadersIdle(volatile uint32_t *readers, volatile uint32_t *ifpcActive,
+                              void (*delayUs)(void *, uint32_t), void *cookie,
+                              uint32_t maxWaitUs = 5000u) {
+    if (!readers || !ifpcActive) return true;
+    __atomic_store_n(ifpcActive, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < maxWaitUs; ++i) {
+        if (__atomic_load_n(readers, __ATOMIC_SEQ_CST) == 0u) return true;
+        if (delayUs) delayUs(cookie, 1u);
+    }
+    if (__atomic_load_n(readers, __ATOMIC_SEQ_CST) == 0u) return true;
+    // Fail-closed: leave GX awake if a reader did not exit in time.
+    __atomic_store_n(ifpcActive, 0u, __ATOMIC_RELEASE);
+    return false;
+}
+
 inline bool ahbFenceClean(const Ops *ops, void *cookie) {
     if (!ops || !ops->readGmu) return false;
     uint32_t status = 0;

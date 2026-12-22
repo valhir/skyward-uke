@@ -12,6 +12,18 @@ extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
+struct NativeAdrenoUplPageInfo {
+    ppnum_t phys_addr;
+    uint32_t flags;
+};
+struct NativeAdrenoUnifiedPageList {
+    struct {
+        NativeAdrenoUplPageInfo *upl_info;
+        unsigned int upl_size;
+    } upl;
+    unsigned int type;
+};
+extern "C" void pmap_batch_set_cache_attributes(const NativeAdrenoUnifiedPageList *,unsigned int) __attribute__((weak));
 /* Time and bytes of every CPU cache maintenance pass (the board page shows them per submission), and the pages user BOs made
  * write-combined: [0] ticks, [1] bytes, [2] longest pass in ticks, [3] passes, [4] write-combined pages now. */
 extern "C" {volatile uint64_t native_adreno_cache_stats[5];}
@@ -292,17 +304,52 @@ IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,siz
 {
     uint64_t pages=0;
     if(!managedCacheSpans(spans,count,&pages))return kIOReturnBadArgument;
+    if(page_size!=4096 && page_size!=16384)return kIOReturnUnsupported;
+    const unsigned int attr=write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT;
     /* Every kernel page the spans touch, once: on a 16 KiB kernel four 4 KiB pieces of a span share one attribute. The caller owns the whole
-     * page (NativeAdrenoMemory allocates whole kernel pages). */
+     * page (NativeAdrenoMemory allocates whole kernel pages). Batch deduplicated CPU page numbers through pmap_batch_set_cache_attributes
+     * when available (bounded stack chunk of 256 pages, zero heap allocation). */
+    const uint64_t mask=uint64_t(page_size-1);
     ppnum_t last=0;
     bool any=false;
-    for(size_t i=0;i<count;++i)
-        for(uint64_t page=spans[i].physical&~(uint64_t)(page_size-1);page<spans[i].physical+spans[i].bytes;page+=page_size) {
-            const ppnum_t pn=cpuPage(page);
-            if(any && pn==last)continue;
-            any=true;last=pn;
-            pmap_set_cache_attributes(pn,write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+    if(pmap_batch_set_cache_attributes) {
+        NativeAdrenoUplPageInfo chunk[256];
+        unsigned int n=0;
+        auto flushBatch=[&]() {
+            if(!n)return;
+            if(n==1u) {
+                pmap_set_cache_attributes(chunk[0].phys_addr,attr);
+            } else {
+                NativeAdrenoUnifiedPageList batch{};
+                batch.upl.upl_info=chunk;
+                batch.upl.upl_size=n;
+                batch.type=0u;
+                pmap_batch_set_cache_attributes(&batch,attr);
+            }
+            n=0;
+        };
+        for(size_t i=0;i<count;++i) {
+            const uint64_t end=spans[i].physical+spans[i].bytes;
+            for(uint64_t page=spans[i].physical&~mask;page<end;page+=page_size) {
+                const ppnum_t pn=cpuPage(page);
+                if(any && pn==last)continue;
+                any=true;last=pn;
+                chunk[n++]={pn,0u};
+                if(n==256u)flushBatch();
+            }
         }
+        flushBatch();
+    } else {
+        for(size_t i=0;i<count;++i) {
+            const uint64_t end=spans[i].physical+spans[i].bytes;
+            for(uint64_t page=spans[i].physical&~mask;page<end;page+=page_size) {
+                const ppnum_t pn=cpuPage(page);
+                if(any && pn==last)continue;
+                any=true;last=pn;
+                pmap_set_cache_attributes(pn,attr);
+            }
+        }
+    }
     if(write_combined)__atomic_fetch_add(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     else __atomic_fetch_sub(&native_adreno_cache_stats[4],pages,__ATOMIC_RELAXED);
     return kIOReturnSuccess;

@@ -51,6 +51,7 @@ extern volatile uint32_t native_adreno_io_coherent;
 extern volatile uint32_t native_adreno_owned_coherent;
 extern volatile uint32_t native_adreno_import_rw_coherent;
 extern volatile uint32_t native_adreno_smmu_observe_diag[12];
+extern uint64_t (*native_adreno_vm_now_us)(void);
 
 struct HostUbwcSlot {
     uint64_t anchor_pa = 0;
@@ -404,6 +405,8 @@ struct FakeRingHw {
     uint32_t wptr0 = 0;
     uint32_t preempt_trig = 0;
     uint32_t preempt_cntl = 0;
+    uint32_t bv_rptr = 0;
+    uint32_t bv_ib1_rem = 0;
     uint64_t override_now_us = 0;
     std::vector<uint32_t> ring0_fence_history;
     uint8_t *ring0_buf = nullptr;
@@ -415,8 +418,11 @@ struct FakeRingHw {
     uint8_t *smmu_info0 = nullptr;
     uint8_t *smmu_info1 = nullptr;
 
-    static int rd32(void *, uint32_t reg, uint32_t *out) {
+    static int rd32(void *ctx, uint32_t reg, uint32_t *out) {
+        auto *h = static_cast<FakeRingHw *>(ctx);
         if (reg == 0x0802u) *out = 0;
+        else if (reg == 0x0a66u && h) *out = h->bv_rptr;
+        else if (reg == 0x0a70u && h) *out = h->bv_ib1_rem;
         else *out = 0;
         return 0;
     }
@@ -1274,6 +1280,130 @@ static void testRingBudgetAndSubmitPackShadow() {
     env.submit.setRingBudget(false, NativeAdrenoSubmit::PreemptMinSliceDefaultUs);
 }
 
+void testZ31CoherencyAndUpstreamRegressions() {
+    const uint32_t saved_io = native_adreno_io_coherent;
+    const uint32_t saved_owned = native_adreno_owned_coherent;
+    const uint32_t saved_rw = native_adreno_import_rw_coherent;
+    const int saved_role = gRoleOverride;
+
+    // 1. writeback=0 RW import MUST NOT skip publishMapped()/publishManifest()/acquireImported() when io_coherent=1.
+    native_adreno_io_coherent = 1u;
+    native_adreno_owned_coherent = 0u;
+    native_adreno_import_rw_coherent = 1u;
+    {
+        EnvFixture env;
+        CHECK(env.init(false));
+
+        NativeAdrenoMemory imp_rw;
+        CHECK(imp_rw.importTask(nullptr, 0x70000000ull, 4096, 36, 4096, nullptr) == kIOReturnSuccess);
+        uint64_t rw_h = 0;
+        CHECK(env.vm.map(&imp_rw, 0, 0x20000000ull, ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u, &rw_h) == kIOReturnSuccess);
+
+        const uint64_t pub0 = gMem[&imp_rw]->publish_calls;
+        CHECK(env.vm.publishMapped() == kIOReturnSuccess);
+        CHECK(gMem[&imp_rw]->publish_calls == pub0 + 1);
+
+        NativeAdrenoVmManifestAccess acc{rw_h, 0u, 1u | NativeAdrenoAccessWrite, 0x1111ull};
+        CHECK(env.vm.publishManifest(&acc, 1, true, true) == kIOReturnSuccess);
+        CHECK(gMem[&imp_rw]->publish_calls == pub0 + 2);
+
+        CHECK(env.vm.needsAcquireWork());
+        const uint64_t acq0 = gTotalAcquireCalls;
+        CHECK(env.vm.acquireImported() == kIOReturnSuccess);
+        CHECK(gTotalAcquireCalls == acq0 + 1);
+
+        // 2. RO ownerUncached import MUST NEVER be promoted to WB-IS (writeback=1, shareability=3),
+        //    and explicit writeback=1 on RO ownerUncached MUST be rejected.
+        NativeAdrenoUserClient uc;
+        CHECK(uc.open(NativeAdrenoAbiVersion, &env.vm, &env.submit, &env.ring0, 36, 36) == kIOReturnSuccess);
+        gImportUncachedNext = true;
+        NativeAdrenoAbiBoImport ireq{};
+        ireq.address = 0x70010000ull;
+        ireq.bytes = 4096;
+        NativeAdrenoAbiBoAllocReply irep{};
+        CHECK(uc.importBo(&ireq, reinterpret_cast<void *>(0x1), &irep) == kIOReturnSuccess);
+        gImportUncachedNext = false;
+
+        NativeAdrenoAbiBoMap mreq{};
+        mreq.handle = irep.handle;
+        mreq.iova = 0x20010000ull;
+        mreq.permissions = ArmSmmu4KRead;
+        mreq.writeback = 1u;
+        mreq.shareability = 3u;
+        NativeAdrenoAbiBoMapReply mrep{};
+        CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnBadArgument);
+
+        mreq.writeback = 0u;
+        mreq.shareability = 3u;
+        CHECK(uc.dispatch(NativeAdrenoMethodBoMap, &mreq, sizeof(mreq), &mrep, sizeof(mrep), &env.rclock) == kIOReturnSuccess);
+        // kindAt bit 4 (16u) is coherentMapping(writeback): must be 0!
+        CHECK((env.vm.kindAt(0x20010000ull) & 16u) == 0u);
+
+        // 3. PRIO_DARWIN_GPU_DENY maps to background priority in submitPriority().
+        CHECK(uc.setPriority(0u, 2u) == kIOReturnSuccess);
+        gRoleOverride = PRIO_DARWIN_GPU_DENY;
+        CHECK(uc.submitPriority() == 2);
+        gRoleOverride = PRIO_DARWIN_GPU_ALLOW;
+        CHECK(uc.submitPriority() == 0);
+
+        CHECK(uc.releaseAll(&env.rclock, 1000) == kIOReturnSuccess);
+        CHECK(env.vm.unmap(rw_h) == kIOReturnSuccess);
+        CHECK(imp_rw.release() == kIOReturnSuccess);
+    }
+
+    // 4. bvProgressState() stops false hang detection, ringIndexForFence() returns actual ring,
+    //    and recover() clears recovering_ on failure.
+    native_adreno_vm_now_us = nullptr;
+    {
+        EnvFixture env;
+        CHECK(env.init(true, 2, true));
+        auto dummyWriteTable = [](void *, uint64_t) -> IOReturn { return kIOReturnSuccess; };
+        CHECK(env.submit.setTableSwitching(2, dummyWriteTable, nullptr) == kIOReturnSuccess);
+        NativeAdrenoMemory ib;
+        CHECK(ib.allocate(4096, 36, false, 4096) == kIOReturnSuccess);
+        uint64_t ib_h = 0;
+        CHECK(env.vm.map(&ib, 0, 0x10000000ull, ArmSmmu4KRead, 0u, 2u, &ib_h) == kIOReturnSuccess);
+
+        NativeAdrenoSubmitBuffer sb{ib_h, 0x10000000ull, 64};
+        env.submit.nextPriority(0);
+        uint32_t f0 = 0, f1 = 0;
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 1, &f0, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        env.submit.nextPriority(2);
+        CHECK(env.submit.submit(&env.vm, &sb, 1, 2, &f1, &env.rclock, nullptr, 0, false, false, false) == kIOReturnSuccess);
+        CHECK(env.submit.ringIndexForFence(f0) == 0u);
+        CHECK(env.submit.ringIndexForFence(f1) == 1u);
+
+        // First hangCheck records fence=0 and progress_retries=0.
+        bool hung = false;
+        env.hw.bv_rptr = 10u;
+        env.hw.bv_ib1_rem = 100u;
+        CHECK(env.submit.hangCheck(&hung) == kIOReturnSuccess && !hung);
+        // BR registers stay flat, only BV advances -> must NOT be reported hung.
+        env.hw.bv_rptr = 11u;
+        env.hw.bv_ib1_rem = 96u;
+        CHECK(env.submit.hangCheck(&hung) == kIOReturnSuccess && !hung);
+
+        // recover() error path must always clear recovering_ flag.
+        auto failRestart = [](void *, NativeAdrenoRing *, uint32_t) -> IOReturn { return kIOReturnIOError; };
+        NativeAdrenoRecovery rec{};
+        CHECK(env.submit.recover(failRestart, nullptr, &env.rclock, &rec) != kIOReturnSuccess);
+        CHECK(!env.submit.recovering());
+        // Restore unpoisoned state before EnvFixture teardown.
+        CHECK(env.submit.resetAfterColdRestart(env.submit.lastIssuedFence()) == kIOReturnSuccess);
+
+        env.hw.fence0[1] = env.ring0.lastSubmitted();
+        env.hw.fence1[1] = env.ring1.lastSubmitted();
+        CHECK(env.submit.waitAll(&env.rclock, 1000) == kIOReturnSuccess);
+        CHECK(env.vm.unmap(ib_h) == kIOReturnSuccess);
+        CHECK(ib.release() == kIOReturnSuccess);
+    }
+
+    native_adreno_io_coherent = saved_io;
+    native_adreno_owned_coherent = saved_owned;
+    native_adreno_import_rw_coherent = saved_rw;
+    gRoleOverride = saved_role;
+}
+
 } // namespace
 
 int main() {
@@ -1287,6 +1417,7 @@ int main() {
     testGpuRetireTraceEncoding();
     testSubmitSegTiming();
     testRingBudgetAndSubmitPackShadow();
+    testZ31CoherencyAndUpstreamRegressions();
     if (gFails) {
         std::fprintf(stderr, "muyu_submit_manifest_host: %d FAILURES\n", gFails);
         return 1;

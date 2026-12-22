@@ -21,7 +21,9 @@ static const uint32_t NativeAdrenoA740PwrupRegs[]={
     0x00008602,
     0x00008e50,
     0x00000e3a,
+    0x00000e3c,   /* A740_UCHE_CMDQ_CONFIG (gx-off restore) */
     0x00000e19,
+    0x00000534,   /* A740_RBBM_NC_MODE_CNTL (gx-off restore) */
     0x0000b602,
 };
 #define NATIVE_ADRENO_A740_PWRUP_COUNT \
