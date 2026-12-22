@@ -52,7 +52,6 @@ struct MuyuRpmhCmd {
 };
 int piano_rpmh_write_batch(uint32_t state, const struct MuyuRpmhCmd *cmds, uint32_t count);
 int piano_cpuidle_snapshot_ticks(uint64_t *now_out, uint64_t idle_out[8]) __attribute__((weak));
-void muyu_adsp_set_charge_cap_ma(uint32_t ma) __attribute__((weak));
 }
 
 
@@ -1123,12 +1122,6 @@ static void governorThread(void *context, wait_result_t)
     };
 
     auto applyThermalChargeCap = [service](uint32_t capMa) -> bool {
-        if (&muyu_adsp_set_charge_cap_ma != nullptr) {
-            muyu_adsp_set_charge_cap_ma(capMa);
-            service->setProperty("ThermalChargeCapMa", capMa, 32);
-            service->setProperty("ThermalChargeThrottled", capMa != 0u);
-            return true;
-        }
         IOService *pwr = copyService("MuyuPower");
         if (!pwr) return false;
         OSDictionary *dict = OSDictionary::withCapacity(1);
