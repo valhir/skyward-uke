@@ -486,11 +486,10 @@ void testO81TablesAndDtsProvenance()
   CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 2] == 0xb2u);
   CHECK(kO81InitCommands120[sizeof(kO81InitCommands120) - 1] == 0x91u);
 
-  // If the extracted CSOT O81 DTS is available in this environment, verify byte-for-byte parity.
-  const char *dtsPath =
-      "/Users/yujiale/.gemini/antigravity/brain/a8db35a3-23be-46ec-a007-c30ea1dafeec/scratch/o81-full.dts";
-  std::ifstream in(dtsPath);
-  if (in.good()) {
+  // If the extracted CSOT O81 DTS path is provided via MUYU_O81_DTS, verify byte-for-byte parity.
+  const char *dtsPath = getenv("MUYU_O81_DTS");
+  std::ifstream in(dtsPath && dtsPath[0] ? dtsPath : "");
+  if (dtsPath && dtsPath[0] && in.good()) {
     std::ostringstream ss;
     ss << in.rdbuf();
     const std::string text = ss.str();
