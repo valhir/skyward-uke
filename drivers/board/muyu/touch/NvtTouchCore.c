@@ -121,35 +121,59 @@ static unsigned clamp_dt_us(unsigned dt_us)
     return dt_us;
 }
 
-// Smoothing factor (1/65536) of a first-order low-pass filter with this cutoff, sampled at dt_us:
-// w / (1 + w), w = 2 pi fc * dt.
-static long filter_alpha(long cutoff_mhz, unsigned dt_us)
+static int64_t div_round_nearest(int64_t num, int64_t den)
 {
-    const long w = (cutoff_mhz * 411775L / 1000L) * (long)dt_us / 1000000L;   // 2 pi * 65536 = 411775
-    return w * 65536L / (65536L + w);
+    if (num >= 0) {
+        return (num + den / 2) / den;
+    }
+    return -((-num + den / 2) / den);
+}
+
+// Smoothing factor (1/65536) of a first-order low-pass filter with this cutoff, sampled at dt_us:
+// w / (1 + w), w = 2 pi fc * dt. Cutoff is clamped to [0, 1000000] mHz (1 kHz) so w cannot overflow
+// and alpha stays in [0, 65536] (guaranteeing zero overshoot on any dt_us jump).
+static int64_t filter_alpha(int64_t cutoff_mhz, unsigned dt_us)
+{
+    if (cutoff_mhz <= 0) {
+        return 0;
+    }
+    if (cutoff_mhz > 1000000LL) {
+        cutoff_mhz = 1000000LL;
+    }
+    const int64_t w = (cutoff_mhz * 411775LL / 1000LL) * (int64_t)dt_us / 1000000LL;   // 2 pi * 65536 = 411775
+    return w * 65536LL / (65536LL + w);
 }
 
 // The reported position of a tracked finger for its raw one: an adaptive low-pass filter whose cutoff
 // follows the finger's smoothed speed (NvtTouchCore.h). It is continuous: no movement is held back and
-// released in one step. A frame whose blob is below the down threshold (a finger lifting off, or barely
-// touching) moves nothing: its centroid is the least reliable, and the last frames before a lift
-// otherwise give the lift-off a velocity it did not have.
+// released in one step. Uses 1/NVT_FP_SCALE fixed-point accumulators with symmetric round-to-nearest
+// division so there is no truncate-toward-zero deadzone in either direction. A frame whose blob is
+// below the down threshold (a finger lifting off, or barely touching) moves nothing: its centroid is
+// the least reliable, and the last frames before a lift otherwise give the lift-off a fake velocity.
 static void follow(struct nvt_slot *slot, int x, int y, int weak, unsigned dt_us)
 {
     if (weak) {
         return;
     }
-    const long sx = ((long)x * 16L - slot->fx) * 1000000L / (16L * (long)dt_us);
-    const long sy = ((long)y * 16L - slot->fy) * 1000000L / (16L * (long)dt_us);
-    const long speed_alpha = filter_alpha(NVT_SPEED_CUTOFF_MHZ, dt_us);
-    slot->vx += (sx - slot->vx) * speed_alpha / 65536;
-    slot->vy += (sy - slot->vy) * speed_alpha / 65536;
-    const long speed = (slot->vx < 0 ? -slot->vx : slot->vx) + (slot->vy < 0 ? -slot->vy : slot->vy);
-    const long alpha = filter_alpha(NVT_MIN_CUTOFF_MHZ + speed * NVT_CUTOFF_PER_SPEED / 2, dt_us);
-    slot->fx += ((long)x * 16 - slot->fx) * alpha / 65536;
-    slot->fy += ((long)y * 16 - slot->fy) * alpha / 65536;
-    slot->rx = (int)((slot->fx + 8) / 16);
-    slot->ry = (int)((slot->fy + 8) / 16);
+    const int64_t target_x = (int64_t)x * NVT_FP_SCALE;
+    const int64_t target_y = (int64_t)y * NVT_FP_SCALE;
+    const int64_t err_x = target_x - slot->fx;
+    const int64_t err_y = target_y - slot->fy;
+    const int64_t sx = div_round_nearest(err_x * 1000000LL, NVT_FP_SCALE * (int64_t)dt_us);
+    const int64_t sy = div_round_nearest(err_y * 1000000LL, NVT_FP_SCALE * (int64_t)dt_us);
+    const int64_t speed_alpha = filter_alpha(NVT_SPEED_CUTOFF_MHZ, dt_us);
+    slot->vx += div_round_nearest((sx - slot->vx) * speed_alpha, 65536LL);
+    slot->vy += div_round_nearest((sy - slot->vy) * speed_alpha, 65536LL);
+    const int64_t speed = (slot->vx < 0 ? -slot->vx : slot->vx) + (slot->vy < 0 ? -slot->vy : slot->vy);
+    const int64_t speed_q = speed > 1000000LL ? 1000000LL : speed;
+    const int64_t cutoff_mhz = NVT_MIN_CUTOFF_MHZ +
+                               div_round_nearest(speed * NVT_CUTOFF_PER_SPEED, 2LL) +
+                               (speed_q * speed_q) / NVT_CUTOFF_SPEED_SQ_DIV;
+    const int64_t alpha = filter_alpha(cutoff_mhz, dt_us);
+    slot->fx += div_round_nearest(err_x * alpha, 65536LL);
+    slot->fy += div_round_nearest(err_y * alpha, 65536LL);
+    slot->rx = (int)div_round_nearest(slot->fx, NVT_FP_SCALE);
+    slot->ry = (int)div_round_nearest(slot->fy, NVT_FP_SCALE);
 }
 
 // The reason a tracked finger at (x, y) matched none of this frame's blobs, judged by nearest blob of any kind.
@@ -650,8 +674,8 @@ static void update_slots(struct nvt_touch_core *core, struct nvt_contact *found,
             slot->y = found[c].y;
             slot->rx = found[c].x;
             slot->ry = found[c].y;
-            slot->fx = (long)found[c].x * 16;
-            slot->fy = (long)found[c].y * 16;
+            slot->fx = (int64_t)found[c].x * NVT_FP_SCALE;
+            slot->fy = (int64_t)found[c].y * NVT_FP_SCALE;
             slot->vx = 0;
             slot->vy = 0;
             slot->dx = 0;

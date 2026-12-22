@@ -473,7 +473,7 @@ private:
     void wakePowerWaiters();
     bool publishNative(const char *uuid);
     void unpublishNative();
-    void deliverNative(const NativeOut &o);
+    void deliverNative(const NativeOut &o, uint64_t scanAbs = 0);
     void cancelActiveTouches();
     void notifyGpuInput();
     bool clockOn();
@@ -491,7 +491,7 @@ private:
                          unsigned &lastCounter, uint64_t &lastFrameNs);
     bool parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastCounter, uint64_t &lastFrameNs);
     bool dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs,
-                       bool computeDiag, PumpStats &st, bool *outDeltaWake = nullptr);
+                       uint64_t scanAbs, bool computeDiag, PumpStats &st, bool *outDeltaWake = nullptr);
     void pump();
     void worker();
 
@@ -528,6 +528,7 @@ private:
     bool parked = false; // powerLock
     bool clocksOff = false;
     uint64_t lastContactMs = 0;
+    uint64_t lastReportAbs = 0;
     IOBufferMemoryDescriptor *nativeReport = nullptr;
     uint32_t needWakeCheck = 0;
 
@@ -558,6 +559,12 @@ private:
     volatile uint32_t statFrames = 0;
     volatile uint32_t statPeeks = 0;
     volatile uint32_t statDirectReads = 0;
+    volatile uint64_t statJitterFrames = 0;
+    volatile int32_t statJitterMax = 0;
+    volatile int32_t statSmoothedMax = 0;
+    volatile uint64_t statMerges = 0;
+    volatile uint64_t statHoldsBridged = 0;
+    volatile uint32_t statBadHdr = 0;
     volatile uint32_t tlmmIrqLive = 0;
     struct sysctl_oid oidSpiIrq{};
     struct sysctl_oid oidDozeRearm{};
@@ -692,7 +699,8 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
     const char *mode = (spiOn && tlmmOn) ? "spi-irq+tlmm" : spiOn ? "spi-irq" : tlmmOn ? "tlmm-irq" : "poll";
     snprintf(buf, size,
              "spi_irq_on=%u spi_irqs=%llu spi_timeouts=%llu spi_fallbacks=%u "
-             "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u direct_reads=%u page_writes=%u mode=%s",
+             "doze_mode=%u doze_rearms=%u idle_skips=%llu frames=%u peeks=%u direct_reads=%u page_writes=%u mode=%s "
+             "jitter_frames=%llu jitter_max=%d smoothed_max=%d merges=%llu holds_bridged=%llu bad_hdr=%u",
              spiOn ? 1u : 0u,
              static_cast<unsigned long long>(__atomic_load_n(&spiIrqs, __ATOMIC_RELAXED)),
              static_cast<unsigned long long>(__atomic_load_n(&spiTimeouts, __ATOMIC_RELAXED)),
@@ -704,7 +712,13 @@ void MuyuTouchHID::formatStats(char *buf, size_t size) const
              __atomic_load_n(&statPeeks, __ATOMIC_RELAXED),
              __atomic_load_n(&statDirectReads, __ATOMIC_RELAXED),
              chip.page_writes,
-             mode);
+             mode,
+             static_cast<unsigned long long>(__atomic_load_n(&statJitterFrames, __ATOMIC_RELAXED)),
+             __atomic_load_n(&statJitterMax, __ATOMIC_RELAXED),
+             __atomic_load_n(&statSmoothedMax, __ATOMIC_RELAXED),
+             static_cast<unsigned long long>(__atomic_load_n(&statMerges, __ATOMIC_RELAXED)),
+             static_cast<unsigned long long>(__atomic_load_n(&statHoldsBridged, __ATOMIC_RELAXED)),
+             __atomic_load_n(&statBadHdr, __ATOMIC_RELAXED));
 }
 
 int MuyuTouchHID::spiIrqSysctl(struct sysctl_oid *oid, void *arg1, int, struct sysctl_req *req)
@@ -770,7 +784,7 @@ int MuyuTouchHID::statsSysctl(struct sysctl_oid *, void *arg1, int, struct sysct
     if (!self) {
         return ENODEV;
     }
-    char buf[256];
+    char buf[512];
     self->formatStats(buf, sizeof(buf));
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
@@ -1107,7 +1121,7 @@ void MuyuTouchHID::notifyGpuInput()
     }
 }
 
-void MuyuTouchHID::deliverNative(const NativeOut &o)
+void MuyuTouchHID::deliverNative(const NativeOut &o, uint64_t scanAbs)
 {
     bool delivered = false;
     for (unsigned i = 0; i < o.count; ++i) {
@@ -1123,7 +1137,12 @@ void MuyuTouchHID::deliverNative(const NativeOut &o)
             }
             IOLockUnlock(screenLock);
         }
-        const IOReturn rc = target ? target->handleReport(report) : kIOReturnOffline;
+        uint64_t ts = scanAbs ? scanAbs : mach_absolute_time();
+        if (ts <= lastReportAbs) {
+            ts = lastReportAbs + 1u;
+        }
+        lastReportAbs = ts;
+        const IOReturn rc = target ? target->handleReportWithTime(ts, report) : kIOReturnOffline;
         if (target) {
             target->release();
         }
@@ -1593,6 +1612,9 @@ void MuyuTouchHID::publishLiveStats(PumpStats &st, uint64_t now)
 void MuyuTouchHID::handleBadHeader(const uint8_t *header, PumpStats &st)
 {
     ++st.badHdr;
+#ifdef KERNEL
+    __atomic_store_n(&statBadHdr, st.badHdr, __ATOMIC_RELAXED);
+#endif
     if (st.badHdr == 1) {
         char hb[80];
         snprintf(hb, sizeof(hb), "%02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x",
@@ -1703,7 +1725,7 @@ bool MuyuTouchHID::parkWhileDisplayOff(RecoveryPolicy &recovery, unsigned &lastC
 }
 
 bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned type, unsigned dtUs,
-                                 bool computeDiag, PumpStats &st, bool *outDeltaWake)
+                                 uint64_t scanAbs, bool computeDiag, PumpStats &st, bool *outDeltaWake)
 {
     nvt_frame_matrix(frame, matrix);
     if (computeDiag) {
@@ -1740,6 +1762,13 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
 
     struct nvt_contact contacts[NVT_SLOTS];
     const int n = nvt_touch_process_dt(core, matrix, type, dtUs, contacts, NVT_SLOTS);
+#ifdef KERNEL
+    __atomic_store_n(&statJitterFrames, static_cast<uint64_t>(core->jitter_frames), __ATOMIC_RELAXED);
+    __atomic_store_n(&statJitterMax, static_cast<int32_t>(core->jitter_max), __ATOMIC_RELAXED);
+    __atomic_store_n(&statSmoothedMax, static_cast<int32_t>(core->smoothed_max), __ATOMIC_RELAXED);
+    __atomic_store_n(&statMerges, static_cast<uint64_t>(core->merges), __ATOMIC_RELAXED);
+    __atomic_store_n(&statHoldsBridged, static_cast<uint64_t>(core->holds_bridged), __ATOMIC_RELAXED);
+#endif
     if (outDeltaWake) {
         *outDeltaWake = (core->have_reference && core->last_max_delta >= NVT_NOISE_THRESHOLD);
     }
@@ -1769,7 +1798,7 @@ bool MuyuTouchHID::dispatchFrame(const uint8_t *frame, int16_t *matrix, unsigned
     NativeOut no;
     nativeUpdate(nativeRouter, nc, outCount, NVT_LONG_AXIS_MAX, NVT_SHORT_AXIS_MAX, no);
     if (no.count) {
-        deliverNative(no);
+        deliverNative(no, scanAbs);
     }
     if (firstFinger >= 0 && st.loggedTouches < 5) {
         ++st.loggedTouches;
@@ -1892,6 +1921,7 @@ void MuyuTouchHID::pump()
 #endif
         unsigned frameCounter = 0;
         unsigned frameType = 0;
+        uint64_t scanAbs = 0;
 
         if (directIrqMode) {
 #ifdef KERNEL
@@ -1906,6 +1936,7 @@ void MuyuTouchHID::pump()
                     const unsigned waitMs = IrqPumpPolicy::irqWaitTimeoutMs(preActive, irqWaitMs);
                     wokeByIrq = irqPin.wait(seen, waitMs);
                 }
+                scanAbs = mach_absolute_time();
                 irqPin.mask();
                 irqPin.clear();
                 if (__atomic_load_n(&quit, __ATOMIC_ACQUIRE)) {
@@ -1925,6 +1956,9 @@ void MuyuTouchHID::pump()
                     // default 2/s while idle) so MissGuard can still detect a broken GPIO 54 IRQ.
                 }
                 now = nowMs();
+            }
+            if (!scanAbs) {
+                scanAbs = mach_absolute_time();
             }
             ++st.directReads;
             __atomic_store_n(&statDirectReads, st.directReads, __ATOMIC_RELAXED);
@@ -2001,6 +2035,7 @@ void MuyuTouchHID::pump()
 #endif
                 continue;
             }
+            scanAbs = mach_absolute_time();
             if (nvt_read_frame(&chip, frame) || !nvt_frame_header_valid(frame)) {
                 nvt_invalidate_page(&chip);
                 ++st.errors;
@@ -2023,7 +2058,11 @@ void MuyuTouchHID::pump()
         st.lastType = frameType;
         recovery.onValidFrame();
 
-        const uint64_t frameNs = nowNs();
+        if (!scanAbs) {
+            scanAbs = mach_absolute_time();
+        }
+        uint64_t frameNs = 0;
+        absolutetime_to_nanoseconds(scanAbs, &frameNs);
         unsigned dtUs = 0;
         if (lastFrameNs != 0 && frameNs > lastFrameNs) {
             const uint64_t diffUs = (frameNs - lastFrameNs) / 1000ULL;
@@ -2040,7 +2079,7 @@ void MuyuTouchHID::pump()
             st.nextDiagMs = now + kLiveStatsIntervalMs;
         }
         bool deltaWake = false;
-        const bool hadTouch = dispatchFrame(frame, matrix, frameType, dtUs, computeDiag, st, &deltaWake);
+        const bool hadTouch = dispatchFrame(frame, matrix, frameType, dtUs, scanAbs, computeDiag, st, &deltaWake);
         if (hadTouch) {
             lastTouchMs = now;
         }
