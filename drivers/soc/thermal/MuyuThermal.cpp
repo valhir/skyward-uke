@@ -105,8 +105,9 @@ static int gTimerRegistryEnable = 0; // A3: 0 = disabled (default), 1 = record p
 static int gTimerGovLoopSlot = -1;
 static struct muyu_cpuidle_gov gCpuidleGov;
 static struct muyu_timer_registry gTimerRegistry = MUYU_TIMER_REGISTRY_INIT;
-static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
-static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
+static int gCpuCapEff = 0;   // 0 = use boot-arg muyu-cpufreq; 15..100 overrides dom0 (E-A520) ceiling
+static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..100 overrides dom1 (P-A720) ceiling
+static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..100 overrides dom2 (Prime-X4) ceiling
 static int gPowerMode = 0;   // kern.muyu_power_mode: 0=auto, 1=low, 2=high
 static uint32_t gForceLegacyReapply = 0;
 static uint32_t gForceThermalSample = 0;
@@ -120,6 +121,7 @@ static struct sysctl_oid gCpuidleGovOid;
 static struct sysctl_oid gCpuidleGovStatsOid;
 static struct sysctl_oid gTimerRegistryOid;
 static struct sysctl_oid gTimersOid;
+static struct sysctl_oid gCapEffOid;
 static struct sysctl_oid gCapPerfOid;
 static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
@@ -1049,17 +1051,17 @@ static void governorThread(void *context, wait_result_t)
 {
     auto *service = static_cast<MuyuThermal *>(context);
     unsigned basePct = bootArg("muyu-cpufreq", 0);
-    if (basePct > 95u)
-        basePct = 95u;
+    if (basePct > 100u)
+        basePct = 100u;
     unsigned midPct = bootArg("muyu-cpufreq-mid", 65);
     if (midPct > basePct)
         midPct = basePct;
     unsigned perfPct = bootArg("muyu-cpufreq-perf", 0);
-    if (perfPct > 95u)
-        perfPct = 95u;
+    if (perfPct > 100u)
+        perfPct = 100u;
     unsigned primePct = bootArg("muyu-cpufreq-prime", basePct);
-    if (primePct > 95u)
-        primePct = 95u;
+    if (primePct > 100u)
+        primePct = 100u;
     unsigned idlePct = bootArg("muyu-cpufreq-idle", 0);
     if (idlePct > basePct)
         idlePct = basePct;
@@ -1297,15 +1299,18 @@ static void governorThread(void *context, wait_result_t)
         }
         const int govMode = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
         const int powerMode = __atomic_load_n(&gPowerMode, __ATOMIC_ACQUIRE);
+        const int capEffOvr = __atomic_load_n(&gCpuCapEff, __ATOMIC_RELAXED);
         const int capPerfOvr = __atomic_load_n(&gCpuCapPerf, __ATOMIC_RELAXED);
         const int capPrimeOvr = __atomic_load_n(&gCpuCapPrime, __ATOMIC_RELAXED);
-        const uint32_t runPerfPct = (capPerfOvr >= 15 && capPerfOvr <= 95) ? uint32_t(capPerfOvr) : perfPct;
-        const uint32_t runPrimePct = (capPrimeOvr >= 15 && capPrimeOvr <= 95) ? uint32_t(capPrimeOvr) : primePct;
-        const uint32_t effBasePct = (govMode == 1) ? (basePct ? basePct : 95u) : basePct;
-        // Pass max(effBasePct, runPerfPct, runPrimePct) to thermal.update() so SmoothThermalState's
-        // hardDec.cpuPct clamp does not silently pin dom1/dom2 at basePct (65%) when stage==0, band==0.
+        const uint32_t runEffPct = resolveCpuCapOverride(capEffOvr, basePct);
+        const uint32_t runPerfPct = resolveCpuCapOverride(capPerfOvr, perfPct);
+        const uint32_t runPrimePct = resolveCpuCapOverride(capPrimeOvr, primePct);
+        const uint32_t effBasePct = (govMode == 1) ? (basePct ? basePct : 100u) : basePct;
+        // Pass max(effBasePct, runEffPct, runPerfPct, runPrimePct) to thermal.update() so SmoothThermalState's
+        // hardDec.cpuPct clamp does not silently pin dom0/dom1/dom2 at basePct when stage==0, band==0.
         uint32_t thermalBasePct = effBasePct;
         if (effBasePct) {
+            if (runEffPct > thermalBasePct) thermalBasePct = runEffPct;
             if (runPerfPct > thermalBasePct) thermalBasePct = runPerfPct;
             if (runPrimePct > thermalBasePct) thermalBasePct = runPrimePct;
         }
@@ -1484,9 +1489,10 @@ static void governorThread(void *context, wait_result_t)
         }
         muyu_thermal::CpuEpssTargets desired{};
         if (govMode == 1 && __atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE)) {
+            const uint32_t effEff = resolveCpuCapOverride(capEffOvr, effBasePct);
             const uint32_t effPerf = (runPerfPct > 0u) ? runPerfPct : effBasePct;
             const uint32_t effPrime = gov1EffPrimePct(capPrimeOvr, runPrimePct, effBasePct);
-            muyu_thermal::CpuEpssTargets ceilingTargets{{effBasePct, effPerf, effPrime}};
+            muyu_thermal::CpuEpssTargets ceilingTargets{{effEff, effPerf, effPrime}};
             for (unsigned d = 0; d < 3u; ++d) {
                 if (thermalDomainCaps.pct[d] != 0u && thermalDomainCaps.pct[d] < ceilingTargets.pct[d])
                     ceilingTargets.pct[d] = thermalDomainCaps.pct[d];
@@ -1535,8 +1541,12 @@ static void governorThread(void *context, wait_result_t)
                                    touchActive, sustainedDrag, compositorBusy, actDelta};
             govIn.perfPct = runPerfPct;
             desired = computeSmartDomainCpuPcts(govIn, thermalDomainCaps);
+            // Explicit runtime dom0 override may exceed basePct/kDom0InteractiveMaxPct while staying strictly under thermal/profile caps.
+            desired.pct[0] = applyLegacyEffCapOverride(desired.pct[0], basePct, capEffOvr, idlePct,
+                                                       touchActive || sustainedDrag || compositorBusy,
+                                                       protection.missingHot != 0, thermalDomainCaps);
             // Explicit runtime dom2 override may exceed basePct while staying strictly under thermal/profile caps.
-            if (capPrimeOvr >= 15 && capPrimeOvr <= 95 && !protection.missingHot &&
+            if (capPrimeOvr >= 15 && capPrimeOvr <= 100 && !protection.missingHot &&
                 (touchActive || sustainedDrag || compositorBusy) &&
                 thermalDomainCaps.pct[0] != muyu_thermal::kEmergCpuPct &&
                 thermalDomainCaps.pct[1] != muyu_thermal::kEmergCpuPct &&
@@ -1851,7 +1861,7 @@ bool MuyuThermal::start(IOService *provider)
         const int error = sysctl_handle_int(oidp, &value, 0, req);
         if (error || !req->newptr)
             return error;
-        if (value != 0 && (value < 15 || value > 95))
+        if (!isValidCpuCapPct(value))
             return EINVAL;
         __atomic_store_n(slot, value, __ATOMIC_RELEASE);
         __atomic_store_n(&gForceThermalSample, 1u, __ATOMIC_RELEASE);
@@ -1859,6 +1869,18 @@ bool MuyuThermal::start(IOService *provider)
         signalChange();
         return 0;
     };
+    gCapEffOid.oid_parent = &sysctl__machdep_children;
+    gCapEffOid.oid_number = OID_AUTO;
+    gCapEffOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gCapEffOid.oid_name = "muyu_cpu_cap_eff";
+    gCapEffOid.oid_arg1 = &gCpuCapEff;
+    gCapEffOid.oid_arg2 = 0;
+    gCapEffOid.oid_handler = capCtl;
+    gCapEffOid.oid_fmt = "I";
+    gCapEffOid.oid_descr = "Runtime dom0 (E-A520) ceiling pct override (0=boot-arg, 15..100; thermal caps still apply)";
+    gCapEffOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCapEffOid);
+
     gCapPerfOid.oid_parent = &sysctl__machdep_children;
     gCapPerfOid.oid_number = OID_AUTO;
     gCapPerfOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
@@ -1867,7 +1889,7 @@ bool MuyuThermal::start(IOService *provider)
     gCapPerfOid.oid_arg2 = 0;
     gCapPerfOid.oid_handler = capCtl;
     gCapPerfOid.oid_fmt = "I";
-    gCapPerfOid.oid_descr = "Runtime dom1 (P-A720) ceiling pct override (0=boot-arg, 15..95; thermal caps still apply)";
+    gCapPerfOid.oid_descr = "Runtime dom1 (P-A720) ceiling pct override (0=boot-arg, 15..100; thermal caps still apply)";
     gCapPerfOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gCapPerfOid);
 
@@ -1879,7 +1901,7 @@ bool MuyuThermal::start(IOService *provider)
     gCapPrimeOid.oid_arg2 = 0;
     gCapPrimeOid.oid_handler = capCtl;
     gCapPrimeOid.oid_fmt = "I";
-    gCapPrimeOid.oid_descr = "Runtime dom2 (Prime-X4) ceiling pct override (0=boot-arg, 15..95; thermal caps still apply)";
+    gCapPrimeOid.oid_descr = "Runtime dom2 (Prime-X4) ceiling pct override (0=boot-arg, 15..100; thermal caps still apply)";
     gCapPrimeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gCapPrimeOid);
 

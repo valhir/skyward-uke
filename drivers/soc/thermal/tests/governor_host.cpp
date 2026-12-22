@@ -23,7 +23,7 @@ static ThermalSample sample(int32_t camera, bool valid = true) {
 
 static void profiles() {
     Power p{};
-    const CpuEpssTargets full{{95,95,95}}, zero{}, emergency{{1,1,1}};
+    const CpuEpssTargets full{{100,100,100}}, zero{}, emergency{{1,1,1}};
     auto check = [&](Profile mode, uint32_t e, uint32_t big, uint32_t prime) {
         const CpuEpssTargets expected{{e,big,prime}};
         assert(limitTargets(full, mode) == expected);
@@ -33,11 +33,11 @@ static void profiles() {
     assert(profile(p, false, false) == Profile::Unknown);
     p.valid = true;
     p.percent = 70;
-    check(profile(p, false, false), 95,70,60);
+    check(profile(p, false, false), 100,70,60);
     p.ac = true;
-    check(profile(p, false, false), 95,85,80);
+    check(profile(p, false, false), 100,85,80);
     p.high = true;
-    check(profile(p, false, false), 95,95,95);
+    check(profile(p, false, false), 100,100,100);
     p.low = true;
     check(profile(p, false, false), 48,48,40);
     check(profile(p, true, false), 25,20,15);
@@ -226,8 +226,51 @@ static void gov1PrimeAndPowerMode() {
     assert(gov1EffPrimePct(80, 72u, 65u) == 80u);
     assert(gov1EffPrimePct(15, 72u, 65u) == 15u);
     assert(gov1EffPrimePct(95, 72u, 65u) == 95u);
+    assert(gov1EffPrimePct(100, 72u, 65u) == 100u);
     assert(gov1EffPrimePct(14, 72u, 65u) == 72u); // out-of-range override ignored
-    assert(gov1EffPrimePct(96, 72u, 65u) == 72u);
+    assert(gov1EffPrimePct(101, 72u, 65u) == 72u);
+
+    // machdep.muyu_cpu_cap_{eff,perf,prime} bounds validation (0 or 15..100).
+    assert(isValidCpuCapPct(0));
+    assert(isValidCpuCapPct(15));
+    assert(isValidCpuCapPct(95));
+    assert(isValidCpuCapPct(100));
+    assert(!isValidCpuCapPct(-1));
+    assert(!isValidCpuCapPct(1));
+    assert(!isValidCpuCapPct(14));
+    assert(!isValidCpuCapPct(101));
+
+    assert(resolveCpuCapOverride(0, 80u) == 80u);
+    assert(resolveCpuCapOverride(14, 80u) == 80u);
+    assert(resolveCpuCapOverride(101, 80u) == 80u);
+    assert(resolveCpuCapOverride(15, 80u) == 15u);
+    assert(resolveCpuCapOverride(95, 80u) == 95u);
+    assert(resolveCpuCapOverride(100, 80u) == 100u);
+
+    // machdep.muyu_cpu_cap_eff override in legacy polling mode.
+    const CpuEpssTargets uncapped{{100, 100, 100}};
+    const CpuEpssTargets band1Caps{{58, 70, 72}};
+    const CpuEpssTargets emergCaps{{1, 1, 1}};
+    // Default (0) preserves existing idle/background/interactive dom0 values.
+    assert(applyLegacyEffCapOverride(65u, 85u, 0, 15u, true, false, uncapped) == 65u);
+    assert(applyLegacyEffCapOverride(15u, 85u, 0, 15u, false, false, uncapped) == 15u);
+    // 100% unlocks E-cluster (dom0) for interactive or fixed (idlePct=0) mode.
+    assert(applyLegacyEffCapOverride(65u, 85u, 100, 15u, true, false, uncapped) == 100u);
+    assert(applyLegacyEffCapOverride(85u, 85u, 100, 0u, false, false, uncapped) == 100u);
+    // 100% leaves idle (15%) and non-interactive background (58%) untouched.
+    assert(applyLegacyEffCapOverride(15u, 85u, 100, 15u, false, false, uncapped) == 15u);
+    assert(applyLegacyEffCapOverride(58u, 85u, 100, 15u, false, false, uncapped) == 58u);
+    // Lower override (45%) clamps background down without raising idle (15%).
+    assert(applyLegacyEffCapOverride(58u, 85u, 45, 15u, false, false, uncapped) == 45u);
+    assert(applyLegacyEffCapOverride(15u, 85u, 45, 15u, false, false, uncapped) == 15u);
+    // Thermal caps, emergency, missingHot, and read-only basePct=0 always win.
+    assert(applyLegacyEffCapOverride(65u, 85u, 100, 15u, true, false, band1Caps) == 58u);
+    assert(applyLegacyEffCapOverride(1u, 85u, 100, 15u, true, false, emergCaps) == 1u);
+    assert(applyLegacyEffCapOverride(1u, 85u, 100, 15u, true, true, uncapped) == 1u);
+    assert(applyLegacyEffCapOverride(0u, 0u, 100, 0u, true, false, uncapped) == 0u);
+    // Park and Low profiles still clamp even when dom0 override requests 100%.
+    assert(limitTargets(CpuEpssTargets{{100, 100, 100}}, Profile::Park) == (CpuEpssTargets{{25, 20, 15}}));
+    assert(limitTargets(CpuEpssTargets{{100, 100, 100}}, Profile::Low) == (CpuEpssTargets{{48, 48, 40}}));
 
     // kern.muyu_power_mode bounds validation (0=auto, 1=low, 2=high).
     assert(isValidPowerMode(0));
@@ -238,7 +281,7 @@ static void gov1PrimeAndPowerMode() {
     assert(!isValidPowerMode(100));
 
     // CPU profile mapping preserves Park and enforces Low / High cleanly.
-    const CpuEpssTargets req{{95, 95, 95}};
+    const CpuEpssTargets req{{100, 100, 100}};
     assert(applyPowerMode(Profile::Battery, 0) == Profile::Battery);
     assert(applyPowerMode(Profile::AC, 0) == Profile::AC);
     assert(applyPowerMode(Profile::Performance, 0) == Profile::Performance);
@@ -254,7 +297,7 @@ static void gov1PrimeAndPowerMode() {
     assert(applyPowerMode(Profile::AC, 2) == Profile::Performance);
     assert(applyPowerMode(Profile::Low, 2) == Profile::Performance);
     assert(applyPowerMode(Profile::Park, 2) == Profile::Park);
-    assert(limitTargets(req, applyPowerMode(Profile::Battery, 2)) == (CpuEpssTargets{{95, 95, 95}}));
+    assert(limitTargets(req, applyPowerMode(Profile::Battery, 2)) == (CpuEpssTargets{{100, 100, 100}}));
 
     // GPU cap mapping: Low caps at kWarmGpuCapLevel (7) unless thermal cap is stricter.
     assert(applyPowerModeGpuCap(0u, 0) == 0u);

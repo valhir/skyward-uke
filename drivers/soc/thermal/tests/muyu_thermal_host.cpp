@@ -620,6 +620,106 @@ int main() {
         CHECK(!tc.throttled);
     }
 
+    // 18. Stock full-turbo 100% OPP mapping (E 2016.0 / P 2803.2 / Prime X4 3014.4 MHz)
+    //     and strict thermal hysteresis step-down from 100%.
+    {
+        auto eq = [](const CpuEpssTargets &a, uint32_t p0, uint32_t p1, uint32_t p2) {
+            return a.pct[0] == p0 && a.pct[1] == p1 && a.pct[2] == p2;
+        };
+        auto lvalMhz10 = [](uint32_t lval) { return lval * 192u; }; // MHz * 10
+        constexpr uint32_t kDom0Lval[15] = {16, 22, 30, 38, 46, 54, 60, 65, 70, 77, 83, 89, 95, 100, 105};
+        constexpr uint32_t kDom1Lval[20] = {20, 28, 36, 44, 52, 60, 66, 73, 78, 83, 89, 95, 101, 108, 115, 121, 128, 134, 140, 146};
+        constexpr uint32_t kDom2Lval[18] = {32, 38, 44, 50, 56, 63, 69, 77, 86, 92, 101, 110, 120, 128, 136, 144, 151, 157};
+
+        // Old 95% ceiling stopped one OPP short on every SM8635 cluster.
+        CHECK(lvalMhz10(kDom0Lval[targetLutIndex(15, 95u)]) == 19200u);
+        CHECK(lvalMhz10(kDom1Lval[targetLutIndex(20, 95u)]) == 26880u);
+        CHECK(lvalMhz10(kDom2Lval[targetLutIndex(18, 95u)]) == 28992u);
+
+        // 100% maps to the exact SM8635 stock top OPP on all 3 domains.
+        CHECK(targetLutIndex(15, 100u) == 14u && lvalMhz10(kDom0Lval[14]) == 20160u);
+        CHECK(targetLutIndex(20, 100u) == 19u && lvalMhz10(kDom1Lval[19]) == 28032u);
+        CHECK(targetLutIndex(18, 100u) == 17u && lvalMhz10(kDom2Lval[17]) == 30144u);
+
+        // Idle mode with 100% max still idles at 15/15/15.
+        SmartCpuGovInput idle100{100u, 65u, 100u, 15u, false, false, false, CoreActivityDelta{0, 0, 0, 1000, true, 2, 2, 1}, 100u};
+        CHECK(eq(computeSmartDomainCpuPcts(idle100, SmoothThermalState::capsForBand(0)), 15u, 15u, 15u));
+
+        // Fixed mode (idlePct=0) reaches 100/100/100 when cool.
+        SmartCpuGovInput full100{100u, 65u, 100u, 0u, false, false, false, {}, 100u};
+        auto mk = [](int32_t soc, int32_t gpu) {
+            ThermalSample s{};
+            s.socMaxDeci = soc;
+            s.cpuMaxDeci = soc;
+            s.gpuMaxDeci = gpu;
+            s.validCount = 30;
+            return s;
+        };
+        ThermalGuardState hard{};
+        SmoothThermalState smooth{};
+
+        // 50.0 C -> Band 0, Stage 0 -> 100/100/100
+        auto hd = hard.update(mk(500, 480), 100u);
+        auto caps = smooth.update(mk(500, 480), hd);
+        CHECK(smooth.band == 0u && hd.stage == 0u && eq(computeSmartDomainCpuPcts(full100, caps), 100u, 100u, 100u));
+
+        // 77.5 C -> Band 1 -> 58/70/72
+        hd = hard.update(mk(775, 620), 100u);
+        caps = smooth.update(mk(775, 620), hd);
+        CHECK(smooth.band == 1u && hd.stage == 0u && eq(computeSmartDomainCpuPcts(full100, caps), 58u, 70u, 72u));
+
+        // 83.5 C -> Band 2 -> 58/48/53
+        hd = hard.update(mk(835, 650), 100u);
+        caps = smooth.update(mk(835, 650), hd);
+        CHECK(smooth.band == 2u && hd.stage == 0u && eq(computeSmartDomainCpuPcts(full100, caps), 58u, 48u, 53u));
+
+        // 90.5 C -> Band 3 -> 43/37/30
+        hd = hard.update(mk(905, 700), 100u);
+        caps = smooth.update(mk(905, 700), hd);
+        CHECK(smooth.band == 3u && hd.stage == 0u && eq(computeSmartDomainCpuPcts(full100, caps), 43u, 37u, 30u));
+
+        // 92.5 C -> Stage 1 (Warm, hard 75%) stays bounded by Band 3 (43/37/30)
+        hd = hard.update(mk(925, 700), 100u);
+        caps = smooth.update(mk(925, 700), hd);
+        CHECK(smooth.band == 3u && hd.stage == 1u && hd.cpuPct == kWarmCpuCapPct &&
+              eq(computeSmartDomainCpuPcts(full100, caps), 43u, 37u, 30u));
+
+        // 99.5 C -> Stage 2 (Hot, hard 40%) clamps dom0 from 43 -> 40
+        hd = hard.update(mk(995, 720), 100u);
+        caps = smooth.update(mk(995, 720), hd);
+        CHECK(smooth.band == 3u && hd.stage == 2u && hd.cpuPct == kHotCpuCapPct &&
+              eq(computeSmartDomainCpuPcts(full100, caps), 40u, 37u, 30u));
+
+        // 105.5 C -> Stage 3 (Emergency) -> 1/1/1
+        hd = hard.update(mk(1055, 740), 100u);
+        caps = smooth.update(mk(1055, 740), hd);
+        CHECK(smooth.band == 3u && hd.stage == 3u && hd.cpuPct == kEmergCpuPct &&
+              eq(computeSmartDomainCpuPcts(full100, caps), 1u, 1u, 1u));
+
+        // Inside Emergency exit hysteresis (99.0 C) -> stays 1/1/1
+        hd = hard.update(mk(990, 700), 100u);
+        caps = smooth.update(mk(990, 700), hd);
+        CHECK(hd.stage == 3u && eq(computeSmartDomainCpuPcts(full100, caps), 1u, 1u, 1u));
+
+        // Stepwise cooldown: hard stage follows exit hysteresis (98/92/84 C),
+        // smooth band steps down 1 band per sample (3 -> 2 -> 1 -> 0) to prevent sawtooth jumps.
+        hd = hard.update(mk(975, 700), 100u);
+        caps = smooth.update(mk(975, 700), hd);
+        CHECK(hd.stage == 2u && smooth.band == 3u && eq(computeSmartDomainCpuPcts(full100, caps), 40u, 37u, 30u));
+        hd = hard.update(mk(910, 700), 100u);
+        caps = smooth.update(mk(910, 700), hd);
+        CHECK(hd.stage == 1u && smooth.band == 3u && eq(computeSmartDomainCpuPcts(full100, caps), 43u, 37u, 30u));
+        hd = hard.update(mk(700, 600), 100u);
+        caps = smooth.update(mk(700, 600), hd);
+        CHECK(hd.stage == 0u && smooth.band == 2u && eq(computeSmartDomainCpuPcts(full100, caps), 58u, 48u, 53u));
+        hd = hard.update(mk(700, 600), 100u);
+        caps = smooth.update(mk(700, 600), hd);
+        CHECK(hd.stage == 0u && smooth.band == 1u && eq(computeSmartDomainCpuPcts(full100, caps), 58u, 70u, 72u));
+        hd = hard.update(mk(700, 600), 100u);
+        caps = smooth.update(mk(700, 600), hd);
+        CHECK(hd.stage == 0u && smooth.band == 0u && eq(computeSmartDomainCpuPcts(full100, caps), 100u, 100u, 100u));
+    }
+
     if (gFails) {
         std::fprintf(stderr, "muyu_thermal_host: %d failure(s)\n", gFails);
         return 1;
