@@ -1,7 +1,7 @@
 # Wave E Release Report (`winZ22-16k`)
 
 - **Date:** 2026-12-22
-- **Release Target Tag:** `v-z22-final` (TBD — Wave E live)
+- **Release Target Tag:** `v-z22-final` (code merge `ebcf1a1`)
 - **Previous Tags:** `v-z21` (`eb526cf`), `v-z20-s2idle` (`28d5bb0`), `v-z19-16k` (`ab75f43`), `v-z18` (`0488cb6`, 4K LKG)
 - **Production Profiles:**
   - `boards/muyu/profiles/winZ22-16k-daily.plist` (daily driver with `piano-sleep=1` + full Wave A–E gains)
@@ -10,30 +10,30 @@
 
 ## 1. Wave A → E Evolution Metrics
 
-Numbers for Waves A–D come directly from the recorded live JSON reports (`docs/perf-history/2026-12-22-winZ{18-waveA,19-16k,20-s2idle,21-waveD}-live.json`) and `docs/SPRINT-LOG.md` in the primary workspace. Wave E cells remain `TBD (Wave E live)` until live verification completes.
+Numbers for Waves A–E come directly from the recorded live JSON reports (`docs/perf-history/2026-12-22-winZ{18-waveA,19-16k,20-s2idle,21-waveD,22-waveE}-live.json`) and `docs/SPRINT-LOG.md`.
 
 | Metric | Wave A (`v-z18`, 4K) | Wave B (`v-z19-16k`, 16K) | Wave C (`v-z20-s2idle`, 16K) | Wave D (`v-z21`, 16K) | Wave E (`v-z22-final`, 16K) |
 | --- | --- | --- | --- | --- | --- |
-| Commit / Tag | `0488cb6` / `v-z18` | `ab75f43` / `v-z19-16k` | `28d5bb0` / `v-z20-s2idle` | `eb526cf` / `v-z21` | `TBD (Wave E live)` |
-| `BOOT*.BIN` SHA-256 (prefix) | `75c47554...` | `958f42cb...` | `e03de3c0...` | `c19ecafa...` | `TBD (Wave E live)` |
+| Commit / Tag | `0488cb6` / `v-z18` | `ab75f43` / `v-z19-16k` | `28d5bb0` / `v-z20-s2idle` | `eb526cf` / `v-z21` | `ebcf1a1` / `v-z22-final` |
+| `BOOT*.BIN` SHA-256 (prefix) | `75c47554...` | `958f42cb...` | `e03de3c0...` | `c19ecafa...` | `3e64b83e...` (delta 521 KB) |
 | `boot_a` Flashed? | No | No | No | No | **No** (awaiting user auth) |
-| Page Size (`hw.pagesize`) | 4096 B | 16384 B | 16384 B | 16384 B | 16384 B (`TBD (Wave E live)`) |
-| `hw.memsize` | 12,067,454,976 B | 12,067,356,672 B | 12,067,356,672 B | 12,067,356,672 B | `TBD (Wave E live)` |
-| `muyu_kfeat_mask` | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `TBD (Wave E live)` |
-| Cold Boot Time | 58.2 s | — | — | — | `TBD (Wave E live)` |
-| 3R Unlocked Drag Mean FPS | 119.998 fps (`0/3016`, 0.000%) | Stage 1: 116.995 (`46/3004`); Stage 3: **119.997 fps** (`0/2929`, 0.000%) | Skipped (`IOConsoleLocked=Yes`) | Skipped (`IOConsoleLocked=Yes`) | `TBD (Wave E live)` |
-| Worst Frame / DPU `p50` | 8.982 ms / 15–17 µs | Stage 3: 8.925 ms / 14–15 µs | — | — | `TBD (Wave E live)` |
-| Display Features | Fixed 120 Hz, `dpu_ubwc=6545/6545` | P3, HDR (PQ/BT.2020), VRR 24–120 Hz, PCC=2, CABC tx=`0x0` | + `INTF` counters fixed (`+2/+2`) | + O81 DTS init verified (3 dispcc gates remain fail-closed) | `TBD (Wave E live)` (`piano-dpu-panel=2`) |
-| Idle Load (`mW`, AC=1) | — | Stage 1: 4428 mW; Stage 3: 4027 mW | Stage 3 post-wake: 3427 mW (SoC 50.7 °C) | Stage 0 park: **2893 mW** (SoC 42.4 °C); Stage 2 post-wake perf: 6281 mW (64.2 °C) | `TBD (Wave E live)` |
-| s2idle Max Verified | — | — | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=32`, `err=0`) | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=34`, `err=0`, battery 34.9→32.0 °C) | `TBD (Wave E live)` |
-| GPU Suspend / CX Collapse | — | — | `fail=2` (`err=9` HfiFailed / `err=6` Busy; `gSuspendPaused` WS loop) | **4/4 pass**: `sus=2 res=2 fail=0 cxcol=2 err=0 ms=67 pst=0` | `TBD (Wave E live)` |
-| RPMh `aosd/cxsd/ddr` | — | — | `0/0/0` (`@0x48/0x68/0x88`) | `0/0/0` (`@0x48/0x68/0x88`) | `TBD (Wave E live)` |
-| Touch Idle / Peeks | — | — | 44,495 IRQs / 60 s (741/s) | **`peeks=0`**, 0 idle IRQs across bench window (201→201) | `TBD (Wave E live)` |
-| UFS Seq Write (256M `fsync`) | — | — | — | Stage 0: 1261.36 MB/s; Stage 2 (`coherent-dma=1`): **3247.31 MB/s** | `TBD (Wave E live)` |
-| UFS Seq Read (256M cached) | — | — | — | Stage 0: 3041.35 MB/s; Stage 2 (`coherent-dma=1`): **7599.67 MB/s** | `TBD (Wave E live)` |
-| Wi-Fi MBI / Offload | `irqs=744`, `empty=0`, `storm=0` | — | `irqs=424`, `empty=0`, `storm=0` | `RXCSUM,TXCSUM`, `irqs=1120` (S0) / `3611` (S2), `empty=0`, `storm=0` | `TBD (Wave E live)` |
-| USB-NCM / BT | `TX-timeouts=0` | `piano_usb_fail_reason=ok` | — | NCM SSH 8.27 MB/s (`stalls 0`, NTB err 0); BT `tx_irq_waits=92` | `TBD (Wave E live)` |
-| WindowServer Post-Wake | — | — | Restarted every ~30 s (`gSuspendPaused`) | S1 2×45 s: PID 167 intact; S2: PID 167→772 once (`pst=0`, `fail=0`) | `TBD (Wave E live)` |
+| Page Size (`hw.pagesize`) | 4096 B | 16384 B | 16384 B | 16384 B | 16384 B |
+| `hw.memsize` | 12,067,454,976 B | 12,067,356,672 B | 12,067,356,672 B | 12,067,356,672 B | 12,067,356,672 B |
+| `muyu_kfeat_mask` | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) | `63` (`0x3f`) |
+| Cold Boot Time | 58.2 s | — | — | — | ~45–58 s (USB-NCM auto up) |
+| 3R Unlocked Drag Mean FPS | 119.998 fps (`0/3016`, 0.000%) | Stage 1: 116.995 (`46/3004`); Stage 3: **119.997 fps** (`0/2929`, 0.000%) | Skipped (`IOConsoleLocked=Yes`) | Skipped (`IOConsoleLocked=Yes`) | Skipped (`IOConsoleLocked=Yes`) |
+| Worst Frame / DPU `p50` | 8.982 ms / 15–17 µs | Stage 3: 8.925 ms / 14–15 µs | — | — | — |
+| Display Features | Fixed 120 Hz, `dpu_ubwc=6545/6545` | P3, HDR (PQ/BT.2020), VRR 24–120 Hz, PCC=2, CABC tx=`0x0` | + `INTF` counters fixed (`+2/+2`) | + O81 DTS init verified (3 dispcc gates fail-closed) | + `MuyuDispccProbe` / `MuyuQseedVer=0x3003` readback; `panel_level=1` fail-closed |
+| Idle Load (`mW`, AC=1) | — | Stage 1: 4428 mW; Stage 3: 4027 mW | Stage 3 post-wake: 3427 mW (SoC 50.7 °C) | Stage 0 park: 2893 mW (SoC 42.4 °C) | **ASPM=1 park: 2294 mW** (`-599 mW`, SoC 40.0 °C; range 2294–2725 mW) |
+| s2idle Max Verified | — | — | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=32`, `err=0`) | 2×45 s (`rtc:8`, `rail-pc=28`, `l3-off=34`, `err=0`, battery 34.9→32.0 °C) | **3×45 s (`135003 ms`, `rtc:12`, `rail-pc=42`, `l3-off=44`, `err=0`, battery 33.7→31.5 °C)** |
+| GPU Suspend / CX Collapse | — | — | `fail=2` (`err=9` HfiFailed / `err=6` Busy; `gSuspendPaused` WS loop) | 4/4 pass: `sus=2 res=2 fail=0 cxcol=2 err=0 ms=67 pst=0` | **3/3 pass: `sus=3 res=3 fail=0 cold=3 cxcol=3 err=0 ms=67 hst=0 pst=0`** |
+| RPMh `aosd/cxsd/ddr` | — | — | `0/0/0` (`@0x48/0x68/0x88`) | `0/0/0` (`@0x48/0x68/0x88`) | `0/0/0` (`@0x48/0x68/0x88`, pending `panel=2` MMCX drop + `ac=0`) |
+| Touch Idle / Peeks | — | — | 44,495 IRQs / 60 s (741/s) | `peeks=0`, 0 idle IRQs across bench window (201→201) | **`peeks=0`**, 109 frames / 41 page writes across 3×45 s |
+| UFS Bare-Metal (`F_NOCACHE` 256M rnd) | — | — | — | `coh=0`: W 665.33 / R 765.67 MB/s, RR 3889.3 / RW 2656.9 IOPS | **`coh=1`: W 702.27 (+5.6%) / R 904.90 (+18.2%) MB/s, RR 3994.6 / RW 2725.0 IOPS** |
+| Video (`video-vt-bench`) | — | — | — | — | 1080p & 4K H.264 round-trip 0 drops/errors (`PianoVideo !registered`, SW fallback) |
+| Wi-Fi MBI / Offload | `irqs=744`, `empty=0`, `storm=0` | — | `irqs=424`, `empty=0`, `storm=0` | `RXCSUM,TXCSUM`, `irqs=1120` (S0) / `3611` (S2), `empty=0`, `storm=0` | `RXCSUM,TXCSUM`, `ASPM=1`, `irqs=1155` (daily) / `2682` (safe), `empty=0`, `storm=0` |
+| USB-NCM / BT | `TX-timeouts=0` | `piano_usb_fail_reason=ok` | — | NCM SSH 8.27 MB/s (`stalls 0`, NTB err 0); BT `tx_irq_waits=92` | 521 KB delta @ **13.0 MB/s** |
+| WindowServer Post-Wake | — | — | Restarted every ~30 s (`gSuspendPaused`) | S1 2×45 s: PID 167; S1 20 s & S2: PID 167→783 / 772 (`SIGABRT`) | **3/3 intact: PID `167 → 167 → 167 → 167`, 0 new `.ips`** |
 
 ## 2. Known Limitations & Environment-Gated Items
 
