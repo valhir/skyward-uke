@@ -18,6 +18,8 @@
 #include "MuyuRpmhCmdDb.h"
 #include "Governor.h"
 #include "MuyuFrameDeadline.h"
+#include "../../common/power/MuyuCpuidleGov.h"
+#include "../../common/power/MuyuTimerRegistry.h"
 #include <Sm8750DisplayFollow.h>
 #include <kern/cpu_number.h>
 #include <sys/errno.h>
@@ -96,8 +98,13 @@ static int gCpuGovernor = 0; // 0 = legacy polling governor (default), 1 = sched
 static int gCpuGovernorBootPending = 0; // set when muyu-cpu-governor=1 at boot; activated once EPSS fastSwitchReady
 static int gCpuDeadlineDvfs = 0; // 0 = telemetry only (default OFF), 1 = frame-deadline DVFS floor in gov1
 static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-role floor & uclamp hint
-static int gEdgeThreePset = 0;   // 0 = off (default), 1 = 3-cluster capacity/energy placement + thermal feedback (merges PW2 Q3)
-static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = PW2 Q3 pin utility/background/idle QoS to E-cores (cpu 0..2)
+static int gEdgeThreePset = 0;   // 0 = off (default), 1 = diagnostic-only selectCluster() telemetry (csw cannot migrate threads)
+static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = diagnostic-only BG/Util E-core pin telemetry (csw cannot migrate threads)
+static int gCpuidleGovEnable = 0;    // A4: 0 = legacy/disabled (default), 1 = predictive mode in gCpuidleGov (boot-arg piano-cpuidle-gov)
+static int gTimerRegistryEnable = 0; // A3: 0 = disabled (default), 1 = record periodic timer fires in gTimerRegistry (boot-arg muyu-timer-registry)
+static int gTimerGovLoopSlot = -1;
+static struct muyu_cpuidle_gov gCpuidleGov;
+static struct muyu_timer_registry gTimerRegistry = MUYU_TIMER_REGISTRY_INIT;
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..95 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..95 overrides dom2 (Prime-X4) ceiling
 static int gPowerMode = 0;   // kern.muyu_power_mode: 0=auto, 1=low, 2=high
@@ -109,6 +116,10 @@ static struct sysctl_oid gDeadlineDvfsOid;
 static struct sysctl_oid gEdgeFrameRoleOid;
 static struct sysctl_oid gEdgeThreePsetOid;
 static struct sysctl_oid gBgQosEcorePinOid;
+static struct sysctl_oid gCpuidleGovOid;
+static struct sysctl_oid gCpuidleGovStatsOid;
+static struct sysctl_oid gTimerRegistryOid;
+static struct sysctl_oid gTimersOid;
 static struct sysctl_oid gCapPerfOid;
 static struct sysctl_oid gCapPrimeOid;
 static IOLock *gGovSwitchLock = nullptr;
@@ -821,6 +832,50 @@ static Snapshot gStatus;
 static struct sysctl_oid gOid;
 static IOLock *gStatusLock;
 
+static int cpuidleGovStatsRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    const uint32_t mode = __atomic_load_n(&gCpuidleGov.mode, __ATOMIC_RELAXED);
+    char buf[512];
+    const int len = snprintf(buf, sizeof(buf),
+        "mode=%u wired=sysctl_only "
+        "d0_sel=%llu/%llu/%llu/%llu d0_pred_cap=%llu d0_blk_llcc=%llu d0_blk_rpmh=%llu d0_clamp=%llu "
+        "d1_sel=%llu/%llu/%llu/%llu d1_pred_cap=%llu d1_blk_llcc=%llu d1_blk_rpmh=%llu d1_clamp=%llu "
+        "d2_sel=%llu/%llu/%llu/%llu d2_pred_cap=%llu d2_blk_llcc=%llu d2_blk_rpmh=%llu d2_clamp=%llu",
+        mode,
+        (unsigned long long)gCpuidleGov.domains[0].selected[0], (unsigned long long)gCpuidleGov.domains[0].selected[1],
+        (unsigned long long)gCpuidleGov.domains[0].selected[2], (unsigned long long)gCpuidleGov.domains[0].selected[3],
+        (unsigned long long)gCpuidleGov.domains[0].blocked_by_predicted_short,
+        (unsigned long long)gCpuidleGov.domains[0].blocked_by_llcc,
+        (unsigned long long)gCpuidleGov.domains[0].blocked_by_rpmh,
+        (unsigned long long)gCpuidleGov.domains[0].clamped_zero_delta,
+        (unsigned long long)gCpuidleGov.domains[1].selected[0], (unsigned long long)gCpuidleGov.domains[1].selected[1],
+        (unsigned long long)gCpuidleGov.domains[1].selected[2], (unsigned long long)gCpuidleGov.domains[1].selected[3],
+        (unsigned long long)gCpuidleGov.domains[1].blocked_by_predicted_short,
+        (unsigned long long)gCpuidleGov.domains[1].blocked_by_llcc,
+        (unsigned long long)gCpuidleGov.domains[1].blocked_by_rpmh,
+        (unsigned long long)gCpuidleGov.domains[1].clamped_zero_delta,
+        (unsigned long long)gCpuidleGov.domains[2].selected[0], (unsigned long long)gCpuidleGov.domains[2].selected[1],
+        (unsigned long long)gCpuidleGov.domains[2].selected[2], (unsigned long long)gCpuidleGov.domains[2].selected[3],
+        (unsigned long long)gCpuidleGov.domains[2].blocked_by_predicted_short,
+        (unsigned long long)gCpuidleGov.domains[2].blocked_by_llcc,
+        (unsigned long long)gCpuidleGov.domains[2].blocked_by_rpmh,
+        (unsigned long long)gCpuidleGov.domains[2].clamped_zero_delta);
+    if (len < 0 || size_t(len) >= sizeof(buf)) return EOVERFLOW;
+    return SYSCTL_OUT(req, buf, size_t(len) + 1);
+}
+
+static int timersRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    if (req->newptr) return EPERM;
+    char buf[1024];
+    size_t len = 0;
+    const int32_t rc = muyu_timer_format_all(&gTimerRegistry, buf, sizeof(buf), &len);
+    if (rc < 0 && rc != MUYU_TIMER_ERR_TOO_SMALL)
+        return EIO;
+    return SYSCTL_OUT(req, buf, len + 1);
+}
+
 static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     if (req->newptr) return EPERM;
@@ -1199,7 +1254,9 @@ static void governorThread(void *context, wait_result_t)
             if (busDcvsEnabled && (busDcvsArmed || did6s)) {
                 applyBusSleepRelease();
             }
-            IOLockLock(wakeLock);
+            if (__atomic_load_n(&gTimerRegistryEnable, __ATOMIC_RELAXED) != 0 && gTimerGovLoopSlot >= 0)
+            muyu_timer_record_fire(&gTimerRegistry, gTimerGovLoopSlot);
+        IOLockLock(wakeLock);
             if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
                 __atomic_store_n(&gThreadParked, 1u, __ATOMIC_RELEASE);
                 IOLockWakeup(wakeLock, &gThreadParked, true);
@@ -1562,6 +1619,8 @@ static void governorThread(void *context, wait_result_t)
         const uint64_t end = thread_get_runtime_self();
         if (!dark && runningCpu < 8 && runningCpu == unsigned(cpu_number()) && end >= began)
             selfTicks[runningCpu] += end - began;
+        if (__atomic_load_n(&gTimerRegistryEnable, __ATOMIC_RELAXED) != 0 && gTimerGovLoopSlot >= 0)
+            muyu_timer_record_fire(&gTimerRegistry, gTimerGovLoopSlot);
         IOLockLock(wakeLock);
         if (__atomic_load_n(&gGeneration, __ATOMIC_ACQUIRE) == generation) {
             uint64_t absolute = 0;
@@ -1593,6 +1652,14 @@ bool MuyuThermal::start(IOService *provider)
     __atomic_store_n(&gCpuDeadlineDvfs, MuyuConfig::get("muyu-cpu-deadline-dvfs", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gEdgeThreePset, MuyuConfig::get("muyu-edge-three-pset", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gCpuGovernorBootPending, MuyuConfig::get("muyu-cpu-governor", uint32_t(0)) != 0u ? 1 : 0, __ATOMIC_RELEASE);
+    muyu_cpuidle_gov_init(&gCpuidleGov);
+    const int cpuidleGovBoot = MuyuConfig::get("piano-cpuidle-gov", uint32_t(0)) != 0u ? 1 : 0;
+    __atomic_store_n(&gCpuidleGovEnable, cpuidleGovBoot, __ATOMIC_RELEASE);
+    muyu_cpuidle_gov_set_mode(&gCpuidleGov, uint32_t(cpuidleGovBoot));
+    const int timerRegBoot = MuyuConfig::get("muyu-timer-registry", uint32_t(0)) != 0u ? 1 : 0;
+    __atomic_store_n(&gTimerRegistryEnable, timerRegBoot, __ATOMIC_RELEASE);
+    gTimerGovLoopSlot = muyu_timer_register(&gTimerRegistry, "thermal.gov_loop", "MuyuThermal",
+                                            250000u, 25000u, false, true);
     if (__atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)) {
@@ -1706,7 +1773,7 @@ bool MuyuThermal::start(IOService *provider)
     gEdgeThreePsetOid.oid_arg2 = 0;
     gEdgeThreePsetOid.oid_handler = boolCtl;
     gEdgeThreePsetOid.oid_fmt = "I";
-    gEdgeThreePsetOid.oid_descr = "V1 3-cluster E/P/X4 placement with thermal pressure + PW2 Q3 E-core BG pin (0=off, 1=on)";
+    gEdgeThreePsetOid.oid_descr = "DIAGNOSTIC-ONLY: records selectCluster() telemetry in csw (void return cannot migrate threads; loadPermille unset) (0=off, 1=on)";
     gEdgeThreePsetOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gEdgeThreePsetOid);
 
@@ -1718,9 +1785,65 @@ bool MuyuThermal::start(IOService *provider)
     gBgQosEcorePinOid.oid_arg2 = 0;
     gBgQosEcorePinOid.oid_handler = boolCtl;
     gBgQosEcorePinOid.oid_fmt = "I";
-    gBgQosEcorePinOid.oid_descr = "PW2 Q3 pin utility/background/idle QoS threads to E-cores cpu 0..2 (0=off, 1=on)";
+    gBgQosEcorePinOid.oid_descr = "DIAGNOSTIC-ONLY: records BG/Util E-core pin telemetry in csw (void return cannot migrate threads) (0=off, 1=on)";
     gBgQosEcorePinOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gBgQosEcorePinOid);
+
+    auto cpuidleGovCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        muyu_cpuidle_gov_set_mode(&gCpuidleGov, uint32_t(value));
+        return 0;
+    };
+    gCpuidleGovOid.oid_parent = &sysctl__machdep_children;
+    gCpuidleGovOid.oid_number = OID_AUTO;
+    gCpuidleGovOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gCpuidleGovOid.oid_name = "muyu_cpuidle_gov";
+    gCpuidleGovOid.oid_arg1 = &gCpuidleGovEnable;
+    gCpuidleGovOid.oid_arg2 = 0;
+    gCpuidleGovOid.oid_handler = cpuidleGovCtl;
+    gCpuidleGovOid.oid_fmt = "I";
+    gCpuidleGovOid.oid_descr = "A4 predictive cpuidle governor helper mode (0=legacy/disabled, 1=predictive; sysctl-only until piano_pm hook)";
+    gCpuidleGovOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCpuidleGovOid);
+
+    gCpuidleGovStatsOid.oid_parent = &sysctl__machdep_children;
+    gCpuidleGovStatsOid.oid_number = OID_AUTO;
+    gCpuidleGovStatsOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gCpuidleGovStatsOid.oid_name = "muyu_cpuidle_gov_stats";
+    gCpuidleGovStatsOid.oid_handler = cpuidleGovStatsRead;
+    gCpuidleGovStatsOid.oid_fmt = "A";
+    gCpuidleGovStatsOid.oid_descr = "A4 cpuidle governor per-domain diagnostic counters";
+    gCpuidleGovStatsOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gCpuidleGovStatsOid);
+
+    gTimerRegistryOid.oid_parent = &sysctl__machdep_children;
+    gTimerRegistryOid.oid_number = OID_AUTO;
+    gTimerRegistryOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gTimerRegistryOid.oid_name = "muyu_timer_registry";
+    gTimerRegistryOid.oid_arg1 = &gTimerRegistryEnable;
+    gTimerRegistryOid.oid_arg2 = 0;
+    gTimerRegistryOid.oid_handler = boolCtl;
+    gTimerRegistryOid.oid_fmt = "I";
+    gTimerRegistryOid.oid_descr = "A3 periodic timer registry fire recording (0=disabled, 1=enabled)";
+    gTimerRegistryOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTimerRegistryOid);
+
+    gTimersOid.oid_parent = &sysctl__machdep_children;
+    gTimersOid.oid_number = OID_AUTO;
+    gTimersOid.oid_kind = CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    gTimersOid.oid_name = "muyu_timers";
+    gTimersOid.oid_handler = timersRead;
+    gTimersOid.oid_fmt = "A";
+    gTimersOid.oid_descr = "A3 unified periodic timer registry snapshot (muyu-powertop)";
+    gTimersOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gTimersOid);
 
     auto capCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
         auto *slot = static_cast<int *>(arg1);
