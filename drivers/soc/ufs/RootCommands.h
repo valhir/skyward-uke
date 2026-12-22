@@ -63,6 +63,7 @@ static UfsSlot ufsSlot (unsigned index) { return gSlotGeom[index]; }
 struct HardwareTransferPort {
   const UfsSlot &slot;
   uint64_t deadline;
+  uint64_t started;
   uint32_t doorbell () { return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
@@ -77,7 +78,7 @@ struct HardwareTransferPort {
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
-  void delay () { IODelay (2); }
+  void delay () { hostWaitPolled (slot.index, started); }
 };
 
 static void putBe32 (uint8_t *at, uint32_t value)
@@ -341,7 +342,7 @@ static IOReturn hostCompleteTransfer (const UfsSlot &slot, uint32_t direction, u
 static IOReturn hostAwait (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint64_t deadline, uint32_t *ocs,
                            const void *buffer = nullptr, bool dataSynced = false, bool *live = nullptr)
 {
-  HardwareTransferPort port = { slot, deadline };
+  HardwareTransferPort port = { slot, deadline, mach_absolute_time () };
   UfsTransferPoll state;
   const uint64_t deviceStart = hostPerfNow ();
   UfsTransferEnd end = pollUfsTransfer (port, state, hostFatalStatusMask ());
