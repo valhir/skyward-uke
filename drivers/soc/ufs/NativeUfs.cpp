@@ -38,6 +38,12 @@ extern const uint8_t verified_root_key[];
 #include "../../common/block-io/DiskIdentity.h"
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#if __has_include(<kern/ast.h>)
+extern "C" {
+#include <kern/ast.h>
+}
+#define NATIVE_UFS_HAVE_AST 1
+#endif
 #include <machine/machine_routines.h>
 #include <IOKit/IOLib.h>
 #include <MuyuConfig.h>
@@ -57,6 +63,7 @@ extern const uint8_t verified_root_key[];
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
 #include "TransferPoll.h"
+#include "CompletionWait.h"
 #include "UfsAsyncQueue.h"
 #include "UfsCpuQos.h"
 #include "UfsLinkPolicy.h"
@@ -492,7 +499,13 @@ static void hostManualHibern8Notify (bool on);
 struct UfsSlot;
 struct UfsPrd;
 static uint64_t gDmaLimit = 0;
+static uint32_t gWaitMode = kUfsWaitSpin;       // MuyuConfig native-ufs-wait (0=paced, 1=WFE spin, 2=sleep)
+static uint32_t gSpinUs = kUfsDefaultSpinUs;    // MuyuConfig native-ufs-spin-us (clamped to kUfsMaxSpinUs)
+static uint64_t gSpinTicks = 0;
+static uint32_t gSpinTicksUs = ~0U;
+static volatile uint64_t gWaitSpinPauses = 0, gWaitPacedPauses = 0, gWaitYields = 0;
 static bool hostInterruptMode (void);
+static void hostWaitPolled (unsigned slot, uint64_t started);
 static bool hostAsyncSubmit (const UfsSlot &slot, uint64_t deadline, UfsAsyncCallback cb, void *ctx);
 static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline);
 static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *items, unsigned count);
@@ -755,10 +768,82 @@ static bool hostAsyncSubmitBatch (const UfsAsyncBatchItem *items, unsigned count
   }
   return gAsyncEngine.submitBatch (items, count);
 }
+static uint64_t hostSpinBudgetTicks (void)
+{
+  const uint32_t spinUs = ufsClampSpinUs (__atomic_load_n (&gSpinUs, __ATOMIC_RELAXED));
+  if (spinUs != __atomic_load_n (&gSpinTicksUs, __ATOMIC_RELAXED)) {
+    uint64_t ticks = 0;
+    clock_interval_to_absolutetime_interval (spinUs, kMicrosecondScale, &ticks);
+    __atomic_store_n (&gSpinTicks, ticks, __ATOMIC_RELAXED);
+    __atomic_store_n (&gSpinTicksUs, spinUs, __ATOMIC_RELEASE);
+  }
+  return __atomic_load_n (&gSpinTicks, __ATOMIC_ACQUIRE);
+}
+static inline bool hostPreemptPending (bool canBlock)
+{
+#if defined(NATIVE_UFS_HAVE_AST) && NATIVE_UFS_HAVE_AST
+  return canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
+#else
+  (void) canBlock;
+  return false;
+#endif
+}
+static inline uint32_t hostBusySlotCount (void)
+{
+  return static_cast<uint32_t> (__builtin_popcount (hostOutstandingMask ()));
+}
+static void hostWaitPolled (unsigned slot, uint64_t started)
+{
+  (void) slot;
+  const uint64_t now = mach_absolute_time ();
+  const uint64_t elapsed = now >= started ? (now - started) : 0ULL;
+  const bool interruptMode = hostInterruptMode ();
+  const bool canBlock = interruptMode && preemption_enabled ();
+  const bool preemptPending = hostPreemptPending (canBlock);
+  const uint64_t effSpin = ufsAdaptiveSpinTicks (hostSpinBudgetTicks (), hostBusySlotCount ());
+  const UfsWaitStep step = ufsWaitStep (gWaitMode, interruptMode, canBlock, preemptPending, elapsed, effSpin);
+  if (step == UfsWaitStep::Spin) {
+#if defined(__aarch64__)
+    __builtin_arm_wfe ();
+#else
+    IODelay (1);
+#endif
+    __atomic_fetch_add (&gWaitSpinPauses, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  IODelay (2);
+  __atomic_fetch_add (&gWaitPacedPauses, 1, __ATOMIC_RELAXED);
+}
 static void hostAsyncWaitDirect (unsigned slotIndex, int *status, uint32_t *ocs, bool *live)
 {
   UfsDirectWait &w = gDirectWait[slotIndex];
+  const uint64_t started = mach_absolute_time ();
   while (!__atomic_load_n (&w.done, __ATOMIC_ACQUIRE)) {
+    const uint64_t now = mach_absolute_time ();
+    const uint64_t elapsed = now >= started ? (now - started) : 0ULL;
+    const uint64_t baseSpin = hostSpinBudgetTicks ();
+    const uint64_t effSpin = ufsAdaptiveSpinTicks (baseSpin, hostBusySlotCount ());
+    const bool interruptMode = hostInterruptMode ();
+    const bool canBlock = preemption_enabled ();
+    const bool preemptPending = hostPreemptPending (canBlock);
+    const UfsWaitStep step = ufsWaitStep (gWaitMode, interruptMode, canBlock, preemptPending, elapsed, effSpin);
+    if (step == UfsWaitStep::Spin) {
+#if defined(__aarch64__)
+      __builtin_arm_wfe ();
+#else
+      IODelay (1);
+#endif
+      __atomic_fetch_add (&gWaitSpinPauses, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    if (step == UfsWaitStep::Pause) {
+      IODelay (2);
+      __atomic_fetch_add (&gWaitPacedPauses, 1, __ATOMIC_RELAXED);
+      continue;
+    }
+    if (preemptPending && gWaitMode == kUfsWaitSpin && elapsed < effSpin) {
+      __atomic_fetch_add (&gWaitYields, 1, __ATOMIC_RELAXED);
+    }
     assert_wait (reinterpret_cast<event_t> (&w), THREAD_UNINT);
     if (__atomic_load_n (&w.done, __ATOMIC_ACQUIRE)) {
       clear_wait (current_thread (), THREAD_AWAKENED);
@@ -3830,10 +3915,13 @@ bool NativeUfs::start (IOService *provider)
   gEspArg = MuyuConfig::get ("native-ufs-esp", uint32_t(1), ufsOpts) == 1 ? 1 : 0;
   gGear5Arg = MuyuConfig::get ("native-ufs-gear5", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
   gWbArg = MuyuConfig::get ("native-ufs-wb", uint32_t(0), ufsOpts) == 1 ? 1 : 0;
+  gWaitMode = ufsWaitModeNorm (MuyuConfig::get ("native-ufs-wait", kUfsWaitSpin, ufsOpts));
+  gSpinUs = ufsClampSpinUs (MuyuConfig::get ("native-ufs-spin-us", kUfsDefaultSpinUs, ufsOpts));
   if (!gPowerArg) gPowerJoin = -1;
-  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u esp=%u gear5=%u wb=%u\n",
+  IOLog ("NativeUfs: start on %s root=%u root-part=%s recover=%u ah8=%u coherent-dma=%u gdsc-sleep=%u esp=%u gear5=%u wb=%u wait=%u spin-us=%u\n",
          provider ? provider->getName () : "?", rootMode, kRootName,
-         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gEspArg, gGear5Arg, gWbArg);
+         gRecoverEnabled ? 1U : 0U, gAh8Enabled ? 1U : 0U, gCoherentDma ? 1U : 0U, gGdscSleepArg, gEspArg, gGear5Arg, gWbArg,
+         gWaitMode, gSpinUs);
   // Default: active for root mount (native-ufs-root=0 reverts to observation-only). Hardware work runs once,
   // from the root-device personality; the ufshc nub match stays observation-only.
   if (!rootMode || !OSDynamicCast (IOPlatformExpertDevice, provider)) {

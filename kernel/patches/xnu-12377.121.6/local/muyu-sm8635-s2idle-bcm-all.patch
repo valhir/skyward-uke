@@ -37,18 +37,28 @@ Changes:
 - Observability (piano_pm.c): expose bcm_all=0/1 and withdrawn count in
   machdep.piano_sleep.
 
+- Conditional mmcx.lvl sleep-vote release (winZ32): add default-0
+  piano-sleep-mmcx-release=0/1 and exported atomic hooks
+  piano_s2idle_set_display_quiesced(bool) / piano_s2idle_set_video_quiesced(bool).
+  Keep mmcx.lvl preserved at init and whenever gate==0 or either display
+  (PianoDpu panel=2 cold-off / MDSS_GDSC off) or video (PianoVideo idle/off)
+  is not quiesced. Only when all three hold does piano_rpmh_flush_irqs_off()
+  call piano_rpmh_set_mmcx_sleep_release(true), setting arc_withdraw=true and
+  sleep_val=0 while leaving wake_val intact. Exposes mmcx_rel=G(d=D,v=V) in
+  machdep.piano_sleep.
+
 License: APSL-2.0
 ---
- osfmk/arm64/piano_pm.c            |  40 +++-
- osfmk/arm64/piano_rpmh.h          | 412 ++++++++++++++++++++++++++++++++++++--
- osfmk/arm64/piano_s2idle_policy.h |   9 +-
- 3 files changed, 443 insertions(+), 18 deletions(-)
+ osfmk/arm64/piano_pm.c            |  72 +
+ osfmk/arm64/piano_rpmh.h          | 454 +
+ osfmk/arm64/piano_s2idle_policy.h |  16 +
+ 3 files changed, 523 insertions(+), 19 deletions(-)
 ---
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index 4c8ef35..0a1a772 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -368,6 +368,11 @@ piano_tcs_wr32_sync(uint32_t off, uint32_t val)
+@@ -368,6 +368,14 @@ piano_tcs_wr32_sync(uint32_t off, uint32_t val)
  static uint32_t piano_sleep_pdc;                  /* piano-sleep-pdc=0/1: opt-in PDC mapping & arming (default 0) */
  static uint32_t piano_sleep_disp_rsc;             /* piano-sleep-disp-rsc=0/1: opt-in DISP_RSC/DISPCC MMIO dump (default 0) */
  static uint32_t piano_sleep_rpmh_flush;           /* piano-sleep-rpmh-flush=0/1: opt-in RPMh SLEEP/WAKE TCS flush (default 0) */
@@ -57,10 +67,13 @@ index 4c8ef35..0a1a772 100644
 +
 +static uint32_t piano_rpmh_io_rd32(void *ctx, uint32_t off);
 +static void piano_rpmh_emit_printf(void *ctx, const char *line);
++static uint32_t piano_sleep_mmcx_release;         /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video quiesced (default 0) */
++static uint32_t piano_mmcx_disp_quiesced;         /* atomic: 1 when PianoDpu panel=2 cold-off / MDSS_GDSC off confirmed */
++static uint32_t piano_mmcx_video_quiesced;        /* atomic: 1 when PianoVideo idle/powered off confirmed */
  
  static void
  piano_s2idle_gates_parse(void)
-@@ -384,6 +389,10 @@ piano_s2idle_gates_parse(void)
+@@ -384,6 +392,14 @@ piano_s2idle_gates_parse(void)
  	if (PE_parse_boot_argn("piano-sleep-rpmh-flush", &v, sizeof(v))) {
  		piano_sleep_rpmh_flush = piano_s2idle_gate_norm(v);
  	}
@@ -70,8 +83,12 @@ index 4c8ef35..0a1a772 100644
 +	}
  }
  
++	v = 0u;
++	if (PE_parse_boot_argn("piano-sleep-mmcx-release", &v, sizeof(v))) {
++		piano_sleep_mmcx_release = piano_s2idle_gate_norm(v);
++	}
  static void
-@@ -415,13 +424,28 @@ piano_rpmh_ensure_init(void)
+@@ -415,13 +431,28 @@ piano_rpmh_ensure_init(void)
  		piano_dispcc_gate = (volatile uint8_t *)ml_io_map(PIANO_DISPCC_GATE_PA, PIANO_DISPCC_GATE_SIZE);
  		piano_disp_rsc = (volatile uint8_t *)ml_io_map(PIANO_DISP_RSC_PA, PIANO_DISP_RSC_SIZE);
  	}
@@ -101,7 +118,7 @@ index 4c8ef35..0a1a772 100644
  		for (uint32_t t = 0; t < PIANO_RPMH_TOTAL_TCS; t++) {
  			uint32_t en = piano_rsc_rd32(piano_tcs_off(t, PIANO_RSC_TCS_CMD_ENABLE));
  			if (en == 0u) {
-@@ -439,6 +463,12 @@ piano_rpmh_ensure_init(void)
+@@ -439,6 +470,12 @@ piano_rpmh_ensure_init(void)
  				}
  				uint32_t a = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_ADDR));
  				uint32_t d = piano_rsc_rd32(piano_tcs_cmd_off(t, c, PIANO_RSC_TCS_CMD_DATA));
@@ -114,10 +131,15 @@ index 4c8ef35..0a1a772 100644
  				piano_rpmh_seed_tcs_slot(&piano_rpmh_cache, state, a, d);
  			}
  		}
-@@ -450,6 +480,11 @@ piano_rpmh_ensure_init(void)
+@@ -450,6 +487,15 @@ piano_rpmh_ensure_init(void)
  	 */
  	piano_rpmh_preserve_mmcx_sleep(&piano_rpmh_cache);
- 	printf("piano-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
+-	printf("piano-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
++	if (piano_sleep_mmcx_release == 1u) {
++		printf("piano-rpmh: mmcx.lvl sleep release armed (requires display cold-off AND video idle)\n");
++	} else {
++		printf("piano-rpmh: mmcx.lvl preserved across sleep (display pipeline state)\n");
++	}
 +	piano_rpmh_cache.bcm_all_withdrawn = piano_rpmh_count_bcm_withdrawn(&piano_rpmh_cache);
 +	piano_rpmh_cache.bcm_all_boot_words = piano_rpmh_count_bcm_boot_words(&piano_rpmh_cache);
 +	if (bcm_all) {
@@ -126,15 +148,41 @@ index 4c8ef35..0a1a772 100644
  	os_atomic_store(&piano_rpmh_init_state, 2u, release);
  }
  
-@@ -3722,9 +3757,10 @@ piano_sleep_system_up(void (*request_sleep)(void))
+@@ -633,6 +679,23 @@ piano_rpmh_write_ctrl_tcs(uint32_t tcs_id, const struct piano_rpmh_tcs_batch *b)
++void
++piano_s2idle_set_display_quiesced(bool quiesced)
++{
++	__atomic_store_n(&piano_mmcx_disp_quiesced, quiesced ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
++void
++piano_s2idle_set_video_quiesced(bool quiesced)
++{
++	__atomic_store_n(&piano_mmcx_video_quiesced, quiesced ? 1u : 0u, __ATOMIC_RELEASE);
++}
++
+ static void
+ piano_rpmh_flush_irqs_off(void)
+ {
++	const bool mmcx_rel = piano_s2idle_mmcx_release_allowed(
++	    piano_sleep_mmcx_release,
++	    __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE) != 0u,
++	    __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE) != 0u);
++	(void)piano_rpmh_set_mmcx_sleep_release(&piano_rpmh_cache, mmcx_rel);
+ 	if (!piano_s2idle_rpmh_flush_allowed(piano_sleep_rpmh_flush, piano_rsc_drv2 != NULL, piano_rpmh_cache.dirty)) {
+ 		return;
+ 	}
+@@ -3722,9 +3785,12 @@ piano_sleep_system_up(void (*request_sleep)(void))
  size_t
  piano_sleep_format(char *buf, size_t len)
  {
 -	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, pdc=%u, disp_rsc=%u, rpmh_flush=%u, poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
-+	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, pdc=%u, disp_rsc=%u, rpmh_flush=%u, bcm_all=%u (withdrawn=%u), poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
++	size_t n = (size_t)snprintf(buf, len, "%s; state %u, pd=%u, pdc=%u, disp_rsc=%u, rpmh_flush=%u, bcm_all=%u (withdrawn=%u), mmcx_rel=%u(d=%u,v=%u), poll %u ms, wake mask %#x, max %u s; suspends %u (aborted %u), "
  	    "last %llu ms by %s, total %llu ms; wakes:", piano_sleep_on ? "on" : "off", piano_sleep_state, piano_sleep_pd,
  	    piano_sleep_pdc, piano_sleep_disp_rsc, piano_sleep_rpmh_flush,
 +	    piano_sleep_bcm_all, piano_rpmh_count_bcm_withdrawn(&piano_rpmh_cache),
++	    piano_sleep_mmcx_release, __atomic_load_n(&piano_mmcx_disp_quiesced, __ATOMIC_ACQUIRE),
++	    __atomic_load_n(&piano_mmcx_video_quiesced, __ATOMIC_ACQUIRE),
  	    piano_sleep_poll_ms, piano_sleep_wake, piano_sleep_max_s, piano_sleep_count, piano_sleep_aborts, piano_sleep_last_ms,
  	    piano_s2idle_reason_name(piano_sleep_last_reason), piano_sleep_total_ms);
  	for (int r = 2; r < (int)(sizeof(piano_wake_names) / sizeof(piano_wake_names[0])) && n < len; r++) {
@@ -142,7 +190,16 @@ diff --git a/osfmk/arm64/piano_rpmh.h b/osfmk/arm64/piano_rpmh.h
 index 4bc35c3..1ef558d 100644
 --- a/osfmk/arm64/piano_rpmh.h
 +++ b/osfmk/arm64/piano_rpmh.h
-@@ -179,6 +179,8 @@ struct piano_rpmh_cache_entry {
+@@ -62,6 +62,8 @@ extern uint32_t sm8750_rpmh_drv2_owner;
+ kern_return_t piano_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
+ kern_return_t piano_rpmh_write_batch(uint32_t state, const struct piano_rpmh_cmd *cmds, uint32_t count);
+ void piano_rpmh_adsp_handover(void);
++void piano_s2idle_set_display_quiesced(bool quiesced);
++void piano_s2idle_set_video_quiesced(bool quiesced);
+ #endif
+ 
+ /* sm8635 (cliffs / muyu) apps_rsc@17a00000 reg "drv-2", aop_cmd_db_mem@81c60000 */
+@@ -179,6 +181,8 @@ struct piano_rpmh_cache_entry {
  	bool     keepalive;
  	bool     is_adsp_proxy;
  	bool     arc_withdraw; /* true for SM8750 SLV_ARC entries */
@@ -151,7 +208,7 @@ index 4bc35c3..1ef558d 100644
  };
  
  struct piano_rpmh_name {
-@@ -187,16 +189,41 @@ struct piano_rpmh_name {
+@@ -187,16 +191,43 @@ struct piano_rpmh_name {
  	char     name[9];
  };
  
@@ -190,10 +247,12 @@ index 4bc35c3..1ef558d 100644
  	bool                          adsp_handover_done;
 +	bool                          bcm_all_enabled;
 +	bool                          xo_wake_applied;
++	bool                          mmcx_sleep_released;
++	uint32_t                      mmcx_saved_wake;
  };
  
  struct piano_rpmh_tcs_batch {
-@@ -247,28 +274,97 @@ piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
+@@ -247,28 +278,97 @@ piano_rpmh_is_keepalive_bcm_name(const uint8_t id[8])
  	return false;
  }
  
@@ -302,7 +361,7 @@ index 4bc35c3..1ef558d 100644
  	return false;
  }
  
-@@ -763,6 +859,8 @@ piano_rpmh_cache_get_or_add(struct piano_rpmh_cache *c, uint32_t addr, uint8_t s
+@@ -763,6 +863,8 @@ piano_rpmh_cache_get_or_add(struct piano_rpmh_cache *c, uint32_t addr, uint8_t s
  	}
  	e->is_adsp_proxy = false;
  	e->arc_withdraw = false;
@@ -311,7 +370,7 @@ index 4bc35c3..1ef558d 100644
  	return e;
  }
  
-@@ -805,9 +903,16 @@ piano_cmddb_rd32(const void *blob, size_t off)
+@@ -805,9 +907,16 @@ piano_cmddb_rd32(const void *blob, size_t off)
   * Read only via 32-bit aligned volatile loads so Device/WC MMIO never sees unaligned or 16-byte accesses.
   */
  static inline bool
@@ -330,7 +389,7 @@ index 4bc35c3..1ef558d 100644
  	    blob_bytes < sizeof(struct piano_cmddb_header)) {
  		return false;
  	}
-@@ -861,6 +966,10 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+@@ -861,6 +970,10 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
  					}
  				}
  				const bool keep = piano_rpmh_is_keepalive_bcm_name(ent_id);
@@ -341,7 +400,7 @@ index 4bc35c3..1ef558d 100644
  				if (c->bcm_count < PIANO_RPMH_MAX_BCMS && piano_rpmh_find_bcm_meta(c, ent_addr) == NULL) {
  					struct piano_rpmh_bcm_meta *m = &c->bcms[c->bcm_count++];
  					m->addr = ent_addr;
-@@ -875,11 +984,24 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+@@ -875,11 +988,24 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
  						e->sleep_val = PIANO_BCM_TCS_CMD(0u, 0u, 0u, 0u);
  						c->dirty = true;
  					}
@@ -366,7 +425,7 @@ index 4bc35c3..1ef558d 100644
  				bool adsp_proxy = false;
  				if (piano_rpmh_is_sm8750_arc_name(ent_id, &adsp_proxy)) {
  					struct piano_rpmh_cache_entry *e =
-@@ -888,6 +1010,12 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+@@ -888,6 +1014,12 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
  						e->is_adsp_proxy = adsp_proxy;
  						e->arc_withdraw = true;
  						e->sleep_val = 0u;
@@ -379,7 +438,7 @@ index 4bc35c3..1ef558d 100644
  						c->dirty = true;
  					}
  				}
-@@ -897,6 +1025,91 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
+@@ -897,6 +1029,91 @@ piano_rpmh_seed_from_cmddb(struct piano_rpmh_cache *c, const void *blob, size_t
  	return true;
  }
  
@@ -471,7 +530,7 @@ index 4bc35c3..1ef558d 100644
  /* Record an existing TCS slot vote discovered at UEFI boot handoff. */
  static inline void
  piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t addr, uint32_t data)
-@@ -911,6 +1124,14 @@ piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t ad
+@@ -911,6 +1128,14 @@ piano_rpmh_seed_tcs_slot(struct piano_rpmh_cache *c, uint32_t state, uint32_t ad
  	if (e->keepalive) {
  		return; /* Keepalives stay WAKE=1, SLEEP=0 per sm8750.c / bcm-voter.c */
  	}
@@ -486,7 +545,7 @@ index 4bc35c3..1ef558d 100644
  	if (e->slv_id == PIANO_CMD_DB_SLV_BCM && !e->keepalive && state != PIANO_RPMH_STATE_SLEEP) {
  		e->wake_val = data & ~PIANO_BCM_COMMIT_BIT;
  		if (e->sleep_val == UINT32_MAX) {
-@@ -955,7 +1176,7 @@ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t add
+@@ -955,7 +1180,7 @@ piano_rpmh_cache_update(struct piano_rpmh_cache *c, uint32_t state, uint32_t add
  		}
  	}
  	if (e->sleep_val != old_s || e->wake_val != old_w) {
@@ -495,7 +554,7 @@ index 4bc35c3..1ef558d 100644
  			c->dirty = true;
  		}
  	}
-@@ -988,7 +1209,7 @@ piano_rpmh_entry_emit_sleep(const struct piano_rpmh_cache *c, const struct piano
+@@ -988,7 +1213,7 @@ piano_rpmh_entry_emit_sleep(const struct piano_rpmh_cache *c, const struct piano
  		*emit_wake = true;
  		return true;
  	}
@@ -504,7 +563,7 @@ index 4bc35c3..1ef558d 100644
  		*emit_wake = false;
  		return true;
  	}
-@@ -1523,6 +1744,167 @@ piano_disp_rsc_format_snap(const struct piano_rpmh_cache *c, const struct piano_
+@@ -1523,6 +1748,205 @@ piano_disp_rsc_format_snap(const struct piano_rpmh_cache *c, const struct piano_
  	piano_rpmh_emit_tcs_group(c, n, "disp-rsc-slots", snap->slots, snap->slot_count, emit, ctx);
  }
  
@@ -669,6 +728,44 @@ index 4bc35c3..1ef558d 100644
 +	}
 +}
 +
++/*
++ * Conditionally toggle mmcx.lvl sleep vote while preserving wake_val intact.
++ * Called only with piano_s2idle_mmcx_release_allowed(gate, disp_quiesced, video_quiesced):
++ * - release=true: set arc_withdraw=true, sleep_val=0u (keeps wake_val untouched).
++ * - release=false: restore preserve semantics (arc_withdraw=false, sleep_val=UINT32_MAX).
++ * Marks cache dirty only on an actual state transition.
++ */
++static inline bool
++piano_rpmh_set_mmcx_sleep_release(struct piano_rpmh_cache *c, bool release)
++{
++	if (c == NULL || c->mmcx_addr == 0u) {
++		return false;
++	}
++	struct piano_rpmh_cache_entry *e = piano_rpmh_cache_get_or_add(c, c->mmcx_addr, PIANO_CMD_DB_SLV_ARC);
++	if (e == NULL) {
++		return false;
++	}
++	const bool old_withdraw = e->arc_withdraw;
++	const uint32_t old_sleep = e->sleep_val;
++	if (release) {
++		if (e->wake_val != UINT32_MAX) {
++			c->mmcx_saved_wake = e->wake_val;
++		}
++		e->arc_withdraw = true;
++		e->sleep_val = 0u;
++		c->mmcx_sleep_released = true;
++	} else {
++		e->arc_withdraw = false;
++		e->sleep_val = UINT32_MAX;
++		c->mmcx_sleep_released = false;
++	}
++	if (e->arc_withdraw != old_withdraw || e->sleep_val != old_sleep) {
++		c->dirty = true;
++		return true;
++	}
++	return false;
++}
++
  static inline void
  piano_rpmh_preserve_mmcx_sleep(struct piano_rpmh_cache *c)
  {
@@ -676,22 +773,29 @@ diff --git a/osfmk/arm64/piano_s2idle_policy.h b/osfmk/arm64/piano_s2idle_policy
 index b5fa477..e997a77 100644
 --- a/osfmk/arm64/piano_s2idle_policy.h
 +++ b/osfmk/arm64/piano_s2idle_policy.h
-@@ -407,9 +407,10 @@ struct piano_s2idle_gates {
+@@ -407,9 +407,11 @@ struct piano_s2idle_gates {
  	uint32_t pdc;        /* piano-sleep-pdc=0/1: PDC mapping & s2idle arming (default 0) */
  	uint32_t disp_rsc;   /* piano-sleep-disp-rsc=0/1: DISP_RSC/DISPCC dump MMIO reads (default 0) */
  	uint32_t rpmh_flush; /* piano-sleep-rpmh-flush=0/1: RPMh SLEEP/WAKE TCS flush writes (default 0) */
-+	uint32_t bcm_all;    /* piano-sleep-bcm-all=0/1: boot-chain ACTIVE TCS + unused HLOS BCM withdrawal & xo.lvl wake vote (default 0) */
++	uint32_t bcm_all;      /* piano-sleep-bcm-all=0/1: boot-chain ACTIVE TCS + unused HLOS BCM withdrawal & xo.lvl wake vote (default 0) */
++	uint32_t mmcx_release; /* piano-sleep-mmcx-release=0/1: opt-in mmcx.lvl sleep=0 when display & video both quiesced (default 0) */
  };
  
 -#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u }
-+#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u }
++#define PIANO_S2IDLE_GATES_DEFAULT { 0u, 0u, 0u, 0u, 0u }
  
  static inline uint32_t
  piano_s2idle_gate_norm(uint32_t val)
-@@ -435,4 +436,10 @@ piano_s2idle_rpmh_flush_allowed(uint32_t rpmh_flush_gate, bool drv2_mapped, bool
+@@ -435,4 +437,16 @@ piano_s2idle_rpmh_flush_allowed(uint32_t rpmh_flush_gate, bool drv2_mapped, bool
  	return rpmh_flush_gate == 1u && drv2_mapped && dirty;
  }
  
++static inline bool
++piano_s2idle_mmcx_release_allowed(uint32_t mmcx_release_gate, bool disp_quiesced, bool video_quiesced)
++{
++	return mmcx_release_gate == 1u && disp_quiesced && video_quiesced;
++}
++
 +static inline bool
 +piano_s2idle_bcm_all_allowed(uint32_t bcm_all_gate)
 +{

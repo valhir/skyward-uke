@@ -102,6 +102,8 @@ static bool IOLockTryLock (IOLock *) { return true; }
 static void IOLockSleep (IOLock *, void *, int) {}
 static void IOLockWakeup (IOLock *, void *, bool) {}
 static bool hostInterruptMode () { return false; }
+static unsigned gWaitPolledCalls = 0;
+static void hostWaitPolled (unsigned, uint64_t) { ++gWaitPolledCalls; gNow += 2; }
 static bool hostRecoverEnabled () { return false; }
 static bool hostRecoverOwner () { return false; }
 static bool hostRecoverFault (const char *) { return false; }

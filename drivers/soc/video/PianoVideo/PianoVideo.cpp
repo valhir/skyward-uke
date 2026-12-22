@@ -64,6 +64,7 @@ extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // PianoA830's too (board/PianoA830.cpp).
 extern volatile uint32_t sm8750_mm_votes_owner;
 extern volatile uint32_t sm8750_mm_votes[32];
+extern "C" void piano_s2idle_set_video_quiesced(bool quiesced);
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t piano_video_stage = 0;
 }
@@ -1386,7 +1387,18 @@ bool recoverQuarantineLocked()
     unmapAll();
     note("V6 quarantine recovered (previous reason %d): PAS shutdown + SMMU detach + power-off confirmed", prevReason);
   }
+  publishVideoQuiesced(videoQuiescedLocked());
   return cleared;
+}
+
+void publishVideoQuiesced(bool quiesced)
+{
+  piano_s2idle_set_video_quiesced(quiesced);
+}
+
+bool videoQuiescedLocked()
+{
+  return !gNativeEncOwner && !gCoreQuarantineReason && (!gSharedCoreBooted || gVideoSuspendedPower);
 }
 
 void teardownSharedCoreLocked()
@@ -1403,6 +1415,7 @@ void teardownSharedCoreLocked()
   } else {
     unmapAll();
   }
+  publishVideoQuiesced(videoQuiescedLocked());
 }
 
 void armIdleOffLocked(uint64_t now)
@@ -1493,7 +1506,10 @@ void suspendVideoForSleepLocked()
     if (gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateSuspend);
     const int offRc = gBringup.power.off();
     if (offRc == 0) gVideoSuspendedPower = true;
+    publishVideoQuiesced(videoQuiescedLocked());
     note("V6 sleep suspend power.off() rc %d active %u encIdle %u", offRc, activeLeft, unsigned(encIdle));
+  } else if (!gSharedCoreBooted || !gBringup.power.st.on) {
+    publishVideoQuiesced(videoQuiescedLocked());
   }
 }
 
@@ -1502,12 +1518,15 @@ void resumeVideoFromSleepLocked()
   if (!gVideoSuspendedPower) return;
   if (!gSharedCoreBooted || gBringup.power.st.on) {
     gVideoSuspendedPower = false;
+    publishVideoQuiesced(videoQuiescedLocked());
     return;
   }
+  publishVideoQuiesced(false);
   const int onRc = gBringup.power.on();
   if (!onRc && gBringup.fst.loaded) (void)gBringup.hw.scmRemoteState(kRemoteStateResume);
   if (!onRc && gArgs.irq != 0) virq::hwArm(gHw, true);
   if (!onRc) gVideoSuspendedPower = false;
+  publishVideoQuiesced(videoQuiescedLocked());
   note("V6 wake power.on() rc %d", onRc);
 }
 
@@ -1534,12 +1553,14 @@ int ensureSharedCoreLocked(unsigned initialOpp)
   options.sharedCore = true;
   options.mmcxFloor = gArgs.mmcxFloor;
   options.targetOpp = initialOpp;
+  publishVideoQuiesced(false);
   const int rc = gBringup.run(options);
   if (rc) {
     if (gBringup.dmaHeld) {
       gCoreQuarantineReason = rc;
       if (gNativeLock) { IOLockLock(gNativeLock); gScheduler.quarantine(); IOLockUnlock(gNativeLock); }
     }
+    publishVideoQuiesced(videoQuiescedLocked());
     return rc;
   }
   gSharedCoreBooted = true;
@@ -2486,6 +2507,7 @@ extern "C" int piano_video_native_enc_submit(uint32_t sid, const uint8_t *yPlane
         : opp::selectBase(ec.width, ec.height, ec.fps, ec.tenBit ? 10u : 8u, true);
     opt.targetOpp = opp::clampOpp(baseEncOpp, gArgs.oppMin, gArgs.oppMax);
     const uint32_t pipeVal = encode::resolvePipe(ec);
+    publishVideoQuiesced(false);
     int rc = o->core.run(opt);
     o->prepared = (rc == 0);
     if (!rc) {
@@ -2595,6 +2617,7 @@ static int closeEncoderLocked(uint32_t sid)
   gScheduler.closedEncoder(held);
   IOLockUnlock(gNativeLock);
   if (held && gCoreQuarantineReason) (void)recoverQuarantineLocked();
+  publishVideoQuiesced(videoQuiescedLocked());
   return rc;
 }
 
@@ -2705,6 +2728,7 @@ bool PianoVideo::start(IOService *provider)
       return false;
     }
     gVideoService=this;
+    publishVideoQuiesced(videoQuiescedLocked());
     registerEncSysctls();
     note("V6 multi-session streaming ready level 6 slots=%u arena=%uMiB wired<=%uMiB px<=%llu credits8 inputs2 RAW-reuse descriptor-WC 1",
          stream::kMaxDecoderSlots, session::kMaxArenaBytes >> 20, geometry::kMultiSessionWiredBudgetBytes >> 20,
