@@ -1499,9 +1499,38 @@ static int mc_key_match(const char *tok, mc_size tok_len, const char *key, mc_si
     return tk == key_len && mc_memeq(tok, key, key_len);
 }
 
+static int mc_key_is_reserved_tail(const char *key, mc_size key_len)
+{
+    return key_len == 15U && mc_memeq(key, "piano-boot-args", 15U);
+}
+
 static int mc_is_reserved_tail_key(const char *tok, mc_size tok_len)
 {
     return mc_key_match(tok, tok_len, "piano-boot-args", 15U);
+}
+
+// Classifies a token in override (or delete-capable boot-args string):
+//   0 = normal token (*out_key = tok, *out_key_len = key length before '=')
+//   1 = valid delete token "!key" (*out_key = tok + 1, *out_key_len = tok_len - 1)
+//  -1 = malformed delete token ("!" or "!key=val") — must be ignored/skipped
+static int mc_classify_override_token(
+    const char *tok,
+    mc_size tok_len,
+    const char **out_key,
+    mc_size *out_key_len)
+{
+    if (tok_len > 0 && tok[0] == '!') {
+        if (tok_len == 1U) return -1;
+        for (mc_size i = 1U; i < tok_len; ++i) {
+            if (tok[i] == '=') return -1;
+        }
+        if (out_key) *out_key = tok + 1U;
+        if (out_key_len) *out_key_len = tok_len - 1U;
+        return 1;
+    }
+    if (out_key) *out_key = tok;
+    if (out_key_len) *out_key_len = mc_token_key_len(tok, tok_len);
+    return 0;
 }
 
 static int mc_next_token(const char **cursor, const char **tok_ptr, mc_size *tok_len)
@@ -1542,6 +1571,33 @@ static int mc_find_last_for_key(
     return found;
 }
 
+static int mc_find_last_action_for_key(
+    const char *override,
+    const char *key,
+    mc_size key_len,
+    const char **out_ptr,
+    mc_size *out_len,
+    int *out_is_del)
+{
+    int found = 0;
+    const char *cur = override;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        const char *kp = NULL;
+        mc_size kl = 0;
+        int kind = mc_classify_override_token(tp, tl, &kp, &kl);
+        if (kind < 0) continue;
+        if (kl == key_len && mc_memeq(kp, key, key_len)) {
+            if (out_ptr) *out_ptr = (kind == 1) ? NULL : tp;
+            if (out_len) *out_len = (kind == 1) ? 0U : tl;
+            if (out_is_del) *out_is_del = (kind == 1);
+            found = 1;
+        }
+    }
+    return found;
+}
+
 static int mc_has_later_for_key(const char *after, const char *key, mc_size key_len)
 {
     const char *cur = after;
@@ -1553,16 +1609,120 @@ static int mc_has_later_for_key(const char *after, const char *key, mc_size key_
     return 0;
 }
 
-int muyu_core_merge_boot_args(
+static int mc_has_later_action_for_key(const char *after, const char *key, mc_size key_len)
+{
+    const char *cur = after;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        const char *kp = NULL;
+        mc_size kl = 0;
+        int kind = mc_classify_override_token(tp, tl, &kp, &kl);
+        if (kind < 0) continue;
+        if (kl == key_len && mc_memeq(kp, key, key_len)) return 1;
+    }
+    return 0;
+}
+
+static int mc_extract_boot_args_del_key(const char *entry, const char **out_key, mc_size *out_len)
+{
+    if (!entry) return 0;
+    const char *colon = NULL;
+    for (const char *p = entry; *p; ++p) {
+        if (*p == ':') { colon = p; break; }
+    }
+    if (!colon) return 0;
+    mc_size glen = (mc_size)(colon - entry);
+    char guid[48];
+    if (glen == 0 || glen >= sizeof(guid)) return 0;
+    mc_copy(guid, entry, glen);
+    guid[glen] = '\0';
+    if (mc_strcasecmp(guid, MUYU_CORE_APPLE_COMMON_GUID) != 0 &&
+        mc_strcasecmp(guid, MUYU_CORE_APPLE_SYSTEM_GUID) != 0) {
+        return 0;
+    }
+    const char *rest = colon + 1U;
+    static const char kPrefix[] = "boot-args:";
+    mc_size plen = sizeof(kPrefix) - 1U;
+    mc_size rlen = mc_strlen(rest);
+    if (rlen <= plen || !mc_memeq(rest, kPrefix, plen)) return 0;
+    const char *key = rest + plen;
+    mc_size klen = rlen - plen;
+    if (mc_key_is_reserved_tail(key, klen)) return 0;
+    for (mc_size i = 0; i < klen; ++i) {
+        if (key[i] == '=' || mc_is_space(key[i])) return 0;
+    }
+    if (out_key) *out_key = key;
+    if (out_len) *out_len = klen;
+    return 1;
+}
+
+int muyu_core_is_boot_args_del_entry(const char *nvram_del_name)
+{
+    return mc_extract_boot_args_del_key(nvram_del_name, NULL, NULL);
+}
+
+static int mc_cfg_deletes_boot_arg(const struct muyu_core_config *cfg, const char *key, mc_size key_len)
+{
+    if (!cfg) return 0;
+    for (mc_u32 i = 0; i < cfg->nvram_del_count && i < MUYU_CORE_MAX_NVRAM_DELETE; ++i) {
+        const char *dk = NULL;
+        mc_size dl = 0;
+        if (mc_extract_boot_args_del_key(cfg->nvram_del[i].name, &dk, &dl)) {
+            if (dl == key_len && mc_memeq(dk, key, key_len)) return 1;
+        }
+    }
+    return 0;
+}
+
+int muyu_core_apply_boot_args_deletes(
+    const char *base,
+    const struct muyu_core_config *cfg,
+    char *out,
+    mc_size out_cap,
+    mc_u32 *deleted_count)
+{
+    if (deleted_count) *deleted_count = 0;
+    if (!out || out_cap == 0) return 0;
+    out[0] = '\0';
+
+    mc_size pos = 0;
+    const char *cur = base;
+    const char *tp = NULL;
+    mc_size tl = 0;
+    while (mc_next_token(&cur, &tp, &tl)) {
+        if (mc_is_reserved_tail_key(tp, tl)) continue;
+        mc_size klen = mc_token_key_len(tp, tl);
+        if (mc_has_later_for_key(cur, tp, klen)) continue;
+        if (mc_cfg_deletes_boot_arg(cfg, tp, klen)) {
+            if (deleted_count) (*deleted_count)++;
+            continue;
+        }
+        mc_size need = tl + (pos > 0 ? 1U : 0U);
+        if (need >= out_cap - pos) {
+            out[pos] = '\0';
+            return 0;
+        }
+        if (pos > 0) out[pos++] = ' ';
+        mc_copy(out + pos, tp, tl);
+        pos += tl;
+    }
+    out[pos] = '\0';
+    return 1;
+}
+
+int muyu_core_merge_boot_args_ex(
     const char *base,
     const char *override,
     char *out,
     mc_size out_cap,
     mc_u32 *overridden_count,
-    mc_u32 *added_count)
+    mc_u32 *added_count,
+    mc_u32 *deleted_count)
 {
     if (overridden_count) *overridden_count = 0;
     if (added_count) *added_count = 0;
+    if (deleted_count) *deleted_count = 0;
     if (!out || out_cap == 0) return 0;
     out[0] = '\0';
 
@@ -1571,7 +1731,7 @@ int muyu_core_merge_boot_args(
     const char *tp = NULL;
     mc_size tl = 0;
 
-    // Pass 1: emit unique base tokens (last wins within base), substituting last matching override in place.
+    // Pass 1: emit unique base tokens (last wins within base), substituting or deleting per override.
     while (mc_next_token(&cur, &tp, &tl)) {
         if (mc_is_reserved_tail_key(tp, tl)) continue;
         mc_size klen = mc_token_key_len(tp, tl);
@@ -1580,7 +1740,12 @@ int muyu_core_merge_boot_args(
         mc_size emit_l = tl;
         const char *ov_p = NULL;
         mc_size ov_l = 0;
-        if (mc_find_last_for_key(override, tp, klen, &ov_p, &ov_l)) {
+        int ov_del = 0;
+        if (mc_find_last_action_for_key(override, tp, klen, &ov_p, &ov_l, &ov_del)) {
+            if (ov_del) {
+                if (deleted_count) (*deleted_count)++;
+                continue;
+            }
             if (ov_l != tl || !mc_memeq(ov_p, tp, tl)) {
                 if (overridden_count) (*overridden_count)++;
             }
@@ -1597,13 +1762,16 @@ int muyu_core_merge_boot_args(
         pos += emit_l;
     }
 
-    // Pass 2: append override tokens whose key was absent from base (last wins within override).
+    // Pass 2: append override tokens whose key was absent from base (last wins; deletes never emit).
     cur = override;
     while (mc_next_token(&cur, &tp, &tl)) {
-        if (mc_is_reserved_tail_key(tp, tl)) continue;
-        mc_size klen = mc_token_key_len(tp, tl);
-        if (mc_has_later_for_key(cur, tp, klen)) continue;
-        if (mc_find_last_for_key(base, tp, klen, NULL, NULL)) continue;
+        const char *kp = NULL;
+        mc_size klen = 0;
+        int kind = mc_classify_override_token(tp, tl, &kp, &klen);
+        if (kind != 0) continue;
+        if (mc_key_is_reserved_tail(kp, klen)) continue;
+        if (mc_has_later_action_for_key(cur, kp, klen)) continue;
+        if (mc_find_last_for_key(base, kp, klen, NULL, NULL)) continue;
         mc_size need = tl + (pos > 0 ? 1U : 0U);
         if (need >= out_cap - pos) {
             out[pos] = '\0';
@@ -1617,6 +1785,18 @@ int muyu_core_merge_boot_args(
 
     out[pos] = '\0';
     return 1;
+}
+
+int muyu_core_merge_boot_args(
+    const char *base,
+    const char *override,
+    char *out,
+    mc_size out_cap,
+    mc_u32 *overridden_count,
+    mc_u32 *added_count)
+{
+    return muyu_core_merge_boot_args_ex(
+        base, override, out, out_cap, overridden_count, added_count, NULL);
 }
 
 static int mc_is_head_priority(const char *tok, mc_size len)
@@ -2796,6 +2976,10 @@ mc_size muyu_core_format_applied(
     p = mc_append_u32(p, end, res->ba_added);
     p = mc_append_str(p, end, "/~");
     p = mc_append_u32(p, end, res->ba_overridden);
+    if (res->ba_deleted > 0) {
+        p = mc_append_str(p, end, "/-");
+        p = mc_append_u32(p, end, res->ba_deleted);
+    }
     p = mc_append_str(p, end, " nv=+");
     p = mc_append_u32(p, end, res->nvram_added);
     p = mc_append_str(p, end, "/-");

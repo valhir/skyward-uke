@@ -1117,11 +1117,165 @@ static void test_w2_security_fixes(void)
     assert(get_le32(img + seg0_off + 0x10) == 0xD65F03C0U); // Valid sym patched, N_STAB/N_UNDF skipped!
 }
 
+static void test_boot_args_key_deletion(void)
+{
+    char out[512];
+    mc_u32 ov = 0, add = 0, del = 0;
+
+    // 1. Inline "!key" strips -v, vm_compression_limit, ca-metal-stats, piano-dpu-cadence
+    //    cleanly without extra whitespace or corrupting neighbors.
+    const char *base =
+        "-v sheng-smp=1 vm_compression_limit=1572864 ca-metal-stats=1 "
+        "piano-dpu=2 piano-dpu-cadence=5 native-ufs-root=1";
+    assert(muyu_core_merge_boot_args_ex(
+        base,
+        "!-v !vm_compression_limit !ca-metal-stats !piano-dpu-cadence",
+        out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "sheng-smp=1 piano-dpu=2 native-ufs-root=1") == 0);
+    assert(ov == 0 && add == 0 && del == 4);
+    assert(strstr(out, "  ") == NULL);
+
+    // 2. Non-existent key delete is a clean no-op (no whitespace, del == 0).
+    assert(muyu_core_merge_boot_args_ex(
+        "-v a=1 b=2", "!does-not-exist", out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "-v a=1 b=2") == 0);
+    assert(ov == 0 && add == 0 && del == 0);
+
+    // 3. "-v" is a normal flag, NOT a delete token.
+    assert(muyu_core_merge_boot_args_ex(
+        "a=1 b=2", "-v", out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "a=1 b=2 -v") == 0);
+    assert(ov == 0 && add == 1 && del == 0);
+
+    // 4. Delete then replace (last wins -> replaced in place, del == 0).
+    assert(muyu_core_merge_boot_args_ex(
+        "-v vm_compression_limit=1572864 ca-metal-stats=1",
+        "!vm_compression_limit vm_compression_limit=655360",
+        out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "-v vm_compression_limit=655360 ca-metal-stats=1") == 0);
+    assert(ov == 1 && add == 0 && del == 0);
+
+    // 5. Replace then delete (last wins -> deleted, del == 1).
+    assert(muyu_core_merge_boot_args_ex(
+        "-v vm_compression_limit=1572864 ca-metal-stats=1",
+        "vm_compression_limit=655360 !vm_compression_limit",
+        out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "-v ca-metal-stats=1") == 0);
+    assert(ov == 0 && add == 0 && del == 1);
+
+    // 6. Add then delete (absent from base -> never emitted, add == 0, del == 0).
+    assert(muyu_core_merge_boot_args_ex(
+        "-v a=1", "new-key=1 !new-key", out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "-v a=1") == 0);
+    assert(ov == 0 && add == 0 && del == 0);
+
+    // 7. Double delete, duplicate base tokens, and deleting the sole token.
+    assert(muyu_core_merge_boot_args_ex(
+        "a=1 a=2 b=3", "!a !a", out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "b=3") == 0);
+    assert(del == 1);
+    assert(muyu_core_merge_boot_args_ex(
+        "solo=1", "!solo", out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "") == 0);
+    assert(del == 1);
+
+    // 8. Negative tests: prefix collisions must NOT delete longer keys;
+    //    bare "!", "!key=val", and "!piano-boot-args" are ignored and never emitted;
+    //    values containing '!' are preserved verbatim.
+    assert(muyu_core_merge_boot_args_ex(
+        "ca-metal-stats=1 vm_compression_limit=1572864 note=a!b",
+        "!ca-metal !vm_compression ! !ca-metal-stats=0 !piano-boot-args",
+        out, sizeof(out), &ov, &add, &del) == 1);
+    assert(strcmp(out, "ca-metal-stats=1 vm_compression_limit=1572864 note=a!b") == 0);
+    assert(ov == 0 && add == 0 && del == 0);
+
+    // 9. NVRAM.Delete.<APPLE_COMMON_GUID|APPLE_SYSTEM_GUID> "boot-args:<key>" parsing and apply.
+    static const char kDelXml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "  <key>NVRAM</key>\n"
+        "  <dict>\n"
+        "    <key>Delete</key>\n"
+        "    <dict>\n"
+        "      <key>" MUYU_CORE_APPLE_COMMON_GUID "</key>\n"
+        "      <array>\n"
+        "        <string>old-nvram-var</string>\n"
+        "        <string>boot-args:-v</string>\n"
+        "        <string>boot-args:vm_compression_limit</string>\n"
+        "        <string>boot-args:ca-metal-stats</string>\n"
+        "        <string>boot-args:missing-key</string>\n"
+        "        <string>boot-args:</string>\n"
+        "        <string>boot-args:bad=val</string>\n"
+        "        <string>boot-args:piano-boot-args</string>\n"
+        "      </array>\n"
+        "      <key>" MUYU_CORE_APPLE_SYSTEM_GUID "</key>\n"
+        "      <array>\n"
+        "        <string>boot-args:piano-dpu-cadence</string>\n"
+        "      </array>\n"
+        "      <key>" MUYU_CORE_EFI_GLOBAL_GUID "</key>\n"
+        "      <array>\n"
+        "        <string>boot-args:sheng-smp</string>\n"
+        "      </array>\n"
+        "    </dict>\n"
+        "    <key>Add</key>\n"
+        "    <dict>\n"
+        "      <key>" MUYU_CORE_APPLE_COMMON_GUID "</key>\n"
+        "      <dict>\n"
+        "        <key>boot-args</key>\n"
+        "        <string>vm_compression_limit=655360</string>\n"
+        "      </dict>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "</dict>\n"
+        "</plist>\n";
+    static struct muyu_core_config cfg;
+    assert(muyu_core_parse_plist((const mc_u8 *)kDelXml, strlen(kDelXml), &cfg) == 1);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_COMMON_GUID ":old-nvram-var") == 0);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_COMMON_GUID ":boot-args:-v") == 1);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_SYSTEM_GUID ":boot-args:piano-dpu-cadence") == 1);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_COMMON_GUID ":boot-args:") == 0);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_COMMON_GUID ":boot-args:bad=val") == 0);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_APPLE_COMMON_GUID ":boot-args:piano-boot-args") == 0);
+    assert(muyu_core_is_boot_args_del_entry(MUYU_CORE_EFI_GLOBAL_GUID ":boot-args:sheng-smp") == 0);
+
+    // Step 1: NVRAM.Delete strips target keys; wrong-GUID entry ("sheng-smp") is NOT applied.
+    assert(muyu_core_apply_boot_args_deletes(base, &cfg, out, sizeof(out), &del) == 1);
+    assert(strcmp(out, "sheng-smp=1 piano-dpu=2 native-ufs-root=1") == 0);
+    assert(del == 4);
+    assert(strstr(out, "  ") == NULL);
+
+    // Step 2: NVRAM.Add re-adds vm_compression_limit=655360 cleanly after deletion.
+    char merged[512];
+    mc_u32 del2 = 0;
+    assert(muyu_core_merge_boot_args_ex(
+        out, cfg.boot_args, merged, sizeof(merged), &ov, &add, &del2) == 1);
+    assert(strcmp(merged, "sheng-smp=1 piano-dpu=2 native-ufs-root=1 vm_compression_limit=655360") == 0);
+    assert(ov == 0 && add == 1 && del2 == 0);
+
+    // Overflow safety for muyu_core_apply_boot_args_deletes.
+    char tiny[8];
+    assert(muyu_core_apply_boot_args_deletes(base, &cfg, tiny, sizeof(tiny), &del) == 0);
+    assert(strlen(tiny) < sizeof(tiny));
+
+    // format_applied surfaces "/-D" when ba_deleted > 0.
+    struct muyu_core_result res;
+    memset(&res, 0, sizeof(res));
+    res.loaded_from_plist = 1;
+    res.ba_added = add;
+    res.ba_overridden = ov;
+    res.ba_deleted = del2 + 4U;
+    char summary[MUYU_CORE_MAX_APPLIED_LEN];
+    mc_size slen = muyu_core_format_applied(&cfg, &res, summary, sizeof(summary));
+    assert(slen > 0 && strstr(summary, "ba=+1/~0/-4") != NULL);
+}
+
 int main(void)
 {
     test_plist_parse_full();
     test_plist_corrupt_fallback();
     test_boot_args_merge_and_split();
+    test_boot_args_key_deletion();
     test_patch_semantics();
     test_fileset_block_and_patch();
     test_nvram_delete();

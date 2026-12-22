@@ -693,6 +693,9 @@ TryBundle:
         UINT8 *nvram = chosen_property(tree, &npos, 0, "nvram-proxy-data", &nlen);
         if (nvram) {
             for (UINT32 i = 0; i < mMuyuCoreCfg.nvram_del_count; ++i) {
+                if (muyu_core_is_boot_args_del_entry(mMuyuCoreCfg.nvram_del[i].name)) {
+                    continue;
+                }
                 if (darwin_nvram_delete_var(nvram, nlen, mMuyuCoreCfg.nvram_del[i].name)) {
                     mMuyuCoreRes.nvram_deleted++;
                 }
@@ -820,33 +823,55 @@ TryBundle:
             }
         }
 
-        // Merge order: base -> NVRAM.Add.boot-args -> active profile BootArgs -> Request->BootArgs.
-        mc_u32 ov = 0, add = 0;
+        // Merge order:
+        //   1. NVRAM.Delete.<APPLE_COMMON|APPLE_SYSTEM> "boot-args:<key>"
+        //   2. NVRAM.Add.boot-args (supports inline "!key" deletion)
+        //   3. active profile BootArgs (supports inline "!key" deletion)
+        //   4. Request->BootArgs (supports inline "!key" deletion)
+        mc_u32 ov = 0, add = 0, del = 0;
         const CHAR8 *cur = mMuyuBootArgsA;
+        BOOLEAN hasBaDel = FALSE;
+        for (UINT32 i = 0; i < mMuyuCoreCfg.nvram_del_count; ++i) {
+            if (muyu_core_is_boot_args_del_entry(mMuyuCoreCfg.nvram_del[i].name)) {
+                hasBaDel = TRUE;
+                break;
+            }
+        }
+        if (hasBaDel) {
+            if (muyu_core_apply_boot_args_deletes(cur, &mMuyuCoreCfg, mMuyuBootArgsB,
+                                                  sizeof(mMuyuBootArgsB), &del)) {
+                mMuyuCoreRes.ba_deleted += del;
+                cur = mMuyuBootArgsB;
+            }
+        }
         if (mMuyuCoreCfg.has_boot_args) {
-            if (muyu_core_merge_boot_args(cur, mMuyuCoreCfg.boot_args, mMuyuBootArgsB,
-                                          sizeof(mMuyuBootArgsB), &ov, &add)) {
+            CHAR8 *dst = (cur == mMuyuBootArgsA) ? mMuyuBootArgsB : mMuyuBootArgsA;
+            if (muyu_core_merge_boot_args_ex(cur, mMuyuCoreCfg.boot_args, dst,
+                                             MUYU_CORE_MAX_BOOT_ARGS, &ov, &add, &del)) {
                 mMuyuCoreRes.ba_overridden += ov;
                 mMuyuCoreRes.ba_added += add;
-                cur = mMuyuBootArgsB;
+                mMuyuCoreRes.ba_deleted += del;
+                cur = dst;
             }
         }
         if (prof && prof->boot_args[0]) {
             CHAR8 *dst = (cur == mMuyuBootArgsA) ? mMuyuBootArgsB : mMuyuBootArgsA;
-            if (muyu_core_merge_boot_args(cur, prof->boot_args, dst,
-                                          MUYU_CORE_MAX_BOOT_ARGS, &ov, &add)) {
+            if (muyu_core_merge_boot_args_ex(cur, prof->boot_args, dst,
+                                             MUYU_CORE_MAX_BOOT_ARGS, &ov, &add, &del)) {
                 mMuyuCoreRes.ba_overridden += ov;
                 mMuyuCoreRes.ba_added += add;
+                mMuyuCoreRes.ba_deleted += del;
                 cur = dst;
             }
         }
         if (Request->BootArgs && Request->BootArgs[0]) {
             copy_wide_to_ascii(mMuyuReqBootArgs, sizeof(mMuyuReqBootArgs), Request->BootArgs);
             CHAR8 *dst = (cur == mMuyuBootArgsA) ? mMuyuBootArgsB : mMuyuBootArgsA;
-            if (muyu_core_merge_boot_args(cur, mMuyuReqBootArgs, dst,
-                                          MUYU_CORE_MAX_BOOT_ARGS, &ov, &add)) {
+            if (muyu_core_merge_boot_args_ex(cur, mMuyuReqBootArgs, dst,
+                                             MUYU_CORE_MAX_BOOT_ARGS, &ov, &add, &del)) {
                 mMuyuCoreRes.ba_overridden += ov;
                 mMuyuCoreRes.ba_added += add;
+                mMuyuCoreRes.ba_deleted += del;
                 cur = dst;
             }
         }

@@ -275,6 +275,7 @@ struct muyu_core_result {
 
     mc_u32 ba_added;
     mc_u32 ba_overridden;
+    mc_u32 ba_deleted;
     mc_u32 nvram_added;
     mc_u32 nvram_deleted;
 
@@ -328,10 +329,43 @@ const struct muyu_core_profile *muyu_core_find_profile(
     const struct muyu_core_config *cfg,
     const char *name);
 
+// Returns 1 if nvram_del_name is an Apple-GUID boot-arg key deletion entry
+// ("<APPLE_COMMON_GUID|APPLE_SYSTEM_GUID>:boot-args:<key>") rather than an
+// NVRAM variable deletion name.
+int muyu_core_is_boot_args_del_entry(const char *nvram_del_name);
+
+// Applies NVRAM.Delete.<APPLE_COMMON_GUID|APPLE_SYSTEM_GUID> "boot-args:<key>"
+// entries in cfg to base, removing matching tokens cleanly without leaving
+// extra whitespace. Empty keys, keys containing '=' or whitespace, and the
+// reserved "piano-boot-args" key are ignored. Non-existent keys are no-ops.
+// Returns 1 on success, 0 if out_cap was insufficient (out remains NUL-terminated).
+int muyu_core_apply_boot_args_deletes(
+    const char *base,
+    const struct muyu_core_config *cfg,
+    char *out,
+    mc_size out_cap,
+    mc_u32 *deleted_count);
+
 // Merges space-separated boot-args tokens: same key in override replaces base
 // token in place; new keys are appended; duplicates are collapsed (last wins).
-// Rejects/skips "piano-boot-args=*" (reserved for ADT tail).
+// Deletion syntax in override: "!key" deletes the exact key (flag or key=val)
+// from the result (e.g. "!-v", "!vm_compression_limit", "!ca-metal-stats",
+// "!piano-dpu-cadence"). Note "-v" is a normal flag, NOT a delete token.
+// Bare "!" and malformed "!key=val" tokens are ignored and never emitted.
+// Deleting a non-existent key is a no-op. Last token wins per key, so
+// "!k k=new" replaces in place while "k=new !k" deletes.
+// Rejects/skips "piano-boot-args=*" and "!piano-boot-args" (reserved for ADT tail).
 // Returns 1 on success, 0 if out_cap was insufficient (out remains NUL-terminated).
+int muyu_core_merge_boot_args_ex(
+    const char *base,
+    const char *override,
+    char *out,
+    mc_size out_cap,
+    mc_u32 *overridden_count,
+    mc_u32 *added_count,
+    mc_u32 *deleted_count);
+
+// Wrapper around muyu_core_merge_boot_args_ex with deleted_count == NULL.
 int muyu_core_merge_boot_args(
     const char *base,
     const char *override,
