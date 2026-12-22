@@ -1520,6 +1520,7 @@ bool MuyuThermal::start(IOService *provider)
               __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED),
               __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED));
     }
+    setProperty("thermal-state", uint64_t(0), 32);
     thread_t thread = nullptr;
     retain();
     if (kernel_thread_start(governorThread, this, &thread) != KERN_SUCCESS) {
@@ -1707,7 +1708,6 @@ bool MuyuThermal::start(IOService *provider)
     gPowerModeOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gPowerModeOid);
 
-    setProperty("thermal-state", uint64_t(0), 32);
     registerService();
     return true;
 }

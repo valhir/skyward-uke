@@ -649,11 +649,10 @@ static int default_write_sysctl(const char *name, const void *val, size_t len, i
 static uint32_t default_post_thermal(int token, const char *name, uint64_t pressure, void *user_ctx) {
     (void)user_ctx;
     uint32_t set_rc = notify_set_state(token, pressure);
-    uint32_t post_rc = notify_post(name);
     if (set_rc != NOTIFY_STATUS_OK) {
         return set_rc;
     }
-    return post_rc;
+    return notify_post(name);
 }
 
 static void sync_thermal_from_service(bridge_ctx_t *ctx, io_service_t service, const char *trigger) {
