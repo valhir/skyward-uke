@@ -102,3 +102,19 @@ Numbers for Waves A–E come directly from the recorded live JSON reports (`docs
   - **VP9 probe:** `vp9_hw_decode=false`, `session_status=-12906` (`kVTCouldNotFindVideoDecoderErr` — kernel `vp9-enabled=1`, guest VT plugin not yet advertising VP9).
 - **Daily `2×45 s` `s2idle` PASS (`w22-daily-probe.plist`, `afe8baa1...`):** `kern.boottime=1797917480` unchanged, `16384 B` pages, `12,067,356,672 B` RAM, `WindowServer` PID `167 → 167 → 167` (0 new `.ips`), `sus=2 res=2 fail=0 cold=2 cxcol=2 err=0 ms=70 pst=0`, `90002 ms`, `rail-pc=28 l3-off=30`, `rtc:8`, `LLCC 178/177`, `battery 31.6→31.2 °C`, `soc=42.4 °C`, `MuyuTouch peeks=0`, `Wi-Fi MBI irqs=1358 empty=0`. Persistent soak script installed at `~/s2idle-soak.sh`.
 - **Full record:** `docs/perf-history/2026-12-22-winZ23-panel2-video-live.json`.
+
+## 5. `winZ24-16k` (`v-z24-finale`) Addendum
+
+- **Merged Tracks (all independent `Gemini Helium (High)` `SIGN-OFF: APPROVED`):**
+  - **G1** (`f491b2c`, review `8303712b`): decoded all 9 SM8635 `dispcc` RCGs + 2 `byteDiv` + 3 CBCRs; flipped `kCliffsAuxClocksVerified=true` (all 4 `DpuCold.h` gates `true`); kept honest Level 1 fallback in `DpuSlices.cpp` pending `KernelIo::vddio()` + `dispRscMmcxVote()` runtime wiring.
+  - **G2** (`9078bd8`, review `a04de4f7`): VP9 supplemental decoder registration + `encs` v6 integer FourCC schema + `PianoVideoVTEnc.h` (`Epba`, `Efds ,ext`, `sbuf v2`, 16 KiB `FlagFragment`, pure-int IEEE-754) + upgraded `video-vt-bench` (`5a851237...`).
+  - **G3** (`81f2bee`, review `3fd00cd6`): Iris HFI Gen2 encoder codec IDs (`2`/`4`), port order (`kPortBitstream=1`, `kPortRaw=2`), `kBufArp=9`, removed `CmdSubscribe`, `START` ACK gating before `Bitstream` queue, 2-pipe `encBinBytes`/pooled `Dpb` sizing, HEVC LCU=32.
+  - **G4** (`64bbb5d`, review `acd6f252`): `autoLevel()`/`autoHevcLevel()`, Q2 firmware diagnostics (`txDebugConfig` + `dumpFwDiag`), and non-blocking `kMaxJobs=32` (after `acd6f252` caught outer `UserClient::lock` deadlock in `76c0c7a`).
+- **Artifacts:** `BOOT-winZ24-r3-16k.BIN` (`c5ad767ac2a301d13aa65b3ea362a2e6480b7817d4a53348568751e5b7b84256`), `pr-check --preflash` **15/15 PASS (5.13 s)**, delta `219 KB` (`224,556 B`, `111` blocks, `0.12%`).
+- **1a Video HW Breakthrough:**
+  - **VP9 & AV1 HW decode:** both `yes(sess=OK, st=0, hw=yes)`.
+  - **4K (`3840×2160`) HEVC HW encode (`30/30` frames):** **`22.17 fps` E2E** (`0.957 s` raw HW ≈ `31.3 fps`), 4K HEVC decode `23.64 fps`, `648,122 B`, `kf=2`, `max_kf=55,720 B`, **`0` drops / `0` errors / `dma-held=0` / `quarantine=0`**.
+  - **Open follow-up:** `1080p/720p/2048×1088` HEVC and `720p/1080p/4K` H.264 hit `venc_c2Start(3886): Send HFI_CMD_START error response for port 1` (`rc=-19`).
+- **1b Daily `2×45 s` `s2idle` & Power:** `load_mW` park low **`2,119 mW`** (`soc=34.4 °C`, `battery=28.4 °C`, `ac=1`); `2×45 s` (`90,002 ms`): `WindowServer` PID `167` intact (**`7/7` across `winZ22`–`winZ24`**, `0` new `.ips`), GPU `sus=2 res=2 fail=0 cold=2 cxcol=2 ms=70 pst=0`, `rail-pc=28 l3-off=32`, `LLCC 820/819`, `rtc:8`, `aosd/cxsd/ddr=0/0/0` (`piano-dpu-panel-level=1` honest fallback), `MuyuTouch peeks=0`, `Wi-Fi MBI irqs=1162 empty=0`.
+- **`boot_a` Upgrade Status (NOT flashed yet — stopped cleanly at physical fastboot gate):** Verified offline dual-boot image `~/muyu-build/winZ24-16k/boot-z24-release-hooked.img` (96 MiB, SHA `e6980e6552a5ebe276221d583e471311802df743b5463ea653553fe9491626f5`, built from stock `2e9d93a3...` + C7 `-b RELEASE muyu-esp.fd` `fef1afce...`, `AVB` matching stock, `orig_kernel` byte-for-byte identical). Stopped before flashing because neither `MuyuBootMailbox` nor `boot-switch` is installed to enter `fastboot` button-free.
+- **Full record:** `docs/perf-history/2026-12-22-winZ24-finale-live.json`.
