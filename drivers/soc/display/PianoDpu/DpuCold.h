@@ -23,6 +23,7 @@
 //   Unverified dispcc-cliffs PLL base/aux RCG offsets, CFG_GDSCR offset, and O81 init command bytes stay gated OFF
 //   until verified on SM8635 hardware; live piano-dpu-panel=2 falls back safely to Level 1 while gated.
 #pragma once
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "DpuPanel.h"
@@ -625,6 +626,21 @@ struct Diff {
   uint32_t was = 0, now = 0;
 };
 
+struct MismatchEntry {
+  const char *domain = "";
+  uint32_t addr = 0;
+  uint32_t want = 0;
+  uint32_t got = 0;
+};
+static constexpr unsigned kMaxMismatches = 4u;
+
+inline const char *mismatchDomainName(uint8_t block, uint8_t index)
+{
+  if (block == 0u) return index ? "dsi1" : "dsi0";
+  if (block == 1u) return "pll";
+  return "dpu";
+}
+
 struct Report {
   bool ok = true;
   unsigned reached = kHosts;
@@ -643,12 +659,86 @@ struct Report {
   Diff reset[12] = {};
   unsigned dsiDiffer[2] = {}, pllDiffer[2] = {}, dpuDiffer = 0, diffs = 0;
   Diff diff[16] = {};
+  const char *mismatchDomain = "";
+  uint32_t mismatchAddr = 0;
+  uint32_t mismatchWant = 0;
+  uint32_t mismatchGot = 0;
+  uint32_t mismatchCount = 0;
+  MismatchEntry mismatches[kMaxMismatches] = {};
 };
+
+inline void recordDiffAt(Report &r, uint8_t block, uint8_t index, uint32_t off, uint32_t addr, uint32_t was, uint32_t now)
+{
+  if (r.diffs < sizeof r.diff / sizeof r.diff[0]) r.diff[r.diffs++] = {block, index, off, was, now};
+  const char *domain = mismatchDomainName(block, index);
+  const unsigned slot = r.mismatchCount++;
+  if (slot == 0u) {
+    r.mismatchDomain = domain;
+    r.mismatchAddr = addr;
+    r.mismatchWant = was;
+    r.mismatchGot = now;
+  }
+  if (slot < kMaxMismatches) {
+    r.mismatches[slot] = {domain, addr, was, now};
+  }
+  r.snapshotMismatch = true;
+}
 
 inline void recordDiff(Report &r, uint8_t block, uint8_t index, uint32_t off, uint32_t was, uint32_t now)
 {
-  if (r.diffs < sizeof r.diff / sizeof r.diff[0]) r.diff[r.diffs++] = {block, index, off, was, now};
-  r.snapshotMismatch = true;
+  recordDiffAt(r, block, index, off, off, was, now);
+}
+
+inline size_t formatMismatchSummary(const Report &r, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  out[0] = '\0';
+  if (r.mismatchCount == 0u) return 0u;
+  size_t pos = 0u;
+  auto append = [&](const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
+    if (pos + 1u >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + pos, cap - pos, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+      const size_t avail = cap - 1u - pos;
+      pos += size_t(n) < avail ? size_t(n) : avail;
+    }
+  };
+  const MismatchEntry &first = r.mismatches[0];
+  append("%s addr=0x%08x want=0x%08x got=0x%08x (count=%u)",
+         first.domain ? first.domain : "?", first.addr, first.want, first.got, r.mismatchCount);
+  const unsigned limit = r.mismatchCount < kMaxMismatches ? r.mismatchCount : kMaxMismatches;
+  for (unsigned i = 1u; i < limit; ++i) {
+    const MismatchEntry &m = r.mismatches[i];
+    append("; %s addr=0x%08x want=0x%08x got=0x%08x",
+           m.domain ? m.domain : "?", m.addr, m.want, m.got);
+  }
+  return pos;
+}
+
+inline size_t formatFailReason(const Report &r, const char *baseWhy, char *out, size_t cap)
+{
+  if (!out || cap == 0u) return 0u;
+  const char *base = (baseWhy && baseWhy[0]) ? baseWhy : "";
+  if (r.mismatchCount == 0u) {
+    const int n = snprintf(out, cap, "%s", base);
+    if (n <= 0) {
+      out[0] = '\0';
+      return 0u;
+    }
+    return size_t(n) < cap ? size_t(n) : cap - 1u;
+  }
+  const MismatchEntry &first = r.mismatches[0];
+  const int n = snprintf(out, cap, "%s: %s addr=0x%08x want=0x%08x got=0x%08x (count=%u)",
+                         base[0] ? base : "post-wake snapshot mismatch",
+                         first.domain ? first.domain : "?", first.addr, first.want, first.got, r.mismatchCount);
+  if (n <= 0) {
+    out[0] = '\0';
+    return 0u;
+  }
+  return size_t(n) < cap ? size_t(n) : cap - 1u;
 }
 
 // Compare active DPU 10.0.1 words (excluding volatile INTF counters / status) against the pre-sleep snapshot.
@@ -690,14 +780,18 @@ bool verifyPllSnapshot(Io &io, const ColdConfig &cfg, const Snapshot &s, Report 
     const uint32_t opmode = io.rd(b + kPllOpmode);
     if (!pllRunning(mode, opmode)) {
       ++r.pllDiffer[p];
-      recordDiff(r, 1u, uint8_t(p), kPllMode, s.ccMode[p], mode);
+      if (mode == s.ccMode[p] && opmode != s.ccOpmode[p]) {
+        recordDiffAt(r, 1u, uint8_t(p), kPllOpmode, cfg.pllBase[p] + kPllOpmode, s.ccOpmode[p], opmode);
+      } else {
+        recordDiffAt(r, 1u, uint8_t(p), kPllMode, cfg.pllBase[p] + kPllMode, s.ccMode[p], mode);
+      }
       ok = false;
     }
     for (unsigned k = 0; k < kPllWordCount; ++k) {
       const uint32_t now = io.rd(b + kPllWords[k]);
       if (now != s.pll[p][k]) {
         ++r.pllDiffer[p];
-        recordDiff(r, 1u, uint8_t(p), kPllWords[k], s.pll[p][k], now);
+        recordDiffAt(r, 1u, uint8_t(p), kPllWords[k], cfg.pllBase[p] + kPllWords[k], s.pll[p][k], now);
         ok = false;
       }
     }

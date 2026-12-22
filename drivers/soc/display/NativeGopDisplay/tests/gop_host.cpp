@@ -3123,6 +3123,12 @@ int main()
   testSharedPrepare();
   testUnfinishedBootBack();
   testDisplayPowerPublish();
+  CHECK(!dpuPanelEnabled(0u, false));
+  CHECK(dpuPanelEnabled(1u, false));
+  CHECK(dpuPanelEnabled(2u, false));
+  CHECK(!dpuPanelEnabled(3u, false));
+  CHECK(!dpuPanelEnabled(1u, true));
+  CHECK(!dpuPanelEnabled(2u, true));
   std::printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "ok", checks, failures);
   return failures ? 1 : 0;
 }

@@ -609,6 +609,22 @@ void testSnapshotMismatchAndRollback()
     CHECK(on.fallbackToLight);
     CHECK(on.dpuDiffer == 1u && on.diffs == 1u);
     CHECK(on.diff[0].block == 2u && on.diff[0].now == 0x12345678u);
+    CHECK(strcmp(on.mismatchDomain, "dpu") == 0);
+    CHECK(on.mismatchAddr == uint32_t(kMdp - kMdss) + kCtlBase + kCtlIntfMaster);
+    CHECK(on.mismatchGot == 0x12345678u);
+    CHECK(on.mismatchCount == 1u);
+    CHECK(strcmp(on.mismatches[0].domain, "dpu") == 0);
+    CHECK(on.mismatches[0].addr == on.mismatchAddr);
+    CHECK(on.mismatches[0].want == on.mismatchWant);
+    CHECK(on.mismatches[0].got == 0x12345678u);
+    char sum[256];
+    char reason[256];
+    CHECK(formatMismatchSummary(on, sum, sizeof sum) > 0u);
+    CHECK(strstr(sum, "dpu addr=0x") != nullptr);
+    CHECK(strstr(sum, "got=0x12345678 (count=1)") != nullptr);
+    CHECK(formatFailReason(on, on.failed, reason, sizeof reason) > 0u);
+    CHECK(strstr(reason, "post-wake snapshot mismatch: dpu addr=0x") != nullptr);
+    CHECK(strstr(reason, "got=0x12345678 (count=1)") != nullptr);
   }
 
   // 2. Lucid EVO PLL snapshot mismatch -> ok=false, fallbackToLight=true.
@@ -625,6 +641,67 @@ void testSnapshotMismatchAndRollback()
     CHECK(!on.ok);
     CHECK(on.snapshotMismatch && on.fallbackToLight);
     CHECK(on.pllDiffer[0] >= 1u);
+    CHECK(strcmp(on.mismatchDomain, "pll") == 0);
+    CHECK(on.mismatchAddr == cfg.pllBase[0] + kPllWords[0]);
+    CHECK(on.mismatchGot == io.corruptPllVal);
+    CHECK(on.mismatchCount == on.pllDiffer[0]);
+  }
+
+  // 2b. Multi-mismatch capture across dsi0/dsi1/pll/dpu (6 diffs -> first 4 persisted, count=6).
+  {
+    Report r;
+    recordDiffAt(r, 0u, 0u, 0x024u, 0x024u, 0x00001111u, 0x00002222u);
+    recordDiffAt(r, 0u, 1u, 0x028u, 0x028u, 0x00003333u, 0x00004444u);
+    recordDiffAt(r, 1u, 0u, 0x010u, 0x0010u, 0x0044005du, 0x00000000u);
+    recordDiffAt(r, 2u, 0u, 0x01004u, 0x01004u, 0xaaaaaaaau, 0xbbbbbbbbu);
+    recordDiffAt(r, 2u, 0u, 0x01008u, 0x01008u, 0xccccccccu, 0xddddddddu);
+    recordDiffAt(r, 2u, 0u, 0x0100cu, 0x0100cu, 0xeeeeeeeeu, 0xffffffffu);
+    CHECK(r.snapshotMismatch);
+    CHECK(r.mismatchCount == 6u);
+    CHECK(strcmp(r.mismatchDomain, "dsi0") == 0);
+    CHECK(r.mismatchAddr == 0x024u && r.mismatchWant == 0x1111u && r.mismatchGot == 0x2222u);
+    CHECK(strcmp(r.mismatches[0].domain, "dsi0") == 0 && r.mismatches[0].addr == 0x024u);
+    CHECK(strcmp(r.mismatches[1].domain, "dsi1") == 0 && r.mismatches[1].addr == 0x028u);
+    CHECK(strcmp(r.mismatches[2].domain, "pll") == 0 && r.mismatches[2].addr == 0x0010u);
+    CHECK(strcmp(r.mismatches[3].domain, "dpu") == 0 && r.mismatches[3].addr == 0x01004u);
+    char sum[384];
+    formatMismatchSummary(r, sum, sizeof sum);
+    CHECK(strstr(sum, "dsi0 addr=0x00000024 want=0x00001111 got=0x00002222 (count=6)") != nullptr);
+    CHECK(strstr(sum, "; dsi1 addr=0x00000028 want=0x00003333 got=0x00004444") != nullptr);
+    CHECK(strstr(sum, "; pll addr=0x00000010 want=0x0044005d got=0x00000000") != nullptr);
+    CHECK(strstr(sum, "; dpu addr=0x00001004 want=0xaaaaaaaa got=0xbbbbbbbb") != nullptr);
+    CHECK(strstr(sum, "0x00001008") == nullptr);
+    char small[32];
+    formatMismatchSummary(r, small, sizeof small);
+    CHECK(strlen(small) == sizeof small - 1u);
+    Report clean;
+    CHECK(formatMismatchSummary(clean, sum, sizeof sum) == 0u && sum[0] == '\0');
+    CHECK(formatFailReason(clean, "no snapshot", sum, sizeof sum) > 0u && strcmp(sum, "no snapshot") == 0);
+  }
+
+  // 2c. verifyPllSnapshot reports kPllOpmode when only opmode prevents pllRunning().
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    io.regs[kDispCc + cfg.pllBase[0] + kPllOpmode] = kPllStandby;
+    Report r;
+    CHECK(!verifyPllSnapshot(io, cfg, snap, r));
+    CHECK(r.mismatchCount == 1u);
+    CHECK(strcmp(r.mismatchDomain, "pll") == 0);
+    CHECK(r.mismatchAddr == cfg.pllBase[0] + kPllOpmode);
+    CHECK(r.mismatchWant == kPllRun && r.mismatchGot == kPllStandby);
+  }
+
+  // 2d. SleepReply classification keeps awake skips from poisoning fPanelNeedsWake.
+  {
+    CHECK(panel::classifySleepReply(true, true, false, false) == panel::SleepReply::kOk);
+    CHECK(panel::classifySleepReply(false, false, false, true) == panel::SleepReply::kBusy);
+    CHECK(panel::classifySleepReply(false, false, false, false) == panel::SleepReply::kNotReady);
+    CHECK(panel::classifySleepReply(false, false, true, false) == panel::SleepReply::kIoError);
+    CHECK(panel::classifySleepReply(false, true, false, true) == panel::SleepReply::kIoError);
   }
 
   // 3. Rollback on GDSC collapse timeout during powerOffWithRollback.

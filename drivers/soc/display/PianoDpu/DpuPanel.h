@@ -54,6 +54,21 @@ constexpr uint32_t kDmaDoneTimeoutUs = 50000, kDmaBusyTimeoutUs = 20000, kEngine
 constexpr uint32_t kPanelReplyTimeoutMs = 1500;
 
 // Owned by the request lock. If a dispatched transition failed, the caller may still have a wake to complete.
+enum class SleepReply : unsigned {
+  kOk = 0u,
+  kBusy = 1u,
+  kNotReady = 2u,
+  kIoError = 3u,
+};
+
+constexpr SleepReply classifySleepReply(bool ok, bool asleep, bool broken, bool busy)
+{
+  return ok                 ? SleepReply::kOk
+         : (asleep || broken) ? SleepReply::kIoError
+         : busy               ? SleepReply::kBusy
+                              : SleepReply::kNotReady;
+}
+
 struct RequestGate {
   bool ready = false;
   bool wakePending = false;
