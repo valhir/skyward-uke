@@ -101,10 +101,11 @@ static int gEdgeFrameRole = 0;   // 0 = off (default), 1 = work-interval thread-
 static int gEdgeThreePset = 0;   // 0 = off (default), 1 = diagnostic-only selectCluster() telemetry (csw cannot migrate threads)
 static int gBgQosEcorePin = 0;   // 0 = off (default), 1 = diagnostic-only BG/Util E-core pin telemetry (csw cannot migrate threads)
 static int gCpuidleGovEnable = 0;    // A4: 0 = legacy/disabled (default), 1 = predictive mode in gCpuidleGov (boot-arg piano-cpuidle-gov)
-static int gTimerRegistryEnable = 0; // A3: 0 = disabled (default), 1 = record periodic timer fires in gTimerRegistry (boot-arg muyu-timer-registry)
+static int gTimerRegistryEnable = 1; // A3: 1 = record periodic timer fires in gTimerRegistry by default (boot-arg muyu-timer-registry=0 disables)
 static int gTimerGovLoopSlot = -1;
 static struct muyu_cpuidle_gov gCpuidleGov;
 static struct muyu_timer_registry gTimerRegistry = MUYU_TIMER_REGISTRY_INIT;
+static uint32_t gParked = 0;
 static int gCpuCapEff = 0;   // 0 = use boot-arg muyu-cpufreq; 15..100 overrides dom0 (E-A520) ceiling
 static int gCpuCapPerf = 0;  // 0 = use boot-arg muyu-cpufreq-perf; 15..100 overrides dom1 (P-A720) ceiling
 static int gCpuCapPrime = 0; // 0 = use boot-arg muyu-cpufreq-prime; 15..100 overrides dom2 (Prime-X4) ceiling
@@ -492,7 +493,7 @@ static void logSmpSnapshot(const char *tag)
 
 static void formatDeciC(int32_t deci, char *buf, size_t n)
 {
-    if (deci < -2000) {
+    if (!isValidTempDeci(deci)) {
         snprintf(buf, n, "n/a");
         return;
     }
@@ -804,8 +805,8 @@ static Power readPower(bool performance)
         const int centi = property(svc, "Temperature", -10000);
         if (centi >= -4000 && centi <= 9000) p.battery = centi / 10;
         // Optional, explicitly unit-tagged. Never substitute battery or charger temperature.
-        const int die = property(svc, "PmicDieDeciC", -2049);
-        if (die >= -400 && die <= 1500) p.pmic = die;
+        const int die = property(svc, "PmicDieDeciC", kTempInvalidDeci);
+        if (isValidPmicDeci(die)) p.pmic = die;
         auto *obj = svc->copyProperty("PowerTelemetryData");
         if (auto *dict = OSDynamicCast(OSDictionary, obj)) {
             if (auto *n = OSDynamicCast(OSNumber, dict->getObject("SystemLoad")))
@@ -888,15 +889,17 @@ static int statusRead(struct sysctl_oid *, void *, int, struct sysctl_req *req)
     const auto &p = s.power;
     const int govSnapshot = __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED);
     const int powerModeSnapshot = __atomic_load_n(&gPowerMode, __ATOMIC_RELAXED);
+    char pmicBuf[16];
+    formatDeciOrNA(p.pmic, isValidPmicDeci(p.pmic), pmicBuf, sizeof(pmicBuf));
     char buf[768];
     const int len = snprintf(buf, sizeof(buf),
         "ms=%llu sample_ms=%u valid=%u soc=%d cpu=%d gpu=%d video=%d ddr=%d camera=%d modem=%d aoss=%d "
-        "battery=%d pmic=%d unit=deciC stage=%u band=%u gpuCap=%u critical=%u shutdown=%u fallback=%u "
+        "battery=%d pmic=%s unit=deciC stage=%u band=%u gpuCap=%u critical=%u shutdown=%u fallback=%u "
         "profile=%s ac=%d percent=%d load_mW=%lld battery_mW=%lld "
         "busy_valid=%u busy_pct=%u/%u/%u live_MHz=%u/%u/%u request_MHz=%u/%u/%u clamp_episodes=%u/%u/%u low_live=%u/%u/%u gov=%d power_mode=%d",
         (unsigned long long)s.timeMs, s.interval, unsigned(t.validCount), t.socMaxDeci, t.cpuMaxDeci,
         t.gpuMaxDeci, t.videoDeci, t.ddrDeci, t.cameraDeci, t.modemDeci, t.aossDeci,
-        p.battery, p.pmic, s.stage, s.band, s.cap, unsigned(s.critical), unsigned(s.shutdown), unsigned(s.fallback),
+        p.battery, pmicBuf, s.stage, s.band, s.cap, unsigned(s.critical), unsigned(s.shutdown), unsigned(s.fallback),
         profileName(s.mode), p.valid ? int(p.ac) : -1, p.percent, (long long)p.loadMw, (long long)p.batteryMw,
         unsigned(s.activity.hasBusyPct), unsigned(s.activity.eBusyPct), unsigned(s.activity.pBusyPct),
         unsigned(s.activity.xBusyPct), s.dom[0].live, s.dom[1].live, s.dom[2].live, s.dom[0].requested, s.dom[1].requested, s.dom[2].requested,
@@ -923,7 +926,7 @@ static void publish(IOService *svc, const Snapshot &s)
     number("Cpu2BusyPct", s.activity.xBusyPct);
     svc->setProperty("PowerValid", s.power.valid);
     svc->setProperty("OnAC", s.power.ac);
-    svc->setProperty("PmicTempValid", s.power.pmic != -2049);
+    svc->setProperty("PmicTempValid", isValidPmicDeci(s.power.pmic));
     number("LastInputSource", __atomic_load_n(&gLastInputSource, __ATOMIC_RELAXED));
     number("CpuGovernor", uint32_t(__atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED)));
     number("PowerMode", uint32_t(__atomic_load_n(&gPowerMode, __ATOMIC_RELAXED)));
@@ -954,7 +957,7 @@ static void publish(IOService *svc, const Snapshot &s)
     if (s.power.percent >= 0) number("BatteryPercent", uint32_t(s.power.percent));
     else svc->removeProperty("BatteryPercent");
     auto temperature = [svc](const char *key, int32_t value) {
-        if (value == -2049) svc->removeProperty(key);
+        if (value == kTempInvalidDeci) svc->removeProperty(key);
         else svc->setProperty(key, uint32_t(value), 32); // signed deci-C, including subzero readings
     };
     number("SampleIntervalMs", s.interval);
@@ -982,6 +985,8 @@ static void publish(IOService *svc, const Snapshot &s)
         number(key, s.dom[d].episodes);
         snprintf(key, sizeof(key), "Cpu%uLowLiveSamples", d);
         number(key, s.dom[d].lowLiveSamples);
+        snprintf(key, sizeof(key), "Cpu%uTransientLowSamples", d);
+        number(key, s.dom[d].transientLowSamples);
         snprintf(key, sizeof(key), "Cpu%uSchedLevelChanges", d);
         svc->setProperty(key, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
         snprintf(key, sizeof(key), "Cpu%uCswUpdates", d);
@@ -998,6 +1003,8 @@ static void publish(IOService *svc, const Snapshot &s)
         number(key, __atomic_load_n(&schedState.sched[d].maxLevel, __ATOMIC_RELAXED));
         snprintf(key, sizeof(key), "Cpu%uCommitFail", d);
         svc->setProperty(key, __atomic_load_n(&schedState.commitFail[d], __ATOMIC_RELAXED), 64);
+        snprintf(key, sizeof(key), "Cpu%uCommitSkip", d);
+        svc->setProperty(key, __atomic_load_n(&schedState.commitSkip[d], __ATOMIC_RELAXED), 64);
     }
 }
 
@@ -1005,27 +1012,28 @@ static void observeDomain(ClampMonitor &m, IOMemoryMap *map, unsigned d, uint64_
 {
     auto *r = map ? reinterpret_cast<const volatile uint32_t *>(map->getVirtualAddress()) : nullptr;
     uint32_t requested = 0, live = 0;
-    if (r && (r[kRegEnable / 4] & 1u)) {
-        live = ((r[kRegDomainState / 4] & 255u) * 192u + 5u) / 10u;
-        unsigned count = 0, last = 0;
-        for (; count < kMaxLut; ++count) {
-            const unsigned value = r[kRegFreqLut / 4 + count] & 255u;
-            if (!value || value == last) break;
-            last = value;
+    bool transient = false;
+    if (r) {
+        bool recentlyCommitted = false;
+        if (d < SchedState::kMaxDomains && __atomic_load_n(&gCpuGovernor, __ATOMIC_RELAXED) == 1) {
+            const uint64_t lastUpd = __atomic_load_n(&schedState.sched[d].lastUpdate, __ATOMIC_ACQUIRE);
+            uint64_t settleAbs = 0;
+            nanoseconds_to_absolutetime(1000000ull, &settleAbs); // 1 ms settling window
+            const uint64_t nowAbs = mach_absolute_time();
+            recentlyCommitted = (lastUpd != 0ull && nowAbs >= lastUpd && (nowAbs - lastUpd) < settleAbs);
         }
-        // As in applyCpuEpssMapped, a valid nonzero sibling vote also indicates per-core slots.
-        unsigned idx = 0;
-        for (unsigned i = 0; i < kEpssCores[d] && i < 4u; ++i) {
-            const unsigned vote = r[kRegPerfState / 4 + i] & 255u;
-            if (vote < count && vote > idx) idx = vote;
-        }
-        if (count) requested = ((r[kRegFreqLut / 4 + idx] & 255u) * 192u + 5u) / 10u;
+        sampleEpssDomainSnapshot(
+            [r](unsigned word) { return r[word]; },
+            kEpssCores[d], kMaxLut,
+            requested, live, transient,
+            [](uint32_t us) { IODelay(us); },
+            150u, recentlyCommitted);
     }
-    m.observe(now, requested, live, busy);
+    m.observe(now, requested, live, busy, transient);
 }
 
 static sm8750display::Follow gDisplay;
-static uint32_t gBlanked = 2, gGeneration, gParked;
+static uint32_t gBlanked = 2, gGeneration;
 static uint64_t gLastFrameMs;
 
 static void signalChange()
@@ -1257,8 +1265,8 @@ static void governorThread(void *context, wait_result_t)
                 applyBusSleepRelease();
             }
             if (__atomic_load_n(&gTimerRegistryEnable, __ATOMIC_RELAXED) != 0 && gTimerGovLoopSlot >= 0)
-            muyu_timer_record_fire(&gTimerRegistry, gTimerGovLoopSlot);
-        IOLockLock(wakeLock);
+                muyu_timer_record_fire(&gTimerRegistry, gTimerGovLoopSlot);
+            IOLockLock(wakeLock);
             if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
                 __atomic_store_n(&gThreadParked, 1u, __ATOMIC_RELEASE);
                 IOLockWakeup(wakeLock, &gThreadParked, true);
@@ -1286,11 +1294,16 @@ static void governorThread(void *context, wait_result_t)
         const bool wasDark = dark;
         const bool manualBlanked = __atomic_load_n(&gBlanked, __ATOMIC_ACQUIRE) == 1;
         dark = muyu_thermal::effectiveDark(gDisplay.dark(), manualBlanked, elapsedMs);
+        const bool enteringDark = dark && !wasDark;
         __atomic_store_n(&gParked, uint32_t(dark), __ATOMIC_RELEASE);
         if (dark != wasDark) {
             __atomic_store_n(&gLastFrameMs, 0ull, __ATOMIC_RELEASE);
-            if (dark)
+            if (dark) {
                 __atomic_store_n(&tracker.inputBoostUntilAbs, 0ull, __ATOMIC_RELEASE);
+                __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
+                frameRoleTracker.resetLeases();
+                tracker.resetDeadlineActive();
+            }
             touchActiveUntilMs = dark ? 0 : nowMs + 600;
             sustainedDragUntilMs = wsBusyUntilMs = 0;
             touchBurstCount = 0;
@@ -1388,7 +1401,7 @@ static void governorThread(void *context, wait_result_t)
         const Profile mode = applyPowerMode(profile(status.power, dark, low), powerMode);
         if (thermalEnabled && status.mode == Profile::Performance && mode != Profile::Performance) {
             // Immediately tighten caps when leaving Performance mode and re-sample on next wake.
-            if (status.sample.validCount > 0u && status.sample.socMaxDeci > -2000) {
+            if (status.sample.validCount > 0u && isValidTempDeci(status.sample.socMaxDeci)) {
                 const uint32_t nextBand = muyu_thermal::SmoothThermalState::stepSmoothBand(
                     smoothThermal.band, status.sample.socMaxDeci, false);
                 if (nextBand > smoothThermal.band) smoothThermal.band = nextBand;
@@ -1524,7 +1537,11 @@ static void governorThread(void *context, wait_result_t)
             } else if (critical || dark) {
                 __atomic_store_n(&tracker.compositorActiveUntilAbs, 0ull, __ATOMIC_RELEASE);
             }
-            for (unsigned d = 0; d < 3u; ++d) {
+            // Drop Prime-X4 (dom2) before P-A720 (dom1) when parking or clamping so APC1 SRB=1
+            // releases the shared rail vote cleanly before lowering the sibling domain.
+            const bool steppingDown = critical || dark;
+            for (unsigned i = 0; i < 3u; ++i) {
+                const unsigned d = steppingDown ? (2u - i) : i;
                 const auto &dom = schedState.domains[d];
                 if (!__atomic_load_n(&dom.count, __ATOMIC_ACQUIRE) || !schedState.ep[d].ready() || !schedState.fcLock[d])
                     continue;
@@ -1535,20 +1552,49 @@ static void governorThread(void *context, wait_result_t)
                     ? tracker.domainDemandKhz(schedState.domainMask[d], nowAbs, curKhz,
                                               schedState.maxKhz[d], thermalCapKhz, d)
                     : 0u;
-                FcGuard guard(schedState.fcLock[d]);
-                auto &ds = schedState.sched[d];
-                __atomic_store_n(&ds.maxLevel, uint32_t(ceilingIdx), __ATOMIC_RELEASE);
-                const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
-                const unsigned target = (critical || current > ceilingIdx)
-                    ? ceilingIdx
-                    : ds.clampLevel(governor::slowestAtLeast(dom, reqKhz));
-                const auto req = (critical || current > ceilingIdx)
-                    ? governor::FastRequest::Clamp
-                    : governor::FastRequest::Demand;
-                const int committed = ds.commitEpss(schedState.ep[d], dom, target, mach_absolute_time, req);
-                if (committed >= 0) {
-                    __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
-                    __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+                bool shouldDumpFloor = false;
+                const volatile uint32_t *regs = nullptr;
+                uint32_t hwLiveMhz = 0u, targetMhz = 0u;
+                {
+                    FcGuard guard(schedState.fcLock[d]);
+                    auto &ds = schedState.sched[d];
+                    __atomic_store_n(&ds.maxLevel, uint32_t(ceilingIdx), __ATOMIC_RELEASE);
+                    const unsigned current = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
+                    const unsigned demandIdx = ds.clampLevel(governor::slowestAtLeast(dom, reqKhz));
+                    const unsigned checkTarget = critical ? ceilingIdx : (dark ? 0u : demandIdx);
+                    regs = schedState.ep[d].regs;
+                    bool hwSlotAbove = false;
+                    for (unsigned s = 0; s < schedState.ep[d].slots && s < 4u; ++s) {
+                        const unsigned vote = regs[(kRegPerfState / 4u) + s] & 0xffu;
+                        if (vote < dom.count && vote > checkTarget) {
+                            hwSlotAbove = true;
+                            break;
+                        }
+                    }
+                    const uint32_t hwLiveLval = regs[kRegDomainState / 4u] & 0xffu;
+                    const uint32_t targetLval = dom.levels[checkTarget].value;
+                    hwLiveMhz = (hwLiveLval * 192u + 5u) / 10u;
+                    targetMhz = (targetLval * 192u + 5u) / 10u;
+                    const bool hwLiveAbove = (hwLiveLval > targetLval);
+                    bool useClamp = false;
+                    const unsigned target = governor::resolveLoopTarget(
+                        critical, dark, current, ceilingIdx, demandIdx,
+                        useClamp, enteringDark, hwSlotAbove, hwLiveAbove);
+                    const auto req = useClamp ? governor::FastRequest::Clamp : governor::FastRequest::Demand;
+                    governor::CommitResult res = governor::CommitResult::Skipped;
+                    const int committed = ds.commitEpss(schedState.ep[d], dom, target, mach_absolute_time, req, &res);
+                    if (committed >= 0) {
+                        __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
+                        __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+                    } else if (res == governor::CommitResult::Failed) {
+                        __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
+                    } else {
+                        __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
+                    }
+                    shouldDumpFloor = dark && hwLiveAbove;
+                }
+                if (shouldDumpFloor) {
+                    dumpEpssFloorRegistersOnce(d, regs, hwLiveMhz, targetMhz, elapsedMs >= 30000);
                 }
             }
             appliedTargets = desired;
@@ -1684,10 +1730,10 @@ bool MuyuThermal::start(IOService *provider)
     const int cpuidleGovBoot = MuyuConfig::get("piano-cpuidle-gov", uint32_t(0)) != 0u ? 1 : 0;
     __atomic_store_n(&gCpuidleGovEnable, cpuidleGovBoot, __ATOMIC_RELEASE);
     muyu_cpuidle_gov_set_mode(&gCpuidleGov, uint32_t(cpuidleGovBoot));
-    const int timerRegBoot = MuyuConfig::get("muyu-timer-registry", uint32_t(0)) != 0u ? 1 : 0;
+    const int timerRegBoot = MuyuConfig::get("muyu-timer-registry", uint32_t(1)) != 0u ? 1 : 0;
     __atomic_store_n(&gTimerRegistryEnable, timerRegBoot, __ATOMIC_RELEASE);
     gTimerGovLoopSlot = muyu_timer_register(&gTimerRegistry, "thermal.gov_loop", "MuyuThermal",
-                                            250000u, 25000u, false, true);
+                                            250000u, 25000u, false, timerRegBoot != 0);
     if (__atomic_load_n(&gCpuGovernorBootPending, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gCpuDeadlineDvfs, __ATOMIC_RELAXED) ||
         __atomic_load_n(&gEdgeThreePset, __ATOMIC_RELAXED)) {
@@ -1851,13 +1897,26 @@ bool MuyuThermal::start(IOService *provider)
     gCpuidleGovStatsOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gCpuidleGovStatsOid);
 
+    auto timerRegistryCtl = [](struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) -> int {
+        auto *slot = static_cast<int *>(arg1);
+        int value = __atomic_load_n(slot, __ATOMIC_RELAXED);
+        const int error = sysctl_handle_int(oidp, &value, 0, req);
+        if (error || !req->newptr)
+            return error;
+        if (value < 0 || value > 1)
+            return EINVAL;
+        __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+        if (gTimerGovLoopSlot >= 0)
+            muyu_timer_set_active(&gTimerRegistry, gTimerGovLoopSlot, value != 0);
+        return 0;
+    };
     gTimerRegistryOid.oid_parent = &sysctl__machdep_children;
     gTimerRegistryOid.oid_number = OID_AUTO;
     gTimerRegistryOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
     gTimerRegistryOid.oid_name = "muyu_timer_registry";
     gTimerRegistryOid.oid_arg1 = &gTimerRegistryEnable;
     gTimerRegistryOid.oid_arg2 = 0;
-    gTimerRegistryOid.oid_handler = boolCtl;
+    gTimerRegistryOid.oid_handler = timerRegistryCtl;
     gTimerRegistryOid.oid_fmt = "I";
     gTimerRegistryOid.oid_descr = "A3 periodic timer registry fire recording (0=disabled, 1=enabled)";
     gTimerRegistryOid.oid_version = SYSCTL_OID_VERSION;

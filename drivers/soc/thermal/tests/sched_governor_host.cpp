@@ -410,6 +410,7 @@ void IOSleep(unsigned)
 }
 
 int gCpuGovernor = 1;
+static uint32_t gParked = 0;
 
 #include "../SchedulerCallbacks.inc"
 
@@ -1345,6 +1346,109 @@ void testSm8635PartialDomainAndBootGovActivationLock()
     runScenario(true);  // all-domains-ready on initial probe
 }
 
+void testCommitResultAccountingParkAndGating()
+{
+    Sm8635EpssHarness hw;
+    gParked = 0;
+    gCpuGovernor = 1;
+    gEdgeFrameRole = 1;
+    gCpuDeadlineDvfs = 1;
+    clockNow = 1000000;
+
+    // 1. CommitResult separates Applied, Skipped, and Failed.
+    auto &dom = schedState.domains[0];
+    auto &ds = schedState.sched[0];
+    ds.upRateLimitAbs = 500;
+    ds.downRateLimitAbs = 5000;
+    ds.maxLevel = dom.count - 1;
+    ds.nextLevel = 2;
+    ds.lastUpdate = clockNow;
+
+    governor::CommitResult res = governor::CommitResult::Failed;
+    // Same level with Demand -> Skipped (NOT Failed).
+    CHECK(ds.commitEpss(schedState.ep[0], dom, 2, [] { return clockNow; },
+                        governor::FastRequest::Demand, &res) < 0);
+    CHECK(res == governor::CommitResult::Skipped);
+    // RiseOnly with lower level -> Skipped.
+    CHECK(ds.commitEpss(schedState.ep[0], dom, 1, [] { return clockNow; },
+                        governor::FastRequest::RiseOnly, &res) < 0);
+    CHECK(res == governor::CommitResult::Skipped);
+    // Inside rate-limit window -> Skipped.
+    clockNow += 100;
+    CHECK(ds.commitEpss(schedState.ep[0], dom, 4, [] { return clockNow; },
+                        governor::FastRequest::Demand, &res) < 0);
+    CHECK(res == governor::CommitResult::Skipped);
+    // Unready channel -> Failed.
+    governor::EpssChannel badEp{};
+    clockNow += 1000;
+    CHECK(ds.commitEpss(badEp, dom, 4, [] { return clockNow; },
+                        governor::FastRequest::Demand, &res) < 0);
+    CHECK(res == governor::CommitResult::Failed);
+    // Out-of-bounds level with maxLevel raised -> Failed.
+    ds.maxLevel = 99;
+    CHECK(ds.commitEpss(schedState.ep[0], dom, 99, [] { return clockNow; },
+                        governor::FastRequest::Clamp, &res) < 0);
+    CHECK(res == governor::CommitResult::Failed);
+    ds.maxLevel = dom.count - 1;
+
+    // 2. Clamp bypasses rate limit AND nextLevel==target equality to force all slots to OPP 0.
+    hw.regs[0][(0x320u / 4u) + 0] = 5;
+    hw.regs[0][(0x320u / 4u) + 1] = 7;
+    hw.regs[0][(0x320u / 4u) + 2] = 9;
+    ds.nextLevel = 0;
+    ds.lastUpdate = clockNow; // inside downRateLimitAbs
+    CHECK(ds.commitEpss(schedState.ep[0], dom, 0, [] { return clockNow; },
+                        governor::FastRequest::Clamp, &res) == 0);
+    CHECK(res == governor::CommitResult::Applied);
+    CHECK(hw.perfSlot(0, 0) == 0);
+    CHECK(hw.perfSlot(0, 1) == 0);
+    CHECK(hw.perfSlot(0, 2) == 0);
+
+    // 3. resolveLoopTarget covers enteringDark, sticky high currentLevel, drifted HW slot,
+    //    sticky HW live frequency, idle parked no-op, and critical override.
+    bool useClamp = false;
+    CHECK(governor::resolveLoopTarget(false, true, 0, 3, 5, useClamp, true, false, false) == 0u && useClamp);
+    CHECK(governor::resolveLoopTarget(false, true, 3, 3, 5, useClamp, false, false, false) == 0u && useClamp);
+    CHECK(governor::resolveLoopTarget(false, true, 0, 3, 0, useClamp, false, true, false) == 0u && useClamp);
+    CHECK(governor::resolveLoopTarget(false, true, 0, 3, 0, useClamp, false, false, true) == 0u && useClamp);
+    CHECK(governor::resolveLoopTarget(false, true, 0, 3, 0, useClamp, false, false, false) == 0u && !useClamp);
+    CHECK(governor::resolveLoopTarget(true, false, 0, 0, 8, useClamp, false, false, false) == 0u && useClamp);
+    CHECK(governor::resolveLoopTarget(false, false, 2, 10, 6, useClamp, false, false, false) == 6u && !useClamp);
+    CHECK(governor::resolveLoopTarget(false, false, 9, 5, 6, useClamp, false, false, false) == 5u && useClamp);
+
+    // 4. workIntervalNotify while gParked=1 records telemetry but must NOT grant lease or raise freq.
+    gParked = 1;
+    currentCpuNumber = 4; // dom1
+    schedState.sched[1].nextLevel = 0;
+    schedState.sched[1].maxLevel = 3;
+    schedState.sched[1].lastUpdate = 0;
+    hw.regs[1][0x320u / 4u] = 0;
+    const uint64_t beforeNotify = tracker.deadline[1].notifyCount;
+    const uint64_t beforeGrants = frameRoleTracker.leaseGrants;
+    struct perfcontrol_work_interval wi{};
+    wi.create_flags = governor::kWiTypeCaRenderServer;
+    wi.start = clockNow;
+    wi.deadline = clockNow + 8000;
+    wi.finish = 0;
+    workIntervalNotify(nullptr, &wi);
+    CHECK(tracker.deadline[1].notifyCount == beforeNotify + 1);
+    CHECK(frameRoleTracker.leaseGrants == beforeGrants);
+    CHECK(schedState.sched[1].nextLevel == 0);
+    CHECK(hw.perfSlot(1, 0) == 0);
+    CHECK(schedState.commitFail[1] == 0);
+
+    // 5. boostInputNow when unready channel fails increments commitFail; benign skip does not.
+    gParked = 0;
+    gEdgeFrameRole = 0;
+    gCpuDeadlineDvfs = 0;
+    schedState.sched[0].nextLevel = 0;
+    schedState.sched[0].lastUpdate = 0;
+    boostInputNow();
+    CHECK(schedState.commitFail[0] == 0);
+    CHECK(hw.perfSlot(0, 0) > 0);
+    frameRoleTracker.resetLeases();
+}
+
 }  // namespace sm8635_callbacks
 }  // namespace
 
@@ -1370,6 +1474,7 @@ int main()
     sm8635_callbacks::testSm8635EdgeFrameRole();
     sm8635_callbacks::testSm8635EdgeThreePsetAndBgQosPin();
     sm8635_callbacks::testSm8635PartialDomainAndBootGovActivationLock();
+    sm8635_callbacks::testCommitResultAccountingParkAndGating();
 
     std::puts("sched_governor_host: ALL PASSED");
     return 0;

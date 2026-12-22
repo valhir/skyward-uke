@@ -23,6 +23,7 @@ struct SchedState {
     uint64_t cswUpdates[kMaxDomains]{};
     uint64_t cswSeen[kMaxDomains]{};
     uint64_t commitFail[kMaxDomains]{};
+    uint64_t commitSkip[kMaxDomains]{};
     uint64_t cswCpuIdBad = 0;
     uint64_t inputBoostDurationAbs = 0;
     uint64_t inputBoosts = 0;
@@ -148,14 +149,17 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
             !schedGovernorActive() ||
             !schedState.ep[d].ready()) return;
         const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
+        governor::CommitResult res = governor::CommitResult::Skipped;
         const int appliedTarget = ds.commitEpss(schedState.ep[d], schedState.domains[d], target,
-                                                mach_absolute_time, request);
+                                                mach_absolute_time, request, &res);
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
-        } else {
+        } else if (res == governor::CommitResult::Failed) {
             __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
         }
     };
     if (quantum) {
@@ -223,14 +227,15 @@ void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     const uint32_t maxKhz = schedState.maxKhz[domIdx];
     tracker.recordWorkInterval(domIdx, now, wi->create_flags, wi->start, wi->finish, wi->deadline,
                                wi->next_start, curKhz, maxKhz);
+    const bool parked = __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u;
     const governor::FrameRole wiRole = governor::classifyFrameRole(wi->create_flags, wi->qos_class, false);
     const uint64_t wiLeaseAbs = tracker.halfLife; // ~32 ms (~2 frames @ 60 Hz / ~4 @ 120 Hz)
-    frameRoleTracker.noteRole(domIdx, wiRole, now, wiLeaseAbs, edgeFrameRoleActive() && wi->finish == 0ull);
+    frameRoleTracker.noteRole(domIdx, wiRole, now, wiLeaseAbs, !parked && edgeFrameRoleActive() && wi->finish == 0ull);
     if (edgeFrameRoleActive() && wi->finish != 0ull && wi->next_start == 0ull)
         frameRoleTracker.revokeRole(domIdx, wiRole);
     const bool dlOn = deadlineDvfsActive();
     const bool roleOn = edgeFrameRoleActive();
-    if ((!dlOn && !roleOn) || !schedGovernorActive() ||
+    if (parked || (!dlOn && !roleOn) || !schedGovernorActive() ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&schedState.domains[domIdx].count, __ATOMIC_ACQUIRE) ||
         !schedState.fcLock[domIdx]) return;
@@ -250,17 +255,21 @@ void workIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
     FcGuard guard(schedState.fcLock[domIdx]);
     if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u ||
         !schedGovernorActive() ||
         (!deadlineDvfsActive() && !edgeFrameRoleActive()) ||
         !schedState.ep[domIdx].ready()) return;
+    governor::CommitResult res = governor::CommitResult::Skipped;
     const int appliedTarget = ds.commitEpss(schedState.ep[domIdx], schedState.domains[domIdx], target,
-                                            mach_absolute_time, governor::FastRequest::RiseOnly);
+                                            mach_absolute_time, governor::FastRequest::RiseOnly, &res);
     if (appliedTarget >= 0) {
         __atomic_store_n(&schedState.curKhz[domIdx], schedState.domains[domIdx].levels[appliedTarget].khz,
                          __ATOMIC_RELEASE);
         __atomic_fetch_add(&schedState.levelChanges[domIdx], 1u, __ATOMIC_RELAXED);
-    } else {
+    } else if (res == governor::CommitResult::Failed) {
         __atomic_fetch_add(&schedState.commitFail[domIdx], 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&schedState.commitSkip[domIdx], 1u, __ATOMIC_RELAXED);
     }
 }
 
@@ -284,15 +293,19 @@ void boostInputNow() {
         FcGuard guard(schedState.fcLock[d]);
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gParked, __ATOMIC_ACQUIRE) != 0u ||
             !schedGovernorActive() ||
             !schedState.ep[d].ready()) continue;
+        governor::CommitResult res = governor::CommitResult::Skipped;
         const int appliedTarget = ds.commitEpss(schedState.ep[d], dom, target,
-                                                mach_absolute_time, governor::FastRequest::RiseOnly);
+                                                mach_absolute_time, governor::FastRequest::RiseOnly, &res);
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-        } else {
+        } else if (res == governor::CommitResult::Failed) {
             __atomic_fetch_add(&schedState.commitFail[d], 1u, __ATOMIC_RELAXED);
+        } else {
+            __atomic_fetch_add(&schedState.commitSkip[d], 1u, __ATOMIC_RELAXED);
         }
     }
 }

@@ -8,7 +8,7 @@ namespace muyu_thermal {
 enum class Profile { Unknown, AC, Performance, Battery, Low, Park };
 struct Power {
     bool valid = false, ac = false, low = false, high = false;
-    int32_t percent = -1, battery = -2049, pmic = -2049;
+    int32_t percent = -1, battery = kTempInvalidDeci, pmic = kTempInvalidDeci;
     int64_t loadMw = 0, batteryMw = 0;
 };
 
@@ -102,8 +102,11 @@ inline uint32_t applyPowerModeGpuCap(uint32_t thermalGpuCap, int powerMode) {
     return thermalGpuCap;
 }
 
+// Battery and unknown telemetry stay responsive (matching AC) instead of silently
+// slashing P/X4 to 70%/60% on unplug. Users select Low (48/48/40) or High (100/100/100)
+// via kern.muyu_power_mode; low-battery hysteresis and all thermal caps still win.
 inline CpuEpssTargets limitTargets(CpuEpssTargets requested, Profile mode) {
-    CpuEpssTargets limits{{100, 70, 60}}; // battery and unavailable telemetry
+    CpuEpssTargets limits{{100, 85, 80}}; // battery and unavailable telemetry
     switch (mode) {
         case Profile::Park: limits = {{25, 20, 15}}; break;
         case Profile::Low: limits = {{48, 48, 40}}; break;
@@ -152,12 +155,21 @@ struct Protection {
 };
 
 // Count episodes, not polling ticks. DOMAIN_STATE alone cannot identify the limiter.
-// lowLiveSamples also counts raw live < 80% request samples independent of busy%.
+// lowLiveSamples counts non-transient live < 80% request samples independent of busy%;
+// transientLowSamples counts samples observed mid-transition or torn across concurrent writes.
 struct ClampMonitor {
-    uint32_t requested = 0, live = 0, episodes = 0, lowLiveSamples = 0;
+    uint32_t requested = 0, live = 0, episodes = 0, lowLiveSamples = 0, transientLowSamples = 0;
     bool pending = false, clamped = false;
     uint64_t firstLow = 0, last = 0;
-    void observe(uint64_t now, uint32_t req, uint32_t actual, bool busy) {
+    void observe(uint64_t now, uint32_t req, uint32_t actual, bool busy, bool transient = false) {
+        if (transient) {
+            if (req > 0 && actual > 0 && actual * 100u < req * 80u) ++transientLowSamples;
+            requested = req;
+            live = actual;
+            last = now;
+            pending = clamped = false;
+            return;
+        }
         if (req > 0 && actual > 0 && actual * 100u < req * 80u) ++lowLiveSamples;
         if (req != requested || now < last || now - last > 1500) pending = clamped = false;
         requested = req;
@@ -175,4 +187,80 @@ struct ClampMonitor {
         } else if (!clamped) pending = false;
     }
 };
+
+// Read EPSS PERF_STATE before DOMAIN_STATE so a concurrent gov=1 switch does not tear
+// the pair into (old low live, new high request). When live < 80% of request, re-sample
+// once after a short settle delay and flag concurrent transitions or just-issued commits
+// as transient rather than polluting lowLiveSamples or ClampMonitor episodes.
+template <typename ReadFn, typename DelayFn>
+inline bool sampleEpssDomainSnapshot(ReadFn &&readWord, unsigned coreCount, unsigned maxLut,
+                                     uint32_t &requestedMhz, uint32_t &liveMhz, bool &transient,
+                                     DelayFn &&delayUs, uint32_t settleDelayUs = 150u,
+                                     bool recentlyCommitted = false) {
+    static constexpr unsigned kEnableWord = 0x000u / 4u;
+    static constexpr unsigned kDomStateWord = 0x020u / 4u;
+    static constexpr unsigned kLutWord = 0x100u / 4u;
+    static constexpr unsigned kPerfWord = 0x320u / 4u;
+    requestedMhz = 0;
+    liveMhz = 0;
+    transient = false;
+    if (!(readWord(kEnableWord) & 1u)) return false;
+
+    auto readOnce = [&](uint32_t &reqOut, uint32_t &liveOut) {
+        unsigned count = 0, last = 0;
+        for (; count < maxLut; ++count) {
+            const unsigned value = readWord(kLutWord + count) & 0xffu;
+            if (!value || value == last) break;
+            last = value;
+        }
+        unsigned idx = 0;
+        for (unsigned i = 0; i < coreCount && i < 4u; ++i) {
+            const unsigned vote = readWord(kPerfWord + i) & 0xffu;
+            if (vote < count && vote > idx) idx = vote;
+        }
+        reqOut = count ? (((readWord(kLutWord + idx) & 0xffu) * 192u + 5u) / 10u) : 0u;
+        liveOut = ((readWord(kDomStateWord) & 0xffu) * 192u + 5u) / 10u;
+    };
+
+    readOnce(requestedMhz, liveMhz);
+    if (requestedMhz > 0u && liveMhz > 0u && liveMhz * 100u < requestedMhz * 80u) {
+        if (settleDelayUs > 0u) delayUs(settleDelayUs);
+        uint32_t req2 = 0, live2 = 0;
+        readOnce(req2, live2);
+        if (req2 != requestedMhz || (recentlyCommitted && live2 * 100u < req2 * 80u)) {
+            transient = true;
+        }
+        requestedMhz = req2;
+        liveMhz = live2;
+    }
+    return true;
+}
+
+inline int formatDeciOrNA(int32_t deci, bool valid, char *buf, size_t n) {
+    if (!buf || !n) return 0;
+    if (!valid) {
+        static constexpr char kNa[] = "n/a";
+        size_t i = 0;
+        for (; i + 1u < n && kNa[i]; ++i) buf[i] = kNa[i];
+        buf[i] = '\0';
+        return int(i);
+    }
+    char rev[16];
+    size_t r = 0;
+    const bool neg = deci < 0;
+    uint64_t mag = neg ? uint64_t(-(int64_t(deci))) : uint64_t(deci);
+    if (mag == 0u) {
+        rev[r++] = '0';
+    } else {
+        while (mag > 0u) {
+            rev[r++] = char('0' + (mag % 10u));
+            mag /= 10u;
+        }
+    }
+    size_t pos = 0;
+    if (neg && pos + 1u < n) buf[pos++] = '-';
+    while (r > 0u && pos + 1u < n) buf[pos++] = rev[--r];
+    buf[pos] = '\0';
+    return int(pos);
+}
 } // namespace muyu_thermal

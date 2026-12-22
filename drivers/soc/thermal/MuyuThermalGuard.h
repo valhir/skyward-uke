@@ -24,8 +24,19 @@ static constexpr int32_t kCriticalDeci = 1070;
 static constexpr uint32_t kTsensStatusBase = 0xa0u;
 static constexpr uint32_t kTsensValidBit = 1u << 21;
 static constexpr uint32_t kTsensTempMask = 0xfffu;
+static constexpr int32_t kTempInvalidDeci = -2049;  // below 12-bit signed min (-2048)
+static constexpr int32_t kPmicMinDeci = -400;       // -40.0 C
+static constexpr int32_t kPmicMaxDeci = 1500;       // 150.0 C
 static constexpr int32_t kMinPlausibleDeci = -200;   // -20.0 C
 static constexpr int32_t kMaxPlausibleDeci = 1400;   // 140.0 C
+
+static inline bool isValidTempDeci(int32_t deci) {
+    return deci != kTempInvalidDeci && deci > -2000;
+}
+
+static inline bool isValidPmicDeci(int32_t deci) {
+    return deci != kTempInvalidDeci && deci >= kPmicMinDeci && deci <= kPmicMaxDeci;
+}
 
 // Hysteresis thresholds in deci-Celsius (well below SM8635 95 C GPU passive / 110 C CPU passive / 115 C critical reset).
 static constexpr int32_t kWarmSocEnter = 920;    // 92.0 C
@@ -99,11 +110,11 @@ static inline bool frameDemand(uint64_t before, uint64_t after, uint64_t dtMs, u
 }
 
 struct ThermalSample {
-    int32_t socMaxDeci = -2049;
-    int32_t cpuMaxDeci = -2049;
-    int32_t gpuMaxDeci = -2049;
-    int32_t videoDeci = -2049, ddrDeci = -2049, cameraDeci = -2049;
-    int32_t modemDeci = -2049, aossDeci = -2049;
+    int32_t socMaxDeci = kTempInvalidDeci;
+    int32_t cpuMaxDeci = kTempInvalidDeci;
+    int32_t gpuMaxDeci = kTempInvalidDeci;
+    int32_t videoDeci = kTempInvalidDeci, ddrDeci = kTempInvalidDeci, cameraDeci = kTempInvalidDeci;
+    int32_t modemDeci = kTempInvalidDeci, aossDeci = kTempInvalidDeci;
     uint64_t criticalMask = 0;  // VALID samples only, packed 14 + 16 + 5
     uint64_t verifiedMask = 0;
     uint8_t hottestCtrl = 0;
@@ -189,7 +200,7 @@ struct ThermalGuardState {
     uint32_t invalidStreak = 0;
     bool everValid = false;
     bool unreadableActive = false;
-    int32_t peakDeci = -2049;
+    int32_t peakDeci = kTempInvalidDeci;
 
     static inline uint32_t stepDomain(uint32_t cur, int32_t temp, int32_t wEnter, int32_t wExit,
                                       int32_t hEnter, int32_t hExit, int32_t eEnter, int32_t eExit) {
@@ -403,7 +414,7 @@ struct SmoothThermalState {
     CpuEpssTargets update(const ThermalSample &sample, const ThermalDecision &hardDec,
                           bool perfProfile = false) {
         if (hardDec.cpuPct == 0u) return CpuEpssTargets{{0u, 0u, 0u}};
-        if (sample.validCount > 0u && sample.socMaxDeci > -2000) {
+        if (sample.validCount > 0u && isValidTempDeci(sample.socMaxDeci)) {
             band = stepSmoothBand(band, sample.socMaxDeci, perfProfile);
         }
         if (hardDec.cpuPct == kEmergCpuPct) {
@@ -645,8 +656,8 @@ struct ThermalChargeState {
             desiredCapMa = kUncappedMa;
             return throttled;
         }
-        const bool socValid = socMaxDeci > -2000;
-        const bool batValid = batteryDeci > -2000;
+        const bool socValid = isValidTempDeci(socMaxDeci);
+        const bool batValid = isValidTempDeci(batteryDeci);
         if (!throttled) {
             const bool hot = (socValid && socMaxDeci >= kEnterSocDeci) ||
                              (batValid && batteryDeci >= kEnterBatteryDeci);
