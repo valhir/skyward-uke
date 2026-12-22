@@ -74,8 +74,12 @@ struct MockIo {
   bool rscVoteState = true;
   bool forcePllNoLock = false;
   bool forceGdscDownTimeout = false;
+  bool forceGdscUpTimeout = false;
   bool forceVbifHaltTimeout = false;
   bool forceRscDropFail = false;
+  int forceDcsFailCmd = -1;
+  bool mdpBranchOffBeforePark = false;
+  bool sawDpuWriteAfterGdscFail = false;
   bool corruptDpuOnWrite = false;
   uint64_t corruptDpuAddr = 0;
   uint32_t corruptDpuVal = 0xdeadbeefu;
@@ -85,6 +89,7 @@ struct MockIo {
   bool wipeOnRscDrop = true;
   ColdConfig cfg{};
   uint32_t lastDsiCmd[2] = {};
+  unsigned tpgWordIdx = 0;
   uint32_t pllLockPolls = 0;
 
   uint32_t rd(uint64_t pa)
@@ -92,6 +97,7 @@ struct MockIo {
     if (corruptPllOnRead && pa == corruptPllAddr && rscVoteState) return corruptPllVal;
     for (unsigned l = 0; l < 2u; ++l) {
       if (pa == kDsi[l] + kDsiIntrCtrl) {
+        if (forceDcsFailCmd >= 0 && int(lastDsiCmd[0]) == forceDcsFailCmd) return regs[pa] & ~panel::kIntDmaDone;
         return regs[pa] | panel::kIntDmaDone;
       }
       if (pa == kDsiPll[l] + kPllStatusOne) {
@@ -108,11 +114,12 @@ struct MockIo {
     if (cfg.gdscCfgOff && pa == kDispCc + cfg.gdscCfgOff) {
       const bool collapsed = (regs[kDispCc + kCcMdssGdsc] & kGdscCollapse) != 0u;
       if (collapsed) return forceGdscDownTimeout ? 0u : kGdscCfgDown;
-      return kGdscCfgUp;
+      return forceGdscUpTimeout ? 0u : kGdscCfgUp;
     }
     if (pa == kDispCc + kCcMdssGdsc && !cfg.gdscCfgOff) {
       const bool collapsed = (regs[pa] & kGdscCollapse) != 0u;
-      return collapsed ? (regs[pa] & ~(1u << 31)) : (regs[pa] | (1u << 31));
+      if (collapsed) return forceGdscDownTimeout ? (regs[pa] | (1u << 31)) : (regs[pa] & ~(1u << 31));
+      return forceGdscUpTimeout ? (regs[pa] & ~(1u << 31)) : (regs[pa] | (1u << 31));
     }
     for (unsigned p = 0; p < 2u; ++p) {
       if ((cfg.pllMask & (1u << p)) && pa == kDispCc + cfg.pllBase[p] + kPllMode) {
@@ -150,16 +157,26 @@ struct MockIo {
     for (unsigned i = 0; i < 3u; ++i) {
       if (pa == pinIo(kO81Pins[i])) pinLog.push_back({kO81Pins[i], (v & kPinOut) != 0u});
     }
-    // Capture DCS command byte sent on DSI0 FIFO (header word 0 carries last-flag bit 31).
+    if (pa == kDsi[0] + slices::kDsiTpgCtrl) tpgWordIdx = 0;
+    // Capture DCS command byte sent on DSI0 FIFO (word 0 is header; word 1 byte 0 is cmd for long writes).
     if (pa == kDsi[0] + slices::kDsiTpgFifo && dcsLog.size() < 256u) {
-      if ((v & 0x80000000u) != 0u) {
+      if (tpgWordIdx == 0u) {
         lastDsiCmd[0] = (v & 0x40000000u) ? 0x100u : (v & 0xffu);
-      } else if (lastDsiCmd[0] == 0x100u) {
+      } else if (tpgWordIdx == 1u && lastDsiCmd[0] == 0x100u) {
         lastDsiCmd[0] = v & 0xffu;
       }
+      ++tpgWordIdx;
+    }
+    if (forceGdscUpTimeout && pa >= kMdp && pa < kMdp + kMdpBytes) sawDpuWriteAfterGdscFail = true;
+    if (pa == kDispCc + cfg.rcg[kRcgMdp] + 4u && v == 0u) {
+      mdpBranchOffBeforePark = (regs[kDispCc + kCcMdp] & kCbcrEnable) == 0u;
     }
     if (pa == kDsi[0] + slices::kDsiTrigDma && v == 1u) {
       dcsLog.push_back(uint8_t(lastDsiCmd[0]));
+      if (forceDcsFailCmd >= 0 && int(lastDsiCmd[0]) == forceDcsFailCmd) {
+        // Omit kIntDmaDone to simulate a failed DCS transfer on this command.
+        regs[kDsi[0] + kDsiIntrCtrl] &= ~panel::kIntDmaDone;
+      }
     }
     // Auto-clear RCG update bit.
     for (unsigned r = 0; r < kRcgCount; ++r) {
@@ -187,6 +204,10 @@ struct MockIo {
         regs[kDispCc + cfg.pllBase[p] + kPllMode] = kPllPcalNotDone;
         regs[kDispCc + cfg.pllBase[p] + kPllOpmode] = 0u;
         for (unsigned k = 0; k < kPllWordCount; ++k) regs[kDispCc + cfg.pllBase[p] + kPllWords[k]] = 0u;
+      }
+      for (unsigned r = 0; r < kRcgCount; ++r) {
+        if (!cfg.rcg[r]) continue;
+        for (unsigned k = 0; k < 3u; ++k) regs[kDispCc + cfg.rcg[r] + 8u + 4u * k] = 0u;
       }
       for (unsigned k = 0; k < kDpu.n; ++k) regs[kMdss + kDpu.off[k]] = 0u;
     }
@@ -220,7 +241,13 @@ void seedSm8635State(MockIo &io, const ColdConfig &cfg)
   io.regs[kDispCc + kCcMdssGdsc] = (1u << 31) | kGdscHwCtrl;
   io.regs[kGcc + kGccDispHfAxi] = kCbcrEnable;
   io.regs[kDispCc + cfg.rcg[kRcgMdp] + 4u] = (1u << kRcgSrcShift) | 3u;   // PLL0
+  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 8u] = 0x11u;
+  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 12u] = 0x22u;
+  io.regs[kDispCc + cfg.rcg[kRcgMdp] + 16u] = 0x33u;
   io.regs[kDispCc + cfg.rcg[kRcgAhb] + 4u] = (4u << kRcgSrcShift) | 1u;   // PLL1
+  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 8u] = 0x44u;
+  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 12u] = 0x55u;
+  io.regs[kDispCc + cfg.rcg[kRcgAhb] + 16u] = 0x66u;
   for (unsigned p = 0; p < 2u; ++p) {
     io.regs[kDispCc + cfg.pllBase[p] + kPllMode] = kPllResetN | kPllOutctrl | kPllLockDet;
     io.regs[kDispCc + cfg.pllBase[p] + kPllOpmode] = kPllRun;
@@ -414,6 +441,7 @@ void testFullColdOffOnAndSnapshotVerify()
   CHECK(off.ok);
   CHECK(off.reached == kMdssDepth);
   CHECK(off.rscVoteDropped);
+  CHECK(io.mdpBranchOffBeforePark);
   CHECK(!io.rscVoteState && !io.vddioState);
   CHECK(io.dcsLog.size() == 3u && io.dcsLog[0] == 0x28u && io.dcsLog[1] == 0x10u && io.dcsLog[2] == 0x4fu);
   CHECK(io.pinLog.size() == 3u);
@@ -444,6 +472,12 @@ void testFullColdOffOnAndSnapshotVerify()
   CHECK(io.dcsLog[kO81InitCommandCount120 - 2u] == 0xb3u);
   CHECK(io.dcsLog[kO81InitCommandCount120 - 1u] == 0xb2u);
   CHECK(io.dcsLog[kO81InitCommandCount120] == 0x11u && io.dcsLog[kO81InitCommandCount120 + 1u] == 0x29u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgMdp] + 8u] == 0x11u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgMdp] + 12u] == 0x22u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgMdp] + 16u] == 0x33u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 8u] == 0x44u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 12u] == 0x55u);
+  CHECK(io.regs[kDispCc + cfg.rcg[kRcgAhb] + 16u] == 0x66u);
   CHECK(io.refused.empty());
 }
 
@@ -577,7 +611,7 @@ void testSnapshotMismatchAndRollback()
     CHECK(io.rscVoteState && io.vddioState);
   }
 
-  // 4. Lucid EVO PLL lock timeout fails cleanly without leaving OUTCTRL asserted.
+  // 4. Lucid EVO PLL lock timeout fails cleanly without leaving OUTCTRL asserted or PLL in RUN, and marks fallbackToLight.
   {
     MockIo io;
     seedSm8635State(io, cfg);
@@ -588,7 +622,43 @@ void testSnapshotMismatchAndRollback()
     io.forcePllNoLock = true;
     const Report on = powerOn(io, cfg, snap, kMdssDepth);
     CHECK(!on.ok);
+    CHECK(on.fallbackToLight);
     CHECK(!(io.regs[kDispCc + cfg.pllBase[0] + kPllMode] & kPllOutctrl));
+    CHECK(io.regs[kDispCc + cfg.pllBase[0] + kPllOpmode] == kPllStandby);
+  }
+
+  // 5. MDSS GDSC power-up timeout fails cleanly, marks fallbackToLight, and never writes DPU registers behind dead GDSC.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.forceGdscUpTimeout = true;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(on.fallbackToLight);
+    CHECK(!io.sawDpuWriteAfterGdscFail);
+  }
+
+  // 6. O81 init command failure during wake aborts before 0x11/0x29 and marks fallbackToLight.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.dcsLog.clear();
+    io.forceDcsFailCmd = 0x91;   // DSC PPS command inside the 106-command O81 table
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok);
+    CHECK(on.fallbackToLight);
+    CHECK(on.dcsFailed >= 1u);
+    CHECK(on.lastDcs == 0x91u);
+    CHECK(!io.dcsLog.empty() && io.dcsLog.back() == 0x91u);
+    CHECK(io.dcsLog.size() < kO81InitCommandCount120);
   }
 }
 
