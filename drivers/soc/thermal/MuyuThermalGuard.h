@@ -354,10 +354,28 @@ static constexpr int32_t kSmoothB2Exit  = 790; // 79.0 C
 static constexpr int32_t kSmoothB3Enter = 900; // 90.0 C
 static constexpr int32_t kSmoothB3Exit  = 860; // 86.0 C
 
+// Opt-in Performance-profile burst window (4.0 C hysteresis per band).
+// Hard ThermalGuardState limits (Warm 92/84 C -> 75%, Hot 99/92 C -> 40%, Emergency 105/98 C -> 1%)
+// remain untouched and always override SmoothThermalState caps.
+static constexpr int32_t kSmoothPerfB1Enter = 840; // 84.0 C
+static constexpr int32_t kSmoothPerfB1Exit  = 800; // 80.0 C
+static constexpr int32_t kSmoothPerfB2Enter = 890; // 89.0 C
+static constexpr int32_t kSmoothPerfB2Exit  = 850; // 85.0 C
+static constexpr int32_t kSmoothPerfB3Enter = 940; // 94.0 C
+static constexpr int32_t kSmoothPerfB3Exit  = 900; // 90.0 C
+
 struct SmoothThermalState {
     uint32_t band = 0;
 
-    static inline CpuEpssTargets capsForBand(uint32_t b) {
+    static inline CpuEpssTargets capsForBand(uint32_t b, bool perfProfile = false) {
+        if (perfProfile) {
+            switch (b) {
+                case 1u:  return CpuEpssTargets{{75u, 80u, 85u}};
+                case 2u:  return CpuEpssTargets{{60u, 60u, 65u}};
+                case 3u:  return CpuEpssTargets{{43u, 37u, 30u}};
+                default:  return CpuEpssTargets{{100u, 100u, 100u}};
+            }
+        }
         switch (b) {
             case 1u:  return CpuEpssTargets{{58u, 70u, 72u}}; // dom0 1344@676mV, dom1 2074@800mV, dom2 2304@800mV
             case 2u:  return CpuEpssTargets{{58u, 48u, 53u}}; // dom0 1344@676mV, dom1 1594@704mV, dom2 1766@724mV
@@ -366,25 +384,32 @@ struct SmoothThermalState {
         }
     }
 
-    static inline uint32_t stepSmoothBand(uint32_t cur, int32_t temp) {
-        if (temp >= kSmoothB3Enter) return 3u;
-        if (cur == 3u) return (temp <= kSmoothB3Exit) ? 2u : 3u;
-        if (temp >= kSmoothB2Enter) return (cur < 2u) ? 2u : cur;
-        if (cur == 2u) return (temp <= kSmoothB2Exit) ? 1u : 2u;
-        if (temp >= kSmoothB1Enter) return (cur < 1u) ? 1u : cur;
-        if (cur == 1u) return (temp <= kSmoothB1Exit) ? 0u : 1u;
+    static inline uint32_t stepSmoothBand(uint32_t cur, int32_t temp, bool perfProfile = false) {
+        const int32_t b1Enter = perfProfile ? kSmoothPerfB1Enter : kSmoothB1Enter;
+        const int32_t b1Exit  = perfProfile ? kSmoothPerfB1Exit  : kSmoothB1Exit;
+        const int32_t b2Enter = perfProfile ? kSmoothPerfB2Enter : kSmoothB2Enter;
+        const int32_t b2Exit  = perfProfile ? kSmoothPerfB2Exit  : kSmoothB2Exit;
+        const int32_t b3Enter = perfProfile ? kSmoothPerfB3Enter : kSmoothB3Enter;
+        const int32_t b3Exit  = perfProfile ? kSmoothPerfB3Exit  : kSmoothB3Exit;
+        if (temp >= b3Enter) return 3u;
+        if (cur == 3u) return (temp <= b3Exit) ? 2u : 3u;
+        if (temp >= b2Enter) return (cur < 2u) ? 2u : cur;
+        if (cur == 2u) return (temp <= b2Exit) ? 1u : 2u;
+        if (temp >= b1Enter) return (cur < 1u) ? 1u : cur;
+        if (cur == 1u) return (temp <= b1Exit) ? 0u : 1u;
         return cur;
     }
 
-    CpuEpssTargets update(const ThermalSample &sample, const ThermalDecision &hardDec) {
+    CpuEpssTargets update(const ThermalSample &sample, const ThermalDecision &hardDec,
+                          bool perfProfile = false) {
         if (hardDec.cpuPct == 0u) return CpuEpssTargets{{0u, 0u, 0u}};
         if (sample.validCount > 0u && sample.socMaxDeci > -2000) {
-            band = stepSmoothBand(band, sample.socMaxDeci);
+            band = stepSmoothBand(band, sample.socMaxDeci, perfProfile);
         }
         if (hardDec.cpuPct == kEmergCpuPct) {
             return CpuEpssTargets{{kEmergCpuPct, kEmergCpuPct, kEmergCpuPct}};
         }
-        CpuEpssTargets caps = capsForBand(band);
+        CpuEpssTargets caps = capsForBand(band, perfProfile);
         for (unsigned d = 0; d < 3u; ++d) {
             if (hardDec.cpuPct < caps.pct[d]) caps.pct[d] = hardDec.cpuPct;
         }
