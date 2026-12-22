@@ -868,11 +868,16 @@ struct Run {
     if (!cfg.rcg[i]) return true;
     const uint64_t cmd = kDispCc + cfg.rcg[i];
     set(cmd, kRcgRootEn);
-    if (!poll(cmd, kRcgRootOff, 0u, 1u, 500u, "a dispcc-cliffs clock root did not come on")) return false;
+    if (!poll(cmd, kRcgRootOff, 0u, 1u, 500u, "a dispcc-cliffs clock root did not come on")) {
+      clear(cmd, kRcgRootEn);
+      return false;
+    }
+    if (!park)
+      for (unsigned k = 0; k < 3u; ++k) wr(cmd + 8u + 4u * k, s.rcgMnd[i][k]);
     wr(cmd + 4u, park ? 0u : s.rcgCfg[i]);
-    if (!rcgUpdate(i)) return false;
+    const bool ok = rcgUpdate(i);
     clear(cmd, kRcgRootEn);
-    return r.ok;
+    return ok && r.ok;
   }
   bool rcgRestore(unsigned i)
   {
@@ -896,7 +901,10 @@ struct Run {
     const uint64_t b = kDispCc + cfg.pllBase[p];
     set(b + kPllMode, kPllResetN);
     wr(b + kPllOpmode, kPllRun);
-    if (!poll(b + kPllMode, kPllLockDet, kPllLockDet, 1u, 1500u, "a dispcc-cliffs Lucid EVO PLL did not lock")) return false;
+    if (!poll(b + kPllMode, kPllLockDet, kPllLockDet, 1u, 1500u, "a dispcc-cliffs Lucid EVO PLL did not lock")) {
+      wr(b + kPllOpmode, kPllStandby);
+      return false;
+    }
     set(b + kPllUserCtl, kPllOutputs);
     set(b + kPllMode, kPllOutctrl);
     return r.ok;
@@ -1061,8 +1069,8 @@ struct Run {
     set(kVbif + kVbifClkOn, 1u);
     wr(kVbif + kVbifAxiHalt0, 1u);
     if (!poll(kVbif + kVbifAxiHalt1, 1u, 1u, 100u, 4000u, "VBIF AXI port did not halt")) return false;
-    if (!branch(kCcVsync, false) || !branch(cfg.mdpLut, false) || !rcgPark(kRcgMdp, true) || !rcgPark(kRcgEsc0, true) ||
-        !rcgPark(kRcgEsc1, true))
+    if (!branch(kCcVsync, false) || !branch(cfg.mdpLut, false) || !branch(kCcMdp, false) || !rcgPark(kRcgMdp, true) ||
+        !rcgPark(kRcgEsc0, true) || !rcgPark(kRcgEsc1, true))
       return false;
     wr(kGcc + kGccDispHfAxi, s.gccAxi & ~kCbcrEnable);
     if (!branch(kCcAhb, false) || !rcgPark(kRcgAhb, true)) return false;
@@ -1204,6 +1212,7 @@ Report powerOn(Io &io, const ColdConfig &cfg, const Snapshot &s, unsigned depth)
         }
       }
     }
+    if (!r.ok && s.valid && depth >= kMdssDepth && fullColdAvailable(cfg)) r.fallbackToLight = true;
   }
   return r;
 }
