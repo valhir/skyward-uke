@@ -483,7 +483,10 @@ static AudioServerPlugInDriverInterface gInterface = {
 static AudioServerPlugInDriverInterface *gInterfacePtr = &gInterface;
 
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out) {
+    if (!out) return E_POINTER;
+    *out = NULL;
     CFUUIDRef requested = CFUUIDCreateFromUUIDBytes(NULL, uuid);
+    if (!requested) return E_OUTOFMEMORY;
     HRESULT r = E_NOINTERFACE;
     if (CFEqual(requested, IUnknownUUID) || CFEqual(requested, kAudioServerPlugInDriverInterfaceUUID)) {
         AddRef(self);

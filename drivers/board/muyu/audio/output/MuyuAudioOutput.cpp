@@ -87,6 +87,7 @@ class MuyuAudioOutput : public IOService {
 public:
     bool start(IOService *provider) override {
         if (!IOService::start(provider)) return false;
+        muyu_audio_tap_init_lock();
         publishLock = IOLockAlloc();
         if (!publishLock) return false;
         publishCall = thread_call_allocate_with_options(
@@ -158,10 +159,13 @@ public:
             interest = nullptr;
         }
         if (publishCall) thread_call_cancel_wait(publishCall);
+        muyu_audio_tap_teardown();
         IOService::stop(provider);
     }
 
     void free() override {
+        muyu_audio_tap_teardown();
+        muyu_audio_tap_free_lock();
         if (publishCall) {
             thread_call_free(publishCall);
             publishCall = nullptr;

@@ -87,7 +87,10 @@ struct Capture {
   }
 
   void requestLocked(bool input) {
-    clientWant = input;
+    if (clientWant != input) {
+      clientWant = input;
+      frames = wr = rd = 0;
+    }
     updateWantLocked();
   }
 

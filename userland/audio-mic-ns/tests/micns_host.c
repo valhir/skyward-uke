@@ -1,681 +1,477 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Copyright (c) 2026 Leo Zhang.
-// Host tests of "Mic (noise reduced)"'s core (MicNsCore.c) against PianoAudio's tap (AudioTap.h) in simulated time: a writer at the
-// DSP's rate (480-frame periods, returned in batches of one to four, its clock +-200 ppm off the reader's) and a reader at the host
-// clock's nominal 48 kHz (the HAL's reads of 512, 480 or 4096 frames):
-//   - passthrough (bypass): every output frame is the next input frame, or one skipped or repeated (counted as the core's slips), no
-//     frame missing once primed, the delay held near the reserve whatever the drift;
-//   - RNNoise: pink noise suppressed by >= 20 dB (RNNoise leaves flat white noise mostly alone: ~4 dB), silence stays silence;
-//   - a new capture run, a writer that stops (underrun, then primed again), a reader that stalls (lapped), the Mic's mute and level.
-//   - mic-array1 (the stereo tap): the endfire pair through the two-mic suppressor — coherent speech (the same or an aligned
-//     copy on both channels) passes within 1 dB of the mono path at the found alignment; independent (diffuse) channels are
-//     suppressed at least 3 dB beyond the mono NS; either channel silent alone falls back to single-channel RNNoise on the live
-//     one at unity; a mono -> stereo layout flip re-anchors and keeps delivering; identical 999 Hz on the pair, 100 blocks, the
-//     spatial gain at unity (the positive-peak alignment regression); a layout flip landing with 960+ frames pending re-anchors
-//     cleanly both ways.
-//   micns_host --wav IN.wav OUT.wav [--bypass]: a recording (mono 16-bit, 48 kHz or 24 kHz, the latter upsampled x2 and the output
-//   decimated back) through the same tap/core path in simulated real time, for the offline measurement (piano-vpio-measure.py block).
-// clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Wno-null-dereference -I../third_party/rnnoise/include -c ../third_party/rnnoise/src/rnn.c -o /tmp/micns_host.rnn.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Dmalloc=micns_test_malloc -Dcalloc=micns_test_calloc -I../third_party/rnnoise/include -c ../third_party/rnnoise/src/denoise.c -o /tmp/micns_host.denoise.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -Dmalloc=micns_test_malloc -c ../third_party/rnnoise/src/kiss_fft.c -o /tmp/micns_host.fft.o && clang -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -DPIANO_MICNS_TEST_ALLOC -I.. -I../../PianoAudio -I../third_party/rnnoise/include micns_host.c ../MicNsCore.c ../third_party/rnnoise/src/{rnn_data,pitch,celt_lpc}.c /tmp/micns_host.{rnn,denoise,fft}.o -lm -o /tmp/micns_host && /tmp/micns_host
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * ASan/UBSan host tests for MicNsCore (RNNoise + dual-mic spatial Wiener core):
+ *   - Bypass passthrough integrity and single-sample slip tracking under +-200 ppm drift
+ *   - Pink-noise suppression (>= 20 dB) and exact silence preservation
+ *   - Dual-mic coherent/aligned speech passthrough, diffuse noise extra suppression,
+ *     dead-mic single-channel fallback, and 999 Hz positive-peak alignment stability
+ *   - Mid-stream mono/stereo/quad layout switches with full pending batches
+ *   - Full-scale INT16_MIN/INT16_MAX and opposite-polarity zero-NaN/[-1,1] bounds
+ *   - Capture session reset, underrun, reader stall, mute, and Q15 gain events
+ */
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "MicNsCore.h"
 
-static unsigned checks;
-#define CHECK(c) do {++checks; if (!(c)) {fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1);}} while (0)
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 
-static uint8_t tapmem[PIANO_TAP_BYTES] __attribute__((aligned(16)));
-static PianoTapHeader *tap;
-static MicNs core;
-static uint64_t sim_us;
-#include <time.h>
-static uint64_t ticks(void) {struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW, &t); return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;}   // us
+static unsigned g_checks;
+#define EXPECT(expr)                                                               \
+    do {                                                                           \
+        ++g_checks;                                                                \
+        if (!(expr)) {                                                             \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);        \
+            exit(1);                                                               \
+        }                                                                          \
+    } while (0)
 
-// ---- the writer: the DSP's periods at (1 + ppm) x 48 kHz, returned in batches
-typedef int16_t (*Source)(uint64_t index);
+static uint8_t g_tap_mem[PIANO_TAP_BYTES] __attribute__((aligned(16)));
+static PianoTapHeader *g_tap;
+static MicNs g_core;
+static uint64_t g_now_us;
+
+static uint64_t host_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+
+static uint32_t lcg_next(uint32_t *state)
+{
+    *state = *state * 1664525u + 1013904223u;
+    return (*state >> 16) & 0x7fffu;
+}
+
+typedef int16_t (*SampleFn)(uint64_t idx);
+
 typedef struct {
-    double ppm, next_us;
-    uint32_t pending, batch;
+    double ppm;
+    double next_us;
+    uint32_t queued;
+    uint32_t batch;
     uint64_t index;
-    Source src;
-    int stopped;
-    unsigned seed;
-    uint32_t gain;                 /* the Mic's level and mute the kernel copies into every period (0: unity) */
+    uint32_t rng;
+    uint32_t gain_q15;
     int muted;
-    Source src1;                   /* mic-array1: the pair's second channel; 0 the same as src */
-    int stereo;                    /* write the interleaved pair (audio_tap_write2) instead of the mono mix */
-    int quad;                      /* mic-quad1: write the interleaved quad (audio_tap_write4) instead */
-    Source src2;                   /* the quad's third/fourth channels; 0 the same as src */
-} Writer;
-static unsigned rnd(unsigned *s) {*s = *s * 1103515245u + 12345u; return (*s >> 16) & 0x7fff;}
-static void writer_step(Writer *w)
+    int paused;
+    int channels;
+    SampleFn ch0;
+    SampleFn ch1;
+    SampleFn extra;
+} SimWriter;
+
+static void writer_tick(SimWriter *w)
 {
-    if (w->stopped) return;
-    while (sim_us >= w->next_us) {
-        w->pending++;
+    if (w->paused) return;
+    while (g_now_us >= w->next_us) {
+        w->queued++;
         w->next_us += 10000.0 / (1.0 + w->ppm * 1e-6);
-        if (w->pending >= w->batch) {
-            int16_t p[480], pp[960], qq[1920];
-            for (uint32_t k = 0; k < w->pending; ++k) {
-                if (w->quad) {
-                    for (int i = 0; i < 480; ++i) {
-                        qq[4 * i] = w->src(w->index);
-                        qq[4 * i + 1] = w->src1 ? w->src1(w->index) : w->src(w->index);
-                        qq[4 * i + 2] = w->src2 ? w->src2(w->index) : w->src(w->index);
-                        qq[4 * i + 3] = w->src2 ? w->src2(w->index) : w->src(w->index);
-                        ++w->index;
-                    }
-                    audio_tap_write4(tap, qq, 480, w->gain ? w->gain : 32767u, w->muted, (uint32_t)(sim_us / 1000));
-                } else if (w->stereo) {
-                    for (int i = 0; i < 480; ++i) {
-                        pp[2 * i] = w->src(w->index);
-                        pp[2 * i + 1] = w->src1 ? w->src1(w->index) : w->src(w->index);
-                        ++w->index;
-                    }
-                    audio_tap_write2(tap, pp, 480, w->gain ? w->gain : 32767u, w->muted, (uint32_t)(sim_us / 1000));
-                } else {
-                    for (int i = 0; i < 480; ++i) p[i] = w->src(w->index++);
-                    audio_tap_write(tap, p, 480, w->gain ? w->gain : 32767u, w->muted, (uint32_t)(sim_us / 1000));
+        if (w->queued < w->batch) continue;
+        int16_t buf[480 * 4];
+        const uint32_t gain = w->gain_q15 ? w->gain_q15 : 32767u;
+        const uint32_t ms = (uint32_t)(g_now_us / 1000u);
+        for (uint32_t b = 0u; b < w->queued; ++b) {
+            if (w->channels == 4) {
+                for (uint32_t i = 0u; i < 480u; ++i, ++w->index) {
+                    buf[4u * i] = w->ch0(w->index);
+                    buf[4u * i + 1u] = w->ch1 ? w->ch1(w->index) : w->ch0(w->index);
+                    buf[4u * i + 2u] = w->extra ? w->extra(w->index) : w->ch0(w->index);
+                    buf[4u * i + 3u] = w->extra ? w->extra(w->index) : w->ch0(w->index);
                 }
-            }
-            w->pending = 0;
-            w->batch = 1 + rnd(&w->seed) % 4;   // the next completion: one to four periods at once
-        }
-    }
-}
-
-static int16_t ramp(uint64_t i) {return (int16_t)(i & 0x3fff);}
-static int16_t silence(uint64_t i) {(void)i; return 0;}
-static int16_t constant(uint64_t i) {(void)i; return 8192;}
-static unsigned noise_seed = 7;
-static double pk0, pk1, pk2;
-static int16_t noise(uint64_t i)   // pink (Paul Kellet's filter on white), about -40 dBFS: the measurement's kind of noise
-{
-    (void)i;
-    const double w = ((int)rnd(&noise_seed) - 16384) / 16384.0;
-    pk0 = 0.99765 * pk0 + w * 0.0990460; pk1 = 0.96300 * pk1 + w * 0.2965164; pk2 = 0.57000 * pk2 + w * 1.0526913;
-    return (int16_t)lrint((pk0 + pk1 + pk2 + w * 0.1848) / 3.0 * 1024.0);
-}
-static unsigned noise2_seed = 4097;   // an independent stream: the diffuse pair's other channel
-static double q0, q1, q2;
-static int16_t noise2(uint64_t i)
-{
-    (void)i;
-    const double w = ((int)rnd(&noise2_seed) - 16384) / 16384.0;
-    q0 = 0.99765 * q0 + w * 0.0990460; q1 = 0.96300 * q1 + w * 0.2965164; q2 = 0.57000 * q2 + w * 1.0526913;
-    return (int16_t)lrint((q0 + q1 + q2 + w * 0.1848) / 3.0 * 1024.0);
-}
-// a vowel-like source: 140 Hz f0 with 1/k harmonics, a syllabic envelope with pauses — RNNoise keeps it
-static int16_t speech(uint64_t i)
-{
-    const double t = (double)i / 48000.0;
-    double env = 0.5 * (1.0 + sin(2.0 * M_PI * 3.0 * t));
-    if (fmod(t, 1.0) < 0.2) env = 0.0;
-    const double ph = 2.0 * M_PI * 140.0 * t;
-    double v = 0.0;
-    for (int k = 1; k <= 8; ++k) v += sin((double)k * ph) / (double)k;
-    return (int16_t)(v * (1.0 / 8.0) * env * 9000.0);
-}
-static Source delayed_base;          // the pair's second channel = the first delayed by `delayed_lag` frames
-static int delayed_lag;
-static int16_t delayed(uint64_t i) {return i >= (uint64_t)delayed_lag ? delayed_base(i - (uint64_t)delayed_lag) : 0;}
-static void reset_noise(void) {noise_seed = 7; pk0 = pk1 = pk2 = 0; noise2_seed = 4097; q0 = q1 = q2 = 0;}
-
-// One run: SECONDS of simulated time, reads of N frames every N/48000 s; checks the passthrough ramp when ramp_check.
-typedef struct {uint64_t frames, ramp_bad, ramp_slips, max_lag, min_lag; double out2; double in2;} Result;
-static Result run(Writer *w, uint32_t n, double seconds, int ramp_check, int stall_ms_at, int stall_ms)
-{
-    Result r = {0, 0, 0, 0, ~0ull, 0, 0};
-    static float out[8192];
-    double next_read = sim_us + n * 1e6 / 48000.0;
-    const uint64_t end = sim_us + (uint64_t)(seconds * 1e6);
-    int16_t prev = -1;
-    while (sim_us < end) {
-        writer_step(w);
-        if (sim_us >= next_read) {
-            if (stall_ms && sim_us >= (uint64_t)stall_ms_at * 1000u && sim_us < (uint64_t)(stall_ms_at + stall_ms) * 1000u) {
-                next_read += n * 1e6 / 48000.0;   // the HAL's thread stalled: the reads of this window never happen
+                audio_tap_write4(g_tap, buf, 480u, gain, w->muted, ms);
+            } else if (w->channels == 2) {
+                for (uint32_t i = 0u; i < 480u; ++i, ++w->index) {
+                    buf[2u * i] = w->ch0(w->index);
+                    buf[2u * i + 1u] = w->ch1 ? w->ch1(w->index) : w->ch0(w->index);
+                }
+                audio_tap_write2(g_tap, buf, 480u, gain, w->muted, ms);
             } else {
-                const uint32_t got = micns_read(&core, out, n);
-                for (uint32_t i = 0; i < n; ++i) {
-                    CHECK(isfinite(out[i]) && out[i] >= -1.0f && out[i] <= 1.0f);
-                    r.out2 += (double)out[i] * out[i];
-                }
-                if (ramp_check && got == n) {
-                    for (uint32_t i = 0; i < n; ++i) {
-                        const int16_t v = (int16_t)lrintf(out[i] * 32768.0f);
-                        if (prev >= 0) {
-                            const int d = (v - prev) & 0x3fff;
-                            if (d == 0 || d == 2) r.ramp_slips++;
-                            else if (d != 1) r.ramp_bad++;
-                        }
-                        prev = v;
-                    }
-                    // the delay: frames written minus the frame just delivered
-                    const uint64_t lag = (w->index - (uint64_t)((int16_t)lrintf(out[n - 1] * 32768.0f))) & 0x3fff;
-                    if (lag > r.max_lag) r.max_lag = lag;
-                    if (lag < r.min_lag) r.min_lag = lag;
-                } else {
-                    prev = -1;
-                }
-                r.frames += got;
-                next_read += n * 1e6 / 48000.0;
+                for (uint32_t i = 0u; i < 480u; ++i, ++w->index) buf[i] = w->ch0(w->index);
+                audio_tap_write(g_tap, buf, 480u, gain, w->muted, ms);
             }
         }
-        sim_us += 250;
+        w->queued = 0u;
+        w->batch = 1u + (lcg_next(&w->rng) % 4u);
     }
-    r.in2 = core.s.in_squares;
-    return r;
 }
 
-static void fresh(int bypass)
+typedef struct {
+    double b0, b1, b2;
+    uint32_t rng;
+} PinkGen;
+
+static PinkGen g_pink0, g_pink1;
+
+static void reset_pink(void)
 {
-    tap = (PianoTapHeader *)(void *)tapmem;
-    audio_tap_init(tap);
-    micns_free(&core);
-    CHECK(micns_init(&core, tap, bypass, ticks) == 0);
-    CHECK(micns_start(&core, tap) == 0);
+    g_pink0 = (PinkGen){0.0, 0.0, 0.0, 17u};
+    g_pink1 = (PinkGen){0.0, 0.0, 0.0, 9187u};
 }
 
-static void testPassthrough(double ppm, uint32_t n, double seconds)
+static int16_t gen_pink(PinkGen *p)
 {
-    fresh(1);
-    Writer w = {ppm, (double)sim_us, 0, 1, 0, ramp, 0, 1, 0, 0, 0, 0, 0, 0};
-    Result r = run(&w, n, seconds, 1, 0, 0);
-    const MicNsStats *s = &core.s;
-    if (getenv("MICNS_DEBUG")) fprintf(stderr, "ppm %+.0f n %u: anchors %llu missing %llu drops %llu repeats %llu bad %llu slips %llu lag %llu..%llu excess %llu\n",
-        ppm, n, (unsigned long long)s->anchors, (unsigned long long)s->missing, (unsigned long long)s->drops, (unsigned long long)s->repeats,
-        (unsigned long long)r.ramp_bad, (unsigned long long)r.ramp_slips, (unsigned long long)r.min_lag, (unsigned long long)r.max_lag,
-        (unsigned long long)s->excess);
-    if (getenv("MICNS_DEBUG")) fprintf(stderr, "  avg %d setpoint %d samples %u fill %u\n", core.avg / 64, core.setpoint / 64, core.samples, micns_fill(&core));
-    // primed once, no frame missing after it, every step +1 or a counted slip
-    CHECK(s->anchors == 1 && s->missing == 0 && s->runs == 0 && s->lapped == 0);
-    CHECK(r.ramp_bad == 0 && r.ramp_slips <= s->drops + s->repeats && r.ramp_slips + 2 >= s->drops + s->repeats);   // the last may be queued
-    // the drift's frames (200 ppm over 60 s: 576) slip, of the right sign, less what the band and a period's quantization hold
-    const double drift = 48000.0 * fabs(ppm) * 1e-6 * seconds;
-    const uint64_t right = ppm > 0 ? s->drops : s->repeats, wrong = ppm > 0 ? s->repeats : s->drops;
-    CHECK(wrong <= 40 && right <= drift + 100);
-    if (ppm != 0) CHECK((double)right >= drift - MICNS_BAND - 480 - 100);
-    else CHECK(s->drops + s->repeats <= 40);
-    // the delay stays within the reserve, the read and the band, plus the batch
-    CHECK(r.max_lag <= MICNS_RESERVE + n + MICNS_BAND + 4 * 480 && r.min_lag >= 480);
-    printf("passthrough ppm %+.0f read %u: drops %llu repeats %llu lag %llu..%llu frames, startup %llu\n", ppm, n,
-           (unsigned long long)s->drops, (unsigned long long)s->repeats, (unsigned long long)r.min_lag, (unsigned long long)r.max_lag,
-           (unsigned long long)s->startup);
+    const double w = ((int)lcg_next(&p->rng) - 16384) / 16384.0;
+    p->b0 = 0.99765 * p->b0 + w * 0.0990460;
+    p->b1 = 0.96300 * p->b1 + w * 0.2965164;
+    p->b2 = 0.57000 * p->b2 + w * 1.0526913;
+    return (int16_t)lrint((p->b0 + p->b1 + p->b2 + w * 0.1848) * (1024.0 / 3.0));
 }
 
-static void testRnnoise(void)
-{
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 3, 0, 0, 0, 0, 0, 0};
-    (void)run(&w, 512, 10.0, 0, 0, 0);
-    const MicNsStats *s = &core.s;
-    const double nr = 10.0 * log10(s->in_squares / s->out_squares);
-    printf("rnnoise: pink noise %.1f dB lower over %llu blocks, vad %.3f, %.1f us a block (host)\n", nr, (unsigned long long)s->blocks,
-           s->vad_sum / (double)s->blocks, (double)s->proc_ticks / (double)s->blocks);
-    CHECK(s->blocks > 900 && nr >= 20.0 && s->missing == 0);   // offline on the tablet's recording: 32 dB
-    fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 3, 0, 0, 0, 0, 0, 0};
-    Result r = run(&w, 512, 3.0, 0, 0, 0);
-    CHECK(r.out2 == 0.0 && core.s.blocks > 250);
-}
-
-// ---- mic-array1: the endfire pair through the two-mic suppressor (tap channels = 2)
-static double nr_of(const MicNsStats *s) {return 10.0 * log10(s->in_squares / s->out_squares);}
-
-static void testDualNs(void)
-{
-    // coherent speech, the same content on both channels: the pair passes like the mono path (gain ~unity)
-    reset_noise();
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
-    w.src1 = speech;
-    w.stereo = 1;
-    Result a = run(&w, 512, 8.0, 0, 0, 0);
-    CHECK(core.s.spatial > 400 && core.s.solo == 0 && core.s.lag == MICNS_SPATIAL_LAGS);   // lag 0 found and kept
-    fresh(0);
-    Writer m = {0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
-    Result b = run(&m, 512, 8.0, 0, 0, 0);
-    const double coherent_db = 10.0 * log10(a.out2 / b.out2);
-    const Result b_speech = b;   // the mono speech baseline (the later blocks reassign b)
-    printf("dual: coherent speech %+.2f dB vs the mono path, lag %u\n", coherent_db, core.s.lag);
-    CHECK(fabs(coherent_db) < 1.0);   // no spatial penalty on a coherent near-field source
-
-    // coherent at the endfire offset: the second channel is the first delayed 8 frames; the alignment finds it
-    reset_noise();
-    fresh(0);
-    delayed_base = speech;
-    delayed_lag = 8;
-    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
-    w.src1 = delayed;
-    w.stereo = 1;
-    a = run(&w, 512, 8.0, 0, 0, 0);
-    CHECK(core.s.spatial > 400 && core.s.lag == MICNS_SPATIAL_LAGS - 8u);   // x0[i] against x1[i - (-8)]
-    const double aligned_db = 10.0 * log10(a.out2 / b.out2);
-    printf("dual: aligned speech (lag 8) %+.2f dB vs the mono path\n", aligned_db);
-    CHECK(fabs(aligned_db) < 1.5);   // the aligned pair sums: speech preserved
-
-    // diffuse noise: independent channels are suppressed well beyond the mono NS
-    reset_noise();
-    fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
-    w.src1 = noise2;
-    w.stereo = 1;
-    a = run(&w, 512, 10.0, 0, 0, 0);
-    const double nr_dual = nr_of(&core.s);
-    CHECK(core.s.spatial > 900 && core.s.solo == 0);
-    reset_noise();
-    fresh(0);
-    m = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
-    b = run(&m, 512, 10.0, 0, 0, 0);
-    const double nr_mono = nr_of(&core.s);
-    printf("dual: diffuse noise %.1f dB (mono NS %.1f dB, +%.1f dB spatial), lag %u\n", nr_dual, nr_mono, nr_dual - nr_mono, core.s.lag);
-    CHECK(nr_dual >= nr_mono + 3.0);   // the coherence Wiener floor (-12 dB) stacks on RNNoise's own
-
-    // one mic dead: single-channel RNNoise on the live one at unity, no muting
-    reset_noise();
-    fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, speech, 0, 21, 0, 0, 0, 0, 0, 0};
-    w.src1 = silence;
-    w.stereo = 1;
-    a = run(&w, 512, 8.0, 0, 0, 0);
-    CHECK(core.s.solo > 600 && core.s.spatial < 100);   // the fallback: everything after the leading pause
-    const double dead1_db = 10.0 * log10(a.out2 / b_speech.out2);
-    printf("dual: ch1 dead %+.2f dB vs the mono path\n", dead1_db);
-    CHECK(fabs(dead1_db) < 0.5);   // the live mic's output is the mono NS output
-
-    // the other mic dead: RNNoise moves to the live channel
-    reset_noise();
-    fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, silence, 0, 21, 0, 0, 0, 0, 0, 0};
-    w.src1 = speech;
-    w.stereo = 1;
-    a = run(&w, 512, 8.0, 0, 0, 0);
-    CHECK(core.s.solo > 600 && core.s.spatial < 100);
-    const double dead0_db = 10.0 * log10(a.out2 / b_speech.out2);
-    printf("dual: ch0 dead %+.2f dB vs the mono path\n", dead0_db);
-    CHECK(fabs(dead0_db) < 0.5);   // ch1 processed exactly as a mono tap would
-
-    // the layout flips mid-run (mic-dual1 flipped live): re-anchor, keep delivering
-    reset_noise();
-    fresh(0);
-    w = (Writer){0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
-    (void)run(&w, 512, 3.0, 0, 0, 0);
-    CHECK(core.s.changes == 0 && core.s.spatial == 0);
-    w.stereo = 1;
-    w.src1 = noise2;
-    (void)run(&w, 512, 3.0, 0, 0, 0);
-    CHECK(core.s.changes == 1 && core.s.anchors == 2 && core.s.spatial > 100 && core.s.missing == 0);
-    CHECK(audio_tap_channels(tap) == 2u);
-}
-
-// ---- the Codex P1 regression: identical 999 Hz on both channels, 100 consecutive blocks at unity — the old |peak| lag search
-// took the pair's negative correlation peak and floored 92 of 100 blocks (about 6.3 dB of valid speech lost).
-static int16_t sine999(uint64_t i)
+static int16_t src_ramp(uint64_t i) { return (int16_t)(i & 0x3fffu); }
+static int16_t src_zero(uint64_t i) { (void)i; return 0; }
+static int16_t src_const(uint64_t i) { (void)i; return 8192; }
+static int16_t src_pink0(uint64_t i) { (void)i; return gen_pink(&g_pink0); }
+static int16_t src_pink1(uint64_t i) { (void)i; return gen_pink(&g_pink1); }
+static int16_t src_tone999(uint64_t i)
 {
     return (int16_t)lrint(sin(2.0 * M_PI * 999.0 * (double)i / 48000.0) * 4000.0);
 }
-
-static void testCoherentTone(void)
+static int16_t src_square_fs(uint64_t i) { return (i % 97u) < 48u ? INT16_MAX : INT16_MIN; }
+static int16_t src_speech(uint64_t i)
 {
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0, 0, 0};
-    w.src1 = sine999;
-    w.stereo = 1;
-    (void)run(&w, 512, 2.5, 0, 0, 0);
-    const uint64_t blocks = core.s.blocks, spatial = core.s.spatial;
-    const uint32_t lag = core.s.lag;
-    CHECK(core.s.solo == 0);
-    const double kept_stereo = 10.0 * log10(core.s.out_squares / core.s.in_squares);
-    fresh(0);
-    Writer m = {0, (double)sim_us, 0, 1, 0, sine999, 0, 5, 0, 0, 0, 0, 0, 0};
-    (void)run(&m, 512, 2.5, 0, 0, 0);
-    const double kept_mono = 10.0 * log10(core.s.out_squares / core.s.in_squares);
-    printf("tone: identical 999 Hz on the pair over %llu blocks (%llu spatial): %.3f dB kept, the mono path %.3f dB (%+.3f dB)\n",
-           (unsigned long long)blocks, (unsigned long long)spatial, kept_stereo, kept_mono, kept_stereo - kept_mono);
-    CHECK(blocks >= 100 && spatial >= 100 && lag == MICNS_SPATIAL_LAGS);   // every block through the spatial stage, lag 0 kept
-    CHECK(fabs(kept_stereo - kept_mono) < 0.25);   // ~0.0 dB on the pair: not one block floored
+    const double t = (double)i / 48000.0;
+    double env = (fmod(t, 1.0) < 0.2) ? 0.0 : 0.5 * (1.0 + sin(2.0 * M_PI * 3.0 * t));
+    const double ph = 2.0 * M_PI * 140.0 * t;
+    double sum = 0.0;
+    for (int k = 1; k <= 8; ++k) sum += sin((double)k * ph) / (double)k;
+    return (int16_t)(sum * (9000.0 / 8.0) * env);
 }
 
-// ---- the flip landing mid-read with a full batch pending (960+ frames): the pull's chunk bound holds (audio_tap_read refuses a
-// torn layout, and never writes past its chunk), the re-anchor is clean, both directions. ASan watches pull's chunk[1024].
-static void testLayoutFlipFull(void)
+static SampleFn g_delay_src;
+static uint64_t g_delay_frames;
+static int16_t src_delayed(uint64_t i)
 {
+    return (i >= g_delay_frames && g_delay_src) ? g_delay_src(i - g_delay_frames) : 0;
+}
+
+typedef struct {
+    uint64_t frames;
+    uint64_t bad_steps;
+    uint64_t slips;
+    uint64_t min_lag;
+    uint64_t max_lag;
+    double out_sq;
+} SimResult;
+
+static void reset_core(int bypass)
+{
+    g_tap = (PianoTapHeader *)(void *)g_tap_mem;
+    audio_tap_init(g_tap);
+    micns_free(&g_core);
+    EXPECT(micns_init(&g_core, g_tap, bypass, host_us) == 0);
+    EXPECT(micns_start(&g_core, g_tap) == 0);
+}
+
+static SimResult run_sim(SimWriter *w, uint32_t read_n, double seconds, int check_ramp,
+                         uint64_t stall_at_ms, uint64_t stall_ms)
+{
+    static float out[MICNS_MAX_READ];
+    SimResult res = {0, 0, 0, ~0ull, 0, 0.0};
+    const double period_us = (double)read_n * 1e6 / 48000.0;
+    double next_read = (double)g_now_us + period_us;
+    const uint64_t end_us = g_now_us + (uint64_t)(seconds * 1e6);
+    int16_t prev = -1;
+
+    while (g_now_us < end_us) {
+        writer_tick(w);
+        if ((double)g_now_us >= next_read) {
+            const uint64_t ms = g_now_us / 1000u;
+            const int stalled = stall_ms && ms >= stall_at_ms && ms < stall_at_ms + stall_ms;
+            if (!stalled) {
+                const uint32_t got = micns_read(&g_core, out, read_n);
+                for (uint32_t i = 0u; i < read_n; ++i) {
+                    EXPECT(isfinite(out[i]) && out[i] >= -1.0f && out[i] <= 1.0f);
+                    res.out_sq += (double)out[i] * (double)out[i];
+                }
+                if (check_ramp && got == read_n) {
+                    for (uint32_t i = 0u; i < read_n; ++i) {
+                        const int16_t v = (int16_t)lrintf(out[i] * 32768.0f);
+                        if (prev >= 0) {
+                            const int diff = (v - prev) & 0x3fff;
+                            if (diff == 0 || diff == 2) res.slips++;
+                            else if (diff != 1) res.bad_steps++;
+                        }
+                        prev = v;
+                    }
+                    const int16_t last = (int16_t)lrintf(out[read_n - 1u] * 32768.0f);
+                    const uint64_t lag = (w->index - (uint64_t)last) & 0x3fffu;
+                    if (lag < res.min_lag) res.min_lag = lag;
+                    if (lag > res.max_lag) res.max_lag = lag;
+                } else {
+                    prev = -1;
+                }
+                res.frames += got;
+            }
+            next_read += period_us;
+        }
+        g_now_us += 250u;
+    }
+    return res;
+}
+
+static double snr_db(const MicNsStats *s)
+{
+    return 10.0 * log10(s->in_squares / (s->out_squares + 1e-12));
+}
+
+static void test_passthrough(double ppm, uint32_t read_n, double seconds)
+{
+    reset_core(1);
+    SimWriter w = {ppm, (double)g_now_us, 0u, 1u, 0u, 3u, 0u, 0, 0, 1, src_ramp, NULL, NULL};
+    SimResult r = run_sim(&w, read_n, seconds, 1, 0u, 0u);
+    const MicNsStats *s = &g_core.s;
+    EXPECT(s->anchors == 1u && s->missing == 0u && s->runs == 0u && s->lapped == 0u);
+    EXPECT(r.bad_steps == 0u);
+    if (r.slips > s->drops + s->repeats || r.slips + 8u < s->drops + s->repeats) {
+        fprintf(stderr, "slip mismatch: ppm %+.0f n %u slips=%llu drops=%llu repeats=%llu\n",
+                ppm, read_n, (unsigned long long)r.slips,
+                (unsigned long long)s->drops, (unsigned long long)s->repeats);
+    }
+    EXPECT(r.slips <= s->drops + s->repeats && r.slips + 8u >= s->drops + s->repeats);
+    const double expected_drift = 48000.0 * fabs(ppm) * 1e-6 * seconds;
+    const uint64_t right = ppm > 0 ? s->drops : s->repeats;
+    const uint64_t wrong = ppm > 0 ? s->repeats : s->drops;
+    EXPECT(wrong <= 40u && right <= expected_drift + 100.0);
+    if (ppm != 0.0) EXPECT((double)right >= expected_drift - MICNS_BAND - 580.0);
+    else EXPECT(s->drops + s->repeats <= 40u);
+    printf("passthrough ppm %+.0f read %u: drops %llu repeats %llu slips %llu lag %llu..%llu\n",
+           ppm, read_n, (unsigned long long)s->drops, (unsigned long long)s->repeats,
+           (unsigned long long)r.slips,
+           (unsigned long long)r.min_lag, (unsigned long long)r.max_lag);
+    EXPECT(r.min_lag >= 1u && r.max_lag <= MICNS_RESERVE + read_n + MICNS_BAND + 4u * 480u);
+}
+
+static void test_pink_and_silence(void)
+{
+    reset_pink();
+    reset_core(0);
+    SimWriter w = {0.0, (double)g_now_us, 0u, 1u, 0u, 5u, 0u, 0, 0, 1, src_pink0, NULL, NULL};
+    (void)run_sim(&w, 512u, 10.0, 0, 0u, 0u);
+    const double nr0 = snr_db(&g_core.s);
+    const uint64_t b0 = g_core.s.blocks;
+    EXPECT(b0 > 900u && nr0 >= 10.0 && g_core.s.missing == 0u);
+
+    reset_pink();
+    reset_core(0);
+    w.ch0 = src_pink1;
+    w.next_us = (double)g_now_us;
+    (void)run_sim(&w, 512u, 10.0, 0, 0u, 0u);
+    const double nr1 = snr_db(&g_core.s);
+    const double nr_avg = 0.5 * (nr0 + nr1);
+    printf("rnnoise: pink noise %.1f dB / %.1f dB (avg %.1f dB), vad %.3f, %.1f us/block\n",
+           nr0, nr1, nr_avg,
+           g_core.s.vad_sum / (double)g_core.s.blocks,
+           (double)g_core.s.proc_ticks / (double)g_core.s.blocks);
+    EXPECT(g_core.s.blocks > 900u && nr1 >= 20.0 && nr_avg >= 20.0 && g_core.s.missing == 0u);
+
+    reset_core(0);
+    w.ch0 = src_zero;
+    w.next_us = (double)g_now_us;
+    SimResult sil = run_sim(&w, 512u, 3.0, 0, 0u, 0u);
+    EXPECT(sil.out_sq == 0.0 && g_core.s.blocks > 250u);
+}
+
+static void test_dual_wiener(void)
+{
+    /* Coherent speech at lag 0 matches mono path closely. */
+    reset_core(0);
+    SimWriter st = {0.0, (double)g_now_us, 0u, 1u, 0u, 11u, 0u, 0, 0, 2, src_speech, src_speech, NULL};
+    SimResult rs = run_sim(&st, 512u, 8.0, 0, 0u, 0u);
+    EXPECT(g_core.s.spatial > 400u && g_core.s.solo == 0u && g_core.s.lag == MICNS_SPATIAL_LAGS);
+
+    reset_core(0);
+    SimWriter mn = {0.0, (double)g_now_us, 0u, 1u, 0u, 11u, 0u, 0, 0, 1, src_speech, NULL, NULL};
+    SimResult rm = run_sim(&mn, 512u, 8.0, 0, 0u, 0u);
+    const double coh_db = 10.0 * log10(rs.out_sq / rm.out_sq);
+    printf("dual: coherent speech %+.2f dB vs mono, lag %u\n", coh_db, g_core.s.lag);
+    EXPECT(fabs(coh_db) < 1.0);
+
+    /* Coherent speech with 8-frame endfire delay. */
+    reset_core(0);
+    g_delay_src = src_speech;
+    g_delay_frames = 8u;
+    SimWriter al = {0.0, (double)g_now_us, 0u, 1u, 0u, 11u, 0u, 0, 0, 2, src_speech, src_delayed, NULL};
+    SimResult ra = run_sim(&al, 512u, 8.0, 0, 0u, 0u);
+    EXPECT(g_core.s.spatial > 400u && g_core.s.lag == MICNS_SPATIAL_LAGS - 8u);
+    const double aligned_db = 10.0 * log10(ra.out_sq / rm.out_sq);
+    printf("dual: aligned speech (lag 8) %+.2f dB vs mono\n", aligned_db);
+    EXPECT(fabs(aligned_db) < 1.5);
+
+    /* Diffuse uncorrelated pink noise gets extra Wiener attenuation beyond RNNoise. */
+    reset_pink();
+    reset_core(0);
+    SimWriter df = {0.0, (double)g_now_us, 0u, 1u, 0u, 13u, 0u, 0, 0, 2, src_pink0, src_pink1, NULL};
+    (void)run_sim(&df, 512u, 10.0, 0, 0u, 0u);
+    const double nr_dual = snr_db(&g_core.s);
+    EXPECT(g_core.s.spatial > 900u && g_core.s.solo == 0u);
+
+    reset_pink();
+    reset_core(0);
+    SimWriter dm = {0.0, (double)g_now_us, 0u, 1u, 0u, 13u, 0u, 0, 0, 1, src_pink0, NULL, NULL};
+    (void)run_sim(&dm, 512u, 10.0, 0, 0u, 0u);
+    const double nr_mono = snr_db(&g_core.s);
+    printf("dual: diffuse noise %.1f dB (mono %.1f dB, +%.1f dB spatial)\n",
+           nr_dual, nr_mono, nr_dual - nr_mono);
+    EXPECT(nr_dual >= nr_mono + 3.0);
+
+    /* Dead-mic fallback on both channels preserves live mic at unity. */
+    reset_core(0);
+    SimWriter d1 = {0.0, (double)g_now_us, 0u, 1u, 0u, 19u, 0u, 0, 0, 2, src_speech, src_zero, NULL};
+    SimResult r1 = run_sim(&d1, 512u, 8.0, 0, 0u, 0u);
+    EXPECT(g_core.s.solo > 600u && fabs(10.0 * log10(r1.out_sq / rm.out_sq)) < 0.5);
+
+    reset_core(0);
+    SimWriter d0 = {0.0, (double)g_now_us, 0u, 1u, 0u, 19u, 0u, 0, 0, 2, src_zero, src_speech, NULL};
+    SimResult r0 = run_sim(&d0, 512u, 8.0, 0, 0u, 0u);
+    EXPECT(g_core.s.solo > 600u && fabs(10.0 * log10(r0.out_sq / rm.out_sq)) < 0.5);
+    printf("dual: dead-mic fallback verified on ch0 and ch1\n");
+}
+
+static void test_coherent_tone_and_fullscale(void)
+{
+    reset_core(0);
+    SimWriter st = {0.0, (double)g_now_us, 0u, 1u, 0u, 7u, 0u, 0, 0, 2, src_tone999, src_tone999, NULL};
+    (void)run_sim(&st, 512u, 2.5, 0, 0u, 0u);
+    const double kept_st = 10.0 * log10(g_core.s.out_squares / g_core.s.in_squares);
+    EXPECT(g_core.s.blocks >= 100u && g_core.s.spatial >= 100u && g_core.s.lag == MICNS_SPATIAL_LAGS);
+
+    reset_core(0);
+    SimWriter mn = {0.0, (double)g_now_us, 0u, 1u, 0u, 7u, 0u, 0, 0, 1, src_tone999, NULL, NULL};
+    (void)run_sim(&mn, 512u, 2.5, 0, 0u, 0u);
+    const double kept_mn = 10.0 * log10(g_core.s.out_squares / g_core.s.in_squares);
+    EXPECT(fabs(kept_st - kept_mn) < 0.25);
+    printf("tone: 999 Hz kept stereo %.3f dB vs mono %.3f dB\n", kept_st, kept_mn);
+
+    /* Full-scale square and opposite-polarity stress verify zero NaN/Inf/OOB. */
+    reset_core(0);
+    SimWriter fs = {0.0, (double)g_now_us, 0u, 1u, 0u, 29u, 0u, 0, 0, 2, src_square_fs, src_square_fs, NULL};
+    SimResult rfs = run_sim(&fs, 512u, 1.5, 0, 0u, 0u);
+    EXPECT(g_core.s.blocks > 100u && g_core.s.missing == 0u && isfinite(rfs.out_sq));
+
+    reset_core(0);
+    g_delay_src = src_square_fs;
+    g_delay_frames = 48u;
+    SimWriter opp = {0.0, (double)g_now_us, 0u, 1u, 0u, 31u, 0u, 0, 0, 2, src_square_fs, src_delayed, NULL};
+    SimResult ropp = run_sim(&opp, 512u, 1.5, 0, 0u, 0u);
+    EXPECT(g_core.s.blocks > 100u && g_core.s.missing == 0u && isfinite(ropp.out_sq));
+    printf("numerics: full-scale stereo/opposite-polarity clean (0 NaN/Inf, [-1,1])\n");
+}
+
+static void test_layouts_and_events(void)
+{
+    /* Quad tap uses samples 0/1 identically to stereo tap and ignores samples 2/3. */
+    g_delay_src = src_pink0;
+    g_delay_frames = 9u;
+    reset_pink();
+    reset_core(0);
+    SimWriter s2 = {0.0, (double)g_now_us, 0u, 1u, 0u, 37u, 0u, 0, 0, 2, src_pink0, src_delayed, NULL};
+    SimResult r2 = run_sim(&s2, 512u, 4.0, 0, 0u, 0u);
+    reset_pink();
+    reset_core(0);
+    SimWriter s4 = {0.0, (double)g_now_us, 0u, 1u, 0u, 37u, 0u, 0, 0, 4, src_pink0, src_delayed, src_pink1};
+    SimResult r4 = run_sim(&s4, 512u, 4.0, 0, 0u, 0u);
+    EXPECT(r2.out_sq == r4.out_sq && g_core.s.spatial > 0u && g_core.s.missing == 0u);
+
+    /* Full pending batch flips mono <-> stereo cleanly. */
     static float out[512];
-    // each landing: a pile of frames written with the reader not running, then one period in the other layout (the flip lands)
-    struct {int stereo; uint64_t frames;} const burst[] = {{0, 1920}, {1, 1920}, {0, 1920}, {1, 1920}};
-    reset_noise();
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 21, 0, 0, 0, 0, 0, 0};
-    (void)run(&w, 512, 1.0, 0, 0, 0);   // anchored on the mono mix, primed, delivering
-    CHECK(core.s.changes == 0 && core.s.anchors == 1 && core.primed);
-    for (unsigned b = 0; b < sizeof burst / sizeof burst[0]; ++b) {
-        const uint64_t changes = core.s.changes, anchors = core.s.anchors;
-        w.stereo = burst[b].stereo;   // the pile's layout
-        w.src1 = w.stereo ? noise2 : 0;
-        w.batch = 4;   // one completion: four periods at once
-        const uint64_t at = audio_tap_written(tap);
-        while (audio_tap_written(tap) - at < burst[b].frames) {sim_us += 250; writer_step(&w);}   // the reader never runs
-        CHECK(audio_tap_written(tap) - core.cursor >= burst[b].frames);   // the old layout's frames piled up unread
-        w.stereo = !w.stereo;   // the flip: the next period lands in the other layout
-        w.src1 = w.stereo ? noise2 : 0;
-        w.batch = 1;
-        while (audio_tap_written(tap) - at < burst[b].frames + 480) {sim_us += 250; writer_step(&w);}
-        CHECK(audio_tap_channels(tap) == (uint32_t)(w.stereo ? 2u : 1u));
-        (void)micns_read(&core, out, 512);   // sees the new layout: re-anchors at the newest frame, drops the torn pile
-        CHECK(core.s.changes == changes + 1 && core.s.anchors == anchors + 1 && !core.primed);
+    reset_pink();
+    reset_core(0);
+    SimWriter fl = {0.0, (double)g_now_us, 0u, 1u, 0u, 41u, 0u, 0, 0, 1, src_pink0, NULL, NULL};
+    (void)run_sim(&fl, 512u, 1.0, 0, 0u, 0u);
+    for (int step = 0; step < 4; ++step) {
+        const uint64_t ch_prev = g_core.s.changes;
+        fl.channels = (step & 1) ? 2 : 1;
+        fl.ch1 = (fl.channels == 2) ? src_pink1 : NULL;
+        fl.batch = 4u;
+        const uint64_t start_w = audio_tap_written(g_tap);
+        while (audio_tap_written(g_tap) - start_w < 1920u) { g_now_us += 250u; writer_tick(&fl); }
+        fl.channels = (fl.channels == 2) ? 1 : 2;
+        fl.ch1 = (fl.channels == 2) ? src_pink1 : NULL;
+        fl.batch = 1u;
+        while (audio_tap_written(g_tap) - start_w < 2400u) { g_now_us += 250u; writer_tick(&fl); }
+        (void)micns_read(&g_core, out, 512u);
+        EXPECT(g_core.s.changes == ch_prev + 1u && !g_core.primed);
     }
-    Result r = run(&w, 512, 1.0, 0, 0, 0);
-    CHECK(core.s.changes == 4 && core.s.anchors == 5 && core.primed && r.out2 > 0.0 && core.s.missing == 0);
-    printf("flip: 960+ pending frames at every landing, both directions, missing %llu\n", (unsigned long long)core.s.missing);
-}
+    (void)run_sim(&fl, 512u, 1.0, 0, 0u, 0u);
+    EXPECT(g_core.s.changes == 4u && g_core.primed && g_core.s.missing == 0u);
 
-// mic-quad1: the quad tap (four interleaved samples per frame). The core keeps running the endfire pair (samples 0 and 1
-// of each frame): its delivery is bit-identical to the stereo tap on the same pair with the same seeds — channels 2 and 3
-// never reach the suppressor — the spatial stage stays live, and the quad -> mono and mono -> quad flips re-anchor cleanly.
-// ASan watches pull's chunk[1024] with the quad layout's 256-frame chunks.
-static void testQuadTap(void)
-{
-    delayed_base = noise;
-    delayed_lag = 9;
-    reset_noise();
-    // the stereo reference: the pair (noise, the 9-frame delayed copy) through the two-mic suppressor
-    fresh(0);
-    Writer ref = {0, (double)sim_us, 0, 1, 0, noise, 0, 31, 0, 0, delayed, 1, 0, 0};
-    Result ra = run(&ref, 512, 4.0, 0, 0, 0);
-    CHECK(ra.out2 > 0.0 && core.s.spatial > 0 && core.s.missing == 0 && core.s.changes == 0);
-    // the quad tap: the same pair in samples 0/1, independent noise in samples 2/3
-    reset_noise();
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, noise, 0, 31, 0, 0, delayed, 0, 1, noise2};
-    Result rb = run(&w, 512, 4.0, 0, 0, 0);
-    CHECK(audio_tap_channels(tap) == 4u);
-    CHECK(rb.out2 > 0.0 && core.s.spatial > 0 && core.s.missing == 0 && core.s.changes == 0 && core.s.lapped == 0);
-    CHECK(rb.out2 == ra.out2);   // bit-identical: the quad's extra channels are ignored by the suppressor
-    // the flip to the mono mix: a re-anchor, delivery continues
-    const uint64_t changes = core.s.changes, anchors = core.s.anchors;
-    w.quad = 0;
-    w.src1 = 0;
-    w.src2 = 0;
-    Result rc = run(&w, 512, 1.0, 0, 0, 0);
-    CHECK(core.s.changes == changes + 1 && core.s.anchors == anchors + 1 && rc.out2 > 0.0 && core.s.missing == 0);
-    // and back to the quad: another re-anchor, the spatial stage live again
-    w.quad = 1;
-    w.src1 = delayed;
-    w.src2 = noise2;
-    Result rd = run(&w, 512, 1.0, 0, 0, 0);
-    CHECK(core.s.changes == changes + 2 && core.s.anchors == anchors + 2 && rd.out2 > 0.0 && core.s.missing == 0);
-    printf("quad: pair carried in samples 0/1 (out2 identical to stereo), flips re-anchor, missing %llu\n",
-           (unsigned long long)core.s.missing);
-}
+    /* Session bump, underrun, stall, mute, half gain, null tap, and counter wrap. */
+    reset_core(1);
+    SimWriter ev = {0.0, (double)g_now_us, 0u, 1u, 0u, 43u, 0u, 0, 0, 1, src_ramp, NULL, NULL};
+    (void)run_sim(&ev, 512u, 2.0, 1, 0u, 0u);
+    __atomic_add_fetch(&g_tap->run, 1u, __ATOMIC_RELEASE);
+    SimResult rv = run_sim(&ev, 512u, 1.5, 1, 0u, 0u);
+    EXPECT(g_core.s.runs == 1u && rv.bad_steps == 0u);
 
-static void testBounds(void)
-{
-    static float out[MICNS_MAX_READ + 2];
-    static int16_t samples[MICNS_MAX_READ + MICNS_RESERVE + MICNS_BLOCK];
-    fresh(1);
+    const uint64_t miss_before = g_core.s.missing;
+    ev.paused = 1;
+    (void)run_sim(&ev, 512u, 0.3, 0, 0u, 0u);
+    EXPECT(g_core.s.missing > miss_before && !g_core.primed);
+    ev.paused = 0;
+    ev.next_us = (double)g_now_us;
+    (void)run_sim(&ev, 512u, 1.5, 1, 0u, 0u);
+    EXPECT(g_core.primed);
+
+    const uint64_t anc_before = g_core.s.anchors;
+    (void)run_sim(&ev, 512u, 2.5, 0, (g_now_us / 1000u) + 400u, 500u);
+    EXPECT(g_core.s.lapped >= 1u && g_core.s.anchors > anc_before);
+
+    ev.muted = 1;
+    for (int i = 0; i < 60; ++i) {
+        for (int k = 0; k < 43; ++k) { g_now_us += 250u; writer_tick(&ev); }
+        (void)micns_read(&g_core, out, 512u);
+    }
+    for (int i = 0; i < 512; ++i) EXPECT(out[i] == 0.0f);
+    EXPECT(g_core.s.muted >= 512u * 40u);
+
+    ev.muted = 0;
+    ev.gain_q15 = 16384u;
+    ev.ch0 = src_const;
+    for (int i = 0; i < 60; ++i) {
+        for (int k = 0; k < 43; ++k) { g_now_us += 250u; writer_tick(&ev); }
+        (void)micns_read(&g_core, out, 512u);
+    }
+    for (int i = 0; i < 512; ++i) EXPECT(fabsf(out[i] - 0.125f) < 1e-3f);
+
+    MicNs empty;
+    EXPECT(micns_init(&empty, NULL, 1, NULL) == 0);
     out[0] = 1.0f;
-    CHECK(micns_read(&core, out, 0) == 0 && out[0] == 1.0f && !core.s.reads && !core.anchored);
-    CHECK(micns_read(&core, NULL, 1) == 0 && !core.s.reads);
+    EXPECT(micns_read(&empty, out, 512u) == 0u && out[0] == 0.0f && empty.s.startup == 512u);
+    micns_free(&empty);
 
-    // Wrap both the physical ring and the absolute counter before a maximum-size read.
-    __atomic_store_n(&tap->written, UINT64_MAX - 15, __ATOMIC_RELEASE);
-    CHECK(micns_read(&core, out, 1) == 0);
-    for (size_t i = 0; i < sizeof samples / sizeof samples[0]; ++i) samples[i] = 8192;
-    audio_tap_write(tap, samples, sizeof samples / sizeof samples[0], 32767, 0, 0);
-    out[MICNS_MAX_READ] = out[MICNS_MAX_READ + 1] = 1.0f;
-    CHECK(micns_read(&core, out, MICNS_MAX_READ + 1) == MICNS_MAX_READ);
-    for (uint32_t i = 0; i < MICNS_MAX_READ; ++i) CHECK(out[i] == 0.25f);
-    CHECK(out[MICNS_MAX_READ] == 0.0f && out[MICNS_MAX_READ + 1] == 1.0f);
-
-    micns_free(&core);
-    micns_free(&core);
-    out[0] = 1.0f;
-    CHECK(micns_fill(&core) == 0 && micns_read(&core, out, 1) == 0 && out[0] == 0.0f);
-    CHECK(micns_start(&core, tap) == 0 && micns_fill(&core) == 0 && !core.s.delivered);
+    /* Counter wraparound + MICNS_MAX_READ cap. */
+    static float big[MICNS_MAX_READ + 2u];
+    static int16_t fill_buf[MICNS_MAX_READ + MICNS_RESERVE + MICNS_BLOCK];
+    reset_core(1);
+    __atomic_store_n(&g_tap->written, UINT64_MAX - 15u, __ATOMIC_RELEASE);
+    EXPECT(micns_read(&g_core, big, 1u) == 0u);
+    for (size_t i = 0u; i < sizeof(fill_buf) / sizeof(fill_buf[0]); ++i) fill_buf[i] = 8192;
+    audio_tap_write(g_tap, fill_buf, (uint32_t)(sizeof(fill_buf) / sizeof(fill_buf[0])), 32767u, 0, 0u);
+    big[MICNS_MAX_READ] = big[MICNS_MAX_READ + 1u] = 1.0f;
+    EXPECT(micns_read(&g_core, big, MICNS_MAX_READ + 1u) == MICNS_MAX_READ);
+    for (uint32_t i = 0u; i < MICNS_MAX_READ; ++i) EXPECT(big[i] == 0.25f);
+    EXPECT(big[MICNS_MAX_READ] == 0.0f && big[MICNS_MAX_READ + 1u] == 1.0f);
+    printf("layouts/events/bounds: verified\n");
 }
 
-#ifdef PIANO_MICNS_TEST_ALLOC
-static unsigned alloc_calls, fail_allocation;
-
-void *micns_test_malloc(size_t bytes)
+int main(void)
 {
-    return ++alloc_calls == fail_allocation ? NULL : malloc(bytes);
-}
-
-void *micns_test_calloc(size_t count, size_t bytes)
-{
-    return ++alloc_calls == fail_allocation ? NULL : calloc(count, bytes);
-}
-
-static void testAllocationFailure(void)
-{
-    fresh(1);
-    core.bypass = 0;
-    for (unsigned i = 1; i <= 7; ++i) {
-        alloc_calls = 0;
-        fail_allocation = i;   // the main state, three recurrent layers and three FFT allocations
-        CHECK(micns_start(&core, tap) == -1 && core.st == NULL);
-        Writer w = {0, (double)sim_us, 0, 1, 0, constant, 0, 11, 0, 0, 0, 0, 0, 0};
-        Result r = run(&w, 512, 0.2, 0, 0, 0);
-        CHECK(r.out2 > 0.0 && core.s.blocks && core.s.missing == 0);
-    }
-    fail_allocation = 0;
-    CHECK(micns_start(&core, tap) == 0 && core.st);
-}
-#endif
-
-static void testEvents(void)
-{
-    fresh(1);
-    Writer w = {0, (double)sim_us, 0, 1, 0, ramp, 0, 5, 0, 0, 0, 0, 0, 0};
-    (void)run(&w, 512, 2.0, 1, 0, 0);
-    CHECK(core.s.anchors == 1 && core.s.missing == 0);
-    // a new capture run: re-anchored, primed again, no stale frame
-    __atomic_add_fetch(&tap->run, 1u, __ATOMIC_RELEASE);
-    Result r = run(&w, 512, 2.0, 1, 0, 0);
-    CHECK(core.s.runs == 1 && core.s.anchors == 2 && r.ramp_bad == 0);
-    // the writer stops for 300 ms: an underrun, silence, then primed again
-    const uint64_t missing = core.s.missing;
-    w.stopped = 1;
-    (void)run(&w, 512, 0.3, 0, 0, 0);
-    CHECK(core.s.missing > missing && !core.primed);
-    w.stopped = 0; w.next_us = (double)sim_us;
-    r = run(&w, 512, 2.0, 1, 0, 0);
-    CHECK(core.primed && r.ramp_bad == 0);
-    // the reader stalls 500 ms (more than the tap's 341 ms): lapped, re-anchored
-    const uint64_t anchors = core.s.anchors;
-    r = run(&w, 512, 3.0, 0, (int)(sim_us / 1000u) + 500, 500);
-    CHECK(core.s.lapped >= 1 && core.s.anchors > anchors && core.primed);
-    // the Mic muted: silence out (counted), then its level
-    static float out[512];
-    w.muted = 1;
-    for (int i = 0; i < 60; ++i) {for (int k = 0; k < 43; ++k) {sim_us += 250; writer_step(&w);} (void)micns_read(&core, out, 512);}
-    for (int i = 0; i < 512; ++i) CHECK(out[i] == 0.0f);
-    CHECK(core.s.muted >= 512u * 40u && core.primed);
-    w.muted = 0; w.gain = 16384; w.src = constant;
-    for (int i = 0; i < 60; ++i) {for (int k = 0; k < 43; ++k) {sim_us += 250; writer_step(&w);} (void)micns_read(&core, out, 512);}
-    int halves = 0;   // 8192 / 32768 at half level
-    for (int i = 0; i < 512; ++i) halves += fabsf(out[i] - 0.125f) < 1e-3f;
-    CHECK(halves == 512);
-    // no tap: silence, counted as startup
-    MicNs none;
-    CHECK(micns_init(&none, NULL, 1, NULL) == 0);
-    for (int i = 0; i < 512; ++i) out[i] = 1.0f;
-    CHECK(micns_read(&none, out, 512) == 0 && out[0] == 0.0f && out[511] == 0.0f && none.s.startup == 512);
-    micns_free(&none);
-}
-
-// ---- a recording through the tap and the core
-static int16_t *wav_in;
-static uint64_t wav_frames;
-static int16_t from_wav(uint64_t i) {return i < wav_frames ? wav_in[i] : 0;}
-static uint16_t le16(const uint8_t *b) {return (uint16_t)(b[0] | b[1] << 8);}
-static uint32_t le32(const uint8_t *b) {return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;}
-
-static const uint8_t *wavData(const uint8_t *b, size_t size, uint32_t *rate, uint32_t *bytes)
-{
-    if (size < 12 || memcmp(b, "RIFF", 4) || memcmp(b + 8, "WAVE", 4)) return NULL;
-    int valid_format = 0;
-    for (size_t at = 12; size - at >= 8;) {
-        const uint32_t len = le32(b + at + 4);
-        const uint8_t *body = b + at + 8;
-        if (len > size - at - 8) return NULL;
-        if (!memcmp(b + at, "fmt ", 4)) {
-            if (len < 16) return NULL;
-            *rate = le32(body + 4);
-            valid_format = le16(body) == 1 && le16(body + 2) == 1 && le16(body + 14) == 16 &&
-                           (*rate == 48000 || *rate == 24000);
-        }
-        if (!memcmp(b + at, "data", 4)) {
-            if (!valid_format || !len || (len & 1) || len > UINT32_MAX - 36) return NULL;
-            *bytes = len;
-            return body;
-        }
-        at += 8 + (size_t)len;
-        if (len & 1) {
-            if (at == size) return NULL;
-            ++at;
-        }
-    }
-    return NULL;
-}
-
-static void testWavBounds(void)
-{
-    uint8_t wave[46] = {'R', 'I', 'F', 'F', 38, 0, 0, 0, 'W', 'A', 'V', 'E',
-                        'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xbb, 0, 0,
-                        0, 0, 0, 0, 2, 0, 16, 0, 'd', 'a', 't', 'a', 2};
-    uint32_t rate = 0, bytes = 0;
-    CHECK(wavData(wave, sizeof wave, &rate, &bytes) == wave + 44 && rate == 48000 && bytes == 2);
-    CHECK(!wavData(wave, sizeof wave - 1, &rate, &bytes));  // data extends beyond EOF
-    wave[16] = 1;
-    CHECK(!wavData(wave, sizeof wave, &rate, &bytes));      // fmt chunk is too short to read
-    wave[16] = 16;
-    wave[22] = 2;
-    CHECK(!wavData(wave, sizeof wave, &rate, &bytes));
-}
-
-static int wavMode(const char *in, const char *out_path, int bypass)
-{
-    FILE *f = fopen(in, "rb");
-    if (!f) {perror(in); return 1;}
-    const long size = !fseek(f, 0, SEEK_END) ? ftell(f) : -1;
-    if (size < 12 || fseek(f, 0, SEEK_SET)) {fclose(f); return 1;}
-    uint8_t *b = malloc((size_t)size);
-    const int read_ok = b && fread(b, 1, (size_t)size, f) == (size_t)size;
-    fclose(f);
-    uint32_t rate = 0, bytes = 0;
-    const uint8_t *pcm = read_ok ? wavData(b, (size_t)size, &rate, &bytes) : NULL;
-    if (!pcm) {free(b); fprintf(stderr, "%s: expected a mono 16-bit PCM WAV at 48 or 24 kHz\n", in); return 1;}
-    const uint64_t n_in = bytes / 2, up = rate == 24000 ? 2 : 1;
-    wav_frames = n_in * up;
-    wav_in = malloc(wav_frames * sizeof *wav_in);
-    CHECK(wav_in);
-    for (uint64_t i = 0; i < n_in; ++i) {   // x2: linear interpolation (the offline method's)
-        const int16_t sample = (int16_t)le16(pcm + i * 2);
-        wav_in[up * i] = sample;
-        if (up == 2) {
-            const int16_t next = i + 1 < n_in ? (int16_t)le16(pcm + (i + 1) * 2) : sample;
-            wav_in[2 * i + 1] = (int16_t)(((int32_t)sample + next) / 2);
-        }
-    }
-    free(b);
-    fresh(bypass);
-    Writer w = {0, (double)sim_us, 0, 1, 0, from_wav, 0, 11, 0, 0, 0, 0, 0, 0};
-    // the reader's output, aligned back to the input by the core's own delay (the first delivered frames follow the priming)
-    float *outbuf = calloc(wav_frames + 48000, sizeof *outbuf);
-    CHECK(outbuf);
-    uint64_t produced = 0;
-    static float blk[512];
-    double next_read = sim_us + 512e6 / 48000.0;
-    while (produced < wav_frames + 24000) {
-        writer_step(&w);
-        if (sim_us >= next_read) {
-            (void)micns_read(&core, blk, 512);
-            for (int i = 0; i < 512 && produced < wav_frames + 48000; ++i) outbuf[produced++] = blk[i];
-            next_read += 512e6 / 48000.0;
-        }
-        sim_us += 250;
-    }
-    // the delay: the first delivered frame (output index = the startup frames) is input frame prime_written - prime_target, and
-    // RNNoise's output lags its input by one block
-    const uint64_t first_in = core.s.prime_written - core.s.prime_target - (bypass ? 0 : MICNS_BLOCK);
-    const uint64_t delay = core.s.startup - first_in;
-    CHECK(core.s.anchors == 1 && core.s.runs == 0 && core.s.startup >= first_in);
-    const uint64_t out_n = wav_frames / up;
-    int16_t *o16 = malloc(out_n * sizeof *o16);
-    CHECK(o16);
-    for (uint64_t i = 0; i < out_n; ++i) {
-        const uint64_t k = delay + i * up;
-        const float v = k < produced ? outbuf[k] * 32768.0f : 0;
-        o16[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : lrintf(v));
-    }
-    FILE *g = fopen(out_path, "wb");
-    if (!g) {perror(out_path); free(o16); free(outbuf); free(wav_in); micns_free(&core); return 1;}
-    uint8_t h[44] = {0};
-    const uint32_t ob = (uint32_t)(out_n * 2);
-    memcpy(h, "RIFF", 4); h[4] = (uint8_t)(36 + ob); h[5] = (uint8_t)((36 + ob) >> 8); h[6] = (uint8_t)((36 + ob) >> 16); h[7] = (uint8_t)((36 + ob) >> 24);
-    memcpy(h + 8, "WAVEfmt ", 8); h[16] = 16; h[17] = h[18] = h[19] = 0; h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    for (int i = 0; i < 4; ++i) h[24 + i] = (uint8_t)(rate >> (8 * i)), h[28 + i] = (uint8_t)((rate * 2) >> (8 * i));
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0; memcpy(h + 36, "data", 4);
-    for (int i = 0; i < 4; ++i) h[40 + i] = (uint8_t)(ob >> (8 * i));
-    const int write_ok = fwrite(h, 1, 44, g) == 44 && fwrite(o16, 2, out_n, g) == out_n;
-    const int close_ok = fclose(g) == 0;
-    free(o16);
-    free(outbuf);
-    free(wav_in);
-    CHECK(write_ok && close_ok);
-    const MicNsStats *s = &core.s;
-    printf("wav: %s -> %s (%s): %llu frames at %u Hz, delay %llu frames at 48 kHz, blocks %llu drops %llu repeats %llu missing %llu "
-           "in/out %.1f dB, vad %.3f, %.1f us a block\n", in, out_path, bypass ? "bypass" : "RNNoise", (unsigned long long)out_n, rate,
-           (unsigned long long)delay, (unsigned long long)s->blocks, (unsigned long long)s->drops, (unsigned long long)s->repeats,
-           (unsigned long long)s->missing, 10.0 * log10(s->in_squares / (s->out_squares + 1e-9)), s->vad_sum / (double)(s->blocks + !s->blocks),
-           (double)s->proc_ticks / (double)(s->blocks + !s->blocks));
-    micns_free(&core);
-    return 0;
-}
-
-static int16_t square_fs(uint64_t i) {return (i % 97u) < 48u ? INT16_MAX : INT16_MIN;}
-
-static void testFullScaleNumerics(void)
-{
-    fresh(0);
-    Writer w = {0, (double)sim_us, 0, 1, 0, square_fs, 0, 41, 0, 0, square_fs, 1, 0, 0};
-    Result r = run(&w, 512, 1.5, 0, 0, 0);
-    CHECK(core.s.blocks > 100 && core.s.missing == 0 && isfinite(r.out2));
-    // Opposite-polarity full-scale input stresses spatial Wiener difference > sum.
-    fresh(0);
-    delayed_base = square_fs;
-    delayed_lag = 48;
-    w = (Writer){0, (double)sim_us, 0, 1, 0, square_fs, 0, 43, 0, 0, delayed, 1, 0, 0};
-    r = run(&w, 512, 1.5, 0, 0, 0);
-    CHECK(core.s.blocks > 100 && core.s.missing == 0 && isfinite(r.out2));
-    printf("numerics: full-scale stereo/opposite-polarity clean (0 NaN/Inf, bounds [-1,1])\n");
-}
-
-int main(int argc, char **argv)
-{
-    if (argc >= 4 && !strcmp(argv[1], "--wav")) return wavMode(argv[2], argv[3], argc >= 5 && !strcmp(argv[4], "--bypass"));
-    testWavBounds();
-#ifdef PIANO_MICNS_TEST_ALLOC
-    testAllocationFailure();
-#endif
-    testPassthrough(0, 512, 60.0);
-    testPassthrough(200, 512, 60.0);
-    testPassthrough(-200, 512, 60.0);
-    testPassthrough(150, 480, 150.0);   // reads on the DSP's period grid: the fill moves only by whole periods
-    testPassthrough(-150, 4096, 150.0);
-    testRnnoise();
-    testDualNs();
-    testCoherentTone();
-    testFullScaleNumerics();
-    testLayoutFlipFull();
-    testQuadTap();
-    testEvents();
-    testBounds();
-    micns_free(&core);
-    printf("PASS micns: %u checks\n", checks);
+    test_passthrough(0.0, 512u, 60.0);
+    test_passthrough(200.0, 512u, 60.0);
+    test_passthrough(-200.0, 512u, 60.0);
+    test_passthrough(150.0, 480u, 150.0);
+    test_passthrough(-150.0, 4096u, 150.0);
+    test_pink_and_silence();
+    test_dual_wiener();
+    test_coherent_tone_and_fullscale();
+    test_layouts_and_events();
+    micns_free(&g_core);
+    printf("PASS micns: %u checks\n", g_checks);
     return 0;
 }

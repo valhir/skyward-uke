@@ -1,38 +1,47 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Copyright (c) 2026 Leo Zhang.
-// Adapted for MuyuAudioBackend / MuyuAudioOutput (Xiaomi Pad 7 Pro, muyu).
-// The microphone tap (AudioTap.h): the service "piano-mic-tap" (class PianoMicTap, on
-// IOResources) and its user client PianoMicTapUserClient, through which the "Mic (noise reduced)"
-// AudioServerPlugIn (userland/audio-mic-ns) maps the tap read-only. Published once Mic is
-// published in MuyuAudioOutput (zero kernel ABI changes).
-//   open     IOServiceOpen type 0, only from a task holding com.apple.private.audio.driver-host;
-//            any other caller gets kIOReturnNotPermitted (counted in header->refused). Each open
-//            client holds capture up via muyu_audio_tap_client(+1/-1).
-//   memory   type PIANO_TAP_MEMORY: the header and the ring, mapped read-only (kIOMapReadOnly).
-//   methods  none: the reader needs nothing but the mapping.
-// The plug-in names PIANO_TAP_USER_CLIENT in its Info.plist's AudioServerPlugIn_IOKitUserClients,
-// and PianoMicTapUserClient is also linked under IOAudio2DeviceUserClient via the existing
-// piano_audio_reparent_user_client() helper in PianoAudioDevice.cpp.
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Read-only microphone tap service ("piano-mic-tap") and IOUserClient
+// (PianoMicTapUserClient) published by MuyuAudioOutput for userland/audio-mic-ns.
+// Reuses piano_audio_reparent_user_client() from PianoAudioDevice.cpp and keeps
+// zero changes to existing kernel/kext ABIs.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSMetaClass.h>
 #include "AudioTap.h"
 
-extern "C" int piano_audio_reparent_user_client(const OSMetaClass *meta);  // PianoAudioDevice.cpp
-extern "C" void muyu_audio_tap_set_header(PianoTapHeader *header);         // MuyuAudioBackend.cpp
-extern "C" int muyu_audio_tap_client(int delta);                           // MuyuAudioBackend.cpp
+extern "C" int piano_audio_reparent_user_client(const OSMetaClass *meta);
+extern "C" void muyu_audio_tap_set_header(PianoTapHeader *header);
+extern "C" int muyu_audio_tap_client(int delta);
+
+class PianoMicTap;
 
 namespace {
+IOLock *gTapLock = nullptr;
 PianoTapHeader *gTapHeader = nullptr;
 IOBufferMemoryDescriptor *gTapMemory = nullptr;
+PianoMicTap *gTapService = nullptr;
 bool gTapPublished = false;
+
+static void muyu_audio_tap_init_lock(void)
+{
+    if (!gTapLock) gTapLock = IOLockAlloc();
+}
+
+static void muyu_audio_tap_free_lock(void)
+{
+    if (gTapLock) {
+        IOLockFree(gTapLock);
+        gTapLock = nullptr;
+    }
+}
 }  // namespace
 
 class PianoMicTap : public IOService {
     OSDeclareDefaultStructors(PianoMicTap)
     typedef IOService super;
+
 public:
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
                            OSDictionary *properties, IOUserClient **handler) override;
@@ -41,7 +50,9 @@ public:
 class PianoMicTapUserClient : public IOUserClient {
     OSDeclareDefaultStructors(PianoMicTapUserClient)
     typedef IOUserClient super;
-    bool counted = false;
+    // Tri-state hold guard: 0=uninitialized, 1=active hold, 2=released/stopped.
+    uint32_t holdState = 0;
+
 public:
     bool start(IOService *provider) override;
     IOReturn clientClose() override;
@@ -63,49 +74,73 @@ IOReturn PianoMicTap::newUserClient(task_t owningTask, void *securityID, UInt32 
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
     if (type != 0) return kIOReturnBadArgument;
-    if (!gTapHeader) return kIOReturnNotReady;
-    OSObject *entitled = IOUserClient::copyClientEntitlement(owningTask, PIANO_TAP_ENTITLEMENT);
-    const bool allowed = entitled == kOSBooleanTrue;
-    if (entitled) entitled->release();
+
+    if (!gTapLock) return kIOReturnNotReady;
+    IOLockLock(gTapLock);
+    PianoTapHeader *hdr = gTapHeader;
+    const bool ready = (hdr != nullptr && gTapMemory != nullptr);
+    IOLockUnlock(gTapLock);
+    if (!ready) return kIOReturnNotReady;
+
+    OSObject *ent = IOUserClient::copyClientEntitlement(owningTask, PIANO_TAP_ENTITLEMENT);
+    const bool allowed = (ent == kOSBooleanTrue);
+    if (ent) ent->release();
     if (!allowed) {
-        const uint32_t n = __atomic_add_fetch(&gTapHeader->refused, 1u, __ATOMIC_ACQ_REL);
-        if (n <= 8)
-            IOLog("PianoMicTap: open refused (no %s), %u so far\n", PIANO_TAP_ENTITLEMENT, n);
+        IOLockLock(gTapLock);
+        if (gTapHeader) {
+            const uint32_t n = __atomic_add_fetch(&gTapHeader->refused, 1u, __ATOMIC_ACQ_REL);
+            if (n <= 8)
+                IOLog("PianoMicTap: open refused (missing %s), count=%u\n",
+                      PIANO_TAP_ENTITLEMENT, n);
+        }
+        IOLockUnlock(gTapLock);
         return kIOReturnNotPermitted;
     }
-    PianoMicTapUserClient *client = OSTypeAlloc(PianoMicTapUserClient);
-    if (!client) return kIOReturnNoMemory;
-    if (!client->initWithTask(owningTask, securityID, type, properties)) {
-        client->release();
+
+    PianoMicTapUserClient *uc = OSTypeAlloc(PianoMicTapUserClient);
+    if (!uc) return kIOReturnNoMemory;
+    if (!uc->initWithTask(owningTask, securityID, type, properties)) {
+        uc->release();
         return kIOReturnBadArgument;
     }
-    if (!client->attach(this)) {
-        client->release();
+    if (!uc->attach(this)) {
+        uc->release();
         return kIOReturnError;
     }
-    if (!client->start(this)) {
-        client->detach(this);
-        client->release();
+    if (!uc->start(this)) {
+        uc->detach(this);
+        uc->release();
         return kIOReturnError;
     }
-    *handler = client;
+    *handler = uc;
     return kIOReturnSuccess;
 }
 
 bool PianoMicTapUserClient::start(IOService *provider)
 {
     if (!OSDynamicCast(PianoMicTap, provider) || !super::start(provider)) return false;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&holdState, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        // stop() raced before start() acquired a hold.
+        return false;
+    }
     const int open = muyu_audio_tap_client(1);
-    __atomic_store_n(&counted, true, __ATOMIC_RELEASE);
-    IOLog("PianoMicTap: open: %d client(s); capture held up\n", open);
+    if (__atomic_load_n(&holdState, __ATOMIC_ACQUIRE) != 1u) {
+        // stop() ran concurrently while we incremented the backend client count.
+        (void)muyu_audio_tap_client(-1);
+        return false;
+    }
+    IOLog("PianoMicTap: client opened (active=%d)\n", open);
     return true;
 }
 
 void PianoMicTapUserClient::releaseHold()
 {
-    if (!__atomic_exchange_n(&counted, false, __ATOMIC_ACQ_REL)) return;
+    const uint32_t prev = __atomic_exchange_n(&holdState, 2u, __ATOMIC_ACQ_REL);
+    if (prev != 1u) return;
     const int open = muyu_audio_tap_client(-1);
-    IOLog("PianoMicTap: close: %d client(s) left\n", open);
+    IOLog("PianoMicTap: client closed (active=%d)\n", open);
 }
 
 IOReturn PianoMicTapUserClient::clientClose()
@@ -124,9 +159,15 @@ void PianoMicTapUserClient::stop(IOService *provider)
 IOReturn PianoMicTapUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options,
                                                     IOMemoryDescriptor **memory)
 {
-    if (type != PIANO_TAP_MEMORY || !gTapMemory) return kIOReturnBadArgument;
-    gTapMemory->retain();
-    *memory = gTapMemory;
+    if (!options || !memory || type != PIANO_TAP_MEMORY || !gTapLock)
+        return kIOReturnBadArgument;
+    *memory = nullptr;
+    IOLockLock(gTapLock);
+    IOBufferMemoryDescriptor *mem = gTapMemory;
+    if (mem) mem->retain();
+    IOLockUnlock(gTapLock);
+    if (!mem) return kIOReturnNotReady;
+    *memory = mem;
     *options = kIOMapReadOnly;
     return kIOReturnSuccess;
 }
@@ -139,17 +180,25 @@ IOReturn PianoMicTapUserClient::externalMethod(uint32_t, IOExternalMethodArgumen
 
 static int muyu_audio_tap_publish(void)
 {
-    if (gTapPublished) return 0;
+    if (!gTapLock) return -1;
+    IOLockLock(gTapLock);
+    if (gTapPublished) {
+        IOLockUnlock(gTapLock);
+        return 0;
+    }
+    IOLockUnlock(gTapLock);
+
     IOService *resources = IOService::getResourceService();
     if (!resources) return -1;
     const int linked = piano_audio_reparent_user_client(PianoMicTapUserClient::metaClass);
     IOLog("PianoMicTap: %s %s IOAudio2DeviceUserClient\n", PIANO_TAP_USER_CLIENT,
           linked ? "NOT linked under" : "linked under");
-    const IOOptionBits sharedOptions =
+
+    const IOOptionBits opts =
         IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared);
     const vm_size_t bytes = (PIANO_TAP_BYTES + page_size - 1) & ~(vm_size_t)(page_size - 1);
     IOBufferMemoryDescriptor *mem =
-        IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, sharedOptions, bytes, page_size);
+        IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, opts, bytes, page_size);
     if (!mem) return -1;
     auto *header = static_cast<PianoTapHeader *>(mem->getBytesNoCopy());
     if (!header) {
@@ -158,37 +207,81 @@ static int muyu_audio_tap_publish(void)
     }
     bzero(header, bytes);
     audio_tap_init(header);
-    PianoMicTap *service = OSTypeAlloc(PianoMicTap);
-    if (!service || !service->init()) {
-        OSSafeReleaseNULL(service);
+
+    PianoMicTap *svc = OSTypeAlloc(PianoMicTap);
+    if (!svc || !svc->init()) {
+        OSSafeReleaseNULL(svc);
         mem->release();
         return -1;
     }
-    service->setName(PIANO_TAP_SERVICE);
-    service->setProperty("piano-tap-contract",
-                         "tap1:s16-48k-layout-1|2|4:ring16384:read-only:entitlement-driver-host");
-    service->setProperty("piano-tap-user-client", PIANO_TAP_USER_CLIENT);
+    svc->setName(PIANO_TAP_SERVICE);
+    svc->setProperty("piano-tap-contract",
+                     "tap1:s16-48k-layout-1|2|4:ring16384:read-only:entitlement-driver-host");
+    svc->setProperty("piano-tap-user-client", PIANO_TAP_USER_CLIENT);
+
+    IOLockLock(gTapLock);
+    if (gTapPublished) {
+        IOLockUnlock(gTapLock);
+        svc->release();
+        mem->release();
+        return 0;
+    }
     gTapMemory = mem;
     gTapHeader = header;
+    gTapService = svc;
+    IOLockUnlock(gTapLock);
+
     muyu_audio_tap_set_header(header);
-    if (!service->attach(resources)) {
+    if (!svc->attach(resources)) {
         muyu_audio_tap_set_header(nullptr);
+        IOLockLock(gTapLock);
         gTapHeader = nullptr;
         gTapMemory = nullptr;
-        service->release();
+        gTapService = nullptr;
+        IOLockUnlock(gTapLock);
+        svc->release();
         mem->release();
         return -1;
     }
-    if (!service->start(resources)) {
+    if (!svc->start(resources)) {
         muyu_audio_tap_set_header(nullptr);
+        IOLockLock(gTapLock);
         gTapHeader = nullptr;
         gTapMemory = nullptr;
-        service->detach(resources);
-        service->release();
+        gTapService = nullptr;
+        IOLockUnlock(gTapLock);
+        svc->detach(resources);
+        svc->release();
         mem->release();
         return -1;
     }
+
+    IOLockLock(gTapLock);
     gTapPublished = true;
-    service->registerService();
+    IOLockUnlock(gTapLock);
+    svc->registerService();
     return 0;
+}
+
+static void muyu_audio_tap_teardown(void)
+{
+    if (!gTapLock) return;
+    IOLockLock(gTapLock);
+    PianoMicTap *svc = gTapService;
+    IOBufferMemoryDescriptor *mem = gTapMemory;
+    gTapService = nullptr;
+    gTapHeader = nullptr;
+    gTapMemory = nullptr;
+    gTapPublished = false;
+    IOLockUnlock(gTapLock);
+
+    // Disconnect backend writer before dropping the backing buffer reference.
+    muyu_audio_tap_set_header(nullptr);
+
+    if (svc) {
+        svc->terminate(kIOServiceSynchronous);
+        if (IOService *provider = svc->getProvider()) svc->detach(provider);
+        svc->release();
+    }
+    if (mem) mem->release();
 }

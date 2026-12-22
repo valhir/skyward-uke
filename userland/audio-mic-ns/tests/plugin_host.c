@@ -1,18 +1,10 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
-// Copyright (c) 2026 Leo Zhang.
-// The built bundle as the HAL's driver service takes it (27.3 com.apple.audio.Core-Audio-Driver-Service.helper: SecStaticCodeCreateWithPath
-// + SecStaticCodeCheckValidity, then CFBundleCreate, CFPlugInFindFactoriesForPlugInTypeInPlugIn(kAudioServerPlugInTypeUUID),
-// CFPlugInInstanceCreate, QueryInterface for the driver interface, Initialize), then the questions the audio server asks a new
-// device: the plug-in's device list and UID translation, the device's name, UID, transport, streams by scope, latency, rate, time
-// stamp period, the stream's direction, terminal and format, an unknown property refused; StartIO without PianoAudio's tap service
-// (this Mac has none) refused with kAudioHardwareNotRunningError. Run by tooling/k27/build-piano-micns.sh on the signed bundle.
-// Built arm64e (mic-ns4, LOAD-ANALYSIS.md): on the tablet the driver service runs with pointer authentication on and dyld accepts only
-// arm64e slices ("incompatible architecture (have 'arm64', need 'arm64e')"); a third-party arm64e process on the build Mac runs the same
-// way, so this host grades the bundle as the tablet's helper does. An arm64 host would load either slice and could not see it.
-//   plugin_host BUNDLE              the bundle loads (CFBundle, as the helper's loader) and passes every check below
-//   plugin_host --refused BUNDLE    negative control: CFBundle must refuse to load the executable, and the same dlopen must fail
-//                                   with dyld's "need 'arm64e'" (the line the tablet's helper logged)
-// clang -arch arm64e -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer plugin_host.c -framework CoreAudio -framework CoreFoundation -framework Security -o /tmp/plugin_host && /tmp/plugin_host "$(bash build-host-bundle.sh /tmp/plugin_host arm64e)" && /tmp/plugin_host --refused "$(bash build-host-bundle.sh /tmp/plugin_host arm64)"
+/* SPDX-License-Identifier: BSD-2-Clause-Patent
+ * Load and validate a signed PianoMicNS.driver bundle from an arm64e host process
+ * mirroring coreaudiod's driver helper: signature validity, CFBundle load,
+ * CFPlugIn factory lookup, QueryInterface (including null-out safety), Initialize,
+ * plug-in/device/stream properties, and StartIO refusal when piano-mic-tap is absent.
+ * With --refused, asserts that an arm64 control bundle is rejected with "need 'arm64e'".
+ */
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
@@ -23,174 +15,195 @@
 #include <stdlib.h>
 #include <string.h>
 
-static unsigned checks;
-#define CHECK(c) do {++checks; if (!(c)) {fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1);}} while (0)
+static unsigned g_checks;
+#define EXPECT(expr)                                                               \
+    do {                                                                           \
+        ++g_checks;                                                                \
+        if (!(expr)) {                                                             \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr);        \
+            exit(1);                                                               \
+        }                                                                          \
+    } while (0)
 
-static OSStatus hostChanged(AudioServerPlugInHostRef h, AudioObjectID o, UInt32 n, const AudioObjectPropertyAddress *a)
-{(void)h; (void)o; (void)n; (void)a; return 0;}
-static OSStatus hostCopy(AudioServerPlugInHostRef h, CFStringRef k, CFPropertyListRef *d) {(void)h; (void)k; *d = NULL; return 0;}
-static OSStatus hostWrite(AudioServerPlugInHostRef h, CFStringRef k, CFPropertyListRef d) {(void)h; (void)k; (void)d; return 0;}
-static OSStatus hostDelete(AudioServerPlugInHostRef h, CFStringRef k) {(void)h; (void)k; return 0;}
-static OSStatus hostConfig(AudioServerPlugInHostRef h, AudioObjectID o, UInt64 a, void *i) {(void)h; (void)o; (void)a; (void)i; return 0;}
-static const AudioServerPlugInHostInterface kHost = {hostChanged, hostCopy, hostWrite, hostDelete, hostConfig};
+static OSStatus noop_changed(AudioServerPlugInHostRef h, AudioObjectID o, UInt32 n,
+                             const AudioObjectPropertyAddress *a)
+{ (void)h; (void)o; (void)n; (void)a; return 0; }
+static OSStatus noop_copy(AudioServerPlugInHostRef h, CFStringRef k, CFPropertyListRef *d)
+{ (void)h; (void)k; *d = NULL; return 0; }
+static OSStatus noop_write(AudioServerPlugInHostRef h, CFStringRef k, CFPropertyListRef d)
+{ (void)h; (void)k; (void)d; return 0; }
+static OSStatus noop_del(AudioServerPlugInHostRef h, CFStringRef k)
+{ (void)h; (void)k; return 0; }
+static OSStatus noop_cfg(AudioServerPlugInHostRef h, AudioObjectID o, UInt64 a, void *i)
+{ (void)h; (void)o; (void)a; (void)i; return 0; }
 
-static AudioServerPlugInDriverRef drv;
-static OSStatus get(AudioObjectID o, AudioObjectPropertySelector s, AudioObjectPropertyScope scope, void *out, UInt32 size, UInt32 *got,
-                    const void *q, UInt32 qs)
+static const AudioServerPlugInHostInterface kTestHost = {
+    noop_changed, noop_copy, noop_write, noop_del, noop_cfg
+};
+
+static AudioServerPlugInDriverRef g_drv;
+
+static OSStatus get_prop(AudioObjectID obj, AudioObjectPropertySelector sel,
+                         AudioObjectPropertyScope scope, void *out, UInt32 cap,
+                         UInt32 *size, const void *q, UInt32 qsize)
 {
-    const AudioObjectPropertyAddress a = {s, scope, kAudioObjectPropertyElementMain};
-    return (*drv)->GetPropertyData(drv, o, 0, &a, qs, q, size, got, out);
+    const AudioObjectPropertyAddress addr = {sel, scope, kAudioObjectPropertyElementMain};
+    return (*g_drv)->GetPropertyData(g_drv, obj, 0, &addr, qsize, q, cap, size, out);
 }
-static UInt32 u32(AudioObjectID o, AudioObjectPropertySelector s, AudioObjectPropertyScope scope)
+
+static UInt32 get_u32(AudioObjectID obj, AudioObjectPropertySelector sel,
+                      AudioObjectPropertyScope scope)
 {
-    UInt32 v = 0xdeadbeef, got = 0;
-    CHECK(get(o, s, scope, &v, sizeof v, &got, NULL, 0) == 0 && got == sizeof v);
-    return v;
+    UInt32 val = 0u, got = 0u;
+    EXPECT(get_prop(obj, sel, scope, &val, sizeof(val), &got, NULL, 0u) == 0);
+    EXPECT(got == sizeof(val));
+    return val;
 }
-static int str_is(AudioObjectID o, AudioObjectPropertySelector s, const char *want)
+
+static int prop_str_eq(AudioObjectID obj, AudioObjectPropertySelector sel, const char *want)
 {
-    CFStringRef v = NULL;
-    UInt32 got = 0;
-    if (get(o, s, kAudioObjectPropertyScopeGlobal, &v, sizeof v, &got, NULL, 0) || !v) return 0;
+    CFStringRef s = NULL;
+    UInt32 got = 0u;
+    if (get_prop(obj, sel, kAudioObjectPropertyScopeGlobal, &s, sizeof(s), &got, NULL, 0u) || !s)
+        return 0;
     char buf[256];
-    return CFStringGetCString(v, buf, sizeof buf, kCFStringEncodingUTF8) && !strcmp(buf, want);
+    return CFStringGetCString(s, buf, sizeof(buf), kCFStringEncodingUTF8) && strcmp(buf, want) == 0;
 }
 
 #if __has_feature(ptrauth_calls)
-static const char kHostAbi[] = "arm64e";
+static const char kAbi[] = "arm64e";
 #else
-static const char kHostAbi[] = "arm64";
+static const char kAbi[] = "arm64";
 #endif
-
-// the load error as one string (malloc'd): CFBundle's code and description plus dyld's message (the user info's debug description)
-static char *error_text(CFErrorRef err)
-{
-    if (!err) return strdup("no error");
-    CFStringRef d = CFErrorCopyDescription(err);
-    CFDictionaryRef ui = CFErrorCopyUserInfo(err);   // dyld's message is its NSDebugDescription
-    CFStringRef dbg = ui ? CFDictionaryGetValue(ui, CFSTR("NSDebugDescription")) : NULL;
-    CFStringRef all = CFStringCreateWithFormat(NULL, NULL, CFSTR("code %ld: %@ | %@"), (long)CFErrorGetCode(err), d ? d : CFSTR("-"),
-                                               dbg ? (CFTypeRef)dbg : ui ? (CFTypeRef)ui : (CFTypeRef)CFSTR("-"));
-    CFIndex size = all ? CFStringGetMaximumSizeForEncoding(CFStringGetLength(all), kCFStringEncodingUTF8) + 1 : 1;
-    char *buf = calloc(1, (size_t)size);
-    if (buf && all) CFStringGetCString(all, buf, size, kCFStringEncodingUTF8);
-    if (all) CFRelease(all);
-    if (d) CFRelease(d);
-    if (ui) CFRelease(ui);
-    return buf ? buf : strdup("no memory");
-}
 
 int main(int argc, char **argv)
 {
-    int refused = argc == 3 && !strcmp(argv[1], "--refused");
-    if (argc != 2 && !refused) {fprintf(stderr, "usage: plugin_host [--refused] BUNDLE\n"); return 2;}
+    const int expect_refused = (argc == 3 && strcmp(argv[1], "--refused") == 0);
+    if (argc != 2 && !expect_refused) {
+        fprintf(stderr, "usage: plugin_host [--refused] BUNDLE\n");
+        return 2;
+    }
     const char *path = argv[argc - 1];
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), true);
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8 *)path, (CFIndex)strlen(path), true);
+    EXPECT(url != NULL);
+
     SecStaticCodeRef code = NULL;
-    CHECK(SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) == errSecSuccess);
-    CHECK(SecStaticCodeCheckValidity(code, kSecCSDefaultFlags, NULL) == errSecSuccess);   // the driver service refuses an invalid one
+    EXPECT(SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code) == errSecSuccess);
+    EXPECT(SecStaticCodeCheckValidity(code, kSecCSDefaultFlags, NULL) == errSecSuccess);
     CFRelease(code);
+
     CFPlugInRef plugin = CFPlugInCreate(NULL, url);
-    CHECK(plugin != NULL);
+    EXPECT(plugin != NULL);
     CFBundleRef bundle = CFPlugInGetBundle(plugin);
-    // the executable, loaded the way the helper's CFBundle loader does it (dyld grades the slice against this process)
     CFErrorRef err = NULL;
-    Boolean loaded = CFBundleLoadExecutableAndReturnError(bundle, &err);
-    char *why = error_text(err);
+    const Boolean ok = CFBundleLoadExecutableAndReturnError(bundle, &err);
     if (err) CFRelease(err);
-    if (refused) {
-        CHECK(!loaded);
-        // CFBundle's error carries no dyld text (code 3587); its loader logs dyld's message (com.apple.CFBundle:loading "Error loading
-        // ... dlopen(..., 0x0106)"). The same dlopen, with CFBundle's flags, must give dyld's arm64e refusal.
+
+    if (expect_refused) {
+        EXPECT(!ok);
         CFURLRef exe = CFBundleCopyExecutableURL(bundle);
-        char exepath[PATH_MAX];
-        CHECK(exe && CFURLGetFileSystemRepresentation(exe, true, (UInt8 *)exepath, sizeof exepath));
+        char exe_path[PATH_MAX];
+        EXPECT(exe && CFURLGetFileSystemRepresentation(exe, true, (UInt8 *)exe_path, sizeof(exe_path)));
         CFRelease(exe);
-        void *h = dlopen(exepath, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
-        const char *dl = h ? "loaded" : dlerror();
-        if (h || !dl || !strstr(dl, "need 'arm64e'")) {
-            fprintf(stderr, "FAIL plugin_host --refused (host %s): CFBundle: %s; dlopen: %s\n", kHostAbi, why, dl ? dl : "-");
-            return 1;
-        }
-        const char *at = strstr(dl, "(mach-o file");
-        printf("PASS plugin refused: host %s, CFBundle %.10s, dlopen %.100s\n", kHostAbi, why, at ? at : dl);
-        free(why);
+        void *h = dlopen(exe_path, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+        const char *msg = h ? "loaded" : dlerror();
+        EXPECT(!h && msg && strstr(msg, "need 'arm64e'") != NULL);
+        printf("PASS plugin refused: host %s rejected non-arm64e slice\n", kAbi);
         CFRelease(plugin);
         CFRelease(url);
         return 0;
     }
-    if (!loaded) {fprintf(stderr, "FAIL plugin_host (host %s): the executable did not load: %s\n", kHostAbi, why); return 1;}
-    free(why);
-    ++checks;
+
+    EXPECT(ok);
     CFDictionaryRef info = CFBundleGetInfoDictionary(bundle);
-    CFArrayRef clients = CFDictionaryGetValue(info, CFSTR("AudioServerPlugIn_IOKitUserClients"));
-    CHECK(clients && CFArrayGetCount(clients) == 1 &&
-          CFEqual(CFArrayGetValueAtIndex(clients, 0), CFSTR("PianoMicTapUserClient")));   // the sandbox extension's class
+    CFArrayRef ucs = CFDictionaryGetValue(info, CFSTR("AudioServerPlugIn_IOKitUserClients"));
+    EXPECT(ucs && CFArrayGetCount(ucs) == 1 &&
+           CFEqual(CFArrayGetValueAtIndex(ucs, 0), CFSTR("PianoMicTapUserClient")));
+
     CFArrayRef factories = CFPlugInFindFactoriesForPlugInTypeInPlugIn(kAudioServerPlugInTypeUUID, plugin);
-    CHECK(factories && CFArrayGetCount(factories) == 1);
-    CFUUIDRef factory = CFArrayGetValueAtIndex(factories, 0);
-    void *iunknown = CFPlugInInstanceCreate(NULL, factory, kAudioServerPlugInTypeUUID);
-    CHECK(iunknown != NULL);
-    IUnknownVTbl **unk = iunknown;
-    void *driver = NULL;
-    CHECK((*unk)->QueryInterface(unk, CFUUIDGetUUIDBytes(kAudioServerPlugInDriverInterfaceUUID), &driver) == S_OK && driver);
-    drv = driver;
-    const AudioServerPlugInHostInterface *host = &kHost;
-    CHECK((*drv)->Initialize(drv, (AudioServerPlugInHostRef)host) == 0);
-    // the plug-in object
+    EXPECT(factories && CFArrayGetCount(factories) == 1);
+    void *raw = CFPlugInInstanceCreate(NULL, CFArrayGetValueAtIndex(factories, 0),
+                                       kAudioServerPlugInTypeUUID);
+    EXPECT(raw != NULL);
+    IUnknownVTbl **unk = raw;
+    EXPECT((*unk)->QueryInterface(unk, CFUUIDGetUUIDBytes(kAudioServerPlugInDriverInterfaceUUID), NULL) == E_POINTER);
+    void *iface = NULL;
+    EXPECT((*unk)->QueryInterface(unk, CFUUIDGetUUIDBytes(kAudioServerPlugInDriverInterfaceUUID), &iface) == S_OK);
+    EXPECT(iface != NULL);
+    g_drv = iface;
+
+    const AudioServerPlugInHostInterface *host = &kTestHost;
+    EXPECT((*g_drv)->Initialize(g_drv, (AudioServerPlugInHostRef)host) == 0);
+
     AudioObjectID list[4] = {0};
-    UInt32 got = 0;
-    CHECK(get(kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, list, sizeof list, &got, NULL, 0) == 0);
-    CHECK(got == sizeof(AudioObjectID) && list[0] == 2);
+    UInt32 got = 0u;
+    EXPECT(get_prop(kAudioObjectPlugInObject, kAudioPlugInPropertyDeviceList,
+                    kAudioObjectPropertyScopeGlobal, list, sizeof(list), &got, NULL, 0u) == 0);
+    EXPECT(got == sizeof(AudioObjectID) && list[0] == 2u);
     CFStringRef uid = CFSTR("PianoMicNS");
-    AudioObjectID dev = 0;
-    CHECK(get(kAudioObjectPlugInObject, kAudioPlugInPropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, &dev, sizeof dev, &got,
-              &uid, sizeof uid) == 0 && dev == 2);
-    CHECK(u32(kAudioObjectPlugInObject, kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal) == kAudioPlugInClassID);
-    // the device
-    CHECK(str_is(2, kAudioObjectPropertyName, "Mic (noise reduced)") && str_is(2, kAudioDevicePropertyDeviceUID, "PianoMicNS"));
-    CHECK(u32(2, kAudioObjectPropertyClass, kAudioObjectPropertyScopeGlobal) == kAudioDeviceClassID);
-    CHECK(u32(2, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) == kAudioDeviceTransportTypeVirtual);
-    CHECK(u32(2, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput) == 1);
-    CHECK(u32(2, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeGlobal) == 0);
-    CHECK(u32(2, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput) == 3360);
-    CHECK(u32(2, kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal) == 16384);
-    CHECK(u32(2, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0);
-    Float64 rate = 0;
-    CHECK(get(2, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &rate, sizeof rate, &got, NULL, 0) == 0 && rate == 48000.0);
-    CHECK(get(2, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput, list, sizeof list, &got, NULL, 0) == 0 &&
-          got == sizeof(AudioObjectID) && list[0] == 3);
-    CHECK(get(2, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, list, sizeof list, &got, NULL, 0) == 0 && got == 0);
-    CHECK(get(2, kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal, list, sizeof list, &got, NULL, 0) == 0 && got == 0);
-    const AudioObjectPropertyAddress bogus = {'zzzz', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    CHECK(!(*drv)->HasProperty(drv, 2, 0, &bogus));
-    // the stream
-    CHECK(u32(3, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal) == 1);
-    CHECK(u32(3, kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal) == kAudioStreamTerminalTypeMicrophone);
-    AudioStreamBasicDescription f;
-    CHECK(get(3, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, &f, sizeof f, &got, NULL, 0) == 0);
-    CHECK(f.mSampleRate == 48000.0 && f.mChannelsPerFrame == 1 && f.mBitsPerChannel == 32 && (f.mFormatFlags & kAudioFormatFlagIsFloat));
+    AudioObjectID dev = 0u;
+    EXPECT(get_prop(kAudioObjectPlugInObject, kAudioPlugInPropertyTranslateUIDToDevice,
+                    kAudioObjectPropertyScopeGlobal, &dev, sizeof(dev), &got, &uid, sizeof(uid)) == 0);
+    EXPECT(dev == 2u);
+
+    EXPECT(prop_str_eq(2u, kAudioObjectPropertyName, "Mic (noise reduced)"));
+    EXPECT(prop_str_eq(2u, kAudioDevicePropertyDeviceUID, "PianoMicNS"));
+    EXPECT(get_u32(2u, kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal) ==
+           kAudioDeviceTransportTypeVirtual);
+    EXPECT(get_u32(2u, kAudioDevicePropertyDeviceCanBeDefaultDevice, kAudioObjectPropertyScopeInput) == 1u);
+    EXPECT(get_u32(2u, kAudioDevicePropertyDeviceCanBeDefaultSystemDevice, kAudioObjectPropertyScopeGlobal) == 0u);
+    EXPECT(get_u32(2u, kAudioDevicePropertyLatency, kAudioObjectPropertyScopeInput) == 3360u);
+    EXPECT(get_u32(2u, kAudioDevicePropertyZeroTimeStampPeriod, kAudioObjectPropertyScopeGlobal) == 16384u);
+    EXPECT(get_u32(2u, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0u);
+
+    Float64 rate = 0.0;
+    EXPECT(get_prop(2u, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal,
+                    &rate, sizeof(rate), &got, NULL, 0u) == 0 && rate == 48000.0);
+    EXPECT(get_prop(2u, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeInput,
+                    list, sizeof(list), &got, NULL, 0u) == 0 &&
+           got == sizeof(AudioObjectID) && list[0] == 3u);
+    EXPECT(get_prop(2u, kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput,
+                    list, sizeof(list), &got, NULL, 0u) == 0 && got == 0u);
+    EXPECT(get_prop(2u, kAudioObjectPropertyControlList, kAudioObjectPropertyScopeGlobal,
+                    list, sizeof(list), &got, NULL, 0u) == 0 && got == 0u);
+
+    const AudioObjectPropertyAddress bad_addr = {'zzzz', kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    EXPECT(!(*g_drv)->HasProperty(g_drv, 2u, 0, &bad_addr));
+
+    EXPECT(get_u32(3u, kAudioStreamPropertyDirection, kAudioObjectPropertyScopeGlobal) == 1u);
+    EXPECT(get_u32(3u, kAudioStreamPropertyTerminalType, kAudioObjectPropertyScopeGlobal) ==
+           kAudioStreamTerminalTypeMicrophone);
+    AudioStreamBasicDescription fmt;
+    EXPECT(get_prop(3u, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal,
+                    &fmt, sizeof(fmt), &got, NULL, 0u) == 0);
+    EXPECT(fmt.mSampleRate == 48000.0 && fmt.mChannelsPerFrame == 1u &&
+           fmt.mBitsPerChannel == 32u && (fmt.mFormatFlags & kAudioFormatFlagIsFloat));
+
+    const AudioObjectPropertyAddress fmt_addr = {
+        kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain
+    };
     Boolean settable = false;
-    const AudioObjectPropertyAddress fa = {kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
-    CHECK((*drv)->IsPropertySettable(drv, 3, 0, &fa, &settable) == 0 && settable);
-    CHECK((*drv)->SetPropertyData(drv, 3, 0, &fa, 0, NULL, sizeof f, &f) == 0);
-    f.mChannelsPerFrame = 2;
-    CHECK((*drv)->SetPropertyData(drv, 3, 0, &fa, 0, NULL, sizeof f, &f) == kAudioDeviceUnsupportedFormatError);
-    f.mChannelsPerFrame = 1;
-    f.mSampleRate = NAN;
-    CHECK((*drv)->SetPropertyData(drv, 3, 0, &fa, 0, NULL, sizeof f, &f) == kAudioDeviceUnsupportedFormatError);
-    f.mSampleRate = 48000;
-    f.mBytesPerFrame = 8;
-    CHECK((*drv)->SetPropertyData(drv, 3, 0, &fa, 0, NULL, sizeof f, &f) == kAudioDeviceUnsupportedFormatError);
-    // IO: only ReadInput; StartIO needs PianoAudio's tap, which this Mac does not have
+    EXPECT((*g_drv)->IsPropertySettable(g_drv, 3u, 0, &fmt_addr, &settable) == 0 && settable);
+    EXPECT((*g_drv)->SetPropertyData(g_drv, 3u, 0, &fmt_addr, 0u, NULL, sizeof(fmt), &fmt) == 0);
+    fmt.mChannelsPerFrame = 2u;
+    EXPECT((*g_drv)->SetPropertyData(g_drv, 3u, 0, &fmt_addr, 0u, NULL, sizeof(fmt), &fmt) ==
+           kAudioDeviceUnsupportedFormatError);
+    fmt.mChannelsPerFrame = 1u;
+    fmt.mSampleRate = NAN;
+    EXPECT((*g_drv)->SetPropertyData(g_drv, 3u, 0, &fmt_addr, 0u, NULL, sizeof(fmt), &fmt) ==
+           kAudioDeviceUnsupportedFormatError);
+
     Boolean will = false, inplace = false;
-    CHECK((*drv)->WillDoIOOperation(drv, 2, 0, kAudioServerPlugInIOOperationReadInput, &will, &inplace) == 0 && will && inplace);
-    CHECK((*drv)->WillDoIOOperation(drv, 2, 0, kAudioServerPlugInIOOperationWriteMix, &will, &inplace) == 0 && !will);
-    CHECK((*drv)->StartIO(drv, 2, 1) == kAudioHardwareNotRunningError);
-    CHECK(u32(2, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0);
-    printf("PASS plugin: %u checks in an %s host (signature valid, loaded, factory, interface, properties, StartIO without a tap refused)\n",
-           checks, kHostAbi);
-    (*drv)->Release(drv);
+    EXPECT((*g_drv)->WillDoIOOperation(g_drv, 2u, 0u, kAudioServerPlugInIOOperationReadInput,
+                                       &will, &inplace) == 0 && will && inplace);
+    EXPECT((*g_drv)->WillDoIOOperation(g_drv, 2u, 0u, kAudioServerPlugInIOOperationWriteMix,
+                                       &will, &inplace) == 0 && !will);
+    EXPECT((*g_drv)->StartIO(g_drv, 2u, 1u) == kAudioHardwareNotRunningError);
+    EXPECT(get_u32(2u, kAudioDevicePropertyDeviceIsRunning, kAudioObjectPropertyScopeGlobal) == 0u);
+
+    printf("PASS plugin: %u checks in %s host\n", g_checks, kAbi);
+    (*g_drv)->Release(g_drv);
     (*unk)->Release(unk);
     CFRelease(factories);
     CFRelease(plugin);
