@@ -483,7 +483,7 @@ struct Sm8635EpssHarness {
         tracker.halfLife = 32000ULL; // 32 ms in us units
         tracker.base = mach_absolute_time();
         tracker.configureSm8635(srbFlags);
-        schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
+        schedState.inputBoostDurationAbs = uint64_t(governor::kSm8635InputBoostDurationMs) * 1000ULL;
         schedState.fastSwitchReady = 1u;
         registerPerfcontrol();
         CHECK(installed.version == SCHED_PERFCONTROL_CALLBACKS_VERSION_5 &&
@@ -559,25 +559,50 @@ void testSm8635InputBoostAndThermalCeiling()
     clockNow = 500000;
     boostInputNow();
 
-    // Efficiency knees: dom0=1478.4 MHz (idx 9, <800mV cliff), dom1=2073.6 MHz (idx 13), dom2=2304 MHz (idx 12).
-    CHECK(hw.perfSlot(0, 0) == 9u && hw.perfSlot(0, 2) == 9u && dom0.levels[9].khz == 1478400u);
-    CHECK(hw.perfSlot(1, 0) == 13u && hw.perfSlot(1, 3) == 13u && dom1.levels[13].khz == 2073600u);
-    CHECK(hw.perfSlot(2, 0) == 12u && dom2.levels[12].khz == 2304000u);
+    // High-performance SM8635 input-boost OPPs:
+    // dom0=1593.6 MHz (idx 10, L_VAL 83), dom1=2688.0 MHz (idx 18, L_VAL 140), dom2=2899.2 MHz (idx 16, L_VAL 151).
+    CHECK(governor::kSm8635InputBoostDurationMs >= 250u && governor::kSm8635InputBoostDurationMs <= 300u);
+    CHECK(hw.perfSlot(0, 0) == 10u && hw.perfSlot(0, 2) == 10u && dom0.levels[10].khz == 1593600u);
+    CHECK(hw.perfSlot(1, 0) == 18u && hw.perfSlot(1, 3) == 18u && dom1.levels[18].khz == 2688000u);
+    CHECK(hw.perfSlot(2, 0) == 16u && dom2.levels[16].khz == 2899200u);
     CHECK(schedState.inputBoosts == 1u);
 
-    // Hold for 200 ms without redundant MMIO writes on repeated touch frames.
+    // Hold for kSm8635InputBoostDurationMs (250 ms) without redundant MMIO writes on repeated touch frames,
+    // then immediately expire back to idle floor once the hold window elapses.
+    const uint64_t holdUs = uint64_t(governor::kSm8635InputBoostDurationMs) * 1000ULL;
     clockNow += 50000;
     boostInputNow();
     CHECK(schedState.levelChanges[0] == 1u && schedState.levelChanges[1] == 1u && schedState.levelChanges[2] == 1u);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == 1478400u);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 199999) == 2073600u);
-    CHECK(tracker.inputBoostFloorKhz(2, clockNow + 199999) == 2304000u);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
-    CHECK(tracker.inputBoostFloorKhz(2, clockNow + 200000) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + holdUs - 1u) == 1593600u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + holdUs - 1u) == 2688000u);
+    CHECK(tracker.inputBoostFloorKhz(2, clockNow + holdUs - 1u) == 2899200u);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + holdUs) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(1, clockNow + holdUs) == 0u);
+    CHECK(tracker.inputBoostFloorKhz(2, clockNow + holdUs) == 0u);
 
-    // MuyuThermal thermal/profile ceiling strictly caps input boost across all 3 domains.
-    clockNow += 250000;
+    // Decay back to minimum OPP after hold window elapses with no active load.
+    const uint64_t afterHold = clockNow + holdUs;
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[0], afterHold, dom0.levels[10].khz,
+                                  schedState.maxKhz[0], 0, 0) == 0u);
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[1], afterHold, dom1.levels[18].khz,
+                                  schedState.maxKhz[1], 0, 1) == 0u);
+    CHECK(tracker.domainDemandKhz(schedState.domainMask[2], afterHold, dom2.levels[16].khz,
+                                  schedState.maxKhz[2], 0, 2) == 0u);
+
+    // Low-power profile ceiling strictly suppresses input boost across all 3 domains.
+    // Profile::Low limits = {48%, 48%, 40%} -> dom0 idx 6 (1152 MHz), dom1 idx 9 (1593.6 MHz), dom2 idx 6 (1324.8 MHz).
+    for (unsigned d = 0; d < 3u; ++d) {
+        schedState.sched[d].nextLevel = 0;
+        schedState.curKhz[d] = schedState.domains[d].levels[0].khz;
+    }
+    schedState.sched[0].maxLevel = 6u;
+    schedState.sched[1].maxLevel = 9u;
+    schedState.sched[2].maxLevel = 6u;
+    boostInputNow();
+    CHECK(hw.perfSlot(0, 0) == 6u && hw.perfSlot(1, 0) == 9u && hw.perfSlot(2, 0) == 6u);
+
+    // Thermal wall ceiling strictly caps input boost across all 3 domains.
+    clockNow += holdUs + 50000;
     for (unsigned d = 0; d < 3u; ++d) {
         schedState.sched[d].nextLevel = 0;
         schedState.curKhz[d] = schedState.domains[d].levels[0].khz;
@@ -592,6 +617,61 @@ void testSm8635InputBoostAndThermalCeiling()
     schedState.sched[1].maxLevel = 0u;
     CHECK(tracker.domainDemandKhz(schedState.domainMask[1], clockNow, dom1.levels[0].khz,
                                   schedState.maxKhz[1], dom1.levels[0].khz, 1) == dom1.levels[0].khz);
+
+    // Live sysctl input-boost parser / formatter / atomic update validation edge cases.
+    uint32_t vals[3] = {1u, 2u, 3u};
+    CHECK(!governor::parseInputBoostKhz(nullptr, vals));
+    CHECK(!governor::parseInputBoostKhz("", vals));
+    CHECK(!governor::parseInputBoostKhz("1593600,2688000", vals));
+    CHECK(!governor::parseInputBoostKhz("1593600,2688000,2899200,100", vals));
+    CHECK(!governor::parseInputBoostKhz("1593600,,2899200", vals));
+    CHECK(!governor::parseInputBoostKhz("-1593600,2688000,2899200", vals));
+    CHECK(!governor::parseInputBoostKhz("+1593600,2688000,2899200", vals));
+    CHECK(!governor::parseInputBoostKhz("1593600,2688000,2899200abc", vals));
+    CHECK(!governor::parseInputBoostKhz("999999999999999,2688000,2899200", vals));
+    CHECK(!governor::parseInputBoostKhz("200000,2688000,2899200", vals));  // below dom0 min 307200
+    CHECK(!governor::parseInputBoostKhz("2016001,2688000,2899200", vals)); // above dom0 max 2016000
+    CHECK(!governor::parseInputBoostKhz("1593600,300000,2899200", vals));  // below dom1 min 384000
+    CHECK(!governor::parseInputBoostKhz("1593600,2803201,2899200", vals)); // above dom1 max 2803200
+    CHECK(!governor::parseInputBoostKhz("1593600,2688000,500000", vals));  // below dom2 min 614400
+    CHECK(!governor::parseInputBoostKhz("1593600,2688000,3014401", vals)); // above dom2 max 3014400
+    // Failed parses must not mutate output array.
+    CHECK(vals[0] == 1u && vals[1] == 2u && vals[2] == 3u);
+
+    // Valid whitespace, exact min/max bounds, and 0 (disable per domain).
+    CHECK(governor::parseInputBoostKhz(" 1478400, 2073600 , 2304000 \n", vals));
+    CHECK(vals[0] == 1478400u && vals[1] == 2073600u && vals[2] == 2304000u);
+    CHECK(governor::parseInputBoostKhz("307200,384000,614400", vals));
+    CHECK(vals[0] == 307200u && vals[1] == 384000u && vals[2] == 614400u);
+    CHECK(governor::parseInputBoostKhz("2016000,2803200,3014400", vals));
+    CHECK(vals[0] == 2016000u && vals[1] == 2803200u && vals[2] == 3014400u);
+    CHECK(governor::parseInputBoostKhz("0,2803200,0", vals));
+    CHECK(vals[0] == 0u && vals[1] == 2803200u && vals[2] == 0u);
+
+    // Formatter round-trip and small-buffer safety.
+    char fmtBuf[64] = {};
+    CHECK(governor::formatInputBoostKhz(vals, fmtBuf, sizeof(fmtBuf)) == 11u);
+    CHECK(std::strcmp(fmtBuf, "0,2803200,0") == 0);
+    char tiny[4] = {};
+    CHECK(governor::formatInputBoostKhz(vals, tiny, sizeof(tiny)) == 0u && tiny[0] == '\0');
+    CHECK(governor::formatInputBoostKhz(nullptr, fmtBuf, sizeof(fmtBuf)) == 0u);
+
+    // Live atomic override applies cleanly via boostInputNow() and honors 0=disabled.
+    tracker.setInputBoostKhz(vals);
+    uint32_t readBack[3] = {};
+    tracker.getInputBoostKhz(readBack);
+    CHECK(readBack[0] == 0u && readBack[1] == 2803200u && readBack[2] == 0u);
+    for (unsigned d = 0; d < 3u; ++d) {
+        schedState.sched[d].maxLevel = dom0.count - 1u;
+        schedState.sched[d].nextLevel = 0u;
+        schedState.curKhz[d] = schedState.domains[d].levels[0].khz;
+        hw.regs[d][0x320u / 4u] = 0u;
+    }
+    schedState.sched[1].maxLevel = dom1.count - 1u;
+    schedState.sched[2].maxLevel = dom2.count - 1u;
+    clockNow += holdUs + 50000;
+    boostInputNow();
+    CHECK(hw.perfSlot(0, 0) == 0u && hw.perfSlot(1, 0) == 19u && hw.perfSlot(2, 0) == 0u);
 }
 
 void testSm8635SrbBackgroundCapAndInteractiveFloor()
@@ -810,7 +890,7 @@ void testSm8635DiagnosticsAndDeferredSecondaryDomains()
 
     clockNow += 1000;
     boostInputNow();
-    CHECK(hw.perfSlot(1, 0) == 13u && hw.perfSlot(2, 0) == 12u);
+    CHECK(hw.perfSlot(1, 0) == 18u && hw.perfSlot(2, 0) == 16u);
 }
 
 void testSm8635DebounceDownHoldAndCompositorFloor()
@@ -1156,7 +1236,7 @@ void testSm8635PartialDomainAndBootGovActivationLock()
         tracker.base = clockNow;
         const bool srbInit[3] = {false, false, false};
         tracker.configureSm8635(srbInit);
-        schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
+        schedState.inputBoostDurationAbs = uint64_t(governor::kSm8635InputBoostDurationMs) * 1000ULL;
 
         const uint32_t *const lvalTables[3] = {kDom0Lval, kDom1Lval, kDom2Lval};
         const unsigned lvalCounts[3] = {15u, 20u, 18u};
