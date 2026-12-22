@@ -2469,7 +2469,7 @@ void armGmuBusyCounter() {
     io.write32(io.cookie, ShengGmuCore, kGmuReg(0x1f840), 1);
     io.barrier(io.cookie);
 }
-static volatile uint32_t gGpuTurboBusyPct = 70u; // runtime default (matches policy kTurboBusyPct=70); 30..95 via machdep.muyu_gpu_turbo_busy_pct
+static volatile uint32_t gGpuTurboBusyPct = 30u; // runtime default (promoted W34-C); 30..95 via machdep.muyu_gpu_turbo_busy_pct
 extern "C" uint32_t muyu_gpu_turbo_busy_pct(void) {
     return __atomic_load_n(&gGpuTurboBusyPct, __ATOMIC_RELAXED);
 }
@@ -2478,7 +2478,7 @@ extern "C" void muyu_gpu_set_turbo_busy_pct(uint32_t pct) {
     if (pct > 95u) pct = 95u;
     __atomic_store_n(&gGpuTurboBusyPct, pct, __ATOMIC_RELEASE);
 }
-static volatile uint32_t gGpuFrameDcvsEnabled = 0u; // V1 gpu-frame-dcvs: default OFF via machdep.muyu_gpu_frame_dcvs
+static volatile uint32_t gGpuFrameDcvsEnabled = 1u; // V1 gpu-frame-dcvs: default ON (promoted W34-C) via machdep.muyu_gpu_frame_dcvs
 static volatile uint64_t gGpuFrameDcvsHits = 0ull;
 static volatile uint32_t gGpuWiSeq = 0u; // single-writer seqlock (progressLoggerThread writes, gpuDcvsThread reads)
 static volatile uint64_t gGpuWiRemainingNs = 0ull;

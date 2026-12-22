@@ -293,6 +293,16 @@ struct Published {
     uint32_t viewDropWait=0;
     uint64_t displayHoldTicketed=0;
     uint64_t displayHoldSync=0;
+    uint64_t displayHoldReq=0;
+    uint64_t displayHoldOk=0;
+    uint64_t displayHoldRej=0;
+    uint32_t displayHoldLastRej=0;
+    uint32_t displayHoldLastRejUid=0;
+    uint32_t displayHoldLastRejOp=0;
+    uint32_t displayHoldLastRejIn=0;
+    uint32_t displayHoldLastRejOut=0;
+    uint32_t displayHoldRejLoggedMask=0;
+    uint32_t displayHoldOkLogged=0;
     uint64_t reportInterval=0;
     uint64_t segReportInterval=0;
     SubmitTiming compositor;   /* under g.lock, all WindowServer connections */
@@ -1495,23 +1505,63 @@ static volatile uint32_t *noteRows(volatile uint32_t **slot)
     }
     return fresh;
 }
+static void recordDisplayHoldReject(uint32_t reason,uint32_t uid,uint32_t op,size_t inSize,size_t outSize)
+{
+    __atomic_add_fetch(&g.displayHoldRej,1ull,__ATOMIC_RELAXED);
+    __atomic_store_n(&g.displayHoldLastRej,reason,__ATOMIC_RELAXED);
+    __atomic_store_n(&g.displayHoldLastRejUid,uid,__ATOMIC_RELAXED);
+    __atomic_store_n(&g.displayHoldLastRejOp,op,__ATOMIC_RELAXED);
+    __atomic_store_n(&g.displayHoldLastRejIn,uint32_t(inSize),__ATOMIC_RELAXED);
+    __atomic_store_n(&g.displayHoldLastRejOut,uint32_t(outSize),__ATOMIC_RELAXED);
+    if(reason<32u) {
+        const uint32_t bit=1u<<reason;
+        const uint32_t prev=__atomic_fetch_or(&g.displayHoldRejLoggedMask,bit,__ATOMIC_RELAXED);
+        if(!(prev&bit))
+            IOLog("NativeAdreno: DisplayHold reject reason=%u uid=%u op=%u in=%zu out=%zu pid=%d\n",
+                  reason,uid,op,inSize,outSize,proc_selfpid());
+    }
+}
+static void recordDisplayHoldOk(uint32_t op,int32_t pid,uint64_t ticket)
+{
+    __atomic_add_fetch(&g.displayHoldOk,1ull,__ATOMIC_RELAXED);
+    uint32_t expected=0;
+    if(__atomic_compare_exchange_n(&g.displayHoldOkLogged,&expected,1u,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))
+        IOLog("NativeAdreno: DisplayHold first ok op=%u pid=%d ticket=%llu\n",op,pid,(unsigned long long)ticket);
+}
 IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_size,void *output,size_t output_size)
 {
+    __atomic_add_fetch(&g.displayHoldReq,1ull,__ATOMIC_RELAXED);
     const uid_t uid=kauth_getuid();
-    if(uid!=0 && uid!=88)return kIOReturnNotPrivileged;
-    if(!input || input_size!=sizeof(NativeAdrenoAbiDisplayHold) || !output || output_size!=sizeof(NativeAdrenoAbiDisplayHoldReply))
+    if(uid!=0 && uid!=88) {
+        recordDisplayHoldReject(kDisplayHoldRejUid,uint32_t(uid),0u,input_size,output_size);
+        return kIOReturnNotPrivileged;
+    }
+    if(!input || input_size!=sizeof(NativeAdrenoAbiDisplayHold) || !output || output_size!=sizeof(NativeAdrenoAbiDisplayHoldReply)) {
+        recordDisplayHoldReject(kDisplayHoldRejSize,uint32_t(uid),0u,input_size,output_size);
         return kIOReturnBadArgument;
+    }
     NativeAdrenoAbiDisplayHold req{};
     memcpy(&req,input,sizeof(req));
-    if(req.reserved)return kIOReturnBadArgument;
-    if(!g.lock)return kIOReturnNotReady;
+    if(req.reserved) {
+        recordDisplayHoldReject(kDisplayHoldRejReserved,uint32_t(uid),req.op,input_size,output_size);
+        return kIOReturnBadArgument;
+    }
+    if(!g.lock) {
+        recordDisplayHoldReject(kDisplayHoldRejNotReady,uint32_t(uid),req.op,input_size,output_size);
+        return kIOReturnNotReady;
+    }
     NativeAdrenoAbiDisplayHoldReply reply{};
     const int32_t pid=proc_selfpid();
     if(req.op==kDisplayHoldOpTakeOrEnd && req.ticket==0) {
         IOLockLock(g.lock);
         const uint64_t ticket=g.displayHold.take(this,pid);
         IOLockUnlock(g.lock);
-        if(ticket)__atomic_add_fetch(&g.displayHoldTicketed,1ull,__ATOMIC_RELAXED);
+        if(ticket) {
+            __atomic_add_fetch(&g.displayHoldTicketed,1ull,__ATOMIC_RELAXED);
+            recordDisplayHoldOk(req.op,pid,ticket);
+        } else {
+            recordDisplayHoldReject(kDisplayHoldRejFull,uint32_t(uid),req.op,input_size,output_size);
+        }
         MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,ticket?1u:2u,ticket?uint32_t(ticket):uint32_t(pid),ticket?uint32_t(pid):0u);
         reply.ticket=ticket;
     } else if(req.op==kDisplayHoldOpTakeOrEnd) {
@@ -1520,7 +1570,11 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         const bool ended=g.displayHold.end(this,pid,req.ticket,&boundSeqno);
         if(ended)IOLockWakeup(g.lock,&g.displayHoldWait,false);
         IOLockUnlock(g.lock);
-        if(!ended)return kIOReturnNotFound;
+        if(!ended) {
+            recordDisplayHoldReject(kDisplayHoldRejEndNotFound,uint32_t(uid),req.op,input_size,output_size);
+            return kIOReturnNotFound;
+        }
+        recordDisplayHoldOk(req.op,pid,req.ticket);
         MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,3u,uint32_t(req.ticket),uint32_t(boundSeqno));
         reply.ticket=req.ticket;
     } else if(req.op==kDisplayHoldOpAbandon) {
@@ -1528,14 +1582,20 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         const bool abandoned=g.displayHold.abandon(this,req.ticket);
         if(abandoned)IOLockWakeup(g.lock,&g.displayHoldWait,false);
         IOLockUnlock(g.lock);
-        if(!abandoned)return kIOReturnNotFound;
+        if(!abandoned) {
+            recordDisplayHoldReject(kDisplayHoldRejAbandonNotFound,uint32_t(uid),req.op,input_size,output_size);
+            return kIOReturnNotFound;
+        }
+        recordDisplayHoldOk(req.op,pid,req.ticket);
         MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,4u,uint32_t(req.ticket),uint32_t(pid));
         reply.ticket=req.ticket;
     } else if(req.op==kDisplayHoldOpNoteSync) {
         __atomic_add_fetch(&g.displayHoldSync,1ull,__ATOMIC_RELAXED);
+        recordDisplayHoldOk(req.op,pid,0ull);
         MUYU_GPU_TRACE(kErhaiTraceGpuDisplayHold,5u,uint32_t(pid),0u);
         reply.ticket=0;
     } else {
+        recordDisplayHoldReject(kDisplayHoldRejBadOp,uint32_t(uid),req.op,input_size,output_size);
         return kIOReturnBadArgument;
     }
     memcpy(output,&reply,sizeof(reply));
@@ -1544,6 +1604,9 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
 IOReturn AGXDeviceUserClient::runTimed(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,uint64_t *lockWait)
 {
     if(handoffOnly_ && method==17u)return displayHoldCall(input,input_size,output,output_size);
+    if(!handoffOnly_ && method==17u && input_size==sizeof(NativeAdrenoAbiDisplayHold) &&
+       output_size==sizeof(NativeAdrenoAbiDisplayHoldReply))
+        recordDisplayHoldReject(kDisplayHoldRejNonHandoffTunnel17,uint32_t(kauth_getuid()),0u,input_size,output_size);
     if(handoffOnly_ && method==NativeAdrenoMethodSetMetadata && isCompositor_ && g.reportInterval &&
        input && input_size==sizeof(NativeAdrenoAbiMetadata) && !output_size) {
         const auto *meta=static_cast<const NativeAdrenoAbiMetadata *>(input);
@@ -1767,6 +1830,13 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
     if(handoffOnly_ && selector==17u) {
+        if(!arguments || arguments->scalarInputCount || arguments->scalarOutputCount ||
+           arguments->structureInputSize!=sizeof(NativeAdrenoAbiDisplayHold) ||
+           arguments->structureOutputSize!=sizeof(NativeAdrenoAbiDisplayHoldReply))
+            recordDisplayHoldReject(kDisplayHoldRejExtDispatch,uint32_t(kauth_getuid()),
+                                    arguments?arguments->scalarInputCount:0u,
+                                    arguments?arguments->structureInputSize:0u,
+                                    arguments?arguments->structureOutputSize:0u);
         static const IOExternalMethodDispatch holdDispatch={
             &action,0,sizeof(NativeAdrenoAbiDisplayHold),0,sizeof(NativeAdrenoAbiDisplayHoldReply)};
         const IOReturn result=IOUserClient::externalMethod(selector,arguments,
@@ -1774,6 +1844,11 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
         native_adreno_metal_diag.ext_status=uint32_t(result);
         return result;
     }
+    if(!handoffOnly_ && selector==17u && arguments &&
+       arguments->structureInputSize==sizeof(NativeAdrenoAbiDisplayHold) &&
+       arguments->structureOutputSize==sizeof(NativeAdrenoAbiDisplayHoldReply))
+        recordDisplayHoldReject(kDisplayHoldRejNonHandoffSel17,uint32_t(kauth_getuid()),0u,
+                                arguments->structureInputSize,arguments->structureOutputSize);
     if(selector<1 || selector>sizeof(table)/sizeof(table[0])) {
         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
         return kIOReturnUnsupported;
@@ -2190,6 +2265,23 @@ extern "C" bool native_adreno_display_hold_snapshot(DisplayHoldSnapshot *out,boo
     *out=g.displayHold.snapshot();
     IOLockUnlock(g.lock);
     return true;
+}
+extern "C" void native_adreno_display_hold_stats(DisplayHoldStats *out)
+{
+    if(!out)return;
+    *out=DisplayHoldStats{};
+    out->req=__atomic_load_n(&g.displayHoldReq,__ATOMIC_RELAXED);
+    out->ok=__atomic_load_n(&g.displayHoldOk,__ATOMIC_RELAXED);
+    out->rej=__atomic_load_n(&g.displayHoldRej,__ATOMIC_RELAXED);
+    out->ticketed=__atomic_load_n(&g.displayHoldTicketed,__ATOMIC_RELAXED);
+    out->sync=__atomic_load_n(&g.displayHoldSync,__ATOMIC_RELAXED);
+    out->lastWatermark=g.displayHold.watermark();
+    out->active=__atomic_load_n(&g.displayHold.slotCount,__ATOMIC_RELAXED);
+    out->lastRej=__atomic_load_n(&g.displayHoldLastRej,__ATOMIC_RELAXED);
+    out->lastRejUid=__atomic_load_n(&g.displayHoldLastRejUid,__ATOMIC_RELAXED);
+    out->lastRejOp=__atomic_load_n(&g.displayHoldLastRejOp,__ATOMIC_RELAXED);
+    out->lastRejIn=__atomic_load_n(&g.displayHoldLastRejIn,__ATOMIC_RELAXED);
+    out->lastRejOut=__atomic_load_n(&g.displayHoldLastRejOut,__ATOMIC_RELAXED);
 }
 extern "C" IOReturn native_adreno_display_hold_wait(uint64_t watermark,uint32_t timeoutMs,DisplayHoldWaitResult *out)
 {

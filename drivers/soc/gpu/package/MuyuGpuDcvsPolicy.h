@@ -97,8 +97,8 @@ struct GpuDcvsSample {
     unsigned displayWakeMode = kDisplayWakeDesktop;
     bool activeGpuRender = false;
     unsigned frameHoldLevel = kFrameHoldLevel;
-    unsigned turboBusyPct = kTurboBusyPct;
-    bool frameDcvsEnabled = false;     // machdep.muyu_gpu_frame_dcvs (default OFF)
+    unsigned turboBusyPct = kTurboBusyPct; // runtime default in GpuPowerProbe.cpp is 30u
+    bool frameDcvsEnabled = false;     // machdep.muyu_gpu_frame_dcvs (runtime default ON in GpuPowerProbe.cpp)
     uint64_t wiRemainingNs = 0ull;     // remaining ns to frame/work-interval deadline
     uint64_t wiWorkEstNs = 0ull;       // predicted GPU/frame work duration in ns
     uint32_t queueDepth = 0u;          // in-flight submits (submitted - retired)
@@ -417,7 +417,7 @@ struct GpuDcvsState {
         const unsigned policyCap = (effectiveCap < floor) ? floor : effectiveCap;
         const unsigned finalCap = thermalLimit(policyCap, in.thermalCapLevel);
 
-        // Optional frame-deadline GPU DCVS floor (machdep.muyu_gpu_frame_dcvs, default OFF).
+        // Frame-deadline GPU DCVS floor (machdep.muyu_gpu_frame_dcvs, runtime default ON in GpuPowerProbe.cpp).
         // Shares Idea #1 work-interval / swap-deadline telemetry + ring queue depth;
         // 4 consecutive slack frames allow stepping down 1 level; backlog/miss bumps immediately.
         if (in.frameDcvsEnabled && (in.hasDeadlineHint || in.queueDepth >= 2u)) {

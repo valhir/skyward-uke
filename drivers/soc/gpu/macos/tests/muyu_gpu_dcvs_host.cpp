@@ -556,6 +556,39 @@ int main() {
         }
     }
 
+    // W34-C promoted runtime defaults: turboBusyPct=30 + frameDcvsEnabled=true
+    // ramp on sustained drag, then drop cleanly to idle + deepIdle (gx-off preserved).
+    {
+        GpuDcvsState s{};
+        uint64_t now = 120000 * MS;
+        s.resetTiming(now, 0);
+        uint32_t touch = 1;
+        for (int i = 0; i < 3; ++i) {
+            now += 16 * MS;
+            GpuDcvsSample x{};
+            x.nowNs = now; x.dtNs = 16 * MS; x.busyNs = 6 * MS; x.ringBusy = true;
+            x.touchCount = ++touch; x.deadlineBoost = true; x.top = 11u;
+            x.turboBusyPct = 30u; x.frameDcvsEnabled = true;
+            auto d = s.step(x);
+            if (d.voteChanged) s.commitVote(d.wantLevel, true);
+        }
+        CHECK(s.cur == 11u);
+        // Stop input/work and go idle: frame-dcvs stays dormant without deadline/backlog,
+        // and DCVS still reaches floor + deepIdle so gx-off is preserved.
+        now += 700 * MS;
+        GpuDcvsSample idleS{};
+        idleS.nowNs = now; idleS.dtNs = 700 * MS; idleS.busyNs = 0; idleS.ringBusy = false;
+        idleS.touchCount = touch; idleS.top = 11u;
+        idleS.turboBusyPct = 30u; idleS.frameDcvsEnabled = true;
+        auto di = s.step(idleS);
+        CHECK(di.wantLevel == 1u && di.reason == 4u);
+        s.commitVote(di.wantLevel, true);
+        now += 1100 * MS;
+        idleS.nowNs = now; idleS.dtNs = 1100 * MS;
+        auto dd = s.step(idleS);
+        CHECK(dd.idle && dd.deepIdle && dd.wantLevel == 1u);
+    }
+
     // V1 gpu-submit-pack: logical CB coalescing & boundary classifier.
     {
         using namespace muyu_gpu_submit_pack;
