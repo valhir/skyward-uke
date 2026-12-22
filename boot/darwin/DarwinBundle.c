@@ -508,29 +508,63 @@ static VOID darwin_sha256_block(UINT32 h[8], const UINT8 block[64])
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
 }
 
-VOID darwin_sha256(const UINT8 *data, UINTN len, UINT8 out[32])
+VOID darwin_sha256_init(DARWIN_SHA256_CTX *ctx)
 {
-    UINT32 h[8] = {
-        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
-    };
+    ctx->h[0] = 0x6a09e667U; ctx->h[1] = 0xbb67ae85U;
+    ctx->h[2] = 0x3c6ef372U; ctx->h[3] = 0xa54ff53aU;
+    ctx->h[4] = 0x510e527fU; ctx->h[5] = 0x9b05688cU;
+    ctx->h[6] = 0x1f83d9abU; ctx->h[7] = 0x5be0cd19U;
+    ctx->total = 0;
+    ctx->buf_len = 0;
+}
+
+VOID darwin_sha256_update(DARWIN_SHA256_CTX *ctx, const UINT8 *data, UINTN len)
+{
+    if (!len) return;
+    ctx->total += (UINT64)len;
     UINTN pos = 0;
+    if (ctx->buf_len > 0) {
+        UINTN need = 64U - ctx->buf_len;
+        UINTN take = (len < need) ? len : need;
+        CopyMem(ctx->buf + ctx->buf_len, data, take);
+        ctx->buf_len += take;
+        pos += take;
+        if (ctx->buf_len == 64U) {
+            darwin_sha256_block(ctx->h, ctx->buf);
+            ctx->buf_len = 0;
+        }
+    }
     while (len - pos >= 64U) {
-        darwin_sha256_block(h, data + pos);
+        darwin_sha256_block(ctx->h, data + pos);
         pos += 64U;
     }
+    if (pos < len) {
+        ctx->buf_len = len - pos;
+        CopyMem(ctx->buf, data + pos, ctx->buf_len);
+    }
+}
+
+VOID darwin_sha256_final(DARWIN_SHA256_CTX *ctx, UINT8 out[32])
+{
     UINT8 tail[128];
     ZeroMem(tail, sizeof(tail));
-    UINTN rem = len - pos;
-    if (rem) CopyMem(tail, data + pos, rem);
-    tail[rem] = 0x80U;
-    UINTN padLen = (rem < 56U) ? 64U : 128U;
-    UINT64 bits = (UINT64)len * 8ULL;
+    if (ctx->buf_len) CopyMem(tail, ctx->buf, ctx->buf_len);
+    tail[ctx->buf_len] = 0x80U;
+    UINTN padLen = (ctx->buf_len < 56U) ? 64U : 128U;
+    UINT64 bits = ctx->total * 8ULL;
     darwin_put_be32(tail + padLen - 8U, (UINT32)(bits >> 32));
     darwin_put_be32(tail + padLen - 4U, (UINT32)bits);
-    darwin_sha256_block(h, tail);
-    if (padLen == 128U) darwin_sha256_block(h, tail + 64U);
-    for (UINTN i = 0; i < 8U; ++i) darwin_put_be32(out + i * 4U, h[i]);
+    darwin_sha256_block(ctx->h, tail);
+    if (padLen == 128U) darwin_sha256_block(ctx->h, tail + 64U);
+    for (UINTN i = 0; i < 8U; ++i) darwin_put_be32(out + i * 4U, ctx->h[i]);
+}
+
+VOID darwin_sha256(const UINT8 *data, UINTN len, UINT8 out[32])
+{
+    DARWIN_SHA256_CTX ctx;
+    darwin_sha256_init(&ctx);
+    darwin_sha256_update(&ctx, data, len);
+    darwin_sha256_final(&ctx, out);
 }
 
 BOOLEAN darwin_trial_hash_matches(const UINT8 *data, UINTN len,

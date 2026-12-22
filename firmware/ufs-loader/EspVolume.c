@@ -81,10 +81,12 @@ static BOOLEAN NvramWriteAllowed(CONST UFS_WINDOW *Win, EFI_LBA Lba, UINT64 Bloc
     if (Win->Partition.Type != PARTITION_TYPE_GPT ||
         CompareMem(&Win->Partition.Info.Gpt.PartitionTypeGUID, NvramType, sizeof(NvramType)) != 0 ||
         !NameIs(Win->Partition.Info.Gpt.PartitionName, WantedNvram)) return FALSE;
-    if (Win->Last < Win->First || Win->Last > MAX_UINT32 ||
+    if (Win->Last < Win->First || Win->First > MAX_UINT32 || Win->Last > MAX_UINT32 ||
         (Win->Last - Win->First + 1) < NVRAM_WRITABLE_LBAS) return FALSE;
     if (Blocks == 0 || Blocks > MAX_UINT32) return FALSE;
-    if (Lba > MAX_UINT32 || (Blocks - 1) > MAX_UINT32 - Win->First - Lba) return FALSE;
+    UINT64 count = Win->Last - Win->First + 1;
+    if (Lba >= count || Lba > MAX_UINT32 - Win->First ||
+        (Blocks - 1) > (MAX_UINT32 - (Win->First + Lba))) return FALSE;
     return nvram_layout_is_guard_write(Lba, (nvram_layout_u32)Blocks) ||
            nvram_layout_is_trial_write(Lba, (nvram_layout_u32)Blocks);
 }

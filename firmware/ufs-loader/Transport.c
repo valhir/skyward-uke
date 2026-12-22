@@ -214,7 +214,10 @@ EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
 EFI_STATUS UfsWrite(UINT32 Lba, UINT16 Blocks, CONST VOID *Buffer)
 {
     UINT64 bytes = (UINT64)Blocks * (UINT64)mBlockBytes;
-    if (!Blocks || !Buffer || !mBlockBytes || bytes > UFS_DATA_BYTES) return EFI_BAD_BUFFER_SIZE;
+    if (!Blocks || !Buffer || !mData || (mBlockBytes != 512U && mBlockBytes != 4096U) ||
+        bytes > UFS_DATA_BYTES || (UINT32)(Blocks - 1) > MAX_UINT32 - Lba) {
+        return EFI_BAD_BUFFER_SIZE;
+    }
     CopyMem(mData, Buffer, (UINTN)bytes);
     return Scsi(UfsReadLba10, TRUE, Lba, Blocks, (UINT32)bytes);
 }

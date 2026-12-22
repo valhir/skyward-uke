@@ -388,16 +388,38 @@ TryBundle:
         if (usingTrial) {
             UINT64 actualBytes = (UINT64)sizeof(struct boot_bundle) + input->kernel_bytes +
                 input->tree_bytes + input->seed_bytes + input->trust_bytes;
-            (VOID)DarwinPingWatchdog();
-            if (actualBytes != (UINT64)trialRec.bundle_bytes ||
-                !darwin_trial_hash_matches((const UINT8 *)input, (UINTN)actualBytes,
-                                           trialRec.sha256_prefix, trialRec.bundle_bytes)) {
+            BOOLEAN hashOk = FALSE;
+            if (actualBytes == (UINT64)trialRec.bundle_bytes && trialRec.bundle_bytes != 0U) {
+                DARWIN_SHA256_CTX sha;
+                UINT8 digest[32];
+                const UINT8 *src = (const UINT8 *)input;
+                UINTN rem = (UINTN)actualBytes;
+                UINT64 pingAt = counter(), interval = frequency() * 10;
+                BOOLEAN haveWatchdog = !EFI_ERROR(DarwinPingWatchdog());
+                darwin_sha256_init(&sha);
+                while (rem > 0) {
+                    UINTN chunk = (rem > SIZE_1MB) ? SIZE_1MB : rem;
+                    darwin_sha256_update(&sha, src, chunk);
+                    src += chunk;
+                    rem -= chunk;
+                    if (haveWatchdog && counter() - pingAt >= interval) {
+                        if (EFI_ERROR(DarwinPingWatchdog())) haveWatchdog = FALSE;
+                        pingAt = counter();
+                    }
+                }
+                darwin_sha256_final(&sha, digest);
+                UINT8 diff = 0;
+                for (UINTN i = 0; i < TRIAL_BOOT_SHA256_PREFIX_BYTES; ++i) {
+                    diff |= (UINT8)(digest[i] ^ trialRec.sha256_prefix[i]);
+                }
+                hashOk = (diff == 0);
+            }
+            if (!hashOk) {
                 checkpoint(box, "DarwinBoot BOOT.NEXT.BIN SHA-256/length mismatch; aborting trial\n");
                 (VOID)trial_boot_abort(&trialIo);
                 status = EFI_COMPROMISED_DATA;
                 goto FailBeforeExit;
             }
-            (VOID)DarwinPingWatchdog();
             checkpoint(box, "DarwinBoot BOOT.NEXT.BIN verified\n");
         }
     }
@@ -951,10 +973,17 @@ FailBeforeExit:
         allocated = NULL;
     }
     if (!embedded && usingTrial) {
-        checkpoint(box, "DarwinBoot trial bundle failed; falling back to BOOT.BIN\n");
         if (haveTrial) (VOID)trial_boot_abort(&trialIo);
         usingTrial = FALSE;
         usedPrev = FALSE;
+        if (haveGuard) {
+            struct boot_guard guard;
+            boot_guard_read(&guardIo, &guard);
+            usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
+        }
+        checkpoint(box, usedPrev
+            ? "DarwinBoot trial bundle failed; BOOT.BIN failed twice, falling back to BOOT.PREV.BIN\n"
+            : "DarwinBoot trial bundle failed; falling back to BOOT.BIN\n");
         goto TryBundle;
     }
     if (!embedded && !usedPrev) {

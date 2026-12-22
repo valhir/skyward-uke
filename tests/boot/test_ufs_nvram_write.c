@@ -148,6 +148,17 @@ static void test_sha256_and_trial_verify(void)
     darwin_sha256((const UINT8 *)two, strlen(two), out);
     assert(memcmp(out, kTwoBlockHash, 32) == 0);
 
+    /* Streaming chunked SHA-256 matches one-shot digest across block boundary. */
+    DARWIN_SHA256_CTX ctx;
+    size_t two_len = strlen(two);
+    darwin_sha256_init(&ctx);
+    for (size_t i = 0; i < two_len; i += 7) {
+        size_t chunk = (two_len - i < 7) ? (two_len - i) : 7;
+        darwin_sha256_update(&ctx, (const UINT8 *)two + i, chunk);
+    }
+    darwin_sha256_final(&ctx, out);
+    assert(memcmp(out, kTwoBlockHash, 32) == 0);
+
     /* Trial verify checks both exact length AND 8-byte SHA-256 prefix. */
     assert(darwin_trial_hash_matches((const UINT8 *)"abc", 3, kAbcHash, 3U));
     assert(!darwin_trial_hash_matches((const UINT8 *)"abc", 3, kAbcHash, 4U));
