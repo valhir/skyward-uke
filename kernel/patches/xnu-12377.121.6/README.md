@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # XNU 12377.121.6 补丁索引
 
-`series` is 主补丁顺序（series 当前 185 项；另有 3 个独立平台补丁，共 188 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 110 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
+`series` is 主补丁顺序（series 当前 190 项；另有 3 个独立平台补丁，共 193 个补丁文件）。审计覆盖 `sm8750/` 的 23 项和 `local/` 的 115 项。逐项摘要与风险见 [CLASSIFICATION.toml](CLASSIFICATION.toml).
 
 ## 分类
 
@@ -18,7 +18,7 @@
 | `droidvm/` | 49 | `series` 顺序 |
 | `veil/` | 3 | `series` 顺序 |
 | `sm8750/` | 23 | `series` 顺序，目录仅表示来源历史 |
-| `local/` | 110 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
+| `local/` | 115 | `series` 顺序，含 SM8635 专项及通用/混合页/电源工作 |
 | `platform/` | 3 | 不在 `series`，由 `kernel.py` 单独应用 |
 
 ## 近期移植注记（Wave 3：高收益 XNU 补丁评估与默认关闭移植）
@@ -79,3 +79,12 @@
 ## SM8635 `rpmh-stats-v4` 动态扫描注记（`series` #185）
 
 - `local/muyu-sm8635-rpmh-stats-v4.patch`（`APSL-2.0`）：新增洁净室边界安全头 `osfmk/arm64/piano_rpmh_stats.h`，在 `sram@c3f0000`（`0x400`）内按 4 字节对齐扫描 `"aosd"` / `"cxsd"` / `"ddr "`（兼容 `"ddr\0"`）并原子缓存发现偏移，消除 SM8750 硬编码 `PIANO_RPMH_RECORDS = 0x48` 与固定 32 字节步长假设；拒绝 `0xffffffff` 未上电或伪造标签，在 `machdep.piano_sleep` 输出 `rpmh aosd <cnt> entries <s.ms> s, cxsd ..., ddr ... [@0xXX/0xYY/0xZZ]` 并收敛 `ml_io_map` 长度为 `0x400`。
+
+## Wave A `wa1-xnu-perf-fixes` 性能、ISA 与 `mixed16k` 预清理注记（`series` #186–#190）
+
+- `local/arm64-bcm2837-enable-range-tlbi.patch`（`APSL-2.0`）：在 `BCM2837.h` 启用 `__ARM_RANGE_TLBI__`（对齐 `VMAPPLE.h:49`），恢复 ARMv8.4 `TLBI RVAE1IS/RVALE1IS` 与 `pmap_clear_refmod_range_options()`，解决 128 页批处理在 4K 页上绕过 `ASIDE1IS` 引发的 512x–2048x TLB shootdown 放大。
+- `local/vfs-restore-firmlink-lockfree-fastpath.patch`（`APSL-2.0`）：写端在 `NAME_CACHE_LOCK()` 下以 `release` 发布 `v_fmlink`，在 `vnode_getfirmlink()` 与 `vfs_lookup.c`（`lookup_handle_found_vnode` 与 `..`）恢复无锁 `v_fmlink == NULL` 快路径，消除 8 核争用全局 `NAME_CACHE_LOCK_SHARED()` 与双倍 `vnode_lock_spin`。
+- `local/arm64-commpage-pauth-ecv-mte-fixes.patch`（`APSL-2.0`）：在 `commpage.c` 补充检测 `ID_AA64ISAR1_EL1.APA` 与 `ID_AA64ISAR2_EL1.APA3`（正确上报 SM8635 `FEAT_PAuth`/`PAuth2`/`FPAC`/`FPACCOMBINE`）；在 `BCM2837` 屏蔽 `FEAT_ECV`（防止 Gunyah 拦截 `CNTVCTSS_EL0` 造成 EL0 `SIGILL`）；并将全部 `FEAT_MTE*` 门控于 `HAS_MTE`。
+- `local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch`（`APSL-2.0`）：`ml_io_unmap()` 对齐 `trunc_page(addr)` / `round_page(addr + sz)`（`sz == 0` 直接返回），早期 `io_map()` 使用 `alloc_size = round_page(size + start_offset)`，`VM_IDLE_COMPRESS_SUBBATCH_PAGES` 改为按字节定义 `((16u * 1024u * 1024u) / PAGE_SIZE)`。
+- `local/arm64-baremetal-guards-and-hotpath-offload.patch`（`APSL-2.0`）：`veil/0051` 守卫改为按值判断 `XNU_VM_GUEST || XNU_OWNER_UNION_SYSTEMOS`；缓存 `exec-log`、`mount-log`、`union-hide-lower`；`droidvm/0019` `timer_resync_deadlines()` 诊断门控于 `virt_pc_sample_period != 0`；`MUYU_KFEAT_DEFAULT` 改为 `0x003Fu`（默认关闭纯遥测位 6/7/8，可经 `muyu-kfeat=0x01ff` 开启）。
+- 上游 `UniXNU` PR #408/#409（`c0748a3` / `2f32611`，`__NATIVE_RODATA` 映射与保护）：核查为 **N/A**。本仓构建链不使用 `XnuPrelink`（且当前 `kernel.macho` `__TEXT` 仅 `0x88000` 字节，无 `__NATIVE_RODATA` 段），暂不合入死代码。

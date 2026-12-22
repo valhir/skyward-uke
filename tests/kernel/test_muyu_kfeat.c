@@ -15,7 +15,7 @@ static void
 test_defaults_and_masking(void)
 {
 	assert(MUYU_KFEAT_KNOWN_MASK == 0x01FFu);
-	assert(MUYU_KFEAT_DEFAULT == 0x01FFu);
+	assert(MUYU_KFEAT_DEFAULT == 0x003Fu);
 	assert(MUYU_KFEAT_WINW_EQUIV == 0x0000u);
 
 	assert(muyu_kfeat_sanitize(0xFFFFFFFFu) == 0x01FFu);
@@ -23,7 +23,18 @@ test_defaults_and_masking(void)
 	assert(muyu_kfeat_sanitize(0xF105u) == 0x0105u);
 
 	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_TIMEBASE_FASTTRAP));
-	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_TIMEBASE_TRAP_COUNT));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_TIMEBASE_NODIV));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_KTRACE_BG_BLOCK));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_CONN_TG_ISOLATION));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_LOCATIOND_FIX));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_GPU_CACHE_VIEW));
+	/* Pure telemetry bits 6/7/8 default OFF; still opt-in via muyu-kfeat. */
+	assert(!muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_CS_NATIVE4K_STATS));
+	assert(!muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_WORK_INTERVAL_STATS));
+	assert(!muyu_kfeat_is_enabled(MUYU_KFEAT_DEFAULT, MUYU_KFEAT_TIMEBASE_TRAP_COUNT));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_KNOWN_MASK, MUYU_KFEAT_CS_NATIVE4K_STATS));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_KNOWN_MASK, MUYU_KFEAT_WORK_INTERVAL_STATS));
+	assert(muyu_kfeat_is_enabled(MUYU_KFEAT_KNOWN_MASK, MUYU_KFEAT_TIMEBASE_TRAP_COUNT));
 	assert(!muyu_kfeat_is_enabled(MUYU_KFEAT_WINW_EQUIV, MUYU_KFEAT_TIMEBASE_FASTTRAP));
 	assert(!muyu_kfeat_is_enabled(0xFFFFFFFFu, (1u << 12)));
 }
@@ -95,16 +106,16 @@ test_format_summary(void)
 	char buf[256];
 	size_t n = muyu_kfeat_format_summary_impl(MUYU_KFEAT_DEFAULT, buf, sizeof(buf), snprintf);
 	assert(n == strlen(buf));
-	assert(strstr(buf, "0x01ff/0x01ff") != NULL);
+	assert(strstr(buf, "0x003f/0x01ff") != NULL);
 	assert(strstr(buf, "fasttrap=1") != NULL);
 	assert(strstr(buf, "nodiv=1") != NULL);
 	assert(strstr(buf, "ktrace_bg_blk=1") != NULL);
 	assert(strstr(buf, "conn_tg=1") != NULL);
 	assert(strstr(buf, "locd_fix=1") != NULL);
 	assert(strstr(buf, "gpucache=1") != NULL);
-	assert(strstr(buf, "cs_stats=1") != NULL);
-	assert(strstr(buf, "wi_stats=1") != NULL);
-	assert(strstr(buf, "tb_cnt=1") != NULL);
+	assert(strstr(buf, "cs_stats=0") != NULL);
+	assert(strstr(buf, "wi_stats=0") != NULL);
+	assert(strstr(buf, "tb_cnt=0") != NULL);
 
 	n = muyu_kfeat_format_summary_impl(0x0101u, buf, sizeof(buf), snprintf);
 	assert(n == strlen(buf));

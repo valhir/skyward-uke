@@ -184,3 +184,8 @@ local/muyu-sm8635-s2idle-pd-fix.patch
 local/muyu-sm8635-s2idle-addrs.patch
 local/muyu-sm8635-s2idle-bcm-all.patch
 local/muyu-sm8635-rpmh-stats-v4.patch
+local/arm64-bcm2837-enable-range-tlbi.patch
+local/vfs-restore-firmlink-lockfree-fastpath.patch
+local/arm64-commpage-pauth-ecv-mte-fixes.patch
+local/arm64-mixed16k-io-map-and-idle-compress-fixes.patch
+local/arm64-baremetal-guards-and-hotpath-offload.patch
