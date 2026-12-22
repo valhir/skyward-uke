@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 12:08:07 +0800
-Subject: [PATCH] feat(a735): add A/B toggles for UCHE_CACHE_WAYS,
+Subject: [PATCH 18/21] feat(a735): add A/B toggles for UCHE_CACHE_WAYS,
  RB_UNKNOWN_8E09, and GMEM depth CCU
 
 Per docs/A735-PARAMS-AUDIT.md Section 7, expose hardware-sensitive FD735
@@ -97,7 +97,7 @@ index a30bae1..c1a82c0 100644
 +    g_a735_gmem_depth_ccu_eighth_override.store(state, std::memory_order_relaxed);
 +}
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 1288bb9..f33b9f1 100644
+index a0ca43b..e1e1592 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
 @@ -4,14 +4,75 @@
@@ -176,7 +176,7 @@ index 1288bb9..f33b9f1 100644
  bool fast_sync_disabled() {
      static const bool sDisabled = []() {
          const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
-@@ -2404,13 +2465,17 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2405,13 +2466,17 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          if (!e || !e[0]) return 0x00800000u; // Stock OPD2404 KGSL gen7_9_1 (1u << 23)
          return static_cast<uint32_t>(strtoul(e, nullptr, 0));
      }();
@@ -196,7 +196,7 @@ index 1288bb9..f33b9f1 100644
          A6XX_TPL1_DBG_ECO_CNTL(.linear_mipmap_fallback_in_blocks = true, .dword = 0x11100000u),
          // Preserve 0x000c0700 (TP_UBWC_FLAG_HINT | bit 19) on Adreno 750 so TPL1
          // and BLIT_OP_SCALE match RB_CMP_DBG_ECO_CNTL bit 19 when decoding UBWC 4.0 flag buffers.
-@@ -2435,7 +2500,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2436,7 +2501,8 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          A6XX_RB_DBG_ECO_CNTL(.dword = (a732 || a750) ? 0x00000001u : 0u),
          A6XX_RB_RBP_CNTL(.dword = 0u),
          RB_CCU_DBG_ECO_CNTL(A7XX, .dword = a750 ? 0x02082000u : 0x02080000u),
@@ -206,7 +206,7 @@ index 1288bb9..f33b9f1 100644
          RB_UNKNOWN_8E79(A7XX, .dword = 0u),
          VPC_DBG_ECO_CNTL(A7XX, .dword = 0x02000000u),
          VPC_LB_MODE_CNTL(A7XX, .dword = 0u),
-@@ -2446,7 +2512,15 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+@@ -2447,7 +2513,15 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
          RB_BIN_FOVEAT(A7XX, .dword = 0u),
          RB_A2D_DEST_BUFFER_ARRAY_PITCH(A7XX, .dword = 0u),
      };
@@ -223,7 +223,7 @@ index 1288bb9..f33b9f1 100644
          st = emit_reg32(r);
          if (st != NM_EMIT_OK) return st;
      }
-@@ -2936,3 +3010,20 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+@@ -2937,3 +3011,20 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
  }
  
  } // namespace nm::pm4
@@ -245,7 +245,7 @@ index 1288bb9..f33b9f1 100644
 +    return nm::pm4::parse_u32_strict(s, out) ? 1 : 0;
 +}
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-index f179518..c5db49e 100644
+index 88571d5..82ddcbe 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
 @@ -22,6 +22,8 @@
@@ -257,7 +257,7 @@ index f179518..c5db49e 100644
  // Last value written to `reg` by PKT4 or CP_CONTEXT_REG_BUNCH in a PM4 word stream.
  static bool last_reg_value(const std::vector<uint32_t> &words, uint32_t reg, uint32_t *out) {
      bool found = false;
-@@ -19229,6 +19231,284 @@ int main(int argc, char **argv) {
+@@ -19371,6 +19373,284 @@ int main(int argc, char **argv) {
          nm_pm4_a740_set_a735_bw_sysmem_override(-1);
          std::printf("PASS: muyu_a735_bw_sysmem_selection\n");
      }
@@ -542,6 +542,3 @@ index f179518..c5db49e 100644
      std::printf("PASS: pm4_a740_test (Compute/Blit/Sysmem3D/BindlessDesc/GMEM-L2/UBWC4-L3/MSAA4x-VP16-L5/L67/L8A/Phase5A-GmemFusion/P0-1-LinkageSysvals/Run3-BlendVtx/Run4-BR-Init-BGR10A2/Run5-Frame2/AuditV6-PassA/Run7-HighDrawPassSplit/Run8-Stencil8-D32S8-BFStencil/InProcessEmitParity/RG11B10ClearRNE/Run18-PrimRestart-GmemTileReset-DescSwiz/MesaFlushOrder/NM02-GmemIB2/NM04a-UnalignedPreload-SDS-NoReloc/FbFetchFsTexOrder-FusedSdsSeam/Packed16Formats/Rgb9e5Snorm16Clear/GmemScissorClip/BoRefIndex/PacketCapacity/BC1toBC7-BlockDescLayoutBlit/FsPrefetchAfterPipeBind/#164+#179+#199+#214+#225+#228+#237+#240+#546, ASan/UBSan clean)\n");
      return 0;
  }
--- 
-2.50.1 (Apple Git-155)
-

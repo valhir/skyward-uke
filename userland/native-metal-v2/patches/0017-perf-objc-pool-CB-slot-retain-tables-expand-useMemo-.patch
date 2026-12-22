@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Mon, 21 Dec 2026 12:02:15 +0800
-Subject: [PATCH] perf(objc): pool CB slot/retain tables, expand useMemo[64],
- slim compute useResource
+Subject: [PATCH 17/21] perf(objc): pool CB slot/retain tables, expand
+ useMemo[64], slim compute useResource
 
 Reduce steady-state ObjC++ / C++ heap allocation in hot encoding paths:
 - Expand NMV2RenderSlotTable::useMemo from 32 to 64 direct-mapped entries
@@ -22,12 +22,12 @@ Does not alter air-to-nir compiler output (no shader cache bump needed).
  1 file changed, 191 insertions(+), 13 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d0cc82e..a5ec95f 100644
+index 90e2b18..7fee6d4 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3394,6 +3394,9 @@ @implementation NMV2ShadowSyncEntry
-     __weak NMV2Buffer *owner;
+@@ -3942,6 +3942,9 @@ size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
  };
+ #endif
  
 +struct NMV2RenderSlotTable;
 +static void nm_v2_free_render_slot_tables(std::vector<NMV2RenderSlotTable *> &tables);
@@ -35,8 +35,8 @@ index d0cc82e..a5ec95f 100644
  @interface NMV2DeviceState : NSObject {
  @public
      NMV2Lock _lock;
-@@ -3566,6 +3569,10 @@ @interface NMV2DeviceState : NSObject {
-     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: held for whole cold compiles, never with `_lock`
+@@ -4114,6 +4117,10 @@ @interface NMV2DeviceState : NSObject {
+     NMV2Lock _airCompilerLock; // NMV2_AIR_COMPILER_LOCK: guards O(1) compiler lifecycle only (never held across nm_air_compile)
      os_unfair_lock _bufVaMapLock;
      std::multimap<uint64_t, NMV2BufVaEntry> _bufVaMap; // live CPU-mapped NMV2Buffer GPU VA ranges (for unaligned argbuf UBO staging)
 +    // OPT-NM7: Bounded per-device pools for NMV2RenderSlotTable and CB _retainedObjects arrays.
@@ -44,9 +44,9 @@ index d0cc82e..a5ec95f 100644
 +    std::vector<NMV2RenderSlotTable *> _renderSlotTablePool;
 +    NSMutableArray<NSMutableArray *> *_retainedObjectsPool;
  #if NM_V2_HAS_AIR_COMPILER
-     NmAirCompiler *_airCompiler;
-     uint64_t _airCompilerLastUseNs;       // guarded by NMV2_AIR_COMPILER_LOCK
-@@ -6723,6 +6730,15 @@ - (void)_purgeIdleGpuPoolsForMemoryPressure:(BOOL)trimShaderCaches {
+     std::shared_ptr<NmAirCompiler> _airCompiler; // immutable after create (Mesa Turnip ir3_compiler contract); shared lock-free across compiles
+     uint32_t _airCompilerActiveCompiles;  // guarded by NMV2_AIR_COMPILER_LOCK
+@@ -7339,6 +7346,15 @@ - (void)_purgeIdleGpuPoolsForMemoryPressure:(BOOL)trimShaderCaches {
      [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
      [self _reapPendingSmallBufSlices];
      [self _reapPendingOwnedBos];
@@ -62,7 +62,7 @@ index d0cc82e..a5ec95f 100644
      [self _purgeTransientBoPool];
      [self _purgeSmallBufferSlabsForFault:NO];
      [self _purgeOwnedBoPoolForFault:NO];
-@@ -8886,6 +8902,15 @@ - (void)_maybeTrimOnKernelPressure {
+@@ -9581,6 +9597,15 @@ - (void)_maybeTrimOnKernelPressure {
      }
      uint32_t underPressure = 0u;
      if (nm_v2_device_trim_on_pressure(_dev, &underPressure) == NM_V2_OK && underPressure != 0u) {
@@ -78,7 +78,7 @@ index d0cc82e..a5ec95f 100644
          [self _purgeTransientBoPool];
          [self _purgeSmallBufferSlabsForFault:NO];
          [self _purgeOwnedBoPoolForFault:NO];
-@@ -9620,6 +9645,15 @@ - (void)dealloc {
+@@ -10328,6 +10353,15 @@ - (void)dealloc {
          _wavePvtMemBOs[i] = nil;
          _fiberPvtMemBOs[i] = nil;
      }
@@ -94,7 +94,7 @@ index d0cc82e..a5ec95f 100644
      [self _purgeTransientBoPool];
      _transientBoPool = nil;
  
-@@ -12377,7 +12411,7 @@ inline void reset() noexcept {
+@@ -13080,7 +13114,7 @@ inline void reset() noexcept {
      // v446: Reused per-CB scratch buffers moved out of NMV2RenderCommandEncoder (~6.6 KiB -> ~700 B)
      // to eliminate ~1.2 MB/f of per-pass objc_alloc/bzero/free + std::vector heap churn in WindowServer.
      std::vector<NMV2CmdPhysAccess> scratchPhysAcc;
@@ -103,7 +103,7 @@ index d0cc82e..a5ec95f 100644
      uint32_t useMemoEpoch;
      NmV2DrawIndexedItem pendingIndexedDraws[64];
      uint64_t pendingIndexedOffsets[64];
-@@ -12408,6 +12442,13 @@ void resetBindSlots() {
+@@ -13111,6 +13145,13 @@ void resetBindSlots() {
      }
  };
  
@@ -117,7 +117,7 @@ index d0cc82e..a5ec95f 100644
  struct NMV2ProfDispatch {
      std::string name;
      uint64_t tgs;
-@@ -12762,6 +12803,11 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
+@@ -13467,6 +13508,11 @@ @interface NMV2ComputeCommandEncoder : NMV2Object <MTLComputeCommandEncoder> {
      NSMutableArray<NMV2Heap *> *_declaredHeaps;
      // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
      // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
@@ -129,7 +129,7 @@ index d0cc82e..a5ec95f 100644
      __unsafe_unretained NMV2Buffer *_boundBuffers[kNMV2MaxComputeBufferSlots];
      __unsafe_unretained NMV2TransientBO *_boundTransientBuffers[kNMV2MaxComputeBufferSlots];
      uint64_t _boundOffsets[kNMV2MaxComputeBufferSlots];
-@@ -24466,7 +24512,16 @@ - (void)_drainSubmitWorker {
+@@ -25309,7 +25355,16 @@ - (void)_drainSubmitWorker {
      cb->_pendingEventSignals = nil;
      cb->_segments = nil;
      cb->_curBatchShadowSyncs = nil;
@@ -147,7 +147,7 @@ index d0cc82e..a5ec95f 100644
      cb->_lastDirectAccIdx[0] = SIZE_MAX;
      cb->_lastDirectAccIdx[1] = SIZE_MAX;
      cb->_lastDirectAccIdx[2] = SIZE_MAX;
-@@ -28450,6 +28505,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
+@@ -29423,6 +29478,7 @@ static inline BOOL nm_v2_concurrent_cs_enabled(void) {
      enc->_cmdBuf = self;
      enc->_dispatchType = dispatchType;
      enc->_csBindlessDirty = YES;
@@ -155,7 +155,7 @@ index d0cc82e..a5ec95f 100644
      static std::atomic<uint32_t> sCsSerialCnt{0}, sCsConcCnt{0};
      const uint32_t sc = (dispatchType == MTLDispatchTypeConcurrent)
          ? sCsConcCnt.fetch_add(1u, std::memory_order_relaxed) + 1u
-@@ -29967,7 +30023,22 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+@@ -31005,7 +31061,22 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      enc->_visibilityOffset = 0u;
      if (!_renderSlotTableInUse) {
          if (!_renderSlotTable) {
@@ -179,7 +179,7 @@ index d0cc82e..a5ec95f 100644
          }
          enc->_slots = _renderSlotTable;
          enc->_ownsSlots = NO;
-@@ -30025,9 +30096,9 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+@@ -31063,9 +31134,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
      enc->_depthClipClamp = 0u;
      enc->_viewportTransformEnabled = YES;
      {
@@ -192,7 +192,7 @@ index d0cc82e..a5ec95f 100644
          } else {
              enc->_passOpenGLModeEnabled = NO;
          }
-@@ -30076,9 +30147,45 @@ - (void)dealloc {
+@@ -31114,9 +31185,45 @@ - (void)dealloc {
          _committedDirectWriteId = 0ULL;
      }
      if (_renderSlotTable) {
@@ -239,7 +239,7 @@ index d0cc82e..a5ec95f 100644
      if (_batch) {
          nm_v2_batch_destroy(_batch);
          _batch = nullptr;
-@@ -33536,6 +33643,10 @@ - (void)_resetComputeBatchStateOnSplit {
+@@ -34593,6 +34700,10 @@ - (void)_resetComputeBatchStateOnSplit {
      _lastCsBindlessPso = nil;
      _tier2HeapsBound = NO;
      _hasLastDpWords = NO;
@@ -250,7 +250,7 @@ index d0cc82e..a5ec95f 100644
      if (_dispatchType == MTLDispatchTypeConcurrent && nm_v2_concurrent_cs_enabled() && _cmdBuf && _cmdBuf->_batch) {
          (void)nm_v2_batch_set_compute_concurrent(_cmdBuf->_batch, 1u);
      }
-@@ -33598,14 +33709,55 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34655,14 +34766,55 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
      if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
      const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
      const uint32_t isWrite = (isWriteBool ? 1u : 0u) | nm_v2_compute_use_res_flag();
@@ -307,7 +307,7 @@ index d0cc82e..a5ec95f 100644
          nm_v2_append_texture_accesses(resAcc, t, isWriteBool);
      } else {
          return;
-@@ -33616,7 +33768,9 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34673,7 +34825,9 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
      //    WITHOUT ever deleting previously declared resources.
      // 2) Otherwise record the full self-consistent encoder declaration set with `allowSplit:YES` so
      //    cross-encoder transitions (e.g. blit -> compute `useResource:`) split cleanly before dispatch!
@@ -318,7 +318,7 @@ index d0cc82e..a5ec95f 100644
      NMV2DeclaredResourceEntry *existingEntry = nil;
      for (NMV2DeclaredResourceEntry *prev in _declaredResources) {
          if (!prev || !prev->_resource) continue;
-@@ -33631,7 +33785,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34688,7 +34842,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
              }
              continue;
          }
@@ -327,7 +327,7 @@ index d0cc82e..a5ec95f 100644
          const BOOL prevW = (prev->_usage & MTLResourceUsageWrite) != 0;
          if ([prev->_resource isKindOfClass:[NMV2Buffer class]]) {
              NMV2Buffer *pb = (NMV2Buffer *)prev->_resource;
-@@ -33689,8 +33843,15 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34746,8 +34900,15 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
          if (isWriteBool) {
              nm_v2_latch_buffer_gpu_written(b);
          }
@@ -345,7 +345,7 @@ index d0cc82e..a5ec95f 100644
      } else if ([resource isKindOfClass:[NMV2Texture class]]) {
          NMV2Texture *t = (NMV2Texture *)resource;
          const int32_t rc = nm_v2_batch_use_resource(
-@@ -33700,6 +33861,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34757,6 +34918,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
              NMV2_LOCK(_cmdBuf) {
                  if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource texture failed");
              }
@@ -353,7 +353,7 @@ index d0cc82e..a5ec95f 100644
          }
          if (t->_plane1Res.token_id != 0) {
              const int32_t p1rc = nm_v2_batch_use_resource(
-@@ -33709,9 +33871,25 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
+@@ -34766,9 +34928,25 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
                  NMV2_LOCK(_cmdBuf) {
                      if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute useResource YCbCr plane1 failed");
                  }
@@ -379,7 +379,7 @@ index d0cc82e..a5ec95f 100644
  }
  - (void)useResources:(const id<MTLResource> __nonnull [__nonnull])resources
                 count:(NSUInteger)count
-@@ -37871,7 +38049,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
+@@ -38930,7 +39108,7 @@ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stag
      const uint32_t isWrite = (isWriteBool ? 1u : 0u) | stageFlags;
      const uintptr_t rPtr = (uintptr_t)(__bridge const void *)resource;
      const uint32_t reqBit = (isWriteBool ? 3u : 1u) | (hasVsStage ? 4u : 0u) | (hasFsStage ? 8u : 0u); // Write subsumes read
@@ -388,6 +388,3 @@ index d0cc82e..a5ec95f 100644
      const uint32_t curMemoEpoch = _slots->useMemoEpoch;
      NMV2RenderUseMemoEntry &memo = _slots->useMemo[memoIdx];
      if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
--- 
-2.50.1 (Apple Git-155)
-

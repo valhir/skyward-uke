@@ -1,8 +1,8 @@
-From f79dc7a6d1a438d2099a382863189b5e5b84750c Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: local-port <noreply@local>
 Date: Sun, 20 Dec 2026 15:05:00 +0800
-Subject: [PATCH] perf(objc): narrow WS finishExternalUpdate drain to per-epoch
- _submitSeq watermark
+Subject: [PATCH 08/21] perf(objc): narrow WS finishExternalUpdate drain to
+ per-epoch _submitSeq watermark
 
 Tracks per-queue _wsExtUpdateEpoch, _wsExtUpdateTargetSeq, and
 _wsExtUpdateNeedsFullDrain under _queueCond so finishExternalUpdate only
@@ -19,13 +19,13 @@ and adds deterministic host-mock ObjC++ unit tests.
  2 files changed, 622 insertions(+), 15 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 2abd6d7..ae74c2a 100644
+index 26cd35f..6a97a49 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2782,8 +2782,16 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
- static std::atomic<bool> gNmWsFinishHooked{false};
- static std::atomic<bool> gNmWsInExternalUpdate{false};
- static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+@@ -3045,8 +3045,16 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
+     const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+     return (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
+ }
 +static std::atomic<uint64_t> gNmWsExtUpdateEpoch{0ULL};
 +static std::atomic<uint64_t> gNmWsActiveExtEpoch{0ULL};
 +static std::atomic<uint32_t> gNmWsExtUpdateDepth{0u};
@@ -40,7 +40,7 @@ index 2abd6d7..ae74c2a 100644
  
  __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
      if (!nm_v2_is_compositor_name(getprogname())) return;
-@@ -2827,8 +2835,7 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+@@ -3090,8 +3098,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
              const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
              gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
                                       std::memory_order_relaxed);
@@ -50,7 +50,7 @@ index 2abd6d7..ae74c2a 100644
              if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                  gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
              }
-@@ -2844,8 +2851,7 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+@@ -3107,8 +3114,7 @@ static inline BOOL nm_v2_is_ws_in_external_update(void) {
              const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
              const bool wsTel = __builtin_expect(nm_v2_ws_telemetry_enabled(), 0);
              const uint64_t t0 = (prof || wsTel) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
@@ -60,7 +60,7 @@ index 2abd6d7..ae74c2a 100644
              if (prof || wsTel) {
                  const uint64_t dt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
                  if (prof) {
-@@ -12165,6 +12171,9 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+@@ -12868,6 +12874,9 @@ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
      BOOL _submitWorkerDispatched;                        // YES while a _drainSubmitWorker block is queued/running on _submitQueue
      uint64_t _issuedSubmitSeq;                           // Monotonic seq assigned on entering _readyToSubmit
      uint64_t _finishedSubmitSeq;                         // Highest seq whose _executeCommitOnSubmitQueue returned
@@ -70,7 +70,7 @@ index 2abd6d7..ae74c2a 100644
      uint32_t _pendingSubmitCount;                        // Ready + running CB count (protected by _queueCond)
      uint32_t _pendingEventWaitSubmitCount;               // Ready + running CBs with _waitFlagAtCommit (protected by _queueCond)
      uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
-@@ -12205,10 +12214,13 @@ - (dispatch_queue_t)completionQueue;
+@@ -12908,10 +12917,13 @@ - (dispatch_queue_t)completionQueue;
  - (void)setSubmissionQueue:(dispatch_queue_t)queue;
  - (dispatch_queue_t)commitQueue;
  - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
@@ -84,7 +84,7 @@ index 2abd6d7..ae74c2a 100644
  @end
  
  @interface NMV2PendingEventOp : NSObject {
-@@ -24027,6 +24039,9 @@ - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPr
+@@ -24869,6 +24881,9 @@ - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPr
  - (pid_t)responsibleProcess { return _responsiblePid; }
  - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
  - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
@@ -92,9 +92,9 @@ index 2abd6d7..ae74c2a 100644
 +}
 +- (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline wsExtUpdateEpoch:(uint64_t)wsExtUpdateEpoch {
      if (!cb) return;
+     [cb _emitPendingGpuRotPresents];
      [cb _runCommitTimeUboCopies];
-     NSArray<NMV2ResidencySet *> *queueSets = nil;
-@@ -24156,6 +24171,9 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+@@ -24999,6 +25014,9 @@ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
              movedAnyToReady = YES;
          }
      }
@@ -104,7 +104,7 @@ index 2abd6d7..ae74c2a 100644
  
      // Inline caller-thread fast-path for `commitAndWaitUntilSubmitted` (eliminates the
      // 48-level XNU priority inversion between pri-79 WindowServer and background submit workers!):
-@@ -24465,6 +24483,26 @@ - (void)_drainSubmitWorker {
+@@ -25308,6 +25326,26 @@ - (void)_drainSubmitWorker {
      }
      return cb;
  }
@@ -131,7 +131,7 @@ index 2abd6d7..ae74c2a 100644
  - (void)_waitForPendingSubmissions {
      if ([self _isOnSubmitQueue]) return;
      [_queueCond lock];
-@@ -24475,6 +24513,32 @@ - (void)_waitForPendingSubmissions {
+@@ -25318,6 +25356,32 @@ - (void)_waitForPendingSubmissions {
      }
      [_queueCond unlock];
  }
@@ -164,7 +164,7 @@ index 2abd6d7..ae74c2a 100644
  - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
  - (void)setQosLevel:(NSUInteger)level { (void)level; }
  @end
-@@ -24482,8 +24546,20 @@ - (void)setQosLevel:(NSUInteger)level { (void)level; }
+@@ -25325,8 +25389,20 @@ - (void)setQosLevel:(NSUInteger)level { (void)level; }
  static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
  static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
  
@@ -187,7 +187,7 @@ index 2abd6d7..ae74c2a 100644
      os_unfair_lock_lock(&gNmWsQueuesLock);
      if (!gNmWsQueues) {
          gNmWsQueues = [NSHashTable weakObjectsHashTable];
-@@ -24492,18 +24568,109 @@ static void nm_v2_ws_register_queue(id queue) {
+@@ -25335,18 +25411,109 @@ static void nm_v2_ws_register_queue(id queue) {
      os_unfair_lock_unlock(&gNmWsQueuesLock);
  }
  
@@ -299,7 +299,7 @@ index 2abd6d7..ae74c2a 100644
  static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                                                    NSArray<id<MTLAllocation>> *allocs) {
      if (!batch || !allocs || allocs.count == 0) return;
-@@ -27935,12 +28102,12 @@ - (void)commit {
+@@ -28907,12 +29074,12 @@ - (void)commit {
          }();
          const BOOL isWs = nm_v2_is_window_server_proc();
          BOOL wsInExtUpdate = NO;
@@ -314,7 +314,7 @@ index 2abd6d7..ae74c2a 100644
          }
          const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
                                 !hasPresentAtCommit && !hasCapWrite &&
-@@ -27959,7 +28126,7 @@ - (void)commit {
+@@ -28931,7 +29098,7 @@ - (void)commit {
              if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
              else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
          }
@@ -323,7 +323,7 @@ index 2abd6d7..ae74c2a 100644
          if (__builtin_expect((hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit) ||
                               (isWs && !sWsInlineCommit && hasExtIosWrite && !wsAsyncOk && !_hasShadowAtCommit), 0)) {
              [self waitUntilScheduled];
-@@ -28017,8 +28184,8 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -28990,8 +29157,8 @@ - (BOOL)commitAndWaitUntilSubmitted {
          gNmWsFinishHooked.load(std::memory_order_acquire) &&
          gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
          const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -334,7 +334,7 @@ index 2abd6d7..ae74c2a 100644
              BOOL canAsync = NO;
              NMV2_LOCK(self) {
                  canAsync = (!_hasDirectCaptureWrite &&
-@@ -28033,7 +28200,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
+@@ -29006,7 +29173,7 @@ - (BOOL)commitAndWaitUntilSubmitted {
                  if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                      gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
                  }
@@ -343,7 +343,7 @@ index 2abd6d7..ae74c2a 100644
                  nm_v2_cpuprof_on_commit();
                  return ([self status] != MTLCommandBufferStatusError);
              }
-@@ -48020,6 +48187,128 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -49307,6 +49474,128 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
      if (outHex && digest) *outHex = nm_v2_msl_digest_hex(digest);
      return nm_v2_msl_extract_cached_mtlb(blob, digest, metalNaming);
  }
@@ -473,7 +473,7 @@ index 2abd6d7..ae74c2a 100644
  
  #pragma clang diagnostic pop
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index f243cee..d11d7a4 100644
+index e210bf1..f5f020f 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -44,6 +44,7 @@
@@ -484,7 +484,7 @@ index f243cee..d11d7a4 100644
  #include <string>
  #include <vector>
  
-@@ -144,6 +145,34 @@
+@@ -147,6 +148,34 @@
                                                            const uint8_t digest[CC_SHA256_DIGEST_LENGTH],
                                                            BOOL metalNaming,
                                                            NSString *__autoreleasing *outHex);
@@ -519,7 +519,7 @@ index f243cee..d11d7a4 100644
  
  static bool nmv2_test_selected(const char *name) {
      const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
-@@ -5931,6 +5960,294 @@ static void test_sandbox_metal_cache_and_legacy_fallback(void) {
+@@ -6044,6 +6073,294 @@ static void test_sandbox_metal_cache_and_legacy_fallback(void) {
      printf("PASS: sandbox shader cache probe + NMML envelope + legacy read-only fallback\n");
  }
  
@@ -814,7 +814,7 @@ index f243cee..d11d7a4 100644
  int main() {
      // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
      setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
-@@ -5998,6 +6315,7 @@ int main() {
+@@ -6113,6 +6430,7 @@ int main() {
          NMV2_RUN_TEST(test_small_buf_slab_idle_trim, dev);
          NMV2_RUN_TEST(test_cross_process_gpu_reclaim_notify);
          NMV2_RUN_TEST(test_sandbox_metal_cache_and_legacy_fallback);
@@ -822,6 +822,3 @@ index f243cee..d11d7a4 100644
          NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
      }
      printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
--- 
-2.50.1 (Apple Git-155)
-

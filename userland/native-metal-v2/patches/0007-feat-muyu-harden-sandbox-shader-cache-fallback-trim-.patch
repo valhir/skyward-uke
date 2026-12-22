@@ -1,8 +1,8 @@
-From d83545f248e0b581a64e790c3fff2fd94ca9e63a Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: dawalishi821 <2909634071@qq.com>
 Date: Thu, 17 Dec 2026 23:49:48 +0800
-Subject: [PATCH] feat(muyu): harden sandbox shader cache fallback, trim idle
- small-buf slabs, and add cross-process gpu-reclaim
+Subject: [PATCH 07/21] feat(muyu): harden sandbox shader cache fallback, trim
+ idle small-buf slabs, and add cross-process gpu-reclaim
 
 ---
  .../NativeAdrenoMetalV2.mm                    | 551 ++++++++++++++++--
@@ -10,10 +10,10 @@ Subject: [PATCH] feat(muyu): harden sandbox shader cache fallback, trim idle
  2 files changed, 631 insertions(+), 63 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8834ee7..2abd6d7 100644
+index 0fc19a7..26cd35f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -118,6 +118,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
+@@ -121,6 +121,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
  #include <execinfo.h>
  #include <mach-o/dyld.h>
  #include <mach-o/getsect.h>
@@ -21,7 +21,7 @@ index 8834ee7..2abd6d7 100644
  #include <objc/message.h>
  #include <objc/runtime.h>
  #include <os/lock.h>
-@@ -732,6 +733,19 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+@@ -736,6 +737,19 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
      if (userCaches.length > 0) {
          NSString *dir = [userCaches stringByAppendingPathComponent:subName];
          if (tryDir(dir, nullptr, NO)) return dir;
@@ -41,7 +41,7 @@ index 8834ee7..2abd6d7 100644
      }
  
      // 4. NSTemporaryDirectory() (and TemporaryItems for transient Clang module caches) + /var/tmp.
-@@ -754,6 +768,39 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+@@ -758,6 +772,39 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
      }
      return nil;
  }
@@ -81,7 +81,7 @@ index 8834ee7..2abd6d7 100644
  #endif
  
  #if NM_V2_HAS_AIR_CACHE
-@@ -911,6 +958,29 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+@@ -915,6 +962,29 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
  #endif
      return nullptr;
  }
@@ -111,7 +111,7 @@ index 8834ee7..2abd6d7 100644
  #endif
  
  static inline uint32_t nm_v2_f32_bits(double v) {
-@@ -2258,6 +2328,7 @@ - (void)dealloc {
+@@ -2276,6 +2346,7 @@ - (void)dealloc {
  static constexpr uint64_t kNMV2SmallBufAlign = 256ULL;
  static constexpr uint64_t kNMV2SmallBufMaxAllocBytes = 64ULL * 1024ULL;
  static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 32u; // Max 8 MiB idle small-buffer slabs (R12)
@@ -119,7 +119,7 @@ index 8834ee7..2abd6d7 100644
  
  @interface NMV2SmallBufferSlab : NSObject {
  @public
-@@ -2265,6 +2336,7 @@ @interface NMV2SmallBufferSlab : NSObject {
+@@ -2283,6 +2354,7 @@ @interface NMV2SmallBufferSlab : NSObject {
      NmV2ResourceInfo _res;
      uint64_t _epoch;
      uint64_t _highWater;
@@ -127,7 +127,7 @@ index 8834ee7..2abd6d7 100644
      uint32_t _liveCount;
      std::vector<std::pair<uint64_t, uint64_t>> _freeRanges;
  }
-@@ -3452,6 +3524,12 @@ @interface NMV2DeviceState : NSObject {
+@@ -4000,6 +4072,12 @@ @interface NMV2DeviceState : NSObject {
      std::atomic<uint64_t> _mallocReliefFirstRequestNs;
      std::atomic<uint64_t> _mallocReliefDeadlineNs;
      std::atomic<bool> _mallocReliefPending;
@@ -140,7 +140,7 @@ index 8834ee7..2abd6d7 100644
      id<MTLCommandQueue> _internalUploadQueue; // cached internal upload queue for tiled replaceRegion:
      // Tier 2 Argument Buffer global bindless heaps:
      //   SP_BINDLESS_BASE[2] = 65,536 x 64B texture descriptors (4 MiB)
-@@ -3528,6 +3606,9 @@ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
+@@ -4084,6 +4162,9 @@ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
                                      size:(uint64_t)size;
  - (void)_reapPendingSmallBufSlices;
  - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
@@ -150,7 +150,7 @@ index 8834ee7..2abd6d7 100644
  - (void)_releaseIdleShaderAndSdsSlabs;
  - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
                            bytes:(const void *)srcBytes
-@@ -3801,6 +3882,10 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+@@ -4373,6 +4454,10 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
      }
      return NO;
  }
@@ -161,7 +161,7 @@ index 8834ee7..2abd6d7 100644
  
  @implementation NMV2DeviceState
  - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV2ResourceInfo &)res owner:(NMV2Buffer *)owner {
-@@ -3878,6 +3963,12 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -4450,6 +4535,12 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
      _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
      _mallocReliefDeadlineNs.store(0ULL, std::memory_order_relaxed);
      _mallocReliefPending.store(false, std::memory_order_relaxed);
@@ -172,9 +172,9 @@ index 8834ee7..2abd6d7 100644
 +    _diagCrossProcReclaimPosts.store(0ULL, std::memory_order_relaxed);
 +    _diagCrossProcReclaimReceives.store(0ULL, std::memory_order_relaxed);
  #if NM_V2_HAS_AIR_COMPILER
+     _airCompilerActiveCompiles = 0u;
      _airCompilerLastUseNs = 0ULL;
-     _airCompilerTeardownPending = NO;
-@@ -3983,35 +4074,47 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -4556,35 +4647,47 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
              dispatch_source_set_event_handler(_ioSurfaceMemPressureSource, ^{
                  NMV2DeviceState *strongSelf = weakSelf;
                  if (strongSelf) {
@@ -247,7 +247,7 @@ index 8834ee7..2abd6d7 100644
      }
      // Lazy _airCompiler creation: processes hitting 100% shader cache reuse never pay NIR/LLVM setup.
      return self;
-@@ -4412,7 +4515,7 @@ - (uint64_t)_trimExpiredTransientBosAtNs:(uint64_t)nowNs {
+@@ -4985,7 +5088,7 @@ - (uint64_t)_trimExpiredTransientBosAtNs:(uint64_t)nowNs {
      evicted = nil;
      if (_dev && nowNs != UINT64_MAX) {
          uint64_t rustRetryMs = 0ULL;
@@ -256,7 +256,7 @@ index 8834ee7..2abd6d7 100644
              const uint64_t deltaNs = (rustRetryMs <= UINT64_MAX / 1000000ULL)
                  ? (rustRetryMs * 1000000ULL) : UINT64_MAX;
              const uint64_t rustDeadline = (nowNs <= UINT64_MAX - deltaNs)
-@@ -4440,7 +4543,15 @@ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(
+@@ -5013,7 +5116,15 @@ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(
          if (existing && existing->_res.token_id != 0 && existing->_res.size_bytes >= alignedBytes) {
              return existing;
          }
@@ -273,7 +273,7 @@ index 8834ee7..2abd6d7 100644
          if (nm_v2_resource_alloc(_dev, NM_RES_BUFFER, alignedBytes, 4096, NM_FMT_NONE,
                                   (uint32_t)std::min<uint64_t>(alignedBytes, UINT32_MAX), 1u,
                                   (uint32_t)std::min<uint64_t>(alignedBytes, UINT32_MAX),
-@@ -4450,13 +4561,22 @@ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(
+@@ -5023,13 +5134,22 @@ - (NMV2TransientBO *)_ensurePvtMemBOForTotalBytes:(uint64_t)totalBytes perItem:(
                              (unsigned long long)alignedBytes, perItem, (int)perWave);
              return nil;
          }
@@ -302,7 +302,7 @@ index 8834ee7..2abd6d7 100644
  }
  
  - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs {
-@@ -4643,6 +4763,8 @@ - (void)_sweepExpiredIoSurfaceRoots {
+@@ -5216,6 +5336,8 @@ - (void)_sweepExpiredIoSurfaceRoots {
      uint64_t nextDeadline = [self _trimExpiredOwnedTexBosAtNs:nowNs];
      const uint64_t transientDeadline = [self _trimExpiredTransientBosAtNs:nowNs];
      if (transientDeadline < nextDeadline) nextDeadline = transientDeadline;
@@ -311,7 +311,7 @@ index 8834ee7..2abd6d7 100644
      const uint64_t volDeadline = [self _purgeVolatileResourcesForce:NO atNs:nowNs];
      if (volDeadline < nextDeadline) nextDeadline = volDeadline;
      [_ioSurfaceRootCond lock];
-@@ -5301,7 +5423,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -5877,7 +5999,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
  - (void)_returnSmallBufferSliceLocked:(NMV2SmallBufferSlab *)slab
                                 offset:(uint64_t)offset
                                   size:(uint64_t)size
@@ -321,7 +321,7 @@ index 8834ee7..2abd6d7 100644
      if (!slab) return;
      nm_v2_slab_insert_coalesced(slab->_freeRanges, offset, size);
      if (slab->_liveCount > 0u) {
-@@ -5311,11 +5434,20 @@ - (void)_returnSmallBufferSliceLocked:(NMV2SmallBufferSlab *)slab
+@@ -5887,11 +6010,20 @@ - (void)_returnSmallBufferSliceLocked:(NMV2SmallBufferSlab *)slab
          [_activeSmallBufSlabs removeObjectIdenticalTo:slab];
          if (!_smallBufClosing && slab->_epoch == _smallBufEpoch &&
              _idleSmallBufSlabs.count < nm_v2_small_buf_max_idle_slabs()) {
@@ -342,7 +342,7 @@ index 8834ee7..2abd6d7 100644
          } else if (outEvicted) {
              if (!*outEvicted) *outEvicted = [[NSMutableArray alloc] init];
              [*outEvicted addObject:slab];
-@@ -5350,18 +5482,34 @@ - (void)_reapPendingSmallBufSlices {
+@@ -5926,18 +6058,34 @@ - (void)_reapPendingSmallBufSlices {
          }
      }
      __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2SmallBufferSlab *> *evicted = nil;
@@ -378,7 +378,7 @@ index 8834ee7..2abd6d7 100644
  }
  
  - (NMV2SmallBufferSlab *)_allocSmallBufferSliceBytes:(uint64_t)alignedBytes
-@@ -5420,6 +5568,7 @@ - (NMV2SmallBufferSlab *)_allocSmallBufferSliceBytes:(uint64_t)alignedBytes
+@@ -5996,6 +6144,7 @@ - (NMV2SmallBufferSlab *)_allocSmallBufferSliceBytes:(uint64_t)alignedBytes
                  slab->_freeRanges.emplace_back(alignedBytes, slabBytes - alignedBytes);
              }
              slab->_highWater = slabBytes;
@@ -386,7 +386,7 @@ index 8834ee7..2abd6d7 100644
              slab->_liveCount = 1u;
              [_activeSmallBufSlabs addObject:slab];
              _diagSmallBufSliceAllocs.fetch_add(1ULL, std::memory_order_relaxed);
-@@ -5475,10 +5624,18 @@ - (void)_returnSmallBufferSliceToSlab:(NMV2SmallBufferSlab *)slab
+@@ -6051,10 +6200,18 @@ - (void)_returnSmallBufferSliceToSlab:(NMV2SmallBufferSlab *)slab
                                   size:(uint64_t)size {
      if (!slab) return;
      __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2SmallBufferSlab *> *evicted = nil;
@@ -406,7 +406,7 @@ index 8834ee7..2abd6d7 100644
  }
  
  - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
-@@ -5486,11 +5643,19 @@ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
+@@ -6062,11 +6219,19 @@ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
                                    offset:(uint64_t)offset
                                      size:(uint64_t)size {
      if (!slab || res.token_id == 0) return;
@@ -426,7 +426,7 @@ index 8834ee7..2abd6d7 100644
  }
  
  - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
-@@ -5519,6 +5684,42 @@ - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
+@@ -6095,6 +6260,42 @@ - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
      oldShaderSlab = nil;
  }
  
@@ -469,7 +469,7 @@ index 8834ee7..2abd6d7 100644
  - (void)_releaseIdleShaderAndSdsSlabs {
      // Drop device-side shader/SDS allocator tails & SDS dedup map without bumping _smallBufEpoch
      // so live caller-owned PSOs stay valid while unreferenced shader/SDS slab BOs free immediately.
-@@ -6499,18 +6700,76 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
+@@ -7115,18 +7316,76 @@ - (void)_armAirCompilerTeardownWithDelayNs:(uint64_t)delayNs {
  }
  #endif
  
@@ -550,7 +550,7 @@ index 8834ee7..2abd6d7 100644
          [self _purgeSmallBufferSlabsForFault:NO];
          [self _purgeOwnedBoPoolForFault:NO];
          nm_v2_device_purge_pools(_dev);
-@@ -9410,6 +9669,7 @@ - (void)dealloc {
+@@ -10118,6 +10377,7 @@ - (void)dealloc {
      [self _purgeOwnedBoPoolForFault:YES];
  
      if (_ioSurfaceTimerLock) {
@@ -558,7 +558,7 @@ index 8834ee7..2abd6d7 100644
          NMV2_LOCK_RAW(_ioSurfaceTimerUnfairLock) {
              if (_ioSurfaceSweepTimer) {
                  dispatch_source_cancel(_ioSurfaceSweepTimer);
-@@ -9419,8 +9679,13 @@ - (void)dealloc {
+@@ -10127,8 +10387,13 @@ - (void)dealloc {
                  dispatch_source_cancel(_ioSurfaceMemPressureSource);
                  _ioSurfaceMemPressureSource = nil;
              }
@@ -572,7 +572,7 @@ index 8834ee7..2abd6d7 100644
      }
      NSMutableArray<NMV2IoSurfaceRoot *> *toDestroy = nil;
      __attribute__((objc_precise_lifetime)) NSArray<NMV2IoSurfaceRoot *> *remainingLive = nil;
-@@ -19795,6 +20060,25 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -20606,6 +20871,25 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  }
              }
          }
@@ -598,7 +598,7 @@ index 8834ee7..2abd6d7 100644
          if (!cacheHit) {
              sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
          }
-@@ -38999,6 +39283,7 @@ - (void)unloadShaderCaches {
+@@ -40065,6 +40349,7 @@ - (void)unloadShaderCaches {
      dropPipelines = nil;
      dropStitched = nil;
      [st _releaseIdleShaderAndSdsSlabs];
@@ -606,7 +606,7 @@ index 8834ee7..2abd6d7 100644
      [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
      [st _trimExpiredTransientBosAtNs:UINT64_MAX];
      if (st->_dev) {
-@@ -43135,6 +43420,62 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44399,6 +44684,62 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
      return YES;
  }
  
@@ -669,7 +669,7 @@ index 8834ee7..2abd6d7 100644
  static NSString *nm_v2_msl_cache_path_and_digest(NSString *cacheKeyArgs,
                                                   NSData *sourceUtf8,
                                                   uint8_t outDigest[CC_SHA256_DIGEST_LENGTH],
-@@ -43142,7 +43483,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44406,7 +44747,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
      BOOL metalNaming = NO;
      NSString *cacheDir = nm_v2_msl_cache_dir(&metalNaming);
      if (outMetalSandboxNaming) *outMetalSandboxNaming = metalNaming;
@@ -678,7 +678,7 @@ index 8834ee7..2abd6d7 100644
      CC_SHA256_CTX ctx;
      CC_SHA256_Init(&ctx);
      static const char kTag[] = "nm-v2-msl-v2\0";
-@@ -43159,6 +43500,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44423,6 +44764,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
      if (outDigest) {
          memcpy(outDigest, digest, CC_SHA256_DIGEST_LENGTH);
      }
@@ -686,7 +686,7 @@ index 8834ee7..2abd6d7 100644
      if (metalNaming) {
          // Match Chromium / macOS Seatbelt allow-metal-shader-cache regex:
          //   ^<dir>/com\.apple\.metal/[^/]+/libraries[0-9]*\.data(\.tmp)?$
-@@ -43169,14 +43511,8 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44433,14 +44775,8 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
          return [cacheDir stringByAppendingPathComponent:
                  [NSString stringWithFormat:@"libraries%llu.data", (unsigned long long)prefix]];
      }
@@ -703,7 +703,7 @@ index 8834ee7..2abd6d7 100644
  }
  
  static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8) {
-@@ -43283,20 +43619,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44547,20 +44883,7 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
              // Read non-mmapped from writable cache dir to avoid SIGBUS on concurrent replacement.
              NSData *cached = [NSData dataWithContentsOfFile:cachePath options:0 error:nil];
              if (cached) {
@@ -725,7 +725,7 @@ index 8834ee7..2abd6d7 100644
                  NSError *cacheErr = nil;
                  id<MTLLibrary> cachedLib = cachedMtlb
                      ? [self _newLibraryFromMetallibNSData:cachedMtlb error:&cacheErr]
-@@ -43317,6 +43640,25 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
+@@ -44581,6 +44904,25 @@ static BOOL nm_v2_msl_options_supported_inprocess(MTLCompileOptions *options) {
                  (void)unlink(cachePath.fileSystemRepresentation);
              }
          }
@@ -751,7 +751,7 @@ index 8834ee7..2abd6d7 100644
          static std::atomic<uint64_t> sMslMisses{0};
          const uint64_t misses = sMslMisses.fetch_add(1u, std::memory_order_relaxed) + 1u;
          if (nm_v2_log_cache_enabled() && (misses == 1u || (misses % 16u) == 0u)) {
-@@ -47595,6 +47937,89 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -48882,6 +49224,89 @@ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
      }
      return base;
  }
@@ -842,7 +842,7 @@ index 8834ee7..2abd6d7 100644
  
  #pragma clang diagnostic pop
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index 91a88a2..f243cee 100644
+index f7e2232..e210bf1 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -28,6 +28,7 @@
@@ -853,7 +853,7 @@ index 91a88a2..f243cee 100644
  
  #include "NativeMetalV2FFI.h"
  #include "pm4_a740/descriptors_a740.h"
-@@ -120,6 +121,29 @@
+@@ -123,6 +124,29 @@
                                                      uint32_t *outWords,
                                                      uint32_t maxWords,
                                                      uint32_t *outWordCount);
@@ -883,7 +883,7 @@ index 91a88a2..f243cee 100644
  
  static bool nmv2_test_selected(const char *name) {
      const char *filter = getenv("NMV2_OBJC_TEST_FILTER");
-@@ -5790,6 +5814,122 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
+@@ -5903,6 +5927,122 @@ static void test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63(id<MTLDevic
  
      printf("PASS: NMV2Texture::gpuHandle == gpuResourceID._impl + compute-only MTLHeap defaults to TILED_6_3\n");
  }
@@ -1006,7 +1006,7 @@ index 91a88a2..f243cee 100644
  
  int main() {
      // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
-@@ -5855,6 +5995,9 @@ int main() {
+@@ -5970,6 +6110,9 @@ int main() {
          NMV2_RUN_TEST(test_a740_shared_rt_ubwc_gate_small_slab_and_wc_iosurface, dev);
          NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
          NMV2_RUN_TEST(test_tier2_null_desc_gpu_handle_and_heap_cs_only_tiled63, dev);
@@ -1016,6 +1016,3 @@ index 91a88a2..f243cee 100644
          NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
      }
      printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
--- 
-2.50.1 (Apple Git-155)
-

@@ -1,3 +1,6 @@
 0001-ir3-dedup-preamble-slots.patch
 0002-ir3-fuse-subgroup-reduce-clusters.patch
 0003-ir3-opt-hoist-simplify-imul.patch
+0004-ir3-ra-predicates-match-reloaded-def.patch
+0005-ir3-legalize-opt-jump-flow-lists-built-once.patch
+0006-ir3-round-default-rne.patch

@@ -57,7 +57,9 @@ enum {
     NativeAdrenoParamsStatusPage = 32,     /* RO shared 'STAT' page (NativeAdrenoSharedStatus) available via clientMemoryForType */
     NativeAdrenoParamsSubmitManifestFlex = 64,
     NativeAdrenoParamsImportRwCoherent = 128,   /* Client VM_WIMG_DEFAULT RW imports may request WB-IS coherent map (non-compositor) */
-    NativeAdrenoParamsImportUncachedProbe = 256 /* BoMap reserved = NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are kernel-verified ownerUncached */
+    NativeAdrenoParamsImportUncachedProbe = 256, /* BoMap reserved = NativeAdrenoMapFlagRequireUncached succeeds iff imported pages are kernel-verified ownerUncached */
+    NativeAdrenoParamsDpuUbwcModeShift = 10,    /* bits 10..11: DPU UBWC 4.0 scanout mode (0=off, 1=apps, 2=all) */
+    NativeAdrenoParamsDpuUbwcModeMask = 3
 };
 struct NativeAdrenoAbiBoAlloc {
     uint64_t bytes;               /* 4KiB multiple, <= max_bo_bytes */
