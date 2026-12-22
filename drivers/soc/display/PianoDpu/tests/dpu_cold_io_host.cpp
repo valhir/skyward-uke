@@ -271,8 +271,15 @@ void seedDisplay(AdapterIo &io)
     io.regs[kDsi[l] + slices::kDsiTrigCtrl] = panel::kTrigDmaSw;
     io.regs[kDsi[l] + kDsiClkCtrl] = cold::kDsiEnableClocks;
     io.regs[kDsi[l] + kDsiIntrCtrl] = cold::kDsiIntrMasks;
+    io.regs[kDsi[l] + kDsiLaneStatus] = cold::kDsiLaneStopAll;
+    io.regs[kDsiPhy[l] + cold::kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPhy[l] + cold::kPhyClkCfg1] = 0x22u;
+    io.regs[kDsiPhy[l] + cold::kPhyRbuf] = 1u;
     io.regs[kDsiPhy[l] + kPhyCtrl0] = 0x7fu;
-    io.regs[kDsiPll[l] + cold::kPllStatusOne] = 1u;
+    io.regs[kDsiPhy[l] + cold::kPhyCtrl3] = 0x1fu;
+    io.regs[kDsiPll[l] + cold::kPllOutdivRate] = 0x02u;
+    io.regs[kDsiPll[l] + cold::kPllPerfOptimize] = 0x03u;
+    io.regs[kDsiPll[l] + cold::kPllStatusOne] = l == 0u ? 1u : 0u;
   }
   io.regs[kMdp + kCtlBase + kCtlIntfActive] = slices::kIntfFlushDsi;
   io.regs[kMdp + kCtlBase + kCtlIntfMaster] = slices::kDsiIntfMaster;

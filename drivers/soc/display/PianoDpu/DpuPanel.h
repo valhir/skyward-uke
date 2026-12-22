@@ -153,6 +153,26 @@ inline bool dcsWrite(const uint8_t *bytes, unsigned n, Packet *out)
   *out = p;
   return true;
 }
+// Always encode as MIPI DCS Long Write (dtype 0x39), even for 1- or 2-byte payloads.
+inline bool dcsWriteLong(const uint8_t *bytes, unsigned n, Packet *out)
+{
+  if (!out || !bytes || !n || n > 4 * (Packet::kMaxWords - 1)) return false;
+  Packet p;
+  p.words[0] = 0xc0000000u | (kDcsLongWrite << 16) | ((n >> 8) & 0xffu) << 8 | (n & 0xffu);
+  p.count = 1 + (n + 3) / 4;
+  for (unsigned w = 1; w < p.count; ++w) {
+    uint32_t v = 0;
+    for (unsigned b = 0; b < 4; ++b) {
+      const unsigned i = 4 * (w - 1) + b;
+      v |= uint32_t(i < n ? bytes[i] : 0xffu) << (8 * b);
+    }
+    p.words[w] = v;
+  }
+  p.bytes = 4 * p.count;
+  if (p.count & 1u) p.words[p.count++] = 0;   // the FIFO takes words in pairs; the length stays the packet's
+  *out = p;
+  return true;
+}
 // Encodes a default-OFF CABC WRCABC (0x55) packet for modes 0 (off), 1 (ui), or 2 (still).
 inline bool dcsCabcPacket(uint8_t mode, Packet *out)
 {

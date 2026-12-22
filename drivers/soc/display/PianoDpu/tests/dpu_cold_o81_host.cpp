@@ -41,6 +41,7 @@ ColdConfig makeTestCfg()
 struct MockIo {
   std::map<uint64_t, uint32_t> regs;
   std::vector<uint8_t> dcsLog;
+  std::vector<uint32_t> dcsHdrLog;
   std::vector<std::pair<unsigned, bool>> pinLog;
   std::vector<bool> vddioLog;
   std::vector<bool> rscVoteLog;
@@ -54,9 +55,20 @@ struct MockIo {
   bool forceGdscUpTimeout = false;
   bool forceVbifHaltTimeout = false;
   bool forceRscDropFail = false;
+  bool forceVddioOffFail = false;
+  bool forceLinkBranchOffFail = false;
   bool forceIntfNoStart = false;
+  bool forceLaneNotLp11 = false;
+  unsigned forceStallIntfMask = 0u;   // bit 0: INTF1 frame count stalled, bit 1: INTF2 stalled
+  uint32_t mockFrame[2] = {100u, 100u};
   uint64_t lastCtlFlushWriteIdx = 0;
   uint64_t intfEnWriteIdx[2] = {};
+  uint64_t pllStartWriteIdx = 0;
+  uint64_t slaveOutdivWriteIdx = 0;
+  uint64_t slaveClkCfg0WriteIdx = 0;
+  uint64_t slaveClkCfg1WriteIdx = 0;
+  uint64_t slavePerfOptWriteIdx = 0;
+  uint64_t intfStopOrder[2] = {};
   uint64_t writeSeq = 0;
   int forceDcsFailCmd = -1;
   bool mdpBranchOffBeforePark = false;
@@ -72,6 +84,7 @@ struct MockIo {
   uint32_t dsi01d4WriteCount[2] = {};
   ColdConfig cfg{};
   uint32_t lastDsiCmd[2] = {};
+  uint32_t lastDsiHdr[2] = {};
   unsigned tpgWordIdx = 0;
   uint32_t pllLockPolls = 0;
 
@@ -83,8 +96,12 @@ struct MockIo {
         if (forceDcsFailCmd >= 0 && int(lastDsiCmd[0]) == forceDcsFailCmd) return regs[pa] & ~panel::kIntDmaDone;
         return regs[pa] | panel::kIntDmaDone;
       }
+      if (pa == kDsi[l] + kDsiLaneStatus) {
+        if (forceLaneNotLp11 && l == 1u) return 0x07u;
+        return regs[pa];
+      }
       if (pa == kDsiPll[l] + kPllStatusOne) {
-        return regs[pa] | 1u;
+        return l == 0u ? (regs[pa] | 1u) : regs[pa];
       }
       if (pa == kDsiPhy[l] + kPhyStatus) {
         return regs[pa] | 1u;
@@ -98,6 +115,12 @@ struct MockIo {
       if (pa == slices::intfReg(i, kIntfStatus)) {
         if (forceIntfNoStart) return 0u;
         return (regs[slices::intfReg(i, kIntfEn)] & 1u) ? slices::kIntfStatusOn : 0u;
+      }
+      if (pa == slices::intfReg(i, kIntfFrameCount)) {
+        if ((regs[slices::intfReg(i, kIntfEn)] & 1u) && !(forceStallIntfMask & (1u << (i - 1u)))) {
+          return mockFrame[i - 1u]++;
+        }
+        return mockFrame[i - 1u];
       }
     }
     if (cfg.gdscCfgOff && pa == kDispCc + cfg.gdscCfgOff) {
@@ -145,13 +168,24 @@ struct MockIo {
     ++writeSeq;
     if (pa == slices::ctlReg(0u, kCtlFlush)) lastCtlFlushWriteIdx = writeSeq;
     for (unsigned i = 0; i < 2u; ++i) {
-      if (pa == slices::intfReg(i + 1u, kIntfEn)) intfEnWriteIdx[i] = writeSeq;
+      if (pa == slices::intfReg(i + 1u, kIntfEn)) {
+        intfEnWriteIdx[i] = writeSeq;
+        if (v == 0u) intfStopOrder[i] = writeSeq;
+      }
     }
+    if (pa == kDsiPhy[0] + kPhyPllCntrl && v == 1u) pllStartWriteIdx = writeSeq;
+    if (pa == kDsiPll[1] + kPllOutdivRate) slaveOutdivWriteIdx = writeSeq;
+    if (pa == kDsiPhy[1] + kPhyClkCfg0) slaveClkCfg0WriteIdx = writeSeq;
+    if (pa == kDsiPhy[1] + kPhyClkCfg1 && !slaveClkCfg1WriteIdx) slaveClkCfg1WriteIdx = writeSeq;
+    if (pa == kDsiPll[1] + kPllPerfOptimize) slavePerfOptWriteIdx = writeSeq;
     for (unsigned l = 0; l < 2u; ++l) {
       if (pa == kDsi[l] + kDsiRdbkDataCtrl) {
         ++dsi01d4WriteCount[l];
         if (dsi01d4ReadOnly && l == 0u) return true;   // simulate RO COUNT bits in DSI_RDBK_DATA_CTRL
       }
+    }
+    if (pa == kDispCc + kCcEsc0 && forceLinkBranchOffFail && !v) {
+      return false;
     }
     regs[pa] = v;
     for (unsigned i = 0; i < 3u; ++i) {
@@ -161,6 +195,7 @@ struct MockIo {
     // Capture DCS command byte sent on DSI0 FIFO (word 0 is header; word 1 byte 0 is cmd for long writes).
     if (pa == kDsi[0] + slices::kDsiTpgFifo && dcsLog.size() < 256u) {
       if (tpgWordIdx == 0u) {
+        lastDsiHdr[0] = v;
         lastDsiCmd[0] = (v & 0x40000000u) ? 0x100u : (v & 0xffu);
       } else if (tpgWordIdx == 1u && lastDsiCmd[0] == 0x100u) {
         lastDsiCmd[0] = v & 0xffu;
@@ -173,6 +208,7 @@ struct MockIo {
     }
     if (pa == kDsi[0] + slices::kDsiTrigDma && v == 1u) {
       dcsLog.push_back(uint8_t(lastDsiCmd[0]));
+      dcsHdrLog.push_back(lastDsiHdr[0]);
       if (forceDcsFailCmd >= 0 && int(lastDsiCmd[0]) == forceDcsFailCmd) {
         // Omit kIntDmaDone to simulate a failed DCS transfer on this command.
         regs[kDsi[0] + kDsiIntrCtrl] &= ~panel::kIntDmaDone;
@@ -189,6 +225,7 @@ struct MockIo {
 
   bool vddio(bool on)
   {
+    if (!on && forceVddioOffFail) return false;
     vddioLog.push_back(on);
     vddioState = on;
     return true;
@@ -267,8 +304,15 @@ void seedSm8635State(MockIo &io, const ColdConfig &cfg)
     io.regs[kDsi[l] + kDsiIntrCtrl] = kDsiIntrMasks;
     io.regs[kDsi[l] + kDsiActiveH] = (459u << 16) | 32u;
     io.regs[kDsi[l] + kDsiTotal] = (2309u << 16) | 571u;
+    io.regs[kDsi[l] + kDsiLaneStatus] = kDsiLaneStopAll;
+    io.regs[kDsiPhy[l] + kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPhy[l] + kPhyClkCfg1] = 0x22u;
+    io.regs[kDsiPhy[l] + kPhyRbuf] = 1u;
     io.regs[kDsiPhy[l] + kPhyCtrl0] = 0x7fu;
-    io.regs[kDsiPll[l] + kPllStatusOne] = 1u;
+    io.regs[kDsiPhy[l] + kPhyCtrl3] = 0x1fu;
+    io.regs[kDsiPll[l] + kPllOutdivRate] = 0x02u;
+    io.regs[kDsiPll[l] + kPllPerfOptimize] = 0x03u;
+    io.regs[kDsiPll[l] + kPllStatusOne] = l == 0u ? 1u : 0u;
   }
   // Minimal active CTL0 routing INTF1+INTF2 with VIG0+VIG1 staged via CTL_LAYER0.
   io.regs[kMdss + kMdssUbwcStatic] = kMdssUbwcStaticVal;
@@ -388,8 +432,8 @@ void testTwoLevelPanelSleepArgsAndGates()
   CHECK(def.level == 2u);
   CHECK(def.vrrMinHz == 24u);
   CHECK(def.pcc == 2u);
-  CHECK(def.panel == 2u);
-  CHECK(!def.panelTrace);
+  CHECK(def.panel == 1u);
+  CHECK(def.panelTrace);
   CHECK(def.idleRefresh == 0u);
 
   auto makeReader = [](uint32_t panelVal) {
@@ -532,13 +576,21 @@ void testFullColdOffOnAndSnapshotVerify()
   CHECK(io.refused.empty());
 
   io.dcsLog.clear();
+  io.dcsHdrLog.clear();
   io.pinLog.clear();
   const Report on = powerOn(io, cfg, snap, kMdssDepth);
   CHECK(on.ok);
   CHECK(io.rscVoteState && io.vddioState);
-  CHECK(on.pllChecked && on.dsiChecked && on.dpuChecked);
+  CHECK(on.pllChecked && on.phyChecked && on.dsiChecked && on.dpuChecked);
   CHECK(!on.snapshotMismatch && !on.fallbackToLight);
-  CHECK(on.diffs == 0u && on.dpuDiffer == 0u && on.pllDiffer[0] == 0u && on.pllDiffer[1] == 0u);
+  CHECK(on.diffs == 0u && on.dpuDiffer == 0u && on.pllDiffer[0] == 0u && on.pllDiffer[1] == 0u &&
+        on.phyDiffer[0] == 0u && on.phyDiffer[1] == 0u);
+  CHECK(on.diag.lp11Checked && on.diag.lp11Ok);
+  CHECK(on.diag.lanePreReset[0] == kDsiLaneStopAll && on.diag.lanePreReset[1] == kDsiLaneStopAll);
+  CHECK(io.dcsHdrLog.size() == kO81InitCommandCount120 + 2u);
+  for (uint32_t hdr : io.dcsHdrLog) {
+    CHECK((hdr & 0xc0ff0000u) == 0xc0390000u);   // every O81 wake command uses dtype=0x39 DCS Long Write
+  }
   CHECK(io.pinLog.size() == 6u);
   // VSP 74 high, VSN 75 high, then 4-step O81 reset sequence (0, 1, 0, 1).
   CHECK(io.pinLog[0].first == 74u && io.pinLog[0].second);
@@ -1028,6 +1080,268 @@ void testDsiRdbkDataCtrlExcluded()
   }
 }
 
+void testDsi1SlaveProgramAndPhyVerify()
+{
+  const ColdConfig cfg = makeTestCfg();
+  // 1. Slave PHY/PLL programmed BEFORE master PLL start, and non-zero slave DSICLK_SEL preserved across DIG_RESET.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.regs[kDsiPhy[0] + kPhyClkCfg1] = 0x21u;   // master DSICLK_SEL=1
+    io.regs[kDsiPhy[1] + kPhyClkCfg1] = 0x22u;   // slave live snapshot DSICLK_SEL=2
+    io.regs[kDsiPhy[0] + kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPhy[1] + kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPll[0] + kPllOutdivRate] = 0x05u;
+    io.regs[kDsiPll[1] + kPllOutdivRate] = 0x05u;
+    io.regs[kDsiPll[0] + kPllPerfOptimize] = 0x07u;
+    io.regs[kDsiPll[1] + kPllPerfOptimize] = 0x07u;
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    // Simulate GDSC/PHY reset clearing slave regs before wake.
+    io.regs[kDsiPll[1] + kPllOutdivRate] = 0u;
+    io.regs[kDsiPll[1] + kPllPerfOptimize] = 0u;
+    io.regs[kDsiPhy[1] + kPhyClkCfg0] = 0u;
+    io.regs[kDsiPhy[1] + kPhyClkCfg1] = 0u;
+    io.pllStartWriteIdx = io.slaveOutdivWriteIdx = io.slaveClkCfg0WriteIdx = io.slaveClkCfg1WriteIdx =
+        io.slavePerfOptWriteIdx = 0u;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok && on.phyChecked && !on.snapshotMismatch);
+    CHECK(io.pllStartWriteIdx > 0u);
+    CHECK(io.slaveOutdivWriteIdx > 0u && io.slaveOutdivWriteIdx < io.pllStartWriteIdx);
+    CHECK(io.slaveClkCfg0WriteIdx > 0u && io.slaveClkCfg0WriteIdx < io.pllStartWriteIdx);
+    CHECK(io.slaveClkCfg1WriteIdx > 0u && io.slaveClkCfg1WriteIdx < io.pllStartWriteIdx);
+    CHECK(io.slavePerfOptWriteIdx > 0u && io.slavePerfOptWriteIdx < io.pllStartWriteIdx);
+    CHECK((io.regs[kDsiPhy[1] + kPhyClkCfg1] & kPhyDsiClkSel) == 0x2u);
+    CHECK(io.regs[kDsiPll[1] + kPllOutdivRate] == 0x05u);
+    CHECK(io.regs[kDsiPll[1] + kPllPerfOptimize] == 0x07u);
+  }
+  // 2. PHY/PLL snapshot mismatch on slave triggers fallbackToLight and records phy1/dsipll1 domain.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.corruptPllOnRead = true;
+    io.corruptPllAddr = kDsiPll[1] + kPllOutdivRate;
+    io.corruptPllVal = 0x99u;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok && on.snapshotMismatch && on.fallbackToLight);
+    CHECK(on.phyDiffer[1] >= 1u);
+    CHECK(strcmp(on.mismatchDomain, "dsipll1") == 0);
+    CHECK(on.mismatchAddr == kPllOutdivRate && on.mismatchGot == 0x99u);
+  }
+  // 3. When s.phy[1] differs from master s.phy[0] on 0x010, 0x014 (slave DSICLK_SEL=0), 0x154, and 0x260,
+  //    verifyPhyPllSnapshot() compares against expectedPhyPllProgram() (no false mismatch) while diag keeps raw snapshot.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    io.regs[kDsiPhy[0] + kPhyClkCfg0] = 0x31u;
+    io.regs[kDsiPhy[1] + kPhyClkCfg0] = 0x101u;   // extra bit 8 preserved, pixel div 0xf0 from master (0x30) + bit 0
+    io.regs[kDsiPhy[0] + kPhyClkCfg1] = 0x22u;    // master DSICLK_SEL=2
+    io.regs[kDsiPhy[1] + kPhyClkCfg1] = 0x20u;    // slave snapshot DSICLK_SEL=0 -> inherits master 2
+    io.regs[kDsiPll[0] + kPllOutdivRate] = 0x05u;
+    io.regs[kDsiPll[1] + kPllOutdivRate] = 0x00u; // slave raw snapshot differs from master
+    io.regs[kDsiPll[0] + kPllPerfOptimize] = 0x07u;
+    io.regs[kDsiPll[1] + kPllPerfOptimize] = 0x01u; // slave raw snapshot differs from master
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok && on.phyChecked && !on.snapshotMismatch && !on.fallbackToLight);
+    CHECK(on.phyDiffer[0] == 0u && on.phyDiffer[1] == 0u);
+    CHECK(on.diag.phySnapClkCfg0[1] == 0x101u && on.diag.phyGotClkCfg0[1] == 0x131u);
+    CHECK(on.diag.phySnapClkCfg1[1] == 0x20u && on.diag.phyGotClkCfg1[1] == 0x22u);
+    CHECK(on.diag.pllSnapOutdiv[1] == 0x00u && on.diag.pllGotOutdiv[1] == 0x05u);
+    CHECK(on.diag.pllSnapPerfOpt[1] == 0x01u && on.diag.pllGotPerfOpt[1] == 0x07u);
+  }
+}
+
+void testStopIntfBeforeCaptureAndNoDs()
+{
+  // 1. stopIntfsBeforeCold stops INTF1 (master) then INTF2 (slave); saved intfEn restarts both after CTL flush.
+  {
+    ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    CHECK(savedIntfEn[0] == 1u && savedIntfEn[1] == 1u);
+    CHECK(io.intfStopOrder[0] > 0u && io.intfStopOrder[1] > io.intfStopOrder[0]);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 0u && io.regs[slices::intfReg(2u, kIntfEn)] == 0u);
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(snap.intfEn[0] == 0u && snap.intfEn[1] == 0u);
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.lastCtlFlushWriteIdx = io.intfEnWriteIdx[0] = io.intfEnWriteIdx[1] = 0u;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+    CHECK(io.intfEnWriteIdx[0] > io.lastCtlFlushWriteIdx && io.intfEnWriteIdx[1] > io.lastCtlFlushWriteIdx);
+  }
+  // 2. piano-dpu-cold-nods=1 skips DCS 0x4f deep standby while still sending 0x28/0x10 and dropping rails.
+  {
+    ColdConfig cfg = makeTestCfg();
+    cfg.noDeepStandby = true;
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    const Report off = powerOff(io, cfg, snap);
+    CHECK(off.ok && !io.vddioState && !io.rscVoteState);
+    CHECK(io.dcsLog.size() == 2u && io.dcsLog[0] == 0x28u && io.dcsLog[1] == 0x10u);
+  }
+  // 3. powerOffWithRollback() failing at kPanel or kLink MUST restart INTF1/2 even though dpuOn() is skipped.
+  {
+    ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceVddioOffFail = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.reached == kPanel && off.rollbackAttempted && off.rollbackOk);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+  }
+  {
+    ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    uint32_t savedIntfEn[2] = {};
+    const char *why = nullptr;
+    CHECK(stopIntfsBeforeCold(io, savedIntfEn, &why));
+    Snapshot snap;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    snap.intfEn[0] = savedIntfEn[0];
+    snap.intfEn[1] = savedIntfEn[1];
+    io.forceLinkBranchOffFail = true;
+    const Report off = powerOffWithRollback(io, cfg, snap);
+    CHECK(!off.ok && off.reached == kLink && off.rollbackAttempted && off.rollbackOk);
+    CHECK(io.regs[slices::intfReg(1u, kIntfEn)] == 1u && io.regs[slices::intfReg(2u, kIntfEn)] == 1u);
+  }
+}
+
+void testO81Lp11AndLongWrite39()
+{
+  // 1. dcsWriteLong always encodes dtype=0x39 (even for 1-byte 0x11 and 2-byte 0x53 0x24).
+  {
+    panel::Packet p;
+    const uint8_t one[1] = {0x11u};
+    CHECK(panel::dcsWriteLong(one, 1u, &p));
+    CHECK(p.words[0] == 0xc0390001u && p.words[1] == 0xffffff11u && p.count == 2u && p.bytes == 8u);
+    const uint8_t two[2] = {0x53u, 0x24u};
+    CHECK(panel::dcsWriteLong(two, 2u, &p));
+    CHECK(p.words[0] == 0xc0390002u && p.words[1] == 0xffff2453u && p.count == 2u && p.bytes == 8u);
+    uint8_t big[17];
+    for (unsigned i = 0; i < 17u; ++i) big[i] = uint8_t(i);
+    CHECK(panel::dcsWriteLong(big, 17u, &p));
+    CHECK(p.words[0] == 0xc0390011u && p.count == 6u && p.bytes == 24u);
+  }
+  // 2. LP11 failure before GPIO 2 reset aborts wake cleanly without toggling reset.
+  {
+    const ColdConfig cfg = makeTestCfg();
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    io.pinLog.clear();
+    io.forceLaneNotLp11 = true;
+    const Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(!on.ok && on.fallbackToLight);
+    CHECK(on.diag.lp11Checked && !on.diag.lp11Ok);
+    CHECK(strstr(on.failed, "LP11") != nullptr);
+    for (const auto &ev : io.pinLog) CHECK(ev.first != kO81ResetGpio);
+  }
+}
+
+void testLivenessSelfCheckStallFails()
+{
+  const ColdConfig cfg = makeTestCfg();
+  // Positive: both INTF1/2 advance.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok);
+    CHECK(verifyLiveness(io, snap, on, 20u));
+    CHECK(on.diag.intfDf[0] > 0u && on.diag.intfDf[1] > 0u);
+    char diag[512];
+    CHECK(formatDiagSummary(on, diag, sizeof diag) > 0u);
+    CHECK(strstr(diag, "i1(df=") != nullptr && strstr(diag, "i2(df=") != nullptr);
+    CHECK(strstr(diag, "p0(") != nullptr && strstr(diag, "p1(") != nullptr);
+    CHECK(strstr(diag, "lp11=1") != nullptr && strstr(diag, "gpio(") != nullptr);
+  }
+  // Negative: INTF2 frame counter stalled -> verifyLiveness returns false.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok);
+    io.forceStallIntfMask = 0x2u;
+    CHECK(!verifyLiveness(io, snap, on, 20u));
+    CHECK(on.diag.intfDf[0] > 0u && on.diag.intfDf[1] == 0u);
+  }
+  // Negative: INTF1 frame counter stalled -> verifyLiveness returns false.
+  {
+    MockIo io;
+    seedSm8635State(io, cfg);
+    Snapshot snap;
+    const char *why = nullptr;
+    CHECK(capture(io, cfg, kMdssDepth, snap, &why));
+    CHECK(powerOff(io, cfg, snap).ok);
+    Report on = powerOn(io, cfg, snap, kMdssDepth);
+    CHECK(on.ok);
+    io.forceStallIntfMask = 0x1u;
+    CHECK(!verifyLiveness(io, snap, on, 40u));
+    CHECK(on.diag.intfDf[0] == 0u && on.diag.intfDf[1] > 0u);
+  }
+  // Worst-case UINT32_MAX diag summary must NOT truncate inside a 1024-byte buffer.
+  {
+    Report r;
+    DiagSnapshot &d = r.diag;
+    const uint32_t maxv = 0xffffffffu;
+    for (unsigned i = 0; i < 2u; ++i) {
+      d.intfDf[i] = d.intfFrame0[i] = d.intfFrame1[i] = d.intfLine[i] = d.intfStatus[i] = d.intfEn[i] = maxv;
+      d.dsiStatus0[i] = d.dsiLaneStatus[i] = d.dsiAckErr[i] = d.lanePreReset[i] = maxv;
+      d.phySnapClkCfg0[i] = d.phyGotClkCfg0[i] = d.phySnapClkCfg1[i] = d.phyGotClkCfg1[i] = maxv;
+      d.phySnapCtrl0[i] = d.phyGotCtrl0[i] = d.phySnapCtrl3[i] = d.phyGotCtrl3[i] = maxv;
+      d.phySnapRbuf[i] = d.phyGotRbuf[i] = d.pllSnapOutdiv[i] = d.pllGotOutdiv[i] = maxv;
+      d.pllSnapPerfOpt[i] = d.pllGotPerfOpt[i] = d.pllSnapStatusOne[i] = d.pllGotStatusOne[i] = maxv;
+    }
+    for (unsigned i = 0; i < 3u; ++i) d.pinCfg[i] = d.pinIo[i] = maxv;
+    d.lp11Ok = true;
+    d.dcs0aAttempted = true;
+    d.dcs0aOk = true;
+    char diag[1024];
+    const size_t n = formatDiagSummary(r, diag, sizeof diag);
+    CHECK(n > 0u && n < sizeof diag - 1u);
+    CHECK(strstr(diag, "d0a=ok") != nullptr);
+  }
+}
+
 }  // namespace
 
 int main()
@@ -1040,6 +1354,10 @@ int main()
   testLiveWinZ23DispccRoundTrip();
   testSnapshotMismatchAndRollback();
   testDsiRdbkDataCtrlExcluded();
+  testDsi1SlaveProgramAndPhyVerify();
+  testStopIntfBeforeCaptureAndNoDs();
+  testO81Lp11AndLongWrite39();
+  testLivenessSelfCheckStallFails();
   if (gFailures) {
     fprintf(stderr, "FAILED: %d check(s)\n", gFailures);
     return 1;

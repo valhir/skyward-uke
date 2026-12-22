@@ -1407,7 +1407,7 @@ bool NativeGopDisplay::start(IOService *provider)
     } else if (fColorLog)
         GOPLOG("color log: set_matrix (slot 309) and setBrightnessCorrection (slot 314) logged, then answered unsupported as the "
                "family does (native-gop-display-color-log=1; nothing applied)\n");
-    unsigned dpuPanel = 2;
+    unsigned dpuPanel = 1;
     PE_parse_boot_argn("piano-dpu-panel", &dpuPanel, sizeof(dpuPanel));
     fDpuPanel = gopcompose::dpuPanelEnabled(dpuPanel, fExternal);
     if (fDpuPanel) {
